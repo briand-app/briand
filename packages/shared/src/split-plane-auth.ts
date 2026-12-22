@@ -1,5 +1,7 @@
-import { fromBase64Url, toBase64Url } from './capability-contract';
+import { fromBase64Url, getCachedEd25519VerifyKey, sha256Hex, toBase64Url } from './capability-contract';
 import type { FleetTierId } from './fleet-tiers';
+
+export { sha256Hex as sha256BodyHex };
 
 export interface GatewayToMachineClaims {
   purpose: 'enbox-gateway-to-machine-v1';
@@ -19,33 +21,6 @@ export interface GatewayToMachineClaims {
 
 /** The Gateway signs every request it sends to a worker machine with these claims. */
 export type SplitPlaneClaims = GatewayToMachineClaims;
-
-const verifyKeyCache = new Map<string, Promise<CryptoKey>>();
-
-function getVerifyKey(x: string): Promise<CryptoKey> {
-  let cached = verifyKeyCache.get(x);
-  if (!cached) {
-    if (verifyKeyCache.size >= 256) {
-      const oldest = verifyKeyCache.keys().next().value;
-      if (oldest !== undefined) verifyKeyCache.delete(oldest);
-    }
-    cached = crypto.subtle
-      .importKey('jwk', { kty: 'OKP', crv: 'Ed25519', x }, { name: 'Ed25519' }, false, ['verify'])
-      .catch(err => {
-        verifyKeyCache.delete(x);
-        throw err;
-      });
-    verifyKeyCache.set(x, cached);
-  }
-  return cached;
-}
-
-export async function sha256BodyHex(body: string | Uint8Array | undefined): Promise<string> {
-  const bytes =
-    body === undefined ? new Uint8Array(0) : typeof body === 'string' ? new TextEncoder().encode(body) : body;
-  const digest = new Uint8Array(await crypto.subtle.digest('SHA-256', bytes as BufferSource));
-  return Array.from(digest, b => b.toString(16).padStart(2, '0')).join('');
-}
 
 export async function signSplitPlaneAssertion<T extends SplitPlaneClaims>(
   claims: T,
@@ -97,7 +72,7 @@ export async function verifySplitPlaneAssertion<T extends SplitPlaneClaims>(
     if (sigBytes.length !== 64) {
       return { valid: false, reason: 'Invalid split-plane signature length.' };
     }
-    const verifyKey = await getVerifyKey(expectations.trustedPublicKeyJwk.x);
+    const verifyKey = await getCachedEd25519VerifyKey(expectations.trustedPublicKeyJwk.x);
     const signingInput = new TextEncoder().encode(`${headerB64}.${payloadB64}`);
     const ok = await crypto.subtle.verify('Ed25519', verifyKey, sigBytes as BufferSource, signingInput as BufferSource);
     if (!ok) {

@@ -22,7 +22,7 @@ import {
 import { WorkerMachineRuntime, ensureSealedMachinePublicKeys } from './worker-machine-runtime.js';
 import { PublicDwnRpcClient } from './dwn-rpc-client.js';
 import { BackgroundDwnError, BackgroundDwnStore } from './background-dwn-store.js';
-import { CaptureService } from './capture-service.js';
+import { CaptureService } from './capture/index.js';
 import { createBackgroundDwnHarness } from './test-support/background-dwn-harness.js';
 import { syntheticAccountGrant, syntheticAccountProof } from '@briand/shared/synthetic-account';
 import { STOCKS_PROTOCOL_URI } from '@briand/shared/starter-protocols';

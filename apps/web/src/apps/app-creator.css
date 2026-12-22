@@ -1,6 +1,6 @@
 /* AppCreator-specific module picker, wizard steps, edit controls, and parent hints. */
 
-.background-modal.app-creator fieldset.app-module-picker {
+.modal.app-creator fieldset.app-module-picker {
   border: 0;
   border-radius: 0;
   padding: 0;
@@ -626,7 +626,7 @@
   line-height: 1.45;
 }
 
-.background-modal.app-creator fieldset.wizard-access-group {
+.modal.app-creator fieldset.wizard-access-group {
   border: 0;
   border-radius: 0;
   padding: 0;

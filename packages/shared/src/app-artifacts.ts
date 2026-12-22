@@ -138,22 +138,23 @@ export interface ValidateAppVerificationChecksResult {
   issues: string[];
 }
 
-/**
- * Validate planner-authored declarative runtime checks as WHOLE checks before generation.
- * Never silently chops trailing actions (such as a final Save click) while retaining expectations:
- * over-limit or structurally broken checks are rejected with concrete diagnostics for bounded plan repair.
- */
-export function validateAppVerificationChecks(raw: unknown): ValidateAppVerificationChecksResult {
+function parseAppVerificationChecks(
+  raw: unknown,
+  { strict }: { strict: boolean },
+): ValidateAppVerificationChecksResult {
   if (raw === undefined || raw === null) return { checks: [], issues: [] };
   if (!Array.isArray(raw)) {
-    return { checks: [], issues: ['verificationChecks must be an array of declarative checks.'] };
+    return {
+      checks: [],
+      issues: strict ? ['verificationChecks must be an array of declarative checks.'] : [],
+    };
   }
   const checks: AppRuntimeCheck[] = [];
   const issues: string[] = [];
   const usedIds = new Set<string>();
   const priorFilledValues = new Set<string>();
 
-  if (raw.length > MAX_APP_VERIFICATION_CHECKS) {
+  if (strict && raw.length > MAX_APP_VERIFICATION_CHECKS) {
     issues.push(
       `verificationChecks contains ${raw.length} checks, exceeding the limit of ${MAX_APP_VERIFICATION_CHECKS}. Keep at most ${MAX_APP_VERIFICATION_CHECKS} focused checks.`,
     );
@@ -163,12 +164,12 @@ export function validateAppVerificationChecks(raw: unknown): ValidateAppVerifica
     if (checks.length >= MAX_APP_VERIFICATION_CHECKS) break;
     const item = raw[checkIdx];
     if (!isRecord(item)) {
-      issues.push(`verificationChecks[${checkIdx}] must be an object.`);
+      if (strict) issues.push(`verificationChecks[${checkIdx}] must be an object.`);
       continue;
     }
     const description = sanitizeShortText(item.description, 200);
     if (!description) {
-      issues.push(`verificationChecks[${checkIdx}] is missing a plain-English description.`);
+      if (strict) issues.push(`verificationChecks[${checkIdx}] is missing a plain-English description.`);
       continue;
     }
 
@@ -180,12 +181,12 @@ export function validateAppVerificationChecks(raw: unknown): ValidateAppVerifica
     }
 
     const rawSteps = item.steps;
-    if (rawSteps !== undefined && !Array.isArray(rawSteps)) {
+    if (strict && rawSteps !== undefined && !Array.isArray(rawSteps)) {
       issues.push(`Check "${id}" must provide steps as an array.`);
       continue;
     }
     const rawStepList = Array.isArray(rawSteps) ? rawSteps : [];
-    if (rawStepList.length > MAX_APP_VERIFICATION_STEPS) {
+    if (strict && rawStepList.length > MAX_APP_VERIFICATION_STEPS) {
       issues.push(
         `Check "${id}" has ${rawStepList.length} steps, exceeding the maximum of ${MAX_APP_VERIFICATION_STEPS}. Shorten the flow (for example fill only required fields) rather than omitting the submit action.`,
       );
@@ -194,118 +195,129 @@ export function validateAppVerificationChecks(raw: unknown): ValidateAppVerifica
 
     const steps: AppRuntimeCheckStep[] = [];
     const currentFilledValues = new Set<string>();
-    let stepInvalid = false;
+    let abortCheck = false;
     for (let stepIdx = 0; stepIdx < rawStepList.length; stepIdx++) {
       const rawStep = rawStepList[stepIdx];
       if (!isRecord(rawStep) || typeof rawStep.action !== 'string') {
-        issues.push(`Check "${id}" step ${stepIdx + 1} is missing a valid action.`);
-        stepInvalid = true;
-        break;
+        if (strict) {
+          issues.push(`Check "${id}" step ${stepIdx + 1} is missing a valid action.`);
+          abortCheck = true;
+          break;
+        }
+        continue;
       }
       const action = rawStep.action.trim().toLowerCase();
       const target = sanitizeShortText(rawStep.target, 80);
       if (!target) {
-        issues.push(`Check "${id}" step ${stepIdx + 1} (${action}) is missing a target label.`);
-        stepInvalid = true;
-        break;
-      }
-      if (action === 'click') {
-        const normTarget = target.toLowerCase();
-        if (priorFilledValues.has(normTarget) && !currentFilledValues.has(normTarget)) {
-          issues.push(
-            `Check "${id}" depends on value "${target}" created by an earlier check. Each check starts from a fresh demo fixture reload and must be completely independent.`,
-          );
-          stepInvalid = true;
+        if (strict) {
+          issues.push(`Check "${id}" step ${stepIdx + 1} (${action}) is missing a target label.`);
+          abortCheck = true;
           break;
         }
-        const role =
-          typeof rawStep.role === 'string' && CLICK_ROLES.has(rawStep.role as AppRuntimeClickRole)
-            ? (rawStep.role as AppRuntimeClickRole)
-            : undefined;
-        steps.push({ action: 'click', target, ...(role && role !== 'any' ? { role } : {}) });
-      } else if (action === 'fill') {
+        continue;
+      }
+      if (action === 'click' || action === 'toggle') {
+        if (!strict && steps.length >= MAX_APP_VERIFICATION_STEPS) {
+          abortCheck = true;
+          break;
+        }
+        const normTarget = target.toLowerCase();
+        if (priorFilledValues.has(normTarget) && !currentFilledValues.has(normTarget)) {
+          if (strict) {
+            issues.push(
+              action === 'click'
+                ? `Check "${id}" depends on value "${target}" created by an earlier check. Each check starts from a fresh demo fixture reload and must be completely independent.`
+                : `Check "${id}" depends on value "${target}" created by an earlier check. Each check starts from a fresh demo fixture reload.`,
+            );
+          }
+          abortCheck = true;
+          break;
+        }
+        if (action === 'click') {
+          const role =
+            typeof rawStep.role === 'string' && CLICK_ROLES.has(rawStep.role as AppRuntimeClickRole)
+              ? (rawStep.role as AppRuntimeClickRole)
+              : undefined;
+          steps.push({ action: 'click', target, ...(role && role !== 'any' ? { role } : {}) });
+        } else {
+          steps.push({ action: 'toggle', target });
+        }
+      } else if (action === 'fill' || action === 'select') {
+        if (!strict && steps.length >= MAX_APP_VERIFICATION_STEPS) {
+          abortCheck = true;
+          break;
+        }
         const value =
-          typeof rawStep.value === 'number' || typeof rawStep.value === 'boolean'
+          typeof rawStep.value === 'number' || (action === 'fill' && typeof rawStep.value === 'boolean')
             ? String(rawStep.value)
             : sanitizeShortText(rawStep.value, 120);
         if (!value) {
-          issues.push(`Check "${id}" step ${stepIdx + 1} (fill "${target}") is missing a non-empty value.`);
-          stepInvalid = true;
-          break;
+          if (strict) {
+            issues.push(`Check "${id}" step ${stepIdx + 1} (${action} "${target}") is missing a non-empty value.`);
+            abortCheck = true;
+            break;
+          }
+          continue;
         }
-        currentFilledValues.add(value.toLowerCase());
-        steps.push({ action: 'fill', target, value });
-      } else if (action === 'select') {
-        const value = typeof rawStep.value === 'number' ? String(rawStep.value) : sanitizeShortText(rawStep.value, 120);
-        if (!value) {
-          issues.push(`Check "${id}" step ${stepIdx + 1} (select "${target}") is missing a non-empty value.`);
-          stepInvalid = true;
-          break;
-        }
-        steps.push({ action: 'select', target, value });
-      } else if (action === 'toggle') {
-        const normTarget = target.toLowerCase();
-        if (priorFilledValues.has(normTarget) && !currentFilledValues.has(normTarget)) {
-          issues.push(
-            `Check "${id}" depends on value "${target}" created by an earlier check. Each check starts from a fresh demo fixture reload.`,
-          );
-          stepInvalid = true;
-          break;
-        }
-        steps.push({ action: 'toggle', target });
-      } else {
+        if (action === 'fill') currentFilledValues.add(value.toLowerCase());
+        steps.push({ action, target, value });
+      } else if (strict) {
         issues.push(
           `Check "${id}" step ${stepIdx + 1} uses unsupported action "${action}". Use click, fill, select, or toggle.`,
         );
-        stepInvalid = true;
+        abortCheck = true;
         break;
       }
     }
-    if (stepInvalid) continue;
+    if (abortCheck) continue;
 
-    if (!Array.isArray(item.expect) || item.expect.length === 0) {
-      issues.push(`Check "${id}" must include 1 to ${MAX_APP_VERIFICATION_EXPECTATIONS} expectations.`);
-      continue;
-    }
-    if (item.expect.length > MAX_APP_VERIFICATION_EXPECTATIONS) {
-      issues.push(
-        `Check "${id}" has ${item.expect.length} expectations, exceeding the maximum of ${MAX_APP_VERIFICATION_EXPECTATIONS}.`,
-      );
-      continue;
+    const rawExpects = Array.isArray(item.expect) ? item.expect : [];
+    if (strict) {
+      if (rawExpects.length === 0) {
+        issues.push(`Check "${id}" must include 1 to ${MAX_APP_VERIFICATION_EXPECTATIONS} expectations.`);
+        continue;
+      }
+      if (rawExpects.length > MAX_APP_VERIFICATION_EXPECTATIONS) {
+        issues.push(
+          `Check "${id}" has ${rawExpects.length} expectations, exceeding the maximum of ${MAX_APP_VERIFICATION_EXPECTATIONS}.`,
+        );
+        continue;
+      }
     }
 
     const expect: AppRuntimeCheckExpectation[] = [];
-    let expInvalid = false;
-    for (let expIdx = 0; expIdx < item.expect.length; expIdx++) {
-      const rawExp = item.expect[expIdx];
+    for (let expIdx = 0; expIdx < rawExpects.length; expIdx++) {
+      if (!strict && expect.length >= MAX_APP_VERIFICATION_EXPECTATIONS) break;
+      const rawExp = rawExpects[expIdx];
       if (!isRecord(rawExp) || typeof rawExp.kind !== 'string') {
-        issues.push(`Check "${id}" expectation ${expIdx + 1} is malformed.`);
-        expInvalid = true;
-        break;
+        if (strict) {
+          issues.push(`Check "${id}" expectation ${expIdx + 1} is malformed.`);
+          abortCheck = true;
+          break;
+        }
+        continue;
       }
       const kind = rawExp.kind.trim().toLowerCase();
-      if (kind === 'text_visible') {
+      if (kind === 'text_visible' || kind === 'text_absent') {
         const text = sanitizeShortText(rawExp.text, 120);
         if (!text) {
-          issues.push(`Check "${id}" text_visible expectation is missing text.`);
-          expInvalid = true;
-          break;
+          if (strict) {
+            issues.push(`Check "${id}" ${kind} expectation is missing text.`);
+            abortCheck = true;
+            break;
+          }
+          continue;
         }
-        expect.push({ kind: 'text_visible', text });
-      } else if (kind === 'text_absent') {
-        const text = sanitizeShortText(rawExp.text, 120);
-        if (!text) {
-          issues.push(`Check "${id}" text_absent expectation is missing text.`);
-          expInvalid = true;
-          break;
-        }
-        expect.push({ kind: 'text_absent', text });
+        expect.push({ kind, text });
       } else if (kind === 'element_visible') {
         const target = sanitizeShortText(rawExp.target, 80);
         if (!target) {
-          issues.push(`Check "${id}" element_visible expectation is missing target.`);
-          expInvalid = true;
-          break;
+          if (strict) {
+            issues.push(`Check "${id}" element_visible expectation is missing target.`);
+            abortCheck = true;
+            break;
+          }
+          continue;
         }
         const role =
           typeof rawExp.role === 'string' && ELEMENT_ROLES.has(rawExp.role as AppRuntimeElementRole)
@@ -318,29 +330,28 @@ export function validateAppVerificationChecks(raw: unknown): ValidateAppVerifica
             ? Math.max(1, Math.min(20, rawExp.minCount))
             : 1;
         expect.push({ kind: 'map_markers', minCount });
-      } else if (kind === 'dom_changed') {
-        expect.push({ kind: 'dom_changed' });
-      } else if (kind === 'no_alert_error') {
-        expect.push({ kind: 'no_alert_error' });
-      } else {
+      } else if (kind === 'dom_changed' || kind === 'no_alert_error') {
+        expect.push({ kind });
+      } else if (strict) {
         issues.push(`Check "${id}" expectation ${expIdx + 1} uses unsupported kind "${kind}".`);
-        expInvalid = true;
+        abortCheck = true;
         break;
       }
     }
-    if (expInvalid || !expect.length) continue;
+    if (abortCheck || !expect.length) continue;
 
     let expectedOperation: AppRuntimeCheckOperation | undefined;
     if (item.expectedOperation !== undefined) {
       const normalizedOp =
         typeof item.expectedOperation === 'string' ? item.expectedOperation.trim().toLowerCase() : '';
-      if (!CHECK_OPERATIONS.has(normalizedOp as AppRuntimeCheckOperation)) {
+      if (CHECK_OPERATIONS.has(normalizedOp as AppRuntimeCheckOperation)) {
+        expectedOperation = normalizedOp as AppRuntimeCheckOperation;
+      } else if (strict) {
         issues.push(
           `Check "${id}" has invalid expectedOperation "${String(item.expectedOperation)}". Use "read", "create", or "update".`,
         );
         continue;
       }
-      expectedOperation = normalizedOp as AppRuntimeCheckOperation;
     }
     const expectedModule =
       typeof item.expectedModule === 'string' && item.expectedModule.trim().startsWith('https://')
@@ -351,15 +362,17 @@ export function validateAppVerificationChecks(raw: unknown): ValidateAppVerifica
         ? item.expectedPath.trim().slice(0, 120)
         : undefined;
 
-    const isExpectedWrite =
-      expectedOperation === 'create' ||
-      expectedOperation === 'update' ||
-      (expectedOperation === undefined && isWriteLikeCheck(steps));
-    if (isExpectedWrite && !hasWriteProofExpectation(expect)) {
-      issues.push(
-        `Check "${id}" submits a form write but only asserts dom_changed/no_alert_error. Assert the created or updated visible record value with text_visible (in addition to no_alert_error).`,
-      );
-      continue;
+    if (strict) {
+      const isExpectedWrite =
+        expectedOperation === 'create' ||
+        expectedOperation === 'update' ||
+        (expectedOperation === undefined && isWriteLikeCheck(steps));
+      if (isExpectedWrite && !hasWriteProofExpectation(expect)) {
+        issues.push(
+          `Check "${id}" submits a form write but only asserts dom_changed/no_alert_error. Assert the created or updated visible record value with text_visible (in addition to no_alert_error).`,
+        );
+        continue;
+      }
     }
 
     usedIds.add(id);
@@ -378,150 +391,19 @@ export function validateAppVerificationChecks(raw: unknown): ValidateAppVerifica
   return { checks, issues };
 }
 
+/**
+ * Validate planner-authored declarative runtime checks as WHOLE checks before generation.
+ * Never silently chops trailing actions (such as a final Save click) while retaining expectations:
+ * over-limit or structurally broken checks are rejected with concrete diagnostics for bounded plan repair.
+ */
+export function validateAppVerificationChecks(raw: unknown): ValidateAppVerificationChecksResult {
+  return parseAppVerificationChecks(raw, { strict: true });
+}
+
 /** Validate and bound declarative runtime checks before build/Playwright execution.
  * Drops over-limit checks whole instead of silently truncating trailing actions (e.g. Save). */
 export function sanitizeAppVerificationChecks(raw: unknown): AppRuntimeCheck[] {
-  if (!Array.isArray(raw)) return [];
-  const checks: AppRuntimeCheck[] = [];
-  const usedIds = new Set<string>();
-  const priorFilledValues = new Set<string>();
-
-  for (const item of raw) {
-    if (checks.length >= MAX_APP_VERIFICATION_CHECKS) break;
-    if (!isRecord(item)) continue;
-    const description = sanitizeShortText(item.description, 200);
-    if (!description) continue;
-
-    let id = sanitizeCheckSlug(item.id, `check-${checks.length + 1}`);
-    if (usedIds.has(id)) {
-      let n = 2;
-      while (usedIds.has(`${id}-${n}`)) n++;
-      id = `${id}-${n}`.slice(0, 48);
-    }
-
-    const steps: AppRuntimeCheckStep[] = [];
-    const currentFilledValues = new Set<string>();
-    let dependsOnEarlierCheck = false;
-    let exceededStepLimit = false;
-    if (Array.isArray(item.steps)) {
-      for (const rawStep of item.steps) {
-        if (!isRecord(rawStep) || typeof rawStep.action !== 'string') continue;
-        const action = rawStep.action.trim().toLowerCase();
-        const target = sanitizeShortText(rawStep.target, 80);
-        if (!target) continue;
-        if (action === 'click') {
-          if (steps.length >= MAX_APP_VERIFICATION_STEPS) {
-            exceededStepLimit = true;
-            break;
-          }
-          const normTarget = target.toLowerCase();
-          if (priorFilledValues.has(normTarget) && !currentFilledValues.has(normTarget)) {
-            dependsOnEarlierCheck = true;
-            break;
-          }
-          const role =
-            typeof rawStep.role === 'string' && CLICK_ROLES.has(rawStep.role as AppRuntimeClickRole)
-              ? (rawStep.role as AppRuntimeClickRole)
-              : undefined;
-          steps.push({ action: 'click', target, ...(role && role !== 'any' ? { role } : {}) });
-        } else if (action === 'fill') {
-          if (steps.length >= MAX_APP_VERIFICATION_STEPS) {
-            exceededStepLimit = true;
-            break;
-          }
-          const value =
-            typeof rawStep.value === 'number' || typeof rawStep.value === 'boolean'
-              ? String(rawStep.value)
-              : sanitizeShortText(rawStep.value, 120);
-          if (!value) continue;
-          currentFilledValues.add(value.toLowerCase());
-          steps.push({ action: 'fill', target, value });
-        } else if (action === 'select') {
-          if (steps.length >= MAX_APP_VERIFICATION_STEPS) {
-            exceededStepLimit = true;
-            break;
-          }
-          const value =
-            typeof rawStep.value === 'number' ? String(rawStep.value) : sanitizeShortText(rawStep.value, 120);
-          if (!value) continue;
-          steps.push({ action: 'select', target, value });
-        } else if (action === 'toggle') {
-          if (steps.length >= MAX_APP_VERIFICATION_STEPS) {
-            exceededStepLimit = true;
-            break;
-          }
-          const normTarget = target.toLowerCase();
-          if (priorFilledValues.has(normTarget) && !currentFilledValues.has(normTarget)) {
-            dependsOnEarlierCheck = true;
-            break;
-          }
-          steps.push({ action: 'toggle', target });
-        }
-      }
-    }
-    if (dependsOnEarlierCheck || exceededStepLimit) continue;
-
-    const expect: AppRuntimeCheckExpectation[] = [];
-    if (Array.isArray(item.expect)) {
-      for (const rawExp of item.expect) {
-        if (expect.length >= MAX_APP_VERIFICATION_EXPECTATIONS) break;
-        if (!isRecord(rawExp) || typeof rawExp.kind !== 'string') continue;
-        const kind = rawExp.kind.trim().toLowerCase();
-        if (kind === 'text_visible') {
-          const text = sanitizeShortText(rawExp.text, 120);
-          if (text) expect.push({ kind: 'text_visible', text });
-        } else if (kind === 'text_absent') {
-          const text = sanitizeShortText(rawExp.text, 120);
-          if (text) expect.push({ kind: 'text_absent', text });
-        } else if (kind === 'element_visible') {
-          const target = sanitizeShortText(rawExp.target, 80);
-          if (!target) continue;
-          const role =
-            typeof rawExp.role === 'string' && ELEMENT_ROLES.has(rawExp.role as AppRuntimeElementRole)
-              ? (rawExp.role as AppRuntimeElementRole)
-              : undefined;
-          expect.push({ kind: 'element_visible', target, ...(role && role !== 'any' ? { role } : {}) });
-        } else if (kind === 'map_markers') {
-          const minCount =
-            typeof rawExp.minCount === 'number' && Number.isInteger(rawExp.minCount)
-              ? Math.max(1, Math.min(20, rawExp.minCount))
-              : 1;
-          expect.push({ kind: 'map_markers', minCount });
-        } else if (kind === 'dom_changed') {
-          expect.push({ kind: 'dom_changed' });
-        } else if (kind === 'no_alert_error') {
-          expect.push({ kind: 'no_alert_error' });
-        }
-      }
-    }
-
-    if (!expect.length) continue;
-    const rawOp = typeof item.expectedOperation === 'string' ? item.expectedOperation.trim().toLowerCase() : '';
-    const expectedOperation = CHECK_OPERATIONS.has(rawOp as AppRuntimeCheckOperation)
-      ? (rawOp as AppRuntimeCheckOperation)
-      : undefined;
-    const expectedModule =
-      typeof item.expectedModule === 'string' && item.expectedModule.trim().startsWith('https://')
-        ? item.expectedModule.trim().slice(0, 2048)
-        : undefined;
-    const expectedPath =
-      typeof item.expectedPath === 'string' && item.expectedPath.trim().length > 0
-        ? item.expectedPath.trim().slice(0, 120)
-        : undefined;
-    usedIds.add(id);
-    for (const v of currentFilledValues) priorFilledValues.add(v);
-    checks.push({
-      id,
-      description,
-      ...(expectedOperation ? { expectedOperation } : {}),
-      ...(expectedModule ? { expectedModule } : {}),
-      ...(expectedPath ? { expectedPath } : {}),
-      steps,
-      expect,
-    });
-  }
-
-  return checks;
+  return parseAppVerificationChecks(raw, { strict: false }).checks;
 }
 
 /** Sanitize and bound a verification summary crossing builder/network/job boundaries. */

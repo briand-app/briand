@@ -14,46 +14,8 @@ export default defineConfig({
       filename: 'sw.ts',
       injectRegister: false,
       registerType: 'prompt',
-      manifest: {
-        id: '/',
-        name: 'Briand',
-        short_name: 'Briand',
-        description: 'Your AI sidekick. Memories and data live in your own Enbox Node.',
-        start_url: '/',
-        scope: '/',
-        display: 'standalone',
-        background_color: '#fbf8f2',
-        theme_color: '#fbf8f2',
-        icons: [
-          { src: '/favicon.svg', sizes: 'any', type: 'image/svg+xml', purpose: 'any' },
-          { src: '/apple-touch-icon.png', sizes: '180x180', type: 'image/png', purpose: 'any' },
-        ],
-        share_target: {
-          action: '/share-target',
-          method: 'POST',
-          enctype: 'multipart/form-data',
-          params: {
-            title: 'title',
-            text: 'text',
-            url: 'url',
-            files: [
-              {
-                name: 'files',
-                accept: [
-                  'image/*',
-                  'application/pdf',
-                  'text/plain',
-                  'text/csv',
-                  'text/markdown',
-                  'application/json',
-                  'video/mp4',
-                  'video/webm',
-                ],
-              },
-            ],
-          },
-        },
-      },
+      // Single source of truth: public/manifest.webmanifest is copied to dist/ and precached via globPatterns.
+      manifest: false,
       injectManifest: {
         // The browser Enbox SDK intentionally makes the application chunk larger
         // than Workbox's default 2 MiB limit. It must be part of the offline shell.

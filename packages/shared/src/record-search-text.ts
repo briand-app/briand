@@ -1,4 +1,4 @@
-import { detectCredentialLeak, isSecretFieldKey } from './memory';
+import { computeRrfScores, detectCredentialLeak, isSecretFieldKey } from './memory';
 import { recordTitle } from './record-display';
 import { isRecord } from './record-schema';
 
@@ -117,17 +117,12 @@ export function fuseRecordRankings<T extends { id: string }>(
     if (!byId.has(item.id)) byId.set(item.id, { item, originalIndex: idx });
   });
 
-  const scores = new Map<string, number>();
-  lexical.forEach((item, idx) => {
-    if (!byId.has(item.id)) return;
-    scores.set(item.id, (scores.get(item.id) ?? 0) + 1 / (k + idx + 1));
-  });
-  const sortedSemantic = [...semanticRanked]
-    .filter(hit => byId.has(hit.id) && Number.isFinite(hit.score))
-    .sort((a, b) => b.score - a.score || a.id.localeCompare(b.id));
-  sortedSemantic.forEach((hit, idx) => {
-    scores.set(hit.id, (scores.get(hit.id) ?? 0) + 1 / (k + idx + 1));
-  });
+  const scores = computeRrfScores(
+    lexical.map(item => item.id),
+    semanticRanked,
+    byId,
+    k,
+  );
 
   return [...scores.entries()]
     .map(([id, score]) => ({ ...byId.get(id)!, score }))

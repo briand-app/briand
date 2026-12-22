@@ -1,7 +1,6 @@
-import { DatabaseSync } from 'node:sqlite';
+import type { DatabaseSync } from 'node:sqlite';
 import { randomUUID } from 'node:crypto';
-import { mkdirSync, chmodSync } from 'node:fs';
-import { dirname } from 'node:path';
+import { openSecureSqliteDatabase } from './sqlite.js';
 
 import type {
   UsageStatus,
@@ -234,15 +233,13 @@ export class UsageLedger {
   private readonly now: () => string;
   constructor(options: { path: string; now?: () => string }) {
     this.now = options.now ?? (() => new Date().toISOString());
-    if (options.path !== ':memory:') mkdirSync(dirname(options.path), { recursive: true, mode: 0o700 });
-    this.db = new DatabaseSync(options.path);
-    if (options.path !== ':memory:') chmodSync(options.path, 0o600);
+    this.db = openSecureSqliteDatabase(options.path, { synchronous: 'NORMAL', secureDelete: false });
     const version = this.db.prepare('PRAGMA user_version').get() as { user_version: number };
     if (version.user_version > 1) {
       this.db.close();
       throw new Error('The usage ledger schema is newer than this application.');
     }
-    this.db.exec(`PRAGMA journal_mode=WAL; PRAGMA synchronous=NORMAL; PRAGMA foreign_keys=ON; PRAGMA busy_timeout=5000;
+    this.db.exec(`
    CREATE TABLE IF NOT EXISTS usage_attempts(
     seq INTEGER PRIMARY KEY AUTOINCREMENT,id TEXT NOT NULL UNIQUE,account_id TEXT NOT NULL,operation_id TEXT NOT NULL,purpose TEXT NOT NULL,
     requested_model TEXT NOT NULL,actual_model TEXT,provider TEXT NOT NULL DEFAULT 'openrouter',streaming INTEGER NOT NULL,
@@ -527,14 +524,13 @@ export class UsageLedger {
       nextCursor: rows.length > limit ? String(rows[limit - 1].seq) : null,
     };
   }
-  summary(accountId: string, range: UsageRange & { purpose?: string } = {}): UsageSummary {
-    const { sql, args } = this.range(accountId, range);
+  private summarizeWhere(whereSql: string, args: unknown[], range: UsageRange): UsageSummary {
     const entries = (
       this.db
         .prepare(
-          `SELECT actual_model,started_at,status,reported_cost_decimal,input_tokens,output_tokens,cached_input_tokens,noncached_input_tokens,reasoning_tokens FROM usage_attempts WHERE ${sql} AND duplicate_of IS NULL ORDER BY seq`,
+          `SELECT actual_model,started_at,status,reported_cost_decimal,input_tokens,output_tokens,cached_input_tokens,noncached_input_tokens,reasoning_tokens FROM usage_attempts WHERE ${whereSql} ORDER BY seq`,
         )
-        .all(...args) as DbRow[]
+        .all(...(args as any[])) as DbRow[]
     ).map(
       row =>
         ({
@@ -568,16 +564,22 @@ export class UsageLedger {
       byDay: [...days].map(([date, rows]) => ({ date, ...totals(rows) })),
     };
   }
+  private decimalCostToMicros(totalCostUsd: string | null): number {
+    if (!totalCostUsd) return 0;
+    const n = Number(totalCostUsd);
+    return Number.isFinite(n) && n > 0 ? Math.round(n * 1_000_000) : 0;
+  }
+  summary(accountId: string, range: UsageRange & { purpose?: string } = {}): UsageSummary {
+    const { sql, args } = this.range(accountId, range);
+    return this.summarizeWhere(`${sql} AND duplicate_of IS NULL`, args, range);
+  }
   accountSpentMicros(accountId: string): number {
     const rows = this.db
       .prepare(
         `SELECT reported_cost_decimal FROM usage_attempts WHERE account_id=? AND duplicate_of IS NULL AND reported_cost_decimal IS NOT NULL`,
       )
       .all(bounded(accountId, 'account', 2048)) as Array<{ reported_cost_decimal: string }>;
-    const sum = sumReportedCosts(rows.map(r => r.reported_cost_decimal));
-    if (!sum) return 0;
-    const n = Number(sum);
-    return Number.isFinite(n) && n > 0 ? Math.round(n * 1_000_000) : 0;
+    return this.decimalCostToMicros(sumReportedCosts(rows.map(r => r.reported_cost_decimal)));
   }
   accountPurposeSummary(accountId: string, range: { from?: string; to?: string } = {}) {
     const totalSpentMicros = this.accountSpentMicros(accountId);
@@ -611,15 +613,9 @@ export class UsageLedger {
         periodCosts.push(row.reported_cost_decimal);
       }
     }
-    const toMicros = (decimals: string[]) => {
-      const s = sumReportedCosts(decimals);
-      if (!s) return 0;
-      const n = Number(s);
-      return Number.isFinite(n) && n > 0 ? Math.round(n * 1_000_000) : 0;
-    };
     return {
       totalSpentMicros,
-      periodSpentMicros: toMicros(periodCosts),
+      periodSpentMicros: this.decimalCostToMicros(sumReportedCosts(periodCosts)),
       periodInputTokens,
       periodOutputTokens,
       periodCalls: rows.length,
@@ -631,7 +627,7 @@ export class UsageLedger {
           calls: b.calls,
           inputTokens: b.inputTokens,
           outputTokens: b.outputTokens,
-          spentMicros: toMicros(b.costs),
+          spentMicros: this.decimalCostToMicros(sumReportedCosts(b.costs)),
         }))
         .sort((a, b) => b.spentMicros - a.spentMicros || b.calls - a.calls),
     };
@@ -650,8 +646,7 @@ export class UsageLedger {
         )
         .all(r.account_id) as Array<{ reported_cost_decimal: string }>;
       const totalCostUsd = sumReportedCosts(costRows.map(c => c.reported_cost_decimal));
-      const n = totalCostUsd ? Number(totalCostUsd) : 0;
-      const spentMicros = Number.isFinite(n) && n > 0 ? Math.round(n * 1_000_000) : 0;
+      const spentMicros = this.decimalCostToMicros(totalCostUsd);
       spentMap.set(r.account_id, spentMicros);
       return {
         accountId: r.account_id,
@@ -679,44 +674,7 @@ export class UsageLedger {
       clauses.push('started_at<?');
       args.push(timestamp(range.to));
     }
-    const entries = (
-      this.db
-        .prepare(
-          `SELECT actual_model,started_at,status,reported_cost_decimal,input_tokens,output_tokens,cached_input_tokens,noncached_input_tokens,reasoning_tokens FROM usage_attempts WHERE ${clauses.join(' AND ')} ORDER BY seq`,
-        )
-        .all(...args) as DbRow[]
-    ).map(
-      row =>
-        ({
-          actualModel: row.actual_model,
-          startedAt: row.started_at,
-          status: row.status,
-          reportedCostDecimal: row.reported_cost_decimal,
-          inputTokens: row.input_tokens,
-          outputTokens: row.output_tokens,
-          cachedInputTokens: row.cached_input_tokens,
-          nonCachedInputTokens: row.noncached_input_tokens,
-          reasoningTokens: row.reasoning_tokens,
-        }) as SummaryEntry,
-    );
-    const models = new Map<string | null, SummaryEntry[]>(),
-      days = new Map<string, SummaryEntry[]>();
-    for (const entry of entries) {
-      let model = models.get(entry.actualModel);
-      if (!model) models.set(entry.actualModel, (model = []));
-      model.push(entry);
-      const day = entry.startedAt.slice(0, 10);
-      let daily = days.get(day);
-      if (!daily) days.set(day, (daily = []));
-      daily.push(entry);
-    }
-    return {
-      ...totals(entries),
-      from: range.from ? timestamp(range.from) : null,
-      to: range.to ? timestamp(range.to) : null,
-      byModel: [...models].map(([actualModel, rows]) => ({ actualModel, ...totals(rows) })),
-      byDay: [...days].map(([date, rows]) => ({ date, ...totals(rows) })),
-    };
+    return this.summarizeWhere(clauses.join(' AND '), args, range);
   }
   listRecent(options: UsageRange & { accountId?: string; limit?: number } = {}): UsageEntry[] {
     const args: any[] = [];

@@ -2,7 +2,7 @@ import assert from 'node:assert/strict';
 import test from 'node:test';
 import { findModule } from '@briand/shared/module-directory';
 import { validateImportedSchema } from './schema-validation.js';
-import { MAX_CAPTURE_BATCH_RECORDS, MAX_CAPTURE_CANDIDATES, validateCaptureInput } from './capture-service.js';
+import { MAX_CAPTURE_BATCH_RECORDS, MAX_CAPTURE_CANDIDATES, validateCaptureInput } from './capture/index.js';
 import { buildGeocodeQueries, clearGeocodeCache, geocodePublicPlaces, MAX_GEOCODE_QUERIES } from './geocode.js';
 
 test('buildGeocodeQueries prioritizes concise street+locality queries, strips noise, and never degenerates to bare city/ZIP', () => {

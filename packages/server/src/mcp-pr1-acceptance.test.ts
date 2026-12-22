@@ -13,120 +13,22 @@ import {
   parseWalletConnectUri,
   postRelayHandshake,
 } from '@enbox/connect';
-import { DidJwk } from '@enbox/dids';
 import { Enbox } from '@enbox/api';
-import type {
-  DidRpcRequest,
-  DidRpcResponse,
-  DwnReplicationApplyRequest,
-  DwnRpcRequest,
-  DwnRpcResponse,
-  EnboxRpc,
-  ServerInfo,
-} from '@enbox/dwn-clients';
-import { DataStream, type GenericMessage, type ReplicationApplyResult } from '@enbox/dwn-sdk-js';
-import type { InferenceChallenge } from '@briand/shared/auth-contract';
 import { AssistantProtocol, ASSISTANT_PROTOCOL_URI } from '@briand/shared/protocol';
 import { canonicalJson } from '@briand/shared/record-schema';
-import { syntheticAccountGrant, syntheticAccountProof } from '@briand/shared/synthetic-account';
 import { createApp } from './app.js';
 import { BackgroundJobLedger } from './background-jobs.js';
 import { InferenceAuth } from './inference-auth.js';
 import { MemoryMcpServer } from './mcp/mcp-server.js';
+import { createInProcessDwnRpc } from './test-support/background-dwn-harness.js';
+import { createStubInference, generateResult } from './test-support/background-workspace-harness.js';
+import { mintBrowserToken, startHttpServer } from './test-support/http-test-harness.js';
 import { InMemoryMcpStore } from './test-support/in-memory-mcp-store.js';
 import { MCP_TOOL_INPUT_SCHEMAS, validateMcpToolArguments } from './mcp/tool-contracts.js';
 import { computeS256CodeChallenge, OAuthIssuer } from './wallet-oauth/oidc-issuer.js';
 import { WalletTransactionStore } from './wallet-oauth/wallet-transactions.js';
 
 const TEST_MASTER_KEY = 'pr1-acceptance-master-key-minimum-32-bytes!!';
-
-async function toDataStream(data: unknown): Promise<ReadableStream<Uint8Array> | undefined> {
-  if (data === undefined || data === null) return undefined;
-  if (data instanceof Uint8Array) return DataStream.fromBytes(data);
-  if (data instanceof ArrayBuffer) return DataStream.fromBytes(new Uint8Array(data));
-  if (typeof Blob !== 'undefined' && data instanceof Blob)
-    return DataStream.fromBytes(new Uint8Array(await data.arrayBuffer()));
-  if (typeof data === 'string') return DataStream.fromBytes(new TextEncoder().encode(data));
-  return DataStream.fromBytes(await DataStream.toBytes(data as ReadableStream<Uint8Array>));
-}
-
-function createInProcessDwnRpc(harness: PlatformAgentTestHarness): EnboxRpc {
-  return {
-    get transportProtocols() {
-      return ['http:', 'https:'];
-    },
-    async sendDwnRequest(request: DwnRpcRequest): Promise<DwnRpcResponse> {
-      const msg =
-        request.message && typeof (request.message as { toJSON?: () => unknown }).toJSON === 'function'
-          ? (() => {
-              const s = (request.message as { toJSON: () => unknown }).toJSON();
-              return (typeof s === 'string' ? JSON.parse(s) : s) as GenericMessage;
-            })()
-          : (structuredClone(request.message) as GenericMessage);
-      const dataStream = await toDataStream(request.data);
-      return (await harness.dwn.processMessage(
-        request.targetDid,
-        msg,
-        dataStream ? { dataStream } : undefined,
-      )) as DwnRpcResponse;
-    },
-    async applyReplicatedMessage(request: DwnReplicationApplyRequest): Promise<ReplicationApplyResult> {
-      const msg =
-        request.message && typeof (request.message as { toJSON?: () => unknown }).toJSON === 'function'
-          ? (() => {
-              const s = (request.message as { toJSON: () => unknown }).toJSON();
-              return (typeof s === 'string' ? JSON.parse(s) : s) as GenericMessage;
-            })()
-          : (structuredClone(request.message) as GenericMessage);
-      const dataStream = await toDataStream(request.data);
-      return harness.dwn.applyReplicatedMessage(request.targetDid, msg, {
-        ...(dataStream ? { dataStream } : {}),
-        ...(request.ancestryOnly ? { ancestryOnly: true } : {}),
-      });
-    },
-    async sendDidRequest(_request: DidRpcRequest): Promise<DidRpcResponse> {
-      return { ok: false, status: { code: 501, message: 'Not implemented in test harness' } };
-    },
-    async getServerInfo(dwnUrl: string): Promise<ServerInfo> {
-      return {
-        maxFileSize: 10 * 1024 * 1024,
-        registrationRequirements: [],
-        server: 'in-process',
-        sdkVersion: '0.5.1',
-        url: dwnUrl,
-        version: '0.5.1',
-        webSocketSupport: false,
-      };
-    },
-    async close(): Promise<void> {},
-  };
-}
-
-async function mintBrowserToken(
-  baseUrl: string,
-  ownerDid: Awaited<ReturnType<PlatformAgentTestHarness['createIdentity']>>['did'],
-): Promise<string> {
-  const delegateDid = await DidJwk.create();
-  const signer = await delegateDid.getSigner();
-  const account = await syntheticAccountGrant(delegateDid.uri, { owner: ownerDid, management: true });
-  const chalRes = await fetch(`${baseUrl}/api/auth/challenge`, {
-    method: 'POST',
-    headers: { Origin: 'http://127.0.0.1:5173', 'Content-Type': 'application/json' },
-    body: JSON.stringify({}),
-  });
-  assert.equal(chalRes.status, 200);
-  const cookie = (chalRes.headers.get('set-cookie') || '').split(';')[0];
-  const chal = (await chalRes.json()) as InferenceChallenge;
-  const proofBody = await syntheticAccountProof(chal, delegateDid.uri, account, data => signer.sign({ data }));
-  const sessRes = await fetch(`${baseUrl}/api/auth/session`, {
-    method: 'POST',
-    headers: { Origin: 'http://127.0.0.1:5173', Cookie: cookie, 'Content-Type': 'application/json' },
-    body: JSON.stringify(proofBody),
-  });
-  assert.equal(sessRes.status, 200);
-  const sess = (await sessRes.json()) as { token: string };
-  return sess.token;
-}
 
 async function approveWalletTransaction(
   walletUri: string,
@@ -268,31 +170,24 @@ test('PR1: verified upgrade confirmation pauses unauthenticated upgrades, hides 
         secure: false,
       }),
       oauthIssuer: issuer,
-      inference: {
+      inference: createStubInference({
         model: 'fixture',
-        generate: async () => ({
-          content: '{}',
-          reasoningDetails: [],
-          usage: { promptTokens: 1, completionTokens: 1, totalTokens: 2 },
-          finishReason: 'stop',
-        }),
+        generate: async () => generateResult('{}'),
         run: async () => {
           throw new Error('unused');
         },
-      },
+      }),
     });
     return app;
   };
 
   let app = makeServer(oauthIssuer);
-  let http = app.listen(0, '127.0.0.1');
-  await new Promise<void>(r => http.once('listening', r));
-  let baseUrl = `http://127.0.0.1:${(http.address() as { port: number }).port}`;
+  let started = await startHttpServer(app);
+  let { baseUrl } = started;
 
   const restartServer = async () => {
-    http.closeAllConnections();
-    await new Promise<void>(r => http.close(() => r()));
-    app.locals.closeInference();
+    started.server.closeAllConnections();
+    await started.close();
     oauthIssuer.close();
     oauthIssuer = new OAuthIssuer({
       dbPath,
@@ -301,9 +196,8 @@ test('PR1: verified upgrade confirmation pauses unauthenticated upgrades, hides 
       defaultDwnEndpoints: ['https://dwn.example.test'],
     });
     app = makeServer(oauthIssuer);
-    http = app.listen(0, '127.0.0.1');
-    await new Promise<void>(r => http.once('listening', r));
-    baseUrl = `http://127.0.0.1:${(http.address() as { port: number }).port}`;
+    started = await startHttpServer(app);
+    baseUrl = started.baseUrl;
   };
 
   try {
@@ -311,8 +205,8 @@ test('PR1: verified upgrade confirmation pauses unauthenticated upgrades, hides 
       client_name: 'Test Upgrade Client',
       redirect_uris: ['http://127.0.0.1:9999/callback'],
     });
-    const aliceToken = await mintBrowserToken(baseUrl, alice.did);
-    const bobToken = await mintBrowserToken(baseUrl, bob.did);
+    const aliceToken = (await mintBrowserToken(baseUrl, { owner: alice.did })).token;
+    const bobToken = (await mintBrowserToken(baseUrl, { owner: bob.did })).token;
 
     // 1. First connection HTML pre-checks sane opt-out defaults and keeps high-impact opt-in scopes unchecked
     const verifier = randomBytes(32).toString('base64url');
@@ -707,7 +601,7 @@ test('PR1: verified upgrade confirmation pauses unauthenticated upgrades, hides 
 
     // 7. Re-review Finding #3: explicitly empty allowedMemoryScopes stays empty across
     // initial upgrade HTML render, polling JS, unedited upgrade POST, and subsequent memory request.
-    const aliceToken2 = await mintBrowserToken(baseUrl, alice.did);
+    const aliceToken2 = (await mintBrowserToken(baseUrl, { owner: alice.did })).token;
     await oauthIssuer.connectController.upsertConnectorEntry({
       ownerDid: alice.did.uri,
       clientId: client.clientId,
@@ -829,9 +723,8 @@ test('PR1: verified upgrade confirmation pauses unauthenticated upgrades, hides 
       'memory-only edit applies delta over saved kinds',
     );
   } finally {
-    http.closeAllConnections();
-    await new Promise<void>(r => http.close(() => r()));
-    app.locals.closeInference();
+    started.server.closeAllConnections();
+    await started.close();
     oauthIssuer.close();
     aliceEnbox.close();
     await (h.agent as EnboxUserAgent).shutdown({ syncStopTimeoutMs: 250 });
@@ -1005,22 +898,15 @@ test('PR1: host-compatible memory_propose schema, key-only rejection across all 
     origin: 'http://127.0.0.1:5173',
     auth: new InferenceAuth({ audience: 'http://127.0.0.1:5173' }),
     oauthIssuer: issuer,
-    inference: {
+    inference: createStubInference({
       model: 'fixture',
-      generate: async () => ({
-        content: '{}',
-        reasoningDetails: [],
-        usage: { promptTokens: 1, completionTokens: 1, totalTokens: 2 },
-        finishReason: 'stop',
-      }),
+      generate: async () => generateResult('{}'),
       run: async () => {
         throw new Error('unused');
       },
-    },
+    }),
   });
-  const http = app.listen(0, '127.0.0.1');
-  await new Promise<void>(r => http.once('listening', r));
-  const baseUrl = `http://127.0.0.1:${(http.address() as { port: number }).port}`;
+  const { server: http, baseUrl, close: closeServer } = await startHttpServer(app);
 
   try {
     const entry = await issuer.connectController.upsertConnectorEntry({
@@ -1180,8 +1066,7 @@ test('PR1: host-compatible memory_propose schema, key-only rejection across all 
     assert.equal(cleanStore.memories.length, 0, 'overflow mi:<sha256> collision must stage zero memories');
   } finally {
     http.closeAllConnections();
-    await new Promise<void>(r => http.close(() => r()));
-    app.locals.closeInference();
+    await closeServer();
     issuer.close();
   }
 });

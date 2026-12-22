@@ -1,4 +1,4 @@
-import { useCallback, useEffect, useRef, useState } from 'react';
+import { useCallback, useEffect, useMemo, useRef, useState } from 'react';
 import {
   Download,
   ExternalLink,
@@ -12,32 +12,24 @@ import {
   X,
 } from 'lucide-react';
 import { APPS_PROTOCOL_URI } from '@briand/shared/workspace-protocol';
-import type { PersonalApp, PersonalAppSuggestion, PersonalAppVersion } from '@briand/shared/personal-apps';
+import type { PersonalApp, PersonalAppVersion } from '@briand/shared/personal-apps';
 import type { BackgroundJob, BackgroundSchedule } from '@briand/shared/background-jobs';
 import { browserProtocols, browserData } from '../enbox-client';
 import { apiCredentials, apiUrl, authHeaders } from '../api';
 import { backgroundApi, browserBackground } from '../background-client';
+import { httpsHostname } from '../format';
 import { ensureGatewaySession, retrySignInNow } from '../inference-auth';
 import { BriandMark } from '../shared/BriandMark';
 import { appLibraryStatus, describeVerification } from '../job-progress';
 import AppPreview from './AppPreview';
 import { AppBuildCard } from './ContextApp';
 import AppCreator, { draftFromApp, type AppDraft } from './AppCreator';
-import AppDialog from '../shared/AppDialog';
 import ShareAppDialog, { buildShareAppUrls } from './ShareAppDialog';
 import { mergeJobs, watchChanges } from '../change-stream';
+import { dismissSharedSuggestion, refreshSharedApps, useSharedApps } from '../workspace-stores';
 import { withApprovalReason } from '../wallet-approval';
-import { InitialTile, errorCodeOf, errorText, isEntitlementErrorCode } from '../shared/ui';
+import { InitialTile, Modal, errorCodeOf, errorText, isEntitlementErrorCode } from '../shared/ui';
 import './apps.css';
-
-function publishedHostname(url?: string): string | undefined {
-  if (!url || !url.startsWith('https://')) return undefined;
-  try {
-    return new URL(url).hostname;
-  } catch {
-    return undefined;
-  }
-}
 
 export default function PersonalAppsPanel({
   connected,
@@ -52,15 +44,21 @@ export default function PersonalAppsPanel({
   onActivity(): void;
   onOpenSettings?(): void;
 }) {
-  const [apps, setApps] = useState<PersonalApp[]>([]);
-  const [suggestions, setSuggestions] = useState<PersonalAppSuggestion[]>([]);
+  const sharedApps = useSharedApps(ownerDid, connected && Boolean(ownerDid));
+  const apps = sharedApps.apps;
+  const accessRequired = sharedApps.accessRequired;
+  const loading = !sharedApps.loaded;
+  const suggestions = useMemo(
+    () => sharedApps.suggestions.filter(suggestion => !sharedApps.dismissedIds.includes(suggestion.suggestionId)),
+    [sharedApps.suggestions, sharedApps.dismissedIds],
+  );
   const [modules, setModules] = useState<Array<{ protocol: string; label: string }>>([]);
   const [jobs, setJobs] = useState<BackgroundJob[]>([]);
-  const [error, setError] = useState('');
-  const [errorCode, setErrorCode] = useState<string | undefined>();
+  const [actionError, setActionError] = useState('');
+  const [actionErrorCode, setActionErrorCode] = useState<string | undefined>();
+  const error = actionError || sharedApps.error;
+  const errorCode = actionError ? actionErrorCode : sharedApps.errorCode;
   const [previewError, setPreviewError] = useState('');
-  const [loading, setLoading] = useState(true);
-  const [accessRequired, setAccessRequired] = useState(false);
   const [busy, setBusy] = useState('');
   const [form, setForm] = useState<AppDraft>();
   const [selected, setSelected] = useState<PersonalApp>();
@@ -101,92 +99,73 @@ export default function PersonalAppsPanel({
   const [previewVersion, setPreviewVersion] = useState<string>();
   const [refreshSchedule, setRefreshSchedule] = useState<BackgroundSchedule | null>(null);
   const [refreshInterval, setRefreshInterval] = useState('off');
-  const refreshInFlightRef = useRef<Promise<PersonalApp[] | undefined> | undefined>(undefined);
-  const refreshDirtyRef = useRef(false);
-  const refresh = useCallback(async (): Promise<PersonalApp[] | undefined> => {
-    if (!connected || !ownerDid) return undefined;
-    if (refreshInFlightRef.current) {
-      refreshDirtyRef.current = true;
-      return refreshInFlightRef.current;
+
+  const refreshJobs = useCallback(async () => {
+    if (!connected || !ownerDid) return;
+    try {
+      const work = await browserBackground.jobs();
+      if (browserData.getSnapshot().did !== ownerDid) return;
+      setJobs(previous =>
+        mergeJobs(
+          previous.filter(job => work.some(item => item.id === job.id)),
+          work,
+        ),
+      );
+    } catch {
+      /* errors surface through sharedApps */
     }
-    let promise!: Promise<PersonalApp[] | undefined>;
-    promise = (async () => {
-      let latestApps: PersonalApp[] | undefined;
-      try {
-        let first = true;
-        while (first || refreshDirtyRef.current) {
-          first = false;
-          refreshDirtyRef.current = false;
-          // Clear previous iteration's result so a failing trailing refresh never returns stale apps to openShare.
-          latestApps = undefined;
-          const [data, work] = await Promise.all([
-            backgroundApi<{ apps: PersonalApp[]; suggestions: PersonalAppSuggestion[]; accessRequired?: boolean }>(
-              '/apps',
-            ),
-            browserBackground.jobs(),
-          ]);
-          if (browserData.getSnapshot().did !== ownerDid) return undefined;
-          const dismissed = (await browserData.readLocalState<string[]>(ownerDid, 'dismissed-app-suggestions')) ?? [];
-          if (browserData.getSnapshot().did !== ownerDid) return undefined;
-          latestApps = data.apps;
-          setApps(data.apps);
-          setSuggestions(data.suggestions.filter(suggestion => !dismissed.includes(suggestion.suggestionId)));
-          setAccessRequired(data.accessRequired === true);
-          setSelected(current => {
-            if (!current) return undefined;
-            const fresh = data.apps.find(item => item.appId === current.appId);
-            if (!fresh) {
-              setVersions([]);
-              setPreviewVersion(undefined);
-              setPreviewError('');
-              setRefreshSchedule(null);
-              setRefreshInterval('off');
-              return undefined;
-            }
-            return fresh;
-          });
-          setSharingApp(current => {
-            if (!current) return undefined;
-            const fresh = data.apps.find(item => item.appId === current.appId);
-            // Close if deleted, unpublished, or published version changed under the open dialog.
-            return fresh &&
-              fresh.publishedVersion &&
-              fresh.publishedUrl &&
-              fresh.publishedVersion === current.publishedVersion
-              ? fresh
-              : undefined;
-          });
-          setJobs(previous =>
-            mergeJobs(
-              previous.filter(job => work.some(item => item.id === job.id)),
-              work,
-            ),
-          );
-          setError('');
-          setErrorCode(undefined);
-          if (linkedApp.current && !data.accessRequired) {
-            const requested = data.apps.find(app => app.appId === linkedApp.current);
-            if (requested) setSelected(requested);
-            else setError('This app is unavailable to the connected wallet.');
-            linkedApp.current = null;
-          }
-        }
-        return latestApps;
-      } catch (error) {
-        setError(errorText(error));
-        setErrorCode(errorCodeOf(error));
-        return undefined;
-      } finally {
-        setLoading(false);
-        if (refreshInFlightRef.current === promise) refreshInFlightRef.current = undefined;
-      }
-    })();
-    refreshInFlightRef.current = promise;
-    return promise;
   }, [connected, ownerDid]);
+
+  const refresh = useCallback(async () => {
+    if (!connected || !ownerDid) return undefined;
+    const [freshState] = await Promise.all([refreshSharedApps(ownerDid), refreshJobs()]);
+    return freshState;
+  }, [connected, ownerDid, refreshJobs]);
+
+  useEffect(() => {
+    if (!sharedApps.loaded || sharedApps.error) return;
+    setSelected(current => {
+      if (!current) return undefined;
+      const fresh = sharedApps.apps.find(item => item.appId === current.appId);
+      if (!fresh) {
+        setVersions([]);
+        setPreviewVersion(undefined);
+        setPreviewError('');
+        setRefreshSchedule(null);
+        setRefreshInterval('off');
+        return undefined;
+      }
+      return fresh;
+    });
+    setSharingApp(current => {
+      if (!current) return undefined;
+      const fresh = sharedApps.apps.find(item => item.appId === current.appId);
+      // Close if deleted, unpublished, or published version changed under the open dialog.
+      return fresh &&
+        fresh.publishedVersion &&
+        fresh.publishedUrl &&
+        fresh.publishedVersion === current.publishedVersion
+        ? fresh
+        : undefined;
+    });
+    if (linkedApp.current && !sharedApps.accessRequired) {
+      const requested = sharedApps.apps.find(app => app.appId === linkedApp.current);
+      if (requested) setSelected(requested);
+      else setActionError('This app is unavailable to the connected wallet.');
+      linkedApp.current = null;
+    }
+  }, [sharedApps.apps, sharedApps.loaded, sharedApps.accessRequired, sharedApps.error]);
+
   const openShare = async (app: PersonalApp) => {
-    const freshApps = await refresh();
-    const fresh = freshApps?.find(item => item.appId === app.appId);
+    if (!ownerDid) return;
+    setActionError('');
+    setActionErrorCode(undefined);
+    const freshState = await refreshSharedApps(ownerDid);
+    if (!freshState || freshState.error || freshState.accessRequired) {
+      setSharingApp(undefined);
+      return;
+    }
+    const fresh = freshState.apps.find(item => item.appId === app.appId);
     if (fresh && fresh.publishedVersion && fresh.publishedUrl && buildShareAppUrls(fresh.publishedUrl)) {
       setSharingApp(fresh);
     } else {
@@ -206,24 +185,19 @@ export default function PersonalAppsPanel({
       active = false;
     };
   }, [connected, ownerDid]);
-  // Stay current with both app library writes and live background build/publish job updates.
+  // Stay current with live background build/publish job updates (apps SSE is owned by useSharedApps).
   useEffect(() => {
-    void refresh();
+    void refreshJobs();
     if (!connected || !ownerDid) return;
-    const stopApps = watchChanges(ownerDid, 'apps', () => void refresh());
-    const stopJobs = watchChanges(ownerDid, 'jobs', detail => {
+    return watchChanges(ownerDid, 'jobs', detail => {
       const pushed = detail?.jobs;
       if (!pushed) {
-        void refresh();
+        void refreshJobs();
         return;
       }
       setJobs(previous => mergeJobs(previous, pushed));
     });
-    return () => {
-      stopApps();
-      stopJobs();
-    };
-  }, [refresh, connected, ownerDid]);
+  }, [refreshJobs, connected, ownerDid]);
   useEffect(() => {
     if (!selected) return;
     let active = true;
@@ -264,8 +238,8 @@ export default function PersonalAppsPanel({
     setBusy(key);
     if (selected) setPreviewError('');
     else {
-      setError('');
-      setErrorCode(undefined);
+      setActionError('');
+      setActionErrorCode(undefined);
     }
     try {
       await work();
@@ -273,8 +247,8 @@ export default function PersonalAppsPanel({
     } catch (error) {
       if (selected) setPreviewError(errorText(error));
       else {
-        setError(errorText(error));
-        setErrorCode(errorCodeOf(error));
+        setActionError(errorText(error));
+        setActionErrorCode(errorCodeOf(error));
       }
     } finally {
       setBusy('');
@@ -283,20 +257,7 @@ export default function PersonalAppsPanel({
   const dismiss = (id: string) =>
     action(id, async () => {
       if (!ownerDid) return;
-      if (accessRequired) {
-        const previous = (await browserData.readLocalState<string[]>(ownerDid, 'dismissed-app-suggestions')) ?? [];
-        await browserData.writeLocalState(
-          ownerDid,
-          'dismissed-app-suggestions',
-          [...new Set([...previous, id])].slice(-100),
-        );
-        return;
-      }
-      await browserBackground.ensureReady([APPS_PROTOCOL_URI], 'write');
-      await backgroundApi(`/suggestions/${encodeURIComponent(id)}/dismiss`, {
-        method: 'POST',
-        body: JSON.stringify({ requestId: crypto.randomUUID() }),
-      });
+      await dismissSharedSuggestion(ownerDid, id, accessRequired);
     });
   const created = (job: BackgroundJob) => {
     setForm(undefined);
@@ -478,7 +439,7 @@ export default function PersonalAppsPanel({
                 const job = jobs.find(job => job.id === app.buildJobId);
                 const state = appLibraryStatus(app, job);
                 const url = app.publishedUrl?.startsWith('https://') ? app.publishedUrl : undefined;
-                const host = publishedHostname(url);
+                const host = httpsHostname(url);
                 const names = app.manifest.bindings.map(binding => labels.get(binding.module) ?? binding.module);
                 const sourceCount = app.manifest.dataSources.length;
                 const activeJob =
@@ -651,12 +612,13 @@ export default function PersonalAppsPanel({
         />
       )}
       {selected && (
-        <AppDialog
+        <Modal
+          workspace
           title={selected.name}
           closeLabel="Close app preview"
           className="app-preview-modal"
           onClose={closePreview}
-          busy={!!busy}
+          closeDisabled={!!busy}
         >
           <div className="app-version-toolbar">
             {versions.length > 1 && (
@@ -889,7 +851,7 @@ export default function PersonalAppsPanel({
               </div>
             )}
           </details>
-        </AppDialog>
+        </Modal>
       )}
       {sharingApp && ownerDid && sharingApp.publishedUrl && (
         <ShareAppDialog
@@ -906,11 +868,12 @@ export default function PersonalAppsPanel({
         />
       )}
       {confirmDelete && (
-        <AppDialog
+        <Modal
+          workspace
           title={`Delete ${confirmDelete.name}?`}
           closeLabel="Cancel delete"
           className="app-delete-modal"
-          busy={busy === `delete:${confirmDelete.appId}`}
+          closeDisabled={busy === `delete:${confirmDelete.appId}`}
           onClose={() => {
             if (busy !== `delete:${confirmDelete.appId}`) {
               setConfirmDelete(undefined);
@@ -919,9 +882,9 @@ export default function PersonalAppsPanel({
           }}
         >
           <p className="app-delete-copy">This removes the app and its versions from your Briand library.</p>
-          {publishedHostname(confirmDelete.publishedUrl) && (
+          {httpsHostname(confirmDelete.publishedUrl) && (
             <p className="app-delete-copy">
-              Its published link (<code>{publishedHostname(confirmDelete.publishedUrl)}</code>) will be taken offline
+              Its published link (<code>{httpsHostname(confirmDelete.publishedUrl)}</code>) will be taken offline
               immediately.
             </p>
           )}
@@ -955,7 +918,7 @@ export default function PersonalAppsPanel({
               {busy === `delete:${confirmDelete.appId}` ? 'Deleting…' : 'Delete app'}
             </button>
           </div>
-        </AppDialog>
+        </Modal>
       )}
     </section>
   );

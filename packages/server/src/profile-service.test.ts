@@ -3,7 +3,6 @@ import test, { mock } from 'node:test';
 import { mkdtemp, rm } from 'node:fs/promises';
 import { tmpdir } from 'node:os';
 import { join } from 'node:path';
-import { Readable } from 'node:stream';
 import { Enbox, defineApplicationManifest, getApplicationModuleRequests } from '@enbox/api';
 import { EnboxUserAgent, executeConnectApproval } from '@enbox/agent';
 import { PlatformAgentTestHarness } from '@enbox/agent/test';
@@ -19,6 +18,7 @@ import {
   REAL_NAME_SLOT_KEY,
   validateProfileInput,
 } from '@briand/web/profile-service';
+import { toDataStream } from './test-support/background-dwn-harness.js';
 
 test('detects placeholder display names and newly-created profiles accurately', () => {
   assert.equal(isPlaceholderDisplayName(''), true);
@@ -178,12 +178,7 @@ test('BrowserProfileService loads, creates, and updates singleton profile, image
     EnboxRpcClient.prototype,
     'sendDwnRequest',
     async (request: Parameters<EnboxRpcClient['sendDwnRequest']>[0]) => {
-      const dataStream =
-        request.data === undefined
-          ? undefined
-          : request.data instanceof Readable
-            ? (Readable.toWeb(request.data) as ReadableStream<Uint8Array>)
-            : new Response(request.data).body!;
+      const dataStream = await toDataStream(request.data);
       return harness.dwn.processMessage(request.targetDid, request.message, { dataStream });
     },
   );
@@ -360,17 +355,13 @@ test('BrowserProfileService observes and syncs wallet-created placeholder profil
     agentStores: 'memory',
     testDataLocation: delegateDir,
   });
-  const toDataStream = (data: unknown) =>
-    data === undefined
-      ? undefined
-      : data instanceof Readable
-        ? (Readable.toWeb(data) as ReadableStream<Uint8Array>)
-        : new Response(data as BodyInit).body!;
   const rpc = mock.method(
     EnboxRpcClient.prototype,
     'sendDwnRequest',
     async (request: Parameters<EnboxRpcClient['sendDwnRequest']>[0]) =>
-      ownerHarness.dwn.processMessage(request.targetDid, request.message, { dataStream: toDataStream(request.data) }),
+      ownerHarness.dwn.processMessage(request.targetDid, request.message, {
+        dataStream: await toDataStream(request.data),
+      }),
   );
   const rpcApply = mock.method(
     EnboxRpcClient.prototype,
@@ -380,7 +371,7 @@ test('BrowserProfileService observes and syncs wallet-created placeholder profil
         request.targetDid,
         request.message as Parameters<typeof ownerHarness.dwn.applyReplicatedMessage>[1],
         {
-          dataStream: toDataStream(request.data),
+          dataStream: await toDataStream(request.data),
           ...(request.ancestryOnly ? { ancestryOnly: true } : {}),
         },
       ),

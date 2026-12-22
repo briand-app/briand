@@ -1,4 +1,3 @@
-import { createHash } from 'node:crypto';
 import type { Enbox } from '@enbox/api';
 import {
   SessionDocument,
@@ -8,25 +7,18 @@ import {
   type SessionSnapshot,
 } from '@briand/shared/session-crdt';
 import {
-  MAX_SESSION_DELTA_BYTES,
-  SESSION_PROTOCOL_URI,
+  isSessionDeltaRecord,
+  isValidSessionAnchorRecord,
+  isValidSessionDeltaFrame,
+  isValidSessionIdentifier,
+  MAX_SESSION_ANCHORS,
+  MAX_SESSION_ANCHORS_PER_CONVERSATION,
+  MAX_SESSION_BYTES_PER_CONVERSATION,
+  MAX_SESSION_DELTAS_PER_CONVERSATION,
+  SESSION_QUERY_PAGE_LIMIT,
   SessionProtocol,
-  type SessionAnchorData,
+  sessionConversationKey,
 } from '@briand/shared/session-protocol';
-
-const MAX_SESSION_ANCHORS = 10_000;
-const MAX_SESSION_DELTAS_PER_CONVERSATION = 10_000;
-const MAX_SESSION_BYTES_PER_CONVERSATION = 16 * 1024 * 1024;
-
-function isValidIdentifier(value: unknown): value is string {
-  return typeof value === 'string' && value.length > 0 && value.length <= 256 && !/[\u0000-\u001f\u007f]/.test(value);
-}
-
-export function sessionConversationKey(ownerDid: string, conversationId: string): string {
-  return createHash('sha256')
-    .update(JSON.stringify([ownerDid, conversationId]))
-    .digest('hex');
-}
 
 export function isPermissionError(error: unknown): boolean {
   const err = error as
@@ -66,7 +58,7 @@ export async function readSessionSnapshotsFromEnbox(
 ): Promise<{ snapshots: Record<string, SessionSnapshot>; crdtAuthorized: boolean }> {
   const ownerDid = enbox.connectedDid;
   const typed = enbox.using(SessionProtocol);
-  const filterSet = targetConversationIds ? new Set(targetConversationIds.filter(isValidIdentifier)) : undefined;
+  const filterSet = targetConversationIds ? new Set(targetConversationIds.filter(isValidSessionIdentifier)) : undefined;
   if (filterSet && filterSet.size === 0) {
     return { snapshots: {}, crdtAuthorized: true };
   }
@@ -84,33 +76,24 @@ export async function readSessionSnapshotsFromEnbox(
     const page = await typed.records.query('session', {
       from: ownerDid,
       ...(queryFilter ? { filter: queryFilter } : {}),
-      pagination: { limit: 100 },
+      pagination: { limit: SESSION_QUERY_PAGE_LIMIT },
     });
     let seen = 0;
     for await (const record of page) {
       if (++seen > MAX_SESSION_ANCHORS) break;
-      const value = (await record.value()) as Partial<SessionAnchorData> | undefined;
-      if (
-        record.module !== SESSION_PROTOCOL_URI ||
-        record.modulePath !== 'session' ||
-        !value ||
-        typeof value !== 'object' ||
-        value.schemaVersion !== 1 ||
-        !isValidIdentifier(value.conversationId)
-      ) {
-        continue;
-      }
+      const value = await record.value();
+      if (!isValidSessionAnchorRecord(record, value)) continue;
       if (filterSet && !filterSet.has(value.conversationId)) continue;
       let key = keys.get(value.conversationId);
       if (!key) {
-        key = sessionConversationKey(ownerDid, value.conversationId);
+        key = await sessionConversationKey(ownerDid, value.conversationId);
         keys.set(value.conversationId, key);
       }
       if (record.tags?.conversationKey !== key) continue;
       const prior = assigned.get(record.id);
       if (prior && prior !== value.conversationId) continue;
       const anchors = grouped.get(value.conversationId) ?? new Map<string, Anchor>();
-      if (anchors.size >= 64 && !anchors.has(record.id)) continue;
+      if (anchors.size >= MAX_SESSION_ANCHORS_PER_CONVERSATION && !anchors.has(record.id)) continue;
       anchors.set(record.id, { id: record.id, contextId: record.contextId, conversationId: value.conversationId });
       grouped.set(value.conversationId, anchors);
       assigned.set(record.id, value.conversationId);
@@ -120,7 +103,7 @@ export async function readSessionSnapshotsFromEnbox(
   try {
     if (filterSet && filterSet.size <= 8) {
       for (const convId of filterSet) {
-        const key = sessionConversationKey(ownerDid, convId);
+        const key = await sessionConversationKey(ownerDid, convId);
         keys.set(convId, key);
         await collectAnchors({ tags: { conversationKey: key } });
       }
@@ -148,27 +131,14 @@ export async function readSessionSnapshotsFromEnbox(
         const deltaPage = await typed.records.query('session/delta', {
           from: ownerDid,
           within: anchor.contextId,
-          pagination: { limit: 100 },
+          pagination: { limit: SESSION_QUERY_PAGE_LIMIT },
         });
         for await (const record of deltaPage) {
-          if (
-            record.module !== SESSION_PROTOCOL_URI ||
-            record.modulePath !== 'session/delta' ||
-            record.parentId !== anchor.id
-          ) {
-            continue;
-          }
+          if (!isSessionDeltaRecord(record, anchor.id)) continue;
           if (seenDeltas.has(record.id)) continue;
           if (++deltaCount > MAX_SESSION_DELTAS_PER_CONVERSATION) break;
           const frame = await record.value();
-          if (
-            !(frame instanceof Uint8Array) ||
-            frame.byteLength === 0 ||
-            frame.byteLength > MAX_SESSION_DELTA_BYTES ||
-            record.squash
-          ) {
-            continue;
-          }
+          if (!isValidSessionDeltaFrame(frame, { squash: record.squash })) continue;
           totalBytes += frame.byteLength;
           if (totalBytes > MAX_SESSION_BYTES_PER_CONVERSATION) break;
           seenDeltas.add(record.id);
@@ -233,7 +203,7 @@ export function projectConversationForSearch<T extends SessionMessageLike>(
       item =>
         item.conversationId === conversation.id &&
         (item.role === 'user' || item.role === 'assistant') &&
-        isValidIdentifier(item.id),
+        isValidSessionIdentifier(item.id),
     )
     .sort((a, b) => (a.createdAt || '').localeCompare(b.createdAt || '') || a.id.localeCompare(b.id));
   return {

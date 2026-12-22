@@ -220,16 +220,8 @@ export function setBootData(boot: AppBootData): void {
   sourceLinks.clear();
 }
 
-export function getBootData(): AppBootData {
-  return activeBoot;
-}
-
 export function setActiveEnboxGetter(getter: (() => any) | undefined): void {
   activeEnboxGetter = getter;
-}
-
-export function isDemoMode(): boolean {
-  return activeBoot.demo;
 }
 
 export function externalHostsOf(manifest: AppManifest): string[] {
@@ -526,7 +518,7 @@ function buildTypedModulesMap(boot: AppBootData, getEnbox: () => any): Map<strin
 
 function wrapCommandGuard<Input, Output>(
   command: StoreCommand<Input, Output>,
-  guard: (input: Input) => void,
+  guard: (input: Input) => void | Promise<void>,
 ): StoreCommand<Input, Output> {
   return {
     getSnapshot: () => command.getSnapshot(),
@@ -534,7 +526,7 @@ function wrapCommandGuard<Input, Output>(
     reset: () => command.reset(),
     isCurrent: () => command.isCurrent(),
     run: async (input: Input) => {
-      guard(input);
+      await guard(input);
       return command.run(input);
     },
   };
@@ -550,10 +542,24 @@ function wrapCollectionWithPermissions<T>(
 ): StoreCollection<T> {
   const canWrite = binding.permissions.includes('write');
   const canDelete = binding.permissions.includes('delete');
-  const guardedCreate = wrapCommandGuard(raw.create, () => {
+  const guardedCreate = wrapCommandGuard(raw.create, async () => {
     if (!canWrite) throw new Error('This app has not requested write permission for this collection.');
     if (descriptor.parentPath) {
-      createParent(descriptor, within);
+      const validWithin = createParent(descriptor, within)!;
+      const parentModule = descriptor.parentModule ?? moduleUri;
+      const current = enboxGetter();
+      const parentId = validWithin.split('/').at(-1);
+      const parentRead = await current.dwn.records.read({
+        filter: { module: parentModule, modulePath: descriptor.parentPath, recordId: parentId },
+      });
+      if (
+        parentRead.status.code !== 200 ||
+        parentRead.record?.contextId !== validWithin ||
+        parentRead.record.module !== parentModule ||
+        parentRead.record.modulePath !== descriptor.parentPath
+      ) {
+        throw new Error('The parent record is unavailable.');
+      }
     }
   });
   const guardedPatch = wrapCommandGuard(raw.patch, () => {
@@ -563,31 +569,8 @@ function wrapCollectionWithPermissions<T>(
   const guardedDelete = wrapCommandGuard(raw.delete, () => {
     if (!canDelete) throw new Error('This app has not requested delete permission for this collection.');
   });
-  const runCreateWithParentCheck: StoreCommand<T, any> = {
-    ...guardedCreate,
-    run: async (data: T) => {
-      if (!canWrite) throw new Error('This app has not requested write permission for this collection.');
-      if (descriptor.parentPath && within) {
-        const parentModule = descriptor.parentModule ?? moduleUri;
-        const current = enboxGetter();
-        const parentId = within.split('/').at(-1);
-        const parentRead = await current.dwn.records.read({
-          filter: { module: parentModule, modulePath: descriptor.parentPath, recordId: parentId },
-        });
-        if (
-          parentRead.status.code !== 200 ||
-          parentRead.record?.contextId !== within ||
-          parentRead.record.module !== parentModule ||
-          parentRead.record.modulePath !== descriptor.parentPath
-        ) {
-          throw new Error('The parent record is unavailable.');
-        }
-      }
-      return raw.create.run(data);
-    },
-  };
   return Object.assign(Object.create(Object.getPrototypeOf(raw)), raw, {
-    create: runCreateWithParentCheck,
+    create: guardedCreate,
     patch: guardedPatch,
     delete: guardedDelete,
   });

@@ -8,6 +8,7 @@ import {
 import { purgeTargetDigest, type PurgeTargetType } from '@briand/shared/purge-plan';
 import { isRecord } from '@briand/shared/record-schema';
 import type { TraceUsage } from '@briand/shared/traces';
+import { sumUsage } from '../openrouter-http.js';
 
 export const sha256 = (value: string): string => createHash('sha256').update(value).digest('hex');
 
@@ -17,16 +18,8 @@ export const normalizeText = (text: string): string =>
     .replace(/[^\p{L}\p{N}]+/gu, ' ')
     .trim();
 
-export function mergeUsage(total: TraceUsage | undefined, part: TraceUsage | undefined): TraceUsage | undefined {
-  if (!part) return total;
-  if (!total) return { ...part };
-  return {
-    promptTokens: total.promptTokens + part.promptTokens,
-    completionTokens: total.completionTokens + part.completionTokens,
-    totalTokens: total.totalTokens + part.totalTokens,
-    ...(total.cost !== undefined || part.cost !== undefined ? { cost: (total.cost ?? 0) + (part.cost ?? 0) } : {}),
-  };
-}
+export const mergeUsage = (total: TraceUsage | undefined, part: TraceUsage | undefined): TraceUsage | undefined =>
+  sumUsage([total, part]);
 
 export function validIsoDate(value: unknown): string | undefined {
   if (typeof value !== 'string' || !value.trim()) return undefined;

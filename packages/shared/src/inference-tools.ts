@@ -115,20 +115,7 @@ export const BROWSER_TOOL_DEFINITIONS: readonly BrowserToolDefinition[] = [
         items: { type: 'object', additionalProperties: true },
         description: 'Payloads matching the selected path schema.',
       },
-      grantWorkerName: {
-        type: 'string',
-        maxLength: 80,
-        description:
-          'Optional worker name (e.g. "Atlas") ONLY when the user wants a worker to receive a DWN read/write grant for this module.',
-      },
-      grantSlotIndex: {
-        type: 'integer',
-        minimum: 1,
-        maximum: 8,
-        description: 'Optional worker slot index (1..8) ONLY when offering a worker DWN grant for this module.',
-      },
     },
     ['moduleId', 'records'],
   ),
 ];
-export const BROWSER_TOOL_NAMES = new Set(BROWSER_TOOL_DEFINITIONS.map(tool => tool.function.name));

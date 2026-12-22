@@ -1,9 +1,20 @@
 import { test, expect, type Page } from '@playwright/test';
-import { generateEd25519KeyPair, signWorkerProposal, toBase64Url } from '@briand/shared/capability-contract';
+import { canonicalProposalSignBytes, generateEd25519KeyPair, toBase64Url } from '@briand/shared/capability-contract';
 import { ASSISTANT_PROTOCOL_URI } from '@briand/shared/protocol';
 import { PROTOCOL_CATALOG } from '@briand/shared/protocol-catalog';
 import { protocolPaths } from '@briand/shared/record-schema';
 import { mockBrowserData } from './browser-data-mock';
+
+async function signWorkerProposal(
+  input: Parameters<typeof canonicalProposalSignBytes>[0],
+  privateKeyJwk: JsonWebKey,
+): Promise<string> {
+  const privKey = await crypto.subtle.importKey('jwk', privateKeyJwk, { name: 'Ed25519' }, false, ['sign']);
+  const sig = new Uint8Array(
+    await crypto.subtle.sign('Ed25519', privKey, canonicalProposalSignBytes(input) as BufferSource),
+  );
+  return toBase64Url(sig);
+}
 
 const ts = '2026-11-11T12:00:00.000Z';
 

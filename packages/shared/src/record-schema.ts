@@ -31,31 +31,6 @@ export interface PendingRecordDraft {
   dataFormat?: string;
   idempotencyKey?: string;
 }
-export interface SubagentTraceStep {
-  stepIndex: number;
-  summary: string;
-  content?: string;
-  kind?: string;
-  capabilityId?: string;
-  exitCode?: number;
-}
-export interface SubagentSchedulePreview {
-  scheduleId: string;
-  name: string;
-  cronExpr?: string;
-  intervalMinutes?: number;
-  nextRunAt?: string;
-  objective?: string;
-}
-export interface SubagentRunTelemetry {
-  runId?: string;
-  status: 'completed' | 'scheduled' | 'running';
-  durationMs?: number;
-  turnsCount?: number;
-  thinking?: SubagentTraceStep[];
-  toolCalls?: SubagentTraceStep[];
-  schedule?: SubagentSchedulePreview;
-}
 export interface ProtocolAction {
   id: string;
   type: 'protocol_install' | 'record_prepare' | 'worker_proposal';
@@ -78,8 +53,6 @@ export interface ProtocolAction {
   moduleUri?: string;
   moduleLabel?: string;
   authorized?: boolean;
-  grantWorker?: { slotIndex: number; workerName: string; allowWrite?: boolean };
-  subagent?: SubagentRunTelemetry;
 }
 export interface ProtocolBundle {
   id: string;

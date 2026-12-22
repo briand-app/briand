@@ -22,13 +22,12 @@ export const MEMORY_CONTEXT_CLOSE_TAG: string;
 export const EXPLICIT_MARKER_LINE_RE: RegExp;
 
 export function detectSecretLeak(text: string): boolean;
-export function normalizeSlotKey(raw: string | undefined): string | undefined;
+export function normalizeSlotKey(raw: unknown): string | undefined;
 export function markerMapping(markerType: string): { category: MemoryCategory; kind: MemoryKind };
 export function computeMarkerDigest(kind: string, content: string): string;
 export function computeHookItemIdempotencyKey(sessionId: string, digest: string): string;
 export function stripInjectedMemoryContext(text: string): { cleaned: string; removedDigests: string[] };
 export function stripFencedCodeBlocks(text: string): string;
-export function extractUserTextFromTranscriptEntry(entry: unknown): string | undefined;
 export function extractUserTextFromInlineTranscript(text: string): string;
 export function extractHookMemoryMarkers(
   rawUserText: string,

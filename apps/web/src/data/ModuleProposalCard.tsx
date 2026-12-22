@@ -82,12 +82,10 @@ export function ModuleProposalCard({
   job,
   inChat = false,
   onChange,
-  onCatalogChanged,
 }: {
   job: BackgroundJob;
   inChat?: boolean;
   onChange(): void;
-  onCatalogChanged?(): void;
 }) {
   const proposal = jobModuleProposal(job);
   const lockKey = proposal ? `${job.id}:${proposal.proposalId}` : '';
@@ -284,7 +282,6 @@ export function ModuleProposalCard({
         action: 'approve_imported',
         importedBundleHash: confirmedHash,
       });
-      onCatalogChanged?.();
 
       // Immediately step into incremental wallet permission approval for this private collection.
       // Declining keeps the job in waiting_permission without undoing the private definition import.

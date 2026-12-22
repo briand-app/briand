@@ -4,48 +4,72 @@ import { PROTOCOL_CATALOG } from '@briand/shared/protocol-catalog';
 import { STARTER_MODULE_PACKS } from '@briand/shared/starter-protocols';
 import { api, ApiError, clearInferenceSessionToken, type Memory } from './api';
 import { browserData, browserProtocols } from './enbox-client';
+import { formatProtocolLabel } from './format';
 import { ensureGatewaySession } from './inference-auth';
 
-export async function ensureConnectedGatewaySession(): Promise<void> {
-  const snap = browserData.getSnapshot();
-  if (snap.phase !== 'connected' || !snap.did) throw new Error('Connect your wallet before using workspace controls.');
-  const enbox = await browserData.localAccess(snap.did);
-  await ensureGatewaySession(enbox, { requireManagement: true });
+export interface GatewayApiOptions {
+  expectedOwner?: string;
+  timeoutMs?: number;
+  friendlyNetworkError?: boolean;
+  requireConnectedPhase?: boolean;
+  browserData?: {
+    getSnapshot(): { phase: string; did?: string };
+    localAccess?(expectedOwner?: string): Promise<any>;
+  };
 }
 
-export async function gatewayApi<T>(path: string, init: RequestInit = {}, expectedOwner?: string): Promise<T> {
-  const owner = expectedOwner ?? browserData.getSnapshot().did;
-  if (browserData.getSnapshot().did !== owner) throw new Error('The connected wallet changed.');
-  await ensureConnectedGatewaySession();
-  if (browserData.getSnapshot().did !== owner) throw new Error('The connected wallet changed.');
-  const request = {
+export async function gatewayApi<T>(
+  path: string,
+  init: RequestInit = {},
+  expectedOwnerOrOptions?: string | GatewayApiOptions,
+): Promise<T> {
+  const opts: GatewayApiOptions =
+    typeof expectedOwnerOrOptions === 'string'
+      ? { expectedOwner: expectedOwnerOrOptions }
+      : (expectedOwnerOrOptions ?? {});
+  const dataClient = opts.browserData ?? browserData;
+  const snap = dataClient.getSnapshot();
+  const owner = opts.expectedOwner ?? snap.did;
+  if (opts.requireConnectedPhase !== false) {
+    if (snap.phase !== 'connected' || !snap.did || !dataClient.localAccess) {
+      throw new Error('Connect your wallet before using workspace controls.');
+    }
+  } else if (!owner || !dataClient.localAccess) {
+    throw new Error('Connect your wallet first.');
+  }
+  if (!owner || snap.did !== owner) throw new Error('The connected wallet changed.');
+  const enbox = await dataClient.localAccess(owner);
+  await ensureGatewaySession(enbox, { requireManagement: true });
+  if (dataClient.getSnapshot().did !== owner) throw new Error('The connected wallet changed.');
+  const request: RequestInit & { timeoutMs?: number } = {
     ...init,
+    ...(opts.timeoutMs ? { timeoutMs: opts.timeoutMs } : {}),
     headers: {
       ...Object.fromEntries(new Headers(init.headers).entries()),
-      ...(owner ? { 'X-Enbox-Owner': owner } : {}),
+      'X-Enbox-Owner': owner,
     },
   };
+  const send = async () => {
+    try {
+      return await api<T>(path, request);
+    } catch (error) {
+      // The browser's own words for a dropped connection ("Failed to fetch") say nothing to the person waiting.
+      if (opts.friendlyNetworkError && error instanceof TypeError) {
+        throw new Error('Briand could not be reached. Check your connection and try again.', { cause: error });
+      }
+      throw error;
+    }
+  };
   try {
-    return await api<T>(path, request);
+    return await send();
   } catch (err) {
     if (err instanceof ApiError && err.status === 401) {
       clearInferenceSessionToken();
-      await ensureConnectedGatewaySession();
-      if (browserData.getSnapshot().did !== owner) throw new Error('The connected wallet changed.');
-      return api<T>(path, request);
+      await ensureGatewaySession(enbox, { requireManagement: true });
+      if (dataClient.getSnapshot().did !== owner) throw new Error('The connected wallet changed.');
+      return send();
     }
     throw err;
-  }
-}
-
-function formatProtocolLabel(uri: string): string {
-  try {
-    const u = new URL(uri);
-    const parts = u.pathname.split('/').filter(Boolean);
-    if (parts.length >= 2) return `${parts[parts.length - 2]}/${parts[parts.length - 1]}`;
-    return u.pathname;
-  } catch {
-    return uri;
   }
 }
 

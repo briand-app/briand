@@ -23,7 +23,7 @@ import { InferenceAuth } from './inference-auth.js';
 import {
   MAX_INJECTED_CONTEXT_CHARS,
   parseBoundedHookStdin,
-  readTranscriptJsonlDelta,
+  readTranscriptEntriesDelta,
   runLifecycleHook,
 } from './mcp/hook-adapter.js';
 import { FileHookStateStore, InMemoryHookStateStore } from './test-support/hook-state-stores.js';
@@ -36,6 +36,8 @@ import {
   validateMcpToolArguments,
 } from './mcp/tool-contracts.js';
 import { createBackgroundDwnHarness } from './test-support/background-dwn-harness.js';
+import { createStubInference, generateResult, until } from './test-support/background-workspace-harness.js';
+import { startHttpServer } from './test-support/http-test-harness.js';
 import { OAuthIssuer } from './wallet-oauth/oidc-issuer.js';
 
 const execFileAsync = promisify(execFile);
@@ -45,14 +47,14 @@ const BILLS_URI = BILLS_BUNDLE.definition.module;
 const FILES_BUNDLE = PROTOCOL_CATALOG.find(b => b.id === 'files')!;
 const REPO_ROOT = resolve(import.meta.dirname, '../../..');
 
-const until = async (check: () => boolean, explain: () => string, timeoutMs = 25_000) => {
-  const deadline = Date.now() + timeoutMs;
-  while (Date.now() < deadline) {
-    if (check()) return;
-    await new Promise(resolveWait => setTimeout(resolveWait, 25));
-  }
-  throw new Error(`Timed out waiting: ${explain()}`);
-};
+const fixtureInference = () =>
+  createStubInference({
+    model: 'fixture',
+    generate: async () => generateResult('{}'),
+    run: async () => {
+      throw new Error('unused');
+    },
+  });
 
 function findFileReferenceField(bundle: typeof BILLS_BUNDLE, pathName: string): string {
   const schema = Object.values(bundle.schemas).find(
@@ -113,22 +115,9 @@ test('Item 0: OAuth scope upgrade preserves lineage (apps, jobs, collections, id
     oauthIssuer: issuer,
     didResolver: f.harness.agent.did,
     dwnRpcClient: f.rpc,
-    inference: {
-      model: 'fixture',
-      generate: async () => ({
-        content: '{}',
-        reasoningDetails: [],
-        usage: { promptTokens: 1, completionTokens: 1, totalTokens: 2 },
-        finishReason: 'stop',
-      }),
-      run: async () => {
-        throw new Error('unused');
-      },
-    },
+    inference: fixtureInference(),
   });
-  const http = app.listen(0, '127.0.0.1');
-  await new Promise<void>(r => http.once('listening', r));
-  const baseUrl = `http://127.0.0.1:${(http.address() as { port: number }).port}`;
+  const { server: http, baseUrl, close: closeServer } = await startHttpServer(app);
 
   try {
     await f.approveModule(BILLS_BUNDLE, 'write');
@@ -441,10 +430,9 @@ test('Item 0: OAuth scope upgrade preserves lineage (apps, jobs, collections, id
     assert.equal(entryAfterRevoke.grantGeneration, 5);
     assert.equal(connectorLineageGeneration(entryAfterRevoke), 5, 'reconnecting after revoke starts a fresh lineage');
   } finally {
-    await new Promise<void>(r => http.close(() => r()));
     http.closeAllConnections();
+    await closeServer();
     await runner.close();
-    app.locals.closeInference();
     issuer.close();
     ledger.close();
     dwn.close();
@@ -479,22 +467,9 @@ test('Items 1, 2, 4, 6, 9, 11: permission discovery, ChatGPT mcp/www_authenticat
     origin: 'http://127.0.0.1:5173',
     auth: new InferenceAuth({ audience: 'http://127.0.0.1:5173' }),
     oauthIssuer: issuer,
-    inference: {
-      model: 'fixture',
-      generate: async () => ({
-        content: '{}',
-        reasoningDetails: [],
-        usage: { promptTokens: 1, completionTokens: 1, totalTokens: 2 },
-        finishReason: 'stop',
-      }),
-      run: async () => {
-        throw new Error('unused');
-      },
-    },
+    inference: fixtureInference(),
   });
-  const http = app.listen(0, '127.0.0.1');
-  await new Promise<void>(r => http.once('listening', r));
-  const baseUrl = `http://127.0.0.1:${(http.address() as { port: number }).port}`;
+  const { server: http, baseUrl, close: closeServer } = await startHttpServer(app);
 
   try {
     // --- Item 1: 401 advertises minimal scope="memory:read"; discovery omits offline_access ---
@@ -834,7 +809,25 @@ test('Items 1, 2, 4, 6, 9, 11: permission discovery, ChatGPT mcp/www_authenticat
       { redirect: 'manual' },
     );
 
-    const usageRows = app.locals.getLegacyMcpUrlUsage({ entryId: stdEntry.entryId }) as Array<{
+    const todayUtc = new Date().toISOString().slice(0, 10);
+    const todayStartMs = Date.parse(`${todayUtc}T00:00:00.000Z`);
+    const staging = app.locals.mcpRegistry.staging;
+    for (let offset = 0; offset < 86_400_000; offset += 30 * 60_000) {
+      staging.recordTelemetryObservation(todayStartMs + offset);
+    }
+    staging.recordTelemetryObservation(todayStartMs + 86_400_000 - 1_000);
+
+    const report = app.locals.getLegacyMcpTelemetryReport({
+      days: 1,
+      nowMs: todayStartMs + 86_400_000 + 60_000,
+    }) as {
+      rows: Array<{ dayUtc: string; routeCategory: string; requests: number | null }>;
+    };
+    const byCategory = Object.fromEntries(report.rows.map(r => [r.routeCategory, r.requests]));
+    assert.equal(byCategory.legacy_connector_url, 4);
+    assert.equal(byCategory.presigned_authorize, 1);
+
+    const usageRows = staging.listLegacyUrlUsage({ entryId: stdEntry.entryId }) as Array<{
       dayUtc: string;
       entryId: string;
       routeKind: string;
@@ -846,13 +839,12 @@ test('Items 1, 2, 4, 6, 9, 11: permission discovery, ChatGPT mcp/www_authenticat
     assert.equal(byKind.tool, 1);
     assert.equal(byKind.bundle, 1);
     assert.equal(byKind.presigned_authorize, 1);
-    const serialized = JSON.stringify(usageRows);
+    const serialized = JSON.stringify({ report, usageRows });
     assert.equal(serialized.includes(legacyTok), false, 'raw token is never stored in legacy usage metrics');
     assert.equal(serialized.includes('/mcp/c/'), false, 'raw URL path is never stored in legacy usage metrics');
   } finally {
-    await new Promise<void>(r => http.close(() => r()));
     http.closeAllConnections();
-    app.locals.closeInference();
+    await closeServer();
     issuer.close();
   }
 });
@@ -863,22 +855,9 @@ test('Items 3 & 8: schema/validator/handler 3-way boundary agreement, OpenAPI di
     origin: 'http://127.0.0.1:5173',
     auth: new InferenceAuth({ audience: 'http://127.0.0.1:5173' }),
     oauthIssuer: issuer,
-    inference: {
-      model: 'fixture',
-      generate: async () => ({
-        content: '{}',
-        reasoningDetails: [],
-        usage: { promptTokens: 1, completionTokens: 1, totalTokens: 2 },
-        finishReason: 'stop',
-      }),
-      run: async () => {
-        throw new Error('unused');
-      },
-    },
+    inference: fixtureInference(),
   });
-  const http = app.listen(0, '127.0.0.1');
-  await new Promise<void>(r => http.once('listening', r));
-  const baseUrl = `http://127.0.0.1:${(http.address() as { port: number }).port}`;
+  const { server: http, baseUrl, close: closeServer } = await startHttpServer(app);
 
   try {
     // Boundary assertions: schema validator and validateMcpToolArguments agree on every tool row from Item 3
@@ -1029,9 +1008,8 @@ test('Items 3 & 8: schema/validator/handler 3-way boundary agreement, OpenAPI di
     checkParamDesc('module_install', ['properties', 'protocol'], /protocol_list/i);
     checkParamDesc('app_build', ['properties', 'modules'], /protocol_list/i);
   } finally {
-    await new Promise<void>(r => http.close(() => r()));
     http.closeAllConnections();
-    app.locals.closeInference();
+    await closeServer();
     issuer.close();
   }
 });
@@ -1357,10 +1335,16 @@ test('Item 7: opt-in memory hooks, Claude Code plugin, incremental transcript_pa
         }),
       ].join('\n') + '\n',
     );
-    const delta1 = readTranscriptJsonlDelta(transcriptFile, 0);
+    const delta1 = readTranscriptEntriesDelta(transcriptFile, 0);
     assert.equal(delta1.messageCount, 1, 'Option 2A extracts user-authored entries only');
-    assert.match(delta1.text, /Never ship plaintext secrets/);
-    const delta2 = readTranscriptJsonlDelta(transcriptFile, delta1.nextOffset);
+    assert.match(
+      delta1.entries
+        .map(e => e.userText)
+        .filter(Boolean)
+        .join('\n'),
+      /Never ship plaintext secrets/,
+    );
+    const delta2 = readTranscriptEntriesDelta(transcriptFile, delta1.nextOffset);
     assert.equal(delta2.messageCount, 0, 'second read from saved offset returns 0 new lines');
 
     // 3. End-to-end test of standalone `briand-hooks.mjs` CLI against a real Express `/mcp` server!
@@ -1370,22 +1354,9 @@ test('Item 7: opt-in memory hooks, Claude Code plugin, incremental transcript_pa
       origin: 'http://127.0.0.1:5173',
       auth: new InferenceAuth({ audience: 'http://127.0.0.1:5173' }),
       oauthIssuer: issuer,
-      inference: {
-        model: 'fixture',
-        generate: async () => ({
-          content: '{}',
-          reasoningDetails: [],
-          usage: { promptTokens: 1, completionTokens: 1, totalTokens: 2 },
-          finishReason: 'stop',
-        }),
-        run: async () => {
-          throw new Error('unused');
-        },
-      },
+      inference: fixtureInference(),
     });
-    const http = app.listen(0, '127.0.0.1');
-    await new Promise<void>(r => http.once('listening', r));
-    const baseUrl = `http://127.0.0.1:${(http.address() as { port: number }).port}`;
+    const { server: http, baseUrl, close: closeServer } = await startHttpServer(app);
     try {
       const entry = await issuer.connectController.upsertConnectorEntry({
         ownerDid: owner,
@@ -1497,9 +1468,8 @@ test('Item 7: opt-in memory hooks, Claude Code plugin, incremental transcript_pa
         8_000,
       );
     } finally {
-      await new Promise<void>(r => http.close(() => r()));
       http.closeAllConnections();
-      app.locals.closeInference();
+      await closeServer();
       issuer.close();
     }
   } finally {

@@ -8,11 +8,13 @@ import test from 'node:test';
 import { promisify } from 'node:util';
 import {
   computeMarkerDigest,
+  createJsonlUserLineScanner,
   extractHookMemoryMarkers,
-  extractUserTextFromTranscriptEntry,
+  normalizeSlotKey,
 } from '@briand/shared/memory-extraction-rules';
+import { normalizeSlotKey as normalizeMemorySlotKey } from '@briand/shared/memory';
 import { ASSISTANT_PROTOCOL_URI } from '@briand/shared/protocol';
-import { readTranscriptJsonlDelta, runLifecycleHook } from './mcp/hook-adapter.js';
+import { readTranscriptEntriesDelta, runLifecycleHook } from './mcp/hook-adapter.js';
 import { InMemoryHookStateStore } from './test-support/hook-state-stores.js';
 import { MemoryMcpServer } from './mcp/mcp-server.js';
 import { InMemoryMcpStore } from './test-support/in-memory-mcp-store.js';
@@ -43,11 +45,36 @@ test('PR2: shared extraction rules are byte-identical and match fixture corpus a
     }>;
   };
 
+  const scanTranscriptEntry = (createScanner: typeof createJsonlUserLineScanner, entry: unknown): string | null => {
+    const scanner = createScanner();
+    scanner.feed(JSON.stringify(entry));
+    const scanned = scanner.finish();
+    assert.equal(scanned.complete, true);
+    return scanned.userText ?? null;
+  };
+
   for (const tc of fixtures.transcriptCases) {
-    const serverRes = extractUserTextFromTranscriptEntry(tc.entry) ?? null;
-    const pluginRes = pluginRules.extractUserTextFromTranscriptEntry(tc.entry) ?? null;
+    const serverRes = scanTranscriptEntry(createJsonlUserLineScanner, tc.entry);
+    const pluginRes = scanTranscriptEntry(pluginRules.createJsonlUserLineScanner, tc.entry);
     assert.equal(serverRes, tc.expectedUserText, `server transcript case: ${tc.name}`);
     assert.equal(pluginRes, tc.expectedUserText, `plugin transcript case: ${tc.name}`);
+  }
+
+  for (const raw of [
+    undefined,
+    '',
+    'a',
+    '  Db.Engine  ',
+    '--remodel:tile--',
+    'a'.repeat(130),
+    `${'a'.repeat(119)}-b`,
+  ]) {
+    assert.equal(
+      normalizeSlotKey(raw),
+      normalizeMemorySlotKey(raw),
+      `normalizeSlotKey parity for ${JSON.stringify(raw)}`,
+    );
+    assert.equal(pluginRules.normalizeSlotKey(raw), normalizeSlotKey(raw));
   }
 
   for (const ec of fixtures.extractionCases) {
@@ -287,7 +314,7 @@ test('PR2: marketplace manifest, plugin metadata, icon asset, and packed npm tar
   }
 });
 
-test('PR2 Finding #3: server readTranscriptJsonlDelta skips 300 KiB tool_result and extracts user text after 2.6 MiB base64 image', () => {
+test('PR2 Finding #3: server readTranscriptEntriesDelta skips 300 KiB tool_result and extracts user text after 2.6 MiB base64 image', () => {
   const tmp = mkdtempSync(join(tmpdir(), 'briand-pr2-f3-srv-'));
   try {
     const toolFile = join(tmp, 'tool.jsonl');
@@ -301,9 +328,16 @@ test('PR2 Finding #3: server readTranscriptJsonlDelta skips 300 KiB tool_result 
         },
       })}\n`,
     );
-    const toolDelta = readTranscriptJsonlDelta(toolFile, 0);
+    const toolDelta = readTranscriptEntriesDelta(toolFile, 0);
     assert.equal(toolDelta.messageCount, 0);
-    assert.equal(toolDelta.text, '');
+    assert.equal(
+      toolDelta.entries
+        .map(e => e.userText)
+        .filter(Boolean)
+        .join('\n'),
+      '',
+    );
+    assert.equal(toolDelta.clipped, false);
 
     const imgFile = join(tmp, 'img.jsonl');
     writeFileSync(
@@ -319,9 +353,10 @@ test('PR2 Finding #3: server readTranscriptJsonlDelta skips 300 KiB tool_result 
         },
       })}\n`,
     );
-    const imgDelta = readTranscriptJsonlDelta(imgFile, 0);
+    const imgDelta = readTranscriptEntriesDelta(imgFile, 0);
     assert.equal(imgDelta.messageCount, 1);
-    assert.equal(imgDelta.text, 'Decision: Keep server scanner text after large image.');
+    assert.equal(imgDelta.entries[0]?.userText, 'Decision: Keep server scanner text after large image.');
+    assert.equal(imgDelta.clipped, false);
   } finally {
     rmSync(tmp, { recursive: true, force: true });
   }

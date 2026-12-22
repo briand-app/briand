@@ -1,5 +1,6 @@
 import { InferenceToolError, type InferenceTool, type FunctionToolDefinition, type Usage } from './inference.js';
 import { EntitlementError } from './entitlement-ledger.js';
+import { abortable, readBoundedJson, usageOf } from './openrouter-http.js';
 import { sanitizeWebSources } from '@briand/shared/web-sources';
 
 const ENDPOINT = 'https://openrouter.ai/api/v1/chat/completions';
@@ -33,15 +34,6 @@ const definition: FunctionToolDefinition = {
     },
   },
 };
-const finite = (value: unknown) => (typeof value === 'number' && Number.isFinite(value) && value >= 0 ? value : 0);
-function usageOf(raw: any): Usage {
-  return {
-    promptTokens: finite(raw?.prompt_tokens),
-    completionTokens: finite(raw?.completion_tokens),
-    totalTokens: finite(raw?.total_tokens) || finite(raw?.prompt_tokens) + finite(raw?.completion_tokens),
-    ...(typeof raw?.cost === 'number' ? { cost: finite(raw.cost) } : {}),
-  };
-}
 function queryInput(value: Record<string, unknown>) {
   if (
     !value ||
@@ -60,50 +52,6 @@ function queryInput(value: Record<string, unknown>) {
 }
 function cancelled(signal: AbortSignal) {
   signal.throwIfAborted();
-}
-async function abortable<T>(operation: Promise<T>, signal: AbortSignal): Promise<T> {
-  if (signal.aborted) {
-    void operation.catch(() => {});
-    throw signal.reason;
-  }
-  return new Promise<T>((resolve, reject) => {
-    const abort = () => reject(signal.reason);
-    signal.addEventListener('abort', abort, { once: true });
-    operation.then(resolve, reject).finally(() => signal.removeEventListener('abort', abort));
-  });
-}
-async function readBody(response: Response, signal: AbortSignal) {
-  if (!response.body) throw new Error('Missing search response');
-  if (Number(response.headers.get('content-length')) > MAX_RESPONSE_BYTES) {
-    await response.body.cancel();
-    throw new Error('Search response too large');
-  }
-  const reader = response.body.getReader();
-  const decoder = new TextDecoder();
-  let size = 0,
-    text = '';
-  const abort = () => {
-    void reader.cancel().catch(() => {});
-  };
-  signal.addEventListener('abort', abort, { once: true });
-  try {
-    while (true) {
-      cancelled(signal);
-      const part = await abortable(reader.read(), signal);
-      if (part.done) {
-        text += decoder.decode();
-        break;
-      }
-      size += part.value.byteLength;
-      if (size > MAX_RESPONSE_BYTES) throw new Error('Search response too large');
-      text += decoder.decode(part.value, { stream: true });
-    }
-    return JSON.parse(text) as any;
-  } finally {
-    signal.removeEventListener('abort', abort);
-    await reader.cancel().catch(() => {});
-    reader.releaseLock();
-  }
 }
 function extractErrorCode(body: any): string | undefined {
   const code = body?.error?.code ?? body?.error?.type;
@@ -312,7 +260,11 @@ export class OpenRouterWebSearch {
             attemptSignal,
           );
           httpStatus = response.status;
-          const body = await readBody(response, attemptSignal);
+          const body = await readBoundedJson<any>(response, attemptSignal, {
+            maxBytes: MAX_RESPONSE_BYTES,
+            missingBodyError: () => new Error('Missing search response'),
+            tooLargeError: () => new Error('Search response too large'),
+          });
           cancelled(outerSignal);
           if (!response.ok || body?.error) {
             this.emitDiagnostic({

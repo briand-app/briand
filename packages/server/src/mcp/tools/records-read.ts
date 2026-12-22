@@ -6,7 +6,8 @@ import { parseTemporalBound, type RecordSortOrder } from '@briand/shared/record-
 import { PROFILE_PROTOCOL_URI } from '@briand/shared/starter-protocols';
 import { hybridSearchRecords } from '../../memory-embeddings.js';
 import { ALL_SERVER_DIRECTORY_BUNDLES } from '../../protocols.js';
-import { cursorBindingDigest, isCrdtDeltaPath, isLegacyOffsetCursor } from '../record-cursor.js';
+import { cursorBindingDigest, isCrdtDeltaPath } from '../record-cursor.js';
+import { connectorModuleScopes, directoryModule, readConnectedProfile } from '../server/profile.js';
 import {
   type McpModuleRecord,
   type McpModuleRecordPageResult,
@@ -235,23 +236,29 @@ async function readDelegatedLiveListPage(
   };
 }
 
-function resolveDelegatedRecordCursor(
+function recordCursorBinding(
   ctx: McpServerContext,
-  rawCursor: string | undefined,
-  binding: string,
-): { resumedState?: McpModuleRecordPageState; legacyOffset: number } {
-  if (!rawCursor) return { legacyOffset: 0 };
-  if (ctx.recordCursors.isOpaque(rawCursor)) {
-    const resolved = ctx.recordCursors.resolve(rawCursor, binding);
-    if (!resolved || resolved.mode !== 'delegated') {
-      throw new MemoryMcpError('Cursor is invalid or expired. Restart from the first page.', 400, 'INVALID_CURSOR');
-    }
-    return { resumedState: resolved.state, legacyOffset: 0 };
-  }
-  if (isLegacyOffsetCursor(rawCursor)) {
-    return { legacyOffset: Math.min(Number(rawCursor), 10_000) };
-  }
-  throw new MemoryMcpError('Cursor is invalid or expired. Restart from the first page.', 400, 'INVALID_CURSOR');
+  entry: ConnectorRegistrationEntry,
+  params: {
+    protocol: string;
+    path: string;
+    parentContextId: string;
+    query: string;
+    sort?: RecordSortOrder;
+    since?: string;
+    until?: string;
+  },
+): string {
+  return cursorBindingDigest({
+    owner: entry.ownerDid,
+    registrationId: entry.entryId,
+    generation: ctx.lineage(entry),
+    module: params.protocol,
+    path: params.path,
+    parentContextId: params.parentContextId,
+    query: params.query,
+    ordering: `${params.sort ?? 'default'}|${params.since ?? ''}|${params.until ?? ''}`,
+  });
 }
 
 async function readDelegatedRecordsPage(
@@ -275,17 +282,18 @@ async function readDelegatedRecordsPage(
   const { protocol, canonicalPath, paths, query, limit, rawCursor, parentContextId, since, until, sort, signal } =
     params;
   const normalizedQuery = query && query !== '*' ? query.toLowerCase() : '';
-  const binding = cursorBindingDigest({
-    owner: entry.ownerDid,
-    registrationId: entry.entryId,
-    generation: ctx.lineage(entry),
-    module: protocol,
+  const binding = recordCursorBinding(ctx, entry, {
+    protocol,
     path: canonicalPath,
     parentContextId: parentContextId ?? '',
     query: normalizedQuery,
-    ordering: `${sort ?? 'default'}|${since ?? ''}|${until ?? ''}`,
+    sort,
+    since,
+    until,
   });
-  const { resumedState, legacyOffset } = resolveDelegatedRecordCursor(ctx, rawCursor, binding);
+  const cursorRes = ctx.recordCursors.resolveOpaqueOrOffsetCursor(rawCursor, binding, s => s.mode === 'delegated');
+  const resumedState = cursorRes.state?.mode === 'delegated' ? cursorRes.state.state : undefined;
+  const legacyOffset = cursorRes.legacyOffset;
 
   if (!ctx.options.store.queryLiveModuleRecordsPage) {
     return readDelegatedLiveListPage(ctx, entry, {
@@ -400,14 +408,13 @@ async function parseBackgroundReadQuery(
   protocol: string,
   path: string,
   args: Record<string, unknown>,
-  single: boolean,
 ) {
   const legacy =
     !ALL_SERVER_DIRECTORY_BUNDLES.some(bundle => bundle.definition.module === protocol) &&
-    (await ctx.connectorModuleScopes(entry)).has(protocol)
+    (await connectorModuleScopes(ctx, entry)).has(protocol)
       ? legacyReadBundle(protocol)
       : undefined;
-  const bundle = legacy ?? (await ctx.directoryModule(entry, protocol));
+  const bundle = legacy ?? (await directoryModule(ctx, entry, protocol));
   const paths = (
     legacy ? protocolPaths(legacy).filter(p => p.supported && !p.role && p.encrypted) : captureReadablePaths(bundle)
   ).filter(p => !isCrdtDeltaPath(protocol, p.path));
@@ -421,17 +428,10 @@ async function parseBackgroundReadQuery(
         paths.find(item => item.path === path.replace(/s$/i, ''))?.path);
   if (!canonicalPath) throw new MemoryMcpError('Choose a supported record path.', 400);
   const parentContextId = parentContext(canonicalPath, args.parentContextId);
-  if (single && (typeof args.recordId !== 'string' || !args.recordId || args.recordId.length > 256)) {
-    throw new MemoryMcpError('Provide a record ID.', 400);
-  }
   const query = typeof args.query === 'string' ? args.query.trim() : undefined;
   const limit = Math.min(50, Math.max(1, Number(args.limit ?? 25)));
   const rawCursor = typeof args.cursor === 'string' && args.cursor.trim() ? args.cursor.trim() : undefined;
-  if (rawCursor && rawCursor.length > 64) {
-    throw new MemoryMcpError('Cursor is invalid or expired. Restart from the first page.', 400, 'INVALID_CURSOR');
-  }
   const { sinceBound, untilBound, sort } = parseTemporalAndSort(args);
-  if ((query?.length ?? 0) > 500 || !Number.isInteger(limit)) throw new MemoryMcpError('Invalid record query.', 400);
   return {
     legacy,
     bundle,
@@ -459,7 +459,7 @@ export async function readBackgroundRecords(
   onRawPageCoverage?: (rawCoverage: 'complete' | 'partial') => void,
 ): Promise<Record<string, unknown>> {
   const workspace = ctx.options.background!;
-  const q = await parseBackgroundReadQuery(ctx, entry, protocol, path, args, single);
+  const q = await parseBackgroundReadQuery(ctx, entry, protocol, path, args);
 
   if (entry.moduleAccess?.[protocol]) {
     const input = {
@@ -564,7 +564,7 @@ async function readProfileModuleRecords(
     }
     ctx.assertProtocolAllowed(entry, PROFILE_PROTOCOL_URI);
   }
-  const profile = await ctx.readConnectedProfile(entry);
+  const profile = await readConnectedProfile(ctx, entry);
   if (path === 'profile/link') {
     return {
       authority: 'data-only',
@@ -654,31 +654,18 @@ async function readInMemoryRecordsPage(
   const limit = Math.max(1, Math.min(Number(args.limit || 25), 50));
   const parentContextId = typeof args.parentContextId === 'string' ? args.parentContextId.trim() : '';
   const { sinceBound, untilBound, sort } = parseTemporalAndSort(args);
-  const binding = cursorBindingDigest({
-    owner: entry.ownerDid,
-    registrationId: entry.entryId,
-    generation: ctx.lineage(entry),
-    module: protocol,
+  const binding = recordCursorBinding(ctx, entry, {
+    protocol,
     path,
     parentContextId,
     query: effectiveQ,
-    ordering: `${sort ?? 'default'}|${sinceBound.normalized ?? ''}|${untilBound.normalized ?? ''}`,
+    sort,
+    since: sinceBound.normalized,
+    until: untilBound.normalized,
   });
   const rawCursor = typeof args.cursor === 'string' && args.cursor.trim() ? args.cursor.trim() : undefined;
-  let offset = 0;
-  if (rawCursor) {
-    if (ctx.recordCursors.isOpaque(rawCursor)) {
-      const resolved = ctx.recordCursors.resolve(rawCursor, binding);
-      if (!resolved || resolved.mode !== 'offset') {
-        throw new MemoryMcpError('Cursor is invalid or expired. Restart from the first page.', 400, 'INVALID_CURSOR');
-      }
-      offset = resolved.offset;
-    } else if (isLegacyOffsetCursor(rawCursor)) {
-      offset = Math.min(Number(rawCursor), 10_000);
-    } else {
-      throw new MemoryMcpError('Cursor is invalid or expired. Restart from the first page.', 400, 'INVALID_CURSOR');
-    }
-  }
+  const cursorRes = ctx.recordCursors.resolveOpaqueOrOffsetCursor(rawCursor, binding, s => s.mode === 'offset');
+  const offset = cursorRes.state?.mode === 'offset' ? cursorRes.state.offset : cursorRes.legacyOffset;
   const scrubbedRows = rows.map(r => presentRecordWithVersion(ctx, entry, r));
   const hasTemporalFilter = sinceBound.ms !== undefined || untilBound.ms !== undefined;
   const bundleLabel = ALL_SERVER_DIRECTORY_BUNDLES.find(b => b.definition.module === protocol)?.label ?? '';

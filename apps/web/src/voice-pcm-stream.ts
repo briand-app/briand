@@ -73,15 +73,6 @@ export class PcmResampler {
   }
 }
 
-/** Stateless convenience wrapper for downsampling a single buffer to 16 kHz mono. */
-export function downsampleTo16k(
-  samples: Float32Array,
-  sourceSampleRate: number,
-  targetSampleRate = STREAM_SAMPLE_RATE,
-): Float32Array {
-  return new PcmResampler(sourceSampleRate, targetSampleRate).push(samples);
-}
-
 function normalizeWord(word: string): string {
   return word.toLowerCase().replace(/^[^\p{L}\p{N}]+|[^\p{L}\p{N}]+$/gu, '');
 }

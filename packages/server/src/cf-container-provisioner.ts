@@ -253,18 +253,6 @@ export class CloudflareContainerProvisioner implements MachineProvisioner {
     };
   }
 
-  async getMachineStatus(machineId: string): Promise<ProvisionedMachine> {
-    const res = await this.fetchImpl(`${this.controlUrl}/machines/${encodeURIComponent(machineId)}`, {
-      method: 'GET',
-      signal: AbortSignal.timeout(10_000),
-    });
-    if (!res.ok) {
-      await res.body?.cancel();
-      throw new Error(`Cloudflare worker container status failed (${res.status}).`);
-    }
-    return (await res.json()) as ProvisionedMachine;
-  }
-
   async listLiveMachines(): Promise<LiveMachineInfo[]> {
     const res = await this.fetchImpl(`${this.controlUrl}/machines`, {
       method: 'GET',

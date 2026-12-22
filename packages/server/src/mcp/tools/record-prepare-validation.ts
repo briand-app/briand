@@ -4,7 +4,7 @@ import type { captureDescriptors } from '@briand/shared/module-directory';
 import { NOTEBOOK_PROTOCOL_URI } from '@briand/shared/notebook-crdt';
 import { isRecord } from '@briand/shared/record-schema';
 import type { CaptureFileLink, CaptureFileRequest } from '@briand/shared/workspace-protocol';
-import { MAX_CAPTURE_BATCH_RECORDS } from '../../capture-service.js';
+import { MAX_CAPTURE_BATCH_RECORDS } from '../../capture/index.js';
 import { verifyFileSelectionHandle } from '../file-selection.js';
 import { isCrdtDeltaPath } from '../record-cursor.js';
 import { type McpServerContext, MemoryMcpError, permissionMissing } from '../server/types.js';

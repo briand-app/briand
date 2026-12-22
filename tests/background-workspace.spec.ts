@@ -1,11 +1,10 @@
 import { execFileSync } from 'node:child_process';
 import { mkdirSync, mkdtempSync, rmSync } from 'node:fs';
-import { createServer, type ServerResponse } from 'node:http';
-import type { AddressInfo } from 'node:net';
 import { tmpdir } from 'node:os';
 import { join } from 'node:path';
 import { test, expect, type Page } from '@playwright/test';
 import { mockBrowserData } from './browser-data-mock';
+import { createBackgroundSseServer, mockStandardApiRoutes, mockWorkersClientModule } from './background-api-mock';
 import { PROTOCOL_CATALOG } from '@briand/shared/protocol-catalog';
 import { isPlatformModule } from '@briand/shared/module-directory';
 import { protocolPaths } from '@briand/shared/record-schema';
@@ -88,12 +87,7 @@ async function mockWorkspace(page: Page, options: { connected?: boolean; granted
   });
   const stockRecord = { id: 'watchlist-1', data: { name: 'EXAMPLE' }, updatedAt: date };
   if (options.granted) {
-    await page.route('**/src/workers-client.ts*', route =>
-      route.fulfill({
-        contentType: 'application/javascript',
-        body: "export const browserWorkers={getStatus:async()=>({machine:{machineId:'test-machine',enclavePublicKeyJwk:{kty:'EC'}}}),verifyAndPinMachineEnclave:async()=>({kty:'EC'}),listPendingProposals:async()=>({proposals:[]})};",
-      }),
-    );
+    await mockWorkersClientModule(page);
   }
   const records: Record<string, any[]> = {
     conversation: [],
@@ -178,31 +172,19 @@ async function mockWorkspace(page: Page, options: { connected?: boolean; granted
       },
     ],
   };
-  await page.route(
-    url => url.pathname.startsWith('/api/') || url.pathname.startsWith('/__dwn-test/'),
-    async route => {
-      const request = route.request(),
-        url = new URL(request.url()),
-        path = url.pathname,
-        method = request.method(),
-        body = request.postDataJSON();
-      requests.push({ path, method, body });
-      const json = (value: unknown, status = 200) =>
-        route.fulfill({ status, contentType: 'application/json', body: JSON.stringify(value) });
-      if (path === '/api/status')
-        return json({
-          authenticated: true,
-          principal: 'did:jwk:browser-delegate',
-          ownerDid: 'did:jwk:user',
-          expiresAt: '2099-01-01T00:00:00Z',
-          inferenceReady: true,
-          model: 'test',
-        });
-      if (path === '/api/connectors')
-        return json({ connectors: [], serverProposals: [], preparedDrafts: [], backgroundSync: true });
-      if (path === '/api/fleet/proposals') return json({ proposals: [] });
-      if (path === '/api/background/session') return json({ ready: true, modules: [...granted] });
-      if (path === '/api/background/access') return json({ ready: granted.has(url.searchParams.get('module') || '') });
+  await mockStandardApiRoutes(page, records, {
+    requests,
+    status: { model: 'test' },
+    connectors: { backgroundSync: true },
+    onRoute: async ({ url, path, method, body, json }) => {
+      if (path === '/api/background/session') {
+        await json({ ready: true, modules: [...granted] });
+        return true;
+      }
+      if (path === '/api/background/access') {
+        await json({ ready: granted.has(url.searchParams.get('module') || '') });
+        return true;
+      }
       if (path === '/api/background/policies') {
         if (method === 'POST') {
           policies.splice(0, policies.length, {
@@ -211,12 +193,20 @@ async function mockWorkspace(page: Page, options: { connected?: boolean; granted
             moduleFingerprint: 'test',
             updatedAt: date,
           });
-          return json({ policy: policies[0] });
+          await json({ policy: policies[0] });
+          return true;
         }
-        return json({ policies });
+        await json({ policies });
+        return true;
       }
-      if (path === '/api/background/records') return json({ records: [stockRecord] });
-      if (path === '/api/background/receipts') return json({ receipts: [] });
+      if (path === '/api/background/records') {
+        await json({ records: [stockRecord] });
+        return true;
+      }
+      if (path === '/api/background/receipts') {
+        await json({ receipts: [] });
+        return true;
+      }
       if (path === '/api/background/reviews' && method === 'POST') {
         const decided = body.decisions.map((decision: any) =>
           Object.assign(
@@ -224,16 +214,21 @@ async function mockWorkspace(page: Page, options: { connected?: boolean; granted
             { status: decision.verdict === 'approved' ? 'committed' : 'dismissed' },
           ),
         );
-        return json({ reviews: decided });
+        await json({ reviews: decided });
+        return true;
       }
-      if (path === '/api/background/reviews') return json({ reviews });
+      if (path === '/api/background/reviews') {
+        await json({ reviews });
+        return true;
+      }
       if (path.startsWith('/api/background/reviews/') && method === 'POST') {
         const review = reviews.find(item => path.endsWith(item.reviewId));
         Object.assign(review, { status: 'committed' });
-        return json({ review });
+        await json({ review });
+        return true;
       }
-      if (path === '/api/background/apps')
-        return json({
+      if (path === '/api/background/apps') {
+        await json({
           apps: [app],
           suggestions: [
             {
@@ -248,8 +243,10 @@ async function mockWorkspace(page: Page, options: { connected?: boolean; granted
             },
           ],
         });
-      if (path.endsWith('/versions'))
-        return json({
+        return true;
+      }
+      if (path.endsWith('/versions')) {
+        await json({
           versions: [
             {
               schemaVersion: 1,
@@ -261,9 +258,20 @@ async function mockWorkspace(page: Page, options: { connected?: boolean; granted
             },
           ],
         });
-      if (path.endsWith('/artifact')) return json(artifact);
-      if (path.endsWith('/refresh-schedule')) return json({ schedule: null });
-      if (path === '/api/background/jobs' && method === 'GET') return json({ jobs, inferenceReady: true });
+        return true;
+      }
+      if (path.endsWith('/artifact')) {
+        await json(artifact);
+        return true;
+      }
+      if (path.endsWith('/refresh-schedule')) {
+        await json({ schedule: null });
+        return true;
+      }
+      if (path === '/api/background/jobs' && method === 'GET') {
+        await json({ jobs, inferenceReady: true });
+        return true;
+      }
       if (path === '/api/background/jobs' && method === 'POST') {
         const job: any = {
           id: `job-${jobs.length + 1}`,
@@ -312,42 +320,31 @@ async function mockWorkspace(page: Page, options: { connected?: boolean; granted
               result: { conversation, userMessage, assistantMessage },
             });
           }, 700);
-        return json({ job }, 202);
+        await json({ job }, 202);
+        return true;
       }
       if (path.startsWith('/api/background/jobs/')) {
         const [, id, action] =
           path.match(/^\/api\/background\/jobs\/([^/]+)(?:\/(authorize|cancel|retry|answer))?$/) || [];
         const job = jobs.find(job => job.id === id);
-        if (!job) return json({ error: 'Request unavailable.' }, 404);
+        if (!job) {
+          await json({ error: 'Request unavailable.' }, 404);
+          return true;
+        }
         if (action && method === 'POST')
           job.status = action === 'cancel' ? 'cancelled' : action === 'authorize' ? 'succeeded' : 'queued';
-        return json({ job });
+        await json({ job });
+        return true;
       }
-      if (path === '/__dwn-test/conversations') return json({ conversations: records.conversation });
-      if (path === '/__dwn-test/memories') return json({ memories: records.memory });
       if (path === '/api/feedback' && method === 'POST') {
-        return json(
+        await json(
           { submissionId: 'fb-srv-1', feedbackId: body?.feedbackId || 'fb-1', createdAt: date, bytes: 1024 },
           201,
         );
+        return true;
       }
-      const messages = path.match(/^\/__dwn-test\/conversations\/([^/]+)\/(messages|runs)$/);
-      if (messages)
-        return json({
-          [messages[2]]: records[messages[2] === 'messages' ? 'message' : 'run'].filter(
-            record => record.conversationId === messages[1],
-          ),
-        });
-      const list = path.match(/^\/__dwn-test\/records\/([^/]+)$/);
-      if (list && method === 'POST') {
-        const target = (records[list[1]] ??= []);
-        const entry = { id: `${list[1]}-${target.length + 1}`, ...(body?.data ?? {}) };
-        target.push(entry);
-        return json({ record: entry }, 201);
-      }
-      if (list) return json({ records: records[list[1]] ?? [] });
-      if (path === '/__dwn-test/protocols')
-        return json({
+      if (path === '/__dwn-test/protocols') {
+        await json({
           protocols: appModules.map(module => ({
             ...state(module),
             paths: module.paths.map(path => path.path),
@@ -356,22 +353,31 @@ async function mockWorkspace(page: Page, options: { connected?: boolean; granted
               : {}),
           })),
         });
+        return true;
+      }
       if (path.startsWith('/__dwn-test/protocols/')) {
         const key = decodeURIComponent(path.slice('/__dwn-test/protocols/'.length)).replace(/\/records$/, '');
         const module = appModules.find(module => module.id === key || module.protocol === key);
-        return module
+        await (module
           ? json({ protocol: state(module), records: module.id === watchlist.id ? [stockRecord] : [] })
-          : json({ error: 'Unknown module' }, 404);
+          : json({ error: 'Unknown module' }, 404));
+        return true;
       }
       if (path === '/__dwn-test/wallet/connect') {
         for (const uri of body.modules ?? []) granted.add(uri);
-        return json({ ok: true });
+        await json({ ok: true });
+        return true;
       }
-      if (path.startsWith('/__dwn-test/wallet/') || path === '/__dwn-test/sync')
-        return json({ ok: true, remaining: 0 });
-      return json({ error: `Unmocked ${path}` }, 404);
+      if (path.startsWith('/__dwn-test/wallet/')) {
+        await json({ ok: true, remaining: 0 });
+        return true;
+      }
+      return false;
     },
-  );
+    onUnmatched: async ({ path, json }) => {
+      await json({ error: `Unmocked ${path}` }, 404);
+    },
+  });
   return { requests, records, jobs, reviews, app, versionId, artifact };
 }
 async function navigation(page: Page) {
@@ -594,14 +600,7 @@ test('the initial wallet connection automatically supplies worker access without
   page,
 }) => {
   const mock = await mockWorkspace(page, { connected: false });
-  await page.route('**/src/workers-client.ts*', route =>
-    route.fulfill({
-      contentType: 'application/javascript',
-      body: `
-export const browserWorkers={getStatus:async()=>({machine:{machineId:'test-machine',enclavePublicKeyJwk:{kty:'EC'}}}),verifyAndPinMachineEnclave:async()=>({kty:'EC'}),listPendingProposals:async()=>({proposals:[]})};
-`,
-    }),
-  );
+  await mockWorkersClientModule(page);
   let ready = false,
     transfers = 0;
   await page.route('**/api/background/session*', route => {
@@ -629,14 +628,7 @@ test('a linked request shows only the verified requester and scope, then resumes
     if (route.request().method() === 'POST') granted = true;
     return route.fulfill({ json: { ready: true, modules: granted ? [STOCKS_PROTOCOL_URI] : [] } });
   });
-  await page.route('**/src/workers-client.ts*', route =>
-    route.fulfill({
-      contentType: 'application/javascript',
-      body: `
-export const browserWorkers={getStatus:async()=>({machine:{machineId:'test-machine',enclavePublicKeyJwk:{kty:'EC'}}}),verifyAndPinMachineEnclave:async()=>({kty:'EC'}),listPendingProposals:async()=>({proposals:[]})};
-`,
-    }),
-  );
+  await mockWorkersClientModule(page);
   const job = {
     id: 'job-claude',
     kind: 'records.read',
@@ -1525,17 +1517,7 @@ test('a live change stream replaces polling: pushed jobs and reviews apply direc
 }) => {
   const mock = await mockWorkspace(page);
   // Playwright route mocks cannot hold a response open, so a real local server streams the events.
-  const clients = new Set<ServerResponse>();
-  const server = createServer((req, res) => {
-    res.writeHead(200, { 'Content-Type': 'text/event-stream', 'Cache-Control': 'no-cache' });
-    res.write('event: ready\ndata: {}\n\n');
-    clients.add(res);
-    req.on('close', () => clients.delete(res));
-  });
-  await new Promise<void>(resolve => server.listen(0, '127.0.0.1', resolve));
-  await page.route('**/api/background/stream', route =>
-    route.continue({ url: `http://127.0.0.1:${(server.address() as AddressInfo).port}/stream` }),
-  );
+  const { clients, close: closeSse } = await createBackgroundSseServer(page);
   try {
     await page.goto('/');
     await expect(page.getByRole('heading', { name: 'Hi, I’m Briand.' })).toBeVisible();
@@ -1595,8 +1577,7 @@ test('a live change stream replaces polling: pushed jobs and reviews apply direc
     await expect(page.getByText('Pushed list').first()).toBeVisible();
     expect(reads()).toBe(settled);
   } finally {
-    for (const res of clients) res.end();
-    server.close();
+    closeSse();
   }
 });
 
@@ -1917,17 +1898,7 @@ test('Your apps updates running build repair progress and failures live over job
   page,
 }) => {
   const mock = await mockWorkspace(page);
-  const clients = new Set<ServerResponse>();
-  const server = createServer((req, res) => {
-    res.writeHead(200, { 'Content-Type': 'text/event-stream', 'Cache-Control': 'no-cache' });
-    res.write('event: ready\ndata: {}\n\n');
-    clients.add(res);
-    req.on('close', () => clients.delete(res));
-  });
-  await new Promise<void>(resolve => server.listen(0, '127.0.0.1', resolve));
-  await page.route('**/api/background/stream', route =>
-    route.continue({ url: `http://127.0.0.1:${(server.address() as AddressInfo).port}/stream` }),
-  );
+  const { clients, close: closeSse } = await createBackgroundSseServer(page);
   try {
     const baseJob = {
       id: 'job-live-build',
@@ -1987,8 +1958,7 @@ test('Your apps updates running build repair progress and failures live over job
       ),
     ).toBe(true);
   } finally {
-    for (const res of clients) res.end();
-    server.close();
+    closeSse();
   }
 });
 
@@ -2380,7 +2350,7 @@ test('in-conversation feedback dialog sends traces to backend + saves local DWN 
   await expect(page.getByText('I built your calendar app.')).toBeVisible();
 
   // 1. Open Response details and inspect multi-trace view + Share button.
-  await page.getByRole('button', { name: 'Response details', exact: true }).click();
+  await page.getByRole('button', { name: 'Used 1 memory', exact: true }).click();
   const panel = page.getByRole('complementary', { name: 'Response details' });
   await expect(panel.getByText('Assistant turn', { exact: true })).toBeVisible();
   await expect(panel.getByText('App build', { exact: true })).toBeVisible();
@@ -2945,17 +2915,7 @@ test('upgraded inline save receipt coalesces reads, masks sensitive rows, suppor
   const mock = await mockWorkspace(page, {
     granted: [APPS_PROTOCOL_URI, ...appModules.map(m => m.protocol), EVENTS_PROTOCOL_URI, BILLS_PROTOCOL_URI],
   });
-  const clients = new Set<ServerResponse>();
-  const sseServer = createServer((req, res) => {
-    res.writeHead(200, { 'Content-Type': 'text/event-stream', 'Cache-Control': 'no-cache' });
-    res.write('event: ready\ndata: {}\n\n');
-    clients.add(res);
-    req.on('close', () => clients.delete(res));
-  });
-  await new Promise<void>(resolve => sseServer.listen(0, '127.0.0.1', resolve));
-  await page.route('**/api/background/stream', route =>
-    route.continue({ url: `http://127.0.0.1:${(sseServer.address() as AddressInfo).port}/stream` }),
-  );
+  const { clients, close: closeSse } = await createBackgroundSseServer(page);
 
   const receiptsList: any[] = [
     {
@@ -3172,8 +3132,7 @@ test('upgraded inline save receipt coalesces reads, masks sensitive rows, suppor
     await expect(mixedCard).toContainText('Undone (3) in');
     await expect(mixedCard.getByRole('button', { name: /Undo|Retry remaining undo/ })).toHaveCount(0);
   } finally {
-    for (const res of clients) res.end();
-    sseServer.close();
+    closeSse();
   }
 });
 
@@ -3577,17 +3536,7 @@ test('Undo preserves partial 202/503 admissions, awaits delayed update receipts 
   const mock = await mockWorkspace(page, {
     granted: [APPS_PROTOCOL_URI, ...appModules.map(m => m.protocol)],
   });
-  const clients = new Set<ServerResponse>();
-  const sseServer = createServer((req, res) => {
-    res.writeHead(200, { 'Content-Type': 'text/event-stream', 'Cache-Control': 'no-cache' });
-    res.write('event: ready\ndata: {}\n\n');
-    clients.add(res);
-    req.on('close', () => clients.delete(res));
-  });
-  await new Promise<void>(resolve => sseServer.listen(0, '127.0.0.1', resolve));
-  await page.route('**/api/background/stream', route =>
-    route.continue({ url: `http://127.0.0.1:${(sseServer.address() as AddressInfo).port}/stream` }),
-  );
+  const { clients, close: closeSse } = await createBackgroundSseServer(page);
 
   // Delayed update receipt on initial load: clicking Undo must refresh/wait and request 'write' (NEVER 'delete').
   let releaseInitialReceipts!: () => void;
@@ -3796,8 +3745,7 @@ test('Undo preserves partial 202/503 admissions, awaits delayed update receipts 
       .sort();
     expect(retryKeys).toEqual(['undo:op-upd-1:retry:1', 'undo:op-upd-2:retry:1']);
   } finally {
-    for (const res of clients) res.end();
-    sseServer.close();
+    closeSse();
   }
 });
 
@@ -3807,17 +3755,7 @@ test('overlapping SSE receipt invalidation queues one trailing refresh, and dele
   const mock = await mockWorkspace(page, {
     granted: [APPS_PROTOCOL_URI, ...appModules.map(m => m.protocol), EVENTS_PROTOCOL_URI],
   });
-  const clients = new Set<ServerResponse>();
-  const sseServer = createServer((req, res) => {
-    res.writeHead(200, { 'Content-Type': 'text/event-stream', 'Cache-Control': 'no-cache' });
-    res.write('event: ready\ndata: {}\n\n');
-    clients.add(res);
-    req.on('close', () => clients.delete(res));
-  });
-  await new Promise<void>(resolve => sseServer.listen(0, '127.0.0.1', resolve));
-  await page.route('**/api/background/stream', route =>
-    route.continue({ url: `http://127.0.0.1:${(sseServer.address() as AddressInfo).port}/stream` }),
-  );
+  const { clients, close: closeSse } = await createBackgroundSseServer(page);
 
   // Part A: Delay initial receipts read; emit SSE change mid-flight -> stale first response MUST trigger ONE trailing refresh!
   let releaseFirstReceiptRead!: () => void;
@@ -3957,8 +3895,7 @@ test('overlapping SSE receipt invalidation queues one trailing refresh, and dele
     await expect.poll(() => appsCalls).toBeGreaterThan(appsCallsBeforeDelete);
     await expect(buildCard.getByRole('button', { name: /Share app|Share published version/ })).toHaveCount(0);
   } finally {
-    for (const res of clients) res.end();
-    sseServer.close();
+    closeSse();
   }
 });
 
@@ -3969,17 +3906,7 @@ test('unknown custom collections stay label-only even with event/task paths, and
   const mock = await mockWorkspace(page, {
     granted: [APPS_PROTOCOL_URI, ...appModules.map(m => m.protocol), EVENTS_PROTOCOL_URI, CUSTOM_URI],
   });
-  const clients = new Set<ServerResponse>();
-  const sseServer = createServer((req, res) => {
-    res.writeHead(200, { 'Content-Type': 'text/event-stream', 'Cache-Control': 'no-cache' });
-    res.write('event: ready\ndata: {}\n\n');
-    clients.add(res);
-    req.on('close', () => clients.delete(res));
-  });
-  await new Promise<void>(resolve => sseServer.listen(0, '127.0.0.1', resolve));
-  await page.route('**/api/background/stream', route =>
-    route.continue({ url: `http://127.0.0.1:${(sseServer.address() as AddressInfo).port}/stream` }),
-  );
+  const { clients, close: closeSse } = await createBackgroundSseServer(page);
 
   await page.route(
     url => url.pathname === '/api/background/receipts',
@@ -4111,8 +4038,7 @@ test('unknown custom collections stay label-only even with event/task paths, and
     await expect(eventsCard.getByRole('button', { name: 'My itinerary', exact: true })).toHaveCount(0);
     await expect(eventsCard.getByRole('button', { name: 'Event map', exact: true })).toHaveCount(0);
   } finally {
-    for (const res of clients) res.end();
-    sseServer.close();
+    closeSse();
   }
 });
 
@@ -4122,17 +4048,7 @@ test('evicted running Undo shows Retry immediately without SSE, Share rejects 50
   const mock = await mockWorkspace(page, {
     granted: [APPS_PROTOCOL_URI, ...appModules.map(m => m.protocol), EVENTS_PROTOCOL_URI],
   });
-  const clients = new Set<ServerResponse>();
-  const sseServer = createServer((req, res) => {
-    res.writeHead(200, { 'Content-Type': 'text/event-stream', 'Cache-Control': 'no-cache' });
-    res.write('event: ready\ndata: {}\n\n');
-    clients.add(res);
-    req.on('close', () => clients.delete(res));
-  });
-  await new Promise<void>(resolve => sseServer.listen(0, '127.0.0.1', resolve));
-  await page.route('**/api/background/stream', route =>
-    route.continue({ url: `http://127.0.0.1:${(sseServer.address() as AddressInfo).port}/stream` }),
-  );
+  const { clients, close: closeSse } = await createBackgroundSseServer(page);
 
   // --- Part 1 (Finding H): Evict running undo with 55 newer jobs -> exact-ID fetch fails -> Retry appears with ZERO subsequent SSE ---
   let undoStatus: 'running' | 'failed' = 'running';
@@ -4400,13 +4316,13 @@ test('evicted running Undo shows Retry immediately without SSE, Share rejects 50
     await expect(buildCard.getByRole('link', { name: 'Open app' })).toHaveCount(0);
     await expect(buildCard.getByRole('status').first()).toContainText('Preview ready');
 
-    // Open Preview dialog then delete app via SSE -> open Preview dialog closes AND sample thumbnail disappears!
+    // Open Preview split pane then delete app via SSE -> open Preview pane closes AND sample thumbnail disappears!
     await buildCard.getByRole('button', { name: 'Preview app', exact: true }).click();
-    const previewDialog = page.getByRole('dialog', { name: 'Recheck Share App' });
-    await expect(previewDialog).toBeVisible();
+    const previewPane = page.getByRole('complementary', { name: 'Recheck Share App preview' });
+    await expect(previewPane).toBeVisible();
     appsRouteMode = 'deleted';
     for (const res of clients) res.write('event: change\ndata: {"topic":"apps"}\n\n');
-    await expect(previewDialog).toBeHidden();
+    await expect(previewPane).toBeHidden();
     await expect(buildCard.getByRole('button', { name: /Preview Recheck Share App/ })).toHaveCount(0);
     await expect(buildCard.getByRole('button', { name: 'Preview app', exact: true })).toHaveCount(0);
     await expect(buildCard.getByRole('button', { name: 'Edit app', exact: true })).toHaveCount(0);
@@ -4420,8 +4336,7 @@ test('evicted running Undo shows Retry immediately without SSE, Share rejects 50
     await expect(receiptCard.getByRole('button', { name: 'Retry remaining undo', exact: true })).toBeVisible();
     await expect(receiptCard).toContainText('DWN temporarily rejected undo.');
   } finally {
-    for (const res of clients) res.end();
-    sseServer.close();
+    closeSse();
   }
 });
 
@@ -4431,17 +4346,7 @@ test('Apps page trailing 503 during Share refuses stale QR while preserving libr
   const mock = await mockWorkspace(page, {
     granted: [APPS_PROTOCOL_URI, ...appModules.map(m => m.protocol), EVENTS_PROTOCOL_URI],
   });
-  const clients = new Set<ServerResponse>();
-  const sseServer = createServer((req, res) => {
-    res.writeHead(200, { 'Content-Type': 'text/event-stream', 'Cache-Control': 'no-cache' });
-    res.write('event: ready\ndata: {}\n\n');
-    clients.add(res);
-    req.on('close', () => clients.delete(res));
-  });
-  await new Promise<void>(resolve => sseServer.listen(0, '127.0.0.1', resolve));
-  await page.route('**/api/background/stream', route =>
-    route.continue({ url: `http://127.0.0.1:${(sseServer.address() as AddressInfo).port}/stream` }),
-  );
+  const { clients, close: closeSse } = await createBackgroundSseServer(page);
 
   const livePublished = {
     ...mock.app,
@@ -4560,7 +4465,7 @@ test('Apps page trailing 503 during Share refuses stale QR while preserving libr
     await expect(draftCard.getByRole('button', { name: 'Publish app', exact: true })).toBeVisible();
 
     await draftCard.getByRole('button', { name: 'Preview app', exact: true }).click();
-    const draftPreview = page.getByRole('dialog', { name: 'Chat Draft Delete App' });
+    const draftPreview = page.getByRole('complementary', { name: 'Chat Draft Delete App preview' });
     await expect(draftPreview).toBeVisible();
 
     draftDeleted = true;
@@ -4580,8 +4485,7 @@ test('Apps page trailing 503 during Share refuses stale QR while preserving libr
     await expect(draftCardReloaded.getByRole('button', { name: 'Edit app', exact: true })).toHaveCount(0);
     await expect(draftCardReloaded.getByRole('button', { name: 'Publish app', exact: true })).toHaveCount(0);
   } finally {
-    for (const res of clients) res.end();
-    sseServer.close();
+    closeSse();
   }
 });
 
@@ -4591,17 +4495,7 @@ test('Finding #11: module proposal editor guards revision conflicts without over
   const mock = await mockWorkspace(page, {
     granted: [APPS_PROTOCOL_URI, ...appModules.map(m => m.protocol)],
   });
-  const clients = new Set<ServerResponse>();
-  const sseServer = createServer((req, res) => {
-    res.writeHead(200, { 'Content-Type': 'text/event-stream', 'Cache-Control': 'no-cache' });
-    res.write('event: ready\ndata: {}\n\n');
-    clients.add(res);
-    req.on('close', () => clients.delete(res));
-  });
-  await new Promise<void>(resolve => sseServer.listen(0, '127.0.0.1', resolve));
-  await page.route('**/api/background/stream', route =>
-    route.continue({ url: `http://127.0.0.1:${(sseServer.address() as AddressInfo).port}/stream` }),
-  );
+  const { clients, close: closeSse } = await createBackgroundSseServer(page);
 
   const moduleUri = 'https://briand.app/modules/private/m0123456789abcdef01234567/v1';
   const makeDraft = (title: string) => ({
@@ -4773,7 +4667,6 @@ test('Finding #11: module proposal editor guards revision conflicts without over
     const addedField = decidedPayload!.draft.types[0].fields.find((fld: any) => fld.name === 'skyQuality');
     expect(addedField?.enum).toEqual(['clear', 'hazy', 'overcast']);
   } finally {
-    for (const res of clients) res.end();
-    sseServer.close();
+    closeSse();
   }
 });

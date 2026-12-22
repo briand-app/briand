@@ -6,10 +6,10 @@
   "license": "AGPL-3.0",
   "description": "Canonical Enbox module directory and chat capture index for Briand.",
   "exports": {
-    "./index.json": "./index.json",
-    "./chat-index.json": "./chat-index.json"
+    "./index.json": "./index.json"
   },
   "dependencies": {
+    "@enbox/dwn-sdk-js": "0.5.1",
     "@enbox/modules": "0.2.131"
   },
   "scripts": {

@@ -78,13 +78,7 @@ export function draftFromApp(app: PersonalApp): AppDraft {
   };
 }
 
-export function formatHost(url: string): string {
-  try {
-    return new URL(url.replace(/\{[^}]+\}/g, 'example')).hostname;
-  } catch {
-    return url;
-  }
-}
+export { formatHost } from '../format';
 
 export function missingParentsFor(option: ModuleChoice, selectedUris: ReadonlySet<string>): string[] {
   if (!option.parentOptions?.length || option.parentOptions.some(group => group.length === 0)) return [];

@@ -52,13 +52,14 @@ export function detectSecretLeak(text) {
 
 export function normalizeSlotKey(raw) {
   if (typeof raw !== 'string') return undefined;
-  const trimmed = raw
+  const cleaned = raw
     .trim()
     .toLowerCase()
     .replace(/[^a-z0-9:._-]+/g, '-')
-    .replace(/^-+|-+$/g, '');
-  if (!trimmed || trimmed.length > 120) return undefined;
-  return trimmed;
+    .replace(/^-+|-+$/g, '')
+    .slice(0, 120)
+    .replace(/-+$/, '');
+  return cleaned.length >= 2 ? cleaned : undefined;
 }
 
 export function markerMapping(markerType) {
@@ -131,64 +132,6 @@ export function stripFencedCodeBlocks(text) {
     }
   }
   return kept.join('\n');
-}
-
-/**
- * Extracts strictly user-authored text from a parsed JSONL transcript record.
- * Excludes assistant messages, system/summary records, meta entries, tool_result blocks,
- * images, documents, thinking blocks, and tool_use blocks.
- */
-export function extractUserTextFromTranscriptEntry(entry) {
-  if (!entry || typeof entry !== 'object' || Array.isArray(entry)) return undefined;
-  if (entry.isMeta === true || entry.isCompactSummary === true || entry.isApiErrorMessage === true) {
-    return undefined;
-  }
-  const topType = String(entry.type ?? '').toLowerCase();
-  if (
-    topType === 'summary' ||
-    topType === 'system' ||
-    topType === 'assistant' ||
-    topType === 'tool' ||
-    topType === 'tool_result'
-  ) {
-    return undefined;
-  }
-  const nested =
-    entry.message && typeof entry.message === 'object' && !Array.isArray(entry.message) ? entry.message : undefined;
-  const nestedRole = nested && nested.role !== undefined ? String(nested.role).toLowerCase() : undefined;
-  const topRole = entry.role !== undefined ? String(entry.role).toLowerCase() : undefined;
-  if (nestedRole !== undefined) {
-    if (nestedRole !== 'user') return undefined;
-  } else if (topRole !== undefined) {
-    if (topRole !== 'user') return undefined;
-  } else if (topType !== 'user') {
-    return undefined;
-  }
-
-  const content = nested ? nested.content : (entry.content ?? entry.text);
-  if (typeof content === 'string') {
-    const trimmed = content.trim();
-    return trimmed || undefined;
-  }
-  if (Array.isArray(content)) {
-    const parts = [];
-    for (const part of content) {
-      if (typeof part === 'string') {
-        if (part.trim()) parts.push(part.trim());
-      } else if (
-        part &&
-        typeof part === 'object' &&
-        !Array.isArray(part) &&
-        part.type === 'text' &&
-        typeof part.text === 'string'
-      ) {
-        if (part.text.trim()) parts.push(part.text.trim());
-      }
-    }
-    const joined = parts.join('\n').trim();
-    return joined || undefined;
-  }
-  return undefined;
 }
 
 /**

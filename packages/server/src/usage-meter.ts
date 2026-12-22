@@ -1,5 +1,6 @@
 import { AsyncLocalStorage } from 'node:async_hooks';
 import { isLosslessNumber, parse as parseLossless } from 'lossless-json';
+import { abortable } from './openrouter-http.js';
 
 export type UsagePurpose = 'answer' | 'specialist' | 'safety' | 'memory' | 'web-search' | 'media' | 'speech';
 export interface UsageScope {
@@ -149,17 +150,6 @@ function statsOf(value: Record<string, unknown>): Record<string, unknown> {
   return result;
 }
 type AttemptState = { id: string; done: Promise<void>; stop: () => void };
-async function abortable<T>(operation: Promise<T>, signal: AbortSignal): Promise<T> {
-  if (signal.aborted) {
-    void operation.catch(() => {});
-    throw signal.reason;
-  }
-  return new Promise<T>((resolve, reject) => {
-    const abort = () => reject(signal.reason);
-    signal.addEventListener('abort', abort, { once: true });
-    operation.then(resolve, reject).finally(() => signal.removeEventListener('abort', abort));
-  });
-}
 
 /** One row per real HTTP dispatch. Provider calls remain usable with their
  * normal parsers; this bounded observer records only accounting metadata. */

@@ -1,5 +1,4 @@
 import assert from 'node:assert/strict';
-import { createHash } from 'node:crypto';
 import { join } from 'node:path';
 import test from 'node:test';
 import { DwnPermissionGrant } from '@enbox/agent';
@@ -18,20 +17,10 @@ import type { CloudCoordinator } from './cloud-coordinator.js';
 import { InferenceAuth } from './inference-auth.js';
 import { resultText } from './mcp/presentation.js';
 import { createBackgroundDwnHarness } from './test-support/background-dwn-harness.js';
+import { until } from './test-support/background-workspace-harness.js';
+import { pkceChallenge, startHttpServer } from './test-support/http-test-harness.js';
 import { OAuthIssuer } from './wallet-oauth/oidc-issuer.js';
 import type { BackgroundDataOperation } from '@briand/shared/background-data';
-
-function s256(verifier: string): string {
-  return createHash('sha256').update(verifier).digest('base64url');
-}
-
-const until = async (read: () => boolean, message: () => string) => {
-  const deadline = Date.now() + 25_000;
-  while (!read()) {
-    if (Date.now() > deadline) assert.fail(message());
-    await new Promise(resolve => setTimeout(resolve, 15));
-  }
-};
 
 test('Plan 02 + 05 + 06 + 08: real MCP SDK client conformance, 2 registrations, injected-clock refresh across restart, durable continuations & selective handoff', async () => {
   const f = await createBackgroundDwnHarness({ startWithoutStock: true, canonicalStock: true });
@@ -84,9 +73,8 @@ test('Plan 02 + 05 + 06 + 08: real MCP SDK client conformance, 2 registrations, 
   };
 
   let instance = startServer();
-  let server = instance.app.listen(0, '127.0.0.1');
-  await new Promise<void>(resolve => server.once('listening', resolve));
-  let baseUrl = `http://127.0.0.1:${(server.address() as { port: number }).port}`;
+  const started = await startHttpServer(instance.app);
+  let { server, baseUrl } = started;
 
   const signInOwner = async () => {
     const delegate = (await f.acquire()).enbox;
@@ -139,7 +127,7 @@ test('Plan 02 + 05 + 06 + 08: real MCP SDK client conformance, 2 registrations, 
         body: JSON.stringify({
           client_id: dcr.client_id,
           redirect_uri: 'http://127.0.0.1:9922/cb',
-          code_challenge: s256(verifier),
+          code_challenge: pkceChallenge(verifier),
           code_challenge_method: 'S256',
           resource: `${baseUrl}/mcp`,
           scope: scopes.join(' '),

@@ -1,6 +1,12 @@
-import { createHmac, timingSafeEqual } from 'node:crypto';
-import { canonicalJson } from '@briand/shared/record-schema';
 import { MAX_BACKGROUND_FILE_BYTES } from '@briand/shared/files-protocol';
+import { canonicalJson } from '@briand/shared/record-schema';
+import {
+  decodeBase64UrlJson,
+  encodeSignedHandle,
+  hmacBase64Url,
+  safeMacEqual,
+  splitSignedHandle,
+} from './signed-handle.js';
 
 /**
  * Stateless, restart-safe HMAC-SHA256 opaque selection handles for linking
@@ -31,17 +37,7 @@ export interface FileSelectionPayload {
 }
 
 function signSelection(secret: string, binding: FileSelectionBinding, encodedPayload: string): string {
-  return createHmac('sha256', secret)
-    .update(`file-selection-v1\0${canonicalJson(binding)}\0${encodedPayload}`)
-    .digest()
-    .subarray(0, 16)
-    .toString('base64url');
-}
-
-function safeEqual(a: string, b: string): boolean {
-  const bufA = Buffer.from(a, 'utf8');
-  const bufB = Buffer.from(b, 'utf8');
-  return bufA.length === bufB.length && timingSafeEqual(bufA, bufB);
+  return hmacBase64Url(secret, `file-selection-v1\0${canonicalJson(binding)}\0${encodedPayload}`, 16);
 }
 
 export function issueFileSelectionHandle(
@@ -76,10 +72,8 @@ export function issueFileSelectionHandle(
     ...(input.byteLength !== undefined ? { b: input.byteLength } : {}),
     ...(input.sha256 ? { s: input.sha256.slice(0, 64) } : {}),
   };
-  const encoded = Buffer.from(JSON.stringify(compact), 'utf8').toString('base64url');
-  const mac = signSelection(secret, binding, encoded);
   return {
-    handle: `${FILE_SELECTION_PREFIX}${encoded}.${mac}`,
+    handle: encodeSignedHandle(FILE_SELECTION_PREFIX, compact, encoded => signSelection(secret, binding, encoded)),
     expiresAt: new Date(expiresAtMs).toISOString(),
   };
 }
@@ -90,47 +84,34 @@ export function verifyFileSelectionHandle(
   expectedBinding: FileSelectionBinding,
   nowMs = Date.now(),
 ): { ok: true; selection: FileSelectionPayload } | { ok: false; reason: 'invalid' | 'expired' } {
-  const trimmed = handle.trim();
-  if (!trimmed.startsWith(FILE_SELECTION_PREFIX) || trimmed.length > 1024) {
-    return { ok: false, reason: 'invalid' };
-  }
-  const body = trimmed.slice(FILE_SELECTION_PREFIX.length);
-  const dot = body.indexOf('.');
-  if (dot <= 0 || dot === body.length - 1) return { ok: false, reason: 'invalid' };
-  const encoded = body.slice(0, dot);
-  const mac = body.slice(dot + 1);
-  const expectedMac = signSelection(secret, expectedBinding, encoded);
-  if (!safeEqual(mac, expectedMac)) return { ok: false, reason: 'invalid' };
-  try {
-    const parsed = JSON.parse(Buffer.from(encoded, 'base64url').toString('utf8')) as Record<string, unknown>;
-    const kind = parsed.k === 'a' ? 'attachment' : parsed.k === 'f' ? 'file' : undefined;
-    const targetRecordId =
-      typeof parsed.id === 'string' && parsed.id.trim().length > 0 && parsed.id.length <= 256
-        ? parsed.id.trim()
-        : undefined;
-    const expiresAt = typeof parsed.exp === 'number' && Number.isFinite(parsed.exp) ? parsed.exp : undefined;
-    if (!kind || !targetRecordId || expiresAt === undefined) return { ok: false, reason: 'invalid' };
-    if (nowMs >= expiresAt) return { ok: false, reason: 'expired' };
-    const byteLength =
-      typeof parsed.b === 'number' &&
-      Number.isInteger(parsed.b) &&
-      parsed.b > 0 &&
-      parsed.b <= MAX_BACKGROUND_FILE_BYTES
-        ? parsed.b
-        : undefined;
-    return {
-      ok: true,
-      selection: {
-        kind,
-        targetRecordId,
-        expiresAt,
-        ...(typeof parsed.n === 'string' && parsed.n ? { name: parsed.n } : {}),
-        ...(typeof parsed.m === 'string' && parsed.m ? { mediaType: parsed.m } : {}),
-        ...(byteLength !== undefined ? { byteLength } : {}),
-        ...(typeof parsed.s === 'string' && parsed.s ? { sha256: parsed.s } : {}),
-      },
-    };
-  } catch {
-    return { ok: false, reason: 'invalid' };
-  }
+  const parts = splitSignedHandle(handle, { prefix: FILE_SELECTION_PREFIX, maxLength: 1024 });
+  if (!parts) return { ok: false, reason: 'invalid' };
+  const expectedMac = signSelection(secret, expectedBinding, parts.encoded);
+  if (!safeMacEqual(parts.mac, expectedMac)) return { ok: false, reason: 'invalid' };
+  const parsed = decodeBase64UrlJson(parts.encoded);
+  if (!parsed) return { ok: false, reason: 'invalid' };
+  const kind = parsed.k === 'a' ? 'attachment' : parsed.k === 'f' ? 'file' : undefined;
+  const targetRecordId =
+    typeof parsed.id === 'string' && parsed.id.trim().length > 0 && parsed.id.length <= 256
+      ? parsed.id.trim()
+      : undefined;
+  const expiresAt = typeof parsed.exp === 'number' && Number.isFinite(parsed.exp) ? parsed.exp : undefined;
+  if (!kind || !targetRecordId || expiresAt === undefined) return { ok: false, reason: 'invalid' };
+  if (nowMs >= expiresAt) return { ok: false, reason: 'expired' };
+  const byteLength =
+    typeof parsed.b === 'number' && Number.isInteger(parsed.b) && parsed.b > 0 && parsed.b <= MAX_BACKGROUND_FILE_BYTES
+      ? parsed.b
+      : undefined;
+  return {
+    ok: true,
+    selection: {
+      kind,
+      targetRecordId,
+      expiresAt,
+      ...(typeof parsed.n === 'string' && parsed.n ? { name: parsed.n } : {}),
+      ...(typeof parsed.m === 'string' && parsed.m ? { mediaType: parsed.m } : {}),
+      ...(byteLength !== undefined ? { byteLength } : {}),
+      ...(typeof parsed.s === 'string' && parsed.s ? { sha256: parsed.s } : {}),
+    },
+  };
 }

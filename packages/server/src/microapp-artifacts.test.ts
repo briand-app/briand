@@ -1,5 +1,5 @@
 import assert from 'node:assert/strict';
-import { mkdir, mkdtemp, rm, writeFile } from 'node:fs/promises';
+import { mkdir, mkdtemp, readFile, rm, writeFile } from 'node:fs/promises';
 import { tmpdir } from 'node:os';
 import { join } from 'node:path';
 import { gunzipSync, inflateSync } from 'node:zlib';
@@ -19,6 +19,8 @@ import {
   validateBriandRefs,
 } from '@briand/microapp-runtime/record-normalize';
 import { deletePreviewRecord, writePreviewRecord } from '@briand/microapp-runtime/preview-records';
+import { MICROAPP_TEMPLATE_DIR } from '@briand/microapp-runtime';
+import { PUBLIC_KEYLESS_SERVICES } from '@briand/shared/public-services';
 import { reachableAppPaths } from '@briand/shared/personal-apps';
 import { validateImportedSchema } from './schema-validation.js';
 import type { AppBuildPackage } from '@briand/shared/app-artifacts';
@@ -1353,5 +1355,54 @@ test('Step 7 (Topics 6B, 8, 9): CID fixtures, cross-module RecordReference joins
     );
   } finally {
     await rm(dir, { recursive: true, force: true });
+  }
+});
+
+test('template/build.mjs CURATED_PUBLIC_SERVICE_HOSTS stays in sync with PUBLIC_KEYLESS_SERVICES', async () => {
+  const buildSource = await readFile(join(MICROAPP_TEMPLATE_DIR, 'build.mjs'), 'utf8');
+  const hostsMatch = /const CURATED_PUBLIC_SERVICE_HOSTS = new Set\(\[([\s\S]*?)\]\);/.exec(buildSource);
+  const suffixesMatch = /const CURATED_PUBLIC_SERVICE_SUFFIXES = \[([\s\S]*?)\];/.exec(buildSource);
+  assert.ok(hostsMatch, 'CURATED_PUBLIC_SERVICE_HOSTS block must exist in template/build.mjs');
+  assert.ok(suffixesMatch, 'CURATED_PUBLIC_SERVICE_SUFFIXES block must exist in template/build.mjs');
+
+  const extractQuoted = (block: string) => [...block.matchAll(/'([^']+)'/g)].map(m => m[1].toLowerCase());
+  const buildHosts = new Set(extractQuoted(hostsMatch[1]));
+  const buildSuffixes = extractQuoted(suffixesMatch[1]);
+  const isApprovedByBuild = (host: string) => buildHosts.has(host) || buildSuffixes.some(s => host.endsWith(s));
+
+  const expectedExactHosts = new Set<string>();
+  for (const entry of PUBLIC_KEYLESS_SERVICES) {
+    const probeHost = new URL(entry.probeUrl).hostname.toLowerCase();
+    assert.equal(
+      isApprovedByBuild(probeHost),
+      true,
+      `PUBLIC_KEYLESS_SERVICES entry "${entry.id}" host "${probeHost}" must be approved in template/build.mjs`,
+    );
+    if (entry.url.includes('{s}.')) {
+      const expectedSuffix = probeHost.slice(probeHost.indexOf('.'));
+      assert.ok(
+        buildSuffixes.includes(expectedSuffix),
+        `Subdomain service "${entry.id}" suffix "${expectedSuffix}" must appear in CURATED_PUBLIC_SERVICE_SUFFIXES`,
+      );
+    } else {
+      expectedExactHosts.add(probeHost);
+    }
+    for (const noteUrl of entry.notes.match(/https:\/\/[^\s),]+/g) ?? []) {
+      const companionHost = new URL(noteUrl.replace(/\{[^}]+\}/g, 'example')).hostname.toLowerCase();
+      expectedExactHosts.add(companionHost);
+      assert.equal(
+        isApprovedByBuild(companionHost),
+        true,
+        `Companion host "${companionHost}" from "${entry.id}" notes must be approved in template/build.mjs`,
+      );
+    }
+  }
+
+  // Bidirectional check: no orphan/stale host in CURATED_PUBLIC_SERVICE_HOSTS missing from PUBLIC_KEYLESS_SERVICES.
+  for (const host of buildHosts) {
+    assert.ok(
+      expectedExactHosts.has(host),
+      `CURATED_PUBLIC_SERVICE_HOSTS entry "${host}" in template/build.mjs is not backed by PUBLIC_KEYLESS_SERVICES`,
+    );
   }
 });

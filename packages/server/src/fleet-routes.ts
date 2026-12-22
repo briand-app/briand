@@ -91,16 +91,6 @@ export function createFleetRouter(options: { auth: InferenceAuth; coordinator: C
   router.post(['/wake', '/machine/wake'], handleMachinePower('wake'));
   router.post(['/suspend', '/machine/suspend'], handleMachinePower('suspend'));
 
-  router.get(['/enclave-key', '/machine/enclave-key'], async (req, res, next) => {
-    try {
-      const accountId = account(req);
-      const info = await coordinator.getMachineEnclavePublicKey(accountId);
-      res.json(info);
-    } catch (error) {
-      next(error);
-    }
-  });
-
   router.get('/workers/:slotIndex', async (req, res, next) => {
     try {
       const accountId = account(req);

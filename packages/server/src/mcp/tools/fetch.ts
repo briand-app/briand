@@ -5,6 +5,7 @@ import { PROFILE_PROTOCOL_URI } from '@briand/shared/starter-protocols';
 import { ALL_SERVER_DIRECTORY_BUNDLES } from '../../protocols.js';
 import { conversationCitationUrl, memoryCitationUrl, recordCitationUrl } from '../presentation.js';
 import { isCrdtDeltaPath } from '../record-cursor.js';
+import { connectorModuleScopes, getConfirmedMemoryById, readConnectedProfile } from '../server/profile.js';
 import {
   clipText,
   type McpServerContext,
@@ -37,7 +38,7 @@ async function fetchProfileItem(
   ) {
     throw notFoundError();
   }
-  const profile = await ctx.readConnectedProfile(entry);
+  const profile = await readConnectedProfile(ctx, entry);
   if (!profile || !profile.exists) throw notFoundError();
   const titleName =
     profile.displayName && !profile.isPlaceholderDisplayName ? profile.displayName : abbreviateDid(profile.ownerDid);
@@ -85,7 +86,7 @@ async function fetchMemoryItem(
   ) {
     throw notFoundError();
   }
-  const memory = await ctx.getConfirmedMemoryById(entry, memoryId);
+  const memory = await getConfirmedMemoryById(ctx, entry, memoryId);
   if (!memory) throw notFoundError();
   return {
     id: rawId,
@@ -111,7 +112,7 @@ async function lookupFetchRecord(
 ): Promise<FetchedRecordData | undefined> {
   const { entry, effectiveScopes, signal } = call;
   if (ctx.options.background) {
-    const authorized = await ctx.connectorModuleScopes(entry);
+    const authorized = await connectorModuleScopes(ctx, entry);
     if (!authorized.has(target.protocol)) throw notFoundError();
     try {
       const res = await readBackgroundRecords(

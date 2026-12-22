@@ -15,19 +15,13 @@ import {
 } from '../voice-speech';
 import { AckPhrasePicker, TurnAcknowledgementCoordinator } from '../voice-acknowledgement';
 import { startVoiceMonitor, type VoiceMonitorController } from '../voice-vad';
+import type { VoiceTurnCallbacks } from '../chat/types';
 import './voice-mode.css';
+
+export type { VoiceTurnCallbacks };
 
 export type VoiceModePhase =
   'starting' | 'listening' | 'hearing' | 'transcribing' | 'thinking' | 'speaking' | 'paused' | 'waiting';
-
-export interface VoiceTurnCallbacks {
-  onDelta: (delta: string) => void;
-  onAnswerReady?: (finalText: string) => void;
-  onStatus: (label: string) => void;
-  onDone: (finalText: string) => void;
-  onWaiting: (kind: 'permission' | 'review' | 'configuration', detail?: string) => void;
-  onError: (message: string) => void;
-}
 
 export interface VoiceModeOverlayProps {
   open: boolean;

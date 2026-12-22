@@ -3,7 +3,7 @@ import test from 'node:test';
 import { setTimeout as sleep } from 'node:timers/promises';
 import { InferenceTurns, TurnError } from './inference-turns.js';
 import { InferenceToolError } from './inference.js';
-import { BROWSER_TOOL_NAMES } from '@briand/shared/inference-tools';
+import { BROWSER_TOOL_DEFINITIONS } from '@briand/shared/inference-tools';
 
 type RequestEvent = { type: string; turnId: string; callId: string; name: string; arguments: Record<string, unknown> };
 const status = (code: number) => (error: unknown) => error instanceof TurnError && error.status === code;
@@ -24,7 +24,7 @@ test('tool callbacks are bound to their authenticated browser, turn and pending 
     const request = a.events[0];
     assert.equal(request.type, 'tool_request');
     assert.equal(request.turnId, a.turn.id);
-    assert.ok(BROWSER_TOOL_NAMES.has(request.name));
+    assert.ok(BROWSER_TOOL_DEFINITIONS.some(tool => tool.function.name === request.name));
     assert.notEqual(request.callId, 'provider-call-id');
     const reply = { callId: request.callId, result: { records: ['Only browser A supplied this result.'] } };
     assert.throws(() => turns.submit('browser-b', a.turn.id, reply), status(404));

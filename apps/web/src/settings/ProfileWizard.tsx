@@ -13,7 +13,7 @@ import {
   Upload,
   User,
 } from 'lucide-react';
-import AppDialog from '../shared/AppDialog';
+import { Modal, errorText } from '../shared/ui';
 import { browserData } from '../enbox-client';
 import {
   ALLOWED_PROFILE_IMAGE_TYPES,
@@ -25,7 +25,6 @@ import {
   type ProfileLinkItem,
   type UserProfile,
 } from '../profile-service';
-import { errorText } from '../shared/ui';
 import './profile-wizard.css';
 
 type WizardStep = 1 | 2 | 3;
@@ -290,12 +289,13 @@ export default function ProfileWizard({ ownerDid, mode, initialProfile, onSaved,
       : 'Update your public Enbox profile and private details for Briand.';
 
   return (
-    <AppDialog
+    <Modal
+      workspace
       title={title}
       subtitle={subtitle}
       closeLabel="Close profile setup"
       className="app-creator profile-wizard"
-      busy={busy}
+      closeDisabled={busy}
       onClose={() => {
         if (mode === 'onboarding') void markProfileOnboardingSeen(ownerDid);
         onClose();
@@ -768,6 +768,6 @@ export default function ProfileWizard({ ownerDid, mode, initialProfile, onSaved,
           </div>
         </footer>
       </form>
-    </AppDialog>
+    </Modal>
   );
 }

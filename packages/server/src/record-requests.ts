@@ -1,7 +1,7 @@
 export const WATCHLIST_MODULE = 'https://enbox.id/modules/stock-watchlists/v1';
 /** A watchlist holds one stock record per ticker. */
 export const WATCHLIST_STOCK_PATH = 'watchlist/stock';
-import type { CaptureInput } from './capture-service.js';
+import type { CaptureInput } from './capture/index.js';
 
 // "I'd like you to", "I’d love for you to", "could you please", "please go ahead and".
 const directPrefix =

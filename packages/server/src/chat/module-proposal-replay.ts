@@ -9,7 +9,7 @@ import {
 } from '@briand/shared/module-proposal';
 import { isRecord } from '@briand/shared/record-schema';
 import { JobExecutionError, JobWaitError } from '../background-job-runner.js';
-import type { CaptureInput } from '../capture-service.js';
+import type { CaptureInput } from '../capture/index.js';
 import type { ChatSaveEntry, ModuleProposalReplayContext } from './types.js';
 
 const PROPOSAL_INITIAL_CHUNK_KEY_RE = /^proposal-initial:([^:]+):chunk-\d+$/;

@@ -24,7 +24,6 @@ export interface EnsureMachineInput {
   knownMachineId?: string;
   knownVolumeId?: string;
   gatewayPublicKeyJwk?: { kty: 'OKP'; crv: 'Ed25519'; x: string };
-  skipLaunch?: boolean;
 }
 
 export interface WakeMachineOptions {
@@ -79,8 +78,6 @@ export interface MachineProvisioner {
     machineId: string,
     options?: SuspendMachineOptions,
   ): Promise<{ machineId: string; state: 'suspended'; suspendedAt: string }>;
-  resizeMachine?(machineId: string, tier: FleetTierId): Promise<ProvisionedMachine>;
-  getMachineStatus(machineId: string): Promise<ProvisionedMachine>;
   listLiveMachines?(): Promise<LiveMachineInfo[]>;
   listLiveVolumes?(): Promise<LiveVolumeInfo[]>;
   destroyMachine?(

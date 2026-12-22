@@ -1,10 +1,8 @@
 import assert from 'node:assert/strict';
-import { join } from 'node:path';
 import test from 'node:test';
 import { ASSISTANT_PROTOCOL_URI } from '@briand/shared/protocol';
 import { DATA_PROTOCOL_URI } from '@briand/shared/data-protocol';
 import { PROTOCOL_CATALOG } from '@briand/shared/protocol-catalog';
-import { internalWorkspaceBundle } from '@briand/shared/workspace-protocol';
 import {
   detectCredentialLeak,
   isActiveMemory,
@@ -14,27 +12,18 @@ import {
   type MemoryRecord,
 } from '@briand/shared/memory';
 import { purgeTargetDigest } from '@briand/shared/purge-plan';
-import type { BackgroundDataOperation } from '@briand/shared/background-data';
-import { BackgroundDwnStore } from './background-dwn-store.js';
-import { BackgroundJobLedger } from './background-jobs.js';
-import { BackgroundJobRunner } from './background-job-runner.js';
-import { BackgroundWorkspace } from './background-workspace.js';
-import type { CloudCoordinator } from './cloud-coordinator.js';
-import { InferenceError, type InferenceProvider } from './inference.js';
-import { createBackgroundDwnHarness } from './test-support/background-dwn-harness.js';
-import { dreamScheduleId } from './memory-dream-service.js';
+import { InferenceError } from './inference.js';
+import {
+  createStubInference,
+  createWorkspaceTestEnv,
+  generateResult,
+  inferenceResult,
+  until,
+} from './test-support/background-workspace-harness.js';
+import { dreamScheduleId } from './dream/index.js';
 import { hasPersonalMemorySignal } from './chat/index.js';
 
 const TASKS_URI = PROTOCOL_CATALOG.find(b => b.id === 'tasks')!.definition.module;
-
-const until = async (check: () => boolean, explain: () => string, timeoutMs = 15_000) => {
-  const deadline = Date.now() + timeoutMs;
-  while (Date.now() < deadline) {
-    if (check()) return;
-    await new Promise(resolve => setTimeout(resolve, 20));
-  }
-  throw new Error(`Timed out waiting: ${explain()}`);
-};
 
 test('detectCredentialLeak catches base64 and hex obfuscated secrets without flagging ordinary text', () => {
   const b64Key = Buffer.from('sk-proj-1234567890abcdefghijklmnop').toString('base64');
@@ -45,58 +34,31 @@ test('detectCredentialLeak catches base64 and hex obfuscated secrets without fla
 });
 
 test('Phase 0 $0 idle skip, credit floor gate, and purge-safe recurring schedule preservation', async () => {
-  const f = await createBackgroundDwnHarness();
-  const owner = f.owner.did.uri;
-  const dwn = new BackgroundDwnStore({
-    ownerDid: owner,
-    path: join(f.dir, 'dream-idle-outbox.sqlite'),
-    acquire: f.acquire,
-    resolveBundle: async uri => internalWorkspaceBundle(uri) ?? PROTOCOL_CATALOG.find(b => b.definition.module === uri),
-  });
   let nowMs = Date.now();
-  const ledger = new BackgroundJobLedger({
-    path: join(f.dir, 'dream-idle-jobs.sqlite'),
-    secret: 'dream-idle-secret-key-at-least-32-bytes',
-    now: () => nowMs,
-  });
-  const runner = new BackgroundJobRunner(ledger, { pollMs: 10 });
   let workerCalls = 0;
   let llmCalls = 0;
   let allowCredits = true;
 
-  const coordinator = {
-    jobs: ledger,
-    jobRunner: runner,
-    executeBackgroundData: async (
-      _owner: string,
-      req: BackgroundDataOperation,
-      opts?: { assertActive?: () => void },
-    ) => {
+  const env = await createWorkspaceTestEnv({
+    prefix: 'dream-idle',
+    now: () => nowMs,
+    executeBackgroundData: async (_owner, req, opts, fallback) => {
       workerCalls += 1;
-      return dwn.execute(req, opts?.assertActive);
+      return fallback(req, opts);
     },
-  } as unknown as CloudCoordinator;
-
-  const inference: InferenceProvider = {
-    model: 'dream-idle-model',
-    generate: async () => {
-      llmCalls += 1;
-      return {
-        content: '{"candidates":[]}',
-        reasoningDetails: [],
-        usage: { promptTokens: 1, completionTokens: 1, totalTokens: 2 },
-        finishReason: 'stop',
-      };
-    },
-    run: async () => {
-      throw new Error('not used');
-    },
-  };
-
-  const workspace = new BackgroundWorkspace(coordinator, {
-    inference,
-    canRunDream: () => allowCredits,
+    inference: createStubInference({
+      model: 'dream-idle-model',
+      generate: async () => {
+        llmCalls += 1;
+        return generateResult('{"candidates":[]}');
+      },
+      run: async () => {
+        throw new Error('not used');
+      },
+    }),
+    workspace: { canRunDream: () => allowCredits },
   });
+  const { owner, ledger, workspace } = env;
 
   try {
     workspace.start();
@@ -138,33 +100,14 @@ test('Phase 0 $0 idle skip, credit floor gate, and purge-safe recurring schedule
     assert.equal(workerCalls, 0, 'low-credit scheduled dream never wakes worker DWN');
     assert.equal(llmCalls, 0, 'low-credit scheduled dream makes 0 LLM calls');
   } finally {
-    await runner.close();
-    ledger.close();
-    dwn.close();
-    await f.close();
+    await env.cleanup();
   }
 });
 
 test('Full 3-pass memory dreaming: purge non-resurrection, per-conv 403 isolation, MINJA provenance guard, record reconciliation, expiration archival + Restore, and MemDream lexical self-probing', async () => {
-  const f = await createBackgroundDwnHarness();
-  const owner = f.owner.did.uri;
-  const dwn = new BackgroundDwnStore({
-    ownerDid: owner,
-    path: join(f.dir, 'dream-full-outbox.sqlite'),
-    acquire: f.acquire,
-    resolveBundle: async uri => internalWorkspaceBundle(uri) ?? PROTOCOL_CATALOG.find(b => b.definition.module === uri),
-  });
-  const ledger = new BackgroundJobLedger({
-    path: join(f.dir, 'dream-full-jobs.sqlite'),
-    secret: 'dream-full-secret-key-at-least-32-bytes',
-  });
-  const runner = new BackgroundJobRunner(ledger, { pollMs: 10 });
-  const coordinator = {
-    jobs: ledger,
-    jobRunner: runner,
-    executeBackgroundData: async (_owner: string, req: BackgroundDataOperation, opts?: { assertActive?: () => void }) =>
-      dwn.execute(req, opts?.assertActive),
-  } as unknown as CloudCoordinator;
+  const env = await createWorkspaceTestEnv({ prefix: 'dream-full' });
+  const { f, owner, ledger } = env;
+  const dwn = env.dwn!;
 
   await f.approveModule(PROTOCOL_CATALOG.find(b => b.id === 'collaboration')!, false);
   await f.approveModule(PROTOCOL_CATALOG.find(b => b.id === 'tasks')!);
@@ -429,7 +372,7 @@ test('Full 3-pass memory dreaming: purge non-resurrection, per-conv 403 isolatio
   assert.equal(beforeBlind.memories.length, 0, 'pre-dream lexical blind spot misses query');
 
   const seenPrompts: string[] = [];
-  const inference: InferenceProvider = {
+  const inference = createStubInference({
     model: 'dream-test-model',
     generate: async req => {
       assert.equal(req.purpose, 'memory');
@@ -446,8 +389,8 @@ test('Full 3-pass memory dreaming: purge non-resurrection, per-conv 403 isolatio
       if (req.system.includes('episodic-to-semantic')) {
         const parsed = JSON.parse(req.prompt) as { conversation: { id: string; externalSource: string | null } };
         if (parsed.conversation.id === c1.recordId) {
-          return {
-            content: JSON.stringify({
+          return generateResult(
+            JSON.stringify({
               candidates: [
                 {
                   content: 'Prefers window seats when flying',
@@ -460,14 +403,12 @@ test('Full 3-pass memory dreaming: purge non-resurrection, per-conv 403 isolatio
                 },
               ],
             }),
-            reasoningDetails: [],
-            usage: { promptTokens: 50, completionTokens: 30, totalTokens: 80 },
-            finishReason: 'stop',
-          };
+            { usage: { promptTokens: 50, completionTokens: 30, totalTokens: 80 } },
+          );
         }
         if (parsed.conversation.id === cExt.recordId) {
-          return {
-            content: JSON.stringify({
+          return generateResult(
+            JSON.stringify({
               candidates: [
                 {
                   content: 'Considering Rust for CLI tools',
@@ -478,22 +419,17 @@ test('Full 3-pass memory dreaming: purge non-resurrection, per-conv 403 isolatio
                 },
               ],
             }),
-            reasoningDetails: [],
-            usage: { promptTokens: 40, completionTokens: 20, totalTokens: 60 },
-            finishReason: 'stop',
-          };
+            { usage: { promptTokens: 40, completionTokens: 20, totalTokens: 60 } },
+          );
         }
-        return {
-          content: '{"candidates":[]}',
-          reasoningDetails: [],
+        return generateResult('{"candidates":[]}', {
           usage: { promptTokens: 10, completionTokens: 5, totalTokens: 15 },
-          finishReason: 'stop',
-        };
+        });
       }
 
       // Pass B reconciliation + MemDream probes
-      return {
-        content: JSON.stringify({
+      return generateResult(
+        JSON.stringify({
           merges: [
             {
               keepId: dupA.recordId,
@@ -543,17 +479,15 @@ test('Full 3-pass memory dreaming: purge non-resurrection, per-conv 403 isolatio
             },
           ],
         }),
-        reasoningDetails: [],
-        usage: { promptTokens: 100, completionTokens: 80, totalTokens: 180 },
-        finishReason: 'stop',
-      };
+        { usage: { promptTokens: 100, completionTokens: 80, totalTokens: 180 } },
+      );
     },
     run: async () => {
       throw new Error('not used');
     },
-  };
+  });
 
-  const workspace = new BackgroundWorkspace(coordinator, { inference });
+  const workspace = env.createWorkspace({ inference });
 
   try {
     workspace.start();
@@ -682,10 +616,7 @@ test('Full 3-pass memory dreaming: purge non-resurrection, per-conv 403 isolatio
     assert.ok(overview.journals[0].actions.some(a => a.type === 'enriched'));
     assert.ok(overview.state?.lastTraceId === job.id);
   } finally {
-    await runner.close();
-    ledger.close();
-    dwn.close();
-    await f.close();
+    await env.cleanup();
   }
 });
 
@@ -694,70 +625,40 @@ test('Post-turn memory capture saves explicit markers at 0 LLM calls and gated p
   assert.equal(hasPersonalMemorySignal('Remember that I prefer dark mode in all editors.'), true);
   assert.equal(hasPersonalMemorySignal("Don't remember that I prefer dark mode."), false);
 
-  const f = await createBackgroundDwnHarness();
-  const owner = f.owner.did.uri;
-  const dwn = new BackgroundDwnStore({
-    ownerDid: owner,
-    path: join(f.dir, 'postturn-outbox.sqlite'),
-    acquire: f.acquire,
-    resolveBundle: async uri => internalWorkspaceBundle(uri) ?? PROTOCOL_CATALOG.find(b => b.definition.module === uri),
-  });
-  const ledger = new BackgroundJobLedger({
-    path: join(f.dir, 'postturn-jobs.sqlite'),
-    secret: 'postturn-secret-key-at-least-32-bytes',
-  });
-  const runner = new BackgroundJobRunner(ledger, { pollMs: 10 });
-  const coordinator = {
-    jobs: ledger,
-    jobRunner: runner,
-    executeBackgroundData: async (_owner: string, req: BackgroundDataOperation, opts?: { assertActive?: () => void }) =>
-      dwn.execute(req, opts?.assertActive),
-  } as unknown as CloudCoordinator;
-
   let memoryExtractCalls = 0;
-  const inference: InferenceProvider = {
-    model: 'postturn-model',
-    generate: async req => {
-      if (req.purpose === 'memory') {
-        memoryExtractCalls += 1;
-        return {
-          content: JSON.stringify({
-            memories: [
-              {
-                content: 'Prefers dark mode in all editors',
-                category: 'preference',
-                kind: 'preference',
-                slotKey: 'ui:theme',
-              },
-            ],
-          }),
-          reasoningDetails: [],
-          usage: { promptTokens: 20, completionTokens: 15, totalTokens: 35 },
-          finishReason: 'stop',
-        };
-      }
-      return {
-        content: '{"modules":[]}',
-        reasoningDetails: [],
-        usage: { promptTokens: 1, completionTokens: 1, totalTokens: 2 },
-        finishReason: 'stop',
-      };
-    },
-    run: async () => ({
-      content: 'Got it, I will remember that you prefer dark mode.',
-      reasoningDetails: [],
-      usage: { promptTokens: 10, completionTokens: 10, totalTokens: 20 },
-      subagents: [],
+  const env = await createWorkspaceTestEnv({
+    prefix: 'postturn',
+    inference: createStubInference({
       model: 'postturn-model',
-      durationMs: 5,
-      generationIds: [],
-      finishReason: 'stop',
-      toolRuns: [],
-      actions: [],
+      generate: async req => {
+        if (req.purpose === 'memory') {
+          memoryExtractCalls += 1;
+          return generateResult(
+            JSON.stringify({
+              memories: [
+                {
+                  content: 'Prefers dark mode in all editors',
+                  category: 'preference',
+                  kind: 'preference',
+                  slotKey: 'ui:theme',
+                },
+              ],
+            }),
+            { usage: { promptTokens: 20, completionTokens: 15, totalTokens: 35 } },
+          );
+        }
+        return generateResult('{"modules":[]}');
+      },
+      run: async () =>
+        inferenceResult('Got it, I will remember that you prefer dark mode.', {
+          model: 'postturn-model',
+          usage: { promptTokens: 10, completionTokens: 10, totalTokens: 20 },
+          durationMs: 5,
+        }),
     }),
-  };
-
-  const workspace = new BackgroundWorkspace(coordinator, { inference });
+  });
+  const { owner, ledger, workspace } = env;
+  const dwn = env.dwn!;
   try {
     workspace.start();
     const turn = workspace.submit(
@@ -789,33 +690,14 @@ test('Post-turn memory capture saves explicit markers at 0 LLM calls and gated p
       'LLM post-turn preference saved',
     );
   } finally {
-    await runner.close();
-    ledger.close();
-    dwn.close();
-    await f.close();
+    await env.cleanup();
   }
 });
 
 test('Memory dreaming mode:"review" stages proposals without auto-mutating confirmed memories and schedule updates persist', async () => {
-  const f = await createBackgroundDwnHarness();
-  const owner = f.owner.did.uri;
-  const dwn = new BackgroundDwnStore({
-    ownerDid: owner,
-    path: join(f.dir, 'dream-review-outbox.sqlite'),
-    acquire: f.acquire,
-    resolveBundle: async uri => internalWorkspaceBundle(uri) ?? PROTOCOL_CATALOG.find(b => b.definition.module === uri),
-  });
-  const ledger = new BackgroundJobLedger({
-    path: join(f.dir, 'dream-review-jobs.sqlite'),
-    secret: 'dream-review-secret-key-at-least-32-bytes',
-  });
-  const runner = new BackgroundJobRunner(ledger, { pollMs: 10 });
-  const coordinator = {
-    jobs: ledger,
-    jobRunner: runner,
-    executeBackgroundData: async (_owner: string, req: BackgroundDataOperation, opts?: { assertActive?: () => void }) =>
-      dwn.execute(req, opts?.assertActive),
-  } as unknown as CloudCoordinator;
+  const env = await createWorkspaceTestEnv({ prefix: 'dream-review' });
+  const { owner, ledger } = env;
+  const dwn = env.dwn!;
 
   const nowIso = new Date().toISOString();
   const exp = await dwn.execute({
@@ -835,25 +717,24 @@ test('Memory dreaming mode:"review" stages proposals without auto-mutating confi
     },
   });
 
-  const inference: InferenceProvider = {
+  const inference = createStubInference({
     model: 'dream-review-model',
-    generate: async () => ({
-      content: JSON.stringify({
-        merges: [],
-        reconciliations: [],
-        archivals: [{ memoryId: exp.recordId, reason: 'Trip ended' }],
-        conflicts: [],
-        probes: [],
-      }),
-      reasoningDetails: [],
-      usage: { promptTokens: 10, completionTokens: 10, totalTokens: 20 },
-      finishReason: 'stop',
-    }),
+    generate: async () =>
+      generateResult(
+        JSON.stringify({
+          merges: [],
+          reconciliations: [],
+          archivals: [{ memoryId: exp.recordId, reason: 'Trip ended' }],
+          conflicts: [],
+          probes: [],
+        }),
+        { usage: { promptTokens: 10, completionTokens: 10, totalTokens: 20 } },
+      ),
     run: async () => {
       throw new Error('not used');
     },
-  };
-  const workspace = new BackgroundWorkspace(coordinator, { inference });
+  });
+  const workspace = env.createWorkspace({ inference });
 
   try {
     workspace.start();
@@ -884,34 +765,15 @@ test('Memory dreaming mode:"review" stages proposals without auto-mutating confi
       true,
     );
   } finally {
-    await runner.close();
-    ledger.close();
-    dwn.close();
-    await f.close();
+    await env.cleanup();
   }
 });
 
 test('PR #21 review regressions: journal purge scrubbing, review-mode keyword/recall isolation, merge constraint guard, 21-chat watermark catchup, and existing-session schedule backfill', async () => {
-  const f = await createBackgroundDwnHarness();
-  const owner = f.owner.did.uri;
-  const dwn = new BackgroundDwnStore({
-    ownerDid: owner,
-    path: join(f.dir, 'dream-reg-outbox.sqlite'),
-    acquire: f.acquire,
-    resolveBundle: async uri => internalWorkspaceBundle(uri) ?? PROTOCOL_CATALOG.find(b => b.definition.module === uri),
-  });
+  const env = await createWorkspaceTestEnv({ prefix: 'dream-reg' });
+  const { f, owner, ledger } = env;
+  const dwn = env.dwn!;
   const nowMs = Date.now() - 10 * 60_000;
-  const ledger = new BackgroundJobLedger({
-    path: join(f.dir, 'dream-reg-jobs.sqlite'),
-    secret: 'dream-reg-secret-key-at-least-32-bytes',
-  });
-  const runner = new BackgroundJobRunner(ledger, { pollMs: 10 });
-  const coordinator = {
-    jobs: ledger,
-    jobRunner: runner,
-    executeBackgroundData: async (_owner: string, req: BackgroundDataOperation, opts?: { assertActive?: () => void }) =>
-      dwn.execute(req, opts?.assertActive),
-  } as unknown as CloudCoordinator;
 
   const baseIso = new Date(nowMs - 60 * 60_000).toISOString();
   const ruleMem = await dwn.execute({
@@ -986,15 +848,15 @@ test('PR #21 review regressions: journal purge scrubbing, review-mode keyword/re
   const scannedConvIdsByRun: string[][] = [];
   let currentRunScanned: string[] = [];
 
-  const inference: InferenceProvider = {
+  const inference = createStubInference({
     model: 'dream-reg-model',
     generate: async req => {
       if (req.system.includes('episodic-to-semantic')) {
         const parsed = JSON.parse(req.prompt) as { conversation: { id: string } };
         currentRunScanned.push(parsed.conversation.id);
         if (phaseMode === 'review' && currentRunScanned.length === 1) {
-          return {
-            content: JSON.stringify({
+          return generateResult(
+            JSON.stringify({
               candidates: [
                 {
                   content: 'Unapproved suggestion about preferring aisle seats in economy',
@@ -1005,22 +867,17 @@ test('PR #21 review regressions: journal purge scrubbing, review-mode keyword/re
                 },
               ],
             }),
-            reasoningDetails: [],
-            usage: { promptTokens: 10, completionTokens: 10, totalTokens: 20 },
-            finishReason: 'stop',
-          };
+            { usage: { promptTokens: 10, completionTokens: 10, totalTokens: 20 } },
+          );
         }
-        return {
-          content: '{"candidates":[]}',
-          reasoningDetails: [],
+        return generateResult('{"candidates":[]}', {
           usage: { promptTokens: 10, completionTokens: 5, totalTokens: 15 },
-          finishReason: 'stop',
-        };
+        });
       }
 
       if (phaseMode === 'review') {
-        return {
-          content: JSON.stringify({
+        return generateResult(
+          JSON.stringify({
             merges: [],
             reconciliations: [],
             archivals: [],
@@ -1033,15 +890,13 @@ test('PR #21 review regressions: journal purge scrubbing, review-mode keyword/re
               },
             ],
           }),
-          reasoningDetails: [],
-          usage: { promptTokens: 10, completionTokens: 10, totalTokens: 20 },
-          finishReason: 'stop',
-        };
+          { usage: { promptTokens: 10, completionTokens: 10, totalTokens: 20 } },
+        );
       }
 
       if (phaseMode === 'auto-merge') {
-        return {
-          content: JSON.stringify({
+        return generateResult(
+          JSON.stringify({
             merges: [
               {
                 keepId: ruleMem.recordId,
@@ -1055,18 +910,13 @@ test('PR #21 review regressions: journal purge scrubbing, review-mode keyword/re
             conflicts: [],
             probes: [],
           }),
-          reasoningDetails: [],
-          usage: { promptTokens: 10, completionTokens: 10, totalTokens: 20 },
-          finishReason: 'stop',
-        };
+          { usage: { promptTokens: 10, completionTokens: 10, totalTokens: 20 } },
+        );
       }
 
-      return {
-        content: '{"merges":[],"reconciliations":[],"archivals":[],"conflicts":[],"probes":[]}',
-        reasoningDetails: [],
+      return generateResult('{"merges":[],"reconciliations":[],"archivals":[],"conflicts":[],"probes":[]}', {
         usage: { promptTokens: 10, completionTokens: 10, totalTokens: 20 },
-        finishReason: 'stop',
-      };
+      });
     },
     run: async req => {
       // Verify chat inference NEVER receives unreviewed memories!
@@ -1075,22 +925,15 @@ test('PR #21 review regressions: journal purge scrubbing, review-mode keyword/re
         false,
         'unapproved review-mode suggestions must not leak into chat replies',
       );
-      return {
-        content: 'Checked your travel preferences.',
-        reasoningDetails: [],
-        usage: { promptTokens: 10, completionTokens: 10, totalTokens: 20 },
-        subagents: [],
+      return inferenceResult('Checked your travel preferences.', {
         model: 'dream-reg-model',
+        usage: { promptTokens: 10, completionTokens: 10, totalTokens: 20 },
         durationMs: 5,
-        generationIds: [],
-        finishReason: 'stop',
-        toolRuns: [],
-        actions: [],
-      };
+      });
     },
-  };
+  });
 
-  const workspace = new BackgroundWorkspace(coordinator, { inference });
+  const workspace = env.createWorkspace({ inference });
   try {
     workspace.start();
 
@@ -1219,33 +1062,14 @@ test('PR #21 review regressions: journal purge scrubbing, review-mode keyword/re
       'permanently deleted memory text must not remain visible in Dream Journal',
     );
   } finally {
-    await runner.close();
-    ledger.close();
-    dwn.close();
-    await f.close();
+    await env.cleanup();
   }
 });
 
 test('Dream merges, archival, and restore respect pending unreviewed supersession proposals and reject restoring hidden memories', async () => {
-  const f = await createBackgroundDwnHarness();
-  const owner = f.owner.did.uri;
-  const dwn = new BackgroundDwnStore({
-    ownerDid: owner,
-    path: join(f.dir, 'dream-pending-outbox.sqlite'),
-    acquire: f.acquire,
-    resolveBundle: async uri => internalWorkspaceBundle(uri) ?? PROTOCOL_CATALOG.find(b => b.definition.module === uri),
-  });
-  const ledger = new BackgroundJobLedger({
-    path: join(f.dir, 'dream-pending-jobs.sqlite'),
-    secret: 'dream-pending-secret-key-at-least-32-bytes',
-  });
-  const runner = new BackgroundJobRunner(ledger, { pollMs: 10 });
-  const coordinator = {
-    jobs: ledger,
-    jobRunner: runner,
-    executeBackgroundData: async (_owner: string, req: BackgroundDataOperation, opts?: { assertActive?: () => void }) =>
-      dwn.execute(req, opts?.assertActive),
-  } as unknown as CloudCoordinator;
+  const env = await createWorkspaceTestEnv({ prefix: 'dream-pending' });
+  const { owner, ledger } = env;
+  const dwn = env.dwn!;
 
   const nowIso = new Date().toISOString();
   const dublin = await dwn.execute({
@@ -1300,7 +1124,7 @@ test('Dream merges, archival, and restore respect pending unreviewed supersessio
 
   let sawDublinInPassB = false;
   let sawSlotConflictInPassB = false;
-  const inference: InferenceProvider = {
+  const inference = createStubInference({
     model: 'dream-pending-model',
     generate: async req => {
       const promptObj = JSON.parse(req.prompt) as {
@@ -1310,8 +1134,8 @@ test('Dream merges, archival, and restore respect pending unreviewed supersessio
       if (Array.isArray(promptObj.activeMemories)) {
         sawDublinInPassB = promptObj.activeMemories.some(m => m.id === dublin.recordId && m.status === 'confirmed');
         sawSlotConflictInPassB = (promptObj.slotConflicts?.length ?? 0) > 0;
-        return {
-          content: JSON.stringify({
+        return generateResult(
+          JSON.stringify({
             merges: [
               {
                 keepId: dublin.recordId,
@@ -1325,24 +1149,19 @@ test('Dream merges, archival, and restore respect pending unreviewed supersessio
             conflicts: [],
             probes: [],
           }),
-          reasoningDetails: [],
-          usage: { promptTokens: 20, completionTokens: 20, totalTokens: 40 },
-          finishReason: 'stop',
-        };
+          { usage: { promptTokens: 20, completionTokens: 20, totalTokens: 40 } },
+        );
       }
-      return {
-        content: '{"candidates":[]}',
-        reasoningDetails: [],
+      return generateResult('{"candidates":[]}', {
         usage: { promptTokens: 5, completionTokens: 5, totalTokens: 10 },
-        finishReason: 'stop',
-      };
+      });
     },
     run: async () => {
       throw new Error('not used');
     },
-  };
+  });
 
-  const workspace = new BackgroundWorkspace(coordinator, { inference });
+  const workspace = env.createWorkspace({ inference });
   try {
     workspace.start();
     const job = workspace.memoryDream.runNow(owner, 'pend-dream-1', 'auto');
@@ -1377,9 +1196,6 @@ test('Dream merges, archival, and restore respect pending unreviewed supersessio
     // Restoring a hidden memory is refused
     await assert.rejects(() => workspace.memoryDream.restoreMemory(owner, hiddenMem.recordId!), /cannot be restored/i);
   } finally {
-    await runner.close();
-    ledger.close();
-    dwn.close();
-    await f.close();
+    await env.cleanup();
   }
 });

@@ -2,7 +2,7 @@ import { createHash } from 'node:crypto';
 import { BRIAND_PROTOCOL_URI } from '@briand/shared/briand-protocol';
 import type { AnyTraceRecord, TraceChunkRecord } from '@briand/shared/traces';
 import { describeFailure, type JobExecutionContext } from './background-job-runner.js';
-import type { CaptureService } from './capture-service.js';
+import type { CaptureService } from './capture/index.js';
 
 export interface TraceUpsertTarget {
   capture: Pick<CaptureService, 'upsertModule'>;

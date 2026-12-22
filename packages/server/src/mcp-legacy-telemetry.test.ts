@@ -1,5 +1,5 @@
 import assert from 'node:assert/strict';
-import { createHash, randomBytes } from 'node:crypto';
+import { randomBytes } from 'node:crypto';
 import { createServer } from 'node:http';
 import { mkdtempSync, rmSync } from 'node:fs';
 import { tmpdir } from 'node:os';
@@ -16,6 +16,7 @@ import {
   PersistentMcpStagingStore,
   type LegacyMcpTelemetryReport,
 } from './mcp/delegated-dwn-store.js';
+import { pkceChallenge, startHttpServer } from './test-support/http-test-harness.js';
 import { OAuthIssuer } from './wallet-oauth/oidc-issuer.js';
 
 const TEST_MASTER_KEY = 'pr3b-legacy-telemetry-master-key-32-bytes!';
@@ -27,10 +28,6 @@ function recordFullDay(store: PersistentMcpStagingStore, dayStartMs: number, ste
   for (let offset = 0; offset < DAY_MS; offset += stepMs) {
     store.recordTelemetryObservation(dayStartMs + offset);
   }
-}
-
-function pkceChallenge(verifier: string): string {
-  return createHash('sha256').update(verifier).digest('base64url');
 }
 
 test('PR3b: migrates legacy 5-column mcp_legacy_url_usage idempotently, preserves counts as real, and tracks both traffic classes', () => {
@@ -137,9 +134,7 @@ test('PR3b: all 5 legacy routes map into 2 categories; spoofed headers stay real
     syntheticSmokeActors: [synthOwner],
     telemetryHeartbeatMs: 0,
   });
-  const server = app.listen(0, '127.0.0.1');
-  await new Promise<void>(r => server.once('listening', r));
-  const baseUrl = `http://127.0.0.1:${(server.address() as { port: number }).port}`;
+  const { server, baseUrl, close: closeServer } = await startHttpServer(app);
 
   try {
     const resource = `${baseUrl}/mcp`;
@@ -223,8 +218,7 @@ test('PR3b: all 5 legacy routes map into 2 categories; spoofed headers stay real
     assert.equal(report.retirementRecommended, false);
   } finally {
     server.closeAllConnections();
-    await new Promise<void>(r => server.close(() => r()));
-    app.locals.closeInference();
+    await closeServer();
     issuer.close();
   }
 });

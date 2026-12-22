@@ -11,7 +11,6 @@ import { JobExecutionError, JobWaitError } from './background-job-runner.js';
 import { sourceArchiveZip } from './zip-archive.js';
 import { detectCredentialLeak } from '@briand/shared/memory';
 import { connectorLineageGeneration } from '@briand/shared/capability-contract';
-import { MAX_BACKGROUND_FILE_BYTES } from '@briand/shared/files-protocol';
 import { issueFileSelectionHandle } from './mcp/file-selection.js';
 import type { OAuthIssuer } from './wallet-oauth/oidc-issuer.js';
 import type { WebPushService } from './web-push.js';
@@ -474,36 +473,11 @@ export function createBackgroundRouter(options: {
     if (!connector || connector.ownerDid !== ownerDid || connector.revokedAt) {
       throw new TurnError(404, 'Active connected tool not found.');
     }
-    let name: string | undefined;
-    let mediaType: string | undefined;
-    let byteLength: number | undefined;
-    let sha256: string | undefined;
-    if (kind === 'file') {
-      const read = await workspace.data(ownerDid, {
-        operation: 'read-file',
-        recordId,
-        maxBytes: MAX_BACKGROUND_FILE_BYTES,
-      });
-      if (!read.file) throw new TurnError(404, 'File not found.');
-      if (read.file.byteLength <= 0 || read.file.byteLength > MAX_BACKGROUND_FILE_BYTES) {
-        throw new TurnError(422, 'File exceeds the 16 MiB limit.');
-      }
-      name = read.file.name;
-      mediaType = read.file.mediaType;
-      byteLength = read.file.byteLength;
-      sha256 = read.file.sha256;
-    } else {
-      const read = await workspace.data(ownerDid, { operation: 'attachment', recordId });
-      if (!read.attachment?.data) throw new TurnError(404, 'Attachment not found.');
-      const buf = Buffer.from(read.attachment.data, 'base64');
-      if (buf.byteLength <= 0 || buf.byteLength > MAX_BACKGROUND_FILE_BYTES) {
-        throw new TurnError(422, 'Attachment exceeds the 16 MiB limit.');
-      }
-      name = read.attachment.filename;
-      mediaType = read.attachment.mimeType;
-      byteLength = buf.byteLength;
-      sha256 = createHash('sha256').update(buf).digest('hex');
+    const fileMeta = await workspace.readAttachedFileMetadata(ownerDid, kind, recordId);
+    if (!fileMeta.ok) {
+      throw new TurnError(fileMeta.reason === 'not_found' ? 404 : 422, fileMeta.message);
     }
+    const { name, mediaType, byteLength, sha256 } = fileMeta;
     const secret = options.oauthIssuer
       ? options.oauthIssuer.deriveSecret(`briand-mcp-version-v1:${ownerDid}`)
       : createHash('sha256').update(`briand-mcp-version-v1:${ownerDid}`).digest('hex');

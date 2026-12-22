@@ -3,12 +3,12 @@ import { BRIAND_AGENT_SKILL_MD, BRIAND_SHORT_INSTRUCTIONS } from '@briand/shared
 import type { ConnectorRegistrationEntry } from '@briand/shared/capability-contract';
 import { ASSISTANT_PROTOCOL_URI } from '@briand/shared/protocol';
 import { PROTOCOL_CATALOG } from '@briand/shared/protocol-catalog';
-import { isConnectDeniedError } from '@enbox/auth';
 import { ChevronDown, Copy, Download, LoaderCircle, Plug, ShieldCheck, Sparkles } from 'lucide-react';
 import type { Memory } from '../api.js';
 import { confirmPreparedConnectorDraft, confirmStagedConnectorMemory, gatewayApi } from '../approval-service.js';
 import { browserBackground } from '../background-client';
 import { watchChanges } from '../change-stream';
+import { isConnectCancelledError } from '../error-text';
 import { EmptyState, PageHeader, errorText } from '../shared/ui';
 import { withApprovalReason } from '../wallet-approval';
 import { ConnectorCard } from './ConnectorCard';
@@ -17,7 +17,6 @@ import { ConnectorQuickConnect } from './ConnectorQuickConnect';
 import { ConnectorReviewSection } from './ConnectorReviewSection';
 import { ConnectorSetupCard, CopyLabel } from './ConnectorSetupCard';
 import {
-  CONNECT_CANCELLED,
   type ConnectorConnectionBundle,
   type ConnectorReplacementImpact,
   type ConnectorsApiResponse,
@@ -351,7 +350,7 @@ export function ConnectorPanel({
         () => browserBackground.authorize([moduleUri], true, access),
       );
     } catch (err) {
-      if (isConnectDeniedError(err) || (err instanceof Error && err.message === CONNECT_CANCELLED)) {
+      if (isConnectCancelledError(err)) {
         setError('Wallet approval wasn’t completed. Try again when ready.');
       } else {
         setError(errorText(err));

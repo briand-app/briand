@@ -1,4 +1,5 @@
 import { createHash } from 'node:crypto';
+import { fromBase64Url, toBase64Url } from '@briand/shared/capability-contract';
 
 export const DEFAULT_MINT_URL = 'https://mint.enbox.id';
 export const BRIAND_AUDIENCE = 'briand';
@@ -6,7 +7,6 @@ export const BRIAND_ALLOWED_UNITS = ['vm-seat-30d', 'llm-usd1', 'llm-usd5'] as c
 export type BriandUnit = (typeof BRIAND_ALLOWED_UNITS)[number];
 
 const KID_REGEX = /^([a-z0-9-]+):([a-z0-9-]+):(\d{4}-Q[1-4])$/;
-const BASE64URL_REGEX = /^[A-Za-z0-9_-]*$/;
 const PREPARED_MSG_BYTES = 64;
 const RSA_MODULUS_BYTES = 256;
 const NULLIFIER_DOMAIN = 'enbox-blind-nullifier-v1\0';
@@ -63,20 +63,12 @@ export interface VerifiedBriandToken {
 export type BriandBatchValidationResult =
   { isValid: true; verified: VerifiedBriandToken[] } | { isValid: false; status: number; code: string; detail: string };
 
-function fromBase64Url(input: string): Uint8Array {
-  if (typeof input !== 'string' || !BASE64URL_REGEX.test(input) || input.length % 4 === 1) {
-    throw new Error('Invalid base64url encoding');
-  }
-  const padded = input.replace(/-/g, '+').replace(/_/g, '/') + '='.repeat((4 - (input.length % 4)) % 4);
-  return new Uint8Array(Buffer.from(padded, 'base64'));
-}
-
 export function deriveBlindNullifier(kid: string, preparedMsg: Uint8Array): string {
   const hash = createHash('sha256')
     .update(Buffer.from(`${NULLIFIER_DOMAIN}${kid}\0`, 'utf8'))
     .update(preparedMsg)
     .digest();
-  return Buffer.from(hash).toString('base64url');
+  return toBase64Url(hash);
 }
 
 export interface BriandBlindTokenVerifierOptions {

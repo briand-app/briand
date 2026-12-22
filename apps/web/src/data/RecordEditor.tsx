@@ -1,19 +1,8 @@
 import { useId } from 'react';
-import { resolveSchema, type JsonSchema } from './SchemaFields';
+import { resolveSchema, toDateTimeLocalValue, type JsonSchema } from './SchemaFields';
 import { fieldShape, humanize, isTechnicalField } from '@briand/shared/record-display';
 import { localOffsetIso } from '@briand/microapp-runtime/record-normalize';
 import './records.css';
-
-function toDateTimeLocalValue(value: unknown): string {
-  if (typeof value !== 'string' || !value.trim()) return '';
-  if (/^\d{4}-\d{2}-\d{2}T\d{2}:\d{2}/.test(value.trim()) && !/(?:Z|[+-]\d{2}:\d{2})$/i.test(value.trim())) {
-    return value.trim().slice(0, 16);
-  }
-  const parsed = new Date(value);
-  if (Number.isNaN(parsed.getTime())) return '';
-  const pad = (n: number) => String(n).padStart(2, '0');
-  return `${parsed.getFullYear()}-${pad(parsed.getMonth() + 1)}-${pad(parsed.getDate())}T${pad(parsed.getHours())}:${pad(parsed.getMinutes())}`;
-}
 
 type Fields = Record<string, unknown>;
 const isFields = (value: unknown): value is Fields => !!value && typeof value === 'object' && !Array.isArray(value);

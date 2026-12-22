@@ -2,24 +2,11 @@ import type { ConnectorRegistrationEntry } from '@briand/shared/capability-contr
 import { isPlatformModule } from '@briand/shared/module-directory';
 import { PROTOCOL_CATALOG } from '@briand/shared/protocol-catalog';
 import type { Memory } from '../api.js';
+import { copyTextToClipboard, formatHost, formatProtocolLabel } from '../format';
+import type { PreparedConnectorModuleDraft, ServerStagedConnectorProposal } from '../inbox-service.js';
 
-interface ServerStagedProposal {
-  proposalId: string;
-  status: 'pending' | 'confirmed' | 'dismissed';
-  memory: Memory;
-}
-
-export interface PreparedModuleDraft {
-  draftId: string;
-  entryId: string;
-  actorSpiffeId: string;
-  idempotencyKey: string;
-  protocol: string;
-  path: string;
-  data: Record<string, unknown>;
-  status: 'pending' | 'confirmed' | 'dismissed';
-  createdAt: string;
-}
+export type PreparedModuleDraft = PreparedConnectorModuleDraft;
+export { copyTextToClipboard, formatProtocolLabel };
 
 export interface ConnectorConnectionBundle {
   mcpUrl: string;
@@ -58,7 +45,7 @@ export interface ConnectorsApiResponse {
   connections?: Record<string, ConnectorConnectionBundle>;
   impacts?: Record<string, ConnectorReplacementImpact>;
   unreviewedProposals?: Memory[];
-  serverProposals?: ServerStagedProposal[];
+  serverProposals?: ServerStagedConnectorProposal[];
   preparedDrafts?: PreparedModuleDraft[];
 }
 
@@ -147,8 +134,6 @@ export const CONNECTOR_MEMORY_KIND_OPTIONS: ReadonlyArray<{
   { scope: 'session', label: 'Session history' },
 ];
 
-export const CONNECT_CANCELLED = '[@enbox/browser] Connect cancelled.';
-
 export const GRANTABLE_COLLECTIONS = PROTOCOL_CATALOG.filter(item => !isPlatformModule(item.definition.module)).sort(
   (a, b) => a.label.localeCompare(b.label),
 );
@@ -176,54 +161,8 @@ export function formatScopeLabel(scope: string): string {
   }
 }
 
-export function formatProtocolLabel(protocolUri: string): string {
-  try {
-    const parsed = new URL(protocolUri);
-    const segments = parsed.pathname.split('/').filter(Boolean);
-    const name = segments.at(-2) || segments.at(-1) || parsed.hostname;
-    return name.replace(/-/g, ' ');
-  } catch {
-    return protocolUri;
-  }
-}
-
 export function verifiedDomainLabel(verifiedOrigin?: string): string | null {
-  if (!verifiedOrigin) return null;
-  try {
-    return new URL(verifiedOrigin).hostname;
-  } catch {
-    return verifiedOrigin;
-  }
-}
-
-export async function copyTextToClipboard(text: string): Promise<boolean> {
-  let copied = false;
-  try {
-    if (typeof navigator !== 'undefined' && navigator.clipboard?.writeText) {
-      await navigator.clipboard.writeText(text);
-      copied = true;
-    }
-  } catch {
-    /* Fall back to synchronous textarea copy below when async user gesture expired */
-  }
-  if (!copied && typeof document !== 'undefined') {
-    try {
-      const ta = document.createElement('textarea');
-      ta.value = text;
-      ta.setAttribute('readonly', 'true');
-      ta.style.position = 'fixed';
-      ta.style.top = '-9999px';
-      ta.style.left = '-9999px';
-      document.body.appendChild(ta);
-      ta.focus();
-      ta.select();
-      copied = document.execCommand('copy');
-      document.body.removeChild(ta);
-    } catch {
-      /* Ignore in non-DOM test environments */
-    }
-  }
-  return copied;
+  return verifiedOrigin ? formatHost(verifiedOrigin) : null;
 }
 
 export function downloadMarkdownFile(filename: string, content: string): void {

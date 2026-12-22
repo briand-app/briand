@@ -2,6 +2,7 @@ import type { AppArtifact } from '@briand/shared/app-artifacts';
 import type { AppModelVariant } from '@briand/shared/app-model-variants';
 import type { PersonalApp, PersonalAppVersion } from '@briand/shared/personal-apps';
 import { APPS_PROTOCOL_URI } from '@briand/shared/workspace-protocol';
+import { withKeyedLock } from '../async-lock.js';
 import { JobExecutionError, type JobExecutionContext, type JobOutcome } from '../background-job-runner.js';
 import type { BackgroundWorkspace } from '../background-workspace.js';
 import { runAppBuild } from './build.js';
@@ -11,32 +12,15 @@ import { hash, type MicroAppServiceOptions, type MicroAppStore, type MutateAppRe
 import { appIdPattern } from './validation.js';
 
 export class MicroAppService {
-  private readonly appLocks = new Map<string, Promise<void>>();
+  private readonly appLocks = new Map<string, Promise<unknown>>();
   constructor(
     private readonly workspace: BackgroundWorkspace,
     private readonly options: MicroAppServiceOptions = {},
   ) {}
 
   /** Serialize final PersonalApp metadata mutations per owner + appId so interleaved builds, publishes, refreshes, and deletes never clobber newer state. */
-  async withAppLock<T>(owner: string, appId: string, fn: () => Promise<T>): Promise<T> {
-    const key = `${owner}\n${appId}`;
-    const prior = this.appLocks.get(key) ?? Promise.resolve();
-    let release!: () => void;
-    const next = new Promise<void>(resolve => {
-      release = resolve;
-    });
-    const tail = prior.then(
-      () => next,
-      () => next,
-    );
-    this.appLocks.set(key, tail);
-    await prior.catch(() => {});
-    try {
-      return await fn();
-    } finally {
-      release();
-      if (this.appLocks.get(key) === tail) this.appLocks.delete(key);
-    }
+  withAppLock<T>(owner: string, appId: string, fn: () => Promise<T>): Promise<T> {
+    return withKeyedLock(this.appLocks, `${owner}\n${appId}`, fn);
   }
 
   private async mutateAppRecordUnlocked<T extends Record<string, unknown>>(

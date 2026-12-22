@@ -6,8 +6,10 @@ import { canonicalJson } from '@briand/shared/record-schema';
 import { findSearchMatchOffset, matchesSearchQuery } from '@briand/shared/search-match';
 import { extractSessionMarkers } from '@briand/shared/session-markers';
 import { conversationCitationUrl } from '../presentation.js';
-import { cursorBindingDigest, isLegacyOffsetCursor } from '../record-cursor.js';
+import { cursorBindingDigest } from '../record-cursor.js';
+import { presentJobOutcome } from '../server/jobs.js';
 import {
+  clipText,
   type McpSearchCoverage,
   type McpServerContext,
   type McpSessionMessage,
@@ -31,31 +33,6 @@ interface SessionProjectionParams {
   conversationId?: string;
   messageId?: string;
   internal?: SessionSearchInternal;
-}
-
-function clipSessionText(text: string, max: number): string {
-  return text.length <= max ? text : `${text.slice(0, max - 1).trimEnd()}…`;
-}
-
-function resolveSessionCursor(
-  ctx: McpServerContext,
-  rawCursor: string | undefined,
-  binding: string,
-): { resumedState?: McpSessionsPageState; legacyOffset: number } {
-  if (!rawCursor) return { legacyOffset: 0 };
-  if (ctx.sessionCursors.isOpaque(rawCursor)) {
-    const resolved = ctx.sessionCursors.resolve(rawCursor, binding);
-    if (!resolved) {
-      throw new MemoryMcpError('Cursor is invalid or expired. Restart from the first page.', 400, 'INVALID_CURSOR');
-    }
-    return resolved.mode === 'source'
-      ? { resumedState: resolved.state, legacyOffset: 0 }
-      : { legacyOffset: resolved.offset };
-  }
-  if (isLegacyOffsetCursor(rawCursor)) {
-    return { legacyOffset: Math.min(Number(rawCursor), 10_000) };
-  }
-  throw new MemoryMcpError('Cursor is invalid or expired. Restart from the first page.', 400, 'INVALID_CURSOR');
 }
 
 async function filterSessionMessages(
@@ -130,7 +107,7 @@ function matchSessionContent(
       matchedMessageOffset = idx >= 0 ? idx : 0;
       const start = Math.max(0, matchedMessageOffset - 100);
       const rawSlice = matchedMessage.content.slice(start, start + 280).trim();
-      matchSnippet = `${start > 0 ? '…' : ''}${clipSessionText(rawSlice, 290)}`;
+      matchSnippet = `${start > 0 ? '…' : ''}${clipText(rawSlice, 290)}`;
     }
   }
 
@@ -152,7 +129,7 @@ function buildSessionContextMessages(
     const isMatch = matchedIdx >= 0 && winStart + offsetIdx === matchedIdx;
     const content = isMatch
       ? sliceCenteredExcerpt(m.content, fullMatchLimit, matchedMessageOffset ?? -1)
-      : clipSessionText(m.content, 1200);
+      : clipText(m.content, 1200);
     return {
       ...(m.id ? { id: m.id } : {}),
       ...(m.logicalId ? { logicalId: m.logicalId } : {}),
@@ -221,8 +198,8 @@ async function projectSessionRecord(
 
   return {
     id: s.id,
-    title: clipSessionText(s.title, 160),
-    summary: clipSessionText(effectiveSummary, 300),
+    title: clipText(s.title, 160),
+    summary: clipText(effectiveSummary, 300),
     ...(match.matchSnippet ? { matchSnippet: match.matchSnippet } : {}),
     ...(verifiedMessageId ? { matchedMessageId: verifiedMessageId } : {}),
     ...(matchedMessageLocator ? { matchedMessageLocator } : {}),
@@ -357,7 +334,9 @@ export async function runSessionSearch(
     conversationId: conversationId ?? '',
     messageId: messageId ?? '',
   });
-  const { resumedState, legacyOffset } = resolveSessionCursor(ctx, rawCursor, binding);
+  const cursorRes = ctx.sessionCursors.resolveOpaqueOrOffsetCursor(rawCursor, binding);
+  const resumedState = cursorRes.state?.mode === 'source' ? cursorRes.state.state : undefined;
+  const legacyOffset = cursorRes.state?.mode === 'offset' ? cursorRes.state.offset : cursorRes.legacyOffset;
   const suppressed = ctx.options.store.listPurgedDigests
     ? await ctx.options.store.listPurgedDigests()
     : new Set<string>();
@@ -517,7 +496,7 @@ async function syncConversationPayload(
   ctx: McpServerContext,
   entry: ConnectorRegistrationEntry,
   raw: Record<string, unknown>,
-  syncOptions?: { skipBackgroundSubmit?: boolean; effectiveScopes?: readonly string[] },
+  effectiveScopes?: readonly string[],
 ): Promise<
   (McpSessionRecord & { acceptedCount?: number; duplicateCount?: number; omittedCount?: number }) | undefined
 > {
@@ -576,7 +555,7 @@ async function syncConversationPayload(
     messages,
     updatedAt: nowIso,
   });
-  if (ctx.options.background && !syncOptions?.skipBackgroundSubmit) {
+  if (ctx.options.background) {
     const { updatedAt: _updated, backgroundJobId: _previousJob, ...semantic } = synced;
     const idempotencyKey = createHash('sha256').update(canonicalJson(semantic)).digest('hex');
     const job = ctx.options.background.submit(
@@ -584,7 +563,7 @@ async function syncConversationPayload(
       'conversation.sync',
       { session: semantic },
       ctx.backgroundKey(entry, idempotencyKey),
-      ctx.origin(entry, syncOptions?.effectiveScopes),
+      ctx.origin(entry, effectiveScopes),
     );
     return { ...synced, backgroundJobId: job.id, acceptedCount: messages.length, duplicateCount, omittedCount };
   }
@@ -600,13 +579,13 @@ export const handleConversationSync: McpToolHandler = async (ctx, call, args) =>
       'FORBIDDEN_SCOPE',
     );
   }
-  const synced = await syncConversationPayload(ctx, entry, args, { effectiveScopes });
+  const synced = await syncConversationPayload(ctx, entry, args, effectiveScopes);
   if (!synced) {
     throw new MemoryMcpError('Provide a title and at least one non-empty user or assistant message.', 400);
   }
   if (synced.backgroundJobId && ctx.options.background) {
     return {
-      ...ctx.presentJobOutcome(ctx.options.background.coordinator.jobs.get(entry.ownerDid, synced.backgroundJobId)),
+      ...presentJobOutcome(ctx, ctx.options.background.coordinator.jobs.get(entry.ownerDid, synced.backgroundJobId)),
       externalId: synced.externalId,
       acceptedCount: synced.acceptedCount ?? synced.messages?.length ?? 0,
       duplicateCount: synced.duplicateCount ?? 0,

@@ -1,12 +1,21 @@
 import { mkdtemp, rm } from 'node:fs/promises';
 import { tmpdir } from 'node:os';
 import { join } from 'node:path';
+import { Readable } from 'node:stream';
 import { EnboxUserAgent, executeConnectApproval } from '@enbox/agent';
 import { PlatformAgentTestHarness } from '@enbox/agent/test';
 import { defineApplicationManifest, Enbox, getApplicationModuleRequests } from '@enbox/api';
 import { normalizeModuleRequests, type ModulePermissionRequest } from '@enbox/auth';
-import type { EnboxRpc, DwnRpcResponse } from '@enbox/dwn-clients';
-import { DataStream, type GenericMessage } from '@enbox/dwn-sdk-js';
+import type {
+  DidRpcRequest,
+  DidRpcResponse,
+  DwnReplicationApplyRequest,
+  DwnRpcRequest,
+  DwnRpcResponse,
+  EnboxRpc,
+  ServerInfo,
+} from '@enbox/dwn-clients';
+import { DataStream, type GenericMessage, type ReplicationApplyResult } from '@enbox/dwn-sdk-js';
 import { AssistantProtocol } from '@briand/shared/protocol';
 import { BACKGROUND_CONTEXT_ID } from '@briand/shared/workspace-protocol';
 import { findStarterModulePack, starterPackToBundle, STOCKS_PROTOCOL_URI } from '@briand/shared/starter-protocols';
@@ -14,6 +23,70 @@ import { PROTOCOL_CATALOG } from '@briand/shared/protocol-catalog';
 import { typedProtocol } from '../protocols.js';
 import { DelegatedDwnSessionPool } from '../mcp/delegated-dwn-store.js';
 import { createDefaultLocalConnectorEntry } from '../mcp/mcp-server.js';
+
+export async function toDataStream(data: unknown): Promise<ReadableStream<Uint8Array> | undefined> {
+  if (data === undefined || data === null) return undefined;
+  if (data instanceof Uint8Array) return DataStream.fromBytes(data);
+  if (data instanceof ArrayBuffer) return DataStream.fromBytes(new Uint8Array(data));
+  if (typeof Blob !== 'undefined' && data instanceof Blob) {
+    return DataStream.fromBytes(new Uint8Array(await data.arrayBuffer()));
+  }
+  if (typeof data === 'string') return DataStream.fromBytes(new TextEncoder().encode(data));
+  if (data instanceof Readable) return Readable.toWeb(data) as ReadableStream<Uint8Array>;
+  if (typeof (data as ReadableStream<Uint8Array>).getReader === 'function') {
+    const bytes = await DataStream.toBytes(data as ReadableStream<Uint8Array>);
+    return DataStream.fromBytes(bytes);
+  }
+  throw new Error(`Unsupported DWN RPC data payload: ${typeof data}`);
+}
+
+export function normalizeRawDwnMessage(message: unknown): GenericMessage {
+  if (message && typeof message === 'object' && typeof (message as { toJSON?: unknown }).toJSON === 'function') {
+    const serialized = (message as { toJSON: () => unknown }).toJSON();
+    return (typeof serialized === 'string' ? JSON.parse(serialized) : serialized) as GenericMessage;
+  }
+  return structuredClone(message) as GenericMessage;
+}
+
+export function createInProcessDwnRpc(harness: PlatformAgentTestHarness): EnboxRpc {
+  return {
+    get transportProtocols() {
+      return ['http:', 'https:'];
+    },
+    async sendDwnRequest(request: DwnRpcRequest): Promise<DwnRpcResponse> {
+      const rawMessage = normalizeRawDwnMessage(request.message);
+      const dataStream = await toDataStream(request.data);
+      return (await harness.dwn.processMessage(
+        request.targetDid,
+        rawMessage,
+        dataStream ? { dataStream } : undefined,
+      )) as DwnRpcResponse;
+    },
+    async applyReplicatedMessage(request: DwnReplicationApplyRequest): Promise<ReplicationApplyResult> {
+      const rawMessage = normalizeRawDwnMessage(request.message);
+      const dataStream = await toDataStream(request.data);
+      return harness.dwn.applyReplicatedMessage(request.targetDid, rawMessage, {
+        ...(dataStream ? { dataStream } : {}),
+        ...(request.ancestryOnly ? { ancestryOnly: true } : {}),
+      });
+    },
+    async sendDidRequest(_request: DidRpcRequest): Promise<DidRpcResponse> {
+      return { ok: false, status: { code: 501, message: 'Not implemented in test harness' } };
+    },
+    async getServerInfo(dwnUrl: string): Promise<ServerInfo> {
+      return {
+        maxFileSize: 10 * 1024 * 1024,
+        registrationRequirements: [],
+        server: 'in-process',
+        sdkVersion: '0.5.1',
+        url: dwnUrl,
+        version: '0.5.1',
+        webSocketSupport: false,
+      };
+    },
+    async close(): Promise<void> {},
+  };
+}
 
 /** A real DWN, real wallet approval and real SDK crypto, with only HTTP replaced
  * by in-process delivery. Useful for testing persistence rather than fake IDs. */
@@ -34,12 +107,7 @@ export async function createBackgroundDwnHarness(
     transportProtocols: ['http:', 'https:'],
     async sendDwnRequest(request) {
       const raw = JSON.parse(JSON.stringify(request.message)) as GenericMessage;
-      let dataStream: ReadableStream<Uint8Array> | undefined;
-      if (request.data instanceof Uint8Array) dataStream = DataStream.fromBytes(request.data);
-      else if (typeof request.data === 'string')
-        dataStream = DataStream.fromBytes(new TextEncoder().encode(request.data));
-      else if (request.data && typeof (request.data as ReadableStream<Uint8Array>).getReader === 'function')
-        dataStream = DataStream.fromBytes(await DataStream.toBytes(request.data as ReadableStream<Uint8Array>));
+      const dataStream = await toDataStream(request.data);
       if (
         failBeforeWrite &&
         raw.descriptor.interface === 'Records' &&

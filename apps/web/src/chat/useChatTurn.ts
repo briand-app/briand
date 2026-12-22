@@ -3,7 +3,7 @@ import { type AttachmentRef, sanitizeAttachmentRefs } from '@briand/shared/attac
 import type { JobProgressStep, JobSteeringNote } from '@briand/shared/background-jobs';
 import { isRecord } from '@briand/shared/record-schema';
 import type { FeedbackRecord } from '@briand/shared/traces';
-import type { Activity, Conversation, Message, ProtocolAction, Run } from '../api';
+import type { Activity, Conversation, Message, Run } from '../api';
 import { runBackgroundAssistant } from '../background-assistant';
 import { steerJob } from '../background-client';
 import { browserData } from '../enbox-client';
@@ -397,11 +397,9 @@ export function useChatTurn({ session, data, nav, attachments, bridgeRef }: UseC
         logicalIds,
         conversationId: id,
         conversation: current,
-        history: messages,
         attachments: sendingDrafts.map(({ uploadId, file, ref }) => ({ uploadId, file, ref })),
         ...(carriedAttachments.length ? { savedAttachments: carriedAttachments } : {}),
         message: content,
-        coordinate: false,
         ...(voiceHooks?.voiceMode ? { voiceMode: true } : {}),
         ...(isQuickCapture ? { quickCapture: true } : {}),
         ...(isVoiceDump ? { voiceDump: true } : {}),
@@ -441,13 +439,6 @@ export function useChatTurn({ session, data, nav, attachments, bridgeRef }: UseC
               applyAttachmentProgress(
                 previous,
                 streamEvent as unknown as Parameters<typeof applyAttachmentProgress>[1],
-              ),
-            );
-          }
-          if (streamEvent.type === 'user-message-updated' && sameView) {
-            setMessages(previous =>
-              previous.map(message =>
-                message.id === (streamEvent.message as Message).id ? (streamEvent.message as Message) : message,
               ),
             );
           }
@@ -493,15 +484,6 @@ export function useChatTurn({ session, data, nav, attachments, bridgeRef }: UseC
           if (streamEvent.type === 'answer-ready' && sameView) {
             voiceHooks?.onAnswerReady?.(String(streamEvent.content || ''));
           }
-          if (streamEvent.type === 'reasoning' && sameView) {
-            setMessages(previous =>
-              previous.map(message =>
-                message.id === placeholder
-                  ? { ...message, reasoning: (message.reasoning || '') + String(streamEvent.content || '') }
-                  : message,
-              ),
-            );
-          }
           if (streamEvent.type === 'activity' && sameView) {
             const incoming = streamEvent.activity as Activity;
             if (incoming.label === 'Wallet permission needed') {
@@ -518,18 +500,6 @@ export function useChatTurn({ session, data, nav, attachments, bridgeRef }: UseC
               }
               return [...previous, incoming];
             });
-          }
-          if (streamEvent.type === 'action' && sameView) {
-            setMessages(previous =>
-              previous.map(message =>
-                message.id === placeholder
-                  ? {
-                      ...message,
-                      actions: [...(message.actions || []), streamEvent.action as unknown as ProtocolAction],
-                    }
-                  : message,
-              ),
-            );
           }
           if (streamEvent.type === 'done' && sameView) {
             const finalMessage = streamEvent.message as Message;

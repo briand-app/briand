@@ -11,10 +11,8 @@ import {
 } from '@briand/shared/capability-contract';
 import { detectCredentialLeak, type MemoryKind, type MemoryRecord, normalizeSlotKey } from '@briand/shared/memory';
 import { moduleTitle } from '@briand/shared/module-directory';
-import type { PersonalApp } from '@briand/shared/personal-apps';
 import type { McpConnectedProfile } from '@briand/shared/profile-identity';
 import { ASSISTANT_PROTOCOL_URI } from '@briand/shared/protocol';
-import type { ProtocolBundle } from '@briand/shared/record-schema';
 import { Server } from '@modelcontextprotocol/sdk/server/index.js';
 import {
   CallToolRequestSchema,
@@ -29,41 +27,15 @@ import { BackgroundJobError } from '../../background-jobs.js';
 import { EntitlementError } from '../../entitlement-ledger.js';
 import { ALL_SERVER_DIRECTORY_BUNDLES } from '../../protocols.js';
 import { withUsageScope } from '../../usage-meter.js';
-import {
-  formatInsufficientScopeMessage,
-  type McpScopeRequirement,
-  requiredScopeHeaderValue,
-  scopeAllowsRequirement,
-} from '../mcp-prompts.js';
+import { formatInsufficientScopeMessage, requiredScopeHeaderValue, scopeAllowsRequirement } from '../mcp-prompts.js';
 import type { McpTaskView } from '../mcp-tasks.js';
 import { recordCitationUrl, resultText } from '../presentation.js';
 import { isCrdtDeltaPath, OpaqueCursorStore } from '../record-cursor.js';
 import { validateMcpToolArguments } from '../tool-contracts.js';
 import { dispatchMcpTool } from '../tools/index.js';
 import { issueMemoryVersionHandle, issueRecordVersionHandle } from '../version-handles.js';
-import {
-  appLinks,
-  cancelTask,
-  getJobForConnector,
-  getTask,
-  presentAppJob,
-  presentJobOutcome,
-  requiredScopeForJob,
-  updateTask,
-  waitForJob,
-} from './jobs.js';
-import {
-  assertAppAccess,
-  buildInitializeInstructions,
-  buildModuleCapabilitiesSummary,
-  connectorModuleScopes,
-  directoryBundles,
-  directoryModule,
-  getConfirmedMemoryById,
-  loadFilteredMemories,
-  loadFilteredMemoriesWithCoverage,
-  readConnectedProfile,
-} from './profile.js';
+import { cancelTask, getTask, updateTask } from './jobs.js';
+import { buildInitializeInstructions } from './profile.js';
 import { getPrompt, listPrompts, listResources, readResource } from './resources.js';
 import {
   ENBOX_MCP_SERVER_INSTRUCTIONS,
@@ -74,10 +46,8 @@ import {
   WRITE_RATE_LIMITED_TOOLS,
 } from './tool-definitions.js';
 import {
-  type FilteredMemoriesResult,
   JEV_PROMPT_INJECTION_RE,
   MCP_RESULT_META,
-  type McpAppLinks,
   type McpConnectorOrigin,
   type McpRecordCursorPayload,
   type McpServerContext,
@@ -85,7 +55,6 @@ import {
   type McpToolCallOptions,
   MemoryMcpError,
   type MemoryMcpServerOptions,
-  type ModuleCapabilitiesSummary,
 } from './types.js';
 
 const MODULE_URI_ALIASES: Readonly<Record<string, string>> = {
@@ -474,45 +443,6 @@ export class MemoryMcpServer implements McpServerContext {
     }
   }
 
-  loadFilteredMemoriesWithCoverage(entry: ConnectorRegistrationEntry): Promise<FilteredMemoriesResult> {
-    return loadFilteredMemoriesWithCoverage(this, entry);
-  }
-
-  loadFilteredMemories(entry: ConnectorRegistrationEntry): Promise<MemoryRecord[]> {
-    return loadFilteredMemories(this, entry);
-  }
-
-  getConfirmedMemoryById(entry: ConnectorRegistrationEntry, memoryId: string): Promise<MemoryRecord | undefined> {
-    return getConfirmedMemoryById(this, entry, memoryId);
-  }
-
-  readConnectedProfile(
-    entry: ConnectorRegistrationEntry,
-    options?: { useHintCache?: boolean; failOpen?: boolean },
-  ): Promise<McpConnectedProfile | undefined> {
-    return readConnectedProfile(this, entry, options);
-  }
-
-  buildModuleCapabilitiesSummary(entry: ConnectorRegistrationEntry): Promise<ModuleCapabilitiesSummary | undefined> {
-    return buildModuleCapabilitiesSummary(this, entry);
-  }
-
-  directoryBundles(entry: ConnectorRegistrationEntry): Promise<ProtocolBundle[]> {
-    return directoryBundles(this, entry);
-  }
-
-  directoryModule(entry: ConnectorRegistrationEntry, protocol: string): Promise<ProtocolBundle> {
-    return directoryModule(this, entry, protocol);
-  }
-
-  connectorModuleScopes(entry: ConnectorRegistrationEntry): Promise<Set<string>> {
-    return connectorModuleScopes(this, entry);
-  }
-
-  assertAppAccess(entry: ConnectorRegistrationEntry, appId: string): Promise<void> {
-    return assertAppAccess(this, entry, appId);
-  }
-
   /**
    * Builds per-connection MCP `initialize` instructions with a sanitized, bounded one-line
    * connected profile & collection hint. Public `server/discover` must never call this.
@@ -521,40 +451,6 @@ export class MemoryMcpServer implements McpServerContext {
     options: { expectedGrantGeneration?: number; grantedScopes?: readonly string[]; timeoutMs?: number } = {},
   ): Promise<string> {
     return buildInitializeInstructions(this, options);
-  }
-
-  requiredScopeForJob(job: BackgroundJob): McpScopeRequirement | undefined {
-    return requiredScopeForJob(job);
-  }
-
-  appLinks(app: PersonalApp, versionId?: string): McpAppLinks {
-    return appLinks(this, app, versionId);
-  }
-
-  presentAppJob(job: BackgroundJob): BackgroundJob {
-    return presentAppJob(this, job);
-  }
-
-  waitForJob(
-    entry: ConnectorRegistrationEntry,
-    job: BackgroundJob,
-    seconds: number,
-    signal?: AbortSignal,
-  ): Promise<BackgroundJob> {
-    return waitForJob(this, entry, job, seconds, signal);
-  }
-
-  presentJobOutcome(job: BackgroundJob, readResult?: Record<string, unknown>): Record<string, unknown> {
-    return presentJobOutcome(this, job, readResult);
-  }
-
-  getJobForConnector(
-    entry: ConnectorRegistrationEntry,
-    jobId: string,
-    effectiveScopes: readonly string[] | undefined,
-    toolNameForScope: string,
-  ): BackgroundJob {
-    return getJobForConnector(this, entry, jobId, effectiveScopes, toolNameForScope);
   }
 
   /** SEP-2663 `tasks/get`: projects a connector-owned BackgroundJob into an MCP Task. */

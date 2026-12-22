@@ -91,7 +91,7 @@ export const MCP_APP_BASE_CSS = `
   .actions { display: flex; flex-wrap: wrap; align-items: center; gap: 8px; }
   button, a.button { font: inherit; font-weight: 600; font-size: 13px; border-radius: 9px; padding: 7px 12px; cursor: pointer; border: 1px solid var(--line); background: var(--bg); color: var(--ink); text-decoration: none; }
   button.primary, a.button.primary { background: var(--accent); color: var(--accent-ink); border-color: var(--accent); }
-  button.subtle, button.link-btn { color: var(--ink-2); background: transparent; border-color: transparent; padding: 3px 6px; font-size: 12px; font-weight: 550; }
+  button.link-btn { color: var(--ink-2); background: transparent; border-color: transparent; padding: 3px 6px; font-size: 12px; font-weight: 550; }
   button.link-btn:hover { color: var(--accent); text-decoration: underline; }
   button:disabled { opacity: .55; cursor: default; }
   details.extra { border: 1px solid var(--line); border-radius: var(--radius); padding: 8px 12px; font-size: 12.5px; color: var(--ink-2); }
@@ -111,7 +111,8 @@ export const MCP_APP_HOST_BRIDGE_JS = `
     let nextId = 1, mcpAppsReady = false, torndown = false;
     const pending = new Map();
     const send = (message) => { if (!torndown) host.postMessage(Object.assign({ jsonrpc: '2.0' }, message), '*'); };
-    const timeoutFor = (method) => method === 'tools/call' ? 12000 : method === 'ui/initialize' ? 4000 : 6000;
+    const toolCallTimeout = (opts && opts.toolCallTimeoutMs) || 12000;
+    const timeoutFor = (method) => method === 'tools/call' ? toolCallTimeout : method === 'ui/initialize' ? 4000 : 6000;
     const request = (method, params, timeoutMs) => new Promise((resolve, reject) => {
       if (torndown) return reject(new Error('Card closed'));
       const id = nextId++;
@@ -167,7 +168,7 @@ export const MCP_APP_HOST_BRIDGE_JS = `
     async function callHostTool(name, args) {
       if (mcpAppsReady) return request('tools/call', { name, arguments: args });
       if (window.openai && typeof window.openai.callTool === 'function') {
-        const res = await withTimeout(window.openai.callTool(name, args), 12000);
+        const res = await withTimeout(window.openai.callTool(name, args), toolCallTimeout);
         if (res && typeof res === 'object' && ('structuredContent' in res || 'isError' in res)) return res;
         return { structuredContent: res && typeof res === 'object' ? res : {} };
       }
@@ -192,6 +193,10 @@ export const MCP_APP_HOST_BRIDGE_JS = `
         try { await withTimeout(window.openai.sendFollowUpMessage({ prompt: text }), 6000); return true; } catch (_) {}
       }
       return false;
+    }
+    async function updateModelContext(params) {
+      if (!mcpAppsReady || torndown) return;
+      try { await request('ui/update-model-context', params); } catch (_) {}
     }
     function syncOpenAiGlobals() {
       if (torndown || !window.openai) return;
@@ -267,6 +272,6 @@ export const MCP_APP_HOST_BRIDGE_JS = `
       if (opts.onRender) opts.onRender();
     });
     syncOpenAiGlobals();
-    return { safeUrl, resize, callHostTool, openHostLink, sendHostFollowUp, isClosed: () => torndown };
+    return { safeUrl, resize, callHostTool, openHostLink, sendHostFollowUp, updateModelContext, isMcpAppsReady: () => mcpAppsReady, isClosed: () => torndown };
   }
 `;

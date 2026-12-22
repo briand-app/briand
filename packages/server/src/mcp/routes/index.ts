@@ -34,8 +34,6 @@ export function mountRemoteMcpAndOAuthRoutes(
     now: options.now,
   });
 
-  app.locals.getLegacyMcpUrlUsage = (opts?: { sinceDayUtc?: string; entryId?: string }) =>
-    registry.staging.listLegacyUrlUsage(opts);
   app.locals.getLegacyMcpTelemetryReport = (opts?: { days?: number; nowMs?: number }) =>
     registry.staging.getLegacyTelemetryReport(opts);
 

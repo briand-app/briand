@@ -4,6 +4,7 @@ import type { ConnectAuthenticationResolver } from '@enbox/connect';
 import type { DidDhtNetworkConfig } from '@enbox/dids';
 import {
   DEFAULT_CONNECTOR_MEMORY_SCOPES,
+  fromBase64Url,
   toBase64Url,
   type ConnectorMemoryScope,
   type ConnectorRegistrationEntry,
@@ -34,9 +35,8 @@ export {
   OAUTH_SUPPORTED_SCOPES,
   resolveOwnerApprovedOAuthScopes,
 };
+import { openSecureSqliteDatabase, secureSqliteFiles } from '../sqlite.js';
 import {
-  openSecureSqliteDatabase,
-  secureSqliteFiles,
   WalletTransactionStore,
   type CanonicalOAuthBinding,
   type VerifiedWalletSession,
@@ -79,10 +79,6 @@ export interface OAuthPublicJwk {
   use: 'sig';
   kid: string;
   x: string;
-}
-
-function fromBase64Url(value: string): Buffer {
-  return Buffer.from(value, 'base64url');
 }
 
 function hashToken(raw: string): string {
@@ -554,6 +550,7 @@ export class OAuthIssuer {
     transactionId: string;
     ownerDid: string;
     connectorEntry: ConnectorRegistrationEntry;
+    clientId?: string;
     redirectUri: string;
     codeChallenge: string;
     resource: string;
@@ -573,7 +570,7 @@ export class OAuthIssuer {
         input.transactionId,
         input.ownerDid,
         input.connectorEntry.entryId,
-        input.connectorEntry.clientId,
+        input.clientId ?? input.connectorEntry.clientId,
         input.redirectUri,
         input.codeChallenge,
         input.resource,
@@ -625,29 +622,15 @@ export class OAuthIssuer {
     const allowOffline =
       input.requestedScopes.includes('offline_access') && (!entryScopes || entryScopes.has('offline_access'));
     const effectiveScopes = allowOffline ? [...grantedDataScopes, 'offline_access'] : grantedDataScopes;
-    const code = `ebc_${randomBytes(24).toString('base64url')}`;
-    const grantFamilyId = `gf-${randomUUID()}`;
-    const nowMs = this.now();
-    const createdAt = new Date(nowMs).toISOString();
-    const expiresAt = new Date(nowMs + 5 * 60_000).toISOString();
-
-    this.runImmediate(() => {
-      this.pruneExpiredAuthCodesStmt.run(new Date(nowMs - 60_000).toISOString());
-      this.insertAuthCodeStmt.run(
-        hashToken(code),
-        grantFamilyId,
-        `presigned-${connectorEntry.entryId}`,
-        connectorEntry.ownerDid,
-        connectorEntry.entryId,
-        input.clientId,
-        input.redirectUri,
-        input.codeChallenge,
-        input.resource,
-        effectiveScopes.join(' '),
-        connectorEntry.grantGeneration,
-        expiresAt,
-        createdAt,
-      );
+    const code = this.issueAuthCodeRecord({
+      transactionId: `presigned-${connectorEntry.entryId}`,
+      ownerDid: connectorEntry.ownerDid,
+      connectorEntry,
+      clientId: input.clientId,
+      redirectUri: input.redirectUri,
+      codeChallenge: input.codeChallenge,
+      resource: input.resource,
+      requestedScopes: effectiveScopes,
     });
 
     return {
@@ -1472,7 +1455,9 @@ export class OAuthIssuer {
             Buffer.from(`${headerB64}.${payloadB64}`, 'ascii') as BufferSource,
           );
           if (valid) {
-            const claims = JSON.parse(fromBase64Url(payloadB64).toString('utf8')) as Partial<OAuthAccessTokenClaims>;
+            const claims = JSON.parse(
+              Buffer.from(fromBase64Url(payloadB64)).toString('utf8'),
+            ) as Partial<OAuthAccessTokenClaims>;
             if (typeof claims.jti === 'string' && claims.jti) {
               const exp = typeof claims.exp === 'number' ? claims.exp : nowSec + 3600;
               this.runImmediate(() => {
@@ -1497,7 +1482,12 @@ export class OAuthIssuer {
     }
     const [headerB64, payloadB64, sigB64] = parts;
     const { publicKey: verifyKey } = await this.getIssuerKeys();
-    const sigBytes = fromBase64Url(sigB64);
+    let sigBytes: Uint8Array;
+    try {
+      sigBytes = fromBase64Url(sigB64);
+    } catch {
+      throw new OAuthEnrollmentError('Invalid access token signature.', 401, 'invalid_token');
+    }
     if (sigBytes.length !== 64) {
       throw new OAuthEnrollmentError('Invalid access token signature.', 401, 'invalid_token');
     }
@@ -1513,7 +1503,7 @@ export class OAuthIssuer {
 
     let claims: OAuthAccessTokenClaims;
     try {
-      claims = JSON.parse(fromBase64Url(payloadB64).toString('utf8')) as OAuthAccessTokenClaims;
+      claims = JSON.parse(Buffer.from(fromBase64Url(payloadB64)).toString('utf8')) as OAuthAccessTokenClaims;
     } catch {
       throw new OAuthEnrollmentError('Malformed access token claims.', 401, 'invalid_token');
     }

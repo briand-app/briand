@@ -1,7 +1,7 @@
 import type { AppPreviewScreenshot } from '@briand/shared/app-artifacts';
 import { isRecord } from '@briand/shared/record-schema';
 import type { AppVisualQaIssueTrace, AppVisualQaTrace, TraceUsage } from '@briand/shared/traces';
-import { parseGeneratedJson } from './capture-service.js';
+import { parseGeneratedJson } from './capture/index.js';
 import { EntitlementError } from './entitlement-ledger.js';
 import { DEFAULT_APP_VISUAL_QA_MODEL, InferenceError, type InferenceProvider } from './inference.js';
 

@@ -25,7 +25,6 @@ export {
   queryMemoriesWithCoverageFromEnbox,
   queryProfileFromEnbox,
   queryPurgedDigestsWithCoverageFromEnbox,
-  querySessionsFromEnbox,
   querySessionsPageFromEnbox,
 } from './enbox-assistant-queries.js';
 

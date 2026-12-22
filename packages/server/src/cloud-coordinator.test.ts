@@ -3,7 +3,7 @@ import { createHash, generateKeyPairSync, sign } from 'node:crypto';
 import { describe, it } from 'node:test';
 import express, { type Request, type Response, type NextFunction } from 'express';
 import { syntheticAccountGrant, syntheticAccountProof } from '@briand/shared/synthetic-account';
-import type { ConnectorRegistrationEntry } from '@briand/shared/worker-fleet-protocol';
+import type { ConnectorRegistrationEntry } from '@briand/shared/capability-contract';
 import { CloudCoordinator } from './cloud-coordinator.js';
 import { CloudflareContainerProvisioner } from './cf-container-provisioner.js';
 import { FleetLedger } from './fleet-ledger.js';
@@ -237,7 +237,6 @@ describe('Cloud Coordinator, Cloudflare container provisioner and /api/fleet rou
     const events: string[] = [];
     const provisioner = {
       ensureMachine: async () => machine,
-      getMachineStatus: async () => machine,
       wakeMachine: async () => {
         events.push('wake');
         return {

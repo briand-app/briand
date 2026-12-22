@@ -1,6 +1,6 @@
 import { errorOrigin, transportReasons } from './error-origin.js';
 import { createServer, type IncomingMessage, type Server as HttpServer, type ServerResponse } from 'node:http';
-import { pathToFileURL } from 'node:url';
+import { readRawBody, sendJsonResponse } from './internal-http.js';
 import {
   BoundedJtiReplayCache,
   sha256BodyHex,
@@ -14,38 +14,11 @@ import type { BackgroundDataOperation } from '@briand/shared/background-data';
 import { BackgroundDwnError } from './background-dwn-store.js';
 import { MicroAppBuildError } from './microapp-artifacts.js';
 import { MAX_APP_BUILD_BYTES, type AppBuildPackage } from '@briand/shared/app-artifacts';
-import { MachineJevViolationError, WorkerMachineRuntime } from './worker-machine-runtime.js';
+import type { WorkerMachineRuntime } from './worker-machine-runtime.js';
 import { WorkerSandboxSecurityError } from './worker-sandbox.js';
 
 const MAX_MACHINE_REQ_BYTES = 524_288; // 512 KiB
 const MAX_BACKGROUND_DATA_REQ_BYTES = 18 * 1024 * 1024; // 18 MiB (supports base64 binary attachments)
-
-function readRawBody(req: IncomingMessage, maxBytes: number): Promise<Uint8Array> {
-  return new Promise((resolvePromise, rejectPromise) => {
-    const chunks: Buffer[] = [];
-    let total = 0;
-    req.on('data', (chunk: Buffer) => {
-      total += chunk.byteLength;
-      if (total > maxBytes) {
-        req.destroy();
-        rejectPromise(new Error(`Request body exceeded ${maxBytes} bytes.`));
-        return;
-      }
-      chunks.push(chunk);
-    });
-    req.on('end', () => resolvePromise(new Uint8Array(Buffer.concat(chunks))));
-    req.on('error', err => rejectPromise(err));
-  });
-}
-
-function sendJsonResponse(res: ServerResponse, status: number, bodyObj: unknown): void {
-  const payload = JSON.stringify(bodyObj);
-  res.writeHead(status, {
-    'Content-Type': 'application/json; charset=utf-8',
-    'Content-Length': String(Buffer.byteLength(payload, 'utf8')),
-  });
-  res.end(payload);
-}
 
 export interface WorkerMachineServerOptions {
   machineId: string;
@@ -201,24 +174,6 @@ export class WorkerMachineServer {
         return;
       }
 
-      // GET /internal/worker/slots
-      if (method === 'GET' && reqPath === '/internal/worker/slots') {
-        sendJsonResponse(res, 200, {
-          ok: true,
-          slots: this.runtime.listSlots(),
-        });
-        return;
-      }
-
-      // GET /internal/worker/slots/:slotIndex
-      const slotGetMatch = /^\/internal\/worker\/slots\/(\d+)$/.exec(reqPath);
-      if (method === 'GET' && slotGetMatch) {
-        const slotIndex = Number(slotGetMatch[1]);
-        const node = this.runtime.getSlot(slotIndex);
-        sendJsonResponse(res, 200, { ok: true, node });
-        return;
-      }
-
       // POST /internal/worker/dwn/delegated-session
       if (method === 'POST' && reqPath === '/internal/worker/dwn/delegated-session') {
         const body = parseBody<{
@@ -333,17 +288,6 @@ export class WorkerMachineServer {
       sendJsonResponse(res, 404, { ok: false, error: `Unknown worker machine route: ${method} ${reqPath}` });
     } catch (error) {
       const node = (error as { node?: unknown })?.node;
-      if (error instanceof MachineJevViolationError) {
-        sendJsonResponse(res, error.status, {
-          ok: false,
-          error: error.message,
-          errorType: 'JevPolicyViolationError',
-          stage: error.stage,
-          categories: error.categories,
-          ...(node ? { node } : {}),
-        });
-        return;
-      }
       if (
         error instanceof WorkerSandboxSecurityError ||
         error instanceof MemoryMcpError ||
@@ -375,5 +319,3 @@ export class WorkerMachineServer {
     }
   }
 }
-
-export { pathToFileURL };

@@ -1,9 +1,10 @@
 import { LayoutGrid, ListChecks, TrendingUp, X } from 'lucide-react';
-import type { BackgroundSetupStage } from '../background-client';
+import { browserBackground } from '../background-client';
+import { browserData } from '../enbox-client';
+import { retrySignInNow } from '../inference-auth';
 import { BriandMark } from '../shared/BriandMark';
-import type { InvitePreview } from '../mint-client';
 import { OnboardingFlow } from '../shell/OnboardingFlow';
-import type { OnboardingConnectIntent } from '../shell/types';
+import type { WorkspaceAppState } from '../shell/useWorkspaceApp';
 
 const prompts = [
   {
@@ -26,85 +27,15 @@ const prompts = [
   },
 ];
 
-export interface ChatWelcomeProps {
-  initializing: boolean;
-  connected: boolean;
-  ownerDid?: string;
-  browserError: boolean;
-  error: string;
-  preparingStorage: boolean;
-  walletConnecting: boolean;
-  workspacePhase: 'idle' | 'connecting' | 'ready' | 'error';
-  workspaceStage?: BackgroundSetupStage;
-  workspaceError?: string;
-  workspaceErrorCode?: string;
-  loadingData: boolean;
-  cancelledNote: string;
-  justConnected: boolean;
-  pendingInviteCode: string | null;
-  pendingInvitePreview: InvitePreview | null;
-  onboardingCreditsReady: number;
-  storageAlreadySplit: boolean;
-  applyingInvite: boolean;
-  inviteAppliedNote: string;
-  inviteApplyError: string;
-  citedConversationMissing: boolean;
-  onDismissError: () => void;
-  onPendingInviteChange: (code: string | null) => void;
-  onPendingInvitePreviewChange: (preview: InvitePreview | null) => void;
-  onConnect: (intent?: OnboardingConnectIntent) => void;
-  onConnectWithoutInvite: () => void;
-  onRetryInvite: () => void;
-  onDismissInviteError: () => void;
-  onRetryWorkspace: () => void;
-  onRenewWallet: () => void;
-  onDisconnect: () => void;
-  onOpenSettings: () => void;
-  onDismissReady: () => void;
-  onSelectPrompt: (text: string) => void;
-}
+export function ChatWelcome({ app }: { app: WorkspaceAppState }) {
+  const { invite, data, nav, session, chat } = app;
+  const connected = !!session.status?.connected;
+  const workspacePhase = session.backgroundConnection.phase;
 
-export function ChatWelcome({
-  initializing,
-  connected,
-  ownerDid,
-  browserError,
-  error,
-  preparingStorage,
-  walletConnecting,
-  workspacePhase,
-  workspaceStage,
-  workspaceError,
-  workspaceErrorCode,
-  loadingData,
-  cancelledNote,
-  justConnected,
-  pendingInviteCode,
-  pendingInvitePreview,
-  onboardingCreditsReady,
-  storageAlreadySplit,
-  applyingInvite,
-  inviteAppliedNote,
-  inviteApplyError,
-  citedConversationMissing,
-  onDismissError,
-  onPendingInviteChange,
-  onPendingInvitePreviewChange,
-  onConnect,
-  onConnectWithoutInvite,
-  onRetryInvite,
-  onDismissInviteError,
-  onRetryWorkspace,
-  onRenewWallet,
-  onDisconnect,
-  onOpenSettings,
-  onDismissReady,
-  onSelectPrompt,
-}: ChatWelcomeProps) {
   return (
     <section className="chat-welcome">
       <span className="welcome-mark">
-        <BriandMark className="lively" title="Briand" mood={justConnected ? 'happy' : 'bright'} follow />
+        <BriandMark className="lively" title="Briand" mood={session.justConnected ? 'happy' : 'bright'} follow />
       </span>
       <h1>
         Hi, I’m <em>Briand</em>.
@@ -112,63 +43,102 @@ export function ChatWelcome({
       <p>
         Your personal AI sidekick. Everything you save lives in your own Enbox Node — portable and under your control.
       </p>
-      {!connected && error && (
+      {!connected && session.error && (
         <div className="error-banner" role="alert">
-          <span>{error}</span>
+          <span>{session.error}</span>
           <div>
-            {browserError && <button onClick={() => onConnect()}>Connect</button>}
-            <button aria-label="Dismiss error" onClick={onDismissError}>
+            {session.browser.phase === 'error' && (
+              <button onClick={() => void session.startConnection()}>Connect</button>
+            )}
+            <button aria-label="Dismiss error" onClick={session.clearAppError}>
               <X size={15} />
             </button>
           </div>
         </div>
       )}
       <OnboardingFlow
-        initializing={initializing}
+        initializing={session.browser.phase === 'initializing'}
         connected={connected}
-        ownerDid={ownerDid}
-        preparingStorage={!connected && preparingStorage}
-        walletConnecting={!connected && walletConnecting}
+        ownerDid={session.browser.did}
+        preparingStorage={!connected && invite.preparingStorage}
+        walletConnecting={!connected && session.browser.phase === 'connecting'}
         workspacePhase={workspacePhase}
-        workspaceStage={workspaceStage}
-        workspaceError={workspaceError}
-        workspaceErrorCode={workspaceErrorCode}
-        loadingData={loadingData}
-        cancelledNote={cancelledNote}
-        justConnected={justConnected}
-        pendingInviteCode={pendingInviteCode}
-        pendingInvitePreview={pendingInvitePreview}
-        onboardingCreditsReady={onboardingCreditsReady}
-        storageAlreadySplit={storageAlreadySplit}
-        applyingInvite={applyingInvite}
-        inviteAppliedNote={inviteAppliedNote}
-        inviteApplyError={inviteApplyError}
-        onPendingInviteChange={onPendingInviteChange}
-        onPendingInvitePreviewChange={onPendingInvitePreviewChange}
-        onConnect={onConnect}
-        onConnectWithoutInvite={onConnectWithoutInvite}
-        onRetryInvite={onRetryInvite}
-        onDismissInviteError={onDismissInviteError}
-        onRetryWorkspace={onRetryWorkspace}
-        onRenewWallet={onRenewWallet}
-        onDisconnect={onDisconnect}
-        onOpenSettings={onOpenSettings}
-        onDismissReady={onDismissReady}
+        workspaceStage={session.backgroundConnection.stage}
+        workspaceError={session.backgroundConnection.error}
+        workspaceErrorCode={session.backgroundConnection.errorCode}
+        loadingData={data.loadingData}
+        cancelledNote={session.connectNote}
+        justConnected={session.justConnected}
+        pendingInviteCode={invite.pendingInviteCode}
+        pendingInvitePreview={invite.pendingInvitePreview}
+        onboardingCreditsReady={invite.onboardingCreditsReady}
+        storageAlreadySplit={invite.storageAlreadySplit}
+        applyingInvite={invite.applyingInvite}
+        inviteAppliedNote={invite.inviteAppliedNote}
+        inviteApplyError={invite.inviteApplyError}
+        onPendingInviteChange={invite.setPendingInvite}
+        onPendingInvitePreviewChange={invite.setPendingInvitePreview}
+        onConnect={intent => void session.startConnection(undefined, intent)}
+        onConnectWithoutInvite={session.connectWithoutInvite}
+        onRetryInvite={() => {
+          if (!session.browser.did) return;
+          session.clearAppError();
+          retrySignInNow();
+          void invite.applyOnboardingInvite(session.browser.did).then(ok => {
+            if (ok) {
+              retrySignInNow();
+              void browserBackground.ensureReady().catch(err => session.setAppError(err));
+            }
+          });
+        }}
+        onDismissInviteError={() => {
+          session.clearAppError();
+          retrySignInNow();
+          invite.dismissInviteError();
+          void browserBackground.ensureReady().catch(err => session.setAppError(err));
+        }}
+        onRetryWorkspace={() => {
+          session.clearAppError();
+          retrySignInNow();
+          const owner = browserData.getSnapshot().did;
+          void (owner ? invite.applyOnboardingInvite(owner) : Promise.resolve(true))
+            .then(ok => {
+              if (ok) {
+                retrySignInNow();
+                return browserBackground.ensureReady();
+              }
+            })
+            .catch(err => session.setAppError(err));
+        }}
+        onRenewWallet={() => void session.renewBrowser()}
+        onDisconnect={() => void session.disconnect()}
+        onOpenSettings={() => nav.navigate('settings')}
+        onDismissReady={() => {
+          session.setJustConnected(false);
+          invite.clearInviteAppliedNote();
+        }}
       />
-      {citedConversationMissing && (
+      {chat.citedConversationMissing && (
         <div className="inline-warning" role="status" data-testid="citation-unavailable">
           <strong>This cited conversation is no longer available.</strong>
           <p className="field-hint">It may have been deleted, forgotten, or belongs to a different wallet account.</p>
         </div>
       )}
       {connected &&
-        !applyingInvite &&
-        !inviteApplyError &&
+        !invite.applyingInvite &&
+        !invite.inviteApplyError &&
         workspacePhase !== 'connecting' &&
         workspacePhase !== 'error' && (
           <div className="chat-starters">
             {prompts.map(({ icon: Icon, title, hint, text }) => (
-              <button key={title} type="button" onClick={() => onSelectPrompt(text)}>
+              <button
+                key={title}
+                type="button"
+                onClick={() => {
+                  chat.setDraft(text);
+                  chat.composerRef.current?.focus();
+                }}
+              >
                 <Icon size={18} />
                 <span>
                   {title}

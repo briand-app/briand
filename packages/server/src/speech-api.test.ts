@@ -1,9 +1,5 @@
 import test from 'node:test';
 import assert from 'node:assert/strict';
-import { generateKeyPairSync, sign } from 'node:crypto';
-import { createApp } from './app.js';
-import { InferenceAuth } from './inference-auth.js';
-import { syntheticAccountGrant, syntheticAccountProof } from '@briand/shared/synthetic-account';
 import { UsageLedger } from './usage-ledger.js';
 import { UsageMeter } from './usage-meter.js';
 import { EntitlementLedger } from './entitlement-ledger.js';
@@ -15,6 +11,8 @@ import {
   type SpeechSynthesisResult,
   type SpeechVoiceOption,
 } from './speech-synthesis.js';
+import { until } from './test-support/background-workspace-harness.js';
+import { createTestAppServer } from './test-support/http-test-harness.js';
 
 function makeWavBase64(sampleCount = 160): string {
   const dataBytes = sampleCount * 2;
@@ -57,10 +55,7 @@ async function harness(
     entitlementLedger?: EntitlementLedger;
   } = {},
 ) {
-  const auth = new InferenceAuth({ audience: 'http://localhost:5173' });
-  const app = createApp({
-    auth,
-    origin: 'http://localhost:5173',
+  const started = await createTestAppServer({
     usageLedger: options.usageLedger,
     entitlementLedger: options.entitlementLedger,
     speechTranscriber: options.transcribe ? { transcribe: options.transcribe } : undefined,
@@ -73,57 +68,16 @@ async function harness(
         }
       : undefined,
   });
-  const server = app.listen(0, '127.0.0.1');
-  await new Promise<void>(resolve => server.once('listening', resolve));
-  const origin = `http://127.0.0.1:${(server.address() as { port: number }).port}`;
-
-  async function browser() {
-    let cookie = '';
-    const keys = generateKeyPairSync('ed25519');
-    const delegateDid =
-      'did:jwk:' + Buffer.from(JSON.stringify(keys.publicKey.export({ format: 'jwk' }))).toString('base64url');
-    const account = await syntheticAccountGrant(delegateDid);
-    const request = async (path: string, body?: unknown, extraHeaders?: Record<string, string>) => {
-      const response = await fetch(origin + path, {
-        method: body === undefined ? 'GET' : 'POST',
-        headers: {
-          origin: 'http://localhost:5173',
-          'content-type': 'application/json',
-          ...(cookie ? { cookie } : {}),
-          ...extraHeaders,
-        },
-        ...(body === undefined ? {} : { body: JSON.stringify(body) }),
-      });
-      const set = response.headers.getSetCookie().find(value => value.startsWith('enbox_inference_v2='));
-      if (set) cookie = set.split(';')[0];
-      return response;
-    };
-    const login = async () => {
-      const challenge = await (await request('/api/auth/challenge', {})).json();
-      const proof = await syntheticAccountProof(challenge, delegateDid, account, async data =>
-        sign(null, data, keys.privateKey),
-      );
-      assert.equal((await request('/api/auth/session', proof)).status, 200);
-    };
-    return { request, login, owner: account.ownerDid };
-  }
-
-  return {
-    app,
-    browser,
-    close: async () => {
-      app.locals.closeInference();
-      await new Promise<void>((resolve, reject) => server.close(error => (error ? reject(error) : resolve())));
-    },
+  const browser = async () => {
+    const client = started.browser();
+    const account = await client.getAccount();
+    return { request: client.request, login: client.login, owner: account.ownerDid };
   };
-}
-
-async function until(condition: () => boolean) {
-  const deadline = Date.now() + 3000;
-  while (!condition()) {
-    if (Date.now() > deadline) throw new Error('Test operation did not start.');
-    await new Promise(resolve => setTimeout(resolve, 5));
-  }
+  return {
+    app: started.app,
+    browser,
+    close: started.close,
+  };
 }
 
 test('speech transcription requires verified account auth, exact fields, and exposes speechReady in status', async () => {
@@ -240,7 +194,7 @@ test('speech concurrency is bounded per account (1) and globally (4) before proc
     await Promise.all(browsers.map(b => b.login()));
 
     const first = browsers[0].request('/api/inference/transcribe', sampleInput);
-    await until(() => releases.length === 1);
+    await until(() => releases.length === 1, 'first transcription to start', 3000, 5);
     assert.equal((await browsers[0].request('/api/inference/transcribe', sampleInput)).status, 409);
 
     const others = [
@@ -248,7 +202,7 @@ test('speech concurrency is bounded per account (1) and globally (4) before proc
       browsers[2].request('/api/inference/transcribe', sampleInput),
       browsers[3].request('/api/inference/transcribe', sampleInput),
     ];
-    await until(() => releases.length === 4);
+    await until(() => releases.length === 4, 'four transcriptions to start', 3000, 5);
     assert.equal((await browsers[4].request('/api/inference/transcribe', sampleInput)).status, 503);
 
     for (const release of releases) release();
@@ -289,7 +243,7 @@ test('POST /api/inference/transcribe?replace=1 preempts a stale in-flight stream
     await browser.login();
 
     const firstPromise = browser.request('/api/inference/transcribe?replace=1', sampleInput);
-    await until(() => calls === 1);
+    await until(() => calls === 1, 'first transcription call', 3000, 5);
 
     const replacement = await browser.request('/api/inference/transcribe?replace=1', sampleInput);
     assert.equal(replacement.status, 200);
@@ -450,7 +404,7 @@ test('speak endpoint returns 503 when unconfigured and bounds concurrency to 2 p
     await browser.login();
     const first = browser.request('/api/inference/speak', { text: 'First sentence.' });
     const second = browser.request('/api/inference/speak', { text: 'Second sentence.' });
-    await until(() => releases.length === 2);
+    await until(() => releases.length === 2, 'two speak requests to start', 3000, 5);
     // 3rd concurrent clip for same account is rejected with 429 and Retry-After
     const capped = await browser.request('/api/inference/speak', { text: 'Third sentence.' });
     assert.equal(capped.status, 429);
@@ -467,7 +421,7 @@ test('speak endpoint returns 503 when unconfigured and bounds concurrency to 2 p
       others[2].request('/api/inference/speak', { text: 'C1' }),
       others[2].request('/api/inference/speak', { text: 'C2' }),
     ];
-    await until(() => releases.length === 8);
+    await until(() => releases.length === 8, 'eight speak requests to start', 3000, 5);
     assert.equal((await others[3].request('/api/inference/speak', { text: 'Overflow' })).status, 503);
 
     for (const release of releases) release();

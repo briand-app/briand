@@ -1,25 +1,12 @@
 import type { DirectoryModule } from '@briand/shared/module-directory';
 import { recordTitle } from '@briand/shared/record-display';
 import { isRecord } from '@briand/shared/record-schema';
-import type { AssistantTurnTrace, TraceReferencedRecord, TraceUsage, TurnPassTrace } from '@briand/shared/traces';
+import type { AssistantTurnTrace, TraceReferencedRecord, TurnPassTrace } from '@briand/shared/traces';
 import type { InferenceResult } from '../inference.js';
+import { sumUsage } from '../openrouter-http.js';
 import type { BackgroundChatInput, ChatCheckpoint } from './types.js';
 
 export type PassTraceExtra = Omit<TurnPassTrace, 'pass' | 'startedAt' | 'endedAt' | 'durationMs' | 'status'>;
-
-function sumTraceUsage(items: readonly (TraceUsage | undefined)[]): TraceUsage | undefined {
-  const valid = items.filter((u): u is TraceUsage => Boolean(u));
-  if (!valid.length) return undefined;
-  return valid.reduce<TraceUsage>(
-    (acc, part) => ({
-      promptTokens: acc.promptTokens + part.promptTokens,
-      completionTokens: acc.completionTokens + part.completionTokens,
-      totalTokens: acc.totalTokens + part.totalTokens,
-      ...(acc.cost !== undefined || part.cost !== undefined ? { cost: (acc.cost ?? 0) + (part.cost ?? 0) } : {}),
-    }),
-    { promptTokens: 0, completionTokens: 0, totalTokens: 0 },
-  );
-}
 
 /** Upserts a referenced record discovered during tool reads (preserving non-read actions, capped at 40). */
 export function upsertReferencedRecord(state: ChatCheckpoint, entry: TraceReferencedRecord): void {
@@ -90,7 +77,7 @@ export function buildTurnTrace(params: {
   const { jobId, createdAt, input, state, passRecorded, lastPassAnswer, status, errorInfo } = params;
   const passes = state.passes ?? [];
   const ans = state.answer ?? lastPassAnswer;
-  const totalUsage = sumTraceUsage([...passes.map(p => p.usage), ...(!passRecorded && ans ? [ans.usage] : [])]);
+  const totalUsage = sumUsage([...passes.map(p => p.usage), ...(!passRecorded && ans ? [ans.usage] : [])]);
   const generationIds = [...new Set([...passes.flatMap(p => p.generationIds ?? []), ...(ans?.generationIds ?? [])])];
   const savesEntries = Object.entries(state.saves ?? {});
   const savesSummary = savesEntries.length

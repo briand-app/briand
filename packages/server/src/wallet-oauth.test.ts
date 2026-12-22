@@ -1,14 +1,9 @@
 import assert from 'node:assert/strict';
 import { mkdtemp, rm } from 'node:fs/promises';
-import type { AddressInfo } from 'node:net';
 import { tmpdir } from 'node:os';
 import { join } from 'node:path';
 import test from 'node:test';
-import { DidJwk } from '@enbox/dids';
-import type { InferenceChallenge } from '@briand/shared/auth-contract';
-import { syntheticAccountGrant, syntheticAccountProof } from '@briand/shared/synthetic-account';
-import { createApp } from './app.js';
-import { InferenceAuth } from './inference-auth.js';
+import { createTestAppServer, mintBrowserToken } from './test-support/http-test-harness.js';
 import { OAuthIssuer, computeS256CodeChallenge } from './wallet-oauth/oidc-issuer.js';
 
 const TEST_MASTER_KEY = 'test-master-key-with-at-least-32-bytes-entropy!!';
@@ -53,65 +48,25 @@ function createMockOAuthIssuer(options: { dbPath?: string } = {}) {
 }
 
 async function startTestServer(options: { oauthIssuer?: OAuthIssuer } = {}) {
-  const auth = new InferenceAuth({
-    managementVerifier: async () => true,
-    audience: ['http://127.0.0.1:5173', 'http://localhost:5173'],
-    secure: false,
-  });
   const ownsIssuer = !options.oauthIssuer;
   const oauthIssuer = options.oauthIssuer ?? createMockOAuthIssuer();
-
-  const app = createApp({
-    auth,
+  const started = await createTestAppServer({
     origin: 'http://127.0.0.1:5173',
+    audience: ['http://127.0.0.1:5173', 'http://localhost:5173'],
+    secure: false,
+    managementVerifier: async () => true,
     oauthIssuer,
   });
-
-  const server = await new Promise<ReturnType<typeof app.listen>>(resolve => {
-    const s = app.listen(0, '127.0.0.1', () => resolve(s));
-  });
-  const { port } = server.address() as AddressInfo;
-  const baseUrl = `http://127.0.0.1:${port}`;
 
   return {
-    baseUrl,
+    baseUrl: started.baseUrl,
     oauthIssuer,
-    auth,
+    auth: started.auth,
     async close() {
-      app.locals.closeInference();
+      await started.close();
       if (ownsIssuer) oauthIssuer.close();
-      await new Promise<void>(resolve => server.close(() => resolve()));
     },
   };
-}
-
-async function mintBrowserToken(baseUrl: string): Promise<{ ownerDid: string; token: string }> {
-  const delegateDid = await DidJwk.create();
-  const signer = await delegateDid.getSigner();
-  const account = await syntheticAccountGrant(delegateDid.uri, { management: true });
-
-  const chalRes = await fetch(`${baseUrl}/api/auth/challenge`, {
-    method: 'POST',
-    headers: {
-      Origin: 'http://127.0.0.1:5173',
-      'Content-Type': 'application/json',
-    },
-    body: JSON.stringify({}),
-  });
-  const cookie = chalRes.headers.get('set-cookie') || '';
-  const chal = (await chalRes.json()) as InferenceChallenge;
-  const proofBody = await syntheticAccountProof(chal, delegateDid.uri, account, data => signer.sign({ data }));
-  const sessRes = await fetch(`${baseUrl}/api/auth/session`, {
-    method: 'POST',
-    headers: {
-      Origin: 'http://127.0.0.1:5173',
-      Cookie: cookie.split(';')[0],
-      'Content-Type': 'application/json',
-    },
-    body: JSON.stringify(proofBody),
-  });
-  const sess = (await sessRes.json()) as { ownerDid: string; token: string };
-  return { ownerDid: sess.ownerDid, token: sess.token };
 }
 
 test('OAuth 2.1 + S256 PKCE + authenticated Enbox enrollment PIN & immediate revocation (AE8)', async () => {

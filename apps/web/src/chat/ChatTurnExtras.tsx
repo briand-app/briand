@@ -2,22 +2,21 @@ import { Fragment, type ComponentPropsWithoutRef } from 'react';
 import ReactMarkdown from 'react-markdown';
 import remarkGfm from 'remark-gfm';
 import { ArrowRight, Flag, Inbox, LoaderCircle, Pencil, RotateCcw, Wallet } from 'lucide-react';
-import type { AttachmentRef } from '@briand/shared/attachments';
 import type { BackgroundJob } from '@briand/shared/background-jobs';
 import { jobModuleProposal } from '@briand/shared/module-proposal';
 import { isRecord } from '@briand/shared/record-schema';
-import { ApiError, type Message } from '../api';
+import { ApiError } from '../api';
 import { backgroundApi } from '../background-client';
-import { BriandMark } from '../shared/BriandMark';
-import { JobAccessPrompt, waitsForWallet } from '../inbox/JobAccessCard';
-import { turnStep } from '../job-progress';
-import { MessageSources } from './MessageActions';
 import { ModuleProposalCard } from '../data/ModuleProposalCard';
-import { ReviewRequest, type PendingReview } from '../inbox/ReviewRequest';
-import type { FeedbackModalState } from '../shell/types';
-import TurnPlanCard, { jobPlanPreview } from './TurnPlanCard';
+import { JobAccessPrompt, waitsForWallet } from '../inbox/JobAccessCard';
+import { ReviewRequest } from '../inbox/ReviewRequest';
+import { turnStep } from '../job-progress';
+import { BriandMark } from '../shared/BriandMark';
 import { errorText, isEntitlementErrorCode } from '../shared/ui';
+import type { WorkspaceAppState } from '../shell/useWorkspaceApp';
 import { ChatThinking } from './ChatThinking';
+import { MessageSources } from './MessageActions';
+import TurnPlanCard, { jobPlanPreview } from './TurnPlanCard';
 import type { FailedTurnState } from './types';
 
 const markdownPlugins = [remarkGfm];
@@ -29,31 +28,11 @@ const markdownComponents = {
   ),
 };
 
-function FailedJobNotice({
-  job,
-  shownMessages,
-  ownerDid,
-  hasConversation,
-  canManageChatTurns,
-  onOpenSettings,
-  onReloadJobs,
-  onError,
-  onOpenFeedback,
-  onStartEditMessage,
-}: {
-  job: BackgroundJob;
-  shownMessages: Message[];
-  ownerDid?: string;
-  hasConversation: boolean;
-  canManageChatTurns: boolean;
-  onOpenSettings: () => void;
-  onReloadJobs: () => void;
-  onError: (problem: unknown) => void;
-  onOpenFeedback: (modal: FeedbackModalState) => void;
-  onStartEditMessage: (messageId: string, content: string) => void;
-}) {
+function FailedJobNotice({ app, job }: { app: WorkspaceAppState; job: BackgroundJob }) {
+  const { data, nav, session, chat } = app;
+  const ownerDid = session.browser.did;
   const jobUserMsg = isRecord(job.progress?.userMessage) ? job.progress.userMessage : undefined;
-  const jobTarget = [...shownMessages]
+  const jobTarget = [...chat.shownMessages]
     .reverse()
     .find(
       message =>
@@ -69,7 +48,7 @@ function FailedJobNotice({
       <span>{failureText}</span>
       <div className="turn-feedback-actions">
         {isEntitlementErrorCode(job.error?.code) && (
-          <button type="button" className="button primary small" onClick={onOpenSettings}>
+          <button type="button" className="button primary small" onClick={() => nav.navigate('settings')}>
             Open Plan &amp; Credits
           </button>
         )}
@@ -80,18 +59,18 @@ function FailedJobNotice({
             void backgroundApi(`/jobs/${encodeURIComponent(job.id)}/retry`, {
               method: 'POST',
             })
-              .then(() => onReloadJobs())
-              .catch(err => onError(err));
+              .then(() => data.backgroundWork.reload())
+              .catch(err => session.setAppError(err));
           }}
         >
           <RotateCcw size={13} /> Retry
         </button>
-        {ownerDid && hasConversation && (
+        {ownerDid && Boolean(chat.current) && (
           <button
             type="button"
             className="button secondary small"
             onClick={() =>
-              onOpenFeedback({
+              chat.setFeedbackModal({
                 rating: 'down',
                 targetMessageId: jobTarget?.id,
                 targetTraceId: job.id,
@@ -116,11 +95,14 @@ function FailedJobNotice({
             <Flag size={13} /> Report issue
           </button>
         )}
-        {canManageChatTurns && jobTarget && (
+        {chat.canManageChatTurns && jobTarget && (
           <button
             type="button"
             className="button secondary small"
-            onClick={() => onStartEditMessage(jobTarget.id, jobTarget.content)}
+            onClick={() => {
+              chat.setEditingMessageId(jobTarget.id);
+              chat.setEditingDraft(jobTarget.content);
+            }}
           >
             <Pencil size={13} /> Edit prompt
           </button>
@@ -130,34 +112,10 @@ function FailedJobNotice({
   );
 }
 
-function FailedTurnNotice({
-  failedTurn,
-  shownMessages,
-  ownerDid,
-  hasConversation,
-  selectedConversationId,
-  onOpenSettings,
-  onResubmitEdited,
-  onRetryFailedTurn,
-  onOpenFeedback,
-  onStartEditMessage,
-  onEditFailedTurnInComposer,
-  onReloadConversation,
-}: {
-  failedTurn: FailedTurnState;
-  shownMessages: Message[];
-  ownerDid?: string;
-  hasConversation: boolean;
-  selectedConversationId: string | null;
-  onOpenSettings: () => void;
-  onResubmitEdited: (message: Message, nextText: string, fallbackAttachments?: AttachmentRef[]) => void;
-  onRetryFailedTurn: (text: string, attachments?: AttachmentRef[]) => void;
-  onOpenFeedback: (modal: FeedbackModalState) => void;
-  onStartEditMessage: (messageId: string, content: string) => void;
-  onEditFailedTurnInComposer: (text: string) => void;
-  onReloadConversation: (conversationId: string) => void;
-}) {
-  const target = [...shownMessages]
+function FailedTurnNotice({ app, failedTurn }: { app: WorkspaceAppState; failedTurn: FailedTurnState }) {
+  const { nav, session, chat } = app;
+  const ownerDid = session.browser.did;
+  const target = [...chat.shownMessages]
     .reverse()
     .find(
       message =>
@@ -172,7 +130,7 @@ function FailedTurnNotice({
       <span>{isFailed ? failureText : 'Stopped before finishing.'}</span>
       <div className="turn-feedback-actions">
         {isFailed && isEntitlementErrorCode(failedTurn.errorCode) && (
-          <button type="button" className="button primary small" onClick={onOpenSettings}>
+          <button type="button" className="button primary small" onClick={() => nav.navigate('settings')}>
             Open Plan &amp; Credits
           </button>
         )}
@@ -180,18 +138,21 @@ function FailedTurnNotice({
           type="button"
           className="button secondary small"
           onClick={() => {
-            if (target) onResubmitEdited(target, failedTurn.text, failedTurn.attachments);
-            else onRetryFailedTurn(failedTurn.text, failedTurn.attachments);
+            if (target) void chat.resubmitEdited(target, failedTurn.text, failedTurn.attachments);
+            else {
+              chat.setFailedTurn(null);
+              void chat.send(undefined, failedTurn.text, failedTurn.attachments);
+            }
           }}
         >
           <RotateCcw size={13} /> Retry
         </button>
-        {isFailed && ownerDid && hasConversation && (
+        {isFailed && ownerDid && Boolean(chat.current) && (
           <button
             type="button"
             className="button secondary small"
             onClick={() =>
-              onOpenFeedback({
+              chat.setFeedbackModal({
                 rating: 'down',
                 targetMessageId: target?.id ?? failedTurn.messageId,
                 targetTraceId: failedTurn.jobId,
@@ -213,17 +174,23 @@ function FailedTurnNotice({
           type="button"
           className="button secondary small"
           onClick={() => {
-            if (target) onStartEditMessage(target.id, target.content);
-            else onEditFailedTurnInComposer(failedTurn.text);
+            if (target) {
+              chat.setEditingMessageId(target.id);
+              chat.setEditingDraft(target.content);
+            } else {
+              chat.setDraft(failedTurn.text);
+              chat.composerRef.current?.focus();
+              chat.setFailedTurn(null);
+            }
           }}
         >
           <Pencil size={13} /> Edit prompt
         </button>
-        {isFailed && selectedConversationId && (
+        {isFailed && chat.selected && (
           <button
             type="button"
             className="button secondary small"
-            onClick={() => onReloadConversation(selectedConversationId)}
+            onClick={() => void chat.selectConversation(chat.selected!, true)}
           >
             Reload
           </button>
@@ -234,26 +201,17 @@ function FailedTurnNotice({
 }
 
 function WaitingTurnItem({
+  app,
   job,
-  shownMessages,
-  pendingReviews,
-  backgroundConnecting,
-  lastAsked,
-  onReloadJobs,
   onReviewsDecided,
-  onOpenActivity,
 }: {
+  app: WorkspaceAppState;
   job: BackgroundJob;
-  shownMessages: Message[];
-  pendingReviews: PendingReview[];
-  backgroundConnecting: boolean;
-  lastAsked?: string;
-  onReloadJobs: () => void;
   onReviewsDecided: () => void;
-  onOpenActivity: (jobId?: string) => void;
 }) {
-  const jobReviews = pendingReviews.filter(review => review.jobId === job.id);
-  const hasFinalReply = shownMessages.some(
+  const { data, nav, session, chat } = app;
+  const jobReviews = data.pendingReviews.reviews.filter(review => review.jobId === job.id);
+  const hasFinalReply = chat.shownMessages.some(
     message =>
       message.role === 'assistant' && (message.logicalId === `${job.id}-assistant` || message.runId === job.id),
   );
@@ -263,7 +221,7 @@ function WaitingTurnItem({
       : undefined;
 
   let waitCard = (
-    <button className="live-activity" onClick={() => onOpenActivity(job.id)}>
+    <button className="live-activity" onClick={() => nav.openActivity(job.id)}>
       {job.status === 'waiting_permission' ? <Wallet size={15} /> : <Inbox size={15} />}
       <span>{job.status === 'waiting_permission' ? 'Review wallet access' : 'Review this save'}</span>
       <ArrowRight size={15} />
@@ -271,15 +229,19 @@ function WaitingTurnItem({
   );
   if (waitsForWallet(job)) {
     waitCard = (
-      <JobAccessPrompt job={job} reason={lastAsked ? { said: lastAsked } : undefined} onChange={onReloadJobs} />
+      <JobAccessPrompt
+        job={job}
+        reason={chat.lastAsked ? { said: chat.lastAsked } : undefined}
+        onChange={data.backgroundWork.reload}
+      />
     );
   } else if (job.status === 'waiting_review' && jobModuleProposal(job)) {
-    waitCard = <ModuleProposalCard job={job} inChat onChange={onReloadJobs} />;
+    waitCard = <ModuleProposalCard job={job} inChat onChange={data.backgroundWork.reload} />;
   } else if (jobPlanPreview(job)) {
-    waitCard = <TurnPlanCard job={job} onChanged={onReloadJobs} />;
+    waitCard = <TurnPlanCard job={job} onChanged={data.backgroundWork.reload} />;
   } else if (jobReviews.length) {
     waitCard = <ReviewRequest inChat reviews={jobReviews} onDecided={onReviewsDecided} />;
-  } else if (job.status === 'waiting_review' && backgroundConnecting) {
+  } else if (job.status === 'waiting_review' && session.backgroundConnection.phase === 'connecting') {
     waitCard = (
       <span className="live-activity" role="status">
         <LoaderCircle size={15} className="spin" />
@@ -311,73 +273,18 @@ function WaitingTurnItem({
   );
 }
 
-export interface ChatTurnExtrasProps {
-  busy: boolean;
-  ownerDid?: string;
-  selectedConversationId: string | null;
-  hasConversation: boolean;
-  canManageChatTurns: boolean;
-  editingMessageId: string | null;
-  shownMessages: Message[];
-  conversationWork: BackgroundJob[];
-  conversationFailed?: BackgroundJob;
-  failedTurn: FailedTurnState | null;
-  conversationWaits: BackgroundJob[];
-  pendingReviews: PendingReview[];
-  passiveConversationReviews: PendingReview[][];
-  backgroundConnecting: boolean;
-  lastAsked?: string;
-  onOpenSettings: () => void;
-  onOpenActivity: (jobId?: string) => void;
-  onReloadJobs: () => void;
-  onRefreshReviews: () => void;
-  onError: (problem: unknown) => void;
-  onOpenFeedback: (modal: FeedbackModalState) => void;
-  onStartEditMessage: (messageId: string, content: string) => void;
-  onResubmitEdited: (message: Message, nextText: string, fallbackAttachments?: AttachmentRef[]) => void;
-  onRetryFailedTurn: (text: string, attachments?: AttachmentRef[]) => void;
-  onEditFailedTurnInComposer: (text: string) => void;
-  onReloadConversation: (conversationId: string) => void;
-}
-
-export function ChatTurnExtras({
-  busy,
-  ownerDid,
-  selectedConversationId,
-  hasConversation,
-  canManageChatTurns,
-  editingMessageId,
-  shownMessages,
-  conversationWork,
-  conversationFailed,
-  failedTurn,
-  conversationWaits,
-  pendingReviews,
-  passiveConversationReviews,
-  backgroundConnecting,
-  lastAsked,
-  onOpenSettings,
-  onOpenActivity,
-  onReloadJobs,
-  onRefreshReviews,
-  onError,
-  onOpenFeedback,
-  onStartEditMessage,
-  onResubmitEdited,
-  onRetryFailedTurn,
-  onEditFailedTurnInComposer,
-  onReloadConversation,
-}: ChatTurnExtrasProps) {
+export function ChatTurnExtras({ app }: { app: WorkspaceAppState }) {
+  const { data, chat } = app;
   const onReviewsDecided = () => {
-    onReloadJobs();
-    onRefreshReviews();
+    data.backgroundWork.reload();
+    void data.pendingReviews.refresh();
   };
 
   return (
     <>
       {/* A turn back at work after its approval: what it is doing, and its reply as it is written. */}
-      {!busy &&
-        conversationWork.map(job => (
+      {!chat.busy &&
+        chat.conversationWork.map(job => (
           <article key={job.id} className="message message-assistant" aria-label="Briand is working">
             <div className="message-avatar">
               <BriandMark thinking />
@@ -402,56 +309,20 @@ export function ChatTurnExtras({
           </article>
         ))}
 
-      {conversationFailed && !editingMessageId && (
-        <FailedJobNotice
-          job={conversationFailed}
-          shownMessages={shownMessages}
-          ownerDid={ownerDid}
-          hasConversation={hasConversation}
-          canManageChatTurns={canManageChatTurns}
-          onOpenSettings={onOpenSettings}
-          onReloadJobs={onReloadJobs}
-          onError={onError}
-          onOpenFeedback={onOpenFeedback}
-          onStartEditMessage={onStartEditMessage}
-        />
-      )}
+      {chat.conversationFailed && !chat.editingMessageId && <FailedJobNotice app={app} job={chat.conversationFailed} />}
 
-      {!busy && failedTurn && canManageChatTurns && !editingMessageId && (
-        <FailedTurnNotice
-          failedTurn={failedTurn}
-          shownMessages={shownMessages}
-          ownerDid={ownerDid}
-          hasConversation={hasConversation}
-          selectedConversationId={selectedConversationId}
-          onOpenSettings={onOpenSettings}
-          onResubmitEdited={onResubmitEdited}
-          onRetryFailedTurn={onRetryFailedTurn}
-          onOpenFeedback={onOpenFeedback}
-          onStartEditMessage={onStartEditMessage}
-          onEditFailedTurnInComposer={onEditFailedTurnInComposer}
-          onReloadConversation={onReloadConversation}
-        />
+      {!chat.busy && chat.failedTurn && chat.canManageChatTurns && !chat.editingMessageId && (
+        <FailedTurnNotice app={app} failedTurn={chat.failedTurn} />
       )}
 
       {/* Approvals this chat asked for appear right here, below any findings/explanation Briand produced; the Inbox shows the same requests. */}
-      {!busy &&
-        conversationWaits.map(job => (
-          <WaitingTurnItem
-            key={job.id}
-            job={job}
-            shownMessages={shownMessages}
-            pendingReviews={pendingReviews}
-            backgroundConnecting={backgroundConnecting}
-            lastAsked={lastAsked}
-            onReloadJobs={onReloadJobs}
-            onReviewsDecided={onReviewsDecided}
-            onOpenActivity={onOpenActivity}
-          />
+      {!chat.busy &&
+        chat.conversationWaits.map(job => (
+          <WaitingTurnItem key={job.id} app={app} job={job} onReviewsDecided={onReviewsDecided} />
         ))}
 
-      {!busy &&
-        passiveConversationReviews.map(reviews => (
+      {!chat.busy &&
+        chat.passiveConversationReviews.map(reviews => (
           <ReviewRequest
             key={reviews[0]?.id ?? reviews[0]?.jobId}
             inChat

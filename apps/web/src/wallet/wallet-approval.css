@@ -86,7 +86,6 @@
 }
 .wallet-approval-stage .stage-caption { margin: 0; font-size: 14.5px; font-weight: 650; color: var(--ink, #17182b); text-wrap: balance; }
 .wallet-approval-stage .stage-detail { margin: 0; font-size: 13px; line-height: 1.5; color: var(--ink-2, #474a60); text-wrap: pretty; }
-.wallet-approval-stage .stage-error { margin: 0; font-size: 13px; font-weight: 550; color: var(--danger-ink, #9c3620); }
 .wallet-approval-stage .text-button { display: inline; padding: 0; }
 .stage-choose, .stage-busy, .stage-done, .stage-verify { display: flex; flex-direction: column; align-items: center; gap: 10px; max-width: 380px; }
 .stage-busy > svg { color: var(--accent-bright, #4b66ff); }

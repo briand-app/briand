@@ -1,12 +1,10 @@
 import test from 'node:test';
 import assert from 'node:assert/strict';
-import { generateKeyPairSync, sign } from 'node:crypto';
-import { createApp } from './app.js';
-import { InferenceAuth } from './inference-auth.js';
-import { syntheticAccountGrant, syntheticAccountProof } from '@briand/shared/synthetic-account';
 import { UsageLedger } from './usage-ledger.js';
 import { UsageMeter } from './usage-meter.js';
 import type { AttachmentAnalysisInput, AttachmentAnalysisResult } from './media-analysis.js';
+import { until } from './test-support/background-workspace-harness.js';
+import { createTestAppServer } from './test-support/http-test-harness.js';
 const input = {
   filename: 'private-fixture.png',
   mimeType: 'image/png',
@@ -23,55 +21,19 @@ const result: AttachmentAnalysisResult = {
 async function harness(
   analyze?: (input: AttachmentAnalysisInput, options: { signal: AbortSignal }) => Promise<AttachmentAnalysisResult>,
 ) {
-  const auth = new InferenceAuth({ audience: 'http://localhost:5173' });
-  const app = createApp({
-    auth,
-    origin: 'http://localhost:5173',
+  const started = await createTestAppServer({
     attachmentAnalyzer: analyze ? { analyze } : undefined,
   });
-  const server = app.listen(0, '127.0.0.1');
-  await new Promise<void>(resolve => server.once('listening', resolve));
-  const origin = `http://127.0.0.1:${(server.address() as { port: number }).port}`;
-  async function browser() {
-    let cookie = '';
-    const keys = generateKeyPairSync('ed25519');
-    const delegateDid =
-      'did:jwk:' + Buffer.from(JSON.stringify(keys.publicKey.export({ format: 'jwk' }))).toString('base64url');
-    const account = await syntheticAccountGrant(delegateDid);
-    const request = async (path: string, body?: unknown) => {
-      const response = await fetch(origin + path, {
-        method: body === undefined ? 'GET' : 'POST',
-        headers: { origin: 'http://localhost:5173', 'content-type': 'application/json', ...(cookie ? { cookie } : {}) },
-        ...(body === undefined ? {} : { body: JSON.stringify(body) }),
-      });
-      const set = response.headers.getSetCookie().find(value => value.startsWith('enbox_inference_v2='));
-      if (set) cookie = set.split(';')[0];
-      return response;
-    };
-    const login = async () => {
-      const challenge = await (await request('/api/auth/challenge', {})).json();
-      const proof = await syntheticAccountProof(challenge, delegateDid, account, async data =>
-        sign(null, data, keys.privateKey),
-      );
-      assert.equal((await request('/api/auth/session', proof)).status, 200);
-    };
-    return { request, login, owner: account.ownerDid };
-  }
-  return {
-    app,
-    browser,
-    close: async () => {
-      app.locals.closeInference();
-      await new Promise<void>((resolve, reject) => server.close(error => (error ? reject(error) : resolve())));
-    },
+  const browser = async () => {
+    const client = started.browser();
+    const account = await client.getAccount();
+    return { request: client.request, login: client.login, owner: account.ownerDid };
   };
-}
-async function until(condition: () => boolean) {
-  const deadline = Date.now() + 3000;
-  while (!condition()) {
-    if (Date.now() > deadline) throw new Error('Test operation did not start.');
-    await new Promise(resolve => setTimeout(resolve, 5));
-  }
+  return {
+    app: started.app,
+    browser,
+    close: started.close,
+  };
 }
 
 test('attachment analysis requires verified account auth and exact payload fields before dispatch', async () => {
@@ -146,10 +108,10 @@ test('media concurrency is bounded per account and globally before processing bo
       c = await h.browser();
     await Promise.all([a.login(), b.login(), c.login()]);
     const first = a.request('/api/inference/attachment', input);
-    await until(() => releases.length === 1);
+    await until(() => releases.length === 1, 'first attachment operation to start', 3000, 5);
     assert.equal((await a.request('/api/inference/attachment', input)).status, 409);
     const second = b.request('/api/inference/attachment', input);
-    await until(() => releases.length === 2);
+    await until(() => releases.length === 2, 'second attachment operation to start', 3000, 5);
     assert.equal((await c.request('/api/inference/attachment', input)).status, 503);
     for (const release of releases) release();
     assert.equal((await first).status, 200);

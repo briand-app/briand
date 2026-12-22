@@ -120,48 +120,74 @@ interface SummaryItem {
   tone?: 'warn';
 }
 
+interface AccessSummaryRule {
+  title: string;
+  cases: ReadonlyArray<{ allOf: readonly string[]; detail: string }>;
+}
+
+const ACCESS_SUMMARY_EMPTY: SummaryItem = {
+  title: 'No permissions selected yet',
+  detail: 'Open Customize permissions below and pick at least one item.',
+  tone: 'warn',
+};
+
+const ACCESS_SUMMARY_BASE: SummaryItem = {
+  title: 'Profile',
+  detail: 'Read your Enbox identity profile (name, bio, links — read-only).',
+};
+
+const ACCESS_SUMMARY_RULES: readonly AccessSummaryRule[] = [
+  {
+    title: 'Memories',
+    cases: [
+      { allOf: ['memory:read', 'memory:propose'], detail: 'Read your memories and suggest new ones for review.' },
+      { allOf: ['memory:read'], detail: 'Read your saved memories only.' },
+      { allOf: ['memory:propose'], detail: 'Suggest new memories for your review (cannot read existing ones).' },
+    ],
+  },
+  {
+    title: 'Collections',
+    cases: [
+      {
+        allOf: ['module:read', 'module:prepare'],
+        detail: 'Read collections you approve and prepare saves for your approval.',
+      },
+      { allOf: ['module:read'], detail: 'Read collections you approve — nothing is changed.' },
+      { allOf: ['module:prepare'], detail: 'Prepare saves for your approval in Briand.' },
+    ],
+  },
+  {
+    title: 'Personal apps',
+    cases: [
+      { allOf: ['apps:publish'], detail: 'Build private apps and publish them to public web links.' },
+      { allOf: ['apps:manage'], detail: 'Build private previews (never published without your approval).' },
+    ],
+  },
+  {
+    title: 'Chat history',
+    cases: [
+      {
+        allOf: ['session:read', 'conversation:sync'],
+        detail: 'Search past synced chats and copy chats you choose into Briand.',
+      },
+      { allOf: ['session:read'], detail: 'Search past chats synced to Briand.' },
+      { allOf: ['conversation:sync'], detail: 'Copy chats you choose into Briand.' },
+    ],
+  },
+  {
+    title: 'Stay connected',
+    cases: [{ allOf: ['offline_access'], detail: 'Keep access refreshed until you disconnect in Briand.' }],
+  },
+];
+
 function buildAccessSummaryItems(scopes: Iterable<string>): SummaryItem[] {
   const set = new Set(scopes);
-  const items: SummaryItem[] = [];
   const dataCount = [...set].filter(s => s !== 'offline_access').length;
-  if (dataCount === 0) {
-    return [
-      {
-        title: 'No permissions selected yet',
-        detail: 'Open Customize permissions below and pick at least one item.',
-        tone: 'warn',
-      },
-    ];
-  }
-  items.push({ title: 'Profile', detail: 'Read your Enbox identity profile (name, bio, links — read-only).' });
-  if (set.has('memory:read') && set.has('memory:propose')) {
-    items.push({ title: 'Memories', detail: 'Read your memories and suggest new ones for review.' });
-  } else if (set.has('memory:read')) {
-    items.push({ title: 'Memories', detail: 'Read your saved memories only.' });
-  } else if (set.has('memory:propose')) {
-    items.push({ title: 'Memories', detail: 'Suggest new memories for your review (cannot read existing ones).' });
-  }
-  if (set.has('module:read') && set.has('module:prepare')) {
-    items.push({ title: 'Collections', detail: 'Read collections you approve and prepare saves for your approval.' });
-  } else if (set.has('module:read')) {
-    items.push({ title: 'Collections', detail: 'Read collections you approve — nothing is changed.' });
-  } else if (set.has('module:prepare')) {
-    items.push({ title: 'Collections', detail: 'Prepare saves for your approval in Briand.' });
-  }
-  if (set.has('apps:publish')) {
-    items.push({ title: 'Personal apps', detail: 'Build private apps and publish them to public web links.' });
-  } else if (set.has('apps:manage')) {
-    items.push({ title: 'Personal apps', detail: 'Build private previews (never published without your approval).' });
-  }
-  if (set.has('session:read') && set.has('conversation:sync')) {
-    items.push({ title: 'Chat history', detail: 'Search past synced chats and copy chats you choose into Briand.' });
-  } else if (set.has('session:read')) {
-    items.push({ title: 'Chat history', detail: 'Search past chats synced to Briand.' });
-  } else if (set.has('conversation:sync')) {
-    items.push({ title: 'Chat history', detail: 'Copy chats you choose into Briand.' });
-  }
-  if (set.has('offline_access')) {
-    items.push({ title: 'Stay connected', detail: 'Keep access refreshed until you disconnect in Briand.' });
+  if (dataCount === 0) return [ACCESS_SUMMARY_EMPTY];
+  const items: SummaryItem[] = [ACCESS_SUMMARY_BASE];
+  for (const rule of ACCESS_SUMMARY_RULES) {
+    const matched = rule.cases.find(c => c.allOf.every(scope => set.has(scope)));
+    if (matched) items.push({ title: rule.title, detail: matched.detail });
   }
   return items;
 }
@@ -269,8 +295,6 @@ const SHARED_STYLES = `
     margin-top: .75rem;
   }
   .status-pill::before { content: ''; width: .45rem; height: .45rem; border-radius: 50%; background: var(--amber); flex-shrink: 0; }
-  .status-pill.is-approved { background: var(--ok-bg); color: var(--ok-ink); margin-top: 0; }
-  .status-pill.is-approved::before { display: none; }
   .status-pill.is-denied { background: var(--err-bg); color: var(--err-ink); }
   .status-pill.is-denied::before { display: none; }
   .summary-card {
@@ -355,18 +379,6 @@ const SHARED_STYLES = `
     background: var(--panel); border: 1px solid var(--line-strong); border-radius: 15px;
     padding: 1.1rem 1.05rem; margin: 1rem 0 .85rem; text-align: center;
   }
-  .steps {
-    display: flex; align-items: center; justify-content: center; gap: .5rem;
-    font-size: .76rem; font-weight: 650; color: var(--ink-3); margin: 0 0 .85rem;
-  }
-  .step-chip { display: inline-flex; align-items: center; gap: .32rem; }
-  .step-chip.is-active { color: var(--ink); }
-  .step-num {
-    display: inline-grid; place-items: center; width: 1.25rem; height: 1.25rem;
-    border-radius: 50%; background: var(--panel-2); color: var(--ink-2); font-size: .72rem;
-  }
-  .step-chip.is-active .step-num { background: var(--indigo); color: #fff; }
-  .step-sep { opacity: .45; }
   .action-text { margin: 0 0 .9rem; font-size: .9rem; color: var(--ink-2); }
   .action-text-after-pill { margin-top: .7rem; }
   .action-text-last { margin-bottom: 0; }
@@ -451,9 +463,12 @@ const SHARED_STYLES = `
   }
 `;
 
-export function renderOAuthErrorHtml(params: { title: string; message: string }): string {
-  const safeTitle = escapeHtml(params.title);
-  const safeMessage = escapeHtml(params.message);
+function renderOAuthPageShell(params: {
+  title: string;
+  mainAttr?: string;
+  bodyHtml: string;
+  scriptHtml?: string;
+}): string {
   return `<!doctype html>
 <html lang="en">
 <head>
@@ -461,18 +476,87 @@ export function renderOAuthErrorHtml(params: { title: string; message: string })
   <meta name="viewport" content="width=device-width, initial-scale=1" />
   <meta name="robots" content="noindex, nofollow" />
   <link rel="icon" type="image/svg+xml" href="/favicon.svg" />
-  <title>${safeTitle} — Briand</title>
+  <title>${params.title}</title>
   <style>${SHARED_STYLES}</style>
 </head>
 <body>
-  <main role="alert">
+  <main${params.mainAttr ? ` ${params.mainAttr}` : ''}>
     <div class="brand">${BRIAND_MARK_SVG}<span class="brand-name">Briand<span>.</span></span></div>
-    <h1>${safeTitle}</h1>
-    <div class="err">${safeMessage}</div>
-    <p class="fine-print">You can close this tab and start connecting again from your AI tool.</p>
-  </main>
+    ${params.bodyHtml}
+  </main>${params.scriptHtml ? `\n  ${params.scriptHtml}` : ''}
 </body>
 </html>`;
+}
+
+function renderTrustRow(params: { safeOrigin: string; safeRedirectHost: string; walletVerified?: boolean }): string {
+  return `<div class="trust-row">
+      ${params.walletVerified ? `<span class="ok-pill">✓ Wallet verified</span>\n      ` : ''}${params.safeOrigin ? `<span class="badge verified">Verified domain: ${params.safeOrigin}</span>` : `<span class="badge unverified">Unverified app</span>`}
+      ${params.safeRedirectHost ? `<span class="redirect-info">Redirects to <strong>${params.safeRedirectHost}</strong></span>` : ''}
+    </div>`;
+}
+
+function renderLoopbackWarning(allLoopbackRedirects: boolean | undefined, safeRedirectHost: string): string {
+  return allLoopbackRedirects
+    ? `<div class="warn" role="note">Local app warning: this app only redirects to a local loopback address (${safeRedirectHost || 'localhost'}). Only continue if you launched it yourself.</div>`
+    : '';
+}
+
+function renderAdvancedPermissionsDetails(params: {
+  summaryLabel: string;
+  open: boolean;
+  checkedScopeSet: ReadonlySet<string>;
+  requestedScopeSet: ReadonlySet<string>;
+  existingScopeSet: ReadonlySet<string>;
+  isUpgrade: boolean;
+  memoryScopes: readonly ConnectorMemoryScope[] | undefined;
+}): { html: string; initialMemoryScopes: string[] } {
+  const coreScopesHtml = renderScopeCheckboxes({
+    scopes: CORE_CONSENT_SCOPES,
+    checkedSet: params.checkedScopeSet,
+    requestedSet: params.requestedScopeSet,
+    existingSet: params.existingScopeSet,
+    isUpgrade: params.isUpgrade,
+  });
+  const optionalScopesHtml = renderScopeCheckboxes({
+    scopes: OPTIONAL_CONSENT_SCOPES,
+    checkedSet: params.checkedScopeSet,
+    requestedSet: params.requestedScopeSet,
+    existingSet: params.existingScopeSet,
+    isUpgrade: params.isUpgrade,
+  });
+  const memSet = params.memoryScopes !== undefined ? new Set<string>(params.memoryScopes) : undefined;
+  const initialMemoryScopes: string[] = [];
+  const memoryKindOptionsHtml = OAUTH_MEMORY_KIND_LABELS.map(item => {
+    const checked = memSet !== undefined ? memSet.has('*') || memSet.has(item.kind) : item.defaultChecked;
+    if (checked) initialMemoryScopes.push(item.kind);
+    return `<label class="consent-row"><input type="checkbox" name="allowed_memory_scopes" value="${escapeHtml(item.kind)}" ${checked ? 'checked' : ''} /><span class="consent-copy"><span class="consent-label">${escapeHtml(item.label)}</span></span></label>`;
+  }).join('');
+  return {
+    initialMemoryScopes,
+    html: `<details class="advanced-box" id="advanced-permissions"${params.open ? ' open' : ''}>
+        <summary>${params.summaryLabel}</summary>
+        <div class="advanced-body">
+          <div class="consent-heading">Core permissions</div>
+          <div class="consent-group">${coreScopesHtml}</div>
+          <div class="consent-heading">Optional permissions</div>
+          <div class="consent-group">${optionalScopesHtml}</div>
+          <div class="consent-heading">Memory categories</div>
+          <div class="consent-group">${memoryKindOptionsHtml}</div>
+        </div>
+      </details>`,
+  };
+}
+
+export function renderOAuthErrorHtml(params: { title: string; message: string }): string {
+  const safeTitle = escapeHtml(params.title);
+  const safeMessage = escapeHtml(params.message);
+  return renderOAuthPageShell({
+    title: `${safeTitle} — Briand`,
+    mainAttr: 'role="alert"',
+    bodyHtml: `<h1>${safeTitle}</h1>
+    <div class="err">${safeMessage}</div>
+    <p class="fine-print">You can close this tab and start connecting again from your AI tool.</p>`,
+  });
 }
 
 export function renderOAuthUpgradeConfirmHtml(params: {
@@ -502,48 +586,22 @@ export function renderOAuthUpgradeConfirmHtml(params: {
     params.selectedScopes ?? buildUpgradePrefillScopes(params.existingScopes, params.requestedScopes),
   );
   const addedScopes = [...checkedScopeSet].filter(scope => !existingScopeSet.has(scope));
-  const coreScopesHtml = renderScopeCheckboxes({
-    scopes: CORE_CONSENT_SCOPES,
-    checkedSet: checkedScopeSet,
-    requestedSet: requestedScopeSet,
-    existingSet: existingScopeSet,
+  const { html: advancedHtml } = renderAdvancedPermissionsDetails({
+    summaryLabel: 'Review &amp; customize permissions (Advanced)',
+    open: Boolean(safeErr),
+    checkedScopeSet,
+    requestedScopeSet,
+    existingScopeSet,
     isUpgrade: true,
+    memoryScopes: params.selectedMemoryScopes ?? params.existingMemoryScopes,
   });
-  const optionalScopesHtml = renderScopeCheckboxes({
-    scopes: OPTIONAL_CONSENT_SCOPES,
-    checkedSet: checkedScopeSet,
-    requestedSet: requestedScopeSet,
-    existingSet: existingScopeSet,
-    isUpgrade: true,
-  });
-  const memSource = params.selectedMemoryScopes ?? params.existingMemoryScopes;
-  const memSet = new Set<string>(memSource);
-  const memoryKindOptionsHtml = OAUTH_MEMORY_KIND_LABELS.map(item => {
-    const checked = memSet.has('*') || memSet.has(item.kind);
-    return `<label class="consent-row"><input type="checkbox" name="allowed_memory_scopes" value="${escapeHtml(item.kind)}" ${checked ? 'checked' : ''} /><span class="consent-copy"><span class="consent-label">${escapeHtml(item.label)}</span></span></label>`;
-  }).join('');
 
-  return `<!doctype html>
-<html lang="en">
-<head>
-  <meta charset="utf-8" />
-  <meta name="viewport" content="width=device-width, initial-scale=1" />
-  <meta name="robots" content="noindex, nofollow" />
-  <link rel="icon" type="image/svg+xml" href="/favicon.svg" />
-  <title>Confirm updated access for ${safeName}</title>
-  <style>${SHARED_STYLES}</style>
-</head>
-<body>
-  <main>
-    <div class="brand">${BRIAND_MARK_SVG}<span class="brand-name">Briand<span>.</span></span></div>
-    <h1>Update ${safeName} access</h1>
-    <div class="trust-row">
-      <span class="ok-pill">✓ Wallet verified</span>
-      ${safeOrigin ? `<span class="badge verified">Verified domain: ${safeOrigin}</span>` : `<span class="badge unverified">Unverified app</span>`}
-      ${safeRedirectHost ? `<span class="redirect-info">Redirects to <strong>${safeRedirectHost}</strong></span>` : ''}
-    </div>
+  return renderOAuthPageShell({
+    title: `Confirm updated access for ${safeName}`,
+    bodyHtml: `<h1>Update ${safeName} access</h1>
+    ${renderTrustRow({ safeOrigin, safeRedirectHost, walletVerified: true })}
     <p class="subtitle">Your existing ${safeName} connection has saved permissions. Nothing changes unless you click Continue.</p>
-    ${params.allLoopbackRedirects ? `<div class="warn" role="note">Local app warning: this app only redirects to a local loopback address (${safeRedirectHost || 'localhost'}). Only continue if you launched it yourself.</div>` : ''}
+    ${renderLoopbackWarning(params.allLoopbackRedirects, safeRedirectHost)}
     ${safeErr ? `<div class="err" role="alert">${safeErr}</div>` : ''}
     <section class="summary-card" aria-label="What is changing">
       <div class="summary-head"><span class="summary-title">What’s changing</span></div>
@@ -571,26 +629,14 @@ export function renderOAuthUpgradeConfirmHtml(params: {
     <form id="confirm-upgrade-form" method="POST" action="/oauth/authorize/${safeTx}/confirm">
       <input type="hidden" name="consent_submitted" value="1" />
       <input type="hidden" name="confirm_token" value="${safeToken}" />
-      <details class="advanced-box" id="advanced-permissions"${safeErr ? ' open' : ''}>
-        <summary>Review &amp; customize permissions (Advanced)</summary>
-        <div class="advanced-body">
-          <div class="consent-heading">Core permissions</div>
-          <div class="consent-group">${coreScopesHtml}</div>
-          <div class="consent-heading">Optional permissions</div>
-          <div class="consent-group">${optionalScopesHtml}</div>
-          <div class="consent-heading">Memory categories</div>
-          <div class="consent-group">${memoryKindOptionsHtml}</div>
-        </div>
-      </details>
+      ${advancedHtml}
       <div class="btn-row">
         <button class="btn" type="submit" name="decision" value="continue">Continue to ${safeName}</button>
         <button class="btn-secondary" type="submit" name="decision" value="decline">Keep current access</button>
       </div>
     </form>
-    <p class="fine-print">You can revoke or change access anytime in Briand.</p>
-  </main>
-</body>
-</html>`;
+    <p class="fine-print">You can revoke or change access anytime in Briand.</p>`,
+  });
 }
 
 export function renderOAuthAuthorizeHtml(params: {
@@ -654,30 +700,15 @@ export function renderOAuthAuthorizeHtml(params: {
         : defaultConsentScopeSet.has(scope),
   );
   const checkedScopeSet = new Set<string>(initialApprovedScopes);
-  const coreScopesHtml = renderScopeCheckboxes({
-    scopes: CORE_CONSENT_SCOPES,
-    checkedSet: checkedScopeSet,
-    requestedSet: requestedScopeSet,
-    existingSet: existingScopeSet,
+  const { html: advancedHtml, initialMemoryScopes } = renderAdvancedPermissionsDetails({
+    summaryLabel: 'Customize permissions (Advanced)',
+    open: Boolean(safeErr),
+    checkedScopeSet,
+    requestedScopeSet,
+    existingScopeSet,
     isUpgrade,
+    memoryScopes: params.selectedMemoryScopes ?? params.existingMemoryScopes,
   });
-  const optionalScopesHtml = renderScopeCheckboxes({
-    scopes: OPTIONAL_CONSENT_SCOPES,
-    checkedSet: checkedScopeSet,
-    requestedSet: requestedScopeSet,
-    existingSet: existingScopeSet,
-    isUpgrade,
-  });
-
-  const memSource = params.selectedMemoryScopes ?? params.existingMemoryScopes;
-  const existingMemSet = memSource !== undefined ? new Set<string>(memSource) : undefined;
-  const initialMemoryScopes: string[] = [];
-  const memoryKindOptionsHtml = OAUTH_MEMORY_KIND_LABELS.map(item => {
-    const checked =
-      existingMemSet !== undefined ? existingMemSet.has('*') || existingMemSet.has(item.kind) : item.defaultChecked;
-    if (checked) initialMemoryScopes.push(item.kind);
-    return `<label class="consent-row"><input type="checkbox" name="allowed_memory_scopes" value="${escapeHtml(item.kind)}" ${checked ? 'checked' : ''} /><span class="consent-copy"><span class="consent-label">${escapeHtml(item.label)}</span></span></label>`;
-  }).join('');
 
   const initialMode = detectAccessMode(checkedScopeSet);
   const summaryHtml = renderSummaryListItems(buildAccessSummaryItems(checkedScopeSet));
@@ -692,34 +723,14 @@ export function renderOAuthAuthorizeHtml(params: {
       ? 'symbols'
       : 'open';
 
-  return `<!doctype html>
-<html lang="en">
-<head>
-  <meta charset="utf-8" />
-  <meta name="viewport" content="width=device-width, initial-scale=1" />
-  <meta name="robots" content="noindex, nofollow" />
-  <link rel="icon" type="image/svg+xml" href="/favicon.svg" />
-  <title>${isUpgrade ? `Update ${safeName} access` : `Connect ${safeName} to Briand`}</title>
-  <style>${SHARED_STYLES}</style>
-</head>
-<body>
-  <main>
-    <div class="brand">${BRIAND_MARK_SVG}<span class="brand-name">Briand<span>.</span></span></div>
-    <h1>${isUpgrade ? `Update ${safeName} access` : `Connect ${safeName} to Briand`}</h1>
-    <div class="trust-row">
-      ${safeOrigin ? `<span class="badge verified">Verified domain: ${safeOrigin}</span>` : `<span class="badge unverified">Unverified app</span>`}
-      ${safeRedirectHost ? `<span class="redirect-info">Redirects to <strong>${safeRedirectHost}</strong></span>` : ''}
-    </div>
+  const bodyHtml = `<h1>${isUpgrade ? `Update ${safeName} access` : `Connect ${safeName} to Briand`}</h1>
+    ${renderTrustRow({ safeOrigin, safeRedirectHost })}
     <p class="subtitle">${
       isUpgrade
         ? `Updating permissions for your existing ${safeName} connection. Saved permissions and requested additions are pre-selected.`
         : `Everything stays in your Enbox wallet. ${safeName} only sees what you approve, and you can disconnect anytime.`
     }</p>
-    ${
-      params.allLoopbackRedirects
-        ? `<div class="warn" role="note">Local app warning: this app only redirects to a local loopback address (${safeRedirectHost || 'localhost'}). Only continue if you launched it yourself.</div>`
-        : ''
-    }
+    ${renderLoopbackWarning(params.allLoopbackRedirects, safeRedirectHost)}
     ${safeErr ? `<div class="err" role="alert">${safeErr}</div>` : ''}
 
     <form id="verify-form" method="POST" action="/oauth/authorize/${safeTx}/verify">
@@ -746,17 +757,7 @@ export function renderOAuthAuthorizeHtml(params: {
         }
         <ul id="access-summary-list" class="summary-list" aria-live="polite">${summaryHtml}</ul>
         ${isUpgrade ? '' : `<p id="requested-optin-hint" class="summary-note"${uncheckedRequestedHint ? '' : ' hidden'}>${uncheckedRequestedHint}</p>`}
-        <details class="advanced-box" id="advanced-permissions"${safeErr ? ' open' : ''}>
-          <summary>Customize permissions (Advanced)</summary>
-          <div class="advanced-body">
-            <div class="consent-heading">Core permissions</div>
-            <div class="consent-group">${coreScopesHtml}</div>
-            <div class="consent-heading">Optional permissions</div>
-            <div class="consent-group">${optionalScopesHtml}</div>
-            <div class="consent-heading">Memory categories</div>
-            <div class="consent-group">${memoryKindOptionsHtml}</div>
-          </div>
-        </details>
+        ${advancedHtml}
       </section>
 
       <section id="action-card" class="action-card" data-stage="${initialStage}" aria-live="polite">
@@ -808,9 +809,9 @@ export function renderOAuthAuthorizeHtml(params: {
       </section>
     </form>
 
-    <p class="fine-print">Saves and new collections always ask for your approval in Briand first.</p>
-  </main>
-  <script nonce="${safeNonce}">
+    <p class="fine-print">Saves and new collections always ask for your approval in Briand first.</p>`;
+
+  const scriptHtml = `<script nonce="${safeNonce}">
     (function() {
       var txId = ${safeInlineJson(params.transactionId)};
       var appName = ${safeInlineJson(params.displayName)};
@@ -821,6 +822,7 @@ export function renderOAuthAuthorizeHtml(params: {
       var scopeLabels = ${safeInlineJson(OAUTH_SCOPE_LABELS)};
       var recommendedScopes = ${safeInlineJson([...DEFAULT_CONSENT_OAUTH_SCOPES])};
       var readOnlyScopes = ${safeInlineJson([...READ_ONLY_CONSENT_OAUTH_SCOPES])};
+      var summaryConfig = ${safeInlineJson({ empty: ACCESS_SUMMARY_EMPTY, base: ACCESS_SUMMARY_BASE, rules: ACCESS_SUMMARY_RULES })};
       var isUpgradePage = ${isUpgrade ? 'true' : 'false'};
       var actionCard = document.getElementById('action-card');
       var openBtn = document.getElementById('open-wallet-btn');
@@ -898,40 +900,21 @@ export function renderOAuthAuthorizeHtml(params: {
           set[scopes[i]] = true;
           if (scopes[i] !== 'offline_access') dataCount++;
         }
-        if (dataCount === 0) {
-          return [{ title: 'No permissions selected yet', detail: 'Open Customize permissions below and pick at least one item.', warn: true }];
-        }
-        var items = [
-          { title: 'Profile', detail: 'Read your Enbox identity profile (name, bio, links — read-only).' }
-        ];
-        if (set['memory:read'] && set['memory:propose']) {
-          items.push({ title: 'Memories', detail: 'Read your memories and suggest new ones for review.' });
-        } else if (set['memory:read']) {
-          items.push({ title: 'Memories', detail: 'Read your saved memories only.' });
-        } else if (set['memory:propose']) {
-          items.push({ title: 'Memories', detail: 'Suggest new memories for your review (cannot read existing ones).' });
-        }
-        if (set['module:read'] && set['module:prepare']) {
-          items.push({ title: 'Collections', detail: 'Read collections you approve and prepare saves for your approval.' });
-        } else if (set['module:read']) {
-          items.push({ title: 'Collections', detail: 'Read collections you approve — nothing is changed.' });
-        } else if (set['module:prepare']) {
-          items.push({ title: 'Collections', detail: 'Prepare saves for your approval in Briand.' });
-        }
-        if (set['apps:publish']) {
-          items.push({ title: 'Personal apps', detail: 'Build private apps and publish them to public web links.' });
-        } else if (set['apps:manage']) {
-          items.push({ title: 'Personal apps', detail: 'Build private previews (never published without your approval).' });
-        }
-        if (set['session:read'] && set['conversation:sync']) {
-          items.push({ title: 'Chat history', detail: 'Search past synced chats and copy chats you choose into Briand.' });
-        } else if (set['session:read']) {
-          items.push({ title: 'Chat history', detail: 'Search past chats synced to Briand.' });
-        } else if (set['conversation:sync']) {
-          items.push({ title: 'Chat history', detail: 'Copy chats you choose into Briand.' });
-        }
-        if (set['offline_access']) {
-          items.push({ title: 'Stay connected', detail: 'Keep access refreshed until you disconnect in Briand.' });
+        if (dataCount === 0) return [summaryConfig.empty];
+        var items = [summaryConfig.base];
+        for (var r = 0; r < summaryConfig.rules.length; r++) {
+          var rule = summaryConfig.rules[r];
+          for (var c = 0; c < rule.cases.length; c++) {
+            var reqs = rule.cases[c].allOf;
+            var ok = true;
+            for (var k = 0; k < reqs.length; k++) {
+              if (!set[reqs[k]]) { ok = false; break; }
+            }
+            if (ok) {
+              items.push({ title: rule.title, detail: rule.cases[c].detail });
+              break;
+            }
+          }
         }
         return items;
       }
@@ -955,7 +938,7 @@ export function renderOAuthAuthorizeHtml(params: {
         var items = buildSummary(scopes);
         for (var i = 0; i < items.length; i++) {
           var li = document.createElement('li');
-          li.className = 'summary-item' + (items[i].warn ? ' is-warn' : '');
+          li.className = 'summary-item' + (items[i].tone === 'warn' ? ' is-warn' : '');
           var dot = document.createElement('span');
           dot.className = 'summary-dot';
           dot.setAttribute('aria-hidden', 'true');
@@ -1436,7 +1419,11 @@ export function renderOAuthAuthorizeHtml(params: {
         pollTimer = setInterval(pollStatusOnce, 1200);
       }
     })();
-  </script>
-</body>
-</html>`;
+  </script>`;
+
+  return renderOAuthPageShell({
+    title: isUpgrade ? `Update ${safeName} access` : `Connect ${safeName} to Briand`,
+    bodyHtml,
+    scriptHtml,
+  });
 }

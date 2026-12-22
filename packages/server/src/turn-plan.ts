@@ -1,7 +1,7 @@
 import type { TurnPlanPreview, TurnPlanStep } from '@briand/shared/background-jobs';
 import { isRecord } from '@briand/shared/record-schema';
 import type { InferenceProvider } from './inference.js';
-import { parseGeneratedJson } from './capture-service.js';
+import { parseGeneratedJson } from './capture/index.js';
 
 export const TURN_PLAN_WAIT_CODE = 'TURN_PLAN_PREVIEW';
 

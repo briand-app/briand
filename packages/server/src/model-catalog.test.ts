@@ -11,7 +11,7 @@ import { BACKGROUND_CONTEXT_ID } from '@briand/shared/workspace-protocol';
 import { protocolPaths, type ProtocolBundle } from '@briand/shared/record-schema';
 import { BrowserProtocolService } from '@briand/web/browser-protocols';
 import { BackgroundJobLedger } from './background-jobs.js';
-import { CaptureService } from './capture-service.js';
+import { CaptureService } from './capture/index.js';
 import { validateImportedSchema } from './schema-validation.js';
 import { createBackgroundDwnHarness } from './test-support/background-dwn-harness.js';
 import { MicroAppArtifactStore } from './microapp-artifacts.js';

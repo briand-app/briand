@@ -1,11 +1,4 @@
-import {
-  detectCredentialLeak,
-  resolveMemorySet,
-  type MemoryCategory,
-  type MemoryKind,
-  type MemoryRecord,
-  type NormalizedMemoryRecord,
-} from './memory';
+import { detectCredentialLeak, type MemoryCategory, type MemoryKind } from './memory';
 import { sha256Hex } from './capability-contract';
 import { EXPLICIT_MARKER_LINE_RE, markerMapping, normalizeSlotKey } from './memory-extraction-rules.mjs';
 
@@ -77,34 +70,4 @@ export async function extractSessionMarkers(
   );
 
   return { markers, droppedCredentials };
-}
-
-function isWorkerEligibleMemory(item: NormalizedMemoryRecord): boolean {
-  if (item.status !== 'confirmed' && !(item.status === 'unreviewed' && item.originClass === 'user')) {
-    return false;
-  }
-  return !detectCredentialLeak(item.content).leaked;
-}
-
-/** Selects active `decision` and `constraint` memories eligible for private-context worker runs:
- * - `status === 'confirmed'` (including owner-confirmed connector/agent items), OR
- * - `status === 'unreviewed'` AND `originClass === 'user'`
- * Excludes `superseded`, `hidden`, unreviewed external/agent items, and raw credentials. */
-export function selectWorkerConstraintMemories<T extends MemoryRecord>(
-  memories: readonly T[],
-  options?: { alreadyResolved?: boolean },
-): NormalizedMemoryRecord<T>[] {
-  const resolved = options?.alreadyResolved
-    ? (memories as readonly NormalizedMemoryRecord<T>[])
-    : resolveMemorySet(memories);
-  const eligible = resolved.filter(
-    item => (item.kind === 'decision' || item.kind === 'constraint') && isWorkerEligibleMemory(item),
-  );
-  const supersededByEligible = new Set<string>();
-  for (const item of eligible) {
-    if (typeof item.supersedesId === 'string' && item.supersedesId && item.supersedesId !== item.id) {
-      supersededByEligible.add(item.supersedesId);
-    }
-  }
-  return eligible.filter(item => !supersededByEligible.has(item.id));
 }

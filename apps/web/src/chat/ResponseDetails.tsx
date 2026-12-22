@@ -26,18 +26,10 @@ import type {
 import type { PersonalApp } from '@briand/shared/personal-apps';
 import type { Activity, Memory, Run } from '../api';
 import AppLiveFrame from '../apps/AppLiveFrame';
+import type { ActiveAppPane } from '../shell/types';
 import './chat-workspace.css';
 
-export interface ActiveAppPane {
-  appId: string;
-  versionId: string;
-  name: string;
-  publishedUrl?: string;
-  publishedVersion?: string;
-  buildJobId?: string;
-  editableApp?: PersonalApp;
-  openedAt?: string;
-}
+export type { ActiveAppPane };
 
 const SPLIT_PANE_WIDTH_KEY = 'briand:split-pane-width';
 const MIN_SPLIT_WIDTH = 360;

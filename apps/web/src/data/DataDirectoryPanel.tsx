@@ -26,7 +26,6 @@ export default function DataDirectoryPanel({
   ownerDid,
   onConnect,
   renderApp,
-  legacy,
   revision = 0,
   focusedModuleUri,
   focusedRecordId,
@@ -41,7 +40,6 @@ export default function DataDirectoryPanel({
   ownerDid?: string;
   onConnect(): void;
   renderApp(module: string): ReactNode;
-  legacy?: ReactNode;
   revision?: number;
   focusedModuleUri?: string;
   focusedRecordId?: string;
@@ -555,12 +553,6 @@ export default function DataDirectoryPanel({
           )}
         </div>
       </div>
-      {legacy && (
-        <details className="legacy-review" open>
-          <summary>Review an earlier prepared record</summary>
-          {legacy}
-        </details>
-      )}
     </section>
   );
 }

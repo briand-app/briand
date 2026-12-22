@@ -1,9 +1,9 @@
 import { useSyncExternalStore } from 'react';
 import { browserData, browserProtocols } from './enbox-client';
-import { api, ApiError, apiCredentials, apiUrl, authHeaders, clearInferenceSessionToken } from './api';
+import { apiCredentials, apiUrl, authHeaders, clearInferenceSessionToken } from './api';
+import { gatewayApi } from './approval-service';
 import { errorCodeOf, isTransientWorkspaceConnectError } from './error-text';
 import { ensureGatewaySession, retrySignInNow } from './inference-auth';
-export { isTransientWorkspaceConnectError } from './error-text';
 import { browserWorkers } from './workers-client';
 import { requestedAccess, type ModuleAccessRequest } from '@briand/shared/record-schema';
 import { internalWorkspaceBundle } from '@briand/shared/workspace-protocol';
@@ -11,41 +11,16 @@ import type { BackgroundJob, BackgroundJobKind, JobSteeringNote, TurnPlanStep } 
 import { setServerModuleAuthoringMode, type ModuleAuthoringMode } from './module-authoring';
 
 export async function backgroundApi<T>(path: string, options?: RequestInit): Promise<T> {
-  const owner = browserData.getSnapshot().did;
-  if (!owner) throw new Error('Connect your wallet first.');
-  const enbox = await browserData.localAccess(owner);
-  await ensureGatewaySession(enbox, { requireManagement: true });
-  if (browserData.getSnapshot().did !== owner) throw new Error('The connected wallet changed.');
   // Every one of these answers or fails on the gateway inside these limits (a check gives up on a silent worker
   // after 45 seconds and asks once more). The limit is for a connection that has silently gone: whatever is
   // waiting on the answer, a locked form included, is always released.
   const reading = !options?.method || options.method === 'GET';
-  const request = {
-    ...options,
-    timeoutMs: reading ? 150_000 : 240_000,
-    headers: { ...Object.fromEntries(new Headers(options?.headers).entries()), 'X-Enbox-Owner': owner },
-  };
   const route = path === '/session' && reading ? '/session?state=1' : path;
-  const send = async () => {
-    try {
-      return await api<T>(`/background${route}`, request);
-    } catch (error) {
-      // The browser's own words for a dropped connection ("Failed to fetch") say nothing to the person waiting.
-      if (error instanceof TypeError)
-        throw new Error('Briand could not be reached. Check your connection and try again.', { cause: error });
-      throw error;
-    }
-  };
-  try {
-    return await send();
-  } catch (error) {
-    if (error instanceof ApiError && error.status === 401) {
-      await ensureGatewaySession(enbox, { requireManagement: true });
-      if (browserData.getSnapshot().did !== owner) throw new Error('The connected wallet changed.');
-      return send();
-    }
-    throw error;
-  }
+  return gatewayApi<T>(`/background${route}`, options, {
+    timeoutMs: reading ? 150_000 : 240_000,
+    friendlyNetworkError: true,
+    requireConnectedPhase: false,
+  });
 }
 
 /** Opens the Gateway change stream (see `change-stream.ts`) with the same session checks as `backgroundApi`. */
@@ -145,30 +120,6 @@ class BrowserBackgroundClient {
         this.publish({ owner, phase: 'idle', modules: [] });
       }
     });
-  }
-  async refreshStatus(): Promise<BackgroundConnection> {
-    const owner = browserData.getSnapshot().did;
-    if (!owner) return this.snapshot;
-    try {
-      const status = await backgroundApi<SessionStatus>('/session');
-      if (status.moduleAuthoring) setServerModuleAuthoringMode(status.moduleAuthoring);
-      if (browserData.getSnapshot().did === owner) {
-        this.checkedAt = Date.now();
-        this.publish({ owner, phase: status.ready ? 'ready' : 'idle', modules: status.modules ?? [] });
-      }
-    } catch (error) {
-      if (browserData.getSnapshot().did === owner) {
-        this.publish({
-          owner,
-          phase: error instanceof ApiError && [401, 403].includes(error.status) ? 'idle' : 'error',
-          modules: [],
-          error: error instanceof Error ? error.message : 'Connection could not be checked.',
-          errorCode: errorCodeOf(error),
-        });
-      }
-      throw error;
-    }
-    return this.snapshot;
   }
   async ensureReady(modules: string[] = [], access: ModuleAccessRequest = 'write'): Promise<void> {
     const owner = browserData.getSnapshot().did;

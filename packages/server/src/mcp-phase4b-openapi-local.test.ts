@@ -1,61 +1,28 @@
 import assert from 'node:assert/strict';
-import { createHash } from 'node:crypto';
 import { mkdtemp, rm } from 'node:fs/promises';
 import { tmpdir } from 'node:os';
 import { join } from 'node:path';
-import type { AddressInfo } from 'node:net';
 import test from 'node:test';
-import { DidJwk } from '@enbox/dids';
-import type { InferenceChallenge } from '@briand/shared/auth-contract';
-import { syntheticAccountGrant, syntheticAccountProof } from '@briand/shared/synthetic-account';
-import { createApp } from './app.js';
 import { MemoryMcpServer, SAVE_CARD_URI, createDefaultLocalConnectorEntry } from './mcp/mcp-server.js';
 import { InMemoryMcpStore } from './test-support/in-memory-mcp-store.js';
+import { createTestAppServer, mintBrowserToken, pkceChallenge } from './test-support/http-test-harness.js';
 import { BRIAND_APPS_URI, BRIAND_COLLECTIONS_URI, BRIAND_MEMORY_PROFILE_URI } from './mcp/mcp-prompts.js';
 import { CANONICAL_MCP_TOOL_NAMES } from './mcp/tool-contracts.js';
 import type { buildPublicOpenApiSpec } from './mcp/remote-mcp-routes.js';
 import { formatInjectedMemoryContext, parseBoundedHookStdin, runLifecycleHook } from './mcp/hook-adapter.js';
 import { OAuthIssuer } from './wallet-oauth/oidc-issuer.js';
-import { InferenceAuth } from './inference-auth.js';
 import { openLocalSqliteMcpStore, pairLocalMcpClient, verifyLocalMcpPairing } from '../bin/enbox-mcp.js';
-
-const s256 = (verifier: string) => createHash('sha256').update(verifier).digest('base64url');
-
-async function mintBrowserToken(baseUrl: string, origin: string): Promise<{ ownerDid: string; token: string }> {
-  const delegateDid = await DidJwk.create();
-  const signer = await delegateDid.getSigner();
-  const account = await syntheticAccountGrant(delegateDid.uri, { management: true });
-  const chalRes = await fetch(`${baseUrl}/api/auth/challenge`, {
-    method: 'POST',
-    headers: { Origin: origin, 'Content-Type': 'application/json' },
-    body: JSON.stringify({}),
-  });
-  const cookie = chalRes.headers.get('set-cookie') || '';
-  const chal = (await chalRes.json()) as InferenceChallenge;
-  const proofBody = await syntheticAccountProof(chal, delegateDid.uri, account, data => signer.sign({ data }));
-  const sessRes = await fetch(`${baseUrl}/api/auth/session`, {
-    method: 'POST',
-    headers: { Origin: origin, Cookie: cookie.split(';')[0], 'Content-Type': 'application/json' },
-    body: JSON.stringify(proofBody),
-  });
-  const sess = (await sessRes.json()) as { ownerDid: string; token: string };
-  return { ownerDid: sess.ownerDid, token: sess.token };
-}
 
 test('Plan 22: credential-free public OpenAPI 3.1.0 spec, OAuth PKCE callback/refresh/revoke, and cross-transport MCP/REST parity', async () => {
   const oauthIssuer = new OAuthIssuer({ masterKey: 'p22-test-oauth-master-key-32-bytes-min' });
   const origin = 'http://127.0.0.1:5173';
-  const auth = new InferenceAuth({
+  const { baseUrl, close: closeServer } = await createTestAppServer({
+    origin,
     audience: [origin, 'http://localhost:5173'],
     secure: false,
     managementVerifier: async () => true,
+    oauthIssuer,
   });
-  const app = createApp({ auth, origin, oauthIssuer });
-  const server = await new Promise<ReturnType<typeof app.listen>>(resolve => {
-    const s = app.listen(0, '127.0.0.1', () => resolve(s));
-  });
-  const { port } = server.address() as AddressInfo;
-  const baseUrl = `http://127.0.0.1:${port}`;
 
   try {
     // 1. Two unauthenticated/different callers receive the exact same credential-free OpenAPI 3.1.0 spec
@@ -118,7 +85,7 @@ test('Plan 22: credential-free public OpenAPI 3.1.0 spec, OAuth PKCE callback/re
     assert.match(unauth.headers.get('www-authenticate') ?? '', /resource_metadata=/);
 
     // 3. Issue a real OAuth 2.1 access + refresh token via DCR + PKCE authorization_code flow
-    const { ownerDid: aliceDid, token: mgmtToken } = await mintBrowserToken(baseUrl, origin);
+    const { ownerDid: aliceDid, token: mgmtToken } = await mintBrowserToken(baseUrl, { origin });
 
     const dcr = (await (
       await fetch(`${baseUrl}/oauth/register`, {
@@ -135,7 +102,7 @@ test('Plan 22: credential-free public OpenAPI 3.1.0 spec, OAuth PKCE callback/re
         body: JSON.stringify({
           client_id: dcr.client_id,
           redirect_uri: 'http://127.0.0.1:9933/cb',
-          code_challenge: s256(verifier),
+          code_challenge: pkceChallenge(verifier),
           code_challenge_method: 'S256',
           resource: `${baseUrl}/mcp`,
           scope: 'memory:read memory:propose module:read offline_access',
@@ -295,9 +262,8 @@ test('Plan 22: credential-free public OpenAPI 3.1.0 spec, OAuth PKCE callback/re
     });
     assert.equal(afterRevoke.status, 401, 'revoked token is cut off on REST endpoint');
   } finally {
-    app.locals.closeInference();
+    await closeServer();
     oauthIssuer.close();
-    await new Promise<void>(resolve => server.close(() => resolve()));
   }
 });
 
@@ -361,14 +327,19 @@ test('Plan 23: local SQLite MCP surface aligns strictly with actual capabilities
       assert.equal(
         prompts.some(
           p =>
-            p.name === 'briand_build_app' || p.name === 'briand_recall_context' || p.name === 'briand_save_structured',
+            p.name === 'build-app' ||
+            p.name === 'recall-context' ||
+            p.name === 'save-to-briand' ||
+            p.name === 'search-history',
         ),
         false,
       );
-      assert.throws(
-        () => localMcp.getPrompt('briand_recall_context'),
-        (e: any) => e.code === 'UNKNOWN_PROMPT',
-      );
+      for (const hiddenPrompt of ['recall-context', 'save-to-briand', 'search-history', 'build-app']) {
+        assert.throws(
+          () => localMcp.getPrompt(hiddenPrompt),
+          (e: any) => e.code === 'UNKNOWN_PROMPT',
+        );
+      }
 
       // Direct invocation of unsupported tools produces NO wallet claim
       for (const unsupported of [

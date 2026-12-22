@@ -9,76 +9,25 @@ import type {
   WorkerThinkingRecord,
   WorkerTraceRecord,
 } from '@briand/shared/worker-node-protocol';
-import {
-  WorkerFleetProtocol,
-  WORKER_FLEET_PROTOCOL_URI,
-  type FleetWorkerRecord,
-  type FleetWorkflowRecord,
-  type WorkerStatus,
-} from '@briand/shared/worker-fleet-protocol';
-import { type FleetTierSpec } from '@briand/shared/fleet-tiers';
+import { WorkerFleetProtocol, type FleetWorkerRecord, type WorkerStatus } from '@briand/shared/worker-fleet-protocol';
 import {
   buildWorkerSpiffeId,
   extractEd25519PublicKeyFromDidJwk,
   ownerDidHash,
-  STANDARD_CAPABILITIES,
   verifyWorkerProposalSignature,
-  type CapabilityId,
-  type CustomCapabilityId,
-  type FidesTaintLabel,
   type SpiffeActorProvenance,
-  type StandardCapabilityId,
-  type StandardCapabilitySpec,
-  type TaintedSearchMode,
-  type UserCapabilitySpec,
-  type WorkloadRegistrationEntry,
 } from '@briand/shared/capability-contract';
 import {
   DefaultEnclaveAttestationVerifier,
-  EnclaveKeyPinMismatchError,
   EnclaveKeyPinRegistry,
   type EnclaveAttestationDocument,
   type EnclaveAttestationVerifier,
-  type PinnedMachineEnclave,
 } from '@briand/shared/enclave-attestation';
 import { DATA_PROTOCOL_URI } from '@briand/shared/data-protocol';
 import { ASSISTANT_PROTOCOL_URI } from '@briand/shared/protocol';
-import { ApiError, api } from './api';
+import { gatewayApi } from './approval-service';
 import { BrowserProtocolService } from './browser-protocols';
 import { browserData, browserProtocols } from './enbox-client';
-import { ensureGatewaySession } from './inference-auth';
-
-export type WorkerTierSpec = FleetTierSpec;
-
-export {
-  STANDARD_CAPABILITIES,
-  WORKER_FLEET_PROTOCOL_URI,
-  DefaultEnclaveAttestationVerifier,
-  EnclaveKeyPinMismatchError,
-  EnclaveKeyPinRegistry,
-};
-
-export type {
-  CapabilityId,
-  CustomCapabilityId,
-  FidesTaintLabel,
-  FleetWorkerRecord,
-  FleetWorkflowRecord,
-  PinnedMachineEnclave,
-  StandardCapabilityId,
-  StandardCapabilitySpec,
-  TaintedSearchMode,
-  UserCapabilitySpec,
-  WorkerActionRecord,
-  WorkerContextRecord,
-  WorkerMemoryRecord,
-  WorkerProposalRecord,
-  WorkerRunRecord,
-  WorkerStatus,
-  WorkerThinkingRecord,
-  WorkerTraceRecord,
-  WorkloadRegistrationEntry,
-};
 
 export interface WorkerMachineView {
   machineId: string;
@@ -115,7 +64,6 @@ export interface WorkerSlotSummaryView {
 export interface FleetOverviewResponse {
   machine: WorkerMachineView;
   workers: WorkerSlotSummaryView[];
-  tiers?: WorkerTierSpec[];
 }
 
 export type SignedWorkerProposalView = WorkerProposalRecord & {
@@ -127,14 +75,6 @@ export type SignedWorkerProposalView = WorkerProposalRecord & {
 export interface PendingFleetProposalItem extends SignedWorkerProposalView {
   workerName?: string;
   workerRole?: string;
-}
-
-export interface WorkerActiveGrantView {
-  grantId: string;
-  protocol: string;
-  allowWrite?: boolean;
-  allowedPaths?: string[];
-  expiresAt: string;
 }
 
 export interface WorkerSlotStateView {
@@ -150,8 +90,6 @@ export interface WorkerSlotStateView {
     createdAt: string;
     updatedAt: string;
   };
-  registrationEntry?: WorkloadRegistrationEntry;
-  activeGrants?: WorkerActiveGrantView[];
   context: WorkerContextRecord;
   memories: WorkerMemoryRecord[];
   runs: WorkerRunRecord[];
@@ -184,7 +122,6 @@ function normalizeSlotNode(raw: any): WorkerSlotStateView {
       ...slot,
       workerDid,
     },
-    activeGrants: Array.isArray(raw?.activeGrants) ? raw.activeGrants : [],
     context: {
       ...(raw?.context ?? {}),
       workerDid: raw?.context?.workerDid || workerDid,
@@ -269,23 +206,7 @@ export class BrowserWorkersClient {
     this.requireEnclaveAttestation = options.requireEnclaveAttestation === true;
     this.request =
       options.apiCall ??
-      (async <T>(path: string, init?: RequestInit): Promise<T> => {
-        const snap = this.browserData.getSnapshot();
-        let enbox: any;
-        if (snap.phase === 'connected' && snap.did && this.browserData.localAccess) {
-          enbox = await this.browserData.localAccess(snap.did);
-          await ensureGatewaySession(enbox, { requireManagement: true });
-        } else throw new Error('Connect your wallet before using workspace controls.');
-        try {
-          return await api<T>(path, init);
-        } catch (err) {
-          if (err instanceof ApiError && err.status === 401 && enbox) {
-            await ensureGatewaySession(enbox, { requireManagement: true });
-            return api<T>(path, init);
-          }
-          throw err;
-        }
-      });
+      (<T>(path: string, init?: RequestInit) => gatewayApi<T>(path, init, { browserData: this.browserData }));
   }
 
   async verifyAndPinMachineEnclave(machine?: WorkerMachineView): Promise<JsonWebKey | undefined> {
@@ -406,10 +327,12 @@ export class BrowserWorkersClient {
     return normalized;
   }
 
-  private async setMachinePower(
-    action: 'wake' | 'suspend',
-  ): Promise<{ machine: WorkerMachineView; overview: FleetOverviewResponse; enclavePublicKeyJwk?: JsonWebKey }> {
-    const res = await this.request<any>(`/fleet/machine/${action}`, {
+  async wakeMachine(): Promise<{
+    machine: WorkerMachineView;
+    overview: FleetOverviewResponse;
+    enclavePublicKeyJwk?: JsonWebKey;
+  }> {
+    const res = await this.request<any>('/fleet/machine/wake', {
       method: 'POST',
       body: JSON.stringify({}),
     });
@@ -429,14 +352,6 @@ export class BrowserWorkersClient {
       overview,
       ...(enclaveKey ? { enclavePublicKeyJwk: enclaveKey } : {}),
     };
-  }
-
-  async wakeMachine(): Promise<{
-    machine: WorkerMachineView;
-    overview: FleetOverviewResponse;
-    enclavePublicKeyJwk?: JsonWebKey;
-  }> {
-    return this.setMachinePower('wake');
   }
 
   async inspectWorkerSlot(slotIndex: number): Promise<WorkerSlotStateView> {

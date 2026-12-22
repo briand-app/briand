@@ -253,10 +253,7 @@ function registerAuthorizeVerifyRoute(oauthRouter: Router, deps: OAuthBrowserAut
   const { auth, oauthIssuer, http } = deps;
 
   oauthRouter.post('/authorize/:transactionId/verify', async (req, res, next) => {
-    const wantsJson =
-      typeof req.headers.accept === 'string' &&
-      req.headers.accept.includes('application/json') &&
-      !req.headers.accept.includes('text/html');
+    const wantsJson = http.browserWantsJson(req);
     const txId = String(req.params.transactionId || '');
     try {
       http.checkMcpRateLimit(`authz-verify:${req.ip || 'unknown'}`, 30);

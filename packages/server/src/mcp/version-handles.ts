@@ -1,5 +1,11 @@
-import { createHmac, timingSafeEqual } from 'node:crypto';
 import { canonicalJson } from '@briand/shared/record-schema';
+import {
+  decodeBase64UrlJson,
+  encodeSignedHandle,
+  hmacBase64Url,
+  safeMacEqual,
+  splitSignedHandle,
+} from './signed-handle.js';
 
 /**
  * Stateless, restart-safe HMAC-SHA256 opaque version handles for optimistic concurrency
@@ -10,8 +16,18 @@ import { canonicalJson } from '@briand/shared/record-schema';
  * + authoritative revision (dataCid or memory revision digest).
  */
 
-const RECORD_PREFIX = 'rv1_';
-const MEMORY_PREFIX = 'mv1_';
+const RECORD_VERSION_SPEC = {
+  prefix: 'rv1_',
+  domain: 'record-version-v1',
+  field: 'c',
+  maxRevisionLength: 160,
+} as const;
+const MEMORY_VERSION_SPEC = {
+  prefix: 'mv1_',
+  domain: 'memory-version-v1',
+  field: 'r',
+  maxRevisionLength: 128,
+} as const;
 
 export interface RecordVersionBinding {
   ownerDid: string;
@@ -32,24 +48,36 @@ export interface MemoryVersionBinding {
   kind: string;
 }
 
-function signPayload(secret: string, domain: string, binding: Record<string, unknown>, revision: string): string {
-  return createHmac('sha256', secret)
-    .update(`${domain}\0${canonicalJson(binding)}\0${revision}`)
-    .digest()
-    .subarray(0, 16)
-    .toString('base64url');
+interface VersionHandleSpec {
+  prefix: string;
+  domain: string;
+  field: string;
+  maxRevisionLength: number;
 }
 
-function safeEqual(a: string, b: string): boolean {
-  const bufA = Buffer.from(a, 'utf8');
-  const bufB = Buffer.from(b, 'utf8');
-  return bufA.length === bufB.length && timingSafeEqual(bufA, bufB);
+function issueVersionHandle(secret: string, spec: VersionHandleSpec, binding: object, revision: string): string {
+  return encodeSignedHandle(spec.prefix, { [spec.field]: revision }, () =>
+    hmacBase64Url(secret, `${spec.domain}\0${canonicalJson(binding)}\0${revision}`, 16),
+  );
+}
+
+function verifyVersionHandle(
+  secret: string,
+  spec: VersionHandleSpec,
+  handle: string,
+  expectedBinding: object,
+): string | undefined {
+  const parts = splitSignedHandle(handle, { prefix: spec.prefix, maxLength: 256 });
+  if (!parts) return undefined;
+  const parsed = decodeBase64UrlJson(parts.encoded);
+  const revision = parsed?.[spec.field];
+  if (typeof revision !== 'string' || !revision || revision.length > spec.maxRevisionLength) return undefined;
+  const expectedMac = hmacBase64Url(secret, `${spec.domain}\0${canonicalJson(expectedBinding)}\0${revision}`, 16);
+  return safeMacEqual(parts.mac, expectedMac) ? revision : undefined;
 }
 
 export function issueRecordVersionHandle(secret: string, binding: RecordVersionBinding, dataCid: string): string {
-  const encoded = Buffer.from(JSON.stringify({ c: dataCid }), 'utf8').toString('base64url');
-  const mac = signPayload(secret, 'record-version-v1', binding as unknown as Record<string, unknown>, dataCid);
-  return `${RECORD_PREFIX}${encoded}.${mac}`;
+  return issueVersionHandle(secret, RECORD_VERSION_SPEC, binding, dataCid);
 }
 
 export function verifyRecordVersionHandle(
@@ -57,29 +85,8 @@ export function verifyRecordVersionHandle(
   handle: string,
   expectedBinding: RecordVersionBinding,
 ): { ok: true; dataCid: string } | { ok: false } {
-  const trimmed = handle.trim();
-  if (!trimmed.startsWith(RECORD_PREFIX) || trimmed.length > 256) return { ok: false };
-  const body = trimmed.slice(RECORD_PREFIX.length);
-  const dot = body.indexOf('.');
-  if (dot <= 0 || dot === body.length - 1) return { ok: false };
-  const encoded = body.slice(0, dot);
-  const mac = body.slice(dot + 1);
-  let dataCid: string;
-  try {
-    const parsed = JSON.parse(Buffer.from(encoded, 'base64url').toString('utf8')) as { c?: unknown };
-    if (typeof parsed?.c !== 'string' || !parsed.c || parsed.c.length > 160) return { ok: false };
-    dataCid = parsed.c;
-  } catch {
-    return { ok: false };
-  }
-  const expectedMac = signPayload(
-    secret,
-    'record-version-v1',
-    expectedBinding as unknown as Record<string, unknown>,
-    dataCid,
-  );
-  if (!safeEqual(mac, expectedMac)) return { ok: false };
-  return { ok: true, dataCid };
+  const dataCid = verifyVersionHandle(secret, RECORD_VERSION_SPEC, handle, expectedBinding);
+  return dataCid !== undefined ? { ok: true, dataCid } : { ok: false };
 }
 
 export function issueMemoryVersionHandle(
@@ -87,14 +94,7 @@ export function issueMemoryVersionHandle(
   binding: MemoryVersionBinding,
   revisionFingerprint: string,
 ): string {
-  const encoded = Buffer.from(JSON.stringify({ r: revisionFingerprint }), 'utf8').toString('base64url');
-  const mac = signPayload(
-    secret,
-    'memory-version-v1',
-    binding as unknown as Record<string, unknown>,
-    revisionFingerprint,
-  );
-  return `${MEMORY_PREFIX}${encoded}.${mac}`;
+  return issueVersionHandle(secret, MEMORY_VERSION_SPEC, binding, revisionFingerprint);
 }
 
 export function verifyMemoryVersionHandle(
@@ -102,27 +102,6 @@ export function verifyMemoryVersionHandle(
   handle: string,
   expectedBinding: MemoryVersionBinding,
 ): { ok: true; revisionFingerprint: string } | { ok: false } {
-  const trimmed = handle.trim();
-  if (!trimmed.startsWith(MEMORY_PREFIX) || trimmed.length > 256) return { ok: false };
-  const body = trimmed.slice(MEMORY_PREFIX.length);
-  const dot = body.indexOf('.');
-  if (dot <= 0 || dot === body.length - 1) return { ok: false };
-  const encoded = body.slice(0, dot);
-  const mac = body.slice(dot + 1);
-  let revisionFingerprint: string;
-  try {
-    const parsed = JSON.parse(Buffer.from(encoded, 'base64url').toString('utf8')) as { r?: unknown };
-    if (typeof parsed?.r !== 'string' || !parsed.r || parsed.r.length > 128) return { ok: false };
-    revisionFingerprint = parsed.r;
-  } catch {
-    return { ok: false };
-  }
-  const expectedMac = signPayload(
-    secret,
-    'memory-version-v1',
-    expectedBinding as unknown as Record<string, unknown>,
-    revisionFingerprint,
-  );
-  if (!safeEqual(mac, expectedMac)) return { ok: false };
-  return { ok: true, revisionFingerprint };
+  const revisionFingerprint = verifyVersionHandle(secret, MEMORY_VERSION_SPEC, handle, expectedBinding);
+  return revisionFingerprint !== undefined ? { ok: true, revisionFingerprint } : { ok: false };
 }

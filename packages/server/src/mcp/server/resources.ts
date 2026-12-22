@@ -17,6 +17,7 @@ import { BRIAND_SKILL_URI, readMcpSkillResource } from '../mcp-skills.js';
 import { MEMORY_CARD_HTML } from '../memory-card.js';
 import { RECORDS_CARD_HTML } from '../records-card.js';
 import { MCP_APP_MIME_TYPE, SAVE_CARD_HTML } from '../save-card.js';
+import { buildModuleCapabilitiesSummary, loadFilteredMemories, readConnectedProfile } from './profile.js';
 import {
   LEGACY_SAVE_CARD_URI,
   MEMORY_CARD_URI,
@@ -34,16 +35,16 @@ function isLocalPromptSupported(ctx: McpServerContext, promptName: string): bool
   const localAllowed = ctx.localSupportedTools();
   if (!localAllowed) return true;
   switch (promptName) {
-    case 'briand_recall_context':
+    case 'recall-context':
       return localAllowed.has('memory_recall');
-    case 'briand_save_structured':
+    case 'save-to-briand':
       return localAllowed.has('record_prepare');
-    case 'briand_search_history':
+    case 'search-history':
       return localAllowed.has('session_search');
-    case 'briand_build_app':
+    case 'build-app':
       return false;
     default:
-      return true;
+      return false;
   }
 }
 
@@ -178,7 +179,7 @@ async function readDataResource(
   if (uri === BRIAND_PROFILE_URI) {
     ctx.checkReadRateLimit(entry);
     const declared = entry.allowedProtocols.includes(PROFILE_PROTOCOL_URI);
-    const profile = declared ? await ctx.readConnectedProfile(entry) : undefined;
+    const profile = declared ? await readConnectedProfile(ctx, entry) : undefined;
     const authorized = declared && profile !== undefined;
     return {
       contents: [
@@ -205,9 +206,9 @@ async function readDataResource(
   if (uri === BRIAND_MEMORY_PROFILE_URI) {
     ctx.checkReadRateLimit(entry);
     const [memories, moduleCapabilities, profile] = await Promise.all([
-      ctx.loadFilteredMemories(entry),
-      ctx.buildModuleCapabilitiesSummary(entry),
-      ctx.readConnectedProfile(entry, { failOpen: true }),
+      loadFilteredMemories(ctx, entry),
+      buildModuleCapabilitiesSummary(ctx, entry),
+      readConnectedProfile(ctx, entry, { failOpen: true }),
     ]);
     const confirmed = resolveMemorySet(memories)
       .filter(item => item.status === 'confirmed')

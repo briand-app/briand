@@ -11,7 +11,6 @@ import { normalizeMemoryRecord, type MemoryRecord } from '@briand/shared/memory'
 import type { McpConnectedProfile } from '@briand/shared/profile-identity';
 import { ASSISTANT_PROTOCOL_URI } from '@briand/shared/protocol';
 import type { RecordSortOrder } from '@briand/shared/record-temporal';
-import type { SessionSnapshot } from '@briand/shared/session-crdt';
 import { PROFILE_PROTOCOL_URI } from '@briand/shared/starter-protocols';
 import type { SealedDelegatePayload, WorkloadKeySealer } from '../../wallet-oauth/workload-sealer.js';
 import {
@@ -27,17 +26,15 @@ import {
 } from '../server/types.js';
 import { isPermissionError } from '../session-reader.js';
 import {
-  DEFAULT_CONVERSATIONS_PER_PAGE,
   appendNativeSessionMessage,
   collectPaginatedConversations,
   collectPaginatedSessionMessages,
-  drainSessionOverflow,
   projectConnectedProfile,
-  projectSessionsFromRows,
   queryMemoriesWithCoverageFromEnbox,
   queryProfileFromEnbox,
   queryPurgedDigestsWithCoverageFromEnbox,
   querySessionsPageFromEnbox,
+  runSessionsPageQuery,
   toRawConversationRow,
   type NativeSessionMessage,
   type RawConversationRow,
@@ -53,7 +50,6 @@ import type { PersistentMcpStagingStore } from './staging-store.js';
 export type MachineDelegatedReadOperation =
   | { operation: 'listMemories' }
   | { operation: 'listPurgedDigests' }
-  | { operation: 'listSessions' }
   | { operation: 'querySessionsPage'; conversationId?: string; state?: McpSessionsPageState; maxConversations?: number }
   | { operation: 'listModuleRecords'; protocol: string; path: string; parentContextId?: string }
   | {
@@ -462,59 +458,22 @@ export class DelegatedConnectorMcpStore implements MemoryMcpDataStore {
     maxConversations?: number;
     signal?: AbortSignal;
   }): Promise<McpSessionsPageResult> {
-    const maxConversations = Math.max(1, Math.min(input.maxConversations ?? DEFAULT_CONVERSATIONS_PER_PAGE, 200));
-    const seenCursors = new Set<string>(input.state?.seenProviderCursors ?? []);
-
-    const drained = drainSessionOverflow(input.state, maxConversations, seenCursors);
-    if (drained) return drained;
-
-    const { rawConvs, hasMoreConversations, nextProviderCursor } = await this.fetchOwnerConversationsPage(
-      input,
-      maxConversations,
-      seenCursors,
-    );
-
-    if (!rawConvs.length) {
-      return {
-        sessions: [],
-        hasMore: hasMoreConversations,
-        coverage: hasMoreConversations ? 'partial' : 'complete',
-        ...(hasMoreConversations
-          ? { nextState: { providerCursor: nextProviderCursor, overflow: [], seenProviderCursors: [...seenCursors] } }
-          : {}),
-      };
-    }
-
-    const targetIds = new Set(rawConvs.map(c => c.id));
-    const { byConv, metadataOnly, messagesTruncated } = await this.fetchOwnerMessagesForConversations(
-      targetIds,
-      input.signal,
-    );
-
-    let snapshots: Record<string, SessionSnapshot> = {};
-    if (!metadataOnly && this.options.executeOwnerData) {
-      try {
-        const res = await this.options.executeOwnerData({
-          operation: 'session-snapshots',
-          conversationIds: [...targetIds],
-        });
-        snapshots = res.sessionSnapshots ?? {};
-      } catch (error) {
-        if (!isPermissionError(error)) {
-          throw new MemoryMcpError('The DWN could not confirm session history.', 503, 'DWN_UNAVAILABLE');
-        }
-      }
-    }
-
-    return projectSessionsFromRows({
-      conversations: rawConvs,
-      messagesByConv: byConv,
-      snapshots,
-      metadataOnly,
-      messagesTruncated,
-      hasMoreConversations,
-      nextProviderCursor,
-      seenCursors,
+    const executeOwnerData = this.options.executeOwnerData;
+    return runSessionsPageQuery(input, {
+      fetchConversations: (maxConversations, seenCursors) =>
+        this.fetchOwnerConversationsPage(input, maxConversations, seenCursors),
+      fetchMessages: targetIds => this.fetchOwnerMessagesForConversations(targetIds, input.signal),
+      ...(executeOwnerData
+        ? {
+            fetchSnapshots: async targetIds => {
+              const res = await executeOwnerData({
+                operation: 'session-snapshots',
+                conversationIds: [...targetIds],
+              });
+              return res.sessionSnapshots ?? {};
+            },
+          }
+        : {}),
     });
   }
 
@@ -657,12 +616,7 @@ export class DelegatedConnectorMcpStore implements MemoryMcpDataStore {
   }
 
   async getModuleRecord(protocol: string, path: string, recordId: string): Promise<McpModuleRecord | undefined> {
-    const direct = await this.getLiveModuleRecord(protocol, path, recordId);
-    if (direct !== undefined) return direct;
-    const live = await this.resolveLiveDelegate();
-    if (live) return undefined;
-    const all = await this.listModuleRecords(protocol, path);
-    return all.find(r => r.id === recordId);
+    return this.getLiveModuleRecord(protocol, path, recordId);
   }
 
   async createMemory(

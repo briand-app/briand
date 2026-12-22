@@ -6,14 +6,27 @@ import {
   type DurableWriteRequest,
 } from '@enbox/crdt/enbox';
 import type { CollabDoc } from '@enbox/crdt';
-import { SessionProtocol, SESSION_PROTOCOL_URI, MAX_SESSION_DELTA_BYTES } from '@briand/shared/session-protocol';
+import {
+  MAX_SESSION_ANCHORS,
+  MAX_SESSION_ANCHORS_PER_CONVERSATION,
+  MAX_SESSION_BYTES_PER_CONVERSATION,
+  MAX_SESSION_CONVERSATIONS,
+  MAX_SESSION_DELTAS_PER_CONVERSATION,
+  MAX_SESSION_DELTA_BYTES,
+  SESSION_QUERY_PAGE_LIMIT,
+  SessionProtocol,
+  isSessionDeltaRecord,
+  isValidSessionAnchorRecord,
+  isValidSessionDeltaFrame,
+  isValidSessionIdentifier,
+  sessionConversationKey,
+} from '@briand/shared/session-protocol';
 import {
   SessionDocument,
   projectSessionMessages,
   type SessionConversation,
   type SessionMessageLike,
 } from '@briand/shared/session-crdt';
-import { attachmentRecordIds } from '@briand/shared/attachments';
 import { sha256Hex as hash } from '@briand/shared/capability-contract';
 import { browserData, BrowserDataClient, BrowserDataError } from './enbox-client';
 import { errorStatusOf as statusCode } from './error-text';
@@ -63,11 +76,7 @@ class ParentConversationGoneError extends BrowserDataError {
     super('This conversation was deleted. Start a new conversation to continue.', 404);
   }
 }
-const id = (value: unknown): value is string =>
-  typeof value === 'string' && value.length > 0 && value.length <= 256 && !/[\u0000-\u001f\u007f]/.test(value);
-export async function conversationKey(owner: string, conversationId: string) {
-  return hash(JSON.stringify([owner, conversationId]));
-}
+export const conversationKey = sessionConversationKey;
 
 /** Browser-owned structured session CRDT. Existing message bodies stay in
  * assistant/v1; this document merges membership, causal order, title and deletes.
@@ -87,18 +96,6 @@ export class ConversationCrdtStore {
       if (runtime) this.invalidateInventory(runtime);
     }
     return allowed;
-  }
-  async ensureAccess(owner: string) {
-    await this.data.initialize();
-    if (this.data.getSnapshot().did !== owner) throw new BrowserDataError('The connected wallet changed.', 409);
-    if (await this.authorized(owner)) return;
-    await this.data.connect([], true);
-    await this.data.localAccess(owner);
-    if (!(await this.authorized(owner)))
-      throw new BrowserDataError(
-        'Approve this browser’s conversation synchronization permissions in Enbox Wallet.',
-        403,
-      );
   }
   private async access(owner: string) {
     const api = await this.data.localAccess(owner);
@@ -186,11 +183,11 @@ export class ConversationCrdtStore {
     const query = async (remote: boolean) => {
       const page = await typed.records.query('session', {
         ...(remote ? { from: owner } : {}),
-        pagination: { limit: 100 },
+        pagination: { limit: SESSION_QUERY_PAGE_LIMIT },
       });
       await this.inventoryFence(owner, runtime, api);
       for await (const record of page) {
-        if (++observations > 10_000)
+        if (++observations > MAX_SESSION_ANCHORS)
           throw new BrowserDataError(
             'The conversation synchronization directory exceeds this browser’s supported size.',
             409,
@@ -198,15 +195,7 @@ export class ConversationCrdtStore {
         await this.inventoryFence(owner, runtime, api);
         const value = await record.value();
         await this.inventoryFence(owner, runtime, api);
-        if (
-          record.module !== SESSION_PROTOCOL_URI ||
-          record.modulePath !== 'session' ||
-          !value ||
-          typeof value !== 'object' ||
-          value.schemaVersion !== 1 ||
-          !id(value.conversationId)
-        )
-          continue;
+        if (!isValidSessionAnchorRecord(record, value)) continue;
         let key = keys.get(value.conversationId);
         if (!key) {
           key = await conversationKey(owner, value.conversationId);
@@ -217,13 +206,13 @@ export class ConversationCrdtStore {
         const prior = assigned.get(record.id);
         if (prior && prior !== value.conversationId)
           throw new BrowserDataError('A conversation synchronization anchor has conflicting identities.', 409);
-        if (!prior && assigned.size >= 5000)
+        if (!prior && assigned.size >= MAX_SESSION_CONVERSATIONS)
           throw new BrowserDataError(
             'The conversation synchronization directory exceeds this browser’s supported size.',
             409,
           );
         const anchors = grouped.get(value.conversationId) ?? new Map<string, Anchor>();
-        if (anchors.size >= 64 && !anchors.has(record.id))
+        if (anchors.size >= MAX_SESSION_ANCHORS_PER_CONVERSATION && !anchors.has(record.id))
           throw new BrowserDataError('This conversation has too many competing synchronization anchors.', 409);
         const previous = anchors.get(record.id);
         anchors.set(record.id, { id: record.id, contextId: record.contextId, local: !remote || !!previous?.local });
@@ -289,17 +278,12 @@ export class ConversationCrdtStore {
         const page = await typed.records.query('session/delta', {
           ...(remote ? { from: owner } : {}),
           within: anchor.contextId,
-          pagination: { limit: 100 },
+          pagination: { limit: SESSION_QUERY_PAGE_LIMIT },
         });
         await this.fence(owner);
         for await (const record of page) {
           await this.fence(owner);
-          if (
-            record.module !== SESSION_PROTOCOL_URI ||
-            record.modulePath !== 'session/delta' ||
-            record.parentId !== anchor.id
-          )
-            continue;
+          if (!isSessionDeltaRecord(record, anchor.id)) continue;
           if (remote) remoteRecords.set(record.id, { timestamp: record.timestamp, dataCid: record.dataCid });
           else
             localRecords.set(record.id, {
@@ -308,7 +292,7 @@ export class ConversationCrdtStore {
               timestamp: record.timestamp,
               dataCid: record.dataCid,
             });
-          if (++records > 10_000)
+          if (++records > MAX_SESSION_DELTAS_PER_CONVERSATION)
             throw new BrowserDataError(
               'This conversation needs a larger synchronization window before continuing.',
               409,
@@ -316,10 +300,10 @@ export class ConversationCrdtStore {
           if (entry.seen.has(record.id) || updates.has(record.id)) continue;
           const frame = await record.value();
           await this.fence(owner);
-          if (!(frame instanceof Uint8Array) || frame.byteLength > MAX_SESSION_DELTA_BYTES || record.squash)
+          if (!isValidSessionDeltaFrame(frame, { squash: record.squash }))
             throw new BrowserDataError('An unsupported conversation synchronization frame was found.', 409);
           bytes += frame.byteLength;
-          if (bytes > 16 * 1024 * 1024)
+          if (bytes > MAX_SESSION_BYTES_PER_CONVERSATION)
             throw new BrowserDataError(
               'This conversation needs a larger synchronization window before continuing.',
               409,
@@ -385,7 +369,7 @@ export class ConversationCrdtStore {
       await this.fence(owner, runtime);
       const roots = await typed.records.query('session', {
         filter: { tags: { conversationKey: key } },
-        pagination: { limit: 100 },
+        pagination: { limit: SESSION_QUERY_PAGE_LIMIT },
       });
       await this.fence(owner, runtime);
       const choices: Anchor[] = [];
@@ -421,7 +405,7 @@ export class ConversationCrdtStore {
     return record;
   }
   private async open(owner: string, conversationId: string) {
-    if (!id(conversationId)) throw new BrowserDataError('Invalid conversation identity.');
+    if (!isValidSessionIdentifier(conversationId)) throw new BrowserDataError('Invalid conversation identity.');
     const runtime = this.runtime(owner);
     let entry = runtime.entries.get(conversationId);
     if (!entry) {
@@ -482,35 +466,6 @@ export class ConversationCrdtStore {
       document.seedLegacy(conversation, messages.slice(offset, offset + 100));
       await this.commit(owner, runtime, conversation.id);
     }
-  }
-  async addMessage(
-    owner: string,
-    conversation: SessionConversation,
-    message: SessionMessageLike,
-    options: { logicalId?: string; afterId?: string; replyTo?: string } = {},
-  ): Promise<void> {
-    if (message.conversationId !== undefined && message.conversationId !== conversation.id)
-      throw new BrowserDataError('The message belongs to another conversation.', 409);
-    if (message.role === 'user' && typeof window !== 'undefined') {
-      const hooks = window as unknown as { __enboxCrdtAppendFailures?: number };
-      if (typeof hooks.__enboxCrdtAppendFailures === 'number' && hooks.__enboxCrdtAppendFailures > 0) {
-        hooks.__enboxCrdtAppendFailures -= 1;
-        throw new BrowserDataError('Conversation update was interrupted. Retry the same draft.', 503);
-      }
-    }
-    await this.assertParent(owner, conversation.id);
-    const { runtime, document } = await this.open(owner, conversation.id);
-    document.seedLegacy(conversation, []);
-    document.upsertMessage({
-      logicalId: options.logicalId ?? message.logicalId ?? message.id,
-      recordId: message.id,
-      role: message.role,
-      createdAt: message.createdAt,
-      ...(options.afterId ? { afterId: options.afterId } : {}),
-      ...((options.replyTo ?? message.replyTo) ? { replyTo: options.replyTo ?? message.replyTo } : {}),
-      attachmentIds: attachmentRecordIds(message.attachments),
-    });
-    await this.commit(owner, runtime, conversation.id);
   }
   async rename(owner: string, conversation: SessionConversation, title: string) {
     await this.assertParent(owner, conversation.id);

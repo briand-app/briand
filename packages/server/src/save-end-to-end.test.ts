@@ -1,77 +1,38 @@
 import assert from 'node:assert/strict';
-import { join } from 'node:path';
 import test from 'node:test';
 import { DwnPermissionGrant } from '@enbox/agent';
 import { STOCKS_PROTOCOL_URI } from '@briand/shared/starter-protocols';
 import { DATA_PROTOCOL_URI } from '@briand/shared/data-protocol';
-import { BACKGROUND_CONTEXT_ID } from '@briand/shared/workspace-protocol';
-import { sealDelegatedSessionForMachine } from '@briand/shared/capability-contract';
 import type { BackgroundDataOperation } from '@briand/shared/background-data';
 import { findModule } from '@briand/shared/module-directory';
 import type { InferenceProvider } from './inference.js';
-import { BackgroundJobLedger } from './background-jobs.js';
-import { BackgroundJobRunner } from './background-job-runner.js';
-import { BackgroundWorkspace } from './background-workspace.js';
-import type { CloudCoordinator } from './cloud-coordinator.js';
-import { WorkerMachineRuntime } from './worker-machine-runtime.js';
-import { createBackgroundDwnHarness } from './test-support/background-dwn-harness.js';
+import {
+  createStubInference,
+  createWorkspaceTestEnv,
+  inferenceResult,
+  until,
+} from './test-support/background-workspace-harness.js';
 
 /**
  * The save flow as it runs in production, minus Fly and HTTP: the gateway's workspace and job runner, the real
  * worker runtime holding a sealed wallet session, and a real DWN. Earlier tests replaced the worker's session
  * handling with the harness's own, which is where the faults that reached production were.
  */
-async function until(predicate: () => boolean | Promise<boolean>, what: string, ms = 60_000) {
-  const deadline = Date.now() + ms;
-  while (!(await predicate())) {
-    if (Date.now() > deadline) throw new Error(`Timed out waiting for ${what}.`);
-    await new Promise(resolve => setTimeout(resolve, 20));
-  }
-}
+const reply = (content: string) => inferenceResult(content, { model: 'scripted' });
 
 async function setup(name: string, inference?: InferenceProvider) {
-  const f = await createBackgroundDwnHarness();
-  const owner = f.owner.did.uri;
-  const runtime = new WorkerMachineRuntime({
-    ownerDid: owner,
-    machineId: `${name}-machine`,
-    dataDir: join(f.dir, `${name}-worker`),
-    useBwrap: false,
-    dwnSessionPoolOptions: { didResolver: f.harness.agent.did, rpcClient: f.rpc },
-  });
-  const key = (await runtime.getPublicKeys()).enclavePublicKeyJwk;
-  const envelope = await sealDelegatedSessionForMachine({
-    ownerDid: owner,
-    machineId: runtime.machineId,
-    contextId: BACKGROUND_CONTEXT_ID,
-    grantGeneration: 1,
-    sessionPayload: f.sessionPayload,
-    machinePublicKeyJwk: key,
-  });
-  await runtime.storeDelegatedReadSession({
-    contextId: BACKGROUND_CONTEXT_ID,
-    grantGeneration: 1,
-    allowedProtocols: f.allowedModules,
-    envelope,
-  });
-  const ledger = new BackgroundJobLedger({
-    path: join(f.dir, `${name}-jobs.sqlite`),
-    secret: 'test-save-flow-encryption-key-at-least-32-bytes',
-  });
-  const runner = new BackgroundJobRunner(ledger, { pollMs: 10 });
   const operations: string[] = [];
   // How many requests to the worker are under way at once, and the most there have been.
   const load = { now: 0, peak: 0 };
   // A test can make the worker stumble on chosen operations, the way it does under load.
   const trouble: { stumble?: (op: BackgroundDataOperation) => boolean } = {};
-  const coordinator = {
-    jobs: ledger,
-    jobRunner: runner,
-    executeBackgroundData: async (
-      _owner: string,
-      op: BackgroundDataOperation,
-      options?: { assertActive?: () => void; expiresAt?: () => number },
-    ) => {
+  const env = await createWorkspaceTestEnv({
+    prefix: name,
+    secret: 'test-save-flow-encryption-key-at-least-32-bytes',
+    dwnMode: 'worker-runtime',
+    inference,
+    workspace: { decidedGraceMs: 0 },
+    executeBackgroundData: async (_owner, op, options, fallback) => {
       operations.push(op.operation);
       options?.assertActive?.();
       if (trouble.stumble?.(op))
@@ -80,29 +41,24 @@ async function setup(name: string, inference?: InferenceProvider) {
         });
       load.peak = Math.max(load.peak, ++load.now);
       try {
-        return await runtime.executeBackgroundData(op, options?.expiresAt?.() ?? Date.now() + 30_000);
+        return await fallback(op, options);
       } finally {
         load.now--;
       }
     },
-  } as unknown as CloudCoordinator;
-  const workspace = new BackgroundWorkspace(coordinator, { decidedGraceMs: 0, ...(inference ? { inference } : {}) });
+  });
   return {
-    f,
-    owner,
-    runtime,
-    ledger,
-    runner,
-    workspace,
+    f: env.f,
+    owner: env.owner,
+    runtime: env.runtime!,
+    sealSession: env.sealSession,
+    ledger: env.ledger,
+    runner: env.runner,
+    workspace: env.workspace,
     operations,
     load,
     trouble,
-    close: async () => {
-      await runner.close();
-      ledger.close();
-      await runtime.close();
-      await f.close();
-    },
+    close: env.cleanup,
   };
 }
 
@@ -251,15 +207,9 @@ test('a worker told to prepare for suspension still answers the requests that fo
 test('a worker holding a revoked session ahead of a valid one still reads and writes, and stops asking about the revoked one', async () => {
   // An account's worker keeps one session per browser. When the newest one loses a permission that an older one
   // still has, work must go through the older one. Asking nothing in advance must not change that.
-  const f = await createBackgroundDwnHarness();
-  const owner = f.owner.did.uri;
-  const runtime = new WorkerMachineRuntime({
-    ownerDid: owner,
-    machineId: 'two-sessions-machine',
-    dataDir: join(f.dir, 'two-sessions-worker'),
-    useBwrap: false,
-    dwnSessionPoolOptions: { didResolver: f.harness.agent.did, rpcClient: f.rpc },
-  });
+  const env = await createWorkspaceTestEnv({ prefix: 'two-sessions', dwnMode: 'worker-runtime', autoSeal: false });
+  const { f, owner, sealSession } = env;
+  const runtime = env.runtime!;
   const ask = (op: BackgroundDataOperation) => runtime.executeBackgroundData(op, Date.now() + 30_000);
   const write = (symbol: string) =>
     ask({
@@ -274,33 +224,13 @@ test('a worker holding a revoked session ahead of a valid one still reads and wr
       .records!.map(record => record.data.symbol)
       .sort();
   try {
-    const key = (await runtime.getPublicKeys()).enclavePublicKeyJwk;
-    const seal = (generation: number) =>
-      sealDelegatedSessionForMachine({
-        ownerDid: owner,
-        machineId: runtime.machineId,
-        contextId: BACKGROUND_CONTEXT_ID,
-        grantGeneration: generation,
-        sessionPayload: f.sessionPayload,
-        machinePublicKeyJwk: key,
-      });
-    await runtime.storeDelegatedReadSession({
-      contextId: BACKGROUND_CONTEXT_ID,
-      grantGeneration: 1,
-      allowedProtocols: f.allowedModules,
-      envelope: await seal(1),
-    });
+    await sealSession();
     assert.equal((await write('ONE')).committed, true);
     const earliest = f.sessionPayload;
     // A second browser connects: its session becomes the worker's first choice, the earlier one is kept.
     await f.renew();
     const newest = f.sessionPayload;
-    await runtime.storeDelegatedReadSession({
-      contextId: BACKGROUND_CONTEXT_ID,
-      grantGeneration: 2,
-      allowedProtocols: f.allowedModules,
-      envelope: await seal(2),
-    });
+    await sealSession();
     assert.equal((await write('TWO')).committed, true);
     assert.deepEqual(await symbols(), ['ONE', 'TWO']);
 
@@ -358,8 +288,7 @@ test('a worker holding a revoked session ahead of a valid one still reads and wr
       (error: Error & { code?: string }) => error.code === 'BACKGROUND_PERMISSION_REQUIRED',
     );
   } finally {
-    await runtime.close();
-    await f.close();
+    await env.cleanup();
   }
 });
 
@@ -373,30 +302,12 @@ test('a chat turn that proposes events with times on the clock: one press of Sav
     ['Lunch with Sam', '13:00'],
     ['Dentist', '15:00'],
   ] as const;
-  const reply = (content: string) => ({
-    content,
-    reasoningDetails: [],
-    usage: { promptTokens: 1, completionTokens: 1, totalTokens: 2 },
-    subagents: [],
-    model: 'scripted',
-    durationMs: 1,
-    generationIds: [],
-    finishReason: 'stop' as const,
-    toolRuns: [],
-    actions: [],
-  });
   const toolResults: any[] = [];
   let zoneTold: string | undefined,
     resaved: string | undefined,
     resumedWith: { research?: boolean; draft?: unknown; asked: string; lastUser?: string } | undefined;
-  const inference: InferenceProvider = {
+  const inference = createStubInference({
     model: 'scripted',
-    generate: async () => ({
-      content: '{"modules":[]}',
-      reasoningDetails: [],
-      usage: { promptTokens: 1, completionTokens: 1, totalTokens: 2 },
-      finishReason: 'stop',
-    }),
     run: async input => {
       zoneTold = (input as { userTimeZone?: string }).userTimeZone;
       const save = input.tools!.find(item => item.definition.function.name === 'records_save')!;
@@ -442,25 +353,12 @@ test('a chat turn that proposes events with times on the clock: one press of Sav
         ]);
       return reply('I have put these on your calendar for you to review.');
     },
-  };
+  });
   const s = await setup('events', inference);
   const { owner, workspace, ledger } = s;
   try {
     await s.f.approveModule(events);
-    const key = (await s.runtime.getPublicKeys()).enclavePublicKeyJwk;
-    await s.runtime.storeDelegatedReadSession({
-      contextId: BACKGROUND_CONTEXT_ID,
-      grantGeneration: 2,
-      allowedProtocols: s.f.allowedModules,
-      envelope: await sealDelegatedSessionForMachine({
-        ownerDid: owner,
-        machineId: s.runtime.machineId,
-        contextId: BACKGROUND_CONTEXT_ID,
-        grantGeneration: 2,
-        sessionPayload: s.f.sessionPayload,
-        machinePublicKeyJwk: key,
-      }),
-    });
+    await s.sealSession();
     // Explicit review policy exercises the full review + finishing-turn path for calendar events.
     await workspace.setPolicy(owner, EVENTS, 'review', 'review-events-policy');
     workspace.start();
@@ -564,27 +462,9 @@ test('a chat turn that proposes events with times on the clock: one press of Sav
 test('composed cross-module save creates parent in financial-accounts/v1 and holdings in investment-holdings/v1', async () => {
   const ACCOUNTS = findModule('financial-accounts')!.bundle;
   const HOLDINGS = findModule('investment-holdings')!.bundle;
-  const reply = (content: string) => ({
-    content,
-    reasoningDetails: [],
-    usage: { promptTokens: 1, completionTokens: 1, totalTokens: 2 },
-    subagents: [],
-    model: 'scripted',
-    durationMs: 1,
-    generationIds: [],
-    finishReason: 'stop' as const,
-    toolRuns: [],
-    actions: [],
-  });
   let secondPass = false;
-  const inference: InferenceProvider = {
+  const inference = createStubInference({
     model: 'scripted',
-    generate: async () => ({
-      content: '{"modules":[]}',
-      reasoningDetails: [],
-      usage: { promptTokens: 1, completionTokens: 1, totalTokens: 2 },
-      finishReason: 'stop',
-    }),
     run: async input => {
       if (input.recordResults?.length) {
         secondPass = true;
@@ -608,7 +488,7 @@ test('composed cross-module save creates parent in financial-accounts/v1 and hol
       );
       return reply(`Status: ${JSON.stringify(outcome.result)}`);
     },
-  };
+  });
   const s = await setup('portfolio-composed', inference);
   const { owner, workspace, ledger } = s;
   try {
@@ -651,20 +531,7 @@ test('composed cross-module save creates parent in financial-accounts/v1 and hol
     // Owner affirmatively approves the 3 proposed records, which triggers ONE Enbox Wallet grant for both modules and commits in a single pass.
     await s.f.approveModule(ACCOUNTS);
     await s.f.approveModule(HOLDINGS);
-    const key = (await s.runtime.getPublicKeys()).enclavePublicKeyJwk;
-    await s.runtime.storeDelegatedReadSession({
-      contextId: BACKGROUND_CONTEXT_ID,
-      grantGeneration: 2,
-      allowedProtocols: s.f.allowedModules,
-      envelope: await sealDelegatedSessionForMachine({
-        ownerDid: owner,
-        machineId: s.runtime.machineId,
-        contextId: BACKGROUND_CONTEXT_ID,
-        grantGeneration: 2,
-        sessionPayload: s.f.sessionPayload,
-        machinePublicKeyJwk: key,
-      }),
-    });
+    await s.sealSession();
     await workspace.decideReviews(
       owner,
       stagedReviews.map(r => ({ reviewId: r.reviewId, verdict: 'approved' as const, data: r.candidate.data })),
@@ -904,29 +771,11 @@ test('one record stumbling while several are saved is tried again by itself; the
 test('records_update (with removeFields + undo) and records_delete (permission + confirmation + undo) run end-to-end against real DWN', async () => {
   const tasksBundle = findModule('tasks')!.bundle;
   const TASKS = tasksBundle.definition.module;
-  const reply = (content: string) => ({
-    content,
-    reasoningDetails: [],
-    usage: { promptTokens: 1, completionTokens: 1, totalTokens: 2 },
-    subagents: [],
-    model: 'scripted',
-    durationMs: 1,
-    generationIds: [],
-    finishReason: 'stop' as const,
-    toolRuns: [],
-    actions: [],
-  });
 
   let mode: 'update' | 'delete' = 'update';
   let targetId = '';
-  const inference: InferenceProvider = {
+  const inference = createStubInference({
     model: 'scripted',
-    generate: async () => ({
-      content: '{"modules":[]}',
-      reasoningDetails: [],
-      usage: { promptTokens: 1, completionTokens: 1, totalTokens: 2 },
-      finishReason: 'stop',
-    }),
     run: async input => {
       if (input.recordResults?.length) {
         return reply(`Confirmed: ${JSON.stringify(input.recordResults)}`);
@@ -955,29 +804,14 @@ test('records_update (with removeFields + undo) and records_delete (permission +
       );
       return reply(`Delete: ${JSON.stringify(outcome.result)}`);
     },
-  };
+  });
 
   const s = await setup('update-delete', inference);
   const { owner, workspace, ledger } = s;
   try {
     // Initially approve Tasks with write only (read + write, no delete yet).
     await s.f.approveModule(tasksBundle, true);
-    const key = (await s.runtime.getPublicKeys()).enclavePublicKeyJwk;
-    const sealGen = async (gen: number) =>
-      s.runtime.storeDelegatedReadSession({
-        contextId: BACKGROUND_CONTEXT_ID,
-        grantGeneration: gen,
-        allowedProtocols: s.f.allowedModules,
-        envelope: await sealDelegatedSessionForMachine({
-          ownerDid: owner,
-          machineId: s.runtime.machineId,
-          contextId: BACKGROUND_CONTEXT_ID,
-          grantGeneration: gen,
-          sessionPayload: s.f.sessionPayload,
-          machinePublicKeyJwk: key,
-        }),
-      });
-    await sealGen(2);
+    await s.sealSession();
 
     const created = await s.runtime.executeBackgroundData(
       {
@@ -1055,7 +889,7 @@ test('records_update (with removeFields + undo) and records_delete (permission +
     );
 
     await s.f.approveModule(tasksBundle, 'delete');
-    await sealGen(3);
+    await s.sealSession();
     await workspace.authorizeJob(owner, delJob.id, [TASKS], 'delete');
 
     await until(
@@ -1110,26 +944,8 @@ test('records_update (with removeFields + undo) and records_delete (permission +
 test('explicit save to an everyday collection (Events) commits in 1 turn without review and attaches savedReceipts for inline Undo', async () => {
   const eventsBundle = findModule('events')!.bundle;
   const EVENTS = eventsBundle.definition.module;
-  const reply = (content: string) => ({
-    content,
-    reasoningDetails: [],
-    usage: { promptTokens: 1, completionTokens: 1, totalTokens: 2 },
-    subagents: [],
+  const inference = createStubInference({
     model: 'scripted',
-    durationMs: 1,
-    generationIds: [],
-    finishReason: 'stop' as const,
-    toolRuns: [],
-    actions: [],
-  });
-  const inference: InferenceProvider = {
-    model: 'scripted',
-    generate: async () => ({
-      content: '{"modules":[]}',
-      reasoningDetails: [],
-      usage: { promptTokens: 1, completionTokens: 1, totalTokens: 2 },
-      finishReason: 'stop',
-    }),
     run: async input => {
       const saveTool = input.tools!.find(item => item.definition.function.name === 'records_save')!;
       await saveTool.execute(
@@ -1142,25 +958,12 @@ test('explicit save to an everyday collection (Events) commits in 1 turn without
       );
       return reply('Added Team standup to your calendar.');
     },
-  };
+  });
   const s = await setup('everyday-events', inference);
   const { owner, workspace, ledger } = s;
   try {
     await s.f.approveModule(eventsBundle, 'delete');
-    const key = (await s.runtime.getPublicKeys()).enclavePublicKeyJwk;
-    await s.runtime.storeDelegatedReadSession({
-      contextId: BACKGROUND_CONTEXT_ID,
-      grantGeneration: 2,
-      allowedProtocols: s.f.allowedModules,
-      envelope: await sealDelegatedSessionForMachine({
-        ownerDid: owner,
-        machineId: s.runtime.machineId,
-        contextId: BACKGROUND_CONTEXT_ID,
-        grantGeneration: 2,
-        sessionPayload: s.f.sessionPayload,
-        machinePublicKeyJwk: key,
-      }),
-    });
+    await s.sealSession();
     workspace.start();
     const job = workspace.submit(
       owner,

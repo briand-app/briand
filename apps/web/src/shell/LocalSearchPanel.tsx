@@ -38,11 +38,9 @@ function readableText(hit: IndexHit): string {
 export function LocalSearchPanel({
   ownerDid,
   onOpenSource,
-  refresh,
 }: {
   ownerDid: string;
   onOpenSource?: (hit: IndexHit) => void;
-  refresh?: () => Promise<void>;
 }) {
   const [index, setIndex] = useState<LocalMemoryIndex>();
   const [query, setQuery] = useState('');
@@ -139,8 +137,7 @@ export function LocalSearchPanel({
     setRefreshing(true);
     setError('');
     try {
-      if (refresh) await refresh();
-      else await refreshBrowserIndex(index, ownerDid, { background: true });
+      await refreshBrowserIndex(index, ownerDid, { background: true });
       setRevision(value => value + 1);
     } catch (error) {
       setError(errorText(error));

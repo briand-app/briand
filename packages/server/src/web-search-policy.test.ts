@@ -1,27 +1,14 @@
 import test from 'node:test';
 import assert from 'node:assert/strict';
-import { generateKeyPairSync, sign } from 'node:crypto';
-import { createApp } from './app.js';
-import { InferenceAuth } from './inference-auth.js';
 import { InferenceTurns } from './inference-turns.js';
 import { GuardedInferenceProvider } from './policy.js';
-import { syntheticAccountGrant, syntheticAccountProof } from '@briand/shared/synthetic-account';
 import type { InferenceProvider, InferenceRequest, InferenceResult, InferenceTool } from './inference.js';
 import type { PolicyDecision, SafetyCheck } from './safety-classifier.js';
+import { inferenceResult } from './test-support/background-workspace-harness.js';
+import { createTestAppServer } from './test-support/http-test-harness.js';
 
 const usage = { promptTokens: 1, completionTokens: 1, totalTokens: 2 };
-const answer = (): InferenceResult => ({
-  content: 'A checked answer.',
-  model: 'synthetic',
-  reasoningDetails: [],
-  actions: [],
-  subagents: [],
-  toolRuns: [],
-  generationIds: [],
-  usage,
-  durationMs: 1,
-  finishReason: 'stop',
-});
+const answer = (): InferenceResult => inferenceResult('A checked answer.', { model: 'synthetic', usage });
 const verdict = (allowed = true): PolicyDecision => ({
   allowed,
   categories: allowed ? [] : ['prompt-injection'],
@@ -50,8 +37,6 @@ async function harness(options: {
   execute: InferenceTool['execute'];
   run?: (input: InferenceRequest) => Promise<InferenceResult>;
 }) {
-  const origin = 'http://localhost:5173';
-  const auth = new InferenceAuth({ audience: origin });
   const turns = new InferenceTurns(5000, 1000);
   const checks: SafetyCheck[] = [];
   let factories = 0,
@@ -76,44 +61,19 @@ async function harness(options: {
       return options.check ? options.check(input) : verdict();
     },
   });
-  const app = createApp({
-    auth,
+  const started = await createTestAppServer({
     inference: guarded,
     turns,
-    origin,
+    timeoutMs: 5000,
     searchTools: () => {
       factories++;
       return [{ definition: searchDefinition, execute: options.execute }];
     },
   });
-  const server = app.listen(0, '127.0.0.1');
-  await new Promise<void>(resolve => server.once('listening', resolve));
-  const url = `http://127.0.0.1:${(server.address() as { port: number }).port}`;
-  let cookie = '';
-  const request = async (path: string, body?: unknown) => {
-    const response = await fetch(url + path, {
-      method: body === undefined ? 'GET' : 'POST',
-      headers: { origin, 'content-type': 'application/json', ...(cookie ? { cookie } : {}) },
-      ...(body === undefined ? {} : { body: JSON.stringify(body) }),
-      signal: AbortSignal.timeout(5000),
-    });
-    const updated = response.headers.getSetCookie().find(value => value.startsWith('enbox_inference_v2='));
-    if (updated) cookie = updated.split(';')[0];
-    return response;
-  };
-  const { privateKey, publicKey } = generateKeyPairSync('ed25519');
-  const delegateDid =
-    'did:jwk:' + Buffer.from(JSON.stringify(publicKey.export({ format: 'jwk' }))).toString('base64url');
-  const challenge = await (await request('/api/auth/challenge', {})).json();
-  const proof = await syntheticAccountProof(
-    challenge,
-    delegateDid,
-    await syntheticAccountGrant(delegateDid),
-    async data => sign(null, data, privateKey),
-  );
-  assert.equal((await request('/api/auth/session', proof)).status, 200);
+  const client = started.browser();
+  await client.login();
   return {
-    request,
+    request: client.request,
     checks,
     get factories() {
       return factories;
@@ -123,8 +83,8 @@ async function harness(options: {
     },
     async close() {
       turns.closeAll();
-      server.closeAllConnections();
-      await new Promise<void>((resolve, reject) => server.close(error => (error ? reject(error) : resolve())));
+      started.server.closeAllConnections();
+      await started.close();
     },
   };
 }

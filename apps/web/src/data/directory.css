@@ -43,6 +43,7 @@
   border-radius: 12px;
   background: transparent;
   width: 100%;
+  min-height: 42px;
   display: flex;
   text-align: left;
   align-items: center;
@@ -52,6 +53,9 @@
   color: var(--ink-3);
   font: inherit;
   transition: background .15s, box-shadow .15s;
+}
+.directory-module > svg {
+  color: var(--ink-3);
 }
 .directory-module:hover {
   background: var(--hover-wash);
@@ -124,6 +128,7 @@
 }
 .capture-policy {
   display: flex;
+  justify-content: space-between;
   gap: 12px;
   align-items: center;
   padding: 14px 16px;
@@ -195,37 +200,6 @@
   }
 }
 
-@media (max-width: 760px) {
-  .directory-layout {
-    display: block;
-  }
-  .module-directory {
-    border-right: 0;
-    border-bottom: 1px solid var(--line);
-    max-height: 240px;
-  }
-  .module-detail {
-    padding: 18px 14px;
-  }
-  .module-detail-heading {
-    gap: 12px;
-  }
-  .module-detail-heading h2 {
-    font-size: 23px;
-  }
-  .capture-policy {
-    flex-direction: column;
-    align-items: stretch;
-    gap: 8px;
-    padding: 12px 14px;
-  }
-  .capture-policy select {
-    max-width: 100%;
-    width: 100%;
-    font-size: 16px;
-  }
-}
-
 .directory-tools {
   display: flex;
   align-items: center;
@@ -252,15 +226,6 @@
   padding: 8px;
   color: var(--ink-3);
 }
-.directory-module {
-  min-height: 42px;
-}
-.directory-module > svg {
-  color: var(--ink-3);
-}
-.capture-policy {
-  justify-content: space-between;
-}
 .directory-page .data-access {
   min-height: 150px;
   padding: 22px 14px;
@@ -268,6 +233,7 @@
 
 @media (max-width: 760px) {
   .directory-layout {
+    display: block;
     min-height: 0;
   }
   .directory-layout:not(.detail-open) .module-detail,
@@ -275,8 +241,29 @@
     display: none;
   }
   .module-directory {
-    max-height: none;
+    border-right: 0;
     border-bottom: 0;
+    max-height: none;
+  }
+  .module-detail {
+    padding: 18px 14px;
+  }
+  .module-detail-heading {
+    gap: 12px;
+  }
+  .module-detail-heading h2 {
+    font-size: 23px;
+  }
+  .capture-policy {
+    flex-direction: column;
+    align-items: stretch;
+    gap: 8px;
+    padding: 12px 14px;
+  }
+  .capture-policy select {
+    max-width: 100%;
+    width: 100%;
+    font-size: 16px;
   }
   .directory-return {
     display: inline-flex;

@@ -1,6 +1,6 @@
 import assert from 'node:assert/strict';
 import test from 'node:test';
-import { extractSessionMarkers, selectWorkerConstraintMemories } from '@briand/shared/session-markers';
+import { extractSessionMarkers } from '@briand/shared/session-markers';
 
 test('extractSessionMarkers deterministically parses Decision/Preference/Constraint/Correction lines and drops credentials', async () => {
   const input = [
@@ -36,50 +36,4 @@ test('extractSessionMarkers deterministically parses Decision/Preference/Constra
   assert.equal(first.markers[2].category, 'preference');
 
   assert.equal(first.markers[3].kind, 'fact');
-});
-
-test('selectWorkerConstraintMemories includes confirmed agent rules and user unreviewed rules while excluding unreviewed agent proposals and superseded items', () => {
-  const memories = [
-    {
-      id: 'old-budget',
-      content: 'Keep remodel budget under $9,000.',
-      category: 'project',
-      kind: 'constraint' as const,
-      status: 'confirmed' as const,
-      originClass: 'user' as const,
-      slotKey: 'remodel:budget',
-    },
-    {
-      id: 'new-budget',
-      content: 'Keep remodel budget under $12,000.',
-      category: 'project',
-      kind: 'constraint' as const,
-      status: 'unreviewed' as const,
-      originClass: 'user' as const,
-      slotKey: 'remodel:budget',
-      supersedesId: 'old-budget',
-    },
-    {
-      id: 'confirmed-agent-dec',
-      content: 'Use 1/2-inch cement backer board behind shower tile.',
-      category: 'project',
-      kind: 'decision' as const,
-      status: 'confirmed' as const,
-      originClass: 'agent' as const,
-    },
-    {
-      id: 'unreviewed-agent-dec',
-      content: 'Switch plumber to an unverified vendor.',
-      category: 'project',
-      kind: 'decision' as const,
-      status: 'unreviewed' as const,
-      originClass: 'agent' as const,
-    },
-  ];
-
-  const selected = selectWorkerConstraintMemories(memories);
-  assert.deepEqual(
-    selected.map(item => item.id),
-    ['new-budget', 'confirmed-agent-dec'],
-  );
 });

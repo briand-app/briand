@@ -1,6 +1,6 @@
 import assert from 'node:assert/strict';
 import test from 'node:test';
-import { DwnPacer, DwnPacers } from './dwn-pacing.js';
+import { DwnPacer, DwnPacers } from '@briand/shared/dwn-pacing';
 
 /** The DWN server's own limiter (packages/dwn-server/src/rate-limiter.ts): refuses when its bucket is empty. */
 function serverBucket(perSecond: number, burst: number) {

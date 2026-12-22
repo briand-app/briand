@@ -6,7 +6,7 @@ import { extname, join, resolve, sep } from 'node:path';
 
 // A real origin serves the production build. Changing only the worker bytes
 // lets the browser exercise install/wait/activate instead of mocking its APIs.
-const sourceDirectory = resolve('dist');
+const sourceDirectory = resolve('apps/web/dist');
 let directory = '';
 const contentTypes: Record<string, string> = {
   '.html': 'text/html; charset=utf-8',
@@ -126,7 +126,7 @@ test('offline reload restores the cached shell while network-dependent operation
   await openControlled(page);
   const cached = (await cacheKeys(page)).flatMap(cache => cache.urls);
   expect(cached.some(url => new URL(url).pathname === '/index.html')).toBe(true);
-  expect(cached.some(url => /\/assets\/index-.*\.js$/.test(new URL(url).pathname))).toBe(true);
+  expect(cached.some(url => /\/assets\/main-.*\.js$/.test(new URL(url).pathname))).toBe(true);
   await context.setOffline(true);
   await page.reload({ waitUntil: 'domcontentloaded' });
   await expect(page.getByRole('heading', { name: 'Hi, I’m Briand.' })).toBeVisible();
@@ -140,7 +140,7 @@ test('offline reload restores the cached shell while network-dependent operation
     }
   });
   expect(apiAvailable).toBe(false);
-  await expect(page.getByRole('button', { name: 'Connect without an invite', exact: true })).toBeVisible();
+  await expect(page.getByRole('button', { name: 'Sign in with Enbox Wallet', exact: true })).toBeVisible();
   await context.setOffline(false);
 });
 
@@ -216,13 +216,17 @@ test('Enbox DRL requests are handled by the service worker without resolving the
   expect(drlCache?.urls || []).toEqual([]);
 });
 
-test('a waiting update preserves the current worker and draft until the app approves activation', async ({ page }) => {
+test('a waiting update preserves the current worker and in-flight work until the app approves activation', async ({
+  page,
+}) => {
   await openControlled(page);
   await page.evaluate(() => {
     (window as any).__initialController = navigator.serviceWorker.controller;
     (window as any).__pageMarker = 'keep-this-document';
   });
-  await page.getByRole('textbox', { name: 'Message Briand' }).fill('Do not lose my unfinished draft.');
+  // Enter wallet connecting phase so updateBlocked prevents activating a waiting SW mid-flow.
+  await page.getByRole('button', { name: 'Sign in with Enbox Wallet', exact: true }).click();
+  await expect(page.getByRole('button', { name: 'Cancel', exact: true }).or(page.getByRole('dialog'))).toBeVisible();
   workerRevision++;
   await page.evaluate(async () => {
     const registration = await navigator.serviceWorker.getRegistration('/');
@@ -231,16 +235,15 @@ test('a waiting update preserves the current worker and draft until the app appr
   await expect
     .poll(() => page.evaluate(async () => !!(await navigator.serviceWorker.getRegistration('/'))?.waiting))
     .toBe(true);
-  await expect(page.getByRole('button', { name: 'Update app', exact: true })).toBeVisible();
-  await expect(page.getByRole('button', { name: 'Update app', exact: true })).toBeDisabled();
+  await expect(page.getByRole('button', { name: 'Update now', exact: true })).toBeVisible();
+  await expect(page.getByRole('button', { name: 'Update now', exact: true })).toBeDisabled();
   expect(await page.evaluate(() => navigator.serviceWorker.controller === (window as any).__initialController)).toBe(
     true,
   );
   expect(await page.evaluate(() => (window as any).__pageMarker)).toBe('keep-this-document');
-  await expect(page.getByRole('textbox', { name: 'Message Briand' })).toHaveValue('Do not lose my unfinished draft.');
-  await page.getByRole('textbox', { name: 'Message Briand' }).fill('');
-  await expect(page.getByRole('button', { name: 'Update app', exact: true })).toBeEnabled();
-  await Promise.all([page.waitForEvent('load'), page.getByRole('button', { name: 'Update app', exact: true }).click()]);
+  await page.keyboard.press('Escape');
+  await expect(page.getByRole('button', { name: 'Update now', exact: true })).toBeEnabled();
+  await Promise.all([page.waitForEvent('load'), page.getByRole('button', { name: 'Update now', exact: true }).click()]);
   await expect(page.getByRole('heading', { name: 'Hi, I’m Briand.' })).toBeVisible();
   expect(await page.evaluate(() => (window as any).__pageMarker)).toBeUndefined();
   expect(await page.evaluate(async () => !!(await navigator.serviceWorker.getRegistration('/'))?.waiting)).toBe(false);

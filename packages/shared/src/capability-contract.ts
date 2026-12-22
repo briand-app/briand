@@ -51,8 +51,10 @@ export interface SpiffeActorProvenance {
   recordedAt: string;
 }
 
-export async function sha256Hex(value: string): Promise<string> {
-  const digest = new Uint8Array(await crypto.subtle.digest('SHA-256', new TextEncoder().encode(value)));
+export async function sha256Hex(value: string | Uint8Array | undefined): Promise<string> {
+  const bytes =
+    value === undefined ? new Uint8Array(0) : typeof value === 'string' ? new TextEncoder().encode(value) : value;
+  const digest = new Uint8Array(await crypto.subtle.digest('SHA-256', bytes as BufferSource));
   return Array.from(digest, byte => byte.toString(16).padStart(2, '0')).join('');
 }
 
@@ -229,15 +231,6 @@ export interface UserCapabilitySpec {
   updatedAt: string;
 }
 
-export interface PeerCredentials {
-  pid: number;
-  uid: number;
-  gid: number;
-  cgroupPath: string;
-  /** Set only when kernel procfs Unix-socket peer fd inspection proves the peer belongs to this spawned lot slot. */
-  verifiedSocketSlotIndex?: number;
-}
-
 /**
  * SPIRE-style Workload Registration Entry binding a Parent Coordinator SPIFFE ID
  * and kernel/DWN selectors to a Worker Node's SPIFFE ID and allowed capabilities.
@@ -303,16 +296,6 @@ export function connectorLineageGeneration(
   return entry.lineageGeneration ?? entry.grantGeneration;
 }
 
-export interface WorkloadAttestationResult {
-  attested: boolean;
-  spiffeId?: string;
-  parentSpiffeId?: string;
-  registrationEntryId?: string;
-  attestationSelector?: string;
-  slotIndex?: number;
-  reason?: string;
-}
-
 export function assertValidConnectorClientId(clientId: string): string {
   if (typeof clientId !== 'string' || !CONNECTOR_CLIENT_ID_PATTERN.test(clientId) || clientId.includes('..')) {
     throw new Error('Invalid connector clientId for SPIFFE ID; expected 1-64 lowercase [a-z0-9._-] characters.');
@@ -338,62 +321,6 @@ export function buildConnectorSpiffeId(ownerHash: string, clientId: string): str
   if (!/^[a-f0-9]{16,64}$/.test(ownerHash)) throw new Error('Invalid owner hash for SPIFFE ID.');
   const validClient = assertValidConnectorClientId(clientId);
   return `spiffe://${SPIFFE_TRUST_DOMAIN}/owner/${ownerHash}/connector/${validClient}`;
-}
-
-/** Verifies Linux kernel SO_PEERCRED + /proc/<pid>/cgroup selector for a Worker lot,
- * optionally matching against a SPIRE WorkloadRegistrationEntry. */
-export function attestWorkloadSocket(
-  peer: PeerCredentials,
-  expectedSlotIndex: number,
-  ownerHash: string,
-  workerDid: string,
-  registrationEntry?: WorkloadRegistrationEntry,
-): WorkloadAttestationResult {
-  if (!Number.isSafeInteger(peer.pid) || peer.pid <= 0 || !Number.isSafeInteger(peer.uid) || peer.uid < 0) {
-    return { attested: false, reason: 'Invalid kernel SO_PEERCRED process credentials.' };
-  }
-  if (peer.verifiedSocketSlotIndex !== undefined && peer.verifiedSocketSlotIndex !== expectedSlotIndex) {
-    return {
-      attested: false,
-      reason: `Kernel procfs Unix-socket peer belongs to slot ${peer.verifiedSocketSlotIndex}, not expected slot ${expectedSlotIndex}.`,
-    };
-  }
-  const expectedSegment = `/lots/slot-${String(expectedSlotIndex).padStart(2, '0')}`;
-  const cgroupMatches = typeof peer.cgroupPath === 'string' && peer.cgroupPath.includes(expectedSegment);
-  const procfsSocketMatches = peer.verifiedSocketSlotIndex === expectedSlotIndex;
-  if (!cgroupMatches && !procfsSocketMatches) {
-    return {
-      attested: false,
-      reason: `Process cgroup "${peer.cgroupPath}" does not match expected lot selector "${expectedSegment}".`,
-    };
-  }
-  const spiffeId = buildWorkerSpiffeId(ownerHash, expectedSlotIndex, workerDid);
-  if (registrationEntry) {
-    const entrySelectorMatches =
-      (typeof peer.cgroupPath === 'string' && peer.cgroupPath.includes(registrationEntry.selectors.cgroupPath)) ||
-      (procfsSocketMatches && registrationEntry.slotIndex === expectedSlotIndex);
-    if (
-      registrationEntry.slotIndex !== expectedSlotIndex ||
-      registrationEntry.workerDid !== workerDid ||
-      registrationEntry.spiffeId !== spiffeId ||
-      !entrySelectorMatches
-    ) {
-      return {
-        attested: false,
-        reason: `Workload does not match SPIRE registration entry "${registrationEntry.entryId}".`,
-      };
-    }
-  }
-  return {
-    attested: true,
-    slotIndex: expectedSlotIndex,
-    spiffeId,
-    parentSpiffeId: registrationEntry?.parentSpiffeId ?? buildCoordinatorSpiffeId(ownerHash),
-    registrationEntryId: registrationEntry?.entryId,
-    attestationSelector: cgroupMatches
-      ? `cgroup:${expectedSegment}`
-      : `procfs-unix-peer:slot-${String(expectedSlotIndex).padStart(2, '0')}`,
-  };
 }
 
 export function toBase64Url(bytes: Uint8Array): string {
@@ -436,7 +363,7 @@ export async function generateEd25519KeyPair(): Promise<{
 
 const svidVerifyKeyCache = new Map<string, Promise<CryptoKey>>();
 
-function getCachedEd25519VerifyKey(x: string): Promise<CryptoKey> {
+export function getCachedEd25519VerifyKey(x: string): Promise<CryptoKey> {
   let cached = svidVerifyKeyCache.get(x);
   if (!cached) {
     if (svidVerifyKeyCache.size >= 256) {
@@ -641,28 +568,6 @@ export function extractEd25519PublicKeyFromDidJwk(did: string): { kty: 'OKP'; cr
   } catch {
     return null;
   }
-}
-
-export async function signWorkerProposal(
-  input: {
-    proposalId: string;
-    runId: string;
-    workerDid: string;
-    slotIndex: number;
-    targetProtocol: string;
-    targetPath: string;
-    recordData: Record<string, unknown>;
-  },
-  privateKeyOrJwk: CryptoKey | JsonWebKey,
-): Promise<string> {
-  const privKey =
-    privateKeyOrJwk instanceof CryptoKey
-      ? privateKeyOrJwk
-      : await crypto.subtle.importKey('jwk', privateKeyOrJwk, { name: 'Ed25519' }, false, ['sign']);
-  const sig = new Uint8Array(
-    await crypto.subtle.sign('Ed25519', privKey, canonicalProposalSignBytes(input) as BufferSource),
-  );
-  return toBase64Url(sig);
 }
 
 export async function verifyWorkerProposalSignature(input: {

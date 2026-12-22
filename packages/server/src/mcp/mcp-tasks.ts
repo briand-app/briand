@@ -1,7 +1,13 @@
-import { createHmac, timingSafeEqual } from 'node:crypto';
 import type { BackgroundJob } from '@briand/shared/background-jobs';
 import { isRecord } from '@briand/shared/record-schema';
 import { resultText, statusSentence } from './presentation.js';
+import {
+  decodeBase64UrlJson,
+  encodeSignedHandle,
+  hmacBase64Url,
+  safeMacEqual,
+  splitSignedHandle,
+} from './signed-handle.js';
 
 export const MCP_TASKS_EXTENSION = 'io.modelcontextprotocol/tasks';
 export const DEFAULT_MCP_TASK_TTL_MS = 3_600_000;
@@ -197,39 +203,28 @@ export interface MrtrRequestStatePayload {
 }
 
 export function signMrtrRequestState(secret: string, payload: MrtrRequestStatePayload): string {
-  const encoded = Buffer.from(JSON.stringify(payload), 'utf8').toString('base64url');
-  const sig = createHmac('sha256', secret).update(`mrtr-v1:${encoded}`, 'utf8').digest('base64url');
-  return `${encoded}.${sig}`;
+  return encodeSignedHandle('', payload, encoded => hmacBase64Url(secret, `mrtr-v1:${encoded}`));
 }
 
 export function verifyMrtrRequestState(secret: string, token: unknown): MrtrRequestStatePayload | undefined {
-  if (typeof token !== 'string' || !token || token.length > 4096) return undefined;
-  const dot = token.indexOf('.');
-  if (dot <= 0 || token.indexOf('.', dot + 1) !== -1) return undefined;
-  const encoded = token.slice(0, dot);
-  const sig = token.slice(dot + 1);
-  if (!encoded || !sig) return undefined;
-  const expected = createHmac('sha256', secret).update(`mrtr-v1:${encoded}`, 'utf8').digest('base64url');
-  const sigBuf = Buffer.from(sig, 'utf8');
-  const expBuf = Buffer.from(expected, 'utf8');
-  if (sigBuf.length !== expBuf.length || !timingSafeEqual(sigBuf, expBuf)) return undefined;
-  try {
-    const parsed = JSON.parse(Buffer.from(encoded, 'base64url').toString('utf8')) as Record<string, unknown>;
-    if (
-      typeof parsed.continuationKey !== 'string' ||
-      typeof parsed.jobId !== 'string' ||
-      typeof parsed.decisionType !== 'string' ||
-      typeof parsed.decisionRound !== 'string'
-    ) {
-      return undefined;
-    }
-    return {
-      continuationKey: parsed.continuationKey,
-      jobId: parsed.jobId,
-      decisionType: parsed.decisionType,
-      decisionRound: parsed.decisionRound,
-    };
-  } catch {
+  const parts = splitSignedHandle(token, { maxLength: 4096, trim: false });
+  if (!parts) return undefined;
+  const expected = hmacBase64Url(secret, `mrtr-v1:${parts.encoded}`);
+  if (!safeMacEqual(parts.mac, expected)) return undefined;
+  const parsed = decodeBase64UrlJson(parts.encoded);
+  if (
+    !parsed ||
+    typeof parsed.continuationKey !== 'string' ||
+    typeof parsed.jobId !== 'string' ||
+    typeof parsed.decisionType !== 'string' ||
+    typeof parsed.decisionRound !== 'string'
+  ) {
     return undefined;
   }
+  return {
+    continuationKey: parsed.continuationKey,
+    jobId: parsed.jobId,
+    decisionType: parsed.decisionType,
+    decisionRound: parsed.decisionRound,
+  };
 }

@@ -7,9 +7,8 @@ import {
   randomUUID,
   timingSafeEqual,
 } from 'node:crypto';
-import { chmodSync, mkdirSync } from 'node:fs';
-import { dirname } from 'node:path';
-import { DatabaseSync } from 'node:sqlite';
+import type { DatabaseSync } from 'node:sqlite';
+import { openSecureSqliteDatabase } from './sqlite.js';
 import { canonicalJson } from '@briand/shared/record-schema';
 import { OwnerChangeListeners } from './change-feed.js';
 import {
@@ -134,15 +133,8 @@ export class BackgroundJobLedger {
     if (secret.byteLength < 32) throw new Error('Background job encryption requires a secret of at least 32 bytes.');
     this.key = Buffer.from(hkdfSync('sha256', secret, 'enbox-background-jobs-v1', 'payload encryption', 32));
     this.now = options.now ?? Date.now;
-    if (options.path !== ':memory:') mkdirSync(dirname(options.path), { recursive: true, mode: 0o700 });
-    this.db = new DatabaseSync(options.path);
-    if (options.path !== ':memory:') chmodSync(options.path, 0o600);
+    this.db = openSecureSqliteDatabase(options.path, { synchronous: 'NORMAL' });
     this.db.exec(`
-      PRAGMA journal_mode = WAL;
-      PRAGMA synchronous = NORMAL;
-      PRAGMA busy_timeout = 5000;
-      PRAGMA foreign_keys = ON;
-      PRAGMA secure_delete = ON;
       CREATE TABLE IF NOT EXISTS background_forgotten_sources (owner_did TEXT NOT NULL, digest TEXT NOT NULL, PRIMARY KEY(owner_did,digest));
       CREATE TABLE IF NOT EXISTS background_jobs (
         id TEXT PRIMARY KEY, owner_did TEXT NOT NULL, kind TEXT NOT NULL,

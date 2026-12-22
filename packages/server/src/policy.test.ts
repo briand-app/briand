@@ -4,12 +4,12 @@ import { GuardedInferenceProvider } from './policy.js';
 import {
   addUsage,
   InferenceError,
-  type InferenceProvider,
+  type InferenceEvent,
   type InferenceRequest,
   type InferenceResult,
-  type InferenceEvent,
 } from './inference.js';
 import type { SafetyCheck, PolicyDecision } from './safety-classifier.js';
+import { createStubInference, generateResult, inferenceResult } from './test-support/background-workspace-harness.js';
 const usage = { promptTokens: 2, completionTokens: 1, totalTokens: 3 };
 const verdict = (allowed = true): PolicyDecision => ({
   allowed,
@@ -19,34 +19,24 @@ const verdict = (allowed = true): PolicyDecision => ({
   version: 'test-policy',
   durationMs: 1,
 });
-const answer = (content = 'A useful answer.'): InferenceResult => ({
-  content,
-  reasoningDetails: [],
-  subagents: [],
-  actions: [],
-  toolRuns: [],
-  usage,
-  model: 'answer-model',
-  generationIds: ['generation'],
-  durationMs: 1,
-  finishReason: 'stop',
-});
+const answer = (content = 'A useful answer.'): InferenceResult =>
+  inferenceResult(content, { usage, model: 'answer-model', generationIds: ['generation'] });
 function setup(
   check: (input: SafetyCheck) => Promise<PolicyDecision>,
   run?: (input: InferenceRequest) => Promise<InferenceResult>,
 ) {
   const received: InferenceRequest[] = [];
   const events: InferenceEvent[] = [];
-  const provider: InferenceProvider = {
+  const provider = createStubInference({
     model: 'answer-model',
     async run(input) {
       received.push(input);
       return run ? run(input) : answer();
     },
     async generate() {
-      return { content: '{"memories":[]}', reasoningDetails: [], usage, finishReason: 'stop' };
+      return generateResult('{"memories":[]}', { usage });
     },
-  };
+  });
   const guarded = new GuardedInferenceProvider(provider, { check }, ['protected-service-secret-12345']);
   return {
     guarded,
@@ -301,12 +291,8 @@ test('approved outputs preserve usage and are released only after successful rev
 
 test('memory reasoning and provider metadata cannot leak service secrets outside the guard', async () => {
   const h = setup(async () => verdict());
-  h.provider.generate = async () => ({
-    content: '{"memories":[]}',
-    reasoningDetails: [{ text: 'protected-service-secret-12345' }],
-    usage,
-    finishReason: 'stop',
-  });
+  h.provider.generate = async () =>
+    generateResult('{"memories":[]}', { reasoningDetails: [{ text: 'protected-service-secret-12345' }], usage });
   await assert.rejects(
     h.guarded.generate({ system: 'Trusted memory extraction.', prompt: 'Benign source.' }),
     (error: any) => {
@@ -573,13 +559,12 @@ test('Phase 4 app-code output screening omits bulky reasoningDetails from classi
     seenStages.push({ stage: input.stage, content: input.content });
     return verdict(true);
   });
-  h.provider.generate = async () => ({
-    content: '{"tsx":"export default function App(){return <main>Hi</main>}","css":""}',
-    reasoningDetails: [{ type: 'reasoning.text', text: 'LARGE_REASONING_TRACE_OMITTED_FROM_CLASSIFIER' }],
-    usage,
-    generationId: 'gen-ok',
-    finishReason: 'stop',
-  });
+  h.provider.generate = async () =>
+    generateResult('{"tsx":"export default function App(){return <main>Hi</main>}","css":""}', {
+      reasoningDetails: [{ type: 'reasoning.text', text: 'LARGE_REASONING_TRACE_OMITTED_FROM_CLASSIFIER' }],
+      usage,
+      generationId: 'gen-ok',
+    });
   const ok = await h.guarded.generate({ purpose: 'app-code', system: 'Build.', prompt: 'Spec with sample data' });
   assert.match(ok.content, /export default function App/);
   assert.deepEqual(
@@ -601,13 +586,12 @@ test('Phase 4 app-code output screening omits bulky reasoningDetails from classi
 
   // Secret hidden inside reasoningDetails is STILL deterministically blocked before returning.
   seenStages.length = 0;
-  h.provider.generate = async () => ({
-    content: '{"tsx":"export default function App(){return null}","css":""}',
-    reasoningDetails: [{ type: 'reasoning.text', text: 'leaked protected-service-secret-12345 inside reasoning' }],
-    usage,
-    generationId: 'gen-secret',
-    finishReason: 'stop',
-  });
+  h.provider.generate = async () =>
+    generateResult('{"tsx":"export default function App(){return null}","css":""}', {
+      reasoningDetails: [{ type: 'reasoning.text', text: 'leaked protected-service-secret-12345 inside reasoning' }],
+      usage,
+      generationId: 'gen-secret',
+    });
   await assert.rejects(
     h.guarded.generate({ purpose: 'app-code', system: 'Build.', prompt: 'Spec' }),
     (err: unknown) => err instanceof InferenceError && err.code === 'INFERENCE_POLICY_BLOCKED' && err.status === 403,
@@ -620,15 +604,10 @@ test('Phase 4 app-code output screening omits bulky reasoningDetails from classi
 });
 
 test('GuardedInferenceProvider preserves INFERENCE_TIMEOUT and coarse tool telemetry without blaming safety', async () => {
-  const provider: InferenceProvider = {
-    model: 'test-model',
+  const provider = createStubInference({
     run: async () => {
       const err = new InferenceError('The model took too long. Please try again.', 408, 'INFERENCE_TIMEOUT');
-      err.partialResult = {
-        content: 'unscreened text must be stripped',
-        reasoningDetails: [],
-        subagents: [],
-        actions: [],
+      err.partialResult = inferenceResult('unscreened text must be stripped', {
         toolRuns: [
           {
             id: 'call-1',
@@ -640,21 +619,15 @@ test('GuardedInferenceProvider preserves INFERENCE_TIMEOUT and coarse tool telem
           },
         ],
         sources: [],
-        model: 'test-model',
         durationMs: 240_000,
         usage: { promptTokens: 100, completionTokens: 20, totalTokens: 120 },
         generationIds: ['gen-1'],
         finishReason: '',
-      };
+      });
       throw err;
     },
-    generate: async () => ({
-      content: '',
-      reasoningDetails: [],
-      usage: { promptTokens: 0, completionTokens: 0, totalTokens: 0 },
-      finishReason: 'stop',
-    }),
-  };
+    generate: async () => generateResult('', { usage: { promptTokens: 0, completionTokens: 0, totalTokens: 0 } }),
+  });
   const guarded = new GuardedInferenceProvider(provider, {
     check: async () => ({
       allowed: true,
@@ -747,12 +720,8 @@ test('routine execution isolates collections in context stage, quarantines injec
   assert.deepEqual(h.received[0].routineContext?.collections, []);
 
   seenChecks.length = 0;
-  h.provider.generate = async () => ({
-    content: '{"triggered":true,"headline":"Ok","summary":"All clear","markdown":"Done"}',
-    reasoningDetails: [],
-    usage,
-    finishReason: 'stop',
-  });
+  h.provider.generate = async () =>
+    generateResult('{"triggered":true,"headline":"Ok","summary":"All clear","markdown":"Done"}', { usage });
   await h.guarded.generate({ purpose: 'routine', system: 'Routine.', prompt: 'Records.' });
   assert.deepEqual(
     seenChecks.map(c => c.stage),

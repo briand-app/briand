@@ -7,7 +7,7 @@ import type { ModuleProposalCheckpoint } from '@briand/shared/module-proposal';
 import type { AssistantTurnTrace, TraceReferencedRecord, TurnPassTrace } from '@briand/shared/traces';
 import type { JobExecutionContext, JobOutcome, JobWaitError } from '../background-job-runner.js';
 import type { BackgroundWorkspace } from '../background-workspace.js';
-import type { CaptureInput, CaptureRunOptions } from '../capture-service.js';
+import type { CaptureInput, CaptureRunOptions } from '../capture/index.js';
 import type { CodeSandboxRunner } from '../code-sandbox.js';
 import type { ImageGenerator } from '../image-generation.js';
 import type { InferenceResult, InferenceTool } from '../inference.js';

@@ -29,7 +29,6 @@ export {
   type MemoryMcpDataStore,
   MemoryMcpError,
   type MemoryMcpServerOptions,
-  mergeSessionIntoList,
   normalizeSearchHandleTarget,
   type SearchRecordHandleTarget,
   scrubSecretFields,

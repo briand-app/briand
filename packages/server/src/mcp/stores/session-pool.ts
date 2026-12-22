@@ -17,7 +17,7 @@ import { internalWorkspaceBundle } from '@briand/shared/workspace-protocol';
 import { normalizeDwnEndpoints, resolveOwnerDwnEndpoints } from '../../dwn-endpoints.js';
 import { PublicDwnRpcClient } from '../../dwn-rpc-client.js';
 import { ALL_SERVER_DIRECTORY_BUNDLES, typedProtocol } from '../../protocols.js';
-import type { SealedDelegatePayload, WorkloadKeySealer } from '../../wallet-oauth/workload-sealer.js';
+import type { SealedDelegatePayload } from '../../wallet-oauth/workload-sealer.js';
 import { MemoryMcpError } from '../server/types.js';
 
 interface CachedDelegateHandle {
@@ -38,7 +38,6 @@ const DEFAULT_CACHE_MAX_ENTRIES = 32;
 const DEFAULT_CACHE_TTL_MS = 5 * 60_000;
 
 export interface DelegatedDwnSessionPoolOptions {
-  sealer?: WorkloadKeySealer;
   defaultDwnEndpoints?: readonly string[];
   production?: boolean;
   didResolver?: ConnectAuthenticationResolver;

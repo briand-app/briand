@@ -171,16 +171,13 @@ function mountPublicMcpEndpoints(
     }
   });
 
-  const servePublicClaudeDesktopBundle = (req: Request, res: Response, ext: 'dxt' | 'mcpb') => {
+  app.get('/mcp/briand.mcpb', (req, res) => {
     const baseUrl = resolveSafeBaseUrl(oauthIssuer, req);
     if (!http.applyMcpCorsAndCheckOrigin(req, res)) return rejectDisallowedOrigin(res);
     http.checkMcpRateLimit(`mcp-bundle:${req.ip || 'unknown'}`, 30);
     const visibleTools = listVisibleMcpTools({ background: Boolean(options.background) });
-    return sendDesktopBundleZip(res, ext, buildClaudeDesktopBundleZip(baseUrl, ext, visibleTools));
-  };
-
-  app.get('/mcp/briand.mcpb', (req, res) => servePublicClaudeDesktopBundle(req, res, 'mcpb'));
-  app.get('/mcp/briand.dxt', (req, res) => servePublicClaudeDesktopBundle(req, res, 'dxt'));
+    return sendDesktopBundleZip(res, 'mcpb', buildClaudeDesktopBundleZip(baseUrl, 'mcpb', visibleTools));
+  });
 }
 
 function mountLegacyConnectorMcpEndpoints(

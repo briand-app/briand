@@ -5,7 +5,7 @@ import { APP_CACHE_PROTOCOL_URI, AppCacheProtocol, BRIAND_PROTOCOL_URI, BriandPr
 export const BACKGROUND_CONTEXT_ID = 'owner-background';
 export const WORKSPACE_PROTOCOL_URI = BRIAND_PROTOCOL_URI;
 export const APPS_PROTOCOL_URI = BRIAND_PROTOCOL_URI;
-export { APP_CACHE_PROTOCOL_URI, AppCacheProtocol, BRIAND_PROTOCOL_URI, BriandProtocol };
+export { APP_CACHE_PROTOCOL_URI, BriandProtocol };
 export const WorkspaceProtocol = BriandProtocol;
 export const PersonalAppsProtocol = BriandProtocol;
 

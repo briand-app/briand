@@ -1,7 +1,6 @@
-import { DatabaseSync, type StatementSync } from 'node:sqlite';
+import type { DatabaseSync, StatementSync } from 'node:sqlite';
 import { randomUUID } from 'node:crypto';
-import { mkdirSync, chmodSync } from 'node:fs';
-import { dirname } from 'node:path';
+import { openSecureSqliteDatabase } from './sqlite.js';
 import {
   FLEET_TIERS,
   isFleetTierId,
@@ -113,22 +112,10 @@ export class FleetLedger {
 
   constructor(options: { path: string; defaultTier?: FleetTierId; now?: () => number }) {
     this.databasePath = options.path;
-    if (options.path !== ':memory:') {
-      const dir = dirname(options.path);
-      mkdirSync(dir, { recursive: true, mode: 0o700 });
-      try {
-        chmodSync(dir, 0o700);
-      } catch {
-        /* Best-effort on non-POSIX filesystems */
-      }
-    }
-    this.db = new DatabaseSync(options.path);
+    this.db = openSecureSqliteDatabase(options.path, { secureDelete: false });
     this.now = options.now ?? Date.now;
     this.defaultTier = options.defaultTier ?? 'starter';
     this.db.exec(`
-      PRAGMA journal_mode = WAL;
-      PRAGMA busy_timeout = 5000;
-      PRAGMA foreign_keys = ON;
       CREATE TABLE IF NOT EXISTS fleet_machines (
         account_id TEXT PRIMARY KEY,
         tier TEXT NOT NULL,

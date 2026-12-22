@@ -1,161 +1,72 @@
-import type { ClipboardEvent, FormEvent, RefObject } from 'react';
 import { ArrowDown, ArrowUp, LoaderCircle, ShieldCheck, Square, X } from 'lucide-react';
-import AttachmentComposer, { AttachmentPicker } from './AttachmentComposer';
-import { describeBackgroundStage, type BackgroundSetupStage } from '../background-client';
-import type { FeedbackModalState } from '../shell/types';
+import { describeBackgroundStage } from '../background-client';
+import { browserData } from '../enbox-client';
+import { errorText } from '../error-text';
 import { isEntitlementErrorCode, isRenewalRequiredError, isTenantInactiveError } from '../shared/ui';
+import type { WorkspaceAppState } from '../shell/useWorkspaceApp';
 import { isVoiceCaptureSupported } from '../voice-capture';
-import {
-  VoiceDictationBar,
-  VoiceDictationButton,
-  VoiceDictationNotice,
-  type useVoiceDictation,
-} from '../voice/VoiceDictation';
+import { VoiceDictationBar, VoiceDictationButton, VoiceDictationNotice } from '../voice/VoiceDictation';
 import { VoiceModeButton } from '../voice/VoiceModeOverlay';
-import type { DraftAttachment, FailedTurnState } from './types';
-
-export interface ChatComposerProps {
-  composerRef: RefObject<HTMLTextAreaElement | null>;
-  ownerDid?: string;
-  selectedConversationId: string | null;
-  dataConnected: boolean;
-  needsRenewal: boolean;
-  serverStatusLoaded: boolean;
-  inferenceReady: boolean;
-  speechReady?: boolean;
-  ttsReady?: boolean;
-  backgroundConnecting: boolean;
-  backgroundStage?: BackgroundSetupStage;
-  pendingSync?: number;
-  hasShownMessages: boolean;
-  hasMessageAttachments: boolean;
-  showScroll: boolean;
-  error: string;
-  errorCode?: string;
-  failedTurn: FailedTurnState | null;
-  shareBanner: string;
-  draft: string;
-  draftAttachments: DraftAttachment[];
-  attachmentsAllowed: boolean;
-  enablingAttachments: boolean;
-  removingAttachment: string | null;
-  draggingFiles: boolean;
-  busy: boolean;
-  hasConversationWork: boolean;
-  loadingChat: boolean;
-  stopping: boolean;
-  steerBusy: boolean;
-  canSteer: boolean;
-  canEditLastUser: boolean;
-  voice: ReturnType<typeof useVoiceDictation>;
-  onScrollToBottom: () => void;
-  onDisconnect: () => void;
-  onRenewBrowser: () => void;
-  onOpenSettings: () => void;
-  onOpenFeedback: (modal: FeedbackModalState) => void;
-  onReloadConversation: (conversationId: string) => void;
-  onDismissError: () => void;
-  onEnableAttachments: () => void;
-  onDismissShareBanner: () => void;
-  onDraftChange: (value: string) => void;
-  onPasteFiles: (event: ClipboardEvent<HTMLTextAreaElement>) => void;
-  onAddFiles: (files: File[]) => void;
-  onRemoveAttachment: (uploadId: string) => void;
-  onQuickCapture: () => void;
-  onSubmit: (event?: FormEvent) => void;
-  onSendSteering: () => void;
-  onStopTurn: () => void;
-  onEditLastUser: () => void;
-  onOpenVoiceMode: () => void;
-  onSyncPending: () => void;
-}
+import AttachmentComposer, { AttachmentPicker } from './AttachmentComposer';
 
 export function ChatComposer({
-  composerRef,
-  ownerDid,
-  selectedConversationId,
-  dataConnected,
-  needsRenewal,
-  serverStatusLoaded,
-  inferenceReady,
-  speechReady,
-  ttsReady,
-  backgroundConnecting,
-  backgroundStage,
-  pendingSync,
-  hasShownMessages,
+  app,
   hasMessageAttachments,
-  showScroll,
-  error,
-  errorCode,
-  failedTurn,
-  shareBanner,
-  draft,
-  draftAttachments,
-  attachmentsAllowed,
-  enablingAttachments,
-  removingAttachment,
-  draggingFiles,
-  busy,
-  hasConversationWork,
-  loadingChat,
-  stopping,
-  steerBusy,
-  canSteer,
-  canEditLastUser,
-  voice,
-  onScrollToBottom,
-  onDisconnect,
-  onRenewBrowser,
-  onOpenSettings,
-  onOpenFeedback,
-  onReloadConversation,
-  onDismissError,
-  onEnableAttachments,
-  onDismissShareBanner,
-  onDraftChange,
-  onPasteFiles,
-  onAddFiles,
-  onRemoveAttachment,
-  onQuickCapture,
-  onSubmit,
-  onSendSteering,
-  onStopTurn,
-  onEditLastUser,
-  onOpenVoiceMode,
-  onSyncPending,
-}: ChatComposerProps) {
-  const isRunning = busy || hasConversationWork;
+}: {
+  app: WorkspaceAppState;
+  hasMessageAttachments: boolean;
+}) {
+  const { data, nav, session, attachments, chat, voice: chatVoice } = app;
+  const voice = chatVoice.voice;
+  const ownerDid = session.browser.did;
+  const status = session.status!;
+  const isRunning = chat.busy || chat.conversationWork.length > 0;
+  const hasShownMessages = chat.shownMessages.length > 0;
+  const canSteer = Boolean(chat.activeJobIdRef.current || chat.conversationWork[0]?.id);
+  const canEditLastUser = Boolean(chat.canManageChatTurns && chat.lastUserMessageId);
+
+  const editLastUser = () => {
+    const lastUser = chat.shownMessages.find(message => message.id === chat.lastUserMessageId);
+    if (!lastUser) return;
+    chat.setEditingMessageId(lastUser.id);
+    chat.setEditingDraft(lastUser.content);
+  };
 
   return (
     <div className="composer-area">
-      {showScroll && (
+      {chat.showScroll && (
         <button
           className="scroll-bottom icon-button"
           title="Jump to latest"
           aria-label="Jump to latest"
-          onClick={onScrollToBottom}
+          onClick={chat.scrollToBottom}
         >
           <ArrowDown size={18} />
         </button>
       )}
-      {error && !(failedTurn?.reason === 'failed' && hasShownMessages) && (
+      {session.error && !(chat.failedTurn?.reason === 'failed' && hasShownMessages) && (
         <div className="error-banner" role="alert">
-          <span>{error}</span>
+          <span>{session.error}</span>
           <div>
-            {isTenantInactiveError(error, errorCode) && <button onClick={onDisconnect}>Disconnect</button>}
-            {isRenewalRequiredError(error, errorCode) && <button onClick={onRenewBrowser}>Renew access</button>}
-            {isEntitlementErrorCode(errorCode) && <button onClick={onOpenSettings}>Open Plan &amp; Credits</button>}
+            {isTenantInactiveError(session.error, session.errorCode) && (
+              <button onClick={() => void session.disconnect()}>Disconnect</button>
+            )}
+            {isRenewalRequiredError(session.error, session.errorCode) && (
+              <button onClick={() => void session.renewBrowser()}>Renew access</button>
+            )}
+            {isEntitlementErrorCode(session.errorCode) && (
+              <button onClick={() => nav.navigate('settings')}>Open Plan &amp; Credits</button>
+            )}
             {ownerDid && (
               <button
                 type="button"
                 onClick={() =>
-                  onOpenFeedback({
+                  chat.setFeedbackModal({
                     rating: 'down',
                     failure: {
                       source: 'error-banner',
-                      ...(errorCode ? { errorCode } : {}),
-                      errorMessage: error,
+                      ...(session.errorCode ? { errorCode: session.errorCode } : {}),
+                      errorMessage: session.error,
                       occurredAt: new Date().toISOString(),
                     },
                   })
@@ -164,44 +75,50 @@ export function ChatComposer({
                 Report issue
               </button>
             )}
-            {selectedConversationId && !busy && (
-              <button onClick={() => onReloadConversation(selectedConversationId)}>Reload</button>
+            {chat.selected && !chat.busy && (
+              <button onClick={() => void chat.selectConversation(chat.selected!, true)}>Reload</button>
             )}
-            <button aria-label="Dismiss error" onClick={onDismissError}>
+            <button aria-label="Dismiss error" onClick={session.clearAppError}>
               <X size={15} />
             </button>
           </div>
         </div>
       )}
-      {backgroundConnecting && hasShownMessages && (
+      {session.backgroundConnection.phase === 'connecting' && hasShownMessages && (
         <div className="notice-banner workspace-status-banner" role="status">
           <LoaderCircle size={14} className="spin" aria-hidden="true" />
-          <span>{describeBackgroundStage(backgroundStage).title}</span>
+          <span>{describeBackgroundStage(session.backgroundConnection.stage).title}</span>
         </div>
       )}
-      {serverStatusLoaded && !inferenceReady && (
+      {session.serverStatus !== null && !status.inferenceReady && (
         <div className="notice-banner" role="status">
           Your wallet is connected, but Briand’s AI service isn’t available right now.
         </div>
       )}
-      {dataConnected && !attachmentsAllowed && !draftAttachments.length && hasMessageAttachments && (
-        <div className="notice-banner renewal-banner">
-          <span>Allow attachment access to open the files in this chat.</span>
-          <button disabled={busy || enablingAttachments} onClick={onEnableAttachments}>
-            Enable attachments
-          </button>
-        </div>
-      )}
-      {shareBanner && (
+      {session.dataConnected &&
+        !attachments.attachmentsAllowed &&
+        !attachments.draftAttachments.length &&
+        hasMessageAttachments && (
+          <div className="notice-banner renewal-banner">
+            <span>Allow attachment access to open the files in this chat.</span>
+            <button
+              disabled={chat.busy || attachments.enablingAttachments}
+              onClick={() => void attachments.enableAttachments()}
+            >
+              Enable attachments
+            </button>
+          </div>
+        )}
+      {attachments.shareBanner && (
         <div className="notice-banner share-banner" role="status">
-          <span>{shareBanner}</span>
-          <button type="button" aria-label="Dismiss notice" onClick={onDismissShareBanner}>
+          <span>{attachments.shareBanner}</span>
+          <button type="button" aria-label="Dismiss notice" onClick={() => attachments.setShareBanner('')}>
             <X size={14} />
           </button>
         </div>
       )}
       <form
-        className={`composer ${draggingFiles ? 'attachment-dragging' : ''} ${voice.phase !== 'idle' ? 'voice-active' : ''}`}
+        className={`composer ${attachments.draggingFiles ? 'attachment-dragging' : ''} ${voice.phase !== 'idle' ? 'voice-active' : ''}`}
         onSubmit={e => {
           if (voice.phase !== 'idle') {
             e.preventDefault();
@@ -209,27 +126,32 @@ export function ChatComposer({
           }
           if (isRunning) {
             e.preventDefault();
-            onSendSteering();
+            void chat.sendSteering();
             return;
           }
-          onSubmit(e);
+          void chat.send(e);
         }}
       >
         <AttachmentComposer
-          files={draftAttachments}
-          onRemove={onRemoveAttachment}
-          disabled={busy || !!removingAttachment || voice.phase !== 'idle'}
-          authorized={attachmentsAllowed}
-          enabling={enablingAttachments}
-          onEnable={onEnableAttachments}
-          connected={dataConnected}
+          files={attachments.draftAttachments}
+          onRemove={id => void attachments.removeAttachment(id)}
+          disabled={chat.busy || !!attachments.removingAttachment || voice.phase !== 'idle'}
+          authorized={attachments.attachmentsAllowed}
+          enabling={attachments.enablingAttachments}
+          onEnable={() => void attachments.enableAttachments()}
+          connected={session.dataConnected}
           onQuickCapture={
-            dataConnected && attachmentsAllowed && draftAttachments.length > 0 && !busy ? onQuickCapture : undefined
+            session.dataConnected &&
+            attachments.attachmentsAllowed &&
+            attachments.draftAttachments.length > 0 &&
+            !chat.busy
+              ? () => void chat.send(undefined, undefined, undefined, undefined, { quickCapture: true })
+              : undefined
           }
         />
         <VoiceDictationNotice message={voice.notice} onDismiss={voice.dismissNotice} />
         <textarea
-          ref={composerRef}
+          ref={chat.composerRef}
           aria-label="Message Briand"
           placeholder={
             voice.phase === 'recording'
@@ -238,14 +160,14 @@ export function ChatComposer({
                 ? 'Transcribing…'
                 : isRunning
                   ? 'Send guidance mid-flight (or press Stop)…'
-                  : selectedConversationId
+                  : chat.selected
                     ? 'Reply to Briand…'
                     : 'Ask Briand anything, or share something worth remembering…'
           }
-          value={draft}
+          value={chat.draft}
           readOnly={voice.phase !== 'idle'}
-          onChange={e => onDraftChange(e.target.value)}
-          onPaste={onPasteFiles}
+          onChange={e => chat.setDraft(e.target.value)}
+          onPaste={attachments.pasteFiles}
           onKeyDown={e => {
             if (voice.phase !== 'idle') {
               if (e.key === 'Enter' && !e.shiftKey) {
@@ -256,16 +178,16 @@ export function ChatComposer({
             }
             if (e.key === 'Enter' && !e.shiftKey && !e.nativeEvent.isComposing) {
               e.preventDefault();
-              if (isRunning) onSendSteering();
-              else onSubmit();
-            } else if (e.key === 'ArrowUp' && !draft && canEditLastUser) {
+              if (isRunning) void chat.sendSteering();
+              else void chat.send();
+            } else if (e.key === 'ArrowUp' && !chat.draft && canEditLastUser) {
               e.preventDefault();
-              onEditLastUser();
+              editLastUser();
             }
           }}
           rows={1}
           maxLength={24000}
-          disabled={loadingChat || (busy && !!draftAttachments.length)}
+          disabled={chat.loadingChat || (chat.busy && !!attachments.draftAttachments.length)}
         />
         <div className="composer-bottom">
           {voice.phase !== 'idle' ? (
@@ -280,61 +202,66 @@ export function ChatComposer({
           ) : (
             <>
               <div className="composer-left-actions">
-                <AttachmentPicker onFiles={onAddFiles} disabled={busy || !!removingAttachment || enablingAttachments} />
+                <AttachmentPicker
+                  onFiles={attachments.addFiles}
+                  disabled={chat.busy || !!attachments.removingAttachment || attachments.enablingAttachments}
+                />
               </div>
               <div className="composer-right-actions">
                 {voice.available && !isRunning && (
                   <VoiceDictationButton
-                    disabled={loadingChat || enablingAttachments || !!removingAttachment}
+                    disabled={chat.loadingChat || attachments.enablingAttachments || !!attachments.removingAttachment}
                     onStart={() => void voice.start()}
                   />
                 )}
                 {isRunning ? (
                   <div className="composer-running-actions">
-                    {draft.trim() && canSteer && (
+                    {chat.draft.trim() && canSteer && (
                       <button
                         type="button"
                         className="button secondary small composer-steer-btn"
-                        disabled={steerBusy}
-                        onClick={onSendSteering}
+                        disabled={chat.steerBusy}
+                        onClick={() => void chat.sendSteering()}
                       >
-                        {steerBusy ? <LoaderCircle size={13} className="spin" /> : 'Steer'}
+                        {chat.steerBusy ? <LoaderCircle size={13} className="spin" /> : 'Steer'}
                       </button>
                     )}
                     <button
                       type="button"
                       className="send-button stop"
-                      disabled={stopping}
+                      disabled={chat.stopping}
                       aria-label="Stop response"
                       title="Stop response"
-                      onClick={onStopTurn}
+                      onClick={() => void chat.stopTurn()}
                     >
                       <Square size={14} fill="currentColor" />
                     </button>
                   </div>
-                ) : dataConnected &&
-                  !needsRenewal &&
-                  speechReady &&
-                  ttsReady &&
+                ) : session.dataConnected &&
+                  !session.needsRenewal &&
+                  status.speechReady &&
+                  status.ttsReady &&
                   isVoiceCaptureSupported() &&
-                  !draft.trim() &&
-                  !draftAttachments.length ? (
+                  !chat.draft.trim() &&
+                  !attachments.draftAttachments.length ? (
                   <VoiceModeButton
-                    disabled={loadingChat || enablingAttachments || !!removingAttachment}
-                    onStart={onOpenVoiceMode}
+                    disabled={chat.loadingChat || attachments.enablingAttachments || !!attachments.removingAttachment}
+                    onStart={chatVoice.openVoiceMode}
                   />
                 ) : (
                   <button
                     className="send-button"
                     type="submit"
                     disabled={
-                      (!draft.trim() && !draftAttachments.length) ||
-                      loadingChat ||
-                      enablingAttachments ||
-                      !!removingAttachment ||
-                      (dataConnected && !!draftAttachments.length && !attachmentsAllowed)
+                      (!chat.draft.trim() && !attachments.draftAttachments.length) ||
+                      chat.loadingChat ||
+                      attachments.enablingAttachments ||
+                      !!attachments.removingAttachment ||
+                      (session.dataConnected &&
+                        !!attachments.draftAttachments.length &&
+                        !attachments.attachmentsAllowed)
                     }
-                    aria-label={needsRenewal ? 'Renew wallet access to send' : 'Send message'}
+                    aria-label={session.needsRenewal ? 'Renew wallet access to send' : 'Send message'}
                   >
                     <ArrowUp size={19} />
                   </button>
@@ -345,10 +272,19 @@ export function ChatComposer({
         </div>
       </form>
       <p className="composer-footnote">
-        {pendingSync ? (
+        {session.browser.pendingSync ? (
           <>
             <ShieldCheck size={13} /> Waiting to sync with your Enbox Node.
-            <button className="text-button" disabled={busy} onClick={onSyncPending}>
+            <button
+              className="text-button"
+              disabled={chat.busy}
+              onClick={() => {
+                void browserData
+                  .flushPending()
+                  .then(() => data.refreshData())
+                  .catch(err => session.setError(errorText(err)));
+              }}
+            >
               Sync now
             </button>
           </>

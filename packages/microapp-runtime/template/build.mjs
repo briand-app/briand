@@ -47,6 +47,7 @@ const CURATED_PUBLIC_SERVICE_HOSTS = new Set([
   'date.nager.at',
   'en.wikipedia.org',
   'openlibrary.org',
+  // Companion cover-art host documented in openlibrary-books notes (packages/shared/src/public-services.ts)
   'covers.openlibrary.org',
   'itunes.apple.com',
   'api.coinbase.com',
@@ -477,6 +478,15 @@ function checkTypes(requiredWrites, checkWalletUi) {
     }
     return added;
   };
+  const addPropMetas = (propMap, propName, items) => {
+    if (!propName || !items.length) return false;
+    let list = propMap.get(propName);
+    if (!list) {
+      list = [];
+      propMap.set(propName, list);
+    }
+    return addMetas(list, items);
+  };
   const bindCollectionSym = (sym, items) => {
     if (!sym || !items.length) return false;
     let list = collectionMeta.get(sym);
@@ -493,12 +503,7 @@ function checkTypes(requiredWrites, checkWalletUi) {
       propMap = new Map();
       objectPropsMeta.set(sym, propMap);
     }
-    let list = propMap.get(propName);
-    if (!list) {
-      list = [];
-      propMap.set(propName, list);
-    }
-    return addMetas(list, items);
+    return addPropMetas(propMap, propName, items);
   };
   const bindObjectPropsSym = (sym, sourceMap) => {
     if (!sym || !sourceMap || sourceMap.size === 0) return false;
@@ -667,20 +672,11 @@ function checkTypes(requiredWrites, checkWalletUi) {
     if (!rawExpr || depth > 6) return out;
     const expr = unwrapExpr(rawExpr);
     if (!expr) return out;
-    const mergeProp = (name, items) => {
-      if (!name || !items.length) return;
-      let list = out.get(name);
-      if (!list) {
-        list = [];
-        out.set(name, list);
-      }
-      addMetas(list, items);
-    };
     if (ts.isIdentifier(expr)) {
       const sym = checker.getSymbolAtLocation(expr);
       const existing = sym ? objectPropsMeta.get(sym) : undefined;
       if (existing) {
-        for (const [k, v] of existing) mergeProp(k, v);
+        for (const [k, v] of existing) addPropMetas(out, k, v);
       }
       return out;
     }
@@ -688,13 +684,13 @@ function checkTypes(requiredWrites, checkWalletUi) {
       for (const prop of expr.properties) {
         if (ts.isPropertyAssignment(prop)) {
           const name = getPropertyNameText(prop.name);
-          mergeProp(name, resolveCollectionExprs(prop.initializer, depth + 1));
+          addPropMetas(out, name, resolveCollectionExprs(prop.initializer, depth + 1));
         } else if (ts.isShorthandPropertyAssignment(prop)) {
           const valSym = checker.getShorthandAssignmentValueSymbol(prop);
           const direct = valSym ? [...(collectionMeta.get(valSym) ?? [])] : [];
-          mergeProp(prop.name.text, direct.length ? direct : resolveCollectionExprs(prop.name, depth + 1));
+          addPropMetas(out, prop.name.text, direct.length ? direct : resolveCollectionExprs(prop.name, depth + 1));
         } else if (ts.isSpreadAssignment(prop)) {
-          for (const [k, v] of resolveObjectProps(prop.expression, depth + 1)) mergeProp(k, v);
+          for (const [k, v] of resolveObjectProps(prop.expression, depth + 1)) addPropMetas(out, k, v);
         }
       }
       return out;
@@ -710,7 +706,7 @@ function checkTypes(requiredWrites, checkWalletUi) {
         (ts.isArrowFunction(expr.arguments[0]) || ts.isFunctionExpression(expr.arguments[0]))
       ) {
         for (const retExpr of collectReturnExpressions(expr.arguments[0].body)) {
-          for (const [k, v] of resolveObjectProps(retExpr, depth + 1)) mergeProp(k, v);
+          for (const [k, v] of resolveObjectProps(retExpr, depth + 1)) addPropMetas(out, k, v);
         }
         return out;
       }
@@ -718,11 +714,32 @@ function checkTypes(requiredWrites, checkWalletUi) {
         const fnSym = checker.getSymbolAtLocation(callee);
         const ret = fnSym ? functionReturnMeta.get(fnSym) : undefined;
         if (ret?.props) {
-          for (const [k, v] of ret.props) mergeProp(k, v);
+          for (const [k, v] of ret.props) addPropMetas(out, k, v);
         }
       }
     }
     return out;
+  };
+
+  const bindFunctionReturnMeta = (sym, body) => {
+    if (!sym || !body) return false;
+    const retDirect = [];
+    const retProps = new Map();
+    for (const retExpr of collectReturnExpressions(body)) {
+      addMetas(retDirect, resolveCollectionExprs(retExpr));
+      for (const [k, v] of resolveObjectProps(retExpr)) addPropMetas(retProps, k, v);
+    }
+    if (!retDirect.length && !retProps.size) return false;
+    let entry = functionReturnMeta.get(sym);
+    if (!entry) {
+      entry = { direct: [], props: new Map() };
+      functionReturnMeta.set(sym, entry);
+    }
+    let updated = addMetas(entry.direct, retDirect);
+    for (const [k, v] of retProps) {
+      if (addPropMetas(entry.props, k, v)) updated = true;
+    }
+    return updated;
   };
 
   const bindParamFromObjectProps = (paramName, propMap) => {
@@ -762,90 +779,20 @@ function checkTypes(requiredWrites, checkWalletUi) {
           const propsMap = resolveObjectProps(node.initializer);
           if (bindObjectPropsSym(sym, propsMap)) changed = true;
           const fn = unwrapFunctionLike(node.initializer);
-          if (fn && sym) {
-            const retDirect = [];
-            const retProps = new Map();
-            for (const retExpr of collectReturnExpressions(fn.body)) {
-              addMetas(retDirect, resolveCollectionExprs(retExpr));
-              for (const [k, v] of resolveObjectProps(retExpr)) {
-                let list = retProps.get(k);
-                if (!list) {
-                  list = [];
-                  retProps.set(k, list);
-                }
-                addMetas(list, v);
-              }
-            }
-            if (retDirect.length || retProps.size) {
-              let entry = functionReturnMeta.get(sym);
-              if (!entry) {
-                entry = { direct: [], props: new Map() };
-                functionReturnMeta.set(sym, entry);
-              }
-              if (addMetas(entry.direct, retDirect)) changed = true;
-              for (const [k, v] of retProps) {
-                let list = entry.props.get(k);
-                if (!list) {
-                  list = [];
-                  entry.props.set(k, list);
-                }
-                if (addMetas(list, v)) changed = true;
-              }
-            }
-          }
+          if (fn && bindFunctionReturnMeta(sym, fn.body)) changed = true;
         } else if (ts.isObjectBindingPattern(node.name)) {
           const propsMap = resolveObjectProps(node.initializer);
           if (bindParamFromObjectProps(node.name, propsMap)) changed = true;
         }
       }
       if (ts.isFunctionDeclaration(node) && node.name && node.body) {
-        const sym = checker.getSymbolAtLocation(node.name);
-        if (sym) {
-          const retDirect = [];
-          const retProps = new Map();
-          for (const retExpr of collectReturnExpressions(node.body)) {
-            addMetas(retDirect, resolveCollectionExprs(retExpr));
-            for (const [k, v] of resolveObjectProps(retExpr)) {
-              let list = retProps.get(k);
-              if (!list) {
-                list = [];
-                retProps.set(k, list);
-              }
-              addMetas(list, v);
-            }
-          }
-          if (retDirect.length || retProps.size) {
-            let entry = functionReturnMeta.get(sym);
-            if (!entry) {
-              entry = { direct: [], props: new Map() };
-              functionReturnMeta.set(sym, entry);
-            }
-            if (addMetas(entry.direct, retDirect)) changed = true;
-            for (const [k, v] of retProps) {
-              let list = entry.props.get(k);
-              if (!list) {
-                list = [];
-                entry.props.set(k, list);
-              }
-              if (addMetas(list, v)) changed = true;
-            }
-          }
-        }
+        if (bindFunctionReturnMeta(checker.getSymbolAtLocation(node.name), node.body)) changed = true;
       }
       if ((ts.isJsxOpeningElement(node) || ts.isJsxSelfClosingElement(node)) && ts.isIdentifier(node.tagName)) {
         const tagSym = checker.getSymbolAtLocation(node.tagName);
         const fn = resolveSymbolFunction(tagSym);
         if (fn && fn.parameters.length >= 1) {
           const jsxProps = new Map();
-          const mergeJsxProp = (name, items) => {
-            if (!name || !items.length) return;
-            let list = jsxProps.get(name);
-            if (!list) {
-              list = [];
-              jsxProps.set(name, list);
-            }
-            addMetas(list, items);
-          };
           for (const attr of node.attributes.properties) {
             if (
               ts.isJsxAttribute(attr) &&
@@ -854,9 +801,9 @@ function checkTypes(requiredWrites, checkWalletUi) {
               attr.initializer.expression
             ) {
               const attrName = ts.isIdentifier(attr.name) ? attr.name.text : attr.name.getText(appFile);
-              mergeJsxProp(attrName, resolveCollectionExprs(attr.initializer.expression));
+              addPropMetas(jsxProps, attrName, resolveCollectionExprs(attr.initializer.expression));
             } else if (ts.isJsxSpreadAttribute(attr)) {
-              for (const [k, v] of resolveObjectProps(attr.expression)) mergeJsxProp(k, v);
+              for (const [k, v] of resolveObjectProps(attr.expression)) addPropMetas(jsxProps, k, v);
             }
           }
           if (bindParamFromObjectProps(fn.parameters[0].name, jsxProps)) changed = true;

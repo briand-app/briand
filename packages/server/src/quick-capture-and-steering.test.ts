@@ -14,7 +14,7 @@ import type {
 } from '@briand/shared/background-data';
 import { BackgroundJobLedger } from './background-jobs.js';
 import { BackgroundJobRunner } from './background-job-runner.js';
-import { CaptureService } from './capture-service.js';
+import { CaptureService } from './capture/index.js';
 import { BackgroundChatService } from './chat/index.js';
 import { BackgroundWorkspace } from './background-workspace.js';
 import { MicroAppService } from './microapp-service.js';
@@ -26,6 +26,7 @@ import { APPS_PROTOCOL_URI } from '@briand/shared/workspace-protocol';
 import { isCompoundMultiStepRequest, TURN_PLAN_WAIT_CODE } from './turn-plan.js';
 import type { InferenceProvider, InferenceRequest, InferenceResult } from './inference.js';
 import { OpenRouterClient } from './inference.js';
+import { createStubInference, generateResult, inferenceResult } from './test-support/background-workspace-harness.js';
 
 const SECRET = Buffer.from('briand-quick-capture-steering-test-secret-32b!');
 const OWNER = 'did:dht:quick-capture-owner';
@@ -58,41 +59,32 @@ function makeFakeInference(handlers: {
   run?: (req: InferenceRequest) => Promise<InferenceResult>;
   generate?: (req: Parameters<InferenceProvider['generate']>[0]) => ReturnType<InferenceProvider['generate']>;
 }): InferenceProvider {
-  return {
+  return createStubInference({
     model: 'fixture-model',
-    async run(req) {
-      if (handlers.run) return handlers.run(req);
-      return {
-        content: 'Done.',
-        reasoningDetails: [],
-        usage: { promptTokens: 10, completionTokens: 5, totalTokens: 15 },
-        subagents: [],
-        model: 'fixture-model',
-        durationMs: 5,
-        generationIds: ['gen-1'],
-        finishReason: 'stop',
-        toolRuns: [],
-        actions: [],
-        sources: [],
-      };
-    },
-    async generate(req) {
-      if (handlers.generate) return handlers.generate(req);
-      return {
-        content: JSON.stringify({
-          summary: 'Research and stage records.',
-          steps: [
-            { id: 'step-1', title: 'Look up details' },
-            { id: 'step-2', title: 'Stage records for review' },
-          ],
-        }),
-        reasoningDetails: [],
-        usage: { promptTokens: 10, completionTokens: 5, totalTokens: 15 },
-        model: 'fixture-model',
-        finishReason: 'stop',
-      };
-    },
-  };
+    run:
+      handlers.run ??
+      (async () =>
+        inferenceResult('Done.', {
+          model: 'fixture-model',
+          usage: { promptTokens: 10, completionTokens: 5, totalTokens: 15 },
+          durationMs: 5,
+          generationIds: ['gen-1'],
+          sources: [],
+        })),
+    generate:
+      handlers.generate ??
+      (async () =>
+        generateResult(
+          JSON.stringify({
+            summary: 'Research and stage records.',
+            steps: [
+              { id: 'step-1', title: 'Look up details' },
+              { id: 'step-2', title: 'Stage records for review' },
+            ],
+          }),
+          { usage: { promptTokens: 10, completionTokens: 5, totalTokens: 15 }, model: 'fixture-model' },
+        )),
+  });
 }
 
 function makeInMemoryData(
@@ -622,8 +614,8 @@ test('#6: MicroAppService consumes mid-flight steering during build and falls ba
     {
       inference: makeFakeInference({
         async run() {
-          return {
-            content: JSON.stringify({
+          return inferenceResult(
+            JSON.stringify({
               name: 'Bookmark Shelf',
               description: 'Read saved bookmarks.',
               workflow: {
@@ -637,33 +629,27 @@ test('#6: MicroAppService consumes mid-flight steering during build and falls ba
               },
               dataSources: [],
             }),
-            reasoningDetails: [],
-            usage: { promptTokens: 10, completionTokens: 10, totalTokens: 20 },
-            subagents: [],
-            model: 'fixture-model',
-            durationMs: 5,
-            generationIds: ['gen-plan'],
-            finishReason: 'stop',
-            toolRuns: [],
-            actions: [],
-            sources: [],
-          };
+            {
+              model: 'fixture-model',
+              usage: { promptTokens: 10, completionTokens: 10, totalTokens: 20 },
+              durationMs: 5,
+              generationIds: ['gen-plan'],
+              sources: [],
+            },
+          );
         },
         async generate(req) {
           seenClarifications.push(req.prompt);
           const broken = seenClarifications.length >= 2;
-          return {
-            content: JSON.stringify({
+          return generateResult(
+            JSON.stringify({
               tsx: broken
                 ? 'export default function App() { return <div>steered broken</div>; }'
                 : 'export default function App() { return <div>verified v1</div>; }',
               css: 'div { padding: 12px; }',
             }),
-            reasoningDetails: [],
-            usage: { promptTokens: 10, completionTokens: 10, totalTokens: 20 },
-            model: 'fixture-model',
-            finishReason: 'stop',
-          };
+            { usage: { promptTokens: 10, completionTokens: 10, totalTokens: 20 }, model: 'fixture-model' },
+          );
         },
       }),
     },
@@ -729,19 +715,13 @@ test('#6 & #7: BackgroundChatService plan preview wait/resume + trace provenance
         async run(req) {
           lastInferenceReq = req;
           req.pollSteering?.();
-          return {
-            content: 'Completed cleanly.',
-            reasoningDetails: [],
-            usage: { promptTokens: 20, completionTokens: 10, totalTokens: 30 },
-            subagents: [],
+          return inferenceResult('Completed cleanly.', {
             model: 'fixture-model',
+            usage: { promptTokens: 20, completionTokens: 10, totalTokens: 30 },
             durationMs: 5,
             generationIds: ['gen-plan'],
-            finishReason: 'stop',
-            toolRuns: [],
-            actions: [],
             sources: [],
-          };
+          });
         },
       }),
     },

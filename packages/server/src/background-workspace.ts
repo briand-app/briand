@@ -25,7 +25,8 @@ import {
 import { NOTEBOOK_PROTOCOL_URI } from '@briand/shared/notebook-crdt';
 import { findModule, isPlatformModule, moduleFingerprintSource, moduleTitle } from '@briand/shared/module-directory';
 import { compileModuleDraft, verifyCompiledModule } from '@briand/shared/module-compiler';
-import { prepareModuleIngestionBatch } from '@briand/shared/module-ingestion';
+import { withKeyedLock } from './async-lock.js';
+import { buildProposalSafetyContent, validateStagedRowsAgainstCompiled } from './chat/tools/module-authoring.js';
 import { withUsageScope } from './usage-meter.js';
 import { isGuardedInference } from './policy.js';
 import {
@@ -48,9 +49,9 @@ import { canonicalJson, isRecord, protocolPaths, validRecordParent } from '@bria
 import type { PersonalApp, PersonalAppSchemaUpdate, PersonalAppSuggestion } from '@briand/shared/personal-apps';
 import type { AppModelVariant } from '@briand/shared/app-model-variants';
 import type { SealedMachineDelegatedSessionEnvelope } from '@briand/shared/capability-contract';
-import { CaptureService, validateCaptureInput } from './capture-service.js';
+import { CaptureService, validateCaptureInput } from './capture/index.js';
 import { OwnerChangeListeners } from './change-feed.js';
-import { WORKSPACE_PROTOCOL_URI, type CaptureReview } from '@briand/shared/workspace-protocol';
+import { WORKSPACE_PROTOCOL_URI, type CaptureReceipt, type CaptureReview } from '@briand/shared/workspace-protocol';
 import type { CloudCoordinator } from './cloud-coordinator.js';
 import {
   JobExecutionError,
@@ -72,7 +73,7 @@ import { MicroAppService, validateAppBuild, validateAppPublish, type AppPublishe
 import type { AppDataSources } from './app-data-sources.js';
 import { currentUsageScope } from './usage-meter.js';
 import { BackgroundSyncService } from './background-sync.js';
-import { MemoryDreamService } from './memory-dream-service.js';
+import { MemoryDreamService } from './dream/index.js';
 import { RoutineService } from './routine-service.js';
 import type { WebPushService } from './web-push.js';
 
@@ -1169,24 +1170,8 @@ export class BackgroundWorkspace {
   }
 
   /** Serialize private collection proposal creation and decisions per owner. */
-  async withModuleAuthoringLock<T>(owner: string, fn: () => Promise<T>): Promise<T> {
-    const previous = this.authoringLocks.get(owner) ?? Promise.resolve();
-    let release!: () => void;
-    const gate = new Promise<void>(resolve => {
-      release = resolve;
-    });
-    const tail = previous.then(
-      () => gate,
-      () => gate,
-    );
-    this.authoringLocks.set(owner, tail);
-    await previous.catch(() => undefined);
-    try {
-      return await fn();
-    } finally {
-      release();
-      if (this.authoringLocks.get(owner) === tail) this.authoringLocks.delete(owner);
-    }
+  withModuleAuthoringLock<T>(owner: string, fn: () => Promise<T>): Promise<T> {
+    return withKeyedLock(this.authoringLocks, owner, fn);
   }
 
   notifyDirectoryChanged(owner: string): void {
@@ -1463,16 +1448,7 @@ export class BackgroundWorkspace {
                 stage: 'tool',
                 intent:
                   'Verify user-edited private collection title, purpose, and field descriptions contain no disallowed content.',
-                content: {
-                  title: compiledResult.compiled.draft.title,
-                  purpose: compiledResult.compiled.draft.purpose,
-                  notFor: compiledResult.compiled.draft.notFor,
-                  types: compiledResult.compiled.draft.types.map(t => ({
-                    name: t.name,
-                    oneRecord: t.oneRecord,
-                    fields: t.fields.map(f => ({ name: f.name, description: f.description })),
-                  })),
-                },
+                content: buildProposalSafetyContent(compiledResult.compiled),
               }),
           );
           if (!verdict.allowed) {
@@ -1489,46 +1465,19 @@ export class BackgroundWorkspace {
         let nextStagedRowCount = 0;
         let nextStagedRowsWarning: string | undefined;
         if (proposal.stagedRows && Object.keys(proposal.stagedRows).length) {
-          const batch = prepareModuleIngestionBatch({
-            draft: compiledResult.compiled.draft,
-            incomingByType: proposal.stagedRows,
+          const checked = await validateStagedRowsAgainstCompiled(compiledResult.compiled, proposal.stagedRows, {
+            requireSchema: true,
           });
-          const descriptors = new Map(captureDescriptors(compiledResult.compiled.bundle).map(d => [d.path, d]));
-          const cleaned: Record<string, Record<string, unknown>[]> = {};
-          const invalidCountByType: string[] = [];
-          for (const typeName of batch.layerOrder) {
-            const desc = descriptors.get(typeName);
-            const rows: Record<string, unknown>[] = [];
-            let typeInvalid = 0;
-            for (const evaluated of batch.rowsByType[typeName] ?? []) {
-              if ((evaluated.status === 'new' || evaluated.status === 'changed') && evaluated.normalized) {
-                const schemaCheck = desc?.schema
-                  ? await validateImportedSchema(
-                      desc.schema,
-                      compiledResult.compiled.bundle.schemas,
-                      evaluated.normalized,
-                    )
-                  : { valid: false, errors: [] };
-                if (schemaCheck.valid) {
-                  rows.push(evaluated.normalized);
-                  nextStagedRowCount += 1;
-                } else {
-                  typeInvalid += 1;
-                }
-              } else if (evaluated.status === 'rejected' || evaluated.status === 'unlinked') {
-                typeInvalid += 1;
-              }
-            }
-            if (rows.length) cleaned[typeName] = rows;
-            if (typeInvalid > 0) invalidCountByType.push(`${typeInvalid} ${typeName}`);
-          }
-          nextStagedRows = nextStagedRowCount > 0 ? cleaned : undefined;
-          if (invalidCountByType.length || batch.unknownTypes.length) {
+          nextStagedRowCount = checked.stagedRowCount;
+          nextStagedRows = nextStagedRowCount > 0 ? checked.validated : undefined;
+          if (checked.invalidCountByType.length || checked.unknownTypes.length) {
             const parts = [
-              ...(invalidCountByType.length
-                ? [`${invalidCountByType.join(', ')} row(s) no longer match the edited schema and were excluded`]
+              ...(checked.invalidCountByType.length
+                ? [
+                    `${checked.invalidCountByType.join(', ')} row(s) no longer match the edited schema and were excluded`,
+                  ]
                 : []),
-              ...(batch.unknownTypes.length ? [`removed type(s): ${batch.unknownTypes.join(', ')}`] : []),
+              ...(checked.unknownTypes.length ? [`removed type(s): ${checked.unknownTypes.join(', ')}`] : []),
             ];
             nextStagedRowsWarning = `After your edit, ${parts.join('; ')}.`;
           }
@@ -1760,51 +1709,23 @@ export class BackgroundWorkspace {
             false,
           );
         }
-        let name: string | undefined;
-        let mediaType: string | undefined;
-        let byteLength: number | undefined;
-        let sha256: string | undefined;
-        if (choice.kind === 'file') {
-          const read = await this.data(owner, {
-            operation: 'read-file',
-            recordId: choice.recordId,
-            maxBytes: MAX_BACKGROUND_FILE_BYTES,
-          });
-          if (!read.file)
-            throw new JobExecutionError(
-              'FILE_NOT_FOUND',
-              'Selected file was not found in your Files collection.',
-              false,
-            );
-          if (read.file.byteLength <= 0 || read.file.byteLength > MAX_BACKGROUND_FILE_BYTES) {
-            throw new JobExecutionError('FILE_TOO_LARGE', 'Selected file exceeds the 16 MiB limit.', false);
-          }
-          name = read.file.name;
-          mediaType = read.file.mediaType;
-          byteLength = read.file.byteLength;
-          sha256 = read.file.sha256;
-        } else {
-          const read = await this.data(owner, { operation: 'attachment', recordId: choice.recordId });
-          if (!read.attachment?.data)
-            throw new JobExecutionError('FILE_NOT_FOUND', 'Selected attachment was not found.', false);
-          const buf = Buffer.from(read.attachment.data, 'base64');
-          if (buf.byteLength <= 0 || buf.byteLength > MAX_BACKGROUND_FILE_BYTES) {
-            throw new JobExecutionError('FILE_TOO_LARGE', 'Selected attachment exceeds the 16 MiB limit.', false);
-          }
-          name = read.attachment.filename;
-          mediaType = read.attachment.mimeType;
-          byteLength = buf.byteLength;
-          sha256 = createHash('sha256').update(buf).digest('hex');
+        const fileMeta = await this.readAttachedFileMetadata(owner, choice.kind, choice.recordId);
+        if (!fileMeta.ok) {
+          throw new JobExecutionError(
+            fileMeta.reason === 'not_found' ? 'FILE_NOT_FOUND' : 'FILE_TOO_LARGE',
+            fileMeta.message,
+            false,
+          );
         }
         resolved.push({
           field: choice.field,
           kind: choice.kind,
           targetRecordId: choice.recordId,
           isArray: fieldCheck.isArray,
-          ...(name ? { name } : {}),
-          ...(mediaType ? { mediaType } : {}),
-          ...(byteLength !== undefined ? { byteLength } : {}),
-          ...(sha256 ? { sha256 } : {}),
+          ...(fileMeta.name ? { name: fileMeta.name } : {}),
+          ...(fileMeta.mediaType ? { mediaType: fileMeta.mediaType } : {}),
+          byteLength: fileMeta.byteLength,
+          ...(fileMeta.sha256 ? { sha256: fileMeta.sha256 } : {}),
         });
       }
       return resolved;
@@ -1937,26 +1858,65 @@ export class BackgroundWorkspace {
       }
     });
   }
+  /** Reads bounded file or attachment metadata (16 MiB cap + SHA-256) for review links and selection handles. */
+  async readAttachedFileMetadata(
+    owner: string,
+    kind: 'file' | 'attachment',
+    recordId: string,
+  ): Promise<
+    | { ok: true; name?: string; mediaType?: string; byteLength: number; sha256?: string }
+    | { ok: false; reason: 'not_found' | 'too_large'; message: string }
+  > {
+    if (kind === 'file') {
+      const read = await this.data(owner, {
+        operation: 'read-file',
+        recordId,
+        maxBytes: MAX_BACKGROUND_FILE_BYTES,
+      });
+      if (!read.file) {
+        return { ok: false, reason: 'not_found', message: 'Selected file was not found in your Files collection.' };
+      }
+      if (read.file.byteLength <= 0 || read.file.byteLength > MAX_BACKGROUND_FILE_BYTES) {
+        return { ok: false, reason: 'too_large', message: 'Selected file exceeds the 16 MiB limit.' };
+      }
+      return {
+        ok: true,
+        name: read.file.name,
+        mediaType: read.file.mediaType,
+        byteLength: read.file.byteLength,
+        sha256: read.file.sha256,
+      };
+    }
+    const read = await this.data(owner, { operation: 'attachment', recordId });
+    if (!read.attachment?.data) {
+      return { ok: false, reason: 'not_found', message: 'Selected attachment was not found.' };
+    }
+    const buf = Buffer.from(read.attachment.data, 'base64');
+    if (buf.byteLength <= 0 || buf.byteLength > MAX_BACKGROUND_FILE_BYTES) {
+      return { ok: false, reason: 'too_large', message: 'Selected attachment exceeds the 16 MiB limit.' };
+    }
+    return {
+      ok: true,
+      name: read.attachment.filename,
+      mediaType: read.attachment.mimeType,
+      byteLength: buf.byteLength,
+      sha256: createHash('sha256').update(buf).digest('hex'),
+    };
+  }
+  private redactForgottenReceipt<T extends CaptureReceipt>(owner: string, receipt: T): T {
+    const evidence = receipt.evidence;
+    const forgotten = [evidence.sourceId, evidence.conversationId, evidence.messageId].some(
+      id => id && this.coordinator.jobs.isForgottenSource(owner, id),
+    );
+    return forgotten ? { ...receipt, evidence: { ...evidence, excerpt: '' } } : receipt;
+  }
   async receipts(owner: string) {
-    return (await this.capture.receipts(owner)).map(receipt => {
-      const evidence = receipt.evidence;
-      const forgotten = [evidence.sourceId, evidence.conversationId, evidence.messageId].some(
-        id => id && this.coordinator.jobs.isForgottenSource(owner, id),
-      );
-      return forgotten ? { ...receipt, evidence: { ...evidence, excerpt: '' } } : receipt;
-    });
+    return (await this.capture.receipts(owner)).map(receipt => this.redactForgottenReceipt(owner, receipt));
   }
   async receiptDetail(owner: string, operationId: string) {
     const detail = await this.capture.receiptDetail(owner, operationId);
     if (!detail) return undefined;
-    const evidence = detail.receipt.evidence;
-    const forgotten = [evidence.sourceId, evidence.conversationId, evidence.messageId].some(
-      id => id && this.coordinator.jobs.isForgottenSource(owner, id),
-    );
-    return {
-      ...detail,
-      receipt: forgotten ? { ...detail.receipt, evidence: { ...evidence, excerpt: '' } } : detail.receipt,
-    };
+    return { ...detail, receipt: this.redactForgottenReceipt(owner, detail.receipt) };
   }
   async apps(
     owner: string,
@@ -2146,7 +2106,7 @@ export class BackgroundWorkspace {
         }
       }
 
-      const scheduleId = `refresh-${hash(`${owner}\0${appId}`).slice(0, 32)}`;
+      const scheduleId = this.appRefreshScheduleId(owner, appId);
       this.coordinator.jobs.deleteSchedule(owner, scheduleId);
 
       await this.microapps.unpublish(owner, appId);

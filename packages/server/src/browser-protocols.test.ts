@@ -3,7 +3,6 @@ import test, { mock } from 'node:test';
 import { mkdtemp, rm } from 'node:fs/promises';
 import { tmpdir } from 'node:os';
 import { join } from 'node:path';
-import { Readable } from 'node:stream';
 import { Enbox } from '@enbox/api';
 import { authoredModuleDefinitionsEqual } from '@enbox/dwn-sdk-js';
 import { ProfileDefinition } from '@enbox/modules';
@@ -30,6 +29,7 @@ import { validateImportedSchema } from './schema-validation.js';
 import { captureDescriptors, captureReadablePaths, moduleDirectory } from '@briand/shared/module-directory';
 import { PROTOCOL_CATALOG } from '@briand/shared/protocol-catalog';
 import { RESERVED_MODULE_URIS } from '@briand/shared/reserved-modules';
+import { toDataStream } from './test-support/background-dwn-harness.js';
 
 async function harness(onRecordChanged?: BrowserProtocolOptions['onRecordChanged']) {
   const directory = await mkdtemp(join(tmpdir(), 'enbox-browser-records-'));
@@ -63,12 +63,7 @@ async function harness(onRecordChanged?: BrowserProtocolOptions['onRecordChanged
         request.message.descriptor.method === 'Write' &&
         (request.message.descriptor as any).module !== DataProtocol.definition.module;
       if (targetWrite) targetWrites++;
-      const dataStream =
-        request.data === undefined
-          ? undefined
-          : request.data instanceof Readable
-            ? (Readable.toWeb(request.data) as ReadableStream<Uint8Array>)
-            : new Response(request.data).body!;
+      const dataStream = await toDataStream(request.data);
       const result = await harness.dwn.processMessage(request.targetDid, request.message, { dataStream });
       if (targetWrite && loseReply) {
         loseReply = false;

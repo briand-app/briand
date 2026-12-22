@@ -1,5 +1,5 @@
 import assert from 'node:assert/strict';
-import { createHash, randomBytes } from 'node:crypto';
+import { randomBytes } from 'node:crypto';
 import { mkdtempSync, rmSync } from 'node:fs';
 import { tmpdir } from 'node:os';
 import { join } from 'node:path';
@@ -10,22 +10,7 @@ import { EnboxUserAgent, executeConnectApproval } from '@enbox/agent';
 import { PlatformAgentTestHarness } from '@enbox/agent/test';
 import { ConnectProvider } from '@enbox/connect';
 import { X25519 } from '@enbox/crypto';
-import type {
-  DidRpcRequest,
-  DidRpcResponse,
-  DwnReplicationApplyRequest,
-  DwnRpcRequest,
-  DwnRpcResponse,
-  EnboxRpc,
-  ServerInfo,
-} from '@enbox/dwn-clients';
-import {
-  DataStream,
-  DwnMethodName,
-  PermissionGrant,
-  type GenericMessage,
-  type ReplicationApplyResult,
-} from '@enbox/dwn-sdk-js';
+import { DwnMethodName, PermissionGrant } from '@enbox/dwn-sdk-js';
 import { ProfileDefinition, ProfileModule } from '@enbox/modules';
 import { ASSISTANT_PROTOCOL_URI, AssistantProtocol } from '@briand/shared/protocol';
 import { PROTOCOL_CATALOG } from '@briand/shared/protocol-catalog';
@@ -35,6 +20,9 @@ import { InferenceAuth } from './inference-auth.js';
 import { BRIAND_MEMORY_PROFILE_URI, BRIAND_PROFILE_URI } from './mcp/mcp-prompts.js';
 import { ENBOX_MCP_SERVER_INSTRUCTIONS, MemoryMcpServer, createDefaultLocalConnectorEntry } from './mcp/mcp-server.js';
 import { InMemoryMcpStore } from './test-support/in-memory-mcp-store.js';
+import { createInProcessDwnRpc } from './test-support/background-dwn-harness.js';
+import { createStubInference, generateResult } from './test-support/background-workspace-harness.js';
+import { pkceChallenge, startHttpServer } from './test-support/http-test-harness.js';
 import {
   DelegatedConnectorMcpStore,
   DelegatedDwnSessionPool,
@@ -48,72 +36,6 @@ const TEST_MASTER_KEY = 'mcp-profile-proactive-master-key-32-ok!';
 const WALLET_ORIGIN = 'https://wallet.enbox.id';
 const EVENTS_URI = PROTOCOL_CATALOG.find(b => b.id === 'events')!.definition.module;
 const TASKS_URI = PROTOCOL_CATALOG.find(b => b.id === 'tasks')!.definition.module;
-
-function s256(verifier: string): string {
-  return createHash('sha256').update(verifier).digest('base64url');
-}
-
-async function toDataStream(data: unknown): Promise<ReadableStream<Uint8Array> | undefined> {
-  if (data === undefined || data === null) return undefined;
-  if (data instanceof Uint8Array) return DataStream.fromBytes(data);
-  if (data instanceof ArrayBuffer) return DataStream.fromBytes(new Uint8Array(data));
-  if (typeof Blob !== 'undefined' && data instanceof Blob)
-    return DataStream.fromBytes(new Uint8Array(await data.arrayBuffer()));
-  if (typeof data === 'string') return DataStream.fromBytes(new TextEncoder().encode(data));
-  return DataStream.fromBytes(await DataStream.toBytes(data as ReadableStream<Uint8Array>));
-}
-
-function createInProcessDwnRpc(harness: PlatformAgentTestHarness): EnboxRpc {
-  return {
-    get transportProtocols() {
-      return ['http:', 'https:'];
-    },
-    async sendDwnRequest(request: DwnRpcRequest): Promise<DwnRpcResponse> {
-      const msg =
-        request.message && typeof (request.message as { toJSON?: () => unknown }).toJSON === 'function'
-          ? (() => {
-              const s = (request.message as { toJSON: () => unknown }).toJSON();
-              return (typeof s === 'string' ? JSON.parse(s) : s) as GenericMessage;
-            })()
-          : (structuredClone(request.message) as GenericMessage);
-      const dataStream = await toDataStream(request.data);
-      return (await harness.dwn.processMessage(
-        request.targetDid,
-        msg,
-        dataStream ? { dataStream } : undefined,
-      )) as DwnRpcResponse;
-    },
-    async applyReplicatedMessage(request: DwnReplicationApplyRequest): Promise<ReplicationApplyResult> {
-      const msg =
-        request.message && typeof (request.message as { toJSON?: () => unknown }).toJSON === 'function'
-          ? (() => {
-              const s = (request.message as { toJSON: () => unknown }).toJSON();
-              return (typeof s === 'string' ? JSON.parse(s) : s) as GenericMessage;
-            })()
-          : (structuredClone(request.message) as GenericMessage);
-      const dataStream = await toDataStream(request.data);
-      return harness.dwn.applyReplicatedMessage(request.targetDid, msg, {
-        ...(dataStream ? { dataStream } : {}),
-        ...(request.ancestryOnly ? { ancestryOnly: true } : {}),
-      });
-    },
-    async sendDidRequest(_request: DidRpcRequest): Promise<DidRpcResponse> {
-      return { ok: false, status: { code: 501, message: 'Not implemented in test harness' } };
-    },
-    async getServerInfo(dwnUrl: string): Promise<ServerInfo> {
-      return {
-        maxFileSize: 10 * 1024 * 1024,
-        registrationRequirements: [],
-        server: 'in-process',
-        sdkVersion: '0.5.1',
-        url: dwnUrl,
-        version: '0.5.1',
-        webSocketSupport: false,
-      };
-    },
-    async close(): Promise<void> {},
-  };
-}
 
 test('buildReadOnlyConnectPermissionRequests grants read-only Profile alongside Assistant with no mutating scopes', async () => {
   const built = buildReadOnlyConnectPermissionRequests();
@@ -212,22 +134,15 @@ test('E2E OAuth + real Enbox DWN: read-only Profile is surfaced across initializ
     dwnRpcClient: rpc,
     didResolver: resolver as never,
     defaultDwnEndpoints: ['https://dwn.example.test'],
-    inference: {
+    inference: createStubInference({
       model: 'fixture',
-      generate: async () => ({
-        content: '{}',
-        reasoningDetails: [],
-        usage: { promptTokens: 1, completionTokens: 1, totalTokens: 2 },
-        finishReason: 'stop',
-      }),
+      generate: async () => generateResult('{}'),
       run: async () => {
         throw new Error('unused');
       },
-    },
+    }),
   });
-  const server = app.listen(0, '127.0.0.1');
-  await new Promise<void>(resolve => server.once('listening', resolve));
-  const baseUrl = `http://127.0.0.1:${(server.address() as { port: number }).port}`;
+  const { server, baseUrl, close: closeServer } = await startHttpServer(app);
 
   try {
     const client = oauthIssuer.connectController.registerDcrClient({
@@ -236,7 +151,7 @@ test('E2E OAuth + real Enbox DWN: read-only Profile is surfaced across initializ
     });
     const verifier = randomBytes(32).toString('base64url');
     const authzRes = await fetch(
-      `${baseUrl}/oauth/authorize?response_type=code&client_id=${encodeURIComponent(client.clientId)}&redirect_uri=${encodeURIComponent('http://127.0.0.1:9989/cb')}&code_challenge=${s256(verifier)}&code_challenge_method=S256&resource=${encodeURIComponent(`${baseUrl}/mcp`)}&scope=${encodeURIComponent('memory:read module:read module:prepare offline_access')}&format=json`,
+      `${baseUrl}/oauth/authorize?response_type=code&client_id=${encodeURIComponent(client.clientId)}&redirect_uri=${encodeURIComponent('http://127.0.0.1:9989/cb')}&code_challenge=${pkceChallenge(verifier)}&code_challenge_method=S256&resource=${encodeURIComponent(`${baseUrl}/mcp`)}&scope=${encodeURIComponent('memory:read module:read module:prepare offline_access')}&format=json`,
     );
     assert.equal(authzRes.status, 200);
     const tx = (await authzRes.json()) as { transaction_id: string };
@@ -413,8 +328,7 @@ test('E2E OAuth + real Enbox DWN: read-only Profile is surfaced across initializ
     assert.match(fetched.text, /Miami, FL/);
   } finally {
     server.closeAllConnections();
-    await new Promise<void>(resolve => server.close(() => resolve()));
-    app.locals.closeInference();
+    await closeServer();
     oauthIssuer.close();
     aliceEnbox.close();
     await (h.agent as EnboxUserAgent).shutdown({ syncStopTimeoutMs: 250 });

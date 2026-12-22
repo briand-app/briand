@@ -2,7 +2,7 @@ import type { Dispatch, RefObject, SetStateAction } from 'react';
 import type { AppModelVariant } from '@briand/shared/app-model-variants';
 import { MAX_APP_REQUEST_LENGTH } from '@briand/shared/personal-apps';
 import { LoaderCircle, ShieldCheck, Sparkles } from 'lucide-react';
-import AppDialog from '../shared/AppDialog';
+import { Modal } from '../shared/ui';
 import type { AppDraft } from '../chat/types';
 import { AppCreatorModulePicker, type ModulePickerFilter, ParentRequirementHint } from './AppCreatorModulePicker';
 import { ModelVariantField } from './AppCreatorSteps';
@@ -205,12 +205,13 @@ export function AppCreatorEditForm({
   onClose,
 }: AppCreatorEditFormProps) {
   return (
-    <AppDialog
+    <Modal
+      workspace
       title={title}
       subtitle={subtitle}
       closeLabel="Close app form"
       className="app-creator app-creator-edit"
-      busy={busy}
+      closeDisabled={busy}
       onClose={onClose}
     >
       <form
@@ -359,6 +360,6 @@ export function AppCreatorEditForm({
           </footer>
         </div>
       </form>
-    </AppDialog>
+    </Modal>
   );
 }

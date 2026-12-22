@@ -1,6 +1,6 @@
 import { test, expect, type Page } from '@playwright/test';
 import { mockBrowserData } from './browser-data-mock';
-import { mockBackgroundApi } from './background-api-mock';
+import { mockBackgroundApi, mockStandardApiRoutes } from './background-api-mock';
 
 async function setupOnboardingFixture(
   page: Page,
@@ -33,54 +33,28 @@ async function setupOnboardingFixture(
   let profileState: any = options.profile ?? null;
   const profileSaves: any[] = [];
 
-  await page.route(
-    url => url.pathname.startsWith('/api/') || url.pathname.startsWith('/__dwn-test/'),
-    async route => {
-      const request = route.request();
-      const path = new URL(request.url()).pathname;
-      const json = (data: unknown, status = 200) =>
-        route.fulfill({ status, contentType: 'application/json', body: JSON.stringify(data) });
-
-      if (path === '/api/status') {
-        return json({
-          authenticated: true,
-          principal: 'did:jwk:browser-delegate',
-          ownerDid: 'did:jwk:user',
-          expiresAt: '2099-01-01T00:00:00Z',
-          inferenceReady: true,
-          model: 'test/provider-model',
-        });
-      }
+  await mockStandardApiRoutes(page, records, {
+    status: { model: 'test/provider-model' },
+    onRoute: async ({ path, method, body, json }) => {
       if (path === '/api/account/overview') {
-        return options.overview ? json(options.overview) : json({ error: 'Not found' }, 404);
+        await (options.overview ? json(options.overview) : json({ error: 'Not found' }, 404));
+        return true;
       }
       if (path === '/api/entitlements') {
-        return options.entitlements ? json(options.entitlements) : json({ error: 'Not found' }, 404);
-      }
-      if (path === '/api/connectors') {
-        return json({ connectors: [], serverProposals: [], preparedDrafts: [] });
-      }
-      if (path === '/api/fleet/proposals') {
-        return json({ proposals: [] });
+        await (options.entitlements ? json(options.entitlements) : json({ error: 'Not found' }, 404));
+        return true;
       }
       if (path === '/__dwn-test/wallet/connect') {
         if (options.onWalletConnect) await options.onWalletConnect();
-        if (options.walletConnectError) return json({ error: options.walletConnectError }, 400);
-        return json({ ok: true });
+        if (options.walletConnectError) {
+          await json({ error: options.walletConnectError }, 400);
+          return true;
+        }
+        await json({ ok: true });
+        return true;
       }
-      if (path === '/__dwn-test/conversations') return json({ conversations: records.conversation });
-      if (path.startsWith('/__dwn-test/conversations/') && path.endsWith('/messages')) {
-        const convId = decodeURIComponent(path.split('/')[3] ?? '');
-        return json({ messages: records.message.filter(item => item.conversationId === convId) });
-      }
-      if (path.startsWith('/__dwn-test/conversations/') && path.endsWith('/runs')) {
-        const convId = decodeURIComponent(path.split('/')[3] ?? '');
-        return json({ runs: records.run.filter(item => item.conversationId === convId) });
-      }
-      if (path === '/__dwn-test/memories') return json({ memories: records.memory });
       if (path === '/__dwn-test/profile') {
-        if (request.method() === 'POST') {
-          const body = request.postDataJSON();
+        if (method === 'POST') {
           profileSaves.push(body);
           profileState = {
             exists: true,
@@ -89,32 +63,13 @@ async function setupOnboardingFixture(
             ...(body.avatarB64 ? { avatarB64: body.avatarB64, avatarFormat: body.avatarFormat } : {}),
             ...(body.heroB64 ? { heroB64: body.heroB64, heroFormat: body.heroFormat } : {}),
           };
-          return json({ profile: profileState });
         }
-        return json({ profile: profileState });
+        await json({ profile: profileState });
+        return true;
       }
-      if (path === '/__dwn-test/protocols') return json({ protocols: [] });
-      if (path === '/__dwn-test/sync') return json({ remaining: 0 });
-      if (path.startsWith('/__dwn-test/records/memory')) {
-        if (request.method() === 'POST') {
-          const body = request.postDataJSON();
-          const mem = { id: `memory-${records.memory.length + 1}`, ...(body?.data ?? {}) };
-          records.memory.push(mem);
-          return json({ record: mem }, 201);
-        }
-        if (request.method() === 'PATCH') {
-          const id = path.split('/').pop();
-          const body = request.postDataJSON();
-          const target = records.memory.find(item => item.id === id);
-          if (target) Object.assign(target, body?.changes ?? {});
-          return json({ record: target });
-        }
-        return json({ records: records.memory });
-      }
-      if (path.startsWith('/__dwn-test/records/')) return json({ records: [] });
-      return json({ ok: true });
+      return false;
     },
-  );
+  });
 
   await mockBackgroundApi(page, records);
 
@@ -791,26 +746,11 @@ test('prioritizes pending Briand credit recovery in Settings, blocks competing i
   });
 
   const records: Record<string, any[]> = { conversation: [], message: [], run: [], memory: [] };
-  await page.route(
-    url => url.pathname.startsWith('/api/') || url.pathname.startsWith('/__dwn-test/'),
-    async route => {
-      const request = route.request();
-      const path = new URL(request.url()).pathname;
-      const json = (data: unknown, status = 200) =>
-        route.fulfill({ status, contentType: 'application/json', body: JSON.stringify(data) });
-
-      if (path === '/api/status') {
-        return json({
-          authenticated: true,
-          principal: 'did:jwk:browser-delegate',
-          ownerDid: 'did:jwk:user',
-          expiresAt: '2099-01-01T00:00:00Z',
-          inferenceReady: true,
-        });
-      }
+  await mockStandardApiRoutes(page, records, {
+    onRoute: async ({ path, method, json }) => {
       if (path === '/api/account/overview') {
         overviewCalls += 1;
-        return json({
+        await json({
           accountId: 'did:jwk:user',
           mintUrl: 'https://mint.enbox.id',
           walletCreditsUrl: 'https://wallet.enbox.id/settings/credits',
@@ -851,14 +791,16 @@ test('prioritizes pending Briand credit recovery in Settings, blocks competing i
           },
           storage: { dwnNodes: [] },
         });
+        return true;
       }
-      if (path === '/api/entitlements/redeem' && request.method() === 'POST') {
+      if (path === '/api/entitlements/redeem' && method === 'POST') {
         redeemCalls += 1;
         if (redeemMode === 'ambiguous409') {
-          return json({ error: 'Token already spent.', code: 'TOKEN_ALREADY_SPENT' }, 409);
+          await json({ error: 'Token already spent.', code: 'TOKEN_ALREADY_SPENT' }, 409);
+          return true;
         }
         llmRemainingMicros = 5_000_000;
-        return json({
+        await json({
           redeemed: { redeemedCount: 2, addedVmDays: 30, addedLlmMicros: 5_000_000 },
           status: {
             accountId: 'did:jwk:user',
@@ -872,17 +814,11 @@ test('prioritizes pending Briand credit recovery in Settings, blocks competing i
             grants: [],
           },
         });
+        return true;
       }
-      if (path === '/api/connectors') return json({ connectors: [], serverProposals: [], preparedDrafts: [] });
-      if (path === '/api/fleet/proposals') return json({ proposals: [] });
-      if (path === '/__dwn-test/conversations') return json({ conversations: [] });
-      if (path === '/__dwn-test/memories') return json({ memories: [] });
-      if (path === '/__dwn-test/protocols') return json({ protocols: [] });
-      if (path === '/__dwn-test/sync') return json({ remaining: 0 });
-      if (path.startsWith('/__dwn-test/records/')) return json({ records: [] });
-      return json({ ok: true });
+      return false;
     },
-  );
+  });
   await mockBackgroundApi(page, records);
 
   await page.goto('/?view=settings');

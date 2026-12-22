@@ -6,7 +6,7 @@ import { AttachmentProtocol, ATTACHMENT_PROTOCOL_URI } from '@briand/shared/atta
 import { AssistantProtocol } from '@briand/shared/protocol';
 import {
   MAX_ATTACHMENT_BYTES,
-  MAX_ATTACHMENT_TOTAL_BYTES,
+  MAX_ATTACHMENTS_TOTAL_BYTES,
   sanitizeAttachmentRefs,
   validateAttachmentBatch,
 } from '@briand/shared/attachments';
@@ -178,7 +178,10 @@ test('durable refs are bounded projections and blocked analyses never become rea
   assert.throws(() => validateAttachmentBatch([{ size: MAX_ATTACHMENT_BYTES + 1 }]), /25 MiB/);
   assert.throws(
     () =>
-      validateAttachmentBatch([{ size: MAX_ATTACHMENT_TOTAL_BYTES / 2 + 1 }, { size: MAX_ATTACHMENT_TOTAL_BYTES / 2 }]),
+      validateAttachmentBatch([
+        { size: MAX_ATTACHMENTS_TOTAL_BYTES / 2 + 1 },
+        { size: MAX_ATTACHMENTS_TOTAL_BYTES / 2 },
+      ]),
     /30 MiB/,
   );
 });

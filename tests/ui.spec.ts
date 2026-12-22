@@ -229,7 +229,6 @@ test('observes a completed background response and restores it after reload', as
     mock.requests.some(request => /^\/api\/(chat|conversations|memories|protocols|auth\/connect)/.test(request.path)),
   ).toBe(false);
   await page.getByRole('button', { name: 'Response details', exact: true }).click();
-  await page.locator('.run-card summary').first().click();
   await expect(page.locator('.run-card dt').filter({ hasText: 'Cost' })).toHaveCount(0);
   await expect(page.locator('.run-card dt').filter({ hasText: 'Duration' })).toBeVisible();
   await expect(page.getByText('Planner · completed')).toHaveCount(0);

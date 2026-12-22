@@ -1,4 +1,5 @@
 import { EntitlementError } from './entitlement-ledger.js';
+import { abortable } from './openrouter-http.js';
 import { expandProtectedSecrets, redactProtectedSecrets } from './policy.js';
 
 export const DEFAULT_TTS_MODEL = 'mistralai/voxtral-mini-tts-3-0';
@@ -183,18 +184,6 @@ export function validateSpeechSynthesisInput(
   }
 
   return { text: redacted, voice, format, ...(speed !== undefined ? { speed } : {}) };
-}
-
-async function abortable<T>(operation: Promise<T>, signal: AbortSignal): Promise<T> {
-  if (signal.aborted) {
-    void operation.catch(() => {});
-    throw signal.reason;
-  }
-  return new Promise<T>((resolve, reject) => {
-    const abort = () => reject(signal.reason);
-    signal.addEventListener('abort', abort, { once: true });
-    operation.then(resolve, reject).finally(() => signal.removeEventListener('abort', abort));
-  });
 }
 
 function boundedAudioStream(

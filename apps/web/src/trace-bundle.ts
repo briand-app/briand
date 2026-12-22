@@ -1,5 +1,6 @@
 import type { BackgroundJob } from '@briand/shared/background-jobs';
 import { sha256Hex } from '@briand/shared/capability-contract';
+import { isRecord } from '@briand/shared/record-schema';
 import type {
   AnyTraceRecord,
   FeedbackBundleSummary,
@@ -8,6 +9,8 @@ import type {
   FeedbackRating,
   SharedFeedbackBundle,
 } from '@briand/shared/traces';
+import type { Conversation, Memory, Message } from './api';
+import { browserData } from './enbox-client';
 
 export function jobConversationId(job: BackgroundJob): string | undefined {
   if (typeof job.appContext?.conversationId === 'string' && job.appContext.conversationId) {
@@ -56,9 +59,6 @@ export function jobUserMessageId(job: BackgroundJob): string | undefined {
   }
   return undefined;
 }
-import { isRecord } from '@briand/shared/record-schema';
-import type { Conversation, Memory, Message } from './api';
-import { browserData } from './enbox-client';
 
 function sanitizeMessageForBundle(message: Message): Record<string, unknown> {
   const { attachments, ...rest } = message;
@@ -194,8 +194,6 @@ export async function collectConversationTraces(
       String(a.id ?? a.traceId ?? '').localeCompare(String(b.id ?? b.traceId ?? '')),
   );
 }
-
-export { sha256Hex };
 
 export interface AssembledConversationBundle {
   bundle: SharedFeedbackBundle;
@@ -395,9 +393,10 @@ export async function assembleConversationBundle(params: {
       : {}),
   };
 
-  bundle.summary.approxBytes = new TextEncoder().encode(JSON.stringify(bundle)).byteLength;
+  const compactBytes = new TextEncoder().encode(JSON.stringify(bundle)).byteLength;
+  bundle.summary.approxBytes = compactBytes;
   const json = JSON.stringify(bundle, null, 2);
-  const bytes = new TextEncoder().encode(JSON.stringify(bundle)).byteLength;
+  const bytes = compactBytes + String(compactBytes).length - 1;
   const digest = await sha256Hex(json);
   return { bundle, json, bytes, digest };
 }

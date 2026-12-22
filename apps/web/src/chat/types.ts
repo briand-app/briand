@@ -1,7 +1,7 @@
 import type { FormEvent } from 'react';
 import type { AttachmentRef } from '@briand/shared/attachments';
 import type { Message } from '../api';
-import type { PendingAttachment } from '../attachment-analysis';
+import type { PendingAttachment } from '../attachment-store';
 
 /** Staged composer attachment tracked while uploading to the DWN. */
 export interface DraftAttachment extends PendingAttachment {

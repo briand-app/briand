@@ -1,10 +1,12 @@
 import { useEffect, useId, useRef, useState } from 'react';
 import { Plus, Trash2 } from 'lucide-react';
 import { resolveSchema, type JsonSchema } from '@briand/shared/json-schema';
+import { humanize } from '@briand/shared/record-display';
+import { isRecord } from '@briand/shared/record-schema';
 import { localOffsetIso } from '@briand/microapp-runtime/record-normalize';
 export { resolveSchema, type JsonSchema };
 
-function toDateTimeLocalValue(value: unknown): string {
+export function toDateTimeLocalValue(value: unknown): string {
   if (typeof value !== 'string' || !value.trim()) return '';
   if (/^\d{4}-\d{2}-\d{2}T\d{2}:\d{2}/.test(value.trim()) && !/(?:Z|[+-]\d{2}:\d{2})$/i.test(value.trim())) {
     return value.trim().slice(0, 16);
@@ -15,13 +17,7 @@ function toDateTimeLocalValue(value: unknown): string {
   return `${parsed.getFullYear()}-${pad(parsed.getMonth() + 1)}-${pad(parsed.getDate())}T${pad(parsed.getHours())}:${pad(parsed.getMinutes())}`;
 }
 
-const record = (value: unknown): Record<string, unknown> =>
-  value && typeof value === 'object' && !Array.isArray(value) ? (value as Record<string, unknown>) : {};
-const title = (key: string) =>
-  key
-    .replace(/([a-z])([A-Z])/g, '$1 $2')
-    .replace(/[_-]/g, ' ')
-    .replace(/^./, c => c.toUpperCase());
+const asRecord = (value: unknown): Record<string, unknown> => (isRecord(value) ? value : {});
 
 export function schemaDefault(schema: JsonSchema | undefined, root = schema, depth = 0): unknown {
   if (!schema || typeof schema === 'boolean' || depth > 8) return undefined;
@@ -174,7 +170,7 @@ export function SchemaFields({
     );
   }
   const s = resolved;
-  const label = s.title || title(name);
+  const label = s.title || humanize(name);
   const isDisabled = disabled || s.readOnly === true;
   const types = Array.isArray(s.type) ? s.type.filter(type => type !== 'null') : s.type ? [s.type] : [];
   const type =
@@ -236,7 +232,7 @@ export function SchemaFields({
           </button>
         </div>
       );
-    const data = record(value);
+    const data = asRecord(value);
     const properties = s.properties || {};
     const update = (key: string, next: unknown) => {
       const copy = { ...data };
@@ -278,7 +274,7 @@ export function SchemaFields({
               value={extras}
               expectedType="object"
               onChange={next => {
-                const extra = record(next);
+                const extra = asRecord(next);
                 const clean = Object.fromEntries(Object.entries(data).filter(([key]) => key in properties));
                 // Explicit schema properties are edited by their own fields, never overwritten here.
                 change({
