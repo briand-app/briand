@@ -325,7 +325,14 @@ test('events micro-dapp batched parentId queries handle >50 parents cleanly with
 
 test('microapp runtime template uses local synced DWN for records via @enbox/react + ModuleStore', async () => {
   const { MICROAPP_TEMPLATE_URL } = await import('@briand/microapp-runtime');
-  const runtimeSource = readFileSync(new URL('src/runtime.ts', MICROAPP_TEMPLATE_URL), 'utf8');
+  const runtimeFiles = [
+    'src/runtime.ts',
+    'src/runtime-types.ts',
+    'src/runtime-modules.ts',
+    'src/runtime-collections.ts',
+    'src/runtime-store.ts',
+  ];
+  const runtimeSource = runtimeFiles.map(file => readFileSync(new URL(file, MICROAPP_TEMPLATE_URL), 'utf8')).join('\n');
   const appEntrySource = readFileSync(new URL('src/app-entry.tsx', MICROAPP_TEMPLATE_URL), 'utf8');
 
   assert.doesNotMatch(

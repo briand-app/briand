@@ -40,8 +40,7 @@ flowchart LR
   one wallet request. Receipts support undo against the recorded version.
   `packages/server/src/chat/` (`BackgroundChatService`) completes requested saves
   before composing a response and exposes `records_save` for other structured
-  changes. Literal watchlist requests default new symbols to `watching`, preserve
-  existing holdings, and require no company lookup or briefing schedule.
+  changes.
 - Browser control APIs require an owner-signed, unrestricted `RecordsWrite`
   grant for the unified private `BriandProtocol`
   (`https://briand.app/modules/briand/v1`, re-exported as
@@ -81,14 +80,14 @@ flowchart LR
   and account worker process the data needed for the requested work.
 - Actor IDs are set by authenticated code. An MCP connector can inspect/cancel
   its own jobs. It cannot approve private field sharing on the owner's behalf.
-- For a missing module, the web wallet installs its authored definition on the
+- For a missing module, the web wallet installs its definition on the
   selected DWN and issues the requested record grants in the same ceremony.
   A connector also needs the owner's approval for that named tool and collection.
   Its approval link opens the original job. The gateway checks the worker's live
   permissions, binds consent to the current connector registration, and resumes
   that job. Reads return current DWN rows. Browser sync conveys no module authority.
   The integration cases in `packages/server/src/background-mcp.test.ts` exercise a fresh
-  Watchlist and a second authored module under the default save policy.
+  Watchlist, Tasks, and multi-collection Bills and Budgets under the default save policy.
 
 ## Queue and recovery
 
@@ -183,8 +182,9 @@ business rule is correct. Preview uses labelled synthetic examples. Public
 hosting receives static files, never the owner's DWN records or publishing
 credentials.
 
-Versions and source archives live in the unified `BriandProtocol` (`app` and
-`appVersion` paths). `packages/server/src/r2-app-publisher.ts` (`R2AppPublisher`)
+App metadata and versioned sources (`tsx`/`css`) live in the unified
+`BriandProtocol` (`app` and `appVersion` paths); standalone source ZIP exports
+are assembled on demand. `packages/server/src/r2-app-publisher.ts` (`R2AppPublisher`)
 publishes verified static builds to Cloudflare R2 (`briand-apps`) behind
 `apps-host.briand.internal`, assigning each `(ownerDid, appId)` an opaque
 two-word subdomain (`<slug>.on.briand.app`). Publication intents reconcile an
@@ -199,11 +199,11 @@ tools, plus Search (`Cmd/Ctrl+K`) and Settings. Data browsing, bundle import,
 record editing, conversation archive import, memory review, proactive routines,
 and connected MCP tools live in dedicated feature pages under `apps/web/src/`.
 
-Autonomous workers, custom capabilities, worker workflows, webhook hooks, and
-the legacy Cloudflare Pages publisher have been retired and removed from the
-codebase. Legacy browser-DWN transition endpoints (`/api/auth/connect`,
-`/api/chat`, `/api/conversations`, `/api/memories`, `/api/protocols`,
-`/api/assistant/protocols`) still return 410.
+Autonomous workers, custom capabilities, worker workflows, webhook hooks,
+legacy browser-DWN transition endpoints (`/api/auth/connect`, `/api/chat`,
+`/api/conversations`, `/api/memories`, `/api/protocols`,
+`/api/assistant/protocols`), and the legacy Cloudflare Pages publisher have been
+retired and removed from the codebase (retired routes return 404).
 
 The previous production config allowed workers inside the gateway process. That
 fallback is now restricted to development. A local machine reference migrates to
