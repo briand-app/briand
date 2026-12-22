@@ -11,7 +11,7 @@ import {
   requestedAppChange,
   requestedPublication,
   requiresFreshRecordSaveForBuild,
-} from './background-chat.js';
+} from './chat/index.js';
 import { moduleDirectory } from '@briand/shared/module-directory';
 import { FILES_PROTOCOL_URI } from '@briand/shared/files-protocol';
 import { join } from 'node:path';

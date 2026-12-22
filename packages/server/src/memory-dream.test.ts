@@ -23,7 +23,7 @@ import type { CloudCoordinator } from './cloud-coordinator.js';
 import { InferenceError, type InferenceProvider } from './inference.js';
 import { createBackgroundDwnHarness } from './test-support/background-dwn-harness.js';
 import { dreamScheduleId } from './memory-dream-service.js';
-import { hasPersonalMemorySignal } from './background-chat.js';
+import { hasPersonalMemorySignal } from './chat/index.js';
 
 const TASKS_URI = PROTOCOL_CATALOG.find(b => b.id === 'tasks')!.definition.module;
 

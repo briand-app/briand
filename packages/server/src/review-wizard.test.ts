@@ -11,7 +11,7 @@ import {
   reviewSubtitle,
   shouldUseReviewWizard,
 } from '@briand/web/review-wizard';
-import { chatModuleDirectory, combinedWait } from './background-chat.js';
+import { chatModuleDirectory, combinedWait } from './chat/index.js';
 import { JobWaitError } from './background-job-runner.js';
 
 function makeReview(

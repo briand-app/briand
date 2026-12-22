@@ -20,7 +20,7 @@ import { BackgroundWorkspace } from './background-workspace.js';
 import type { CloudCoordinator } from './cloud-coordinator.js';
 import type { InferenceProvider } from './inference.js';
 import { CaptureService, selectStage1CaptureDirectory } from './capture-service.js';
-import { chatModuleDirectory } from './background-chat.js';
+import { chatModuleDirectory } from './chat/index.js';
 import { InMemoryMcpStore, MemoryMcpServer, createDefaultLocalConnectorEntry } from './mcp/mcp-server.js';
 import { validateImportedSchema } from './schema-validation.js';
 import { createBackgroundDwnHarness } from './test-support/background-dwn-harness.js';
