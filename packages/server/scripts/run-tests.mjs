@@ -7,7 +7,7 @@ const INTEGRATION_RE =
 const MICROAPPS_RE = /^microapp-.*\.test\.ts$/;
 
 const CONCURRENCY = {
-  microapps: 2,
+  microapps: 3,
   integration: 3,
   unit: 4,
 };
