@@ -3,17 +3,16 @@ import { isRecord } from '@briand/shared/record-schema';
 import type { Request, Response } from 'express';
 import type { RegisteredOAuthClient } from '../../wallet-oauth/connect-controller.js';
 import type { OAuthIssuer } from '../../wallet-oauth/oidc-issuer.js';
-import {
-  ENBOX_MCP_SERVER_INSTRUCTIONS,
-  MCP_RESULT_META,
-  MemoryMcpError,
-  type MemoryMcpServer,
-  UI_CARD_TOOLS,
-} from '../mcp-server.js';
+import { ENBOX_MCP_SERVER_INSTRUCTIONS, MCP_RESULT_META, MemoryMcpError, UI_CARD_TOOLS } from '../mcp-server.js';
 import { getMcpSkill, listMcpSkills, MCP_SKILLS_EXTENSION } from '../mcp-skills.js';
 import { MCP_TASKS_EXTENSION } from '../mcp-tasks.js';
 import { resultText } from '../presentation.js';
-import { computeMrtrContinuation, handleMrtrInputResponses, maybeBuildElicitationResponse } from './mcp-mrtr.js';
+import {
+  computeMrtrContinuation,
+  handleMrtrInputResponses,
+  maybeBuildElicitationResponse,
+  type McpRpcCallContext,
+} from './mcp-mrtr.js';
 import type { RemoteMcpBridgeRegistry, RemoteMcpRouterOptions } from './registry.js';
 import {
   buildChatGptInsufficientScopeReply,
@@ -306,22 +305,12 @@ async function handleCompatToolCall(
   }
 }
 
-async function handleTasksMethod(ctx: {
-  res: Response;
-  method: 'tasks/get' | 'tasks/update' | 'tasks/cancel';
-  requestId: string | number | null;
-  params: Record<string, unknown>;
-  mcpServer: MemoryMcpServer;
-  connectorEntry: ConnectorRegistrationEntry;
-  registeredClient: RegisteredOAuthClient | undefined;
-  expectedGrantGeneration: number;
-  grantedScopes: string[];
-  baseUrl: string;
-  reply: (result: Record<string, unknown>) => Response;
-}): Promise<Response> {
+async function handleTasksMethod(
+  rpc: McpRpcCallContext,
+  method: 'tasks/get' | 'tasks/update' | 'tasks/cancel',
+): Promise<Response> {
   const {
     res,
-    method,
     requestId,
     params,
     mcpServer,
@@ -331,7 +320,7 @@ async function handleTasksMethod(ctx: {
     grantedScopes,
     baseUrl,
     reply,
-  } = ctx;
+  } = rpc;
   const taskId = typeof params.taskId === 'string' ? params.taskId.trim() : '';
   if (!taskId) {
     return res.json(rpcError(requestId, -32602, `${method} requires params.taskId.`));
@@ -361,67 +350,38 @@ async function handleTasksMethod(ctx: {
   }
 }
 
-async function maybeBuildTaskResponse(ctx: {
-  options: RemoteMcpRouterOptions;
-  mcpServer: MemoryMcpServer;
-  stateless: boolean;
-  clientCapabilities: Record<string, unknown>;
-  output: Record<string, unknown>;
-  requestId: string | number | null;
-  serverInfo: ReturnType<typeof buildMcpServerInfo>;
-  expectedGrantGeneration: number;
-  grantedScopes: string[];
-}): Promise<Record<string, unknown> | undefined> {
-  const clientExtensions = isRecord(ctx.clientCapabilities.extensions) ? ctx.clientCapabilities.extensions : {};
-  const clientSupportsTasks = Boolean(ctx.options.background && isRecord(clientExtensions[MCP_TASKS_EXTENSION]));
+async function maybeBuildTaskResponse(
+  rpc: McpRpcCallContext,
+  output: Record<string, unknown>,
+): Promise<Record<string, unknown> | undefined> {
+  const clientExtensions = isRecord(rpc.clientCapabilities.extensions) ? rpc.clientCapabilities.extensions : {};
+  const clientSupportsTasks = Boolean(rpc.options.background && isRecord(clientExtensions[MCP_TASKS_EXTENSION]));
   if (
-    !ctx.stateless ||
+    !rpc.stateless ||
     !clientSupportsTasks ||
-    typeof ctx.output.jobId !== 'string' ||
-    ['succeeded', 'failed', 'cancelled'].includes(String(ctx.output.status ?? ''))
+    typeof output.jobId !== 'string' ||
+    ['succeeded', 'failed', 'cancelled'].includes(String(output.status ?? ''))
   ) {
     return undefined;
   }
-  const task = await ctx.mcpServer.getTask(ctx.output.jobId, {
-    expectedGrantGeneration: ctx.expectedGrantGeneration,
-    grantedScopes: ctx.grantedScopes,
+  const task = await rpc.mcpServer.getTask(output.jobId, {
+    expectedGrantGeneration: rpc.expectedGrantGeneration,
+    grantedScopes: rpc.grantedScopes,
   });
   return {
     jsonrpc: '2.0',
-    id: ctx.requestId,
+    id: rpc.requestId,
     result: {
       resultType: 'task',
       task,
-      _meta: {
-        'io.modelcontextprotocol/serverInfo': ctx.serverInfo,
-      },
+      _meta: { 'io.modelcontextprotocol/serverInfo': rpc.serverInfo },
     },
   };
 }
 
-async function handleToolsCall(ctx: {
-  res: Response;
-  options: RemoteMcpRouterOptions;
-  oauthIssuer: OAuthIssuer;
-  registry: RemoteMcpBridgeRegistry;
-  mcpServer: MemoryMcpServer;
-  connectorEntry: ConnectorRegistrationEntry;
-  registeredClient: RegisteredOAuthClient | undefined;
-  expectedGrantGeneration: number;
-  grantedScopes: string[];
-  baseUrl: string;
-  stateless: boolean;
-  requestId: string | number | null;
-  params: Record<string, unknown>;
-  clientCapabilities: Record<string, unknown>;
-  serverInfo: ReturnType<typeof buildMcpServerInfo>;
-  reply: (result: Record<string, unknown>) => Response;
-}): Promise<Response> {
+async function handleToolsCall(rpc: McpRpcCallContext): Promise<Response> {
   const {
     res,
-    options,
-    oauthIssuer,
-    registry,
     mcpServer,
     connectorEntry,
     registeredClient,
@@ -431,10 +391,8 @@ async function handleToolsCall(ctx: {
     stateless,
     requestId,
     params,
-    clientCapabilities,
-    serverInfo,
     reply,
-  } = ctx;
+  } = rpc;
   if (typeof params.name !== 'string' || !params.name.trim()) {
     return res.json(rpcError(requestId, -32602, 'tools/call requires params.name.'));
   }
@@ -451,21 +409,7 @@ async function handleToolsCall(ctx: {
   let output: Record<string, unknown>;
   try {
     if (params.inputResponses !== undefined) {
-      return await handleMrtrInputResponses({
-        oauthIssuer,
-        registry,
-        mcpServer,
-        connectorEntry,
-        registeredClient,
-        expectedGrantGeneration,
-        grantedScopes,
-        baseUrl,
-        toolName,
-        continuation,
-        params,
-        signal: controller.signal,
-        reply,
-      });
+      return await handleMrtrInputResponses(rpc, toolName, continuation, controller.signal);
     }
     output = await mcpServer.callTool(toolName, toolArgs, {
       expectedGrantGeneration,
@@ -496,30 +440,10 @@ async function handleToolsCall(ctx: {
 
   // SEP-2663: If a stateless 2026-07-28 client declares io.modelcontextprotocol/tasks,
   // return a durable server-directed Task handle for non-terminal background jobs.
-  const taskResponse = await maybeBuildTaskResponse({
-    options,
-    mcpServer,
-    stateless,
-    clientCapabilities,
-    output,
-    requestId,
-    serverInfo,
-    expectedGrantGeneration,
-    grantedScopes,
-  });
+  const taskResponse = await maybeBuildTaskResponse(rpc, output);
   if (taskResponse) return res.json(taskResponse);
 
-  const elicitation = maybeBuildElicitationResponse({
-    oauthIssuer,
-    registry,
-    connectorEntry,
-    stateless,
-    clientCapabilities,
-    requestId,
-    toolName,
-    continuation,
-    output,
-  });
+  const elicitation = maybeBuildElicitationResponse(rpc, toolName, continuation, output);
   if (elicitation) return res.json(elicitation);
 
   const resultMeta = (output as Record<symbol, unknown>)[MCP_RESULT_META];
@@ -530,18 +454,11 @@ async function handleToolsCall(ctx: {
   });
 }
 
-async function handleResourceOrSkillMethod(ctx: {
-  res: Response;
-  method: 'resources/list' | 'resources/templates/list' | 'resources/read' | 'skills/list' | 'skills/get';
-  requestId: string | number | null;
-  params: Record<string, unknown>;
-  stateless: boolean;
-  mcpServer: MemoryMcpServer;
-  expectedGrantGeneration: number;
-  grantedScopes: string[];
-  reply: (result: Record<string, unknown>) => Response;
-}): Promise<Response> {
-  const { res, method, requestId, params, stateless, mcpServer, expectedGrantGeneration, grantedScopes, reply } = ctx;
+async function handleResourceOrSkillMethod(
+  rpc: McpRpcCallContext,
+  method: 'resources/list' | 'resources/templates/list' | 'resources/read' | 'skills/list' | 'skills/get',
+): Promise<Response> {
+  const { res, requestId, params, stateless, mcpServer, expectedGrantGeneration, grantedScopes, reply } = rpc;
   // MCP Apps save card plus scope-filtered read-only Briand data resources.
   if (method === 'resources/list') {
     return reply({
@@ -612,18 +529,8 @@ async function handleResourceOrSkillMethod(ctx: {
   }
 }
 
-async function handleReadOnlyRpcMethod(ctx: {
-  res: Response;
-  method: string;
-  requestId: string | number | null;
-  params: Record<string, unknown>;
-  stateless: boolean;
-  mcpServer: MemoryMcpServer;
-  expectedGrantGeneration: number;
-  grantedScopes: string[];
-  reply: (result: Record<string, unknown>) => Response;
-}): Promise<Response | undefined> {
-  const { res, method, requestId, params, stateless, mcpServer, grantedScopes, reply } = ctx;
+async function handleReadOnlyRpcMethod(rpc: McpRpcCallContext, method: string): Promise<Response | undefined> {
+  const { res, requestId, params, stateless, mcpServer, grantedScopes, reply } = rpc;
   if (method === 'ping') return reply({});
   if (method === 'tools/list') {
     return reply({
@@ -661,63 +568,13 @@ async function handleReadOnlyRpcMethod(ctx: {
     method === 'skills/list' ||
     method === 'skills/get'
   ) {
-    return handleResourceOrSkillMethod({ ...ctx, method });
+    return handleResourceOrSkillMethod(rpc, method);
   }
   return undefined;
 }
 
-async function dispatchJsonRpcMethod(ctx: {
-  res: Response;
-  options: RemoteMcpRouterOptions;
-  oauthIssuer: OAuthIssuer;
-  registry: RemoteMcpBridgeRegistry;
-  connectorEntry: ConnectorRegistrationEntry;
-  registeredClient: RegisteredOAuthClient | undefined;
-  expectedGrantGeneration: number;
-  grantedScopes: string[];
-  baseUrl: string;
-  stateless: boolean;
-  requestId: string | number | null;
-  method: string;
-  params: Record<string, unknown>;
-  requestMeta: Record<string, unknown>;
-}): Promise<Response> {
-  const {
-    res,
-    options,
-    oauthIssuer,
-    registry,
-    connectorEntry,
-    registeredClient,
-    expectedGrantGeneration,
-    grantedScopes,
-    baseUrl,
-    stateless,
-    requestId,
-    method,
-    params,
-    requestMeta,
-  } = ctx;
-  const mcpServer = await registry.getServerForConnector(connectorEntry.ownerDid, connectorEntry.entryId);
-  const clientCapabilities = isRecord(requestMeta['io.modelcontextprotocol/clientCapabilities'])
-    ? requestMeta['io.modelcontextprotocol/clientCapabilities']
-    : {};
-  const serverInfo = buildMcpServerInfo(baseUrl);
-  const reply = (result: Record<string, unknown>) =>
-    res.json({
-      jsonrpc: '2.0',
-      id: requestId,
-      result: stateless
-        ? {
-            resultType: 'complete',
-            ...result,
-            _meta: {
-              ...(isRecord(result._meta) ? result._meta : {}),
-              'io.modelcontextprotocol/serverInfo': serverInfo,
-            },
-          }
-        : result,
-    });
+async function dispatchJsonRpcMethod(rpc: McpRpcCallContext, method: string): Promise<Response> {
+  const { res, options, mcpServer, expectedGrantGeneration, grantedScopes, requestId, params, serverInfo, reply } = rpc;
   const capabilities = {
     tools: { listChanged: false },
     prompts: { listChanged: false },
@@ -753,54 +610,15 @@ async function dispatchJsonRpcMethod(ctx: {
     });
   }
 
-  const readOnlyHandled = await handleReadOnlyRpcMethod({
-    res,
-    method,
-    requestId,
-    params,
-    stateless,
-    mcpServer,
-    expectedGrantGeneration,
-    grantedScopes,
-    reply,
-  });
+  const readOnlyHandled = await handleReadOnlyRpcMethod(rpc, method);
   if (readOnlyHandled) return readOnlyHandled;
 
   if (method === 'tasks/get' || method === 'tasks/update' || method === 'tasks/cancel') {
-    return handleTasksMethod({
-      res,
-      method,
-      requestId,
-      params,
-      mcpServer,
-      connectorEntry,
-      registeredClient,
-      expectedGrantGeneration,
-      grantedScopes,
-      baseUrl,
-      reply,
-    });
+    return handleTasksMethod(rpc, method);
   }
 
   // method === 'tools/call'
-  return handleToolsCall({
-    res,
-    options,
-    oauthIssuer,
-    registry,
-    mcpServer,
-    connectorEntry,
-    registeredClient,
-    expectedGrantGeneration,
-    grantedScopes,
-    baseUrl,
-    stateless,
-    requestId,
-    params,
-    clientCapabilities,
-    serverInfo,
-    reply,
-  });
+  return handleToolsCall(rpc);
 }
 
 export function createMcpRequestDispatcher(deps: McpDispatcherDeps): McpRequestDispatcher {
@@ -868,21 +686,47 @@ export function createMcpRequestDispatcher(deps: McpDispatcherDeps): McpRequestD
       return res.status(stateless ? 404 : 200).json(rpcError(requestId, -32601, `Method not found: ${method}`));
     }
 
-    return dispatchJsonRpcMethod({
-      res,
-      options,
-      oauthIssuer,
-      registry,
-      connectorEntry,
-      registeredClient,
-      expectedGrantGeneration: claims.grant_generation,
-      grantedScopes,
-      baseUrl,
-      stateless,
-      requestId,
+    const mcpServer = await registry.getServerForConnector(connectorEntry.ownerDid, connectorEntry.entryId);
+    const clientCapabilities = isRecord(requestMeta['io.modelcontextprotocol/clientCapabilities'])
+      ? requestMeta['io.modelcontextprotocol/clientCapabilities']
+      : {};
+    const serverInfo = buildMcpServerInfo(baseUrl);
+    const reply = (result: Record<string, unknown>) =>
+      res.json({
+        jsonrpc: '2.0',
+        id: requestId,
+        result: stateless
+          ? {
+              resultType: 'complete',
+              ...result,
+              _meta: {
+                ...(isRecord(result._meta) ? result._meta : {}),
+                'io.modelcontextprotocol/serverInfo': serverInfo,
+              },
+            }
+          : result,
+      });
+
+    return dispatchJsonRpcMethod(
+      {
+        res,
+        options,
+        oauthIssuer,
+        registry,
+        mcpServer,
+        connectorEntry,
+        registeredClient,
+        expectedGrantGeneration: claims.grant_generation,
+        grantedScopes,
+        baseUrl,
+        stateless,
+        requestId,
+        params,
+        clientCapabilities,
+        serverInfo,
+        reply,
+      },
       method,
-      params,
-      requestMeta,
-    });
+    );
   };
 }

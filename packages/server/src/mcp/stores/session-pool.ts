@@ -20,7 +20,7 @@ import { ALL_SERVER_DIRECTORY_BUNDLES, typedProtocol } from '../../protocols.js'
 import type { SealedDelegatePayload, WorkloadKeySealer } from '../../wallet-oauth/workload-sealer.js';
 import { MemoryMcpError } from '../server/types.js';
 
-export interface CachedDelegateHandle {
+interface CachedDelegateHandle {
   cacheKey: string;
   ownerDid: string;
   entryId: string;

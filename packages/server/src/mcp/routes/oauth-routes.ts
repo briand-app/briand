@@ -1,8 +1,9 @@
 import type { ConnectorMemoryScope } from '@briand/shared/capability-contract';
-import express, { type NextFunction, type Request, type Response } from 'express';
-import { InferenceAuthenticationError } from '../../inference-auth.js';
+import express, { type NextFunction, type Request, type Response, type Router } from 'express';
+import { InferenceAuthenticationError, type InferenceAuth } from '../../inference-auth.js';
 import { TurnError } from '../../inference-turns.js';
 import { OAuthEnrollmentError } from '../../wallet-oauth/connect-controller.js';
+import type { OAuthIssuer } from '../../wallet-oauth/oidc-issuer.js';
 import { createWalletConnectRoutes } from '../../wallet-oauth/wallet-connect-routes.js';
 import { WalletConnectError } from '../../wallet-oauth/wallet-transactions.js';
 import { mountOAuthBrowserAuthorizeRoutes } from './oauth-browser-authorize.js';
@@ -33,8 +34,12 @@ function extractClientIdForToken(req: Request, body: Record<string, unknown>): s
   }
 }
 
-export function mountOAuthRoutes(app: express.Express, options: RemoteMcpRouterOptions, http: McpHttpContext): void {
-  const { auth, oauthIssuer } = options;
+function mountWalletAndDiscoveryRoutes(
+  app: express.Express,
+  options: RemoteMcpRouterOptions,
+  http: McpHttpContext,
+): void {
+  const { oauthIssuer } = options;
 
   // Public @enbox/connect v0.1.29 relay transport endpoints
   app.use(
@@ -49,8 +54,7 @@ export function mountOAuthRoutes(app: express.Express, options: RemoteMcpRouterO
   // RFC 9728 Protected Resource Metadata + RFC 8414 / OIDC Discovery (never embeds personal tokens)
   const sendProtectedResourceMeta = (req: Request, res: Response) => {
     http.setOAuthCorsHeaders(res);
-    const baseUrl = resolveSafeBaseUrl(oauthIssuer, req);
-    res.json(oauthIssuer.getProtectedResourceMetadata(baseUrl));
+    res.json(oauthIssuer.getProtectedResourceMetadata(resolveSafeBaseUrl(oauthIssuer, req)));
   };
   const sendOAuthCorsPreflight = (_req: Request, res: Response) => {
     http.setOAuthCorsHeaders(res);
@@ -71,18 +75,9 @@ export function mountOAuthRoutes(app: express.Express, options: RemoteMcpRouterO
   };
   app.get('/.well-known/oauth-authorization-server', sendAuthServerMeta);
   app.get('/.well-known/openid-configuration', sendAuthServerMeta);
+}
 
-  const oauthRouter = express.Router();
-  oauthRouter.use((req, res, next) => {
-    if (OAUTH_CORS_PATHS.includes(req.path)) {
-      http.setOAuthCorsHeaders(res);
-      if (req.method === 'OPTIONS') return res.status(204).end();
-    }
-    next();
-  });
-  oauthRouter.use(express.json({ limit: '64kb' }));
-  oauthRouter.use(express.urlencoded({ extended: false, limit: '64kb' }));
-
+function registerOAuthClientAndJwksRoutes(oauthRouter: Router, oauthIssuer: OAuthIssuer, http: McpHttpContext): void {
   oauthRouter.get('/jwks', async (_req, res, next) => {
     try {
       res.setHeader('Cache-Control', 'public, max-age=300');
@@ -122,9 +117,14 @@ export function mountOAuthRoutes(app: express.Express, options: RemoteMcpRouterO
       next(err);
     }
   });
+}
 
-  mountOAuthBrowserAuthorizeRoutes(oauthRouter, { auth, oauthIssuer, http });
-
+function registerProgrammaticAuthorizeRoutes(
+  oauthRouter: Router,
+  auth: InferenceAuth,
+  oauthIssuer: OAuthIssuer,
+  http: McpHttpContext,
+): void {
   // Programmatic enrollment initiation (never accepts caller-chosen PIN)
   oauthRouter.post('/authorize', async (req, res, next) => {
     try {
@@ -257,7 +257,9 @@ export function mountOAuthRoutes(app: express.Express, options: RemoteMcpRouterO
       next(err);
     }
   });
+}
 
+function registerTokenAndErrorRoutes(oauthRouter: Router, oauthIssuer: OAuthIssuer, http: McpHttpContext): void {
   oauthRouter.post('/token', async (req, res, next) => {
     try {
       http.checkMcpRateLimit(`token:${req.ip || 'unknown'}`, 60);
@@ -311,22 +313,37 @@ export function mountOAuthRoutes(app: express.Express, options: RemoteMcpRouterO
       });
     }
     if (err instanceof WalletConnectError) {
-      return res.status(err.status).json({
-        error: err.code,
-        error_description: err.message,
-      });
+      return res.status(err.status).json({ error: err.code, error_description: err.message });
     }
     if (err instanceof OAuthEnrollmentError) {
-      return res.status(err.status).json({
-        error: err.code,
-        error_description: err.message,
-      });
+      return res.status(err.status).json({ error: err.code, error_description: err.message });
     }
     return res.status(500).json({
       error: 'server_error',
       error_description: err instanceof Error ? err.message : 'OAuth request failed.',
     });
   });
+}
+
+export function mountOAuthRoutes(app: express.Express, options: RemoteMcpRouterOptions, http: McpHttpContext): void {
+  const { auth, oauthIssuer } = options;
+  mountWalletAndDiscoveryRoutes(app, options, http);
+
+  const oauthRouter = express.Router();
+  oauthRouter.use((req, res, next) => {
+    if (OAUTH_CORS_PATHS.includes(req.path)) {
+      http.setOAuthCorsHeaders(res);
+      if (req.method === 'OPTIONS') return res.status(204).end();
+    }
+    next();
+  });
+  oauthRouter.use(express.json({ limit: '64kb' }));
+  oauthRouter.use(express.urlencoded({ extended: false, limit: '64kb' }));
+
+  registerOAuthClientAndJwksRoutes(oauthRouter, oauthIssuer, http);
+  mountOAuthBrowserAuthorizeRoutes(oauthRouter, { auth, oauthIssuer, http });
+  registerProgrammaticAuthorizeRoutes(oauthRouter, auth, oauthIssuer, http);
+  registerTokenAndErrorRoutes(oauthRouter, oauthIssuer, http);
 
   app.use('/oauth', oauthRouter);
 }

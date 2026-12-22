@@ -4,19 +4,40 @@ import { canonicalJson, isRecord } from '@briand/shared/record-schema';
 import type { Response } from 'express';
 import type { RegisteredOAuthClient } from '../../wallet-oauth/connect-controller.js';
 import type { OAuthIssuer } from '../../wallet-oauth/oidc-issuer.js';
-import { MemoryMcpError, type MemoryMcpServer, UI_CARD_TOOLS } from '../mcp-server.js';
+import { type MemoryMcpServer, UI_CARD_TOOLS } from '../mcp-server.js';
 import { buildElicitationInputRequests, signMrtrRequestState, verifyMrtrRequestState } from '../mcp-tasks.js';
 import { resultText } from '../presentation.js';
-import type { RemoteMcpBridgeRegistry } from './registry.js';
-import { buildChatGptInsufficientScopeReply } from './shared.js';
+import type { RemoteMcpBridgeRegistry, RemoteMcpRouterOptions } from './registry.js';
+import type { buildMcpServerInfo } from './shared.js';
 
-export interface MrtrContinuationMeta {
+export interface McpRpcCallContext {
+  readonly res: Response;
+  readonly options: RemoteMcpRouterOptions;
+  readonly oauthIssuer: OAuthIssuer;
+  readonly registry: RemoteMcpBridgeRegistry;
+  readonly mcpServer: MemoryMcpServer;
+  readonly connectorEntry: ConnectorRegistrationEntry;
+  readonly registeredClient: RegisteredOAuthClient | undefined;
+  readonly expectedGrantGeneration: number;
+  readonly grantedScopes: string[];
+  readonly baseUrl: string;
+  readonly stateless: boolean;
+  readonly requestId: string | number | null;
+  readonly params: Record<string, unknown>;
+  readonly clientCapabilities: Record<string, unknown>;
+  readonly serverInfo: ReturnType<typeof buildMcpServerInfo>;
+  readonly reply: (result: Record<string, unknown>) => Response;
+}
+
+interface MrtrContinuationMeta {
   lineage: number;
   inputDigest: string;
   continuationKey: string;
 }
 
-export function deriveDecisionDescriptor(resObj: Record<string, unknown>): {
+type StoredContinuation = NonNullable<ReturnType<RemoteMcpBridgeRegistry['staging']['getInputContinuation']>>;
+
+function deriveDecisionDescriptor(resObj: Record<string, unknown>): {
   decisionType: string;
   decisionRound: string;
 } {
@@ -63,26 +84,9 @@ export function computeMrtrContinuation(
   return { lineage, inputDigest, continuationKey };
 }
 
-export interface MrtrInputResponsesParams {
-  oauthIssuer: OAuthIssuer;
-  registry: RemoteMcpBridgeRegistry;
-  mcpServer: MemoryMcpServer;
-  connectorEntry: ConnectorRegistrationEntry;
-  registeredClient: RegisteredOAuthClient | undefined;
-  expectedGrantGeneration: number;
-  grantedScopes: string[];
-  baseUrl: string;
-  toolName: string;
-  continuation: MrtrContinuationMeta;
-  params: Record<string, unknown>;
-  signal: AbortSignal;
-  reply: (result: Record<string, unknown>) => Response;
-}
-
-type StoredContinuation = NonNullable<ReturnType<RemoteMcpBridgeRegistry['staging']['getInputContinuation']>>;
-
 async function resolveClarificationContinuation(
-  ctx: MrtrInputResponsesParams,
+  rpc: McpRpcCallContext,
+  continuationKey: string,
   stored: StoredContinuation,
   answerResp: unknown,
   callJobStatus: (jobId: string) => Promise<Record<string, unknown>>,
@@ -107,29 +111,29 @@ async function resolveClarificationContinuation(
   const roundPart = Number(stored.decisionRound.split(':')[0]);
   const expectedRound = Number.isInteger(roundPart) && roundPart > 0 ? roundPart : undefined;
   const expectedQuestion = typeof live.question === 'string' && live.question.trim() ? live.question.trim() : undefined;
-  await ctx.mcpServer.updateTask(
+  await rpc.mcpServer.updateTask(
     stored.jobId,
     { answer: answerResp },
     {
-      expectedGrantGeneration: ctx.expectedGrantGeneration,
-      grantedScopes: ctx.grantedScopes,
+      expectedGrantGeneration: rpc.expectedGrantGeneration,
+      grantedScopes: rpc.grantedScopes,
       ...(expectedRound !== undefined ? { expectedRound } : {}),
       ...(expectedQuestion ? { expectedQuestion } : {}),
     },
   );
   const refreshed = await callJobStatus(stored.jobId);
-  ctx.registry.staging.settleInputContinuation(ctx.continuation.continuationKey, 'accepted', refreshed);
+  rpc.registry.staging.settleInputContinuation(continuationKey, 'accepted', refreshed);
   return replyOutcome(refreshed);
 }
 
 async function resolveApprovalContinuation(
-  ctx: MrtrInputResponsesParams,
+  rpc: McpRpcCallContext,
+  continuationKey: string,
   stored: StoredContinuation,
   action: string,
   callJobStatus: (jobId: string) => Promise<Record<string, unknown>>,
   replyOutcome: (outcome: Record<string, unknown>) => Response,
 ): Promise<Response> {
-  const { continuationKey } = ctx.continuation;
   if ((stored.status === 'declined' || stored.status === 'cancelled') && stored.outcome) {
     return replyOutcome(stored.outcome);
   }
@@ -141,7 +145,7 @@ async function resolveApprovalContinuation(
       message:
         'Approval prompt closed. The unsettled request remains visible in Briand Inbox until you approve or cancel it.',
     };
-    ctx.registry.staging.settleInputContinuation(
+    rpc.registry.staging.settleInputContinuation(
       continuationKey,
       action === 'cancel' ? 'cancelled' : 'declined',
       declinedOutcome,
@@ -173,7 +177,7 @@ async function resolveApprovalContinuation(
   }
 
   if (['succeeded', 'failed', 'cancelled'].includes(liveStatus)) {
-    ctx.registry.staging.settleInputContinuation(continuationKey, 'accepted', live);
+    rpc.registry.staging.settleInputContinuation(continuationKey, 'accepted', live);
   }
   return replyOutcome(live);
 }
@@ -181,23 +185,16 @@ async function resolveApprovalContinuation(
 /**
  * Plan 05 / 2026-07-28 MRTR: Verify signed requestState when supplied and resolve inputResponses
  * BEFORE invoking the original tool so approvals never silently re-run side-effecting tools.
+ * Caller (`handleToolsCall`) wraps this in its error-mapping `try/catch`.
  */
-export async function handleMrtrInputResponses(ctx: MrtrInputResponsesParams): Promise<Response> {
-  const {
-    oauthIssuer,
-    registry,
-    mcpServer,
-    connectorEntry,
-    registeredClient,
-    expectedGrantGeneration,
-    grantedScopes,
-    baseUrl,
-    toolName,
-    continuation,
-    params,
-    signal,
-    reply,
-  } = ctx;
+export async function handleMrtrInputResponses(
+  rpc: McpRpcCallContext,
+  toolName: string,
+  continuation: MrtrContinuationMeta,
+  signal: AbortSignal,
+): Promise<Response> {
+  const { oauthIssuer, registry, mcpServer, connectorEntry, expectedGrantGeneration, grantedScopes, params, reply } =
+    rpc;
   const { lineage, continuationKey } = continuation;
   const uiCard = UI_CARD_TOOLS.has(toolName);
   const replyOutcome = (outcome: Record<string, unknown>) =>
@@ -208,119 +205,89 @@ export async function handleMrtrInputResponses(ctx: MrtrInputResponsesParams): P
   const callJobStatus = (jobId: string) =>
     mcpServer.callTool('job_status', { jobId, waitSeconds: 0 }, { expectedGrantGeneration, grantedScopes, signal });
 
-  try {
-    const mrtrSecret = oauthIssuer.deriveSecret('briand-mcp-mrtr-state-v1');
-    let verifiedState: ReturnType<typeof verifyMrtrRequestState>;
-    if (params.requestState !== undefined) {
-      verifiedState = verifyMrtrRequestState(mrtrSecret, params.requestState);
-      if (!verifiedState || verifiedState.continuationKey !== continuationKey) {
-        return reply({
-          isError: true,
-          content: [{ type: 'text', text: 'This continuation state is invalid or no longer matches the request.' }],
-          structuredContent: { error: 'STALE_CONTINUATION', message: 'Invalid or mismatched requestState.' },
-        });
-      }
-    }
-    const answerResp = isRecord(params.inputResponses) ? params.inputResponses.answer : undefined;
-    const approveResp =
-      isRecord(params.inputResponses) && isRecord(params.inputResponses.approve)
-        ? params.inputResponses.approve
-        : undefined;
-    const action =
-      typeof approveResp?.action === 'string'
-        ? approveResp.action
-        : isRecord(answerResp) && typeof answerResp.action === 'string'
-          ? answerResp.action
-          : 'accept';
-    const stored = registry.staging.getInputContinuation(continuationKey);
-    if (
-      !stored ||
-      stored.ownerDid !== connectorEntry.ownerDid ||
-      stored.actorSpiffeId !== connectorEntry.spiffeId ||
-      stored.grantGeneration !== lineage ||
-      (verifiedState &&
-        (verifiedState.jobId !== stored.jobId ||
-          verifiedState.decisionType !== stored.decisionType ||
-          verifiedState.decisionRound !== stored.decisionRound))
-    ) {
-      if (action === 'decline' || action === 'cancel') {
-        const declined = {
-          status: 'declined',
-          declinedPrompt: true,
-          message: 'Approval prompt closed. Any pending request remains available in Briand Inbox.',
-        };
-        return reply({
-          content: [{ type: 'text', text: declined.message }],
-          structuredContent: declined,
-        });
-      }
+  const mrtrSecret = oauthIssuer.deriveSecret('briand-mcp-mrtr-state-v1');
+  let verifiedState: ReturnType<typeof verifyMrtrRequestState>;
+  if (params.requestState !== undefined) {
+    verifiedState = verifyMrtrRequestState(mrtrSecret, params.requestState);
+    if (!verifiedState || verifiedState.continuationKey !== continuationKey) {
       return reply({
         isError: true,
-        content: [
-          {
-            type: 'text',
-            text: 'This approval continuation is no longer active. Check job_status or open the approval link in Briand.',
-          },
-        ],
-        structuredContent: {
-          error: 'STALE_CONTINUATION',
-          message: 'This approval continuation is no longer active.',
-        },
+        content: [{ type: 'text', text: 'This continuation state is invalid or no longer matches the request.' }],
+        structuredContent: { error: 'STALE_CONTINUATION', message: 'Invalid or mismatched requestState.' },
       });
     }
-
-    if (
-      answerResp !== undefined &&
-      stored.decisionType === 'clarification' &&
-      action !== 'decline' &&
-      action !== 'cancel'
-    ) {
-      return await resolveClarificationContinuation(ctx, stored, answerResp, callJobStatus, replyOutcome);
-    }
-
-    return await resolveApprovalContinuation(ctx, stored, action, callJobStatus, replyOutcome);
-  } catch (error) {
-    const chatGptReply = buildChatGptInsufficientScopeReply(error, connectorEntry, registeredClient, baseUrl);
-    if (chatGptReply) return reply(chatGptReply);
-    if (!(error instanceof MemoryMcpError) || error.status === 401 || error.code === 'INSUFFICIENT_SCOPE') {
-      throw error;
+  }
+  const answerResp = isRecord(params.inputResponses) ? params.inputResponses.answer : undefined;
+  const approveResp =
+    isRecord(params.inputResponses) && isRecord(params.inputResponses.approve)
+      ? params.inputResponses.approve
+      : undefined;
+  const action =
+    typeof approveResp?.action === 'string'
+      ? approveResp.action
+      : isRecord(answerResp) && typeof answerResp.action === 'string'
+        ? answerResp.action
+        : 'accept';
+  const stored = registry.staging.getInputContinuation(continuationKey);
+  if (
+    !stored ||
+    stored.ownerDid !== connectorEntry.ownerDid ||
+    stored.actorSpiffeId !== connectorEntry.spiffeId ||
+    stored.grantGeneration !== lineage ||
+    (verifiedState &&
+      (verifiedState.jobId !== stored.jobId ||
+        verifiedState.decisionType !== stored.decisionType ||
+        verifiedState.decisionRound !== stored.decisionRound))
+  ) {
+    if (action === 'decline' || action === 'cancel') {
+      const declined = {
+        status: 'declined',
+        declinedPrompt: true,
+        message: 'Approval prompt closed. Any pending request remains available in Briand Inbox.',
+      };
+      return reply({
+        content: [{ type: 'text', text: declined.message }],
+        structuredContent: declined,
+      });
     }
     return reply({
       isError: true,
-      content: [{ type: 'text', text: error.message }],
-      structuredContent: { error: error.code ?? 'tool_error', message: error.message },
+      content: [
+        {
+          type: 'text',
+          text: 'This approval continuation is no longer active. Check job_status or open the approval link in Briand.',
+        },
+      ],
+      structuredContent: {
+        error: 'STALE_CONTINUATION',
+        message: 'This approval continuation is no longer active.',
+      },
     });
   }
-}
 
-export interface MrtrElicitationParams {
-  oauthIssuer: OAuthIssuer;
-  registry: RemoteMcpBridgeRegistry;
-  connectorEntry: ConnectorRegistrationEntry;
-  stateless: boolean;
-  clientCapabilities: Record<string, unknown>;
-  requestId: string | number | null;
-  toolName: string;
-  continuation: MrtrContinuationMeta;
-  output: Record<string, unknown>;
+  if (
+    answerResp !== undefined &&
+    stored.decisionType === 'clarification' &&
+    action !== 'decline' &&
+    action !== 'cancel'
+  ) {
+    return resolveClarificationContinuation(rpc, continuationKey, stored, answerResp, callJobStatus, replyOutcome);
+  }
+
+  return resolveApprovalContinuation(rpc, continuationKey, stored, action, callJobStatus, replyOutcome);
 }
 
 /**
  * A client that can prompt via URL or form elicitation gets MRTR input_required with signed requestState.
  * Never prompt the owner for operator-only waiting_configuration states.
  */
-export function maybeBuildElicitationResponse(ctx: MrtrElicitationParams): Record<string, unknown> | undefined {
-  const {
-    oauthIssuer,
-    registry,
-    connectorEntry,
-    stateless,
-    clientCapabilities,
-    requestId,
-    toolName,
-    continuation,
-    output,
-  } = ctx;
+export function maybeBuildElicitationResponse(
+  rpc: McpRpcCallContext,
+  toolName: string,
+  continuation: MrtrContinuationMeta,
+  output: Record<string, unknown>,
+): Record<string, unknown> | undefined {
+  const { oauthIssuer, registry, connectorEntry, stateless, clientCapabilities, requestId } = rpc;
   const urlElicitation = isRecord(clientCapabilities.elicitation) && isRecord(clientCapabilities.elicitation.url);
   const formElicitation = isRecord(clientCapabilities.elicitation) && isRecord(clientCapabilities.elicitation.form);
   if (

@@ -1,11 +1,12 @@
 import { type McpToolDispatcher, type McpToolHandler, MemoryMcpError } from '../server/types.js';
 import { handleAppBuild, handleAppList, handleAppPublish, handleAppSuggest } from './apps.js';
+import { handleFetch } from './fetch.js';
 import { handleJobAnswer, handleJobCancel, handleJobRespond, handleJobStatus } from './jobs.js';
 import { handleMemoryPropose, handleMemoryRecall } from './memory.js';
 import { handleProtocolList } from './protocols.js';
 import { handleRecordGet, handleRecordSearch } from './records-read.js';
 import { handleModuleInstall, handleRecordPrepare } from './records-write.js';
-import { handleFetch, handleSearch } from './search-fetch.js';
+import { handleSearch } from './search.js';
 import { handleConversationSync, handleSessionCheckpoint, handleSessionSearch } from './sessions.js';
 
 const TOOL_HANDLERS: Readonly<Record<string, McpToolHandler>> = {

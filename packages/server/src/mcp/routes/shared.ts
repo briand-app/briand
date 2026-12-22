@@ -73,7 +73,7 @@ export const OAUTH_UPGRADE_CONFIRM_COOKIE = 'briand_oauth_confirm';
 const OAUTH_STATIC_HTML_CSP =
   "default-src 'none'; img-src 'self' data:; style-src 'unsafe-inline'; frame-ancestors 'none'";
 
-export function decodeMcpNameHeader(headerValue: string, allowPercentDecode = false): string | undefined {
+function decodeMcpNameHeader(headerValue: string, allowPercentDecode = false): string | undefined {
   const trimmed = headerValue.trim();
   if (!trimmed) return undefined;
   const b64 = /^=\?base64\?([A-Za-z0-9+/=]+)\?=$/i.exec(trimmed);
@@ -316,7 +316,7 @@ export function sendOAuthHtmlError(res: Response, status: number, params: { titl
   return res.status(status).type('html').send(renderOAuthErrorHtml(params));
 }
 
-export function formatInsufficientScopeWwwAuthenticate(
+function formatInsufficientScopeWwwAuthenticate(
   metaUrl: string,
   requiredScope: string | undefined,
   description: string,
