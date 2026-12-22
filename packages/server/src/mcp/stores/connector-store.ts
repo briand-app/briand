@@ -8,10 +8,10 @@ import type {
 import { connectorLineageGeneration, type ConnectorRegistrationEntry } from '@briand/shared/capability-contract';
 import { DATA_PROTOCOL_URI } from '@briand/shared/data-protocol';
 import { normalizeMemoryRecord, type MemoryRecord } from '@briand/shared/memory';
+import { PROFILE_PROTOCOL_URI } from '@briand/shared/module-directory';
 import type { McpConnectedProfile } from '@briand/shared/profile-identity';
 import { ASSISTANT_PROTOCOL_URI } from '@briand/shared/protocol';
 import type { RecordSortOrder } from '@briand/shared/record-temporal';
-import { PROFILE_PROTOCOL_URI } from '@briand/shared/starter-protocols';
 import type { SealedDelegatePayload, WorkloadKeySealer } from '../../wallet-oauth/workload-sealer.js';
 import {
   MemoryMcpError,
@@ -39,11 +39,7 @@ import {
   type NativeSessionMessage,
   type RawConversationRow,
 } from './enbox-assistant-queries.js';
-import {
-  queryModuleRecordByIdFromEnbox,
-  queryModuleRecordsFromEnbox,
-  queryModuleRecordsPageFromEnbox,
-} from './enbox-module-queries.js';
+import { queryModuleRecordByIdFromEnbox, queryModuleRecordsPageFromEnbox } from './enbox-module-queries.js';
 import type { DelegatedDwnSessionPool } from './session-pool.js';
 import type { PersistentMcpStagingStore } from './staging-store.js';
 
@@ -477,18 +473,6 @@ export class DelegatedConnectorMcpStore implements MemoryMcpDataStore {
     });
   }
 
-  async listSessions(): Promise<McpSessionRecord[]> {
-    const all: McpSessionRecord[] = [];
-    let state: McpSessionsPageState | undefined;
-    for (let i = 0; i < 10; i++) {
-      const page = await this.querySessionsPage({ state, maxConversations: 100 });
-      all.push(...page.sessions);
-      if (!page.hasMore || !page.nextState) break;
-      state = page.nextState;
-    }
-    return all;
-  }
-
   /** The background `conversation.sync` job writes the session to the owner's DWN; the Gateway keeps no copy. */
   async upsertSession(session: McpSessionRecord): Promise<McpSessionRecord> {
     return structuredClone(session);
@@ -589,36 +573,6 @@ export class DelegatedConnectorMcpStore implements MemoryMcpDataStore {
     );
   }
 
-  async listLiveModuleRecords(
-    protocol: string,
-    path: string,
-    parentContextId?: string,
-  ): Promise<McpModuleRecord[] | undefined> {
-    const access = await this.resolveLiveModuleAccess(protocol);
-    if (!access) return undefined;
-    const { live, scopes } = access;
-    if (live.mode === 'enclave') {
-      const result = await this.executeEnclaveRead(live, {
-        operation: 'listModuleRecords',
-        protocol,
-        path,
-        ...(parentContextId ? { parentContextId } : {}),
-      });
-      return result.moduleRecords ?? [];
-    }
-    return this.withRemoteEnbox(live, enbox =>
-      queryModuleRecordsFromEnbox(enbox, protocol, path, scopes.includes(DATA_PROTOCOL_URI), 500, parentContextId),
-    );
-  }
-
-  async listModuleRecords(protocol: string, path: string): Promise<McpModuleRecord[]> {
-    return (await this.listLiveModuleRecords(protocol, path)) ?? [];
-  }
-
-  async getModuleRecord(protocol: string, path: string, recordId: string): Promise<McpModuleRecord | undefined> {
-    return this.getLiveModuleRecord(protocol, path, recordId);
-  }
-
   async createMemory(
     record: Omit<MemoryRecord, 'id'> & { id?: string },
     context?: { idempotencyKey?: string; actorSpiffeId?: string; grantGeneration?: number; payloadDigest?: string },
@@ -678,29 +632,5 @@ export class DelegatedConnectorMcpStore implements MemoryMcpDataStore {
     handle: string;
   }): SearchRecordHandleTarget | undefined {
     return this.options.staging.getSearchHandle(input);
-  }
-
-  async stagePreparedRecord(input: {
-    protocol: string;
-    path: string;
-    data: Record<string, unknown>;
-    actorSpiffeId: string;
-    idempotencyKey: string;
-    grantGeneration?: number;
-    payloadDigest?: string;
-  }): Promise<{ draftId: string }> {
-    const entry = this.options.getConnectorEntry();
-    const { draft } = this.options.staging.stagePreparedDraft({
-      ownerDid: this.options.ownerDid,
-      entryId: entry?.entryId ?? 'unknown-connector',
-      actorSpiffeId: input.actorSpiffeId,
-      idempotencyKey: input.idempotencyKey,
-      grantGeneration: input.grantGeneration ?? (entry ? connectorLineageGeneration(entry) : undefined),
-      payloadDigest: input.payloadDigest,
-      protocol: input.protocol,
-      path: input.path,
-      data: input.data,
-    });
-    return { draftId: draft.draftId };
   }
 }

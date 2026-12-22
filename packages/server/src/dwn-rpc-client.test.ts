@@ -7,8 +7,11 @@ import { parseHttpDwnRpcRequestBody } from '@enbox/dwn-clients';
 import { MAX_REPLAYABLE_UPLOAD_BYTES, PublicDwnRpcClient, dwnTransportCounts } from './dwn-rpc-client.js';
 import { DwnSockets } from './dwn-socket.js';
 import { DwnEndpointError, normalizeDwnEndpoints, resolveOwnerDwnEndpoints } from './dwn-endpoints.js';
+import { findModule } from '@briand/shared/module-directory';
 import { createBackgroundDwnHarness } from './test-support/background-dwn-harness.js';
-import { STOCKS_PROTOCOL_URI } from '@briand/shared/starter-protocols';
+
+const GOALS_BUNDLE = findModule('goals')!.bundle;
+const GOALS_PROTOCOL_URI = GOALS_BUNDLE.definition.module;
 
 const publicAddress = { address: '93.184.216.34', family: 4 as const };
 const readRequest = {
@@ -266,7 +269,8 @@ test('DWN requests block private addresses, redirects and DNS rebinding without 
 });
 
 test('the public transport round-trips real encrypted DWN records for an unregistered provider name', async () => {
-  const f = await createBackgroundDwnHarness();
+  const f = await createBackgroundDwnHarness({ startWithoutStock: true });
+  await f.approveModule(GOALS_BUNDLE);
   const original = f.rpc.sendDwnRequest.bind(f.rpc);
   let requests = 0;
   const rpc = new PublicDwnRpcClient({
@@ -301,20 +305,20 @@ test('the public transport round-trips real encrypted DWN records for an unregis
     const { enbox } = await f.acquire();
     const created = await enbox.dwn.records.write({
       from: enbox.connectedDid,
-      module: STOCKS_PROTOCOL_URI,
-      modulePath: 'holding',
-      schema: f.stockBundle.definition.types.holding.schema,
+      module: GOALS_PROTOCOL_URI,
+      modulePath: 'goal',
+      schema: GOALS_BUNDLE.definition.types.goal.schema,
       dataFormat: 'application/json',
-      data: new Blob([JSON.stringify({ symbol: 'PROVIDER', status: 'watching' })], { type: 'application/json' }),
+      data: new Blob([JSON.stringify({ name: 'PROVIDER', state: 'active' })], { type: 'application/json' }),
     });
     assert.equal(created.status.code, 202);
     assert.ok(created.record?.encryption);
     const read = await enbox.dwn.records.read({
       from: enbox.connectedDid,
-      filter: { recordId: created.record!.id, module: STOCKS_PROTOCOL_URI },
+      filter: { recordId: created.record!.id, module: GOALS_PROTOCOL_URI },
     });
     assert.equal(read.status.code, 200);
-    assert.deepEqual(await read.record!.data.json(), { symbol: 'PROVIDER', status: 'watching' });
+    assert.deepEqual(await read.record!.data.json(), { name: 'PROVIDER', state: 'active' });
     assert.ok(requests > 3, 'Grant hydration, query and record data must use the new transport.');
   } finally {
     await rpc.close();
@@ -324,7 +328,8 @@ test('the public transport round-trips real encrypted DWN records for an unregis
 
 test('requests without record data travel on the DWN’s socket, writes and reads over HTTP, and the records are the same', async () => {
   // A real DWN processes every message; only the way it arrives differs.
-  const f = await createBackgroundDwnHarness();
+  const f = await createBackgroundDwnHarness({ startWithoutStock: true });
+  await f.approveModule(GOALS_BUNDLE);
   const dwn = f.rpc.sendDwnRequest.bind(f.rpc);
   const kind = (message: any) => `${message.descriptor.interface}${message.descriptor.method}`;
   const overSocket: string[] = [],
@@ -375,14 +380,14 @@ test('requests without record data travel on the DWN’s socket, writes and read
   const before = { ...dwnTransportCounts };
   try {
     const { enbox } = await f.acquire();
-    const holding = { symbol: 'SOCK', status: 'watching' };
+    const goal = { name: 'SOCK', state: 'active' };
     const created = await enbox.dwn.records.write({
       from: enbox.connectedDid,
-      module: STOCKS_PROTOCOL_URI,
-      modulePath: 'holding',
-      schema: f.stockBundle.definition.types.holding.schema,
+      module: GOALS_PROTOCOL_URI,
+      modulePath: 'goal',
+      schema: GOALS_BUNDLE.definition.types.goal.schema,
       dataFormat: 'application/json',
-      data: new Blob([JSON.stringify(holding)]),
+      data: new Blob([JSON.stringify(goal)]),
     } as any);
     assert.equal(created.status.code, 202);
     overSocket.length = 0;
@@ -391,10 +396,10 @@ test('requests without record data travel on the DWN’s socket, writes and read
     // A query has no record data in either direction: it goes on the socket, and finds the record.
     const listed = await enbox.dwn.records.query({
       from: enbox.connectedDid,
-      filter: { module: STOCKS_PROTOCOL_URI, modulePath: 'holding' },
+      filter: { module: GOALS_PROTOCOL_URI, modulePath: 'goal' },
     } as any);
     assert.equal(listed.status.code, 200);
-    assert.deepEqual(await Promise.all((listed.records ?? []).map(record => record.data.json())), [holding]);
+    assert.deepEqual(await Promise.all((listed.records ?? []).map(record => record.data.json())), [goal]);
     assert.ok(
       overSocket.includes('RecordsQuery'),
       `the query went on the socket: socket ${overSocket.join(',')} | http ${overHttp.join(',')}`,
@@ -404,17 +409,17 @@ test('requests without record data travel on the DWN’s socket, writes and read
     // A read returns the record itself and a write carries it: both stay on HTTP.
     const read = await enbox.dwn.records.read({
       from: enbox.connectedDid,
-      filter: { recordId: created.record!.id, module: STOCKS_PROTOCOL_URI },
+      filter: { recordId: created.record!.id, module: GOALS_PROTOCOL_URI },
     } as any);
     assert.equal(read.status.code, 200);
-    assert.deepEqual(await read.record!.data.json(), holding);
+    assert.deepEqual(await read.record!.data.json(), goal);
     const second = await enbox.dwn.records.write({
       from: enbox.connectedDid,
-      module: STOCKS_PROTOCOL_URI,
-      modulePath: 'holding',
-      schema: f.stockBundle.definition.types.holding.schema,
+      module: GOALS_PROTOCOL_URI,
+      modulePath: 'goal',
+      schema: GOALS_BUNDLE.definition.types.goal.schema,
       dataFormat: 'application/json',
-      data: new Blob([JSON.stringify({ symbol: 'HTTP', status: 'watching' })]),
+      data: new Blob([JSON.stringify({ name: 'HTTP', state: 'active' })]),
     } as any);
     assert.equal(second.status.code, 202);
     assert.ok(overHttp.includes('RecordsRead') && overHttp.includes('RecordsWrite'));
@@ -431,12 +436,12 @@ test('requests without record data travel on the DWN’s socket, writes and read
     overHttp.length = 0;
     const fallback = await enbox.dwn.records.query({
       from: enbox.connectedDid,
-      filter: { module: STOCKS_PROTOCOL_URI, modulePath: 'holding' },
+      filter: { module: GOALS_PROTOCOL_URI, modulePath: 'goal' },
     } as any);
     assert.equal(fallback.status.code, 200);
     assert.deepEqual(
       (await Promise.all((fallback.records ?? []).map(record => record.data.json())))
-        .map(data => (data as { symbol: string }).symbol)
+        .map(data => (data as { name: string }).name)
         .sort(),
       ['HTTP', 'SOCK'],
     );

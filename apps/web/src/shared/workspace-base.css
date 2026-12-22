@@ -236,7 +236,7 @@
   margin: 0;
 }
 
-/* Shared cross-feature primitives (JobAccessCard, InboxPanel, DataRecords, DataDirectoryPanel, ReviewRequest, ContextApp) */
+/* Shared cross-feature primitives (JobAccessCard, BackgroundActivityPanel, DataRecords, DataDirectoryPanel, ReviewRequest, ContextApp) */
 .background-job-list {
   display: flex;
   flex-direction: column;

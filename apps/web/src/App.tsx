@@ -20,7 +20,7 @@ export default function App() {
         open={nav.sidebar}
         closeButton={nav.sidebarClose}
         onClose={nav.closeSidebar}
-        active={nav.activeView}
+        active={nav.workspaceView}
         pending={data.totalPendingInbox}
         onNavigate={nav.navigate}
         busy={chat.busy}

@@ -1,7 +1,6 @@
-import { Fragment, lazy, Suspense } from 'react';
-import { Check, Database, LoaderCircle, Trash2 } from 'lucide-react';
+import { lazy, Suspense } from 'react';
+import { Check, LoaderCircle, Trash2 } from 'lucide-react';
 import AppCreator, { draftFromApp } from '../apps/AppCreator';
-import { findDirectoryBundle } from '../browser-protocols';
 import { Modal } from '../shared/ui';
 import { VoiceModeOverlay } from '../voice/VoiceModeOverlay';
 import ConversationImport from './ConversationImport';
@@ -119,20 +118,6 @@ export function AppModals({ app }: { app: WorkspaceAppState }) {
               </ul>
             </div>
           )}
-          {data.purgePreview.plan.workerNodeImpacts.length > 0 && (
-            <div className="purge-list">
-              <strong>Background workers:</strong>
-              <ul>
-                {data.purgePreview.plan.workerNodeImpacts.map(impact => (
-                  <li key={impact.slotIndex}>
-                    {impact.workerName} (Slot #{String(impact.slotIndex).padStart(2, '0')}): {impact.proposalsCount}{' '}
-                    {impact.proposalsCount === 1 ? 'proposal' : 'proposals'}
-                    {impact.contextScrubbed ? ' + active workspace summary' : ''}
-                  </li>
-                ))}
-              </ul>
-            </div>
-          )}
           <div className="modal-actions">
             <button className="button secondary" disabled={data.memoryBusy} onClick={() => data.setPurgePreview(null)}>
               Keep it
@@ -237,76 +222,6 @@ export function AppModals({ app }: { app: WorkspaceAppState }) {
               Save title <Check size={15} />
             </button>
           </form>
-        </Modal>
-      )}
-
-      {data.mcpApprovalOpen && (data.linkedDraft || data.savedDraftModule) && (
-        <Modal
-          title={data.savedDraftModule ? 'Record saved' : 'Review this save'}
-          description={
-            data.savedDraftModule
-              ? undefined
-              : 'A connected tool prepared this record. Check the fields, then save it to your Enbox Node or decline.'
-          }
-          onClose={() => {
-            data.setMcpApprovalOpen(false);
-            data.setMcpApprovalError('');
-          }}
-        >
-          {data.savedDraftModule ? (
-            <>
-              <p>Saved to {data.savedDraftModule}.</p>
-              <div className="modal-actions">
-                <button
-                  className="button primary"
-                  onClick={() => {
-                    data.setMcpApprovalOpen(false);
-                    data.setMcpApprovalError('');
-                  }}
-                >
-                  Done
-                </button>
-              </div>
-            </>
-          ) : (
-            data.linkedDraft && (
-              <>
-                <h3 className="save-card-title">
-                  <Database size={16} />{' '}
-                  {findDirectoryBundle(data.linkedDraft.protocol)?.label || data.linkedDraft.protocol}
-                </h3>
-                <dl className="kv draft-fields">
-                  {Object.entries(data.linkedDraft.data).map(([field, value]) => (
-                    <Fragment key={field}>
-                      <dt>{field}</dt>
-                      <dd>{typeof value === 'object' ? JSON.stringify(value) : String(value ?? '')}</dd>
-                    </Fragment>
-                  ))}
-                </dl>
-                {data.mcpApprovalError && (
-                  <p className="inline-error" role="alert">
-                    {data.mcpApprovalError}
-                  </p>
-                )}
-                <div className="modal-actions">
-                  <button
-                    className="button secondary"
-                    disabled={data.mcpApproving}
-                    onClick={() => void data.resolveLinkedDraft(false)}
-                  >
-                    Decline
-                  </button>
-                  <button
-                    className="button primary"
-                    disabled={data.mcpApproving}
-                    onClick={() => void data.resolveLinkedDraft(true)}
-                  >
-                    {data.mcpApproving ? 'Working…' : 'Save record'}
-                  </button>
-                </div>
-              </>
-            )
-          )}
         </Modal>
       )}
 

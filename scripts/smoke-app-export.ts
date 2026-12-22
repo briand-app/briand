@@ -7,13 +7,13 @@ import { gunzipSync } from 'node:zlib';
 import { createHash } from 'node:crypto';
 import { MicroAppArtifactStore } from '@briand/server/microapp-artifacts';
 import { WorkerSandboxManager } from '@briand/server/worker-sandbox';
-import { findStarterModulePack, starterPackToBundle, STOCKS_PROTOCOL_URI } from '@briand/shared/starter-protocols';
+import { findModule, moduleFingerprintSource } from '@briand/shared/module-directory';
 import { protocolPaths } from '@briand/shared/record-schema';
-import { moduleFingerprintSource } from '@briand/shared/module-directory';
 const run = promisify(execFile);
 const root = await mkdtemp(join(tmpdir(), 'briand-export-smoke-'));
 try {
-  const bundle = starterPackToBundle(findStarterModulePack(STOCKS_PROTOCOL_URI)!);
+  const bundle = findModule('stock-watchlists')!.bundle;
+  const watchlistUri = bundle.definition.module;
   const store = new MicroAppArtifactStore({
     rootDir: join(root, 'artifacts'),
     sandbox: new WorkerSandboxManager({ lotsBaseDir: join(root, 'sandbox'), useBwrap: false }),
@@ -27,9 +27,9 @@ try {
       runtimeVersion: 1,
       bindings: [
         {
-          module: STOCKS_PROTOCOL_URI,
+          module: watchlistUri,
           fingerprint: createHash('sha256').update(moduleFingerprintSource(bundle)).digest('hex'),
-          paths: ['holding'],
+          paths: ['watchlist'],
           permissions: ['read'],
         },
       ],
@@ -37,7 +37,7 @@ try {
     },
     modules: [{ ...bundle, paths: protocolPaths(bundle) }],
     source: {
-      tsx: `import React from 'react';import {useFeature,useStore} from '@enbox/react';import {AppStore} from './runtime';export default function App(){const app=useFeature(AppStore);const {records}=useStore(app.collection('${STOCKS_PROTOCOL_URI}','holding'));return <main><h1>Watchlist</h1>{records.map(item=><p key={item.record.id}>{String(item.value.symbol)}</p>)}</main>}`,
+      tsx: `import React from 'react';import {useFeature,useStore} from '@enbox/react';import {AppStore} from './runtime';export default function App(){const app=useFeature(AppStore);const {records}=useStore(app.collection('${watchlistUri}','watchlist'));return <main><h1>Watchlist</h1>{records.map(item=><p key={item.record.id}>{String(item.value.name)}</p>)}</main>}`,
       css: 'body{font-family:system-ui;margin:0}main{padding:24px}',
     },
   });

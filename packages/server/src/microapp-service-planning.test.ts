@@ -26,7 +26,7 @@ import {
   MicroAppService,
   parseAppSource,
   validateAppBuild,
-} from './microapp-service.js';
+} from './microapps/index.js';
 import {
   createMicroAppTestEnv,
   minimalAppSource,

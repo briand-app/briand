@@ -306,10 +306,10 @@ test('MCP hygiene: compact protocol_list, history query filtering, bounded sessi
   assert.match(sessions.sessions[0].matchSnippet ?? '', /needle zebra/);
   assert.ok((sessions.sessions[0].matchSnippet?.length ?? 0) <= 300);
 
-  // 6. record_search supports cursor pagination AND recordId (folding record_get)
+  // 6. record_search supports cursor pagination AND recordId (retired aliases and numeric cursors rejected)
   const page1 = (await mcp.callTool('record_search', { protocol: TASKS_URI, path: 'task', limit: 2 })) as {
     records: Array<{ id: string }>;
-    matchedCount: number;
+    coverage: string;
     hasMore: boolean;
     nextCursor?: string;
   };
@@ -317,7 +317,7 @@ test('MCP hygiene: compact protocol_list, history query filtering, bounded sessi
     page1.records.map(r => r.id),
     ['task-1', 'task-2'],
   );
-  assert.equal(page1.matchedCount, 5);
+  assert.equal(page1.coverage, 'partial');
   assert.equal(page1.hasMore, true);
   assert.ok(
     page1.nextCursor && page1.nextCursor.startsWith('rc_') && page1.nextCursor.length <= 64,
@@ -340,18 +340,16 @@ test('MCP hygiene: compact protocol_list, history query filtering, bounded sessi
   );
   assert.equal(page2.hasMore, true);
 
-  // Legacy numeric offset cursor remains accepted during migration
-  const page2Legacy = (await mcp.callTool('record_search', {
-    protocol: TASKS_URI,
-    path: 'task',
-    limit: 2,
-    cursor: '2',
-  })) as {
-    records: Array<{ id: string }>;
-  };
-  assert.deepEqual(
-    page2Legacy.records.map(r => r.id),
-    ['task-3', 'task-4'],
+  // Legacy numeric offset cursor is rejected
+  await assert.rejects(
+    () =>
+      mcp.callTool('record_search', {
+        protocol: TASKS_URI,
+        path: 'task',
+        limit: 2,
+        cursor: '2',
+      }),
+    (err: { code?: string }) => err.code === 'INVALID_CURSOR',
   );
 
   const byId = (await mcp.callTool('record_search', { protocol: TASKS_URI, path: 'task', recordId: 'task-3' })) as {
@@ -360,11 +358,11 @@ test('MCP hygiene: compact protocol_list, history query filtering, bounded sessi
   assert.equal(byId.record.id, 'task-3');
   assert.equal(byId.record.data.title, 'Task 3');
 
-  // Backward-compat alias record_get still works silently
-  const legacyGet = (await mcp.callTool('record_get', { protocol: TASKS_URI, path: 'task', recordId: 'task-4' })) as {
-    record: { id: string };
-  };
-  assert.equal(legacyGet.record.id, 'task-4');
+  // Retired alias record_get is rejected
+  await assert.rejects(
+    () => mcp.callTool('record_get', { protocol: TASKS_URI, path: 'task', recordId: 'task-4' }),
+    (err: { code?: string }) => err.code === 'UNKNOWN_TOOL',
+  );
 
   // 7. memory_propose supports items[] batch + conversationExternalId
   const batch = (await mcp.callTool('memory_propose', {
@@ -735,7 +733,6 @@ test('OAuth & connector security: pre-signed auth code scope intersection, manag
 
     for (const [path, body] of [
       ['/api/connectors/enroll', { clientId: 'x' }],
-      [`/api/connectors/${entry.entryId}/token`, {}],
       [`/api/connectors/${entry.entryId}/modules/revoke`, { module: TASKS_URI }],
       [`/api/connectors/${entry.entryId}/revoke`, {}],
     ] as const) {
@@ -746,6 +743,13 @@ test('OAuth & connector security: pre-signed auth code scope intersection, manag
       });
       assert.equal(denied.status, 403, `${path} must reject read-only session with 403`);
     }
+    // Retired connector token mint endpoint returns 404
+    const retiredTokenRes = await fetch(`${baseUrl}/api/connectors/${entry.entryId}/token`, {
+      method: 'POST',
+      headers: { Origin: origin, Authorization: `Bearer ${mgmtToken}`, 'Content-Type': 'application/json' },
+      body: JSON.stringify({}),
+    });
+    assert.equal(retiredTokenRes.status, 404, 'retired /api/connectors/:entryId/token returns 404');
 
     // 3. Single-module revoke removes only TASKS_URI while keeping connector and STOCKS_URI active
     const revokeModRes = await fetch(`${baseUrl}/api/connectors/${entry.entryId}/modules/revoke`, {
@@ -850,12 +854,7 @@ test('OAuth & connector security: pre-signed auth code scope intersection, manag
     );
 
     const legacyCardRead = await mcpPost('resources/read', { uri: 'ui://briand/save-card-v1.html' });
-    const legacyCardHtml = (legacyCardRead.result?.contents as Array<{ text: string }>)?.[0]?.text ?? '';
-    assert.ok(legacyCardHtml.includes('answer-form'), 'v1 URI remains a transparent alias');
-    assert.doesNotThrow(
-      () => new Function(extractWidgetScript(legacyCardHtml)),
-      'save-card-v1 emitted script compiles cleanly',
-    );
+    assert.equal(legacyCardRead.error?.code, -32602, 'retired v1 card URI returns resource not found');
 
     const collectionsRead = await mcpPost(
       'resources/read',

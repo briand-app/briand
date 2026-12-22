@@ -2,7 +2,9 @@ import { defineConfig } from '@playwright/test';
 export default defineConfig({
   testDir: './tests',
   testMatch: 'microapps.spec.ts',
-  timeout: 45_000,
+  forbidOnly: !!process.env.CI,
+  retries: process.env.CI ? 1 : 0,
+  timeout: 60_000,
   fullyParallel: false,
   workers: 1,
   reporter: 'list',

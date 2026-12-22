@@ -2,7 +2,7 @@ import test from 'node:test';
 import assert from 'node:assert/strict';
 import { DidJwk, type BearerDid } from '@enbox/dids';
 import { UsageLedger } from './usage-ledger.js';
-import { UsageMeter } from './usage-meter.js';
+import { UsageMeter, withUsageScope } from './usage-meter.js';
 import type { InferenceProvider } from './inference.js';
 import { generateResult, inferenceResult } from './test-support/background-workspace-harness.js';
 import { createTestAppServer } from './test-support/http-test-harness.js';
@@ -56,6 +56,7 @@ async function harness() {
   };
   return {
     ledger,
+    provider,
     browser,
     dispatches: () => dispatched,
     close: async () => {
@@ -77,19 +78,12 @@ test('usage is measured from individual provider calls with verified owner scope
     await first.login();
     await second.login();
     await other.login();
-    const stream = await first.request('/api/inference', {
-      messages: [{ role: 'user', content: 'A synthetic request.' }],
-      memories: [],
-    });
-    assert.equal(stream.status, 200);
-    await stream.text();
-    const memory = await second.request('/api/inference/memory', {
-      userMessage: 'A synthetic preference.',
-      assistantMessage: 'Acknowledged.',
-      existing: [],
-    });
-    assert.equal(memory.status, 200);
-    await memory.text();
+    await withUsageScope({ accountId: first.accountId, operationId: 'turn-1', purpose: 'answer' }, () =>
+      h.provider.run({ messages: [{ role: 'user', content: 'A synthetic request.' }] }),
+    );
+    await withUsageScope({ accountId: second.accountId, operationId: 'mem-1', purpose: 'memory' }, () =>
+      h.provider.generate({ system: 'extract', prompt: 'A synthetic preference.' }),
+    );
     const response = await second.request('/api/usage');
     assert.equal(response.status, 200);
     const own = await response.json();

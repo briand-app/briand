@@ -23,7 +23,7 @@ function createStubStore() {
     saveMemory: async () => {
       throw new Error('unused');
     },
-    listSessions: async () => [],
+    querySessionsPage: async () => ({ sessions: [], hasMore: false, coverage: 'complete' as const }),
     upsertSession: async () => {
       throw new Error('unused');
     },
@@ -90,7 +90,7 @@ test('MCP #5 widgets: tool metadata, 15-tool budget, intact text fallback, and c
     assert.doesNotThrow(() => new Function(extractWidgetScript(html)), `${label} inline script must compile cleanly`);
   }
 
-  // Remote server exposes all 3 UI resources with empty CSP; localMode hides them cleanly
+  // Remote server exposes all 3 UI resources with empty CSP
   const entry = await createDefaultLocalConnectorEntry({
     ownerDid: 'did:dht:widget-test-owner',
     clientId: 'widget-test-client',
@@ -111,19 +111,6 @@ test('MCP #5 widgets: tool metadata, 15-tool budget, intact text fallback, and c
     assert.equal(read.contents[0]?.mimeType, MCP_APP_MIME_TYPE);
     assert.deepEqual((read.contents[0]?._meta as any)?.ui?.csp, { connectDomains: [], resourceDomains: [] });
   }
-
-  const localServer = new MemoryMcpServer({
-    ownerDid: 'did:dht:widget-test-owner',
-    store: createStubStore(),
-    connectorEntry: entry,
-    localMode: true,
-    siteOrigin: 'https://briand.app',
-  });
-  const localUris = localServer.listResources({ grantedScopes: ['memory:read', 'module:read'] }).map(r => r.uri);
-  assert.equal(localUris.includes(RECORDS_CARD_URI), false);
-  assert.equal(localUris.includes(MEMORY_CARD_URI), false);
-  await assert.rejects(() => localServer.readResource(RECORDS_CARD_URI));
-  await assert.rejects(() => localServer.readResource(MEMORY_CARD_URI));
 });
 
 test('inline approval helpers: recordTitleField and draftClientIssues', () => {

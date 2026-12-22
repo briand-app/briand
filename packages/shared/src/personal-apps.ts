@@ -203,7 +203,7 @@ export interface AppBuildInput {
    * - `true`: analyze selected collections first, then ask 2–4 tailored product questions before generating code.
    * - `'auto'`: build concrete requests directly; ask 1–3 focused questions only when genuinely ambiguous (never repeats once answered).
    * - `false`: strict direct mode — reject both structured `{ questions }` arrays and singular `{ question }` pauses, replanning directly into code.
-   * - omitted (`undefined`): direct by default (rejects proactive `{ questions }` arrays), while intentionally allowing at most one blocking singular `{ question }` when a required user decision is genuinely missing (used by MCP `app_build` / `job_answer`; never repeats once answered).
+   * - omitted (`undefined`): direct by default (rejects proactive `{ questions }` arrays), while intentionally allowing at most one blocking singular `{ question }` when a required user decision is genuinely missing (used by MCP `app_build` / `job_respond` with `action: 'answer'`; never repeats once answered).
    */
   interactive?: boolean | 'auto';
   clarifications?: string[];

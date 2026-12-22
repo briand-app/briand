@@ -3,16 +3,15 @@ import { createHash, generateKeyPairSync, sign } from 'node:crypto';
 import { describe, it } from 'node:test';
 import express, { type Request, type Response, type NextFunction } from 'express';
 import { syntheticAccountGrant, syntheticAccountProof } from '@briand/shared/synthetic-account';
-import type { ConnectorRegistrationEntry } from '@briand/shared/capability-contract';
+import { createBackgroundRouter } from './background-routes.js';
+import { BackgroundWorkspace } from './background-workspace.js';
 import { CloudCoordinator } from './cloud-coordinator.js';
 import { CloudflareContainerProvisioner } from './cf-container-provisioner.js';
 import { FleetLedger } from './fleet-ledger.js';
-import { createFleetRouter } from './fleet-routes.js';
 import { InferenceAuth } from './inference-auth.js';
-import { LocalWorkerMachineProvisioner } from './local-worker-provisioner.js';
-import { legacyProposal, seedLegacyWorker } from './test-support/legacy-workers.js';
 
-function createTestFleetApp(auth: InferenceAuth, coordinator: CloudCoordinator) {
+function createTestBackgroundMachineApp(auth: InferenceAuth, coordinator: CloudCoordinator) {
+  const workspace = new BackgroundWorkspace(coordinator);
   const app = express();
   app.use(express.json({ limit: '256kb' }));
   app.post('/api/auth/challenge', (req, res) => res.json(auth.challenge(req, res)));
@@ -23,7 +22,7 @@ function createTestFleetApp(auth: InferenceAuth, coordinator: CloudCoordinator) 
       next(err);
     }
   });
-  app.use('/api/fleet', createFleetRouter({ auth, coordinator }));
+  app.use('/api/background', createBackgroundRouter({ auth, workspace }));
   app.use((error: any, _req: Request, res: Response, _next: NextFunction) => {
     const status = Number(error.status) || 500;
     res.status(status >= 400 && status <= 599 ? status : 500).json({
@@ -33,7 +32,7 @@ function createTestFleetApp(auth: InferenceAuth, coordinator: CloudCoordinator) 
   return app;
 }
 
-describe('Cloud Coordinator, Cloudflare container provisioner and /api/fleet routes', () => {
+describe('Cloud Coordinator, Cloudflare container provisioner and /api/background machine/forget routes', () => {
   it('provisions 2 vCPU / 2048 MB single-tenant Worker Containers with snapshots and no Gateway secrets', async () => {
     const requests: Array<{ url: string; method: string; body?: unknown }> = [];
     const ownerDid = 'did:dht:alice-owner';
@@ -544,24 +543,14 @@ describe('Cloud Coordinator, Cloudflare container provisioner and /api/fleet rou
     }
   });
 
-  it('requires a management session, answers retired routes with 410, and reviews legacy worker proposals on both planes', async () => {
+  it('requires a management session and serves /api/background/machine/{status,wake} and /api/background/forget', async () => {
     const auth = new InferenceAuth({ audience: 'http://localhost:5173', managementVerifier: async () => true });
     const fleetLedger = new FleetLedger({ path: ':memory:' });
-    const connectors: ConnectorRegistrationEntry[] = [];
     const coordinator = new CloudCoordinator({
       fleetLedger,
       idleTimeoutMs: 60_000,
-      connectorDelegate: {
-        listConnectors: () => connectors,
-        revokeConnector: (_owner, clientId) => {
-          const entry = connectors.find(c => c.clientId === clientId);
-          if (!entry) throw new Error(`Connector "${clientId}" is not registered.`);
-          entry.revokedAt = new Date().toISOString();
-          return entry;
-        },
-      },
     });
-    const app = createTestFleetApp(auth, coordinator);
+    const app = createTestBackgroundMachineApp(auth, coordinator);
     const server = app.listen(0, '127.0.0.1');
     await new Promise<void>(resolve => server.once('listening', resolve));
     const url = `http://127.0.0.1:${(server.address() as { port: number }).port}`;
@@ -587,7 +576,7 @@ describe('Cloud Coordinator, Cloudflare container provisioner and /api/fleet rou
     };
 
     try {
-      assert.equal((await request('/api/fleet/status')).status, 401);
+      assert.equal((await request('/api/background/machine/status')).status, 401);
 
       const association = await syntheticAccountGrant(did, { management: true });
       const challenge = await (await request('/api/auth/challenge', {})).json();
@@ -596,62 +585,41 @@ describe('Cloud Coordinator, Cloudflare container provisioner and /api/fleet rou
       );
       assert.equal((await request('/api/auth/session', proof)).status, 200);
 
-      const statusJson = await (await request('/api/fleet/status')).json();
-      assert.equal(statusJson.cost.tier, 'starter');
+      const statusRes = await request('/api/background/machine/status');
+      assert.equal(statusRes.status, 200);
+      const statusJson = await statusRes.json();
       assert.equal(statusJson.machine.vcpus, 2);
       assert.equal(statusJson.machine.memoryMb, 2048);
+      assert.equal(statusJson.machine.state, 'suspended');
+      assert.equal(statusJson.machine.status, 'suspended');
+      assert.ok(statusJson.machine.enclavePublicKeyJwk?.x);
+      assert.equal(statusJson.machine.internalUrl, undefined);
 
-      // Worker creation, runs, workflows, capabilities and tiers answer 410 instead of 404.
-      for (const path of ['/workers', '/workers/1/run', '/workflows', '/capabilities', '/tier', '/connectors']) {
-        assert.equal((await request(`/api/fleet${path}`, {})).status, 410, path);
-      }
+      const wakeRes = await request('/api/background/machine/wake', {});
+      assert.equal(wakeRes.status, 200);
+      const wakeJson = await wakeRes.json();
+      assert.equal(wakeJson.machine.state, 'awake');
+      assert.equal(wakeJson.machine.status, 'running');
+      assert.equal(wakeJson.machine.machineId, statusJson.machine.machineId);
 
-      // A legacy worker with a pending proposal, present on the Gateway mirror and the machine.
-      const accountId = association.ownerDid;
-      const machine = await coordinator.wakeMachine(accountId);
-      const provisioner = coordinator.provisioner as LocalWorkerMachineProvisioner;
-      seedLegacyWorker(coordinator, fleetLedger, {
-        accountId,
-        slotIndex: 1,
-        workerDid: 'did:dht:worker-gamma-01',
-        name: 'Worker Gamma',
-        role: 'Code Auditor Worker',
-        machineDataDir: provisioner.getMachineDataDir(machine.machineId),
-        proposals: [
-          legacyProposal({
-            proposalId: 'prop-audit',
-            workerDid: 'did:dht:worker-gamma-01',
-            slotIndex: 1,
-            title: 'Dependency audit',
-            summary: 'No vulnerable dependencies were found.',
-          }),
-        ],
+      const job = coordinator.jobs.enqueue({
+        ownerDid: association.ownerDid,
+        kind: 'capture.records',
+        title: 'Capture memory',
+        input: { sourceId: 'mem-forget-1', text: 'Temporary fact' },
+        idempotencyKey: 'forget-route-1',
       });
-
-      const pending = await (await request('/api/fleet/proposals')).json();
-      assert.deepEqual(
-        pending.proposals.map((p: { id: string }) => p.id),
-        ['prop-audit'],
-      );
-
-      const verdictRes = await request('/api/fleet/proposals/prop-audit/verdict', {
-        slotIndex: 1,
-        verdict: 'accepted',
-        committedRecordId: 'dwn-user-record-999',
+      const forgetRes = await request('/api/background/forget', {
+        targetType: 'memory',
+        targetId: 'mem-forget-1',
+        memoryIds: ['mem-forget-1'],
       });
-      assert.equal(verdictRes.status, 200);
-      const verdictJson = await verdictRes.json();
-      assert.equal(verdictJson.proposal.status, 'accepted');
-      assert.equal(verdictJson.proposal.committedRecordId, 'dwn-user-record-999');
-      assert.equal(coordinator.getWorkerNodeState(accountId, 1).proposals[0].status, 'accepted');
-      assert.deepEqual((await (await request('/api/fleet/proposals')).json()).proposals, []);
-
-      // Connectors are listed and revoked through the OAuth issuer's delegate.
-      connectors.push({ clientId: 'claude-code', entryId: 'entry-1' } as ConnectorRegistrationEntry);
-      assert.equal((await (await request('/api/fleet/connectors')).json()).connectors.length, 1);
-      const revoked = await (await request('/api/fleet/connectors/claude-code/revoke', {})).json();
-      assert.ok(revoked.connector.revokedAt);
-      assert.equal((await request('/api/fleet/connectors/unknown/revoke', {})).status, 404);
+      assert.equal(forgetRes.status, 200);
+      const forgetJson = await forgetRes.json();
+      assert.equal(forgetJson.ok, true);
+      assert.equal(forgetJson.forgottenCount, 1);
+      assert.deepEqual(forgetJson.forgottenJobIds, [job.id]);
+      assert.equal(coordinator.jobs.get(association.ownerDid, job.id).stage, 'forgotten');
     } finally {
       await coordinator.close();
       fleetLedger.close();

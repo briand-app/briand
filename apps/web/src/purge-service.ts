@@ -1,8 +1,8 @@
 import { AssistantProtocol } from '@briand/shared/protocol';
-import { computePurgePreview, type WorkerNodePurgeSnapshot, type PurgePreviewPlan } from '@briand/shared/purge-plan';
+import { computePurgePreview, type PurgePreviewPlan } from '@briand/shared/purge-plan';
+import { backgroundApi } from './background-client';
 import { browserData } from './enbox-client';
 import { LocalMemoryIndex } from './memory-index';
-import { browserWorkers } from './workers-client';
 
 export async function previewCleanForget(
   target: { type: 'memory' | 'conversation'; id: string; label?: string },
@@ -19,36 +19,7 @@ export async function previewCleanForget(
       messages = m.map(item => ({ id: item.id, conversationId: item.conversationId || target.id }));
       runs = r.map(item => ({ id: item.id, conversationId: target.id, recalledMemoryIds: item.recalledMemoryIds }));
     } catch {
-      /* Proceed with memory + worker slot inspection even if conversation messages are unavailable. */
-    }
-  }
-
-  const workerNodes: WorkerNodePurgeSnapshot[] = [];
-  if (owner) {
-    try {
-      const overview = await browserWorkers.getStatus();
-      const inspected = await Promise.all(
-        (overview.workers ?? []).map(async (worker): Promise<WorkerNodePurgeSnapshot | null> => {
-          try {
-            const node = await browserWorkers.inspectWorkerSlot(worker.slotIndex);
-            return {
-              slotIndex: worker.slotIndex,
-              workerName: worker.name,
-              context: node.context,
-              memories: node.memories,
-              proposals: node.proposals,
-              actions: node.actions,
-            };
-          } catch {
-            return null;
-          }
-        }),
-      );
-      for (const item of inspected) {
-        if (item) workerNodes.push(item);
-      }
-    } catch {
-      /* Fleet server may be offline; local DWN + index preview still works. */
+      /* Proceed with memory preview even if conversation messages are unavailable. */
     }
   }
 
@@ -57,7 +28,6 @@ export async function previewCleanForget(
     memories,
     messages,
     runs,
-    workerNodes,
   });
 }
 
@@ -67,7 +37,7 @@ export async function executeCleanForget(plan: PurgePreviewPlan, expectedOwner?:
   if (!owner) throw new Error('Connect your wallet before forgetting records.');
 
   // 1. Write durable hashed suppression tombstone FIRST so offline sync replicas cannot resurrect forgotten items
-  await browserData.recordPurgeTombstone({
+  const tombstone = await browserData.recordPurgeTombstone({
     targetType: plan.target.type,
     targetId: plan.target.id,
     cascadedMemoryIds: plan.allMemoryIds,
@@ -95,14 +65,24 @@ export async function executeCleanForget(plan: PurgePreviewPlan, expectedOwner?:
     index?.close();
   }
 
-  // 3. Scrub worker slot references on the Fleet backend when worker slots exist or are impacted
+  // 3. Scrub server-side job and background DWN state
   try {
-    await browserWorkers.purgeWorkerReferences({
-      recordIds: [...plan.allMemoryIds, ...plan.messageIds],
-      ...(plan.target.type === 'conversation' ? { conversationIds: [plan.target.id] } : {}),
+    await backgroundApi('/forget', {
+      method: 'POST',
+      body: JSON.stringify({
+        purgeRecordId: tombstone.purgeId,
+        targetType: plan.target.type,
+        targetId: plan.target.id,
+        recordIds: [...plan.allMemoryIds, ...plan.messageIds],
+        memoryIds: plan.allMemoryIds,
+        messageIds: plan.messageIds,
+        runIds: plan.runIds,
+        indexSourceIds: plan.indexSourceIds,
+        ...(plan.target.type === 'conversation' ? { conversationIds: [plan.target.id] } : {}),
+      }),
     });
   } catch {
-    /* Local DWN erasure still completes if the Fleet backend is offline. */
+    /* Local DWN erasure still completes if the background service is offline. */
   }
 
   // 4. Delete derived memories and the primary target from the user's DWN

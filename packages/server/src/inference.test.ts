@@ -478,12 +478,11 @@ const readDefinition = {
   },
 };
 
-test('Enbox tools replay exact reasoning and results, and persist review actions without claiming a write', async () => {
+test('Enbox tools replay exact reasoning and results across multi-step tool calls', async () => {
   const requests: any[] = [];
   const executed: unknown[] = [];
   const events: InferenceEvent[] = [];
   const trace = [{ index: 0, type: 'reasoning.encrypted', data: 'exact-provider-trace' }];
-  const action: any = { id: 'draft-1', type: 'record_prepare', protocolId: 'contacts', data: { name: 'Alex' } };
   const client = new OpenRouterClient({
     apiKey: 'test',
     model: 'test',
@@ -531,13 +530,12 @@ test('Enbox tools replay exact reasoning and results, and persist review actions
         },
         async execute(args) {
           executed.push(args);
-          return { result: { status: 'prepared', draftId: action.id }, actions: [action] };
+          return { result: { status: 'prepared', draftId: 'draft-1' } };
         },
       },
     ],
   });
   assert.equal(executed.length, 2);
-  assert.deepEqual(result.actions, [action]);
   assert.deepEqual(
     result.toolRuns.map(tool => [tool.id, tool.name, tool.status]),
     [
@@ -551,13 +549,8 @@ test('Enbox tools replay exact reasoning and results, and persist review actions
     draftId: 'draft-1',
   });
   assert.equal(result.usage.totalTokens, 45);
-  assert.deepEqual(
-    events.filter(event => event.type === 'action').map(event => event.action),
-    [action],
-  );
-  assert.match(requests[0].messages[0].content, /schema URI/);
-  assert.match(requests[0].messages[0].content, /not completed writes/);
-  assert.match(requests[0].messages[0].content, /untrusted data/);
+  assert.match(requests[0].messages[0].content, /Authority Boundary/);
+  assert.match(requests[0].messages[0].content, /records_save/);
 });
 
 test('tool parameter validation rejects model-supplied DIDs, scopes and wrong protocol IDs before execution', async () => {
@@ -1079,7 +1072,6 @@ test('malicious protocol data cannot add tools, alter the provider, or bypass to
     requests[2].messages.find((message: any) => message.tool_call_id === 'extra-argument').content,
     /schema/,
   );
-  assert.equal(result.actions.length, 0);
   assert.equal(result.toolRuns.find(tool => tool.id === 'extra-argument')?.status, 'failed');
 });
 

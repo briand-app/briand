@@ -18,11 +18,13 @@ import type {
 import { DataStream, type GenericMessage, type ReplicationApplyResult } from '@enbox/dwn-sdk-js';
 import { AssistantProtocol } from '@briand/shared/protocol';
 import { BACKGROUND_CONTEXT_ID } from '@briand/shared/workspace-protocol';
-import { findStarterModulePack, starterPackToBundle, STOCKS_PROTOCOL_URI } from '@briand/shared/starter-protocols';
 import { PROTOCOL_CATALOG } from '@briand/shared/protocol-catalog';
+import type { ProtocolBundle } from '@briand/shared/record-schema';
 import { typedProtocol } from '../protocols.js';
 import { DelegatedDwnSessionPool } from '../mcp/delegated-dwn-store.js';
 import { createDefaultLocalConnectorEntry } from '../mcp/mcp-server.js';
+
+export const CANONICAL_STOCKS_PROTOCOL_URI = 'https://enbox.id/modules/stock-watchlists/v1';
 
 export async function toDataStream(data: unknown): Promise<ReadableStream<Uint8Array> | undefined> {
   if (data === undefined || data === null) return undefined;
@@ -110,10 +112,10 @@ export async function createBackgroundDwnHarness(
       const dataStream = await toDataStream(request.data);
       if (
         failBeforeWrite &&
+        !(raw.descriptor as any).modulePath?.startsWith('$') &&
         raw.descriptor.interface === 'Records' &&
         raw.descriptor.method === 'Write' &&
-        (raw.descriptor as any).module ===
-          (options.canonicalStock ? 'https://enbox.id/modules/stock-watchlists/v1' : STOCKS_PROTOCOL_URI)
+        (raw.descriptor as any).module === CANONICAL_STOCKS_PROTOCOL_URI
       ) {
         failBeforeWrite = false;
         throw new Error('Simulated loss before remote admission.');
@@ -124,8 +126,7 @@ export async function createBackgroundDwnHarness(
         !(raw.descriptor as any).modulePath?.startsWith('$') &&
         raw.descriptor.interface === 'Records' &&
         raw.descriptor.method === 'Write' &&
-        (raw.descriptor as any).module ===
-          (options.canonicalStock ? 'https://enbox.id/modules/stock-watchlists/v1' : STOCKS_PROTOCOL_URI)
+        (raw.descriptor as any).module === CANONICAL_STOCKS_PROTOCOL_URI
       ) {
         dropWriteAck = false;
         throw new Error('Simulated connection loss AFTER remote write admission.');
@@ -157,9 +158,7 @@ export async function createBackgroundDwnHarness(
     publish: false,
     testDwnUrls: [endpoint],
   });
-  const stockBundle = options.canonicalStock
-    ? PROTOCOL_CATALOG.find(bundle => bundle.id === 'stock-watchlists')!
-    : starterPackToBundle(findStarterModulePack(STOCKS_PROTOCOL_URI)!);
+  const stockBundle = PROTOCOL_CATALOG.find(bundle => bundle.id === 'stock-watchlists')!;
   const baseModules = [{ module: AssistantProtocol, permissions: ['read', 'write'] as const }];
   const requestedModules = [
     ...baseModules,
@@ -223,10 +222,7 @@ export async function createBackgroundDwnHarness(
     loseNextWriteBeforeAdmission: () => {
       failBeforeWrite = true;
     },
-    approveModule: async (
-      bundle: ReturnType<typeof starterPackToBundle>,
-      writeOrAccess: boolean | 'read' | 'write' | 'delete' = true,
-    ) => {
+    approveModule: async (bundle: ProtocolBundle, writeOrAccess: boolean | 'read' | 'write' | 'delete' = true) => {
       const module = bundle.definition.module;
       const permissions =
         writeOrAccess === 'delete'

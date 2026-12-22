@@ -1,5 +1,16 @@
 import type { EnclaveAttestationDocument } from '@briand/shared/enclave-attestation';
-import type { FleetTierId } from '@briand/shared/fleet-tiers';
+
+export interface WorkerMachineSpec {
+  readonly cpus: number;
+  readonly memoryMb: number;
+  readonly volumeGb: number;
+}
+
+export const DEFAULT_WORKER_MACHINE_SPEC: WorkerMachineSpec = {
+  cpus: 2,
+  memoryMb: 2048,
+  volumeGb: 2,
+};
 
 export interface ProvisionedMachine {
   machineId: string;
@@ -20,7 +31,7 @@ export interface EnsureMachineInput {
   /** Legacy alias for `ownerDid`. */
   accountId?: string;
   ownerDidHash?: string;
-  tier: FleetTierId;
+  tier?: string;
   knownMachineId?: string;
   knownVolumeId?: string;
   gatewayPublicKeyJwk?: { kty: 'OKP'; crv: 'Ed25519'; x: string };
@@ -28,14 +39,14 @@ export interface EnsureMachineInput {
 
 export interface WakeMachineOptions {
   ownerDid?: string;
-  tier?: FleetTierId;
+  tier?: string;
   gatewayPrivateKey?: CryptoKey;
   gatewayPublicKeyJwk?: { kty: 'OKP'; crv: 'Ed25519'; x: string };
 }
 
 export interface SuspendMachineOptions {
   ownerDid?: string;
-  tier?: FleetTierId;
+  tier?: string;
   gatewayPrivateKey?: CryptoKey;
 }
 

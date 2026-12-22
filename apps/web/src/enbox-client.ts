@@ -33,12 +33,11 @@ import {
 import { filterPurgedMemories, purgeTargetDigest } from '@briand/shared/purge-plan';
 import type { Conversation, Memory, Message, Run } from './api';
 import { BrowserProtocolService, browserTypedProtocol, findDirectoryBundle } from './browser-protocols';
-import { PROFILE_PROTOCOL_URI } from '@briand/shared/starter-protocols';
+import { PROFILE_PROTOCOL_URI } from '@briand/shared/module-directory';
 import { DwnInterface, ensureDelegateX25519PrivateKey } from '@enbox/agent';
 import { ATTACHMENT_PROTOCOL_URI } from '@briand/shared/attachment-protocol';
 import { attachmentRecordIds } from '@briand/shared/attachments';
 import { SESSION_PROTOCOL_URI } from '@briand/shared/session-protocol';
-import { WORKER_FLEET_PROTOCOL_URI } from '@briand/shared/worker-fleet-protocol';
 import { BACKGROUND_CONTEXT_ID, internalWorkspaceBundle } from '@briand/shared/workspace-protocol';
 import { sealDelegatedSessionForMachine } from '@briand/shared/capability-contract';
 import {
@@ -56,7 +55,6 @@ import {
 } from '@briand/shared/memory';
 import type { ConversationCrdtStore } from './conversation-crdt';
 import { setApiOwnerProvider } from './api';
-import { WORKFLOW_TTL_MS } from './record-workflow';
 import { DwnPacers } from '@briand/shared/dwn-pacing';
 import { iterateRecordPage } from '@briand/shared/typed-module';
 import { withBrowserLock } from './browser-lock';
@@ -619,8 +617,6 @@ export class BrowserDataClient {
           }
         }
         const pendingSync = await this.readPendingRecordsCount(session.did, auth.agent.secrets);
-        // Scrub any expired (>30m) pending record workflow on session restore
-        await this.readWorkflowState(session.did).catch(() => {});
         return this.publish({
           phase: 'connected',
           did: session.did,
@@ -1282,9 +1278,6 @@ export class BrowserDataClient {
   async sessionsAuthorized(owner: string): Promise<boolean> {
     return this.protocolAuthorized(owner, SESSION_PROTOCOL_URI, true);
   }
-  async fleetAuthorized(owner: string): Promise<boolean> {
-    return this.protocolAuthorized(owner, WORKER_FLEET_PROTOCOL_URI, true);
-  }
   private async protocolAuthorized(owner: string, protocol: string, requireDelete = false): Promise<boolean> {
     try {
       const api = await this.localAccess(owner);
@@ -1364,56 +1357,6 @@ export class BrowserDataClient {
       'enbox:local-assistant:' + (await this.approvalKey(owner)) + ':' + key,
       new TextEncoder().encode(JSON.stringify(value)),
     );
-  }
-  private async workflowSecretKey(owner: string, key = 'pending-record-workflow'): Promise<string> {
-    return 'enbox:workflow:' + (await this.approvalKey(owner)) + ':' + key;
-  }
-  /** Session-DID-scoped workflow secret reader that works even when a wallet
-   * grant is expired and awaiting renewal (never calls `localAccess()`). */
-  async readWorkflowState<T>(expectedOwner?: string, key = 'pending-record-workflow'): Promise<T | undefined> {
-    const auth = await this.auth();
-    const did = auth.session?.did || this.snapshot.did;
-    if (!did || (expectedOwner && did !== expectedOwner)) return undefined;
-    const secretKey = await this.workflowSecretKey(did, key);
-    const data = await auth.agent.secrets.get(secretKey);
-    if (!data) return undefined;
-    try {
-      const parsed = JSON.parse(new TextDecoder().decode(data)) as { ownerDid?: string; expiresAt?: string };
-      if (
-        (parsed.ownerDid && parsed.ownerDid !== did) ||
-        (parsed.expiresAt && Date.parse(parsed.expiresAt) <= Date.now())
-      ) {
-        await auth.agent.secrets.delete(secretKey);
-        return undefined;
-      }
-      return parsed as T;
-    } catch {
-      await auth.agent.secrets.delete(secretKey);
-      return undefined;
-    }
-  }
-  async writeWorkflowState(
-    owner: string,
-    value: { expiresAt?: string; [key: string]: unknown },
-    key = 'pending-record-workflow',
-  ): Promise<void> {
-    const auth = await this.auth();
-    const did = auth.session?.did || this.snapshot.did;
-    if (!did || did !== owner)
-      throw new BrowserDataError('The connected wallet changed. This operation was stopped.', 409);
-    const expiresAt = value.expiresAt || new Date(Date.now() + WORKFLOW_TTL_MS).toISOString();
-    const secretKey = await this.workflowSecretKey(did, key);
-    await auth.agent.secrets.put(
-      secretKey,
-      new TextEncoder().encode(JSON.stringify({ ...value, ownerDid: did, expiresAt })),
-      { expiresAt },
-    );
-  }
-  async deleteWorkflowState(owner?: string, key = 'pending-record-workflow'): Promise<void> {
-    const auth = await this.auth();
-    const did = owner || auth.session?.did || this.snapshot.did;
-    if (!did) return;
-    await auth.agent.secrets.delete(await this.workflowSecretKey(did, key));
   }
   private changePending(owner: string, change: (items: PendingRecord[]) => PendingRecord[]) {
     return withBrowserLock('enbox-pending:' + owner, async () => {
@@ -1513,7 +1456,6 @@ export class BrowserDataClient {
         if (!options?.force) throw err;
       });
     if (owner) {
-      await this.deleteWorkflowState(owner).catch(() => {});
       this.dirtySessions.delete(owner);
     }
     if (owner) {

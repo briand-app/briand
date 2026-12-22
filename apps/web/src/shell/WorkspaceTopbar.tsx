@@ -89,7 +89,7 @@ export function WorkspaceTopbar({ app }: { app: WorkspaceAppState }) {
       <WorkspaceNavigation
         mobile
         inert={nav.sidebar}
-        active={nav.activeView}
+        active={nav.workspaceView}
         onNavigate={nav.navigate}
         pending={data.totalPendingInbox}
       />

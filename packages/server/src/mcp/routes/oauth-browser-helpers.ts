@@ -151,7 +151,6 @@ interface ParsedAuthorizeParams {
   resource: string;
   state: string | undefined;
   requestedScopes: string[];
-  preSignedToken: string | undefined;
 }
 
 export async function parseAuthorizeQuery(req: Request, oauthIssuer: OAuthIssuer): Promise<ParsedAuthorizeParams> {
@@ -184,12 +183,7 @@ export async function parseAuthorizeQuery(req: Request, oauthIssuer: OAuthIssuer
     parsedResource = undefined;
   }
   const baseOrigin = new URL(baseUrl).origin;
-  const preSignedMatch = parsedResource ? /^\/mcp\/c\/([^/?#]+)$/.exec(parsedResource.pathname) : null;
-  if (
-    !parsedResource ||
-    parsedResource.origin !== baseOrigin ||
-    (parsedResource.pathname !== '/mcp' && !preSignedMatch)
-  ) {
+  if (!parsedResource || parsedResource.origin !== baseOrigin || parsedResource.pathname !== '/mcp') {
     throw new OAuthEnrollmentError('resource indicator must target /mcp.', 400, 'invalid_target');
   }
 
@@ -216,42 +210,7 @@ export async function parseAuthorizeQuery(req: Request, oauthIssuer: OAuthIssuer
     resource,
     state,
     requestedScopes,
-    preSignedToken: preSignedMatch?.[1],
   };
-}
-
-export async function handlePreSignedAuthorize(
-  res: Response,
-  deps: Pick<OAuthBrowserAuthorizeDeps, 'oauthIssuer' | 'http'>,
-  parsed: ParsedAuthorizeParams,
-  preSignedToken: string,
-) {
-  let recorded = false;
-  try {
-    const issued = await deps.oauthIssuer.issuePreSignedConnectorAuthCode({
-      connectorToken: decodeURIComponent(preSignedToken),
-      expectedBaseResource: `${parsed.baseUrl.replace(/\/+$/, '')}/mcp`,
-      clientId: parsed.client.clientId,
-      redirectUri: parsed.redirectUri,
-      codeChallenge: parsed.codeChallenge,
-      resource: parsed.resource,
-      requestedScopes: parsed.requestedScopes,
-    });
-    deps.http.recordLegacyHit(issued.connectorEntry, 'presigned_authorize');
-    recorded = true;
-    const redirectTarget = new URL(issued.redirectUri);
-    redirectTarget.searchParams.set('code', issued.code);
-    if (parsed.state) {
-      redirectTarget.searchParams.set('state', parsed.state);
-    }
-    redirectTarget.searchParams.set('iss', deps.oauthIssuer.getOpenIdConfiguration(parsed.baseUrl).issuer);
-    return res.redirect(303, redirectTarget.href);
-  } catch (err) {
-    if (!recorded) {
-      deps.http.recordLegacyHit(undefined, 'presigned_authorize');
-    }
-    throw err;
-  }
 }
 
 function tryRenderVerifyInvalidScope(

@@ -290,7 +290,7 @@ export function resultText(output: Record<string, unknown>, options?: { uiCard?:
   if (lines.length) {
     // Non-job tools that carry a short status message (e.g. conversation_sync): return concise text + key IDs.
     const meta: Record<string, unknown> = {};
-    for (const key of ['status', 'sessionId', 'externalId', 'draftId', 'approvalUrl', 'stagedCount']) {
+    for (const key of ['status', 'sessionId', 'externalId', 'approvalUrl', 'stagedCount']) {
       if (output[key] !== undefined) meta[key] = output[key];
     }
     return Object.keys(meta).length ? `${lines.join('\n')}\n${JSON.stringify(meta)}` : lines.join('\n');

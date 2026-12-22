@@ -3,8 +3,8 @@ import type { BackgroundJob } from '@briand/shared/background-jobs';
 import type { PersonalApp } from '@briand/shared/personal-apps';
 import { isRecord } from '@briand/shared/record-schema';
 import type { Conversation } from '../api';
-import { initialView, primaryView } from './Sidebar';
-import type { ActiveAppPane, EditingAppPane, PrimaryView, UrlLocators, WorkspaceView } from './types';
+import { initialView } from './Sidebar';
+import type { ActiveAppPane, EditingAppPane, UrlLocators, WorkspaceView } from './types';
 
 function parseUrlLocators(): UrlLocators {
   const params = new URLSearchParams(window.location.search);
@@ -103,7 +103,6 @@ function nextActiveAppPaneFromJobs(
 
 export interface WorkspaceNavigationBridge {
   onStopReadAloud: () => void;
-  onResetDataEditor: () => void;
   getConversations: () => readonly Conversation[];
   onSelectConversation: (
     id: string | null,
@@ -155,10 +154,9 @@ export function useWorkspaceNavigation({ jobs, bridgeRef }: UseWorkspaceNavigati
   const [importing, setImporting] = useState(false);
 
   const [workspaceView, setWorkspaceView] = useState<WorkspaceView>(initialView);
-  const activeView = primaryView(workspaceView);
-  const dataOpen = activeView === 'data';
-  const appsOpen = activeView === 'apps';
-  const inboxOpen = activeView === 'activity';
+  const dataOpen = workspaceView === 'data';
+  const appsOpen = workspaceView === 'apps';
+  const inboxOpen = workspaceView === 'activity';
 
   const initialLocators = useRef(parseUrlLocators()).current;
   const [focusedJobId, setFocusedJobId] = useState<string | undefined>(initialLocators.jobId);
@@ -271,7 +269,7 @@ export function useWorkspaceNavigation({ jobs, bridgeRef }: UseWorkspaceNavigati
   );
 
   const navigate = useCallback(
-    (view: PrimaryView) => {
+    (view: WorkspaceView) => {
       if (view === 'activity') {
         openActivity();
         return;
@@ -314,7 +312,32 @@ export function useWorkspaceNavigation({ jobs, bridgeRef }: UseWorkspaceNavigati
       setFocusedRecordId(undefined);
       setFocusedRecordPath(undefined);
       setFocusedRecordParent(undefined);
-      bridgeRef.current?.onResetDataEditor();
+      setDetailsOpen(false);
+      setWorkspaceView('data');
+      setSidebar(false);
+    },
+    [bridgeRef, pushOrReplaceUrl],
+  );
+
+  const openModuleRecord = useCallback(
+    (target: { moduleUri: string; recordId: string; path?: string; parentContextId?: string }) => {
+      bridgeRef.current?.onStopReadAloud();
+      const url = new URL(window.location.href);
+      url.searchParams.set('view', 'data');
+      url.searchParams.set('module', target.moduleUri);
+      url.searchParams.set('record', target.recordId);
+      if (target.path) url.searchParams.set('path', target.path);
+      else url.searchParams.delete('path');
+      if (target.parentContextId) url.searchParams.set('parent', target.parentContextId);
+      else url.searchParams.delete('parent');
+      for (const k of ['job', 'receipt', 'memory', 'review', 'conversation', 'message', 'app', 'version']) {
+        url.searchParams.delete(k);
+      }
+      pushOrReplaceUrl(url, 'push');
+      setFocusedModuleUri(target.moduleUri);
+      setFocusedRecordId(target.recordId);
+      setFocusedRecordPath(target.path);
+      setFocusedRecordParent(target.parentContextId);
       setDetailsOpen(false);
       setWorkspaceView('data');
       setSidebar(false);
@@ -454,7 +477,6 @@ export function useWorkspaceNavigation({ jobs, bridgeRef }: UseWorkspaceNavigati
     setImporting,
     workspaceView,
     setWorkspaceView,
-    activeView,
     dataOpen,
     appsOpen,
     inboxOpen,
@@ -481,6 +503,7 @@ export function useWorkspaceNavigation({ jobs, bridgeRef }: UseWorkspaceNavigati
     openActivity,
     navigate,
     openSavedModule,
+    openModuleRecord,
     rememberConversation,
     resetForOwnerSwitch,
   };

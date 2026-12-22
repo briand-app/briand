@@ -12,7 +12,7 @@ import { createBackgroundRouter } from './background-routes.js';
 import type { InferenceProvider } from './inference.js';
 import type { InferenceAuth } from './inference-auth.js';
 import { MemoryMcpServer } from './mcp/mcp-server.js';
-import { validateAppBuild } from './microapp-service.js';
+import { validateAppBuild } from './microapps/index.js';
 import { InMemoryMcpStore } from './test-support/in-memory-mcp-store.js';
 import {
   createMicroAppTestEnv,

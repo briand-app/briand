@@ -4,7 +4,7 @@ import { tmpdir } from 'node:os';
 import { join } from 'node:path';
 import { test, expect, type Page } from '@playwright/test';
 import { mockBrowserData } from './browser-data-mock';
-import { createBackgroundSseServer, mockStandardApiRoutes, mockWorkersClientModule } from './background-api-mock';
+import { createBackgroundSseServer, mockEnclaveClientModule, mockStandardApiRoutes } from './background-api-mock';
 import { PROTOCOL_CATALOG } from '@briand/shared/protocol-catalog';
 import { isPlatformModule } from '@briand/shared/module-directory';
 import { protocolPaths } from '@briand/shared/record-schema';
@@ -87,7 +87,7 @@ async function mockWorkspace(page: Page, options: { connected?: boolean; granted
   });
   const stockRecord = { id: 'watchlist-1', data: { name: 'EXAMPLE' }, updatedAt: date };
   if (options.granted) {
-    await mockWorkersClientModule(page);
+    await mockEnclaveClientModule(page);
   }
   const records: Record<string, any[]> = {
     conversation: [],
@@ -423,7 +423,6 @@ test('data, apps and background activity replace worker setup and preserve modul
   expect(suggestedBuild).toMatchObject({ suggestionId: 'idea-1', modules: [STOCKS_PROTOCOL_URI], request: '' });
   expect(suggestedBuild).not.toHaveProperty('writeModules');
   await expect(page.getByRole('heading', { name: 'Your apps', exact: true })).toBeVisible();
-  expect(mock.requests.some(request => request.path === '/api/fleet/workers' && request.method === 'POST')).toBe(false);
   await page.screenshot({ path: `/tmp/briand-activity-${testInfo.project.name}.png`, fullPage: true });
 });
 
@@ -600,7 +599,7 @@ test('the initial wallet connection automatically supplies worker access without
   page,
 }) => {
   const mock = await mockWorkspace(page, { connected: false });
-  await mockWorkersClientModule(page);
+  await mockEnclaveClientModule(page);
   let ready = false,
     transfers = 0;
   await page.route('**/api/background/session*', route => {
@@ -628,7 +627,7 @@ test('a linked request shows only the verified requester and scope, then resumes
     if (route.request().method() === 'POST') granted = true;
     return route.fulfill({ json: { ready: true, modules: granted ? [STOCKS_PROTOCOL_URI] : [] } });
   });
-  await mockWorkersClientModule(page);
+  await mockEnclaveClientModule(page);
   const job = {
     id: 'job-claude',
     kind: 'records.read',

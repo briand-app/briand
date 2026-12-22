@@ -96,9 +96,6 @@
     "packages/server": {
       "name": "@briand/server",
       "version": "0.1.0",
-      "bin": {
-        "briand-mcp": "./bin/enbox-mcp.ts",
-      },
       "dependencies": {
         "@briand/microapp-runtime": "workspace:*",
         "@briand/shared": "workspace:*",
@@ -112,7 +109,6 @@
         "@enbox/dwn-clients": "0.4.45",
         "@enbox/dwn-sdk-js": "0.5.1",
         "@enbox/modules": "0.2.131",
-        "@modelcontextprotocol/sdk": "^1.32.2",
         "ajv": "^8.20.0",
         "ajv-formats": "^3.0.1",
         "dotenv": "^17.2.3",
@@ -127,6 +123,7 @@
         "@briand/web": "workspace:*",
         "@cloudflare/blindrsa-ts": "^0.4.6",
         "@enbox/crdt": "0.3.1",
+        "@modelcontextprotocol/sdk": "^1.32.2",
         "@types/express": "^5.0.5",
         "@types/react": "^19.2.2",
         "@types/ws": "^8.18.2",

@@ -207,9 +207,13 @@ test('Plan 02 + 05 + 06 + 08: real MCP SDK client conformance, 2 registrations, 
 
     // Duplicate record_prepare after disconnect yields ONE independently decrypted DWN record
     const taskArgs = {
-      protocol: TASKS_URI,
-      path: 'task',
-      data: { title: 'Renew passport', state: 'todo' },
+      items: [
+        {
+          protocol: TASKS_URI,
+          path: 'task',
+          data: { title: 'Renew passport', state: 'todo' },
+        },
+      ],
       sourceText: 'Add a task to renew passport.',
       idempotencyKey: 'sdk-renew-passport',
     };
@@ -378,9 +382,13 @@ test('Plan 02 + 05 + 06 + 08: real MCP SDK client conformance, 2 registrations, 
       'io.modelcontextprotocol/clientCapabilities': { elicitation: { url: {} } },
     };
     const declineArgs = {
-      protocol: f.stockBundle.definition.module,
-      path: 'watchlist',
-      data: { name: 'Decline Test' },
+      items: [
+        {
+          protocol: f.stockBundle.definition.module,
+          path: 'watchlist',
+          data: { name: 'Decline Test' },
+        },
+      ],
       sourceText: 'Create watchlist Decline Test.',
       idempotencyKey: 'p05-decline-test',
     };

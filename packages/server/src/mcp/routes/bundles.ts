@@ -284,12 +284,18 @@ function buildClaudeDesktopBridgeScript(publicMcpUrl: string): string {
 
 export function buildClaudeDesktopBundleZip(
   baseUrl: string,
-  ext: 'mcpb' | 'dxt',
   tools: ReadonlyArray<{ name: string; description: string }>,
 ): Buffer {
   const cleanBase = baseUrl.replace(/\/+$/, '');
   const publicMcpUrl = `${cleanBase}/mcp`;
-  const baseFields = {
+  const manifest = {
+    manifest_version: '0.3',
+    icon: 'icon.svg',
+    compatibility: {
+      claude_desktop: '>=0.10.0',
+      platforms: ['darwin', 'win32', 'linux'],
+      runtimes: { node: '>=18.0.0' },
+    },
     name: 'briand',
     display_name: 'Briand',
     version: '2.0.0',
@@ -314,29 +320,13 @@ export function buildClaudeDesktopBundleZip(
       description: t.description,
     })),
   };
-  const manifest =
-    ext === 'mcpb'
-      ? {
-          manifest_version: '0.3',
-          icon: 'icon.svg',
-          compatibility: {
-            claude_desktop: '>=0.10.0',
-            platforms: ['darwin', 'win32', 'linux'],
-            runtimes: { node: '>=18.0.0' },
-          },
-          ...baseFields,
-        }
-      : {
-          dxt_version: '0.1',
-          ...baseFields,
-        };
 
   const bridgeScript = buildClaudeDesktopBridgeScript(publicMcpUrl);
 
   return buildStoredZipArchive([
     { name: 'manifest.json', content: Buffer.from(JSON.stringify(manifest, null, 2), 'utf8') },
     { name: 'server/index.js', content: Buffer.from(bridgeScript, 'utf8') },
-    ...(ext === 'mcpb' ? [{ name: 'icon.svg', content: Buffer.from(BRIAND_MARK_SVG, 'utf8') }] : []),
+    { name: 'icon.svg', content: Buffer.from(BRIAND_MARK_SVG, 'utf8') },
   ]);
 }
 

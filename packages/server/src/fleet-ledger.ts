@@ -1,35 +1,15 @@
 import type { DatabaseSync, StatementSync } from 'node:sqlite';
 import { randomUUID } from 'node:crypto';
-import { openSecureSqliteDatabase } from './sqlite.js';
-import {
-  FLEET_TIERS,
-  isFleetTierId,
-  estimateMonthlyInfraCost,
-  type FleetTierId,
-  type FleetTierSpec,
-} from '@briand/shared/fleet-tiers';
-import type { MachineStatus, WorkerStatus } from '@briand/shared/worker-fleet-protocol';
 import type { EnclaveAttestationDocument } from '@briand/shared/enclave-attestation';
-import type {
-  PendingWorkerProposal,
-  WorkerProposalRecord,
-  WorkerProposalStatus,
-} from '@briand/shared/worker-node-protocol';
+import { DEFAULT_WORKER_MACHINE_SPEC, type WorkerMachineSpec } from './machine-provisioner.js';
+import { openSecureSqliteDatabase } from './sqlite.js';
 
-export class FleetQuotaError extends Error {
-  constructor(
-    message: string,
-    public readonly status = 403,
-    public readonly code = 'FLEET_QUOTA_EXCEEDED',
-  ) {
-    super(message);
-  }
-}
+export type MachineStatus = 'stopped' | 'running' | 'suspended';
 
 export interface FleetMachineState {
   accountId: string;
-  tier: FleetTierId;
-  tierSpec: FleetTierSpec;
+  tier: string;
+  tierSpec: WorkerMachineSpec;
   machineId: string;
   volumeId: string;
   coordinatorDid: string;
@@ -45,20 +25,7 @@ export interface FleetMachineState {
   updatedAt: string;
 }
 
-export interface FleetWorkerSlot {
-  accountId: string;
-  slotIndex: number;
-  workerDid: string;
-  name: string;
-  role: string;
-  specialty: string;
-  dwnEndpoints: string[];
-  status: WorkerStatus;
-  createdAt: string;
-  updatedAt: string;
-}
-
-const FORBIDDEN_SNAPSHOT_KEYS = new Set([
+const FORBIDDEN_KEY_FIELDS = new Set([
   'workerPrivateKeyJwk',
   'enclavePrivateKeyJwk',
   'coordinatorPrivateKeyJwk',
@@ -66,11 +33,11 @@ const FORBIDDEN_SNAPSHOT_KEYS = new Set([
   'privateKeys',
 ]);
 
-function assertKeyFreeSnapshot(value: unknown, path = 'snapshot'): void {
+function assertKeyFreeValue(value: unknown, path = 'metadata'): void {
   if (!value || typeof value !== 'object') return;
   if (Array.isArray(value)) {
     for (let i = 0; i < value.length; i++) {
-      assertKeyFreeSnapshot(value[i], `${path}[${i}]`);
+      assertKeyFreeValue(value[i], `${path}[${i}]`);
     }
     return;
   }
@@ -79,10 +46,10 @@ function assertKeyFreeSnapshot(value: unknown, path = 'snapshot'): void {
     throw new Error(`Security violation: JWK private scalar "d" forbidden in Gateway FleetLedger (${path}).`);
   }
   for (const [k, v] of Object.entries(obj)) {
-    if (FORBIDDEN_SNAPSHOT_KEYS.has(k) && v !== undefined && v !== null) {
+    if (FORBIDDEN_KEY_FIELDS.has(k) && v !== undefined && v !== null) {
       throw new Error(`Security violation: "${k}" forbidden in Gateway FleetLedger (${path}.${k}).`);
     }
-    assertKeyFreeSnapshot(v, `${path}.${k}`);
+    assertKeyFreeValue(v, `${path}.${k}`);
   }
 }
 
@@ -90,31 +57,18 @@ export class FleetLedger {
   readonly databasePath: string;
   private readonly db: DatabaseSync;
   private readonly now: () => number;
-  private readonly defaultTier: FleetTierId;
+  private readonly defaultTier: string;
   private readonly getMachineStmt: StatementSync;
   private readonly insertMachineStmt: StatementSync;
   private readonly updateMachineMetaStmt: StatementSync;
   private readonly markAwakeStmt: StatementSync;
   private readonly markSuspendedStmt: StatementSync;
-  private readonly listWorkersStmt: StatementSync;
-  private readonly getWorkerSlotStmt: StatementSync;
-  private readonly updateWorkerStmt: StatementSync;
-  private readonly insertWorkerStmt: StatementSync;
-  private readonly updateWorkerStatusStmt: StatementSync;
-  private readonly upsertNodeSnapshotStmt: StatementSync;
-  private readonly loadNodeSnapshotStmt: StatementSync;
-  private readonly upsertPendingProposalStmt: StatementSync;
-  private readonly listPendingProposalsStmt: StatementSync;
-  private readonly listAllProposalsForAccountStmt: StatementSync;
-  private readonly listSlotPendingProposalsStmt: StatementSync;
-  private readonly updatePendingProposalVerdictStmt: StatementSync;
-  private readonly deletePendingProposalStmt: StatementSync;
 
-  constructor(options: { path: string; defaultTier?: FleetTierId; now?: () => number }) {
+  constructor(options: { path: string; defaultTier?: string; now?: () => number }) {
     this.databasePath = options.path;
     this.db = openSecureSqliteDatabase(options.path, { secureDelete: false });
     this.now = options.now ?? Date.now;
-    this.defaultTier = options.defaultTier ?? 'starter';
+    this.defaultTier = options.defaultTier ?? 'standard';
     this.db.exec(`
       CREATE TABLE IF NOT EXISTS fleet_machines (
         account_id TEXT PRIMARY KEY,
@@ -132,38 +86,6 @@ export class FleetLedger {
         enclave_attestation_json TEXT,
         updated_at TEXT NOT NULL
       );
-      CREATE TABLE IF NOT EXISTS fleet_workers (
-        account_id TEXT NOT NULL,
-        slot_index INTEGER NOT NULL,
-        worker_did TEXT NOT NULL,
-        name TEXT NOT NULL,
-        role TEXT NOT NULL,
-        specialty TEXT NOT NULL,
-        dwn_endpoints TEXT NOT NULL,
-        status TEXT NOT NULL,
-        created_at TEXT NOT NULL,
-        updated_at TEXT NOT NULL,
-        PRIMARY KEY (account_id, slot_index)
-      );
-      CREATE TABLE IF NOT EXISTS fleet_node_snapshots (
-        account_id TEXT NOT NULL,
-        slot_index INTEGER NOT NULL,
-        state_json TEXT NOT NULL,
-        updated_at TEXT NOT NULL,
-        PRIMARY KEY (account_id, slot_index)
-      );
-      CREATE TABLE IF NOT EXISTS fleet_pending_proposals (
-        proposal_id TEXT PRIMARY KEY,
-        account_id TEXT NOT NULL,
-        slot_index INTEGER NOT NULL,
-        worker_did TEXT NOT NULL,
-        worker_name TEXT NOT NULL,
-        worker_role TEXT NOT NULL,
-        proposal_json TEXT NOT NULL,
-        status TEXT NOT NULL,
-        updated_at TEXT NOT NULL
-      );
-      CREATE INDEX IF NOT EXISTS idx_fleet_pending_proposals_account ON fleet_pending_proposals(account_id, status, updated_at DESC);
       CREATE TABLE IF NOT EXISTS fleet_gateway_keys (
         key_id TEXT PRIMARY KEY,
         public_jwk_json TEXT NOT NULL,
@@ -182,7 +104,6 @@ export class FleetLedger {
       CREATE UNIQUE INDEX IF NOT EXISTS idx_fleet_pending_machine_ops_dedupe ON fleet_pending_machine_ops(account_id, kind, dedupe_key) WHERE dedupe_key IS NOT NULL;
     `);
 
-    // Safe column migration for pre-existing fleet_machines tables
     const existingCols = new Set(
       (this.db.prepare(`PRAGMA table_info(fleet_machines)`).all() as Array<{ name: string }>).map(c => c.name),
     );
@@ -231,56 +152,6 @@ export class FleetLedger {
           updated_at = ?
       WHERE account_id = ?
     `);
-    this.listWorkersStmt = this.db.prepare(`SELECT * FROM fleet_workers WHERE account_id = ? ORDER BY slot_index ASC`);
-    this.getWorkerSlotStmt = this.db.prepare(`SELECT * FROM fleet_workers WHERE account_id = ? AND slot_index = ?`);
-    this.updateWorkerStmt = this.db.prepare(`
-      UPDATE fleet_workers
-      SET worker_did = ?, name = ?, role = ?, specialty = ?, dwn_endpoints = ?, status = ?, updated_at = ?
-      WHERE account_id = ? AND slot_index = ?
-    `);
-    this.insertWorkerStmt = this.db.prepare(`
-      INSERT INTO fleet_workers (
-        account_id, slot_index, worker_did, name, role, specialty, dwn_endpoints, status, created_at, updated_at
-      ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
-    `);
-    this.updateWorkerStatusStmt = this.db.prepare(
-      `UPDATE fleet_workers SET status = ?, updated_at = ? WHERE account_id = ? AND slot_index = ?`,
-    );
-    this.upsertNodeSnapshotStmt = this.db.prepare(`
-      INSERT INTO fleet_node_snapshots (account_id, slot_index, state_json, updated_at)
-      VALUES (?, ?, ?, ?)
-      ON CONFLICT(account_id, slot_index) DO UPDATE SET state_json = excluded.state_json, updated_at = excluded.updated_at
-    `);
-    this.loadNodeSnapshotStmt = this.db.prepare(
-      `SELECT state_json FROM fleet_node_snapshots WHERE account_id = ? AND slot_index = ?`,
-    );
-
-    this.upsertPendingProposalStmt = this.db.prepare(`
-      INSERT INTO fleet_pending_proposals (
-        proposal_id, account_id, slot_index, worker_did, worker_name, worker_role, proposal_json, status, updated_at
-      ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?)
-      ON CONFLICT(proposal_id) DO UPDATE SET
-        slot_index = excluded.slot_index,
-        worker_did = excluded.worker_did,
-        worker_name = excluded.worker_name,
-        worker_role = excluded.worker_role,
-        proposal_json = excluded.proposal_json,
-        status = excluded.status,
-        updated_at = excluded.updated_at
-    `);
-    this.listPendingProposalsStmt = this.db.prepare(
-      `SELECT * FROM fleet_pending_proposals WHERE account_id = ? AND status = 'pending' ORDER BY updated_at DESC`,
-    );
-    this.listAllProposalsForAccountStmt = this.db.prepare(`SELECT * FROM fleet_pending_proposals WHERE account_id = ?`);
-    this.listSlotPendingProposalsStmt = this.db.prepare(
-      `SELECT proposal_id FROM fleet_pending_proposals WHERE account_id = ? AND slot_index = ? AND status = 'pending'`,
-    );
-    this.updatePendingProposalVerdictStmt = this.db.prepare(
-      `UPDATE fleet_pending_proposals SET status = ?, proposal_json = COALESCE(?, proposal_json), updated_at = ? WHERE account_id = ? AND proposal_id = ?`,
-    );
-    this.deletePendingProposalStmt = this.db.prepare(
-      `DELETE FROM fleet_pending_proposals WHERE account_id = ? AND proposal_id = ?`,
-    );
   }
 
   private isoNow(): string {
@@ -290,7 +161,7 @@ export class FleetLedger {
   ensureMachine(
     accountId: string,
     defaults: {
-      tier?: FleetTierId;
+      tier?: string;
       machineId?: string;
       volumeId?: string;
       coordinatorDid?: string;
@@ -323,10 +194,16 @@ export class FleetLedger {
     const tier = defaults.tier ?? this.defaultTier;
     const nowIso = this.isoNow();
     const shortHash = Buffer.from(accountId).toString('hex').slice(0, 12);
-    const machineId = defaults.machineId ?? `fly-vm-${shortHash}`;
+    const machineId = defaults.machineId ?? `cf-wkr-${shortHash}`;
     const volumeId = defaults.volumeId ?? `vol_${shortHash}`;
     const coordinatorDid = defaults.coordinatorDid ?? `did:dht:coordinator-${shortHash}`;
     const region = defaults.region ?? 'iad';
+    if (defaults.enclavePublicKeyJwk) assertKeyFreeValue(defaults.enclavePublicKeyJwk, 'enclavePublicKeyJwk');
+    if (defaults.coordinatorPublicKeyJwk)
+      assertKeyFreeValue(defaults.coordinatorPublicKeyJwk, 'coordinatorPublicKeyJwk');
+    if (defaults.enclaveAttestation) {
+      assertKeyFreeValue(defaults.enclaveAttestation.enclavePublicKeyJwk, 'enclaveAttestation.enclavePublicKeyJwk');
+    }
     this.insertMachineStmt.run(
       accountId,
       tier,
@@ -361,10 +238,10 @@ export class FleetLedger {
     const enclaveJwk = updates.enclavePublicKeyJwk ?? (replaced ? undefined : current.enclavePublicKeyJwk);
     const coordJwk = updates.coordinatorPublicKeyJwk ?? (replaced ? undefined : current.coordinatorPublicKeyJwk);
     const attestation = updates.enclaveAttestation ?? (replaced ? undefined : current.enclaveAttestation);
-    if (enclaveJwk) assertKeyFreeSnapshot(enclaveJwk, 'enclavePublicKeyJwk');
-    if (coordJwk) assertKeyFreeSnapshot(coordJwk, 'coordinatorPublicKeyJwk');
+    if (enclaveJwk) assertKeyFreeValue(enclaveJwk, 'enclavePublicKeyJwk');
+    if (coordJwk) assertKeyFreeValue(coordJwk, 'coordinatorPublicKeyJwk');
     if (attestation) {
-      assertKeyFreeSnapshot(attestation.enclavePublicKeyJwk, 'enclaveAttestation.enclavePublicKeyJwk');
+      assertKeyFreeValue(attestation.enclavePublicKeyJwk, 'enclaveAttestation.enclavePublicKeyJwk');
     }
 
     const internalUrl =
@@ -392,8 +269,7 @@ export class FleetLedger {
   getMachine(accountId: string): FleetMachineState | undefined {
     const row = this.getMachineStmt.get(accountId) as Record<string, any> | undefined;
     if (!row) return undefined;
-    const tier: FleetTierId = isFleetTierId(row.tier) ? row.tier : this.defaultTier;
-    const tierSpec = FLEET_TIERS[tier];
+    const tier = typeof row.tier === 'string' && row.tier.trim() ? row.tier : this.defaultTier;
     let activeComputeSeconds = Number(row.active_compute_seconds || 0);
     if (row.status === 'running' && typeof row.active_started_at === 'string') {
       const elapsed = Math.max(0, Math.floor((this.now() - Date.parse(row.active_started_at)) / 1000));
@@ -403,7 +279,7 @@ export class FleetLedger {
     return {
       accountId: String(row.account_id),
       tier,
-      tierSpec,
+      tierSpec: DEFAULT_WORKER_MACHINE_SPEC,
       machineId: String(row.machine_id),
       volumeId: String(row.volume_id),
       coordinatorDid: String(row.coordinator_did),
@@ -452,285 +328,12 @@ export class FleetLedger {
     return this.getMachine(accountId)!;
   }
 
-  private mapWorkerRow(row: Record<string, any>): FleetWorkerSlot {
-    return {
-      accountId: String(row.account_id),
-      slotIndex: Number(row.slot_index),
-      workerDid: String(row.worker_did),
-      name: String(row.name),
-      role: String(row.role),
-      specialty: String(row.specialty),
-      dwnEndpoints: JSON.parse(String(row.dwn_endpoints || '[]')) as string[],
-      status: row.status as WorkerStatus,
-      createdAt: String(row.created_at),
-      updatedAt: String(row.updated_at),
-    };
-  }
-
-  listWorkers(accountId: string): FleetWorkerSlot[] {
-    const rows = this.listWorkersStmt.all(accountId) as Record<string, any>[];
-    return rows.map(row => this.mapWorkerRow(row));
-  }
-
-  getWorkerSlot(accountId: string, slotIndex: number): FleetWorkerSlot | undefined {
-    const row = this.getWorkerSlotStmt.get(accountId, slotIndex) as Record<string, any> | undefined;
-    return row ? this.mapWorkerRow(row) : undefined;
-  }
-
-  /** Workers are no longer created through the API; accounts keep their legacy
-   * rows, and tests seed fixtures through this. */
-  registerWorker(
-    accountId: string,
-    input: {
-      slotIndex: number;
-      workerDid: string;
-      name: string;
-      role: string;
-      specialty?: string;
-      dwnEndpoints?: string[];
-      status?: WorkerStatus;
-    },
-  ): FleetWorkerSlot {
-    const machine = this.ensureMachine(accountId);
-    if (!Number.isInteger(input.slotIndex) || input.slotIndex < 1 || input.slotIndex > machine.tierSpec.maxLots) {
-      throw new FleetQuotaError(
-        `Lot #${input.slotIndex} exceeds your ${machine.tierSpec.label} limit of ${machine.tierSpec.maxLots} worker lots. Upgrade your tier for more lots.`,
-        403,
-        'MAX_LOTS_EXCEEDED',
-      );
-    }
-    if (!input.workerDid.startsWith('did:')) {
-      throw new FleetQuotaError('Worker must have a valid DID.', 400, 'INVALID_WORKER_DID');
-    }
-    const nowIso = this.isoNow();
-    const existing = this.getWorkerSlot(accountId, input.slotIndex);
-    const endpoints = JSON.stringify(input.dwnEndpoints ?? []);
-    const status: WorkerStatus = input.status ?? 'idle';
-    const trimmedName = input.name.trim();
-    const trimmedRole = input.role.trim();
-    const trimmedSpecialty = (input.specialty ?? input.role).trim();
-    if (existing) {
-      this.updateWorkerStmt.run(
-        input.workerDid,
-        trimmedName,
-        trimmedRole,
-        trimmedSpecialty,
-        endpoints,
-        status,
-        nowIso,
-        accountId,
-        input.slotIndex,
-      );
-    } else {
-      this.insertWorkerStmt.run(
-        accountId,
-        input.slotIndex,
-        input.workerDid,
-        trimmedName,
-        trimmedRole,
-        trimmedSpecialty,
-        endpoints,
-        status,
-        nowIso,
-        nowIso,
-      );
-    }
-    return this.getWorkerSlot(accountId, input.slotIndex)!;
-  }
-
-  setWorkerStatus(accountId: string, slotIndex: number, status: WorkerStatus): FleetWorkerSlot {
-    const worker = this.getWorkerSlot(accountId, slotIndex);
-    if (!worker) throw new FleetQuotaError(`No worker is assigned to Lot #${slotIndex}.`, 404, 'WORKER_NOT_FOUND');
-    const isRunningTarget = status === 'running' || status === 'active';
-    const wasRunning = worker.status === 'running' || worker.status === 'active';
-    if (isRunningTarget && !wasRunning) this.markMachineAwake(accountId);
-    this.updateWorkerStatusStmt.run(status, this.isoNow(), accountId, slotIndex);
-    return this.getWorkerSlot(accountId, slotIndex)!;
-  }
-
-  estimateCost(accountId: string, existingMachine?: FleetMachineState) {
-    const machine = existingMachine ?? this.ensureMachine(accountId);
-    const infra = estimateMonthlyInfraCost(machine.tier, machine.activeHours);
-    return { tier: machine.tier, tierSpec: machine.tierSpec, infra, maxLots: machine.tierSpec.maxLots };
-  }
-
-  /**
-   * Saves a key-free read mirror of a worker node's DWN state on the Gateway.
-   * Strictly rejects any payload containing private JWK scalars (`d`),
-   * `workerPrivateKeyJwk`, or `sealedVaultEnvelope`.
-   */
-  saveNodeSnapshot<T>(accountId: string, slotIndex: number, state: T): void {
-    assertKeyFreeSnapshot(state);
-    this.upsertNodeSnapshotStmt.run(accountId, slotIndex, JSON.stringify(state), this.isoNow());
-  }
-
-  loadNodeSnapshot<T>(accountId: string, slotIndex: number): T | undefined {
-    const row = this.loadNodeSnapshotStmt.get(accountId, slotIndex) as { state_json?: string } | undefined;
-    if (!row?.state_json) return undefined;
-    return JSON.parse(row.state_json) as T;
-  }
-
-  upsertPendingProposal(input: {
-    accountId: string;
-    slotIndex: number;
-    workerDid: string;
-    workerName: string;
-    workerRole: string;
-    proposal: WorkerProposalRecord & { id?: string };
-  }): void {
-    assertKeyFreeSnapshot(input.proposal, 'pendingProposal');
-    const proposalId = input.proposal.id || input.proposal.proposalId;
-    if (input.proposal.autoCommitted || input.proposal.status !== 'pending') {
-      this.deletePendingProposalStmt.run(input.accountId, proposalId);
-      return;
-    }
-    const enriched: PendingWorkerProposal = {
-      ...input.proposal,
-      id: proposalId,
-      workerName: input.workerName,
-      workerRole: input.workerRole,
-    };
-    this.upsertPendingProposalStmt.run(
-      proposalId,
-      input.accountId,
-      input.slotIndex,
-      input.workerDid,
-      input.workerName,
-      input.workerRole,
-      JSON.stringify(enriched),
-      'pending',
-      this.isoNow(),
-    );
-  }
-
-  syncSlotProposals(input: {
-    accountId: string;
-    slotIndex: number;
-    workerDid: string;
-    workerName: string;
-    workerRole: string;
-    proposals: readonly (WorkerProposalRecord & { id?: string })[];
-  }): void {
-    const activePendingIds = new Set<string>();
-    for (const prop of input.proposals) {
-      const pid = prop.id || prop.proposalId;
-      if (!prop.autoCommitted && prop.status === 'pending') {
-        activePendingIds.add(pid);
-        this.upsertPendingProposal({
-          accountId: input.accountId,
-          slotIndex: input.slotIndex,
-          workerDid: input.workerDid,
-          workerName: input.workerName,
-          workerRole: input.workerRole,
-          proposal: prop,
-        });
-      } else {
-        this.deletePendingProposalStmt.run(input.accountId, pid);
-      }
-    }
-    const existingSlotPending = this.listSlotPendingProposalsStmt.all(input.accountId, input.slotIndex) as Array<{
-      proposal_id: string;
-    }>;
-    for (const row of existingSlotPending) {
-      if (!activePendingIds.has(row.proposal_id)) {
-        this.deletePendingProposalStmt.run(input.accountId, row.proposal_id);
-      }
-    }
-  }
-
-  recordProposalVerdict(
-    accountId: string,
-    proposalId: string,
-    verdict: WorkerProposalStatus,
-    updatedProposal?: WorkerProposalRecord & { id?: string },
-  ): void {
-    if (updatedProposal) {
-      assertKeyFreeSnapshot(updatedProposal, 'updatedProposal');
-    }
-    if (verdict !== 'pending') {
-      this.updatePendingProposalVerdictStmt.run(
-        verdict,
-        updatedProposal ? JSON.stringify(updatedProposal) : null,
-        this.isoNow(),
-        accountId,
-        proposalId,
-      );
-    }
-  }
-
-  listPendingProposals(accountId: string): PendingWorkerProposal[] {
-    const rows = this.listPendingProposalsStmt.all(accountId) as Record<string, any>[];
-    const items: PendingWorkerProposal[] = rows.map(row => {
-      const parsed = JSON.parse(String(row.proposal_json)) as WorkerProposalRecord & { id?: string };
-      return {
-        ...parsed,
-        id: parsed.id || parsed.proposalId || String(row.proposal_id),
-        workerName: String(row.worker_name),
-        workerRole: String(row.worker_role),
-      };
-    });
-    items.sort((a, b) => b.createdAt.localeCompare(a.createdAt));
-    return items;
-  }
-
-  purgeCascadingRecords(
-    accountId: string,
-    input: {
-      proposalIds?: readonly string[];
-      recordIds?: readonly string[];
-      conversationIds?: readonly string[];
-    },
-  ): number {
-    const targetProposalIds = new Set((input.proposalIds ?? []).filter(Boolean));
-    const targetRecords = new Set((input.recordIds ?? []).filter(Boolean));
-    const targetConvs = new Set((input.conversationIds ?? []).filter(Boolean));
-    for (const conv of targetConvs) targetRecords.add(conv);
-
-    let removed = 0;
-    const rows = this.listAllProposalsForAccountStmt.all(accountId) as Record<string, any>[];
-    for (const row of rows) {
-      const pid = String(row.proposal_id);
-      let shouldDelete = targetProposalIds.has(pid);
-      if (!shouldDelete && (targetRecords.size > 0 || targetConvs.size > 0)) {
-        try {
-          const prop = JSON.parse(String(row.proposal_json)) as WorkerProposalRecord;
-          const srcRecs = prop.sourceRecordIds ?? [];
-          const srcConvs = prop.sourceConversationIds ?? [];
-          const dataSrcRecs = Array.isArray(prop.recordData?.sourceRecordIds)
-            ? (prop.recordData.sourceRecordIds as unknown[]).map(String)
-            : [];
-          if (
-            srcRecs.some(r => targetRecords.has(r)) ||
-            srcConvs.some(c => targetConvs.has(c) || targetRecords.has(c)) ||
-            dataSrcRecs.some(r => targetRecords.has(r))
-          ) {
-            shouldDelete = true;
-          }
-        } catch {
-          /* ignore malformed JSON */
-        }
-      }
-      if (shouldDelete) {
-        const res = this.deletePendingProposalStmt.run(accountId, pid);
-        removed += Number(res.changes ?? 0);
-      }
-    }
-    return removed;
-  }
-
   /**
    * Dumps all serialized JSON/text rows stored in the Gateway `FleetLedger` for
    * zero-key security verification tests.
    */
   dumpAllSerializedContent(): string {
-    const tables = [
-      'fleet_machines',
-      'fleet_workers',
-      'fleet_node_snapshots',
-      'fleet_pending_proposals',
-      'fleet_gateway_keys',
-      'fleet_pending_machine_ops',
-    ];
+    const tables = ['fleet_machines', 'fleet_gateway_keys', 'fleet_pending_machine_ops'];
     const dumped: Record<string, unknown[]> = {};
     for (const table of tables) {
       dumped[table] = this.db.prepare(`SELECT * FROM ${table}`).all() as unknown[];

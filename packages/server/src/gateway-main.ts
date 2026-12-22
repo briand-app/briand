@@ -2,7 +2,7 @@ import type { Server } from 'node:http';
 import type { AddressInfo } from 'node:net';
 import { dirname, resolve } from 'node:path';
 import { OpenRouterClient } from './inference.js';
-import { createApp, createConnectorDelegate } from './app.js';
+import { createApp } from './app.js';
 import { shutdownServer } from './shutdown.js';
 import { SafetyClassifier } from './safety-classifier.js';
 import { GuardedInferenceProvider } from './policy.js';
@@ -27,11 +27,10 @@ import { CloudflareContainerProvisioner } from './cf-container-provisioner.js';
 import { StateSyncScheduler } from './cf-state-sync.js';
 import { OAuthIssuer } from './wallet-oauth/oidc-issuer.js';
 import type { GatewayConfig } from './gateway-config.js';
-import type { AppPublisher } from './microapp-service.js';
+import type { AppPublisher } from './microapps/index.js';
 import { R2AppPublisher } from './r2-app-publisher.js';
 import { AppDataSources } from './app-data-sources.js';
 import { FeedbackStore } from './feedback-store.js';
-import type { LegacyMcpTelemetryReport } from './mcp/delegated-dwn-store.js';
 
 export interface GatewayAdminContext {
   cfg: GatewayConfig;
@@ -45,7 +44,6 @@ export interface GatewayAdminContext {
   onStateDirty: () => void;
   onStateFlush: () => Promise<void>;
   getDiagnostics: () => readonly Record<string, unknown>[];
-  getLegacyMcpTelemetryReport?: (options?: { days?: number; nowMs?: number }) => LegacyMcpTelemetryReport;
   fetch?: typeof fetch;
 }
 
@@ -323,8 +321,6 @@ export async function startGateway(
     stateSync.start();
   }
 
-  const connectorDelegate = createConnectorDelegate(oauthIssuer);
-
   const coordinator = new CloudCoordinator({
     fleetLedger,
     provisioner: machineProvisioner,
@@ -334,9 +330,7 @@ export async function startGateway(
     onJobDiagnostic: diagnostic => {
       recordDiagnostic({ event: 'job_attempt_failed', ...diagnostic });
     },
-    protectedValues,
     lotsRootDir: cfg.lotsRootDir,
-    connectorDelegate,
     oauthMasterKey: cfg.oauthMasterKey || undefined,
     ...(cfg.workerIdleTimeoutSeconds ? { idleTimeoutSeconds: cfg.workerIdleTimeoutSeconds } : {}),
     ...(deps.fetch ? { fetchImpl: deps.fetch } : {}),
@@ -392,9 +386,6 @@ export async function startGateway(
         })
       : undefined);
   const dataSources = new AppDataSources({ secret: coordinator.deriveBackgroundSecret('app-data-sources') });
-  let readLegacyMcpTelemetryReport:
-    | ((options?: { days?: number; nowMs?: number }) => LegacyMcpTelemetryReport)
-    | undefined;
   const adminRouter = deps.createAdminRouter?.({
     cfg,
     env,
@@ -407,12 +398,6 @@ export async function startGateway(
     onStateDirty,
     onStateFlush,
     getDiagnostics: () => [...recentDiagnostics],
-    getLegacyMcpTelemetryReport: options => {
-      if (!readLegacyMcpTelemetryReport) {
-        throw new Error('Legacy MCP telemetry is unavailable.');
-      }
-      return readLegacyMcpTelemetryReport(options);
-    },
     ...(deps.fetch ? { fetch: deps.fetch } : {}),
   });
 
@@ -436,7 +421,6 @@ export async function startGateway(
     feedbackStore,
     onStateDirty,
     onStateFlush,
-    syntheticSmokeActors: parseCsvList(env.BRIAND_SYNTHETIC_SMOKE_ACTORS),
     adminRouter,
     adminOrigins: deps.adminOrigins,
     adminHost: deps.adminHost,
@@ -462,7 +446,6 @@ export async function startGateway(
     walletOrigins,
     appModelVariants: cfg.appModelVariants,
   });
-  readLegacyMcpTelemetryReport = app.locals.getLegacyMcpTelemetryReport;
 
   const server = await new Promise<Server>((resolveListen, rejectListen) => {
     const listening = app.listen(cfg.port, cfg.host, () => resolveListen(listening));

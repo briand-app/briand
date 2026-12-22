@@ -141,9 +141,11 @@ test('wallet-approved MCP saves and live reads share the site’s DWN, preserve 
     const login = await jsonPost(base + '/api/auth/session', proof);
     assert.equal(login.status, 200);
     const { token } = await login.json();
-    const bundleResponse = await jsonPost(base + '/api/connectors/' + entry.entryId + '/token', {}, token);
+    const bundleResponse = await fetch(`${base}/api/connectors?connections=1`, {
+      headers: { Origin: origin, Authorization: `Bearer ${token}` },
+    });
     assert.equal(bundleResponse.status, 200);
-    const { connection } = await bundleResponse.json();
+    const { setup: connection } = await bundleResponse.json();
     assert.equal(connection.mcpUrl, `${base}/mcp`, 'setup bundle returns credential-free public /mcp endpoint');
     assert.equal(connection.token, undefined, 'setup bundle embeds no bearer token');
     const minted = await issuer.mintConnectorAccessToken({ entry, resource: `${base}/mcp` });
@@ -195,10 +197,10 @@ test('wallet-approved MCP saves and live reads share the site’s DWN, preserve 
     const sourceText = 'I want you to keep track of these stocks for me: XYZ, GOOG, KDP, TGT, NFLX and NVDA';
     const symbols = ['XYZ', 'GOOG', 'KDP', 'TGT', 'NFLX', 'NVDA'];
     const path = 'watchlist/stock';
+    const stockItems = (extra: Record<string, unknown> = {}) =>
+      symbols.map(symbol => ({ protocol: STOCKS_PROTOCOL_URI, path, data: { symbol, state: 'watching' }, ...extra }));
     const firstUse = {
-      protocol: STOCKS_PROTOCOL_URI,
-      path,
-      records: symbols.map(symbol => ({ symbol, state: 'watching' })),
+      items: stockItems(),
       sourceText,
       idempotencyKey: 'initial-watchlist-tickers',
     };
@@ -242,8 +244,15 @@ test('wallet-approved MCP saves and live reads share the site’s DWN, preserve 
     const parentContextId: string = roots.records[0].contextId;
     assert.equal(roots.records.length, 1);
     assert.equal(roots.records[0].data.name, 'My watchlist');
-    const request = { ...firstUse, parentContextId, idempotencyKey: 'selected-watchlist' };
-    await assert.rejects(mcp.callTool('record_prepare', { ...firstUse, parentContextId: 42 }), /parent/);
+    const request = { items: stockItems({ parentContextId }), sourceText, idempotencyKey: 'selected-watchlist' };
+    await assert.rejects(
+      mcp.callTool('record_prepare', {
+        items: stockItems({ parentContextId: 42 }),
+        sourceText,
+        idempotencyKey: 'invalid-parent-context',
+      }),
+      /parent|string/i,
+    );
     await assert.rejects(mcp.callTool('record_prepare', { ...firstUse, sourceText: 'Save these records.' }), /parent/);
     const reused = await rpcCall('record_prepare', { ...firstUse, idempotencyKey: 'reuse-only-watchlist' });
     const reusedResult = (await done(String(reused.jobId))).result as { records: Array<{ status: string }> };
@@ -252,9 +261,7 @@ test('wallet-approved MCP saves and live reads share the site’s DWN, preserve 
       symbols.map(() => 'duplicate'),
     );
     const second = await rpcCall('record_prepare', {
-      protocol: STOCKS_PROTOCOL_URI,
-      path: 'watchlist',
-      data: { name: 'Research' },
+      items: [{ protocol: STOCKS_PROTOCOL_URI, path: 'watchlist', data: { name: 'Research' } }],
       sourceText: 'Please save a new watchlist named Research.',
       idempotencyKey: 'second-watchlist',
     });
@@ -286,10 +293,7 @@ test('wallet-approved MCP saves and live reads share the site’s DWN, preserve 
     // Role paths are never writable via generic record capture.
     await assert.rejects(
       mcp.callTool('record_prepare', {
-        protocol: STOCKS_PROTOCOL_URI,
-        path: 'watchlist/editor',
-        parentContextId,
-        data: {},
+        items: [{ protocol: STOCKS_PROTOCOL_URI, path: 'watchlist/editor', parentContextId, data: {} }],
         sourceText: 'Grant editor access on my watchlist.',
         idempotencyKey: 'watchlist-editor-role',
       }),
@@ -315,7 +319,7 @@ test('wallet-approved MCP saves and live reads share the site’s DWN, preserve 
       idempotencyKey: 'sibling-cancel-read',
     });
     await permission(String(cancelledReq.jobId));
-    await other.callTool('job_cancel', { jobId: cancelledReq.jobId });
+    await other.callTool('job_respond', { jobId: cancelledReq.jobId, action: 'cancel' });
     await assert.rejects(workspace.authorizeJob(owner, String(cancelledReq.jobId), [STOCKS_PROTOCOL_URI], 'read'));
     const accessReq = await other.callTool('module_install', {
       protocol: STOCKS_PROTOCOL_URI,
@@ -340,20 +344,15 @@ test('wallet-approved MCP saves and live reads share the site’s DWN, preserve 
       false,
     );
     const blockedWrite = await other.callTool('record_prepare', {
-      protocol: STOCKS_PROTOCOL_URI,
-      path,
-      parentContextId,
-      data: { symbol: 'NEW', state: 'watching' },
+      items: [{ protocol: STOCKS_PROTOCOL_URI, path, parentContextId, data: { symbol: 'NEW', state: 'watching' } }],
       sourceText: 'Add NEW to my watchlist.',
       idempotencyKey: 'read-only-write',
     });
     await permission(String(blockedWrite.jobId));
-    await other.callTool('job_cancel', { jobId: blockedWrite.jobId });
+    await other.callTool('job_respond', { jobId: blockedWrite.jobId, action: 'cancel' });
     const task = await mcp.callTool('record_prepare', {
-      protocol: TASKS_PROTOCOL_URI,
-      path: 'task',
+      items: [{ protocol: TASKS_PROTOCOL_URI, path: 'task', data: { title: 'Water the basil', state: 'todo' } }],
       sourceText: 'Add a task to water the basil.',
-      data: { title: 'Water the basil', state: 'todo' },
       idempotencyKey: 'water-basil',
     });
     await permission(String(task.jobId));
@@ -363,17 +362,15 @@ test('wallet-approved MCP saves and live reads share the site’s DWN, preserve 
     await done(String(task.jobId));
     const [taskRow] = await workspace.capture.records(owner, TASKS_PROTOCOL_URI, 'task');
     assert.equal(taskRow.data.title, 'Water the basil');
-    const taskResult = await mcp.callTool('record_get', {
+    const taskResult = await mcp.callTool('record_search', {
       protocol: TASKS_PROTOCOL_URI,
       path: 'task',
       recordId: taskRow.id,
     });
     assert.deepEqual((taskResult.record as any).data, taskRow.data);
     const incidental = await mcp.callTool('record_prepare', {
-      protocol: TASKS_PROTOCOL_URI,
-      path: 'task',
+      items: [{ protocol: TASKS_PROTOCOL_URI, path: 'task', data: { title: 'Call the plumber', state: 'todo' } }],
       sourceText: 'I should probably call the plumber.',
-      data: { title: 'Call the plumber', state: 'todo' },
       idempotencyKey: 'incidental-task',
     });
     await until(

@@ -94,7 +94,12 @@ test('control APIs require explicit broad workspace-write authority and recheck 
     const weak = await login(read);
     assert.equal(weak.status, 200);
     assert.equal(weak.body.canManageWorkspace, undefined);
-    for (const path of ['/api/background/jobs', '/api/background/apps', '/api/connectors', '/api/fleet/status']) {
+    for (const path of [
+      '/api/background/jobs',
+      '/api/background/apps',
+      '/api/connectors',
+      '/api/background/machine/status',
+    ]) {
       const response = await fetch(base + path, {
         headers: { Origin: origin, Authorization: `Bearer ${weak.body.token}` },
       });

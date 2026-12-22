@@ -5,9 +5,8 @@ import { mkdir, mkdtemp, rm, writeFile } from 'node:fs/promises';
 import { tmpdir } from 'node:os';
 import { join } from 'node:path';
 import { sanitizeAppVerificationChecks, type AppBuildPackage } from '@briand/shared/app-artifacts';
-import { moduleFingerprintSource } from '@briand/shared/module-directory';
+import { findModule, moduleFingerprintSource } from '@briand/shared/module-directory';
 import { protocolPaths } from '@briand/shared/record-schema';
-import { findStarterModulePack, starterPackToBundle, STOCKS_PROTOCOL_URI } from '@briand/shared/starter-protocols';
 import { MicroAppArtifactStore, MicroAppBuildError } from './microapp-artifacts.js';
 import { extractFixtureDisplayTokens } from './microapp-intent-checks.js';
 import {
@@ -20,8 +19,11 @@ import {
 } from './microapp-screenshots.js';
 import { WorkerSandboxManager } from './worker-sandbox.js';
 
+const TASKS_BUNDLE = findModule('tasks')!.bundle;
+const TASKS_PROTOCOL_URI = TASKS_BUNDLE.definition.module;
+
 function createMapTabsBuildPackage(): AppBuildPackage {
-  const bundle = starterPackToBundle(findStarterModulePack(STOCKS_PROTOCOL_URI)!);
+  const bundle = TASKS_BUNDLE;
   const paths = protocolPaths(bundle);
   return {
     manifest: {
@@ -32,9 +34,9 @@ function createMapTabsBuildPackage(): AppBuildPackage {
       runtimeVersion: 1,
       bindings: [
         {
-          module: STOCKS_PROTOCOL_URI,
+          module: TASKS_PROTOCOL_URI,
           fingerprint: createHash('sha256').update(moduleFingerprintSource(bundle)).digest('hex'),
-          paths: ['holding'],
+          paths: ['task'],
           permissions: ['read'],
         },
       ],
@@ -71,7 +73,7 @@ function MapCanvas() {
 export default function App() {
   const conn = useEnboxConnection();
   const app = useFeature(AppStore);
-  const { records } = useStore(app.collection('${STOCKS_PROTOCOL_URI}', 'holding'));
+  const { records } = useStore(app.collection('${TASKS_PROTOCOL_URI}', 'task'));
   const [tab, setTab] = useState<'list' | 'map'>('list');
 
   if (!conn.isConnected) {
@@ -96,7 +98,7 @@ export default function App() {
       {tab === 'list' ? (
         <section>
           <h2>Overview Stops ({records.length})</h2>
-          <ul>{records.map(r => <li key={r.record.id}>{String(r.value.symbol ?? r.record.id)}</li>)}</ul>
+          <ul>{records.map(r => <li key={r.record.id}>{String(r.value.title ?? r.record.id)}</li>)}</ul>
         </section>
       ) : (
         <section>
@@ -465,26 +467,26 @@ test('MicroAppArtifactStore executes app-specific intent checks (map pins, filte
         },
         {
           id: 'search-filter',
-          description: 'Filter holdings by symbol DEMO1',
-          steps: [{ action: 'fill', target: 'Search holdings', value: 'DEMO1' }],
+          description: 'Filter tasks by title dentist 2',
+          steps: [{ action: 'fill', target: 'Search tasks', value: 'dentist 2' }],
           expect: [
-            { kind: 'text_visible', text: 'DEMO1' },
-            { kind: 'text_absent', text: 'DEMO2' },
+            { kind: 'text_visible', text: 'Call the dentist 2' },
+            { kind: 'text_absent', text: 'Call the dentist 3' },
             { kind: 'dom_changed' },
             { kind: 'no_alert_error' },
           ],
         },
         {
-          id: 'add-holding',
-          description: 'Open Add Holding form, create NVDA, and verify it renders without schema errors',
+          id: 'add-task',
+          description: 'Open Add Task form, create Book flights, and verify it renders without schema errors',
           steps: [
-            { action: 'click', target: 'Add Holding', role: 'button' },
-            { action: 'fill', target: 'Symbol', value: 'NVDA' },
-            { action: 'select', target: 'Status', value: 'watching' },
-            { action: 'fill', target: 'Shares', value: '15' },
-            { action: 'click', target: 'Save Holding', role: 'button' },
+            { action: 'click', target: 'Add Task', role: 'button' },
+            { action: 'fill', target: 'Title', value: 'Book flights' },
+            { action: 'select', target: 'State', value: 'todo' },
+            { action: 'fill', target: 'Notes', value: 'Morning departure' },
+            { action: 'click', target: 'Save Task', role: 'button' },
           ],
-          expect: [{ kind: 'text_visible', text: 'NVDA' }, { kind: 'no_alert_error' }],
+          expect: [{ kind: 'text_visible', text: 'Book flights' }, { kind: 'no_alert_error' }],
         },
       ],
       source: {
@@ -509,33 +511,33 @@ function MapCanvas() {
 export default function App() {
   const conn = useEnboxConnection();
   const app = useFeature(AppStore);
-  const col = app.collection('${STOCKS_PROTOCOL_URI}', 'holding');
+  const col = app.collection('${TASKS_PROTOCOL_URI}', 'task');
   const { records } = useStore(col);
   const [tab, setTab] = useState<'list' | 'map'>('list');
   const [query, setQuery] = useState('');
   const [showForm, setShowForm] = useState(false);
-  const [symbol, setSymbol] = useState('');
-  const [status, setStatus] = useState('holding');
-  const [shares, setShares] = useState('');
+  const [title, setTitle] = useState('');
+  const [state, setState] = useState('todo');
+  const [notes, setNotes] = useState('');
   const [formError, setFormError] = useState('');
 
   if (!conn.isConnected) {
     return <main className="splash-screen"><button type="button" onClick={() => void conn.connect()}>Connect wallet</button></main>;
   }
 
-  const filtered = records.filter(r => !query.trim() || String(r.value.symbol ?? '').toLowerCase().includes(query.trim().toLowerCase()));
+  const filtered = records.filter(r => !query.trim() || String(r.value.title ?? '').toLowerCase().includes(query.trim().toLowerCase()));
 
   const onSave = async (e: React.FormEvent) => {
     e.preventDefault();
     setFormError('');
     try {
       await col.create.run({
-        symbol: symbol.trim().toUpperCase(),
-        status,
-        ...(shares.trim() ? { shares: Number(shares) } : {}),
+        title: title.trim(),
+        state,
+        ...(notes.trim() ? { notes: notes.trim() } : {}),
       });
-      setSymbol('');
-      setShares('');
+      setTitle('');
+      setNotes('');
       setShowForm(false);
     } catch (err) {
       setFormError(err instanceof Error ? err.message : 'Save failed');
@@ -550,27 +552,27 @@ export default function App() {
           <button type="button" role="tab" aria-selected={tab === 'list'} onClick={() => setTab('list')}>List View</button>
           <button type="button" role="tab" aria-selected={tab === 'map'} onClick={() => setTab('map')}>Map View</button>
         </nav>
-        <button type="button" onClick={() => setShowForm(v => !v)}>Add Holding</button>
+        <button type="button" onClick={() => setShowForm(v => !v)}>Add Task</button>
       </header>
       {showForm && (
         <form onSubmit={onSave}>
-          <label>Symbol <input value={symbol} onChange={e => setSymbol(e.target.value)} /></label>
-          <label>Status
-            <select value={status} onChange={e => setStatus(e.target.value)}>
-              <option value="holding">holding</option>
-              <option value="watching">watching</option>
-              <option value="sold">sold</option>
+          <label>Title <input value={title} onChange={e => setTitle(e.target.value)} /></label>
+          <label>State
+            <select value={state} onChange={e => setState(e.target.value)}>
+              <option value="todo">todo</option>
+              <option value="in-progress">in-progress</option>
+              <option value="done">done</option>
             </select>
           </label>
-          <label>Shares <input type="number" value={shares} onChange={e => setShares(e.target.value)} /></label>
+          <label>Notes <input value={notes} onChange={e => setNotes(e.target.value)} /></label>
           {formError && <div role="alert">{formError}</div>}
-          <button type="submit">Save Holding</button>
+          <button type="submit">Save Task</button>
         </form>
       )}
       {tab === 'list' ? (
         <section>
-          <input aria-label="Search holdings" placeholder="Search holdings" value={query} onChange={e => setQuery(e.target.value)} />
-          <ul>{filtered.map(r => <li key={r.record.id}>{String(r.value.symbol ?? r.record.id)} · {String(r.value.status ?? '')}</li>)}</ul>
+          <input aria-label="Search tasks" placeholder="Search tasks" value={query} onChange={e => setQuery(e.target.value)} />
+          <ul>{filtered.map(r => <li key={r.record.id}>{String(r.value.title ?? r.record.id)} · {String(r.value.state ?? '')}</li>)}</ul>
         </section>
       ) : (
         <section><MapCanvas /></section>
@@ -636,7 +638,7 @@ export default function App() {
       manifest: { ...interactivePkg.manifest, appId: 'app-intent-broken-form' },
       verificationChecks: [interactivePkg.verificationChecks![2]!],
       source: {
-        tsx: interactivePkg.source.tsx.replace('\n        status,', "\n        status: 'invalid-enum-status',"),
+        tsx: interactivePkg.source.tsx.replace('\n        state,', "\n        state: 'invalid-enum-state',"),
         css: base.source.css,
       },
     };
@@ -646,7 +648,7 @@ export default function App() {
       assert.equal(err.code, 'APP_RUNTIME_INVALID');
       assert.equal(err.status, 422);
       assert.match(err.message, /\[INTENT_CHECK_FAILED\]/);
-      assert.match(err.message, /add-holding/);
+      assert.match(err.message, /add-task/);
       assert.match(err.message, /alert|allowed values/i);
       return true;
     });
@@ -742,13 +744,13 @@ test('captureAppPreviewsWithReport never passes on Chromium launch failure or pa
           id: 'seven-step-create',
           description: 'Open form, fill 5 fields, and save',
           steps: [
-            { action: 'click', target: 'Add holding', role: 'button' },
-            { action: 'fill', target: 'Symbol', value: 'SEVN' },
-            { action: 'fill', target: 'Company', value: 'Seven Corp' },
-            { action: 'fill', target: 'Sector', value: 'Cloud' },
+            { action: 'click', target: 'Add task', role: 'button' },
+            { action: 'fill', target: 'Title', value: 'SEVN' },
+            { action: 'fill', target: 'Category', value: 'Seven Corp' },
+            { action: 'fill', target: 'Area', value: 'Cloud' },
             { action: 'fill', target: 'Notes', value: 'Verified seven-step flow' },
-            { action: 'select', target: 'Status', value: 'watching' },
-            { action: 'click', target: 'Save holding', role: 'button' },
+            { action: 'select', target: 'State', value: 'todo' },
+            { action: 'click', target: 'Save task', role: 'button' },
           ],
           expect: [{ kind: 'text_visible', text: 'SEVN' }, { kind: 'no_alert_error' }],
         },
@@ -757,18 +759,18 @@ test('captureAppPreviewsWithReport never passes on Chromium launch failure or pa
         tsx: `import React, { useState } from 'react';
 import { useEnboxConnection, useFeature, useStore } from '@enbox/react';
 import { AppStore } from './runtime';
-const M = '${STOCKS_PROTOCOL_URI}';
+const M = '${TASKS_PROTOCOL_URI}';
 export default function App() {
   const conn = useEnboxConnection();
   const app = useFeature(AppStore);
-  const col = app.collection(M, 'holding');
+  const col = app.collection(M, 'task');
   const { records } = useStore(col);
   const [open, setOpen] = useState(false);
-  const [symbol, setSymbol] = useState('');
-  const [company, setCompany] = useState('');
-  const [sector, setSector] = useState('');
+  const [title, setTitle] = useState('');
+  const [category, setCategory] = useState('');
+  const [area, setArea] = useState('');
   const [notes, setNotes] = useState('');
-  const [status, setStatus] = useState('watching');
+  const [state, setState] = useState('todo');
   const [err, setErr] = useState('');
   if (!conn.isConnected) {
     return <main><button type="button" onClick={() => void conn.connect()}>Connect</button></main>;
@@ -777,7 +779,7 @@ export default function App() {
     e.preventDefault();
     setErr('');
     try {
-      await col.create.run({ symbol, status, notes: [company, sector, notes].filter(Boolean).join(' · ') });
+      await col.create.run({ title, state, notes: [category, area, notes].filter(Boolean).join(' · ') });
       setOpen(false);
     } catch (error) {
       setErr(error instanceof Error ? error.message : 'Save failed');
@@ -785,19 +787,19 @@ export default function App() {
   };
   return (
     <main className="app-shell">
-      <header><h1>Portfolio</h1><button type="button" onClick={() => setOpen(true)}>Add holding</button></header>
+      <header><h1>Tasks</h1><button type="button" onClick={() => setOpen(true)}>Add task</button></header>
       {open && (
         <form onSubmit={onSubmit}>
-          <label>Symbol<input value={symbol} onChange={e => setSymbol(e.target.value)} /></label>
-          <label>Company<input value={company} onChange={e => setCompany(e.target.value)} /></label>
-          <label>Sector<input value={sector} onChange={e => setSector(e.target.value)} /></label>
+          <label>Title<input value={title} onChange={e => setTitle(e.target.value)} /></label>
+          <label>Category<input value={category} onChange={e => setCategory(e.target.value)} /></label>
+          <label>Area<input value={area} onChange={e => setArea(e.target.value)} /></label>
           <label>Notes<input value={notes} onChange={e => setNotes(e.target.value)} /></label>
-          <label>Status<select value={status} onChange={e => setStatus(e.target.value)}><option value="watching">watching</option><option value="owned">owned</option></select></label>
+          <label>State<select value={state} onChange={e => setState(e.target.value)}><option value="todo">todo</option><option value="done">done</option></select></label>
           {err && <p role="alert">{err}</p>}
-          <button type="submit">Save holding</button>
+          <button type="submit">Save task</button>
         </form>
       )}
-      <ul>{records.map(r => <li key={r.record.id}>{String((r.value as any).symbol || '')}</li>)}</ul>
+      <ul>{records.map(r => <li key={r.record.id}>{String((r.value as any).title || '')}</li>)}</ul>
     </main>
   );
 }`,
@@ -857,7 +859,7 @@ const MOD = ${JSON.stringify(base.manifest.bindings[0]!.module)};
 export default function App() {
   const conn = useEnboxConnection();
   const app = useFeature(AppStore);
-  const { records } = useStore(app.collection(MOD, 'holding'));
+  const { records } = useStore(app.collection(MOD, 'task'));
   if (!conn.isConnected) {
     return <main><button type="button" onClick={() => void conn.connect()}>Connect wallet</button></main>;
   }
@@ -866,7 +868,7 @@ export default function App() {
     <main style={{ padding: 24 }}>
       <h1>Mixed Timeout App</h1>
       <button type="button" onClick={stall}>Slow action</button>
-      <ul>{records.map(r => <li key={r.record.id}>{String((r.value as any).symbol || 'Holding')}</li>)}</ul>
+      <ul>{records.map(r => <li key={r.record.id}>{String((r.value as any).title || 'Task')}</li>)}</ul>
     </main>
   );
 }`,

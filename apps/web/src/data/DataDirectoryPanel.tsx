@@ -4,12 +4,12 @@ import type { ProtocolDetail, ProtocolSummary } from '@briand/shared/record-sche
 import { appBindingPaths } from '@briand/shared/personal-apps';
 import {
   MODULE_CATEGORIES,
+  PROFILE_PROTOCOL_URI,
   captureDescriptors,
   isPlatformModule,
   matchesModuleSearch,
   moduleCategory,
 } from '@briand/shared/module-directory';
-import { PROFILE_PROTOCOL_URI } from '@briand/shared/starter-protocols';
 import type { CapturePolicy } from '@briand/shared/workspace-protocol';
 import { browserProtocols } from '../enbox-client';
 import { backgroundApi, browserBackground, useBackgroundConnection } from '../background-client';
@@ -33,7 +33,6 @@ export default function DataDirectoryPanel({
   focusedRecordParent,
   onSelectModuleUri,
   onCatalogChanged,
-  onEditModule,
   onEditProfile,
 }: {
   connected: boolean;
@@ -47,7 +46,6 @@ export default function DataDirectoryPanel({
   focusedRecordParent?: string;
   onSelectModuleUri?(moduleUri?: string): void;
   onCatalogChanged?(): void;
-  onEditModule?(id?: string): void;
   onEditProfile?(): void;
 }) {
   const backgroundConnection = useBackgroundConnection();
@@ -326,9 +324,6 @@ export default function DataDirectoryPanel({
           <p>Your personal collections — watchlists, tasks, contacts, and more.</p>
         </div>
         <div className="directory-tools">
-          <button className="button secondary" onClick={() => onEditModule?.(selected?.id)}>
-            Edit records
-          </button>
           <button className="text-button" disabled={!!busy} onClick={() => upload.current?.click()}>
             <Upload size={15} /> Import definitions
           </button>
@@ -499,7 +494,7 @@ export default function DataDirectoryPanel({
                 </div>
               </div>
               {captureDescriptors(selected).length === 0 ? (
-                <p>{selected.workflow || 'Use the module editor for this collection.'}</p>
+                <p>{selected.workflow || 'This collection is managed by its dedicated view.'}</p>
               ) : (
                 <label className="capture-policy">
                   <strong>Saving from conversations</strong>
@@ -538,7 +533,6 @@ export default function DataDirectoryPanel({
                       const target = modules.find(item => item.protocol === protocol);
                       if (target) void select(target);
                     }}
-                    onEditModule={onEditModule}
                   />
                 )}
               </section>

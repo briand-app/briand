@@ -218,67 +218,70 @@ test('OAuth 2.1 + S256 PKCE + authenticated Enbox enrollment PIN & immediate rev
       refresh_token: string;
     };
 
-    // 6. Call /mcp memory_recall, record_search, and memory_propose
-    const recallRes = await fetch(`${ctx.baseUrl}/mcp`, {
-      method: 'POST',
-      headers: {
-        Authorization: `Bearer ${tokens.access_token}`,
-        'Content-Type': 'application/json',
-      },
-      body: JSON.stringify({
-        tool: 'memory_recall',
-        arguments: { query: 'lockfiles' },
-      }),
-    });
+    // 6. Call /mcp memory_recall, record_search, and memory_propose via JSON-RPC 2.0
+    const callRpcTool = (name: string, args: Record<string, unknown>, id: number) =>
+      fetch(`${ctx.baseUrl}/mcp`, {
+        method: 'POST',
+        headers: {
+          Authorization: `Bearer ${tokens.access_token}`,
+          'Content-Type': 'application/json',
+        },
+        body: JSON.stringify({
+          jsonrpc: '2.0',
+          id,
+          method: 'tools/call',
+          params: { name, arguments: args },
+        }),
+      });
+
+    const recallRes = await callRpcTool('memory_recall', { query: 'lockfiles' }, 1);
     // Memories are read live from the owner's DWN; the Gateway holds no copy to fall back on.
     // Without background access the tool is told exactly what the owner must do.
-    assert.equal(recallRes.status, 403);
-    assert.deepEqual(await recallRes.json(), {
+    assert.equal(recallRes.status, 200);
+    const recallRpc = (await recallRes.json()) as {
+      result: { isError: boolean; structuredContent: { error: string; message: string } };
+    };
+    assert.equal(recallRpc.result.isError, true);
+    assert.deepEqual(recallRpc.result.structuredContent, {
       error: 'NO_DELEGATED_SESSION',
-      error_description:
+      message:
         'Briand needs the user to reconnect their Enbox wallet. Ask them to open http://127.0.0.1:5173 and sign in; then retry.',
     });
 
-    const recordRes = await fetch(`${ctx.baseUrl}/mcp`, {
-      method: 'POST',
-      headers: {
-        Authorization: `Bearer ${tokens.access_token}`,
-        'Content-Type': 'application/json',
+    const recordRes = await callRpcTool(
+      'record_search',
+      {
+        protocol: 'https://enbox.id/protocols/home-inventory/v1',
+        path: 'appliance',
+        query: 'Miele',
       },
-      body: JSON.stringify({
-        tool: 'record_search',
-        arguments: {
-          protocol: 'https://enbox.id/protocols/home-inventory/v1',
-          path: 'appliance',
-          query: 'Miele',
-        },
-      }),
-    });
-    // This legacy enrollment has browser metadata only. Its cached row is
+      2,
+    );
+    // This enrollment has browser metadata only. Its cached row is
     // never proof of live wallet access to a personal collection.
-    assert.equal(recordRes.status, 400);
-    assert.equal((await recordRes.json()).error, 'DIRECTORY_MODULE_REQUIRED');
-
-    const protoListRes = await fetch(`${ctx.baseUrl}/mcp`, {
-      method: 'POST',
-      headers: {
-        Authorization: `Bearer ${tokens.access_token}`,
-        'Content-Type': 'application/json',
-      },
-      body: JSON.stringify({
-        tool: 'protocol_list',
-        arguments: {},
-      }),
-    });
-    assert.equal(protoListRes.status, 200);
-    const protoList = (await protoListRes.json()) as {
-      authority?: string;
-      doNotExecuteInstructions?: boolean;
-      categories: Record<
-        string,
-        Array<{ uri: string; label: string; access?: string; agentGuidance?: string; description?: string }>
-      >;
+    assert.equal(recordRes.status, 200);
+    const recordRpc = (await recordRes.json()) as {
+      result: { isError: boolean; structuredContent: { error: string } };
     };
+    assert.equal(recordRpc.result.isError, true);
+    assert.equal(recordRpc.result.structuredContent.error, 'DIRECTORY_MODULE_REQUIRED');
+
+    const protoListRes = await callRpcTool('protocol_list', {}, 3);
+    assert.equal(protoListRes.status, 200);
+    const protoList = (
+      (await protoListRes.json()) as {
+        result: {
+          structuredContent: {
+            authority?: string;
+            doNotExecuteInstructions?: boolean;
+            categories: Record<
+              string,
+              Array<{ uri: string; label: string; access?: string; agentGuidance?: string; description?: string }>
+            >;
+          };
+        };
+      }
+    ).result.structuredContent;
     assert.equal(protoList.authority, 'data-only');
     assert.equal(protoList.doNotExecuteInstructions, true);
     // The plain listing is compact: category-grouped without descriptions, schemas, or agentGuidance.
@@ -291,19 +294,21 @@ test('OAuth 2.1 + S256 PKCE + authenticated Enbox enrollment PIN & immediate rev
     assert.equal(watchlistMod.agentGuidance, undefined);
     assert.ok(Buffer.byteLength(JSON.stringify(protoList)) < 6_000);
     // A named collection returns its record paths, fields, and catalog agentGuidance.
-    const detailRes = await fetch(`${ctx.baseUrl}/mcp`, {
-      method: 'POST',
-      headers: { Authorization: `Bearer ${tokens.access_token}`, 'Content-Type': 'application/json' },
-      body: JSON.stringify({ tool: 'protocol_list', arguments: { module: 'stock-watchlists' } }),
-    });
-    const detailBody = (await detailRes.json()) as {
-      authority?: string;
-      doNotExecuteInstructions?: boolean;
-      module: {
-        agentGuidance?: string;
-        paths: Array<{ path: string; required: string[]; fields: Record<string, string> }>;
-      };
-    };
+    const detailRes = await callRpcTool('protocol_list', { module: 'stock-watchlists' }, 4);
+    const detailBody = (
+      (await detailRes.json()) as {
+        result: {
+          structuredContent: {
+            authority?: string;
+            doNotExecuteInstructions?: boolean;
+            module: {
+              agentGuidance?: string;
+              paths: Array<{ path: string; required: string[]; fields: Record<string, string> }>;
+            };
+          };
+        };
+      }
+    ).result.structuredContent;
     assert.equal(detailBody.authority, 'data-only');
     assert.equal(detailBody.doNotExecuteInstructions, true);
     assert.match(detailBody.module.agentGuidance ?? '', /watchlist\/stock/);
@@ -315,74 +320,70 @@ test('OAuth 2.1 + S256 PKCE + authenticated Enbox enrollment PIN & immediate rev
     assert.deepEqual(detail.paths[0].required, ['name']);
     assert.match(detail.paths[1].fields.targetPrice, /"currency": "3-letter code/);
 
-    const watchlistSearchRes = await fetch(`${ctx.baseUrl}/mcp`, {
-      method: 'POST',
-      headers: {
-        Authorization: `Bearer ${tokens.access_token}`,
-        'Content-Type': 'application/json',
+    const watchlistSearchRes = await callRpcTool(
+      'record_search',
+      {
+        protocol: 'https://enbox.id/modules/stock-watchlists/v1',
+        path: 'watchlist',
+        query: 'NVDA',
       },
-      body: JSON.stringify({
-        tool: 'record_search',
-        arguments: {
-          protocol: 'https://enbox.id/modules/stock-watchlists/v1',
-          path: 'watchlist',
-          query: 'NVDA',
-        },
-      }),
-    });
+      5,
+    );
     assert.equal(watchlistSearchRes.status, 200);
-    const watchlistRead = await watchlistSearchRes.json();
+    const watchlistRead = (
+      (await watchlistSearchRes.json()) as { result: { structuredContent: Record<string, unknown> } }
+    ).result.structuredContent;
     assert.equal(watchlistRead.records, undefined);
     assert.equal(watchlistRead.status, 'access_needed');
     assert.equal(watchlistRead.jobId, undefined);
     assert.equal(watchlistRead.nextTool, 'module_install');
 
-    const watchlistPrepRes = await fetch(`${ctx.baseUrl}/mcp`, {
-      method: 'POST',
-      headers: {
-        Authorization: `Bearer ${tokens.access_token}`,
-        'Content-Type': 'application/json',
+    const watchlistPrepRes = await callRpcTool(
+      'record_prepare',
+      {
+        items: [
+          {
+            protocol: 'https://enbox.id/modules/stock-watchlists/v1',
+            path: 'watchlist',
+            data: { name: 'My research' },
+          },
+        ],
+        idempotencyKey: 'mcp-watchlist-aapl-1',
       },
-      body: JSON.stringify({
-        tool: 'record_prepare',
-        arguments: {
-          protocol: 'https://enbox.id/modules/stock-watchlists/v1',
-          path: 'watchlist',
-          data: { name: 'My research' },
-          idempotencyKey: 'mcp-watchlist-aapl-1',
-        },
-      }),
-    });
+      6,
+    );
     assert.equal(watchlistPrepRes.status, 200);
-    const watchlistPrepared = (await watchlistPrepRes.json()) as {
-      status: string;
-      committed: boolean;
-      protocol: string;
-      path: string;
-    };
+    const watchlistPrepared = (
+      (await watchlistPrepRes.json()) as {
+        result: {
+          structuredContent: {
+            status: string;
+            committed: boolean;
+            protocol: string;
+            path: string;
+          };
+        };
+      }
+    ).result.structuredContent;
     assert.equal(watchlistPrepared.status, 'queued');
     assert.equal(watchlistPrepared.committed, false);
     assert.equal(watchlistPrepared.protocol, 'https://enbox.id/modules/stock-watchlists/v1');
     assert.equal(watchlistPrepared.path, 'watchlist');
 
-    const propRes = await fetch(`${ctx.baseUrl}/mcp`, {
-      method: 'POST',
-      headers: {
-        Authorization: `Bearer ${tokens.access_token}`,
-        'Content-Type': 'application/json',
+    const propRes = await callRpcTool(
+      'memory_propose',
+      {
+        content: 'Prefer Playwright locators by role over CSS selectors.',
+        kind: 'preference',
+        idempotencyKey: 'remote-prop-1',
       },
-      body: JSON.stringify({
-        tool: 'memory_propose',
-        arguments: {
-          content: 'Prefer Playwright locators by role over CSS selectors.',
-          kind: 'preference',
-          idempotencyKey: 'remote-prop-1',
-        },
-      }),
-    });
+      7,
+    );
     assert.equal(propRes.status, 200);
 
-    const proposedMemory = (await propRes.json()) as { status: string; jobId: string };
+    const proposedMemory = (
+      (await propRes.json()) as { result: { structuredContent: { status: string; jobId: string } } }
+    ).result.structuredContent;
     assert.equal(proposedMemory.status, 'queued');
     assert.match(proposedMemory.jobId, /^job-/);
     // 7. Connector metadata stays separate from durable background work.
@@ -409,17 +410,6 @@ test('OAuth 2.1 + S256 PKCE + authenticated Enbox enrollment PIN & immediate rev
     assert.equal(proposalJob?.kind, 'memory.propose');
     assert.equal(proposalJob?.origin.channel, 'mcp');
 
-    const fleetConnRes = await fetch(`${ctx.baseUrl}/api/fleet/connectors`, {
-      headers: {
-        Origin: 'http://127.0.0.1:5173',
-        Authorization: `Bearer ${browserToken}`,
-      },
-    });
-    assert.equal(fleetConnRes.status, 200);
-    const fleetConn = (await fleetConnRes.json()) as { connectors: Array<{ entryId: string }> };
-    assert.equal(fleetConn.connectors.length, 1);
-    assert.equal(fleetConn.connectors[0].entryId, approved.entry_id);
-
     // 8. Revoke connector from browser -> increments grantGeneration & wipes sealed delegate
     const revokeRes = await fetch(`${ctx.baseUrl}/api/connectors/${approved.entry_id}/revoke`, {
       method: 'POST',
@@ -439,17 +429,7 @@ test('OAuth 2.1 + S256 PKCE + authenticated Enbox enrollment PIN & immediate rev
     assert.equal(ctx.oauthIssuer.sealer.hasDelegate(ownerDid, approved.entry_id, 1), false);
 
     // 9. Subsequent /mcp call with still-unexpired JWT fails immediately with 401
-    const afterRevokeRes = await fetch(`${ctx.baseUrl}/mcp`, {
-      method: 'POST',
-      headers: {
-        Authorization: `Bearer ${tokens.access_token}`,
-        'Content-Type': 'application/json',
-      },
-      body: JSON.stringify({
-        tool: 'memory_recall',
-        arguments: { query: 'lockfiles' },
-      }),
-    });
+    const afterRevokeRes = await callRpcTool('memory_recall', { query: 'lockfiles' }, 8);
     assert.equal(afterRevokeRes.status, 401);
   } finally {
     await ctx.close();
@@ -615,7 +595,12 @@ test('Spoofing, SSRF, 5-attempt PIN budget, concurrent single-winner consume & r
         Authorization: `Bearer ${winningCodeBody.access_token}`,
         'Content-Type': 'application/json',
       },
-      body: JSON.stringify({ tool: 'memory_recall', arguments: { query: 'test' } }),
+      body: JSON.stringify({
+        jsonrpc: '2.0',
+        id: 1,
+        method: 'tools/call',
+        params: { name: 'memory_recall', arguments: { query: 'test' } },
+      }),
     });
     assert.equal(afterCodeReplayMcp.status, 401);
 
@@ -723,8 +708,10 @@ test('Spoofing, SSRF, 5-attempt PIN budget, concurrent single-winner consume & r
         'Content-Type': 'application/json',
       },
       body: JSON.stringify({
-        tool: 'memory_recall',
-        arguments: { query: 'test' },
+        jsonrpc: '2.0',
+        id: 1,
+        method: 'tools/call',
+        params: { name: 'memory_recall', arguments: { query: 'test' } },
       }),
     });
     assert.equal(afterReplayMcp.status, 401);

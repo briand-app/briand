@@ -1,6 +1,5 @@
 import { defineModule, type RecordCodec, type TypedModule } from '@enbox/api';
 import type { ModuleDefinition } from '@enbox/dwn-sdk-js';
-import { legacyReadBundle } from './legacy-module-read.js';
 import { PROTOCOL_CATALOG } from './protocol-catalog.js';
 import { protocolPaths, type ProtocolBundle } from './record-schema.js';
 
@@ -12,8 +11,7 @@ export function findDirectoryBundle(
   if (!clean) return undefined;
   return (
     PROTOCOL_CATALOG.find(item => item.id === clean || item.definition.module === clean) ??
-    extraBundles.find(item => item.id === clean || item.definition.module === clean) ??
-    legacyReadBundle(clean)
+    extraBundles.find(item => item.id === clean || item.definition.module === clean)
   );
 }
 

@@ -14,13 +14,7 @@ import {
   browserTypedProtocol,
   type BrowserProtocolOptions,
 } from '@briand/web/browser-protocols';
-import { BrowserDataClient, BrowserDataError } from '@briand/web/enbox-client';
-import {
-  classifyRecordWorkflowError,
-  clearPendingRecordWorkflow,
-  loadPendingRecordWorkflow,
-  savePendingRecordWorkflow,
-} from '@briand/web/record-workflow';
+import { BrowserDataClient } from '@briand/web/enbox-client';
 import { BRIAND_PROTOCOL_URI, BriandProtocol } from '@briand/shared/protocol';
 import { APPS_PROTOCOL_URI, internalWorkspaceBundle } from '@briand/shared/workspace-protocol';
 import { DataProtocol } from '@briand/shared/data-protocol';
@@ -147,14 +141,14 @@ test('browser catalog saves use encrypted user-DWN receipts, survive a new clien
     throw new Error('A failed search cache must not undo a successful DWN save.');
   });
   try {
-    assert.equal((await h.service.describe('contact_v1')).authorized, false);
-    await h.service.authorize('contact_v1');
+    assert.equal((await h.service.describe('contacts')).authorized, false);
+    await h.service.authorize('contacts');
     const input = {
-      path: 'record',
-      data: { emails: ['browser@example.test'], name: 'Browser contact' },
+      path: 'contact',
+      data: { displayName: 'Browser contact' },
       idempotencyKey: 'browser-contact-create-1',
     };
-    const saved = await h.service.save('contact_v1', input);
+    const saved = await h.service.save('contacts', input);
     assert.equal(saved.committed, true);
     if (!saved.committed) return;
     assert.equal(saved.record.encrypted, true);
@@ -163,7 +157,7 @@ test('browser catalog saves use encrypted user-DWN receipts, survive a new clien
     assert.equal(changes[0].record.id, saved.record.id);
     const writes = h.targetWrites();
     const reopened = h.recreate();
-    const retry = await reopened.save('contact_v1', input);
+    const retry = await reopened.save('contacts', input);
     assert.equal(retry.committed, true);
     if (retry.committed) assert.equal(retry.record.id, saved.record.id);
     assert.equal(h.targetWrites(), writes, 'A reloaded client must reuse the DWN receipt.');
@@ -176,15 +170,15 @@ test('browser catalog saves use encrypted user-DWN receipts, survive a new clien
     );
     h.loseNextTargetReply();
     const uncertain = {
-      path: 'record',
-      data: { name: 'Uncertain browser contact' },
+      path: 'contact',
+      data: { displayName: 'Uncertain browser contact' },
       idempotencyKey: 'browser-uncertain-save-1',
     };
     const changesBefore = changes.length;
-    assert.equal((await reopened.save('contact_v1', uncertain)).committed, false);
+    assert.equal((await reopened.save('contacts', uncertain)).committed, false);
     assert.equal(changes.length, changesBefore, 'Unconfirmed writes must not enter the search cache.');
     const afterUncertain = h.targetWrites();
-    assert.equal((await h.recreate().save('contact_v1', uncertain)).committed, true);
+    assert.equal((await h.recreate().save('contacts', uncertain)).committed, true);
     assert.equal(h.targetWrites(), afterUncertain);
   } finally {
     await h.close();
@@ -359,7 +353,7 @@ test('browser imports and generic nested edits are remote and usable without any
 test('browser operations cannot switch owners while a schema check is in progress', async () => {
   const h = await harness();
   try {
-    await h.service.authorize('contact_v1');
+    await h.service.authorize('contacts');
     let switched = false;
     const other = { connectedDid: 'did:jwk:other-owner', delegateDid: 'did:jwk:other-delegate' } as Enbox;
     const service = new BrowserProtocolService({
@@ -373,9 +367,9 @@ test('browser operations cannot switch owners while a schema check is in progres
     });
     const before = h.targetWrites();
     await assert.rejects(
-      service.save('contact_v1', {
-        path: 'record',
-        data: { name: 'Original owner only' },
+      service.save('contacts', {
+        path: 'contact',
+        data: { displayName: 'Original owner only' },
         idempotencyKey: 'browser-owner-switch-1',
       }),
       /wallet changed/,
@@ -386,123 +380,27 @@ test('browser operations cannot switch owners while a schema check is in progres
   }
 });
 
-test('session-bound PendingRecordWorkflow persists across expired grants, enforces 30m TTL & owner isolation, and classifies transient vs auth errors', async () => {
-  const h = await harness();
-  try {
-    const ownerDid = h.api.connectedDid;
-    // Simulate an expired wallet grant where localAccess() would reject with 401
-    let currentSessionDid: string | undefined = ownerDid;
-    const mockAuth = {
-      get session() {
-        return currentSessionDid ? { did: currentSessionDid } : undefined;
-      },
-      agent: h.api.agent,
-      getConnectionStatus: async () => ({ state: 'expired' as const }),
-    };
-    const client = new BrowserDataClient({ createAuth: async () => mockAuth as any });
-    (client as any).enbox = h.api;
-    (client as any).snapshot = { phase: 'connected', did: ownerDid, connection: 'expired' };
-    (client as any).initialized = Promise.resolve((client as any).snapshot);
-
-    // Confirm localAccess throws 401 while expired, yet savePendingRecordWorkflow succeeds!
-    await assert.rejects(() => client.localAccess(ownerDid), /Renew the browser wallet/);
-
-    const saved = await savePendingRecordWorkflow(client, {
-      ownerDid,
-      protocolId: 'home_warranties_v1',
-      protocolLabel: 'Home Warranties',
-      draft: {
-        path: 'appliance',
-        data: { brand: 'Bosch', item: 'Dishwasher', price: 849 },
-        dataFormat: 'application/json',
-        idempotencyKey: 'bosch-dishwasher-1',
-      },
-      status: 'awaiting-wallet',
-      failureKind: 'authorization-expired',
-    });
-    assert.equal(saved.ownerDid, ownerDid);
-    assert.match(saved.inputDigest, /^[a-f0-9]{64}$/);
-
-    // Resumes cleanly for matching owner
-    const loaded = await loadPendingRecordWorkflow(client, ownerDid);
-    assert.ok(loaded);
-    assert.deepEqual(loaded.draft.data, { brand: 'Bosch', item: 'Dishwasher', price: 849 });
-
-    // Owner isolation: a different ownerDid cannot read it
-    assert.equal(await loadPendingRecordWorkflow(client, 'did:jwk:someone-else'), undefined);
-
-    // Expiry > 30m actively deletes the secret
-    const expiredCheck = await loadPendingRecordWorkflow(client, ownerDid, {
-      now: Date.now() + 31 * 60_000,
-    });
-    assert.equal(expiredCheck, undefined);
-    // Subsequent normal-time read sees it was scrubbed from secrets
-    assert.equal(await loadPendingRecordWorkflow(client, ownerDid), undefined);
-
-    // Clear on cancel/commit removes secret
-    await savePendingRecordWorkflow(client, {
-      ownerDid,
-      protocolId: 'home_warranties_v1',
-      draft: { path: 'appliance', data: { item: 'Oven' }, idempotencyKey: 'oven-1' },
-      status: 'awaiting-wallet',
-    });
-    await clearPendingRecordWorkflow(client, ownerDid);
-    assert.equal(await loadPendingRecordWorkflow(client, ownerDid), undefined);
-
-    // Error classification distinguishes transient failures from wallet auth expiry
-    assert.equal(
-      classifyRecordWorkflowError(new BrowserDataError('DWN node timeout', 503), 'active'),
-      'temporary-failure',
-    );
-    assert.equal(classifyRecordWorkflowError(new TypeError('Failed to fetch'), 'active'), 'temporary-failure');
-    assert.equal(
-      classifyRecordWorkflowError(new BrowserDataError('Renew access', 401), 'expired'),
-      'authorization-expired',
-    );
-    assert.equal(
-      classifyRecordWorkflowError(new BrowserDataError('Approve this browser’s access to the protocol', 403), 'active'),
-      'authorization-required',
-    );
-    assert.equal(
-      classifyRecordWorkflowError(
-        Object.assign(new Error('Invalid field'), {
-          status: 400,
-          issues: [{ path: '/price', message: 'must be number' }],
-        }),
-        'active',
-      ),
-      'validation-error',
-    );
-  } finally {
-    await h.close();
-  }
-});
-
 test('resolves DWN modules by full module URI, updates @enbox/modules Profile singleton in place, and supports composable uses/$ref modules', async () => {
   const h = await harness();
   try {
     const profileUri = 'https://identity.foundation/modules/profile';
-    const watchlistUri = 'https://enbox.id/modules/watchlist';
-    const briefingsUri = 'https://enbox.id/modules/watchlist-briefings';
-    const driversLicenseUri = 'https://enbox.id/protocols/catalog/drivers-license/v1';
-    const identityDocUri = 'https://enbox.id/modules/identity-document';
+    const belongingsUri = 'https://enbox.id/modules/belongings/v1';
+    const warrantiesUri = 'https://enbox.id/modules/warranties/v1';
+    const identityDocUri = 'https://enbox.id/modules/identity-documents/v1';
 
     // 1. Resolve directory modules directly by full module URI without synthetic slug IDs
     const profileDetail = await h.service.describe(profileUri);
     assert.equal(profileDetail.protocol, profileUri);
     assert.ok(profileDetail.paths.some(p => p.path === 'profile'));
 
-    const dlDetail = await h.service.describe(driversLicenseUri);
-    assert.equal(dlDetail.protocol, driversLicenseUri);
-
     const idDocDetail = await h.service.describe(identityDocUri);
     assert.equal(idDocDetail.protocol, identityDocUri);
 
     // 2. Composable module (uses + $ref) builds a valid TypedModule with resolved dependency
-    const briefingsBundle = await h.service.bundle(briefingsUri);
-    const typedBriefings = browserTypedProtocol(briefingsBundle);
-    assert.equal(typedBriefings.definition.module, briefingsUri);
-    assert.equal((typedBriefings.definition as any).uses?.watchlist, watchlistUri);
+    const warrantiesBundle = await h.service.bundle(warrantiesUri);
+    const typedWarranties = browserTypedProtocol(warrantiesBundle);
+    assert.equal(typedWarranties.definition.module, warrantiesUri);
+    assert.equal((typedWarranties.definition as any).uses?.belongings, belongingsUri);
 
     // 3. Authorize and save/update singleton profile on https://identity.foundation/modules/profile
     await h.service.authorize(profileUri);
@@ -592,7 +490,7 @@ test('incremental BrowserDataClient.connect(additions) requests only newly added
     const summary = (await directory.list()).find(item => item.protocol === watchlistBundle.definition.module);
     assert.equal(summary?.installed, true);
     assert.equal(
-      (await directory.describe('contact_v1')).installed,
+      (await directory.describe('preferences')).installed,
       null,
       'An ungranted private protocol cannot be classified as absent.',
     );

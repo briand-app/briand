@@ -174,8 +174,7 @@ async function setupVoiceFixture(
           speechReady,
         });
       }
-      if (path === '/api/fleet/proposals') return json({ proposals: [] });
-      if (path === '/api/connectors') return json({ connectors: [], serverProposals: [], preparedDrafts: [] });
+      if (path === '/api/connectors') return json({ connectors: [], serverProposals: [] });
       if (path === '/api/inference/transcribe') {
         if (transcribeStatus !== 200) {
           return json(transcribeError ?? { error: 'Voice transcription failed.' }, transcribeStatus);
@@ -516,8 +515,7 @@ test('streaming composer dictation populates the prompt live while speaking, res
           speechReady: true,
         });
       }
-      if (path === '/api/fleet/proposals') return json({ proposals: [] });
-      if (path === '/api/connectors') return json({ connectors: [], serverProposals: [], preparedDrafts: [] });
+      if (path === '/api/connectors') return json({ connectors: [], serverProposals: [] });
       if (path === '/api/inference/transcribe') {
         sttCalls++;
         const text = sttCalls === 1 ? 'What is the weather' : 'What is the weather in Miami today?';

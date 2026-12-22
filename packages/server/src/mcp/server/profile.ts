@@ -1,6 +1,6 @@
 import type { ConnectorRegistrationEntry } from '@briand/shared/capability-contract';
 import { detectCredentialLeak, type MemoryRecord } from '@briand/shared/memory';
-import { isPlatformModule } from '@briand/shared/module-directory';
+import { isPlatformModule, PROFILE_PROTOCOL_URI } from '@briand/shared/module-directory';
 import {
   abbreviateDid,
   isPlaceholderDisplayName,
@@ -9,10 +9,9 @@ import {
 } from '@briand/shared/profile-identity';
 import type { ProtocolBundle } from '@briand/shared/record-schema';
 import { isReservedModule } from '@briand/shared/reserved-modules';
-import { PROFILE_PROTOCOL_URI } from '@briand/shared/starter-protocols';
 import { filterActiveOwnerMemories } from '../../memory.js';
 import { ALL_SERVER_DIRECTORY_BUNDLES } from '../../protocols.js';
-import { ENBOX_MCP_SERVER_INSTRUCTIONS, LOCAL_MCP_SERVER_INSTRUCTIONS } from './tool-definitions.js';
+import { ENBOX_MCP_SERVER_INSTRUCTIONS } from './tool-definitions.js';
 import {
   type FilteredMemoriesResult,
   JEV_PROMPT_INJECTION_RE,
@@ -238,7 +237,6 @@ export async function buildInitializeInstructions(
   ctx: McpServerContext,
   options: { expectedGrantGeneration?: number; grantedScopes?: readonly string[]; timeoutMs?: number } = {},
 ): Promise<string> {
-  if (ctx.options.localMode) return LOCAL_MCP_SERVER_INSTRUCTIONS;
   const base = ENBOX_MCP_SERVER_INSTRUCTIONS;
   try {
     const entry = await ctx.attestCall(options.expectedGrantGeneration);

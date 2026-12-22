@@ -938,13 +938,14 @@ test('PR1: host-compatible memory_propose schema, key-only rejection across all 
     assert.equal(rpcBody.result.isError, true);
     assert.equal(rpcBody.result.structuredContent.error, 'INVALID_ARGUMENTS');
 
+    // Legacy non-RPC { tool, arguments } dispatch is retired (400 invalid_request)
     const compatRes = await fetch(`${baseUrl}/mcp`, {
       method: 'POST',
       headers: { Authorization: `Bearer ${tok.accessToken}`, 'Content-Type': 'application/json' },
       body: JSON.stringify({ tool: 'memory_propose', arguments: { idempotencyKey: 'k-only' } }),
     });
     assert.equal(compatRes.status, 400);
-    assert.equal(((await compatRes.json()) as { error: string }).error, 'INVALID_ARGUMENTS');
+    assert.equal(((await compatRes.json()) as { error: string }).error, 'invalid_request');
 
     const restRes = await fetch(`${baseUrl}/mcp/tools/memory_propose`, {
       method: 'POST',

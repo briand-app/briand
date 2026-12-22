@@ -14,7 +14,7 @@ export interface MockRouteContext {
 }
 
 /**
- * Registers shared `/api/status`, `/api/connectors`, `/api/fleet/proposals`, and `/__dwn-test/*`
+ * Registers shared `/api/status`, `/api/connectors`, and `/__dwn-test/*`
  * route fixtures. Call before `mockBackgroundApi` so `/api/background/*` routes take precedence,
  * or pass `onRoute` to intercept custom endpoints first.
  */
@@ -61,11 +61,9 @@ export async function mockStandardApiRoutes(
         return json({
           connectors: [],
           serverProposals: [],
-          preparedDrafts: [],
           ...options.connectors,
         });
       }
-      if (path === '/api/fleet/proposals') return json({ proposals: [] });
       if (path === '/__dwn-test/sync') return json({ remaining: 0 });
       if (path === '/__dwn-test/conversations') return json({ conversations: records.conversation ?? [] });
       if (path === '/__dwn-test/memories') return json({ memories: records.memory ?? [] });
@@ -130,12 +128,12 @@ export async function createBackgroundSseServer(page: Page) {
   };
 }
 
-/** Stubs `src/workers-client.ts` with a pinned test enclave key so browser sessions seal cleanly. */
-export async function mockWorkersClientModule(page: Page) {
-  await page.route('**/src/workers-client.ts*', route =>
+/** Stubs `src/enclave-client.ts` with a pinned test enclave key so browser sessions seal cleanly. */
+export async function mockEnclaveClientModule(page: Page) {
+  await page.route('**/src/enclave-client.ts*', route =>
     route.fulfill({
       contentType: 'application/javascript',
-      body: "export const browserWorkers={getStatus:async()=>({machine:{machineId:'test-machine',enclavePublicKeyJwk:{kty:'EC'}}}),verifyAndPinMachineEnclave:async()=>({kty:'EC'}),listPendingProposals:async()=>({proposals:[]})};",
+      body: "const machine={machineId:'test-machine',enclavePublicKeyJwk:{kty:'EC'}};export const getMachineStatus=async()=>({machine});export const wakeMachine=async()=>({machine});export const verifyAndPinMachineEnclave=async()=>({kty:'EC'});export const browserEnclave={getMachineStatus,wakeMachine,verifyAndPinMachineEnclave};",
     }),
   );
 }
@@ -168,6 +166,10 @@ export async function mockBackgroundApi(
       const json = (value: unknown, status = 200) =>
         route.fulfill({ status, contentType: 'application/json', body: JSON.stringify(value) });
       if (path.endsWith('/session')) return json({ ready: true, modules: [] });
+      if (path.endsWith('/machine/status')) return json({ machine: { machineId: 'test-machine', state: 'awake' } });
+      if (path.endsWith('/machine/wake')) return json({ machine: { machineId: 'test-machine', state: 'awake' } });
+      if (path.endsWith('/forget') && method === 'POST')
+        return json({ ok: true, forgottenCount: 0, forgottenJobIds: [] });
       if (path.endsWith('/reviews')) return json({ reviews: [] });
       if (path.endsWith('/receipts')) return json({ receipts: [] });
       if (path.endsWith('/policies')) return json({ policies: [] });

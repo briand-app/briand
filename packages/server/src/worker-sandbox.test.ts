@@ -12,7 +12,7 @@ import {
 } from './worker-sandbox.js';
 
 describe('Worker lot sandbox (used for personal-app builds)', () => {
-  it('constructs air-gapped 5-layer bwrap arguments, /workspace & /run/lot mounts, and excludes the worker key vault', () => {
+  it('constructs air-gapped 5-layer bwrap arguments, /workspace mount, and excludes the worker key vault', () => {
     const layout = resolveWorkerLotLayout('/lots', 3, 'did:dht:worker03');
     const args = buildWorkerBwrapArgs(layout, ['node', 'script.js'], { ipcToken: 'tok-test-123' });
 
@@ -27,12 +27,8 @@ describe('Worker lot sandbox (used for personal-app builds)', () => {
     assert.ok(args.includes('--clearenv'), 'must clear host environment secrets');
     assert.ok(args.includes(layout.workDir), 'must bind-mount worker work directory');
     assert.ok(args.includes('/workspace'), 'must mount work directory at /workspace');
-    assert.ok(args.includes(layout.socketDir), 'must bind-mount per-lot 0700 socket directory');
-    assert.ok(args.includes('/run/lot'), 'must mount per-lot socket directory at /run/lot');
+    assert.ok(!args.includes('/run/lot'), 'must not mount legacy worker socket directory');
     assert.ok(!args.includes(layout.vaultDir), 'must NEVER mount worker vault directory inside sandbox');
-    assert.equal(layout.coordinatorSocketPath, '/lots/slot-03/run/coordinator.sock');
-    assert.equal(layout.capabilitySocketPath, '/lots/slot-03/run/capability.sock');
-    assert.equal(layout.dwnSocketPath, '/lots/slot-03/run/dwn.sock');
     assert.equal(layout.cgroupPath, '/lots/slot-03');
 
     assert.ok(BLOCKED_SECCOMP_SYSCALLS.includes('ptrace'));

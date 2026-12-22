@@ -46,26 +46,7 @@ async function setupPurgeMock(page: Page) {
     ],
   };
 
-  let atlasProposals = [
-    {
-      id: 'prop-atlas-1',
-      schemaVersion: 1,
-      proposalId: 'prop-atlas-1',
-      runId: 'run-atlas-1',
-      workerDid: 'did:dht:atlas',
-      slotIndex: 1,
-      title: 'Atlas: $5,000 Remodel Draft',
-      summary: 'Draft citing $5,000 budget',
-      targetProtocol: 'https://briand.app/modules/briand/v1',
-      targetPath: 'memory',
-      recordData: { content: 'Draft citing $5,000 budget' },
-      diffSummary: '+1 memory',
-      status: 'pending',
-      sourceRecordIds: ['claim-c1'],
-      createdAt: ts,
-    },
-  ];
-  const purgeCalls: any[] = [];
+  const forgetCalls: any[] = [];
 
   await page.route(
     url => url.pathname.startsWith('/api/') || url.pathname.startsWith('/__dwn-test/'),
@@ -86,8 +67,27 @@ async function setupPurgeMock(page: Page) {
           inferenceReady: true,
         });
       }
-      if (path === '/api/fleet/proposals') return json({ proposals: atlasProposals });
-      if (path === '/api/connectors') return json({ connectors: [], serverProposals: [], preparedDrafts: [] });
+      if (path === '/api/connectors') return json({ connectors: [], serverProposals: [] });
+      if (path === '/api/background/session') return json({ ready: true, modules: [] });
+      if (path === '/api/background/jobs') return json({ jobs: [] });
+      if (path === '/api/background/reviews') return json({ reviews: [] });
+      if (path === '/api/background/dream')
+        return json({
+          schedule: null,
+          config: { mode: 'off' },
+          state: null,
+          activeJob: null,
+          journals: [],
+          backgroundConnected: true,
+        });
+      if (path === '/api/background/forget' && method === 'POST') {
+        forgetCalls.push(body);
+        return json({
+          ok: true,
+          forgottenCount: Array.isArray(body?.recordIds) ? body.recordIds.length : 0,
+          forgottenJobIds: [],
+        });
+      }
       if (path === '/__dwn-test/sync') return json({ remaining: 0 });
       const durable = /^\/__dwn-test\/records\/([^/]+)(?:\/([^/]+))?$/.exec(path);
       if (durable) {
@@ -117,93 +117,11 @@ async function setupPurgeMock(page: Page) {
         return json({ ok: true });
       }
       if (path === '/__dwn-test/protocols') return json({ protocols: [] });
-      if (path === '/api/fleet/status') {
-        return json({
-          machine: { state: 'awake', tier: 'starter' },
-          cost: { tier: 'starter', monthlyPriceUsd: 5 },
-          workers: [
-            {
-              slotIndex: 1,
-              workerDid: 'did:dht:atlas',
-              name: 'Atlas',
-              role: 'Research Specialist',
-              status: atlasProposals.length ? 'proposal_ready' : 'sleeping',
-              pendingProposals: atlasProposals.length,
-            },
-          ],
-          workflows: [],
-          standardCapabilities: [],
-          userCapabilities: [],
-        });
-      }
-      if (path === '/api/fleet/workers/1') {
-        return json({
-          node: {
-            slot: {
-              slotIndex: 1,
-              workerDid: 'did:dht:atlas',
-              name: 'Atlas',
-              role: 'Research Specialist',
-              status: 'proposal_ready',
-            },
-            context: {
-              schemaVersion: 1,
-              workerDid: 'did:dht:atlas',
-              slotIndex: 1,
-              name: 'Atlas',
-              role: 'Research Specialist',
-              summary: 'Draft citing $5,000 budget',
-              workingState: {
-                lastRunId: 'run-atlas-1',
-                lastProposalId: 'prop-atlas-1',
-                lastSourceRecordIds: ['claim-c1'],
-              },
-              updatedAt: ts,
-            },
-            memories: [],
-            runs: [],
-            thinking: [],
-            actions: [
-              {
-                schemaVersion: 1,
-                runId: 'run-atlas-1',
-                stepIndex: 1,
-                kind: 'dwn_read',
-                summary: 'Read claim-c1',
-                recordIds: ['claim-c1'],
-                createdAt: ts,
-              },
-            ],
-            traces: [],
-            proposals: atlasProposals,
-          },
-        });
-      }
-      if (path === '/api/fleet/purge' && method === 'POST') {
-        purgeCalls.push(body);
-        atlasProposals = [];
-        return json({
-          scrubbedWorkers: 1,
-          scrubbedProposals: 1,
-          scrubbedMemories: 0,
-          scrubbedRuns: 1,
-          details: [
-            {
-              slotIndex: 1,
-              workerName: 'Atlas',
-              proposalsRemoved: 1,
-              memoriesRemoved: 0,
-              contextScrubbed: true,
-            },
-          ],
-          overview: { workers: [] },
-        });
-      }
       return json({ error: `Unmocked: ${method} ${path}` }, 404);
     },
   );
 
-  return { records, purgeCalls };
+  return { records, forgetCalls };
 }
 
 async function openNavigation(page: Page) {
@@ -212,7 +130,7 @@ async function openNavigation(page: Page) {
   if (await menu.isVisible()) await menu.click();
 }
 
-test('shows Clean Forget cascading impact preview, scrubs derived memories + Atlas worker slot, preserves superseding corrections, and blocks stale replica resurrection (AE6)', async ({
+test('shows Clean Forget cascading impact preview, scrubs derived memories + background state, preserves superseding corrections, and blocks stale replica resurrection (AE6)', async ({
   page,
 }) => {
   const mock = await setupPurgeMock(page);
@@ -230,12 +148,10 @@ test('shows Clean Forget cascading impact preview, scrubs derived memories + Atl
   await expect(pastSection.getByText('Bathroom remodel budget is $5,000.')).toBeVisible();
   await pastSection.getByRole('button', { name: 'Forget', exact: true }).click();
 
-  // Forget preview dialog shows derived memory + Atlas slot proposal impact
+  // Forget preview dialog shows derived memory impact
   const dialog = page.getByRole('dialog');
   await expect(dialog.getByRole('heading', { name: 'Forget and remove related items' })).toBeVisible();
   await expect(dialog).toContainText('1 derived memory');
-  await expect(dialog).toContainText('1 draft in Atlas’s workspace');
-  await expect(dialog).toContainText('Atlas (Slot #01): 1 proposal');
   await expect(dialog).toContainText('Spend at most $2,500 on vanity under the $5,000 budget.');
 
   // Confirm Forget permanently
@@ -245,8 +161,11 @@ test('shows Clean Forget cascading impact preview, scrubs derived memories + Atl
   // Derived memory D1 and C1 are gone, while superseding head C2 remains intact!
   await expect(panel.getByText('Spend at most $2,500 on vanity under the $5,000 budget.')).toHaveCount(0);
   await expect(panel.getByText('Use matte porcelain floor tile in bathroom.')).toBeVisible();
-  expect(mock.purgeCalls).toHaveLength(1);
-  expect(mock.purgeCalls[0].recordIds.sort()).toEqual(['claim-c1', 'derived-d1']);
+  expect(mock.forgetCalls).toHaveLength(1);
+  expect(mock.forgetCalls[0].recordIds.sort()).toEqual(['claim-c1', 'derived-d1']);
+  expect(mock.forgetCalls[0].memoryIds.sort()).toEqual(['claim-c1', 'derived-d1']);
+  expect(mock.forgetCalls[0].targetType).toBe('memory');
+  expect(mock.forgetCalls[0].targetId).toBe('claim-c1');
   expect(mock.records.purge).toHaveLength(1);
 
   // Simulate stale offline replica re-injecting `derived-d1` into raw DWN storage:

@@ -137,7 +137,6 @@ export class GuardedInferenceProvider implements InferenceProvider {
       reasoningDetails: [],
       subagents: [],
       toolRuns: [],
-      actions: [],
       sources: [],
       durationMs: Date.now() - started,
       usage: addUsage(result?.usage ?? zero(), audit.usage),
@@ -347,7 +346,6 @@ export class GuardedInferenceProvider implements InferenceProvider {
       progress('output', 'running', 'Checking the response before sharing it');
       const outputForCheck = {
         content: result.content,
-        actions: result.actions,
         reasoningDetails: result.reasoningDetails,
         subagents: result.subagents,
         ...(result.sources?.length ? { sources: result.sources } : {}),
@@ -365,7 +363,6 @@ export class GuardedInferenceProvider implements InferenceProvider {
       for (const agent of result.subagents) emit({ type: 'agent', agent });
       const reasoning = result.reasoningDetails.map((detail: any) => detail?.text || detail?.summary || '').join('\n');
       if (reasoning) emit({ type: 'reasoning', content: reasoning });
-      for (const action of result.actions) emit({ type: 'action', action });
       emit({ type: 'delta', content: result.content });
       return {
         ...result,
@@ -412,7 +409,6 @@ export class GuardedInferenceProvider implements InferenceProvider {
         content: '',
         reasoningDetails: [],
         subagents: [],
-        actions: [],
         toolRuns: coarseToolRuns,
         sources: [],
         model: partial?.model ?? this.model,

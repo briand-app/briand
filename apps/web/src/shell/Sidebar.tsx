@@ -17,9 +17,9 @@ import {
   X,
 } from 'lucide-react';
 import type { Conversation } from '../api';
-import type { PrimaryView, WorkspaceView } from './types';
+import type { WorkspaceView } from './types';
 
-export type { PrimaryView, WorkspaceView };
+export type { WorkspaceView };
 
 const destinations = [
   { view: 'chat', label: 'Chat', icon: MessageCircle, mobile: true },
@@ -30,7 +30,7 @@ const destinations = [
   { view: 'connections', label: 'Connected tools', icon: Plug, mobile: false },
 ] as const;
 
-const pageTitles: Record<Exclude<PrimaryView, 'chat'>, string> = {
+const pageTitles: Record<Exclude<WorkspaceView, 'chat'>, string> = {
   activity: 'Inbox',
   memory: 'Your memory',
   data: 'Your data',
@@ -40,18 +40,8 @@ const pageTitles: Record<Exclude<PrimaryView, 'chat'>, string> = {
   settings: 'Settings',
 };
 
-export function primaryView(view: WorkspaceView): PrimaryView {
-  if (view === 'workers') return 'apps';
-  if (view === 'inbox') return 'activity';
-  return view;
-}
-
 export function initialView(): WorkspaceView {
-  const params = new URLSearchParams(window.location.search);
-  const view = params.get('view');
-  if (params.get('approveDraft') || view === 'inbox') return 'inbox';
-  if (view === 'workers') return 'apps';
-  if (view === 'usage') return 'settings';
+  const view = new URLSearchParams(window.location.search).get('view');
   if (view && Object.prototype.hasOwnProperty.call(pageTitles, view)) return view as WorkspaceView;
   return 'chat';
 }
@@ -65,8 +55,8 @@ export function WorkspaceNavigation({
 }: {
   mobile?: boolean;
   inert?: boolean;
-  active: PrimaryView;
-  onNavigate(view: PrimaryView): void;
+  active: WorkspaceView;
+  onNavigate(view: WorkspaceView): void;
   pending: number;
 }) {
   return (
@@ -126,9 +116,9 @@ export function Sidebar({
   open: boolean;
   closeButton: RefObject<HTMLButtonElement | null>;
   onClose(): void;
-  active: PrimaryView;
+  active: WorkspaceView;
   pending: number;
-  onNavigate(view: PrimaryView): void;
+  onNavigate(view: WorkspaceView): void;
   busy: boolean;
   canSearch: boolean;
   onNewChat(): void;

@@ -72,12 +72,12 @@ test('PR3a: Unicode token-AND matchesSearchQuery, 9th collection deterministic s
   // Slow source exceeds searchBudgetMs -> partial _meta over REAL HTTP JSON-RPC /mcp while body stays strictly { results }
   const slowStore = new InMemoryMcpStore();
   slowStore.moduleRecords.push(...store.moduleRecords);
-  const origList = slowStore.listModuleRecords.bind(slowStore);
-  slowStore.listModuleRecords = async (protocol: string, path: string) => {
-    if (protocol === protocols[0]) {
+  const origQuery = slowStore.queryLiveModuleRecordsPage.bind(slowStore);
+  slowStore.queryLiveModuleRecordsPage = async input => {
+    if (input.protocol === protocols[0]) {
       await new Promise(r => setTimeout(r, 500));
     }
-    return origList(protocol, path);
+    return origQuery(input);
   };
   const slowMcp = new MemoryMcpServer({
     ownerDid: owner,
@@ -321,8 +321,10 @@ test('PR3a: rec: (<=512) and durable rec-h: handles across InMemory and SQLite, 
           s.putSearchHandle(input),
         getSearchHandle: (input: Parameters<PersistentMcpStagingStore['getSearchHandle']>[0]) =>
           s.getSearchHandle(input),
-        listModuleRecords: (p: string, path: string) => backing.listModuleRecords(p, path),
-        getModuleRecord: (p: string, path: string, id: string) => backing.getModuleRecord(p, path, id),
+        queryLiveModuleRecordsPage: (input: Parameters<InMemoryMcpStore['queryLiveModuleRecordsPage']>[0]) =>
+          backing.queryLiveModuleRecordsPage(input),
+        getLiveModuleRecord: (p: string, path: string, id: string, parentContextId?: string) =>
+          backing.getLiveModuleRecord(p, path, id, parentContextId),
       });
 
     for (const [label, store] of [

@@ -1,12 +1,24 @@
-import { createHash, randomBytes, randomUUID } from 'node:crypto';
-import type { MemoryRecord } from '@briand/shared/memory';
+import { randomBytes, randomUUID } from 'node:crypto';
+import { type MemoryRecord, scrubSecretFields } from '@briand/shared/memory';
 import type { McpConnectedProfile } from '@briand/shared/profile-identity';
-import { canonicalJson } from '@briand/shared/record-schema';
+import {
+  compareRecordsByTemporalSort,
+  extractRecordTimestampMs,
+  matchesTemporalWindow,
+  parseTemporalBound,
+  type RecordSortOrder,
+} from '@briand/shared/record-temporal';
+import { matchesSearchQuery } from '@briand/shared/search-match';
+import { isCrdtDeltaPath } from '../mcp/record-cursor.js';
 import {
   computeSearchHandle,
   type McpModuleRecord,
+  type McpModuleRecordPageResult,
+  type McpModuleRecordPageState,
   type McpSessionMessage,
   type McpSessionRecord,
+  type McpSessionsPageResult,
+  type McpSessionsPageState,
   type MemoryMcpDataStore,
   MemoryMcpError,
   normalizeSearchHandleTarget,
@@ -58,16 +70,6 @@ export class InMemoryMcpStore implements MemoryMcpDataStore {
   readonly sessions: McpSessionRecord[] = [];
   readonly moduleRecords: McpModuleRecord[] = [];
   profile?: McpConnectedProfile;
-  readonly preparedDrafts: Array<{
-    draftId: string;
-    protocol: string;
-    path: string;
-    data: Record<string, unknown>;
-    actorSpiffeId: string;
-    idempotencyKey: string;
-    grantGeneration?: number;
-    payloadDigest?: string;
-  }> = [];
   private readonly memoryByKey = new Map<
     string,
     { record: MemoryRecord; payloadDigest: string; grantGeneration: number }
@@ -179,8 +181,52 @@ export class InMemoryMcpStore implements MemoryMcpDataStore {
     return new Set(this.purgedDigests);
   }
 
-  async listSessions(): Promise<McpSessionRecord[]> {
-    return structuredClone(this.sessions);
+  async querySessionsPage(
+    input: {
+      conversationId?: string;
+      state?: McpSessionsPageState;
+      maxConversations?: number;
+      signal?: AbortSignal;
+    } = {},
+  ): Promise<McpSessionsPageResult> {
+    if (input.conversationId) {
+      const found = this.sessions.find(s => s.id === input.conversationId);
+      return {
+        sessions: found ? [structuredClone(found)] : [],
+        hasMore: false,
+        coverage: 'complete',
+      };
+    }
+    const max = Math.max(1, Math.min(input.maxConversations ?? 100, 200));
+    const overflow = input.state?.overflow ?? [];
+    if (overflow.length > 0) {
+      const taken = overflow.slice(0, max);
+      const rest = overflow.slice(taken.length);
+      const hasMore = rest.length > 0 || input.state?.providerCursor !== undefined;
+      return {
+        sessions: structuredClone(taken),
+        hasMore,
+        coverage: hasMore ? 'partial' : 'complete',
+        ...(hasMore
+          ? {
+              nextState: {
+                ...(input.state?.providerCursor !== undefined ? { providerCursor: input.state.providerCursor } : {}),
+                overflow: structuredClone(rest),
+              },
+            }
+          : {}),
+      };
+    }
+    const offset = typeof input.state?.providerCursor === 'number' ? input.state.providerCursor : 0;
+    const slice = this.sessions.slice(offset, offset + max);
+    const nextOffset = offset + slice.length;
+    const hasMore = nextOffset < this.sessions.length;
+    return {
+      sessions: structuredClone(slice),
+      hasMore,
+      coverage: hasMore ? 'partial' : 'complete',
+      ...(hasMore ? { nextState: { providerCursor: nextOffset, overflow: [] } } : {}),
+    };
   }
 
   async upsertSession(session: McpSessionRecord): Promise<McpSessionRecord> {
@@ -188,17 +234,70 @@ export class InMemoryMcpStore implements MemoryMcpDataStore {
     return structuredClone(merged);
   }
 
-  async listModuleRecords(protocol: string, path: string): Promise<McpModuleRecord[]> {
-    return structuredClone(
-      this.moduleRecords.filter(
-        r => r.protocol === protocol && (path === '*' ? !r.path.includes('/') : r.path === path),
-      ),
+  async queryLiveModuleRecordsPage(input: {
+    protocol: string;
+    path: string;
+    parentContextId?: string;
+    query?: string;
+    since?: string;
+    until?: string;
+    sort?: RecordSortOrder;
+    limit: number;
+    state?: McpModuleRecordPageState;
+    maxScanRows?: number;
+    signal?: AbortSignal;
+  }): Promise<McpModuleRecordPageResult> {
+    const limit = Math.max(1, Math.min(50, Math.floor(input.limit || 25)));
+    const allAtPath = this.moduleRecords.filter(
+      r =>
+        r.protocol === input.protocol &&
+        !isCrdtDeltaPath(input.protocol, r.path) &&
+        (input.path === '*'
+          ? !r.path.includes('/')
+          : r.path === input.path || r.path === input.path.replace(/s$/i, '')) &&
+        (!input.parentContextId || r.parentContextId === input.parentContextId),
     );
+    const sinceBound = parseTemporalBound(input.since, 'start');
+    const untilBound = parseTemporalBound(input.until, 'end');
+    const sinceMs = sinceBound.ok ? sinceBound.ms : undefined;
+    const untilMs = untilBound.ok ? untilBound.ms : undefined;
+    const normalizedQuery = input.query && input.query !== '*' ? input.query.trim().toLowerCase() : '';
+    const matched = allAtPath.filter(r => {
+      const scrubbed = scrubSecretFields(r.data);
+      if (normalizedQuery && !matchesSearchQuery(normalizedQuery, [r.path, JSON.stringify(scrubbed)])) {
+        return false;
+      }
+      return matchesTemporalWindow(extractRecordTimestampMs(scrubbed, r.updatedAt), sinceMs, untilMs);
+    });
+    if (input.sort === 'recent' || input.sort === 'oldest') {
+      matched.sort((a, b) => compareRecordsByTemporalSort(a, b, input.sort!));
+    }
+    const offset = typeof input.state?.providerCursor === 'number' ? input.state.providerCursor : 0;
+    const slice = matched.slice(offset, offset + limit);
+    const nextOffset = offset + slice.length;
+    const hasMore = nextOffset < matched.length;
+    return {
+      records: structuredClone(slice),
+      hasMore,
+      coverage: hasMore ? 'partial' : 'complete',
+      scannedCount: allAtPath.length,
+      ...(hasMore ? { nextState: { pathIndex: 0, providerCursor: nextOffset, overflow: [] } } : {}),
+    };
   }
 
-  async getModuleRecord(protocol: string, path: string, recordId: string): Promise<McpModuleRecord | undefined> {
+  async getLiveModuleRecord(
+    protocol: string,
+    path: string,
+    recordId: string,
+    parentContextId?: string,
+  ): Promise<McpModuleRecord | undefined> {
     const found = this.moduleRecords.find(
-      r => r.protocol === protocol && (path === '*' || r.path === path) && r.id === recordId,
+      r =>
+        r.protocol === protocol &&
+        !isCrdtDeltaPath(protocol, r.path) &&
+        (path === '*' || r.path === path || r.path === path.replace(/s$/i, '')) &&
+        r.id === recordId &&
+        (!parentContextId || r.parentContextId === parentContextId),
     );
     return found ? structuredClone(found) : undefined;
   }
@@ -218,41 +317,5 @@ export class InMemoryMcpStore implements MemoryMcpDataStore {
   }): SearchRecordHandleTarget | undefined {
     const hit = this.searchHandles.get(`${input.ownerDid}\0${input.connectorEntryId}\0${input.handle.trim()}`);
     return hit ? structuredClone(hit) : undefined;
-  }
-
-  async stagePreparedRecord(input: {
-    protocol: string;
-    path: string;
-    data: Record<string, unknown>;
-    actorSpiffeId: string;
-    idempotencyKey: string;
-    grantGeneration?: number;
-    payloadDigest?: string;
-  }): Promise<{ draftId: string }> {
-    const digest =
-      input.payloadDigest ??
-      createHash('sha256')
-        .update(canonicalJson({ protocol: input.protocol, path: input.path, data: input.data }))
-        .digest('hex');
-    const existing = this.preparedDrafts.find(
-      d => d.actorSpiffeId === input.actorSpiffeId && d.idempotencyKey === input.idempotencyKey,
-    );
-    if (existing) {
-      if (
-        !existing.payloadDigest ||
-        existing.payloadDigest !== digest ||
-        (input.grantGeneration && existing.grantGeneration && existing.grantGeneration !== input.grantGeneration)
-      ) {
-        throw new MemoryMcpError(
-          'This idempotencyKey was already used for a different record draft.',
-          409,
-          'IDEMPOTENCY_CONFLICT',
-        );
-      }
-      return { draftId: existing.draftId };
-    }
-    const draftId = `draft-${randomUUID()}`;
-    this.preparedDrafts.push({ ...structuredClone(input), payloadDigest: digest, draftId });
-    return { draftId };
   }
 }

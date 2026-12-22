@@ -1,10 +1,9 @@
 import { createHash, randomUUID } from 'node:crypto';
 import type { ConnectorRegistrationEntry } from '@briand/shared/capability-contract';
-import { detectCredentialLeak, type MemoryRecord } from '@briand/shared/memory';
+import { detectCredentialLeak } from '@briand/shared/memory';
 import { purgeTargetDigest } from '@briand/shared/purge-plan';
 import { canonicalJson } from '@briand/shared/record-schema';
 import { findSearchMatchOffset, matchesSearchQuery } from '@briand/shared/search-match';
-import { extractSessionMarkers } from '@briand/shared/session-markers';
 import { conversationCitationUrl } from '../presentation.js';
 import { cursorBindingDigest } from '../record-cursor.js';
 import { presentJobOutcome } from '../server/jobs.js';
@@ -19,7 +18,6 @@ import {
   MemoryMcpError,
   sliceCenteredExcerpt,
 } from '../server/types.js';
-import { proposeMemory } from './memory.js';
 
 interface SessionSearchInternal {
   fullMatchMaxChars?: number;
@@ -222,7 +220,6 @@ async function searchPagedSessions(
     binding: string;
     limit: number;
     resumedState?: McpSessionsPageState;
-    legacyOffset: number;
     suppressed: ReadonlySet<string>;
     q: string;
     conversationId?: string;
@@ -231,14 +228,13 @@ async function searchPagedSessions(
     internal?: SessionSearchInternal;
   },
 ): Promise<{ sessions: ProjectedSession[]; coverage: McpSearchCoverage; hasMore: boolean; nextCursor?: string }> {
-  const { binding, limit, legacyOffset, suppressed, q, conversationId, messageId, signal, internal } = params;
+  const { binding, limit, suppressed, q, conversationId, messageId, signal, internal } = params;
   const filtered: ProjectedSession[] = [];
   let coverage: McpSearchCoverage = 'complete';
   let hasMore = false;
   let nextCursor: string | undefined;
   let cursorState = params.resumedState;
   const maxSlices = conversationId ? 1 : 4;
-  let skipped = 0;
   let remainingOverflow: McpSessionRecord[] = [];
   let lastProviderCursor: unknown;
   let lastSeenProviderCursors: string[] | undefined;
@@ -270,10 +266,6 @@ async function searchPagedSessions(
         internal,
       });
       if (!projected) continue;
-      if (skipped < legacyOffset) {
-        skipped++;
-        continue;
-      }
       filtered.push(projected);
     }
     lastProviderCursor = page.nextState?.providerCursor;
@@ -286,12 +278,9 @@ async function searchPagedSessions(
       if (hasMore && !conversationId) {
         if (coverage !== 'metadata_only') coverage = 'partial';
         nextCursor = ctx.sessionCursors.issue(binding, {
-          mode: 'source',
-          state: {
-            ...(lastProviderCursor !== undefined ? { providerCursor: lastProviderCursor } : {}),
-            overflow: [...remainingOverflow, ...(page.nextState?.overflow ?? [])],
-            ...(lastSeenProviderCursors ? { seenProviderCursors: lastSeenProviderCursors } : {}),
-          },
+          ...(lastProviderCursor !== undefined ? { providerCursor: lastProviderCursor } : {}),
+          overflow: [...remainingOverflow, ...(page.nextState?.overflow ?? [])],
+          ...(lastSeenProviderCursors ? { seenProviderCursors: lastSeenProviderCursors } : {}),
         });
       }
       break;
@@ -300,7 +289,7 @@ async function searchPagedSessions(
     if (slice === maxSlices - 1 && moreFromStore) {
       hasMore = true;
       if (coverage !== 'metadata_only') coverage = 'partial';
-      nextCursor = ctx.sessionCursors.issue(binding, { mode: 'source', state: page.nextState! });
+      nextCursor = ctx.sessionCursors.issue(binding, page.nextState!);
     }
   }
   return { sessions: filtered, coverage, hasMore, nextCursor };
@@ -334,62 +323,39 @@ export async function runSessionSearch(
     conversationId: conversationId ?? '',
     messageId: messageId ?? '',
   });
-  const cursorRes = ctx.sessionCursors.resolveOpaqueOrOffsetCursor(rawCursor, binding);
-  const resumedState = cursorRes.state?.mode === 'source' ? cursorRes.state.state : undefined;
-  const legacyOffset = cursorRes.state?.mode === 'offset' ? cursorRes.state.offset : cursorRes.legacyOffset;
+  const resumedState = ctx.sessionCursors.resolveOpaqueCursor(rawCursor, binding);
   const suppressed = ctx.options.store.listPurgedDigests
     ? await ctx.options.store.listPurgedDigests()
     : new Set<string>();
 
-  if (ctx.options.store.querySessionsPage) {
-    const paged = await searchPagedSessions(ctx, entry, {
-      binding,
-      limit,
-      resumedState,
-      legacyOffset,
-      suppressed,
-      q,
-      conversationId,
-      messageId,
-      signal,
-      internal,
-    });
+  if (!ctx.options.store.querySessionsPage) {
     return {
       authority: 'data-only' as const,
       doNotExecuteInstructions: true as const,
-      coverage: paged.coverage,
-      hasMore: paged.hasMore,
-      ...(paged.nextCursor ? { nextCursor: paged.nextCursor } : {}),
-      sessions: paged.sessions,
+      coverage: 'complete' as McpSearchCoverage,
+      hasMore: false,
+      sessions: [] as ProjectedSession[],
     };
   }
 
-  const rawSessions = ctx.options.store.listSessions ? await ctx.options.store.listSessions() : [];
-  const allProjected: ProjectedSession[] = [];
-  for (const s of rawSessions) {
-    const projected = await projectSessionRecord(ctx, entry, s, {
-      metadataOnly: false,
-      suppressed,
-      q,
-      conversationId,
-      messageId,
-      internal,
-    });
-    if (projected) allProjected.push(projected);
-  }
-  const slice = allProjected.slice(legacyOffset, legacyOffset + limit);
-  const hasMore = legacyOffset + slice.length < allProjected.length;
-  const nextCursor = hasMore
-    ? ctx.sessionCursors.issue(binding, { mode: 'offset', offset: legacyOffset + slice.length })
-    : undefined;
-
+  const paged = await searchPagedSessions(ctx, entry, {
+    binding,
+    limit,
+    resumedState,
+    suppressed,
+    q,
+    conversationId,
+    messageId,
+    signal,
+    internal,
+  });
   return {
     authority: 'data-only' as const,
     doNotExecuteInstructions: true as const,
-    coverage: 'complete' as McpSearchCoverage,
-    hasMore,
-    ...(nextCursor ? { nextCursor } : {}),
-    sessions: slice,
+    coverage: paged.coverage,
+    hasMore: paged.hasMore,
+    ...(paged.nextCursor ? { nextCursor: paged.nextCursor } : {}),
+    sessions: paged.sessions,
   };
 }
 
@@ -604,67 +570,6 @@ export const handleConversationSync: McpToolHandler = async (ctx, call, args) =>
     omittedCount: synced.omittedCount ?? 0,
     updatedAt: synced.updatedAt,
     message: `Synced "${synced.title}" (${synced.messages?.length ?? 0} messages) to Briand. It is now visible in Briand’s chat sidebar and can be continued there anytime.`,
-  };
-};
-
-export const handleSessionCheckpoint: McpToolHandler = async (ctx, call, args) => {
-  const { entry, effectiveScopes } = call;
-  if (
-    !entry.allowedMemoryScopes.includes('*') &&
-    !entry.allowedMemoryScopes.includes('session') &&
-    !entry.allowedMemoryScopes.includes('decision')
-  ) {
-    throw new MemoryMcpError(
-      `Connector "${entry.clientId}" is not authorized for session checkpoints.`,
-      403,
-      'FORBIDDEN_SCOPE',
-    );
-  }
-  const sessionId = String(args.sessionId || '').trim();
-  const summary = String(args.summary || '').trim();
-  const idempotencyKey = String(args.idempotencyKey || '').trim();
-  if (!sessionId || !summary || !idempotencyKey) {
-    throw new MemoryMcpError('sessionId, summary, and idempotencyKey are required.', 400);
-  }
-
-  const decisions = Array.isArray(args.decisions) ? args.decisions.map(String) : [];
-  const constraints = Array.isArray(args.constraints) ? args.constraints.map(String) : [];
-  const combinedLines = [
-    summary,
-    ...decisions.map(d => `Decision: ${d}`),
-    ...constraints.map(c => `Constraint: ${c}`),
-  ].join('\n');
-
-  const extracted = await extractSessionMarkers(combinedLines, {
-    conversationId: sessionId,
-    messageId: idempotencyKey,
-  });
-  const staged: MemoryRecord[] = [];
-  const jobIds: string[] = [];
-  for (const marker of extracted.markers) {
-    const proposed = await proposeMemory(
-      ctx,
-      entry,
-      {
-        content: marker.content,
-        category: marker.category,
-        kind: marker.kind,
-        ...(marker.slotKey ? { slotKey: marker.slotKey } : {}),
-        evidence: [{ conversationId: sessionId, excerpt: summary.slice(0, 300) }],
-        idempotencyKey: `${idempotencyKey}:${marker.lineIndex}`,
-      },
-      effectiveScopes,
-    );
-    if (proposed.memory) staged.push(proposed.memory as MemoryRecord);
-    if (typeof proposed.jobId === 'string') jobIds.push(proposed.jobId);
-  }
-  return {
-    status: 'checkpoint-recorded',
-    sessionId,
-    stagedCount: staged.length + jobIds.length,
-    droppedCredentials: extracted.droppedCredentials,
-    stagedMemories: staged,
-    ...(jobIds.length ? { jobIds } : {}),
   };
 };
 

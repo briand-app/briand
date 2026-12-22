@@ -1,18 +1,59 @@
 import assert from 'node:assert/strict';
 import test from 'node:test';
-import { STOCKS_PROTOCOL_URI } from '@briand/shared/starter-protocols';
 import { DATA_PROTOCOL_URI } from '@briand/shared/data-protocol';
-import { findModule } from '@briand/shared/module-directory';
+import { findModule, type ModuleCaptureHints } from '@briand/shared/module-directory';
+import type { ProtocolBundle } from '@briand/shared/record-schema';
+import { internalWorkspaceBundle } from '@briand/shared/workspace-protocol';
 import { CaptureService, isExcerptSupported, parseGeneratedJson, type CaptureInput } from './capture/index.js';
 import { validateRecordReferences } from './capture/links.js';
 import { isExplicitUpdateRequest } from './record-requests.js';
 import type { BackgroundDataOperation, BackgroundDataResult } from '@briand/shared/background-data';
+import { CANONICAL_STOCKS_PROTOCOL_URI } from './test-support/background-dwn-harness.js';
 import {
   createStubInference,
   createWorkspaceTestEnv,
   generateResult,
   until,
 } from './test-support/background-workspace-harness.js';
+
+const PRIVATE_HOLDINGS_URI = 'https://private.example/modules/holdings/v1';
+const PRIVATE_HOLDING_SCHEMA_URI = `${PRIVATE_HOLDINGS_URI}/schemas/holding`;
+
+function createPrivateHoldingsBundle(capture?: ModuleCaptureHints): ProtocolBundle {
+  return {
+    id: 'private-holdings',
+    label: 'Private Holdings',
+    description: 'Private imported stock holdings fixture.',
+    source: 'imported',
+    ...(capture ? { capture } : {}),
+    definition: {
+      module: PRIVATE_HOLDINGS_URI,
+      published: false,
+      types: {
+        holding: {
+          schema: PRIVATE_HOLDING_SCHEMA_URI,
+          dataFormats: ['application/json'],
+          encryptionRequired: true,
+        },
+      },
+      structure: { holding: {} },
+    },
+    schemas: {
+      [PRIVATE_HOLDING_SCHEMA_URI]: {
+        type: 'object',
+        additionalProperties: false,
+        required: ['symbol', 'status'],
+        properties: {
+          symbol: { type: 'string', minLength: 1 },
+          status: { type: 'string', enum: ['watching', 'holding', 'sold'] },
+          shares: { type: 'number', minimum: 0 },
+          averageCost: { type: 'number', minimum: 0 },
+          notes: { type: 'string' },
+        },
+      },
+    },
+  };
+}
 
 test('structured model output is read despite words after it or a dropped final bracket, and nothing else', () => {
   assert.deepEqual(parseGeneratedJson('```json\n{"a":1}\n```'), { a: 1 });
@@ -28,9 +69,19 @@ test('structured model output is read despite words after it or a dropped final 
   }
 });
 test('routine capture saves under consent, deduplicates across channels, and requires review for sensitive changes and edited drafts', async () => {
+  const imported = createPrivateHoldingsBundle({
+    identityFields: { holding: ['symbol'] },
+    sensitiveFields: ['shares', 'averageCost'],
+  });
   const env = await createWorkspaceTestEnv({
     prefix: 'capture',
     secret: 'test-capture-encryption-key-at-least-32-bytes',
+    resolveBundle: async (module, f) =>
+      module === PRIVATE_HOLDINGS_URI
+        ? imported
+        : (internalWorkspaceBundle(module) ??
+          (module === f.stockBundle.definition.module ? f.stockBundle : undefined) ??
+          findModule(module)?.bundle),
   });
   const { f, ledger, runner, workspace } = env;
   const dwn = env.dwn!;
@@ -40,7 +91,7 @@ test('routine capture saves under consent, deduplicates across channels, and req
       source,
       sourceId,
       text,
-      candidates: [{ module: STOCKS_PROTOCOL_URI, path: 'holding', data, excerpt: text, confidence: 0.99 }],
+      candidates: [{ module: PRIVATE_HOLDINGS_URI, path: 'holding', data, excerpt: text, confidence: 0.99 }],
     };
     const job = ledger.enqueue({
       ownerDid: f.owner.did.uri,
@@ -54,14 +105,7 @@ test('routine capture saves under consent, deduplicates across channels, and req
   };
   try {
     // Exercise the private import path, including issuer-defined matching and review hints.
-    const imported = {
-      ...f.stockBundle,
-      source: 'imported' as const,
-      capture: {
-        identityFields: { holding: ['symbol'] },
-        sensitiveFields: ['shares', 'averageCost'],
-      },
-    };
+    await f.approveModule(imported, 'delete');
     await capture.upsertModule(
       f.owner.did.uri,
       DATA_PROTOCOL_URI,
@@ -75,11 +119,12 @@ test('routine capture saves under consent, deduplicates across channels, and req
       'import-private-stocks',
     );
     assert.equal(
-      (await capture.directory(f.owner.did.uri)).find(module => module.bundle.definition.module === STOCKS_PROTOCOL_URI)
-        ?.bundle.source,
+      (await capture.directory(f.owner.did.uri)).find(
+        module => module.bundle.definition.module === PRIVATE_HOLDINGS_URI,
+      )?.bundle.source,
       'imported',
     );
-    await capture.setPolicy(f.owner.did.uri, STOCKS_PROTOCOL_URI, 'automatic', 'enable-stocks');
+    await capture.setPolicy(f.owner.did.uri, PRIVATE_HOLDINGS_URI, 'automatic', 'enable-stocks');
     runner.start();
     const first = submit('site-message-1', { symbol: 'EXAMPLE', status: 'watching' }, 'Add EXAMPLE to my watchlist.');
     await until(() => ledger.get(f.owner.did.uri, first.id).status === 'succeeded');
@@ -123,14 +168,14 @@ test('routine capture saves under consent, deduplicates across channels, and req
     ledger.resume(f.owner.did.uri, changed.id);
     runner.tick();
     await until(() => ledger.get(f.owner.did.uri, changed.id).status === 'succeeded');
-    await capture.setPolicy(f.owner.did.uri, STOCKS_PROTOCOL_URI, 'automatic', 'approve-new-fingerprint');
+    await capture.setPolicy(f.owner.did.uri, PRIVATE_HOLDINGS_URI, 'automatic', 'approve-new-fingerprint');
     const sensitive = submit(
       'site-message-2',
       { symbol: 'EXAMPLE', status: 'holding', shares: 2 },
       'I own 2 shares of EXAMPLE.',
     );
     await until(() => ledger.get(f.owner.did.uri, sensitive.id).status === 'waiting_review');
-    const before = await dwn.execute({ operation: 'query', module: STOCKS_PROTOCOL_URI, path: 'holding' });
+    const before = await dwn.execute({ operation: 'query', module: PRIVATE_HOLDINGS_URI, path: 'holding' });
     assert.equal(before.records?.length, 1);
     assert.equal(before.records?.[0].data.status, 'watching');
     const review = (await capture.reviews(f.owner.did.uri)).find(review => review.jobId === sensitive.id)!;
@@ -143,7 +188,7 @@ test('routine capture saves under consent, deduplicates across channels, and req
     ledger.resume(f.owner.did.uri, sensitive.id);
     runner.tick();
     await until(() => ledger.get(f.owner.did.uri, sensitive.id).status === 'succeeded');
-    const after = await dwn.execute({ operation: 'query', module: STOCKS_PROTOCOL_URI, path: 'holding' });
+    const after = await dwn.execute({ operation: 'query', module: PRIVATE_HOLDINGS_URI, path: 'holding' });
     assert.equal(after.records?.length, 1);
     assert.equal(after.records?.[0].data.shares, 5, 'User-edited review replaces the earlier resolved draft');
     assert.equal(after.records?.[0].id, before.records?.[0].id);
@@ -158,7 +203,7 @@ test('routine capture saves under consent, deduplicates across channels, and req
     });
     runner.tick();
     await until(() => ledger.get(f.owner.did.uri, undo.id).status === 'succeeded');
-    assert.deepEqual((await capture.records(f.owner.did.uri, STOCKS_PROTOCOL_URI, 'holding'))[0].data, {
+    assert.deepEqual((await capture.records(f.owner.did.uri, PRIVATE_HOLDINGS_URI, 'holding'))[0].data, {
       symbol: 'EXAMPLE',
       status: 'watching',
     });
@@ -174,7 +219,7 @@ test('routine capture saves under consent, deduplicates across channels, and req
     });
     runner.tick();
     await until(() => ledger.get(f.owner.did.uri, remove.id).status === 'succeeded');
-    assert.equal((await capture.records(f.owner.did.uri, STOCKS_PROTOCOL_URI, 'holding')).length, 1);
+    assert.equal((await capture.records(f.owner.did.uri, PRIVATE_HOLDINGS_URI, 'holding')).length, 1);
     assert.ok(
       (await capture.receipts(f.owner.did.uri)).find(item => item.operationId === freshReceipt.operationId)?.undoneAt,
     );
@@ -185,14 +230,14 @@ test('routine capture saves under consent, deduplicates across channels, and req
     const keptRecord = (
       await dwn.execute({
         operation: 'query',
-        module: STOCKS_PROTOCOL_URI,
+        module: PRIVATE_HOLDINGS_URI,
         path: 'holding',
         recordId: keptReceipt.recordId,
       })
     ).records![0];
     await dwn.execute({
       operation: 'commit',
-      module: STOCKS_PROTOCOL_URI,
+      module: PRIVATE_HOLDINGS_URI,
       path: 'holding',
       operationId: 'edit-kept',
       recordId: keptReceipt.recordId,
@@ -211,14 +256,14 @@ test('routine capture saves under consent, deduplicates across channels, and req
     assert.equal(ledger.get(f.owner.did.uri, lateUndo.id).error?.code, 'UNDO_RECORD_CHANGED');
     await dwn.execute({
       operation: 'commit',
-      module: STOCKS_PROTOCOL_URI,
+      module: PRIVATE_HOLDINGS_URI,
       path: 'holding',
       operationId: 'conflict-a',
       data: { symbol: 'DUPLICATE', status: 'watching', notes: 'First' },
     });
     const secondMatch = await dwn.execute({
       operation: 'commit',
-      module: STOCKS_PROTOCOL_URI,
+      module: PRIVATE_HOLDINGS_URI,
       path: 'holding',
       operationId: 'conflict-b',
       data: { symbol: 'DUPLICATE', status: 'watching', notes: 'Second' },
@@ -242,16 +287,16 @@ test('routine capture saves under consent, deduplicates across channels, and req
     ledger.resume(f.owner.did.uri, conflicted.id);
     runner.tick();
     await until(() => ledger.get(f.owner.did.uri, conflicted.id).status === 'succeeded');
-    const resolved = (await capture.records(f.owner.did.uri, STOCKS_PROTOCOL_URI, 'holding')).filter(
+    const resolved = (await capture.records(f.owner.did.uri, PRIVATE_HOLDINGS_URI, 'holding')).filter(
       record => record.data.symbol === 'DUPLICATE',
     );
     assert.equal(resolved.find(record => record.id === secondMatch.recordId)?.data.notes, 'Updated note');
     assert.equal(resolved.find(record => record.id !== secondMatch.recordId)?.data.notes, 'First');
-    await capture.setPolicy(f.owner.did.uri, STOCKS_PROTOCOL_URI, 'disabled', 'disable-stocks');
+    await capture.setPolicy(f.owner.did.uri, PRIVATE_HOLDINGS_URI, 'disabled', 'disable-stocks');
     const disabled = submit('site-message-3', { symbol: 'ANOTHER', status: 'watching' }, 'Watch ANOTHER.');
     await until(() => ledger.get(f.owner.did.uri, disabled.id).status === 'succeeded');
     assert.equal(
-      (await dwn.execute({ operation: 'query', module: STOCKS_PROTOCOL_URI, path: 'holding' })).records?.length,
+      (await dwn.execute({ operation: 'query', module: PRIVATE_HOLDINGS_URI, path: 'holding' })).records?.length,
       4,
     );
   } finally {
@@ -321,10 +366,20 @@ test('a newly recognized module opens review and can opt into routine saving whi
 });
 
 test('a request with several records waits once, so the owner can review them together', async () => {
-  const env = await createWorkspaceTestEnv({ prefix: 'batch' });
+  const imported = createPrivateHoldingsBundle({ sensitiveFields: ['shares'] });
+  const env = await createWorkspaceTestEnv({
+    prefix: 'batch',
+    resolveBundle: async (module, f) =>
+      module === PRIVATE_HOLDINGS_URI
+        ? imported
+        : (internalWorkspaceBundle(module) ??
+          (module === f.stockBundle.definition.module ? f.stockBundle : undefined) ??
+          findModule(module)?.bundle),
+  });
   const { f, owner, ledger, runner, workspace } = env;
   const capture = workspace.capture;
   try {
+    await f.approveModule(imported, 'delete');
     await capture.upsertModule(
       owner,
       DATA_PROTOCOL_URI,
@@ -332,7 +387,7 @@ test('a request with several records waits once, so the owner can review them to
       'private-stock-fixture',
       {
         key: 'private-stock-fixture',
-        value: { ...f.stockBundle, source: 'imported', capture: { sensitiveFields: ['shares'] } },
+        value: imported,
         updatedAt: new Date().toISOString(),
       },
       'import-private-stocks',
@@ -349,7 +404,7 @@ test('a request with several records waits once, so the owner can review them to
       sourceId: 'three-holdings',
       text,
       candidates: holdings.map(([symbol, shares]) => ({
-        module: STOCKS_PROTOCOL_URI,
+        module: PRIVATE_HOLDINGS_URI,
         path: 'holding',
         data: { symbol, status: 'holding', shares },
         excerpt: text,
@@ -384,7 +439,7 @@ test('a request with several records waits once, so the owner can review them to
     ledger.resume(owner, job.id);
     runner.tick();
     await until(() => ledger.get(owner, job.id).status === 'succeeded');
-    const saved = (await capture.records(owner, STOCKS_PROTOCOL_URI, 'holding'))
+    const saved = (await capture.records(owner, PRIVATE_HOLDINGS_URI, 'holding'))
       .map(record => [record.data.symbol, record.data.shares])
       .sort();
     assert.deepEqual(saved, [
@@ -402,9 +457,16 @@ test('saving a request’s records survives one decision failing, and a request 
     writing = 0,
     mostAtOnce = 0,
     reads = 0;
+  const imported = createPrivateHoldingsBundle({ sensitiveFields: ['shares'] });
   const env = await createWorkspaceTestEnv({
     prefix: 'decide',
     workspace: { decidedGraceMs: 0 },
+    resolveBundle: async (module, f) =>
+      module === PRIVATE_HOLDINGS_URI
+        ? imported
+        : (internalWorkspaceBundle(module) ??
+          (module === f.stockBundle.definition.module ? f.stockBundle : undefined) ??
+          findModule(module)?.bundle),
     executeBackgroundData: async (_owner, op, options, fallback) => {
       const review = 'path' in op && op.path === 'review';
       if (review && op.operation === 'query') reads++;
@@ -427,7 +489,7 @@ test('saving a request’s records survives one decision failing, and a request 
   const capture = workspace.capture;
   const holdings = (prefix: string) =>
     ['A', 'B', 'C', 'D', 'E'].map((letter, index) => ({
-      module: STOCKS_PROTOCOL_URI,
+      module: PRIVATE_HOLDINGS_URI,
       path: 'holding',
       data: { symbol: prefix + letter, status: 'holding', shares: index + 1 },
       excerpt: 'My holdings.',
@@ -436,8 +498,9 @@ test('saving a request’s records survives one decision failing, and a request 
   const waitingReviews = async (jobId: string) =>
     (await workspace.reviews(owner)).filter(review => review.jobId === jobId && review.status === 'pending');
   const saved = async () =>
-    (await capture.records(owner, STOCKS_PROTOCOL_URI, 'holding')).map(record => String(record.data.symbol)).sort();
+    (await capture.records(owner, PRIVATE_HOLDINGS_URI, 'holding')).map(record => String(record.data.symbol)).sort();
   try {
+    await f.approveModule(imported, 'delete');
     await capture.upsertModule(
       owner,
       DATA_PROTOCOL_URI,
@@ -445,7 +508,7 @@ test('saving a request’s records survives one decision failing, and a request 
       'private-stock-fixture',
       {
         key: 'private-stock-fixture',
-        value: { ...f.stockBundle, source: 'imported', capture: { sensitiveFields: ['shares'] } },
+        value: imported,
         updatedAt: new Date().toISOString(),
       },
       'import-private-stocks',
@@ -619,9 +682,9 @@ test('the Inbox lists come from memory: read once, then kept current by Briand�
     createdAt: '2026-11-19T00:00:00Z',
     candidate: {
       id,
-      module: STOCKS_PROTOCOL_URI,
-      path: 'holding',
-      data: { symbol: id },
+      module: CANONICAL_STOCKS_PROTOCOL_URI,
+      path: 'watchlist',
+      data: { name: id },
       confidence: 1,
       ambiguous: false,
       evidence: { source: 'site', sourceId: 's', excerpt: '' },
@@ -966,7 +1029,19 @@ test('isExplicitUpdateRequest recognizes explicit record update intents and igno
 });
 
 test('CaptureService batches multi-record safety checks into 1 call, honors preVetted, and persists before diffs and validationIssues on reviews', async () => {
-  const env = await createWorkspaceTestEnv({ prefix: 'batch-safety' });
+  const imported = createPrivateHoldingsBundle({
+    identityFields: { holding: ['symbol'] },
+    sensitiveFields: ['shares'],
+  });
+  const env = await createWorkspaceTestEnv({
+    prefix: 'batch-safety',
+    resolveBundle: async (module, f) =>
+      module === PRIVATE_HOLDINGS_URI
+        ? imported
+        : (internalWorkspaceBundle(module) ??
+          (module === f.stockBundle.definition.module ? f.stockBundle : undefined) ??
+          findModule(module)?.bundle),
+  });
   const { f, owner, ledger, runner } = env;
   const dwn = env.dwn!;
   const safetyCalls: Array<{ stage: string; content: unknown }> = [];
@@ -992,6 +1067,7 @@ test('CaptureService batches multi-record safety checks into 1 call, honors preV
     capture.run(input, context, { directRequest: true, preVetted: preVettedFlag }),
   );
   try {
+    await f.approveModule(imported, 'delete');
     await capture.upsertModule(
       owner,
       DATA_PROTOCOL_URI,
@@ -999,11 +1075,7 @@ test('CaptureService batches multi-record safety checks into 1 call, honors preV
       'private-stock-fixture',
       {
         key: 'private-stock-fixture',
-        value: {
-          ...f.stockBundle,
-          source: 'imported',
-          capture: { identityFields: { holding: ['symbol'] }, sensitiveFields: ['shares'] },
-        },
+        value: imported,
         updatedAt: new Date().toISOString(),
       },
       'import-batch-safety',
@@ -1021,7 +1093,7 @@ test('CaptureService batches multi-record safety checks into 1 call, honors preV
         sourceId: 'batch-five',
         text: 'Watch AAA, BBB, CCC, DDD, EEE.',
         candidates: ['AAA', 'BBB', 'CCC', 'DDD', 'EEE'].map(symbol => ({
-          module: STOCKS_PROTOCOL_URI,
+          module: PRIVATE_HOLDINGS_URI,
           path: 'holding',
           data: { symbol, status: 'watching' },
           excerpt: 'Watch AAA, BBB, CCC, DDD, EEE.',
@@ -1047,7 +1119,7 @@ test('CaptureService batches multi-record safety checks into 1 call, honors preV
         sourceId: 'prevetted-1',
         text: 'Watch FFF, GGG.',
         candidates: ['FFF', 'GGG'].map(symbol => ({
-          module: STOCKS_PROTOCOL_URI,
+          module: PRIVATE_HOLDINGS_URI,
           path: 'holding',
           data: { symbol, status: 'watching' },
           excerpt: 'Watch FFF, GGG.',
@@ -1073,7 +1145,7 @@ test('CaptureService batches multi-record safety checks into 1 call, honors preV
         text: 'I now own 10 shares of AAA.',
         candidates: [
           {
-            module: STOCKS_PROTOCOL_URI,
+            module: PRIVATE_HOLDINGS_URI,
             path: 'holding',
             data: { symbol: 'AAA', status: 'holding', shares: 10 },
             excerpt: 'I now own 10 shares of AAA.',
@@ -1100,7 +1172,7 @@ test('CaptureService batches multi-record safety checks into 1 call, honors preV
         text: 'Save bad holding.',
         candidates: [
           {
-            module: STOCKS_PROTOCOL_URI,
+            module: PRIVATE_HOLDINGS_URI,
             path: 'holding',
             data: { symbol: 'ZZZ', status: 'invalid-enum-value' },
             excerpt: 'Save bad holding.',

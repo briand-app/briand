@@ -10,7 +10,6 @@ import {
   DelegatedConnectorMcpStore,
   DelegatedDwnSessionPool,
   type EnclaveDelegatedReadExecutor,
-  LEGACY_TELEMETRY_HEARTBEAT_MS,
   PersistentMcpStagingStore,
 } from '../delegated-dwn-store.js';
 import { MemoryMcpServer } from '../mcp-server.js';
@@ -30,8 +29,6 @@ export interface RemoteMcpRouterOptions {
   enclaveReadExecutor?: EnclaveDelegatedReadExecutor;
   isAllowedOrigin?: (origin: string) => boolean;
   onStateDirty?: () => void;
-  syntheticSmokeActors?: readonly string[];
-  telemetryHeartbeatMs?: number;
   now?: () => number;
 }
 
@@ -68,7 +65,6 @@ export class RemoteMcpBridgeRegistry {
   private readonly connectorServers = new Map<string, MemoryMcpServer>();
   private readonly unsubscribeRevoke: () => void;
   private readonly unsubscribeConsentChange: () => void;
-  private readonly telemetryTimer?: NodeJS.Timeout;
 
   constructor(
     private readonly oauthIssuer: OAuthIssuer,
@@ -83,7 +79,6 @@ export class RemoteMcpBridgeRegistry {
       background?: BackgroundWorkspace;
       semanticIndex?: MemorySemanticIndex;
       onStateDirty?: () => void;
-      telemetryHeartbeatMs?: number;
       now?: () => number;
     },
   ) {
@@ -95,18 +90,6 @@ export class RemoteMcpBridgeRegistry {
       onStateDirty: poolOptions?.onStateDirty,
       handleSecret: oauthIssuer.deriveSecret('briand-mcp-search-handles-v1'),
     });
-    this.staging.recordTelemetryObservation();
-    const heartbeatMs = poolOptions?.telemetryHeartbeatMs ?? LEGACY_TELEMETRY_HEARTBEAT_MS;
-    if (heartbeatMs > 0) {
-      this.telemetryTimer = setInterval(() => {
-        try {
-          this.staging.recordTelemetryObservation();
-        } catch {
-          // Best-effort heartbeat; next interval or traffic will retry.
-        }
-      }, heartbeatMs);
-      this.telemetryTimer.unref?.();
-    }
     this.sessionPool = new DelegatedDwnSessionPool({
       defaultDwnEndpoints: poolOptions?.defaultDwnEndpoints,
       production: oauthIssuer.production,
@@ -175,7 +158,6 @@ export class RemoteMcpBridgeRegistry {
   }
 
   async close(): Promise<void> {
-    if (this.telemetryTimer) clearInterval(this.telemetryTimer);
     this.unsubscribeRevoke();
     this.unsubscribeConsentChange();
     await this.sessionPool.close();

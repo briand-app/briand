@@ -48,8 +48,6 @@ async function setupConnectorsMock(page: Page) {
       verifiedOrigin: 'https://claude.ai',
       allowedProtocols: ['https://briand.app/modules/briand/v1', 'https://enbox.id/protocols/home-inventory/v1'],
       allowedMemoryScopes: ['decision', 'preference', 'session'],
-      allowedCapabilities: ['inference', 'validator'],
-      fidesPolicy: { allowWithPrivateDwnTaint: true, taintAdded: ['untrusted-external'] },
       grantGeneration: 1,
       defaultTtlSeconds: 300,
       createdAt: ts,
@@ -64,8 +62,6 @@ async function setupConnectorsMock(page: Page) {
       displayName: 'Claude Code',
       allowedProtocols: ['https://briand.app/modules/briand/v1'],
       allowedMemoryScopes: ['fact'],
-      allowedCapabilities: ['inference'],
-      fidesPolicy: { allowWithPrivateDwnTaint: true, taintAdded: ['untrusted-external'] },
       grantGeneration: 1,
       defaultTtlSeconds: 300,
       createdAt: ts,
@@ -258,6 +254,14 @@ test('Connected tools panel renders credential-free OAuth setup and warns before
   const html = await panel.innerHTML();
   expect(html).not.toContain('/mcp/c/');
   expect(html).not.toContain('enbox_mcp_');
+
+  // Opening a connected tool's Setup link uses the public OAuth setup bundle without calling POST /connectors/:id/token
+  const verifiedCard = panel.getByTestId('connector-card-cimd-claude.ai-11223344');
+  await verifiedCard.getByRole('button', { name: 'Setup link' }).click();
+  await expect(panel.getByTestId('connector-setup-card')).toBeVisible();
+  await expect(panel.getByTestId('connector-setup-card').getByLabel('Briand MCP URL')).toHaveValue(
+    'https://api.briand.app/mcp',
+  );
 
   // Short instructions copy button lives alongside SKILL.md actions and stays <= 1,500 chars
   await page.context().grantPermissions(['clipboard-read', 'clipboard-write']);

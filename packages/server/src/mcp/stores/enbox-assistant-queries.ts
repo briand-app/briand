@@ -11,7 +11,7 @@ import {
 import { ASSISTANT_PROTOCOL_URI, AssistantProtocol } from '@briand/shared/protocol';
 import { canonicalJson, isRecord } from '@briand/shared/record-schema';
 import type { SessionSnapshot } from '@briand/shared/session-crdt';
-import { PROFILE_PROTOCOL_URI } from '@briand/shared/starter-protocols';
+import { PROFILE_PROTOCOL_URI } from '@briand/shared/module-directory';
 import { iterateRecordPage } from '@briand/shared/typed-module';
 import {
   MemoryMcpError,

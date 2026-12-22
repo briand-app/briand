@@ -30,13 +30,7 @@ import {
 
 const PRIVATE_LIST_TTL_MS = 120_000;
 
-export type McpRequestDispatcher = (
-  req: Request,
-  res: Response,
-  token: string,
-  baseUrl: string,
-  dispatchOptions?: { onVerified?: (entry: ConnectorRegistrationEntry) => void },
-) => Promise<Response>;
+export type McpRequestDispatcher = (req: Request, res: Response, token: string, baseUrl: string) => Promise<Response>;
 
 interface McpDispatcherDeps {
   options: RemoteMcpRouterOptions;
@@ -260,49 +254,6 @@ function validateMcpHeadersAndVersion(
   }
 
   return { ok: true, stateless, registeredClient };
-}
-
-/**
- * Isolate legacy non-RPC compatibility format (`{ tool: string, arguments?: object }`)
- * strictly from JSON-RPC dispatch so unknown RPC methods can never invoke tools.
- */
-async function handleCompatToolCall(
-  res: Response,
-  registry: RemoteMcpBridgeRegistry,
-  connectorEntry: ConnectorRegistrationEntry,
-  expectedGrantGeneration: number,
-  grantedScopes: string[],
-  body: Record<string, unknown>,
-): Promise<Response> {
-  const isCompatToolCall =
-    body.jsonrpc === undefined &&
-    body.method === undefined &&
-    typeof body.tool === 'string' &&
-    body.tool.trim().length > 0;
-  if (!isCompatToolCall) {
-    return res.status(400).json({
-      error: 'invalid_request',
-      error_description: 'Expected a JSON-RPC 2.0 request.',
-    });
-  }
-  const compatTool = String(body.tool).trim();
-  const compatArgs = isRecord(body.arguments) ? body.arguments : {};
-  const mcpServer = await registry.getServerForConnector(connectorEntry.ownerDid, connectorEntry.entryId);
-  const controller = new AbortController();
-  const onClose = () => {
-    if (!res.writableEnded) controller.abort();
-  };
-  res.on('close', onClose);
-  try {
-    const output = await mcpServer.callTool(compatTool, compatArgs, {
-      expectedGrantGeneration,
-      grantedScopes,
-      signal: controller.signal,
-    });
-    return res.json(output);
-  } finally {
-    res.off('close', onClose);
-  }
 }
 
 async function handleTasksMethod(
@@ -624,7 +575,7 @@ async function dispatchJsonRpcMethod(rpc: McpRpcCallContext, method: string): Pr
 export function createMcpRequestDispatcher(deps: McpDispatcherDeps): McpRequestDispatcher {
   const { options, oauthIssuer, registry, http } = deps;
 
-  return async (req, res, token, baseUrl, dispatchOptions) => {
+  return async (req, res, token, baseUrl) => {
     if (!http.applyMcpCorsAndCheckOrigin(req, res)) {
       return res.status(403).json({
         error: 'invalid_origin',
@@ -633,7 +584,6 @@ export function createMcpRequestDispatcher(deps: McpDispatcherDeps): McpRequestD
     }
     const expectedResource = `${baseUrl}/mcp`;
     const { claims, connectorEntry } = await oauthIssuer.verifyAccessToken(token, expectedResource);
-    dispatchOptions?.onVerified?.(connectorEntry);
     http.checkMcpRateLimit(`mcp-conn:${connectorEntry.entryId}`, 120);
     http.checkMcpRateLimit(`mcp-owner:${connectorEntry.ownerDid}`, 300);
 
@@ -666,7 +616,10 @@ export function createMcpRequestDispatcher(deps: McpDispatcherDeps): McpRequestD
       .filter(Boolean);
 
     if (!isJsonRpc) {
-      return handleCompatToolCall(res, registry, connectorEntry, claims.grant_generation, grantedScopes, body);
+      return res.status(400).json({
+        error: 'invalid_request',
+        error_description: 'Expected a JSON-RPC 2.0 request.',
+      });
     }
     if (!method) {
       return res.status(400).json(rpcError(requestId, -32600, 'JSON-RPC method is required.'));

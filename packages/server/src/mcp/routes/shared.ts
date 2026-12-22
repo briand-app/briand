@@ -7,10 +7,9 @@ import {
   type RegisteredOAuthClient,
 } from '../../wallet-oauth/connect-controller.js';
 import type { OAuthIssuer } from '../../wallet-oauth/oidc-issuer.js';
-import type { LegacyMcpTrafficClass, LegacyMcpUrlRouteKind } from '../delegated-dwn-store.js';
 import { MemoryMcpError } from '../mcp-server.js';
 import { formatRedirectHost, renderOAuthErrorHtml } from '../oauth-consent-pages.js';
-import type { RemoteMcpBridgeRegistry, RemoteMcpRouterOptions } from './registry.js';
+import type { RemoteMcpRouterOptions } from './registry.js';
 
 /** Handshake versions we answer on initialize; 2026-07-28 clients instead send their version on every request. */
 export const HANDSHAKE_MCP_VERSIONS = ['2024-11-05', '2025-03-26', '2025-06-18', '2025-11-25'];
@@ -527,36 +526,9 @@ export interface McpHttpContext {
     fallbackMessage?: string,
   ) => Response;
   mcpJsonMiddleware: express.RequestHandler;
-  recordLegacyHit: (
-    entry: Pick<ConnectorRegistrationEntry, 'entryId' | 'ownerDid' | 'clientId'> | undefined,
-    routeKind: LegacyMcpUrlRouteKind,
-  ) => void;
 }
 
-export function createMcpHttpContext(
-  options: RemoteMcpRouterOptions,
-  registry: RemoteMcpBridgeRegistry,
-): McpHttpContext {
-  const syntheticActorSet = new Set(
-    (options.syntheticSmokeActors ?? (process.env.BRIAND_SYNTHETIC_SMOKE_ACTORS || '').split(/[\s,]+/))
-      .map(s => s.trim())
-      .filter(Boolean),
-  );
-  // Classify traffic as synthetic ONLY for positively authenticated, explicitly allowlisted actors.
-  // Never trust HTTP headers, User-Agent, query params, or connector displayName.
-  const classifyLegacyTraffic = (
-    entry?: Pick<ConnectorRegistrationEntry, 'ownerDid' | 'clientId'>,
-  ): LegacyMcpTrafficClass => {
-    if (!entry) return 'real';
-    return syntheticActorSet.has(entry.ownerDid) || syntheticActorSet.has(entry.clientId) ? 'synthetic' : 'real';
-  };
-  const recordLegacyHit = (
-    entry: Pick<ConnectorRegistrationEntry, 'entryId' | 'ownerDid' | 'clientId'> | undefined,
-    routeKind: LegacyMcpUrlRouteKind,
-  ) => {
-    registry.staging.recordLegacyUrlUsage(entry?.entryId || 'unauthenticated', routeKind, classifyLegacyTraffic(entry));
-  };
-
+export function createMcpHttpContext(options: RemoteMcpRouterOptions): McpHttpContext {
   const assertBrowserOrigin = (req: Request): void => {
     const reqOrigin = req.headers.origin;
     if (reqOrigin !== undefined) {
@@ -581,6 +553,5 @@ export function createMcpHttpContext(
     applyMcpCorsAndCheckOrigin,
     sendMcpErrorResponse: createMcpErrorResponder(applyMcpCorsAndCheckOrigin),
     mcpJsonMiddleware: createMcpJsonMiddleware(applyMcpCorsAndCheckOrigin),
-    recordLegacyHit,
   };
 }

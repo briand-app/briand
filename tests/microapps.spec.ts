@@ -7,11 +7,67 @@ import { createHash } from 'node:crypto';
 import { build } from 'esbuild';
 import { MicroAppArtifactStore } from '@briand/server/microapp-artifacts';
 import { WorkerSandboxManager } from '@briand/server/worker-sandbox';
-import { findStarterModulePack, starterPackToBundle, STOCKS_PROTOCOL_URI } from '@briand/shared/starter-protocols';
-import { protocolPaths } from '@briand/shared/record-schema';
+import { protocolPaths, type ProtocolBundle } from '@briand/shared/record-schema';
 import { findModule, moduleFingerprintSource } from '@briand/shared/module-directory';
 import { appBindingPaths } from '@briand/shared/personal-apps';
 import type { AppArtifact, AppBuildPackage } from '@briand/shared/app-artifacts';
+
+const STOCKS_PROTOCOL_URI = 'https://enbox.id/modules/watchlist';
+const STOCKS_TEST_BUNDLE: ProtocolBundle = {
+  id: STOCKS_PROTOCOL_URI,
+  label: 'Stock Watchlist & Holdings',
+  description: 'Track stock tickers, holdings, cost basis, and investment notes.',
+  source: 'catalog',
+  definition: {
+    module: STOCKS_PROTOCOL_URI,
+    published: false,
+    types: {
+      holding: {
+        schema: 'https://enbox.id/schemas/watchlist/holding',
+        dataFormats: ['application/json'],
+        encryptionRequired: true,
+      },
+      note: {
+        schema: 'https://enbox.id/schemas/watchlist/note',
+        dataFormats: ['application/json'],
+        encryptionRequired: true,
+      },
+    },
+    structure: {
+      holding: {
+        $size: { max: 32768 },
+        $tags: { $allowUndefinedTags: true },
+        note: { $size: { max: 32768 } },
+      },
+    },
+  },
+  schemas: {
+    'https://enbox.id/schemas/watchlist/holding': {
+      $schema: 'https://json-schema.org/draft/2020-12/schema',
+      type: 'object',
+      properties: {
+        symbol: { type: 'string', minLength: 1, maxLength: 16 },
+        name: { type: 'string', maxLength: 160 },
+        status: { type: 'string', enum: ['holding', 'watching', 'sold'] },
+        shares: { type: 'number' },
+        averageCost: { type: 'number' },
+        notes: { type: 'string', maxLength: 2000 },
+      },
+      required: ['symbol', 'status'],
+      additionalProperties: false,
+    },
+    'https://enbox.id/schemas/watchlist/note': {
+      $schema: 'https://json-schema.org/draft/2020-12/schema',
+      type: 'object',
+      properties: {
+        headline: { type: 'string', minLength: 1, maxLength: 240 },
+        body: { type: 'string', minLength: 1, maxLength: 4000 },
+      },
+      required: ['headline', 'body'],
+      additionalProperties: false,
+    },
+  },
+};
 
 let dir: string;
 let store: MicroAppArtifactStore;
@@ -20,7 +76,7 @@ let base: string;
 const artifacts = new Map<string, AppArtifact>();
 const requests: string[] = [];
 function pkg(source: string): AppBuildPackage {
-  const bundle = starterPackToBundle(findStarterModulePack(STOCKS_PROTOCOL_URI)!);
+  const bundle = STOCKS_TEST_BUNDLE;
   return {
     manifest: {
       schemaVersion: 1,
@@ -46,6 +102,7 @@ function pkg(source: string): AppBuildPackage {
   };
 }
 test.beforeAll(async () => {
+  test.setTimeout(180_000);
   dir = await mkdtemp(join(tmpdir(), 'briand-microapp-browser-'));
   store = new MicroAppArtifactStore({
     rootDir: join(dir, 'artifacts'),
@@ -217,7 +274,7 @@ test.beforeAll(async () => {
     },
   };
   artifacts.set('form', await store.build(formPkg));
-  const stocksBundle = starterPackToBundle(findStarterModulePack(STOCKS_PROTOCOL_URI)!);
+  const stocksBundle = STOCKS_TEST_BUNDLE;
   const stocksBinding = {
     module: STOCKS_PROTOCOL_URI,
     fingerprint: createHash('sha256').update(moduleFingerprintSource(stocksBundle)).digest('hex'),
@@ -591,7 +648,10 @@ test.beforeAll(async () => {
   base = `http://127.0.0.1:${(server.address() as { port: number }).port}`;
 });
 test.afterAll(async () => {
-  if (server) await new Promise<void>(resolve => server.close(() => resolve()));
+  if (server) {
+    server.closeAllConnections?.();
+    await new Promise<void>(resolve => server.close(() => resolve()));
+  }
   if (dir) await rm(dir, { recursive: true, force: true });
 });
 

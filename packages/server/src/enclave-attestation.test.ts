@@ -9,7 +9,7 @@ import {
   SoftwareEnclaveAttestationProvider,
   type EnclaveAttestationDocument,
 } from '@briand/shared/enclave-attestation';
-import { BrowserWorkersClient } from '@briand/web/workers-client';
+import { BrowserEnclaveClient } from '@briand/web/enclave-client';
 
 async function generateP256PublicJwk(): Promise<JsonWebKey> {
   const pair = (await crypto.subtle.generateKey({ name: 'ECDH', namedCurve: 'P-256' }, true, [
@@ -150,7 +150,7 @@ test('SoftwareEnclaveAttestationProvider & DefaultEnclaveAttestationVerifier enf
   assert.equal(verifiedNitro.format, 'aws-nitro-nsm-v1');
 });
 
-test('EnclaveKeyPinRegistry & BrowserWorkersClient defeat post-TOFU Gateway enclave key substitution', async () => {
+test('EnclaveKeyPinRegistry & BrowserEnclaveClient defeat post-TOFU Gateway enclave key substitution', async () => {
   const ownerDid = 'did:dht:alice-pinning-owner';
   const expectedHash = await ownerDidHash(ownerDid);
 
@@ -180,12 +180,11 @@ test('EnclaveKeyPinRegistry & BrowserWorkersClient defeat post-TOFU Gateway encl
   let serveMitmKey = false;
   const pins = new EnclaveKeyPinRegistry();
   const clientWith = (enclavePinRegistry: EnclaveKeyPinRegistry) =>
-    new BrowserWorkersClient({
+    new BrowserEnclaveClient({
       requireEnclaveAttestation: true,
       enclavePinRegistry,
       browserData: {
         getSnapshot: () => ({ phase: 'connected', did: ownerDid }),
-        createDurable: async () => ({ id: 'mem-1' }) as any,
       },
       async apiCall(path) {
         const currentMachine = serveMitmKey
@@ -214,13 +213,9 @@ test('EnclaveKeyPinRegistry & BrowserWorkersClient defeat post-TOFU Gateway encl
               enclaveAttestation: genuineAttestation,
             };
 
-        if (path === '/fleet/status') {
+        if (path === '/background/machine/status') {
           return {
             machine: currentMachine,
-            cost: {},
-            workers: [],
-            workflows: [],
-            recentCapabilityCalls: [],
           } as any;
         }
         throw new Error(`Unexpected path: ${path}`);
@@ -228,20 +223,20 @@ test('EnclaveKeyPinRegistry & BrowserWorkersClient defeat post-TOFU Gateway encl
     });
 
   // 1. The first status read verifies the genuine attestation and pins `vm-pinned-1`
-  const workersClient = clientWith(pins);
-  await workersClient.getStatus();
+  const enclaveClient = clientWith(pins);
+  await enclaveClient.getMachineStatus();
   assert.equal(pins.getPin('vm-pinned-1')?.enclaveKeyThumbprint, await computeP256JwkThumbprint(genuineEnclavePub));
 
   // 2. Post-TOFU MITM key swap on `vm-pinned-1` is immediately rejected with EnclaveKeyPinMismatchError
   serveMitmKey = true;
   await assert.rejects(
-    () => workersClient.getStatus(),
+    () => enclaveClient.getMachineStatus(),
     (err: unknown) => err instanceof EnclaveKeyPinMismatchError && err.code === 'ENCLAVE_KEY_PIN_MISMATCH',
   );
 
   // 3. Pins last for one page load: a fresh page trusts (and pins) the key it first sees
   const freshPins = new EnclaveKeyPinRegistry();
-  await clientWith(freshPins).getStatus();
+  await clientWith(freshPins).getMachineStatus();
   assert.equal(freshPins.getPin('vm-pinned-1')?.enclaveKeyThumbprint, await computeP256JwkThumbprint(mitmEnclavePub));
 
   // 4. Direct EnclaveKeyPinRegistry check rejects mismatched enclavePublicKeyJwk vs attestation

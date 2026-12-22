@@ -8,8 +8,8 @@ import { DATA_PROTOCOL_URI } from '@briand/shared/data-protocol';
 import { ASSISTANT_PROTOCOL_URI } from '@briand/shared/protocol';
 import { isReservedModule } from '@briand/shared/reserved-modules';
 import express, { type Request, type Router } from 'express';
+import { TurnError } from '../../http-error.js';
 import type { InferenceAuth } from '../../inference-auth.js';
-import { TurnError } from '../../inference-turns.js';
 import { MINIMAL_INITIAL_OAUTH_SCOPES, OAuthEnrollmentError } from '../../wallet-oauth/connect-controller.js';
 import type { OAuthIssuer } from '../../wallet-oauth/oidc-issuer.js';
 import { WalletConnectError } from '../../wallet-oauth/wallet-transactions.js';
@@ -324,22 +324,6 @@ function registerEnrollmentRoutes(
 function registerConnectorManagementRoutes(router: Router, deps: ConnectorApiDeps): void {
   const { options, auth, oauthIssuer, registry } = deps;
 
-  router.post('/:entryId/token', async (req, res, next) => {
-    try {
-      const ownerDid = await auth.requireManagement(req, { fresh: true });
-      const baseUrl = resolveSafeBaseUrl(oauthIssuer, req);
-      const entryId = String(req.params.entryId || '').trim();
-      const entry = oauthIssuer.connectController.getConnectorById(entryId);
-      if (!entry || entry.ownerDid !== ownerDid || entry.revokedAt) {
-        throw new TurnError(404, 'Active connector registration entry not found.');
-      }
-      const connection = buildPublicOAuthSetupBundle(baseUrl);
-      res.json({ connector: entry, connection, setup: connection });
-    } catch (err) {
-      next(err);
-    }
-  });
-
   router.post('/proposals/:proposalId/verdict', async (req, res, next) => {
     try {
       const ownerDid = await auth.requireManagement(req, { fresh: true });
@@ -348,19 +332,6 @@ function registerConnectorManagementRoutes(router: Router, deps: ConnectorApiDep
       const updated = registry.staging.applyProposalVerdict({ ownerDid, proposalId, verdict, committedRecordId });
       if (!updated) throw new TurnError(404, 'Staged memory proposal not found.');
       res.json({ proposal: updated });
-    } catch (err) {
-      next(err);
-    }
-  });
-
-  router.post('/drafts/:draftId/verdict', async (req, res, next) => {
-    try {
-      const ownerDid = await auth.requireManagement(req, { fresh: true });
-      const draftId = String(req.params.draftId || '');
-      const { verdict, committedRecordId } = parseVerdictBody((req.body || {}) as Record<string, unknown>);
-      const updated = registry.staging.applyDraftVerdict({ ownerDid, draftId, verdict, committedRecordId });
-      if (!updated) throw new TurnError(404, 'Prepared draft not found.');
-      res.json({ draft: updated });
     } catch (err) {
       next(err);
     }
@@ -449,7 +420,6 @@ export function mountConnectorApiRoutes(app: express.Express, deps: ConnectorApi
       // Credential-free OAuth setup bundle: never mint bearer tokens during listing or UI refresh.
       const { connections, impacts } = await buildConnectionsAndImpacts(options, ownerDid, connectors, publicSetup);
       const serverProposals = registry.staging.listProposalsForOwner(ownerDid, { status: 'pending' });
-      const preparedDrafts = registry.staging.listDraftsForOwner(ownerDid, { status: 'pending' });
       res.json({
         connectors,
         setup: publicSetup,
@@ -457,7 +427,6 @@ export function mountConnectorApiRoutes(app: express.Express, deps: ConnectorApi
         impacts,
         unreviewedProposals: serverProposals.map(p => p.memory),
         serverProposals,
-        preparedDrafts,
         backgroundSync: Boolean(options.background),
       });
     } catch (err) {

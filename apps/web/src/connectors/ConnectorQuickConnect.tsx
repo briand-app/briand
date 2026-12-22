@@ -223,10 +223,7 @@ export function ConnectorQuickConnect({
               copiedKey={copiedKey}
               onCopy={onCopy}
             />
-            <p className="field-hint">
-              Remote OAuth connections sync with your Enbox wallet; any local CLI SQLite drafts remain strictly private
-              on your machine.
-            </p>
+            <p className="field-hint">Remote OAuth connections sync with your Enbox wallet.</p>
           </details>
         </div>
       )}

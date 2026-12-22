@@ -75,7 +75,6 @@ function Collection({
   onFocusedRecordResolved,
   onAuthorized,
   onOpenModule,
-  onEditModule,
 }: {
   level: Level;
   owner: string;
@@ -88,7 +87,6 @@ function Collection({
   onFocusedRecordResolved?(found: boolean): void;
   onAuthorized?(): void;
   onOpenModule?(protocol: string): void;
-  onEditModule?(id?: string): void;
 }) {
   const { detail, path } = level;
   const connection = useBackgroundConnection();
@@ -262,20 +260,13 @@ function Collection({
         <p>
           {foreignParent
             ? `Add a ${label.toLowerCase()} in ${detail.label} first, then attach ${targetDetail!.label.toLowerCase()} records beneath it.`
-            : 'Ask Briand to save something here, or use Edit records.'}
+            : 'Ask Briand to save something here.'}
         </p>
-        {foreignParent && (onOpenModule || onEditModule) && (
+        {foreignParent && onOpenModule && (
           <div className="review-actions">
-            {onOpenModule && (
-              <button type="button" className="button secondary" onClick={() => onOpenModule(detail.protocol)}>
-                Open {detail.label}
-              </button>
-            )}
-            {onEditModule && (
-              <button type="button" className="button primary" onClick={() => onEditModule(detail.id)}>
-                Create {label.toLowerCase()} in {detail.label}
-              </button>
-            )}
+            <button type="button" className="button secondary" onClick={() => onOpenModule(detail.protocol)}>
+              Open {detail.label}
+            </button>
           </div>
         )}
       </div>
@@ -295,7 +286,6 @@ function Collection({
           onFocusedRecordResolved={onFocusedRecordResolved}
           onAuthorized={onAuthorized}
           onOpenModule={onOpenModule}
-          onEditModule={onEditModule}
         />
       ))}
       {page.nextCursor && (
@@ -437,7 +427,6 @@ function RecordCard({
   onFocusedRecordResolved,
   onAuthorized,
   onOpenModule,
-  onEditModule,
 }: {
   level: Level;
   row: Row;
@@ -449,7 +438,6 @@ function RecordCard({
   onFocusedRecordResolved?(found: boolean): void;
   onAuthorized?(): void;
   onOpenModule?(protocol: string): void;
-  onEditModule?(id?: string): void;
 }) {
   const isCited = Boolean(
     focusedRecordId && row.id === focusedRecordId && (!focusedRecordPath || focusedRecordPath === level.path),
@@ -540,7 +528,6 @@ function RecordCard({
                   onFocusedRecordResolved={onFocusedRecordResolved}
                   onAuthorized={onAuthorized}
                   onOpenModule={onOpenModule}
-                  onEditModule={onEditModule}
                 />
               </section>
             ))}
@@ -559,7 +546,6 @@ export default function DataRecords({
   focusedRecordParent,
   onAuthorized,
   onOpenModule,
-  onEditModule,
 }: {
   detail: ProtocolDetail;
   owner: string;
@@ -568,7 +554,6 @@ export default function DataRecords({
   focusedRecordParent?: string;
   onAuthorized?(): void;
   onOpenModule?(protocol: string): void;
-  onEditModule?(id?: string): void;
 }) {
   const [roots, setRoots] = useState<Level[]>();
   const [error, setError] = useState('');
@@ -608,8 +593,7 @@ export default function DataRecords({
         <LoaderCircle className="spin" size={14} /> Loading records…
       </p>
     );
-  if (!roots.length)
-    return <p className="background-muted">These records need a dedicated editor. Use Edit records to inspect them.</p>;
+  if (!roots.length) return <p className="background-muted">These records are managed by their dedicated view.</p>;
   return (
     <div className="record-tree">
       {focusedRecordId && citationState === 'missing' && (
@@ -642,7 +626,6 @@ export default function DataRecords({
               onFocusedRecordResolved={handleResolved}
               onAuthorized={onAuthorized}
               onOpenModule={onOpenModule}
-              onEditModule={onEditModule}
             />
           </section>
         );

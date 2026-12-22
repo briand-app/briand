@@ -17,7 +17,6 @@ import {
   markProfileOnboardingSeen,
   type UserProfile,
 } from '../profile-service';
-import { loadPendingRecordWorkflow } from '../record-workflow';
 import { setStarterHandoffToken } from '../wallet-approval';
 import { clearOwnerWorkspaceStores } from '../workspace-stores';
 import type { OnboardingConnectIntent, ProfileWizardMode } from './types';
@@ -42,7 +41,6 @@ function useBlobObjectUrl(blob: Blob | undefined): string | undefined {
 export interface WorkspaceSessionBridge {
   onProtocolCatalogChanged: () => void;
   onRefreshData: () => Promise<void>;
-  onResumePendingWorkflow: (ownerDid?: string) => Promise<void>;
   onRefreshInboxBadge: () => Promise<void>;
   onRestrictIndex: () => void;
   hasDraftAttachments: () => boolean;
@@ -86,7 +84,6 @@ export function useWorkspaceSession({ invite, data, nav, bridgeRef }: UseWorkspa
   useEffect(() => {
     if (!appUpdate.available) setDismissedUpdate(false);
   }, [appUpdate.available]);
-  const [protocolUpdateBlocked, setProtocolUpdateBlocked] = useState(false);
   const [serverStatus, setServerStatus] = useState<Status | null>(null);
   const [offline, setOffline] = useState(() => typeof navigator !== 'undefined' && navigator.onLine === false);
 
@@ -283,22 +280,20 @@ export function useWorkspaceSession({ invite, data, nav, bridgeRef }: UseWorkspa
           } else {
             void browserBackground.ensureReady().catch(() => {});
           }
-          await bridgeRef.current?.onResumePendingWorkflow(s.did);
         }
         if (s.error) setError(s.error);
       })
       .catch(e => setError(errorText(e)));
-    const scrubOnVisibility = () => {
+    const refreshOnVisibility = () => {
       if (document.visibilityState === 'visible') {
         const owner = browserData.getSnapshot().did;
         if (owner) {
-          void loadPendingRecordWorkflow(browserData, owner).catch(() => {});
           void bridgeRef.current?.onRefreshInboxBadge();
         }
       }
     };
-    document.addEventListener('visibilitychange', scrubOnVisibility);
-    return () => document.removeEventListener('visibilitychange', scrubOnVisibility);
+    document.addEventListener('visibilitychange', refreshOnVisibility);
+    return () => document.removeEventListener('visibilitychange', refreshOnVisibility);
   }, [refreshStatus, ensureConnectedSetup, bridgeRef]);
 
   useEffect(() => {
@@ -384,7 +379,6 @@ export function useWorkspaceSession({ invite, data, nav, bridgeRef }: UseWorkspa
             await browserProtocols.authorize(protocolId);
             if (isAttemptStale()) return;
             bridgeRef.current?.onProtocolCatalogChanged();
-            await bridgeRef.current?.onResumePendingWorkflow(browserData.getSnapshot().did);
             void browserBackground.sync().catch(() => {});
             return;
           }
@@ -411,8 +405,6 @@ export function useWorkspaceSession({ invite, data, nav, bridgeRef }: UseWorkspa
             bridgeRef.current?.onClearForNewAccount();
           }
           await bridgeRef.current?.onRefreshData();
-          if (isAttemptStale(connected.did)) return;
-          await bridgeRef.current?.onResumePendingWorkflow(connected.did);
           if (isAttemptStale(connected.did)) return;
           if (connected.did) {
             retrySignInNow();
@@ -478,11 +470,10 @@ export function useWorkspaceSession({ invite, data, nav, bridgeRef }: UseWorkspa
   const renewBrowser = useCallback(async () => {
     clearAppError();
     try {
-      const renewed = await browserData.renew();
+      await browserData.renew();
       await browserBackground.sync();
       await bridgeRef.current?.onRefreshData();
       bridgeRef.current?.onProtocolCatalogChanged();
-      await bridgeRef.current?.onResumePendingWorkflow(renewed.did);
     } catch (err) {
       if (isConnectCancelledError(err)) {
         clearAppError();
@@ -582,8 +573,6 @@ export function useWorkspaceSession({ invite, data, nav, bridgeRef }: UseWorkspa
     appUpdate,
     dismissedUpdate,
     setDismissedUpdate,
-    protocolUpdateBlocked,
-    setProtocolUpdateBlocked,
     serverStatus,
     offline,
     browser,

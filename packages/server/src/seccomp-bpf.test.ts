@@ -136,7 +136,6 @@ test('executeWorkerLotCommand attaches live kernel SECCOMP_MODE_FILTER (--seccom
   try {
     const layout = resolveWorkerLotLayout(baseDir, 1, 'did:jwk:seccomp-test-worker');
     await mkdir(layout.workDir, { recursive: true });
-    await mkdir(layout.socketDir, { recursive: true });
 
     // Read /proc/self/status inside the bwrap container to verify kernel Seccomp: 2 (SECCOMP_MODE_FILTER)
     const res = await executeWorkerLotCommand(layout, ['cat', '/proc/self/status'], {

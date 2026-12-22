@@ -1,5 +1,4 @@
 import { appModuleSelectionIssue, type PersonalApp } from '@briand/shared/personal-apps';
-import { isReservedModule } from '@briand/shared/reserved-modules';
 import type { BackgroundWorkspace } from '../../background-workspace.js';
 import {
   formatInsufficientScopeMessage,
@@ -16,7 +15,7 @@ import {
   MemoryMcpError,
 } from '../server/types.js';
 
-type AppMutationTool = 'app_build' | 'app_publish' | 'app_suggest';
+type AppMutationTool = 'app_build' | 'app_publish';
 
 function buildAppRefreshSummary(workspace: BackgroundWorkspace, ownerDid: string, site: string, app: PersonalApp) {
   const hasCachedSources = (app.manifest.dataSources?.length ?? 0) > 0;
@@ -114,9 +113,7 @@ async function submitAppMutation(
   const fields =
     name === 'app_build'
       ? ['request', 'modules', 'appId', 'writeModules', 'publish']
-      : name === 'app_publish'
-        ? ['appId', 'versionId', 'expectedPublishedVersion']
-        : ['modules'];
+      : ['appId', 'versionId', 'expectedPublishedVersion'];
   const input = Object.fromEntries(
     fields.filter(field => args[field] !== undefined).map(field => [field, args[field]]),
   );
@@ -138,17 +135,11 @@ async function submitAppMutation(
   if (name === 'app_publish' && typeof input.appId !== 'string') {
     throw new MemoryMcpError('Choose an authorized app.', 400);
   }
-  if (name === 'app_suggest') {
-    const granted = Object.keys(entry.moduleAccess ?? {});
-    const modules = Array.isArray(input.modules) ? input.modules : granted;
-    input.modules = modules.filter(uri => typeof uri === 'string' && granted.includes(uri) && !isReservedModule(uri));
-  }
   await ctx.screenProposalSafety(JSON.stringify(input));
-  const jobKind = name === 'app_build' ? 'apps.build' : name === 'app_publish' ? 'apps.publish' : 'apps.suggest';
+  const jobKind = name === 'app_build' ? 'apps.build' : 'apps.publish';
   const job = workspace.submit(entry.ownerDid, jobKind, input, key, ctx.origin(entry, effectiveScopes));
   return presentJobOutcome(ctx, job);
 }
 
 export const handleAppBuild: McpToolHandler = (ctx, call, args) => submitAppMutation(ctx, call, 'app_build', args);
 export const handleAppPublish: McpToolHandler = (ctx, call, args) => submitAppMutation(ctx, call, 'app_publish', args);
-export const handleAppSuggest: McpToolHandler = (ctx, call, args) => submitAppMutation(ctx, call, 'app_suggest', args);

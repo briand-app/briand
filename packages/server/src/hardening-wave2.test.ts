@@ -23,9 +23,8 @@ import { WorkerMachineRuntime, ensureSealedMachinePublicKeys } from './worker-ma
 import { PublicDwnRpcClient } from './dwn-rpc-client.js';
 import { BackgroundDwnError, BackgroundDwnStore } from './background-dwn-store.js';
 import { CaptureService } from './capture/index.js';
-import { createBackgroundDwnHarness } from './test-support/background-dwn-harness.js';
+import { CANONICAL_STOCKS_PROTOCOL_URI, createBackgroundDwnHarness } from './test-support/background-dwn-harness.js';
 import { syntheticAccountGrant, syntheticAccountProof } from '@briand/shared/synthetic-account';
-import { STOCKS_PROTOCOL_URI } from '@briand/shared/starter-protocols';
 import { WORKSPACE_PROTOCOL_URI } from '@briand/shared/workspace-protocol';
 
 const publicAddress = { address: '93.184.216.34', family: 4 as const };
@@ -289,7 +288,12 @@ test('BackgroundDwnStore maps 413/507 to BackgroundDwnError and recovers stale p
             get(agentTarget, agentKey) {
               if (agentKey === 'sendDwnRequest') {
                 return async (req: Parameters<typeof agent.sendDwnRequest>[0]) => {
-                  if (forcedStatus && req.messageType === DwnInterface.RecordsWrite) {
+                  const rawMessage =
+                    'rawMessage' in req
+                      ? (req.rawMessage as { descriptor?: { modulePath?: unknown } } | undefined)
+                      : undefined;
+                  const modulePath = String(rawMessage?.descriptor?.modulePath ?? '');
+                  if (forcedStatus && req.messageType === DwnInterface.RecordsWrite && !modulePath.startsWith('$')) {
                     const statusToReturn = forcedStatus;
                     forcedStatus = undefined;
                     if (statusToReturn === 507) {
@@ -325,10 +329,10 @@ test('BackgroundDwnStore maps 413/507 to BackgroundDwnError and recovers stale p
     await assert.rejects(
       store.execute({
         operation: 'commit',
-        module: STOCKS_PROTOCOL_URI,
-        path: 'holding',
+        module: CANONICAL_STOCKS_PROTOCOL_URI,
+        path: 'watchlist',
         operationId: 'wave2:err:413',
-        data: { symbol: 'BIG', status: 'watching' },
+        data: { name: 'BIG' },
       }),
       (err: unknown) => err instanceof BackgroundDwnError && err.code === 'DWN_PAYLOAD_TOO_LARGE' && err.status === 413,
     );
@@ -337,10 +341,10 @@ test('BackgroundDwnStore maps 413/507 to BackgroundDwnError and recovers stale p
     await assert.rejects(
       store.execute({
         operation: 'commit',
-        module: STOCKS_PROTOCOL_URI,
-        path: 'holding',
+        module: CANONICAL_STOCKS_PROTOCOL_URI,
+        path: 'watchlist',
         operationId: 'wave2:err:507',
-        data: { symbol: 'FULL', status: 'watching' },
+        data: { name: 'FULL' },
       }),
       (err: unknown) => err instanceof BackgroundDwnError && err.code === 'DWN_STORAGE_FULL' && err.status === 507,
     );
@@ -348,10 +352,10 @@ test('BackgroundDwnStore maps 413/507 to BackgroundDwnError and recovers stale p
     const oldDelegateDid = f.sessionPayload.delegatePortableDid.uri;
     const op = {
       operation: 'commit' as const,
-      module: STOCKS_PROTOCOL_URI,
-      path: 'holding',
+      module: CANONICAL_STOCKS_PROTOCOL_URI,
+      path: 'watchlist',
       operationId: 'wave2:stale-delegate:1',
-      data: { symbol: 'RECOVERED', status: 'watching' },
+      data: { name: 'RECOVERED' },
     };
 
     f.loseNextWriteBeforeAdmission();
@@ -373,7 +377,11 @@ test('BackgroundDwnStore maps 413/507 to BackgroundDwnError and recovers stale p
 
     const receipt = await store.execute(op);
     assert.equal(receipt.committed, true);
-    const listed = await store.execute({ operation: 'query', module: STOCKS_PROTOCOL_URI, path: 'holding' });
+    const listed = await store.execute({
+      operation: 'query',
+      module: CANONICAL_STOCKS_PROTOCOL_URI,
+      path: 'watchlist',
+    });
     assert.equal(listed.records?.length, 1);
     assert.deepEqual(listed.records?.[0].data, op.data);
   } finally {

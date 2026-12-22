@@ -200,42 +200,13 @@ function parseItemsRow(
 export function parseRecordRequestRows(
   ctx: McpServerContext,
   entry: ConnectorRegistrationEntry,
-  protocol: string | undefined,
   args: Record<string, unknown>,
-  install: boolean,
   sourceText: string,
 ): RecordRequestRow[] {
-  let rows: RecordRequestRow[];
-  if (Array.isArray(args.items)) {
-    if (args.data !== undefined || args.records !== undefined) {
-      throw new MemoryMcpError('Send either items, or protocol with data or records.', 400);
-    }
-    rows = args.items.map((item, index) => parseItemsRow(ctx, entry, item, index));
-  } else {
-    if (!protocol) {
-      throw new MemoryMcpError(
-        'Name the collection: pass protocol, or put each record in items with its protocol.',
-        400,
-        'DIRECTORY_MODULE_REQUIRED',
-      );
-    }
-    const list = args.records === undefined && args.data !== undefined ? [args.data] : args.records;
-    if (!Array.isArray(list) || (args.data !== undefined && args.records !== undefined)) {
-      throw new MemoryMcpError(`Provide one record or a list of up to ${MAX_CAPTURE_BATCH_RECORDS} records.`, 400);
-    }
-    rows = list.map(row => {
-      if (!isRecord(row)) throw new MemoryMcpError('Each record must be an object.', 400);
-      const wrapped = install && isRecord(row.data);
-      return {
-        protocol,
-        operation: 'create',
-        path:
-          wrapped && typeof row.path === 'string' ? row.path : typeof args.path === 'string' ? args.path : undefined,
-        data: wrapped ? (row.data as Record<string, unknown>) : row,
-        parentContextId: wrapped ? (row.parentContextId ?? args.parentContextId) : args.parentContextId,
-      };
-    });
+  if (!Array.isArray(args.items)) {
+    throw new MemoryMcpError(`Provide an items list of 1 to ${MAX_CAPTURE_BATCH_RECORDS} records.`, 400);
   }
+  const rows = args.items.map((item, index) => parseItemsRow(ctx, entry, item, index));
   if (rows.length < 1 || rows.length > MAX_CAPTURE_BATCH_RECORDS) {
     throw new MemoryMcpError(`Send between one and ${MAX_CAPTURE_BATCH_RECORDS} records.`, 400);
   }
@@ -447,17 +418,6 @@ async function readExistingFromStore(
       const scopes = await ctx.options.store.liveModuleScopes?.();
       if (scopes && !scopes.includes(protocol)) return { found: false, permissionMissing: true };
       const found = await ctx.options.store.getLiveModuleRecord(protocol, path, recordId, parentContextId);
-      return found
-        ? {
-            found: true,
-            record: { id: found.id, data: found.data, dataCid: found.dataCid, parentContextId: found.parentContextId },
-          }
-        : { found: false };
-    }
-    if (ctx.options.store.listLiveModuleRecords) {
-      const rows = await ctx.options.store.listLiveModuleRecords(protocol, path, parentContextId);
-      if (!rows) return { found: false, permissionMissing: true };
-      const found = rows.find(row => row.id === recordId);
       return found
         ? {
             found: true,

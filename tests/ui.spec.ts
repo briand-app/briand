@@ -56,8 +56,7 @@ async function mockApi(
           model: 'test/provider-model',
           serverDwnAccess: false,
         });
-      if (path === '/api/fleet/proposals') return json({ proposals: [] });
-      if (path === '/api/connectors') return json({ connectors: [], serverProposals: [], preparedDrafts: [] });
+      if (path === '/api/connectors') return json({ connectors: [], serverProposals: [] });
       if (path === '/api/auth/logout' || path === '/__dwn-test/wallet/connect' || path === '/__dwn-test/wallet/renew')
         return json({ ok: true });
       if (path === '/__dwn-test/sync') return json({ remaining: options.pendingSync ? 1 : 0 });
@@ -770,8 +769,7 @@ export const browserAttachments = {
           model: 'test/provider-model',
           serverDwnAccess: false,
         });
-      if (path === '/api/fleet/proposals') return json({ proposals: [] });
-      if (path === '/api/connectors') return json({ connectors: [], serverProposals: [], preparedDrafts: [] });
+      if (path === '/api/connectors') return json({ connectors: [], serverProposals: [] });
       if (path === '/__dwn-test/conversations') return json({ conversations: records.conversation });
       if (path === '/__dwn-test/memories') return json({ memories: records.memory });
       if (path === '/__dwn-test/sync') return json({ remaining: 0 });
@@ -917,8 +915,7 @@ export const browserAttachments = {
           model: 'test/provider-model',
           serverDwnAccess: false,
         });
-      if (path === '/api/fleet/proposals') return json({ proposals: [] });
-      if (path === '/api/connectors') return json({ connectors: [], serverProposals: [], preparedDrafts: [] });
+      if (path === '/api/connectors') return json({ connectors: [], serverProposals: [] });
       if (path === '/__dwn-test/conversations') return json({ conversations: records.conversation });
       if (path === '/__dwn-test/memories') return json({ memories: records.memory });
       if (path === '/__dwn-test/sync') return json({ remaining: 0 });
@@ -1070,8 +1067,7 @@ test('shows Delete review card without Edit and Deleted receipt with Restore rec
           model: 'test/provider-model',
           serverDwnAccess: false,
         });
-      if (path === '/api/fleet/proposals') return json({ proposals: [] });
-      if (path === '/api/connectors') return json({ connectors: [], serverProposals: [], preparedDrafts: [] });
+      if (path === '/api/connectors') return json({ connectors: [], serverProposals: [] });
       if (path === '/__dwn-test/conversations') return json({ conversations: records.conversation });
       if (path === '/__dwn-test/memories') return json({ memories: records.memory });
       if (path === '/__dwn-test/sync') return json({ remaining: 0 });

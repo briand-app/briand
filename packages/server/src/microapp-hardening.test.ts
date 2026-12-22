@@ -10,7 +10,7 @@ import type { AppBuildPackage, AppRuntimeCheck } from '@briand/shared/app-artifa
 import { MicroAppArtifactStore, MicroAppBuildError } from './microapp-artifacts.js';
 import { WorkerSandboxManager } from './worker-sandbox.js';
 import { appPathCapabilities, appPlanningMessages } from './microapp-planning.js';
-import { validateVerificationCheckDates } from './microapp-service.js';
+import { validateVerificationCheckDates } from './microapps/index.js';
 import { generateResult, inferenceResult, untilJob } from './test-support/background-workspace-harness.js';
 import { createMicroAppTestEnv } from './test-support/microapp-test-harness.js';
 
