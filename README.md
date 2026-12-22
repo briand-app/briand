@@ -30,7 +30,7 @@ This repository uses **Bun workspaces** (`bun.lock`, `turbo.json`):
 |---|---|---|
 | [`apps/web`](apps/web) | `@briand/web` | Consumer web app (`briand.app`): Chat, Inbox, Memory, Data, Apps, Connected tools, Search, and Settings. |
 | [`packages/server`](packages/server) | `@briand/server` | Workspace runtime, durable DWN capture engine, micro-app builder, MCP server, OAuth 2.1 bridge, and `bwrap`/`seccomp-bpf` sandbox. |
-| [`packages/shared`](packages/shared) | `@briand/shared` | Shared Enbox protocol definitions (`BriandProtocol`, `AppCacheProtocol`), record schemas, and auth contracts. |
+| [`packages/shared`](packages/shared) | `@briand/shared` | Shared Enbox protocol definitions (`BriandProtocol`), record schemas, and auth contracts. |
 | [`packages/modules`](packages/modules) | `@briand/modules` | Canonical Enbox module directory and chat capture index. |
 | [`packages/microapp-runtime`](packages/microapp-runtime) | `@briand/microapp-runtime` | Maintained standalone micro-dapp shell, Enbox runtime, build validator, and JSON Schema validator. |
 | [`plugins/claude-code`](plugins/claude-code) | - | Standalone Claude Code plugin, session hooks, and `SKILL.md` for Briand MCP. |

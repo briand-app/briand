@@ -4,10 +4,9 @@ Tracked in priority order so future sessions preserve what we agreed on without 
 
 ## Shipped
 
-### #2 — Semantic Search Across Structured Collections & Files + Entity Linking *(Shipped `2c1d387`)*
+### #2 — Semantic Search Across Structured Collections & Files *(Shipped `2c1d387`)*
 - Extended per-owner, ephemeral in-memory embeddings (`MemorySemanticIndex.rankItems`) from `MemoryRecord`s to structured collections (Notes, Bookmarks, Events, Tasks, etc.) and `files/v1` metadata (names, descriptions, notes, tags — never raw bytes).
 - Wired hybrid lexical + semantic RRF ranking (`fuseRecordRankings`) into Briand chat (`packages/server/src/chat/` hybrid memory recall, `module_records`, `files_search`), `BackgroundWorkspace.readConnectorRecords`, MCP `record_search`, and MCP unified `search` while preserving strict `[since, until]` windows, credential scrubbing, and the 15-tool MCP budget.
-- Added lightweight entity links (`person:*`, `place:*`, `project:*`) to `MemoryRecord.entities`, extracted during `memory.dream` Pass B with zero extra LLM calls and boosted in `recallMemoriesDetailed`.
 
 ### #3 — Proactive Routines, Watches & Web Push Notifications *(Shipped `2c1d387`)*
 - **Channels:** Web Push (browser & installed PWA via RFC 8291 `aes128gcm` + RFC 8292 ES256 VAPID, zero external bots or accounts) + Inbox briefings.
@@ -23,7 +22,7 @@ Tracked in priority order so future sessions preserve what we agreed on without 
 ### #6 — Mid-Flight Steering, Editable Plan Previews & Provenance Inspector *(Shipped `dee35a8`)*
 - Encrypted, lease-safe mid-turn and mid-build steering notes (`POST /api/background/jobs/:id/steer`) injected at the next checkpoint without cancelling the running job (including post-verify app rebuild passes with `lastVerified` fallback).
 - Compact editable plan previews (`TURN_PLAN_PREVIEW` via `POST /api/background/jobs/:id/plan`) before compound multi-step requests (simple turns, single lookups, single saves, voiceMode, and quickCapture stay instant).
-- Memory/record provenance inspector inside `ResponseDetails` with match-reason badges (`Direct match`, `Semantic`, `Entity link`, `Core`), Source chat jump, inline Correct / Forget, Open in Data, and Undo / Restore.
+- Memory/record provenance inspector inside `ResponseDetails` with match-reason badges (`Direct match`, `Semantic`, `Core`), Source chat jump, inline Correct / Forget, Open in Data, and Undo / Restore.
 
 ### #5 — Rich Interactive Widgets (Briand Chat & External MCP Hosts) *(Shipped `bd25be2`)*
 - **Live Interactive Micro-App Preview & Split Pane:** Published apps (`*.on.briand.app`) run live beside Chat (defaulting to **My data** with a 1-click **Sample data** toggle); unpublished drafts run live inside an isolated zero-network `https://preview.on.briand.app/sandbox` iframe via one-time `MessageChannel` handoff (no R2 exposure, no weakened `briand.app` CSP). Includes resizable desktop split pane, **App | Details** tabs keeping the app mounted, Desktop/Mobile width toggle, auto-refresh on rebuild/publish, and seamless **Screenshots** fallback.
@@ -42,5 +41,5 @@ Tracked in priority order so future sessions preserve what we agreed on without 
 - Store personal workflows (*"Weekly review"*, *"Trip planner"*, *"Meeting notes → Tasks + Events"*) in the user's DWN, discoverable by both Briand chat and external MCP hosts via SEP-2640 (`skills/list`, `skills/get`).
 
 ### A2A — Agent2Agent Interoperability
-- Phase 3A: Ed25519 JWS-signed `/.well-known/agent-card.json` and `POST /a2a` over existing OAuth 2.1 tokens and `BackgroundJob` / `McpTaskView` projection.
+- Phase 3A: Ed25519 JWS-signed `/.well-known/agent-card.json` and `POST /a2a` over existing OAuth 2.1 tokens and `BackgroundJob` projection.
 - Phase 3B: Per-user DID-signed Agent Cards for peer-to-peer Briand coordination.
