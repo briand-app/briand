@@ -28,8 +28,9 @@ import { WATCHLIST_MODULE, WATCHLIST_STOCK_PATH, watchlistCandidates } from '../
 import { validateImportedSchema } from '../schema-validation.js';
 import { writeTraceBestEffort } from '../trace-writer.js';
 import { withUsageScope } from '../usage-meter.js';
+import { resolvePendingParentLink } from './candidate-access.js';
 import { processDeleteCandidate } from './candidate-delete.js';
-import { processSaveCandidate, resolvePendingParentLink } from './candidate-save.js';
+import { processSaveCandidate } from './candidate-save.js';
 import { extractCandidates } from './extract.js';
 import { buildExecutionLanes, orderParentCandidates, runLanesWithRetry } from './lanes.js';
 import { isExcerptSupported } from './parsing.js';

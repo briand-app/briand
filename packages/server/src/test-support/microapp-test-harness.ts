@@ -27,7 +27,7 @@ import { R2AppPublisher } from '../r2-app-publisher.js';
 import { WorkerSandboxManager } from '../worker-sandbox.js';
 import { createBackgroundDwnHarness } from './background-dwn-harness.js';
 
-export type BackgroundDwnHarness = Awaited<ReturnType<typeof createBackgroundDwnHarness>>;
+type BackgroundDwnHarness = Awaited<ReturnType<typeof createBackgroundDwnHarness>>;
 export type BackgroundWorkspaceOptions = NonNullable<ConstructorParameters<typeof BackgroundWorkspace>[1]>;
 export type AppArtifactRequest =
   { operation: 'build'; package: AppBuildPackage } | { operation: 'read'; appId: string; versionId: string };
@@ -106,7 +106,7 @@ export function minimalAppSource(
   };
 }
 
-export async function createDeleteEnabledAcquire(
+async function createDeleteEnabledAcquire(
   f: BackgroundDwnHarness,
   options: { includeAppCache?: boolean; grantImmediately?: boolean; appName?: string } = {},
 ) {
