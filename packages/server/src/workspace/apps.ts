@@ -1,56 +1,26 @@
 import { createHash } from 'node:crypto';
-import { captureDescriptors, moduleFingerprintSource, moduleTitle } from '@briand/shared/module-directory';
+import { moduleFingerprintSource, moduleTitle } from '@briand/shared/module-directory';
 import { isStrictlyAdditiveUpgrade } from '@briand/shared/module-upgrade';
-import type { PersonalApp, PersonalAppSchemaUpdate, PersonalAppSuggestion } from '@briand/shared/personal-apps';
+import type { PersonalApp, PersonalAppSchemaUpdate } from '@briand/shared/personal-apps';
 import { isRecord } from '@briand/shared/record-schema';
-import { APP_CACHE_PROTOCOL_URI, APPS_PROTOCOL_URI } from '@briand/shared/workspace-protocol';
-import {
-  JobExecutionError,
-  JobWaitError,
-  type JobExecutionContext,
-  type JobOutcome,
-} from '../background-job-runner.js';
+import { APPS_PROTOCOL_URI } from '@briand/shared/workspace-protocol';
+import { JobExecutionError, JobWaitError } from '../background-job-runner.js';
 import { EntitlementError } from '../entitlement-ledger.js';
 import { hashText, type WorkspaceHost } from './types.js';
-
-export function appRefreshScheduleId(owner: string, appId: string): string {
-  return `refresh-${hashText(`${owner}\0${appId}`).slice(0, 32)}`;
-}
-
-export function getAppRefreshSchedule(host: WorkspaceHost, owner: string, appId: string) {
-  const id = appRefreshScheduleId(owner, appId);
-  return host.coordinator.jobs.listSchedules(owner).find(schedule => schedule.id === id) ?? null;
-}
 
 export async function listOwnerApps(
   host: WorkspaceHost,
   owner: string,
-): Promise<{ apps: PersonalApp[]; suggestions: PersonalAppSuggestion[]; accessRequired?: boolean }> {
+): Promise<{ apps: PersonalApp[]; accessRequired?: boolean }> {
   let apps: PersonalApp[] = [];
-  let savedIdeas: PersonalAppSuggestion[] = [];
   let accessRequired = false;
   try {
-    const [appRows, ideaRows] = await Promise.all([
-      host.capture.listed(owner, APPS_PROTOCOL_URI, 'app'),
-      host.capture.listed(owner, APPS_PROTOCOL_URI, 'appSuggestion'),
-    ]);
+    const appRows = await host.capture.listed(owner, APPS_PROTOCOL_URI, 'app');
     apps = appRows.map(row => row.data as unknown as PersonalApp);
-    savedIdeas = ideaRows.map(row => row.data as unknown as PersonalAppSuggestion);
   } catch (error) {
     if (error instanceof EntitlementError) throw error;
     if (![401, 403].includes((error as { status?: number }).status ?? 0)) throw error;
     accessRequired = true;
-  }
-  const suggestions = new Map(savedIdeas.map(idea => [idea.suggestionId, idea]));
-  for (const job of host.coordinator.jobs.list(owner, { kind: 'apps.suggest' })) {
-    if (job.status !== 'succeeded' || !isRecord(job.result) || !Array.isArray(job.result.ideas)) continue;
-    for (const idea of job.result.ideas as PersonalAppSuggestion[]) {
-      if (
-        !suggestions.has(idea.suggestionId) &&
-        !apps.some(app => app.manifest.bindings.some(binding => idea.modules.includes(binding.module)))
-      )
-        suggestions.set(idea.suggestionId, idea);
-    }
   }
   const directory = apps.length ? await host.capture.directory(owner).catch(() => []) : [];
   const liveByUri = new Map(directory.map(entry => [entry.bundle.definition.module, entry.bundle]));
@@ -104,28 +74,8 @@ export async function listOwnerApps(
   });
   return {
     apps: enrichedApps,
-    suggestions: [...suggestions.values()],
     ...(accessRequired ? { accessRequired: true } : {}),
   };
-}
-
-export async function dismissAppSuggestion(
-  host: WorkspaceHost,
-  owner: string,
-  id: string,
-  requestId: string,
-): Promise<void> {
-  const { suggestions } = await listOwnerApps(host, owner);
-  const suggestion = suggestions.find(item => item.suggestionId === id);
-  if (!suggestion) throw new JobExecutionError('SUGGESTION_NOT_FOUND', 'App suggestion not found.', false);
-  await host.capture.upsertModule(
-    owner,
-    APPS_PROTOCOL_URI,
-    'appSuggestion',
-    id,
-    { ...suggestion, status: 'dismissed' },
-    `dismiss-suggestion:${requestId}`,
-  );
 }
 
 export async function deleteOwnerApp(
@@ -149,20 +99,13 @@ export async function deleteOwnerApp(
   }
 
   return host.microapps.withAppLock(owner, appId, async () => {
-    const status = await host.data(owner, { operation: 'status' });
-    const [cacheRows, versionRows, appRows] = await Promise.all([
-      status.modules?.includes(APP_CACHE_PROTOCOL_URI)
-        ? host.capture.records(owner, APP_CACHE_PROTOCOL_URI, 'cache').catch(() => [])
-        : Promise.resolve([]),
+    const [versionRows, appRows] = await Promise.all([
       host.capture.records(owner, APPS_PROTOCOL_URI, 'appVersion'),
       host.capture.records(owner, APPS_PROTOCOL_URI, 'app'),
     ]);
 
     const matchingAppRows = appRows.filter(row => row.data?.appId === appId || row.id === appId);
-    const targets: Array<{ module: string; path: 'cache' | 'appVersion' | 'app'; row: (typeof appRows)[number] }> = [
-      ...cacheRows
-        .filter(row => row.data?.appId === appId)
-        .map(row => ({ module: APP_CACHE_PROTOCOL_URI, path: 'cache' as const, row })),
+    const targets: Array<{ module: string; path: 'appVersion' | 'app'; row: (typeof appRows)[number] }> = [
       ...versionRows
         .filter(row => row.data?.appId === appId)
         .map(row => ({ module: APPS_PROTOCOL_URI, path: 'appVersion' as const, row })),
@@ -182,7 +125,7 @@ export async function deleteOwnerApp(
       }
     }
     for (const job of activeJobs) {
-      if (!['apps.build', 'apps.publish', 'apps.refresh'].includes(job.kind)) continue;
+      if (!['apps.build', 'apps.publish'].includes(job.kind)) continue;
       const input = (() => {
         try {
           return host.coordinator.jobs.input(owner, job.id);
@@ -211,9 +154,6 @@ export async function deleteOwnerApp(
       }
     }
 
-    const scheduleId = appRefreshScheduleId(owner, appId);
-    host.coordinator.jobs.deleteSchedule(owner, scheduleId);
-
     await host.microapps.unpublish(owner, appId);
 
     for (const { module, path, row } of targets) {
@@ -237,70 +177,4 @@ export async function deleteOwnerApp(
     host.listingChanges.emit(owner, 'apps');
     return { deleted: true as const, appId };
   });
-}
-
-export async function suggestOwnerApps(
-  host: WorkspaceHost,
-  raw: unknown,
-  context: JobExecutionContext,
-): Promise<JobOutcome> {
-  const owner = context.lease.ownerDid;
-  const input = isRecord(raw) ? raw : {};
-  const directory = await host.capture.directory(owner, context);
-  const status = await host.data(owner, { operation: 'status' }, context);
-  const allowed = new Set(status.modules);
-  const { apps, suggestions } = await listOwnerApps(host, owner);
-  const ideas: PersonalAppSuggestion[] = [];
-  const created: string[] = [];
-  for (const item of directory) {
-    const module = item.bundle.definition.module;
-    if (!allowed.has(module) || (Array.isArray(input.modules) && !input.modules.includes(module))) continue;
-    if (context.lease.job.origin?.channel === 'mcp' && !host.connector(owner, context.lease.job.origin, module).read)
-      continue;
-    if (apps.some(app => app.manifest.bindings.some(binding => binding.module === module))) continue;
-    const suggestionId = `app-idea-${hashText(module).slice(0, 24)}`;
-    const existing = suggestions.find(suggestion => suggestion.suggestionId === suggestionId);
-    if (existing) {
-      if (existing.status === 'available' && context.lease.job.origin?.channel === 'mcp') {
-        await host.data(owner, { operation: 'check-access', module, access: 'read' }, context);
-        ideas.push(existing);
-      }
-      continue;
-    }
-    const paths = captureDescriptors(item.bundle).filter(path => !path.parentPath);
-    let count = 0;
-    for (const path of paths) count += (await host.capture.records(owner, module, path.path, context)).length;
-    if (!count) continue;
-    const suggestion: PersonalAppSuggestion = {
-      schemaVersion: 1,
-      suggestionId,
-      name: `An app for ${item.bundle.label}`,
-      description:
-        item.bundle.description || `Build an app around your ${count} saved ${count === 1 ? 'record' : 'records'}.`,
-      modules: [module],
-      recordCount: count,
-      status: 'available',
-      createdAt: context.lease.job.createdAt,
-    };
-    if (allowed.has(APPS_PROTOCOL_URI)) {
-      try {
-        await host.capture.upsertModule(
-          owner,
-          APPS_PROTOCOL_URI,
-          'appSuggestion',
-          suggestionId,
-          { ...suggestion, moduleFingerprint: hashText(moduleFingerprintSource(item.bundle)) },
-          `suggestion:${suggestionId}`,
-          context,
-        );
-      } catch (error) {
-        if (!(error instanceof JobWaitError) || error.status !== 'waiting_permission') throw error;
-        ideas.push(suggestion);
-      }
-    } else ideas.push(suggestion);
-    if (context.lease.job.origin?.channel === 'mcp' && !ideas.includes(suggestion)) ideas.push(suggestion);
-    created.push(suggestionId);
-    context.checkpoint('suggesting', { created });
-  }
-  return { result: { suggestions: created, ...(ideas.length ? { ideas } : {}) } };
 }

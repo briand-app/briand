@@ -20,6 +20,7 @@ import {
   PendingCreditsExpiredError,
   planBriandAllocation,
   prepareOnboardingStorageHandoff,
+  previewMintInvite,
   reconcileAndMigrateOnboardingTokens,
   redeemInviteForBriand,
   retryPendingBriandTokens,
@@ -27,6 +28,56 @@ import {
 } from '../mint-client';
 import { setStarterHandoffToken } from '../wallet-approval';
 import type { OnboardingConnectIntent } from './types';
+
+export const INVALID_INVITE_MESSAGE = 'That invite code is invalid, already used, or expired.';
+
+export async function redeemBlindTokensOnGateway(
+  ownerDid: string,
+  blindTokens: readonly BlindToken[],
+): Promise<RedeemEntitlementsResponse> {
+  const enbox = await browserData.localAccess(ownerDid);
+  retrySignInNow();
+  await ensureInferenceSession(enbox);
+  return api<RedeemEntitlementsResponse>('/entitlements/redeem', {
+    method: 'POST',
+    body: JSON.stringify({ blindTokens }),
+  });
+}
+
+export async function verifyMintInviteCode(
+  code: string,
+  options?: { mintUrl?: string },
+): Promise<{ ok: true; code: string; preview: InvitePreview } | { ok: false; error: string }> {
+  const trimmed = code.trim();
+  if (!trimmed) return { ok: false, error: 'Enter an invite code first.' };
+  try {
+    const preview = await previewMintInvite(trimmed, options);
+    if (!preview.valid || preview.remainingUses <= 0) return { ok: false, error: INVALID_INVITE_MESSAGE };
+    return { ok: true, code: trimmed, preview };
+  } catch (err) {
+    return { ok: false, error: errorText(err) };
+  }
+}
+
+export function formatBriandPackSummary(vmDays: number, llmUsd: number, separator = ' + '): string {
+  const parts: string[] = [];
+  if (vmDays > 0) parts.push(`${vmDays}-day Workspace Pass`);
+  if (llmUsd > 0) parts.push(`$${llmUsd.toFixed(2)} AI credits`);
+  return parts.join(separator);
+}
+
+export function classifyPendingCreditsError(
+  err: unknown,
+  fallbackBatchId = '',
+): { reason?: 'ambiguous' | 'expired'; batchId?: string; message: string } {
+  if (err instanceof PendingCreditsAmbiguousError) {
+    return { reason: 'ambiguous', batchId: err.batchId || fallbackBatchId || undefined, message: err.message };
+  }
+  if (err instanceof PendingCreditsExpiredError) {
+    return { reason: 'expired', batchId: err.batchId || fallbackBatchId || undefined, message: err.message };
+  }
+  return { message: errorText(err) };
+}
 
 function readInitialPendingInviteCode(): string | null {
   if (typeof window === 'undefined') return null;
@@ -42,10 +93,8 @@ function readInitialPendingInviteCode(): string | null {
 }
 
 function formatInviteAppliedNote(days: number, llmUsd: number): string {
-  const parts: string[] = [];
-  if (days > 0) parts.push(`${days}-day Workspace Pass`);
-  if (llmUsd > 0) parts.push(`$${llmUsd.toFixed(2)} AI credits`);
-  return parts.length > 0 ? `Starter pack active — ${parts.join(' + ')} applied.` : 'Starter pack credits applied.';
+  const summary = formatBriandPackSummary(days, llmUsd);
+  return summary ? `Starter pack active — ${summary} applied.` : 'Starter pack credits applied.';
 }
 
 function hasSpendableSavedMintChange(ownerDid: string): boolean {
@@ -148,15 +197,8 @@ export function useOnboardingInvite() {
 
         setApplyingInvite(true);
         setInviteApplyError('');
-        const redeemOnGateway = async (blindTokens: readonly BlindToken[]) => {
-          const enbox = await browserData.localAccess(ownerDid);
-          retrySignInNow();
-          await ensureInferenceSession(enbox);
-          return api<RedeemEntitlementsResponse>('/entitlements/redeem', {
-            method: 'POST',
-            body: JSON.stringify({ blindTokens }),
-          });
-        };
+        const redeemOnGateway = (blindTokens: readonly BlindToken[]) =>
+          redeemBlindTokensOnGateway(ownerDid, blindTokens);
 
         const retried = await retryPendingBriandTokens({ ownerDid, redeemOnGateway });
         if (isStale()) return false;
@@ -236,11 +278,7 @@ export function useOnboardingInvite() {
         return true;
       } catch (err) {
         if (!isStale()) {
-          setInviteApplyError(
-            err instanceof PendingCreditsAmbiguousError || err instanceof PendingCreditsExpiredError
-              ? err.message
-              : errorText(err),
-          );
+          setInviteApplyError(classifyPendingCreditsError(err).message);
         }
         return false;
       } finally {

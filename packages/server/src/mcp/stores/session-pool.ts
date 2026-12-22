@@ -11,7 +11,7 @@ import type { EnboxRpc } from '@enbox/dwn-clients';
 import { ProfileModule } from '@enbox/modules';
 import type { ConnectorRegistrationEntry } from '@briand/shared/capability-contract';
 import { PROFILE_PROTOCOL_URI } from '@briand/shared/module-directory';
-import { ASSISTANT_PROTOCOL_URI, AssistantProtocol } from '@briand/shared/protocol';
+import { BRIAND_PROTOCOL_URI, BriandProtocol } from '@briand/shared/briand-protocol';
 import { internalWorkspaceBundle } from '@briand/shared/workspace-protocol';
 import { normalizeDwnEndpoints, resolveOwnerDwnEndpoints } from '../../dwn-endpoints.js';
 import { PublicDwnRpcClient } from '../../dwn-rpc-client.js';
@@ -197,12 +197,12 @@ export class DelegatedDwnSessionPool {
     unsealed: SealedDelegatePayload,
   ): ModulePermissionRequest[] {
     const scopeUris = new Set<string>([
-      ASSISTANT_PROTOCOL_URI,
+      BRIAND_PROTOCOL_URI,
       ...(unsealed.scopeProtocols ?? []),
       ...entry.allowedProtocols,
     ]);
     const permissions = this.options.backgroundWrites ? (['read', 'write'] as const) : (['read'] as const);
-    const internalUris = new Set<string>([ASSISTANT_PROTOCOL_URI, PROFILE_PROTOCOL_URI]);
+    const internalUris = new Set<string>([BRIAND_PROTOCOL_URI, PROFILE_PROTOCOL_URI]);
     const catalogModules = [...scopeUris]
       .filter(uri => !internalUris.has(uri))
       .flatMap(uri => {
@@ -217,7 +217,7 @@ export class DelegatedDwnSessionPool {
 
     const defaultsByUri = new Map<string, ModulePermissionRequest>();
     for (const req of [
-      { module: AssistantProtocol, permissions },
+      { module: BriandProtocol, permissions },
       // Profile is strictly read-only for delegated MCP connections, even if backgroundWrites is enabled.
       ...(scopeUris.has(PROFILE_PROTOCOL_URI) ? [{ module: ProfileModule, permissions: ['read'] as const }] : []),
       ...catalogModules,

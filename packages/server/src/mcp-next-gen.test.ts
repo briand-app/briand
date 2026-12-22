@@ -5,8 +5,7 @@ import { tmpdir } from 'node:os';
 import { join, resolve } from 'node:path';
 import test from 'node:test';
 import { fileURLToPath } from 'node:url';
-import { ASSISTANT_PROTOCOL_URI } from '@briand/shared/protocol';
-import { PROTOCOL_CATALOG } from '@briand/shared/protocol-catalog';
+import { BRIAND_PROTOCOL_URI } from '@briand/shared/briand-protocol';
 import { BRIAND_AGENT_SKILL_MD } from '@briand/shared/briand-skill';
 import {
   fuseRecallRankings,
@@ -15,29 +14,23 @@ import {
   selectCoreMemories,
   type MemoryRecord,
 } from '@briand/shared/memory';
+import { PROTOCOL_CATALOG } from '@briand/shared/protocol-catalog';
 import { parseTemporalBound } from '@briand/shared/record-temporal';
 import { createApp } from './app.js';
 import { InferenceAuth } from './inference-auth.js';
-import { OAuthIssuer } from './wallet-oauth/oidc-issuer.js';
-import { MemorySemanticIndex, OpenRouterEmbeddingProvider, type MemoryEmbeddingProvider } from './memory-embeddings.js';
-import { MemoryMcpServer, createDefaultLocalConnectorEntry } from './mcp/mcp-server.js';
-import { InMemoryMcpStore } from './test-support/in-memory-mcp-store.js';
 import { BRIAND_SKILL_URI, MCP_SKILLS_EXTENSION } from './mcp/mcp-skills.js';
-import {
-  buildElicitationInputRequests,
-  MCP_TASKS_EXTENSION,
-  signMrtrRequestState,
-  verifyMrtrRequestState,
-} from './mcp/mcp-tasks.js';
-import type { CloudCoordinator } from './cloud-coordinator.js';
-import { BackgroundJobLedger } from './background-jobs.js';
-import { BackgroundJobRunner } from './background-job-runner.js';
+import { createDefaultLocalConnectorEntry, MemoryMcpServer } from './mcp/server/index.js';
+import { MemorySemanticIndex, OpenRouterEmbeddingProvider, type MemoryEmbeddingProvider } from './memory-embeddings.js';
+import { startHttpServer } from './test-support/http-test-harness.js';
+import { InMemoryMcpStore } from './test-support/in-memory-mcp-store.js';
+import { createMcpFixtureInference, DEFAULT_TEST_ORIGIN, postMcpRpc } from './test-support/mcp-http-harness.js';
+import { OAuthIssuer } from './wallet-oauth/oidc-issuer.js';
 
 const EVENTS_URI = PROTOCOL_CATALOG.find(b => b.id === 'events')!.definition.module;
 const TASKS_URI = PROTOCOL_CATALOG.find(b => b.id === 'tasks')!.definition.module;
 const MASTER_KEY = 'mcp-next-gen-test-master-key-32-bytes!!';
 
-test('Item 1: temporal validity, stemming/concept clusters, coreContext brief, and RRF conflict preservation', async () => {
+test('Item 1: temporal validity, stemming recall, coreContext brief, and RRF conflict preservation', async () => {
   const nowIso = '2026-12-21T16:00:00Z';
   const memories: MemoryRecord[] = [
     {
@@ -98,11 +91,11 @@ test('Item 1: temporal validity, stemming/concept clusters, coreContext brief, a
   assert.equal(isTemporallyActive(memories[3]!, nowIso), false);
   assert.equal(isTemporallyActive(memories[0]!, nowIso), true);
 
-  // Offline concept clustering connects "weekend dinner plans" -> "Vegetarian, lives in Wynwood"
-  const recalled = recallMemoriesDetailed('weekend dinner plans', memories, 6, { nowIso });
+  // Lexical/stemming recall matches active memories and excludes expired/future records
+  const recalled = recallMemoriesDetailed('vegetarian wynwood', memories, 6, { nowIso });
   assert.ok(
     recalled.memories.some(m => m.id === 'm-diet'),
-    'concept cluster matches dining/location query',
+    'lexical recall matches active preference',
   );
   assert.equal(
     recalled.memories.some(m => m.id === 'm-expired'),
@@ -215,7 +208,7 @@ test('Item 1: memory_recall returns coreContext & hybrid results; record_search 
   const entry = await createDefaultLocalConnectorEntry({
     ownerDid,
     clientId: 'nextgen-client',
-    allowedProtocols: [ASSISTANT_PROTOCOL_URI, EVENTS_URI, TASKS_URI],
+    allowedProtocols: [BRIAND_PROTOCOL_URI, EVENTS_URI, TASKS_URI],
   });
   const store = new InMemoryMcpStore({
     memories: [
@@ -381,121 +374,50 @@ test('Item 1: memory_recall returns coreContext & hybrid results; record_search 
   );
 });
 
-test('Item 2: SEP-2640 skills, SEP-2663 tasks, MRTR requestState + form elicitation, and SessionStart coreContext fallback', async () => {
+test('Item 2: SEP-2640 skills discovery/read with SHA-256 verification and retired SEP-2663 tasks rejected', async () => {
   const dir = mkdtempSync(join(tmpdir(), 'briand-nextgen-ext-'));
   const issuer = new OAuthIssuer({ dbPath: join(dir, 'oauth.sqlite'), masterKey: MASTER_KEY });
   const owner = 'did:dht:tasks-owner';
-  const dbPath = join(dir, 'jobs.sqlite');
-  const jobs = new BackgroundJobLedger({ path: dbPath, secret: MASTER_KEY });
-  const runner = new BackgroundJobRunner(jobs);
-  runner.register('apps.build', async () => ({
-    result: { ok: true },
-  }));
-  runner.register('capture.records', async () => ({
-    result: { ok: true },
-  }));
-  const jobRunner = {
-    register: (
-      kind: Parameters<BackgroundJobRunner['register']>[0],
-      handler: Parameters<BackgroundJobRunner['register']>[1],
-    ) => runner.register(kind, handler),
-    start: () => {},
-    tick: () => {},
-    cancel: (ownerDid: string, jobId: string) => runner.cancel(ownerDid, jobId),
-    close: () => runner.close(),
-  };
-  const fakeCoordinator = { jobs, jobRunner, close: () => {} } as unknown as CloudCoordinator;
   const app = createApp({
-    origin: 'http://127.0.0.1:5173',
+    origin: DEFAULT_TEST_ORIGIN,
     auth: new InferenceAuth({
       managementVerifier: async () => true,
-      audience: ['http://127.0.0.1:5173'],
+      audience: [DEFAULT_TEST_ORIGIN],
       secure: false,
     }),
     oauthIssuer: issuer,
-    coordinator: fakeCoordinator,
-    inference: {
-      model: 'fixture',
-      generate: async () => ({
-        content: '{}',
-        reasoningDetails: [],
-        usage: { promptTokens: 1, completionTokens: 1, totalTokens: 2 },
-        finishReason: 'stop',
-      }),
-      run: async () => {
-        throw new Error('unused');
-      },
-    },
+    inference: createMcpFixtureInference(),
   });
-  const server = app.listen(0, '127.0.0.1');
-  await new Promise<void>(resolve => server.once('listening', resolve));
-  const baseUrl = `http://127.0.0.1:${(server.address() as { port: number }).port}`;
+  const { server, baseUrl, close: closeServer } = await startHttpServer(app);
 
   try {
-    // Mint two connectors: one full-scope, one read-only (no apps:manage)
     const connA = await issuer.connectController.upsertConnectorEntry({
       ownerDid: owner,
       clientId: 'ext-client-a',
       displayName: 'Ext Client A',
-      allowedProtocols: [ASSISTANT_PROTOCOL_URI, EVENTS_URI],
+      allowedProtocols: [BRIAND_PROTOCOL_URI, EVENTS_URI],
       allowedMemoryScopes: ['*'],
       grantedScopes: ['memory:read', 'module:read', 'module:prepare', 'apps:manage'],
     });
-    const connB = await issuer.connectController.upsertConnectorEntry({
-      ownerDid: owner,
-      clientId: 'ext-client-b',
-      displayName: 'Ext Client B',
-      allowedProtocols: [ASSISTANT_PROTOCOL_URI],
-      allowedMemoryScopes: ['*'],
-      grantedScopes: ['memory:read', 'module:read'],
-    });
-    const mintToken = async (entry: typeof connA, scope: string) => {
-      const minted = await issuer.mintConnectorAccessToken({ entry, resource: `${baseUrl}/mcp`, scope });
-      return minted.accessToken;
-    };
-    const tokA = await mintToken(connA, 'memory:read module:read module:prepare apps:manage');
-    const tokB = await mintToken(connB, 'memory:read module:read');
+    const tokA = (
+      await issuer.issueAccessToken({
+        entry: connA,
+        resource: `${baseUrl}/mcp`,
+        scope: 'memory:read module:read module:prepare apps:manage',
+      })
+    ).access_token;
 
-    const statelessPost = async (
-      token: string,
-      method: string,
-      params: Record<string, unknown>,
-      caps: Record<string, unknown> = {},
-      mcpName?: string,
-    ) => {
-      const r = await fetch(`${baseUrl}/mcp`, {
-        method: 'POST',
-        headers: {
-          Authorization: `Bearer ${token}`,
-          'Content-Type': 'application/json',
-          'MCP-Protocol-Version': '2026-07-28',
-          'Mcp-Method': method,
-          ...(mcpName ? { 'Mcp-Name': mcpName } : {}),
-        },
-        body: JSON.stringify({
-          jsonrpc: '2.0',
-          id: 1,
-          method,
-          params: {
-            ...params,
-            _meta: {
-              'io.modelcontextprotocol/protocolVersion': '2026-07-28',
-              'io.modelcontextprotocol/clientCapabilities': caps,
-            },
-          },
-        }),
-      });
-      return r.json() as Promise<{ result?: Record<string, unknown>; error?: { code: number; message: string } }>;
-    };
+    const statelessPost = async (method: string, params: Record<string, unknown>, mcpName?: string) =>
+      (await postMcpRpc(baseUrl, tokA, method, params, { stateless: true, mcpName })).body;
 
-    // 1. Capabilities advertise SEP-2640 skills and SEP-2663 tasks
-    const discover = await statelessPost(tokA, 'server/discover', {});
+    // 1. Capabilities advertise SEP-2640 skills (and omit retired SEP-2663 tasks)
+    const discover = await statelessPost('server/discover', {});
     const exts = (discover.result?.capabilities as { extensions?: Record<string, unknown> })?.extensions ?? {};
     assert.ok(MCP_SKILLS_EXTENSION in exts, 'advertises io.modelcontextprotocol/skills');
-    assert.ok(MCP_TASKS_EXTENSION in exts, 'advertises io.modelcontextprotocol/tasks');
+    assert.equal('io.modelcontextprotocol/tasks' in exts, false, 'retired tasks extension is not advertised');
 
     // 2. skills/list, skills/get, unknown skill -32602, and skill:// resource read with matching SHA-256
-    const skillsList = await statelessPost(tokA, 'skills/list', {});
+    const skillsList = await statelessPost('skills/list', {});
     assert.equal(skillsList.result?.cacheScope, 'public');
     const skillEntry = ((skillsList.result?.skills as Array<{
       uri: string;
@@ -504,17 +426,15 @@ test('Item 2: SEP-2640 skills, SEP-2663 tasks, MRTR requestState + form elicitat
     }>) ?? [])[0]!;
     assert.equal(skillEntry.uri, BRIAND_SKILL_URI);
     assert.equal(skillEntry.frontmatter.name, 'briand');
-    const skillGet = await statelessPost(tokA, 'skills/get', { uri: BRIAND_SKILL_URI }, {}, BRIAND_SKILL_URI);
+    const skillGet = await statelessPost('skills/get', { uri: BRIAND_SKILL_URI }, BRIAND_SKILL_URI);
     assert.deepEqual(skillGet.result?.skill, skillEntry);
     const badSkill = await statelessPost(
-      tokA,
       'skills/get',
       { uri: 'skill://briand/missing.md' },
-      {},
       'skill://briand/missing.md',
     );
     assert.equal(badSkill.error?.code, -32602);
-    const skillRes = await statelessPost(tokA, 'resources/read', { uri: BRIAND_SKILL_URI }, {}, BRIAND_SKILL_URI);
+    const skillRes = await statelessPost('resources/read', { uri: BRIAND_SKILL_URI }, BRIAND_SKILL_URI);
     assert.equal(skillRes.result?.cacheScope, 'public');
     const skillContent = ((skillRes.result?.contents as Array<{ mimeType: string; text: string }>) ?? [])[0]!;
     assert.equal(skillContent.mimeType, 'text/markdown');
@@ -525,223 +445,14 @@ test('Item 2: SEP-2640 skills, SEP-2663 tasks, MRTR requestState + form elicitat
     );
     assert.equal(skillEntry.resources[0]?.size, Buffer.byteLength(skillContent.text, 'utf8'));
 
-    // 3. SEP-2663 tasks lifecycle: working/input_required, tasks/update answer + scope check, cross-connector 404, cooperative cancel
-    const buildJob = jobs.enqueue({
-      ownerDid: owner,
-      kind: 'apps.build',
-      title: 'Make an events view',
-      input: { request: 'Make an events view', modules: [EVENTS_URI] },
-      idempotencyKey: 'nextgen-build-1',
-      origin: {
-        channel: 'mcp',
-        actorId: connA.spiffeId,
-        grantGeneration: connA.grantGeneration,
-        lineageGeneration: connA.grantGeneration,
-        grantedScopes: ['apps:manage'],
-      },
-    });
-    const buildLease = jobs.claim(30_000, ['apps.build'])!;
-    assert.equal(buildLease.job.id, buildJob.id);
-    jobs.wait(
-      buildLease,
-      'waiting_review',
-      { code: 'APP_CLARIFICATION_REQUIRED', message: 'Light or dark default?' },
-      { question: 'Light or dark default?', questionRound: 1 },
-    );
-
-    const taskGot = await statelessPost(tokA, 'tasks/get', { taskId: buildJob.id });
-    const taskObj = taskGot.result?.task as {
-      taskId: string;
-      status: string;
-      inputRequests?: { answer?: { params?: { mode?: string } } };
-    };
-    assert.equal(taskObj.taskId, buildJob.id);
-    assert.equal(taskObj.status, 'input_required');
-    assert.equal(taskObj.inputRequests?.answer?.params?.mode, 'form');
-
-    // Cross-connector tasks/get and nonexistent taskId both denied cleanly (-32602, never 500)
-    const crossTask = await statelessPost(tokB, 'tasks/get', { taskId: buildJob.id });
-    assert.equal(crossTask.error?.code, -32602);
-    const missingTask = await statelessPost(tokA, 'tasks/get', { taskId: 'job-does-not-exist' });
-    assert.equal(missingTask.error?.code, -32602);
-
-    // Owner-only approval job returns URL elicitation and tasks/update(accept) NEVER approves it
-    const permJob = jobs.enqueue({
-      ownerDid: owner,
-      kind: 'capture.records',
-      title: 'Save events',
-      input: { items: [] },
-      idempotencyKey: 'nextgen-perm-1',
-      origin: {
-        channel: 'mcp',
-        actorId: connA.spiffeId,
-        grantGeneration: connA.grantGeneration,
-        lineageGeneration: connA.grantGeneration,
-        grantedScopes: ['module:prepare'],
-      },
-    });
-    const permLease = jobs.claim(30_000, ['capture.records'])!;
-    assert.equal(permLease.job.id, permJob.id);
-    jobs.wait(
-      permLease,
-      'waiting_permission',
-      { code: 'MODULE_PERMISSION_REQUIRED', message: 'Allow Events write access.' },
-      { permissionRequest: { modules: [EVENTS_URI], access: 'write' } },
-    );
-    await statelessPost(tokA, 'tasks/update', {
-      taskId: permJob.id,
-      inputResponses: { approve: { action: 'accept' } },
-    });
-    assert.equal(
-      jobs.get(owner, permJob.id).status,
-      'waiting_permission',
-      'tasks/update must never approve wallet permissions',
-    );
-
-    // tasks/update with form answer advances clarification job back to queued
-    const ansRes = await statelessPost(tokA, 'tasks/update', {
-      taskId: buildJob.id,
-      inputResponses: { answer: { action: 'accept', content: { answer: 'Dark theme please' } } },
-    });
-    assert.ok(ansRes.result);
-    assert.equal(jobs.get(owner, buildJob.id).status, 'queued');
-
-    // Cooperative cancel transitions to cancelled and stays idempotent on repeat
-    await statelessPost(tokA, 'tasks/cancel', { taskId: buildJob.id });
-    assert.equal(jobs.get(owner, buildJob.id).status, 'cancelled');
-    const repeatCancel = await statelessPost(tokA, 'tasks/cancel', { taskId: buildJob.id });
-    assert.ok(repeatCancel.result);
-
-    // Stateless tools/call with io.modelcontextprotocol/tasks returns resultType: "task"
-    const taskCall = await statelessPost(
-      tokA,
-      'tools/call',
-      {
-        name: 'job_status',
-        arguments: { jobId: permJob.id, waitSeconds: 0 },
-      },
-      { extensions: { [MCP_TASKS_EXTENSION]: {} } },
-      'job_status',
-    );
-    assert.equal(taskCall.result?.resultType, 'task');
-    assert.equal((taskCall.result?.task as { status: string }).status, 'input_required');
-
-    // 4. MRTR requestState signing + tamper check + waiting_configuration never elicits
-    const signed = signMrtrRequestState('secret-1', {
-      continuationKey: 'ck-1',
-      jobId: 'j-1',
-      decisionType: 'clarification',
-      decisionRound: '1:abc',
-    });
-    assert.deepEqual(verifyMrtrRequestState('secret-1', signed)?.jobId, 'j-1');
-    assert.equal(verifyMrtrRequestState('secret-1', `${signed}x`), undefined);
-    assert.equal(verifyMrtrRequestState('other-secret', signed), undefined);
-    assert.equal(
-      buildElicitationInputRequests({ status: 'waiting_configuration', approvalUrl: 'https://briand.app/?job=1' }),
-      undefined,
-    );
-    const reviewWithQuestion = buildElicitationInputRequests({
-      status: 'waiting_review',
-      question: 'Should not become form',
-      reviewIds: ['rev-1'],
-      approvalUrl: 'https://briand.app/?job=2',
-    });
-    assert.equal(reviewWithQuestion?.approve?.params.mode, 'url');
-
-    // MRTR input_required emits signed requestState and rejects tampered token
-    const elicitCall = await statelessPost(
-      tokA,
-      'tools/call',
-      { name: 'job_status', arguments: { jobId: permJob.id, waitSeconds: 0 } },
-      { elicitation: { url: {} } },
-      'job_status',
-    );
-    assert.equal(elicitCall.result?.resultType, 'input_required');
-    assert.equal(typeof elicitCall.result?.requestState, 'string');
-    const tamperedRetry = await statelessPost(
-      tokA,
-      'tools/call',
-      {
-        name: 'job_status',
-        arguments: { jobId: permJob.id, waitSeconds: 0 },
-        requestState: `${String(elicitCall.result?.requestState)}tampered`,
-        inputResponses: { approve: { action: 'accept' } },
-      },
-      { elicitation: { url: {} } },
-      'job_status',
-    );
-    assert.equal((tamperedRetry.result?.structuredContent as { error?: string })?.error, 'STALE_CONTINUATION');
-
-    // MRTR form-mode elicitation emits signed requestState and rejects stale answer after round advances
-    const formJob = jobs.enqueue({
-      ownerDid: owner,
-      kind: 'apps.build',
-      title: 'Make a layout view',
-      input: { request: 'Make a layout view', modules: [EVENTS_URI] },
-      idempotencyKey: 'nextgen-form-mrtr-1',
-      origin: {
-        channel: 'mcp',
-        actorId: connA.spiffeId,
-        grantGeneration: connA.grantGeneration,
-        lineageGeneration: connA.grantGeneration,
-        grantedScopes: ['apps:manage'],
-      },
-    });
-    const formLease1 = jobs.claim(30_000, ['apps.build'])!;
-    assert.equal(formLease1.job.id, formJob.id);
-    jobs.wait(
-      formLease1,
-      'waiting_review',
-      { code: 'APP_CLARIFICATION_REQUIRED', message: 'Which layout?' },
-      { question: 'Which layout?', questionRound: 1 },
-    );
-    const formElicit = await statelessPost(
-      tokA,
-      'tools/call',
-      { name: 'job_status', arguments: { jobId: formJob.id, waitSeconds: 0 } },
-      { elicitation: { form: {} } },
-      'job_status',
-    );
-    assert.equal(formElicit.result?.resultType, 'input_required');
-    assert.equal(typeof formElicit.result?.requestState, 'string');
-    const formInputReqs = formElicit.result?.inputRequests as { answer?: { params?: { mode?: string } } };
-    assert.equal(formInputReqs?.answer?.params?.mode, 'form');
-
-    // Advance the job to question round 2 before replaying the round 1 continuation
-    jobs.answer(owner, formJob.id, 'Grid', { expectedRound: 1 });
-    const formLease2 = jobs.claim(30_000, ['apps.build'])!;
-    assert.equal(formLease2.job.id, formJob.id);
-    jobs.wait(
-      formLease2,
-      'waiting_review',
-      { code: 'APP_CLARIFICATION_REQUIRED', message: 'Which font?' },
-      { question: 'Which font?', questionRound: 2 },
-    );
-    const staleFormReply = await statelessPost(
-      tokA,
-      'tools/call',
-      {
-        name: 'job_status',
-        arguments: { jobId: formJob.id, waitSeconds: 0 },
-        requestState: formElicit.result?.requestState,
-        inputResponses: { answer: { action: 'accept', content: { answer: 'List' } } },
-      },
-      { elicitation: { form: {} } },
-      'job_status',
-    );
-    assert.equal(
-      (staleFormReply.result?.structuredContent as { staleContinuation?: boolean })?.staleContinuation,
-      true,
-    );
-    const stillRound2 = jobs.get(owner, formJob.id);
-    assert.equal(stillRound2.status, 'waiting_review');
-    assert.equal((stillRound2.result as { question?: string } | undefined)?.question, 'Which font?');
+    // 3. Retired tasks/* RPC methods return -32601 Method not found
+    const retiredTask = await postMcpRpc(baseUrl, tokA, 'tasks/get', { taskId: 'job-1' }, { stateless: true });
+    assert.equal(retiredTask.status, 404);
+    assert.equal(retiredTask.body.error?.code, -32601);
   } finally {
     server.closeAllConnections();
-    await new Promise<void>(resolve => server.close(() => resolve()));
-    app.locals.closeInference();
+    await closeServer();
     issuer.close();
-    jobs.close();
     rmSync(dir, { recursive: true, force: true });
   }
 });

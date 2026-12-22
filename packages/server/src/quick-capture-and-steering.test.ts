@@ -2,9 +2,7 @@ import assert from 'node:assert/strict';
 import test from 'node:test';
 import express from 'express';
 import { findFileReferenceFields, FILES_PROTOCOL_URI } from '@briand/shared/files-protocol';
-import { ATTACHMENT_PROTOCOL_URI } from '@briand/shared/attachment-protocol';
-import { ASSISTANT_PROTOCOL_URI } from '@briand/shared/protocol';
-import { DATA_PROTOCOL_URI } from '@briand/shared/data-protocol';
+import { BRIAND_PROTOCOL_URI } from '@briand/shared/briand-protocol';
 import { WORKSPACE_PROTOCOL_URI } from '@briand/shared/workspace-protocol';
 import { PROTOCOL_CATALOG } from '@briand/shared/protocol-catalog';
 import type {
@@ -87,9 +85,7 @@ function makeFakeInference(handlers: {
   });
 }
 
-function makeInMemoryData(
-  initialModules: string[] = [ASSISTANT_PROTOCOL_URI, DATA_PROTOCOL_URI, WORKSPACE_PROTOCOL_URI],
-) {
+function makeInMemoryData(initialModules: string[] = [BRIAND_PROTOCOL_URI, WORKSPACE_PROTOCOL_URI]) {
   const store = new Map<string, BackgroundDataRecord>();
   const promotedOps: string[] = [];
   const modules = new Set(initialModules);
@@ -246,7 +242,7 @@ test('#6: BackgroundJobLedger steering validation, secret rejection, limit, cons
     assert.equal(ledger.get(OWNER, job.id).progress?.steerings?.[0]?.status, 'applied');
 
     ledger.forgetSources(OWNER, [job.id]);
-    assert.equal(ledger.listSteerings(OWNER, job.id).length, 0);
+    assert.equal((ledger.get(OWNER, job.id).progress?.steerings ?? []).length, 0);
   } finally {
     ledger.close();
   }
@@ -396,14 +392,7 @@ test('#6: OpenRouterClient injects mid-flight steering between rounds and emits 
 });
 
 test('#7: CaptureService gates uncertainFields for review and promotes standalone keepOriginalFiles after approval', async () => {
-  const mem = makeInMemoryData([
-    ASSISTANT_PROTOCOL_URI,
-    DATA_PROTOCOL_URI,
-    WORKSPACE_PROTOCOL_URI,
-    BOOKMARKS_URI,
-    ATTACHMENT_PROTOCOL_URI,
-    FILES_PROTOCOL_URI,
-  ]);
+  const mem = makeInMemoryData([BRIAND_PROTOCOL_URI, WORKSPACE_PROTOCOL_URI, BOOKMARKS_URI, FILES_PROTOCOL_URI]);
   const capture = new CaptureService({ data: mem.exec, inference: makeFakeInference({}) });
   const ledger = new BackgroundJobLedger({ path: ':memory:', secret: SECRET });
   try {
@@ -475,14 +464,7 @@ test('#7: CaptureService gates uncertainFields for review and promotes standalon
 });
 
 test('#7: CaptureService auto-links bills.bill.document without pre-approval promotion, then promotes on approval', async () => {
-  const mem = makeInMemoryData([
-    ASSISTANT_PROTOCOL_URI,
-    DATA_PROTOCOL_URI,
-    WORKSPACE_PROTOCOL_URI,
-    BILLS_URI,
-    ATTACHMENT_PROTOCOL_URI,
-    FILES_PROTOCOL_URI,
-  ]);
+  const mem = makeInMemoryData([BRIAND_PROTOCOL_URI, WORKSPACE_PROTOCOL_URI, BILLS_URI, FILES_PROTOCOL_URI]);
   const capture = new CaptureService({ data: mem.exec, inference: makeFakeInference({}) });
   const ledger = new BackgroundJobLedger({ path: ':memory:', secret: SECRET });
   try {
@@ -552,13 +534,7 @@ test('#7: CaptureService auto-links bills.bill.document without pre-approval pro
 });
 
 test('#6: MicroAppService consumes mid-flight steering during build and falls back safely to lastVerified if steered rebuild fails', async () => {
-  const mem = makeInMemoryData([
-    ASSISTANT_PROTOCOL_URI,
-    DATA_PROTOCOL_URI,
-    WORKSPACE_PROTOCOL_URI,
-    APPS_PROTOCOL_URI,
-    BOOKMARKS_URI,
-  ]);
+  const mem = makeInMemoryData([BRIAND_PROTOCOL_URI, WORKSPACE_PROTOCOL_URI, APPS_PROTOCOL_URI, BOOKMARKS_URI]);
   const ledger = new BackgroundJobLedger({ path: ':memory:', secret: SECRET });
   const runner = new BackgroundJobRunner(ledger);
   let buildCall = 0;
@@ -585,7 +561,6 @@ test('#6: MicroAppService consumes mid-flight steering during build and falls ba
             versionId: `v-${'1'.repeat(40)}`,
             digest: 'd'.repeat(64),
             files: [],
-            sourceArchive: Buffer.from('zip').toString('base64'),
             verification: {
               status: 'verified',
               structuralPassed: true,
@@ -607,7 +582,6 @@ test('#6: MicroAppService consumes mid-flight steering during build and falls ba
           versionId: `v-${'1'.repeat(40)}`,
           digest: 'd'.repeat(64),
           files: [],
-          sourceArchive: Buffer.from('zip').toString('base64'),
         };
       },
     } as unknown as CloudCoordinator,
@@ -694,13 +668,7 @@ test('#6: MicroAppService consumes mid-flight steering during build and falls ba
 });
 
 test('#6 & #7: BackgroundChatService plan preview wait/resume + trace provenance + quickCapture/voiceDump flags', async () => {
-  const mem = makeInMemoryData([
-    ASSISTANT_PROTOCOL_URI,
-    DATA_PROTOCOL_URI,
-    WORKSPACE_PROTOCOL_URI,
-    BOOKMARKS_URI,
-    EXPENSES_URI,
-  ]);
+  const mem = makeInMemoryData([BRIAND_PROTOCOL_URI, WORKSPACE_PROTOCOL_URI, BOOKMARKS_URI, EXPENSES_URI]);
   const ledger = new BackgroundJobLedger({ path: ':memory:', secret: SECRET });
   const runner = new BackgroundJobRunner(ledger);
   let lastInferenceReq: InferenceRequest | undefined;

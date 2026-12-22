@@ -18,7 +18,7 @@ async function generateP256PublicJwk(): Promise<JsonWebKey> {
   return crypto.subtle.exportKey('jwk', pair.publicKey);
 }
 
-test('SoftwareEnclaveAttestationProvider & DefaultEnclaveAttestationVerifier enforce tenant, machine, nonce, PCRs, expiry, and hardware-TEE policy', async () => {
+test('SoftwareEnclaveAttestationProvider & DefaultEnclaveAttestationVerifier enforce tenant, machine, nonce, and expiry policy', async () => {
   const ownerDid = 'did:dht:alice-attestation-owner';
   const expectedHash = await ownerDidHash(ownerDid);
   const enclavePubJwk = await generateP256PublicJwk();
@@ -46,7 +46,6 @@ test('SoftwareEnclaveAttestationProvider & DefaultEnclaveAttestationVerifier enf
     expectedMachineId: 'vm-alice-01',
     expectedOwnerDid: ownerDid,
     expectedNonce: 'nonce-123',
-    expectedPcrs: { PCR0: 'AA11BB22CC33DD44' },
     now: baseNowMs + 5_000,
   });
   assert.equal(ok.valid, true);
@@ -100,54 +99,6 @@ test('SoftwareEnclaveAttestationProvider & DefaultEnclaveAttestationVerifier enf
   });
   assert.equal(tamperedRes.valid, false);
   assert.match(tamperedRes.reason ?? '', /signature/i);
-
-  // 7. PCR mismatch fails closed
-  const pcrMismatch = await verifier.verifyAttestation(doc, {
-    expectedMachineId: 'vm-alice-01',
-    expectedPcrs: { PCR0: 'deadbeef00000000' },
-    now: baseNowMs + 5_000,
-  });
-  assert.equal(pcrMismatch.valid, false);
-  assert.match(pcrMismatch.reason ?? '', /PCR0/);
-
-  // 8. requireHardwareTee rejects software-v1 quotes
-  const hwRequired = await verifier.verifyAttestation(doc, {
-    expectedMachineId: 'vm-alice-01',
-    requireHardwareTee: true,
-    now: baseNowMs + 5_000,
-  });
-  assert.equal(hwRequired.valid, false);
-  assert.match(hwRequired.reason ?? '', /Hardware TEE/);
-
-  // 9. Pluggable AWS Nitro Enclave quote verifier (`aws-nitro-nsm-v1`) swaps in cleanly
-  const nitroDoc: EnclaveAttestationDocument = {
-    ...doc,
-    format: 'aws-nitro-nsm-v1',
-    signatureOrQuote: 'cose-sign1-nsm-quote-stub',
-  };
-  const unconfiguredNitro = await verifier.verifyAttestation(nitroDoc, {
-    expectedMachineId: 'vm-alice-01',
-    requireHardwareTee: true,
-    now: baseNowMs + 5_000,
-  });
-  assert.equal(unconfiguredNitro.valid, false);
-  assert.match(unconfiguredNitro.reason ?? '', /Nitro NSM quote verifier is not configured/);
-
-  const nitroVerifier = new DefaultEnclaveAttestationVerifier({
-    nitroQuoteVerifier: async (incoming, opts) => ({
-      valid: incoming.signatureOrQuote === 'cose-sign1-nsm-quote-stub',
-      enclaveKeyThumbprint: opts.enclaveKeyThumbprint,
-      format: 'aws-nitro-nsm-v1',
-    }),
-  });
-  const verifiedNitro = await nitroVerifier.verifyAttestation(nitroDoc, {
-    expectedMachineId: 'vm-alice-01',
-    expectedPcrs: { PCR0: 'aa11bb22cc33dd44' },
-    requireHardwareTee: true,
-    now: baseNowMs + 5_000,
-  });
-  assert.equal(verifiedNitro.valid, true);
-  assert.equal(verifiedNitro.format, 'aws-nitro-nsm-v1');
 });
 
 test('EnclaveKeyPinRegistry & BrowserEnclaveClient defeat post-TOFU Gateway enclave key substitution', async () => {

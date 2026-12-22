@@ -139,15 +139,6 @@ export function computeSearchHandle(
 export interface MemoryMcpDataStore {
   listMemories(): Promise<MemoryRecord[]>;
   listMemoriesWithCoverage?(): Promise<{ memories: MemoryRecord[]; complete: boolean }>;
-  createMemory(
-    record: Omit<MemoryRecord, 'id'> & { id?: string },
-    context?: { idempotencyKey?: string; actorSpiffeId?: string; grantGeneration?: number; payloadDigest?: string },
-  ): Promise<MemoryRecord>;
-  findStagedMemoryByIdempotency?(
-    actorSpiffeId: string,
-    idempotencyKey: string,
-    expected?: { payloadDigest?: string; grantGeneration?: number },
-  ): MemoryRecord | undefined;
   checkIdempotencyBatch?(input: {
     actorSpiffeId: string;
     grantGeneration: number;
@@ -168,7 +159,6 @@ export interface MemoryMcpDataStore {
     maxConversations?: number;
     signal?: AbortSignal;
   }): Promise<McpSessionsPageResult>;
-  upsertSession?(session: McpSessionRecord): Promise<McpSessionRecord>;
   liveModuleScopes?(): Promise<readonly string[]>;
   queryLiveModuleRecordsPage?(input: {
     protocol: string;
@@ -363,7 +353,6 @@ export interface McpServerContext {
   readonly versionSecret: string;
   readonly recordCursors: OpaqueCursorStore<McpModuleRecordPageState>;
   readonly sessionCursors: OpaqueCursorStore<McpSessionsPageState>;
-  readonly proposalIdempotency: Map<string, { record: MemoryRecord; payloadDigest: string }>;
   readonly batchIdempotency: Map<string, { payloadDigest: string; result: Record<string, unknown> }>;
   readonly profileHintCache: Map<string, { value: McpConnectedProfile | null; expiresAt: number }>;
 

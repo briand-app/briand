@@ -1,8 +1,7 @@
 import type { BackgroundDataOperation, BackgroundDataResult } from '@briand/shared/background-data';
 import type { BackgroundJob, BackgroundJobKind, TurnPlanStep } from '@briand/shared/background-jobs';
 import type { SealedMachineDelegatedSessionEnvelope } from '@briand/shared/capability-contract';
-import type { ModuleProposalDecisionRequest, ModuleProposalDetailResponse } from '@briand/shared/module-proposal';
-import type { PersonalApp, PersonalAppSuggestion } from '@briand/shared/personal-apps';
+import type { PersonalApp } from '@briand/shared/personal-apps';
 import { isRecord } from '@briand/shared/record-schema';
 import {
   APPS_PROTOCOL_URI,
@@ -10,7 +9,6 @@ import {
   type CapturePolicy,
   type CaptureReview,
 } from '@briand/shared/workspace-protocol';
-import { withKeyedLock } from '../async-lock.js';
 import {
   JobExecutionError,
   JobWaitError,
@@ -35,13 +33,11 @@ import { currentUsageScope } from '../usage-meter.js';
 import * as workspaceApps from './apps.js';
 import { readConnectorRecords, type ReadConnectorRecordsOptions } from './connector-records.js';
 import { registerWorkspaceHandlers, registerWrappedJobHandler } from './handlers.js';
-import * as moduleProposals from './module-proposals.js';
 import * as reviewsFiles from './reviews-files.js';
 import * as workspaceSessions from './sessions.js';
 import type {
   BackgroundWorkspaceOptions,
   ConnectorAccess,
-  ModuleAuthoringMode,
   RecordCursorState,
   ReviewDecision,
   WorkspaceAccess,
@@ -59,12 +55,10 @@ export class BackgroundWorkspace {
   readonly microapps: MicroAppService;
   readonly memoryDream: MemoryDreamService;
   readonly routines: RoutineService;
-  readonly moduleAuthoringMode: ModuleAuthoringMode;
   readonly semanticIndex?: MemorySemanticIndex;
   private readonly safety?: SafetyChecker;
   private readonly connectorAccess?: ConnectorAccess;
   private readonly decidedGraceMs: number;
-  private readonly authoringLocks = new Map<string, Promise<unknown>>();
   private readonly recordCursors: OpaqueCursorStore<RecordCursorState>;
   private readonly continued = new Map<string, number>();
   private readonly deciding = new Map<string, number>();
@@ -79,13 +73,6 @@ export class BackgroundWorkspace {
     this.safety = options.safety;
     this.semanticIndex = options.semanticIndex;
     this.decidedGraceMs = options.decidedGraceMs ?? 20_000;
-    this.moduleAuthoringMode =
-      options.moduleAuthoring ??
-      (process.env.ENBOX_MODULE_AUTHORING === 'disabled'
-        ? 'disabled'
-        : process.env.ENBOX_MODULE_AUTHORING === 'enabled'
-          ? 'enabled'
-          : 'opt-in');
     const attributed = () => {
       if (!currentUsageScope())
         throw new JobExecutionError(
@@ -115,10 +102,7 @@ export class BackgroundWorkspace {
       inference: this.inference,
       data: (owner, request, context) => this.data(owner, request, context),
       onListingChange: (owner, _module, path) =>
-        this.listingChanges.emit(
-          owner,
-          path === 'app' || path === 'appSuggestion' ? 'apps' : path === 'review' ? 'reviews' : 'receipts',
-        ),
+        this.listingChanges.emit(owner, path === 'app' ? 'apps' : path === 'review' ? 'reviews' : 'receipts'),
       checkRequester: (context, module, access = 'write') => {
         if (context.lease.job.origin?.channel === 'mcp')
           return this.requireConnectorAccess(context.lease.ownerDid, context.lease.job.origin, module, access);
@@ -161,7 +145,6 @@ export class BackgroundWorkspace {
       requireConnectorAccess: (owner, origin, module, access) =>
         this.requireConnectorAccess(owner, origin, module, access),
       readConnectorRecords: (owner, origin, input, context) => this.readConnectorRecords(owner, origin, input, context),
-      withModuleAuthoringLock: (owner, fn) => this.withModuleAuthoringLock(owner, fn),
       notifyDirectoryChanged: owner => this.notifyDirectoryChanged(owner),
     };
     const chat = new BackgroundChatService(this, {
@@ -301,15 +284,7 @@ export class BackgroundWorkspace {
     if (kind === 'capture.records') validateCaptureInput(input);
     if (kind === 'assistant.turn') input = validateBackgroundChat(input);
     if (kind === 'apps.build') {
-      const buildInput = validateAppBuild(input);
-      if (buildInput.modelVariant && !this.microapps.resolveVariant(buildInput.modelVariant)) {
-        throw new JobExecutionError(
-          'INVALID_APP_VARIANT',
-          'The selected app builder variant is not enabled on this server.',
-          false,
-        );
-      }
-      input = buildInput;
+      input = validateAppBuild(input);
     }
     if (kind === 'apps.publish') {
       const publication = validateAppPublish(input);
@@ -333,10 +308,8 @@ export class BackgroundWorkspace {
       'assistant.turn': 'Continue conversation',
       'capture.records': 'Organize conversation data',
       'capture.undo': 'Undo captured save',
-      'apps.suggest': 'Find useful apps',
       'apps.build': 'Build your app',
       'apps.publish': 'Publish your app',
-      'apps.refresh': 'Refresh app data',
       'records.read': 'Read saved records',
       'module.access': 'Allow module access',
       'conversation.sync': 'Sync connected conversation',
@@ -384,20 +357,8 @@ export class BackgroundWorkspace {
     );
   }
 
-  withModuleAuthoringLock<T>(owner: string, fn: () => Promise<T>): Promise<T> {
-    return withKeyedLock(this.authoringLocks, owner, fn);
-  }
-
   notifyDirectoryChanged(owner: string): void {
     this.listingChanges.emit(owner, 'directory');
-  }
-
-  getModuleProposal(owner: string, jobId: string): ModuleProposalDetailResponse {
-    return moduleProposals.getModuleProposal(this.host, owner, jobId);
-  }
-
-  decideModuleProposal(owner: string, jobId: string, decision: ModuleProposalDecisionRequest): Promise<BackgroundJob> {
-    return moduleProposals.decideModuleProposal(this.host, owner, jobId, decision);
   }
 
   async setPolicy(owner: string, module: string, mode: CapturePolicy['mode'], requestId: string) {
@@ -479,10 +440,6 @@ export class BackgroundWorkspace {
     );
   }
 
-  readAttachedFileMetadata(owner: string, kind: 'file' | 'attachment', recordId: string) {
-    return reviewsFiles.readAttachedFileMetadata(this.host, owner, kind, recordId);
-  }
-
   async receipts(owner: string) {
     return (await this.capture.receipts(owner)).map(receipt =>
       reviewsFiles.redactForgottenReceipt(this.host, owner, receipt),
@@ -495,22 +452,8 @@ export class BackgroundWorkspace {
     return { ...detail, receipt: reviewsFiles.redactForgottenReceipt(this.host, owner, detail.receipt) };
   }
 
-  apps(
-    owner: string,
-  ): Promise<{ apps: PersonalApp[]; suggestions: PersonalAppSuggestion[]; accessRequired?: boolean }> {
+  apps(owner: string): Promise<{ apps: PersonalApp[]; accessRequired?: boolean }> {
     return workspaceApps.listOwnerApps(this.host, owner);
-  }
-
-  appRefreshScheduleId(owner: string, appId: string): string {
-    return workspaceApps.appRefreshScheduleId(owner, appId);
-  }
-
-  appRefreshSchedule(owner: string, appId: string) {
-    return workspaceApps.getAppRefreshSchedule(this.host, owner, appId);
-  }
-
-  dismissSuggestion(owner: string, id: string, requestId: string): Promise<void> {
-    return workspaceApps.dismissAppSuggestion(this.host, owner, id, requestId);
   }
 
   deleteApp(owner: string, appId: string): Promise<{ deleted: true; appId: string }> {

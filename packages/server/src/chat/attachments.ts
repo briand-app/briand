@@ -1,4 +1,4 @@
-import { ATTACHMENT_PROTOCOL_URI } from '@briand/shared/attachment-protocol';
+import { BRIAND_PROTOCOL_URI } from '@briand/shared/briand-protocol';
 import { type AttachmentRef, sanitizeAttachmentRefs } from '@briand/shared/attachments';
 import type { BackgroundDataRecord } from '@briand/shared/background-data';
 import { FILES_PROTOCOL_URI, type PortableFileRef } from '@briand/shared/files-protocol';
@@ -56,12 +56,12 @@ export function enrichIdentityDocumentSources(
     if (item.portablePortraitRef) {
       addLink(item.portablePortraitRef.recordId, FILES_PROTOCOL_URI, 'file', item.portablePortraitRef.contextId);
     } else {
-      addLink(item.ref.recordId, ATTACHMENT_PROTOCOL_URI, 'attachment');
+      addLink(item.ref.recordId, BRIAND_PROTOCOL_URI, 'attachment');
     }
     if (item.portableSourceRef) {
       addLink(item.portableSourceRef.recordId, FILES_PROTOCOL_URI, 'file', item.portableSourceRef.contextId);
     } else {
-      addLink(item.sourceRecordId, ATTACHMENT_PROTOCOL_URI, 'attachment');
+      addLink(item.sourceRecordId, BRIAND_PROTOCOL_URI, 'attachment');
     }
   }
   return records.map(record => {
@@ -254,7 +254,7 @@ export async function analyzeTurnAttachments({
         result.status === 'ready' && derivedEntry
           ? (derivedForRef?.portablePortraitRef && derivedForRef?.portableSourceRef
               ? `${result.text}\n\n[Extracted ID holder portrait and source document saved portably to Enbox Files (${FILES_PROTOCOL_URI}): portrait recordId="${derivedForRef.portablePortraitRef.recordId}", source recordId="${derivedForRef.portableSourceRef.recordId}", moduleUri="${FILES_PROTOCOL_URI}", modulePath="file". Include both references in identity-documents document.sources when saving.]`
-              : `${result.text}\n\n[Extracted ID holder portrait saved encrypted to owner DWN attachment: recordId="${derivedEntry.ref.recordId}", sourceRecordId="${ref.recordId}", moduleUri="${ATTACHMENT_PROTOCOL_URI}", modulePath="attachment". Include both references in identity-documents document.sources when saving.]`
+              : `${result.text}\n\n[Extracted ID holder portrait saved encrypted to owner DWN attachment: recordId="${derivedEntry.ref.recordId}", sourceRecordId="${ref.recordId}", moduleUri="${BRIAND_PROTOCOL_URI}", modulePath="attachment". Include both references in identity-documents document.sources when saving.]`
             ).slice(0, 12_000)
           : result.text;
       analyzed.push({

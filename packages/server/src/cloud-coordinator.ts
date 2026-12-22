@@ -21,8 +21,8 @@ import type {
   EnclaveDelegatedReadExecutor,
   MachineDelegatedReadOperation,
   MachineDelegatedReadResult,
-} from './mcp/delegated-dwn-store.js';
-import { MemoryMcpError } from './mcp/mcp-server.js';
+} from './mcp/stores/index.js';
+import { MemoryMcpError } from './mcp/server/index.js';
 import type { EnclaveDelegatedSessionBridge, SealedDelegatePayload } from './wallet-oauth/workload-sealer.js';
 import type { UseBwrapMode } from './worker-sandbox.js';
 import { BackgroundJobLedger } from './background-jobs.js';
@@ -404,11 +404,6 @@ export class CloudCoordinator implements EnclaveDelegatedSessionBridge, EnclaveD
 
   private fullOwnerHash(accountId: string): string {
     return createHash('sha256').update(accountId).digest('hex');
-  }
-
-  async getTrustedSpirePublicKeyJwk(): Promise<{ kty: 'OKP'; crv: 'Ed25519'; x: string }> {
-    const keys = await this.gatewayKeysPromise;
-    return keys.publicKeyJwk;
   }
 
   private clearIdleTimer(accountId: string): void {

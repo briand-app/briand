@@ -107,7 +107,6 @@ export interface PersonalAppManifest {
   /** Agent-discovered, verified public data sources; generated code cannot fetch arbitrary URLs. */
   dataSources: import('./app-data-sources.js').AppDataSource[];
   services?: { dataSources: string; sourceToken: string };
-  cache?: { module: string; path: 'cache' };
 }
 export type SchemaUpdateCompatibility = 'additive' | 'breaking' | 'unknown';
 
@@ -139,17 +138,6 @@ export interface PersonalApp {
   createdByGeneration?: number;
   createdByLineage?: number;
   buildJobId?: string;
-  lastRefreshedAt?: string;
-}
-export interface PersonalAppSuggestion {
-  schemaVersion: 1;
-  suggestionId: string;
-  name: string;
-  description: string;
-  modules: string[];
-  recordCount: number;
-  status: 'available' | 'dismissed' | 'created';
-  createdAt: string;
 }
 export const MAX_APP_REQUEST_LENGTH = 4000;
 
@@ -181,7 +169,6 @@ export interface AppBuildInput {
   request?: string;
   modules: string[];
   appId?: string;
-  suggestionId?: string;
   publish?: boolean;
   /** Caps editable modules. Omission lets the planner choose, within existing scope on revisions. */
   writeModules?: string[];
@@ -207,8 +194,6 @@ export interface AppBuildInput {
    */
   interactive?: boolean | 'auto';
   clarifications?: string[];
-  /** Optional allowlisted A/B variant ID resolved on the server. */
-  modelVariant?: string;
   /** Set only by the authenticated app-clarification decision path. */
   approvedSourceBindings?: string[];
   context?: import('./background-jobs.js').AppJobContext;
@@ -220,11 +205,8 @@ export interface PersonalAppVersion {
   manifest: PersonalAppManifest;
   createdAt: string;
   artifactDigest: string;
-  /** Gzip-compressed JSON source archive, encrypted with this DWN record. */
-  sourceArchive: string;
   source: { tsx: string; css: string };
   parentVersion?: string;
-  modelVariant?: string;
   buildModels?: { appPlanning: string; appCode: string };
   verification?: import('./app-artifacts.js').AppVerificationSummary;
   deployment?: { url: string; deploymentId: string; publishedAt: string };

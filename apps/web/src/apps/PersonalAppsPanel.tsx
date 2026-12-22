@@ -1,4 +1,4 @@
-import { useCallback, useEffect, useMemo, useRef, useState } from 'react';
+import { useCallback, useEffect, useRef, useState } from 'react';
 import {
   Download,
   ExternalLink,
@@ -9,11 +9,10 @@ import {
   RefreshCw,
   Trash2,
   UploadCloud,
-  X,
 } from 'lucide-react';
 import { APPS_PROTOCOL_URI } from '@briand/shared/workspace-protocol';
 import type { PersonalApp, PersonalAppVersion } from '@briand/shared/personal-apps';
-import type { BackgroundJob, BackgroundSchedule } from '@briand/shared/background-jobs';
+import type { BackgroundJob } from '@briand/shared/background-jobs';
 import { browserProtocols, browserData } from '../enbox-client';
 import { apiCredentials, apiUrl, authHeaders } from '../api';
 import { backgroundApi, browserBackground } from '../background-client';
@@ -24,9 +23,9 @@ import { appLibraryStatus, describeVerification } from '../job-progress';
 import AppPreview from './AppPreview';
 import { AppBuildCard } from './ContextApp';
 import AppCreator, { draftFromApp, type AppDraft } from './AppCreator';
-import ShareAppDialog, { buildShareAppUrls } from './ShareAppDialog';
+import ShareAppDialog, { buildShareAppUrls, resolveShareableApp } from './ShareAppDialog';
 import { mergeJobs, watchChanges } from '../change-stream';
-import { dismissSharedSuggestion, refreshSharedApps, useSharedApps } from '../workspace-stores';
+import { refreshSharedApps, useSharedApps } from '../workspace-stores';
 import { withApprovalReason } from '../wallet-approval';
 import { InitialTile, Modal, errorCodeOf, errorText, isEntitlementErrorCode } from '../shared/ui';
 import './apps.css';
@@ -35,23 +34,18 @@ export default function PersonalAppsPanel({
   connected,
   ownerDid,
   onConnect,
-  onActivity,
   onOpenSettings,
 }: {
   connected: boolean;
   ownerDid?: string;
   onConnect(): void;
-  onActivity(): void;
+  onActivity?: () => void;
   onOpenSettings?(): void;
 }) {
   const sharedApps = useSharedApps(ownerDid, connected && Boolean(ownerDid));
   const apps = sharedApps.apps;
   const accessRequired = sharedApps.accessRequired;
   const loading = !sharedApps.loaded;
-  const suggestions = useMemo(
-    () => sharedApps.suggestions.filter(suggestion => !sharedApps.dismissedIds.includes(suggestion.suggestionId)),
-    [sharedApps.suggestions, sharedApps.dismissedIds],
-  );
   const [modules, setModules] = useState<Array<{ protocol: string; label: string }>>([]);
   const [jobs, setJobs] = useState<BackgroundJob[]>([]);
   const [actionError, setActionError] = useState('');
@@ -87,18 +81,14 @@ export default function PersonalAppsPanel({
     setVersions([]);
     setPreviewVersion(undefined);
     setPreviewError('');
-    setRefreshSchedule(null);
-    setRefreshInterval('off');
     linkedVersion.current = null;
     const url = new URL(location.href);
     url.searchParams.delete('app');
     url.searchParams.delete('version');
     history.replaceState(null, '', url);
   };
-  const [versions, setVersions] = useState<Array<Omit<PersonalAppVersion, 'sourceArchive' | 'source'>>>([]);
+  const [versions, setVersions] = useState<Array<Omit<PersonalAppVersion, 'source'>>>([]);
   const [previewVersion, setPreviewVersion] = useState<string>();
-  const [refreshSchedule, setRefreshSchedule] = useState<BackgroundSchedule | null>(null);
-  const [refreshInterval, setRefreshInterval] = useState('off');
 
   const refreshJobs = useCallback(async () => {
     if (!connected || !ownerDid) return;
@@ -131,8 +121,6 @@ export default function PersonalAppsPanel({
         setVersions([]);
         setPreviewVersion(undefined);
         setPreviewError('');
-        setRefreshSchedule(null);
-        setRefreshInterval('off');
         return undefined;
       }
       return fresh;
@@ -160,17 +148,8 @@ export default function PersonalAppsPanel({
     if (!ownerDid) return;
     setActionError('');
     setActionErrorCode(undefined);
-    const freshState = await refreshSharedApps(ownerDid);
-    if (!freshState || freshState.error || freshState.accessRequired) {
-      setSharingApp(undefined);
-      return;
-    }
-    const fresh = freshState.apps.find(item => item.appId === app.appId);
-    if (fresh && fresh.publishedVersion && fresh.publishedUrl && buildShareAppUrls(fresh.publishedUrl)) {
-      setSharingApp(fresh);
-    } else {
-      setSharingApp(undefined);
-    }
+    const { app: shareable } = await resolveShareableApp(ownerDid, app.appId);
+    setSharingApp(shareable);
   };
   useEffect(() => {
     if (!connected || !ownerDid) return;
@@ -201,9 +180,7 @@ export default function PersonalAppsPanel({
   useEffect(() => {
     if (!selected) return;
     let active = true;
-    void backgroundApi<{ versions: Array<Omit<PersonalAppVersion, 'sourceArchive' | 'source'>> }>(
-      `/apps/${selected.appId}/versions`,
-    )
+    void backgroundApi<{ versions: Array<Omit<PersonalAppVersion, 'source'>> }>(`/apps/${selected.appId}/versions`)
       .then(result => {
         if (active) {
           setVersions(result.versions);
@@ -216,20 +193,6 @@ export default function PersonalAppsPanel({
       .catch(error => {
         if (active) setPreviewError(errorText(error));
       });
-    if (selected.manifest.dataSources.length) {
-      void backgroundApi<{ schedule: BackgroundSchedule | null }>(`/apps/${selected.appId}/refresh-schedule`)
-        .then(({ schedule }) => {
-          if (!active) return;
-          setRefreshSchedule(schedule);
-          setRefreshInterval(schedule?.enabled ? String(Math.round(schedule.intervalMs / 60000)) : 'off');
-        })
-        .catch(error => {
-          if (active) setPreviewError(errorText(error));
-        });
-    } else {
-      setRefreshSchedule(null);
-      setRefreshInterval('off');
-    }
     return () => {
       active = false;
     };
@@ -254,11 +217,6 @@ export default function PersonalAppsPanel({
       setBusy('');
     }
   };
-  const dismiss = (id: string) =>
-    action(id, async () => {
-      if (!ownerDid) return;
-      await dismissSharedSuggestion(ownerDid, id, accessRequired);
-    });
   const created = (job: BackgroundJob) => {
     setForm(undefined);
     focusJob(job.id, job);
@@ -301,7 +259,6 @@ export default function PersonalAppsPanel({
       link.click();
       setTimeout(() => URL.revokeObjectURL(url), 1000);
     });
-  const availableIdeas = suggestions.filter(item => item.status === 'available');
   const labels = new Map(modules.map(module => [module.protocol, module.label]));
   const revise = (app: PersonalApp) => {
     setForm(draftFromApp(app));
@@ -325,16 +282,6 @@ export default function PersonalAppsPanel({
       });
       closePreview();
       focusJob(job.id, job);
-    });
-  const scheduleRefresh = (appId: string, value: string) =>
-    action('schedule', async () => {
-      const enabled = value !== 'off';
-      const result = await backgroundApi<{ schedule: BackgroundSchedule }>(`/apps/${appId}/refresh-schedule`, {
-        method: 'POST',
-        body: JSON.stringify({ intervalMinutes: enabled ? Number(value) : 1440, enabled }),
-      });
-      setRefreshSchedule(result.schedule);
-      setRefreshInterval(value);
     });
   const deleteApp = async (app: PersonalApp) => {
     setBusy(`delete:${app.appId}`);
@@ -426,7 +373,7 @@ export default function PersonalAppsPanel({
               <LoaderCircle className="spin" size={16} /> Loading your apps…
             </p>
           )}
-          {!apps.length && !loading && !accessRequired && !error && !focusId && !availableIdeas.length && (
+          {!apps.length && !loading && !accessRequired && !error && !focusId && (
             <div className="background-empty">
               <BriandMark className="lively" size={84} />
               <h2>No apps yet</h2>
@@ -572,44 +519,10 @@ export default function PersonalAppsPanel({
               })}
             </div>
           )}
-          {availableIdeas.length > 0 && (
-            <details className="library-suggestions" open={!apps.length}>
-              <summary>Suggested apps ({availableIdeas.length})</summary>
-              {availableIdeas.map(suggestion => (
-                <article className="app-suggestion" key={suggestion.suggestionId}>
-                  <div>
-                    <h3>{suggestion.name}</h3>
-                    <p>{suggestion.description}</p>
-                  </div>
-                  <button
-                    className="button secondary"
-                    disabled={!!busy}
-                    onClick={() => setForm({ modules: suggestion.modules, suggestionId: suggestion.suggestionId })}
-                  >
-                    Build this
-                  </button>
-                  <button
-                    className="icon-button"
-                    aria-label={`Dismiss ${suggestion.name}`}
-                    disabled={!!busy}
-                    onClick={() => void dismiss(suggestion.suggestionId)}
-                  >
-                    <X size={16} />
-                  </button>
-                </article>
-              ))}
-            </details>
-          )}
         </>
       )}
       {form && ownerDid && (
-        <AppCreator
-          owner={ownerDid}
-          draft={form}
-          intentKey={form.suggestionId ? 'suggested-app:' + form.suggestionId : undefined}
-          onClose={() => setForm(undefined)}
-          onCreated={created}
-        />
+        <AppCreator owner={ownerDid} draft={form} onClose={() => setForm(undefined)} onCreated={created} />
       )}
       {selected && (
         <Modal
@@ -797,59 +710,6 @@ export default function PersonalAppsPanel({
                 <Trash2 size={14} /> Delete app
               </button>
             </div>
-            {selected.manifest.dataSources.length > 0 && (
-              <div className="app-refresh-settings" data-testid="app-refresh-controls">
-                <label>
-                  Background refresh
-                  <select
-                    value={refreshInterval}
-                    disabled={!!busy}
-                    onChange={event => setRefreshInterval(event.target.value)}
-                  >
-                    <option value="off">Off</option>
-                    <option value="5">Every 5 minutes (requested)</option>
-                    <option value="60">Every hour</option>
-                    <option value="1440">Every day</option>
-                    <option value="10080">Every week</option>
-                  </select>
-                </label>
-                <button
-                  type="button"
-                  className="button primary small"
-                  disabled={!!busy}
-                  onClick={() => void scheduleRefresh(selected.appId, refreshInterval)}
-                >
-                  Save schedule
-                </button>
-                <button
-                  type="button"
-                  className="button secondary"
-                  disabled={!!busy}
-                  onClick={() =>
-                    void action('refresh-app', async () => {
-                      await browserBackground.submit('apps.refresh', { appId: selected.appId });
-                      onActivity();
-                    })
-                  }
-                >
-                  <RefreshCw size={14} /> Refresh now
-                </button>
-                <div className="field-hint" style={{ width: '100%' }}>
-                  {selected.lastRefreshedAt && (
-                    <span>Last completed: {new Date(selected.lastRefreshedAt).toLocaleString()}. </span>
-                  )}
-                  {refreshSchedule?.enabled && refreshSchedule.nextRunAt && (
-                    <span>Estimated next refresh: {new Date(refreshSchedule.nextRunAt).toLocaleString()}. </span>
-                  )}
-                  {refreshInterval === '5' && (
-                    <span>5 minutes is a requested cadence; idle background wakes run every 15 minutes. </span>
-                  )}
-                  <span>
-                    This schedule belongs to your Briand account and continues even if external AI tools disconnect.
-                  </span>
-                </div>
-              </div>
-            )}
           </details>
         </Modal>
       )}

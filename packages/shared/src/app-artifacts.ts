@@ -5,9 +5,9 @@ export type RuntimeModuleBundle = ProtocolBundle & { paths: Array<ProtocolPathDe
 /** Byte budget for a signed build request, including custom module schemas and generated source. */
 export const MAX_APP_BUILD_BYTES = 4 * 1024 * 1024;
 
-export const MAX_APP_VERIFICATION_CHECKS = 4;
-export const MAX_APP_VERIFICATION_STEPS = 10;
-export const MAX_APP_VERIFICATION_EXPECTATIONS = 4;
+const MAX_APP_VERIFICATION_CHECKS = 4;
+const MAX_APP_VERIFICATION_STEPS = 10;
+const MAX_APP_VERIFICATION_EXPECTATIONS = 4;
 
 export const APP_VERIFICATION_LIMITS = {
   maxChecks: MAX_APP_VERIFICATION_CHECKS,
@@ -17,11 +17,11 @@ export const APP_VERIFICATION_LIMITS = {
 
 export type AppRuntimeClickRole = 'button' | 'tab' | 'link' | 'checkbox' | 'radio' | 'menuitem' | 'any';
 export type AppRuntimeElementRole = 'button' | 'tab' | 'dialog' | 'form' | 'heading' | 'any';
-export type AppRuntimeCheckOperation = 'read' | 'create' | 'update' | 'delete';
+type AppRuntimeCheckOperation = 'read' | 'create' | 'update' | 'delete';
 export type AppRuntimeCheckFailureKind =
   'target_not_found' | 'validation_error' | 'runtime_error' | 'assertion_failed' | 'navigation_error';
 
-export type AppVerificationStatus = 'verified' | 'workflow_unverified' | 'failed' | 'unavailable' | 'skipped';
+type AppVerificationStatus = 'verified' | 'workflow_unverified' | 'failed' | 'unavailable' | 'skipped';
 
 export type AppVisualQaStatus = 'passed' | 'failed' | 'skipped' | 'timeout' | 'not_run';
 
@@ -64,7 +64,7 @@ export interface AppRuntimeCheckResult {
   detail?: string;
 }
 
-export interface AppVerificationCheckFailure {
+interface AppVerificationCheckFailure {
   id: string;
   kind: AppRuntimeCheckFailureKind;
   summary: string;
@@ -117,7 +117,7 @@ function sanitizeShortText(raw: unknown, maxLen: number): string {
   return raw.replace(/\s+/g, ' ').trim().slice(0, maxLen);
 }
 
-function isWriteLikeCheck(steps: readonly AppRuntimeCheckStep[]): boolean {
+export function isWriteLikeCheck(steps: readonly AppRuntimeCheckStep[]): boolean {
   const hasInput = steps.some(step => step.action === 'fill' || step.action === 'select');
   if (!hasInput) return false;
   return steps.some(step => step.action === 'click' && SUBMIT_ACTION_PATTERN.test(step.target));
@@ -133,7 +133,7 @@ function hasWriteProofExpectation(expect: readonly AppRuntimeCheckExpectation[])
   );
 }
 
-export interface ValidateAppVerificationChecksResult {
+interface ValidateAppVerificationChecksResult {
   checks: AppRuntimeCheck[];
   issues: string[];
 }
@@ -554,7 +554,6 @@ export interface AppArtifact {
   versionId: string;
   digest: string;
   files: Array<{ path: string; sha256: string; size: number; data: string }>;
-  sourceArchive: string;
   /** Captured demo-mode screenshots kept outside `files` and `digest` so versions stay deterministic. */
   previews?: AppPreviewScreenshot[];
   /** Explicit verification summary kept outside `files` and `digest`. */

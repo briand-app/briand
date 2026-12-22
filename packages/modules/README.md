@@ -21,18 +21,6 @@ Generic capture destinations are derived directly from each module's DWN definit
 
 Briand-owned UI categories, platform-hidden modules, sensitivity policies, and search aliases live in `packages/shared/src/briand-catalog-meta.ts` (never altering Enbox definitions or consent fingerprints). The effective search index excludes chat paths unavailable under a wallet pin. The Data page shows path-specific guidance inside Module structure.
 
-## Try a private model comparison catalog
-
-In Data → Import definitions choose [open-weight-models.json](examples/open-weight-models.json). This adds a private definition to your own directory. It leaves the standard catalog unchanged. Authorize it through the normal wallet flow before writing. [The synthetic fixture](examples/open-weight-models.fixture.json) is test data only. The definition importer does not import rows.
-
-The five encrypted JSON paths use stable source IDs. One `release` represents a publisher checkpoint at a revision. Link each `artifact` to its release, and a `runtime` observation to the exact artifact. A `benchmark` references its release and, when known, the tested artifact. A `ranking` records one board, category and snapshot date. Only compare runs with matching configurations or scores with matching protocols and units. Source information uses a constrained subset of Enbox provenance. Cross-record joins require application checks. Repeating an observation ID updates the same record, so assign a fresh ID to a new observation.
-
-The prototype installs no automatic importer or schedule. Run the private import, delegated write/readback, comparison, repeat-save and correction tests from the repository root.
-
-```bash
-node --import tsx --test packages/server/src/{canonical-directory,model-catalog,microapp-artifacts}.test.ts
-```
-
 ## Bundle format
 
 Each catalog entry follows `ProtocolBundle` in `packages/shared/src/record-schema.ts`.

@@ -95,18 +95,11 @@ export class OpaqueCursorStore<TState> {
     accept?: (state: TState) => boolean,
   ): TState | undefined {
     if (!rawCursor) return undefined;
-    if (this.isOpaque(rawCursor)) {
-      const state = this.resolve(rawCursor, expectedBindingDigest);
-      if (!state || (accept && !accept(state))) {
-        throw new MemoryMcpError('Cursor is invalid or expired. Restart from the first page.', 400, 'INVALID_CURSOR');
-      }
-      return state;
+    const state = this.resolve(rawCursor, expectedBindingDigest);
+    if (!state || (accept && !accept(state))) {
+      throw new MemoryMcpError('Cursor is invalid or expired. Restart from the first page.', 400, 'INVALID_CURSOR');
     }
-    throw new MemoryMcpError('Cursor is invalid or expired. Restart from the first page.', 400, 'INVALID_CURSOR');
-  }
-
-  clear(): void {
-    this.entries.clear();
+    return state;
   }
 
   private pruneExpired(): void {

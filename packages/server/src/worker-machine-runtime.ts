@@ -1,9 +1,10 @@
 import { closeDwnSockets, dwnTransportCounts } from './dwn-rpc-client.js';
-import { createCipheriv, createDecipheriv, createHash, hkdfSync, randomBytes } from 'node:crypto';
+import { createHash, randomBytes } from 'node:crypto';
 import { chmodSync, existsSync, mkdirSync, readFileSync, writeFileSync } from 'node:fs';
 import { dirname, join } from 'node:path';
 import type { DatabaseSync, StatementSync } from 'node:sqlite';
 import { withKeyedLock } from './async-lock.js';
+import { openWithHkdf, sealWithHkdf } from './crypto-seal.js';
 import { openSecureSqliteDatabase } from './sqlite.js';
 import type { ConnectAuthenticationResolver } from '@enbox/connect';
 import type { DidDhtNetworkConfig } from '@enbox/dids';
@@ -27,7 +28,7 @@ import {
   type ConnectorRegistrationEntry,
   type SealedMachineDelegatedSessionEnvelope,
 } from '@briand/shared/capability-contract';
-import { DATA_PROTOCOL_URI } from '@briand/shared/data-protocol';
+import { BRIAND_PROTOCOL_URI } from '@briand/shared/briand-protocol';
 import {
   SoftwareEnclaveAttestationProvider,
   type EnclaveAttestationDocument,
@@ -39,7 +40,6 @@ import {
   DelegatedDwnSessionPool,
   queryMemoriesWithCoverageFromEnbox,
   queryModuleRecordByIdFromEnbox,
-  queryModuleRecordsFromEnbox,
   queryModuleRecordsPageFromEnbox,
   queryProfileFromEnbox,
   hasCurrentModuleGrants,
@@ -48,8 +48,8 @@ import {
   resolveCatalogBundleFromEnbox,
   type MachineDelegatedReadOperation,
   type MachineDelegatedReadResult,
-} from './mcp/delegated-dwn-store.js';
-import { MemoryMcpError } from './mcp/mcp-server.js';
+} from './mcp/stores/index.js';
+import { MemoryMcpError } from './mcp/server/index.js';
 import type { SealedDelegatePayload, SealedDelegatedSessionPayload } from './wallet-oauth/workload-sealer.js';
 import { WorkerSandboxManager, type UseBwrapMode } from './worker-sandbox.js';
 
@@ -103,16 +103,6 @@ function resolveVolumeSecretBytes(dataDir: string): Buffer {
   return generated;
 }
 
-function deriveEnclaveSealKey(secret: Buffer, salt: Buffer, ownerDid: string, machineId: string): Buffer {
-  return Buffer.from(
-    hkdfSync('sha256', secret, salt, Buffer.from(`enbox-machine-enclave-v1:${ownerDid}:${machineId}`, 'utf8'), 32),
-  );
-}
-
-function deriveEnclaveSealKeyV2(secret: Buffer, salt: Buffer, ownerDid: string): Buffer {
-  return Buffer.from(hkdfSync('sha256', secret, salt, Buffer.from(`enbox-machine-enclave-v2:${ownerDid}`, 'utf8'), 32));
-}
-
 /**
  * Ensures `/data/enclave-keys.sealed.json` (`0600`, AES-256-GCM via HKDF) exists on the
  * per-user `/data` directory and returns ONLY the public keys without retaining private keys.
@@ -159,20 +149,21 @@ export async function ensureSealedMachinePublicKeys(
   };
 
   const secret = resolveVolumeSecretBytes(dataDir);
-  const salt = randomBytes(16);
-  const iv = randomBytes(12);
-  const aesKey = deriveEnclaveSealKeyV2(secret, salt, ownerDid);
-  const cipher = createCipheriv('aes-256-gcm', aesKey, iv);
-  cipher.setAAD(Buffer.from(ownerDid, 'utf8'));
   const plaintext = Buffer.from(JSON.stringify(material), 'utf8');
-  const encrypted = Buffer.concat([cipher.update(plaintext), cipher.final()]);
-  const tag = cipher.getAuthTag();
+  const {
+    salt,
+    iv,
+    tag,
+    ciphertext: encrypted,
+  } = sealWithHkdf(secret, plaintext, {
+    info: `enbox-machine-enclave-v2:${ownerDid}`,
+    aad: ownerDid,
+  });
 
   // Scrub transient JWK private scalars immediately
   if (enclavePrivateKeyJwk.d) enclavePrivateKeyJwk.d = '';
   if (coordinatorKeys.privateKeyJwk.d) coordinatorKeys.privateKeyJwk.d = '';
   plaintext.fill(0);
-  aesKey.fill(0);
 
   const envelope: SealedEnclaveKeysEnvelope = {
     version: 2,
@@ -205,20 +196,20 @@ async function loadMachineCryptoKeys(
   const sealedPath = join(dataDir, 'enclave-keys.sealed.json');
   const envelope = JSON.parse(readFileSync(sealedPath, 'utf8')) as SealedEnclaveKeysEnvelope;
   const secret = resolveVolumeSecretBytes(dataDir);
-  const salt = Buffer.from(envelope.saltHex, 'hex');
-  const iv = Buffer.from(envelope.ivHex, 'hex');
-  const tag = Buffer.from(envelope.tagHex, 'hex');
-  const ciphertext = Buffer.from(envelope.ciphertextHex, 'hex');
   const isV2 = envelope.version === 2;
-  const aesKey = isV2
-    ? deriveEnclaveSealKeyV2(secret, salt, ownerDid)
-    : deriveEnclaveSealKey(secret, salt, ownerDid, machineId);
-
-  const decipher = createDecipheriv('aes-256-gcm', aesKey, iv);
-  decipher.setAuthTag(tag);
-  decipher.setAAD(Buffer.from(isV2 ? ownerDid : `${ownerDid}:${machineId}`, 'utf8'));
-  const decrypted = Buffer.concat([decipher.update(ciphertext), decipher.final()]);
-  aesKey.fill(0);
+  const decrypted = openWithHkdf(
+    secret,
+    {
+      salt: Buffer.from(envelope.saltHex, 'hex'),
+      iv: Buffer.from(envelope.ivHex, 'hex'),
+      tag: Buffer.from(envelope.tagHex, 'hex'),
+      ciphertext: Buffer.from(envelope.ciphertextHex, 'hex'),
+    },
+    {
+      info: isV2 ? `enbox-machine-enclave-v2:${ownerDid}` : `enbox-machine-enclave-v1:${ownerDid}:${machineId}`,
+      aad: isV2 ? ownerDid : `${ownerDid}:${machineId}`,
+    },
+  );
 
   const material = JSON.parse(decrypted.toString('utf8')) as UnsealedMachineKeyMaterial;
   decrypted.fill(0);
@@ -683,7 +674,7 @@ export class WorkerMachineRuntime {
       .all(`${BACKGROUND_CONTEXT_ID}-%`) as Array<{ context_id: string; allowed_protocols_json: string }>;
     const module =
       operation?.operation === 'attachment' || operation?.operation === 'write-attachment'
-        ? DATA_PROTOCOL_URI
+        ? BRIAND_PROTOCOL_URI
         : operation?.operation === 'write-file' ||
             operation?.operation === 'promote-attachment-to-file' ||
             operation?.operation === 'read-file'
@@ -848,24 +839,9 @@ export class WorkerMachineRuntime {
           }),
         };
       }
-      if (op.operation === 'listModuleRecords') {
-        const allowDataCatalog = new Set([...(unsealedSession.scopeProtocols ?? []), ...allowedProtocols]).has(
-          DATA_PROTOCOL_URI,
-        );
-        return {
-          moduleRecords: await queryModuleRecordsFromEnbox(
-            handle.enbox,
-            op.protocol,
-            op.path,
-            allowDataCatalog,
-            undefined,
-            op.parentContextId,
-          ),
-        };
-      }
       if (op.operation === 'queryModuleRecordsPage') {
         const allowDataCatalog = new Set([...(unsealedSession.scopeProtocols ?? []), ...allowedProtocols]).has(
-          DATA_PROTOCOL_URI,
+          BRIAND_PROTOCOL_URI,
         );
         return {
           moduleRecordsPage: await queryModuleRecordsPageFromEnbox(handle.enbox, {
@@ -885,7 +861,7 @@ export class WorkerMachineRuntime {
       }
       if (op.operation === 'getModuleRecord') {
         const allowDataCatalog = new Set([...(unsealedSession.scopeProtocols ?? []), ...allowedProtocols]).has(
-          DATA_PROTOCOL_URI,
+          BRIAND_PROTOCOL_URI,
         );
         return {
           moduleRecord: await queryModuleRecordByIdFromEnbox(

@@ -1,72 +1,6 @@
-export const WATCHLIST_MODULE = 'https://enbox.id/modules/stock-watchlists/v1';
-/** A watchlist holds one stock record per ticker. */
-export const WATCHLIST_STOCK_PATH = 'watchlist/stock';
-import type { CaptureInput } from './capture/index.js';
-
 // "I'd like you to", "I’d love for you to", "could you please", "please go ahead and".
 const directPrefix =
   /^\s*(?:please\s+)?(?:(?:i(?:['’]d|\s+would)?\s+(?:like|love|want|need)(?:\s+(?:for\s+)?you)?\s+to|(?:can|could|would|will)\s+you(?:\s+please)?)\s+)?(?:(?:please\s+)?go\s+ahead\s+and\s+)?(?:save|remember|record|log|store|add|track|watch|follow|keep\s+track)\b/i;
-
-function tickerList(list?: string): string[] | undefined {
-  if (!list) return;
-  const tokens = list
-    .trim()
-    .replace(/[.!]$/, '')
-    .split(/\s*(?:,|\band\b|&)\s*|\s+/i)
-    .filter(Boolean)
-    .map(value => value.replace(/^\$/, ''));
-  if (
-    !tokens.length ||
-    tokens.length > 20 ||
-    tokens.some(value => !/^[A-Z][A-Z0-9]{0,9}(?:[.-][A-Z0-9]{1,4})?$/.test(value))
-  )
-    return;
-  return [...new Set(tokens)];
-}
-
-/** Only a complete, single-purpose command can use a receipt as its reply. */
-export function standaloneWatchlistSymbols(text: string): string[] | undefined {
-  if (!directPrefix.test(text)) return;
-  const tail = text.replace(directPrefix, '').trim();
-  const colon = tail.indexOf(':');
-  if (colon < 0) return tickerList(tail.match(/^(.+?)\s+(?:to|in|on)\s+(?:my\s+)?watchlist[.!]?$/i)?.[1]);
-  if (
-    !/^(?:of\s+)?(?:(?:these|the following|the|my)\s+)?(?:stocks?|(?:stock\s+)?(?:tickers?|symbols?)|watchlist)(?:\s+for me)?$/i.test(
-      tail.slice(0, colon).trim(),
-    )
-  )
-    return;
-  return tickerList(tail.slice(colon + 1));
-}
-
-/** A plain request to track ticker symbols means a watchlist, not ownership or
- * an unrequested briefing schedule. Preserve the symbols; no company lookup is
- * needed to save identifiers supplied by the user. */
-export function watchlistCandidates(text: string, parentContextId?: string): CaptureInput['candidates'] | undefined {
-  if (!directPrefix.test(text)) return;
-  if (!/\b(?:track|watch|follow|add)\b/i.test(text) || !/\b(?:stocks?|tickers?|symbols?|watchlist)\b/i.test(text))
-    return;
-  if (/\b(?:don't|do not|stop|remove|sold|sell|bought|own|holdings?|portfolio)\b/i.test(text)) return;
-  const colon = text.indexOf(':');
-  const dash = colon < 0 ? text.match(/\s+[-—]\s*([^:\n]+)$/)?.[1] : undefined;
-  const toList = text.match(
-    /\b(?:add|track|watch|follow)\s+(.+?)\s+(?:to|in|on)\s+(?:my\s+)?watchlist(?:\s+for\s+me)?[.!]?$/i,
-  )?.[1];
-  const inlineList = text.match(
-    /\b(?:[Ss]tocks?|[Tt]ickers?|[Ss]ymbols?)\s+(?:are\s+|like\s+|such\s+as\s+|being\s+)?(\$?[A-Z][A-Z0-9.-]*(?:(?:\s*(?:,|\band\b|&)\s*|\s+)\$?[A-Z][A-Z0-9.-]*)*)(?:\s+for\s+me)?[.!]?$/,
-  )?.[1];
-  const list = colon >= 0 ? text.slice(colon + 1) : (dash ?? toList ?? inlineList);
-  return tickerList(list)?.map(symbol => ({
-    module: WATCHLIST_MODULE,
-    path: WATCHLIST_STOCK_PATH,
-    parentContextId,
-    data: { symbol, state: 'watching' },
-    defaultedFields: ['state'],
-    excerpt: text,
-    confidence: 1,
-    ambiguous: false,
-  }));
-}
 
 const anaphoricTail =
   /^(?:all\s+of\s+)?(?:that|those|them|these|this|it|both|each|every\s+one|the\s+(?:above|previous|rest|same|ones?)|(?:the\s+)?(?:first|second|third|last)\s+(?:one|ones|two|three|four|five|few))(?:\s+(?:events?|items?|records?|tasks?|links?|stocks?|tickers?|entries?|recipes?|bills?|expenses?|bookmarks?|notes?|ones?))?(?:\s+(?:to|in|into|on|under|for|with|as)\b|\s*[.!?]?$)/i;
@@ -128,7 +62,6 @@ export function isSelfAdviceQuestion(text: string): boolean {
 }
 
 export function isDirectRecordRequest(text: string): boolean {
-  if (watchlistCandidates(text)) return true;
   if (!directPrefix.test(text)) return false;
   const firstClause = splitRequestClauses(text)[0] ?? text.trim();
   const stripped = stripSavePrefix(firstClause);

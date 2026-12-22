@@ -403,9 +403,6 @@ export default function MemoryPanel({
                             {entry.conversationsScanned} chat{entry.conversationsScanned === 1 ? '' : 's'} ·{' '}
                             {entry.memoriesScanned} memor{entry.memoriesScanned === 1 ? 'y' : 'ies'}
                             {entry.recordsScanned > 0 ? ` · ${entry.recordsScanned} records` : ''}
-                            {entry.probesRun > 0
-                              ? ` · ${entry.probesRun} recall probe${entry.probesRun === 1 ? '' : 's'}`
-                              : ''}
                           </p>
                           {entry.actions.length > 0 && (
                             <ul className="dream-action-list">

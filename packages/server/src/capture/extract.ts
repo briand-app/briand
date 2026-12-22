@@ -267,7 +267,7 @@ async function repairInvalidExtractedRecords(
   return extracted;
 }
 
-export function buildCandidates(input: CaptureInput, extracted: CaptureInput['candidates']): CaptureCandidate[] {
+function buildCandidates(input: CaptureInput, extracted: CaptureInput['candidates']): CaptureCandidate[] {
   const candidates = (extracted ?? []).map((item, index) => ({
     id: hash(
       `${input.actorId ?? 'owner'}:${input.source}:${input.sourceId}:${index}:${item.operation && item.operation !== 'save' ? `${item.operation}:` : ''}${item.module}:${item.path}:${item.recordId ?? ''}:${item.expectedDataCid ?? ''}:${canonicalJson(item.data)}:${canonicalJson(item.defaultedFields ?? [])}:${canonicalJson(item.fileLinks ?? [])}:${canonicalJson(item.fileRequests ?? [])}${item.parentContextId ? ':' + item.parentContextId : ''}`,

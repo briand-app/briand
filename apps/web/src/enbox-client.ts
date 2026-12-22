@@ -14,16 +14,15 @@ import {
 import { Convert } from '@enbox/common';
 import { authoredModuleDefinitionsEqual, DataStream, PermissionsModule } from '@enbox/dwn-sdk-js';
 import {
-  AssistantApplication,
-  AssistantProtocol,
   BRIAND_PROTOCOL_URI,
+  BriandApplication,
   BriandProtocol,
   type JsonData,
+  type PurgeTombstoneRecord,
   type RecordType,
-} from '@briand/shared/protocol';
+} from '@briand/shared/briand-protocol';
 import { reassembleTraceChunks, type AnyTraceRecord, type FeedbackRecord } from '@briand/shared/traces';
 import { updateRemoteRecord } from '@briand/shared/remote-records';
-import { DataProtocol, type PurgeTombstoneRecord } from '@briand/shared/data-protocol';
 import {
   requestedAccess,
   type ModuleAccess,
@@ -32,10 +31,15 @@ import {
 } from '@briand/shared/record-schema';
 import { filterPurgedMemories, purgeTargetDigest } from '@briand/shared/purge-plan';
 import type { Conversation, Memory, Message, Run } from './api';
-import { BrowserProtocolService, browserTypedProtocol, findDirectoryBundle } from './browser-protocols';
+import {
+  ACCESS_PERMISSIONS as accessPermissions,
+  BrowserProtocolService,
+  browserTypedProtocol,
+  findDirectoryBundle,
+  hasDelegatedModuleGrants,
+} from './browser-protocols';
 import { PROFILE_PROTOCOL_URI } from '@briand/shared/module-directory';
 import { DwnInterface, ensureDelegateX25519PrivateKey } from '@enbox/agent';
-import { ATTACHMENT_PROTOCOL_URI } from '@briand/shared/attachment-protocol';
 import { attachmentRecordIds } from '@briand/shared/attachments';
 import { SESSION_PROTOCOL_URI } from '@briand/shared/session-protocol';
 import { BACKGROUND_CONTEXT_ID, internalWorkspaceBundle } from '@briand/shared/workspace-protocol';
@@ -123,18 +127,8 @@ export class BrowserDataError extends Error {
 const flatten = <T>(record: { id: string; data: JsonData }) => ({ ...record.data, id: record.id }) as T;
 const now = () => new Date().toISOString();
 type ApprovedBundle = ProtocolBundle & { walletAccess?: ModuleAccess };
-const accessPermissions: Record<ModuleAccess, readonly ModuleAccess[]> = {
-  read: ['read'],
-  write: ['read', 'write'],
-  delete: ['read', 'write', 'delete'],
-};
 const accessRank: Record<ModuleAccess, number> = { read: 1, write: 2, delete: 3 };
 const REMOTE_GRANT_SYNC_COOLDOWN_MS = 15_000;
-const recordMethods: Record<ModuleAccess, DwnInterface[]> = {
-  read: [DwnInterface.RecordsRead, DwnInterface.RecordsQuery],
-  write: [DwnInterface.RecordsWrite],
-  delete: [DwnInterface.RecordsDelete],
-};
 function browserPassword() {
   const key = 'enbox:browser-vault-password:v1';
   let value = localStorage.getItem(key);
@@ -240,7 +234,7 @@ export class BrowserDataClient {
   }
   private async decodeRecordValue<T>(
     api: Enbox,
-    protocol: typeof AssistantProtocol | typeof BriandProtocol,
+    protocol: typeof BriandProtocol,
     path: string,
     record: { id: string; timestamp?: string; dataCid?: string; dataSize?: number; value(): Promise<unknown> },
     owner: string,
@@ -316,7 +310,7 @@ export class BrowserDataClient {
   }
   private async queryPaginatedRecords<T>(
     api: Enbox,
-    protocol: typeof AssistantProtocol | typeof BriandProtocol,
+    protocol: typeof BriandProtocol,
     path: string,
     owner: string,
     remote: boolean,
@@ -418,7 +412,7 @@ export class BrowserDataClient {
   private manifest(bundles: ApprovedBundle[]) {
     const merged = new Map<string, ApprovedBundle>();
     for (const bundle of [...this.baseIdentityBundles(), ...bundles]) merged.set(bundle.definition.module, bundle);
-    const core = [...AssistantApplication.modules];
+    const core = [...BriandApplication.modules];
     const coreUris = new Set<string>(core.map(entry => entry.module.definition.module));
     const allBundles = [...merged.values()];
     const personal = allBundles
@@ -437,36 +431,16 @@ export class BrowserDataClient {
     permission: ModuleAccess,
     checkRevoked: boolean,
   ): Promise<boolean> {
-    if (!api.delegateDid) return true;
-    try {
-      const checked = new Set<string>();
-      for (const messageType of recordMethods[permission]) {
-        const { grant } = await api.agent.permissions.getPermissionForRequest({
-          connectedDid: api.connectedDid,
-          delegateDid: api.delegateDid,
-          delegate: true,
-          messageType,
-          module,
-        });
-        if (checkRevoked && !checked.has(grant.id)) {
-          if (
-            await api.agent.permissions.isGrantRevoked({
-              author: api.delegateDid,
-              target: api.connectedDid,
-              grantRecordId: grant.id,
-              remote: true,
-            })
-          )
-            return false;
-          checked.add(grant.id);
-        }
-      }
-      return true;
-    } catch (error) {
-      if (checkRevoked && !(error instanceof Error && error.name === 'PermissionGrantNotFoundError'))
-        throw new BrowserDataError('Couldn’t check your wallet permissions right now. Please try again.', 503);
-      return false;
-    }
+    return hasDelegatedModuleGrants(api, module, [permission], {
+      revocation: checkRevoked ? 'remote' : 'none',
+      ...(checkRevoked
+        ? {
+            onUnexpectedError: () => {
+              throw new BrowserDataError('Couldn’t check your wallet permissions right now. Please try again.', 503);
+            },
+          }
+        : {}),
+    });
   }
   private async inspectDefinition(
     api: Enbox,
@@ -1006,7 +980,7 @@ export class BrowserDataClient {
             try {
               const all: ProtocolBundle[] = [];
               const page = await api
-                .using(DataProtocol)
+                .using(BriandProtocol)
                 .records.query('catalog', { from: ownerDid, pagination: { limit: 50 } });
               for await (const record of iterateRecordPage(page)) {
                 const stored = (await record.value()) as { value?: ProtocolBundle };
@@ -1273,7 +1247,7 @@ export class BrowserDataClient {
   /** A restored browser session may predate attachment grants. Capability is
    * checked against its actual delegated permissions, never a saved UI flag. */
   async attachmentsAuthorized(owner: string): Promise<boolean> {
-    return this.protocolAuthorized(owner, ATTACHMENT_PROTOCOL_URI, true);
+    return this.protocolAuthorized(owner, BRIAND_PROTOCOL_URI, true);
   }
   async sessionsAuthorized(owner: string): Promise<boolean> {
     return this.protocolAuthorized(owner, SESSION_PROTOCOL_URI, true);
@@ -1281,21 +1255,12 @@ export class BrowserDataClient {
   private async protocolAuthorized(owner: string, protocol: string, requireDelete = false): Promise<boolean> {
     try {
       const api = await this.localAccess(owner);
-      if (!api.delegateDid) return true;
-      const checks = [
-        DwnInterface.RecordsRead,
-        DwnInterface.RecordsQuery,
-        DwnInterface.RecordsWrite,
-        ...(requireDelete ? [DwnInterface.RecordsDelete] : []),
-      ];
-      for (const messageType of checks) {
-        await api.agent.permissions.getPermissionForRequest({
-          connectedDid: owner,
-          delegateDid: api.delegateDid,
-          messageType,
-          module: protocol,
-        });
-      }
+      const ok = await hasDelegatedModuleGrants(
+        api,
+        protocol,
+        requireDelete ? accessPermissions.delete : accessPermissions.write,
+      );
+      if (!ok) return false;
       await this.localAccess(owner);
       return true;
     } catch {
@@ -1373,7 +1338,7 @@ export class BrowserDataClient {
   }
   async createDurable<T>(type: RecordType, data: JsonData, owner: string): Promise<T> {
     const api = await this.localAccess(owner);
-    const record = await api.using(AssistantProtocol).records.create(type, { data });
+    const record = await api.using(BriandProtocol).records.create(type, { data });
     await this.changePending(owner, items => [
       ...items.filter(item => !corePending(item) || item.type !== type || item.id !== record.id),
       { type, id: record.id, version: pendingVersion(record) },
@@ -1384,7 +1349,7 @@ export class BrowserDataClient {
   }
   async updateDurable<T>(type: RecordType, id: string, changes: JsonData, owner: string): Promise<T> {
     const api = await this.localAccess(owner);
-    const record = await api.using(AssistantProtocol).records.read(type, id);
+    const record = await api.using(BriandProtocol).records.read(type, id);
     if (!record) throw new BrowserDataError('The local operation record is unavailable.', 404);
     await record.update({ data: { ...(await record.value()), ...changes } });
     await this.changePending(owner, items => [
@@ -1484,14 +1449,14 @@ export class BrowserDataClient {
       let remoteError: unknown;
       let localQuerySucceeded = false;
       try {
-        for (const item of await this.queryPaginatedRecords<T>(api, AssistantProtocol, type, owner, true)) {
+        for (const item of await this.queryPaginatedRecords<T>(api, BriandProtocol, type, owner, true)) {
           records.set(item.id, { ...item.value, id: item.id });
           versions.set(item.id, { timestamp: item.timestamp, dataCid: item.dataCid });
         }
       } catch (error) {
         remoteError = error;
         try {
-          for (const item of await this.queryPaginatedRecords<T>(api, AssistantProtocol, type, owner, false)) {
+          for (const item of await this.queryPaginatedRecords<T>(api, BriandProtocol, type, owner, false)) {
             records.set(item.id, { ...item.value, id: item.id });
           }
           localQuerySucceeded = true;
@@ -1501,7 +1466,7 @@ export class BrowserDataClient {
       }
       const confirmed = new Map<string, string | undefined>();
       for (const item of pending) {
-        const local = await api.using(AssistantProtocol).records.read(type, item.id);
+        const local = await api.using(BriandProtocol).records.read(type, item.id);
         if (!local) continue;
         const remote = versions.get(item.id);
         if (
@@ -1528,7 +1493,7 @@ export class BrowserDataClient {
   async update<T>(type: RecordType, id: string, changes: JsonData, expectedOwner?: string): Promise<T> {
     const api = await this.access(expectedOwner);
     const record = await api
-      .using(AssistantProtocol)
+      .using(BriandProtocol)
       .records.read(type, { from: api.connectedDid, filter: { recordId: id } });
     if (!record) throw new BrowserDataError('Record not found in your data store.', 404);
     await updateRemoteRecord(
@@ -1537,7 +1502,7 @@ export class BrowserDataClient {
       new Blob([JSON.stringify({ ...(await record.value()), ...changes })], { type: 'application/json' }),
     );
     const confirmed = await api
-      .using(AssistantProtocol)
+      .using(BriandProtocol)
       .records.read(type, { from: api.connectedDid, filter: { recordId: id } });
     if (!confirmed) throw new BrowserDataError('The remote update is not confirmed yet. Reload before retrying.');
     const result = flatten<JsonData & { id: string }>({ id: confirmed.id, data: await confirmed.value() });
@@ -1552,17 +1517,15 @@ export class BrowserDataClient {
     };
     const erase = async () => {
       await guard();
-      await api.using(AssistantProtocol).records.delete(type, { from: owner, recordId: id });
-      const remaining = await api
-        .using(AssistantProtocol)
-        .records.read(type, { from: owner, filter: { recordId: id } });
+      await api.using(BriandProtocol).records.delete(type, { from: owner, recordId: id });
+      const remaining = await api.using(BriandProtocol).records.read(type, { from: owner, filter: { recordId: id } });
       if (remaining)
         throw new BrowserDataError('The remote deletion is not confirmed yet. Reload before retrying.', 503);
       // A pending local write must not reappear in list() after its remote
       // deletion, or remain forever in the synchronization journal.
       await guard();
-      const local = await api.using(AssistantProtocol).records.read(type, id);
-      if (local) await api.using(AssistantProtocol).records.delete(type, { recordId: id });
+      const local = await api.using(BriandProtocol).records.read(type, id);
+      if (local) await api.using(BriandProtocol).records.delete(type, { recordId: id });
       await this.changePending(owner, items =>
         items.filter(item => !corePending(item) || item.type !== type || item.id !== id),
       );
@@ -1718,7 +1681,7 @@ export class BrowserDataClient {
     return this.createDurable<FeedbackRecord & { id: string }>('feedback', data as unknown as JsonData, expected);
   }
   async listBriandPath<T extends Record<string, unknown> = Record<string, unknown>>(
-    path: 'review' | 'receipt' | 'app' | 'appVersion' | 'appSuggestion' | 'policy' | 'trace' | 'feedback',
+    path: 'review' | 'receipt' | 'app' | 'appVersion' | 'policy' | 'trace' | 'feedback',
     owner?: string,
   ): Promise<Array<{ id: string; contextId?: string; createdAt: string; updatedAt: string; data: T }>> {
     const dedupOwner = owner ?? this.snapshot.did;
@@ -1757,7 +1720,7 @@ export class BrowserDataClient {
   }
   private async patchMemoryRecord(id: string, changes: JsonData, owner: string): Promise<Memory> {
     const api = await this.localAccess(owner);
-    const local = await api.using(AssistantProtocol).records.read('memory', id);
+    const local = await api.using(BriandProtocol).records.read('memory', id);
     if (local) return this.updateDurable<Memory>('memory', id, changes, owner);
     return this.update<Memory>('memory', id, changes, owner);
   }
@@ -1768,7 +1731,7 @@ export class BrowserDataClient {
     const localList = (await this.readLocalState<string[]>(owner, 'purge-tombstones')) || [];
     for (const item of localList) if (typeof item === 'string' && item) digests.add(item);
     try {
-      const page = await api.using(DataProtocol).records.query('purge', { from: owner, pagination: { limit: 100 } });
+      const page = await api.using(BriandProtocol).records.query('purge', { from: owner, pagination: { limit: 100 } });
       for await (const rec of iterateRecordPage<any>(page)) {
         const val = typeof rec.value === 'function' ? await rec.value() : rec;
         if (typeof val?.targetDigest === 'string' && val.targetDigest) digests.add(val.targetDigest);
@@ -1776,7 +1739,7 @@ export class BrowserDataClient {
           for (const d of val.cascadedDigests) if (typeof d === 'string' && d) digests.add(d);
       }
     } catch {
-      /* Retain local tombstone set when remote DataProtocol.purge is offline or pre-refresh. */
+      /* Retain local tombstone set when remote BriandProtocol.purge is offline or pre-refresh. */
     }
     return digests;
   }
@@ -1812,9 +1775,9 @@ export class BrowserDataClient {
       await this.writeLocalState(owner, 'purge-tombstones', merged);
     });
     try {
-      if (await this.isAuthorized(DataProtocol.definition.module)) {
+      if (await this.isAuthorized(BriandProtocol.definition.module)) {
         await api
-          .using(DataProtocol)
+          .using(BriandProtocol)
           .records.create('purge', { from: owner, tags: { key: targetDigest }, data: tombstone });
       }
     } catch {
@@ -1945,8 +1908,4 @@ export const browserProtocols = new BrowserProtocolService({
   approvedProtocols: async () => (await browserData.approvedBundles()).map(bundle => bundle.definition.module),
   authorizeProtocol: (bundle, access) => browserData.authorizeProtocol(bundle, access),
   isAuthorized: (protocol, access) => browserData.isAuthorized(protocol, access),
-  onRecordChanged: async ({ owner, protocol, record }) => {
-    const { indexBrowserRecord } = await import('./index-data');
-    await indexBrowserRecord(owner, protocol, record);
-  },
 });

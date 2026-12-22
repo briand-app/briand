@@ -8,8 +8,8 @@ import {
   type GatewayToMachineClaims,
 } from '@briand/shared/split-plane-auth';
 import type { SealedMachineDelegatedSessionEnvelope } from '@briand/shared/capability-contract';
-import type { MachineDelegatedReadOperation } from './mcp/delegated-dwn-store.js';
-import { MemoryMcpError } from './mcp/mcp-server.js';
+import type { MachineDelegatedReadOperation } from './mcp/stores/index.js';
+import { MemoryMcpError } from './mcp/server/index.js';
 import type { BackgroundDataOperation } from '@briand/shared/background-data';
 import { BackgroundDwnError } from './background-dwn-store.js';
 import { MicroAppBuildError } from './microapp-artifacts.js';

@@ -1,8 +1,9 @@
-import { createCipheriv, createDecipheriv, createHash, hkdfSync, randomBytes, randomUUID } from 'node:crypto';
+import { createHash, randomBytes, randomUUID } from 'node:crypto';
 import { existsSync, mkdirSync, readFileSync, rmSync, writeFileSync } from 'node:fs';
 import { join } from 'node:path';
 import type { DatabaseSync } from 'node:sqlite';
 import { gunzipSync, gzipSync } from 'node:zlib';
+import { packHkdfEnvelope, unpackHkdfEnvelope } from './crypto-seal.js';
 import { openSecureSqliteDatabase } from './sqlite.js';
 import type {
   FeedbackBundleSummary,
@@ -14,10 +15,6 @@ import { isRecord } from '@briand/shared/record-schema';
 import { expandProtectedSecrets, redactProtectedSecrets } from './policy.js';
 
 const MAGIC = Buffer.from('BRFB01', 'ascii');
-const SALT_BYTES = 16;
-const IV_BYTES = 12;
-const TAG_BYTES = 16;
-const HEADER_BYTES = MAGIC.length + SALT_BYTES + IV_BYTES + TAG_BYTES;
 export const MAX_FEEDBACK_BUNDLE_BYTES = 10 * 1024 * 1024;
 
 const SENSITIVE_FIELD_RE =
@@ -72,10 +69,6 @@ export class FeedbackValidationError extends Error {
     super(message);
     this.name = 'FeedbackValidationError';
   }
-}
-
-function deriveKey(masterKey: Buffer, salt: Buffer): Buffer {
-  return Buffer.from(hkdfSync('sha256', masterKey, salt, Buffer.from('briand-feedback-blob-v1', 'utf8'), 32));
 }
 
 function redactValue(value: unknown, expandedSecrets: readonly string[], depth = 0): unknown {
@@ -239,34 +232,20 @@ export class FeedbackStore {
   }
 
   private encryptBlob(id: string, jsonText: string): Buffer {
-    const gz = gzipSync(Buffer.from(jsonText, 'utf8'));
-    const salt = randomBytes(SALT_BYTES);
-    const key = deriveKey(this.masterKey, salt);
-    const iv = randomBytes(IV_BYTES);
-    const cipher = createCipheriv('aes-256-gcm', key, iv);
-    cipher.setAAD(Buffer.from(id, 'utf8'));
-    const ciphertext = Buffer.concat([cipher.update(gz), cipher.final()]);
-    const tag = cipher.getAuthTag();
-    return Buffer.concat([MAGIC, salt, iv, tag, ciphertext]);
+    return packHkdfEnvelope(this.masterKey, gzipSync(Buffer.from(jsonText, 'utf8')), {
+      magic: MAGIC,
+      info: 'briand-feedback-blob-v1',
+      aad: id,
+    });
   }
 
   private decryptBlob(id: string, envelope: Buffer): SharedFeedbackBundle {
-    if (envelope.byteLength <= HEADER_BYTES || !envelope.subarray(0, MAGIC.length).equals(MAGIC)) {
-      throw new Error('Feedback blob envelope header is invalid.');
-    }
-    let offset = MAGIC.length;
-    const salt = envelope.subarray(offset, offset + SALT_BYTES);
-    offset += SALT_BYTES;
-    const iv = envelope.subarray(offset, offset + IV_BYTES);
-    offset += IV_BYTES;
-    const tag = envelope.subarray(offset, offset + TAG_BYTES);
-    offset += TAG_BYTES;
-    const ciphertext = envelope.subarray(offset);
-    const key = deriveKey(this.masterKey, salt);
-    const decipher = createDecipheriv('aes-256-gcm', key, iv);
-    decipher.setAAD(Buffer.from(id, 'utf8'));
-    decipher.setAuthTag(tag);
-    const gz = Buffer.concat([decipher.update(ciphertext), decipher.final()]);
+    const gz = unpackHkdfEnvelope(this.masterKey, envelope, {
+      magic: MAGIC,
+      info: 'briand-feedback-blob-v1',
+      aad: id,
+      headerError: 'Feedback blob envelope header is invalid.',
+    });
     return JSON.parse(gunzipSync(gz).toString('utf8')) as SharedFeedbackBundle;
   }
 

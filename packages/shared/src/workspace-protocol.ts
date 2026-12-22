@@ -1,13 +1,11 @@
 import type { PortableFileRef } from './files-protocol.js';
 import type { ProtocolBundle } from './record-schema.js';
-import { APP_CACHE_PROTOCOL_URI, AppCacheProtocol, BRIAND_PROTOCOL_URI, BriandProtocol } from './briand-protocol.js';
+import { BRIAND_PROTOCOL_URI, BriandProtocol } from './briand-protocol.js';
 
 export const BACKGROUND_CONTEXT_ID = 'owner-background';
 export const WORKSPACE_PROTOCOL_URI = BRIAND_PROTOCOL_URI;
 export const APPS_PROTOCOL_URI = BRIAND_PROTOCOL_URI;
-export { APP_CACHE_PROTOCOL_URI, BriandProtocol };
-export const WorkspaceProtocol = BriandProtocol;
-export const PersonalAppsProtocol = BriandProtocol;
+export { BriandProtocol };
 
 export interface CapturePolicy {
   schemaVersion: 1;
@@ -127,20 +125,12 @@ export interface CaptureReceipt {
 }
 
 /** Internal modules are requested explicitly, not suggested as personal data categories. */
-export const WORKSPACE_BUNDLES: readonly ProtocolBundle[] = [
+const WORKSPACE_BUNDLES: readonly ProtocolBundle[] = [
   {
     id: BRIAND_PROTOCOL_URI,
     label: 'Briand workspace',
     description: 'Your conversations, memories, traces, files, apps, and background reviews.',
     definition: BriandProtocol.definition,
-    schemas: {},
-    source: 'catalog',
-  },
-  {
-    id: APP_CACHE_PROTOCOL_URI,
-    label: 'App data cache',
-    description: 'Cached public-source snapshots for personal apps.',
-    definition: AppCacheProtocol.definition,
     schemas: {},
     source: 'catalog',
   },

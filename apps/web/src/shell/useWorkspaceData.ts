@@ -11,16 +11,10 @@ import {
 import { isActiveMemory, resolveMemorySet } from '@briand/shared/memory';
 import type { PurgePreviewPlan } from '@briand/shared/purge-plan';
 import type { Conversation, Memory, Message } from '../api';
-import {
-  confirmStagedConnectorMemory,
-  dismissStagedConnectorMemory,
-  fetchStagedConnectorProposals,
-  type ServerStagedConnectorProposal,
-} from '../approval-service';
 import { findDirectoryBundle } from '../browser-protocols';
-import { watchChanges } from '../change-stream';
 import { browserData, browserProtocols } from '../enbox-client';
 import { errorText } from '../error-text';
+import { markBrowserIndexDirty } from '../index-data';
 import type { IndexHit } from '../memory-index';
 import { executeCleanForget, previewCleanForget } from '../purge-service';
 import { useReviews } from '../inbox/ReviewRequest';
@@ -71,7 +65,6 @@ export function useWorkspaceData(bridgeRef: RefObject<WorkspaceDataBridge | null
   const dataSyncedForOwner = Boolean(browser.did && dataLoadedOwner === browser.did && !loadingData);
   const dataGeneration = useRef(0);
 
-  const [stagedConnectorProposals, setStagedConnectorProposals] = useState<ServerStagedConnectorProposal[]>([]);
   const [protocolRevision, setProtocolRevision] = useState(0);
 
   const [editingMemory, setEditingMemory] = useState<Memory | null>(null);
@@ -79,37 +72,20 @@ export function useWorkspaceData(bridgeRef: RefObject<WorkspaceDataBridge | null
   const [memoryBusy, setMemoryBusy] = useState(false);
   const [purgePreview, setPurgePreview] = useState<PurgePreviewState | null>(null);
 
-  const bumpProtocolRevision = useCallback(() => setProtocolRevision(value => value + 1), []);
+  const bumpProtocolRevision = useCallback(() => {
+    setProtocolRevision(value => value + 1);
+    const owner = browserData.getSnapshot().did;
+    if (owner) markBrowserIndexDirty(owner);
+  }, []);
   const bumpDataGeneration = useCallback(() => {
     dataGeneration.current++;
   }, []);
-
-  const refreshInboxBadge = useCallback(async () => {
-    const snap = browserData.getSnapshot();
-    if (!snap.did || snap.phase !== 'connected') {
-      setStagedConnectorProposals([]);
-      return;
-    }
-    try {
-      const proposals = await fetchStagedConnectorProposals();
-      if (browserData.getSnapshot().did !== snap.did) return;
-      setStagedConnectorProposals(proposals);
-    } catch {
-      /* Non-fatal badge refresh error */
-    }
-  }, []);
-
-  // Re-read connector staged memory proposals when the Gateway reports a change.
-  useEffect(() => {
-    if (!dataConnected || !browser.did) return;
-    void refreshInboxBadge();
-    return watchChanges(browser.did, 'connectors', () => void refreshInboxBadge());
-  }, [dataConnected, browser.did, refreshInboxBadge]);
 
   useEffect(() => {
     const onConversationsUpdated = () => {
       const snap = browserData.getSnapshot();
       if (!snap.did || snap.phase !== 'connected') return;
+      markBrowserIndexDirty(snap.did);
       void browserData
         .conversations(snap.did)
         .then(list => {
@@ -129,20 +105,17 @@ export function useWorkspaceData(bridgeRef: RefObject<WorkspaceDataBridge | null
     return () => window.removeEventListener('enbox:conversations-updated', onConversationsUpdated);
   }, [bridgeRef]);
 
-  /** Suggested memories awaiting a decision. Server-staged suggestions are counted separately. */
-  const memoriesToReview = useMemo(() => {
-    const serverIds = new Set(stagedConnectorProposals.map(item => item.memory.id));
-    return resolveMemorySet(memories).filter(
-      item => isActiveMemory(item) && item.status === 'unreviewed' && !serverIds.has(item.id),
-    );
-  }, [memories, stagedConnectorProposals]);
+  /** Suggested memories awaiting a decision. */
+  const memoriesToReview = useMemo(
+    () => resolveMemorySet(memories).filter(item => isActiveMemory(item) && item.status === 'unreviewed'),
+    [memories],
+  );
 
   // The badge counts what waits on the owner's decision. Failures and operator setup show in the
   // Inbox and in their chat, but cannot be dismissed, so counting them would never clear.
   const totalPendingInbox = !dataConnected
     ? 0
-    : stagedConnectorProposals.length +
-      memoriesToReview.length +
+    : memoriesToReview.length +
       backgroundWork.jobs.filter(job => job.status === 'waiting_permission' || job.status === 'waiting_review').length;
 
   const refreshData = useCallback(async () => {
@@ -157,31 +130,10 @@ export function useWorkspaceData(bridgeRef: RefObject<WorkspaceDataBridge | null
         setConversations(c);
         setMemories(m);
         setDataLoadedOwner(owner);
-        void refreshInboxBadge();
       }
     } finally {
       if (browserData.getSnapshot().did === owner && dataGeneration.current === generation) setLoadingData(false);
     }
-  }, [refreshInboxBadge]);
-
-  const confirmConnectorProposal = useCallback(
-    async (proposal: ServerStagedConnectorProposal) => {
-      const ownerDid = browserData.getSnapshot().did;
-      if (!ownerDid) throw new Error('Connect your Enbox Wallet before approving connector suggestions.');
-      await confirmStagedConnectorMemory({
-        ownerDid,
-        proposalId: proposal.proposalId,
-        memory: proposal.memory,
-      });
-      setStagedConnectorProposals(prev => prev.filter(item => item.proposalId !== proposal.proposalId));
-      await refreshData();
-    },
-    [refreshData],
-  );
-
-  const dismissConnectorProposal = useCallback(async (proposal: ServerStagedConnectorProposal) => {
-    await dismissStagedConnectorMemory(proposal.proposalId);
-    setStagedConnectorProposals(prev => prev.filter(item => item.proposalId !== proposal.proposalId));
   }, []);
 
   const lastCompletedJobs = useRef('');
@@ -194,6 +146,7 @@ export function useWorkspaceData(bridgeRef: RefObject<WorkspaceDataBridge | null
     if (lastCompletedJobs.current === signature) return;
     lastCompletedJobs.current = signature;
     if (!browser.did || !backgroundWork.jobs.some(job => job.status === 'succeeded')) return;
+    markBrowserIndexDirty(browser.did);
     void refreshData().catch(() => {});
     const owner = browser.did;
     const active = bridgeRef.current?.getActiveChat();
@@ -360,7 +313,6 @@ export function useWorkspaceData(bridgeRef: RefObject<WorkspaceDataBridge | null
   const clearOnDisconnect = useCallback(() => {
     setConversations([]);
     setMemories([]);
-    setStagedConnectorProposals([]);
   }, []);
 
   const resetForOwnerSwitch = useCallback(
@@ -383,10 +335,6 @@ export function useWorkspaceData(bridgeRef: RefObject<WorkspaceDataBridge | null
     dataSyncedForOwner,
     backgroundWork,
     pendingReviews,
-    stagedConnectorProposals,
-    confirmConnectorProposal,
-    dismissConnectorProposal,
-    refreshInboxBadge,
     memoriesToReview,
     totalPendingInbox,
     protocolRevision,

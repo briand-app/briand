@@ -12,20 +12,18 @@ import {
 import { detectCredentialLeak, type MemoryKind, type MemoryRecord, normalizeSlotKey } from '@briand/shared/memory';
 import { moduleTitle } from '@briand/shared/module-directory';
 import type { McpConnectedProfile } from '@briand/shared/profile-identity';
-import { ASSISTANT_PROTOCOL_URI } from '@briand/shared/protocol';
+import { BRIAND_PROTOCOL_URI } from '@briand/shared/briand-protocol';
 import { JobExecutionError, JobWaitError } from '../../background-job-runner.js';
 import { BackgroundJobError } from '../../background-jobs.js';
 import { EntitlementError } from '../../entitlement-ledger.js';
 import { ALL_SERVER_DIRECTORY_BUNDLES } from '../../protocols.js';
 import { withUsageScope } from '../../usage-meter.js';
 import { formatInsufficientScopeMessage, requiredScopeHeaderValue, scopeAllowsRequirement } from '../mcp-prompts.js';
-import type { McpTaskView } from '../mcp-tasks.js';
 import { recordCitationUrl } from '../presentation.js';
 import { isCrdtDeltaPath, OpaqueCursorStore } from '../record-cursor.js';
 import { validateMcpToolArguments } from '../tool-contracts.js';
 import { dispatchMcpTool } from '../tools/index.js';
 import { issueMemoryVersionHandle, issueRecordVersionHandle } from '../version-handles.js';
-import { cancelTask, getTask, updateTask } from './jobs.js';
 import { buildInitializeInstructions } from './profile.js';
 import { getPrompt, listPrompts, listResources, readResource } from './resources.js';
 import { listVisibleMcpTools, TOOL_REQUIRED_SCOPE, WRITE_RATE_LIMITED_TOOLS } from './tool-definitions.js';
@@ -59,7 +57,6 @@ export class MemoryMcpServer implements McpServerContext {
   readonly versionSecret: string;
   readonly recordCursors: OpaqueCursorStore<McpModuleRecordPageState>;
   readonly sessionCursors: OpaqueCursorStore<McpSessionsPageState>;
-  readonly proposalIdempotency = new Map<string, { record: MemoryRecord; payloadDigest: string }>();
   readonly batchIdempotency = new Map<string, { payloadDigest: string; result: Record<string, unknown> }>();
   readonly profileHintCache = new Map<string, { value: McpConnectedProfile | null; expiresAt: number }>();
 
@@ -396,36 +393,6 @@ export class MemoryMcpServer implements McpServerContext {
     return buildInitializeInstructions(this, options);
   }
 
-  /** SEP-2663 `tasks/get`: projects a connector-owned BackgroundJob into an MCP Task. */
-  getTask(
-    taskId: string,
-    options: { expectedGrantGeneration?: number; grantedScopes?: readonly string[] } = {},
-  ): Promise<McpTaskView> {
-    return getTask(this, taskId, options);
-  }
-
-  /** SEP-2663 `tasks/update`: delivers builder clarification answers or cooperative cancels; never approves owner-only wallet decisions. */
-  updateTask(
-    taskId: string,
-    inputResponses: Record<string, unknown>,
-    options: {
-      expectedGrantGeneration?: number;
-      grantedScopes?: readonly string[];
-      expectedRound?: number;
-      expectedQuestion?: string;
-    } = {},
-  ): Promise<Record<string, never>> {
-    return updateTask(this, taskId, inputResponses, options);
-  }
-
-  /** SEP-2663 `tasks/cancel`: cooperative cancellation (idempotent for already-terminal tasks). */
-  cancelTask(
-    taskId: string,
-    options: { expectedGrantGeneration?: number; grantedScopes?: readonly string[] } = {},
-  ): Promise<Record<string, never>> {
-    return cancelTask(this, taskId, options);
-  }
-
   async callTool(
     name: string,
     args: Record<string, unknown> = {},
@@ -542,7 +509,7 @@ export async function createDefaultLocalConnectorEntry(input: {
     spiffeId: buildConnectorSpiffeId(hash, input.clientId),
     clientId: input.clientId,
     displayName: input.displayName || input.clientId,
-    allowedProtocols: input.allowedProtocols ?? [ASSISTANT_PROTOCOL_URI],
+    allowedProtocols: input.allowedProtocols ?? [BRIAND_PROTOCOL_URI],
     allowedMemoryScopes: [...DEFAULT_CONNECTOR_MEMORY_SCOPES],
     grantGeneration: 1,
     defaultTtlSeconds: 300,

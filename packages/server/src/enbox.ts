@@ -1,6 +1,6 @@
 import type { ProviderAuthParams, ProviderAuthResult } from '@enbox/auth';
 
-export type { StoredRecord, RecordType } from '@briand/shared/protocol';
+export type { StoredRecord, RecordType } from '@briand/shared/briand-protocol';
 
 /** Public Enbox providers support a non-interactive JSON authorization code.
  * Interactive/account-based providers are deliberately not automated. The SDK

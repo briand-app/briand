@@ -1,4 +1,4 @@
-import { ATTACHMENT_PROTOCOL_URI } from '@briand/shared/attachment-protocol';
+import { BRIAND_PROTOCOL_URI } from '@briand/shared/briand-protocol';
 import type { BackgroundDataRecord, BackgroundDataResult } from '@briand/shared/background-data';
 import {
   FILES_PROTOCOL_URI,
@@ -175,8 +175,8 @@ export async function promoteFileLinks(
       exec.addPermissionWait(FILES_PROTOCOL_URI, neededFilesAccess, connectorName);
       missingFilePermission = true;
     }
-    if (link.kind === 'attachment' && !access.modules?.includes(ATTACHMENT_PROTOCOL_URI)) {
-      exec.addPermissionWait(ATTACHMENT_PROTOCOL_URI, 'read', connectorName);
+    if (link.kind === 'attachment' && !access.modules?.includes(BRIAND_PROTOCOL_URI)) {
+      exec.addPermissionWait(BRIAND_PROTOCOL_URI, 'read', connectorName);
       missingFilePermission = true;
     }
   }
@@ -243,8 +243,8 @@ export async function promoteKeepOriginalFiles(
     exec.addPermissionWait(FILES_PROTOCOL_URI, 'write', connectorName);
     missingKeepPermission = true;
   }
-  if (!access.modules?.includes(ATTACHMENT_PROTOCOL_URI)) {
-    exec.addPermissionWait(ATTACHMENT_PROTOCOL_URI, 'read', connectorName);
+  if (!access.modules?.includes(BRIAND_PROTOCOL_URI)) {
+    exec.addPermissionWait(BRIAND_PROTOCOL_URI, 'read', connectorName);
     missingKeepPermission = true;
   }
   if (missingKeepPermission) return true;

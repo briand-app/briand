@@ -19,18 +19,11 @@ export interface IndexSource {
   version?: string;
   sourceMessageId?: string;
 }
-export interface IndexedEntities {
-  emails: string[];
-  phones: string[];
-  names: string[];
-  projects: string[];
-}
 export interface IndexHit extends Omit<IndexSource, 'data'> {
   id: string;
   sourceId: string;
   text: string;
   score: number;
-  entities: IndexedEntities;
   dates: string[];
   fields: Record<string, string[]>;
   sourceTruncated: boolean;
@@ -54,15 +47,10 @@ export interface IndexCoverage {
 export interface SearchOptions {
   limit?: number;
   protocol?: string;
-  path?: string;
   kind?: IndexKind;
-  kinds?: IndexKind[];
   includeAssistant?: boolean;
-  excludeConversationId?: string;
   after?: string;
   before?: string;
-  entity?: { type: keyof IndexedEntities; value: string };
-  field?: { path: string; value: string };
 }
 interface StoredSource extends Omit<IndexSource, 'data'> {
   owner: string;
@@ -70,7 +58,6 @@ interface StoredSource extends Omit<IndexSource, 'data'> {
   scope: string;
   text: string;
   fingerprint: string;
-  entities: IndexedEntities;
   dates: string[];
   fields: Record<string, string[]>;
   truncated: boolean;
@@ -98,7 +85,6 @@ interface SearchDocument {
   id: string;
   title: string;
   text: string;
-  entities: string;
 }
 const DATABASE = 'enbox-memory-index-v1';
 const MAX_SOURCES = 5000;
@@ -106,14 +92,15 @@ const MAX_SERIALIZED_CHARS = 8_000_000;
 const MAX_SOURCE_CHARS = 32_000;
 const CHUNK_CHARS = 1400;
 const CHUNK_OVERLAP = 120;
-const lower = (value: string) => value.normalize('NFKC').toLocaleLowerCase().replace(/\s+/g, ' ').trim();
 const unique = (values: string[]) => [...new Set(values)].slice(0, 64);
 const isoDate = (value: string) =>
   /^\d{4}-\d{2}-\d{2}/.test(value) && Number.isFinite(Date.parse(value)) ? value : undefined;
-export const normalizePhone = (value: string) => {
-  const digits = value.replace(/\D/g, '');
-  return digits.length >= 7 && digits.length <= 15 ? (value.trim().startsWith('+') ? '+' : '') + digits : undefined;
-};
+function extractDates(text: string): string[] {
+  const dates = [...text.matchAll(/\b\d{4}-\d{2}-\d{2}(?:T\d{2}:\d{2}(?::\d{2}(?:\.\d+)?)?(?:Z|[+-]\d{2}:\d{2}))?\b/g)]
+    .map(match => isoDate(match[0]))
+    .filter((value): value is string => !!value);
+  return unique(dates);
+}
 function fieldsOf(data: unknown): { fields: Record<string, string[]>; text: string; truncated: boolean } {
   const fields: Record<string, string[]> = Object.create(null);
   const lines: string[] = [];
@@ -152,45 +139,6 @@ function fieldsOf(data: unknown): { fields: Record<string, string[]>; text: stri
     fields,
     text: lines.join('\n').slice(0, MAX_SOURCE_CHARS),
     truncated: truncated || length > MAX_SOURCE_CHARS,
-  };
-}
-export function extractIndexFacets(
-  text: string,
-  fields: Record<string, string[]> = {},
-): { entities: IndexedEntities; dates: string[] } {
-  // Tokenize first: an unanchored greedy email regex can backtrack quadratically
-  // on a long hostile word with no @, blocking the browser's UI thread.
-  const emails = text
-    .split(/[\s<>()\[\]{}:,;"“”]+/u)
-    .filter(token => token.length <= 254)
-    .map(token => token.replace(/[.,;:!?]+$/g, ''))
-    .filter(token =>
-      /^[A-Z0-9.!#$%&'*+/=?^_`{|}~-]{1,64}@[A-Z0-9](?:[A-Z0-9.-]{0,251}[A-Z0-9])?\.[A-Z]{2,63}$/i.test(token),
-    )
-    .map(lower);
-  const phones: string[] = [],
-    names: string[] = [],
-    projects: string[] = [];
-  for (const [path, values] of Object.entries(fields)) {
-    if (/(?:^|\.)(?:phones?|phoneNumbers?|mobile|telephone|tel)(?:\.|$)/i.test(path))
-      for (const value of values) {
-        const normalized = normalizePhone(value);
-        if (normalized) phones.push(normalized);
-      }
-    if (/(?:^|\.)(?:name|fullName|displayName|firstName|lastName|contactName|personName)$/i.test(path))
-      names.push(...values.map(lower));
-    if (/(?:^|\.)(?:project|projectName|projectTitle)$/i.test(path)) projects.push(...values.map(lower));
-  }
-  for (const match of text.matchAll(
-    /\bproject(?:\s+is)?\s+(?:named|called)\s+["“]?([\p{L}\p{N}][\p{L}\p{N}_-]{1,80})/giu,
-  ))
-    projects.push(lower(match[1]));
-  const dates = [...text.matchAll(/\b\d{4}-\d{2}-\d{2}(?:T\d{2}:\d{2}(?::\d{2}(?:\.\d+)?)?(?:Z|[+-]\d{2}:\d{2}))?\b/g)]
-    .map(match => isoDate(match[0]))
-    .filter((value): value is string => !!value);
-  return {
-    entities: { emails: unique(emails), phones: unique(phones), names: unique(names), projects: unique(projects) },
-    dates: unique(dates),
   };
 }
 export function chunkIndexText(text: string): string[] {
@@ -242,7 +190,6 @@ export class LocalMemoryIndex {
   private constructor(
     readonly ownerDid: string,
     private readonly db: IDBDatabase,
-    private readonly name: string,
   ) {}
   static async open(
     ownerDid: string,
@@ -263,7 +210,7 @@ export class LocalMemoryIndex {
       scopes.createIndex('owner', 'owner');
       db.createObjectStore('settings', { keyPath: 'owner' });
     };
-    const index = new LocalMemoryIndex(ownerDid, await request(opening), name);
+    const index = new LocalMemoryIndex(ownerDid, await request(opening));
     await index.load();
     if ((this.epochs.get(ownerDid) ?? 0) !== epoch) {
       index.close();
@@ -294,9 +241,9 @@ export class LocalMemoryIndex {
           .replace(/([a-z])([A-Z])/g, '$1 $2')
           .split(/[\s\p{P}]+/u)
           .filter(token => token.length > 0 && token.length <= 128),
-      fields: ['title', 'text', 'entities'],
+      fields: ['title', 'text'],
       idField: 'id',
-      searchOptions: { boost: { title: 2, entities: 3 }, prefix: true, fuzzy: 0.15, combineWith: 'OR' },
+      searchOptions: { boost: { title: 2 }, prefix: true, fuzzy: 0.15, combineWith: 'OR' },
     });
   }
   private async load() {
@@ -350,13 +297,12 @@ export class LocalMemoryIndex {
         createdAt: row.createdAt,
         updatedAt: row.updatedAt,
         version: row.version,
-        entities: row.entities,
         dates: row.dates,
         fields: row.fields,
         sourceTruncated: row.truncated,
       };
       this.chunks.set(id, chunk);
-      this.searcher.add({ id, title: row.title || '', text, entities: Object.values(row.entities).flat().join(' ') });
+      this.searcher.add({ id, title: row.title || '', text });
     }
   }
   private deleteChunks(sourceId: string) {
@@ -399,7 +345,7 @@ export class LocalMemoryIndex {
     const original = [typeof source.text === 'string' ? source.text : '', structured.text].filter(Boolean).join('\n');
     const text = original.slice(0, MAX_SOURCE_CHARS);
     const title = typeof source.title === 'string' ? source.title.slice(0, 300) : undefined;
-    const facets = extractIndexFacets([title, text].filter(Boolean).join('\n'), structured.fields);
+    const dates = extractDates([title, text].filter(Boolean).join('\n'));
     const row: StoredSource = {
       owner: this.ownerDid,
       sourceId: await digest(JSON.stringify([source.protocol, source.recordId])),
@@ -417,7 +363,7 @@ export class LocalMemoryIndex {
       sourceMessageId: typeof source.sourceMessageId === 'string' ? source.sourceMessageId.slice(0, 256) : undefined,
       version: typeof source.version === 'string' ? source.version.slice(0, 256) : undefined,
       fields: structured.fields,
-      ...facets,
+      dates,
       truncated: structured.truncated || original.length > MAX_SOURCE_CHARS,
       fingerprint: '',
     };
@@ -652,17 +598,8 @@ export class LocalMemoryIndex {
       )
         await this.load();
       const limit = Math.max(0, Math.min(options.limit ?? 8, 30));
-      const normalized = lower(query);
       const found = this.searcher.search(query);
       const scored = new Map(found.map(hit => [String(hit.id), hit.score]));
-      // Exact entity matches survive punctuation/tokenization differences.
-      for (const [id, chunk] of this.chunks)
-        if (
-          Object.values(chunk.entities)
-            .flat()
-            .some(entity => entity === normalized || entity === normalizePhone(query))
-        )
-          scored.set(id, (scored.get(id) || 0) + 15);
       if (!query.trim()) for (const [id] of this.chunks) scored.set(id, 1);
       const after = options.after ? Date.parse(options.after) : undefined;
       // A date-only upper bound includes that whole UTC calendar day.
@@ -678,21 +615,8 @@ export class LocalMemoryIndex {
           !chunk ||
           !this.authorized.has(chunk.protocol) ||
           (options.protocol && chunk.protocol !== options.protocol) ||
-          (options.path && chunk.path !== options.path) ||
           (options.kind && chunk.kind !== options.kind) ||
-          (options.kinds && !options.kinds.includes(chunk.kind)) ||
-          (options.includeAssistant === false && chunk.trust === 'assistant') ||
-          (options.excludeConversationId && chunk.conversationId === options.excludeConversationId)
-        )
-          continue;
-        if (options.entity) {
-          const expected =
-            options.entity.type === 'phones' ? normalizePhone(options.entity.value) : lower(options.entity.value);
-          if (!expected || !chunk.entities[options.entity.type]?.includes(expected)) continue;
-        }
-        if (
-          options.field &&
-          !chunk.fields[options.field.path]?.some(value => lower(value) === lower(options.field!.value))
+          (options.includeAssistant === false && chunk.trust === 'assistant')
         )
           continue;
         const dates = chunk.dates.length ? chunk.dates : [chunk.updatedAt || chunk.createdAt || ''];
@@ -722,18 +646,25 @@ export class LocalMemoryIndex {
         const score = baseScore * trust * memoryWeight + (1 / (1 + age / 30)) * 0.25;
         let excerpt = chunk.text;
         if (chunk.kind === 'record') {
-          const preferred = Object.entries(chunk.fields)
+          const preferredLines = Object.entries(chunk.fields)
             .filter(([key]) =>
               /(?:^|\.)(?:name|fullName|displayName|organization|company|jobTitle|project|projectName|title|startAt|endAt|expiryDate|location|emails|phones)(?:\.|$)/i.test(
                 key,
               ),
             )
             .slice(0, 16)
-            .map(([key, values]) => `${key}: ${values.map(value => value.slice(0, 160)).join(', ')}`)
-            .join('\n')
-            .slice(0, 650);
-          if (preferred)
-            excerpt = `Record fields from the same source:\n${preferred}\n\nRelevant source excerpt:\n${chunk.text.slice(0, 760)}`;
+            .map(([key, values]) => `${key}: ${values.map(value => value.slice(0, 160)).join(', ')}`);
+          const preferred = preferredLines.join('\n').slice(0, 650);
+          if (preferred) {
+            const preferredSet = new Set(preferredLines);
+            const remainder = chunk.text
+              .split('\n')
+              .filter(line => !preferredSet.has(line))
+              .join('\n')
+              .trim()
+              .slice(0, 760);
+            excerpt = remainder ? `${preferred}\n\n${remainder}` : preferred;
+          }
         }
         hits.push({ ...chunk, text: excerpt.slice(0, 1500), score });
       }

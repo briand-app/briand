@@ -2,7 +2,7 @@ import assert from 'node:assert/strict';
 import { join } from 'node:path';
 import test from 'node:test';
 import type { Enbox } from '@enbox/api';
-import { ASSISTANT_PROTOCOL_URI } from '@briand/shared/protocol';
+import { BRIAND_PROTOCOL_URI as ASSISTANT_PROTOCOL_URI } from '@briand/shared/briand-protocol';
 import { PROTOCOL_CATALOG } from '@briand/shared/protocol-catalog';
 import { NOTEBOOK_PROTOCOL_URI } from '@briand/shared/notebook-crdt';
 import { SESSION_PROTOCOL_URI, SessionProtocol, sessionConversationKey } from '@briand/shared/session-protocol';
@@ -22,8 +22,8 @@ import {
   queryModuleRecordByIdFromEnbox,
   queryModuleRecordsPageFromEnbox,
   querySessionsPageFromEnbox,
-} from './mcp/delegated-dwn-store.js';
-import { MemoryMcpServer, type McpModuleRecordPageState } from './mcp/mcp-server.js';
+} from './mcp/stores/index.js';
+import { MemoryMcpServer, type McpModuleRecordPageState } from './mcp/server/index.js';
 import { InMemoryMcpStore } from './test-support/in-memory-mcp-store.js';
 import { mkdtempSync, rmSync } from 'node:fs';
 import { tmpdir } from 'node:os';
@@ -687,9 +687,6 @@ test('Plan 09: delegated & background session_search find markers after char 600
   // Wrap delegated reader in MemoryMcpServer to test session_search end-to-end
   const delegatedStore = {
     listMemories: async () => [],
-    createMemory: async () => {
-      throw new Error('pure read must not write');
-    },
     listPurgedDigests: async () => new Set<string>(),
     querySessionsPage: (input?: Parameters<typeof querySessionsPageFromEnbox>[1]) =>
       querySessionsPageFromEnbox(enbox, input),
@@ -771,9 +768,6 @@ test('Plan 09: delegated & background session_search find markers after char 600
     connectorEntry: makeEntry(),
     store: {
       listMemories: async () => [],
-      createMemory: async () => {
-        throw new Error('pure read');
-      },
       querySessionsPage: input => querySessionsPageFromEnbox(metaEnbox, input),
     },
     siteOrigin: 'https://briand.app',
@@ -801,7 +795,7 @@ test('Plan 09: delegated & background session_search find markers after char 600
     ownerDid: OWNER_DID,
     getConnectorEntry: () => makeEntry(),
     sealer: { unsealDelegate: async () => undefined } as never,
-    staging: { listProposalsForOwner: () => [] } as never,
+    staging: {} as never,
     sessionPool: {} as never,
     executeOwnerData: async (op: BackgroundDataOperation): Promise<BackgroundDataResult> => {
       if (op.operation === 'session-snapshots') {

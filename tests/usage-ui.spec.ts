@@ -1,5 +1,6 @@
 import { test, expect, type Page } from '@playwright/test';
 import { mockBrowserData } from './browser-data-mock';
+import { mockStandardApiRoutes } from './background-api-mock';
 import type { UsageEntry, UsageResponse, UsageTotals } from '@briand/shared/usage';
 const owner = 'did:jwk:user';
 const time = '2026-11-05T12:00:00.000Z';
@@ -54,77 +55,69 @@ const entry: UsageEntry = {
 async function fixture(page: Page, mismatched = false) {
   await mockBrowserData(page);
   const requests: URL[] = [];
-  await page.route(
-    url => url.pathname.startsWith('/api/') || url.pathname.startsWith('/__dwn-test/'),
-    async route => {
-      const url = new URL(route.request().url());
-      requests.push(url);
-      const json = (body: unknown, status = 200) =>
-        route.fulfill({ status, contentType: 'application/json', body: JSON.stringify(body) });
-      if (url.pathname === '/api/status')
-        return json({
-          authenticated: true,
-          principal: 'did:jwk:browser-delegate',
-          ownerDid: owner,
-          expiresAt: '2099-01-01T00:00:00Z',
-          inferenceReady: true,
-        });
-      if (url.pathname === '/api/usage') {
-        const next = !!url.searchParams.get('cursor');
-        const row = next
-          ? {
-              ...entry,
-              id: 'call-b',
-              generationId: null,
-              status: 'unknown' as const,
-              actualModel: null,
-              usage: null,
-              providerStats: null,
-              reportedCostDecimal: null,
-              inputTokens: null,
-              outputTokens: null,
-              cachedInputTokens: null,
-              nonCachedInputTokens: null,
-              reasoningTokens: null,
-            }
-          : entry;
-        const result: UsageResponse = {
-          accountId: mismatched ? 'did:jwk:another-account' : owner,
-          trackingOnly: true,
-          summary: {
-            from: url.searchParams.get('from'),
-            to: url.searchParams.get('to'),
-            inputTokens: totals.inputTokens,
-            outputTokens: totals.outputTokens,
-            byModel: [
+  await mockStandardApiRoutes(
+    page,
+    {},
+    {
+      status: { ownerDid: owner },
+      onRoute: async ({ url, json }) => {
+        requests.push(url);
+        if (url.pathname === '/api/usage') {
+          const next = !!url.searchParams.get('cursor');
+          const row = next
+            ? {
+                ...entry,
+                id: 'call-b',
+                generationId: null,
+                status: 'unknown' as const,
+                actualModel: null,
+                usage: null,
+                providerStats: null,
+                reportedCostDecimal: null,
+                inputTokens: null,
+                outputTokens: null,
+                cachedInputTokens: null,
+                nonCachedInputTokens: null,
+                reasoningTokens: null,
+              }
+            : entry;
+          const result: UsageResponse = {
+            accountId: mismatched ? 'did:jwk:another-account' : owner,
+            trackingOnly: true,
+            summary: {
+              from: url.searchParams.get('from'),
+              to: url.searchParams.get('to'),
+              inputTokens: totals.inputTokens,
+              outputTokens: totals.outputTokens,
+              byModel: [
+                {
+                  actualModel: mismatched ? 'private/other-account-model' : 'actual/model',
+                  inputTokens: totals.inputTokens,
+                  outputTokens: totals.outputTokens,
+                },
+              ],
+            },
+            entries: [
               {
-                actualModel: mismatched ? 'private/other-account-model' : 'actual/model',
-                inputTokens: totals.inputTokens,
-                outputTokens: totals.outputTokens,
+                id: row.id,
+                accountId: row.accountId,
+                startedAt: row.startedAt,
+                actualModel: row.actualModel,
+                requestedModel: row.requestedModel,
+                inputTokens: row.inputTokens,
+                outputTokens: row.outputTokens,
               },
             ],
-          },
-          entries: [
-            {
-              id: row.id,
-              accountId: row.accountId,
-              startedAt: row.startedAt,
-              actualModel: row.actualModel,
-              requestedModel: row.requestedModel,
-              inputTokens: row.inputTokens,
-              outputTokens: row.outputTokens,
-            },
-          ],
-          nextCursor: next ? null : '10',
-        };
-        return json(result);
-      }
-      if (url.pathname === '/__dwn-test/conversations') return json({ conversations: [] });
-      if (url.pathname === '/__dwn-test/memories') return json({ memories: [] });
-      if (url.pathname.startsWith('/__dwn-test/records/')) return json({ records: [] });
-      if (url.pathname === '/__dwn-test/protocols') return json({ protocols: [] });
-      if (url.pathname === '/__dwn-test/sync') return json({ remaining: 0 });
-      return json({ error: 'Unexpected request' }, 500);
+            nextCursor: next ? null : '10',
+          };
+          await json(result);
+          return true;
+        }
+        return false;
+      },
+      onUnmatched: async ({ json }) => {
+        await json({ error: 'Unexpected request' }, 500);
+      },
     },
   );
   return requests;

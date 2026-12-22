@@ -1,12 +1,13 @@
 import type { Page } from 'playwright-core';
-import type {
-  AppRuntimeCheck,
-  AppRuntimeCheckExpectation,
-  AppRuntimeCheckFailureKind,
-  AppRuntimeCheckResult,
-  AppRuntimeCheckStep,
-  AppRuntimeClickRole,
-  AppRuntimeElementRole,
+import {
+  type AppRuntimeCheck,
+  type AppRuntimeCheckExpectation,
+  type AppRuntimeCheckFailureKind,
+  type AppRuntimeCheckResult,
+  type AppRuntimeCheckStep,
+  type AppRuntimeClickRole,
+  type AppRuntimeElementRole,
+  isWriteLikeCheck,
 } from '@briand/shared/app-artifacts';
 import { isRecord } from '@briand/shared/record-schema';
 
@@ -88,7 +89,7 @@ export function extractFixtureDisplayTokens(fixturesObj: unknown): { tokens: str
   return { tokens: [...tokens], recordCount };
 }
 
-export interface DemoWriteLogEntry {
+interface DemoWriteLogEntry {
   operation: 'create' | 'update' | 'delete';
   module: string;
   path: string;
@@ -96,7 +97,10 @@ export interface DemoWriteLogEntry {
   data: Record<string, unknown>;
 }
 
-export async function collectWorkspaceSnapshot(page: Page): Promise<{
+export async function collectWorkspaceSnapshot(
+  page: Page,
+  options: { checkMobileOverflow?: boolean; allowWelcome?: boolean } = {},
+): Promise<{
   text: string;
   fingerprint: string;
   visibleAlerts: string[];
@@ -106,149 +110,204 @@ export async function collectWorkspaceSnapshot(page: Page): Promise<{
   demoWriteLog: DemoWriteLogEntry[];
   visibleMaps: number;
   nonCollapsedMaps: number;
+  collapsedMaps: Array<{ width: number; height: number }>;
   markerCount: number;
+  blank: boolean;
+  runtimeError?: string;
+  mobileOverflowPx: number;
+  scrollWidth: number;
+  innerWidth: number;
+  hasVisibleButton: boolean;
 }> {
-  return page.evaluate(() => {
-    const app = document.getElementById('app');
-    const visibleRoot = app && !app.hidden ? app : null;
+  return page.evaluate(
+    ({ checkOverflow, allowWelcome }) => {
+      const dot = document.getElementById('runtime-dot');
+      const welcomeStatus = document.getElementById('runtime-welcome-status');
+      const isRuntimeError = dot?.dataset.state === 'error' || welcomeStatus?.dataset.tone === 'error';
+      const runtimeError = isRuntimeError
+        ? (
+            document.getElementById('runtime-status')?.textContent ||
+            document.getElementById('runtime-dock-status')?.textContent ||
+            document.querySelector('#app [role="alert"]')?.textContent ||
+            'The app could not render.'
+          )
+            .replace(/\s+/g, ' ')
+            .trim()
+            .slice(0, 400)
+        : undefined;
 
-    const textParts: string[] = [];
-    const stateParts: string[] = [];
-    const visibleAlerts: string[] = [];
-    const invalidFormControls: string[] = [];
+      const app = document.getElementById('app');
+      const welcome = document.getElementById('runtime-welcome');
+      const visibleRoot = app && !app.hidden ? app : allowWelcome && welcome && !welcome.hidden ? welcome : null;
 
-    if (visibleRoot) {
-      const baseText = (visibleRoot.innerText || visibleRoot.textContent || '').replace(/\s+/g, ' ').trim();
-      if (baseText) textParts.push(baseText);
+      const textParts: string[] = [];
+      const stateParts: string[] = [];
+      const visibleAlerts: string[] = [];
+      const invalidFormControls: string[] = [];
+      let blank = true;
+      let hasVisibleButton = false;
 
-      for (const el of Array.from(
-        visibleRoot.querySelectorAll<HTMLElement>('[aria-label], [title], input, textarea, select'),
-      )) {
-        if (el.closest('#runtime-dock') || el.closest('[hidden]')) continue;
-        const style = getComputedStyle(el);
-        if (style.display === 'none' || style.visibility === 'hidden' || style.opacity === '0') continue;
-        const rect = el.getBoundingClientRect();
-        if (rect.width <= 0 || rect.height <= 0) continue;
+      if (visibleRoot) {
+        const rootRect = visibleRoot.getBoundingClientRect();
+        const baseText = (visibleRoot.innerText || visibleRoot.textContent || '').replace(/\s+/g, ' ').trim();
+        const mediaCount = visibleRoot.querySelectorAll('svg, canvas, img, .leaflet-container').length;
+        blank = rootRect.height < 24 || (baseText.length === 0 && mediaCount === 0);
+        if (baseText) textParts.push(baseText);
 
-        const aria = el.getAttribute('aria-label');
-        if (aria) textParts.push(aria);
-        const title = el.getAttribute('title');
-        if (title) textParts.push(title);
-        if (el instanceof HTMLInputElement || el instanceof HTMLTextAreaElement || el instanceof HTMLSelectElement) {
-          if (el.validity && !el.validity.valid) {
-            const label = aria || el.name || el.getAttribute('placeholder') || el.tagName.toLowerCase();
-            const msg = el.validationMessage || 'invalid value';
-            if (invalidFormControls.length < 6) {
-              invalidFormControls.push(`${label}: ${msg.slice(0, 120)}`);
+        for (const btn of Array.from(visibleRoot.querySelectorAll<HTMLElement>('button, [role="button"]'))) {
+          if (btn.closest('#runtime-dock') || btn.closest('[hidden]')) continue;
+          const style = getComputedStyle(btn);
+          if (style.display === 'none' || style.visibility === 'hidden' || style.opacity === '0') continue;
+          const bRect = btn.getBoundingClientRect();
+          if (bRect.width >= 16 && bRect.height >= 16) {
+            hasVisibleButton = true;
+            break;
+          }
+        }
+
+        for (const el of Array.from(
+          visibleRoot.querySelectorAll<HTMLElement>('[aria-label], [title], input, textarea, select'),
+        )) {
+          if (el.closest('#runtime-dock') || el.closest('[hidden]')) continue;
+          const style = getComputedStyle(el);
+          if (style.display === 'none' || style.visibility === 'hidden' || style.opacity === '0') continue;
+          const rect = el.getBoundingClientRect();
+          if (rect.width <= 0 || rect.height <= 0) continue;
+
+          const aria = el.getAttribute('aria-label');
+          if (aria) textParts.push(aria);
+          const title = el.getAttribute('title');
+          if (title) textParts.push(title);
+          if (el instanceof HTMLInputElement || el instanceof HTMLTextAreaElement || el instanceof HTMLSelectElement) {
+            if (el.validity && !el.validity.valid) {
+              const label = aria || el.name || el.getAttribute('placeholder') || el.tagName.toLowerCase();
+              const msg = el.validationMessage || 'invalid value';
+              if (invalidFormControls.length < 6) {
+                invalidFormControls.push(`${label}: ${msg.slice(0, 120)}`);
+              }
             }
           }
-        }
-        if (el instanceof HTMLInputElement || el instanceof HTMLTextAreaElement) {
-          if (el.value) stateParts.push(`val:${el.value.slice(0, 48)}`);
-          if (el instanceof HTMLInputElement && (el.type === 'checkbox' || el.type === 'radio')) {
-            stateParts.push(`${el.name || el.id || 'chk'}:${el.checked ? '1' : '0'}`);
+          if (el instanceof HTMLInputElement || el instanceof HTMLTextAreaElement) {
+            if (el.value) stateParts.push(`val:${el.value.slice(0, 48)}`);
+            if (el instanceof HTMLInputElement && (el.type === 'checkbox' || el.type === 'radio')) {
+              stateParts.push(`${el.name || el.id || 'chk'}:${el.checked ? '1' : '0'}`);
+            }
+          } else if (el instanceof HTMLSelectElement) {
+            stateParts.push(`sel:${el.value}`);
           }
-        } else if (el instanceof HTMLSelectElement) {
-          stateParts.push(`sel:${el.value}`);
+        }
+
+        for (const ctrl of Array.from(
+          visibleRoot.querySelectorAll<HTMLElement>(
+            '[aria-selected], [aria-pressed], [aria-checked], [aria-expanded], dialog[open], [role="dialog"], form',
+          ),
+        )) {
+          if (ctrl.closest('#runtime-dock') || ctrl.closest('[hidden]')) continue;
+          const style = getComputedStyle(ctrl);
+          if (style.display === 'none' || style.visibility === 'hidden' || style.opacity === '0') continue;
+          const rect = ctrl.getBoundingClientRect();
+          if (rect.width <= 0 || rect.height <= 0) continue;
+
+          const tag = ctrl.tagName.toLowerCase();
+          const role = ctrl.getAttribute('role') || tag;
+          const label = (ctrl.getAttribute('aria-label') || ctrl.textContent || '')
+            .replace(/\s+/g, ' ')
+            .trim()
+            .slice(0, 32);
+          const flags = [
+            ctrl.getAttribute('aria-selected'),
+            ctrl.getAttribute('aria-pressed'),
+            ctrl.getAttribute('aria-checked'),
+            ctrl.getAttribute('aria-expanded'),
+          ]
+            .filter(Boolean)
+            .join(',');
+          stateParts.push(`${role}:${label}:${flags}`);
+        }
+
+        for (const alertEl of Array.from(visibleRoot.querySelectorAll<HTMLElement>('[role="alert"]'))) {
+          if (alertEl.closest('#runtime-dock') || alertEl.closest('[hidden]')) continue;
+          const style = getComputedStyle(alertEl);
+          if (style.display === 'none' || style.visibility === 'hidden' || style.opacity === '0') continue;
+          const rect = alertEl.getBoundingClientRect();
+          if (rect.width <= 0 || rect.height <= 0) continue;
+          const msg = (alertEl.innerText || alertEl.textContent || '').replace(/\s+/g, ' ').trim().slice(0, 300);
+          if (msg) visibleAlerts.push(msg);
         }
       }
 
-      for (const ctrl of Array.from(
-        visibleRoot.querySelectorAll<HTMLElement>(
-          '[aria-selected], [aria-pressed], [aria-checked], [aria-expanded], dialog[open], [role="dialog"], form',
-        ),
-      )) {
-        if (ctrl.closest('#runtime-dock') || ctrl.closest('[hidden]')) continue;
-        const style = getComputedStyle(ctrl);
-        if (style.display === 'none' || style.visibility === 'hidden' || style.opacity === '0') continue;
-        const rect = ctrl.getBoundingClientRect();
-        if (rect.width <= 0 || rect.height <= 0) continue;
-
-        const tag = ctrl.tagName.toLowerCase();
-        const role = ctrl.getAttribute('role') || tag;
-        const label = (ctrl.getAttribute('aria-label') || ctrl.textContent || '')
-          .replace(/\s+/g, ' ')
-          .trim()
-          .slice(0, 32);
-        const flags = [
-          ctrl.getAttribute('aria-selected'),
-          ctrl.getAttribute('aria-pressed'),
-          ctrl.getAttribute('aria-checked'),
-          ctrl.getAttribute('aria-expanded'),
-        ]
-          .filter(Boolean)
-          .join(',');
-        stateParts.push(`${role}:${label}:${flags}`);
+      let visibleMaps = 0;
+      let nonCollapsedMaps = 0;
+      let markerCount = 0;
+      const collapsedMaps: Array<{ width: number; height: number }> = [];
+      for (const mapEl of Array.from(document.querySelectorAll<HTMLElement>('.leaflet-container'))) {
+        if (mapEl.closest('[hidden]')) continue;
+        const style = getComputedStyle(mapEl);
+        if (style.display === 'none' || style.visibility === 'hidden') continue;
+        visibleMaps += 1;
+        const rect = mapEl.getBoundingClientRect();
+        if (rect.width >= 80 && rect.height >= 80) {
+          nonCollapsedMaps += 1;
+          markerCount += mapEl.querySelectorAll(
+            '.leaflet-marker-pane > *, .leaflet-overlay-pane path, .leaflet-overlay-pane circle, .leaflet-overlay-pane rect, .leaflet-overlay-pane polygon, .leaflet-overlay-pane .leaflet-interactive, .leaflet-overlay-pane canvas',
+          ).length;
+        } else {
+          collapsedMaps.push({ width: Math.round(rect.width), height: Math.round(rect.height) });
+        }
       }
 
-      for (const alertEl of Array.from(visibleRoot.querySelectorAll<HTMLElement>('[role="alert"]'))) {
-        if (alertEl.closest('#runtime-dock') || alertEl.closest('[hidden]')) continue;
-        const style = getComputedStyle(alertEl);
-        if (style.display === 'none' || style.visibility === 'hidden' || style.opacity === '0') continue;
-        const rect = alertEl.getBoundingClientRect();
-        if (rect.width <= 0 || rect.height <= 0) continue;
-        const msg = (alertEl.innerText || alertEl.textContent || '').replace(/\s+/g, ' ').trim().slice(0, 300);
-        if (msg) visibleAlerts.push(msg);
+      const demoWritesRaw = Number(document.documentElement.dataset.briandDemoWrites || '0');
+      const demoWriteCount = Number.isFinite(demoWritesRaw) ? demoWritesRaw : 0;
+      let demoWriteLog: DemoWriteLogEntry[] = [];
+      try {
+        const parsed = JSON.parse(document.documentElement.dataset.briandDemoWriteLog || '[]');
+        if (Array.isArray(parsed)) {
+          demoWriteLog = parsed.filter((item): item is DemoWriteLogEntry =>
+            Boolean(
+              item &&
+                typeof item === 'object' &&
+                (item.operation === 'create' || item.operation === 'update' || item.operation === 'delete') &&
+                typeof item.module === 'string' &&
+                typeof item.path === 'string' &&
+                item.data &&
+                typeof item.data === 'object',
+            ),
+          );
+        }
+      } catch {
+        demoWriteLog = [];
       }
-    }
-
-    let visibleMaps = 0;
-    let nonCollapsedMaps = 0;
-    let markerCount = 0;
-    for (const mapEl of Array.from(document.querySelectorAll<HTMLElement>('.leaflet-container'))) {
-      if (mapEl.closest('[hidden]')) continue;
-      const style = getComputedStyle(mapEl);
-      if (style.display === 'none' || style.visibility === 'hidden') continue;
-      visibleMaps += 1;
-      const rect = mapEl.getBoundingClientRect();
-      if (rect.width >= 80 && rect.height >= 80) {
-        nonCollapsedMaps += 1;
-        markerCount += mapEl.querySelectorAll(
-          '.leaflet-marker-pane > *, .leaflet-overlay-pane path, .leaflet-overlay-pane circle, .leaflet-overlay-pane rect, .leaflet-overlay-pane polygon, .leaflet-overlay-pane .leaflet-interactive, .leaflet-overlay-pane canvas',
-        ).length;
-      }
-    }
-
-    const demoWritesRaw = Number(document.documentElement.dataset.briandDemoWrites || '0');
-    const demoWriteCount = Number.isFinite(demoWritesRaw) ? demoWritesRaw : 0;
-    let demoWriteLog: DemoWriteLogEntry[] = [];
-    try {
-      const parsed = JSON.parse(document.documentElement.dataset.briandDemoWriteLog || '[]');
-      if (Array.isArray(parsed)) {
-        demoWriteLog = parsed.filter((item): item is DemoWriteLogEntry =>
-          Boolean(
-            item &&
-              typeof item === 'object' &&
-              (item.operation === 'create' || item.operation === 'update' || item.operation === 'delete') &&
-              typeof item.module === 'string' &&
-              typeof item.path === 'string' &&
-              item.data &&
-              typeof item.data === 'object',
-          ),
-        );
-      }
-    } catch {
-      demoWriteLog = [];
-    }
-    const rawInvalid = (window as unknown as { __briandInvalidEvents?: unknown }).__briandInvalidEvents;
-    const capturedInvalidEvents = Array.isArray(rawInvalid)
-      ? rawInvalid.filter((entry): entry is string => typeof entry === 'string').slice(0, 6)
-      : [];
-    const text = textParts.join(' ').replace(/\s+/g, ' ').trim();
-    const fingerprint = `${text} || states:${stateParts.join('|')} || maps:${nonCollapsedMaps}:${markerCount}`;
-    return {
-      text,
-      fingerprint,
-      visibleAlerts,
-      invalidFormControls,
-      capturedInvalidEvents,
-      demoWriteCount,
-      demoWriteLog,
-      visibleMaps,
-      nonCollapsedMaps,
-      markerCount,
-    };
-  });
+      const rawInvalid = (window as unknown as { __briandInvalidEvents?: unknown }).__briandInvalidEvents;
+      const capturedInvalidEvents = Array.isArray(rawInvalid)
+        ? rawInvalid.filter((entry): entry is string => typeof entry === 'string').slice(0, 6)
+        : [];
+      const scrollWidth = Math.round(document.documentElement.scrollWidth);
+      const innerWidth = Math.round(window.innerWidth);
+      const mobileOverflowPx = checkOverflow ? Math.max(0, scrollWidth - innerWidth) : 0;
+      const text = textParts.join(' ').replace(/\s+/g, ' ').trim();
+      const fingerprint = `${text} || states:${stateParts.join('|')} || maps:${nonCollapsedMaps}:${markerCount}`;
+      return {
+        text,
+        fingerprint,
+        visibleAlerts,
+        invalidFormControls,
+        capturedInvalidEvents,
+        demoWriteCount,
+        demoWriteLog,
+        visibleMaps,
+        nonCollapsedMaps,
+        collapsedMaps,
+        markerCount,
+        blank,
+        ...(runtimeError ? { runtimeError } : {}),
+        mobileOverflowPx,
+        scrollWidth,
+        innerWidth,
+        hasVisibleButton,
+      };
+    },
+    { checkOverflow: Boolean(options.checkMobileOverflow), allowWelcome: Boolean(options.allowWelcome) },
+  );
 }
 
 type ResolveMode = 'click' | 'fill' | 'select' | 'toggle' | 'element';
@@ -541,12 +600,6 @@ function formatAvailableHint(kind: string, available: string[]): string {
 interface CheckFailure {
   kind: AppRuntimeCheckFailureKind;
   detail: string;
-}
-
-function isWriteLikeSteps(steps: readonly AppRuntimeCheckStep[]): boolean {
-  const hasInput = steps.some(step => step.action === 'fill' || step.action === 'select');
-  if (!hasInput) return false;
-  return steps.some(step => step.action === 'click' && SUBMIT_LABEL_PATTERN.test(step.target));
 }
 
 interface PayloadLeaf {
@@ -1141,19 +1194,10 @@ async function evaluateExpectation(
         detail: `Form validation failed on submit (${snap.capturedInvalidEvents[0]}).`,
       };
     }
-    const runtimeErr = await page.evaluate(() => {
-      const dot = document.getElementById('runtime-dot');
-      if (dot?.dataset.state !== 'error') return undefined;
-      return (
-        document.getElementById('runtime-status')?.textContent ||
-        document.getElementById('runtime-dock-status')?.textContent ||
-        'Runtime error'
-      ).trim();
-    });
-    if (runtimeErr) {
+    if (snap.runtimeError) {
       return {
         kind: 'runtime_error',
-        detail: `Runtime error occurred during check: "${runtimeErr}".`,
+        detail: `Runtime error occurred during check: "${snap.runtimeError}".`,
       };
     }
     return undefined;
@@ -1162,7 +1206,7 @@ async function evaluateExpectation(
   return undefined;
 }
 
-function isPlaywrightTimeoutError(error: unknown): boolean {
+export function isPlaywrightTimeoutError(error: unknown): boolean {
   if (!(error instanceof Error)) return false;
   return error.name === 'TimeoutError' || /timeout \d+ms exceeded/i.test(error.message);
 }
@@ -1218,7 +1262,7 @@ export async function runAppIntentChecks(
             ? 'delete'
             : check.expectedOperation === 'read'
               ? undefined
-              : isWriteLikeSteps(check.steps)
+              : isWriteLikeCheck(check.steps)
                 ? 'any_write'
                 : undefined;
     const writeLike = requiredWriteOp !== undefined;
@@ -1253,7 +1297,7 @@ export async function runAppIntentChecks(
     }
 
     // Check-level demo-store mutation assertion: runs ONCE independently of DOM expectations
-    // so optimistic UI updates without createRecord/updateRecord or unrelated writes NEVER pass.
+    // so optimistic UI updates without ModuleStore mutations or unrelated writes NEVER pass.
     let writeConfirmed = false;
     if (!failure && !options.isTimedOut() && requiredWriteOp) {
       let latestSnap = await collectWorkspaceSnapshot(page);
@@ -1304,7 +1348,7 @@ export async function runAppIntentChecks(
         } else {
           failure = {
             kind: 'assertion_failed',
-            detail: `Expected a demo-mode ${requiredWriteOp === 'any_write' ? 'create/update' : requiredWriteOp} write to persist via createRecord/updateRecord, but no demo record was written.`,
+            detail: `Expected a demo-mode ${requiredWriteOp === 'any_write' ? 'create/update' : requiredWriteOp} write to persist via ModuleStore (col.create.run / col.patch.run / col.delete.run on useFeature(AppStore)), but no demo record was written.`,
           };
         }
       }

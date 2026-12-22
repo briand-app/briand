@@ -1,4 +1,4 @@
-import { useEffect, useId, useRef, useState, type ReactNode } from 'react';
+import { useEffect, useId, useRef, useState, type ReactNode, type RefObject } from 'react';
 import { createPortal } from 'react-dom';
 import { Check, Copy, X } from 'lucide-react';
 import { copyTextToClipboard } from '../format';
@@ -10,6 +10,101 @@ export {
   isRenewalRequiredError,
   isTenantInactiveError,
 } from '../error-text';
+
+const FOCUSABLE_SELECTOR =
+  'button:enabled, a[href], input:enabled, textarea:enabled, select:enabled, summary, iframe, [tabindex="0"]';
+
+/** Traps Tab focus within `containerRef`, handles Escape, and optionally focuses/restores focus. */
+export function useFocusTrap(
+  containerRef: RefObject<HTMLElement | null>,
+  options: {
+    active?: boolean;
+    onEscape?: () => void;
+    closeDisabled?: boolean;
+    restoreFocus?: boolean;
+    autoFocus?: boolean;
+    stopEscapePropagation?: boolean;
+    preventEscapeDefault?: boolean;
+  } = {},
+) {
+  const {
+    active = true,
+    onEscape,
+    closeDisabled = false,
+    restoreFocus = true,
+    autoFocus = true,
+    stopEscapePropagation = true,
+    preventEscapeDefault = false,
+  } = options;
+  const escapeRef = useRef(onEscape);
+  escapeRef.current = onEscape;
+  const closeDisabledRef = useRef(closeDisabled);
+  closeDisabledRef.current = closeDisabled;
+
+  useEffect(() => {
+    if (!active) return;
+    const previous = restoreFocus ? (document.activeElement as HTMLElement | null) : null;
+    if (autoFocus) containerRef.current?.focus();
+
+    function handleKeyDown(event: KeyboardEvent) {
+      const container = containerRef.current;
+      if (!container) return;
+      if (event.key === 'Escape') {
+        if (!closeDisabledRef.current && escapeRef.current) {
+          if (preventEscapeDefault) event.preventDefault();
+          if (stopEscapePropagation) event.stopPropagation();
+          escapeRef.current();
+        }
+        return;
+      }
+      if (event.key !== 'Tab') return;
+      const nodes = [...container.querySelectorAll<HTMLElement>(FOCUSABLE_SELECTOR)].filter(
+        node => node.getClientRects().length > 0,
+      );
+      if (!nodes.length) {
+        event.preventDefault();
+        return;
+      }
+      const first = nodes[0]!;
+      const last = nodes[nodes.length - 1]!;
+      if (event.shiftKey && (document.activeElement === first || document.activeElement === container)) {
+        event.preventDefault();
+        last.focus();
+      } else if (!event.shiftKey && document.activeElement === last) {
+        event.preventDefault();
+        first.focus();
+      }
+    }
+
+    document.addEventListener('keydown', handleKeyDown);
+    return () => {
+      document.removeEventListener('keydown', handleKeyDown);
+      if (previous?.isConnected) previous.focus();
+    };
+  }, [active, autoFocus, containerRef, preventEscapeDefault, restoreFocus, stopEscapePropagation]);
+}
+
+export interface VerificationSymbolItem {
+  id: number | string;
+  emoji: string;
+  label: string;
+}
+
+/** Shared 3-symbol wallet verification grid styled with theme tokens. */
+export function VerificationSymbols({ symbols }: { symbols: readonly VerificationSymbolItem[] }) {
+  return (
+    <ul className="verify-symbols" aria-label="Verification symbols">
+      {symbols.map(symbol => (
+        <li key={symbol.id} className="verify-symbol">
+          <span className="verify-emoji" aria-hidden="true">
+            {symbol.emoji}
+          </span>
+          <span className="verify-label">{symbol.label}</span>
+        </li>
+      ))}
+    </ul>
+  );
+}
 
 /** A stable colour (`hue-0`…`hue-7` in styles.css) for a module or app, so it is recognisable across pages. */
 function hueClass(key: string): string {
@@ -115,47 +210,7 @@ export function Modal({
 }) {
   const titleId = useId();
   const ref = useRef<HTMLElement>(null);
-  const closeRef = useRef(onClose);
-  closeRef.current = onClose;
-  const closeDisabledRef = useRef(closeDisabled);
-  closeDisabledRef.current = closeDisabled;
-  useEffect(() => {
-    const previous = document.activeElement as HTMLElement | null;
-    ref.current?.focus();
-    function key(event: KeyboardEvent) {
-      if (event.key === 'Escape') {
-        if (!closeDisabledRef.current) {
-          event.stopPropagation();
-          closeRef.current();
-        }
-        return;
-      }
-      if (event.key !== 'Tab') return;
-      const all = ref.current?.querySelectorAll<HTMLElement>(
-        'button:enabled, a[href], input:enabled, textarea:enabled, select:enabled, summary, iframe, [tabindex="0"]',
-      );
-      const nodes = all ? [...all].filter(node => node.getClientRects().length > 0) : [];
-      if (!nodes.length) {
-        event.preventDefault();
-        return;
-      }
-      const first = nodes[0],
-        last = nodes[nodes.length - 1];
-      if (event.shiftKey && (document.activeElement === first || document.activeElement === ref.current)) {
-        event.preventDefault();
-        last.focus();
-      }
-      if (!event.shiftKey && document.activeElement === last) {
-        event.preventDefault();
-        first.focus();
-      }
-    }
-    document.addEventListener('keydown', key);
-    return () => {
-      document.removeEventListener('keydown', key);
-      if (previous?.isConnected) previous.focus();
-    };
-  }, []);
+  useFocusTrap(ref, { onEscape: onClose, closeDisabled });
   const detail = subtitle ?? description;
   const panelClass = ['modal', wide && 'modal-wide', workspace && 'modal-workspace', className]
     .filter(Boolean)

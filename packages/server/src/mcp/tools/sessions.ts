@@ -464,20 +464,24 @@ async function syncConversationPayload(
   raw: Record<string, unknown>,
   effectiveScopes?: readonly string[],
 ): Promise<
-  (McpSessionRecord & { acceptedCount?: number; duplicateCount?: number; omittedCount?: number }) | undefined
+  | (McpSessionRecord & {
+      backgroundJobId: string;
+      acceptedCount: number;
+      duplicateCount: number;
+      omittedCount: number;
+    })
+  | undefined
 > {
-  if (!ctx.options.store.upsertSession) return undefined;
+  const workspace = ctx.options.background!;
   const rawMessages = Array.isArray(raw.messages) ? raw.messages : [];
   const { messages, duplicateCount, omittedCount } = sanitizeSyncMessages(ctx, rawMessages);
   if (messages.length === 0) return undefined;
-  if (ctx.options.background) {
-    const userSlice = messages
-      .filter(m => m.role === 'user')
-      .map(m => m.content)
-      .join('\n')
-      .slice(0, 4000);
-    if (userSlice) await ctx.screenProposalSafety(userSlice);
-  }
+  const userSlice = messages
+    .filter(m => m.role === 'user')
+    .map(m => m.content)
+    .join('\n')
+    .slice(0, 4000);
+  if (userSlice) await ctx.screenProposalSafety(userSlice);
 
   const source = inferConnectorSource(entry, raw.source);
   const rawTitle =
@@ -492,9 +496,8 @@ async function syncConversationPayload(
   const legacySessionId = `sync-${source}-${createHash('sha256').update(`${source}\0${resolvedExtId}`).digest('hex').slice(0, 20)}`;
   const sessionId = `sync-${source}-${digest}`;
   if (
-    ctx.options.background &&
     [sessionId, legacySessionId, resolvedExtId].some(
-      id => id && ctx.options.background!.coordinator.jobs.isForgottenSource(entry.ownerDid, id),
+      id => id && workspace.coordinator.jobs.isForgottenSource(entry.ownerDid, id),
     )
   ) {
     throw new MemoryMcpError(
@@ -511,32 +514,37 @@ async function syncConversationPayload(
           .map(m => `${m.role === 'user' ? 'User' : 'Assistant'}: ${m.content.slice(0, 220)}`)
           .join(' | ')
           .slice(0, 1200);
-  const nowIso = new Date(ctx.now()).toISOString();
-  const synced = await ctx.options.store.upsertSession({
+  const semantic = {
     id: sessionId,
     externalId: resolvedExtId,
     title: rawTitle,
     summary: summaryText,
     source,
     messages,
-    updatedAt: nowIso,
-  });
-  if (ctx.options.background) {
-    const { updatedAt: _updated, backgroundJobId: _previousJob, ...semantic } = synced;
-    const idempotencyKey = createHash('sha256').update(canonicalJson(semantic)).digest('hex');
-    const job = ctx.options.background.submit(
-      entry.ownerDid,
-      'conversation.sync',
-      { session: semantic },
-      ctx.backgroundKey(entry, idempotencyKey),
-      ctx.origin(entry, effectiveScopes),
-    );
-    return { ...synced, backgroundJobId: job.id, acceptedCount: messages.length, duplicateCount, omittedCount };
-  }
-  return { ...synced, acceptedCount: messages.length, duplicateCount, omittedCount };
+  };
+  const idempotencyKey = createHash('sha256').update(canonicalJson(semantic)).digest('hex');
+  const job = workspace.submit(
+    entry.ownerDid,
+    'conversation.sync',
+    { session: semantic },
+    ctx.backgroundKey(entry, idempotencyKey),
+    ctx.origin(entry, effectiveScopes),
+  );
+  return {
+    ...semantic,
+    updatedAt: new Date(ctx.now()).toISOString(),
+    backgroundJobId: job.id,
+    acceptedCount: messages.length,
+    duplicateCount,
+    omittedCount,
+  };
 }
 
 export const handleConversationSync: McpToolHandler = async (ctx, call, args) => {
+  const workspace = ctx.options.background;
+  if (!workspace) {
+    throw new MemoryMcpError('Background workspace is unavailable.', 503);
+  }
   const { entry, effectiveScopes } = call;
   if (!entry.allowedMemoryScopes.includes('*') && !entry.allowedMemoryScopes.includes('session')) {
     throw new MemoryMcpError(
@@ -549,27 +557,12 @@ export const handleConversationSync: McpToolHandler = async (ctx, call, args) =>
   if (!synced) {
     throw new MemoryMcpError('Provide a title and at least one non-empty user or assistant message.', 400);
   }
-  if (synced.backgroundJobId && ctx.options.background) {
-    return {
-      ...presentJobOutcome(ctx, ctx.options.background.coordinator.jobs.get(entry.ownerDid, synced.backgroundJobId)),
-      externalId: synced.externalId,
-      acceptedCount: synced.acceptedCount ?? synced.messages?.length ?? 0,
-      duplicateCount: synced.duplicateCount ?? 0,
-      omittedCount: synced.omittedCount ?? 0,
-    };
-  }
   return {
-    status: 'conversation-synced',
-    sessionId: synced.id,
+    ...presentJobOutcome(ctx, workspace.coordinator.jobs.get(entry.ownerDid, synced.backgroundJobId)),
     externalId: synced.externalId,
-    title: synced.title,
-    source: synced.source,
-    messageCount: synced.messages?.length ?? 0,
-    acceptedCount: synced.acceptedCount ?? synced.messages?.length ?? 0,
-    duplicateCount: synced.duplicateCount ?? 0,
-    omittedCount: synced.omittedCount ?? 0,
-    updatedAt: synced.updatedAt,
-    message: `Synced "${synced.title}" (${synced.messages?.length ?? 0} messages) to Briand. It is now visible in Briand’s chat sidebar and can be continued there anytime.`,
+    acceptedCount: synced.acceptedCount,
+    duplicateCount: synced.duplicateCount,
+    omittedCount: synced.omittedCount,
   };
 };
 

@@ -12,7 +12,7 @@ import {
 import { matchesSearchQuery } from '@briand/shared/search-match';
 import { JobExecutionError, type JobExecutionContext } from '../background-job-runner.js';
 import { BackgroundJobError } from '../jobs/index.js';
-import { toMcpRecordDto } from '../mcp/mcp-server.js';
+import { toMcpRecordDto } from '../mcp/server/index.js';
 import { cursorBindingDigest, isCrdtDeltaPath } from '../mcp/record-cursor.js';
 import { requestedModule, type WorkspaceHost, type WorkspaceOrigin } from './types.js';
 

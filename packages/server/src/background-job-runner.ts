@@ -58,8 +58,8 @@ export interface JobDiagnosticEvent {
 }
 
 /** App work can run for minutes, so it has its own lane: chats and saves never wait behind it. */
-const APP_JOB_KINDS: readonly BackgroundJobKind[] = ['apps.suggest', 'apps.build', 'apps.publish', 'apps.refresh'];
-const FAST_APP_JOB_KINDS: readonly BackgroundJobKind[] = ['apps.suggest', 'apps.publish', 'apps.refresh'];
+const APP_JOB_KINDS: readonly BackgroundJobKind[] = ['apps.build', 'apps.publish'];
+const FAST_APP_JOB_KINDS: readonly BackgroundJobKind[] = ['apps.publish'];
 const BUILD_APP_JOB_KINDS: readonly BackgroundJobKind[] = ['apps.build'];
 /** Memory dreaming runs in its own lowest-priority lane (global concurrency 1) so it never blocks interactive work. */
 const DREAM_JOB_KINDS: readonly BackgroundJobKind[] = ['memory.dream'];
@@ -72,9 +72,7 @@ const KIND_TIMEOUT_MS: Partial<Record<BackgroundJobKind, number>> = {
   'assistant.turn': 5 * 60_000,
   'capture.records': 4 * 60_000,
   'apps.build': 12 * 60_000,
-  'apps.suggest': 2 * 60_000,
   'apps.publish': 2 * 60_000,
-  'apps.refresh': 3 * 60_000,
   'memory.propose': 2 * 60_000,
   'memory.dream': 6 * 60_000,
   'routine.run': 3 * 60_000,

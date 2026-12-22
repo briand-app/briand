@@ -1,5 +1,6 @@
 import { test, expect, type Page } from '@playwright/test';
 import { mockBrowserData } from './browser-data-mock';
+import { mockStandardApiRoutes } from './background-api-mock';
 
 const ts = '2026-11-09T12:00:00.000Z';
 
@@ -48,31 +49,22 @@ async function setupPurgeMock(page: Page) {
 
   const forgetCalls: any[] = [];
 
-  await page.route(
-    url => url.pathname.startsWith('/api/') || url.pathname.startsWith('/__dwn-test/'),
-    async route => {
-      const req = route.request();
-      const path = new URL(req.url()).pathname;
-      const method = req.method();
-      const body = req.postDataJSON();
-      const json = (data: unknown, status = 200) =>
-        route.fulfill({ status, contentType: 'application/json', body: JSON.stringify(data) });
-
-      if (path === '/api/status') {
-        return json({
-          authenticated: true,
-          principal: 'did:jwk:browser-delegate',
-          ownerDid: 'did:jwk:user',
-          expiresAt: '2099-01-01T00:00:00Z',
-          inferenceReady: true,
-        });
+  await mockStandardApiRoutes(page, records, {
+    onRoute: async ({ path, method, body, json }) => {
+      if (path === '/api/background/session') {
+        await json({ ready: true, modules: [] });
+        return true;
       }
-      if (path === '/api/connectors') return json({ connectors: [], serverProposals: [] });
-      if (path === '/api/background/session') return json({ ready: true, modules: [] });
-      if (path === '/api/background/jobs') return json({ jobs: [] });
-      if (path === '/api/background/reviews') return json({ reviews: [] });
-      if (path === '/api/background/dream')
-        return json({
+      if (path === '/api/background/jobs') {
+        await json({ jobs: [] });
+        return true;
+      }
+      if (path === '/api/background/reviews') {
+        await json({ reviews: [] });
+        return true;
+      }
+      if (path === '/api/background/dream') {
+        await json({
           schedule: null,
           config: { mode: 'off' },
           state: null,
@@ -80,46 +72,29 @@ async function setupPurgeMock(page: Page) {
           journals: [],
           backgroundConnected: true,
         });
+        return true;
+      }
       if (path === '/api/background/forget' && method === 'POST') {
         forgetCalls.push(body);
-        return json({
+        await json({
           ok: true,
           forgottenCount: Array.isArray(body?.recordIds) ? body.recordIds.length : 0,
           forgottenJobIds: [],
         });
-      }
-      if (path === '/__dwn-test/sync') return json({ remaining: 0 });
-      const durable = /^\/__dwn-test\/records\/([^/]+)(?:\/([^/]+))?$/.exec(path);
-      if (durable) {
-        const [, type, id] = durable;
-        const collection = (records[type] ??= []);
-        if (method === 'GET') return json({ records: collection });
-        if (method === 'POST') {
-          const rec = { ...body.data, id: `${type}-${collection.length + 1}` };
-          collection.push(rec);
-          return json({ record: rec }, 201);
-        }
-        if (method === 'PATCH') {
-          const rec = collection.find(item => item.id === id);
-          if (rec) Object.assign(rec, body.changes);
-          return json({ record: rec });
-        }
-      }
-      if (path === '/__dwn-test/conversations' && method === 'GET') {
-        return json({ conversations: records.conversation });
-      }
-      if (path === '/__dwn-test/memories' && method === 'GET') {
-        return json({ memories: records.memory });
+        return true;
       }
       if (/^\/__dwn-test\/memories\/[^/]+$/.test(path) && method === 'DELETE') {
         const id = path.split('/').pop();
         records.memory = records.memory.filter(item => item.id !== id);
-        return json({ ok: true });
+        await json({ ok: true });
+        return true;
       }
-      if (path === '/__dwn-test/protocols') return json({ protocols: [] });
-      return json({ error: `Unmocked: ${method} ${path}` }, 404);
+      return false;
     },
-  );
+    onUnmatched: async ({ method, path, json }) => {
+      await json({ error: `Unmocked: ${method} ${path}` }, 404);
+    },
+  });
 
   return { records, forgetCalls };
 }

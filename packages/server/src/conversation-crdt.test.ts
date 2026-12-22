@@ -2,7 +2,7 @@ import test from 'node:test';
 import assert from 'node:assert/strict';
 import { ConversationCrdtStore, type ConversationCrdtOptions } from '@briand/web/conversation-crdt';
 import type { BrowserDataClient } from '@briand/web/enbox-client';
-import { AssistantProtocol } from '@briand/shared/protocol';
+import { BriandProtocol } from '@briand/shared/briand-protocol';
 import { SESSION_PROTOCOL_URI } from '@briand/shared/session-protocol';
 import { IDBFactory, IDBKeyRange } from 'fake-indexeddb';
 
@@ -49,7 +49,7 @@ function fixture(
     squash: false,
     value: async () => (data instanceof Uint8Array ? data.slice() : structuredClone(data)),
   });
-  const core = row(conversation.id, AssistantProtocol.definition.module, 'conversation', conversation);
+  const core = row(conversation.id, BriandProtocol.definition.module, 'conversation', conversation);
   local.set(core.id, core);
   if (!remote.has(core.id)) remote.set(core.id, core);
   const api: any = {

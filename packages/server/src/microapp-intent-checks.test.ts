@@ -108,7 +108,6 @@ test('intent checks verify demo-store writes independently of dom_changed and di
         distCache.set(cacheKey, distDir);
       }
       return captureAppPreviewsWithReport(distDir, {
-        manifest: pkg.manifest,
         requireWalletUi: pkg.requireWalletUi,
         verificationChecks: pkg.verificationChecks,
         skipScreenshots: true,
@@ -302,7 +301,11 @@ export default function App() {
     const optimisticReport = await verifyIntent(optimisticPkg);
     assert.equal(optimisticReport.verification.status, 'failed');
     assert.equal(optimisticReport.verification.failedChecks[0]?.kind, 'assertion_failed');
-    assert.match(optimisticReport.verification.failedChecks[0]?.summary ?? '', /no demo record was written/i);
+    assert.match(
+      optimisticReport.verification.failedChecks[0]?.summary ?? '',
+      /ModuleStore.*no demo record was written/i,
+    );
+    assert.doesNotMatch(optimisticReport.verification.failedChecks[0]?.summary ?? '', /createRecord|updateRecord/);
     assert.ok(optimisticReport.issues.some(i => i.code === 'INTENT_CHECK_FAILED'));
 
     // 4. Unrelated write (renders 'REAL1' optimistically while persisting an unrelated record 'NOISE') -> MUST FAIL!

@@ -1,4 +1,4 @@
-import { randomBytes, randomUUID } from 'node:crypto';
+import { randomBytes } from 'node:crypto';
 import { type MemoryRecord, scrubSecretFields } from '@briand/shared/memory';
 import type { McpConnectedProfile } from '@briand/shared/profile-identity';
 import {
@@ -15,54 +15,13 @@ import {
   type McpModuleRecord,
   type McpModuleRecordPageResult,
   type McpModuleRecordPageState,
-  type McpSessionMessage,
   type McpSessionRecord,
   type McpSessionsPageResult,
   type McpSessionsPageState,
   type MemoryMcpDataStore,
-  MemoryMcpError,
   normalizeSearchHandleTarget,
   type SearchRecordHandleTarget,
 } from '../mcp/server/types.js';
-
-function mergeSessionIntoList(sessions: McpSessionRecord[], incoming: McpSessionRecord): McpSessionRecord {
-  const idx = sessions.findIndex(
-    s => s.id === incoming.id || (Boolean(incoming.externalId) && s.externalId === incoming.externalId),
-  );
-  if (idx === -1) {
-    const created = structuredClone(incoming);
-    sessions.unshift(created);
-    return created;
-  }
-  const existing = sessions[idx];
-  const mergedMessages: McpSessionMessage[] = [...(existing.messages ?? [])];
-  for (const msg of incoming.messages ?? []) {
-    const cleanContent = msg.content.trim();
-    if (!cleanContent) continue;
-    const alreadyExists = mergedMessages.some(
-      m => (msg.id && m.id === msg.id) || (m.role === msg.role && m.content.trim() === cleanContent),
-    );
-    if (!alreadyExists) {
-      mergedMessages.push({
-        ...(msg.id ? { id: msg.id } : {}),
-        role: msg.role,
-        content: msg.content,
-        ...(msg.createdAt ? { createdAt: msg.createdAt } : {}),
-      });
-    }
-  }
-  const updated: McpSessionRecord = {
-    ...existing,
-    title: incoming.title || existing.title,
-    summary: incoming.summary || existing.summary,
-    updatedAt: incoming.updatedAt || new Date().toISOString(),
-    ...(incoming.source ? { source: incoming.source } : {}),
-    ...(incoming.externalId ? { externalId: incoming.externalId } : {}),
-    ...(mergedMessages.length > 0 ? { messages: mergedMessages } : {}),
-  };
-  sessions[idx] = updated;
-  return updated;
-}
 
 export class InMemoryMcpStore implements MemoryMcpDataStore {
   readonly memories: MemoryRecord[] = [];
@@ -70,10 +29,6 @@ export class InMemoryMcpStore implements MemoryMcpDataStore {
   readonly sessions: McpSessionRecord[] = [];
   readonly moduleRecords: McpModuleRecord[] = [];
   profile?: McpConnectedProfile;
-  private readonly memoryByKey = new Map<
-    string,
-    { record: MemoryRecord; payloadDigest: string; grantGeneration: number }
-  >();
   private readonly batchKeys = new Map<string, { payloadDigest: string; result?: Record<string, unknown> }>();
   private readonly searchHandles = new Map<string, SearchRecordHandleTarget>();
   private readonly handleSecret = randomBytes(32);
@@ -100,61 +55,6 @@ export class InMemoryMcpStore implements MemoryMcpDataStore {
 
   async listMemories(): Promise<MemoryRecord[]> {
     return structuredClone(this.memories);
-  }
-
-  async createMemory(
-    record: Omit<MemoryRecord, 'id'> & { id?: string },
-    context?: { idempotencyKey?: string; actorSpiffeId?: string; grantGeneration?: number; payloadDigest?: string },
-  ): Promise<MemoryRecord> {
-    if (context?.idempotencyKey && context?.actorSpiffeId) {
-      const generation = context.grantGeneration ?? 0;
-      const key = `${context.actorSpiffeId}\0${generation}\0${context.idempotencyKey}`;
-      const existing = this.memoryByKey.get(key);
-      const digest = context.payloadDigest ?? '';
-      if (existing) {
-        if (!existing.payloadDigest || existing.payloadDigest !== digest) {
-          throw new MemoryMcpError(
-            'This idempotencyKey was already used for a different memory proposal.',
-            409,
-            'IDEMPOTENCY_CONFLICT',
-          );
-        }
-        return structuredClone(existing.record);
-      }
-      const created: MemoryRecord = {
-        ...structuredClone(record),
-        id: record.id ?? `mem-${randomUUID()}`,
-      };
-      this.memories.push(created);
-      this.memoryByKey.set(key, { record: created, payloadDigest: digest, grantGeneration: generation });
-      return structuredClone(created);
-    }
-    const created: MemoryRecord = {
-      ...structuredClone(record),
-      id: record.id ?? `mem-${randomUUID()}`,
-    };
-    this.memories.push(created);
-    return structuredClone(created);
-  }
-
-  findStagedMemoryByIdempotency(
-    actorSpiffeId: string,
-    idempotencyKey: string,
-    expected?: { payloadDigest?: string; grantGeneration?: number },
-  ): MemoryRecord | undefined {
-    const generation = expected?.grantGeneration ?? 0;
-    const existing = this.memoryByKey.get(`${actorSpiffeId}\0${generation}\0${idempotencyKey}`);
-    if (!existing) return undefined;
-    if (expected?.payloadDigest !== undefined) {
-      if (!existing.payloadDigest || existing.payloadDigest !== expected.payloadDigest) {
-        throw new MemoryMcpError(
-          'This idempotencyKey was already used for a different memory proposal.',
-          409,
-          'IDEMPOTENCY_CONFLICT',
-        );
-      }
-    }
-    return structuredClone(existing.record);
   }
 
   checkIdempotencyBatch(input: {
@@ -227,11 +127,6 @@ export class InMemoryMcpStore implements MemoryMcpDataStore {
       coverage: hasMore ? 'partial' : 'complete',
       ...(hasMore ? { nextState: { providerCursor: nextOffset, overflow: [] } } : {}),
     };
-  }
-
-  async upsertSession(session: McpSessionRecord): Promise<McpSessionRecord> {
-    const merged = mergeSessionIntoList(this.sessions, session);
-    return structuredClone(merged);
   }
 
   async queryLiveModuleRecordsPage(input: {

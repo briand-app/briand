@@ -3,7 +3,7 @@ import { mkdtemp, rm } from 'node:fs/promises';
 import { tmpdir } from 'node:os';
 import { join } from 'node:path';
 import test from 'node:test';
-import { EnboxUserAgent, executeConnectApproval, executeConnectAuthentication } from '@enbox/agent';
+import { EnboxUserAgent, executeConnectApproval } from '@enbox/agent';
 import { PlatformAgentTestHarness } from '@enbox/agent/test';
 import { Enbox } from '@enbox/api';
 import {
@@ -12,8 +12,7 @@ import {
   parseWalletConnectUri,
   postRelayHandshake,
 } from '@enbox/connect';
-import { DataProtocol } from '@briand/shared/data-protocol';
-import { AssistantProtocol } from '@briand/shared/protocol';
+import { BriandProtocol } from '@briand/shared/briand-protocol';
 import { purgeTargetDigest } from '@briand/shared/purge-plan';
 import { createApp } from './app.js';
 import { InferenceAuth } from './inference-auth.js';
@@ -25,7 +24,7 @@ import { WalletConnectError } from './wallet-oauth/wallet-transactions.js';
 const TEST_MASTER_KEY = 'e2e-wallet-connect-master-key-minimum-32-bytes!!';
 const TEST_DWN_URL = 'https://wallet-selected.service.test/dwn';
 
-test('@enbox/connect v0.1.30 authenticate relay transport, SAS handshake, idempotency & replay tombstones', async () => {
+test('@enbox/connect v0.1.30 delegate-read relay transport, SAS handshake, idempotency & replay tombstones', async () => {
   const testDir = await mkdtemp(join(tmpdir(), 'enbox-connect-auth-e2e-'));
   const harness = await PlatformAgentTestHarness.setup({
     agentClass: EnboxUserAgent,
@@ -63,7 +62,7 @@ test('@enbox/connect v0.1.30 authenticate relay transport, SAS handshake, idempo
   try {
     const fixedChallenge = 'fixed-challenge-token-for-replay-test-0001';
     const tx = await oauthIssuer.walletTransactions.beginConnectTransaction({
-      mode: 'authenticate',
+      mode: 'delegate-read',
       transportBaseUrl: baseUrl,
       challengeOverride: fixedChallenge,
     });
@@ -72,7 +71,7 @@ test('@enbox/connect v0.1.30 authenticate relay transport, SAS handshake, idempo
     await assert.rejects(
       () =>
         oauthIssuer.walletTransactions.beginConnectTransaction({
-          mode: 'authenticate',
+          mode: 'delegate-read',
           transportBaseUrl: baseUrl,
           challengeOverride: fixedChallenge,
         }),
@@ -97,13 +96,14 @@ test('@enbox/connect v0.1.30 authenticate relay transport, SAS handshake, idempo
       jwe: requestJwe,
       decryption: { mode: 'dir', requestKey: parsedUri.encryptionKey },
     });
-    assert.equal(openedReq.requestType, 'authenticate');
+    assert.equal(openedReq.requestType, 'connect');
     assert.equal(openedReq.authentication?.audience, 'https://enbox.id');
 
-    const { authenticationProof, responseSigner } = await executeConnectAuthentication({
+    const { responseSigner, ...connectApproval } = await executeConnectApproval({
       agent: harness.agent,
       providerDid: alice.did.uri,
       request: openedReq,
+      transport: 'relay',
       verifiedRequesterOrigin: 'https://enbox.id',
     });
 
@@ -116,10 +116,10 @@ test('@enbox/connect v0.1.30 authenticate relay transport, SAS handshake, idempo
       requestJwe,
     });
 
-    const sealedResponse = await ConnectProvider.sealAuthenticationResponse({
+    const sealedResponse = await ConnectProvider.sealApprovedResponse({
       request: openedReq,
       providerDid: alice.did.uri,
-      approval: { authenticationProof },
+      approval: connectApproval,
       signer: responseSigner,
       handshakeKey: handshake.walletEpk,
     });
@@ -206,10 +206,10 @@ test('@enbox/connect v0.1.30 authenticate relay transport, SAS handshake, idempo
     assert.equal(cbRes2.status, 201);
 
     // Conflicting callback payload for same state -> 409
-    const conflictingJwe = await ConnectProvider.sealAuthenticationResponse({
+    const conflictingJwe = await ConnectProvider.sealApprovedResponse({
       request: openedReq,
       providerDid: alice.did.uri,
-      approval: { authenticationProof },
+      approval: connectApproval,
       signer: responseSigner,
       handshakeKey: otherHandshake.walletEpk,
     });
@@ -230,16 +230,16 @@ test('@enbox/connect v0.1.30 authenticate relay transport, SAS handshake, idempo
     const jweAfterCb = await fetch(parsedUri.requestUri);
     assert.equal(jweAfterCb.status, 410);
 
-    // Verify handshake-bound response -> verifies cryptographic owner proof and returns claimToken
-    const claimed = await oauthIssuer.walletTransactions.verifyAndClaim({
+    // Verify handshake-bound response once, then consume verified transaction atomically
+    const verified = await oauthIssuer.walletTransactions.verifyWalletCallbackOnce({
       transactionId: tx.transactionId,
     });
-    assert.equal(claimed.session.ownerDid, alice.did.uri);
-    assert.equal(claimed.session.mode, 'authenticate');
+    assert.equal(verified.session.ownerDid, alice.did.uri);
+    assert.equal(verified.session.mode, 'delegate-read');
 
-    const completed = oauthIssuer.walletTransactions.completeClaimedTransaction({
+    const completed = oauthIssuer.walletTransactions.consumeVerifiedTransaction({
       transactionId: tx.transactionId,
-      claimToken: claimed.claimToken,
+      requireConfirmation: false,
     });
     assert.equal(completed.session.ownerDid, alice.did.uri);
 
@@ -249,7 +249,7 @@ test('@enbox/connect v0.1.30 authenticate relay transport, SAS handshake, idempo
 
     // Verify 5-attempt exhaustion when a response is sealed with a mismatched handshakeKey
     const txExhaust = await oauthIssuer.walletTransactions.beginConnectTransaction({
-      mode: 'authenticate',
+      mode: 'delegate-read',
       transportBaseUrl: baseUrl,
     });
     const parsedExhaust = parseWalletConnectUri(txExhaust.connectUri)!;
@@ -258,10 +258,11 @@ test('@enbox/connect v0.1.30 authenticate relay transport, SAS handshake, idempo
       jwe: jweExhaust,
       decryption: { mode: 'dir', requestKey: parsedExhaust.encryptionKey },
     });
-    const authExhaust = await executeConnectAuthentication({
+    const { responseSigner: exhaustSigner, ...exhaustApproval } = await executeConnectApproval({
       agent: harness.agent,
       providerDid: alice.did.uri,
       request: openedExhaust,
+      transport: 'relay',
       verifiedRequesterOrigin: 'https://enbox.id',
     });
     const realExhaustHandshake = await createConnectVerificationHandshake({
@@ -278,11 +279,11 @@ test('@enbox/connect v0.1.30 authenticate relay transport, SAS handshake, idempo
       state: openedExhaust.state,
       walletEpk: realExhaustHandshake.walletEpk,
     });
-    const sealedExhaust = await ConnectProvider.sealAuthenticationResponse({
+    const sealedExhaust = await ConnectProvider.sealApprovedResponse({
       request: openedExhaust,
       providerDid: alice.did.uri,
-      approval: { authenticationProof: authExhaust.authenticationProof },
-      signer: authExhaust.responseSigner,
+      approval: exhaustApproval,
+      signer: exhaustSigner,
       handshakeKey: wrongExhaustHandshake.walletEpk,
     });
     const cbExhaust = await fetch(openedExhaust.reply.callbackUrl, {
@@ -298,7 +299,7 @@ test('@enbox/connect v0.1.30 authenticate relay transport, SAS handshake, idempo
     for (let i = 1; i <= 5; i++) {
       await assert.rejects(
         () =>
-          oauthIssuer.walletTransactions.verifyAndClaim({
+          oauthIssuer.walletTransactions.verifyWalletCallbackOnce({
             transactionId: txExhaust.transactionId,
           }),
         (err: unknown) => err instanceof WalletConnectError && (i < 5 ? err.status === 401 : err.status === 429),
@@ -308,7 +309,7 @@ test('@enbox/connect v0.1.30 authenticate relay transport, SAS handshake, idempo
     // Attempt 6 must still fail 429 verification-attempts-exhausted with secrets purged
     await assert.rejects(
       () =>
-        oauthIssuer.walletTransactions.verifyAndClaim({
+        oauthIssuer.walletTransactions.verifyWalletCallbackOnce({
           transactionId: txExhaust.transactionId,
         }),
       (err: unknown) =>
@@ -342,14 +343,14 @@ test('Full OAuth 2.1 + @enbox/connect delegate-read E2E with encrypted remote DW
     testDwnUrls: [TEST_DWN_URL],
   });
 
-  // Populate Alice's DWN with real X25519-encrypted AssistantProtocol & DataProtocol records
+  // Populate Alice's DWN with real X25519-encrypted BriandProtocol records
   const aliceEnbox = new Enbox({
     agent: harness.agent,
     connectedDid: alice.did.uri,
   });
   const nowIso = new Date().toISOString();
 
-  const activeMemRecord = await aliceEnbox.using(AssistantProtocol).records.create('memory', {
+  const activeMemRecord = await aliceEnbox.using(BriandProtocol).records.create('memory', {
     data: {
       content: 'Prefers Bun test runner and strict TypeScript compiler checks.',
       category: 'preference',
@@ -362,7 +363,7 @@ test('Full OAuth 2.1 + @enbox/connect delegate-read E2E with encrypted remote DW
     },
   });
 
-  const purgedMemRecord = await aliceEnbox.using(AssistantProtocol).records.create('memory', {
+  const purgedMemRecord = await aliceEnbox.using(BriandProtocol).records.create('memory', {
     data: {
       content: 'Legacy Jenkins token workflow that was purged by owner.',
       category: 'preference',
@@ -376,7 +377,7 @@ test('Full OAuth 2.1 + @enbox/connect delegate-read E2E with encrypted remote DW
   });
 
   const purgedDigest = await purgeTargetDigest('memory', purgedMemRecord.id);
-  await aliceEnbox.using(DataProtocol).records.create('purge', {
+  await aliceEnbox.using(BriandProtocol).records.create('purge', {
     tags: { key: `purge:${purgedMemRecord.id}` },
     data: {
       schemaVersion: 1,
@@ -388,7 +389,7 @@ test('Full OAuth 2.1 + @enbox/connect delegate-read E2E with encrypted remote DW
     },
   });
 
-  await aliceEnbox.using(AssistantProtocol).records.create('conversation', {
+  await aliceEnbox.using(BriandProtocol).records.create('conversation', {
     data: {
       title: 'Split-plane Fly Machine architecture review',
       summary: 'Confirmed single-tenant worker machines with bubblewrap isolation and wallet OAuth.',
@@ -645,14 +646,14 @@ test('Full OAuth 2.1 + @enbox/connect delegate-read E2E with encrypted remote DW
     });
     assert.equal(proposeRes.status, 200);
 
-    const directDwnMemoriesAfterPropose = await aliceEnbox.using(AssistantProtocol).records.query('memory');
+    const directDwnMemoriesAfterPropose = await aliceEnbox.using(BriandProtocol).records.query('memory');
     assert.equal(
       directDwnMemoriesAfterPropose.records.length,
       2,
       'Without background permission, MCP memory_propose queues work and cannot write to the owner DWN',
     );
 
-    // 9. Alice's authenticated browser inspects /api/connectors, confirms proposal verdict, and revokes connector
+    // 9. Alice's authenticated browser inspects /api/connectors and revokes connector
     const { ownerDid: aliceTokenOwner, token: aliceBrowserToken } = await mintBrowserToken(baseUrl, {
       owner: alice.did,
     });
@@ -666,10 +667,10 @@ test('Full OAuth 2.1 + @enbox/connect delegate-read E2E with encrypted remote DW
     assert.equal(listRes.status, 200);
     const listBody = (await listRes.json()) as {
       connectors: Array<{ entryId: string }>;
-      serverProposals: Array<{ proposalId: string; memory: { content: string } }>;
+      serverProposals?: unknown;
     };
     assert.equal(listBody.connectors.length, 1);
-    assert.equal(listBody.serverProposals.length, 0, 'new proposals use the durable queue');
+    assert.equal(listBody.serverProposals, undefined, 'legacy SQLite proposal staging is removed');
     const pending = app.locals.backgroundWorkspace.coordinator.jobs
       .list(alice.did.uri)
       .find((job: any) => job.kind === 'memory.propose');

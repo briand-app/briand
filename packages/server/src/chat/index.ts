@@ -1,6 +1,5 @@
 export { chatModuleDirectory, combinedWait } from './directory.js';
 export {
-  confirmedWatchlistAnswer,
   describeAppBuildStatusForResume,
   isSimpleGeneralTurn,
   matchesPriorQueuedBuildIntent,

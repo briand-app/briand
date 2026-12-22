@@ -1,4 +1,4 @@
-import { ATTACHMENT_PROTOCOL_URI } from '@briand/shared/attachment-protocol';
+import { BRIAND_PROTOCOL_URI } from '@briand/shared/briand-protocol';
 import type { BackgroundDataRecord, BackgroundDataResult } from '@briand/shared/background-data';
 import { FILES_PROTOCOL_URI } from '@briand/shared/files-protocol';
 import {
@@ -14,7 +14,6 @@ import { canonicalJson, validRecordParent } from '@briand/shared/record-schema';
 import type { CaptureCandidate, CapturePolicy, CaptureReview } from '@briand/shared/workspace-protocol';
 import { JobExecutionError, JobWaitError } from '../background-job-runner.js';
 import { completeDateTimes } from '../record-repair.js';
-import { WATCHLIST_MODULE, WATCHLIST_STOCK_PATH } from '../record-requests.js';
 import { ancestorChain, resolveParentChain } from './links.js';
 import { isExcerptSupported } from './parsing.js';
 import { stageReviewProposal } from './reviews-receipts.js';
@@ -149,14 +148,7 @@ export async function resolvePendingParentLink(
   exec: CandidateExecutionContext,
   original: CaptureCandidate,
 ): Promise<boolean> {
-  const linkParentId =
-    original.parentCandidateId ??
-    (exec.checkpoint.watchlistRootCandidateId &&
-    original.id !== exec.checkpoint.watchlistRootCandidateId &&
-    original.module === WATCHLIST_MODULE &&
-    original.path === WATCHLIST_STOCK_PATH
-      ? exec.checkpoint.watchlistRootCandidateId
-      : undefined);
+  const linkParentId = original.parentCandidateId;
   if (!linkParentId || original.parentContextId) return false;
 
   const root = exec.checkpoint.results.find(result => result.candidateId === linkParentId);
@@ -370,8 +362,7 @@ async function checkTopLevelAccess(
   const schemaIssues = !validation.valid ? toValidationIssues(validation.errors) : [];
   const requiredAccess: Record<string, AccessLevel> = { [candidate.module]: 'write' };
   if (candidate.fileLinks?.some(link => link.kind === 'attachment')) {
-    if (!access.modules?.includes(ATTACHMENT_PROTOCOL_URI))
-      mergeAccessLevel(requiredAccess, ATTACHMENT_PROTOCOL_URI, 'read');
+    if (!access.modules?.includes(BRIAND_PROTOCOL_URI)) mergeAccessLevel(requiredAccess, BRIAND_PROTOCOL_URI, 'read');
     if (!access.modules?.includes(FILES_PROTOCOL_URI)) mergeAccessLevel(requiredAccess, FILES_PROTOCOL_URI, 'write');
   } else if (candidate.fileLinks?.length && !access.modules?.includes(FILES_PROTOCOL_URI)) {
     mergeAccessLevel(requiredAccess, FILES_PROTOCOL_URI, 'read');

@@ -466,11 +466,7 @@ export function waitJob(
       typeof result === 'object' &&
       !Array.isArray(result) &&
       typeof (result as Record<string, unknown>).question === 'string' &&
-      !Array.isArray((result as Record<string, unknown>).sharingApprovals) &&
-      !(
-        typeof (result as Record<string, unknown>).moduleProposal === 'object' &&
-        (result as Record<string, unknown>).moduleProposal !== null
-      )
+      !Array.isArray((result as Record<string, unknown>).sharingApprovals)
     ) {
       const row = ctx.row(lease.ownerDid, lease.job.id);
       const payload = ctx.unseal(lease.ownerDid, lease.job.id, 'payload', row.payload);

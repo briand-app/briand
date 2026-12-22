@@ -1,6 +1,6 @@
 import { sanitizeAttachmentRefs } from '@briand/shared/attachments';
 import type { BackgroundDataRecord } from '@briand/shared/background-data';
-import { ASSISTANT_PROTOCOL_URI } from '@briand/shared/protocol';
+import { BRIAND_PROTOCOL_URI } from '@briand/shared/briand-protocol';
 import { isRecord } from '@briand/shared/record-schema';
 import { JobExecutionError, type JobExecutionContext } from '../background-job-runner.js';
 import type { BackgroundWorkspace } from '../background-workspace.js';
@@ -25,7 +25,7 @@ async function writeChatRecord(
     context.lease.ownerDid,
     {
       operation: 'commit',
-      module: ASSISTANT_PROTOCOL_URI,
+      module: BRIAND_PROTOCOL_URI,
       path,
       operationId: `${context.lease.job.id}:${suffix}`,
       data,
@@ -47,7 +47,7 @@ async function queryConversationOrThrow(
 ): Promise<BackgroundDataRecord> {
   const queried = await workspace.data(
     owner,
-    { operation: 'query', module: ASSISTANT_PROTOCOL_URI, path: 'conversation', recordId: conversationId },
+    { operation: 'query', module: BRIAND_PROTOCOL_URI, path: 'conversation', recordId: conversationId },
     context,
   );
   const record = queried.records?.[0];
@@ -141,7 +141,7 @@ export async function ensureConversation(params: {
       'This conversation was deleted or is no longer available.',
     );
   } else {
-    const conversations = await workspace.capture.records(owner, ASSISTANT_PROTOCOL_URI, 'conversation', context);
+    const conversations = await workspace.capture.records(owner, BRIAND_PROTOCOL_URI, 'conversation', context);
     const matches = conversations.filter(record => record.data.logicalId === input.conversationKey);
     if (matches.length > 1) {
       throw new JobExecutionError('CONVERSATION_CONFLICT', 'This conversation has conflicting identities.', false);
@@ -278,7 +278,7 @@ export async function touchConversation(params: {
         owner,
         {
           operation: 'commit',
-          module: ASSISTANT_PROTOCOL_URI,
+          module: BRIAND_PROTOCOL_URI,
           path: 'conversation',
           recordId: latest.id,
           expectedDataCid: latest.dataCid,

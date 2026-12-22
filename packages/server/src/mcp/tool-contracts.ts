@@ -307,25 +307,6 @@ export const MCP_TOOL_INPUT_SCHEMAS: Readonly<Record<string, Record<string, unkn
               items: { type: 'string', minLength: 1, maxLength: 100 },
               description: 'Top-level fields to clear on update.',
             },
-            fileLinks: {
-              type: 'array',
-              maxItems: 8,
-              description: 'Owner-selected file references.',
-              items: {
-                type: 'object',
-                properties: {
-                  field: { type: 'string', minLength: 1, maxLength: 80 },
-                  selectionRef: {
-                    type: 'string',
-                    minLength: 1,
-                    maxLength: 1024,
-                    description: 'Signed Briand file selection token.',
-                  },
-                },
-                required: ['field', 'selectionRef'],
-                additionalProperties: false,
-              },
-            },
             fileRequests: {
               type: 'array',
               maxItems: 8,
@@ -643,7 +624,7 @@ export function validateMcpToolArguments(
         issue: {
           code: 'RAW_FILE_BYTES_FORBIDDEN',
           message:
-            'Raw file bytes cannot be sent in MCP arguments. Select an approved Enbox File or attachment in Briand and pass its opaque selectionRef via fileLinks.',
+            'Raw file bytes cannot be sent in MCP arguments. Pass fileRequests so the owner can attach a file directly in Briand.',
         },
       };
     }
@@ -655,7 +636,7 @@ export function validateMcpToolArguments(
             issue: {
               code: 'RAW_FILE_BYTES_FORBIDDEN',
               message:
-                'Raw file bytes cannot be sent in MCP arguments. Pass an owner-approved selectionRef via fileLinks instead.',
+                'Raw file bytes cannot be sent in MCP arguments. Pass fileRequests so the owner can attach a file directly in Briand.',
             },
           };
         }

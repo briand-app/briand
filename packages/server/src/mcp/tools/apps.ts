@@ -1,5 +1,4 @@
-import { appModuleSelectionIssue, type PersonalApp } from '@briand/shared/personal-apps';
-import type { BackgroundWorkspace } from '../../background-workspace.js';
+import { appModuleSelectionIssue } from '@briand/shared/personal-apps';
 import {
   formatInsufficientScopeMessage,
   type McpScopeRequirement,
@@ -16,32 +15,6 @@ import {
 } from '../server/types.js';
 
 type AppMutationTool = 'app_build' | 'app_publish';
-
-function buildAppRefreshSummary(workspace: BackgroundWorkspace, ownerDid: string, site: string, app: PersonalApp) {
-  const hasCachedSources = (app.manifest.dataSources?.length ?? 0) > 0;
-  if (!hasCachedSources) {
-    return {
-      hasCachedSources: false,
-      mode: 'direct_wallet' as const,
-      note: 'Reads current Enbox wallet records directly when opened; no background refresh needed.',
-    };
-  }
-  const schedule = workspace.appRefreshSchedule(ownerDid, app.appId);
-  const intervalMinutes = schedule ? Math.round(schedule.intervalMs / 60_000) : undefined;
-  return {
-    hasCachedSources: true,
-    mode: 'cached_sources' as const,
-    enabled: Boolean(schedule?.enabled),
-    ...(intervalMinutes !== undefined ? { intervalMinutes } : {}),
-    ...(app.lastRefreshedAt ? { lastCompletedAt: app.lastRefreshedAt } : {}),
-    ...(schedule?.enabled && schedule.nextRunAt ? { nextDueEstimateAt: schedule.nextRunAt } : {}),
-    ...(intervalMinutes !== undefined && intervalMinutes < 15
-      ? { cadenceNote: 'Requested cadence; idle background wakes run every 15 minutes.' }
-      : {}),
-    ownerScheduleNote: 'Owner-configured refresh schedules continue in Briand even after this tool disconnects.',
-    scheduleUrl: `${site}/?view=apps&app=${encodeURIComponent(app.appId)}#refresh`,
-  };
-}
 
 export const handleAppList: McpToolHandler = async (ctx, call) => {
   const workspace = ctx.options.background;
@@ -61,7 +34,6 @@ export const handleAppList: McpToolHandler = async (ctx, call) => {
       versionHistoryStatus = 'unavailable';
     }
   }
-  const site = ctx.site();
   const list = owned.map(app => {
     const allAppVersions = versionsByApp?.get(app.appId);
     return {
@@ -80,7 +52,6 @@ export const handleAppList: McpToolHandler = async (ctx, call) => {
             })),
           }
         : {}),
-      refresh: buildAppRefreshSummary(workspace, call.entry.ownerDid, site, app),
     };
   });
   return { versionHistoryStatus, apps: list };

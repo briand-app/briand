@@ -1,4 +1,4 @@
-import { attachPcmTap, type PcmTapHandle } from './voice-pcm-stream';
+import { attachPcmTap, PcmResampler, type PcmTapHandle } from './voice-pcm-stream';
 
 export type SpeechAudioFormat = 'wav' | 'webm' | 'mp4' | 'm4a' | 'ogg' | 'mp3';
 
@@ -40,7 +40,6 @@ export interface StartVoiceCaptureOptions {
   onLevel?: (level: number) => void;
   onPcm16k?: (samples: Float32Array, isSpeech: boolean) => void;
   onVadTick?: (isSpeech: boolean) => void;
-  onSpeechStart?: () => void;
   onSilencePause?: () => void;
   onAutoStop?: () => void;
   onTrackEnded?: () => void;
@@ -148,21 +147,6 @@ function mixToMono(audioBuffer: AudioBuffer): Float32Array {
   return mixed;
 }
 
-function resampleLinear(samples: Float32Array, fromRate: number, toRate: number): Float32Array {
-  if (fromRate === toRate) return samples;
-  const ratio = fromRate / toRate;
-  const outLength = Math.max(1, Math.round(samples.length / ratio));
-  const out = new Float32Array(outLength);
-  for (let i = 0; i < outLength; i++) {
-    const srcIndex = i * ratio;
-    const low = Math.floor(srcIndex);
-    const high = Math.min(samples.length - 1, low + 1);
-    const frac = srcIndex - low;
-    out[i] = samples[low] * (1 - frac) + samples[high] * frac;
-  }
-  return out;
-}
-
 function peakAmplitude(samples: Float32Array): number {
   let peak = 0;
   for (let i = 0; i < samples.length; i++) {
@@ -191,10 +175,10 @@ async function resampleTo16kMono(audioBuffer: AudioBuffer): Promise<Float32Array
       const rendered = await offline.startRendering();
       return rendered.getChannelData(0);
     } catch {
-      // Fall back to deterministic linear resampling below.
+      // Fall back to deterministic anti-aliased resampling below.
     }
   }
-  return resampleLinear(mixToMono(audioBuffer), audioBuffer.sampleRate, TARGET_SAMPLE_RATE);
+  return new PcmResampler(audioBuffer.sampleRate, TARGET_SAMPLE_RATE).push(mixToMono(audioBuffer));
 }
 
 export function getAudioContextConstructor(): typeof AudioContext | undefined {
@@ -285,9 +269,33 @@ export function mapGetUserMediaError(error: unknown): VoiceCaptureError {
   return new VoiceCaptureError('capture-failed', 'Could not start microphone recording. Please try again.');
 }
 
-export async function startVoiceCapture(options: StartVoiceCaptureOptions = {}): Promise<VoiceCaptureSession> {
+export interface MicMonitorFrame {
+  now: number;
+  rms: number;
+  visualLevel: number;
+  speechBandActive: boolean;
+  ctxRunning: boolean;
+}
+
+export interface MicMonitorHandle {
+  readonly stream: MediaStream;
+  hasLivePcm: () => boolean;
+  sawAnalyserFrames: () => boolean;
+  resumeMeter: () => void;
+  dispose: () => void;
+}
+
+/** Shared microphone capture + Web Audio RMS/speech-band analyser + live 16 kHz PCM tap
+ * used by both dictation (`startVoiceCapture`) and Voice Mode (`startVoiceMonitor`). */
+export async function createMicMonitor(options: {
+  unsupportedMessage: string;
+  onFrame: (frame: MicMonitorFrame) => void;
+  onPcm16k?: (samples: Float32Array) => void;
+  onTrackEnded?: () => void;
+  isMuted?: () => boolean;
+}): Promise<MicMonitorHandle> {
   if (!isVoiceCaptureSupported()) {
-    throw new VoiceCaptureError('unsupported', 'Voice dictation is not supported in this browser.');
+    throw new VoiceCaptureError('unsupported', options.unsupportedMessage);
   }
 
   let stream: MediaStream;
@@ -304,72 +312,19 @@ export async function startVoiceCapture(options: StartVoiceCaptureOptions = {}):
     throw mapGetUserMediaError(error);
   }
 
-  const chosenMime = chooseRecorderMimeType();
-  let recorder: MediaRecorder;
-  try {
-    recorder = chosenMime ? new MediaRecorder(stream, { mimeType: chosenMime }) : new MediaRecorder(stream);
-  } catch {
-    for (const track of stream.getTracks()) track.stop();
-    throw new VoiceCaptureError('capture-failed', 'Could not start audio recorder in this browser.');
-  }
-
-  const chunks: Blob[] = [];
-  const startedAt = Date.now();
-  let cleanedUp = false;
-  let stopped = false;
-  let cancelled = false;
+  let disposed = false;
   let rafId: number | undefined;
-  let maxTimer: ReturnType<typeof setTimeout> | undefined;
   let meterCtx: AudioContext | undefined;
   let pcmTap: PcmTapHandle | null = null;
   let livePcmActive = false;
-  let peakRms = 0;
   let sawAnalyserFrames = false;
 
-  // Adaptive dual-threshold hysteresis VAD for live PCM streaming & pause-to-submit.
-  // Recording PCM from sample 0 guarantees opening syllables are never clipped;
-  // a lower sustain threshold prevents soft syllables / sibilants from tripping pause mid-sentence.
-  const silenceHangoverMs = options.silenceHangoverMs ?? 2_000;
-  const minSpeechMs = options.minSpeechMs ?? 350;
-  const SPEECH_ONSET_HOLD_MS = 120;
-  let noiseFloor = 0.005;
-  let speechCandidateSince = 0;
-  let speechDetected = false;
-  let speechStartedAt = 0;
-  let lastVoiceAt = 0;
-  let currentSpeechFrame = false;
-  let pauseTriggered = false;
+  for (const track of stream.getTracks()) {
+    track.onended = () => {
+      if (!disposed) options.onTrackEnded?.();
+    };
+  }
 
-  const cleanup = () => {
-    if (cleanedUp) return;
-    cleanedUp = true;
-    livePcmActive = false;
-    if (pcmTap) {
-      pcmTap.dispose();
-      pcmTap = null;
-    }
-    if (rafId !== undefined) {
-      cancelAnimationFrame(rafId);
-      rafId = undefined;
-    }
-    if (maxTimer !== undefined) {
-      clearTimeout(maxTimer);
-      maxTimer = undefined;
-    }
-    for (const track of stream.getTracks()) {
-      track.onended = null;
-      try {
-        track.stop();
-      } catch {}
-    }
-    if (meterCtx) {
-      const ctx = meterCtx;
-      meterCtx = undefined;
-      void ctx.close().catch(() => {});
-    }
-  };
-
-  // Optional live audio-level meter + adaptive speech-band VAD + live 16 kHz PCM tap.
   const AudioCtx = getAudioContextConstructor();
   if (AudioCtx && typeof AudioCtx === 'function') {
     try {
@@ -396,12 +351,9 @@ export async function startVoiceCapture(options: StartVoiceCaptureOptions = {}):
 
       if (options.onPcm16k) {
         void attachPcmTap(ctx, source, pcm16k => {
-          if (cleanedUp || stopped || cancelled) return;
-          // Push continuous PCM from t=0 so opening syllables are never clipped;
-          // isSpeech gates when LiveSpeechTranscriber actually dispatches STT requests.
-          options.onPcm16k?.(pcm16k, speechDetected && currentSpeechFrame);
+          if (!disposed) options.onPcm16k?.(pcm16k);
         }).then(handle => {
-          if (cleanedUp || stopped || cancelled) {
+          if (disposed) {
             handle?.dispose();
             return;
           }
@@ -413,20 +365,17 @@ export async function startVoiceCapture(options: StartVoiceCaptureOptions = {}):
       }
 
       const tick = () => {
-        if (cleanedUp) return;
+        if (disposed) return;
         const now = Date.now();
+        const ctxRunning = ctx.state === undefined || (ctx.state as string) === 'running';
         analyser.getByteTimeDomainData(timeData);
         let sumSq = 0;
         for (let i = 0; i < timeData.length; i++) {
-          const normalized = (timeData[i] - 128) / 128;
-          sumSq += normalized * normalized;
+          const sample = (timeData[i] - 128) / 128;
+          sumSq += sample * sample;
         }
         const rms = Math.sqrt(sumSq / timeData.length);
-        sawAnalyserFrames = true;
-        if (rms > peakRms) peakRms = rms;
-        // Boost typical speech RMS (~0.02-0.25) onto a pleasant visual [0..1] curve.
-        const visualLevel = Math.min(1, Math.pow(Math.min(1, rms * 4.5), 0.72));
-        options.onLevel?.(visualLevel);
+        if (ctxRunning) sawAnalyserFrames = true;
 
         let speechBandActive = true;
         if (freqData && speechHighBin > speechLowBin && highCapBin > speechHighBin) {
@@ -444,57 +393,180 @@ export async function startVoiceCapture(options: StartVoiceCaptureOptions = {}):
           }
         }
 
-        // Dual-threshold hysteresis: higher threshold + speech-band check to start speaking,
-        // lower sustain threshold without high-band rejection so soft words & sibilants stay alive.
-        const onsetThreshold = Math.max(0.012, noiseFloor * 2.5);
-        const sustainThreshold = Math.max(0.007, noiseFloor * 1.7);
-        const isSpeechOnset = rms >= onsetThreshold && speechBandActive;
-        const isSpeechSustain = rms >= sustainThreshold;
-        currentSpeechFrame = speechDetected ? isSpeechSustain : isSpeechOnset;
-
-        if (!stopped && !cancelled && !pauseTriggered) {
-          if (!speechDetected) {
-            if (!isSpeechOnset) {
-              noiseFloor = noiseFloor * 0.97 + Math.min(0.025, rms) * 0.03;
-              speechCandidateSince = 0;
-            } else if (speechCandidateSince === 0) {
-              speechCandidateSince = now;
-            } else if (now - speechCandidateSince >= SPEECH_ONSET_HOLD_MS) {
-              speechDetected = true;
-              speechStartedAt = speechCandidateSince;
-              lastVoiceAt = now;
-              options.onVadTick?.(true);
-              options.onSpeechStart?.();
-            }
-          } else {
-            if (isSpeechSustain) {
-              lastVoiceAt = now;
-            }
-            options.onVadTick?.(isSpeechSustain);
-            if (
-              options.onSilencePause &&
-              now - speechStartedAt >= minSpeechMs &&
-              now - lastVoiceAt >= silenceHangoverMs
-            ) {
-              pauseTriggered = true;
-              options.onSilencePause();
-            }
-          }
-        }
-
+        const effectiveRms = options.isMuted?.() ? 0 : rms;
+        const visualLevel = Math.min(1, Math.pow(Math.min(1, effectiveRms * 4.5), 0.72));
+        options.onFrame({ now, rms: effectiveRms, visualLevel, speechBandActive, ctxRunning });
         rafId = requestAnimationFrame(tick);
       };
       rafId = requestAnimationFrame(tick);
     } catch {
-      // Waveform falls back cleanly if browser restricts AudioContext metering.
+      // Waveform & VAD fall back cleanly if browser restricts AudioContext metering.
     }
   }
 
-  for (const track of stream.getTracks()) {
-    track.onended = () => {
-      if (!stopped && !cancelled) options.onTrackEnded?.();
+  return {
+    stream,
+    hasLivePcm: () => livePcmActive,
+    sawAnalyserFrames: () => sawAnalyserFrames,
+    resumeMeter() {
+      if (!disposed && meterCtx && (meterCtx.state as string) !== 'running') {
+        void meterCtx.resume?.().catch(() => {});
+      }
+    },
+    dispose() {
+      if (disposed) return;
+      disposed = true;
+      livePcmActive = false;
+      if (pcmTap) {
+        pcmTap.dispose();
+        pcmTap = null;
+      }
+      if (rafId !== undefined) {
+        cancelAnimationFrame(rafId);
+        rafId = undefined;
+      }
+      for (const track of stream.getTracks()) {
+        track.onended = null;
+        try {
+          track.stop();
+        } catch {}
+      }
+      if (meterCtx) {
+        const ctx = meterCtx;
+        meterCtx = undefined;
+        void ctx.close().catch(() => {});
+      }
+    },
+  };
+}
+
+/** Stops an active MediaRecorder and resolves its concatenated Blob, with optional timeout safety. */
+export function stopRecorderToBlob(
+  recorder: MediaRecorder,
+  chunks: Blob[],
+  fallbackMime: string | undefined,
+  errorMessage: string,
+  timeoutMs?: number,
+): Promise<Blob> {
+  return new Promise<Blob>((resolve, reject) => {
+    const type = recorder.mimeType || fallbackMime || 'audio/webm';
+    if (recorder.state === 'inactive') {
+      resolve(new Blob(chunks, { type }));
+      return;
+    }
+    let settled = false;
+    let timer: ReturnType<typeof setTimeout> | undefined;
+    const finish = (cb: () => void) => {
+      if (settled) return;
+      settled = true;
+      if (timer !== undefined) clearTimeout(timer);
+      recorder.removeEventListener('stop', onStop);
+      recorder.removeEventListener('error', onError);
+      cb();
     };
+    const onStop = () => finish(() => resolve(new Blob(chunks, { type })));
+    const onError = () => finish(() => reject(new VoiceCaptureError('capture-failed', errorMessage)));
+    if (timeoutMs !== undefined) timer = setTimeout(onStop, timeoutMs);
+    recorder.addEventListener('stop', onStop, { once: true });
+    recorder.addEventListener('error', onError, { once: true });
+    try {
+      recorder.stop();
+    } catch {
+      onStop();
+    }
+  });
+}
+
+export async function startVoiceCapture(options: StartVoiceCaptureOptions = {}): Promise<VoiceCaptureSession> {
+  const chunks: Blob[] = [];
+  const startedAt = Date.now();
+  let stopped = false;
+  let cancelled = false;
+  let maxTimer: ReturnType<typeof setTimeout> | undefined;
+  let peakRms = 0;
+
+  // Adaptive dual-threshold hysteresis VAD for live PCM streaming & pause-to-submit.
+  // Recording PCM from sample 0 guarantees opening syllables are never clipped;
+  // a lower sustain threshold prevents soft syllables / sibilants from tripping pause mid-sentence.
+  const silenceHangoverMs = options.silenceHangoverMs ?? 2_000;
+  const minSpeechMs = options.minSpeechMs ?? 350;
+  const SPEECH_ONSET_HOLD_MS = 120;
+  let noiseFloor = 0.005;
+  let speechCandidateSince = 0;
+  let speechDetected = false;
+  let speechStartedAt = 0;
+  let lastVoiceAt = 0;
+  let currentSpeechFrame = false;
+  let pauseTriggered = false;
+
+  const mic = await createMicMonitor({
+    unsupportedMessage: 'Voice dictation is not supported in this browser.',
+    onTrackEnded: () => {
+      if (!stopped && !cancelled) options.onTrackEnded?.();
+    },
+    ...(options.onPcm16k
+      ? {
+          onPcm16k: (pcm16k: Float32Array) => {
+            if (stopped || cancelled) return;
+            options.onPcm16k?.(pcm16k, speechDetected && currentSpeechFrame);
+          },
+        }
+      : {}),
+    onFrame: ({ now, rms, visualLevel, speechBandActive }) => {
+      if (rms > peakRms) peakRms = rms;
+      options.onLevel?.(visualLevel);
+
+      const onsetThreshold = Math.max(0.012, noiseFloor * 2.5);
+      const sustainThreshold = Math.max(0.007, noiseFloor * 1.7);
+      const isSpeechOnset = rms >= onsetThreshold && speechBandActive;
+      const isSpeechSustain = rms >= sustainThreshold;
+      currentSpeechFrame = speechDetected ? isSpeechSustain : isSpeechOnset;
+
+      if (!stopped && !cancelled && !pauseTriggered) {
+        if (!speechDetected) {
+          if (!isSpeechOnset) {
+            noiseFloor = noiseFloor * 0.97 + Math.min(0.025, rms) * 0.03;
+            speechCandidateSince = 0;
+          } else if (speechCandidateSince === 0) {
+            speechCandidateSince = now;
+          } else if (now - speechCandidateSince >= SPEECH_ONSET_HOLD_MS) {
+            speechDetected = true;
+            speechStartedAt = speechCandidateSince;
+            lastVoiceAt = now;
+            options.onVadTick?.(true);
+          }
+        } else {
+          if (isSpeechSustain) lastVoiceAt = now;
+          options.onVadTick?.(isSpeechSustain);
+          if (
+            options.onSilencePause &&
+            now - speechStartedAt >= minSpeechMs &&
+            now - lastVoiceAt >= silenceHangoverMs
+          ) {
+            pauseTriggered = true;
+            options.onSilencePause();
+          }
+        }
+      }
+    },
+  });
+
+  const chosenMime = chooseRecorderMimeType();
+  let recorder: MediaRecorder;
+  try {
+    recorder = chosenMime ? new MediaRecorder(mic.stream, { mimeType: chosenMime }) : new MediaRecorder(mic.stream);
+  } catch {
+    mic.dispose();
+    throw new VoiceCaptureError('capture-failed', 'Could not start audio recorder in this browser.');
   }
+
+  const cleanup = () => {
+    if (maxTimer !== undefined) {
+      clearTimeout(maxTimer);
+      maxTimer = undefined;
+    }
+    mic.dispose();
+  };
 
   recorder.ondataavailable = event => {
     if (event.data && event.data.size > 0) chunks.push(event.data);
@@ -522,33 +594,12 @@ export async function startVoiceCapture(options: StartVoiceCaptureOptions = {}):
     stopped = true;
     const elapsedMs = Date.now() - startedAt;
 
-    stopPromise = new Promise<Blob>((resolve, reject) => {
-      if (recorder.state === 'inactive') {
-        resolve(new Blob(chunks, { type: recorder.mimeType || chosenMime || 'audio/webm' }));
-        return;
-      }
-      const onStop = () => {
-        recorder.removeEventListener('stop', onStop);
-        recorder.removeEventListener('error', onError);
-        resolve(new Blob(chunks, { type: recorder.mimeType || chosenMime || 'audio/webm' }));
-      };
-      const onError = () => {
-        recorder.removeEventListener('stop', onStop);
-        recorder.removeEventListener('error', onError);
-        reject(new VoiceCaptureError('capture-failed', 'Audio recording failed. Please try again.'));
-      };
-      recorder.addEventListener('stop', onStop, { once: true });
-      recorder.addEventListener('error', onError, { once: true });
-      try {
-        recorder.stop();
-      } catch {
-        onStop();
-      }
-    }).then(
+    stopPromise = stopRecorderToBlob(recorder, chunks, chosenMime, 'Audio recording failed. Please try again.').then(
       async blob => {
+        const hadFrames = mic.sawAnalyserFrames();
         cleanup();
         const fallbackFormat = formatFromMimeType(blob.type || recorder.mimeType || chosenMime || '');
-        return normalizeAudioBlob(blob, fallbackFormat, elapsedMs, peakRms, sawAnalyserFrames);
+        return normalizeAudioBlob(blob, fallbackFormat, elapsedMs, peakRms, hadFrames);
       },
       err => {
         cleanup();
@@ -568,5 +619,5 @@ export async function startVoiceCapture(options: StartVoiceCaptureOptions = {}):
     cleanup();
   };
 
-  return { stop, cancel, hasLivePcm: () => livePcmActive };
+  return { stop, cancel, hasLivePcm: mic.hasLivePcm };
 }

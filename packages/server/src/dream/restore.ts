@@ -1,7 +1,6 @@
 import type { BackgroundDataRecord } from '@briand/shared/background-data';
-import { DATA_PROTOCOL_URI } from '@briand/shared/data-protocol';
+import { BRIAND_PROTOCOL_URI } from '@briand/shared/briand-protocol';
 import { normalizeMemoryRecord, type MemoryRecord } from '@briand/shared/memory';
-import { ASSISTANT_PROTOCOL_URI } from '@briand/shared/protocol';
 import { JobExecutionError } from '../background-job-runner.js';
 import type { BackgroundWorkspace } from '../background-workspace.js';
 import { suppressedDigestsFromPurgeRows } from '../memory.js';
@@ -22,7 +21,7 @@ export async function restoreDreamMemory(
     (
       await workspace.data(ownerDid, {
         operation: 'query',
-        module: ASSISTANT_PROTOCOL_URI,
+        module: BRIAND_PROTOCOL_URI,
         path: 'memory',
       })
     ).records ?? [];
@@ -36,7 +35,7 @@ export async function restoreDreamMemory(
     throw new JobExecutionError('MEMORY_HIDDEN', 'Hidden or forgotten memories cannot be restored.', false);
   }
   const purgeRows = await workspace.capture
-    .records(ownerDid, DATA_PROTOCOL_URI, 'purge')
+    .records(ownerDid, BRIAND_PROTOCOL_URI, 'purge')
     .catch(() => [] as BackgroundDataRecord[]);
   const suppressed = suppressedDigestsFromPurgeRows(purgeRows);
   if (await isPurgedOrForgotten('memory', cleanId, { isForgotten, suppressed })) {
@@ -77,7 +76,7 @@ export async function restoreDreamMemory(
     const { id: _succId, ...succPayload } = updatedSucc;
     const committedSucc = await workspace.data(ownerDid, {
       operation: 'commit',
-      module: ASSISTANT_PROTOCOL_URI,
+      module: BRIAND_PROTOCOL_URI,
       path: 'memory',
       operationId: `dream-restore-unlink:${cleanId}:${successor.id}:${successor.dataCid.slice(0, 16)}`,
       recordId: successor.id,
@@ -107,7 +106,7 @@ export async function restoreDreamMemory(
   const { id: _id, ...payload } = restored;
   const committed = await workspace.data(ownerDid, {
     operation: 'commit',
-    module: ASSISTANT_PROTOCOL_URI,
+    module: BRIAND_PROTOCOL_URI,
     path: 'memory',
     operationId: `dream-restore:${found.id}:${found.dataCid.slice(0, 16)}`,
     recordId: found.id,

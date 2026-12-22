@@ -1,17 +1,16 @@
-import { randomUUID } from 'node:crypto';
 import type { Enbox } from '@enbox/api';
 import type {
   BackgroundDataOperation,
   BackgroundDataRecord,
   BackgroundDataResult,
 } from '@briand/shared/background-data';
-import { connectorLineageGeneration, type ConnectorRegistrationEntry } from '@briand/shared/capability-contract';
-import { DATA_PROTOCOL_URI } from '@briand/shared/data-protocol';
+import { BRIAND_PROTOCOL_URI } from '@briand/shared/briand-protocol';
+import type { ConnectorRegistrationEntry } from '@briand/shared/capability-contract';
 import { normalizeMemoryRecord, type MemoryRecord } from '@briand/shared/memory';
 import { PROFILE_PROTOCOL_URI } from '@briand/shared/module-directory';
 import type { McpConnectedProfile } from '@briand/shared/profile-identity';
-import { ASSISTANT_PROTOCOL_URI } from '@briand/shared/protocol';
 import type { RecordSortOrder } from '@briand/shared/record-temporal';
+import { suppressedDigestsFromPurgeRows } from '../../memory.js';
 import type { SealedDelegatePayload, WorkloadKeySealer } from '../../wallet-oauth/workload-sealer.js';
 import {
   MemoryMcpError,
@@ -47,7 +46,6 @@ export type MachineDelegatedReadOperation =
   | { operation: 'listMemories' }
   | { operation: 'listPurgedDigests' }
   | { operation: 'querySessionsPage'; conversationId?: string; state?: McpSessionsPageState; maxConversations?: number }
-  | { operation: 'listModuleRecords'; protocol: string; path: string; parentContextId?: string }
   | {
       operation: 'queryModuleRecordsPage';
       protocol: string;
@@ -71,7 +69,6 @@ export interface MachineDelegatedReadResult {
   purgedDigestsComplete?: boolean;
   sessions?: McpSessionRecord[];
   sessionsPage?: McpSessionsPageResult;
-  moduleRecords?: McpModuleRecord[];
   moduleRecordsPage?: McpModuleRecordPageResult;
   moduleRecord?: McpModuleRecord;
   profile?: McpConnectedProfile;
@@ -128,9 +125,7 @@ function liveDelegateScopes(live: LiveDelegate): readonly string[] {
 /**
  * The MCP data source for one connected tool. Every read goes to the owner's DWN:
  * through the tool's own sealed wallet delegate when it has one (OAuth), otherwise
- * through Briand's background session. The Gateway keeps no copy of the data;
- * proposed memories and prepared records wait in `PersistentMcpStagingStore`
- * until the owner reviews them.
+ * through Briand's background session. The Gateway keeps no copy of the data.
  */
 export class DelegatedConnectorMcpStore implements MemoryMcpDataStore {
   constructor(private readonly options: DelegatedConnectorMcpStoreOptions) {}
@@ -213,7 +208,7 @@ export class DelegatedConnectorMcpStore implements MemoryMcpDataStore {
     let stored: MemoryRecord[];
     let complete = true;
     if (!live) {
-      const records = await this.ownerRecords(ASSISTANT_PROTOCOL_URI, 'memory');
+      const records = await this.ownerRecords(BRIAND_PROTOCOL_URI, 'memory');
       stored = records.map(record =>
         normalizeMemoryRecord({ ...record.data, id: record.id } as unknown as MemoryRecord),
       );
@@ -226,12 +221,7 @@ export class DelegatedConnectorMcpStore implements MemoryMcpDataStore {
       stored = res.memories;
       complete = res.complete;
     }
-    // Memories this owner's tools proposed are visible to them while awaiting review.
-    const byId = new Map(stored.map(memory => [memory.id, memory]));
-    for (const proposal of this.options.staging.listProposalsForOwner(this.options.ownerDid)) {
-      if (!byId.has(proposal.memory.id)) byId.set(proposal.memory.id, structuredClone(proposal.memory));
-    }
-    return { memories: [...byId.values()], complete };
+    return { memories: stored, complete };
   }
 
   async listMemories(): Promise<MemoryRecord[]> {
@@ -293,19 +283,11 @@ export class DelegatedConnectorMcpStore implements MemoryMcpDataStore {
   }> {
     const live = await this.resolveLiveDelegate();
     if (!live) {
-      const tombstones = await this.ownerRecords(DATA_PROTOCOL_URI, 'purge');
-      const set = new Set(
-        tombstones
-          .flatMap(record => [
-            record.data.targetDigest,
-            ...(Array.isArray(record.data.cascadedDigests) ? record.data.cascadedDigests : []),
-          ])
-          .filter((digest): digest is string => typeof digest === 'string' && digest.length > 0),
-      );
-      return { digests: set, complete: true, dataAuthorized: true };
+      const tombstones = await this.ownerRecords(BRIAND_PROTOCOL_URI, 'purge');
+      return { digests: suppressedDigestsFromPurgeRows(tombstones), complete: true, dataAuthorized: true };
     }
     const scopes = new Set([...(live.unsealed.scopeProtocols ?? []), ...live.entry.allowedProtocols]);
-    if (!scopes.has(DATA_PROTOCOL_URI)) {
+    if (!scopes.has(BRIAND_PROTOCOL_URI)) {
       return { digests: new Set(), complete: false, dataAuthorized: false };
     }
     if (live.mode === 'enclave') {
@@ -355,7 +337,7 @@ export class DelegatedConnectorMcpStore implements MemoryMcpDataStore {
   ): Promise<{ rawConvs: RawConversationRow[]; hasMoreConversations: boolean; nextProviderCursor: unknown }> {
     const executeData = this.options.executeOwnerData;
     if (!executeData) {
-      const allConvs = await this.ownerRecords(ASSISTANT_PROTOCOL_URI, 'conversation');
+      const allConvs = await this.ownerRecords(BRIAND_PROTOCOL_URI, 'conversation');
       const filtered = input.conversationId ? allConvs.filter(c => c.id === input.conversationId) : allConvs;
       return {
         rawConvs: filtered.map(r => toRawConversationRow(r.id, r.data, r.updatedAt)),
@@ -368,7 +350,7 @@ export class DelegatedConnectorMcpStore implements MemoryMcpDataStore {
       if (input.conversationId) {
         const read = await executeData({
           operation: 'read-record',
-          module: ASSISTANT_PROTOCOL_URI,
+          module: BRIAND_PROTOCOL_URI,
           path: 'conversation',
           recordId: input.conversationId,
         });
@@ -385,7 +367,7 @@ export class DelegatedConnectorMcpStore implements MemoryMcpDataStore {
         async (limit, cursor) => {
           const page = await executeData({
             operation: 'query',
-            module: ASSISTANT_PROTOCOL_URI,
+            module: BRIAND_PROTOCOL_URI,
             path: 'conversation',
             limit,
             ...(cursor ? { cursor } : {}),
@@ -413,7 +395,7 @@ export class DelegatedConnectorMcpStore implements MemoryMcpDataStore {
         async msgCursor => {
           const page = await executeData({
             operation: 'query',
-            module: ASSISTANT_PROTOCOL_URI,
+            module: BRIAND_PROTOCOL_URI,
             path: 'message',
             limit: 100,
             ...(msgCursor ? { cursor: msgCursor } : {}),
@@ -434,7 +416,7 @@ export class DelegatedConnectorMcpStore implements MemoryMcpDataStore {
     const byConv = new Map<string, NativeSessionMessage[]>();
     let metadataOnly = false;
     try {
-      const messages = await this.ownerRecords(ASSISTANT_PROTOCOL_URI, 'message');
+      const messages = await this.ownerRecords(BRIAND_PROTOCOL_URI, 'message');
       for (const msg of messages) {
         appendNativeSessionMessage(byConv, targetIds, msg.id, msg.data, msg.createdAt || msg.updatedAt);
       }
@@ -471,11 +453,6 @@ export class DelegatedConnectorMcpStore implements MemoryMcpDataStore {
           }
         : {}),
     });
-  }
-
-  /** The background `conversation.sync` job writes the session to the owner's DWN; the Gateway keeps no copy. */
-  async upsertSession(session: McpSessionRecord): Promise<McpSessionRecord> {
-    return structuredClone(session);
   }
 
   async liveModuleScopes(): Promise<string[]> {
@@ -517,10 +494,10 @@ export class DelegatedConnectorMcpStore implements MemoryMcpDataStore {
       });
       return (
         result.moduleRecordsPage ?? {
-          records: result.moduleRecords ?? [],
+          records: [],
           hasMore: false,
           coverage: 'complete',
-          scannedCount: result.moduleRecords?.length ?? 0,
+          scannedCount: 0,
         }
       );
     }
@@ -528,7 +505,7 @@ export class DelegatedConnectorMcpStore implements MemoryMcpDataStore {
       queryModuleRecordsPageFromEnbox(enbox, {
         protocol: input.protocol,
         path: input.path,
-        allowDataCatalog: scopes.includes(DATA_PROTOCOL_URI),
+        allowDataCatalog: scopes.includes(BRIAND_PROTOCOL_URI),
         parentContextId: input.parentContextId,
         query: input.query,
         since: input.since,
@@ -567,45 +544,10 @@ export class DelegatedConnectorMcpStore implements MemoryMcpDataStore {
         protocol,
         path,
         recordId,
-        scopes.includes(DATA_PROTOCOL_URI),
+        scopes.includes(BRIAND_PROTOCOL_URI),
         parentContextId,
       ),
     );
-  }
-
-  async createMemory(
-    record: Omit<MemoryRecord, 'id'> & { id?: string },
-    context?: { idempotencyKey?: string; actorSpiffeId?: string; grantGeneration?: number; payloadDigest?: string },
-  ): Promise<MemoryRecord> {
-    const entry = this.options.getConnectorEntry();
-    const entryId = entry?.entryId ?? 'unknown-connector';
-    const actorSpiffeId =
-      context?.actorSpiffeId ?? record.provenance?.spiffeId ?? entry?.spiffeId ?? 'spiffe://enbox.id/unknown';
-    const idempotencyKey = context?.idempotencyKey ?? record.id ?? randomUUID();
-
-    const { proposal } = this.options.staging.stageMemoryProposal({
-      ownerDid: this.options.ownerDid,
-      entryId,
-      actorSpiffeId,
-      idempotencyKey,
-      grantGeneration: context?.grantGeneration ?? (entry ? connectorLineageGeneration(entry) : undefined),
-      payloadDigest: context?.payloadDigest,
-      record,
-    });
-    return structuredClone(proposal.memory);
-  }
-
-  findStagedMemoryByIdempotency(
-    actorSpiffeId: string,
-    idempotencyKey: string,
-    expected?: { payloadDigest?: string; grantGeneration?: number },
-  ): MemoryRecord | undefined {
-    return this.options.staging.findProposalByIdempotency(
-      this.options.ownerDid,
-      actorSpiffeId,
-      idempotencyKey,
-      expected,
-    )?.memory;
   }
 
   checkIdempotencyBatch(input: {

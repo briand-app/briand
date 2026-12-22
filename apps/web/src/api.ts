@@ -3,7 +3,6 @@ export type { UsageMetric, UsageResponse } from '@briand/shared/usage';
 import type { WebSource } from '@briand/shared/web-sources';
 import type { SpiffeActorProvenance } from '@briand/shared/capability-contract';
 import type { MemoryEvidence, MemoryKind, MemoryOriginClass, MemoryStatus } from '@briand/shared/memory';
-import type { AppModelVariant } from '@briand/shared/app-model-variants';
 import type {
   AppCodeAttemptTrace,
   AppPlanningAttemptTrace,
@@ -116,7 +115,6 @@ export interface Status {
   expiresAt?: string;
   model?: string;
   models?: Partial<ModelRouting>;
-  appModelVariants?: AppModelVariant[];
   error?: string;
   // Browser-derived connection state, never an inference-server delegation.
   connected?: boolean;
@@ -201,7 +199,6 @@ export interface Run {
   updatedAt?: string;
   durationMs?: number;
   model?: string;
-  modelVariant?: string;
   buildModels?: { appPlanning: string; appCode: string };
   status?: string;
   finishReason?: string;
@@ -317,65 +314,6 @@ export async function api<T>(
   } finally {
     if (isLogout) clearInferenceSessionToken();
   }
-}
-export interface ProtocolSummary {
-  workflow?: string;
-  id: string;
-  label: string;
-  description: string;
-  protocol: string;
-  source: 'catalog' | 'imported';
-  authorized: boolean;
-  writable?: boolean;
-  installed: boolean | null;
-  paths: string[];
-}
-export interface ProtocolPath {
-  path: string;
-  type: string;
-  schemaUri?: string;
-  schema?: import('./data/SchemaFields').JsonSchema;
-  dataFormats: string[];
-  encrypted: boolean;
-  immutable: boolean;
-  parentPath?: string;
-  role: boolean;
-  roles: string[];
-  tagsSchema?: import('./data/SchemaFields').JsonSchema;
-  rules: Record<string, unknown>;
-  supported: boolean;
-  reason?: string;
-}
-export interface ProtocolDetail extends Omit<ProtocolSummary, 'paths'> {
-  definition: Record<string, unknown>;
-  schemas: Record<string, import('./data/SchemaFields').JsonSchema>;
-  paths: ProtocolPath[];
-}
-export interface ProtocolRecord {
-  id: string;
-  path: string;
-  data: unknown;
-  createdAt: string;
-  updatedAt: string;
-  contextId?: string;
-  parentContextId?: string;
-  recipient?: string;
-  tags?: Record<string, unknown>;
-  protocolRole?: string;
-  dataFormat: string;
-  encrypted: boolean;
-  immutable: boolean;
-}
-export interface RecordInput {
-  path: string;
-  data: unknown;
-  recordId?: string;
-  parentContextId?: string;
-  recipient?: string;
-  tags?: Record<string, unknown>;
-  protocolRole?: string;
-  dataFormat?: string;
-  idempotencyKey: string;
 }
 
 export interface SpeechTranscriptionResponse {

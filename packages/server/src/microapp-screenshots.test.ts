@@ -629,6 +629,8 @@ export default function App() {
       assert.equal(err.status, 422);
       assert.match(err.message, /\[EMPTY_MAP\]/);
       assert.match(err.message, /\[MISSING_DEMO_DATA\]/);
+      assert.match(err.message, /useStore\(app\.collection/);
+      assert.doesNotMatch(err.message, /useRecords|useChildRecords|wallet\.demo/);
       return true;
     });
 
@@ -821,7 +823,6 @@ export default function App() {
       await writeFile(target, Buffer.from(file.data, 'base64'));
     }
     const partialTimeoutReport = await captureAppPreviewsWithReport(partialDistDir, {
-      manifest: base.manifest,
       timeoutMs: 300,
       verificationChecks: [
         {
@@ -892,7 +893,6 @@ export default function App() {
     // and enough slow clicks in check #2 (6 * 2.6s = 15.6s) to guarantee check #1 fails first and
     // check #2 expires timeoutMs.
     const mixedReport = await captureAppPreviewsWithReport(slowDistDir, {
-      manifest: slowPkg.manifest,
       timeoutMs: 11_000,
       verificationChecks: [
         {

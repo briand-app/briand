@@ -30,7 +30,6 @@ function computeAppBuildIntentId(params: {
   writeModules?: string[];
   appId?: string;
   publish: boolean;
-  modelVariant?: string;
 }): string {
   return createHash('sha256')
     .update(
@@ -40,7 +39,6 @@ function computeAppBuildIntentId(params: {
         writeModules: params.writeModules ? [...params.writeModules].sort() : null,
         appId: params.appId ?? null,
         publish: params.publish,
-        modelVariant: params.modelVariant ?? null,
       }),
     )
     .digest('hex')
@@ -147,10 +145,6 @@ async function executeAppBuild(ctx: ChatTurnContext, args: Record<string, unknow
   const reqText = typeof args.request === 'string' ? args.request.slice(0, MAX_APP_REQUEST_LENGTH) : undefined;
   const appId = typeof args.appId === 'string' && args.appId.trim() ? args.appId.trim() : undefined;
   const publishRequested = args.publish === true && requestedPublication(ctx.input.text);
-  const activeVariant =
-    ctx.input.appModelVariant && ctx.workspace.microapps.resolveVariant(ctx.input.appModelVariant)
-      ? ctx.input.appModelVariant
-      : undefined;
 
   const dir = await ctx.getDirectory();
   const bundles = dir.map(item => item.bundle);
@@ -169,7 +163,6 @@ async function executeAppBuild(ctx: ChatTurnContext, args: Record<string, unknow
     writeModules,
     appId,
     publish: publishRequested,
-    modelVariant: activeVariant,
   });
   const existingList = (ctx.state.pendingAppBuilds ??= []);
   const existingOutcome = findExistingAppBuildOutcome(ctx, existingList, intentId, {
@@ -188,7 +181,6 @@ async function executeAppBuild(ctx: ChatTurnContext, args: Record<string, unknow
     ...(writeModules !== undefined ? { writeModules } : {}),
     ...(appId ? { appId } : {}),
     publish: publishRequested,
-    ...(activeVariant ? { modelVariant: activeVariant } : {}),
     saveKeys: relevantSaveKeys,
     status: 'pending',
     idempotencyKey: `${ctx.context.lease.job.id}:app:${intentId}`,

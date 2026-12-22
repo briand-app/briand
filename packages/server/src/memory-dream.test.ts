@@ -1,7 +1,6 @@
 import assert from 'node:assert/strict';
 import test from 'node:test';
-import { ASSISTANT_PROTOCOL_URI } from '@briand/shared/protocol';
-import { DATA_PROTOCOL_URI } from '@briand/shared/data-protocol';
+import { BRIAND_PROTOCOL_URI } from '@briand/shared/briand-protocol';
 import { PROTOCOL_CATALOG } from '@briand/shared/protocol-catalog';
 import {
   detectCredentialLeak,
@@ -116,14 +115,14 @@ test('Full 3-pass memory dreaming: purge non-resurrection, per-conv 403 isolatio
   const nowIso = new Date().toISOString();
   const c1 = await dwn.execute({
     operation: 'commit',
-    module: ASSISTANT_PROTOCOL_URI,
+    module: BRIAND_PROTOCOL_URI,
     path: 'conversation',
     operationId: 'c1',
     data: { title: 'Travel & diet', createdAt: nowIso, updatedAt: nowIso },
   });
   const m1 = await dwn.execute({
     operation: 'commit',
-    module: ASSISTANT_PROTOCOL_URI,
+    module: BRIAND_PROTOCOL_URI,
     path: 'message',
     operationId: 'm1',
     data: {
@@ -136,7 +135,7 @@ test('Full 3-pass memory dreaming: purge non-resurrection, per-conv 403 isolatio
 
   const cExt = await dwn.execute({
     operation: 'commit',
-    module: ASSISTANT_PROTOCOL_URI,
+    module: BRIAND_PROTOCOL_URI,
     path: 'conversation',
     operationId: 'cext',
     data: {
@@ -149,7 +148,7 @@ test('Full 3-pass memory dreaming: purge non-resurrection, per-conv 403 isolatio
   });
   const mExt = await dwn.execute({
     operation: 'commit',
-    module: ASSISTANT_PROTOCOL_URI,
+    module: BRIAND_PROTOCOL_URI,
     path: 'message',
     operationId: 'mext',
     data: {
@@ -162,14 +161,14 @@ test('Full 3-pass memory dreaming: purge non-resurrection, per-conv 403 isolatio
 
   const cBlocked = await dwn.execute({
     operation: 'commit',
-    module: ASSISTANT_PROTOCOL_URI,
+    module: BRIAND_PROTOCOL_URI,
     path: 'conversation',
     operationId: 'cblk',
     data: { title: 'Blocked thread', createdAt: nowIso, updatedAt: nowIso },
   });
   await dwn.execute({
     operation: 'commit',
-    module: ASSISTANT_PROTOCOL_URI,
+    module: BRIAND_PROTOCOL_URI,
     path: 'message',
     operationId: 'mblk',
     data: { conversationId: cBlocked.recordId!, role: 'user', content: 'TRIGGER_SAFETY_403_TEST', createdAt: nowIso },
@@ -177,14 +176,14 @@ test('Full 3-pass memory dreaming: purge non-resurrection, per-conv 403 isolatio
 
   const cPurged = await dwn.execute({
     operation: 'commit',
-    module: ASSISTANT_PROTOCOL_URI,
+    module: BRIAND_PROTOCOL_URI,
     path: 'conversation',
     operationId: 'cpurge',
     data: { title: 'Purged secret thread', createdAt: nowIso, updatedAt: nowIso },
   });
   await dwn.execute({
     operation: 'commit',
-    module: ASSISTANT_PROTOCOL_URI,
+    module: BRIAND_PROTOCOL_URI,
     path: 'message',
     operationId: 'mpurge',
     data: {
@@ -197,7 +196,7 @@ test('Full 3-pass memory dreaming: purge non-resurrection, per-conv 403 isolatio
   const purgedConvDigest = await purgeTargetDigest('conversation', cPurged.recordId!);
   await dwn.execute({
     operation: 'commit',
-    module: DATA_PROTOCOL_URI,
+    module: BRIAND_PROTOCOL_URI,
     path: 'purge',
     operationId: 'purge-c4',
     tags: { key: 'purge-c4' },
@@ -219,7 +218,7 @@ test('Full 3-pass memory dreaming: purge non-resurrection, per-conv 403 isolatio
   // - 1 memory with a lexical blind spot ("allergic to peanuts" missed by "nut allergy food restrictions")
   const dupA = await dwn.execute({
     operation: 'commit',
-    module: ASSISTANT_PROTOCOL_URI,
+    module: BRIAND_PROTOCOL_URI,
     path: 'memory',
     operationId: 'dupA',
     data: {
@@ -236,7 +235,7 @@ test('Full 3-pass memory dreaming: purge non-resurrection, per-conv 403 isolatio
   });
   const dupB = await dwn.execute({
     operation: 'commit',
-    module: ASSISTANT_PROTOCOL_URI,
+    module: BRIAND_PROTOCOL_URI,
     path: 'memory',
     operationId: 'dupB',
     data: {
@@ -252,7 +251,7 @@ test('Full 3-pass memory dreaming: purge non-resurrection, per-conv 403 isolatio
   });
   const expiredMem = await dwn.execute({
     operation: 'commit',
-    module: ASSISTANT_PROTOCOL_URI,
+    module: BRIAND_PROTOCOL_URI,
     path: 'memory',
     operationId: 'exp1',
     data: {
@@ -268,7 +267,7 @@ test('Full 3-pass memory dreaming: purge non-resurrection, per-conv 403 isolatio
   });
   const outdatedTaskMem = await dwn.execute({
     operation: 'commit',
-    module: ASSISTANT_PROTOCOL_URI,
+    module: BRIAND_PROTOCOL_URI,
     path: 'memory',
     operationId: 'taskmem',
     data: {
@@ -284,7 +283,7 @@ test('Full 3-pass memory dreaming: purge non-resurrection, per-conv 403 isolatio
   });
   const constraintMem = await dwn.execute({
     operation: 'commit',
-    module: ASSISTANT_PROTOCOL_URI,
+    module: BRIAND_PROTOCOL_URI,
     path: 'memory',
     operationId: 'cons1',
     data: {
@@ -300,7 +299,7 @@ test('Full 3-pass memory dreaming: purge non-resurrection, per-conv 403 isolatio
   });
   const allergyMem = await dwn.execute({
     operation: 'commit',
-    module: ASSISTANT_PROTOCOL_URI,
+    module: BRIAND_PROTOCOL_URI,
     path: 'memory',
     operationId: 'allergy1',
     data: {
@@ -342,7 +341,7 @@ test('Full 3-pass memory dreaming: purge non-resurrection, per-conv 403 isolatio
   // Let's also verify with category: 'fact' so baseScore is strictly 0 without keywords!
   const blindMem = await dwn.execute({
     operation: 'commit',
-    module: ASSISTANT_PROTOCOL_URI,
+    module: BRIAND_PROTOCOL_URI,
     path: 'memory',
     operationId: 'blind1',
     data: {
@@ -461,23 +460,6 @@ test('Full 3-pass memory dreaming: purge non-resurrection, per-conv 403 isolatio
           ],
           archivals: [],
           conflicts: [],
-          probes: [
-            {
-              memoryId: blindMem.recordId,
-              query: 'nut allergy food restrictions',
-              keywords: ['nut allergy', 'food restrictions', 'dietary'],
-            },
-          ],
-          entityLinks: [
-            {
-              memoryId: blindMem.recordId,
-              entities: ['Person:Sarah', 'health:peanuts'],
-            },
-            {
-              memoryId: constraintMem.recordId,
-              entities: ['place:hotels'],
-            },
-          ],
         }),
         { usage: { promptTokens: 100, completionTokens: 80, totalTokens: 180 } },
       );
@@ -499,19 +481,15 @@ test('Full 3-pass memory dreaming: purge non-resurrection, per-conv 403 isolatio
 
     const result = ledger.get(owner, job.id).result as {
       status: string;
-      probesRun: number;
-      probesMissed: number;
       appliedCount: number;
       reviewCount: number;
     };
     assert.equal(result.status, 'completed');
-    assert.equal(result.probesRun, 1);
-    assert.equal(result.probesMissed, 1);
-    assert.ok(result.appliedCount >= 4);
+    assert.ok(result.appliedCount >= 3);
 
     // Inspect resulting memories in DWN
     const allMems = (
-      await dwn.execute({ operation: 'query', module: ASSISTANT_PROTOCOL_URI, path: 'memory' })
+      await dwn.execute({ operation: 'query', module: BRIAND_PROTOCOL_URI, path: 'memory' })
     ).records!.map(r => ({ ...(r.data as unknown as MemoryRecord), id: r.id }));
 
     // 1. First-party Pass A synthesis auto-confirmed with user origin + conversation evidence
@@ -520,15 +498,6 @@ test('Full 3-pass memory dreaming: purge non-resurrection, per-conv 403 isolatio
     assert.equal(seatMem.status, 'confirmed');
     assert.equal(seatMem.originClass, 'user');
     assert.equal(seatMem.evidence?.[0]?.conversationId, c1.recordId);
-
-    // Entity linking rides along in Pass B without altering memory text or protected rules
-    const linkedBlind = allMems.find(m => m.id === blindMem.recordId);
-    assert.ok(linkedBlind?.entities?.includes('person:sarah'));
-    assert.ok(linkedBlind?.entities?.includes('health:peanuts'));
-    assert.equal(linkedBlind?.content, 'Severe reaction to legumes like peanuts');
-    const linkedConstraint = allMems.find(m => m.id === constraintMem.recordId);
-    assert.ok(linkedConstraint?.entities?.includes('place:hotels'));
-    assert.equal(linkedConstraint?.content, 'Never spend more than $500 per night on hotels');
     assert.equal(seatMem.evidence?.[0]?.messageId, m1.recordId);
 
     // 2. External synced conversation synthesis stays unreviewed + agent origin (anti-MINJA)
@@ -584,7 +553,7 @@ test('Full 3-pass memory dreaming: purge non-resurrection, per-conv 403 isolatio
     const restoredReconciled = await workspace.memoryDream.restoreMemory(owner, outdatedTaskMem.recordId!);
     assert.equal(restoredReconciled.status, 'confirmed');
     const postRestoreMems = (
-      await dwn.execute({ operation: 'query', module: ASSISTANT_PROTOCOL_URI, path: 'memory' })
+      await dwn.execute({ operation: 'query', module: BRIAND_PROTOCOL_URI, path: 'memory' })
     ).records!.map(r => ({ ...(r.data as unknown as MemoryRecord), id: r.id }));
     const resolvedPostRestore = resolveMemorySet(postRestoreMems);
     const activeRestored = resolvedPostRestore.find(m => m.id === outdatedTaskMem.recordId)!;
@@ -598,14 +567,7 @@ test('Full 3-pass memory dreaming: purge non-resurrection, per-conv 403 isolatio
     assert.equal(unlinkedSuccessor.supersedesId, undefined, 'successor supersedesId link removed on restore');
     assert.equal(unlinkedSuccessor.status, 'superseded', 'dream-generated successor archived cleanly on restore');
 
-    // 7. MemDream lexical self-probing enriched keywords and FIXED the lexical blind spot!
-    const enrichedBlind = allMems.find(m => m.id === blindMem.recordId)!;
-    assert.ok(enrichedBlind.keywords?.includes('nut allergy'));
-    const afterBlind = recallMemoriesDetailed('nut allergy food restrictions', [enrichedBlind], 5);
-    assert.equal(afterBlind.memories.length, 1, 'MemDream keywords fixed lexical blind spot');
-    assert.equal(afterBlind.memories[0].id, blindMem.recordId);
-
-    // 8. Dream Journal trace persisted and returned by getOverview() with skippedBlockedConversations = 1
+    // 7. Dream Journal trace persisted and returned by getOverview() with skippedBlockedConversations = 1
     const overview = await workspace.memoryDream.getOverview(owner);
     assert.equal(overview.journals.length, 1);
     assert.equal(
@@ -613,7 +575,6 @@ test('Full 3-pass memory dreaming: purge non-resurrection, per-conv 403 isolatio
       1,
       '403 conversation isolated without failing dream cycle',
     );
-    assert.ok(overview.journals[0].actions.some(a => a.type === 'enriched'));
     assert.ok(overview.state?.lastTraceId === job.id);
   } finally {
     await env.cleanup();
@@ -677,7 +638,7 @@ test('Post-turn memory capture saves explicit markers at 0 LLM calls and gated p
     assert.equal(memoryExtractCalls, 1);
 
     const memories = (
-      await dwn.execute({ operation: 'query', module: ASSISTANT_PROTOCOL_URI, path: 'memory' })
+      await dwn.execute({ operation: 'query', module: BRIAND_PROTOCOL_URI, path: 'memory' })
     ).records!.map(r => r.data as unknown as MemoryRecord);
     assert.ok(
       memories.some(m => m.content.includes('PostgreSQL') && m.kind === 'decision'),
@@ -702,7 +663,7 @@ test('Memory dreaming mode:"review" stages proposals without auto-mutating confi
   const nowIso = new Date().toISOString();
   const exp = await dwn.execute({
     operation: 'commit',
-    module: ASSISTANT_PROTOCOL_URI,
+    module: BRIAND_PROTOCOL_URI,
     path: 'memory',
     operationId: 'rev-exp',
     data: {
@@ -752,7 +713,7 @@ test('Memory dreaming mode:"review" stages proposals without auto-mutating confi
       () => JSON.stringify(ledger.get(owner, job.id)),
     );
 
-    const mems = (await dwn.execute({ operation: 'query', module: ASSISTANT_PROTOCOL_URI, path: 'memory' })).records!;
+    const mems = (await dwn.execute({ operation: 'query', module: BRIAND_PROTOCOL_URI, path: 'memory' })).records!;
     const stillConfirmed = mems.find(r => r.id === exp.recordId)!;
     assert.equal(stillConfirmed.data.status, 'confirmed', 'review mode never auto-archives confirmed memories');
 
@@ -778,7 +739,7 @@ test('PR #21 review regressions: journal purge scrubbing, review-mode keyword/re
   const baseIso = new Date(nowMs - 60 * 60_000).toISOString();
   const ruleMem = await dwn.execute({
     operation: 'commit',
-    module: ASSISTANT_PROTOCOL_URI,
+    module: BRIAND_PROTOCOL_URI,
     path: 'memory',
     operationId: 'reg-rule-1',
     data: {
@@ -794,7 +755,7 @@ test('PR #21 review regressions: journal purge scrubbing, review-mode keyword/re
   });
   const dupNote = await dwn.execute({
     operation: 'commit',
-    module: ASSISTANT_PROTOCOL_URI,
+    module: BRIAND_PROTOCOL_URI,
     path: 'memory',
     operationId: 'reg-dup-1',
     data: {
@@ -809,7 +770,7 @@ test('PR #21 review regressions: journal purge scrubbing, review-mode keyword/re
   });
   const blindMem = await dwn.execute({
     operation: 'commit',
-    module: ASSISTANT_PROTOCOL_URI,
+    module: BRIAND_PROTOCOL_URI,
     path: 'memory',
     operationId: 'reg-blind-1',
     data: {
@@ -829,7 +790,7 @@ test('PR #21 review regressions: journal purge scrubbing, review-mode keyword/re
     const ts = new Date(nowMs - (30 - i) * 60_000).toISOString();
     const conv = await dwn.execute({
       operation: 'commit',
-      module: ASSISTANT_PROTOCOL_URI,
+      module: BRIAND_PROTOCOL_URI,
       path: 'conversation',
       operationId: `reg-conv-${i}`,
       data: { title: `Chat #${String(i).padStart(2, '0')}`, createdAt: ts, updatedAt: ts },
@@ -837,7 +798,7 @@ test('PR #21 review regressions: journal purge scrubbing, review-mode keyword/re
     convIds.push(conv.recordId!);
     await dwn.execute({
       operation: 'commit',
-      module: ASSISTANT_PROTOCOL_URI,
+      module: BRIAND_PROTOCOL_URI,
       path: 'message',
       operationId: `reg-msg-${i}`,
       data: { conversationId: conv.recordId!, role: 'user', content: `Short note from chat ${i}`, createdAt: ts },
@@ -880,15 +841,13 @@ test('PR #21 review regressions: journal purge scrubbing, review-mode keyword/re
           JSON.stringify({
             merges: [],
             reconciliations: [],
-            archivals: [],
-            conflicts: [],
-            probes: [
+            archivals: [
               {
                 memoryId: blindMem.recordId,
-                query: 'nut allergy food restrictions',
-                keywords: ['nut allergy', 'food restrictions'],
+                reason: 'Check whether this note is still current.',
               },
             ],
+            conflicts: [],
           }),
           { usage: { promptTokens: 10, completionTokens: 10, totalTokens: 20 } },
         );
@@ -991,7 +950,7 @@ test('PR #21 review regressions: journal purge scrubbing, review-mode keyword/re
       () => JSON.stringify(ledger.get(owner, reviewJob.id)),
     );
     const memsAfterReview = (
-      await dwn.execute({ operation: 'query', module: ASSISTANT_PROTOCOL_URI, path: 'memory' })
+      await dwn.execute({ operation: 'query', module: BRIAND_PROTOCOL_URI, path: 'memory' })
     ).records!.map(r => ({ ...(r.data as unknown as MemoryRecord), id: r.id }));
     const blindAfterReview = memsAfterReview.find(m => m.id === blindMem.recordId)!;
     assert.equal(
@@ -1027,7 +986,7 @@ test('PR #21 review regressions: journal purge scrubbing, review-mode keyword/re
       () => JSON.stringify(ledger.get(owner, mergeJob.id)),
     );
     const memsAfterMerge = (
-      await dwn.execute({ operation: 'query', module: ASSISTANT_PROTOCOL_URI, path: 'memory' })
+      await dwn.execute({ operation: 'query', module: BRIAND_PROTOCOL_URI, path: 'memory' })
     ).records!.map(r => ({ ...(r.data as unknown as MemoryRecord), id: r.id }));
     const ruleAfterMerge = memsAfterMerge.find(m => m.id === ruleMem.recordId)!;
     const dupAfterMerge = memsAfterMerge.find(m => m.id === dupNote.recordId)!;
@@ -1043,12 +1002,12 @@ test('PR #21 review regressions: journal purge scrubbing, review-mode keyword/re
     assert.equal(
       JSON.stringify(preDeleteOverview.journals).includes('FORGOTTEN_PRIVATE_CANARY_TEXT'),
       true,
-      'journal initially contains staged review-mode probe text before deletion',
+      'journal initially contains staged review-mode archival text before deletion',
     );
     // Permanently delete via the owner wallet (matching browser executeCleanForget), then confirm storage + journal are clean!
     await f.ownerEnbox.dwn.records.delete({ from: owner, recordId: blindMem.recordId!, prune: true });
     await f.ownerEnbox.dwn.records.delete({ recordId: blindMem.recordId!, prune: true }).catch(() => undefined);
-    const remainingMems = (await dwn.execute({ operation: 'query', module: ASSISTANT_PROTOCOL_URI, path: 'memory' }))
+    const remainingMems = (await dwn.execute({ operation: 'query', module: BRIAND_PROTOCOL_URI, path: 'memory' }))
       .records!;
     assert.equal(
       remainingMems.some(r => r.id === blindMem.recordId),
@@ -1074,7 +1033,7 @@ test('Dream merges, archival, and restore respect pending unreviewed supersessio
   const nowIso = new Date().toISOString();
   const dublin = await dwn.execute({
     operation: 'commit',
-    module: ASSISTANT_PROTOCOL_URI,
+    module: BRIAND_PROTOCOL_URI,
     path: 'memory',
     operationId: 'pend-dublin',
     data: {
@@ -1090,7 +1049,7 @@ test('Dream merges, archival, and restore respect pending unreviewed supersessio
   });
   const galway = await dwn.execute({
     operation: 'commit',
-    module: ASSISTANT_PROTOCOL_URI,
+    module: BRIAND_PROTOCOL_URI,
     path: 'memory',
     operationId: 'pend-galway',
     data: {
@@ -1108,7 +1067,7 @@ test('Dream merges, archival, and restore respect pending unreviewed supersessio
   });
   const hiddenMem = await dwn.execute({
     operation: 'commit',
-    module: ASSISTANT_PROTOCOL_URI,
+    module: BRIAND_PROTOCOL_URI,
     path: 'memory',
     operationId: 'pend-hidden',
     data: {
@@ -1174,7 +1133,7 @@ test('Dream merges, archival, and restore respect pending unreviewed supersessio
     assert.equal(sawSlotConflictInPassB, false, 'pending supersession proposal does not create a false slot conflict');
 
     const rowsAfter = (
-      await dwn.execute({ operation: 'query', module: ASSISTANT_PROTOCOL_URI, path: 'memory' })
+      await dwn.execute({ operation: 'query', module: BRIAND_PROTOCOL_URI, path: 'memory' })
     ).records!.map(r => ({ ...(r.data as unknown as MemoryRecord), id: r.id }));
     assert.equal(rowsAfter.find(m => m.id === dublin.recordId)!.status, 'confirmed', 'Dublin stays confirmed');
     const galwayAfter = rowsAfter.find(m => m.id === galway.recordId)!;
@@ -1184,7 +1143,7 @@ test('Dream merges, archival, and restore respect pending unreviewed supersessio
     // Restoring Dublin must NOT unlink the pending Galway proposal
     await workspace.memoryDream.restoreMemory(owner, dublin.recordId!);
     const rowsAfterRestore = (
-      await dwn.execute({ operation: 'query', module: ASSISTANT_PROTOCOL_URI, path: 'memory' })
+      await dwn.execute({ operation: 'query', module: BRIAND_PROTOCOL_URI, path: 'memory' })
     ).records!.map(r => ({ ...(r.data as unknown as MemoryRecord), id: r.id }));
     assert.equal(
       rowsAfterRestore.find(m => m.id === galway.recordId)!.supersedesId,

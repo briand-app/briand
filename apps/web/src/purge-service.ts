@@ -1,7 +1,8 @@
-import { AssistantProtocol } from '@briand/shared/protocol';
+import { BriandProtocol } from '@briand/shared/briand-protocol';
 import { computePurgePreview, type PurgePreviewPlan } from '@briand/shared/purge-plan';
 import { backgroundApi } from './background-client';
 import { browserData } from './enbox-client';
+import { markBrowserIndexDirty } from './index-data';
 import { LocalMemoryIndex } from './memory-index';
 
 export async function previewCleanForget(
@@ -46,18 +47,19 @@ export async function executeCleanForget(plan: PurgePreviewPlan, expectedOwner?:
   });
 
   // 2. Evict and suppress matching sources in LocalMemoryIndex
+  markBrowserIndexDirty(owner);
   let index: LocalMemoryIndex | undefined;
   try {
     index = await LocalMemoryIndex.open(owner);
     if (plan.target.type === 'conversation') {
-      await index.suppressConversation(AssistantProtocol.definition.module, plan.target.id);
+      await index.suppressConversation(BriandProtocol.definition.module, plan.target.id);
     }
     for (const memId of plan.allMemoryIds) {
-      await index.removeSource(AssistantProtocol.definition.module, memId);
-      await index.suppressSource(AssistantProtocol.definition.module, memId);
+      await index.removeSource(BriandProtocol.definition.module, memId);
+      await index.suppressSource(BriandProtocol.definition.module, memId);
     }
     for (const msgId of plan.messageIds) {
-      await index.suppressSource(AssistantProtocol.definition.module, msgId);
+      await index.suppressSource(BriandProtocol.definition.module, msgId);
     }
   } catch {
     /* Index may be closed or unavailable in non-IndexedDB environments */

@@ -1,6 +1,6 @@
 import { test, expect, type Page } from '@playwright/test';
 import { mockBrowserData } from './browser-data-mock';
-import { mockBackgroundApi } from './background-api-mock';
+import { mockBackgroundApi, mockStandardApiRoutes } from './background-api-mock';
 import { joinTranscriptParts, LiveSpeechTranscriber, PcmResampler } from '../apps/web/src/voice-pcm-stream';
 
 async function installMockMic(page: Page, options: { denyPermission?: boolean; emitVoice?: boolean } = {}) {
@@ -153,69 +153,29 @@ async function setupVoiceFixture(
   const records: Record<string, any[]> = { conversation: [], message: [], memory: [], run: [] };
   const requests: Array<{ path: string; method: string; body: any }> = [];
 
-  await page.route(
-    url => url.pathname.startsWith('/api/') || url.pathname.startsWith('/__dwn-test/'),
-    async route => {
-      const request = route.request();
-      const path = new URL(request.url()).pathname;
-      const method = request.method();
-      const body = request.postData() ? request.postDataJSON() : undefined;
-      requests.push({ path, method, body });
-      const json = (data: unknown, status = 200) =>
-        route.fulfill({ status, contentType: 'application/json', body: JSON.stringify(data) });
-
-      if (path === '/api/status') {
-        return json({
-          authenticated: true,
-          principal: 'did:jwk:browser-delegate',
-          ownerDid: 'did:jwk:user',
-          expiresAt: '2099-01-01T00:00:00Z',
-          inferenceReady: true,
-          speechReady,
-        });
-      }
-      if (path === '/api/connectors') return json({ connectors: [], serverProposals: [] });
+  await mockStandardApiRoutes(page, records, {
+    requests,
+    status: { speechReady },
+    onRoute: async ({ path, json }) => {
       if (path === '/api/inference/transcribe') {
         if (transcribeStatus !== 200) {
-          return json(transcribeError ?? { error: 'Voice transcription failed.' }, transcribeStatus);
+          await json(transcribeError ?? { error: 'Voice transcription failed.' }, transcribeStatus);
+          return true;
         }
-        return json({
+        await json({
           text: transcript,
           model: 'mistralai/voxtral-mini-transcribe-3-0',
           durationSeconds: 1.2,
           usage: { promptTokens: 0, completionTokens: 0, totalTokens: 18, cost: 0.0001 },
         });
+        return true;
       }
-      if (path === '/__dwn-test/sync') return json({ remaining: 0 });
-      if (path === '/__dwn-test/conversations') return json({ conversations: records.conversation });
-      if (path === '/__dwn-test/memories') return json({ memories: records.memory });
-      if (path === '/__dwn-test/protocols') return json({ protocols: [] });
-      const recordPath = /^\/__dwn-test\/records\/([^/]+)(?:\/([^/]+))?$/.exec(path);
-      if (recordPath) {
-        const [, type, id] = recordPath;
-        const collection = records[type];
-        if (method === 'GET') return json({ records: collection });
-        if (method === 'POST') {
-          const record = { ...body.data, id: `${type}-${collection.length + 1}` };
-          collection.push(record);
-          return json({ record });
-        }
-        if (method === 'PATCH') {
-          const record = collection.find(item => item.id === id);
-          Object.assign(record, body.changes);
-          return json({ record });
-        }
-      }
-      const history = /^\/__dwn-test\/conversations\/([^/]+)\/(messages|runs)$/.exec(path);
-      if (history) {
-        const [, id, kind] = history;
-        return json({
-          [kind]: records[kind === 'messages' ? 'message' : 'run'].filter(item => item.conversationId === id),
-        });
-      }
-      return json({ error: `Unexpected endpoint ${path}` }, 500);
+      return false;
     },
-  );
+    onUnmatched: async ({ path, json }) => {
+      await json({ error: `Unexpected endpoint ${path}` }, 500);
+    },
+  });
 
   await mockBackgroundApi(page, records, {
     requests,
@@ -490,72 +450,30 @@ test('streaming composer dictation populates the prompt live while speaking, res
 
   await mockBrowserData(page, { connected: true });
   const records: Record<string, any[]> = { conversation: [], message: [], memory: [], run: [] };
-  const requests: Array<{ path: string; method: string; body: any; url: string }> = [];
+  const requests: Array<{ path: string; method: string; body: any; url?: string }> = [];
   let sttCalls = 0;
 
-  await page.route(
-    url => url.pathname.startsWith('/api/') || url.pathname.startsWith('/__dwn-test/'),
-    async route => {
-      const request = route.request();
-      const urlObj = new URL(request.url());
-      const path = urlObj.pathname;
-      const method = request.method();
-      const body = request.postData() ? request.postDataJSON() : undefined;
-      requests.push({ path, method, body, url: request.url() });
-      const json = (data: unknown, status = 200) =>
-        route.fulfill({ status, contentType: 'application/json', body: JSON.stringify(data) });
-
-      if (path === '/api/status') {
-        return json({
-          authenticated: true,
-          principal: 'did:jwk:browser-delegate',
-          ownerDid: 'did:jwk:user',
-          expiresAt: '2099-01-01T00:00:00Z',
-          inferenceReady: true,
-          speechReady: true,
-        });
-      }
-      if (path === '/api/connectors') return json({ connectors: [], serverProposals: [] });
+  await mockStandardApiRoutes(page, records, {
+    requests,
+    status: { speechReady: true },
+    onRoute: async ({ path, json }) => {
       if (path === '/api/inference/transcribe') {
         sttCalls++;
         const text = sttCalls === 1 ? 'What is the weather' : 'What is the weather in Miami today?';
-        return json({
+        await json({
           text,
           model: 'mistralai/voxtral-mini-transcribe-3-0',
           durationSeconds: 1.0,
           usage: { promptTokens: 0, completionTokens: 0, totalTokens: 15, cost: 0.0001 },
         });
+        return true;
       }
-      if (path === '/__dwn-test/sync') return json({ remaining: 0 });
-      if (path === '/__dwn-test/conversations') return json({ conversations: records.conversation });
-      if (path === '/__dwn-test/memories') return json({ memories: records.memory });
-      if (path === '/__dwn-test/protocols') return json({ protocols: [] });
-      const recordPath = /^\/__dwn-test\/records\/([^/]+)(?:\/([^/]+))?$/.exec(path);
-      if (recordPath) {
-        const [, type, id] = recordPath;
-        const collection = records[type];
-        if (method === 'GET') return json({ records: collection });
-        if (method === 'POST') {
-          const record = { ...body.data, id: `${type}-${collection.length + 1}` };
-          collection.push(record);
-          return json({ record });
-        }
-        if (method === 'PATCH') {
-          const record = collection.find(item => item.id === id);
-          Object.assign(record, body.changes);
-          return json({ record });
-        }
-      }
-      const history = /^\/__dwn-test\/conversations\/([^/]+)\/(messages|runs)$/.exec(path);
-      if (history) {
-        const [, id, kind] = history;
-        return json({
-          [kind]: records[kind === 'messages' ? 'message' : 'run'].filter(item => item.conversationId === id),
-        });
-      }
-      return json({ error: `Unexpected endpoint ${path}` }, 500);
+      return false;
     },
-  );
+    onUnmatched: async ({ path, json }) => {
+      await json({ error: `Unexpected endpoint ${path}` }, 500);
+    },
+  });
   await mockBackgroundApi(page, records, {
     requests,
     answer: 'It is sunny and 78 degrees in Miami today.',
@@ -585,5 +503,5 @@ test('streaming composer dictation populates the prompt live while speaking, res
 
   // Pause triggers automatic submission without clicking Finish or Send
   await expect(page.locator('.message-assistant')).toContainText('sunny and 78 degrees in Miami', { timeout: 6000 });
-  expect(requests.some(r => r.path === '/api/inference/transcribe' && r.url.includes('replace=1'))).toBe(true);
+  expect(requests.some(r => r.path === '/api/inference/transcribe' && r.url?.includes('replace=1'))).toBe(true);
 });

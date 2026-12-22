@@ -35,7 +35,6 @@ describe('Workload Account Proofs and Machine Ledger', () => {
     assert.equal(machine.tierSpec.cpus, 2);
     assert.equal(machine.tierSpec.memoryMb, 2048);
     assert.equal(machine.tierSpec.volumeGb, 2);
-    assert.match(machine.coordinatorDid, /^did:dht:coordinator-/);
 
     ledger.markMachineAwake(accountId);
     assert.equal(ledger.getMachine(accountId)?.status, 'running');

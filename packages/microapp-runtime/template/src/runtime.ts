@@ -24,20 +24,20 @@ import { normalizeRecordForSchema, prepareForwardCompatiblePatch, validateBriand
 import { createParent, type PreviewFixtures } from './preview-records';
 export { parseCsv, parseRss } from './data-parsers';
 
-export type AppPermission = 'read' | 'write' | 'delete';
-export interface AppBinding {
+type AppPermission = 'read' | 'write' | 'delete';
+interface AppBinding {
   module: string;
   fingerprint: string;
   paths: string[];
   permissions: AppPermission[];
 }
-export interface AppDataSourceParam {
+interface AppDataSourceParam {
   module: string;
   path: string;
   field: string;
   sample: string;
 }
-export interface AppDataSource {
+interface AppDataSource {
   id: string;
   label: string;
   url: string;
@@ -47,7 +47,7 @@ export interface AppDataSource {
   sampleData?: unknown;
   requiresConsent?: boolean;
 }
-export interface AppManifest {
+interface AppManifest {
   schemaVersion: 1;
   appId: string;
   name: string;
@@ -55,10 +55,9 @@ export interface AppManifest {
   runtimeVersion: number;
   bindings: AppBinding[];
   dataSources: AppDataSource[];
-  cache?: { module: string; path: 'cache' };
   services?: { dataSources: string; sourceToken: string };
 }
-export interface AppPathDescriptor {
+interface AppPathDescriptor {
   path: string;
   schemaUri?: string;
   immutable: boolean;
@@ -67,12 +66,11 @@ export interface AppPathDescriptor {
   parentModule?: string;
   rules?: Record<string, any>;
 }
-export interface AppModuleBundle {
+interface AppModuleBundle {
   id: string;
   label: string;
   definition: any;
   schemas: Record<string, any>;
-  storage?: string;
   paths: AppPathDescriptor[];
 }
 export interface AppBootData {
@@ -83,7 +81,7 @@ export interface AppBootData {
   demoSplash: boolean;
 }
 
-export interface SourceResult<T = unknown> {
+interface SourceResult<T = unknown> {
   data: T;
   fetchedAt: string;
   sourceUrl: string;
@@ -106,7 +104,7 @@ export interface AcquiredFileMedia {
   release: () => void;
 }
 
-export interface FileMediaState {
+interface FileMediaState {
   url?: string;
   filename?: string;
   mimeType?: string;
@@ -213,14 +211,12 @@ let activeBoot: AppBootData = (globalThis as { __BRIAND_APP_BOOT__?: AppBootData
 };
 
 let activeEnboxGetter: (() => any) | undefined;
-const sourceLinks = new Map<string, Set<string>>();
 
 export function setBootData(boot: AppBootData): void {
   activeBoot = boot;
-  sourceLinks.clear();
 }
 
-export function setActiveEnboxGetter(getter: (() => any) | undefined): void {
+function setActiveEnboxGetter(getter: (() => any) | undefined): void {
   activeEnboxGetter = getter;
 }
 
@@ -260,33 +256,6 @@ export const appMeta = {
     return externalHostsOf(activeBoot.manifest);
   },
 };
-
-const hexDigest = async (value: string) =>
-  [...new Uint8Array(await crypto.subtle.digest('SHA-256', new TextEncoder().encode(value)))]
-    .map(byte => byte.toString(16).padStart(2, '0'))
-    .join('');
-
-const canonicalValue = (value: any): any =>
-  Array.isArray(value)
-    ? value.map(canonicalValue)
-    : value && typeof value === 'object'
-      ? Object.fromEntries(
-          Object.keys(value)
-            .sort()
-            .map(key => [key, canonicalValue(value[key])]),
-        )
-      : value;
-
-const orderedBySchema = (schema: any, value: any): any =>
-  Array.isArray(value)
-    ? value.map(item => orderedBySchema(schema?.items, item))
-    : value && typeof value === 'object' && schema?.properties
-      ? Object.fromEntries(
-          Object.entries(schema.properties)
-            .filter(([key]) => Object.hasOwn(value, key))
-            .map(([key, child]) => [key, orderedBySchema(child, value[key])]),
-        )
-      : value;
 
 /** Run the compiled standalone Ajv validator in its dedicated Web Worker. */
 export async function validateRecordWithWorker(moduleUri: string, path: string, data: unknown): Promise<void> {
@@ -436,39 +405,14 @@ function buildTypedModulesMap(boot: AppBootData, getEnbox: () => any): Map<strin
               );
             }
 
-            let payload: unknown = toWrite;
-            if (bundle.storage === 'broker-catalog-v1') {
-              const inner = orderedBySchema(schema, toWrite);
-              payload = {
-                schemaVersion: 1,
-                importId: crypto.randomUUID().replace(/-/g, ''),
-                inputDigest: await hexDigest(bundle.id + '\0' + JSON.stringify(inner)),
-                data: inner,
-              };
-            }
             return {
-              data: new Blob([JSON.stringify(payload)], { type: 'application/json' }),
+              data: new Blob([JSON.stringify(toWrite)], { type: 'application/json' }),
               dataFormat: 'application/json',
             };
           },
           async decode(data, _dataFormat, context) {
-            let parsed = await data.json();
+            const parsed = await data.json();
             const modulePath = context?.modulePath ?? typeName;
-            const descriptor = bundle.paths.find(p => p.path === modulePath);
-            const schemaUri = context?.schema ?? descriptor?.schemaUri ?? typeDef?.schema;
-            const schema = schemaUri ? bundle.schemas[schemaUri] : undefined;
-            if (bundle.storage === 'broker-catalog-v1') {
-              if (
-                !parsed ||
-                typeof parsed !== 'object' ||
-                (parsed as any).schemaVersion !== 1 ||
-                (parsed as any).inputDigest !==
-                  (await hexDigest(bundle.id + '\0' + JSON.stringify(orderedBySchema(schema, (parsed as any).data))))
-              ) {
-                throw new Error('A saved record failed integrity validation.');
-              }
-              parsed = (parsed as any).data;
-            }
             if (!parsed || typeof parsed !== 'object' || Array.isArray(parsed)) {
               throw new Error('A saved record has an unsupported format.');
             }
@@ -578,42 +522,44 @@ function wrapCollectionWithPermissions<T>(
 
 const PARENT_BATCH_SIZE = 50;
 
-function createMultiParentCollection<T>(
-  context: any,
-  moduleStore: ModuleStore<any>,
-  moduleUri: string,
-  path: string,
-  descriptor: AppPathDescriptor,
-  parentContextIds: readonly string[],
-): ObservedCollectionStore<TypedMaterializedRecord<T>> {
-  const validatedParents = [...new Set(parentContextIds.filter(Boolean).map(p => createParent(descriptor, p)!))].sort();
-  const listeners = new Set<(snapshot: StoreCollectionState<TypedMaterializedRecord<T>>) => void>();
-  let snapshot: StoreCollectionState<TypedMaterializedRecord<T>> =
-    validatedParents.length === 0
-      ? Object.freeze({
-          status: 'ready' as const,
-          records: Object.freeze([]),
-          hasMore: false as const,
-          current: true as const,
-          isLoadingMore: false as const,
-        })
-      : EMPTY_COLLECTION_STATE;
+/**
+ * Shared ObservedCollectionStore factory used by both live DWN collections (multi-parent
+ * queries, singletons) and fixture-backed demo collections.
+ */
+export function createObservedCollection<Item, Extra extends Record<string, unknown> = Record<string, never>>(config: {
+  initialSnapshot?: StoreCollectionState<Item>;
+  computeSnapshot?: () => StoreCollectionState<Item>;
+  fetchRecords?: () => Promise<readonly Item[]>;
+  onStart?: (reload: (silent?: boolean) => Promise<StoreCollectionState<Item>>) => (() => void) | void;
+  watch?: (republish: () => void) => () => void;
+  onLoadMore?: (republish: () => void) => void | Promise<void>;
+  onContextClose?: (cleanup: () => void) => void;
+  commands?: (reload: (silent?: boolean) => Promise<StoreCollectionState<Item>>) => Extra;
+}): ObservedCollectionStore<Item> & Extra {
+  const listeners = new Set<(snapshot: StoreCollectionState<Item>) => void>();
+  let snapshot: StoreCollectionState<Item> = config.computeSnapshot
+    ? config.computeSnapshot()
+    : (config.initialSnapshot ?? EMPTY_COLLECTION_STATE);
   let active = false;
-  let seq = 0;
-  let subCleanup: (() => void) | undefined;
   let closed = false;
+  let seq = 0;
+  let stopCleanup: (() => void) | undefined;
 
-  const publish = (next: StoreCollectionState<TypedMaterializedRecord<T>>) => {
+  const publish = (next: StoreCollectionState<Item>) => {
     snapshot = Object.freeze(next);
     for (const listener of [...listeners]) listener(snapshot);
   };
 
-  const load = async (silent = false): Promise<any> => {
+  const republish = (): StoreCollectionState<Item> => {
+    if (closed || !config.computeSnapshot) return snapshot;
+    publish(config.computeSnapshot());
+    return snapshot;
+  };
+
+  const load = async (silent = false): Promise<StoreCollectionState<Item>> => {
     if (closed) return snapshot;
-    if (validatedParents.length === 0) {
-      publish({ status: 'ready', records: Object.freeze([]), hasMore: false, current: true, isLoadingMore: false });
-      return snapshot;
-    }
+    if (config.computeSnapshot) return republish();
+    if (!config.fetchRecords) return snapshot;
     const call = ++seq;
     if (!silent || snapshot.status === 'idle') {
       publish({
@@ -625,6 +571,109 @@ function createMultiParentCollection<T>(
       });
     }
     try {
+      const records = await config.fetchRecords();
+      if (call !== seq || closed) return snapshot;
+      publish({
+        status: 'ready',
+        records: Object.freeze([...records]),
+        hasMore: false,
+        current: true,
+        isLoadingMore: false,
+      });
+      return snapshot;
+    } catch (err) {
+      if (call !== seq || closed) return snapshot;
+      const error = err instanceof Error ? err : new Error(String(err ?? 'Could not load records.'));
+      if (silent && snapshot.status === 'ready') return snapshot;
+      publish({
+        status: 'error',
+        records: Object.freeze([]),
+        hasMore: false,
+        current: false,
+        error,
+        isLoadingMore: false,
+      });
+      return snapshot;
+    }
+  };
+
+  const watchCleanup = config.watch?.(republish);
+
+  const stop = () => {
+    active = false;
+    stopCleanup?.();
+    stopCleanup = undefined;
+  };
+
+  const closeAll = () => {
+    if (closed) return;
+    closed = true;
+    stop();
+    watchCleanup?.();
+    listeners.clear();
+  };
+
+  config.onContextClose?.(closeAll);
+
+  const base: ObservedCollectionStore<Item> = {
+    getSnapshot: () => snapshot,
+    subscribe(listener) {
+      listeners.add(listener);
+      if (config.fetchRecords && !active && !closed && listeners.size === 1) {
+        active = true;
+        void load(false);
+        stopCleanup = config.onStart?.(load) || undefined;
+      }
+      return () => {
+        listeners.delete(listener);
+        if (config.fetchRecords && listeners.size === 0) stop();
+      };
+    },
+    retain() {
+      return config.fetchRecords ? this.subscribe(() => {}) : () => {};
+    },
+    async ready() {
+      return snapshot.status === 'ready' || config.computeSnapshot ? (snapshot as any) : load(false);
+    },
+    async retry() {
+      await load(false);
+    },
+    async refresh() {
+      return load(false);
+    },
+    async loadMore() {
+      await config.onLoadMore?.(republish);
+    },
+    async close() {
+      closeAll();
+    },
+  };
+
+  return (config.commands ? Object.assign(base, config.commands(load)) : base) as ObservedCollectionStore<Item> & Extra;
+}
+
+function createMultiParentCollection<T>(
+  context: any,
+  moduleStore: ModuleStore<any>,
+  moduleUri: string,
+  path: string,
+  descriptor: AppPathDescriptor,
+  parentContextIds: readonly string[],
+): ObservedCollectionStore<TypedMaterializedRecord<T>> {
+  const validatedParents = [...new Set(parentContextIds.filter(Boolean).map(p => createParent(descriptor, p)!))].sort();
+  return createObservedCollection<TypedMaterializedRecord<T>>({
+    initialSnapshot:
+      validatedParents.length === 0
+        ? Object.freeze({
+            status: 'ready' as const,
+            records: Object.freeze([]),
+            hasMore: false as const,
+            current: true as const,
+            isLoadingMore: false as const,
+          })
+        : EMPTY_COLLECTION_STATE,
+    async fetchRecords() {
+      if (validatedParents.length === 0) return [];
       const typed = moduleStore.native();
       const allowedParents = new Set(validatedParents);
       const directParentIds = [...new Set(validatedParents.map(ctx => ctx.split('/').at(-1)!))];
@@ -649,102 +698,41 @@ function createMultiParentCollection<T>(
           if (collected.length > 5000) throw new Error('This collection is too large for the app. Narrow its scope.');
         } while (cursor);
       }
-      if (call !== seq || closed) return snapshot;
-      publish({
-        status: 'ready',
-        records: Object.freeze(collected),
-        hasMore: false,
-        current: true,
-        isLoadingMore: false,
-      });
-      return snapshot;
-    } catch (err) {
-      if (call !== seq || closed) return snapshot;
-      const error = err instanceof Error ? err : new Error(String(err ?? 'Could not load records.'));
-      if (silent && snapshot.status === 'ready') return snapshot;
-      publish({
-        status: 'error',
-        records: Object.freeze([]),
-        hasMore: false,
-        current: false,
-        error,
-        isLoadingMore: false,
-      });
-      return snapshot;
-    }
-  };
-
-  const start = () => {
-    if (active || closed) return;
-    active = true;
-    void load(false);
-    try {
-      const typed = moduleStore.native();
-      const ac = new AbortController();
-      Promise.resolve(
-        (typed.records as any).subscribe(path, { signal: ac.signal }, () => {
-          void load(true);
-        }),
-      )
-        .then((sub: any) => {
-          const closeSub = () => {
-            ac.abort();
-            if (typeof sub === 'function') sub();
-            else if (typeof sub?.close === 'function') void Promise.resolve(sub.close()).catch(() => {});
-          };
-          if (!active || closed) closeSub();
-          else subCleanup = closeSub;
-        })
-        .catch(() => {});
-    } catch {
-      /* optional subscription */
-    }
-  };
-
-  const stop = () => {
-    active = false;
-    subCleanup?.();
-    subCleanup = undefined;
-  };
-
-  context.onClose(() => {
-    closed = true;
-    stop();
-    listeners.clear();
-  });
-
-  return {
-    getSnapshot: () => snapshot,
-    subscribe(listener: (snapshot: StoreCollectionState<TypedMaterializedRecord<T>>) => void) {
-      listeners.add(listener);
-      if (listeners.size === 1) start();
+      return collected;
+    },
+    onStart(reload) {
+      if (validatedParents.length === 0) return;
+      let stopped = false;
+      let subCleanup: (() => void) | undefined;
+      try {
+        const typed = moduleStore.native();
+        const ac = new AbortController();
+        Promise.resolve(
+          (typed.records as any).subscribe(path, { signal: ac.signal }, () => {
+            void reload(true);
+          }),
+        )
+          .then((sub: any) => {
+            const closeSub = () => {
+              ac.abort();
+              if (typeof sub === 'function') sub();
+              else if (typeof sub?.close === 'function') void Promise.resolve(sub.close()).catch(() => {});
+            };
+            if (stopped) closeSub();
+            else subCleanup = closeSub;
+          })
+          .catch(() => {});
+      } catch {
+        /* optional subscription */
+      }
       return () => {
-        listeners.delete(listener);
-        if (listeners.size === 0) stop();
+        stopped = true;
+        subCleanup?.();
+        subCleanup = undefined;
       };
     },
-    retain() {
-      const unsub = this.subscribe(() => {});
-      return unsub;
-    },
-    async ready() {
-      if (snapshot.status === 'ready') return snapshot as any;
-      return load(false);
-    },
-    async retry() {
-      await load(false);
-    },
-    async refresh() {
-      return load(false);
-    },
-    async loadMore() {
-      /* already loads bounded parent batch */
-    },
-    async close() {
-      closed = true;
-      stop();
-    },
-  };
+    onContextClose: fn => context.onClose(fn),
+  });
 }
 
 function createSingletonCollection<T>(
@@ -755,125 +743,47 @@ function createSingletonCollection<T>(
   descriptor: AppPathDescriptor,
   within?: string,
 ): StoreCollection<T> {
-  const listeners = new Set<(snapshot: StoreCollectionState<TypedMaterializedRecord<T>>) => void>();
-  let snapshot: StoreCollectionState<TypedMaterializedRecord<T>> = EMPTY_COLLECTION_STATE;
-  let active = false;
-  let closed = false;
-  let seq = 0;
-
-  const publish = (next: StoreCollectionState<TypedMaterializedRecord<T>>) => {
-    snapshot = Object.freeze(next);
-    for (const listener of [...listeners]) listener(snapshot);
-  };
-
-  const load = async (silent = false): Promise<any> => {
-    if (closed) return snapshot;
-    const call = ++seq;
-    if (!silent || snapshot.status === 'idle') {
-      publish({ status: 'loading', records: snapshot.records, hasMore: false, current: false, isLoadingMore: false });
-    }
-    try {
+  return createObservedCollection<TypedMaterializedRecord<T>, Pick<StoreCollection<T>, 'create' | 'patch' | 'delete'>>({
+    async fetchRecords() {
       const typed = moduleStore.native();
       const page = await (typed.records as any).query(path, {
         ...(within ? { within } : {}),
         materialize: true,
         pagination: { limit: 1 },
       });
-      if (call !== seq || closed) return snapshot;
-      publish({
-        status: 'ready',
-        records: Object.freeze([...page.records]),
-        hasMore: false,
-        current: true,
-        isLoadingMore: false,
-      });
-      return snapshot;
-    } catch (err) {
-      if (call !== seq || closed) return snapshot;
-      const error = err instanceof Error ? err : new Error(String(err ?? 'Could not load record.'));
-      if (silent && snapshot.status === 'ready') return snapshot;
-      publish({
-        status: 'error',
-        records: Object.freeze([]),
-        hasMore: false,
-        current: false,
-        error,
-        isLoadingMore: false,
-      });
-      return snapshot;
-    }
-  };
-
-  const create = context.command(async (data: T) => {
-    if (!binding.permissions.includes('write')) {
-      throw new Error('This app has not requested write permission for this collection.');
-    }
-    const typed = moduleStore.native();
-    const record = await (typed.records as any).set(path, { data, ...(within ? { within } : {}) });
-    await load(true);
-    return record;
+      return [...page.records];
+    },
+    onContextClose: fn => context.onClose(fn),
+    commands: reload => ({
+      create: context.command(async (data: T) => {
+        if (!binding.permissions.includes('write')) {
+          throw new Error('This app has not requested write permission for this collection.');
+        }
+        const typed = moduleStore.native();
+        const record = await (typed.records as any).set(path, { data, ...(within ? { within } : {}) });
+        await reload(true);
+        return record;
+      }),
+      patch: context.command(async ({ id, patch: patchInput }: Readonly<{ id: string; patch: any }>) => {
+        if (!binding.permissions.includes('write')) {
+          throw new Error('This app has not requested write permission for this collection.');
+        }
+        if (descriptor.immutable) throw new Error('This record cannot be edited.');
+        const typed = moduleStore.native();
+        const record = await (typed.records as any).patch(path, id, patchInput);
+        await reload(true);
+        return record;
+      }),
+      delete: context.command(async (id: string) => {
+        if (!binding.permissions.includes('delete')) {
+          throw new Error('This app has not requested delete permission for this collection.');
+        }
+        const typed = moduleStore.native();
+        await (typed.records as any).delete(path, { recordId: id, ...(within ? { within } : {}) });
+        await reload(true);
+      }),
+    }),
   });
-
-  const patch = context.command(async ({ id, patch: patchInput }: Readonly<{ id: string; patch: any }>) => {
-    if (!binding.permissions.includes('write')) {
-      throw new Error('This app has not requested write permission for this collection.');
-    }
-    if (descriptor.immutable) throw new Error('This record cannot be edited.');
-    const typed = moduleStore.native();
-    const record = await (typed.records as any).patch(path, id, patchInput);
-    await load(true);
-    return record;
-  });
-
-  const del = context.command(async (id: string) => {
-    if (!binding.permissions.includes('delete')) {
-      throw new Error('This app has not requested delete permission for this collection.');
-    }
-    const typed = moduleStore.native();
-    await (typed.records as any).delete(path, { recordId: id, ...(within ? { within } : {}) });
-    await load(true);
-  });
-
-  context.onClose(() => {
-    closed = true;
-    active = false;
-    listeners.clear();
-  });
-
-  return {
-    getSnapshot: () => snapshot,
-    subscribe(listener) {
-      listeners.add(listener);
-      if (!active && listeners.size === 1) {
-        active = true;
-        void load(false);
-      }
-      return () => {
-        listeners.delete(listener);
-        if (listeners.size === 0) active = false;
-      };
-    },
-    retain() {
-      return this.subscribe(() => {});
-    },
-    async ready() {
-      return snapshot.status === 'ready' ? (snapshot as any) : load(false);
-    },
-    async retry() {
-      await load(false);
-    },
-    async refresh() {
-      return load(false);
-    },
-    async loadMore() {},
-    async close() {
-      closed = true;
-      active = false;
-    },
-    create,
-    patch,
-    delete: del,
-  };
 }
 
 function createSafeFilesApi(getEnbox: () => any, pool: BlobUrlPool, manifest: AppManifest): AppStoreApi['files'] {
@@ -1088,13 +998,6 @@ export function createLiveApplication(boot: AppBootData): ApplicationRuntime {
     })
     .filter((entry): entry is { module: TypedModule<any, any>; permissions: AppPermission[] } => Boolean(entry));
 
-  if (boot.manifest.cache) {
-    const cacheMod = liveTypedModules.get(boot.manifest.cache.module);
-    if (cacheMod && !explicitModules.some(m => m.module === cacheMod)) {
-      explicitModules.push({ module: cacheMod, permissions: ['read'] });
-    }
-  }
-
   const wallet = BrowserConnectHandler({
     appName: boot.manifest.name,
     appIcon: new URL('./icon.svg', location.href).href,
@@ -1112,22 +1015,7 @@ export function createLiveApplication(boot: AppBootData): ApplicationRuntime {
       localDwnStrategy: 'off',
       sync: 'live',
     },
-    connectHandler: {
-      requestAccess: request =>
-        wallet.requestAccess({
-          ...request,
-          permissionRequests: request.permissionRequests.map(item =>
-            item.moduleDefinition.module === boot.manifest.cache?.module
-              ? {
-                  ...item,
-                  permissionScopes: item.permissionScopes.map(scope =>
-                    scope.interface === 'Records' ? { ...scope, modulePath: 'cache' } : scope,
-                  ),
-                }
-              : item,
-          ),
-        }),
-    },
+    connectHandler: wallet,
   });
 
   setActiveEnboxGetter(() => application.connection.getSnapshot().enbox);
@@ -1135,11 +1023,10 @@ export function createLiveApplication(boot: AppBootData): ApplicationRuntime {
 }
 
 /**
- * Read a declared manifest data source using hybrid Option C routing:
+ * Read a declared manifest data source:
  * - In demo mode (`?demo=1`), returns the source's sampleData.
  * - If `source.corsDirect === true`, performs a plain direct browser `fetch()` with zero Briand proxy.
- * - Otherwise routes through Briand's signed capability proxy (`manifest.services.dataSources`),
- *   falling back to the encrypted DWN cache if offline or unavailable.
+ * - Otherwise routes through Briand's signed capability proxy (`manifest.services.dataSources`).
  */
 export async function fetchDataSource<T = unknown>(
   id: string,
@@ -1163,14 +1050,12 @@ export async function fetchDataSource<T = unknown>(
     }
   }
   if (activeBoot.demo) {
-    const demoResult: SourceResult<T> = {
+    return {
       data: (source.sampleData ?? null) as T,
       fetchedAt: '2026-01-02T12:00:00Z',
       sourceUrl: source.url,
       demo: true,
     };
-    recordSourceLinks(source.id, demoResult.data);
-    return demoResult;
   }
 
   const currentEnbox = activeEnboxGetter?.();
@@ -1178,122 +1063,35 @@ export async function fetchDataSource<T = unknown>(
     throw new Error('Connect your wallet before using record fields in external lookups.');
   }
 
-  let cached: SourceResult<T> | undefined;
-  if (currentEnbox && manifest.cache) {
-    try {
-      const sourceHash = await hexDigest(
-        JSON.stringify(canonicalValue({ url: source.url, format: source.format, parameters: source.parameters ?? {} })),
-      );
-      const cacheKey = await hexDigest(
-        `${manifest.appId}:${source.id}:${await hexDigest(JSON.stringify(canonicalValue(parameters)))}:${sourceHash}`,
-      );
-      const response = await currentEnbox.dwn.records.query({
-        filter: { module: manifest.cache.module, modulePath: manifest.cache.path, tags: { key: cacheKey } },
-        pagination: { limit: 2 },
-      });
-      if (response.status.code === 200 && response.records.length === 1) {
-        const value = (await response.records[0].data.json()) as any;
-        if (
-          value.appId === manifest.appId &&
-          value.sourceId === source.id &&
-          typeof value.sourceUrl === 'string' &&
-          typeof value.fetchedAt === 'string' &&
-          Number.isFinite(Date.parse(value.fetchedAt))
-        ) {
-          cached = { data: value.data as T, fetchedAt: value.fetchedAt, sourceUrl: value.sourceUrl, stale: true };
-        }
-      }
-    } catch {
-      /* Live public data remains available if no cache grant exists. */
-    }
+  if (source.corsDirect === true || !manifest.services?.dataSources) {
+    const url = source.url.replace(/\{([a-zA-Z0-9_]+)\}/g, (_match, name) =>
+      encodeURIComponent(String(parameters[name])),
+    );
+    const response = await fetch(url, {
+      credentials: 'omit',
+      redirect: 'error',
+      signal: AbortSignal.timeout(15_000),
+    });
+    if (!response.ok) throw new Error('The external source could not be read.');
+    const text = await response.text();
+    if (text.length > 262_144) throw new Error('External data is too large.');
+    return {
+      data: (source.format === 'json' ? JSON.parse(text) : text) as T,
+      fetchedAt: new Date().toISOString(),
+      sourceUrl: url,
+    };
   }
 
-  let result: SourceResult<T>;
-  try {
-    if (source.corsDirect === true || !manifest.services?.dataSources) {
-      const url = source.url.replace(/\{([a-zA-Z0-9_]+)\}/g, (_match, name) =>
-        encodeURIComponent(String(parameters[name])),
-      );
-      const response = await fetch(url, {
-        credentials: 'omit',
-        redirect: 'error',
-        signal: AbortSignal.timeout(15_000),
-      });
-      if (!response.ok) throw new Error('The external source could not be read.');
-      const text = await response.text();
-      if (text.length > 262_144) throw new Error('External data is too large.');
-      result = {
-        data: (source.format === 'json' ? JSON.parse(text) : text) as T,
-        fetchedAt: new Date().toISOString(),
-        sourceUrl: url,
-      };
-    } else {
-      const response = await fetch(manifest.services.dataSources, {
-        method: 'POST',
-        credentials: 'omit',
-        headers: { 'Content-Type': 'application/json' },
-        body: JSON.stringify({ token: manifest.services.sourceToken, sourceId: source.id, parameters }),
-        signal: AbortSignal.timeout(20_000),
-      });
-      const json = await response.json();
-      if (!response.ok) throw new Error((json as any).error || 'External data is temporarily unavailable.');
-      result = json as SourceResult<T>;
-    }
-  } catch (error) {
-    if (!cached) throw error;
-    result = cached;
-  }
-
-  recordSourceLinks(source.id, result.data);
-  return result;
-}
-
-function recordSourceLinks(sourceId: string, data: unknown): void {
-  const links = new Set<string>();
-  const collect = (value: unknown, depth = 0) => {
-    if (depth > 20) return;
-    if (typeof value === 'string') {
-      for (const match of value.matchAll(/https:\/\/[^\s"'<>]+/g)) {
-        try {
-          const link = new URL(match[0].replace(/&amp;/g, '&').replace(/[\]),.;]+$/, ''));
-          if (!link.username && !link.password) links.add(link.href);
-        } catch {
-          /* ignore */
-        }
-      }
-    } else if (value && typeof value === 'object') {
-      for (const child of Object.values(value)) collect(child, depth + 1);
-    }
-  };
-  collect(data);
-  sourceLinks.set(sourceId, links);
-}
-
-/** Open a safe external link returned by a declared data source via the host link banner. */
-export async function openSourceLink(sourceId: string, urlText: string): Promise<void> {
-  let url: URL;
-  try {
-    url = new URL(urlText);
-  } catch {
-    throw new Error('Invalid source link.');
-  }
-  if (url.protocol !== 'https:' || !sourceLinks.get(String(sourceId))?.has(url.href)) {
-    throw new Error('Only links returned by this data source can be opened.');
-  }
-  const slot = document.getElementById('runtime-news');
-  if (!slot) return;
-  const link = document.createElement('a');
-  link.href = url.href;
-  link.textContent = 'Open source link';
-  link.target = '_blank';
-  link.rel = 'noopener noreferrer';
-  const dismiss = document.createElement('button');
-  dismiss.type = 'button';
-  dismiss.className = 'news-dismiss';
-  dismiss.setAttribute('aria-label', 'Dismiss source link');
-  dismiss.textContent = '×';
-  dismiss.onclick = () => slot.replaceChildren();
-  slot.replaceChildren(link, dismiss);
+  const response = await fetch(manifest.services.dataSources, {
+    method: 'POST',
+    credentials: 'omit',
+    headers: { 'Content-Type': 'application/json' },
+    body: JSON.stringify({ token: manifest.services.sourceToken, sourceId: source.id, parameters }),
+    signal: AbortSignal.timeout(20_000),
+  });
+  const json = await response.json();
+  if (!response.ok) throw new Error((json as any).error || 'External data is temporarily unavailable.');
+  return json as SourceResult<T>;
 }
 
 /** React hook for reading a declared manifest data source reactively when connected. */

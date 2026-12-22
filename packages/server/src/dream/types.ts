@@ -124,6 +124,4 @@ export interface DreamPassAResult {
 export interface DreamPassBResult {
   usage?: TraceUsage;
   modelUsed?: string;
-  probesRun: number;
-  probesMissed: number;
 }

@@ -1,10 +1,8 @@
 import { randomUUID } from 'node:crypto';
 import type { BackgroundJob, JobSteeringNote, TurnPlanPreview, TurnPlanStep } from '@briand/shared/background-jobs';
 import { detectCredentialLeak } from '@briand/shared/memory';
-import type { ModuleOverlapDraft } from '@briand/shared/module-decision';
-import { MODULE_PROPOSAL_WAIT_CODE, type ModuleProposalCheckpoint } from '@briand/shared/module-proposal';
 import { assertJobLease } from './queue.js';
-import { BackgroundJobError, boundedText, iso, type JobLease, type JobLedgerContext, type JobRow } from './types.js';
+import { BackgroundJobError, boundedText, iso, type JobLease, type JobLedgerContext } from './types.js';
 
 export function retryFailedJob(
   ctx: JobLedgerContext,
@@ -346,200 +344,16 @@ export function decideJobPlan(
   });
 }
 
-export function getModuleProposalCheckpoint(
-  ctx: JobLedgerContext,
-  owner: string,
-  id: string,
-): { job: BackgroundJob; proposal?: ModuleProposalCheckpoint } {
-  const row = ctx.row(owner, id);
-  const checkpoint = row.checkpoint ? ctx.unseal(owner, id, 'checkpoint', row.checkpoint) : undefined;
-  const proposal =
-    checkpoint && typeof checkpoint === 'object'
-      ? (checkpoint as { moduleProposal?: ModuleProposalCheckpoint }).moduleProposal
-      : undefined;
-  return { job: ctx.publicJob(row), ...(proposal ? { proposal } : {}) };
-}
-
-export function listActiveModuleProposalDrafts(ctx: JobLedgerContext, owner: string): ModuleOverlapDraft[] {
-  const rows = ctx.db
-    .prepare(
-      "SELECT * FROM background_jobs WHERE owner_did=? AND status IN ('queued','running','waiting_permission','waiting_review')",
-    )
-    .all(owner) as JobRow[];
-  const drafts: ModuleOverlapDraft[] = [];
-  for (const row of rows) {
-    if (!row.checkpoint) continue;
-    try {
-      const checkpoint = ctx.unseal(owner, row.id, 'checkpoint', row.checkpoint);
-      const proposal =
-        checkpoint && typeof checkpoint === 'object'
-          ? (checkpoint as { moduleProposal?: ModuleProposalCheckpoint }).moduleProposal
-          : undefined;
-      if (!proposal || proposal.status === 'cancelled' || proposal.status === 'use_existing') continue;
-      drafts.push({
-        proposalId: proposal.proposalId,
-        moduleUri: proposal.bundle.definition.module,
-        title: proposal.draft.title,
-        purpose: proposal.draft.purpose,
-        paths: proposal.draft.types.map(t => ({
-          name: t.name,
-          oneRecord: t.oneRecord,
-          identity: t.identity,
-          fields: t.fields.map(f => f.name),
-          units: t.fields.map(f => f.unit).filter((u): u is string => Boolean(u)),
-        })),
-      });
-    } catch {
-      /* Ignore unreadable checkpoints */
-    }
-  }
-  return drafts;
-}
-
-export function decideModuleProposal(
-  ctx: JobLedgerContext,
-  owner: string,
-  id: string,
-  expected: { proposalId: string; revision: number; proposalHash: string; contractHash: string },
-  transition: {
-    nextProposal: ModuleProposalCheckpoint;
-    nextStatus: 'waiting_review' | 'waiting_permission' | 'queued' | 'cancelled';
-    nextStage: string;
-    nextError: { code: string; message: string } | null;
-    nextResult: unknown;
-    allowedCurrentStatuses?: ReadonlyArray<ModuleProposalCheckpoint['status']>;
-    idempotentIfAlreadyImporting?: boolean;
-    idempotentIfAlreadyImported?: boolean;
-  },
-): BackgroundJob {
-  return ctx.transaction(() => {
-    const row = ctx.row(owner, id);
-    const checkpoint = (row.checkpoint ? ctx.unseal(owner, id, 'checkpoint', row.checkpoint) : {}) as Record<
-      string,
-      unknown
-    >;
-    const current = checkpoint.moduleProposal as ModuleProposalCheckpoint | undefined;
-    if (!current) {
-      throw new BackgroundJobError('This job has no pending collection proposal.', 'PROPOSAL_NOT_FOUND', 404);
-    }
-    if (
-      transition.idempotentIfAlreadyImported &&
-      current.proposalId === expected.proposalId &&
-      current.revision === expected.revision &&
-      current.contractHash === expected.contractHash &&
-      current.status === 'imported' &&
-      (row.status === 'waiting_permission' ||
-        row.status === 'queued' ||
-        row.status === 'running' ||
-        row.status === 'succeeded')
-    ) {
-      return ctx.publicJob(row);
-    }
-    if (
-      transition.idempotentIfAlreadyImporting &&
-      row.status === 'waiting_review' &&
-      current.status === 'importing' &&
-      current.proposalId === expected.proposalId &&
-      current.revision === expected.revision &&
-      current.proposalHash === expected.proposalHash &&
-      current.contractHash === expected.contractHash
-    ) {
-      return ctx.publicJob(row);
-    }
-    const allowedStatuses = transition.allowedCurrentStatuses ?? ['pending'];
-    const currentError = row.error ? ctx.unseal(owner, id, 'error', row.error) : undefined;
-    if (
-      row.status === 'waiting_review' &&
-      currentError?.code === MODULE_PROPOSAL_WAIT_CODE &&
-      current.status === 'importing' &&
-      !allowedStatuses.includes('importing')
-    ) {
-      throw new BackgroundJobError(
-        'An import of this private collection is already in progress. Finish or resume the reserved import before changing it.',
-        'PROPOSAL_IMPORT_IN_PROGRESS',
-        409,
-      );
-    }
-    if (
-      row.status !== 'waiting_review' ||
-      currentError?.code !== MODULE_PROPOSAL_WAIT_CODE ||
-      !allowedStatuses.includes(current.status) ||
-      current.proposalId !== expected.proposalId ||
-      current.revision !== expected.revision ||
-      current.proposalHash !== expected.proposalHash ||
-      current.contractHash !== expected.contractHash
-    ) {
-      throw new BackgroundJobError(
-        'This collection proposal has changed or was already decided. Reload its current state.',
-        'PROPOSAL_STALE',
-        409,
-      );
-    }
-    const nextCheckpoint = { ...checkpoint, moduleProposal: transition.nextProposal };
-    const now = ctx.now();
-    const completedAt = transition.nextStatus === 'cancelled' ? now : null;
-    const bumpAttempts = transition.nextStatus === 'queued' ? 'attempts+3' : 'max_attempts';
-    ctx.db
-      .prepare(
-        `UPDATE background_jobs
-           SET checkpoint=?, status=?, stage=?, error=?, result=?, lease_token=NULL, lease_until=NULL,
-               lease_generation=lease_generation+1, max_attempts=${bumpAttempts}, available_at=?, updated_at=?, completed_at=?
-         WHERE id=?`,
-      )
-      .run(
-        ctx.seal(owner, id, 'checkpoint', nextCheckpoint),
-        transition.nextStatus,
-        transition.nextStage,
-        transition.nextError === null ? null : ctx.seal(owner, id, 'error', transition.nextError),
-        transition.nextResult === undefined || transition.nextResult === null
-          ? null
-          : ctx.seal(owner, id, 'result', transition.nextResult),
-        now,
-        now,
-        completedAt,
-        id,
-      );
-    ctx.event({ id, owner_did: owner, status: transition.nextStatus, stage: transition.nextStage });
-    return ctx.get(owner, id);
-  });
-}
-
 export function cancelJob(ctx: JobLedgerContext, owner: string, id: string): BackgroundJob {
   return ctx.transaction(() => {
     const row = ctx.row(owner, id);
     if (['succeeded', 'failed', 'cancelled'].includes(row.status)) return ctx.publicJob(row);
-    const checkpoint = row.checkpoint
-      ? (ctx.unseal(owner, id, 'checkpoint', row.checkpoint) as Record<string, unknown>)
-      : undefined;
-    const rawProposal = checkpoint?.moduleProposal;
-    const proposal =
-      rawProposal && typeof rawProposal === 'object' && !Array.isArray(rawProposal)
-        ? (rawProposal as unknown as ModuleProposalCheckpoint)
-        : undefined;
-    if (proposal?.status === 'importing') {
-      throw new BackgroundJobError(
-        'An import of this private collection is already in progress. Wait for it to finish or resume the reserved import before cancelling.',
-        'PROPOSAL_IMPORT_IN_PROGRESS',
-        409,
-      );
-    }
     const now = ctx.now();
-    let nextCheckpointBlob = row.checkpoint;
-    if (checkpoint && proposal) {
-      const scrubbedProposal: ModuleProposalCheckpoint = {
-        ...proposal,
-        stagedRows: undefined,
-        status: 'cancelled',
-        summary: { ...proposal.summary, status: 'cancelled', updatedAt: new Date(now).toISOString() },
-        updatedAt: new Date(now).toISOString(),
-      };
-      nextCheckpointBlob = ctx.seal(owner, id, 'checkpoint', { ...checkpoint, moduleProposal: scrubbedProposal });
-    }
     ctx.db
       .prepare(
-        "UPDATE background_jobs SET checkpoint=?,status='cancelled',stage='cancelled',lease_token=NULL,lease_until=NULL,lease_generation=lease_generation+1,updated_at=?,completed_at=? WHERE id=?",
+        "UPDATE background_jobs SET status='cancelled',stage='cancelled',lease_token=NULL,lease_until=NULL,lease_generation=lease_generation+1,updated_at=?,completed_at=? WHERE id=?",
       )
-      .run(nextCheckpointBlob, now, now, id);
+      .run(now, now, id);
     ctx.event({ id, owner_did: owner, status: 'cancelled', stage: 'cancelled' });
     return ctx.get(owner, id);
   });

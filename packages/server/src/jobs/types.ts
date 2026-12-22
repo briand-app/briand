@@ -1,11 +1,6 @@
 import { createHmac } from 'node:crypto';
 import type { DatabaseSync } from 'node:sqlite';
-import type {
-  BackgroundJob,
-  BackgroundJobKind,
-  BackgroundJobStatus,
-  JobSteeringNote,
-} from '@briand/shared/background-jobs';
+import type { BackgroundJob, BackgroundJobKind, BackgroundJobStatus } from '@briand/shared/background-jobs';
 import type { OwnerChangeListeners } from '../change-feed.js';
 
 export class BackgroundJobError extends Error {
@@ -77,7 +72,6 @@ export interface JobLedgerContext {
   event(row: Pick<JobRow, 'id' | 'owner_did' | 'status' | 'stage'>): void;
   row(owner: string, id: string): JobRow;
   publicJob(row: JobRow): BackgroundJob;
-  listSteerings(owner: string, jobId: string): JobSteeringNote[];
   insert(input: EnqueueJob): JobRow;
   get(owner: string, id: string): BackgroundJob;
   referenceDigest(owner: string, reference: string): string;

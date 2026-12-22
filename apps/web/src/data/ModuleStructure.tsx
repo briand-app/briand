@@ -2,7 +2,7 @@ import { useState } from 'react';
 import { captureDescriptors, moduleParentSetup, type ModuleParentRequirement } from '@briand/shared/module-directory';
 import { ChevronRight, FileJson, Lock, Network, Users } from 'lucide-react';
 import type { ProtocolDetail, ProtocolPathDescriptor } from '@briand/shared/record-schema';
-import { resolveSchema, type JsonSchema } from './SchemaFields';
+import { resolveSchema, type JsonSchema } from '@briand/shared/json-schema';
 import { fieldShape, humanize, plural, typeLabel, usefulDescription } from '@briand/shared/record-display';
 import './records.css';
 import './directory.css';

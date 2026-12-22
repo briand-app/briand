@@ -1,16 +1,4 @@
-import {
-  createCipheriv,
-  createDecipheriv,
-  createHash,
-  hkdfSync,
-  randomBytes,
-  randomInt,
-  randomUUID,
-  timingSafeEqual,
-} from 'node:crypto';
-import { lookup as defaultDnsLookup } from 'node:dns/promises';
-import * as https from 'node:https';
-import { isIP } from 'node:net';
+import { createHash, randomBytes } from 'node:crypto';
 import { DatabaseSync, type StatementSync } from 'node:sqlite';
 import type { PortableDid } from '@enbox/dids';
 import {
@@ -18,13 +6,11 @@ import {
   buildConnectorSpiffeId,
   buildCoordinatorSpiffeId,
   connectorLineageGeneration,
-  DEFAULT_CONNECTOR_MEMORY_SCOPES,
   ownerDidHash,
   type ConnectorMemoryScope,
   type ConnectorRegistrationEntry,
 } from '@briand/shared/capability-contract';
 import { isReservedModule } from '@briand/shared/reserved-modules';
-import { ASSISTANT_PROTOCOL_URI } from '@briand/shared/protocol';
 import type {
   EnboxConnectGrant,
   SealedDelegatedSessionPayload,
@@ -32,11 +18,17 @@ import type {
   WorkloadKeySealer,
 } from './workload-sealer.js';
 import { OwnerChangeListeners } from '../change-feed.js';
-import { isBlockedEgressIp } from '../egress-guard.js';
+import {
+  defaultDnsLookupAll,
+  EgressGuardError,
+  pinnedHttpsRequest,
+  resolveSafeAddress,
+  type DnsLookupAllFn,
+  type DnsResolvedAddress,
+} from '../egress-guard.js';
 
 const CIMD_FETCH_TIMEOUT_MS = 5_000;
 const CIMD_MAX_RESPONSE_BYTES = 64 * 1024;
-const PIN_CHALLENGE_CIPHER_VERSION = 0x01;
 
 /** Scopes advertised in OAuth metadata (`scopes_supported`). Omits `offline_access` (which is still accepted when explicitly requested). */
 export const OAUTH_ADVERTISED_SCOPES = [
@@ -203,29 +195,9 @@ export interface RegisteredOAuthClient {
   createdAt: string;
 }
 
-export interface EnrollmentTransaction {
-  transactionId: string;
-  clientId: string;
-  displayName: string;
-  verifiedOrigin?: string;
-  ownerDid?: string;
-  redirectUri: string;
-  codeChallenge: string;
-  codeChallengeMethod: 'S256';
-  resource: string;
-  state?: string;
-  requestedScopes: string[];
-  pinHash: string;
-  pinAttempts: number;
-  maxPinAttempts: number;
-  status: 'pending' | 'approved' | 'exhausted' | 'expired';
-  expiresAt: string;
-  createdAt: string;
-}
-
 export type DnsLookupFn = (hostname: string) => Promise<ReadonlyArray<{ address: string; family: number }>>;
 
-export function mapCimdUrlToClientIdSlug(metadataUrl: string): string {
+function mapCimdUrlToClientIdSlug(metadataUrl: string): string {
   let parsed: URL;
   try {
     parsed = new URL(metadataUrl);
@@ -244,113 +216,37 @@ export function mapCimdUrlToClientIdSlug(metadataUrl: string): string {
   return assertValidConnectorClientId(`cimd-${hostSlug || 'client'}-${digest}`);
 }
 
-export function isPrivateOrReservedIp(ip: string): boolean {
-  return isBlockedEgressIp(ip, false);
-}
-
-function hashPin(pin: string): string {
-  return createHash('sha256').update(`enbox:wallet-pin:v1\0${pin}`).digest('hex');
-}
-
-function generateFourDigitPin(): string {
-  return randomInt(0, 10_000).toString().padStart(4, '0');
-}
-
 async function fetchPinnedHttpsJson(
   parsedUrl: URL,
-  pinnedAddress: { address: string; family: number },
+  pinnedAddress: DnsResolvedAddress,
 ): Promise<{ status: number; bodyText: string }> {
-  return new Promise((resolve, reject) => {
-    let settled = false;
-    const finishErr = (err: Error) => {
-      if (settled) return;
-      settled = true;
-      clearTimeout(timer);
-      reject(err);
-    };
-    const finishOk = (result: { status: number; bodyText: string }) => {
-      if (settled) return;
-      settled = true;
-      clearTimeout(timer);
-      resolve(result);
-    };
-
-    const req = https.request(
-      {
-        protocol: 'https:',
-        hostname: parsedUrl.hostname,
-        servername: isIP(parsedUrl.hostname) === 0 ? parsedUrl.hostname : undefined,
-        port: parsedUrl.port ? Number(parsedUrl.port) : 443,
-        path: `${parsedUrl.pathname}${parsedUrl.search}`,
-        method: 'GET',
-        headers: {
-          Accept: 'application/json',
-          'Accept-Encoding': 'identity',
-          Host: parsedUrl.host,
-        },
-        lookup: (_hostname, lookupOpts, callback) => {
-          const family = pinnedAddress.family === 6 ? 6 : 4;
-          const optsObj = typeof lookupOpts === 'object' && lookupOpts !== null ? lookupOpts : {};
-          if ('all' in optsObj && optsObj.all) {
-            callback(null, [{ address: pinnedAddress.address, family }]);
-          } else {
-            callback(null, pinnedAddress.address, family);
-          }
-        },
+  try {
+    const res = await pinnedHttpsRequest(parsedUrl, pinnedAddress, {
+      method: 'GET',
+      headers: {
+        Accept: 'application/json',
+        'Accept-Encoding': 'identity',
+        Host: parsedUrl.host,
       },
-      res => {
-        const status = res.statusCode ?? 0;
-        if (status >= 300 && status < 400) {
-          res.resume();
-          finishErr(
-            new OAuthEnrollmentError('CIMD metadata fetch rejected redirect response.', 400, 'invalid_client_metadata'),
-          );
-          return;
-        }
-        const chunks: Buffer[] = [];
-        let total = 0;
-        res.on('data', (chunk: Buffer | string) => {
-          if (settled) return;
-          const buf = Buffer.isBuffer(chunk) ? chunk : Buffer.from(chunk, 'utf8');
-          total += buf.byteLength;
-          if (total > CIMD_MAX_RESPONSE_BYTES) {
-            req.destroy();
-            finishErr(
-              new OAuthEnrollmentError('CIMD metadata document exceeds 64 KiB limit.', 400, 'invalid_client_metadata'),
-            );
-            return;
-          }
-          chunks.push(buf);
-        });
-        res.on('end', () => {
-          finishOk({
-            status,
-            bodyText: Buffer.concat(chunks, total).toString('utf8'),
-          });
-        });
-        res.on('error', err => {
-          finishErr(
-            new OAuthEnrollmentError(`CIMD metadata response error: ${err.message}`, 400, 'invalid_client_metadata'),
-          );
-        });
-      },
-    );
-
-    const timer = setTimeout(() => {
-      req.destroy();
-      finishErr(
-        new OAuthEnrollmentError('CIMD metadata fetch timed out after 5,000 ms.', 400, 'invalid_client_metadata'),
-      );
-    }, CIMD_FETCH_TIMEOUT_MS);
-    timer.unref?.();
-
-    req.on('error', err => {
-      finishErr(
-        new OAuthEnrollmentError(`CIMD metadata network error: ${err.message}`, 400, 'invalid_client_metadata'),
-      );
+      timeoutMs: CIMD_FETCH_TIMEOUT_MS,
+      rejectRedirects: true,
     });
-    req.end();
-  });
+    const bodyText = await readBoundedFetchBody(res, CIMD_MAX_RESPONSE_BYTES);
+    return { status: res.status, bodyText };
+  } catch (err) {
+    if (err instanceof OAuthEnrollmentError) throw err;
+    if (err instanceof EgressGuardError && err.code === 'REDIRECT_BLOCKED') {
+      throw new OAuthEnrollmentError('CIMD metadata fetch rejected redirect response.', 400, 'invalid_client_metadata');
+    }
+    if (err instanceof EgressGuardError && err.code === 'TIMEOUT') {
+      throw new OAuthEnrollmentError('CIMD metadata fetch timed out after 5,000 ms.', 400, 'invalid_client_metadata');
+    }
+    throw new OAuthEnrollmentError(
+      `CIMD metadata network error: ${err instanceof Error ? err.message : String(err)}`,
+      400,
+      'invalid_client_metadata',
+    );
+  }
 }
 
 async function readBoundedFetchBody(res: Response, maxBytes: number): Promise<string> {
@@ -393,19 +289,11 @@ export class WalletConnectController {
   private readonly db: DatabaseSync;
   private readonly now: () => number;
   private readonly customFetch?: typeof fetch;
-  private readonly lookupImpl: DnsLookupFn;
-  private readonly pinSealKey: Buffer;
+  private readonly lookupImpl: DnsLookupAllFn;
   private readonly insertDcrClientStmt: StatementSync;
   private readonly pruneStaleDcrClientsStmt: StatementSync;
   private readonly upsertCimdClientStmt: StatementSync;
   private readonly selectClientStmt: StatementSync;
-  private readonly insertTxStmt: StatementSync;
-  private readonly selectTxStmt: StatementSync;
-  private readonly bindTxOwnerStmt: StatementSync;
-  private readonly expireTxStmt: StatementSync;
-  private readonly updateTxPinAttemptStmt: StatementSync;
-  private readonly approveTxStmt: StatementSync;
-  private readonly pruneExpiredTxStmt: StatementSync;
   private readonly upsertConnectorStmt: StatementSync;
   private readonly selectConnectorByIdStmt: StatementSync;
   private readonly selectConnectorByClientStmt: StatementSync;
@@ -416,7 +304,6 @@ export class WalletConnectController {
     private readonly options: {
       db: DatabaseSync;
       sealer: WorkloadKeySealer;
-      pinWrappingKey?: Uint8Array | string;
       now?: () => number;
       fetchImpl?: typeof fetch;
       fetchFn?: typeof fetch;
@@ -426,18 +313,11 @@ export class WalletConnectController {
     this.db = options.db;
     this.now = options.now ?? Date.now;
     this.customFetch = options.fetchImpl ?? options.fetchFn;
-    this.lookupImpl = options.lookupImpl ?? (async (hostname: string) => defaultDnsLookup(hostname, { all: true }));
-
-    const rawWrap = options.pinWrappingKey ?? options.sealer.getMasterKeyBytes?.() ?? randomBytes(32);
-    this.pinSealKey = Buffer.from(
-      hkdfSync(
-        'sha256',
-        typeof rawWrap === 'string' ? Buffer.from(rawWrap, 'utf8') : Buffer.from(rawWrap),
-        'enbox-enrollment-pin-seal-v1',
-        'oauth_enrollment_tx:pin',
-        32,
-      ),
-    );
+    const customLookup = options.lookupImpl;
+    this.lookupImpl = customLookup
+      ? async hostname =>
+          (await customLookup(hostname)).map(r => ({ address: r.address, family: r.family === 6 ? 6 : 4 }))
+      : defaultDnsLookupAll;
 
     this.db.exec(`
       CREATE TABLE IF NOT EXISTS oauth_clients (
@@ -449,26 +329,7 @@ export class WalletConnectController {
         registration_kind TEXT NOT NULL,
         created_at TEXT NOT NULL
       );
-      CREATE TABLE IF NOT EXISTS oauth_enrollment_tx (
-        transaction_id TEXT PRIMARY KEY,
-        client_id TEXT NOT NULL,
-        display_name TEXT NOT NULL,
-        verified_origin TEXT,
-        owner_did TEXT,
-        redirect_uri TEXT NOT NULL,
-        code_challenge TEXT NOT NULL,
-        code_challenge_method TEXT NOT NULL,
-        resource TEXT NOT NULL,
-        state TEXT,
-        requested_scopes_json TEXT NOT NULL,
-        pin_hash TEXT NOT NULL,
-        sealed_pin BLOB,
-        pin_attempts INTEGER NOT NULL DEFAULT 0,
-        max_pin_attempts INTEGER NOT NULL DEFAULT 5,
-        status TEXT NOT NULL,
-        expires_at TEXT NOT NULL,
-        created_at TEXT NOT NULL
-      );
+      DROP TABLE IF EXISTS oauth_enrollment_tx;
       CREATE TABLE IF NOT EXISTS connector_entries (
         entry_id TEXT PRIMARY KEY,
         owner_did TEXT NOT NULL,
@@ -478,16 +339,6 @@ export class WalletConnectController {
         UNIQUE(owner_did, client_id)
       );
     `);
-
-    // Ensure forward migration if table existed without owner_did or sealed_pin
-    const txCols = this.db.prepare(`PRAGMA table_info(oauth_enrollment_tx)`).all() as Array<{ name: string }>;
-    const colNames = new Set(txCols.map(c => c.name));
-    if (!colNames.has('owner_did')) {
-      this.db.exec(`ALTER TABLE oauth_enrollment_tx ADD COLUMN owner_did TEXT`);
-    }
-    if (!colNames.has('sealed_pin')) {
-      this.db.exec(`ALTER TABLE oauth_enrollment_tx ADD COLUMN sealed_pin BLOB`);
-    }
 
     this.insertDcrClientStmt = this.db.prepare(`
       INSERT INTO oauth_clients (
@@ -499,7 +350,6 @@ export class WalletConnectController {
       WHERE registration_kind = 'dcr'
         AND created_at <= ?
         AND client_id NOT IN (SELECT client_id FROM connector_entries)
-        AND client_id NOT IN (SELECT client_id FROM oauth_enrollment_tx WHERE expires_at > ?)
     `);
     this.upsertCimdClientStmt = this.db.prepare(`
       INSERT INTO oauth_clients (
@@ -511,27 +361,6 @@ export class WalletConnectController {
         redirect_uris_json = excluded.redirect_uris_json
     `);
     this.selectClientStmt = this.db.prepare(`SELECT * FROM oauth_clients WHERE client_id = ?`);
-    this.insertTxStmt = this.db.prepare(`
-      INSERT INTO oauth_enrollment_tx (
-        transaction_id, client_id, display_name, verified_origin, owner_did, redirect_uri,
-        code_challenge, code_challenge_method, resource, state, requested_scopes_json,
-        pin_hash, sealed_pin, pin_attempts, max_pin_attempts, status, expires_at, created_at
-      ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, 0, 5, 'pending', ?, ?)
-    `);
-    this.selectTxStmt = this.db.prepare(`SELECT * FROM oauth_enrollment_tx WHERE transaction_id = ?`);
-    this.bindTxOwnerStmt = this.db.prepare(
-      `UPDATE oauth_enrollment_tx SET owner_did = ? WHERE transaction_id = ? AND owner_did IS NULL`,
-    );
-    this.expireTxStmt = this.db.prepare(
-      `UPDATE oauth_enrollment_tx SET status = 'expired', sealed_pin = NULL WHERE transaction_id = ?`,
-    );
-    this.updateTxPinAttemptStmt = this.db.prepare(
-      `UPDATE oauth_enrollment_tx SET pin_attempts = ?, status = ?, sealed_pin = CASE WHEN ? = 'exhausted' THEN NULL ELSE sealed_pin END WHERE transaction_id = ?`,
-    );
-    this.approveTxStmt = this.db.prepare(
-      `UPDATE oauth_enrollment_tx SET pin_attempts = ?, status = 'approved', owner_did = COALESCE(owner_did, ?), sealed_pin = NULL WHERE transaction_id = ?`,
-    );
-    this.pruneExpiredTxStmt = this.db.prepare(`DELETE FROM oauth_enrollment_tx WHERE expires_at <= ?`);
     this.upsertConnectorStmt = this.db.prepare(`
       INSERT INTO connector_entries (entry_id, owner_did, client_id, entry_json, updated_at)
       VALUES (?, ?, ?, ?, ?)
@@ -549,30 +378,6 @@ export class WalletConnectController {
     this.revokeConnectorStmt = this.db.prepare(
       `UPDATE connector_entries SET entry_json = ?, updated_at = ? WHERE entry_id = ?`,
     );
-  }
-
-  private sealPin(transactionId: string, pin: string): Buffer {
-    const iv = randomBytes(12);
-    const cipher = createCipheriv('aes-256-gcm', this.pinSealKey, iv);
-    cipher.setAAD(Buffer.from(`enrollment_pin:${transactionId}:v1`, 'utf8'));
-    const encrypted = Buffer.concat([cipher.update(Buffer.from(pin, 'utf8')), cipher.final()]);
-    return Buffer.concat([Buffer.from([PIN_CHALLENGE_CIPHER_VERSION]), iv, cipher.getAuthTag(), encrypted]);
-  }
-
-  private openSealedPin(transactionId: string, blob: Uint8Array | null): string | undefined {
-    if (!blob || blob.byteLength < 1 + 12 + 16 + 4 || blob[0] !== PIN_CHALLENGE_CIPHER_VERSION) {
-      return undefined;
-    }
-    try {
-      const bytes = Buffer.from(blob);
-      const decipher = createDecipheriv('aes-256-gcm', this.pinSealKey, bytes.subarray(1, 13));
-      decipher.setAAD(Buffer.from(`enrollment_pin:${transactionId}:v1`, 'utf8'));
-      decipher.setAuthTag(bytes.subarray(13, 29));
-      const plain = Buffer.concat([decipher.update(bytes.subarray(29)), decipher.final()]);
-      return plain.toString('utf8');
-    } catch {
-      return undefined;
-    }
   }
 
   registerDcrClient(input: {
@@ -623,7 +428,7 @@ export class WalletConnectController {
       createdAt,
     };
 
-    this.pruneStaleDcrClientsStmt.run(staleCutoff, createdAt);
+    this.pruneStaleDcrClientsStmt.run(staleCutoff);
     this.insertDcrClientStmt.run(clientId, displayName, JSON.stringify(redirectUris), createdAt);
 
     return record;
@@ -643,25 +448,23 @@ export class WalletConnectController {
         'invalid_client_metadata',
       );
     }
-    const cleanHost =
-      parsed.hostname.startsWith('[') && parsed.hostname.endsWith(']') ? parsed.hostname.slice(1, -1) : parsed.hostname;
-    if (isIP(cleanHost) !== 0 && isPrivateOrReservedIp(cleanHost)) {
-      throw new OAuthEnrollmentError(
-        'CIMD metadata_url cannot target private or loopback IP addresses.',
-        400,
-        'invalid_client_metadata',
-      );
+    let pinnedIp: DnsResolvedAddress;
+    try {
+      pinnedIp = await resolveSafeAddress(parsed, {
+        allowLoopback: false,
+        allowHttp: false,
+        dnsLookup: this.lookupImpl,
+      });
+    } catch (err) {
+      if (err instanceof EgressGuardError) {
+        throw new OAuthEnrollmentError(
+          'CIMD metadata_url resolved to a disallowed private, loopback, or reserved IP address.',
+          400,
+          'invalid_client_metadata',
+        );
+      }
+      throw err;
     }
-
-    const resolved = await this.lookupImpl(cleanHost);
-    if (!resolved.length || resolved.some(addr => isPrivateOrReservedIp(addr.address))) {
-      throw new OAuthEnrollmentError(
-        'CIMD metadata_url resolved to a disallowed private, loopback, or reserved IP address.',
-        400,
-        'invalid_client_metadata',
-      );
-    }
-    const pinnedIp = resolved[0];
 
     let statusCode: number;
     let bodyText: string;
@@ -818,325 +621,6 @@ export class WalletConnectController {
       return true;
     }
     return false;
-  }
-
-  /**
-   * Starts an enrollment transaction with a server-generated CSPRNG 4-digit PIN (`/^\d{4}$/u`).
-   * Caller-supplied PINs are NEVER accepted.
-   */
-  startEnrollmentTransaction(input: {
-    clientId: string;
-    redirectUri: string;
-    codeChallenge: string;
-    codeChallengeMethod: string;
-    resource: string;
-    state?: string;
-    requestedScopes?: string[];
-    ownerDid?: string;
-  }): EnrollmentTransaction & { generatedPin: string } {
-    const client = this.getClient(input.clientId);
-    if (!client) {
-      throw new OAuthEnrollmentError('Unknown OAuth client_id.', 400, 'invalid_client');
-    }
-    if (!matchesRegisteredRedirectUri(client.redirectUris, input.redirectUri)) {
-      throw new OAuthEnrollmentError(
-        'redirect_uri does not match registered client redirect_uris.',
-        400,
-        'invalid_redirect_uri',
-      );
-    }
-    if (input.codeChallengeMethod !== 'S256' || !input.codeChallenge || input.codeChallenge.length < 32) {
-      throw new OAuthEnrollmentError('OAuth 2.1 requires S256 PKCE code_challenge.', 400, 'invalid_request');
-    }
-    const normalizedResource = String(input.resource || '')
-      .trim()
-      .replace(/\/+$/, '');
-    let parsedResource: URL | undefined;
-    try {
-      parsedResource = new URL(normalizedResource);
-    } catch {
-      parsedResource = undefined;
-    }
-    if (!parsedResource || !normalizedResource.endsWith('/mcp')) {
-      throw new OAuthEnrollmentError('RFC 8707 resource indicator targeting /mcp is required.', 400, 'invalid_target');
-    }
-    const requestedScopes = normalizeAndValidateOAuthScopes(input.requestedScopes, {
-      fallback: MINIMAL_INITIAL_OAUTH_SCOPES,
-    });
-
-    const generatedPin = generateFourDigitPin();
-    const nowMs = this.now();
-    const createdAt = new Date(nowMs).toISOString();
-    const expiresAt = new Date(nowMs + 10 * 60_000).toISOString();
-    const transactionId = `tx-${randomUUID()}`;
-    const verifiedOrigin = client.registrationKind === 'cimd' ? client.verifiedOrigin : undefined;
-
-    const tx: EnrollmentTransaction = {
-      transactionId,
-      clientId: client.clientId,
-      displayName: client.displayName,
-      ...(verifiedOrigin ? { verifiedOrigin } : {}),
-      ...(input.ownerDid ? { ownerDid: input.ownerDid } : {}),
-      redirectUri: input.redirectUri,
-      codeChallenge: input.codeChallenge,
-      codeChallengeMethod: 'S256',
-      resource: normalizedResource,
-      ...(input.state ? { state: input.state } : {}),
-      requestedScopes,
-      pinHash: hashPin(generatedPin),
-      pinAttempts: 0,
-      maxPinAttempts: 5,
-      status: 'pending',
-      expiresAt,
-      createdAt,
-    };
-
-    this.pruneExpiredTxStmt.run(createdAt);
-    this.insertTxStmt.run(
-      tx.transactionId,
-      tx.clientId,
-      tx.displayName,
-      tx.verifiedOrigin ?? null,
-      tx.ownerDid ?? null,
-      tx.redirectUri,
-      tx.codeChallenge,
-      tx.codeChallengeMethod,
-      tx.resource,
-      tx.state ?? null,
-      JSON.stringify(tx.requestedScopes),
-      tx.pinHash,
-      this.sealPin(tx.transactionId, generatedPin),
-      tx.expiresAt,
-      tx.createdAt,
-    );
-
-    return { ...tx, generatedPin };
-  }
-
-  /**
-   * Returns the pending 4-digit CSPRNG PIN to the authenticated browser account
-   * and binds `owner_did` on the transaction so no other account can claim or approve it.
-   */
-  readChallengeForAuthenticatedOwner(
-    transactionId: string,
-    callerOwnerDid: string,
-  ): { transaction: EnrollmentTransaction; pin: string } {
-    if (!callerOwnerDid || !callerOwnerDid.startsWith('did:')) {
-      throw new OAuthEnrollmentError('Authenticated owner DID is required.', 401, 'unauthorized');
-    }
-    const row = this.selectTxStmt.get(transactionId) as Record<string, unknown> | undefined;
-    if (!row) {
-      throw new OAuthEnrollmentError('Enrollment transaction not found.', 404, 'invalid_transaction');
-    }
-    if (Date.parse(String(row.expires_at)) <= this.now()) {
-      this.expireTxStmt.run(transactionId);
-      throw new OAuthEnrollmentError('Enrollment transaction has expired.', 400, 'expired_token');
-    }
-    if (row.status !== 'pending') {
-      throw new OAuthEnrollmentError(`Enrollment transaction is already ${String(row.status)}.`, 400, 'invalid_grant');
-    }
-    const existingOwner = typeof row.owner_did === 'string' && row.owner_did ? row.owner_did : undefined;
-    if (existingOwner && existingOwner !== callerOwnerDid) {
-      throw new OAuthEnrollmentError('Enrollment transaction is bound to a different account.', 403, 'access_denied');
-    }
-    if (!existingOwner) {
-      this.bindTxOwnerStmt.run(callerOwnerDid, transactionId);
-    }
-    const pin = this.openSealedPin(transactionId, row.sealed_pin as Uint8Array | null);
-    if (!pin) {
-      throw new OAuthEnrollmentError('Enrollment PIN challenge is no longer available.', 410, 'expired_token');
-    }
-    return {
-      transaction: this.getTransaction(transactionId)!,
-      pin,
-    };
-  }
-
-  getTransaction(transactionId: string): EnrollmentTransaction | undefined {
-    const row = this.selectTxStmt.get(transactionId) as Record<string, unknown> | undefined;
-    if (!row) return undefined;
-    return {
-      transactionId: String(row.transaction_id),
-      clientId: String(row.client_id),
-      displayName: String(row.display_name),
-      ...(row.verified_origin ? { verifiedOrigin: String(row.verified_origin) } : {}),
-      ...(row.owner_did ? { ownerDid: String(row.owner_did) } : {}),
-      redirectUri: String(row.redirect_uri),
-      codeChallenge: String(row.code_challenge),
-      codeChallengeMethod: 'S256',
-      resource: String(row.resource),
-      ...(row.state ? { state: String(row.state) } : {}),
-      requestedScopes: JSON.parse(String(row.requested_scopes_json)) as string[],
-      pinHash: String(row.pin_hash),
-      pinAttempts: Number(row.pin_attempts),
-      maxPinAttempts: Number(row.max_pin_attempts),
-      status: row.status as EnrollmentTransaction['status'],
-      expiresAt: String(row.expires_at),
-      createdAt: String(row.created_at),
-    };
-  }
-
-  async approveEnrollmentTransaction(input: {
-    transactionId: string;
-    pin: string;
-    ownerDid: string;
-    allowedProtocols?: string[];
-    allowedMemoryScopes?: ConnectorMemoryScope[];
-    grantedScopes?: string[];
-    delegatedGrant?: Record<string, unknown>;
-    providerDid?: string;
-    delegatePortableDid?: PortableDid;
-    delegateGrants?: EnboxConnectGrant[];
-    sessionRevocations?: SessionRevocationEntry[];
-    dwnEndpoints?: string[];
-    scopeProtocols?: string[];
-    delegatedSession?: SealedDelegatedSessionPayload;
-  }): Promise<{
-    transaction: EnrollmentTransaction;
-    connectorEntry: ConnectorRegistrationEntry;
-  }> {
-    const tx = this.getTransaction(input.transactionId);
-    if (!tx) {
-      throw new OAuthEnrollmentError('Enrollment transaction not found.', 404, 'invalid_transaction');
-    }
-    if (Date.parse(tx.expiresAt) <= this.now()) {
-      this.expireTxStmt.run(tx.transactionId);
-      throw new OAuthEnrollmentError('Enrollment transaction has expired.', 400, 'expired_token');
-    }
-    if (tx.ownerDid && tx.ownerDid !== input.ownerDid) {
-      throw new OAuthEnrollmentError('Authenticated account does not match transaction owner.', 403, 'access_denied');
-    }
-    if (!tx.ownerDid) {
-      this.bindTxOwnerStmt.run(input.ownerDid, tx.transactionId);
-    }
-    if (tx.status === 'exhausted' || tx.pinAttempts >= tx.maxPinAttempts) {
-      throw new OAuthEnrollmentError(
-        'PIN verification budget exhausted for this enrollment transaction.',
-        429,
-        'PIN_BUDGET_EXHAUSTED',
-      );
-    }
-    if (tx.status !== 'pending') {
-      throw new OAuthEnrollmentError(`Enrollment transaction is already ${tx.status}.`, 400, 'invalid_grant');
-    }
-
-    const rawPin = String(input.pin || '');
-    const nextAttempts = tx.pinAttempts + 1;
-    const suppliedHash = Buffer.from(hashPin(rawPin), 'utf8');
-    const expectedHash = Buffer.from(tx.pinHash, 'utf8');
-    const pinValid =
-      /^\d{4}$/u.test(rawPin) &&
-      suppliedHash.length === expectedHash.length &&
-      timingSafeEqual(suppliedHash, expectedHash);
-
-    if (!pinValid) {
-      const nextStatus = nextAttempts >= tx.maxPinAttempts ? 'exhausted' : 'pending';
-      this.updateTxPinAttemptStmt.run(nextAttempts, nextStatus, nextStatus, tx.transactionId);
-      if (nextStatus === 'exhausted') {
-        throw new OAuthEnrollmentError(
-          'PIN verification budget exhausted after 5 failed attempts.',
-          429,
-          'PIN_BUDGET_EXHAUSTED',
-        );
-      }
-      throw new OAuthEnrollmentError(
-        `Invalid enrollment PIN (${tx.maxPinAttempts - nextAttempts} attempts remaining).`,
-        401,
-        'invalid_pin',
-      );
-    }
-
-    this.approveTxStmt.run(nextAttempts, input.ownerDid, tx.transactionId);
-
-    const entry = await this.upsertConnectorEntry({
-      ownerDid: input.ownerDid,
-      clientId: tx.clientId,
-      displayName: tx.displayName,
-      verifiedOrigin: tx.verifiedOrigin,
-      mode: 'upgrade',
-      allowedProtocols: input.allowedProtocols ?? [ASSISTANT_PROTOCOL_URI],
-      allowedMemoryScopes: input.allowedMemoryScopes ?? [...DEFAULT_CONNECTOR_MEMORY_SCOPES],
-      explicitMemoryScopes: input.allowedMemoryScopes !== undefined,
-      ...(input.grantedScopes ? { grantedScopes: input.grantedScopes } : {}),
-      delegatedGrant: input.delegatedGrant ?? {
-        protocol: ASSISTANT_PROTOCOL_URI,
-        scope: 'connector-delegated',
-      },
-      providerDid: input.providerDid,
-      delegatePortableDid: input.delegatePortableDid,
-      delegateGrants: input.delegateGrants,
-      sessionRevocations: input.sessionRevocations,
-      dwnEndpoints: input.dwnEndpoints,
-      scopeProtocols: input.scopeProtocols,
-      delegatedSession: input.delegatedSession,
-    });
-
-    return {
-      transaction: this.getTransaction(tx.transactionId)!,
-      connectorEntry: entry,
-    };
-  }
-
-  async approveEnrollmentWithVerifiedWalletClaim(input: {
-    transactionId: string;
-    ownerDid: string;
-    allowedProtocols?: string[];
-    allowedMemoryScopes?: ConnectorMemoryScope[];
-    grantedScopes?: string[];
-    providerDid?: string;
-    delegatePortableDid?: PortableDid;
-    delegateGrants?: EnboxConnectGrant[];
-    sessionRevocations?: SessionRevocationEntry[];
-    dwnEndpoints?: string[];
-    scopeProtocols?: string[];
-    delegatedSession?: SealedDelegatedSessionPayload;
-  }): Promise<{
-    transaction: EnrollmentTransaction;
-    connectorEntry: ConnectorRegistrationEntry;
-  }> {
-    const tx = this.getTransaction(input.transactionId);
-    if (!tx) {
-      throw new OAuthEnrollmentError('Enrollment transaction not found.', 404, 'invalid_transaction');
-    }
-    if (Date.parse(tx.expiresAt) <= this.now()) {
-      this.expireTxStmt.run(tx.transactionId);
-      throw new OAuthEnrollmentError('Enrollment transaction has expired.', 400, 'expired_token');
-    }
-    if (tx.ownerDid && tx.ownerDid !== input.ownerDid) {
-      throw new OAuthEnrollmentError('Verified wallet owner does not match transaction owner.', 403, 'access_denied');
-    }
-    if (tx.status !== 'pending') {
-      throw new OAuthEnrollmentError(`Enrollment transaction is already ${tx.status}.`, 400, 'invalid_grant');
-    }
-    this.approveTxStmt.run(tx.pinAttempts, input.ownerDid, tx.transactionId);
-
-    const entry = await this.upsertConnectorEntry({
-      ownerDid: input.ownerDid,
-      clientId: tx.clientId,
-      displayName: tx.displayName,
-      verifiedOrigin: tx.verifiedOrigin,
-      mode: 'upgrade',
-      allowedProtocols: input.allowedProtocols ?? input.scopeProtocols ?? [ASSISTANT_PROTOCOL_URI],
-      allowedMemoryScopes: input.allowedMemoryScopes ?? [...DEFAULT_CONNECTOR_MEMORY_SCOPES],
-      explicitMemoryScopes: input.allowedMemoryScopes !== undefined,
-      ...(input.grantedScopes ? { grantedScopes: input.grantedScopes } : {}),
-      delegatedGrant: {
-        protocol: ASSISTANT_PROTOCOL_URI,
-        scope: 'wallet-connect-delegated',
-      },
-      providerDid: input.providerDid,
-      delegatePortableDid: input.delegatePortableDid,
-      delegateGrants: input.delegateGrants,
-      sessionRevocations: input.sessionRevocations,
-      dwnEndpoints: input.dwnEndpoints,
-      scopeProtocols: input.scopeProtocols,
-      delegatedSession: input.delegatedSession,
-    });
-
-    return {
-      transaction: this.getTransaction(tx.transactionId)!,
-      connectorEntry: entry,
-    };
   }
 
   async upsertConnectorEntry(input: {
@@ -1332,7 +816,5 @@ export class WalletConnectController {
     return updated;
   }
 
-  close(): void {
-    this.pinSealKey.fill(0);
-  }
+  close(): void {}
 }

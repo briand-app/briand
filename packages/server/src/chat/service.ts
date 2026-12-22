@@ -1,9 +1,8 @@
 import { sanitizeAttachmentRefs } from '@briand/shared/attachments';
 import type { BackgroundDataRecord, BackgroundDataResult } from '@briand/shared/background-data';
 import type { JobProgressStep } from '@briand/shared/background-jobs';
-import { DATA_PROTOCOL_URI } from '@briand/shared/data-protocol';
+import { BRIAND_PROTOCOL_URI } from '@briand/shared/briand-protocol';
 import type { DirectoryModule } from '@briand/shared/module-directory';
-import { ASSISTANT_PROTOCOL_URI } from '@briand/shared/protocol';
 import { isRecord } from '@briand/shared/record-schema';
 import type { AssistantTurnTrace, TurnPassTrace } from '@briand/shared/traces';
 import {
@@ -17,12 +16,7 @@ import type { CaptureRunOptions } from '../capture/index.js';
 import { errorOrigin } from '../error-origin.js';
 import type { InferenceEvent, InferenceProvider, InferenceResult } from '../inference.js';
 import { isGuardedInference } from '../policy.js';
-import {
-  isDirectRecordRequest,
-  isExplicitSaveRequest,
-  isExplicitUpdateRequest,
-  watchlistCandidates,
-} from '../record-requests.js';
+import { isDirectRecordRequest, isExplicitSaveRequest, isExplicitUpdateRequest } from '../record-requests.js';
 import { writeTrace, writeTraceBestEffort } from '../trace-writer.js';
 import { draftTurnPlan, isCompoundMultiStepRequest, TURN_PLAN_WAIT_CODE } from '../turn-plan.js';
 import { withUsageScope } from '../usage-meter.js';
@@ -34,11 +28,9 @@ import {
   writeAssistantReplyIfNeeded,
   writeUserMessage,
 } from './conversation.js';
-import { runDirectWatchlistCapture } from './direct-watchlist.js';
 import { combinedWait, parentRecordRequiredResult } from './directory.js';
 import { isSimpleGeneralTurn, needsDeepReasoning, needsLiveWebLookup, validateBackgroundChat } from './intent.js';
 import { captureTurnMemories, recallTurnMemories } from './memories.js';
-import { replayModuleProposal } from './module-proposal-replay.js';
 import { reconcilePendingAppBuilds } from './pending-builds.js';
 import { buildResumeContext } from './resume.js';
 import { buildChatTools, chatToolLabel } from './tools/index.js';
@@ -323,7 +315,6 @@ export class BackgroundChatService {
     const shouldPreview =
       !state.plan &&
       !state.resumedFromWait &&
-      !state.directCaptureDone &&
       !Object.keys(state.saves ?? {}).length &&
       (input.planPreview === 'always' ||
         (input.planPreview === 'auto' &&
@@ -469,13 +460,13 @@ export class BackgroundChatService {
       Promise.all([
         skipMessageScan
           ? Promise.resolve<BackgroundDataRecord[]>([])
-          : this.workspace.capture.records(owner, ASSISTANT_PROTOCOL_URI, 'message', context),
+          : this.workspace.capture.records(owner, BRIAND_PROTOCOL_URI, 'message', context),
         skipMemoryScan
           ? Promise.resolve<BackgroundDataRecord[]>([])
-          : this.workspace.capture.records(owner, ASSISTANT_PROTOCOL_URI, 'memory', context),
+          : this.workspace.capture.records(owner, BRIAND_PROTOCOL_URI, 'memory', context),
         skipMemoryScan
           ? Promise.resolve<BackgroundDataRecord[]>([])
-          : this.workspace.capture.records(owner, DATA_PROTOCOL_URI, 'purge', context),
+          : this.workspace.capture.records(owner, BRIAND_PROTOCOL_URI, 'purge', context),
       ]),
       ensureUserMessage(),
     ]);
@@ -604,7 +595,6 @@ export class BackgroundChatService {
       noteStep,
       saveRecords,
       getDirectory,
-      refreshDirectory: fetchDirectory,
       getAccessStatus,
       getRecentModules: loaded.getRecentModules,
       recordReferenced: entry => upsertReferencedRecord(state, entry),
@@ -740,7 +730,6 @@ export class BackgroundChatService {
           assistantMessageId: state.assistantMessage.id,
           userText: input.text,
           assistantText: String(state.assistantMessage.data.content ?? ''),
-          directCaptureDone: Boolean(state.directCaptureDone),
           context,
         });
       } catch {
@@ -761,7 +750,6 @@ export class BackgroundChatService {
       .map(ref => ref.analysis?.text ?? '')
       .join('\n');
     const shouldRunPassiveCapture =
-      !state.directCaptureDone &&
       !Object.keys(state.saves ?? {}).length &&
       !input.quickCapture &&
       (Boolean(attachmentText) || !isSimpleGeneralTurn(input.text));
@@ -844,14 +832,8 @@ export class BackgroundChatService {
         await this.ensureAttachments(session);
         session.isQuickCapture = input.quickCapture === true || (!input.text.trim() && state.attachments!.length > 0);
 
-        const directWatchlistTickers =
-          !state.directCaptureDone && !session.isQuickCapture ? watchlistCandidates(input.text) : undefined;
         const needsImmediateUserWrite =
-          Boolean(directWatchlistTickers) ||
-          Object.keys(state.saves ?? {}).length > 0 ||
-          Boolean(state.moduleProposal) ||
-          Boolean(state.answer) ||
-          Boolean(state.plan);
+          Object.keys(state.saves ?? {}).length > 0 || Boolean(state.answer) || Boolean(state.plan);
         if (!state.userMessage && needsImmediateUserWrite) {
           await session.ensureUserMessage();
         }
@@ -859,39 +841,7 @@ export class BackgroundChatService {
         await this.maybePauseForPlanPreview(inference, session);
 
         const saveRecords = this.createSaveRecordsFn(session);
-        if (!state.directCaptureDone && directWatchlistTickers) {
-          await runDirectWatchlistCapture({
-            workspace: this.workspace,
-            owner,
-            input,
-            context,
-            state,
-            directWatchlistTickers,
-            saveRecords,
-            persist,
-            setPrefetchedStatus: status => {
-              session.prefetched.status = status;
-            },
-          });
-        }
-
         await this.resumePendingSaves(session, saveRecords);
-        await replayModuleProposal({
-          workspace: this.workspace,
-          owner,
-          input,
-          context,
-          state,
-          persist,
-          noteStep,
-          ensureUserMessage: session.ensureUserMessage,
-          saveRecords,
-          refreshDirectory: async () => {
-            const refreshed = await this.workspace.capture.directory(owner, context);
-            session.prefetched.directory = refreshed;
-            return refreshed;
-          },
-        });
 
         if (!state.answer) {
           await this.runInferencePass(session, inference, isNewConversation, saveRecords);

@@ -6,7 +6,7 @@ const MICROAPPS_RE = /^microapp-.*\.test\.ts$/;
 const MICROAPPS_RUNTIME_RE = /^microapp-(?:hardening|intent-checks|screenshots)\.test\.ts$/;
 const INTEGRATION_CHAT_RE =
   /^(?:background-(?:chat-|dwn|jobs)|capture-service|save-end-to-end|quick-capture|semantic-and-routines).*\.test\.ts$/;
-const INTEGRATION_MCP_RE = /^(?:background-mcp|mcp-|mint-client|memory-dream|module-proposal-workflow).*\.test\.ts$/;
+const INTEGRATION_MCP_RE = /^(?:background-mcp|mcp-|mint-client|memory-dream).*\.test\.ts$/;
 
 const CONCURRENCY = {
   'microapps-service': 3,

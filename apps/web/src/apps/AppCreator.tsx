@@ -5,7 +5,6 @@ import { MAX_APP_REQUEST_LENGTH } from '@briand/shared/personal-apps';
 import { APPS_PROTOCOL_URI } from '@briand/shared/workspace-protocol';
 import { ArrowLeft, ArrowRight, Check, LoaderCircle, Sparkles } from 'lucide-react';
 import { Modal } from '../shared/ui';
-import { useAppAb } from '../app-ab';
 import { browserBackground } from '../background-client';
 import type { AppDraft } from '../chat/types';
 import { browserData, browserProtocols } from '../enbox-client';
@@ -63,7 +62,6 @@ export default function AppCreator({
   const [selectedFeatures, setSelectedFeatures] = useState<string[]>([]);
   const [externalData, setExternalData] = useState('');
   const [interactive, setInteractive] = useState<boolean | 'auto'>(draft.appId ? 'auto' : true);
-  const [showEditCollections, setShowEditCollections] = useState(false);
   const [access, setAccess] = useState<AppAccess>(draft.appId ? 'existing' : 'automatic');
   const [allowAddedWrites, setAllowAddedWrites] = useState(false);
   const [publish, setPublish] = useState(false);
@@ -72,13 +70,6 @@ export default function AppCreator({
   const submitting = useRef(false);
   const bodyRef = useRef<HTMLDivElement>(null);
   const [draftKey] = useState(() => intentKey ?? crypto.randomUUID());
-  const ab = useAppAb();
-  const [modelVariant, setModelVariant] = useState(() => ab.activeVariant?.id ?? '');
-  const [variantTouched, setVariantTouched] = useState(false);
-
-  useEffect(() => {
-    if (!variantTouched) setModelVariant(ab.activeVariant?.id ?? '');
-  }, [ab.activeVariant?.id, variantTouched]);
 
   useEffect(() => {
     let active = true;
@@ -140,10 +131,6 @@ export default function AppCreator({
   const toggleFeature = (id: string) =>
     setSelectedFeatures(current => (current.includes(id) ? current.filter(value => value !== id) : [...current, id]));
   const addMissingParents = () => setSelected(current => [...new Set([...current, ...missing])]);
-  const handleModelVariantChange = (value: string) => {
-    setVariantTouched(true);
-    setModelVariant(value);
-  };
 
   async function build() {
     if (submitting.current || !canAdvance) return;
@@ -155,8 +142,6 @@ export default function AppCreator({
         if (browserData.getSnapshot().did !== owner) throw new Error('The connected wallet changed.');
       };
       assertOwner();
-      const selectedVariant =
-        ab.enabled && modelVariant && ab.variants.some(v => v.id === modelVariant) ? modelVariant : undefined;
       const input = buildAppJobInput({
         draft,
         selected,
@@ -168,7 +153,6 @@ export default function AppCreator({
         externalData,
         publish,
         interactive,
-        selectedVariant,
         context,
       });
       const requestId = 'app-draft:' + (await sha256Hex(JSON.stringify([draftKey, input])));
@@ -211,39 +195,37 @@ export default function AppCreator({
         draft={draft}
         bodyRef={bodyRef}
         busy={busy}
-        pending={pending}
-        loadError={loadError}
         error={error}
-        options={options}
-        optionByUri={optionByUri}
-        initialModules={initialModules}
-        selected={selected}
-        selectedUris={selectedUris}
-        addedModules={addedModules}
-        removedModules={removedModules}
-        filter={pickerFilter}
-        showEditCollections={showEditCollections}
         request={request}
-        access={access}
-        allowAddedWrites={allowAddedWrites}
-        publish={publish}
-        needsParentLabel={needsParent?.label}
-        parentLabels={parentLabels}
         canSubmitEdit={canSubmitEdit}
-        abEnabled={ab.enabled}
-        abVariants={ab.variants}
-        modelVariant={modelVariant}
-        onChangeFilter={setPickerFilter}
-        onToggleModule={toggleModule}
-        onChangeSelected={setSelected}
-        onRetryModules={() => setAttempt(n => n + 1)}
-        onToggleEditCollections={() => setShowEditCollections(v => !v)}
+        collections={{
+          options,
+          optionByUri,
+          initialModules,
+          selected,
+          selectedUris,
+          addedModules,
+          removedModules,
+          pending,
+          loadError,
+          filter: pickerFilter,
+          needsParentLabel: needsParent?.label,
+          parentLabels,
+          onChangeFilter: setPickerFilter,
+          onToggleModule: toggleModule,
+          onChangeSelected: setSelected,
+          onRetryModules: () => setAttempt(n => n + 1),
+          onAddMissingParents: addMissingParents,
+        }}
+        permissions={{
+          access,
+          allowAddedWrites,
+          publish,
+          onChangeAccess: setAccess,
+          onToggleAllowAddedWrites: () => setAllowAddedWrites(v => !v),
+          onChangePublish: setPublish,
+        }}
         onChangeRequest={setRequest}
-        onChangeAccess={setAccess}
-        onToggleAllowAddedWrites={() => setAllowAddedWrites(v => !v)}
-        onChangePublish={setPublish}
-        onChangeModelVariant={handleModelVariantChange}
-        onAddMissingParents={addMissingParents}
         onSubmit={() => void build()}
         onClose={onClose}
       />
@@ -341,13 +323,9 @@ export default function AppCreator({
               access={access}
               publish={publish}
               busy={busy}
-              abEnabled={ab.enabled}
-              abVariants={ab.variants}
-              modelVariant={modelVariant}
               onChangeStep={setStep}
               onChangeAccess={setAccess}
               onChangePublish={setPublish}
-              onChangeModelVariant={handleModelVariantChange}
             />
           )}
         </div>

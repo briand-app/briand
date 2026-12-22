@@ -106,7 +106,6 @@ export function buildTurnTrace(params: {
     ...(generationIds.length ? { generationIds } : {}),
     ...(ans?.finishReason ? { finishReason: ans.finishReason } : {}),
     ...(input.timeZone ? { userTimeZone: input.timeZone } : {}),
-    ...(input.appModelVariant ? { appModelVariant: input.appModelVariant } : {}),
     ...(state.systemPrompt ? { systemPrompt: state.systemPrompt } : {}),
     ...(state.recalledMemories?.length
       ? {

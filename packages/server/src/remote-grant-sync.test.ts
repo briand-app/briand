@@ -12,7 +12,7 @@ import { normalizeModuleRequests, processConnectedGrants } from '@enbox/auth';
 import { EnboxRpcClient } from '@enbox/dwn-clients';
 import { DataStream } from '@enbox/dwn-sdk-js';
 import { ProfileModule } from '@enbox/modules';
-import { AssistantApplication } from '@briand/shared/protocol';
+import { BriandApplication } from '@briand/shared/briand-protocol';
 import { PROTOCOL_CATALOG } from '@briand/shared/protocol-catalog';
 import { browserTypedProtocol } from '@briand/web/browser-protocols';
 import { BrowserDataClient } from '@briand/web/enbox-client';
@@ -122,7 +122,7 @@ test('syncRemoteGrants adopts owner-minted encrypted grants without another wall
     // Install base modules + encrypted Goals module on owner DWN and write an encrypted record.
     const ownerBaseApp = defineApplicationManifest({
       modules: [
-        ...AssistantApplication.modules,
+        ...BriandApplication.modules,
         { module: ProfileModule, permissions: ['read', 'write'] },
         { module: goalsTyped, permissions: ['read', 'write', 'delete'] },
       ],
@@ -137,7 +137,7 @@ test('syncRemoteGrants adopts owner-minted encrypted grants without another wall
 
     // Device B initially connects with only base modules (Assistant + Profile, NO Goals).
     const baseManifest = defineApplicationManifest({
-      modules: [...AssistantApplication.modules, { module: ProfileModule, permissions: ['read', 'write'] }],
+      modules: [...BriandApplication.modules, { module: ProfileModule, permissions: ['read', 'write'] }],
     });
     const baseApproval = await executeConnectApproval({
       agent: ownerHarness.agent,
@@ -261,7 +261,7 @@ test('revoking one device delegate preserves encrypted access on sibling device'
 
     const fullApp = defineApplicationManifest({
       modules: [
-        ...AssistantApplication.modules,
+        ...BriandApplication.modules,
         { module: ProfileModule, permissions: ['read', 'write'] },
         { module: goalsTyped, permissions: ['read', 'write'] },
       ],
@@ -287,7 +287,7 @@ test('revoking one device delegate preserves encrypted access on sibling device'
         permissionRequests: normalizeModuleRequests(
           getApplicationModuleRequests(
             defineApplicationManifest({
-              modules: [...AssistantApplication.modules, { module: ProfileModule, permissions: ['read', 'write'] }],
+              modules: [...BriandApplication.modules, { module: ProfileModule, permissions: ['read', 'write'] }],
             }),
           ),
         ),

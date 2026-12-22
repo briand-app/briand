@@ -1,79 +1,6 @@
+import { buildStoredZip } from '../../zip-archive.js';
 import { BRIAND_MARK_SVG } from '../brand.js';
 import type { ConnectorConnectionBundle } from './registry.js';
-
-function crc32Bytes(buf: Buffer): number {
-  let crc = 0xffffffff;
-  for (let i = 0; i < buf.length; i += 1) {
-    crc ^= buf[i]!;
-    for (let j = 0; j < 8; j += 1) {
-      crc = (crc >>> 1) ^ (crc & 1 ? 0xedb88320 : 0);
-    }
-  }
-  return (crc ^ 0xffffffff) >>> 0;
-}
-
-function buildStoredZipArchive(files: ReadonlyArray<{ name: string; content: Buffer }>): Buffer {
-  const localHeaders: Buffer[] = [];
-  const centralHeaders: Buffer[] = [];
-  let offset = 0;
-
-  for (const file of files) {
-    const nameBuf = Buffer.from(file.name, 'utf8');
-    const dataBuf = file.content;
-    const crc = crc32Bytes(dataBuf);
-
-    const local = Buffer.alloc(30 + nameBuf.length);
-    local.writeUInt32LE(0x04034b50, 0);
-    local.writeUInt16LE(20, 4);
-    local.writeUInt16LE(0, 6);
-    local.writeUInt16LE(0, 8);
-    local.writeUInt16LE(0, 10);
-    local.writeUInt16LE(0x56a1, 12);
-    local.writeUInt32LE(crc, 14);
-    local.writeUInt32LE(dataBuf.length, 18);
-    local.writeUInt32LE(dataBuf.length, 22);
-    local.writeUInt16LE(nameBuf.length, 26);
-    local.writeUInt16LE(0, 28);
-    nameBuf.copy(local, 30);
-
-    const central = Buffer.alloc(46 + nameBuf.length);
-    central.writeUInt32LE(0x02014b50, 0);
-    central.writeUInt16LE(20, 4);
-    central.writeUInt16LE(20, 6);
-    central.writeUInt16LE(0, 8);
-    central.writeUInt16LE(0, 10);
-    central.writeUInt16LE(0, 12);
-    central.writeUInt16LE(0x56a1, 14);
-    central.writeUInt32LE(crc, 16);
-    central.writeUInt32LE(dataBuf.length, 20);
-    central.writeUInt32LE(dataBuf.length, 24);
-    central.writeUInt16LE(nameBuf.length, 28);
-    central.writeUInt16LE(0, 30);
-    central.writeUInt16LE(0, 32);
-    central.writeUInt16LE(0, 34);
-    central.writeUInt16LE(0, 36);
-    central.writeUInt32LE(0, 38);
-    central.writeUInt32LE(offset, 42);
-    nameBuf.copy(central, 46);
-
-    localHeaders.push(local, dataBuf);
-    centralHeaders.push(central);
-    offset += local.length + dataBuf.length;
-  }
-
-  const centralSize = centralHeaders.reduce((acc, b) => acc + b.length, 0);
-  const eocd = Buffer.alloc(22);
-  eocd.writeUInt32LE(0x06054b50, 0);
-  eocd.writeUInt16LE(0, 4);
-  eocd.writeUInt16LE(0, 6);
-  eocd.writeUInt16LE(files.length, 8);
-  eocd.writeUInt16LE(files.length, 10);
-  eocd.writeUInt32LE(centralSize, 12);
-  eocd.writeUInt32LE(offset, 16);
-  eocd.writeUInt16LE(0, 20);
-
-  return Buffer.concat([...localHeaders, ...centralHeaders, eocd]);
-}
 
 function buildClaudeDesktopBridgeScript(publicMcpUrl: string): string {
   // Credential-free OAuth 2.1 PKCE stdio bridge for Claude Desktop (stores user's own tokens locally at 0600).
@@ -323,11 +250,11 @@ export function buildClaudeDesktopBundleZip(
 
   const bridgeScript = buildClaudeDesktopBridgeScript(publicMcpUrl);
 
-  return buildStoredZipArchive([
-    { name: 'manifest.json', content: Buffer.from(JSON.stringify(manifest, null, 2), 'utf8') },
-    { name: 'server/index.js', content: Buffer.from(bridgeScript, 'utf8') },
-    { name: 'icon.svg', content: Buffer.from(BRIAND_MARK_SVG, 'utf8') },
-  ]);
+  return buildStoredZip({
+    'manifest.json': JSON.stringify(manifest, null, 2),
+    'server/index.js': bridgeScript,
+    'icon.svg': BRIAND_MARK_SVG,
+  });
 }
 
 export function buildPublicOAuthSetupBundle(baseUrl: string): ConnectorConnectionBundle {

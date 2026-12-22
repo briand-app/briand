@@ -1,5 +1,6 @@
 import { test, expect, type Page } from '@playwright/test';
 import { mockBrowserData } from './browser-data-mock';
+import { mockStandardApiRoutes } from './background-api-mock';
 
 const initialDate = '2026-11-09T10:00:00.000Z';
 
@@ -82,69 +83,22 @@ async function setupMemoryReviewMock(page: Page) {
   };
 
   const requests: { path: string; method: string; body: any }[] = [];
-  await page.route(
-    url => url.pathname.startsWith('/api/') || url.pathname.startsWith('/__dwn-test/'),
-    async route => {
-      const req = route.request();
-      const path = new URL(req.url()).pathname;
-      const method = req.method();
-      const body = req.postDataJSON();
-      requests.push({ path, method, body });
-      const json = (data: unknown, status = 200) =>
-        route.fulfill({ status, contentType: 'application/json', body: JSON.stringify(data) });
-
-      if (path === '/api/status') {
-        return json({
-          authenticated: true,
-          principal: 'did:jwk:browser-delegate',
-          ownerDid: 'did:jwk:user',
-          expiresAt: '2099-01-01T00:00:00Z',
-          inferenceReady: true,
-          model: 'test/provider-model',
-          serverDwnAccess: false,
-        });
-      }
-      if (path === '/__dwn-test/sync') return json({ remaining: 0 });
-      const durable = /^\/__dwn-test\/records\/([^/]+)(?:\/([^/]+))?$/.exec(path);
-      if (durable) {
-        const [, type, id] = durable;
-        const collection = records[type];
-        if (!collection) return json({ error: 'Unknown record type' }, 404);
-        if (method === 'GET') return json({ records: collection });
-        if (method === 'POST') {
-          const created = { ...body.data, id: `${type}-${collection.length + 1}` };
-          collection.push(created);
-          return json({ record: created }, 201);
-        }
-        if (method === 'PATCH') {
-          const item = collection.find(entry => entry.id === id);
-          if (!item) return json({ error: 'Not found' }, 404);
-          Object.assign(item, body.changes);
-          return json({ record: item });
-        }
-      }
-      if (path === '/__dwn-test/conversations' && method === 'GET') {
-        return json({ conversations: records.conversation });
-      }
-      const convData = /^\/__dwn-test\/conversations\/([^/]+)\/(messages|runs)$/.exec(path);
-      if (convData) {
-        const [, id, kind] = convData;
-        return json({
-          [kind]: records[kind === 'messages' ? 'message' : 'run'].filter(entry => entry.conversationId === id),
-        });
-      }
-      if (path === '/__dwn-test/memories' && method === 'GET') {
-        return json({ memories: records.memory });
-      }
+  await mockStandardApiRoutes(page, records, {
+    requests,
+    status: { model: 'test/provider-model', serverDwnAccess: false },
+    onRoute: async ({ path, method, json }) => {
       if (/^\/__dwn-test\/memories\/[^/]+$/.test(path) && method === 'DELETE') {
         const id = path.split('/').pop();
         records.memory = records.memory.filter(entry => entry.id !== id);
-        return json({ ok: true });
+        await json({ ok: true });
+        return true;
       }
-      if (path === '/__dwn-test/protocols') return json({ protocols: [] });
-      return json({ error: `Unmocked endpoint: ${method} ${path}` }, 404);
+      return false;
     },
-  );
+    onUnmatched: async ({ method, path, json }) => {
+      await json({ error: `Unmocked endpoint: ${method} ${path}` }, 404);
+    },
+  });
 
   return { records, requests };
 }

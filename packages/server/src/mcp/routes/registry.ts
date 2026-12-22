@@ -6,13 +6,13 @@ import type { InferenceAuth } from '../../inference-auth.js';
 import type { MemorySemanticIndex } from '../../memory-embeddings.js';
 import type { SafetyChecker } from '../../safety-classifier.js';
 import type { OAuthIssuer } from '../../wallet-oauth/oidc-issuer.js';
+import { MemoryMcpServer } from '../server/index.js';
 import {
   DelegatedConnectorMcpStore,
   DelegatedDwnSessionPool,
   type EnclaveDelegatedReadExecutor,
   PersistentMcpStagingStore,
-} from '../delegated-dwn-store.js';
-import { MemoryMcpServer } from '../mcp-server.js';
+} from '../stores/index.js';
 
 export interface RemoteMcpRouterOptions {
   siteOrigin?: string;

@@ -1,6 +1,7 @@
 import { sanitizeAppVerificationSummary } from '@briand/shared/app-artifacts';
 import type { AppPublicationState, BackgroundJob, TurnPlanPreview } from '@briand/shared/background-jobs';
 import { sanitizeWebSources } from '@briand/shared/web-sources';
+import { listJobSteerings } from './decisions.js';
 import { iso, type JobLedgerContext, type JobRow } from './types.js';
 
 export function projectPublicJob(ctx: JobLedgerContext, row: JobRow): BackgroundJob {
@@ -133,7 +134,7 @@ export function projectPublicJob(ctx: JobLedgerContext, row: JobRow): Background
       : undefined;
   const steerings =
     row.stage !== 'forgotten' && (row.kind === 'assistant.turn' || row.kind === 'apps.build')
-      ? ctx.listSteerings(row.owner_did, row.id)
+      ? listJobSteerings(ctx, row.owner_did, row.id)
       : [];
   const planPreview =
     row.stage !== 'forgotten' &&

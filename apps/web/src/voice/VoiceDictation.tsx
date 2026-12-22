@@ -22,7 +22,6 @@ export interface VoiceDictationProps {
   onAutoSubmit?: (text: string) => void;
   onCancelTranscript?: () => void;
   onBeforeStart?: () => void;
-  onPhaseChange?: (phase: VoiceDictationPhase) => void;
 }
 
 function formatClock(ms: number): string {
@@ -126,7 +125,6 @@ export function useVoiceDictation({
   onAutoSubmit,
   onCancelTranscript,
   onBeforeStart,
-  onPhaseChange,
 }: VoiceDictationProps) {
   const [phase, setPhase] = useState<VoiceDictationPhase>('idle');
   const [elapsedMs, setElapsedMs] = useState(0);
@@ -154,14 +152,10 @@ export function useVoiceDictation({
   onCancelTranscriptRef.current = onCancelTranscript;
   onBeforeStartRef.current = onBeforeStart;
 
-  const updatePhase = useCallback(
-    (next: VoiceDictationPhase) => {
-      phaseRef.current = next;
-      setPhase(next);
-      onPhaseChange?.(next);
-    },
-    [onPhaseChange],
-  );
+  const updatePhase = useCallback((next: VoiceDictationPhase) => {
+    phaseRef.current = next;
+    setPhase(next);
+  }, []);
 
   const cancel = useCallback(() => {
     const wasActive = phaseRef.current !== 'idle';

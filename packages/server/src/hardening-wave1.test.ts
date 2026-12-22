@@ -18,7 +18,7 @@ import { FleetLedger } from './fleet-ledger.js';
 import type { MachineProvisioner } from './machine-provisioner.js';
 import { InferenceAuth } from './inference-auth.js';
 import type { InferenceProvider } from './inference.js';
-import { MemoryMcpError, MemoryMcpServer } from './mcp/mcp-server.js';
+import { MemoryMcpError, MemoryMcpServer } from './mcp/server/index.js';
 import { InMemoryMcpStore } from './test-support/in-memory-mcp-store.js';
 import { GuardedInferenceProvider } from './policy.js';
 import { SafetyClassifier } from './safety-classifier.js';
@@ -437,7 +437,7 @@ test('poison schedule & outbox rows are isolated and interrupted runner shutdown
     ledger.upsertSchedule({
       ownerDid: 'did:dht:poison',
       id: 'poison-sched',
-      kind: 'apps.refresh',
+      kind: 'routine.run',
       title: 'Poison',
       input: {},
       intervalMs: 60_000,
@@ -446,7 +446,7 @@ test('poison schedule & outbox rows are isolated and interrupted runner shutdown
     ledger.upsertSchedule({
       ownerDid: 'did:dht:healthy',
       id: 'good-sched',
-      kind: 'apps.refresh',
+      kind: 'routine.run',
       title: 'Good',
       input: {},
       intervalMs: 60_000,
@@ -502,8 +502,8 @@ test('poison schedule & outbox rows are isolated and interrupted runner shutdown
       if (i === 0) cancelTargetId = enqueued.id;
     }
     ledger.complete(l2, {}, [
-      { kind: 'apps.suggest', title: 'First followup', input: { modules: [] }, idempotencyKey: 'fup-1' },
-      { kind: 'apps.suggest', title: 'Good followup', input: { modules: [] }, idempotencyKey: 'good-fup' },
+      { kind: 'memory.propose', title: 'First followup', input: { modules: [] }, idempotencyKey: 'fup-1' },
+      { kind: 'memory.propose', title: 'Good followup', input: { modules: [] }, idempotencyKey: 'good-fup' },
     ]);
     ledger.cancel('did:dht:bob', cancelTargetId);
     const processed = ledger.enqueuePendingFollowups();

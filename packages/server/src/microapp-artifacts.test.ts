@@ -1,32 +1,34 @@
 import assert from 'node:assert/strict';
-import { mkdir, mkdtemp, readFile, rm, writeFile } from 'node:fs/promises';
+import { createHash } from 'node:crypto';
+import { mkdir, mkdtemp, readdir, readFile, rm, stat, writeFile } from 'node:fs/promises';
+import type { AddressInfo } from 'node:net';
 import { tmpdir } from 'node:os';
 import { join } from 'node:path';
-import { gunzipSync, inflateSync } from 'node:zlib';
 import test from 'node:test';
-import { createHash } from 'node:crypto';
+import { MICROAPP_TEMPLATE_DIR } from '@briand/microapp-runtime';
+import { deletePreviewRecord, writePreviewRecord } from '@briand/microapp-runtime/preview-records';
+import {
+  normalizeRecordForSchema,
+  prepareForwardCompatiblePatch,
+  validateBriandRefs,
+} from '@briand/microapp-runtime/record-normalize';
+import type { AppBuildPackage } from '@briand/shared/app-artifacts';
 import {
   findModule,
   isPlatformModule,
   moduleDirectory,
   moduleFingerprintSource,
 } from '@briand/shared/module-directory';
-import { canonicalJson, protocolPaths, SYNTHETIC_CID_RE, type ProtocolBundle } from '@briand/shared/record-schema';
-import {
-  normalizeRecordForSchema,
-  prepareForwardCompatiblePatch,
-  validateBriandRefs,
-} from '@briand/microapp-runtime/record-normalize';
-import { deletePreviewRecord, writePreviewRecord } from '@briand/microapp-runtime/preview-records';
-import { MICROAPP_TEMPLATE_DIR } from '@briand/microapp-runtime';
-import { PUBLIC_KEYLESS_SERVICES } from '@briand/shared/public-services';
 import { reachableAppPaths } from '@briand/shared/personal-apps';
-import { validateImportedSchema } from './schema-validation.js';
-import type { AppBuildPackage } from '@briand/shared/app-artifacts';
-import { WorkerSandboxManager } from './worker-sandbox.js';
-import { sourceArchiveZip } from './zip-archive.js';
+import { PUBLIC_KEYLESS_SERVICES } from '@briand/shared/public-services';
+import { canonicalJson, protocolPaths, type ProtocolBundle } from '@briand/shared/record-schema';
+import { startBuilderServer } from './builder-machine-main.js';
 import { MicroAppArtifactStore, MicroAppBuildError } from './microapp-artifacts.js';
-import { releaseFile, upgradeHostedShell } from './published-wallet-origin.js';
+import { validateImportedSchema } from './schema-validation.js';
+import { WorkerSandboxManager } from './worker-sandbox.js';
+import { buildStoredZip } from './zip-archive.js';
+
+const SYNTHETIC_CID_RE = /^bafyrei[a-z2-7]{52}$/;
 
 const WATCHLISTS_BUNDLE = findModule('stock-watchlists')!.bundle;
 const WATCHLISTS_URI = WATCHLISTS_BUNDLE.definition.module;
@@ -107,12 +109,16 @@ test('all buildable catalog modules fit a real portable app and its encrypted ve
         }
       }
     }
-    assert.equal(sourceArchiveZip(artifact.sourceArchive).readUInt32LE(0), 0x04034b50);
-    assert.ok(
-      Buffer.byteLength(
-        JSON.stringify({ ...input.manifest, sourceArchive: artifact.sourceArchive, source: input.source }),
-      ) < 430_000,
-    );
+    const zip = await store.buildSourceZip(input);
+    assert.equal(zip.readUInt32LE(0), 0x04034b50);
+    // buildStoredZip accepts both UTF-8 strings and Uint8Array entries while rejecting traversal paths.
+    const mixedZip = buildStoredZip({
+      'manifest.json': '{"ok":true}',
+      'bin/data.bin': new Uint8Array([1, 2, 3, 4]),
+    });
+    assert.equal(mixedZip.readUInt32LE(0), 0x04034b50);
+    assert.throws(() => buildStoredZip({ '../escape.txt': 'x' }), /Invalid ZIP/);
+    assert.throws(() => buildStoredZip({ '/abs.txt': 'x' }), /Invalid ZIP/);
   } finally {
     await rm(dir, { recursive: true, force: true });
   }
@@ -234,7 +240,7 @@ test('micro-app builds are real static bundles with portable source and immutabl
     assert.ok(artifact.files.some(file => file.path === 'sw.js' && file.size > 1000));
     assert.equal((await store.build(input)).digest, artifact.digest);
     assert.equal((await store.read(input.manifest.appId, artifact.versionId)).versionId, artifact.versionId);
-    const source = JSON.parse(gunzipSync(Buffer.from(artifact.sourceArchive, 'base64')).toString('utf8'));
+    const source = await store.buildSourceFiles(input);
     assert.equal(source['src/App.tsx'], input.source.tsx);
     assert.ok(source['package-lock.json']);
     for (const path of ['build-host.mjs', 'src/bootstrap.ts', 'src/sw.ts']) assert.ok(source[path], path);
@@ -247,7 +253,7 @@ test('micro-app builds are real static bundles with portable source and immutabl
       Buffer.from(artifact.files.find(file => file.path === 'manifest.json')!.data, 'base64').toString('utf8'),
     );
     assert.equal(manifest.ownerDid, undefined);
-    // Top-level metadata.agentGuidance is stripped from published modules.json and sourceArchive
+    // Top-level metadata.agentGuidance is stripped from published modules.json and on-demand source exports
     // while keeping title/description, and metadata is removed completely if agentGuidance was its only key.
     const withGuidanceInput = {
       ...input,
@@ -268,10 +274,8 @@ test('micro-app builds are real static bundles with portable source and immutabl
     );
     assert.deepEqual(builtModules[0].definition.metadata, { title: 'Watchlist', description: 'Track holdings.' });
     if (builtModules[1]) assert.equal(builtModules[1].definition.metadata, undefined);
-    const guidanceSource = JSON.parse(
-      gunzipSync(Buffer.from(guidanceArtifact.sourceArchive, 'base64')).toString('utf8'),
-    );
-    const archivedModules = JSON.parse(guidanceSource['modules.json']);
+    const guidanceSource = await store.buildSourceFiles(withGuidanceInput);
+    const archivedModules = JSON.parse(guidanceSource['modules.json']!);
     assert.deepEqual(archivedModules[0].definition.metadata, { title: 'Watchlist', description: 'Track holdings.' });
     assert.equal('agentGuidance' in (archivedModules[0].definition.metadata ?? {}), false);
     await assert.rejects(store.read('../escape', artifact.versionId), /not found/);
@@ -447,31 +451,6 @@ test('micro-app builds are real static bundles with portable source and immutabl
           ),
       },
     });
-
-    // Past versions remain readable for preview, export and rollback. The
-    // original ten file paths/digests are retained without adding a fake sw.js.
-    const legacyVersion = 'v-' + 'b'.repeat(40);
-    const brandingOnly = new Set(['icon.svg', 'icon-192.png']);
-    const files = artifact.files.flatMap(file =>
-      file.path === 'sw.js' || brandingOnly.has(file.path)
-        ? []
-        : file.path === 'app.js'
-          ? [
-              { ...file, path: 'frame.js' },
-              { ...file, path: 'worker.js' },
-            ]
-          : [file],
-    );
-    const digest = createHash('sha256')
-      .update(canonicalJson(files.map(({ path, sha256, size }) => ({ path, sha256, size }))))
-      .digest('hex');
-    const legacyDir = join(dir, 'artifacts', artifact.appId, legacyVersion);
-    await mkdir(legacyDir);
-    await writeFile(
-      join(legacyDir, 'artifact.json'),
-      JSON.stringify({ ...artifact, files, digest, versionId: legacyVersion }),
-    );
-    assert.equal((await store.read(artifact.appId, legacyVersion)).digest, digest);
   } finally {
     await rm(dir, { recursive: true, force: true });
   }
@@ -833,13 +812,14 @@ test('microapp builds emit branded title, light/dark theme-color, valid SVG/PNG 
     assert.match(indexHtml, /<meta name="viewport" content="width=device-width,initial-scale=1">/);
     assert.doesNotMatch(indexHtml, /viewport-fit=cover/);
     assert.match(indexHtml, /<link rel="icon" type="image\/svg\+xml" href="\.\/icon\.svg">/);
-    assert.match(indexHtml, /<link rel="apple-touch-icon" sizes="192x192" href="\.\/icon-192\.png">/);
+    assert.match(indexHtml, /<link rel="apple-touch-icon" href="\.\/icon\.svg">/);
     assert.match(indexHtml, /<meta name="theme-color" content="#faf6ef" media="\(prefers-color-scheme: light\)">/);
     assert.match(indexHtml, /<meta name="theme-color" content="#14171f" media="\(prefers-color-scheme: dark\)">/);
     assert.match(indexHtml, /calc\(14px \+ env\(safe-area-inset-bottom,0px\)\)/);
     // Keep microapps opening in the real browser (no standalone PWA chrome removal or split iOS storage).
     assert.doesNotMatch(indexHtml, /apple-mobile-web-app-capable|rel="manifest"/);
     assert.equal(byPath.has('manifest.webmanifest'), false);
+    assert.equal(byPath.has('icon-192.png'), false);
     assert.equal(byPath.has('icon-512.png'), false);
 
     // App bundle passes the branded app icon to BrowserConnectHandler (avoiding 404 /favicon.ico).
@@ -854,76 +834,10 @@ test('microapp builds emit branded title, light/dark theme-color, valid SVG/PNG 
     assert.match(svg, />MR</);
     assert.doesNotMatch(svg, /<script/i);
 
-    // Verify real PNG magic signature, IHDR dimensions, and zlib IDAT payload for 192x192 apple-touch-icon.
-    const pngSig = Buffer.from([0x89, 0x50, 0x4e, 0x47, 0x0d, 0x0a, 0x1a, 0x0a]);
-    const png = byPath.get('icon-192.png')!;
-    assert.ok(png.subarray(0, 8).equals(pngSig), 'icon-192.png must start with valid PNG signature');
-    assert.equal(png.subarray(12, 16).toString('ascii'), 'IHDR');
-    assert.equal(png.readUInt32BE(16), 192);
-    assert.equal(png.readUInt32BE(20), 192);
-    const idatLen = png.readUInt32BE(33);
-    assert.equal(png.subarray(37, 41).toString('ascii'), 'IDAT');
-    const rawPixels = inflateSync(png.subarray(41, 41 + idatLen));
-    assert.equal(rawPixels.length, 192 * (1 + 192 * 4));
-
-    // Service worker precaches the generated app icons.
+    // Service worker precaches the generated SVG app icon.
     const sw = byPath.get('sw.js')!.toString('utf8');
     assert.match(sw, /icon\.svg/);
-    assert.match(sw, /icon-192\.png/);
-
-    // upgradeHostedShell rebuilds legacy shell with icon.svg + icon-192.png and preserves user assets byte-for-byte.
-    const legacyShellInput = artifact.files
-      .filter(file => !['sw.js', 'icon.svg', 'icon-192.png'].includes(file.path))
-      .map(file =>
-        releaseFile(
-          file.path,
-          file.path === 'index.html'
-            ? Buffer.from('<!doctype html><script src="./host.js" defer></script>')
-            : Buffer.from(file.data, 'base64'),
-        ),
-      );
-    const upgraded = await upgradeHostedShell(legacyShellInput);
-    assert.ok(upgraded.some(file => file.path === 'icon.svg'));
-    assert.ok(upgraded.some(file => file.path === 'icon-192.png'));
-    assert.deepEqual(upgraded.find(file => file.path === 'app.js')!.data, byPath.get('app.js'));
-
-    // Backward compatibility: pre-icon 10-file artifacts stored on disk still pass store.read() integrity checks.
-    const legacyAppId = 'app-legacy-pre-icon';
-    const legacyVersionId = `v-${'9'.repeat(40)}`;
-    const legacyFiles = [
-      'index.html',
-      'host.js',
-      'app.js',
-      'validator.js',
-      'manifest.json',
-      'modules.json',
-      'fixtures.json',
-      'styles.css',
-      'sw.js',
-      '_headers',
-    ].map(name => {
-      const data = Buffer.from(`legacy-${name}`);
-      return {
-        path: name,
-        sha256: createHash('sha256').update(data).digest('hex'),
-        size: data.length,
-        data: data.toString('base64'),
-      };
-    });
-    const legacyArtifact = {
-      appId: legacyAppId,
-      versionId: legacyVersionId,
-      digest: createHash('sha256')
-        .update(canonicalJson(legacyFiles.map(({ path, sha256, size }) => ({ path, sha256, size }))))
-        .digest('hex'),
-      files: legacyFiles,
-      sourceArchive: 'legacy',
-    };
-    const legacyDir = join(dir, 'artifacts', legacyAppId, legacyVersionId);
-    await mkdir(legacyDir, { recursive: true });
-    await writeFile(join(legacyDir, 'artifact.json'), JSON.stringify(legacyArtifact));
-    const readLegacy = await store.read(legacyAppId, legacyVersionId);
-    assert.equal(readLegacy.digest, legacyArtifact.digest);
+    assert.doesNotMatch(sw, /icon-192\.png/);
   } finally {
     await rm(dir, { recursive: true, force: true });
   }
@@ -1294,7 +1208,7 @@ test('Step 7 (Topics 6B, 8, 9): CID fixtures, cross-module RecordReference joins
       /cannot reference this record itself/,
     );
 
-    // 5. Preview mutations generate valid base32lower CIDv1 IDs and support cascading delete.
+    // 5. Preview mutations generate valid base32lower CIDv1 IDs and delete target preview rows.
     const demoStore: Record<string, any[]> = structuredClone(fixtures);
     const created = writePreviewRecord(
       demoStore,
@@ -1315,13 +1229,9 @@ test('Step 7 (Topics 6B, 8, 9): CID fixtures, cross-module RecordReference joins
       },
     );
     assert.match(createdChild.recordId, SYNTHETIC_CID_RE);
-    deletePreviewRecord(demoStore, goals.definition.module, { path: 'goal', immutable: false }, created.recordId, true);
+    deletePreviewRecord(demoStore, goals.definition.module, { path: 'goal', immutable: false }, created.recordId);
     assert.equal(
       demoStore[`${goals.definition.module}#goal`].some(r => r.id === created.recordId),
-      false,
-    );
-    assert.equal(
-      demoStore[`${goals.definition.module}#goal/progress`].some(r => r.id === createdChild.recordId),
       false,
     );
   } finally {
@@ -1375,5 +1285,222 @@ test('template/build.mjs CURATED_PUBLIC_SERVICE_HOSTS stays in sync with PUBLIC_
       expectedExactHosts.has(host),
       `CURATED_PUBLIC_SERVICE_HOSTS entry "${host}" in template/build.mjs is not backed by PUBLIC_KEYLESS_SERVICES`,
     );
+  }
+});
+
+test('stored artifact reader accepts predecessor 12-file layout (icon.svg + icon-192.png) while new and remote builds strictly enforce the 11-file SVG-only layout', async () => {
+  const dir = await mkdtemp(join(tmpdir(), 'briand-artifact-predecessor-'));
+  const artifactsRoot = join(dir, 'artifacts');
+  const sandbox = new WorkerSandboxManager({ lotsBaseDir: join(dir, 'sandbox'), useBwrap: false });
+  const store = new MicroAppArtifactStore({ rootDir: artifactsRoot, sandbox });
+  const sha = (buf: Buffer | string) => createHash('sha256').update(buf).digest('hex');
+
+  try {
+    const input = sampleAppPackage();
+    const fresh = await store.build(input);
+    assert.equal(fresh.files.length, 11, 'new local builds strictly emit 11 SVG-only files');
+    assert.equal(
+      fresh.files.some(file => file.path === 'icon.svg'),
+      true,
+    );
+    assert.equal(
+      fresh.files.some(file => file.path === 'icon-192.png'),
+      false,
+    );
+
+    // Synthesize a valid pre-PR-#38 12-file stored artifact containing icon.svg + icon-192.png.
+    const pngBytes = Buffer.from([0x89, 0x50, 0x4e, 0x47, 0x0d, 0x0a, 0x1a, 0x0a, 0x00, 0x00, 0x00, 0x0d]);
+    const legacyFiles = [
+      ...fresh.files,
+      {
+        path: 'icon-192.png',
+        sha256: sha(pngBytes),
+        size: pngBytes.length,
+        data: pngBytes.toString('base64'),
+      },
+    ];
+    const legacyDigest = sha(canonicalJson(legacyFiles.map(({ path, sha256, size }) => ({ path, sha256, size }))));
+    const legacyVersionId = `v-${'b'.repeat(40)}`;
+    const legacyArtifact = {
+      appId: input.manifest.appId,
+      versionId: legacyVersionId,
+      digest: legacyDigest,
+      files: legacyFiles,
+      verification: fresh.verification,
+    };
+    const legacyDir = join(artifactsRoot, input.manifest.appId, legacyVersionId);
+    const legacyFile = join(legacyDir, 'artifact.json');
+    const serialized = JSON.stringify(legacyArtifact);
+    await mkdir(legacyDir, { recursive: true });
+    await writeFile(legacyFile, serialized, 'utf8');
+
+    const reopened = await store.read(input.manifest.appId, legacyVersionId);
+    assert.equal(reopened.files.length, 12);
+    assert.equal(reopened.digest, legacyDigest);
+    assert.ok(reopened.files.some(file => file.path === 'icon.svg'));
+    assert.ok(reopened.files.some(file => file.path === 'icon-192.png'));
+    assert.equal(await readFile(legacyFile, 'utf8'), serialized, 'historical artifact file is not rewritten');
+
+    // Tampered icon-192.png bytes are rejected with APP_ARTIFACT_CORRUPT.
+    const tamperedBytes = Buffer.from([0x89, 0x50, 0x4e, 0x47, 0xff]);
+    const tamperedArtifact = {
+      ...legacyArtifact,
+      files: legacyFiles.map(file =>
+        file.path === 'icon-192.png' ? { ...file, data: tamperedBytes.toString('base64') } : file,
+      ),
+    };
+    await writeFile(legacyFile, JSON.stringify(tamperedArtifact), 'utf8');
+    await assert.rejects(
+      store.read(input.manifest.appId, legacyVersionId),
+      (err: unknown) => err instanceof MicroAppBuildError && err.code === 'APP_ARTIFACT_CORRUPT',
+    );
+
+    // An arbitrary extra 12th file (not icon-192.png) is rejected even with valid sha/digest.
+    const rogueFiles = [
+      ...fresh.files,
+      { path: 'rogue.js', sha256: sha(pngBytes), size: pngBytes.length, data: pngBytes.toString('base64') },
+    ];
+    const rogueArtifact = {
+      ...legacyArtifact,
+      files: rogueFiles,
+      digest: sha(canonicalJson(rogueFiles.map(({ path, sha256, size }) => ({ path, sha256, size })))),
+    };
+    await writeFile(legacyFile, JSON.stringify(rogueArtifact), 'utf8');
+    await assert.rejects(
+      store.read(input.manifest.appId, legacyVersionId),
+      (err: unknown) => err instanceof MicroAppBuildError && err.code === 'APP_ARTIFACT_CORRUPT',
+    );
+
+    // Remote builder validation strictly rejects a 12-file response for new builds.
+    const remoteStore = new MicroAppArtifactStore({
+      rootDir: join(dir, 'remote-artifacts'),
+      sandbox,
+      remoteBuilderUrl: 'http://builder.internal/build',
+      remoteBuilderFetch: async () =>
+        new Response(
+          JSON.stringify({
+            ok: true,
+            artifact: {
+              ...legacyArtifact,
+              versionId: fresh.versionId,
+              verification: {
+                status: 'verified',
+                structuralPassed: true,
+                requiredViews: ['desktop', 'mobile'],
+                requestedCheckIds: [],
+                executedCheckIds: [],
+                passedCheckIds: [],
+                failedChecks: [],
+                timedOut: false,
+              },
+            },
+          }),
+          { status: 200, headers: { 'Content-Type': 'application/json' } },
+        ),
+    });
+    await assert.rejects(
+      remoteStore.build(input),
+      (err: unknown) => err instanceof MicroAppBuildError && err.code === 'APP_ARTIFACT_CORRUPT',
+    );
+  } finally {
+    await rm(dir, { recursive: true, force: true });
+  }
+});
+
+test('remote builder server leaves zero retained artifact bytes on disk across distinct builds and coalesces concurrent identical builds', async () => {
+  const dir = await mkdtemp(join(tmpdir(), 'briand-builder-disk-budget-'));
+  const builderRoot = join(dir, 'builder');
+  const countDiskBytes = async (root: string): Promise<{ files: number; bytes: number }> => {
+    let files = 0;
+    let bytes = 0;
+    const walk = async (current: string) => {
+      let entries;
+      try {
+        entries = await readdir(current, { withFileTypes: true });
+      } catch (err) {
+        if ((err as NodeJS.ErrnoException).code === 'ENOENT') return;
+        throw err;
+      }
+      for (const entry of entries) {
+        const full = join(current, entry.name);
+        if (entry.isDirectory()) {
+          await walk(full);
+        } else {
+          files++;
+          bytes += (await stat(full)).size;
+        }
+      }
+    };
+    await walk(root);
+    return { files, bytes };
+  };
+
+  const server = await startBuilderServer(
+    { HOST: '127.0.0.1', PORT: '0', ENBOX_CAPTURE_PREVIEWS: 'false' },
+    { rootDir: builderRoot },
+  );
+  try {
+    const port = (server.address() as AddressInfo).port;
+    const buildRemote = async (pkg: AppBuildPackage) => {
+      const res = await fetch(`http://127.0.0.1:${port}/build`, {
+        method: 'POST',
+        headers: { 'Content-Type': 'application/json' },
+        body: JSON.stringify(pkg),
+      });
+      assert.equal(res.status, 200);
+      const body = (await res.json()) as { ok: boolean; artifact: { versionId: string; digest: string; files: any[] } };
+      assert.equal(body.ok, true);
+      assert.equal(body.artifact.files.length, 11);
+      return body.artifact;
+    };
+
+    const makeDistinctPkg = (idx: number): AppBuildPackage => {
+      const pkg = sampleAppPackage();
+      pkg.manifest = { ...pkg.manifest, appId: `app-builder-bound-${idx}` };
+      pkg.source = {
+        ...pkg.source,
+        tsx: pkg.source.tsx.replace('My watchlist', `Watchlist Build ${idx}`),
+      };
+      return pkg;
+    };
+
+    // 1. Multiple distinct builds leave strictly 0 files / 0 bytes on disk after completion.
+    const versions = new Set<string>();
+    for (let i = 1; i <= 3; i++) {
+      const built = await buildRemote(makeDistinctPkg(i));
+      versions.add(built.versionId);
+      const usage = await countDiskBytes(builderRoot);
+      assert.deepEqual(usage, { files: 0, bytes: 0 }, `builder must retain 0 bytes after distinct build #${i}`);
+    }
+    assert.equal(versions.size, 3);
+
+    // 2. Concurrent identical builds coalesce cleanly and still leave 0 bytes on disk.
+    const sharedPkg = makeDistinctPkg(99);
+    const [a, b] = await Promise.all([buildRemote(sharedPkg), buildRemote(sharedPkg)]);
+    assert.equal(a.versionId, b.versionId);
+    assert.equal(a.digest, b.digest);
+    assert.deepEqual(await countDiskBytes(builderRoot), { files: 0, bytes: 0 });
+
+    // 3. Direct coalescing proof: ephemeral store invokes sandbox exactly once for two concurrent identical builds.
+    let sandboxRuns = 0;
+    const sandbox = new WorkerSandboxManager({ lotsBaseDir: join(dir, 'ephemeral-lots'), useBwrap: false });
+    const origRun = sandbox.runLotCommand.bind(sandbox);
+    sandbox.runLotCommand = async (...args) => {
+      sandboxRuns++;
+      return origRun(...args);
+    };
+    const ephemeralRoot = join(dir, 'ephemeral-apps');
+    const ephemeralStore = new MicroAppArtifactStore({
+      rootDir: ephemeralRoot,
+      sandbox,
+      ephemeralArtifacts: true,
+    });
+    const [c1, c2] = await Promise.all([ephemeralStore.build(sharedPkg), ephemeralStore.build(sharedPkg)]);
+    assert.equal(sandboxRuns, 1, 'concurrent identical builds must coalesce into a single sandbox run');
+    assert.equal(c1.digest, c2.digest);
+    assert.deepEqual(await countDiskBytes(ephemeralRoot), { files: 0, bytes: 0 });
+  } finally {
+    await new Promise<void>(resolve => server.close(() => resolve()));
+    await rm(dir, { recursive: true, force: true });
   }
 });

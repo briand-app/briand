@@ -1,6 +1,7 @@
-import { useState, type RefObject } from 'react';
+import { useRef, useState, type RefObject } from 'react';
 import { BriandMark, BriandWordmark } from '../shared/BriandMark';
 import { ThemeToggle } from '../shared/ThemeToggle';
+import { useFocusTrap } from '../shared/ui';
 import {
   BookOpen,
   ChevronRight,
@@ -142,36 +143,22 @@ export function Sidebar({
   onWallet(): void;
 }) {
   const [filter, setFilter] = useState('');
+  const sidebarRef = useRef<HTMLElement>(null);
+  useFocusTrap(sidebarRef, {
+    active: open,
+    onEscape: onClose,
+    autoFocus: false,
+    restoreFocus: false,
+    stopEscapePropagation: false,
+  });
   const shown = conversations.filter(c => c.title.toLowerCase().includes(filter.trim().toLowerCase()));
 
   return (
     <aside
+      ref={sidebarRef}
       id="workspace-sidebar"
       className={`sidebar ${open ? 'sidebar-open' : ''}`}
       {...(open ? { role: 'dialog', 'aria-modal': true, 'aria-label': 'Navigation' } : {})}
-      onKeyDown={event => {
-        if (!open) return;
-        if (event.key === 'Escape') {
-          onClose();
-          return;
-        }
-        if (event.key !== 'Tab') return;
-        const controls = [
-          ...event.currentTarget.querySelectorAll<HTMLElement>(
-            'button:enabled, a[href], input:enabled, textarea:enabled, select:enabled, summary, [tabindex="0"]',
-          ),
-        ].filter(node => node.getClientRects().length > 0);
-        if (!controls.length) return;
-        const first = controls[0],
-          last = controls[controls.length - 1];
-        if (event.shiftKey && document.activeElement === first) {
-          event.preventDefault();
-          last.focus();
-        } else if (!event.shiftKey && document.activeElement === last) {
-          event.preventDefault();
-          first.focus();
-        }
-      }}
     >
       {open && (
         <button

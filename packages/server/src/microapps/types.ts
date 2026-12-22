@@ -5,7 +5,6 @@ import type {
   AppVerificationSummary,
   RuntimeModuleBundle,
 } from '@briand/shared/app-artifacts';
-import type { AppModelVariant } from '@briand/shared/app-model-variants';
 import type { DirectoryModule } from '@briand/shared/module-directory';
 import type {
   AppBuildInput,
@@ -21,7 +20,6 @@ import type { JobExecutionContext } from '../background-job-runner.js';
 import type { BackgroundWorkspace } from '../background-workspace.js';
 import type { InferenceTool } from '../inference.js';
 import type { AppDesign, AppWorkflow } from '../microapp-planning.js';
-import { sumUsage } from '../openrouter-http.js';
 
 export interface AppPublication {
   url: string;
@@ -52,7 +50,6 @@ export interface MicroAppServiceOptions {
   dataSources?: AppDataSources;
   dataSourceUrl?: string;
   searchTools?: () => readonly InferenceTool[];
-  appModelVariants?: readonly AppModelVariant[];
 }
 
 export interface MutateAppRecordOptions {
@@ -80,7 +77,6 @@ export interface MicroAppStore {
     merge: (existing: PersonalApp | undefined) => T,
     options?: MutateAppRecordOptions,
   ): Promise<T>;
-  resolveVariant(id?: string): AppModelVariant | undefined;
   versions(owner: string, appId: string): Promise<PersonalAppVersion[]>;
   artifact(owner: string, appId: string, versionId: string): Promise<AppArtifact>;
   unpublish(owner: string, appId: string, signal?: AbortSignal): Promise<void>;
@@ -158,7 +154,6 @@ export interface BuildRuntimeContext {
   context: JobExecutionContext;
   workspace: BackgroundWorkspace;
   options: MicroAppServiceOptions;
-  variant: AppModelVariant | undefined;
   buildModels: BuildModels;
   directory: DirectoryModule[];
   selected: DirectoryModule[];
@@ -201,8 +196,6 @@ const INFRA_BUILD_CODES = new Set([
 ]);
 
 export const hash = (value: string) => createHash('sha256').update(value).digest('hex');
-
-export const sumUsageList = sumUsage;
 
 export function trimDescription(text: string, max = 300): string {
   const cleaned = text.trim().replace(/\s+/g, ' ');

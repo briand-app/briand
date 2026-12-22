@@ -1,13 +1,31 @@
 import assert from 'node:assert/strict';
+import { mkdtemp, rm } from 'node:fs/promises';
+import { tmpdir } from 'node:os';
 import { join } from 'node:path';
 import test from 'node:test';
-import { DwnInterface, DwnPermissionGrant } from '@enbox/agent';
-import { AttachmentProtocol, ATTACHMENT_PROTOCOL_URI } from '@briand/shared/attachment-protocol';
-import { BACKGROUND_CONTEXT_ID } from '@briand/shared/workspace-protocol';
+import { DwnInterface, DwnPermissionGrant, EnboxUserAgent, executeConnectApproval } from '@enbox/agent';
+import { PlatformAgentTestHarness } from '@enbox/agent/test';
+import { defineModule } from '@enbox/api';
+import { normalizeModuleRequests } from '@enbox/auth';
+import { MAX_ATTACHMENT_BYTES } from '@briand/shared/attachments';
+import {
+  attachmentCodec,
+  BriandProtocol,
+  BRIAND_PROTOCOL_URI,
+  MAX_SESSION_DELTA_BYTES,
+} from '@briand/shared/briand-protocol';
+import { canonicalJson } from '@briand/shared/record-schema';
+import { BACKGROUND_CONTEXT_ID, internalWorkspaceBundle } from '@briand/shared/workspace-protocol';
 import { sealDelegatedSessionForMachine } from '@briand/shared/capability-contract';
 import { BackgroundDwnStore } from './background-dwn-store.js';
+import { DelegatedDwnSessionPool } from './mcp/stores/index.js';
+import { createDefaultLocalConnectorEntry } from './mcp/server/index.js';
 import { WorkerMachineRuntime } from './worker-machine-runtime.js';
-import { CANONICAL_STOCKS_PROTOCOL_URI, createBackgroundDwnHarness } from './test-support/background-dwn-harness.js';
+import {
+  CANONICAL_STOCKS_PROTOCOL_URI,
+  createBackgroundDwnHarness,
+  createInProcessDwnRpc,
+} from './test-support/background-dwn-harness.js';
 import { BrowserDataClient } from '@briand/web/enbox-client';
 
 test('nothing is asked of the DWN before a request: a lost permission is learned from the DWN refusing it', async () => {
@@ -265,7 +283,7 @@ test('the approved browser delegate is sealed to the worker without another wall
     assert.equal(
       (
         await runtime.executeBackgroundData(
-          { operation: 'check-access', module: ATTACHMENT_PROTOCOL_URI, access: 'read' },
+          { operation: 'check-access', module: BRIAND_PROTOCOL_URI, access: 'read' },
           Date.now() + 30000,
         )
       ).ready,
@@ -273,7 +291,7 @@ test('the approved browser delegate is sealed to the worker without another wall
     );
     await assert.rejects(
       runtime.executeBackgroundData(
-        { operation: 'check-access', module: ATTACHMENT_PROTOCOL_URI, access: 'delete' },
+        { operation: 'check-access', module: BRIAND_PROTOCOL_URI, access: 'delete' },
         Date.now() + 30000,
       ),
       /permission|access/i,
@@ -657,9 +675,9 @@ test('write-attachment stores encrypted binary images compatible with Attachment
     assert.equal(readBack.attachment?.mimeType, 'image/png');
     assert.deepEqual(Buffer.from(readBack.attachment!.data!, 'base64'), samplePng);
 
-    // Owner's AttachmentProtocol client can also decrypt & read it directly (matching browserAttachments.read).
+    // Owner's BriandProtocol client can also decrypt & read it directly (matching browserAttachments.read).
     const ownerRecord = await f.ownerEnbox
-      .using(AttachmentProtocol)
+      .using(BriandProtocol)
       .records.read('attachment', { from: f.owner.did.uri, filter: { recordId: first.recordId! } });
     assert.ok(ownerRecord);
     const decoded = await ownerRecord.value();
@@ -926,5 +944,285 @@ test('Step 6 (Topic 6A): native @enbox/crdt/yjs1 Notebook read/create/append/rep
   } finally {
     store.close();
     await f.close();
+  }
+});
+
+test('upgrade compatibility: wallets installed with main BriandProtocol definition pass write checks and write/read conversations and app versions without reconnecting', async () => {
+  // Exact BriandProtocol.definition from main (d02fbf1), including retired appSuggestion path.
+  const mainBriandDefinition = {
+    module: BRIAND_PROTOCOL_URI,
+    published: false,
+    types: {
+      conversation: {
+        schema: 'https://briand.app/schemas/conversation/v1',
+        dataFormats: ['application/json'],
+        encryptionRequired: true,
+      },
+      message: {
+        schema: 'https://briand.app/schemas/message/v1',
+        dataFormats: ['application/json'],
+        encryptionRequired: true,
+      },
+      memory: {
+        schema: 'https://briand.app/schemas/memory/v1',
+        dataFormats: ['application/json'],
+        encryptionRequired: true,
+      },
+      trace: {
+        schema: 'https://briand.app/schemas/trace/v1',
+        dataFormats: ['application/json'],
+        encryptionRequired: true,
+      },
+      feedback: {
+        schema: 'https://briand.app/schemas/feedback/v1',
+        dataFormats: ['application/json'],
+        encryptionRequired: true,
+      },
+      attachment: {
+        schema: 'https://briand.app/schemas/attachment/v1',
+        dataFormats: ['application/octet-stream'],
+        encryptionRequired: true,
+      },
+      session: {
+        schema: 'https://briand.app/schemas/session-anchor/v1',
+        dataFormats: ['application/json'],
+        encryptionRequired: true,
+      },
+      delta: { dataFormats: ['application/octet-stream'], encryptionRequired: true },
+      catalog: {
+        schema: 'https://briand.app/schemas/catalog/v1',
+        dataFormats: ['application/json'],
+        encryptionRequired: true,
+      },
+      opReceipt: {
+        schema: 'https://briand.app/schemas/op-receipt/v1',
+        dataFormats: ['application/json'],
+        encryptionRequired: true,
+      },
+      purge: {
+        schema: 'https://briand.app/schemas/purge/v1',
+        dataFormats: ['application/json'],
+        encryptionRequired: true,
+      },
+      policy: {
+        schema: 'https://briand.app/schemas/policy/v1',
+        dataFormats: ['application/json'],
+        encryptionRequired: true,
+      },
+      review: {
+        schema: 'https://briand.app/schemas/review/v1',
+        dataFormats: ['application/json'],
+        encryptionRequired: true,
+      },
+      receipt: {
+        schema: 'https://briand.app/schemas/receipt/v1',
+        dataFormats: ['application/json'],
+        encryptionRequired: true,
+      },
+      app: { schema: 'https://briand.app/schemas/app/v1', dataFormats: ['application/json'], encryptionRequired: true },
+      appVersion: {
+        schema: 'https://briand.app/schemas/app-version/v1',
+        dataFormats: ['application/json'],
+        encryptionRequired: true,
+      },
+      appSuggestion: {
+        schema: 'https://briand.app/schemas/app-suggestion/v1',
+        dataFormats: ['application/json'],
+        encryptionRequired: true,
+      },
+    },
+    structure: {
+      conversation: { $size: { max: 65_536 } },
+      message: { $size: { max: 1_048_576 } },
+      memory: { $size: { max: 65_536 } },
+      trace: { $size: { max: 2_097_152 }, $tags: { $allowUndefinedTags: true } },
+      feedback: { $size: { max: 65_536 }, $tags: { $allowUndefinedTags: true } },
+      attachment: {
+        $immutable: true,
+        $size: { max: attachmentCodec.maxEncodedBytesFor(MAX_ATTACHMENT_BYTES) },
+        $tags: { $allowUndefinedTags: false, uploadId: { type: 'string' as const, minLength: 16, maxLength: 128 } },
+      },
+      session: {
+        $immutable: true,
+        $size: { max: 8192 },
+        $tags: {
+          $requiredTags: ['conversationKey'],
+          $allowUndefinedTags: false,
+          conversationKey: { type: 'string' as const, minLength: 64, maxLength: 64 },
+        },
+        delta: { $immutable: true, $size: { max: MAX_SESSION_DELTA_BYTES } },
+      },
+      catalog: {
+        $size: { max: 262_144 },
+        $tags: { $requiredTags: ['key'], $allowUndefinedTags: false, key: { type: 'string' as const } },
+      },
+      opReceipt: {
+        $size: { max: 65_536 },
+        $tags: { $requiredTags: ['key'], $allowUndefinedTags: false, key: { type: 'string' as const } },
+      },
+      purge: {
+        $size: { max: 65_536 },
+        $tags: { $requiredTags: ['key'], $allowUndefinedTags: false, key: { type: 'string' as const } },
+      },
+      policy: { $size: { max: 524_288 }, $tags: { $allowUndefinedTags: true } },
+      review: { $size: { max: 524_288 }, $tags: { $allowUndefinedTags: true } },
+      receipt: { $size: { max: 524_288 }, $tags: { $allowUndefinedTags: true } },
+      app: { $size: { max: 524_288 }, $tags: { $allowUndefinedTags: true } },
+      appVersion: { $size: { max: 524_288 }, $tags: { $allowUndefinedTags: true } },
+      appSuggestion: { $size: { max: 524_288 }, $tags: { $allowUndefinedTags: true } },
+    },
+  };
+
+  assert.equal(
+    canonicalJson(BriandProtocol.definition),
+    canonicalJson(mainBriandDefinition),
+    'BriandProtocol.definition must remain byte-identical to main (d02fbf1)',
+  );
+
+  const runForInstalledDefinition = async (installedModule: ReturnType<typeof defineModule>) => {
+    const dir = await mkdtemp(join(tmpdir(), 'briand-protocol-upgrade-'));
+    const harness = await PlatformAgentTestHarness.setup({
+      agentClass: EnboxUserAgent,
+      agentStores: 'memory',
+      testDataLocation: dir,
+    });
+    await harness.createAgentDid({ publish: false });
+    const endpoint = 'https://upgrade-check.storage.test/dwn';
+    const rpc = createInProcessDwnRpc(harness);
+    harness.agent.rpc = rpc;
+    const owner = await harness.createIdentity({ name: 'Upgrade owner', publish: false, testDwnUrls: [endpoint] });
+    const approval = await executeConnectApproval({
+      agent: harness.agent,
+      providerDid: owner.did.uri,
+      transport: 'relay',
+      verifiedRequesterOrigin: 'https://briand.app',
+      request: {
+        appName: 'Briand upgrade check',
+        permissionRequests: normalizeModuleRequests([
+          { module: installedModule, permissions: ['read', 'write', 'delete'] as const },
+        ]),
+      },
+    });
+    const entry = await createDefaultLocalConnectorEntry({
+      ownerDid: owner.did.uri,
+      clientId: BACKGROUND_CONTEXT_ID,
+      allowedProtocols: [BRIAND_PROTOCOL_URI],
+    });
+    entry.entryId = BACKGROUND_CONTEXT_ID;
+    const pool = new DelegatedDwnSessionPool({
+      didResolver: harness.agent.did,
+      rpcClient: rpc,
+      backgroundWrites: true,
+      additionalModules: [{ module: BriandProtocol, permissions: ['read', 'write', 'delete'] as const }],
+    });
+    const sessionPayload = {
+      ownerDid: owner.did.uri,
+      providerDid: owner.did.uri,
+      delegatePortableDid: approval.delegatePortableDid!,
+      delegateGrants: approval.delegateGrants!,
+      sessionRevocations: approval.sessionRevocations ?? [],
+      dwnEndpoints: [endpoint],
+      scopeProtocols: [BRIAND_PROTOCOL_URI],
+      createdAt: new Date().toISOString(),
+    };
+    const store = new BackgroundDwnStore({
+      ownerDid: owner.did.uri,
+      path: join(dir, 'upgrade-outbox.sqlite'),
+      acquire: async () => {
+        const handle = await pool.acquireHandle(entry, {
+          ...sessionPayload,
+          entryId: entry.entryId,
+          clientId: entry.clientId,
+          grantGeneration: 1,
+          allowedProtocols: [BRIAND_PROTOCOL_URI],
+          allowedMemoryScopes: entry.allowedMemoryScopes,
+          sealedAt: new Date().toISOString(),
+        });
+        return { enbox: handle.enbox, allowedModules: [BRIAND_PROTOCOL_URI] };
+      },
+      resolveBundle: async uri => internalWorkspaceBundle(uri),
+    });
+    return {
+      store,
+      close: async () => {
+        store.close();
+        await pool.close();
+        await harness.closeStorage();
+        await rm(dir, { recursive: true, force: true });
+      },
+    };
+  };
+
+  // 1. Existing wallet installed from main passes write access check and writes/reads conversation + appVersion.
+  const mainModule = defineModule({
+    definition: mainBriandDefinition,
+    codecs: BriandProtocol.codecs,
+  });
+  const upgraded = await runForInstalledDefinition(mainModule);
+  try {
+    const access = await upgraded.store.execute({
+      operation: 'check-access',
+      module: BRIAND_PROTOCOL_URI,
+      access: 'write',
+    });
+    assert.equal(access.ready, true);
+
+    const convWrite = await upgraded.store.execute({
+      operation: 'commit',
+      module: BRIAND_PROTOCOL_URI,
+      path: 'conversation',
+      operationId: 'upgrade-conv-1',
+      data: { title: 'Post-upgrade chat', createdAt: '2026-12-22T00:00:00Z', updatedAt: '2026-12-22T00:00:00Z' },
+    });
+    assert.equal(convWrite.committed, true);
+    const convRead = await upgraded.store.execute({
+      operation: 'read-record',
+      module: BRIAND_PROTOCOL_URI,
+      path: 'conversation',
+      recordId: convWrite.recordId!,
+    });
+    assert.equal(convRead.record?.data.title, 'Post-upgrade chat');
+
+    const versionWrite = await upgraded.store.execute({
+      operation: 'commit',
+      module: BRIAND_PROTOCOL_URI,
+      path: 'appVersion',
+      operationId: 'upgrade-app-ver-1',
+      data: { appId: 'app-upgrade-check', versionId: `v-${'a'.repeat(40)}`, artifactDigest: 'digest-1' },
+    });
+    assert.equal(versionWrite.committed, true);
+    const versionRead = await upgraded.store.execute({
+      operation: 'read-record',
+      module: BRIAND_PROTOCOL_URI,
+      path: 'appVersion',
+      recordId: versionWrite.recordId!,
+    });
+    assert.equal(versionRead.record?.data.appId, 'app-upgrade-check');
+  } finally {
+    await upgraded.close();
+  }
+
+  // 2. Exact-definition check is preserved: a genuinely mismatched wallet definition still throws BACKGROUND_MODULE_OUTDATED.
+  const { appSuggestion: _omittedType, ...reducedTypes } = mainBriandDefinition.types;
+  const { appSuggestion: _omittedStruct, ...reducedStructure } = mainBriandDefinition.structure;
+  const { appSuggestion: _omittedCodec, ...reducedCodecs } = BriandProtocol.codecs;
+  const mismatchedModule = defineModule({
+    definition: { ...mainBriandDefinition, types: reducedTypes, structure: reducedStructure },
+    codecs: reducedCodecs,
+  });
+  const mismatched = await runForInstalledDefinition(mismatchedModule);
+  try {
+    await assert.rejects(
+      mismatched.store.execute({
+        operation: 'commit',
+        module: BRIAND_PROTOCOL_URI,
+        path: 'conversation',
+        operationId: 'mismatch-conv-1',
+        data: { title: 'Should fail' },
+      }),
+      (err: Error & { code?: string }) => err.code === 'BACKGROUND_MODULE_OUTDATED',
+    );
+  } finally {
+    await mismatched.close();
   }
 });

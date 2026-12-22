@@ -12,23 +12,30 @@ import { ConnectProvider } from '@enbox/connect';
 import { X25519 } from '@enbox/crypto';
 import { DwnMethodName, PermissionGrant } from '@enbox/dwn-sdk-js';
 import { ProfileDefinition, ProfileModule } from '@enbox/modules';
-import { ASSISTANT_PROTOCOL_URI, AssistantProtocol } from '@briand/shared/protocol';
+import {
+  BRIAND_PROTOCOL_URI as ASSISTANT_PROTOCOL_URI,
+  BriandProtocol as AssistantProtocol,
+} from '@briand/shared/briand-protocol';
 import { PROTOCOL_CATALOG } from '@briand/shared/protocol-catalog';
 import { PROFILE_PROTOCOL_URI } from '@briand/shared/module-directory';
 import { createApp } from './app.js';
 import { InferenceAuth } from './inference-auth.js';
 import { BRIAND_MEMORY_PROFILE_URI, BRIAND_PROFILE_URI } from './mcp/mcp-prompts.js';
-import { ENBOX_MCP_SERVER_INSTRUCTIONS, MemoryMcpServer, createDefaultLocalConnectorEntry } from './mcp/mcp-server.js';
+import {
+  ENBOX_MCP_SERVER_INSTRUCTIONS,
+  MemoryMcpServer,
+  createDefaultLocalConnectorEntry,
+} from './mcp/server/index.js';
 import { InMemoryMcpStore } from './test-support/in-memory-mcp-store.js';
 import { createInProcessDwnRpc } from './test-support/background-dwn-harness.js';
-import { createStubInference, generateResult } from './test-support/background-workspace-harness.js';
 import { pkceChallenge, startHttpServer } from './test-support/http-test-harness.js';
+import { createMcpFixtureInference } from './test-support/mcp-http-harness.js';
 import {
   DelegatedConnectorMcpStore,
   DelegatedDwnSessionPool,
   PersistentMcpStagingStore,
   queryProfileFromEnbox,
-} from './mcp/delegated-dwn-store.js';
+} from './mcp/stores/index.js';
 import { OAuthIssuer } from './wallet-oauth/oidc-issuer.js';
 import { buildReadOnlyConnectPermissionRequests } from './wallet-oauth/wallet-transactions.js';
 
@@ -134,13 +141,7 @@ test('E2E OAuth + real Enbox DWN: read-only Profile is surfaced across initializ
     dwnRpcClient: rpc,
     didResolver: resolver as never,
     defaultDwnEndpoints: ['https://dwn.example.test'],
-    inference: createStubInference({
-      model: 'fixture',
-      generate: async () => generateResult('{}'),
-      run: async () => {
-        throw new Error('unused');
-      },
-    }),
+    inference: createMcpFixtureInference(),
   });
   const { server, baseUrl, close: closeServer } = await startHttpServer(app);
 

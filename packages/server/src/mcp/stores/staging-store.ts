@@ -1,69 +1,22 @@
-import { createHash, randomBytes, randomUUID } from 'node:crypto';
+import { randomBytes } from 'node:crypto';
 import type { DatabaseSync, StatementSync } from 'node:sqlite';
-import { normalizeMemoryRecord, type MemoryRecord } from '@briand/shared/memory';
-import { canonicalJson } from '@briand/shared/record-schema';
-import { OwnerChangeListeners } from '../../change-feed.js';
-import {
-  MemoryMcpError,
-  computeSearchHandle,
-  normalizeSearchHandleTarget,
-  type SearchRecordHandleTarget,
-} from '../server/types.js';
-
-export type StagedVerdictStatus = 'pending' | 'confirmed' | 'dismissed';
-
-export interface StagedMemoryProposal {
-  proposalId: string;
-  ownerDid: string;
-  entryId: string;
-  actorSpiffeId: string;
-  idempotencyKey: string;
-  status: StagedVerdictStatus;
-  committedRecordId?: string;
-  verdictAt?: string;
-  memory: MemoryRecord;
-  createdAt: string;
-  updatedAt: string;
-}
+import { computeSearchHandle, normalizeSearchHandleTarget, type SearchRecordHandleTarget } from '../server/types.js';
 
 interface StagingStatements {
-  upsertProposal: StatementSync;
-  selectProposalByKey: StatementSync;
-  selectProposalById: StatementSync;
-  listProposals: StatementSync;
-  updateProposalVerdict: StatementSync;
   insertBatchKey: StatementSync;
   selectBatchKey: StatementSync;
-  upsertContinuation: StatementSync;
-  selectContinuation: StatementSync;
-  settleContinuation: StatementSync;
   upsertSearchHandle: StatementSync;
   selectSearchHandle: StatementSync;
 }
 
 function initStagingSchema(db: DatabaseSync): void {
   db.exec(`
-    CREATE TABLE IF NOT EXISTS mcp_memory_proposals (
-      proposal_id TEXT PRIMARY KEY,
-      owner_did TEXT NOT NULL,
-      entry_id TEXT NOT NULL,
-      actor_spiffe_id TEXT NOT NULL,
-      idempotency_key TEXT NOT NULL,
-      grant_generation INTEGER NOT NULL DEFAULT 0,
-      payload_digest TEXT,
-      status TEXT NOT NULL DEFAULT 'pending',
-      committed_record_id TEXT,
-      verdict_at TEXT,
-      memory_json TEXT NOT NULL,
-      created_at TEXT NOT NULL,
-      updated_at TEXT NOT NULL,
-      UNIQUE(owner_did, actor_spiffe_id, idempotency_key)
-    );
-    CREATE INDEX IF NOT EXISTS idx_mcp_proposals_owner ON mcp_memory_proposals(owner_did, status, updated_at DESC);
-
+    DROP TABLE IF EXISTS mcp_memory_proposals;
+    DROP TABLE IF EXISTS mcp_input_continuations;
     DROP TABLE IF EXISTS mcp_prepared_drafts;
     DROP TABLE IF EXISTS mcp_legacy_url_usage;
     DROP TABLE IF EXISTS mcp_legacy_telemetry_state;
+    DROP TABLE IF EXISTS mcp_owner_context;
 
     CREATE TABLE IF NOT EXISTS mcp_idempotency_keys (
       owner_did TEXT NOT NULL,
@@ -77,27 +30,6 @@ function initStagingSchema(db: DatabaseSync): void {
       PRIMARY KEY(owner_did, actor_spiffe_id, grant_generation, operation, idempotency_key)
     );
 
-    CREATE TABLE IF NOT EXISTS mcp_input_continuations (
-      continuation_key TEXT PRIMARY KEY,
-      owner_did TEXT NOT NULL,
-      actor_spiffe_id TEXT NOT NULL,
-      grant_generation INTEGER NOT NULL,
-      tool_name TEXT NOT NULL,
-      input_digest TEXT NOT NULL,
-      job_id TEXT NOT NULL,
-      decision_type TEXT NOT NULL,
-      decision_round TEXT NOT NULL,
-      status TEXT NOT NULL DEFAULT 'pending',
-      outcome_json TEXT,
-      created_at TEXT NOT NULL,
-      updated_at TEXT NOT NULL
-    );
-    CREATE INDEX IF NOT EXISTS idx_mcp_continuations_owner ON mcp_input_continuations(owner_did, actor_spiffe_id, grant_generation);
-
-    -- Earlier releases kept plaintext copies of memories, records and chats here.
-    -- Connected tools now read the owner's DWN live, so the copies are deleted.
-    DROP TABLE IF EXISTS mcp_owner_context;
-
     CREATE TABLE IF NOT EXISTS mcp_search_handles (
       handle TEXT NOT NULL,
       owner_did TEXT NOT NULL,
@@ -109,41 +41,10 @@ function initStagingSchema(db: DatabaseSync): void {
     );
     CREATE INDEX IF NOT EXISTS idx_mcp_search_handles_updated ON mcp_search_handles(updated_at);
   `);
-
-  const cols = db.prepare('PRAGMA table_info(mcp_memory_proposals)').all() as Array<{ name: string }>;
-  if (!cols.some(c => c.name === 'payload_digest')) {
-    db.exec('ALTER TABLE mcp_memory_proposals ADD COLUMN payload_digest TEXT');
-  }
-  if (!cols.some(c => c.name === 'grant_generation')) {
-    db.exec('ALTER TABLE mcp_memory_proposals ADD COLUMN grant_generation INTEGER NOT NULL DEFAULT 0');
-  }
 }
 
 function prepareStagingStatements(db: DatabaseSync): StagingStatements {
   return {
-    upsertProposal: db.prepare(`
-      INSERT INTO mcp_memory_proposals (
-        proposal_id, owner_did, entry_id, actor_spiffe_id, idempotency_key,
-        grant_generation, payload_digest,
-        status, committed_record_id, verdict_at, memory_json, created_at, updated_at
-      ) VALUES (?, ?, ?, ?, ?, ?, ?, 'pending', NULL, NULL, ?, ?, ?)
-      ON CONFLICT(owner_did, actor_spiffe_id, idempotency_key) DO NOTHING
-    `),
-    selectProposalByKey: db.prepare(`
-      SELECT * FROM mcp_memory_proposals
-      WHERE owner_did = ? AND actor_spiffe_id = ? AND idempotency_key = ?
-    `),
-    selectProposalById: db.prepare(`
-      SELECT * FROM mcp_memory_proposals WHERE owner_did = ? AND proposal_id = ?
-    `),
-    listProposals: db.prepare(`
-      SELECT * FROM mcp_memory_proposals WHERE owner_did = ? ORDER BY created_at DESC
-    `),
-    updateProposalVerdict: db.prepare(`
-      UPDATE mcp_memory_proposals
-      SET status = ?, committed_record_id = ?, verdict_at = ?, memory_json = ?, updated_at = ?
-      WHERE owner_did = ? AND proposal_id = ?
-    `),
     insertBatchKey: db.prepare(`
       INSERT INTO mcp_idempotency_keys (
         owner_did, actor_spiffe_id, grant_generation, operation, idempotency_key, payload_digest, result_json, created_at
@@ -153,27 +54,6 @@ function prepareStagingStatements(db: DatabaseSync): StagingStatements {
     selectBatchKey: db.prepare(`
       SELECT payload_digest, result_json FROM mcp_idempotency_keys
       WHERE owner_did = ? AND actor_spiffe_id = ? AND grant_generation = ? AND operation = ? AND idempotency_key = ?
-    `),
-    upsertContinuation: db.prepare(`
-      INSERT INTO mcp_input_continuations (
-        continuation_key, owner_did, actor_spiffe_id, grant_generation, tool_name,
-        input_digest, job_id, decision_type, decision_round, status, outcome_json, created_at, updated_at
-      ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, 'pending', NULL, ?, ?)
-      ON CONFLICT(continuation_key) DO UPDATE SET
-        job_id = excluded.job_id,
-        decision_type = excluded.decision_type,
-        decision_round = excluded.decision_round,
-        status = 'pending',
-        outcome_json = NULL,
-        updated_at = excluded.updated_at
-    `),
-    selectContinuation: db.prepare(`
-      SELECT * FROM mcp_input_continuations WHERE continuation_key = ?
-    `),
-    settleContinuation: db.prepare(`
-      UPDATE mcp_input_continuations
-      SET status = ?, outcome_json = ?, updated_at = ?
-      WHERE continuation_key = ?
     `),
     upsertSearchHandle: db.prepare(`
       INSERT INTO mcp_search_handles (handle, owner_did, entry_id, target_json, created_at, updated_at)
@@ -189,53 +69,11 @@ function prepareStagingStatements(db: DatabaseSync): StagingStatements {
   };
 }
 
-function assertStagedIdempotencyMatch(
-  row: Record<string, unknown>,
-  expectedDigest: string,
-  expectedGeneration: number | undefined,
-  conflictMessage: string,
-): void {
-  const storedDigest = typeof row.payload_digest === 'string' ? row.payload_digest : '';
-  const storedGen = Number(row.grant_generation ?? 0);
-  const genMismatch =
-    expectedGeneration !== undefined && expectedGeneration > 0 && storedGen > 0 && storedGen !== expectedGeneration;
-  if (!storedDigest || storedDigest !== expectedDigest || genMismatch) {
-    throw new MemoryMcpError(conflictMessage, 409, 'IDEMPOTENCY_CONFLICT');
-  }
-}
-
-function mapStagedMeta(row: Record<string, unknown>) {
-  return {
-    ownerDid: String(row.owner_did),
-    entryId: String(row.entry_id),
-    actorSpiffeId: String(row.actor_spiffe_id),
-    idempotencyKey: String(row.idempotency_key),
-    status: String(row.status) as StagedVerdictStatus,
-    ...(typeof row.committed_record_id === 'string' && row.committed_record_id
-      ? { committedRecordId: row.committed_record_id }
-      : {}),
-    ...(typeof row.verdict_at === 'string' && row.verdict_at ? { verdictAt: row.verdict_at } : {}),
-    createdAt: String(row.created_at),
-    updatedAt: String(row.updated_at),
-  };
-}
-
-function mapProposalRow(row: Record<string, unknown>): StagedMemoryProposal {
-  return {
-    proposalId: String(row.proposal_id),
-    ...mapStagedMeta(row),
-    memory: JSON.parse(String(row.memory_json)) as MemoryRecord,
-  };
-}
-
 /**
- * Durable SQLite store for MCP `memory_propose` proposals, idempotency keys,
- * MRTR continuations, and search handles. Survives Gateway restarts and tracks
- * owner Confirm/Dismiss verdicts.
+ * Durable SQLite store for MCP idempotency keys and long search handles.
+ * Survives Gateway restarts and triggers encrypted R2 state sync on handle updates.
  */
 export class PersistentMcpStagingStore {
-  /** Told which owner's queue changed after a proposal is staged or decided. */
-  readonly changes = new OwnerChangeListeners();
   private readonly stmts: StagingStatements;
   private readonly handleSecret: Buffer;
   private readonly onStateDirty?: () => void;
@@ -303,84 +141,6 @@ export class PersistentMcpStagingStore {
     }
   }
 
-  saveInputContinuation(input: {
-    continuationKey: string;
-    ownerDid: string;
-    actorSpiffeId: string;
-    grantGeneration: number;
-    toolName: string;
-    inputDigest: string;
-    jobId: string;
-    decisionType: string;
-    decisionRound: string;
-  }): void {
-    const nowIso = new Date(this.now()).toISOString();
-    this.runTx(() => {
-      this.stmts.upsertContinuation.run(
-        input.continuationKey,
-        input.ownerDid,
-        input.actorSpiffeId,
-        input.grantGeneration,
-        input.toolName,
-        input.inputDigest,
-        input.jobId,
-        input.decisionType,
-        input.decisionRound,
-        nowIso,
-        nowIso,
-      );
-    });
-  }
-
-  getInputContinuation(continuationKey: string):
-    | {
-        continuationKey: string;
-        ownerDid: string;
-        actorSpiffeId: string;
-        grantGeneration: number;
-        toolName: string;
-        inputDigest: string;
-        jobId: string;
-        decisionType: string;
-        decisionRound: string;
-        status: 'pending' | 'accepted' | 'declined' | 'cancelled';
-        outcome?: Record<string, unknown>;
-        createdAt: string;
-        updatedAt: string;
-      }
-    | undefined {
-    const row = this.stmts.selectContinuation.get(continuationKey) as Record<string, unknown> | undefined;
-    if (!row) return undefined;
-    return {
-      continuationKey: String(row.continuation_key),
-      ownerDid: String(row.owner_did),
-      actorSpiffeId: String(row.actor_spiffe_id),
-      grantGeneration: Number(row.grant_generation),
-      toolName: String(row.tool_name),
-      inputDigest: String(row.input_digest),
-      jobId: String(row.job_id),
-      decisionType: String(row.decision_type),
-      decisionRound: String(row.decision_round),
-      status: String(row.status) as 'pending' | 'accepted' | 'declined' | 'cancelled',
-      ...(typeof row.outcome_json === 'string' && row.outcome_json
-        ? { outcome: JSON.parse(row.outcome_json) as Record<string, unknown> }
-        : {}),
-      createdAt: String(row.created_at),
-      updatedAt: String(row.updated_at),
-    };
-  }
-
-  settleInputContinuation(
-    continuationKey: string,
-    status: 'accepted' | 'declined' | 'cancelled',
-    outcome: Record<string, unknown>,
-  ): void {
-    const nowIso = new Date(this.now()).toISOString();
-    this.runTx(() => {
-      this.stmts.settleContinuation.run(status, JSON.stringify(outcome), nowIso, continuationKey);
-    });
-  }
-
   /** Atomically validates or records a canonical payload digest for an idempotent operation (e.g. batch memory_propose). */
   checkIdempotencyKey(input: {
     ownerDid: string;
@@ -424,170 +184,5 @@ export class PersistentMcpStagingStore {
       }
       return { conflict: false };
     });
-  }
-
-  private stageIdempotentRow<T>(
-    selectByKey: StatementSync,
-    mapRow: (row: Record<string, unknown>) => T,
-    key: { ownerDid: string; actorSpiffeId: string; idempotencyKey: string; generation: number; digest: string },
-    conflictMsg: string,
-    insertRow: (nowIso: string) => { changes: number | bigint },
-  ): { item: T; deduplicated: boolean } {
-    const outcome = this.runTx(() => {
-      const existingRow = selectByKey.get(key.ownerDid, key.actorSpiffeId, key.idempotencyKey) as
-        | Record<string, unknown>
-        | undefined;
-      if (existingRow) {
-        assertStagedIdempotencyMatch(existingRow, key.digest, key.generation, conflictMsg);
-        return { item: mapRow(existingRow), deduplicated: true };
-      }
-      const res = insertRow(new Date(this.now()).toISOString());
-      const savedRow = selectByKey.get(key.ownerDid, key.actorSpiffeId, key.idempotencyKey) as Record<string, unknown>;
-      if (res.changes === 0) assertStagedIdempotencyMatch(savedRow, key.digest, undefined, conflictMsg);
-      return { item: mapRow(savedRow), deduplicated: res.changes === 0 };
-    });
-    if (!outcome.deduplicated) this.changes.emit(key.ownerDid);
-    return outcome;
-  }
-
-  private listForOwner<T extends { status: StagedVerdictStatus }>(
-    stmt: StatementSync,
-    mapRow: (row: Record<string, unknown>) => T,
-    ownerDid: string,
-    status?: StagedVerdictStatus,
-  ): T[] {
-    const mapped = (stmt.all(ownerDid) as Array<Record<string, unknown>>).map(mapRow);
-    return status ? mapped.filter(item => item.status === status) : mapped;
-  }
-
-  private applyVerdict<T extends { committedRecordId?: string }>(
-    selectById: StatementSync,
-    mapRow: (row: Record<string, unknown>) => T,
-    ownerDid: string,
-    id: string,
-    committedRecordId: string | undefined,
-    updateRow: (current: T, nextCommittedId: string | null, nowIso: string) => void,
-  ): T | undefined {
-    const updated = this.runTx(() => {
-      const row = selectById.get(ownerDid, id) as Record<string, unknown> | undefined;
-      if (!row) return undefined;
-      const current = mapRow(row);
-      updateRow(current, committedRecordId ?? current.committedRecordId ?? null, new Date(this.now()).toISOString());
-      return mapRow(selectById.get(ownerDid, id) as Record<string, unknown>);
-    });
-    if (updated) this.changes.emit(ownerDid);
-    return updated;
-  }
-
-  stageMemoryProposal(input: {
-    ownerDid: string;
-    entryId: string;
-    actorSpiffeId: string;
-    idempotencyKey: string;
-    grantGeneration?: number;
-    payloadDigest?: string;
-    record: Omit<MemoryRecord, 'id'> & { id?: string };
-  }): { proposal: StagedMemoryProposal; deduplicated: boolean } {
-    const digest =
-      input.payloadDigest ??
-      createHash('sha256')
-        .update(
-          canonicalJson({
-            content: input.record.content,
-            category: input.record.category ?? 'fact',
-            kind: input.record.kind ?? 'fact',
-            slotKey: input.record.slotKey ?? null,
-            supersedesId: input.record.supersedesId ?? null,
-            evidence: input.record.evidence ?? [],
-          }),
-        )
-        .digest('hex');
-    const generation = input.grantGeneration ?? 0;
-    const { item: proposal, deduplicated } = this.stageIdempotentRow(
-      this.stmts.selectProposalByKey,
-      mapProposalRow,
-      { ...input, generation, digest },
-      'This idempotencyKey was already used for a different memory proposal.',
-      nowIso => {
-        const proposalId = input.record.id ?? `mem-${randomUUID()}`;
-        const memory: MemoryRecord = normalizeMemoryRecord({
-          ...structuredClone(input.record),
-          id: proposalId,
-          status: 'unreviewed',
-          originClass: 'agent',
-          createdAt: input.record.createdAt ?? nowIso,
-          updatedAt: input.record.updatedAt ?? nowIso,
-        });
-        return this.stmts.upsertProposal.run(
-          proposalId,
-          input.ownerDid,
-          input.entryId,
-          input.actorSpiffeId,
-          input.idempotencyKey,
-          generation,
-          digest,
-          JSON.stringify(memory),
-          nowIso,
-          nowIso,
-        );
-      },
-    );
-    return { proposal, deduplicated };
-  }
-
-  findProposalByIdempotency(
-    ownerDid: string,
-    actorSpiffeId: string,
-    idempotencyKey: string,
-    expected?: { payloadDigest?: string; grantGeneration?: number },
-  ): StagedMemoryProposal | undefined {
-    const row = this.stmts.selectProposalByKey.get(ownerDid, actorSpiffeId, idempotencyKey) as
-      | Record<string, unknown>
-      | undefined;
-    if (!row) return undefined;
-    if (expected?.payloadDigest !== undefined) {
-      assertStagedIdempotencyMatch(
-        row,
-        expected.payloadDigest,
-        expected.grantGeneration,
-        'This idempotencyKey was already used for a different memory proposal.',
-      );
-    }
-    return mapProposalRow(row);
-  }
-
-  listProposalsForOwner(ownerDid: string, options: { status?: StagedVerdictStatus } = {}): StagedMemoryProposal[] {
-    return this.listForOwner(this.stmts.listProposals, mapProposalRow, ownerDid, options.status);
-  }
-
-  applyProposalVerdict(input: {
-    ownerDid: string;
-    proposalId: string;
-    verdict: 'confirmed' | 'dismissed';
-    committedRecordId?: string;
-  }): StagedMemoryProposal | undefined {
-    return this.applyVerdict(
-      this.stmts.selectProposalById,
-      mapProposalRow,
-      input.ownerDid,
-      input.proposalId,
-      input.committedRecordId,
-      (current, committedRecordId, nowIso) => {
-        const updatedMemory: MemoryRecord = {
-          ...current.memory,
-          status: input.verdict === 'confirmed' ? 'confirmed' : 'hidden',
-          updatedAt: nowIso,
-        };
-        this.stmts.updateProposalVerdict.run(
-          input.verdict,
-          committedRecordId,
-          nowIso,
-          JSON.stringify(updatedMemory),
-          nowIso,
-          input.ownerDid,
-          input.proposalId,
-        );
-      },
-    );
   }
 }

@@ -1,5 +1,4 @@
 import type { AppRuntimeCheck } from '@briand/shared/app-artifacts';
-import { APP_MODEL_VARIANT_ID_PATTERN } from '@briand/shared/app-model-variants';
 import type { AppJobContext } from '@briand/shared/background-jobs';
 import { detectCredentialLeak } from '@briand/shared/memory';
 import { type AppBuildInput, type AppRevisionAccess, MAX_APP_REQUEST_LENGTH } from '@briand/shared/personal-apps';
@@ -198,11 +197,6 @@ export function validateAppBuild(value: unknown, acceptRecordedApprovals = false
       value.clarifications.some((answer: unknown) => typeof answer !== 'string' || answer.length > 4000))
   )
     throw new JobExecutionError('INVALID_APP_ANSWER', 'App clarifications must be short text answers.', false);
-  if (
-    value.modelVariant !== undefined &&
-    (typeof value.modelVariant !== 'string' || !APP_MODEL_VARIANT_ID_PATTERN.test(value.modelVariant))
-  )
-    throw new JobExecutionError('INVALID_APP_VARIANT', 'Choose a supported app builder variant.', false);
   const context = appContext(value.context);
   // A collection can launch the creator even if the user replaces it in their selection.
   if (context?.buildJobId)
@@ -211,7 +205,6 @@ export function validateAppBuild(value: unknown, acceptRecordedApprovals = false
     request,
     modules: [...new Set(value.modules)] as string[],
     ...(value.appId ? { appId: value.appId } : {}),
-    ...(typeof value.suggestionId === 'string' ? { suggestionId: value.suggestionId.slice(0, 160) } : {}),
     publish: value.publish === true,
     ...(value.interactive === true || value.interactive === false || value.interactive === 'auto'
       ? { interactive: value.interactive }
@@ -220,7 +213,6 @@ export function validateAppBuild(value: unknown, acceptRecordedApprovals = false
     ...(value.revisionAccess ? { revisionAccess: value.revisionAccess as AppRevisionAccess } : {}),
     ...(context ? { context } : {}),
     ...(value.clarifications ? { clarifications: value.clarifications } : {}),
-    ...(value.modelVariant ? { modelVariant: value.modelVariant } : {}),
     ...(acceptRecordedApprovals && Array.isArray(value.approvedSourceBindings)
       ? { approvedSourceBindings: value.approvedSourceBindings.filter((key: unknown) => typeof key === 'string') }
       : {}),

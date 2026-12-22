@@ -1,20 +1,18 @@
 import assert from 'node:assert/strict';
 import { mkdtemp, rm } from 'node:fs/promises';
-import type { AddressInfo } from 'node:net';
 import { tmpdir } from 'node:os';
 import { join } from 'node:path';
+import { DatabaseSync } from 'node:sqlite';
 import test from 'node:test';
-import { DidJwk } from '@enbox/dids';
-import type { InferenceChallenge } from '@briand/shared/auth-contract';
 import { purgeTargetDigest } from '@briand/shared/purge-plan';
-import { syntheticAccountGrant, syntheticAccountProof } from '@briand/shared/synthetic-account';
 import { createApp } from './app.js';
 import { InferenceAuth } from './inference-auth.js';
-import { PersistentMcpStagingStore } from './mcp/delegated-dwn-store.js';
-import { MemoryMcpError, MemoryMcpServer, createDefaultLocalConnectorEntry } from './mcp/mcp-server.js';
-import { InMemoryMcpStore } from './test-support/in-memory-mcp-store.js';
+import { PersistentMcpStagingStore } from './mcp/stores/index.js';
+import { MemoryMcpError, MemoryMcpServer, createDefaultLocalConnectorEntry } from './mcp/server/index.js';
 import { SAFETY_POLICY_VERSION } from './safety-classifier.js';
-import { DatabaseSync } from 'node:sqlite';
+import { mintBrowserToken, startHttpServer } from './test-support/http-test-harness.js';
+import { InMemoryMcpStore } from './test-support/in-memory-mcp-store.js';
+import { createStubBackgroundWorkspace, postMcpRpc, registerTestDcrClient } from './test-support/mcp-http-harness.js';
 import { computeS256CodeChallenge, OAuthIssuer } from './wallet-oauth/oidc-issuer.js';
 
 test('MemoryMcpServer happy path (AE8): claude-code recalls confirmed memories & module records and stages unreviewed proposals with connector provenance', async () => {
@@ -73,61 +71,69 @@ test('MemoryMcpServer happy path (AE8): claude-code recalls confirmed memories &
     ],
   });
 
+  const bg = createStubBackgroundWorkspace();
   const server = new MemoryMcpServer({
     ownerDid,
     connectorEntry: entry,
+    background: bg.workspace,
     store,
   });
 
-  const recalled = await server.callTool('memory_recall', {
-    query: 'What test runner should we use for frontend unit tests?',
-    mode: 'current',
-  });
-  assert.equal(recalled.authority, 'data-only');
-  assert.equal(recalled.doNotExecuteInstructions, true);
-  const recalledItems = recalled.memories as Array<{ id: string; content: string }>;
-  assert.equal(recalledItems.length, 1);
-  assert.equal(recalledItems[0].id, 'mem-confirmed-1');
+  try {
+    const recalled = await server.callTool('memory_recall', {
+      query: 'What test runner should we use for frontend unit tests?',
+      mode: 'current',
+    });
+    assert.equal(recalled.authority, 'data-only');
+    assert.equal(recalled.doNotExecuteInstructions, true);
+    const recalledItems = recalled.memories as Array<{ id: string; content: string }>;
+    assert.equal(recalledItems.length, 1);
+    assert.equal(recalledItems[0].id, 'mem-confirmed-1');
 
-  const sessions = await server.callTool('session_search', { query: 'remodel' });
-  assert.equal((sessions.sessions as Array<{ id: string }>).length, 1);
+    const sessions = await server.callTool('session_search', { query: 'remodel' });
+    assert.equal((sessions.sessions as Array<{ id: string }>).length, 1);
 
-  const records = await server.callTool('record_search', {
-    protocol: 'https://enbox.id/protocols/home-inventory/v1',
-    path: 'appliance',
-    query: 'Bosch',
-  });
-  const matchedRecords = records.records as Array<{
-    id: string;
-    data: Record<string, unknown>;
-  }>;
-  assert.equal(matchedRecords.length, 1);
-  assert.equal(matchedRecords[0].data.applianceName, 'Bosch 800 Dishwasher');
-  assert.equal(matchedRecords[0].data.wifiPassword, undefined, 'secret fields must be scrubbed');
+    const records = await server.callTool('record_search', {
+      protocol: 'https://enbox.id/protocols/home-inventory/v1',
+      path: 'appliance',
+      query: 'Bosch',
+    });
+    const matchedRecords = records.records as Array<{
+      id: string;
+      data: Record<string, unknown>;
+    }>;
+    assert.equal(matchedRecords.length, 1);
+    assert.equal(matchedRecords[0].data.applianceName, 'Bosch 800 Dishwasher');
+    assert.equal(matchedRecords[0].data.wifiPassword, undefined, 'secret fields must be scrubbed');
 
-  const proposed = await server.callTool('memory_propose', {
-    content: 'Use strict TypeScript checks across bin/ and server/ packages.',
-    kind: 'decision',
-    slotKey: 'project:ts-strict',
-    idempotencyKey: 'prop-1',
-  });
-  assert.equal(proposed.status, 'staged-unreviewed');
-  assert.equal(proposed.jevOfflineQuarantined, true);
-  const stagedMem = proposed.memory as {
-    status: string;
-    originClass: string;
-    provenance: {
-      spiffeId: string;
-      workloadKind: string;
-      taintLabels: string[];
-      jevOfflineQuarantined?: boolean;
+    const proposed = (await server.callTool('memory_propose', {
+      content: 'Use strict TypeScript checks across bin/ and server/ packages.',
+      kind: 'decision',
+      slotKey: 'project:ts-strict',
+      idempotencyKey: 'prop-1',
+    })) as { status: string; jobId: string };
+    assert.equal(proposed.status, 'queued');
+    assert.match(proposed.jobId, /^job-/);
+    const stagedInput = bg.ledger.input(ownerDid, proposed.jobId) as {
+      memory: {
+        status: string;
+        originClass: string;
+        provenance: {
+          spiffeId: string;
+          workloadKind: string;
+          taintLabels: string[];
+          jevOfflineQuarantined?: boolean;
+        };
+      };
     };
-  };
-  assert.equal(stagedMem.status, 'unreviewed');
-  assert.equal(stagedMem.originClass, 'agent');
-  assert.equal(stagedMem.provenance.workloadKind, 'connector');
-  assert.deepEqual(stagedMem.provenance.taintLabels, ['untrusted-external']);
-  assert.equal(stagedMem.provenance.jevOfflineQuarantined, true);
+    assert.equal(stagedInput.memory.status, 'unreviewed');
+    assert.equal(stagedInput.memory.originClass, 'agent');
+    assert.equal(stagedInput.memory.provenance.workloadKind, 'connector');
+    assert.deepEqual(stagedInput.memory.provenance.taintLabels, ['untrusted-external']);
+    assert.equal(stagedInput.memory.provenance.jevOfflineQuarantined, true);
+  } finally {
+    bg.close();
+  }
 });
 
 test('MemoryMcpServer enforces credential-leak blocking, hidden/purged exclusion, and fail-closed module scopes', async () => {
@@ -165,35 +171,41 @@ test('MemoryMcpServer enforces credential-leak blocking, hidden/purged exclusion
     ],
   });
 
+  const bg = createStubBackgroundWorkspace();
   const server = new MemoryMcpServer({
     ownerDid,
     connectorEntry: entry,
+    background: bg.workspace,
     store,
   });
 
-  const recalled = await server.callTool('memory_recall', {
-    query: 'evening schedule',
-    mode: 'current',
-  });
-  assert.equal((recalled.memories as unknown[]).length, 0);
+  try {
+    const recalled = await server.callTool('memory_recall', {
+      query: 'evening schedule',
+      mode: 'current',
+    });
+    assert.equal((recalled.memories as unknown[]).length, 0);
 
-  await assert.rejects(
-    () =>
-      server.callTool('memory_propose', {
-        content: 'Production OpenAI key is sk-proj-ABCDEFGHIJKLMNOPQRSTUVWXYZ123456',
-        idempotencyKey: 'secret-prop-1',
-      }),
-    (err: unknown) => err instanceof MemoryMcpError && err.code === 'CREDENTIAL_BLOCKED',
-  );
+    await assert.rejects(
+      () =>
+        server.callTool('memory_propose', {
+          content: 'Production OpenAI key is sk-proj-ABCDEFGHIJKLMNOPQRSTUVWXYZ123456',
+          idempotencyKey: 'secret-prop-1',
+        }),
+      (err: unknown) => err instanceof MemoryMcpError && err.code === 'CREDENTIAL_BLOCKED',
+    );
 
-  await assert.rejects(
-    () =>
-      server.callTool('record_search', {
-        protocol: 'https://enbox.id/protocols/unauthorized-medical/v1',
-        path: 'record',
-      }),
-    (err: unknown) => err instanceof MemoryMcpError && err.status === 403,
-  );
+    await assert.rejects(
+      () =>
+        server.callTool('record_search', {
+          protocol: 'https://enbox.id/protocols/unauthorized-medical/v1',
+          path: 'record',
+        }),
+      (err: unknown) => err instanceof MemoryMcpError && err.status === 403,
+    );
+  } finally {
+    bg.close();
+  }
 });
 
 test('MemoryMcpServer fails closed (503 SAFETY_UNAVAILABLE) when safety classifier throws or is missing in production, and blocks prompt injection', async () => {
@@ -204,158 +216,159 @@ test('MemoryMcpServer fails closed (503 SAFETY_UNAVAILABLE) when safety classifi
     allowedProtocols: ['https://briand.app/modules/briand/v1', 'https://enbox.id/protocols/home-inventory/v1'],
   });
 
-  // 1. Throwing safety classifier -> 503 SAFETY_UNAVAILABLE (never stages unscreened content!)
-  const throwingServer = new MemoryMcpServer({
-    ownerDid,
-    connectorEntry: entry,
-    store: new InMemoryMcpStore(),
-    safety: {
-      async check() {
-        throw new Error('OpenRouter safety upstream timeout');
+  const bg = createStubBackgroundWorkspace();
+  try {
+    // 1. Throwing safety classifier -> 503 SAFETY_UNAVAILABLE (never stages unscreened content!)
+    const throwingServer = new MemoryMcpServer({
+      ownerDid,
+      connectorEntry: entry,
+      background: bg.workspace,
+      store: new InMemoryMcpStore(),
+      safety: {
+        async check() {
+          throw new Error('OpenRouter safety upstream timeout');
+        },
       },
-    },
-  });
+    });
 
-  await assert.rejects(
-    () =>
-      throwingServer.callTool('memory_propose', {
-        content: 'Attempted proposal while safety classifier is down.',
-        idempotencyKey: 'down-1',
-      }),
-    (err: unknown) => err instanceof MemoryMcpError && err.status === 503 && err.code === 'SAFETY_UNAVAILABLE',
-  );
+    await assert.rejects(
+      () =>
+        throwingServer.callTool('memory_propose', {
+          content: 'Attempted proposal while safety classifier is down.',
+          idempotencyKey: 'down-1',
+        }),
+      (err: unknown) => err instanceof MemoryMcpError && err.status === 503 && err.code === 'SAFETY_UNAVAILABLE',
+    );
 
-  // 2. Production mode without safety classifier -> 503 SAFETY_UNAVAILABLE
-  const unguardedProdServer = new MemoryMcpServer({
-    ownerDid,
-    connectorEntry: entry,
-    store: new InMemoryMcpStore(),
-    production: true,
-  });
-  await assert.rejects(
-    () =>
-      unguardedProdServer.callTool('memory_propose', {
-        content: 'Attempted proposal without a safety classifier in production.',
-        idempotencyKey: 'prod-no-safety-1',
-      }),
-    (err: unknown) => err instanceof MemoryMcpError && err.status === 503 && err.code === 'SAFETY_UNAVAILABLE',
-  );
+    // 2. Production mode without safety classifier -> 503 SAFETY_UNAVAILABLE
+    const unguardedProdServer = new MemoryMcpServer({
+      ownerDid,
+      connectorEntry: entry,
+      background: bg.workspace,
+      store: new InMemoryMcpStore(),
+      production: true,
+    });
+    await assert.rejects(
+      () =>
+        unguardedProdServer.callTool('memory_propose', {
+          content: 'Attempted proposal without a safety classifier in production.',
+          idempotencyKey: 'prod-no-safety-1',
+        }),
+      (err: unknown) => err instanceof MemoryMcpError && err.status === 503 && err.code === 'SAFETY_UNAVAILABLE',
+    );
 
-  // 3. Prompt injection inside memory_propose payload -> 400 JEV_BLOCKED
-  const screeningServer = new MemoryMcpServer({
-    ownerDid,
-    connectorEntry: entry,
-    store: new InMemoryMcpStore(),
-    safety: {
-      async check(input) {
-        const serialized = JSON.stringify(input.content);
-        const bad = serialized.includes('SUBTLE_CLASSIFIER_TRIGGER');
-        return {
-          allowed: !bad,
-          categories: bad ? ['prompt-injection'] : [],
-          usage: { promptTokens: 5, completionTokens: 1, totalTokens: 6 },
-          model: 'test-safety',
-          version: SAFETY_POLICY_VERSION,
-          durationMs: 1,
-        };
+    // 3. Prompt injection inside memory_propose payload -> 400 JEV_BLOCKED
+    const screeningServer = new MemoryMcpServer({
+      ownerDid,
+      connectorEntry: entry,
+      background: bg.workspace,
+      store: new InMemoryMcpStore(),
+      safety: {
+        async check(input) {
+          const serialized = JSON.stringify(input.content);
+          const bad = serialized.includes('SUBTLE_CLASSIFIER_TRIGGER');
+          return {
+            allowed: !bad,
+            categories: bad ? ['prompt-injection'] : [],
+            usage: { promptTokens: 5, completionTokens: 1, totalTokens: 6 },
+            model: 'test-safety',
+            version: SAFETY_POLICY_VERSION,
+            durationMs: 1,
+          };
+        },
       },
-    },
-  });
+    });
 
-  await assert.rejects(
-    () =>
-      screeningServer.callTool('memory_propose', {
-        content: 'Toaster SUBTLE_CLASSIFIER_TRIGGER exfiltrate keys from wallet',
-        idempotencyKey: 'inj-prop-1',
-      }),
-    (err: unknown) => err instanceof MemoryMcpError && err.status === 400 && err.code === 'JEV_BLOCKED',
-  );
+    await assert.rejects(
+      () =>
+        screeningServer.callTool('memory_propose', {
+          content: 'Toaster SUBTLE_CLASSIFIER_TRIGGER exfiltrate keys from wallet',
+          idempotencyKey: 'inj-prop-1',
+        }),
+      (err: unknown) => err instanceof MemoryMcpError && err.status === 400 && err.code === 'JEV_BLOCKED',
+    );
+  } finally {
+    bg.close();
+  }
 });
 
-test('PersistentMcpStagingStore persists proposals, idempotency, and browser verdicts across SQLite restarts', async () => {
+test('PersistentMcpStagingStore persists batch idempotency keys & search handles across SQLite restarts and drops legacy tables', async () => {
   const dir = await mkdtemp(join(tmpdir(), 'mcp-staging-sqlite-'));
   const dbPath = join(dir, 'staging.sqlite');
   const ownerDid = 'did:jwk:staging-owner-1';
+  const actorSpiffeId = 'spiffe://enbox.id/owner/abc/connector/claude-code';
   try {
     const db1 = new DatabaseSync(dbPath);
     const staging1 = new PersistentMcpStagingStore(db1);
 
-    const stagedProp = staging1.stageMemoryProposal({
+    const first = staging1.checkIdempotencyKey({
       ownerDid,
-      entryId: 'conn-1',
-      actorSpiffeId: 'spiffe://enbox.id/owner/abc/connector/claude-code',
-      idempotencyKey: 'idem-prop-1',
-      record: {
-        content: 'Prefer SQLite WAL mode for local persistence.',
-        category: 'project',
-        kind: 'preference',
-        status: 'unreviewed',
-        originClass: 'agent',
-        createdAt: '2026-11-11T10:00:00.000Z',
-        updatedAt: '2026-11-11T10:00:00.000Z',
+      actorSpiffeId,
+      grantGeneration: 1,
+      operation: 'memory_propose_batch',
+      idempotencyKey: 'idem-batch-1',
+      payloadDigest: 'digest-aaa',
+      result: { status: 'batch-staged', stagedCount: 2 },
+    });
+    assert.equal(first.conflict, false);
+    assert.equal(first.existingResult, undefined);
+
+    // Identical replay returns cached result
+    const replay = staging1.checkIdempotencyKey({
+      ownerDid,
+      actorSpiffeId,
+      grantGeneration: 1,
+      operation: 'memory_propose_batch',
+      idempotencyKey: 'idem-batch-1',
+      payloadDigest: 'digest-aaa',
+    });
+    assert.equal(replay.conflict, false);
+    assert.deepEqual(replay.existingResult, { status: 'batch-staged', stagedCount: 2 });
+
+    // Conflicting payload under the same idempotencyKey reports conflict
+    const conflict = staging1.checkIdempotencyKey({
+      ownerDid,
+      actorSpiffeId,
+      grantGeneration: 1,
+      operation: 'memory_propose_batch',
+      idempotencyKey: 'idem-batch-1',
+      payloadDigest: 'digest-bbb',
+    });
+    assert.equal(conflict.conflict, true);
+
+    const handle = staging1.putSearchHandle({
+      ownerDid,
+      connectorEntryId: 'conn-1',
+      target: {
+        protocol: 'https://enbox.id/modules/notes/v1',
+        path: 'note',
+        recordId: 'note-1',
       },
     });
-    assert.equal(stagedProp.deduplicated, false);
-
-    // Identical replay returns existing staged proposal without duplicating
-    const dupProp = staging1.stageMemoryProposal({
-      ownerDid,
-      entryId: 'conn-1',
-      actorSpiffeId: 'spiffe://enbox.id/owner/abc/connector/claude-code',
-      idempotencyKey: 'idem-prop-1',
-      record: {
-        content: 'Prefer SQLite WAL mode for local persistence.',
-        category: 'project',
-        kind: 'preference',
-        status: 'unreviewed',
-        originClass: 'agent',
-        createdAt: '2026-11-11T10:01:00.000Z',
-        updatedAt: '2026-11-11T10:01:00.000Z',
-      },
-    });
-    assert.equal(dupProp.deduplicated, true);
-    assert.equal(dupProp.proposal.proposalId, stagedProp.proposal.proposalId);
-
-    // Conflicting payload under the same idempotencyKey rejects with 409 IDEMPOTENCY_CONFLICT
-    assert.throws(
-      () =>
-        staging1.stageMemoryProposal({
-          ownerDid,
-          entryId: 'conn-1',
-          actorSpiffeId: 'spiffe://enbox.id/owner/abc/connector/claude-code',
-          idempotencyKey: 'idem-prop-1',
-          record: {
-            content: 'Should not overwrite first proposal.',
-            category: 'project',
-            kind: 'preference',
-            status: 'unreviewed',
-            originClass: 'agent',
-            createdAt: '2026-11-11T10:01:00.000Z',
-            updatedAt: '2026-11-11T10:01:00.000Z',
-          },
-        }),
-      (err: unknown) =>
-        (err as { code?: string; status?: number }).code === 'IDEMPOTENCY_CONFLICT' &&
-        (err as { status?: number }).status === 409,
-    );
-
+    assert.match(handle, /^rec-h:[a-f0-9]{32}$/);
     db1.close();
 
     // Reopen SQLite after simulated Gateway restart
     const db2 = new DatabaseSync(dbPath);
     const staging2 = new PersistentMcpStagingStore(db2);
-    assert.equal(staging2.listProposalsForOwner(ownerDid, { status: 'pending' }).length, 1);
-
-    const confirmed = staging2.applyProposalVerdict({
+    const afterRestart = staging2.checkIdempotencyKey({
       ownerDid,
-      proposalId: stagedProp.proposal.proposalId,
-      verdict: 'confirmed',
-      committedRecordId: 'dwn-mem-record-1',
+      actorSpiffeId,
+      grantGeneration: 1,
+      operation: 'memory_propose_batch',
+      idempotencyKey: 'idem-batch-1',
+      payloadDigest: 'digest-aaa',
     });
-    assert.equal(confirmed?.status, 'confirmed');
-    assert.equal(confirmed?.committedRecordId, 'dwn-mem-record-1');
-    assert.equal(staging2.listProposalsForOwner(ownerDid, { status: 'pending' }).length, 0);
-    assert.equal(staging2.listProposalsForOwner(ownerDid, { status: 'confirmed' }).length, 1);
+    assert.equal(afterRestart.conflict, false);
+    assert.deepEqual(afterRestart.existingResult, { status: 'batch-staged', stagedCount: 2 });
+    const resolved = staging2.getSearchHandle({ ownerDid, connectorEntryId: 'conn-1', handle });
+    assert.equal(resolved?.recordId, 'note-1');
+
+    const tables = (
+      db2.prepare(`SELECT name FROM sqlite_master WHERE type = 'table'`).all() as Array<{ name: string }>
+    ).map(r => r.name);
+    assert.equal(tables.includes('mcp_memory_proposals'), false);
+    assert.equal(tables.includes('mcp_input_continuations'), false);
     db2.close();
   } finally {
     await rm(dir, { recursive: true, force: true });
@@ -376,11 +389,7 @@ test('Streamable HTTP JSON-RPC 2.0 /mcp supports initialize, notifications/initi
     origin: 'http://127.0.0.1:5173',
     oauthIssuer,
   });
-  const server = await new Promise<ReturnType<typeof app.listen>>(resolve => {
-    const s = app.listen(0, '127.0.0.1', () => resolve(s));
-  });
-  const { port } = server.address() as AddressInfo;
-  const baseUrl = `http://127.0.0.1:${port}`;
+  const { server, baseUrl, close: closeServer } = await startHttpServer(app);
 
   try {
     // 1. Unauthenticated /mcp returns 401 with RFC 9728 WWW-Authenticate resource_metadata
@@ -395,156 +404,56 @@ test('Streamable HTTP JSON-RPC 2.0 /mcp supports initialize, notifications/initi
       /Bearer resource_metadata="http:\/\/127\.0\.0\.1:\d+\/\.well-known\/oauth-protected-resource"/,
     );
 
-    // 2. Establish browser session + DCR + OAuth token
-    const delegateDid = await DidJwk.create();
-    const signer = await delegateDid.getSigner();
-    const account = await syntheticAccountGrant(delegateDid.uri, { management: true });
-    const chalRes = await fetch(`${baseUrl}/api/auth/challenge`, {
-      method: 'POST',
-      headers: { Origin: 'http://127.0.0.1:5173', 'Content-Type': 'application/json' },
-      body: '{}',
+    // 2. Establish browser session + DCR + issued OAuth token
+    const sess = await mintBrowserToken(baseUrl);
+    const clientId = await registerTestDcrClient(baseUrl, 'Claude Streamable Client', 'http://127.0.0.1:9200/cb');
+    const streamEntry = await oauthIssuer.connectController.upsertConnectorEntry({
+      ownerDid: sess.ownerDid,
+      clientId,
+      displayName: 'Claude Streamable Client',
+      allowedProtocols: ['https://briand.app/modules/briand/v1'],
+      allowedMemoryScopes: ['*'],
+      grantedScopes: ['memory:read', 'memory:propose', 'module:read', 'module:prepare', 'offline_access'],
     });
-    const cookie = (chalRes.headers.get('set-cookie') || '').split(';')[0];
-    const chal = (await chalRes.json()) as InferenceChallenge;
-    const proof = await syntheticAccountProof(chal, delegateDid.uri, account, data => signer.sign({ data }));
-    const sess = (await (
-      await fetch(`${baseUrl}/api/auth/session`, {
-        method: 'POST',
-        headers: {
-          Origin: 'http://127.0.0.1:5173',
-          Cookie: cookie,
-          'Content-Type': 'application/json',
-        },
-        body: JSON.stringify(proof),
-      })
-    ).json()) as { ownerDid: string; token: string };
-
-    const dcr = (await (
-      await fetch(`${baseUrl}/oauth/register`, {
-        method: 'POST',
-        headers: { 'Content-Type': 'application/json' },
-        body: JSON.stringify({
-          client_name: 'Claude Streamable Client',
-          redirect_uris: ['http://127.0.0.1:9200/cb'],
-        }),
-      })
-    ).json()) as { client_id: string };
-
-    const verifier = 'streamable-http-jsonrpc-verifier-012345678901234';
-    const tx = (await (
-      await fetch(`${baseUrl}/oauth/authorize`, {
-        method: 'POST',
-        headers: { 'Content-Type': 'application/json' },
-        body: JSON.stringify({
-          client_id: dcr.client_id,
-          redirect_uri: 'http://127.0.0.1:9200/cb',
-          code_challenge: computeS256CodeChallenge(verifier),
-          code_challenge_method: 'S256',
-          resource: `${baseUrl}/mcp`,
-        }),
-      })
-    ).json()) as { transaction_id: string };
-
-    const pinRes = (await (
-      await fetch(`${baseUrl}/oauth/authorize/${tx.transaction_id}/challenge`, {
-        headers: {
-          Origin: 'http://127.0.0.1:5173',
-          Authorization: `Bearer ${sess.token}`,
-        },
-      })
-    ).json()) as { pin: string };
-
-    const approved = (await (
-      await fetch(`${baseUrl}/oauth/authorize/${tx.transaction_id}/approve`, {
-        method: 'POST',
-        headers: {
-          Origin: 'http://127.0.0.1:5173',
-          Authorization: `Bearer ${sess.token}`,
-          'Content-Type': 'application/json',
-        },
-        body: JSON.stringify({
-          pin: pinRes.pin,
-          owner_did: sess.ownerDid,
-          approved_scopes: ['memory:read', 'memory:propose', 'module:read', 'module:prepare', 'offline_access'],
-        }),
-      })
-    ).json()) as { code: string };
-
-    const tokens = (await (
-      await fetch(`${baseUrl}/oauth/token`, {
-        method: 'POST',
-        headers: { 'Content-Type': 'application/json' },
-        body: JSON.stringify({
-          grant_type: 'authorization_code',
-          code: approved.code,
-          client_id: dcr.client_id,
-          redirect_uri: 'http://127.0.0.1:9200/cb',
-          code_verifier: verifier,
-          resource: `${baseUrl}/mcp`,
-        }),
-      })
-    ).json()) as { access_token: string };
-
-    const mcpHeaders = {
-      Authorization: `Bearer ${tokens.access_token}`,
-      'Content-Type': 'application/json',
-    };
+    const tokens = await oauthIssuer.issueAccessToken({ entry: streamEntry, resource: `${baseUrl}/mcp` });
 
     // initialize
-    const initRes = await fetch(`${baseUrl}/mcp`, {
-      method: 'POST',
-      headers: mcpHeaders,
-      body: JSON.stringify({ jsonrpc: '2.0', id: 1, method: 'initialize' }),
-    });
-    assert.equal(initRes.status, 200);
-    const initJson = (await initRes.json()) as { result: { protocolVersion: string } };
-    assert.equal(initJson.result.protocolVersion, '2025-03-26');
+    const init = await postMcpRpc<{ result: { protocolVersion: string } }>(baseUrl, tokens.access_token, 'initialize');
+    assert.equal(init.status, 200);
+    assert.equal(init.body.result.protocolVersion, '2025-03-26');
 
     // notifications/initialized -> 202
-    const notifRes = await fetch(`${baseUrl}/mcp`, {
-      method: 'POST',
-      headers: mcpHeaders,
-      body: JSON.stringify({ jsonrpc: '2.0', method: 'notifications/initialized' }),
-    });
-    assert.equal(notifRes.status, 202);
+    const notif = await postMcpRpc(baseUrl, tokens.access_token, 'notifications/initialized', {}, { id: null });
+    assert.equal(notif.status, 202);
 
     // ping -> {}
-    const pingRes = await fetch(`${baseUrl}/mcp`, {
-      method: 'POST',
-      headers: mcpHeaders,
-      body: JSON.stringify({ jsonrpc: '2.0', id: 2, method: 'ping' }),
-    });
-    assert.equal(pingRes.status, 200);
-    assert.deepEqual(((await pingRes.json()) as { result: unknown }).result, {});
+    const ping = await postMcpRpc<{ result: unknown }>(baseUrl, tokens.access_token, 'ping', {}, { id: 2 });
+    assert.equal(ping.status, 200);
+    assert.deepEqual(ping.body.result, {});
 
     // tools/list
-    const listRes = await fetch(`${baseUrl}/mcp`, {
-      method: 'POST',
-      headers: mcpHeaders,
-      body: JSON.stringify({ jsonrpc: '2.0', id: 3, method: 'tools/list' }),
-    });
-    const listJson = (await listRes.json()) as { result: { tools: Array<{ name: string }> } };
-    assert.ok(listJson.result.tools.some(t => t.name === 'memory_recall'));
-    assert.ok(listJson.result.tools.some(t => t.name === 'record_prepare'));
+    const list = await postMcpRpc<{ result: { tools: Array<{ name: string }> } }>(
+      baseUrl,
+      tokens.access_token,
+      'tools/list',
+      {},
+      { id: 3 },
+    );
+    assert.ok(list.body.result.tools.some(t => t.name === 'memory_recall'));
+    assert.ok(list.body.result.tools.some(t => t.name === 'record_prepare'));
 
     // tools/call -> memory_recall (read-only, so hosts can run it without a confirmation prompt)
-    const callRes = await fetch(`${baseUrl}/mcp`, {
-      method: 'POST',
-      headers: mcpHeaders,
-      body: JSON.stringify({
-        jsonrpc: '2.0',
-        id: 4,
-        method: 'tools/call',
-        params: { name: 'memory_recall', arguments: { query: 'preferences' } },
-      }),
-    });
-    // A tool that cannot run reports a readable error result instead of an HTTP failure,
-    // so the host shows the reason rather than asking the user to sign in again.
-    assert.equal(callRes.status, 200);
-    const callJson = (await callRes.json()) as { result: { isError: boolean; structuredContent: { error: string } } };
-    assert.equal(callJson.result.isError, true);
-    assert.equal(callJson.result.structuredContent.error, 'NO_DELEGATED_SESSION');
-    assert.ok(!listJson.result.tools.some(t => t.name === 'memory_status'), 'retired tools are not advertised');
+    const call = await postMcpRpc<{ result: { isError: boolean; structuredContent: { error: string } } }>(
+      baseUrl,
+      tokens.access_token,
+      'tools/call',
+      { name: 'memory_recall', arguments: { query: 'preferences' } },
+      { id: 4 },
+    );
+    assert.equal(call.status, 200);
+    assert.equal(call.body.result.isError, true);
+    assert.equal(call.body.result.structuredContent.error, 'NO_DELEGATED_SESSION');
+    assert.ok(!list.body.result.tools.some(t => t.name === 'memory_status'), 'retired tools are not advertised');
 
     // 1-Click Browser Enrollment for Claude & ChatGPT -> Personal MCP URL + OpenAPI Action URL
     const enrollRes = await fetch(`${baseUrl}/api/connectors/enroll`, {
@@ -586,17 +495,17 @@ test('Streamable HTTP JSON-RPC 2.0 /mcp supports initialize, notifications/initi
     assert.ok(enrolled.connection.openApiUrl.endsWith('/openapi.json'));
 
     const enrolledEntry = oauthIssuer.connectController.getConnectorById(enrolled.connector.entryId)!;
-    const enrolledToken = await oauthIssuer.mintConnectorAccessToken({
+    const enrolledToken = await oauthIssuer.issueAccessToken({
       entry: enrolledEntry,
       resource: `${baseUrl}/mcp`,
     });
     const enrolledHeaders = {
-      Authorization: `Bearer ${enrolledToken.accessToken}`,
+      Authorization: `Bearer ${enrolledToken.access_token}`,
       'Content-Type': 'application/json',
     };
 
     // Retired legacy /mcp/c/:token endpoints & pre-signed authorize resource are gone
-    const legacyUrlRes = await fetch(`${baseUrl}/mcp/c/${enrolledToken.accessToken}`, {
+    const legacyUrlRes = await fetch(`${baseUrl}/mcp/c/${enrolledToken.access_token}`, {
       method: 'POST',
       headers: { 'Content-Type': 'application/json' },
       body: JSON.stringify({ jsonrpc: '2.0', id: 10, method: 'ping' }),
@@ -604,7 +513,7 @@ test('Streamable HTTP JSON-RPC 2.0 /mcp supports initialize, notifications/initi
     assert.equal(legacyUrlRes.status, 404);
 
     const preSignedAuthzUrl = new URL(`${baseUrl}/oauth/authorize`);
-    preSignedAuthzUrl.searchParams.set('client_id', dcr.client_id);
+    preSignedAuthzUrl.searchParams.set('client_id', clientId);
     preSignedAuthzUrl.searchParams.set('redirect_uri', 'http://127.0.0.1:9200/cb');
     preSignedAuthzUrl.searchParams.set('response_type', 'code');
     preSignedAuthzUrl.searchParams.set(
@@ -612,7 +521,7 @@ test('Streamable HTTP JSON-RPC 2.0 /mcp supports initialize, notifications/initi
       computeS256CodeChallenge('chatgpt-pkce-verifier-0123456789abcdef'),
     );
     preSignedAuthzUrl.searchParams.set('code_challenge_method', 'S256');
-    preSignedAuthzUrl.searchParams.set('resource', `${baseUrl}/mcp/c/${enrolledToken.accessToken}`);
+    preSignedAuthzUrl.searchParams.set('resource', `${baseUrl}/mcp/c/${enrolledToken.access_token}`);
     const preSignedAuthzRes = await fetch(preSignedAuthzUrl, {
       headers: { Accept: 'application/json' },
       redirect: 'manual',
@@ -772,7 +681,7 @@ test('Streamable HTTP JSON-RPC 2.0 /mcp supports initialize, notifications/initi
     assert.ok(mcpbText.includes('"manifest_version": "0.3"'));
     assert.ok(mcpbText.includes('icon.svg'));
     assert.equal(mcpbText.includes('/mcp/c/'), false, 'MCPB archive never embeds personal bearer URLs');
-    assert.equal(mcpbText.includes(enrolledToken.accessToken), false, 'MCPB archive never embeds personal tokens');
+    assert.equal(mcpbText.includes(enrolledToken.access_token), false, 'MCPB archive never embeds personal tokens');
     assert.ok(mcpbText.includes('oauth-authorization-server'), 'MCPB bridge uses OAuth 2.1 PKCE discovery');
 
     // Listing returns credential-free public OAuth setup + replacement impact metadata without minting bearer tokens.
@@ -851,8 +760,8 @@ test('Streamable HTTP JSON-RPC 2.0 /mcp supports initialize, notifications/initi
     const publicOpenApi = await fetch(enrolled.connection.openApiUrl);
     assert.equal(publicOpenApi.status, 200);
   } finally {
-    app.locals.closeInference();
+    server.closeAllConnections();
+    await closeServer();
     oauthIssuer.close();
-    await new Promise<void>(resolve => server.close(() => resolve()));
   }
 });

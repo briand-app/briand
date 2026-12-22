@@ -90,9 +90,6 @@ export function WorkspaceViews({ app }: { app: WorkspaceAppState }) {
             memories={data.memoriesToReview}
             onConfirmMemory={memory => data.confirmMemory(memory, { rethrow: true })}
             onDismissMemory={memory => data.hideMemory(memory, { rethrow: true })}
-            connectorProposals={data.stagedConnectorProposals}
-            onConfirmConnectorProposal={data.confirmConnectorProposal}
-            onDismissConnectorProposal={data.dismissConnectorProposal}
           />
         </Suspense>
       )}
@@ -140,7 +137,6 @@ export function WorkspaceViews({ app }: { app: WorkspaceAppState }) {
             onConnect={onConnect}
             onConfirmMemory={memory => void data.confirmMemory(memory)}
             onDismissMemory={memory => void data.hideMemory(memory)}
-            onMemorySaved={onRefreshData}
           />
         </Suspense>
       )}

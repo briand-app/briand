@@ -223,7 +223,6 @@ export async function startGateway(
     cfg.dwnEastAdminToken,
     cfg.dwnWestAdminToken,
     cfg.oauthMasterKey,
-    cfg.appHostingToken,
   ].filter(Boolean);
   const inference = cfg.apiKey
     ? new GuardedInferenceProvider(
@@ -413,9 +412,6 @@ export async function startGateway(
     codeSandbox,
     usageLedger,
     semanticIndex,
-    vapidPublicKey: cfg.vapidPublicKey || undefined,
-    vapidPrivateKey: cfg.vapidPrivateKey || undefined,
-    vapidSubject: cfg.vapidSubject || undefined,
     entitlementLedger,
     blindTokenVerifier,
     feedbackStore,
@@ -444,7 +440,6 @@ export async function startGateway(
     publicIssuerUrl,
     walletConnectUrl: cfg.walletConnectUrl,
     walletOrigins,
-    appModelVariants: cfg.appModelVariants,
   });
 
   const server = await new Promise<Server>((resolveListen, rejectListen) => {

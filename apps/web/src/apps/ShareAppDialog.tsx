@@ -1,12 +1,30 @@
 import { useEffect, useId, useMemo, useRef, useState } from 'react';
 import { Check, Copy, ExternalLink, QrCode, Sparkles, Wallet } from 'lucide-react';
 import { QRCodeSVG } from 'qrcode.react';
+import type { PersonalApp } from '@briand/shared/personal-apps';
 import { copyTextToClipboard } from '../format';
 import { Modal } from '../shared/ui';
 import { buildShareAppUrls, type ShareAppMode } from '../share-app-urls';
+import { refreshSharedApps } from '../workspace-stores';
 import './apps.css';
 
 export { buildShareAppUrls };
+
+/** Refreshes apps state and resolves the currently shareable published release for `appId`, if any. */
+export async function resolveShareableApp(
+  ownerDid: string,
+  appId: string,
+): Promise<{ app?: PersonalApp; error?: string }> {
+  const fresh = await refreshSharedApps(ownerDid);
+  if (!fresh || fresh.error || fresh.accessRequired) {
+    return { error: fresh?.error };
+  }
+  const current = fresh.apps.find(item => item.appId === appId);
+  if (current?.publishedVersion && current.publishedUrl && buildShareAppUrls(current.publishedUrl)?.ownWalletUrl) {
+    return { app: current };
+  }
+  return {};
+}
 
 export interface ShareAppDialogProps {
   ownerDid: string;

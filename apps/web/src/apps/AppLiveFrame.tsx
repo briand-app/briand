@@ -2,10 +2,8 @@ import { useCallback, useEffect, useMemo, useRef, useState } from 'react';
 import { AlertTriangle, ExternalLink, Globe, LoaderCircle, Monitor, Pencil, RotateCw, Smartphone } from 'lucide-react';
 import type { AppArtifact, AppPreviewScreenshot } from '@briand/shared/app-artifacts';
 import type { PersonalAppManifest } from '@briand/shared/personal-apps';
-import { describeServicePurpose } from '@briand/shared/public-services';
 import { backgroundApi } from '../background-client';
-import { AppScreenshotsGallery } from './AppPreview';
-import { formatHost } from './app-creator-helpers';
+import { AppScreenshotsGallery, ExternalServicesList } from './AppPreview';
 import { errorText } from '../shared/ui';
 import './apps.css';
 
@@ -139,7 +137,7 @@ export default function AppLiveFrame({
     setArtifactLoading(true);
     setArtifactError('');
     const query = needFullArtifact ? '' : '?preview=1';
-    void backgroundApi<Omit<AppArtifact, 'sourceArchive'>>(
+    void backgroundApi<AppArtifact>(
       `/apps/${encodeURIComponent(appId)}/versions/${encodeURIComponent(versionId)}/artifact${query}`,
     )
       .then(res => {
@@ -407,21 +405,7 @@ export default function AppLiveFrame({
 
       {servicesOpen && externalSources.length > 0 && (
         <div className="app-live-services-drawer" role="region" aria-label="External services">
-          <ul>
-            {externalSources.map(source => {
-              const host = formatHost(source.url);
-              const purpose = describeServicePurpose(source.url, source.purpose, source.label);
-              return (
-                <li key={source.id || source.url}>
-                  <div className="preview-service-main">
-                    <strong>{source.label || host}</strong>
-                    <code className="sharing-url">{source.url}</code>
-                  </div>
-                  <p className="preview-service-purpose">{purpose}</p>
-                </li>
-              );
-            })}
-          </ul>
+          <ExternalServicesList sources={externalSources} />
         </div>
       )}
 

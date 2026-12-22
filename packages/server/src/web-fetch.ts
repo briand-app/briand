@@ -1,10 +1,14 @@
-import { lookup } from 'node:dns/promises';
-import { request as httpRequest, type IncomingMessage } from 'node:http';
-import { request as httpsRequest } from 'node:https';
+import type { IncomingMessage } from 'node:http';
 import type { Transform } from 'node:stream';
 import { createBrotliDecompress, createGunzip, createInflate, constants as zlibConstants } from 'node:zlib';
 import { InferenceToolError, type FunctionToolDefinition, type InferenceTool } from './inference.js';
-import { isBlockedEgressIp, type DnsLookupAllFn, type DnsResolvedAddress } from './egress-guard.js';
+import {
+  defaultDnsLookupAll,
+  openPinnedHttpRequest,
+  resolveSafeAddress,
+  type DnsLookupAllFn,
+  type DnsResolvedAddress,
+} from './egress-guard.js';
 import { detectCredentialLeak } from '@briand/shared/memory';
 import { safeWebSourceUrl, type WebSource } from '@briand/shared/web-sources';
 
@@ -228,27 +232,16 @@ function readPinnedResponse(
 ): Promise<WebFetchTransportResponse> {
   return new Promise((resolvePromise, rejectPromise) => {
     signal.throwIfAborted();
-    const isHttps = url.protocol === 'https:';
-    const requestor = isHttps ? httpsRequest : httpRequest;
-    const req = requestor(
+    const req = openPinnedHttpRequest(
+      url,
+      address,
       {
-        hostname: url.hostname,
-        port: Number(url.port || (isHttps ? 443 : 80)),
-        path: url.pathname + url.search,
         method: 'GET',
-        ...(isHttps ? { servername: url.hostname } : {}),
         headers: {
           Accept:
             'text/html, application/xhtml+xml, application/json, text/plain, text/markdown, text/csv, application/xml;q=0.8',
           'Accept-Encoding': 'gzip, deflate, br',
           'User-Agent': 'briand-web-fetch/1.0',
-        },
-        lookup: (_host, options, callback) => {
-          if (typeof options === 'object' && options?.all) {
-            (callback as (err: NodeJS.ErrnoException | null, addresses: DnsResolvedAddress[]) => void)(null, [address]);
-          } else {
-            callback(null, address.address, address.family);
-          }
         },
       },
       (res: IncomingMessage) => {
@@ -377,10 +370,7 @@ function readPinnedResponse(
 }
 
 export function createWebFetchTool(options: WebFetchOptions = {}): InferenceTool {
-  const dnsLookup: DnsLookupAllFn =
-    options.dnsLookup ??
-    (async hostname =>
-      (await lookup(hostname, { all: true })).map(item => ({ address: item.address, family: item.family as 4 | 6 })));
+  const dnsLookup: DnsLookupAllFn = options.dnsLookup ?? defaultDnsLookupAll;
   const cache = new Map<string, { result: unknown }>();
   let fetches = 0;
 
@@ -407,16 +397,18 @@ export function createWebFetchTool(options: WebFetchOptions = {}): InferenceTool
       try {
         for (let hop = 0; hop <= MAX_REDIRECTS; hop++) {
           signal.throwIfAborted();
-          const addresses = await dnsLookup(currentUrl.hostname);
-          if (!addresses.length || addresses.some(addr => isBlockedEgressIp(addr.address))) {
+          let address: DnsResolvedAddress;
+          try {
+            address = await resolveSafeAddress(currentUrl, { allowHttp: true, dnsLookup });
+          } catch {
             throw new InferenceToolError(
               'That web address resolves to a private or local network and cannot be fetched.',
             );
           }
 
           const response = options.transport
-            ? await options.transport(currentUrl, addresses[0], signal)
-            : await readPinnedResponse(currentUrl, addresses[0], signal);
+            ? await options.transport(currentUrl, address, signal)
+            : await readPinnedResponse(currentUrl, address, signal);
 
           if ([301, 302, 303, 307, 308].includes(response.statusCode)) {
             if (hop >= MAX_REDIRECTS) {

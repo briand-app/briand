@@ -1,6 +1,7 @@
 import { useCallback, useEffect, useRef, useState } from 'react';
 import { ArrowRight, ArrowUp, AudioLines, Captions, Hand, Mic, MicOff, Square, Volume2, Waves, X } from 'lucide-react';
 import { BriandMark } from '../shared/BriandMark';
+import { useFocusTrap } from '../shared/ui';
 import { errorText } from '../error-text';
 import type { SpeechVoiceOption } from '../api';
 import { VoiceCaptureError, type CapturedVoiceAudio } from '../voice-capture';
@@ -616,17 +617,11 @@ export function VoiceModeOverlay({
     return () => window.clearTimeout(timer);
   }, [notice]);
 
-  // Initial focus inside dialog and focus restoration on close
-  useEffect(() => {
-    if (!open) return;
-    const previous = document.activeElement;
-    sheetRef.current?.focus();
-    return () => {
-      if (previous instanceof HTMLElement && previous.isConnected) {
-        previous.focus();
-      }
-    };
-  }, [open]);
+  useFocusTrap(sheetRef, {
+    active: open,
+    onEscape: () => onCloseRef.current(),
+    preventEscapeDefault: true,
+  });
 
   // Keep streaming captions scrolled to latest text
   useEffect(() => {
@@ -634,19 +629,6 @@ export function VoiceModeOverlay({
     const el = captionsRef.current;
     if (el) el.scrollTop = el.scrollHeight;
   }, [open, showCaptions, userCaption, assistantCaption]);
-
-  // Escape exits Voice Mode cleanly
-  useEffect(() => {
-    if (!open) return;
-    const onKeyDown = (event: KeyboardEvent) => {
-      if (event.key === 'Escape') {
-        event.preventDefault();
-        onCloseRef.current();
-      }
-    };
-    window.addEventListener('keydown', onKeyDown);
-    return () => window.removeEventListener('keydown', onKeyDown);
-  }, [open]);
 
   const toggleMute = () => {
     const next = !muted;
@@ -704,12 +686,6 @@ export function VoiceModeOverlay({
   };
 
   const handleDialogKeyDown = (event: React.KeyboardEvent<HTMLDivElement>) => {
-    if (event.key === 'Escape') {
-      event.preventDefault();
-      event.stopPropagation();
-      onCloseRef.current();
-      return;
-    }
     const targetTag = (event.target as HTMLElement | null)?.tagName;
     if (
       event.key === ' ' &&
@@ -734,26 +710,6 @@ export function VoiceModeOverlay({
     ) {
       event.preventDefault();
       toggleMute();
-      return;
-    }
-    if (event.key !== 'Tab') return;
-    const controls = [
-      ...event.currentTarget.querySelectorAll<HTMLElement>(
-        'button:enabled, input:enabled, textarea:enabled, select:enabled, a[href]',
-      ),
-    ].filter(control => control.getClientRects().length > 0);
-    if (!controls.length) {
-      event.preventDefault();
-      return;
-    }
-    const first = controls[0];
-    const last = controls[controls.length - 1];
-    if (event.shiftKey && (document.activeElement === first || document.activeElement === sheetRef.current)) {
-      event.preventDefault();
-      last.focus();
-    } else if (!event.shiftKey && document.activeElement === last) {
-      event.preventDefault();
-      first.focus();
     }
   };
 

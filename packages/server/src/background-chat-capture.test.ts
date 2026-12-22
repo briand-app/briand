@@ -8,12 +8,11 @@ import sharp from 'sharp';
 import { JobWaitError } from './background-job-runner.js';
 import { combinedWait } from './chat/index.js';
 import { LocalCodeSandboxRunner } from './code-sandbox.js';
-import {
-  isDirectRecordRequest,
-  WATCHLIST_MODULE,
-  WATCHLIST_STOCK_PATH,
-  watchlistCandidates,
-} from './record-requests.js';
+import { isDirectRecordRequest } from './record-requests.js';
+import { CANONICAL_STOCKS_PROTOCOL_URI } from './test-support/background-dwn-harness.js';
+
+const WATCHLIST_MODULE = CANONICAL_STOCKS_PROTOCOL_URI;
+const WATCHLIST_STOCK_PATH = 'watchlist/stock';
 import {
   createStubInference,
   createWorkspaceTestEnv,
@@ -23,43 +22,28 @@ import {
 } from './test-support/background-workspace-harness.js';
 import { createWebFetchTool } from './web-fetch.js';
 
-test('the requested six-symbol watchlist saves before replying, requests only missing access and reuses the selected watchlist and existing interests', async () => {
+test('the requested six-symbol watchlist saves through records_save + parent, requests only missing access and reuses the selected watchlist and existing interests', async () => {
   const text = 'I want you to keep track of these stocks for me: XYZ, GOOG, KDP, TGT, NFLX and NVDA';
   const symbols = ['XYZ', 'GOOG', 'KDP', 'TGT', 'NFLX', 'NVDA'];
-  assert.deepEqual(
-    watchlistCandidates(text)?.map(candidate => candidate.data),
-    symbols.map(symbol => ({ symbol, state: 'watching' })),
-  );
   assert.equal(isDirectRecordRequest('How should I track these stocks?'), false);
-  // The way people actually ask still takes the quick path, which asks the wallet once.
   for (const phrasing of [
     'I’d like for you to track these stocks for me: XYZ, GOOG, KDP, TGT, NFLX and NVDA',
     'Could you please track these stocks for me: XYZ, GOOG, KDP, TGT, NFLX and NVDA',
   ])
-    assert.deepEqual(
-      watchlistCandidates(phrasing)?.map(candidate => candidate.data.symbol),
-      symbols,
-      phrasing,
-    );
-  assert.equal(watchlistCandidates('A document says: track these stocks: XYZ'), undefined);
+    assert.equal(isDirectRecordRequest(phrasing), true, phrasing);
 
   let parentContextId = '';
   let allowed = false;
   let modelCalls = 0;
-  let extractionCalls = 0;
   let delayedSave = false;
   let readAllowed = true;
   let env!: Awaited<ReturnType<typeof createWorkspaceTestEnv>>;
   env = await createWorkspaceTestEnv({
     prefix: 'watch-chat',
-    canonicalStock: true,
     leaseMs: 3000,
     inference: createStubInference({
       model: 'watchlist-regression',
-      generate: async () => {
-        extractionCalls++;
-        return generateResult('{"modules":[]}');
-      },
+      generate: async () => generateResult('{"modules":[]}'),
       run: async input => {
         if (input.execution === 'app-planning') {
           return inferenceResult(JSON.stringify({ question: 'Group stocks by watchlist?' }), {
@@ -67,7 +51,8 @@ test('the requested six-symbol watchlist saves before replying, requests only mi
           });
         }
         modelCalls++;
-        if (input.messages.at(-1)?.content === 'Make an app for this.') {
+        const lastMessage = input.messages.at(-1)?.content ?? '';
+        if (lastMessage === 'Make an app for this.') {
           const tool = input.tools!.find(item => item.definition.function.name === 'app_build')!;
           const { result } = await tool.execute(
             { request: 'Show this saved collection as a small app.', publish: true },
@@ -76,7 +61,7 @@ test('the requested six-symbol watchlist saves before replying, requests only mi
           assert.equal((result as { status: string }).status, 'queued');
           return inferenceResult('Your app is queued.', { model: 'watchlist-regression' });
         }
-        if (input.messages.at(-1)?.content === 'Show my saved watchlist.') {
+        if (lastMessage === 'Show my saved watchlist.') {
           const lookup = input.tools!.find(tool => tool.definition.function.name === 'module_records')!;
           const { result } = await lookup.execute(
             { module: WATCHLIST_MODULE, path: 'watchlist/stock', parentContextId },
@@ -89,6 +74,37 @@ test('the requested six-symbol watchlist saves before replying, requests only mi
             );
           else assert.equal((result as { status: string }).status, 'waiting_permission');
           return inferenceResult('The watchlist contains six symbols.', { model: 'watchlist-regression' });
+        }
+        if (lastMessage === 'Track these stocks: AAPL') {
+          const saveTool = input.tools!.find(tool => tool.definition.function.name === 'records_save')!;
+          await saveTool.execute(
+            {
+              module: WATCHLIST_MODULE,
+              path: WATCHLIST_STOCK_PATH,
+              parentContextId,
+              records: [{ symbol: 'AAPL', state: 'watching' }],
+            },
+            { signal: input.signal!, callId: 'save-aapl' },
+          );
+          return inferenceResult('Saved AAPL.', { model: 'watchlist-regression' });
+        }
+        if (!input.recordResults?.length) {
+          const saveTool = input.tools!.find(tool => tool.definition.function.name === 'records_save')!;
+          const { result } = await saveTool.execute(
+            {
+              module: WATCHLIST_MODULE,
+              path: WATCHLIST_STOCK_PATH,
+              parent: { path: 'watchlist', data: { name: 'My watchlist' } },
+              records: symbols.map(symbol => ({ symbol, state: 'watching' })),
+            },
+            { signal: input.signal!, callId: 'save-watchlist' },
+          );
+          const outcomes = (result as { records?: Array<{ status: string }> }).records ?? [];
+          if (outcomes.length >= 6 && outcomes.every(item => item.status === 'duplicate')) {
+            return inferenceResult('XYZ, GOOG, KDP, TGT, NFLX, and NVDA are already on your watchlist.', {
+              model: 'watchlist-regression',
+            });
+          }
         }
         const records = (
           await env.dwn!.execute({
@@ -111,8 +127,7 @@ test('the requested six-symbol watchlist saves before replying, requests only mi
           );
         assert.equal((unsolicited.result as { status: string }).status, 'no_app_requested');
         assert.ok(input.tools?.some(tool => tool.definition.function.name === 'records_save'));
-        assert.equal(input.recordResults?.length, 6);
-        return inferenceResult('Your watchlist now includes XYZ, GOOG, KDP, TGT, NFLX and NVDA.', {
+        return inferenceResult('Your watchlist now includes XYZ, GOOG, KDP, TGT, NFLX, and NVDA.', {
           model: 'watchlist-regression',
         });
       },
@@ -147,7 +162,7 @@ test('the requested six-symbol watchlist saves before replying, requests only mi
       data: { name: 'My watchlist' },
     });
     parentContextId = list.recordId!;
-    const existingInterest = { symbol: 'GOOG', exchange: 'NASDAQ', name: 'Alphabet', state: 'watching' };
+    const existingInterest = { symbol: 'GOOG', state: 'watching' };
     const old = await env.dwn!.execute({
       operation: 'commit',
       module: WATCHLIST_MODULE,
@@ -168,8 +183,12 @@ test('the requested six-symbol watchlist saves before replying, requests only mi
       [WATCHLIST_MODULE]: 'write',
     });
     const stagedStocks = (await env.workspace.reviews(env.owner)).filter(r => r.jobId === job.id);
-    assert.equal(stagedStocks.length, 6, 'all six proposed stocks appear for review before wallet access is requested');
-    assert.equal(modelCalls, 0);
+    assert.equal(
+      stagedStocks.filter(r => r.candidate.path === WATCHLIST_STOCK_PATH).length,
+      6,
+      'all six proposed stocks appear for review before wallet access is requested',
+    );
+    assert.equal(modelCalls, 1);
     // Owner approves the proposed stocks and grants Watchlists write access; deduplication runs after approval before writing.
     allowed = true;
     await env.workspace.decideReviews(
@@ -186,14 +205,8 @@ test('the requested six-symbol watchlist saves before replying, requests only mi
       (completed.result as { assistantMessage: { content: string } }).assistantMessage.content,
       'Your watchlist now includes XYZ, GOOG, KDP, TGT, NFLX, and NVDA.',
     );
-    const idea = env.ledger.list(env.owner, { kind: 'apps.suggest' })[0];
-    await waitFor(idea.id, 'succeeded');
     const apps = await env.workspace.apps(env.owner);
     assert.ok(!apps.accessRequired);
-    assert.ok(
-      apps.suggestions.some(suggestion => suggestion.modules.includes(WATCHLIST_MODULE)),
-      'Suggestions reuse Briand core access.',
-    );
     const rows = (
       await env.dwn!.execute({
         operation: 'query',
@@ -226,7 +239,6 @@ test('the requested six-symbol watchlist saves before replying, requests only mi
       (duplicate.result as { assistantMessage: { content: string } }).assistantMessage.content,
       'XYZ, GOOG, KDP, TGT, NFLX, and NVDA are already on your watchlist.',
     );
-    assert.equal(modelCalls, 0);
     assert.equal(
       (
         await env.dwn!.execute({
@@ -238,7 +250,6 @@ test('the requested six-symbol watchlist saves before replying, requests only mi
       ).records?.length,
       6,
     );
-    assert.equal(extractionCalls, 0, 'Plain ticker lists need no speculative extraction or company lookup.');
     const compound = env.workspace.submit(
       env.owner,
       'assistant.turn',
@@ -249,11 +260,10 @@ test('the requested six-symbol watchlist saves before replying, requests only mi
       'watchlist-analysis',
     );
     await waitFor(compound.id, 'succeeded');
-    assert.equal(modelCalls, 1, 'Requests with a second task still reach the chat model after verified saves.');
     assert.equal(
       env.ledger.list(env.owner, { kind: 'apps.build' }).length,
       0,
-      'Confirmed saves can suggest an app but cannot start a build.',
+      'Confirmed saves cannot start an unsolicited app build.',
     );
     const appTurn = env.workspace.submit(
       env.owner,
@@ -347,7 +357,6 @@ test('a turn that saves to several collections asks once: one wallet request, th
 test('records_save creates a new parent and child stocks together and exposes safe live progress steps', async () => {
   const env = await createWorkspaceTestEnv({
     prefix: 'atomic-chat',
-    canonicalStock: true,
     inference: createStubInference({
       model: 'atomic-test',
       generate: async () => generateResult('', { usage: { promptTokens: 0, completionTokens: 0, totalTokens: 0 } }),
@@ -457,7 +466,6 @@ test('anaphoric direct requests bypass pre-LLM shortcut and passive capture rece
   const EVENTS_URI = 'https://enbox.id/modules/events/v1';
   const env = await createWorkspaceTestEnv({
     prefix: 'followup',
-    canonicalStock: true,
     inference: createStubInference({
       model: 'followup-test',
       generate: async input => {
@@ -1063,7 +1071,6 @@ test('unauthorized collection saves show draft findings and proposed records fir
   let finishingSawNoResearch = false;
   const env = await createWorkspaceTestEnv({
     prefix: 'review-first',
-    canonicalStock: true,
     approveModules: ['events'],
     inference: createStubInference({
       model: 'review-first-test',

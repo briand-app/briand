@@ -408,6 +408,17 @@ function checkTypes(requiredWrites, checkWalletUi) {
   const problems = breaking.map(diagnostic =>
     located(appFile.getLineAndCharacterOfPosition(diagnostic.start ?? 0).line + 1, message(diagnostic)),
   );
+  // Catch nested StoreCollectionFamily passed directly to useStore() via native TS2345.
+  for (const diagnostic of diagnostics) {
+    if (diagnostic.file !== appFile || diagnostic.code !== 2345) continue;
+    if (!/StoreCollectionFamily/.test(message(diagnostic))) continue;
+    problems.push(
+      located(
+        appFile.getLineAndCharacterOfPosition(diagnostic.start ?? 0).line + 1,
+        'Nested collection requires a parent contextId. Call collection.within(parentContextId) for a selected parent, or use app.children(module, path, parentContextIds) for multiple parents.',
+      ),
+    );
+  }
   const reported = new Set();
   let usesWalletUi = false;
   let referencesWalletConnect = false;
@@ -459,60 +470,6 @@ function checkTypes(requiredWrites, checkWalletUi) {
   const isNestedPath = type =>
     type.isUnion() ? type.types.every(isNestedPath) : type.isStringLiteral() && type.value.includes('/');
 
-  // Track variable bindings, props, destructuring, and helper returns pointing to collections/families:
-  // const col = app.collection(mod, path) [.within(...)], <Modal eventsCol={eventsCol} />, props.eventsCol, etc.
-  const collectionMeta = new Map();
-  const objectPropsMeta = new Map();
-  const functionReturnMeta = new Map();
-
-  const metaKey = meta => `${meta.mod ?? ''}#${meta.path ?? ''}#${meta.hasWithin ? '1' : '0'}`;
-  const addMetas = (list, items) => {
-    let added = false;
-    for (const meta of items) {
-      if (!meta) continue;
-      const key = metaKey(meta);
-      if (!list.some(existing => metaKey(existing) === key)) {
-        list.push(meta);
-        added = true;
-      }
-    }
-    return added;
-  };
-  const addPropMetas = (propMap, propName, items) => {
-    if (!propName || !items.length) return false;
-    let list = propMap.get(propName);
-    if (!list) {
-      list = [];
-      propMap.set(propName, list);
-    }
-    return addMetas(list, items);
-  };
-  const bindCollectionSym = (sym, items) => {
-    if (!sym || !items.length) return false;
-    let list = collectionMeta.get(sym);
-    if (!list) {
-      list = [];
-      collectionMeta.set(sym, list);
-    }
-    return addMetas(list, items);
-  };
-  const bindObjectPropSym = (sym, propName, items) => {
-    if (!sym || !propName || !items.length) return false;
-    let propMap = objectPropsMeta.get(sym);
-    if (!propMap) {
-      propMap = new Map();
-      objectPropsMeta.set(sym, propMap);
-    }
-    return addPropMetas(propMap, propName, items);
-  };
-  const bindObjectPropsSym = (sym, sourceMap) => {
-    if (!sym || !sourceMap || sourceMap.size === 0) return false;
-    let changed = false;
-    for (const [propName, items] of sourceMap) {
-      if (bindObjectPropSym(sym, propName, items)) changed = true;
-    }
-    return changed;
-  };
   const unwrapExpr = expr => {
     while (
       expr &&
@@ -525,71 +482,15 @@ function checkTypes(requiredWrites, checkWalletUi) {
     }
     return expr;
   };
-  const getPropertyNameText = nameNode => {
-    if (!nameNode) return undefined;
-    if (ts.isIdentifier(nameNode) || ts.isStringLiteral(nameNode) || ts.isNumericLiteral(nameNode)) {
-      return nameNode.text;
-    }
-    return undefined;
-  };
-  const unwrapFunctionLike = (node, depth = 0) => {
-    if (!node || depth > 5) return undefined;
-    const expr = unwrapExpr(node);
-    if (ts.isFunctionDeclaration(expr) || ts.isFunctionExpression(expr) || ts.isArrowFunction(expr)) {
-      return expr;
-    }
-    if (ts.isCallExpression(expr) && expr.arguments.length >= 1) {
-      const callee = unwrapExpr(expr.expression);
-      const calleeName = ts.isIdentifier(callee)
-        ? callee.text
-        : ts.isPropertyAccessExpression(callee)
-          ? callee.name.text
-          : undefined;
-      if (calleeName === 'memo' || calleeName === 'forwardRef') {
-        return unwrapFunctionLike(expr.arguments[0], depth + 1);
-      }
-    }
-    return undefined;
-  };
-  const resolveSymbolFunction = sym => {
-    if (!sym) return undefined;
-    const decls = sym.getDeclarations?.() ?? [];
-    for (const decl of decls) {
-      if (ts.isFunctionDeclaration(decl)) return decl;
-      if (ts.isVariableDeclaration(decl) && decl.initializer) {
-        const fn = unwrapFunctionLike(decl.initializer);
-        if (fn) return fn;
-      }
-    }
-    return undefined;
-  };
-  const collectReturnExpressions = body => {
-    if (!body) return [];
-    if (!ts.isBlock(body)) return [body];
-    const out = [];
-    const walk = node => {
-      if (ts.isReturnStatement(node) && node.expression) {
-        out.push(node.expression);
-        return;
-      }
-      if (ts.isFunctionDeclaration(node) || ts.isFunctionExpression(node) || ts.isArrowFunction(node)) {
-        return;
-      }
-      ts.forEachChild(node, walk);
-    };
-    ts.forEachChild(body, walk);
-    return out;
-  };
 
-  const resolveCollectionExprs = (rawExpr, depth = 0) => {
-    if (!rawExpr || depth > 8) return [];
+  // Single-pass direct and local-variable resolution for `app.collection(mod, path)` / `.within(...)`.
+  const localCollections = new Map();
+  const resolveCollectionExpr = (rawExpr, depth = 0) => {
+    if (!rawExpr || depth > 6) return undefined;
     const expr = unwrapExpr(rawExpr);
-    if (!expr) return [];
+    if (!expr) return undefined;
     if (ts.isConditionalExpression(expr)) {
-      const merged = [];
-      addMetas(merged, resolveCollectionExprs(expr.whenTrue, depth + 1));
-      addMetas(merged, resolveCollectionExprs(expr.whenFalse, depth + 1));
-      return merged;
+      return resolveCollectionExpr(expr.whenTrue, depth + 1) ?? resolveCollectionExpr(expr.whenFalse, depth + 1);
     }
     if (ts.isBinaryExpression(expr)) {
       const op = expr.operatorToken.kind;
@@ -598,30 +499,14 @@ function checkTypes(requiredWrites, checkWalletUi) {
         op === ts.SyntaxKind.BarBarToken ||
         op === ts.SyntaxKind.QuestionQuestionToken
       ) {
-        const merged = [];
-        addMetas(merged, resolveCollectionExprs(expr.right, depth + 1));
-        addMetas(merged, resolveCollectionExprs(expr.left, depth + 1));
-        return merged;
+        return resolveCollectionExpr(expr.right, depth + 1) ?? resolveCollectionExpr(expr.left, depth + 1);
       }
     }
     if (ts.isIdentifier(expr)) {
       const sym = checker.getSymbolAtLocation(expr);
-      return sym ? [...(collectionMeta.get(sym) ?? [])] : [];
-    }
-    if (ts.isPropertyAccessExpression(expr)) {
-      const base = unwrapExpr(expr.expression);
-      const propName = expr.name.text;
-      if (ts.isIdentifier(base)) {
-        const sym = checker.getSymbolAtLocation(base);
-        const propList = sym ? objectPropsMeta.get(sym)?.get(propName) : undefined;
-        if (propList?.length) return [...propList];
-      }
-      const baseProps = resolveObjectProps(base, depth + 1);
-      const found = baseProps.get(propName);
-      if (found?.length) return [...found];
+      return sym ? localCollections.get(sym) : undefined;
     }
     if (ts.isCallExpression(expr)) {
-      // Unwrap useMemo(() => app.collection(...), [...])
       const callee = unwrapExpr(expr.expression);
       const isMemo =
         (ts.isIdentifier(callee) && callee.text === 'useMemo') ||
@@ -631,206 +516,48 @@ function checkTypes(requiredWrites, checkWalletUi) {
         expr.arguments[0] &&
         (ts.isArrowFunction(expr.arguments[0]) || ts.isFunctionExpression(expr.arguments[0]))
       ) {
-        const merged = [];
-        for (const retExpr of collectReturnExpressions(expr.arguments[0].body)) {
-          addMetas(merged, resolveCollectionExprs(retExpr, depth + 1));
+        const body = expr.arguments[0].body;
+        if (!ts.isBlock(body)) return resolveCollectionExpr(body, depth + 1);
+        for (const stmt of body.statements) {
+          if (ts.isReturnStatement(stmt) && stmt.expression) {
+            const found = resolveCollectionExpr(stmt.expression, depth + 1);
+            if (found) return found;
+          }
         }
-        return merged;
+        return undefined;
       }
       if (ts.isPropertyAccessExpression(callee)) {
         const method = callee.name.text;
         if (method === 'collection' && expr.arguments.length >= 2) {
           const modType = checker.getTypeAtLocation(expr.arguments[0]);
           const pathType = checker.getTypeAtLocation(expr.arguments[1]);
-          return [
-            {
-              modType,
-              pathType,
-              mod: literalString(modType),
-              path: literalString(pathType),
-              isNested: isNestedPath(pathType),
-              hasWithin: false,
-            },
-          ];
+          return {
+            modType,
+            pathType,
+            mod: literalString(modType),
+            path: literalString(pathType),
+            isNested: isNestedPath(pathType),
+            hasWithin: false,
+          };
         }
         if (method === 'within') {
-          const bases = resolveCollectionExprs(callee.expression, depth + 1);
-          return bases.map(base => ({ ...base, hasWithin: true }));
+          const base = resolveCollectionExpr(callee.expression, depth + 1);
+          return base ? { ...base, hasWithin: true } : undefined;
         }
       }
-      if (ts.isIdentifier(callee)) {
-        const fnSym = checker.getSymbolAtLocation(callee);
-        const ret = fnSym ? functionReturnMeta.get(fnSym) : undefined;
-        if (ret?.direct?.length) return [...ret.direct];
-      }
     }
-    return [];
+    return undefined;
   };
 
-  const resolveObjectProps = (rawExpr, depth = 0) => {
-    const out = new Map();
-    if (!rawExpr || depth > 6) return out;
-    const expr = unwrapExpr(rawExpr);
-    if (!expr) return out;
-    if (ts.isIdentifier(expr)) {
-      const sym = checker.getSymbolAtLocation(expr);
-      const existing = sym ? objectPropsMeta.get(sym) : undefined;
-      if (existing) {
-        for (const [k, v] of existing) addPropMetas(out, k, v);
-      }
-      return out;
+  const collectLocals = node => {
+    if (ts.isVariableDeclaration(node) && ts.isIdentifier(node.name) && node.initializer) {
+      const meta = resolveCollectionExpr(node.initializer);
+      const sym = meta ? checker.getSymbolAtLocation(node.name) : undefined;
+      if (sym && meta) localCollections.set(sym, meta);
     }
-    if (ts.isObjectLiteralExpression(expr)) {
-      for (const prop of expr.properties) {
-        if (ts.isPropertyAssignment(prop)) {
-          const name = getPropertyNameText(prop.name);
-          addPropMetas(out, name, resolveCollectionExprs(prop.initializer, depth + 1));
-        } else if (ts.isShorthandPropertyAssignment(prop)) {
-          const valSym = checker.getShorthandAssignmentValueSymbol(prop);
-          const direct = valSym ? [...(collectionMeta.get(valSym) ?? [])] : [];
-          addPropMetas(out, prop.name.text, direct.length ? direct : resolveCollectionExprs(prop.name, depth + 1));
-        } else if (ts.isSpreadAssignment(prop)) {
-          for (const [k, v] of resolveObjectProps(prop.expression, depth + 1)) addPropMetas(out, k, v);
-        }
-      }
-      return out;
-    }
-    if (ts.isCallExpression(expr)) {
-      const callee = unwrapExpr(expr.expression);
-      const isMemo =
-        (ts.isIdentifier(callee) && callee.text === 'useMemo') ||
-        (ts.isPropertyAccessExpression(callee) && callee.name.text === 'useMemo');
-      if (
-        isMemo &&
-        expr.arguments[0] &&
-        (ts.isArrowFunction(expr.arguments[0]) || ts.isFunctionExpression(expr.arguments[0]))
-      ) {
-        for (const retExpr of collectReturnExpressions(expr.arguments[0].body)) {
-          for (const [k, v] of resolveObjectProps(retExpr, depth + 1)) addPropMetas(out, k, v);
-        }
-        return out;
-      }
-      if (ts.isIdentifier(callee)) {
-        const fnSym = checker.getSymbolAtLocation(callee);
-        const ret = fnSym ? functionReturnMeta.get(fnSym) : undefined;
-        if (ret?.props) {
-          for (const [k, v] of ret.props) addPropMetas(out, k, v);
-        }
-      }
-    }
-    return out;
+    ts.forEachChild(node, collectLocals);
   };
-
-  const bindFunctionReturnMeta = (sym, body) => {
-    if (!sym || !body) return false;
-    const retDirect = [];
-    const retProps = new Map();
-    for (const retExpr of collectReturnExpressions(body)) {
-      addMetas(retDirect, resolveCollectionExprs(retExpr));
-      for (const [k, v] of resolveObjectProps(retExpr)) addPropMetas(retProps, k, v);
-    }
-    if (!retDirect.length && !retProps.size) return false;
-    let entry = functionReturnMeta.get(sym);
-    if (!entry) {
-      entry = { direct: [], props: new Map() };
-      functionReturnMeta.set(sym, entry);
-    }
-    let updated = addMetas(entry.direct, retDirect);
-    for (const [k, v] of retProps) {
-      if (addPropMetas(entry.props, k, v)) updated = true;
-    }
-    return updated;
-  };
-
-  const bindParamFromObjectProps = (paramName, propMap) => {
-    if (!paramName || !propMap || propMap.size === 0) return false;
-    let changed = false;
-    if (ts.isIdentifier(paramName)) {
-      const sym = checker.getSymbolAtLocation(paramName);
-      if (bindObjectPropsSym(sym, propMap)) changed = true;
-    } else if (ts.isObjectBindingPattern(paramName)) {
-      for (const el of paramName.elements) {
-        if (el.dotDotDotToken && ts.isIdentifier(el.name)) {
-          const restSym = checker.getSymbolAtLocation(el.name);
-          if (bindObjectPropsSym(restSym, propMap)) changed = true;
-          continue;
-        }
-        if (!ts.isIdentifier(el.name)) continue;
-        const propName = getPropertyNameText(el.propertyName) ?? el.name.text;
-        const metas = propMap.get(propName);
-        if (metas?.length) {
-          const elSym = checker.getSymbolAtLocation(el.name);
-          if (bindCollectionSym(elSym, metas)) changed = true;
-        }
-      }
-    }
-    return changed;
-  };
-
-  // Fixed-point propagation across variables, destructuring, custom hooks, helper calls, and JSX component props.
-  for (let pass = 0; pass < 6; pass++) {
-    let changed = false;
-    const propagate = node => {
-      if (ts.isVariableDeclaration(node) && node.initializer) {
-        if (ts.isIdentifier(node.name)) {
-          const sym = checker.getSymbolAtLocation(node.name);
-          const direct = resolveCollectionExprs(node.initializer);
-          if (bindCollectionSym(sym, direct)) changed = true;
-          const propsMap = resolveObjectProps(node.initializer);
-          if (bindObjectPropsSym(sym, propsMap)) changed = true;
-          const fn = unwrapFunctionLike(node.initializer);
-          if (fn && bindFunctionReturnMeta(sym, fn.body)) changed = true;
-        } else if (ts.isObjectBindingPattern(node.name)) {
-          const propsMap = resolveObjectProps(node.initializer);
-          if (bindParamFromObjectProps(node.name, propsMap)) changed = true;
-        }
-      }
-      if (ts.isFunctionDeclaration(node) && node.name && node.body) {
-        if (bindFunctionReturnMeta(checker.getSymbolAtLocation(node.name), node.body)) changed = true;
-      }
-      if ((ts.isJsxOpeningElement(node) || ts.isJsxSelfClosingElement(node)) && ts.isIdentifier(node.tagName)) {
-        const tagSym = checker.getSymbolAtLocation(node.tagName);
-        const fn = resolveSymbolFunction(tagSym);
-        if (fn && fn.parameters.length >= 1) {
-          const jsxProps = new Map();
-          for (const attr of node.attributes.properties) {
-            if (
-              ts.isJsxAttribute(attr) &&
-              attr.initializer &&
-              ts.isJsxExpression(attr.initializer) &&
-              attr.initializer.expression
-            ) {
-              const attrName = ts.isIdentifier(attr.name) ? attr.name.text : attr.name.getText(appFile);
-              addPropMetas(jsxProps, attrName, resolveCollectionExprs(attr.initializer.expression));
-            } else if (ts.isJsxSpreadAttribute(attr)) {
-              for (const [k, v] of resolveObjectProps(attr.expression)) addPropMetas(jsxProps, k, v);
-            }
-          }
-          if (bindParamFromObjectProps(fn.parameters[0].name, jsxProps)) changed = true;
-        }
-      }
-      if (ts.isCallExpression(node) && ts.isIdentifier(node.expression) && node.arguments.length > 0) {
-        const fnSym = checker.getSymbolAtLocation(node.expression);
-        const fn = resolveSymbolFunction(fnSym);
-        if (fn) {
-          for (let i = 0; i < Math.min(node.arguments.length, fn.parameters.length); i++) {
-            const arg = node.arguments[i];
-            const param = fn.parameters[i];
-            if (ts.isIdentifier(param.name)) {
-              const pSym = checker.getSymbolAtLocation(param.name);
-              if (bindCollectionSym(pSym, resolveCollectionExprs(arg))) changed = true;
-              if (bindObjectPropsSym(pSym, resolveObjectProps(arg))) changed = true;
-            } else if (ts.isObjectBindingPattern(param.name)) {
-              if (bindParamFromObjectProps(param.name, resolveObjectProps(arg))) changed = true;
-            }
-          }
-        }
-      }
-      ts.forEachChild(node, propagate);
-    };
-    propagate(appFile);
-    if (!changed) break;
-  }
+  collectLocals(appFile);
 
   const checkObjectFields = (dataArg, mod, p, callProblems) => {
     if (!dataArg || !mod || !p) return;
@@ -872,8 +599,8 @@ function checkTypes(requiredWrites, checkWalletUi) {
       }
 
       if (declName === 'useStore' && declFile.includes('@enbox/react') && node.arguments.length >= 1) {
-        const metas = resolveCollectionExprs(node.arguments[0]);
-        if (metas.some(meta => meta.isNested && !meta.hasWithin)) {
+        const meta = resolveCollectionExpr(node.arguments[0]);
+        if (meta?.isNested && !meta.hasWithin) {
           callProblems.push(
             located(
               callLine,
@@ -905,8 +632,8 @@ function checkTypes(requiredWrites, checkWalletUi) {
         if (method === 'run' && ts.isPropertyAccessExpression(node.expression.expression)) {
           const opName = node.expression.expression.name.text;
           if (['create', 'patch', 'delete'].includes(opName)) {
-            const metas = resolveCollectionExprs(node.expression.expression.expression);
-            for (const meta of metas) {
+            const meta = resolveCollectionExpr(node.expression.expression.expression);
+            if (meta) {
               const binding = meta.mod ? bindingByModule.get(meta.mod) : undefined;
               if (meta.mod && meta.path && binding?.paths.has(meta.path)) {
                 if ((opName === 'create' || opName === 'patch') && !binding.writable) {
@@ -955,7 +682,7 @@ function checkTypes(requiredWrites, checkWalletUi) {
       if (
         declFile === resolve('src/runtime.ts') &&
         node.arguments.length >= 1 &&
-        ['useDataSource', 'fetchDataSource', 'openSourceLink'].includes(declName ?? '')
+        ['useDataSource', 'fetchDataSource'].includes(declName ?? '')
       ) {
         const sourceId = literalString(checker.getTypeAtLocation(node.arguments[0]));
         if (sourceId !== undefined && !sourceIds.has(sourceId)) {

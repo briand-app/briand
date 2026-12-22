@@ -8,7 +8,7 @@ import {
   parseMemoryCandidates,
   resolveMemorySet,
 } from '@briand/shared/memory';
-import { ASSISTANT_PROTOCOL_URI } from '@briand/shared/protocol';
+import { BRIAND_PROTOCOL_URI } from '@briand/shared/briand-protocol';
 import { extractSessionMarkers } from '@briand/shared/session-markers';
 import type { AssistantTurnTrace, MemoryExtractTrace } from '@briand/shared/traces';
 import type { JobExecutionContext } from '../background-job-runner.js';
@@ -51,7 +51,6 @@ interface CaptureTurnMemoriesInput {
   assistantMessageId: string;
   userText: string;
   assistantText: string;
-  directCaptureDone: boolean;
   context: JobExecutionContext;
 }
 
@@ -68,20 +67,15 @@ export async function captureTurnMemories(params: CaptureTurnMemoriesInput): Pro
     assistantMessageId,
     userText,
     assistantText,
-    directCaptureDone,
     context,
   } = params;
   if (!userText.trim() || DO_NOT_REMEMBER_RE.test(userText) || detectCredentialLeak(userText).leaked) return;
   const markersResult = await extractSessionMarkers(userText, { conversationId, messageId: userMessageId });
-  const runLlm =
-    !directCaptureDone &&
-    !isSimpleGeneralTurn(userText) &&
-    hasPersonalMemorySignal(userText) &&
-    Boolean(workspace.inference);
+  const runLlm = !isSimpleGeneralTurn(userText) && hasPersonalMemorySignal(userText) && Boolean(workspace.inference);
   if (!markersResult.markers.length && !runLlm) return;
 
   const startedMs = Date.now();
-  const memoryRows = await workspace.capture.records(owner, ASSISTANT_PROTOCOL_URI, 'memory', context).catch(() => []);
+  const memoryRows = await workspace.capture.records(owner, BRIAND_PROTOCOL_URI, 'memory', context).catch(() => []);
   const existingActive = resolveMemorySet(
     memoryRows.map(row => normalizeMemoryRecord({ ...row.data, id: row.id } as unknown as MemoryRecord)),
   ).filter(isActiveMemory);
@@ -133,7 +127,7 @@ export async function captureTurnMemories(params: CaptureTurnMemoriesInput): Pro
       owner,
       {
         operation: 'commit',
-        module: ASSISTANT_PROTOCOL_URI,
+        module: BRIAND_PROTOCOL_URI,
         path: 'memory',
         operationId: `${context.lease.job.id}:mem:${idxKey}`,
         data: data as unknown as Record<string, unknown>,
@@ -217,10 +211,7 @@ interface RecallTurnMemoriesInput {
   signal?: AbortSignal;
 }
 
-function toTraceMemory(
-  memory: MemoryRecord,
-  matchReason: 'lexical' | 'semantic' | 'entity' | 'core',
-): RecalledTraceMemory {
+function toTraceMemory(memory: MemoryRecord, matchReason: 'lexical' | 'semantic' | 'core'): RecalledTraceMemory {
   const ev = memory.evidence?.[0];
   const source: NonNullable<RecalledTraceMemory['source']> = {
     ...(memory.sourceConversationId || ev?.conversationId
@@ -240,12 +231,11 @@ function toTraceMemory(
     status: memory.status,
     matchReason,
     ...(memory.updatedAt ? { updatedAt: memory.updatedAt } : {}),
-    ...(memory.entities?.length ? { entities: memory.entities.slice(0, 8) } : {}),
     ...(Object.keys(source).length ? { source } : {}),
   };
 }
 
-/** Filters active owner memories and runs hybrid lexical/semantic/entity + core recall for a chat turn. */
+/** Filters active owner memories and runs hybrid lexical/semantic + core recall for a chat turn. */
 export async function recallTurnMemories(params: RecallTurnMemoriesInput): Promise<{
   recalledMemories: RecalledTraceMemory[];
   recalled: MemoryContext[];
@@ -260,19 +250,6 @@ export async function recallTurnMemories(params: RecallTurnMemoriesInput): Promi
     isForgotten: id => Boolean(workspace.coordinator?.jobs?.isForgottenSource?.(owner, id)),
   });
   const nowIso = new Date().toISOString();
-  const queryLower = query.toLowerCase();
-  const entityMatchIds = new Set(
-    memories
-      .filter(
-        m =>
-          Array.isArray(m.entities) &&
-          m.entities.some(ent => {
-            const token = ent.split(':').slice(1).join(':').trim().toLowerCase();
-            return token.length >= 2 && queryLower.includes(token);
-          }),
-      )
-      .map(m => m.id),
-  );
   const {
     detailed: detailedRecall,
     core: coreMemories,
@@ -294,11 +271,8 @@ export async function recallTurnMemories(params: RecallTurnMemoriesInput): Promi
   });
   const recalledMemories: RecalledTraceMemory[] = [
     ...detailedRecall.memories.map(memory => {
-      const matchReason: 'lexical' | 'semantic' | 'entity' = entityMatchIds.has(memory.id)
-        ? 'entity'
-        : !lexicalIds.has(memory.id) && semanticMatchedIds.has(memory.id)
-          ? 'semantic'
-          : 'lexical';
+      const matchReason: 'lexical' | 'semantic' =
+        !lexicalIds.has(memory.id) && semanticMatchedIds.has(memory.id) ? 'semantic' : 'lexical';
       return toTraceMemory(memory, matchReason);
     }),
     ...coreMemories.map(memory => toTraceMemory(memory, 'core')),

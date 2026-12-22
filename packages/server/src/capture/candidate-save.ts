@@ -1,4 +1,4 @@
-import { ATTACHMENT_PROTOCOL_URI } from '@briand/shared/attachment-protocol';
+import { BRIAND_PROTOCOL_URI } from '@briand/shared/briand-protocol';
 import type { BackgroundDataRecord, BackgroundDataResult } from '@briand/shared/background-data';
 import { FILES_PROTOCOL_URI, type PortableFileRef } from '@briand/shared/files-protocol';
 import {
@@ -11,7 +11,6 @@ import { canonicalJson } from '@briand/shared/record-schema';
 import type { CaptureCandidate, CapturePolicy, CaptureReceipt, CaptureReview } from '@briand/shared/workspace-protocol';
 import { JobExecutionError } from '../background-job-runner.js';
 import { completeDateTimes } from '../record-repair.js';
-import { WATCHLIST_MODULE, WATCHLIST_STOCK_PATH } from '../record-requests.js';
 import { checkAccessAndPlacement, type CapturePathDescriptor, type SaveContext } from './candidate-access.js';
 import {
   autoLinkSourceAttachments,
@@ -49,23 +48,9 @@ function matchExistingRecords(
   resolvedExisting: BackgroundDataRecord[],
 ): BackgroundDataRecord[] {
   // Identity-key matching is strictly internal to Briand-created imported custom modules
-  // for multi-table batch staging. Built-in Enbox modules rely on read-before-write recordId lookup,
-  // plus post-approval symbol deduplication for stock-watchlists when proposed before wallet access.
+  // for multi-table batch staging. Built-in Enbox modules rely on read-before-write recordId lookup.
   const identityFields = item.bundle.source === 'imported' ? (item.capture.identityFields?.[candidate.path] ?? []) : [];
-  const watchlistSymbol =
-    !candidate.recordId &&
-    candidate.module === WATCHLIST_MODULE &&
-    candidate.path === WATCHLIST_STOCK_PATH &&
-    typeof candidate.data.symbol === 'string' &&
-    candidate.data.symbol.trim()
-      ? candidate.data.symbol.trim().toUpperCase()
-      : undefined;
   if (candidate.recordId) return resolvedExisting.filter(record => record.id === candidate.recordId);
-  if (watchlistSymbol) {
-    return resolvedExisting.filter(
-      record => typeof record.data.symbol === 'string' && record.data.symbol.trim().toUpperCase() === watchlistSymbol,
-    );
-  }
   if (
     identityFields.length &&
     identityFields.every(field => candidate.data[field] !== undefined && candidate.data[field] !== '')
@@ -266,8 +251,8 @@ async function stageInitialReviewIfNeeded(
   ];
   const reviewRequiredAccess: Record<string, AccessLevel> = {};
   if (candidate.fileLinks?.some(link => link.kind === 'attachment')) {
-    if (!access.modules?.includes(ATTACHMENT_PROTOCOL_URI))
-      mergeAccessLevel(reviewRequiredAccess, ATTACHMENT_PROTOCOL_URI, 'read');
+    if (!access.modules?.includes(BRIAND_PROTOCOL_URI))
+      mergeAccessLevel(reviewRequiredAccess, BRIAND_PROTOCOL_URI, 'read');
     if (!access.modules?.includes(FILES_PROTOCOL_URI))
       mergeAccessLevel(reviewRequiredAccess, FILES_PROTOCOL_URI, 'write');
   }

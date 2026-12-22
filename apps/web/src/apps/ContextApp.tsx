@@ -22,7 +22,7 @@ import { approveJobAccess, cancelJob, jobPermission, needsRenewal, renewJobAcces
 import { JobAccessCard, RenewAccessCard } from '../inbox/JobAccessCard';
 import AppPreview from './AppPreview';
 import AppCreator, { draftFromApp, type AppDraft } from './AppCreator';
-import ShareAppDialog, { buildShareAppUrls } from './ShareAppDialog';
+import ShareAppDialog, { buildShareAppUrls, resolveShareableApp } from './ShareAppDialog';
 import { useBackgroundJobs } from '../use-background-jobs';
 import {
   appBuildSteps,
@@ -31,8 +31,7 @@ import {
   extractPublicationState,
   jobStep,
 } from '../job-progress';
-import { useAppAb } from '../app-ab';
-import { refreshSharedApps, useSharedApps } from '../workspace-stores';
+import { useSharedApps } from '../workspace-stores';
 import type { ActiveAppPane } from '../chat/ResponseDetails';
 import { Modal, errorText } from '../shared/ui';
 import './apps.css';
@@ -217,18 +216,9 @@ export function AppBuildCard({
     checkingShareRef.current = true;
     setError('');
     try {
-      const fresh = await refreshSharedApps(owner);
-      if (!fresh || fresh.error || fresh.accessRequired) {
-        setSharingVersion(undefined);
-        if (fresh?.error) setError(fresh.error);
-        return;
-      }
-      const current = fresh.apps.find(item => item.appId === appId);
-      if (current?.publishedVersion && current.publishedUrl && buildShareAppUrls(current.publishedUrl)?.ownWalletUrl) {
-        setSharingVersion(current.publishedVersion);
-      } else {
-        setSharingVersion(undefined);
-      }
+      const { app: current, error: shareError } = await resolveShareableApp(owner, appId);
+      if (shareError) setError(shareError);
+      setSharingVersion(current?.publishedVersion);
     } finally {
       checkingShareRef.current = false;
     }
@@ -262,7 +252,7 @@ export function AppBuildCard({
       return;
     }
     let activeFetch = true;
-    void backgroundApi<Omit<AppArtifact, 'sourceArchive'>>(
+    void backgroundApi<AppArtifact>(
       `/apps/${encodeURIComponent(appId)}/versions/${encodeURIComponent(version)}/artifact?preview=1`,
     )
       .then(artifact => {
@@ -344,17 +334,6 @@ export function AppBuildCard({
     metaParts.push(`Elapsed ${formatElapsed(elapsedMs)}`);
   if (isRunning && active && active.attempts > 1) metaParts.push(`Attempt ${active.attempts} of ${active.maxAttempts}`);
   const buildMeta = metaParts.join(' · ');
-  const ab = useAppAb();
-  const buildModels =
-    isRecord(result?.buildModels) &&
-    typeof result.buildModels.appPlanning === 'string' &&
-    typeof result.buildModels.appCode === 'string'
-      ? (result.buildModels as { appPlanning: string; appCode: string })
-      : undefined;
-  const resultVariantId = typeof result?.modelVariant === 'string' ? result.modelVariant : undefined;
-  const variantLabel = resultVariantId
-    ? (ab.variants.find(v => v.id === resultVariantId)?.label ?? resultVariantId)
-    : 'Server default';
   const question =
     active?.status === 'waiting_review' && isRecord(active.result) && typeof active.result.question === 'string'
       ? active.result.question
@@ -449,11 +428,6 @@ export function AppBuildCard({
             <span className="app-card-preview-badge">Sample data</span>
           </button>
         </div>
-      )}
-      {ab.enabled && buildModels && (
-        <p className="field-hint">
-          A/B: {variantLabel} ({buildModels.appPlanning} / {buildModels.appCode})
-        </p>
       )}
       {error || lookup.error ? (
         <p role="alert" className="background-error">
@@ -801,9 +775,7 @@ export function CollectionApp({
           owner={owner}
           draft={effectiveDraft}
           context={context}
-          intentKey={
-            effectiveDraft.suggestionId ? `suggested-app:${effectiveDraft.suggestionId}` : id ? key + ':' + id : key
-          }
+          intentKey={id ? key + ':' + id : key}
           onClose={() => {
             setComposing(false);
             setActiveDraft(undefined);

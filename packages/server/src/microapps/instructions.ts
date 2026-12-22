@@ -38,7 +38,7 @@ export function buildAppGenerationInstructions(opts: Partial<AppPromptCapabiliti
   }
   if (needsExternalData) {
     runtimeExports.push(
-      `  * \`useDataSource<T>(sourceId, parameters?)\` / \`fetchDataSource<T>(sourceId, parameters?)\` / \`openSourceLink(sourceId, url)\` / \`parseCsv(text)\` / \`parseRss(text)\`.`,
+      `  * \`useDataSource<T>(sourceId, parameters?)\` / \`fetchDataSource<T>(sourceId, parameters?)\` / \`parseCsv(text)\` / \`parseRss(text)\`.`,
     );
   }
 
@@ -144,7 +144,3 @@ Verify every repair satisfies the native \`@enbox/react\` + \`ModuleStore\` cont
 - Implement all planned workflow writes (\`create.run\`, \`patch.run\`, \`delete.run\`) behind user actions matching granted permissions (NEVER call \`delete.run\` unless the binding explicitly grants \`'delete'\`; use \`patch.run\` for cancel/archive when only \`'write'\` is granted).
 - Reply with ONLY one valid JSON object {"tsx":"<the complete repaired App.tsx>","css":"<the complete stylesheet>"} with escaped strings and NO markdown fences inside them.`;
 }
-
-export const APP_GENERATION_INSTRUCTIONS = buildAppGenerationInstructions();
-
-export const APP_REPAIR_INSTRUCTIONS = buildAppRepairInstructions();

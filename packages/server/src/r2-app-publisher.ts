@@ -4,9 +4,45 @@ import { openSecureSqliteDatabase } from './sqlite.js';
 import type { AppArtifact } from '@briand/shared/app-artifacts';
 import { canonicalJson } from '@briand/shared/record-schema';
 import { appSlugCandidate, isValidAppSlug } from './app-slug.js';
+import { withKeyedLock } from './async-lock.js';
 import { JobExecutionError, JobWaitError } from './background-job-runner.js';
 import type { AppPublication, AppPublisher, CurrentAppDeployment } from './microapps/index.js';
-import { hostedHeaders, releaseDigest, releaseFile, upgradeHostedShell } from './published-wallet-origin.js';
+
+const WALLET_REFERRER_POLICY = 'strict-origin';
+const shaHex = (bytes: Buffer) => createHash('sha256').update(bytes).digest('hex');
+
+interface PublicReleaseFile {
+  path: string;
+  data: Buffer;
+  size: number;
+  sha256: string;
+}
+
+/** Only the maintained wildcard policy belongs to the host; preserve all other directives/routes. */
+function hostedHeaders(source: string): string {
+  const lines = source.split('\n');
+  const wildcard = lines.findIndex(line => line.trim() === '/*');
+  if (wildcard < 0)
+    return source + (source && !source.endsWith('\n') ? '\n' : '') + '/*\n  Referrer-Policy: strict-origin\n';
+  let index = wildcard + 1;
+  while (index < lines.length && !/^[^\s#]/.test(lines[index]!)) {
+    if (/^\s+Referrer-Policy\s*:/i.test(lines[index]!)) {
+      lines[index] = lines[index]!.replace(/(:\s*)[^\r]*/, '$1' + WALLET_REFERRER_POLICY);
+      return lines.join('\n');
+    }
+    index++;
+  }
+  lines.splice(wildcard + 1, 0, '  Referrer-Policy: strict-origin');
+  return lines.join('\n');
+}
+
+function releaseFile(path: string, data: Buffer): PublicReleaseFile {
+  return { path, data, size: data.length, sha256: shaHex(data) };
+}
+
+function releaseDigest(files: PublicReleaseFile[]): string {
+  return shaHex(Buffer.from(canonicalJson(files.map(({ path, size, sha256 }) => ({ path, size, sha256 })))));
+}
 
 export interface R2AppPublisherOptions {
   path: string;
@@ -94,81 +130,15 @@ export class R2AppPublisher implements AppPublisher {
           updated_at TEXT NOT NULL,
           PRIMARY KEY (owner_did, app_id)
         );`);
-      const columns = this.db.prepare('PRAGMA table_info(app_publications)').all() as Array<{
-        name: string;
-        notnull: number;
-        dflt_value: string | null;
-      }>;
-      const expectedColumns = new Set([
-        'request_id',
-        'owner_did',
-        'app_id',
-        'version_id',
-        'artifact_digest',
-        'hosting_digest',
-        'slug',
-        'state',
-        'receipt_json',
-        'generation',
-        'created_at',
-      ]);
+      const columns = this.db.prepare('PRAGMA table_info(app_publications)').all() as Array<{ name: string }>;
       const columnNames = new Set(columns.map(col => col.name));
-      const hasLegacyBlockingColumns = columns.some(
-        col => !expectedColumns.has(col.name) && col.notnull === 1 && col.dflt_value === null,
-      );
-      if (hasLegacyBlockingColumns) {
-        const hostingExpr = columnNames.has('hosting_digest') ? 'hosting_digest' : 'NULL';
-        const slugExpr = columnNames.has('slug') ? "COALESCE(slug, '')" : "''";
-        const genExpr = columnNames.has('generation') ? 'COALESCE(generation, 0)' : '0';
-        this.db.exec('BEGIN IMMEDIATE;');
-        try {
-          this.db.exec(`
-            DROP TABLE IF EXISTS app_publications_r2_migration;
-            CREATE TABLE app_publications_r2_migration (
-              request_id TEXT PRIMARY KEY,
-              owner_did TEXT NOT NULL,
-              app_id TEXT NOT NULL,
-              version_id TEXT NOT NULL,
-              artifact_digest TEXT NOT NULL,
-              hosting_digest TEXT,
-              slug TEXT NOT NULL,
-              state TEXT NOT NULL,
-              receipt_json TEXT,
-              generation INTEGER NOT NULL DEFAULT 0,
-              created_at TEXT NOT NULL
-            );
-            INSERT INTO app_publications_r2_migration (
-              request_id, owner_did, app_id, version_id, artifact_digest,
-              hosting_digest, slug, state, receipt_json, generation, created_at
-            )
-            SELECT
-              request_id, owner_did, app_id, version_id, artifact_digest,
-              ${hostingExpr}, ${slugExpr}, state, receipt_json, ${genExpr}, created_at
-            FROM app_publications;
-            DROP TABLE app_publications;
-            ALTER TABLE app_publications_r2_migration RENAME TO app_publications;
-          `);
-          this.db.exec('COMMIT;');
-        } catch (err) {
-          try {
-            this.db.exec('ROLLBACK;');
-          } catch {
-            /* ignore */
-          }
-          throw err;
-        }
-        options.onStateDirty?.();
-      } else {
-        if (!columnNames.has('slug')) {
-          this.db.exec("ALTER TABLE app_publications ADD COLUMN slug TEXT NOT NULL DEFAULT ''");
-          options.onStateDirty?.();
-        }
-        if (!columnNames.has('hosting_digest')) {
-          this.db.exec('ALTER TABLE app_publications ADD COLUMN hosting_digest TEXT');
-          options.onStateDirty?.();
-        }
-        if (!columnNames.has('generation')) {
-          this.db.exec('ALTER TABLE app_publications ADD COLUMN generation INTEGER NOT NULL DEFAULT 0');
+      for (const [col, def] of [
+        ['slug', "TEXT NOT NULL DEFAULT ''"],
+        ['hosting_digest', 'TEXT'],
+        ['generation', 'INTEGER NOT NULL DEFAULT 0'],
+      ] as const) {
+        if (!columnNames.has(col)) {
+          this.db.exec(`ALTER TABLE app_publications ADD COLUMN ${col} ${def}`);
           options.onStateDirty?.();
         }
       }
@@ -187,19 +157,7 @@ export class R2AppPublisher implements AppPublisher {
   }
 
   private withApp<T>(ownerDid: string, appId: string, work: () => Promise<T>): Promise<T> {
-    const key = `${ownerDid}\0${appId}`;
-    const prior = this.appLocks.get(key) ?? Promise.resolve();
-    const next = prior.catch(() => undefined).then(work);
-    const settled = next
-      .then(
-        () => undefined,
-        () => undefined,
-      )
-      .finally(() => {
-        if (this.appLocks.get(key) === settled) this.appLocks.delete(key);
-      });
-    this.appLocks.set(key, settled);
-    return next;
+    return withKeyedLock(this.appLocks, `${ownerDid}\0${appId}`, work);
   }
 
   private async resolveOrClaimSlug(ownerDid: string, appId: string, signal?: AbortSignal): Promise<string> {
@@ -499,17 +457,10 @@ export class R2AppPublisher implements AppPublisher {
       publicFiles.push(releaseFile('_headers', Buffer.from(hostedHeaders(''))));
     }
 
-    const legacyShell =
-      !publicFiles.some(file => file.path === 'sw.js') &&
-      publicFiles
-        .find(file => file.path === 'index.html')!
-        .data.toString('utf8')
-        .includes('<script src="./host.js" defer>');
-    const hostedFiles = legacyShell ? await upgradeHostedShell(publicFiles) : publicFiles;
-    const hostingDigest = releaseDigest(hostedFiles);
-    const headersFile = hostedFiles.find(file => file.path === '_headers');
+    const hostingDigest = releaseDigest(publicFiles);
+    const headersFile = publicFiles.find(file => file.path === '_headers');
     const headersText = headersFile ? headersFile.data.toString('utf8') : hostedHeaders('');
-    const uploadFiles = hostedFiles
+    const uploadFiles = publicFiles
       .filter(file => file.path !== '_headers')
       .map(file => ({
         path: file.path,

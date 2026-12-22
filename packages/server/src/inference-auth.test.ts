@@ -111,18 +111,18 @@ test('real browser-key proof creates an inference-only session, mints Bearer tok
 });
 
 test('cross-origin Bearer sessions work without cookies, fail closed on invalid Bearer headers, and revoke on logout', async () => {
-  const auth = new InferenceAuth({ audience: 'https://enbox.id, https://enbox.pages.dev', secure: true });
-  const previewOrigin = 'https://feat-u10.enbox.pages.dev';
+  const auth = new InferenceAuth({ audience: 'https://briand.app, https://briand.pages.dev', secure: true });
+  const allowedOrigin = 'https://briand.pages.dev';
   const noopRes = { cookie() {}, clearCookie() {} } as unknown as Response;
   const did = await DidJwk.create();
 
-  const challenge = auth.challenge({ headers: { origin: previewOrigin } } as Request, noopRes);
-  assert.equal(challenge.audience, previewOrigin);
+  const challenge = auth.challenge({ headers: { origin: allowedOrigin } } as Request, noopRes);
+  assert.equal(challenge.audience, allowedOrigin);
   const signed = await proof(challenge, did);
-  const established = await auth.establish({ headers: { origin: previewOrigin } } as Request, noopRes, signed);
+  const established = await auth.establish({ headers: { origin: allowedOrigin } } as Request, noopRes, signed);
   assert.match(established.token, /^[A-Za-z0-9_-]{43}$/);
 
-  const bearerReq = { headers: { origin: previewOrigin, authorization: `Bearer ${established.token}` } } as Request;
+  const bearerReq = { headers: { origin: allowedOrigin, authorization: `Bearer ${established.token}` } } as Request;
   assert.equal(auth.principal(bearerReq), did.uri);
   assert.equal(auth.account(bearerReq), signed.ownerDid);
   assert.deepEqual(auth.status(bearerReq), {
@@ -187,6 +187,10 @@ test('expired challenges, foreign origins, owner claims, network DIDs and privat
   await assert.rejects(() => auth.establish(b.req, b.res, stale), /missing or expired/);
   assert.throws(
     () => auth.challenge(browser('https://evil.example').req, b.res),
+    error => error instanceof InferenceAuthenticationError && error.status === 403,
+  );
+  assert.throws(
+    () => auth.challenge(browser('https://preview-42.enbox.pages.dev').req, b.res),
     error => error instanceof InferenceAuthenticationError && error.status === 403,
   );
   assert.throws(

@@ -9,8 +9,6 @@ import { ApiError, type Conversation, type ConversationDraftIds, type Message, t
 import { errorText } from './error-text';
 import { retrySignInNow } from './inference-auth';
 import { turnStep } from './job-progress';
-import { getActiveAppModelVariant } from './app-ab';
-import { isModuleAuthoringEnabled } from './module-authoring';
 
 export interface AssistantTurnInput {
   conversationId?: string | null;
@@ -91,8 +89,6 @@ export async function runBackgroundAssistant(input: AssistantTurnInput): Promise
   const requestId = input.logicalIds?.userMessage ?? crypto.randomUUID();
   const conversationKey = input.conversation?.logicalId ?? input.logicalIds?.conversation ?? crypto.randomUUID();
   input.onEvent({ type: 'status', status: 'Sending to Briand…', steps: [] });
-  const appModelVariant = getActiveAppModelVariant();
-  const allowModuleAuthoring = isModuleAuthoringEnabled();
   let job = await browserBackground.submit(
     'assistant.turn',
     {
@@ -101,8 +97,6 @@ export async function runBackgroundAssistant(input: AssistantTurnInput): Promise
       ...(timeZone() ? { timeZone: timeZone() } : {}),
       ...(input.conversationId ? { conversationId: input.conversationId } : {}),
       ...(attachments.length ? { attachments } : {}),
-      ...(appModelVariant ? { appModelVariant } : {}),
-      ...(allowModuleAuthoring ? { allowModuleAuthoring: true } : {}),
       ...(input.voiceMode ? { voiceMode: true } : {}),
       ...(input.quickCapture ? { quickCapture: true } : {}),
       ...(input.voiceDump ? { voiceDump: true } : {}),

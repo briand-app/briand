@@ -1,5 +1,5 @@
 import type { BackgroundDataRecord } from '@briand/shared/background-data';
-import { DATA_PROTOCOL_URI } from '@briand/shared/data-protocol';
+import { BRIAND_PROTOCOL_URI } from '@briand/shared/briand-protocol';
 import {
   detectCredentialLeak,
   normalizeMemoryRecord,
@@ -9,7 +9,6 @@ import {
   type MemoryRecord,
 } from '@briand/shared/memory';
 import { captureReadablePaths } from '@briand/shared/module-directory';
-import { ASSISTANT_PROTOCOL_URI } from '@briand/shared/protocol';
 import { recordTitle } from '@briand/shared/record-display';
 import { isReservedModule } from '@briand/shared/reserved-modules';
 import type { JobExecutionContext, JobOutcome } from '../background-job-runner.js';
@@ -211,7 +210,7 @@ export async function gatherDreamInputs(
 ): Promise<DreamGatheredInputs> {
   const [{ record: stateRecord, state: prevState }, purgeRows] = await Promise.all([
     readDreamState(workspace, owner, context),
-    workspace.capture.records(owner, DATA_PROTOCOL_URI, 'purge', context),
+    workspace.capture.records(owner, BRIAND_PROTOCOL_URI, 'purge', context),
   ]);
   const effectiveMode: MemoryDreamMode = explicitMode ? requestedMode : (prevState?.config?.mode ?? scheduleMode);
 
@@ -220,9 +219,9 @@ export async function gatherDreamInputs(
   const isForgotten = (id?: string) => Boolean(id && jobs.isForgottenSource(owner, id));
 
   const [rawMemoryRows, rawConvRows, rawMsgRows, status] = await Promise.all([
-    workspace.capture.records(owner, ASSISTANT_PROTOCOL_URI, 'memory', context),
-    workspace.capture.records(owner, ASSISTANT_PROTOCOL_URI, 'conversation', context),
-    workspace.capture.records(owner, ASSISTANT_PROTOCOL_URI, 'message', context),
+    workspace.capture.records(owner, BRIAND_PROTOCOL_URI, 'memory', context),
+    workspace.capture.records(owner, BRIAND_PROTOCOL_URI, 'conversation', context),
+    workspace.capture.records(owner, BRIAND_PROTOCOL_URI, 'message', context),
     workspace.data(owner, { operation: 'status' }, context),
   ]);
 

@@ -8,7 +8,6 @@ import { getMachineStatus, verifyAndPinMachineEnclave, wakeMachine } from './enc
 import { requestedAccess, type ModuleAccessRequest } from '@briand/shared/record-schema';
 import { internalWorkspaceBundle } from '@briand/shared/workspace-protocol';
 import type { BackgroundJob, BackgroundJobKind, JobSteeringNote, TurnPlanStep } from '@briand/shared/background-jobs';
-import { setServerModuleAuthoringMode, type ModuleAuthoringMode } from './module-authoring';
 
 export async function backgroundApi<T>(path: string, options?: RequestInit): Promise<T> {
   // Every one of these answers or fails on the gateway inside these limits (a check gives up on a silent worker
@@ -94,7 +93,7 @@ export interface BackgroundConnection {
   error?: string;
   errorCode?: string;
 }
-type SessionStatus = { ready: boolean; modules: string[]; moduleAuthoring?: ModuleAuthoringMode };
+type SessionStatus = { ready: boolean; modules: string[] };
 
 class BrowserBackgroundClient {
   private pending?: { owner: string; promise: Promise<void> };
@@ -163,7 +162,6 @@ class BrowserBackgroundClient {
         setStage('checking_session');
         try {
           const ready = await backgroundApi<SessionStatus>('/session');
-          if (ready.moduleAuthoring) setServerModuleAuthoringMode(ready.moduleAuthoring);
           if (browserData.getSnapshot().did !== owner) throw new Error('The connected wallet changed.');
           // Each check is a round trip to the worker; ask about every collection at once.
           const missing = (

@@ -1,12 +1,11 @@
 import assert from 'node:assert/strict';
 import { createHash } from 'node:crypto';
-import { readFileSync } from 'node:fs';
 import { join } from 'node:path';
 import test from 'node:test';
 import { sealDelegatedSessionForMachine } from '@briand/shared/capability-contract';
 import { captureDescriptors, moduleFingerprintSource, rankModules } from '@briand/shared/module-directory';
 import { reachableAppPaths } from '@briand/shared/personal-apps';
-import { BriandProtocol } from '@briand/shared/protocol';
+import { BriandProtocol } from '@briand/shared/briand-protocol';
 import { BACKGROUND_CONTEXT_ID } from '@briand/shared/workspace-protocol';
 import { protocolPaths, type ProtocolBundle } from '@briand/shared/record-schema';
 import { BrowserProtocolService } from '@briand/web/browser-protocols';
@@ -18,11 +17,251 @@ import { MicroAppArtifactStore } from './microapp-artifacts.js';
 import { WorkerSandboxManager } from './worker-sandbox.js';
 import { WorkerMachineRuntime } from './worker-machine-runtime.js';
 
-const example = (file: string) =>
-  JSON.parse(readFileSync(new URL(`../../modules/examples/${file}`, import.meta.url), 'utf8'));
-const definition: Parameters<BrowserProtocolService['import']>[0] = example('open-weight-models.json');
+const MODEL_URI = 'https://briand.app/modules/examples/open-weight-models/v1';
+const str = { type: 'string', minLength: 1, maxLength: 512 };
+const sourceSchema = {
+  type: 'object',
+  additionalProperties: false,
+  properties: { kind: str, uri: str, observedAt: { type: 'string', format: 'date-time' } },
+  required: ['kind', 'uri', 'observedAt'],
+};
+const schemaOf = (
+  name: string,
+  properties: Record<string, unknown>,
+  required: string[],
+  extra: Record<string, unknown> = {},
+) => ({
+  $schema: 'http://json-schema.org/draft-07/schema#',
+  $id: `${MODEL_URI}/schemas/${name}`,
+  type: 'object',
+  additionalProperties: false,
+  properties: { ...properties, source: sourceSchema },
+  required: [...required, 'source'],
+  ...extra,
+});
+const definition: Parameters<BrowserProtocolService['import']>[0] = {
+  definition: {
+    module: MODEL_URI,
+    published: false,
+    metadata: {
+      title: 'Open-weight models',
+      description: 'Compare LLM releases, artifacts, benchmarks, hardware runtimes and leaderboard rankings.',
+    },
+    types: Object.fromEntries(
+      ['release', 'artifact', 'benchmark', 'runtime', 'ranking'].map(t => [
+        t,
+        { dataFormats: ['application/json'], encryptionRequired: true, schema: `${MODEL_URI}/schemas/${t}` },
+      ]),
+    ),
+    structure: Object.fromEntries(
+      ['release', 'artifact', 'benchmark', 'runtime', 'ranking'].map(t => [t, { $size: { max: 65536 } }]),
+    ),
+  },
+  schemas: {
+    [`${MODEL_URI}/schemas/release`]: schemaOf(
+      'release',
+      {
+        releaseId: str,
+        publisher: str,
+        family: str,
+        name: str,
+        revision: str,
+        contextTokens: { type: 'integer', minimum: 1 },
+      },
+      ['releaseId', 'publisher', 'family', 'name', 'revision', 'contextTokens'],
+    ),
+    [`${MODEL_URI}/schemas/artifact`]: schemaOf(
+      'artifact',
+      { artifactId: str, releaseId: str, format: str, precision: str, sizeBytes: { type: 'integer', minimum: 1 } },
+      ['artifactId', 'releaseId', 'format', 'precision', 'sizeBytes'],
+    ),
+    [`${MODEL_URI}/schemas/benchmark`]: schemaOf(
+      'benchmark',
+      {
+        resultId: str,
+        releaseId: str,
+        artifactId: str,
+        suite: str,
+        suiteVersion: str,
+        split: str,
+        metric: str,
+        protocol: str,
+        unit: { type: 'string', enum: ['percent', 'fraction'] },
+        direction: { type: 'string', enum: ['higher', 'lower'] },
+        score: { type: 'number' },
+        evaluator: str,
+      },
+      [
+        'resultId',
+        'releaseId',
+        'artifactId',
+        'suite',
+        'suiteVersion',
+        'split',
+        'metric',
+        'protocol',
+        'unit',
+        'direction',
+        'score',
+        'evaluator',
+      ],
+      {
+        if: { properties: { unit: { const: 'percent' } } },
+        then: { properties: { score: { minimum: 0, maximum: 100 } } },
+      },
+    ),
+    [`${MODEL_URI}/schemas/runtime`]: schemaOf(
+      'runtime',
+      {
+        runId: str,
+        artifactId: str,
+        kind: { type: 'string', enum: ['measured', 'estimated'] },
+        deviceCount: { type: 'integer', minimum: 1 },
+        contextTokens: { type: 'integer', minimum: 1 },
+        peakDeviceMemoryGiB: { type: 'number', minimum: 0 },
+      },
+      ['runId', 'artifactId', 'kind', 'deviceCount', 'contextTokens', 'peakDeviceMemoryGiB'],
+    ),
+    [`${MODEL_URI}/schemas/ranking`]: schemaOf(
+      'ranking',
+      {
+        entryId: str,
+        releaseId: str,
+        leaderboard: str,
+        category: str,
+        snapshot: str,
+        rank: { type: 'integer', minimum: 1 },
+      },
+      ['entryId', 'releaseId', 'leaderboard', 'category', 'snapshot', 'rank'],
+    ),
+  },
+  capture: {
+    keywords: ['open weight', 'LLM', 'benchmark', 'hardware', 'model comparison'],
+    identityFields: {
+      release: ['releaseId'],
+      artifact: ['artifactId'],
+      benchmark: ['resultId'],
+      runtime: ['runId'],
+      ranking: ['entryId'],
+    },
+    appViews: ['table', 'chart'],
+  },
+};
 type Row = Record<string, unknown>;
-const fixture: Record<string, Row[]> = example('open-weight-models.fixture.json');
+const src1 = { kind: 'import', uri: 'https://catalog.example.org/orchid/1', observedAt: '2026-12-01T00:00:00Z' };
+const src2 = { kind: 'import', uri: 'https://catalog.example.org/orchid/2', observedAt: '2026-12-01T00:00:00Z' };
+const fixture: Record<string, Row[]> = {
+  release: [
+    {
+      releaseId: 'example/Orchid-4B@r1',
+      publisher: 'Example Lab',
+      family: 'Orchid',
+      name: 'Orchid 4B',
+      revision: 'r1',
+      contextTokens: 8192,
+      source: src1,
+    },
+    {
+      releaseId: 'example/Orchid-8B@r1',
+      publisher: 'Example Lab',
+      family: 'Orchid',
+      name: 'Orchid 8B',
+      revision: 'r1',
+      contextTokens: 32768,
+      source: src2,
+    },
+  ],
+  artifact: [
+    {
+      artifactId: 'example/Orchid-4B@r1#gguf-q4',
+      releaseId: 'example/Orchid-4B@r1',
+      format: 'GGUF',
+      precision: 'Q4_K_M',
+      sizeBytes: 2_800_000_000,
+      source: src1,
+    },
+    {
+      artifactId: 'example/Orchid-8B@r1#gguf-q4',
+      releaseId: 'example/Orchid-8B@r1',
+      format: 'GGUF',
+      precision: 'Q4_K_M',
+      sizeBytes: 5_200_000_000,
+      source: src2,
+    },
+  ],
+  benchmark: [
+    {
+      resultId: 'example-eval-1',
+      releaseId: 'example/Orchid-4B@r1',
+      artifactId: 'example/Orchid-4B@r1#gguf-q4',
+      suite: 'ExampleQA',
+      suiteVersion: '1.1',
+      split: 'test',
+      metric: 'accuracy',
+      protocol: 'zero-shot-greedy-v1',
+      unit: 'percent',
+      direction: 'higher',
+      score: 71,
+      evaluator: 'Example Lab',
+      source: src1,
+    },
+    {
+      resultId: 'example-eval-2',
+      releaseId: 'example/Orchid-8B@r1',
+      artifactId: 'example/Orchid-8B@r1#gguf-q4',
+      suite: 'ExampleQA',
+      suiteVersion: '1.1',
+      split: 'test',
+      metric: 'accuracy',
+      protocol: 'zero-shot-greedy-v1',
+      unit: 'percent',
+      direction: 'higher',
+      score: 78,
+      evaluator: 'Example Lab',
+      source: src2,
+    },
+  ],
+  runtime: [
+    {
+      runId: 'example-run-1',
+      artifactId: 'example/Orchid-4B@r1#gguf-q4',
+      kind: 'measured',
+      deviceCount: 1,
+      contextTokens: 4096,
+      peakDeviceMemoryGiB: 4.2,
+      source: src1,
+    },
+    {
+      runId: 'example-run-2',
+      artifactId: 'example/Orchid-8B@r1#gguf-q4',
+      kind: 'measured',
+      deviceCount: 1,
+      contextTokens: 4096,
+      peakDeviceMemoryGiB: 7.1,
+      source: src2,
+    },
+  ],
+  ranking: [
+    {
+      entryId: 'example-ranking-1',
+      releaseId: 'example/Orchid-4B@r1',
+      leaderboard: 'Example Board',
+      category: 'reasoning',
+      snapshot: '2026-12-01',
+      rank: 2,
+      source: src1,
+    },
+    {
+      entryId: 'example-ranking-2',
+      releaseId: 'example/Orchid-8B@r1',
+      leaderboard: 'Example Board',
+      category: 'reasoning',
+      snapshot: '2026-12-01',
+      rank: 1,
+      source: src2,
+    },
+  ],
+};
 
 test('a private model catalog survives import, delegated capture, comparison and a correction by release ID', async () => {
   const f = await createBackgroundDwnHarness({ startWithoutStock: true });
@@ -57,12 +296,13 @@ test('a private model catalog survives import, delegated capture, comparison and
       paths,
     );
     assert.deepEqual(reachableAppPaths(bundle, [bundle]).sort(), paths);
-    const badScore = await browser.prepare(bundle.id, {
-      path: 'benchmark',
-      data: { ...fixture.benchmark[0], unit: 'percent', score: 101 },
-    });
+    const badScore = await validateImportedSchema(
+      bundle.schemas[bundle.definition.types.benchmark.schema!]!,
+      bundle.schemas,
+      { ...fixture.benchmark[0], unit: 'percent', score: 101 },
+    );
     assert.equal(badScore.valid, false);
-    assert.ok(badScore.issues.some(issue => issue.path === '/data/score'));
+    assert.ok(badScore.errors.some(issue => issue.instancePath === '/score'));
 
     await checkPreview(f.dir, bundle);
     await browser.authorize(detail.id);

@@ -6,13 +6,13 @@ import { EntitlementError } from './entitlement-ledger.js';
 import { DEFAULT_APP_VISUAL_QA_MODEL, InferenceError, type InferenceProvider } from './inference.js';
 
 export { DEFAULT_APP_VISUAL_QA_MODEL };
-export const MAX_VISUAL_QA_IMAGES = 6;
-export const MAX_VISUAL_QA_ISSUES = 8;
-export const VISUAL_QA_TIMEOUT_MS = 30_000;
+const MAX_VISUAL_QA_IMAGES = 6;
+const MAX_VISUAL_QA_ISSUES = 8;
+const VISUAL_QA_TIMEOUT_MS = 30_000;
 const MAX_VISUAL_QA_BASE64_BYTES = 2_400_000;
 
-export type AppVisualIssueCategory = AppVisualQaIssueTrace['category'];
-export type AppVisualIssue = AppVisualQaIssueTrace;
+type AppVisualIssueCategory = AppVisualQaIssueTrace['category'];
+type AppVisualIssue = AppVisualQaIssueTrace;
 export type AppVisualQaVerdict = AppVisualQaTrace;
 
 const BLOCKING_SEVERITIES = new Set(['blocking', 'critical', 'high', 'severe', 'error']);

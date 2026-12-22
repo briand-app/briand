@@ -118,7 +118,6 @@ export interface AssistantTurnTrace {
   generationIds?: string[];
   finishReason?: string;
   userTimeZone?: string;
-  appModelVariant?: string;
   systemPrompt?: string;
   recalledMemoryIds?: string[];
   recalledMemories?: Array<{
@@ -127,9 +126,8 @@ export interface AssistantTurnTrace {
     kind?: string;
     originClass?: string;
     status?: string;
-    matchReason?: 'lexical' | 'semantic' | 'entity' | 'core';
+    matchReason?: 'lexical' | 'semantic' | 'core';
     updatedAt?: string;
-    entities?: string[];
     source?: TraceRecalledMemorySource;
   }>;
   referencedRecords?: TraceReferencedRecord[];
@@ -226,7 +224,6 @@ export interface AppBuildTrace {
   request?: string;
   modules?: string[];
   model?: string;
-  modelVariant?: string;
   buildModels?: { appPlanning: string; appCode: string };
   durationMs?: number;
   usage?: TraceUsage;
@@ -326,8 +323,6 @@ export interface MemoryDreamTrace {
   conversationsScanned: number;
   memoriesScanned: number;
   recordsScanned: number;
-  probesRun: number;
-  probesMissed: number;
   skippedBlockedConversations?: number;
   actions: MemoryDreamActionRecord[];
   summary: string;

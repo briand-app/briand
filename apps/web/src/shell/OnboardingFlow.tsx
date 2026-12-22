@@ -3,7 +3,8 @@ import { Check, ChevronDown, LoaderCircle, Lock, Ticket, Wallet, X } from 'lucid
 import { ApiError } from '../api';
 import { describeBackgroundStage, type BackgroundSetupStage } from '../background-client';
 import { InviteRedeemCard } from './InviteRedeemCard';
-import { planStarterPack, previewMintInvite, setPendingInviteCode, type InvitePreview } from '../mint-client';
+import { planStarterPack, setPendingInviteCode, type InvitePreview } from '../mint-client';
+import { verifyMintInviteCode } from './useOnboardingInvite';
 import { errorText, isEntitlementErrorCode, isRenewalRequiredError, isTenantInactiveError } from '../shared/ui';
 import { DEFAULT_WALLET_URL } from '../wallet-config';
 import type { OnboardingConnectIntent } from './types';
@@ -132,31 +133,26 @@ export function OnboardingFlow({
       setInviteChecking(true);
       setInviteError('');
       try {
-        const preview = await previewMintInvite(trimmed);
+        const result = await verifyMintInviteCode(trimmed);
         if (seq !== checkSeqRef.current || inviteDraftRef.current.trim() !== trimmed) return null;
-        if (!preview.valid || preview.remainingUses <= 0) {
+        if (!result.ok) {
           setLocalPreview(null);
           setConfirmedCode('');
           onPendingInvitePreviewChange?.(null);
-          setPendingInviteCode(null);
-          onPendingInviteChange?.(null);
-          setInviteError('That invite code is invalid, already used, or expired.');
+          if (result.error.includes('invalid')) {
+            setPendingInviteCode(null);
+            onPendingInviteChange?.(null);
+          }
+          setInviteError(result.error);
           return null;
         }
-        setLocalPreview(preview);
-        setConfirmedCode(trimmed);
-        lastSyncedIncomingRef.current = trimmed;
-        onPendingInvitePreviewChange?.(preview);
-        setPendingInviteCode(trimmed);
-        onPendingInviteChange?.(trimmed);
-        return { code: trimmed, preview };
-      } catch (err) {
-        if (seq !== checkSeqRef.current || inviteDraftRef.current.trim() !== trimmed) return null;
-        setLocalPreview(null);
-        setConfirmedCode('');
-        onPendingInvitePreviewChange?.(null);
-        setInviteError(errorText(err));
-        return null;
+        setLocalPreview(result.preview);
+        setConfirmedCode(result.code);
+        lastSyncedIncomingRef.current = result.code;
+        onPendingInvitePreviewChange?.(result.preview);
+        setPendingInviteCode(result.code);
+        onPendingInviteChange?.(result.code);
+        return { code: result.code, preview: result.preview };
       } finally {
         if (seq === checkSeqRef.current) {
           setInviteChecking(false);

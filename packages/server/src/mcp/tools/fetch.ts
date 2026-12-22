@@ -13,9 +13,8 @@ import {
   type McpToolHandler,
   MemoryMcpError,
   type SearchRecordHandleTarget,
-  toMcpRecordDto,
 } from '../server/types.js';
-import { readBackgroundRecords } from './records-read.js';
+import { readCollectionRecords } from './records-read.js';
 import { type FetchedRecordData, type ParsedSearchItemId, parseSearchItemId } from './search-ids.js';
 import { runSessionSearch } from './sessions.js';
 
@@ -107,40 +106,29 @@ async function lookupFetchRecord(
   target: SearchRecordHandleTarget,
 ): Promise<FetchedRecordData | undefined> {
   const { entry, effectiveScopes, signal } = call;
-  if (ctx.options.background) {
-    const authorized = await connectorModuleScopes(ctx, entry);
-    if (!authorized.has(target.protocol)) throw notFoundError();
-    try {
-      const res = await readBackgroundRecords(
-        ctx,
-        entry,
-        target.protocol,
-        target.path,
-        {
-          recordId: target.recordId,
-          ...(target.parentContextId ? { parentContextId: target.parentContextId } : {}),
-        },
-        true,
-        effectiveScopes,
-        signal,
-      );
-      return 'record' in res && res.record && isRecord(res.record) ? (res.record as FetchedRecordData) : undefined;
-    } catch (err) {
-      if (err instanceof MemoryMcpError && (err.status === 400 || err.status === 403 || err.status === 404)) {
-        throw notFoundError();
-      }
-      throw err;
+  const authorized = await connectorModuleScopes(ctx, entry);
+  if (!authorized.has(target.protocol)) throw notFoundError();
+  try {
+    const res = await readCollectionRecords(
+      ctx,
+      entry,
+      target.protocol,
+      target.path,
+      {
+        recordId: target.recordId,
+        ...(target.parentContextId ? { parentContextId: target.parentContextId } : {}),
+      },
+      true,
+      effectiveScopes,
+      signal,
+    );
+    return 'record' in res && res.record && isRecord(res.record) ? (res.record as FetchedRecordData) : undefined;
+  } catch (err) {
+    if (err instanceof MemoryMcpError && (err.status === 400 || err.status === 403 || err.status === 404)) {
+      throw notFoundError();
     }
+    throw err;
   }
-  if (!entry.allowedProtocols.includes(target.protocol)) throw notFoundError();
-  const raw = await ctx.options.store.getLiveModuleRecord?.(
-    target.protocol,
-    target.path,
-    target.recordId,
-    target.parentContextId,
-  );
-  if (!raw || isCrdtDeltaPath(target.protocol, raw.path)) return undefined;
-  return ctx.attachRecordCitation(toMcpRecordDto(raw));
 }
 
 async function fetchRecordItem(

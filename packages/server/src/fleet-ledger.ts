@@ -12,7 +12,6 @@ export interface FleetMachineState {
   tierSpec: WorkerMachineSpec;
   machineId: string;
   volumeId: string;
-  coordinatorDid: string;
   region: string;
   status: MachineStatus;
   activeComputeSeconds: number;
@@ -75,7 +74,6 @@ export class FleetLedger {
         tier TEXT NOT NULL,
         machine_id TEXT NOT NULL,
         volume_id TEXT NOT NULL,
-        coordinator_did TEXT NOT NULL,
         region TEXT NOT NULL,
         status TEXT NOT NULL,
         active_compute_seconds INTEGER NOT NULL DEFAULT 0,
@@ -107,6 +105,9 @@ export class FleetLedger {
     const existingCols = new Set(
       (this.db.prepare(`PRAGMA table_info(fleet_machines)`).all() as Array<{ name: string }>).map(c => c.name),
     );
+    if (existingCols.has('coordinator_did')) {
+      this.db.exec(`ALTER TABLE fleet_machines DROP COLUMN coordinator_did`);
+    }
     if (!existingCols.has('internal_url')) {
       this.db.exec(`ALTER TABLE fleet_machines ADD COLUMN internal_url TEXT`);
     }
@@ -123,15 +124,14 @@ export class FleetLedger {
     this.getMachineStmt = this.db.prepare(`SELECT * FROM fleet_machines WHERE account_id = ?`);
     this.insertMachineStmt = this.db.prepare(`
       INSERT INTO fleet_machines (
-        account_id, tier, machine_id, volume_id, coordinator_did, region, status,
+        account_id, tier, machine_id, volume_id, region, status,
         active_compute_seconds, active_started_at, internal_url, enclave_public_key_jwk, coordinator_public_key_jwk, enclave_attestation_json, updated_at
-      ) VALUES (?, ?, ?, ?, ?, ?, 'suspended', 0, NULL, ?, ?, ?, ?, ?)
+      ) VALUES (?, ?, ?, ?, ?, 'suspended', 0, NULL, ?, ?, ?, ?, ?)
     `);
     this.updateMachineMetaStmt = this.db.prepare(`
       UPDATE fleet_machines
       SET machine_id = ?,
           volume_id = ?,
-          coordinator_did = ?,
           region = ?,
           internal_url = ?,
           enclave_public_key_jwk = ?,
@@ -164,7 +164,6 @@ export class FleetLedger {
       tier?: string;
       machineId?: string;
       volumeId?: string;
-      coordinatorDid?: string;
       region?: string;
       internalUrl?: string;
       enclavePublicKeyJwk?: JsonWebKey;
@@ -196,7 +195,6 @@ export class FleetLedger {
     const shortHash = Buffer.from(accountId).toString('hex').slice(0, 12);
     const machineId = defaults.machineId ?? `cf-wkr-${shortHash}`;
     const volumeId = defaults.volumeId ?? `vol_${shortHash}`;
-    const coordinatorDid = defaults.coordinatorDid ?? `did:dht:coordinator-${shortHash}`;
     const region = defaults.region ?? 'iad';
     if (defaults.enclavePublicKeyJwk) assertKeyFreeValue(defaults.enclavePublicKeyJwk, 'enclavePublicKeyJwk');
     if (defaults.coordinatorPublicKeyJwk)
@@ -209,7 +207,6 @@ export class FleetLedger {
       tier,
       machineId,
       volumeId,
-      coordinatorDid,
       region,
       defaults.internalUrl ?? null,
       defaults.enclavePublicKeyJwk ? JSON.stringify(defaults.enclavePublicKeyJwk) : null,
@@ -225,7 +222,6 @@ export class FleetLedger {
     updates: {
       machineId?: string;
       volumeId?: string;
-      coordinatorDid?: string;
       region?: string;
       internalUrl?: string | null;
       enclavePublicKeyJwk?: JsonWebKey;
@@ -254,7 +250,6 @@ export class FleetLedger {
     this.updateMachineMetaStmt.run(
       updates.machineId ?? current.machineId,
       updates.volumeId ?? current.volumeId,
-      updates.coordinatorDid ?? current.coordinatorDid,
       updates.region ?? current.region,
       internalUrl,
       enclaveJwk ? JSON.stringify(enclaveJwk) : null,
@@ -282,7 +277,6 @@ export class FleetLedger {
       tierSpec: DEFAULT_WORKER_MACHINE_SPEC,
       machineId: String(row.machine_id),
       volumeId: String(row.volume_id),
-      coordinatorDid: String(row.coordinator_did),
       region: String(row.region),
       status: row.status as MachineStatus,
       activeComputeSeconds,

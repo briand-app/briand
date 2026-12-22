@@ -423,7 +423,7 @@ test('durable begin is required before dispatch and shutdown is bounded even whe
   await assert.rejects(late.text());
 });
 
-test('answering, parallel specialists, memory, safety and isolated search use one accounting boundary', async () => {
+test('answering, memory, safety and isolated search use one accounting boundary', async () => {
   const ledger = new UsageLedger({ path: ':memory:' });
   let calls = 0;
   const meter = new UsageMeter({
@@ -483,7 +483,7 @@ test('answering, parallel specialists, memory, safety and isolated search use on
   try {
     await withUsageScope(scope, async () => {
       const client = new OpenRouterClient({ apiKey: 'test', model: 'answer-model', fetch: meter.fetch });
-      await client.run({ messages: [{ role: 'user', content: 'Test' }], coordinate: true });
+      await client.run({ messages: [{ role: 'user', content: 'Test' }] });
       await client.generate({ system: 'Memory task', prompt: 'Test' });
       await new SafetyClassifier({ apiKey: 'test', fetch: meter.fetch }).check({ stage: 'input', content: 'Test' });
       const web = new OpenRouterWebSearch({ apiKey: 'test', model: 'answer-model', fetch: meter.fetch }).createTool();
@@ -491,12 +491,12 @@ test('answering, parallel specialists, memory, safety and isolated search use on
       await web.execute({ query: 'public subject' }, context);
       await web.execute({ query: 'public subject' }, context);
     });
-    assert.equal(calls, 6);
+    assert.equal(calls, 4);
     assert.deepEqual(
       entries(ledger)
         .map(row => row.purpose)
         .sort(),
-      ['answer', 'memory', 'safety', 'specialist', 'specialist', 'web-search'],
+      ['answer', 'memory', 'safety', 'web-search'],
     );
   } finally {
     await meter.close();

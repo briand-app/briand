@@ -265,7 +265,7 @@ describe('Production Gateway boot path (index.ts wiring)', () => {
       ENBOX_ALLOWED_DWN_ENDPOINTS: 'https://obsolete-provider-list.test',
     });
     const first = await boot(env);
-    const firstKey = await first.coordinator.getTrustedSpirePublicKeyJwk();
+    const firstKey = JSON.parse(first.fleetLedger.getGatewaySigningKey()!.publicKeyJwkJson);
 
     const woke = await first.coordinator.wakeMachine(OWNER);
     assert.equal(woke.state, 'awake');
@@ -288,7 +288,7 @@ describe('Production Gateway boot path (index.ts wiring)', () => {
 
     assert.deepEqual(second.reconciledAccounts, [OWNER], 'running containers get idle suspension re-armed');
     assert.deepEqual(
-      await second.coordinator.getTrustedSpirePublicKeyJwk(),
+      JSON.parse(second.fleetLedger.getGatewaySigningKey()!.publicKeyJwkJson),
       firstKey,
       'Gateway signing key must survive restarts',
     );
@@ -307,7 +307,7 @@ describe('Production Gateway boot path (index.ts wiring)', () => {
     // A fresh fleet DB forces a new Gateway key while the existing container still pins the old one.
     const env = gatewayEnv(dir, { ENBOX_FLEET_DB: join(dir, 'fleet-rotated.sqlite') });
     const gateway = await boot(env);
-    const newKey = await gateway.coordinator.getTrustedSpirePublicKeyJwk();
+    const newKey = JSON.parse(gateway.fleetLedger.getGatewaySigningKey()!.publicKeyJwkJson);
 
     const woke = await gateway.coordinator.wakeMachine(OWNER);
     assert.equal(cfControl.containers.size, 1, 'the existing container is reused, not duplicated');
@@ -319,24 +319,24 @@ describe('Production Gateway boot path (index.ts wiring)', () => {
     await stop(gateway);
   });
 
-  it('runs durable app schedules', async () => {
+  it('runs durable schedules', async () => {
     const path = join(dir, 'fleet-schedules.sqlite');
     const gateway = await boot(gatewayEnv(dir, { ENBOX_FLEET_DB: path }));
     try {
       const schedule = gateway.coordinator.jobs.upsertSchedule({
         ownerDid: OWNER,
-        id: 'app-refresh',
-        kind: 'apps.refresh',
-        title: 'Refresh personal app',
-        input: { appId: 'example' },
+        id: 'routine-check',
+        kind: 'routine.run',
+        title: 'Run routine',
+        input: { routineId: 'example' },
         intervalMs: 60000,
         enabled: true,
       });
       const db = new DatabaseSync(`${path}.jobs.sqlite`);
       db.prepare('UPDATE background_schedules SET next_run_at=? WHERE id=?').run(Date.now() - 1000, schedule.id);
       db.close();
-      const fired = await waitFor(() => gateway.coordinator.jobs.list(OWNER).find(job => job.kind === 'apps.refresh'));
-      assert.ok(fired, 'the durable runner enqueued the app refresh');
+      const fired = await waitFor(() => gateway.coordinator.jobs.list(OWNER).find(job => job.kind === 'routine.run'));
+      assert.ok(fired, 'the durable runner enqueued the scheduled routine');
       assert.ok(Date.parse(gateway.coordinator.jobs.listSchedules(OWNER)[0].nextRunAt) > Date.now());
     } finally {
       await stop(gateway);
@@ -353,7 +353,6 @@ describe('Production Gateway boot path (index.ts wiring)', () => {
       appPlanning: 'base-model',
       appCode: 'thinkingmachines/inkling-2-small',
       appVisualQa: 'deepseek/deepseek-v4.1-flash-1214',
-      specialist: 'base-model',
       webSearch: 'base-model',
     });
 
@@ -374,7 +373,6 @@ describe('Production Gateway boot path (index.ts wiring)', () => {
       OPENROUTER_APP_PLANNING_MODEL: 'plan-m',
       OPENROUTER_APP_CODE_MODEL: 'code-m',
       OPENROUTER_APP_VISUAL_QA_MODEL: 'vqa-m',
-      OPENROUTER_SPECIALIST_MODEL: 'spec-m',
       OPENROUTER_SEARCH_MODEL: 'search-m',
     });
     assert.deepEqual(custom.models, {
@@ -383,26 +381,9 @@ describe('Production Gateway boot path (index.ts wiring)', () => {
       appPlanning: 'plan-m',
       appCode: 'code-m',
       appVisualQa: 'vqa-m',
-      specialist: 'spec-m',
       webSearch: 'search-m',
     });
 
-    assert.deepEqual(loadGatewayConfig({ OPENROUTER_MODEL: 'base-model' }).appModelVariants, []);
-    assert.deepEqual(
-      loadGatewayConfig({ OPENROUTER_MODEL: 'base-model', ENBOX_APP_AB_VARIANTS: 'off' }).appModelVariants,
-      [],
-    );
-    assert.equal(
-      loadGatewayConfig({ OPENROUTER_MODEL: 'base-model', ENBOX_APP_AB_VARIANTS: 'all' }).appModelVariants.length,
-      6,
-    );
-    assert.deepEqual(
-      loadGatewayConfig({
-        OPENROUTER_MODEL: 'base-model',
-        ENBOX_APP_AB_VARIANTS: 'qwen4,inkling-small,bogus',
-      }).appModelVariants.map(v => v.id),
-      ['qwen4', 'inkling-small'],
-    );
     assert.equal(
       loadGatewayConfig({ OPENROUTER_MODEL: 'base-model', ENBOX_ATTACHMENT_MODEL: 'attachment-only' }).models
         .appVisualQa,

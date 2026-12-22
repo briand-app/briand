@@ -2,7 +2,7 @@ import { BRIAND_AGENT_SKILL_MD } from '@briand/shared/briand-skill';
 import type express from 'express';
 import type { Request, Response } from 'express';
 import type { OAuthIssuer } from '../../wallet-oauth/oidc-issuer.js';
-import { listVisibleMcpTools } from '../mcp-server.js';
+import { listVisibleMcpTools } from '../server/index.js';
 import { CANONICAL_MCP_TOOL_NAMES } from '../tool-contracts.js';
 import { buildClaudeDesktopBundleZip } from './bundles.js';
 import type { McpRequestDispatcher } from './mcp-dispatch.js';

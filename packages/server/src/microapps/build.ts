@@ -3,7 +3,6 @@ import {
   type AppArtifact,
   type AppVerificationSummary,
 } from '@briand/shared/app-artifacts';
-import type { AppModelVariant } from '@briand/shared/app-model-variants';
 import type { AppPublicationState } from '@briand/shared/background-jobs';
 import { FILES_PROTOCOL_URI } from '@briand/shared/files-protocol';
 import { moduleFingerprintSource, moduleTitle } from '@briand/shared/module-directory';
@@ -13,9 +12,9 @@ import {
   type PersonalApp,
   type PersonalAppVersion,
 } from '@briand/shared/personal-apps';
-import { isRecord, protocolPaths } from '@briand/shared/record-schema';
+import { isRecord } from '@briand/shared/record-schema';
 import type { AppBuildTrace } from '@briand/shared/traces';
-import { APP_CACHE_PROTOCOL_URI, APPS_PROTOCOL_URI, internalWorkspaceBundle } from '@briand/shared/workspace-protocol';
+import { APPS_PROTOCOL_URI } from '@briand/shared/workspace-protocol';
 import {
   JobExecutionError,
   JobWaitError,
@@ -23,6 +22,7 @@ import {
   type JobOutcome,
 } from '../background-job-runner.js';
 import { errorOrigin } from '../error-origin.js';
+import { sumUsage } from '../openrouter-http.js';
 import { writeTraceBestEffort } from '../trace-writer.js';
 import { withUsageScope } from '../usage-meter.js';
 import { runCodegenAndVerifyPhase } from './codegen-phase.js';
@@ -32,7 +32,6 @@ import {
   hash,
   manifestWithSchemaSnapshots,
   resetBuildCheckpointPlan,
-  sumUsageList,
   type BuildCheckpoint,
   type BuildModels,
   type BuildRuntimeContext,
@@ -45,7 +44,6 @@ function createBuildTraceWriter(
   owner: string,
   input: AppBuildInput & { request: string },
   state: BuildCheckpoint,
-  variant: AppModelVariant | undefined,
   buildModels: BuildModels,
   context: JobExecutionContext,
 ): BuildRuntimeContext['writeBuildTrace'] {
@@ -55,7 +53,7 @@ function createBuildTraceWriter(
     traceWritten = true;
     const planningAttempts = state.planningAttempts ?? [];
     const codeAttempts = state.codeAttempts ?? [];
-    const totalUsage = sumUsageList([
+    const totalUsage = sumUsage([
       ...planningAttempts.map(a => a.usage),
       ...codeAttempts.map(a => a.usage),
       ...codeAttempts.map(a => a.visualQa?.usage),
@@ -74,7 +72,6 @@ function createBuildTraceWriter(
       ...(input.request ? { request: input.request } : {}),
       modules: input.modules,
       model: buildModels.appCode,
-      ...(variant ? { modelVariant: variant.id } : {}),
       buildModels,
       durationMs: Math.max(0, Date.now() - Date.parse(state.startedAt!)),
       ...(totalUsage ? { usage: totalUsage } : {}),
@@ -203,7 +200,7 @@ async function persistBuiltVersionAndApp(
   finalVerification: AppVerificationSummary | undefined,
   createdAt: string,
 ): Promise<PersonalApp> {
-  const { owner, state, context, input, selectedBundles, variant, buildModels } = ctx;
+  const { owner, state, context, selectedBundles, buildModels } = ctx;
   const persistedManifest = manifestWithSchemaSnapshots(state.manifest!, selectedBundles);
   const version: PersonalAppVersion = {
     schemaVersion: 1,
@@ -212,19 +209,11 @@ async function persistBuiltVersionAndApp(
     manifest: persistedManifest,
     createdAt,
     artifactDigest: artifact.digest,
-    sourceArchive: artifact.sourceArchive,
     source: state.source!,
     ...(state.previous?.currentVersion ? { parentVersion: state.previous.currentVersion } : {}),
-    ...(variant ? { modelVariant: variant.id } : {}),
     buildModels,
     ...(finalVerification ? { verification: finalVerification } : {}),
   };
-  if (Buffer.byteLength(JSON.stringify(version)) > 430_000)
-    throw new JobExecutionError(
-      'APP_SOURCE_TOO_LARGE',
-      'The generated source exceeds the encrypted app-version limit.',
-      false,
-    );
   const readyAt = state.readyAt!;
   // Serialize version & app-ready admission under the per-app lock so a deleted app
   // cannot be resurrected or receive late version rows after Delete succeeds.
@@ -287,21 +276,6 @@ async function persistBuiltVersionAndApp(
     );
   });
   const { buildJobId: _ignoredBuildJobId, ...app } = appWithBuild as PersonalApp & { buildJobId?: string };
-  if (input.suggestionId) {
-    const suggestion = (await store.workspace.apps(owner)).suggestions.find(
-      item => item.suggestionId === input.suggestionId,
-    );
-    if (suggestion)
-      await store.workspace.capture.upsertModule(
-        owner,
-        APPS_PROTOCOL_URI,
-        'appSuggestion',
-        suggestion.suggestionId,
-        { ...suggestion, status: 'created' },
-        `${context.lease.job.id}:suggestion-used`,
-        context,
-      );
-  }
   return app;
 }
 
@@ -312,7 +286,7 @@ async function buildOutcomeWithReleaseGate(
   finalVerification: AppVerificationSummary | undefined,
   expectedCheckIds: readonly string[],
 ): Promise<JobOutcome> {
-  const { input, variant, buildModels, context } = ctx;
+  const { input, buildModels, context } = ctx;
   // Unified affirmative release gate: automatic publication requires a complete verified
   // report matching all mandatory views and expected check IDs (or explicitly disabled
   // preview capture with zero planned checks in local non-preview environments).
@@ -332,7 +306,6 @@ async function buildOutcomeWithReleaseGate(
       publicationRequested: canAutoPublish,
       publicationState,
       ...(finalVerification ? { verification: finalVerification } : {}),
-      ...(variant ? { modelVariant: variant.id } : {}),
       buildModels,
     },
     ...(canAutoPublish
@@ -515,7 +488,6 @@ async function prepareBuildRuntimeContext(params: {
   input: AppBuildInput & { request: string };
   state: BuildCheckpoint;
   context: JobExecutionContext;
-  variant: AppModelVariant | undefined;
   buildModels: BuildModels;
   eligibleWriteModules?: readonly string[];
   persistCheckpoint: (stage: string) => void;
@@ -595,7 +567,6 @@ async function prepareBuildRuntimeContext(params: {
     context,
     workspace: store.workspace,
     options: store.options,
-    variant: params.variant,
     buildModels: params.buildModels,
     directory,
     selected,
@@ -630,17 +601,9 @@ export async function runAppBuild(
       'INFERENCE_UNAVAILABLE',
       'The operator must configure inference before app generation can continue.',
     );
-  const variant = input.modelVariant ? store.resolveVariant(input.modelVariant) : undefined;
-  if (input.modelVariant && !variant)
-    throw new JobExecutionError(
-      'INVALID_APP_VARIANT',
-      'The selected app builder variant is not enabled on this server.',
-      false,
-    );
   const buildModels: BuildModels = {
-    appPlanning:
-      variant?.appPlanning ?? store.workspace.inference.models?.appPlanning ?? store.workspace.inference.model,
-    appCode: variant?.appCode ?? store.workspace.inference.models?.appCode ?? store.workspace.inference.model,
+    appPlanning: store.workspace.inference.models?.appPlanning ?? store.workspace.inference.model,
+    appCode: store.workspace.inference.models?.appCode ?? store.workspace.inference.model,
   };
   return withUsageScope({ accountId: owner, operationId: context.lease.job.id, purpose: 'answer' }, async () => {
     const state: BuildCheckpoint =
@@ -650,7 +613,7 @@ export async function runAppBuild(
     state.startedAt ??= createdAt;
     state.planningAttempts ??= [];
     state.codeAttempts ??= [];
-    const writeBuildTrace = createBuildTraceWriter(store, owner, input, state, variant, buildModels, context);
+    const writeBuildTrace = createBuildTraceWriter(store, owner, input, state, buildModels, context);
     // Strip bulky diagnostic trace payloads from durable SQLite checkpoints so multi-repair builds never trip JOB_INPUT_TOO_LARGE (413).
     const persistCheckpoint = (stage: string) => {
       const { planningAttempts: _p, codeAttempts: _c, ...durable } = state;
@@ -662,7 +625,6 @@ export async function runAppBuild(
         JSON.stringify({
           event: 'app_build',
           job: context.lease.job.id,
-          variant: variant?.id ?? 'default',
           appPlanning: buildModels.appPlanning,
           appCode: buildModels.appCode,
           outcome,
@@ -680,7 +642,6 @@ export async function runAppBuild(
         input,
         state,
         context,
-        variant,
         buildModels,
         eligibleWriteModules,
         persistCheckpoint,
@@ -690,10 +651,6 @@ export async function runAppBuild(
         writeBuildTrace,
       });
       await runPlanningPhase(ctx);
-      if (state.manifest!.cache && !ctx.modules.some(bundle => bundle.definition.module === APP_CACHE_PROTOCOL_URI)) {
-        const cache = internalWorkspaceBundle(APP_CACHE_PROTOCOL_URI)!;
-        ctx.modules.push({ ...cache, paths: protocolPaths(cache) });
-      }
       if (state.manifest!.bindings.some(binding => binding.module === FILES_PROTOCOL_URI)) {
         ensureFilesModuleBundle(ctx.modules, ctx.directory);
       }

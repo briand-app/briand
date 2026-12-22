@@ -124,11 +124,11 @@ async function main(): Promise<void> {
     allowedMemoryScopes: ['*'],
     grantedScopes: ['memory:read', 'memory:propose', 'module:read', 'module:prepare', 'session:read'],
   });
-  const minted = await issuer.mintConnectorAccessToken({
+  const minted = await issuer.issueAccessToken({
     entry,
     resource: proxyMcpUrl,
   });
-  token = minted.accessToken;
+  token = minted.access_token;
 
   const outRoot = mkdtempSync(join(tmpdir(), 'briand-mcp-conformance-'));
   let failures = 0;

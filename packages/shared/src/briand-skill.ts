@@ -36,7 +36,7 @@ Briand is the user's personal AI workspace backed by their own encrypted Enbox w
    - the user's own words in \`sourceText\`,
    - the user's IANA \`timeZone\` when dates or times are included, and
    - a stable \`idempotencyKey\`.
-5. Never pass raw file bytes in \`record_prepare\`. To ask the user to attach a file on a file-reference field, use \`fileRequests\` (or an existing Briand \`selectionRef\`).
+5. Never pass raw file bytes in \`record_prepare\`. To ask the user to attach a file on a file-reference field, use \`fileRequests\`.
 
 ## 4. Follow owner approval links and confirm completion
 

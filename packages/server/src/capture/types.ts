@@ -135,7 +135,6 @@ export interface CaptureCheckpointTrace {
 }
 
 export interface CaptureCheckpoint {
-  watchlistRootCandidateId?: string;
   candidates: CaptureCandidate[];
   results: CaptureResult[];
   resolved: Record<string, ResolvedCandidate>;

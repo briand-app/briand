@@ -14,7 +14,7 @@ import {
 describe('Worker lot sandbox (used for personal-app builds)', () => {
   it('constructs air-gapped 5-layer bwrap arguments, /workspace mount, and excludes the worker key vault', () => {
     const layout = resolveWorkerLotLayout('/lots', 3, 'did:dht:worker03');
-    const args = buildWorkerBwrapArgs(layout, ['node', 'script.js'], { ipcToken: 'tok-test-123' });
+    const args = buildWorkerBwrapArgs(layout, ['node', 'script.js']);
 
     assert.ok(args.includes('--unshare-all'), 'must unshare all namespaces');
     assert.ok(args.includes('--unshare-net'), 'must unshare network namespace');
@@ -29,7 +29,6 @@ describe('Worker lot sandbox (used for personal-app builds)', () => {
     assert.ok(args.includes('/workspace'), 'must mount work directory at /workspace');
     assert.ok(!args.includes('/run/lot'), 'must not mount legacy worker socket directory');
     assert.ok(!args.includes(layout.vaultDir), 'must NEVER mount worker vault directory inside sandbox');
-    assert.equal(layout.cgroupPath, '/lots/slot-03');
 
     assert.ok(BLOCKED_SECCOMP_SYSCALLS.includes('ptrace'));
   });

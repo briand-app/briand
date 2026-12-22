@@ -3,11 +3,9 @@ import ReactMarkdown from 'react-markdown';
 import remarkGfm from 'remark-gfm';
 import { ArrowRight, Flag, Inbox, LoaderCircle, Pencil, RotateCcw, Wallet } from 'lucide-react';
 import type { BackgroundJob } from '@briand/shared/background-jobs';
-import { jobModuleProposal } from '@briand/shared/module-proposal';
 import { isRecord } from '@briand/shared/record-schema';
 import { ApiError } from '../api';
 import { backgroundApi } from '../background-client';
-import { ModuleProposalCard } from '../data/ModuleProposalCard';
 import { JobAccessPrompt, waitsForWallet } from '../inbox/JobAccessCard';
 import { ReviewRequest } from '../inbox/ReviewRequest';
 import { turnStep } from '../job-progress';
@@ -235,8 +233,6 @@ function WaitingTurnItem({
         onChange={data.backgroundWork.reload}
       />
     );
-  } else if (job.status === 'waiting_review' && jobModuleProposal(job)) {
-    waitCard = <ModuleProposalCard job={job} inChat onChange={data.backgroundWork.reload} />;
   } else if (jobPlanPreview(job)) {
     waitCard = <TurnPlanCard job={job} onChanged={data.backgroundWork.reload} />;
   } else if (jobReviews.length) {

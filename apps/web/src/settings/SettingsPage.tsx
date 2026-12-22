@@ -55,8 +55,6 @@ import { ensureInferenceSession, retrySignInNow } from '../inference-auth';
 import { InviteRedeemCard } from '../shell/InviteRedeemCard';
 import { CopyButton, PageHeader, PanelFallback, errorText } from '../shared/ui';
 import { ThemeChoiceControl } from '../shared/ThemeToggle';
-import { setAppAbEnabled, setAppAbVariant, useAppAb } from '../app-ab';
-import { setModuleAuthoringOptIn, useModuleAuthoring } from '../module-authoring';
 import type { UserProfile } from '../profile-service';
 import './settings.css';
 
@@ -155,8 +153,6 @@ export default function SettingsPage({
   const [pushBusy, setPushBusy] = useState(false);
   const [pushNotice, setPushNotice] = useState('');
   const [pushError, setPushError] = useState('');
-  const ab = useAppAb();
-  const moduleAuthoring = useModuleAuthoring();
 
   const loadOverview = useCallback(async () => {
     if (!connected || !ownerDid || needsRenewal || tenantInactive) {
@@ -959,31 +955,6 @@ export default function SettingsPage({
                 </div>
               );
             })()}
-          <div className="field" style={{ marginTop: 14 }}>
-            <label className="background-check" htmlFor="settings-module-authoring">
-              <input
-                id="settings-module-authoring"
-                type="checkbox"
-                checked={
-                  moduleAuthoring.serverMode === 'enabled'
-                    ? true
-                    : moduleAuthoring.serverMode === 'disabled'
-                      ? false
-                      : moduleAuthoring.optedIn
-                }
-                disabled={moduleAuthoring.serverMode !== 'opt-in'}
-                onChange={event => setModuleAuthoringOptIn(event.target.checked)}
-              />
-              <span>Allow private collection proposals (experimental)</span>
-            </label>
-            <p className="field-hint">
-              {moduleAuthoring.serverMode === 'disabled'
-                ? 'New collection proposals are currently turned off by the server. Any private collections you already imported remain readable and editable.'
-                : moduleAuthoring.serverMode === 'enabled'
-                  ? 'Briand can propose a private, owner-only collection when no built-in collection fits. Nothing is imported or saved until you review and approve it.'
-                  : 'When turned on, Briand can propose a private, owner-only collection if no built-in collection fits your request. Every proposal pauses for your review before import or wallet approval. Saved in this browser.'}
-            </p>
-          </div>
           {(model || (models && MODEL_ROLE_LABELS.some(([key]) => models[key]))) && (
             <details className="settings-details">
               <summary>Model details</summary>
@@ -1002,33 +973,6 @@ export default function SettingsPage({
                 </ul>
               )}
             </details>
-          )}
-          {ab.enabled && ab.variants.length > 0 && (
-            <div className="field" style={{ marginTop: 14 }}>
-              <label htmlFor="settings-ab-variant">App builder A/B variant</label>
-              <select
-                id="settings-ab-variant"
-                value={ab.variantId}
-                onChange={event => setAppAbVariant(event.target.value)}
-              >
-                <option value="">
-                  Server default ({models?.appPlanning ?? 'default'} / {models?.appCode ?? 'default'})
-                </option>
-                {ab.variants.map(variant => (
-                  <option key={variant.id} value={variant.id}>
-                    {variant.label}
-                  </option>
-                ))}
-              </select>
-              <p className="field-hint">
-                Active builder models: <code>{ab.activeVariant?.appPlanning ?? models?.appPlanning ?? 'default'}</code>{' '}
-                / <code>{ab.activeVariant?.appCode ?? models?.appCode ?? 'default'}</code>
-                {' · '}
-                <button type="button" className="text-button" onClick={() => setAppAbEnabled(false)}>
-                  Hide A/B controls
-                </button>
-              </p>
-            </div>
           )}
         </div>
       </div>

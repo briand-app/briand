@@ -229,7 +229,7 @@ test('the browser, connector and capture registries discover the canonical list 
 });
 
 test('the outbox replays an acknowledged-lost canonical context write and confirms its encrypted data', async () => {
-  const f = await createBackgroundDwnHarness({ canonicalStock: true });
+  const f = await createBackgroundDwnHarness();
   const bundle = f.stockBundle;
   const options = {
     ownerDid: f.owner.did.uri,

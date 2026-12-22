@@ -7,7 +7,7 @@ import {
   type RegisteredOAuthClient,
 } from '../../wallet-oauth/connect-controller.js';
 import type { OAuthIssuer } from '../../wallet-oauth/oidc-issuer.js';
-import { MemoryMcpError } from '../mcp-server.js';
+import { MemoryMcpError } from '../server/index.js';
 import { formatRedirectHost, renderOAuthErrorHtml } from '../oauth-consent-pages.js';
 import type { RemoteMcpRouterOptions } from './registry.js';
 
@@ -31,9 +31,6 @@ export const HANDSHAKE_ALLOWED_RPC_METHODS = new Set([
   'resources/read',
   'skills/list',
   'skills/get',
-  'tasks/get',
-  'tasks/update',
-  'tasks/cancel',
 ]);
 
 export const STATELESS_ALLOWED_RPC_METHODS = new Set([
@@ -47,9 +44,6 @@ export const STATELESS_ALLOWED_RPC_METHODS = new Set([
   'resources/read',
   'skills/list',
   'skills/get',
-  'tasks/get',
-  'tasks/update',
-  'tasks/cancel',
 ]);
 
 const MCP_TRUSTED_BROWSER_ORIGINS = new Set([

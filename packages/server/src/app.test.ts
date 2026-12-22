@@ -131,7 +131,7 @@ test('direct cross-origin Authorization: Bearer authentication works on /api/sta
   }
 });
 
-test('retired server storage routes return 410 and retired browser-inference / fleet routes return 404', async () => {
+test('retired server storage, browser-inference, and fleet routes return 404', async () => {
   const h = await harness();
   try {
     await h.login();
@@ -141,9 +141,6 @@ test('retired server storage routes return 410 and retired browser-inference / f
       '/api/protocols',
       '/api/auth/connect',
       '/api/assistant/protocols',
-    ])
-      assert.equal((await h.request(path, {})).status, 410, path);
-    for (const path of [
       '/api/inference',
       '/api/inference/turns/t1/results',
       '/api/inference/memory',
@@ -158,9 +155,9 @@ test('retired server storage routes return 410 and retired browser-inference / f
   }
 });
 
-test('strict CORS allows configured APP_ORIGIN and *.enbox.pages.dev preflight while rejecting *.briand.pages.dev and unapproved Origins with 403', async () => {
+test('strict CORS allows configured APP_ORIGIN preflight while rejecting wildcard Pages previews and unapproved Origins with 403', async () => {
   const h = await harness({
-    origin: 'https://briand.app, https://briand.pages.dev, https://enbox.id, https://enbox.pages.dev',
+    origin: 'https://briand.app, https://briand.pages.dev, https://enbox.id',
     production: true,
     secure: true,
   });
@@ -172,14 +169,8 @@ test('strict CORS allows configured APP_ORIGIN and *.enbox.pages.dev preflight w
     assert.equal(health.headers.get('access-control-allow-origin'), null);
     assert.equal(health.headers.get('strict-transport-security'), 'max-age=31536000; includeSubDomains');
 
-    // Approved APP_ORIGIN and enbox Pages preview origins pass OPTIONS preflight with 204 and /api/auth/challenge.
-    for (const approved of [
-      'https://briand.app',
-      'https://briand.pages.dev',
-      'https://enbox.id',
-      'https://enbox.pages.dev',
-      'https://preview-42.enbox.pages.dev',
-    ]) {
+    // Approved APP_ORIGIN values pass OPTIONS preflight with 204 and /api/auth/challenge.
+    for (const approved of ['https://briand.app', 'https://briand.pages.dev', 'https://enbox.id']) {
       const preflight = await fetch(h.url + '/api/background/jobs', {
         method: 'OPTIONS',
         headers: {
@@ -208,9 +199,10 @@ test('strict CORS allows configured APP_ORIGIN and *.enbox.pages.dev preflight w
       assert.equal((await chal.json()).audience, approved);
     }
 
-    // Unapproved Origins (including legacy *.briand.pages.dev immutable deployments) are rejected with 403.
+    // Unapproved Origins (including wildcard *.pages.dev previews) are rejected with 403.
     for (const disallowed of [
       'https://preview-42.briand.pages.dev',
+      'https://preview-42.enbox.pages.dev',
       'https://evil.example',
       'https://evil-enbox.pages.dev',
       'https://evil-briand.pages.dev',
@@ -347,8 +339,8 @@ test('open tabs hear about their own job changes over one stream, which ends whe
     const enqueue = (ownerDid: string) =>
       h.app.locals.coordinator.jobs.enqueue({
         ownerDid,
-        kind: 'apps.suggest',
-        title: 'Suggest an app',
+        kind: 'memory.propose',
+        title: 'Propose memory',
         input: {},
         idempotencyKey: crypto.randomUUID(),
         availableAt: Date.now() + 3_600_000,

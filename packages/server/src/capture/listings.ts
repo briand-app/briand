@@ -1,5 +1,5 @@
 import type { BackgroundDataRecord } from '@briand/shared/background-data';
-import { DATA_PROTOCOL_URI } from '@briand/shared/data-protocol';
+import { BRIAND_PROTOCOL_URI } from '@briand/shared/briand-protocol';
 import { moduleDirectory, moduleFingerprintSource, type DirectoryModule } from '@briand/shared/module-directory';
 import { canonicalJson, isRecord, type ProtocolBundle } from '@briand/shared/record-schema';
 import { APPS_PROTOCOL_URI, WORKSPACE_PROTOCOL_URI, type CapturePolicy } from '@briand/shared/workspace-protocol';
@@ -11,7 +11,6 @@ const LISTED_PATHS = new Set([
   `${WORKSPACE_PROTOCOL_URI} review`,
   `${WORKSPACE_PROTOCOL_URI} receipt`,
   `${APPS_PROTOCOL_URI} app`,
-  `${APPS_PROTOCOL_URI} appSuggestion`,
 ]);
 const LIST_REVALIDATE_MS = 5 * 60_000;
 const MAX_LISTINGS = 2_000;
@@ -245,7 +244,7 @@ export async function loadDirectory(
   owner: string,
   context?: JobExecutionContext,
 ): Promise<DirectoryModule[]> {
-  const records = await host.records(owner, DATA_PROTOCOL_URI, 'catalog', context);
+  const records = await host.records(owner, BRIAND_PROTOCOL_URI, 'catalog', context);
   const imported: ProtocolBundle[] = [];
   for (const record of records) {
     const values = Array.isArray(record.data.value) ? record.data.value : [record.data.value];

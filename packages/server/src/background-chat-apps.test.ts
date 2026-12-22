@@ -2,10 +2,13 @@ import assert from 'node:assert/strict';
 import test from 'node:test';
 import type { BackgroundDataOperation } from '@briand/shared/background-data';
 import { findModule } from '@briand/shared/module-directory';
-import { ASSISTANT_PROTOCOL_URI } from '@briand/shared/protocol';
+import { BRIAND_PROTOCOL_URI } from '@briand/shared/briand-protocol';
 import { JobWaitError } from './background-job-runner.js';
 import { InferenceError } from './inference.js';
-import { WATCHLIST_MODULE, WATCHLIST_STOCK_PATH } from './record-requests.js';
+import { CANONICAL_STOCKS_PROTOCOL_URI } from './test-support/background-dwn-harness.js';
+
+const WATCHLIST_MODULE = CANONICAL_STOCKS_PROTOCOL_URI;
+const WATCHLIST_STOCK_PATH = 'watchlist/stock';
 import {
   createStubInference,
   createWorkspaceTestEnv,
@@ -21,7 +24,6 @@ test('explicit non-prefix saves pass directRequest and app_build falls back to c
   const appBuildResults: Array<Record<string, unknown>> = [];
   const env = await createWorkspaceTestEnv({
     prefix: 'e2e-handoff',
-    canonicalStock: true,
     inference: createStubInference({
       model: 'handoff-test',
       generate: async input =>
@@ -132,8 +134,8 @@ test('explicit non-prefix saves pass directRequest and app_build falls back to c
     assert.equal(buildJob.appContext?.module, BOOKMARKS_URI);
 
     const traces =
-      (await env.dwn!.execute({ operation: 'query', module: ASSISTANT_PROTOCOL_URI, path: 'trace', limit: 50 }))
-        .records ?? [];
+      (await env.dwn!.execute({ operation: 'query', module: BRIAND_PROTOCOL_URI, path: 'trace', limit: 50 })).records ??
+      [];
     const buildTurnTrace = traces.find(r => r.data.traceId === buildTurn.id)?.data as any;
     assert.ok(buildTurnTrace, 'AssistantTurnTrace written to Briand DWN trace store');
     assert.equal(buildTurnTrace.kind, 'assistant.turn');

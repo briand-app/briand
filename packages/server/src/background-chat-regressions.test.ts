@@ -2,12 +2,14 @@ import assert from 'node:assert/strict';
 import test from 'node:test';
 import type { BackgroundDataOperation } from '@briand/shared/background-data';
 import { findModule } from '@briand/shared/module-directory';
-import { ASSISTANT_PROTOCOL_URI } from '@briand/shared/protocol';
+import { BRIAND_PROTOCOL_URI } from '@briand/shared/briand-protocol';
 import { JobWaitError } from './background-job-runner.js';
 import { LocalCodeSandboxRunner } from './code-sandbox.js';
 import { MemorySemanticIndex } from './memory-embeddings.js';
 import { GuardedInferenceProvider } from './policy.js';
-import { WATCHLIST_MODULE } from './record-requests.js';
+import { CANONICAL_STOCKS_PROTOCOL_URI } from './test-support/background-dwn-harness.js';
+
+const WATCHLIST_MODULE = CANONICAL_STOCKS_PROTOCOL_URI;
 import {
   createStubInference,
   createWorkspaceTestEnv,
@@ -48,7 +50,6 @@ test('PR #23 regressions: partial-approval reworded bypass, missing save prerequ
 
   const env = await createWorkspaceTestEnv({
     prefix: 'pr23',
-    canonicalStock: true,
     approveModules: ['events', 'places'],
     inference: createStubInference({
       model: 'pr23-test',
@@ -709,7 +710,6 @@ test('chat module_records/run_code scrub secrets, quickCapture skips passive cap
 
   const env = await createWorkspaceTestEnv({
     prefix: 'stage1',
-    canonicalStock: true,
     leaseMs: 3000,
     inference: guarded,
     executeBackgroundData: async (_owner, operation: BackgroundDataOperation, options, fallback) => {
@@ -773,7 +773,7 @@ test('chat module_records/run_code scrub secrets, quickCapture skips passive cap
     env.ledger.forgetSources(env.owner, ['conv-forgotten-chat']);
     const oldMem = await env.dwn!.execute({
       operation: 'commit',
-      module: ASSISTANT_PROTOCOL_URI,
+      module: BRIAND_PROTOCOL_URI,
       path: 'memory',
       operationId: 'stage1-mem-old',
       data: {
@@ -787,7 +787,7 @@ test('chat module_records/run_code scrub secrets, quickCapture skips passive cap
     });
     await env.dwn!.execute({
       operation: 'commit',
-      module: ASSISTANT_PROTOCOL_URI,
+      module: BRIAND_PROTOCOL_URI,
       path: 'memory',
       operationId: 'stage1-mem-new',
       data: {
@@ -802,7 +802,7 @@ test('chat module_records/run_code scrub secrets, quickCapture skips passive cap
     });
     await env.dwn!.execute({
       operation: 'commit',
-      module: ASSISTANT_PROTOCOL_URI,
+      module: BRIAND_PROTOCOL_URI,
       path: 'memory',
       operationId: 'stage1-mem-forgotten',
       data: {

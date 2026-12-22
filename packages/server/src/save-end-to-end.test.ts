@@ -1,7 +1,7 @@
 import assert from 'node:assert/strict';
 import test from 'node:test';
 import { DwnPermissionGrant } from '@enbox/agent';
-import { DATA_PROTOCOL_URI } from '@briand/shared/data-protocol';
+import { BRIAND_PROTOCOL_URI } from '@briand/shared/briand-protocol';
 import type { BackgroundDataOperation } from '@briand/shared/background-data';
 import { findModule, type ModuleCaptureHints } from '@briand/shared/module-directory';
 import type { ProtocolBundle } from '@briand/shared/record-schema';
@@ -120,7 +120,7 @@ test('saving nine reviewed records through the real worker runtime saves all nin
     await s.sealSession([s.f.stockBundle, imported], ['read', 'write', 'delete']);
     await workspace.capture.upsertModule(
       owner,
-      DATA_PROTOCOL_URI,
+      BRIAND_PROTOCOL_URI,
       'catalog',
       'private-stock-fixture',
       {
@@ -624,7 +624,7 @@ test('records saved side by side are not duplicated: two that are the same thing
     await s.sealSession([s.f.stockBundle, imported], ['read', 'write', 'delete']);
     await workspace.capture.upsertModule(
       owner,
-      DATA_PROTOCOL_URI,
+      BRIAND_PROTOCOL_URI,
       'catalog',
       'private-stock-fixture',
       {
@@ -733,7 +733,7 @@ test('one record stumbling while several are saved is tried again by itself; the
     await s.sealSession([s.f.stockBundle, imported], ['read', 'write', 'delete']);
     await workspace.capture.upsertModule(
       owner,
-      DATA_PROTOCOL_URI,
+      BRIAND_PROTOCOL_URI,
       'catalog',
       'private-stock-fixture',
       {
