@@ -1,0 +1,803 @@
+/* AppCreator-specific module picker, wizard steps, edit controls, and parent hints. */
+
+.background-modal.app-creator fieldset.app-module-picker {
+  border: 0;
+  border-radius: 0;
+  padding: 0;
+  margin: 0;
+  min-width: 0;
+  background: transparent;
+}
+.app-module-picker > .sr-only {
+  position: absolute;
+  width: 1px;
+  height: 1px;
+  padding: 0;
+  margin: -1px;
+  overflow: hidden;
+  clip-path: inset(50%);
+  white-space: nowrap;
+  border: 0;
+}
+.app-picker-inner {
+  display: flex;
+  flex-direction: column;
+  gap: 12px;
+  min-width: 0;
+}
+.app-section-head {
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  gap: 10px;
+  flex-wrap: wrap;
+}
+.app-section-title {
+  font-size: 13.5px;
+  font-weight: 650;
+  color: var(--ink);
+}
+.app-selected-strip {
+  display: flex;
+  flex-direction: column;
+  gap: 8px;
+  min-height: 24px;
+}
+.app-selected-chips {
+  display: flex;
+  flex-wrap: wrap;
+  align-items: center;
+  gap: 6px;
+}
+.selected-module-chip {
+  display: inline-flex;
+  align-items: center;
+  gap: 5px;
+  padding: 4px 10px;
+  border-radius: 999px;
+  border: 1px solid var(--accent-line);
+  background: var(--accent-softer);
+  color: var(--accent-ink);
+  font: inherit;
+  font-size: 12px;
+  font-weight: 600;
+  cursor: pointer;
+  transition: background .15s, border-color .15s;
+}
+.selected-module-chip:hover:not(:disabled) {
+  background: var(--accent-soft);
+  border-color: var(--accent-bright);
+}
+.selected-module-chip.is-more {
+  border-color: var(--line-strong);
+  background: var(--surface-2);
+  color: var(--ink-2);
+}
+.app-clear-chips {
+  padding: 4px 6px;
+  font-size: 12px;
+}
+.app-selected-empty {
+  margin: 0;
+  font-size: 13px;
+  color: var(--ink-3);
+}
+.app-added-access-hint {
+  display: flex;
+  flex-wrap: wrap;
+  align-items: center;
+  justify-content: space-between;
+  gap: 8px;
+  padding: 8px 11px;
+  border-radius: var(--radius-sm);
+  border: 1px solid var(--warn-line);
+  background: var(--warn-soft);
+  color: var(--warn-ink);
+  font-size: 12.5px;
+}
+.app-added-access-hint .text-button {
+  padding: 2px 4px;
+  font-size: 12.5px;
+  font-weight: 600;
+}
+
+.app-module-picker .background-muted {
+  display: block;
+  padding: 12px 4px;
+}
+.app-module-search {
+  display: flex;
+  gap: 8px;
+  align-items: center;
+  padding: 8px 11px;
+  border: 1px solid var(--line-strong);
+  border-radius: var(--radius);
+  background: var(--surface-2);
+  color: var(--ink-2);
+  transition: background .15s, border-color .15s;
+}
+.app-module-search:focus-within {
+  background: var(--surface);
+  border-color: var(--accent-bright);
+  outline: 2px solid var(--focus);
+  outline-offset: 1px;
+}
+.app-module-search input[type=search] {
+  min-width: 0;
+  width: 100%;
+  padding: 2px;
+  border: 0;
+  background: transparent;
+  color: inherit;
+  font: inherit;
+  font-size: 14px;
+  outline: none;
+}
+.app-search-clear {
+  display: inline-flex;
+  align-items: center;
+  justify-content: center;
+  border: 0;
+  background: transparent;
+  color: var(--ink-3);
+  padding: 3px;
+  border-radius: 999px;
+  cursor: pointer;
+  transition: background .15s, color .15s;
+}
+.app-search-clear:hover:not(:disabled) {
+  background: var(--surface-3);
+  color: var(--ink);
+}
+.app-category-pills {
+  display: flex;
+  flex-wrap: wrap;
+  gap: 6px;
+}
+.app-category-pills button {
+  display: inline-flex;
+  align-items: center;
+  gap: 5px;
+  padding: 4px 10px;
+  border-radius: 999px;
+  border: 1px solid var(--line);
+  background: var(--surface-2);
+  color: var(--ink-2);
+  font: inherit;
+  font-size: 12px;
+  font-weight: 500;
+  cursor: pointer;
+  transition: background .15s, border-color .15s;
+}
+.app-category-pills button:hover:not(:disabled) {
+  border-color: var(--accent-bright);
+  color: var(--ink);
+}
+.app-category-pills button[aria-pressed=true] {
+  background: var(--accent);
+  border-color: var(--accent);
+  color: var(--on-accent);
+}
+.app-category-pills .pill-count {
+  display: inline-flex;
+  align-items: center;
+  justify-content: center;
+  min-width: 17px;
+  height: 17px;
+  padding: 0 5px;
+  border-radius: 999px;
+  font-size: 11px;
+  font-weight: 700;
+  font-variant-numeric: tabular-nums;
+  background: var(--surface);
+  color: var(--accent-ink);
+}
+.app-category-pills button[aria-pressed=true] .pill-count {
+  background: var(--on-accent);
+  color: var(--accent-ink);
+}
+.app-picker-tools {
+  display: flex;
+  align-items: center;
+  gap: 8px;
+  margin: 0;
+}
+.app-picker-tools > button:first-child {
+  font: inherit;
+  font-size: 12px;
+  font-weight: 600;
+  border: 1px solid transparent;
+  border-radius: 7px;
+  padding: 4px 9px;
+  background: var(--surface-2);
+  color: var(--ink-2);
+  cursor: pointer;
+  transition: background .15s, border-color .15s;
+}
+.app-picker-tools > button[aria-pressed=true]:first-child {
+  border-color: var(--accent);
+  background: var(--accent-soft);
+  color: var(--accent-ink);
+}
+.app-picker-tools > button:disabled:first-child {
+  background: transparent;
+  color: var(--ink-3);
+  cursor: default;
+}
+.app-picker-tools .text-button {
+  padding: 4px 6px;
+  font-size: 12px;
+}
+.app-creator .module-option-groups {
+  display: flex;
+  flex-direction: column;
+  gap: 14px;
+}
+.module-option-group > header {
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  gap: 8px;
+  padding: 2px 2px 6px;
+}
+.module-option-group h4 {
+  margin: 0;
+  font-size: 11px;
+  font-weight: 700;
+  letter-spacing: .07em;
+  text-transform: uppercase;
+  color: var(--ink-3);
+}
+.module-option-group header .text-button {
+  padding: 2px 4px;
+  font-size: 12px;
+}
+.app-creator .module-options {
+  display: grid;
+  grid-template-columns: 1fr 1fr;
+  gap: 8px;
+  padding: 0;
+  max-height: none;
+  overflow: visible;
+}
+.app-creator .module-option-card {
+  min-width: 0;
+  display: flex;
+  align-items: flex-start;
+  gap: 10px;
+  min-height: 44px;
+  padding: 10px 12px;
+  border: 1px solid var(--line);
+  border-radius: var(--radius);
+  background: var(--surface-2);
+  color: var(--ink);
+  line-height: 1.35;
+  cursor: pointer;
+  transition: background .15s, border-color .15s, box-shadow .15s;
+}
+.app-creator .module-option-card input[type=checkbox] {
+  margin-top: 2px;
+  flex-shrink: 0;
+}
+.app-creator .module-option-card:hover,
+.app-creator .module-option-card:focus-within {
+  background: var(--surface);
+  border-color: var(--line-strong);
+  box-shadow: var(--shadow-sm);
+}
+.app-creator .module-option-card:has(input:checked) {
+  border-color: var(--accent-line);
+  background: var(--accent-softer);
+}
+.module-option-body {
+  display: flex;
+  flex-direction: column;
+  gap: 3px;
+  min-width: 0;
+  font-size: 13.5px;
+}
+.module-option-title {
+  display: flex;
+  align-items: center;
+  flex-wrap: wrap;
+  gap: 6px;
+  font-weight: 550;
+}
+.module-option-badge {
+  display: inline-flex;
+  align-items: center;
+  padding: 0 6px;
+  border-radius: 999px;
+  font-style: normal;
+  font-size: 10.5px;
+  font-weight: 700;
+  line-height: 17px;
+  background: var(--accent-soft);
+  color: var(--accent-ink);
+}
+.module-option-meta {
+  font-size: 11.5px;
+  color: var(--amber-deep);
+  font-weight: 500;
+  line-height: 1.35;
+}
+.module-option-desc {
+  font-size: 12px;
+  color: var(--ink-3);
+  line-height: 1.4;
+  display: -webkit-box;
+  -webkit-line-clamp: 2;
+  -webkit-box-orient: vertical;
+  overflow: hidden;
+}
+.app-empty-filter {
+  padding: 18px 14px;
+  display: flex;
+  flex-direction: column;
+  align-items: flex-start;
+  gap: 4px;
+  border: 1px dashed var(--line-strong);
+  border-radius: var(--radius);
+  background: var(--surface-2);
+}
+.app-creator input[type=checkbox],
+.app-creator input[type=radio] {
+  accent-color: var(--accent);
+}
+
+/* Wizard context bar, feature boosters, edit controls, and access summary */
+.wizard-context-bar {
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  gap: 12px;
+  padding: 8px 12px;
+  border-radius: var(--radius);
+  background: var(--surface-2);
+  border: 1px solid var(--line);
+}
+.wizard-context-copy {
+  display: flex;
+  align-items: center;
+  flex-wrap: wrap;
+  gap: 6px;
+  min-width: 0;
+}
+.wizard-context-label {
+  font-size: 12px;
+  font-weight: 600;
+  color: var(--ink-3);
+  margin-right: 2px;
+}
+.wizard-context-pills,
+.wizard-summary-chips {
+  display: flex;
+  flex-wrap: wrap;
+  gap: 6px;
+}
+.wizard-mini-pill {
+  display: inline-flex;
+  align-items: center;
+  padding: 2px 9px;
+  border-radius: 999px;
+  background: var(--surface);
+  border: 1px solid var(--line-strong);
+  font-size: 12px;
+  font-weight: 550;
+  color: var(--ink-2);
+}
+.wizard-mini-pill.is-added {
+  border-color: var(--warn-line);
+  background: var(--amber-soft);
+  color: var(--amber-deep);
+}
+.wizard-mini-pill.is-more {
+  background: var(--surface-3);
+  border-color: transparent;
+  color: var(--ink-3);
+}
+
+.app-brief-label {
+  display: flex;
+  flex-direction: column;
+  gap: 7px;
+  font-size: 13.5px;
+  font-weight: 600;
+  color: var(--ink);
+}
+.wizard-feature-chips {
+  display: flex;
+  flex-wrap: wrap;
+  gap: 8px;
+}
+.wizard-feature-chip {
+  display: inline-flex;
+  align-items: center;
+  gap: 7px;
+  padding: 7px 11px;
+  border-radius: var(--radius);
+  border: 1px solid var(--line-strong);
+  background: var(--surface);
+  color: var(--ink-2);
+  font: inherit;
+  font-size: 13px;
+  font-weight: 550;
+  cursor: pointer;
+  transition: background .15s, border-color .15s, color .15s, box-shadow .15s;
+}
+.wizard-feature-chip:hover:not(:disabled) {
+  border-color: var(--accent-bright);
+  color: var(--ink);
+  box-shadow: var(--shadow-sm);
+}
+.wizard-feature-chip[aria-pressed=true] {
+  border-color: var(--accent);
+  background: var(--accent-softer);
+  color: var(--accent-ink);
+  font-weight: 600;
+}
+
+.wizard-card {
+  display: flex;
+  flex-direction: column;
+  gap: 8px;
+  padding: 12px;
+  border: 1px solid var(--line);
+  border-radius: var(--radius);
+  background: var(--surface-2);
+}
+.app-edit-sources {
+  font-size: 12px;
+  color: var(--ink-3);
+  border-bottom: 1px solid var(--line);
+  padding-bottom: 10px;
+}
+.app-edit-sources span {
+  font-weight: 600;
+  color: var(--ink-2);
+}
+.app-edit-sources ul {
+  margin: 5px 0 0;
+  padding: 0;
+  list-style: none;
+  display: flex;
+  flex-direction: column;
+  gap: 3px;
+}
+.app-edit-sources li strong {
+  color: var(--ink);
+  font-weight: 600;
+}
+.app-edit-collections-picker {
+  max-height: 260px;
+  overflow: auto;
+  border: 1px solid var(--line);
+  border-radius: var(--radius);
+  padding: 10px;
+  background: var(--surface-2);
+}
+.app-edit-advanced {
+  border: 1px solid var(--line);
+  border-radius: var(--radius);
+  padding: 10px 12px;
+  background: var(--surface-2);
+}
+.app-edit-advanced > summary {
+  cursor: pointer;
+  font-size: 13px;
+  font-weight: 600;
+  color: var(--ink-2);
+  list-style: none;
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+}
+.app-edit-advanced > summary::-webkit-details-marker {
+  display: none;
+}
+.app-edit-advanced-body {
+  margin-top: 12px;
+  display: flex;
+  flex-direction: column;
+  gap: 12px;
+}
+.app-external-data-field {
+  display: flex;
+  flex-direction: column;
+  gap: 6px;
+  font-size: 13px;
+  font-weight: 600;
+  color: var(--ink);
+}
+.app-external-data-field .app-field-label {
+  display: inline-flex;
+  align-items: center;
+  gap: 6px;
+}
+.wizard-preset-pills {
+  display: flex;
+  flex-wrap: wrap;
+  gap: 6px;
+}
+.wizard-preset-chip {
+  padding: 4px 10px;
+  border-radius: 999px;
+  border: 1px solid var(--line-strong);
+  background: var(--surface);
+  color: var(--ink-2);
+  font: inherit;
+  font-size: 12px;
+  font-weight: 500;
+  cursor: pointer;
+  transition: background .15s, border-color .15s, color .15s;
+}
+.wizard-preset-chip:hover:not(:disabled) {
+  border-color: var(--accent-bright);
+  color: var(--ink);
+}
+.wizard-preset-chip[aria-pressed=true] {
+  border-color: var(--accent);
+  background: var(--accent-soft);
+  color: var(--accent-ink);
+  font-weight: 600;
+}
+
+.app-interactive-toggle {
+  display: flex;
+  align-items: flex-start;
+  gap: 10px;
+  padding: 10px 12px;
+  border: 1px solid var(--line);
+  border-radius: var(--radius);
+  background: var(--surface-2);
+  cursor: pointer;
+  transition: background .15s, border-color .15s;
+}
+.app-interactive-toggle:has(input:checked) {
+  background: var(--accent-softer);
+  border-color: var(--accent-line);
+}
+.app-interactive-toggle input[type=checkbox] {
+  margin-top: 3px;
+  flex-shrink: 0;
+}
+.app-interactive-toggle span {
+  display: flex;
+  flex-direction: column;
+  gap: 2px;
+}
+.app-interactive-toggle strong {
+  font-size: 13px;
+  font-weight: 600;
+  color: var(--ink);
+}
+.app-interactive-toggle small {
+  font-size: 12px;
+  color: var(--ink-3);
+  line-height: 1.4;
+}
+
+.wizard-summary-card {
+  display: flex;
+  flex-direction: column;
+  border: 1px solid var(--line);
+  border-radius: var(--radius);
+  background: var(--surface-2);
+  overflow: hidden;
+}
+.wizard-summary-row {
+  display: flex;
+  flex-direction: column;
+  gap: 6px;
+  padding: 10px 13px;
+}
+.wizard-summary-row + .wizard-summary-row {
+  border-top: 1px solid var(--line);
+}
+.wizard-summary-head {
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  gap: 8px;
+}
+.wizard-summary-head strong {
+  font-size: 12px;
+  font-weight: 650;
+  text-transform: uppercase;
+  letter-spacing: .04em;
+  color: var(--ink-3);
+}
+.wizard-summary-head .text-button {
+  padding: 2px 4px;
+  font-size: 12.5px;
+}
+.wizard-summary-text {
+  margin: 0;
+  font-size: 13.5px;
+  color: var(--ink);
+  line-height: 1.45;
+  overflow-wrap: anywhere;
+}
+.wizard-summary-extras,
+.wizard-summary-mode {
+  margin: 0;
+  font-size: 12px;
+  color: var(--ink-3);
+  line-height: 1.45;
+}
+
+.background-modal.app-creator fieldset.wizard-access-group {
+  border: 0;
+  border-radius: 0;
+  padding: 0;
+  margin: 0;
+  display: flex;
+  flex-direction: column;
+  gap: 7px;
+}
+.wizard-access-group > legend {
+  display: inline-flex;
+  align-items: center;
+  gap: 6px;
+  padding: 0 0 6px;
+  font-size: 13.5px;
+  font-weight: 650;
+  color: var(--ink);
+}
+.wizard-access-group > legend svg {
+  color: var(--accent);
+}
+.wizard-choice-card {
+  display: flex;
+  align-items: flex-start;
+  gap: 10px;
+  padding: 10px 12px;
+  border: 1px solid var(--line);
+  border-radius: var(--radius);
+  background: var(--surface);
+  cursor: pointer;
+  transition: background .15s, border-color .15s, box-shadow .15s;
+}
+.wizard-choice-card:hover {
+  border-color: var(--line-strong);
+  box-shadow: var(--shadow-sm);
+}
+.wizard-choice-card:has(input:checked) {
+  border-color: var(--accent-line);
+  background: var(--accent-softer);
+}
+.wizard-choice-card input[type=radio] {
+  margin-top: 3px;
+  flex-shrink: 0;
+}
+.wizard-choice-card > span {
+  display: flex;
+  flex-direction: column;
+  gap: 2px;
+  min-width: 0;
+}
+.wizard-choice-title {
+  display: inline-flex;
+  align-items: center;
+  flex-wrap: wrap;
+  gap: 7px;
+}
+.wizard-choice-card strong {
+  font-size: 13.5px;
+  font-weight: 600;
+  color: var(--ink);
+}
+.wizard-choice-card small {
+  font-size: 12px;
+  color: var(--ink-3);
+  line-height: 1.45;
+}
+.wizard-recommended-pill {
+  font-style: normal;
+  font-size: 10.5px;
+  font-weight: 700;
+  padding: 1px 7px;
+  border-radius: 999px;
+  background: var(--amber-soft);
+  color: var(--amber-deep);
+}
+.app-access-option {
+  display: flex;
+  flex-direction: column;
+  gap: 6px;
+  font-size: 13px;
+  font-weight: 600;
+  color: var(--ink);
+}
+
+.app-parent-hint {
+  display: flex;
+  align-items: center;
+  gap: 10px;
+  padding: 10px 12px;
+  border-radius: var(--radius);
+  border: 1px solid var(--warn-line);
+  background: var(--amber-soft);
+  color: var(--warn-ink);
+  font-size: 13px;
+}
+.app-parent-hint-icon {
+  flex-shrink: 0;
+  color: var(--amber-deep);
+}
+.app-parent-hint-copy {
+  flex: 1;
+  min-width: 0;
+  display: flex;
+  flex-direction: column;
+  gap: 1px;
+  line-height: 1.4;
+}
+.app-parent-hint-copy strong {
+  font-size: 13px;
+  font-weight: 650;
+  color: var(--ink);
+}
+.app-parent-hint-copy span {
+  font-size: 12.5px;
+  color: var(--ink-2);
+}
+.app-parent-add {
+  flex-shrink: 0;
+  padding: 6px 12px;
+  font-size: 12.5px;
+}
+.app-submit-hint {
+  font-size: 12.5px;
+  color: var(--ink-3);
+  margin-right: 4px;
+}
+
+@media (max-width: 760px) {
+  .app-module-search input[type=search] {
+    font-size: 16px;
+  }
+  .app-category-pills {
+    flex-wrap: nowrap;
+    overflow-x: auto;
+    padding-bottom: 4px;
+    scrollbar-width: none;
+    -webkit-overflow-scrolling: touch;
+  }
+  .app-category-pills::-webkit-scrollbar {
+    display: none;
+  }
+  .app-category-pills button {
+    flex-shrink: 0;
+    min-height: 34px;
+    padding: 5px 11px;
+  }
+  .app-creator .module-options {
+    grid-template-columns: 1fr;
+  }
+  .app-creator .module-option-card {
+    min-height: 44px;
+    padding: 10px 12px;
+  }
+  .wizard-feature-chip {
+    flex: 1 1 auto;
+    justify-content: center;
+    min-height: 38px;
+  }
+  .selected-module-chip {
+    min-height: 32px;
+    padding: 5px 10px;
+  }
+  .app-parent-hint {
+    flex-wrap: wrap;
+    align-items: flex-start;
+  }
+  .app-parent-add {
+    width: 100%;
+  }
+  .app-submit-hint {
+    flex-basis: 100%;
+    margin: 0 0 2px;
+    text-align: right;
+  }
+}

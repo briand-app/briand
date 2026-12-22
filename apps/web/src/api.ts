@@ -348,21 +348,21 @@ export interface ProtocolPath {
   path: string;
   type: string;
   schemaUri?: string;
-  schema?: import('./SchemaFields').JsonSchema;
+  schema?: import('./data/SchemaFields').JsonSchema;
   dataFormats: string[];
   encrypted: boolean;
   immutable: boolean;
   parentPath?: string;
   role: boolean;
   roles: string[];
-  tagsSchema?: import('./SchemaFields').JsonSchema;
+  tagsSchema?: import('./data/SchemaFields').JsonSchema;
   rules: Record<string, unknown>;
   supported: boolean;
   reason?: string;
 }
 export interface ProtocolDetail extends Omit<ProtocolSummary, 'paths'> {
   definition: Record<string, unknown>;
-  schemas: Record<string, import('./SchemaFields').JsonSchema>;
+  schemas: Record<string, import('./data/SchemaFields').JsonSchema>;
   paths: ProtocolPath[];
 }
 export interface ProtocolRecord {

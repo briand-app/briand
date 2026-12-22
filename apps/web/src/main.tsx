@@ -1,11 +1,12 @@
 import React from 'react';
 import ReactDOM from 'react-dom/client';
 import { prepareBrowserStartup } from './browser-startup';
-import { ErrorBoundary } from './ErrorBoundary';
+import { ErrorBoundary } from './shared/ErrorBoundary';
 import './theme';
 import '@fontsource-variable/dm-sans';
 import '@fontsource-variable/fraunces/full.css';
 import './styles.css';
+import './shared/workspace-base.css';
 
 window.addEventListener('vite:preloadError', event => {
   event.preventDefault();
