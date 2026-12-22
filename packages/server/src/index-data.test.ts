@@ -6,8 +6,13 @@ import {
   refreshBrowserIndex,
   assistantIndexSource,
   applyBrowserIndexEvent,
+  hasRefreshedBrowserIndex,
+  needsBrowserIndexRefresh,
+  markBrowserIndexDirty,
+  resetBrowserIndexState,
   type IndexDataDependencies,
 } from '@briand/web/index-data';
+import { browserData } from '@briand/web/enbox-client';
 import { BriandProtocol } from '@briand/shared/briand-protocol';
 import { purgeTargetDigest } from '@briand/shared/purge-plan';
 import { SessionDocument, projectSessionMessages, type SessionMessageLike } from '@briand/shared/session-crdt';
@@ -624,6 +629,103 @@ test('conversation purge tombstones suppress derived memories and records via so
     assert.equal((await index.search('hibiscus')).hits.length, 0);
     assert.equal((await index.search('lavender')).hits.length, 0);
   } finally {
+    index.close();
+  }
+});
+
+test('lazy local search tracks unmounted insert, update, and delete edits via dirty state and resets cleanly on owner reset', async () => {
+  const lazyOwner = 'did:jwk:lazy-dirty-search-owner';
+  const index = await LocalMemoryIndex.open(lazyOwner, {
+    indexedDB: new IDBFactory(),
+    databaseName: 'lazy-dirty-test',
+  });
+  let currentMemories: Array<Record<string, unknown> & { id: string }> = [
+    { id: 'mem-a', content: 'Cobalt bicycle', category: 'fact', status: 'confirmed' },
+  ];
+  const deps: IndexDataDependencies = {
+    async checkOwner(expected) {
+      assert.equal(expected, lazyOwner);
+    },
+    async approvedBundles() {
+      return [];
+    },
+    async list(type) {
+      return type === 'memory' ? currentMemories.map(row => ({ ...row })) : [];
+    },
+    readCompleteness() {
+      return true;
+    },
+    async describe() {
+      return detail;
+    },
+    async records() {
+      return { records: [], incomplete: false };
+    },
+  };
+  const emitRecordChange = (event: {
+    owner: string;
+    type: 'memory';
+    id: string;
+    record?: Record<string, unknown> & { id: string };
+    deleted?: boolean;
+  }) => {
+    (browserData as unknown as { changed: (e: unknown) => void }).changed(event);
+  };
+
+  try {
+    // 1. Before first Search open: strictly lazy (uninitialized, markBrowserIndexDirty is a no-op).
+    resetBrowserIndexState(lazyOwner);
+    assert.equal(hasRefreshedBrowserIndex(lazyOwner), false);
+    assert.equal(needsBrowserIndexRefresh(lazyOwner), true);
+    markBrowserIndexDirty(lazyOwner);
+    assert.equal(hasRefreshedBrowserIndex(lazyOwner), false);
+
+    // 2. First Search visit refreshes lazily and clears dirty state.
+    await refreshBrowserIndex(index, lazyOwner, { dependencies: deps });
+    assert.equal(hasRefreshedBrowserIndex(lazyOwner), true);
+    assert.equal(needsBrowserIndexRefresh(lazyOwner), false);
+    assert.equal((await index.search('bicycle')).hits[0]?.recordId, 'mem-a');
+
+    // 3. Panel unmounted: UPDATE memory A -> dirty watcher flags refresh needed.
+    currentMemories = [{ id: 'mem-a', content: 'Cobalt umbrella', category: 'fact', status: 'confirmed' }];
+    emitRecordChange({ owner: lazyOwner, type: 'memory', id: 'mem-a', record: currentMemories[0] });
+    assert.equal(needsBrowserIndexRefresh(lazyOwner), true);
+
+    await refreshBrowserIndex(index, lazyOwner, { dependencies: deps });
+    assert.equal(needsBrowserIndexRefresh(lazyOwner), false);
+    assert.equal((await index.search('bicycle')).hits.length, 0);
+    assert.equal((await index.search('umbrella')).hits[0]?.recordId, 'mem-a');
+
+    // 4. Panel unmounted: INSERT memory B -> dirty watcher flags refresh needed.
+    currentMemories = [
+      ...currentMemories,
+      { id: 'mem-b', content: 'Indigo lantern', category: 'fact', status: 'confirmed' },
+    ];
+    emitRecordChange({ owner: lazyOwner, type: 'memory', id: 'mem-b', record: currentMemories[1] });
+    assert.equal(needsBrowserIndexRefresh(lazyOwner), true);
+
+    await refreshBrowserIndex(index, lazyOwner, { dependencies: deps });
+    assert.equal(needsBrowserIndexRefresh(lazyOwner), false);
+    assert.equal((await index.search('lantern')).hits[0]?.recordId, 'mem-b');
+
+    // 5. Panel unmounted: DELETE memory B -> dirty watcher flags refresh needed.
+    currentMemories = [currentMemories[0]];
+    emitRecordChange({ owner: lazyOwner, type: 'memory', id: 'mem-b', deleted: true });
+    assert.equal(needsBrowserIndexRefresh(lazyOwner), true);
+
+    await refreshBrowserIndex(index, lazyOwner, { dependencies: deps });
+    assert.equal(needsBrowserIndexRefresh(lazyOwner), false);
+    assert.equal((await index.search('lantern')).hits.length, 0);
+    assert.equal((await index.search('umbrella')).hits[0]?.recordId, 'mem-a');
+
+    // 6. Owner switch / sign-out resets state and unsubscribes dirty watcher cleanly.
+    resetBrowserIndexState(lazyOwner);
+    assert.equal(hasRefreshedBrowserIndex(lazyOwner), false);
+    assert.equal(needsBrowserIndexRefresh(lazyOwner), true);
+    emitRecordChange({ owner: lazyOwner, type: 'memory', id: 'mem-a', deleted: true });
+    assert.equal(hasRefreshedBrowserIndex(lazyOwner), false);
+  } finally {
+    resetBrowserIndexState(lazyOwner);
     index.close();
   }
 });

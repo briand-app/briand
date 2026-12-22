@@ -352,3 +352,107 @@ test('Data tab shows installed and workspace-accessible collections in your Enbo
   expect(connectCalls).toHaveLength(1);
   expect(connectCalls[0].sort()).toEqual([bookmarks.protocol, contacts.protocol].sort());
 });
+
+test('lazy Local Search stays unindexed at login and automatically refreshes after insert, update, and delete while closed', async ({
+  page,
+}) => {
+  const mock = await mockWorkspace(page);
+  mock.records.memory.push(
+    {
+      id: 'mem-cobalt',
+      content: 'Cobalt bicycle',
+      category: 'fact',
+      kind: 'fact',
+      status: 'confirmed',
+      originClass: 'user',
+      createdAt: date,
+      updatedAt: date,
+    },
+    {
+      id: 'mem-crimson',
+      content: 'Crimson kettle',
+      category: 'fact',
+      kind: 'fact',
+      status: 'confirmed',
+      originClass: 'user',
+      createdAt: date,
+      updatedAt: date,
+    },
+  );
+
+  // 1. Login on Chat view stays lazy: Local Search does not scan trace/feedback records eagerly.
+  await page.goto('/');
+  await expect(page.getByRole('heading', { name: 'Hi, I’m Briand.' })).toBeVisible();
+  const countSearchScans = () =>
+    mock.requests.filter(request => request.method === 'GET' && request.path === '/__dwn-test/records/trace').length;
+  expect(countSearchScans()).toBe(0);
+
+  // 2. First visit to Search triggers the initial lazy scan and indexes both memories.
+  await navigation(page);
+  await page.getByRole('button', { name: 'Search', exact: true }).click();
+  const searchInput = page.getByRole('searchbox', { name: 'Search', exact: true });
+  await searchInput.fill('Cobalt');
+  await expect(page.locator('.search-results')).toContainText('Cobalt bicycle');
+  await expect(page.locator('.search-results')).not.toContainText('Cobalt umbrella');
+  const scansAfterFirstOpen = countSearchScans();
+  expect(scansAfterFirstOpen).toBeGreaterThan(0);
+
+  // 3. Unmount Search by navigating to Memory; edit, insert, and delete memories while Search is closed.
+  await page.route('**/__dwn-test/memories/*', route => {
+    if (route.request().method() === 'DELETE') {
+      const id = decodeURIComponent(new URL(route.request().url()).pathname.split('/').pop() ?? '');
+      const idx = mock.records.memory.findIndex(item => item.id === id);
+      if (idx >= 0) mock.records.memory.splice(idx, 1);
+      return route.fulfill({ json: { ok: true } });
+    }
+    return route.fallback();
+  });
+  await navigation(page);
+  await page.getByRole('button', { name: 'Memory', exact: true }).click();
+  await expect(page.getByText('Cobalt bicycle')).toBeVisible();
+
+  await page.evaluate(async () => {
+    const wallet = (window as any).__briandWalletFixture;
+    const owner = wallet.getSnapshot().did;
+    await wallet.updateDurable('memory', 'mem-cobalt', { content: 'Cobalt umbrella' }, owner);
+    await wallet.createDurable(
+      'memory',
+      {
+        content: 'Indigo lantern',
+        category: 'fact',
+        kind: 'fact',
+        status: 'confirmed',
+        originClass: 'user',
+        createdAt: '2026-11-15T00:00:00Z',
+        updatedAt: '2026-11-15T00:00:00Z',
+      },
+      owner,
+    );
+    await wallet.forgetMemory('mem-crimson');
+  });
+
+  // 4. Reopen Search without pressing Refresh index: dirty state triggers automatic refresh.
+  await navigation(page);
+  await page.getByRole('button', { name: 'Search', exact: true }).click();
+  const reopenedInput = page.getByRole('searchbox', { name: 'Search', exact: true });
+  await reopenedInput.fill('Cobalt');
+  await expect(page.locator('.search-results')).toContainText('Cobalt umbrella');
+  await expect(page.locator('.search-results')).not.toContainText('Cobalt bicycle');
+
+  await reopenedInput.fill('Indigo');
+  await expect(page.locator('.search-results')).toContainText('Indigo lantern');
+
+  await reopenedInput.fill('Crimson');
+  await expect(page.locator('.search-results')).toContainText('No matches');
+  const scansAfterDirtyReopen = countSearchScans();
+  expect(scansAfterDirtyReopen).toBeGreaterThan(scansAfterFirstOpen);
+
+  // 5. Navigating away and back with no intervening edits does not rescan unnecessarily.
+  await navigation(page);
+  await page.getByRole('button', { name: 'Memory', exact: true }).click();
+  await navigation(page);
+  await page.getByRole('button', { name: 'Search', exact: true }).click();
+  await page.getByRole('searchbox', { name: 'Search', exact: true }).fill('Cobalt');
+  await expect(page.locator('.search-results')).toContainText('Cobalt umbrella');
+  expect(countSearchScans()).toBe(scansAfterDirtyReopen);
+});

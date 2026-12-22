@@ -16,11 +16,12 @@ const MAX_CODE_SANDBOX_REQ_BYTES = 12 * 1024 * 1024;
  * Runs inside an isolated Cloudflare Container with `enableInternet = false`,
  * zero secrets, zero DWN keys, and a persistent builder workspace reusing template hashes.
  */
-export async function startBuilderServer(env: NodeJS.ProcessEnv = process.env) {
+export async function startBuilderServer(env: NodeJS.ProcessEnv = process.env, options?: { rootDir?: string }) {
   const host = (env.ENBOX_BUILDER_HOST ?? env.HOST ?? '0.0.0.0').trim();
   const port = Number(env.ENBOX_BUILDER_PORT ?? env.PORT ?? 8090);
 
-  const rootDir = await mkdtemp(join(tmpdir(), 'briand-builder-'));
+  const ownsRootDir = !options?.rootDir;
+  const rootDir = options?.rootDir ?? (await mkdtemp(join(tmpdir(), 'briand-builder-')));
   const sandbox = new WorkerSandboxManager({
     lotsBaseDir: join(rootDir, 'lots'),
     useBwrap: false,
@@ -29,6 +30,7 @@ export async function startBuilderServer(env: NodeJS.ProcessEnv = process.env) {
     rootDir: join(rootDir, 'apps'),
     sandbox,
     capturePreviews: env.ENBOX_CAPTURE_PREVIEWS !== 'false',
+    ephemeralArtifacts: true,
   });
 
   const server = createServer(async (req, res) => {
@@ -91,7 +93,7 @@ export async function startBuilderServer(env: NodeJS.ProcessEnv = process.env) {
   });
 
   server.once('close', () => {
-    void rm(rootDir, { recursive: true, force: true }).catch(() => {});
+    if (ownsRootDir) void rm(rootDir, { recursive: true, force: true }).catch(() => {});
   });
 
   await new Promise<void>((resolveListen, rejectListen) => {

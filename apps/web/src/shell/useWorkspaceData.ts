@@ -14,6 +14,7 @@ import type { Conversation, Memory, Message } from '../api';
 import { findDirectoryBundle } from '../browser-protocols';
 import { browserData, browserProtocols } from '../enbox-client';
 import { errorText } from '../error-text';
+import { markBrowserIndexDirty } from '../index-data';
 import type { IndexHit } from '../memory-index';
 import { executeCleanForget, previewCleanForget } from '../purge-service';
 import { useReviews } from '../inbox/ReviewRequest';
@@ -71,7 +72,11 @@ export function useWorkspaceData(bridgeRef: RefObject<WorkspaceDataBridge | null
   const [memoryBusy, setMemoryBusy] = useState(false);
   const [purgePreview, setPurgePreview] = useState<PurgePreviewState | null>(null);
 
-  const bumpProtocolRevision = useCallback(() => setProtocolRevision(value => value + 1), []);
+  const bumpProtocolRevision = useCallback(() => {
+    setProtocolRevision(value => value + 1);
+    const owner = browserData.getSnapshot().did;
+    if (owner) markBrowserIndexDirty(owner);
+  }, []);
   const bumpDataGeneration = useCallback(() => {
     dataGeneration.current++;
   }, []);
@@ -80,6 +85,7 @@ export function useWorkspaceData(bridgeRef: RefObject<WorkspaceDataBridge | null
     const onConversationsUpdated = () => {
       const snap = browserData.getSnapshot();
       if (!snap.did || snap.phase !== 'connected') return;
+      markBrowserIndexDirty(snap.did);
       void browserData
         .conversations(snap.did)
         .then(list => {
@@ -140,6 +146,7 @@ export function useWorkspaceData(bridgeRef: RefObject<WorkspaceDataBridge | null
     if (lastCompletedJobs.current === signature) return;
     lastCompletedJobs.current = signature;
     if (!browser.did || !backgroundWork.jobs.some(job => job.status === 'succeeded')) return;
+    markBrowserIndexDirty(browser.did);
     void refreshData().catch(() => {});
     const owner = browser.did;
     const active = bridgeRef.current?.getActiveChat();

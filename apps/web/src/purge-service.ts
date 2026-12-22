@@ -2,6 +2,7 @@ import { BriandProtocol } from '@briand/shared/briand-protocol';
 import { computePurgePreview, type PurgePreviewPlan } from '@briand/shared/purge-plan';
 import { backgroundApi } from './background-client';
 import { browserData } from './enbox-client';
+import { markBrowserIndexDirty } from './index-data';
 import { LocalMemoryIndex } from './memory-index';
 
 export async function previewCleanForget(
@@ -46,6 +47,7 @@ export async function executeCleanForget(plan: PurgePreviewPlan, expectedOwner?:
   });
 
   // 2. Evict and suppress matching sources in LocalMemoryIndex
+  markBrowserIndexDirty(owner);
   let index: LocalMemoryIndex | undefined;
   try {
     index = await LocalMemoryIndex.open(owner);

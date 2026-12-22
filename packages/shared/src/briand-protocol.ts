@@ -119,6 +119,12 @@ export const BriandProtocol = defineModule({
         dataFormats: ['application/json'],
         encryptionRequired: true,
       },
+      /** Retired path retained in the v1 definition so existing wallets match exact-definition checks. */
+      appSuggestion: {
+        schema: 'https://briand.app/schemas/app-suggestion/v1',
+        dataFormats: ['application/json'],
+        encryptionRequired: true,
+      },
     },
     structure: {
       conversation: { $size: { max: 65_536 } },
@@ -158,6 +164,7 @@ export const BriandProtocol = defineModule({
       receipt: { $size: { max: 524_288 }, $tags: { $allowUndefinedTags: true } },
       app: { $size: { max: 524_288 }, $tags: { $allowUndefinedTags: true } },
       appVersion: { $size: { max: 524_288 }, $tags: { $allowUndefinedTags: true } },
+      appSuggestion: { $size: { max: 524_288 }, $tags: { $allowUndefinedTags: true } },
     },
   } as const,
   codecs: {
@@ -177,6 +184,7 @@ export const BriandProtocol = defineModule({
     receipt: recordCodecs.json<Record<string, unknown>>(),
     app: recordCodecs.json<Record<string, unknown>>(),
     appVersion: recordCodecs.json<Record<string, unknown>>(),
+    appSuggestion: recordCodecs.json<Record<string, unknown>>(),
   },
 });
 

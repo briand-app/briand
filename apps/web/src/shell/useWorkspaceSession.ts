@@ -6,7 +6,7 @@ import { browserBackground, describeBackgroundStage, useBackgroundConnection } f
 import { serviceWorkerUpdates } from '../browser-startup';
 import { browserData, browserProtocols } from '../enbox-client';
 import { errorCodeOf, errorText, isConnectCancelledError } from '../error-text';
-import { restrictBrowserIndex } from '../index-data';
+import { resetBrowserIndexState, restrictBrowserIndex } from '../index-data';
 import { retrySignInNow } from '../inference-auth';
 import { hasUnresolvedOnboardingHandoff } from '../mint-client';
 import {
@@ -289,6 +289,7 @@ export function useWorkspaceSession({ invite, data, nav, bridgeRef }: UseWorkspa
     if (previous) {
       sessionFenceRef.current++;
       connectionAttemptRef.current = null;
+      resetBrowserIndexState(previous);
       clearOwnerWorkspaceStores(previous);
     }
     resetInviteState({
