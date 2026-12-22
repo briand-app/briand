@@ -152,9 +152,42 @@ jobs:
       - name: Run microapp runtime, hardening & screenshot tests
         run: bun run --filter @briand/server test:bucket -- --bucket=microapps-runtime
 
-  test-e2e:
+  test-e2e-desktop:
     runs-on: ubuntu-latest
-    timeout-minutes: 20
+    timeout-minutes: 15
+    strategy:
+      fail-fast: false
+      matrix:
+        shard: ["1/3", "2/3", "3/3"]
+    steps:
+      - uses: actions/checkout@v4
+
+      - uses: actions/setup-node@v4
+        with:
+          node-version: "24"
+
+      - uses: oven-sh/setup-bun@v2
+        with:
+          bun-version: "1.3.14"
+
+      - name: Install dependencies
+        run: bun install --frozen-lockfile
+
+      - name: Cache Playwright Chromium
+        uses: actions/cache@v4
+        with:
+          path: ~/.cache/ms-playwright
+          key: ${{ runner.os }}-playwright-${{ hashFiles('bun.lock') }}
+
+      - name: Install Chromium for Playwright E2E suites
+        run: bunx playwright install chromium
+
+      - name: Run Playwright desktop E2E suite (shard ${{ matrix.shard }})
+        run: npx playwright test --project=desktop --shard=${{ matrix.shard }}
+
+  test-e2e-sw-microapps:
+    runs-on: ubuntu-latest
+    timeout-minutes: 15
     steps:
       - uses: actions/checkout@v4
 
@@ -180,9 +213,6 @@ jobs:
 
       - name: Build web app for service worker E2E
         run: bun run build:web
-
-      - name: Run Playwright desktop E2E suite
-        run: npx playwright test --project=desktop
 
       - name: Run service worker E2E suite
         run: bun run test:sw
