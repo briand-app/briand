@@ -16,7 +16,8 @@ import {
 import { fuseRecordRankings, summarizeRecordForEmbedding } from '@briand/shared/record-search-text';
 import { computeNextRoutineRunMs } from '@briand/shared/routines';
 import { MemorySemanticIndex } from './memory-embeddings.js';
-import { InMemoryMcpStore, MemoryMcpServer, createDefaultLocalConnectorEntry } from './mcp/mcp-server.js';
+import { MemoryMcpServer, createDefaultLocalConnectorEntry } from './mcp/mcp-server.js';
+import { InMemoryMcpStore } from './test-support/in-memory-mcp-store.js';
 import {
   buildVapidAuthorizationHeader,
   decryptWebPushPayload,

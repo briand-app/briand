@@ -23,7 +23,8 @@ import {
   queryModuleRecordsPageFromEnbox,
   querySessionsPageFromEnbox,
 } from './mcp/delegated-dwn-store.js';
-import { InMemoryMcpStore, MemoryMcpServer, type McpModuleRecordPageState } from './mcp/mcp-server.js';
+import { MemoryMcpServer, type McpModuleRecordPageState } from './mcp/mcp-server.js';
+import { InMemoryMcpStore } from './test-support/in-memory-mcp-store.js';
 import { sessionConversationKey } from './mcp/session-reader.js';
 import { mkdtempSync, rmSync } from 'node:fs';
 import { tmpdir } from 'node:os';

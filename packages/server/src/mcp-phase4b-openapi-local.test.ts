@@ -9,12 +9,8 @@ import { DidJwk } from '@enbox/dids';
 import type { InferenceChallenge } from '@briand/shared/auth-contract';
 import { syntheticAccountGrant, syntheticAccountProof } from '@briand/shared/synthetic-account';
 import { createApp } from './app.js';
-import {
-  InMemoryMcpStore,
-  MemoryMcpServer,
-  SAVE_CARD_URI,
-  createDefaultLocalConnectorEntry,
-} from './mcp/mcp-server.js';
+import { MemoryMcpServer, SAVE_CARD_URI, createDefaultLocalConnectorEntry } from './mcp/mcp-server.js';
+import { InMemoryMcpStore } from './test-support/in-memory-mcp-store.js';
 import { BRIAND_APPS_URI, BRIAND_COLLECTIONS_URI, BRIAND_MEMORY_PROFILE_URI } from './mcp/mcp-prompts.js';
 import { CANONICAL_MCP_TOOL_NAMES } from './mcp/tool-contracts.js';
 import type { buildPublicOpenApiSpec } from './mcp/remote-mcp-routes.js';

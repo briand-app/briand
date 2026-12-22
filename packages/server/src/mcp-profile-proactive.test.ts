@@ -33,12 +33,8 @@ import { PROFILE_PROTOCOL_URI } from '@briand/shared/starter-protocols';
 import { createApp } from './app.js';
 import { InferenceAuth } from './inference-auth.js';
 import { BRIAND_MEMORY_PROFILE_URI, BRIAND_PROFILE_URI } from './mcp/mcp-prompts.js';
-import {
-  ENBOX_MCP_SERVER_INSTRUCTIONS,
-  InMemoryMcpStore,
-  MemoryMcpServer,
-  createDefaultLocalConnectorEntry,
-} from './mcp/mcp-server.js';
+import { ENBOX_MCP_SERVER_INSTRUCTIONS, MemoryMcpServer, createDefaultLocalConnectorEntry } from './mcp/mcp-server.js';
+import { InMemoryMcpStore } from './test-support/in-memory-mcp-store.js';
 import {
   DelegatedConnectorMcpStore,
   DelegatedDwnSessionPool,

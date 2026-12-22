@@ -37,7 +37,8 @@ import { hasCompleteAppVerification, type AppArtifact, type AppBuildPackage } fr
 import { createBackgroundDwnHarness } from './test-support/background-dwn-harness.js';
 import { AppDataSources } from './app-data-sources.js';
 import { sourceArchiveZip } from './zip-archive.js';
-import { InMemoryMcpStore, MemoryMcpServer } from './mcp/mcp-server.js';
+import { MemoryMcpServer } from './mcp/mcp-server.js';
+import { InMemoryMcpStore } from './test-support/in-memory-mcp-store.js';
 import { OAuthIssuer } from './wallet-oauth/oidc-issuer.js';
 import {
   APP_GENERATION_INSTRUCTIONS,

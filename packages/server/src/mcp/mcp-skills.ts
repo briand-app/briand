@@ -1,6 +1,6 @@
 import { createHash } from 'node:crypto';
 import { BRIAND_AGENT_SKILL_MD } from '@briand/shared/briand-skill';
-import { MemoryMcpError } from './mcp-server.js';
+import { MemoryMcpError } from './server/types.js';
 
 export const MCP_SKILLS_EXTENSION = 'io.modelcontextprotocol/skills';
 export const BRIAND_SKILL_URI = 'skill://briand/SKILL.md';

@@ -14,7 +14,8 @@ import { createApp } from './app.js';
 import { backupEncryptedStateDir, restoreEncryptedStateDir } from './cf-state-sync.js';
 import { InferenceAuth } from './inference-auth.js';
 import { PersistentMcpStagingStore } from './mcp/delegated-dwn-store.js';
-import { InMemoryMcpStore, MCP_RESULT_META, MemoryMcpServer, type MemoryMcpDataStore } from './mcp/mcp-server.js';
+import { MCP_RESULT_META, MemoryMcpServer, type MemoryMcpDataStore } from './mcp/mcp-server.js';
+import { InMemoryMcpStore } from './test-support/in-memory-mcp-store.js';
 import { OAuthIssuer } from './wallet-oauth/oidc-issuer.js';
 
 const TEST_MASTER_KEY = 'pr3-search-fetch-master-key-32-bytes-ok!';

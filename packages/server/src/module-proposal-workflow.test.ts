@@ -21,7 +21,8 @@ import {
   sanitizeToolResultForTrace,
   type InferenceProvider,
 } from './inference.js';
-import { InMemoryMcpStore, MemoryMcpServer, createDefaultLocalConnectorEntry } from './mcp/mcp-server.js';
+import { MemoryMcpServer, createDefaultLocalConnectorEntry } from './mcp/mcp-server.js';
+import { InMemoryMcpStore } from './test-support/in-memory-mcp-store.js';
 import { validateImportedSchema } from './schema-validation.js';
 import { createBackgroundDwnHarness } from './test-support/background-dwn-harness.js';
 import { currentUsageScope } from './usage-meter.js';

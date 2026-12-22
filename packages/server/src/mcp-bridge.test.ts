@@ -12,12 +12,8 @@ import { syntheticAccountGrant, syntheticAccountProof } from '@briand/shared/syn
 import { createApp } from './app.js';
 import { InferenceAuth } from './inference-auth.js';
 import { PersistentMcpStagingStore } from './mcp/delegated-dwn-store.js';
-import {
-  MemoryMcpError,
-  MemoryMcpServer,
-  createDefaultLocalConnectorEntry,
-  InMemoryMcpStore,
-} from './mcp/mcp-server.js';
+import { MemoryMcpError, MemoryMcpServer, createDefaultLocalConnectorEntry } from './mcp/mcp-server.js';
+import { InMemoryMcpStore } from './test-support/in-memory-mcp-store.js';
 import { formatInjectedMemoryContext, runLifecycleHook, stripInjectedMemoryContext } from './mcp/hook-adapter.js';
 import { SAFETY_POLICY_VERSION } from './safety-classifier.js';
 import { DatabaseSync } from 'node:sqlite';
