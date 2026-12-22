@@ -1,0 +1,519 @@
+import { useCallback, useEffect, useMemo, useRef, useState } from 'react';
+import {
+  AlertTriangle,
+  ExternalLink,
+  Globe,
+  LoaderCircle,
+  Monitor,
+  Pencil,
+  RotateCw,
+  Smartphone,
+  UploadCloud,
+} from 'lucide-react';
+import type { AppArtifact, AppPreviewScreenshot } from '@briand/shared/app-artifacts';
+import type { PersonalAppManifest } from '@briand/shared/personal-apps';
+import { describeServicePurpose } from '@briand/shared/public-services';
+import { backgroundApi } from '../background-client';
+import { AppScreenshotsGallery } from './AppPreview';
+import { errorText } from '../shared/ui';
+import './apps.css';
+
+export interface AppLiveFrameProps {
+  appId: string;
+  versionId: string;
+  appName: string;
+  publishedUrl?: string;
+  /** True when publishedUrl serves this exact versionId. */
+  versionIsPublished?: boolean;
+  /** 'split' inside chat right pane, 'modal' inside Apps/Inbox dialog. */
+  layout?: 'split' | 'modal';
+  defaultView?: 'live' | 'screenshots';
+  onEdit?: () => void;
+  onPublish?: () => void;
+  publishBusy?: boolean;
+  publishLabel?: string;
+  /** Disables iframe pointer events while the parent split pane is being dragged. */
+  dragging?: boolean;
+}
+
+const SANDBOX_URL = import.meta.env.VITE_APP_PREVIEW_SANDBOX_URL || 'https://preview.on.briand.app/sandbox';
+const SANDBOX_ORIGIN = (() => {
+  try {
+    return new URL(SANDBOX_URL).origin;
+  } catch {
+    return 'https://preview.on.briand.app';
+  }
+})();
+const PUBLISHED_APP_HOST_RE = /^[a-z]{2,20}-[a-z]{2,20}(?:-[a-z0-9]{1,8})?\.on\.briand\.app$/i;
+const BOOT_TIMEOUT_MS = 10_000;
+
+function decodeBase64Utf8(data: string): string {
+  const binary = atob(data);
+  const bytes = new Uint8Array(binary.length);
+  for (let i = 0; i < binary.length; i++) bytes[i] = binary.charCodeAt(i);
+  return new TextDecoder().decode(bytes);
+}
+
+function parseJsonSafe<T>(text: string | undefined, fallback: T): T {
+  if (!text) return fallback;
+  try {
+    return JSON.parse(text) as T;
+  } catch {
+    return fallback;
+  }
+}
+
+function safePublishedAppUrl(url: string | undefined): string | undefined {
+  if (!url || typeof url !== 'string') return undefined;
+  try {
+    const parsed = new URL(url);
+    if (parsed.protocol === 'https:' && PUBLISHED_APP_HOST_RE.test(parsed.hostname)) {
+      return parsed.origin;
+    }
+    if (parsed.protocol === 'http:' && (parsed.hostname === 'localhost' || parsed.hostname === '127.0.0.1')) {
+      return parsed.origin;
+    }
+  } catch {
+    return undefined;
+  }
+  return undefined;
+}
+
+function currentDocumentTheme(): 'light' | 'dark' {
+  return document.documentElement.dataset.theme === 'dark' ? 'dark' : 'light';
+}
+
+function sourceHost(url: string): string {
+  try {
+    return new URL(url.replace(/\{[^}]+\}/g, 'example')).hostname;
+  } catch {
+    return url;
+  }
+}
+
+interface LoadedDraftArtifact {
+  key: string;
+  appJs?: string;
+  stylesCss: string;
+  validatorJs: string;
+  manifest?: PersonalAppManifest;
+  modules: unknown[];
+  fixtures: Record<string, unknown>;
+  previews: AppPreviewScreenshot[];
+}
+
+export default function AppLiveFrame({
+  appId,
+  versionId,
+  appName,
+  publishedUrl,
+  versionIsPublished = false,
+  layout = 'split',
+  defaultView = 'live',
+  onEdit,
+  onPublish,
+  publishBusy = false,
+  publishLabel,
+  dragging = false,
+}: AppLiveFrameProps) {
+  const safeUrl = useMemo(
+    () => (versionIsPublished ? safePublishedAppUrl(publishedUrl) : undefined),
+    [publishedUrl, versionIsPublished],
+  );
+  const isPublishedLive = Boolean(safeUrl);
+  const artifactKey = `${appId}:${versionId}`;
+
+  const [view, setView] = useState<'live' | 'screenshots'>(defaultView);
+  const [dataMode, setDataMode] = useState<'live' | 'sample'>(() => (isPublishedLive ? 'live' : 'sample'));
+  const [viewport, setViewport] = useState<'desktop' | 'mobile'>('desktop');
+  const [servicesOpen, setServicesOpen] = useState(false);
+  const [reloadNonce, setReloadNonce] = useState(0);
+
+  const [artifact, setArtifact] = useState<LoadedDraftArtifact | undefined>(undefined);
+  const [artifactLoading, setArtifactLoading] = useState(false);
+  const [artifactError, setArtifactError] = useState('');
+  const [sandboxState, setSandboxState] = useState<'idle' | 'loading' | 'ready' | 'error'>('idle');
+  const [sandboxError, setSandboxError] = useState('');
+
+  const iframeRef = useRef<HTMLIFrameElement>(null);
+  const portRef = useRef<MessagePort | null>(null);
+  const bootSentRef = useRef(false);
+
+  const currentArtifact = artifact?.key === artifactKey ? artifact : undefined;
+
+  // Reset modes cleanly when switching to a different app or version.
+  useEffect(() => {
+    setView(defaultView);
+    setDataMode(isPublishedLive ? 'live' : 'sample');
+    setViewport('desktop');
+    setServicesOpen(false);
+    setArtifactError('');
+    setSandboxError('');
+    setSandboxState('idle');
+    bootSentRef.current = false;
+  }, [artifactKey, defaultView, isPublishedLive]);
+
+  // Load artifact eagerly for draft live sandboxing or when falling back to screenshots.
+  const needFullArtifact = !isPublishedLive && view === 'live';
+  const needPreviewArtifact = view === 'screenshots';
+  useEffect(() => {
+    if (!needFullArtifact && !needPreviewArtifact) return;
+    if (currentArtifact && (currentArtifact.appJs || needPreviewArtifact)) return;
+    let disposed = false;
+    setArtifactLoading(true);
+    setArtifactError('');
+    const query = needFullArtifact ? '' : '?preview=1';
+    void backgroundApi<Omit<AppArtifact, 'sourceArchive'>>(
+      `/apps/${encodeURIComponent(appId)}/versions/${encodeURIComponent(versionId)}/artifact${query}`,
+    )
+      .then(res => {
+        if (disposed) return;
+        const fileMap = new Map(res.files.map(file => [file.path, file.data]));
+        const readText = (path: string): string | undefined => {
+          const encoded = fileMap.get(path);
+          return encoded ? decodeBase64Utf8(encoded) : undefined;
+        };
+        const loaded: LoadedDraftArtifact = {
+          key: artifactKey,
+          appJs: readText('app.js'),
+          stylesCss: readText('styles.css') ?? '',
+          validatorJs: readText('validator.js') ?? '',
+          manifest: parseJsonSafe<PersonalAppManifest | undefined>(readText('manifest.json'), undefined),
+          modules: parseJsonSafe<unknown[]>(readText('modules.json'), []),
+          fixtures: parseJsonSafe<Record<string, unknown>>(readText('fixtures.json'), {}),
+          previews: Array.isArray(res.previews) ? res.previews : [],
+        };
+        setArtifact(loaded);
+        setArtifactLoading(false);
+        if (needFullArtifact && !loaded.appJs) {
+          setSandboxError('This version does not contain an interactive bundle.');
+          setSandboxState('error');
+          if (loaded.previews.length > 0) setView('screenshots');
+        }
+      })
+      .catch(err => {
+        if (disposed) return;
+        setArtifactError(errorText(err));
+        setArtifactLoading(false);
+        setSandboxState('error');
+      });
+    return () => {
+      disposed = true;
+    };
+  }, [appId, versionId, artifactKey, needFullArtifact, needPreviewArtifact, currentArtifact]);
+
+  const sendThemeToSandbox = useCallback(() => {
+    const port = portRef.current;
+    if (!port) return;
+    try {
+      port.postMessage({ type: 'briand:preview-theme', theme: currentDocumentTheme() });
+    } catch {
+      /* ignore detached port */
+    }
+  }, []);
+
+  // Keep the draft sandbox theme synced with Briand's light/dark toggle.
+  useEffect(() => {
+    const observer = new MutationObserver(() => sendThemeToSandbox());
+    observer.observe(document.documentElement, { attributes: true, attributeFilter: ['data-theme'] });
+    return () => observer.disconnect();
+  }, [sendThemeToSandbox]);
+
+  // Perform the one-time MessageChannel boot handshake with preview.on.briand.app/sandbox.
+  const draftIframeActive = !isPublishedLive && view === 'live' && Boolean(currentArtifact?.appJs);
+  useEffect(() => {
+    if (!draftIframeActive || !currentArtifact?.appJs) {
+      portRef.current?.close();
+      portRef.current = null;
+      return;
+    }
+    bootSentRef.current = false;
+    setSandboxState('loading');
+    setSandboxError('');
+
+    let disposed = false;
+    const timeout = window.setTimeout(() => {
+      if (disposed || bootSentRef.current) return;
+      setSandboxError('Interactive preview did not respond in time.');
+      setSandboxState('error');
+      if (currentArtifact.previews.length > 0) setView('screenshots');
+    }, BOOT_TIMEOUT_MS);
+
+    const onMessage = (event: MessageEvent) => {
+      if (disposed) return;
+      const win = iframeRef.current?.contentWindow;
+      if (!win || event.source !== win) return;
+      if (event.origin !== SANDBOX_ORIGIN && event.origin !== 'null') return;
+      const data = event.data as { type?: unknown } | null;
+      if (!data || data.type !== 'briand:preview-ready' || bootSentRef.current) return;
+
+      bootSentRef.current = true;
+      window.clearTimeout(timeout);
+      const channel = new MessageChannel();
+      portRef.current?.close();
+      portRef.current = channel.port1;
+      const mountTimeout = window.setTimeout(() => {
+        if (disposed) return;
+        setSandboxState(current => {
+          if (current !== 'loading') return current;
+          setSandboxError('Interactive preview timed out while starting.');
+          if (currentArtifact.previews.length > 0) setView('screenshots');
+          return 'error';
+        });
+      }, BOOT_TIMEOUT_MS);
+
+      channel.port1.onmessage = portEvent => {
+        if (disposed) return;
+        const msg = portEvent.data as { type?: unknown; message?: unknown } | null;
+        if (!msg || typeof msg !== 'object') return;
+        if (msg.type === 'briand:preview-mounted') {
+          window.clearTimeout(mountTimeout);
+          setSandboxState('ready');
+          setSandboxError('');
+        } else if (msg.type === 'briand:preview-error') {
+          window.clearTimeout(mountTimeout);
+          const message =
+            typeof msg.message === 'string' && msg.message.trim()
+              ? msg.message.trim()
+              : 'Interactive preview encountered an error.';
+          setSandboxError(message);
+          setSandboxState('error');
+          if (currentArtifact.previews.length > 0) setView('screenshots');
+        }
+      };
+      channel.port1.start();
+
+      win.postMessage(
+        {
+          type: 'briand:preview-boot',
+          theme: currentDocumentTheme(),
+          appJs: currentArtifact.appJs,
+          stylesCss: currentArtifact.stylesCss,
+          validatorJs: currentArtifact.validatorJs,
+          manifest: currentArtifact.manifest ?? {},
+          modules: currentArtifact.modules,
+          fixtures: currentArtifact.fixtures,
+        },
+        '*',
+        [channel.port2],
+      );
+    };
+
+    window.addEventListener('message', onMessage);
+    return () => {
+      disposed = true;
+      window.clearTimeout(timeout);
+      window.removeEventListener('message', onMessage);
+      portRef.current?.close();
+      portRef.current = null;
+    };
+  }, [draftIframeActive, currentArtifact, reloadNonce]);
+
+  const handleRetryLive = () => {
+    setSandboxError('');
+    setView('live');
+    setReloadNonce(n => n + 1);
+  };
+
+  const handleReload = () => {
+    setSandboxError('');
+    setReloadNonce(n => n + 1);
+  };
+
+  const publishedFrameSrc = safeUrl ? (dataMode === 'sample' ? `${safeUrl}/?demo=1` : `${safeUrl}/`) : undefined;
+
+  const externalSources = currentArtifact?.manifest?.dataSources ?? [];
+  const isSplit = layout === 'split';
+  const showModalViewport = layout === 'modal' && view === 'live';
+
+  return (
+    <div className={`app-live-frame is-${layout}${dragging ? ' is-dragging' : ''}`}>
+      <div className="app-live-toolbar" role="toolbar" aria-label={`${appName} preview controls`}>
+        <div className="app-live-group">
+          {isPublishedLive ? (
+            <div className="segmented-toggle" role="group" aria-label="Data source">
+              <button
+                type="button"
+                className={dataMode === 'live' ? 'is-active' : ''}
+                aria-pressed={dataMode === 'live'}
+                onClick={() => {
+                  setView('live');
+                  setDataMode('live');
+                }}
+              >
+                My data
+              </button>
+              <button
+                type="button"
+                className={dataMode === 'sample' ? 'is-active' : ''}
+                aria-pressed={dataMode === 'sample'}
+                onClick={() => {
+                  setView('live');
+                  setDataMode('sample');
+                }}
+              >
+                Sample data
+              </button>
+            </div>
+          ) : (
+            <span className="pill muted app-live-draft-pill">Sample data (draft)</span>
+          )}
+          {externalSources.length > 0 && (
+            <button
+              type="button"
+              className={`app-live-services-btn${servicesOpen ? ' is-active' : ''}`}
+              aria-expanded={servicesOpen}
+              onClick={() => setServicesOpen(open => !open)}
+              title="External services used by this app"
+            >
+              <Globe size={12} aria-hidden="true" />
+              <span>{externalSources.length === 1 ? '1 service' : `${externalSources.length} services`}</span>
+            </button>
+          )}
+        </div>
+        <div className="app-live-group">
+          {showModalViewport && (
+            <div className="segmented-toggle is-icons" role="group" aria-label="Viewport size">
+              <button
+                type="button"
+                className={viewport === 'desktop' ? 'is-active' : ''}
+                aria-pressed={viewport === 'desktop'}
+                aria-label="Desktop width"
+                title="Desktop width"
+                onClick={() => setViewport('desktop')}
+              >
+                <Monitor size={13} aria-hidden="true" />
+              </button>
+              <button
+                type="button"
+                className={viewport === 'mobile' ? 'is-active' : ''}
+                aria-pressed={viewport === 'mobile'}
+                aria-label="Mobile width"
+                title="Mobile width"
+                onClick={() => setViewport('mobile')}
+              >
+                <Smartphone size={13} aria-hidden="true" />
+              </button>
+            </div>
+          )}
+          {view === 'live' && (
+            <button
+              type="button"
+              className="icon-button small"
+              aria-label="Reload preview"
+              title="Reload preview"
+              onClick={handleReload}
+            >
+              <RotateCw size={14} aria-hidden="true" />
+            </button>
+          )}
+          {isSplit && onEdit && (
+            <button type="button" className="text-button" onClick={onEdit} title="Edit app">
+              <Pencil size={13} aria-hidden="true" /> Edit
+            </button>
+          )}
+          {isSplit && onPublish && !isPublishedLive && (
+            <button type="button" className="button primary small" disabled={publishBusy} onClick={onPublish}>
+              <UploadCloud size={13} aria-hidden="true" /> {publishBusy ? 'Publishing…' : publishLabel || 'Publish'}
+            </button>
+          )}
+          {isSplit && safeUrl && (
+            <a
+              className="icon-button small"
+              href={safeUrl}
+              target="_blank"
+              rel="noopener noreferrer"
+              aria-label="Open app in new tab"
+              title="Open app in new tab"
+            >
+              <ExternalLink size={14} aria-hidden="true" />
+            </a>
+          )}
+        </div>
+      </div>
+
+      {servicesOpen && externalSources.length > 0 && (
+        <div className="app-live-services-drawer" role="region" aria-label="External services">
+          <ul>
+            {externalSources.map(source => {
+              const host = sourceHost(source.url);
+              const purpose = describeServicePurpose(source.url, source.purpose, source.label);
+              return (
+                <li key={source.id || source.url}>
+                  <div className="preview-service-main">
+                    <strong>{source.label || host}</strong>
+                    <code className="sharing-url">{source.url}</code>
+                  </div>
+                  <p className="preview-service-purpose">{purpose}</p>
+                </li>
+              );
+            })}
+          </ul>
+        </div>
+      )}
+
+      {sandboxError && (
+        <div className="app-live-notice" role="status">
+          <AlertTriangle size={13} aria-hidden="true" />
+          <span>
+            {sandboxError}
+            {view === 'screenshots' ? ' Showing captured screenshots instead.' : ''}
+          </span>
+          <button type="button" className="text-button" onClick={handleRetryLive}>
+            Retry live
+          </button>
+        </div>
+      )}
+
+      {view === 'screenshots' ? (
+        <div className="app-live-screenshots-wrap">
+          <AppScreenshotsGallery
+            previews={currentArtifact?.previews ?? []}
+            manifest={currentArtifact?.manifest}
+            loaded={!artifactLoading}
+            error={artifactError}
+          />
+        </div>
+      ) : (
+        <div className={`app-live-stage is-${isSplit ? 'desktop' : viewport}`}>
+          {isPublishedLive && publishedFrameSrc ? (
+            <iframe
+              key={`${publishedFrameSrc}:${reloadNonce}`}
+              className="app-live-iframe"
+              src={publishedFrameSrc}
+              sandbox="allow-scripts allow-same-origin allow-forms allow-popups allow-popups-to-escape-sandbox"
+              referrerPolicy="strict-origin"
+              title={`${appName} (${dataMode === 'sample' ? 'sample data' : 'live data'})`}
+            />
+          ) : (
+            <>
+              {(artifactLoading || sandboxState === 'loading') && !artifactError && (
+                <div className="app-live-overlay" role="status">
+                  <LoaderCircle className="spin" size={18} aria-hidden="true" />
+                  <span>{artifactLoading ? 'Loading app preview…' : 'Starting interactive preview…'}</span>
+                </div>
+              )}
+              {artifactError && (
+                <div className="app-live-overlay is-error" role="alert">
+                  <AlertTriangle size={18} aria-hidden="true" />
+                  <span>{artifactError}</span>
+                </div>
+              )}
+              {currentArtifact?.appJs && (
+                <iframe
+                  key={`draft:${artifactKey}:${reloadNonce}`}
+                  ref={iframeRef}
+                  className="app-live-iframe"
+                  src={SANDBOX_URL}
+                  sandbox="allow-scripts allow-forms"
+                  referrerPolicy="no-referrer"
+                  title={`${appName} live draft preview`}
+                />
+              )}
+            </>
+          )}
+        </div>
+      )}
+    </div>
+  );
+}

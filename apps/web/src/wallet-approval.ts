@@ -72,7 +72,7 @@ export function secondaryApprovals(initial: ConnectHandler, wallet: WalletSettin
         return initial.requestAccess(nextParams);
       }
       if (!isRefresh && !handoff) return initial.requestAccess(nextParams);
-      const { requestWalletApproval } = await import('./WalletApprovalDialog');
+      const { requestWalletApproval } = await import('./wallet/WalletApprovalDialog');
       return requestWalletApproval({
         ...wallet,
         permissionRequests,

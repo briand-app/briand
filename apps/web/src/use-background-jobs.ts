@@ -4,7 +4,7 @@ import { isRecord } from '@briand/shared/record-schema';
 import { ApiError } from './api';
 import { browserBackground } from './background-client';
 import { mergeJobs, watchChanges } from './change-stream';
-import { errorText } from './ui';
+import { errorText } from './error-text';
 
 /** Recent background jobs (or one job when `jobId` is given). Read once, then kept current
  * by the jobs the change stream pushes (see `change-stream.ts`); read again only when the
