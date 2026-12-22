@@ -68,23 +68,10 @@
   background: var(--accent-soft);
   border-color: var(--accent-bright);
 }
-.selected-module-chip.is-added {
-  border-color: var(--warn-line);
-  background: var(--amber-soft);
-  color: var(--amber-deep);
-}
 .selected-module-chip.is-more {
   border-color: var(--line-strong);
   background: var(--surface-2);
   color: var(--ink-2);
-}
-.selected-chip-tag {
-  font-style: normal;
-  font-size: 10px;
-  font-weight: 700;
-  text-transform: uppercase;
-  letter-spacing: .04em;
-  opacity: .85;
 }
 .app-clear-chips {
   padding: 4px 6px;

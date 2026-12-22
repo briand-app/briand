@@ -275,7 +275,71 @@
   margin: 0;
 }
 
-/* Shared cross-feature primitives (InboxPanel, DataRecords, DataDirectoryPanel, ReviewRequest, ContextApp) */
+/* Shared cross-feature primitives (JobAccessCard, InboxPanel, DataRecords, DataDirectoryPanel, ReviewRequest, ContextApp) */
+.background-job-list {
+  display: flex;
+  flex-direction: column;
+  gap: 10px;
+}
+.background-job {
+  display: flex;
+  align-items: flex-start;
+  gap: 14px;
+  border: 1px solid var(--line);
+  background: var(--surface);
+  border-radius: var(--radius-lg);
+  padding: 14px 16px;
+  box-shadow: var(--shadow-sm);
+}
+.job-state-icon {
+  color: var(--ink-3);
+  background: var(--surface-2);
+  border-radius: 9px;
+  padding: 10px;
+  display: flex;
+}
+.status-running .job-state-icon {
+  color: var(--accent);
+  background: var(--accent-softer);
+}
+.status-succeeded .job-state-icon {
+  color: var(--accent);
+  background: var(--accent-softer);
+}
+.job-description {
+  flex: 1;
+  min-width: 0;
+}
+.job-description h3 {
+  font-size: 14.5px;
+  font-weight: 600;
+  margin: 2px 0 4px;
+}
+.job-description p {
+  font-size: 13px;
+  color: var(--ink-3);
+  margin: 0;
+  line-height: 1.6;
+}
+.job-description p span {
+  color: var(--accent-ink);
+  font-weight: 600;
+}
+.job-description p.job-error {
+  margin-top: 7px;
+  color: var(--danger-ink);
+}
+.job-description small {
+  font-size: 12px;
+  color: var(--ink-3);
+}
+.job-actions {
+  display: flex;
+  gap: 7px;
+  align-items: center;
+  flex-wrap: wrap;
+}
+
 .record-fields {
   display: grid;
   grid-template-columns: repeat(auto-fit, minmax(160px, 1fr));
@@ -512,6 +576,12 @@
   .background-page {
     padding: 26px 22px 50px;
   }
+  .background-job {
+    flex-wrap: wrap;
+  }
+  .job-actions {
+    margin-left: 54px;
+  }
   .app-suggestion {
     flex-wrap: wrap;
   }
@@ -568,6 +638,17 @@
   }
   .record-fields {
     grid-template-columns: 1fr;
+  }
+  .background-job {
+    padding: 13px 14px;
+    gap: 11px;
+  }
+  .job-actions {
+    margin-left: 0;
+    width: 100%;
+  }
+  .job-actions > .button {
+    flex: 1 1 auto;
   }
   .legacy-review {
     padding: 12px 14px;

@@ -4,15 +4,8 @@ import type { AppPreviewScreenshot } from '@briand/shared/app-artifacts';
 import type { PersonalAppManifest } from '@briand/shared/personal-apps';
 import { describeServicePurpose } from '@briand/shared/public-services';
 import AppLiveFrame from './AppLiveFrame';
+import { formatHost } from './app-creator-helpers';
 import './apps.css';
-
-function sourceHost(url: string): string {
-  try {
-    return new URL(url.replace(/\{[^}]+\}/g, 'example')).hostname;
-  } catch {
-    return url;
-  }
-}
 
 function shotViewport(shot: AppPreviewScreenshot): 'desktop' | 'mobile' {
   if (shot.viewport === 'desktop' || shot.viewport === 'mobile') return shot.viewport;
@@ -30,7 +23,7 @@ function ExternalServicesBar({ manifest }: { manifest?: PersonalAppManifest }) {
       </header>
       <ul>
         {sources.map(source => {
-          const host = sourceHost(source.url);
+          const host = formatHost(source.url);
           const purpose = describeServicePurpose(source.url, source.purpose, source.label);
           return (
             <li key={source.id || source.url}>

@@ -30,6 +30,7 @@ import {
 } from '../inbox-service';
 import { browserWorkers, type PendingFleetProposalItem } from '../workers-client';
 import { watchChanges } from '../change-stream';
+import { formatProtocolLabel as formatProtocolSlug, verifiedDomainLabel } from '../connectors/connector-helpers';
 import { errorText } from '../shared/ui';
 import './inbox.css';
 import '../data/records.css';
@@ -51,23 +52,7 @@ function formatProtocolLabel(protocolUri: string): string {
   if (bundle) return moduleTitle(bundle);
   const starter = STARTER_MODULE_PACKS.find(pack => pack.moduleUri === protocolUri);
   if (starter) return starter.label;
-  try {
-    const parsed = new URL(protocolUri);
-    const segments = parsed.pathname.split('/').filter(Boolean);
-    const name = segments.at(-2) || segments.at(-1) || parsed.hostname;
-    return name.replace(/-/g, ' ');
-  } catch {
-    return protocolUri;
-  }
-}
-
-function verifiedDomainLabel(verifiedOrigin?: string): string | null {
-  if (!verifiedOrigin) return null;
-  try {
-    return new URL(verifiedOrigin).hostname;
-  } catch {
-    return verifiedOrigin;
-  }
+  return formatProtocolSlug(protocolUri);
 }
 
 export function InboxPanel({

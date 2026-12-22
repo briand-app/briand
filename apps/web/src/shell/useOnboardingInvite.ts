@@ -48,7 +48,7 @@ function formatInviteAppliedNote(days: number, llmUsd: number): string {
   return parts.length > 0 ? `Starter pack active — ${parts.join(' + ')} applied.` : 'Starter pack credits applied.';
 }
 
-export function hasSpendableSavedMintChange(ownerDid: string): boolean {
+function hasSpendableSavedMintChange(ownerDid: string): boolean {
   return planBriandAllocation(getSavedMintChangeCredits(ownerDid), 'starter').creditsUsed > 0;
 }
 

@@ -16,7 +16,6 @@ import type { CaptureReview } from '@briand/shared/workspace-protocol';
 import { ATTACHMENT_PROTOCOL_URI } from '@briand/shared/attachment-protocol';
 import { FILES_PROTOCOL_URI } from '@briand/shared/files-protocol';
 import { clearReviewFileLink, validateReviewUploadFile } from '../review-file-utils';
-export { clearReviewFileLink, validateReviewUploadFile };
 import type { ModuleAccess, ProtocolDetail } from '@briand/shared/record-schema';
 import { moduleTitle } from '@briand/shared/module-directory';
 import { plural, recordFacts, recordTitle, recordTitleField, typeLabel } from '@briand/shared/record-display';

@@ -1,117 +1,25 @@
 import { useCallback, useEffect, useRef, useState, type FormEvent, type RefObject, type UIEvent } from 'react';
 import { type AttachmentRef, sanitizeAttachmentRefs } from '@briand/shared/attachments';
-import {
-  type BackgroundJob,
-  isTerminalJob,
-  type JobProgressStep,
-  type JobSteeringNote,
-} from '@briand/shared/background-jobs';
+import type { JobProgressStep, JobSteeringNote } from '@briand/shared/background-jobs';
 import { isRecord } from '@briand/shared/record-schema';
 import type { FeedbackRecord } from '@briand/shared/traces';
-import {
-  type Activity,
-  ApiError,
-  type Conversation,
-  type ConversationDraftIds,
-  type Message,
-  type ProtocolAction,
-  type Run,
-} from '../api';
-import { applyAttachmentProgress } from './AttachmentComposer';
+import type { Activity, Conversation, Message, ProtocolAction, Run } from '../api';
 import { runBackgroundAssistant } from '../background-assistant';
 import { steerJob } from '../background-client';
-import { watchChanges } from '../change-stream';
-import { browserConversationCrdt } from '../conversation-crdt';
 import { browserData } from '../enbox-client';
 import { errorCodeOf, errorText } from '../error-text';
 import { retrySignInNow } from '../inference-auth';
 import { cancelJob } from '../job-access';
-import { reviewRequests } from '../inbox/ReviewRequest';
 import type { FeedbackModalState } from '../shell/types';
 import type { WorkspaceDataController } from '../shell/useWorkspaceData';
 import type { WorkspaceNavigationController } from '../shell/useWorkspaceNavigation';
 import type { WorkspaceSessionController } from '../shell/useWorkspaceSession';
-import { collectConversationTraces, jobConversationId } from '../trace-bundle';
+import { applyAttachmentProgress } from './AttachmentComposer';
+import { deriveChatTurnState } from './chat-turn-selectors';
 import type { ChatSendFn, ChatSendOptions, FailedTurnState, PendingAppIdea, VoiceTurnCallbacks } from './types';
 import type { ChatAttachmentsController } from './useChatAttachments';
-
-function hasMessage(list: Message[], id: unknown, logicalId?: unknown): boolean {
-  return list.some(message => message.id === id || (!!logicalId && message.logicalId === logicalId));
-}
-
-function projectShownMessages(
-  messages: Message[],
-  conversationTurns: BackgroundJob[],
-  dismissedFailedJobIds: readonly string[],
-  selected: string | null,
-  busy: boolean,
-  failedTurn: FailedTurnState | null,
-): { finishedReplies: Message[]; shownMessages: Message[] } {
-  const finishedReplies = conversationTurns.flatMap(job => {
-    const result = job.status === 'succeeded' && isRecord(job.result) ? job.result : undefined;
-    const reply = isRecord(result?.assistantMessage) ? (result.assistantMessage as unknown as Message) : undefined;
-    const asked = isRecord(result?.userMessage) ? (result.userMessage as unknown as Message) : undefined;
-    if (
-      !reply ||
-      typeof reply.id !== 'string' ||
-      typeof reply.content !== 'string' ||
-      hasMessage(messages, reply.id, reply.logicalId)
-    ) {
-      return [];
-    }
-    // Only next to the message it answers, so a finished turn never resurfaces in a chat that no longer shows it.
-    return hasMessage(messages, asked?.id, `${job.id}-user`) || hasMessage(messages, `pending-${job.id}`)
-      ? [reply]
-      : [];
-  });
-  const baseShown = finishedReplies.length ? [...messages, ...finishedReplies] : messages;
-  const pendingTurnUsers = conversationTurns.flatMap(job => {
-    if (
-      !['queued', 'running', 'waiting_permission', 'waiting_review', 'failed', 'waiting_configuration'].includes(
-        job.status,
-      )
-    ) {
-      return [];
-    }
-    if (dismissedFailedJobIds.includes(job.id)) return [];
-    const userMessage = job.progress?.userMessage;
-    if (!isRecord(userMessage) || typeof userMessage.id !== 'string' || typeof userMessage.content !== 'string') {
-      return [];
-    }
-    if (hasMessage(baseShown, userMessage.id, userMessage.logicalId)) return [];
-    return [
-      {
-        ...(userMessage as unknown as Message),
-        id: userMessage.id,
-        logicalId: typeof userMessage.logicalId === 'string' ? userMessage.logicalId : `${job.id}-user`,
-        conversationId: selected ?? undefined,
-        role: 'user' as const,
-        content: userMessage.content,
-        createdAt: typeof userMessage.createdAt === 'string' ? userMessage.createdAt : job.createdAt,
-      },
-    ];
-  });
-  const withPendingUsers = pendingTurnUsers.length ? [...baseShown, ...pendingTurnUsers] : baseShown;
-  const shownMessages =
-    !busy &&
-    failedTurn &&
-    failedTurn.conversationId === (selected ?? null) &&
-    !hasMessage(withPendingUsers, failedTurn.messageId, failedTurn.logicalId)
-      ? [
-          ...withPendingUsers,
-          {
-            id: failedTurn.messageId ?? `failed-${failedTurn.logicalId ?? failedTurn.createdAt}`,
-            ...(failedTurn.logicalId ? { logicalId: failedTurn.logicalId } : {}),
-            ...(selected ? { conversationId: selected } : {}),
-            role: 'user' as const,
-            content: failedTurn.text,
-            createdAt: failedTurn.createdAt,
-            ...(failedTurn.attachments?.length ? { attachments: failedTurn.attachments } : {}),
-          },
-        ]
-      : withPendingUsers;
-  return { finishedReplies, shownMessages };
-}
+import { useChatMutations } from './useChatMutations';
+import { type ConversationViewSnapshot, type OutgoingDraftState, useConversationSync } from './useConversationSync';
 
 export interface ChatTurnBridge {
   onStopReadAloud: () => void;
@@ -181,20 +89,7 @@ export function useChatTurn({ session, data, nav, attachments, bridgeRef }: UseC
     pendingReviews,
     refreshData,
   } = data;
-  const {
-    workspaceView,
-    dataOpen,
-    focusedMessageId,
-    pendingConversationId,
-    conversationLink,
-    setWorkspaceView,
-    setSidebar,
-    setDetailsOpen,
-    setActiveAppPane,
-    setFocusedMessageId,
-    setPendingConversationId,
-    rememberConversation,
-  } = nav;
+  const { workspaceView, dataOpen, focusedMessageId, pendingConversationId, rememberConversation } = nav;
   const {
     draftAttachments,
     setDraftAttachments,
@@ -203,6 +98,7 @@ export function useChatTurn({ session, data, nav, attachments, bridgeRef }: UseC
     removingAttachment,
     setShareBanner,
   } = attachments;
+
   const [selected, setSelected] = useState<string | null>(null);
   const [messages, setMessages] = useState<Message[]>([]);
   const [runs, setRuns] = useState<Run[]>([]);
@@ -219,43 +115,28 @@ export function useChatTurn({ session, data, nav, attachments, bridgeRef }: UseC
   const [turnSteerings, setTurnSteerings] = useState<JobSteeringNote[]>([]);
   const [turnStartedAt, setTurnStartedAt] = useState<number | null>(null);
   const [elapsedSec, setElapsedSec] = useState(0);
-  const [editingMessageId, setEditingMessageId] = useState<string | null>(null);
-  const [editingDraft, setEditingDraft] = useState('');
   const [dismissedFailedJobIds, setDismissedFailedJobIds] = useState<string[]>([]);
   const [failedTurn, setFailedTurn] = useState<FailedTurnState | null>(null);
   const [pendingAppIdea, setPendingAppIdea] = useState<PendingAppIdea | null>(null);
-  const [deleting, setDeleting] = useState<Conversation | null>(null);
-  const [deletingBusy, setDeletingBusy] = useState(false);
-  const [deletingError, setDeletingError] = useState('');
-  const [renaming, setRenaming] = useState(false);
-  const [newTitle, setNewTitle] = useState('');
   const [showScroll, setShowScroll] = useState(false);
 
   const controller = useRef<AbortController | null>(null);
   const activeJobIdRef = useRef<string | null>(null);
   const userStopped = useRef(false);
-  const outgoingDraft = useRef<
-    | {
-        owner: string;
-        conversationId: string | null;
-        signature: string;
-        ids: ConversationDraftIds;
-      }
-    | undefined
-  >(undefined);
+  const outgoingDraft = useRef<OutgoingDraftState | undefined>(undefined);
   const messageEndRef = useRef<HTMLDivElement>(null);
   const composerRef = useRef<HTMLTextAreaElement>(null);
   const draftRef = useRef(draft);
   draftRef.current = draft;
   const draftFromDictationRef = useRef(false);
-  const selectionGeneration = useRef(0);
   const userScrolledRef = useRef(false);
-  const refreshingConversation = useRef(false);
   const jobsRef = useRef(backgroundWork.jobs);
   jobsRef.current = backgroundWork.jobs;
+  const sendRef = useRef<ChatSendFn | null>(null);
+  const clearEditingRef = useRef<() => void>(() => {});
 
   const current = conversations.find(c => c.id === selected);
-  const conversationView = useRef({
+  const conversationView = useRef<ConversationViewSnapshot>({
     owner: browser.did,
     selected,
     current,
@@ -276,80 +157,86 @@ export function useChatTurn({ session, data, nav, attachments, bridgeRef }: UseC
     workspaceView,
   };
 
-  const conversationTurns = backgroundWork.jobs.filter(
-    job => job.kind === 'assistant.turn' && !!selected && job.progress?.conversation?.id === selected,
-  );
-  const conversationWaits = conversationTurns.filter(
-    job => job.status === 'waiting_permission' || job.status === 'waiting_review',
-  );
-  const conversationWaitReviewJobIds = new Set(conversationWaits.map(job => job.id));
-  const passiveConversationReviews = !selected
-    ? []
-    : reviewRequests(
-        pendingReviews.reviews.filter(
-          review =>
-            review.candidate.evidence?.conversationId === selected && !conversationWaitReviewJobIds.has(review.jobId),
-        ),
-      );
-  // A turn that waited on the owner and is running again is not followed by a send, so the chat shows it
-  // from the job itself: at work while it runs, and its reply the moment it finishes. The wallet's copy of
-  // the conversation can arrive later; until it does the reply would otherwise be missing.
-  const conversationWork = conversationTurns.filter(job => job.status === 'queued' || job.status === 'running');
-  const { finishedReplies, shownMessages } = projectShownMessages(
+  const { finishedReplies, citedMessageVisible, ...derived } = deriveChatTurnState({
     messages,
-    conversationTurns,
-    dismissedFailedJobIds,
+    jobs: backgroundWork.jobs,
+    reviews: pendingReviews.reviews,
+    conversations,
     selected,
     busy,
+    loadingChat,
+    dataSyncedForOwner,
+    workspaceView,
+    pendingConversationId,
+    focusedMessageId,
+    dismissedFailedJobIds,
     failedTurn,
-  );
-  // What the user last asked in this chat: the "why" on a wallet approval the turn needs.
-  const lastAsked = [...messages]
-    .reverse()
-    .find(message => message.role === 'user')
-    ?.content.trim();
+  });
+  const { conversationWaits, conversationWork, shownMessages, conversationFailed } = derived;
 
-  const canManageChatTurns = !busy && !conversationWork.length && !conversationWaits.length;
-  const lastUserMessageId = [...shownMessages].reverse().find(message => message.role === 'user')?.id;
-  const lastAssistantMessageId = [...shownMessages].reverse().find(message => message.role === 'assistant')?.id;
-  const latestSavedMessageId = [...shownMessages]
-    .reverse()
-    .find(
-      message =>
-        message.role === 'assistant' &&
-        (Array.isArray(message.savedReceipts) && message.savedReceipts.length > 0
-          ? message.savedReceipts.some(r => r && r.status === 'saved')
-          : Array.isArray(message.savedModules) && message.savedModules.length > 0),
-    )?.id;
-  const latestAssistantAt = [...shownMessages].reverse().find(message => message.role === 'assistant')?.createdAt ?? '';
-  const conversationFailed =
-    !failedTurn && !busy
-      ? conversationTurns.find(
-          job =>
-            !dismissedFailedJobIds.includes(job.id) &&
-            (job.status === 'failed' || job.status === 'waiting_configuration') &&
-            job.createdAt >= latestAssistantAt,
-        )
-      : undefined;
+  const clearForNewAccount = useCallback(() => {
+    setSelected(null);
+    setMessages([]);
+    setRuns([]);
+    setFeedbacks([]);
+    setActivities([]);
+  }, []);
 
-  const citedConversationMissing = Boolean(
-    workspaceView === 'chat' &&
-      dataSyncedForOwner &&
-      pendingConversationId &&
-      !conversations.some(c => c.id === pendingConversationId),
-  );
-  const citedMessageVisible = Boolean(
-    focusedMessageId &&
-      shownMessages.some(m => m.id === focusedMessageId || (Boolean(m.logicalId) && m.logicalId === focusedMessageId)),
-  );
-  const citedMessageMissing = Boolean(
-    workspaceView === 'chat' &&
-      dataSyncedForOwner &&
-      !loadingChat &&
-      selected &&
-      focusedMessageId &&
-      !citedMessageVisible,
-  );
+  const sync = useConversationSync({
+    owner: browser.did,
+    selected,
+    conversations,
+    setConversations,
+    nav,
+    busy,
+    loadingChat,
+    shownMessages,
+    citedMessageVisible,
+    jobsRef,
+    conversationViewRef: conversationView,
+    controllerRef: controller,
+    outgoingDraftRef: outgoingDraft,
+    userScrolledRef,
+    composerRef,
+    onStopReadAloud: () => bridgeRef.current?.onStopReadAloud(),
+    setSelected,
+    setMessages,
+    setRuns,
+    setFeedbacks,
+    setLoadingChat,
+    setError,
+    onResetForSelection: () => {
+      setFeedbackModal(null);
+      setActivities([]);
+      setTurnSteps([]);
+      setTurnStatus('Thinking');
+      setFailedTurn(null);
+      clearEditingRef.current();
+    },
+    onDeletedSelected: clearForNewAccount,
+  });
+
+  const { resetMutationState, ...mutations } = useChatMutations({
+    selected,
+    messages,
+    shownMessages,
+    conversations,
+    setConversations,
+    setMessages,
+    setFeedbackModal,
+    setDismissedFailedJobIds,
+    setFailedTurn,
+    busy,
+    conversationWorkCount: conversationWork.length,
+    conversationWaitsCount: conversationWaits.length,
+    conversationFailed,
+    conversationViewRef: conversationView,
+    selectConversation: sync.selectConversation,
+    sendRef,
+    setError,
+    clearAppError,
+  });
+  clearEditingRef.current = () => mutations.setEditingMessageId(null);
 
   // Auto-scroll to bottom when messages or live turn activity grows unless the user scrolled away.
   useEffect(() => {
@@ -368,23 +255,6 @@ export function useChatTurn({ session, data, nav, attachments, bridgeRef }: UseC
 
   useEffect(() => () => controller.current?.abort(), []);
 
-  // Scroll and move keyboard focus to a cited message once CRDT projection finishes.
-  useEffect(() => {
-    if (!focusedMessageId || !selected || loadingChat || !citedMessageVisible) return;
-    const match = shownMessages.find(
-      m => m.id === focusedMessageId || (Boolean(m.logicalId) && m.logicalId === focusedMessageId),
-    );
-    if (!match) return;
-    const frame = window.requestAnimationFrame(() => {
-      const node = document.querySelector<HTMLElement>(`[data-message-id="${CSS.escape(match.id)}"]`);
-      if (node) {
-        node.scrollIntoView({ behavior: 'smooth', block: 'center' });
-        node.focus({ preventScroll: false });
-      }
-    });
-    return () => window.cancelAnimationFrame(frame);
-  }, [focusedMessageId, selected, loadingChat, citedMessageVisible, shownMessages]);
-
   const trackingStart = busy ? turnStartedAt : null;
   useEffect(() => {
     if (!trackingStart) {
@@ -396,200 +266,6 @@ export function useChatTurn({ session, data, nav, attachments, bridgeRef }: UseC
     const timer = window.setInterval(update, 1000);
     return () => window.clearInterval(timer);
   }, [trackingStart]);
-
-  const lastPassiveRefresh = useRef(0);
-  useEffect(() => {
-    const owner = browser.did;
-    const conversationId = selected;
-    if (!owner || !conversationId) return;
-    let stopped = false;
-    const ready = () => {
-      const view = conversationView.current;
-      const snapshot = browserData.getSnapshot();
-      return (
-        !stopped &&
-        document.visibilityState === 'visible' &&
-        snapshot.did === owner &&
-        snapshot.phase === 'connected' &&
-        ['active', 'expiring-soon', 'definition-outdated'].includes(snapshot.connection || '') &&
-        view.owner === owner &&
-        view.selected === conversationId &&
-        !controller.current &&
-        !view.busy &&
-        !view.loadingChat &&
-        !view.loadingData &&
-        !view.dataOpen &&
-        view.workspaceView === 'chat'
-      );
-    };
-    const refresh = async () => {
-      if (!ready() || refreshingConversation.current) return;
-      const generation = selectionGeneration.current;
-      const currentConversation = conversationView.current.current;
-      if (!currentConversation) return;
-      refreshingConversation.current = true;
-      try {
-        const [loadedMessages, fbList] = await Promise.all([
-          browserData.messages(conversationId, owner),
-          typeof browserData.feedbacks === 'function'
-            ? browserData.feedbacks(conversationId, owner).catch(() => [])
-            : Promise.resolve([]),
-        ]);
-        if (!ready() || selectionGeneration.current !== generation) return;
-        const view = await browserConversationCrdt.project(owner, currentConversation, loadedMessages);
-        const loadedRuns = (await collectConversationTraces(
-          owner,
-          conversationId,
-          view.messages,
-          jobsRef.current,
-        )) as unknown as Run[];
-        if (!ready() || selectionGeneration.current !== generation) return;
-        if (view.deleted) {
-          selectionGeneration.current++;
-          outgoingDraft.current = undefined;
-          setConversations(previous => previous.filter(item => item.id !== conversationId));
-          setSelected(null);
-          setMessages([]);
-          setRuns([]);
-          setFeedbacks([]);
-          setActivities([]);
-        } else {
-          setMessages(view.messages);
-          setRuns(loadedRuns);
-          setFeedbacks(fbList);
-          setConversations(previous =>
-            previous.map(item => (item.id === conversationId ? { ...item, ...view.conversation } : item)),
-          );
-        }
-      } catch {
-        /* Retain the current view when a background read cannot finish. */
-      } finally {
-        refreshingConversation.current = false;
-      }
-    };
-    const update = () => void refresh();
-    const passiveUpdate = () => {
-      const nowMs = Date.now();
-      if (nowMs - lastPassiveRefresh.current < 5_000) return;
-      lastPassiveRefresh.current = nowMs;
-      void refresh();
-    };
-    const onVisibility = () => {
-      if (document.visibilityState === 'visible') passiveUpdate();
-    };
-    // No timer: re-read when the change stream says a job touched this chat (a turn from
-    // another tab, or a chat mirrored from a connected AI), and when the user comes back.
-    const unwatch = watchChanges(owner, 'jobs', detail => {
-      const touched =
-        !detail?.jobs ||
-        detail.jobs.some(
-          job =>
-            job.kind === 'conversation.sync' ||
-            job.progress?.conversation?.id === conversationId ||
-            (isTerminalJob(job.status) &&
-              isRecord(job.result) &&
-              isRecord(job.result.conversation) &&
-              job.result.conversation.id === conversationId),
-        );
-      if (touched) update();
-    });
-    window.addEventListener('focus', passiveUpdate);
-    window.addEventListener('online', update);
-    document.addEventListener('visibilitychange', onVisibility);
-    return () => {
-      stopped = true;
-      unwatch();
-      window.removeEventListener('focus', passiveUpdate);
-      window.removeEventListener('online', update);
-      document.removeEventListener('visibilitychange', onVisibility);
-    };
-  }, [browser.did, selected, setConversations]);
-
-  async function selectConversation(
-    id: string | null,
-    force = false,
-    options?: { keepMessageFocus?: boolean; messageId?: string; historyMode?: 'push' | 'replace' },
-  ) {
-    conversationLink.current = null;
-    const nextMessageId = options?.messageId ?? (options?.keepMessageFocus ? focusedMessageId : undefined);
-    if (!options?.keepMessageFocus) {
-      setFocusedMessageId(options?.messageId);
-    }
-    setPendingConversationId(id ?? undefined);
-    rememberConversation(id, { messageId: nextMessageId, mode: options?.historyMode ?? 'push' });
-    if (id && id === selected && !force) {
-      setWorkspaceView('chat');
-      setSidebar(false);
-      return;
-    }
-    if (busy) controller.current?.abort();
-    bridgeRef.current?.onStopReadAloud();
-    if (id !== selected) outgoingDraft.current = undefined;
-    const generation = ++selectionGeneration.current;
-    const owner = browserData.getSnapshot().did;
-    setWorkspaceView('chat');
-    setSelected(id);
-    setMessages([]);
-    setRuns([]);
-    setFeedbacks([]);
-    setFeedbackModal(null);
-    setActivities([]);
-    setTurnSteps([]);
-    setTurnStatus('Thinking');
-    setFailedTurn(null);
-    setEditingMessageId(null);
-    setError('');
-    setSidebar(false);
-    setDetailsOpen(false);
-    setActiveAppPane(undefined);
-    userScrolledRef.current = false;
-    if (!id) {
-      setLoadingChat(false);
-      composerRef.current?.focus();
-      return;
-    }
-    setLoadingChat(true);
-    try {
-      const [m, fbList] = await Promise.all([
-        browserData.messages(id, owner),
-        typeof browserData.feedbacks === 'function'
-          ? browserData.feedbacks(id, owner).catch(() => [])
-          : Promise.resolve([]),
-      ]);
-      const r = owner ? ((await collectConversationTraces(owner, id, m, jobsRef.current)) as unknown as Run[]) : [];
-      if (selectionGeneration.current === generation && browserData.getSnapshot().did === owner) {
-        setMessages(m);
-        setRuns(r);
-        setFeedbacks(fbList);
-      }
-    } catch (e) {
-      if (selectionGeneration.current === generation && browserData.getSnapshot().did === owner) {
-        setError(errorText(e));
-      }
-    } finally {
-      if (selectionGeneration.current === generation && browserData.getSnapshot().did === owner) {
-        setLoadingChat(false);
-      }
-    }
-  }
-
-  const selectConversationRef = useRef(selectConversation);
-  selectConversationRef.current = selectConversation;
-
-  useEffect(() => {
-    const id = pendingConversationId ?? conversationLink.current;
-    if (
-      !id ||
-      workspaceView !== 'chat' ||
-      !browser.did ||
-      !conversations.some(conversation => conversation.id === id)
-    ) {
-      return;
-    }
-    conversationLink.current = null;
-    if (selected === id) return;
-    void selectConversationRef.current(id, false, { keepMessageFocus: true, historyMode: 'replace' });
-  }, [workspaceView, browser.did, conversations, pendingConversationId, selected, conversationLink]);
 
   const send: ChatSendFn = async (
     event?: FormEvent,
@@ -639,9 +315,9 @@ export function useChatTurn({ session, data, nav, attachments, bridgeRef }: UseC
       if (voiceHooks) voiceHooks.onError('Connect your wallet before using voice mode.');
       return;
     }
-    const turnGeneration = selectionGeneration.current;
+    const turnGeneration = sync.selectionGeneration.current;
     const isCurrentTurn = () =>
-      selectionGeneration.current === turnGeneration && browserData.getSnapshot().did === turnOwner;
+      sync.selectionGeneration.current === turnGeneration && browserData.getSnapshot().did === turnOwner;
     let id = selected;
     const signature = JSON.stringify([
       content,
@@ -680,7 +356,7 @@ export function useChatTurn({ session, data, nav, attachments, bridgeRef }: UseC
     setBusy(true);
     clearAppError();
     setFailedTurn(null);
-    setEditingMessageId(null);
+    mutations.setEditingMessageId(null);
     setActivities([]);
     setTurnStatus(sendingDrafts.length ? 'Uploading files…' : 'Connecting to workspace…');
     setTurnSteps([]);
@@ -949,6 +625,7 @@ export function useChatTurn({ session, data, nav, attachments, bridgeRef }: UseC
       }
     }
   };
+  sendRef.current = send;
 
   async function stopTurn() {
     const targetJobId = activeJobIdRef.current ?? conversationWork[0]?.id ?? null;
@@ -998,167 +675,6 @@ export function useChatTurn({ session, data, nav, attachments, bridgeRef }: UseC
     }
   }
 
-  async function deleteTailMessages(fromMessageId: string) {
-    const owner = browserData.getSnapshot().did;
-    const convId = selected;
-    const idx = shownMessages.findIndex(item => item.id === fromMessageId);
-    const tail = idx >= 0 ? shownMessages.slice(idx) : [];
-    const removeIds = new Set(tail.map(item => item.id));
-    if (owner && convId) {
-      const persisted = tail.filter(
-        item =>
-          !item.id.startsWith('optimistic-') &&
-          !item.id.startsWith('stream-') &&
-          !item.id.startsWith('pending-') &&
-          !item.id.startsWith('failed-'),
-      );
-      if (persisted.length) {
-        await browserData.deleteMessages(
-          convId,
-          persisted.map(item => ({ id: item.id, logicalId: item.logicalId })),
-          owner,
-        );
-      }
-    }
-    setMessages(previous => previous.filter(item => !removeIds.has(item.id)));
-  }
-
-  async function reportJobFailure(job: BackgroundJob) {
-    const convId = jobConversationId(job);
-    const linkedConv = convId ? conversations.find(c => c.id === convId) : undefined;
-    const owner = browserData.getSnapshot().did;
-    const linkedMessages =
-      linkedConv && linkedConv.id === selected
-        ? messages
-        : linkedConv && owner
-          ? await browserData.messages(linkedConv.id, owner).catch(() => [])
-          : [];
-    const errorMessage = job.error
-      ? errorText(new ApiError(job.error.message, 500, [], job.error.code))
-      : 'The background operation could not finish.';
-    setFeedbackModal({
-      rating: 'down',
-      targetTraceId: job.id,
-      ...(linkedConv ? { conversation: linkedConv, messages: linkedMessages } : {}),
-      failure: {
-        source: 'background-job',
-        title: job.title,
-        jobId: job.id,
-        jobKind: job.kind,
-        jobStatus: job.status,
-        jobStage: job.stage,
-        attempts: job.attempts,
-        maxAttempts: job.maxAttempts,
-        ...(job.error?.code ? { errorCode: job.error.code } : {}),
-        errorMessage,
-        ...(job.progress?.steps?.length ? { steps: job.progress.steps } : {}),
-        occurredAt: job.completedAt || job.updatedAt,
-      },
-    });
-  }
-
-  async function resubmitEdited(targetMsg: Message, rawNext: string, fallbackAttachments?: AttachmentRef[]) {
-    const nextText = rawNext.trim();
-    const keptAttachments = sanitizeAttachmentRefs(
-      targetMsg.attachments?.length ? targetMsg.attachments : fallbackAttachments,
-    );
-    if ((!nextText && !keptAttachments.length) || busy) return;
-    if (conversationFailed) {
-      setDismissedFailedJobIds(previous =>
-        previous.includes(conversationFailed.id) ? previous : [...previous, conversationFailed.id],
-      );
-    }
-    setEditingMessageId(null);
-    setFailedTurn(null);
-    clearAppError();
-    try {
-      await deleteTailMessages(targetMsg.id);
-    } catch (e) {
-      setError(errorText(e));
-      return;
-    }
-    void send(undefined, nextText, keptAttachments);
-  }
-
-  async function regenerateLast() {
-    if (busy || conversationWork.length || conversationWaits.length) return;
-    const lastAssistantIdx = shownMessages.findLastIndex(message => message.role === 'assistant');
-    if (lastAssistantIdx < 0) return;
-    const precedingUser = [...shownMessages.slice(0, lastAssistantIdx)]
-      .reverse()
-      .find(message => message.role === 'user');
-    if (!precedingUser) return;
-    setFailedTurn(null);
-    try {
-      await deleteTailMessages(precedingUser.id);
-    } catch (e) {
-      setError(errorText(e));
-      return;
-    }
-    void send(undefined, precedingUser.content, precedingUser.attachments);
-  }
-
-  async function deleteConversation() {
-    if (!deleting || deletingBusy) return;
-    const target = deleting;
-    const owner = browserData.getSnapshot().did;
-    if (!owner) return;
-    setDeletingBusy(true);
-    setDeletingError('');
-    try {
-      await browserData.deleteConversation(target.id, owner);
-      if (browserData.getSnapshot().did !== owner) {
-        setDeleting(null);
-        return;
-      }
-      setConversations(prev => prev.filter(c => c.id !== target.id));
-      if (conversationView.current.selected === target.id) void selectConversation(null);
-      setDeleting(null);
-      setDeletingError('');
-    } catch (e) {
-      if (browserData.getSnapshot().did !== owner) {
-        setDeleting(null);
-        return;
-      }
-      const message = errorText(e);
-      let stillExists = true;
-      try {
-        const fresh = await browserData.conversations(owner);
-        if (browserData.getSnapshot().did === owner && !fresh.some(c => c.id === target.id)) {
-          stillExists = false;
-          setConversations(fresh);
-          if (conversationView.current.selected === target.id) void selectConversation(null);
-          setDeleting(null);
-          setDeletingError('');
-          setError(message);
-        }
-      } catch {
-        /* Keep modal open with inline error if refreshing conversations also failed. */
-      }
-      if (stillExists && browserData.getSnapshot().did === owner) {
-        setDeletingError(message);
-      }
-    } finally {
-      setDeletingBusy(false);
-    }
-  }
-
-  async function renameConversation(e: FormEvent) {
-    e.preventDefault();
-    if (!selected || !newTitle.trim()) return;
-    const target = selected;
-    const owner = browserData.getSnapshot().did;
-    if (!owner) return;
-    try {
-      const result = await browserData.renameConversation(target, newTitle.trim(), owner);
-      if (browserData.getSnapshot().did !== owner) return;
-      setConversations(prev => prev.map(c => (c.id === target ? result : c)));
-      setRenaming(false);
-    } catch (e) {
-      if (browserData.getSnapshot().did === owner) setError(errorText(e));
-    }
-  }
-
   // A click anywhere in the chat pane puts the cursor in the composer, unless it hit a
   // control or ended a text selection. Touch devices are skipped: a tap would open the keyboard.
   const focusComposerFromPane = useCallback((event: { target: EventTarget | null }) => {
@@ -1191,26 +707,14 @@ export function useChatTurn({ session, data, nav, attachments, bridgeRef }: UseC
     setDraft(prev => (prev.trim() ? `${prev.trim()}\n${text}` : text));
   }, []);
 
-  const bumpSelectionGeneration = useCallback(() => {
-    selectionGeneration.current++;
-  }, []);
-
   const clearSelectedChat = useCallback(() => {
     setSelected(null);
     setMessages([]);
   }, []);
 
-  const clearForNewAccount = useCallback(() => {
-    setSelected(null);
-    setMessages([]);
-    setRuns([]);
-    setFeedbacks([]);
-    setActivities([]);
-  }, []);
-
   const resetForOwnerSwitch = useCallback(
     (hadPreviousOwner: boolean) => {
-      selectionGeneration.current++;
+      sync.bumpSelectionGeneration();
       controller.current?.abort();
       outgoingDraft.current = undefined;
       clearForNewAccount();
@@ -1220,13 +724,10 @@ export function useChatTurn({ session, data, nav, attachments, bridgeRef }: UseC
         setPendingAppIdea(null);
         setDraft('');
       }
-      setRenaming(false);
-      setDeleting(null);
-      setDeletingBusy(false);
-      setDeletingError('');
+      resetMutationState();
       setLoadingChat(false);
     },
-    [clearForNewAccount],
+    [clearForNewAccount, resetMutationState, sync.bumpSelectionGeneration],
   );
 
   const clearOnDisconnect = useCallback(() => {
@@ -1260,53 +761,25 @@ export function useChatTurn({ session, data, nav, attachments, bridgeRef }: UseC
     turnSteps,
     turnSteerings,
     elapsedSec,
-    editingMessageId,
-    setEditingMessageId,
-    editingDraft,
-    setEditingDraft,
     failedTurn,
     setFailedTurn,
     pendingAppIdea,
     setPendingAppIdea,
-    deleting,
-    setDeleting,
-    deletingBusy,
-    deletingError,
-    setDeletingError,
-    renaming,
-    setRenaming,
-    newTitle,
-    setNewTitle,
     showScroll,
     messageEndRef,
     composerRef,
     activeJobIdRef,
-    shownMessages,
-    conversationWaits,
-    passiveConversationReviews,
-    conversationWork,
-    conversationFailed,
-    lastAsked,
-    canManageChatTurns,
-    lastUserMessageId,
-    lastAssistantMessageId,
-    latestSavedMessageId,
-    citedConversationMissing,
-    citedMessageMissing,
-    selectConversation,
+    ...derived,
+    ...mutations,
+    selectConversation: sync.selectConversation,
     send,
     stopTurn,
     sendSteering,
-    reportJobFailure,
-    resubmitEdited,
-    regenerateLast,
-    deleteConversation,
-    renameConversation,
     focusComposerFromPane,
     handleChatScroll,
     scrollToBottom,
     appendSharedDraft,
-    bumpSelectionGeneration,
+    bumpSelectionGeneration: sync.bumpSelectionGeneration,
     clearSelectedChat,
     clearForNewAccount,
     resetForOwnerSwitch,

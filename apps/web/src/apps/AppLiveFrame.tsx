@@ -15,6 +15,7 @@ import type { PersonalAppManifest } from '@briand/shared/personal-apps';
 import { describeServicePurpose } from '@briand/shared/public-services';
 import { backgroundApi } from '../background-client';
 import { AppScreenshotsGallery } from './AppPreview';
+import { formatHost } from './app-creator-helpers';
 import { errorText } from '../shared/ui';
 import './apps.css';
 
@@ -81,14 +82,6 @@ function safePublishedAppUrl(url: string | undefined): string | undefined {
 
 function currentDocumentTheme(): 'light' | 'dark' {
   return document.documentElement.dataset.theme === 'dark' ? 'dark' : 'light';
-}
-
-function sourceHost(url: string): string {
-  try {
-    return new URL(url.replace(/\{[^}]+\}/g, 'example')).hostname;
-  } catch {
-    return url;
-  }
 }
 
 interface LoadedDraftArtifact {
@@ -436,7 +429,7 @@ export default function AppLiveFrame({
         <div className="app-live-services-drawer" role="region" aria-label="External services">
           <ul>
             {externalSources.map(source => {
-              const host = sourceHost(source.url);
+              const host = formatHost(source.url);
               const purpose = describeServicePurpose(source.url, source.purpose, source.label);
               return (
                 <li key={source.id || source.url}>
