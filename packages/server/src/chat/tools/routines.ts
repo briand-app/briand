@@ -97,7 +97,7 @@ function buildRoutineSaveTool(ctx: ChatTurnContext): InferenceTool {
           result: {
             status: 'no_routine_requested',
             message: routineId
-              ? 'Only update, pause, or resume a routine when the user explicitly asks to change it; ask to confirm if unsure.'
+              ? 'Only update, pause, or resume an existing routine when the user explicitly asks to change it; omit routineId to create a new routine, or answer directly if they only asked a question.'
               : 'No new recurring routine was requested. Answer the user directly (or read existing briefings with routines_list) and ask for clarification before scheduling a routine.',
           },
         };

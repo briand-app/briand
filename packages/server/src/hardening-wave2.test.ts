@@ -161,8 +161,8 @@ test('cf-state-sync snapshots live SQLite WAL writes off-thread and enforces ETa
     assert.ok(schedulerErrors[0] instanceof StateSyncSupersededError);
     assert.equal(putCalls, putsBefore + 1);
 
-    // Once superseded, scheduler must stop itself so subsequent flushes do not overwrite newer state.
-    await scheduler.flushNow();
+    // Once superseded, scheduler must stop itself and reject explicit flushes without overwriting newer state.
+    await assert.rejects(scheduler.flushNow(), StateSyncSupersededError);
     assert.equal(putCalls, putsBefore + 1);
     scheduler.stop();
   } finally {

@@ -34,10 +34,36 @@ test('requestedRoutineSave & requestedRoutineDelete permit genuine natural-langu
   assert.equal(requestedRoutineSave('Every weekday check my tasks and summarize what is due.', false), true);
   assert.equal(requestedRoutineSave('Change my morning briefing schedule to 9am.', true), true);
   assert.equal(requestedRoutineSave('Pause my daily routine.', true), true);
+  assert.equal(requestedRoutineSave('Can you pause my daily routine?', true), true);
+  assert.equal(requestedRoutineSave('Could you remind me to take my medication daily?', false), true);
+  assert.equal(requestedRoutineSave('Could you remind me to take my medication daily?', true), false);
   assert.equal(requestedRoutineSave('Resume my weekly briefing.', true), true);
+  assert.equal(requestedRoutineSave('Update my daily briefing to 8am.', true), true);
+  assert.equal(requestedRoutineSave('Change my weekly routine schedule.', true), true);
   assert.equal(requestedRoutineSave('Disable my NVDA watch.', true), true);
+  assert.equal(requestedRoutineSave('Set up a new weekly digest of expenses.', false), true);
+  assert.equal(requestedRoutineSave('Set up a new weekly digest of expenses.', true), false);
 
-  // Non-routine, read/query, one-time, or negated turns that must never create or mutate routines
+  // Non-routine, read/query, interrogative, hypothetical, explanatory, one-time, or negated turns
+  assert.equal(requestedRoutineSave('Did I pause my daily briefing?', false), false);
+  assert.equal(requestedRoutineSave('Did I pause my daily briefing?', true), false);
+  assert.equal(requestedRoutineSave('Have I paused my daily briefing?', false), false);
+  assert.equal(requestedRoutineSave('Have I paused my daily briefing?', true), false);
+  assert.equal(requestedRoutineSave('Is my daily briefing paused?', false), false);
+  assert.equal(requestedRoutineSave('Is my daily briefing paused?', true), false);
+  assert.equal(requestedRoutineSave('What happens if I pause my routine?', false), false);
+  assert.equal(requestedRoutineSave('What happens if I pause my routine?', true), false);
+  assert.equal(requestedRoutineSave('What would happen if I paused my daily routine?', false), false);
+  assert.equal(requestedRoutineSave('What would happen if I paused my daily routine?', true), false);
+  assert.equal(requestedRoutineSave('How do I pause my routine?', false), false);
+  assert.equal(requestedRoutineSave('How do I pause my routine?', true), false);
+  assert.equal(requestedRoutineSave('Can you explain how to pause my routine?', false), false);
+  assert.equal(requestedRoutineSave('Can you explain how to pause my routine?', true), false);
+  assert.equal(requestedRoutineSave('Show me how to change my morning briefing.', false), false);
+  assert.equal(requestedRoutineSave('Show me how to change my morning briefing.', true), false);
+  assert.equal(requestedRoutineSave('Why did my daily briefing pause?', false), false);
+  assert.equal(requestedRoutineSave('Why did my daily briefing pause?', true), false);
+  assert.equal(requestedRoutineSave('What happens if I pause my routine and change my weekly briefing?', true), false);
   assert.equal(requestedRoutineSave('What is in my weekly briefing?', false), false);
   assert.equal(requestedRoutineSave('What is in my weekly briefing?', true), false);
   assert.equal(requestedRoutineSave('Give me a one-time summary of my daily briefing', false), false);
@@ -413,4 +439,85 @@ test('Finding #4: real routine_save handler rejects read/one-time briefing queri
   assert.equal(injectedUpdate.result.status, 'no_routine_requested');
   assert.equal(injectedUpdate.createCount, 0);
   assert.equal(injectedUpdate.updateCount, 0);
+
+  // 8. Re-review Finding #3: questions, hypotheticals, and explanatory requests must never mutate routines
+  //    even when the model passes an existing routineId, and creation requests must never fall through to update.
+  for (const question of [
+    'Did I pause my daily briefing?',
+    'What happens if I pause my routine?',
+    'What would happen if I pause my routine?',
+    'Have I paused my daily briefing?',
+    'Is my daily briefing paused?',
+    'How do I pause my routine?',
+    'Can you explain how to pause my routine?',
+    'Show me how to change my morning briefing.',
+    'Why did my daily briefing pause?',
+    'What happens if I pause my routine and change my weekly briefing?',
+  ]) {
+    const withoutId = await invokeRoutineSave(question, baseCreateArgs);
+    assert.equal(
+      withoutId.result.status,
+      'no_routine_requested',
+      `expected no_routine_requested (create) for: ${question}`,
+    );
+    assert.equal(withoutId.createCount, 0);
+    assert.equal(withoutId.updateCount, 0);
+
+    const withId = await invokeRoutineSave(question, { ...baseCreateArgs, routineId: 'rt-existing-1', enabled: false });
+    assert.equal(
+      withId.result.status,
+      'no_routine_requested',
+      `expected no_routine_requested (update) for: ${question}`,
+    );
+    assert.equal(withId.createCount, 0);
+    assert.equal(withId.updateCount, 0);
+  }
+
+  // Creation-only request with an existing routineId must NOT update the existing routine,
+  // while omitting routineId creates a new routine cleanly.
+  const newDigestWithId = await invokeRoutineSave('Set up a new weekly digest of expenses', {
+    ...baseCreateArgs,
+    routineId: 'rt-existing-1',
+    cadence: 'weekly',
+  });
+  assert.equal(newDigestWithId.result.status, 'no_routine_requested');
+  assert.equal(newDigestWithId.createCount, 0);
+  assert.equal(newDigestWithId.updateCount, 0);
+
+  const newDigestWithoutId = await invokeRoutineSave('Set up a new weekly digest of expenses', {
+    ...baseCreateArgs,
+    cadence: 'weekly',
+  });
+  assert.equal(newDigestWithoutId.result.status, 'created');
+  assert.equal(newDigestWithoutId.createCount, 1);
+  assert.equal(newDigestWithoutId.updateCount, 0);
+
+  const trailingCadenceWithId = await invokeRoutineSave('Could you remind me to take my medication daily?', {
+    ...baseCreateArgs,
+    routineId: 'rt-existing-1',
+  });
+  assert.equal(trailingCadenceWithId.result.status, 'no_routine_requested');
+  assert.equal(trailingCadenceWithId.createCount, 0);
+  assert.equal(trailingCadenceWithId.updateCount, 0);
+
+  const trailingCadenceWithoutId = await invokeRoutineSave('Could you remind me to take my medication daily?', {
+    ...baseCreateArgs,
+  });
+  assert.equal(trailingCadenceWithoutId.result.status, 'created');
+  assert.equal(trailingCadenceWithoutId.createCount, 1);
+  assert.equal(trailingCadenceWithoutId.updateCount, 0);
+
+  // Direct and polite imperative update/pause requests with routineId continue to succeed cleanly.
+  for (const updatePrompt of [
+    'Pause my daily routine',
+    'Can you pause my daily routine?',
+    'Resume my morning briefing',
+    'Update my daily briefing to 8am',
+    'Change my weekly routine schedule',
+  ]) {
+    const res = await invokeRoutineSave(updatePrompt, { ...baseCreateArgs, routineId: 'rt-existing-1' });
+    assert.equal(res.result.status, 'updated', `expected updated for: ${updatePrompt}`);
+    assert.equal(res.createCount, 0);
+    assert.equal(res.updateCount, 1);
+  }
 });

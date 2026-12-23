@@ -400,8 +400,36 @@ const ROUTINE_EXISTING_PREP_REF_RE =
 const ROUTINE_ONE_TIME_RE =
   /\b(?:one[- ]time|once[- ]off|one[- ]off|just\s+once|just\s+this\s+once|only\s+once|this\s+time\s+only|for\s+today\s+only|for\s+now\s+only|not\s+(?:a\s+)?recurring|don['’]t\s+(?:make\s+(?:it|this)\s+)?recur(?:ring)?)\b/i;
 
+const ROUTINE_CONVERSATIONAL_FILLER_RE =
+  /^(?:(?:hey|hi|hello|briand|wait|actually|also|so|btw|by\s+the\s+way|quick\s+question|one\s+question|question|fyi)\s*[:,—–-]?\s*)+/i;
+
+const ROUTINE_SENTENCE_SPLIT_RE = /(?:[.!?;]+(?:\s+|$)|\n+)/;
+
+const ROUTINE_SUBJECT_NOUN_PAT =
+  '(?:routine|routines|briefing|briefings|brief|briefs|digest|digests|watch|watcher|watchers|monitor|monitors|alert|alerts|check-?in|check-?ins|reminder|reminders)';
+
+const ROUTINE_SENTENCE_NON_MUTATION_RE = new RegExp(
+  '^(?:' +
+    '(?:what|how|why|which)\\b|' +
+    "(?:when|where|who)(?:['’]s|\\s+(?:is|are|was|were|did|do|does|will|would|can|could|should|have|has|might|to))\\b|" +
+    '(?:did|does|is|are|was|were|has)\\b|' +
+    '(?:do|have|had)\\s+(?:i|we|you|they|he|she|it|my|our|the|this|that|these|those|any|all|routines?|briefings?|digests?|watches?|alerts?)\\b|' +
+    '(?:can|could|should|would|will|may|might)\\s+(?:i|my|our|the|this|that|a|an|it|they|there|pausing|unpausing|resuming|disabling|enabling|updating|changing|editing|modifying|rescheduling|renaming|deleting|removing|canceling|cancelling|creating|setting\\s+up|stopping|muting|snoozing)\\b|' +
+    'even\\b|' +
+    "(?:suppose|supposing|assuming|imagine|hypothetically|let['’]s\\s+say|say\\s+i)\\b|" +
+    "(?:(?:i['’]m|i\\s+am)\\s+)?(?:just\\s+)?(?:checking|asking|wondering|curious|unsure|not\\s+sure|thinking\\s+about|considering)\\b|" +
+    'i\\s+(?:wonder|was\\s+wondering|have\\s+a\\s+question)\\b|' +
+    '(?:explain|describe|clarify|walk\\s+me\\s+through|teach\\s+me|guide\\s+me|help\\s+me\\s+understand|know|understand|learn|ask|recommend|suggest|advise)\\b|' +
+    'show\\s+(?:me\\s+)?how\\b|' +
+    `(?:check|verify|confirm|see)\\s+(?:when|what|why|how|where|which|the\\s+status\\s+of|(?:if|whether)\\s+(?:i|we|you|(?:my|our|the|this|that)\\s+(?:[\\w'’-]+\\s+){0,2}${ROUTINE_SUBJECT_NOUN_PAT}))\\b|` +
+    `tell\\s+me\\s+(?:about|how|why|what|where|which|whether|(?:if|when)\\s+(?:i|we)\\b|(?:if|when)\\s+(?:my|our|the|this|that)\\s+(?:[\\w'’-]+\\s+){0,2}${ROUTINE_SUBJECT_NOUN_PAT}\\b)|` +
+    `let\\s+me\\s+know\\s+(?:about|how|why|what|where|which|whether|(?:if|when)\\s+(?:i|we)\\b|(?:if|when)\\s+(?:my|our|the|this|that)\\s+(?:[\\w'’-]+\\s+){0,2}${ROUTINE_SUBJECT_NOUN_PAT}\\b)` +
+    ')',
+  'i',
+);
+
 const ROUTINE_READ_EXISTING_CLAUSE_RE =
-  /^(?:(?:what(?:['’]s|\s+is|\s+was|\s+were|\s+did|\s+does|\s+are|\s+if)|where(?:['’]s|\s+is)|when(?:['’]s|\s+is|\s+was|\s+does)|did|is|are|was|were|have|has)\b|(?:show|read|view|open|list|get|fetch|pull(?:\s+up)?|display|explain|quote)\b|(?:give|show|send|make|write|create|generate)\s+(?:me\s+)?(?:(?:a|an|the)\s+)?(?:(?:brief|short|quick|one[- ]time|once[- ]off|one[- ]off)\s+)?(?:summary|recap|overview|highlights?|notes?|contents?|details?)\s+(?:of|from|about|on)\s+(?:my|the|this|that|today['’]s|yesterday['’]s|this\s+week['’]s|last\s+week['’]s|latest|last|recent)\b|(?:give|show|send)\s+(?:me\s+)?(?:today['’]s|yesterday['’]s|this\s+week['’]s|last\s+week['’]s|the\s+latest|the\s+last|my)\s+(?:(?:hourly|daily|weekly|biweekly|weekday|morning|evening|nightly)\s+)?(?:briefing|brief|digest|summary|report|update|recap)\b)/i;
+  /^(?:(?:if|in\s+case|before\s+i|once\s+i|after\s+i|unless\s+i|whenever\s+i)\b|(?:show|read|view|open|list|get|fetch|pull(?:\s+up)?|display|quote|print|dump|inspect)\b|see\s+(?:my|the|this|that|today['’]s|yesterday['’]s|latest|last)\b|(?:check|verify|confirm|summarize|recap|review)\s+(?:on\s+)?(?:my|the|this|that|today['’]s|yesterday['’]s|this\s+week['’]s|last\s+week['’]s|latest|last|recent)\s+(?:(?:hourly|daily|weekly|biweekly|weekday|morning|evening|nightly|scheduled|recurring)\s+)?(?:briefing|briefings|brief|briefs|digest|digests|routine|routines|watch|watcher|alert|check-?in)\b|(?:give|show|send|make|write|create|generate)\s+(?:me\s+)?(?:(?:a|an|the)\s+)?(?:(?:brief|short|quick|one[- ]time|once[- ]off|one[- ]off)\s+)?(?:summary|recap|overview|highlights?|notes?|contents?|details?)\s+(?:of|from|about|on)\s+(?:my|the|this|that|today['’]s|yesterday['’]s|this\s+week['’]s|last\s+week['’]s|latest|last|recent)\b|(?:give|show|send)\s+(?:me\s+)?(?:today['’]s|yesterday['’]s|this\s+week['’]s|last\s+week['’]s|the\s+latest|the\s+last|my)\s+(?:(?:hourly|daily|weekly|biweekly|weekday|morning|evening|nightly)\s+)?(?:briefing|brief|digest|summary|report|update|recap)\b)/i;
 
 const ROUTINE_SAVE_TO_NOTE_RE =
   /^(?:save|add|copy|export|send)\s+(?:my|the|this|that|today['’]s|latest|last)\s+.+\b(?:to|in|into|as)\s+(?:(?:my|a|an|the)\s+)?(?:note|notes|notebook|page|doc|document|file|pdf|email|markdown)\b/i;
@@ -415,8 +443,16 @@ const ROUTINE_CREATE_VERB_RE =
 const ROUTINE_STRICT_CREATE_VERB_RE =
   /\b(?:create|set\s+up|setup|(?<!\b(?:my|our|your|the|this|that|its|a|an|briefing|routine|digest|watch|alert|daily|weekly|hourly|morning|evening|weekday)\s+)schedule|configure|register|start|enable|turn\s+on|activate)\b/i;
 
-const ROUTINE_UPDATE_VERB_RE =
-  /\b(?:update|edit|change|modify|adjust|reschedule|move|rename|switch|pause|unpause|resume|disable|enable|turn\s+off|turn\s+on|toggle|snooze|stop|mute|unmute|configure|reconfigure|set)\b/i;
+const ROUTINE_CREATE_NEW_CLAUSE_RE =
+  /\b(?:create|set\s+up|setup|make|add|start|register|schedule)\s+(?:me\s+)?(?:a|an)\s+(?:(?:new|another|separate|second|additional)\s+)?(?:(?:hourly|daily|weekly|biweekly|weekday|morning|evening|nightly|scheduled|recurring|proactive)\s+){0,2}(?:routine|routines|briefing|briefings|brief|briefs|digest|digests|watch|watcher|monitor|alert|check-?in|reminder)\b|\b(?:a|an)\s+(?:new|another|separate|second|additional)\s+(?:(?:hourly|daily|weekly|biweekly|weekday|morning|evening|nightly|scheduled|recurring|proactive)\s+){0,2}(?:routine|routines|briefing|briefings|brief|briefs|digest|digests|watch|watcher|monitor|alert|check-?in|reminder)\b/i;
+
+const ROUTINE_STRICT_UPDATE_VERB_RE =
+  /\b(?:(?<!\b(?:a|an|the|my|our|your|this|that|daily|weekly|hourly|biweekly|weekday|morning|evening|nightly|proactive|scheduled|regular|recurring|brief|short|quick|status|latest|last|new)\s+)update|edit|change|modify|adjust|reschedule|move|rename|switch|pause|unpause|resume|disable|turn\s+off|toggle|snooze|stop|mute|unmute|reconfigure)\b/i;
+
+const ROUTINE_DEFINITE_UPDATE_VERB_RE = /\b(?:enable|turn\s+on|configure|set(?!\s+up\b))\b/i;
+
+const ROUTINE_DEFINITE_TARGET_REF_RE =
+  /\b(?:my|our|the|this|that|its|existing|current)\s+(?:[\w'’-]+\s+){0,3}(?:routine|routines|briefing|briefings|brief|briefs|digest|digests|watch|watcher|watchers|monitor|monitors|alert|alerts|check-?in|check-?ins|cadence|schedule|reminder|reminders)\b/i;
 
 const ROUTINE_LIFECYCLE_UPDATE_VERB_RE =
   /\b(?:pause|unpause|resume|disable|snooze|reschedule|mute|unmute|turn\s+off)\b/i;
@@ -453,9 +489,35 @@ const ROUTINE_NEGATED_UPDATE_RE =
 const ROUTINE_DELETE_VERB_RE =
   /\b(?:delete|remove|cancel|clear|drop|erase|destroy|get\s+rid\s+of|trash|unsubscribe\s+from)\b/i;
 
+function normalizeRoutineExclusionText(text: string): string {
+  return text.trim().replace(ROUTINE_CONVERSATIONAL_FILLER_RE, '').trim();
+}
+
+function isRoutineNonMutationSentence(sentence: string): boolean {
+  const normalizedRaw = normalizeRoutineExclusionText(sentence);
+  if (!normalizedRaw) return true;
+  if (ROUTINE_SENTENCE_NON_MUTATION_RE.test(normalizedRaw)) return true;
+  const normalizedStripped = normalizeRoutineExclusionText(stripSavePrefix(normalizedRaw));
+  return Boolean(normalizedStripped && ROUTINE_SENTENCE_NON_MUTATION_RE.test(normalizedStripped));
+}
+
+function isRoutineNonMutationClause(action: string): boolean {
+  const normalized = normalizeRoutineExclusionText(action);
+  if (!normalized) return true;
+  return ROUTINE_SENTENCE_NON_MUTATION_RE.test(normalized) || ROUTINE_READ_EXISTING_CLAUSE_RE.test(normalized);
+}
+
 function matchesRoutineUpdateClause(action: string): boolean {
   if (ROUTINE_ONE_TIME_RE.test(action)) return false;
-  if (ROUTINE_UPDATE_VERB_RE.test(action) && ROUTINE_UPDATE_TARGET_RE.test(action)) return true;
+  if (ROUTINE_CREATE_NEW_CLAUSE_RE.test(action)) return false;
+  if (ROUTINE_STRICT_UPDATE_VERB_RE.test(action) && ROUTINE_UPDATE_TARGET_RE.test(action)) return true;
+  if (
+    ROUTINE_DEFINITE_UPDATE_VERB_RE.test(action) &&
+    ROUTINE_DEFINITE_TARGET_REF_RE.test(action) &&
+    ROUTINE_UPDATE_TARGET_RE.test(action)
+  ) {
+    return true;
+  }
   if (ROUTINE_LIFECYCLE_UPDATE_VERB_RE.test(action) && /\breminders?\b/i.test(action)) return true;
   return false;
 }
@@ -463,54 +525,68 @@ function matchesRoutineUpdateClause(action: string): boolean {
 /**
  * Returns true only when the user's own turn text explicitly asks to create (when `updating` is false)
  * or update/pause/resume (when `updating` is true) a proactive recurring routine, briefing, or watch.
- * Rejects one-time summaries, questions about existing briefings, and prompt-injected tool calls.
+ * Rejects read-only queries, questions, hypotheticals, explanatory requests, one-time summaries,
+ * and prompt-injected tool calls.
  */
 export function requestedRoutineSave(text: string, updating: boolean): boolean {
   const unquoted = text.replace(/["“][^"”]*["”]|`[^`]*`/g, '').trim();
   if (!unquoted || isSelfAdviceQuestion(unquoted)) return false;
-  if (ROUTINE_NEGATED_CREATE_RE.test(unquoted)) return false;
+  if (!updating && ROUTINE_NEGATED_CREATE_RE.test(unquoted)) return false;
   if (updating && ROUTINE_NEGATED_UPDATE_RE.test(unquoted)) return false;
 
   const hasOneTimeCue = ROUTINE_ONE_TIME_RE.test(unquoted);
-  const clauses = splitRequestClauses(unquoted);
+  const sentences = unquoted
+    .split(ROUTINE_SENTENCE_SPLIT_RE)
+    .map(part => part.trim())
+    .filter(Boolean);
 
-  for (let i = 0; i < clauses.length; i += 1) {
-    const clause = clauses[i];
-    if (isNegatedSaveClause(clause)) continue;
-    const action = stripSavePrefix(clause);
-    if (!action) continue;
+  for (const sentence of sentences) {
+    if (isRoutineNonMutationSentence(sentence)) continue;
+    const clauses = splitRequestClauses(sentence);
 
-    if (updating && matchesRoutineUpdateClause(action)) return true;
+    for (let i = 0; i < clauses.length; i += 1) {
+      const clause = clauses[i];
+      if (isNegatedSaveClause(clause)) continue;
+      const action = stripSavePrefix(clause);
+      if (!action) continue;
 
-    if (ROUTINE_ONE_TIME_RE.test(action)) continue;
-    if (ROUTINE_READ_EXISTING_CLAUSE_RE.test(action)) continue;
-    if (ROUTINE_SAVE_TO_NOTE_RE.test(action)) continue;
+      // Always exclude one-time, read-only, interrogative, hypothetical, and explanatory clauses
+      // BEFORE evaluating either update or create mutation intent.
+      if (ROUTINE_ONE_TIME_RE.test(action)) continue;
+      if (isRoutineNonMutationClause(action)) continue;
+      if (ROUTINE_SAVE_TO_NOTE_RE.test(action)) continue;
 
-    const targetCandidate = action.replace(ROUTINE_EXISTING_PREP_REF_RE, '').trim();
-    if (hasOneTimeCue) {
-      if (ROUTINE_STRICT_CREATE_VERB_RE.test(targetCandidate) && ROUTINE_TARGET_NOUN_RE.test(targetCandidate)) {
-        return true;
+      if (updating) {
+        if (matchesRoutineUpdateClause(action)) return true;
+        continue;
       }
-      continue;
-    }
 
-    if (ROUTINE_CREATE_VERB_RE.test(targetCandidate) && ROUTINE_TARGET_NOUN_RE.test(targetCandidate)) return true;
-    if (ROUTINE_PROACTIVE_PHRASE_RE.test(action)) return true;
-    if (ROUTINE_IMPERATIVE_WATCH_RE.test(action)) return true;
+      const targetCandidate = action.replace(ROUTINE_EXISTING_PREP_REF_RE, '').trim();
+      if (hasOneTimeCue) {
+        if (ROUTINE_STRICT_CREATE_VERB_RE.test(targetCandidate) && ROUTINE_TARGET_NOUN_RE.test(targetCandidate)) {
+          return true;
+        }
+        continue;
+      }
 
-    const hasCadence = ROUTINE_INTERVAL_CADENCE_RE.test(action) || ROUTINE_ADVERBIAL_CADENCE_RE.test(action);
-    if (hasCadence) {
-      if (ROUTINE_CADENCE_ACTION_RE.test(action)) return true;
-      const nextClause = clauses[i + 1];
-      if (
-        nextClause &&
-        !isNegatedSaveClause(nextClause) &&
-        !ROUTINE_ONE_TIME_RE.test(nextClause) &&
-        !ROUTINE_READ_EXISTING_CLAUSE_RE.test(stripSavePrefix(nextClause)) &&
-        PURE_CADENCE_CLAUSE_RE.test(action) &&
-        ROUTINE_CADENCE_ACTION_RE.test(nextClause)
-      ) {
-        return true;
+      if (ROUTINE_CREATE_VERB_RE.test(targetCandidate) && ROUTINE_TARGET_NOUN_RE.test(targetCandidate)) return true;
+      if (ROUTINE_PROACTIVE_PHRASE_RE.test(action)) return true;
+      if (ROUTINE_IMPERATIVE_WATCH_RE.test(action)) return true;
+
+      const hasCadence = ROUTINE_INTERVAL_CADENCE_RE.test(action) || ROUTINE_ADVERBIAL_CADENCE_RE.test(action);
+      if (hasCadence) {
+        if (ROUTINE_CADENCE_ACTION_RE.test(action)) return true;
+        const nextClause = clauses[i + 1];
+        if (
+          nextClause &&
+          !isNegatedSaveClause(nextClause) &&
+          !ROUTINE_ONE_TIME_RE.test(nextClause) &&
+          !isRoutineNonMutationClause(stripSavePrefix(nextClause)) &&
+          PURE_CADENCE_CLAUSE_RE.test(action) &&
+          ROUTINE_CADENCE_ACTION_RE.test(nextClause)
+        ) {
+          return true;
+        }
       }
     }
   }
@@ -531,11 +607,18 @@ export function requestedRoutineDelete(text: string): boolean {
   ) {
     return false;
   }
-  for (const clause of splitRequestClauses(unquoted)) {
-    if (isNegatedSaveClause(clause)) continue;
-    const action = stripSavePrefix(clause);
-    if (!action) continue;
-    if (ROUTINE_DELETE_VERB_RE.test(action) && ROUTINE_TARGET_NOUN_RE.test(action)) return true;
+  const sentences = unquoted
+    .split(ROUTINE_SENTENCE_SPLIT_RE)
+    .map(part => part.trim())
+    .filter(Boolean);
+  for (const sentence of sentences) {
+    if (isRoutineNonMutationSentence(sentence)) continue;
+    for (const clause of splitRequestClauses(sentence)) {
+      if (isNegatedSaveClause(clause)) continue;
+      const action = stripSavePrefix(clause);
+      if (!action || isRoutineNonMutationClause(action)) continue;
+      if (ROUTINE_DELETE_VERB_RE.test(action) && ROUTINE_TARGET_NOUN_RE.test(action)) return true;
+    }
   }
   return false;
 }

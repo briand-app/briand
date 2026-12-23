@@ -304,6 +304,7 @@ export class StateSyncScheduler {
   private currentEtag?: string;
   private stopped = false;
   private superseded = false;
+  private supersededError?: StateSyncSupersededError;
 
   constructor(
     private readonly options: StateSyncOptions & {
@@ -356,7 +357,9 @@ export class StateSyncScheduler {
   }
 
   private async performBackupOnce(): Promise<boolean> {
-    if (this.superseded) return false;
+    if (this.superseded) {
+      throw this.supersededError ?? new StateSyncSupersededError();
+    }
     const fpBefore = dirFingerprint(this.options.dir);
     try {
       const result = await backupEncryptedStateDir({
@@ -369,6 +372,7 @@ export class StateSyncScheduler {
     } catch (err) {
       if (err instanceof StateSyncSupersededError) {
         this.superseded = true;
+        this.supersededError = err;
         this.stop();
         console.warn(JSON.stringify({ event: 'state_sync_superseded', context: this.options.context }));
       }
@@ -400,8 +404,13 @@ export class StateSyncScheduler {
       this.debounceTimer = undefined;
     }
     this.pending = false;
+    if (this.superseded) {
+      throw this.supersededError ?? new StateSyncSupersededError();
+    }
     return this.serialize(async () => {
-      if (this.superseded) return;
+      if (this.superseded) {
+        throw this.supersededError ?? new StateSyncSupersededError();
+      }
       const changedDuringBackup = await this.performBackupOnce();
       if (changedDuringBackup && !this.stopped && !this.superseded) {
         this.enqueueBackup();
