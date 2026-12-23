@@ -119,6 +119,9 @@ test('a confirmed save in chat opens its collection with the saved records alrea
     content: 'Saved EXAMPLE to your watchlist.',
     conversationId: conversation.id,
     savedModules: [STOCKS_PROTOCOL_URI],
+    savedReceipts: [
+      { operationId: 'op-1', module: STOCKS_PROTOCOL_URI, path: 'watchlist', operation: 'create', status: 'saved' },
+    ],
     createdAt: date,
   });
   await page.goto('/');

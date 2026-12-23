@@ -9,7 +9,7 @@ import {
   validAttachmentId,
   type AttachmentRef,
 } from '@briand/shared/attachments';
-import { browserData, BrowserDataClient, BrowserDataError } from './enbox-client';
+import { browserData, BrowserDataClient, BrowserDataError } from './enbox';
 import { withBrowserLock } from './browser-lock';
 
 /** A file picked in the composer; `ref` is set once it is stored in the DWN. */

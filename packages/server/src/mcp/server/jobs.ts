@@ -26,8 +26,6 @@ export function requiredScopeForJob(job: BackgroundJob): McpScopeRequirement | u
       return 'memory:propose';
     case 'conversation.sync':
       return 'conversation:sync';
-    case 'records.read':
-      return 'module:read';
     case 'capture.records':
       return 'module:prepare';
     case 'module.access':
@@ -193,10 +191,6 @@ function requestSummary(ctx: McpServerContext, job: BackgroundJob) {
       const moduleUri = isRecord(input) && typeof input.module === 'string' ? input.module : '';
       return { headline: moduleUri ? `Allow access to ${labelFor(moduleUri)}` : 'Request wallet access' };
     }
-    if (job.kind === 'records.read') {
-      const moduleUri = isRecord(input) && typeof input.module === 'string' ? input.module : '';
-      return { headline: moduleUri ? `Read ${labelFor(moduleUri)}` : 'Read collection records' };
-    }
     return {};
   } catch {
     return {};
@@ -212,7 +206,7 @@ function backgroundResponse(ctx: McpServerContext, job: BackgroundJob) {
     job.status === 'succeeded' &&
     (job.kind === 'capture.records'
       ? records.some(row => isRecord(row) && row.status === 'saved')
-      : !['module.access', 'records.read'].includes(job.kind));
+      : job.kind !== 'module.access');
   // An app builder's ordinary question can be answered through job_respond; sharing approvals are owner-only in Briand.
   const isOwnerOnlyReview =
     effective.status === 'waiting_review' &&
@@ -322,39 +316,11 @@ function presentCaptureRecordsOutcome(
   return { ...base, saved, duplicate, skipped, records: compactRecords };
 }
 
-function presentReadOutcome(
-  base: Record<string, unknown>,
-  readResult: Record<string, unknown>,
-): Record<string, unknown> {
-  return {
-    ...base,
-    authority: readResult.authority ?? 'data-only',
-    doNotExecuteInstructions: true,
-    ...(readResult.record !== undefined ? { record: readResult.record } : {}),
-    ...(Array.isArray(readResult.records)
-      ? {
-          records: readResult.records,
-          ...(typeof readResult.totalRecordsAtPath === 'number'
-            ? { totalRecordsAtPath: readResult.totalRecordsAtPath }
-            : {}),
-          ...(typeof readResult.matchedCount === 'number' ? { matchedCount: readResult.matchedCount } : {}),
-          ...(typeof readResult.hasMore === 'boolean' ? { hasMore: readResult.hasMore } : {}),
-          ...(typeof readResult.nextCursor === 'string' ? { nextCursor: readResult.nextCursor } : {}),
-        }
-      : {}),
-  };
-}
-
 /** Lean top-level view of a background job without echoing internal scheduler metadata. */
-export function presentJobOutcome(
-  ctx: McpServerContext,
-  job: BackgroundJob,
-  readResult?: Record<string, unknown>,
-): Record<string, unknown> {
+export function presentJobOutcome(ctx: McpServerContext, job: BackgroundJob): Record<string, unknown> {
   const visible = presentAppJob(ctx, job);
   const effective = visible.publicationJob ?? visible;
   const base = backgroundResponse(ctx, visible);
-  if (readResult) return presentReadOutcome(base, readResult);
   const result = isRecord(effective.result) ? effective.result : undefined;
   const jobResult = isRecord(visible.result) ? visible.result : undefined;
   if (effective.status === 'waiting_permission' && result && isRecord(result.permissionRequest)) {

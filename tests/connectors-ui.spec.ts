@@ -24,13 +24,11 @@ async function setupConnectorsMock(page: Page) {
         status: 'unreviewed',
         originClass: 'agent',
         provenance: {
-          spiffeId: 'spiffe://enbox.id/owner/abc123/connector/cimd-claude.ai-11223344',
-          workloadKind: 'connector',
+          actorId: 'spiffe://enbox.id/owner/abc123/connector/cimd-claude.ai-11223344',
           originClass: 'agent',
           clientId: 'cimd-claude.ai-11223344',
           displayName: 'Claude',
           verifiedOrigin: 'https://claude.ai',
-          taintLabels: ['untrusted-external'],
           recordedAt: ts,
         },
         updatedAt: ts,
@@ -42,7 +40,6 @@ async function setupConnectorsMock(page: Page) {
     {
       entryId: 'conn-verified-claude',
       ownerDid: 'did:jwk:user',
-      parentSpiffeId: 'spiffe://enbox.id/owner/abc123/coordinator/cloud',
       spiffeId: 'spiffe://enbox.id/owner/abc123/connector/cimd-claude.ai-11223344',
       clientId: 'cimd-claude.ai-11223344',
       displayName: 'Claude',
@@ -57,7 +54,6 @@ async function setupConnectorsMock(page: Page) {
     {
       entryId: 'conn-dcr-spoof',
       ownerDid: 'did:jwk:user',
-      parentSpiffeId: 'spiffe://enbox.id/owner/abc123/coordinator/cloud',
       spiffeId: 'spiffe://enbox.id/owner/abc123/connector/dcr-9988776655443322',
       clientId: 'dcr-9988776655443322',
       displayName: 'Claude Code',
@@ -90,17 +86,6 @@ async function setupConnectorsMock(page: Page) {
             vscodeDeepLink: 'vscode:mcp/install?%7B%7D',
             claudeWebSettingsUrl: 'https://claude.ai/settings/connectors',
             chatGptWebSettingsUrl: 'https://chatgpt.com/#settings/Connectors',
-          },
-          impacts: {
-            'dcr-9988776655443322': {
-              clientId: 'dcr-9988776655443322',
-              displayName: 'Claude Code',
-              grantGeneration: 1,
-              pendingJobs: 2,
-              ownedApps: 1,
-              collectionCount: 1,
-              collections: ['https://briand.app/modules/briand/v1'],
-            },
           },
         });
         return true;
@@ -193,7 +178,7 @@ test('Connected tools panel distinguishes verified CIMD domains from unverified 
   expect(mock.revokedEntryIds).toEqual(['conn-dcr-spoof']);
 });
 
-test('Connected tools panel renders credential-free OAuth setup and warns before replacing an active Tool ID (Plan 02)', async ({
+test('Connected tools panel renders credential-free OAuth setup and SKILL.md copy actions (Plan 02)', async ({
   page,
 }) => {
   await setupConnectorsMock(page);
@@ -204,22 +189,6 @@ test('Connected tools panel renders credential-free OAuth setup and warns before
   const panel = page.getByRole('region', { name: 'Connected tools' });
   await expect(panel).toBeVisible();
 
-  // Open manual wallet enrollment and enter an active clientId -> replacement impact warning appears
-  await panel.getByRole('button', { name: /Approve new tool with Enbox Wallet/i }).click();
-  const clientIdInput = panel.getByLabel('Tool client ID');
-  await clientIdInput.fill('dcr-9988776655443322');
-
-  const warning = panel.getByTestId('connector-replacement-impact');
-  await expect(warning).toBeVisible();
-  await expect(warning).toContainText('generation v1 → v2');
-  await expect(warning).toContainText('2 pending job(s), 1 tool-owned app(s), and 1 approved collection(s)');
-  await expect(warning).toContainText('Normal OAuth token refresh keeps the same generation');
-
-  // Choosing a parallel separate Tool ID clears the replacement collision
-  await warning.getByRole('button', { name: /Use a separate parallel Tool ID instead/i }).click();
-  await expect(clientIdInput).toHaveValue('dcr-9988776655443322-2');
-  await expect(panel.getByTestId('connector-replacement-impact')).toHaveCount(0);
-
   // Public OAuth setup bar surfaces credential-free public /mcp endpoint without personal bearer tokens
   const setupBar = panel.getByTestId('public-oauth-setup-bar');
   await expect(setupBar).toBeVisible();
@@ -228,7 +197,16 @@ test('Connected tools panel renders credential-free OAuth setup and warns before
   expect(html).not.toContain('/mcp/c/');
   expect(html).not.toContain('enbox_mcp_');
 
-  // Opening a connected tool's Setup link uses the public OAuth setup bundle without calling POST /connectors/:id/token
+  // Opening a preset or connected tool's Setup link uses the public OAuth setup bundle without calling enrollment routes
+  await panel
+    .getByTestId('quick-connect-chatgpt')
+    .getByRole('button', { name: /Connect ChatGPT/ })
+    .click();
+  await expect(panel.getByTestId('connector-setup-card')).toBeVisible();
+  await expect(panel.getByTestId('connector-setup-card').getByLabel('Briand MCP URL')).toHaveValue(
+    'https://api.briand.app/mcp',
+  );
+
   const verifiedCard = panel.getByTestId('connector-card-cimd-claude.ai-11223344');
   await verifiedCard.getByRole('button', { name: 'Setup link' }).click();
   await expect(panel.getByTestId('connector-setup-card')).toBeVisible();

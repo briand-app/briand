@@ -1,7 +1,7 @@
 import { useEffect, useRef, useState, type FormEvent } from 'react';
 import { ArrowDownToLine, LoaderCircle, RefreshCw } from 'lucide-react';
 import { api, type UsageMetric, type UsageResponse } from '../api';
-import { browserData } from '../enbox-client';
+import { browserData } from '../enbox';
 import { ensureInferenceSession } from '../inference-auth';
 import { errorText } from '../shared/ui';
 import './usage.css';
@@ -35,19 +35,13 @@ export default function UsagePanel({ ownerDid }: { ownerDid: string }) {
   const [data, setData] = useState<UsageResponse | null>(null);
   const [loading, setLoading] = useState(false);
   const [error, setError] = useState('');
-  const sequence = useRef(0);
-  const owner = useRef(ownerDid);
-  owner.current = ownerDid;
   const controller = useRef<AbortController | null>(null);
   const applied = useRef<{ from: string; to: string } | undefined>(undefined);
   async function load(append = false) {
-    const expected = ownerDid;
-    const generation = ++sequence.current;
     controller.current?.abort();
     const abort = new AbortController();
     controller.current = abort;
-    const current = () =>
-      sequence.current === generation && owner.current === expected && browserData.getSnapshot().did === expected;
+    const current = () => !abort.signal.aborted && browserData.getSnapshot().did === ownerDid;
     setLoading(true);
     setError('');
     try {
@@ -59,7 +53,7 @@ export default function UsagePanel({ ownerDid }: { ownerDid: string }) {
           throw new Error('Choose a date range of up to 366 days.');
         range = { from: new Date(start).toISOString(), to: new Date(end).toISOString() };
       }
-      const enbox = await browserData.localAccess(expected);
+      const enbox = await browserData.localAccess(ownerDid);
       await ensureInferenceSession(enbox);
       if (!current()) return;
       const query = new URLSearchParams({
@@ -70,15 +64,15 @@ export default function UsagePanel({ ownerDid }: { ownerDid: string }) {
       const response = await api<UsageResponse>('/usage?' + query, { signal: abort.signal });
       if (!current()) return;
       if (
-        response.accountId !== expected ||
+        response.accountId !== ownerDid ||
         response.trackingOnly !== true ||
         !Array.isArray(response.entries) ||
-        response.entries.some(entry => entry.accountId !== expected)
+        response.entries.some(entry => entry.accountId !== ownerDid)
       )
         throw new Error('The usage report does not match the connected account.');
       applied.current = range;
       setData(previous =>
-        append && previous && previous.accountId === expected
+        append && previous && previous.accountId === ownerDid
           ? {
               ...response,
               entries: [
@@ -89,26 +83,21 @@ export default function UsagePanel({ ownerDid }: { ownerDid: string }) {
           : response,
       );
     } catch (problem) {
-      if (current() && !abort.signal.aborted) setError(errorText(problem));
+      if (current()) setError(errorText(problem));
     } finally {
       if (current()) setLoading(false);
     }
   }
   useEffect(() => {
-    setData(null);
-    applied.current = undefined;
     void load();
-    return () => {
-      sequence.current++;
-      controller.current?.abort();
-    };
+    return () => controller.current?.abort();
   }, [ownerDid]);
   function submit(event: FormEvent) {
     event.preventDefault();
     void load();
   }
   function download() {
-    if (!data || owner.current !== data.accountId) return;
+    if (!data || ownerDid !== data.accountId) return;
     const blob = new Blob([JSON.stringify({ ...data, exportScope: 'Loaded entries only' }, null, 2)], {
       type: 'application/json',
     });

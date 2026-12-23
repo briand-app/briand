@@ -16,13 +16,11 @@ export const MAX_TOTAL_ATTACHMENT_CONTEXT_CHARS = 48_000;
 export function projectMemoryContext(memory: MemoryContext): MemoryContext {
   const lengths: Record<keyof MemoryProvenance, number> = {
     protocol: 2048,
-    protocolId: 200,
     path: 500,
     recordId: 200,
     field: 500,
     conversationId: 200,
     sourceMessageId: 200,
-    sourceType: 80,
     updatedAt: 80,
     trust: 80,
     actorSpiffeId: 500,
@@ -193,10 +191,6 @@ export function buildInitialMessages(input: InferenceRequest, fullSystemPrompt: 
     input.execution === 'background' && input.resumeContext?.draft?.trim()
       ? [contextMessage('prior_turn_draft', [{ content: input.resumeContext.draft.slice(0, 24_000) }])]
       : [];
-  const routineCollectionMessages: ProviderMessage[] =
-    input.execution === 'routine' && input.routineContext?.collections !== undefined
-      ? [contextMessage('routine_collections', input.routineContext.collections)]
-      : [];
   const history: ChatMessage[] = [];
   let characters = 0;
   for (const message of input.messages.slice(-40).reverse()) {
@@ -212,7 +206,6 @@ export function buildInitialMessages(input: InferenceRequest, fullSystemPrompt: 
     ...resumeMessages,
     ...draftMessages,
     ...memoryMessages,
-    ...routineCollectionMessages,
     ...attachmentMessages,
     ...history,
   ];

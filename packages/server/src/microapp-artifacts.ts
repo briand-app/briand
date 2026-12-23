@@ -1,3 +1,4 @@
+import type { ChildProcess } from 'node:child_process';
 import { createHash, randomUUID } from 'node:crypto';
 import { mkdir, readFile, rename, rm, symlink, writeFile } from 'node:fs/promises';
 import { join } from 'node:path';
@@ -23,7 +24,7 @@ import {
   type AppRuntimeIssue,
 } from './microapps/screenshots/index.js';
 import { coalesceAbortable, type CoalescedEntry } from './app-data-sources.js';
-import { WorkerSandboxManager } from './worker-sandbox.js';
+import { executeSandboxedCommand, type UseBwrapMode } from './worker-sandbox.js';
 import { buildStoredZip } from './zip-archive.js';
 
 export class MicroAppBuildError extends Error {
@@ -41,7 +42,6 @@ const publicAssets = [
   'index.html',
   'host.js',
   'app.js',
-  'validator.js',
   'manifest.json',
   'modules.json',
   'fixtures.json',
@@ -49,9 +49,6 @@ const publicAssets = [
   'icon.svg',
 ];
 const distFiles = [...publicAssets, 'sw.js', '_headers'];
-/** Immediate predecessor 12-file production layout (SVG + PNG icon) accepted when reading stored artifacts. */
-const predecessorIconDistFiles = [...publicAssets, 'icon-192.png', 'sw.js', '_headers'];
-const acceptedStoredDistLayouts: readonly (readonly string[])[] = [distFiles, predecessorIconDistFiles];
 const templateFiles = [
   '.npmrc',
   'build.mjs',
@@ -71,13 +68,60 @@ const templateFiles = [
   'src/record-normalize.ts',
   'src/bootstrap.ts',
   'src/sw.ts',
-  'src/validator.ts',
 ];
 
 const sha = (value: string | Uint8Array) => createHash('sha256').update(value).digest('hex');
 const identifier = (value: string) => /^[a-z0-9][a-z0-9-]{8,79}$/.test(value);
 const appVersionId = (input: AppBuildPackage, runtimeFingerprint: string, fixtureDigest: string) =>
   `v-${sha(canonicalJson({ input, runtimeFingerprint, fixtureDigest })).slice(0, 40)}`;
+
+const MAX_ARTIFACT_FILE_BYTES = 12 * 1024 * 1024;
+const MAX_ARTIFACT_TOTAL_BYTES = 20 * 1024 * 1024;
+
+function verifyArtifactIntegrity(
+  raw: unknown,
+  expected: { appId: string; versionId: string; status: number; label: string; checkSizeLimits?: boolean },
+): AppArtifact {
+  const fail = (message = `${expected.label} failed integrity validation.`): never => {
+    throw new MicroAppBuildError(message, 'APP_ARTIFACT_CORRUPT', expected.status);
+  };
+  if (
+    !isRecord(raw) ||
+    !Array.isArray(raw.files) ||
+    raw.appId !== expected.appId ||
+    raw.versionId !== expected.versionId
+  ) {
+    fail(`${expected.label} is invalid or mismatched.`);
+  }
+  const artifact = raw as unknown as AppArtifact;
+  const storedPaths = new Set(artifact.files.map(file => (isRecord(file) ? file.path : undefined)));
+  if (
+    artifact.files.length !== distFiles.length ||
+    storedPaths.size !== distFiles.length ||
+    !distFiles.every(path => storedPaths.has(path))
+  ) {
+    fail();
+  }
+  let totalBytes = 0;
+  for (const file of artifact.files) {
+    if (!isRecord(file) || typeof file.data !== 'string' || typeof file.path !== 'string') fail();
+    const bytes = Buffer.from(file.data, 'base64');
+    totalBytes += bytes.length;
+    if (
+      (expected.checkSizeLimits && (bytes.length > MAX_ARTIFACT_FILE_BYTES || totalBytes > MAX_ARTIFACT_TOTAL_BYTES)) ||
+      bytes.length !== file.size ||
+      sha(bytes) !== file.sha256
+    ) {
+      fail();
+    }
+  }
+  if (
+    sha(canonicalJson(artifact.files.map(({ path, sha256, size }) => ({ path, sha256, size })))) !== artifact.digest
+  ) {
+    fail(`${expected.label} digest mismatch.`);
+  }
+  return artifact;
+}
 
 interface SourceExportInput {
   manifest: PersonalAppManifest;
@@ -310,7 +354,9 @@ export class MicroAppArtifactStore {
   constructor(
     private readonly options: {
       rootDir: string;
-      sandbox: WorkerSandboxManager;
+      useBwrap?: UseBwrapMode;
+      bwrapBinary?: string;
+      activeChildrenSink?: Set<ChildProcess>;
       templateDir?: string;
       dependencyDir?: string;
       remoteBuilderUrl?: string;
@@ -419,16 +465,9 @@ export class MicroAppArtifactStore {
     if (this.options.remoteBuilderUrl) {
       return this.buildRemotely(input, versionId, expectedCheckIds, root, buildOptions);
     }
-    const layout = this.options.sandbox.resolveLotLayout(99, 'did:jwk:generic-app-builder');
     // Each build gets an isolated workspace instead of persistent worker persona state.
     const buildRoot = join(root, `build-${randomUUID()}`);
     const workDir = join(buildRoot, 'work');
-    const isolated = {
-      ...layout,
-      lotRootDir: buildRoot,
-      workDir,
-      vaultDir: join(buildRoot, 'vault'),
-    };
     try {
       await mkdir(join(workDir, 'src'), { recursive: true, mode: 0o700 });
       const dependencyDir =
@@ -448,11 +487,14 @@ export class MicroAppArtifactStore {
       }
       if (input.requireWalletUi) buildArgs.push('--check-wallet-ui');
       await symlink(dependencyDir, join(workDir, 'node_modules'), 'dir');
-      const result = await this.options.sandbox.runLotCommand(isolated, buildArgs, {
+      const result = await executeSandboxedCommand(workDir, buildArgs, {
         timeoutMs: 60_000,
         maxOutputBytes: 32_000,
         strictMaxOutput: true,
         extraReadOnlyPaths: [dependencyDir],
+        useBwrap: this.options.useBwrap,
+        bwrapBinary: this.options.bwrapBinary,
+        activeChildrenSink: this.options.activeChildrenSink,
         signal: buildOptions?.signal,
       });
       if (result.exitCode !== 0)
@@ -465,7 +507,7 @@ export class MicroAppArtifactStore {
       for (const name of distFiles) {
         const bytes = await readFile(join(workDir, 'dist', name));
         total += bytes.length;
-        if (bytes.length > 8 * 1024 * 1024 || total > 20 * 1024 * 1024)
+        if (bytes.length > MAX_ARTIFACT_FILE_BYTES || total > MAX_ARTIFACT_TOTAL_BYTES)
           throw new MicroAppBuildError('App artifacts exceed their size limit.', 'APP_ARTIFACT_TOO_LARGE');
         files.push({ path: name, sha256: sha(bytes), size: bytes.length, data: bytes.toString('base64') });
       }
@@ -610,50 +652,13 @@ export class MicroAppArtifactStore {
         remoteVerification,
       );
     }
-    const artifact = payload.artifact;
-    const storedPaths = new Set((artifact.files ?? []).map(f => (isRecord(f) ? f.path : undefined)));
-    if (
-      artifact.appId !== input.manifest.appId ||
-      artifact.versionId !== versionId ||
-      !Array.isArray(artifact.files) ||
-      artifact.files.length !== distFiles.length ||
-      !distFiles.every(path => storedPaths.has(path))
-    ) {
-      throw new MicroAppBuildError(
-        'Remote builder returned an invalid or mismatched artifact.',
-        'APP_ARTIFACT_CORRUPT',
-        502,
-      );
-    }
-    let remoteTotal = 0;
-    for (const file of artifact.files) {
-      if (!isRecord(file) || typeof file.data !== 'string' || typeof file.path !== 'string') {
-        throw new MicroAppBuildError(
-          'Remote builder artifact failed integrity validation.',
-          'APP_ARTIFACT_CORRUPT',
-          502,
-        );
-      }
-      const bytes = Buffer.from(file.data, 'base64');
-      remoteTotal += bytes.length;
-      if (
-        bytes.length > 8 * 1024 * 1024 ||
-        remoteTotal > 20 * 1024 * 1024 ||
-        bytes.length !== file.size ||
-        sha(bytes) !== file.sha256
-      ) {
-        throw new MicroAppBuildError(
-          'Remote builder artifact failed integrity validation.',
-          'APP_ARTIFACT_CORRUPT',
-          502,
-        );
-      }
-    }
-    if (
-      sha(canonicalJson(artifact.files.map(({ path, sha256, size }) => ({ path, sha256, size })))) !== artifact.digest
-    ) {
-      throw new MicroAppBuildError('Remote builder artifact digest mismatch.', 'APP_ARTIFACT_CORRUPT', 502);
-    }
+    const artifact = verifyArtifactIntegrity(payload.artifact, {
+      appId: input.manifest.appId,
+      versionId,
+      status: 502,
+      label: 'Remote builder artifact',
+      checkSizeLimits: true,
+    });
     const sanitizedPreviews = sanitizePreviewScreenshots(artifact.previews);
     const artifactVerification = assertArtifactVerification(artifact.verification, expectedCheckIds, {
       requireWalletUi: input.requireWalletUi,
@@ -676,41 +681,20 @@ export class MicroAppArtifactStore {
   async read(appId: string, versionId: string): Promise<AppArtifact> {
     if (!identifier(appId) || !/^v-[a-f0-9]{40}$/.test(versionId))
       throw new MicroAppBuildError('App artifact not found.', 'APP_ARTIFACT_NOT_FOUND', 404);
-    let artifact: AppArtifact;
+    let raw: unknown;
     try {
-      artifact = JSON.parse(await readFile(join(this.options.rootDir, appId, versionId, 'artifact.json'), 'utf8'));
+      raw = JSON.parse(await readFile(join(this.options.rootDir, appId, versionId, 'artifact.json'), 'utf8'));
     } catch (error) {
       if ((error as NodeJS.ErrnoException).code === 'ENOENT')
         throw new MicroAppBuildError('App artifact not found.', 'APP_ARTIFACT_NOT_FOUND', 404);
       throw error;
     }
-    if (
-      !isRecord(artifact) ||
-      !Array.isArray(artifact.files) ||
-      artifact.appId !== appId ||
-      artifact.versionId !== versionId
-    )
-      throw new MicroAppBuildError('Stored app artifact failed integrity validation.', 'APP_ARTIFACT_CORRUPT', 500);
-    const storedPaths = new Set(artifact.files.map(file => (isRecord(file) ? file.path : undefined)));
-    const expectedFiles = acceptedStoredDistLayouts.find(
-      layout =>
-        artifact.files.length === layout.length &&
-        storedPaths.size === layout.length &&
-        layout.every(path => storedPaths.has(path)),
-    );
-    if (!expectedFiles)
-      throw new MicroAppBuildError('Stored app artifact failed integrity validation.', 'APP_ARTIFACT_CORRUPT', 500);
-    for (const file of artifact.files) {
-      if (!isRecord(file) || typeof file.data !== 'string' || typeof file.path !== 'string')
-        throw new MicroAppBuildError('Stored app artifact failed integrity validation.', 'APP_ARTIFACT_CORRUPT', 500);
-      const bytes = Buffer.from(file.data, 'base64');
-      if (!expectedFiles.includes(file.path) || bytes.length !== file.size || sha(bytes) !== file.sha256)
-        throw new MicroAppBuildError('Stored app artifact failed integrity validation.', 'APP_ARTIFACT_CORRUPT', 500);
-    }
-    if (
-      sha(canonicalJson(artifact.files.map(({ path, sha256, size }) => ({ path, sha256, size })))) !== artifact.digest
-    )
-      throw new MicroAppBuildError('Stored app artifact failed integrity validation.', 'APP_ARTIFACT_CORRUPT', 500);
+    const artifact = verifyArtifactIntegrity(raw, {
+      appId,
+      versionId,
+      status: 500,
+      label: 'Stored app artifact',
+    });
     if (artifact.previews !== undefined) {
       const sanitizedPreviews = sanitizePreviewScreenshots(artifact.previews);
       if (sanitizedPreviews.length) artifact.previews = sanitizedPreviews;

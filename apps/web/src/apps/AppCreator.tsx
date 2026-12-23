@@ -7,7 +7,7 @@ import { ArrowLeft, ArrowRight, Check, LoaderCircle, Sparkles } from 'lucide-rea
 import { Modal } from '../shared/ui';
 import { browserBackground } from '../background-client';
 import type { AppDraft } from '../chat/types';
-import { browserData, browserProtocols } from '../enbox-client';
+import { browserData, browserProtocols } from '../enbox';
 import { errorText } from '../shared/ui';
 import { withApprovalReason } from '../wallet-approval';
 import { AppCreatorEditForm } from './AppCreatorEditForm';

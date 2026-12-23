@@ -13,7 +13,6 @@ export interface PurgePreviewInput {
   };
   memories: readonly MemoryRecord[];
   messages?: readonly { id: string; conversationId?: string }[];
-  runs?: readonly { id: string; conversationId?: string; recalledMemoryIds?: string[] }[];
   indexChunkCountByRecordId?: ReadonlyMap<string, number>;
 }
 
@@ -28,7 +27,6 @@ export interface PurgePreviewPlan {
   derivedMemoryIds: string[];
   allMemoryIds: string[];
   messageIds: string[];
-  runIds: string[];
   indexSourceIds: string[];
   estimatedIndexPassages: number;
   summaryText: string;
@@ -98,11 +96,9 @@ export async function filterPurgedMemories<
 export function computePurgePreview(input: PurgePreviewInput): PurgePreviewPlan {
   const normalizedMemories = input.memories.map(item => normalizeMemoryRecord(item));
   const messages = input.messages ?? [];
-  const runs = input.runs ?? [];
 
   const purgedConversationIds = new Set<string>();
   const purgedMessageIds = new Set<string>();
-  const purgedRunIds = new Set<string>();
   const primaryMemoryIds = new Set<string>();
   const derivedMemoryIds = new Set<string>();
 
@@ -111,11 +107,6 @@ export function computePurgePreview(input: PurgePreviewInput): PurgePreviewPlan 
     for (const msg of messages) {
       if (msg.conversationId === input.target.id) {
         purgedMessageIds.add(msg.id);
-      }
-    }
-    for (const run of runs) {
-      if (run.conversationId === input.target.id) {
-        purgedRunIds.add(run.id);
       }
     }
     for (const mem of normalizedMemories) {
@@ -197,7 +188,6 @@ export function computePurgePreview(input: PurgePreviewInput): PurgePreviewPlan 
     derivedMemoryIds: [...derivedMemoryIds],
     allMemoryIds: [...allPurgedMemoryIds],
     messageIds: [...purgedMessageIds],
-    runIds: [...purgedRunIds],
     indexSourceIds,
     estimatedIndexPassages,
     summaryText,

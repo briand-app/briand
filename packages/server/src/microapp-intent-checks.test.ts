@@ -13,7 +13,6 @@ import { MicroAppArtifactStore } from './microapp-artifacts.js';
 import { evaluateExpectation } from './microapps/intent-checks/expectations.js';
 import { runAppIntentChecks } from './microapps/intent-checks/index.js';
 import { captureAppPreviewsWithReport, closeWithTimeout } from './microapps/screenshots/index.js';
-import { WorkerSandboxManager } from './worker-sandbox.js';
 
 function createBaseTasksBuildPackage(): AppBuildPackage {
   const bundle = findModule('tasks')!.bundle;
@@ -80,7 +79,7 @@ test('intent checks verify demo-store writes independently of dom_changed and di
     // against one shared Chromium instance with skipScreenshots: true.
     const buildStore = new MicroAppArtifactStore({
       rootDir: join(baseDir, 'artifacts'),
-      sandbox: new WorkerSandboxManager({ lotsBaseDir: join(baseDir, 'sandbox'), useBwrap: false }),
+      useBwrap: false,
       capturePreviews: false,
     });
     const distCache = new Map<string, string>();

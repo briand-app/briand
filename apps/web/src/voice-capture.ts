@@ -478,6 +478,64 @@ export function stopRecorderToBlob(
   });
 }
 
+/** Shared adaptive dual-threshold hysteresis VAD tracker for dictation and Voice Mode. */
+export class HysteresisVad {
+  noiseFloor = 0.005;
+  speechDetected = false;
+  speechFrame = false;
+  private candidateSince = 0;
+  private startedAt = 0;
+  private lastVoiceAt = 0;
+
+  constructor(
+    private readonly onsetHoldMs: number,
+    private readonly minSpeechMs: number,
+    private readonly silenceHangoverMs: number,
+    private readonly maxTurnMs?: number,
+  ) {}
+
+  resetSpeech() {
+    this.candidateSince = this.startedAt = this.lastVoiceAt = 0;
+    this.speechDetected = this.speechFrame = false;
+  }
+
+  clearCandidate() {
+    this.candidateSince = 0;
+  }
+
+  update(now: number, rms: number, speechBandActive: boolean, detectSpeech = true) {
+    const onset = rms >= Math.max(0.012, this.noiseFloor * 2.5) && speechBandActive;
+    const sustain = rms >= Math.max(0.007, this.noiseFloor * 1.7);
+    this.speechFrame = this.speechDetected ? sustain : onset;
+    if (!this.speechDetected) {
+      if (!onset) {
+        this.noiseFloor = this.noiseFloor * 0.97 + Math.min(0.025, rms) * 0.03;
+        this.candidateSince = 0;
+        return 'idle' as const;
+      }
+      if (!detectSpeech) return 'none' as const;
+      if (!this.candidateSince) this.candidateSince = now;
+      else if (now - this.candidateSince >= this.onsetHoldMs) {
+        this.speechDetected = true;
+        this.startedAt = this.candidateSince;
+        this.lastVoiceAt = now;
+        return 'started' as const;
+      }
+      return 'none' as const;
+    }
+    if (!detectSpeech) return 'none' as const;
+    if (sustain) this.lastVoiceAt = now;
+    const spoken = now - this.startedAt;
+    if (
+      (spoken >= this.minSpeechMs && now - this.lastVoiceAt >= this.silenceHangoverMs) ||
+      (this.maxTurnMs !== undefined && spoken >= this.maxTurnMs)
+    ) {
+      return 'commit' as const;
+    }
+    return 'speech' as const;
+  }
+}
+
 export async function startVoiceCapture(options: StartVoiceCaptureOptions = {}): Promise<VoiceCaptureSession> {
   const chunks: Blob[] = [];
   const startedAt = Date.now();
@@ -485,20 +543,8 @@ export async function startVoiceCapture(options: StartVoiceCaptureOptions = {}):
   let cancelled = false;
   let maxTimer: ReturnType<typeof setTimeout> | undefined;
   let peakRms = 0;
-
-  // Adaptive dual-threshold hysteresis VAD for live PCM streaming & pause-to-submit.
-  // Recording PCM from sample 0 guarantees opening syllables are never clipped;
-  // a lower sustain threshold prevents soft syllables / sibilants from tripping pause mid-sentence.
-  const silenceHangoverMs = options.silenceHangoverMs ?? 2_000;
-  const minSpeechMs = options.minSpeechMs ?? 350;
-  const SPEECH_ONSET_HOLD_MS = 120;
-  let noiseFloor = 0.005;
-  let speechCandidateSince = 0;
-  let speechDetected = false;
-  let speechStartedAt = 0;
-  let lastVoiceAt = 0;
-  let currentSpeechFrame = false;
   let pauseTriggered = false;
+  const vad = new HysteresisVad(120, options.minSpeechMs ?? 350, options.silenceHangoverMs ?? 2_000);
 
   const mic = await createMicMonitor({
     unsupportedMessage: 'Voice dictation is not supported in this browser.',
@@ -508,45 +554,21 @@ export async function startVoiceCapture(options: StartVoiceCaptureOptions = {}):
     ...(options.onPcm16k
       ? {
           onPcm16k: (pcm16k: Float32Array) => {
-            if (stopped || cancelled) return;
-            options.onPcm16k?.(pcm16k, speechDetected && currentSpeechFrame);
+            if (!stopped && !cancelled) options.onPcm16k?.(pcm16k, vad.speechDetected && vad.speechFrame);
           },
         }
       : {}),
     onFrame: ({ now, rms, visualLevel, speechBandActive }) => {
       if (rms > peakRms) peakRms = rms;
       options.onLevel?.(visualLevel);
-
-      const onsetThreshold = Math.max(0.012, noiseFloor * 2.5);
-      const sustainThreshold = Math.max(0.007, noiseFloor * 1.7);
-      const isSpeechOnset = rms >= onsetThreshold && speechBandActive;
-      const isSpeechSustain = rms >= sustainThreshold;
-      currentSpeechFrame = speechDetected ? isSpeechSustain : isSpeechOnset;
-
-      if (!stopped && !cancelled && !pauseTriggered) {
-        if (!speechDetected) {
-          if (!isSpeechOnset) {
-            noiseFloor = noiseFloor * 0.97 + Math.min(0.025, rms) * 0.03;
-            speechCandidateSince = 0;
-          } else if (speechCandidateSince === 0) {
-            speechCandidateSince = now;
-          } else if (now - speechCandidateSince >= SPEECH_ONSET_HOLD_MS) {
-            speechDetected = true;
-            speechStartedAt = speechCandidateSince;
-            lastVoiceAt = now;
-            options.onVadTick?.(true);
-          }
-        } else {
-          if (isSpeechSustain) lastVoiceAt = now;
-          options.onVadTick?.(isSpeechSustain);
-          if (
-            options.onSilencePause &&
-            now - speechStartedAt >= minSpeechMs &&
-            now - lastVoiceAt >= silenceHangoverMs
-          ) {
-            pauseTriggered = true;
-            options.onSilencePause();
-          }
+      if (stopped || cancelled || pauseTriggered) return;
+      const event = vad.update(now, rms, speechBandActive);
+      if (event === 'started') options.onVadTick?.(true);
+      else if (event === 'speech' || event === 'commit') {
+        options.onVadTick?.(vad.speechFrame);
+        if (event === 'commit' && options.onSilencePause) {
+          pauseTriggered = true;
+          options.onSilencePause();
         }
       }
     },

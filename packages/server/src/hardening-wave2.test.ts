@@ -496,7 +496,7 @@ test('POST /api/entitlements/redeem awaits onStateFlush before responding', asyn
       body: '{}',
     });
     const challenge = await challengeRes.json();
-    const association = await syntheticAccountGrant(did);
+    const association = await syntheticAccountGrant(did, { management: true });
     const proof = await syntheticAccountProof(challenge, did, association, async data =>
       sign(null, data, keys.privateKey),
     );

@@ -1,10 +1,10 @@
-import { useCallback, useEffect, useRef, useState, type FormEvent } from 'react';
+import { useCallback, useEffect, useState, type FormEvent } from 'react';
 import { Bell, Check, Clock, ExternalLink, LoaderCircle, Play, Plus, Trash2 } from 'lucide-react';
 import type { RoutineBriefing, RoutineCadence, RoutineDefinition, RoutineKind } from '@briand/shared/routines';
 import { safeWebSourceUrl } from '@briand/shared/web-sources';
 import { backgroundApi } from '../background-client';
 import { watchChanges } from '../change-stream';
-import { browserData } from '../enbox-client';
+import { browserData } from '../enbox';
 import { fetchPushConfig, getPushPermissionState, isWebPushSupported, subscribeToWebPush } from '../push-client';
 import { MarkdownContent } from '../shared/markdown';
 import { errorText } from '../shared/ui';
@@ -68,121 +68,88 @@ export function RoutinesPanel({
   const [pushBusy, setPushBusy] = useState(false);
   const [pushNotice, setPushNotice] = useState('');
 
-  const mountedRef = useRef(true);
-  const ownerRef = useRef(ownerDid);
-  ownerRef.current = ownerDid;
-  const loadGenRef = useRef(0);
-  const aliveOwner = useCallback(
-    (expected: string | undefined) =>
-      Boolean(
-        expected && mountedRef.current && ownerRef.current === expected && browserData.getSnapshot().did === expected,
-      ),
-    [],
-  );
-
-  useEffect(() => {
-    mountedRef.current = true;
-    return () => {
-      mountedRef.current = false;
-      loadGenRef.current++;
-    };
-  }, []);
+  const isCurrentOwner = () => Boolean(ownerDid && browserData.getSnapshot().did === ownerDid);
 
   const load = useCallback(async () => {
     if (!connected || !ownerDid) return;
-    const expected = ownerDid;
-    const gen = ++loadGenRef.current;
-    const isCurrent = () => loadGenRef.current === gen && aliveOwner(expected);
     try {
       const res = await backgroundApi<{
         routines: RoutineDefinition[];
         briefings: RoutineBriefing[];
         unreadCount: number;
       }>('/routines');
-      if (!isCurrent()) return;
+      if (browserData.getSnapshot().did !== ownerDid) return;
       setRoutines(res.routines);
       setBriefings(res.briefings);
       onUnreadChange?.(res.unreadCount);
       setError('');
     } catch (err) {
-      if (isCurrent()) setError(errorText(err));
+      if (browserData.getSnapshot().did === ownerDid) setError(errorText(err));
     } finally {
-      if (isCurrent()) setLoading(false);
+      if (browserData.getSnapshot().did === ownerDid) setLoading(false);
     }
-  }, [connected, ownerDid, onUnreadChange, aliveOwner]);
+  }, [connected, ownerDid, onUnreadChange]);
 
   useEffect(() => {
-    loadGenRef.current++;
-    setRoutines([]);
-    setBriefings([]);
-    setError('');
-    setPushVapidKey('');
-    setPushCount(0);
-    setPushNotice('');
-    setBusy('');
-    setPushBusy(false);
     if (!connected || !ownerDid) {
       setLoading(false);
       return;
     }
-    setLoading(true);
     let active = true;
+    setLoading(true);
     void load();
     void fetchPushConfig()
       .then(cfg => {
-        if (!active || !aliveOwner(ownerDid)) return;
+        if (!active || browserData.getSnapshot().did !== ownerDid) return;
         setPushVapidKey(cfg.vapidPublicKey);
         setPushCount(cfg.subscriptions.length);
       })
       .catch(() => {});
     const unwatch = watchChanges(ownerDid, 'routines', () => {
-      if (active && aliveOwner(ownerDid)) void load();
+      if (active) void load();
     });
     return () => {
       active = false;
       unwatch();
     };
-  }, [connected, ownerDid, load, aliveOwner]);
+  }, [connected, ownerDid, load]);
 
   const showPushBanner =
     isWebPushSupported() && getPushPermissionState() !== 'denied' && Boolean(pushVapidKey) && pushCount === 0;
 
   async function enablePush() {
-    const expected = ownerDid;
-    if (!pushVapidKey || !aliveOwner(expected)) return;
+    if (!pushVapidKey || !isCurrentOwner()) return;
     setPushBusy(true);
     setError('');
     setPushNotice('');
     try {
       await subscribeToWebPush(pushVapidKey);
-      if (!aliveOwner(expected)) return;
+      if (!isCurrentOwner()) return;
       setPushCount(1);
       setPushNotice('Notifications enabled for this device.');
     } catch (err) {
-      if (aliveOwner(expected)) setError(errorText(err));
+      if (isCurrentOwner()) setError(errorText(err));
     } finally {
-      if (mountedRef.current && ownerRef.current === expected) setPushBusy(false);
+      setPushBusy(false);
     }
   }
 
   async function act(key: string, work: () => Promise<unknown>) {
-    const expected = ownerDid;
-    if (!aliveOwner(expected)) return;
+    if (!isCurrentOwner()) return;
     setBusy(key);
     setError('');
     try {
       await work();
-      if (aliveOwner(expected)) await load();
+      if (isCurrentOwner()) await load();
     } catch (err) {
-      if (aliveOwner(expected)) setError(errorText(err));
+      if (isCurrentOwner()) setError(errorText(err));
     } finally {
-      if (mountedRef.current && ownerRef.current === expected) setBusy('');
+      setBusy('');
     }
   }
 
   function createRoutine(event: FormEvent) {
     event.preventDefault();
-    const expected = ownerDid;
     return act('create', async () => {
       await backgroundApi('/routines', {
         method: 'POST',
@@ -200,7 +167,7 @@ export function RoutinesPanel({
           enabled: true,
         }),
       });
-      if (!aliveOwner(expected)) return;
+      if (!isCurrentOwner()) return;
       setName('');
       setPrompt('');
       setCreating(false);

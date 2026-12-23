@@ -171,7 +171,7 @@ describe('account overview & Any-DWN storage inspection', () => {
     const keys = generateKeyPairSync('ed25519');
     const publicJwk = keys.publicKey.export({ format: 'jwk' });
     const delegateDid = 'did:jwk:' + Buffer.from(JSON.stringify(publicJwk)).toString('base64url');
-    const association = await syntheticAccountGrant(delegateDid);
+    const association = await syntheticAccountGrant(delegateDid, { management: true });
     const ownerDid = association.ownerDid;
     fleetLedger.ensureMachine(ownerDid, { machineId: 'vm-1', volumeId: 'vol-1', region: 'wnam', tier: 'starter' });
 

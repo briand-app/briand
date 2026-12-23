@@ -3,12 +3,7 @@ import { mkdir, mkdtemp, rm } from 'node:fs/promises';
 import { tmpdir } from 'node:os';
 import { join } from 'node:path';
 import test from 'node:test';
-import {
-  compileWorkerSeccompBpf,
-  detectBubblewrapAvailable,
-  executeWorkerLotCommand,
-  resolveWorkerLotLayout,
-} from './worker-sandbox.js';
+import { compileWorkerSeccompBpf, detectBubblewrapAvailable, executeSandboxedCommand } from './worker-sandbox.js';
 
 const AUDIT_ARCH_X86_64 = 0xc000003e;
 const AUDIT_ARCH_AARCH64 = 0xc00000b7;
@@ -125,7 +120,7 @@ test('compileWorkerSeccompBpf generates valid x64 and arm64 cBPF filters blockin
   }
 });
 
-test('executeWorkerLotCommand attaches live kernel SECCOMP_MODE_FILTER (--seccomp 3) inside bubblewrap', async t => {
+test('executeSandboxedCommand attaches live kernel SECCOMP_MODE_FILTER (--seccomp 3) inside bubblewrap', async t => {
   const bwrapAvailable = await detectBubblewrapAvailable();
   if (!bwrapAvailable) {
     t.skip('bubblewrap with unprivileged user namespaces is not available on this host');
@@ -134,11 +129,11 @@ test('executeWorkerLotCommand attaches live kernel SECCOMP_MODE_FILTER (--seccom
 
   const baseDir = await mkdtemp(join(tmpdir(), 'enbox-seccomp-lot-'));
   try {
-    const layout = resolveWorkerLotLayout(baseDir, 1, 'did:jwk:seccomp-test-worker');
-    await mkdir(layout.workDir, { recursive: true });
+    const workDir = join(baseDir, 'work');
+    await mkdir(workDir, { recursive: true });
 
     // Read /proc/self/status inside the bwrap container to verify kernel Seccomp: 2 (SECCOMP_MODE_FILTER)
-    const res = await executeWorkerLotCommand(layout, ['cat', '/proc/self/status'], {
+    const res = await executeSandboxedCommand(workDir, ['cat', '/proc/self/status'], {
       useBwrap: 'required',
       timeoutMs: 5_000,
     });

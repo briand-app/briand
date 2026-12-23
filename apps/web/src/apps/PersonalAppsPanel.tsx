@@ -1,30 +1,19 @@
 import { useCallback, useEffect, useRef, useState } from 'react';
-import {
-  Download,
-  ExternalLink,
-  LoaderCircle,
-  Pencil,
-  Plus,
-  QrCode,
-  RefreshCw,
-  Trash2,
-  UploadCloud,
-} from 'lucide-react';
+import { Download, LoaderCircle, Pencil, Plus, RefreshCw, Trash2, UploadCloud } from 'lucide-react';
 import { APPS_PROTOCOL_URI } from '@briand/shared/workspace-protocol';
 import type { PersonalApp, PersonalAppVersion } from '@briand/shared/personal-apps';
 import type { BackgroundJob } from '@briand/shared/background-jobs';
-import { browserProtocols, browserData } from '../enbox-client';
+import { browserProtocols, browserData } from '../enbox';
 import { apiCredentials, apiUrl, authHeaders } from '../api';
 import { backgroundApi, browserBackground } from '../background-client';
 import { httpsHostname } from '../format';
 import { ensureGatewaySession, retrySignInNow } from '../inference-auth';
 import { BriandMark } from '../shared/BriandMark';
 import { appLibraryStatus, describeVerification } from '../job-progress';
-import AppPreview from './AppPreview';
+import AppLiveFrame from './AppLiveFrame';
 import { AppBuildCard } from './ContextApp';
 import AppCreator, { draftFromApp, type AppDraft } from './AppCreator';
-import ShareAppDialog, { buildShareAppUrls, useShareAppDialog } from './ShareAppDialog';
-import { mergeJobs, watchChanges } from '../change-stream';
+import ShareAppDialog, { PublishedAppLinks, buildShareAppUrls, useShareAppDialog } from './ShareAppDialog';
 import { refreshSharedApps, useSharedApps } from '../workspace-stores';
 import { withApprovalReason } from '../wallet-approval';
 import { InitialTile, Modal, errorCodeOf, errorText, isEntitlementErrorCode } from '../shared/ui';
@@ -33,11 +22,15 @@ import './apps.css';
 export default function PersonalAppsPanel({
   connected,
   ownerDid,
+  jobs,
+  onReloadJobs,
   onConnect,
   onOpenSettings,
 }: {
   connected: boolean;
   ownerDid?: string;
+  jobs: BackgroundJob[];
+  onReloadJobs(): void;
   onConnect(): void;
   onOpenSettings?(): void;
 }) {
@@ -46,7 +39,6 @@ export default function PersonalAppsPanel({
   const accessRequired = sharedApps.accessRequired;
   const loading = !sharedApps.loaded;
   const [modules, setModules] = useState<Array<{ protocol: string; label: string }>>([]);
-  const [jobs, setJobs] = useState<BackgroundJob[]>([]);
   const [actionError, setActionError] = useState('');
   const [actionErrorCode, setActionErrorCode] = useState<string | undefined>();
   const error = actionError || sharedApps.error;
@@ -97,27 +89,11 @@ export default function PersonalAppsPanel({
   const [versions, setVersions] = useState<Array<Omit<PersonalAppVersion, 'source'>>>([]);
   const [previewVersion, setPreviewVersion] = useState<string>();
 
-  const refreshJobs = useCallback(async () => {
-    if (!connected || !ownerDid) return;
-    try {
-      const work = await browserBackground.jobs();
-      if (browserData.getSnapshot().did !== ownerDid) return;
-      setJobs(previous =>
-        mergeJobs(
-          previous.filter(job => work.some(item => item.id === job.id)),
-          work,
-        ),
-      );
-    } catch {
-      /* errors surface through sharedApps */
-    }
-  }, [connected, ownerDid]);
-
   const refresh = useCallback(async () => {
     if (!connected || !ownerDid) return undefined;
-    const [freshState] = await Promise.all([refreshSharedApps(ownerDid), refreshJobs()]);
-    return freshState;
-  }, [connected, ownerDid, refreshJobs]);
+    onReloadJobs();
+    return refreshSharedApps(ownerDid);
+  }, [connected, ownerDid, onReloadJobs]);
 
   useEffect(() => {
     if (!sharedApps.loaded || sharedApps.error) return;
@@ -150,19 +126,6 @@ export default function PersonalAppsPanel({
       active = false;
     };
   }, [connected, ownerDid]);
-  // Stay current with live background build/publish job updates (apps SSE is owned by useSharedApps).
-  useEffect(() => {
-    void refreshJobs();
-    if (!connected || !ownerDid) return;
-    return watchChanges(ownerDid, 'jobs', detail => {
-      const pushed = detail?.jobs;
-      if (!pushed) {
-        void refreshJobs();
-        return;
-      }
-      setJobs(previous => mergeJobs(previous, pushed));
-    });
-  }, [refreshJobs, connected, ownerDid]);
   useEffect(() => {
     if (!selected) {
       setVersions([]);
@@ -471,17 +434,12 @@ export default function PersonalAppsPanel({
                           <RefreshCw size={14} aria-hidden="true" /> Rebuild with new fields
                         </button>
                       )}
-                      {url && (
-                        <a className="button primary" href={url} target="_blank" rel="noopener noreferrer">
-                          Open app <ExternalLink size={14} />
-                        </a>
-                      )}
-                      {url && app.publishedVersion && buildShareAppUrls(url) && (
-                        <button type="button" className="button secondary" onClick={() => void openShare(app)}>
-                          <QrCode size={14} aria-hidden="true" />{' '}
-                          {hasNewPreview ? 'Share published version' : 'Share app'}
-                        </button>
-                      )}
+                      <PublishedAppLinks
+                        url={url}
+                        canShare={Boolean(url && app.publishedVersion && buildShareAppUrls(url))}
+                        hasNewerDraft={hasNewPreview}
+                        onShare={() => void openShare(app)}
+                      />
                       {app.currentVersion ? (
                         <button
                           className={url && !hasNewPreview ? 'button secondary' : 'button primary'}
@@ -580,24 +538,14 @@ export default function PersonalAppsPanel({
                 selected.publishedUrl?.startsWith('https://')
               ) {
                 return (
-                  <>
-                    <a
-                      className="button primary"
-                      href={selected.publishedUrl}
-                      target="_blank"
-                      rel="noopener noreferrer"
-                    >
-                      Open app <ExternalLink size={14} />
-                    </a>
-                    {buildShareAppUrls(selected.publishedUrl) && (
-                      <button type="button" className="button secondary" onClick={() => void openShare(selected)}>
-                        <QrCode size={14} aria-hidden="true" />{' '}
-                        {selected.currentVersion && selected.currentVersion !== selected.publishedVersion
-                          ? 'Share published version'
-                          : 'Share app'}
-                      </button>
+                  <PublishedAppLinks
+                    url={selected.publishedUrl}
+                    canShare={Boolean(buildShareAppUrls(selected.publishedUrl))}
+                    hasNewerDraft={Boolean(
+                      selected.currentVersion && selected.currentVersion !== selected.publishedVersion,
                     )}
-                  </>
+                    onShare={() => void openShare(selected)}
+                  />
                 );
               }
               const blocked = activeStatus === 'failed' || activeStatus === 'unavailable';
@@ -680,12 +628,13 @@ export default function PersonalAppsPanel({
             );
           })()}
           {previewVersion ? (
-            <AppPreview
+            <AppLiveFrame
               appId={selected.appId}
               versionId={previewVersion}
               appName={selected.name}
               publishedUrl={selected.publishedUrl}
               versionIsPublished={Boolean(selected.publishedUrl && selected.publishedVersion === previewVersion)}
+              layout="modal"
             />
           ) : (
             !previewError && (
@@ -720,18 +669,7 @@ export default function PersonalAppsPanel({
         </Modal>
       )}
       {sharingApp && ownerDid && sharingApp.publishedUrl && (
-        <ShareAppDialog
-          ownerDid={ownerDid}
-          appName={sharingApp.name}
-          publishedUrl={sharingApp.publishedUrl}
-          supportsDemo={(sharingApp.manifest.runtimeVersion ?? 1) >= 1}
-          hasNewerDraft={Boolean(
-            sharingApp.publishedVersion &&
-              sharingApp.currentVersion &&
-              sharingApp.publishedVersion !== sharingApp.currentVersion,
-          )}
-          onClose={closeShare}
-        />
+        <ShareAppDialog ownerDid={ownerDid} app={sharingApp} onClose={closeShare} />
       )}
       {confirmDelete && (
         <Modal

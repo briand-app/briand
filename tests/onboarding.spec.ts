@@ -18,7 +18,6 @@ async function setupOnboardingFixture(
     onWalletConnect?: () => Promise<void>;
     walletConnectError?: string;
     onBackgroundSession?: () => Promise<void>;
-    entitlements?: unknown;
     overview?: unknown;
     inferError?: { status: number; body: unknown };
   } = {},
@@ -38,10 +37,6 @@ async function setupOnboardingFixture(
     onRoute: async ({ path, method, body, json }) => {
       if (path === '/api/account/overview') {
         await (options.overview ? json(options.overview) : json({ error: 'Not found' }, 404));
-        return true;
-      }
-      if (path === '/api/entitlements') {
-        await (options.entitlements ? json(options.entitlements) : json({ error: 'Not found' }, 404));
         return true;
       }
       if (path === '/__dwn-test/wallet/connect') {
@@ -867,7 +862,7 @@ test('recovers from temporary workspace setup failure, releases busy controls, a
     return route.fallback();
   });
 
-  // Override /api/background/session (including ?state=1) to fail until user clicks Retry connection
+  // Override /api/background/session to fail until user clicks Retry connection
   await page.route(
     url => url.pathname === '/api/background/session',
     async route => {

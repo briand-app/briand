@@ -497,7 +497,6 @@ test('DelegatedConnectorMcpStore enforces strict least-privilege on readProfile 
       getConnectorEntry: () => ({
         entryId: 'conn-1',
         ownerDid,
-        parentSpiffeId: 'spiffe://enbox.id/coord',
         spiffeId: 'spiffe://enbox.id/conn',
         clientId: 'conn-1',
         displayName: 'Old Tool',

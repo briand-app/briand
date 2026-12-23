@@ -1,4 +1,4 @@
-import { validateSpiffeActorProvenance, type SpiffeActorProvenance } from '../capability-contract.js';
+import type { ActorProvenance } from '../capability-contract.js';
 import { detectCredentialLeak } from './credentials.js';
 import {
   MEMORY_ARCHIVE_REASON_SET,
@@ -94,10 +94,13 @@ function resolveKind(kind: unknown, category: unknown): MemoryKind {
   return 'fact';
 }
 
-function resolveOriginClass(originClass: unknown, validProvenance?: SpiffeActorProvenance): MemoryOriginClass {
-  if (MEMORY_ORIGIN_CLASS_SET.has(originClass as MemoryOriginClass)) return originClass as MemoryOriginClass;
-  if (validProvenance) return validProvenance.originClass;
-  return 'user';
+function normalizeProvenance(raw: unknown): ActorProvenance | undefined {
+  if (!raw || typeof raw !== 'object' || Array.isArray(raw)) return undefined;
+  const prov = raw as Partial<ActorProvenance>;
+  const actorId = typeof prov.actorId === 'string' ? prov.actorId.trim() : '';
+  return actorId && MEMORY_ORIGIN_CLASS_SET.has(prov.originClass as MemoryOriginClass)
+    ? { ...prov, actorId, originClass: prov.originClass as MemoryOriginClass }
+    : undefined;
 }
 
 export function sanitizeMemoryKeywords(raw: unknown): string[] | undefined {
@@ -122,15 +125,16 @@ export function sanitizeMemoryKeywords(raw: unknown): string[] | undefined {
 }
 
 /** Normalizes legacy flat memory records seamlessly into confirmed user memories
- * while validating bitemporal, evidence, consolidation, and SPIFFE provenance fields. */
+ * while validating bitemporal, evidence, consolidation, and provenance fields. */
 export function normalizeMemoryRecord<T extends MemoryRecord>(record: T): NormalizedMemoryRecord<T> {
   const resolvedKind = resolveKind(record.kind, record.category);
   const resolvedStatus: MemoryStatus = MEMORY_STATUS_SET.has(record.status as MemoryStatus)
     ? (record.status as MemoryStatus)
     : 'confirmed';
-  const validProvenance =
-    record.provenance && validateSpiffeActorProvenance(record.provenance).valid ? record.provenance : undefined;
-  const resolvedOrigin = resolveOriginClass(record.originClass, validProvenance);
+  const validProvenance = normalizeProvenance(record.provenance);
+  const resolvedOrigin: MemoryOriginClass = MEMORY_ORIGIN_CLASS_SET.has(record.originClass as MemoryOriginClass)
+    ? (record.originClass as MemoryOriginClass)
+    : (validProvenance?.originClass ?? 'user');
 
   const slotKey = normalizeSlotKey(record.slotKey);
   const evidence = sanitizeEvidence(

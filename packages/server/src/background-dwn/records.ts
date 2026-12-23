@@ -1,6 +1,5 @@
 import { DwnInterface } from '@enbox/agent';
 import type { Enbox } from '@enbox/api';
-import type { RecordsDeleteMessage } from '@enbox/dwn-sdk-js';
 import type {
   BackgroundDataOperation,
   BackgroundDataRecord,
@@ -10,15 +9,9 @@ import { canonicalJson, isRecord, protocolPaths, type ProtocolBundle } from '@br
 import { hasCurrentModuleGrants } from '../mcp/stores/index.js';
 import { isCrdtDeltaPath } from '../mcp/record-cursor.js';
 import { validateImportedSchema } from '../schema-validation.js';
-import {
-  currentWriteGrant,
-  decodeRecordEnvelope,
-  importOwnerDefinitions,
-  publishAudienceControls,
-  readVersion,
-} from './dwn-helpers.js';
+import { decodeRecordEnvelope, importOwnerDefinitions, publishAudienceControls, readVersion } from './dwn-helpers.js';
 import { executeOutboxWrite } from './outbox.js';
-import { BackgroundDwnError, digest, preparedMessageDelegateDid, remoteError, type OutboxContext } from './types.js';
+import { BackgroundDwnError, digest, remoteError, type OutboxContext } from './types.js';
 
 type ModuleOperation = Extract<
   BackgroundDataOperation,
@@ -109,102 +102,20 @@ async function removeRecord(
   assertActive: () => void,
 ): Promise<BackgroundDataResult> {
   const { sourceJobId, ...semantic } = op;
-  const hash = digest(canonicalJson(semantic));
-  if (sourceJobId) {
-    ctx.db
-      .prepare('INSERT OR IGNORE INTO background_dwn_job_operations(job_id,operation_id) VALUES(?,?)')
-      .run(sourceJobId, op.operationId);
-  }
-  let prepared = ctx.db.prepare('SELECT * FROM background_dwn_deletes WHERE operation_id=?').get(op.operationId) as
-    | { digest: string; message_json: string; committed: number; delegate_did?: string | null }
-    | undefined;
-  if (prepared && prepared.digest !== hash) {
-    throw new BackgroundDwnError(
-      'This operation key was already used for different data.',
-      'BACKGROUND_OPERATION_CONFLICT',
-      409,
-    );
-  }
-  const delegatedGrant = await currentWriteGrant(enbox, op.module, op.path, DwnInterface.RecordsDelete);
-  if (prepared?.committed) return { deleted: true, recordId: op.recordId };
-  const preparedDelegate = prepared ? preparedMessageDelegateDid(prepared) : undefined;
-  if (
-    prepared &&
-    !prepared.committed &&
-    preparedDelegate &&
-    enbox.delegateDid &&
-    preparedDelegate !== enbox.delegateDid
-  ) {
-    const observedBefore = await readVersion(enbox, op.recordId, op.module, op.path);
-    if (!observedBefore) {
-      assertActive();
-      ctx.db
-        .prepare("UPDATE background_dwn_deletes SET committed=1,message_json='' WHERE operation_id=?")
-        .run(op.operationId);
-      return { deleted: true, recordId: op.recordId };
-    }
-    ctx.db.prepare('DELETE FROM background_dwn_deletes WHERE operation_id=? AND committed=0').run(op.operationId);
-    prepared = undefined;
-  }
-  const current = await readVersion(enbox, op.recordId, op.module, op.path);
-  if (current && current.cid !== op.expectedDataCid) {
-    throw new BackgroundDwnError(
-      'This record changed after the captured save. Review its latest version before undoing.',
-      'BACKGROUND_RECORD_CONFLICT',
-      409,
-    );
-  }
-  if (!prepared) {
-    if (!current) {
-      throw new BackgroundDwnError('The captured record no longer exists.', 'BACKGROUND_RECORD_MISSING', 409);
-    }
-    assertActive();
-    const draft = await enbox.agent.processDwnRequest({
-      author: enbox.connectedDid,
-      target: enbox.connectedDid,
-      granteeDid: enbox.delegateDid,
-      messageType: DwnInterface.RecordsDelete,
-      store: false,
-      messageParams: { recordId: op.recordId, delegatedGrant },
-    });
-    if (!draft.message) throw remoteError(503);
-    const messageJson = JSON.stringify(draft.message);
-    ctx.db
-      .prepare(
-        'INSERT INTO background_dwn_deletes(operation_id,digest,record_id,message_json,delegate_did) VALUES(?,?,?,?,?)',
-      )
-      .run(op.operationId, hash, op.recordId, messageJson, enbox.delegateDid ?? null);
-    prepared = { digest: hash, message_json: messageJson, committed: 0, delegate_did: enbox.delegateDid ?? null };
-  }
-  if (current) {
-    assertActive();
-    const sent = await enbox.agent.sendDwnRequest({
-      author: enbox.connectedDid,
-      target: enbox.connectedDid,
-      messageType: DwnInterface.RecordsDelete,
-      rawMessage: JSON.parse(prepared.message_json) as RecordsDeleteMessage,
-    });
-    if (sent.reply.status.code === 401 || sent.reply.status.code === 403) {
-      ctx.importedDefinitions.delete(enbox);
-      const stillPresent = await readVersion(enbox, op.recordId, op.module, op.path).catch(() => current);
-      if (!stillPresent) {
-        assertActive();
-        ctx.db
-          .prepare("UPDATE background_dwn_deletes SET committed=1,message_json='' WHERE operation_id=?")
-          .run(op.operationId);
-        return { deleted: true, recordId: op.recordId };
-      }
-      ctx.db.prepare('DELETE FROM background_dwn_deletes WHERE operation_id=? AND committed=0').run(op.operationId);
-      throw Object.assign(remoteError(sent.reply.status.code), { unsent: true });
-    }
-    if (![200, 202, 404, 409].includes(sent.reply.status.code)) throw remoteError(sent.reply.status.code);
-    if (await readVersion(enbox, op.recordId, op.module, op.path, { unsent: false })) throw remoteError(503);
-  }
-  assertActive();
-  ctx.db
-    .prepare("UPDATE background_dwn_deletes SET committed=1,message_json='' WHERE operation_id=?")
-    .run(op.operationId);
-  return { deleted: true, recordId: op.recordId };
+  const deleted = await executeOutboxWrite(ctx, {
+    kind: 'delete',
+    enbox,
+    module: op.module,
+    path: op.path,
+    operationId: op.operationId,
+    recordId: op.recordId,
+    sourceJobId,
+    hash: digest(canonicalJson(semantic)),
+    expectedDataCid: op.expectedDataCid,
+    recordConflictMessage: 'This record changed after the captured save. Review its latest version before undoing.',
+    assertActive,
+  });
+  return { deleted: true, recordId: deleted.recordId };
 }
 
 export async function handleModuleOperation(

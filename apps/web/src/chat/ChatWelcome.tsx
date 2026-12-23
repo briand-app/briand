@@ -1,6 +1,6 @@
 import { LayoutGrid, ListChecks, TrendingUp, X } from 'lucide-react';
 import { browserBackground } from '../background-client';
-import { browserData } from '../enbox-client';
+import { browserData } from '../enbox';
 import { retrySignInNow } from '../inference-auth';
 import { BriandMark } from '../shared/BriandMark';
 import { OnboardingFlow } from '../shell/OnboardingFlow';

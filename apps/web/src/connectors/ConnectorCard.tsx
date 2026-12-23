@@ -186,7 +186,6 @@ interface ConnectorCardProps {
   revokingModuleKey: string | null;
   isGranting: boolean;
   isGrantBusy: boolean;
-  isQuickBusy: boolean;
   isCopied: boolean;
   onStartGrant: (entryId: string) => void;
   onCancelGrant: () => void;
@@ -203,7 +202,6 @@ export function ConnectorCard({
   revokingModuleKey,
   isGranting,
   isGrantBusy,
-  isQuickBusy,
   isCopied,
   onStartGrant,
   onCancelGrant,
@@ -251,12 +249,7 @@ export function ConnectorCard({
       </div>
       {!revoked && (
         <div className="card-actions">
-          <button
-            type="button"
-            className="button secondary small"
-            disabled={isQuickBusy}
-            onClick={() => onOpenSetup(conn)}
-          >
+          <button type="button" className="button secondary small" onClick={() => onOpenSetup(conn)}>
             {isCopied ? (
               <>
                 <Check size={14} /> Copied

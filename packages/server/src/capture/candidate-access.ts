@@ -1,10 +1,5 @@
 import type { BackgroundDataRecord, BackgroundDataResult } from '@briand/shared/background-data';
-import {
-  captureDescriptors,
-  moduleParentSetup,
-  moduleTitle,
-  type DirectoryModule,
-} from '@briand/shared/module-directory';
+import { moduleParentSetup, moduleTitle, type DirectoryModule } from '@briand/shared/module-directory';
 import { appPathParent } from '@briand/shared/personal-apps';
 import { canonicalJson, validRecordParent } from '@briand/shared/record-schema';
 import type { CaptureCandidate, CapturePolicy, CaptureReview } from '@briand/shared/workspace-protocol';
@@ -22,11 +17,21 @@ import {
   type AccessLevel,
   type CandidateExecutionContext,
 } from './types.js';
+import { findWritableDescriptor, type CapturePathDescriptor } from './validation.js';
 
-type RawCapturePathDescriptor = ReturnType<typeof captureDescriptors>[number];
-export type CapturePathDescriptor = RawCapturePathDescriptor & {
-  schema: NonNullable<RawCapturePathDescriptor['schema']>;
-};
+export type { CapturePathDescriptor };
+
+async function normalizeAndValidate(
+  exec: CandidateExecutionContext,
+  item: DirectoryModule,
+  schema: CapturePathDescriptor['schema'],
+  data: Record<string, unknown>,
+) {
+  const normalizedData = completeDateTimes(data, schema, exec.input.timeZone);
+  const validation = await exec.validate(schema, item.bundle.schemas, normalizedData);
+  const issues = !validation.valid ? toValidationIssues(validation.errors) : [];
+  return { normalizedData, valid: validation.valid, issues };
+}
 
 export interface SaveContext {
   exec: CandidateExecutionContext;
@@ -90,21 +95,24 @@ async function stagePendingChildReview(
   }
   if (childReview?.status === 'approved') return;
 
-  const childPath = captureDescriptors(childItem.bundle).find(p => p.path === original.path);
-  if (!childPath?.supported || childPath.role || !childPath.encrypted || !childPath.schema) return;
+  const childPath = findWritableDescriptor(childItem.bundle, original.path);
+  if (!childPath) return;
 
-  const normalizedChildData = completeDateTimes(original.data, childPath.schema, exec.input.timeZone);
-  const childValidation = await exec.validate(childPath.schema, childItem.bundle.schemas, normalizedChildData);
+  const {
+    normalizedData: normalizedChildData,
+    valid: childValid,
+    issues,
+  } = await normalizeAndValidate(exec, childItem, childPath.schema, original.data);
   const { reasons: childReasons } = evaluateCandidateReviewPolicy({
     exec,
     item: childItem,
     candidate: original,
     policy: childPolicy,
     data: normalizedChildData,
-    valid: childValidation.valid,
+    valid: childValid,
     accessMissing: childAccessMissing,
   });
-  const childIssues = !childValidation.valid ? toValidationIssues(childValidation.errors) : undefined;
+  const childIssues = issues.length ? issues : undefined;
   const childRequiredAccess: Record<string, AccessLevel> | undefined = childAccessMissing
     ? { [original.module]: 'write' }
     : undefined;
@@ -206,9 +214,7 @@ async function handleMissingNestedAccess(
   const missingLabels = Object.keys(requiredAccess).map(
     uri => exec.directory.find(entry => entry.bundle.definition.module === uri)?.bundle.label ?? uri,
   );
-  const normalizedData = completeDateTimes(candidate.data, path.schema, exec.input.timeZone);
-  const validation = await exec.validate(path.schema, item.bundle.schemas, normalizedData);
-  const schemaIssues = !validation.valid ? toValidationIssues(validation.errors) : [];
+  const { normalizedData, issues: schemaIssues } = await normalizeAndValidate(exec, item, path.schema, candidate.data);
   await stageReviewProposal(exec, {
     reviewId,
     reviewRecord,
@@ -341,9 +347,7 @@ async function checkTopLevelAccess(
     exec.addPermissionWait(candidate.module, 'write', connectorName);
     return true;
   }
-  const normalizedData = completeDateTimes(candidate.data, path.schema, exec.input.timeZone);
-  const validation = await exec.validate(path.schema, item.bundle.schemas, normalizedData);
-  const schemaIssues = !validation.valid ? toValidationIssues(validation.errors) : [];
+  const { normalizedData, issues: schemaIssues } = await normalizeAndValidate(exec, item, path.schema, candidate.data);
   const requiredAccess: Record<string, AccessLevel> = { [candidate.module]: 'write' };
   for (const [mod, level] of Object.entries(requiredFileAccess(candidate.fileLinks, access.modules))) {
     mergeAccessLevel(requiredAccess, mod, level);

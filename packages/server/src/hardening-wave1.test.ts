@@ -41,7 +41,7 @@ async function establishAuthCookie(baseUrl: string, origin: string): Promise<{ c
   });
   assert.equal(chRes.status, 200);
   const challenge = await chRes.json();
-  const association = await syntheticAccountGrant(did);
+  const association = await syntheticAccountGrant(did, { management: true });
   const proof = await syntheticAccountProof(challenge, did, association, async data =>
     sign(null, data, keys.privateKey),
   );

@@ -2,9 +2,10 @@ import { sanitizeAppVerificationSummary } from '@briand/shared/app-artifacts';
 import type { AppPublicationState, BackgroundJob, TurnPlanPreview } from '@briand/shared/background-jobs';
 import { sanitizeWebSources } from '@briand/shared/web-sources';
 import { listJobSteerings } from './decisions.js';
-import { iso, type JobLedgerContext, type JobRow } from './types.js';
+import type { BackgroundJobLedger } from './ledger.js';
+import { iso, type JobRow } from './types.js';
 
-export function projectPublicJob(ctx: JobLedgerContext, row: JobRow): BackgroundJob {
+export function projectPublicJob(ctx: BackgroundJobLedger, row: JobRow): BackgroundJob {
   const payload = ctx.unseal(row.owner_did, row.id, 'payload', row.payload);
   const checkpoint =
     row.kind === 'assistant.turn' && row.checkpoint
@@ -15,7 +16,6 @@ export function projectPublicJob(ctx: JobLedgerContext, row: JobRow): Background
       ? (ctx.unseal(row.owner_did, row.id, 'checkpoint', row.checkpoint) as
           | {
               sourceRepairs?: unknown;
-              repairs?: unknown;
               formatRepairs?: unknown;
               visualRepairs?: unknown;
               moduleLabels?: unknown;
@@ -24,13 +24,10 @@ export function projectPublicJob(ctx: JobLedgerContext, row: JobRow): Background
             }
           | undefined)
       : undefined;
-  const rawSourceRepairs =
-    typeof appCheckpoint?.sourceRepairs === 'number'
-      ? appCheckpoint.sourceRepairs
-      : typeof appCheckpoint?.repairs === 'number'
-        ? appCheckpoint.repairs
-        : undefined;
-  const appRepairs = rawSourceRepairs !== undefined && rawSourceRepairs > 0 ? Math.floor(rawSourceRepairs) : undefined;
+  const appRepairs =
+    typeof appCheckpoint?.sourceRepairs === 'number' && appCheckpoint.sourceRepairs > 0
+      ? Math.floor(appCheckpoint.sourceRepairs)
+      : undefined;
   const appFormatRepairs =
     typeof appCheckpoint?.formatRepairs === 'number' && appCheckpoint.formatRepairs > 0
       ? Math.floor(appCheckpoint.formatRepairs)
@@ -78,17 +75,11 @@ export function projectPublicJob(ctx: JobLedgerContext, row: JobRow): Background
   let publicationJob: BackgroundJob | undefined;
   let publicationState: AppPublicationState | undefined;
   if (row.kind === 'apps.build' && row.status === 'succeeded' && result?.app) {
-    const publication =
-      ctx.db
-        .prepare(
-          "SELECT * FROM background_jobs WHERE owner_did=? AND parent_job_id=? AND kind='apps.publish' ORDER BY created_at DESC,rowid DESC LIMIT 1",
-        )
-        .get(row.owner_did, row.id) ??
-      (payload.input?.publish
-        ? ctx.db
-            .prepare("SELECT * FROM background_jobs WHERE owner_did=? AND idempotency_key=? AND kind='apps.publish'")
-            .get(row.owner_did, `publish:${row.id}`)
-        : undefined);
+    const publication = ctx.db
+      .prepare(
+        "SELECT * FROM background_jobs WHERE owner_did=? AND parent_job_id=? AND kind='apps.publish' ORDER BY created_at DESC,rowid DESC LIMIT 1",
+      )
+      .get(row.owner_did, row.id) as JobRow | undefined;
     if (publication) publicationJob = projectPublicJob(ctx, publication as JobRow);
     const held = result.publicationState === 'held' && !publication;
     if (publication) {

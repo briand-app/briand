@@ -87,13 +87,6 @@ export class OAuthIssuerStorage {
       CREATE INDEX IF NOT EXISTS idx_oauth_revoked_jti_exp ON oauth_revoked_jti(expires_at);
     `);
 
-    const authCodeCols = this.db.prepare(`PRAGMA table_info(oauth_authorization_codes)`).all() as Array<{
-      name: string;
-    }>;
-    if (!authCodeCols.some(c => c.name === 'grant_family_id')) {
-      this.db.exec(`ALTER TABLE oauth_authorization_codes ADD COLUMN grant_family_id TEXT NOT NULL DEFAULT ''`);
-    }
-
     if (this.dbPath) {
       secureSqliteFiles(this.dbPath);
     }

@@ -1,4 +1,4 @@
-import { browserData } from './enbox-client';
+import { browserData } from './enbox';
 import { BrowserProtocolService } from './browser-protocols';
 import { BriandProtocol } from '@briand/shared/briand-protocol';
 import {

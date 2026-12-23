@@ -7,14 +7,13 @@ import {
   BLOCKED_SECCOMP_SYSCALLS,
   WorkerSandboxSecurityError,
   buildWorkerBwrapArgs,
-  executeWorkerLotCommand,
-  resolveWorkerLotLayout,
+  executeSandboxedCommand,
 } from './worker-sandbox.js';
 
-describe('Worker lot sandbox (used for personal-app builds)', () => {
-  it('constructs air-gapped 5-layer bwrap arguments, /workspace mount, and excludes the worker key vault', () => {
-    const layout = resolveWorkerLotLayout('/lots', 3, 'did:dht:worker03');
-    const args = buildWorkerBwrapArgs(layout, ['node', 'script.js']);
+describe('Worker sandbox (used for personal-app builds and code execution)', () => {
+  it('constructs air-gapped 5-layer bwrap arguments and mounts workDir at /workspace', () => {
+    const workDir = '/tmp/briand-sandbox-work';
+    const args = buildWorkerBwrapArgs(workDir, ['node', 'script.js']);
 
     assert.ok(args.includes('--unshare-all'), 'must unshare all namespaces');
     assert.ok(args.includes('--unshare-net'), 'must unshare network namespace');
@@ -25,10 +24,11 @@ describe('Worker lot sandbox (used for personal-app builds)', () => {
     assert.ok(args.includes('--die-with-parent'), 'must die with parent');
     assert.ok(args.includes('--new-session'), 'must start new session');
     assert.ok(args.includes('--clearenv'), 'must clear host environment secrets');
-    assert.ok(args.includes(layout.workDir), 'must bind-mount worker work directory');
+    assert.ok(args.includes(workDir), 'must bind-mount work directory');
     assert.ok(args.includes('/workspace'), 'must mount work directory at /workspace');
     assert.ok(!args.includes('/run/lot'), 'must not mount legacy worker socket directory');
-    assert.ok(!args.includes(layout.vaultDir), 'must NEVER mount worker vault directory inside sandbox');
+    assert.ok(!args.includes('ENBOX_WORKER_DID'), 'must not inject retired worker env');
+    assert.ok(!args.includes('ENBOX_SLOT_INDEX'), 'must not inject retired slot env');
 
     assert.ok(BLOCKED_SECCOMP_SYSCALLS.includes('ptrace'));
   });
@@ -36,10 +36,10 @@ describe('Worker lot sandbox (used for personal-app builds)', () => {
   it('fails closed when useBwrap === "required" and bubblewrap is unavailable', async () => {
     const tempBase = await mkdtemp(join(tmpdir(), 'enbox-bwrap-req-'));
     try {
-      const layout = resolveWorkerLotLayout(tempBase, 1, 'did:dht:worker-failclosed');
+      const workDir = join(tempBase, 'work');
       await assert.rejects(
         () =>
-          executeWorkerLotCommand(layout, [process.execPath, '-e', 'console.log("hi")'], {
+          executeSandboxedCommand(workDir, [process.execPath, '-e', 'console.log("hi")'], {
             useBwrap: 'required',
             bwrapBinary: '/nonexistent/bwrap-binary-missing',
           }),

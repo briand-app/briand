@@ -13,10 +13,11 @@ import { EntitlementError } from '../entitlement-ledger.js';
 import { InferenceError } from '../inference.js';
 import { validateAppBuild } from '../microapps/index.js';
 import { isExplicitSaveRequest, isExplicitUpdateRequest } from '../record-requests.js';
-import { requestedModule, type WorkspaceHost } from './types.js';
+import type { BackgroundWorkspace } from './service.js';
+import { requestedModule } from './types.js';
 
 export function registerWrappedJobHandler(
-  host: WorkspaceHost,
+  host: BackgroundWorkspace,
   kind: BackgroundJobKind,
   handler: BackgroundJobHandler,
 ): void {
@@ -102,7 +103,7 @@ export function registerWrappedJobHandler(
 }
 
 export function registerWorkspaceHandlers(
-  host: WorkspaceHost,
+  host: BackgroundWorkspace,
   deps: {
     runChat: (input: unknown, context: JobExecutionContext) => Promise<JobOutcome>;
     syncConversation: (input: unknown, context: JobExecutionContext) => Promise<JobOutcome>;
@@ -132,11 +133,6 @@ export function registerWorkspaceHandlers(
       !!input.candidates?.length &&
       (isExplicitSaveRequest(input.text) || (hasUpdate && isExplicitUpdateRequest(input.text)));
     return host.capture.run(input, context, { directRequest });
-  });
-
-  register('records.read', async (input, context) => {
-    await host.readConnectorRecords(context.lease.ownerDid, context.lease.job.origin, input, context);
-    return { result: { readRequest: input } };
   });
 
   register('module.access', async (input, context) => {

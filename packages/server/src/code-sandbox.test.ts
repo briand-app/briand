@@ -12,7 +12,7 @@ import {
   sanitizeSvgForRaster,
 } from './code-sandbox.js';
 import { startBuilderServer } from './builder-machine-main.js';
-import { executeWorkerLotCommand, resolveWorkerLotLayout, WorkerSandboxSecurityError } from './worker-sandbox.js';
+import { executeSandboxedCommand, WorkerSandboxSecurityError } from './worker-sandbox.js';
 
 test('executeCodeLocally computes exact portfolio math, stats helpers, and stdout cleanly', async () => {
   const prevSecret = process.env.SUPER_SECRET_TEST_KEY;
@@ -328,14 +328,14 @@ test('Node --permission boundary blocks /etc/passwd, sibling temp files, child_p
   const siblingFile = join(siblingDir, 'secret.txt');
   await writeFile(siblingFile, 'SIBLING_DATA', 'utf8');
   try {
-    const layout = resolveWorkerLotLayout(join(baseDir, 'lots'), 1, 'perm-check');
-    const res = await executeWorkerLotCommand(
-      layout,
+    const workDir = join(baseDir, 'work');
+    const res = await executeSandboxedCommand(
+      workDir,
       [
         process.execPath,
         '--permission',
-        `--allow-fs-read=${layout.workDir}`,
-        `--allow-fs-write=${layout.workDir}`,
+        `--allow-fs-read=${workDir}`,
+        `--allow-fs-write=${workDir}`,
         '--no-addons',
         '-e',
         `
@@ -365,7 +365,7 @@ test('Node --permission boundary blocks /etc/passwd, sibling temp files, child_p
   }
 });
 
-test('executeWorkerLotCommand kills entire POSIX process group on timeout and exit so detached grandchildren cannot survive', async t => {
+test('executeSandboxedCommand kills entire POSIX process group on timeout and exit so detached grandchildren cannot survive', async t => {
   if (process.platform === 'win32') {
     t.skip('POSIX process-group kill test');
     return;
@@ -381,12 +381,12 @@ test('executeWorkerLotCommand kills entire POSIX process group on timeout and ex
     }
   };
   try {
-    const layout = resolveWorkerLotLayout(join(baseDir, 'lots'), 1, 'pgid-test');
+    const workDir = join(baseDir, 'work');
     // 1. Timeout kills both leader and lingering grandchild in its process group.
     await assert.rejects(
       () =>
-        executeWorkerLotCommand(
-          layout,
+        executeSandboxedCommand(
+          workDir,
           [
             process.execPath,
             '-e',
@@ -410,8 +410,8 @@ test('executeWorkerLotCommand kills entire POSIX process group on timeout and ex
 
     // 2. Normal exit of leader also kills lingering grandchild in the same process group.
     const pidFileExit = join(baseDir, 'grandchild-exit.pid');
-    const exitRes = await executeWorkerLotCommand(
-      layout,
+    const exitRes = await executeSandboxedCommand(
+      workDir,
       [
         process.execPath,
         '-e',

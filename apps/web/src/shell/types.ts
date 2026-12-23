@@ -2,7 +2,7 @@ import type { PersonalApp } from '@briand/shared/personal-apps';
 import type { PurgePreviewPlan } from '@briand/shared/purge-plan';
 import type { FeedbackFailureContext, FeedbackRating } from '@briand/shared/traces';
 import type { Conversation, Memory, Message } from '../api';
-import type { InvitePreview } from '../mint-client';
+import type { InvitePreview } from '../mint';
 
 /** Canonical top-level workspace destinations. */
 export type WorkspaceView = 'chat' | 'activity' | 'memory' | 'data' | 'apps' | 'connections' | 'search' | 'settings';

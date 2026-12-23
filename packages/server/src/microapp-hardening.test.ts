@@ -8,7 +8,6 @@ import { findModule, moduleFingerprintSource } from '@briand/shared/module-direc
 import { protocolPaths } from '@briand/shared/record-schema';
 import type { AppBuildPackage, AppRuntimeCheck } from '@briand/shared/app-artifacts';
 import { MicroAppArtifactStore, MicroAppBuildError } from './microapp-artifacts.js';
-import { WorkerSandboxManager } from './worker-sandbox.js';
 import { appPathCapabilities, appPlanningMessages } from './microapp-planning.js';
 import { validateVerificationCheckDates } from './microapps/index.js';
 import { generateResult, inferenceResult, untilJob } from './test-support/background-workspace-harness.js';
@@ -25,7 +24,7 @@ test('Finding 1: floating Sample data preview dock never blocks bottom-right Sav
   try {
     const store = new MicroAppArtifactStore({
       rootDir: join(dir, 'artifacts'),
-      sandbox: new WorkerSandboxManager({ lotsBaseDir: join(dir, 'sandbox'), useBwrap: false }),
+      useBwrap: false,
       capturePreviews: true,
     });
     const futureDate = new Date(Date.now() + 5 * 86_400_000).toISOString().slice(0, 10);
@@ -132,7 +131,7 @@ test('Finding 2: sample event fixtures are strictly upcoming and stale past date
   try {
     const store = new MicroAppArtifactStore({
       rootDir: join(dir, 'artifacts'),
-      sandbox: new WorkerSandboxManager({ lotsBaseDir: join(dir, 'sandbox'), useBwrap: false }),
+      useBwrap: false,
       capturePreviews: false,
     });
     const artifact = await store.build({
@@ -256,7 +255,7 @@ test('Finding 3: single-pass static validator tracks local/useMemo/conditional c
   try {
     const store = new MicroAppArtifactStore({
       rootDir: join(dir, 'artifacts'),
-      sandbox: new WorkerSandboxManager({ lotsBaseDir: join(dir, 'sandbox'), useBwrap: false }),
+      useBwrap: false,
       capturePreviews: false,
     });
 
@@ -668,7 +667,7 @@ test('Follow-up P1 #2: #runtime-dock renders a collapsible corner status pill on
   try {
     const store = new MicroAppArtifactStore({
       rootDir: join(dir, 'artifacts'),
-      sandbox: new WorkerSandboxManager({ lotsBaseDir: join(dir, 'sandbox'), useBwrap: false }),
+      useBwrap: false,
       capturePreviews: true,
     });
     const futureDate = new Date(Date.now() + 5 * 86_400_000).toISOString().slice(0, 10);
@@ -1014,7 +1013,7 @@ test('Follow-up P2 #6: pinned fixtureDate keeps versionId and fixtures.json iden
     // Remote builder clock is AFTER UTC midnight (2026-12-19 00:00:05Z)
     const remoteBuilderStore = new MicroAppArtifactStore({
       rootDir: join(builderDir, 'artifacts'),
-      sandbox: new WorkerSandboxManager({ lotsBaseDir: join(builderDir, 'sandbox'), useBwrap: false }),
+      useBwrap: false,
       capturePreviews: false,
       now: () => Date.parse('2026-12-19T00:00:05Z'),
     });
@@ -1023,7 +1022,7 @@ test('Follow-up P2 #6: pinned fixtureDate keeps versionId and fixtures.json iden
     // Worker clock is BEFORE UTC midnight (2026-12-18 23:59:55Z)
     const workerStore = new MicroAppArtifactStore({
       rootDir: join(workerDir, 'artifacts'),
-      sandbox: new WorkerSandboxManager({ lotsBaseDir: join(workerDir, 'sandbox'), useBwrap: false }),
+      useBwrap: false,
       remoteBuilderUrl: 'http://builder.briand.internal/build',
       now: () => Date.parse('2026-12-18T23:59:55Z'),
       remoteBuilderFetch: async (_url, init) => {

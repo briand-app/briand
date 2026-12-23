@@ -5,7 +5,7 @@ import {
   parseConversationArchiveFile,
   type ExternalConversationInput,
 } from '../conversation-importer';
-import { browserData } from '../enbox-client';
+import { browserData } from '../enbox';
 import { errorText } from '../shared/ui';
 
 /** Imports a ChatGPT or Claude data export. The file is parsed entirely in this browser. */
@@ -18,43 +18,20 @@ export default function ConversationImport({ ownerDid }: { ownerDid?: string }) 
   const [error, setError] = useState('');
   const messageCount = conversations.reduce((sum, item) => sum + item.messages.length, 0);
 
-  const mountedRef = useRef(true);
-  const ownerRef = useRef(ownerDid);
-  ownerRef.current = ownerDid;
-  const opGenRef = useRef(0);
   const abortRef = useRef<AbortController | null>(null);
 
-  useEffect(() => {
-    mountedRef.current = true;
-    return () => {
-      mountedRef.current = false;
-      opGenRef.current++;
+  useEffect(
+    () => () => {
       abortRef.current?.abort();
       abortRef.current = null;
-    };
-  }, []);
-
-  useEffect(() => {
-    opGenRef.current++;
-    abortRef.current?.abort();
-    abortRef.current = null;
-    setConversations([]);
-    setFileName('');
-    setBusy(false);
-    setProgress('');
-    setResult('');
-    setError('');
-  }, [ownerDid]);
+    },
+    [],
+  );
 
   async function choose(file: File | undefined) {
     if (!file) return;
     const expected = ownerDid ?? browserData.getSnapshot().did;
-    const gen = ++opGenRef.current;
-    const isCurrent = () =>
-      mountedRef.current &&
-      opGenRef.current === gen &&
-      (!ownerRef.current || ownerRef.current === expected) &&
-      (!expected || browserData.getSnapshot().did === expected);
+    const isCurrent = () => !expected || browserData.getSnapshot().did === expected;
     setFileName(file.name);
     setError('');
     setResult('');
@@ -84,16 +61,10 @@ export default function ConversationImport({ ownerDid }: { ownerDid?: string }) 
       setError('Connect your Enbox wallet before importing conversations.');
       return;
     }
-    const gen = ++opGenRef.current;
     abortRef.current?.abort();
     const controller = new AbortController();
     abortRef.current = controller;
-    const isCurrent = () =>
-      mountedRef.current &&
-      !controller.signal.aborted &&
-      opGenRef.current === gen &&
-      (!ownerRef.current || ownerRef.current === expected) &&
-      browserData.getSnapshot().did === expected;
+    const isCurrent = () => !controller.signal.aborted && browserData.getSnapshot().did === expected;
     setBusy(true);
     setError('');
     setResult('');
@@ -115,7 +86,7 @@ export default function ConversationImport({ ownerDid }: { ownerDid?: string }) 
       if (isCurrent()) setError(errorText(problem));
     } finally {
       if (abortRef.current === controller) abortRef.current = null;
-      if (mountedRef.current && opGenRef.current === gen) {
+      if (!controller.signal.aborted) {
         setBusy(false);
         setProgress('');
       }

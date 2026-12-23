@@ -1,5 +1,5 @@
 import { useSyncExternalStore } from 'react';
-import { browserData, browserProtocols } from './enbox-client';
+import { browserData, browserProtocols } from './enbox';
 import { apiCredentials, apiUrl, authHeaders, clearInferenceSessionToken } from './api';
 import { gatewayApi } from './approval-service';
 import { errorCodeOf, isTransientWorkspaceConnectError } from './error-text';
@@ -14,8 +14,7 @@ export async function backgroundApi<T>(path: string, options?: RequestInit): Pro
   // after 45 seconds and asks once more). The limit is for a connection that has silently gone: whatever is
   // waiting on the answer, a locked form included, is always released.
   const reading = !options?.method || options.method === 'GET';
-  const route = path === '/session' && reading ? '/session?state=1' : path;
-  return gatewayApi<T>(`/background${route}`, options, {
+  return gatewayApi<T>(`/background${path}`, options, {
     timeoutMs: reading ? 150_000 : 240_000,
     friendlyNetworkError: true,
     requireConnectedPhase: false,

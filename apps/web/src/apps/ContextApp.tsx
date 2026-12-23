@@ -1,14 +1,15 @@
 import { useEffect, useState } from 'react';
-import { AlertTriangle, Check, ExternalLink, LoaderCircle, Pencil, QrCode, Sparkles } from 'lucide-react';
+import { AlertTriangle, Check, LoaderCircle, Pencil, Sparkles } from 'lucide-react';
 import type { BackgroundJob } from '@briand/shared/background-jobs';
 import { backgroundApi } from '../background-client';
 import type { ActiveAppPane } from '../chat/ResponseDetails';
-import { browserData } from '../enbox-client';
+import { browserData } from '../enbox';
 import { JobAccessCard, RenewAccessCard } from '../inbox/JobAccessCard';
 import { approveJobAccess, cancelJob, needsRenewal, renewJobAccess } from '../job-access';
 import { AppBuildModals, AppBuildSteerBox } from './AppBuildExtras';
 import AppCreator, { type AppDraft } from './AppCreator';
 import { AppDecision } from './AppDecision';
+import { PublishedAppLinks } from './ShareAppDialog';
 import './apps.css';
 import { type JobViewProps, useAppBuildState } from './useAppBuildState';
 
@@ -190,16 +191,12 @@ export function AppBuildCard({
                   : 'Publish app'}
             </button>
           )}
-        {s.url && (
-          <a className="button primary" href={s.url} target="_blank" rel="noopener noreferrer">
-            Open app <ExternalLink size={14} />
-          </a>
-        )}
-        {s.shareUrl && (
-          <button type="button" className="button secondary" onClick={() => void s.openShareDialog()}>
-            <QrCode size={14} aria-hidden="true" /> {s.shareHasNewerDraft ? 'Share published version' : 'Share app'}
-          </button>
-        )}
+        <PublishedAppLinks
+          url={s.url}
+          canShare={Boolean(s.shareUrl)}
+          hasNewerDraft={s.shareHasNewerDraft}
+          onShare={() => void s.openShareDialog()}
+        />
         {restart && s.build?.status === 'succeeded' && !s.working && (
           <button type="button" className="button secondary" disabled={s.busy} onClick={restart}>
             Create another app

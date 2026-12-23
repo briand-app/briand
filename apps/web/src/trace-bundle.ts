@@ -9,7 +9,7 @@ import type {
   SharedFeedbackBundle,
 } from '@briand/shared/traces';
 import type { Conversation, Memory, Message } from './api';
-import { browserData } from './enbox-client';
+import { browserData } from './enbox';
 
 export function jobConversationId(job: BackgroundJob): string | undefined {
   if (typeof job.appContext?.conversationId === 'string' && job.appContext.conversationId) {

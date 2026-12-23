@@ -28,6 +28,7 @@ export interface BackgroundDwnStoreOptions {
 
 export interface PreparedWrite {
   operation_id: string;
+  kind: 'write' | 'delete';
   digest: string;
   record_id: string;
   data_cid: string;

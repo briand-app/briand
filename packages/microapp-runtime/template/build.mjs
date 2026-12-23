@@ -1290,7 +1290,6 @@ const options = {
 };
 await mkdir('dist', { recursive: true });
 await build({ ...options, entryPoints: ['src/app-entry.tsx'], outfile: 'dist/app.js', format: 'esm' });
-await build({ ...options, entryPoints: ['src/validator.ts'], outfile: 'dist/validator.js', format: 'iife' });
 for (const name of ['manifest.json', 'modules.json', 'fixtures.json'])
   await writeFile(`dist/${name}`, await readFile(name));
 const stylesCss = await readFile('styles.css', 'utf8');

@@ -5,7 +5,7 @@ import { isRecord } from '@briand/shared/record-schema';
 import type { CaptureReceipt, CaptureReview } from '@briand/shared/workspace-protocol';
 import { backgroundApi, browserBackground } from './background-client';
 import { watchChanges } from './change-stream';
-import { browserData } from './enbox-client';
+import { browserData } from './enbox';
 import { errorCodeOf, errorText } from './error-text';
 import { withApprovalReason } from './wallet-approval';
 
@@ -560,6 +560,26 @@ function reconcileTrackedUndoJobs(
     trackedUndoByOwner.set(ownerDid, nextMap);
     emitUndo();
   }
+}
+
+export function deriveUndoStatus(undone: boolean, tracked: TrackedUndoOp | undefined, liveJob?: BackgroundJob) {
+  const job = liveJob ?? tracked?.job;
+  const done = undone || job?.status === 'succeeded';
+  const waitingJob =
+    !done &&
+    job &&
+    (job.status === 'waiting_permission' || job.status === 'waiting_review' || job.status === 'waiting_configuration')
+      ? job
+      : undefined;
+  const cancelled = !done && job?.status === 'cancelled';
+  const failure = !done && job?.status === 'failed' ? job.error?.message || 'Could not undo this item.' : undefined;
+  const running =
+    !done &&
+    !waitingJob &&
+    !cancelled &&
+    !failure &&
+    Boolean((job && (job.status === 'queued' || job.status === 'running')) || (tracked && !job));
+  return { job, done, waitingJob, cancelled, failure, running };
 }
 
 export function useTrackedUndo(

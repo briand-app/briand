@@ -5,7 +5,7 @@ import type { ModuleAccess } from '@briand/shared/record-schema';
 import { plural, typeLabel } from '@briand/shared/record-display';
 import { browserAttachments } from '../attachment-store';
 import { backgroundApi, browserBackground } from '../background-client';
-import { browserData } from '../enbox-client';
+import { browserData } from '../enbox';
 import { retrySignInNow } from '../inference-auth';
 import { validateReviewUploadFile } from '../review-file-utils';
 import type { ReviewDraftState } from '../review-wizard';

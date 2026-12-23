@@ -43,7 +43,6 @@ export interface GatewayAdminContext {
   feedbackStore: FeedbackStore;
   onStateDirty: () => void;
   onStateFlush: () => Promise<void>;
-  getDiagnostics: () => readonly Record<string, unknown>[];
   fetch?: typeof fetch;
 }
 
@@ -205,15 +204,6 @@ export async function startGateway(
   });
   usageMeter.start();
 
-  const MAX_RECENT_DIAGNOSTICS = 100;
-  const recentDiagnostics: Array<Record<string, unknown>> = [];
-  const recordDiagnostic = (entry: Record<string, unknown>) => {
-    recentDiagnostics.push({ ts: new Date().toISOString(), ...entry });
-    if (recentDiagnostics.length > MAX_RECENT_DIAGNOSTICS) {
-      recentDiagnostics.splice(0, recentDiagnostics.length - MAX_RECENT_DIAGNOSTICS);
-    }
-  };
-
   const devOrigins = [
     'http://localhost:5173',
     'http://127.0.0.1:5173',
@@ -232,7 +222,6 @@ export async function startGateway(
         fetch: usageMeter.fetch,
         onDiagnostic: diagnostic => {
           console.warn(JSON.stringify({ event: 'safety-check-failed', ...diagnostic }));
-          recordDiagnostic({ event: 'safety-check-failed', ...diagnostic });
         },
       })
     : undefined;
@@ -263,7 +252,6 @@ export async function startGateway(
           fetch: usageMeter.fetch,
           onDiagnostic: diagnostic => {
             console.warn(JSON.stringify({ event: 'web-search-failed', ...diagnostic }));
-            recordDiagnostic({ event: 'web-search-failed', ...diagnostic });
           },
         })
       : undefined;
@@ -347,9 +335,6 @@ export async function startGateway(
     beforeMachineWake: accountId => {
       entitlementLedger.assertVmSeatAllowed(accountId);
     },
-    onJobDiagnostic: diagnostic => {
-      recordDiagnostic({ event: 'job_attempt_failed', ...diagnostic });
-    },
     lotsRootDir: cfg.lotsRootDir,
     oauthMasterKey: cfg.oauthMasterKey || undefined,
     ...(cfg.workerIdleTimeoutSeconds ? { idleTimeoutSeconds: cfg.workerIdleTimeoutSeconds } : {}),
@@ -417,7 +402,6 @@ export async function startGateway(
     feedbackStore,
     onStateDirty,
     onStateFlush,
-    getDiagnostics: () => [...recentDiagnostics],
     ...(deps.fetch ? { fetch: deps.fetch } : {}),
   });
 

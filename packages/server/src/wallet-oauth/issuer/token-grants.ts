@@ -1,9 +1,7 @@
 import { randomBytes, randomUUID } from 'node:crypto';
 import type { ConnectorRegistrationEntry } from '@briand/shared/capability-contract';
-import { DEFAULT_OAUTH_SCOPES, OAuthEnrollmentError, type WalletConnectController } from '../connect-controller.js';
-import type { WorkloadKeySealer } from '../workload-sealer.js';
-import type { OAuthKeyManager } from './keys.js';
-import type { OAuthIssuerStorage } from './storage.js';
+import { DEFAULT_OAUTH_SCOPES, OAuthEnrollmentError } from '../connect-controller.js';
+import type { OAuthIssuer } from '../oidc-issuer.js';
 import {
   computeS256CodeChallenge,
   hashToken,
@@ -13,17 +11,6 @@ import {
   type OAuthAccessTokenClaims,
   type TokenResponse,
 } from './types.js';
-
-export interface TokenGrantDeps {
-  storage: OAuthIssuerStorage;
-  keys: OAuthKeyManager;
-  connectController: WalletConnectController;
-  sealer: WorkloadKeySealer;
-  issuerUrl: string;
-  now: () => number;
-  accessTokenTtlSeconds?: number;
-  notifyConnectorRevoked: (ownerDid: string, entryId: string) => void;
-}
 
 type TokenGrantOutcome =
   | {
@@ -42,7 +29,7 @@ type TokenGrantOutcome =
     };
 
 function revokeReplayInTx(
-  deps: TokenGrantDeps,
+  deps: OAuthIssuer,
   grantFamilyId: string,
   ownerDid: string,
   entryId: string,
@@ -54,7 +41,7 @@ function revokeReplayInTx(
 }
 
 function getActiveConnectorEntry(
-  deps: TokenGrantDeps,
+  deps: OAuthIssuer,
   ownerDid: string,
   entryId: string,
   expectedGeneration: number,
@@ -72,7 +59,7 @@ function getActiveConnectorEntry(
 }
 
 export async function mintTokenPair(
-  deps: TokenGrantDeps,
+  deps: OAuthIssuer,
   input: {
     ownerDid: string;
     entry: ConnectorRegistrationEntry;
@@ -138,7 +125,7 @@ export async function mintTokenPair(
 
 /** Mints a standard short-lived access + refresh token pair for an active connector entry. */
 export async function issueAccessToken(
-  deps: TokenGrantDeps,
+  deps: OAuthIssuer,
   input: { entry: ConnectorRegistrationEntry; resource: string; scope?: string },
 ): Promise<TokenResponse> {
   const scope =
@@ -153,7 +140,7 @@ export async function issueAccessToken(
 }
 
 export async function exchangeAuthorizationCode(
-  deps: TokenGrantDeps,
+  deps: OAuthIssuer,
   input: {
     code: string;
     clientId: string;
@@ -294,7 +281,7 @@ export async function exchangeAuthorizationCode(
 }
 
 export async function rotateRefreshToken(
-  deps: TokenGrantDeps,
+  deps: OAuthIssuer,
   input: { refreshToken: string; clientId: string; resource: string },
 ): Promise<TokenResponse> {
   const tokenHash = hashToken(String(input.refreshToken || ''));

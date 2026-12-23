@@ -415,6 +415,7 @@ export const MCP_TOOL_INPUT_SCHEMAS: Readonly<Record<string, Record<string, unkn
       expectedPublishedVersion: {
         type: ['string', 'null'],
         maxLength: 64,
+        pattern: '^$|\\S',
         description: 'Currently published version ID (or null if unpublished) to prevent conflicting publishes.',
       },
       idempotencyKey: {
@@ -520,5 +521,19 @@ export const MCP_TOOL_INPUT_SCHEMAS: Readonly<Record<string, Record<string, unkn
     },
     required: ['id'],
     additionalProperties: false,
+  },
+};
+
+/**
+ * Extra server-only conditional JSON Schema rules compiled into Ajv alongside
+ * `MCP_TOOL_INPUT_SCHEMAS`, keeping advertised schemas free of top-level combinators.
+ */
+export const SERVER_TOOL_SCHEMA_CONSTRAINTS: Readonly<Record<string, Record<string, unknown>>> = {
+  memory_propose: {
+    anyOf: [{ required: ['items'] }, { required: ['content'] }],
+  },
+  job_respond: {
+    if: { properties: { action: { const: 'retry' } }, required: ['action'] },
+    then: { required: ['expectedAttempt', 'idempotencyKey'] },
   },
 };

@@ -22,6 +22,7 @@ import { JobWaitError, type JobExecutionContext } from '../background-job-runner
 import type { InferenceProvider } from '../inference.js';
 import type { SafetyChecker } from '../safety-classifier.js';
 import type { validateImportedSchema } from '../schema-validation.js';
+import type { CaptureService } from './service.js';
 
 export const MAX_CAPTURE_BATCH_RECORDS = 50;
 /** Leaves headroom for a newly created parent record alongside a full child batch. */
@@ -31,11 +32,6 @@ export const SAVE_CONCURRENCY = 4;
 
 export type AccessLevel = 'read' | 'write' | 'delete';
 export const ACCESS_RANK: Record<AccessLevel, number> = { read: 0, write: 1, delete: 2 };
-
-export interface Listing {
-  rows: Map<string, BackgroundDataRecord>;
-  loadedAt: number;
-}
 
 export interface CaptureRunOptions {
   directRequest?: boolean;
@@ -150,55 +146,8 @@ export interface ReviewWait {
   requiredAccess?: Record<string, AccessLevel>;
 }
 
-/**
- * Structural host interface wired to the `CaptureService` instance so internal helpers
- * invoke public service methods dynamically (preserving test monkey-patches on `directory`/`records`).
- */
-export interface CaptureHost {
-  readonly options: CaptureServiceOptions;
-  listed(owner: string, module: string, path: string): Promise<BackgroundDataRecord[]>;
-  records(
-    owner: string,
-    module: string,
-    path: string,
-    context?: JobExecutionContext,
-    tags?: Record<string, string>,
-    parentContextId?: string,
-    options?: { maxRecords?: number; truncate?: boolean },
-  ): Promise<BackgroundDataRecord[]>;
-  readRecordById(
-    owner: string,
-    module: string,
-    path: string,
-    recordId: string,
-    context?: JobExecutionContext,
-    parentContextId?: string,
-  ): Promise<BackgroundDataRecord | undefined>;
-  directory(owner: string, context?: JobExecutionContext): Promise<DirectoryModule[]>;
-  upsert(
-    owner: string,
-    path: string,
-    key: string,
-    data: Record<string, unknown>,
-    operationId: string,
-    context?: JobExecutionContext,
-    known?: BackgroundDataRecord | null,
-  ): Promise<string>;
-  upsertModule(
-    owner: string,
-    module: string,
-    path: string,
-    key: string,
-    data: Record<string, unknown>,
-    operationId: string,
-    context?: JobExecutionContext,
-    known?: BackgroundDataRecord | null,
-  ): Promise<string>;
-  policies(owner: string, context?: JobExecutionContext): Promise<CapturePolicy[]>;
-}
-
 export interface CandidateExecutionContext {
-  host: CaptureHost;
+  host: CaptureService;
   owner: string;
   input: CaptureInput;
   options: CaptureRunOptions;

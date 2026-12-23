@@ -2,9 +2,7 @@ import type { ConnectorRegistrationEntry } from '@briand/shared/capability-contr
 import { FILES_PROTOCOL_URI, schemaAllowsFileReference } from '@briand/shared/files-protocol';
 import type { captureDescriptors } from '@briand/shared/module-directory';
 import { NOTEBOOK_PROTOCOL_URI } from '@briand/shared/notebook-crdt';
-import { isRecord } from '@briand/shared/record-schema';
 import type { CaptureFileRequest } from '@briand/shared/workspace-protocol';
-import { MAX_CAPTURE_BATCH_RECORDS } from '../../capture/index.js';
 import { isCrdtDeltaPath } from '../record-cursor.js';
 import { type McpServerContext, MemoryMcpError, permissionMissing } from '../server/types.js';
 import { verifyRecordVersionHandle } from '../version-handles.js';
@@ -38,133 +36,77 @@ interface ExistingRecordLookup {
 }
 
 const FORBIDDEN_NOTEBOOK_FIELDS = ['body', 'text', 'content', 'markdown', 'deltas'] as const;
-
-function parseRowParent(
-  ctx: McpServerContext,
-  entry: ConnectorRegistrationEntry,
-  item: Record<string, unknown>,
-  index: number,
-  operation: 'create' | 'update',
-): ParentInput | undefined {
-  if (item.parent === undefined) return undefined;
-  if (operation === 'update') {
-    throw new MemoryMcpError(`items[${index}] cannot combine parent creation with operation "update".`, 400);
-  }
-  if (item.parentContextId !== undefined) {
-    throw new MemoryMcpError(`items[${index}] cannot specify both parent and parentContextId.`, 400);
-  }
-  if (
-    !isRecord(item.parent) ||
-    typeof item.parent.path !== 'string' ||
-    !item.parent.path.trim() ||
-    !isRecord(item.parent.data) ||
-    (item.parent.parentContextId !== undefined && typeof item.parent.parentContextId !== 'string')
-  ) {
-    throw new MemoryMcpError(`items[${index}].parent needs a path and a data object.`, 400);
-  }
-  return {
-    ...(typeof item.parent.protocol === 'string' && item.parent.protocol.trim()
-      ? { protocol: ctx.resolveModuleProtocolUri(item.parent.protocol, entry) }
-      : {}),
-    path: item.parent.path.trim(),
-    data: item.parent.data,
-    ...(typeof item.parent.parentContextId === 'string' && item.parent.parentContextId.trim()
-      ? { parentContextId: item.parent.parentContextId.trim() }
-      : {}),
-  };
-}
-
-function parseRowFileRequests(rawFileRequests: unknown, index: number): CaptureFileRequest[] | undefined {
-  if (rawFileRequests === undefined) return undefined;
-  if (!Array.isArray(rawFileRequests) || rawFileRequests.length > 8) {
-    throw new MemoryMcpError(`items[${index}].fileRequests must contain at most 8 entries.`, 400);
-  }
-  return rawFileRequests.map((rawReq, reqIdx) => {
-    if (!isRecord(rawReq) || typeof rawReq.field !== 'string' || !rawReq.field.trim() || rawReq.field.length > 80) {
-      throw new MemoryMcpError(`items[${index}].fileRequests[${reqIdx}] requires a valid field name.`, 400);
-    }
-    const label =
-      typeof rawReq.label === 'string' && rawReq.label.trim() ? rawReq.label.trim().slice(0, 120) : undefined;
-    const accept = Array.isArray(rawReq.accept)
-      ? rawReq.accept
-          .filter((a): a is string => typeof a === 'string' && a.trim().length > 0)
-          .map(a => a.trim().slice(0, 80))
-          .slice(0, 10)
-      : undefined;
-    return {
-      field: rawReq.field.trim(),
-      ...(label ? { label } : {}),
-      ...(accept?.length ? { accept } : {}),
-    };
-  });
-}
+const PROTO_POLLUTION_KEYS = new Set(['__proto__', 'constructor', 'prototype']);
 
 function parseItemsRow(
   ctx: McpServerContext,
   entry: ConnectorRegistrationEntry,
-  item: unknown,
+  item: Record<string, unknown>,
   index: number,
 ): RecordRequestRow {
-  if (!isRecord(item) || typeof item.protocol !== 'string' || !isRecord(item.data)) {
-    throw new MemoryMcpError(`items[${index}] needs a protocol and a data object.`, 400);
-  }
-  const recordId = typeof item.recordId === 'string' && item.recordId.trim() ? item.recordId.trim() : undefined;
+  const recordId = typeof item.recordId === 'string' ? item.recordId.trim() : undefined;
   if (item.operation === 'create' && recordId) {
     throw new MemoryMcpError(
       `items[${index}] cannot combine operation "create" with recordId; use operation "update" or omit operation.`,
       400,
     );
   }
-  const operation =
-    item.operation === 'update'
-      ? 'update'
-      : item.operation === 'create'
-        ? 'create'
-        : item.operation === undefined
-          ? recordId
-            ? 'update'
-            : 'create'
-          : undefined;
-  if (!operation) throw new MemoryMcpError(`items[${index}].operation must be "create" or "update".`, 400);
+  const operation: 'create' | 'update' =
+    item.operation === 'update' ? 'update' : item.operation === 'create' ? 'create' : recordId ? 'update' : 'create';
   if (operation === 'update' && !recordId) {
     throw new MemoryMcpError(`items[${index}] with operation "update" requires recordId.`, 400);
   }
-  if (recordId && recordId.length > 256) throw new MemoryMcpError(`items[${index}].recordId is too long.`, 400);
 
   let removeFields: string[] | undefined;
-  if (item.removeFields !== undefined) {
+  if (Array.isArray(item.removeFields)) {
     if (operation !== 'update') {
       throw new MemoryMcpError(`items[${index}].removeFields is only supported when operation is "update".`, 400);
     }
-    if (
-      !Array.isArray(item.removeFields) ||
-      item.removeFields.length > 20 ||
-      item.removeFields.some(f => typeof f !== 'string' || !f.trim() || f.length > 100)
-    ) {
-      throw new MemoryMcpError(`items[${index}].removeFields must be a list of up to 20 field names.`, 400);
-    }
-    removeFields = item.removeFields
-      .map(f => f.trim())
-      .filter(f => !['__proto__', 'constructor', 'prototype'].includes(f));
+    removeFields = (item.removeFields as string[]).map(f => f.trim()).filter(f => !PROTO_POLLUTION_KEYS.has(f));
   }
 
-  const parent = parseRowParent(ctx, entry, item, index, operation);
-  const expectedVersion =
-    typeof item.expectedVersion === 'string' && item.expectedVersion.trim() ? item.expectedVersion.trim() : undefined;
+  let parent: ParentInput | undefined;
+  if (item.parent !== undefined) {
+    if (operation === 'update') {
+      throw new MemoryMcpError(`items[${index}] cannot combine parent creation with operation "update".`, 400);
+    }
+    if (item.parentContextId !== undefined) {
+      throw new MemoryMcpError(`items[${index}] cannot specify both parent and parentContextId.`, 400);
+    }
+    const rawParent = item.parent as Record<string, unknown>;
+    const parentCtx = typeof rawParent.parentContextId === 'string' ? rawParent.parentContextId.trim() : '';
+    parent = {
+      ...(typeof rawParent.protocol === 'string'
+        ? { protocol: ctx.resolveModuleProtocolUri(rawParent.protocol, entry) }
+        : {}),
+      path: String(rawParent.path).trim(),
+      data: rawParent.data as Record<string, unknown>,
+      ...(parentCtx ? { parentContextId: parentCtx } : {}),
+    };
+  }
+
+  const expectedVersion = typeof item.expectedVersion === 'string' ? item.expectedVersion.trim() : undefined;
   if (expectedVersion && operation !== 'update') {
     throw new MemoryMcpError(`items[${index}].expectedVersion requires an update with recordId.`, 400);
   }
-  const fileRequests = parseRowFileRequests(item.fileRequests, index);
+
+  const fileRequests = Array.isArray(item.fileRequests)
+    ? (item.fileRequests as Array<{ field: string; label?: string; accept?: string[] }>).map(req => ({
+        field: req.field.trim(),
+        ...(req.label ? { label: req.label.trim() } : {}),
+        ...(req.accept?.length ? { accept: req.accept.map(a => a.trim()) } : {}),
+      }))
+    : undefined;
 
   return {
-    protocol: ctx.resolveModuleProtocolUri(item.protocol, entry),
+    protocol: ctx.resolveModuleProtocolUri(String(item.protocol), entry),
     path: typeof item.path === 'string' ? item.path : undefined,
     operation,
     ...(recordId ? { recordId } : {}),
     ...(expectedVersion ? { expectedVersion } : {}),
     ...(removeFields?.length ? { removeFields } : {}),
     ...(fileRequests?.length ? { fileRequests } : {}),
-    data: item.data,
+    data: item.data as Record<string, unknown>,
     parentContextId: item.parentContextId,
     ...(parent ? { parent } : {}),
   };
@@ -174,16 +116,11 @@ export function parseRecordRequestRows(
   ctx: McpServerContext,
   entry: ConnectorRegistrationEntry,
   args: Record<string, unknown>,
-  sourceText: string,
 ): RecordRequestRow[] {
-  if (!Array.isArray(args.items)) {
-    throw new MemoryMcpError(`Provide an items list of 1 to ${MAX_CAPTURE_BATCH_RECORDS} records.`, 400);
-  }
-  const rows = args.items.map((item, index) => parseItemsRow(ctx, entry, item, index));
-  if (rows.length < 1 || rows.length > MAX_CAPTURE_BATCH_RECORDS) {
-    throw new MemoryMcpError(`Send between one and ${MAX_CAPTURE_BATCH_RECORDS} records.`, 400);
-  }
-  if (sourceText.length > 64000 || Buffer.byteLength(JSON.stringify(rows)) > 256000) {
+  const rows = (args.items as Array<Record<string, unknown>>).map((item, index) =>
+    parseItemsRow(ctx, entry, item, index),
+  );
+  if (Buffer.byteLength(JSON.stringify(rows)) > 256000) {
     throw new MemoryMcpError('The record request is too large.', 400);
   }
   return rows;

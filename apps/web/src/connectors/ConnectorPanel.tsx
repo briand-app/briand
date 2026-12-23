@@ -1,7 +1,6 @@
-import { useCallback, useEffect, useRef, useState } from 'react';
+import { useCallback, useEffect, useState } from 'react';
 import { BRIAND_AGENT_SKILL_MD, BRIAND_SHORT_INSTRUCTIONS } from '@briand/shared/briand-skill';
 import type { ConnectorRegistrationEntry } from '@briand/shared/capability-contract';
-import { BRIAND_PROTOCOL_URI } from '@briand/shared/briand-protocol';
 import { PROTOCOL_CATALOG } from '@briand/shared/protocol-catalog';
 import {
   Check,
@@ -19,31 +18,21 @@ import type { Memory } from '../api.js';
 import { gatewayApi } from '../approval-service';
 import { browserBackground } from '../background-client';
 import { watchChanges } from '../change-stream';
-import { browserData } from '../enbox-client';
+import { browserData } from '../enbox';
 import { isConnectCancelledError } from '../error-text';
 import { EmptyState, PageHeader, errorText } from '../shared/ui';
 import { withApprovalReason } from '../wallet-approval';
 import { ConnectorCard } from './ConnectorCard';
-import { ConnectorEnrollForm } from './ConnectorEnrollForm';
 import { ConnectorQuickConnect } from './ConnectorQuickConnect';
 import { ConnectorSetupCard, CopyLabel } from './ConnectorSetupCard';
 import {
   type ConnectorConnectionBundle,
-  type ConnectorReplacementImpact,
   type ConnectorsApiResponse,
-  type QuickConnectPreset,
   copyTextToClipboard,
   downloadMarkdownFile,
   formatProtocolLabel,
   verifiedDomainLabel,
 } from './connector-helpers';
-
-function upsertConnector(
-  list: ConnectorRegistrationEntry[],
-  next: ConnectorRegistrationEntry,
-): ConnectorRegistrationEntry[] {
-  return [next, ...list.filter(item => item.entryId !== next.entryId)];
-}
 
 function replaceConnector(
   list: ConnectorRegistrationEntry[],
@@ -132,230 +121,100 @@ export function ConnectorPanel({
   const [grantingEntryId, setGrantingEntryId] = useState<string | null>(null);
   const [grantBusyEntryId, setGrantBusyEntryId] = useState<string | null>(null);
   const [error, setError] = useState('');
-
-  const [enrollScopes, setEnrollScopes] = useState<string[]>([
-    'memory:read',
-    'memory:propose',
-    'module:read',
-    'module:prepare',
-    'apps:manage',
-    'offline_access',
-  ]);
-  const [enrollMemoryScopes, setEnrollMemoryScopes] = useState<string[]>([
-    'fact',
-    'preference',
-    'decision',
-    'constraint',
-  ]);
-
-  const [quickBusyClientId, setQuickBusyClientId] = useState<string | null>(null);
   const [publicSetup, setPublicSetup] = useState<ConnectorConnectionBundle | null>(null);
-  const [impactsByClient, setImpactsByClient] = useState<Record<string, ConnectorReplacementImpact>>({});
   const [connectionBundlesByClient, setConnectionBundlesByClient] = useState<Record<string, ConnectorConnectionBundle>>(
     {},
   );
   const [activeConnection, setActiveConnection] = useState<{
-    connector: ConnectorRegistrationEntry;
+    connector: Pick<ConnectorRegistrationEntry, 'clientId' | 'displayName'>;
     connection: ConnectorConnectionBundle;
   } | null>(null);
   const [setupCopied, setSetupCopied] = useState(false);
   const [copiedKey, setCopiedKey] = useState<string | null>(null);
 
-  const mountedRef = useRef(true);
-  const ownerRef = useRef(ownerDid);
-  ownerRef.current = ownerDid;
-  const loadGenRef = useRef(0);
-  const bundlesOwnerRef = useRef<string | undefined>(ownerDid);
-
-  useEffect(() => {
-    mountedRef.current = true;
-    return () => {
-      mountedRef.current = false;
-      loadGenRef.current++;
-    };
-  }, []);
-
-  useEffect(() => {
-    loadGenRef.current++;
-    bundlesOwnerRef.current = ownerDid;
-    setConnectors([]);
-    setPublicSetup(null);
-    setImpactsByClient({});
-    setConnectionBundlesByClient({});
-    setActiveConnection(null);
-    setGrantingEntryId(null);
-    setGrantBusyEntryId(null);
-    setRevokingId(null);
-    setRevokingModuleKey(null);
-    setQuickBusyClientId(null);
-    setSetupCopied(false);
-    setError('');
-  }, [ownerDid]);
-
   const copyValue = useCallback(async (key: string, text: string): Promise<boolean> => {
     const copied = await copyTextToClipboard(text);
-    if (mountedRef.current) {
-      setCopiedKey(key);
-      setTimeout(() => {
-        if (mountedRef.current) setCopiedKey(prev => (prev === key ? null : prev));
-      }, 2800);
-    }
+    setCopiedKey(key);
+    setTimeout(() => setCopiedKey(prev => (prev === key ? null : prev)), 2800);
     return copied;
   }, []);
 
-  const handleWalletEnrolled = useCallback(
-    (connector: ConnectorRegistrationEntry, connection?: ConnectorConnectionBundle) => {
-      setConnectors(prev => upsertConnector(prev, connector));
-      if (connection) {
-        setActiveConnection({ connector, connection });
-      }
-    },
-    [],
-  );
-
-  async function handleQuickConnect(preset: QuickConnectPreset) {
-    const expected = ownerDid;
-    if (!expected || browserData.getSnapshot().did !== expected) return;
-    const isSameOwner = () =>
-      mountedRef.current && ownerRef.current === expected && browserData.getSnapshot().did === expected;
-    setQuickBusyClientId(preset.clientId);
-    setError('');
-    try {
-      const res = await gatewayApi<{
-        connector: ConnectorRegistrationEntry;
-        connection: ConnectorConnectionBundle;
-      }>(
-        '/connectors/enroll',
-        {
-          method: 'POST',
-          body: JSON.stringify({
-            clientId: preset.clientId,
-            displayName: preset.displayName,
-            allowedProtocols: [BRIAND_PROTOCOL_URI],
-            allowedMemoryScopes: enrollMemoryScopes,
-            grantedScopes: enrollScopes,
-          }),
-        },
-        expected,
-      );
-      if (!isSameOwner()) return;
-      setConnectors(prev => upsertConnector(prev, res.connector));
-      if (res.connection) {
-        setConnectionBundlesByClient(prev => ({
-          ...(bundlesOwnerRef.current === expected ? prev : {}),
-          [res.connector.clientId]: res.connection,
-        }));
-        bundlesOwnerRef.current = expected;
-        setActiveConnection({ connector: res.connector, connection: res.connection });
-        const copied = await copyValue(`quick-${preset.clientId}`, res.connection.mcpUrl);
-        if (isSameOwner()) setSetupCopied(copied);
-      }
-    } catch (err) {
-      if (isSameOwner()) setError(errorText(err));
-    } finally {
-      if (mountedRef.current && ownerRef.current === expected) setQuickBusyClientId(null);
-    }
-  }
-
-  async function handleOpenConnectionSetup(conn: ConnectorRegistrationEntry, options?: { openUrl?: string }) {
-    const bundle = connectionBundlesByClient[conn.clientId] ?? publicSetup;
+  async function handleOpenConnectionSetup(
+    target: Pick<ConnectorRegistrationEntry, 'clientId' | 'displayName'>,
+    options?: { openUrl?: string },
+  ) {
+    const bundle = connectionBundlesByClient[target.clientId] ?? publicSetup;
     if (!bundle) {
       setError('Connection setup details are not available yet. Try refreshing.');
       return;
     }
     setError('');
-    setActiveConnection({ connector: conn, connection: bundle });
-    const copied = await copyValue(`quick-${conn.clientId}`, bundle.baseMcpUrl || bundle.mcpUrl);
-    if (mountedRef.current) setSetupCopied(copied);
+    setActiveConnection({ connector: target, connection: bundle });
+    setSetupCopied(await copyValue(`quick-${target.clientId}`, bundle.baseMcpUrl || bundle.mcpUrl));
     if (options?.openUrl && typeof window !== 'undefined') {
       window.open(options.openUrl, '_blank', 'noopener,noreferrer');
     }
   }
 
-  const loadConnectors = useCallback(async () => {
-    const gen = ++loadGenRef.current;
+  useEffect(() => {
     if (!connected || !ownerDid) {
       setConnectors([]);
       setPublicSetup(null);
-      setImpactsByClient({});
       setConnectionBundlesByClient({});
       setActiveConnection(null);
       setLoading(false);
       return;
     }
-    const expected = ownerDid;
-    const isCurrent = () =>
-      mountedRef.current &&
-      loadGenRef.current === gen &&
-      ownerRef.current === expected &&
-      browserData.getSnapshot().did === expected;
-    setLoading(true);
-    setError('');
-    try {
-      const data = await gatewayApi<ConnectorsApiResponse>('/connectors', {}, expected);
-      if (!isCurrent()) return;
-      setConnectors(Array.isArray(data.connectors) ? data.connectors : []);
-      setPublicSetup(data.setup ?? null);
-      setImpactsByClient(data.impacts && typeof data.impacts === 'object' ? data.impacts : {});
-      if (data.connections && typeof data.connections === 'object') {
-        const nextConnections = data.connections;
-        setConnectionBundlesByClient(prev => ({
-          ...(bundlesOwnerRef.current === expected ? prev : {}),
-          ...nextConnections,
-        }));
-        bundlesOwnerRef.current = expected;
-      } else if (bundlesOwnerRef.current !== expected) {
-        setConnectionBundlesByClient({});
-        bundlesOwnerRef.current = expected;
+    let active = true;
+    let gen = 0;
+    const load = async () => {
+      const currentGen = ++gen;
+      const isCurrent = () => active && gen === currentGen && browserData.getSnapshot().did === ownerDid;
+      setLoading(true);
+      setError('');
+      try {
+        const data = await gatewayApi<ConnectorsApiResponse>('/connectors', {}, ownerDid);
+        if (!isCurrent()) return;
+        setConnectors(Array.isArray(data.connectors) ? data.connectors : []);
+        setPublicSetup(data.setup ?? null);
+        if (data.connections && typeof data.connections === 'object') {
+          setConnectionBundlesByClient(prev => ({ ...prev, ...data.connections }));
+        }
+      } catch (err) {
+        if (isCurrent()) setError(errorText(err));
+      } finally {
+        if (isCurrent()) setLoading(false);
       }
-    } catch (err) {
-      if (isCurrent()) setError(errorText(err));
-    } finally {
-      if (isCurrent()) setLoading(false);
-    }
+    };
+    void load();
+    const unwatch = watchChanges(ownerDid, 'connectors', () => void load());
+    return () => {
+      active = false;
+      unwatch();
+    };
   }, [connected, ownerDid]);
 
-  useEffect(() => {
-    void loadConnectors();
-  }, [loadConnectors]);
-
-  // New enrollments, revocations and queued suggestions appear without a reload.
-  useEffect(
-    () => (connected && ownerDid ? watchChanges(ownerDid, 'connectors', () => void loadConnectors()) : undefined),
-    [loadConnectors, connected, ownerDid],
-  );
-
   async function handleRevokeModule(entryId: string, moduleUri: string) {
-    const expected = ownerDid;
-    if (!expected || browserData.getSnapshot().did !== expected) return;
-    const isSameOwner = () =>
-      mountedRef.current && ownerRef.current === expected && browserData.getSnapshot().did === expected;
-    const busyKey = `${entryId}:${moduleUri}`;
-    setRevokingModuleKey(busyKey);
+    if (!ownerDid || browserData.getSnapshot().did !== ownerDid) return;
+    setRevokingModuleKey(`${entryId}:${moduleUri}`);
     setError('');
     try {
       const res = await gatewayApi<{ connector: ConnectorRegistrationEntry }>(
         `/connectors/${encodeURIComponent(entryId)}/modules/revoke`,
-        {
-          method: 'POST',
-          body: JSON.stringify({ module: moduleUri }),
-        },
-        expected,
+        { method: 'POST', body: JSON.stringify({ module: moduleUri }) },
+        ownerDid,
       );
-      if (!isSameOwner()) return;
+      if (browserData.getSnapshot().did !== ownerDid) return;
       setConnectors(prev => replaceConnector(prev, entryId, res.connector));
     } catch (err) {
-      if (isSameOwner()) setError(errorText(err));
+      if (browserData.getSnapshot().did === ownerDid) setError(errorText(err));
     } finally {
-      if (mountedRef.current && ownerRef.current === expected) setRevokingModuleKey(null);
+      setRevokingModuleKey(null);
     }
   }
 
   async function handleGrantModule(conn: ConnectorRegistrationEntry, moduleUri: string, access: 'read' | 'write') {
-    const expected = ownerDid;
-    if (!expected || !moduleUri || browserData.getSnapshot().did !== expected) return;
-    const isSameOwner = () =>
-      mountedRef.current && ownerRef.current === expected && browserData.getSnapshot().did === expected;
+    if (!ownerDid || !moduleUri || browserData.getSnapshot().did !== ownerDid) return;
     setGrantBusyEntryId(conn.entryId);
     setError('');
     const label =
@@ -367,54 +226,37 @@ export function ConnectorPanel({
         },
         () => browserBackground.authorize([moduleUri], true, access),
       );
-      if (!isSameOwner()) return;
-    } catch (err) {
-      if (isSameOwner()) {
-        if (isConnectCancelledError(err)) {
-          setError('Wallet approval wasn’t completed. Try again when ready.');
-        } else {
-          setError(errorText(err));
-        }
-      }
-      if (mountedRef.current && ownerRef.current === expected) setGrantBusyEntryId(null);
-      return;
-    }
-    try {
+      if (browserData.getSnapshot().did !== ownerDid) return;
       const res = await gatewayApi<{ connector: ConnectorRegistrationEntry }>(
         `/connectors/${encodeURIComponent(conn.entryId)}/modules/grant`,
-        {
-          method: 'POST',
-          body: JSON.stringify({ module: moduleUri, access }),
-        },
-        expected,
+        { method: 'POST', body: JSON.stringify({ module: moduleUri, access }) },
+        ownerDid,
       );
-      if (!isSameOwner()) return;
+      if (browserData.getSnapshot().did !== ownerDid) return;
       setConnectors(prev => replaceConnector(prev, conn.entryId, res.connector));
       setGrantingEntryId(prev => (prev === conn.entryId ? null : prev));
     } catch (err) {
-      if (isSameOwner()) setError(errorText(err));
+      if (browserData.getSnapshot().did === ownerDid) {
+        setError(
+          isConnectCancelledError(err) ? 'Wallet approval wasn’t completed. Try again when ready.' : errorText(err),
+        );
+      }
     } finally {
-      if (mountedRef.current && ownerRef.current === expected) setGrantBusyEntryId(null);
+      setGrantBusyEntryId(null);
     }
   }
 
   async function handleRevoke(entryId: string) {
-    const expected = ownerDid;
-    if (!expected || browserData.getSnapshot().did !== expected) return;
-    const isSameOwner = () =>
-      mountedRef.current && ownerRef.current === expected && browserData.getSnapshot().did === expected;
+    if (!ownerDid || browserData.getSnapshot().did !== ownerDid) return;
     setRevokingId(entryId);
     setError('');
     try {
       const res = await gatewayApi<{ connector: ConnectorRegistrationEntry }>(
         `/connectors/${encodeURIComponent(entryId)}/revoke`,
-        {
-          method: 'POST',
-          body: '{}',
-        },
-        expected,
+        { method: 'POST', body: '{}' },
+        ownerDid,
       );
-      if (!isSameOwner()) return;
+      if (browserData.getSnapshot().did !== ownerDid) return;
       setConnectors(prev => replaceConnector(prev, entryId, res.connector));
       setConnectionBundlesByClient(prev => {
         if (!prev[res.connector.clientId]) return prev;
@@ -422,16 +264,15 @@ export function ConnectorPanel({
         delete next[res.connector.clientId];
         return next;
       });
-      setActiveConnection(prev => (prev?.connector.entryId === entryId ? null : prev));
+      setActiveConnection(prev => (prev?.connector.clientId === res.connector.clientId ? null : prev));
     } catch (err) {
-      if (isSameOwner()) setError(errorText(err));
+      if (browserData.getSnapshot().did === ownerDid) setError(errorText(err));
     } finally {
-      if (mountedRef.current && ownerRef.current === expected) setRevokingId(null);
+      setRevokingId(null);
     }
   }
 
   const agentSuggestions = memories.filter(m => m.status === 'unreviewed' && m.originClass === 'agent');
-
   const activeConnectors = connectors.filter(c => !c.revokedAt);
   const revokedConnectors = connectors.filter(c => !!c.revokedAt);
 
@@ -445,7 +286,6 @@ export function ConnectorPanel({
         revokingModuleKey={revokingModuleKey}
         isGranting={grantingEntryId === conn.entryId}
         isGrantBusy={grantBusyEntryId === conn.entryId}
-        isQuickBusy={quickBusyClientId === conn.clientId}
         isCopied={copiedKey === `quick-${conn.clientId}`}
         onStartGrant={entryId => {
           setGrantingEntryId(entryId);
@@ -542,11 +382,9 @@ export function ConnectorPanel({
             publicSetup={publicSetup}
             activeConnectors={activeConnectors}
             connectionBundlesByClient={connectionBundlesByClient}
-            quickBusyClientId={quickBusyClientId}
             copiedKey={copiedKey}
             onCopy={(key, text) => void copyValue(key, text)}
-            onQuickConnect={preset => void handleQuickConnect(preset)}
-            onOpenConnectionSetup={(conn, opts) => void handleOpenConnectionSetup(conn, opts)}
+            onOpenConnectionSetup={(target, opts) => void handleOpenConnectionSetup(target, opts)}
           >
             {activeConnection && (
               <ConnectorSetupCard
@@ -591,27 +429,7 @@ export function ConnectorPanel({
             <div className="section-heading">
               <h2 id="more-heading">More options</h2>
             </div>
-
             <AgentSkillCard copiedKey={copiedKey} onCopy={(key, text) => void copyValue(key, text)} />
-
-            <div className="card">
-              <p className="field-hint">
-                Using another MCP-compatible tool? Approve it with your wallet to give it a scoped connection.
-              </p>
-              <div className="card-actions">
-                <ConnectorEnrollForm
-                  ownerDid={ownerDid}
-                  activeConnectors={activeConnectors}
-                  impactsByClient={impactsByClient}
-                  enrollScopes={enrollScopes}
-                  enrollMemoryScopes={enrollMemoryScopes}
-                  onChangeScopes={setEnrollScopes}
-                  onChangeMemoryScopes={setEnrollMemoryScopes}
-                  onEnrolled={handleWalletEnrolled}
-                  onError={setError}
-                />
-              </div>
-            </div>
           </section>
           <p className="page-footnote">
             <ShieldCheck size={14} /> Connected tools only read collections you approve, never receive your wallet keys,

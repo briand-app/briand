@@ -15,7 +15,6 @@ import { createDefaultLocalConnectorEntry } from '../mcp/server/index.js';
 import { DelegatedDwnSessionPool } from '../mcp/stores/index.js';
 import { MicroAppArtifactStore } from '../microapp-artifacts.js';
 import { R2AppPublisher } from '../r2-app-publisher.js';
-import { WorkerSandboxManager } from '../worker-sandbox.js';
 import {
   createWorkspaceTestEnv,
   inferenceResult,
@@ -268,7 +267,6 @@ export async function createMicroAppTestEnv(options: MicroAppTestEnvOptions = {}
   const prefix = options.prefix ?? 'microapp';
   const secret = options.secret ?? `${prefix}-test-secret-minimum-32-bytes-ok!`;
   let deleteHandle: Awaited<ReturnType<typeof createDeleteEnabledAcquire>> | undefined;
-  let sandbox: WorkerSandboxManager | undefined;
   let artifacts: MicroAppArtifactStore | undefined;
 
   const defaultArtifact = (req: AppArtifactRequest): Promise<AppArtifact> => {
@@ -321,10 +319,9 @@ export async function createMicroAppTestEnv(options: MicroAppTestEnvOptions = {}
     deleteHandle = await createDeleteEnabledAcquire(wsEnv.f, options.deleteAccess);
   }
   if (options.artifacts !== false) {
-    sandbox = new WorkerSandboxManager({ lotsBaseDir: join(wsEnv.f.dir, `${prefix}-lots`), useBwrap: false });
     artifacts = new MicroAppArtifactStore({
       rootDir: join(wsEnv.f.dir, `${prefix}-artifacts`),
-      sandbox,
+      useBwrap: false,
       ...(options.capturePreviews !== undefined ? { capturePreviews: options.capturePreviews } : {}),
     });
   }
@@ -335,7 +332,6 @@ export async function createMicroAppTestEnv(options: MicroAppTestEnvOptions = {}
     dwn: wsEnv.dwn!,
     ledgerPath: wsEnv.ledgerPath,
     secret: wsEnv.secret,
-    sandbox,
     artifacts,
     get ledger() {
       return wsEnv.ledger;

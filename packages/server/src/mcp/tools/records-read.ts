@@ -34,16 +34,17 @@ function presentRecordWithVersion(ctx: McpServerContext, entry: ConnectorRegistr
   };
 }
 
-function parseTemporalAndSort(args: Record<string, unknown>) {
-  const sinceBound = parseTemporalBound(args.since, 'start');
-  if (!sinceBound.ok) throw new MemoryMcpError(sinceBound.message, 400, 'INVALID_ARGUMENTS');
-  const untilBound = parseTemporalBound(args.until, 'end');
-  if (!untilBound.ok) throw new MemoryMcpError(untilBound.message, 400, 'INVALID_ARGUMENTS');
-  if (sinceBound.ms !== undefined && untilBound.ms !== undefined && sinceBound.ms > untilBound.ms) {
-    throw new MemoryMcpError('since must be earlier than or equal to until.', 400, 'INVALID_ARGUMENTS');
-  }
-  const sort: RecordSortOrder | undefined = args.sort === 'recent' || args.sort === 'oldest' ? args.sort : undefined;
-  return { sinceBound, untilBound, sort };
+function parseRecordQueryParams(args: Record<string, unknown>) {
+  const since = parseTemporalBound(args.since, 'start');
+  const until = parseTemporalBound(args.until, 'end');
+  return {
+    query: typeof args.query === 'string' ? args.query.trim() : undefined,
+    limit: typeof args.limit === 'number' ? args.limit : 25,
+    rawCursor: typeof args.cursor === 'string' && args.cursor.trim() ? args.cursor.trim() : undefined,
+    sinceNormalized: since.ok ? since.normalized : undefined,
+    untilNormalized: until.ok ? until.normalized : undefined,
+    sort: (args.sort === 'recent' || args.sort === 'oldest' ? args.sort : undefined) as RecordSortOrder | undefined,
+  };
 }
 
 function recordCursorBinding(
@@ -280,14 +281,6 @@ function buildAccessNeededResponse(
   };
 }
 
-function parseRecordQueryParams(args: Record<string, unknown>) {
-  const query = typeof args.query === 'string' ? args.query.trim() : undefined;
-  const limit = Math.min(50, Math.max(1, Number(args.limit ?? 25)));
-  const rawCursor = typeof args.cursor === 'string' && args.cursor.trim() ? args.cursor.trim() : undefined;
-  const { sinceBound, untilBound, sort } = parseTemporalAndSort(args);
-  return { query, limit, rawCursor, sinceBound, untilBound, sort };
-}
-
 async function readDelegatedRecordOrPage(
   ctx: McpServerContext,
   entry: ConnectorRegistrationEntry,
@@ -402,8 +395,8 @@ export async function readCollectionRecords(
       query: q.query,
       limit: q.limit,
       rawCursor: q.rawCursor,
-      since: q.sinceBound.normalized,
-      until: q.untilBound.normalized,
+      since: q.sinceNormalized,
+      until: q.untilNormalized,
       sort: q.sort,
       signal,
       onRawPageCoverage,
@@ -432,8 +425,8 @@ export async function readCollectionRecords(
         : {
             query: q.query,
             limit: q.limit,
-            ...(q.sinceBound.normalized ? { since: q.sinceBound.normalized } : {}),
-            ...(q.untilBound.normalized ? { until: q.untilBound.normalized } : {}),
+            ...(q.sinceNormalized ? { since: q.sinceNormalized } : {}),
+            ...(q.untilNormalized ? { until: q.untilNormalized } : {}),
             ...(q.sort ? { sort: q.sort } : {}),
             ...(q.rawCursor ? { cursor: q.rawCursor } : {}),
           }),
@@ -479,8 +472,8 @@ export async function readCollectionRecords(
       query: q.query,
       limit: q.limit,
       rawCursor: q.rawCursor,
-      since: q.sinceBound.normalized,
-      until: q.untilBound.normalized,
+      since: q.sinceNormalized,
+      until: q.untilNormalized,
       sort: q.sort,
       signal,
       onRawPageCoverage,

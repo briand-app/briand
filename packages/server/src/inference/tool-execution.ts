@@ -1,5 +1,6 @@
 import Ajv, { type ValidateFunction } from 'ajv';
-import { detectCredentialLeak, hasSecretFieldKey } from '@briand/shared/memory';
+import { detectCredentialLeak, hasSecretFieldKey, scrubSecretFields } from '@briand/shared/memory';
+import { isRecord } from '@briand/shared/record-schema';
 import { MAX_WEB_SOURCES, sanitizeWebSources, webSourceIdentity, type WebSource } from '@briand/shared/web-sources';
 import { EntitlementError } from '../entitlement-ledger.js';
 import { addUsage } from '../openrouter-http.js';
@@ -48,6 +49,16 @@ export interface RoundToolState {
 
 export function isResearchTool(name: string): boolean {
   return name.startsWith('web_');
+}
+
+export function sanitizeToolCallArgs(raw: string): string {
+  try {
+    const parsed = JSON.parse(raw);
+    if (isRecord(parsed)) return JSON.stringify(scrubSecretFields(parsed));
+  } catch {
+    /* fall through to string leak check */
+  }
+  return detectCredentialLeak(raw).leaked ? '[redacted]' : raw;
 }
 
 function getToolValidator(cache: WeakMap<object, ValidateFunction>, parameters: unknown): ValidateFunction {
@@ -170,7 +181,7 @@ export async function executeRoundToolCalls(options: {
     const toolRun: ToolRun = {
       id: call.id,
       name: call.function.name,
-      arguments: rawToolArgs,
+      arguments: scrubSecretFields(rawToolArgs),
       status: 'running',
     };
     state.toolRuns.push(toolRun);
@@ -246,9 +257,10 @@ export async function executeRoundToolCalls(options: {
       throw new InferenceToolError('The tool result is too large. Request fewer records or fields.');
     }
     state.toolResultBytes += resultBytes;
+    const parsedResult = JSON.parse(serialized);
     Object.assign(toolRun, {
       status: 'completed',
-      result: JSON.parse(serialized),
+      result: isRecord(parsedResult) ? scrubSecretFields(parsedResult) : parsedResult,
       durationMs: Date.now() - toolStart,
     });
     if (nextSources) state.sources = nextSources;

@@ -412,7 +412,7 @@ test('#3: computeNextRoutineRunMs handles weekdays Fri -> Mon and RoutineService
 
   const fakeInference: InferenceProvider = {
     model: 'fixture',
-    async generate() {
+    async run() {
       return {
         model: 'fixture',
         content: JSON.stringify({
@@ -429,11 +429,14 @@ test('#3: computeNextRoutineRunMs handles weekdays Fri -> Mon and RoutineService
           ],
         }),
         reasoningDetails: [],
+        toolRuns: [],
+        durationMs: 1,
+        generationIds: [],
         usage: { promptTokens: 10, completionTokens: 20, totalTokens: 30 },
         finishReason: 'stop',
       };
     },
-    async run() {
+    async generate() {
       throw new Error('unused');
     },
   };

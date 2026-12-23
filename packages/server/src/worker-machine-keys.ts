@@ -9,7 +9,7 @@ import {
 import { openWithHkdf, sealWithHkdf } from './crypto-seal.js';
 
 interface SealedEnclaveKeysEnvelope {
-  version: 1 | 2;
+  version: 2;
   saltHex: string;
   ivHex: string;
   tagHex: string;
@@ -74,11 +74,7 @@ export async function ensureSealedMachinePublicKeys(
   const sealedPath = join(dataDir, 'enclave-keys.sealed.json');
   if (existsSync(sealedPath)) {
     const parsed = JSON.parse(readFileSync(sealedPath, 'utf8')) as SealedEnclaveKeysEnvelope;
-    if (
-      (parsed.version === 1 || parsed.version === 2) &&
-      parsed.enclavePublicKeyJwk &&
-      parsed.coordinatorPublicKeyJwk
-    ) {
+    if (parsed.version === 2 && parsed.enclavePublicKeyJwk && parsed.coordinatorPublicKeyJwk) {
       return {
         enclavePublicKeyJwk: parsed.enclavePublicKeyJwk,
         coordinatorPublicKeyJwk: parsed.coordinatorPublicKeyJwk,
@@ -151,7 +147,7 @@ export async function loadMachineCryptoKeys(
   const sealedPath = join(dataDir, 'enclave-keys.sealed.json');
   const envelope = JSON.parse(readFileSync(sealedPath, 'utf8')) as SealedEnclaveKeysEnvelope;
   const secret = resolveVolumeSecretBytes(dataDir);
-  const isV2 = envelope.version === 2;
+  if (envelope.version !== 2) throw new Error('Unsupported enclave key envelope version.');
   const decrypted = openWithHkdf(
     secret,
     {
@@ -161,8 +157,8 @@ export async function loadMachineCryptoKeys(
       ciphertext: Buffer.from(envelope.ciphertextHex, 'hex'),
     },
     {
-      info: isV2 ? `enbox-machine-enclave-v2:${ownerDid}` : `enbox-machine-enclave-v1:${ownerDid}:${machineId}`,
-      aad: isV2 ? ownerDid : `${ownerDid}:${machineId}`,
+      info: `enbox-machine-enclave-v2:${ownerDid}`,
+      aad: ownerDid,
     },
   );
 

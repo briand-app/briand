@@ -7,7 +7,7 @@ import type { EnclaveAttestationDocument } from '@briand/shared/enclave-attestat
 import type { JobDiagnosticEvent } from '../background-job-runner.js';
 import type { FleetLedger, FleetMachineState, MachineStatus } from '../fleet-ledger.js';
 import type { LocalWorkerMachineProvisionerOptions } from '../local-worker-provisioner.js';
-import type { MachineProvisioner, ProvisionedMachine } from '../machine-provisioner.js';
+import { WORKER_MACHINE_SPEC, type MachineProvisioner, type ProvisionedMachine } from '../machine-provisioner.js';
 import type { UseBwrapMode } from '../worker-sandbox.js';
 
 export interface MachineStatusView {
@@ -77,14 +77,6 @@ export interface GatewaySigningKeys {
   publicKeyJwk: { kty: 'OKP'; crv: 'Ed25519'; x: string };
 }
 
-export interface MachineRpcContext {
-  readonly fleetLedger: FleetLedger;
-  readonly gatewayKeysPromise: Promise<GatewaySigningKeys>;
-  readonly syncedAwakeMachines: Set<string>;
-  readonly verifiedAwake: Map<string, number>;
-  readonly getFetch: () => typeof fetch;
-}
-
 /**
  * Associates an ephemeral local machine root directory with a `FleetLedger` instance when
  * `lotsRootDir` is omitted, so simulated Gateway restarts sharing the same `FleetLedger`
@@ -150,9 +142,9 @@ export function ledgerMachineToProvisioned(row: FleetMachineState, now: () => st
     volumeId: row.volumeId,
     region: row.region,
     state: row.status === 'running' ? 'awake' : 'suspended',
-    vcpus: Math.max(2, row.tierSpec.cpus),
-    memoryMb: Math.max(2048, row.tierSpec.memoryMb),
-    volumeGb: Math.max(2, row.tierSpec.volumeGb),
+    vcpus: WORKER_MACHINE_SPEC.cpus,
+    memoryMb: WORKER_MACHINE_SPEC.memoryMb,
+    volumeGb: WORKER_MACHINE_SPEC.volumeGb,
     ...(row.internalUrl ? { internalUrl: row.internalUrl } : {}),
     ...(row.enclavePublicKeyJwk ? { enclavePublicKeyJwk: row.enclavePublicKeyJwk } : {}),
     ...(row.coordinatorPublicKeyJwk ? { coordinatorPublicKeyJwk: row.coordinatorPublicKeyJwk } : {}),

@@ -179,9 +179,6 @@ function parseMemoryProposalInput(
       'FORBIDDEN_SCOPE',
     );
   }
-  if (fields.conversationExternalId && fields.conversationExternalId.length > 160) {
-    throw new MemoryMcpError('conversationExternalId must be at most 160 characters.', 400);
-  }
   if (
     fields.conversationExternalId &&
     ctx.options.background?.coordinator.jobs.isForgottenSource(entry.ownerDid, fields.conversationExternalId)
@@ -197,106 +194,6 @@ function parseMemoryProposalInput(
   }
   const payloadDigest = computeMemoryProposalDigest(fields);
   return { ...fields, idempotencyKey, payloadDigest };
-}
-
-const LEGACY_MEMORY_PROPOSAL_KEYS = new Set([
-  'content',
-  'category',
-  'kind',
-  'slotKey',
-  'supersedesId',
-  'reviewedPredecessorVersion',
-  'status',
-  'originClass',
-  'evidence',
-  'provenance',
-]);
-
-async function matchesLegacyMemoryProposalInput(
-  ctx: McpServerContext,
-  entry: ConnectorRegistrationEntry,
-  existingJob: BackgroundJob,
-  existingInput: Record<string, unknown>,
-  parsed: ReturnType<typeof parseMemoryProposalInput>,
-): Promise<boolean> {
-  // Pre-PR-#38 jobs stored `{ memory: { ...memory, provenance } }` without `mcpPayloadDigest`.
-  if (Object.keys(existingInput).some(key => key !== 'memory')) return false;
-  const existingLineage = ctx.originLineage(existingJob.origin);
-  if (existingLineage === undefined || existingLineage !== ctx.lineage(entry)) return false;
-  const existingMemory = existingInput.memory;
-  if (!isRecord(existingMemory)) return false;
-  if (Object.keys(existingMemory).some(key => !LEGACY_MEMORY_PROPOSAL_KEYS.has(key))) return false;
-  if (existingMemory.status !== undefined && existingMemory.status !== 'unreviewed') return false;
-  if (existingMemory.originClass !== undefined && existingMemory.originClass !== 'agent') return false;
-  if (existingMemory.provenance !== undefined) {
-    if (!isRecord(existingMemory.provenance)) return false;
-    if (existingMemory.provenance.spiffeId !== undefined && existingMemory.provenance.spiffeId !== entry.spiffeId) {
-      return false;
-    }
-    if (
-      existingMemory.provenance.registrationEntryId !== undefined &&
-      existingMemory.provenance.registrationEntryId !== entry.entryId
-    ) {
-      return false;
-    }
-  }
-  if (
-    existingMemory.content !== parsed.content ||
-    existingMemory.category !== parsed.category ||
-    existingMemory.kind !== parsed.kind
-  ) {
-    return false;
-  }
-  const existingSlotKey =
-    existingMemory.slotKey === undefined
-      ? undefined
-      : typeof existingMemory.slotKey === 'string'
-        ? normalizeSlotKey(existingMemory.slotKey)
-        : null;
-  if (existingSlotKey === null || existingSlotKey !== parsed.slotKey) return false;
-  const existingSupersedesId =
-    existingMemory.supersedesId === undefined
-      ? undefined
-      : typeof existingMemory.supersedesId === 'string'
-        ? existingMemory.supersedesId
-        : null;
-  if (existingSupersedesId === null || existingSupersedesId !== parsed.supersedesId) return false;
-  if (!parsed.supersedesId && existingMemory.reviewedPredecessorVersion !== undefined) return false;
-  if (!Array.isArray(existingMemory.evidence)) return false;
-  if (canonicalJson(existingMemory.evidence) !== canonicalJson(parsed.evidence)) return false;
-  if (parsed.expectedVersion) {
-    if (typeof existingMemory.reviewedPredecessorVersion !== 'string' || !parsed.supersedesId) return false;
-    const direct = verifyMemoryVersionHandle(ctx.versionSecret, parsed.expectedVersion, {
-      ownerDid: entry.ownerDid,
-      actorId: entry.spiffeId,
-      grantGeneration: ctx.lineage(entry),
-      memoryId: parsed.supersedesId,
-      slotKey: parsed.slotKey ?? '',
-      kind: parsed.kind,
-    });
-    if (direct.ok) {
-      if (direct.revisionFingerprint !== existingMemory.reviewedPredecessorVersion) return false;
-    } else if (!parsed.slotKey) {
-      const memState = await loadFilteredMemoriesWithCoverage(ctx, entry).catch(() => undefined);
-      const predecessor = memState?.visible.find(item => item.id === parsed.supersedesId);
-      const predSlot = normalizeSlotKey(predecessor?.slotKey);
-      if (!predSlot) return false;
-      const withPredSlot = verifyMemoryVersionHandle(ctx.versionSecret, parsed.expectedVersion, {
-        ownerDid: entry.ownerDid,
-        actorId: entry.spiffeId,
-        grantGeneration: ctx.lineage(entry),
-        memoryId: parsed.supersedesId,
-        slotKey: predSlot,
-        kind: parsed.kind,
-      });
-      if (!withPredSlot.ok || withPredSlot.revisionFingerprint !== existingMemory.reviewedPredecessorVersion) {
-        return false;
-      }
-    } else {
-      return false;
-    }
-  }
-  return true;
 }
 
 async function prepareMemoryProposal(
@@ -315,21 +212,17 @@ async function prepareMemoryProposal(
     jobs.findByIdempotencyKey(entry.ownerDid, bgKey);
   if (existingJob) {
     const existingInput = jobs.input(entry.ownerDid, existingJob.id);
-    const sameOwnerAndActor =
-      existingJob.kind === 'memory.propose' &&
-      existingJob.origin?.channel === 'mcp' &&
-      existingJob.origin.actorId === entry.spiffeId;
     const sameLineage =
       ctx.originLineage(existingJob.origin) === undefined ||
       ctx.originLineage(existingJob.origin) === ctx.lineage(entry);
-    let matches = false;
-    if (sameOwnerAndActor && isRecord(existingInput)) {
-      if (typeof existingInput.mcpPayloadDigest === 'string') {
-        matches = sameLineage && existingInput.mcpPayloadDigest === payloadDigest;
-      } else if (existingInput.mcpPayloadDigest === undefined) {
-        matches = await matchesLegacyMemoryProposalInput(ctx, entry, existingJob, existingInput, parsed);
-      }
-    }
+    const matches =
+      existingJob.kind === 'memory.propose' &&
+      existingJob.origin?.channel === 'mcp' &&
+      existingJob.origin.actorId === entry.spiffeId &&
+      sameLineage &&
+      isRecord(existingInput) &&
+      typeof existingInput.mcpPayloadDigest === 'string' &&
+      existingInput.mcpPayloadDigest === payloadDigest;
     if (!matches) {
       throw new MemoryMcpError(
         'This idempotencyKey was already used for a different memory proposal.',
@@ -577,17 +470,10 @@ export const handleMemoryRecall: McpToolHandler = async (ctx, call, args) => {
   };
 };
 
-function canonicalizeBatchItems(rawItems: unknown[], convExt?: string) {
-  return rawItems.map((rawItem, index) => {
-    if (!isRecord(rawItem)) throw new MemoryMcpError(`items[${index}] must be an object.`, 400);
+function canonicalizeBatchItems(rawItems: Array<Record<string, unknown>>, convExt?: string) {
+  return rawItems.map(rawItem => {
     const fields = normalizeMemoryProposalFields(rawItem, convExt);
-    const itemIdempotencyKey =
-      typeof rawItem.idempotencyKey === 'string' && rawItem.idempotencyKey.trim()
-        ? rawItem.idempotencyKey.trim()
-        : undefined;
-    if (itemIdempotencyKey && itemIdempotencyKey.length > 240) {
-      throw new MemoryMcpError(`items[${index}].idempotencyKey must be at most 240 characters.`, 400);
-    }
+    const itemIdempotencyKey = typeof rawItem.idempotencyKey === 'string' ? rawItem.idempotencyKey.trim() : undefined;
     return {
       ...fields,
       ...(itemIdempotencyKey ? { idempotencyKey: itemIdempotencyKey } : {}),
@@ -630,7 +516,7 @@ async function proposeMemoryBatch(
   ctx: McpServerContext,
   entry: ConnectorRegistrationEntry,
   args: Record<string, unknown>,
-  rawItems: unknown[],
+  rawItems: Array<Record<string, unknown>>,
   effectiveScopes?: readonly string[],
 ): Promise<Record<string, unknown>> {
   const idempotencyKey = String(args.idempotencyKey || '').trim();
@@ -686,7 +572,6 @@ async function proposeMemoryBatch(
   try {
     const preparedItems: PreparedMemoryProposal[] = [];
     for (const [index, rawItem] of rawItems.entries()) {
-      if (!isRecord(rawItem)) throw new MemoryMcpError(`items[${index}] must be an object.`, 400);
       preparedItems.push(
         await prepareMemoryProposal(ctx, entry, {
           ...rawItem,
@@ -729,7 +614,13 @@ export const handleMemoryPropose: McpToolHandler = async (ctx, call, args) => {
     throw new MemoryMcpError('Background workspace is unavailable.', 503);
   }
   if (Array.isArray(args.items)) {
-    return proposeMemoryBatch(ctx, call.entry, args, args.items, call.effectiveScopes);
+    return proposeMemoryBatch(
+      ctx,
+      call.entry,
+      args,
+      args.items as Array<Record<string, unknown>>,
+      call.effectiveScopes,
+    );
   }
   return proposeMemory(ctx, call.entry, args, call.effectiveScopes);
 };

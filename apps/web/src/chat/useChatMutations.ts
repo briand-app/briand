@@ -10,7 +10,7 @@ import {
 import { type AttachmentRef, sanitizeAttachmentRefs } from '@briand/shared/attachments';
 import type { BackgroundJob } from '@briand/shared/background-jobs';
 import { ApiError, type Conversation, type Message } from '../api';
-import { browserData } from '../enbox-client';
+import { browserData } from '../enbox';
 import { errorText } from '../error-text';
 import type { FeedbackModalState } from '../shell/types';
 import { jobConversationId } from '../trace-bundle';

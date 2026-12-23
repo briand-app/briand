@@ -7,7 +7,7 @@ import {
   type TypedModule,
 } from '@enbox/browser';
 import { useEnboxConnection, useFeature } from '@enbox/react';
-import { buildTypedModulesMap, clearDecodedSnapshots, disposeValidatorWorker } from './runtime-modules';
+import { buildTypedModulesMap, clearDecodedSnapshots } from './runtime-modules';
 import { buildAppStoreDefinition } from './runtime-store';
 import {
   externalHostsOf,
@@ -23,7 +23,7 @@ import {
 
 export { parseCsv, parseRss } from './data-parsers';
 export { createObservedCollection } from './runtime-collections';
-export { clearDecodedSnapshots, disposeValidatorWorker, validateRecordWithWorker } from './runtime-modules';
+export { clearDecodedSnapshots, setRecordValidator, validateRecordData } from './runtime-modules';
 export {
   EMPTY_COLLECTION_STATE,
   externalHostsOf,
@@ -146,7 +146,6 @@ export function createLiveApplication(boot: AppBootData): ApplicationRuntime {
   application.connection.subscribe(snapshot => {
     if (snapshot.phase === 'disconnected') {
       clearDecodedSnapshots();
-      disposeValidatorWorker();
     }
   });
   return application;

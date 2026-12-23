@@ -1,4 +1,3 @@
-import { detectCredentialLeak, hasSecretFieldKey, scrubSecretFields } from '@briand/shared/memory';
 import type { DirectoryModule } from '@briand/shared/module-directory';
 import { recordTitle } from '@briand/shared/record-display';
 import { isRecord } from '@briand/shared/record-schema';
@@ -11,29 +10,10 @@ import type {
 import { JobExecutionError, type JobExecutionContext, JobWaitError } from '../background-job-runner.js';
 import type { BackgroundWorkspace } from '../background-workspace.js';
 import { errorOrigin } from '../error-origin.js';
-import type { InferenceResult, ToolRun } from '../inference.js';
+import type { InferenceResult } from '../inference.js';
 import { sumUsage } from '../openrouter-http.js';
 import { writeTraceBestEffort } from '../trace-writer.js';
 import type { BackgroundChatInput, ChatCheckpoint } from './types.js';
-
-const isRedactedArgs = (args: unknown): boolean =>
-  isRecord(args) && args.redacted === true && Object.keys(args).length === 1;
-
-function sanitizeTraceToolRun(tr: ToolRun): ToolRun {
-  const args = isRecord(tr.arguments) ? tr.arguments : {};
-  const redacted =
-    isRedactedArgs(args) ||
-    (tr.status === 'failed' &&
-      ((typeof tr.error === 'string' &&
-        /does not satisfy the hosted policy|authentication secrets|credential/i.test(tr.error)) ||
-        hasSecretFieldKey(args) ||
-        detectCredentialLeak(JSON.stringify(args)).leaked));
-  return {
-    ...tr,
-    arguments: redacted ? { redacted: true } : scrubSecretFields(args),
-    ...(tr.result !== undefined ? { result: isRecord(tr.result) ? scrubSecretFields(tr.result) : tr.result } : {}),
-  };
-}
 
 const present = (obj: Record<string, unknown>): Record<string, unknown> =>
   Object.fromEntries(
@@ -48,59 +28,21 @@ const omitKeys = (obj: object, keys: string): Record<string, unknown> => {
   return Object.fromEntries(Object.entries(obj).filter(([k]) => !drop.has(k)));
 };
 
-function sanitizeTraceRounds(rounds: readonly InferenceRoundTrace[] | undefined): InferenceRoundTrace[] | undefined {
+function compactRounds(rounds: readonly InferenceRoundTrace[] | undefined): InferenceRoundTrace[] | undefined {
   if (!rounds?.length) return undefined;
-  return rounds.map(round => {
-    const safeRuns = Array.isArray(round.toolRuns) ? round.toolRuns.map(sanitizeTraceToolRun) : round.toolRuns;
-    const redactedIds = new Set((safeRuns ?? []).filter(tr => isRedactedArgs(tr.arguments)).map(tr => tr.id));
-    const safeCalls = Array.isArray(round.toolCalls)
-      ? round.toolCalls.map(call => {
-          if (redactedIds.has(call.id)) return { ...call, arguments: '{"redacted":true}' };
-          try {
-            const parsed = JSON.parse(call.arguments);
-            if (isRecord(parsed)) return { ...call, arguments: JSON.stringify(scrubSecretFields(parsed)) };
-          } catch {
-            /* fall through to string leak check */
-          }
-          return detectCredentialLeak(call.arguments).leaked ? { ...call, arguments: '[redacted]' } : call;
-        })
-      : round.toolCalls;
-    return { ...round, toolCalls: safeCalls, toolRuns: safeRuns };
-  });
+  return rounds.map(({ assistantText: _a, toolCalls: _c, toolRuns, subagents: _s, ...keep }) => ({
+    ...keep,
+    toolCalls: [],
+    toolRuns: (toolRuns ?? []).map(({ result: _r, ...tool }) => tool),
+  }));
 }
 
-function executionPayload(
-  src: { rounds?: readonly InferenceRoundTrace[]; reasoningDetails?: unknown[]; toolRuns?: readonly ToolRun[] },
-  opts?: { omitRounds?: boolean; rounds?: InferenceRoundTrace[]; compact?: boolean },
-) {
-  const rawRounds = opts?.rounds ?? (src.rounds?.length ? sanitizeTraceRounds(src.rounds) : undefined);
-  if (rawRounds) {
-    if (opts?.omitRounds) return {};
-    return {
-      rounds: opts?.compact
-        ? rawRounds.map(({ assistantText: _a, toolCalls: _c, toolRuns, subagents: _s, ...keep }) => ({
-            ...keep,
-            toolCalls: [],
-            toolRuns: (toolRuns ?? []).map(({ result: _r, ...tool }) => tool),
-            subagents: [],
-          }))
-        : rawRounds,
-    };
-  }
-  const runs = src.toolRuns?.length ? src.toolRuns.map(sanitizeTraceToolRun) : undefined;
-  return present({
-    reasoningDetails: src.reasoningDetails,
-    toolRuns: runs && opts?.compact ? runs.map(({ result: _r, ...t }) => t) : runs,
-  });
-}
-
-function sanitizeTracePasses(passes: readonly TurnPassTrace[], stripSinglePassRounds = false): TurnPassTrace[] {
+function normalizeTracePasses(passes: readonly TurnPassTrace[], stripSinglePassRounds = false): TurnPassTrace[] {
   return passes.map((pass, idx) => ({
     ...(omitKeys(pass, 'toolRuns reasoningDetails subagents rounds') as unknown as TurnPassTrace),
-    ...executionPayload(
-      { rounds: pass.rounds, reasoningDetails: pass.reasoningDetails, toolRuns: pass.toolRuns as ToolRun[] },
-      { omitRounds: stripSinglePassRounds && passes.length === 1 && idx === 0 },
-    ),
+    ...(!(stripSinglePassRounds && passes.length === 1 && idx === 0) && pass.rounds?.length
+      ? { rounds: pass.rounds }
+      : {}),
   }));
 }
 
@@ -174,7 +116,7 @@ export function buildTurnTrace(params: {
   const { jobId, createdAt, input, state, passRecorded, lastPassAnswer, status, errorInfo } = params;
   const passes = state.passes ?? [];
   const ans = state.answer ?? lastPassAnswer;
-  const ansRounds = ans?.rounds?.length ? sanitizeTraceRounds(ans.rounds) : undefined;
+  const ansRounds = ans?.rounds?.length ? ans.rounds : undefined;
   const totalUsage = sumUsage([...passes.map(p => p.usage), ...(!passRecorded && ans ? [ans.usage] : [])]);
   const generationIds = [...new Set([...passes.flatMap(p => p.generationIds ?? []), ...(ans?.generationIds ?? [])])];
   const savesEntries = Object.entries(state.saves ?? {});
@@ -214,12 +156,12 @@ export function buildTurnTrace(params: {
       attachments: state.attachments,
       steps: state.steps,
       policy: ans?.policy,
-      passes: passes.length ? sanitizeTracePasses(passes, Boolean(ansRounds)) : undefined,
+      passes: passes.length ? normalizeTracePasses(passes, Boolean(ansRounds)) : undefined,
       saves,
       queuedApps: state.queuedApps,
       error: errorInfo,
     }),
-    ...(ans ? { ...executionPayload(ans, { rounds: ansRounds }), sources: ans.sources ?? [] } : {}),
+    ...(ans ? { ...(ansRounds ? { rounds: ansRounds } : {}), sources: ans.sources ?? [] } : {}),
     createdAt,
     updatedAt: new Date().toISOString(),
   } as AssistantTurnTrace;
@@ -228,7 +170,7 @@ export function buildTurnTrace(params: {
 export function buildPassAnswerFields(answer: InferenceResult, includePartialContent = false): PassTraceExtra {
   return {
     ...pickKeys(answer, 'model finishReason generationIds usage policy'),
-    ...executionPayload(answer),
+    ...(answer.rounds?.length ? { rounds: answer.rounds } : {}),
     ...(includePartialContent && answer.content ? { partialContent: answer.content.slice(0, 24_000) } : {}),
   } as PassTraceExtra;
 }
@@ -250,17 +192,11 @@ export function buildCompactRunRecord(fullTrace: AssistantTurnTrace, written: { 
       id: written.id,
     };
   }
+  const rounds = compactRounds(fullTrace.rounds);
   const compactPasses = compactTracePasses(fullTrace.passes);
   return {
     ...omitKeys(fullTrace, 'systemPrompt saves attachments subagents toolRuns reasoningDetails rounds passes'),
-    ...executionPayload(
-      {
-        rounds: fullTrace.rounds,
-        reasoningDetails: fullTrace.reasoningDetails,
-        toolRuns: fullTrace.toolRuns as ToolRun[] | undefined,
-      },
-      { compact: true },
-    ),
+    ...(rounds ? { rounds } : {}),
     ...(compactPasses ? { passes: compactPasses } : {}),
     id: written.id,
   };

@@ -16,7 +16,6 @@ import { RoutineService } from './routine-service.js';
 import {
   createStubInference,
   createWorkspaceTestEnv,
-  generateResult,
   inferenceResult,
 } from './test-support/background-workspace-harness.js';
 import type { WebPushService } from './web-push.js';
@@ -106,18 +105,19 @@ test('RoutineService re-reads live routine before patching status: preserves mid
     coordinator: { jobs, jobRunner: runner } as unknown as CloudCoordinator,
     inference: createStubInference({
       model: 'routine-live-model',
-      generate: async () => {
+      run: async () => {
         onGenerateStart?.();
-        return generateResult(
+        return inferenceResult(
           JSON.stringify({
             triggered: true,
             headline: 'Daily update',
             summary: 'All clear for today.',
             markdown: 'Nothing urgent.',
           }),
+          { model: 'routine-live-model' },
         );
       },
-      run: async () => {
+      generate: async () => {
         throw new Error('not used');
       },
     }),
@@ -557,8 +557,8 @@ test('P2 regressions: custom modules + leak filtering and weekly schedule anchor
   const bRaw = `{"id":"plants","label":"Houseplants","version":"1.0.0","definition":{"module":"${URI}","published":false,"types":{"plant":{"schema":"${URI}/s","dataFormats":["application/json"],"encryptionRequired":true}},"structure":{"plant":{}}},"schemas":{"${URI}/s":{"type":"object","properties":{"name":{"type":"string"},"note":{"type":"string"}}}}}`;
   const rRaw =
     '[{"id":"p1","data":{"name":"Monstera deliciosa","note":"Water Tue"}},{"id":"p2","data":{"name":"Secret","note":"sk-proj-1234567890abcdefghijklmnopqrstuvwxyz123456"}}]';
-  const okRes = generateResult('{"triggered":true,"headline":"Check","summary":"Water.","markdown":"Water."}');
-  const inf = createStubInference({ model: 'rt-p2', generate: async r => ((prompt = r.prompt), okRes) });
+  const okRes = inferenceResult('{"triggered":true,"headline":"Check","summary":"Water.","markdown":"Water."}');
+  const inf = createStubInference({ model: 'rt-p2', run: async r => ((prompt = JSON.stringify(r.messages)), okRes) });
   const recs = async (_o: string, m: string, p: string) => (m === URI && p === 'plant' ? j(rRaw) : []);
   const capture = { directory: async () => [{ bundle: j(bRaw) }], records: recs };
   const coord = { jobs, jobRunner: new BackgroundJobRunner(jobs) } as unknown as CloudCoordinator;

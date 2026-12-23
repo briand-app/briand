@@ -10,7 +10,6 @@ import type { Jwk } from '@enbox/crypto';
 import type { DidDhtNetworkConfig, PortableDid } from '@enbox/dids';
 import type { DataEncodedRecordsWriteMessage } from '@enbox/dwn-sdk-js';
 import { canonicalJson as sharedCanonicalJson } from '@briand/shared/record-schema';
-import type { ConnectorMemoryScope } from '@briand/shared/capability-contract';
 
 export const CONNECT_VERIFICATION_ATTEMPTS = 5;
 export const CIPHER_VERSION_PREFIX = Buffer.from([0x01]);
@@ -52,20 +51,6 @@ export interface CanonicalOAuthBinding {
   state?: string;
 }
 
-export interface ConnectorEnrollmentMeta {
-  clientId: string;
-  displayName: string;
-  verifiedOrigin?: string;
-  allowedProtocols: string[];
-  allowedMemoryScopes: ConnectorMemoryScope[];
-  approvedScopes?: string[];
-}
-
-export interface WalletOwnerConsentSelection {
-  approvedScopes?: string[];
-  allowedMemoryScopes?: ConnectorMemoryScope[];
-}
-
 export interface VerifiedWalletSession {
   mode: WalletConnectMode;
   ownerDid: string;
@@ -104,8 +89,6 @@ export interface EncryptedTransactionPayload {
   scopeProtocols: string[];
   expectedOwnerDid?: string;
   oauthBinding?: CanonicalOAuthBinding;
-  connectorMeta?: ConnectorEnrollmentMeta;
-  ownerConsent?: WalletOwnerConsentSelection;
   browserConsentHash?: string;
   fetchedByWallet: boolean;
   secrets?: {

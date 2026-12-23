@@ -80,7 +80,6 @@ interface LoadedDraftArtifact {
   fullLoaded: boolean;
   appJs?: string;
   stylesCss: string;
-  validatorJs: string;
   manifest?: PersonalAppManifest;
   modules: unknown[];
   fixtures: Record<string, unknown>;
@@ -166,7 +165,6 @@ export default function AppLiveFrame({
           fullLoaded: needFullArtifact,
           appJs: readText('app.js'),
           stylesCss: readText('styles.css') ?? '',
-          validatorJs: readText('validator.js') ?? '',
           manifest: parseJsonSafe<PersonalAppManifest | undefined>(readText('manifest.json'), undefined),
           modules: parseJsonSafe<unknown[]>(readText('modules.json'), []),
           fixtures: parseJsonSafe<Record<string, unknown>>(readText('fixtures.json'), {}),
@@ -282,7 +280,6 @@ export default function AppLiveFrame({
           theme: currentDocumentTheme(),
           appJs: currentArtifact.appJs,
           stylesCss: currentArtifact.stylesCss,
-          validatorJs: currentArtifact.validatorJs,
           manifest: currentArtifact.manifest ?? {},
           modules: currentArtifact.modules,
           fixtures: currentArtifact.fixtures,

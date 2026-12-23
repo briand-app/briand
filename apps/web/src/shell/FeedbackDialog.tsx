@@ -18,7 +18,7 @@ import type {
   FeedbackRecord,
 } from '@briand/shared/traces';
 import { submitFeedback, type Conversation, type Message } from '../api';
-import { browserData } from '../enbox-client';
+import { browserData } from '../enbox';
 import { formatBytes } from '../format';
 import { ensureInferenceSession, retrySignInNow } from '../inference-auth';
 import { buildConversationBundle, fetchConversationBundleData, type ConversationBundleSources } from '../trace-bundle';

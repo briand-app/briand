@@ -5,7 +5,7 @@ import type { FeedbackRecord } from '@briand/shared/traces';
 import type { Conversation, ConversationDraftIds, Message, Run } from '../api';
 import { watchChanges } from '../change-stream';
 import { browserConversationCrdt } from '../conversation-crdt';
-import { browserData } from '../enbox-client';
+import { browserData } from '../enbox';
 import { errorText } from '../error-text';
 import type { WorkspaceView } from '../shell/types';
 import type { WorkspaceNavigationController } from '../shell/useWorkspaceNavigation';

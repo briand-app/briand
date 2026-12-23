@@ -13,13 +13,14 @@ import { APPS_PROTOCOL_URI, BACKGROUND_CONTEXT_ID } from '@briand/shared/workspa
 import { JobExecutionError, JobWaitError, type JobExecutionContext } from '../background-job-runner.js';
 import { EntitlementError } from '../entitlement-ledger.js';
 import { BackgroundJobError } from '../jobs/index.js';
-import type { ConnectorAccess, WorkspaceAccess, WorkspaceHost } from './types.js';
+import type { BackgroundWorkspace } from './service.js';
+import type { WorkspaceAccess } from './types.js';
 
 /** Wallet operations this slow are logged, so a slow spell names its cause. */
 const SLOW_DATA_MS = 2000;
 
 export async function executeWorkspaceData(
-  host: WorkspaceHost,
+  host: BackgroundWorkspace,
   owner: string,
   request: BackgroundDataOperation,
   context?: JobExecutionContext,
@@ -54,7 +55,7 @@ export async function executeWorkspaceData(
     if (
       origin?.channel === 'mcp' &&
       domainModule &&
-      ['capture.records', 'records.read', 'module.access', 'apps.build'].includes(context!.lease.job.kind)
+      ['capture.records', 'module.access', 'apps.build'].includes(context!.lease.job.kind)
     ) {
       host.requireConnectorAccess(owner, origin, domainModule, access === 'read' ? 'read' : 'write');
     }
@@ -125,7 +126,7 @@ export async function executeWorkspaceData(
 }
 
 export async function registerWorkspaceSession(
-  host: WorkspaceHost,
+  host: BackgroundWorkspace,
   owner: string,
   input: { grantGeneration: number; allowedProtocols: string[]; envelope: SealedMachineDelegatedSessionEnvelope },
   onReady?: (owner: string) => void,
@@ -159,8 +160,7 @@ export async function registerWorkspaceSession(
 }
 
 export async function authorizeWorkspaceJob(
-  host: WorkspaceHost,
-  connectorAccess: ConnectorAccess | undefined,
+  host: BackgroundWorkspace,
   owner: string,
   id: string,
   modules: string[],
@@ -231,11 +231,17 @@ export async function authorizeWorkspaceJob(
         const readModules = modules.filter(uri => currentMap[uri] === 'read');
         const writeModules = modules.filter(uri => currentMap[uri] === 'write');
         if (readModules.length)
-          connectorAccess!.approveConnectorModules(owner, origin.actorId, lineage, readModules, 'read');
+          host.connectorAccess!.approveConnectorModules(owner, origin.actorId, lineage, readModules, 'read');
         if (writeModules.length)
-          connectorAccess!.approveConnectorModules(owner, origin.actorId, lineage, writeModules, 'write');
+          host.connectorAccess!.approveConnectorModules(owner, origin.actorId, lineage, writeModules, 'write');
       } else {
-        connectorAccess!.approveConnectorModules(owner, origin.actorId, lineage, modules, access as WorkspaceAccess);
+        host.connectorAccess!.approveConnectorModules(
+          owner,
+          origin.actorId,
+          lineage,
+          modules,
+          access as WorkspaceAccess,
+        );
       }
     }
   }
@@ -244,7 +250,7 @@ export async function authorizeWorkspaceJob(
   return resumed;
 }
 
-export async function disableWorkspace(host: WorkspaceHost, owner: string): Promise<void> {
+export async function disableWorkspace(host: BackgroundWorkspace, owner: string): Promise<void> {
   host.capture.invalidateListing(owner);
   host.semanticIndex?.evictOwner(owner);
   host.coordinator.jobs.disableSchedules(owner);

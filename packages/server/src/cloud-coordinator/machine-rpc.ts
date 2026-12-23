@@ -1,17 +1,17 @@
 import { TRANSPORT_REASONS } from '../error-origin.js';
 import { signGatewayToMachineHeaders } from '../gateway-machine-auth.js';
 import type { ProvisionedMachine } from '../machine-provisioner.js';
+import type { CloudCoordinator } from './coordinator.js';
 import {
   fullOwnerHash,
   MACHINE_OP_DELEGATED_SESSION,
   MACHINE_OP_PURGE,
-  type MachineRpcContext,
   type QueuedDelegatedSession,
   type QueuedPurge,
 } from './types.js';
 
 export async function sendSignedMachineRequest<T>(
-  ctx: MachineRpcContext,
+  ctx: CloudCoordinator,
   accountId: string,
   machine: ProvisionedMachine,
   method: 'GET' | 'POST' | 'DELETE',
@@ -43,7 +43,7 @@ export async function sendSignedMachineRequest<T>(
   let res: Response;
   let text: string;
   try {
-    res = await ctx.getFetch()(`${machine.internalUrl}${path}`, {
+    res = await ctx.fetchImpl(`${machine.internalUrl}${path}`, {
       method,
       headers,
       ...(hasBody ? { body: bodyStr } : {}),
@@ -115,7 +115,7 @@ export async function sendSignedMachineRequest<T>(
 }
 
 export async function syncStateToAwakeMachine(
-  ctx: MachineRpcContext,
+  ctx: CloudCoordinator,
   accountId: string,
   machine: ProvisionedMachine,
 ): Promise<void> {

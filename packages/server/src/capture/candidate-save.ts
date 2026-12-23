@@ -1,28 +1,27 @@
 import type { BackgroundDataRecord, BackgroundDataResult } from '@briand/shared/background-data';
 import type { PortableFileRef } from '@briand/shared/files-protocol';
-import { captureDescriptors, type DirectoryModule } from '@briand/shared/module-directory';
+import type { DirectoryModule } from '@briand/shared/module-directory';
 import { canonicalJson } from '@briand/shared/record-schema';
-import type { CaptureCandidate, CapturePolicy, CaptureReceipt, CaptureReview } from '@briand/shared/workspace-protocol';
+import type { CaptureCandidate, CapturePolicy, CaptureReview } from '@briand/shared/workspace-protocol';
 import { JobExecutionError } from '../background-job-runner.js';
 import { completeDateTimes } from '../record-repair.js';
-import { checkAccessAndPlacement, type CapturePathDescriptor, type SaveContext } from './candidate-access.js';
+import { checkAccessAndPlacement, type SaveContext } from './candidate-access.js';
 import {
   autoLinkSourceAttachments,
   checkFileRequestsGate,
   promoteFileLinks,
   promoteKeepOriginalFiles,
 } from './files.js';
-import { validateRecordReferences, validateTypedLinks } from './links.js';
-import { evaluateCandidateReviewPolicy, requiredFileAccess } from './policy-helpers.js';
-import { markReviewCommitted, stageReviewProposal } from './reviews-receipts.js';
+import { validateRecordReferences } from './links.js';
+import { assertCandidateSafety, evaluateCandidateReviewPolicy, requiredFileAccess } from './policy-helpers.js';
 import {
-  asData,
-  hash,
-  safetyKey,
-  toValidationIssues,
-  type CandidateExecutionContext,
-  type ResolvedCandidate,
-} from './types.js';
+  commitReceiptAndResult,
+  markReviewCommitted,
+  restageRecordConflict,
+  stageReviewProposal,
+} from './reviews-receipts.js';
+import { hash, toValidationIssues, type CandidateExecutionContext, type ResolvedCandidate } from './types.js';
+import { findWritableDescriptor } from './validation.js';
 
 function candidateWithResolvedUpdate(candidate: CaptureCandidate, resolved: ResolvedCandidate): CaptureCandidate {
   if (!resolved.before) return candidate;
@@ -64,21 +63,16 @@ async function checkExpectedDataCidGuard(
   if (!candidate.expectedDataCid || !candidate.recordId) return false;
   const guardedTarget = resolvedExisting.find(r => r.id === candidate.recordId);
   if (guardedTarget && guardedTarget.dataCid === candidate.expectedDataCid) return false;
-  delete exec.checkpoint.resolved[candidate.id];
-  exec.context.checkpoint('record_changed', exec.checkpoint);
-  const reason = guardedTarget
-    ? 'This record changed since it was last read or reviewed. Confirm against its latest version before saving.'
-    : 'The target record no longer exists. Read the latest records before applying changes.';
-  await stageReviewProposal(exec, {
+  await restageRecordConflict(exec, {
     reviewId,
     reviewRecord,
-    candidate: { ...candidate, expectedDataCid: guardedTarget?.dataCid },
-    before: guardedTarget?.data,
-    reviewedDataCid: guardedTarget?.dataCid,
-    retainedFiles: retainedFiles.length ? retainedFiles : undefined,
-    reason,
-    operationId: `review-stale:${candidate.id}:${hash(guardedTarget?.dataCid ?? 'missing').slice(0, 12)}:${exec.context.lease.generation}`,
-    waitCode: 'CAPTURE_RECORD_CONFLICT',
+    candidate,
+    refreshed: guardedTarget,
+    retainedFiles,
+    operationPrefix: 'review-stale',
+    reason: guardedTarget
+      ? 'This record changed since it was last read or reviewed. Confirm against its latest version before saving.'
+      : 'The target record no longer exists. Read the latest records before applying changes.',
   });
   return true;
 }
@@ -237,21 +231,9 @@ async function checkReviewAndValidation(
   const schemaIssues = !validation.valid ? toValidationIssues(validation.errors) : [];
   if (await stageInitialReviewIfNeeded(ctx, candidate, access, resolved, validation.valid, schemaIssues)) return true;
 
-  // Validate compiled typed foreign keys ($comment: "briand-ref:...") and horizontal
-  // Enbox RecordReferences against live DWN records right before commit.
+  // Validate owner-local horizontal Enbox RecordReferences against live DWN records right before commit.
   const linkIssues = validation.valid
-    ? [
-        ...(await validateTypedLinks(
-          exec.host,
-          exec.owner,
-          item.bundle,
-          candidate.path,
-          path.schema,
-          resolved.data,
-          exec.context,
-        )),
-        ...(await validateRecordReferences(exec.host, exec.owner, resolved.data, access.modules ?? [], exec.context)),
-      ]
+    ? await validateRecordReferences(exec.host, exec.owner, resolved.data, access.modules ?? [], exec.context)
     : [];
   const combinedIssues = [...schemaIssues, ...linkIssues];
   if (!validation.valid || linkIssues.length > 0) {
@@ -282,38 +264,6 @@ async function checkReviewAndValidation(
   return false;
 }
 
-async function assertSaveSafety(
-  exec: CandidateExecutionContext,
-  candidate: CaptureCandidate,
-  resolvedData: Record<string, unknown>,
-): Promise<void> {
-  if (
-    !exec.host.options.safety ||
-    exec.options.preVetted ||
-    exec.safetyPrechecked.has(safetyKey('save', candidate.id, resolvedData))
-  ) {
-    return;
-  }
-  const verdict = await exec.host.options.safety.check({
-    stage: 'tool',
-    intent:
-      "authorized_first_party_user_record_draft: save the authenticated owner's supported facts to their encrypted DWN under their module consent policy.",
-    content: {
-      module: candidate.module,
-      path: candidate.path,
-      data: resolvedData,
-      source: candidate.evidence,
-    },
-    signal: exec.context.signal,
-  });
-  if (!verdict.allowed)
-    throw new JobExecutionError(
-      'CAPTURE_POLICY_BLOCKED',
-      'This record could not pass the hosted policy checks.',
-      false,
-    );
-}
-
 async function commitRecordAndReceipt(
   ctx: SaveContext,
   candidate: CaptureCandidate,
@@ -321,7 +271,7 @@ async function commitRecordAndReceipt(
   retainedFiles: PortableFileRef[],
 ): Promise<void> {
   const { exec, reviewId, review, reviewRecord } = ctx;
-  await assertSaveSafety(exec, candidate, resolved.data);
+  await assertCandidateSafety(exec, 'save', candidate, resolved.data);
 
   let committed;
   try {
@@ -340,35 +290,17 @@ async function commitRecordAndReceipt(
     );
   } catch (error) {
     if ((error as { code?: string }).code !== 'BACKGROUND_RECORD_CONFLICT') throw error;
-    delete exec.checkpoint.resolved[candidate.id];
-    exec.context.checkpoint('record_changed', exec.checkpoint);
-    const targetId = resolved.recordId ?? candidate.recordId;
-    const refreshed = targetId
-      ? await exec.host.readRecordById(
-          exec.owner,
-          candidate.module,
-          candidate.path,
-          targetId,
-          exec.context,
-          candidate.parentContextId,
-        )
-      : undefined;
-    await stageReviewProposal(exec, {
+    await restageRecordConflict(exec, {
       reviewId,
       reviewRecord,
-      candidate: {
-        ...candidate,
-        ...(targetId ? { recordId: targetId } : {}),
-        expectedDataCid: refreshed?.dataCid,
-      },
-      before: refreshed?.data ?? resolved.before,
-      reviewedDataCid: refreshed?.dataCid,
-      retainedFiles: retainedFiles.length ? retainedFiles : undefined,
+      candidate,
+      refreshTargetId: resolved.recordId ?? candidate.recordId,
+      fallbackBefore: resolved.before,
+      retainedFiles,
+      operationPrefix: 'review-changed',
       reason: retainedFiles.length
         ? 'This record changed while saving. Your approved file was safely retained in Files — review the fields again before applying them to the latest version.'
         : 'This record changed while saving. Review the fields again before applying them to its latest version.',
-      operationId: `review-changed:${candidate.id}:${hash(refreshed?.dataCid ?? 'missing').slice(0, 12)}:${exec.context.lease.generation}`,
-      waitCode: 'CAPTURE_RECORD_CONFLICT',
     });
     return;
   }
@@ -376,53 +308,22 @@ async function commitRecordAndReceipt(
   if (!committed.committed || !committed.recordId)
     throw new JobExecutionError('UNCONFIRMED_DWN_WRITE', 'The DWN has not confirmed the captured record.');
 
-  const committedAt = new Date().toISOString();
-  const receipt: CaptureReceipt = {
-    schemaVersion: 1,
-    operationId: candidate.id,
-    operation: resolved.before ? 'update' : 'create',
-    module: candidate.module,
-    path: candidate.path,
-    recordId: committed.recordId,
-    ...(candidate.parentContextId ? { parentContextId: candidate.parentContextId } : {}),
-    ...(resolved.before ? { before: resolved.before } : {}),
-    after: resolved.data,
-    afterDataCid: committed.dataCid,
-    evidence: candidate.evidence,
-    createdAt: exec.context.lease.job.createdAt,
-  };
-  await exec.host.upsert(
-    exec.owner,
-    'receipt',
-    candidate.id,
-    asData(receipt),
-    `capture-receipt:${candidate.id}`,
-    exec.context,
-    exec.isFreshReceiptWrite ? null : undefined,
-  );
-  await markReviewCommitted(
-    exec,
-    review,
-    reviewId,
-    reviewRecord,
-    committed.recordId,
-    `review-committed:${candidate.id}`,
-  );
   const contextId = candidate.parentContextId
     ? `${candidate.parentContextId}/${committed.recordId}`
     : committed.recordId;
-  exec.checkpoint.results.push({
-    candidateId: candidate.id,
-    operationId: candidate.id,
-    module: candidate.module,
-    path: candidate.path,
-    recordId: committed.recordId,
-    contextId,
+  await commitReceiptAndResult(exec, {
+    candidate,
     operation: resolved.before ? 'update' : 'create',
-    committedAt,
-    status: 'saved',
+    recordId: committed.recordId,
+    parentContextId: candidate.parentContextId,
+    contextId,
+    before: resolved.before,
+    after: resolved.data,
+    afterDataCid: committed.dataCid,
+    reviewId,
+    review,
+    reviewRecord,
   });
-  exec.context.checkpoint('capturing', exec.checkpoint);
 }
 
 export async function processSaveCandidate(
@@ -436,15 +337,14 @@ export async function processSaveCandidate(
   reviewRecord: BackgroundDataRecord | undefined,
   first: boolean,
 ): Promise<void> {
-  const rawPath = captureDescriptors(item.bundle).find(entry => entry.path === initialCandidate.path);
-  if (!rawPath?.supported || rawPath.role || !rawPath.encrypted || !rawPath.schema) {
+  const path = findWritableDescriptor(item.bundle, initialCandidate.path);
+  if (!path) {
     throw new JobExecutionError(
       'SPECIALIZED_MODULE_REQUIRED',
       item.bundle.workflow || `${item.bundle.label} records need their own app; Briand cannot save them from a chat.`,
       false,
     );
   }
-  const path: CapturePathDescriptor = { ...rawPath, schema: rawPath.schema };
   const ctx: SaveContext = { exec, item, path, original, policy, reviewId, review, reviewRecord };
 
   let candidate = autoLinkSourceAttachments(initialCandidate, path.schema);

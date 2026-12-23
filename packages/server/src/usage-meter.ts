@@ -1,6 +1,7 @@
 import { AsyncLocalStorage } from 'node:async_hooks';
 import { isLosslessNumber, parse as parseLossless } from 'lossless-json';
 import { abortable } from './openrouter-http.js';
+import { projectUsageMetadata } from './usage-ledger.js';
 
 export type UsagePurpose = 'answer' | 'specialist' | 'safety' | 'memory' | 'web-search' | 'media' | 'speech';
 export interface UsageScope {
@@ -72,7 +73,7 @@ export interface UsageMeterOptions {
 }
 const purposes = new Set<UsagePurpose>(['answer', 'specialist', 'safety', 'memory', 'web-search', 'media', 'speech']);
 const MAX_FRAME_BYTES = 262_144;
-const MAX_JSON_BYTES = 1_048_576;
+const MAX_JSON_BYTES = 20 * 1024 * 1024;
 const numeric = (value: unknown): number | undefined => {
   const number = isLosslessNumber(value) ? Number(value.value) : typeof value === 'number' ? value : NaN;
   return Number.isFinite(number) ? number : undefined;
@@ -89,34 +90,6 @@ function decimal(value: unknown): string | undefined {
     Number.isFinite(Number(text))
     ? text
     : undefined;
-}
-/** Keep reported numerical details, not prompt-like provider extension fields. */
-export function projectUsage(value: unknown): unknown {
-  let nodes = 0;
-  const visit = (item: unknown, key: string, depth: number): unknown => {
-    if (++nodes > 400 || depth > 7) return undefined;
-    if (item === null || typeof item === 'boolean') return item;
-    if (/cost|discount|credits/.test(key)) {
-      const exact = decimal(item);
-      if (exact !== undefined) return exact;
-    }
-    const number = numeric(item);
-    if (number !== undefined) return number;
-    if (Array.isArray(item))
-      return item
-        .slice(0, 32)
-        .map(child => visit(child, key, depth + 1))
-        .filter(child => child !== undefined);
-    if (!record(item)) return undefined;
-    const result: Record<string, unknown> = Object.create(null);
-    for (const [name, child] of Object.entries(item).slice(0, 100))
-      if (/^[a-z][a-z0-9_]{0,80}$/i.test(name) && !['__proto__', 'constructor', 'prototype'].includes(name)) {
-        const projected = visit(child, name, depth + 1);
-        if (projected !== undefined) result[name] = projected;
-      }
-    return result;
-  };
-  return record(value) ? visit(value, 'usage', 0) : undefined;
 }
 function statsOf(value: Record<string, unknown>): Record<string, unknown> {
   const result: Record<string, unknown> = Object.create(null);
@@ -336,7 +309,7 @@ export class UsageMeter {
       if (typeof body.model === 'string') update.actualModel = body.model.slice(0, 200);
       if (record(body.usage)) {
         sawUsage = true;
-        update.usage = projectUsage(body.usage);
+        update.usage = projectUsageMetadata(body.usage) ?? undefined;
         const exact = decimal(body.usage.cost);
         if (exact !== undefined) update.reportedCostDecimal = exact;
       }
@@ -390,9 +363,7 @@ export class UsageMeter {
       let pending = '',
         discardingFrame = false,
         jsonBytes = 0,
-        jsonOversized = false,
-        jsonHead = '',
-        jsonTail = '';
+        jsonOversized = false;
       const contentType = response.headers.get('content-type')?.toLowerCase() ?? '';
       binaryAudio = response.ok && contentType.startsWith('audio/');
       const sse =
@@ -410,42 +381,6 @@ export class UsageMeter {
         }
         if (data) observe(data);
       };
-      const observeOversizedJson = () => {
-        const parts: string[] = [];
-        for (const key of ['id', 'model', 'provider', 'provider_name'] as const) {
-          const m =
-            new RegExp(`"${key}"\\s*:\\s*("(?:\\\\.|[^"\\\\])*")`).exec(jsonHead) ||
-            new RegExp(`"${key}"\\s*:\\s*("(?:\\\\.|[^"\\\\])*")`).exec(jsonTail);
-          if (m) parts.push(`${JSON.stringify(key)}:${m[1]}`);
-        }
-        const finishMatch = /"finish_reason"\s*:\s*("(?:\\.|[^"\\])*")/.exec(jsonTail);
-        if (finishMatch) parts.push(`"choices":[{"finish_reason":${finishMatch[1]}}]`);
-        const usageIndex = jsonTail.lastIndexOf('"usage"');
-        if (usageIndex >= 0) {
-          const braceStart = jsonTail.indexOf('{', usageIndex);
-          if (braceStart >= 0) {
-            let depth = 0,
-              inStr = false,
-              esc = false,
-              end = -1;
-            for (let i = braceStart; i < jsonTail.length; i++) {
-              const ch = jsonTail[i];
-              if (inStr) {
-                if (esc) esc = false;
-                else if (ch === '\\') esc = true;
-                else if (ch === '"') inStr = false;
-              } else if (ch === '"') inStr = true;
-              else if (ch === '{') depth++;
-              else if (ch === '}' && --depth === 0) {
-                end = i;
-                break;
-              }
-            }
-            if (end > braceStart) parts.push(`"usage":${jsonTail.slice(braceStart, end + 1)}`);
-          }
-        }
-        if (parts.length) observe(`{${parts.join(',')}}`);
-      };
       const feed = (bytes: Uint8Array | undefined, final = false) => {
         if (binaryAudio) return;
         const decoded = decoder.decode(bytes, { stream: !final });
@@ -453,23 +388,11 @@ export class UsageMeter {
           jsonBytes += bytes?.byteLength ?? 0;
           if (!jsonOversized && jsonBytes <= MAX_JSON_BYTES) {
             pending += decoded;
-          } else {
-            if (!jsonOversized) {
-              jsonOversized = true;
-              jsonHead = pending.slice(0, 4096);
-              jsonTail = pending.slice(-16_384);
-              pending = '';
-            }
-            if (decoded) {
-              if (jsonHead.length < 4096) jsonHead += decoded.slice(0, 4096 - jsonHead.length);
-              const combined = jsonTail + decoded;
-              jsonTail = combined.length > 16_384 ? combined.slice(-16_384) : combined;
-            }
+          } else if (!jsonOversized) {
+            jsonOversized = true;
+            pending = '';
           }
-          if (final) {
-            if (jsonOversized) observeOversizedJson();
-            else if (pending.trim()) observe(pending);
-          }
+          if (final && !jsonOversized && pending.trim()) observe(pending);
           return;
         }
         // Process small slices so one huge provider chunk cannot create an

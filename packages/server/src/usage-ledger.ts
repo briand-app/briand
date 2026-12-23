@@ -1,5 +1,6 @@
 import type { DatabaseSync } from 'node:sqlite';
 import { randomUUID } from 'node:crypto';
+import { isLosslessNumber } from 'lossless-json';
 import { openSecureSqliteDatabase } from './sqlite.js';
 
 import type {
@@ -15,7 +16,7 @@ import type {
 
 type DbRow = Record<string, any>;
 const object = (value: unknown): value is Record<string, unknown> =>
-  !!value && typeof value === 'object' && !Array.isArray(value);
+  !!value && typeof value === 'object' && !Array.isArray(value) && !isLosslessNumber(value);
 const bounded = (value: unknown, label: string, max = 200) => {
   if (typeof value !== 'string' || !value.trim() || value.length > max || /[\u0000-\u001f\u007f]/.test(value))
     throw new Error(`Invalid usage ${label}.`);
@@ -64,6 +65,11 @@ export function projectUsageMetadata(value: unknown, providerStats = false): Rec
   const visit = (input: unknown, depth: number, key: string): unknown => {
     if (++nodes > 512 || depth > 5) return undefined;
     if (input === null || typeof input === 'boolean') return input;
+    if (isLosslessNumber(input)) {
+      if (/(?:^|_)(?:cost|discount|credits)(?:$|_)/i.test(key)) return costDecimal(input.value) ?? undefined;
+      const n = Number(input.value);
+      return Number.isFinite(n) ? n : undefined;
+    }
     if (typeof input === 'number') return Number.isFinite(input) ? input : undefined;
     if (typeof input === 'string') {
       if (/(?:^|_)(?:cost|discount|credits)(?:$|_)/i.test(key)) return costDecimal(input) ?? undefined;

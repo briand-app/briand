@@ -13,12 +13,12 @@ import { JobExecutionError, type JobExecutionContext } from '../background-job-r
 import { completeDateTimes } from '../record-repair.js';
 import { validateImportedSchema } from '../schema-validation.js';
 import { parseGeneratedJson, selectStage1CaptureDirectory } from './parsing.js';
+import type { CaptureService } from './service.js';
 import {
   hash,
   MAX_CAPTURE_BATCH_RECORDS,
   mergeCaptureUsage,
   type CaptureCheckpointTrace,
-  type CaptureHost,
   type CaptureInput,
 } from './types.js';
 import { validateCaptureInput } from './validation.js';
@@ -55,7 +55,7 @@ function noteGeneration(
 }
 
 async function selectModulesForExtraction(
-  host: CaptureHost,
+  host: CaptureService,
   input: CaptureInput,
   directory: DirectoryModule[],
   context: JobExecutionContext,
@@ -89,7 +89,7 @@ async function selectModulesForExtraction(
 }
 
 async function extractRawRecords(
-  host: CaptureHost,
+  host: CaptureService,
   input: CaptureInput,
   selected: DirectoryModule[],
   context: JobExecutionContext,
@@ -181,7 +181,7 @@ async function collectInvalidExtractedRecords(
 }
 
 async function repairInvalidExtractedRecords(
-  host: CaptureHost,
+  host: CaptureService,
   input: CaptureInput,
   extracted: NonNullable<CaptureInput['candidates']>,
   directory: DirectoryModule[],
@@ -328,7 +328,7 @@ function buildCandidates(input: CaptureInput, extracted: CaptureInput['candidate
 }
 
 export async function extractCandidates(
-  host: CaptureHost,
+  host: CaptureService,
   input: CaptureInput,
   directory: DirectoryModule[],
   context: JobExecutionContext,

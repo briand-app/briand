@@ -1,7 +1,7 @@
 import { useCallback, useEffect, useRef, useState } from 'react';
 import { ArrowRight, ChevronDown, RefreshCw, Search, SlidersHorizontal } from 'lucide-react';
 import { LocalMemoryIndex, type IndexCoverage, type IndexHit, type IndexKind } from '../memory-index';
-import { browserData, browserProtocols } from '../enbox-client';
+import { browserData, browserProtocols } from '../enbox';
 import { attachBrowserIndexUpdates, needsBrowserIndexRefresh, refreshBrowserIndex } from '../index-data';
 import { PageHeader, errorText } from '../shared/ui';
 import { BriandMark } from '../shared/BriandMark';

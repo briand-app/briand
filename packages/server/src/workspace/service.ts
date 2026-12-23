@@ -41,7 +41,6 @@ import type {
   RecordCursorState,
   ReviewDecision,
   WorkspaceAccess,
-  WorkspaceHost,
   WorkspaceOrigin,
 } from './types.js';
 
@@ -57,12 +56,11 @@ export class BackgroundWorkspace {
   readonly routines: RoutineService;
   readonly semanticIndex?: MemorySemanticIndex;
   private readonly safety?: SafetyChecker;
-  private readonly connectorAccess?: ConnectorAccess;
-  private readonly decidedGraceMs: number;
-  private readonly recordCursors: OpaqueCursorStore<RecordCursorState>;
-  private readonly continued = new Map<string, number>();
-  private readonly deciding = new Map<string, number>();
-  private readonly host: WorkspaceHost;
+  /** @internal */ readonly connectorAccess?: ConnectorAccess;
+  /** @internal */ readonly decidedGraceMs: number;
+  /** @internal */ readonly recordCursors: OpaqueCursorStore<RecordCursorState>;
+  /** @internal */ readonly continued = new Map<string, number>();
+  /** @internal */ readonly deciding = new Map<string, number>();
 
   constructor(
     readonly coordinator: CloudCoordinator,
@@ -128,25 +126,6 @@ export class BackgroundWorkspace {
       canRunRoutine: options.canRunRoutine,
       now: options.now,
     });
-    this.host = {
-      coordinator: this.coordinator,
-      capture: this.capture,
-      microapps: this.microapps,
-      listingChanges: this.listingChanges,
-      semanticIndex: this.semanticIndex,
-      safety: this.safety,
-      decidedGraceMs: this.decidedGraceMs,
-      recordCursors: this.recordCursors,
-      deciding: this.deciding,
-      continued: this.continued,
-      data: (owner, request, context) => this.data(owner, request, context),
-      connector: (owner, origin, module) => this.connector(owner, origin, module),
-      connectorHasScope: (owner, origin, scope, opts) => this.connectorHasScope(owner, origin, scope, opts),
-      requireConnectorAccess: (owner, origin, module, access) =>
-        this.requireConnectorAccess(owner, origin, module, access),
-      readConnectorRecords: (owner, origin, input, context) => this.readConnectorRecords(owner, origin, input, context),
-      notifyDirectoryChanged: owner => this.notifyDirectoryChanged(owner),
-    };
     const chat = new BackgroundChatService(this, {
       safety: options.safety,
       semanticIndex: options.semanticIndex,
@@ -173,7 +152,7 @@ export class BackgroundWorkspace {
       geocodeFetch: options.geocodeFetch,
     });
     const sync = new BackgroundSyncService(this);
-    registerWorkspaceHandlers(this.host, {
+    registerWorkspaceHandlers(this, {
       runChat: (input, context) => chat.run(input, context),
       syncConversation: (input, context) => sync.conversation(input, context),
       syncMemory: (input, context) => sync.memory(input, context),
@@ -183,14 +162,15 @@ export class BackgroundWorkspace {
   }
 
   register(kind: BackgroundJobKind, handler: BackgroundJobHandler): void {
-    registerWrappedJobHandler(this.host, kind, handler);
+    registerWrappedJobHandler(this, kind, handler);
   }
 
   start(): void {
     this.coordinator.jobRunner.start();
   }
 
-  private connector(owner: string, origin: WorkspaceOrigin, module: string) {
+  /** @internal */
+  connector(owner: string, origin: WorkspaceOrigin, module: string) {
     const lineage = origin?.lineageGeneration ?? origin?.grantGeneration;
     const grant =
       origin?.channel === 'mcp' && lineage !== undefined
@@ -224,7 +204,8 @@ export class BackgroundWorkspace {
     return true;
   }
 
-  private requireConnectorAccess(owner: string, origin: WorkspaceOrigin, module: string, access: WorkspaceAccess) {
+  /** @internal */
+  requireConnectorAccess(owner: string, origin: WorkspaceOrigin, module: string, access: WorkspaceAccess) {
     const grant = this.connector(owner, origin, module);
     if (!grant[access])
       throw new JobWaitError(
@@ -236,20 +217,11 @@ export class BackgroundWorkspace {
     return grant.name;
   }
 
-  connectorOwnsApp(owner: string, origin: WorkspaceOrigin, app: PersonalApp): boolean {
+  connectorOwnsApp(_owner: string, origin: WorkspaceOrigin, app: PersonalApp): boolean {
     const originLineage = origin?.lineageGeneration ?? origin?.grantGeneration;
     if (origin?.channel !== 'mcp' || originLineage === undefined || app.createdByActor !== origin.actorId) return false;
     const appLineage = app.createdByLineage ?? app.createdByGeneration;
-    if (appLineage !== undefined) return appLineage === originLineage;
-    const buildId = (app as PersonalApp & { buildJobId?: string }).buildJobId;
-    if (!buildId) return false;
-    try {
-      const job = this.coordinator.jobs.get(owner, buildId);
-      const jobLineage = job.origin?.lineageGeneration ?? job.origin?.grantGeneration;
-      return job.kind === 'apps.build' && job.origin?.actorId === origin.actorId && jobLineage === originLineage;
-    } catch {
-      return false;
-    }
+    return appLineage !== undefined && appLineage === originLineage;
   }
 
   async readOwnerData(owner: string, op: BackgroundDataOperation): Promise<BackgroundDataResult> {
@@ -266,11 +238,11 @@ export class BackgroundWorkspace {
     context?: JobExecutionContext,
     options?: ReadConnectorRecordsOptions,
   ) {
-    return readConnectorRecords(this.host, owner, origin, input, context, options);
+    return readConnectorRecords(this, owner, origin, input, context, options);
   }
 
   data(owner: string, request: BackgroundDataOperation, context?: JobExecutionContext): Promise<BackgroundDataResult> {
-    return workspaceSessions.executeWorkspaceData(this.host, owner, request, context);
+    return workspaceSessions.executeWorkspaceData(this, owner, request, context);
   }
 
   submit(
@@ -310,7 +282,6 @@ export class BackgroundWorkspace {
       'capture.undo': 'Undo captured save',
       'apps.build': 'Build your app',
       'apps.publish': 'Publish your app',
-      'records.read': 'Read saved records',
       'module.access': 'Allow module access',
       'conversation.sync': 'Sync connected conversation',
       'memory.propose': 'Save memory proposal',
@@ -334,7 +305,7 @@ export class BackgroundWorkspace {
     owner: string,
     input: { grantGeneration: number; allowedProtocols: string[]; envelope: SealedMachineDelegatedSessionEnvelope },
   ) {
-    return workspaceSessions.registerWorkspaceSession(this.host, owner, input, id =>
+    return workspaceSessions.registerWorkspaceSession(this, owner, input, id =>
       this.memoryDream.ensureDefaultSchedule(id),
     );
   }
@@ -346,15 +317,7 @@ export class BackgroundWorkspace {
     access: WorkspaceAccess | 'delete',
     moduleAccess?: Record<string, WorkspaceAccess | 'delete'>,
   ) {
-    return workspaceSessions.authorizeWorkspaceJob(
-      this.host,
-      this.connectorAccess,
-      owner,
-      id,
-      modules,
-      access,
-      moduleAccess,
-    );
+    return workspaceSessions.authorizeWorkspaceJob(this, owner, id, modules, access, moduleAccess);
   }
 
   notifyDirectoryChanged(owner: string): void {
@@ -366,7 +329,7 @@ export class BackgroundWorkspace {
   }
 
   disable(owner: string): Promise<void> {
-    return workspaceSessions.disableWorkspace(this.host, owner);
+    return workspaceSessions.disableWorkspace(this, owner);
   }
 
   async steerJob(owner: string, jobId: string, text: string) {
@@ -443,13 +406,13 @@ export class BackgroundWorkspace {
   }
 
   decideReviews(owner: string, decisions: ReviewDecision[], requestId: string) {
-    return reviewsFiles.decideReviews(this.host, owner, decisions, requestId);
+    return reviewsFiles.decideReviews(this, owner, decisions, requestId);
   }
 
   async reviews(owner: string) {
     const reviews = await this.capture.reviews(owner);
-    reviewsFiles.continueDecidedReviews(this.host, owner, reviews);
-    return reviewsFiles.filterActionableReviews(this.host, owner, reviews);
+    reviewsFiles.continueDecidedReviews(this, owner, reviews);
+    return reviewsFiles.filterActionableReviews(this, owner, reviews);
   }
 
   cachedReviews(owner: string) {
@@ -457,7 +420,7 @@ export class BackgroundWorkspace {
     return (
       rows &&
       reviewsFiles.filterActionableReviews(
-        this.host,
+        this,
         owner,
         rows.map(record => ({ ...(record.data as unknown as CaptureReview), id: record.id })),
       )
@@ -466,21 +429,21 @@ export class BackgroundWorkspace {
 
   async receipts(owner: string) {
     return (await this.capture.receipts(owner)).map(receipt =>
-      reviewsFiles.redactForgottenReceipt(this.host, owner, receipt),
+      reviewsFiles.redactForgottenReceipt(this, owner, receipt),
     );
   }
 
   async receiptDetail(owner: string, operationId: string) {
     const detail = await this.capture.receiptDetail(owner, operationId);
     if (!detail) return undefined;
-    return { ...detail, receipt: reviewsFiles.redactForgottenReceipt(this.host, owner, detail.receipt) };
+    return { ...detail, receipt: reviewsFiles.redactForgottenReceipt(this, owner, detail.receipt) };
   }
 
   apps(owner: string): Promise<{ apps: PersonalApp[]; accessRequired?: boolean }> {
-    return workspaceApps.listOwnerApps(this.host, owner);
+    return workspaceApps.listOwnerApps(this, owner);
   }
 
   deleteApp(owner: string, appId: string): Promise<{ deleted: true; appId: string }> {
-    return workspaceApps.deleteOwnerApp(this.host, owner, appId);
+    return workspaceApps.deleteOwnerApp(this, owner, appId);
   }
 }

@@ -4,5 +4,5 @@
     "types": ["node"]
   },
   "include": ["src", "template/src"],
-  "exclude": ["template/src/app-entry.tsx", "template/src/validator.ts"]
+  "exclude": ["template/src/app-entry.tsx"]
 }

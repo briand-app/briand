@@ -1,7 +1,7 @@
 import { randomBytes } from 'node:crypto';
-import type { ConnectAuthenticationResolver, ConnectRequest } from '@enbox/connect';
+import type { ConnectRequest } from '@enbox/connect';
 import type { Jwk } from '@enbox/crypto';
-import type { WalletTransactionDb } from './db.js';
+import type { WalletTransactionStore } from '../wallet-transactions.js';
 import { verifyConnectResponsePayload } from './grants.js';
 import {
   activeResponseBinding,
@@ -9,24 +9,16 @@ import {
   hashUpgradeConfirmToken,
   WalletConnectError,
   type CanonicalOAuthBinding,
-  type ConnectorEnrollmentMeta,
   type EncryptedTransactionPayload,
   type VerifiedWalletSession,
-  type WalletOwnerConsentSelection,
 } from './types.js';
-
-export interface VerificationRuntimeConfig {
-  didResolver: ConnectAuthenticationResolver;
-  defaultDwnEndpoints: readonly string[];
-  production: boolean;
-}
 
 /**
  * Durably reserves 1 of 5 verification attempts in SQLite BEFORE async JWE decryption.
  * Does NOT consume an attempt when `status === 'awaiting_wallet'` (409 `connect-response-pending`).
  */
-export function reserveConnectVerification(
-  txDb: WalletTransactionDb,
+function reserveConnectVerification(
+  txDb: WalletTransactionStore,
   input: { transactionId: string; expectedOAuthBinding?: CanonicalOAuthBinding },
 ): {
   attemptNumber: number;
@@ -93,7 +85,7 @@ export function reserveConnectVerification(
  * Returns the cached verified `ownerDid` for a transaction paused in
  * `wallet_verified_pending_consent`, without repeating callback decryption or DID resolution.
  */
-export function getCachedVerifiedOwnerDid(txDb: WalletTransactionDb, transactionId: string): string | undefined {
+export function getCachedVerifiedOwnerDid(txDb: WalletTransactionStore, transactionId: string): string | undefined {
   try {
     return txDb.runTransaction((decisionTime, markExpired) => {
       const row = txDb.db
@@ -119,7 +111,7 @@ export function getCachedVerifiedOwnerDid(txDb: WalletTransactionDb, transaction
 }
 
 function readCachedVerifiedCallback(
-  txDb: WalletTransactionDb,
+  txDb: WalletTransactionStore,
   transactionId: string,
   row: Record<string, unknown>,
   decisionTime: number,
@@ -137,8 +129,6 @@ function readCachedVerifiedCallback(
     ownerDid: payload.verifiedCallback.ownerDid,
     session: payload.verifiedCallback.verifiedSession,
     ...(payload.oauthBinding ? { oauthBinding: payload.oauthBinding } : {}),
-    ...(payload.connectorMeta ? { connectorMeta: payload.connectorMeta } : {}),
-    ...(payload.ownerConsent ? { ownerConsent: payload.ownerConsent } : {}),
     alreadyVerified: true,
     hasConfirmationChallenge: Boolean(payload.verifiedCallback.confirmTokenHash),
   };
@@ -146,7 +136,7 @@ function readCachedVerifiedCallback(
 
 type VerifiedWalletCallbackResult = ReturnType<typeof readCachedVerifiedCallback>;
 
-const inflightVerifications = new WeakMap<WalletTransactionDb, Map<string, Promise<VerifiedWalletCallbackResult>>>();
+const inflightVerifications = new WeakMap<WalletTransactionStore, Map<string, Promise<VerifiedWalletCallbackResult>>>();
 
 /**
  * Verifies the wallet callback once, purges transport secrets, and transitions
@@ -155,8 +145,7 @@ const inflightVerifications = new WeakMap<WalletTransactionDb, Map<string, Promi
  * coalesces concurrent in-flight verifications per transaction ID.
  */
 export async function verifyWalletCallbackOnce(
-  txDb: WalletTransactionDb,
-  config: VerificationRuntimeConfig,
+  txDb: WalletTransactionStore,
   input: { transactionId: string; expectedOAuthBinding?: CanonicalOAuthBinding },
 ): Promise<VerifiedWalletCallbackResult> {
   const cached = txDb.runTransaction((decisionTime, markExpired) => {
@@ -185,9 +174,9 @@ export async function verifyWalletCallbackOnce(
         responsePrivateKey: reserved.responsePrivateKey,
         activeRequest: reserved.activeRequest,
         walletEpk: reserved.walletEpk,
-        didResolver: config.didResolver,
-        defaultDwnEndpoints: config.defaultDwnEndpoints,
-        production: config.production,
+        didResolver: txDb.didResolver,
+        defaultDwnEndpoints: txDb.defaultDwnEndpoints,
+        production: txDb.production,
       }));
     } catch {
       if (reserved.attemptNumber >= CONNECT_VERIFICATION_ATTEMPTS) {
@@ -225,11 +214,8 @@ export async function verifyWalletCallbackOnce(
         throw new WalletConnectError('proof-expired', 410, 'Owner authentication proof expired or mismatched.');
       }
 
-      // Re-decrypt the current row so concurrent `setOwnerConsent` updates during async DID resolution are preserved.
-      const latestPayload = txDb.decryptPayload(input.transactionId, row.encrypted_payload as Uint8Array | null);
       const verifiedPayload: EncryptedTransactionPayload = {
         ...reserved.payload,
-        ...(latestPayload.ownerConsent ? { ownerConsent: latestPayload.ownerConsent } : {}),
         secrets: undefined,
         verifiedCallback: {
           ownerDid: verifiedSession.ownerDid,
@@ -249,8 +235,6 @@ export async function verifyWalletCallbackOnce(
         ownerDid: verifiedSession.ownerDid,
         session: verifiedSession,
         ...(verifiedPayload.oauthBinding ? { oauthBinding: verifiedPayload.oauthBinding } : {}),
-        ...(verifiedPayload.connectorMeta ? { connectorMeta: verifiedPayload.connectorMeta } : {}),
-        ...(verifiedPayload.ownerConsent ? { ownerConsent: verifiedPayload.ownerConsent } : {}),
         alreadyVerified: false,
         hasConfirmationChallenge: false,
       };
@@ -268,11 +252,10 @@ export async function verifyWalletCallbackOnce(
  * Persists only the SHA-256 hash while keeping status at `wallet_verified_pending_consent`.
  */
 export function issueUpgradeConfirmationChallenge(
-  txDb: WalletTransactionDb,
+  txDb: WalletTransactionStore,
   input: {
     transactionId: string;
     expectedOAuthBinding?: CanonicalOAuthBinding;
-    ownerConsentDraft?: WalletOwnerConsentSelection;
   },
 ): {
   confirmToken: string;
@@ -280,7 +263,6 @@ export function issueUpgradeConfirmationChallenge(
   ownerDid: string;
   session: VerifiedWalletSession;
   oauthBinding?: CanonicalOAuthBinding;
-  ownerConsent?: WalletOwnerConsentSelection;
 } {
   return txDb.runTransaction((decisionTime, markExpired) => {
     const { payload, verifiedCallback } = txDb.loadPendingVerifiedTx(input.transactionId, decisionTime, markExpired, {
@@ -299,18 +281,6 @@ export function issueUpgradeConfirmationChallenge(
 
     const nextPayload: EncryptedTransactionPayload = {
       ...payload,
-      ...(input.ownerConsentDraft
-        ? {
-            ownerConsent: {
-              ...(input.ownerConsentDraft.approvedScopes
-                ? { approvedScopes: [...input.ownerConsentDraft.approvedScopes] }
-                : {}),
-              ...(input.ownerConsentDraft.allowedMemoryScopes
-                ? { allowedMemoryScopes: [...input.ownerConsentDraft.allowedMemoryScopes] }
-                : {}),
-            },
-          }
-        : {}),
       verifiedCallback: {
         ...verifiedCallback,
         confirmTokenHash,
@@ -331,7 +301,6 @@ export function issueUpgradeConfirmationChallenge(
       ownerDid: verifiedCallback.ownerDid,
       session: verifiedCallback.verifiedSession,
       ...(payload.oauthBinding ? { oauthBinding: payload.oauthBinding } : {}),
-      ...(nextPayload.ownerConsent ? { ownerConsent: nextPayload.ownerConsent } : {}),
     };
   });
 }
@@ -343,7 +312,7 @@ export function issueUpgradeConfirmationChallenge(
  * is mandatory.
  */
 export function assertBrowserConsentSession(
-  txDb: WalletTransactionDb,
+  txDb: WalletTransactionStore,
   input: {
     transactionId: string;
     browserNonce?: string;
@@ -387,7 +356,7 @@ export function assertBrowserConsentSession(
  * and returns the verified session. Concurrent submissions can succeed at most once.
  */
 export function consumeVerifiedTransaction(
-  txDb: WalletTransactionDb,
+  txDb: WalletTransactionStore,
   input: {
     transactionId: string;
     expectedOAuthBinding?: CanonicalOAuthBinding;
@@ -401,8 +370,6 @@ export function consumeVerifiedTransaction(
 ): {
   session: VerifiedWalletSession;
   oauthBinding?: CanonicalOAuthBinding;
-  connectorMeta?: ConnectorEnrollmentMeta;
-  ownerConsent?: WalletOwnerConsentSelection;
   interactiveConsentVerified: boolean;
 } {
   return txDb.runTransaction((decisionTime, markExpired) => {
@@ -436,8 +403,6 @@ export function consumeVerifiedTransaction(
     return {
       session: verifiedCallback.verifiedSession,
       ...(payload.oauthBinding ? { oauthBinding: payload.oauthBinding } : {}),
-      ...(payload.connectorMeta ? { connectorMeta: payload.connectorMeta } : {}),
-      ...(payload.ownerConsent ? { ownerConsent: payload.ownerConsent } : {}),
       interactiveConsentVerified,
     };
   });
@@ -449,7 +414,7 @@ export function consumeVerifiedTransaction(
  * material and leaving prior grants intact.
  */
 export function declinePendingConfirmation(
-  txDb: WalletTransactionDb,
+  txDb: WalletTransactionStore,
   input: {
     transactionId: string;
     confirmToken: string;
@@ -478,34 +443,5 @@ export function declinePendingConfirmation(
          WHERE transaction_id = ? AND status = 'wallet_verified_pending_consent'`,
       )
       .run(decisionTime, input.transactionId);
-  });
-}
-
-/** Binds the owner's consent selection (OAuth scopes + memory kinds) onto a pending wallet transaction. */
-export function setOwnerConsent(
-  txDb: WalletTransactionDb,
-  transactionId: string,
-  selection: WalletOwnerConsentSelection,
-): void {
-  txDb.runTransaction((decisionTime, markExpired) => {
-    const { row, status } = txDb.loadActiveTx(transactionId, decisionTime, markExpired);
-    if (
-      status !== 'awaiting_wallet' &&
-      status !== 'callback_received' &&
-      status !== 'wallet_verified_pending_consent'
-    ) {
-      throw new WalletConnectError('transaction-not-active', 409, 'Wallet transaction can no longer be updated.');
-    }
-    const payload = txDb.decryptPayload(transactionId, row.encrypted_payload as Uint8Array);
-    const nextPayload: EncryptedTransactionPayload = {
-      ...payload,
-      ownerConsent: {
-        ...(selection.approvedScopes ? { approvedScopes: [...selection.approvedScopes] } : {}),
-        ...(selection.allowedMemoryScopes ? { allowedMemoryScopes: [...selection.allowedMemoryScopes] } : {}),
-      },
-    };
-    txDb.db
-      .prepare(`UPDATE wallet_transactions SET encrypted_payload = ?, updated_at = ? WHERE transaction_id = ?`)
-      .run(txDb.encryptPayload(transactionId, nextPayload), decisionTime, transactionId);
   });
 }

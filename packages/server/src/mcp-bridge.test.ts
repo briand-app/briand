@@ -122,17 +122,16 @@ test('MemoryMcpServer happy path (AE8): claude-code recalls confirmed memories &
         status: string;
         originClass: string;
         provenance: {
-          spiffeId: string;
-          workloadKind: string;
-          taintLabels: string[];
+          actorId: string;
+          originClass: string;
           jevOfflineQuarantined?: boolean;
         };
       };
     };
     assert.equal(stagedInput.memory.status, 'unreviewed');
     assert.equal(stagedInput.memory.originClass, 'agent');
-    assert.equal(stagedInput.memory.provenance.workloadKind, 'connector');
-    assert.deepEqual(stagedInput.memory.provenance.taintLabels, ['untrusted-external']);
+    assert.equal(stagedInput.memory.provenance.actorId, entry.spiffeId);
+    assert.equal(stagedInput.memory.provenance.originClass, 'agent');
     assert.equal(stagedInput.memory.provenance.jevOfflineQuarantined, true);
   } finally {
     bg.close();
@@ -458,38 +457,49 @@ test('Streamable HTTP JSON-RPC 2.0 /mcp supports initialize, notifications/initi
     assert.equal(call.body.result.structuredContent.error, 'NO_DELEGATED_SESSION');
     assert.ok(!list.body.result.tools.some(t => t.name === 'memory_status'), 'retired tools are not advertised');
 
-    // 1-Click Browser Enrollment for Claude & ChatGPT -> Personal MCP URL + OpenAPI Action URL
-    const enrollRes = await fetch(`${baseUrl}/api/connectors/enroll`, {
+    // Retired parallel /api/connectors/enroll* endpoints return 404 (OAuth 2.1 /oauth/authorize is sole enrollment path)
+    const retiredEnrollRes = await fetch(`${baseUrl}/api/connectors/enroll`, {
       method: 'POST',
       headers: {
         Origin: 'http://127.0.0.1:5173',
         Authorization: `Bearer ${sess.token}`,
         'Content-Type': 'application/json',
       },
-      body: JSON.stringify({
-        clientId: 'chatgpt',
-        displayName: 'ChatGPT',
-        grantedScopes: ['memory:read', 'module:read', 'module:prepare', 'offline_access'],
-        allowedProtocols: ['https://briand.app/modules/briand/v1', 'https://identity.foundation/modules/profile'],
-      }),
+      body: JSON.stringify({ clientId: 'chatgpt' }),
     });
-    assert.equal(enrollRes.status, 201);
-    const enrolled = (await enrollRes.json()) as {
-      connector: { entryId: string; clientId: string; displayName: string };
-      connection: {
-        token?: string;
-        mcpUrl: string;
-        baseMcpUrl: string;
-        openApiUrl: string;
-        claudeCodeCommand: string;
-        claudeDesktopBundleUrl: string;
-        cursorDeepLink: string;
-        vscodeDeepLink: string;
-      };
+    assert.equal(retiredEnrollRes.status, 404);
+
+    // Connector listing returns public OAuth setup bundle with zero embedded bearer tokens
+    const enrolledEntry = await oauthIssuer.connectController.upsertConnectorEntry({
+      ownerDid: sess.ownerDid,
+      clientId: 'chatgpt',
+      displayName: 'ChatGPT',
+      grantedScopes: ['memory:read', 'module:read', 'module:prepare', 'offline_access'],
+      allowedMemoryScopes: ['*'],
+      allowedProtocols: ['https://briand.app/modules/briand/v1', 'https://identity.foundation/modules/profile'],
+    });
+    const setupRes = await fetch(`${baseUrl}/api/connectors?connections=1`, {
+      headers: { Origin: 'http://127.0.0.1:5173', Authorization: `Bearer ${sess.token}` },
+    });
+    assert.equal(setupRes.status, 200);
+    const enrolled = {
+      connector: enrolledEntry,
+      connection: (
+        (await setupRes.json()) as {
+          setup: {
+            token?: string;
+            mcpUrl: string;
+            openApiUrl: string;
+            claudeCodeCommand: string;
+            claudeDesktopBundleUrl: string;
+            cursorDeepLink: string;
+            vscodeDeepLink: string;
+          };
+        }
+      ).setup,
     };
-    assert.equal(enrolled.connector.clientId, 'chatgpt');
-    assert.equal(enrolled.connection.token, undefined, 'enrollment output contains no embedded bearer token');
-    assert.equal(enrolled.connection.mcpUrl, `${baseUrl}/mcp`, 'enrollment output uses public OAuth /mcp endpoint');
+    assert.equal(enrolled.connection.token, undefined, 'setup bundle contains no embedded bearer token');
+    assert.equal(enrolled.connection.mcpUrl, `${baseUrl}/mcp`, 'setup bundle uses public OAuth /mcp endpoint');
     assert.equal(enrolled.connection.mcpUrl.includes('/mcp/c/'), false);
     assert.equal(enrolled.connection.claudeCodeCommand.includes('/mcp/c/'), false);
     assert.equal(enrolled.connection.cursorDeepLink.includes('/mcp/c/'), false);
@@ -497,7 +507,6 @@ test('Streamable HTTP JSON-RPC 2.0 /mcp supports initialize, notifications/initi
     assert.equal(enrolled.connection.claudeDesktopBundleUrl, `${baseUrl}/mcp/briand.mcpb`);
     assert.ok(enrolled.connection.openApiUrl.endsWith('/openapi.json'));
 
-    const enrolledEntry = oauthIssuer.connectController.getConnectorById(enrolled.connector.entryId)!;
     const enrolledToken = await oauthIssuer.issueAccessToken({
       entry: enrolledEntry,
       resource: `${baseUrl}/mcp`,

@@ -1,24 +1,12 @@
-import { BRIAND_PROTOCOL_URI } from '@briand/shared/briand-protocol';
-import {
-  type ConnectorMemoryScope,
-  type ConnectorRegistrationEntry,
-  connectorLineageGeneration,
-  DEFAULT_CONNECTOR_MEMORY_SCOPES,
-} from '@briand/shared/capability-contract';
+import { type ConnectorRegistrationEntry, connectorLineageGeneration } from '@briand/shared/capability-contract';
 import { isReservedModule } from '@briand/shared/reserved-modules';
 import express, { type Request, type Router } from 'express';
 import { TurnError } from '../../http-error.js';
 import type { InferenceAuth } from '../../inference-auth.js';
-import {
-  MINIMAL_INITIAL_OAUTH_SCOPES,
-  OAuthEnrollmentError,
-  validateOwnerMemoryScopes,
-} from '../../wallet-oauth/connect-controller.js';
 import type { OAuthIssuer } from '../../wallet-oauth/oidc-issuer.js';
-import { WalletConnectError } from '../../wallet-oauth/wallet-transactions.js';
 import { buildPublicOAuthSetupBundle } from './bundles.js';
 import type { ConnectorConnectionBundle, ConnectorReplacementImpact, RemoteMcpRouterOptions } from './registry.js';
-import { parseScopeListInput, resolveSafeBaseUrl } from './shared.js';
+import { resolveSafeBaseUrl } from './shared.js';
 
 interface ConnectorApiDeps {
   options: RemoteMcpRouterOptions;
@@ -126,196 +114,6 @@ async function assertConnectorModuleGrantReady(
   }
 }
 
-function registerEnrollmentRoutes(
-  router: Router,
-  deps: ConnectorApiDeps,
-  requireBrowserAccount: (req: Request) => string,
-): void {
-  const { auth, oauthIssuer } = deps;
-
-  router.post('/enroll', async (req, res, next) => {
-    try {
-      const ownerDid = await auth.requireManagement(req, { fresh: true });
-      const baseUrl = resolveSafeBaseUrl(oauthIssuer, req);
-      const body = (req.body || {}) as Record<string, unknown>;
-      const requestedProtocols = Array.isArray(body.allowedProtocols)
-        ? body.allowedProtocols.map(String)
-        : [BRIAND_PROTOCOL_URI];
-      const forbidden = requestedProtocols.find(uri => isReservedModule(uri) && uri !== BRIAND_PROTOCOL_URI);
-      if (forbidden) {
-        throw new TurnError(400, 'Forbidden reserved module in allowedProtocols.');
-      }
-      const grantedScopes = parseScopeListInput(body.grantedScopes ?? body.approvedScopes ?? body.approved_scopes) ?? [
-        ...MINIMAL_INITIAL_OAUTH_SCOPES,
-      ];
-      if (body.allowedMemoryScopes !== undefined && !Array.isArray(body.allowedMemoryScopes)) {
-        throw new TurnError(400, 'allowedMemoryScopes must be an array of memory scopes.');
-      }
-      const allowedMemoryScopes = (
-        Array.isArray(body.allowedMemoryScopes)
-          ? body.allowedMemoryScopes.map(String)
-          : [...DEFAULT_CONNECTOR_MEMORY_SCOPES]
-      ) as ConnectorMemoryScope[];
-      validateOwnerMemoryScopes(grantedScopes, allowedMemoryScopes, Array.isArray(body.allowedMemoryScopes));
-      const clientId = String(body.clientId || 'claude-code').trim();
-      const displayName = String(body.displayName || clientId || 'Claude Code')
-        .trim()
-        .slice(0, 120);
-      // Never pass caller-supplied verifiedOrigin; connectController enforces CIMD-only verifiedOrigin.
-      const entry = await oauthIssuer.connectController.upsertConnectorEntry({
-        ownerDid,
-        clientId,
-        displayName: displayName || clientId || 'Claude Code',
-        mode: 'replace',
-        allowedProtocols: requestedProtocols,
-        allowedMemoryScopes,
-        grantedScopes,
-        delegatedGrant:
-          body.delegatedGrant && typeof body.delegatedGrant === 'object'
-            ? (body.delegatedGrant as Record<string, unknown>)
-            : { scope: 'connector-delegated' },
-      });
-      const connection = buildPublicOAuthSetupBundle(baseUrl);
-      res.status(201).json({ connector: entry, connection, setup: connection });
-    } catch (err) {
-      if (err instanceof OAuthEnrollmentError) {
-        return next(new TurnError(err.status, err.message));
-      }
-      next(err);
-    }
-  });
-
-  router.post('/enroll/start', async (req, res, next) => {
-    try {
-      const ownerDid = await auth.requireManagement(req, { fresh: true });
-      const body = (req.body || {}) as Record<string, unknown>;
-      const clientId = String(body.clientId || 'claude-code').trim();
-      const displayName = String(body.displayName || clientId)
-        .trim()
-        .slice(0, 120);
-      const requestedProtocols = Array.isArray(body.allowedProtocols) ? body.allowedProtocols.map(String) : [];
-      const allowedMemoryScopes = Array.isArray(body.allowedMemoryScopes)
-        ? (body.allowedMemoryScopes.map(String) as ConnectorMemoryScope[])
-        : [...DEFAULT_CONNECTOR_MEMORY_SCOPES];
-      const approvedScopes = parseScopeListInput(body.grantedScopes ?? body.approvedScopes ?? body.approved_scopes) ?? [
-        ...MINIMAL_INITIAL_OAUTH_SCOPES,
-      ];
-
-      const created = await oauthIssuer.walletTransactions.beginConnectTransaction({
-        mode: 'delegate-read',
-        appName: displayName,
-        scopeProtocols: requestedProtocols,
-        expectedOwnerDid: ownerDid,
-        transportBaseUrl: resolveSafeBaseUrl(oauthIssuer, req),
-        connectorMeta: {
-          clientId,
-          displayName,
-          allowedMemoryScopes,
-          allowedProtocols: requestedProtocols,
-          approvedScopes,
-        },
-      });
-      res.status(201).json({
-        transactionId: created.transactionId,
-        walletUri: created.connectUri,
-        requestUri: created.authorizeUrl,
-        expiresAt: new Date(created.expiresAt).toISOString(),
-      });
-    } catch (err) {
-      if (err instanceof WalletConnectError) {
-        return res.status(err.status).json({ error: err.message, code: err.code });
-      }
-      next(err);
-    }
-  });
-
-  router.get('/enroll/:transactionId/status', (req, res, next) => {
-    try {
-      const ownerDid = requireBrowserAccount(req);
-      const txId = String(req.params.transactionId || '').trim();
-      const status = oauthIssuer.walletTransactions.getTransactionStatus(txId);
-      if (status.expectedOwnerDid !== ownerDid) {
-        return res.status(404).json({ error: 'Wallet transaction not found.', code: 'transaction-not-found' });
-      }
-      res.setHeader('Cache-Control', 'no-store');
-      res.json({
-        transactionId: status.transactionId,
-        status: status.status,
-        hasWalletResponse: status.hasWalletResponse,
-        verificationSymbols: status.verificationSymbols ?? null,
-        expiresAt: new Date(status.expiresAt).toISOString(),
-      });
-    } catch (err) {
-      if (err instanceof WalletConnectError) {
-        return res.status(err.status).json({ error: err.message, code: err.code });
-      }
-      next(err);
-    }
-  });
-
-  router.post('/enroll/verify', async (req, res, next) => {
-    try {
-      const ownerDid = await auth.requireManagement(req, { fresh: true });
-      const baseUrl = resolveSafeBaseUrl(oauthIssuer, req);
-      const body = (req.body || {}) as Record<string, unknown>;
-      const transactionId = String(body.transactionId || '').trim();
-      const txStatus = oauthIssuer.walletTransactions.getTransactionStatus(transactionId);
-      if (txStatus.expectedOwnerDid !== ownerDid || txStatus.oauthBinding) {
-        return res.status(404).json({ error: 'Wallet transaction not found.', code: 'transaction-not-found' });
-      }
-
-      const verified = await oauthIssuer.walletTransactions.verifyWalletCallbackOnce({ transactionId });
-      if (verified.ownerDid !== ownerDid) {
-        throw new TurnError(403, 'Wallet approval DID does not match the connected browser account.');
-      }
-      const completed = oauthIssuer.walletTransactions.consumeVerifiedTransaction({
-        transactionId,
-        requireConfirmation: false,
-      });
-
-      const meta = completed.connectorMeta;
-      const clientId = meta?.clientId || 'claude-code';
-      const displayName = meta?.displayName || clientId;
-      const session = completed.session;
-      const nowIso = new Date().toISOString();
-
-      const connector = await oauthIssuer.connectController.upsertConnectorEntry({
-        ownerDid,
-        clientId,
-        displayName,
-        mode: 'replace',
-        allowedProtocols: session.scopeProtocols.length > 0 ? session.scopeProtocols : [BRIAND_PROTOCOL_URI],
-        allowedMemoryScopes: meta?.allowedMemoryScopes ?? [...DEFAULT_CONNECTOR_MEMORY_SCOPES],
-        grantedScopes: meta?.approvedScopes ?? [...MINIMAL_INITIAL_OAUTH_SCOPES],
-        delegatedGrant: { protocol: BRIAND_PROTOCOL_URI, scope: 'wallet-connect-delegated' },
-        providerDid: session.providerDid,
-        delegatePortableDid: session.delegatePortableDid,
-        delegateGrants: session.delegateGrants,
-        sessionRevocations: session.sessionRevocations,
-        dwnEndpoints: session.dwnEndpoints,
-        scopeProtocols: session.scopeProtocols,
-        delegatedSession: {
-          ownerDid: session.ownerDid,
-          providerDid: session.providerDid,
-          delegatePortableDid: session.delegatePortableDid,
-          delegateGrants: session.delegateGrants,
-          sessionRevocations: session.sessionRevocations,
-          dwnEndpoints: session.dwnEndpoints,
-          scopeProtocols: session.scopeProtocols,
-          createdAt: nowIso,
-        },
-      });
-      const connection = buildPublicOAuthSetupBundle(baseUrl);
-      res.json({ connector, connection, setup: connection });
-    } catch (err) {
-      if (err instanceof WalletConnectError) {
-        return res.status(err.status).json({ error: err.message, code: err.code });
-      }
-      next(err);
-    }
-  });
-}
-
 function registerConnectorManagementRoutes(router: Router, deps: ConnectorApiDeps): void {
   const { options, auth, oauthIssuer } = deps;
 
@@ -414,7 +212,6 @@ export function mountConnectorApiRoutes(app: express.Express, deps: ConnectorApi
     }
   });
 
-  registerEnrollmentRoutes(connectorApiRouter, deps, requireBrowserAccount);
   registerConnectorManagementRoutes(connectorApiRouter, deps);
 
   app.use('/api/connectors', connectorApiRouter);

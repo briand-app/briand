@@ -1,18 +1,12 @@
 import type { BackgroundDataRecord } from '@briand/shared/background-data';
-import { captureDescriptors, type DirectoryModule } from '@briand/shared/module-directory';
+import type { DirectoryModule } from '@briand/shared/module-directory';
 import { appPathParent } from '@briand/shared/personal-apps';
-import { isRecord, type ProtocolBundle } from '@briand/shared/record-schema';
+import type { ProtocolBundle } from '@briand/shared/record-schema';
 import { JobWaitError, type JobExecutionContext } from '../background-job-runner.js';
-import { extractPermissionRequest, type CaptureHost } from './types.js';
+import type { CaptureService } from './service.js';
+import { extractPermissionRequest } from './types.js';
 
 const MAX_PARENT_TRAVERSAL_PER_LEVEL = 250;
-
-export interface TypedRef {
-  field: string;
-  targetType: string;
-  targetField: string;
-  array: boolean;
-}
 
 interface ParentChainLoadResult {
   rows: Array<{ record: BackgroundDataRecord; trail: string[] }>;
@@ -48,29 +42,6 @@ export function ancestorChain(
     cursorPath = parent.path;
   }
   return chain;
-}
-
-export function extractTypedRefs(schema: unknown): TypedRef[] {
-  if (!isRecord(schema) || !isRecord(schema.properties)) return [];
-  const refs: TypedRef[] = [];
-  for (const [field, prop] of Object.entries(schema.properties)) {
-    if (!isRecord(prop) || typeof prop.$comment !== 'string') continue;
-    const match = /^briand-ref:([a-z][a-zA-Z0-9]{0,47})\.([a-z][a-zA-Z0-9]{0,63})$/.exec(prop.$comment.trim());
-    if (!match) continue;
-    refs.push({ field, targetType: match[1], targetField: match[2], array: prop.type === 'array' });
-  }
-  return refs;
-}
-
-export function readTypedRefValues(data: Record<string, unknown>, ref: Pick<TypedRef, 'field' | 'array'>): string[] {
-  const raw = data[ref.field];
-  if (raw === undefined || raw === null) return [];
-  if (ref.array) {
-    return Array.isArray(raw)
-      ? raw.filter((v): v is string => typeof v === 'string' && v.trim().length > 0).map(v => v.trim())
-      : [];
-  }
-  return typeof raw === 'string' && raw.trim().length > 0 ? [raw.trim()] : [];
 }
 
 /**
@@ -118,7 +89,7 @@ function extractRecordReferences(
  * references and unauthorized target modules).
  */
 export async function validateRecordReferences(
-  host: Pick<CaptureHost, 'options'>,
+  host: Pick<CaptureService, 'options'>,
   owner: string,
   data: Record<string, unknown>,
   authorizedModules: readonly string[],
@@ -167,128 +138,8 @@ export async function validateRecordReferences(
   return issues;
 }
 
-/**
- * Validates compiled `$comment: "briand-ref:<targetType>.<targetField>"` links on private
- * collections against live DWN records before commit, including same-type self-references
- * and cross-parent consistency (e.g., benchmark.artifactId must belong to benchmark.releaseId).
- */
-export async function validateTypedLinks(
-  host: CaptureHost,
-  owner: string,
-  bundle: ProtocolBundle,
-  pathName: string,
-  schema: unknown,
-  data: Record<string, unknown>,
-  context: JobExecutionContext,
-  batchSiblings?: readonly Record<string, unknown>[],
-): Promise<Array<{ path: string; message: string }>> {
-  const refs = extractTypedRefs(schema);
-  if (!refs.length) return [];
-  const issues: Array<{ path: string; message: string }> = [];
-  const descriptors = new Map(captureDescriptors(bundle).map(d => [d.path, d]));
-  const liveByType = new Map<string, BackgroundDataRecord[]>();
-  const loadTarget = async (targetType: string): Promise<BackgroundDataRecord[]> => {
-    let rows = liveByType.get(targetType);
-    if (!rows) {
-      rows = await host.records(owner, bundle.definition.module, targetType, context);
-      liveByType.set(targetType, rows);
-    }
-    return rows;
-  };
-
-  const matchedTargetByField = new Map<string, { ref: TypedRef; record: BackgroundDataRecord }>();
-
-  for (const ref of refs) {
-    const values = readTypedRefValues(data, ref);
-    if (!values.length) continue;
-
-    const liveTargets = await loadTarget(ref.targetType);
-    const selfIdValue =
-      ref.targetType === pathName && typeof data[ref.targetField] === 'string'
-        ? String(data[ref.targetField]).trim()
-        : undefined;
-
-    for (const val of values) {
-      if (selfIdValue && val === selfIdValue) {
-        issues.push({ path: `/${ref.field}`, message: `Field ${ref.field} cannot reference the record itself.` });
-        continue;
-      }
-      const matched = liveTargets.find(
-        r => typeof r.data[ref.targetField] === 'string' && String(r.data[ref.targetField]).trim() === val,
-      );
-      const matchedSibling =
-        !matched && ref.targetType === pathName && batchSiblings?.length
-          ? batchSiblings.find(
-              sib =>
-                sib !== data && typeof sib[ref.targetField] === 'string' && String(sib[ref.targetField]).trim() === val,
-            )
-          : undefined;
-      if (!matched && !matchedSibling) {
-        issues.push({
-          path: `/${ref.field}`,
-          message: `Referenced ${ref.targetType}.${ref.targetField} does not exist in your collection.`,
-        });
-      } else if (!ref.array && matched) {
-        matchedTargetByField.set(ref.field, { ref, record: matched });
-      }
-    }
-  }
-
-  // Cross-parent consistency: if record cites both target B (e.g. artifact) and target A (e.g. release),
-  // and target B's schema itself links to target A, verify target B belongs to the same target A!
-  for (const { ref: refB, record: targetRecB } of matchedTargetByField.values()) {
-    const descB = descriptors.get(refB.targetType);
-    const bRefs = extractTypedRefs(descB?.schema);
-    for (const bRef of bRefs) {
-      if (bRef.array) continue;
-      const matchingA = [...matchedTargetByField.values()].find(
-        entry => entry.ref.targetType === bRef.targetType && entry.ref.targetField === bRef.targetField,
-      );
-      if (!matchingA) continue;
-      const expectedAVal =
-        typeof data[matchingA.ref.field] === 'string' ? String(data[matchingA.ref.field]).trim() : '';
-      const actualBParentVal =
-        typeof targetRecB.data[bRef.field] === 'string' ? String(targetRecB.data[bRef.field]).trim() : '';
-      if (expectedAVal && actualBParentVal && actualBParentVal !== expectedAVal) {
-        issues.push({
-          path: `/${refB.field}`,
-          message: `Selected ${refB.targetType} belongs to a different ${bRef.targetType}.`,
-        });
-      }
-    }
-  }
-
-  return issues;
-}
-
-/**
- * Public pre-check for compiled `$comment: "briand-ref:<targetType>.<targetField>"` links
- * and owner-local horizontal Enbox `RecordReference` links (used by chat `records_save`
- * before staging reviews so broken links return straight to the model instead of reaching the owner).
- */
-export async function validateRecordLinks(
-  host: CaptureHost,
-  owner: string,
-  bundle: ProtocolBundle,
-  pathName: string,
-  schema: unknown,
-  data: Record<string, unknown>,
-  context: JobExecutionContext,
-  batchSiblings?: readonly Record<string, unknown>[],
-  authorizedModules?: readonly string[],
-): Promise<Array<{ path: string; message: string }>> {
-  const issues: Array<{ path: string; message: string }> = [];
-  if (!authorizedModules || authorizedModules.includes(bundle.definition.module)) {
-    issues.push(...(await validateTypedLinks(host, owner, bundle, pathName, schema, data, context, batchSiblings)));
-  }
-  if (authorizedModules?.length) {
-    issues.push(...(await validateRecordReferences(host, owner, data, authorizedModules, context)));
-  }
-  return issues;
-}
-
 async function loadParentChainRows(
-  host: CaptureHost,
+  host: CaptureService,
   owner: string,
   chain: Array<{ module: string; path: string }>,
   context: JobExecutionContext,
@@ -331,7 +182,7 @@ async function loadParentChainRows(
  * and reports `truncated: true` if traversal was capped so callers never infer uniqueness from a partial list.
  */
 export async function resolveParentChain(
-  host: CaptureHost,
+  host: CaptureService,
   owner: string,
   bundle: ProtocolBundle,
   childPath: string,

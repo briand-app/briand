@@ -2,7 +2,7 @@ import type { Enbox, MaterializedRecord, Record as DwnRecord } from '@enbox/api'
 import { ProfileModule, type ProfileData } from '@enbox/modules';
 import { ownerDidHash } from '@briand/shared/capability-contract';
 import { isPlaceholderDisplayName } from '@briand/shared/profile-identity';
-import { browserData } from './enbox-client';
+import { browserData } from './enbox';
 import type { Memory } from './api';
 
 export { isPlaceholderDisplayName };

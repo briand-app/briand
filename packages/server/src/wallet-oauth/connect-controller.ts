@@ -4,7 +4,6 @@ import type { PortableDid } from '@enbox/dids';
 import {
   assertValidConnectorClientId,
   buildConnectorSpiffeId,
-  buildCoordinatorSpiffeId,
   connectorLineageGeneration,
   ownerDidHash,
   type ConnectorMemoryScope,
@@ -369,7 +368,6 @@ export class WalletConnectController {
         registration_kind TEXT NOT NULL,
         created_at TEXT NOT NULL
       );
-      DROP TABLE IF EXISTS oauth_enrollment_tx;
       CREATE TABLE IF NOT EXISTS connector_entries (
         entry_id TEXT PRIMARY KEY,
         owner_did TEXT NOT NULL,
@@ -663,7 +661,6 @@ export class WalletConnectController {
     const entry: ConnectorRegistrationEntry = {
       entryId,
       ownerDid: input.ownerDid,
-      parentSpiffeId: buildCoordinatorSpiffeId(hash, 'coordinator'),
       spiffeId: buildConnectorSpiffeId(hash, validClientId),
       clientId: validClientId,
       displayName: input.displayName,

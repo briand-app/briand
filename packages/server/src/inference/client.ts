@@ -6,7 +6,13 @@ import { addUsage, zeroUsage } from '../openrouter-http.js';
 import { buildInitialMessages, validateInputMessages } from './context.js';
 import { buildRunSystemPrompt, CONTEXT_BOUNDARY } from './prompts.js';
 import { completeWithRetry } from './stream.js';
-import { executeRoundToolCalls, isResearchTool, registerExternalTools, type RoundToolState } from './tool-execution.js';
+import {
+  executeRoundToolCalls,
+  isResearchTool,
+  registerExternalTools,
+  sanitizeToolCallArgs,
+  type RoundToolState,
+} from './tool-execution.js';
 import {
   ACT_CALL_RESERVE,
   ACT_ROUNDS,
@@ -97,6 +103,8 @@ export class OpenRouterClient implements InferenceProvider {
 
     const recordRoundTrace = (roundCompletion: Completion) => {
       if (!currentRound) return;
+      const roundRuns = state.toolRuns.slice(currentRound.toolStartIdx);
+      const runsById = new Map(roundRuns.map(run => [run.id, run]));
       rounds.push({
         round: currentRound.round,
         phase: currentRound.phase,
@@ -107,13 +115,15 @@ export class OpenRouterClient implements InferenceProvider {
         usage: roundCompletion.usage,
         reasoningDetails: roundCompletion.reasoningDetails,
         ...(roundCompletion.content ? { assistantText: roundCompletion.content } : {}),
-        toolCalls: roundCompletion.toolCalls.map(call => ({
-          id: call.id,
-          name: call.function.name,
-          arguments: call.function.arguments,
-        })),
-        toolRuns: state.toolRuns.slice(currentRound.toolStartIdx),
-        subagents: [],
+        toolCalls: roundCompletion.toolCalls.map(call => {
+          const run = runsById.get(call.id);
+          return {
+            id: call.id,
+            name: call.function.name,
+            arguments: run ? JSON.stringify(run.arguments) : sanitizeToolCallArgs(call.function.arguments),
+          };
+        }),
+        toolRuns: roundRuns,
       });
       currentRound = undefined;
     };

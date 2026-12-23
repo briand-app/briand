@@ -18,17 +18,21 @@ export function CopyField({
   label,
   value,
   copyKey,
-  buttonLabel,
-  ariaLabel,
+  buttonLabel = 'Copy',
+  ariaLabel = label,
   copiedKey,
+  copied,
+  primary = false,
   onCopy,
 }: {
   label: string;
   value: string;
   copyKey: string;
-  buttonLabel: string;
-  ariaLabel: string;
+  buttonLabel?: string;
+  ariaLabel?: string;
   copiedKey: string | null;
+  copied?: boolean;
+  primary?: boolean;
   onCopy: (key: string, text: string) => void;
 }) {
   return (
@@ -36,11 +40,83 @@ export function CopyField({
       {label}
       <span className="code-field">
         <input readOnly aria-label={ariaLabel} value={value} onClick={e => e.currentTarget.select()} />
-        <button type="button" className="button secondary small" onClick={() => onCopy(copyKey, value)}>
-          <CopyLabel copiedKey={copiedKey} copyKey={copyKey} idle={buttonLabel} />
+        <button
+          type="button"
+          className={`button ${primary ? 'primary' : 'secondary'} small`}
+          onClick={() => onCopy(copyKey, value)}
+        >
+          {copied ? (
+            <>
+              <Check size={14} /> Copied
+            </>
+          ) : (
+            <CopyLabel copiedKey={copiedKey} copyKey={copyKey} idle={buttonLabel} />
+          )}
         </button>
       </span>
     </label>
+  );
+}
+
+export function OAuthSnippetFields({
+  connection,
+  keyPrefix,
+  includeOpenApi = false,
+  includeOpenCode = false,
+  copiedKey,
+  onCopy,
+}: {
+  connection: ConnectorConnectionBundle;
+  keyPrefix: string;
+  includeOpenApi?: boolean;
+  includeOpenCode?: boolean;
+  copiedKey: string | null;
+  onCopy: (key: string, text: string) => void;
+}) {
+  const mcpEndpoint = connection.baseMcpUrl || connection.mcpUrl;
+  const rows: Array<[string, string, string, string]> = [
+    ...(includeOpenApi
+      ? [
+          [
+            'Public OpenAPI 3.1 Action URL (OAuth 2.1 — credential-free)',
+            connection.openApiUrl,
+            'openapi-url',
+            'Public OpenAPI Action URL',
+          ] as [string, string, string, string],
+        ]
+      : []),
+    ['Claude Code (OAuth 2.1)', connection.claudeCodeCommand, 'claude-code-cmd', 'Claude Code CLI command'],
+    [
+      'Codex (OAuth 2.1)',
+      connection.codexCommand || `codex mcp add briand --url ${mcpEndpoint}`,
+      'codex-cmd',
+      'Codex CLI command',
+    ],
+    ...(includeOpenCode
+      ? [
+          [
+            'OpenCode (OAuth 2.1)',
+            connection.openCodeCommand || `opencode mcp add briand --url ${mcpEndpoint}`,
+            'opencode-cmd',
+            'OpenCode CLI command',
+          ] as [string, string, string, string],
+        ]
+      : []),
+  ];
+  return (
+    <>
+      {rows.map(([label, value, suffix, ariaLabel]) => (
+        <CopyField
+          key={suffix}
+          label={label}
+          value={value}
+          copyKey={`${keyPrefix}-${suffix}`}
+          ariaLabel={ariaLabel}
+          copiedKey={copiedKey}
+          onCopy={onCopy}
+        />
+      ))}
+    </>
   );
 }
 
@@ -142,7 +218,7 @@ function SetupInstructions({
 }
 
 interface ConnectorSetupCardProps {
-  connector: ConnectorRegistrationEntry;
+  connector: Pick<ConnectorRegistrationEntry, 'clientId' | 'displayName'>;
   connection: ConnectorConnectionBundle;
   setupCopied: boolean;
   copiedKey: string | null;
@@ -164,7 +240,6 @@ export function ConnectorSetupCard({
   const isCursor = client.includes('cursor');
   const mcpEndpoint = connection.baseMcpUrl || connection.mcpUrl;
   const openCodeCommand = connection.openCodeCommand || `opencode mcp add briand --url ${mcpEndpoint}`;
-  const codexCommand = connection.codexCommand || `codex mcp add briand --url ${mcpEndpoint}`;
   const webTargetUrl = isClaude
     ? connection.claudeWebSettingsUrl || 'https://claude.ai/settings/connectors'
     : isChatGpt
@@ -200,42 +275,28 @@ export function ConnectorSetupCard({
         openCodeCommand={openCodeCommand}
       />
 
-      <label className="field">
-        Briand MCP server URL (OAuth 2.1 — no embedded secrets)
-        <span className="code-field">
-          <input readOnly aria-label="Briand MCP URL" value={mcpEndpoint} onClick={e => e.currentTarget.select()} />
-          <button type="button" className="button primary small" onClick={() => onCopy('mcp-url', mcpEndpoint)}>
-            {urlCopied ? (
-              <>
-                <Check size={14} /> Copied
-              </>
-            ) : (
-              <>
-                <Copy size={14} /> Copy URL
-              </>
-            )}
-          </button>
-        </span>
-      </label>
+      <CopyField
+        label="Briand MCP server URL (OAuth 2.1 — no embedded secrets)"
+        value={mcpEndpoint}
+        copyKey="mcp-url"
+        buttonLabel="Copy URL"
+        ariaLabel="Briand MCP URL"
+        copiedKey={copiedKey}
+        copied={urlCopied}
+        primary
+        onCopy={onCopy}
+      />
       {client === 'opencode' && (
-        <label className="field">
-          OpenCode command
-          <span className="code-field">
-            <input
-              readOnly
-              aria-label="OpenCode command"
-              value={openCodeCommand}
-              onClick={e => e.currentTarget.select()}
-            />
-            <button
-              type="button"
-              className="button primary small"
-              onClick={() => onCopy('opencode-command', openCodeCommand)}
-            >
-              <CopyLabel copiedKey={copiedKey} copyKey="opencode-command" idle="Copy command" />
-            </button>
-          </span>
-        </label>
+        <CopyField
+          label="OpenCode command"
+          value={openCodeCommand}
+          copyKey="opencode-command"
+          buttonLabel="Copy command"
+          ariaLabel="OpenCode command"
+          copiedKey={copiedKey}
+          primary
+          onCopy={onCopy}
+        />
       )}
       <div className="card-actions">
         {webTargetUrl && (
@@ -276,7 +337,6 @@ export function ConnectorSetupCard({
             label="Custom GPT OpenAPI URL"
             value={connection.openApiUrl}
             copyKey="openapi-url"
-            buttonLabel="Copy"
             ariaLabel="OpenAPI Action URL"
             copiedKey={copiedKey}
             onCopy={onCopy}
@@ -285,30 +345,10 @@ export function ConnectorSetupCard({
       )}
       <details>
         <summary>CLI &amp; editor setup (OAuth 2.1)</summary>
-        <CopyField
-          label="Claude Code command"
-          value={connection.claudeCodeCommand}
-          copyKey="cli-cmd"
-          buttonLabel="Copy"
-          ariaLabel="Claude Code CLI command"
-          copiedKey={copiedKey}
-          onCopy={onCopy}
-        />
-        <CopyField
-          label="Codex command"
-          value={codexCommand}
-          copyKey="codex-cmd"
-          buttonLabel="Copy"
-          ariaLabel="Codex CLI command"
-          copiedKey={copiedKey}
-          onCopy={onCopy}
-        />
-        <CopyField
-          label="OpenCode command"
-          value={openCodeCommand}
-          copyKey="opencode-dev-cmd"
-          buttonLabel="Copy"
-          ariaLabel="OpenCode CLI command"
+        <OAuthSnippetFields
+          connection={connection}
+          keyPrefix="setup"
+          includeOpenCode
           copiedKey={copiedKey}
           onCopy={onCopy}
         />

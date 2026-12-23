@@ -1,21 +1,16 @@
 import { createHash } from 'node:crypto';
-import type { BackgroundDataOperation, BackgroundDataResult } from '@briand/shared/background-data';
 import type { BackgroundJob } from '@briand/shared/background-jobs';
 import { isRecord } from '@briand/shared/record-schema';
 import { isReservedModule } from '@briand/shared/reserved-modules';
 import type { AppDataSources } from '../app-data-sources.js';
-import { JobExecutionError, type JobExecutionContext } from '../background-job-runner.js';
-import type { CaptureService } from '../capture/index.js';
-import type { OwnerChangeListeners } from '../change-feed.js';
-import type { CloudCoordinator } from '../cloud-coordinator.js';
+import { JobExecutionError } from '../background-job-runner.js';
 import type { CodeSandboxRunner } from '../code-sandbox.js';
 import type { ImageGenerator } from '../image-generation.js';
 import type { InferenceProvider, InferenceTool } from '../inference.js';
 import type { toMcpRecordDto } from '../mcp/server/index.js';
-import type { OpaqueCursorStore } from '../mcp/record-cursor.js';
 import type { AttachmentAnalyzer } from '../media-analysis.js';
 import type { MemorySemanticIndex } from '../memory-embeddings.js';
-import type { AppPublisher, MicroAppService } from '../microapps/index.js';
+import type { AppPublisher } from '../microapps/index.js';
 import type { SafetyChecker } from '../safety-classifier.js';
 import type { WebPushService } from '../web-push.js';
 
@@ -82,39 +77,6 @@ export interface RecordCursorState {
   providerCursor?: unknown;
   overflow: Array<ReturnType<typeof toMcpRecordDto> & { expectedVersion?: string }>;
   seenProviderCursors: string[];
-}
-
-export interface WorkspaceHost {
-  readonly coordinator: CloudCoordinator;
-  readonly capture: CaptureService;
-  readonly microapps: MicroAppService;
-  readonly listingChanges: OwnerChangeListeners;
-  readonly semanticIndex?: MemorySemanticIndex;
-  readonly safety?: SafetyChecker;
-  readonly decidedGraceMs: number;
-  readonly recordCursors: OpaqueCursorStore<RecordCursorState>;
-  readonly deciding: Map<string, number>;
-  readonly continued: Map<string, number>;
-  data(owner: string, request: BackgroundDataOperation, context?: JobExecutionContext): Promise<BackgroundDataResult>;
-  connector(
-    owner: string,
-    origin: WorkspaceOrigin,
-    module: string,
-  ): { name: string; read: boolean; write: boolean; grantedScopes?: string[] };
-  connectorHasScope(
-    owner: string,
-    origin: WorkspaceOrigin,
-    scope: string,
-    options?: { requireExplicit?: boolean },
-  ): boolean;
-  requireConnectorAccess(owner: string, origin: WorkspaceOrigin, module: string, access: WorkspaceAccess): string;
-  readConnectorRecords(
-    owner: string,
-    origin: WorkspaceOrigin,
-    input: unknown,
-    context?: JobExecutionContext,
-  ): Promise<unknown>;
-  notifyDirectoryChanged(owner: string): void;
 }
 
 export const hashText = (text: string): string => createHash('sha256').update(text).digest('hex');

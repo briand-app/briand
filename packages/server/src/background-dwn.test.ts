@@ -1392,16 +1392,6 @@ test('committed outbox writes zero encrypted_data and message_json while retaini
   const f = await createBackgroundDwnHarness();
   const outboxPath = join(f.dir, 'zero-and-delete.sqlite');
 
-  // Pre-create a legacy background_dwn_deletes table without delegate_did to verify idempotent ALTER TABLE migration.
-  const seedDb = new DatabaseSync(outboxPath);
-  seedDb.exec(`
-    CREATE TABLE background_dwn_deletes (
-      operation_id TEXT PRIMARY KEY, digest TEXT NOT NULL, record_id TEXT NOT NULL,
-      message_json TEXT NOT NULL, committed INTEGER NOT NULL DEFAULT 0
-    );
-  `);
-  seedDb.close();
-
   const through = <T extends object>(target: T, swap: (key: PropertyKey, value: unknown) => unknown): T =>
     new Proxy(target, {
       get: (object, key) => {
@@ -1445,18 +1435,6 @@ test('committed outbox writes zero encrypted_data and message_json while retaini
   });
 
   try {
-    // Verify legacy background_dwn_deletes gained delegate_did column on open.
-    const colsDb = new DatabaseSync(outboxPath);
-    try {
-      const cols = colsDb.prepare('PRAGMA table_info(background_dwn_deletes)').all() as Array<{ name: string }>;
-      assert.ok(
-        cols.some(c => c.name === 'delegate_did'),
-        'ALTER TABLE migration must add delegate_did',
-      );
-    } finally {
-      colsDb.close();
-    }
-
     // 1. Commit a record and verify committed outbox row retains metadata with 0-byte encrypted_data and empty message_json.
     const first = await store.execute({
       operation: 'commit',
@@ -1511,9 +1489,12 @@ test('committed outbox writes zero encrypted_data and message_json while retaini
     const inspectPreparedDelete = new DatabaseSync(outboxPath);
     try {
       const row = inspectPreparedDelete
-        .prepare('SELECT committed, delegate_did, message_json FROM background_dwn_deletes WHERE operation_id = ?')
-        .get('del-rotate-1') as { committed: number; delegate_did: string | null; message_json: string } | undefined;
-      assert.equal(row?.committed, 0);
+        .prepare('SELECT kind, state, delegate_did, message_json FROM background_dwn_outbox WHERE operation_id = ?')
+        .get('del-rotate-1') as
+        | { kind: string; state: string; delegate_did: string | null; message_json: string }
+        | undefined;
+      assert.equal(row?.kind, 'delete');
+      assert.equal(row?.state, 'prepared');
       assert.equal(row?.delegate_did, oldDelegateDid);
       assert.ok(row!.message_json.length > 0);
     } finally {
@@ -1530,9 +1511,12 @@ test('committed outbox writes zero encrypted_data and message_json while retaini
     const inspectCommittedDelete = new DatabaseSync(outboxPath);
     try {
       const row = inspectCommittedDelete
-        .prepare('SELECT committed, delegate_did, message_json FROM background_dwn_deletes WHERE operation_id = ?')
-        .get('del-rotate-1') as { committed: number; delegate_did: string | null; message_json: string } | undefined;
-      assert.equal(row?.committed, 1);
+        .prepare('SELECT kind, state, delegate_did, message_json FROM background_dwn_outbox WHERE operation_id = ?')
+        .get('del-rotate-1') as
+        | { kind: string; state: string; delegate_did: string | null; message_json: string }
+        | undefined;
+      assert.equal(row?.kind, 'delete');
+      assert.equal(row?.state, 'committed');
       assert.equal(row?.delegate_did, f.sessionPayload.delegatePortableDid.uri);
       assert.equal(row?.message_json, '');
     } finally {
@@ -1956,10 +1940,17 @@ test('readNotebookPage pagination/stalled cursor, BackgroundSyncService revert/p
   const coord = { jobs: jApi, jobRunner: jr, evictMachineDelegatedSession: asyncNoop, suspendMachine: asyncNoop };
   const data = async (_: string, op: any) => (checked.push(op.module, op.access), { ready: true });
   const [cap, semanticIndex] = [{ invalidateListing: noop }, { evictOwner: (o: string) => evicted.push(o) }];
-  const host = { coordinator: coord, capture: cap, semanticIndex, data, connector: conn } as any;
   const approve = (_o: any, _a: any, _g: any, ms: readonly string[], ax: string) => void approved.push([...ms], ax);
   const authApi = { connectorModuleAccess: conn, approveConnectorModules: approve };
-  await authorizeWorkspaceJob(host, authApi, own, 'j1', [mR, mW], 'write', modAccess);
+  const host = {
+    coordinator: coord,
+    capture: cap,
+    semanticIndex,
+    data,
+    connector: conn,
+    connectorAccess: authApi,
+  } as any;
+  await authorizeWorkspaceJob(host, own, 'j1', [mR, mW], 'write', modAccess);
   assert.deepEqual(checked, [mR, 'read', mW, 'write']);
   assert.deepEqual(approved, [[mR], 'read', [mW], 'write']);
   await disableWorkspace(host, own);

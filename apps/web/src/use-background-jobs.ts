@@ -5,6 +5,8 @@ import { browserBackground } from './background-client';
 import { mergeJobs, watchChanges } from './change-stream';
 import { errorText } from './error-text';
 
+export type BackgroundWorkState = ReturnType<typeof useBackgroundJobs>;
+
 /** Recent background jobs (or one job when `jobId` is given). Read once, then kept current
  * by the jobs the change stream pushes (see `change-stream.ts`); read again only when the
  * stream could not say what changed. */

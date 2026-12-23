@@ -19,14 +19,6 @@ export interface ConnectorConnectionBundle {
   vscodeDeepLink?: string;
 }
 
-export interface ConnectorReplacementImpact {
-  grantGeneration: number;
-  pendingJobs: number;
-  ownedApps: number;
-  collectionCount: number;
-  collections: string[];
-}
-
 export interface QuickConnectPreset {
   clientId: string;
   displayName: string;
@@ -40,20 +32,6 @@ export interface ConnectorsApiResponse {
   connectors: ConnectorRegistrationEntry[];
   setup?: ConnectorConnectionBundle;
   connections?: Record<string, ConnectorConnectionBundle>;
-  impacts?: Record<string, ConnectorReplacementImpact>;
-}
-
-export interface WalletEnrollSymbol {
-  id: number;
-  emoji: string;
-  label: string;
-}
-
-export interface WalletEnrollChallenge {
-  transactionId: string;
-  walletUri: string;
-  requestUri: string;
-  expiresAt: string;
 }
 
 export const QUICK_CONNECT_PRESETS: readonly QuickConnectPreset[] = [
@@ -115,17 +93,6 @@ export const CONNECTOR_CAPABILITY_OPTIONS: ReadonlyArray<{ scope: string; label:
   { scope: 'apps:manage', label: 'Build private apps' },
   { scope: 'apps:publish', label: 'Publish apps to the web' },
   { scope: 'offline_access', label: 'Keep connected (refresh access)' },
-];
-
-export const CONNECTOR_MEMORY_KIND_OPTIONS: ReadonlyArray<{
-  scope: 'fact' | 'preference' | 'decision' | 'constraint' | 'session';
-  label: string;
-}> = [
-  { scope: 'fact', label: 'Facts & profile' },
-  { scope: 'preference', label: 'Preferences' },
-  { scope: 'decision', label: 'Decisions' },
-  { scope: 'constraint', label: 'Rules & boundaries' },
-  { scope: 'session', label: 'Session history' },
 ];
 
 export const GRANTABLE_COLLECTIONS = PROTOCOL_CATALOG.filter(item => !isPlatformModule(item.definition.module)).sort(

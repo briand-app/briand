@@ -5,7 +5,6 @@ import { tmpdir } from 'node:os';
 import { dirname, join, resolve } from 'node:path';
 import { promisify } from 'node:util';
 import { MicroAppArtifactStore } from '@briand/server/microapp-artifacts';
-import { WorkerSandboxManager } from '@briand/server/worker-sandbox';
 import { findModule, moduleFingerprintSource } from '@briand/shared/module-directory';
 import { protocolPaths } from '@briand/shared/record-schema';
 
@@ -16,7 +15,7 @@ try {
   const watchlistUri = bundle.definition.module;
   const store = new MicroAppArtifactStore({
     rootDir: join(root, 'artifacts'),
-    sandbox: new WorkerSandboxManager({ lotsBaseDir: join(root, 'sandbox'), useBwrap: false }),
+    useBwrap: false,
   });
   const sourceInput = {
     manifest: {

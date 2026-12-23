@@ -2,62 +2,30 @@ import { defineModule, type RecordCodec, type TypedModule } from '@enbox/browser
 import { normalizeRecordForSchema, prepareForwardCompatiblePatch, validateBriandRefs } from './record-normalize';
 import type { AppBootData, AppModuleBundle } from './runtime-types';
 
-let validator: Worker | undefined;
-let validatorUrl: string | undefined;
-let validatorQueue: Promise<void> = Promise.resolve();
-let cancelValidation: (() => void) | undefined;
+export type RecordValidatorFn = (
+  moduleUri: string,
+  path: string,
+  data: unknown,
+) => { valid: boolean; errors: string[] };
 
-/** Terminate the lazily reused schema validator Worker (on dispose/disconnect or worker error). */
-export function disposeValidatorWorker(): void {
-  const cancel = cancelValidation;
-  cancelValidation = undefined;
-  const w = validator;
-  validator = validatorUrl = undefined;
-  try {
-    w?.terminate();
-  } catch {
-    /* ignore */
-  }
-  cancel?.();
+let activeValidator: RecordValidatorFn | undefined;
+
+export function setRecordValidator(fn: RecordValidatorFn | undefined): void {
+  activeValidator = fn;
 }
 
-/** Run the compiled standalone Ajv validator in its lazily reused Web Worker. */
-export function validateRecordWithWorker(moduleUri: string, path: string, data: unknown): Promise<void> {
-  const run = () => {
-    const url =
-      (globalThis as { __BRIAND_VALIDATOR_URL__?: string }).__BRIAND_VALIDATOR_URL__ ||
-      new URL('./validator.js', location.href).href;
-    if (validator && validatorUrl !== url) disposeValidatorWorker();
-    const w = (validator ??= new Worker((validatorUrl = url)));
-    return new Promise<void>((resolve, reject) => {
-      let settled = false;
-      const finish = (err?: Error, reset?: boolean) => {
-        if (settled) return;
-        settled = true;
-        clearTimeout(timer);
-        if (cancelValidation === onDispose) cancelValidation = undefined;
-        w.onmessage = w.onerror = null;
-        if (reset && validator === w) disposeValidatorWorker();
-        err ? reject(err) : resolve();
-      };
-      const onDispose = () => finish(new Error('Record validation was cancelled.'));
-      cancelValidation = onDispose;
-      const timer = setTimeout(() => finish(new Error('Record validation timed out.'), true), 1500);
-      w.onmessage = e =>
-        finish(
-          e.data?.valid ? undefined : new Error(e.data?.errors?.join('; ') || 'The record does not match its module.'),
-        );
-      w.onerror = () => finish(new Error('Record validation failed.'), true);
-      try {
-        w.postMessage({ module: moduleUri, path, data });
-      } catch {
-        finish(new Error('Record validation failed.'), true);
-      }
-    });
-  };
-  const next = validatorQueue.then(run, run);
-  validatorQueue = next.catch(() => {});
-  return next;
+/** Validate a record payload using the app's compiled standalone Ajv validator. */
+export function validateRecordData(moduleUri: string, path: string, data: unknown): void {
+  if (!activeValidator) throw new Error('Record validator is unavailable.');
+  let result: { valid: boolean; errors: string[] };
+  try {
+    result = activeValidator(moduleUri, path, data);
+  } catch {
+    throw new Error('The module schema could not be validated.');
+  }
+  if (!result?.valid) {
+    throw new Error(result?.errors?.join('; ') || 'The record does not match its module.');
+  }
 }
 
 // Track the last decoded snapshot per recordId (bounded at 2,000) so forward-compatible `patch`
@@ -127,7 +95,7 @@ export function buildTypedModulesMap(boot: AppBootData, getEnbox: () => any): Ma
             if (!schema) {
               throw new Error('This collection cannot be written because its schema is unavailable.');
             }
-            await validateRecordWithWorker(uri, modulePath, toValidate);
+            validateRecordData(uri, modulePath, toValidate);
 
             if (schema) {
               const enbox = getEnbox();

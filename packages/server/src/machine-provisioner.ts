@@ -1,16 +1,10 @@
 import type { EnclaveAttestationDocument } from '@briand/shared/enclave-attestation';
 
-export interface WorkerMachineSpec {
-  readonly cpus: number;
-  readonly memoryMb: number;
-  readonly volumeGb: number;
-}
-
-export const DEFAULT_WORKER_MACHINE_SPEC: WorkerMachineSpec = {
+export const WORKER_MACHINE_SPEC = {
   cpus: 2,
   memoryMb: 2048,
   volumeGb: 2,
-};
+} as const;
 
 export interface ProvisionedMachine {
   machineId: string;

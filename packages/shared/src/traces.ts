@@ -53,7 +53,7 @@ export interface InferenceRoundTrace {
   assistantText?: string;
   toolCalls: Array<{ id: string; name: string; arguments: string }>;
   toolRuns: TraceToolRun[];
-  subagents: TraceAgentRun[];
+  subagents?: TraceAgentRun[];
 }
 
 export interface TraceErrorInfo {

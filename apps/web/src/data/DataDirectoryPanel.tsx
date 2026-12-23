@@ -11,7 +11,7 @@ import {
   moduleCategory,
 } from '@briand/shared/module-directory';
 import type { CapturePolicy } from '@briand/shared/workspace-protocol';
-import { browserProtocols } from '../enbox-client';
+import { browserProtocols } from '../enbox';
 import { backgroundApi, browserBackground, useBackgroundConnection } from '../background-client';
 import { watchChanges } from '../change-stream';
 import DataRecords from './DataRecords';

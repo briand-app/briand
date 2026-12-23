@@ -15,7 +15,7 @@ import {
 } from 'lucide-react';
 import { Modal, errorText, useBlobUrl } from '../shared/ui';
 import { formatBytes } from '../format';
-import { browserData } from '../enbox-client';
+import { browserData } from '../enbox';
 import {
   ALLOWED_PROFILE_IMAGE_TYPES,
   browserProfile,

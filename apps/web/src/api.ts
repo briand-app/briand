@@ -1,7 +1,7 @@
 import type { AttachmentRef } from '@briand/shared/attachments';
 export type { UsageMetric, UsageResponse } from '@briand/shared/usage';
 import type { WebSource } from '@briand/shared/web-sources';
-import type { SpiffeActorProvenance } from '@briand/shared/capability-contract';
+import type { ActorProvenance } from '@briand/shared/capability-contract';
 import type { MemoryEvidence, MemoryKind, MemoryOriginClass, MemoryStatus } from '@briand/shared/memory';
 import type {
   AppCodeAttemptTrace,
@@ -171,7 +171,7 @@ export interface Memory {
   reviewedPredecessorVersion?: string;
   validFrom?: string;
   effectiveUntil?: string;
-  provenance?: SpiffeActorProvenance;
+  provenance?: ActorProvenance;
   sourceConversationId?: string;
   sourceMessageId?: string;
   pendingSync?: boolean;

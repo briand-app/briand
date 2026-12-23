@@ -250,7 +250,7 @@ export function resultText(output: Record<string, unknown>, options?: { uiCard?:
   if (typeof output.publishedUrl === 'string') lines.push(`Published URL: ${output.publishedUrl}`);
   else if (typeof output.previewUrl === 'string') lines.push(`Preview URL: ${output.previewUrl}`);
   if (Array.isArray(output.records) && output.records.length && typeof output.jobId === 'string') {
-    // Include compact record results for text-only hosts (e.g. records.read or capture.records completion)
+    // Include compact record results for text-only hosts (e.g. capture.records completion)
     // without echoing the whole job metadata envelope.
     lines.push(
       JSON.stringify({

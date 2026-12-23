@@ -2,6 +2,7 @@ import {
   chooseRecorderMimeType,
   createMicMonitor,
   formatFromMimeType,
+  HysteresisVad,
   normalizeAudioBlob,
   stopRecorderToBlob,
   VoiceCaptureError,
@@ -84,15 +85,9 @@ export async function startVoiceMonitor(options: VoiceMonitorOptions): Promise<V
     abortCommit();
   };
 
-  // VAD tracking state
-  let noiseFloor = 0.005;
-  let speechCandidateSince = 0;
-  let speechDetected = false;
-  let speechStartedAt = 0;
-  let lastVoiceAt = 0;
+  const vad = new HysteresisVad(SPEECH_ONSET_HOLD_MS, minSpeechMs, silenceHangoverMs, maxTurnMs);
   let bargeInEnteredAt = 0;
   let bargeInCandidateSince = 0;
-  let currentSpeechFrame = false;
 
   // Keep 1.0 s of pre-speech audio so quiet opening words ("I'm going to...") are never clipped
   const PRE_SPEECH_MAX_SAMPLES = Math.round(STREAM_SAMPLE_RATE * 1.0);
@@ -104,7 +99,7 @@ export async function startVoiceMonitor(options: VoiceMonitorOptions): Promise<V
         transcribe: options.transcribeStream,
         onPartial: text => {
           if (disposed || mode !== 'listening' || isCommitting()) return;
-          if (speechDetected || !handsFree) options.onPartialTranscript?.(text);
+          if (vad.speechDetected || !handsFree) options.onPartialTranscript?.(text);
         },
       })
     : null;
@@ -120,10 +115,7 @@ export async function startVoiceMonitor(options: VoiceMonitorOptions): Promise<V
   const stopRecorderSilently = (): Promise<void> => {
     const active = activeSegment;
     activeSegment = undefined;
-    speechCandidateSince = 0;
-    speechDetected = false;
-    speechStartedAt = 0;
-    lastVoiceAt = 0;
+    vad.resetSpeech();
     segmentPeakRms = 0;
     resetLiveBuffers();
     if (!active) return stoppingRecorder ?? Promise.resolve();
@@ -190,10 +182,7 @@ export async function startVoiceMonitor(options: VoiceMonitorOptions): Promise<V
         (liveTranscriber.hasSpeech || allowManualShort),
     );
     activeSegment = undefined;
-    speechCandidateSince = 0;
-    speechDetected = false;
-    speechStartedAt = 0;
-    lastVoiceAt = 0;
+    vad.resetSpeech();
     segmentPeakRms = 0;
     mode = 'paused';
 
@@ -273,7 +262,7 @@ export async function startVoiceMonitor(options: VoiceMonitorOptions): Promise<V
             if (disposed || muted || mode !== 'listening' || isCommitting()) return;
             if (!handsFree) {
               liveTranscriber.pushSamples(pcm16k, true);
-            } else if (!speechDetected) {
+            } else if (!vad.speechDetected) {
               preSpeechChunks.push(pcm16k);
               preSpeechSamples += pcm16k.length;
               while (preSpeechSamples > PRE_SPEECH_MAX_SAMPLES && preSpeechChunks.length > 1) {
@@ -281,7 +270,7 @@ export async function startVoiceMonitor(options: VoiceMonitorOptions): Promise<V
                 preSpeechSamples -= dropped.length;
               }
             } else {
-              liveTranscriber.pushSamples(pcm16k, currentSpeechFrame);
+              liveTranscriber.pushSamples(pcm16k, vad.speechFrame);
             }
           },
         }
@@ -297,48 +286,23 @@ export async function startVoiceMonitor(options: VoiceMonitorOptions): Promise<V
           void commitSegment(true);
         }
 
-        const onsetThreshold = Math.max(0.012, noiseFloor * 2.5);
-        const sustainThreshold = Math.max(0.007, noiseFloor * 1.7);
-        const isSpeechOnset = effectiveRms >= onsetThreshold && speechBandActive;
-        const isSpeechSustain = effectiveRms >= sustainThreshold;
-        currentSpeechFrame = speechDetected ? isSpeechSustain : isSpeechOnset;
-
-        if (!speechDetected) {
-          if (!isSpeechOnset) {
-            noiseFloor = noiseFloor * 0.97 + Math.min(0.025, effectiveRms) * 0.03;
-            speechCandidateSince = 0;
-            if (handsFree && now - segmentStartedAt >= IDLE_RECORDER_ROTATE_MS) {
-              startRecorderSegment();
-            }
-          } else if (handsFree) {
-            if (speechCandidateSince === 0) {
-              speechCandidateSince = now;
-            } else if (now - speechCandidateSince >= SPEECH_ONSET_HOLD_MS) {
-              speechDetected = true;
-              speechStartedAt = speechCandidateSince;
-              lastVoiceAt = now;
-              if (liveTranscriber && preSpeechChunks.length) {
-                for (const buffered of preSpeechChunks) {
-                  liveTranscriber.pushSamples(buffered, true, now);
-                }
-                preSpeechChunks = [];
-                preSpeechSamples = 0;
-              }
-              options.onSpeechStart?.();
-            }
+        const event = vad.update(now, effectiveRms, speechBandActive, handsFree);
+        if (event === 'idle' && handsFree && now - segmentStartedAt >= IDLE_RECORDER_ROTATE_MS) {
+          startRecorderSegment();
+        } else if (event === 'started') {
+          if (liveTranscriber && preSpeechChunks.length) {
+            for (const buffered of preSpeechChunks) liveTranscriber.pushSamples(buffered, true, now);
+            preSpeechChunks = [];
+            preSpeechSamples = 0;
           }
-        } else if (handsFree) {
-          if (isSpeechSustain) lastVoiceAt = now;
-          liveTranscriber?.tick(isSpeechSustain, now);
-          const spokenDuration = now - speechStartedAt;
-          const silentDuration = now - lastVoiceAt;
-          if ((spokenDuration >= minSpeechMs && silentDuration >= silenceHangoverMs) || spokenDuration >= maxTurnMs) {
-            void commitSegment(false);
-          }
+          options.onSpeechStart?.();
+        } else if (event === 'speech' || event === 'commit') {
+          liveTranscriber?.tick(vad.speechFrame, now);
+          if (event === 'commit') void commitSegment(false);
         }
       } else if (mode === 'barge-in' && handsFree) {
         if (now - bargeInEnteredAt >= BARGE_IN_GRACE_MS) {
-          const bargeThreshold = Math.max(0.06, noiseFloor * 3.5);
+          const bargeThreshold = Math.max(0.06, vad.noiseFloor * 3.5);
           if (effectiveRms >= bargeThreshold && speechBandActive) {
             if (bargeInCandidateSince === 0) {
               bargeInCandidateSince = now;
@@ -409,7 +373,7 @@ export async function startVoiceMonitor(options: VoiceMonitorOptions): Promise<V
     setHandsFree(nextHandsFree) {
       if (disposed) return;
       handsFree = nextHandsFree;
-      speechCandidateSince = 0;
+      vad.clearCandidate();
       bargeInCandidateSince = 0;
     },
     resumeMeter: mic.resumeMeter,

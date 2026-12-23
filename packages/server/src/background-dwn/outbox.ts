@@ -2,7 +2,7 @@ import { createHash } from 'node:crypto';
 import type { DatabaseSync } from 'node:sqlite';
 import { DwnInterface } from '@enbox/agent';
 import type { Enbox } from '@enbox/api';
-import type { RecordsWriteMessage } from '@enbox/dwn-sdk-js';
+import type { RecordsDeleteMessage, RecordsWriteMessage } from '@enbox/dwn-sdk-js';
 import type { BackgroundDataOperation } from '@briand/shared/background-data';
 import { classifyNotebookWriteResult } from '@briand/shared/notebook-crdt';
 import { canonicalJson, type ProtocolBundle } from '@briand/shared/record-schema';
@@ -20,25 +20,15 @@ import {
 export function initBackgroundDwnSchema(db: DatabaseSync): void {
   db.exec(`
       CREATE TABLE IF NOT EXISTS background_dwn_outbox (
-        operation_id TEXT PRIMARY KEY, digest TEXT NOT NULL, record_id TEXT NOT NULL,
+        operation_id TEXT PRIMARY KEY, kind TEXT NOT NULL DEFAULT 'write',
+        digest TEXT NOT NULL, record_id TEXT NOT NULL,
         data_cid TEXT NOT NULL, message_json TEXT NOT NULL, encrypted_data BLOB NOT NULL,
-        state TEXT NOT NULL, expected_data_cid TEXT, created_at TEXT NOT NULL, committed_at TEXT
-      );
-      CREATE TABLE IF NOT EXISTS background_dwn_deletes (
-        operation_id TEXT PRIMARY KEY, digest TEXT NOT NULL, record_id TEXT NOT NULL,
-        message_json TEXT NOT NULL, committed INTEGER NOT NULL DEFAULT 0, delegate_did TEXT
+        state TEXT NOT NULL, expected_data_cid TEXT, created_at TEXT NOT NULL, committed_at TEXT,
+        delegate_did TEXT
       );
       CREATE TABLE IF NOT EXISTS background_dwn_job_operations (job_id TEXT NOT NULL, operation_id TEXT NOT NULL, PRIMARY KEY(job_id,operation_id));
       CREATE TABLE IF NOT EXISTS background_dwn_forgotten_jobs (job_id TEXT PRIMARY KEY);
       CREATE TABLE IF NOT EXISTS background_dwn_forgotten_records (record_id TEXT PRIMARY KEY);`);
-  const outboxCols = db.prepare('PRAGMA table_info(background_dwn_outbox)').all() as Array<{ name?: string }>;
-  if (!outboxCols.some(col => col.name === 'delegate_did')) {
-    db.exec('ALTER TABLE background_dwn_outbox ADD COLUMN delegate_did TEXT');
-  }
-  const deleteCols = db.prepare('PRAGMA table_info(background_dwn_deletes)').all() as Array<{ name?: string }>;
-  if (!deleteCols.some(col => col.name === 'delegate_did')) {
-    db.exec('ALTER TABLE background_dwn_deletes ADD COLUMN delegate_did TEXT');
-  }
 }
 
 export function assertNotForgotten(db: DatabaseSync, op: BackgroundDataOperation): void {
@@ -83,31 +73,53 @@ function deletePreparedOutbox(db: DatabaseSync, operationId: string): void {
   db.prepare("DELETE FROM background_dwn_outbox WHERE operation_id=? AND state='prepared'").run(operationId);
 }
 
+type OutboxWriteOptions = {
+  kind?: 'write';
+  enbox: Enbox;
+  bundle: ProtocolBundle;
+  module: string;
+  path: string;
+  operationId: string;
+  sourceJobId?: string;
+  hash: string;
+  expectedDataCid?: string | null;
+  conflictMessage?: string;
+  recordConflictMessage: string;
+  encryptionErrorMessage: string;
+  trust202OnSend?: boolean;
+  prepare: (delegatedGrant: Awaited<ReturnType<typeof currentWriteGrant>>) => Promise<{
+    draft: { message?: RecordsWriteMessage; data?: unknown };
+    knownPrevious?: RecordVersionInfo;
+    skipInitialObserve?: boolean;
+    afterDraft?: (message: RecordsWriteMessage) => Promise<void>;
+  }>;
+  assertActive: () => void;
+};
+
+type OutboxDeleteOptions = {
+  kind: 'delete';
+  enbox: Enbox;
+  module: string;
+  path: string;
+  operationId: string;
+  recordId: string;
+  sourceJobId?: string;
+  hash: string;
+  expectedDataCid: string;
+  recordConflictMessage: string;
+  assertActive: () => void;
+};
+
 export async function executeOutboxWrite(
   ctx: OutboxContext,
-  options: {
-    enbox: Enbox;
-    bundle: ProtocolBundle;
-    module: string;
-    path: string;
-    operationId: string;
-    sourceJobId?: string;
-    hash: string;
-    expectedDataCid?: string | null;
-    conflictMessage?: string;
-    recordConflictMessage: string;
-    encryptionErrorMessage: string;
-    trust202OnSend?: boolean;
-    prepare: (delegatedGrant: Awaited<ReturnType<typeof currentWriteGrant>>) => Promise<{
-      draft: { message?: RecordsWriteMessage; data?: unknown };
-      knownPrevious?: RecordVersionInfo;
-      skipInitialObserve?: boolean;
-      afterDraft?: (message: RecordsWriteMessage) => Promise<void>;
-    }>;
-    assertActive: () => void;
-  },
+  options: OutboxWriteOptions | OutboxDeleteOptions,
 ): Promise<{ recordId: string; dataCid: string }> {
-  const { enbox, bundle, module, path, operationId, sourceJobId, hash, assertActive } = options;
+  const { enbox, module, path, operationId, sourceJobId, hash, assertActive } = options;
+  const kind: 'write' | 'delete' = options.kind ?? 'write';
+  const isDelete = kind === 'delete';
+  const isApplied = (observed: RecordVersionInfo | undefined, row: PreparedWrite): boolean =>
+    isDelete ? !observed : observed?.cid === row.data_cid;
+
   if (sourceJobId) {
     ctx.db
       .prepare('INSERT OR IGNORE INTO background_dwn_job_operations(job_id,operation_id) VALUES(?,?)')
@@ -119,15 +131,24 @@ export async function executeOutboxWrite(
   if (prepared?.state === 'forgotten') {
     throw new BackgroundDwnError('This source was forgotten.', 'SOURCE_FORGOTTEN', 410);
   }
-  if (prepared && prepared.digest !== hash) {
+  if (prepared && (prepared.digest !== hash || (prepared.kind ?? 'write') !== kind)) {
     throw new BackgroundDwnError(
-      options.conflictMessage ?? 'This operation key was already used for different data.',
+      (options.kind !== 'delete' && options.conflictMessage) ||
+        'This operation key was already used for different data.',
       'BACKGROUND_OPERATION_CONFLICT',
       409,
     );
   }
-  // A current DWN permission is mandatory even when replaying a prepared write.
-  const delegatedGrant = await currentWriteGrant(enbox, module, path, DwnInterface.RecordsWrite);
+  // A current DWN permission is mandatory even when replaying a prepared operation.
+  const delegatedGrant = await currentWriteGrant(
+    enbox,
+    module,
+    path,
+    isDelete ? DwnInterface.RecordsDelete : DwnInterface.RecordsWrite,
+  );
+  if (prepared?.state === 'committed') {
+    return { recordId: prepared.record_id, dataCid: prepared.data_cid };
+  }
   const preparedDelegate = prepared ? preparedMessageDelegateDid(prepared) : undefined;
   if (
     prepared &&
@@ -137,7 +158,7 @@ export async function executeOutboxWrite(
     preparedDelegate !== enbox.delegateDid
   ) {
     const observedBefore = await readVersion(enbox, prepared.record_id, module, path);
-    if (observedBefore?.cid === prepared.data_cid) {
+    if (isApplied(observedBefore, prepared)) {
       assertActive();
       markOutboxCommitted(ctx.db, operationId);
       return { recordId: prepared.record_id, dataCid: prepared.data_cid };
@@ -145,32 +166,65 @@ export async function executeOutboxWrite(
     deletePreparedOutbox(ctx.db, operationId);
     prepared = undefined;
   }
+
   let skipInitialObserve = false;
   let knownPrevious: RecordVersionInfo | undefined;
   if (!prepared) {
-    await importOwnerDefinitions(ctx, enbox, bundle, new Set());
-    const preparedDraft = await options.prepare(delegatedGrant);
-    const { draft } = preparedDraft;
-    if (!draft.message?.encryption || !(draft.data instanceof Blob)) {
-      throw new BackgroundDwnError(options.encryptionErrorMessage, 'BACKGROUND_ENCRYPTION_REQUIRED', 403);
+    let recordId: string;
+    let cid = '';
+    let messageJson: string;
+    let encrypted = Buffer.alloc(0);
+    if (options.kind === 'delete') {
+      const current = await readVersion(enbox, options.recordId, module, path);
+      if (current && current.cid !== options.expectedDataCid) {
+        throw new BackgroundDwnError(options.recordConflictMessage, 'BACKGROUND_RECORD_CONFLICT', 409);
+      }
+      if (!current) {
+        throw new BackgroundDwnError('The captured record no longer exists.', 'BACKGROUND_RECORD_MISSING', 409);
+      }
+      assertActive();
+      const draft = await enbox.agent.processDwnRequest({
+        author: enbox.connectedDid,
+        target: enbox.connectedDid,
+        granteeDid: enbox.delegateDid,
+        messageType: DwnInterface.RecordsDelete,
+        store: false,
+        messageParams: { recordId: options.recordId, delegatedGrant },
+      });
+      if (!draft.message) throw remoteError(503);
+      recordId = options.recordId;
+      messageJson = JSON.stringify(draft.message);
+      knownPrevious = current;
+      skipInitialObserve = true;
+    } else {
+      await importOwnerDefinitions(ctx, enbox, options.bundle, new Set());
+      const preparedDraft = await options.prepare(delegatedGrant);
+      const { draft } = preparedDraft;
+      if (!draft.message?.encryption || !(draft.data instanceof Blob)) {
+        throw new BackgroundDwnError(options.encryptionErrorMessage, 'BACKGROUND_ENCRYPTION_REQUIRED', 403);
+      }
+      if (preparedDraft.afterDraft) {
+        await preparedDraft.afterDraft(draft.message);
+      }
+      encrypted = Buffer.from(await draft.data.arrayBuffer());
+      recordId = draft.message.recordId;
+      cid = draft.message.descriptor.dataCid;
+      messageJson = JSON.stringify(draft.message);
+      skipInitialObserve = Boolean(preparedDraft.skipInitialObserve);
+      knownPrevious = preparedDraft.knownPrevious;
     }
-    if (preparedDraft.afterDraft) {
-      await preparedDraft.afterDraft(draft.message);
-    }
-    const encrypted = Buffer.from(await draft.data.arrayBuffer());
-    const recordId = draft.message.recordId;
-    const cid = draft.message.descriptor.dataCid;
     assertActive();
     ctx.db
       .prepare(
-        "INSERT INTO background_dwn_outbox(operation_id,digest,record_id,data_cid,message_json,encrypted_data,state,expected_data_cid,created_at,delegate_did) VALUES(?,?,?,?,?,?,'prepared',?,?,?)",
+        "INSERT INTO background_dwn_outbox(operation_id,kind,digest,record_id,data_cid,message_json,encrypted_data,state,expected_data_cid,created_at,delegate_did) VALUES(?,?,?,?,?,?,?,'prepared',?,?,?)",
       )
       .run(
         operationId,
+        kind,
         hash,
         recordId,
         cid,
-        JSON.stringify(draft.message),
+        messageJson,
         encrypted,
         options.expectedDataCid ?? null,
         new Date().toISOString(),
@@ -179,40 +233,45 @@ export async function executeOutboxWrite(
     prepared = ctx.db
       .prepare('SELECT * FROM background_dwn_outbox WHERE operation_id=?')
       .get(operationId) as unknown as PreparedWrite;
-    skipInitialObserve = Boolean(preparedDraft.skipInitialObserve);
-    knownPrevious = preparedDraft.knownPrevious;
   }
-  if (prepared.state === 'committed') {
-    return { recordId: prepared.record_id, dataCid: prepared.data_cid };
-  }
-  // For fresh writes prepared in this call, new records cannot exist remotely yet
-  // and updates already checked `knownPrevious` above; outbox replays still probe remote state.
+
+  // For fresh writes/deletes prepared in this call, remote state was already checked;
+  // outbox replays still probe remote state.
   const observed = skipInitialObserve ? knownPrevious : await readVersion(enbox, prepared.record_id, module, path);
-  if (observed?.cid !== prepared.data_cid) {
+  if (!isApplied(observed, prepared)) {
     if (observed && observed.cid !== prepared.expected_data_cid) {
       throw new BackgroundDwnError(options.recordConflictMessage, 'BACKGROUND_RECORD_CONFLICT', 409);
     }
     assertActive();
     let sent: Awaited<ReturnType<typeof enbox.agent.sendDwnRequest>>;
     try {
-      sent = await enbox.agent.sendDwnRequest({
-        // The outbox message already contains its delegate signature and grant.
-        // Requesting another grantee signature would change the prepared write.
-        author: enbox.connectedDid,
-        target: enbox.connectedDid,
-        messageType: DwnInterface.RecordsWrite,
-        rawMessage: JSON.parse(prepared.message_json) as RecordsWriteMessage,
-        dataStream: new Blob([new Uint8Array(prepared.encrypted_data)]),
-      });
+      sent = isDelete
+        ? await enbox.agent.sendDwnRequest({
+            author: enbox.connectedDid,
+            target: enbox.connectedDid,
+            messageType: DwnInterface.RecordsDelete,
+            rawMessage: JSON.parse(prepared.message_json) as RecordsDeleteMessage,
+          })
+        : await enbox.agent.sendDwnRequest({
+            // The outbox message already contains its delegate signature and grant.
+            // Requesting another grantee signature would change the prepared write.
+            author: enbox.connectedDid,
+            target: enbox.connectedDid,
+            messageType: DwnInterface.RecordsWrite,
+            rawMessage: JSON.parse(prepared.message_json) as RecordsWriteMessage,
+            dataStream: new Blob([new Uint8Array(prepared.encrypted_data)]),
+          });
     } catch (err) {
       const errStatus = (err as { status?: number })?.status;
-      if (errStatus === 413 || errStatus === 507 || errStatus === 402) throw remoteError(errStatus);
+      if (!isDelete && (errStatus === 413 || errStatus === 507 || errStatus === 402)) throw remoteError(errStatus);
       throw err;
     }
     if (sent.reply.status.code === 401 || sent.reply.status.code === 403) {
       ctx.importedDefinitions.delete(enbox);
-      const verifiedOnRefusal = await readVersion(enbox, prepared.record_id, module, path).catch(() => undefined);
-      if (verifiedOnRefusal?.cid === prepared.data_cid) {
+      const verifiedOnRefusal = await readVersion(enbox, prepared.record_id, module, path).catch(() =>
+        isDelete ? observed : undefined,
+      );
+      if (isApplied(verifiedOnRefusal, prepared)) {
         assertActive();
         markOutboxCommitted(ctx.db, operationId);
         return { recordId: prepared.record_id, dataCid: prepared.data_cid };
@@ -220,22 +279,25 @@ export async function executeOutboxWrite(
       deletePreparedOutbox(ctx.db, operationId);
       throw Object.assign(remoteError(sent.reply.status.code), { unsent: true });
     }
-    if (![200, 202, 409].includes(sent.reply.status.code)) {
+    const acceptedCodes = isDelete ? [200, 202, 404, 409] : [200, 202, 409];
+    if (!acceptedCodes.includes(sent.reply.status.code)) {
       const err = remoteError(sent.reply.status.code);
-      (err as { dwnReply?: unknown }).dwnReply = sent.reply.status as {
-        detail?: string;
-        info?: Record<string, unknown>;
-      };
+      if (!isDelete) {
+        (err as { dwnReply?: unknown }).dwnReply = sent.reply.status as {
+          detail?: string;
+          info?: Record<string, unknown>;
+        };
+      }
       throw err;
     }
-    if (sent.reply.status.code === 409) {
+    if (!isDelete && sent.reply.status.code === 409) {
       ctx.importedDefinitions.delete(enbox);
     }
-    if (!(options.trust202OnSend && sent.reply.status.code === 202)) {
+    if (!(options.kind !== 'delete' && options.trust202OnSend && sent.reply.status.code === 202)) {
       const verified = await readVersion(enbox, prepared.record_id, module, path, { unsent: false });
-      if (verified?.cid !== prepared.data_cid) {
+      if (!isApplied(verified, prepared)) {
         const err = remoteError(503);
-        if (sent.reply.status.code === 409) {
+        if (!isDelete && sent.reply.status.code === 409) {
           const replyStatus = sent.reply.status as {
             code?: number;
             detail?: string;

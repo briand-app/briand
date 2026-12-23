@@ -1,5 +1,5 @@
 import { api, ApiError, clearInferenceSessionToken } from './api';
-import { browserData } from './enbox-client';
+import { browserData } from './enbox';
 import { ensureGatewaySession } from './inference-auth';
 
 export interface GatewayApiOptions {

@@ -1,9 +1,9 @@
-import { useEffect, useRef, useState } from 'react';
+import { useEffect, useState } from 'react';
 import { LoaderCircle, Moon } from 'lucide-react';
 import type { BackgroundSchedule } from '@briand/shared/background-jobs';
 import type { MemoryDreamConfig, MemoryDreamMode } from '@briand/shared/memory';
 import { backgroundApi } from '../background-client';
-import { browserData } from '../enbox-client';
+import { browserData } from '../enbox';
 import { errorText } from '../shared/ui';
 
 const DEFAULT_DREAM_CONFIG: MemoryDreamConfig = { enabled: true, intervalHours: 12, mode: 'auto' };
@@ -26,41 +26,12 @@ export function MemoryDreamingSection({
   const [dreamNotice, setDreamNotice] = useState('');
   const [dreamError, setDreamError] = useState('');
 
-  const mountedRef = useRef(true);
-  const ownerRef = useRef(ownerDid);
-  ownerRef.current = ownerDid;
-  const genRef = useRef(0);
-
   useEffect(() => {
-    mountedRef.current = true;
-    return () => {
-      mountedRef.current = false;
-      genRef.current++;
-    };
-  }, []);
-
-  useEffect(() => {
-    const gen = ++genRef.current;
-    setDreamConfig({ ...DEFAULT_DREAM_CONFIG });
-    setDreamSchedule(null);
-    setDreamSaving(false);
-    setDreamRunning(false);
-    setDreamNotice('');
-    setDreamError('');
     if (!connected || !ownerDid || needsRenewal || tenantInactive) return;
     let active = true;
-    const expected = ownerDid;
     void backgroundApi<{ schedule: BackgroundSchedule | null; config: MemoryDreamConfig }>('/memory/dream')
       .then(res => {
-        if (
-          !active ||
-          !mountedRef.current ||
-          genRef.current !== gen ||
-          ownerRef.current !== expected ||
-          browserData.getSnapshot().did !== expected
-        ) {
-          return;
-        }
+        if (!active || browserData.getSnapshot().did !== ownerDid) return;
         if (res.config) setDreamConfig(res.config);
         setDreamSchedule(res.schedule ?? null);
       })
@@ -71,14 +42,7 @@ export function MemoryDreamingSection({
   }, [connected, ownerDid, needsRenewal, tenantInactive]);
 
   async function saveDreamSettings(next: MemoryDreamConfig) {
-    const expected = ownerDid;
-    if (!expected || browserData.getSnapshot().did !== expected) return;
-    const gen = ++genRef.current;
-    const isCurrent = () =>
-      mountedRef.current &&
-      genRef.current === gen &&
-      ownerRef.current === expected &&
-      browserData.getSnapshot().did === expected;
+    if (!ownerDid || browserData.getSnapshot().did !== ownerDid) return;
     setDreamConfig(next);
     setDreamSaving(true);
     setDreamNotice('');
@@ -86,12 +50,9 @@ export function MemoryDreamingSection({
     try {
       const res = await backgroundApi<{ schedule: BackgroundSchedule; config: MemoryDreamConfig }>(
         '/memory/dream/schedule',
-        {
-          method: 'PUT',
-          body: JSON.stringify(next),
-        },
+        { method: 'PUT', body: JSON.stringify(next) },
       );
-      if (!isCurrent()) return;
+      if (browserData.getSnapshot().did !== ownerDid) return;
       setDreamConfig(res.config);
       setDreamSchedule(res.schedule);
       setDreamNotice(
@@ -100,19 +61,14 @@ export function MemoryDreamingSection({
           : 'Automatic memory consolidation paused.',
       );
     } catch (error) {
-      if (isCurrent()) setDreamError(errorText(error));
+      if (browserData.getSnapshot().did === ownerDid) setDreamError(errorText(error));
     } finally {
-      if (mountedRef.current && ownerRef.current === expected && genRef.current === gen) {
-        setDreamSaving(false);
-      }
+      setDreamSaving(false);
     }
   }
 
   async function runDreamNow() {
-    const expected = ownerDid;
-    if (!expected || browserData.getSnapshot().did !== expected) return;
-    const isSameOwner = () =>
-      mountedRef.current && ownerRef.current === expected && browserData.getSnapshot().did === expected;
+    if (!ownerDid || browserData.getSnapshot().did !== ownerDid) return;
     setDreamRunning(true);
     setDreamNotice('');
     setDreamError('');
@@ -121,14 +77,12 @@ export function MemoryDreamingSection({
         method: 'POST',
         body: JSON.stringify({ requestId: `settings-${Date.now()}`, mode: dreamConfig.mode }),
       });
-      if (!isSameOwner()) return;
+      if (browserData.getSnapshot().did !== ownerDid) return;
       setDreamNotice('Memory consolidation started. Check Your memory → Dream journal for the summary.');
     } catch (error) {
-      if (isSameOwner()) setDreamError(errorText(error));
+      if (browserData.getSnapshot().did === ownerDid) setDreamError(errorText(error));
     } finally {
-      if (mountedRef.current && ownerRef.current === expected) {
-        setDreamRunning(false);
-      }
+      setDreamRunning(false);
     }
   }
 
