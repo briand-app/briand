@@ -322,6 +322,13 @@ export async function handleBuildCheckFailure(
       };
       ctx.state.codeAttempts!.push(pendingCodeAttempt);
     }
+    if (buildCode === 'APP_ARTIFACT_TOO_LARGE') {
+      throw new JobExecutionError(
+        'APP_ARTIFACT_TOO_LARGE',
+        error instanceof Error && error.message ? error.message : 'App artifact exceeds the 16 MiB hosting limit.',
+        false,
+      );
+    }
     throw error;
   }
   const errors = error instanceof Error ? error.message.slice(0, 12000) : 'Compilation failed.';

@@ -1475,7 +1475,33 @@ test('artifact size budget aligns with the 16 MiB hosting ceiling on remote inte
         err instanceof MicroAppBuildError &&
         err.code === 'APP_ARTIFACT_TOO_LARGE' &&
         err.status === 422 &&
-        /app\.js/.test(err.message),
+        /app\.js/.test(err.message) &&
+        !/\bunder\b/i.test(err.message),
+    );
+
+    // Combined overflow (single file > MAX_ARTIFACT_FILE_BYTES AND total > MAX_ARTIFACT_TOTAL_BYTES) reports both violations cleanly.
+    const overBothFiles = built.files.map(file => {
+      const size =
+        file.path === 'app.js' ? MAX_ARTIFACT_FILE_BYTES + 1 : file.path === 'modules.json' ? 5 * 1024 * 1024 : 16;
+      const buf = Buffer.alloc(size, 0x20);
+      return { path: file.path, sha256: sha(buf), size: buf.length, data: buf.toString('base64') };
+    });
+    const overBothArtifact = {
+      ...built,
+      files: overBothFiles,
+      digest: sha(canonicalJson(overBothFiles.map(({ path, sha256, size }) => ({ path, sha256, size })))),
+      verification: verifiedSummary,
+    };
+    await assert.rejects(
+      runRemote('over-both', overBothArtifact),
+      (err: unknown) =>
+        err instanceof MicroAppBuildError &&
+        err.code === 'APP_ARTIFACT_TOO_LARGE' &&
+        err.status === 422 &&
+        /app\.js/.test(err.message) &&
+        /max 12\.00 MiB per file/.test(err.message) &&
+        /exceeding the 16 MiB hosting limit/.test(err.message) &&
+        !/\bunder\b/i.test(err.message),
     );
   } finally {
     await rm(dir, { recursive: true, force: true });
