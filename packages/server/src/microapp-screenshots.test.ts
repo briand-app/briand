@@ -1084,7 +1084,8 @@ export default function App() { return location.search.includes('demo=1') ? <Cra
     assert.equal(await page.textContent('#app h1'), 'Recovered cleanly');
     assert.equal(await page.textContent('#runtime-status'), 'Sample data preview');
 
-    const dsPage = await ctx.newPage();
+    const dsCtx = await browser.newContext({ viewport: DESKTOP_VIEWPORT, serviceWorkers: 'block' });
+    const dsPage = await dsCtx.newPage();
     let [releaseSlow, slowCount]: [() => void, number] = [() => {}, 0];
     const cors = { 'Access-Control-Allow-Origin': '*' };
     await dsPage.route('https://api.coinbase.com/**', async route => {
