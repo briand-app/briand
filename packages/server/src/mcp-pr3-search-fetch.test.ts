@@ -5,15 +5,26 @@ import { tmpdir } from 'node:os';
 import { join } from 'node:path';
 import { DatabaseSync } from 'node:sqlite';
 import test from 'node:test';
+import type { Enbox } from '@enbox/api';
+import type {
+  BackgroundDataOperation,
+  BackgroundDataRecord,
+  BackgroundDataResult,
+} from '@briand/shared/background-data';
 import { BRIAND_SHORT_INSTRUCTIONS } from '@briand/shared/briand-skill';
 import { FILES_PROTOCOL_URI, MAX_BACKGROUND_FILE_BYTES } from '@briand/shared/files-protocol';
 import { BRIAND_PROTOCOL_URI } from '@briand/shared/briand-protocol';
+import { PROTOCOL_CATALOG } from '@briand/shared/protocol-catalog';
 import { matchesSearchQuery } from '@briand/shared/search-match';
 import { clearReviewFileLink, validateReviewUploadFile } from '../../../apps/web/src/review-file-utils.js';
 import { createApp } from './app.js';
+import { BackgroundJobLedger } from './background-jobs.js';
+import { BackgroundJobRunner } from './background-job-runner.js';
+import { BackgroundWorkspace } from './background-workspace.js';
 import { backupEncryptedStateDir, restoreEncryptedStateDir } from './cf-state-sync.js';
+import type { CloudCoordinator } from './cloud-coordinator.js';
 import { InferenceAuth } from './inference-auth.js';
-import { PersistentMcpStagingStore } from './mcp/stores/index.js';
+import { PersistentMcpStagingStore, queryModuleRecordsPageFromEnbox } from './mcp/stores/index.js';
 import { MCP_RESULT_META, MemoryMcpServer, type MemoryMcpDataStore } from './mcp/server/index.js';
 import { InMemoryMcpStore } from './test-support/in-memory-mcp-store.js';
 import {
@@ -958,5 +969,323 @@ test('Batch 1 Fix 6: files/v1 metadata search & fetch work under active backgrou
   } finally {
     bg.close();
     issuer.close();
+  }
+});
+
+test('Finding #5: files/v1 metadata search follows cursors past row 500 and aggregates failure, timeout, and page-cap coverage across background and delegated paths', async () => {
+  const owner = 'did:example:finding5-files-owner';
+  const dir = mkdtempSync(join(tmpdir(), 'briand-finding5-files-'));
+  const ledger = new BackgroundJobLedger({
+    path: join(dir, 'jobs.sqlite'),
+    secret: 'finding5-files-search-secret-32b!',
+  });
+  const runner = new BackgroundJobRunner(ledger, { pollMs: 50 });
+  const issuer = new OAuthIssuer({ masterKey: TEST_MASTER_KEY });
+  const TASKS_URI = PROTOCOL_CATALOG.find(b => b.id === 'tasks')!.definition.module;
+
+  type FilesMode = 'ok-501' | 'ok-capped' | 'throw' | 'slow';
+  let filesMode: FilesMode = 'ok-501';
+
+  const makeBgFileRow = (index: number, matchIndex: number): BackgroundDataRecord => ({
+    id: `bg-file-${String(index + 1).padStart(5, '0')}`,
+    module: FILES_PROTOCOL_URI,
+    path: 'file',
+    data: {
+      name: index === matchIndex ? 'espresso-501.pdf' : `filler-doc-${index + 1}.pdf`,
+      mediaType: 'application/pdf',
+      description: index === matchIndex ? 'La Marzocco Linea Micra invoice' : `Generic attachment ${index + 1}`,
+    },
+    dataCid: `cid-file-${index + 1}`,
+    createdAt: '2026-12-20T00:00:00.000Z',
+    updatedAt: '2026-12-20T00:00:00.000Z',
+  });
+
+  const coordinator = {
+    jobs: ledger,
+    jobRunner: runner,
+    close: () => runner.close(),
+    executeBackgroundData: async (_account: string, op: BackgroundDataOperation): Promise<BackgroundDataResult> => {
+      if (op.operation !== 'query') return { ready: true, modules: [TASKS_URI, FILES_PROTOCOL_URI] };
+      if (op.module === TASKS_URI) {
+        return {
+          records: [
+            {
+              id: 'task-healthy-1',
+              module: TASKS_URI,
+              path: 'task',
+              data: { title: 'Order espresso grinder burrs', state: 'todo' },
+              dataCid: 'cid-task-1',
+              createdAt: '2026-12-20T00:00:00.000Z',
+              updatedAt: '2026-12-20T00:00:00.000Z',
+            },
+          ],
+        };
+      }
+      if (op.module === FILES_PROTOCOL_URI) {
+        assert.equal(op.path, 'file', 'files/v1 search must query only metadata path "file"');
+        if (filesMode === 'throw') throw new Error('simulated files DWN outage');
+        if (filesMode === 'slow') {
+          await new Promise(resolve => setTimeout(resolve, 400));
+          return { records: [] };
+        }
+        const total = filesMode === 'ok-capped' ? 10_050 : 501;
+        const matchIndex = total - 1;
+        const offset = Number((op.cursor as { offset?: number } | undefined)?.offset ?? 0);
+        const limit = op.limit ?? 100;
+        const end = Math.min(total, offset + limit);
+        const records: BackgroundDataRecord[] = [];
+        for (let i = offset; i < end; i += 1) records.push(makeBgFileRow(i, matchIndex));
+        return { records, ...(end < total ? { cursor: { offset: end } } : {}) };
+      }
+      return { records: [] };
+    },
+  } as unknown as CloudCoordinator;
+
+  const workspace = new BackgroundWorkspace(coordinator, {
+    connectorAccess: {
+      connectorModuleAccess: (_owner, _actor, _grantGeneration, module) => ({
+        name: 'Finding 5 Client',
+        read: module === FILES_PROTOCOL_URI || module === TASKS_URI,
+        write: false,
+        grantedScopes: ['memory:read', 'module:read'],
+      }),
+      approveConnectorModules: () => undefined,
+    },
+  });
+
+  try {
+    const entry = await issuer.connectController.upsertConnectorEntry({
+      ownerDid: owner,
+      clientId: 'finding5-bg-client',
+      displayName: 'Finding 5 BG Client',
+      allowedProtocols: [BRIAND_PROTOCOL_URI],
+      allowedMemoryScopes: ['*'],
+      grantedScopes: ['memory:read', 'module:read'],
+    });
+    issuer.connectController.approveConnectorModules(
+      owner,
+      entry.spiffeId,
+      entry.grantGeneration,
+      [TASKS_URI, FILES_PROTOCOL_URI],
+      'read',
+    );
+    const store = new InMemoryMcpStore();
+
+    const makeBgMcp = (searchBudgetMs?: number) =>
+      new MemoryMcpServer({
+        ownerDid: owner,
+        connectorEntry: () => issuer.connectController.getConnectorById(entry.entryId),
+        store,
+        background: workspace,
+        siteOrigin: 'https://briand.app',
+        ...(searchBudgetMs !== undefined ? { searchBudgetMs } : {}),
+      });
+
+    type SearchMeta = {
+      coverage: string;
+      timedOut: boolean;
+      collectionsAuthorized: number;
+      collectionsScanned: number;
+      collectionsFailed: number;
+      collectionsTimedOut: number;
+      collectionsPartial: number;
+    };
+
+    // 1. Background path: 501 files with the only match at position 501 -> cursor followed, match found, complete coverage
+    filesMode = 'ok-501';
+    const res501 = (await makeBgMcp().callTool('search', { query: 'espresso' })) as {
+      results: Array<{ id: string; title: string; url: string }>;
+    } & Record<symbol, SearchMeta>;
+    assert.deepEqual(Object.keys(res501), ['results'], 'public search body remains strictly { results }');
+    assert.ok(
+      res501.results.some(r => r.title === 'espresso-501.pdf'),
+      'expected late match at file #501 to be returned after following nextCursor',
+    );
+    assert.ok(res501.results.some(r => r.title.includes('Order espresso grinder burrs')));
+    assert.equal(res501[MCP_RESULT_META].coverage, 'complete');
+    assert.equal(res501[MCP_RESULT_META].timedOut, false);
+    assert.equal(res501[MCP_RESULT_META].collectionsAuthorized, 2);
+    assert.equal(res501[MCP_RESULT_META].collectionsScanned, 2);
+    assert.equal(res501[MCP_RESULT_META].collectionsPartial, 0);
+    assert.equal(res501[MCP_RESULT_META].collectionsFailed, 0);
+    assert.equal(res501[MCP_RESULT_META].collectionsTimedOut, 0);
+
+    // 2. Background path: page cap exhausted before reaching match (>10,000 files) -> partial coverage reported honestly
+    filesMode = 'ok-capped';
+    const resCapped = (await makeBgMcp().callTool('search', { query: 'espresso' })) as {
+      results: Array<{ id: string; title: string }>;
+    } & Record<symbol, SearchMeta>;
+    assert.deepEqual(Object.keys(resCapped), ['results']);
+    assert.ok(
+      resCapped.results.some(r => r.title.includes('Order espresso grinder burrs')),
+      'healthy collection results preserved when files scan hits page cap',
+    );
+    assert.equal(resCapped[MCP_RESULT_META].coverage, 'partial');
+    assert.equal(resCapped[MCP_RESULT_META].collectionsPartial, 1);
+    assert.equal(resCapped[MCP_RESULT_META].timedOut, false);
+
+    // 3. Background path: throwing files source -> healthy source still returns results & _meta reflects failed/partial coverage
+    filesMode = 'throw';
+    const resThrow = (await makeBgMcp().callTool('search', { query: 'espresso' })) as {
+      results: Array<{ id: string; title: string }>;
+    } & Record<symbol, SearchMeta>;
+    assert.deepEqual(Object.keys(resThrow), ['results']);
+    assert.ok(
+      resThrow.results.some(r => r.title.includes('Order espresso grinder burrs')),
+      'healthy collection results preserved when files source throws',
+    );
+    assert.equal(resThrow[MCP_RESULT_META].coverage, 'partial');
+    assert.equal(resThrow[MCP_RESULT_META].collectionsFailed, 1);
+    assert.equal(resThrow[MCP_RESULT_META].timedOut, false);
+
+    // 4. Background path: timed-out files source (exceeding search budget) -> healthy source preserved, complete: false & timedOut: true
+    filesMode = 'slow';
+    const resSlow = (await makeBgMcp(80).callTool('search', { query: 'espresso' })) as {
+      results: Array<{ id: string; title: string }>;
+    } & Record<symbol, SearchMeta>;
+    assert.deepEqual(Object.keys(resSlow), ['results']);
+    assert.ok(
+      resSlow.results.some(r => r.title.includes('Order espresso grinder burrs')),
+      'healthy collection results preserved when files source times out',
+    );
+    assert.equal(resSlow[MCP_RESULT_META].coverage, 'partial');
+    assert.equal(resSlow[MCP_RESULT_META].timedOut, true);
+    assert.equal(resSlow[MCP_RESULT_META].collectionsTimedOut, 1);
+
+    // 5. Delegated path: 501 files via real queryModuleRecordsPageFromEnbox, plus throwing and timed-out delegated files sources
+    const delegatedEntry = await issuer.connectController.upsertConnectorEntry({
+      ownerDid: owner,
+      clientId: 'finding5-delegated-client',
+      displayName: 'Finding 5 Delegated Client',
+      allowedProtocols: [BRIAND_PROTOCOL_URI, FILES_PROTOCOL_URI],
+      allowedMemoryScopes: ['*'],
+      grantedScopes: ['memory:read', 'module:read'],
+    });
+    const delegatedRows = Array.from({ length: 501 }, (_, i) => ({
+      id: `del-file-${String(i + 1).padStart(4, '0')}`,
+      module: FILES_PROTOCOL_URI,
+      modulePath: 'file',
+      contextId: `del-file-${String(i + 1).padStart(4, '0')}`,
+      dataFormat: 'application/json',
+      dataCid: `del-cid-${i + 1}`,
+      timestamp: '2026-12-20T00:00:00.000Z',
+      dateCreated: '2026-12-20T00:00:00.000Z',
+      data: {
+        json: async () => ({
+          name: i === 500 ? 'espresso-delegated-501.pdf' : `delegated-filler-${i + 1}.pdf`,
+          mediaType: 'application/pdf',
+          description: i === 500 ? 'Delegated Linea Micra receipt' : `Filler ${i + 1}`,
+        }),
+        text: async () => '',
+      },
+    }));
+    const syntheticEnbox = {
+      connectedDid: owner,
+      delegateDid: undefined,
+      dwn: {
+        records: {
+          query: async (params: {
+            filter: { module?: string; modulePath?: string };
+            pagination?: { limit?: number; cursor?: { offset?: number } };
+          }) => {
+            assert.equal(params.filter.module, FILES_PROTOCOL_URI);
+            assert.equal(params.filter.modulePath, 'file');
+            const offset = Number(params.pagination?.cursor?.offset ?? 0);
+            const limit = params.pagination?.limit ?? 100;
+            const slice = delegatedRows.slice(offset, offset + limit);
+            const nextOffset = offset + slice.length;
+            return {
+              status: { code: 200, detail: 'OK' },
+              records: slice,
+              ...(nextOffset < delegatedRows.length ? { cursor: { offset: nextOffset } } : {}),
+            };
+          },
+        },
+      },
+    } as unknown as Enbox;
+
+    let delegatedMode: 'ok' | 'throw' | 'slow' = 'ok';
+    const delegatedStore = new InMemoryMcpStore({
+      memories: [
+        {
+          id: 'mem-espresso-pref',
+          ownerDid: owner,
+          content: 'Owner prefers espresso pulled at 9 bars.',
+          category: 'preference',
+          kind: 'preference',
+          status: 'confirmed',
+          createdAt: '2026-12-20T00:00:00.000Z',
+          updatedAt: '2026-12-20T00:00:00.000Z',
+        } as InMemoryMcpStore['memories'][number],
+      ],
+    });
+    delegatedStore.queryLiveModuleRecordsPage = async input => {
+      if (input.protocol === FILES_PROTOCOL_URI) {
+        if (delegatedMode === 'throw') throw new Error('delegated files DWN error');
+        if (delegatedMode === 'slow') {
+          await new Promise(resolve => setTimeout(resolve, 400));
+          return { records: [], hasMore: false, coverage: 'complete', scannedCount: 0 };
+        }
+        return queryModuleRecordsPageFromEnbox(syntheticEnbox, {
+          protocol: input.protocol,
+          path: input.path,
+          allowDataCatalog: false,
+          query: input.query,
+          limit: input.limit,
+          state: input.state,
+          signal: input.signal,
+        });
+      }
+      return { records: [], hasMore: false, coverage: 'complete', scannedCount: 0 };
+    };
+
+    const makeDelegatedMcp = (searchBudgetMs?: number) =>
+      new MemoryMcpServer({
+        ownerDid: owner,
+        connectorEntry: () => issuer.connectController.getConnectorById(delegatedEntry.entryId),
+        store: delegatedStore,
+        siteOrigin: 'https://briand.app',
+        ...(searchBudgetMs !== undefined ? { searchBudgetMs } : {}),
+      });
+
+    // 5a. Delegated 501 files late match
+    delegatedMode = 'ok';
+    const delOk = (await makeDelegatedMcp().callTool('search', { query: 'espresso' })) as {
+      results: Array<{ id: string; title: string }>;
+    } & Record<symbol, SearchMeta>;
+    assert.deepEqual(Object.keys(delOk), ['results']);
+    assert.ok(delOk.results.some(r => r.title === 'espresso-delegated-501.pdf'));
+    assert.ok(delOk.results.some(r => r.title.includes('Owner prefers espresso')));
+    assert.equal(delOk[MCP_RESULT_META].coverage, 'complete');
+    assert.equal(delOk[MCP_RESULT_META].timedOut, false);
+    assert.equal(delOk[MCP_RESULT_META].collectionsAuthorized, 1);
+    assert.equal(delOk[MCP_RESULT_META].collectionsScanned, 1);
+
+    // 5b. Delegated throwing files source
+    delegatedMode = 'throw';
+    const delThrow = (await makeDelegatedMcp().callTool('search', { query: 'espresso' })) as {
+      results: Array<{ id: string; title: string }>;
+    } & Record<symbol, SearchMeta>;
+    assert.deepEqual(Object.keys(delThrow), ['results']);
+    assert.ok(delThrow.results.some(r => r.title.includes('Owner prefers espresso')));
+    assert.equal(delThrow[MCP_RESULT_META].coverage, 'partial');
+    assert.equal(delThrow[MCP_RESULT_META].collectionsFailed, 1);
+    assert.equal(delThrow[MCP_RESULT_META].timedOut, false);
+
+    // 5c. Delegated timed-out files source
+    delegatedMode = 'slow';
+    const delSlow = (await makeDelegatedMcp(80).callTool('search', { query: 'espresso' })) as {
+      results: Array<{ id: string; title: string }>;
+    } & Record<symbol, SearchMeta>;
+    assert.deepEqual(Object.keys(delSlow), ['results']);
+    assert.ok(delSlow.results.some(r => r.title.includes('Owner prefers espresso')));
+    assert.equal(delSlow[MCP_RESULT_META].coverage, 'partial');
+    assert.equal(delSlow[MCP_RESULT_META].timedOut, true);
+    assert.equal(delSlow[MCP_RESULT_META].collectionsTimedOut, 1);
+  } finally {
+    await runner.close();
+    ledger.close();
+    issuer.close();
+    rmSync(dir, { recursive: true, force: true });
   }
 });

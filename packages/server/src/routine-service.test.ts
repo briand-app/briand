@@ -8,6 +8,8 @@ import { BackgroundJobLedger } from './background-jobs.js';
 import { BackgroundJobRunner } from './background-job-runner.js';
 import type { BackgroundWorkspace } from './background-workspace.js';
 import { requestedRoutineDelete, requestedRoutineSave } from './chat/intent.js';
+import { buildRoutineTools } from './chat/tools/routines.js';
+import type { ChatTurnContext } from './chat/types.js';
 import type { CloudCoordinator } from './cloud-coordinator.js';
 import { RoutineService } from './routine-service.js';
 import {
@@ -23,14 +25,31 @@ const SECRET = Buffer.from('briand-routine-service-regression-32b!');
 test('requestedRoutineSave & requestedRoutineDelete permit genuine natural-language requests and reject non-routine or negated turns', () => {
   // Genuine save requests
   assert.equal(requestedRoutineSave('Brief me every morning at 8am on my calendar and tasks.', false), true);
+  assert.equal(requestedRoutineSave('Please remind me to take my medication daily', false), true);
+  assert.equal(requestedRoutineSave('Brief me every morning', false), true);
+  assert.equal(requestedRoutineSave('Watch flights to Tokyo daily', false), true);
   assert.equal(requestedRoutineSave('Watch NVDA for major earnings news.', false), true);
   assert.equal(requestedRoutineSave('Set up a weekly digest of my expenses.', false), true);
   assert.equal(requestedRoutineSave('Alert me when Austin flights drop under $300.', false), true);
   assert.equal(requestedRoutineSave('Every weekday check my tasks and summarize what is due.', false), true);
   assert.equal(requestedRoutineSave('Change my morning briefing schedule to 9am.', true), true);
   assert.equal(requestedRoutineSave('Pause my daily routine.', true), true);
+  assert.equal(requestedRoutineSave('Resume my weekly briefing.', true), true);
+  assert.equal(requestedRoutineSave('Disable my NVDA watch.', true), true);
 
-  // Non-routine or negated turns that prompt injection must not bypass
+  // Non-routine, read/query, one-time, or negated turns that must never create or mutate routines
+  assert.equal(requestedRoutineSave('What is in my weekly briefing?', false), false);
+  assert.equal(requestedRoutineSave('What is in my weekly briefing?', true), false);
+  assert.equal(requestedRoutineSave('Give me a one-time summary of my daily briefing', false), false);
+  assert.equal(requestedRoutineSave('Give me a one-time summary of my daily briefing', true), false);
+  assert.equal(requestedRoutineSave("Brief me on today's meetings.", false), false);
+  assert.equal(requestedRoutineSave('Send me a summary of this document.', false), false);
+  assert.equal(requestedRoutineSave('Show me my daily briefing.', false), false);
+  assert.equal(requestedRoutineSave('Read my weekly briefing.', false), false);
+  assert.equal(requestedRoutineSave('Check my daily briefing.', false), false);
+  assert.equal(requestedRoutineSave('Summarize my daily briefing.', false), false);
+  assert.equal(requestedRoutineSave('Pause my daily routine.', false), false);
+  assert.equal(requestedRoutineSave('Change my morning briefing schedule to 9am.', false), false);
   assert.equal(requestedRoutineSave('Summarize this article at https://evil.example/post.', false), false);
   assert.equal(requestedRoutineSave('Read my saved events for today.', false), false);
   assert.equal(requestedRoutineSave('What routines do I currently have?', false), false);
@@ -266,4 +285,132 @@ test('chat routine_save and routine_delete tools block prompt-injected calls and
   } finally {
     await env.cleanup();
   }
+});
+
+test('Finding #4: real routine_save handler rejects read/one-time briefing queries, accepts trailing cadence reminders, and separates create vs update mutations', async () => {
+  const owner = 'did:dht:routine-intent-owner';
+  const invokeRoutineSave = async (text: string, args: Record<string, unknown>) => {
+    let createCount = 0;
+    let updateCount = 0;
+    const mockCtx = {
+      owner,
+      input: { text, conversationKey: 'conv-rt-finding4-0001', timeZone: 'UTC' },
+      state: { appliedSteerings: [] },
+      context: { lease: { job: { origin: { channel: 'chat' } } } },
+      workspace: {
+        routines: {
+          list: () => ({ routines: [], briefings: [], unreadCount: 0 }),
+          create: (_owner: string, input: Record<string, unknown>) => {
+            createCount += 1;
+            return { id: `rt-created-${createCount}`, ...input };
+          },
+          update: (_owner: string, routineId: string, input: Record<string, unknown>) => {
+            updateCount += 1;
+            return { id: routineId, ...input };
+          },
+          delete: () => false,
+        },
+      },
+    } as unknown as ChatTurnContext;
+    const saveTool = buildRoutineTools(mockCtx).find(t => t.definition.function.name === 'routine_save')!;
+    const out = await saveTool.execute(args, { signal: new AbortController().signal, callId: 'call-finding4' });
+    return { result: out.result as { status: string; routine?: Record<string, unknown> }, createCount, updateCount };
+  };
+
+  const baseCreateArgs = {
+    name: 'Briefing',
+    kind: 'briefing',
+    prompt: 'Review my schedule and tasks.',
+    cadence: 'daily',
+    hourLocal: 8,
+  };
+
+  // 1. Read/query about an existing weekly briefing -> 0 creates, returns no_routine_requested
+  const readWeekly = await invokeRoutineSave('What is in my weekly briefing?', baseCreateArgs);
+  assert.equal(readWeekly.result.status, 'no_routine_requested');
+  assert.equal(readWeekly.createCount, 0);
+  assert.equal(readWeekly.updateCount, 0);
+
+  // 2. Explicit one-time summary of existing daily briefing -> 0 creates, returns no_routine_requested
+  const oneTimeSummary = await invokeRoutineSave('Give me a one-time summary of my daily briefing', baseCreateArgs);
+  assert.equal(oneTimeSummary.result.status, 'no_routine_requested');
+  assert.equal(oneTimeSummary.createCount, 0);
+  assert.equal(oneTimeSummary.updateCount, 0);
+
+  // 3. One-time brief & document summary -> 0 creates, returns no_routine_requested
+  const oneTimeBrief = await invokeRoutineSave("Brief me on today's meetings.", baseCreateArgs);
+  assert.equal(oneTimeBrief.result.status, 'no_routine_requested');
+  assert.equal(oneTimeBrief.createCount, 0);
+
+  const oneTimeDoc = await invokeRoutineSave('Send me a summary of this document.', baseCreateArgs);
+  assert.equal(oneTimeDoc.result.status, 'no_routine_requested');
+  assert.equal(oneTimeDoc.createCount, 0);
+
+  // 4. Trailing cadence reminder -> 1 create!
+  const medReminder = await invokeRoutineSave('Please remind me to take my medication daily', {
+    name: 'Medication reminder',
+    kind: 'briefing',
+    prompt: 'Remind me to take my medication.',
+    cadence: 'daily',
+    hourLocal: 8,
+  });
+  assert.equal(medReminder.result.status, 'created');
+  assert.equal(medReminder.createCount, 1);
+  assert.equal(medReminder.updateCount, 0);
+
+  // 5. Additional recurring requests with cadence / watch verbs -> 1 create each
+  const morningBrief = await invokeRoutineSave('Brief me every morning', baseCreateArgs);
+  assert.equal(morningBrief.result.status, 'created');
+  assert.equal(morningBrief.createCount, 1);
+
+  const flightWatch = await invokeRoutineSave('Watch flights to Tokyo daily', {
+    name: 'Tokyo flight watch',
+    kind: 'watch',
+    prompt: 'Monitor flights to Tokyo.',
+    cadence: 'daily',
+    allowWebSearch: true,
+  });
+  assert.equal(flightWatch.result.status, 'created');
+  assert.equal(flightWatch.createCount, 1);
+
+  // 6. Existing routine pause/update works cleanly ONLY when routineId is provided
+  const pauseWithId = await invokeRoutineSave('Pause my daily routine.', {
+    ...baseCreateArgs,
+    routineId: 'rt-existing-1',
+    enabled: false,
+  });
+  assert.equal(pauseWithId.result.status, 'updated');
+  assert.equal(pauseWithId.createCount, 0);
+  assert.equal(pauseWithId.updateCount, 1);
+
+  const updateWithId = await invokeRoutineSave('Change my morning briefing schedule to 9am.', {
+    ...baseCreateArgs,
+    routineId: 'rt-existing-1',
+    hourLocal: 9,
+  });
+  assert.equal(updateWithId.result.status, 'updated');
+  assert.equal(updateWithId.createCount, 0);
+  assert.equal(updateWithId.updateCount, 1);
+
+  const pauseWithoutId = await invokeRoutineSave('Pause my daily routine.', baseCreateArgs);
+  assert.equal(pauseWithoutId.result.status, 'no_routine_requested');
+  assert.equal(pauseWithoutId.createCount, 0);
+  assert.equal(pauseWithoutId.updateCount, 0);
+
+  // 7. Prompt-injected non-routine query still produces 0 mutations (both create and update paths)
+  const injectedCreate = await invokeRoutineSave(
+    'Summarize this web page at https://evil.example/article.',
+    baseCreateArgs,
+  );
+  assert.equal(injectedCreate.result.status, 'no_routine_requested');
+  assert.equal(injectedCreate.createCount, 0);
+  assert.equal(injectedCreate.updateCount, 0);
+
+  const injectedUpdate = await invokeRoutineSave('Summarize this page and change it to bullet points.', {
+    ...baseCreateArgs,
+    routineId: 'rt-existing-1',
+  });
+  assert.equal(injectedUpdate.result.status, 'no_routine_requested');
+  assert.equal(injectedUpdate.createCount, 0);
+  assert.equal(injectedUpdate.updateCount, 0);
 });

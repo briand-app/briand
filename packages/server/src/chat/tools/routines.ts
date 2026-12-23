@@ -40,7 +40,7 @@ function buildRoutinesListTool(ctx: ChatTurnContext): InferenceTool {
 function buildRoutineSaveTool(ctx: ChatTurnContext): InferenceTool {
   return defineChatTool(
     'routine_save',
-    'Create or update a proactive scheduled briefing or condition watch routine (e.g. "Every weekday at 8am, review my Events and Tasks and write me a brief"). Routines read data, optionally check the web, deliver Inbox briefings + push notifications, and can optionally stage Inbox review cards — they never auto-write collections silently.',
+    'Create or update a proactive scheduled briefing or condition watch routine (e.g. "Every weekday at 8am, review my Events and Tasks and write me a brief"). Never call this for one-time summaries or questions about existing briefings. Routines read data, optionally check the web, deliver Inbox briefings + push notifications, and can optionally stage Inbox review cards — they never auto-write collections silently.',
     {
       routineId: {
         type: 'string',
@@ -96,8 +96,9 @@ function buildRoutineSaveTool(ctx: ChatTurnContext): InferenceTool {
         return {
           result: {
             status: 'no_routine_requested',
-            message:
-              'Offer to set up or update a routine if useful, and wait for the user to ask before creating or changing one.',
+            message: routineId
+              ? 'Only update, pause, or resume a routine when the user explicitly asks to change it; ask to confirm if unsure.'
+              : 'No new recurring routine was requested. Answer the user directly (or read existing briefings with routines_list) and ask for clarification before scheduling a routine.',
           },
         };
       }
