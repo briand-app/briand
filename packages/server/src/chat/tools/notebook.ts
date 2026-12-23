@@ -2,30 +2,15 @@ import { createHash } from 'node:crypto';
 import type { BackgroundDataRecord } from '@briand/shared/background-data';
 import { detectCredentialLeak } from '@briand/shared/memory';
 import { NOTEBOOK_PROTOCOL_URI } from '@briand/shared/notebook-crdt';
-import { canonicalJson, isRecord } from '@briand/shared/record-schema';
+import { canonicalJson } from '@briand/shared/record-schema';
 import { JobExecutionError, JobWaitError } from '../../background-job-runner.js';
 import type { InferenceTool } from '../../inference.js';
 import { requestedNotebookWrite } from '../intent.js';
-import { type ChatTurnContext, defineChatTool } from '../types.js';
-
-function captureNotebookWait(ctx: ChatTurnContext, error: unknown, message: string) {
-  if (!(error instanceof JobWaitError)) throw error;
-  ctx.waits.push(error);
-  return {
-    result: {
-      status: error.status,
-      message,
-      ...(isRecord(error.result) ? error.result : {}),
-    },
-  };
-}
-
-function userTurnText(ctx: ChatTurnContext): string {
-  return [ctx.input.text, ...(ctx.state.appliedSteerings ?? []).map(item => item.text)].filter(Boolean).join('\n');
-}
+import { captureToolWait, type ChatTurnContext, defineChatTool, userTurnText } from '../types.js';
 
 async function ensureNotebookAccess(
   ctx: ChatTurnContext,
+  access: 'read' | 'write',
   waitMessage: string,
   toolMessage: string,
 ): Promise<{ result: { status: 'waiting_permission'; message: string } } | undefined> {
@@ -33,7 +18,7 @@ async function ensureNotebookAccess(
   if (accessNow.modules?.includes(NOTEBOOK_PROTOCOL_URI)) return undefined;
   ctx.waits.push(
     new JobWaitError('waiting_permission', 'CAPTURE_MODULE_ACCESS_REQUIRED', waitMessage, {
-      permissionRequest: { modules: [NOTEBOOK_PROTOCOL_URI], access: 'write' },
+      permissionRequest: { modules: [NOTEBOOK_PROTOCOL_URI], access },
     }),
   );
   return { result: { status: 'waiting_permission', message: toolMessage } };
@@ -69,6 +54,7 @@ function buildNotebookReadTool(ctx: ChatTurnContext): InferenceTool {
       try {
         const accessWait = await ensureNotebookAccess(
           ctx,
+          'read',
           'Allow Notebook access so Briand can read your notes.',
           'Briand will read your Notebook after wallet approval.',
         );
@@ -165,7 +151,7 @@ function buildNotebookReadTool(ctx: ChatTurnContext): InferenceTool {
         }
         return { result: { status: 'ok', notebooks: out } };
       } catch (error) {
-        return captureNotebookWait(ctx, error, 'Briand needs wallet access to read your Notebook.');
+        return captureToolWait(ctx, error, 'Briand needs wallet access to read your Notebook.');
       }
     },
   );
@@ -295,6 +281,7 @@ function buildNotebookWriteTool(ctx: ChatTurnContext): InferenceTool {
 
         const accessWait = await ensureNotebookAccess(
           ctx,
+          'write',
           'Allow Notebook access so Briand can save notes compatible with notesd.',
           'Briand will save this note after wallet approval for Notebook.',
         );
@@ -407,7 +394,7 @@ function buildNotebookWriteTool(ctx: ChatTurnContext): InferenceTool {
         ctx.persist('notebook_written');
         return { result: resultPayload };
       } catch (error) {
-        return captureNotebookWait(ctx, error, 'Briand will save this note after wallet approval for Notebook.');
+        return captureToolWait(ctx, error, 'Briand will save this note after wallet approval for Notebook.');
       }
     },
   );

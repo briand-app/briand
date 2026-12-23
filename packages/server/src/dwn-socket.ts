@@ -90,7 +90,9 @@ export class DwnSocket {
     headers: Record<string, string>,
     options: DwnSocketOptions,
     onClose: () => void,
+    signal?: AbortSignal,
   ): Promise<DwnSocket> {
+    if (signal?.aborted) return Promise.reject(new SocketUnavailable('The socket was closed.'));
     const settings = { ...DEFAULTS, ...options };
     return new Promise((resolve, reject) => {
       let socket: WebSocket;
@@ -110,17 +112,28 @@ export class DwnSocket {
         reject(new SocketUnavailable(error instanceof Error ? error.message : 'The socket could not be opened.'));
         return;
       }
+      let settled = false;
+      const cleanup = () => {
+        signal?.removeEventListener('abort', fail);
+        socket.removeListener('error', fail);
+        socket.removeListener('unexpected-response', fail);
+      };
       const fail = () => {
+        if (settled) return;
+        settled = true;
+        cleanup();
         socket.removeAllListeners();
         socket.on('error', () => {});
         socket.terminate();
         reject(new SocketUnavailable('The socket to the DWN could not be opened.'));
       };
+      signal?.addEventListener('abort', fail, { once: true });
       socket.once('error', fail);
       socket.once('unexpected-response', fail);
       socket.once('open', () => {
-        socket.removeListener('error', fail);
-        socket.removeListener('unexpected-response', fail);
+        if (settled) return;
+        settled = true;
+        cleanup();
         resolve(new DwnSocket(socket, settings, onClose));
       });
     });
@@ -234,9 +247,18 @@ export class DwnSocket {
 /** The open sockets of this process, one per DWN endpoint (and per credential presented to it). */
 export class DwnSockets {
   private readonly open = new Map<string, DwnSocket>();
-  private readonly opening = new Map<string, Promise<DwnSocket | undefined>>();
+  private readonly opening = new Map<
+    string,
+    { promise: Promise<DwnSocket | undefined>; controller: AbortController }
+  >();
   private readonly restingUntil = new Map<string, number>();
   constructor(private readonly options: DwnSocketOptions = {}) {}
+
+  private markResting(key: string): void {
+    this.restingUntil.delete(key);
+    if (this.restingUntil.size >= 256) this.restingUntil.delete(this.restingUntil.keys().next().value!);
+    this.restingUntil.set(key, Date.now() + (this.options.coolOffMs ?? DEFAULTS.coolOffMs));
+  }
 
   /**
    * A socket to the endpoint, opened if there is none. Undefined when one cannot be had right now: the endpoint is
@@ -252,34 +274,43 @@ export class DwnSockets {
     const { url, key } = this.place(endpoint, headers);
     const ready = this.open.get(key);
     if (ready?.usable) return ready;
-    if ((this.restingUntil.get(key) ?? 0) > Date.now()) return undefined;
-    let opening = this.opening.get(key);
-    if (!opening) {
-      opening = (async () => {
+    const restingUntil = this.restingUntil.get(key);
+    if (restingUntil && restingUntil > Date.now()) return undefined;
+    if (restingUntil) this.restingUntil.delete(key);
+    let pending = this.opening.get(key);
+    if (!pending) {
+      const controller = new AbortController();
+      const { signal } = controller;
+      const promise = (async () => {
         try {
-          const socket = await DwnSocket.connect(url, await locate(), headers, this.options, () => {
+          const address = await locate();
+          if (signal.aborted) return undefined;
+          const onClose = () => {
             if (this.open.get(key) === socket) this.open.delete(key);
-          });
+          };
+          const socket = await DwnSocket.connect(url, address, headers, this.options, onClose, signal);
+          if (signal.aborted) {
+            socket.close();
+            return undefined;
+          }
           this.open.set(key, socket);
           return socket;
         } catch {
-          this.restingUntil.set(key, Date.now() + (this.options.coolOffMs ?? DEFAULTS.coolOffMs));
+          if (!signal.aborted) this.markResting(key);
           return undefined;
         } finally {
-          this.opening.delete(key);
+          if (this.opening.get(key)?.controller === controller) this.opening.delete(key);
         }
       })();
-      this.opening.set(key, opening);
+      pending = { promise, controller };
+      this.opening.set(key, pending);
     }
-    return opening;
+    return pending.promise;
   }
 
   /** A request on this endpoint's socket went unanswered or the socket dropped: use HTTP for a while. */
   rest(endpoint: URL, headers: Record<string, string> = {}): void {
-    this.restingUntil.set(
-      this.place(endpoint, headers).key,
-      Date.now() + (this.options.coolOffMs ?? DEFAULTS.coolOffMs),
-    );
+    this.markResting(this.place(endpoint, headers).key);
   }
 
   /** The socket address of an endpoint, and the pool's name for it with the credential presented. */
@@ -300,8 +331,14 @@ export class DwnSockets {
     return this.open.size;
   }
 
-  /** Closes every socket. Called before a worker is suspended and when the process ends. */
+  get restingSize(): number {
+    return this.restingUntil.size;
+  }
+
+  /** Closes every open and in-flight socket. Called before a worker is suspended and when the process ends. */
   closeAll(): void {
+    for (const entry of [...this.opening.values()]) entry.controller.abort();
+    this.opening.clear();
     for (const socket of [...this.open.values()]) socket.close();
     this.open.clear();
   }

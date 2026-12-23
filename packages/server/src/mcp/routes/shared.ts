@@ -1,5 +1,7 @@
 import type { ConnectorRegistrationEntry } from '@briand/shared/capability-contract';
 import express, { type NextFunction, type Request, type Response } from 'express';
+import { FixedWindowRateLimiter } from '../../http-error.js';
+import { parseCookieHeader as parseRawCookieHeader } from '../../internal-http.js';
 import {
   ALLOWED_NATIVE_REDIRECT_SCHEMES,
   isLoopbackHttpUrl,
@@ -7,8 +9,9 @@ import {
   type RegisteredOAuthClient,
 } from '../../wallet-oauth/connect-controller.js';
 import type { OAuthIssuer } from '../../wallet-oauth/oidc-issuer.js';
+import { renderOAuthErrorHtml } from '../consent/pages.js';
+import { formatRedirectHost } from '../consent/scopes.js';
 import { MemoryMcpError } from '../server/index.js';
-import { formatRedirectHost, renderOAuthErrorHtml } from '../oauth-consent-pages.js';
 import type { RemoteMcpRouterOptions } from './registry.js';
 
 /** Handshake versions we answer on initialize; 2026-07-28 clients instead send their version on every request. */
@@ -251,21 +254,8 @@ export function walletConnectAppName(client: RegisteredOAuthClient, redirectUri:
 }
 
 export function parseCookieHeader(req: Request, name: string): string | undefined {
-  const raw = req.headers.cookie;
-  if (!raw) return undefined;
-  for (const part of raw.split(';')) {
-    const idx = part.indexOf('=');
-    if (idx <= 0) continue;
-    if (part.slice(0, idx).trim() === name) {
-      const value = part.slice(idx + 1).trim();
-      try {
-        return decodeURIComponent(value);
-      } catch {
-        return value;
-      }
-    }
-  }
-  return undefined;
+  const cookies = parseRawCookieHeader(req.headers.cookie);
+  return Object.hasOwn(cookies, name) ? cookies[name] : undefined;
 }
 
 export function isSecureCookieRequest(req: Request, production: boolean): boolean {
@@ -385,25 +375,9 @@ function browserWantsJson(req: Request): boolean {
 }
 
 function createMcpRateLimiter(): (key: string, limit?: number) => void {
-  const buckets = new Map<string, { count: number; until: number }>();
+  const limiter = new FixedWindowRateLimiter({ windowMs: 60_000, evictOldestOnFull: true });
   return (key: string, limit = 120) => {
-    const now = Date.now();
-    if (buckets.size >= 10_000) {
-      for (const [k, v] of buckets) {
-        if (v.until <= now) buckets.delete(k);
-      }
-      while (buckets.size >= 10_000) {
-        const oldest = buckets.keys().next().value;
-        if (oldest === undefined) break;
-        buckets.delete(oldest);
-      }
-    }
-    let bucket = buckets.get(key);
-    if (!bucket || bucket.until <= now) {
-      bucket = { count: 0, until: now + 60_000 };
-      buckets.set(key, bucket);
-    }
-    if (++bucket.count > limit) {
+    if (!limiter.check(key, limit).allowed) {
       throw new OAuthEnrollmentError('MCP rate limit exceeded.', 429, 'rate_limited');
     }
   };

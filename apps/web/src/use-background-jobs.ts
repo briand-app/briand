@@ -1,6 +1,5 @@
 import { useCallback, useEffect, useState } from 'react';
-import { isTerminalJob, type BackgroundJob } from '@briand/shared/background-jobs';
-import { isRecord } from '@briand/shared/record-schema';
+import type { BackgroundJob } from '@briand/shared/background-jobs';
 import { ApiError } from './api';
 import { browserBackground } from './background-client';
 import { mergeJobs, watchChanges } from './change-stream';
@@ -23,34 +22,17 @@ export function useBackgroundJobs(ownerDid?: string, enabled = true, jobId?: str
     if (!ownerDid || !enabled) return;
     let active = true,
       running = false,
-      again = false,
-      settled = false;
+      again = false;
     const refresh = async () => {
       // A change during a read triggers one more read, so the last change is never missed.
       if (running) {
         again = true;
         return;
       }
-      if (!active || settled) return;
+      if (!active) return;
       running = true;
       try {
-        let jobs: BackgroundJob[];
-        if (jobId) {
-          const job = await browserBackground.job(jobId);
-          jobs = [job];
-          const awaitingPublication =
-            job.kind === 'apps.build' &&
-            job.status === 'succeeded' &&
-            isRecord(job.result) &&
-            job.result.publicationRequested === true &&
-            !job.publicationJob;
-          settled =
-            isTerminalJob(job.status) &&
-            !awaitingPublication &&
-            (!job.publicationJob || isTerminalJob(job.publicationJob.status));
-        } else {
-          jobs = await browserBackground.jobs();
-        }
+        const jobs = jobId ? [await browserBackground.job(jobId)] : await browserBackground.jobs();
         // A push may have landed while this read was in flight; keep whichever copy is newer.
         if (active)
           setState(previous => ({

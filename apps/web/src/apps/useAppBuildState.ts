@@ -17,8 +17,9 @@ import {
 } from '../job-progress';
 import { errorText } from '../shared/ui';
 import { useBackgroundJobs } from '../use-background-jobs';
+import { withApprovalReason } from '../wallet-approval';
 import { refreshSharedApps, useSharedApps } from '../workspace-stores';
-import { buildShareAppUrls, resolveShareableApp } from './ShareAppDialog';
+import { buildShareAppUrls, useShareAppDialog } from './ShareAppDialog';
 
 export type JobViewProps = { owner: string; jobs: BackgroundJob[]; reload: () => void };
 
@@ -29,7 +30,7 @@ export function messageAppJobs(message: { appBuildJobIds?: unknown; appPublishJo
   ].slice(0, 8);
 }
 
-export function waitingReviewLabel(job: BackgroundJob): string {
+function waitingReviewLabel(job: BackgroundJob): string {
   const result = isRecord(job.result) ? job.result : undefined;
   if (result && Array.isArray(result.sharingApprovals) && result.sharingApprovals.length > 0)
     return 'Sharing approval needed';
@@ -37,7 +38,7 @@ export function waitingReviewLabel(job: BackgroundJob): string {
   return 'Your input is needed';
 }
 
-export function stageText(
+function stageText(
   job: BackgroundJob | undefined,
   publishing: boolean,
   url?: string,
@@ -66,7 +67,7 @@ export function stageText(
   return job.error?.message ?? 'This request needs attention.';
 }
 
-export function formatElapsed(ms: number): string {
+function formatElapsed(ms: number): string {
   const seconds = Math.max(0, Math.floor(ms / 1000));
   if (seconds < 60) return `${seconds}s`;
   const minutes = Math.floor(seconds / 60);
@@ -93,10 +94,17 @@ export function useAppBuildState({
 }) {
   const [activeJobId, setActiveJobId] = useState(jobId);
   const [activeInitial, setActiveInitial] = useState(initialJob);
+  const initialJobRef = useRef(initialJob);
+  initialJobRef.current = initialJob;
   useEffect(() => {
     setActiveJobId(jobId);
-    setActiveInitial(initialJob);
-  }, [jobId, initialJob]);
+    setActiveInitial(initialJobRef.current);
+  }, [jobId]);
+  useEffect(() => {
+    if (initialJob && initialJob.id === activeJobId) {
+      setActiveInitial(initialJob);
+    }
+  }, [initialJob, activeJobId]);
 
   const recent = jobs.find(job => job.id === activeJobId);
   const lookup = useBackgroundJobs(owner, !recent, activeJobId);
@@ -105,8 +113,6 @@ export function useAppBuildState({
   const [preview, setPreview] = useState(false);
   const [reviewingHeldVersion, setReviewingHeldVersion] = useState<string | undefined>(undefined);
   const [editing, setEditing] = useState(false);
-  const [sharingVersion, setSharingVersion] = useState<string | undefined>(undefined);
-  const checkingShareRef = useRef(false);
   const [busy, setBusy] = useState(false);
   const lock = useRef(false);
   const [error, setError] = useState('');
@@ -192,12 +198,7 @@ export function useAppBuildState({
     if (!liveAppRecord.publishedVersion || !liveAppRecord.publishedUrl) return undefined;
     return buildShareAppUrls(liveAppRecord.publishedUrl)?.ownWalletUrl ? liveAppRecord.publishedUrl : undefined;
   })();
-  useEffect(() => {
-    if (!sharingVersion) return;
-    if (!shareUrl || liveAppRecord?.publishedVersion !== sharingVersion) {
-      setSharingVersion(undefined);
-    }
-  }, [sharingVersion, shareUrl, liveAppRecord?.publishedVersion]);
+  const { sharingApp, openShare, closeShare } = useShareAppDialog(owner, sharedApps.apps, appsStateConfirmed);
 
   const onAppDeletedRef = useRef(onAppDeleted);
   onAppDeletedRef.current = onAppDeleted;
@@ -206,7 +207,7 @@ export function useAppBuildState({
       setPreview(false);
       setReviewingHeldVersion(undefined);
       setEditing(false);
-      setSharingVersion(undefined);
+      closeShare();
       if (appId) onAppDeletedRef.current?.(appId);
       return;
     }
@@ -218,19 +219,13 @@ export function useAppBuildState({
     ) {
       setReviewingHeldVersion(undefined);
     }
-  }, [confirmedDeleted, appId, appsStateConfirmed, liveAppRecord?.currentVersion, reviewingHeldVersion]);
+  }, [confirmedDeleted, appId, appsStateConfirmed, liveAppRecord?.currentVersion, reviewingHeldVersion, closeShare]);
 
   const openShareDialog = async () => {
-    if (!appId || checkingShareRef.current) return;
-    checkingShareRef.current = true;
+    if (!appId) return;
     setError('');
-    try {
-      const { app: current, error: shareError } = await resolveShareableApp(owner, appId);
-      if (shareError) setError(shareError);
-      setSharingVersion(current?.publishedVersion);
-    } finally {
-      checkingShareRef.current = false;
-    }
+    const { error: shareError } = await openShare(appId);
+    if (shareError) setError(shareError);
   };
 
   const shareHasNewerDraft = Boolean(
@@ -311,7 +306,9 @@ export function useAppBuildState({
         setReviewingHeldVersion(version);
         return;
       }
-      await browserBackground.ensureReady([APPS_PROTOCOL_URI], 'write');
+      await withApprovalReason({ purpose: `Publish “${name}” as a live personal app.` }, () =>
+        browserBackground.ensureReady([APPS_PROTOCOL_URI], 'write'),
+      );
       if (browserData.getSnapshot().did !== owner) throw new Error('The connected wallet changed.');
       const job = await browserBackground.submit(
         'apps.publish',
@@ -433,8 +430,8 @@ export function useAppBuildState({
     setReviewingHeldVersion,
     editing,
     setEditing,
-    sharingVersion,
-    setSharingVersion,
+    sharingApp,
+    closeShare,
     busy,
     error: error || lookup.error,
     setError,

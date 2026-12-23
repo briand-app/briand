@@ -1,11 +1,8 @@
 import assert from 'node:assert/strict';
 import test from 'node:test';
 import vm from 'node:vm';
-import {
-  READ_ONLY_CONSENT_OAUTH_SCOPES,
-  renderOAuthAuthorizeHtml,
-  renderOAuthUpgradeConfirmHtml,
-} from './mcp/oauth-consent-pages.js';
+import { renderOAuthAuthorizeHtml, renderOAuthUpgradeConfirmHtml } from './mcp/consent/pages.js';
+import { READ_ONLY_CONSENT_OAUTH_SCOPES } from './mcp/consent/scopes.js';
 
 const BASE_AUTHORIZE = {
   transactionId: 'wtx_test123',
@@ -152,4 +149,45 @@ test('renderOAuthUpgradeConfirmHtml renders zero scripts, clear what-is-changing
     existingMemoryScopes: ['fact'],
   });
   assert.match(csrfUpgradeHtml, /<input type="hidden" name="consent_csrf" value="csrf-token-val-1234567890" \/>/);
+});
+
+test('authorize script coalesces /status polls via pollInFlight and updates consent_mode on upgrade prefill', async () => {
+  const html = renderOAuthAuthorizeHtml({ ...BASE_AUTHORIZE, walletOrigin: 'https://wallet.enbox.id' });
+  const script = html.match(/<script nonce="[^"]+">([\s\S]*?)<\/script>/)?.[1];
+  assert.ok(script);
+  let cb!: () => void;
+  let calls = 0;
+  let resolveFirst!: (v: unknown) => void;
+  let next: Promise<unknown> = new Promise(r => void (resolveFirst = r));
+  const consentMode = { name: 'consent_mode', value: 'initial' };
+  const scopes = ['memory:read', 'apps:publish'].map((value, i) => ({ value, checked: i === 0 }));
+  const mems = ['fact', 'preference'].map(value => ({ value, checked: true }));
+  const noop = () => '';
+  const fns = ['addEventListener', 'getAttribute', 'setAttribute', 'appendChild', 'submit'];
+  const base = Object.fromEntries(fns.map(k => [k, noop]));
+  const querySelector = (s: string) => (s.includes('consent_mode') ? consentMode : null);
+  const querySelectorAll = (s: string) =>
+    s.includes('approved_scopes') ? scopes : s.includes('allowed_memory_scopes') ? mems : [];
+  const makeEl = () => ({ ...base, dataset: {}, value: '0', querySelector, querySelectorAll });
+  const byId = new Map<string, ReturnType<typeof makeEl>>();
+  const getElementById = (id: string) => byId.get(id) ?? (byId.set(id, makeEl()), byId.get(id)!);
+  const createTextNode = (textContent: string) => ({ textContent });
+  const document = { getElementById, querySelectorAll: () => [], createElement: makeEl, createTextNode };
+  const window = { addEventListener: noop, removeEventListener: noop, screen: { width: 1280, height: 800 } };
+  const setInterval = (fn: () => void) => ((cb = fn), 1);
+  const fetch = () => ((calls += 1), next);
+  const globals = { document, window, navigator: {}, setInterval, clearInterval: noop, encodeURIComponent, fetch };
+  vm.runInNewContext(script, { ...globals, setTimeout: () => 1, clearTimeout: noop });
+  cb();
+  cb();
+  cb();
+  assert.equal(calls, 1);
+  resolveFirst({ ok: true, json: async () => ({ has_wallet_response: false, status: 'awaiting_wallet' }) });
+  await new Promise(r => setTimeout(r, 15));
+  const upg = { has_wallet_response: true, is_upgrade: true, prefill_scopes: ['memory:read', 'apps:publish'] };
+  next = Promise.resolve({ ok: true, json: async () => ({ ...upg, existing_memory_scopes: ['fact'] }) });
+  cb();
+  assert.equal(calls, 2);
+  await new Promise(r => setTimeout(r, 15));
+  assert.deepEqual([consentMode.value, scopes[1].checked, mems[1].checked], ['upgrade_prefilled', true, false]);
 });

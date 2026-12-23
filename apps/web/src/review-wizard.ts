@@ -14,7 +14,7 @@ export interface ReviewDraftState {
   showAllSummary?: boolean;
 }
 
-export interface ReviewCollectionGroup<T extends CaptureReview = CaptureReview> {
+interface ReviewCollectionGroup<T extends CaptureReview = CaptureReview> {
   module: string;
   reviews: T[];
   attentionCount: number;
@@ -31,7 +31,7 @@ export interface ReviewFieldDiff {
   after?: string;
 }
 
-export interface ReviewBadge {
+interface ReviewBadge {
   label: string;
   tone: 'warn' | 'danger' | 'accent' | 'muted';
 }
@@ -51,7 +51,7 @@ export function reviewHasSchemaIssue(review: CaptureReview): boolean {
   return reviewValidationIssues(review).length > 0 || /schema|Correct the/i.test(review.reason);
 }
 
-export function reviewNeedsChoice(
+function reviewNeedsChoice(
   review: CaptureReview,
   draft?: Pick<ReviewDraftState, 'recordId' | 'parentContextId'>,
 ): boolean {
@@ -61,7 +61,7 @@ export function reviewNeedsChoice(
   );
 }
 
-export function reviewNeedsAttention(
+function reviewNeedsAttention(
   review: CaptureReview,
   draft?: Pick<ReviewDraftState, 'recordId' | 'parentContextId'>,
 ): boolean {

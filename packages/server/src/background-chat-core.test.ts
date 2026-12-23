@@ -2,7 +2,10 @@ import assert from 'node:assert/strict';
 import test from 'node:test';
 import type { BackgroundDataOperation } from '@briand/shared/background-data';
 import { BRIAND_PROTOCOL_URI } from '@briand/shared/briand-protocol';
+import { moduleDirectory } from '@briand/shared/module-directory';
+import { JobWaitError } from './background-job-runner.js';
 import {
+  combinedWait,
   describeAppBuildStatusForResume,
   isSimpleGeneralTurn,
   matchesPriorQueuedBuildIntent,
@@ -17,9 +20,11 @@ import { isDirectRecordRequest, isExplicitSaveRequest } from './record-requests.
 import {
   createStubInference,
   createWorkspaceTestEnv,
+  generateResult,
   inferenceResult,
   until,
 } from './test-support/background-workspace-harness.js';
+import { draftTurnPlan, isCompoundMultiStepRequest } from './turn-plan.js';
 
 test('public release requires an affirmative instruction about the app in this turn', () => {
   for (const text of [
@@ -204,6 +209,15 @@ test('isExplicitSaveRequest and requestedAppChange distinguish explicit save com
   assert.equal(requestedAppChange("Don't build an interactive map", false, true), false);
   assert.equal(requestedAppChange('Show me it', false, true), false);
   assert.equal(requestedAppChange('Revise the filters', true, true), true);
+  assert.equal(
+    requestedAppChange('Build an expense tracker app without making duplicate entries.', false, false),
+    true,
+  );
+  assert.equal(requestedAppChange("Create a budget app, don't make it cluttered.", false, false), true);
+  assert.equal(requestedAppChange('Show me my events and then build me an interactive calendar.', false, false), true);
+  assert.equal(requestedAppChange('Give me a quick overview and create a budget tracker.', false, false), true);
+  assert.equal(requestedAppChange('Save these without building an app.', false, false), false);
+  assert.equal(requestedAppChange("Don't create an app yet.", false, false), false);
 });
 
 test('feature additions in a new app request do not require new records', () => {
@@ -611,4 +625,20 @@ test('assistant.turn caps INFERENCE_TIMEOUT retries at 2 attempts and reports JO
   } finally {
     await env.cleanup();
   }
+});
+
+test('P2 regressions: turn-plan boundaries & unique IDs and combinedWait bare renewal priority', async () => {
+  assert.equal(isCompoundMultiStepRequest('Find sitemap details and save them to my blog.'), false);
+  assert.equal(isCompoundMultiStepRequest('Find conference venues on a map and save them to my calendar.'), true);
+  const raw =
+    '{"summary":"R","steps":[{"id":"step-2","title":"A"},{"id":"step-2","title":"B"},{"id":"step-2","title":"C"}]}';
+  const inf = createStubInference({ model: 'p', generate: async () => generateResult(raw) });
+  const plan = await draftTurnPlan(inf, 'Find events and save them to my calendar.');
+  assert.equal(new Set(plan.steps.map(s => s.id)).size, 3);
+  const dir = moduleDirectory();
+  const bills = dir.find(i => i.bundle.id === 'bills')!.bundle.definition.module;
+  const req = { permissionRequest: { modules: [bills], access: 'write' } };
+  const modW = new JobWaitError('waiting_permission', 'CAPTURE_MODULE_ACCESS_REQUIRED', 'Bills', req);
+  const renew = new JobWaitError('waiting_permission', 'BACKGROUND_PERMISSION_REQUIRED', 'Reconnect.');
+  assert.equal(combinedWait([modW, renew], dir), renew);
 });

@@ -1,4 +1,4 @@
-import { useCallback, useEffect, useState } from 'react';
+import { useCallback, useEffect, useRef, useState } from 'react';
 import {
   BrowserConnectHandler,
   BrowserStorage,
@@ -7,7 +7,7 @@ import {
   type TypedModule,
 } from '@enbox/browser';
 import { useEnboxConnection, useFeature } from '@enbox/react';
-import { buildTypedModulesMap } from './runtime-modules';
+import { buildTypedModulesMap, clearDecodedSnapshots, disposeValidatorWorker } from './runtime-modules';
 import { buildAppStoreDefinition } from './runtime-store';
 import {
   externalHostsOf,
@@ -23,7 +23,7 @@ import {
 
 export { parseCsv, parseRss } from './data-parsers';
 export { createObservedCollection } from './runtime-collections';
-export { validateRecordWithWorker } from './runtime-modules';
+export { clearDecodedSnapshots, disposeValidatorWorker, validateRecordWithWorker } from './runtime-modules';
 export {
   EMPTY_COLLECTION_STATE,
   externalHostsOf,
@@ -143,6 +143,12 @@ export function createLiveApplication(boot: AppBootData): ApplicationRuntime {
   });
 
   setActiveEnboxGetter(() => application.connection.getSnapshot().enbox);
+  application.connection.subscribe(snapshot => {
+    if (snapshot.phase === 'disconnected') {
+      clearDecodedSnapshots();
+      disposeValidatorWorker();
+    }
+  });
   return application;
 }
 
@@ -225,9 +231,13 @@ export function useDataSource<T = unknown>(id: string, parameters: Record<string
   const [result, setResult] = useState<SourceResult<T>>();
   const [loading, setLoading] = useState(false);
   const [error, setError] = useState<string>();
+  const seqRef = useRef(0);
+  const connectedRef = useRef(connection.isConnected);
+  connectedRef.current = connection.isConnected;
 
   const refresh = useCallback(async () => {
-    if (!connection.isConnected) {
+    const seq = ++seqRef.current;
+    if (!connectedRef.current) {
       setResult(undefined);
       setError(undefined);
       setLoading(false);
@@ -236,22 +246,22 @@ export function useDataSource<T = unknown>(id: string, parameters: Record<string
     setLoading(true);
     setError(undefined);
     try {
-      setResult(await fetchDataSource<T>(id, JSON.parse(key)));
+      const next = await fetchDataSource<T>(id, JSON.parse(key));
+      if (seqRef.current === seq && connectedRef.current) setResult(next);
     } catch (err) {
-      setError(err instanceof Error ? err.message : 'External data is unavailable.');
+      if (seqRef.current === seq && connectedRef.current) {
+        setError(err instanceof Error ? err.message : 'External data is unavailable.');
+      }
     } finally {
-      setLoading(false);
+      if (seqRef.current === seq) setLoading(false);
     }
-  }, [id, key, connection.isConnected]);
+  }, [id, key]);
 
   useEffect(() => {
-    if (!connection.isConnected) {
-      setResult(undefined);
-      setError(undefined);
-      setLoading(false);
-      return;
-    }
     void refresh();
+    return () => {
+      seqRef.current += 1;
+    };
   }, [refresh, connection.isConnected]);
 
   return {

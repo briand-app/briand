@@ -58,10 +58,9 @@ export function jobStep(job: Pick<BackgroundJob, 'status' | 'stage' | 'progress'
   return base;
 }
 
-export type AppBuildStepId =
-  'plan' | 'questions' | 'sources' | 'write' | 'test' | 'repair' | 'visual' | 'save' | 'publish';
+type AppBuildStepId = 'plan' | 'questions' | 'sources' | 'write' | 'test' | 'repair' | 'visual' | 'save' | 'publish';
 
-export interface AppBuildStepItem {
+interface AppBuildStepItem {
   id: AppBuildStepId;
   label: string;
   state: 'done' | 'current' | 'pending' | 'warning';
@@ -114,7 +113,7 @@ export function extractPublicationState(
   return 'not_requested';
 }
 
-export interface VerificationBadge {
+interface VerificationBadge {
   tone: 'ok' | 'warn' | 'error';
   label: string;
   detail?: string;

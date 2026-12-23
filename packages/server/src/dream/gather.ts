@@ -3,16 +3,13 @@ import { BRIAND_PROTOCOL_URI } from '@briand/shared/briand-protocol';
 import {
   detectCredentialLeak,
   normalizeMemoryRecord,
-  scrubSecretFields,
   type MemoryDreamMode,
   type MemoryDreamState,
   type MemoryRecord,
 } from '@briand/shared/memory';
-import { captureReadablePaths } from '@briand/shared/module-directory';
-import { recordTitle } from '@briand/shared/record-display';
-import { isReservedModule } from '@briand/shared/reserved-modules';
 import type { JobExecutionContext, JobOutcome } from '../background-job-runner.js';
 import type { BackgroundWorkspace } from '../background-workspace.js';
+import { readAuthorizedCollectionSnapshots } from '../capture/index.js';
 import { filterActiveOwnerMemories, suppressedDigestsFromPurgeRows } from '../memory.js';
 import { isPurgedOrForgotten } from './helpers.js';
 import { readDreamState } from './state.js';
@@ -164,43 +161,26 @@ async function gatherStructuredSummaries(
   authorizedModules: readonly string[],
   context: JobExecutionContext,
 ): Promise<StructuredSummary[]> {
-  const structuredSummaries: StructuredSummary[] = [];
-  const authorizedDomainModules = authorizedModules.filter(uri => !isReservedModule(uri));
-  if (authorizedDomainModules.length === 0) return structuredSummaries;
-
-  const directory = await workspace.capture.directory(owner, context).catch(() => []);
-  for (const moduleUri of authorizedDomainModules.slice(0, MAX_STRUCTURED_MODULES)) {
-    const entry = directory.find(item => item.bundle.definition.module === moduleUri);
-    if (!entry) continue;
-    const rootPaths = captureReadablePaths(entry.bundle)
-      .filter(p => !p.parentPath)
-      .slice(0, 2);
-    for (const pathInfo of rootPaths) {
-      try {
-        const rows = await workspace.capture.records(owner, moduleUri, pathInfo.path, context);
-        for (const row of rows.slice(0, MAX_RECORDS_PER_MODULE)) {
-          const clean = scrubSecretFields(row.data);
-          const serialized = JSON.stringify(clean);
-          if (detectCredentialLeak(serialized).leaked) continue;
-          const compact: Record<string, unknown> = {};
-          for (const [k, v] of Object.entries(clean).slice(0, 8)) {
-            compact[k] = typeof v === 'string' ? v.slice(0, 160) : v;
-          }
-          structuredSummaries.push({
-            module: moduleUri,
-            label: entry.bundle.label,
-            path: pathInfo.path,
-            recordId: row.id,
-            title: recordTitle(clean) ?? pathInfo.path,
-            summary: compact,
-          });
-        }
-      } catch {
-        /* Never fail or request permissions during dream read-only structured scan. */
-      }
-    }
-  }
-  return structuredSummaries;
+  const snapshots = await readAuthorizedCollectionSnapshots(workspace, {
+    owner,
+    context,
+    authorizedModules,
+    maxModules: MAX_STRUCTURED_MODULES,
+    maxPathsPerModule: 2,
+    maxRecordsPerPath: MAX_RECORDS_PER_MODULE,
+    maxFieldsPerRecord: 8,
+    maxStringLength: 160,
+  });
+  return snapshots.flatMap(s =>
+    s.records.map(r => ({
+      module: s.module,
+      label: s.label,
+      path: s.path,
+      recordId: r.id,
+      title: r.title,
+      summary: r.data,
+    })),
+  );
 }
 
 /** Phase 1: Purge-Safe Gather of memories, conversations, messages, and read-only structured records. */

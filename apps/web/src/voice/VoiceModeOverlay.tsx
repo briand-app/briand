@@ -410,7 +410,10 @@ export function VoiceModeOverlay({
           text: error.message,
           tone: error.code === 'empty-audio' ? 'hint' : 'error',
         });
-        if (error.code === 'empty-audio' && (phaseRef.current === 'listening' || phaseRef.current === 'hearing')) {
+        if (
+          error.code === 'empty-audio' &&
+          (phaseRef.current === 'listening' || phaseRef.current === 'hearing' || phaseRef.current === 'transcribing')
+        ) {
           resumeListening();
         } else {
           updatePhase('paused', 'Paused');
@@ -686,6 +689,7 @@ export function VoiceModeOverlay({
   };
 
   const handleDialogKeyDown = (event: React.KeyboardEvent<HTMLDivElement>) => {
+    if (event.repeat) return;
     const targetTag = (event.target as HTMLElement | null)?.tagName;
     if (
       event.key === ' ' &&

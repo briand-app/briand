@@ -25,14 +25,11 @@ import {
   TASKS_MODULE_URI,
   type ReceiptAppIdea,
 } from '../app-ideas';
-import { browserBackground } from '../background-client';
 import { findDirectoryBundle } from '../browser-protocols';
-import { browserData } from '../enbox-client';
 import { JobAccessPrompt, waitsForWallet } from '../inbox/JobAccessCard';
-import { withApprovalReason } from '../wallet-approval';
 import {
   refreshSharedReceipts,
-  trackUndoJob,
+  submitTrackedUndo,
   useSharedApps,
   useSharedReceipts,
   useTrackedUndo,
@@ -443,116 +440,24 @@ export function InlineSaveReceipt({
     setSubmittingUndo(true);
     setUndoSubmitError('');
     try {
-      if (browserData.getSnapshot().did !== ownerDid) {
-        throw new Error('The connected wallet changed.');
-      }
-
-      // Ensure we know the authoritative operation (`create` vs `update` vs `delete`) before asking the wallet
-      // for permissions — never infer `delete` from a missing delayed receipt for an update!
-      let resolvedReceipts = receiptByOpId;
-      const missingSavedReceipt = targets.some(
-        item => item.summary.status === 'saved' && !item.summary.operation && !item.receipt,
+      const { admitted, errors } = await submitTrackedUndo(
+        ownerDid,
+        targets.map(item => ({
+          operationId: item.summary.operationId,
+          module: item.summary.module,
+          path: item.summary.path,
+          operation: item.summary.operation,
+          status: item.summary.status === 'deleted' ? 'deleted' : 'saved',
+          receipt: item.receipt,
+          liveJob: item.undoJob,
+        })),
+        { recentJobs: jobs, requireResolvedOperation: true, onReloadJobs },
       );
-      if (missingSavedReceipt) {
-        const fresh = await refreshSharedReceipts(ownerDid);
-        if (browserData.getSnapshot().did !== ownerDid) {
-          throw new Error('The connected wallet changed.');
-        }
-        const freshMap = new Map<string, CaptureReceipt>();
-        for (const r of fresh) {
-          if (r && typeof r.operationId === 'string') freshMap.set(r.operationId, r);
-        }
-        resolvedReceipts = freshMap;
-      }
-
-      const resolvedTargets = targets.map(item => {
-        const candidate = resolvedReceipts.get(item.summary.operationId);
-        const receipt =
-          candidate &&
-          candidate.module === item.summary.module &&
-          (!item.summary.path || candidate.path === item.summary.path)
-            ? candidate
-            : item.receipt;
-        return { ...item, receipt };
-      });
-
-      const unresolvedReceipt = resolvedTargets.find(
-        item => item.summary.status === 'saved' && !item.summary.operation && !item.receipt,
-      );
-      if (unresolvedReceipt) {
-        throw new Error('Save details are still loading. Try Undo again in a moment.');
-      }
-
-      // Derive exact per-module access from actual receipt/summary operations:
-      // reversing a create needs `delete`; reversing an edit or delete needs `write`.
-      const accessByModule: Record<string, 'write' | 'delete'> = {};
-      for (const item of resolvedTargets) {
-        const isDeleteOrEdit =
-          item.summary.status === 'deleted' ||
-          item.summary.operation === 'delete' ||
-          item.summary.operation === 'update' ||
-          item.receipt?.operation === 'delete' ||
-          item.receipt?.operation === 'update' ||
-          isRecord(item.receipt?.before);
-        const needed = isDeleteOrEdit ? 'write' : 'delete';
-        if (accessByModule[item.summary.module] !== 'delete') {
-          accessByModule[item.summary.module] = needed;
-        }
-      }
-      const neededModules = Object.keys(accessByModule);
-      if (neededModules.length > 0) {
-        const needsDelete = Object.values(accessByModule).includes('delete');
-        await withApprovalReason(
-          {
-            purpose: allDeleted
-              ? 'Restore removed records in your Enbox Node.'
-              : needsDelete
-                ? 'Undo saved records in your Enbox Node.'
-                : 'Restore previous versions of edited records.',
-          },
-          () => browserBackground.authorize(neededModules, true, accessByModule),
-        );
-      }
-      if (browserData.getSnapshot().did !== ownerDid) {
-        throw new Error('The connected wallet changed.');
-      }
-
-      // Settle each undo admission individually and track every accepted job IMMEDIATELY on response
-      // so a sibling failure (e.g. HTTP 503) never causes an admitted undo to be resubmitted.
-      let admittedCount = 0;
-      const submissionErrors: string[] = [];
-      const outcomes = await Promise.allSettled(
-        resolvedTargets.map(async item => {
-          const isExplicitRetry = Boolean(item.tracked && (item.undoFailure || item.undoCancelled));
-          const nextAttempt = isExplicitRetry ? item.tracked!.attempt + 1 : (item.tracked?.attempt ?? 0);
-          const idempotencyKey =
-            nextAttempt === 0
-              ? `undo:${item.summary.operationId}`
-              : `undo:${item.summary.operationId}:retry:${nextAttempt}`;
-          const job = await browserBackground.submit(
-            'capture.undo',
-            { operationId: item.summary.operationId },
-            idempotencyKey,
-          );
-          trackUndoJob(ownerDid, item.summary.operationId, job, nextAttempt);
-          admittedCount += 1;
-          return { operationId: item.summary.operationId, job };
-        }),
-      );
-      for (const outcome of outcomes) {
-        if (outcome.status === 'rejected') {
-          submissionErrors.push(errorText(outcome.reason));
-        }
-      }
-      if (admittedCount > 0) {
-        onReloadJobs?.();
-        void refreshSharedReceipts(ownerDid);
-      }
-      if (submissionErrors.length > 0) {
+      if (errors.length > 0) {
         setUndoSubmitError(
-          admittedCount > 0
-            ? `Started undo for ${admittedCount} of ${resolvedTargets.length} items · ${submissionErrors[0]}`
-            : submissionErrors[0]!,
+          admitted.length > 0
+            ? `Started undo for ${admitted.length} of ${targets.length} items · ${errors[0]}`
+            : errors[0]!,
         );
       }
     } catch (problem) {

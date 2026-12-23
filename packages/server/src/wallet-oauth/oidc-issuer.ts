@@ -3,10 +3,6 @@ import type { DatabaseSync } from 'node:sqlite';
 import type { ConnectorMemoryScope, ConnectorRegistrationEntry } from '@briand/shared/capability-contract';
 import { openSecureSqliteDatabase } from '../sqlite.js';
 import {
-  DEFAULT_OAUTH_SCOPES,
-  MINIMAL_INITIAL_OAUTH_SCOPES,
-  normalizeAndValidateOAuthScopes,
-  OAUTH_ADVERTISED_SCOPES,
   OAUTH_SUPPORTED_SCOPES,
   resolveOwnerApprovedOAuthScopes,
   WalletConnectController,
@@ -25,27 +21,12 @@ import {
   buildProtectedResourceMetadata,
   computeS256CodeChallenge,
   resolveIssuerPublicBaseUrl,
-  type OAuthAccessTokenClaims,
   type OAuthIssuerOptions,
-  type OAuthPublicJwk,
-  type TokenResponse,
 } from './issuer/types.js';
 import { WalletTransactionStore, type CanonicalOAuthBinding } from './wallet-transactions.js';
 import { HkdfSqliteWorkloadSealer, type WorkloadKeySealer } from './workload-sealer.js';
 
-export {
-  computeS256CodeChallenge,
-  DEFAULT_OAUTH_SCOPES,
-  MINIMAL_INITIAL_OAUTH_SCOPES,
-  normalizeAndValidateOAuthScopes,
-  OAUTH_ADVERTISED_SCOPES,
-  OAUTH_SUPPORTED_SCOPES,
-  resolveOwnerApprovedOAuthScopes,
-  type OAuthAccessTokenClaims,
-  type OAuthIssuerOptions,
-  type OAuthPublicJwk,
-  type TokenResponse,
-};
+export { computeS256CodeChallenge, OAUTH_SUPPORTED_SCOPES, resolveOwnerApprovedOAuthScopes, type OAuthIssuerOptions };
 
 export class OAuthIssuer {
   readonly db: DatabaseSync;

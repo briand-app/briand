@@ -7,32 +7,19 @@ export {
   RESEARCH_ROUNDS,
   TOOL_CALL_BUDGET,
   addUsage,
-  type AgentRun,
   type AttachmentContext,
-  type ChatMessage,
   type FunctionToolDefinition,
-  type GenerationImageInput,
   type GenerationRequest,
   type GenerationResult,
   type InferenceEvent,
-  type InferencePolicy,
   type InferenceProvider,
   type InferenceRequest,
   type InferenceResult,
   type InferenceTool,
   type MemoryContext,
-  type MemoryProvenance,
   type ModelRouting,
-  type OpenRouterOptions,
   type ToolRun,
   type Usage,
 } from './types.js';
-export {
-  MAX_ATTACHMENT_CONTEXT_CHARS,
-  MAX_CONVERSATION_ATTACHMENTS,
-  MAX_TOTAL_ATTACHMENT_CONTEXT_CHARS,
-  projectAttachmentContext,
-  projectAttachmentContexts,
-  projectMemoryContext,
-} from './context.js';
+export { projectAttachmentContexts, projectMemoryContext } from './context.js';
 export { OpenRouterClient } from './client.js';

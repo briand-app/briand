@@ -20,6 +20,7 @@ import {
   until,
 } from './test-support/background-workspace-harness.js';
 import { dreamScheduleId } from './dream/index.js';
+import { MAX_PROMPT_BYTES } from './dream/types.js';
 import { hasPersonalMemorySignal } from './chat/index.js';
 
 const TASKS_URI = PROTOCOL_CATALOG.find(b => b.id === 'tasks')!.definition.module;
@@ -1550,6 +1551,83 @@ test('Batch 1 Dream security & correctness: Pass A grounding, decision/profile/b
     assert.ok(afterRetryMems.includes('Drinks oat milk lattes'));
     assert.ok(afterRetryMems.includes('Hikes Mount Rainier every summer'));
     assert.equal(retryJob.id, lease1.job.id);
+  } finally {
+    await env.cleanup();
+  }
+});
+
+test('P2 regressions: Pass A intra-batch memory refresh, Pass B multi-byte UTF-8 prompt cap, and unreviewed proposal dedup', async () => {
+  const env = await createWorkspaceTestEnv({ prefix: 'dream-p2' });
+  const { owner, ledger } = env;
+  const baseMs = Date.parse('2026-12-21T10:00:00Z');
+  const iso = (off: number) => new Date(baseMs + off).toISOString();
+  const commit = (path: string, operationId: string, data: Record<string, unknown>) =>
+    env.dwn!.execute({ operation: 'commit', module: BRIAND_PROTOCOL_URI, path, operationId, data });
+  const seedConv = async (tag: string, content: string, off: number) => {
+    const ts = iso(off);
+    const c = await commit('conversation', `p2-c-${tag}`, { title: `Chat ${tag}`, createdAt: ts, updatedAt: ts });
+    const m = await commit('message', `p2-m-${tag}`, {
+      conversationId: c.recordId!,
+      role: 'user',
+      content,
+      createdAt: ts,
+    });
+    return { convId: c.recordId!, msgId: m.recordId! };
+  };
+  const memBase = JSON.parse('{"category":"fact","kind":"fact","status":"confirmed","originClass":"user"}');
+  const seedMem = (id: string, content: string, off: number, extra = {}) =>
+    commit('memory', id, { ...memBase, content, createdAt: iso(off), updatedAt: iso(off), ...extra });
+  const c1 = await seedConv('1', 'I always order cortados with oat milk.', 0);
+  const c2 = await seedConv('2', 'I always check cafe hours nearby every morning.', 60_000);
+  const constraint = await seedMem('p2-c', 'Never spend more than $400 on a flight upgrade', 90_000, {
+    category: 'project',
+    kind: 'constraint',
+  });
+  const cjk = '🍜日本語メモテスト🌟'.repeat(30);
+  for (let i = 0; i < 110; i++) await seedMem(`p2-k-${i}`, `Entry ${i} ${cjk}`, -(120 - i) * 1000);
+
+  let secondSawFirst = false;
+  let passBPrompt = '';
+  const generate = async (req: { system: string; prompt: string }) => {
+    if (req.system.includes('episodic-to-semantic')) {
+      const { conversation, existingMemories } = JSON.parse(req.prompt) as {
+        conversation: { id: string };
+        existingMemories: Array<{ content: string }>;
+      };
+      if (conversation.id === c2.convId) {
+        return generateResult(
+          `{"candidates":[{"content":"Checks cafe hours nearby every morning","category":"preference","kind":"preference","confidence":0.95,"sourceMessageIds":["${c2.msgId}"]}]}`,
+        );
+      }
+      if (conversation.id === c1.convId) {
+        secondSawFirst = existingMemories.some(m => m.content.includes('Checks cafe hours nearby'));
+      }
+      return generateResult('{"candidates":[]}');
+    }
+    passBPrompt = req.prompt;
+    return generateResult(
+      `{"merges":[],"archivals":[],"conflicts":[],"reconciliations":[{"targetId":"${constraint.recordId}","newContent":"Raise flight upgrade cap to $900","confidence":0.95,"reason":"Update cap."}]}`,
+    );
+  };
+  const workspace = env.createWorkspace({ inference: createStubInference({ model: 'dream-p2', generate }) });
+  const runDream = async (key: string) => {
+    const job = workspace.memoryDream.runNow(owner, key, 'auto');
+    await until(() => ledger.get(owner, job.id).status === 'succeeded');
+  };
+  try {
+    workspace.start();
+    await runDream('p2-dream-run-1');
+    assert.equal(secondSawFirst, true);
+    assert.ok(passBPrompt.length > 0 && Buffer.byteLength(passBPrompt, 'utf8') <= MAX_PROMPT_BYTES);
+    assert.doesNotThrow(() => JSON.parse(passBPrompt));
+    await runDream('p2-dream-run-2');
+    const mems = (await workspace.capture.records(owner, BRIAND_PROTOCOL_URI, 'memory')).map(
+      r => r.data as unknown as MemoryRecord,
+    );
+    assert.equal(
+      mems.filter(m => m.status === 'unreviewed' && m.content === 'Raise flight upgrade cap to $900').length,
+      1,
+    );
   } finally {
     await env.cleanup();
   }

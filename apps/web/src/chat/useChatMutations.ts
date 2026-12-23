@@ -14,7 +14,7 @@ import { browserData } from '../enbox-client';
 import { errorText } from '../error-text';
 import type { FeedbackModalState } from '../shell/types';
 import { jobConversationId } from '../trace-bundle';
-import type { ChatSendFn, FailedTurnState } from './types';
+import type { ChatSendFn, ChatSendOptions, FailedTurnState } from './types';
 import type { ConversationViewSnapshot } from './useConversationSync';
 
 interface UseChatMutationsOptions {
@@ -138,12 +138,22 @@ export function useChatMutations({
     });
   }
 
-  async function resubmitEdited(targetMsg: Message, rawNext: string, fallbackAttachments?: AttachmentRef[]) {
+  async function resubmitEdited(
+    targetMsg: Message,
+    rawNext: string,
+    fallbackAttachments?: AttachmentRef[],
+    sendOptions?: ChatSendOptions,
+  ) {
     const nextText = rawNext.trim();
     const keptAttachments = sanitizeAttachmentRefs(
       targetMsg.attachments?.length ? targetMsg.attachments : fallbackAttachments,
     );
-    if ((!nextText && !keptAttachments.length) || busy || tailMutationRef.current) return;
+    if (
+      (!nextText && !keptAttachments.length && !sendOptions?.retryDraftAttachments) ||
+      busy ||
+      tailMutationRef.current
+    )
+      return;
     const owner = browserData.getSnapshot().did;
     const convId = selected;
     const generation = selectionGenerationRef.current;
@@ -171,7 +181,7 @@ export function useChatMutations({
       if (tailMutationRef.current === token) tailMutationRef.current = null;
     }
     if (!isStillCurrent()) return;
-    void sendRef.current?.(undefined, nextText, keptAttachments);
+    void sendRef.current?.(undefined, nextText, keptAttachments, undefined, sendOptions);
   }
 
   async function regenerateLast() {

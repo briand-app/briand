@@ -84,8 +84,6 @@ export interface MemoryRecord {
   mergedFromIds?: string[];
   /** Durable revision fingerprint of the predecessor reviewed when proposing a superseding correction. */
   reviewedPredecessorVersion?: string;
-  /** Optional server-staging proposal ID for idempotent interrupted-verdict recovery. */
-  stagingProposalId?: string;
   updatedAt?: string;
   createdAt?: string;
 }

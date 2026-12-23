@@ -2,7 +2,12 @@ import assert from 'node:assert/strict';
 import { join } from 'node:path';
 import test from 'node:test';
 import { BRIAND_PROTOCOL_URI } from '@briand/shared/briand-protocol';
-import { reassembleTraceChunks, type AnyTraceRecord, type AssistantTurnTrace } from '@briand/shared/traces';
+import {
+  formatReasoningDetails,
+  reassembleTraceChunks,
+  type AnyTraceRecord,
+  type AssistantTurnTrace,
+} from '@briand/shared/traces';
 import { createBackgroundDwnHarness } from './test-support/background-dwn-harness.js';
 import { BackgroundDwnStore } from './background-dwn-store.js';
 import { BackgroundJobLedger } from './background-jobs.js';
@@ -122,4 +127,39 @@ test('writeTrace stores normal traces directly and splits oversized traces with 
     dwn.close();
     await f.close();
   }
+});
+
+test('formatReasoningDetails & reassembleTraceChunks enforce totalParts, dedup, and contiguous indices', () => {
+  assert.deepEqual([formatReasoningDetails(undefined), formatReasoningDetails([])], [undefined, undefined]);
+  assert.equal(
+    formatReasoningDetails(['S1', { text: 'S2' }, { summary: 'S3' }, { type: 'reasoning.encrypted' }]),
+    'S1\nS2\nS3',
+  );
+  const enc = [{ type: 'reasoning.encrypted', data: 'abc' }];
+  assert.equal(formatReasoningDetails(enc, { fallbackJson: true }), JSON.stringify(enc[0]));
+  const full =
+    '{"schemaVersion":1,"traceId":"tr-1","kind":"assistant.turn","conversationId":"c1","status":"completed","systemPrompt":"full-body","createdAt":"2026-12-01T00:00:00Z"}';
+  const [p0, p1] = [full.slice(0, full.length >> 1), full.slice(full.length >> 1)];
+  const s = (ids?: string[]) =>
+    JSON.parse(
+      `{"traceId":"tr-1","kind":"assistant.turn","chunked":true,"createdAt":"2026-12-01T00:00:00Z","status":"completed"${ids ? `,"chunkIds":${JSON.stringify(ids)}` : ''}}`,
+    );
+  const c = (i: number, p: string, id?: string) => ({
+    kind: 'trace.chunk',
+    parentTraceId: 'tr-1',
+    partIndex: i,
+    totalParts: 2,
+    payload: p,
+    ...(id ? { id } : {}),
+  });
+  for (const rows of [
+    [s(), c(0, full.replace('full-body', 'TRUNC'))],
+    [s(['c0', 'c1']), c(0, p0, 'c0'), c(0, p0, 'c1')],
+    [s(['c0', 'c2']), c(0, p0, 'c0'), c(2, p1, 'c2')],
+  ]) {
+    const [out] = reassembleTraceChunks(rows);
+    assert.deepEqual([(out as AssistantTurnTrace).systemPrompt, out.chunked], [undefined, true]);
+  }
+  const [ok] = reassembleTraceChunks([s(), c(1, p1), c(0, p0), c(0, p0)]);
+  assert.equal((ok as AssistantTurnTrace).systemPrompt, 'full-body');
 });

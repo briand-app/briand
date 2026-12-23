@@ -176,7 +176,7 @@ export async function decideReview(
   const remainingFileRequests = current.candidate.fileRequests?.filter(req => !fulfilledFields.has(req.field));
   const updatedCandidate: CaptureCandidate = {
     ...current.candidate,
-    ...(editedData && current.candidate.operation !== 'delete' ? { data: editedData, defaultedFields: [] } : {}),
+    ...(editedData && current.candidate.operation !== 'delete' ? { data: editedData } : {}),
     ...(selectedRecordId ? { recordId: selectedRecordId } : {}),
     ...(selectedParentContextId ? { parentContextId: selectedParentContextId } : {}),
     ...(mergedFileLinks?.length ? { fileLinks: mergedFileLinks } : {}),
@@ -229,6 +229,7 @@ export async function getReceiptDetail(
       receipt: CaptureReceipt & { id: string };
       live: {
         existsNow: boolean;
+        unavailable?: boolean;
         currentData?: Record<string, unknown>;
         currentDataCid?: string;
         changedSinceSave: boolean;
@@ -245,6 +246,7 @@ export async function getReceiptDetail(
   const receipt = { ...(record.data as unknown as CaptureReceipt), id: record.id };
   const isDelete = receipt.operation === 'delete' || (receipt.after === null && isRecord(receipt.before));
   let current: BackgroundDataRecord | undefined;
+  let readError: unknown;
   try {
     current = await host.readRecordById(
       owner,
@@ -254,7 +256,8 @@ export async function getReceiptDetail(
       undefined,
       receipt.parentContextId,
     );
-  } catch {
+  } catch (error) {
+    readError = error;
     current = undefined;
   }
   if (receipt.undoneAt) {
@@ -262,10 +265,30 @@ export async function getReceiptDetail(
       receipt,
       live: {
         existsNow: Boolean(current),
+        ...(readError ? { unavailable: true } : {}),
         ...(current ? { currentData: current.data, currentDataCid: current.dataCid } : {}),
         changedSinceSave: false,
         canUndo: false,
         reason: 'This change has already been undone.',
+      },
+    };
+  }
+  if (readError) {
+    const err = readError as { code?: unknown; status?: unknown };
+    const isPerm =
+      err.status === 401 ||
+      err.status === 403 ||
+      ['BACKGROUND_PERMISSION_REQUIRED', 'NO_DELEGATED_SESSION', 'REVOKED'].includes(String(err.code ?? ''));
+    return {
+      receipt,
+      live: {
+        existsNow: false,
+        unavailable: true,
+        changedSinceSave: false,
+        canUndo: false,
+        reason: isPerm
+          ? 'Wallet access to this collection is needed to verify the current record before undoing.'
+          : 'Unable to reach your DWN to verify the current record right now. Try again shortly.',
       },
     };
   }

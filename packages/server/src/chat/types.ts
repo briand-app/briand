@@ -3,8 +3,9 @@ import type { BackgroundDataResult } from '@briand/shared/background-data';
 import type { JobProgressStep, TurnPlanPreview } from '@briand/shared/background-jobs';
 import type { PortableFileRef } from '@briand/shared/files-protocol';
 import type { DirectoryModule } from '@briand/shared/module-directory';
+import { isRecord } from '@briand/shared/record-schema';
 import type { AssistantTurnTrace, TraceReferencedRecord, TurnPassTrace } from '@briand/shared/traces';
-import type { JobExecutionContext, JobOutcome, JobWaitError } from '../background-job-runner.js';
+import { type JobExecutionContext, type JobOutcome, JobWaitError } from '../background-job-runner.js';
 import type { BackgroundWorkspace } from '../background-workspace.js';
 import type { CaptureInput, CaptureRunOptions } from '../capture/index.js';
 import type { CodeSandboxRunner } from '../code-sandbox.js';
@@ -49,8 +50,6 @@ export interface PendingAppBuildIntent {
   publish: boolean;
   /** Keys in `state.saves` relevant to this app build intent. */
   saveKeys: string[];
-  /** Set when `app_build` ran before `records_save` in a save+build request so reconciliation happens after the pass. */
-  awaitEndOfPass?: boolean;
   /** True when this build depends on an explicit save from this turn that has not occurred yet. */
   requiresSave?: boolean;
   status: 'pending' | 'queued' | 'skipped_dismissed' | 'blocked_missing_modules' | 'failed';
@@ -93,8 +92,10 @@ export interface ChatCheckpoint {
   attachments?: AttachmentRef[];
   derivedAttachments?: DerivedAttachmentEntry[];
   generatedAttachments?: AttachmentRef[];
+  generatedImageCount?: number;
   codeRunCount?: number;
   attachmentInspectCount?: number;
+  timeoutRetries?: number;
   answer?: InferenceResult;
   answerCreatedAt?: string;
   assistantMessage?: StoredChatRecord;
@@ -184,6 +185,29 @@ export interface ChatTurnContext {
   getRecentModules(): Promise<string[]>;
   /** Upserts a referenced record into `state.referencedRecords` (capped at 40 entries). */
   recordReferenced(entry: TraceReferencedRecord): void;
+}
+
+/** Captures a `JobWaitError` into `ctx.waits` and returns a standardized tool result, rethrowing non-wait errors. */
+export function captureToolWait(
+  ctx: ChatTurnContext,
+  error: unknown,
+  message: string | ((wait: JobWaitError) => string),
+  options?: { includeResult?: boolean },
+): { result: Record<string, unknown> } {
+  if (!(error instanceof JobWaitError)) throw error;
+  ctx.waits.push(error);
+  return {
+    result: {
+      status: error.status,
+      message: typeof message === 'function' ? message(error) : message,
+      ...(options?.includeResult !== false && isRecord(error.result) ? error.result : {}),
+    },
+  };
+}
+
+/** Concatenates the user's turn message with any applied mid-flight steering notes. */
+export function userTurnText(ctx: ChatTurnContext): string {
+  return [ctx.input.text, ...(ctx.state.appliedSteerings ?? []).map(item => item.text)].filter(Boolean).join('\n');
 }
 
 /** Builds a strict JSON-schema `InferenceTool` matching the chat function-calling contract. */

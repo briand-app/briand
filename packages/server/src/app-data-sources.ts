@@ -76,12 +76,59 @@ export function expandAppSource(source: AppDataSource, params: Record<string, un
       );
   return url;
 }
-export interface AppDataSourcesOptions {
+interface AppDataSourcesOptions {
   secret: string | Uint8Array;
   dnsLookup?: DnsLookupAllFn;
   /** Test seam: returns the response after the same URL and DNS validation. */
   transport?: (url: URL, signal?: AbortSignal) => Promise<{ body: string; contentType: string; corsDirect?: boolean }>;
   now?: () => number;
+}
+
+export type CoalescedEntry<T> = { promise: Promise<T>; controller: AbortController; callers: number };
+
+export async function coalesceAbortable<T>(
+  pending: Map<string, CoalescedEntry<T>>,
+  key: string,
+  start: (signal: AbortSignal) => Promise<T>,
+  callerSignal?: AbortSignal,
+  makeAbortError: (reason: unknown) => unknown = r => r ?? new DOMException('The operation was aborted.', 'AbortError'),
+): Promise<T> {
+  if (callerSignal?.aborted) throw makeAbortError(callerSignal.reason);
+  let entry = pending.get(key);
+  if (!entry || entry.controller.signal.aborted) {
+    const controller = new AbortController();
+    const created: CoalescedEntry<T> = { controller, callers: 0, promise: undefined! };
+    created.promise = start(controller.signal).finally(() => {
+      if (pending.get(key) === created) pending.delete(key);
+    });
+    created.promise.catch(() => {});
+    pending.set(key, (entry = created));
+  }
+  entry.callers += 1;
+  let released = false;
+  const release = (aborted: boolean) => {
+    if (released) return;
+    released = true;
+    if (--entry.callers === 0 && aborted) {
+      if (pending.get(key) === entry) pending.delete(key);
+      entry.controller.abort(callerSignal?.reason);
+    }
+  };
+  let onAbort: (() => void) | undefined;
+  try {
+    if (!callerSignal) return await entry.promise;
+    return await new Promise<T>((resolve, reject) => {
+      onAbort = () => {
+        release(true);
+        reject(makeAbortError(callerSignal.reason));
+      };
+      callerSignal.addEventListener('abort', onAbort, { once: true });
+      entry.promise.then(resolve, reject);
+    });
+  } finally {
+    if (onAbort) callerSignal?.removeEventListener('abort', onAbort);
+    release(false);
+  }
 }
 /** General public-data capability, not a finance integration. The agent chooses
  * sources, probes them, and binds explicit public lookup fields. Browser apps
@@ -90,7 +137,7 @@ export class AppDataSources {
   private readonly secret: Buffer;
   private readonly now: () => number;
   private readonly cache = new Map<string, { result: AppDataSourceResult; expiresAt: number }>();
-  private readonly pending = new Map<string, Promise<AppDataSourceResult>>();
+  private readonly pending = new Map<string, CoalescedEntry<AppDataSourceResult>>();
   private readonly queue: Array<{ resolve: () => void; reject: (err: Error) => void }> = [];
   private active = 0;
   private windowStart = 0;
@@ -180,61 +227,64 @@ export class AppDataSources {
   ): Promise<AppDataSourceResult> {
     if (!isRecord(parameters)) throw new AppSourceError('Invalid lookup parameters.');
     const url = expandAppSource(source, parameters);
+    if (signal?.aborted) throw new AppSourceError('The source request was cancelled.', 499);
     const key = createHash('sha256').update(`${source.format}\0${url.href}`).digest('hex');
     const cached = this.cache.get(key);
     if (cached && cached.expiresAt > this.now()) return cached.result;
-    const existing = this.pending.get(key);
-    if (existing) return existing;
-    const operation = (async () => {
-      await this.acquireSlot(signal);
-      try {
-        if (this.now() - this.windowStart > 60_000) {
-          this.windowStart = this.now();
-          this.windowRequests = 0;
-        }
-        if (++this.windowRequests > 300)
-          throw new AppSourceError('The external data request allowance is temporarily exhausted.', 429);
-        let address: DnsResolvedAddress;
+
+    return coalesceAbortable(
+      this.pending,
+      key,
+      async sharedSignal => {
+        await this.acquireSlot(sharedSignal);
         try {
-          address = await resolveSafeAddress(url, { dnsLookup: this.options.dnsLookup, signal });
-        } catch (error) {
-          if (signal?.aborted) throw new AppSourceError('The source request was cancelled.', 499);
-          if (error instanceof EgressGuardError && (error.code === 'EGRESS_BLOCKED' || error.code === 'DNS_UNRESOLVED'))
-            throw new AppSourceError('Private and local network destinations are not allowed.', 403);
-          throw error;
-        }
-        const response = this.options.transport
-          ? await this.options.transport(url, signal)
-          : await this.fetchPinned(url, address, signal);
-        if (Buffer.byteLength(response.body) > 262_144)
-          throw new AppSourceError('The public data response is too large.', 502);
-        let data: unknown = response.body;
-        if (source.format === 'json') {
-          try {
-            data = JSON.parse(response.body);
-          } catch {
-            throw new AppSourceError('The source did not return valid JSON.', 502);
+          if (this.now() - this.windowStart > 60_000) {
+            this.windowStart = this.now();
+            this.windowRequests = 0;
           }
+          if (++this.windowRequests > 300)
+            throw new AppSourceError('The external data request allowance is temporarily exhausted.', 429);
+          let address: DnsResolvedAddress;
+          try {
+            address = await resolveSafeAddress(url, { dnsLookup: this.options.dnsLookup, signal: sharedSignal });
+          } catch (error) {
+            if (sharedSignal.aborted) throw new AppSourceError('The source request was cancelled.', 499);
+            if (
+              error instanceof EgressGuardError &&
+              (error.code === 'EGRESS_BLOCKED' || error.code === 'DNS_UNRESOLVED')
+            )
+              throw new AppSourceError('Private and local network destinations are not allowed.', 403);
+            throw error;
+          }
+          const response = this.options.transport
+            ? await this.options.transport(url, sharedSignal)
+            : await this.fetchPinned(url, address, sharedSignal);
+          if (Buffer.byteLength(response.body) > 262_144)
+            throw new AppSourceError('The public data response is too large.', 502);
+          let data: unknown = response.body;
+          if (source.format === 'json') {
+            try {
+              data = JSON.parse(response.body);
+            } catch {
+              throw new AppSourceError('The source did not return valid JSON.', 502);
+            }
+          }
+          const result: AppDataSourceResult = {
+            data,
+            fetchedAt: new Date(this.now()).toISOString(),
+            sourceUrl: url.href,
+            ...(response.corsDirect !== undefined ? { corsDirect: response.corsDirect } : {}),
+          };
+          if (this.cache.size >= 500) this.cache.delete(this.cache.keys().next().value!);
+          this.cache.set(key, { result, expiresAt: this.now() + 15 * 60_000 });
+          return result;
+        } finally {
+          this.releaseSlot();
         }
-        const result: AppDataSourceResult = {
-          data,
-          fetchedAt: new Date(this.now()).toISOString(),
-          sourceUrl: url.href,
-          ...(response.corsDirect !== undefined ? { corsDirect: response.corsDirect } : {}),
-        };
-        if (this.cache.size >= 500) this.cache.delete(this.cache.keys().next().value!);
-        this.cache.set(key, { result, expiresAt: this.now() + 15 * 60_000 });
-        return result;
-      } finally {
-        this.releaseSlot();
-      }
-    })();
-    this.pending.set(key, operation);
-    try {
-      return await operation;
-    } finally {
-      if (this.pending.get(key) === operation) this.pending.delete(key);
-    }
+      },
+      signal,
+      () => new AppSourceError('The source request was cancelled.', 499),
+    );
   }
   private fetchPinned(
     url: URL,

@@ -1,5 +1,33 @@
 import { BACKGROUND_JOB_KINDS, type BackgroundJobKind, type BackgroundSchedule } from '@briand/shared/background-jobs';
+import { isRecord } from '@briand/shared/record-schema';
+import { computeNextRoutineRunMs, normalizeTimeZone, type RoutineCadence } from '@briand/shared/routines';
+import { getRoutine } from './routines-briefings.js';
 import { BackgroundJobError, boundedText, iso, type JobLedgerContext, type JobRow } from './types.js';
+
+/**
+ * Computes the next strictly-future epoch ms for a routine schedule while preserving the
+ * original local weekday anchor on `weekly` schedules across late runs, edits, and DST changes.
+ */
+export function computeAnchoredRoutineRunMs(input: {
+  cadence: RoutineCadence;
+  hourLocal?: number;
+  timeZone?: string;
+  nowMs: number;
+  anchorMs?: number;
+}): number {
+  if (input.cadence !== 'weekly' || !input.anchorMs || !Number.isFinite(input.anchorMs)) {
+    return computeNextRoutineRunMs(input);
+  }
+  const timeZone = normalizeTimeZone(input.timeZone);
+  const weekdayFmt = new Intl.DateTimeFormat('en-US', { timeZone, weekday: 'short' });
+  const anchorDay = weekdayFmt.format(new Date(input.anchorMs));
+  let cursor = input.nowMs;
+  for (let i = 0; i < 7; i++) {
+    cursor = computeNextRoutineRunMs({ cadence: 'daily', hourLocal: input.hourLocal, timeZone, nowMs: cursor });
+    if (weekdayFmt.format(new Date(cursor)) === anchorDay) return cursor;
+  }
+  return computeNextRoutineRunMs(input);
+}
 
 export function recordOwnerActivity(ctx: JobLedgerContext, owner: string, at = ctx.now()): void {
   const clean = boundedText(owner, 'owner', 2048);
@@ -152,8 +180,20 @@ export function enqueueDueSchedules(ctx: JobLedgerContext): number {
           input: payload.input,
           idempotencyKey: `schedule:${row.id}:${row.next_run_at}`,
         });
-        // Coalesce missed refreshes into one occurrence, preserving the cadence.
-        const next = row.next_run_at + (Math.floor((now - row.next_run_at) / row.interval_ms) + 1) * row.interval_ms;
+        // Coalesce missed refreshes into one occurrence, preserving the cadence and weekly/local anchor.
+        let next = row.next_run_at + (Math.floor((now - row.next_run_at) / row.interval_ms) + 1) * row.interval_ms;
+        if (row.kind === 'routine.run' && isRecord(payload.input) && typeof payload.input.routineId === 'string') {
+          const routine = getRoutine(ctx, row.owner_did, payload.input.routineId);
+          if (routine && routine.cadence !== 'hourly' && routine.cadence !== 'every_6h') {
+            next = computeAnchoredRoutineRunMs({
+              cadence: routine.cadence,
+              hourLocal: routine.hourLocal,
+              timeZone: routine.timeZone,
+              nowMs: now,
+              anchorMs: row.next_run_at,
+            });
+          }
+        }
         ctx.db.prepare('UPDATE background_schedules SET next_run_at=?,updated_at=? WHERE id=?').run(next, now, row.id);
         enqueued++;
       } catch (error) {
@@ -165,13 +205,8 @@ export function enqueueDueSchedules(ctx: JobLedgerContext): number {
         }
         // Isolate poison/corrupt schedule rows so other owners' schedules still fire.
         ctx.db.prepare('UPDATE background_schedules SET enabled=0,updated_at=? WHERE id=?').run(now, row.id);
-        console.warn(
-          JSON.stringify({
-            event: 'job_schedule_disabled',
-            id: row.id,
-            code: error instanceof BackgroundJobError ? error.code : 'CORRUPT_SCHEDULE_ROW',
-          }),
-        );
+        const code = error instanceof BackgroundJobError ? error.code : 'CORRUPT_SCHEDULE_ROW';
+        console.warn(JSON.stringify({ event: 'job_schedule_disabled', id: row.id, code }));
       }
     }
     return enqueued;

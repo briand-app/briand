@@ -102,7 +102,7 @@ function canonicalSoftwareAttestationBytes(input: {
   nonce?: string;
 }): Uint8Array {
   const sortedPcrs = input.pcrs
-    ? Object.fromEntries(Object.entries(input.pcrs).sort(([a], [b]) => a.localeCompare(b)))
+    ? Object.fromEntries(Object.entries(input.pcrs).sort(([a], [b]) => (a < b ? -1 : a > b ? 1 : 0)))
     : null;
   return new TextEncoder().encode(
     JSON.stringify({

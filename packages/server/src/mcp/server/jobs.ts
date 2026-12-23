@@ -174,11 +174,11 @@ function requestSummary(ctx: McpServerContext, job: BackgroundJob) {
     }
     if (job.kind === 'apps.build') {
       const app = isRecord(job.result) && isRecord(job.result.app) ? job.result.app : undefined;
-      const title = typeof app?.title === 'string' && app.title.trim() ? app.title.trim() : undefined;
+      const name = typeof app?.name === 'string' && app.name.trim() ? app.name.trim() : undefined;
       const isRevision = isRecord(input) && typeof input.appId === 'string' && Boolean(input.appId.trim());
       return {
-        headline: title
-          ? `${isRevision ? 'Revise' : 'Build'} ${title}`
+        headline: name
+          ? `${isRevision ? 'Revise' : 'Build'} ${name}`
           : isRevision
             ? 'Revise personal app'
             : 'Build personal app',
@@ -186,8 +186,8 @@ function requestSummary(ctx: McpServerContext, job: BackgroundJob) {
     }
     if (job.kind === 'apps.publish') {
       const app = isRecord(job.result) && isRecord(job.result.app) ? job.result.app : undefined;
-      const title = typeof app?.title === 'string' && app.title.trim() ? app.title.trim() : undefined;
-      return { headline: title ? `Publish ${title}` : 'Publish personal app' };
+      const name = typeof app?.name === 'string' && app.name.trim() ? app.name.trim() : undefined;
+      return { headline: name ? `Publish ${name}` : 'Publish personal app' };
     }
     if (job.kind === 'module.access') {
       const moduleUri = isRecord(input) && typeof input.module === 'string' ? input.module : '';
@@ -213,11 +213,11 @@ function backgroundResponse(ctx: McpServerContext, job: BackgroundJob) {
     (job.kind === 'capture.records'
       ? records.some(row => isRecord(row) && row.status === 'saved')
       : !['module.access', 'records.read'].includes(job.kind));
-  // An app builder's ordinary question can be answered through job_respond; sharing and module proposals are owner-only in Briand.
+  // An app builder's ordinary question can be answered through job_respond; sharing approvals are owner-only in Briand.
   const isOwnerOnlyReview =
     effective.status === 'waiting_review' &&
     isRecord(effective.result) &&
-    (Array.isArray(effective.result.sharingApprovals) || isRecord(effective.result.moduleProposal));
+    Array.isArray(effective.result.sharingApprovals);
   const asked =
     !isOwnerOnlyReview &&
     effective.status === 'waiting_review' &&
@@ -359,22 +359,6 @@ export function presentJobOutcome(
   const jobResult = isRecord(visible.result) ? visible.result : undefined;
   if (effective.status === 'waiting_permission' && result && isRecord(result.permissionRequest)) {
     return { ...base, permissionRequest: result.permissionRequest };
-  }
-  if (effective.status === 'waiting_review' && result && isRecord(result.moduleProposal)) {
-    const mp = result.moduleProposal;
-    return {
-      ...base,
-      moduleProposal: {
-        proposalId: mp.proposalId,
-        revision: mp.revision,
-        ...(typeof mp.proposalHash === 'string' ? { proposalHash: mp.proposalHash } : {}),
-        ...(typeof mp.contractHash === 'string' ? { contractHash: mp.contractHash } : {}),
-        moduleUri: mp.moduleUri,
-        title: mp.title,
-        purpose: mp.purpose,
-        status: mp.status,
-      },
-    };
   }
   if (visible.kind === 'memory.propose') {
     if (visible.status === 'queued' || visible.status === 'running') {

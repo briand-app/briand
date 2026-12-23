@@ -28,7 +28,7 @@ import {
   writeFileSync,
 } from 'node:fs';
 import { createServer } from 'node:http';
-import { homedir, tmpdir } from 'node:os';
+import { homedir } from 'node:os';
 import { dirname, join, resolve } from 'node:path';
 import { spawn } from 'node:child_process';
 import { StringDecoder } from 'node:string_decoder';
@@ -65,6 +65,8 @@ const REFRESH_PROACTIVE_WINDOW_MS = 60_000;
 const REFRESH_OWNER_TIMEOUT_MS = 5_000;
 const REFRESH_WAITER_TIMEOUT_MS = 1_200;
 const LOCK_STALE_MS = 15_000;
+const OAUTH_LOGIN_TIMEOUT_MS = 5 * 60_000;
+const DCR_CLIENT_STALE_MS = 30 * 86_400_000;
 
 const DEFINITE_PRE_SEND_ERROR_CODES = new Set([
   'ENOTFOUND',
@@ -80,21 +82,21 @@ export function getStateDir(override) {
   return resolve(override || process.env.BRIAND_HOOKS_DIR || join(homedir(), '.config', 'briand-hooks'));
 }
 
+function chmodSafe(filePath, mode) {
+  try {
+    chmodSync(filePath, mode);
+  } catch {
+    /* Ignore on non-POSIX filesystems */
+  }
+}
+
 function writeSecureJsonAtomic(filePath, data) {
   mkdirSync(dirname(filePath), { recursive: true, mode: 0o700 });
   const tmpPath = `${filePath}.tmp.${process.pid}.${randomBytes(6).toString('hex')}`;
   writeFileSync(tmpPath, JSON.stringify(data, null, 2), { mode: 0o600 });
-  try {
-    chmodSync(tmpPath, 0o600);
-  } catch {
-    /* Ignore chmod failures on non-POSIX filesystems */
-  }
+  chmodSafe(tmpPath, 0o600);
   renameSync(tmpPath, filePath);
-  try {
-    chmodSync(filePath, 0o600);
-  } catch {
-    /* Ignore chmod failures on non-POSIX filesystems */
-  }
+  chmodSafe(filePath, 0o600);
 }
 
 function readJsonSafe(filePath, fallback) {
@@ -216,11 +218,7 @@ function tryAcquireFileLockOnce(lockPath, now, lockId, staleMs) {
     writeFileSync(tmpPath, JSON.stringify({ pid: process.pid, lockId, startedAt: now, expiresAt: now + staleMs }), {
       mode: 0o600,
     });
-    try {
-      chmodSync(tmpPath, 0o600);
-    } catch {
-      /* Ignore chmod failures on non-POSIX filesystems */
-    }
+    chmodSafe(tmpPath, 0o600);
     linkSync(tmpPath, lockPath);
     return { lockPath, lockId };
   } catch (err) {
@@ -855,13 +853,6 @@ function createDiskStateStore(stateDir, nowFn = Date.now) {
           state: v,
         }));
     },
-    setSession(sessionId, state, connectionKey) {
-      const key = sessionStorageKey(connectionKey, sessionId);
-      const all = readAllSessions();
-      all[key] = mergeSessionState(all[key], state);
-      writeAllSessions(all);
-      return all[key];
-    },
     async updateSessionAtomic(sessionId, updater, connectionKey) {
       const res = await withExclusiveFileLock(
         sessionsLockPath,
@@ -1156,10 +1147,12 @@ const PERMANENT_PROPOSAL_ERROR_CODES = new Set([
   'EMBEDDED_CONVERSATION_FORBIDDEN',
   'MEMORY_KIND_MISMATCH',
   'MEMORY_SLOT_MISMATCH',
+  'SOURCE_FORGOTTEN',
+  'IDEMPOTENCY_CONFLICT',
 ]);
 
 function isPermanentProposalError(err) {
-  if (err?.status === 400) return true;
+  if (err?.status === 400 || err?.status === 410) return true;
   if (typeof err?.code === 'string' && PERMANENT_PROPOSAL_ERROR_CODES.has(err.code)) return true;
   if (err?.code === 'FORBIDDEN_SCOPE' && (!err.message || /memory scope/i.test(String(err.message)))) {
     return true;
@@ -1780,22 +1773,29 @@ export function computeStatus(stateDir, nowMs = Date.now()) {
   };
 }
 
+export function buildOpenBrowserCommand(url, platform = process.platform) {
+  if (platform === 'darwin') return { cmd: 'open', args: [url] };
+  if (platform === 'win32') return { cmd: 'rundll32', args: ['url.dll,FileProtocolHandler', url] };
+  return { cmd: 'xdg-open', args: [url] };
+}
+
 function openBrowser(url) {
-  const cmd = process.platform === 'darwin' ? 'open' : process.platform === 'win32' ? 'cmd' : 'xdg-open';
-  const args = process.platform === 'win32' ? ['/c', 'start', '', url] : [url];
+  const { cmd, args } = buildOpenBrowserCommand(url);
   try {
-    const child = spawn(cmd, args, { stdio: 'ignore', detached: true });
-    child.unref();
+    spawn(cmd, args, { stdio: 'ignore', detached: true }).unref();
   } catch {
     /* User can open URL manually */
   }
 }
 
-async function runOAuthLogin(mcpUrl, scope, stateDir) {
+export async function runOAuthLogin(mcpUrl, scope, stateDir, options = {}) {
   const cleanMcpUrl = mcpUrl.replace(/\/+$/, '');
   const baseUrl = new URL(cleanMcpUrl).origin;
   const authPath = join(stateDir, 'auth.json');
   const existing = readJsonSafe(authPath, {});
+  const fetchFn = options.fetchImpl || globalThis.fetch;
+  const nowFn = options.now || Date.now;
+  const openUrlFn = options.openBrowserImpl || openBrowser;
 
   let resolveCode;
   let rejectCode;
@@ -1821,7 +1821,7 @@ async function runOAuthLogin(mcpUrl, scope, stateDir) {
     if (err || !code || state !== expectedState) {
       res.writeHead(400, { 'Content-Type': 'text/html; charset=utf-8' });
       res.end('<h1>Briand sign-in failed</h1><p>You can close this tab and try again.</p>');
-      rejectCode(new Error(err || 'Invalid OAuth callback'));
+      rejectCode(Object.assign(new Error(err || 'Invalid OAuth callback'), err ? { oauthError: err } : {}));
       return;
     }
     res.writeHead(200, { 'Content-Type': 'text/html; charset=utf-8' });
@@ -1830,13 +1830,30 @@ async function runOAuthLogin(mcpUrl, scope, stateDir) {
   });
 
   await new Promise(r => callbackServer.listen(0, '127.0.0.1', r));
-  const port = callbackServer.address().port;
-  const redirectUri = `http://127.0.0.1:${port}/callback`;
+  const redirectUri = `http://127.0.0.1:${callbackServer.address().port}/callback`;
+  const loginTimer = setTimeout(
+    () =>
+      rejectCode(Object.assign(new Error('OAuth sign-in timed out after 5 minutes.'), { code: 'OAUTH_LOGIN_TIMEOUT' })),
+    options.loginTimeoutMs ?? OAUTH_LOGIN_TIMEOUT_MS,
+  );
+  loginTimer.unref?.();
 
+  let retryFreshDcr = false;
   try {
-    let clientId = existing.mcpUrl === cleanMcpUrl ? existing.clientId : undefined;
+    const priorAt = Number.isFinite(existing.clientRegisteredAt)
+      ? existing.clientRegisteredAt
+      : Date.parse(existing.updatedAt || '') || 0;
+    const canReuse =
+      !options.forceFreshClient &&
+      existing.mcpUrl === cleanMcpUrl &&
+      Boolean(existing.clientId) &&
+      priorAt > 0 &&
+      nowFn() - priorAt <= DCR_CLIENT_STALE_MS &&
+      !existing.reconnectRequired;
+    let clientId = canReuse ? existing.clientId : undefined;
+    let clientRegisteredAt = canReuse ? priorAt : nowFn();
     if (!clientId) {
-      const regRes = await fetch(`${baseUrl}/oauth/register`, {
+      const regRes = await fetchFn(`${baseUrl}/oauth/register`, {
         method: 'POST',
         headers: { 'Content-Type': 'application/json', 'User-Agent': USER_AGENT },
         body: JSON.stringify({
@@ -1848,8 +1865,8 @@ async function runOAuthLogin(mcpUrl, scope, stateDir) {
         }),
       });
       if (!regRes.ok) throw new Error(`Dynamic client registration failed (${regRes.status}).`);
-      const reg = await regRes.json();
-      clientId = reg.client_id;
+      clientId = (await regRes.json()).client_id;
+      clientRegisteredAt = nowFn();
     }
 
     const authUrl = new URL(`${baseUrl}/oauth/authorize`);
@@ -1863,10 +1880,10 @@ async function runOAuthLogin(mcpUrl, scope, stateDir) {
     authUrl.searchParams.set('state', expectedState);
 
     console.log(`Opening Briand authorization in your browser:\n${authUrl.href}`);
-    openBrowser(authUrl.href);
+    openUrlFn(authUrl.href);
 
     const code = await codePromise;
-    const tokenRes = await fetch(`${baseUrl}/oauth/token`, {
+    const tokenRes = await fetchFn(`${baseUrl}/oauth/token`, {
       method: 'POST',
       headers: { 'Content-Type': 'application/json', 'User-Agent': USER_AGENT },
       body: JSON.stringify({
@@ -1878,7 +1895,13 @@ async function runOAuthLogin(mcpUrl, scope, stateDir) {
         resource: cleanMcpUrl,
       }),
     });
-    if (!tokenRes.ok) throw new Error(`Token exchange failed (${tokenRes.status}).`);
+    if (!tokenRes.ok) {
+      const body = await tokenRes.json().catch(() => null);
+      throw Object.assign(
+        new Error(`Token exchange failed (${tokenRes.status}).`),
+        typeof body?.error === 'string' ? { oauthError: body.error } : {},
+      );
+    }
     const tokens = await tokenRes.json();
     const claims = decodeJwtPayload(tokens.access_token);
     const lockPath = refreshLockPath(stateDir, cleanMcpUrl, clientId);
@@ -1888,6 +1911,7 @@ async function runOAuthLogin(mcpUrl, scope, stateDir) {
         writeSecureJsonAtomic(authPath, {
           mcpUrl: cleanMcpUrl,
           clientId,
+          clientRegisteredAt,
           authEpoch: randomBytes(12).toString('hex'),
           accessToken: tokens.access_token,
           refreshToken: tokens.refresh_token,
@@ -1896,10 +1920,10 @@ async function runOAuthLogin(mcpUrl, scope, stateDir) {
           connectorEntryId: claims.entry_id || '',
           grantGeneration: Number.isInteger(claims.grant_generation) ? claims.grant_generation : 1,
           reconnectRequired: false,
-          updatedAt: new Date().toISOString(),
+          updatedAt: new Date(nowFn()).toISOString(),
         });
       },
-      { waitBudgetMs: 6_000 },
+      { now: nowFn, waitBudgetMs: 6_000 },
     );
     if (!lockRes.acquired) {
       throw new Error('Could not acquire credentials lock; try again.');
@@ -1911,37 +1935,63 @@ async function runOAuthLogin(mcpUrl, scope, stateDir) {
       );
     }
     console.log('Signed in to Briand. Automatic hooks remain OFF by default until you run: briand-hooks enable');
+  } catch (err) {
+    if (!options.forceFreshClient && err?.oauthError === 'invalid_client') retryFreshDcr = true;
+    else throw err;
   } finally {
+    clearTimeout(loginTimer);
     callbackServer.close();
   }
+  if (retryFreshDcr) return runOAuthLogin(mcpUrl, scope, stateDir, { ...options, forceFreshClient: true });
 }
 
-async function readBoundedStdin(maxBytes = MAX_STDIN_BYTES, timeoutMs = 80) {
-  if (process.stdin.isTTY) return '';
+export async function readBoundedStdin(
+  maxBytes = MAX_STDIN_BYTES,
+  timeoutMs = 500,
+  stream = process.stdin,
+  maxWaitMs = Math.max(timeoutMs * 2, 1_000),
+) {
+  if (stream.isTTY) return '';
   return new Promise(resolveStdin => {
-    const chunks = [];
+    const decoder = new StringDecoder('utf8');
+    let text = '';
     let total = 0;
     let settled = false;
-    const finish = () => {
+    let idleTimer;
+    const finish = (flush = false) => {
       if (settled) return;
       settled = true;
-      clearTimeout(timer);
-      resolveStdin(Buffer.concat(chunks).toString('utf8'));
+      clearTimeout(idleTimer);
+      clearTimeout(deadlineTimer);
+      for (const [ev, fn] of handlers) stream.off(ev, fn);
+      resolveStdin(flush ? text + decoder.end() : text);
     };
-    const timer = setTimeout(finish, timeoutMs);
-    timer.unref?.();
-    process.stdin.on('data', chunk => {
-      const buf = Buffer.isBuffer(chunk) ? chunk : Buffer.from(String(chunk), 'utf8');
-      if (total + buf.length <= maxBytes) {
-        chunks.push(buf);
-        total += buf.length;
-      } else {
-        chunks.push(buf.subarray(0, Math.max(0, maxBytes - total)));
-        finish();
-      }
-    });
-    process.stdin.on('end', finish);
-    process.stdin.on('error', finish);
+    const armIdle = () => {
+      clearTimeout(idleTimer);
+      idleTimer = setTimeout(() => finish(false), timeoutMs);
+      idleTimer.unref?.();
+    };
+    const deadlineTimer = setTimeout(() => finish(false), maxWaitMs);
+    deadlineTimer.unref?.();
+    const handlers = [
+      [
+        'data',
+        chunk => {
+          const buf = Buffer.isBuffer(chunk) ? chunk : Buffer.from(String(chunk), 'utf8');
+          const take = Math.min(buf.length, Math.max(0, maxBytes - total));
+          if (take > 0) {
+            text += decoder.write(take < buf.length ? buf.subarray(0, take) : buf);
+            total += take;
+          }
+          if (take < buf.length) finish(false);
+          else armIdle();
+        },
+      ],
+      ['end', () => finish(true)],
+      ['error', () => finish(false)],
+    ];
+    armIdle();
+    for (const [ev, fn] of handlers) stream.on(ev, fn);
   });
 }
 
@@ -2039,13 +2089,11 @@ export async function runCli(args = process.argv.slice(2)) {
       const config = readJsonSafe(configPath, { enabled: false });
       const enabled = config.enabled === true || process.env.BRIAND_HOOKS_ENABLED === '1';
       if (enabled && existsSync(authPath)) {
-        const tmpFile = join(tmpdir(), `briand-session-end-${randomBytes(12).toString('hex')}.json`);
+        mkdirSync(stateDir, { recursive: true, mode: 0o700 });
+        chmodSafe(stateDir, 0o700);
+        const tmpFile = join(stateDir, `session-end-${randomBytes(12).toString('hex')}.json`);
         writeFileSync(tmpFile, rawInput || '{}', { mode: 0o600 });
-        try {
-          chmodSync(tmpFile, 0o600);
-        } catch {
-          /* Ignore on non-POSIX */
-        }
+        chmodSafe(tmpFile, 0o600);
         const scriptPath = fileURLToPath(import.meta.url);
         const workerArgs = [scriptPath, 'hook', 'SessionEnd', '--worker', tmpFile];
         if (flag('--state-dir')) workerArgs.push('--state-dir', stateDir);

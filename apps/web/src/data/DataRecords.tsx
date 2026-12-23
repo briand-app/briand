@@ -1,4 +1,4 @@
-import { useEffect, useState } from 'react';
+import { useCallback, useEffect, useRef, useState } from 'react';
 import { ChevronRight, Download, LoaderCircle } from 'lucide-react';
 import { BRIAND_PROTOCOL_URI } from '@briand/shared/briand-protocol';
 import { FILES_PROTOCOL_URI, isSafeInlineImageMime } from '@briand/shared/files-protocol';
@@ -125,36 +125,51 @@ function Collection({
   useEffect(() => {
     if (!hasAccess || denied) return;
     let active = true;
+    let loadSeq = 0;
     const load = async () => {
+      const seq = ++loadSeq;
       try {
-        let result: Page;
-        if (local) {
-          const records: Row[] = [];
-          let cursor: string | undefined;
-          for (let i = 0; i < pages; i++) {
-            const next = await browserProtocols.records(detail.id, {
-              path,
-              limit: 100,
-              ...(parentContextId ? { parentContextId } : {}),
-              ...(cursor ? { cursor } : {}),
-            });
-            if (!active) return;
-            records.push(...next.records);
-            cursor = next.nextCursor;
-            if (!cursor) break;
+        const records: Row[] = [];
+        let cursor: string | undefined;
+        const seenCursors = new Set<string>();
+        for (let i = 0; i < pages; i++) {
+          const next = local
+            ? await browserProtocols.records(detail.id, {
+                path,
+                limit: 100,
+                ...(parentContextId ? { parentContextId } : {}),
+                ...(cursor ? { cursor } : {}),
+              })
+            : await backgroundApi<Page>(
+                `/records?${new URLSearchParams({
+                  module: detail.protocol,
+                  path,
+                  ...(parentContextId ? { parentContextId } : {}),
+                  ...(cursor ? { cursor } : {}),
+                })}`,
+              );
+          if (!active || seq !== loadSeq) return;
+          records.push(...next.records);
+          cursor = next.nextCursor;
+          if (!cursor || seenCursors.has(cursor)) {
+            cursor = undefined;
+            break;
           }
-          result = { records, nextCursor: cursor };
-        } else {
-          const query = new URLSearchParams({ module: detail.protocol, path });
-          if (parentContextId) query.set('parentContextId', parentContextId);
-          result = await backgroundApi<Page>('/records?' + query.toString());
+          seenCursors.add(cursor);
         }
-        if (active) {
+        const seenIds = new Set<string>();
+        const result: Page = {
+          records: local
+            ? records
+            : records.filter(row => (seenIds.has(row.id) ? false : Boolean(seenIds.add(row.id)))),
+          nextCursor: cursor,
+        };
+        if (active && seq === loadSeq) {
           setPage(result);
           setError('');
         }
       } catch (problem) {
-        if (!active) return;
+        if (!active || seq !== loadSeq) return;
         setPage(undefined);
         if ([401, 403].includes(Number((problem as { status?: number })?.status))) {
           setDenied(true);
@@ -350,23 +365,29 @@ function linkedFileRefs(data: unknown): LinkedFileRef[] {
   return refs;
 }
 
+type LinkedMediaItem = { recordId: string; filename: string; mimeType: string; url: string; inlineImage: boolean };
+
 function LinkedAttachmentGallery({ owner, refs }: { owner: string; refs: readonly LinkedFileRef[] }) {
-  const [items, setItems] = useState<
-    Array<{ recordId: string; filename: string; mimeType: string; url: string; inlineImage: boolean }>
-  >([]);
+  const [items, setItems] = useState<LinkedMediaItem[]>([]);
+  const renderedUrlsRef = useRef<string[]>([]);
+
+  useEffect(() => {
+    const keep = new Set(items.map(item => item.url));
+    for (const prev of renderedUrlsRef.current) if (!keep.has(prev)) URL.revokeObjectURL(prev);
+    renderedUrlsRef.current = [...keep];
+  }, [items]);
+  useEffect(() => () => renderedUrlsRef.current.splice(0).forEach(url => URL.revokeObjectURL(url)), []);
+
+  const refsKey = refs.map(r => `${r.kind}:${r.recordId}`).join(',');
   useEffect(() => {
     let active = true;
+    let committed = false;
     const controller = new AbortController();
     const createdUrls: string[] = [];
+    const revokeCreated = () => createdUrls.splice(0).forEach(url => URL.revokeObjectURL(url));
     void (async () => {
       try {
-        const loaded: Array<{
-          recordId: string;
-          filename: string;
-          mimeType: string;
-          url: string;
-          inlineImage: boolean;
-        }> = [];
+        const loaded: LinkedMediaItem[] = [];
         for (const ref of refs) {
           if (!active) break;
           try {
@@ -385,17 +406,20 @@ function LinkedAttachmentGallery({ owner, refs }: { owner: string; refs: readonl
             // Skip unavailable, unauthorized, or deleted file references cleanly.
           }
         }
-        if (active) setItems(loaded);
+        if (active) {
+          committed = true;
+          setItems(loaded);
+        } else revokeCreated();
       } catch {
-        // Ignore unauthorized or offline reads here.
+        revokeCreated();
       }
     })();
     return () => {
       active = false;
       controller.abort();
-      for (const url of createdUrls) URL.revokeObjectURL(url);
+      if (!committed) revokeCreated();
     };
-  }, [owner, refs.map(r => `${r.kind}:${r.recordId}`).join(',')]);
+  }, [owner, refsKey]);
 
   if (!items.length) return null;
   return (
@@ -578,9 +602,9 @@ export default function DataRecords({
       active = false;
     };
   }, [detail]);
-  const handleResolved = (found: boolean) => {
+  const handleResolved = useCallback((found: boolean) => {
     setCitationState(prev => (found ? 'found' : prev === 'found' ? 'found' : 'missing'));
-  };
+  }, []);
   if (error)
     return (
       <p className="background-error" role="alert">

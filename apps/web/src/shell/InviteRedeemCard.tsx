@@ -209,9 +209,6 @@ export function InviteRedeemCard({
         }
         setPreview(checked.preview);
         setCheckedCode(checked.code);
-        if (checked.preview.credits + savedChangeCredits >= 4 && !compact) {
-          claimedCode = checked.code;
-        }
       }
 
       const selectedMode: BriandAllocationMode =

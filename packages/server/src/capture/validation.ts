@@ -136,13 +136,6 @@ function validateCandidate(candidate: unknown): void {
       false,
     );
   if (
-    candidate.defaultedFields !== undefined &&
-    (!Array.isArray(candidate.defaultedFields) ||
-      candidate.defaultedFields.length > 20 ||
-      candidate.defaultedFields.some(field => typeof field !== 'string' || !Object.hasOwn(candidate.data, field)))
-  )
-    throw new JobExecutionError('INVALID_CAPTURE', 'Default fields must name supplied record fields.', false);
-  if (
     candidate.expectedDataCid !== undefined &&
     (typeof candidate.expectedDataCid !== 'string' ||
       !candidate.expectedDataCid.trim() ||

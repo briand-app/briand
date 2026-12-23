@@ -491,12 +491,6 @@ export function createMcpRequestDispatcher(deps: McpDispatcherDeps): McpRequestD
   const { oauthIssuer, registry, http } = deps;
 
   return async (req, res, token, baseUrl) => {
-    if (!http.applyMcpCorsAndCheckOrigin(req, res)) {
-      return res.status(403).json({
-        error: 'invalid_origin',
-        error_description: 'Request Origin is not allowed for MCP requests.',
-      });
-    }
     const expectedResource = `${baseUrl}/mcp`;
     const { claims, connectorEntry } = await oauthIssuer.verifyAccessToken(token, expectedResource);
     http.checkMcpRateLimit(`mcp-conn:${connectorEntry.entryId}`, 120);

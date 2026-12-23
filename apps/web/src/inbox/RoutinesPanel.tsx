@@ -1,11 +1,12 @@
-import { useCallback, useEffect, useState, type FormEvent } from 'react';
-import ReactMarkdown from 'react-markdown';
-import remarkGfm from 'remark-gfm';
+import { useCallback, useEffect, useRef, useState, type FormEvent } from 'react';
 import { Bell, Check, Clock, ExternalLink, LoaderCircle, Play, Plus, Trash2 } from 'lucide-react';
 import type { RoutineBriefing, RoutineCadence, RoutineDefinition, RoutineKind } from '@briand/shared/routines';
+import { safeWebSourceUrl } from '@briand/shared/web-sources';
 import { backgroundApi } from '../background-client';
 import { watchChanges } from '../change-stream';
+import { browserData } from '../enbox-client';
 import { fetchPushConfig, getPushPermissionState, isWebPushSupported, subscribeToWebPush } from '../push-client';
+import { MarkdownContent } from '../shared/markdown';
 import { errorText } from '../shared/ui';
 import './activity.css';
 
@@ -67,66 +68,122 @@ export function RoutinesPanel({
   const [pushBusy, setPushBusy] = useState(false);
   const [pushNotice, setPushNotice] = useState('');
 
+  const mountedRef = useRef(true);
+  const ownerRef = useRef(ownerDid);
+  ownerRef.current = ownerDid;
+  const loadGenRef = useRef(0);
+  const aliveOwner = useCallback(
+    (expected: string | undefined) =>
+      Boolean(
+        expected && mountedRef.current && ownerRef.current === expected && browserData.getSnapshot().did === expected,
+      ),
+    [],
+  );
+
+  useEffect(() => {
+    mountedRef.current = true;
+    return () => {
+      mountedRef.current = false;
+      loadGenRef.current++;
+    };
+  }, []);
+
   const load = useCallback(async () => {
     if (!connected || !ownerDid) return;
+    const expected = ownerDid;
+    const gen = ++loadGenRef.current;
+    const isCurrent = () => loadGenRef.current === gen && aliveOwner(expected);
     try {
       const res = await backgroundApi<{
         routines: RoutineDefinition[];
         briefings: RoutineBriefing[];
         unreadCount: number;
       }>('/routines');
+      if (!isCurrent()) return;
       setRoutines(res.routines);
       setBriefings(res.briefings);
       onUnreadChange?.(res.unreadCount);
       setError('');
     } catch (err) {
-      setError(errorText(err));
+      if (isCurrent()) setError(errorText(err));
     } finally {
-      setLoading(false);
+      if (isCurrent()) setLoading(false);
     }
-  }, [connected, ownerDid, onUnreadChange]);
+  }, [connected, ownerDid, onUnreadChange, aliveOwner]);
 
   useEffect(() => {
+    loadGenRef.current++;
+    setRoutines([]);
+    setBriefings([]);
+    setError('');
+    setPushVapidKey('');
+    setPushCount(0);
+    setPushNotice('');
+    setBusy('');
+    setPushBusy(false);
     if (!connected || !ownerDid) {
       setLoading(false);
       return;
     }
+    setLoading(true);
+    let active = true;
     void load();
     void fetchPushConfig()
       .then(cfg => {
+        if (!active || !aliveOwner(ownerDid)) return;
         setPushVapidKey(cfg.vapidPublicKey);
         setPushCount(cfg.subscriptions.length);
       })
       .catch(() => {});
-    return watchChanges(ownerDid, 'routines', () => {
-      void load();
+    const unwatch = watchChanges(ownerDid, 'routines', () => {
+      if (active && aliveOwner(ownerDid)) void load();
     });
-  }, [connected, ownerDid, load]);
+    return () => {
+      active = false;
+      unwatch();
+    };
+  }, [connected, ownerDid, load, aliveOwner]);
 
   const showPushBanner =
     isWebPushSupported() && getPushPermissionState() !== 'denied' && Boolean(pushVapidKey) && pushCount === 0;
 
   async function enablePush() {
-    if (!pushVapidKey) return;
+    const expected = ownerDid;
+    if (!pushVapidKey || !aliveOwner(expected)) return;
     setPushBusy(true);
     setError('');
     setPushNotice('');
     try {
       await subscribeToWebPush(pushVapidKey);
+      if (!aliveOwner(expected)) return;
       setPushCount(1);
       setPushNotice('Notifications enabled for this device.');
     } catch (err) {
-      setError(errorText(err));
+      if (aliveOwner(expected)) setError(errorText(err));
     } finally {
-      setPushBusy(false);
+      if (mountedRef.current && ownerRef.current === expected) setPushBusy(false);
     }
   }
 
-  async function createRoutine(event: FormEvent) {
-    event.preventDefault();
-    setBusy('create');
+  async function act(key: string, work: () => Promise<unknown>) {
+    const expected = ownerDid;
+    if (!aliveOwner(expected)) return;
+    setBusy(key);
     setError('');
     try {
+      await work();
+      if (aliveOwner(expected)) await load();
+    } catch (err) {
+      if (aliveOwner(expected)) setError(errorText(err));
+    } finally {
+      if (mountedRef.current && ownerRef.current === expected) setBusy('');
+    }
+  }
+
+  function createRoutine(event: FormEvent) {
+    event.preventDefault();
+    const expected = ownerDid;
+    return act('create', async () => {
       await backgroundApi('/routines', {
         method: 'POST',
         body: JSON.stringify({
@@ -143,28 +200,11 @@ export function RoutinesPanel({
           enabled: true,
         }),
       });
+      if (!aliveOwner(expected)) return;
       setName('');
       setPrompt('');
       setCreating(false);
-      await load();
-    } catch (err) {
-      setError(errorText(err));
-    } finally {
-      setBusy('');
-    }
-  }
-
-  async function act(key: string, work: () => Promise<unknown>) {
-    setBusy(key);
-    setError('');
-    try {
-      await work();
-      await load();
-    } catch (err) {
-      setError(errorText(err));
-    } finally {
-      setBusy('');
-    }
+    });
   }
 
   return (
@@ -211,65 +251,71 @@ export function RoutinesPanel({
           </p>
         ) : (
           <div className="background-job-list">
-            {briefings.map(brief => (
-              <article className={`routine-briefing-card${brief.readAt ? '' : ' is-unread'}`} key={brief.id}>
-                <header className="routine-briefing-header">
-                  <div>
-                    <span className={`background-status${brief.kind === 'watch' ? ' is-watch' : ''}`}>
-                      {brief.kind === 'watch' ? 'Watch alert' : 'Briefing'}
-                    </span>
-                    {!brief.readAt && <span className="routine-unread-dot" aria-label="Unread" />}
-                    <h3>{brief.headline}</h3>
-                    <small>
-                      {brief.routineName} · {new Date(brief.createdAt).toLocaleString()}
-                    </small>
-                  </div>
-                  <div className="job-actions">
-                    {!brief.readAt && (
+            {briefings.map(brief => {
+              const sources = (brief.sources ?? []).slice(0, 6).flatMap(src => {
+                const url = safeWebSourceUrl(src.url);
+                return url ? [{ title: src.title, url }] : [];
+              });
+              return (
+                <article className={`routine-briefing-card${brief.readAt ? '' : ' is-unread'}`} key={brief.id}>
+                  <header className="routine-briefing-header">
+                    <div>
+                      <span className={`background-status${brief.kind === 'watch' ? ' is-watch' : ''}`}>
+                        {brief.kind === 'watch' ? 'Watch alert' : 'Briefing'}
+                      </span>
+                      {!brief.readAt && <span className="routine-unread-dot" aria-label="Unread" />}
+                      <h3>{brief.headline}</h3>
+                      <small>
+                        {brief.routineName} · {new Date(brief.createdAt).toLocaleString()}
+                      </small>
+                    </div>
+                    <div className="job-actions">
+                      {!brief.readAt && (
+                        <button
+                          type="button"
+                          className="button secondary small"
+                          disabled={!!busy}
+                          onClick={() =>
+                            void act(`read:${brief.id}`, () =>
+                              backgroundApi(`/briefings/${encodeURIComponent(brief.id)}/read`, { method: 'POST' }),
+                            )
+                          }
+                        >
+                          <Check size={13} /> Mark read
+                        </button>
+                      )}
                       <button
                         type="button"
-                        className="button secondary small"
+                        className="icon-button"
+                        aria-label={`Dismiss ${brief.headline}`}
                         disabled={!!busy}
                         onClick={() =>
-                          void act(`read:${brief.id}`, () =>
-                            backgroundApi(`/briefings/${encodeURIComponent(brief.id)}/read`, { method: 'POST' }),
+                          void act(`del-b:${brief.id}`, () =>
+                            backgroundApi(`/briefings/${encodeURIComponent(brief.id)}`, { method: 'DELETE' }),
                           )
                         }
                       >
-                        <Check size={13} /> Mark read
+                        <Trash2 size={14} />
                       </button>
-                    )}
-                    <button
-                      type="button"
-                      className="icon-button"
-                      aria-label={`Dismiss ${brief.headline}`}
-                      disabled={!!busy}
-                      onClick={() =>
-                        void act(`del-b:${brief.id}`, () =>
-                          backgroundApi(`/briefings/${encodeURIComponent(brief.id)}`, { method: 'DELETE' }),
-                        )
-                      }
-                    >
-                      <Trash2 size={14} />
-                    </button>
+                    </div>
+                  </header>
+                  <div className="routine-briefing-body">
+                    <MarkdownContent>{brief.markdown}</MarkdownContent>
                   </div>
-                </header>
-                <div className="routine-briefing-body">
-                  <ReactMarkdown remarkPlugins={[remarkGfm]}>{brief.markdown}</ReactMarkdown>
-                </div>
-                {brief.sources && brief.sources.length > 0 && (
-                  <ul className="routine-sources">
-                    {brief.sources.slice(0, 6).map(src => (
-                      <li key={src.url}>
-                        <a href={src.url} target="_blank" rel="noopener noreferrer">
-                          {src.title} <ExternalLink size={11} />
-                        </a>
-                      </li>
-                    ))}
-                  </ul>
-                )}
-              </article>
-            ))}
+                  {sources.length > 0 && (
+                    <ul className="routine-sources">
+                      {sources.map(src => (
+                        <li key={src.url}>
+                          <a href={src.url} target="_blank" rel="noopener noreferrer">
+                            {src.title} <ExternalLink size={11} />
+                          </a>
+                        </li>
+                      ))}
+                    </ul>
+                  )}
+                </article>
+              );
+            })}
           </div>
         )}
       </section>

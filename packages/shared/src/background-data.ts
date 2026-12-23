@@ -70,6 +70,46 @@ export type BackgroundDataOperation = (
     }
 ) & { sourceJobId?: string };
 
+export type BackgroundDataOperationName = BackgroundDataOperation['operation'];
+export type BackgroundDataOperationKind = 'read' | 'write' | 'delete' | 'control';
+export type BackgroundDataOperationMeta = Readonly<{
+  readOnly: boolean;
+  kind: BackgroundDataOperationKind;
+  retryWithBackupSession: boolean;
+}>;
+
+const OP_KINDS = {
+  control: ['status', 'check-access'],
+  read: ['query', 'exists', 'read-record', 'attachment', 'read-file', 'notebook-read', 'session-snapshots'],
+  write: ['commit', 'write-attachment', 'write-file', 'promote-attachment-to-file', 'notebook-write'],
+  delete: ['delete'],
+} as const satisfies Record<BackgroundDataOperationKind, readonly BackgroundDataOperationName[]>;
+type CoveredOp =
+  Exclude<BackgroundDataOperationName, (typeof OP_KINDS)[BackgroundDataOperationKind][number]> extends never
+    ? BackgroundDataOperationName
+    : never;
+
+/** Canonical per-operation metadata shared across worker, outbox, coordinator, and workspace layers. */
+export const BACKGROUND_DATA_OPERATION_META = Object.fromEntries(
+  (Object.entries(OP_KINDS) as [BackgroundDataOperationKind, readonly BackgroundDataOperationName[]][]).flatMap(
+    ([kind, ops]) => {
+      const m: BackgroundDataOperationMeta = {
+        readOnly: kind === 'control' || kind === 'read',
+        kind,
+        retryWithBackupSession: kind === 'read',
+      };
+      return ops.map(op => [op, m]);
+    },
+  ),
+) as Readonly<Record<CoveredOp, BackgroundDataOperationMeta>>;
+
+export const getBackgroundDataOperationMeta = (
+  op: BackgroundDataOperation | BackgroundDataOperationName,
+): BackgroundDataOperationMeta => BACKGROUND_DATA_OPERATION_META[typeof op === 'string' ? op : op.operation];
+
+export const isReadOnlyBackgroundOperation = (op: BackgroundDataOperation | BackgroundDataOperationName): boolean =>
+  getBackgroundDataOperationMeta(op).readOnly;
+
 export interface BackgroundDataRecord {
   id: string;
   module: string;

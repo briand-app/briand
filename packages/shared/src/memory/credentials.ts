@@ -198,8 +198,6 @@ function scrubSecretValue(value: unknown, depth: number): unknown {
   if (Array.isArray(value)) {
     const cleaned: unknown[] = [];
     for (const item of value) {
-      if (typeof item === 'string' && detectCredentialLeak(item).leaked) continue;
-      if (isPrivateJwkObject(item)) continue;
       const scrubbed = scrubSecretValue(item, depth + 1);
       if (scrubbed !== undefined) cleaned.push(scrubbed);
     }
@@ -218,8 +216,6 @@ function scrubSecretFieldsInternal(data: Record<string, unknown>, depth: number)
   for (const [key, value] of Object.entries(data)) {
     if (DANGEROUS_OBJECT_KEYS.has(key)) continue;
     if (isSecretFieldKey(key)) continue;
-    if (typeof value === 'string' && detectCredentialLeak(value).leaked) continue;
-    if (isPrivateJwkObject(value)) continue;
     const scrubbed = scrubSecretValue(value, depth);
     if (scrubbed !== undefined) out[key] = scrubbed;
   }

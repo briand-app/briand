@@ -1,15 +1,10 @@
-import { randomBytes } from 'node:crypto';
 import type { ConnectorMemoryScope } from '@briand/shared/capability-contract';
 import type { Router } from 'express';
 import { EntitlementError } from '../../entitlement-ledger.js';
 import { OAuthEnrollmentError } from '../../wallet-oauth/connect-controller.js';
 import { WalletConnectError } from '../../wallet-oauth/wallet-transactions.js';
-import {
-  buildUpgradePrefillScopes,
-  formatRedirectHost,
-  renderOAuthAuthorizeHtml,
-  renderOAuthUpgradeConfirmHtml,
-} from '../oauth-consent-pages.js';
+import { renderOAuthUpgradeConfirmHtml } from '../consent/pages.js';
+import { buildUpgradePrefillScopes, formatRedirectHost } from '../consent/scopes.js';
 import {
   checkAuthorizePopupOrigin,
   computeUpgradeSelections,
@@ -17,6 +12,7 @@ import {
   handleVerifyError,
   type OAuthBrowserAuthorizeDeps,
   parseAuthorizeQuery,
+  sendAuthorizeHtmlPage,
   sendAuthorizedCodeResponse,
   setAuthorizeHtmlHeaders,
   tryRenderConfirmInvalidScope,
@@ -101,32 +97,15 @@ function registerAuthorizeGetRoute(oauthRouter: Router, deps: OAuthBrowserAuthor
         setConsentSessionCookie(res, created.transactionId, created.browserConsent.browserNonce, secureCookie);
       }
 
-      const cspNonce = randomBytes(16).toString('base64');
-      setAuthorizeHtmlHeaders(res, parsed.redirectUri, cspNonce);
-      return res
-        .status(200)
-        .type('html')
-        .send(
-          renderOAuthAuthorizeHtml({
-            transactionId: created.transactionId,
-            displayName: parsed.client.displayName,
-            verifiedOrigin: parsed.client.verifiedOrigin,
-            redirectUri: parsed.redirectUri,
-            allLoopbackRedirects: isAllLoopbackRedirects(parsed.client.redirectUris),
-            walletUri: created.connectUri,
-            walletOrigin: oauthIssuer.walletTransactions.walletOrigin,
-            requestedScopes: parsed.requestedScopes,
-            ...(activeExisting
-              ? {
-                  isUpgrade: true,
-                  existingScopes: activeExisting.grantedScopes ?? [],
-                  existingMemoryScopes: activeExisting.allowedMemoryScopes,
-                }
-              : {}),
-            cspNonce,
-            ...(created.browserConsent ? { consentCsrf: created.browserConsent.csrfToken } : {}),
-          }),
-        );
+      return sendAuthorizeHtmlPage(res, oauthIssuer, {
+        transactionId: created.transactionId,
+        client: parsed.client,
+        redirectUri: parsed.redirectUri,
+        walletUri: created.connectUri,
+        requestedScopes: parsed.requestedScopes,
+        activeExisting,
+        consentCsrf: created.browserConsent?.csrfToken,
+      });
     } catch (err) {
       if (
         !wantsJson &&

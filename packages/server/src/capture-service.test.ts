@@ -1204,6 +1204,52 @@ test('CaptureService batches multi-record safety checks into 1 call, honors preV
       Array.isArray(badReview.validationIssues) && badReview.validationIssues.length >= 1,
       'validationIssues persisted on CaptureReview',
     );
+
+    // 5. precheckBatchSafety skips review-required/uncertain candidates, and pending child reviews preserve requireReview.
+    safetyCalls.length = 0;
+    const enqueueWait = async (key: string, text: string, cands: Record<string, unknown>[]) => {
+      const input = {
+        source: 'site',
+        sourceId: key,
+        text,
+        candidates: cands.map(x => ({ excerpt: text, confidence: 0.99, ...x })),
+      };
+      const j = ledger.enqueue({ ownerDid: owner, kind: 'capture.records', title: key, idempotencyKey: key, input });
+      runner.tick();
+      await until(() => ledger.get(owner, j.id).status === 'waiting_review');
+      return j;
+    };
+    await enqueueWait('p2-skip', 'Save blurry holdings.', [
+      {
+        module: PRIVATE_HOLDINGS_URI,
+        path: 'holding',
+        data: { symbol: 'B1', status: 'watching' },
+        requireReview: true,
+      },
+      {
+        module: PRIVATE_HOLDINGS_URI,
+        path: 'holding',
+        data: { symbol: 'B2', status: 'watching' },
+        uncertainFields: [{ field: 'symbol', reason: 'blurry' }],
+      },
+    ]);
+    assert.equal(safetyCalls.length, 0);
+    const W = CANONICAL_STOCKS_PROTOCOL_URI;
+    const jChild = await enqueueWait('p2-child', 'Create Growth watchlist with NVDA.', [
+      { key: 'wl', module: W, path: 'watchlist', data: { name: 'Growth' }, requireReview: true },
+      {
+        parentKey: 'wl',
+        module: W,
+        path: 'watchlist/stock',
+        data: { symbol: 'NVDA', state: 'watching' },
+        requireReview: true,
+      },
+    ]);
+    const childRev = (await capture.reviews(owner)).find(
+      r => r.jobId === jChild.id && r.candidate.path === 'watchlist/stock',
+    );
+    assert.equal(childRev?.candidate.requireReview, true);
+    assert.match(childRev?.reason ?? '', /Confirm this edit/i);
   } finally {
     await env.cleanup();
   }
@@ -1800,5 +1846,38 @@ test('Batch 1 connector-records: allows files/v1 metadata path only (rejects fil
     assert.ok(ids.includes('task-004'), `semantic hit at row #5 must also be included: ${ids}`);
   } finally {
     await env.cleanup();
+  }
+});
+
+test('P2 regressions: getReceiptDetail surfaces DWN/403 read errors as unavailable with canUndo: false', async () => {
+  const [TASKS, owner] = [findModule('tasks')!.bundle.definition.module, 'did:dht:cap-p2'];
+  let readErr: Error | undefined;
+  const mkR = (id: string, opId: string, op: string, body: string): BackgroundDataRecord =>
+    JSON.parse(
+      `{"id":"${id}","module":"${BRIAND_PROTOCOL_URI}","path":"receipt","dataCid":"c-${id}","createdAt":"2026-12-01T00:00:00Z","updatedAt":"2026-12-01T00:00:00Z","data":{"schemaVersion":1,"operationId":"${opId}","module":"${TASKS}","path":"task","recordId":"r-${id}","operation":"${op}","createdAt":"2026-12-01T00:00:00Z","evidence":{"source":"site","sourceId":"s","excerpt":"x"},${body}}}`,
+    );
+  const recs = [
+    mkR('w', 'op-w', 'create', '"after":{"title":"Rent","state":"todo"}'),
+    mkR('d', 'op-d', 'delete', '"before":{"title":"Old","state":"todo"}'),
+  ];
+  const cap = new CaptureService({
+    data: async (_o, op) =>
+      op.operation === 'query' && op.path === 'receipt'
+        ? { records: recs }
+        : op.operation === 'read-record' && readErr
+          ? Promise.reject(readErr)
+          : { records: [] },
+  });
+  for (const [opId, code, status, re] of [
+    ['op-w', 'DWN_UNAVAILABLE', 503, /Unable to reach your DWN/i],
+    ['op-d', 'BACKGROUND_PERMISSION_REQUIRED', 403, /Wallet access/i],
+  ] as const) {
+    readErr = Object.assign(new Error(code), { code, status });
+    const d = await cap.receiptDetail(owner, opId);
+    assert.deepEqual(
+      [d?.live.unavailable, d?.live.existsNow, d?.live.changedSinceSave, d?.live.canUndo],
+      [true, false, false, false],
+    );
+    assert.match(d?.live.reason ?? '', re);
   }
 });

@@ -109,37 +109,38 @@ export function requestedPublication(text: string): boolean {
   });
 }
 
+const APP_TARGET_NOUN_PAT =
+  '(?:app|apps|dapp|dapps|micro-dapp|micro-dapps|microapp|microapps|mini-app|mini\\s+app|web\\s+app|webapp|dashboard|dashboards|tracker|trackers|viewer|viewers|website|websites|application|applications|tool|tools|kanban|board|boards|workspace|workspaces|interface|interfaces|portal|portals|ui|uis)';
+const APP_INTERACTIVE_TARGET_PAT =
+  '(?:(?:interactive|live|personal|custom|standalone|web)\\s+(?:[\\w-]+\\s+){0,2}(?:maps?|calendars?|agendas?|planners?|explorers?|visualizers?|managers?|gallery|galleries|organizers?|showcases?|schedules?|itinerary|itineraries)|explorers?|visualizers?|gallery|galleries|showcases?)';
+const APP_TARGET_NOUN_RE = new RegExp(`\\b${APP_TARGET_NOUN_PAT}\\b`, 'i');
+const APP_INTERACTIVE_TARGET_RE = new RegExp(`\\b${APP_INTERACTIVE_TARGET_PAT}\\b`, 'i');
+const NEGATED_APP_BUILD_RE = new RegExp(
+  `\\b(?:do not|don['’]t|never|without|avoid)\\s+(?:\\w+\\s+){0,2}(?:build\\w*|creat\\w*|mak\\w*|generat\\w*)\\s+(?:(?:me|us)\\s+)?(?:(?:a|an|the|any|another|new|my|our)\\s+)?(?:(?:[\\w-]+\\s+){0,2}${APP_TARGET_NOUN_PAT}|${APP_INTERACTIVE_TARGET_PAT}|(?:one|anything)(?=\\s*(?:$|[.!?,;]|for\\b|yet\\b|now\\b|please\\b))|it(?=\\s*(?:$|[.!?,;]|yet\\b|now\\b|please\\b)))\\b`,
+  'i',
+);
+const APP_COMMAND_RE =
+  /(?:^|[.!?;,]\s*|\b(?:and|then)\s+)(?:please\s+)?(?:(?:could|can|will|would)\s+(?:you|we)(?:\s+please)?\s+|I\s+(?:want|need|would\s+like)\s+(?:you\s+)?to\s+|(?:let['’]s|we\s+should)\s+)?(?:make|build|create|generate|design|turn|convert|craft|spin\s+up|put\s+together|give me|show me|I(?:['’]d like| want| need| would like))\b/gi;
+
 export function requestedAppChange(text: string, revising: boolean, hasAppContext: boolean): boolean {
   const request = text.trim().replace(/^(?:yes|sure|okay|ok)[,!.]?\s+/i, '');
-  if (/\b(?:do not|don['’]t|never|without|avoid)\s+(?:\w+\s+){0,3}(?:build\w*|creat\w*|mak\w*)\b/i.test(request))
-    return false;
-  const command =
-    /(?:^|[.!?;]\s*|\b(?:and|then)\s+)(?:please\s+)?(?:(?:could|can|will|would)\s+(?:you|we)(?:\s+please)?\s+|I\s+(?:want|need|would\s+like)\s+(?:you\s+)?to\s+|(?:let['’]s|we\s+should)\s+)?(?:make|build|create|generate|design|turn|convert|craft|spin\s+up|put\s+together|give me|show me|I(?:['’]d like| want| need| would like))\b/i.exec(
-      request,
-    );
-  if (command) {
-    const target = request.slice(command.index + command[0].length);
-    const isDisplayOnlyCommand = /\b(?:give|show)\s+me\b/i.test(command[0]);
-    if (
-      /\b(?:app|apps|dapp|dapps|micro-dapp|micro-dapps|microapp|microapps|mini-app|mini\s+app|web\s+app|webapp|dashboard|tracker|viewer|website|application|tool|kanban|board|workspace|interface|portal|ui)\b/i.test(
-        target,
-      )
-    )
-      return true;
-    if (
-      !isDisplayOnlyCommand &&
-      (/\b(?:interactive|live|personal|custom|standalone|web)\s+(?:[\w-]+\s+){0,2}(?:maps?|calendars?|agendas?|planners?|explorers?|visualizers?|managers?|gallery|galleries|organizers?|showcases?|schedules?|itinerary|itineraries)\b/i.test(
-        target,
-      ) ||
-        /\b(?:explorers?|visualizers?|gallery|galleries|showcases?)\b/i.test(target))
-    ) {
-      return true;
-    }
+  if (NEGATED_APP_BUILD_RE.test(request)) return false;
+  const matches = [...request.matchAll(APP_COMMAND_RE)];
+  for (let i = 0; i < matches.length; i++) {
+    const match = matches[i]!;
+    const start = (match.index ?? 0) + match[0].length;
+    const nextStart = matches[i + 1]?.index ?? request.length;
+    const rawTail = request.slice(start, nextStart);
+    const sentenceEnd = rawTail.search(/[.!?;\n]/);
+    const target = sentenceEnd >= 0 ? rawTail.slice(0, sentenceEnd + 1) : rawTail;
+    const isDisplayOnlyCommand = /\b(?:give|show)\s+me\b/i.test(match[0]);
+    if (APP_TARGET_NOUN_RE.test(target)) return true;
+    if (!isDisplayOnlyCommand && APP_INTERACTIVE_TARGET_RE.test(target)) return true;
     if (
       hasAppContext &&
       !isDisplayOnlyCommand &&
       /^\s*(?:me\s+)?(?:one|it|that|this)(?:\s+(?:please|now|(?:for|from|with|using|out\s+of)\b[^.!?]*))?[.!]?$/i.test(
-        target,
+        target.trimEnd(),
       )
     )
       return true;

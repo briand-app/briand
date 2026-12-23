@@ -647,70 +647,81 @@ async function proposeMemoryBatch(
     .digest('hex');
   const batchLineage = ctx.lineage(entry);
   const batchMemKey = `${entry.ownerDid}\0${entry.entryId}\0${batchLineage}\0memory_propose_batch\0${idempotencyKey}`;
-  const memBatch = ctx.batchIdempotency.get(batchMemKey);
-  if (memBatch) {
-    if (memBatch.payloadDigest !== batchDigest) {
-      throw new MemoryMcpError(
-        'This idempotencyKey was already used for a different memory batch.',
-        409,
-        'IDEMPOTENCY_CONFLICT',
-      );
-    }
-    return structuredClone(memBatch.result);
-  }
-  const storeBatchCheck = ctx.options.store.checkIdempotencyBatch?.({
-    actorSpiffeId: entry.spiffeId,
-    grantGeneration: batchLineage,
-    operation: 'memory_propose_batch',
-    idempotencyKey,
-    payloadDigest: batchDigest,
-  });
-  if (storeBatchCheck?.conflict) {
-    throw new MemoryMcpError(
+  const conflictError = () =>
+    new MemoryMcpError(
       'This idempotencyKey was already used for a different memory batch.',
       409,
       'IDEMPOTENCY_CONFLICT',
     );
+  const checkStoreBatch = (extra?: { reserve?: boolean; result?: Record<string, unknown> }) =>
+    ctx.options.store.checkIdempotencyBatch?.({
+      actorSpiffeId: entry.spiffeId,
+      grantGeneration: batchLineage,
+      operation: 'memory_propose_batch',
+      idempotencyKey,
+      payloadDigest: batchDigest,
+      ...extra,
+    });
+  const memBatch = ctx.batchIdempotency.get(batchMemKey);
+  if (memBatch) {
+    if (memBatch.payloadDigest !== batchDigest) throw conflictError();
+    if (memBatch.result) return structuredClone(memBatch.result);
+    if (memBatch.pending) return structuredClone(await memBatch.pending);
   }
-  if (storeBatchCheck?.existingResult) {
-    return structuredClone(storeBatchCheck.existingResult);
-  }
-  // Validate, scope-check, and safety-screen all items before mutating state so
-  // a mid-batch failure never leaves partial writes behind.
-  const preparedItems: PreparedMemoryProposal[] = [];
-  for (const [index, rawItem] of rawItems.entries()) {
-    if (!isRecord(rawItem)) throw new MemoryMcpError(`items[${index}] must be an object.`, 400);
-    preparedItems.push(
-      await prepareMemoryProposal(ctx, entry, {
-        ...rawItem,
-        ...(convExt ? { conversationExternalId: convExt } : {}),
-        idempotencyKey: effectiveItemKeys[index],
-      }),
-    );
-  }
-  const writeUnits = Math.max(1, preparedItems.filter(item => !item.deduplicated).length);
-  ctx.checkWriteRateLimit(entry, writeUnits);
-  const results = preparedItems.map(prepared => commitPreparedMemoryProposal(ctx, entry, prepared, effectiveScopes));
-  const batchResult = {
-    status: 'batch-staged',
-    stagedCount: results.length,
-    message: `Staged ${results.length} ${results.length === 1 ? 'memory' : 'memories'} for review in Briand.`,
-    results,
-  };
-  if (ctx.batchIdempotency.size >= 2_000) {
-    const oldest = ctx.batchIdempotency.keys().next().value;
-    if (oldest !== undefined) ctx.batchIdempotency.delete(oldest);
-  }
-  ctx.batchIdempotency.set(batchMemKey, { payloadDigest: batchDigest, result: structuredClone(batchResult) });
-  ctx.options.store.checkIdempotencyBatch?.({
-    actorSpiffeId: entry.spiffeId,
-    grantGeneration: batchLineage,
-    operation: 'memory_propose_batch',
-    idempotencyKey,
-    payloadDigest: batchDigest,
-    result: batchResult,
+  const storeBatchCheck = checkStoreBatch();
+  if (storeBatchCheck?.conflict) throw conflictError();
+  if (storeBatchCheck?.existingResult) return structuredClone(storeBatchCheck.existingResult);
+
+  let resolvePending!: (value: Record<string, unknown>) => void;
+  let rejectPending!: (reason: unknown) => void;
+  const pending = new Promise<Record<string, unknown>>((resolve, reject) => {
+    resolvePending = resolve;
+    rejectPending = reject;
   });
-  return batchResult;
+  void pending.catch(() => {});
+  if (ctx.batchIdempotency.size >= 2_000) ctx.batchIdempotency.delete(ctx.batchIdempotency.keys().next().value!);
+  const reservation = { payloadDigest: batchDigest, pending };
+  ctx.batchIdempotency.set(batchMemKey, reservation);
+
+  try {
+    const preparedItems: PreparedMemoryProposal[] = [];
+    for (const [index, rawItem] of rawItems.entries()) {
+      if (!isRecord(rawItem)) throw new MemoryMcpError(`items[${index}] must be an object.`, 400);
+      preparedItems.push(
+        await prepareMemoryProposal(ctx, entry, {
+          ...rawItem,
+          ...(convExt ? { conversationExternalId: convExt } : {}),
+          idempotencyKey: effectiveItemKeys[index],
+        }),
+      );
+    }
+    ctx.checkWriteRateLimit(entry, Math.max(1, preparedItems.filter(item => !item.deduplicated).length));
+
+    const durableReserve = checkStoreBatch({ reserve: true });
+    if (durableReserve?.conflict) throw conflictError();
+    let batchResult: Record<string, unknown>;
+    if (durableReserve?.existingResult) {
+      batchResult = structuredClone(durableReserve.existingResult);
+    } else {
+      const results = preparedItems.map(prepared =>
+        commitPreparedMemoryProposal(ctx, entry, prepared, effectiveScopes),
+      );
+      batchResult = {
+        status: 'batch-staged',
+        stagedCount: results.length,
+        message: `Staged ${results.length} ${results.length === 1 ? 'memory' : 'memories'} for review in Briand.`,
+        results,
+      };
+      checkStoreBatch({ result: batchResult });
+    }
+    ctx.batchIdempotency.set(batchMemKey, { payloadDigest: batchDigest, result: structuredClone(batchResult) });
+    resolvePending(batchResult);
+    return batchResult;
+  } catch (err) {
+    if (ctx.batchIdempotency.get(batchMemKey) === reservation) ctx.batchIdempotency.delete(batchMemKey);
+    rejectPending(err);
+    throw err;
+  }
 }
 
 export const handleMemoryPropose: McpToolHandler = async (ctx, call, args) => {

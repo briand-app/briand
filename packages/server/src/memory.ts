@@ -12,32 +12,6 @@ import {
   type NormalizedMemoryRecord,
   type RecallMemoriesResult,
 } from '@briand/shared/memory';
-export {
-  confirmMemoryStatus,
-  detectCredentialLeak,
-  detectSlotConflicts,
-  isActiveMemory,
-  isMemoryRecord,
-  normalizeMemoryRecord,
-  normalizeSlotKey,
-  parseMemoryCandidates,
-  recallMemories,
-  recallMemoriesDetailed,
-  resolveMemorySet,
-} from '@briand/shared/memory';
-export type {
-  CredentialLeakKind,
-  MemoryCandidate,
-  MemoryCategory,
-  MemoryEvidence,
-  MemoryKind,
-  MemoryOriginClass,
-  MemoryRecord,
-  MemorySlotConflict,
-  MemoryStatus,
-  NormalizedMemoryRecord,
-  RecallMemoriesResult,
-} from '@briand/shared/memory';
 
 /** Collects primary and cascaded purge digests from `purge` records. */
 export function suppressedDigestsFromPurgeRows(

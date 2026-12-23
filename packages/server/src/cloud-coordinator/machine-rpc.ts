@@ -1,6 +1,5 @@
-import { randomUUID } from 'node:crypto';
-import { sha256BodyHex, signSplitPlaneAssertion, type GatewayToMachineClaims } from '@briand/shared/split-plane-auth';
 import { TRANSPORT_REASONS } from '../error-origin.js';
+import { signGatewayToMachineHeaders } from '../gateway-machine-auth.js';
 import type { ProvisionedMachine } from '../machine-provisioner.js';
 import {
   fullOwnerHash,
@@ -28,38 +27,29 @@ export async function sendSignedMachineRequest<T>(
   const ledgerMachine = ctx.fleetLedger.getMachine(accountId);
   const hasBody = method === 'POST' || method === 'DELETE';
   const bodyStr = hasBody ? JSON.stringify(body ?? {}) : '';
-  const bodySha256 = await sha256BodyHex(bodyStr);
-  const nowSec = Math.floor(Date.now() / 1000);
-  const claims: GatewayToMachineClaims = {
-    purpose: 'enbox-gateway-to-machine-v1',
-    iss: 'enbox-gateway',
-    aud: machine.machineId,
+  const headers = await signGatewayToMachineHeaders({
+    machineId: machine.machineId,
     ownerDid: accountId,
     ownerDidHash: fullOwnerHash(accountId),
     tier: ledgerMachine?.tier ?? 'starter',
     method,
     path,
-    bodySha256,
-    iat: nowSec,
-    exp: nowSec + 120,
-    jti: randomUUID(),
-  };
-  const token = await signSplitPlaneAssertion(claims, keys.privateKey);
+    body: bodyStr,
+    privateKey: keys.privateKey,
+    ttlSeconds: 120,
+  });
   // Without a deadline of its own this waits out the HTTP client's five minutes when a machine stops answering.
   const deadline = AbortSignal.timeout(timeoutMs);
   let res: Response;
-  let json: Record<string, any>;
+  let text: string;
   try {
     res = await ctx.getFetch()(`${machine.internalUrl}${path}`, {
       method,
-      headers: {
-        'Content-Type': 'application/json',
-        Authorization: `Bearer ${token}`,
-      },
+      headers,
       ...(hasBody ? { body: bodyStr } : {}),
       signal: signal ? AbortSignal.any([signal, deadline]) : deadline,
     });
-    json = (await res.json()) as Record<string, any>;
+    text = await res.text();
   } catch (error) {
     if (signal?.aborted) throw error;
     // Whatever the reason, the machine can no longer be taken on trust: the next request checks it properly.
@@ -80,6 +70,24 @@ export async function sendSignedMachineRequest<T>(
       });
     }
     throw error;
+  }
+  let json: Record<string, any> | undefined;
+  try {
+    const parsed: unknown = JSON.parse(text);
+    if (parsed && typeof parsed === 'object' && !Array.isArray(parsed)) json = parsed as Record<string, any>;
+  } catch {}
+  if (!json) {
+    ctx.verifiedAwake.delete(accountId);
+    if (res.status === 502 || res.status === 503 || res.status === 504) {
+      throw Object.assign(new Error('Briand’s worker for your account could not be reached. Try again.'), {
+        status: res.status === 504 ? 504 : 503,
+        code: res.status === 504 ? 'WORKER_TIMEOUT' : 'WORKER_UNREACHABLE',
+      });
+    }
+    throw Object.assign(
+      new Error(`Worker Machine request ${method} ${path} returned an invalid response (${res.status}).`),
+      { status: res.status >= 400 && res.status <= 599 ? res.status : 502, code: 'WORKER_INVALID_RESPONSE' },
+    );
   }
   // It answered, so it is up: keep trusting it through a burst of requests.
   if (ctx.verifiedAwake.has(accountId)) ctx.verifiedAwake.set(accountId, Date.now());

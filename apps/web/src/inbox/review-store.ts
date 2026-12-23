@@ -1,135 +1,30 @@
-import { useCallback, useEffect, useRef, useState, useSyncExternalStore } from 'react';
+import { useEffect, useSyncExternalStore } from 'react';
 import { BRIAND_PROTOCOL_URI } from '@briand/shared/briand-protocol';
 import { FILES_PROTOCOL_URI } from '@briand/shared/files-protocol';
 import type { ModuleAccess } from '@briand/shared/record-schema';
 import { plural, typeLabel } from '@briand/shared/record-display';
-import type { CaptureReview } from '@briand/shared/workspace-protocol';
 import { browserAttachments } from '../attachment-store';
-import { backgroundApi, browserBackground, useBackgroundConnection } from '../background-client';
-import { watchChanges } from '../change-stream';
+import { backgroundApi, browserBackground } from '../background-client';
 import { browserData } from '../enbox-client';
 import { retrySignInNow } from '../inference-auth';
 import { validateReviewUploadFile } from '../review-file-utils';
 import type { ReviewDraftState } from '../review-wizard';
 import { errorText } from '../shared/ui';
 import { withApprovalReason } from '../wallet-approval';
+import { type SharedPendingReview, useSharedReviews } from '../workspace-stores';
 
-export type PendingReview = CaptureReview & { id: string };
+export type PendingReview = SharedPendingReview;
 export type Verdict = 'approved' | 'dismissed';
 
-/** Reviews still waiting for the owner, kept current by the change stream (which usually carries the list). */
+/** Reviews still waiting for the owner, backed by the shared owner resource store + SSE stream. */
 export function useReviews(owner: string | undefined, connected: boolean) {
-  const connection = useBackgroundConnection();
-  const [state, setState] = useState<{ owner?: string; reviews: PendingReview[]; error: string; loaded: boolean }>({
-    reviews: [],
-    error: '',
-    loaded: false,
-  });
-  const mountedRef = useRef(true);
-  const ownerRef = useRef(owner);
-  ownerRef.current = owner;
-  const requestGenRef = useRef(0);
-  const abortRef = useRef<AbortController | null>(null);
-
+  const shared = useSharedReviews(owner, connected);
   useEffect(() => {
-    mountedRef.current = true;
-    return () => {
-      mountedRef.current = false;
-      requestGenRef.current++;
-      abortRef.current?.abort();
-      abortRef.current = null;
-    };
-  }, []);
-
-  const refresh = useCallback(async () => {
-    const gen = ++requestGenRef.current;
-    abortRef.current?.abort();
-    abortRef.current = null;
-    if (!connected || !owner) {
-      setState({ owner, reviews: [], error: '', loaded: false });
-      return;
+    if (connected && owner && !shared.loading) {
+      pruneSettledReviewEntries(shared.reviews);
     }
-    const expectedOwner = owner;
-    const controller = new AbortController();
-    abortRef.current = controller;
-    const isCurrent = () =>
-      mountedRef.current &&
-      !controller.signal.aborted &&
-      requestGenRef.current === gen &&
-      ownerRef.current === expectedOwner &&
-      browserData.getSnapshot().did === expectedOwner;
-    try {
-      const result = await backgroundApi<{ reviews: PendingReview[] }>('/reviews', { signal: controller.signal });
-      if (!isCurrent()) return;
-      const activeReviews = result.reviews.filter(
-        review => review.status === 'pending' || review.status === 'approved',
-      );
-      pruneSettledReviewEntries(activeReviews);
-      setState({
-        owner: expectedOwner,
-        reviews: activeReviews,
-        error: '',
-        loaded: true,
-      });
-    } catch (problem) {
-      if (!isCurrent()) return;
-      setState(previous => ({
-        owner: expectedOwner,
-        reviews: previous.owner === expectedOwner ? previous.reviews : [],
-        error: errorText(problem),
-        loaded: true,
-      }));
-    } finally {
-      if (abortRef.current === controller) abortRef.current = null;
-    }
-  }, [connected, owner]);
-
-  useEffect(() => {
-    void refresh();
-    if (!connected || !owner) return undefined;
-    const expectedOwner = owner;
-    const unwatch = watchChanges(expectedOwner, 'reviews', detail => {
-      if (
-        !mountedRef.current ||
-        ownerRef.current !== expectedOwner ||
-        browserData.getSnapshot().did !== expectedOwner
-      ) {
-        return;
-      }
-      if (detail?.reviews) {
-        // Supersede any older in-flight GET /reviews so a stale response cannot overwrite this newer push.
-        requestGenRef.current++;
-        abortRef.current?.abort();
-        abortRef.current = null;
-        const activeReviews = (detail.reviews as PendingReview[]).filter(
-          review => review.status === 'pending' || review.status === 'approved',
-        );
-        pruneSettledReviewEntries(activeReviews);
-        setState({
-          owner: expectedOwner,
-          reviews: activeReviews,
-          error: '',
-          loaded: true,
-        });
-      } else {
-        void refresh();
-      }
-    });
-    return () => {
-      requestGenRef.current++;
-      abortRef.current?.abort();
-      abortRef.current = null;
-      unwatch();
-    };
-  }, [refresh, connected, owner, connection.phase]);
-
-  const active = Boolean(connected && owner && state.owner === owner);
-  return {
-    reviews: active ? state.reviews : [],
-    error: active ? state.error : '',
-    loading: Boolean(connected && owner && (!active || !state.loaded)),
-    refresh,
-  };
+  }, [connected, owner, shared.loading, shared.reviews]);
+  return shared;
 }
 
 /** Groups reviews by the request (job) that produced them, newest request first. */

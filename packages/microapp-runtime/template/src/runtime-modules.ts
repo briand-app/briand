@@ -2,37 +2,72 @@ import { defineModule, type RecordCodec, type TypedModule } from '@enbox/browser
 import { normalizeRecordForSchema, prepareForwardCompatiblePatch, validateBriandRefs } from './record-normalize';
 import type { AppBootData, AppModuleBundle } from './runtime-types';
 
-/** Run the compiled standalone Ajv validator in its dedicated Web Worker. */
-export async function validateRecordWithWorker(moduleUri: string, path: string, data: unknown): Promise<void> {
-  const customValidatorUrl = (globalThis as { __BRIAND_VALIDATOR_URL__?: string }).__BRIAND_VALIDATOR_URL__;
-  const validator = new Worker(customValidatorUrl || new URL('./validator.js', location.href));
+let validator: Worker | undefined;
+let validatorUrl: string | undefined;
+let validatorQueue: Promise<void> = Promise.resolve();
+let cancelValidation: (() => void) | undefined;
+
+/** Terminate the lazily reused schema validator Worker (on dispose/disconnect or worker error). */
+export function disposeValidatorWorker(): void {
+  const cancel = cancelValidation;
+  cancelValidation = undefined;
+  const w = validator;
+  validator = validatorUrl = undefined;
   try {
-    await new Promise<void>((resolve, reject) => {
-      const timeout = setTimeout(() => {
-        validator.terminate();
-        reject(new Error('Record validation timed out.'));
-      }, 1500);
-      validator.onmessage = event => {
-        clearTimeout(timeout);
-        event.data?.valid
-          ? resolve()
-          : reject(new Error(event.data?.errors?.join('; ') || 'The record does not match its module.'));
-      };
-      validator.onerror = () => {
-        clearTimeout(timeout);
-        reject(new Error('Record validation failed.'));
-      };
-      validator.postMessage({ module: moduleUri, path, data });
-    });
-  } finally {
-    validator.terminate();
+    w?.terminate();
+  } catch {
+    /* ignore */
   }
+  cancel?.();
 }
 
-// Track the last decoded snapshot per recordId so forward-compatible `patch` preserves
-// untouched unknown fields added by newer additive in-place module upgrades.
+/** Run the compiled standalone Ajv validator in its lazily reused Web Worker. */
+export function validateRecordWithWorker(moduleUri: string, path: string, data: unknown): Promise<void> {
+  const run = () => {
+    const url =
+      (globalThis as { __BRIAND_VALIDATOR_URL__?: string }).__BRIAND_VALIDATOR_URL__ ||
+      new URL('./validator.js', location.href).href;
+    if (validator && validatorUrl !== url) disposeValidatorWorker();
+    const w = (validator ??= new Worker((validatorUrl = url)));
+    return new Promise<void>((resolve, reject) => {
+      let settled = false;
+      const finish = (err?: Error, reset?: boolean) => {
+        if (settled) return;
+        settled = true;
+        clearTimeout(timer);
+        if (cancelValidation === onDispose) cancelValidation = undefined;
+        w.onmessage = w.onerror = null;
+        if (reset && validator === w) disposeValidatorWorker();
+        err ? reject(err) : resolve();
+      };
+      const onDispose = () => finish(new Error('Record validation was cancelled.'));
+      cancelValidation = onDispose;
+      const timer = setTimeout(() => finish(new Error('Record validation timed out.'), true), 1500);
+      w.onmessage = e =>
+        finish(
+          e.data?.valid ? undefined : new Error(e.data?.errors?.join('; ') || 'The record does not match its module.'),
+        );
+      w.onerror = () => finish(new Error('Record validation failed.'), true);
+      try {
+        w.postMessage({ module: moduleUri, path, data });
+      } catch {
+        finish(new Error('Record validation failed.'), true);
+      }
+    });
+  };
+  const next = validatorQueue.then(run, run);
+  validatorQueue = next.catch(() => {});
+  return next;
+}
+
+// Track the last decoded snapshot per recordId (bounded at 2,000) so forward-compatible `patch`
+// preserves untouched unknown fields added by newer additive in-place module upgrades.
 const decodedSnapshots = new Map<string, Record<string, unknown>>();
 const snapshotCacheKey = (moduleUri: string, path: string, recordId: string) => `${moduleUri}#${path}#${recordId}`;
+
+export function clearDecodedSnapshots(): void {
+  decodedSnapshots.clear();
+}
 
 export function buildTypedModulesMap(boot: AppBootData, getEnbox: () => any): Map<string, TypedModule<any, any>> {
   const built = new Map<string, TypedModule<any, any>>();
@@ -138,10 +173,11 @@ export function buildTypedModulesMap(boot: AppBootData, getEnbox: () => any): Ma
               throw new Error('A saved record has an unsupported format.');
             }
             if (context?.recordId) {
-              decodedSnapshots.set(
-                snapshotCacheKey(uri, modulePath, context.recordId),
-                structuredClone(parsed as Record<string, unknown>),
-              );
+              const key = snapshotCacheKey(uri, modulePath, context.recordId);
+              if (!decodedSnapshots.has(key) && decodedSnapshots.size >= 2000) {
+                decodedSnapshots.delete(decodedSnapshots.keys().next().value!);
+              }
+              decodedSnapshots.set(key, structuredClone(parsed as Record<string, unknown>));
             }
             return parsed;
           },

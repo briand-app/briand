@@ -6,7 +6,7 @@ export interface ShareAppUrls {
   sampleDataUrl?: string;
 }
 
-const DISALLOWED_SHARE_HOSTS = new Set(['localhost', '127.0.0.1', '::1', 'wallet.enbox.id', 'mint.enbox.id']);
+const DISALLOWED_SHARE_HOSTS = new Set(['localhost', '127.0.0.1', '::1', '[::1]', 'wallet.enbox.id', 'mint.enbox.id']);
 
 const DISALLOWED_SHARE_PATH_RE =
   /(?:^|\/)(?:api|artifact|artifacts|jobs|connect|connectors|invite|invites|wallet|approve|oauth|background)(?:\/|$)/i;
@@ -30,7 +30,7 @@ export function buildShareAppUrls(
     return undefined;
   }
   if (parsed.protocol !== 'https:' || !parsed.hostname) return undefined;
-  const hostLower = parsed.hostname.toLowerCase();
+  const hostLower = parsed.hostname.toLowerCase().replace(/^\[|\]$/g, '');
   if (DISALLOWED_SHARE_HOSTS.has(hostLower) || hostLower.endsWith('.local') || hostLower.endsWith('.internal')) {
     return undefined;
   }

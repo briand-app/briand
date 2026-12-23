@@ -6,7 +6,13 @@ import { findModule } from '@briand/shared/module-directory';
 import { NOTEBOOK_PROTOCOL_URI } from '@briand/shared/notebook-crdt';
 import { BRIAND_PROTOCOL_URI } from '@briand/shared/briand-protocol';
 import { JobExecutionError, JobWaitError } from './background-job-runner.js';
+import { buildAppTools } from './chat/tools/apps.js';
+import { buildCompactRunRecord, buildTurnTrace, createTurnTraceTracker, handleTurnError } from './chat/trace.js';
+import type { ChatCheckpoint } from './chat/types.js';
 import { LocalCodeSandboxRunner } from './code-sandbox.js';
+import { EntitlementError } from './entitlement-ledger.js';
+import { InferenceError } from './inference.js';
+import { AttachmentAnalysisError } from './media-analysis.js';
 import { MemorySemanticIndex } from './memory-embeddings.js';
 import { GuardedInferenceProvider } from './policy.js';
 import { CANONICAL_STOCKS_PROTOCOL_URI } from './test-support/background-dwn-harness.js';
@@ -898,15 +904,33 @@ test('chat module_records/run_code scrub secrets, quickCapture skips passive cap
 test('Batch 1 chat correctness: authorizedModules prefetched, zombie state.saves cleaned, resumePendingSaves commits approved while waiting on others', async () => {
   const EVENTS = findModule('events')!.bundle.definition.module;
   const TASKS = findModule('tasks')!.bundle.definition.module;
+  const [PLACES, BILLS] = ['places', 'bills'].map(m => findModule(m)!.bundle.definition.module);
+  const pngB64 = 'iVBORw0KGgoAAAANSUhEUgAAAAEAAAABCAQAAAC1HAwCAAAAC0lEQVR42mP8/x8AAwMCAO+a3WQAAAAASUVORK5CYII=';
+  const png = Buffer.from(pngB64, 'base64');
   let seenAuthorizedModules: readonly string[] | undefined;
-  let mode: 'zombie' | 'multi_wait' = 'zombie';
+  let mode = 'zombie';
   let eventsAuthorized = false;
   let pass = 0;
+  let [seedEventId, updateRefOut, imgs]: [string, unknown, string[]] = ['', undefined, []];
+  let [failStatusLeft, statusCalls, memoryCalls, failTraceOnce, failSandbox] = [0, 0, 0, false, false];
+  const realSb = new LocalCodeSandboxRunner({ useBwrap: 'auto' });
+  const u1 = { promptTokens: 1, completionTokens: 1, totalTokens: 2 };
+  const imgRes = { bytes: new Uint8Array(png), mimeType: 'image/png' as const, model: 'i', usage: u1 };
+  const memJson = '{"memories":[{"content":"Prefers window seats","category":"preference","kind":"preference"}]}';
 
   const env = await createWorkspaceTestEnv({
     prefix: 'chat-b1-saves',
-    approveModules: ['events', 'tasks'],
+    approveModules: ['events', 'tasks', 'places'],
     executeBackgroundData: async (_owner, op, opts, fallback) => {
+      if (mode === 'retry_mem' && op.operation === 'status') {
+        if ((statusCalls++, failStatusLeft-- > 0)) throw new Error('Transient status');
+        const base = (await fallback(op, opts)) as BackgroundDataResult;
+        return { ...base, modules: [...(base.modules ?? []), NOTEBOOK_PROTOCOL_URI] };
+      }
+      if (mode === 'retry_mem' && op.operation === 'query' && op.module === NOTEBOOK_PROTOCOL_URI)
+        return { records: [] };
+      if (failTraceOnce && op.operation === 'commit' && op.path === 'trace' && op.data?.kind === 'assistant.turn')
+        return ((failTraceOnce = false), Promise.reject(new Error('Transient trace failure')));
       const res = (await fallback(op, opts)) as BackgroundDataResult;
       if (op.operation === 'status') {
         return {
@@ -916,12 +940,22 @@ test('Batch 1 chat correctness: authorizedModules prefetched, zombie state.saves
       }
       return res;
     },
+    workspace: {
+      codeSandbox: { run: (i, s) => (failSandbox ? Promise.reject(new Error('sandbox exploded')) : realSb.run(i, s)) },
+      imageGenerator: { model: 'i', generate: async () => imgRes },
+      attachmentAnalyzer: { analyze: async () => Promise.reject(new AttachmentAnalysisError('unsupported-media')) },
+    },
     inference: createStubInference({
       model: 'chat-b1-model',
+      generate: async r =>
+        generateResult(mode === 'retry_mem' && r.purpose === 'memory' ? (memoryCalls++, memJson) : '{"modules":[]}'),
       run: async input => {
         pass++;
         if (pass === 1) seenAuthorizedModules = input.authorizedModules;
-        const saveTool = input.tools!.find(t => t.definition.function.name === 'records_save')!;
+        const tool = (n: string) => input.tools!.find(t => t.definition.function.name === n)!;
+        const exec = async (n: string, a: Record<string, unknown>, id = n) =>
+          (await tool(n).execute(a, { signal: input.signal!, callId: id })).result as Record<string, unknown>;
+        const saveTool = tool('records_save');
         const ctx = { signal: new AbortController().signal, callId: `c-${pass}` };
         if (mode === 'zombie') {
           // Call records_save on a nested path with no parent (throws PARENT_RECORD_REQUIRED non-JobWaitError!)
@@ -956,6 +990,28 @@ test('Batch 1 chat correctness: authorizedModules prefetched, zombie state.saves
             { signal: new AbortController().signal, callId: 'c-tk' },
           );
           return inferenceResult('Staged both for review.', { model: 'chat-b1-model' });
+        }
+        if (mode === 'nb_read') assert.equal((await exec('notebook_read', {})).status, 'waiting_permission');
+        else if (mode === 'charts') {
+          for (const key of ['__proto__', 'constructor', 'prototype']) {
+            const a = { code: 'return 1;', collections: [{ key, module: WATCHLIST_MODULE, path: 'watchlist' }] };
+            assert.equal((await exec('run_code', a, key)).status, 'invalid_input');
+          }
+          const code = `writeChart('c1.svg',charts.bar({title:'A',labels:['x'],values:[1]}));writeChart('c2.svg',charts.bar({title:'B',labels:['y'],values:[2]}));writeFile('d1.csv','a\\n1');writeFile('d2.csv','b\\n2');return 1;`;
+          await exec('run_code', { purpose: 'Charts', code });
+          imgs = [];
+          for (const k of ['a', 'b', 'c']) imgs.push(String((await exec('generate_image', { prompt: k }, k)).status));
+        } else if (mode === 'bad_ref') {
+          await assert.rejects(() => exec('run_code', { code: 'return 1;', purpose: 'Crash' }), /sandbox exploded/);
+          const p = { recordId: `bafyreifake${'0'.repeat(48)}`, moduleUri: PLACES, modulePath: 'place' };
+          const updates = [{ recordId: seedEventId, data: { place: p } }];
+          updateRefOut = await exec('records_update', { module: EVENTS, path: 'event', updates });
+        } else if (mode === 'entitlement') {
+          assert.equal((await exec('module_records', { module: BILLS, path: 'bill' })).status, 'waiting_permission');
+          throw new EntitlementError('Daily credit limit reached.', 402, 'QUOTA_EXCEEDED');
+        } else if (mode === 'retry_mem') {
+          await assert.rejects(() => exec('notebook_read', {}, 'nb1'), /Transient status/);
+          assert.equal((await exec('notebook_read', {}, 'nb2')).status, 'ok');
         }
         return inferenceResult('All settled.', { model: 'chat-b1-model' });
       },
@@ -1015,6 +1071,43 @@ test('Batch 1 chat correctness: authorizedModules prefetched, zombie state.saves
     )!;
     await env.workspace.decideReviews(env.owner, [{ reviewId: evReview.reviewId, verdict: 'approved' }], 'approve-ev');
     await env.untilJob(j2.id, 'succeeded', 15_000);
+
+    // 3. P2 regressions: notebook read, sandbox/image cap/attachments, refs, 400 media, quota, status retry, memory cp.
+    const dwn = (raw: string) => env.dwn!.execute(JSON.parse(raw));
+    type St = 'succeeded' | 'failed' | 'waiting_permission';
+    const turn = (k: string, i: Record<string, unknown>, w: St = 'succeeded') =>
+      env.untilJob(
+        env.workspace.submit(env.owner, 'assistant.turn', { conversationKey: `conv-p2-chat-000${k}`, ...i }, k).id,
+        w,
+        20_000,
+      );
+    mode = 'nb_read';
+    const wNb = await turn('0', { text: 'Read my notebook.' }, 'waiting_permission');
+    const nbPerm = (wNb.result as Record<string, unknown>).permissionRequest;
+    assert.deepEqual(nbPerm, { modules: [NOTEBOOK_PROTOCOL_URI], access: 'read' });
+    mode = 'charts';
+    const d1 = await turn('1', { text: 'Chart my numbers and draw two golden dogs.' });
+    assert.deepEqual(imgs, ['ok', 'ok', 'limit_reached']);
+    const atts = (d1.result as { assistantMessage: { attachments?: unknown[] } }).assistantMessage.attachments ?? [];
+    assert.equal(atts.length, 6);
+    const ev = `{"operation":"commit","module":"${EVENTS}","path":"event","operationId":"p2-ev","data":{"title":"Sync","startsAt":"2026-12-22T10:00:00Z"}}`;
+    seedEventId = (await dwn(ev)).recordId!;
+    [mode, failSandbox] = ['bad_ref', true];
+    const d2 = await turn('2', { text: 'Update my Sync event location.' });
+    assert.equal((d2.progress?.steps ?? []).find(s => s.id === 'code-1')?.status, 'failed');
+    assert.equal((updateRefOut as { status: string }).status, 'invalid_records');
+    assert.match(JSON.stringify(updateRefOut), /place|does not exist/i);
+    const attJ = `{"operation":"write-attachment","operationId":"p2-att","filename":"c.png","mimeType":"image/png","data":"${pngB64}"}`;
+    const att = await dwn(attJ);
+    mode = 'bad_att';
+    const aRef = { recordId: att.recordId!, filename: 'c.png', mimeType: 'image/png', size: png.byteLength };
+    assert.equal((await turn('3', { text: 'What is this?', attachments: [aRef] })).attempts, 1);
+    mode = 'entitlement';
+    assert.equal((await turn('4', { text: 'Check my watchlist.' }, 'failed')).error?.code, 'QUOTA_EXCEEDED');
+    [mode, failStatusLeft, statusCalls, memoryCalls, failTraceOnce] = ['retry_mem', 2, 0, 0, true];
+    const d5 = await turn('5', { text: 'Remember that I prefer window seats on flights.' });
+    assert.ok(statusCalls >= 3);
+    assert.deepEqual([d5.attempts, memoryCalls], [2, 1]);
   } finally {
     await env.cleanup();
   }
@@ -1458,4 +1551,48 @@ test('Batch 1 records_save already_settled: excludes deletes, ignores generic-on
   } finally {
     await env.cleanup();
   }
+});
+
+test('P2 chat unit regressions: apps_list/publish, deduplicated compact trace, and handleTurnError deadline cleanup', async () => {
+  const [owner, j, ts, ctrl] = ['did:dht:chat-p2-unit', JSON.parse, '2026-12-01T00:00:00Z', new AbortController()];
+  let pubIn: Record<string, unknown> | undefined;
+  const appIn =
+    '{"owner":"did:dht:chat-p2-unit","input":{"text":"Please publish this app.","conversationKey":"conv-p2-app-0001"},"waits":[],"state":{"conversation":{"id":"c1","data":{}},"userMessage":{"id":"m1","data":{}}},"context":{"lease":{"job":{"id":"j-app","origin":{"channel":"chat"}}}}}';
+  const apps = j('{"accessRequired":true,"apps":[{"appId":"a1","name":"T","currentVersion":"v1","buildJobId":"p"}]}');
+  const submit = (_o: string, _k: string, i: Record<string, unknown>) => ((pubIn = i), { id: 'p1', status: 'queued' });
+  const wsApps = { apps: async () => apps, coordinator: { jobs: { get: assert.fail } }, submit };
+  const appTools = buildAppTools({ ...j(appIn), persist() {}, workspace: wsApps } as never);
+  const runT = async (n: string, a: Record<string, unknown> = {}) =>
+    (await appTools.find(x => x.definition.function.name === n)!.execute(a, { signal: ctrl.signal, callId: n }))
+      .result as Record<string, unknown>;
+  assert.equal((await runT('apps_list')).accessRequired, true);
+  assert.equal((await runT('app_publish', { appId: 'a1', versionId: 'v1' })).status, 'queued');
+  assert.equal((pubIn?.context as { buildJobId?: string } | undefined)?.buildJobId, undefined);
+  const trRaw = `{"conversation":{"id":"c-tr","data":{"logicalId":"c-tr","title":"T"}},"systemPrompt":"${'H'.repeat(2000)}","attachments":[{"recordId":"a1","filename":"c.png","mimeType":"image/png","size":1024}],"saves":{"s1":{"input":{"source":"site","sourceId":"s1","text":"t","candidates":[]},"outcome":{"result":{"saved":true}}}},"passes":[{"pass":1,"startedAt":"${ts}","endedAt":"${ts}","durationMs":1000,"status":"completed","model":"m","rounds":[{"round":1,"phase":"research","model":"m","finishReason":"tool_calls","durationMs":120,"usage":{"promptTokens":10,"completionTokens":10,"totalTokens":20},"assistantText":"${'V'.repeat(400)}","reasoningDetails":[{"type":"reasoning.text","text":"T"}],"toolCalls":[{"id":"t1","name":"module_records","arguments":"{}"}],"toolRuns":[{"id":"t1","name":"module_records","status":"completed","arguments":{"module":"events"},"result":{"bulky":"${'X'.repeat(4000)}"}}],"subagents":[]}]}],"answer":{"content":"Done.","model":"m","finishReason":"stop","durationMs":1000,"generationIds":["g1"],"usage":{"promptTokens":10,"completionTokens":10,"totalTokens":20},"sources":[]}}`;
+  const trState: ChatCheckpoint = j(trRaw);
+  const rd = trState.passes![0]!.rounds![0]!;
+  Object.assign(trState.passes![0]!, { toolRuns: rd.toolRuns, reasoningDetails: rd.reasoningDetails });
+  Object.assign(trState.answer!, { toolRuns: rd.toolRuns, reasoningDetails: rd.reasoningDetails, rounds: [rd] });
+  const m = { jobId: 'j', createdAt: ts, input: { text: 'T', conversationKey: 'c' }, passRecorded: true };
+  const full = buildTurnTrace({ ...m, status: 'completed', state: trState });
+  const compact = buildCompactRunRecord(full, { id: 'tr-1', chunked: false }) as Record<string, unknown>;
+  const tr0 = (compact.rounds as Array<{ toolRuns: Array<{ result?: unknown }> }>)[0]?.toolRuns[0]?.result;
+  assert.equal(full.rounds?.length, 1);
+  assert.ok([full.toolRuns, full.reasoningDetails, full.passes?.[0]?.rounds].every(v => v === undefined));
+  assert.ok([compact.systemPrompt, compact.saves, compact.attachments, tr0].every(v => v === undefined));
+  assert.ok(JSON.stringify(compact).length < JSON.stringify(full).length * 0.45);
+  let [usedCp, usedSig] = [false, false];
+  const eRaw = `{"conversation":{"id":"c-tr","data":{}},"passes":[{"pass":1,"startedAt":"${ts}","endedAt":"${ts}","durationMs":1,"status":"waiting_permission"},{"pass":2,"startedAt":"${ts}","endedAt":"${ts}","durationMs":1,"status":"waiting_review"}]}`;
+  const errState: ChatCheckpoint = j(eRaw);
+  const lease = j(`{"job":{"id":"j-e","createdAt":"${ts}"},"ownerDid":"${owner}","generation":1}`);
+  const dCtx = { lease, signal: AbortSignal.abort(), cleanupSignal: ctrl.signal, deadlineExceeded: () => true };
+  Object.assign(dCtx, { assertActive: assert.fail, assertLeaseActive() {}, checkpoint: assert.fail });
+  Object.assign(dCtx, { cleanupCheckpoint: () => (usedCp = true) });
+  const um = async (...a: unknown[]) => ((usedSig ||= (a[6] as { signal?: unknown })?.signal === ctrl.signal), 'tr');
+  const trace = createTurnTraceTracker('j-e', ts, { text: 'Hi', conversationKey: 'conv-p2-err-0001' }, errState);
+  const sess = { owner, state: errState, trace, persist: assert.fail, context: dCtx as never };
+  const err = new InferenceError('Timed out', 408, 'INFERENCE_TIMEOUT');
+  const isTo = (e: unknown) => e instanceof JobExecutionError && e.code === 'JOB_TIMED_OUT' && e.retryable === true;
+  await assert.rejects(() => handleTurnError({ capture: { upsertModule: um } } as never, sess, err), isTo);
+  assert.deepEqual([usedCp, usedSig, errState.timeoutRetries], [true, true, 1]);
 });

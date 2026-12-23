@@ -10,7 +10,7 @@ import {
 } from '@briand/shared/record-temporal';
 import { withUsageScope } from './usage-meter.js';
 
-export const DEFAULT_EMBEDDING_MODEL = 'openai/text-embedding-3-small';
+const DEFAULT_EMBEDDING_MODEL = 'openai/text-embedding-3-small';
 const OPENROUTER_EMBEDDINGS_ENDPOINT = 'https://openrouter.ai/api/v1/embeddings';
 const MAX_EMBED_TEXT_CHARS = 1_200;
 const MAX_CANDIDATE_MEMORIES = 150;
@@ -108,6 +108,13 @@ function dot(a: Float32Array, b: Float32Array): number {
   let sum = 0;
   for (let i = 0; i < a.length; i += 1) sum += a[i]! * b[i]!;
   return sum;
+}
+
+function sortNewestFirst<T>(items: readonly T[], tsOf: (item: T) => number | undefined): T[] {
+  return items
+    .map((item, idx) => ({ item, idx, ts: tsOf(item) }))
+    .sort((a, b) => (a.ts === b.ts ? a.idx - b.idx : a.ts === undefined ? 1 : b.ts === undefined ? -1 : b.ts - a.ts))
+    .map(entry => entry.item);
 }
 
 /**
@@ -283,7 +290,9 @@ export class MemorySemanticIndex {
 
   /**
    * Ranks candidate memories by cosine similarity to `query` using batched embeddings.
-   * Always fails open to `[]` on timeout, abort, entitlement refusal, or provider failure.
+   * Sorts newest memories first before applying the candidate cap so memories past #150
+   * remain semantically searchable. Always fails open to `[]` on timeout, abort,
+   * entitlement refusal, or provider failure.
    */
   async rankMemories(input: {
     ownerDid: string;
@@ -293,10 +302,14 @@ export class MemorySemanticIndex {
     timeoutMs?: number;
     signal?: AbortSignal;
   }): Promise<Array<{ id: string; score: number }>> {
+    const ordered = sortNewestFirst(input.memories, m => {
+      const parsed = Date.parse(m.updatedAt ?? m.createdAt ?? '');
+      return Number.isFinite(parsed) ? parsed : undefined;
+    });
     return this.rankItems({
       ownerDid: input.ownerDid,
       query: input.query,
-      items: input.memories.map(m => ({ id: m.id, text: m.content ?? '' })),
+      items: ordered.map(m => ({ id: m.id, text: m.content ?? '' })),
       limit: Math.max(1, Math.min(input.limit ?? 12, 20)),
       timeoutMs: input.timeoutMs,
       signal: input.signal,
@@ -346,8 +359,8 @@ export async function hybridSearchRecords<
     !options.signal?.aborted &&
     (options.semanticMinLexicalHits === undefined || matched.length < options.semanticMinLexicalHits);
   if (wantSemantic) {
-    const items = windowed
-      .slice(0, 150)
+    const items = sortNewestFirst(windowed, row => extractRecordTimestampMs(row.data, row.updatedAt))
+      .slice(0, MAX_CANDIDATE_MEMORIES)
       .map(row => ({
         id: row.id,
         text: summarizeRecordForEmbedding(

@@ -143,30 +143,6 @@
   margin: 0 0 12px;
 }
 
-.app-suggestion {
-  display: flex;
-  align-items: center;
-  gap: 16px;
-  background: var(--surface);
-  border: 1px dashed var(--line-strong);
-  border-radius: var(--radius-lg);
-  padding: 16px 18px;
-  margin: 10px 0;
-}
-.app-suggestion > div {
-  flex: 1;
-}
-.app-suggestion h3 {
-  font-size: 15px;
-  margin: 0 0 5px;
-}
-.app-suggestion p {
-  font-size: 13px;
-  color: var(--ink-3);
-  line-height: 1.5;
-  margin: 0;
-}
-
 /* Workspace modal forms (extends shared .modal in styles.css) */
 .modal.modal-workspace {
   width: min(660px, 100%);
@@ -530,9 +506,6 @@
   .job-actions {
     margin-left: 54px;
   }
-  .app-suggestion {
-    flex-wrap: wrap;
-  }
 }
 
 @media (max-width: 760px) {
@@ -556,9 +529,6 @@
     flex-direction: row;
     flex-wrap: wrap;
     width: 100%;
-  }
-  .app-suggestion .button {
-    margin-left: 0;
   }
   .background-job {
     padding: 13px 14px;

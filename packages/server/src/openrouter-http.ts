@@ -40,7 +40,8 @@ export function sumUsage(items: readonly (Usage | undefined)[]): Usage | undefin
   return total;
 }
 
-export async function abortable<T>(operation: Promise<T>, signal: AbortSignal, mapAbort?: () => unknown): Promise<T> {
+export async function abortable<T>(operation: Promise<T>, signal?: AbortSignal, mapAbort?: () => unknown): Promise<T> {
+  if (!signal) return operation;
   const reason = () => (mapAbort ? mapAbort() : signal.reason);
   if (signal.aborted) {
     void operation.catch(() => {});
@@ -60,11 +61,23 @@ export interface ReadBoundedBodyOptions {
   mapAbort?: () => unknown;
 }
 
+function isReadBoundedBodyOptions(value: unknown): value is ReadBoundedBodyOptions {
+  return Boolean(value && typeof value === 'object' && 'maxBytes' in value);
+}
+
+export function readBoundedBody(response: Response, options: ReadBoundedBodyOptions): Promise<string>;
+export function readBoundedBody(
+  response: Response,
+  signal: AbortSignal | undefined,
+  options: ReadBoundedBodyOptions,
+): Promise<string>;
 export async function readBoundedBody(
   response: Response,
-  signal: AbortSignal,
-  options: ReadBoundedBodyOptions,
+  signalOrOptions: AbortSignal | ReadBoundedBodyOptions | undefined,
+  maybeOptions?: ReadBoundedBodyOptions,
 ): Promise<string> {
+  const signal = isReadBoundedBodyOptions(signalOrOptions) ? undefined : signalOrOptions;
+  const options = isReadBoundedBodyOptions(signalOrOptions) ? signalOrOptions : maybeOptions!;
   if (!response.body) throw options.missingBodyError?.() ?? new Error('Missing response body.');
   const contentLength = Number(response.headers.get('content-length'));
   if (Number.isFinite(contentLength) && contentLength > options.maxBytes) {
@@ -78,11 +91,11 @@ export async function readBoundedBody(
   const abort = () => {
     void reader.cancel().catch(() => {});
   };
-  signal.addEventListener('abort', abort, { once: true });
+  signal?.addEventListener('abort', abort, { once: true });
   try {
     while (true) {
-      if (signal.aborted) throw options.mapAbort ? options.mapAbort() : signal.reason;
-      const part = await abortable(reader.read(), signal, options.mapAbort);
+      if (signal?.aborted) throw options.mapAbort ? options.mapAbort() : signal.reason;
+      const part = signal ? await abortable(reader.read(), signal, options.mapAbort) : await reader.read();
       if (part.done) {
         text += decoder.decode();
         break;
@@ -95,7 +108,7 @@ export async function readBoundedBody(
     }
     return text;
   } finally {
-    signal.removeEventListener('abort', abort);
+    signal?.removeEventListener('abort', abort);
     void reader.cancel().catch(() => {});
     try {
       reader.releaseLock();
@@ -103,10 +116,19 @@ export async function readBoundedBody(
   }
 }
 
+export function readBoundedJson<T = unknown>(response: Response, options: ReadBoundedBodyOptions): Promise<T>;
+export function readBoundedJson<T = unknown>(
+  response: Response,
+  signal: AbortSignal | undefined,
+  options: ReadBoundedBodyOptions,
+): Promise<T>;
 export async function readBoundedJson<T = unknown>(
   response: Response,
-  signal: AbortSignal,
-  options: ReadBoundedBodyOptions,
+  signalOrOptions: AbortSignal | ReadBoundedBodyOptions | undefined,
+  maybeOptions?: ReadBoundedBodyOptions,
 ): Promise<T> {
-  return JSON.parse(await readBoundedBody(response, signal, options)) as T;
+  const text = isReadBoundedBodyOptions(signalOrOptions)
+    ? await readBoundedBody(response, signalOrOptions)
+    : await readBoundedBody(response, signalOrOptions, maybeOptions!);
+  return JSON.parse(text) as T;
 }

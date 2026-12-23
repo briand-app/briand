@@ -1,5 +1,5 @@
 import { BRIAND_PROTOCOL_URI } from '@briand/shared/briand-protocol';
-import { type AttachmentRef, sanitizeAttachmentRefs } from '@briand/shared/attachments';
+import { type AttachmentRef, MAX_ATTACHMENTS_TOTAL_BYTES, sanitizeAttachmentRefs } from '@briand/shared/attachments';
 import type { BackgroundDataRecord } from '@briand/shared/background-data';
 import { FILES_PROTOCOL_URI, type PortableFileRef } from '@briand/shared/files-protocol';
 import { isRecord } from '@briand/shared/record-schema';
@@ -7,8 +7,8 @@ import { JobExecutionError, type JobExecutionContext, JobWaitError } from '../ba
 import type { BackgroundWorkspace } from '../background-workspace.js';
 import { errorOrigin } from '../error-origin.js';
 import { cropNormalizedPortrait, portraitFilename } from '../image-crop.js';
-import type { AttachmentContext } from '../inference.js';
-import type { DocumentPortraitDetection } from '../media-analysis.js';
+import { type AttachmentContext, projectAttachmentContexts } from '../inference.js';
+import { AttachmentAnalysisError, type DocumentPortraitDetection } from '../media-analysis.js';
 import type {
   BackgroundChatInput,
   BackgroundChatServiceOptions,
@@ -17,7 +17,22 @@ import type {
 } from './types.js';
 
 export const IDENTITY_DOCUMENT_MODULE = 'https://enbox.id/modules/identity-documents/v1';
-export const MAX_ASSISTANT_ATTACHMENTS = 4;
+export const MAX_ASSISTANT_ATTACHMENTS = 16;
+
+/** Sanitizes assistant/message attachments up to `MAX_ASSISTANT_ATTACHMENTS` (16) without truncating files 5–16. */
+export function sanitizeAssistantAttachmentRefs(value: unknown, maxCount = MAX_ASSISTANT_ATTACHMENTS): AttachmentRef[] {
+  if (!Array.isArray(value) || !value.length) return [];
+  const result: AttachmentRef[] = [];
+  const seen = new Set<string>();
+  for (let total = 0, i = 0; i < value.length && result.length < maxCount; i++) {
+    const cleaned = sanitizeAttachmentRefs([value[i]])[0];
+    if (!cleaned || seen.has(cleaned.recordId) || total + cleaned.size > MAX_ATTACHMENTS_TOTAL_BYTES) continue;
+    seen.add(cleaned.recordId);
+    total += cleaned.size;
+    result.push(cleaned);
+  }
+  return result;
+}
 
 /** Media MIME types supported by the attachment analyzer (shared by initial analysis and `attachment_inspect`). */
 export const ANALYZABLE_ATTACHMENT_MIMES: readonly string[] = [
@@ -222,15 +237,30 @@ export async function analyzeTurnAttachments({
         input.quickCapture === true || (!input.text.trim() && (input.attachments?.length ?? 0) > 0)
           ? 'Transcribe all visible text and structured details accurately: document type, titles, merchant/venue names, dates, times, totals/amounts/currency, addresses, line items, confirmation or reference numbers, contact info, and note any blurry, cut-off, or uncertain fields.'
           : input.text || 'Review the attached document.';
-      const result = await attachmentAnalyzer.analyze(
-        {
-          filename: attachment.filename,
-          mimeType: attachment.mimeType,
-          data: attachment.data,
-          question: quickCapturePrompt,
-        },
-        { signal: context.signal },
-      );
+      let result;
+      try {
+        result = await attachmentAnalyzer.analyze(
+          {
+            filename: attachment.filename,
+            mimeType: attachment.mimeType,
+            data: attachment.data,
+            question: quickCapturePrompt,
+          },
+          { signal: context.signal },
+        );
+      } catch (error) {
+        if (error instanceof AttachmentAnalysisError && error.status === 400) {
+          analyzed.push({
+            ...ref,
+            analysis: {
+              status: error.code === 'unsupported-media' ? 'unsupported' : 'failed',
+              coverage: error.message,
+            },
+          });
+          continue;
+        }
+        throw error;
+      }
       let derivedEntry: DerivedAttachmentEntry | undefined;
       if (
         result.status === 'ready' &&
@@ -247,13 +277,10 @@ export async function analyzeTurnAttachments({
         });
         if (derivedEntry) derivedAttachments.push(derivedEntry);
       }
-      const derivedForRef = derivedEntry
-        ? (derivedAttachments.find(d => d.sourceRecordId === ref.recordId) ?? derivedEntry)
-        : undefined;
       const text =
         result.status === 'ready' && derivedEntry
-          ? (derivedForRef?.portablePortraitRef && derivedForRef?.portableSourceRef
-              ? `${result.text}\n\n[Extracted ID holder portrait and source document saved portably to Enbox Files (${FILES_PROTOCOL_URI}): portrait recordId="${derivedForRef.portablePortraitRef.recordId}", source recordId="${derivedForRef.portableSourceRef.recordId}", moduleUri="${FILES_PROTOCOL_URI}", modulePath="file". Include both references in identity-documents document.sources when saving.]`
+          ? (derivedEntry.portablePortraitRef && derivedEntry.portableSourceRef
+              ? `${result.text}\n\n[Extracted ID holder portrait and source document saved portably to Enbox Files (${FILES_PROTOCOL_URI}): portrait recordId="${derivedEntry.portablePortraitRef.recordId}", source recordId="${derivedEntry.portableSourceRef.recordId}", moduleUri="${FILES_PROTOCOL_URI}", modulePath="file". Include both references in identity-documents document.sources when saving.]`
               : `${result.text}\n\n[Extracted ID holder portrait saved encrypted to owner DWN attachment: recordId="${derivedEntry.ref.recordId}", sourceRecordId="${ref.recordId}", moduleUri="${BRIAND_PROTOCOL_URI}", modulePath="attachment". Include both references in identity-documents document.sources when saving.]`
             ).slice(0, 12_000)
           : result.text;
@@ -280,7 +307,7 @@ export async function analyzeTurnAttachments({
 }
 
 export function withAttachmentNote(rawText: string, rawAttachments: unknown, maxLen = 32_000): string {
-  const refs = sanitizeAttachmentRefs(rawAttachments);
+  const refs = sanitizeAssistantAttachmentRefs(rawAttachments);
   const text = rawText.slice(0, maxLen);
   if (!refs.length) return text;
   const note = `\n\n[Attached files: ${refs.map(r => `${r.filename} (${r.mimeType}, recordId: ${r.recordId})`).join('; ')}]`;
@@ -325,7 +352,7 @@ export function buildAttachmentCatalog({ history, state }: BuildAttachmentCatalo
   for (const msg of history) {
     const role: 'user' | 'assistant' = msg.data.role === 'assistant' ? 'assistant' : 'user';
     const msgCreatedAt = typeof msg.data.createdAt === 'string' ? msg.data.createdAt : undefined;
-    for (const ref of sanitizeAttachmentRefs(msg.data.attachments)) {
+    for (const ref of sanitizeAssistantAttachmentRefs(msg.data.attachments)) {
       registerAttachment(ref, { turn: 'earlier', role, messageId: msg.id, createdAt: msgCreatedAt });
     }
   }
@@ -343,20 +370,7 @@ export function buildAttachmentCatalog({ history, state }: BuildAttachmentCatalo
   for (const ref of state.generatedAttachments ?? []) {
     registerAttachment(ref, { turn: 'current', role: 'assistant' });
   }
-  const catalogEntries = [...catalogMap.values()];
-  const selectedCatalog =
-    catalogEntries.length <= 16
-      ? catalogEntries
-      : (() => {
-          const currentIndices = catalogEntries
-            .map((item, idx) => (item.turn === 'current' ? idx : -1))
-            .filter(idx => idx >= 0)
-            .slice(-16);
-          const keep = new Set(currentIndices);
-          for (let idx = catalogEntries.length - 1; idx >= 0 && keep.size < 16; idx--) keep.add(idx);
-          return catalogEntries.filter((_item, idx) => keep.has(idx));
-        })();
-  const conversationAttachments: AttachmentContext[] = selectedCatalog.map(
+  const allContexts: AttachmentContext[] = [...catalogMap.values()].map(
     ({ ref, turn, role, messageId, createdAt }) => ({
       recordId: ref.recordId,
       filename: ref.filename,
@@ -367,9 +381,9 @@ export function buildAttachmentCatalog({ history, state }: BuildAttachmentCatalo
       ...(messageId ? { messageId } : {}),
       ...(createdAt ? { createdAt } : {}),
       status: ref.analysis?.status ?? 'unsupported',
-      ...(ref.analysis?.status === 'ready' && ref.analysis.text ? { content: ref.analysis.text.slice(0, 12_000) } : {}),
+      ...(ref.analysis?.status === 'ready' && ref.analysis.text ? { content: ref.analysis.text } : {}),
       ...(ref.analysis?.coverage ? { coverage: ref.analysis.coverage } : {}),
     }),
   );
-  return { knownAttachments, conversationAttachments };
+  return { knownAttachments, conversationAttachments: projectAttachmentContexts(allContexts) };
 }

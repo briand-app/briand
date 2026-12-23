@@ -56,8 +56,7 @@ function computeBaseModuleAccess(input: AppBuildInput, previous: PersonalApp | u
   if (!previous) {
     return {
       baseWriteModules: input.writeModules ?? input.modules,
-      baseDeleteModules:
-        input.writeModules !== undefined ? (input.writeModules.length > 0 ? input.writeModules : []) : input.modules,
+      baseDeleteModules: input.writeModules ?? input.modules,
       allowParentExpansion: true,
       protectPreviousNonWritableParents: false,
       previousNonWritableModules,
@@ -104,7 +103,14 @@ function computeBaseModuleAccess(input: AppBuildInput, previous: PersonalApp | u
 
   // Explicit writeModules on a revision without revisionAccess: preserve existing delete permissions
   // independently (existing ['read', 'write'] never expands to 'delete', existing ['read', 'delete'] stays
-  // delete-only unless explicitly listed), while newly added or newly write-enabled modules allow delete.
+  // delete-only unless explicitly listed), drop prior 'delete' on modules removed from writeModules that
+  // previously had 'write', and allow write+delete on newly added or newly write-enabled collections.
+  const explicitWriteSet = new Set(input.writeModules);
+  const retainedPreviousDeletes = previousExistingDeletes.filter(uri => {
+    if (explicitWriteSet.has(uri)) return true;
+    const prior = previousBindingsByModule.get(uri);
+    return prior ? !prior.includes('write') : false;
+  });
   const newlyEnabledDeletes = input.writeModules.filter(uri => {
     const prior = previousBindingsByModule.get(uri);
     if (!prior) return true;
@@ -112,7 +118,7 @@ function computeBaseModuleAccess(input: AppBuildInput, previous: PersonalApp | u
   });
   return {
     baseWriteModules: input.writeModules,
-    baseDeleteModules: [...new Set([...previousExistingDeletes, ...newlyEnabledDeletes])],
+    baseDeleteModules: [...new Set([...retainedPreviousDeletes, ...newlyEnabledDeletes])],
     allowParentExpansion: true,
     protectPreviousNonWritableParents: true,
     previousNonWritableModules,

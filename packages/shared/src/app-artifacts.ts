@@ -173,11 +173,11 @@ function parseAppVerificationChecks(
       continue;
     }
 
-    let id = sanitizeCheckSlug(item.id, `check-${checks.length + 1}`);
-    if (usedIds.has(id)) {
-      let n = 2;
-      while (usedIds.has(`${id}-${n}`)) n++;
-      id = `${id}-${n}`.slice(0, 48);
+    const baseId = sanitizeCheckSlug(item.id, `check-${checks.length + 1}`);
+    let id = baseId;
+    for (let n = 2; usedIds.has(id); n++) {
+      const suffix = `-${n}`;
+      id = `${baseId.slice(0, Math.max(1, 48 - suffix.length))}${suffix}`;
     }
 
     const rawSteps = item.steps;
@@ -348,7 +348,7 @@ function parseAppVerificationChecks(
         expectedOperation = normalizedOp as AppRuntimeCheckOperation;
       } else if (strict) {
         issues.push(
-          `Check "${id}" has invalid expectedOperation "${String(item.expectedOperation)}". Use "read", "create", or "update".`,
+          `Check "${id}" has invalid expectedOperation "${String(item.expectedOperation)}". Use "read", "create", "update", or "delete".`,
         );
         continue;
       }
@@ -366,10 +366,11 @@ function parseAppVerificationChecks(
       const isExpectedWrite =
         expectedOperation === 'create' ||
         expectedOperation === 'update' ||
+        expectedOperation === 'delete' ||
         (expectedOperation === undefined && isWriteLikeCheck(steps));
       if (isExpectedWrite && !hasWriteProofExpectation(expect)) {
         issues.push(
-          `Check "${id}" submits a form write but only asserts dom_changed/no_alert_error. Assert the created or updated visible record value with text_visible (in addition to no_alert_error).`,
+          `Check "${id}" submits a form write but only asserts dom_changed/no_alert_error. Assert the created, updated, or deleted visible record change with text_visible or text_absent (in addition to no_alert_error).`,
         );
         continue;
       }

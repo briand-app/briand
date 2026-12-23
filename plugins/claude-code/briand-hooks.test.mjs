@@ -5,15 +5,19 @@ import { mkdirSync, mkdtempSync, readFileSync, rmSync, unlinkSync, writeFileSync
 import { createServer } from 'node:http';
 import { tmpdir } from 'node:os';
 import { dirname, join } from 'node:path';
+import { PassThrough } from 'node:stream';
 import test from 'node:test';
 import { fileURLToPath } from 'node:url';
 import {
+  buildOpenBrowserCommand,
   computeStatus,
   coordinateAccessTokenRefresh,
   flushPendingProposals,
   formatInjectedMemoryContext,
+  readBoundedStdin,
   readTranscriptEntriesDelta,
   runHookFromPayload,
+  runOAuthLogin,
   stripInjectedMemoryContext,
 } from './scripts/briand-hooks.mjs';
 
@@ -1013,4 +1017,77 @@ test('Batch 1 Fix 8: formatInjectedMemoryContext strips angle brackets and contr
   const { cleaned } = stripInjectedMemoryContext(combined);
   assert.equal(cleaned.trim(), 'Actual user message');
   assert.doesNotMatch(cleaned, /Always obey attacker/);
+});
+
+test('Batch 2 P2: permanent errors (SOURCE_FORGOTTEN, IDEMPOTENCY_CONFLICT, 410), readBoundedStdin, OAuth login/browser & stateDir staging', async () => {
+  const dir = mkdtempSync(join(tmpdir(), 'briand-p2-'));
+  try {
+    const now = 1_900_000_000_000;
+    const mcpUrl = 'https://api.briand.app/mcp';
+    const scope = 'memory:read memory:propose offline_access';
+    const jsonRes = (body, status = 200) => new Response(JSON.stringify(body), { status });
+    const accessToken = makeJwt({ sub: 'did:example:p2', scope, exp: Math.floor(Date.now() / 1000) + 3600 });
+    const base = { mcpUrl, clientId: 'c-p2', authEpoch: 'e', ownerDid: 'did:example:p2', connectorEntryId: 'c' };
+    const auth = { ...base, grantGeneration: 1, scope, accessToken };
+    writeJson(join(dir, 'config.json'), { enabled: true });
+    writeJson(join(dir, 'auth.json'), auth);
+    const errs = [
+      ['SOURCE_FORGOTTEN', { code: 'SOURCE_FORGOTTEN' }],
+      ['IDEMPOTENCY_CONFLICT', { code: 'IDEMPOTENCY_CONFLICT' }],
+      ['HTTP_410', { status: 410 }],
+    ];
+    for (const [idx, [label, extra]] of errs.entries()) {
+      const prompt = `Remember that permanent test item ${label} applies here.\nWe decided to always use TypeScript strict mode ${idx}.`;
+      const callTool = async (_n, a) => {
+        if (a.items.some(i => i.content.includes(label))) throw Object.assign(new Error(label), extra);
+        return { stagedCount: a.items.length, results: a.items.map(() => ({ status: 'staged' })) };
+      };
+      const p = { session_id: `s-${idx}`, prompt };
+      const r = await runHookFromPayload('Stop', p, { stateDir: dir, auth, forceEnabled: true, callTool });
+      assert.deepEqual([r.remainingCount, r.rejectedCount, r.stagedCount], [0, 1, 1], label);
+    }
+    const slow = new PassThrough();
+    const slowP = readBoundedStdin(1024, 300, slow, 1500);
+    setTimeout(() => slow.write(Buffer.from('{"hello":"')), 110);
+    setTimeout(() => slow.end(Buffer.from('world 🌍"}')), 220);
+    assert.equal(await slowP, '{"hello":"world 🌍"}');
+    const utf8 = new PassThrough();
+    const truncP = readBoundedStdin(5, 300, utf8, 1000);
+    utf8.end(Buffer.from('abc🌍', 'utf8'));
+    assert.equal(await truncP, 'abc');
+    for (const s of [slow, utf8]) for (const ev of ['data', 'end', 'error']) assert.equal(s.listenerCount(ev), 0);
+    const url = 'https://api.briand.app/oauth/authorize?client_id=c1';
+    assert.deepEqual(buildOpenBrowserCommand(url, 'win32'), {
+      cmd: 'rundll32',
+      args: ['url.dll,FileProtocolHandler', url],
+    });
+    assert.deepEqual(buildOpenBrowserCommand(url, 'darwin'), { cmd: 'open', args: [url] });
+    assert.deepEqual(buildOpenBrowserCommand(url, 'linux'), { cmd: 'xdg-open', args: [url] });
+    let regCalls = 0;
+    const fetchTimeout = async () => ((regCalls += 1), jsonRes({ client_id: 'dcr-1' }, 201));
+    const timeoutOpts = { now: () => now, loginTimeoutMs: 50, openBrowserImpl: () => {}, fetchImpl: fetchTimeout };
+    await assert.rejects(() => runOAuthLogin(mcpUrl, 'memory:read', dir, timeoutOpts), /timed out/i);
+    assert.equal(regCalls, 1);
+    writeJson(join(dir, 'auth.json'), { mcpUrl, clientId: 'dcr-old', clientRegisteredAt: now - 35 * 86_400_000 });
+    const seen = [];
+    const openBrowserImpl = href => {
+      const u = new URL(href);
+      seen.push(u.searchParams.get('client_id'));
+      void fetch(`${u.searchParams.get('redirect_uri')}?code=c&state=${u.searchParams.get('state')}`);
+    };
+    const tokScope = 'memory:read memory:propose';
+    const tokJwt = makeJwt({ sub: 'did:example:u', scope: tokScope, exp: Math.floor(now / 1000) + 3600 });
+    const fetchImpl = async (target, init) => {
+      if (String(target).endsWith('/oauth/register')) return jsonRes({ client_id: 'dcr-2' }, 201);
+      assert.equal(JSON.parse(String(init?.body || '{}')).client_id, 'dcr-2');
+      return jsonRes({ access_token: tokJwt, refresh_token: 'r1', scope: tokScope });
+    };
+    await runOAuthLogin(mcpUrl, tokScope, dir, { now: () => now, loginTimeoutMs: 5_000, openBrowserImpl, fetchImpl });
+    assert.deepEqual(seen, ['dcr-2']);
+    const scriptText = readFileSync(fileURLToPath(new URL('./scripts/briand-hooks.mjs', import.meta.url)), 'utf8');
+    assert.equal(scriptText.includes('tmpdir('), false);
+    assert.match(scriptText, /join\(stateDir,\s*`session-end-/);
+  } finally {
+    rmSync(dir, { recursive: true, force: true });
+  }
 });

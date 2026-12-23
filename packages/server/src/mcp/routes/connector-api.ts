@@ -9,7 +9,11 @@ import { isReservedModule } from '@briand/shared/reserved-modules';
 import express, { type Request, type Router } from 'express';
 import { TurnError } from '../../http-error.js';
 import type { InferenceAuth } from '../../inference-auth.js';
-import { MINIMAL_INITIAL_OAUTH_SCOPES, OAuthEnrollmentError } from '../../wallet-oauth/connect-controller.js';
+import {
+  MINIMAL_INITIAL_OAUTH_SCOPES,
+  OAuthEnrollmentError,
+  validateOwnerMemoryScopes,
+} from '../../wallet-oauth/connect-controller.js';
 import type { OAuthIssuer } from '../../wallet-oauth/oidc-issuer.js';
 import { WalletConnectError } from '../../wallet-oauth/wallet-transactions.js';
 import { buildPublicOAuthSetupBundle } from './bundles.js';
@@ -144,16 +148,27 @@ function registerEnrollmentRoutes(
       const grantedScopes = parseScopeListInput(body.grantedScopes ?? body.approvedScopes ?? body.approved_scopes) ?? [
         ...MINIMAL_INITIAL_OAUTH_SCOPES,
       ];
+      if (body.allowedMemoryScopes !== undefined && !Array.isArray(body.allowedMemoryScopes)) {
+        throw new TurnError(400, 'allowedMemoryScopes must be an array of memory scopes.');
+      }
+      const allowedMemoryScopes = (
+        Array.isArray(body.allowedMemoryScopes)
+          ? body.allowedMemoryScopes.map(String)
+          : [...DEFAULT_CONNECTOR_MEMORY_SCOPES]
+      ) as ConnectorMemoryScope[];
+      validateOwnerMemoryScopes(grantedScopes, allowedMemoryScopes, Array.isArray(body.allowedMemoryScopes));
+      const clientId = String(body.clientId || 'claude-code').trim();
+      const displayName = String(body.displayName || clientId || 'Claude Code')
+        .trim()
+        .slice(0, 120);
       // Never pass caller-supplied verifiedOrigin; connectController enforces CIMD-only verifiedOrigin.
       const entry = await oauthIssuer.connectController.upsertConnectorEntry({
         ownerDid,
-        clientId: String(body.clientId || 'claude-code'),
-        displayName: String(body.displayName || body.clientId || 'Claude Code'),
+        clientId,
+        displayName: displayName || clientId || 'Claude Code',
         mode: 'replace',
         allowedProtocols: requestedProtocols,
-        allowedMemoryScopes: Array.isArray(body.allowedMemoryScopes)
-          ? (body.allowedMemoryScopes.map(String) as ConnectorMemoryScope[])
-          : [...DEFAULT_CONNECTOR_MEMORY_SCOPES],
+        allowedMemoryScopes,
         grantedScopes,
         delegatedGrant:
           body.delegatedGrant && typeof body.delegatedGrant === 'object'
@@ -244,6 +259,10 @@ function registerEnrollmentRoutes(
       const baseUrl = resolveSafeBaseUrl(oauthIssuer, req);
       const body = (req.body || {}) as Record<string, unknown>;
       const transactionId = String(body.transactionId || '').trim();
+      const txStatus = oauthIssuer.walletTransactions.getTransactionStatus(transactionId);
+      if (txStatus.expectedOwnerDid !== ownerDid || txStatus.oauthBinding) {
+        return res.status(404).json({ error: 'Wallet transaction not found.', code: 'transaction-not-found' });
+      }
 
       const verified = await oauthIssuer.walletTransactions.verifyWalletCallbackOnce({ transactionId });
       if (verified.ownerDid !== ownerDid) {
@@ -342,6 +361,7 @@ function registerConnectorManagementRoutes(router: Router, deps: ConnectorApiDep
       }
       const updated = oauthIssuer.connectController.revokeConnectorModule(ownerDid, entryId, moduleUri);
       if (!updated) throw new TurnError(404, 'Active connector registration entry not found.');
+      await oauthIssuer.connectController.flushDelegateProtocolSync(ownerDid, entryId);
       res.json({ connector: updated });
     } catch (err) {
       next(err);

@@ -48,4 +48,4 @@ briand-hooks disable
 briand-hooks logout
 ```
 
-`memory:propose` is left unchecked by default during OAuth consent; leave it unchecked for recall-only use, or check it when signing in if you want automatic capture of user-authored facts, preferences, decisions, and constraints.
+`memory:propose` is checked by default during OAuth consent (under the Recommended preset) so Briand can queue user-authored facts, preferences, decisions, and constraints for your review; uncheck it or pick Read only when signing in if you prefer recall-only use.

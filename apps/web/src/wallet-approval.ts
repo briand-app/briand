@@ -29,18 +29,26 @@ export interface WalletSettings {
   relayWalletPath: string;
 }
 
-let reason: ApprovalReason | undefined;
+const reasonStack: Array<{ token: symbol; reason: ApprovalReason | undefined }> = [];
 let scope: ApprovalScope | undefined;
 let starterHandoffToken: string | undefined;
 
+function currentApprovalReason(): ApprovalReason | undefined {
+  for (let i = reasonStack.length - 1; i >= 0; i--) {
+    if (reasonStack[i]!.reason !== undefined) return reasonStack[i]!.reason;
+  }
+  return undefined;
+}
+
 /** Runs `work` with a reason the approval dialog shows if `work` asks the wallet for anything. */
 export async function withApprovalReason<T>(next: ApprovalReason | undefined, work: () => Promise<T>): Promise<T> {
-  const previous = reason;
-  reason = next;
+  const token = Symbol('approval-reason');
+  reasonStack.push({ token, reason: next });
   try {
     return await work();
   } finally {
-    reason = previous;
+    const idx = reasonStack.findIndex(entry => entry.token === token);
+    if (idx >= 0) reasonStack.splice(idx, 1);
   }
 }
 
@@ -82,7 +90,7 @@ export function secondaryApprovals(initial: ConnectHandler, wallet: WalletSettin
         starterHandoffToken: isRefresh ? undefined : handoff,
         renewing: isRefresh ? (next?.renewing ?? true) : false,
         added: isRefresh ? (next?.added ?? []) : [],
-        reason,
+        reason: currentApprovalReason(),
       });
     },
   };

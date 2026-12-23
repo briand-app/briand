@@ -3,6 +3,7 @@ import assert from 'node:assert/strict';
 import { createHash } from 'node:crypto';
 import { CloudflareContainerProvisioner } from './cf-container-provisioner.js';
 import { generateEd25519KeyPair } from '@briand/shared/capability-contract';
+import { SoftwareEnclaveAttestationProvider } from '@briand/shared/enclave-attestation';
 import { verifySplitPlaneAssertion, type GatewayToMachineClaims } from '@briand/shared/split-plane-auth';
 
 describe('CloudflareContainerProvisioner', () => {
@@ -12,9 +13,23 @@ describe('CloudflareContainerProvisioner', () => {
     const machineId = `cf-wkr-${ownerHash.slice(0, 16)}`;
     const volumeId = `cf-r2-${ownerHash.slice(0, 16)}`;
     const gatewayKeys = await generateEd25519KeyPair();
+    const ecdh = (await crypto.subtle.generateKey({ name: 'ECDH', namedCurve: 'P-256' }, true, [
+      'deriveKey',
+    ])) as CryptoKeyPair;
+    const enclavePublicKeyJwk = await crypto.subtle.exportKey('jwk', ecdh.publicKey);
+    const attProv = new SoftwareEnclaveAttestationProvider({
+      machineId,
+      ownerDidHash: ownerHash,
+      enclavePublicKeyJwk,
+      coordinatorPublicKeyJwk: gatewayKeys.publicKeyJwk,
+      coordinatorPrivateKey: gatewayKeys.privateKey,
+      pcrs: { pcr0: '11', PCR_1: '22', PCR0: '33' },
+    });
     const calls: string[] = [];
     let state = 'suspended';
     let volumeExists = true;
+    let healthMode = 'valid';
+    let healthAttempts = 0;
 
     const mockFetch: typeof fetch = async (input, init) => {
       const url = new URL(input instanceof Request ? input.url : String(input));
@@ -55,10 +70,19 @@ describe('CloudflareContainerProvisioner', () => {
           expectedBodySha256: createHash('sha256').update('').digest('hex'),
         });
         assert.equal(verified.valid, true);
+        healthAttempts++;
+        const att = await attProv.issueAttestation({
+          nonce: healthMode === 'nonce' ? 'bad' : (url.searchParams.get('nonce') ?? ''),
+        });
+        att.pcrs = { PCR0: '33', pcr0: '11', PCR_1: '22' };
+        if (healthMode === 'sig') att.signatureOrQuote = 'A'.repeat(att.signatureOrQuote.length);
         return Response.json({
           ok: true,
-          enclavePublicKeyJwk: { kty: 'EC', crv: 'P-256', x: 'abc', y: 'def' },
+          machineId: healthMode === 'machine' ? 'cf-wkr-x' : machineId,
+          ownerDid: healthMode === 'owner' ? 'did:dht:x' : ownerDid,
+          enclavePublicKeyJwk,
           coordinatorPublicKeyJwk: gatewayKeys.publicKeyJwk,
+          enclaveAttestation: att,
         });
       }
       if (method === 'POST' && url.pathname === `/proxy/${ownerHash}/internal/worker/prepare-suspend`) {
@@ -105,6 +129,8 @@ describe('CloudflareContainerProvisioner', () => {
 
     const provisioner = new CloudflareContainerProvisioner({
       controlUrl: 'http://workers.briand.internal',
+      healthPollAttempts: 5,
+      healthPollIntervalMs: 10,
       fetch: mockFetch,
     });
 
@@ -116,14 +142,25 @@ describe('CloudflareContainerProvisioner', () => {
     assert.equal(ensured.machineId, machineId);
     assert.equal(ensured.internalUrl, `http://workers.briand.internal/proxy/${ownerHash}`);
 
-    const woke = await provisioner.wakeMachine(machineId, {
+    const wakeOpts = {
       ownerDid,
       tier: 'starter',
       gatewayPrivateKey: gatewayKeys.privateKey,
       gatewayPublicKeyJwk: gatewayKeys.publicKeyJwk,
-    });
-    assert.equal(woke.state, 'awake');
-    assert.ok(woke.enclavePublicKeyJwk);
+    };
+    const woke = await provisioner.wakeMachine(machineId, wakeOpts);
+    assert.ok(woke.state === 'awake' && woke.enclavePublicKeyJwk && woke.enclaveAttestation && healthAttempts === 1);
+    for (const [m, re] of [
+      ['machine', /machineId/],
+      ['owner', /ownerDid/],
+      ['nonce', /nonce/],
+      ['sig', /attestation failed/],
+    ] as const) {
+      [healthMode, healthAttempts] = [m, 0];
+      await assert.rejects(() => provisioner.wakeMachine(machineId, wakeOpts), re);
+      assert.equal(healthAttempts, 1, m);
+    }
+    healthMode = 'valid';
 
     const suspended = await provisioner.suspendMachine(machineId, {
       ownerDid,

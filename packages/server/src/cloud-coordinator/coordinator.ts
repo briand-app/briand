@@ -1,7 +1,11 @@
 import { hkdfSync } from 'node:crypto';
 import { mkdirSync } from 'node:fs';
 import type { AppArtifact, AppBuildPackage } from '@briand/shared/app-artifacts';
-import type { BackgroundDataOperation, BackgroundDataResult } from '@briand/shared/background-data';
+import {
+  getBackgroundDataOperationMeta,
+  type BackgroundDataOperation,
+  type BackgroundDataResult,
+} from '@briand/shared/background-data';
 import type {
   ConnectorRegistrationEntry,
   SealedMachineDelegatedSessionEnvelope,
@@ -212,17 +216,9 @@ export class CloudCoordinator implements EnclaveDelegatedSessionBridge, EnclaveD
     if (!this.fleetLedger.getMachine(accountId)) {
       throw new MemoryMcpError('Connect your wallet before starting this operation.', 401, 'NO_DELEGATED_SESSION');
     }
-    const readOnly =
-      request.operation === 'status' ||
-      request.operation === 'check-access' ||
-      request.operation === 'query' ||
-      request.operation === 'exists' ||
-      request.operation === 'read-file' ||
-      request.operation === 'notebook-read';
-    const timeoutMs =
-      request.operation === 'status' || request.operation === 'check-access'
-        ? this.requestTimeouts.check
-        : this.requestTimeouts.data;
+    const meta = getBackgroundDataOperationMeta(request);
+    const readOnly = meta.readOnly;
+    const timeoutMs = meta.kind === 'control' ? this.requestTimeouts.check : this.requestTimeouts.data;
     return whileActive(this.lifecycleDeps, accountId, async () => {
       for (let attempt = 1; ; attempt++) {
         const began = performance.now();
@@ -411,6 +407,7 @@ export class CloudCoordinator implements EnclaveDelegatedSessionBridge, EnclaveD
       idleTimers: this.idleTimers,
       verifiedAwake: this.verifiedAwake,
       syncedAwakeMachines: this.syncedAwakeMachines,
+      wakeInFlight: this.wakeInFlight,
       suspending: this.suspending,
       backgroundSyncs: this.backgroundSyncs,
       clearIdleTimer: accountId => clearIdleTimer(this.lifecycleDeps, accountId),

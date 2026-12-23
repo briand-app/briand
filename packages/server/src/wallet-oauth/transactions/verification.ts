@@ -144,110 +144,122 @@ function readCachedVerifiedCallback(
   };
 }
 
+type VerifiedWalletCallbackResult = ReturnType<typeof readCachedVerifiedCallback>;
+
+const inflightVerifications = new WeakMap<WalletTransactionDb, Map<string, Promise<VerifiedWalletCallbackResult>>>();
+
 /**
  * Verifies the wallet callback once, purges transport secrets, and transitions
  * `callback_received -> wallet_verified_pending_consent` without mutating grants
- * or issuing an OAuth code. Reuses cached verified state on subsequent calls.
+ * or issuing an OAuth code. Reuses cached verified state on subsequent calls and
+ * coalesces concurrent in-flight verifications per transaction ID.
  */
 export async function verifyWalletCallbackOnce(
   txDb: WalletTransactionDb,
   config: VerificationRuntimeConfig,
   input: { transactionId: string; expectedOAuthBinding?: CanonicalOAuthBinding },
-): Promise<{
-  ownerDid: string;
-  session: VerifiedWalletSession;
-  oauthBinding?: CanonicalOAuthBinding;
-  connectorMeta?: ConnectorEnrollmentMeta;
-  ownerConsent?: WalletOwnerConsentSelection;
-  alreadyVerified: boolean;
-  hasConfirmationChallenge: boolean;
-}> {
+): Promise<VerifiedWalletCallbackResult> {
   const cached = txDb.runTransaction((decisionTime, markExpired) => {
     const { row, status } = txDb.loadActiveTx(input.transactionId, decisionTime, markExpired, {
       expectedOAuthBinding: input.expectedOAuthBinding,
     });
-    if (status !== 'wallet_verified_pending_consent') return undefined;
-    return readCachedVerifiedCallback(txDb, input.transactionId, row, decisionTime, markExpired);
+    return status === 'wallet_verified_pending_consent'
+      ? readCachedVerifiedCallback(txDb, input.transactionId, row, decisionTime, markExpired)
+      : undefined;
   });
   if (cached) return cached;
 
-  const reserved = reserveConnectVerification(txDb, input);
-  let verifiedProof: Awaited<ReturnType<typeof verifyConnectResponsePayload>>['verifiedProof'];
-  let verifiedSession: VerifiedWalletSession;
-  try {
-    ({ verifiedProof, verifiedSession } = await verifyConnectResponsePayload({
-      payload: reserved.payload,
-      responseJwe: reserved.responseJwe,
-      responsePrivateKey: reserved.responsePrivateKey,
-      activeRequest: reserved.activeRequest,
-      walletEpk: reserved.walletEpk,
-      didResolver: config.didResolver,
-      defaultDwnEndpoints: config.defaultDwnEndpoints,
-      production: config.production,
-    }));
-  } catch {
-    if (reserved.attemptNumber >= CONNECT_VERIFICATION_ATTEMPTS) {
-      txDb.markFailedExhausted(input.transactionId);
+  let inflight = inflightVerifications.get(txDb);
+  if (!inflight) inflightVerifications.set(txDb, (inflight = new Map()));
+  const existing = inflight.get(input.transactionId);
+  if (existing) return existing;
+
+  const pending = (async (): Promise<VerifiedWalletCallbackResult> => {
+    const reserved = reserveConnectVerification(txDb, input);
+    let verifiedProof: Awaited<ReturnType<typeof verifyConnectResponsePayload>>['verifiedProof'];
+    let verifiedSession: VerifiedWalletSession;
+    try {
+      ({ verifiedProof, verifiedSession } = await verifyConnectResponsePayload({
+        payload: reserved.payload,
+        responseJwe: reserved.responseJwe,
+        responsePrivateKey: reserved.responsePrivateKey,
+        activeRequest: reserved.activeRequest,
+        walletEpk: reserved.walletEpk,
+        didResolver: config.didResolver,
+        defaultDwnEndpoints: config.defaultDwnEndpoints,
+        production: config.production,
+      }));
+    } catch {
+      if (reserved.attemptNumber >= CONNECT_VERIFICATION_ATTEMPTS) {
+        txDb.markFailedExhausted(input.transactionId);
+        throw new WalletConnectError(
+          'verification-attempts-exhausted',
+          429,
+          'Maximum verification attempts (5) exhausted; transaction secrets purged.',
+        );
+      }
       throw new WalletConnectError(
-        'verification-attempts-exhausted',
-        429,
-        'Maximum verification attempts (5) exhausted; transaction secrets purged.',
+        'wallet-verification-failed',
+        401,
+        `Wallet response verification failed (${CONNECT_VERIFICATION_ATTEMPTS - reserved.attemptNumber} attempts remaining).`,
       );
     }
-    throw new WalletConnectError(
-      'wallet-verification-failed',
-      401,
-      `Wallet response verification failed (${CONNECT_VERIFICATION_ATTEMPTS - reserved.attemptNumber} attempts remaining).`,
-    );
-  }
 
-  return txDb.runTransaction((decisionTime, markExpired) => {
-    const { row, status } = txDb.loadActiveTx(input.transactionId, decisionTime, markExpired, {
-      expiredMessage: 'Wallet transaction expired during verification.',
-    });
-    if (status === 'wallet_verified_pending_consent') {
-      return readCachedVerifiedCallback(txDb, input.transactionId, row, decisionTime, markExpired);
-    }
-    if (status !== 'callback_received') {
-      throw new WalletConnectError('transaction-not-active', 409, 'Transaction already completed or cancelled.');
-    }
-    const nowSec = Math.floor(decisionTime / 1000);
-    if (
-      verifiedProof.audience !== reserved.payload.audience ||
-      verifiedProof.challenge !== reserved.payload.challenge ||
-      verifiedProof.requestDigest !== reserved.activeRequestDigest ||
-      verifiedProof.expiresAt <= nowSec
-    ) {
-      throw new WalletConnectError('proof-expired', 410, 'Owner authentication proof expired or mismatched.');
-    }
+    return txDb.runTransaction((decisionTime, markExpired) => {
+      const { row, status } = txDb.loadActiveTx(input.transactionId, decisionTime, markExpired, {
+        expiredMessage: 'Wallet transaction expired during verification.',
+      });
+      if (status === 'wallet_verified_pending_consent') {
+        return readCachedVerifiedCallback(txDb, input.transactionId, row, decisionTime, markExpired);
+      }
+      if (status !== 'callback_received') {
+        throw new WalletConnectError('transaction-not-active', 409, 'Transaction already completed or cancelled.');
+      }
+      const nowSec = Math.floor(decisionTime / 1000);
+      if (
+        verifiedProof.audience !== reserved.payload.audience ||
+        verifiedProof.challenge !== reserved.payload.challenge ||
+        verifiedProof.requestDigest !== reserved.activeRequestDigest ||
+        verifiedProof.expiresAt <= nowSec
+      ) {
+        throw new WalletConnectError('proof-expired', 410, 'Owner authentication proof expired or mismatched.');
+      }
 
-    const verifiedPayload: EncryptedTransactionPayload = {
-      ...reserved.payload,
-      secrets: undefined,
-      verifiedCallback: {
+      // Re-decrypt the current row so concurrent `setOwnerConsent` updates during async DID resolution are preserved.
+      const latestPayload = txDb.decryptPayload(input.transactionId, row.encrypted_payload as Uint8Array | null);
+      const verifiedPayload: EncryptedTransactionPayload = {
+        ...reserved.payload,
+        ...(latestPayload.ownerConsent ? { ownerConsent: latestPayload.ownerConsent } : {}),
+        secrets: undefined,
+        verifiedCallback: {
+          ownerDid: verifiedSession.ownerDid,
+          proofExpiresAt: verifiedProof.expiresAt,
+          verifiedSession,
+        },
+      };
+      txDb.db
+        .prepare(
+          `UPDATE wallet_transactions
+           SET status = 'wallet_verified_pending_consent', encrypted_payload = ?, updated_at = ?
+           WHERE transaction_id = ? AND status = 'callback_received'`,
+        )
+        .run(txDb.encryptPayload(input.transactionId, verifiedPayload), decisionTime, input.transactionId);
+
+      return {
         ownerDid: verifiedSession.ownerDid,
-        proofExpiresAt: verifiedProof.expiresAt,
-        verifiedSession,
-      },
-    };
-    txDb.db
-      .prepare(
-        `UPDATE wallet_transactions
-         SET status = 'wallet_verified_pending_consent', encrypted_payload = ?, updated_at = ?
-         WHERE transaction_id = ? AND status = 'callback_received'`,
-      )
-      .run(txDb.encryptPayload(input.transactionId, verifiedPayload), decisionTime, input.transactionId);
-
-    return {
-      ownerDid: verifiedSession.ownerDid,
-      session: verifiedSession,
-      ...(verifiedPayload.oauthBinding ? { oauthBinding: verifiedPayload.oauthBinding } : {}),
-      ...(verifiedPayload.connectorMeta ? { connectorMeta: verifiedPayload.connectorMeta } : {}),
-      ...(verifiedPayload.ownerConsent ? { ownerConsent: verifiedPayload.ownerConsent } : {}),
-      alreadyVerified: false,
-      hasConfirmationChallenge: false,
-    };
+        session: verifiedSession,
+        ...(verifiedPayload.oauthBinding ? { oauthBinding: verifiedPayload.oauthBinding } : {}),
+        ...(verifiedPayload.connectorMeta ? { connectorMeta: verifiedPayload.connectorMeta } : {}),
+        ...(verifiedPayload.ownerConsent ? { ownerConsent: verifiedPayload.ownerConsent } : {}),
+        alreadyVerified: false,
+        hasConfirmationChallenge: false,
+      };
+    });
+  })().finally(() => {
+    if (inflight.get(input.transactionId) === pending) inflight.delete(input.transactionId);
   });
+  inflight.set(input.transactionId, pending);
+  return pending;
 }
 
 /**

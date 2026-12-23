@@ -8,7 +8,7 @@ import { sanitizeAppVerificationChecks, type AppBuildPackage } from '@briand/sha
 import { findModule, moduleFingerprintSource } from '@briand/shared/module-directory';
 import { protocolPaths } from '@briand/shared/record-schema';
 import { MicroAppArtifactStore, MicroAppBuildError } from './microapp-artifacts.js';
-import { extractFixtureDisplayTokens } from './microapp-intent-checks.js';
+import { extractFixtureDisplayTokens } from './microapps/intent-checks/index.js';
 import {
   captureAppPreviewsWithReport,
   closeWithTimeout,
@@ -16,7 +16,9 @@ import {
   formatRuntimeIssuesForRepair,
   MOBILE_VIEWPORT,
   sanitizePreviewScreenshots,
-} from './microapp-screenshots.js';
+} from './microapps/screenshots/index.js';
+import { closeDistServer, launchHeadlessChromium, startDistServer } from './microapps/screenshots/browser.js';
+import { createScreenshotCollector } from './microapps/screenshots/views.js';
 import { WorkerSandboxManager } from './worker-sandbox.js';
 
 const TASKS_BUNDLE = findModule('tasks')!.bundle;
@@ -1029,5 +1031,78 @@ export default function App() {
     );
   } finally {
     await rm(baseDir, { recursive: true, force: true });
+  }
+});
+
+test('createScreenshotCollector steps down JPEG quality (78 -> 60 -> 40) and Dock Refresh + useDataSource handle crashes/races', async () => {
+  const [qs, shots]: [number[], any[]] = [[], []];
+  const shot = async ({ quality: q }: any) => (qs.push(q), Buffer.alloc(q > 40 ? 450_000 : 180_000));
+  const take = createScreenshotCollector({ shots, maxScreenshots: 4, isTimedOut: () => false });
+  assert.equal(await take({ screenshot: shot } as any, 'desktop-overview', 'D', 'desktop', DESKTOP_VIEWPORT), true);
+  assert.deepEqual([qs, shots.length], [[78, 60, 40], 1]);
+
+  const dir = await mkdtemp(join(tmpdir(), 'briand-dock-'));
+  const sb = new WorkerSandboxManager({ lotsBaseDir: join(dir, 'sb'), useBwrap: false });
+  const store = new MicroAppArtifactStore({ rootDir: join(dir, 'a'), sandbox: sb, capturePreviews: false });
+  let browser: Awaited<ReturnType<typeof launchHeadlessChromium>> | undefined;
+  let server: Awaited<ReturnType<typeof startDistServer>>['server'] | undefined;
+  try {
+    const pkg = createMapTabsBuildPackage();
+    pkg.manifest.appId = 'app-dock-ds-check';
+    pkg.manifest.dataSources = JSON.parse(
+      '[{"id":"slow","label":"S","url":"https://api.coinbase.com/v2/prices/BTC-USD/spot","format":"json","corsDirect":true},{"id":"fast","label":"F","url":"https://api.coinbase.com/v2/prices/ETH-USD/spot","format":"json","corsDirect":true}]',
+    );
+    pkg.source.tsx = `import React, { useState } from 'react'; import { useDataSource } from './runtime';
+function Crash() { if (sessionStorage.getItem('ok') !== '1') throw new Error('Transient render boom'); return <main><h1>Recovered cleanly</h1></main>; }
+function Ds() { const [s, setS] = useState<'slow' | 'fast'>('slow'); const { data, loading } = useDataSource<{ value: string }>(s); return <main><button id="fast" onClick={() => setS('fast')}>F</button><button id="slow" onClick={() => setS('slow')}>S</button><div id="ds">{loading ? 'loading' : 'idle'}:{data?.value ?? 'none'}</div></main>; }
+export default function App() { return location.search.includes('demo=1') ? <Crash /> : <Ds />; }`;
+    const dist = join(dir, 'dist');
+    await mkdir(dist, { recursive: true });
+    for (const f of (await store.build(pkg)).files) await writeFile(join(dist, f.path), Buffer.from(f.data, 'base64'));
+    const srv = await startDistServer(dist);
+    server = srv.server;
+    browser = await launchHeadlessChromium(15_000, () => false);
+    const ctx = await browser.newContext({ viewport: DESKTOP_VIEWPORT });
+
+    const page = await ctx.newPage();
+    await page.goto(`${srv.baseUrl}/?demo=1`, { waitUntil: 'domcontentloaded' });
+    await page.waitForSelector('[role="alert"]', { timeout: 10_000 });
+    assert.match((await page.textContent('#runtime-status')) ?? '', /Transient render boom/);
+    await page.evaluate(() => sessionStorage.setItem('ok', '1'));
+    for (const sel of ['#runtime-dock-toggle', '#runtime-refresh']) await page.click(sel);
+    await page.waitForSelector('#app h1', { timeout: 10_000 });
+    assert.equal(await page.textContent('#app h1'), 'Recovered cleanly');
+    assert.equal(await page.textContent('#runtime-status'), 'Sample data preview');
+
+    const dsPage = await ctx.newPage();
+    let [releaseSlow, slowCount]: [() => void, number] = [() => {}, 0];
+    const cors = { 'Access-Control-Allow-Origin': '*' };
+    await dsPage.route('https://api.coinbase.com/**', async route => {
+      const slow = route.request().url().includes('BTC-USD');
+      if (slow) await new Promise<void>(r => ((slowCount += 1), (releaseSlow = r)));
+      const body = JSON.stringify({ value: slow ? `stale-btc-${slowCount}` : 'fresh-eth' });
+      await route.fulfill({ status: 200, contentType: 'application/json', headers: cors, body });
+    });
+    await dsPage.route('**/host.js', r => r.fulfill({ status: 200, contentType: 'application/javascript', body: '' }));
+    await dsPage.goto(`${srv.baseUrl}/`, { waitUntil: 'domcontentloaded' });
+    await dsPage.evaluate(
+      `(async()=>{const[manifest,modules]=await Promise.all(['./manifest.json','./modules.json'].map(u=>fetch(u).then(r=>r.json())));const boot=(globalThis.__BRIAND_APP_BOOT__={manifest,modules,fixtures:{},demo:false,demoSplash:false});const{mountEnboxApp}=await import(new URL('./app.js',location.href).href);const ls=new Set(),ac=new AbortController();let snap=Object.freeze({phase:'connected',enbox:{connectedDid:'did:jwk:test'},session:{did:'did:jwk:test',identity:{name:'T'},signal:ac.signal},sync:{state:'idle',connectivity:'online'}});const conn={getSnapshot:()=>snap,subscribe:fn=>(ls.add(fn),()=>ls.delete(fn)),initialize:async()=>snap,connect:async()=>snap,connectVault:async()=>snap,refresh:async()=>snap,refreshDwnEndpoints:async()=>snap,retryRemote:async()=>snap,dispose:async()=>ac.abort(),disconnect:async()=>{snap=Object.freeze({phase:'disconnected'});ls.forEach(fn=>fn(snap));return snap;}};globalThis.__disconnect=()=>conn.disconnect();mountEnboxApp(document.getElementById('app'),boot,{manifest:{modules:[]},connection:conn,subscribe:()=>()=>{},store:()=>({}),initialize:async()=>snap,dispose:()=>conn.dispose()});})()`,
+    );
+    const w = (v: string) => dsPage.waitForFunction(x => document.getElementById('ds')?.textContent?.startsWith(x), v);
+    const flush = () => (releaseSlow(), dsPage.waitForTimeout(100));
+    await w('loading:none');
+    await dsPage.click('#fast');
+    await w('idle:fresh-eth');
+    await flush();
+    assert.equal(await dsPage.textContent('#ds'), 'idle:fresh-eth');
+    await dsPage.click('#slow');
+    await w('loading:');
+    await dsPage.evaluate(() => (globalThis as any).__disconnect());
+    await flush();
+    assert.equal(await dsPage.locator('#ds').count(), 0);
+  } finally {
+    if (browser) await closeWithTimeout(() => browser!.close(), 5_000);
+    if (server) await closeDistServer(server);
+    await rm(dir, { recursive: true, force: true });
   }
 });

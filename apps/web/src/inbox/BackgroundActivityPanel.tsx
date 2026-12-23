@@ -3,9 +3,8 @@ import { ArrowLeft, Check, Clock, ExternalLink, Flag, LoaderCircle, RefreshCw, S
 import type { CaptureReceipt } from '@briand/shared/workspace-protocol';
 import type { BackgroundJob, BackgroundJobStatus } from '@briand/shared/background-jobs';
 import { ApiError, type Memory } from '../api';
-import { backgroundApi, browserBackground } from '../background-client';
+import { backgroundApi } from '../background-client';
 import { watchChanges } from '../change-stream';
-import { browserData } from '../enbox-client';
 import { useBackgroundJobs } from '../use-background-jobs';
 import { JobAccessPrompt, waitsForWallet } from './JobAccessCard';
 import TurnPlanCard, { jobPlanPreview } from '../chat/TurnPlanCard';
@@ -14,8 +13,7 @@ import { AppBuildCard } from '../apps/ContextApp';
 import { BriandMark } from '../shared/BriandMark';
 import { jobStep } from '../job-progress';
 import { RoutinesPanel } from './RoutinesPanel';
-import { withApprovalReason } from '../wallet-approval';
-import { trackUndoJob, useSharedReceipts, useTrackedUndo } from '../workspace-stores';
+import { submitTrackedUndo, useSharedReceipts, useTrackedUndo } from '../workspace-stores';
 import { errorText, isEntitlementErrorCode } from '../shared/ui';
 import './activity.css';
 
@@ -217,35 +215,21 @@ export default function BackgroundActivityPanel({
     return jobs.find(j => j.id === tracked.jobId) ?? tracked.job;
   };
   const submitReceiptUndo = async (receipt: CaptureReceipt) => {
-    if (!ownerDid || browserData.getSnapshot().did !== ownerDid) {
-      throw new Error('The connected wallet changed.');
-    }
-    const isDelete = receipt.operation === 'delete' || receipt.after === null;
-    const isDeleteOrEdit = isDelete || receipt.operation === 'update' || isObject(receipt.before);
-    const needed: 'write' | 'delete' = isDeleteOrEdit ? 'write' : 'delete';
-    if (receipt.module) {
-      await withApprovalReason(
+    if (!ownerDid) throw new Error('The connected wallet changed.');
+    const res = await submitTrackedUndo(
+      ownerDid,
+      [
         {
-          purpose: isDelete
-            ? 'Restore this removed record in your Enbox Node.'
-            : needed === 'delete'
-              ? 'Undo this saved record in your Enbox Node.'
-              : 'Restore the previous version of this edited record.',
+          operationId: receipt.operationId,
+          module: receipt.module,
+          path: receipt.path,
+          receipt,
+          liveJob: resolveUndoJob(receipt.operationId),
         },
-        () => browserBackground.authorize([receipt.module], true, { [receipt.module]: needed }),
-      );
-      if (browserData.getSnapshot().did !== ownerDid) {
-        throw new Error('The connected wallet changed.');
-      }
-    }
-    const tracked = trackedUndo.get(receipt.operationId);
-    const prevJob = resolveUndoJob(receipt.operationId);
-    const isRetry = Boolean(tracked && prevJob && (prevJob.status === 'failed' || prevJob.status === 'cancelled'));
-    const nextAttempt = isRetry ? tracked!.attempt + 1 : (tracked?.attempt ?? 0);
-    const idempotencyKey =
-      nextAttempt === 0 ? `undo:${receipt.operationId}` : `undo:${receipt.operationId}:retry:${nextAttempt}`;
-    const job = await browserBackground.submit('capture.undo', { operationId: receipt.operationId }, idempotencyKey);
-    trackUndoJob(ownerDid, receipt.operationId, job, nextAttempt);
+      ],
+      { recentJobs: jobs },
+    );
+    if (res.errors.length) throw new Error(res.errors[0]);
   };
   const decided = () => {
     reload();
@@ -354,7 +338,9 @@ export default function BackgroundActivityPanel({
             <button
               className="button secondary"
               disabled={!!busy}
-              onClick={() => void act(job.id, () => backgroundApi(`/jobs/${job.id}/retry`, { method: 'POST' }))}
+              onClick={() =>
+                void act(job.id, () => backgroundApi(`/jobs/${encodeURIComponent(job.id)}/retry`, { method: 'POST' }))
+              }
             >
               <RefreshCw size={14} /> Retry
             </button>
@@ -369,7 +355,9 @@ export default function BackgroundActivityPanel({
               className="icon-button"
               aria-label={`Cancel ${job.title}`}
               disabled={!!busy}
-              onClick={() => void act(job.id, () => backgroundApi(`/jobs/${job.id}/cancel`, { method: 'POST' }))}
+              onClick={() =>
+                void act(job.id, () => backgroundApi(`/jobs/${encodeURIComponent(job.id)}/cancel`, { method: 'POST' }))
+              }
             >
               <Square size={15} />
             </button>

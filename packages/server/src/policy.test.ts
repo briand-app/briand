@@ -961,7 +961,12 @@ test('Batch 1 security: rejected tool rawToolArgs are redacted, output check scr
             id: 'tr-1',
             name: 'records_save',
             status: 'completed',
-            arguments: { title: 'Safe note', apiKey: 'should-be-scrubbed' },
+            arguments: {
+              title: 'Safe note',
+              apiKey: 'should-be-scrubbed',
+              nested: { password: 'secret-password-999', label: 'keep-me' },
+              leakStr: 'Bearer eyJhbGciOiJIUzI1NiJ9.eyJzdWIiOiIxMjM0NTY3ODkwIn0.abcdefghijk123456',
+            },
           },
         ],
         subagents: [],

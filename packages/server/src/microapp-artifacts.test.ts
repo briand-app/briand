@@ -1,20 +1,26 @@
 import assert from 'node:assert/strict';
 import { createHash } from 'node:crypto';
-import { mkdir, mkdtemp, readdir, readFile, rm, stat, writeFile } from 'node:fs/promises';
+import { cp, mkdir, mkdtemp, readdir, readFile, rm, stat, writeFile } from 'node:fs/promises';
 import type { AddressInfo } from 'node:net';
 import { tmpdir } from 'node:os';
 import { join } from 'node:path';
 import test from 'node:test';
 import { MICROAPP_TEMPLATE_DIR } from '@briand/microapp-runtime';
+import { createDemoApplication } from '@briand/microapp-runtime/demo-application';
 import { deletePreviewRecord, writePreviewRecord } from '@briand/microapp-runtime/preview-records';
 import {
   normalizeRecordForSchema,
   prepareForwardCompatiblePatch,
   validateBriandRefs,
 } from '@briand/microapp-runtime/record-normalize';
-import { createDemoApplication } from '@briand/microapp-runtime/demo-application';
 import { AppStore as RuntimeAppStore } from '@briand/microapp-runtime/runtime';
-import { buildTypedModulesMap } from '@briand/microapp-runtime/runtime-modules';
+import { createObservedCollection, createSingletonCollection } from '@briand/microapp-runtime/runtime-collections';
+import {
+  buildTypedModulesMap,
+  clearDecodedSnapshots,
+  disposeValidatorWorker,
+  validateRecordWithWorker,
+} from '@briand/microapp-runtime/runtime-modules';
 import { buildAppStoreDefinition } from '@briand/microapp-runtime/runtime-store';
 import type { AppBuildPackage } from '@briand/shared/app-artifacts';
 import {
@@ -24,8 +30,13 @@ import {
   moduleFingerprintSource,
 } from '@briand/shared/module-directory';
 import { reachableAppPaths } from '@briand/shared/personal-apps';
-import { PUBLIC_KEYLESS_SERVICES } from '@briand/shared/public-services';
+import {
+  CURATED_PUBLIC_SERVICE_HOSTS,
+  CURATED_PUBLIC_SERVICE_SUFFIXES,
+  PUBLIC_KEYLESS_SERVICES,
+} from '@briand/shared/public-services';
 import { canonicalJson, protocolPaths, type ProtocolBundle } from '@briand/shared/record-schema';
+import { AppDataSources } from './app-data-sources.js';
 import { startBuilderServer } from './builder-machine-main.js';
 import { MicroAppArtifactStore, MicroAppBuildError } from './microapp-artifacts.js';
 import { validateImportedSchema } from './schema-validation.js';
@@ -1243,7 +1254,7 @@ test('Step 7 (Topics 6B, 8, 9): CID fixtures, cross-module RecordReference joins
   }
 });
 
-test('template/build.mjs CURATED_PUBLIC_SERVICE_HOSTS stays in sync with PUBLIC_KEYLESS_SERVICES', async () => {
+test('template/build.mjs CURATED_PUBLIC_SERVICE_HOSTS stays in sync with @briand/shared/public-services', async () => {
   const buildSource = await readFile(join(MICROAPP_TEMPLATE_DIR, 'build.mjs'), 'utf8');
   const hostsMatch = /const CURATED_PUBLIC_SERVICE_HOSTS = new Set\(\[([\s\S]*?)\]\);/.exec(buildSource);
   const suffixesMatch = /const CURATED_PUBLIC_SERVICE_SUFFIXES = \[([\s\S]*?)\];/.exec(buildSource);
@@ -1253,41 +1264,23 @@ test('template/build.mjs CURATED_PUBLIC_SERVICE_HOSTS stays in sync with PUBLIC_
   const extractQuoted = (block: string) => [...block.matchAll(/'([^']+)'/g)].map(m => m[1].toLowerCase());
   const buildHosts = new Set(extractQuoted(hostsMatch[1]));
   const buildSuffixes = extractQuoted(suffixesMatch[1]);
+  assert.deepEqual(
+    [...buildHosts].sort(),
+    [...CURATED_PUBLIC_SERVICE_HOSTS].sort(),
+    'template/build.mjs CURATED_PUBLIC_SERVICE_HOSTS must match @briand/shared/public-services 1-to-1',
+  );
+  assert.deepEqual(
+    [...buildSuffixes].sort(),
+    [...CURATED_PUBLIC_SERVICE_SUFFIXES].sort(),
+    'template/build.mjs CURATED_PUBLIC_SERVICE_SUFFIXES must match @briand/shared/public-services 1-to-1',
+  );
   const isApprovedByBuild = (host: string) => buildHosts.has(host) || buildSuffixes.some(s => host.endsWith(s));
-
-  const expectedExactHosts = new Set<string>();
   for (const entry of PUBLIC_KEYLESS_SERVICES) {
     const probeHost = new URL(entry.probeUrl).hostname.toLowerCase();
     assert.equal(
       isApprovedByBuild(probeHost),
       true,
       `PUBLIC_KEYLESS_SERVICES entry "${entry.id}" host "${probeHost}" must be approved in template/build.mjs`,
-    );
-    if (entry.url.includes('{s}.')) {
-      const expectedSuffix = probeHost.slice(probeHost.indexOf('.'));
-      assert.ok(
-        buildSuffixes.includes(expectedSuffix),
-        `Subdomain service "${entry.id}" suffix "${expectedSuffix}" must appear in CURATED_PUBLIC_SERVICE_SUFFIXES`,
-      );
-    } else {
-      expectedExactHosts.add(probeHost);
-    }
-    for (const noteUrl of entry.notes.match(/https:\/\/[^\s),]+/g) ?? []) {
-      const companionHost = new URL(noteUrl.replace(/\{[^}]+\}/g, 'example')).hostname.toLowerCase();
-      expectedExactHosts.add(companionHost);
-      assert.equal(
-        isApprovedByBuild(companionHost),
-        true,
-        `Companion host "${companionHost}" from "${entry.id}" notes must be approved in template/build.mjs`,
-      );
-    }
-  }
-
-  // Bidirectional check: no orphan/stale host in CURATED_PUBLIC_SERVICE_HOSTS missing from PUBLIC_KEYLESS_SERVICES.
-  for (const host of buildHosts) {
-    assert.ok(
-      expectedExactHosts.has(host),
-      `CURATED_PUBLIC_SERVICE_HOSTS entry "${host}" in template/build.mjs is not backed by PUBLIC_KEYLESS_SERVICES`,
     );
   }
 });
@@ -1846,6 +1839,189 @@ test('AppStore.module(uri) never exposes .native(), blocks unbound paths, and ru
         return <main>{String(Boolean(raw))}{String(Boolean(typedCheck))}</main>;
       }`;
     await assert.rejects(() => store.build(pkg), /Property 'native' does not exist|APP_BUILD_INVALID/i);
+  } finally {
+    await rm(dir, { recursive: true, force: true });
+  }
+});
+
+test('PR #41 regressions: validator worker reuse, snapshot cap, lazy watch, singletons, external $defs, setup cleanup, corrupt data, coalesced aborts', async () => {
+  const tick = (ms = 12) => new Promise(r => setTimeout(r, ms));
+  const [prevW, prevUrl] = [(globalThis as any).Worker, (globalThis as any).__BRIAND_VALIDATOR_URL__];
+  let [spawned, terminated, failNext] = [0, 0, false];
+  const onW = (w: any) => (failNext ? ((failNext = false), w.onerror?.()) : w.onmessage?.({ data: { valid: true } }));
+  (globalThis as any).Worker = function (this: any) {
+    spawned += 1;
+    this.postMessage = () => queueMicrotask(() => onW(this));
+    this.terminate = () => (terminated += 1);
+  };
+  (globalThis as any).__BRIAND_VALIDATOR_URL__ = 'https://example.test/validator.js';
+  disposeValidatorWorker();
+  const [pkg, bPkg] = [sampleAppPackage(), sampleAppPackage()];
+  bPkg.manifest.bindings[0]!.paths = ['watchlist', 'watchlist/stock'];
+  bPkg.manifest.bindings[0]!.permissions = ['read', 'write'];
+  const boot = { manifest: bPkg.manifest, modules: bPkg.modules as any, fixtures: {}, demo: false, demoSplash: false };
+  try {
+    const val = (n: number) => validateRecordWithWorker('https://example.test/m', 'item', { n });
+    await val(1);
+    await Promise.all([val(2), val(3)]);
+    assert.deepEqual([spawned, terminated], [1, 0]);
+    failNext = true;
+    await assert.rejects(() => val(4), /validation failed/i);
+    await val(5);
+    assert.deepEqual([spawned, terminated], [2, 1]);
+    const c = (buildTypedModulesMap(boot, () => undefined).get(WATCHLISTS_URI) as any).codecs.watchlist;
+    const ctx = (recordId: string) => ({ modulePath: 'watchlist', recordId });
+    for (let i = 0; i < 2005; i++)
+      await c.decode({ json: async () => ({ name: `w${i}`, x: `k${i}` }) }, 'application/json', ctx(`r${i}`));
+    const enc = async (id: string) => JSON.parse(await (await c.encode({ name: id }, ctx(id))).data.text()).x;
+    assert.deepEqual(
+      [await enc('r0'), await enc('r2004'), (clearDecodedSnapshots(), await enc('r2004'))],
+      [undefined, 'k2004', undefined],
+    );
+  } finally {
+    disposeValidatorWorker();
+    assert.equal(terminated, 2);
+    Object.assign(globalThis, { Worker: prevW, __BRIAND_VALIDATOR_URL__: prevUrl });
+  }
+  let [att, det, idle, ver] = [0, 0, 0, 1];
+  const base = { status: 'ready' as const, hasMore: false, current: true, isLoadingMore: false };
+  const computeSnapshot = () => ({ ...base, records: [{ v: ver }] });
+  const watch = () => ((att += 1), () => (det += 1));
+  const obs = createObservedCollection({ getVersion: () => ver, computeSnapshot, watch, onIdle: () => (idle += 1) });
+  ver = 2;
+  assert.deepEqual([att, obs.getSnapshot().records?.[0]?.v], [0, 2]);
+  const [u1, u2] = [obs.subscribe(() => {}), obs.subscribe(() => {})];
+  assert.deepEqual([(u1(), att), det, idle], [1, 0, 0]);
+  assert.deepEqual([(u2(), det), idle], [1, 1]);
+  const demo = createDemoApplication({ ...boot, demo: true });
+  const ch = () => demo.store(RuntimeAppStore).children(WATCHLISTS_URI, 'watchlist/stock', ['ctx-a']);
+  const c1 = ch();
+  assert.deepEqual([c1 === ch(), (c1.subscribe(() => {})(), ch() !== c1)], [true, true]);
+  await demo.dispose();
+  const sm = 'https://example.test/m/s/v1';
+  let subFn: any;
+  let [subClosed, pSt, patches, sets] = [false, 200, 0, 0];
+  let rows = [{ record: { id: 's1', contextId: 'p1/s1' }, value: { label: 'Initial' } }];
+  const rec = () => (pSt === 200 ? { contextId: 'p1', module: sm, modulePath: 'p' } : undefined);
+  const read = async () => ({ status: { code: pSt }, record: rec() });
+  const fCtx = { onClose: () => {}, enbox: () => ({ dwn: { records: { read } } }), command: (run: any) => ({ run }) };
+  const recs = {
+    query: async () => ({ records: rows }),
+    subscribe: async (_p: string, _o: any, fn: any) => ((subFn = fn), { close: async () => (subClosed = true) }),
+    set: async () => ((sets += 1), { id: 's1', contextId: 'p1/s1' }),
+    read: async (_p: string, id: string) => ({ id, contextId: id === 'other' ? 'p2/other' : 'p1/s1' }),
+    patch: async () => ((patches += 1), { id: 's1', contextId: 'p1/s1' }),
+  };
+  const bind: any = { module: sm, fingerprint: 'f', paths: ['p/s'], permissions: ['read', 'write', 'delete'] };
+  const desc = { path: 'p/s', parentPath: 'p', immutable: false, encrypted: false };
+  const col = createSingletonCollection(fCtx, { native: () => ({ records: recs }) } as any, bind, 'p/s', desc, 'p1');
+  const lbl = () => (col.getSnapshot().records[0]?.value as any)?.label;
+  const fire = async (contextId: string) => (subFn({ record: { contextId } }), await tick(), lbl());
+  const unsub = col.subscribe(() => {});
+  await tick();
+  const initLbl = lbl();
+  rows = [{ record: { id: 's1', contextId: 'p1/s1' }, value: { label: 'Synced' } }];
+  assert.deepEqual([initLbl, await fire('p2/other'), await fire('p1/s1')], ['Initial', 'Initial', 'Synced']);
+  const runP = (id: string) => col.patch.run({ id, patch: { label: id } });
+  await assert.rejects(() => runP('other'), /belongs to another parent context/);
+  await runP('s1');
+  const runC = (s: number) => ((pSt = s), col.create.run({ label: 'x' }));
+  await assert.rejects(() => runC(404), /parent record is unavailable/i);
+  await runC(200);
+  unsub();
+  await tick(5);
+  assert.deepEqual([patches, sets, subClosed], [1, 1, true]);
+  const dir = await mkdtemp(join(tmpdir(), 'briand-artifact-p2-'));
+  try {
+    const sb = new WorkerSandboxManager({ lotsBaseDir: join(dir, 'sb'), useBwrap: false });
+    const mk = (sub: string, extra?: any) =>
+      new MicroAppArtifactStore({ rootDir: join(dir, sub), sandbox: sb, capturePreviews: false, ...extra });
+    const store = mk('art');
+    const isCorrupt = (e: unknown) => e instanceof MicroAppBuildError && e.code === 'APP_ARTIFACT_CORRUPT';
+    const em = 'https://example.org/modules/ext-defs/v1';
+    const ext = JSON.parse(
+      `{"m":{"schemaVersion":1,"appId":"app-ext-defs-check","name":"E","description":"E","runtimeVersion":1,"bindings":[{"module":"${em}","fingerprint":"f","paths":["item"],"permissions":["read","write"]}],"dataSources":[]},"b":{"id":"ext-defs","label":"E","description":"E","source":"imported","definition":{"module":"${em}","published":true,"types":{"item":{"schema":"${em}/i","dataFormats":["application/json"]}},"structure":{"item":{}}},"schemas":{"${em}/s":{"$schema":"https://json-schema.org/draft/2020-12/schema","$id":"${em}/s","type":"object","$defs":{"p":{"type":"object","properties":{"externalTitle":{"type":"string"}}}},"allOf":[{"$ref":"#/$defs/p"}]},"${em}/i":{"$schema":"https://json-schema.org/draft/2020-12/schema","$id":"${em}/i","type":"object","allOf":[{"$ref":"${em}/s"}],"properties":{"externalTitle":{"type":"string"}},"additionalProperties":false}}}}`,
+    );
+    const extTsx = `import React from 'react'; import { useFeature, useStore } from '@enbox/react'; import { AppStore } from './runtime';\nexport default function App(){ const col = useFeature(AppStore).collection('${em}','item'); return <main><button type="button" onClick={() => void col.create.run({ externalTitle: 'ok' })}>A</button>{useStore(col).records.length}</main>; }`;
+    const mods = [{ ...ext.b, paths: protocolPaths(ext.b) }];
+    const extPkg: AppBuildPackage = { manifest: ext.m, modules: mods, source: { tsx: extTsx, css: '' } };
+    assert.equal((await store.build(extPkg)).files.length, 11);
+    await assert.rejects(
+      () => store.build({ ...extPkg, source: { tsx: extTsx.replace('externalTitle', 'bogusUnknownField'), css: '' } }),
+      /bogusUnknownField|APP_BUILD_INVALID/i,
+    );
+    const tmpTpl = join(dir, 'tpl');
+    await cp(MICROAPP_TEMPLATE_DIR, tmpTpl, { recursive: true });
+    const bStore = mk('broken', { templateDir: tmpTpl });
+    await bStore.build(pkg);
+    await rm(join(tmpTpl, 'serve.mjs'));
+    await assert.rejects(() => bStore.build({ ...pkg, manifest: { ...pkg.manifest, appId: 'app-setup-fail-clean' } }));
+    const bDir = join(dir, 'broken', 'app-setup-fail-clean');
+    const left = await readdir(join(bDir, (await readdir(bDir))[0]!));
+    assert.equal(
+      left.some(n => n.startsWith('build-')),
+      false,
+    );
+    const built = await store.build(pkg);
+    const corrupt = { ...built, files: built.files.map((f, i) => (i === 0 ? { ...f, data: 12345 } : f)) };
+    await writeFile(join(dir, 'art', built.appId, built.versionId, 'artifact.json'), JSON.stringify(corrupt));
+    await assert.rejects(() => store.read(built.appId, built.versionId), isCorrupt);
+    const rUrl = 'http://builder.invalid/build';
+    const rFetch = async () => Response.json({ ok: true, artifact: corrupt });
+    await assert.rejects(() => mk('rb', { remoteBuilderUrl: rUrl, remoteBuilderFetch: rFetch }).build(pkg), isCorrupt);
+    const assertCoal = async (mkCall: (w: (s?: AbortSignal) => Promise<void>) => any, re: RegExp) => {
+      const defer = () => {
+        let resolve = () => {};
+        const promise = new Promise<void>(r => {
+          resolve = r;
+        });
+        return { promise, resolve };
+      };
+      let started = defer();
+      const st = { calls: 0, aborted: false, release: () => {} };
+      const onA = (j: any, s: AbortSignal) => () => ((st.aborted = true), j(s.reason ?? new Error('aborted')));
+      const wait = (s?: AbortSignal) =>
+        new Promise<void>((r, j) => {
+          st.calls += 1;
+          st.release = r;
+          s?.addEventListener('abort', onA(j, s), { once: true });
+          started.resolve();
+        });
+      const call = mkCall(wait);
+      const ab = (ac: any, p: any, m: string, r: RegExp) => (ac.abort(new Error(m)), assert.rejects(() => p, r));
+      const [a1, a2, a3, a4] = [0, 1, 2, 3].map(() => new AbortController());
+      const [p1, p2] = [call('k1', a1!.signal), call('k1', a2!.signal)];
+      await started.promise;
+      await ab(a1, p1, 'caller-1-cancelled', re);
+      assert.deepEqual([st.calls, st.aborted], [1, false]);
+      st.release();
+      assert.ok(await p2);
+      started = defer();
+      const [p3, p4] = [call('k2', a3!.signal), call('k2', a4!.signal)];
+      await started.promise;
+      await ab(a3, p3, 'c3', /c3|cancelled/);
+      assert.deepEqual([st.aborted, (await ab(a4, p4, 'c4', /c4|cancelled/), st.aborted)], [false, true]);
+    };
+    const vJson =
+      '{"status":"verified","structuralPassed":true,"requiredViews":[{"id":"desktop-overview","completed":true},{"id":"mobile-overview","completed":true}],"requestedCheckIds":[],"executedCheckIds":[],"passedCheckIds":[],"failedChecks":[],"timedOut":false}';
+    const artifact = { ...built, verification: JSON.parse(vJson) };
+    const pkg2 = { ...pkg, manifest: { ...pkg.manifest, appId: 'app-coalesce-all-abort' } };
+    await assertCoal(w => {
+      const fn = async (_u: any, i?: RequestInit) => (
+        await w(i?.signal ?? undefined), Response.json({ ok: true, artifact })
+      );
+      const s = mk('coal', { remoteBuilderUrl: rUrl, remoteBuilderFetch: fn });
+      return (k: string, signal: AbortSignal) => s.build(k === 'k1' ? pkg : pkg2, { signal });
+    }, /caller-1-cancelled/);
+    const dnsLookup = async () => [{ address: '93.184.216.34', family: 4 as const }];
+    await assertCoal(w => {
+      const transport = async (u: URL, s?: AbortSignal) => (
+        await w(s), { body: JSON.stringify({ ok: u.pathname }), contentType: 'application/json' }
+      );
+      const ds = new AppDataSources({ secret: 's'.repeat(32), dnsLookup, transport });
+      return (k: string, s: AbortSignal) =>
+        ds.read({ id: k, label: k, url: `https://api.example.com/${k}`, format: 'json' }, {}, s);
+    }, /cancelled/);
   } finally {
     await rm(dir, { recursive: true, force: true });
   }

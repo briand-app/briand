@@ -439,6 +439,28 @@ export interface FeedbackRecord {
   createdAt: string;
 }
 
+/** Formats OpenRouter/model `reasoningDetails` entries into plain display text. */
+export function formatReasoningDetails(details: unknown, options?: { fallbackJson?: boolean }): string | undefined {
+  if (!Array.isArray(details) || !details.length) return undefined;
+  const text = details
+    .map(item => {
+      if (typeof item === 'string') return item;
+      if (!item || typeof item !== 'object') return '';
+      const rec = item as Record<string, unknown>;
+      if (typeof rec.text === 'string') return rec.text;
+      if (typeof rec.summary === 'string') return rec.summary;
+      if (!options?.fallbackJson) return '';
+      try {
+        return JSON.stringify(rec);
+      } catch {
+        return '';
+      }
+    })
+    .filter(Boolean)
+    .join('\n');
+  return text || undefined;
+}
+
 /** Stitches `kind: 'trace.chunk'` overflow records back into full traces while preserving DWN record IDs. */
 export function reassembleTraceChunks(rows: readonly Record<string, unknown>[]): AnyTraceRecord[] {
   const chunksByParent = new Map<
@@ -447,52 +469,59 @@ export function reassembleTraceChunks(rows: readonly Record<string, unknown>[]):
   >();
   const parents: Record<string, unknown>[] = [];
   for (const row of rows) {
-    if (row && typeof row === 'object' && row.kind === 'trace.chunk' && typeof row.parentTraceId === 'string') {
+    if (!row || typeof row !== 'object') continue;
+    if (row.kind === 'trace.chunk' && typeof row.parentTraceId === 'string') {
+      if (typeof row.partIndex !== 'number' || !Number.isInteger(row.partIndex) || row.partIndex < 0) continue;
       const list = chunksByParent.get(row.parentTraceId) ?? [];
       list.push({
         ...(typeof row.id === 'string' ? { id: row.id } : {}),
-        partIndex: typeof row.partIndex === 'number' ? row.partIndex : 0,
-        ...(typeof row.totalParts === 'number' ? { totalParts: row.totalParts } : {}),
+        partIndex: row.partIndex,
+        ...(typeof row.totalParts === 'number' && Number.isInteger(row.totalParts) && row.totalParts > 0
+          ? { totalParts: row.totalParts }
+          : {}),
         payload: typeof row.payload === 'string' ? row.payload : '',
       });
       chunksByParent.set(row.parentTraceId, list);
-    } else if (row && typeof row === 'object') {
+    } else {
       parents.push(row);
     }
   }
   const output: AnyTraceRecord[] = [];
   for (const row of parents) {
-    if (row.chunked === true && typeof row.traceId === 'string') {
-      const allChunks = chunksByParent.get(row.traceId);
-      if (allChunks?.length) {
-        const expectedIds = Array.isArray(row.chunkIds)
-          ? row.chunkIds.filter((id): id is string => typeof id === 'string')
-          : [];
-        const matched =
-          expectedIds.length && allChunks.some(chunk => chunk.id && expectedIds.includes(chunk.id))
-            ? allChunks.filter(chunk => chunk.id && expectedIds.includes(chunk.id))
-            : allChunks;
-        const expectedTotal = expectedIds.length || matched.length;
-        const sorted = [...matched].sort((a, b) => a.partIndex - b.partIndex).slice(0, expectedTotal);
-        if (sorted.length >= expectedTotal) {
-          try {
-            const parsed = JSON.parse(sorted.map(c => c.payload).join('')) as Record<string, unknown>;
-            output.push({
-              ...parsed,
-              ...(typeof row.id === 'string' ? { id: row.id } : {}),
-              ...(row.pendingSync === true ? { pendingSync: true } : {}),
-            } as AnyTraceRecord);
-            continue;
-          } catch {
-            // Fall through to stub if chunk assembly fails.
-          }
-        }
+    const allChunks =
+      row.chunked === true && typeof row.traceId === 'string' ? chunksByParent.get(row.traceId) : undefined;
+    if (allChunks?.length) {
+      const expectedIds = Array.isArray(row.chunkIds)
+        ? row.chunkIds.filter((id): id is string => typeof id === 'string')
+        : [];
+      const matched = expectedIds.length
+        ? allChunks.some(c => c.id && expectedIds.includes(c.id))
+          ? allChunks.filter(c => c.id && expectedIds.includes(c.id))
+          : allChunks.some(c => typeof c.id === 'string')
+            ? []
+            : allChunks
+        : allChunks;
+      const totals = new Set(matched.map(c => c.totalParts).filter((n): n is number => n !== undefined));
+      const expectedTotal = expectedIds.length || (totals.size === 1 ? [...totals][0]! : 0);
+      const byIndex = new Map<number, string>();
+      for (const c of matched) {
+        if (c.partIndex < expectedTotal && !byIndex.has(c.partIndex)) byIndex.set(c.partIndex, c.payload);
+      }
+      if (expectedTotal > 0 && byIndex.size === expectedTotal) {
+        try {
+          const parsed = JSON.parse(
+            Array.from({ length: expectedTotal }, (_, i) => byIndex.get(i)!).join(''),
+          ) as Record<string, unknown>;
+          output.push({
+            ...parsed,
+            ...(typeof row.id === 'string' ? { id: row.id } : {}),
+            ...(row.pendingSync === true ? { pendingSync: true } : {}),
+          } as AnyTraceRecord);
+          continue;
+        } catch {}
       }
     }
-    output.push({
-      ...row,
-      kind: typeof row.kind === 'string' ? row.kind : 'assistant.turn',
-    } as AnyTraceRecord);
+    output.push({ ...row, kind: typeof row.kind === 'string' ? row.kind : 'assistant.turn' } as AnyTraceRecord);
   }
   return output.sort(
     (a, b) =>

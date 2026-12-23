@@ -46,7 +46,6 @@
     "@biomejs/biome": "2.6.11",
     "@briand/server": "workspace:*",
     "@briand/shared": "workspace:*",
-    "@briand/web": "workspace:*",
     "@modelcontextprotocol/conformance": "0.2.0",
     "@playwright/test": "^1.56.1",
     "@types/node": "^22.19.0",

@@ -9,6 +9,7 @@ import { APPS_PROTOCOL_URI } from '@briand/shared/workspace-protocol';
 import type { InferenceProvider } from './inference.js';
 import { detectAppPromptCapabilities, planningModule, validateAppWorkflow } from './microapp-planning.js';
 import { MicroAppService } from './microapps/index.js';
+import { resolveBuildAccess } from './microapps/permissions.js';
 import {
   createMicroAppTestEnv,
   createMockR2Publisher,
@@ -944,6 +945,59 @@ test('MicroAppService reads authoritative DWN app record (not 5-min listed cache
     );
   } finally {
     mockR2.close();
+    await env.cleanup();
+  }
+});
+
+test('resolveBuildAccess drops delete on removed writeModules while preserving delete-only modules', () => {
+  const bundles = ['financial-accounts', 'stock-watchlists', 'events', 'places'].map(id => findModule(id)!.bundle);
+  const [acc, hold, ev, pl] = bundles.map(b => b.definition.module);
+  const meta = { schemaVersion: 1 as const, appId: 'app-perm-drop', name: 'P', description: 'P' };
+  const bindings = [
+    { module: acc, fingerprint: 'f1', paths: ['account'], permissions: ['read', 'write', 'delete'] as const },
+    { module: hold, fingerprint: 'f2', paths: ['watchlist'], permissions: ['read', 'write'] as const },
+    { module: ev, fingerprint: 'f3', paths: ['event'], permissions: ['read', 'delete'] as const },
+  ];
+  const prev = {
+    ...meta,
+    status: 'preview',
+    createdAt: '2026-01-01T00:00:00Z',
+    updatedAt: '2026-01-01T00:00:00Z',
+    manifest: { ...meta, runtimeVersion: 1, bindings, dataSources: [] },
+  } as unknown as PersonalApp;
+  const { allowedWrites: w, allowedDeletes: d } = resolveBuildAccess(
+    { appId: meta.appId, modules: [acc, hold, ev, pl], writeModules: [hold, pl] },
+    prev,
+    bundles,
+  );
+  assert.deepEqual(
+    [w.has(acc), d.has(acc), w.has(hold), d.has(hold), w.has(ev), d.has(ev), w.has(pl), d.has(pl)],
+    [false, false, true, false, false, true, true, true],
+  );
+});
+
+test('exportAppSourceZip pre-indexes schemaSnapshot when child binding precedes parent dependency', async () => {
+  const env = await createMicroAppTestEnv({ prefix: 'zip-snap', approveModules: ['tasks'], secret: 'z'.repeat(32) });
+  const workspace = env.createWorkspace({});
+  try {
+    const pUri = 'https://example.org/modules/parent-dep/v1';
+    const cUri = 'https://example.org/modules/child-dep/v1';
+    const marker = 'PINNED_PARENT_SNAPSHOT_MARKER_V1';
+    const [appId, versionId] = ['app-zip-parent-snap', `v-${'a'.repeat(40)}`];
+    const ver = JSON.parse(
+      `{"schemaVersion":1,"appId":"${appId}","versionId":"${versionId}","artifactDigest":"${'d'.repeat(64)}","createdAt":"2026-01-01T00:00:00Z","source":{"tsx":"export default function App(){return null;}","css":""},"manifest":{"schemaVersion":1,"appId":"${appId}","name":"Snap","description":"Snap","runtimeVersion":1,"dataSources":[],"bindings":[{"module":"${cUri}","fingerprint":"fc","paths":["entry"],"permissions":["read"],"schemaSnapshot":{"definition":{"module":"${cUri}","published":true,"uses":{"parent":"${pUri}"},"types":{"entry":{"schema":"${cUri}/s","dataFormats":["application/json"]}},"structure":{"entry":{}}},"schemas":{"${cUri}/s":{"type":"object","properties":{"note":{"type":"string"}}}}}},{"module":"${pUri}","fingerprint":"fp","paths":["root"],"permissions":["read"],"schemaSnapshot":{"definition":{"module":"${pUri}","published":true,"types":{"root":{"schema":"${pUri}/s","dataFormats":["application/json"]}},"structure":{"root":{}}},"schemas":{"${pUri}/s":{"type":"object","description":"${marker}","properties":{"title":{"type":"string"}}}}}}]}}`,
+    );
+    await workspace.capture.upsertModule(
+      env.owner,
+      APPS_PROTOCOL_URI,
+      'appVersion',
+      `${appId}:${versionId}`,
+      ver,
+      'seed-zip',
+    );
+    const exported = await workspace.microapps.exportAppSourceZip(env.owner, appId, versionId);
+    assert.ok(exported?.zip.toString('utf8').includes(marker));
+  } finally {
     await env.cleanup();
   }
 });

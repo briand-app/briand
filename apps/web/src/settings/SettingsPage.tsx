@@ -255,7 +255,7 @@ export default function SettingsPage({
                 <button className="button primary" disabled={busy} onClick={onDisconnect}>
                   Disconnect &amp; switch wallet <ArrowRight size={15} />
                 </button>
-                <a className="button secondary" href={DEFAULT_WALLET_URL} target="_blank" rel="noreferrer">
+                <a className="button secondary" href={DEFAULT_WALLET_URL} target="_blank" rel="noopener noreferrer">
                   Open Enbox Wallet <ExternalLink size={14} />
                 </a>
               </>

@@ -2,11 +2,16 @@ import { randomBytes } from 'node:crypto';
 import type { DatabaseSync, StatementSync } from 'node:sqlite';
 import { computeSearchHandle, normalizeSearchHandleTarget, type SearchRecordHandleTarget } from '../server/types.js';
 
+const SEARCH_HANDLE_TTL_MS = 30 * 86_400_000;
+const IDEMPOTENCY_KEY_TTL_MS = 7 * 86_400_000;
+
 interface StagingStatements {
-  insertBatchKey: StatementSync;
+  upsertBatchKey: StatementSync;
   selectBatchKey: StatementSync;
+  pruneStaleBatchKeys: StatementSync;
   upsertSearchHandle: StatementSync;
   selectSearchHandle: StatementSync;
+  pruneStaleSearchHandles: StatementSync;
 }
 
 function initStagingSchema(db: DatabaseSync): void {
@@ -29,6 +34,7 @@ function initStagingSchema(db: DatabaseSync): void {
       created_at TEXT NOT NULL,
       PRIMARY KEY(owner_did, actor_spiffe_id, grant_generation, operation, idempotency_key)
     );
+    CREATE INDEX IF NOT EXISTS idx_mcp_idempotency_keys_created ON mcp_idempotency_keys(created_at);
 
     CREATE TABLE IF NOT EXISTS mcp_search_handles (
       handle TEXT NOT NULL,
@@ -45,16 +51,18 @@ function initStagingSchema(db: DatabaseSync): void {
 
 function prepareStagingStatements(db: DatabaseSync): StagingStatements {
   return {
-    insertBatchKey: db.prepare(`
+    upsertBatchKey: db.prepare(`
       INSERT INTO mcp_idempotency_keys (
         owner_did, actor_spiffe_id, grant_generation, operation, idempotency_key, payload_digest, result_json, created_at
       ) VALUES (?, ?, ?, ?, ?, ?, ?, ?)
-      ON CONFLICT(owner_did, actor_spiffe_id, grant_generation, operation, idempotency_key) DO NOTHING
+      ON CONFLICT(owner_did, actor_spiffe_id, grant_generation, operation, idempotency_key) DO UPDATE SET
+        result_json = COALESCE(mcp_idempotency_keys.result_json, excluded.result_json)
+        WHERE mcp_idempotency_keys.payload_digest = excluded.payload_digest
     `),
-    selectBatchKey: db.prepare(`
-      SELECT payload_digest, result_json FROM mcp_idempotency_keys
-      WHERE owner_did = ? AND actor_spiffe_id = ? AND grant_generation = ? AND operation = ? AND idempotency_key = ?
-    `),
+    selectBatchKey: db.prepare(
+      `SELECT payload_digest, result_json FROM mcp_idempotency_keys WHERE owner_did = ? AND actor_spiffe_id = ? AND grant_generation = ? AND operation = ? AND idempotency_key = ?`,
+    ),
+    pruneStaleBatchKeys: db.prepare(`DELETE FROM mcp_idempotency_keys WHERE created_at <= ?`),
     upsertSearchHandle: db.prepare(`
       INSERT INTO mcp_search_handles (handle, owner_did, entry_id, target_json, created_at, updated_at)
       VALUES (?, ?, ?, ?, ?, ?)
@@ -62,10 +70,10 @@ function prepareStagingStatements(db: DatabaseSync): StagingStatements {
         target_json = excluded.target_json,
         updated_at = excluded.updated_at
     `),
-    selectSearchHandle: db.prepare(`
-      SELECT target_json FROM mcp_search_handles
-      WHERE owner_did = ? AND entry_id = ? AND handle = ?
-    `),
+    selectSearchHandle: db.prepare(
+      `SELECT target_json FROM mcp_search_handles WHERE owner_did = ? AND entry_id = ? AND handle = ?`,
+    ),
+    pruneStaleSearchHandles: db.prepare(`DELETE FROM mcp_search_handles WHERE updated_at <= ?`),
   };
 }
 
@@ -109,8 +117,10 @@ export class PersistentMcpStagingStore {
     const normalized = normalizeSearchHandleTarget(input.target);
     if (!normalized) throw new Error('Invalid search handle target.');
     const handle = computeSearchHandle(this.handleSecret, input.ownerDid, input.connectorEntryId, normalized);
-    const nowIso = new Date(this.now()).toISOString();
+    const nowMs = this.now();
+    const nowIso = new Date(nowMs).toISOString();
     this.runTx(() => {
+      this.stmts.pruneStaleSearchHandles.run(new Date(nowMs - SEARCH_HANDLE_TTL_MS).toISOString());
       this.stmts.upsertSearchHandle.run(
         handle,
         input.ownerDid,
@@ -141,7 +151,7 @@ export class PersistentMcpStagingStore {
     }
   }
 
-  /** Atomically validates or records a canonical payload digest for an idempotent operation (e.g. batch memory_propose). */
+  /** Atomically validates, reserves, or records a canonical payload digest for an idempotent operation (e.g. batch memory_propose). */
   checkIdempotencyKey(input: {
     ownerDid: string;
     actorSpiffeId: string;
@@ -149,37 +159,34 @@ export class PersistentMcpStagingStore {
     operation: string;
     idempotencyKey: string;
     payloadDigest: string;
+    reserve?: boolean;
     result?: Record<string, unknown>;
   }): { conflict: boolean; existingResult?: Record<string, unknown> } {
     return this.runTx(() => {
-      const existing = this.stmts.selectBatchKey.get(
+      const nowMs = this.now();
+      this.stmts.pruneStaleBatchKeys.run(new Date(nowMs - IDEMPOTENCY_KEY_TTL_MS).toISOString());
+      const key = [
         input.ownerDid,
         input.actorSpiffeId,
         input.grantGeneration,
         input.operation,
         input.idempotencyKey,
-      ) as { payload_digest?: string; result_json?: string | null } | undefined;
+      ] as const;
+      const existing = this.stmts.selectBatchKey.get(...key) as
+        | { payload_digest?: string; result_json?: string | null }
+        | undefined;
       if (existing) {
-        if (!existing.payload_digest || existing.payload_digest !== input.payloadDigest) {
-          return { conflict: true };
+        if (existing.payload_digest !== input.payloadDigest) return { conflict: true };
+        if (existing.result_json) {
+          return { conflict: false, existingResult: JSON.parse(existing.result_json) as Record<string, unknown> };
         }
-        return {
-          conflict: false,
-          ...(existing.result_json
-            ? { existingResult: JSON.parse(existing.result_json) as Record<string, unknown> }
-            : {}),
-        };
       }
-      if (input.result !== undefined) {
-        this.stmts.insertBatchKey.run(
-          input.ownerDid,
-          input.actorSpiffeId,
-          input.grantGeneration,
-          input.operation,
-          input.idempotencyKey,
+      if (input.result !== undefined || (!existing && input.reserve)) {
+        this.stmts.upsertBatchKey.run(
+          ...key,
           input.payloadDigest,
-          JSON.stringify(input.result),
-          new Date(this.now()).toISOString(),
+          input.result !== undefined ? JSON.stringify(input.result) : null,
+          new Date(nowMs).toISOString(),
         );
       }
       return { conflict: false };

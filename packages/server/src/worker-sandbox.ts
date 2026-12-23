@@ -150,7 +150,7 @@ function openPreparedSeccompFd(workDir: string): number | undefined {
   return openSync(filterPath, 'r');
 }
 
-export interface WorkerLotLayout {
+interface WorkerLotLayout {
   lotRootDir: string;
   slotIndex: number;
   workerDid: string;
@@ -275,7 +275,7 @@ export function buildWorkerBwrapArgs(
   return args;
 }
 
-export interface SandboxExecutionResult {
+interface SandboxExecutionResult {
   command: string[];
   cwd: string;
   exitCode: number;
@@ -346,7 +346,7 @@ export function normalizeUseBwrapOption(useBwrap?: UseBwrapMode): 'required' | '
   return process.env.ENBOX_UNSAFE_NO_SANDBOX === '1' ? 'auto' : 'required';
 }
 
-export interface ExecuteWorkerLotCommandOptions {
+interface ExecuteWorkerLotCommandOptions {
   timeoutMs?: number;
   maxOutputBytes?: number;
   strictMaxOutput?: boolean;

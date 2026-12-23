@@ -46,6 +46,19 @@ function VoiceWaveform({ levelRef, active }: { levelRef: React.MutableRefObject<
       typeof window.matchMedia === 'function' &&
       window.matchMedia('(prefers-reduced-motion: reduce)').matches;
 
+    const readColors = () => {
+      const style = getComputedStyle(canvas);
+      return { barColor: style.color, dotColor: style.getPropertyValue('--voice-dot-color').trim() || style.color };
+    };
+    let colors = readColors();
+    const themeObserver =
+      typeof MutationObserver !== 'undefined'
+        ? new MutationObserver(() => {
+            colors = readColors();
+          })
+        : null;
+    themeObserver?.observe(document.documentElement, { attributes: true, attributeFilter: ['data-theme'] });
+
     const history: number[] = [];
     let rafId = 0;
     let lastSampleAt = 0;
@@ -75,9 +88,7 @@ function VoiceWaveform({ levelRef, active }: { levelRef: React.MutableRefObject<
       ctx.scale(dpr, dpr);
       ctx.clearRect(0, 0, width, height);
 
-      const style = getComputedStyle(canvas);
-      const barColor = style.color || '#17182b';
-      const dotColor = style.getPropertyValue('--voice-dot-color').trim() || 'rgba(122, 125, 146, 0.35)';
+      const { barColor, dotColor } = colors;
       const midY = height / 2;
       const maxBarH = height - 6;
 
@@ -110,7 +121,10 @@ function VoiceWaveform({ levelRef, active }: { levelRef: React.MutableRefObject<
     };
 
     rafId = requestAnimationFrame(draw);
-    return () => cancelAnimationFrame(rafId);
+    return () => {
+      cancelAnimationFrame(rafId);
+      themeObserver?.disconnect();
+    };
   }, [active, levelRef]);
 
   return <canvas ref={canvasRef} className="voice-waveform" aria-hidden="true" />;

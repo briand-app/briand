@@ -4,7 +4,7 @@ import type { EnclaveAttestationDocument } from '@briand/shared/enclave-attestat
 import { DEFAULT_WORKER_MACHINE_SPEC, type WorkerMachineSpec } from './machine-provisioner.js';
 import { openSecureSqliteDatabase } from './sqlite.js';
 
-export type MachineStatus = 'stopped' | 'running' | 'suspended';
+export type MachineStatus = 'running' | 'suspended';
 
 export interface FleetMachineState {
   accountId: string;
@@ -105,9 +105,6 @@ export class FleetLedger {
     const existingCols = new Set(
       (this.db.prepare(`PRAGMA table_info(fleet_machines)`).all() as Array<{ name: string }>).map(c => c.name),
     );
-    if (existingCols.has('coordinator_did')) {
-      this.db.exec(`ALTER TABLE fleet_machines DROP COLUMN coordinator_did`);
-    }
     if (!existingCols.has('internal_url')) {
       this.db.exec(`ALTER TABLE fleet_machines ADD COLUMN internal_url TEXT`);
     }

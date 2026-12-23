@@ -208,10 +208,10 @@ export async function startVoiceMonitor(options: VoiceMonitorOptions): Promise<V
         if (disposed || genAtStart !== modeGen || controller.signal.aborted) return;
         resetLiveBuffers();
         if (!transcript) {
+          if (commitGen === genAtStart) commitGen = null;
+          if (commitAbort === controller) commitAbort = null;
           if (!allowManualShort) {
             if (!muted) {
-              if (commitGen === genAtStart) commitGen = null;
-              if (commitAbort === controller) commitAbort = null;
               mode = 'listening';
               startRecorderSegment();
               options.onSpeechDiscard?.();
@@ -240,10 +240,10 @@ export async function startVoiceMonitor(options: VoiceMonitorOptions): Promise<V
       options.onUtterance(captured);
     } catch (error) {
       if (disposed || genAtStart !== modeGen || controller.signal.aborted) return;
+      if (commitGen === genAtStart) commitGen = null;
+      if (commitAbort === controller) commitAbort = null;
       if (error instanceof VoiceCaptureError && error.code === 'empty-audio' && !allowManualShort) {
         if (!muted) {
-          if (commitGen === genAtStart) commitGen = null;
-          if (commitAbort === controller) commitAbort = null;
           mode = 'listening';
           startRecorderSegment();
           options.onSpeechDiscard?.();

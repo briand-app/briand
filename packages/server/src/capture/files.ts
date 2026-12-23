@@ -1,4 +1,3 @@
-import { BRIAND_PROTOCOL_URI } from '@briand/shared/briand-protocol';
 import type { BackgroundDataRecord, BackgroundDataResult } from '@briand/shared/background-data';
 import {
   FILES_PROTOCOL_URI,
@@ -7,7 +6,7 @@ import {
   schemaAllowsFileReference,
   type PortableFileRef,
 } from '@briand/shared/files-protocol';
-import { hasSensitiveFields, moduleFingerprintSource, type DirectoryModule } from '@briand/shared/module-directory';
+import type { DirectoryModule } from '@briand/shared/module-directory';
 import { isRecord } from '@briand/shared/record-schema';
 import type {
   CaptureCandidate,
@@ -16,9 +15,9 @@ import type {
   CaptureReview,
 } from '@briand/shared/workspace-protocol';
 import { JobExecutionError } from '../background-job-runner.js';
-import { isExcerptSupported } from './parsing.js';
+import { evaluateCandidateReviewPolicy, requiredFileAccess } from './policy-helpers.js';
 import { stageReviewProposal } from './reviews-receipts.js';
-import { hash, type AccessLevel, type CandidateExecutionContext } from './types.js';
+import type { AccessLevel, CandidateExecutionContext } from './types.js';
 
 /** Auto-links source chat attachments into a native `files/v1` schema reference field when available. */
 export function autoLinkSourceAttachments(candidate: CaptureCandidate, schema: unknown): CaptureCandidate {
@@ -152,34 +151,6 @@ async function verifyAndBuildPortableFileRef(
 }
 
 /**
- * Returns true when policy, sensitivity, ambiguity, confidence, excerpt provenance, or
- * explicit review flags require owner confirmation before committing or promoting files.
- */
-function candidateWillRequireReview(
-  exec: CandidateExecutionContext,
-  item: DirectoryModule,
-  candidate: CaptureCandidate,
-  policy: CapturePolicy | undefined,
-): boolean {
-  const automatic =
-    !exec.options.requireReview &&
-    !candidate.requireReview &&
-    ((exec.options.directRequest === true && (!policy || policy.mode === 'requested')) ||
-      (policy?.mode === 'automatic' && policy.moduleFingerprint === hash(moduleFingerprintSource(item.bundle))));
-  return Boolean(
-    exec.options.requireReview ||
-      candidate.requireReview ||
-      candidate.uncertainFields?.length ||
-      candidate.sourceAttachments?.length ||
-      !automatic ||
-      candidate.ambiguous ||
-      candidate.confidence < 0.9 ||
-      !isExcerptSupported(exec.input.text, candidate.evidence.excerpt) ||
-      hasSensitiveFields(candidate.data, item.capture),
-  );
-}
-
-/**
  * Plan 17: Resolves/promotes owner-approved file links with separate checkpointing BEFORE record commit.
  * Existing files are verified via `read-file`; attachments are promoted with deterministic operationIds
  * so worker replacement or retry never duplicates a file.
@@ -197,23 +168,18 @@ export async function promoteFileLinks(
   retainedFiles: PortableFileRef[],
 ): Promise<{ candidate: CaptureCandidate; waited: boolean }> {
   const canPromoteFileLinksNow =
-    review?.status === 'approved' || (!review && !candidateWillRequireReview(exec, item, candidate, policy));
+    review?.status === 'approved' ||
+    (!review &&
+      !evaluateCandidateReviewPolicy({ exec, item, candidate, policy, includeSourceAttachments: true }).needsReview);
   if (!candidate.fileLinks?.length || !canPromoteFileLinksNow) return { candidate, waited: false };
 
   exec.checkpoint.promotedFiles ??= {};
-  let missingFilePermission = false;
-  for (const link of candidate.fileLinks) {
-    const neededFilesAccess: 'read' | 'write' = link.kind === 'attachment' ? 'write' : 'read';
-    if (!access.modules?.includes(FILES_PROTOCOL_URI)) {
-      exec.addPermissionWait(FILES_PROTOCOL_URI, neededFilesAccess, connectorName);
-      missingFilePermission = true;
-    }
-    if (link.kind === 'attachment' && !access.modules?.includes(BRIAND_PROTOCOL_URI)) {
-      exec.addPermissionWait(BRIAND_PROTOCOL_URI, 'read', connectorName);
-      missingFilePermission = true;
-    }
+  const missingFilePermissions = requiredFileAccess(candidate.fileLinks, access.modules);
+  const missingEntries = Object.entries(missingFilePermissions);
+  for (const [mod, level] of missingEntries) {
+    exec.addPermissionWait(mod, level, connectorName);
   }
-  if (missingFilePermission) return { candidate, waited: true };
+  if (missingEntries.length > 0) return { candidate, waited: true };
 
   const updatedData: Record<string, unknown> = { ...candidate.data };
   for (const link of candidate.fileLinks) {
@@ -271,16 +237,12 @@ export async function promoteKeepOriginalFiles(
   if (!hasPendingKeepFiles) return false;
 
   exec.checkpoint.promotedFiles ??= {};
-  let missingKeepPermission = false;
-  if (!access.modules?.includes(FILES_PROTOCOL_URI)) {
-    exec.addPermissionWait(FILES_PROTOCOL_URI, 'write', connectorName);
-    missingKeepPermission = true;
+  const missingKeepPermissions = requiredFileAccess(undefined, access.modules, { keepOriginalFiles: true });
+  const missingEntries = Object.entries(missingKeepPermissions);
+  for (const [mod, level] of missingEntries) {
+    exec.addPermissionWait(mod, level, connectorName);
   }
-  if (!access.modules?.includes(BRIAND_PROTOCOL_URI)) {
-    exec.addPermissionWait(BRIAND_PROTOCOL_URI, 'read', connectorName);
-    missingKeepPermission = true;
-  }
-  if (missingKeepPermission) return true;
+  if (missingEntries.length > 0) return true;
 
   const linkedAttachmentIds = new Set(
     (candidate.fileLinks ?? []).filter(l => l.kind === 'attachment').map(l => l.targetRecordId),

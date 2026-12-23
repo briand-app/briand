@@ -5,6 +5,7 @@ import { appBindingPaths, appModuleParentOptions, reachableAppPaths } from '@bri
 import { describeServicePurpose, PUBLIC_KEYLESS_SERVICES } from '@briand/shared/public-services';
 import { protocolPaths } from '@briand/shared/record-schema';
 import { APPS_PROTOCOL_URI } from '@briand/shared/workspace-protocol';
+import { AppDataSources } from './app-data-sources.js';
 import type { JobExecutionContext } from './background-job-runner.js';
 import type { BackgroundWorkspace } from './background-workspace.js';
 import type { InferenceProvider } from './inference.js';
@@ -134,7 +135,9 @@ test('generation and repair instructions expose normal web APIs, leaflet, lucide
     /basemap tiles/i,
   );
   assert.match(describeServicePurpose('https://a.tile.openstreetmap.fr/hot/10/280/425.png'), /basemap tiles/i);
-  assert.match(describeServicePurpose('https://tile.openstreetmap.org/10/280/425.png'), /basemap tiles/i);
+  assert.match(describeServicePurpose('https://covers.openlibrary.org/b/id/42-M.jpg'), /cover art/i);
+  assert.match(describeServicePurpose('https://fr.wikipedia.org/api/rest_v1/page/summary/Paris'), /wikipedia/i);
+  assert.equal(describeServicePurpose('https://tile.openstreetmap.org/10/280/425.png'), 'Fetch external public data');
   assert.match(
     describeServicePurpose(
       'https://geocode.arcgis.com/arcgis/rest/services/World/GeocodeServer/findAddressCandidates?SingleLine=Miami&f=json&forStorage=false',
@@ -1017,6 +1020,35 @@ test('Phase 3 conditional app prompt slices omit unused map/API bloat and preser
       /server\.arcgisonline\.com/,
       'codegen retains Leaflet map slice during revision',
     );
+  } finally {
+    await env.cleanup();
+  }
+});
+
+test('planning preserves owner-approved pendingPlan across transient source probe failures', async () => {
+  const S = findModule('stock-watchlists')!.bundle.definition.module;
+  const cfg = { prefix: 'pplan', approveModules: ['stock-watchlists'], secret: 'p'.repeat(32) };
+  const env = await createMicroAppTestEnv(cfg);
+  let [planCalls, probeCalls] = [0, 0];
+  const dnsLookup = async () => [{ address: '93.184.216.34', family: 4 as const }];
+  const transport = async () => {
+    if (++probeCalls === 1) throw new Error('Transient 503');
+    return { body: '{"symbol":"AAPL","price":215}', contentType: 'application/json', corsDirect: true };
+  };
+  const dataSources = new AppDataSources({ secret: 'd'.repeat(32), dnsLookup, transport });
+  const plan = `{"name":"Quotes","description":"Quotes.","dataSources":[{"id":"q","label":"Q","purpose":"Q","url":"https://q.example.com/{s}","format":"json","parameters":{"s":{"module":"${S}","path":"watchlist/stock","field":"symbol","sample":"AAPL"}}}],"workflow":{"outcome":"Show quotes.","interactions":[{"description":"View.","uses":[{"module":"${S}","path":"watchlist","operation":"read"},{"module":"${S}","path":"watchlist/stock","operation":"read"}]}]}}`;
+  const run = async () => ((planCalls += 1), reply(plan));
+  const generate = async () => reply(JSON.stringify(minimalAppSource(S, 'watchlist')));
+  const ws = env.createWorkspace({ inference: { model: 'test-pplan', run, generate }, dataSources });
+  try {
+    ws.start();
+    const input = { modules: [S], writeModules: [], request: 'Q', publish: false };
+    const job = ws.submit(env.owner, 'apps.build', input, 'p1');
+    await until(env.ledger, env.owner, job.id, 'waiting_review');
+    assert.equal(((env.ledger.get(env.owner, job.id)?.result as any)?.sharingApprovals ?? []).length, 1);
+    env.ledger.answer(env.owner, job.id, 'Allow.', true);
+    await until(env.ledger, env.owner, job.id, 'succeeded');
+    assert.deepEqual([probeCalls, planCalls], [2, 1]);
   } finally {
     await env.cleanup();
   }

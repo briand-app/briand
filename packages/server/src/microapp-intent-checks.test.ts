@@ -10,8 +10,9 @@ import type { AppBuildPackage } from '@briand/shared/app-artifacts';
 import { findModule, moduleFingerprintSource } from '@briand/shared/module-directory';
 import { protocolPaths } from '@briand/shared/record-schema';
 import { MicroAppArtifactStore } from './microapp-artifacts.js';
-import { runAppIntentChecks } from './microapp-intent-checks.js';
-import { captureAppPreviewsWithReport, closeWithTimeout } from './microapp-screenshots.js';
+import { evaluateExpectation } from './microapps/intent-checks/expectations.js';
+import { runAppIntentChecks } from './microapps/intent-checks/index.js';
+import { captureAppPreviewsWithReport, closeWithTimeout } from './microapps/screenshots/index.js';
 import { WorkerSandboxManager } from './worker-sandbox.js';
 
 function createBaseTasksBuildPackage(): AppBuildPackage {
@@ -791,4 +792,35 @@ test('Finding K: inner Playwright navigation TimeoutError in runAppIntentChecks 
     (err: unknown) => err === timeoutErr,
     'Inner navigation TimeoutError must propagate so outer verifier marks APP_VERIFICATION_TIMEOUT (0 source repairs)',
   );
+});
+
+test('evaluateExpectation text_absent retries briefly for async DOM removal before failing', async () => {
+  let checks = 0;
+  const fakePage = {
+    evaluate: async () => {
+      checks += 1;
+      const text = checks < 3 ? 'Old Item Still Removing' : 'Empty list';
+      return {
+        text,
+        fingerprint: text,
+        visibleAlerts: [],
+        capturedInvalidEvents: [],
+        runtimeError: undefined,
+        visibleMaps: 0,
+        nonCollapsedMaps: 0,
+        markerCount: 0,
+        demoWrites: 0,
+        demoWriteLog: [],
+      };
+    },
+    waitForTimeout: async () => {},
+  } as any;
+
+  const failure = await evaluateExpectation(
+    fakePage,
+    { kind: 'text_absent', text: 'Old Item Still Removing' },
+    { beforeFingerprint: 'before', writeLike: true, writeConfirmed: true, sawIntermediateDomChange: true },
+  );
+  assert.equal(failure, undefined, 'text_absent must succeed once text disappears within retry window');
+  assert.equal(checks, 3);
 });

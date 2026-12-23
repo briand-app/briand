@@ -9,6 +9,7 @@ import { browserBackground } from '../background-client';
 import type { AppDraft } from '../chat/types';
 import { browserData, browserProtocols } from '../enbox-client';
 import { errorText } from '../shared/ui';
+import { withApprovalReason } from '../wallet-approval';
 import { AppCreatorEditForm } from './AppCreatorEditForm';
 import {
   AppCreatorModulePicker,
@@ -156,7 +157,14 @@ export default function AppCreator({
         context,
       });
       const requestId = 'app-draft:' + (await sha256Hex(JSON.stringify([draftKey, input])));
-      await browserBackground.ensureReady([APPS_PROTOCOL_URI], 'write');
+      await withApprovalReason(
+        {
+          purpose: isEditing
+            ? `Update your “${draft.appName || 'personal'}” app.`
+            : 'Save and build your personal app.',
+        },
+        () => browserBackground.ensureReady([APPS_PROTOCOL_URI], 'write'),
+      );
       assertOwner();
       const job = await browserBackground.submit('apps.build', input, requestId);
       assertOwner();

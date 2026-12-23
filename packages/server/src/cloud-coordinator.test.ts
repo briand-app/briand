@@ -66,6 +66,8 @@ describe('Cloud Coordinator, Cloudflare container provisioner and /api/backgroun
       if (url.includes('/internal/worker/healthz') && method === 'GET') {
         return Response.json({
           ok: true,
+          machineId,
+          ownerDid,
           enclavePublicKeyJwk: { kty: 'EC', crv: 'P-256', x: 'pubX', y: 'pubY' },
           coordinatorPublicKeyJwk: { kty: 'OKP', crv: 'Ed25519', x: 'coordPub' },
         });
@@ -215,7 +217,10 @@ describe('Cloud Coordinator, Cloudflare container provisioner and /api/backgroun
   });
 
   // A machine that is being frozen, or has stopped answering, never replies. These cover what the gateway does then.
-  function quietMachine(owner: string, options: { suspend?: () => Promise<void> } = {}) {
+  function quietMachine(
+    owner: string,
+    options: { suspend?: () => Promise<void>; wake?: (id: string) => Promise<void> } = {},
+  ) {
     const fleetLedger = new FleetLedger({ path: ':memory:' });
     const machine = {
       machineId: 'm-quiet',
@@ -235,23 +240,38 @@ describe('Cloud Coordinator, Cloudflare container provisioner and /api/backgroun
     fleetLedger.markMachineAwake(owner);
     const events: string[] = [];
     const provisioner = {
-      ensureMachine: async () => machine,
-      wakeMachine: async () => {
-        events.push('wake');
+      ensureMachine: async (i?: { ownerDid?: string; accountId?: string }) => {
+        const row = i ? fleetLedger.getMachine(i.ownerDid ?? i.accountId ?? owner) : undefined;
+        const id = row?.machineId ?? machine.machineId;
         return {
-          machineId: machine.machineId,
+          ...machine,
+          machineId: id,
+          volumeId: row?.volumeId ?? machine.volumeId,
+          internalUrl: `http://workers.briand.internal/proxy/${id}`,
+        };
+      },
+      wakeMachine: async (id = machine.machineId) => {
+        events.push('wake');
+        await options.wake?.(id);
+        return {
+          machineId: id,
           state: 'awake' as const,
           wokeAt: new Date().toISOString(),
-          internalUrl: machine.internalUrl,
+          internalUrl: `http://workers.briand.internal/proxy/${id}`,
           wakeLatencyMs: 1,
         };
       },
-      suspendMachine: async () => {
+      suspendMachine: async (id = machine.machineId) => {
         events.push('suspend-start');
         await options.suspend?.();
         events.push('suspend-end');
-        return { machineId: machine.machineId, state: 'suspended' as const, suspendedAt: new Date().toISOString() };
+        return { machineId: id, state: 'suspended' as const, suspendedAt: new Date().toISOString() };
       },
+      destroyMachine: async (id: string) => (
+        events.push(`destroy:${id}`), { machineDestroyed: true, volumeDeleted: true }
+      ),
+      listLiveMachines: async () => [],
+      listLiveVolumes: async () => [],
     };
     return { fleetLedger, provisioner, events };
   }
@@ -796,6 +816,68 @@ describe('Cloud Coordinator, Cloudflare container provisioner and /api/backgroun
       releasePurge1?.();
       releaseRead?.();
       await coordinator.close();
+      fleetLedger.close();
+    }
+  });
+
+  it('handles non-JSON 502/503 responses and awaits wakeInFlight on adminDestroy/adminDestroyAll', async () => {
+    const defer = () => {
+      let resolve!: () => void;
+      return { p: new Promise<void>(r => (resolve = r)), resolve };
+    };
+    const [ownerA, ownerB] = ['did:dht:p2-coord-a', 'did:dht:p2-coord-b'];
+    const gates: Record<string, { in: ReturnType<typeof defer>; out: ReturnType<typeof defer> }> = {};
+    const doneWake: string[] = [];
+    const { fleetLedger, provisioner, events } = quietMachine(ownerA, {
+      wake: async id => {
+        if (!gates[id]) return;
+        gates[id].in.resolve();
+        await gates[id].out.p;
+        doneWake.push(id);
+      },
+    });
+    fleetLedger.updateMachineMetadata(ownerB, { machineId: 'm-b', volumeId: 'v-b' });
+    let calls = 0;
+    const okRec = () => Response.json({ ok: true, result: { record: { id: 'r-1' } } });
+    let reply = () => (++calls === 1 ? new Response('<html>502</html>', { status: 502 }) : okRec());
+    const opts = { fleetLedger, provisioner, idleTimeoutMs: 60_000, fetchImpl: async () => reply() };
+    const coord = new CloudCoordinator(opts);
+    try {
+      await coord.ready();
+      const mod = 'https://enbox.id/modules/tasks/v1';
+      const r = await coord.executeBackgroundData(ownerA, { operation: 'read-record', module: mod, recordId: 'r-1' });
+      assert.deepEqual([calls, (r.record as any)?.id], [2, 'r-1']);
+      calls = 0;
+      reply = () => (++calls, new Response('Service Unavailable', { status: 503 }));
+      const wOp = {
+        operation: 'commit' as const,
+        module: mod,
+        path: 'task',
+        operationId: 'op503',
+        data: { title: 'x' },
+      };
+      const is503 = (e: any) => !(e instanceof SyntaxError) && e.code === 'WORKER_UNREACHABLE' && e.status === 503;
+      await assert.rejects(coord.executeBackgroundData(ownerA, wOp), is503);
+      assert.equal(calls, 1);
+      const targets = [
+        [ownerA, 'm-quiet', () => coord.adminDestroyMachine('m-quiet')],
+        [ownerB, 'm-b', () => coord.adminDestroyAllMachines()],
+      ] as const;
+      for (const [owner, id, destroy] of targets) {
+        gates[id] = { in: defer(), out: defer() };
+        const wake = coord.wakeMachine(owner);
+        await gates[id].in.p;
+        const done = destroy();
+        await new Promise(r => setTimeout(r, 25));
+        assert.equal(events.includes(`destroy:${id}`), false);
+        gates[id].out.resolve();
+        await Promise.all([wake, done]);
+        assert.ok(doneWake.includes(id) && events.includes(`destroy:${id}`));
+      }
+      assert.equal(fleetLedger.listAllMachines().length, 0);
+    } finally {
+      for (const g of Object.values(gates)) g.out.resolve();
+      await coord.close();
       fleetLedger.close();
     }
   });

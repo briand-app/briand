@@ -72,3 +72,32 @@ test('an adversarial imported pattern is terminated without blocking the HTTP ev
     clearTimeout(timer);
   }
 });
+
+test('synchronous DataCloneError on a queued task never swallows the prior task resolution or wedges the worker slot', async () => {
+  const schema = {
+    type: 'object',
+    required: ['amount'],
+    properties: { amount: { type: 'integer', minimum: 1 } },
+  };
+  // Warm up a worker slot first so task 1 occupies it and task 2 queues behind it.
+  assert.equal((await validateImportedSchema(schema, {}, { amount: 1 })).valid, true);
+
+  // Fire task 1 (valid) and task 2 (uncloneable function -> DataCloneError in postMessage) back-to-back,
+  // followed by task 3 (valid) to prove the worker slot recovers cleanly without wedging.
+  const t1 = validateImportedSchema(schema, {}, { amount: 2 });
+  const t2 = validateImportedSchema(schema, {}, { amount: () => 42 });
+  const t3 = validateImportedSchema(schema, {}, { amount: 5 });
+
+  const [r1, r2, r3] = await Promise.allSettled([t1, t2, t3]);
+  assert.equal(r1.status, 'fulfilled', 'task 1 resolution must never be swallowed by task 2 DataCloneError');
+  if (r1.status === 'fulfilled') assert.equal(r1.value.valid, true);
+
+  assert.equal(r2.status, 'rejected', 'uncloneable task 2 must reject cleanly');
+  if (r2.status === 'rejected') {
+    assert.equal((r2.reason as { status?: number }).status, 400);
+    assert.match(String(r2.reason?.message ?? r2.reason), /Invalid or unsupported schema payload/);
+  }
+
+  assert.equal(r3.status, 'fulfilled', 'task 3 must succeed without the worker slot wedging');
+  if (r3.status === 'fulfilled') assert.equal(r3.value.valid, true);
+});

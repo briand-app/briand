@@ -573,6 +573,44 @@ test('a socket obeys the DWN’s limits like HTTP does, and is never opened to a
     assert.equal(reached, false);
     assert.equal(guarded.size, 0);
     await rebound.close();
+
+    // Closing one client while a shared /info probe is in flight must not abort or poison sharedSocketSupport.
+    let releaseInfo!: () => void;
+    let infoStarted!: () => void;
+    const infoInFlight = new Promise<void>(r => (infoStarted = r));
+    const infoGate = new Promise<void>(r => (releaseInfo = r));
+    let infoCalls = 0;
+    frames.length = 0;
+    const transport = async (_u: URL, _a: unknown, init: RequestInit) => {
+      if (init.body)
+        return Response.json({
+          id: (await envelope(init)).jsonRpcRequest.id,
+          result: { reply: { status: { code: 200 } } },
+        });
+      infoCalls++;
+      infoStarted();
+      await infoGate;
+      if (init.signal?.aborted) throw new Error('aborted');
+      return Response.json({ webSocketSupport: true });
+    };
+    const opts = {
+      allowLoopback: true,
+      dnsLookup: async () => [{ address: '127.0.0.1', family: 4 as const }],
+      sockets,
+      transport,
+    };
+    const [cA, cB] = [new PublicDwnRpcClient(opts), new PublicDwnRpcClient(opts)];
+    (cA as any).socketSupport = (cB as any).socketSupport = (
+      new PublicDwnRpcClient({ allowLoopback: true }) as any
+    ).socketSupport;
+    const sharedQ = { ...query, dwnUrl: local.replace('/dwn', '/shared-probe') };
+    const reqA = cA.sendDwnRequest(sharedQ).catch(() => undefined);
+    await infoInFlight;
+    await cA.close();
+    releaseInfo();
+    await reqA;
+    assert.ok((await cB.sendDwnRequest(sharedQ)).status.code === 200 && infoCalls === 1 && frames.length >= 1);
+    await cB.close();
   } finally {
     sockets.closeAll();
     await rpc.close();
@@ -580,5 +618,42 @@ test('a socket obeys the DWN’s limits like HTTP does, and is never opened to a
       for (const client of socketServer.clients) client.terminate();
       socketServer.close(() => resolve());
     });
+  }
+});
+
+test('HTTP JSON-RPC TooManyRequests honors retryAfterSec, socketSupport is bounded at 256, and unconsumed bodies clean up', async () => {
+  const ok = (id: unknown) => Response.json({ id, result: { reply: { status: { code: 200 } } } });
+  const qMsg = { descriptor: { interface: 'Records', method: 'Query', filter: {} } };
+  let rateCalls = 0;
+  let cancelled = 0;
+  const rpc = new PublicDwnRpcClient({
+    dnsLookup: async () => [publicAddress],
+    sockets: new DwnSockets(),
+    transport: async (url, _a, init) => {
+      if (!init.body) return Response.json({ webSocketSupport: false });
+      const { id } = (await envelope(init)).jsonRpcRequest;
+      if (String(url).includes('rl.') && ++rateCalls === 1)
+        return Response.json({ id, error: { code: -50429, data: { retryAfterSec: 2 } } });
+      if (String(url).includes('bad.')) {
+        const headers = { 'dwn-response': JSON.stringify({ id, result: { reply: { status: { code: 200 } } } }) };
+        return new Response(new ReadableStream({ cancel: () => void cancelled++ }), { headers });
+      }
+      return ok(id);
+    },
+  });
+  try {
+    const t0 = performance.now();
+    const r = await rpc.sendDwnRequest({ ...readRequest, dwnUrl: 'https://rl.example/dwn' });
+    assert.ok(r.status.code === 200 && rateCalls === 2 && performance.now() - t0 >= 1850);
+    for (let i = 0; i < 270; i++)
+      await rpc.sendDwnRequest({ dwnUrl: `https://b-${i}.example/dwn`, targetDid: 'did:ex:o', message: qMsg } as any);
+    assert.equal((rpc as any).socketSupport.size, 256);
+    await assert.rejects(
+      rpc.sendDwnRequest({ ...readRequest, dwnUrl: 'https://bad.example/dwn' }),
+      /invalid record stream/,
+    );
+    assert.deepEqual([cancelled, (rpc as any).controllers.size], [1, 0]);
+  } finally {
+    await rpc.close();
   }
 });

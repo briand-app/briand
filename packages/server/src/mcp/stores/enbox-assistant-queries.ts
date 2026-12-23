@@ -350,7 +350,9 @@ export async function collectPaginatedConversations(
   let cursor: unknown = initialCursor;
   let pages = 0;
   do {
-    if (signal?.aborted) break;
+    if (signal?.aborted) {
+      return { rawConvs, hasMoreConversations: pages === 0 || Boolean(cursor), nextProviderCursor: cursor };
+    }
     const page = await fetchPage(Math.min(50, maxConversations - rawConvs.length), cursor);
     rawConvs.push(...page.rows);
     cursor = page.cursor;
@@ -365,11 +367,7 @@ export async function collectPaginatedConversations(
     }
   } while (cursor && rawConvs.length < maxConversations && pages < 5);
 
-  return {
-    rawConvs,
-    hasMoreConversations: Boolean(cursor),
-    nextProviderCursor: cursor,
-  };
+  return { rawConvs, hasMoreConversations: Boolean(cursor), nextProviderCursor: cursor };
 }
 
 export async function collectPaginatedSessionMessages(
@@ -561,7 +559,13 @@ export async function runSessionsPageQuery(
       hasMore: hasMoreConversations,
       coverage: hasMoreConversations ? 'partial' : 'complete',
       ...(hasMoreConversations
-        ? { nextState: { providerCursor: nextProviderCursor, overflow: [], seenProviderCursors: [...seenCursors] } }
+        ? {
+            nextState: {
+              ...(nextProviderCursor !== undefined ? { providerCursor: nextProviderCursor } : {}),
+              overflow: [],
+              seenProviderCursors: [...seenCursors],
+            },
+          }
         : {}),
     };
   }

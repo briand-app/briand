@@ -1,12 +1,9 @@
 import { ROUTINE_CADENCES, ROUTINE_KINDS, type RoutineCadence, type RoutineKind } from '@briand/shared/routines';
+import { JobExecutionError } from '../../background-job-runner.js';
 import type { InferenceTool } from '../../inference.js';
 import { knownTimeZone } from '../../record-repair.js';
 import { requestedRoutineDelete, requestedRoutineSave } from '../intent.js';
-import { type ChatTurnContext, defineChatTool } from '../types.js';
-
-function userTurnText(ctx: ChatTurnContext): string {
-  return [ctx.input.text, ...(ctx.state.appliedSteerings ?? []).map(item => item.text)].filter(Boolean).join('\n');
-}
+import { type ChatTurnContext, defineChatTool, userTurnText } from '../types.js';
 
 function buildRoutinesListTool(ctx: ChatTurnContext): InferenceTool {
   return defineChatTool(
@@ -108,10 +105,7 @@ function buildRoutineSaveTool(ctx: ChatTurnContext): InferenceTool {
       const cadence = (ROUTINE_CADENCES as readonly string[]).includes(String(args.cadence))
         ? (args.cadence as RoutineCadence)
         : 'daily';
-      const timeZone =
-        typeof args.timeZone === 'string' && args.timeZone.trim()
-          ? args.timeZone.trim()
-          : knownTimeZone(ctx.input.timeZone);
+      const timeZone = knownTimeZone(args.timeZone) ?? knownTimeZone(ctx.input.timeZone);
       const baseFields = {
         name: String(args.name),
         kind,
@@ -121,22 +115,29 @@ function buildRoutineSaveTool(ctx: ChatTurnContext): InferenceTool {
         ...(timeZone ? { timeZone } : {}),
         ...(Array.isArray(args.modules) ? { modules: args.modules as string[] } : {}),
       };
-      const saved = routineId
-        ? ctx.workspace.routines.update(ctx.owner, routineId, {
-            ...baseFields,
-            ...(typeof args.allowWebSearch === 'boolean' ? { allowWebSearch: args.allowWebSearch } : {}),
-            ...(typeof args.stageReviews === 'boolean' ? { stageReviews: args.stageReviews } : {}),
-            ...(typeof args.notifyPush === 'boolean' ? { notifyPush: args.notifyPush } : {}),
-            ...(typeof args.enabled === 'boolean' ? { enabled: args.enabled } : {}),
-          })
-        : ctx.workspace.routines.create(ctx.owner, {
-            ...baseFields,
-            allowWebSearch: args.allowWebSearch === true,
-            stageReviews: args.stageReviews === true,
-            notifyPush: args.notifyPush !== false,
-            enabled: args.enabled !== false,
-          });
-      return { result: { status: routineId ? 'updated' : 'created', routine: saved } };
+      try {
+        const saved = routineId
+          ? ctx.workspace.routines.update(ctx.owner, routineId, {
+              ...baseFields,
+              ...(typeof args.allowWebSearch === 'boolean' ? { allowWebSearch: args.allowWebSearch } : {}),
+              ...(typeof args.stageReviews === 'boolean' ? { stageReviews: args.stageReviews } : {}),
+              ...(typeof args.notifyPush === 'boolean' ? { notifyPush: args.notifyPush } : {}),
+              ...(typeof args.enabled === 'boolean' ? { enabled: args.enabled } : {}),
+            })
+          : ctx.workspace.routines.create(ctx.owner, {
+              ...baseFields,
+              allowWebSearch: args.allowWebSearch === true,
+              stageReviews: args.stageReviews === true,
+              notifyPush: args.notifyPush !== false,
+              enabled: args.enabled !== false,
+            });
+        return { result: { status: routineId ? 'updated' : 'created', routine: saved } };
+      } catch (error) {
+        if (error instanceof JobExecutionError) {
+          return { result: { status: 'error', code: error.code, message: error.message } };
+        }
+        throw error;
+      }
     },
   );
 }
@@ -166,8 +167,15 @@ function buildRoutineDeleteTool(ctx: ChatTurnContext): InferenceTool {
           },
         };
       }
-      const deleted = ctx.workspace.routines.delete(ctx.owner, String(args.routineId).trim());
-      return { result: { status: deleted ? 'deleted' : 'not_found' } };
+      try {
+        const deleted = ctx.workspace.routines.delete(ctx.owner, String(args.routineId).trim());
+        return { result: { status: deleted ? 'deleted' : 'not_found' } };
+      } catch (error) {
+        if (error instanceof JobExecutionError) {
+          return { result: { status: 'error', code: error.code, message: error.message } };
+        }
+        throw error;
+      }
     },
   );
 }

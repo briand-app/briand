@@ -37,6 +37,7 @@ export interface UseChatTurnOptions {
     | 'setAppError'
     | 'clearAppError'
     | 'startConnection'
+    | 'renewBrowser'
   >;
   data: Pick<
     WorkspaceDataController,
@@ -78,8 +79,17 @@ export interface UseChatTurnOptions {
 export type ChatTurnController = ReturnType<typeof useChatTurn>;
 
 export function useChatTurn({ session, data, nav, attachments, bridgeRef }: UseChatTurnOptions) {
-  const { browser, status, needsRenewal, setError, setErrorCode, setAppError, clearAppError, startConnection } =
-    session;
+  const {
+    browser,
+    status,
+    needsRenewal,
+    setError,
+    setErrorCode,
+    setAppError,
+    clearAppError,
+    startConnection,
+    renewBrowser,
+  } = session;
   const {
     loadingData,
     dataSyncedForOwner,
@@ -123,6 +133,7 @@ export function useChatTurn({ session, data, nav, attachments, bridgeRef }: UseC
   const controller = useRef<AbortController | null>(null);
   const activeJobIdRef = useRef<string | null>(null);
   const userStopped = useRef(false);
+  const steerGenRef = useRef(0);
   const outgoingDraft = useRef<OutgoingDraftState | undefined>(undefined);
   const messageEndRef = useRef<HTMLDivElement>(null);
   const composerRef = useRef<HTMLTextAreaElement>(null);
@@ -289,8 +300,10 @@ export function useChatTurn({ session, data, nav, attachments, bridgeRef }: UseC
       customMessage !== undefined && !options?.fromDictation && !options?.quickCapture
         ? sanitizeAttachmentRefs(preservedAttachments)
         : [];
-    const sendingDrafts =
-      customMessage === undefined || options?.fromDictation || options?.quickCapture ? draftAttachments : [];
+    const useDraftAttachments =
+      customMessage === undefined ||
+      Boolean(options?.fromDictation || options?.quickCapture || options?.retryDraftAttachments);
+    const sendingDrafts = useDraftAttachments ? draftAttachments : [];
     const isQuickCapture =
       options?.quickCapture === true || (!rawDraft.trim() && sendingDrafts.length > 0 && !voiceHooks?.voiceMode);
     const isVoiceDump = Boolean(
@@ -309,8 +322,14 @@ export function useChatTurn({ session, data, nav, attachments, bridgeRef }: UseC
       return;
     }
     if (!status?.connected || needsRenewal) {
-      if (voiceHooks) voiceHooks.onError('Connect your wallet before using voice mode.');
-      void startConnection();
+      voiceHooks?.onError('Connect your wallet before using voice mode.');
+      const trimmed = rawDraft.trim();
+      void (needsRenewal
+        ? renewBrowser({
+            ...(trimmed ? { said: trimmed } : {}),
+            purpose: 'Renew your Enbox Wallet access to send this message.',
+          })
+        : startConnection());
       return;
     }
     if (sendingDrafts.length && !attachmentsAllowed) {
@@ -358,6 +377,8 @@ export function useChatTurn({ session, data, nav, attachments, bridgeRef }: UseC
     let submittedAttachments: Message['attachments'] | undefined = carriedAttachments.length
       ? carriedAttachments
       : undefined;
+    let draftsClearedByAccept = false;
+    const savedDraftRefsById = new Map(sendingDrafts.flatMap(d => (d.ref ? [[d.ref.recordId, d.ref] as const] : [])));
     const placeholder = `stream-${crypto.randomUUID()}`;
     activeJobIdRef.current = null;
     userStopped.current = false;
@@ -449,12 +470,11 @@ export function useChatTurn({ session, data, nav, attachments, bridgeRef }: UseC
             }
           }
           if (streamEvent.type === 'attachment-progress' && sameView) {
-            setDraftAttachments(previous =>
-              applyAttachmentProgress(
-                previous,
-                streamEvent as unknown as Parameters<typeof applyAttachmentProgress>[1],
-              ),
-            );
+            const progressEvent = streamEvent as unknown as Parameters<typeof applyAttachmentProgress>[1];
+            if (progressEvent.stage === 'saved' && progressEvent.ref) {
+              savedDraftRefsById.set(progressEvent.ref.recordId, progressEvent.ref);
+            }
+            setDraftAttachments(previous => applyAttachmentProgress(previous, progressEvent));
           }
           if (streamEvent.type === 'user-message') {
             const realUser = streamEvent.message as Message;
@@ -480,9 +500,10 @@ export function useChatTurn({ session, data, nav, attachments, bridgeRef }: UseC
                   createdAt: new Date().toISOString(),
                 },
               ]);
-              if (customMessage === undefined || options?.fromDictation || options?.quickCapture) {
+              if (useDraftAttachments) {
                 setDraft(currentDraft => (currentDraft === typedDraft ? '' : currentDraft));
                 setDraftAttachments([]);
+                draftsClearedByAccept = true;
               }
             }
           }
@@ -524,11 +545,10 @@ export function useChatTurn({ session, data, nav, attachments, bridgeRef }: UseC
         },
       });
       if (!reply && isCurrentTurn()) {
-        // When a turn pauses on a wait, the job's own progress carries the vetted draft text
-        // alongside its inline ReviewRequest or JobAccessPrompt card so nothing is duplicated.
-        setMessages(previous =>
-          previous.filter(message => message.id !== placeholder || (!voiceWaitInfo && message.content)),
-        );
+        // Always remove the ephemeral streaming placeholder when the turn yields without a final reply:
+        // waiting turns render via WaitingTurnItem, and background work/completion renders via
+        // conversationWork / finishedReplies so SSE drops after partial text never leave a duplicate bubble.
+        setMessages(previous => previous.filter(message => message.id !== placeholder));
         backgroundWork.reload();
         void pendingReviews.refresh();
         if (voiceHooks) {
@@ -541,18 +561,23 @@ export function useChatTurn({ session, data, nav, attachments, bridgeRef }: UseC
       }
     } catch (err) {
       if (!isCurrentTurn()) return;
-      const stoppedByUser = userStopped.current || abort.signal.reason === 'user-stop';
-      if (stoppedByUser) {
+      const failureAttachments = submittedAttachments?.length
+        ? submittedAttachments
+        : savedDraftRefsById.size
+          ? [...savedDraftRefsById.values()]
+          : undefined;
+      const baseFailed = {
+        text: content,
+        messageId: submittedUserMessageId ?? optimisticUserId,
+        logicalId: submittedUserLogicalId,
+        createdAt: optimisticCreatedAt,
+        conversationId: id ?? null,
+        ...(failureAttachments?.length ? { attachments: failureAttachments } : {}),
+        ...(sendingDrafts.length > 0 && !draftsClearedByAccept ? { hasDraftAttachments: true } : {}),
+      };
+      if (userStopped.current || abort.signal.reason === 'user-stop') {
         clearAppError();
-        setFailedTurn({
-          text: content,
-          messageId: submittedUserMessageId ?? optimisticUserId,
-          logicalId: submittedUserLogicalId,
-          createdAt: optimisticCreatedAt,
-          conversationId: id ?? null,
-          reason: 'stopped',
-          ...(submittedAttachments?.length ? { attachments: submittedAttachments } : {}),
-        });
+        setFailedTurn({ ...baseFailed, reason: 'stopped' });
         backgroundWork.reload();
       } else {
         const failureMessage = abort.signal.aborted
@@ -563,16 +588,11 @@ export function useChatTurn({ session, data, nav, attachments, bridgeRef }: UseC
         setErrorCode(failureCode);
         voiceHooks?.onError(failureMessage);
         setFailedTurn({
-          text: content,
-          messageId: submittedUserMessageId ?? optimisticUserId,
-          logicalId: submittedUserLogicalId,
+          ...baseFailed,
           ...(activeJobIdRef.current ? { jobId: activeJobIdRef.current } : {}),
-          createdAt: optimisticCreatedAt,
-          conversationId: id ?? null,
           reason: 'failed',
           error: failureMessage,
           errorCode: failureCode,
-          ...(submittedAttachments?.length ? { attachments: submittedAttachments } : {}),
         });
       }
       if (id) {
@@ -612,6 +632,10 @@ export function useChatTurn({ session, data, nav, attachments, bridgeRef }: UseC
   sendRef.current = send;
 
   async function stopTurn() {
+    const owner = browserData.getSnapshot().did;
+    const gen = sync.selectionGeneration.current;
+    const convId = selected;
+    const wasBusy = busy;
     const targetJobId = activeJobIdRef.current ?? conversationWork[0]?.id ?? null;
     userStopped.current = true;
     setStopping(true);
@@ -620,12 +644,13 @@ export function useChatTurn({ session, data, nav, attachments, bridgeRef }: UseC
     if (targetJobId) {
       try {
         await cancelJob(targetJobId);
-        backgroundWork.reload();
+        if (browserData.getSnapshot().did === owner) backgroundWork.reload();
       } catch {
         /* Job may already be finished or cancelled. */
       }
     }
-    if (!busy) {
+    if (browserData.getSnapshot().did !== owner || sync.selectionGeneration.current !== gen) return;
+    if (!wasBusy) {
       setStopping(false);
       const latestUser = [...shownMessages].reverse().find(message => message.role === 'user');
       if (latestUser) {
@@ -634,7 +659,7 @@ export function useChatTurn({ session, data, nav, attachments, bridgeRef }: UseC
           messageId: latestUser.id,
           logicalId: latestUser.logicalId,
           createdAt: latestUser.createdAt,
-          conversationId: selected ?? null,
+          conversationId: convId ?? null,
           reason: 'stopped',
           ...(latestUser.attachments?.length ? { attachments: latestUser.attachments } : {}),
         });
@@ -643,19 +668,24 @@ export function useChatTurn({ session, data, nav, attachments, bridgeRef }: UseC
   }
 
   async function sendSteering() {
+    const owner = browserData.getSnapshot().did;
+    const gen = sync.selectionGeneration.current;
     const targetJobId = activeJobIdRef.current ?? conversationWork[0]?.id;
     const text = draft.trim();
-    if (!targetJobId || !text || steerBusy) return;
+    if (!owner || !targetJobId || !text || steerBusy) return;
+    const steerGen = ++steerGenRef.current;
+    const isStillCurrent = () => browserData.getSnapshot().did === owner && sync.selectionGeneration.current === gen;
     setSteerBusy(true);
     try {
       const res = await steerJob(targetJobId, text);
+      if (!isStillCurrent()) return;
       setDraft(currentDraft => (currentDraft.trim() === text ? '' : currentDraft));
       setTurnSteerings(res.job.progress?.steerings ?? []);
       backgroundWork.reload();
     } catch (problem) {
-      setAppError(problem);
+      if (isStillCurrent()) setAppError(problem);
     } finally {
-      setSteerBusy(false);
+      if (steerGenRef.current === steerGen) setSteerBusy(false);
     }
   }
 

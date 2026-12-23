@@ -125,22 +125,6 @@ async function fulfillOfflineRoute(route: Route, rawUrl: string): Promise<void> 
     });
     return;
   }
-  if (host === 'nominatim.openstreetmap.org') {
-    const pts = pickDemoGeoPoints(parsed.searchParams.get('q') ?? '');
-    await route.fulfill({
-      status: 200,
-      contentType: 'application/json',
-      headers: cors,
-      body: JSON.stringify(
-        pts.map(p => ({
-          lat: String(p.lat),
-          lon: String(p.lon),
-          display_name: `${p.name}, ${p.city}, ${p.state}, ${p.country}`,
-        })),
-      ),
-    });
-    return;
-  }
   if (host === 'geocoding-api.open-meteo.com') {
     const pt = pickDemoGeoPoints(parsed.searchParams.get('name') ?? '')[0]!;
     await route.fulfill({

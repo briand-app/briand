@@ -109,13 +109,30 @@ function assignTask(slot: WorkerSlot, task: ValidationTask): void {
       ),
     );
   }, VALIDATE_TIMEOUT_MS);
-  slot.worker.postMessage({
-    id: task.id,
-    schema: task.schema,
-    schemas: task.schemas,
-    value: task.value,
-    validateOnly: task.validateOnly,
-  });
+  try {
+    slot.worker.postMessage({
+      id: task.id,
+      schema: task.schema,
+      schemas: task.schemas,
+      value: task.value,
+      validateOnly: task.validateOnly,
+    });
+  } catch (error) {
+    clearTimeout(slot.taskTimer);
+    slot.taskTimer = undefined;
+    slot.task = undefined;
+    slot.busy = false;
+    task.reject(
+      Object.assign(
+        new Error(
+          error instanceof Error && error.message
+            ? `Invalid or unsupported schema payload: ${error.message}`
+            : 'Invalid or unsupported schema payload.',
+        ),
+        { status: 400 },
+      ),
+    );
+  }
 }
 
 function spawnWorker(): void {
@@ -161,15 +178,17 @@ function spawnWorker(): void {
       }
       slot.task = undefined;
       slot.busy = false;
-      dispatch();
-      if (!slot.busy && !slot.destroyed) {
-        slot.worker.unref();
-        armIdleTimer(slot);
-      }
+      // Settle the completed task BEFORE dispatching queued work so a synchronous
+      // postMessage/DataCloneError on the next task can never swallow this resolution.
       if (msg.failure) {
         task.reject(Object.assign(new Error('Invalid or unsupported JSON Schema: ' + msg.failure), { status: 400 }));
       } else {
         task.resolve({ valid: Boolean(msg.valid), errors: Array.isArray(msg.errors) ? msg.errors : [] });
+      }
+      dispatch();
+      if (!slot.busy && !slot.destroyed) {
+        slot.worker.unref();
+        armIdleTimer(slot);
       }
     }
   });

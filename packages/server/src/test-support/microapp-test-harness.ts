@@ -57,7 +57,6 @@ export function testInferenceModels(
   return {
     chat: 'c',
     catalog: 'c',
-    specialist: 'c',
     webSearch: 'c',
     appPlanning: 'p',
     appCode: 'code',

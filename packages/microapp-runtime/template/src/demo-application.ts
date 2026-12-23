@@ -21,7 +21,10 @@ import {
 } from './preview-records';
 import {
   AppStore,
+  clearDecodedSnapshots,
   createObservedCollection,
+  disposeValidatorWorker,
+  EMPTY_COLLECTION_STATE,
   FILES_PROTOCOL_URI,
   isSafeInlineImageMime,
   resolveDeclaredBinding,
@@ -151,8 +154,10 @@ export function createDemoApplication(boot: AppBootData): ApplicationRuntime {
   const dataListeners = new Map<string, Set<() => void>>();
   const blobUrlPool = createBlobUrlPool();
   const demoAbort = new AbortController();
+  let stateVersion = 0;
 
   const notifyDataChanged = (moduleUri: string, path: string) => {
+    stateVersion += 1;
     const key = `${moduleUri}#${path}`;
     for (const fn of [...(dataListeners.get(key) ?? [])]) fn();
   };
@@ -166,6 +171,7 @@ export function createDemoApplication(boot: AppBootData): ApplicationRuntime {
     set.add(fn);
     return () => {
       set!.delete(fn);
+      if (set!.size === 0) dataListeners.delete(key);
     };
   };
 
@@ -187,6 +193,7 @@ export function createDemoApplication(boot: AppBootData): ApplicationRuntime {
   let connSnapshot: ConnectionSnapshot = Object.freeze(buildConnSnapshot());
 
   const publishConn = () => {
+    stateVersion += 1;
     connSnapshot = Object.freeze(buildConnSnapshot());
     for (const fn of [...connListeners]) fn(connSnapshot);
     for (const fn of [...appListeners]) fn();
@@ -215,6 +222,8 @@ export function createDemoApplication(boot: AppBootData): ApplicationRuntime {
     },
     async disconnect() {
       connected = false;
+      clearDecodedSnapshots();
+      disposeValidatorWorker();
       publishConn();
       return connSnapshot;
     },
@@ -338,16 +347,9 @@ export function createDemoApplication(boot: AppBootData): ApplicationRuntime {
       TypedMaterializedRecord<T>,
       Pick<StoreCollection<T>, 'create' | 'patch' | 'delete'>
     >({
+      getVersion: () => stateVersion,
       computeSnapshot: (): StoreCollectionState<TypedMaterializedRecord<T>> => {
-        if (!connected) {
-          return Object.freeze({
-            status: 'idle' as const,
-            records: Object.freeze([]),
-            hasMore: false as const,
-            current: false as const,
-            isLoadingMore: false as const,
-          });
-        }
+        if (!connected) return EMPTY_COLLECTION_STATE;
         const raw = previewRows(fixtures, moduleUri, descriptor, within).records;
         const filtered = applyCollectionFilterAndSort(raw, options);
         const sliced = filtered.slice(0, visibleLimit);
@@ -429,17 +431,12 @@ export function createDemoApplication(boot: AppBootData): ApplicationRuntime {
       const key = JSON.stringify([moduleUri, path, normalized]);
       let cached = childrenCache.get(key);
       if (!cached) {
-        cached = createObservedCollection<TypedMaterializedRecord<T>>({
+        const entry: ObservedCollectionStore<TypedMaterializedRecord<T>> = createObservedCollection<
+          TypedMaterializedRecord<T>
+        >({
+          getVersion: () => stateVersion,
           computeSnapshot: (): StoreCollectionState<TypedMaterializedRecord<T>> => {
-            if (!connected) {
-              return Object.freeze({
-                status: 'idle',
-                records: Object.freeze([]),
-                hasMore: false,
-                current: false,
-                isLoadingMore: false,
-              });
-            }
+            if (!connected) return EMPTY_COLLECTION_STATE;
             const rows = previewRows(fixtures, moduleUri, descriptor, undefined, normalized).records;
             return Object.freeze({
               status: 'ready',
@@ -457,8 +454,11 @@ export function createDemoApplication(boot: AppBootData): ApplicationRuntime {
               unsubConn();
             };
           },
+          onIdle: () => {
+            if (childrenCache.get(key) === entry) childrenCache.delete(key);
+          },
         });
-        childrenCache.set(key, cached);
+        childrenCache.set(key, (cached = entry));
       }
       return cached as ObservedCollectionStore<TypedMaterializedRecord<T>>;
     },
@@ -515,6 +515,10 @@ export function createDemoApplication(boot: AppBootData): ApplicationRuntime {
     },
     async dispose() {
       await connection.dispose();
+      clearDecodedSnapshots();
+      disposeValidatorWorker();
+      collectionCache.clear();
+      childrenCache.clear();
       appListeners.clear();
       connListeners.clear();
       dataListeners.clear();

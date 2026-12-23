@@ -77,6 +77,11 @@ test('MCP #5 widgets: tool metadata, 15-tool budget, intact text fallback, and c
     assert.ok(html.includes('window.openai'), `${label} supports ChatGPT window.openai fallback`);
     assert.doesNotThrow(() => new Function(extractWidgetScript(html)), `${label} inline script must compile cleanly`);
   }
+  assert.match(
+    MEMORY_CARD_HTML,
+    /ta\.addEventListener\('input'[\s\S]*?sendBtn\.disabled\s*=\s*editBusy\s*\|\|\s*!editDraft\.trim\(\)/,
+    'memory-card textarea input listener dynamically updates sendBtn.disabled',
+  );
 
   // Remote server exposes all 3 UI resources with empty CSP
   const entry = await createDefaultLocalConnectorEntry({

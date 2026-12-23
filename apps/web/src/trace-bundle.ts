@@ -1,5 +1,4 @@
 import type { BackgroundJob } from '@briand/shared/background-jobs';
-import { sha256Hex } from '@briand/shared/capability-contract';
 import { isRecord } from '@briand/shared/record-schema';
 import type {
   AnyTraceRecord,
@@ -206,10 +205,6 @@ export interface SerializedConversationBundle {
   bundle: SharedFeedbackBundle;
   json: string;
   bytes: number;
-}
-
-export interface AssembledConversationBundle extends SerializedConversationBundle {
-  digest: string;
 }
 
 /** Fetches all DWN data needed for a feedback bundle once when the dialog opens. */
@@ -432,24 +427,4 @@ export function buildConversationBundle(
   const json = JSON.stringify(bundle, null, 2);
   const bytes = compactBytes + String(compactBytes).length - 1;
   return { bundle, json, bytes };
-}
-
-export async function assembleConversationBundle(params: {
-  owner: string;
-  conversation?: Conversation;
-  messages?: Message[];
-  jobs: BackgroundJob[];
-  briandVersion?: string;
-  rating: FeedbackRating;
-  note?: string;
-  targetMessageId?: string;
-  targetTraceId?: string;
-  failure?: FeedbackFailureContext;
-  includedSections: FeedbackIncludedSections;
-  feedbackId?: string;
-}): Promise<AssembledConversationBundle> {
-  const sources = await fetchConversationBundleData(params);
-  const built = buildConversationBundle(sources, params);
-  const digest = await sha256Hex(built.json);
-  return { ...built, digest };
 }

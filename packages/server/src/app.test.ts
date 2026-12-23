@@ -455,3 +455,26 @@ test('serves admin UI static JS/CSS assets from adminHtmlPath directory and 404s
     rmSync(root, { recursive: true, force: true });
   }
 });
+
+test('createErrorHandler redacts unhandled 500s in production while preserving explicit errors', async () => {
+  const { createErrorHandler } = await import('./app/security-middleware.js');
+  const { TurnError } = await import('./http-error.js');
+  const handler = createErrorHandler([], { production: true });
+  const run = (error: unknown) => {
+    const out: [number, unknown] = [0, null];
+    const res: any = {
+      headersSent: false,
+      locals: {},
+      status: (s: number) => ((out[0] = s), res),
+      json: (b: unknown) => ((out[1] = b), res),
+    };
+    handler(error, { method: 'GET', baseUrl: '' } as any, res, () => {});
+    return out;
+  };
+  const expHttp = Object.assign(new Error('Explicit Http.'), { status: 500, expose: true, code: 'EX_CODE' });
+  const raw500 = Object.assign(new Error('SQLITE: secret'), { code: 'ERR_SQLITE' });
+  assert.deepEqual(run(raw500), [500, { error: 'Internal server error.' }]);
+  assert.deepEqual(run(new TurnError(500, 'Explicit turn.')), [500, { error: 'Explicit turn.' }]);
+  assert.deepEqual(run(expHttp), [500, { error: 'Explicit Http.', code: 'EX_CODE' }]);
+  assert.deepEqual(run(new TurnError(400, 'Invalid input.')), [400, { error: 'Invalid input.' }]);
+});

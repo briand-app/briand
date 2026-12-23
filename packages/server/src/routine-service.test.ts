@@ -5,12 +5,13 @@ import { join } from 'node:path';
 import test from 'node:test';
 import { BRIAND_PROTOCOL_URI } from '@briand/shared/briand-protocol';
 import { BackgroundJobLedger } from './background-jobs.js';
-import { BackgroundJobRunner } from './background-job-runner.js';
+import { BackgroundJobRunner, JobExecutionError } from './background-job-runner.js';
 import type { BackgroundWorkspace } from './background-workspace.js';
 import { requestedRoutineDelete, requestedRoutineSave } from './chat/intent.js';
 import { buildRoutineTools } from './chat/tools/routines.js';
 import type { ChatTurnContext } from './chat/types.js';
 import type { CloudCoordinator } from './cloud-coordinator.js';
+import { computeAnchoredRoutineRunMs } from './jobs/schedules.js';
 import { RoutineService } from './routine-service.js';
 import {
   createStubInference,
@@ -315,18 +316,23 @@ test('chat routine_save and routine_delete tools block prompt-injected calls and
 
 test('Finding #4: real routine_save handler rejects read/one-time briefing queries, accepts trailing cadence reminders, and separates create vs update mutations', async () => {
   const owner = 'did:dht:routine-intent-owner';
-  const invokeRoutineSave = async (text: string, args: Record<string, unknown>) => {
+  const invokeRoutineSave = async (
+    text: string,
+    args: Record<string, unknown>,
+    opts?: { timeZone?: string; failCode?: string; toolName?: 'routine_save' | 'routine_delete' },
+  ) => {
     let createCount = 0;
     let updateCount = 0;
     const mockCtx = {
       owner,
-      input: { text, conversationKey: 'conv-rt-finding4-0001', timeZone: 'UTC' },
+      input: { text, conversationKey: 'conv-rt-finding4-0001', timeZone: opts?.timeZone ?? 'UTC' },
       state: { appliedSteerings: [] },
       context: { lease: { job: { origin: { channel: 'chat' } } } },
       workspace: {
         routines: {
           list: () => ({ routines: [], briefings: [], unreadCount: 0 }),
           create: (_owner: string, input: Record<string, unknown>) => {
+            if (opts?.failCode) throw new JobExecutionError(opts.failCode, 'Limit reached.', false);
             createCount += 1;
             return { id: `rt-created-${createCount}`, ...input };
           },
@@ -334,12 +340,16 @@ test('Finding #4: real routine_save handler rejects read/one-time briefing queri
             updateCount += 1;
             return { id: routineId, ...input };
           },
-          delete: () => false,
+          delete: () => {
+            if (opts?.failCode) throw new JobExecutionError(opts.failCode, 'Cannot delete.', false);
+            return false;
+          },
         },
       },
     } as unknown as ChatTurnContext;
-    const saveTool = buildRoutineTools(mockCtx).find(t => t.definition.function.name === 'routine_save')!;
-    const out = await saveTool.execute(args, { signal: new AbortController().signal, callId: 'call-finding4' });
+    const name = opts?.toolName ?? 'routine_save';
+    const tool = buildRoutineTools(mockCtx).find(t => t.definition.function.name === name)!;
+    const out = await tool.execute(args, { signal: new AbortController().signal, callId: 'call-finding4' });
     return { result: out.result as { status: string; routine?: Record<string, unknown> }, createCount, updateCount };
   };
 
@@ -519,5 +529,71 @@ test('Finding #4: real routine_save handler rejects read/one-time briefing queri
     assert.equal(res.result.status, 'updated', `expected updated for: ${updatePrompt}`);
     assert.equal(res.createCount, 0);
     assert.equal(res.updateCount, 1);
+  }
+  const tzFb = await invokeRoutineSave(
+    'Brief me every morning at 8am.',
+    { ...baseCreateArgs, timeZone: 'Mars/Olympus' },
+    { timeZone: 'America/New_York' },
+  );
+  assert.equal(tzFb.result.routine?.timeZone, 'America/New_York');
+  const limitRes = await invokeRoutineSave('Brief me every morning at 8am.', baseCreateArgs, {
+    failCode: 'ROUTINE_LIMIT',
+  });
+  assert.deepEqual(limitRes.result, { status: 'error', code: 'ROUTINE_LIMIT', message: 'Limit reached.' });
+  const delRes = await invokeRoutineSave(
+    'Delete my old routine.',
+    { routineId: 'rt-1' },
+    { failCode: 'ROUTINE_DELETE_FAILED', toolName: 'routine_delete' },
+  );
+  assert.deepEqual(delRes.result, { status: 'error', code: 'ROUTINE_DELETE_FAILED', message: 'Cannot delete.' });
+});
+
+test('P2 regressions: custom modules + leak filtering and weekly schedule anchor stability across DST/late runs', async () => {
+  const [owner, URI, j] = ['did:dht:routine-p2-owner', 'https://custom.example/modules/plants/v1', JSON.parse];
+  const dir = mkdtempSync(join(tmpdir(), 'briand-routine-p2-'));
+  let nowMs = Date.parse('2026-03-02T14:00:00Z'); // Mon 09:00 EST
+  const jobs = new BackgroundJobLedger({ path: join(dir, 'jobs.sqlite'), secret: SECRET, now: () => nowMs });
+  let prompt = '';
+  const bRaw = `{"id":"plants","label":"Houseplants","version":"1.0.0","definition":{"module":"${URI}","published":false,"types":{"plant":{"schema":"${URI}/s","dataFormats":["application/json"],"encryptionRequired":true}},"structure":{"plant":{}}},"schemas":{"${URI}/s":{"type":"object","properties":{"name":{"type":"string"},"note":{"type":"string"}}}}}`;
+  const rRaw =
+    '[{"id":"p1","data":{"name":"Monstera deliciosa","note":"Water Tue"}},{"id":"p2","data":{"name":"Secret","note":"sk-proj-1234567890abcdefghijklmnopqrstuvwxyz123456"}}]';
+  const okRes = generateResult('{"triggered":true,"headline":"Check","summary":"Water.","markdown":"Water."}');
+  const inf = createStubInference({ model: 'rt-p2', generate: async r => ((prompt = r.prompt), okRes) });
+  const recs = async (_o: string, m: string, p: string) => (m === URI && p === 'plant' ? j(rRaw) : []);
+  const capture = { directory: async () => [{ bundle: j(bRaw) }], records: recs };
+  const coord = { jobs, jobRunner: new BackgroundJobRunner(jobs) } as unknown as CloudCoordinator;
+  const ws = {
+    coordinator: coord,
+    inference: inf,
+    listingChanges: { emit() {} },
+    capture,
+    data: async () => ({ modules: [URI] }),
+  };
+  const service = new RoutineService(ws as unknown as BackgroundWorkspace, { now: () => nowMs });
+  try {
+    const rtRaw = `{"name":"Plants","kind":"briefing","prompt":"Summarize plants.","cadence":"weekly","hourLocal":8,"timeZone":"America/New_York","modules":["${URI}"]}`;
+    const rt = service.create(owner, j(rtRaw));
+    const qIn = { trigger: 'manual', routineId: rt.id };
+    jobs.enqueue({ ownerDid: owner, kind: 'routine.run', title: rt.name, input: qIn, idempotencyKey: 'rt-p2' });
+    const lease = jobs.claim(30_000, ['routine.run'])!;
+    await service.run(lease.input, { lease, signal: new AbortController().signal, assertActive() {}, checkpoint() {} });
+    assert.match(prompt, /Monstera deliciosa/);
+    assert.doesNotMatch(prompt, /sk-proj-/);
+    assert.equal(jobs.listSchedules(owner)[0]!.nextRunAt, '2026-03-09T12:00:00.000Z');
+    nowMs = Date.parse('2026-03-11T15:00:00Z'); // Wed (2d late, post-DST)
+    assert.equal(jobs.enqueueDueSchedules(), 1);
+    assert.equal(jobs.listSchedules(owner)[0]!.nextRunAt, '2026-03-16T12:00:00.000Z');
+    const aMs = Date.parse('2026-03-16T12:00:00.000Z');
+    const edited = computeAnchoredRoutineRunMs({
+      cadence: 'weekly',
+      hourLocal: 9,
+      timeZone: 'America/New_York',
+      nowMs,
+      anchorMs: aMs,
+    });
+    assert.equal(new Date(edited).toISOString(), '2026-03-16T13:00:00.000Z');
+  } finally {
+    jobs.close();
+    rmSync(dir, { recursive: true, force: true });
   }
 });

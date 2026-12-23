@@ -7,11 +7,12 @@ import {
 import { scrubSecretFields } from '@briand/shared/memory';
 import { captureReadablePaths } from '@briand/shared/module-directory';
 import { isRecord, validRecordParent } from '@briand/shared/record-schema';
-import { JobExecutionError, JobWaitError } from '../../background-job-runner.js';
+import { JobExecutionError } from '../../background-job-runner.js';
 import type { InferenceTool } from '../../inference.js';
-import { type ChatTurnContext, defineChatTool } from '../types.js';
+import { captureToolWait, type ChatTurnContext, defineChatTool } from '../types.js';
 
 const MAX_CODE_RUNS_PER_TURN = 4;
+const BLOCKED_COLLECTION_KEYS = new Set(['__proto__', 'constructor', 'prototype']);
 
 interface SandboxCollectionRecord {
   id: string;
@@ -36,6 +37,7 @@ async function loadSandboxCollections(
       !isRecord(item) ||
       typeof item.key !== 'string' ||
       !/^[a-zA-Z0-9_-]{1,64}$/.test(item.key) ||
+      BLOCKED_COLLECTION_KEYS.has(item.key) ||
       typeof item.module !== 'string' ||
       typeof item.path !== 'string'
     ) {
@@ -85,14 +87,11 @@ async function loadSandboxCollections(
         data: scrubSecretFields(row.data),
       }));
     } catch (error) {
-      if (!(error instanceof JobWaitError)) throw error;
-      ctx.waits.push(error);
       return {
         ok: false,
-        result: {
-          status: error.status,
-          message: 'Briand will run this calculation once wallet read approval is granted.',
-        },
+        result: captureToolWait(ctx, error, 'Briand will run this calculation once wallet read approval is granted.', {
+          includeResult: false,
+        }).result,
       };
     }
   }
@@ -286,17 +285,23 @@ export function buildCodeSandboxTools(ctx: ChatTurnContext): InferenceTool[] {
             : 'Running calculation';
         ctx.noteStep(`code-${runIdx}`, stepLabel, 'running', 'answering');
 
-        const sandboxOutput = await sandbox.run(
-          {
-            code,
-            data: {
-              collections: collectionsRes.collections,
-              params: isRecord(args.params) ? args.params : {},
+        let sandboxOutput;
+        try {
+          sandboxOutput = await sandbox.run(
+            {
+              code,
+              data: {
+                collections: collectionsRes.collections,
+                params: isRecord(args.params) ? args.params : {},
+              },
+              files: attachmentsRes.files.map(file => ({ name: file.name, content: file.content })),
             },
-            files: attachmentsRes.files.map(file => ({ name: file.name, content: file.content })),
-          },
-          toolContext.signal,
-        );
+            toolContext.signal,
+          );
+        } catch (error) {
+          ctx.noteStep(`code-${runIdx}`, 'Calculation failed', 'failed', 'answering');
+          throw error;
+        }
 
         const savedFiles =
           sandboxOutput.ok && sandboxOutput.files.length

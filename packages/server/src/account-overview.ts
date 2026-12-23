@@ -16,6 +16,7 @@ import {
   type DnsResolvedAddress,
 } from './egress-guard.js';
 import type { EntitlementLedger } from './entitlement-ledger.js';
+import { readBoundedJson } from './openrouter-http.js';
 import type { UsageLedger } from './usage-ledger.js';
 
 const MAX_INSPECTED_ENDPOINTS = 4;
@@ -95,30 +96,10 @@ async function resolvePinnedAddress(
   }
 }
 
-async function readBoundedJson(response: Response, maxBytes = MAX_PROBE_BYTES): Promise<unknown> {
-  if (!response.body) return null;
-  const contentLength = Number(response.headers.get('content-length'));
-  if (Number.isFinite(contentLength) && contentLength > maxBytes) {
-    await response.body.cancel().catch(() => {});
-    return null;
-  }
-  const reader = response.body.getReader();
-  const chunks: Uint8Array[] = [];
-  let total = 0;
+async function readProbeJson(response: Response, maxBytes = MAX_PROBE_BYTES): Promise<unknown> {
   try {
-    for (;;) {
-      const { done, value } = await reader.read();
-      if (done) break;
-      total += value.byteLength;
-      if (total > maxBytes) {
-        await reader.cancel().catch(() => {});
-        return null;
-      }
-      chunks.push(value);
-    }
-    return JSON.parse(Buffer.concat(chunks, total).toString('utf8'));
+    return await readBoundedJson(response, { maxBytes });
   } catch {
-    await reader.cancel().catch(() => {});
     return null;
   }
 }
@@ -165,7 +146,7 @@ async function probeDwnInfo(
       await res.body?.cancel().catch(() => {});
       return { ok: false, server: null, maxFileSize: null, registrationRequired: null };
     }
-    const info = (await readBoundedJson(res)) as PublicDwnInfoResponse | null;
+    const info = (await readProbeJson(res)) as PublicDwnInfoResponse | null;
     if (!info || typeof info !== 'object') {
       return { ok: true, server: null, maxFileSize: null, registrationRequired: null };
     }
@@ -341,7 +322,7 @@ async function inspectDwnEndpoint(params: {
     };
   }
 
-  const parsed = (await readBoundedJson(tenantRes)) as CfDwnAdminTenantResponse | null;
+  const parsed = (await readProbeJson(tenantRes)) as CfDwnAdminTenantResponse | null;
   if (!parsed || typeof parsed !== 'object') {
     return {
       endpoint,

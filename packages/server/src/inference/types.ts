@@ -56,18 +56,6 @@ export interface Usage {
   cost?: number;
 }
 
-export interface AgentRun {
-  id: string;
-  role: string;
-  task: string;
-  status: 'running' | 'completed' | 'failed';
-  content?: string;
-  reasoningDetails?: unknown[];
-  usage?: Usage;
-  durationMs?: number;
-  generationId?: string;
-}
-
 export interface FunctionToolDefinition {
   type: 'function';
   function: { name: string; description: string; parameters: Record<string, unknown> };
@@ -99,7 +87,6 @@ export class InferenceToolError extends Error {}
 export type InferenceEvent =
   | { type: 'delta'; content: string }
   | { type: 'reasoning'; content: string }
-  | { type: 'agent'; agent: AgentRun }
   | { type: 'tool'; tool: ToolRun }
   | { type: 'steering'; text: string }
   | { type: 'policy'; stage: string; status: 'running' | 'completed' | 'blocked'; message: string };
@@ -117,7 +104,6 @@ export interface InferenceResult {
   content: string;
   reasoningDetails: unknown[];
   usage: Usage;
-  subagents: AgentRun[];
   model: string;
   durationMs: number;
   generationIds: string[];
@@ -208,7 +194,6 @@ export interface ModelRouting {
   appPlanning: string;
   appCode: string;
   appVisualQa?: string | null;
-  specialist?: string;
   webSearch: string;
 }
 
@@ -264,7 +249,7 @@ export interface CompletionOptions {
   signal?: AbortSignal;
   maxTokens: number;
   tools?: FunctionToolDefinition[];
-  purpose?: 'answer' | 'specialist' | 'memory';
+  purpose?: 'answer' | 'memory';
   jsonObject?: boolean;
   disableReasoning?: boolean;
   excludeReasoning?: boolean;

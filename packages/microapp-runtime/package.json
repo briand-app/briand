@@ -19,6 +19,12 @@
     "./runtime-store.js": "./template/src/runtime-store.ts",
     "./runtime-modules": "./template/src/runtime-modules.ts",
     "./runtime-modules.js": "./template/src/runtime-modules.ts",
+    "./runtime-collections": "./template/src/runtime-collections.ts",
+    "./runtime-collections.js": "./template/src/runtime-collections.ts",
+    "./app-branding": {
+      "types": "./template/app-branding.d.mts",
+      "default": "./template/app-branding.mjs"
+    },
     "./demo-application": "./template/src/demo-application.ts",
     "./demo-application.js": "./template/src/demo-application.ts"
   },

@@ -16,7 +16,7 @@ import { BRIAND_PROTOCOL_URI } from '@briand/shared/briand-protocol';
 import { FILES_PROTOCOL_URI } from '@briand/shared/files-protocol';
 import { fuseRecordRankings, summarizeRecordForEmbedding } from '@briand/shared/record-search-text';
 import { computeNextRoutineRunMs } from '@briand/shared/routines';
-import { MemorySemanticIndex } from './memory-embeddings.js';
+import { hybridSearchRecords, MemorySemanticIndex } from './memory-embeddings.js';
 import { MemoryMcpServer, createDefaultLocalConnectorEntry } from './mcp/server/index.js';
 import { InMemoryMcpStore } from './test-support/in-memory-mcp-store.js';
 import { buildVapidAuthorizationHeader, encryptWebPushPayload, resolveVapidKeys, WebPushService } from './web-push.js';
@@ -167,6 +167,38 @@ test('#2: summarizeRecordForEmbedding, fuseRecordRankings, rankItems, and entity
   });
   assert.deepEqual(leakHits, []);
   assert.equal(calls, 2);
+
+  // Newest items past #150 cap remain searchable in rankMemories & hybridSearchRecords, and evictOwner clears cache
+  const iso = (i: number) => new Date(1735689600000 + i * 86_400_000).toISOString();
+  const base = JSON.parse('{"category":"fact","kind":"fact","status":"confirmed","originClass":"user"}');
+  const mems = Array.from({ length: 200 }, (_, i) => {
+    const [t, c] = [iso(i), i === 199 ? 'Omakase sushi in Kyoto' : `Note ${i}`];
+    return { ...base, id: `m-${i}`, content: c, createdAt: t, updatedAt: t };
+  });
+  const mHits = await sem.rankMemories({ ownerDid: ownerA, query: 'Japanese sushi', memories: mems });
+  assert.deepEqual(
+    mHits.map(h => h.id),
+    ['m-199'],
+  );
+  const evRows = Array.from({ length: 200 }, (_, i) => {
+    const [t, title] = [iso(i), i === 199 ? 'Sushi Omakase' : `Mtg ${i}`];
+    return { id: `e-${i}`, data: { title, startsAt: t }, updatedAt: t };
+  });
+  const hOpts = {
+    ownerDid: ownerA,
+    rows: evRows,
+    protocol: EVENTS_URI,
+    path: 'event',
+    query: 'Japanese dinner',
+    semanticIndex: sem,
+  };
+  assert.ok((await hybridSearchRecords(hOpts)).some(r => r.id === 'e-199'));
+  const before = calls;
+  await sem.rankMemories({ ownerDid: ownerA, query: 'Japanese sushi', memories: [mems[199]!] });
+  assert.equal(calls, before);
+  sem.evictOwner(ownerA);
+  await sem.rankMemories({ ownerDid: ownerA, query: 'Japanese sushi', memories: [mems[199]!] });
+  assert.equal(calls, before + 1);
 });
 
 test('#2: MCP record_search enforces temporal bounds over semantic hits and unified search finds files/v1 metadata', async () => {

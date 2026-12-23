@@ -3,14 +3,6 @@
 .modal.profile-wizard {
   width: min(620px, 100%);
 }
-.profile-wizard input[type=url] {
-  border: 1px solid var(--line-strong);
-  border-radius: 9px;
-  background: var(--surface);
-  padding: 11px;
-  font: inherit;
-  width: 100%;
-}
 .profile-preview-card {
   border: 1px solid var(--line);
   border-radius: var(--radius-lg);

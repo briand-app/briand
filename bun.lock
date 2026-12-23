@@ -8,7 +8,6 @@
         "@biomejs/biome": "2.6.11",
         "@briand/server": "workspace:*",
         "@briand/shared": "workspace:*",
-        "@briand/web": "workspace:*",
         "@modelcontextprotocol/conformance": "0.2.0",
         "@playwright/test": "^1.56.1",
         "@types/node": "^22.19.0",
@@ -85,7 +84,7 @@
     "packages/modules": {
       "name": "@briand/modules",
       "version": "0.1.0",
-      "dependencies": {
+      "devDependencies": {
         "@enbox/dwn-sdk-js": "0.5.1",
         "@enbox/modules": "0.2.131",
       },

@@ -2,15 +2,21 @@ import assert from 'node:assert/strict';
 import test from 'node:test';
 import {
   confirmMemoryStatus,
+  computeMemoryRevisionFingerprint,
   detectCredentialLeak,
   detectSlotConflicts,
+  fuseRecallRankings,
+  hasSecretFieldKey,
+  isSecretFieldKey,
   normalizeMemoryRecord,
   parseMemoryCandidates,
   recallMemories,
   recallMemoriesDetailed,
   resolveMemorySet,
-} from './memory.js';
-import { fuseRecallRankings, hasSecretFieldKey, isSecretFieldKey, scrubSecretFields } from '@briand/shared/memory';
+  scrubSecretFields,
+  type MemoryRecord,
+} from '@briand/shared/memory';
+import { createJsonlUserLineScanner } from '@briand/shared/memory-extraction-rules';
 import {
   buildConnectorSpiffeId,
   buildCoordinatorSpiffeId,
@@ -68,7 +74,7 @@ test('normalizeMemoryRecord and resolveMemorySet handle legacy records, offline 
   assert.equal(legacy.kind, 'fact');
 
   // Offline partial-sync: confirmed successor arrived with supersedesId before predecessor's status updated
-  const resolved = resolveMemorySet<import('./memory.js').MemoryRecord>([
+  const resolved = resolveMemorySet<MemoryRecord>([
     {
       id: 'seattle',
       content: 'Lives in Seattle.',
@@ -598,4 +604,48 @@ test('normalizeMemoryRecord strips invalid provenance and validateSpiffeActorPro
     provenance: validConn,
   });
   assert.deepEqual(normalizedGood.provenance, validConn);
+});
+
+test('computeMemoryRevisionFingerprint indexes mergedFromIds and JSONL scanner preserves UTF-8 + allowlist', async () => {
+  const mk = (id: string, content: string, mergedFromIds?: string[]): MemoryRecord => ({
+    id,
+    content,
+    status: 'confirmed',
+    slotKey: 'city',
+    updatedAt: '2026-01-01T00:00:00Z',
+    ...(mergedFromIds ? { mergedFromIds } : {}),
+  });
+  const base = [mk('a', 'Seattle'), mk('b', 'Seattle WA'), mk('m', 'Seattle, WA', ['a', 'b'])];
+  const fp1 = await computeMemoryRevisionFingerprint('a', base);
+  const fp2 = await computeMemoryRevisionFingerprint('a', [base[0], base[1], mk('m', 'Seattle, Wash', ['a', 'b'])]);
+  assert.ok(fp1 && fp2 && fp1.fingerprint !== fp2.fingerprint);
+
+  const scan = (entry: unknown, cap = 1024) => {
+    const s = createJsonlUserLineScanner(cap);
+    return (s.feed(JSON.stringify(entry)), s.finish());
+  };
+  const uMsg = (content: unknown) => ({ type: 'user', message: { role: 'user', content } });
+  const blks = [
+    { type: 'text', text: 'a' },
+    { type: 'text', text: 'b😀東京z' },
+  ];
+  for (let cap = 1; cap <= 12; cap++) {
+    for (const [entry, chkCap] of [
+      [uMsg('ab😀東京z'), true],
+      [uMsg(blks), false],
+    ] as const) {
+      const { complete, userText: t } = scan(entry, cap);
+      assert.equal(complete, true);
+      if (t !== undefined)
+        assert.ok(!t.includes('\uFFFD') && Buffer.from(t).toString() === t && (!chkCap || Buffer.byteLength(t) <= cap));
+    }
+  }
+  for (const type of 'progress file-history-snapshot queue-operation custom-event'.split(' '))
+    assert.equal(
+      scan({ type, role: 'user', message: { role: 'user', content: 'Decision: skip.' } }).userText,
+      undefined,
+    );
+  assert.equal(scan({ type: 'human', content: 'Tea.' }).userText, 'Tea.');
+  assert.equal(scan({ type: 'message', role: 'user', content: 'Dark.' }).userText, 'Dark.');
+  assert.equal(scan({ type: 'message', content: 'Ambiguous.' }).userText, undefined);
 });

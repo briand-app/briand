@@ -26,9 +26,12 @@ import {
   type DnsLookupAllFn,
   type DnsResolvedAddress,
 } from '../egress-guard.js';
+import { readBoundedBody } from '../openrouter-http.js';
 
 const CIMD_FETCH_TIMEOUT_MS = 5_000;
 const CIMD_MAX_RESPONSE_BYTES = 64 * 1024;
+const cimdTooLargeError = () =>
+  new OAuthEnrollmentError('CIMD metadata document exceeds 64 KiB limit.', 400, 'invalid_client_metadata');
 
 /** Scopes advertised in OAuth metadata (`scopes_supported`). Omits `offline_access` (which is still accepted when explicitly requested). */
 export const OAUTH_ADVERTISED_SCOPES = [
@@ -258,7 +261,10 @@ async function fetchPinnedHttpsJson(
       timeoutMs: CIMD_FETCH_TIMEOUT_MS,
       rejectRedirects: true,
     });
-    const bodyText = await readBoundedFetchBody(res, CIMD_MAX_RESPONSE_BYTES);
+    const bodyText = await readBoundedBody(res, {
+      maxBytes: CIMD_MAX_RESPONSE_BYTES,
+      tooLargeError: cimdTooLargeError,
+    });
     return { status: res.status, bodyText };
   } catch (err) {
     if (err instanceof OAuthEnrollmentError) throw err;
@@ -276,38 +282,44 @@ async function fetchPinnedHttpsJson(
   }
 }
 
-async function readBoundedFetchBody(res: Response, maxBytes: number): Promise<string> {
-  if (!res.body) {
-    const text = await res.text();
-    if (Buffer.byteLength(text, 'utf8') > maxBytes) {
-      throw new OAuthEnrollmentError('CIMD metadata document exceeds 64 KiB limit.', 400, 'invalid_client_metadata');
-    }
-    return text;
-  }
-  const reader = res.body.getReader();
-  const chunks: Buffer[] = [];
-  let total = 0;
+function parseValidatedRedirectUri(rawUrl: string, cimdOrigin?: string): string {
+  let parsed: URL;
   try {
-    while (true) {
-      const { done, value } = await reader.read();
-      if (done) break;
-      if (value) {
-        total += value.byteLength;
-        if (total > maxBytes) {
-          await reader.cancel();
-          throw new OAuthEnrollmentError(
-            'CIMD metadata document exceeds 64 KiB limit.',
-            400,
-            'invalid_client_metadata',
-          );
-        }
-        chunks.push(Buffer.from(value));
-      }
-    }
-  } finally {
-    reader.releaseLock();
+    parsed = new URL(rawUrl);
+  } catch {
+    throw new OAuthEnrollmentError(
+      cimdOrigin ? 'Invalid redirect_uri in CIMD document.' : 'Invalid redirect_uri URL.',
+      400,
+      'invalid_redirect_uri',
+    );
   }
-  return Buffer.concat(chunks, total).toString('utf8');
+  if (parsed.hash || parsed.username || parsed.password) {
+    throw new OAuthEnrollmentError(
+      `${cimdOrigin ? 'CIMD ' : ''}redirect_uri must not contain a fragment or embedded credentials.`,
+      400,
+      'invalid_redirect_uri',
+    );
+  }
+  if (cimdOrigin) {
+    if (parsed.origin !== cimdOrigin) {
+      throw new OAuthEnrollmentError(
+        'CIMD redirect_uris must share origin with metadata_url.',
+        400,
+        'invalid_redirect_uri',
+      );
+    }
+  } else if (
+    parsed.protocol !== 'https:' &&
+    !isLoopbackHttpUrl(parsed) &&
+    !ALLOWED_NATIVE_REDIRECT_SCHEMES.has(parsed.protocol)
+  ) {
+    throw new OAuthEnrollmentError(
+      'redirect_uri must use https://, http loopback, or a supported editor URI scheme.',
+      400,
+      'invalid_redirect_uri',
+    );
+  }
+  return parsed.href;
 }
 
 export class WalletConnectController {
@@ -317,6 +329,7 @@ export class WalletConnectController {
   private readonly now: () => number;
   private readonly customFetch?: typeof fetch;
   private readonly lookupImpl: DnsLookupAllFn;
+  private readonly pendingProtocolSyncs = new Map<string, Promise<void>>();
   private readonly insertDcrClientStmt: StatementSync;
   private readonly pruneStaleDcrClientsStmt: StatementSync;
   private readonly upsertCimdClientStmt: StatementSync;
@@ -367,34 +380,19 @@ export class WalletConnectController {
       );
     `);
 
-    this.insertDcrClientStmt = this.db.prepare(`
-      INSERT INTO oauth_clients (
-        client_id, display_name, verified_origin, metadata_url, redirect_uris_json, registration_kind, created_at
-      ) VALUES (?, ?, NULL, NULL, ?, 'dcr', ?)
-    `);
-    this.pruneStaleDcrClientsStmt = this.db.prepare(`
-      DELETE FROM oauth_clients
-      WHERE registration_kind = 'dcr'
-        AND created_at <= ?
-        AND client_id NOT IN (SELECT client_id FROM connector_entries)
-    `);
-    this.upsertCimdClientStmt = this.db.prepare(`
-      INSERT INTO oauth_clients (
-        client_id, display_name, verified_origin, metadata_url, redirect_uris_json, registration_kind, created_at
-      ) VALUES (?, ?, ?, ?, ?, 'cimd', ?)
-      ON CONFLICT(client_id) DO UPDATE SET
-        display_name = excluded.display_name,
-        verified_origin = excluded.verified_origin,
-        redirect_uris_json = excluded.redirect_uris_json
-    `);
+    this.insertDcrClientStmt = this.db.prepare(
+      `INSERT INTO oauth_clients (client_id, display_name, verified_origin, metadata_url, redirect_uris_json, registration_kind, created_at) VALUES (?, ?, NULL, NULL, ?, 'dcr', ?)`,
+    );
+    this.pruneStaleDcrClientsStmt = this.db.prepare(
+      `DELETE FROM oauth_clients WHERE registration_kind = 'dcr' AND created_at <= ? AND client_id NOT IN (SELECT client_id FROM connector_entries)`,
+    );
+    this.upsertCimdClientStmt = this.db.prepare(
+      `INSERT INTO oauth_clients (client_id, display_name, verified_origin, metadata_url, redirect_uris_json, registration_kind, created_at) VALUES (?, ?, ?, ?, ?, 'cimd', ?) ON CONFLICT(client_id) DO UPDATE SET display_name = excluded.display_name, verified_origin = excluded.verified_origin, redirect_uris_json = excluded.redirect_uris_json`,
+    );
     this.selectClientStmt = this.db.prepare(`SELECT * FROM oauth_clients WHERE client_id = ?`);
-    this.upsertConnectorStmt = this.db.prepare(`
-      INSERT INTO connector_entries (entry_id, owner_did, client_id, entry_json, updated_at)
-      VALUES (?, ?, ?, ?, ?)
-      ON CONFLICT(owner_did, client_id) DO UPDATE SET
-        entry_json = excluded.entry_json,
-        updated_at = excluded.updated_at
-    `);
+    this.upsertConnectorStmt = this.db.prepare(
+      `INSERT INTO connector_entries (entry_id, owner_did, client_id, entry_json, updated_at) VALUES (?, ?, ?, ?, ?) ON CONFLICT(owner_did, client_id) DO UPDATE SET entry_json = excluded.entry_json, updated_at = excluded.updated_at`,
+    );
     this.selectConnectorByIdStmt = this.db.prepare(`SELECT entry_json FROM connector_entries WHERE entry_id = ?`);
     this.selectConnectorByClientStmt = this.db.prepare(
       `SELECT entry_json FROM connector_entries WHERE owner_did = ? AND client_id = ?`,
@@ -422,33 +420,7 @@ export class WalletConnectController {
     if (!Array.isArray(input.redirect_uris) || input.redirect_uris.length === 0) {
       throw new OAuthEnrollmentError('Provide at least one redirect_uri.', 400, 'invalid_redirect_uri');
     }
-    const redirectUris = input.redirect_uris.map(u => {
-      let parsed: URL;
-      try {
-        parsed = new URL(String(u));
-      } catch {
-        throw new OAuthEnrollmentError('Invalid redirect_uri URL.', 400, 'invalid_redirect_uri');
-      }
-      if (parsed.hash || parsed.username || parsed.password) {
-        throw new OAuthEnrollmentError(
-          'redirect_uri must not contain a fragment or embedded credentials.',
-          400,
-          'invalid_redirect_uri',
-        );
-      }
-      const allowedScheme =
-        parsed.protocol === 'https:' ||
-        isLoopbackHttpUrl(parsed) ||
-        ALLOWED_NATIVE_REDIRECT_SCHEMES.has(parsed.protocol);
-      if (!allowedScheme) {
-        throw new OAuthEnrollmentError(
-          'redirect_uri must use https://, http loopback, or a supported editor URI scheme.',
-          400,
-          'invalid_redirect_uri',
-        );
-      }
-      return parsed.href;
-    });
+    const redirectUris = input.redirect_uris.map(u => parseValidatedRedirectUri(String(u)));
 
     const clientId = assertValidConnectorClientId(`dcr-${randomBytes(8).toString('hex')}`);
     const nowMs = this.now();
@@ -525,7 +497,10 @@ export class WalletConnectController {
           );
         }
         statusCode = res.status;
-        bodyText = await readBoundedFetchBody(res, CIMD_MAX_RESPONSE_BYTES);
+        bodyText = await readBoundedBody(res, controller.signal, {
+          maxBytes: CIMD_MAX_RESPONSE_BYTES,
+          tooLargeError: cimdTooLargeError,
+        });
       } catch (err) {
         if (err instanceof OAuthEnrollmentError) throw err;
         throw new OAuthEnrollmentError(
@@ -575,29 +550,7 @@ export class WalletConnectController {
     if (!rawRedirects.length) {
       throw new OAuthEnrollmentError('CIMD document must include redirect_uris.', 400, 'invalid_client_metadata');
     }
-    const redirectUris = rawRedirects.map(u => {
-      let rp: URL;
-      try {
-        rp = new URL(u);
-      } catch {
-        throw new OAuthEnrollmentError('Invalid redirect_uri in CIMD document.', 400, 'invalid_redirect_uri');
-      }
-      if (rp.hash || rp.username || rp.password) {
-        throw new OAuthEnrollmentError(
-          'CIMD redirect_uri must not contain a fragment or embedded credentials.',
-          400,
-          'invalid_redirect_uri',
-        );
-      }
-      if (rp.origin !== parsed.origin) {
-        throw new OAuthEnrollmentError(
-          'CIMD redirect_uris must share origin with metadata_url.',
-          400,
-          'invalid_redirect_uri',
-        );
-      }
-      return rp.href;
-    });
+    const redirectUris = rawRedirects.map(u => parseValidatedRedirectUri(u, parsed.origin));
 
     const clientId = mapCimdUrlToClientIdSlug(parsed.href);
     const createdAt = new Date(this.now()).toISOString();
@@ -654,14 +607,9 @@ export class WalletConnectController {
     if (!stored || !supplied) return false;
     if (stored === supplied) return true;
     const resolved = this.getClient(supplied);
-    if (resolved && (resolved.clientId === stored || resolved.metadataUrl === stored)) {
-      return true;
-    }
+    if (resolved?.clientId === stored || resolved?.metadataUrl === stored) return true;
     const storedRecord = this.getClient(stored);
-    if (storedRecord && (storedRecord.clientId === supplied || storedRecord.metadataUrl === supplied)) {
-      return true;
-    }
-    return false;
+    return storedRecord?.clientId === supplied || storedRecord?.metadataUrl === supplied;
   }
 
   async upsertConnectorEntry(input: {
@@ -829,6 +777,7 @@ export class WalletConnectController {
     const nextModuleAccess = { ...(existing.moduleAccess ?? {}) };
     delete nextModuleAccess[moduleUri];
     const nextAllowedProtocols = existing.allowedProtocols.filter(uri => uri !== moduleUri);
+    const protocolsNarrowed = nextAllowedProtocols.length !== existing.allowedProtocols.length;
     const nowIso = new Date(this.now()).toISOString();
     const updated: ConnectorRegistrationEntry = {
       ...existing,
@@ -837,8 +786,30 @@ export class WalletConnectController {
       updatedAt: nowIso,
     };
     this.upsertConnectorStmt.run(existing.entryId, ownerDid, existing.clientId, JSON.stringify(updated), nowIso);
+    if (protocolsNarrowed && this.options.sealer.updateDelegateAllowedProtocols) {
+      const syncKey = `${ownerDid}\0${existing.entryId}`;
+      const nextSync = (this.pendingProtocolSyncs.get(syncKey) ?? Promise.resolve())
+        .then(() =>
+          this.options.sealer.updateDelegateAllowedProtocols!(
+            ownerDid,
+            existing.entryId,
+            existing.grantGeneration,
+            nextAllowedProtocols,
+          ),
+        )
+        .catch(() => {})
+        .finally(() => {
+          if (this.pendingProtocolSyncs.get(syncKey) === nextSync) this.pendingProtocolSyncs.delete(syncKey);
+        });
+      this.pendingProtocolSyncs.set(syncKey, nextSync);
+    }
     this.changes.emit(ownerDid);
     return updated;
+  }
+
+  /** Awaits any in-flight sealer / worker enclave `allowedProtocols` narrowing triggered by `revokeConnectorModule`. */
+  async flushDelegateProtocolSync(ownerDid: string, entryId: string): Promise<void> {
+    await this.pendingProtocolSyncs.get(`${ownerDid}\0${entryId}`);
   }
 
   revokeConnectorEntry(ownerDid: string, entryId: string): ConnectorRegistrationEntry | undefined {

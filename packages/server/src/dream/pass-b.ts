@@ -156,11 +156,8 @@ async function applyReconciliations(
     const target = ledger.activeById.get(rec.targetId);
     if (!target) continue;
     const newContent = rec.newContent.trim();
-    if (
-      newContent.length < 5 ||
-      newContent.length > 1500 ||
-      normalizeText(newContent) === normalizeText(target.content)
-    ) {
+    const normNew = normalizeText(newContent);
+    if (newContent.length < 5 || newContent.length > 1500 || normNew === normalizeText(target.content)) {
       continue;
     }
     if (!(await ledger.screenText(newContent))) continue;
@@ -181,6 +178,16 @@ async function applyReconciliations(
       confidence >= 0.85 &&
       validBacking &&
       !isProtectedRule;
+    // Skip duplicate unreviewed proposals or duplicate confirmed memories with identical normalized text.
+    if (
+      canAutoApply
+        ? [...ledger.activeById.values()].some(
+            m => m.id !== target.id && m.status === 'confirmed' && normalizeText(m.content) === normNew,
+          )
+        : ledger.seenActiveContent.has(normNew)
+    ) {
+      continue;
+    }
 
     const reason =
       typeof rec.reason === 'string' ? rec.reason.slice(0, 240) : 'Updated memory to match latest records.';
@@ -200,24 +207,28 @@ async function applyReconciliations(
       canonicalJson({ targetId: target.id, content: normalizeText(newContent), slotKey: slotKey ?? null }),
     ).slice(0, 16);
 
+    const baseMemory = {
+      content: newContent,
+      category: target.category ?? 'fact',
+      kind: target.kind ?? 'fact',
+      ...(slotKey ? { slotKey } : {}),
+      evidence,
+      validFrom: nowIso,
+      consolidationId: traceId,
+      lastConsolidatedAt: nowIso,
+      createdAt: nowIso,
+      updatedAt: nowIso,
+    };
+
     if (canAutoApply) {
       const successor: Omit<MemoryRecord, 'id'> = {
-        content: newContent,
-        category: target.category ?? 'fact',
-        kind: target.kind ?? 'fact',
+        ...baseMemory,
         status: 'confirmed',
         originClass: target.originClass ?? 'user',
-        ...(slotKey ? { slotKey } : {}),
         ...(expiresAt ? { expiresAt } : {}),
         ...(target.keywords ? { keywords: target.keywords } : {}),
         // Keep inverse-dependency/v1 acyclic: supersedesId links to target, NEVER evidence.
         supersedesId: target.id,
-        evidence,
-        validFrom: nowIso,
-        consolidationId: traceId,
-        lastConsolidatedAt: nowIso,
-        createdAt: nowIso,
-        updatedAt: nowIso,
       };
       const created = await ledger.commitAndTrack(
         successor,
@@ -241,20 +252,7 @@ async function applyReconciliations(
       });
     } else {
       // Stage as unreviewed agent suggestion without mutating or superseding the user's confirmed memory.
-      const suggestion: Omit<MemoryRecord, 'id'> = {
-        content: newContent,
-        category: target.category ?? 'fact',
-        kind: target.kind ?? 'fact',
-        status: 'unreviewed',
-        originClass: 'agent',
-        ...(slotKey ? { slotKey } : {}),
-        evidence,
-        validFrom: nowIso,
-        consolidationId: traceId,
-        lastConsolidatedAt: nowIso,
-        createdAt: nowIso,
-        updatedAt: nowIso,
-      };
+      const suggestion: Omit<MemoryRecord, 'id'> = { ...baseMemory, status: 'unreviewed', originClass: 'agent' };
       const created = await ledger.commitAndTrack(
         suggestion,
         `dream:${traceId}:reconcile-review:${target.id.slice(0, 24)}:${recHash}`,
@@ -344,6 +342,38 @@ function collectConflicts(
   }
 }
 
+function buildBoundedPassBPrompt(
+  today: string,
+  activeMemories: Array<Record<string, unknown>>,
+  slotConflicts: Array<Record<string, unknown>>,
+  structuredRecords: readonly StructuredSummary[],
+): string {
+  let [recN, confN, memN] = [Math.min(structuredRecords.length, 60), slotConflicts.length, activeMemories.length];
+  for (;;) {
+    const prompt = JSON.stringify({
+      today,
+      activeMemories: activeMemories.slice(0, memN),
+      slotConflicts: slotConflicts.slice(0, confN),
+      structuredRecords: structuredRecords.slice(0, recN),
+    });
+    if (Buffer.byteLength(prompt, 'utf8') <= MAX_PROMPT_BYTES) return prompt;
+    if (recN > 0) recN >>= 1;
+    else if (confN > 0) confN >>= 1;
+    else if (memN > 1) memN = Math.max(1, memN >> 1);
+    else {
+      const first = activeMemories[0];
+      return JSON.stringify({
+        today,
+        activeMemories: first
+          ? [{ id: first.id, content: typeof first.content === 'string' ? first.content.slice(0, 200) : '' }]
+          : [],
+        slotConflicts: [],
+        structuredRecords: [],
+      });
+    }
+  }
+}
+
 /** Pass B: Cross-Memory & Structured-Record Reconciliation. */
 export async function runPassBReconciliation(
   dream: DreamContext,
@@ -369,27 +399,21 @@ export async function runPassBReconciliation(
     keywords: m.keywords,
     updatedAt: m.updatedAt,
   }));
-  const passBPayloadObj = {
-    today: nowIso.slice(0, 10),
-    activeMemories: promptMemories,
-    slotConflicts: slotConflicts.map(c => ({
-      slotKey: c.slotKey,
-      candidates: c.candidates.map(item => ({
-        id: item.id,
-        content: item.content.slice(0, 250),
-        originClass: item.originClass,
-        updatedAt: item.updatedAt,
-      })),
+  const promptConflicts = slotConflicts.map(c => ({
+    slotKey: c.slotKey,
+    candidates: c.candidates.map(item => ({
+      id: item.id,
+      content: item.content.slice(0, 250),
+      originClass: item.originClass,
+      updatedAt: item.updatedAt,
     })),
-    structuredRecords: structuredSummaries.slice(0, 60),
-  };
-  let passBPrompt = JSON.stringify(passBPayloadObj);
-  if (Buffer.byteLength(passBPrompt) > MAX_PROMPT_BYTES) {
-    passBPrompt = JSON.stringify({ ...passBPayloadObj, structuredRecords: structuredSummaries.slice(0, 20) }).slice(
-      0,
-      MAX_PROMPT_BYTES,
-    );
-  }
+  }));
+  const passBPrompt = buildBoundedPassBPrompt(
+    nowIso.slice(0, 10),
+    promptMemories,
+    promptConflicts,
+    structuredSummaries,
+  );
 
   let usage: TraceUsage | undefined;
   let modelUsed: string | undefined;

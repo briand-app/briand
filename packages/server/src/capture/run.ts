@@ -1,11 +1,6 @@
 import type { BackgroundDataRecord, BackgroundDataResult } from '@briand/shared/background-data';
 import { BRIAND_PROTOCOL_URI } from '@briand/shared/briand-protocol';
-import {
-  captureDescriptors,
-  hasSensitiveFields,
-  moduleFingerprintSource,
-  type DirectoryModule,
-} from '@briand/shared/module-directory';
+import { captureDescriptors, type DirectoryModule } from '@briand/shared/module-directory';
 import { appPathParent } from '@briand/shared/personal-apps';
 import { purgeTargetDigest } from '@briand/shared/purge-plan';
 import { canonicalJson, isRecord } from '@briand/shared/record-schema';
@@ -33,13 +28,12 @@ import { processDeleteCandidate } from './candidate-delete.js';
 import { processSaveCandidate } from './candidate-save.js';
 import { extractCandidates } from './extract.js';
 import { buildExecutionLanes, orderParentCandidates, runLanesWithRetry } from './lanes.js';
-import { isExcerptSupported } from './parsing.js';
 import { placeNested } from './placement.js';
+import { evaluateCandidateReviewPolicy } from './policy-helpers.js';
 import {
   ACCESS_RANK,
   extractPermissionRequest,
   hash,
-  mergeAccessLevel,
   safetyKey,
   type AccessLevel,
   type CandidateExecutionContext,
@@ -51,6 +45,7 @@ import {
   type ReviewWait,
 } from './types.js';
 import { validateCaptureInput } from './validation.js';
+import { buildPermissionWaitError, buildReviewWaitError } from './wait-merge.js';
 
 async function isSourceSuppressed(
   host: CaptureHost,
@@ -275,16 +270,9 @@ async function precheckBatchSafety(exec: CandidateExecutionContext): Promise<voi
     if (!accessStatus.modules?.includes(candidate.module)) continue;
     const path = captureDescriptors(item.bundle).find(p => p.path === candidate.path);
     if (!path?.schema) continue;
-    const automatic =
-      (exec.options.directRequest === true && (!policy || policy.mode === 'requested')) ||
-      (policy?.mode === 'automatic' && policy.moduleFingerprint === hash(moduleFingerprintSource(item.bundle)));
     const willReview =
       (!review || review.status === 'pending') &&
-      (!automatic ||
-        candidate.ambiguous ||
-        candidate.confidence < 0.9 ||
-        !isExcerptSupported(exec.input.text, candidate.evidence.excerpt) ||
-        hasSensitiveFields(candidate.data, item.capture));
+      evaluateCandidateReviewPolicy({ exec, item, candidate, policy }).needsReview;
     if (willReview) continue;
     const normalizedData = completeDateTimes(candidate.data, path.schema, exec.input.timeZone);
     batchOps.push({
@@ -350,9 +338,6 @@ async function processCandidate(
             ? { parentContextId: original.parentContextId }
             : {}),
           ...(original.recordId && !review.candidate.recordId ? { recordId: original.recordId } : {}),
-          ...(original.defaultedFields?.length && !review.candidate.defaultedFields?.length
-            ? { defaultedFields: original.defaultedFields }
-            : {}),
         }
       : original;
   if (candidate.operation === 'delete') {
@@ -368,50 +353,16 @@ function throwAggregatedWaits(
   reviewWaits: ReviewWait[],
 ): void {
   if (permissionModules.size) {
-    const entries = [...permissionModules.entries()];
-    const labels = entries.map(
-      ([module]) => directory.find(item => item.bundle.definition.module === module)?.bundle.label ?? module,
-    );
-    const connectorName = entries.map(([, info]) => info.connectorName).find(Boolean);
-    const access = entries.some(([, info]) => info.access === 'delete')
-      ? 'delete'
-      : entries.some(([, info]) => info.access === 'write')
-        ? 'write'
-        : 'read';
-    const distinctAccess = new Set(entries.map(([, info]) => info.access));
-    const moduleAccess =
-      distinctAccess.size > 1 ? Object.fromEntries(entries.map(([module, info]) => [module, info.access])) : undefined;
-    const message = moduleAccess
-      ? `Allow access to ${labels.join(' and ')} to complete the requested changes.`
-      : `Allow ${labels.join(' and ')} access to ${access === 'delete' ? 'remove' : access === 'read' ? 'read' : 'save'} the requested records.`;
-    throw new JobWaitError('waiting_permission', 'CAPTURE_MODULE_ACCESS_REQUIRED', message, {
-      permissionRequest: {
-        modules: entries.map(([module]) => module),
-        access,
-        ...(moduleAccess ? { moduleAccess } : {}),
-        ...(connectorName ? { connectorName } : {}),
-      },
-    });
+    const perModule = new Map<string, AccessLevel>();
+    let connectorName: string | undefined;
+    for (const [module, info] of permissionModules.entries()) {
+      perModule.set(module, info.access);
+      if (!connectorName && info.connectorName) connectorName = info.connectorName;
+    }
+    throw buildPermissionWaitError(perModule, directory, connectorName);
   }
   if (reviewWaits.length) {
-    const [first] = reviewWaits;
-    const mergedRequiredAccess: Record<string, AccessLevel> = {};
-    for (const wait of reviewWaits) {
-      for (const [mod, level] of Object.entries(wait.requiredAccess ?? {})) {
-        mergeAccessLevel(mergedRequiredAccess, mod, level);
-      }
-    }
-    throw new JobWaitError(
-      'waiting_review',
-      first.code,
-      reviewWaits.length === 1 ? first.message : `${reviewWaits.length} records are waiting for your review.`,
-      {
-        reviewId: first.reviewId,
-        reviewIds: reviewWaits.map(wait => wait.reviewId),
-        ...(first.issues ? { issues: first.issues } : {}),
-        ...(Object.keys(mergedRequiredAccess).length ? { requiredAccess: mergedRequiredAccess } : {}),
-      },
-    );
+    throw buildReviewWaitError(reviewWaits);
   }
 }
 

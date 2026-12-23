@@ -142,6 +142,7 @@ class DreamMemoryLedgerImpl implements DreamMemoryLedger {
       data: payload as unknown as Record<string, unknown>,
       dataCid: committed.dataCid ?? existingRow.dataCid,
     });
+    this.seenActiveContent.add(normalizeText(payload.content));
     return updated;
   }
 

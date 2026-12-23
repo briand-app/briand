@@ -133,7 +133,7 @@ export function WorkspaceTopbar({ app }: { app: WorkspaceAppState }) {
             active identity.
           </span>
           <div>
-            <a href={DEFAULT_WALLET_URL} target="_blank" rel="noreferrer">
+            <a href={DEFAULT_WALLET_URL} target="_blank" rel="noopener noreferrer">
               Open Enbox Wallet
             </a>
             <button onClick={() => void session.disconnect()}>

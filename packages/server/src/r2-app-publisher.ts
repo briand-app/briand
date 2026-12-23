@@ -44,7 +44,7 @@ function releaseDigest(files: PublicReleaseFile[]): string {
   return shaHex(Buffer.from(canonicalJson(files.map(({ path, size, sha256 }) => ({ path, size, sha256 })))));
 }
 
-export interface R2AppPublisherOptions {
+interface R2AppPublisherOptions {
   path: string;
   /** Internal R2 hosting control endpoint, e.g. http://apps-host.briand.internal */
   hostApiUrl?: string;

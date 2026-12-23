@@ -4,7 +4,7 @@ import { internalWorkspaceBundle } from '@briand/shared/workspace-protocol';
 import { api, type Status } from '../api';
 import { browserBackground, describeBackgroundStage, useBackgroundConnection } from '../background-client';
 import { serviceWorkerUpdates } from '../browser-startup';
-import { browserData, browserProtocols } from '../enbox-client';
+import { browserData } from '../enbox-client';
 import { errorCodeOf, errorText, isConnectCancelledError } from '../error-text';
 import { resetReviewStoreState } from '../inbox/review-store';
 import { resetBrowserIndexState, restrictBrowserIndex } from '../index-data';
@@ -16,26 +16,13 @@ import {
   markProfileOnboardingSeen,
   type UserProfile,
 } from '../profile-service';
-import { setStarterHandoffToken } from '../wallet-approval';
+import { useBlobUrl } from '../shared/ui';
+import { setStarterHandoffToken, withApprovalReason, type ApprovalReason } from '../wallet-approval';
 import { clearOwnerWorkspaceStores } from '../workspace-stores';
 import type { OnboardingConnectIntent, ProfileWizardMode } from './types';
 import type { OnboardingInviteController } from './useOnboardingInvite';
 import type { WorkspaceDataController } from './useWorkspaceData';
 import type { WorkspaceNavigationController } from './useWorkspaceNavigation';
-
-function useBlobObjectUrl(blob: Blob | undefined): string | undefined {
-  const [url, setUrl] = useState<string | undefined>(undefined);
-  useEffect(() => {
-    if (!blob) {
-      setUrl(undefined);
-      return;
-    }
-    const created = URL.createObjectURL(blob);
-    setUrl(created);
-    return () => URL.revokeObjectURL(created);
-  }, [blob]);
-  return url;
-}
 
 export interface WorkspaceSessionBridge {
   onProtocolCatalogChanged: () => void;
@@ -140,8 +127,8 @@ export function useWorkspaceSession({ invite, data, nav, bridgeRef }: UseWorkspa
   const [justConnected, setJustConnected] = useState(false);
   const [userProfile, setUserProfile] = useState<UserProfile | null>(null);
   const [profileSyncCurrent, setProfileSyncCurrent] = useState(false);
-  const profileAvatarUrl = useBlobObjectUrl(userProfile?.avatarBlob);
-  const profileHeroUrl = useBlobObjectUrl(userProfile?.heroBlob);
+  const profileAvatarUrl = useBlobUrl(userProfile?.avatarBlob);
+  const profileHeroUrl = useBlobUrl(userProfile?.heroBlob);
   const [profileWizardMode, setProfileWizardMode] = useState<ProfileWizardMode>(null);
   const [disconnectWarning, setDisconnectWarning] = useState<string | null>(null);
   const [disconnecting, setDisconnecting] = useState(false);
@@ -339,9 +326,9 @@ export function useWorkspaceSession({ invite, data, nav, bridgeRef }: UseWorkspa
   }, [browser.did, browser.phase, browser.connection, bridgeRef]);
 
   const startConnection = useCallback(
-    async (protocolId?: string, intent?: OnboardingConnectIntent) => {
+    async (intent?: OnboardingConnectIntent) => {
       if (disconnectingRef.current) return;
-      if (!protocolId && connectionAttemptRef.current) {
+      if (connectionAttemptRef.current) {
         return connectionAttemptRef.current.promise;
       }
       clearAppError();
@@ -350,7 +337,7 @@ export function useWorkspaceSession({ invite, data, nav, bridgeRef }: UseWorkspa
 
       // Synchronously apply explicit starter invite intent before any async work or ref reads
       // so the locked attempt never reads a stale invite code from the previous render.
-      const explicitInviteCode = !protocolId ? applyConnectIntent(intent) : undefined;
+      const explicitInviteCode = applyConnectIntent(intent);
 
       const run = async () => {
         const attemptId = ++sessionFenceRef.current;
@@ -358,13 +345,6 @@ export function useWorkspaceSession({ invite, data, nav, bridgeRef }: UseWorkspa
           sessionFenceRef.current !== attemptId ||
           (expectedDid !== undefined && browserData.getSnapshot().did !== expectedDid);
         try {
-          if (protocolId) {
-            await browserProtocols.authorize(protocolId);
-            if (isAttemptStale()) return;
-            bridgeRef.current?.onProtocolCatalogChanged();
-            void browserBackground.sync().catch(() => {});
-            return;
-          }
           const previousDid = browserData.getSnapshot().did;
           let preparedHandoffToken: string | undefined;
           if (!previousDid && intent?.mode !== 'signin') {
@@ -373,10 +353,13 @@ export function useWorkspaceSession({ invite, data, nav, bridgeRef }: UseWorkspa
           }
           let connected: { did?: string };
           try {
-            connected =
+            const doConnect = () =>
               !previousDid && bridgeRef.current?.hasDraftAttachments()
-                ? await browserData.connect([internalWorkspaceBundle(BRIAND_PROTOCOL_URI)!], false, 'delete')
-                : await browserData.connect();
+                ? browserData.connect([internalWorkspaceBundle(BRIAND_PROTOCOL_URI)!], false, 'delete')
+                : browserData.connect();
+            connected = previousDid
+              ? await withApprovalReason({ purpose: 'Renew your Enbox Wallet access for Briand.' }, doConnect)
+              : await doConnect();
           } finally {
             if (preparedHandoffToken) setStarterHandoffToken(undefined);
           }
@@ -406,7 +389,7 @@ export function useWorkspaceSession({ invite, data, nav, bridgeRef }: UseWorkspa
             .catch(() => {});
         } catch (err) {
           if (isAttemptStale()) return;
-          if (!protocolId && isConnectCancelledError(err)) {
+          if (isConnectCancelledError(err)) {
             if (!browserData.getSnapshot().did) {
               setConnectNote('Connection cancelled — nothing was shared. Connect whenever you’re ready.');
             } else {
@@ -424,7 +407,6 @@ export function useWorkspaceSession({ invite, data, nav, bridgeRef }: UseWorkspa
         }
       };
 
-      if (protocolId) return run();
       const promise = run();
       connectionAttemptRef.current = { id: sessionFenceRef.current, promise };
       return promise;
@@ -447,40 +429,45 @@ export function useWorkspaceSession({ invite, data, nav, bridgeRef }: UseWorkspa
     // Sign-in-only connects without reclaiming or preparing any prior wallet's storage split;
     // any pending split is reconciled only after the connecting DID is known.
     clearForSignInOnly();
-    void startConnection(undefined, { mode: 'signin' });
+    void startConnection({ mode: 'signin' });
   }, [clearForSignInOnly, startConnection]);
 
-  const renewBrowser = useCallback(async () => {
-    if (disconnectingRef.current) return;
-    if (renewAttemptRef.current) return renewAttemptRef.current;
-    const owner = browserData.getSnapshot().did;
-    const fence = sessionFenceRef.current;
-    let run!: Promise<void>;
-    run = (async () => {
-      clearAppError();
-      try {
-        await browserData.renew();
-        if (sessionFenceRef.current !== fence || (owner && browserData.getSnapshot().did !== owner)) return;
-        await browserBackground.sync();
-        if (sessionFenceRef.current !== fence || (owner && browserData.getSnapshot().did !== owner)) return;
-        await bridgeRef.current?.onRefreshData();
-        if (sessionFenceRef.current !== fence || (owner && browserData.getSnapshot().did !== owner)) return;
-        bridgeRef.current?.onProtocolCatalogChanged();
-      } catch (err) {
-        if (sessionFenceRef.current !== fence) return;
-        if (isConnectCancelledError(err)) {
-          clearAppError();
-          setError('Wallet renewal was cancelled. Renew access whenever you’re ready.');
-        } else {
-          setAppError(err);
+  const renewBrowser = useCallback(
+    async (reason?: ApprovalReason) => {
+      if (disconnectingRef.current) return;
+      if (renewAttemptRef.current) return renewAttemptRef.current;
+      const owner = browserData.getSnapshot().did;
+      const fence = sessionFenceRef.current;
+      let run!: Promise<void>;
+      run = (async () => {
+        clearAppError();
+        try {
+          await withApprovalReason(reason ?? { purpose: 'Renew your Enbox Wallet access for Briand.' }, async () => {
+            await browserData.renew();
+            if (sessionFenceRef.current !== fence || (owner && browserData.getSnapshot().did !== owner)) return;
+            await browserBackground.sync();
+          });
+          if (sessionFenceRef.current !== fence || (owner && browserData.getSnapshot().did !== owner)) return;
+          await bridgeRef.current?.onRefreshData();
+          if (sessionFenceRef.current !== fence || (owner && browserData.getSnapshot().did !== owner)) return;
+          bridgeRef.current?.onProtocolCatalogChanged();
+        } catch (err) {
+          if (sessionFenceRef.current !== fence) return;
+          if (isConnectCancelledError(err)) {
+            clearAppError();
+            setError('Wallet renewal was cancelled. Renew access whenever you’re ready.');
+          } else {
+            setAppError(err);
+          }
+        } finally {
+          if (renewAttemptRef.current === run) renewAttemptRef.current = null;
         }
-      } finally {
-        if (renewAttemptRef.current === run) renewAttemptRef.current = null;
-      }
-    })();
-    renewAttemptRef.current = run;
-    return run;
-  }, [bridgeRef, clearAppError, sessionFenceRef, setAppError]);
+      })();
+      renewAttemptRef.current = run;
+      return run;
+    },
+    [bridgeRef, clearAppError, sessionFenceRef, setAppError],
+  );
 
   const disconnect = useCallback(
     async (force = false) => {

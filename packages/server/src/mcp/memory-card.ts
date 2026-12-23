@@ -198,13 +198,22 @@ export const MEMORY_CARD_HTML = `<!doctype html>
         if (editingId === id) {
           const box = document.createElement('div');
           box.className = 'edit-box';
+          const sendBtn = document.createElement('button');
+          sendBtn.type = 'button';
+          sendBtn.className = 'primary';
+          sendBtn.disabled = editBusy || !editDraft.trim();
+          sendBtn.textContent = editBusy ? 'Sending…' : 'Send for review';
+          sendBtn.addEventListener('click', () => { void submitEdit(mem); });
           const ta = document.createElement('textarea');
           ta.rows = 2;
           ta.maxLength = 1000;
           ta.value = editDraft;
           ta.disabled = editBusy;
           ta.setAttribute('aria-label', 'Suggested memory correction');
-          ta.addEventListener('input', (ev) => { editDraft = ev.target.value; });
+          ta.addEventListener('input', (ev) => {
+            editDraft = ev.target.value;
+            sendBtn.disabled = editBusy || !editDraft.trim();
+          });
           box.append(ta);
           if (editErrors[id]) {
             const err = document.createElement('span');
@@ -215,12 +224,6 @@ export const MEMORY_CARD_HTML = `<!doctype html>
           }
           const btns = document.createElement('div');
           btns.className = 'row-actions';
-          const sendBtn = document.createElement('button');
-          sendBtn.type = 'button';
-          sendBtn.className = 'primary';
-          sendBtn.disabled = editBusy || !editDraft.trim();
-          sendBtn.textContent = editBusy ? 'Sending…' : 'Send for review';
-          sendBtn.addEventListener('click', () => { void submitEdit(mem); });
           const cancelBtn = document.createElement('button');
           cancelBtn.type = 'button';
           cancelBtn.disabled = editBusy;

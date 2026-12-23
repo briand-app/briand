@@ -22,6 +22,21 @@ function cleanScalar(value: unknown): string | undefined {
   return undefined;
 }
 
+function filterSecretKeys(
+  obj: Record<string, unknown>,
+  depth = 0,
+  seen = new WeakSet<object>(),
+): Record<string, unknown> {
+  if (depth > 8 || seen.has(obj)) return {};
+  seen.add(obj);
+  const out: Record<string, unknown> = {};
+  for (const [k, v] of Object.entries(obj)) {
+    if (!isSecretFieldKey(k) && !SKIP_KEY_RE.test(k)) out[k] = isRecord(v) ? filterSecretKeys(v, depth + 1, seen) : v;
+  }
+  seen.delete(obj);
+  return out;
+}
+
 /**
  * Builds a compact, secret-scrubbed plaintext summary of a structured record or
  * `files/v1` metadata object for ephemeral in-memory semantic embeddings.
@@ -34,7 +49,8 @@ export function summarizeRecordForEmbedding(
   if (!isRecord(record.data)) return '';
   const parts: string[] = [];
   const label = typeof bundleLabel === 'string' ? bundleLabel.trim() : '';
-  const title = (recordTitle(record.data) ?? '').trim();
+  const safeForTitle = filterSecretKeys(record.data);
+  const title = (recordTitle(safeForTitle) ?? '').trim();
   if (label) parts.push(label);
   if (record.path && record.path !== '*') parts.push(record.path);
   if (title) parts.push(title);
@@ -50,10 +66,12 @@ export function summarizeRecordForEmbedding(
     totalLen += line.length + 1;
   };
 
+  const prioritizedKeys = new Set<string>();
   const visit = (obj: Record<string, unknown>, prefix: string, depth: number) => {
     if (depth > 2 || fieldCount >= MAX_FIELDS || totalLen >= MAX_SUMMARY_CHARS) return;
     for (const [key, raw] of Object.entries(obj)) {
       if (fieldCount >= MAX_FIELDS || totalLen >= MAX_SUMMARY_CHARS) return;
+      if (depth === 0 && prioritizedKeys.has(key)) continue;
       if (isSecretFieldKey(key) || SKIP_KEY_RE.test(key)) continue;
       const fieldName = prefix ? `${prefix}.${key}` : key;
       const scalar = cleanScalar(raw);
@@ -89,7 +107,10 @@ export function summarizeRecordForEmbedding(
   if (record.path === 'file' || record.protocol === 'https://enbox.id/modules/files/v1') {
     for (const key of ['name', 'mediaType', 'description', 'notes', 'summary', 'category']) {
       const val = cleanScalar(record.data[key]);
-      if (val && val !== title) pushPart(`${key}: ${val}`);
+      if (val !== undefined) {
+        prioritizedKeys.add(key);
+        if (val !== title) pushPart(`${key}: ${val}`);
+      }
     }
   }
   visit(record.data, '', 0);

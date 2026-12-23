@@ -87,6 +87,12 @@ export interface WorkloadKeySealer {
     expectedGrantGeneration: number,
   ): Promise<SealedDelegatePayload | undefined>;
   hasDelegate(ownerDid: string, entryId: string, expectedGrantGeneration: number): boolean;
+  updateDelegateAllowedProtocols?(
+    ownerDid: string,
+    entryId: string,
+    expectedGrantGeneration: number,
+    allowedProtocols: string[],
+  ): Promise<void>;
   deleteDelegate(ownerDid: string, entryId: string): void;
   setEnclaveSessionBridge?(bridge?: EnclaveDelegatedSessionBridge): void;
   sealIssuerKey?(payload: SealedIssuerSigningKeyPayload): Buffer;
@@ -291,6 +297,40 @@ export class HkdfSqliteWorkloadSealer implements WorkloadKeySealer {
       },
     );
     return JSON.parse(decrypted.toString('utf8')) as SealedDelegatePayload;
+  }
+
+  async updateDelegateAllowedProtocols(
+    ownerDid: string,
+    entryId: string,
+    expectedGrantGeneration: number,
+    allowedProtocols: string[],
+  ): Promise<void> {
+    const existing = await this.unsealDelegate(ownerDid, entryId, expectedGrantGeneration);
+    if (!existing) return;
+    const allow = new Set(allowedProtocols);
+    const filter = (uris: string[]) => uris.filter(u => allow.has(u));
+    const updated: SealedDelegatePayload = {
+      ...existing,
+      allowedProtocols: [...allowedProtocols],
+      ...(existing.scopeProtocols && { scopeProtocols: filter(existing.scopeProtocols) }),
+      ...(existing.delegatedSession && {
+        delegatedSession: {
+          ...existing.delegatedSession,
+          scopeProtocols: filter(existing.delegatedSession.scopeProtocols),
+        },
+      }),
+    };
+    await this.sealDelegate(updated);
+    if (!this.enclaveBridge || !updated.enclaveDelegatedEnvelope) return;
+    await this.enclaveBridge
+      .storeMachineDelegatedSession({
+        ownerDid,
+        contextId: entryId,
+        grantGeneration: expectedGrantGeneration,
+        allowedProtocols: updated.allowedProtocols,
+        envelope: updated.enclaveDelegatedEnvelope,
+      })
+      .catch(() => this.enclaveBridge!.evictMachineDelegatedSession(ownerDid, entryId).catch(() => {}));
   }
 
   deleteDelegate(ownerDid: string, entryId: string): void {

@@ -333,26 +333,23 @@ export function useWorkspaceData(bridgeRef: RefObject<WorkspaceDataBridge | null
     setMemories([]);
   }, []);
 
-  const resetForOwnerSwitch = useCallback((hadPreviousOwner: boolean) => {
-    dataGeneration.current++;
-    setConversations([]);
-    setMemories([]);
-    if (hadPreviousOwner) setDataLoadedOwner(null);
-    setEditingMemory(null);
-    setEditText('');
-    setPurgePreview(null);
-    setLoadingData(false);
-  }, []);
-
-  const clearOnDisconnect = useCallback(() => {
-    resetForOwnerSwitch(true);
-  }, [resetForOwnerSwitch]);
+  const resetForOwnerSwitch = useCallback(
+    (hadPreviousOwner: boolean) => {
+      dataGeneration.current++;
+      clearLoadedRecords();
+      if (hadPreviousOwner) setDataLoadedOwner(null);
+      setEditingMemory(null);
+      setEditText('');
+      setPurgePreview(null);
+      setLoadingData(false);
+    },
+    [clearLoadedRecords],
+  );
 
   return {
     conversations,
     setConversations,
     memories,
-    setMemories,
     loadingData,
     dataSyncedForOwner,
     backgroundWork,
@@ -360,7 +357,6 @@ export function useWorkspaceData(bridgeRef: RefObject<WorkspaceDataBridge | null
     memoriesToReview,
     totalPendingInbox,
     protocolRevision,
-    setProtocolRevision,
     bumpProtocolRevision,
     editingMemory,
     setEditingMemory,
@@ -380,6 +376,5 @@ export function useWorkspaceData(bridgeRef: RefObject<WorkspaceDataBridge | null
     bumpDataGeneration,
     clearLoadedRecords,
     resetForOwnerSwitch,
-    clearOnDisconnect,
   };
 }

@@ -54,6 +54,29 @@ export async function getExistingPushSubscription(): Promise<PushSubscription | 
   return reg.pushManager.getSubscription();
 }
 
+const PUSH_ENDPOINTS_KEY = 'briand:push-endpoints:v1';
+
+function localPushEndpoint(id: string, set?: string): string | undefined {
+  try {
+    const parsed = JSON.parse(localStorage.getItem(PUSH_ENDPOINTS_KEY) || '{}');
+    const map: Record<string, string> = parsed && typeof parsed === 'object' && !Array.isArray(parsed) ? parsed : {};
+    if (set !== undefined) {
+      map[id] = set;
+      localStorage.setItem(PUSH_ENDPOINTS_KEY, JSON.stringify(Object.fromEntries(Object.entries(map).slice(-24))));
+      return set;
+    }
+    const endpoint = typeof map[id] === 'string' && map[id] ? map[id] : undefined;
+    if (id in map) {
+      delete map[id];
+      if (Object.keys(map).length) localStorage.setItem(PUSH_ENDPOINTS_KEY, JSON.stringify(map));
+      else localStorage.removeItem(PUSH_ENDPOINTS_KEY);
+    }
+    return endpoint;
+  } catch {
+    return undefined;
+  }
+}
+
 export async function subscribeToWebPush(vapidPublicKey: string): Promise<PushSubscriptionPublic> {
   if (!isWebPushSupported()) {
     throw new Error('This browser does not support Web Push notifications.');
@@ -63,12 +86,23 @@ export async function subscribeToWebPush(vapidPublicKey: string): Promise<PushSu
     throw new Error('Notification permission was not granted.');
   }
   const reg = await navigator.serviceWorker.ready;
-  const existing = await reg.pushManager.getSubscription();
+  const expectedKey = new Uint8Array(fromBase64Url(vapidPublicKey));
+  let existing = await reg.pushManager.getSubscription();
+  const curKey = existing?.options?.applicationServerKey;
+  const curBytes = curKey
+    ? ArrayBuffer.isView(curKey)
+      ? new Uint8Array(curKey.buffer, curKey.byteOffset, curKey.byteLength)
+      : new Uint8Array(curKey)
+    : undefined;
+  if (existing?.options && (!curBytes || toBase64Url(curBytes) !== toBase64Url(expectedKey))) {
+    await existing.unsubscribe().catch(() => {});
+    existing = null;
+  }
   const sub =
     existing ??
     (await reg.pushManager.subscribe({
       userVisibleOnly: true,
-      applicationServerKey: new Uint8Array(fromBase64Url(vapidPublicKey)),
+      applicationServerKey: expectedKey,
     }));
   const rawP256dh = sub.getKey('p256dh');
   const rawAuth = sub.getKey('auth');
@@ -85,16 +119,19 @@ export async function subscribeToWebPush(vapidPublicKey: string): Promise<PushSu
       label: deviceLabel(),
     }),
   });
+  localPushEndpoint(res.subscription.id, sub.endpoint);
   return res.subscription;
 }
 
-export async function unsubscribePushDevice(subscriptionId: string, matchEndpointHost?: string): Promise<void> {
+export async function unsubscribePushDevice(subscriptionId: string, matchEndpoint?: string): Promise<void> {
   await backgroundApi(`/push/subscriptions/${encodeURIComponent(subscriptionId)}`, {
     method: 'DELETE',
   });
+  const expectedEndpoint = matchEndpoint ?? localPushEndpoint(subscriptionId);
+  if (!expectedEndpoint) return;
   try {
     const existing = await getExistingPushSubscription();
-    if (existing && (!matchEndpointHost || new URL(existing.endpoint).hostname === matchEndpointHost)) {
+    if (existing && existing.endpoint === expectedEndpoint) {
       await existing.unsubscribe();
     }
   } catch {

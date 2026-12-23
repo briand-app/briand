@@ -1,6 +1,6 @@
 import { createHash } from 'node:crypto';
 import { appModuleSelectionIssue, MAX_APP_REQUEST_LENGTH } from '@briand/shared/personal-apps';
-import { canonicalJson } from '@briand/shared/record-schema';
+import { canonicalJson, isRecord } from '@briand/shared/record-schema';
 import type { InferenceTool } from '../../inference.js';
 import {
   matchesPriorQueuedBuildIntent,
@@ -11,7 +11,6 @@ import {
 import {
   evaluateSettledBuildSaves,
   findRelevantSaveKeys,
-  getNonProposalSaveEntries,
   hasAppBuildContext,
   recordQueuedApp,
   submitAppBuildIntent,
@@ -106,10 +105,7 @@ function findExistingAppBuildOutcome(
         message: 'This app build is already queued for those collections.',
       };
     }
-    const allCommitted = summarizeSaveKeys(
-      ctx.state,
-      getNonProposalSaveEntries(ctx.state).map(([k]) => k),
-    ).committedModules;
+    const allCommitted = summarizeSaveKeys(ctx.state, Object.keys(ctx.state.saves ?? {})).committedModules;
     const priorBlocked = existingList.find(
       item =>
         item.status === 'blocked_missing_modules' &&
@@ -203,7 +199,6 @@ async function executeAppBuild(ctx: ChatTurnContext, args: Record<string, unknow
   // Ordinary app creation ("Create an interactive calendar from my saved events.") and
   // app revisions ("Add a dark mode toggle to my Events app.") do NOT require fresh saves.
   if (requiresFreshRecordSaveForBuild(ctx.input.text, Boolean(appId)) && relevantSaveKeys.length === 0) {
-    intent.awaitEndOfPass = true;
     intent.requiresSave = true;
     existingList.push(intent);
     ctx.persist('app_build_deferred');
@@ -260,17 +255,26 @@ export function buildAppTools(ctx: ChatTurnContext): InferenceTool[] {
       'List the user’s personal apps, their current version IDs, and confirmed published URLs.',
       {},
       [],
-      async () => ({
-        result: {
-          apps: (await ctx.workspace.apps(ctx.owner)).apps.map(app => ({
-            appId: app.appId,
-            name: app.name,
-            currentVersion: app.currentVersion,
-            publishedVersion: app.publishedVersion,
-            publishedUrl: app.publishedUrl,
-          })),
-        },
-      }),
+      async () => {
+        const listing = await ctx.workspace.apps(ctx.owner);
+        return {
+          result: {
+            ...(listing.accessRequired
+              ? {
+                  accessRequired: true,
+                  message: 'Personal apps access is needed in your wallet before existing apps can be listed.',
+                }
+              : {}),
+            apps: listing.apps.map(app => ({
+              appId: app.appId,
+              name: app.name,
+              currentVersion: app.currentVersion,
+              publishedVersion: app.publishedVersion,
+              publishedUrl: app.publishedUrl,
+            })),
+          },
+        };
+      },
     ),
     defineChatTool(
       'app_build',
@@ -298,7 +302,24 @@ export function buildAppTools(ctx: ChatTurnContext): InferenceTool[] {
         if (!app) return { result: { status: 'app_not_found' } };
         const publishId = createHash('sha256').update(`${args.appId}:${args.versionId}`).digest('hex').slice(0, 16);
         const publishIdempotencyKey = `${ctx.context.lease.job.id}:publish:${publishId}`;
-        const buildJobId = app.currentVersion === args.versionId ? app.buildJobId : undefined;
+        let buildJobId: string | undefined;
+        if (app.currentVersion === args.versionId && app.buildJobId) {
+          try {
+            const build = ctx.workspace.coordinator.jobs.get(ctx.owner, app.buildJobId);
+            const buildRes = isRecord(build.result) ? build.result : undefined;
+            const buildApp = isRecord(buildRes?.app) ? buildRes.app : undefined;
+            if (
+              build.kind === 'apps.build' &&
+              build.status === 'succeeded' &&
+              buildApp?.appId === args.appId &&
+              buildRes?.versionId === args.versionId
+            ) {
+              buildJobId = build.id;
+            }
+          } catch {
+            /* Build job may have been pruned; publish without linking a stale buildJobId. */
+          }
+        }
         const job = ctx.workspace.submit(
           ctx.owner,
           'apps.publish',

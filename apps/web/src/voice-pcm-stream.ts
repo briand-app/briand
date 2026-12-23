@@ -133,7 +133,6 @@ export async function attachPcmTap(
   ) {
     try {
       await ctx.audioWorklet.addModule('/pcm-capture-worklet.js');
-      if (disposed) return null;
       const workletNode = new AudioWorkletNode(ctx, 'briand-pcm-capture', {
         numberOfInputs: 1,
         numberOfOutputs: 1,

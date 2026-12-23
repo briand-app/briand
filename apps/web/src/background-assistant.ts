@@ -89,60 +89,61 @@ export async function runBackgroundAssistant(input: AssistantTurnInput): Promise
   const requestId = input.logicalIds?.userMessage ?? crypto.randomUUID();
   const conversationKey = input.conversation?.logicalId ?? input.logicalIds?.conversation ?? crypto.randomUUID();
   input.onEvent({ type: 'status', status: 'Sending to Briand…', steps: [] });
-  let job = await browserBackground.submit(
-    'assistant.turn',
-    {
-      text: input.message,
-      conversationKey,
-      ...(timeZone() ? { timeZone: timeZone() } : {}),
-      ...(input.conversationId ? { conversationId: input.conversationId } : {}),
-      ...(attachments.length ? { attachments } : {}),
-      ...(input.voiceMode ? { voiceMode: true } : {}),
-      ...(input.quickCapture ? { quickCapture: true } : {}),
-      ...(input.voiceDump ? { voiceDump: true } : {}),
-      planPreview: 'auto',
-    },
-    requestId,
-  );
-  if (input.signal.aborted) {
-    void cancelJob(job.id).catch(() => {});
-    input.signal.throwIfAborted();
-  }
-  input.onEvent({ type: 'accepted', job });
-  input.onEvent({
-    type: 'user-message',
-    message: {
-      id: `pending-${job.id}`,
-      logicalId: `${job.id}-user`,
-      role: 'user',
-      content: input.message,
-      createdAt: job.createdAt,
-      attachments,
-    },
-  });
-  input.onEvent({
-    type: 'status',
-    status: turnStep(job),
-    steps: job.progress?.steps ?? [],
-    ...(job.progress?.steerings?.length ? { steerings: job.progress.steerings } : {}),
-  });
-  input.onEvent({
-    type: 'activity',
-    activity: {
-      id: job.id,
-      label: turnStep(job),
-      status: job.status === 'queued' ? 'pending' : 'running',
-      detail: 'Updates live as Briand works.',
-    },
-  });
-  let conversationId: string | undefined;
-  let userMessageId: string | undefined;
-  let displayed = '';
-  let answerReadyEmitted = false;
-  const emittedSteps = new Set<string>();
-  // The job's progress (including the reply as it is written) arrives over the change stream.
-  const follow = followJob(owner, job.id);
+  // Subscribe to the change stream BEFORE submit() so fast SSE transitions during submit() aren't missed.
+  const follow = followJob(owner);
   try {
+    let job = await browserBackground.submit(
+      'assistant.turn',
+      {
+        text: input.message,
+        conversationKey,
+        ...(timeZone() ? { timeZone: timeZone() } : {}),
+        ...(input.conversationId ? { conversationId: input.conversationId } : {}),
+        ...(attachments.length ? { attachments } : {}),
+        ...(input.voiceMode ? { voiceMode: true } : {}),
+        ...(input.quickCapture ? { quickCapture: true } : {}),
+        ...(input.voiceDump ? { voiceDump: true } : {}),
+        planPreview: 'auto',
+      },
+      requestId,
+    );
+    if (input.signal.aborted) {
+      if (input.signal.reason === 'user-stop') void cancelJob(job.id).catch(() => {});
+      input.signal.throwIfAborted();
+    }
+    follow.bind(job.id, job);
+    input.onEvent({ type: 'accepted', job });
+    input.onEvent({
+      type: 'user-message',
+      message: {
+        id: `pending-${job.id}`,
+        logicalId: `${job.id}-user`,
+        role: 'user',
+        content: input.message,
+        createdAt: job.createdAt,
+        attachments,
+      },
+    });
+    input.onEvent({
+      type: 'status',
+      status: turnStep(job),
+      steps: job.progress?.steps ?? [],
+      ...(job.progress?.steerings?.length ? { steerings: job.progress.steerings } : {}),
+    });
+    input.onEvent({
+      type: 'activity',
+      activity: {
+        id: job.id,
+        label: turnStep(job),
+        status: job.status === 'queued' ? 'pending' : 'running',
+        detail: 'Updates live as Briand works.',
+      },
+    });
+    let conversationId: string | undefined;
+    let userMessageId: string | undefined;
+    let displayed = '';
+    let answerReadyEmitted = false;
+    const emittedSteps = new Set<string>();
     while (true) {
       input.signal.throwIfAborted();
       if (browserData.getSnapshot().did !== owner) throw new Error('The connected wallet changed.');

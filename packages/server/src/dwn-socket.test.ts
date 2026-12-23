@@ -194,3 +194,31 @@ test('an idle socket closes by itself, and closing them all leaves nothing open'
     await dwn.close();
   }
 });
+
+test('closeAll aborts in-flight opening sockets and restingUntil is bounded at 256 entries', async () => {
+  const { createServer } = await import('node:http');
+  const sockets = new DwnSockets();
+  const dwn = await dwnSocketServer(() => ({ result: { reply: { status: { code: 200 } } } }));
+  const stalled = new Set<import('node:stream').Duplex>();
+  let resolveLocate!: (a: { address: string; family: 4 }) => void;
+  let onUpgrade!: () => void;
+  const upgraded = new Promise<void>(r => (onUpgrade = r));
+  const srv = createServer().on('upgrade', (_req, s) => (stalled.add(s), onUpgrade()));
+  await new Promise<void>(r => srv.listen(0, '127.0.0.1', r));
+  try {
+    const p1 = sockets.get(dwn.url, () => new Promise(r => (resolveLocate = r)));
+    sockets.closeAll();
+    resolveLocate({ address: '127.0.0.1', family: 4 });
+    assert.deepEqual([await p1, sockets.size, dwn.seen.connections], [undefined, 0, 0]);
+    const p2 = sockets.get(new URL(`http://stalled.invalid:${(srv.address() as AddressInfo).port}/dwn`), dwn.locate);
+    await upgraded;
+    sockets.closeAll();
+    assert.deepEqual([await p2, sockets.size, sockets.restingSize], [undefined, 0, 0]);
+    for (let i = 0; i < 320; i++) sockets.rest(new URL(`https://a-${i}.example/dwn`));
+    assert.equal(sockets.restingSize, 256);
+  } finally {
+    sockets.closeAll();
+    for (const s of stalled) s.destroy();
+    await Promise.all([new Promise<void>(r => srv.close(() => r())), dwn.close()]);
+  }
+});

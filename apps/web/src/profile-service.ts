@@ -515,6 +515,7 @@ export class BrowserProfileService {
         let linksView: Awaited<ReturnType<typeof typed.records.observe<'profile/link', true>>> | undefined;
         let linksUnsub: (() => void) | undefined;
         let openingLinksFor: string | undefined;
+        let openingLinksPromise: Promise<void> | undefined;
 
         const closeLinksView = () => {
           linksUnsub?.();
@@ -523,6 +524,7 @@ export class BrowserProfileService {
           linksView = undefined;
           linksContextId = undefined;
           openingLinksFor = undefined;
+          openingLinksPromise = undefined;
           if (prev) void prev.close().catch(() => {});
         };
 
@@ -531,29 +533,40 @@ export class BrowserProfileService {
             closeLinksView();
             return;
           }
-          if (linksContextId === contextId || openingLinksFor === contextId) return;
+          if (linksContextId === contextId) return;
+          if (openingLinksFor === contextId && openingLinksPromise) {
+            await openingLinksPromise;
+            return;
+          }
           closeLinksView();
           openingLinksFor = contextId;
-          try {
-            const nextView = await typed.records.observe('profile/link', {
-              within: contextId,
-              materialize: true,
-              pagination: { limit: 50 },
-              signal: controller.signal,
-            });
-            if (controller.signal.aborted || openingLinksFor !== contextId) {
-              await nextView.close().catch(() => {});
-              return;
+          let opening!: Promise<void>;
+          opening = (async () => {
+            try {
+              const nextView = await typed.records.observe('profile/link', {
+                within: contextId,
+                materialize: true,
+                pagination: { limit: 50 },
+                signal: controller.signal,
+              });
+              if (controller.signal.aborted || openingLinksFor !== contextId) {
+                await nextView.close().catch(() => {});
+                return;
+              }
+              linksContextId = contextId;
+              linksView = nextView;
+              linksUnsub = nextView.subscribe(() => {
+                void publish();
+              });
+              await nextView.ready({ signal: controller.signal }).catch(() => {});
+            } catch {
+              if (openingLinksFor === contextId) openingLinksFor = undefined;
+            } finally {
+              if (openingLinksPromise === opening) openingLinksPromise = undefined;
             }
-            linksContextId = contextId;
-            linksView = nextView;
-            linksUnsub = nextView.subscribe(() => {
-              void publish();
-            });
-            await nextView.ready({ signal: controller.signal }).catch(() => {});
-          } catch {
-            if (openingLinksFor === contextId) openingLinksFor = undefined;
-          }
+          })();
+          openingLinksPromise = opening;
+          await opening;
         };
 
         const publish = async () => {

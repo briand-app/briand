@@ -596,9 +596,7 @@ test('looking things up cannot use the steps needed to save what was found', asy
     Array(RESEARCH_ROUNDS).fill(true),
   );
   assert.ok(
-    !offered[RESEARCH_ROUNDS].includes('web_search') &&
-      !offered[RESEARCH_ROUNDS].includes('delegate_task') &&
-      offered[RESEARCH_ROUNDS].includes('records_save'),
+    !offered[RESEARCH_ROUNDS].includes('web_search') && offered[RESEARCH_ROUNDS].includes('records_save'),
     `the post-research step can save but not search: ${offered[RESEARCH_ROUNDS]}`,
   );
   assert.match(told[RESEARCH_ROUNDS], /used your steps for looking things up/);
@@ -619,7 +617,7 @@ test('looking things up cannot use the steps needed to save what was found', asy
     tools,
   });
   assert.ok(
-    offered.every(names => !names.includes('web_search') && !names.includes('delegate_task')),
+    offered.every(names => !names.includes('web_search')),
     `no searching is offered: ${JSON.stringify(offered)}`,
   );
   assert.equal(searches, 0);

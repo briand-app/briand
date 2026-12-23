@@ -53,7 +53,6 @@ async function setupPhase3bMock(page: Page, options: { connected: boolean }) {
     page,
     { conversation: [], message: [], memory: memories, run: [], trace: [], feedback: [], purge: [] },
     {
-      connectors: { unreviewedProposals: [] },
       onRoute: async ({ route, path, method, body, json }) => {
         if (path === '/api/auth/session') {
           await json({

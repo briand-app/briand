@@ -14,14 +14,15 @@ import {
   X,
   Zap,
 } from 'lucide-react';
-import type {
-  AnyTraceRecord,
-  AppBuildTrace,
-  AppPublishTrace,
-  AssistantTurnTrace,
-  CaptureTrace,
-  MemoryExtractTrace,
-  TraceReferencedRecord,
+import {
+  formatReasoningDetails,
+  type AnyTraceRecord,
+  type AppBuildTrace,
+  type AppPublishTrace,
+  type AssistantTurnTrace,
+  type CaptureTrace,
+  type MemoryExtractTrace,
+  type TraceReferencedRecord,
 } from '@briand/shared/traces';
 import type { PersonalApp } from '@briand/shared/personal-apps';
 import type { Activity, Memory, Run } from '../api';
@@ -80,21 +81,6 @@ function fmtDuration(ms: number | undefined): string {
   return `${(ms / 1000).toFixed(1)}s`;
 }
 
-function fmtReasoning(details: readonly unknown[] | undefined): string {
-  if (!Array.isArray(details) || !details.length) return '';
-  return details
-    .map(item => {
-      if (typeof item === 'string') return item;
-      if (item && typeof item === 'object') {
-        const rec = item as Record<string, unknown>;
-        return typeof rec.text === 'string' ? rec.text : typeof rec.summary === 'string' ? rec.summary : '';
-      }
-      return '';
-    })
-    .filter(Boolean)
-    .join('\n');
-}
-
 function renderPolicySection(policy: AssistantTurnTrace['policy']) {
   if (!policy?.decisions?.length && !policy?.blocked) return null;
   return (
@@ -136,7 +122,7 @@ function AssistantTurnDetails({ trace, provenance }: { trace: AssistantTurnTrace
   const [savingId, setSavingId] = useState<string | null>(null);
   const [undoingOpId, setUndoingOpId] = useState<string | null>(null);
   const [actionError, setActionError] = useState('');
-  const reasoning = fmtReasoning(trace.reasoningDetails);
+  const reasoning = formatReasoningDetails(trace.reasoningDetails) ?? '';
   const rounds = trace.rounds ?? [];
   const passes = trace.passes ?? [];
   const toolRuns = trace.toolRuns ?? [];
@@ -363,7 +349,7 @@ function AssistantTurnDetails({ trace, provenance }: { trace: AssistantTurnTrace
           <summary>Inference rounds ({rounds.length})</summary>
           <div className="trace-sublist">
             {rounds.map(round => {
-              const roundReason = fmtReasoning(round.reasoningDetails);
+              const roundReason = formatReasoningDetails(round.reasoningDetails) ?? '';
               return (
                 <div key={round.round} className="trace-round">
                   <div className="trace-subrow">
@@ -445,7 +431,7 @@ function AppBuildDetails({ trace }: { trace: AppBuildTrace }) {
           <summary>Planning attempts ({trace.planningAttempts.length})</summary>
           <div className="trace-sublist">
             {trace.planningAttempts.map(attempt => {
-              const reason = fmtReasoning(attempt.reasoningDetails);
+              const reason = formatReasoningDetails(attempt.reasoningDetails) ?? '';
               return (
                 <div key={attempt.attempt} className="trace-round">
                   <div className="trace-subrow">
@@ -469,7 +455,7 @@ function AppBuildDetails({ trace }: { trace: AppBuildTrace }) {
           <summary>Code generation attempts ({trace.codeAttempts.length})</summary>
           <div className="trace-sublist">
             {trace.codeAttempts.map(attempt => {
-              const reason = fmtReasoning(attempt.reasoningDetails);
+              const reason = formatReasoningDetails(attempt.reasoningDetails) ?? '';
               return (
                 <div key={attempt.attempt} className="trace-round">
                   <div className="trace-subrow">
@@ -536,6 +522,15 @@ export default function ResponseDetails({
   const [dragging, setDragging] = useState(false);
   const prevAppKeyRef = useRef<string | undefined>(activeApp ? `${activeApp.appId}:${activeApp.versionId}` : undefined);
   const prevFocusRef = useRef<string | undefined>(focusedTraceId);
+  const cleanupResizeRef = useRef<(() => void) | null>(null);
+
+  useEffect(
+    () => () => {
+      cleanupResizeRef.current?.();
+      cleanupResizeRef.current = null;
+    },
+    [],
+  );
 
   useEffect(() => {
     const appKey = activeApp ? `${activeApp.appId}:${activeApp.versionId}` : undefined;
@@ -557,6 +552,7 @@ export default function ResponseDetails({
   const startResize = (event: React.PointerEvent<HTMLDivElement>) => {
     if (event.button !== 0) return;
     event.preventDefault();
+    cleanupResizeRef.current?.();
     const startX = event.clientX;
     const startWidth = splitWidth;
     setDragging(true);
@@ -565,10 +561,15 @@ export default function ResponseDetails({
       const next = Math.max(MIN_SPLIT_WIDTH, Math.min(maxWidth, startWidth + (startX - moveEvent.clientX)));
       setSplitWidth(next);
     };
-    const onUp = (upEvent: PointerEvent) => {
+    const cleanup = () => {
       window.removeEventListener('pointermove', onMove);
       window.removeEventListener('pointerup', onUp);
+      window.removeEventListener('pointercancel', onCancel);
+      if (cleanupResizeRef.current === cleanup) cleanupResizeRef.current = null;
       setDragging(false);
+    };
+    const onUp = (upEvent: PointerEvent) => {
+      cleanup();
       const maxWidth = Math.max(MIN_SPLIT_WIDTH, Math.round(window.innerWidth * 0.72));
       const finalWidth = Math.max(MIN_SPLIT_WIDTH, Math.min(maxWidth, startWidth + (startX - upEvent.clientX)));
       try {
@@ -577,8 +578,13 @@ export default function ResponseDetails({
         /* ignore */
       }
     };
+    const onCancel = () => {
+      cleanup();
+    };
+    cleanupResizeRef.current = cleanup;
     window.addEventListener('pointermove', onMove);
     window.addEventListener('pointerup', onUp);
+    window.addEventListener('pointercancel', onCancel);
   };
 
   const versionIsPublished = Boolean(
@@ -769,7 +775,8 @@ export default function ResponseDetails({
               {(kind === 'capture.records' || kind === 'apps.publish' || kind === 'memory.extract') &&
                 (() => {
                   const generic = run as CaptureTrace | AppPublishTrace | MemoryExtractTrace;
-                  const reason = 'reasoningDetails' in generic ? fmtReasoning(generic.reasoningDetails) : '';
+                  const reason =
+                    'reasoningDetails' in generic ? (formatReasoningDetails(generic.reasoningDetails) ?? '') : '';
                   const rawOutput =
                     'rawOutput' in generic && typeof generic.rawOutput === 'string' ? generic.rawOutput : '';
                   const rejected =
