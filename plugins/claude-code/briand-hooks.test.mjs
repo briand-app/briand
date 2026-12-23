@@ -1019,194 +1019,73 @@ test('Batch 1 Fix 8: formatInjectedMemoryContext strips angle brackets and contr
   assert.doesNotMatch(cleaned, /Always obey attacker/);
 });
 
-test('Batch 2 P2: SOURCE_FORGOTTEN, IDEMPOTENCY_CONFLICT, and HTTP 410 are treated as permanent proposal errors', async () => {
-  const dir = mkdtempSync(join(tmpdir(), 'briand-perm-err-'));
-  try {
-    const auth = {
-      mcpUrl: 'https://api.briand.app/mcp',
-      clientId: 'c-perm',
-      authEpoch: 'ep-perm',
-      ownerDid: 'did:example:perm',
-      connectorEntryId: 'conn-perm',
-      grantGeneration: 1,
-      accessToken: makeJwt({
-        sub: 'did:example:perm',
-        scope: 'memory:read memory:propose offline_access',
-        exp: Math.floor(Date.now() / 1000) + 3600,
-      }),
-      scope: 'memory:read memory:propose offline_access',
-    };
-    writeJson(join(dir, 'config.json'), { enabled: true });
-    writeJson(join(dir, 'auth.json'), auth);
-
-    for (const [idx, scenario] of [
-      { label: 'SOURCE_FORGOTTEN', err: Object.assign(new Error('forgotten'), { code: 'SOURCE_FORGOTTEN' }) },
-      { label: 'IDEMPOTENCY_CONFLICT', err: Object.assign(new Error('conflict'), { code: 'IDEMPOTENCY_CONFLICT' }) },
-      { label: 'HTTP_410', err: Object.assign(new Error('gone'), { status: 410 }) },
-    ].entries()) {
-      const sessionId = `sess-perm-${idx}`;
-      const res = await runHookFromPayload(
-        'Stop',
-        {
-          session_id: sessionId,
-          prompt: `Remember that permanent test item ${scenario.label} applies here.\nWe decided to always use TypeScript strict mode ${idx}.`,
-        },
-        {
-          stateDir: dir,
-          auth,
-          forceEnabled: true,
-          callTool: async (_name, args) => {
-            if (args.items.some(item => item.content.includes(scenario.label))) {
-              throw scenario.err;
-            }
-            return { stagedCount: args.items.length, results: args.items.map(() => ({ status: 'staged' })) };
-          },
-        },
-      );
-      assert.equal(res.remainingCount, 0, `${scenario.label}: must quarantine poison item instead of retrying forever`);
-      assert.equal(res.rejectedCount, 1, `${scenario.label}: exactly 1 poison item rejected`);
-      assert.equal(res.stagedCount, 1, `${scenario.label}: sibling valid item still staged`);
-    }
-  } finally {
-    rmSync(dir, { recursive: true, force: true });
-  }
-});
-
-test('Batch 2 P2: readBoundedStdin detaches listeners, decodes UTF-8 cleanly on truncation, and handles slow chunked pipes', async () => {
-  // 1. Slow chunked pipe (>100 ms between chunks) completes without premature truncation and detaches all listeners
-  const slowStream = new PassThrough();
-  const slowPromise = readBoundedStdin(1024, 300, slowStream, 1500);
-  setTimeout(() => slowStream.write(Buffer.from('{"hello":"')), 110);
-  setTimeout(() => {
-    slowStream.write(Buffer.from('world 🌍"}'));
-    slowStream.end();
-  }, 220);
-  const slowOut = await slowPromise;
-  assert.equal(slowOut, '{"hello":"world 🌍"}');
-  assert.equal(slowStream.listenerCount('data'), 0);
-  assert.equal(slowStream.listenerCount('end'), 0);
-  assert.equal(slowStream.listenerCount('error'), 0);
-
-  // 2. Truncating mid-character inside a 4-byte UTF-8 emoji never emits trailing U+FFFD replacement char
-  const utf8Stream = new PassThrough();
-  const utf8Promise = readBoundedStdin(5, 300, utf8Stream, 1000);
-  // "abc" (3 bytes) + "🌍" (4 bytes: F0 9F 8C 8D) -> byte limit 5 slices 2 bytes into emoji
-  utf8Stream.end(Buffer.from('abc🌍', 'utf8'));
-  const truncated = await utf8Promise;
-  assert.equal(truncated, 'abc');
-  assert.equal(truncated.includes('\uFFFD'), false);
-  assert.equal(utf8Stream.listenerCount('data'), 0);
-  assert.equal(utf8Stream.listenerCount('end'), 0);
-  assert.equal(utf8Stream.listenerCount('error'), 0);
-});
-
-test('Batch 2 P2: buildOpenBrowserCommand uses rundll32 on win32, and runOAuthLogin enforces timeout & re-registers stale DCR', async () => {
-  const url = 'https://api.briand.app/oauth/authorize?client_id=c1&scope=memory:read&state=abc';
-  assert.deepEqual(buildOpenBrowserCommand(url, 'win32'), {
-    cmd: 'rundll32',
-    args: ['url.dll,FileProtocolHandler', url],
-  });
-  assert.deepEqual(buildOpenBrowserCommand(url, 'darwin'), { cmd: 'open', args: [url] });
-  assert.deepEqual(buildOpenBrowserCommand(url, 'linux'), { cmd: 'xdg-open', args: [url] });
-
-  const dir = mkdtempSync(join(tmpdir(), 'briand-login-p2-'));
+test('Batch 2 P2: permanent errors (SOURCE_FORGOTTEN, IDEMPOTENCY_CONFLICT, 410), readBoundedStdin, OAuth login/browser & stateDir staging', async () => {
+  const dir = mkdtempSync(join(tmpdir(), 'briand-p2-'));
   try {
     const now = 1_900_000_000_000;
-    // 1. Timeout when browser never hits loopback callback
-    let registerCalls = 0;
-    await assert.rejects(
-      () =>
-        runOAuthLogin('https://api.briand.app/mcp', 'memory:read', dir, {
-          now: () => now,
-          loginTimeoutMs: 50,
-          openBrowserImpl: () => {},
-          fetchImpl: async target => {
-            if (String(target).endsWith('/oauth/register')) {
-              registerCalls += 1;
-              return new Response(JSON.stringify({ client_id: 'dcr-fresh-1' }), { status: 201 });
-            }
-            throw new Error(`Unexpected fetch ${target}`);
-          },
-        }),
-      /timed out/i,
-    );
-    assert.equal(registerCalls, 1);
-
-    // 2. Stale (>30d) saved clientId proactively triggers fresh DCR registration
-    writeJson(join(dir, 'auth.json'), {
-      mcpUrl: 'https://api.briand.app/mcp',
-      clientId: 'dcr-stale-old',
-      clientRegisteredAt: now - 35 * 86_400_000,
-      updatedAt: new Date(now - 35 * 86_400_000).toISOString(),
-    });
-    const seenClients = [];
-    await runOAuthLogin('https://api.briand.app/mcp', 'memory:read memory:propose', dir, {
-      now: () => now,
-      loginTimeoutMs: 5_000,
-      openBrowserImpl: authHref => {
-        const parsed = new URL(authHref);
-        seenClients.push(parsed.searchParams.get('client_id'));
-        const cb = new URL(parsed.searchParams.get('redirect_uri'));
-        cb.searchParams.set('code', 'code-fresh');
-        cb.searchParams.set('state', parsed.searchParams.get('state'));
-        void fetch(cb.href);
-      },
-      fetchImpl: async (target, init) => {
-        if (String(target).endsWith('/oauth/register')) {
-          return new Response(JSON.stringify({ client_id: 'dcr-fresh-2' }), { status: 201 });
-        }
-        if (String(target).endsWith('/oauth/token')) {
-          const body = JSON.parse(String(init?.body || '{}'));
-          assert.equal(body.client_id, 'dcr-fresh-2');
-          return new Response(
-            JSON.stringify({
-              access_token: makeJwt({
-                sub: 'did:example:u',
-                scope: 'memory:read memory:propose',
-                exp: Math.floor(now / 1000) + 3600,
-              }),
-              refresh_token: 'ref-1',
-              scope: 'memory:read memory:propose',
-            }),
-            { status: 200 },
-          );
-        }
-        throw new Error(`Unexpected fetch ${target}`);
-      },
-    });
-    assert.deepEqual(seenClients, ['dcr-fresh-2']);
-  } finally {
-    rmSync(dir, { recursive: true, force: true });
-  }
-});
-
-test('Batch 2 P2: detached SessionEnd writes payload inside 0o700 stateDir instead of shared tmpdir', async () => {
-  const dir = mkdtempSync(join(tmpdir(), 'briand-sessend-p2-'));
-  try {
-    const auth = {
-      mcpUrl: 'https://api.briand.app/mcp',
-      clientId: 'c-se',
-      authEpoch: 'ep-se',
-      ownerDid: 'did:example:se',
-      connectorEntryId: 'conn-se',
-      grantGeneration: 1,
-      accessToken: makeJwt({
-        sub: 'did:example:se',
-        scope: 'memory:read memory:propose',
-        exp: Math.floor(Date.now() / 1000) + 3600,
-      }),
-      scope: 'memory:read memory:propose',
-    };
+    const mcpUrl = 'https://api.briand.app/mcp';
+    const scope = 'memory:read memory:propose offline_access';
+    const jsonRes = (body, status = 200) => new Response(JSON.stringify(body), { status });
+    const accessToken = makeJwt({ sub: 'did:example:p2', scope, exp: Math.floor(Date.now() / 1000) + 3600 });
+    const base = { mcpUrl, clientId: 'c-p2', authEpoch: 'e', ownerDid: 'did:example:p2', connectorEntryId: 'c' };
+    const auth = { ...base, grantGeneration: 1, scope, accessToken };
     writeJson(join(dir, 'config.json'), { enabled: true });
     writeJson(join(dir, 'auth.json'), auth);
-
-    const scriptPath = fileURLToPath(new URL('./scripts/briand-hooks.mjs', import.meta.url));
-    const scriptText = readFileSync(scriptPath, 'utf8');
-    assert.equal(
-      scriptText.includes('tmpdir('),
-      false,
-      'briand-hooks.mjs must not stage SessionEnd payloads in shared tmpdir()',
-    );
+    const errs = [
+      ['SOURCE_FORGOTTEN', { code: 'SOURCE_FORGOTTEN' }],
+      ['IDEMPOTENCY_CONFLICT', { code: 'IDEMPOTENCY_CONFLICT' }],
+      ['HTTP_410', { status: 410 }],
+    ];
+    for (const [idx, [label, extra]] of errs.entries()) {
+      const prompt = `Remember that permanent test item ${label} applies here.\nWe decided to always use TypeScript strict mode ${idx}.`;
+      const callTool = async (_n, a) => {
+        if (a.items.some(i => i.content.includes(label))) throw Object.assign(new Error(label), extra);
+        return { stagedCount: a.items.length, results: a.items.map(() => ({ status: 'staged' })) };
+      };
+      const p = { session_id: `s-${idx}`, prompt };
+      const r = await runHookFromPayload('Stop', p, { stateDir: dir, auth, forceEnabled: true, callTool });
+      assert.deepEqual([r.remainingCount, r.rejectedCount, r.stagedCount], [0, 1, 1], label);
+    }
+    const slow = new PassThrough();
+    const slowP = readBoundedStdin(1024, 300, slow, 1500);
+    setTimeout(() => slow.write(Buffer.from('{"hello":"')), 110);
+    setTimeout(() => slow.end(Buffer.from('world 🌍"}')), 220);
+    assert.equal(await slowP, '{"hello":"world 🌍"}');
+    const utf8 = new PassThrough();
+    const truncP = readBoundedStdin(5, 300, utf8, 1000);
+    utf8.end(Buffer.from('abc🌍', 'utf8'));
+    assert.equal(await truncP, 'abc');
+    for (const s of [slow, utf8]) for (const ev of ['data', 'end', 'error']) assert.equal(s.listenerCount(ev), 0);
+    const url = 'https://api.briand.app/oauth/authorize?client_id=c1';
+    assert.deepEqual(buildOpenBrowserCommand(url, 'win32'), {
+      cmd: 'rundll32',
+      args: ['url.dll,FileProtocolHandler', url],
+    });
+    assert.deepEqual(buildOpenBrowserCommand(url, 'darwin'), { cmd: 'open', args: [url] });
+    assert.deepEqual(buildOpenBrowserCommand(url, 'linux'), { cmd: 'xdg-open', args: [url] });
+    let regCalls = 0;
+    const fetchTimeout = async () => ((regCalls += 1), jsonRes({ client_id: 'dcr-1' }, 201));
+    const timeoutOpts = { now: () => now, loginTimeoutMs: 50, openBrowserImpl: () => {}, fetchImpl: fetchTimeout };
+    await assert.rejects(() => runOAuthLogin(mcpUrl, 'memory:read', dir, timeoutOpts), /timed out/i);
+    assert.equal(regCalls, 1);
+    writeJson(join(dir, 'auth.json'), { mcpUrl, clientId: 'dcr-old', clientRegisteredAt: now - 35 * 86_400_000 });
+    const seen = [];
+    const openBrowserImpl = href => {
+      const u = new URL(href);
+      seen.push(u.searchParams.get('client_id'));
+      void fetch(`${u.searchParams.get('redirect_uri')}?code=c&state=${u.searchParams.get('state')}`);
+    };
+    const tokScope = 'memory:read memory:propose';
+    const tokJwt = makeJwt({ sub: 'did:example:u', scope: tokScope, exp: Math.floor(now / 1000) + 3600 });
+    const fetchImpl = async (target, init) => {
+      if (String(target).endsWith('/oauth/register')) return jsonRes({ client_id: 'dcr-2' }, 201);
+      assert.equal(JSON.parse(String(init?.body || '{}')).client_id, 'dcr-2');
+      return jsonRes({ access_token: tokJwt, refresh_token: 'r1', scope: tokScope });
+    };
+    await runOAuthLogin(mcpUrl, tokScope, dir, { now: () => now, loginTimeoutMs: 5_000, openBrowserImpl, fetchImpl });
+    assert.deepEqual(seen, ['dcr-2']);
+    const scriptText = readFileSync(fileURLToPath(new URL('./scripts/briand-hooks.mjs', import.meta.url)), 'utf8');
+    assert.equal(scriptText.includes('tmpdir('), false);
     assert.match(scriptText, /join\(stateDir,\s*`session-end-/);
   } finally {
     rmSync(dir, { recursive: true, force: true });

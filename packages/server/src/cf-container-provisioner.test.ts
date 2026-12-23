@@ -2,7 +2,7 @@ import { describe, it } from 'node:test';
 import assert from 'node:assert/strict';
 import { createHash } from 'node:crypto';
 import { CloudflareContainerProvisioner } from './cf-container-provisioner.js';
-import { generateEd25519KeyPair, ownerDidHash } from '@briand/shared/capability-contract';
+import { generateEd25519KeyPair } from '@briand/shared/capability-contract';
 import { SoftwareEnclaveAttestationProvider } from '@briand/shared/enclave-attestation';
 import { verifySplitPlaneAssertion, type GatewayToMachineClaims } from '@briand/shared/split-plane-auth';
 
@@ -13,9 +13,23 @@ describe('CloudflareContainerProvisioner', () => {
     const machineId = `cf-wkr-${ownerHash.slice(0, 16)}`;
     const volumeId = `cf-r2-${ownerHash.slice(0, 16)}`;
     const gatewayKeys = await generateEd25519KeyPair();
+    const ecdh = (await crypto.subtle.generateKey({ name: 'ECDH', namedCurve: 'P-256' }, true, [
+      'deriveKey',
+    ])) as CryptoKeyPair;
+    const enclavePublicKeyJwk = await crypto.subtle.exportKey('jwk', ecdh.publicKey);
+    const attProv = new SoftwareEnclaveAttestationProvider({
+      machineId,
+      ownerDidHash: ownerHash,
+      enclavePublicKeyJwk,
+      coordinatorPublicKeyJwk: gatewayKeys.publicKeyJwk,
+      coordinatorPrivateKey: gatewayKeys.privateKey,
+      pcrs: { pcr0: '11', PCR_1: '22', PCR0: '33' },
+    });
     const calls: string[] = [];
     let state = 'suspended';
     let volumeExists = true;
+    let healthMode = 'valid';
+    let healthAttempts = 0;
 
     const mockFetch: typeof fetch = async (input, init) => {
       const url = new URL(input instanceof Request ? input.url : String(input));
@@ -56,12 +70,19 @@ describe('CloudflareContainerProvisioner', () => {
           expectedBodySha256: createHash('sha256').update('').digest('hex'),
         });
         assert.equal(verified.valid, true);
+        healthAttempts++;
+        const att = await attProv.issueAttestation({
+          nonce: healthMode === 'nonce' ? 'bad' : (url.searchParams.get('nonce') ?? ''),
+        });
+        att.pcrs = { PCR0: '33', pcr0: '11', PCR_1: '22' };
+        if (healthMode === 'sig') att.signatureOrQuote = 'A'.repeat(att.signatureOrQuote.length);
         return Response.json({
           ok: true,
-          machineId,
-          ownerDid,
-          enclavePublicKeyJwk: { kty: 'EC', crv: 'P-256', x: 'abc', y: 'def' },
+          machineId: healthMode === 'machine' ? 'cf-wkr-x' : machineId,
+          ownerDid: healthMode === 'owner' ? 'did:dht:x' : ownerDid,
+          enclavePublicKeyJwk,
           coordinatorPublicKeyJwk: gatewayKeys.publicKeyJwk,
+          enclaveAttestation: att,
         });
       }
       if (method === 'POST' && url.pathname === `/proxy/${ownerHash}/internal/worker/prepare-suspend`) {
@@ -108,6 +129,8 @@ describe('CloudflareContainerProvisioner', () => {
 
     const provisioner = new CloudflareContainerProvisioner({
       controlUrl: 'http://workers.briand.internal',
+      healthPollAttempts: 5,
+      healthPollIntervalMs: 10,
       fetch: mockFetch,
     });
 
@@ -119,14 +142,25 @@ describe('CloudflareContainerProvisioner', () => {
     assert.equal(ensured.machineId, machineId);
     assert.equal(ensured.internalUrl, `http://workers.briand.internal/proxy/${ownerHash}`);
 
-    const woke = await provisioner.wakeMachine(machineId, {
+    const wakeOpts = {
       ownerDid,
       tier: 'starter',
       gatewayPrivateKey: gatewayKeys.privateKey,
       gatewayPublicKeyJwk: gatewayKeys.publicKeyJwk,
-    });
-    assert.equal(woke.state, 'awake');
-    assert.ok(woke.enclavePublicKeyJwk);
+    };
+    const woke = await provisioner.wakeMachine(machineId, wakeOpts);
+    assert.ok(woke.state === 'awake' && woke.enclavePublicKeyJwk && woke.enclaveAttestation && healthAttempts === 1);
+    for (const [m, re] of [
+      ['machine', /machineId/],
+      ['owner', /ownerDid/],
+      ['nonce', /nonce/],
+      ['sig', /attestation failed/],
+    ] as const) {
+      [healthMode, healthAttempts] = [m, 0];
+      await assert.rejects(() => provisioner.wakeMachine(machineId, wakeOpts), re);
+      assert.equal(healthAttempts, 1, m);
+    }
+    healthMode = 'valid';
 
     const suspended = await provisioner.suspendMachine(machineId, {
       ownerDid,
@@ -143,92 +177,5 @@ describe('CloudflareContainerProvisioner', () => {
     const destroyed = await provisioner.destroyMachine(machineId, { deleteVolumeId: volumeId });
     assert.deepEqual(destroyed, { machineDestroyed: true, volumeDeleted: true });
     assert.ok(calls.includes(`POST /proxy/${ownerHash}/internal/worker/prepare-suspend`));
-  });
-
-  it('verifies machineId, ownerDid, nonce, and signed enclaveAttestation on wakeMachine healthz', async () => {
-    const ownerDid = 'did:dht:cf-attest-owner';
-    const resolvedOwnerHash = await ownerDidHash(ownerDid);
-    const machineId = `cf-wkr-${resolvedOwnerHash.slice(0, 16)}`;
-    const gatewayKeys = await generateEd25519KeyPair();
-    const coordKeys = await generateEd25519KeyPair();
-    const ecdhPair = (await crypto.subtle.generateKey({ name: 'ECDH', namedCurve: 'P-256' }, true, [
-      'deriveKey',
-      'deriveBits',
-    ])) as CryptoKeyPair;
-    const enclavePublicKeyJwk = await crypto.subtle.exportKey('jwk', ecdhPair.publicKey);
-    const attestationProvider = new SoftwareEnclaveAttestationProvider({
-      machineId,
-      ownerDidHash: resolvedOwnerHash,
-      enclavePublicKeyJwk,
-      coordinatorPublicKeyJwk: coordKeys.publicKeyJwk,
-      coordinatorPrivateKey: coordKeys.privateKey,
-    });
-
-    type HealthMode = 'valid' | 'wrong-machine' | 'wrong-owner' | 'wrong-nonce' | 'tampered-sig';
-    let mode: HealthMode = 'valid';
-    let healthAttempts = 0;
-
-    const provisioner = new CloudflareContainerProvisioner({
-      controlUrl: 'http://workers.briand.internal',
-      healthPollAttempts: 5,
-      healthPollIntervalMs: 10,
-      fetch: async (input, init) => {
-        const url = new URL(String(input));
-        const method = (init?.method ?? 'GET').toUpperCase();
-        if (method === 'POST' && url.pathname === `/machines/${machineId}/wake`) {
-          return Response.json({
-            machineId,
-            ownerDidHash: resolvedOwnerHash,
-            internalUrl: `http://workers.briand.internal/proxy/${resolvedOwnerHash}`,
-          });
-        }
-        if (method === 'GET' && url.pathname === `/proxy/${resolvedOwnerHash}/internal/worker/healthz`) {
-          healthAttempts++;
-          const queryNonce = url.searchParams.get('nonce') ?? '';
-          const attNonce = mode === 'wrong-nonce' ? 'wrong-nonce-value' : queryNonce;
-          const attestation = await attestationProvider.issueAttestation({ nonce: attNonce });
-          if (mode === 'tampered-sig') {
-            attestation.signatureOrQuote = 'A'.repeat(attestation.signatureOrQuote.length);
-          }
-          return Response.json({
-            ok: true,
-            machineId: mode === 'wrong-machine' ? 'cf-wkr-other' : machineId,
-            ownerDid: mode === 'wrong-owner' ? 'did:dht:other-owner' : ownerDid,
-            enclavePublicKeyJwk,
-            coordinatorPublicKeyJwk: coordKeys.publicKeyJwk,
-            enclaveAttestation: attestation,
-          });
-        }
-        return new Response('Not found', { status: 404 });
-      },
-    });
-
-    const wakeOpts = {
-      ownerDid,
-      tier: 'starter',
-      gatewayPrivateKey: gatewayKeys.privateKey,
-      gatewayPublicKeyJwk: gatewayKeys.publicKeyJwk,
-    };
-
-    // Valid signed attestation matching nonce, machineId, and ownerDid succeeds.
-    mode = 'valid';
-    healthAttempts = 0;
-    const ok = await provisioner.wakeMachine(machineId, wakeOpts);
-    assert.equal(ok.state, 'awake');
-    assert.ok(ok.enclaveAttestation);
-    assert.equal(healthAttempts, 1);
-
-    // Identity / nonce / signature mismatches fail closed immediately without polling retries.
-    for (const [badMode, expectedPattern] of [
-      ['wrong-machine', /machineId mismatch/],
-      ['wrong-owner', /ownerDid mismatch/],
-      ['wrong-nonce', /nonce mismatch/],
-      ['tampered-sig', /attestation failed/],
-    ] as const) {
-      mode = badMode;
-      healthAttempts = 0;
-      await assert.rejects(() => provisioner.wakeMachine(machineId, wakeOpts), expectedPattern);
-      assert.equal(healthAttempts, 1, `${badMode} must fail immediately on verification mismatch`);
-    }
   });
 });

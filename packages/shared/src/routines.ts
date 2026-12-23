@@ -182,13 +182,8 @@ function getLocalParts(ms: number, timeZone: string): LocalDateParts {
   };
 }
 
-function localAsUtcMs(ms: number, timeZone: string): number {
-  const p = getLocalParts(ms, timeZone);
-  return Date.UTC(p.year, p.month - 1, p.day, p.hour, p.minute, 0, 0);
-}
-
-/** Converts a local wall-clock `(year, month, day, hour, minute)` in `timeZone` to UTC epoch ms.
- * Resolves non-existent spring-forward DST wall times forward across the gap instead of snapping backward. */
+/** Converts a local wall-clock `(year, month, day, hour, minute)` in `timeZone` to UTC epoch ms,
+ * resolving spring-forward DST gaps forward instead of snapping backward. */
 function zonedWallClockToUtcMs(
   year: number,
   month: number,
@@ -198,18 +193,20 @@ function zonedWallClockToUtcMs(
   timeZone: string,
 ): number {
   const naiveUtc = Date.UTC(year, month - 1, day, hour, minute, 0, 0);
+  const localMs = (ms: number) => {
+    const p = getLocalParts(ms, timeZone);
+    return Date.UTC(p.year, p.month - 1, p.day, p.hour, p.minute, 0, 0);
+  };
   let guess = naiveUtc;
   const candidates: number[] = [];
   for (let i = 0; i < 3; i += 1) {
-    const local = localAsUtcMs(guess, timeZone);
+    const local = localMs(guess);
     if (local === naiveUtc) return guess;
-    const offset = local - guess;
-    guess = naiveUtc - offset;
+    guess = naiveUtc - (local - guess);
     candidates.push(guess);
   }
-  if (localAsUtcMs(guess, timeZone) === naiveUtc) return guess;
-  const forward = candidates.filter(ms => localAsUtcMs(ms, timeZone) > naiveUtc).sort((a, b) => a - b);
-  return forward[0] ?? guess;
+  if (localMs(guess) === naiveUtc) return guess;
+  return candidates.filter(ms => localMs(ms) > naiveUtc).sort((a, b) => a - b)[0] ?? guess;
 }
 
 /**

@@ -274,14 +274,11 @@ export async function getReceiptDetail(
     };
   }
   if (readError) {
-    const errCode =
-      typeof (readError as { code?: unknown })?.code === 'string' ? (readError as { code: string }).code : '';
-    const errStatus =
-      typeof (readError as { status?: unknown })?.status === 'number' ? (readError as { status: number }).status : 0;
-    const isPermissionError =
-      errStatus === 401 ||
-      errStatus === 403 ||
-      ['BACKGROUND_PERMISSION_REQUIRED', 'NO_DELEGATED_SESSION', 'REVOKED'].includes(errCode);
+    const err = readError as { code?: unknown; status?: unknown };
+    const isPerm =
+      err.status === 401 ||
+      err.status === 403 ||
+      ['BACKGROUND_PERMISSION_REQUIRED', 'NO_DELEGATED_SESSION', 'REVOKED'].includes(String(err.code ?? ''));
     return {
       receipt,
       live: {
@@ -289,7 +286,7 @@ export async function getReceiptDetail(
         unavailable: true,
         changedSinceSave: false,
         canUndo: false,
-        reason: isPermissionError
+        reason: isPerm
           ? 'Wallet access to this collection is needed to verify the current record before undoing.'
           : 'Unable to reach your DWN to verify the current record right now. Try again shortly.',
       },

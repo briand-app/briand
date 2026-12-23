@@ -269,38 +269,34 @@ const STATIC_CATALOG_DIRECTORY: readonly DirectoryModule[] = PROTOCOL_CATALOG.fi
   bundle => !isReservedModule(bundle.definition.module),
 ).map(toDirectoryModule);
 
-const STATIC_CATALOG_BY_KEY = new Map<string, DirectoryModule>();
-for (const entry of STATIC_CATALOG_DIRECTORY) {
-  STATIC_CATALOG_BY_KEY.set(entry.bundle.definition.module, entry);
-  STATIC_CATALOG_BY_KEY.set(entry.bundle.id, entry);
+const STATIC_CATALOG_BY_KEY = new Map(
+  STATIC_CATALOG_DIRECTORY.flatMap(entry => [
+    [entry.bundle.definition.module, entry] as const,
+    [entry.bundle.id, entry] as const,
+  ]),
+);
+
+function filterImportedBundles(imported: readonly ProtocolBundle[]): ProtocolBundle[] {
+  const seen = new Set(catalogByUri.keys());
+  return imported.filter(b => {
+    const uri = b.definition.module;
+    if (b.source !== 'imported' || isReservedModule(uri) || seen.has(uri)) return false;
+    seen.add(uri);
+    return true;
+  });
 }
 
 export function moduleDirectory(imported: readonly ProtocolBundle[] = []): DirectoryModule[] {
-  if (!imported.length) return [...STATIC_CATALOG_DIRECTORY];
-  const seenUris = new Set(catalogByUri.keys());
-  const extras: DirectoryModule[] = [];
-  for (const bundle of imported) {
-    const uri = bundle.definition.module;
-    if (bundle.source === 'imported' && !isReservedModule(uri) && !seenUris.has(uri)) {
-      seenUris.add(uri);
-      extras.push(toDirectoryModule(bundle));
-    }
-  }
-  return [...STATIC_CATALOG_DIRECTORY, ...extras];
+  return imported.length
+    ? [...STATIC_CATALOG_DIRECTORY, ...filterImportedBundles(imported).map(toDirectoryModule)]
+    : [...STATIC_CATALOG_DIRECTORY];
 }
 
 export function findModule(id: string, imported: readonly ProtocolBundle[] = []): DirectoryModule | undefined {
   const staticMatch = STATIC_CATALOG_BY_KEY.get(id);
-  if (staticMatch) return staticMatch;
-  if (!imported.length) return undefined;
-  const seen = new Set<string>();
-  for (const bundle of imported) {
-    const uri = bundle.definition.module;
-    if (bundle.source !== 'imported' || isReservedModule(uri) || catalogByUri.has(uri) || seen.has(uri)) continue;
-    seen.add(uri);
-    if (bundle.id === id || uri === id) return toDirectoryModule(bundle);
-  }
-  return undefined;
+  if (staticMatch || !imported.length) return staticMatch;
+  const match = filterImportedBundles(imported).find(b => b.id === id || b.definition.module === id);
+  return match ? toDirectoryModule(match) : undefined;
 }
 
 /** Pure schema contract source used for module fingerprints in both browser and server

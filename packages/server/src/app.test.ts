@@ -456,46 +456,25 @@ test('serves admin UI static JS/CSS assets from adminHtmlPath directory and 404s
   }
 });
 
-test('createErrorHandler redacts unhandled 500 error messages in production while preserving explicit TurnError and HttpError messages', async () => {
-  const express = (await import('express')).default;
+test('createErrorHandler redacts unhandled 500s in production while preserving explicit errors', async () => {
   const { createErrorHandler } = await import('./app/security-middleware.js');
   const { TurnError } = await import('./http-error.js');
-
-  const app = express();
-  app.get('/unhandled-500', () => {
-    throw Object.assign(new Error('SQLITE_CONSTRAINT: private_table.secret_col'), { code: 'ERR_SQLITE_ERROR' });
-  });
-  app.get('/explicit-turn-500', () => {
-    throw new TurnError(500, 'Explicit turn failure.');
-  });
-  app.get('/explicit-http-500', () => {
-    throw Object.assign(new Error('Explicit HttpError message.'), { status: 500, expose: true, code: 'EXPLICIT_CODE' });
-  });
-  app.get('/explicit-400', () => {
-    throw new TurnError(400, 'Invalid input field.');
-  });
-  app.use(createErrorHandler([], { production: true }));
-
-  const server = app.listen(0, '127.0.0.1');
-  await new Promise<void>(resolve => server.once('listening', resolve));
-  const base = `http://127.0.0.1:${(server.address() as { port: number }).port}`;
-  try {
-    const unhandled = await fetch(`${base}/unhandled-500`);
-    assert.equal(unhandled.status, 500);
-    assert.deepEqual(await unhandled.json(), { error: 'Internal server error.' });
-
-    const turn500 = await fetch(`${base}/explicit-turn-500`);
-    assert.equal(turn500.status, 500);
-    assert.deepEqual(await turn500.json(), { error: 'Explicit turn failure.' });
-
-    const http500 = await fetch(`${base}/explicit-http-500`);
-    assert.equal(http500.status, 500);
-    assert.deepEqual(await http500.json(), { error: 'Explicit HttpError message.', code: 'EXPLICIT_CODE' });
-
-    const bad400 = await fetch(`${base}/explicit-400`);
-    assert.equal(bad400.status, 400);
-    assert.deepEqual(await bad400.json(), { error: 'Invalid input field.' });
-  } finally {
-    await new Promise<void>((resolve, reject) => server.close(err => (err ? reject(err) : resolve())));
-  }
+  const handler = createErrorHandler([], { production: true });
+  const run = (error: unknown) => {
+    const out: [number, unknown] = [0, null];
+    const res: any = {
+      headersSent: false,
+      locals: {},
+      status: (s: number) => ((out[0] = s), res),
+      json: (b: unknown) => ((out[1] = b), res),
+    };
+    handler(error, { method: 'GET', baseUrl: '' } as any, res, () => {});
+    return out;
+  };
+  const expHttp = Object.assign(new Error('Explicit Http.'), { status: 500, expose: true, code: 'EX_CODE' });
+  const raw500 = Object.assign(new Error('SQLITE: secret'), { code: 'ERR_SQLITE' });
+  assert.deepEqual(run(raw500), [500, { error: 'Internal server error.' }]);
+  assert.deepEqual(run(new TurnError(500, 'Explicit turn.')), [500, { error: 'Explicit turn.' }]);
+  assert.deepEqual(run(expHttp), [500, { error: 'Explicit Http.', code: 'EX_CODE' }]);
+  assert.deepEqual(run(new TurnError(400, 'Invalid input.')), [400, { error: 'Invalid input.' }]);
 });

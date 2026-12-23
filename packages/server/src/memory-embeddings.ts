@@ -110,6 +110,13 @@ function dot(a: Float32Array, b: Float32Array): number {
   return sum;
 }
 
+function sortNewestFirst<T>(items: readonly T[], tsOf: (item: T) => number | undefined): T[] {
+  return items
+    .map((item, idx) => ({ item, idx, ts: tsOf(item) }))
+    .sort((a, b) => (a.ts === b.ts ? a.idx - b.idx : a.ts === undefined ? 1 : b.ts === undefined ? -1 : b.ts - a.ts))
+    .map(entry => entry.item);
+}
+
 /**
  * Pure in-memory, per-owner LRU semantic vector cache.
  * Zero plaintext memory text is persisted to disk or shared across owners.
@@ -295,18 +302,10 @@ export class MemorySemanticIndex {
     timeoutMs?: number;
     signal?: AbortSignal;
   }): Promise<Array<{ id: string; score: number }>> {
-    const ordered = input.memories
-      .map((m, idx) => {
-        const parsed = Date.parse(m.updatedAt ?? m.createdAt ?? '');
-        return { m, idx, tsMs: Number.isFinite(parsed) ? parsed : undefined };
-      })
-      .sort((a, b) => {
-        if (a.tsMs !== undefined && b.tsMs !== undefined && a.tsMs !== b.tsMs) return b.tsMs - a.tsMs;
-        if (a.tsMs !== undefined && b.tsMs === undefined) return -1;
-        if (a.tsMs === undefined && b.tsMs !== undefined) return 1;
-        return a.idx - b.idx;
-      })
-      .map(entry => entry.m);
+    const ordered = sortNewestFirst(input.memories, m => {
+      const parsed = Date.parse(m.updatedAt ?? m.createdAt ?? '');
+      return Number.isFinite(parsed) ? parsed : undefined;
+    });
     return this.rankItems({
       ownerDid: input.ownerDid,
       query: input.query,
@@ -360,17 +359,7 @@ export async function hybridSearchRecords<
     !options.signal?.aborted &&
     (options.semanticMinLexicalHits === undefined || matched.length < options.semanticMinLexicalHits);
   if (wantSemantic) {
-    // Rank newest records first before slicing the semantic candidate cap so recent records past #150 are searchable.
-    const newestFirst = windowed
-      .map((row, idx) => ({ row, idx, tsMs: extractRecordTimestampMs(row.data, row.updatedAt) }))
-      .sort((a, b) => {
-        if (a.tsMs !== undefined && b.tsMs !== undefined && a.tsMs !== b.tsMs) return b.tsMs - a.tsMs;
-        if (a.tsMs !== undefined && b.tsMs === undefined) return -1;
-        if (a.tsMs === undefined && b.tsMs !== undefined) return 1;
-        return a.idx - b.idx;
-      })
-      .map(entry => entry.row);
-    const items = newestFirst
+    const items = sortNewestFirst(windowed, row => extractRecordTimestampMs(row.data, row.updatedAt))
       .slice(0, MAX_CANDIDATE_MEMORIES)
       .map(row => ({
         id: row.id,

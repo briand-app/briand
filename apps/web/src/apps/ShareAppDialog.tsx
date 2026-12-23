@@ -10,48 +10,34 @@ import './apps.css';
 
 export { buildShareAppUrls };
 
+const isShareable = (app?: PersonalApp): app is PersonalApp =>
+  Boolean(app?.publishedVersion && app.publishedUrl && buildShareAppUrls(app.publishedUrl)?.ownWalletUrl);
+
 /** Refreshes apps state and resolves the currently shareable published release for `appId`, if any. */
 export async function resolveShareableApp(
   ownerDid: string,
   appId: string,
 ): Promise<{ app?: PersonalApp; error?: string }> {
   const fresh = await refreshSharedApps(ownerDid);
-  if (!fresh || fresh.error || fresh.accessRequired) {
-    return { error: fresh?.error };
-  }
+  if (!fresh || fresh.error || fresh.accessRequired) return { error: fresh?.error };
   const current = fresh.apps.find(item => item.appId === appId);
-  if (current?.publishedVersion && current.publishedUrl && buildShareAppUrls(current.publishedUrl)?.ownWalletUrl) {
-    return { app: current };
-  }
-  return {};
+  return isShareable(current) ? { app: current } : {};
 }
 
 /** Shared ShareAppDialog controller: verifies fresh published release on open and auto-closes on delete/unpublish/republish. */
 export function useShareAppDialog(ownerDid: string | undefined, apps: readonly PersonalApp[], appsConfirmed: boolean) {
-  const [sharingApp, setSharingApp] = useState<PersonalApp | undefined>(undefined);
+  const [sharingApp, setSharingApp] = useState<PersonalApp>();
   const checkingRef = useRef(false);
-
-  useEffect(() => {
-    setSharingApp(undefined);
-  }, [ownerDid]);
-
+  useEffect(() => setSharingApp(undefined), [ownerDid]);
   useEffect(() => {
     if (!appsConfirmed) return;
-    setSharingApp(current => {
-      if (!current) return undefined;
-      const fresh = apps.find(item => item.appId === current.appId);
-      return fresh &&
-        fresh.publishedVersion &&
-        fresh.publishedUrl &&
-        fresh.publishedVersion === current.publishedVersion &&
-        buildShareAppUrls(fresh.publishedUrl)?.ownWalletUrl
-        ? fresh
-        : undefined;
+    setSharingApp(cur => {
+      const fresh = cur && apps.find(item => item.appId === cur.appId);
+      return isShareable(fresh) && fresh.publishedVersion === cur?.publishedVersion ? fresh : undefined;
     });
   }, [apps, appsConfirmed]);
-
   const openShare = useCallback(
-    async (appId: string): Promise<{ app?: PersonalApp; error?: string }> => {
+    async (appId: string) => {
       if (!ownerDid || checkingRef.current) return {};
       checkingRef.current = true;
       try {
@@ -64,9 +50,7 @@ export function useShareAppDialog(ownerDid: string | undefined, apps: readonly P
     },
     [ownerDid],
   );
-
   const closeShare = useCallback(() => setSharingApp(undefined), []);
-
   return { sharingApp, openShare, closeShare };
 }
 

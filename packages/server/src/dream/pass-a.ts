@@ -141,24 +141,15 @@ export async function runPassASynthesis(dream: DreamContext, inputs: DreamGather
     const userMsgMap = new Map(msgs.filter(m => m.role === 'user').map(m => [m.id, m]));
     if (userMsgMap.size === 0) continue;
 
-    // Refresh existing memories before each conversation (newest first, UTF-8 byte-bounded to half the
-    // prompt budget so heavy multi-byte memories never starve the conversation's own messages) so
-    // memories synthesized from earlier chats in this batch are visible and never duplicated.
-    const maxExistingBytes = Math.floor(MAX_PROMPT_BYTES / 2);
+    // Refresh existing memories per conversation (newest first, <= half prompt budget) to prevent intra-batch duplicates.
     const existingCompactForPassA: Array<{ id: string; content: string; kind?: string; slotKey?: string }> = [];
     let existingBytes = 2;
-    const sortedActive = [...ledger.activeById.values()]
+    for (const m of [...ledger.activeById.values()]
       .sort((a, b) => (b.updatedAt ?? b.createdAt ?? '').localeCompare(a.updatedAt ?? a.createdAt ?? ''))
-      .slice(0, MAX_ACTIVE_MEMORIES_IN_PROMPT);
-    for (const m of sortedActive) {
-      const item = {
-        id: m.id,
-        content: m.content.slice(0, 300),
-        kind: m.kind,
-        slotKey: m.slotKey,
-      };
+      .slice(0, MAX_ACTIVE_MEMORIES_IN_PROMPT)) {
+      const item = { id: m.id, content: m.content.slice(0, 300), kind: m.kind, slotKey: m.slotKey };
       const itemBytes = Buffer.byteLength(JSON.stringify(item), 'utf8') + 1;
-      if (existingBytes + itemBytes > maxExistingBytes) break;
+      if (existingBytes + itemBytes > Math.floor(MAX_PROMPT_BYTES / 2)) break;
       existingCompactForPassA.push(item);
       existingBytes += itemBytes;
     }

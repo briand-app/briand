@@ -4,13 +4,6 @@ import { computeNextRoutineRunMs, normalizeTimeZone, type RoutineCadence } from 
 import { getRoutine } from './routines-briefings.js';
 import { BackgroundJobError, boundedText, iso, type JobLedgerContext, type JobRow } from './types.js';
 
-const WEEKDAY_NAMES: Record<string, number> = { Sun: 0, Mon: 1, Tue: 2, Wed: 3, Thu: 4, Fri: 5, Sat: 6 };
-
-function localWeekdayOf(ms: number, timeZone: string): number {
-  const short = new Intl.DateTimeFormat('en-US', { timeZone, weekday: 'short' }).format(new Date(ms));
-  return WEEKDAY_NAMES[short] ?? 0;
-}
-
 /**
  * Computes the next strictly-future epoch ms for a routine schedule while preserving the
  * original local weekday anchor on `weekly` schedules across late runs, edits, and DST changes.
@@ -26,21 +19,12 @@ export function computeAnchoredRoutineRunMs(input: {
     return computeNextRoutineRunMs(input);
   }
   const timeZone = normalizeTimeZone(input.timeZone);
-  const anchorWeekday = localWeekdayOf(input.anchorMs, timeZone);
-  let cursor = computeNextRoutineRunMs({
-    cadence: 'daily',
-    hourLocal: input.hourLocal,
-    timeZone,
-    nowMs: input.nowMs,
-  });
+  const weekdayFmt = new Intl.DateTimeFormat('en-US', { timeZone, weekday: 'short' });
+  const anchorDay = weekdayFmt.format(new Date(input.anchorMs));
+  let cursor = input.nowMs;
   for (let i = 0; i < 7; i++) {
-    if (localWeekdayOf(cursor, timeZone) === anchorWeekday) return cursor;
-    cursor = computeNextRoutineRunMs({
-      cadence: 'daily',
-      hourLocal: input.hourLocal,
-      timeZone,
-      nowMs: cursor,
-    });
+    cursor = computeNextRoutineRunMs({ cadence: 'daily', hourLocal: input.hourLocal, timeZone, nowMs: cursor });
+    if (weekdayFmt.format(new Date(cursor)) === anchorDay) return cursor;
   }
   return computeNextRoutineRunMs(input);
 }
@@ -200,10 +184,7 @@ export function enqueueDueSchedules(ctx: JobLedgerContext): number {
         let next = row.next_run_at + (Math.floor((now - row.next_run_at) / row.interval_ms) + 1) * row.interval_ms;
         if (row.kind === 'routine.run' && isRecord(payload.input) && typeof payload.input.routineId === 'string') {
           const routine = getRoutine(ctx, row.owner_did, payload.input.routineId);
-          if (
-            routine &&
-            (routine.cadence === 'daily' || routine.cadence === 'weekdays' || routine.cadence === 'weekly')
-          ) {
+          if (routine && routine.cadence !== 'hourly' && routine.cadence !== 'every_6h') {
             next = computeAnchoredRoutineRunMs({
               cadence: routine.cadence,
               hourLocal: routine.hourLocal,
@@ -224,13 +205,8 @@ export function enqueueDueSchedules(ctx: JobLedgerContext): number {
         }
         // Isolate poison/corrupt schedule rows so other owners' schedules still fire.
         ctx.db.prepare('UPDATE background_schedules SET enabled=0,updated_at=? WHERE id=?').run(now, row.id);
-        console.warn(
-          JSON.stringify({
-            event: 'job_schedule_disabled',
-            id: row.id,
-            code: error instanceof BackgroundJobError ? error.code : 'CORRUPT_SCHEDULE_ROW',
-          }),
-        );
+        const code = error instanceof BackgroundJobError ? error.code : 'CORRUPT_SCHEDULE_ROW';
+        console.warn(JSON.stringify({ event: 'job_schedule_disabled', id: row.id, code }));
       }
     }
     return enqueued;

@@ -29,6 +29,12 @@ function wrapCommandGuard<Input, Output>(
   };
 }
 
+const parentOf = (ctx: unknown): string | undefined => {
+  if (typeof ctx !== 'string') return undefined;
+  const i = ctx.lastIndexOf('/');
+  return i > 0 ? ctx.slice(0, i) : undefined;
+};
+
 async function assertParentRecordExists(
   descriptor: AppPathDescriptor,
   moduleUri: string,
@@ -38,10 +44,8 @@ async function assertParentRecordExists(
   if (!descriptor.parentPath) return;
   const validWithin = createParent(descriptor, within)!;
   const parentModule = descriptor.parentModule ?? moduleUri;
-  const current = enboxGetter();
-  const parentId = validWithin.split('/').at(-1);
-  const parentRead = await current.dwn.records.read({
-    filter: { module: parentModule, modulePath: descriptor.parentPath, recordId: parentId },
+  const parentRead = await enboxGetter().dwn.records.read({
+    filter: { module: parentModule, modulePath: descriptor.parentPath, recordId: validWithin.split('/').at(-1) },
   });
   if (
     parentRead.status.code !== 200 ||
@@ -61,27 +65,21 @@ function subscribePathUpdates(
 ): () => void {
   let stopped = false;
   let subCleanup: (() => void) | undefined;
+  const ac = new AbortController();
   try {
-    const typed = moduleStore.native();
-    const ac = new AbortController();
     Promise.resolve(
-      (typed.records as any).subscribe(path, { signal: ac.signal }, (event?: { record?: { contextId?: string } }) => {
-        if (within && typeof event?.record?.contextId === 'string') {
-          const idx = event.record.contextId.lastIndexOf('/');
-          const parentCtx = idx > 0 ? event.record.contextId.slice(0, idx) : undefined;
-          if (parentCtx !== within) return;
-        }
-        void reload(true);
-      }),
+      (moduleStore.native().records as any).subscribe(
+        path,
+        { signal: ac.signal },
+        (e?: { record?: { contextId?: string } }) => {
+          if (within && typeof e?.record?.contextId === 'string' && parentOf(e.record.contextId) !== within) return;
+          void reload(true);
+        },
+      ),
     )
       .then((sub: any) => {
-        const closeSub = () => {
-          ac.abort();
-          if (typeof sub === 'function') sub();
-          else if (typeof sub?.close === 'function') void Promise.resolve(sub.close()).catch(() => {});
-        };
-        if (stopped) closeSub();
-        else subCleanup = closeSub;
+        const close = () => (typeof sub === 'function' ? sub() : void Promise.resolve(sub?.close?.()).catch(() => {}));
+        stopped ? close() : (subCleanup = close);
       })
       .catch(() => {});
   } catch {
@@ -89,6 +87,7 @@ function subscribePathUpdates(
   }
   return () => {
     stopped = true;
+    ac.abort();
     subCleanup?.();
     subCleanup = undefined;
   };
@@ -147,7 +146,7 @@ export function createObservedCollection<Item, Extra extends Record<string, unkn
     : (config.initialSnapshot ?? EMPTY_COLLECTION_STATE);
   let active = false;
   let closed = false;
-  let needsResync = false;
+  let stale = false;
   let seq = 0;
   let stopCleanup: (() => void) | undefined;
   let watchCleanup: (() => void) | undefined;
@@ -157,20 +156,21 @@ export function createObservedCollection<Item, Extra extends Record<string, unkn
     for (const listener of [...listeners]) listener(snapshot);
   };
 
-  const syncComputedIfStale = () => {
-    if (!config.computeSnapshot || closed) return;
-    const currentVersion = config.getVersion?.();
-    if (needsResync || (currentVersion !== undefined && currentVersion !== lastVersion)) {
-      lastVersion = currentVersion;
-      needsResync = false;
+  const syncComputed = () => {
+    if (!config.computeSnapshot || closed) return snapshot;
+    const v = config.getVersion?.();
+    if (!watchCleanup && (stale || (v !== undefined && v !== lastVersion))) {
+      lastVersion = v;
+      stale = false;
       snapshot = Object.freeze(config.computeSnapshot());
     }
+    return snapshot;
   };
 
   const republish = (): StoreCollectionState<Item> => {
     if (closed || !config.computeSnapshot) return snapshot;
     lastVersion = config.getVersion?.();
-    needsResync = false;
+    stale = false;
     publish(config.computeSnapshot());
     return snapshot;
   };
@@ -181,13 +181,7 @@ export function createObservedCollection<Item, Extra extends Record<string, unkn
     if (!config.fetchRecords) return snapshot;
     const call = ++seq;
     if (!silent || snapshot.status === 'idle') {
-      publish({
-        status: 'loading',
-        records: snapshot.records,
-        hasMore: false,
-        current: false,
-        isLoadingMore: false,
-      });
+      publish({ status: 'loading', records: snapshot.records, hasMore: false, current: false, isLoadingMore: false });
     }
     try {
       const records = await config.fetchRecords();
@@ -202,8 +196,8 @@ export function createObservedCollection<Item, Extra extends Record<string, unkn
       return snapshot;
     } catch (err) {
       if (call !== seq || closed) return snapshot;
-      const error = err instanceof Error ? err : new Error(String(err ?? 'Could not load records.'));
       if (silent && snapshot.status === 'ready') return snapshot;
+      const error = err instanceof Error ? err : new Error(String(err ?? 'Could not load records.'));
       publish({
         status: 'error',
         records: Object.freeze([]),
@@ -220,37 +214,29 @@ export function createObservedCollection<Item, Extra extends Record<string, unkn
     active = false;
     stopCleanup?.();
     stopCleanup = undefined;
-  };
-
-  const detachWatch = () => {
-    if (!watchCleanup) return;
-    watchCleanup();
-    watchCleanup = undefined;
-    needsResync = true;
+    if (watchCleanup) {
+      watchCleanup();
+      watchCleanup = undefined;
+      stale = true;
+    }
   };
 
   const closeAll = () => {
     if (closed) return;
     closed = true;
     stop();
-    detachWatch();
     listeners.clear();
   };
 
   config.onContextClose?.(closeAll);
 
   const base: ObservedCollectionStore<Item> = {
-    getSnapshot: () => {
-      if (!watchCleanup) syncComputedIfStale();
-      return snapshot;
-    },
+    getSnapshot: syncComputed,
     subscribe(listener) {
       listeners.add(listener);
       if (!closed && listeners.size === 1) {
-        if (!watchCleanup) {
-          syncComputedIfStale();
-          if (config.watch) watchCleanup = config.watch(republish);
-        }
+        syncComputed();
+        if (config.watch && !watchCleanup) watchCleanup = config.watch(republish);
         if (config.fetchRecords && !active) {
           active = true;
           void load(false);
@@ -260,8 +246,7 @@ export function createObservedCollection<Item, Extra extends Record<string, unkn
       return () => {
         listeners.delete(listener);
         if (listeners.size === 0) {
-          if (config.fetchRecords) stop();
-          detachWatch();
+          stop();
           config.onIdle?.();
         }
       };
@@ -270,11 +255,11 @@ export function createObservedCollection<Item, Extra extends Record<string, unkn
       return config.fetchRecords || config.watch ? this.subscribe(() => {}) : () => {};
     },
     async ready() {
-      if (config.computeSnapshot) {
-        if (!watchCleanup) syncComputedIfStale();
-        return snapshot as any;
-      }
-      return snapshot.status === 'ready' ? (snapshot as any) : load(false);
+      return config.computeSnapshot
+        ? (syncComputed() as any)
+        : snapshot.status === 'ready'
+          ? (snapshot as any)
+          : load(false);
     },
     async retry() {
       await load(false);
@@ -330,8 +315,7 @@ export function createMultiParentCollection<T>(
           });
           if (page.status.code !== 200) throw new Error('Could not query child records.');
           for (const rec of page.records) {
-            const pCtx =
-              rec.parentId && rec.contextId ? rec.contextId.slice(0, rec.contextId.lastIndexOf('/')) : undefined;
+            const pCtx = rec.parentId ? parentOf(rec.contextId) : undefined;
             if (!pCtx || !allowedParents.has(pCtx)) continue;
             const value = (await rec.data.json()) as T;
             collected.push({ record: rec as any, value });
@@ -342,10 +326,7 @@ export function createMultiParentCollection<T>(
       }
       return collected;
     },
-    onStart(reload) {
-      if (validatedParents.length === 0) return;
-      return subscribePathUpdates(moduleStore, path, reload);
-    },
+    onStart: reload => (validatedParents.length ? subscribePathUpdates(moduleStore, path, reload) : undefined),
     onIdle,
     onContextClose: fn => context.onClose(fn),
   });
@@ -359,62 +340,52 @@ export function createSingletonCollection<T>(
   descriptor: AppPathDescriptor,
   within?: string,
 ): StoreCollection<T> {
+  const requirePerm = (perm: 'write' | 'delete') => {
+    if (!binding.permissions.includes(perm)) {
+      throw new Error(`This app has not requested ${perm} permission for this collection.`);
+    }
+  };
+  const records = () => moduleStore.native().records as any;
   return createObservedCollection<TypedMaterializedRecord<T>, Pick<StoreCollection<T>, 'create' | 'patch' | 'delete'>>({
     async fetchRecords() {
-      const typed = moduleStore.native();
-      const page = await (typed.records as any).query(path, {
+      const page = await records().query(path, {
         ...(within ? { within } : {}),
         materialize: true,
         pagination: { limit: 1 },
       });
       return [...page.records];
     },
-    onStart(reload) {
-      return subscribePathUpdates(moduleStore, path, reload, within);
-    },
+    onStart: reload => subscribePathUpdates(moduleStore, path, reload, within),
     onContextClose: fn => context.onClose(fn),
     commands: reload => ({
       create: context.command(async (data: T) => {
-        if (!binding.permissions.includes('write')) {
-          throw new Error('This app has not requested write permission for this collection.');
-        }
+        requirePerm('write');
         await assertParentRecordExists(
           descriptor,
           binding.module,
           () => (typeof context.enbox === 'function' ? context.enbox() : moduleStore.native()),
           within,
         );
-        const typed = moduleStore.native();
-        const record = await (typed.records as any).set(path, { data, ...(within ? { within } : {}) });
+        const record = await records().set(path, { data, ...(within ? { within } : {}) });
         await reload(true);
         return record;
       }),
       patch: context.command(async ({ id, patch: patchInput }: Readonly<{ id: string; patch: any }>) => {
-        if (!binding.permissions.includes('write')) {
-          throw new Error('This app has not requested write permission for this collection.');
-        }
+        requirePerm('write');
         if (descriptor.immutable) throw new Error('This record cannot be edited.');
-        const typed = moduleStore.native();
         if (within !== undefined) {
-          const existing = await (typed.records as any).read(path, id);
-          if (existing !== undefined) {
-            const idx = typeof existing.contextId === 'string' ? existing.contextId.lastIndexOf('/') : -1;
-            const parentCtx = idx > 0 ? existing.contextId.slice(0, idx) : undefined;
-            if (parentCtx !== within) {
-              throw new Error(`Store collection: record '${id}' belongs to another parent context.`);
-            }
+          const existing = await records().read(path, id);
+          if (existing && parentOf(existing.contextId) !== within) {
+            throw new Error(`Store collection: record '${id}' belongs to another parent context.`);
           }
         }
-        const record = await (typed.records as any).patch(path, id, patchInput);
+        const record = await records().patch(path, id, patchInput);
         await reload(true);
         return record;
       }),
       delete: context.command(async (id: string) => {
-        if (!binding.permissions.includes('delete')) {
-          throw new Error('This app has not requested delete permission for this collection.');
-        }
-        const typed = moduleStore.native();
-        await (typed.records as any).delete(path, { recordId: id, ...(within ? { within } : {}) });
+        requirePerm('delete');
+        await records().delete(path, { recordId: id, ...(within ? { within } : {}) });
         await reload(true);
       }),
     }),

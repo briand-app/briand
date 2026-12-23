@@ -106,64 +106,6 @@ async function readDelegatedSingleRecord(
 
 const MAX_SEMANTIC_CANDIDATES = 150;
 
-async function collectDelegatedSemanticCandidates(
-  ctx: McpServerContext,
-  entry: ConnectorRegistrationEntry,
-  params: {
-    protocol: string;
-    canonicalPath: string;
-    parentContextId?: string;
-    since?: string;
-    until?: string;
-    signal?: AbortSignal;
-  },
-): Promise<{ candidates: McpModuleRecord[]; truncated: boolean }> {
-  const candidates: McpModuleRecord[] = [];
-  let candidateState: McpModuleRecordPageState | undefined;
-  let truncated = false;
-  for (let pass = 0; pass < 3 && candidates.length < MAX_SEMANTIC_CANDIDATES; pass++) {
-    if (params.signal?.aborted) {
-      truncated = true;
-      break;
-    }
-    const batchLimit = Math.min(50, MAX_SEMANTIC_CANDIDATES - candidates.length);
-    let candPage: McpModuleRecordPageResult | undefined;
-    try {
-      candPage = await ctx.options.store.queryLiveModuleRecordsPage!({
-        protocol: params.protocol,
-        path: params.canonicalPath,
-        parentContextId: params.parentContextId,
-        since: params.since,
-        until: params.until,
-        limit: batchLimit,
-        state: candidateState,
-        maxScanRows: MAX_SEMANTIC_CANDIDATES,
-        signal: params.signal,
-      });
-    } catch (error) {
-      if (!permissionMissing(error)) throw error;
-      truncated = true;
-      break;
-    }
-    if (!candPage) break;
-    assertGrantStillValid(ctx, entry, params.protocol);
-    for (const row of candPage.records) {
-      if (candidates.length >= MAX_SEMANTIC_CANDIDATES) break;
-      candidates.push(row);
-    }
-    if (!candPage.hasMore || !candPage.nextState) {
-      if (candPage.coverage === 'partial') truncated = true;
-      break;
-    }
-    if (candidates.length >= MAX_SEMANTIC_CANDIDATES || pass === 2) {
-      truncated = true;
-      break;
-    }
-    candidateState = candPage.nextState;
-  }
-  return { candidates, truncated };
-}
-
 async function readDelegatedRecordsPage(
   ctx: McpServerContext,
   entry: ConnectorRegistrationEntry,
@@ -195,20 +137,16 @@ async function readDelegatedRecordsPage(
   });
   const resumedState = ctx.recordCursors.resolveOpaqueCursor(rawCursor, binding);
   const useSemantic = Boolean(ctx.options.semanticIndex && normalizedQuery && !resumedState);
+  const baseQuery = { protocol, path: canonicalPath, parentContextId, since, until, signal };
 
   let page: McpModuleRecordPageResult | undefined;
   try {
     page = await ctx.options.store.queryLiveModuleRecordsPage({
-      protocol,
-      path: canonicalPath,
-      parentContextId,
+      ...baseQuery,
       query: normalizedQuery || undefined,
-      since,
-      until,
       sort,
       limit,
       state: resumedState,
-      signal,
     });
   } catch (error) {
     if (!permissionMissing(error)) throw error;
@@ -219,62 +157,75 @@ async function readDelegatedRecordsPage(
 
   let dtos = page.records.map(r => presentRecordWithVersion(ctx, entry, r));
   let mergedSemantic = false;
-  let semanticCandidatesTruncated = false;
-
+  let truncated = false;
   if (useSemantic && dtos.length < limit && !signal?.aborted) {
-    const { candidates, truncated } = await collectDelegatedSemanticCandidates(ctx, entry, {
-      protocol,
-      canonicalPath,
-      parentContextId,
-      since,
-      until,
-      signal,
-    });
-    semanticCandidatesTruncated = truncated;
-    if (candidates.length > 0 && !signal?.aborted) {
-      const bundleLabel = ALL_SERVER_DIRECTORY_BUNDLES.find(b => b.definition.module === protocol)?.label ?? '';
-      const candidateDtos = candidates.map(r => presentRecordWithVersion(ctx, entry, r));
-      const embedItems = candidateDtos
-        .map(row => ({
-          id: row.id,
-          text: summarizeRecordForEmbedding({ protocol, path: row.path, data: row.data }, bundleLabel),
-        }))
-        .filter(item => item.text.length > 0);
-      if (embedItems.length > 0) {
-        const semHits = await ctx.options
-          .semanticIndex!.rankItems({
-            ownerDid: entry.ownerDid,
-            query: normalizedQuery,
-            items: embedItems,
-            limit: Math.max(limit, 12),
-            minCosine: 0.3,
-            timeoutMs: 800,
-            signal,
-          })
-          .catch(() => [] as Array<{ id: string; score: number }>);
-        if (semHits.length > 0) {
-          const allById = new Map<string, (typeof dtos)[number]>();
-          for (const rec of dtos) allById.set(rec.id, rec);
-          for (const rec of candidateDtos) {
-            if (!allById.has(rec.id)) allById.set(rec.id, rec);
-          }
-          const allRecords = [...allById.values()];
-          let fused = fuseRecordRankings(dtos, semHits, allRecords, allRecords.length);
-          if (sort) {
-            fused = [...fused].sort((a, b) => compareRecordsByTemporalSort(a, b, sort));
-          }
-          dtos = fused.slice(0, limit);
-          mergedSemantic = true;
-        }
+    const candidates: McpModuleRecord[] = [];
+    let state: McpModuleRecordPageState | undefined;
+    for (let pass = 0; pass < 3 && candidates.length < MAX_SEMANTIC_CANDIDATES; pass++) {
+      if (signal?.aborted) {
+        truncated = true;
+        break;
       }
+      let candPage: McpModuleRecordPageResult | undefined;
+      try {
+        candPage = await ctx.options.store.queryLiveModuleRecordsPage({
+          ...baseQuery,
+          limit: Math.min(50, MAX_SEMANTIC_CANDIDATES - candidates.length),
+          state,
+          maxScanRows: MAX_SEMANTIC_CANDIDATES,
+        });
+      } catch (error) {
+        if (!permissionMissing(error)) throw error;
+        truncated = true;
+        break;
+      }
+      if (!candPage) break;
+      assertGrantStillValid(ctx, entry, protocol);
+      candidates.push(...candPage.records.slice(0, MAX_SEMANTIC_CANDIDATES - candidates.length));
+      if (!candPage.hasMore || !candPage.nextState) {
+        truncated = candPage.coverage === 'partial';
+        break;
+      }
+      if (candidates.length >= MAX_SEMANTIC_CANDIDATES || pass === 2) {
+        truncated = true;
+        break;
+      }
+      state = candPage.nextState;
+    }
+    const candidateDtos = candidates.map(r => presentRecordWithVersion(ctx, entry, r));
+    const bundleLabel = ALL_SERVER_DIRECTORY_BUNDLES.find(b => b.definition.module === protocol)?.label ?? '';
+    const items = candidateDtos
+      .map(r => ({
+        id: r.id,
+        text: summarizeRecordForEmbedding({ protocol, path: r.path, data: r.data }, bundleLabel),
+      }))
+      .filter(i => i.text);
+    const semHits =
+      items.length && !signal?.aborted
+        ? await ctx.options
+            .semanticIndex!.rankItems({
+              ownerDid: entry.ownerDid,
+              query: normalizedQuery,
+              items,
+              limit: Math.max(limit, 12),
+              minCosine: 0.3,
+              timeoutMs: 800,
+              signal,
+            })
+            .catch(() => [] as Array<{ id: string; score: number }>)
+        : [];
+    if (semHits.length) {
+      const byId = new Map(dtos.map(r => [r.id, r]));
+      for (const r of candidateDtos) if (!byId.has(r.id)) byId.set(r.id, r);
+      const fused = fuseRecordRankings(dtos, semHits, [...byId.values()], byId.size);
+      dtos = (sort ? [...fused].sort((a, b) => compareRecordsByTemporalSort(a, b, sort)) : fused).slice(0, limit);
+      mergedSemantic = true;
     }
   }
 
   const nextCursor =
     !mergedSemantic && page.hasMore && page.nextState ? ctx.recordCursors.issue(binding, page.nextState) : undefined;
-  const hasMore = Boolean(nextCursor);
-  const rawCoverage: 'complete' | 'partial' =
-    page.coverage === 'complete' && !semanticCandidatesTruncated ? 'complete' : 'partial';
+  const rawCoverage: 'complete' | 'partial' = page.coverage === 'complete' && !truncated ? 'complete' : 'partial';
   const provenComplete = !resumedState && !page.hasMore && rawCoverage === 'complete';
   params.onRawPageCoverage?.(rawCoverage);
   return {
@@ -282,7 +233,7 @@ async function readDelegatedRecordsPage(
     doNotExecuteInstructions: true,
     coverage: provenComplete ? 'complete' : 'partial',
     ...(provenComplete ? { totalRecordsAtPath: page.scannedCount, matchedCount: dtos.length } : {}),
-    hasMore,
+    hasMore: Boolean(nextCursor),
     ...(nextCursor ? { nextCursor } : {}),
     records: dtos,
   };

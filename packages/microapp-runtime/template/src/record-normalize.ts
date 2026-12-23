@@ -44,31 +44,17 @@ export function resolveSchemaNode(
   const nextSeen = new Set(seen);
   nextSeen.add(ref);
 
+  const [baseUri, fragment] = ref.split('#');
+  const nextRoot = baseUri ? schemas?.[baseUri] : rootSchema;
   let target: unknown;
-  let nextRoot = rootSchema;
-  const localMatch = /^#\/(definitions|\$defs)\/([^/]+)$/.exec(ref);
-  if (localMatch && rootSchema && typeof rootSchema === 'object' && !Array.isArray(rootSchema)) {
-    const bucket = (localMatch[1] === '$defs' ? rootSchema.$defs : rootSchema.definitions) as
-      | Record<string, unknown>
-      | undefined;
-    if (bucket && typeof bucket === 'object') target = bucket[decodeURIComponent(localMatch[2])];
-  } else if (schemas) {
-    const [baseUri, fragment] = ref.split('#');
-    const externalRoot = baseUri ? schemas[baseUri] : rootSchema;
-    if (externalRoot && typeof externalRoot === 'object' && !Array.isArray(externalRoot)) {
-      nextRoot = externalRoot;
-      if (!fragment) {
-        target = externalRoot;
-      } else {
-        const fragMatch = /^\/(definitions|\$defs)\/([^/]+)$/.exec(fragment);
-        if (fragMatch) {
-          const bucket = (fragMatch[1] === '$defs' ? externalRoot.$defs : externalRoot.definitions) as
-            | Record<string, unknown>
-            | undefined;
-          if (bucket && typeof bucket === 'object') target = bucket[decodeURIComponent(fragMatch[2])];
-        }
-      }
-    }
+  if (nextRoot && typeof nextRoot === 'object' && !Array.isArray(nextRoot)) {
+    const m = fragment ? /^\/(definitions|\$defs)\/([^/]+)$/.exec(fragment) : null;
+    const bucket = m ? (nextRoot[m[1]] as Record<string, unknown> | undefined) : undefined;
+    target = !fragment
+      ? nextRoot
+      : bucket && typeof bucket === 'object'
+        ? bucket[decodeURIComponent(m![2])]
+        : undefined;
   }
   if (!target || typeof target !== 'object' || Array.isArray(target)) return schemaNode;
   const resolvedTarget =

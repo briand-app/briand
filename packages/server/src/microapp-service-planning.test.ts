@@ -1025,97 +1025,30 @@ test('Phase 3 conditional app prompt slices omit unused map/API bloat and preser
   }
 });
 
-test('planning preserves owner-approved pendingPlan across transient source probe failures and ignores empty keys', async () => {
-  const STOCKS = findModule('stock-watchlists')!.bundle.definition.module;
-  const env = await createMicroAppTestEnv({
-    prefix: 'pending-plan-probe',
-    approveModules: ['stock-watchlists'],
-    secret: 'pending-plan-probe-secret-min-32-bytes!',
-  });
-  let planCalls = 0;
-  let probeCalls = 0;
-  const dataSources = new AppDataSources({
-    secret: 'pending-plan-datasource-secret-32-bytes!',
-    dnsLookup: async () => [{ address: '93.184.216.34', family: 4 }],
-    transport: async () => {
-      probeCalls += 1;
-      if (probeCalls === 1) {
-        throw new Error('Transient upstream 503 during first probe');
-      }
-      return {
-        body: JSON.stringify({ symbol: 'AAPL', price: 215.5 }),
-        contentType: 'application/json',
-        corsDirect: true,
-      };
-    },
-  });
-  const inference: InferenceProvider = {
-    model: 'test-pending-plan',
-    run: async () => {
-      planCalls += 1;
-      return reply(
-        JSON.stringify({
-          name: 'Quote Tracker',
-          description: 'Track stock quotes.',
-          dataSources: [
-            {
-              id: 'quotes',
-              label: 'Public Quote Feed',
-              purpose: 'Fetch latest stock quotes',
-              url: 'https://quotes.example.com/v1/{symbol}',
-              format: 'json',
-              parameters: {
-                symbol: { module: STOCKS, path: 'watchlist/stock', field: 'symbol', sample: 'AAPL' },
-              },
-            },
-          ],
-          workflow: {
-            outcome: 'Display saved stocks alongside latest quotes.',
-            interactions: [
-              {
-                description: 'Inspect watchlists and stocks.',
-                uses: [
-                  { module: STOCKS, path: 'watchlist', operation: 'read' },
-                  { module: STOCKS, path: 'watchlist/stock', operation: 'read' },
-                ],
-              },
-            ],
-          },
-        }),
-      );
-    },
-    generate: async () => reply(JSON.stringify(minimalAppSource(STOCKS, 'watchlist'))),
+test('planning preserves owner-approved pendingPlan across transient source probe failures', async () => {
+  const S = findModule('stock-watchlists')!.bundle.definition.module;
+  const cfg = { prefix: 'pplan', approveModules: ['stock-watchlists'], secret: 'p'.repeat(32) };
+  const env = await createMicroAppTestEnv(cfg);
+  let [planCalls, probeCalls] = [0, 0];
+  const dnsLookup = async () => [{ address: '93.184.216.34', family: 4 as const }];
+  const transport = async () => {
+    if (++probeCalls === 1) throw new Error('Transient 503');
+    return { body: '{"symbol":"AAPL","price":215}', contentType: 'application/json', corsDirect: true };
   };
-  const workspace = env.createWorkspace({ inference, dataSources });
+  const dataSources = new AppDataSources({ secret: 'd'.repeat(32), dnsLookup, transport });
+  const plan = `{"name":"Quotes","description":"Quotes.","dataSources":[{"id":"q","label":"Q","purpose":"Q","url":"https://q.example.com/{s}","format":"json","parameters":{"s":{"module":"${S}","path":"watchlist/stock","field":"symbol","sample":"AAPL"}}}],"workflow":{"outcome":"Show quotes.","interactions":[{"description":"View.","uses":[{"module":"${S}","path":"watchlist","operation":"read"},{"module":"${S}","path":"watchlist/stock","operation":"read"}]}]}}`;
+  const run = async () => ((planCalls += 1), reply(plan));
+  const generate = async () => reply(JSON.stringify(minimalAppSource(S, 'watchlist')));
+  const ws = env.createWorkspace({ inference: { model: 'test-pplan', run, generate }, dataSources });
   try {
-    workspace.start();
-    const job = workspace.submit(
-      env.owner,
-      'apps.build',
-      {
-        modules: [STOCKS],
-        writeModules: [],
-        request: 'Build a stock tracker using live quotes.',
-        publish: false,
-      },
-      'pending-plan-transient-probe',
-    );
+    ws.start();
+    const input = { modules: [S], writeModules: [], request: 'Q', publish: false };
+    const job = ws.submit(env.owner, 'apps.build', input, 'p1');
     await until(env.ledger, env.owner, job.id, 'waiting_review');
-    const paused = env.ledger.get(env.owner, job.id);
-    const sharingApprovals = (paused?.result as { sharingApprovals?: string[] })?.sharingApprovals ?? [];
-    assert.equal(sharingApprovals.length, 1);
-    assert.equal(planCalls, 1);
-
-    // Owner approves sharing consent. First probe throws a transient error; second probe succeeds.
-    // Because pendingPlan stays intact until finalizePlannedManifest checkpoints it, LLM planning is NOT called again!
-    env.ledger.answer(env.owner, job.id, 'Allow sharing.', true);
+    assert.equal(((env.ledger.get(env.owner, job.id)?.result as any)?.sharingApprovals ?? []).length, 1);
+    env.ledger.answer(env.owner, job.id, 'Allow.', true);
     await until(env.ledger, env.owner, job.id, 'succeeded');
-    assert.equal(probeCalls, 2, 'probe should retry once after transient failure');
-    assert.equal(
-      planCalls,
-      1,
-      'LLM planning must NOT be re-invoked after transient probe failure on an owner-approved plan',
-    );
+    assert.deepEqual([probeCalls, planCalls], [2, 1]);
   } finally {
     await env.cleanup();
   }

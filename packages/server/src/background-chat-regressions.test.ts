@@ -6,12 +6,9 @@ import { findModule } from '@briand/shared/module-directory';
 import { NOTEBOOK_PROTOCOL_URI } from '@briand/shared/notebook-crdt';
 import { BRIAND_PROTOCOL_URI } from '@briand/shared/briand-protocol';
 import { JobExecutionError, JobWaitError } from './background-job-runner.js';
-import { sanitizeAssistantAttachmentRefs } from './chat/attachments.js';
 import { buildAppTools } from './chat/tools/apps.js';
-import { buildCodeSandboxTools } from './chat/tools/code-sandbox.js';
-import { buildNotebookTools } from './chat/tools/notebook.js';
 import { buildCompactRunRecord, buildTurnTrace, createTurnTraceTracker, handleTurnError } from './chat/trace.js';
-import type { ChatCheckpoint, ChatTurnContext } from './chat/types.js';
+import type { ChatCheckpoint } from './chat/types.js';
 import { LocalCodeSandboxRunner } from './code-sandbox.js';
 import { EntitlementError } from './entitlement-ledger.js';
 import { InferenceError } from './inference.js';
@@ -907,15 +904,33 @@ test('chat module_records/run_code scrub secrets, quickCapture skips passive cap
 test('Batch 1 chat correctness: authorizedModules prefetched, zombie state.saves cleaned, resumePendingSaves commits approved while waiting on others', async () => {
   const EVENTS = findModule('events')!.bundle.definition.module;
   const TASKS = findModule('tasks')!.bundle.definition.module;
+  const [PLACES, BILLS] = ['places', 'bills'].map(m => findModule(m)!.bundle.definition.module);
+  const pngB64 = 'iVBORw0KGgoAAAANSUhEUgAAAAEAAAABCAQAAAC1HAwCAAAAC0lEQVR42mP8/x8AAwMCAO+a3WQAAAAASUVORK5CYII=';
+  const png = Buffer.from(pngB64, 'base64');
   let seenAuthorizedModules: readonly string[] | undefined;
-  let mode: 'zombie' | 'multi_wait' = 'zombie';
+  let mode = 'zombie';
   let eventsAuthorized = false;
   let pass = 0;
+  let [seedEventId, updateRefOut, imgs]: [string, unknown, string[]] = ['', undefined, []];
+  let [failStatusLeft, statusCalls, memoryCalls, failTraceOnce, failSandbox] = [0, 0, 0, false, false];
+  const realSb = new LocalCodeSandboxRunner({ useBwrap: 'auto' });
+  const u1 = { promptTokens: 1, completionTokens: 1, totalTokens: 2 };
+  const imgRes = { bytes: new Uint8Array(png), mimeType: 'image/png' as const, model: 'i', usage: u1 };
+  const memJson = '{"memories":[{"content":"Prefers window seats","category":"preference","kind":"preference"}]}';
 
   const env = await createWorkspaceTestEnv({
     prefix: 'chat-b1-saves',
-    approveModules: ['events', 'tasks'],
+    approveModules: ['events', 'tasks', 'places'],
     executeBackgroundData: async (_owner, op, opts, fallback) => {
+      if (mode === 'retry_mem' && op.operation === 'status') {
+        if ((statusCalls++, failStatusLeft-- > 0)) throw new Error('Transient status');
+        const base = (await fallback(op, opts)) as BackgroundDataResult;
+        return { ...base, modules: [...(base.modules ?? []), NOTEBOOK_PROTOCOL_URI] };
+      }
+      if (mode === 'retry_mem' && op.operation === 'query' && op.module === NOTEBOOK_PROTOCOL_URI)
+        return { records: [] };
+      if (failTraceOnce && op.operation === 'commit' && op.path === 'trace' && op.data?.kind === 'assistant.turn')
+        return ((failTraceOnce = false), Promise.reject(new Error('Transient trace failure')));
       const res = (await fallback(op, opts)) as BackgroundDataResult;
       if (op.operation === 'status') {
         return {
@@ -925,12 +940,22 @@ test('Batch 1 chat correctness: authorizedModules prefetched, zombie state.saves
       }
       return res;
     },
+    workspace: {
+      codeSandbox: { run: (i, s) => (failSandbox ? Promise.reject(new Error('sandbox exploded')) : realSb.run(i, s)) },
+      imageGenerator: { model: 'i', generate: async () => imgRes },
+      attachmentAnalyzer: { analyze: async () => Promise.reject(new AttachmentAnalysisError('unsupported-media')) },
+    },
     inference: createStubInference({
       model: 'chat-b1-model',
+      generate: async r =>
+        generateResult(mode === 'retry_mem' && r.purpose === 'memory' ? (memoryCalls++, memJson) : '{"modules":[]}'),
       run: async input => {
         pass++;
         if (pass === 1) seenAuthorizedModules = input.authorizedModules;
-        const saveTool = input.tools!.find(t => t.definition.function.name === 'records_save')!;
+        const tool = (n: string) => input.tools!.find(t => t.definition.function.name === n)!;
+        const exec = async (n: string, a: Record<string, unknown>, id = n) =>
+          (await tool(n).execute(a, { signal: input.signal!, callId: id })).result as Record<string, unknown>;
+        const saveTool = tool('records_save');
         const ctx = { signal: new AbortController().signal, callId: `c-${pass}` };
         if (mode === 'zombie') {
           // Call records_save on a nested path with no parent (throws PARENT_RECORD_REQUIRED non-JobWaitError!)
@@ -965,6 +990,28 @@ test('Batch 1 chat correctness: authorizedModules prefetched, zombie state.saves
             { signal: new AbortController().signal, callId: 'c-tk' },
           );
           return inferenceResult('Staged both for review.', { model: 'chat-b1-model' });
+        }
+        if (mode === 'nb_read') assert.equal((await exec('notebook_read', {})).status, 'waiting_permission');
+        else if (mode === 'charts') {
+          for (const key of ['__proto__', 'constructor', 'prototype']) {
+            const a = { code: 'return 1;', collections: [{ key, module: WATCHLIST_MODULE, path: 'watchlist' }] };
+            assert.equal((await exec('run_code', a, key)).status, 'invalid_input');
+          }
+          const code = `writeChart('c1.svg',charts.bar({title:'A',labels:['x'],values:[1]}));writeChart('c2.svg',charts.bar({title:'B',labels:['y'],values:[2]}));writeFile('d1.csv','a\\n1');writeFile('d2.csv','b\\n2');return 1;`;
+          await exec('run_code', { purpose: 'Charts', code });
+          imgs = [];
+          for (const k of ['a', 'b', 'c']) imgs.push(String((await exec('generate_image', { prompt: k }, k)).status));
+        } else if (mode === 'bad_ref') {
+          await assert.rejects(() => exec('run_code', { code: 'return 1;', purpose: 'Crash' }), /sandbox exploded/);
+          const p = { recordId: `bafyreifake${'0'.repeat(48)}`, moduleUri: PLACES, modulePath: 'place' };
+          const updates = [{ recordId: seedEventId, data: { place: p } }];
+          updateRefOut = await exec('records_update', { module: EVENTS, path: 'event', updates });
+        } else if (mode === 'entitlement') {
+          assert.equal((await exec('module_records', { module: BILLS, path: 'bill' })).status, 'waiting_permission');
+          throw new EntitlementError('Daily credit limit reached.', 402, 'QUOTA_EXCEEDED');
+        } else if (mode === 'retry_mem') {
+          await assert.rejects(() => exec('notebook_read', {}, 'nb1'), /Transient status/);
+          assert.equal((await exec('notebook_read', {}, 'nb2')).status, 'ok');
         }
         return inferenceResult('All settled.', { model: 'chat-b1-model' });
       },
@@ -1024,6 +1071,43 @@ test('Batch 1 chat correctness: authorizedModules prefetched, zombie state.saves
     )!;
     await env.workspace.decideReviews(env.owner, [{ reviewId: evReview.reviewId, verdict: 'approved' }], 'approve-ev');
     await env.untilJob(j2.id, 'succeeded', 15_000);
+
+    // 3. P2 regressions: notebook read, sandbox/image cap/attachments, refs, 400 media, quota, status retry, memory cp.
+    const dwn = (raw: string) => env.dwn!.execute(JSON.parse(raw));
+    type St = 'succeeded' | 'failed' | 'waiting_permission';
+    const turn = (k: string, i: Record<string, unknown>, w: St = 'succeeded') =>
+      env.untilJob(
+        env.workspace.submit(env.owner, 'assistant.turn', { conversationKey: `conv-p2-chat-000${k}`, ...i }, k).id,
+        w,
+        20_000,
+      );
+    mode = 'nb_read';
+    const wNb = await turn('0', { text: 'Read my notebook.' }, 'waiting_permission');
+    const nbPerm = (wNb.result as Record<string, unknown>).permissionRequest;
+    assert.deepEqual(nbPerm, { modules: [NOTEBOOK_PROTOCOL_URI], access: 'read' });
+    mode = 'charts';
+    const d1 = await turn('1', { text: 'Chart my numbers and draw two golden dogs.' });
+    assert.deepEqual(imgs, ['ok', 'ok', 'limit_reached']);
+    const atts = (d1.result as { assistantMessage: { attachments?: unknown[] } }).assistantMessage.attachments ?? [];
+    assert.equal(atts.length, 6);
+    const ev = `{"operation":"commit","module":"${EVENTS}","path":"event","operationId":"p2-ev","data":{"title":"Sync","startsAt":"2026-12-22T10:00:00Z"}}`;
+    seedEventId = (await dwn(ev)).recordId!;
+    [mode, failSandbox] = ['bad_ref', true];
+    const d2 = await turn('2', { text: 'Update my Sync event location.' });
+    assert.equal((d2.progress?.steps ?? []).find(s => s.id === 'code-1')?.status, 'failed');
+    assert.equal((updateRefOut as { status: string }).status, 'invalid_records');
+    assert.match(JSON.stringify(updateRefOut), /place|does not exist/i);
+    const attJ = `{"operation":"write-attachment","operationId":"p2-att","filename":"c.png","mimeType":"image/png","data":"${pngB64}"}`;
+    const att = await dwn(attJ);
+    mode = 'bad_att';
+    const aRef = { recordId: att.recordId!, filename: 'c.png', mimeType: 'image/png', size: png.byteLength };
+    assert.equal((await turn('3', { text: 'What is this?', attachments: [aRef] })).attempts, 1);
+    mode = 'entitlement';
+    assert.equal((await turn('4', { text: 'Check my watchlist.' }, 'failed')).error?.code, 'QUOTA_EXCEEDED');
+    [mode, failStatusLeft, statusCalls, memoryCalls, failTraceOnce] = ['retry_mem', 2, 0, 0, true];
+    const d5 = await turn('5', { text: 'Remember that I prefer window seats on flights.' });
+    assert.ok(statusCalls >= 3);
+    assert.deepEqual([d5.attempts, memoryCalls], [2, 1]);
   } finally {
     await env.cleanup();
   }
@@ -1469,564 +1553,46 @@ test('Batch 1 records_save already_settled: excludes deletes, ignores generic-on
   }
 });
 
-test('P2 chat regressions: notebook_read requests read access, code-sandbox key/step guards, apps_list accessRequired & pruned buildJobId, assistant attachments >4, and deduplicated compact trace', async () => {
-  const owner = 'did:dht:chat-p2-unit-owner';
-
-  // 1. Post-Batch-1 follow-up: notebook_read requests access: 'read' (NOT 'write')!
-  const nbWaits: JobWaitError[] = [];
-  const nbCtx = {
-    owner,
-    input: { text: 'Read my notebook.', conversationKey: 'conv-p2-nb-00001' },
-    state: {},
-    waits: nbWaits,
-    getAccessStatus: async () => ({ modules: [] }),
-  } as unknown as ChatTurnContext;
-  const nbRead = buildNotebookTools(nbCtx).find(t => t.definition.function.name === 'notebook_read')!;
-  const nbRes = await nbRead.execute({}, { signal: new AbortController().signal, callId: 'nb-read-1' });
-  assert.equal((nbRes.result as { status: string }).status, 'waiting_permission');
-  assert.equal(nbWaits.length, 1);
-  assert.deepEqual((nbWaits[0]!.result as { permissionRequest: unknown }).permissionRequest, {
-    modules: [NOTEBOOK_PROTOCOL_URI],
-    access: 'read',
-  });
-
-  // 2. code-sandbox: rejects __proto__/constructor/prototype keys AND marks noteStep failed when sandbox.run throws!
-  const notedSteps: Array<{ id: string; label: string; status: string }> = [];
-  const codeCtx = {
-    owner,
-    input: { text: 'Analyze data.', conversationKey: 'conv-p2-code-0001' },
-    state: {},
-    waits: [],
-    options: {
-      codeSandbox: {
-        run: async () => {
-          throw new Error('sandbox exploded');
-        },
-      },
-    },
-    getDirectory: async () => [],
-    noteStep: (id: string, label: string, status: string) => notedSteps.push({ id, label, status }),
-  } as unknown as ChatTurnContext;
-  const runCode = buildCodeSandboxTools(codeCtx)[0]!;
-  for (const badKey of ['__proto__', 'constructor', 'prototype']) {
-    const protoRes = await runCode.execute(
-      {
-        code: 'return 1;',
-        collections: [{ key: badKey, module: WATCHLIST_MODULE, path: 'watchlist' }],
-      },
-      { signal: new AbortController().signal, callId: `code-key-${badKey}` },
-    );
-    assert.equal((protoRes.result as { status: string }).status, 'invalid_input', `must reject key ${badKey}`);
-  }
-  await assert.rejects(
-    () =>
-      runCode.execute(
-        { code: 'return 1;', purpose: 'Crash test' },
-        { signal: new AbortController().signal, callId: 'code-throw' },
-      ),
-    /sandbox exploded/,
-  );
-  assert.equal(notedSteps.at(-1)?.status, 'failed', 'noteStep must transition to failed when sandbox.run throws');
-
-  // 3. apps_list preserves accessRequired: true AND app_publish succeeds when app.buildJobId points to a pruned/missing job!
-  let submittedPublishInput: Record<string, unknown> | undefined;
-  const appCtx = {
-    owner,
-    input: { text: 'Please publish this app.', conversationKey: 'conv-p2-app-0001' },
-    state: {
-      conversation: { id: 'conv-p2-1', logicalId: 'conv-p2-app-0001', title: 'Publish', createdAt: '', updatedAt: '' },
-      userMessage: {
-        id: 'msg-p2-1',
-        logicalId: 'm1',
-        conversationId: 'conv-p2-1',
-        role: 'user',
-        content: 'Please publish this app.',
-        createdAt: '',
-      },
-    },
-    context: { lease: { job: { id: 'job-p2-app', origin: { channel: 'chat' } } } },
-    persist() {},
-    workspace: {
-      apps: async () => ({
-        accessRequired: true,
-        apps: [
-          {
-            appId: 'app-1',
-            name: 'Tracker',
-            currentVersion: 'v1',
-            buildJobId: 'job-pruned-missing',
-          },
-        ],
-      }),
-      coordinator: {
-        jobs: {
-          get: () => {
-            throw new Error('Job not found');
-          },
-        },
-      },
-      submit: (_owner: string, _kind: string, input: Record<string, unknown>) => {
-        submittedPublishInput = input;
-        return { id: 'job-pub-1', status: 'queued' };
-      },
-    },
-  } as unknown as ChatTurnContext;
-  const appTools = buildAppTools(appCtx);
-  const listOut = (
-    await appTools
-      .find(t => t.definition.function.name === 'apps_list')!
-      .execute({}, { signal: new AbortController().signal, callId: 'al-1' })
-  ).result as { accessRequired?: boolean };
-  assert.equal(listOut.accessRequired, true, 'apps_list must preserve accessRequired: true');
-  const pubOut = (
-    await appTools
-      .find(t => t.definition.function.name === 'app_publish')!
-      .execute({ appId: 'app-1', versionId: 'v1' }, { signal: new AbortController().signal, callId: 'ap-1' })
-  ).result as { status: string; jobId?: string };
-  assert.equal(pubOut.status, 'queued');
-  assert.equal(
-    (submittedPublishInput?.context as { buildJobId?: string } | undefined)?.buildJobId,
-    undefined,
-    'pruned buildJobId must not be attached',
-  );
-
-  // 4. sanitizeAssistantAttachmentRefs preserves up to 16 generated attachments without truncating files 5–16!
-  const sixRefs = Array.from({ length: 6 }, (_, i) => ({
-    recordId: `att-rec-${i + 1}`,
-    filename: `chart-${i + 1}.png`,
-    mimeType: 'image/png',
-    size: 1024,
-  }));
-  assert.equal(sanitizeAssistantAttachmentRefs(sixRefs).length, 6, 'files 5-16 must not be truncated');
-
-  // 5. buildTurnTrace + buildCompactRunRecord deduplicate rounds/toolRuns/reasoningDetails and strip heavy fields from job.result.run!
-  const sampleRounds = [
-    {
-      round: 1,
-      phase: 'research' as const,
-      model: 'test-model',
-      finishReason: 'tool_calls',
-      durationMs: 120,
-      usage: { promptTokens: 10, completionTokens: 10, totalTokens: 20 },
-      assistantText: 'Verbose intermediate text '.repeat(50),
-      reasoningDetails: [{ type: 'reasoning.text', text: 'Thinking' }],
-      toolCalls: [{ id: 'tc-1', name: 'module_records', arguments: '{"module":"events"}' }],
-      toolRuns: [
-        {
-          id: 'tc-1',
-          name: 'module_records',
-          status: 'completed' as const,
-          arguments: { module: 'events' },
-          result: { bulkyPayload: 'X'.repeat(4_000) },
-        },
-      ],
-      subagents: [],
-    },
-  ];
-  const traceState: ChatCheckpoint = {
-    conversation: { id: 'conv-trace-1', data: { logicalId: 'conv-trace-1', title: 'Trace' } },
-    systemPrompt: 'HUGE SYSTEM PROMPT '.repeat(200),
-    saves: {
-      s1: {
-        input: { source: 'site', sourceId: 's1', text: 't', candidates: [] },
-        outcome: { result: { saved: true } },
-      },
-    },
-    attachments: sixRefs,
-    passes: [
-      {
-        pass: 1,
-        startedAt: '2026-12-01T00:00:00Z',
-        endedAt: '2026-12-01T00:00:01Z',
-        durationMs: 1000,
-        status: 'completed',
-        model: 'test-model',
-        rounds: sampleRounds,
-        toolRuns: sampleRounds[0]!.toolRuns,
-        reasoningDetails: sampleRounds[0]!.reasoningDetails,
-      },
-    ],
-    answer: {
-      content: 'Done.',
-      model: 'test-model',
-      finishReason: 'stop',
-      durationMs: 1000,
-      generationIds: ['gen-trace-1'],
-      usage: { promptTokens: 10, completionTokens: 10, totalTokens: 20 },
-      reasoningDetails: sampleRounds[0]!.reasoningDetails,
-      toolRuns: sampleRounds[0]!.toolRuns,
-      rounds: sampleRounds,
-      sources: [],
-    },
-  };
-  const fullTrace = buildTurnTrace({
-    jobId: 'job-trace-1',
-    createdAt: '2026-12-01T00:00:00Z',
-    input: { text: 'Test', conversationKey: 'conv-trace-000001' },
-    state: traceState,
-    passRecorded: true,
-    status: 'completed',
-  });
-  assert.equal(fullTrace.rounds?.length, 1);
-  assert.equal(fullTrace.toolRuns, undefined, 'canonical rounds omits duplicate top-level toolRuns');
-  assert.equal(fullTrace.reasoningDetails, undefined, 'canonical rounds omits duplicate top-level reasoningDetails');
-  assert.equal(fullTrace.passes?.[0]?.rounds, undefined, 'single-pass trace omits duplicate passes[0].rounds');
-  const compact = buildCompactRunRecord(fullTrace, { id: 'trace-rec-1', chunked: false }) as Record<string, unknown>;
-  assert.equal(compact.systemPrompt, undefined);
-  assert.equal(compact.saves, undefined);
-  assert.equal(compact.attachments, undefined);
-  assert.equal((compact.rounds as Array<{ toolRuns: Array<{ result?: unknown }> }>)[0]?.toolRuns[0]?.result, undefined);
-  assert.ok(
-    JSON.stringify(compact).length < JSON.stringify(fullTrace).length * 0.45,
-    'compact run cuts payload dramatically',
-  );
-
-  // 6. handleTurnError uses cleanupCheckpoint/cleanupSignal on deadline expiry and counts timeoutRetries independently of wait/resume passes!
-  let usedCleanupCheckpoint = false;
-  let usedCleanupSignal = false;
-  const cleanupCtrl = new AbortController();
-  const errState: ChatCheckpoint = {
-    conversation: traceState.conversation,
-    // Already had 2 prior wait/resume passes — first timeout must STILL retry!
-    passes: [
-      {
-        pass: 1,
-        startedAt: '2026-12-01T00:00:00Z',
-        endedAt: '2026-12-01T00:00:01Z',
-        durationMs: 1000,
-        status: 'waiting_permission',
-      },
-      {
-        pass: 2,
-        startedAt: '2026-12-01T00:00:02Z',
-        endedAt: '2026-12-01T00:00:03Z',
-        durationMs: 1000,
-        status: 'waiting_review',
-      },
-    ],
-  };
-  const errTracker = createTurnTraceTracker(
-    'job-err-1',
-    '2026-12-01T00:00:00Z',
-    { text: 'Hi', conversationKey: 'conv-err-00000001' },
-    errState,
-  );
-  await assert.rejects(
-    () =>
-      handleTurnError(
-        {
-          capture: {
-            upsertModule: async (
-              _owner: string,
-              _module: string,
-              _path: string,
-              _key: string,
-              _data: Record<string, unknown>,
-              _opId: string,
-              ctx?: { signal?: AbortSignal },
-            ) => {
-              if (ctx?.signal === cleanupCtrl.signal) usedCleanupSignal = true;
-              return 'tr-err-1';
-            },
-          },
-        } as never,
-        {
-          owner,
-          context: {
-            lease: { job: { id: 'job-err-1', createdAt: '2026-12-01T00:00:00Z' }, ownerDid: owner, generation: 1 },
-            signal: AbortSignal.abort(),
-            cleanupSignal: cleanupCtrl.signal,
-            deadlineExceeded: () => true,
-            assertActive() {
-              throw new Error('should use assertLeaseActive');
-            },
-            assertLeaseActive() {},
-            checkpoint() {
-              throw new Error('should use cleanupCheckpoint');
-            },
-            cleanupCheckpoint() {
-              usedCleanupCheckpoint = true;
-            },
-          } as never,
-          state: errState,
-          persist() {
-            throw new Error('should use cleanupCheckpoint on deadline expiry');
-          },
-          trace: errTracker,
-        },
-        new InferenceError('Timed out', 408, 'INFERENCE_TIMEOUT'),
-      ),
-    (err: unknown) => err instanceof JobExecutionError && err.code === 'JOB_TIMED_OUT' && err.retryable === true,
-  );
-  assert.equal(usedCleanupCheckpoint, true);
-  assert.equal(usedCleanupSignal, true);
-  assert.equal(errState.timeoutRetries, 1);
-});
-
-test('P2 chat integration: run_code charts keep generate_image cap separate & preserve >4 attachments, records_update validates refs, 400 AttachmentAnalysisError fails gracefully, EntitlementError beats waits, accessStatus recovers, and postTurnMemoryDone persists before trace', async () => {
-  const EVENTS = findModule('events')!.bundle.definition.module;
-  const PLACES = findModule('places')!.bundle.definition.module;
-  const BILLS = findModule('bills')!.bundle.definition.module;
-  const png = Buffer.from(
-    'iVBORw0KGgoAAAANSUhEUgAAAAEAAAABCAQAAAC1HAwCAAAAC0lEQVR42mP8/x8AAwMCAO+a3WQAAAAASUVORK5CYII=',
-    'base64',
-  );
-  let scenario:
-    | 'charts_and_images'
-    | 'update_bad_ref'
-    | 'bad_attachment_400'
-    | 'entitlement_over_wait'
-    | 'access_retry_and_memory_checkpoint' = 'charts_and_images';
-  let seedEventId = '';
-  let updateRefOutcome: unknown;
-  let imgGenResults: Array<{ status: string }> = [];
-  let failStatusRemaining = 0;
-  let statusCallsInScenario5 = 0;
-  let failTraceOnce = false;
-  let memoryExtractCalls = 0;
-
-  const env = await createWorkspaceTestEnv({
-    prefix: 'chat-p2-int',
-    approveModules: ['events', 'places'],
-    inference: createStubInference({
-      model: 'chat-p2-model',
-      generate: async req => {
-        if (req.purpose === 'memory') {
-          memoryExtractCalls += 1;
-          return generateResult(
-            JSON.stringify({
-              memories: [{ content: 'Prefers window seats on flights', category: 'preference', kind: 'preference' }],
-            }),
-          );
-        }
-        return generateResult('{"modules":[]}');
-      },
-      run: async input => {
-        const ctx = { signal: input.signal!, callId: `p2-${scenario}` };
-        if (scenario === 'charts_and_images') {
-          const runCodeTool = input.tools!.find(t => t.definition.function.name === 'run_code')!;
-          const genImgTool = input.tools!.find(t => t.definition.function.name === 'generate_image')!;
-          // Emit 4 sandbox files (2 PNG charts + 2 CSVs), then generate 2 images -> total 6 attachments, AND neither image hits limit_reached!
-          await runCodeTool.execute(
-            {
-              purpose: 'Render charts and exports',
-              code: `
-                writeChart('c1.svg', charts.bar({ title: 'A', labels: ['x'], values: [1] }));
-                writeChart('c2.svg', charts.bar({ title: 'B', labels: ['y'], values: [2] }));
-                writeFile('d1.csv', 'a,b\\n1,2\\n');
-                writeFile('d2.csv', 'c,d\\n3,4\\n');
-                return { ok: true };
-              `,
-            },
-            ctx,
-          );
-          const i1 = await genImgTool.execute({ prompt: 'Golden dog #1' }, { signal: input.signal!, callId: 'img-a' });
-          const i2 = await genImgTool.execute({ prompt: 'Golden dog #2' }, { signal: input.signal!, callId: 'img-b' });
-          const i3 = await genImgTool.execute({ prompt: 'Golden dog #3' }, { signal: input.signal!, callId: 'img-c' });
-          imgGenResults = [i1.result, i2.result, i3.result] as Array<{ status: string }>;
-          return inferenceResult('Generated charts, exports, and two illustrations.', { model: 'chat-p2-model' });
-        }
-        if (scenario === 'update_bad_ref') {
-          const updTool = input.tools!.find(t => t.definition.function.name === 'records_update')!;
-          const out = await updTool.execute(
-            {
-              module: EVENTS,
-              path: 'event',
-              updates: [
-                {
-                  recordId: seedEventId,
-                  data: {
-                    place: {
-                      recordId: 'bafyreifakefabricatedplace00000000000000000000000000000',
-                      moduleUri: PLACES,
-                      modulePath: 'place',
-                    },
-                  },
-                },
-              ],
-            },
-            ctx,
-          );
-          updateRefOutcome = out.result;
-          return inferenceResult('Reported broken reference.', { model: 'chat-p2-model' });
-        }
-        if (scenario === 'bad_attachment_400') {
-          return inferenceResult('Could not read the unsupported attachment, but handled your message.', {
-            model: 'chat-p2-model',
-          });
-        }
-        if (scenario === 'entitlement_over_wait') {
-          const readTool = input.tools!.find(t => t.definition.function.name === 'module_records')!;
-          // Record a permission wait on unauthorized Bills first, then throw EntitlementError from inference!
-          const waitRes = await readTool.execute({ module: BILLS, path: 'bill' }, ctx);
-          assert.equal((waitRes.result as { status: string }).status, 'waiting_permission');
-          throw new EntitlementError('Daily credit limit reached.', 402, 'QUOTA_EXCEEDED');
-        }
-        if (scenario === 'access_retry_and_memory_checkpoint') {
-          const nbRead = input.tools!.find(t => t.definition.function.name === 'notebook_read')!;
-          // First getAccessStatus call fails transiently; second succeeds cleanly after accessStatusPromise clears!
-          await assert.rejects(
-            () => nbRead.execute({}, { signal: input.signal!, callId: 'acc-1' }),
-            /Transient worker status hiccup/,
-          );
-          const second = await nbRead.execute({}, { signal: input.signal!, callId: 'acc-2' });
-          assert.equal((second.result as { status: string }).status, 'ok');
-          return inferenceResult('Remembered your seat preference.', { model: 'chat-p2-model' });
-        }
-        return inferenceResult('Done.', { model: 'chat-p2-model' });
-      },
-    }),
-    executeBackgroundData: async (_owner, op, options, fallback) => {
-      if (scenario === 'access_retry_and_memory_checkpoint' && op.operation === 'status') {
-        statusCallsInScenario5 += 1;
-        if (failStatusRemaining > 0) {
-          failStatusRemaining -= 1;
-          throw new Error('Transient worker status hiccup');
-        }
-        const base = (await fallback(op, options)) as BackgroundDataResult;
-        return { ...base, modules: [...(base.modules ?? []), NOTEBOOK_PROTOCOL_URI] };
-      }
-      if (
-        scenario === 'access_retry_and_memory_checkpoint' &&
-        op.operation === 'query' &&
-        op.module === NOTEBOOK_PROTOCOL_URI
-      ) {
-        return { records: [] };
-      }
-      if (
-        failTraceOnce &&
-        op.operation === 'commit' &&
-        op.module === BRIAND_PROTOCOL_URI &&
-        op.path === 'trace' &&
-        op.data?.kind === 'assistant.turn'
-      ) {
-        failTraceOnce = false;
-        throw new Error('Transient trace commit failure');
-      }
-      return fallback(op, options);
-    },
-    workspace: {
-      codeSandbox: new LocalCodeSandboxRunner({ useBwrap: 'auto' }),
-      imageGenerator: {
-        model: 'test-img',
-        generate: async () => ({
-          bytes: new Uint8Array(png),
-          mimeType: 'image/png',
-          model: 'test-img',
-          usage: { promptTokens: 1, completionTokens: 1, totalTokens: 2 },
-        }),
-      },
-      attachmentAnalyzer: {
-        analyze: async () => {
-          throw new AttachmentAnalysisError('unsupported-media');
-        },
-      },
-    },
-  });
-
-  try {
-    env.workspace.start();
-
-    // 1. run_code charts don't consume generate_image's 2-image cap AND all 6 attachments survive without truncation!
-    scenario = 'charts_and_images';
-    const j1 = env.workspace.submit(
-      env.owner,
-      'assistant.turn',
-      { text: 'Chart my numbers and draw two golden dogs.', conversationKey: 'conv-p2-int-00001' },
-      'p2-int-1',
-    );
-    const done1 = await env.untilJob(j1.id, 'succeeded', 20_000);
-    assert.deepEqual(
-      imgGenResults.map(r => r.status),
-      ['ok', 'ok', 'limit_reached'],
-      'run_code charts must not consume generate_image 2-image cap',
-    );
-    const atts1 =
-      (done1.result as { assistantMessage: { attachments?: unknown[] } }).assistantMessage.attachments ?? [];
-    assert.equal(
-      atts1.length,
-      6,
-      'all 6 assistant attachments (4 code outputs + 2 images) preserved without truncating 5-16',
-    );
-
-    // 2. records_update validates RecordReferences and returns CAPTURE_INVALID_REFERENCE cleanly
-    const seededEvent = await env.dwn!.execute({
-      operation: 'commit',
-      module: EVENTS,
-      path: 'event',
-      operationId: 'p2-seed-ev-ref',
-      data: { title: 'Design Sync', startsAt: '2026-12-22T10:00:00Z' },
-    });
-    seedEventId = seededEvent.recordId!;
-    scenario = 'update_bad_ref';
-    const j2 = env.workspace.submit(
-      env.owner,
-      'assistant.turn',
-      { text: 'Update my Design Sync event location reference.', conversationKey: 'conv-p2-int-00002' },
-      'p2-int-2',
-    );
-    await env.untilJob(j2.id, 'succeeded', 15_000);
-    assert.equal((updateRefOutcome as { status: string }).status, 'invalid_records');
-    assert.match(JSON.stringify(updateRefOutcome), /place|does not exist/i);
-
-    // 3. 400 AttachmentAnalysisError marks attachment unsupported/failed cleanly in 1 attempt without failing the turn
-    const badUpload = await env.dwn!.execute({
-      operation: 'write-attachment',
-      operationId: 'p2-bad-att-400',
-      filename: 'corrupt.png',
-      mimeType: 'image/png',
-      data: png.toString('base64'),
-    });
-    scenario = 'bad_attachment_400';
-    const j3 = env.workspace.submit(
-      env.owner,
-      'assistant.turn',
-      {
-        text: 'What is in this file?',
-        conversationKey: 'conv-p2-int-00003',
-        attachments: [
-          { recordId: badUpload.recordId!, filename: 'corrupt.png', mimeType: 'image/png', size: png.byteLength },
-        ],
-      },
-      'p2-int-3',
-    );
-    const done3 = await env.untilJob(j3.id, 'succeeded', 15_000);
-    assert.equal(done3.attempts, 1, '400 AttachmentAnalysisError must not trigger 3x retries or fail the turn');
-
-    // 4. EntitlementError is preserved (fails job) instead of being masked by an earlier wait
-    scenario = 'entitlement_over_wait';
-    const j4 = env.workspace.submit(
-      env.owner,
-      'assistant.turn',
-      { text: 'Check my watchlist.', conversationKey: 'conv-p2-int-00004' },
-      'p2-int-4',
-    );
-    const failed4 = await env.untilJob(j4.id, 'failed', 15_000);
-    assert.equal(failed4.error?.code, 'QUOTA_EXCEEDED', 'EntitlementError must never be masked by ctx.waits');
-
-    // 5. accessStatusPromise clears on rejection so subsequent call succeeds, AND postTurnMemoryDone persists before writeTrace!
-    scenario = 'access_retry_and_memory_checkpoint';
-    // Fail call #1 (prefetch in loadInferenceContext) and call #2 (first notebook_read getAccessStatus), then succeed on call #3!
-    failStatusRemaining = 2;
-    statusCallsInScenario5 = 0;
-    failTraceOnce = true;
-    memoryExtractCalls = 0;
-    const j5 = env.workspace.submit(
-      env.owner,
-      'assistant.turn',
-      { text: 'Remember that I prefer window seats on flights.', conversationKey: 'conv-p2-int-00005' },
-      'p2-int-5',
-    );
-    const done5 = await env.untilJob(j5.id, 'succeeded', 20_000);
-    assert.equal(done5.status, 'succeeded');
-    assert.ok(statusCallsInScenario5 >= 3, 'accessStatusPromise cleared after transient rejection and retried cleanly');
-    assert.equal(done5.attempts, 2, 'transient writeTrace error retried on attempt 2');
-    assert.equal(
-      memoryExtractCalls,
-      1,
-      'postTurnMemoryDone persisted before writeTrace prevents duplicate memory extraction on retry',
-    );
-  } finally {
-    await env.cleanup();
-  }
+test('P2 chat unit regressions: apps_list/publish, deduplicated compact trace, and handleTurnError deadline cleanup', async () => {
+  const [owner, j, ts, ctrl] = ['did:dht:chat-p2-unit', JSON.parse, '2026-12-01T00:00:00Z', new AbortController()];
+  let pubIn: Record<string, unknown> | undefined;
+  const appIn =
+    '{"owner":"did:dht:chat-p2-unit","input":{"text":"Please publish this app.","conversationKey":"conv-p2-app-0001"},"waits":[],"state":{"conversation":{"id":"c1","data":{}},"userMessage":{"id":"m1","data":{}}},"context":{"lease":{"job":{"id":"j-app","origin":{"channel":"chat"}}}}}';
+  const apps = j('{"accessRequired":true,"apps":[{"appId":"a1","name":"T","currentVersion":"v1","buildJobId":"p"}]}');
+  const submit = (_o: string, _k: string, i: Record<string, unknown>) => ((pubIn = i), { id: 'p1', status: 'queued' });
+  const wsApps = { apps: async () => apps, coordinator: { jobs: { get: assert.fail } }, submit };
+  const appTools = buildAppTools({ ...j(appIn), persist() {}, workspace: wsApps } as never);
+  const runT = async (n: string, a: Record<string, unknown> = {}) =>
+    (await appTools.find(x => x.definition.function.name === n)!.execute(a, { signal: ctrl.signal, callId: n }))
+      .result as Record<string, unknown>;
+  assert.equal((await runT('apps_list')).accessRequired, true);
+  assert.equal((await runT('app_publish', { appId: 'a1', versionId: 'v1' })).status, 'queued');
+  assert.equal((pubIn?.context as { buildJobId?: string } | undefined)?.buildJobId, undefined);
+  const trRaw = `{"conversation":{"id":"c-tr","data":{"logicalId":"c-tr","title":"T"}},"systemPrompt":"${'H'.repeat(2000)}","attachments":[{"recordId":"a1","filename":"c.png","mimeType":"image/png","size":1024}],"saves":{"s1":{"input":{"source":"site","sourceId":"s1","text":"t","candidates":[]},"outcome":{"result":{"saved":true}}}},"passes":[{"pass":1,"startedAt":"${ts}","endedAt":"${ts}","durationMs":1000,"status":"completed","model":"m","rounds":[{"round":1,"phase":"research","model":"m","finishReason":"tool_calls","durationMs":120,"usage":{"promptTokens":10,"completionTokens":10,"totalTokens":20},"assistantText":"${'V'.repeat(400)}","reasoningDetails":[{"type":"reasoning.text","text":"T"}],"toolCalls":[{"id":"t1","name":"module_records","arguments":"{}"}],"toolRuns":[{"id":"t1","name":"module_records","status":"completed","arguments":{"module":"events"},"result":{"bulky":"${'X'.repeat(4000)}"}}],"subagents":[]}]}],"answer":{"content":"Done.","model":"m","finishReason":"stop","durationMs":1000,"generationIds":["g1"],"usage":{"promptTokens":10,"completionTokens":10,"totalTokens":20},"sources":[]}}`;
+  const trState: ChatCheckpoint = j(trRaw);
+  const rd = trState.passes![0]!.rounds![0]!;
+  Object.assign(trState.passes![0]!, { toolRuns: rd.toolRuns, reasoningDetails: rd.reasoningDetails });
+  Object.assign(trState.answer!, { toolRuns: rd.toolRuns, reasoningDetails: rd.reasoningDetails, rounds: [rd] });
+  const m = { jobId: 'j', createdAt: ts, input: { text: 'T', conversationKey: 'c' }, passRecorded: true };
+  const full = buildTurnTrace({ ...m, status: 'completed', state: trState });
+  const compact = buildCompactRunRecord(full, { id: 'tr-1', chunked: false }) as Record<string, unknown>;
+  const tr0 = (compact.rounds as Array<{ toolRuns: Array<{ result?: unknown }> }>)[0]?.toolRuns[0]?.result;
+  assert.equal(full.rounds?.length, 1);
+  assert.ok([full.toolRuns, full.reasoningDetails, full.passes?.[0]?.rounds].every(v => v === undefined));
+  assert.ok([compact.systemPrompt, compact.saves, compact.attachments, tr0].every(v => v === undefined));
+  assert.ok(JSON.stringify(compact).length < JSON.stringify(full).length * 0.45);
+  let [usedCp, usedSig] = [false, false];
+  const eRaw = `{"conversation":{"id":"c-tr","data":{}},"passes":[{"pass":1,"startedAt":"${ts}","endedAt":"${ts}","durationMs":1,"status":"waiting_permission"},{"pass":2,"startedAt":"${ts}","endedAt":"${ts}","durationMs":1,"status":"waiting_review"}]}`;
+  const errState: ChatCheckpoint = j(eRaw);
+  const lease = j(`{"job":{"id":"j-e","createdAt":"${ts}"},"ownerDid":"${owner}","generation":1}`);
+  const dCtx = { lease, signal: AbortSignal.abort(), cleanupSignal: ctrl.signal, deadlineExceeded: () => true };
+  Object.assign(dCtx, { assertActive: assert.fail, assertLeaseActive() {}, checkpoint: assert.fail });
+  Object.assign(dCtx, { cleanupCheckpoint: () => (usedCp = true) });
+  const um = async (...a: unknown[]) => ((usedSig ||= (a[6] as { signal?: unknown })?.signal === ctrl.signal), 'tr');
+  const trace = createTurnTraceTracker('j-e', ts, { text: 'Hi', conversationKey: 'conv-p2-err-0001' }, errState);
+  const sess = { owner, state: errState, trace, persist: assert.fail, context: dCtx as never };
+  const err = new InferenceError('Timed out', 408, 'INFERENCE_TIMEOUT');
+  const isTo = (e: unknown) => e instanceof JobExecutionError && e.code === 'JOB_TIMED_OUT' && e.retryable === true;
+  await assert.rejects(() => handleTurnError({ capture: { upsertModule: um } } as never, sess, err), isTo);
+  assert.deepEqual([usedCp, usedSig, errState.timeoutRetries], [true, true, 1]);
 });

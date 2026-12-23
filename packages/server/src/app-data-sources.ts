@@ -84,10 +84,51 @@ interface AppDataSourcesOptions {
   now?: () => number;
 }
 
-interface PendingSourceFetch {
-  promise: Promise<AppDataSourceResult>;
-  controller: AbortController;
-  callers: number;
+export type CoalescedEntry<T> = { promise: Promise<T>; controller: AbortController; callers: number };
+
+export async function coalesceAbortable<T>(
+  pending: Map<string, CoalescedEntry<T>>,
+  key: string,
+  start: (signal: AbortSignal) => Promise<T>,
+  callerSignal?: AbortSignal,
+  makeAbortError: (reason: unknown) => unknown = r => r ?? new DOMException('The operation was aborted.', 'AbortError'),
+): Promise<T> {
+  if (callerSignal?.aborted) throw makeAbortError(callerSignal.reason);
+  let entry = pending.get(key);
+  if (!entry || entry.controller.signal.aborted) {
+    const controller = new AbortController();
+    const created: CoalescedEntry<T> = { controller, callers: 0, promise: undefined! };
+    created.promise = start(controller.signal).finally(() => {
+      if (pending.get(key) === created) pending.delete(key);
+    });
+    created.promise.catch(() => {});
+    pending.set(key, (entry = created));
+  }
+  entry.callers += 1;
+  let released = false;
+  const release = (aborted: boolean) => {
+    if (released) return;
+    released = true;
+    if (--entry.callers === 0 && aborted) {
+      if (pending.get(key) === entry) pending.delete(key);
+      entry.controller.abort(callerSignal?.reason);
+    }
+  };
+  let onAbort: (() => void) | undefined;
+  try {
+    if (!callerSignal) return await entry.promise;
+    return await new Promise<T>((resolve, reject) => {
+      onAbort = () => {
+        release(true);
+        reject(makeAbortError(callerSignal.reason));
+      };
+      callerSignal.addEventListener('abort', onAbort, { once: true });
+      entry.promise.then(resolve, reject);
+    });
+  } finally {
+    if (onAbort) callerSignal?.removeEventListener('abort', onAbort);
+    release(false);
+  }
 }
 /** General public-data capability, not a finance integration. The agent chooses
  * sources, probes them, and binds explicit public lookup fields. Browser apps
@@ -96,7 +137,7 @@ export class AppDataSources {
   private readonly secret: Buffer;
   private readonly now: () => number;
   private readonly cache = new Map<string, { result: AppDataSourceResult; expiresAt: number }>();
-  private readonly pending = new Map<string, PendingSourceFetch>();
+  private readonly pending = new Map<string, CoalescedEntry<AppDataSourceResult>>();
   private readonly queue: Array<{ resolve: () => void; reject: (err: Error) => void }> = [];
   private active = 0;
   private windowStart = 0;
@@ -191,16 +232,10 @@ export class AppDataSources {
     const cached = this.cache.get(key);
     if (cached && cached.expiresAt > this.now()) return cached.result;
 
-    let entry = this.pending.get(key);
-    if (!entry || entry.controller.signal.aborted) {
-      const controller = new AbortController();
-      const sharedSignal = controller.signal;
-      const created: PendingSourceFetch = {
-        controller,
-        callers: 0,
-        promise: undefined!,
-      };
-      created.promise = (async () => {
+    return coalesceAbortable(
+      this.pending,
+      key,
+      async sharedSignal => {
         await this.acquireSlot(sharedSignal);
         try {
           if (this.now() - this.windowStart > 60_000) {
@@ -246,61 +281,10 @@ export class AppDataSources {
         } finally {
           this.releaseSlot();
         }
-      })().finally(() => {
-        if (this.pending.get(key) === created) this.pending.delete(key);
-      });
-      created.promise.catch(() => {});
-      this.pending.set(key, created);
-      entry = created;
-    }
-
-    entry.callers += 1;
-    let released = false;
-    const releaseCaller = (aborted: boolean) => {
-      if (released) return;
-      released = true;
-      entry.callers -= 1;
-      if (aborted && entry.callers === 0) {
-        if (this.pending.get(key) === entry) this.pending.delete(key);
-        entry.controller.abort();
-      }
-    };
-
-    if (!signal) {
-      try {
-        return await entry.promise;
-      } finally {
-        releaseCaller(false);
-      }
-    }
-
-    return await new Promise<AppDataSourceResult>((resolve, reject) => {
-      const cleanup = () => {
-        signal.removeEventListener('abort', onAbort);
-      };
-      const onAbort = () => {
-        cleanup();
-        releaseCaller(true);
-        reject(new AppSourceError('The source request was cancelled.', 499));
-      };
-      if (signal.aborted) {
-        onAbort();
-        return;
-      }
-      signal.addEventListener('abort', onAbort, { once: true });
-      entry.promise.then(
-        value => {
-          cleanup();
-          releaseCaller(false);
-          resolve(value);
-        },
-        error => {
-          cleanup();
-          releaseCaller(false);
-          reject(error);
-        },
-      );
-    });
+      },
+      signal,
+      () => new AppSourceError('The source request was cancelled.', 499),
+    );
   }
   private fetchPinned(
     url: URL,

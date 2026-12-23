@@ -209,6 +209,15 @@ test('isExplicitSaveRequest and requestedAppChange distinguish explicit save com
   assert.equal(requestedAppChange("Don't build an interactive map", false, true), false);
   assert.equal(requestedAppChange('Show me it', false, true), false);
   assert.equal(requestedAppChange('Revise the filters', true, true), true);
+  assert.equal(
+    requestedAppChange('Build an expense tracker app without making duplicate entries.', false, false),
+    true,
+  );
+  assert.equal(requestedAppChange("Create a budget app, don't make it cluttered.", false, false), true);
+  assert.equal(requestedAppChange('Show me my events and then build me an interactive calendar.', false, false), true);
+  assert.equal(requestedAppChange('Give me a quick overview and create a budget tracker.', false, false), true);
+  assert.equal(requestedAppChange('Save these without building an app.', false, false), false);
+  assert.equal(requestedAppChange("Don't create an app yet.", false, false), false);
 });
 
 test('feature additions in a new app request do not require new records', () => {
@@ -618,52 +627,18 @@ test('assistant.turn caps INFERENCE_TIMEOUT retries at 2 attempts and reports JO
   }
 });
 
-test('P2 regressions: requestedAppChange negation/multi-verb handling, turn-plan word boundaries & unique IDs, and combinedWait bare renewal priority', async () => {
-  // 1. requestedAppChange false-negation & first-verb stop fixes
-  assert.equal(
-    requestedAppChange('Build an expense tracker app without making duplicate entries.', false, false),
-    true,
-  );
-  assert.equal(requestedAppChange("Create a budget app, don't make it cluttered.", false, false), true);
-  assert.equal(requestedAppChange('Show me my events and then build me an interactive calendar.', false, false), true);
-  assert.equal(requestedAppChange('Give me a quick overview and create a budget tracker.', false, false), true);
-  // True negations still return false
-  assert.equal(requestedAppChange('Save these without building an app.', false, false), false);
-  assert.equal(requestedAppChange("Don't create an app yet.", false, false), false);
-
-  // 2. turn-plan.ts unparenthesized \b fix ("sitemap" must not match "map"; "blog" must not match "log")
+test('P2 regressions: turn-plan boundaries & unique IDs and combinedWait bare renewal priority', async () => {
   assert.equal(isCompoundMultiStepRequest('Find sitemap details and save them to my blog.'), false);
   assert.equal(isCompoundMultiStepRequest('Find conference venues on a map and save them to my calendar.'), true);
-
-  // 3. turn-plan.ts duplicate step-2 ID collision fix
-  const stubInf = createStubInference({
-    model: 'plan-dup-id',
-    generate: async () =>
-      generateResult(
-        JSON.stringify({
-          summary: 'Research and save',
-          steps: [
-            { id: 'step-2', title: 'Look up details' },
-            { id: 'step-2', title: 'Save records' },
-            { id: 'step-2', title: 'Summarize findings' },
-          ],
-        }),
-      ),
-  });
-  const plan = await draftTurnPlan(stubInf, 'Find events and save them to my calendar.');
-  assert.equal(plan.steps.length, 3);
-  assert.equal(new Set(plan.steps.map(s => s.id)).size, 3, `step IDs must be unique: ${JSON.stringify(plan.steps)}`);
-
-  // 4. combinedWait returns bare renewal wait (no permissionRequest) even when ordered AFTER a module wait
-  const directory = moduleDirectory();
-  const billsUri = directory.find(item => item.bundle.id === 'bills')!.bundle.definition.module;
-  const moduleWait = new JobWaitError('waiting_permission', 'CAPTURE_MODULE_ACCESS_REQUIRED', 'Allow Bills.', {
-    permissionRequest: { modules: [billsUri], access: 'write' },
-  });
-  const bareRenewalWait = new JobWaitError(
-    'waiting_permission',
-    'BACKGROUND_PERMISSION_REQUIRED',
-    'Reconnect wallet access.',
-  );
-  assert.equal(combinedWait([moduleWait, bareRenewalWait], directory), bareRenewalWait);
+  const raw =
+    '{"summary":"R","steps":[{"id":"step-2","title":"A"},{"id":"step-2","title":"B"},{"id":"step-2","title":"C"}]}';
+  const inf = createStubInference({ model: 'p', generate: async () => generateResult(raw) });
+  const plan = await draftTurnPlan(inf, 'Find events and save them to my calendar.');
+  assert.equal(new Set(plan.steps.map(s => s.id)).size, 3);
+  const dir = moduleDirectory();
+  const bills = dir.find(i => i.bundle.id === 'bills')!.bundle.definition.module;
+  const req = { permissionRequest: { modules: [bills], access: 'write' } };
+  const modW = new JobWaitError('waiting_permission', 'CAPTURE_MODULE_ACCESS_REQUIRED', 'Bills', req);
+  const renew = new JobWaitError('waiting_permission', 'BACKGROUND_PERMISSION_REQUIRED', 'Reconnect.');
+  assert.equal(combinedWait([modW, renew], dir), renew);
 });

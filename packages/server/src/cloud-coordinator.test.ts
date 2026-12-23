@@ -217,7 +217,10 @@ describe('Cloud Coordinator, Cloudflare container provisioner and /api/backgroun
   });
 
   // A machine that is being frozen, or has stopped answering, never replies. These cover what the gateway does then.
-  function quietMachine(owner: string, options: { suspend?: () => Promise<void> } = {}) {
+  function quietMachine(
+    owner: string,
+    options: { suspend?: () => Promise<void>; wake?: (id: string) => Promise<void> } = {},
+  ) {
     const fleetLedger = new FleetLedger({ path: ':memory:' });
     const machine = {
       machineId: 'm-quiet',
@@ -237,23 +240,38 @@ describe('Cloud Coordinator, Cloudflare container provisioner and /api/backgroun
     fleetLedger.markMachineAwake(owner);
     const events: string[] = [];
     const provisioner = {
-      ensureMachine: async () => machine,
-      wakeMachine: async () => {
-        events.push('wake');
+      ensureMachine: async (i?: { ownerDid?: string; accountId?: string }) => {
+        const row = i ? fleetLedger.getMachine(i.ownerDid ?? i.accountId ?? owner) : undefined;
+        const id = row?.machineId ?? machine.machineId;
         return {
-          machineId: machine.machineId,
+          ...machine,
+          machineId: id,
+          volumeId: row?.volumeId ?? machine.volumeId,
+          internalUrl: `http://workers.briand.internal/proxy/${id}`,
+        };
+      },
+      wakeMachine: async (id = machine.machineId) => {
+        events.push('wake');
+        await options.wake?.(id);
+        return {
+          machineId: id,
           state: 'awake' as const,
           wokeAt: new Date().toISOString(),
-          internalUrl: machine.internalUrl,
+          internalUrl: `http://workers.briand.internal/proxy/${id}`,
           wakeLatencyMs: 1,
         };
       },
-      suspendMachine: async () => {
+      suspendMachine: async (id = machine.machineId) => {
         events.push('suspend-start');
         await options.suspend?.();
         events.push('suspend-end');
-        return { machineId: machine.machineId, state: 'suspended' as const, suspendedAt: new Date().toISOString() };
+        return { machineId: id, state: 'suspended' as const, suspendedAt: new Date().toISOString() };
       },
+      destroyMachine: async (id: string) => (
+        events.push(`destroy:${id}`), { machineDestroyed: true, volumeDeleted: true }
+      ),
+      listLiveMachines: async () => [],
+      listLiveVolumes: async () => [],
     };
     return { fleetLedger, provisioner, events };
   }
@@ -802,167 +820,64 @@ describe('Cloud Coordinator, Cloudflare container provisioner and /api/backgroun
     }
   });
 
-  it('treats non-JSON 502/503 machine responses as retryable WORKER_UNREACHABLE instead of throwing SyntaxError', async () => {
-    const owner = 'did:dht:non-json-502';
-    const { fleetLedger, provisioner } = quietMachine(owner);
-    let calls = 0;
-    const coordinator = new CloudCoordinator({
-      fleetLedger,
-      provisioner,
-      idleTimeoutMs: 60_000,
-      fetchImpl: async () => {
-        calls++;
-        if (calls === 1) {
-          return new Response('<html>502 Bad Gateway</html>', {
-            status: 502,
-            headers: { 'content-type': 'text/html' },
-          });
-        }
-        return Response.json({ ok: true, result: { record: { id: 'r-1' } } });
-      },
-    });
-    try {
-      await coordinator.ready();
-      // read-record is read-only via shared BackgroundDataOperationMeta, so 502 HTML retries cleanly.
-      const res = await coordinator.executeBackgroundData(owner, {
-        operation: 'read-record',
-        module: 'https://enbox.id/modules/tasks/v1',
-        recordId: 'r-1',
-      });
-      assert.equal(calls, 2);
-      assert.equal((res.record as any)?.id, 'r-1');
-
-      // A write encountering non-JSON 503 throws clean WORKER_UNREACHABLE (not SyntaxError) without retrying.
-      const coordFetch = coordinator as unknown as { fetchImpl: typeof fetch };
-      calls = 0;
-      coordFetch.fetchImpl = async () => {
-        calls++;
-        return new Response('Service Unavailable', { status: 503 });
-      };
-      await assert.rejects(
-        coordinator.executeBackgroundData(owner, {
-          operation: 'commit',
-          module: 'https://enbox.id/modules/tasks/v1',
-          path: 'task',
-          operationId: 'op-503',
-          data: { title: 'x' },
-        }),
-        (err: Error & { code?: string; status?: number }) =>
-          !(err instanceof SyntaxError) && err.code === 'WORKER_UNREACHABLE' && err.status === 503,
-      );
-      assert.equal(calls, 1);
-    } finally {
-      await coordinator.close();
-      fleetLedger.close();
-    }
-  });
-
-  it('awaits wakeInFlight, suspending, and backgroundSyncs before deleting rows in adminDestroyMachine and adminDestroyAllMachines', async () => {
-    const ownerA = 'did:dht:admin-destroy-a';
-    const ownerB = 'did:dht:admin-destroy-b';
-    const fleetLedger = new FleetLedger({ path: ':memory:' });
-    fleetLedger.updateMachineMetadata(ownerA, { machineId: 'm-a', volumeId: 'v-a' });
-    fleetLedger.updateMachineMetadata(ownerB, { machineId: 'm-b', volumeId: 'v-b' });
-
-    let releaseWakeA!: () => void;
-    let wakeAStarted!: () => void;
-    const wakeAGate = new Promise<void>(resolve => {
-      releaseWakeA = resolve;
-    });
-    const wakeAEntered = new Promise<void>(resolve => {
-      wakeAStarted = resolve;
-    });
-
-    let releaseWakeB!: () => void;
-    let wakeBStarted!: () => void;
-    const wakeBGate = new Promise<void>(resolve => {
-      releaseWakeB = resolve;
-    });
-    const wakeBEntered = new Promise<void>(resolve => {
-      wakeBStarted = resolve;
-    });
-
-    const timeline: string[] = [];
-    const provisioner = {
-      ensureMachine: async (input: { ownerDid?: string; accountId?: string }) => {
-        const did = input.ownerDid ?? input.accountId!;
-        const id = did === ownerA ? 'm-a' : 'm-b';
-        return {
-          machineId: id,
-          volumeId: did === ownerA ? 'v-a' : 'v-b',
-          region: 'cloudflare',
-          state: 'suspended' as const,
-          vcpus: 2,
-          memoryMb: 2048,
-          volumeGb: 2,
-          internalUrl: `http://workers.briand.internal/proxy/${id}`,
-        };
-      },
-      wakeMachine: async (machineId: string) => {
-        timeline.push(`wake-start:${machineId}`);
-        if (machineId === 'm-a') {
-          wakeAStarted();
-          await wakeAGate;
-        } else {
-          wakeBStarted();
-          await wakeBGate;
-        }
-        timeline.push(`wake-end:${machineId}`);
-        return {
-          machineId,
-          state: 'awake' as const,
-          wokeAt: new Date().toISOString(),
-          wakeLatencyMs: 1,
-          internalUrl: `http://workers.briand.internal/proxy/${machineId}`,
-        };
-      },
-      suspendMachine: async (machineId: string) => ({
-        machineId,
-        state: 'suspended' as const,
-        suspendedAt: new Date().toISOString(),
-      }),
-      destroyMachine: async (machineId: string) => {
-        timeline.push(`destroy:${machineId}`);
-        return { machineDestroyed: true, volumeDeleted: true };
-      },
-      listLiveMachines: async () => [],
-      listLiveVolumes: async () => [],
+  it('handles non-JSON 502/503 responses and awaits wakeInFlight on adminDestroy/adminDestroyAll', async () => {
+    const defer = () => {
+      let resolve!: () => void;
+      return { p: new Promise<void>(r => (resolve = r)), resolve };
     };
-
-    const coordinator = new CloudCoordinator({
-      fleetLedger,
-      provisioner,
-      idleTimeoutMs: 60_000,
-      fetchImpl: async () => Response.json({ ok: true }),
+    const [ownerA, ownerB] = ['did:dht:p2-coord-a', 'did:dht:p2-coord-b'];
+    const gates: Record<string, { in: ReturnType<typeof defer>; out: ReturnType<typeof defer> }> = {};
+    const doneWake: string[] = [];
+    const { fleetLedger, provisioner, events } = quietMachine(ownerA, {
+      wake: async id => {
+        if (!gates[id]) return;
+        gates[id].in.resolve();
+        await gates[id].out.p;
+        doneWake.push(id);
+      },
     });
+    fleetLedger.updateMachineMetadata(ownerB, { machineId: 'm-b', volumeId: 'v-b' });
+    let calls = 0;
+    const okRec = () => Response.json({ ok: true, result: { record: { id: 'r-1' } } });
+    let reply = () => (++calls === 1 ? new Response('<html>502</html>', { status: 502 }) : okRec());
+    const opts = { fleetLedger, provisioner, idleTimeoutMs: 60_000, fetchImpl: async () => reply() };
+    const coord = new CloudCoordinator(opts);
     try {
-      await coordinator.ready();
-
-      // 1. adminDestroyMachine waits for wakeInFlight before destroying & deleting ledger row.
-      const wakeA = coordinator.wakeMachine(ownerA);
-      await wakeAEntered;
-      const destroyA = coordinator.adminDestroyMachine('m-a');
-      await new Promise(resolve => setTimeout(resolve, 25));
-      assert.equal(timeline.includes('destroy:m-a'), false, 'destroy must wait for in-flight wake');
-      releaseWakeA();
-      await Promise.all([wakeA, destroyA]);
-      assert.equal(fleetLedger.getMachine(ownerA), undefined, 'ledger row deleted after wake completed');
-      assert.ok(timeline.indexOf('wake-end:m-a') < timeline.indexOf('destroy:m-a'));
-
-      // 2. adminDestroyAllMachines also waits for wakeInFlight before clearing all rows.
-      const wakeB = coordinator.wakeMachine(ownerB);
-      await wakeBEntered;
-      const destroyAll = coordinator.adminDestroyAllMachines();
-      await new Promise(resolve => setTimeout(resolve, 25));
-      assert.equal(timeline.includes('destroy:m-b'), false, 'destroyAll must wait for in-flight wake');
-      releaseWakeB();
-      await Promise.all([wakeB, destroyAll]);
-      assert.equal(fleetLedger.listAllMachines().length, 0, 'all ledger rows cleared after wake settled');
-      assert.ok(timeline.indexOf('wake-end:m-b') < timeline.indexOf('destroy:m-b'));
+      await coord.ready();
+      const mod = 'https://enbox.id/modules/tasks/v1';
+      const r = await coord.executeBackgroundData(ownerA, { operation: 'read-record', module: mod, recordId: 'r-1' });
+      assert.deepEqual([calls, (r.record as any)?.id], [2, 'r-1']);
+      calls = 0;
+      reply = () => (++calls, new Response('Service Unavailable', { status: 503 }));
+      const wOp = {
+        operation: 'commit' as const,
+        module: mod,
+        path: 'task',
+        operationId: 'op503',
+        data: { title: 'x' },
+      };
+      const is503 = (e: any) => !(e instanceof SyntaxError) && e.code === 'WORKER_UNREACHABLE' && e.status === 503;
+      await assert.rejects(coord.executeBackgroundData(ownerA, wOp), is503);
+      assert.equal(calls, 1);
+      const targets = [
+        [ownerA, 'm-quiet', () => coord.adminDestroyMachine('m-quiet')],
+        [ownerB, 'm-b', () => coord.adminDestroyAllMachines()],
+      ] as const;
+      for (const [owner, id, destroy] of targets) {
+        gates[id] = { in: defer(), out: defer() };
+        const wake = coord.wakeMachine(owner);
+        await gates[id].in.p;
+        const done = destroy();
+        await new Promise(r => setTimeout(r, 25));
+        assert.equal(events.includes(`destroy:${id}`), false);
+        gates[id].out.resolve();
+        await Promise.all([wake, done]);
+        assert.ok(doneWake.includes(id) && events.includes(`destroy:${id}`));
+      }
+      assert.equal(fleetLedger.listAllMachines().length, 0);
     } finally {
-      releaseWakeA();
-      releaseWakeB();
-      await coordinator.close();
+      for (const g of Object.values(gates)) g.out.resolve();
+      await coord.close();
       fleetLedger.close();
     }
   });

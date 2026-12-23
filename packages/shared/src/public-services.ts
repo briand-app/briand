@@ -197,70 +197,51 @@ export const PUBLIC_KEYLESS_SERVICES: readonly PublicServiceEntry[] = [
   },
 ];
 
+const hostOf = (url: string) => {
+  try {
+    return new URL(url).hostname.toLowerCase();
+  } catch {
+    return '';
+  }
+};
+
 export const CURATED_PUBLIC_SERVICE_HOSTS: ReadonlySet<string> = new Set(
-  PUBLIC_KEYLESS_SERVICES.flatMap(entry => {
-    const hosts: string[] = [];
-    if (!entry.url.includes('{s}.')) {
-      try {
-        hosts.push(new URL(entry.probeUrl).hostname.toLowerCase());
-      } catch {
-        /* ignore */
-      }
-    }
-    for (const companion of entry.companionHosts ?? []) {
-      hosts.push(companion.toLowerCase());
-    }
-    return hosts;
-  }),
+  PUBLIC_KEYLESS_SERVICES.flatMap(e => [
+    ...(!e.url.includes('{s}.') ? [hostOf(e.probeUrl)] : []),
+    ...(e.companionHosts ?? []).map(h => h.toLowerCase()),
+  ]).filter(Boolean),
 );
 
 export const CURATED_PUBLIC_SERVICE_SUFFIXES: readonly string[] = [
   ...new Set(
-    PUBLIC_KEYLESS_SERVICES.flatMap(entry => {
-      const suffixes = (entry.hostSuffixes ?? []).map(suffix => suffix.toLowerCase());
-      if (entry.url.includes('{s}.')) {
-        try {
-          const probeHost = new URL(entry.probeUrl).hostname.toLowerCase();
-          const dot = probeHost.indexOf('.');
-          if (dot >= 0) suffixes.push(probeHost.slice(dot));
-        } catch {
-          /* ignore */
-        }
-      }
-      return suffixes;
+    PUBLIC_KEYLESS_SERVICES.flatMap(e => {
+      const out = (e.hostSuffixes ?? []).map(s => s.toLowerCase());
+      const h = e.url.includes('{s}.') ? hostOf(e.probeUrl) : '';
+      const dot = h.indexOf('.');
+      if (dot >= 0) out.push(h.slice(dot));
+      return out;
     }),
   ),
 ];
 
 export function describeServicePurpose(urlOrHost: string, explicitPurpose?: string, label?: string): string {
-  if (typeof explicitPurpose === 'string' && explicitPurpose.trim()) {
-    return explicitPurpose.trim().slice(0, 200);
-  }
+  if (typeof explicitPurpose === 'string' && explicitPurpose.trim()) return explicitPurpose.trim().slice(0, 200);
   const normalized = urlOrHost.trim();
-  let host = '';
-  try {
-    const candidate = normalized.includes('://') ? normalized.replace(/\{[^}]+\}/g, 's') : `https://${normalized}`;
-    host = new URL(candidate).hostname.toLowerCase();
-  } catch {
-    host = normalized.toLowerCase();
-  }
-  for (const entry of PUBLIC_KEYLESS_SERVICES) {
-    try {
-      const entryHost = new URL(entry.probeUrl).hostname.toLowerCase();
-      if (host === entryHost) return entry.purpose;
-      if (entry.companionHosts?.some(companion => host === companion.toLowerCase())) return entry.purpose;
-      if (entry.hostSuffixes?.some(suffix => host.endsWith(suffix.toLowerCase()))) return entry.purpose;
-      if (entry.url.includes('{s}.')) {
-        const suffix = entryHost.slice(entryHost.indexOf('.'));
-        if (host.endsWith(suffix)) return entry.purpose;
-      }
-    } catch {
-      /* ignore */
+  const host =
+    hostOf(normalized.includes('://') ? normalized.replace(/\{[^}]+\}/g, 's') : `https://${normalized}`) ||
+    normalized.toLowerCase();
+  for (const e of PUBLIC_KEYLESS_SERVICES) {
+    const eh = hostOf(e.probeUrl);
+    if (
+      (eh && host === eh) ||
+      e.companionHosts?.some(c => host === c.toLowerCase()) ||
+      e.hostSuffixes?.some(s => host.endsWith(s.toLowerCase())) ||
+      (e.url.includes('{s}.') && eh.includes('.') && host.endsWith(eh.slice(eh.indexOf('.'))))
+    ) {
+      return e.purpose;
     }
   }
-  if (typeof label === 'string' && label.trim()) {
-    return label.trim().slice(0, 200);
-  }
+  if (typeof label === 'string' && label.trim()) return label.trim().slice(0, 200);
   return 'Fetch external public data';
 }
 

@@ -182,40 +182,30 @@ export class CloudflareContainerProvisioner implements MachineProvisioner {
           if (hJson?.ok !== true || !hJson.enclavePublicKeyJwk || !hJson.coordinatorPublicKeyJwk) {
             throw new Error('Worker container health response is incomplete.');
           }
-          if (hJson.machineId !== machineId) {
-            throw new WorkerHealthVerificationError(
+          const failVerify = (msg: string): never => {
+            throw new WorkerHealthVerificationError(msg);
+          };
+          if (hJson.machineId !== machineId)
+            failVerify(
               `Worker container health machineId mismatch (expected "${machineId}", got "${String(hJson.machineId ?? '')}").`,
             );
-          }
-          if (options?.ownerDid && hJson.ownerDid !== options.ownerDid) {
-            throw new WorkerHealthVerificationError('Worker container health ownerDid mismatch.');
-          }
-          if (hJson.nonce !== undefined && hJson.nonce !== nonce) {
-            throw new WorkerHealthVerificationError('Worker container health nonce mismatch.');
-          }
+          if (options?.ownerDid && hJson.ownerDid !== options.ownerDid)
+            failVerify('Worker container health ownerDid mismatch.');
+          if (hJson.nonce !== undefined && hJson.nonce !== nonce) failVerify('Worker container health nonce mismatch.');
           if (hJson.enclaveAttestation) {
-            const verification = await this.attestationVerifier.verifyAttestation(hJson.enclaveAttestation, {
+            const v = await this.attestationVerifier.verifyAttestation(hJson.enclaveAttestation, {
               expectedMachineId: machineId,
               ...(options?.ownerDid ? { expectedOwnerDid: options.ownerDid } : {}),
               expectedNonce: nonce,
               now: Date.parse(this.now()) || Date.now(),
             });
-            if (!verification.valid || !verification.enclaveKeyThumbprint) {
-              throw new WorkerHealthVerificationError(
-                `Worker container enclave attestation failed: ${verification.reason ?? 'invalid attestation'}`,
-              );
-            }
-            const directThumbprint = await computeP256JwkThumbprint(hJson.enclavePublicKeyJwk).catch(() => undefined);
-            if (directThumbprint !== verification.enclaveKeyThumbprint) {
-              throw new WorkerHealthVerificationError(
-                'Worker container enclavePublicKeyJwk does not match signed attestation.',
-              );
-            }
-            if (hJson.coordinatorPublicKeyJwk.x !== hJson.enclaveAttestation.coordinatorPublicKeyJwk.x) {
-              throw new WorkerHealthVerificationError(
-                'Worker container coordinatorPublicKeyJwk does not match signed attestation.',
-              );
-            }
+            if (!v.valid || !v.enclaveKeyThumbprint)
+              failVerify(`Worker container enclave attestation failed: ${v.reason ?? 'invalid attestation'}`);
+            const direct = await computeP256JwkThumbprint(hJson.enclavePublicKeyJwk).catch(() => undefined);
+            if (direct !== v.enclaveKeyThumbprint)
+              failVerify('Worker container enclavePublicKeyJwk does not match signed attestation.');
+            if (hJson.coordinatorPublicKeyJwk.x !== hJson.enclaveAttestation.coordinatorPublicKeyJwk.x)
+              failVerify('Worker container coordinatorPublicKeyJwk does not match signed attestation.');
           }
           enclavePublicKeyJwk = hJson.enclavePublicKeyJwk;
           coordinatorPublicKeyJwk = hJson.coordinatorPublicKeyJwk;

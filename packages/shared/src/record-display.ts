@@ -144,6 +144,17 @@ function formatDate(value: string, withTime: boolean): string {
     : date.toLocaleDateString(undefined, { month: 'short', day: 'numeric', year: 'numeric' });
 }
 
+function withVisit<T>(obj: object, seen: WeakSet<object> | undefined, fn: (v: WeakSet<object>) => T): T | undefined {
+  const visited = seen ?? new WeakSet<object>();
+  if (visited.has(obj)) return undefined;
+  visited.add(obj);
+  try {
+    return fn(visited);
+  } finally {
+    visited.delete(obj);
+  }
+}
+
 /** Plain text for one stored value, or undefined when there is nothing worth showing. */
 export function displayValue(
   value: unknown,
@@ -162,15 +173,10 @@ export function displayValue(
     return s?.enum ? humanize(value) : value;
   }
   if (Array.isArray(value)) {
-    const visited = seen ?? new WeakSet<object>();
-    if (visited.has(value)) return undefined;
-    visited.add(value);
-    try {
+    return withVisit(value, seen, visited => {
       const parts = value.map(item => displayValue(item, s?.items, root, depth + 1, visited)).filter(Boolean);
       return parts.length ? parts.join(', ') : undefined;
-    } finally {
-      visited.delete(value);
-    }
+    });
   }
   if (!isFields(value)) return undefined;
   if (isMoney(value)) return formatMoney(value);
@@ -178,10 +184,7 @@ export function displayValue(
   if (recurrence) return recurrence;
   if (typeof value.recordId === 'string') return 'Linked record';
   if (depth > 1) return undefined;
-  const visited = seen ?? new WeakSet<object>();
-  if (visited.has(value)) return undefined;
-  visited.add(value);
-  try {
+  return withVisit(value, seen, visited => {
     const parts = Object.entries(value)
       .filter(([key]) => !HIDDEN_FIELDS.has(key))
       .map(([key, child]) => {
@@ -190,9 +193,7 @@ export function displayValue(
       })
       .filter(Boolean);
     return parts.length ? parts.join(' · ') : undefined;
-  } finally {
-    visited.delete(value);
-  }
+  });
 }
 
 /** A short name for a record, from the field people would call it by. */
@@ -200,25 +201,18 @@ export function recordTitle(data: unknown, depth = 0, seen?: WeakSet<object>): s
   if (depth > 8) return undefined;
   if (typeof data === 'string') return data.split('\n')[0].slice(0, 90) || undefined;
   if (!isFields(data)) return undefined;
-  const visited = seen ?? new WeakSet<object>();
-  if (visited.has(data)) return undefined;
-  visited.add(data);
-  try {
+  return withVisit(data, seen, visited => {
     for (const field of TITLE_FIELDS) {
       const value = data[field];
       if (typeof value === 'string' && value.trim()) return value.trim().split('\n')[0].slice(0, 90);
     }
     // Nested identities, such as a watchlist instrument's symbol.
     for (const value of Object.values(data)) {
-      if (isFields(value)) {
-        const nested = recordTitle(value, depth + 1, visited);
-        if (nested) return nested;
-      }
+      const nested = isFields(value) ? recordTitle(value, depth + 1, visited) : undefined;
+      if (nested) return nested;
     }
     return undefined;
-  } finally {
-    visited.delete(data);
-  }
+  });
 }
 
 /** The exact top-level key used by recordTitle, or undefined when nested/non-object. */

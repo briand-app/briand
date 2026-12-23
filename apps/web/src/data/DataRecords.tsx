@@ -129,49 +129,41 @@ function Collection({
     const load = async () => {
       const seq = ++loadSeq;
       try {
-        let result: Page;
-        if (local) {
-          const records: Row[] = [];
-          let cursor: string | undefined;
-          for (let i = 0; i < pages; i++) {
-            const next = await browserProtocols.records(detail.id, {
-              path,
-              limit: 100,
-              ...(parentContextId ? { parentContextId } : {}),
-              ...(cursor ? { cursor } : {}),
-            });
-            if (!active || seq !== loadSeq) return;
-            records.push(...next.records);
-            cursor = next.nextCursor;
-            if (!cursor) break;
+        const records: Row[] = [];
+        let cursor: string | undefined;
+        const seenCursors = new Set<string>();
+        for (let i = 0; i < pages; i++) {
+          const next = local
+            ? await browserProtocols.records(detail.id, {
+                path,
+                limit: 100,
+                ...(parentContextId ? { parentContextId } : {}),
+                ...(cursor ? { cursor } : {}),
+              })
+            : await backgroundApi<Page>(
+                `/records?${new URLSearchParams({
+                  module: detail.protocol,
+                  path,
+                  ...(parentContextId ? { parentContextId } : {}),
+                  ...(cursor ? { cursor } : {}),
+                })}`,
+              );
+          if (!active || seq !== loadSeq) return;
+          records.push(...next.records);
+          cursor = next.nextCursor;
+          if (!cursor || seenCursors.has(cursor)) {
+            cursor = undefined;
+            break;
           }
-          result = { records, nextCursor: cursor };
-        } else {
-          const records: Row[] = [];
-          let cursor: string | undefined;
-          const seenCursors = new Set<string>();
-          for (let i = 0; i < pages; i++) {
-            const query = new URLSearchParams({ module: detail.protocol, path });
-            if (parentContextId) query.set('parentContextId', parentContextId);
-            if (cursor) query.set('cursor', cursor);
-            const next = await backgroundApi<Page>('/records?' + query.toString());
-            if (!active || seq !== loadSeq) return;
-            records.push(...next.records);
-            cursor = next.nextCursor;
-            if (!cursor || seenCursors.has(cursor)) {
-              cursor = undefined;
-              break;
-            }
-            seenCursors.add(cursor);
-          }
-          const seenIds = new Set<string>();
-          const unique = records.filter(row => {
-            if (seenIds.has(row.id)) return false;
-            seenIds.add(row.id);
-            return true;
-          });
-          result = { records: unique, nextCursor: cursor };
+          seenCursors.add(cursor);
         }
+        const seenIds = new Set<string>();
+        const result: Page = {
+          records: local
+            ? records
+            : records.filter(row => (seenIds.has(row.id) ? false : Boolean(seenIds.add(row.id)))),
+          nextCursor: cursor,
+        };
         if (active && seq === loadSeq) {
           setPage(result);
           setError('');
@@ -373,45 +365,29 @@ function linkedFileRefs(data: unknown): LinkedFileRef[] {
   return refs;
 }
 
+type LinkedMediaItem = { recordId: string; filename: string; mimeType: string; url: string; inlineImage: boolean };
+
 function LinkedAttachmentGallery({ owner, refs }: { owner: string; refs: readonly LinkedFileRef[] }) {
-  const [items, setItems] = useState<
-    Array<{ recordId: string; filename: string; mimeType: string; url: string; inlineImage: boolean }>
-  >([]);
+  const [items, setItems] = useState<LinkedMediaItem[]>([]);
   const renderedUrlsRef = useRef<string[]>([]);
 
-  // Revoke previously rendered object URLs only AFTER React commits the replacement items (prevents broken-image flash).
   useEffect(() => {
-    const nextUrls = items.map(item => item.url);
-    const keep = new Set(nextUrls);
-    for (const prev of renderedUrlsRef.current) {
-      if (!keep.has(prev)) URL.revokeObjectURL(prev);
-    }
-    renderedUrlsRef.current = nextUrls;
+    const keep = new Set(items.map(item => item.url));
+    for (const prev of renderedUrlsRef.current) if (!keep.has(prev)) URL.revokeObjectURL(prev);
+    renderedUrlsRef.current = [...keep];
   }, [items]);
-
-  useEffect(
-    () => () => {
-      for (const url of renderedUrlsRef.current) URL.revokeObjectURL(url);
-      renderedUrlsRef.current = [];
-    },
-    [],
-  );
+  useEffect(() => () => renderedUrlsRef.current.splice(0).forEach(url => URL.revokeObjectURL(url)), []);
 
   const refsKey = refs.map(r => `${r.kind}:${r.recordId}`).join(',');
   useEffect(() => {
     let active = true;
+    let committed = false;
     const controller = new AbortController();
     const createdUrls: string[] = [];
-    let committed = false;
+    const revokeCreated = () => createdUrls.splice(0).forEach(url => URL.revokeObjectURL(url));
     void (async () => {
       try {
-        const loaded: Array<{
-          recordId: string;
-          filename: string;
-          mimeType: string;
-          url: string;
-          inlineImage: boolean;
-        }> = [];
+        const loaded: LinkedMediaItem[] = [];
         for (const ref of refs) {
           if (!active) break;
           try {
@@ -433,19 +409,15 @@ function LinkedAttachmentGallery({ owner, refs }: { owner: string; refs: readonl
         if (active) {
           committed = true;
           setItems(loaded);
-        } else {
-          for (const url of createdUrls) URL.revokeObjectURL(url);
-        }
+        } else revokeCreated();
       } catch {
-        for (const url of createdUrls) URL.revokeObjectURL(url);
+        revokeCreated();
       }
     })();
     return () => {
       active = false;
       controller.abort();
-      if (!committed) {
-        for (const url of createdUrls) URL.revokeObjectURL(url);
-      }
+      if (!committed) revokeCreated();
     };
   }, [owner, refsKey]);
 

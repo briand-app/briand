@@ -749,22 +749,12 @@ function collectSchemaKeys(node, schemas, target, rootSchema = node, seen = new 
   if (!node || typeof node !== 'object' || seen.has(node)) return;
   seen.add(node);
   if (typeof node.$ref === 'string') {
-    const hashRef = /^#\/(definitions|\$defs)\/([^/]+)$/.exec(node.$ref);
-    if (hashRef) {
-      const refTarget = rootSchema?.[hashRef[1]]?.[decodeURIComponent(hashRef[2])];
-      if (refTarget) collectSchemaKeys(refTarget, schemas, target, rootSchema, seen);
-    } else {
-      const [baseUri, fragment] = node.$ref.split('#');
-      const externalRoot = baseUri ? schemas[baseUri] : rootSchema;
-      if (externalRoot && typeof externalRoot === 'object') {
-        if (!fragment) {
-          collectSchemaKeys(externalRoot, schemas, target, externalRoot, seen);
-        } else {
-          const fragMatch = /^\/(definitions|\$defs)\/([^/]+)$/.exec(fragment);
-          const refTarget = fragMatch ? externalRoot?.[fragMatch[1]]?.[decodeURIComponent(fragMatch[2])] : undefined;
-          if (refTarget) collectSchemaKeys(refTarget, schemas, target, externalRoot, seen);
-        }
-      }
+    const [baseUri, fragment] = node.$ref.split('#');
+    const targetRoot = baseUri ? schemas[baseUri] : rootSchema;
+    if (targetRoot && typeof targetRoot === 'object') {
+      const m = fragment ? /^\/(definitions|\$defs)\/([^/]+)$/.exec(fragment) : null;
+      const refTarget = fragment ? (m ? targetRoot[m[1]]?.[decodeURIComponent(m[2])] : undefined) : targetRoot;
+      if (refTarget) collectSchemaKeys(refTarget, schemas, target, targetRoot, seen);
     }
   }
   if (node.properties && typeof node.properties === 'object') {

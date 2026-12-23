@@ -17,6 +17,7 @@ describe('cf-state-sync encrypted R2 snapshots', () => {
     const srcDir = await mkdtemp(join(tmpdir(), 'briand-sync-src-'));
     const dstDir = await mkdtemp(join(tmpdir(), 'briand-sync-dst-'));
     let snapshot: Uint8Array | undefined;
+    let putCount = 0;
     const url = 'http://state.briand.internal/snapshot';
     const secretKey = 'test-master-secret-at-least-32-bytes-long!';
     const context = 'briand-test-state-v1';
@@ -25,11 +26,12 @@ describe('cf-state-sync encrypted R2 snapshots', () => {
       const method = (init?.method ?? 'GET').toUpperCase();
       if (method === 'GET') {
         if (!snapshot) return new Response(null, { status: 404 });
-        return new Response(new Uint8Array(snapshot), { status: 200 });
+        return new Response(new Uint8Array(snapshot), { status: 200, headers: { ETag: `"v${putCount}"` } });
       }
       if (method === 'PUT') {
+        putCount += 1;
         snapshot = new Uint8Array(init?.body as Uint8Array);
-        return new Response(JSON.stringify({ ok: true }), { status: 200 });
+        return new Response(JSON.stringify({ ok: true }), { status: 200, headers: { ETag: `"v${putCount}"` } });
       }
       return new Response(null, { status: 405 });
     };
@@ -77,15 +79,42 @@ describe('cf-state-sync encrypted R2 snapshots', () => {
         }),
       );
 
-      // Valid restore recovers exact SQLite WAL data + key file, skips ephemeral lots/
+      // Seed conflicting stale WAL/SHM in dstDir; restore must purge them so clean snapshot data is read.
+      const stale = new DatabaseSync(join(dstDir, 'usage.sqlite'));
+      stale.exec(
+        "PRAGMA journal_mode=WAL; CREATE TABLE items(id INTEGER PRIMARY KEY, val TEXT); INSERT INTO items VALUES(1,'stale');",
+      );
+      const [walPath, shmPath] = [join(dstDir, 'usage.sqlite-wal'), join(dstDir, 'usage.sqlite-shm')];
+      const [wal, shm] = [walPath, shmPath].map(p => (existsSync(p) ? readFileSync(p) : Buffer.from('stale')));
+      stale.close();
+      writeFileSync(walPath, wal);
+      writeFileSync(shmPath, shm);
+
+      // Valid restore recovers exact SQLite WAL data + key file, purges stale WAL/SHM, skips ephemeral lots/
       const restored = await restoreEncryptedStateDir({ dir: dstDir, url, secretKey, context, fetchImpl: mockFetch });
-      assert.equal(restored.restored, true);
+      assert.ok(restored.restored && !existsSync(walPath) && !existsSync(shmPath));
       const restoredDb = new DatabaseSync(join(dstDir, 'usage.sqlite'));
       const row = restoredDb.prepare('SELECT val FROM items WHERE id = 1').get() as { val: string } | undefined;
       restoredDb.close();
       assert.equal(row?.val, 'hello-wal');
       assert.equal(JSON.parse(readFileSync(join(dstDir, 'enclave-keys.sealed.json'), 'utf8')).key, 'sealed');
       assert.equal(existsSync(join(dstDir, 'lots', 'scratch.txt')), false);
+
+      // feedback-blobs writes are ignored by dirFingerprint, and skipIfUnchanged skips redundant flushes.
+      const sOpts = { dir: dstDir, url, secretKey, context, initialEtag: restored.etag, fetchImpl: mockFetch };
+      const sched = new StateSyncScheduler(sOpts);
+      try {
+        mkdirSync(join(dstDir, 'feedback-blobs'), { recursive: true });
+        writeFileSync(join(dstDir, 'feedback-blobs', 'shot.png'), 'ephemeral');
+        await sched.flushNow({ skipIfUnchanged: true });
+        assert.equal(putCount, 1);
+        writeFileSync(join(dstDir, 'durable.json'), '{"changed":true}');
+        await sched.flushNow({ skipIfUnchanged: true });
+        await sched.flushNow({ skipIfUnchanged: true });
+        assert.equal(putCount, 2);
+      } finally {
+        sched.stop();
+      }
     } finally {
       await rm(srcDir, { recursive: true, force: true });
       await rm(dstDir, { recursive: true, force: true });
@@ -363,137 +392,37 @@ describe('cf-state-sync encrypted R2 snapshots', () => {
     }
   });
 
-  it('skips feedback-blobs in dirFingerprint, removes stale WAL/SHM on restore, and skips redundant flushNow when unchanged', async () => {
-    const srcDir = await mkdtemp(join(tmpdir(), 'briand-sync-stale-src-'));
-    const dstDir = await mkdtemp(join(tmpdir(), 'briand-sync-stale-dst-'));
-    let snapshot: Uint8Array | undefined;
-    let putCount = 0;
-    const url = 'http://state.briand.internal/snapshot';
-    const secretKey = 'stale-wal-and-fingerprint-secret-32-bytes!';
-    const context = 'stale-wal-test';
-
-    const mockFetch: typeof fetch = async (_input, init) => {
-      const method = (init?.method ?? 'GET').toUpperCase();
-      if (method === 'GET') {
-        if (!snapshot) return new Response(null, { status: 404 });
-        return new Response(new Uint8Array(snapshot), { status: 200, headers: { ETag: `"v${putCount}"` } });
-      }
-      if (method === 'PUT') {
-        putCount += 1;
-        snapshot = new Uint8Array(init?.body as Uint8Array);
-        return new Response('ok', { status: 200, headers: { ETag: `"v${putCount}"` } });
-      }
-      return new Response(null, { status: 405 });
-    };
-
-    try {
-      // 1. Create a clean source DB snapshot with val='from-snapshot'.
-      const srcDb = new DatabaseSync(join(srcDir, 'app.sqlite'));
-      srcDb.exec('PRAGMA journal_mode = WAL; CREATE TABLE kv(k TEXT PRIMARY KEY, v TEXT);');
-      srcDb.prepare('INSERT INTO kv(k, v) VALUES (?, ?)').run('key', 'from-snapshot');
-      srcDb.close();
-      await backupEncryptedStateDir({ dir: srcDir, url, secretKey, context, fetchImpl: mockFetch });
-      assert.equal(putCount, 1);
-
-      // 2. Seed dstDir with a conflicting uncheckpointed WAL file (val='stale-wal-corruption').
-      const staleDb = new DatabaseSync(join(dstDir, 'app.sqlite'));
-      staleDb.exec('PRAGMA journal_mode = WAL; CREATE TABLE kv(k TEXT PRIMARY KEY, v TEXT);');
-      staleDb.prepare('INSERT INTO kv(k, v) VALUES (?, ?)').run('key', 'stale-wal-corruption');
-      // Copy stale -wal/-shm aside before closing so we can plant them next to app.sqlite.
-      const walPath = join(dstDir, 'app.sqlite-wal');
-      const shmPath = join(dstDir, 'app.sqlite-shm');
-      const walBytes = existsSync(walPath) ? readFileSync(walPath) : Buffer.from('stale-wal-bytes');
-      const shmBytes = existsSync(shmPath) ? readFileSync(shmPath) : Buffer.from('stale-shm-bytes');
-      staleDb.close();
-      writeFileSync(walPath, walBytes);
-      writeFileSync(shmPath, shmBytes);
-
-      // 3. Restoring into non-empty dstDir must delete stale -wal/-shm so SQLite reads clean snapshot data.
-      const restored = await restoreEncryptedStateDir({ dir: dstDir, url, secretKey, context, fetchImpl: mockFetch });
-      assert.equal(restored.restored, true);
-      assert.equal(existsSync(walPath), false, 'stale .sqlite-wal must be removed before tar extraction');
-      assert.equal(existsSync(shmPath), false, 'stale .sqlite-shm must be removed before tar extraction');
-      const verifyDb = new DatabaseSync(join(dstDir, 'app.sqlite'));
-      const row = verifyDb.prepare('SELECT v FROM kv WHERE k = ?').get('key') as { v: string } | undefined;
-      verifyDb.close();
-      assert.equal(row?.v, 'from-snapshot');
-
-      // 4. feedback-blobs writes must NOT trigger backup polls or skipIfUnchanged flushes.
-      const scheduler = new StateSyncScheduler({
-        dir: dstDir,
-        url,
-        secretKey,
-        context,
-        initialEtag: restored.etag,
-        pollIntervalMs: 200,
-        fetchImpl: mockFetch,
-      });
-      try {
-        mkdirSync(join(dstDir, 'feedback-blobs'), { recursive: true });
-        writeFileSync(join(dstDir, 'feedback-blobs', 'shot.png'), 'ephemeral-blob');
-        const putsBefore = putCount;
-        await scheduler.flushNow({ skipIfUnchanged: true });
-        assert.equal(putCount, putsBefore, 'feedback-blobs writes must be ignored by dirFingerprint');
-
-        // Actual durable file change triggers a flush, and a second skipIfUnchanged flush is skipped.
-        writeFileSync(join(dstDir, 'durable.json'), '{"changed":true}');
-        await scheduler.flushNow({ skipIfUnchanged: true });
-        assert.equal(putCount, putsBefore + 1);
-        await scheduler.flushNow({ skipIfUnchanged: true });
-        assert.equal(putCount, putsBefore + 1, 'second flushNow(skipIfUnchanged) must skip redundant upload');
-      } finally {
-        scheduler.stop();
-      }
-    } finally {
-      await rm(srcDir, { recursive: true, force: true });
-      await rm(dstDir, { recursive: true, force: true });
-    }
-  });
-
-  it('performs a single R2 flush during worker-machine shutdown when stopStateSync + server.close + flushState run', async () => {
+  it('performs a single R2 flush during worker-machine shutdown', async () => {
     const { createServer } = await import('node:http');
     const { generateEd25519KeyPair } = await import('@briand/shared/capability-contract');
     const { startWorkerMachineFromEnv } = await import('./worker-machine-main.js');
-    const dataDir = await mkdtemp(join(tmpdir(), 'briand-worker-single-flush-'));
+    const dataDir = await mkdtemp(join(tmpdir(), 'briand-wkr-flush-'));
     let snapshot: Buffer | undefined;
     let putCount = 0;
-    const stateServer = createServer((req, res) => {
+    const srv = createServer((req, res) => {
       if (req.method === 'GET') {
-        if (!snapshot) {
-          res.writeHead(404);
-          res.end();
-          return;
-        }
-        res.writeHead(200, { ETag: `"w-${putCount}"` });
-        res.end(snapshot);
-        return;
-      }
-      if (req.method === 'PUT') {
+        res.writeHead(snapshot ? 200 : 404, snapshot ? { ETag: `"w-${putCount}"` } : undefined).end(snapshot);
+      } else if (req.method === 'PUT') {
         const chunks: Buffer[] = [];
-        req.on('data', chunk => chunks.push(chunk as Buffer));
-        req.on('end', () => {
-          putCount += 1;
-          snapshot = Buffer.concat(chunks);
-          res.writeHead(200, { ETag: `"w-${putCount}"` });
-          res.end('ok');
-        });
-        return;
-      }
-      res.writeHead(405);
-      res.end();
+        req
+          .on('data', c => chunks.push(c as Buffer))
+          .on('end', () => {
+            snapshot = Buffer.concat(chunks);
+            res.writeHead(200, { ETag: `"w-${++putCount}"` }).end('ok');
+          });
+      } else res.writeHead(405).end();
     });
-    await new Promise<void>(resolve => stateServer.listen(0, '127.0.0.1', resolve));
-    const port = (stateServer.address() as { port: number }).port;
-    const gwKeys = await generateEd25519KeyPair();
-
+    await new Promise<void>(r => srv.listen(0, '127.0.0.1', r));
     try {
+      const port = (srv.address() as { port: number }).port;
+      const gwJwk = JSON.stringify((await generateEd25519KeyPair()).publicKeyJwk);
       const worker = await startWorkerMachineFromEnv({
-        ENBOX_OWNER_DID: 'did:dht:single-flush-worker',
-        ENBOX_MACHINE_ID: 'cf-wkr-single-flush',
+        ENBOX_OWNER_DID: 'did:dht:sf',
+        ENBOX_MACHINE_ID: 'cf-wkr-sf',
         ENBOX_WORKER_DATA_DIR: dataDir,
-        ENBOX_GATEWAY_PUBLIC_KEY_JWK: JSON.stringify(gwKeys.publicKeyJwk),
         ENBOX_WORKER_HOST: '127.0.0.1',
         ENBOX_WORKER_PORT: '0',
+        ENBOX_GATEWAY_PUBLIC_KEY_JWK: gwJwk,
         BRIAND_STATE_URL: `http://127.0.0.1:${port}/snapshot`,
         ENBOX_MACHINE_VOLUME_SECRET: 'worker-single-flush-secret-key-32-bytes!',
       });
@@ -501,10 +430,9 @@ describe('cf-state-sync encrypted R2 snapshots', () => {
       worker.stopStateSync();
       await worker.server.close();
       await worker.flushState();
-      assert.equal(putCount, 1, 'shutdown sequence must flush state once instead of twice');
+      assert.equal(putCount, 1);
     } finally {
-      await new Promise<void>(resolve => stateServer.close(() => resolve()));
-      await rm(dataDir, { recursive: true, force: true });
+      await Promise.all([new Promise<void>(r => srv.close(() => r())), rm(dataDir, { recursive: true, force: true })]);
     }
   });
 });

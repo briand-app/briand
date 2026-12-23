@@ -56,19 +56,12 @@ function createOwnerResourceStore<T>(config: {
       : undefined;
   };
 
-  const applyPush = (ownerDid: string, nextData: T) => {
-    if (!ownerDid || browserData.getSnapshot().did !== ownerDid) return;
-    if (cache && cache.ownerDid !== ownerDid) return;
+  const applyPush = (ownerDid: string, data: T) => {
+    if (!ownerDid || browserData.getSnapshot().did !== ownerDid || (cache && cache.ownerDid !== ownerDid)) return;
     pushVersion++;
     dirty = false;
     needsRevalidate = false;
-    cache = {
-      ownerDid,
-      data: nextData,
-      loaded: true,
-      error: '',
-      errorCode: undefined,
-    };
+    cache = { ownerDid, data, loaded: true, error: '', errorCode: undefined };
     emit();
   };
 
@@ -155,10 +148,8 @@ function createOwnerResourceStore<T>(config: {
       if (!stopWatch) {
         stopWatch = config.subscribe(
           ownerDid,
-          () => {
-            void refresh(ownerDid);
-          },
-          nextData => applyPush(ownerDid, nextData),
+          () => void refresh(ownerDid),
+          next => applyPush(ownerDid, next),
         );
       }
       if (!cache?.loaded || needsRevalidate) {
@@ -205,25 +196,20 @@ function createOwnerResourceStore<T>(config: {
   return { refresh, clear, useResource };
 }
 
-function filterActiveReviews(reviews: readonly SharedPendingReview[]): SharedPendingReview[] {
-  return reviews.filter(review => review.status === 'pending' || review.status === 'approved');
-}
+const activeReviews = (reviews: readonly SharedPendingReview[]) =>
+  reviews.filter(review => review.status === 'pending' || review.status === 'approved');
 
 const reviewsStore = createOwnerResourceStore<SharedPendingReview[]>({
   initialData: () => [],
   fetch: async () => {
     const data = await backgroundApi<{ reviews: SharedPendingReview[] }>('/reviews');
-    return Array.isArray(data.reviews) ? filterActiveReviews(data.reviews) : [];
+    return Array.isArray(data.reviews) ? activeReviews(data.reviews) : [];
   },
   formatError: err => ({ message: errorText(err) }),
   subscribe: (ownerDid, triggerRefresh, applyPush) => {
-    const stopReviews = watchChanges(ownerDid, 'reviews', detail => {
-      if (detail?.reviews) {
-        applyPush(filterActiveReviews(detail.reviews as SharedPendingReview[]));
-      } else {
-        triggerRefresh();
-      }
-    });
+    const stopReviews = watchChanges(ownerDid, 'reviews', detail =>
+      detail?.reviews ? applyPush(activeReviews(detail.reviews as SharedPendingReview[])) : triggerRefresh(),
+    );
     let prevPhase = browserBackground.getSnapshot().phase;
     const stopBg = browserBackground.subscribe(() => {
       const snap = browserBackground.getSnapshot();
@@ -240,22 +226,9 @@ const reviewsStore = createOwnerResourceStore<SharedPendingReview[]>({
   },
 });
 
-export function useSharedReviews(
-  ownerDid: string | undefined,
-  enabled = true,
-): {
-  reviews: SharedPendingReview[];
-  error: string;
-  loading: boolean;
-  refresh: () => void;
-} {
+export function useSharedReviews(ownerDid: string | undefined, enabled = true) {
   const { data, loaded, error, refresh } = reviewsStore.useResource(ownerDid, enabled);
-  return {
-    reviews: data,
-    error,
-    loading: Boolean(enabled && ownerDid && !loaded),
-    refresh,
-  };
+  return { reviews: data, error, loading: Boolean(enabled && ownerDid && !loaded), refresh };
 }
 
 const receiptsStore = createOwnerResourceStore<CaptureReceipt[]>({
@@ -275,15 +248,7 @@ export async function refreshSharedReceipts(
   return (await receiptsStore.refresh(ownerDid, options))?.data ?? [];
 }
 
-export function useSharedReceipts(
-  ownerDid: string | undefined,
-  enabled = true,
-): {
-  receipts: CaptureReceipt[];
-  loaded: boolean;
-  error: string;
-  refresh: () => void;
-} {
+export function useSharedReceipts(ownerDid: string | undefined, enabled = true) {
   const { data, loaded, error, refresh } = receiptsStore.useResource(ownerDid, enabled);
   return { receipts: data, loaded, error, refresh };
 }
@@ -347,26 +312,9 @@ export async function refreshSharedApps(
   };
 }
 
-export function useSharedApps(
-  ownerDid: string | undefined,
-  enabled = true,
-): {
-  apps: PersonalApp[];
-  accessRequired: boolean;
-  loaded: boolean;
-  error: string;
-  errorCode?: string;
-  refresh: () => void;
-} {
+export function useSharedApps(ownerDid: string | undefined, enabled = true) {
   const { data, loaded, error, errorCode, refresh } = appsStore.useResource(ownerDid, enabled);
-  return {
-    apps: data.apps,
-    accessRequired: data.accessRequired,
-    loaded,
-    error,
-    errorCode,
-    refresh,
-  };
+  return { apps: data.apps, accessRequired: data.accessRequired, loaded, error, errorCode, refresh };
 }
 
 // Persistent owner-scoped undo job tracker:
@@ -381,7 +329,7 @@ interface TrackedUndoOp {
   job?: BackgroundJob;
 }
 
-export interface UndoTarget {
+interface UndoTarget {
   operationId: string;
   module?: string;
   path?: string;
@@ -389,11 +337,6 @@ export interface UndoTarget {
   status?: 'saved' | 'updated' | 'deleted';
   receipt?: CaptureReceipt;
   liveJob?: BackgroundJob;
-}
-
-export interface SubmitTrackedUndoResult {
-  admitted: Array<{ operationId: string; job: BackgroundJob }>;
-  errors: string[];
 }
 
 const EMPTY_TRACKED_UNDO: ReadonlyMap<string, TrackedUndoOp> = new Map();
@@ -462,132 +405,94 @@ export function clearOwnerWorkspaceStores(ownerDid?: string): void {
   emitUndo();
 }
 
-/**
- * Authorizes the minimal required wallet permission (`write` to restore deletes/updates,
- * `delete` to reverse creates), submits `capture.undo` with retry-aware idempotency keys,
- * and tracks every admitted job immediately.
- */
+/** Authorizes minimal wallet access (`write` for deletes/edits, `delete` for creates) and submits `capture.undo`. */
 export async function submitTrackedUndo(
   ownerDid: string,
   targets: readonly UndoTarget[],
-  options?: {
-    recentJobs?: readonly BackgroundJob[];
-    requireResolvedOperation?: boolean;
-    onReloadJobs?: () => void;
-  },
-): Promise<SubmitTrackedUndoResult> {
-  if (!ownerDid || browserData.getSnapshot().did !== ownerDid) {
-    throw new Error('The connected wallet changed.');
-  }
+  options?: { recentJobs?: readonly BackgroundJob[]; requireResolvedOperation?: boolean; onReloadJobs?: () => void },
+): Promise<{ admitted: Array<{ operationId: string; job: BackgroundJob }>; errors: string[] }> {
+  const assertOwner = () => {
+    if (!ownerDid || browserData.getSnapshot().did !== ownerDid) throw new Error('The connected wallet changed.');
+  };
+  assertOwner();
   if (!targets.length) return { admitted: [], errors: [] };
 
-  let freshReceiptMap: Map<string, CaptureReceipt> | undefined;
   const needsLookup = targets.some(
-    target =>
-      !target.receipt &&
-      (!target.module || (!target.operation && target.status !== 'deleted' && target.status !== 'updated')),
+    t => !t.receipt && (!t.module || (!t.operation && t.status !== 'deleted' && t.status !== 'updated')),
   );
-  if (needsLookup) {
-    const fresh = await refreshSharedReceipts(ownerDid);
-    if (browserData.getSnapshot().did !== ownerDid) {
-      throw new Error('The connected wallet changed.');
-    }
-    freshReceiptMap = new Map<string, CaptureReceipt>();
-    for (const r of fresh) {
-      if (r && typeof r.operationId === 'string') freshReceiptMap.set(r.operationId, r);
-    }
-  }
+  const freshByOp = needsLookup
+    ? new Map(
+        (await refreshSharedReceipts(ownerDid))
+          .filter(r => typeof r?.operationId === 'string')
+          .map(r => [r.operationId, r]),
+      )
+    : undefined;
+  assertOwner();
 
-  const resolvedTargets = targets.map(target => {
-    const candidate = freshReceiptMap?.get(target.operationId);
-    const verifiedCandidate =
-      candidate &&
-      (!target.module || candidate.module === target.module) &&
-      (!target.path || candidate.path === target.path)
-        ? candidate
-        : undefined;
-    return { ...target, receipt: target.receipt ?? verifiedCandidate };
+  const resolved = targets.map(t => {
+    const c = freshByOp?.get(t.operationId);
+    const ok = c && (!t.module || c.module === t.module) && (!t.path || c.path === t.path);
+    return { ...t, receipt: t.receipt ?? (ok ? c : undefined) };
   });
-
-  if (options?.requireResolvedOperation) {
-    const unresolved = resolvedTargets.find(item => item.status === 'saved' && !item.operation && !item.receipt);
-    if (unresolved) {
-      throw new Error('Save details are still loading. Try Undo again in a moment.');
-    }
+  if (options?.requireResolvedOperation && resolved.some(t => t.status === 'saved' && !t.operation && !t.receipt)) {
+    throw new Error('Save details are still loading. Try Undo again in a moment.');
   }
 
-  const accessByModule: Record<string, 'write' | 'delete'> = {};
+  const access: Record<string, 'write' | 'delete'> = {};
   let allDeleted = true;
-  for (const item of resolvedTargets) {
-    const isDelete =
-      item.status === 'deleted' ||
-      item.operation === 'delete' ||
-      item.receipt?.operation === 'delete' ||
-      item.receipt?.after === null;
-    if (!isDelete) allDeleted = false;
-    const isDeleteOrEdit =
-      isDelete ||
-      item.status === 'updated' ||
-      item.operation === 'update' ||
-      item.receipt?.operation === 'update' ||
-      isRecord(item.receipt?.before);
-    const moduleUri = item.module ?? item.receipt?.module;
-    if (moduleUri) {
-      const needed: 'write' | 'delete' = isDeleteOrEdit ? 'write' : 'delete';
-      if (accessByModule[moduleUri] !== 'delete') {
-        accessByModule[moduleUri] = needed;
-      }
+  for (const t of resolved) {
+    const isDel =
+      t.status === 'deleted' ||
+      t.operation === 'delete' ||
+      t.receipt?.operation === 'delete' ||
+      t.receipt?.after === null;
+    if (!isDel) allDeleted = false;
+    const mod = t.module ?? t.receipt?.module;
+    if (mod && access[mod] !== 'delete') {
+      const writeBack =
+        isDel ||
+        t.status === 'updated' ||
+        t.operation === 'update' ||
+        t.receipt?.operation === 'update' ||
+        isRecord(t.receipt?.before);
+      access[mod] = writeBack ? 'write' : 'delete';
     }
   }
-
-  const neededModules = Object.keys(accessByModule);
-  if (neededModules.length > 0) {
-    const plural = resolvedTargets.length > 1;
-    const needsDelete = Object.values(accessByModule).includes('delete');
+  const mods = Object.keys(access);
+  if (mods.length) {
+    const p = resolved.length > 1;
     const purpose = allDeleted
-      ? plural
-        ? 'Restore removed records in your Enbox Node.'
-        : 'Restore this removed record in your Enbox Node.'
-      : needsDelete
-        ? plural
-          ? 'Undo saved records in your Enbox Node.'
-          : 'Undo this saved record in your Enbox Node.'
-        : plural
-          ? 'Restore previous versions of edited records.'
-          : 'Restore the previous version of this edited record.';
-    await withApprovalReason({ purpose }, () => browserBackground.authorize(neededModules, true, accessByModule));
-    if (browserData.getSnapshot().did !== ownerDid) {
-      throw new Error('The connected wallet changed.');
-    }
+      ? `Restore ${p ? 'removed records' : 'this removed record'} in your Enbox Node.`
+      : Object.values(access).includes('delete')
+        ? `Undo ${p ? 'saved records' : 'this saved record'} in your Enbox Node.`
+        : `Restore ${p ? 'previous versions of edited records' : 'the previous version of this edited record'}.`;
+    await withApprovalReason({ purpose }, () => browserBackground.authorize(mods, true, access));
+    assertOwner();
   }
 
-  const recentById = new Map((options?.recentJobs ?? []).map(job => [job.id, job]));
+  const recentById = new Map((options?.recentJobs ?? []).map(j => [j.id, j]));
   const ownerTracked = trackedUndoByOwner.get(ownerDid);
   const admitted: Array<{ operationId: string; job: BackgroundJob }> = [];
   const errors: string[] = [];
-
-  const outcomes = await Promise.allSettled(
-    resolvedTargets.map(async item => {
-      const tracked = ownerTracked?.get(item.operationId);
-      const prevJob = item.liveJob ?? (tracked ? (recentById.get(tracked.jobId) ?? tracked.job) : undefined);
-      const isExplicitRetry = Boolean(
-        tracked && prevJob && (prevJob.status === 'failed' || prevJob.status === 'cancelled'),
-      );
-      const nextAttempt = isExplicitRetry ? tracked!.attempt + 1 : (tracked?.attempt ?? 0);
-      const idempotencyKey =
-        nextAttempt === 0 ? `undo:${item.operationId}` : `undo:${item.operationId}:retry:${nextAttempt}`;
-      const job = await browserBackground.submit('capture.undo', { operationId: item.operationId }, idempotencyKey);
-      trackUndoJob(ownerDid, item.operationId, job, nextAttempt);
-      admitted.push({ operationId: item.operationId, job });
+  await Promise.all(
+    resolved.map(async t => {
+      try {
+        const tracked = ownerTracked?.get(t.operationId);
+        const prev = t.liveJob ?? (tracked ? (recentById.get(tracked.jobId) ?? tracked.job) : undefined);
+        const attempt =
+          tracked && (prev?.status === 'failed' || prev?.status === 'cancelled')
+            ? tracked.attempt + 1
+            : (tracked?.attempt ?? 0);
+        const key = attempt === 0 ? `undo:${t.operationId}` : `undo:${t.operationId}:retry:${attempt}`;
+        const job = await browserBackground.submit('capture.undo', { operationId: t.operationId }, key);
+        trackUndoJob(ownerDid, t.operationId, job, attempt);
+        admitted.push({ operationId: t.operationId, job });
+      } catch (err) {
+        errors.push(errorText(err));
+      }
     }),
   );
-
-  for (const outcome of outcomes) {
-    if (outcome.status === 'rejected') {
-      errors.push(errorText(outcome.reason));
-    }
-  }
-  if (admitted.length > 0) {
+  if (admitted.length) {
     options?.onReloadJobs?.();
     void refreshSharedReceipts(ownerDid);
   }
@@ -634,11 +539,10 @@ function lookupTrackedUndoJob(ownerDid: string, operationId: string, jobId: stri
 function reconcileTrackedUndoJobs(
   ownerDid: string,
   incomingJobs: readonly BackgroundJob[],
-  options: { lookupMissing: boolean },
+  lookupMissing: boolean,
 ): void {
   const prevMap = trackedUndoByOwner.get(ownerDid);
-  if (!prevMap || prevMap.size === 0) return;
-
+  if (!prevMap?.size) return;
   const byId = new Map(incomingJobs.map(job => [job.id, job]));
   let nextMap: Map<string, TrackedUndoOp> | undefined;
   for (const [opId, tracked] of prevMap.entries()) {
@@ -648,7 +552,7 @@ function reconcileTrackedUndoJobs(
         nextMap ??= new Map(prevMap);
         nextMap.set(opId, { ...tracked, job: live });
       }
-    } else if (options.lookupMissing && (!tracked.job || !isTerminalJob(tracked.job.status))) {
+    } else if (lookupMissing && (!tracked.job || !isTerminalJob(tracked.job.status))) {
       lookupTrackedUndoJob(ownerDid, opId, tracked.jobId);
     }
   }
@@ -671,27 +575,19 @@ export function useTrackedUndo(
     };
   }, []);
 
-  // Sync live updates from recentJobs into the retained cache and follow evicted non-terminal jobs by exact ID.
   useEffect(() => {
-    if (ownerDid) reconcileTrackedUndoJobs(ownerDid, recentJobs, { lookupMissing: true });
+    if (ownerDid) reconcileTrackedUndoJobs(ownerDid, recentJobs, true);
   }, [ownerDid, recentJobs]);
 
-  // Apply pushed SSE updates for tracked undo job IDs only; only re-fetch missing jobs on bare invalidations.
   useEffect(() => {
     if (!ownerDid) return;
     return watchChanges(ownerDid, 'jobs', detail => {
       const tracked = trackedUndoByOwner.get(ownerDid);
-      if (!tracked || tracked.size === 0) return;
-      if (!detail?.jobs) {
-        reconcileTrackedUndoJobs(ownerDid, [], { lookupMissing: true });
-        return;
-      }
-      const trackedJobIds = new Set<string>();
-      for (const op of tracked.values()) trackedJobIds.add(op.jobId);
-      const relevant = detail.jobs.filter(job => trackedJobIds.has(job.id));
-      if (relevant.length > 0) {
-        reconcileTrackedUndoJobs(ownerDid, relevant, { lookupMissing: false });
-      }
+      if (!tracked?.size) return;
+      if (!detail?.jobs) return reconcileTrackedUndoJobs(ownerDid, [], true);
+      const ids = new Set([...tracked.values()].map(op => op.jobId));
+      const relevant = detail.jobs.filter(job => ids.has(job.id));
+      if (relevant.length) reconcileTrackedUndoJobs(ownerDid, relevant, false);
     });
   }, [ownerDid]);
 

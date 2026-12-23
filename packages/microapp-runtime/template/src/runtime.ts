@@ -23,11 +23,7 @@ import {
 
 export { parseCsv, parseRss } from './data-parsers';
 export { createObservedCollection } from './runtime-collections';
-export {
-  clearDecodedSnapshots,
-  disposeValidatorWorker,
-  validateRecordWithWorker,
-} from './runtime-modules';
+export { clearDecodedSnapshots, disposeValidatorWorker, validateRecordWithWorker } from './runtime-modules';
 export {
   EMPTY_COLLECTION_STATE,
   externalHostsOf,
@@ -235,21 +231,12 @@ export function useDataSource<T = unknown>(id: string, parameters: Record<string
   const [result, setResult] = useState<SourceResult<T>>();
   const [loading, setLoading] = useState(false);
   const [error, setError] = useState<string>();
-  const requestSeqRef = useRef(0);
-  const mountedRef = useRef(true);
+  const seqRef = useRef(0);
   const connectedRef = useRef(connection.isConnected);
   connectedRef.current = connection.isConnected;
 
-  useEffect(() => {
-    mountedRef.current = true;
-    return () => {
-      mountedRef.current = false;
-      requestSeqRef.current += 1;
-    };
-  }, []);
-
   const refresh = useCallback(async () => {
-    const seq = ++requestSeqRef.current;
+    const seq = ++seqRef.current;
     if (!connectedRef.current) {
       setResult(undefined);
       setError(undefined);
@@ -260,29 +247,20 @@ export function useDataSource<T = unknown>(id: string, parameters: Record<string
     setError(undefined);
     try {
       const next = await fetchDataSource<T>(id, JSON.parse(key));
-      if (!mountedRef.current || !connectedRef.current || requestSeqRef.current !== seq) return;
-      setResult(next);
+      if (seqRef.current === seq && connectedRef.current) setResult(next);
     } catch (err) {
-      if (!mountedRef.current || !connectedRef.current || requestSeqRef.current !== seq) return;
-      setError(err instanceof Error ? err.message : 'External data is unavailable.');
-    } finally {
-      if (mountedRef.current && requestSeqRef.current === seq) {
-        setLoading(false);
+      if (seqRef.current === seq && connectedRef.current) {
+        setError(err instanceof Error ? err.message : 'External data is unavailable.');
       }
+    } finally {
+      if (seqRef.current === seq) setLoading(false);
     }
   }, [id, key]);
 
   useEffect(() => {
-    if (!connection.isConnected) {
-      requestSeqRef.current += 1;
-      setResult(undefined);
-      setError(undefined);
-      setLoading(false);
-      return;
-    }
     void refresh();
     return () => {
-      requestSeqRef.current += 1;
+      seqRef.current += 1;
     };
   }, [refresh, connection.isConnected]);
 

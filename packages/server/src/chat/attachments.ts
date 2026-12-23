@@ -24,10 +24,8 @@ export function sanitizeAssistantAttachmentRefs(value: unknown, maxCount = MAX_A
   if (!Array.isArray(value) || !value.length) return [];
   const result: AttachmentRef[] = [];
   const seen = new Set<string>();
-  let total = 0;
-  for (const item of value) {
-    if (result.length >= maxCount) break;
-    const cleaned = sanitizeAttachmentRefs([item])[0];
+  for (let total = 0, i = 0; i < value.length && result.length < maxCount; i++) {
+    const cleaned = sanitizeAttachmentRefs([value[i]])[0];
     if (!cleaned || seen.has(cleaned.recordId) || total + cleaned.size > MAX_ATTACHMENTS_TOTAL_BYTES) continue;
     seen.add(cleaned.recordId);
     total += cleaned.size;

@@ -171,20 +171,16 @@ async function gatherStructuredSummaries(
     maxFieldsPerRecord: 8,
     maxStringLength: 160,
   });
-  const structuredSummaries: StructuredSummary[] = [];
-  for (const snapshot of snapshots) {
-    for (const rec of snapshot.records) {
-      structuredSummaries.push({
-        module: snapshot.module,
-        label: snapshot.label,
-        path: snapshot.path,
-        recordId: rec.id,
-        title: rec.title,
-        summary: rec.data,
-      });
-    }
-  }
-  return structuredSummaries;
+  return snapshots.flatMap(s =>
+    s.records.map(r => ({
+      module: s.module,
+      label: s.label,
+      path: s.path,
+      recordId: r.id,
+      title: r.title,
+      summary: r.data,
+    })),
+  );
 }
 
 /** Phase 1: Purge-Safe Gather of memories, conversations, messages, and read-only structured records. */

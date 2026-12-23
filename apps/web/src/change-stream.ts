@@ -333,9 +333,8 @@ export function followJob(owner: string, initialJobId?: string) {
           seen.stage !== current.stage ||
           (seen.progress?.text ?? '') !== (current.progress?.text ?? '') ||
           (seen.progress?.steps?.length ?? 0) !== (current.progress?.steps?.length ?? 0))
-      ) {
+      )
         latest = seen;
-      }
     },
     async next(signal: AbortSignal, read: () => Promise<BackgroundJob>, maxWaitMs = 20_000): Promise<BackgroundJob> {
       signal.throwIfAborted();

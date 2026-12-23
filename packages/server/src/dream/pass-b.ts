@@ -178,15 +178,13 @@ async function applyReconciliations(
       confidence >= 0.85 &&
       validBacking &&
       !isProtectedRule;
-    // Skip staging a duplicate unreviewed proposal when an active memory (including an earlier
-    // unreviewed proposal) already captures the exact same normalized text; also skip auto-applying
-    // a duplicate when a different confirmed active memory already holds that exact text.
-    if (!canAutoApply && ledger.seenActiveContent.has(normNew)) continue;
+    // Skip duplicate unreviewed proposals or duplicate confirmed memories with identical normalized text.
     if (
-      canAutoApply &&
-      [...ledger.activeById.values()].some(
-        m => m.id !== target.id && m.status === 'confirmed' && normalizeText(m.content) === normNew,
-      )
+      canAutoApply
+        ? [...ledger.activeById.values()].some(
+            m => m.id !== target.id && m.status === 'confirmed' && normalizeText(m.content) === normNew,
+          )
+        : ledger.seenActiveContent.has(normNew)
     ) {
       continue;
     }
@@ -209,24 +207,28 @@ async function applyReconciliations(
       canonicalJson({ targetId: target.id, content: normalizeText(newContent), slotKey: slotKey ?? null }),
     ).slice(0, 16);
 
+    const baseMemory = {
+      content: newContent,
+      category: target.category ?? 'fact',
+      kind: target.kind ?? 'fact',
+      ...(slotKey ? { slotKey } : {}),
+      evidence,
+      validFrom: nowIso,
+      consolidationId: traceId,
+      lastConsolidatedAt: nowIso,
+      createdAt: nowIso,
+      updatedAt: nowIso,
+    };
+
     if (canAutoApply) {
       const successor: Omit<MemoryRecord, 'id'> = {
-        content: newContent,
-        category: target.category ?? 'fact',
-        kind: target.kind ?? 'fact',
+        ...baseMemory,
         status: 'confirmed',
         originClass: target.originClass ?? 'user',
-        ...(slotKey ? { slotKey } : {}),
         ...(expiresAt ? { expiresAt } : {}),
         ...(target.keywords ? { keywords: target.keywords } : {}),
         // Keep inverse-dependency/v1 acyclic: supersedesId links to target, NEVER evidence.
         supersedesId: target.id,
-        evidence,
-        validFrom: nowIso,
-        consolidationId: traceId,
-        lastConsolidatedAt: nowIso,
-        createdAt: nowIso,
-        updatedAt: nowIso,
       };
       const created = await ledger.commitAndTrack(
         successor,
@@ -250,20 +252,7 @@ async function applyReconciliations(
       });
     } else {
       // Stage as unreviewed agent suggestion without mutating or superseding the user's confirmed memory.
-      const suggestion: Omit<MemoryRecord, 'id'> = {
-        content: newContent,
-        category: target.category ?? 'fact',
-        kind: target.kind ?? 'fact',
-        status: 'unreviewed',
-        originClass: 'agent',
-        ...(slotKey ? { slotKey } : {}),
-        evidence,
-        validFrom: nowIso,
-        consolidationId: traceId,
-        lastConsolidatedAt: nowIso,
-        createdAt: nowIso,
-        updatedAt: nowIso,
-      };
+      const suggestion: Omit<MemoryRecord, 'id'> = { ...baseMemory, status: 'unreviewed', originClass: 'agent' };
       const created = await ledger.commitAndTrack(
         suggestion,
         `dream:${traceId}:reconcile-review:${target.id.slice(0, 24)}:${recHash}`,
@@ -359,38 +348,30 @@ function buildBoundedPassBPrompt(
   slotConflicts: Array<Record<string, unknown>>,
   structuredRecords: readonly StructuredSummary[],
 ): string {
-  let recLimit = Math.min(structuredRecords.length, 60);
-  let conflictLimit = slotConflicts.length;
-  let memLimit = activeMemories.length;
-  const serialize = () =>
-    JSON.stringify({
+  let [recN, confN, memN] = [Math.min(structuredRecords.length, 60), slotConflicts.length, activeMemories.length];
+  for (;;) {
+    const prompt = JSON.stringify({
       today,
-      activeMemories: activeMemories.slice(0, memLimit),
-      slotConflicts: slotConflicts.slice(0, conflictLimit),
-      structuredRecords: structuredRecords.slice(0, recLimit),
+      activeMemories: activeMemories.slice(0, memN),
+      slotConflicts: slotConflicts.slice(0, confN),
+      structuredRecords: structuredRecords.slice(0, recN),
     });
-  let prompt = serialize();
-  while (Buffer.byteLength(prompt, 'utf8') > MAX_PROMPT_BYTES) {
-    if (recLimit > 0) {
-      recLimit = Math.floor(recLimit / 2);
-    } else if (conflictLimit > 0) {
-      conflictLimit = Math.floor(conflictLimit / 2);
-    } else if (memLimit > 1) {
-      memLimit = Math.max(1, Math.floor(memLimit / 2));
-    } else {
+    if (Buffer.byteLength(prompt, 'utf8') <= MAX_PROMPT_BYTES) return prompt;
+    if (recN > 0) recN >>= 1;
+    else if (confN > 0) confN >>= 1;
+    else if (memN > 1) memN = Math.max(1, memN >> 1);
+    else {
+      const first = activeMemories[0];
       return JSON.stringify({
         today,
-        activeMemories: activeMemories.slice(0, 1).map(m => ({
-          id: m.id,
-          content: typeof m.content === 'string' ? m.content.slice(0, 200) : '',
-        })),
+        activeMemories: first
+          ? [{ id: first.id, content: typeof first.content === 'string' ? first.content.slice(0, 200) : '' }]
+          : [],
         slotConflicts: [],
         structuredRecords: [],
       });
     }
-    prompt = serialize();
   }
-  return prompt;
 }
 
 /** Pass B: Cross-Memory & Structured-Record Reconciliation. */

@@ -3,34 +3,19 @@ import { stripDsmlMarkup } from '@briand/shared/dsml';
 import { getAudioContextConstructor } from './voice-capture';
 
 const VOICE_PREF_KEY = 'briand:tts-voice:v1';
-
-function readVoicePref(): string {
+const readVoicePref = () => {
   try {
     return typeof localStorage !== 'undefined' ? (localStorage.getItem(VOICE_PREF_KEY) ?? '').trim() : '';
   } catch {
     return '';
   }
-}
-
-function writeVoicePref(value: string | null): void {
-  try {
-    if (typeof localStorage === 'undefined') return;
-    if (value === null) localStorage.removeItem(VOICE_PREF_KEY);
-    else localStorage.setItem(VOICE_PREF_KEY, value);
-  } catch {
-    /* ignore private mode / storage failures */
-  }
-}
-
+};
 let voicePrefSnapshot = readVoicePref();
 const voicePrefListeners = new Set<() => void>();
-const subscribeVoicePref = (listener: () => void) => {
-  voicePrefListeners.add(listener);
-  return () => {
-    voicePrefListeners.delete(listener);
-  };
+const subscribeVoicePref = (fn: () => void) => {
+  voicePrefListeners.add(fn);
+  return () => void voicePrefListeners.delete(fn);
 };
-const getVoicePrefSnapshot = () => voicePrefSnapshot;
 let primedAudioContext: AudioContext | undefined;
 
 /** Call synchronously inside a user tap/click before opening Voice Mode so iOS
@@ -63,12 +48,19 @@ function takePrimedAudioContext(): AudioContext | undefined {
 }
 
 export function useStoredVoiceId(): string {
-  return useSyncExternalStore(subscribeVoicePref, getVoicePrefSnapshot);
+  return useSyncExternalStore(subscribeVoicePref, () => voicePrefSnapshot);
 }
 
 export function setStoredVoiceId(voiceId: string): void {
   const cleaned = voiceId.trim();
-  writeVoicePref(cleaned || null);
+  try {
+    if (typeof localStorage !== 'undefined') {
+      if (cleaned) localStorage.setItem(VOICE_PREF_KEY, cleaned);
+      else localStorage.removeItem(VOICE_PREF_KEY);
+    }
+  } catch {
+    /* ignore private mode / storage failures */
+  }
   voicePrefSnapshot = readVoicePref();
   for (const listener of voicePrefListeners) listener();
 }

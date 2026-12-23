@@ -22,6 +22,7 @@ import {
   sanitizePreviewScreenshots,
   type AppRuntimeIssue,
 } from './microapps/screenshots/index.js';
+import { coalesceAbortable, type CoalescedEntry } from './app-data-sources.js';
 import { WorkerSandboxManager } from './worker-sandbox.js';
 import { buildStoredZip } from './zip-archive.js';
 
@@ -83,12 +84,6 @@ interface SourceExportInput {
   modules: AppBuildPackage['modules'];
   source: { tsx: string; css: string };
   fixtureDate?: string;
-}
-
-interface CoalescedBuild {
-  promise: Promise<AppArtifact>;
-  controller: AbortController;
-  callers: number;
 }
 
 async function writeArtifactAtomically(root: string, artifact: AppArtifact): Promise<void> {
@@ -310,7 +305,7 @@ export async function buildSourceZip(
 /** Only maintained build scripts execute, inside the existing air-gapped
  * per-account sandbox. The model supplies bounded TSX and CSS, never commands. */
 export class MicroAppArtifactStore {
-  private readonly active = new Map<string, CoalescedBuild>();
+  private readonly active = new Map<string, CoalescedEntry<AppArtifact>>();
   private fingerprint?: Promise<string>;
   constructor(
     private readonly options: {
@@ -384,71 +379,12 @@ export class MicroAppArtifactStore {
     })();
     const fixtureJson = JSON.stringify(generateAppFixtures(input, anchorMs), null, 2);
     const versionId = appVersionId(input, await this.fingerprint, sha(fixtureJson));
-    const key = `${input.manifest.appId}/${versionId}`;
-    let entry = this.active.get(key);
-    if (!entry || entry.controller.signal.aborted) {
-      const controller = new AbortController();
-      const created: CoalescedBuild = {
-        controller,
-        callers: 0,
-        promise: undefined!,
-      };
-      created.promise = this.buildOnce(input, versionId, fixtureJson, {
-        timeoutMs: buildOptions?.timeoutMs,
-        signal: controller.signal,
-      }).finally(() => {
-        if (this.active.get(key) === created) this.active.delete(key);
-      });
-      created.promise.catch(() => {});
-      this.active.set(key, created);
-      entry = created;
-    }
-    entry.callers += 1;
-    const callerSignal = buildOptions?.signal;
-    let released = false;
-    const releaseCaller = (aborted: boolean) => {
-      if (released) return;
-      released = true;
-      entry.callers -= 1;
-      if (aborted && entry.callers === 0) {
-        if (this.active.get(key) === entry) this.active.delete(key);
-        entry.controller.abort(callerSignal?.reason);
-      }
-    };
-    if (!callerSignal) {
-      try {
-        return await entry.promise;
-      } finally {
-        releaseCaller(false);
-      }
-    }
-    return await new Promise<AppArtifact>((resolve, reject) => {
-      const cleanup = () => {
-        callerSignal.removeEventListener('abort', onAbort);
-      };
-      const onAbort = () => {
-        cleanup();
-        releaseCaller(true);
-        reject(callerSignal.reason ?? new DOMException('The operation was aborted.', 'AbortError'));
-      };
-      if (callerSignal.aborted) {
-        onAbort();
-        return;
-      }
-      callerSignal.addEventListener('abort', onAbort, { once: true });
-      entry.promise.then(
-        value => {
-          cleanup();
-          releaseCaller(false);
-          resolve(value);
-        },
-        error => {
-          cleanup();
-          releaseCaller(false);
-          reject(error);
-        },
-      );
-    });
+    return coalesceAbortable(
+      this.active,
+      `${input.manifest.appId}/${versionId}`,
+      signal => this.buildOnce(input, versionId, fixtureJson, { timeoutMs: buildOptions?.timeoutMs, signal }),
+      buildOptions?.signal,
+    );
   }
 
   private async buildOnce(

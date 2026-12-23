@@ -334,39 +334,25 @@ export function handleVerifyError(
     const isSecurityRejection =
       err.status === 403 || err.code === 'consent-session-mismatch' || err.code === 'confirm-mismatch';
     const txStatus = isSecurityRejection ? undefined : getTxStatusSafe(deps.oauthIssuer, txId);
-    const retryable = Boolean(txStatus?.oauthBinding && !TERMINAL_TX_STATUSES.includes(txStatus.status));
-    if (retryable && txStatus) {
-      if (err instanceof OAuthEnrollmentError && err.code === 'invalid_scope') {
-        if (
-          tryRenderVerifyRetryPage(req, res, deps, txId, txStatus, {
-            status: err.status,
-            errorMessage: err.message,
-            defaultEmptyScopesOnMissing: true,
-            consentCsrf,
-          })
-        ) {
-          return;
-        }
-      }
-      if (err instanceof WalletConnectError && txStatus.attemptsRemaining > 0) {
-        const friendlyMessage =
-          err.code === 'connect-response-pending' || !txStatus.hasWalletResponse
-            ? txStatus.verificationSymbols?.length === 3
-              ? 'Finish matching the 3 symbols and approving in your Enbox Wallet first.'
-              : 'Finish approving in your Enbox Wallet first.'
-            : err.code === 'wallet-verification-failed'
-              ? 'Wallet verification did not match. Please try again.'
-              : err.message;
-        if (
-          tryRenderVerifyRetryPage(req, res, deps, txId, txStatus, {
-            status: err.status,
-            errorMessage: friendlyMessage,
-            consentCsrf,
-          })
-        ) {
-          return;
-        }
-      }
+    if (txStatus?.oauthBinding && !TERMINAL_TX_STATUSES.includes(txStatus.status)) {
+      const retryOpts =
+        err instanceof OAuthEnrollmentError && err.code === 'invalid_scope'
+          ? { status: err.status, errorMessage: err.message, defaultEmptyScopesOnMissing: true, consentCsrf }
+          : err instanceof WalletConnectError && txStatus.attemptsRemaining > 0
+            ? {
+                status: err.status,
+                errorMessage:
+                  err.code === 'connect-response-pending' || !txStatus.hasWalletResponse
+                    ? txStatus.verificationSymbols?.length === 3
+                      ? 'Finish matching the 3 symbols and approving in your Enbox Wallet first.'
+                      : 'Finish approving in your Enbox Wallet first.'
+                    : err.code === 'wallet-verification-failed'
+                      ? 'Wallet verification did not match. Please try again.'
+                      : err.message,
+                consentCsrf,
+              }
+            : undefined;
+      if (retryOpts && tryRenderVerifyRetryPage(req, res, deps, txId, txStatus, retryOpts)) return;
     }
     return sendOAuthHtmlError(res, err.status, {
       title:

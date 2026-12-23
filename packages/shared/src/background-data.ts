@@ -72,43 +72,43 @@ export type BackgroundDataOperation = (
 
 export type BackgroundDataOperationName = BackgroundDataOperation['operation'];
 export type BackgroundDataOperationKind = 'read' | 'write' | 'delete' | 'control';
+export type BackgroundDataOperationMeta = Readonly<{
+  readOnly: boolean;
+  kind: BackgroundDataOperationKind;
+  retryWithBackupSession: boolean;
+}>;
 
-export interface BackgroundDataOperationMeta {
-  readonly readOnly: boolean;
-  readonly kind: BackgroundDataOperationKind;
-  readonly retryWithBackupSession: boolean;
-}
+const OP_KINDS = {
+  control: ['status', 'check-access'],
+  read: ['query', 'exists', 'read-record', 'attachment', 'read-file', 'notebook-read', 'session-snapshots'],
+  write: ['commit', 'write-attachment', 'write-file', 'promote-attachment-to-file', 'notebook-write'],
+  delete: ['delete'],
+} as const satisfies Record<BackgroundDataOperationKind, readonly BackgroundDataOperationName[]>;
+type CoveredOp =
+  Exclude<BackgroundDataOperationName, (typeof OP_KINDS)[BackgroundDataOperationKind][number]> extends never
+    ? BackgroundDataOperationName
+    : never;
 
 /** Canonical per-operation metadata shared across worker, outbox, coordinator, and workspace layers. */
-export const BACKGROUND_DATA_OPERATION_META: Readonly<
-  Record<BackgroundDataOperationName, BackgroundDataOperationMeta>
-> = {
-  status: { readOnly: true, kind: 'control', retryWithBackupSession: false },
-  'check-access': { readOnly: true, kind: 'control', retryWithBackupSession: false },
-  query: { readOnly: true, kind: 'read', retryWithBackupSession: true },
-  exists: { readOnly: true, kind: 'read', retryWithBackupSession: true },
-  'read-record': { readOnly: true, kind: 'read', retryWithBackupSession: true },
-  attachment: { readOnly: true, kind: 'read', retryWithBackupSession: true },
-  'read-file': { readOnly: true, kind: 'read', retryWithBackupSession: true },
-  'notebook-read': { readOnly: true, kind: 'read', retryWithBackupSession: true },
-  'session-snapshots': { readOnly: true, kind: 'read', retryWithBackupSession: true },
-  commit: { readOnly: false, kind: 'write', retryWithBackupSession: false },
-  'write-attachment': { readOnly: false, kind: 'write', retryWithBackupSession: false },
-  'write-file': { readOnly: false, kind: 'write', retryWithBackupSession: false },
-  'promote-attachment-to-file': { readOnly: false, kind: 'write', retryWithBackupSession: false },
-  'notebook-write': { readOnly: false, kind: 'write', retryWithBackupSession: false },
-  delete: { readOnly: false, kind: 'delete', retryWithBackupSession: false },
-};
+export const BACKGROUND_DATA_OPERATION_META = Object.fromEntries(
+  (Object.entries(OP_KINDS) as [BackgroundDataOperationKind, readonly BackgroundDataOperationName[]][]).flatMap(
+    ([kind, ops]) => {
+      const m: BackgroundDataOperationMeta = {
+        readOnly: kind === 'control' || kind === 'read',
+        kind,
+        retryWithBackupSession: kind === 'read',
+      };
+      return ops.map(op => [op, m]);
+    },
+  ),
+) as Readonly<Record<CoveredOp, BackgroundDataOperationMeta>>;
 
-export function getBackgroundDataOperationMeta(
+export const getBackgroundDataOperationMeta = (
   op: BackgroundDataOperation | BackgroundDataOperationName,
-): BackgroundDataOperationMeta {
-  return BACKGROUND_DATA_OPERATION_META[typeof op === 'string' ? op : op.operation];
-}
+): BackgroundDataOperationMeta => BACKGROUND_DATA_OPERATION_META[typeof op === 'string' ? op : op.operation];
 
-export function isReadOnlyBackgroundOperation(op: BackgroundDataOperation | BackgroundDataOperationName): boolean {
-  return getBackgroundDataOperationMeta(op).readOnly;
-}
+export const isReadOnlyBackgroundOperation = (op: BackgroundDataOperation | BackgroundDataOperationName): boolean =>
+  getBackgroundDataOperationMeta(op).readOnly;
 
 export interface BackgroundDataRecord {
   id: string;

@@ -54,8 +54,6 @@ const DEFAULTS = {
   coolOffMs: 30_000,
 };
 
-const MAX_RESTING_ENTRIES = 256;
-
 interface Pending {
   resolve: (answer: JsonRpcAnswer) => void;
   reject: (error: unknown) => void;
@@ -94,12 +92,9 @@ export class DwnSocket {
     onClose: () => void,
     signal?: AbortSignal,
   ): Promise<DwnSocket> {
+    if (signal?.aborted) return Promise.reject(new SocketUnavailable('The socket was closed.'));
     const settings = { ...DEFAULTS, ...options };
     return new Promise((resolve, reject) => {
-      if (signal?.aborted) {
-        reject(new SocketUnavailable('The socket was closed.'));
-        return;
-      }
       let socket: WebSocket;
       try {
         socket = new WebSocket(url, {
@@ -118,10 +113,15 @@ export class DwnSocket {
         return;
       }
       let settled = false;
+      const cleanup = () => {
+        signal?.removeEventListener('abort', fail);
+        socket.removeListener('error', fail);
+        socket.removeListener('unexpected-response', fail);
+      };
       const fail = () => {
         if (settled) return;
         settled = true;
-        signal?.removeEventListener('abort', fail);
+        cleanup();
         socket.removeAllListeners();
         socket.on('error', () => {});
         socket.terminate();
@@ -133,9 +133,7 @@ export class DwnSocket {
       socket.once('open', () => {
         if (settled) return;
         settled = true;
-        signal?.removeEventListener('abort', fail);
-        socket.removeListener('error', fail);
-        socket.removeListener('unexpected-response', fail);
+        cleanup();
         resolve(new DwnSocket(socket, settings, onClose));
       });
     });
@@ -254,23 +252,12 @@ export class DwnSockets {
     { promise: Promise<DwnSocket | undefined>; controller: AbortController }
   >();
   private readonly restingUntil = new Map<string, number>();
-  private generation = 0;
   constructor(private readonly options: DwnSocketOptions = {}) {}
 
   private markResting(key: string): void {
-    const now = Date.now();
     this.restingUntil.delete(key);
-    if (this.restingUntil.size >= MAX_RESTING_ENTRIES) {
-      for (const [k, until] of this.restingUntil) {
-        if (until <= now) this.restingUntil.delete(k);
-      }
-      while (this.restingUntil.size >= MAX_RESTING_ENTRIES) {
-        const oldest = this.restingUntil.keys().next().value;
-        if (oldest === undefined) break;
-        this.restingUntil.delete(oldest);
-      }
-    }
-    this.restingUntil.set(key, now + (this.options.coolOffMs ?? DEFAULTS.coolOffMs));
+    if (this.restingUntil.size >= 256) this.restingUntil.delete(this.restingUntil.keys().next().value!);
+    this.restingUntil.set(key, Date.now() + (this.options.coolOffMs ?? DEFAULTS.coolOffMs));
   }
 
   /**
@@ -288,43 +275,31 @@ export class DwnSockets {
     const ready = this.open.get(key);
     if (ready?.usable) return ready;
     const restingUntil = this.restingUntil.get(key);
-    if (restingUntil !== undefined) {
-      if (restingUntil > Date.now()) return undefined;
-      this.restingUntil.delete(key);
-    }
+    if (restingUntil && restingUntil > Date.now()) return undefined;
+    if (restingUntil) this.restingUntil.delete(key);
     let pending = this.opening.get(key);
     if (!pending) {
-      const gen = this.generation;
       const controller = new AbortController();
+      const { signal } = controller;
       const promise = (async () => {
         try {
           const address = await locate();
-          if (controller.signal.aborted || this.generation !== gen) return undefined;
-          const socket = await DwnSocket.connect(
-            url,
-            address,
-            headers,
-            this.options,
-            () => {
-              if (this.open.get(key) === socket) this.open.delete(key);
-            },
-            controller.signal,
-          );
-          if (controller.signal.aborted || this.generation !== gen) {
+          if (signal.aborted) return undefined;
+          const onClose = () => {
+            if (this.open.get(key) === socket) this.open.delete(key);
+          };
+          const socket = await DwnSocket.connect(url, address, headers, this.options, onClose, signal);
+          if (signal.aborted) {
             socket.close();
             return undefined;
           }
           this.open.set(key, socket);
           return socket;
         } catch {
-          if (!controller.signal.aborted && this.generation === gen) {
-            this.markResting(key);
-          }
+          if (!signal.aborted) this.markResting(key);
           return undefined;
         } finally {
-          if (this.opening.get(key)?.controller === controller) {
-            this.opening.delete(key);
-          }
+          if (this.opening.get(key)?.controller === controller) this.opening.delete(key);
         }
       })();
       pending = { promise, controller };
@@ -362,7 +337,6 @@ export class DwnSockets {
 
   /** Closes every open and in-flight socket. Called before a worker is suspended and when the process ends. */
   closeAll(): void {
-    this.generation++;
     for (const entry of [...this.opening.values()]) entry.controller.abort();
     this.opening.clear();
     for (const socket of [...this.open.values()]) socket.close();

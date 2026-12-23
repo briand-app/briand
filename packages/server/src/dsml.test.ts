@@ -27,20 +27,16 @@ test('visibleBeforeDsml hides complete and partial trailing DSML markers while s
 });
 
 test('parseDsmlToolCalls unescapes thought fragments in one pass and blocks prototype-polluting parameter names', () => {
-  const dsmlWithEscapes =
-    '{"thought":"Line1\\nLiteral\\\\nSlash\\/Quote\\"Tab\\tBack\\bForm\\fEnd"}<|DSML|calls>' +
-    '<|DSML|invoke name="records_save">' +
+  const raw =
+    '{"thought":"Line1\\nLiteral\\\\nSlash\\/Quote\\"Tab\\tBack\\bForm\\fEnd"}<|DSML|calls><|DSML|invoke name="records_save">' +
     '<|DSML|parameter name="title" string="true">Safe</|DSML|parameter>' +
     '<|DSML|parameter name="__proto__" string="false">{"polluted":true}</|DSML|parameter>' +
     '<|DSML|parameter name="constructor" string="true">evil</|DSML|parameter>' +
-    '<|DSML|parameter name="prototype" string="true">evil</|DSML|parameter>' +
-    '</|DSML|invoke></|DSML|calls>';
-  const parsed = parseDsmlToolCalls(dsmlWithEscapes);
-  assert.ok(parsed);
+    '<|DSML|parameter name="prototype" string="true">evil</|DSML|parameter></|DSML|invoke></|DSML|calls>';
+  const parsed = parseDsmlToolCalls(raw)!;
   assert.equal(parsed.thought, 'Line1\nLiteral\\nSlash/Quote"Tab\tBack\bForm\fEnd');
   assert.deepEqual(parsed.toolCalls, [{ name: 'records_save', arguments: { title: 'Safe' } }]);
   assert.equal(({} as { polluted?: boolean }).polluted, undefined);
-  assert.equal(Object.hasOwn(parsed.toolCalls[0].arguments, '__proto__'), false);
-  assert.equal(Object.hasOwn(parsed.toolCalls[0].arguments, 'constructor'), false);
-  assert.equal(Object.hasOwn(parsed.toolCalls[0].arguments, 'prototype'), false);
+  for (const k of ['__proto__', 'constructor', 'prototype'])
+    assert.equal(Object.hasOwn(parsed.toolCalls[0].arguments, k), false);
 });

@@ -445,19 +445,16 @@ export function formatReasoningDetails(details: unknown, options?: { fallbackJso
   const text = details
     .map(item => {
       if (typeof item === 'string') return item;
-      if (item && typeof item === 'object') {
-        const rec = item as Record<string, unknown>;
-        if (typeof rec.text === 'string') return rec.text;
-        if (typeof rec.summary === 'string') return rec.summary;
-        if (options?.fallbackJson) {
-          try {
-            return JSON.stringify(rec);
-          } catch {
-            return '';
-          }
-        }
+      if (!item || typeof item !== 'object') return '';
+      const rec = item as Record<string, unknown>;
+      if (typeof rec.text === 'string') return rec.text;
+      if (typeof rec.summary === 'string') return rec.summary;
+      if (!options?.fallbackJson) return '';
+      try {
+        return JSON.stringify(rec);
+      } catch {
+        return '';
       }
-      return '';
     })
     .filter(Boolean)
     .join('\n');
@@ -472,7 +469,8 @@ export function reassembleTraceChunks(rows: readonly Record<string, unknown>[]):
   >();
   const parents: Record<string, unknown>[] = [];
   for (const row of rows) {
-    if (row && typeof row === 'object' && row.kind === 'trace.chunk' && typeof row.parentTraceId === 'string') {
+    if (!row || typeof row !== 'object') continue;
+    if (row.kind === 'trace.chunk' && typeof row.parentTraceId === 'string') {
       if (typeof row.partIndex !== 'number' || !Number.isInteger(row.partIndex) || row.partIndex < 0) continue;
       const list = chunksByParent.get(row.parentTraceId) ?? [];
       list.push({
@@ -484,69 +482,46 @@ export function reassembleTraceChunks(rows: readonly Record<string, unknown>[]):
         payload: typeof row.payload === 'string' ? row.payload : '',
       });
       chunksByParent.set(row.parentTraceId, list);
-    } else if (row && typeof row === 'object') {
+    } else {
       parents.push(row);
     }
   }
   const output: AnyTraceRecord[] = [];
   for (const row of parents) {
-    if (row.chunked === true && typeof row.traceId === 'string') {
-      const allChunks = chunksByParent.get(row.traceId);
-      if (allChunks?.length) {
-        const expectedIds = Array.isArray(row.chunkIds)
-          ? row.chunkIds.filter((id): id is string => typeof id === 'string')
-          : [];
-        const matched =
-          expectedIds.length && allChunks.some(chunk => chunk.id && expectedIds.includes(chunk.id))
-            ? allChunks.filter(chunk => chunk.id && expectedIds.includes(chunk.id))
-            : expectedIds.length && allChunks.some(chunk => typeof chunk.id === 'string')
-              ? []
-              : allChunks;
-        const reportedTotals = new Set(
-          matched
-            .map(chunk => chunk.totalParts)
-            .filter((total): total is number => typeof total === 'number' && Number.isInteger(total) && total > 0),
-        );
-        const inferredTotal = reportedTotals.size === 1 ? [...reportedTotals][0] : undefined;
-        const expectedTotal = expectedIds.length || inferredTotal || 0;
-        if (expectedTotal > 0) {
-          const byIndex = new Map<number, string>();
-          for (const chunk of matched) {
-            if (chunk.partIndex < 0 || chunk.partIndex >= expectedTotal) continue;
-            if (!byIndex.has(chunk.partIndex)) byIndex.set(chunk.partIndex, chunk.payload);
-          }
-          if (byIndex.size === expectedTotal) {
-            const payloads: string[] = [];
-            let complete = true;
-            for (let i = 0; i < expectedTotal; i++) {
-              const part = byIndex.get(i);
-              if (part === undefined) {
-                complete = false;
-                break;
-              }
-              payloads.push(part);
-            }
-            if (complete) {
-              try {
-                const parsed = JSON.parse(payloads.join('')) as Record<string, unknown>;
-                output.push({
-                  ...parsed,
-                  ...(typeof row.id === 'string' ? { id: row.id } : {}),
-                  ...(row.pendingSync === true ? { pendingSync: true } : {}),
-                } as AnyTraceRecord);
-                continue;
-              } catch {
-                // Fall through to stub if chunk assembly fails.
-              }
-            }
-          }
-        }
+    const allChunks =
+      row.chunked === true && typeof row.traceId === 'string' ? chunksByParent.get(row.traceId) : undefined;
+    if (allChunks?.length) {
+      const expectedIds = Array.isArray(row.chunkIds)
+        ? row.chunkIds.filter((id): id is string => typeof id === 'string')
+        : [];
+      const matched = expectedIds.length
+        ? allChunks.some(c => c.id && expectedIds.includes(c.id))
+          ? allChunks.filter(c => c.id && expectedIds.includes(c.id))
+          : allChunks.some(c => typeof c.id === 'string')
+            ? []
+            : allChunks
+        : allChunks;
+      const totals = new Set(matched.map(c => c.totalParts).filter((n): n is number => n !== undefined));
+      const expectedTotal = expectedIds.length || (totals.size === 1 ? [...totals][0]! : 0);
+      const byIndex = new Map<number, string>();
+      for (const c of matched) {
+        if (c.partIndex < expectedTotal && !byIndex.has(c.partIndex)) byIndex.set(c.partIndex, c.payload);
+      }
+      if (expectedTotal > 0 && byIndex.size === expectedTotal) {
+        try {
+          const parsed = JSON.parse(
+            Array.from({ length: expectedTotal }, (_, i) => byIndex.get(i)!).join(''),
+          ) as Record<string, unknown>;
+          output.push({
+            ...parsed,
+            ...(typeof row.id === 'string' ? { id: row.id } : {}),
+            ...(row.pendingSync === true ? { pendingSync: true } : {}),
+          } as AnyTraceRecord);
+          continue;
+        } catch {}
       }
     }
-    output.push({
-      ...row,
-      kind: typeof row.kind === 'string' ? row.kind : 'assistant.turn',
-    } as AnyTraceRecord);
+    output.push({ ...row, kind: typeof row.kind === 'string' ? row.kind : 'assistant.turn' } as AnyTraceRecord);
   }
   return output.sort(
     (a, b) =>

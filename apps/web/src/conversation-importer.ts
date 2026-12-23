@@ -65,18 +65,18 @@ function isImportActive(expectedOwner: string, signal?: AbortSignal): boolean {
   return snap.phase === 'connected' && snap.did === expectedOwner;
 }
 
-interface ImportBatchContext {
+type ImportBatch = {
   importMap: Record<string, ImportedConversationMapEntry>;
-  existingConvs: Array<Conversation & { id: string }>;
-  messagesByConvId: Map<string, Message[]>;
-  crdtAuthorized?: boolean;
-  dirtyMap: boolean;
-}
+  convs: Array<Conversation & { id: string }>;
+  msgs: Map<string, Message[]>;
+  crdt?: boolean;
+  dirty?: boolean;
+};
 
-async function upsertExternalConversationInternal(
+export async function upsertExternalConversationToDwn(
   input: ExternalConversationInput,
   options?: ConversationImportOptions,
-  batch?: ImportBatchContext,
+  batch?: ImportBatch,
 ): Promise<{
   conversationId: string;
   created: boolean;
@@ -105,7 +105,7 @@ async function upsertExternalConversationInternal(
 
   const formattedTitle = formatSourcePrefix(input.source, input.title);
   const existingConvs =
-    batch?.existingConvs ??
+    batch?.convs ??
     ((await browserData.list('conversation', owner).catch(() => [])) as unknown as Array<
       Conversation & { id: string }
     >);
@@ -143,23 +143,19 @@ async function upsertExternalConversationInternal(
       owner,
     );
     created = true;
-    if (batch) {
-      batch.existingConvs.push(targetConv);
-      batch.messagesByConvId.set(targetConv.id, []);
-    }
+    batch?.convs.push(targetConv);
+    batch?.msgs.set(targetConv.id, []);
   }
 
   if (!isImportActive(owner, options?.signal)) return null;
-  let convMessages: Message[];
-  if (batch) {
-    convMessages = batch.messagesByConvId.get(targetConv.id) ?? [];
-    if (!batch.messagesByConvId.has(targetConv.id)) batch.messagesByConvId.set(targetConv.id, convMessages);
-  } else {
-    const allExistingMessages = (await browserData.list('message', owner).catch(() => [])) as unknown as Message[];
-    if (!isImportActive(owner, options?.signal)) return null;
-    convMessages = allExistingMessages
+  let convMessages = batch?.msgs.get(targetConv.id);
+  if (!convMessages) {
+    const all = batch ? [] : ((await browserData.list('message', owner).catch(() => [])) as unknown as Message[]);
+    if (!batch && !isImportActive(owner, options?.signal)) return null;
+    convMessages = all
       .filter(m => m.conversationId === targetConv!.id)
       .sort((a, b) => String(a.createdAt).localeCompare(String(b.createdAt)) || a.id.localeCompare(b.id));
+    batch?.msgs.set(targetConv.id, convMessages);
   }
 
   const existingSignatures = new Set(convMessages.map(m => `${m.role}\0${m.content.trim()}`));
@@ -198,7 +194,7 @@ async function upsertExternalConversationInternal(
     if (!isImportActive(owner, options?.signal)) return null;
     try {
       const canCrdt = batch
-        ? (batch.crdtAuthorized ??= await browserConversationCrdt.authorized(owner).catch(() => false))
+        ? (batch.crdt ??= await browserConversationCrdt.authorized(owner).catch(() => false))
         : await browserConversationCrdt.authorized(owner);
       if (canCrdt) {
         if (!isImportActive(owner, options?.signal)) return null;
@@ -218,11 +214,8 @@ async function upsertExternalConversationInternal(
     messageCount: convMessages.length,
     updatedAt: convUpdatedAt,
   };
-  if (batch) {
-    batch.dirtyMap = true;
-  } else {
-    await browserData.writeLocalState(owner, IMPORT_MAP_STATE_KEY, importMap).catch(() => undefined);
-  }
+  if (batch) batch.dirty = true;
+  else await browserData.writeLocalState(owner, IMPORT_MAP_STATE_KEY, importMap).catch(() => undefined);
 
   return {
     conversationId: targetConv.id,
@@ -230,18 +223,6 @@ async function upsertExternalConversationInternal(
     addedMessages,
     totalMessages: convMessages.length,
   };
-}
-
-export async function upsertExternalConversationToDwn(
-  input: ExternalConversationInput,
-  options?: ConversationImportOptions,
-): Promise<{
-  conversationId: string;
-  created: boolean;
-  addedMessages: number;
-  totalMessages: number;
-} | null> {
-  return upsertExternalConversationInternal(input, options);
 }
 
 export async function importExternalConversationsBatch(
@@ -256,47 +237,33 @@ export async function importExternalConversationsBatch(
   aborted?: boolean;
 }> {
   const expectedOwner = options?.expectedOwner ?? browserData.getSnapshot().did;
+  const empty = { importedConversations: 0, updatedConversations: 0, addedMessages: 0 };
   if (!expectedOwner || !isImportActive(expectedOwner, options?.signal)) {
-    return {
-      importedConversations: 0,
-      updatedConversations: 0,
-      addedMessages: 0,
-      ...(options?.signal?.aborted ? { aborted: true } : {}),
-    };
+    return { ...empty, ...(options?.signal?.aborted ? { aborted: true } : {}) };
   }
+  if (!conversations.length) return empty;
 
-  if (conversations.length === 0) {
-    return { importedConversations: 0, updatedConversations: 0, addedMessages: 0 };
-  }
-
-  // Preload conversations, messages, and import map once for the whole batch (O(1) DWN scans).
-  const [rawImportMap, rawExistingConvs, rawAllMessages] = await Promise.all([
+  const [rawMap, rawConvs, rawMsgs] = await Promise.all([
     browserData
       .readLocalState<Record<string, ImportedConversationMapEntry>>(expectedOwner, IMPORT_MAP_STATE_KEY)
       .catch(() => undefined),
     browserData.list('conversation', expectedOwner).catch(() => []),
     browserData.list('message', expectedOwner).catch(() => []),
   ]);
-  if (!isImportActive(expectedOwner, options?.signal)) {
-    return { importedConversations: 0, updatedConversations: 0, addedMessages: 0, aborted: true };
+  if (!isImportActive(expectedOwner, options?.signal)) return { ...empty, aborted: true };
+  const msgs = new Map<string, Message[]>();
+  for (const m of (rawMsgs as unknown as Message[]).sort(
+    (a, b) => String(a.createdAt).localeCompare(String(b.createdAt)) || a.id.localeCompare(b.id),
+  )) {
+    if (!m?.conversationId) continue;
+    const list = msgs.get(m.conversationId);
+    if (list) list.push(m);
+    else msgs.set(m.conversationId, [m]);
   }
-
-  const messagesByConvId = new Map<string, Message[]>();
-  for (const msg of rawAllMessages as unknown as Message[]) {
-    if (!msg?.conversationId) continue;
-    const list = messagesByConvId.get(msg.conversationId);
-    if (list) list.push(msg);
-    else messagesByConvId.set(msg.conversationId, [msg]);
-  }
-  for (const list of messagesByConvId.values()) {
-    list.sort((a, b) => String(a.createdAt).localeCompare(String(b.createdAt)) || a.id.localeCompare(b.id));
-  }
-
-  const batch: ImportBatchContext = {
-    importMap: rawImportMap ?? {},
-    existingConvs: [...(rawExistingConvs as unknown as Array<Conversation & { id: string }>)],
-    messagesByConvId,
-    dirtyMap: false,
+  const batch: ImportBatch = {
+    importMap: rawMap ?? {},
+    convs: [...(rawConvs as unknown as Array<Conversation & { id: string }>)],
+    msgs,
   };
 
   let importedConversations = 0;
@@ -313,16 +280,9 @@ export async function importExternalConversationsBatch(
       }
       const item = conversations[i]!;
       onProgress?.(i + 1, conversations.length, item.title);
-      let res: Awaited<ReturnType<typeof upsertExternalConversationInternal>>;
+      let res: Awaited<ReturnType<typeof upsertExternalConversationToDwn>>;
       try {
-        res = await upsertExternalConversationInternal(
-          item,
-          {
-            signal: options?.signal,
-            expectedOwner,
-          },
-          batch,
-        );
+        res = await upsertExternalConversationToDwn(item, { signal: options?.signal, expectedOwner }, batch);
       } catch (error) {
         if (!isImportActive(expectedOwner, options?.signal)) {
           aborted = true;
@@ -343,7 +303,7 @@ export async function importExternalConversationsBatch(
       addedMessages += res.addedMessages;
     }
   } finally {
-    if (batch.dirtyMap && isImportActive(expectedOwner)) {
+    if (batch.dirty && isImportActive(expectedOwner)) {
       await browserData.writeLocalState(expectedOwner, IMPORT_MAP_STATE_KEY, batch.importMap).catch(() => undefined);
     }
   }

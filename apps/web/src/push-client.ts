@@ -54,66 +54,27 @@ export async function getExistingPushSubscription(): Promise<PushSubscription | 
   return reg.pushManager.getSubscription();
 }
 
-const LOCAL_PUSH_ENDPOINTS_KEY = 'briand:push-endpoints:v1';
+const PUSH_ENDPOINTS_KEY = 'briand:push-endpoints:v1';
 
-function readLocalPushEndpoints(): Record<string, string> {
+function localPushEndpoint(id: string, set?: string): string | undefined {
   try {
-    if (typeof localStorage === 'undefined') return {};
-    const raw = localStorage.getItem(LOCAL_PUSH_ENDPOINTS_KEY);
-    if (!raw) return {};
-    const parsed = JSON.parse(raw);
-    if (!parsed || typeof parsed !== 'object' || Array.isArray(parsed)) return {};
-    const out: Record<string, string> = {};
-    for (const [k, v] of Object.entries(parsed)) {
-      if (typeof v === 'string' && v) out[k] = v;
+    const parsed = JSON.parse(localStorage.getItem(PUSH_ENDPOINTS_KEY) || '{}');
+    const map: Record<string, string> = parsed && typeof parsed === 'object' && !Array.isArray(parsed) ? parsed : {};
+    if (set !== undefined) {
+      map[id] = set;
+      localStorage.setItem(PUSH_ENDPOINTS_KEY, JSON.stringify(Object.fromEntries(Object.entries(map).slice(-24))));
+      return set;
     }
-    return out;
+    const endpoint = typeof map[id] === 'string' && map[id] ? map[id] : undefined;
+    if (id in map) {
+      delete map[id];
+      if (Object.keys(map).length) localStorage.setItem(PUSH_ENDPOINTS_KEY, JSON.stringify(map));
+      else localStorage.removeItem(PUSH_ENDPOINTS_KEY);
+    }
+    return endpoint;
   } catch {
-    return {};
+    return undefined;
   }
-}
-
-function writeLocalPushEndpoints(map: Record<string, string>): void {
-  try {
-    if (typeof localStorage === 'undefined') return;
-    const entries = Object.entries(map).slice(-24);
-    if (!entries.length) localStorage.removeItem(LOCAL_PUSH_ENDPOINTS_KEY);
-    else localStorage.setItem(LOCAL_PUSH_ENDPOINTS_KEY, JSON.stringify(Object.fromEntries(entries)));
-  } catch {
-    /* ignore storage failures */
-  }
-}
-
-function rememberLocalPushEndpoint(subscriptionId: string, endpoint: string): void {
-  const map = readLocalPushEndpoints();
-  map[subscriptionId] = endpoint;
-  writeLocalPushEndpoints(map);
-}
-
-function takeLocalPushEndpoint(subscriptionId: string): string | undefined {
-  const map = readLocalPushEndpoints();
-  const endpoint = map[subscriptionId];
-  if (subscriptionId in map) {
-    delete map[subscriptionId];
-    writeLocalPushEndpoints(map);
-  }
-  return endpoint;
-}
-
-function sameApplicationServerKey(
-  existingKey: ArrayBuffer | ArrayBufferView | null | undefined,
-  expected: Uint8Array,
-): boolean {
-  if (!existingKey) return false;
-  const actual =
-    existingKey instanceof ArrayBuffer
-      ? new Uint8Array(existingKey)
-      : new Uint8Array(existingKey.buffer, existingKey.byteOffset, existingKey.byteLength);
-  if (actual.byteLength !== expected.byteLength) return false;
-  for (let i = 0; i < actual.byteLength; i++) {
-    if (actual[i] !== expected[i]) return false;
-  }
-  return true;
 }
 
 export async function subscribeToWebPush(vapidPublicKey: string): Promise<PushSubscriptionPublic> {
@@ -127,7 +88,13 @@ export async function subscribeToWebPush(vapidPublicKey: string): Promise<PushSu
   const reg = await navigator.serviceWorker.ready;
   const expectedKey = new Uint8Array(fromBase64Url(vapidPublicKey));
   let existing = await reg.pushManager.getSubscription();
-  if (existing && existing.options && !sameApplicationServerKey(existing.options.applicationServerKey, expectedKey)) {
+  const curKey = existing?.options?.applicationServerKey;
+  const curBytes = curKey
+    ? ArrayBuffer.isView(curKey)
+      ? new Uint8Array(curKey.buffer, curKey.byteOffset, curKey.byteLength)
+      : new Uint8Array(curKey)
+    : undefined;
+  if (existing?.options && (!curBytes || toBase64Url(curBytes) !== toBase64Url(expectedKey))) {
     await existing.unsubscribe().catch(() => {});
     existing = null;
   }
@@ -152,7 +119,7 @@ export async function subscribeToWebPush(vapidPublicKey: string): Promise<PushSu
       label: deviceLabel(),
     }),
   });
-  rememberLocalPushEndpoint(res.subscription.id, sub.endpoint);
+  localPushEndpoint(res.subscription.id, sub.endpoint);
   return res.subscription;
 }
 
@@ -160,8 +127,7 @@ export async function unsubscribePushDevice(subscriptionId: string, matchEndpoin
   await backgroundApi(`/push/subscriptions/${encodeURIComponent(subscriptionId)}`, {
     method: 'DELETE',
   });
-  const storedEndpoint = takeLocalPushEndpoint(subscriptionId);
-  const expectedEndpoint = matchEndpoint ?? storedEndpoint;
+  const expectedEndpoint = matchEndpoint ?? localPushEndpoint(subscriptionId);
   if (!expectedEndpoint) return;
   try {
     const existing = await getExistingPushSubscription();

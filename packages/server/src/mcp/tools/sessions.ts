@@ -432,43 +432,28 @@ function resolveSyncExternalId(
   const threadDigest = createHash('sha256')
     .update(canonicalJson({ source, title: rawTitle, firstMessage: firstMessageContent }))
     .digest('hex');
-  const existingBinding = ctx.options.store.checkIdempotencyBatch?.({
-    actorSpiffeId: entry.spiffeId,
-    grantGeneration: ctx.lineage(entry),
-    operation: 'conversation_sync_thread',
-    idempotencyKey: retryKey,
-    payloadDigest: threadDigest,
-  });
-  if (existingBinding?.conflict) {
-    throw new MemoryMcpError(
-      'This idempotencyKey was already used for a different conversation sync.',
-      409,
-      'IDEMPOTENCY_CONFLICT',
-    );
-  }
-  if (existingBinding?.existingResult && typeof existingBinding.existingResult.externalId === 'string') {
-    return existingBinding.existingResult.externalId;
-  }
+  const checkBinding = (result?: { externalId: string }) => {
+    const res = ctx.options.store.checkIdempotencyBatch?.({
+      actorSpiffeId: entry.spiffeId,
+      grantGeneration: ctx.lineage(entry),
+      operation: 'conversation_sync_thread',
+      idempotencyKey: retryKey,
+      payloadDigest: threadDigest,
+      ...(result ? { result } : {}),
+    });
+    if (res?.conflict) {
+      throw new MemoryMcpError(
+        'This idempotencyKey was already used for a different conversation sync.',
+        409,
+        'IDEMPOTENCY_CONFLICT',
+      );
+    }
+    return typeof res?.existingResult?.externalId === 'string' ? res.existingResult.externalId : undefined;
+  };
+  const existing = checkBinding();
+  if (existing) return existing;
   const generated = `thread-${randomUUID()}`;
-  const storedBinding = ctx.options.store.checkIdempotencyBatch?.({
-    actorSpiffeId: entry.spiffeId,
-    grantGeneration: ctx.lineage(entry),
-    operation: 'conversation_sync_thread',
-    idempotencyKey: retryKey,
-    payloadDigest: threadDigest,
-    result: { externalId: generated },
-  });
-  if (storedBinding?.conflict) {
-    throw new MemoryMcpError(
-      'This idempotencyKey was already used for a different conversation sync.',
-      409,
-      'IDEMPOTENCY_CONFLICT',
-    );
-  }
-  if (storedBinding?.existingResult && typeof storedBinding.existingResult.externalId === 'string') {
-    return storedBinding.existingResult.externalId;
-  }
-  return generated;
+  return checkBinding({ externalId: generated }) ?? generated;
 }
 
 async function syncConversationPayload(
@@ -486,19 +471,14 @@ async function syncConversationPayload(
   | undefined
 > {
   const workspace = ctx.options.background!;
-  if (typeof raw.title === 'string' && detectCredentialLeak(raw.title).leaked) {
-    throw new MemoryMcpError(
-      'Raw credentials and secrets cannot be stored in synced conversations.',
-      400,
-      'CREDENTIAL_BLOCKED',
-    );
-  }
-  if (typeof raw.summary === 'string' && detectCredentialLeak(raw.summary).leaked) {
-    throw new MemoryMcpError(
-      'Raw credentials and secrets cannot be stored in synced conversations.',
-      400,
-      'CREDENTIAL_BLOCKED',
-    );
+  for (const field of [raw.title, raw.summary]) {
+    if (typeof field === 'string' && detectCredentialLeak(field).leaked) {
+      throw new MemoryMcpError(
+        'Raw credentials and secrets cannot be stored in synced conversations.',
+        400,
+        'CREDENTIAL_BLOCKED',
+      );
+    }
   }
   const rawMessages = Array.isArray(raw.messages) ? raw.messages : [];
   const { messages, duplicateCount, omittedCount } = sanitizeSyncMessages(ctx, rawMessages);

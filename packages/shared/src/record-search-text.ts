@@ -22,25 +22,19 @@ function cleanScalar(value: unknown): string | undefined {
   return undefined;
 }
 
-function filterSecretKeys(obj: Record<string, unknown>, depth = 0, seen?: WeakSet<object>): Record<string, unknown> {
-  if (depth > 8) return {};
-  const visited = seen ?? new WeakSet<object>();
-  if (visited.has(obj)) return {};
-  visited.add(obj);
-  try {
-    const out: Record<string, unknown> = {};
-    for (const [key, value] of Object.entries(obj)) {
-      if (isSecretFieldKey(key) || SKIP_KEY_RE.test(key)) continue;
-      if (isRecord(value)) {
-        out[key] = filterSecretKeys(value, depth + 1, visited);
-      } else {
-        out[key] = value;
-      }
-    }
-    return out;
-  } finally {
-    visited.delete(obj);
+function filterSecretKeys(
+  obj: Record<string, unknown>,
+  depth = 0,
+  seen = new WeakSet<object>(),
+): Record<string, unknown> {
+  if (depth > 8 || seen.has(obj)) return {};
+  seen.add(obj);
+  const out: Record<string, unknown> = {};
+  for (const [k, v] of Object.entries(obj)) {
+    if (!isSecretFieldKey(k) && !SKIP_KEY_RE.test(k)) out[k] = isRecord(v) ? filterSecretKeys(v, depth + 1, seen) : v;
   }
+  seen.delete(obj);
+  return out;
 }
 
 /**

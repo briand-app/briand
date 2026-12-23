@@ -17,8 +17,14 @@ import {
 } from '@briand/shared/briand-protocol';
 import { canonicalJson } from '@briand/shared/record-schema';
 import { BACKGROUND_CONTEXT_ID, internalWorkspaceBundle } from '@briand/shared/workspace-protocol';
+import { NOTEBOOK_PROTOCOL_URI, planNotebookEdit } from '@briand/shared/notebook-crdt';
+import { purgeTargetDigest } from '@briand/shared/purge-plan';
 import { sealDelegatedSessionForMachine } from '@briand/shared/capability-contract';
+import { readNotebookPage } from './background-dwn/notebook.js';
 import { BackgroundDwnStore } from './background-dwn-store.js';
+import { BackgroundJobLedger } from './background-jobs.js';
+import { BackgroundSyncService } from './background-sync.js';
+import { authorizeWorkspaceJob, disableWorkspace } from './workspace/sessions.js';
 import { DelegatedDwnSessionPool } from './mcp/stores/index.js';
 import { createDefaultLocalConnectorEntry } from './mcp/server/index.js';
 import { WorkerMachineRuntime } from './worker-machine-runtime.js';
@@ -1808,38 +1814,31 @@ test('WorkerMachineRuntime maps session-snapshots to SESSION_PROTOCOL_URI so rev
   });
   try {
     const key = (await runtime.getPublicKeys()).enclavePublicKeyJwk;
+    const seal = (contextId: string, grantGeneration: number, sessionPayload: typeof f.sessionPayload) =>
+      sealDelegatedSessionForMachine({
+        ownerDid: f.owner.did.uri,
+        machineId: runtime.machineId,
+        contextId,
+        grantGeneration,
+        sessionPayload,
+        machinePublicKeyJwk: key,
+      });
     const standingPayload = f.sessionPayload;
-    const first = await sealDelegatedSessionForMachine({
-      ownerDid: f.owner.did.uri,
-      machineId: runtime.machineId,
-      contextId: BACKGROUND_CONTEXT_ID,
-      grantGeneration: 1,
-      sessionPayload: standingPayload,
-      machinePublicKeyJwk: key,
-    });
     await runtime.storeDelegatedReadSession({
       contextId: BACKGROUND_CONTEXT_ID,
       grantGeneration: 1,
       allowedProtocols: f.allowedModules,
-      envelope: first,
+      envelope: await seal(BACKGROUND_CONTEXT_ID, 1, standingPayload),
     });
 
     // Replace primary session with a second delegate, archiving the first.
     await f.renew();
     const newerPayload = f.sessionPayload;
-    const second = await sealDelegatedSessionForMachine({
-      ownerDid: f.owner.did.uri,
-      machineId: runtime.machineId,
-      contextId: BACKGROUND_CONTEXT_ID,
-      grantGeneration: 2,
-      sessionPayload: newerPayload,
-      machinePublicKeyJwk: key,
-    });
     await runtime.storeDelegatedReadSession({
       contextId: BACKGROUND_CONTEXT_ID,
       grantGeneration: 2,
       allowedProtocols: f.allowedModules,
-      envelope: second,
+      envelope: await seal(BACKGROUND_CONTEXT_ID, 2, newerPayload),
     });
 
     // Revoke BriandProtocol/SessionProtocol read grants on the NEWER (primary) delegate ONLY.
@@ -1858,361 +1857,111 @@ test('WorkerMachineRuntime maps session-snapshots to SESSION_PROTOCOL_URI so rev
     // SESSION_PROTOCOL_URI, mark primary refused, and succeed via the standing archived delegate!
     const res = await runtime.executeBackgroundData({ operation: 'session-snapshots' }, Date.now() + 30_000);
     assert.deepEqual(res.sessionSnapshots, {});
+
+    // Strict-subset protocol narrowing at same generation succeeds; re-adding or expanding fails with 409.
+    const [mA, mB, mC] = ['goals', 'tasks', 'notes'].map(m => `https://enbox.id/modules/${m}/v1`);
+    const store = async (allowedProtocols: string[]) => {
+      const envelope = await seal('conn-1', 1, standingPayload);
+      return runtime.storeDelegatedReadSession({ contextId: 'conn-1', grantGeneration: 1, allowedProtocols, envelope });
+    };
+    await store([mA, mB]);
+    assert.deepEqual(await store([mA]), { ok: true, contextId: 'conn-1', grantGeneration: 1 });
+    for (const bad of [
+      [mA, mB],
+      [mA, mC],
+    ])
+      await assert.rejects(store(bad), (e: any) => e.status === 409 && e.code === 'STALE_DELEGATION_GENERATION');
   } finally {
     await runtime.close();
     await f.close();
   }
 });
 
-test('readNotebookPage paginates past 10 pages without silent truncation and throws on stalled cursor or exceeded cap', async () => {
-  const { readNotebookPage } = await import('./background-dwn/notebook.js');
-  const { NOTEBOOK_PROTOCOL_URI, planNotebookEdit } = await import('@briand/shared/notebook-crdt');
-  const makeDelta = (text: string) => {
-    const plan = planNotebookEdit([], { mode: 'create', text });
-    const bytes = new Uint8Array(plan.delta!);
-    plan.destroy();
-    return bytes;
+test('readNotebookPage pagination/stalled cursor, BackgroundSyncService revert/purge, and authorizeWorkspaceJob', async () => {
+  const mk = (text: string) => {
+    const p = planNotebookEdit([], { mode: 'create', text });
+    const b = new Uint8Array(p.delta!);
+    return (p.destroy(), b);
   };
-  const page12Delta = makeDelta('line-from-page-12');
-  const emptyDelta = makeDelta('');
+  const [p12, empty] = [mk('line-from-page-12'), mk('')];
+  const rec = (id: string, b: BlobPart, ts?: string) => {
+    const d = ts ? { messageTimestamp: ts } : {};
+    return { id, rawMessage: { descriptor: d }, data: { blob: async () => new Blob([b]) } };
+  };
+  const nbOp = { operation: 'notebook-read' as const, pageContextId: 'nb1/page1' };
+  const runNb = (query: any) =>
+    readNotebookPage({ connectedDid: 'did:ex:nb', dwn: { records: { query } } } as any, nbOp, [NOTEBOOK_PROTOCOL_URI]);
+  let pages = 0;
+  const h = await runNb(async (req: any) => {
+    const p = Number(req.pagination?.cursor?.page ?? 0);
+    const records = [rec(`d-${++pages}`, p === 11 ? p12 : empty, `2026-12-01T00:00:${String(p).padStart(2, '0')}Z`)];
+    return { status: { code: 200 }, records, ...(p < 11 ? { cursor: { page: p + 1 } } : {}) };
+  });
+  assert.deepEqual([pages, h.notebookPage?.deltaCount, h.notebookPage?.text], [12, 12, 'line-from-page-12']);
+  const stalled = async () => ({ status: { code: 200 }, records: [rec('l', empty)], cursor: { page: 'stuck' } });
+  await assert.rejects(runNb(stalled), (e: any) => e.code === 'NOTEBOOK_PAGINATION_STALLED');
 
-  // 1. 12 pages (> old page < 10 silent cliff) are all read and hydrated.
-  let queryPages = 0;
-  const fakeEnbox12 = {
-    connectedDid: 'did:example:notebook-owner',
-    dwn: {
-      records: {
-        query: async (req: any) => {
-          const page = Number(req.pagination?.cursor?.page ?? 0);
-          queryPages++;
-          const isLast = page === 11;
-          return {
-            status: { code: 200 },
-            records: [
-              {
-                id: `delta-${page}`,
-                rawMessage: { descriptor: { messageTimestamp: `2026-12-01T00:00:${String(page).padStart(2, '0')}Z` } },
-                data: { blob: async () => new Blob([isLast ? page12Delta : emptyDelta]) },
-              },
-            ],
-            ...(isLast ? {} : { cursor: { page: page + 1 } }),
-          };
-        },
-      },
-    },
-  } as any;
-  const hydrated = await readNotebookPage(fakeEnbox12, { operation: 'notebook-read', pageContextId: 'nb1/page1' }, [
-    NOTEBOOK_PROTOCOL_URI,
-  ]);
-  assert.equal(queryPages, 12);
-  assert.equal(hydrated.notebookPage?.deltaCount, 12);
-  assert.equal(hydrated.notebookPage?.text, 'line-from-page-12');
-
-  // 2. Stalled cursor throws explicit NOTEBOOK_PAGINATION_STALLED instead of looping forever.
-  const stalledEnbox = {
-    connectedDid: 'did:example:notebook-owner',
-    dwn: {
-      records: {
-        query: async () => ({
-          status: { code: 200 },
-          records: [
-            {
-              id: 'delta-loop',
-              rawMessage: { descriptor: {} },
-              data: { blob: async () => new Blob([emptyDelta]) },
-            },
-          ],
-          cursor: { page: 'stuck' },
-        }),
-      },
-    },
-  } as any;
-  await assert.rejects(
-    readNotebookPage(stalledEnbox, { operation: 'notebook-read', pageContextId: 'nb1/page1' }, [NOTEBOOK_PROTOCOL_URI]),
-    (err: Error & { code?: string }) => err.code === 'NOTEBOOK_PAGINATION_STALLED',
-  );
-});
-
-test('BackgroundSyncService handles v1->v2->v1 message revert, job-scoped external-conversation creation, and DWN purge suppression for deleted conversations', async () => {
-  const { BackgroundSyncService } = await import('./background-sync.js');
-  const { purgeTargetDigest } = await import('@briand/shared/purge-plan');
-  const { BackgroundJobLedger } = await import('./background-jobs.js');
   const f = await createBackgroundDwnHarness();
-  const outbox = new BackgroundDwnStore({
-    ownerDid: f.owner.did.uri,
-    path: join(f.dir, 'sync-outbox.sqlite'),
-    acquire: f.acquire,
-    resolveBundle: async () => internalWorkspaceBundle(BRIAND_PROTOCOL_URI),
-  });
-  const jobs = new BackgroundJobLedger({
-    path: join(f.dir, 'sync-jobs.sqlite'),
-    secret: 'sync-test-secret-at-least-32-bytes-long!',
-  });
-
-  const owner = f.owner.did.uri;
-  const workspace = {
-    coordinator: { jobs },
-    connectorHasScope: () => true,
-    data: (_owner: string, op: any) => outbox.execute(op),
-    capture: {
-      records: async (_owner: string, module: string, path: string) =>
-        (await outbox.execute({ operation: 'query', module, path })).records ?? [],
-    },
-  } as any;
-
-  const makeCtx = (jobId: string, createdAt: string) => {
-    let cp: unknown;
-    return {
-      lease: {
-        ownerDid: owner,
-        job: { id: jobId, createdAt, origin: { channel: 'mcp', actorId: 'actor-1' } },
-        get checkpoint() {
-          return cp;
-        },
-      },
-      checkpoint: (_stage: string, value: unknown) => {
-        cp = value;
-      },
-    } as any;
+  const resolveBundle = async () => internalWorkspaceBundle(BRIAND_PROTOCOL_URI);
+  const { dir, acquire } = f;
+  const outbox = new BackgroundDwnStore({ ownerDid: f.owner.did.uri, path: join(dir, 's.db'), acquire, resolveBundle });
+  const jobs = new BackgroundJobLedger({ path: join(dir, 'j.db'), secret: 'sync-secret-at-least-32-bytes-long!' });
+  const q = (path: string) =>
+    outbox.execute({ operation: 'query', module: BRIAND_PROTOCOL_URI, path }).then(r => r.records ?? []);
+  const capture = { records: (_: string, _m: string, p: string) => q(p) };
+  const dataFn = (_: string, o: any) => outbox.execute(o);
+  const ws = { coordinator: { jobs }, connectorHasScope: () => true, data: dataFn, capture };
+  const sync = new BackgroundSyncService(ws as any);
+  const ctx = (id: string, sec: number) => {
+    const job = { id, createdAt: `2026-12-01T00:00:0${sec}.000Z`, origin: { channel: 'mcp', actorId: 'a1' } };
+    const lease: any = { ownerDid: f.owner.did.uri, job };
+    return { lease, checkpoint: (_: string, v: unknown) => (lease.checkpoint = v) } as any;
   };
-
+  const send = (sec: number, id: string, content: string) => {
+    const session = { source: 'claude', externalId: 't-rev', title: 'Rev', messages: [{ id, role: 'user', content }] };
+    return sync.conversation({ session }, ctx(`j-${sec}`, sec));
+  };
   try {
-    const sync = new BackgroundSyncService(workspace);
-
-    // 1. Sync v1, update to v2, then revert v2 -> v1 without 409 BACKGROUND_OPERATION_CONFLICT.
-    const r1 = await sync.conversation(
-      {
-        session: {
-          source: 'claude',
-          externalId: 'thread-revert',
-          title: 'Revert test',
-          messages: [{ id: 'm1', role: 'user', content: 'version one' }],
-        },
-      },
-      makeCtx('job-sync-1', '2026-12-01T00:00:01.000Z'),
-    );
-    assert.equal((r1.result as any).acceptedCount, 1);
-
-    const r2 = await sync.conversation(
-      {
-        session: {
-          source: 'claude',
-          externalId: 'thread-revert',
-          title: 'Revert test',
-          messages: [{ id: 'm1', role: 'user', content: 'version two' }],
-        },
-      },
-      makeCtx('job-sync-2', '2026-12-01T00:00:02.000Z'),
-    );
-    assert.equal((r2.result as any).acceptedCount, 1);
-
-    const r3 = await sync.conversation(
-      {
-        session: {
-          source: 'claude',
-          externalId: 'thread-revert',
-          title: 'Revert test',
-          messages: [{ id: 'm1', role: 'user', content: 'version one' }],
-        },
-      },
-      makeCtx('job-sync-3', '2026-12-01T00:00:03.000Z'),
-    );
-    assert.equal((r3.result as any).acceptedCount, 1);
-    const msgs = (await outbox.execute({ operation: 'query', module: BRIAND_PROTOCOL_URI, path: 'message' })).records!;
-    assert.equal(msgs.length, 1);
-    assert.equal(msgs[0].data.content, 'version one');
-
-    // 2. If the conversation is deleted on another device, a new job with different createdAt recreates it without 409.
-    const convs = (await outbox.execute({ operation: 'query', module: BRIAND_PROTOCOL_URI, path: 'conversation' }))
-      .records!;
-    assert.equal(convs.length, 1);
+    for (const [i, c] of ['v1', 'v2', 'v1'].entries())
+      assert.equal(((await send(i + 1, 'm1', c)).result as any).acceptedCount, 1);
+    const [msgs, convs] = await Promise.all([q('message'), q('conversation')]);
+    assert.deepEqual([msgs.length, msgs[0].data.content], [1, 'v1']);
     await f.ownerEnbox.dwn.records.delete({ recordId: convs[0].id });
-    const r4 = await sync.conversation(
-      {
-        session: {
-          source: 'claude',
-          externalId: 'thread-revert',
-          title: 'Revert test',
-          messages: [{ id: 'm2', role: 'user', content: 'recreated thread' }],
-        },
-      },
-      makeCtx('job-sync-4', '2026-12-01T00:00:04.000Z'),
-    );
-    assert.equal((r4.result as any).status, 'conversation-synced');
-    assert.notEqual((r4.result as any).conversationId, convs[0].id);
-
-    // 3. memory() checks DWN purge tombstones even when the referenced conversation was already deleted on another device.
-    const deletedConvId = 'conv-deleted-on-device-b';
-    const digest = await purgeTargetDigest('conversation', deletedConvId);
-    await outbox.execute({
-      operation: 'commit',
-      module: BRIAND_PROTOCOL_URI,
-      path: 'purge',
-      operationId: 'purge-remote-conv',
-      tags: { key: 'purge-remote-conv' },
-      data: {
-        schemaVersion: 1,
-        purgeId: 'p-1',
-        targetType: 'conversation',
-        targetDigest: digest,
-        cascadedDigests: [],
-        createdAt: '2026-12-01T00:00:05.000Z',
-      },
-    });
-    const memRes = await sync.memory(
-      {
-        memory: {
-          content: 'Memory referencing a conversation already purged on another device.',
-          category: 'fact',
-          evidence: [{ conversationId: deletedConvId }],
-        },
-      },
-      makeCtx('job-mem-purged', '2026-12-01T00:00:06.000Z'),
-    );
-    assert.deepEqual(memRes.result, { status: 'source-forgotten' });
+    const r4 = (await send(4, 'm2', 'new')).result as any;
+    assert.ok(r4.status === 'conversation-synced' && r4.conversationId !== convs[0].id);
+    const delId = 'conv-deleted-remote';
+    const targetDigest = await purgeTargetDigest('conversation', delId);
+    const base = { schemaVersion: 1, purgeId: 'p1', targetType: 'conversation', targetDigest };
+    const data = { ...base, cascadedDigests: [], createdAt: '2026-12-01T00:00:05.000Z' };
+    const pOp = { operation: 'commit' as const, module: BRIAND_PROTOCOL_URI, path: 'purge', operationId: 'p-rem' };
+    await outbox.execute({ ...pOp, tags: { key: 'p-rem' }, data });
+    const mem = { content: 'Purged.', category: 'fact', evidence: [{ conversationId: delId }] };
+    assert.deepEqual((await sync.memory({ memory: mem }, ctx('j-m', 6))).result, { status: 'source-forgotten' });
   } finally {
     jobs.close();
     outbox.close();
     await f.close();
   }
-});
 
-test('authorizeWorkspaceJob respects per-module access in pendingMap without escalating read modules to write, and disableWorkspace evicts semanticIndex', async () => {
-  const { authorizeWorkspaceJob, disableWorkspace } = await import('./workspace/sessions.js');
-  const modRead = 'https://enbox.id/modules/goals/v1';
-  const modWrite = 'https://enbox.id/modules/tasks/v1';
-  const owner = 'did:dht:mixed-perm-owner';
-  const approvedCalls: Array<{ modules: string[]; access: string }> = [];
-  const evictedOwners: string[] = [];
-
-  const pendingJob = {
-    id: 'job-mixed-1',
-    kind: 'apps.build',
-    status: 'waiting_permission',
-    origin: { channel: 'mcp' as const, actorId: 'conn-1', grantGeneration: 1 },
-    result: {
-      permissionRequest: {
-        modules: [modRead, modWrite],
-        access: 'write',
-        moduleAccess: { [modRead]: 'read', [modWrite]: 'write' },
-      },
-    },
-  };
-  const checkedAccess: Array<{ module: string; access: string }> = [];
-  const host = {
-    coordinator: {
-      jobs: {
-        get: () => pendingJob,
-        resume: () => ({ ...pendingJob, status: 'queued' }),
-        disableSchedules: () => {},
-        list: () => [],
-      },
-      jobRunner: { tick: () => {}, cancel: () => {} },
-      evictMachineDelegatedSession: async () => {},
-      suspendMachine: async () => undefined,
-    },
-    capture: { invalidateListing: () => {} },
-    semanticIndex: {
-      evictOwner: (o: string) => evictedOwners.push(o),
-    },
-    data: async (_owner: string, op: any) => {
-      checkedAccess.push({ module: op.module, access: op.access });
-      return { ready: true };
-    },
-    connector: () => ({ name: 'Connector', read: true, write: true }),
-  } as any;
-
-  await authorizeWorkspaceJob(
-    host,
-    {
-      connectorModuleAccess: () => ({ name: 'Connector', read: true, write: true }),
-      approveConnectorModules: (_owner, _actor, _gen, modules, access) => {
-        approvedCalls.push({ modules: [...modules], access });
-      },
-    },
-    owner,
-    pendingJob.id,
-    [modRead, modWrite],
-    'write',
-    { [modRead]: 'read', [modWrite]: 'write' },
-  );
-
-  assert.deepEqual(checkedAccess, [
-    { module: modRead, access: 'read' },
-    { module: modWrite, access: 'write' },
-  ]);
-  assert.deepEqual(approvedCalls, [
-    { modules: [modRead], access: 'read' },
-    { modules: [modWrite], access: 'write' },
-  ]);
-
-  await disableWorkspace(host, owner);
-  assert.deepEqual(evictedOwners, [owner]);
-});
-
-test('WorkerMachineRuntime storeDelegatedReadSession allows strict-subset protocol narrowing at the same generation and rejects expansion', async () => {
-  const f = await createBackgroundDwnHarness();
-  const runtime = new WorkerMachineRuntime({
-    ownerDid: f.owner.did.uri,
-    machineId: 'narrow-protocols-machine',
-    dataDir: join(f.dir, 'narrow-protocols-worker'),
-    useBwrap: false,
-    dwnSessionPoolOptions: { didResolver: f.harness.agent.did, rpcClient: f.rpc },
-  });
-  try {
-    const key = (await runtime.getPublicKeys()).enclavePublicKeyJwk;
-    const modA = 'https://enbox.id/modules/goals/v1';
-    const modB = 'https://enbox.id/modules/tasks/v1';
-    const modC = 'https://enbox.id/modules/notes/v1';
-    const seal = () =>
-      sealDelegatedSessionForMachine({
-        ownerDid: f.owner.did.uri,
-        machineId: runtime.machineId,
-        contextId: 'conn-narrow-1',
-        grantGeneration: 1,
-        sessionPayload: f.sessionPayload,
-        machinePublicKeyJwk: key,
-      });
-
-    await runtime.storeDelegatedReadSession({
-      contextId: 'conn-narrow-1',
-      grantGeneration: 1,
-      allowedProtocols: [modA, modB],
-      envelope: await seal(),
-    });
-
-    // Strict subset narrowing at the same grantGeneration succeeds.
-    const narrowed = await runtime.storeDelegatedReadSession({
-      contextId: 'conn-narrow-1',
-      grantGeneration: 1,
-      allowedProtocols: [modA],
-      envelope: await seal(),
-    });
-    assert.deepEqual(narrowed, { ok: true, contextId: 'conn-narrow-1', grantGeneration: 1 });
-
-    // Re-adding a previously removed protocol or adding a new protocol at the same generation fails with 409.
-    await assert.rejects(
-      runtime.storeDelegatedReadSession({
-        contextId: 'conn-narrow-1',
-        grantGeneration: 1,
-        allowedProtocols: [modA, modB],
-        envelope: await seal(),
-      }),
-      (err: Error & { status?: number; code?: string }) =>
-        err.status === 409 && err.code === 'STALE_DELEGATION_GENERATION',
-    );
-    await assert.rejects(
-      runtime.storeDelegatedReadSession({
-        contextId: 'conn-narrow-1',
-        grantGeneration: 1,
-        allowedProtocols: [modA, modC],
-        envelope: await seal(),
-      }),
-      (err: Error & { status?: number; code?: string }) =>
-        err.status === 409 && err.code === 'STALE_DELEGATION_GENERATION',
-    );
-  } finally {
-    await runtime.close();
-    await f.close();
-  }
+  const [mR, mW, own] = ['https://enbox.id/modules/goals/v1', 'https://enbox.id/modules/tasks/v1', 'did:dht:mix'];
+  const modAccess = { [mR]: 'read' as const, [mW]: 'write' as const };
+  const [approved, checked, evicted] = [[] as unknown[], [] as unknown[], [] as string[]];
+  const pr = { modules: [mR, mW], access: 'write', moduleAccess: modAccess };
+  const origin = { channel: 'mcp' as const, actorId: 'c1', grantGeneration: 1 };
+  const job = { id: 'j1', kind: 'apps.build', status: 'waiting_permission', origin, result: { permissionRequest: pr } };
+  const [noop, asyncNoop] = [() => {}, async () => undefined];
+  const conn = () => ({ name: 'C', read: true, write: true });
+  const jApi = { get: () => job, resume: () => ({ ...job, status: 'queued' }), disableSchedules: noop, list: () => [] };
+  const jr = { tick: noop, cancel: noop };
+  const coord = { jobs: jApi, jobRunner: jr, evictMachineDelegatedSession: asyncNoop, suspendMachine: asyncNoop };
+  const data = async (_: string, op: any) => (checked.push(op.module, op.access), { ready: true });
+  const [cap, semanticIndex] = [{ invalidateListing: noop }, { evictOwner: (o: string) => evicted.push(o) }];
+  const host = { coordinator: coord, capture: cap, semanticIndex, data, connector: conn } as any;
+  const approve = (_o: any, _a: any, _g: any, ms: readonly string[], ax: string) => void approved.push([...ms], ax);
+  const authApi = { connectorModuleAccess: conn, approveConnectorModules: approve };
+  await authorizeWorkspaceJob(host, authApi, own, 'j1', [mR, mW], 'write', modAccess);
+  assert.deepEqual(checked, [mR, 'read', mW, 'write']);
+  assert.deepEqual(approved, [[mR], 'read', [mW], 'write']);
+  await disableWorkspace(host, own);
+  assert.deepEqual(evicted, [own]);
 });

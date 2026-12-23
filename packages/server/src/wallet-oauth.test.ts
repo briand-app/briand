@@ -3,14 +3,20 @@ import { mkdtemp, rm } from 'node:fs/promises';
 import { tmpdir } from 'node:os';
 import { join } from 'node:path';
 import test from 'node:test';
+import { BRIAND_PROTOCOL_URI } from '@briand/shared/briand-protocol';
+import { PROTOCOL_CATALOG } from '@briand/shared/protocol-catalog';
 import { createTestAppServer, mintBrowserToken } from './test-support/http-test-harness.js';
 import {
+  approveWalletConnectRelay,
   completeBrowserOAuthFlow,
   createWalletIdentityHarness,
   postMcpRpc,
   registerTestDcrClient,
 } from './test-support/mcp-http-harness.js';
-import { OAuthIssuer, type OAuthIssuerOptions } from './wallet-oauth/oidc-issuer.js';
+import { OAuthKeyManager } from './wallet-oauth/issuer/keys.js';
+import { OAuthIssuerStorage } from './wallet-oauth/issuer/storage.js';
+import { computeS256CodeChallenge, OAuthIssuer, type OAuthIssuerOptions } from './wallet-oauth/oidc-issuer.js';
+import { HkdfSqliteWorkloadSealer } from './wallet-oauth/workload-sealer.js';
 
 const TEST_MASTER_KEY = 'test-master-key-with-at-least-32-bytes-entropy!!';
 
@@ -573,5 +579,162 @@ test('Persistent sealed Ed25519 JWKS survives SQLite restart & RFC 7009 /oauth/r
   } finally {
     await wallet.close();
     await rm(dir, { recursive: true, force: true });
+  }
+});
+
+test('P2 wallet-oauth: verify coalescing + setOwnerConsent, /wallet/connect limits, /enroll guards, /verify retry prefill & unit invariants', async () => {
+  const wallet = await createWalletIdentityHarness();
+  let releaseDid!: () => void;
+  let markStarted!: () => void;
+  const didGate = new Promise<void>(r => void (releaseDid = r));
+  const started = new Promise<void>(r => void (markStarted = r));
+  let resolveCount = 0;
+  const resolve = async (d: string) => (
+    (resolveCount += 1), markStarted(), await didGate, wallet.harness.agent.did.resolve(d)
+  );
+  const ctx = await startTestServer({ didResolver: { resolve } as never, dwnRpcClient: wallet.rpc });
+  const post = (p: string, body: string, h: Record<string, string>) =>
+    fetch(`${ctx.baseUrl}${p}`, { method: 'POST', headers: h, body });
+  try {
+    const wt = ctx.oauthIssuer.walletTransactions;
+    const txBase = { mode: 'delegate-read' as const, transportBaseUrl: ctx.baseUrl };
+    const tx = await wt.beginConnectTransaction(txBase);
+    await approveWalletConnectRelay(tx.connectUri, wallet.harness, wallet.ownerDid);
+    const runVerify = () => wt.verifyWalletCallbackOnce({ transactionId: tx.transactionId });
+    const p1 = runVerify();
+    await started;
+    const ps = [p1, runVerify(), runVerify(), runVerify()];
+    const memPref = ['fact', 'preference'] as ('fact' | 'preference')[];
+    const consent = { approvedScopes: ['memory:read', 'module:read'], allowedMemoryScopes: memPref };
+    wt.setOwnerConsent(tx.transactionId, consent);
+    releaseDid();
+    const res = await Promise.all(ps);
+    assert.ok(res.every(r => r.ownerDid === wallet.ownerDid) && resolveCount <= 2);
+    assert.equal(wt.getTransactionStatus(tx.transactionId).attemptsUsed, 1);
+    assert.deepEqual(res[0].ownerConsent, consent);
+    const jsonH = { 'Content-Type': 'application/json' };
+    const bigBody = JSON.stringify({ state: 'a'.repeat(32), pad: 'x'.repeat(5120) });
+    const big = await post('/wallet/connect/handshake', bigBody, jsonH);
+    assert.equal(big.status, 413);
+    assert.match(((await big.json()) as { error_description: string }).error_description, /4 KiB limit/);
+    const badCt = { 'Content-Type': 'application/json; charset=iso-8859-1' };
+    assert.equal((await post('/wallet/connect/handshake', '{}', badCt)).status, 415);
+    assert.equal((await post('/wallet/connect/callback', '{}', jsonH)).status, 415);
+    const [ownerA, ownerB] = await Promise.all([mintBrowserToken(ctx.baseUrl), mintBrowserToken(ctx.baseUrl)]);
+    const hA = { ...jsonH, Origin: 'http://127.0.0.1:5173', Authorization: `Bearer ${ownerA.token}` };
+    const enroll = (b: unknown) => post('/api/connectors/enroll', JSON.stringify(b), hA);
+    assert.equal((await enroll({ clientId: 'bad', allowedMemoryScopes: ['bad'] })).status, 400);
+    const capRes = await enroll({ clientId: 'cap', displayName: 'A'.repeat(250), allowedMemoryScopes: ['fact'] });
+    assert.equal(capRes.status, 201);
+    assert.equal(((await capRes.json()) as { connector: { displayName: string } }).connector.displayName.length, 120);
+    let verifyCalls = 0;
+    const origVerify = wt.verifyWalletCallbackOnce.bind(wt);
+    wt.verifyWalletCallbackOnce = i => ((verifyCalls += 1), origVerify(i));
+    const redirectUri = 'http://127.0.0.1:9876/cb';
+    const cc = ctx.oauthIssuer.connectController;
+    const client = cc.registerDcrClient({ client_name: 'Retry Tool', redirect_uris: [redirectUri] });
+    const chal = computeS256CodeChallenge('v'.repeat(43));
+    const ob1 = { clientId: client.clientId, redirectUri, codeChallenge: chal, codeChallengeMethod: 'S256' as const };
+    const oauthBinding = { ...ob1, resource: `${ctx.baseUrl}/mcp`, requestedScopes: ['memory:read'] };
+    const oauthTx = await wt.beginConnectTransaction({ ...txBase, expectedOwnerDid: ownerA.ownerDid, oauthBinding });
+    const foreignTx = await wt.beginConnectTransaction({ ...txBase, expectedOwnerDid: ownerB.ownerDid });
+    for (const transactionId of [oauthTx.transactionId, foreignTx.transactionId]) {
+      assert.equal((await post('/api/connectors/enroll/verify', JSON.stringify({ transactionId }), hA)).status, 404);
+    }
+    assert.equal(verifyCalls, 0);
+    const c1 = { ownerDid: ownerA.ownerDid, clientId: client.clientId, displayName: client.displayName };
+    const ms = ['fact', 'decision'] as ('fact' | 'decision')[];
+    await cc.upsertConnectorEntry({
+      ...c1,
+      allowedProtocols: [BRIAND_PROTOCOL_URI],
+      allowedMemoryScopes: ms,
+      grantedScopes: ['memory:read', 'module:read'],
+    });
+    const q = `client_id=${client.clientId}&redirect_uri=${encodeURIComponent(redirectUri)}&response_type=code&code_challenge=${chal}&code_challenge_method=S256&resource=${encodeURIComponent(`${ctx.baseUrl}/mcp`)}&scope=${encodeURIComponent('memory:read module:read apps:manage')}`;
+    const authH = { Accept: 'text/html', Authorization: `Bearer ${ownerA.token}` };
+    const getRes = await fetch(`${ctx.baseUrl}/oauth/authorize?${q}`, { headers: authH });
+    const html = await getRes.text();
+    const txId = html.match(/action="\/oauth\/authorize\/([^/]+)\/verify"/)![1];
+    const csrf = html.match(/name="consent_csrf" value="([^"]+)"/)![1];
+    const form = `consent_submitted=1&consent_csrf=${csrf}&approved_scopes=memory:read&approved_scopes=apps:manage&allowed_memory_scopes=decision`;
+    const Cookie = (getRes.headers.get('set-cookie') ?? '').split(';')[0] ?? '';
+    const rH = { ...authH, Origin: ctx.baseUrl, Cookie, 'Content-Type': 'application/x-www-form-urlencoded' };
+    const retryRes = await post(`/oauth/authorize/${txId}/verify`, form, rH);
+    assert.equal(retryRes.status, 409);
+    const rHtml = await retryRes.text();
+    for (const re of [/Update Retry Tool access/, /consent_mode" value="upgrade_prefilled"/]) assert.match(rHtml, re);
+    for (const re of [/value="apps:manage"[^>]*checked/, /value="decision"[^>]*checked/]) assert.match(rHtml, re);
+    for (const re of [/value="module:read"[^>]*checked/, /value="fact"[^>]*checked/]) assert.doesNotMatch(rHtml, re);
+
+    const nowMs = Date.now();
+    const tasksUri = PROTOCOL_CATALOG.find(item => item.id === 'tasks')!.definition.module;
+    const storage = new OAuthIssuerStorage({ db: ctx.oauthIssuer.db, ownsDb: false });
+    const ago = (d: number) => new Date(nowMs - d * 86_400_000).toISOString();
+    for (const [id, d] of [
+      ['gf-old', 95],
+      ['gf-rec', 10],
+    ] as const)
+      storage.upsertRevokedFamilyStmt.run(id, 'c', ago(d));
+    storage.runImmediate(() => storage.revokeGrantFamilyInTx('gf-new', 'c', ago(0)));
+    assert.deepEqual(
+      ['gf-old', 'gf-rec', 'gf-new'].map(id => storage.isGrantFamilyRevoked(id)),
+      [false, true, true],
+    );
+    ctx.oauthIssuer.db.exec('DELETE FROM oauth_issuer_keys');
+    let failOnce = true;
+    const flaky = new HkdfSqliteWorkloadSealer({ db: ctx.oauthIssuer.db, masterKey: TEST_MASTER_KEY });
+    const origSeal = flaky.sealIssuerKey.bind(flaky);
+    flaky.sealIssuerKey = p =>
+      failOnce
+        ? ((failOnce = false),
+          (() => {
+            throw new Error('transient');
+          })())
+        : origSeal(p);
+    const keyMgr = new OAuthKeyManager({ storage, sealer: flaky, now: () => nowMs });
+    await assert.rejects(() => keyMgr.getIssuerKeys(), /transient/);
+    assert.ok((await keyMgr.getIssuerKeys()).kid);
+    const storeCalls: string[][] = [];
+    const evictCalls: string[] = [];
+    let failNext = false;
+    const kp = (await crypto.subtle.generateKey({ name: 'ECDH', namedCurve: 'P-256' }, true, [
+      'deriveBits',
+    ])) as CryptoKeyPair;
+    const enclavePublicKeyJwk = await crypto.subtle.exportKey('jwk', kp.publicKey);
+    const storeMachineDelegatedSession = async (i: { allowedProtocols: string[] }) => {
+      if (failNext) {
+        failNext = false;
+        throw new Error('409');
+      }
+      storeCalls.push([...i.allowedProtocols]);
+    };
+    const resolveOwnerEnclaveKey = async () => ({ machineId: 'm-p2', enclavePublicKeyJwk });
+    const evictMachineDelegatedSession = async (_o: string, id: string) => void evictCalls.push(id);
+    const br = { resolveOwnerEnclaveKey, storeMachineDelegatedSession, evictMachineDelegatedSession };
+    ctx.oauthIssuer.sealer.setEnclaveSessionBridge?.(br);
+    const ownerDid = 'did:dht:p2-revoke';
+    const protos = [BRIAND_PROTOCOL_URI, tasksUri, 'https://example.org/extra'];
+    const dDid = { uri: 'did:jwk:m', document: { id: 'did:jwk:m' } as never, metadata: {}, privateKeys: [] };
+    const dGrants = [{ descriptor: { interface: 'Records', method: 'Write' } } as never];
+    const u1 = { ownerDid, clientId: 'c-p2', displayName: 'C', allowedProtocols: protos, scopeProtocols: protos };
+    const u2 = { allowedMemoryScopes: ['fact' as const], grantedScopes: ['memory:read', 'module:read'] };
+    const u3 = { delegatePortableDid: dDid, delegateGrants: dGrants, dwnEndpoints: ['https://dwn.test'] };
+    const entry = await cc.upsertConnectorEntry({ ...u1, ...u2, ...u3 });
+    const revMod = async (u: string) => {
+      const r = cc.revokeConnectorModule(ownerDid, entry.entryId, u);
+      await cc.flushDelegateProtocolSync(ownerDid, entry.entryId);
+      return r;
+    };
+    const remain = [BRIAND_PROTOCOL_URI, 'https://example.org/extra'];
+    const upd = await revMod(tasksUri);
+    const unsealed = await ctx.oauthIssuer.sealer.unsealDelegate(ownerDid, entry.entryId, entry.grantGeneration);
+    assert.deepEqual([upd?.allowedProtocols, unsealed?.allowedProtocols, storeCalls[1]], [remain, remain, remain]);
+    assert.deepEqual(evictCalls, []);
+    failNext = true;
+    await revMod('https://example.org/extra');
+    assert.deepEqual(evictCalls, [entry.entryId]);
+  } finally {
+    await ctx.close();
+    await wallet.close();
   }
 });

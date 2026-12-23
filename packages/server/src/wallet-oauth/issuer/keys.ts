@@ -28,31 +28,22 @@ export class OAuthKeyManager {
     this.configuredKeyPair = options.issuerKeyPair;
   }
 
-  private async loadConfiguredIssuerKeys(
-    pair: NonNullable<OAuthIssuerOptions['issuerKeyPair']>,
-  ): Promise<LoadedIssuerKeyPair> {
-    const kid = computeEd25519JwkThumbprint(pair.publicKeyJwk.x);
-    return {
-      kid,
-      privateKey: pair.privateKey,
-      publicKey:
-        pair.publicKey ??
-        (await crypto.subtle.importKey('jwk', pair.publicKeyJwk, { name: 'Ed25519' }, true, ['verify'])),
-      publicKeyJwk: pair.publicKeyJwk,
-    };
-  }
-
   async getIssuerKeys(): Promise<LoadedIssuerKeyPair> {
     if (!this.keyPairPromise) {
-      let loadPromise!: Promise<LoadedIssuerKeyPair>;
-      loadPromise = (
-        this.configuredKeyPair
-          ? this.loadConfiguredIssuerKeys(this.configuredKeyPair)
+      const pair = this.configuredKeyPair;
+      const loadPromise = (
+        pair
+          ? (async (): Promise<LoadedIssuerKeyPair> => ({
+              kid: computeEd25519JwkThumbprint(pair.publicKeyJwk.x),
+              privateKey: pair.privateKey,
+              publicKey:
+                pair.publicKey ??
+                (await crypto.subtle.importKey('jwk', pair.publicKeyJwk, { name: 'Ed25519' }, true, ['verify'])),
+              publicKeyJwk: pair.publicKeyJwk,
+            }))()
           : this.loadOrCreatePersistentIssuerKeys()
       ).catch(err => {
-        if (this.keyPairPromise === loadPromise) {
-          this.keyPairPromise = undefined;
-        }
+        if (this.keyPairPromise === loadPromise) this.keyPairPromise = undefined;
         throw err;
       });
       this.keyPairPromise = loadPromise;

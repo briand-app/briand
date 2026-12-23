@@ -71,38 +71,29 @@ export function LocalSearchPanel({
     };
   }, []);
 
-  const runRefresh = useCallback(
-    async (targetIndex: LocalMemoryIndex, targetOwner: string, outerSignal?: AbortSignal) => {
-      if (refreshAbortRef.current) return;
-      const controller = new AbortController();
-      refreshAbortRef.current = controller;
-      const onOuterAbort = () => controller.abort();
-      outerSignal?.addEventListener('abort', onOuterAbort, { once: true });
-      setRefreshing(true);
-      setRefreshError('');
-      try {
+  const runRefresh = useCallback(async (targetIndex: LocalMemoryIndex, targetOwner: string) => {
+    if (refreshAbortRef.current) return;
+    const controller = new AbortController();
+    refreshAbortRef.current = controller;
+    const alive = () =>
+      mountedRef.current && !controller.signal.aborted && browserData.getSnapshot().did === targetOwner;
+    setRefreshing(true);
+    setRefreshError('');
+    try {
+      for (let pass = 0; pass < 2 && (pass === 0 || needsBrowserIndexRefresh(targetOwner)); pass++) {
         await refreshBrowserIndex(targetIndex, targetOwner, { signal: controller.signal, background: true });
-        if (!mountedRef.current || controller.signal.aborted || browserData.getSnapshot().did !== targetOwner) return;
+        if (!alive()) return;
         setRevision(rev => rev + 1);
-        if (needsBrowserIndexRefresh(targetOwner)) {
-          await refreshBrowserIndex(targetIndex, targetOwner, { signal: controller.signal, background: true });
-          if (!mountedRef.current || controller.signal.aborted || browserData.getSnapshot().did !== targetOwner) return;
-          setRevision(rev => rev + 1);
-        }
-      } catch (err) {
-        if (mountedRef.current && !controller.signal.aborted && browserData.getSnapshot().did === targetOwner) {
-          setRefreshError(errorText(err));
-        }
-      } finally {
-        outerSignal?.removeEventListener('abort', onOuterAbort);
-        if (refreshAbortRef.current === controller) {
-          refreshAbortRef.current = null;
-          if (mountedRef.current) setRefreshing(false);
-        }
       }
-    },
-    [],
-  );
+    } catch (err) {
+      if (alive()) setRefreshError(errorText(err));
+    } finally {
+      if (refreshAbortRef.current === controller) {
+        refreshAbortRef.current = null;
+        if (mountedRef.current) setRefreshing(false);
+      }
+    }
+  }, []);
 
   useEffect(() => {
     let active = true;
@@ -128,7 +119,6 @@ export function LocalSearchPanel({
   useEffect(() => {
     let stopped = false;
     let opened: LocalMemoryIndex | undefined;
-    const abort = new AbortController();
     refreshAbortRef.current?.abort();
     refreshAbortRef.current = null;
     const stopUpdates = attachBrowserIndexUpdates(ownerDid, undefined, () => {
@@ -141,46 +131,36 @@ export function LocalSearchPanel({
     setRefreshError('');
     setRefreshing(false);
     void LocalMemoryIndex.open(ownerDid)
-      .then(async value => {
+      .then(value => {
         opened = value;
-        if (stopped) {
-          value.close();
-          return;
-        }
-        setIndex(value);
-        // Lazy-index on first Search open, and refresh again on reopen if data changed while Search was closed.
-        if (needsBrowserIndexRefresh(ownerDid)) {
-          await runRefresh(value, ownerDid, abort.signal);
-        }
+        if (stopped) value.close();
+        else setIndex(value);
       })
       .catch(err => {
         if (!stopped) setSearchError(errorText(err));
       });
     return () => {
       stopped = true;
-      abort.abort();
       refreshAbortRef.current?.abort();
       refreshAbortRef.current = null;
       stopUpdates();
       opened?.close();
     };
-  }, [ownerDid, runRefresh]);
+  }, [ownerDid]);
   useEffect(() => {
     if (!index) return;
-    const recheck = () => {
-      if (document.visibilityState === 'visible' && needsBrowserIndexRefresh(ownerDid)) {
-        void runRefresh(index, ownerDid);
-      }
-    };
-    const onConversationsUpdated = () => {
+    const maybeRefresh = () => {
       if (needsBrowserIndexRefresh(ownerDid)) void runRefresh(index, ownerDid);
     };
-    if (needsBrowserIndexRefresh(ownerDid)) void runRefresh(index, ownerDid);
-    document.addEventListener('visibilitychange', recheck);
-    window.addEventListener('enbox:conversations-updated', onConversationsUpdated);
+    const onVisible = () => {
+      if (document.visibilityState === 'visible') maybeRefresh();
+    };
+    maybeRefresh();
+    document.addEventListener('visibilitychange', onVisible);
+    window.addEventListener('enbox:conversations-updated', maybeRefresh);
     return () => {
-      document.removeEventListener('visibilitychange', recheck);
-      window.removeEventListener('enbox:conversations-updated', onConversationsUpdated);
+      document.removeEventListener('visibilitychange', onVisible);
+      window.removeEventListener('enbox:conversations-updated', maybeRefresh);
     };
   }, [index, ownerDid, runRefresh]);
   useEffect(() => {

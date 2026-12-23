@@ -188,15 +188,12 @@ export class OAuthIssuerStorage {
   }
 
   pruneStaleRevokedFamilies(nowMs: number): void {
-    const cutoffIso = new Date(nowMs - 91 * 86_400_000).toISOString();
-    this.pruneRevokedFamiliesStmt.run(cutoffIso);
+    this.pruneRevokedFamiliesStmt.run(new Date(nowMs - 91 * 86_400_000).toISOString());
   }
 
   revokeGrantFamilyInTx(grantFamilyId: string, entryId: string, nowIso: string): void {
     const nowMs = Date.parse(nowIso);
-    if (Number.isFinite(nowMs)) {
-      this.pruneStaleRevokedFamilies(nowMs);
-    }
+    if (Number.isFinite(nowMs)) this.pruneStaleRevokedFamilies(nowMs);
     if (grantFamilyId) {
       this.upsertRevokedFamilyStmt.run(grantFamilyId, entryId, nowIso);
       this.revokeFamilyRefreshStmt.run(nowIso, grantFamilyId);

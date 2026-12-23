@@ -20,31 +20,23 @@ const VACUUM_WORKER_SCRIPT = `
 
 function vacuumSqliteOffThread(srcPath: string, dstPath: string, timeoutMs = 30_000): Promise<void> {
   return new Promise((resolvePromise, rejectPromise) => {
-    const worker = new Worker(VACUUM_WORKER_SCRIPT, {
-      eval: true,
-      workerData: { srcPath, dstPath },
-    });
+    const worker = new Worker(VACUUM_WORKER_SCRIPT, { eval: true, workerData: { srcPath, dstPath } });
     let settled = false;
-    const timer = setTimeout(() => {
+    const finish = (err?: Error) => {
       if (settled) return;
       settled = true;
+      clearTimeout(timer);
+      err ? rejectPromise(err) : resolvePromise();
+    };
+    const timer = setTimeout(() => {
       void worker.terminate().catch(() => {});
-      rejectPromise(new Error(`SQLite vacuum worker timed out after ${timeoutMs}ms.`));
+      finish(new Error(`SQLite vacuum worker timed out after ${timeoutMs}ms.`));
     }, timeoutMs);
     timer.unref?.();
-    worker.once('error', err => {
-      if (settled) return;
-      settled = true;
-      clearTimeout(timer);
-      rejectPromise(err);
-    });
-    worker.once('exit', code => {
-      if (settled) return;
-      settled = true;
-      clearTimeout(timer);
-      if (code === 0) resolvePromise();
-      else rejectPromise(new Error(`SQLite vacuum worker exited with code ${code}.`));
-    });
+    worker.once('error', finish);
+    worker.once('exit', code =>
+      finish(code === 0 ? undefined : new Error(`SQLite vacuum worker exited with code ${code}.`)),
+    );
   });
 }
 
@@ -65,47 +57,36 @@ function runProcess(command: string, args: string[], input?: Buffer, timeoutMs =
     const stdoutChunks: Buffer[] = [];
     const stderrChunks: Buffer[] = [];
     let settled = false;
-    const timer = setTimeout(() => {
+    const finish = (err?: Error) => {
       if (settled) return;
       settled = true;
+      clearTimeout(timer);
+      err ? rejectPromise(err) : resolvePromise(Buffer.concat(stdoutChunks));
+    };
+    const timer = setTimeout(() => {
       child.kill('SIGKILL');
-      rejectPromise(new Error(`${command} timed out after ${timeoutMs}ms.`));
+      finish(new Error(`${command} timed out after ${timeoutMs}ms.`));
     }, timeoutMs);
     timer.unref?.();
 
     child.stdout.on('data', (chunk: Buffer) => stdoutChunks.push(chunk));
     child.stderr.on('data', (chunk: Buffer) => stderrChunks.push(chunk));
     child.stdin.on('error', err => {
-      // Ignore EPIPE when the child exits early before reading all stdin; close handler reports the exit code.
       if ((err as NodeJS.ErrnoException).code === 'EPIPE') return;
-      if (settled) return;
-      settled = true;
-      clearTimeout(timer);
       child.kill('SIGKILL');
-      rejectPromise(err);
+      finish(err);
     });
-    child.once('error', err => {
-      if (settled) return;
-      settled = true;
-      clearTimeout(timer);
-      rejectPromise(err);
-    });
-    child.once('close', code => {
-      if (settled) return;
-      settled = true;
-      clearTimeout(timer);
-      if (code === 0) {
-        resolvePromise(Buffer.concat(stdoutChunks));
-      } else {
-        const stderr = Buffer.concat(stderrChunks).toString('utf8').trim();
-        rejectPromise(new Error(`${command} exited with code ${code}: ${stderr.slice(0, 400)}`));
-      }
-    });
-    if (input && input.byteLength > 0) {
-      child.stdin.end(input);
-    } else {
-      child.stdin.end();
-    }
+    child.once('error', finish);
+    child.once('close', code =>
+      finish(
+        code === 0
+          ? undefined
+          : new Error(
+              `${command} exited with code ${code}: ${Buffer.concat(stderrChunks).toString('utf8').trim().slice(0, 400)}`,
+            ),
+      ),
+    );
+    child.stdin.end(input?.byteLength ? input : undefined);
   });
 }
 
@@ -138,6 +119,9 @@ function tightenPermissions(rootDir: string): void {
   walk(rootDir);
 }
 
+const SQLITE_SIDECAR_RE = /\.sqlite-(?:wal|shm|journal)$/;
+const SKIP_ENTRY_RE = /^(?:lots|feedback-blobs)$|^\.DS_Store|\.(?:tmp|sqlite-shm|sqlite-journal)$/;
+
 function dirFingerprint(rootDir: string): string {
   if (!existsSync(rootDir)) return '';
   const items: string[] = [];
@@ -150,25 +134,14 @@ function dirFingerprint(rootDir: string): string {
       return;
     }
     for (const name of entries) {
-      if (
-        name === 'lots' ||
-        name === 'feedback-blobs' ||
-        name.endsWith('.tmp') ||
-        name.endsWith('.sqlite-shm') ||
-        name.endsWith('.sqlite-journal') ||
-        name.startsWith('.DS_Store')
-      )
-        continue;
+      if (SKIP_ENTRY_RE.test(name)) continue;
       const full = join(current, name);
       try {
         const st = lstatSync(full);
         if (st.isSymbolicLink()) continue;
-        const rel = relative(rootDir, full);
-        if (st.isDirectory()) {
-          walk(full, depth + 1);
-        } else if (st.isFile()) {
-          if (name.endsWith('.sqlite-wal') && st.size === 0) continue;
-          items.push(`${rel}:${st.size}:${Math.trunc(st.mtimeMs)}`);
+        if (st.isDirectory()) walk(full, depth + 1);
+        else if (st.isFile() && !(name.endsWith('.sqlite-wal') && st.size === 0)) {
+          items.push(`${relative(rootDir, full)}:${st.size}:${Math.trunc(st.mtimeMs)}`);
         }
       } catch {
         /* ignore transient file disappearance */
@@ -181,20 +154,12 @@ function dirFingerprint(rootDir: string): string {
 
 function shouldSkipPath(relPath: string): boolean {
   const base = relPath.split('/').at(-1) ?? relPath;
-  if (
-    relPath === 'lots' ||
-    relPath.startsWith('lots/') ||
-    relPath === 'feedback-blobs' ||
-    relPath.startsWith('feedback-blobs/') ||
+  return (
+    SKIP_ENTRY_RE.test(base) ||
     base.endsWith('.sqlite-wal') ||
-    base.endsWith('.sqlite-shm') ||
-    base.endsWith('.sqlite-journal') ||
-    base.endsWith('.tmp') ||
-    base.startsWith('.DS_Store')
-  ) {
-    return true;
-  }
-  return false;
+    relPath.startsWith('lots/') ||
+    relPath.startsWith('feedback-blobs/')
+  );
 }
 
 async function stageDurableDirectory(srcRoot: string, dstRoot: string): Promise<number> {
@@ -248,27 +213,16 @@ export interface StateSyncOptions {
 
 function removeStaleSqliteSidecars(rootDir: string): void {
   if (!existsSync(rootDir)) return;
-  const walk = (current: string) => {
-    for (const entry of readdirSync(current, { withFileTypes: true })) {
-      const fullPath = join(current, entry.name);
-      if (entry.isSymbolicLink()) continue;
-      if (entry.isDirectory()) {
-        walk(fullPath);
-      } else if (
-        entry.isFile() &&
-        (entry.name.endsWith('.sqlite-wal') ||
-          entry.name.endsWith('.sqlite-shm') ||
-          entry.name.endsWith('.sqlite-journal'))
-      ) {
-        try {
-          unlinkSync(fullPath);
-        } catch {
-          /* ignore */
-        }
-      }
+  for (const entry of readdirSync(rootDir, { withFileTypes: true })) {
+    if (entry.isSymbolicLink()) continue;
+    const full = join(rootDir, entry.name);
+    if (entry.isDirectory()) removeStaleSqliteSidecars(full);
+    else if (entry.isFile() && SQLITE_SIDECAR_RE.test(entry.name)) {
+      try {
+        unlinkSync(full);
+      } catch {}
     }
-  };
-  walk(rootDir);
+  }
 }
 
 export async function restoreEncryptedStateDir(

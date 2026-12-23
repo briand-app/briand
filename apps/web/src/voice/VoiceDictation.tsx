@@ -48,13 +48,11 @@ function VoiceWaveform({ levelRef, active }: { levelRef: React.MutableRefObject<
 
     const readColors = () => {
       const style = getComputedStyle(canvas);
-      const barColor = style.color;
-      const dotColor = style.getPropertyValue('--voice-dot-color').trim() || barColor;
-      return { barColor, dotColor };
+      return { barColor: style.color, dotColor: style.getPropertyValue('--voice-dot-color').trim() || style.color };
     };
     let colors = readColors();
     const themeObserver =
-      typeof MutationObserver !== 'undefined' && typeof document !== 'undefined'
+      typeof MutationObserver !== 'undefined'
         ? new MutationObserver(() => {
             colors = readColors();
           })

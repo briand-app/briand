@@ -1556,184 +1556,78 @@ test('Batch 1 Dream security & correctness: Pass A grounding, decision/profile/b
   }
 });
 
-test('P2 regressions: Pass A refreshes existingMemories intra-batch, Pass B keeps multi-byte UTF-8 prompts valid JSON <= MAX_PROMPT_BYTES, and Pass B avoids duplicate unreviewed proposals', async () => {
+test('P2 regressions: Pass A intra-batch memory refresh, Pass B multi-byte UTF-8 prompt cap, and unreviewed proposal dedup', async () => {
   const env = await createWorkspaceTestEnv({ prefix: 'dream-p2' });
   const { owner, ledger } = env;
-  const dwn = env.dwn!;
   const baseMs = Date.parse('2026-12-21T10:00:00Z');
-  const baseIso = new Date(baseMs).toISOString();
-
-  // Seed two conversations in the same dream batch
-  const c1 = await dwn.execute({
-    operation: 'commit',
-    module: BRIAND_PROTOCOL_URI,
-    path: 'conversation',
-    operationId: 'p2-conv-1',
-    data: { title: 'Coffee Chat 1', createdAt: baseIso, updatedAt: baseIso },
-  });
-  await dwn.execute({
-    operation: 'commit',
-    module: BRIAND_PROTOCOL_URI,
-    path: 'message',
-    operationId: 'p2-msg-1',
-    data: {
-      conversationId: c1.recordId!,
+  const iso = (off: number) => new Date(baseMs + off).toISOString();
+  const commit = (path: string, operationId: string, data: Record<string, unknown>) =>
+    env.dwn!.execute({ operation: 'commit', module: BRIAND_PROTOCOL_URI, path, operationId, data });
+  const seedConv = async (tag: string, content: string, off: number) => {
+    const ts = iso(off);
+    const c = await commit('conversation', `p2-c-${tag}`, { title: `Chat ${tag}`, createdAt: ts, updatedAt: ts });
+    const m = await commit('message', `p2-m-${tag}`, {
+      conversationId: c.recordId!,
       role: 'user',
-      content: 'I always order cortados with oat milk.',
-      createdAt: baseIso,
-    },
-  });
-  const t2 = new Date(baseMs + 60_000).toISOString();
-  const c2 = await dwn.execute({
-    operation: 'commit',
-    module: BRIAND_PROTOCOL_URI,
-    path: 'conversation',
-    operationId: 'p2-conv-2',
-    data: { title: 'Coffee Chat 2', createdAt: t2, updatedAt: t2 },
-  });
-  const m2 = await dwn.execute({
-    operation: 'commit',
-    module: BRIAND_PROTOCOL_URI,
-    path: 'message',
-    operationId: 'p2-msg-2',
-    data: {
-      conversationId: c2.recordId!,
-      role: 'user',
-      content: 'I always check cafe hours nearby every morning.',
-      createdAt: t2,
-    },
-  });
-
-  // Seed a protected user constraint plus 90 heavy multi-byte CJK/emoji memories (> MAX_PROMPT_BYTES UTF-8!)
-  const constraint = await dwn.execute({
-    operation: 'commit',
-    module: BRIAND_PROTOCOL_URI,
-    path: 'memory',
-    operationId: 'p2-constraint',
-    data: {
-      content: 'Never spend more than $400 on a flight upgrade',
-      category: 'project',
-      kind: 'constraint',
-      status: 'confirmed',
-      originClass: 'user',
-      createdAt: new Date(baseMs + 90_000).toISOString(),
-      updatedAt: new Date(baseMs + 90_000).toISOString(),
-    },
-  });
-  const emojiChunk = '🍜日本語メモテスト🌟'.repeat(30); // ~700 UTF-8 bytes per memory
-  for (let i = 0; i < 110; i++) {
-    const ts = new Date(baseMs - (120 - i) * 1000).toISOString();
-    await dwn.execute({
-      operation: 'commit',
-      module: BRIAND_PROTOCOL_URI,
-      path: 'memory',
-      operationId: `p2-cjk-${i}`,
-      data: {
-        content: `Entry ${i} ${emojiChunk}`,
-        category: 'fact',
-        kind: 'fact',
-        status: 'confirmed',
-        originClass: 'user',
-        createdAt: ts,
-        updatedAt: ts,
-      },
+      content,
+      createdAt: ts,
     });
-  }
-
-  let secondChatSawFirstChatMemory = false;
-  let passBPromptRaw = '';
-
-  const inference = createStubInference({
-    model: 'dream-p2-model',
-    generate: async req => {
-      if (req.system.includes('episodic-to-semantic')) {
-        const parsed = JSON.parse(req.prompt) as {
-          conversation: { id: string };
-          existingMemories: Array<{ content: string }>;
-        };
-        // Manual runNow processes conversations newest-first (c2 then c1), so synthesize from c2 and verify c1 sees it!
-        if (parsed.conversation.id === c2.recordId) {
-          return generateResult(
-            JSON.stringify({
-              candidates: [
-                {
-                  content: 'Checks cafe hours nearby every morning',
-                  category: 'preference',
-                  kind: 'preference',
-                  confidence: 0.95,
-                  sourceMessageIds: [m2.recordId],
-                },
-              ],
-            }),
-          );
-        }
-        if (parsed.conversation.id === c1.recordId) {
-          secondChatSawFirstChatMemory = parsed.existingMemories.some(m =>
-            m.content.includes('Checks cafe hours nearby'),
-          );
-        }
-        return generateResult('{"candidates":[]}');
-      }
-      // Pass B
-      passBPromptRaw = req.prompt;
-      return generateResult(
-        JSON.stringify({
-          merges: [],
-          reconciliations: [
-            {
-              targetId: constraint.recordId,
-              newContent: 'Raise flight upgrade cap to $900',
-              confidence: 0.95,
-              reason: 'Proposed change to protected constraint.',
-            },
-          ],
-          archivals: [],
-          conflicts: [],
-        }),
-      );
-    },
-    run: async () => {
-      throw new Error('not used');
-    },
+    return { convId: c.recordId!, msgId: m.recordId! };
+  };
+  const memBase = JSON.parse('{"category":"fact","kind":"fact","status":"confirmed","originClass":"user"}');
+  const seedMem = (id: string, content: string, off: number, extra = {}) =>
+    commit('memory', id, { ...memBase, content, createdAt: iso(off), updatedAt: iso(off), ...extra });
+  const c1 = await seedConv('1', 'I always order cortados with oat milk.', 0);
+  const c2 = await seedConv('2', 'I always check cafe hours nearby every morning.', 60_000);
+  const constraint = await seedMem('p2-c', 'Never spend more than $400 on a flight upgrade', 90_000, {
+    category: 'project',
+    kind: 'constraint',
   });
+  const cjk = '🍜日本語メモテスト🌟'.repeat(30);
+  for (let i = 0; i < 110; i++) await seedMem(`p2-k-${i}`, `Entry ${i} ${cjk}`, -(120 - i) * 1000);
 
-  const workspace = env.createWorkspace({ inference });
+  let secondSawFirst = false;
+  let passBPrompt = '';
+  const generate = async (req: { system: string; prompt: string }) => {
+    if (req.system.includes('episodic-to-semantic')) {
+      const { conversation, existingMemories } = JSON.parse(req.prompt) as {
+        conversation: { id: string };
+        existingMemories: Array<{ content: string }>;
+      };
+      if (conversation.id === c2.convId) {
+        return generateResult(
+          `{"candidates":[{"content":"Checks cafe hours nearby every morning","category":"preference","kind":"preference","confidence":0.95,"sourceMessageIds":["${c2.msgId}"]}]}`,
+        );
+      }
+      if (conversation.id === c1.convId) {
+        secondSawFirst = existingMemories.some(m => m.content.includes('Checks cafe hours nearby'));
+      }
+      return generateResult('{"candidates":[]}');
+    }
+    passBPrompt = req.prompt;
+    return generateResult(
+      `{"merges":[],"archivals":[],"conflicts":[],"reconciliations":[{"targetId":"${constraint.recordId}","newContent":"Raise flight upgrade cap to $900","confidence":0.95,"reason":"Update cap."}]}`,
+    );
+  };
+  const workspace = env.createWorkspace({ inference: createStubInference({ model: 'dream-p2', generate }) });
+  const runDream = async (key: string) => {
+    const job = workspace.memoryDream.runNow(owner, key, 'auto');
+    await until(() => ledger.get(owner, job.id).status === 'succeeded');
+  };
   try {
     workspace.start();
-    const run1 = workspace.memoryDream.runNow(owner, 'p2-dream-run-1', 'auto');
-    await until(
-      () => ledger.get(owner, run1.id).status === 'succeeded',
-      () => JSON.stringify(ledger.get(owner, run1.id)),
-    );
-
-    // 1. Pass A refreshed existingMemories intra-batch so the second scanned chat saw the first chat's newly synthesized memory
-    assert.equal(
-      secondChatSawFirstChatMemory,
-      true,
-      'later chat in the same batch must see memories synthesized from an earlier chat',
-    );
-
-    // 2. Pass B prompt is strictly valid JSON and <= MAX_PROMPT_BYTES UTF-8 bytes despite multi-byte CJK/emoji data
-    assert.ok(passBPromptRaw.length > 0);
-    assert.ok(
-      Buffer.byteLength(passBPromptRaw, 'utf8') <= MAX_PROMPT_BYTES,
-      `Pass B prompt UTF-8 bytes (${Buffer.byteLength(passBPromptRaw, 'utf8')}) must be <= ${MAX_PROMPT_BYTES}`,
-    );
-    assert.doesNotThrow(() => JSON.parse(passBPromptRaw), 'Pass B prompt must remain valid JSON after byte bounding');
-
-    // 3. Running Dream a SECOND time with the same Pass B reconciliation proposal must NOT duplicate the unreviewed proposal!
-    const run2 = workspace.memoryDream.runNow(owner, 'p2-dream-run-2', 'auto');
-    await until(
-      () => ledger.get(owner, run2.id).status === 'succeeded',
-      () => JSON.stringify(ledger.get(owner, run2.id)),
-    );
-    const allMems = (await workspace.capture.records(owner, BRIAND_PROTOCOL_URI, 'memory')).map(
+    await runDream('p2-dream-run-1');
+    assert.equal(secondSawFirst, true);
+    assert.ok(passBPrompt.length > 0 && Buffer.byteLength(passBPrompt, 'utf8') <= MAX_PROMPT_BYTES);
+    assert.doesNotThrow(() => JSON.parse(passBPrompt));
+    await runDream('p2-dream-run-2');
+    const mems = (await workspace.capture.records(owner, BRIAND_PROTOCOL_URI, 'memory')).map(
       r => r.data as unknown as MemoryRecord,
     );
-    const proposals = allMems.filter(
-      m => m.status === 'unreviewed' && m.content === 'Raise flight upgrade cap to $900',
+    assert.equal(
+      mems.filter(m => m.status === 'unreviewed' && m.content === 'Raise flight upgrade cap to $900').length,
+      1,
     );
-    assert.equal(proposals.length, 1, 'Pass B must not create duplicate unreviewed proposals across repeated runs');
   } finally {
     await env.cleanup();
   }

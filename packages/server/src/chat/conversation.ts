@@ -19,39 +19,32 @@ export function buildConversationMessages(
   approvedPlan?: ChatCheckpoint['plan'],
 ) {
   const planMessage = formatApprovedPlanUserMessage(approvedPlan);
-  const baseUserContent = withAttachmentNote(
+  const baseUser = withAttachmentNote(
     input.text ||
       (isQuickCapture
         ? 'Extract structured items from the attached file(s) and stage a Save card in the right collection(s) with low-confidence fields highlighted.'
         : 'Please review the attached files.'),
     attachments,
   );
-  const steeringBlock = appliedSteerings?.length
-    ? '\n\n' +
-      appliedSteerings
-        .map(item => `[Mid-turn steering from the user — apply to your remaining steps and reply]: ${item.text}`)
-        .join('\n')
+  const steering = appliedSteerings?.length
+    ? `\n\n${appliedSteerings.map(i => `[Mid-turn steering from the user — apply to your remaining steps and reply]: ${i.text}`).join('\n')}`
     : '';
-  const finalUserContent = steeringBlock
-    ? steeringBlock.length >= 32_000
-      ? steeringBlock.slice(-32_000)
-      : `${baseUserContent.slice(0, Math.max(0, 32_000 - steeringBlock.length))}${steeringBlock}`
-    : baseUserContent;
+  const content = !steering
+    ? baseUser
+    : steering.length >= 32_000
+      ? steering.slice(-32_000)
+      : `${baseUser.slice(0, 32_000 - steering.length)}${steering}`;
   return [
-    ...history.map(record => {
-      const rawContent = String(record.data.content || '');
-      const base =
-        rawContent || (sanitizeAssistantAttachmentRefs(record.data.attachments).length ? '(Attached files)' : '');
-      return {
-        role: record.data.role as 'user' | 'assistant',
-        content: withAttachmentNote(base, record.data.attachments),
-      };
-    }),
+    ...history.map(r => ({
+      role: r.data.role as 'user' | 'assistant',
+      content: withAttachmentNote(
+        String(r.data.content || '') ||
+          (sanitizeAssistantAttachmentRefs(r.data.attachments).length ? '(Attached files)' : ''),
+        r.data.attachments,
+      ),
+    })),
     ...(planMessage ? [{ role: 'user' as const, content: planMessage }] : []),
-    {
-      role: 'user' as const,
-      content: finalUserContent,
-    },
+    { role: 'user' as const, content },
   ];
 }
 
@@ -112,51 +105,50 @@ function collectAssistantReplyMetadata(state: ChatCheckpoint) {
     operation?: 'create' | 'update' | 'delete';
     status: 'saved' | 'duplicate' | 'deleted';
   }> = [];
-  const seenOperationIds = new Set<string>();
+  const seenOpIds = new Set<string>();
   for (const save of Object.values(state.saves ?? {})) {
     const result = save.outcome?.result;
     if (!isRecord(result) || !Array.isArray(result.records)) continue;
-    for (const record of result.records) {
+    for (const r of result.records) {
       if (
-        isRecord(record) &&
-        typeof record.module === 'string' &&
-        (record.status === 'saved' || record.status === 'duplicate' || record.status === 'deleted')
+        !isRecord(r) ||
+        typeof r.module !== 'string' ||
+        !['saved', 'duplicate', 'deleted'].includes(String(r.status))
       ) {
-        savedModules.add(record.module);
-        if (
-          typeof record.candidateId === 'string' &&
-          record.candidateId &&
-          !seenOperationIds.has(record.candidateId) &&
-          savedReceipts.length < 50
-        ) {
-          seenOperationIds.add(record.candidateId);
-          const operation =
-            record.operation === 'create' || record.operation === 'update' || record.operation === 'delete'
-              ? record.operation
-              : record.status === 'deleted'
-                ? 'delete'
-                : undefined;
-          savedReceipts.push({
-            operationId: record.candidateId,
-            module: record.module,
-            ...(typeof record.path === 'string' ? { path: record.path } : {}),
-            ...(operation ? { operation } : {}),
-            status: record.status,
-          });
-        }
+        continue;
       }
+      savedModules.add(r.module);
+      if (
+        typeof r.candidateId !== 'string' ||
+        !r.candidateId ||
+        seenOpIds.has(r.candidateId) ||
+        savedReceipts.length >= 50
+      ) {
+        continue;
+      }
+      seenOpIds.add(r.candidateId);
+      const operation =
+        r.operation === 'create' || r.operation === 'update' || r.operation === 'delete'
+          ? r.operation
+          : r.status === 'deleted'
+            ? 'delete'
+            : undefined;
+      savedReceipts.push({
+        operationId: r.candidateId,
+        module: r.module,
+        ...(typeof r.path === 'string' ? { path: r.path } : {}),
+        ...(operation ? { operation } : {}),
+        status: r.status as 'saved' | 'duplicate' | 'deleted',
+      });
     }
   }
+  const queued = state.queuedApps ?? [];
   const builds = [
     ...new Set(
-      (state.queuedApps ?? [])
-        .map(job => (job.kind === 'apps.publish' ? job.buildJobId : job.jobId))
-        .filter((id): id is string => !!id),
+      queued.map(j => (j.kind === 'apps.publish' ? j.buildJobId : j.jobId)).filter((id): id is string => !!id),
     ),
   ];
-  const publications = (state.queuedApps ?? [])
-    .filter(job => job.kind === 'apps.publish' && !job.buildJobId)
-    .map(job => job.jobId);
+  const publications = queued.filter(j => j.kind === 'apps.publish' && !j.buildJobId).map(j => j.jobId);
   const assistantAttachments = sanitizeAssistantAttachmentRefs([
     ...(state.derivedAttachments ?? []).map(item => item.ref),
     ...(state.generatedAttachments ?? []),

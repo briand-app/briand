@@ -949,170 +949,54 @@ test('MicroAppService reads authoritative DWN app record (not 5-min listed cache
   }
 });
 
-test('resolveBuildAccess drops delete when explicit writeModules removes a prior read/write/delete module while keeping delete-only modules', () => {
-  const ACCOUNTS = findModule('financial-accounts')!;
-  const HOLDINGS = findModule('stock-watchlists')!;
-  const EVENTS = findModule('events')!;
-  const PLACES = findModule('places')!;
-  const selectedBundles = [ACCOUNTS.bundle, HOLDINGS.bundle, EVENTS.bundle, PLACES.bundle];
-  const previous: PersonalApp = {
-    schemaVersion: 1,
-    appId: 'app-perm-rev-drop-delete',
-    name: 'Perm Drop Delete',
-    description: 'Test dropping write+delete via explicit writeModules.',
+test('resolveBuildAccess drops delete on removed writeModules while preserving delete-only modules', () => {
+  const bundles = ['financial-accounts', 'stock-watchlists', 'events', 'places'].map(id => findModule(id)!.bundle);
+  const [acc, hold, ev, pl] = bundles.map(b => b.definition.module);
+  const meta = { schemaVersion: 1 as const, appId: 'app-perm-drop', name: 'P', description: 'P' };
+  const bindings = [
+    { module: acc, fingerprint: 'f1', paths: ['account'], permissions: ['read', 'write', 'delete'] as const },
+    { module: hold, fingerprint: 'f2', paths: ['watchlist'], permissions: ['read', 'write'] as const },
+    { module: ev, fingerprint: 'f3', paths: ['event'], permissions: ['read', 'delete'] as const },
+  ];
+  const prev = {
+    ...meta,
     status: 'preview',
-    manifest: {
-      schemaVersion: 1,
-      appId: 'app-perm-rev-drop-delete',
-      name: 'Perm Drop Delete',
-      description: 'Test',
-      runtimeVersion: 1,
-      bindings: [
-        {
-          module: ACCOUNTS.bundle.definition.module,
-          fingerprint: 'fp1',
-          paths: ['account'],
-          permissions: ['read', 'write', 'delete'],
-        },
-        {
-          module: HOLDINGS.bundle.definition.module,
-          fingerprint: 'fp2',
-          paths: ['watchlist'],
-          permissions: ['read', 'write'],
-        },
-        {
-          module: EVENTS.bundle.definition.module,
-          fingerprint: 'fp3',
-          paths: ['event'],
-          permissions: ['read', 'delete'],
-        },
-      ],
-      dataSources: [],
-    },
     createdAt: '2026-01-01T00:00:00Z',
     updatedAt: '2026-01-01T00:00:00Z',
-  };
-
-  // Explicit writeModules keeps HOLDINGS (was read+write) and adds PLACES, while removing ACCOUNTS (was read+write+delete).
-  const { allowedWrites, allowedDeletes } = resolveBuildAccess(
-    {
-      appId: previous.appId,
-      modules: selectedBundles.map(b => b.definition.module),
-      writeModules: [HOLDINGS.bundle.definition.module, PLACES.bundle.definition.module],
-    },
-    previous,
-    selectedBundles,
+    manifest: { ...meta, runtimeVersion: 1, bindings, dataSources: [] },
+  } as unknown as PersonalApp;
+  const { allowedWrites: w, allowedDeletes: d } = resolveBuildAccess(
+    { appId: meta.appId, modules: [acc, hold, ev, pl], writeModules: [hold, pl] },
+    prev,
+    bundles,
   );
-  assert.equal(allowedWrites.has(ACCOUNTS.bundle.definition.module), false);
-  assert.equal(
-    allowedDeletes.has(ACCOUNTS.bundle.definition.module),
-    false,
-    'Removing a prior read/write/delete module from explicit writeModules must also drop delete',
+  assert.deepEqual(
+    [w.has(acc), d.has(acc), w.has(hold), d.has(hold), w.has(ev), d.has(ev), w.has(pl), d.has(pl)],
+    [false, false, true, false, false, true, true, true],
   );
-  assert.equal(allowedWrites.has(HOLDINGS.bundle.definition.module), true);
-  assert.equal(
-    allowedDeletes.has(HOLDINGS.bundle.definition.module),
-    false,
-    'Existing read/write module still must not expand to delete',
-  );
-  assert.equal(allowedWrites.has(EVENTS.bundle.definition.module), false);
-  assert.equal(
-    allowedDeletes.has(EVENTS.bundle.definition.module),
-    true,
-    'Genuinely delete-only module must retain delete',
-  );
-  assert.equal(allowedWrites.has(PLACES.bundle.definition.module), true);
-  assert.equal(allowedDeletes.has(PLACES.bundle.definition.module), true);
 });
 
-test('exportAppSourceZip pre-indexes schemaSnapshot so child bindings preceding parent dependencies still use pinned parent snapshot', async () => {
-  const env = await createMicroAppTestEnv({
-    prefix: 'zip-snapshot-order',
-    approveModules: ['tasks'],
-    secret: 'zip-snapshot-order-secret-min-32-bytes!',
-  });
+test('exportAppSourceZip pre-indexes schemaSnapshot when child binding precedes parent dependency', async () => {
+  const env = await createMicroAppTestEnv({ prefix: 'zip-snap', approveModules: ['tasks'], secret: 'z'.repeat(32) });
   const workspace = env.createWorkspace({});
   try {
-    const parentUri = 'https://example.org/modules/parent-dep/v1';
-    const childUri = 'https://example.org/modules/child-dep/v1';
-    const parentSchemaUri = `${parentUri}/schemas/root`;
-    const childSchemaUri = `${childUri}/schemas/entry`;
-    const pinnedMarker = 'PINNED_PARENT_SNAPSHOT_MARKER_V1';
-
-    const appId = 'app-zip-parent-snap';
-    const versionId = `v-${'a'.repeat(40)}`;
-    const versionRecord = {
-      schemaVersion: 1,
-      appId,
-      versionId,
-      artifactDigest: 'd'.repeat(64),
-      createdAt: '2026-01-01T00:00:00Z',
-      source: { tsx: 'export default function App() { return null; }', css: '' },
-      manifest: {
-        schemaVersion: 1,
-        appId,
-        name: 'Snapshot Order App',
-        description: 'Verify parent snapshot order.',
-        runtimeVersion: 1,
-        // Child listed BEFORE parent dependency!
-        bindings: [
-          {
-            module: childUri,
-            fingerprint: 'fp-child',
-            paths: ['entry'],
-            permissions: ['read'],
-            schemaSnapshot: {
-              definition: {
-                module: childUri,
-                published: true,
-                uses: { parent: parentUri },
-                types: { entry: { schema: childSchemaUri, dataFormats: ['application/json'] } },
-                structure: { entry: {} },
-              },
-              schemas: {
-                [childSchemaUri]: { type: 'object', properties: { note: { type: 'string' } } },
-              },
-            },
-          },
-          {
-            module: parentUri,
-            fingerprint: 'fp-parent',
-            paths: ['root'],
-            permissions: ['read'],
-            schemaSnapshot: {
-              definition: {
-                module: parentUri,
-                published: true,
-                types: { root: { schema: parentSchemaUri, dataFormats: ['application/json'] } },
-                structure: { root: {} },
-              },
-              schemas: {
-                [parentSchemaUri]: {
-                  type: 'object',
-                  description: pinnedMarker,
-                  properties: { title: { type: 'string' } },
-                },
-              },
-            },
-          },
-        ],
-        dataSources: [],
-      },
-    };
+    const pUri = 'https://example.org/modules/parent-dep/v1';
+    const cUri = 'https://example.org/modules/child-dep/v1';
+    const marker = 'PINNED_PARENT_SNAPSHOT_MARKER_V1';
+    const [appId, versionId] = ['app-zip-parent-snap', `v-${'a'.repeat(40)}`];
+    const ver = JSON.parse(
+      `{"schemaVersion":1,"appId":"${appId}","versionId":"${versionId}","artifactDigest":"${'d'.repeat(64)}","createdAt":"2026-01-01T00:00:00Z","source":{"tsx":"export default function App(){return null;}","css":""},"manifest":{"schemaVersion":1,"appId":"${appId}","name":"Snap","description":"Snap","runtimeVersion":1,"dataSources":[],"bindings":[{"module":"${cUri}","fingerprint":"fc","paths":["entry"],"permissions":["read"],"schemaSnapshot":{"definition":{"module":"${cUri}","published":true,"uses":{"parent":"${pUri}"},"types":{"entry":{"schema":"${cUri}/s","dataFormats":["application/json"]}},"structure":{"entry":{}}},"schemas":{"${cUri}/s":{"type":"object","properties":{"note":{"type":"string"}}}}}},{"module":"${pUri}","fingerprint":"fp","paths":["root"],"permissions":["read"],"schemaSnapshot":{"definition":{"module":"${pUri}","published":true,"types":{"root":{"schema":"${pUri}/s","dataFormats":["application/json"]}},"structure":{"root":{}}},"schemas":{"${pUri}/s":{"type":"object","description":"${marker}","properties":{"title":{"type":"string"}}}}}}]}}`,
+    );
     await workspace.capture.upsertModule(
       env.owner,
       APPS_PROTOCOL_URI,
       'appVersion',
       `${appId}:${versionId}`,
-      versionRecord,
-      'seed-zip-snap-version',
+      ver,
+      'seed-zip',
     );
     const exported = await workspace.microapps.exportAppSourceZip(env.owner, appId, versionId);
-    assert.ok(exported);
-    assert.ok(
-      exported.zip.toString('utf8').includes(pinnedMarker),
-      'exportAppSourceZip must include parent pinned schemaSnapshot even when child binding appears first',
-    );
+    assert.ok(exported?.zip.toString('utf8').includes(marker));
   } finally {
     await env.cleanup();
   }

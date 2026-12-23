@@ -788,9 +788,7 @@ export class WalletConnectController {
     this.upsertConnectorStmt.run(existing.entryId, ownerDid, existing.clientId, JSON.stringify(updated), nowIso);
     if (protocolsNarrowed && this.options.sealer.updateDelegateAllowedProtocols) {
       const syncKey = `${ownerDid}\0${existing.entryId}`;
-      const prev = this.pendingProtocolSyncs.get(syncKey) ?? Promise.resolve();
-      const nextSync = prev
-        .catch(() => {})
+      const nextSync = (this.pendingProtocolSyncs.get(syncKey) ?? Promise.resolve())
         .then(() =>
           this.options.sealer.updateDelegateAllowedProtocols!(
             ownerDid,
@@ -801,9 +799,7 @@ export class WalletConnectController {
         )
         .catch(() => {})
         .finally(() => {
-          if (this.pendingProtocolSyncs.get(syncKey) === nextSync) {
-            this.pendingProtocolSyncs.delete(syncKey);
-          }
+          if (this.pendingProtocolSyncs.get(syncKey) === nextSync) this.pendingProtocolSyncs.delete(syncKey);
         });
       this.pendingProtocolSyncs.set(syncKey, nextSync);
     }

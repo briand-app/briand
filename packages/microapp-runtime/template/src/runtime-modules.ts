@@ -2,92 +2,56 @@ import { defineModule, type RecordCodec, type TypedModule } from '@enbox/browser
 import { normalizeRecordForSchema, prepareForwardCompatiblePatch, validateBriandRefs } from './record-normalize';
 import type { AppBootData, AppModuleBundle } from './runtime-types';
 
-let sharedValidator: Worker | undefined;
-let sharedValidatorUrl: string | undefined;
+let validator: Worker | undefined;
+let validatorUrl: string | undefined;
 let validatorQueue: Promise<void> = Promise.resolve();
-let abortInFlightValidation: (() => void) | undefined;
+let cancelValidation: (() => void) | undefined;
 
-/** Terminate the lazily reused schema validator Worker (e.g. on dispose/disconnect or worker error). */
+/** Terminate the lazily reused schema validator Worker (on dispose/disconnect or worker error). */
 export function disposeValidatorWorker(): void {
-  const abort = abortInFlightValidation;
-  abortInFlightValidation = undefined;
-  const worker = sharedValidator;
-  sharedValidator = undefined;
-  sharedValidatorUrl = undefined;
-  if (worker) {
-    try {
-      worker.terminate();
-    } catch {
-      /* ignore */
-    }
+  const cancel = cancelValidation;
+  cancelValidation = undefined;
+  const w = validator;
+  validator = validatorUrl = undefined;
+  try {
+    w?.terminate();
+  } catch {
+    /* ignore */
   }
-  abort?.();
-}
-
-function getValidatorWorker(): Worker {
-  const customValidatorUrl = (globalThis as { __BRIAND_VALIDATOR_URL__?: string }).__BRIAND_VALIDATOR_URL__;
-  const url = customValidatorUrl || new URL('./validator.js', location.href).href;
-  if (sharedValidator && sharedValidatorUrl !== url) {
-    disposeValidatorWorker();
-  }
-  if (!sharedValidator) {
-    sharedValidator = new Worker(url);
-    sharedValidatorUrl = url;
-  }
-  return sharedValidator;
+  cancel?.();
 }
 
 /** Run the compiled standalone Ajv validator in its lazily reused Web Worker. */
 export function validateRecordWithWorker(moduleUri: string, path: string, data: unknown): Promise<void> {
-  const run = async (): Promise<void> => {
-    const validator = getValidatorWorker();
-    await new Promise<void>((resolve, reject) => {
+  const run = () => {
+    const url =
+      (globalThis as { __BRIAND_VALIDATOR_URL__?: string }).__BRIAND_VALIDATOR_URL__ ||
+      new URL('./validator.js', location.href).href;
+    if (validator && validatorUrl !== url) disposeValidatorWorker();
+    const w = (validator ??= new Worker((validatorUrl = url)));
+    return new Promise<void>((resolve, reject) => {
       let settled = false;
-      const cleanup = () => {
-        clearTimeout(timeout);
-        if (abortInFlightValidation === onDispose) abortInFlightValidation = undefined;
-        validator.onmessage = null;
-        validator.onerror = null;
-      };
-      const failAndReset = (err: Error) => {
+      const finish = (err?: Error, reset?: boolean) => {
         if (settled) return;
         settled = true;
-        cleanup();
-        if (sharedValidator === validator) {
-          disposeValidatorWorker();
-        } else {
-          try {
-            validator.terminate();
-          } catch {
-            /* ignore */
-          }
-        }
-        reject(err);
+        clearTimeout(timer);
+        if (cancelValidation === onDispose) cancelValidation = undefined;
+        w.onmessage = w.onerror = null;
+        if (reset && validator === w) disposeValidatorWorker();
+        err ? reject(err) : resolve();
       };
-      const onDispose = () => {
-        if (settled) return;
-        settled = true;
-        cleanup();
-        reject(new Error('Record validation was cancelled.'));
-      };
-      abortInFlightValidation = onDispose;
-      const timeout = setTimeout(() => {
-        failAndReset(new Error('Record validation timed out.'));
-      }, 1500);
-      validator.onmessage = event => {
-        if (settled) return;
-        settled = true;
-        cleanup();
-        if (event.data?.valid) resolve();
-        else reject(new Error(event.data?.errors?.join('; ') || 'The record does not match its module.'));
-      };
-      validator.onerror = () => {
-        failAndReset(new Error('Record validation failed.'));
-      };
+      const onDispose = () => finish(new Error('Record validation was cancelled.'));
+      cancelValidation = onDispose;
+      const timer = setTimeout(() => finish(new Error('Record validation timed out.'), true), 1500);
+      w.onmessage = e =>
+        finish(
+          e.data?.valid ? undefined : new Error(e.data?.errors?.join('; ') || 'The record does not match its module.'),
+        );
+      w.onerror = () => finish(new Error('Record validation failed.'), true);
       try {
-        validator.postMessage({ module: moduleUri, path, data });
+        w.postMessage({ module: moduleUri, path, data });
       } catch {
-        failAndReset(new Error('Record validation failed.'));
+        finish(new Error('Record validation failed.'), true);
       }
     });
   };
@@ -96,32 +60,11 @@ export function validateRecordWithWorker(moduleUri: string, path: string, data: 
   return next;
 }
 
-// Track the last decoded snapshot per recordId (bounded LRU) so forward-compatible `patch`
+// Track the last decoded snapshot per recordId (bounded at 2,000) so forward-compatible `patch`
 // preserves untouched unknown fields added by newer additive in-place module upgrades.
-const MAX_DECODED_SNAPSHOTS = 2000;
 const decodedSnapshots = new Map<string, Record<string, unknown>>();
 const snapshotCacheKey = (moduleUri: string, path: string, recordId: string) => `${moduleUri}#${path}#${recordId}`;
 
-function setDecodedSnapshot(key: string, value: Record<string, unknown>): void {
-  if (decodedSnapshots.has(key)) decodedSnapshots.delete(key);
-  decodedSnapshots.set(key, value);
-  while (decodedSnapshots.size > MAX_DECODED_SNAPSHOTS) {
-    const oldestKey = decodedSnapshots.keys().next().value;
-    if (oldestKey === undefined) break;
-    decodedSnapshots.delete(oldestKey);
-  }
-}
-
-function getDecodedSnapshot(key: string): Record<string, unknown> | undefined {
-  const value = decodedSnapshots.get(key);
-  if (value !== undefined) {
-    decodedSnapshots.delete(key);
-    decodedSnapshots.set(key, value);
-  }
-  return value;
-}
-
-/** Clear cached decoded record snapshots (called on wallet disconnect/dispose). */
 export function clearDecodedSnapshots(): void {
   decodedSnapshots.clear();
 }
@@ -164,7 +107,7 @@ export function buildTypedModulesMap(boot: AppBootData, getEnbox: () => any): Ma
             let toValidate: Record<string, unknown>;
             let toWrite: Record<string, unknown>;
             if (context?.recordId) {
-              const prior = getDecodedSnapshot(snapshotCacheKey(uri, modulePath, context.recordId)) ?? {};
+              const prior = decodedSnapshots.get(snapshotCacheKey(uri, modulePath, context.recordId)) ?? {};
               const prepared = prepareForwardCompatiblePatch(prior, rawObj, schema, bundle.schemas, {
                 mode: 'replace',
               });
@@ -230,10 +173,11 @@ export function buildTypedModulesMap(boot: AppBootData, getEnbox: () => any): Ma
               throw new Error('A saved record has an unsupported format.');
             }
             if (context?.recordId) {
-              setDecodedSnapshot(
-                snapshotCacheKey(uri, modulePath, context.recordId),
-                structuredClone(parsed as Record<string, unknown>),
-              );
+              const key = snapshotCacheKey(uri, modulePath, context.recordId);
+              if (!decodedSnapshots.has(key) && decodedSnapshots.size >= 2000) {
+                decodedSnapshots.delete(decodedSnapshots.keys().next().value!);
+              }
+              decodedSnapshots.set(key, structuredClone(parsed as Record<string, unknown>));
             }
             return parsed;
           },

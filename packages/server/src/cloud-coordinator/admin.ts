@@ -14,22 +14,30 @@ export interface AdminMachineDeps {
   readonly now: () => string;
 }
 
-async function drainAccountLifecycle(deps: AdminMachineDeps, accountId: string): Promise<void> {
-  deps.clearIdleTimer(accountId);
-  deps.verifiedAwake.delete(accountId);
-  deps.syncedAwakeMachines.delete(accountId);
+async function drainLifecycle(deps: AdminMachineDeps, accountId?: string): Promise<void> {
+  const clear = () => {
+    if (accountId) {
+      deps.clearIdleTimer(accountId);
+      deps.verifiedAwake.delete(accountId);
+      deps.syncedAwakeMachines.delete(accountId);
+    } else {
+      for (const timer of deps.idleTimers.values()) clearTimeout(timer);
+      deps.idleTimers.clear();
+      deps.verifiedAwake.clear();
+      deps.syncedAwakeMachines.clear();
+    }
+  };
+  clear();
   for (let round = 0; round < 4; round++) {
-    const pending = [
-      deps.wakeInFlight.get(accountId),
-      deps.suspending.get(accountId),
-      deps.backgroundSyncs.get(accountId),
-    ].filter((p): p is Promise<unknown> => Boolean(p));
+    const pending = accountId
+      ? [deps.wakeInFlight.get(accountId), deps.suspending.get(accountId), deps.backgroundSyncs.get(accountId)].filter(
+          (p): p is Promise<unknown> => Boolean(p),
+        )
+      : [...deps.wakeInFlight.values(), ...deps.suspending.values(), ...deps.backgroundSyncs.values()];
     if (pending.length === 0) break;
     await Promise.allSettled(pending);
   }
-  deps.clearIdleTimer(accountId);
-  deps.verifiedAwake.delete(accountId);
-  deps.syncedAwakeMachines.delete(accountId);
+  clear();
 }
 
 export async function adminListMachines(fleetLedger: FleetLedger, provisioner: MachineProvisioner, now: () => string) {
@@ -118,7 +126,7 @@ export async function adminDestroyMachine(
   const match = all.find(m => m.machineId === machineIdOrAccountId || m.accountId === machineIdOrAccountId);
 
   if (match) {
-    await drainAccountLifecycle(deps, match.accountId);
+    await drainLifecycle(deps, match.accountId);
     const result = deps.provisioner.destroyMachine
       ? await deps.provisioner.destroyMachine(match.machineId, {
           deleteVolumeId: deleteVolume ? match.volumeId : undefined,
@@ -142,19 +150,7 @@ export async function adminDestroyMachine(
 export async function adminDestroyAllMachines(deps: AdminMachineDeps, options: { deleteVolumes?: boolean } = {}) {
   const deleteVolumes = options.deleteVolumes ?? true;
   const ledgerRows = deps.fleetLedger.listAllMachines();
-  for (const timer of deps.idleTimers.values()) clearTimeout(timer);
-  deps.idleTimers.clear();
-  deps.verifiedAwake.clear();
-  deps.syncedAwakeMachines.clear();
-  for (let round = 0; round < 4; round++) {
-    const pending = [...deps.wakeInFlight.values(), ...deps.suspending.values(), ...deps.backgroundSyncs.values()];
-    if (pending.length === 0) break;
-    await Promise.allSettled(pending);
-  }
-  for (const timer of deps.idleTimers.values()) clearTimeout(timer);
-  deps.idleTimers.clear();
-  deps.verifiedAwake.clear();
-  deps.syncedAwakeMachines.clear();
+  await drainLifecycle(deps);
 
   const targets = new Map<string, { machineId: string; volumeId?: string }>();
   for (const row of ledgerRows) {

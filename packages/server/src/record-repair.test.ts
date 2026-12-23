@@ -20,8 +20,15 @@ test('a time on the clock becomes a time with its zone’s offset, through dayli
     '2026-11-23',
     'tomorrow at nine',
     '2026-02-31T09:00:00',
+    '2026-13-15T09:00:00',
+    '2026-00-15T09:00:00',
+    '2026-11-23T24:00:00',
+    '2026-11-23T09:75:00',
+    '2026-11-23T09:00:99',
+    '2026-11-23T09:60:00',
   ])
     assert.equal(wallClockInZone(value, 'America/Los_Angeles'), undefined, value);
+  assert.equal(wallClockInZone('2026-11-23T09:00:00.250', 'America/Los_Angeles'), '2026-11-23T09:00:00.250-08:00');
   assert.equal(knownTimeZone('America/Los_Angeles'), 'America/Los_Angeles');
   for (const value of ['Mars/Olympus', 'America/Los_Angeles; DROP', '', 7, undefined, 'x'.repeat(80)])
     assert.equal(knownTimeZone(value), undefined);
@@ -63,64 +70,15 @@ test('an event with times on the clock is completed so that the Events collectio
   assert.equal(completeDateTimes(written, path.schema, undefined), written);
 });
 
-test('wallClockInZone rejects rolled-over calendar/clock values and preserves fractional seconds; completeDateTimes recurses into anyOf, nested arrays, and local $ref definitions', async () => {
-  // Invalid month/minute/second values that previously rolled onto the same day-of-month must be rejected.
-  for (const invalid of [
-    '2026-13-15T09:00:00',
-    '2026-00-15T09:00:00',
-    '2026-11-23T24:00:00',
-    '2026-11-23T09:75:00',
-    '2026-11-23T09:00:99',
-    '2026-11-23T09:60:00',
-  ]) {
-    assert.equal(wallClockInZone(invalid, 'America/Los_Angeles'), undefined, `must reject ${invalid}`);
+test('completeDateTimes recurses into anyOf, nested arrays, and local $ref definitions', async () => {
+  const cases = JSON.parse(
+    '[["media-library","series/episode",{"@type":"PodcastEpisode","name":"Pilot","datePublished":"2026-11-23T20:00:00"},"\\"datePublished\\":\\"2026-11-23T20:00:00-08:00\\""],["sleep","session",{"startedAt":"2026-11-23T22:30:00","endedAt":"2026-11-24T06:30:00","interruptions":[{"startedAt":"2026-11-24T02:15:00","durationMinutes":10,"reason":"noise"}]},"\\"startedAt\\":\\"2026-11-24T02:15:00-08:00\\""],["bills","bill",{"payee":"Electric utility","state":"due","dueOn":"2026-12-01","alerts":[{"id":"a1","at":"2026-11-29T09:00:00"}]},"\\"at\\":\\"2026-11-29T09:00:00-08:00\\""]]',
+  ) as Array<[string, string, Record<string, unknown>, string]>;
+  for (const [modId, path, data, want] of cases) {
+    const mod = findModule(modId)!;
+    const desc = captureDescriptors(mod.bundle).find(item => item.path === path)!;
+    const out = completeDateTimes(data, desc.schema, 'America/Los_Angeles');
+    assert.ok(JSON.stringify(out).includes(want), `${modId}:${path}`);
+    assert.equal((await validateImportedSchema(desc.schema!, mod.bundle.schemas, out)).valid, true, `${modId}:${path}`);
   }
-  // Fractional seconds are preserved verbatim alongside the resolved zone offset.
-  assert.equal(wallClockInZone('2026-11-23T09:00:00.250', 'America/Los_Angeles'), '2026-11-23T09:00:00.250-08:00');
-
-  // 1. `anyOf` date-time field: media-library/v1 episode datePublished
-  const media = findModule('media-library')!;
-  const episodePath = captureDescriptors(media.bundle).find(item => item.path === 'series/episode')!;
-  const episodeCompleted = completeDateTimes(
-    { '@type': 'PodcastEpisode', name: 'Pilot', datePublished: '2026-11-23T20:00:00' },
-    episodePath.schema,
-    'America/Los_Angeles',
-  );
-  assert.equal(episodeCompleted.datePublished, '2026-11-23T20:00:00-08:00');
-  assert.equal((await validateImportedSchema(episodePath.schema!, media.bundle.schemas, episodeCompleted)).valid, true);
-
-  // 2. Nested array-of-objects: sleep/v1 interruptions[].startedAt
-  const sleep = findModule('sleep')!;
-  const sleepPath = captureDescriptors(sleep.bundle).find(item => item.path === 'session')!;
-  const sleepCompleted = completeDateTimes(
-    {
-      startedAt: '2026-11-23T22:30:00',
-      endedAt: '2026-11-24T06:30:00',
-      interruptions: [{ startedAt: '2026-11-24T02:15:00', durationMinutes: 10, reason: 'noise' }],
-    },
-    sleepPath.schema,
-    'America/Los_Angeles',
-  );
-  assert.equal(sleepCompleted.startedAt, '2026-11-23T22:30:00-08:00');
-  assert.equal(
-    (sleepCompleted.interruptions as Array<{ startedAt: string }>)[0]?.startedAt,
-    '2026-11-24T02:15:00-08:00',
-  );
-  assert.equal((await validateImportedSchema(sleepPath.schema!, sleep.bundle.schemas, sleepCompleted)).valid, true);
-
-  // 3. Local `#/definitions/...` $ref inside nested array: bills/v1 alerts[].at
-  const bills = findModule('bills')!;
-  const billPath = captureDescriptors(bills.bundle).find(item => item.path === 'bill')!;
-  const billCompleted = completeDateTimes(
-    {
-      payee: 'Electric utility',
-      state: 'due',
-      dueOn: '2026-12-01',
-      alerts: [{ id: 'alert-1', at: '2026-11-29T09:00:00' }],
-    },
-    billPath.schema,
-    'America/Los_Angeles',
-  );
-  assert.equal((billCompleted.alerts as Array<{ at: string }>)[0]?.at, '2026-11-29T09:00:00-08:00');
-  assert.equal((await validateImportedSchema(billPath.schema!, bills.bundle.schemas, billCompleted)).valid, true);
 });

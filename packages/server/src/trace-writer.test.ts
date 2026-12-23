@@ -129,82 +129,37 @@ test('writeTrace stores normal traces directly and splits oversized traces with 
   }
 });
 
-test('formatReasoningDetails formats reasoning entries and reassembleTraceChunks enforces totalParts, dedup, and contiguous indices', () => {
-  assert.equal(formatReasoningDetails(undefined), undefined);
-  assert.equal(formatReasoningDetails([]), undefined);
+test('formatReasoningDetails & reassembleTraceChunks enforce totalParts, dedup, and contiguous indices', () => {
+  assert.deepEqual([formatReasoningDetails(undefined), formatReasoningDetails([])], [undefined, undefined]);
   assert.equal(
-    formatReasoningDetails(['Step 1', { text: 'Step 2' }, { summary: 'Step 3' }, { type: 'reasoning.encrypted' }]),
-    'Step 1\nStep 2\nStep 3',
+    formatReasoningDetails(['S1', { text: 'S2' }, { summary: 'S3' }, { type: 'reasoning.encrypted' }]),
+    'S1\nS2\nS3',
   );
-  assert.equal(
-    formatReasoningDetails([{ type: 'reasoning.encrypted', data: 'abc' }], { fallbackJson: true }),
-    '{"type":"reasoning.encrypted","data":"abc"}',
-  );
-
-  const payloadFull = JSON.stringify({
-    schemaVersion: 1,
-    traceId: 'tr-1',
-    kind: 'assistant.turn',
-    conversationId: 'c1',
-    status: 'completed',
-    systemPrompt: 'full-assembled-body',
-    createdAt: '2026-12-01T00:00:00Z',
+  const enc = [{ type: 'reasoning.encrypted', data: 'abc' }];
+  assert.equal(formatReasoningDetails(enc, { fallbackJson: true }), JSON.stringify(enc[0]));
+  const full =
+    '{"schemaVersion":1,"traceId":"tr-1","kind":"assistant.turn","conversationId":"c1","status":"completed","systemPrompt":"full-body","createdAt":"2026-12-01T00:00:00Z"}';
+  const [p0, p1] = [full.slice(0, full.length >> 1), full.slice(full.length >> 1)];
+  const s = (ids?: string[]) =>
+    JSON.parse(
+      `{"traceId":"tr-1","kind":"assistant.turn","chunked":true,"createdAt":"2026-12-01T00:00:00Z","status":"completed"${ids ? `,"chunkIds":${JSON.stringify(ids)}` : ''}}`,
+    );
+  const c = (i: number, p: string, id?: string) => ({
+    kind: 'trace.chunk',
+    parentTraceId: 'tr-1',
+    partIndex: i,
+    totalParts: 2,
+    payload: p,
+    ...(id ? { id } : {}),
   });
-  const half = Math.floor(payloadFull.length / 2);
-  const p0 = payloadFull.slice(0, half);
-  const p1 = payloadFull.slice(half);
-
-  // Without chunkIds, totalParts must be honored: single partial chunk must NOT parse as complete!
-  const truncatedStubOnly = reassembleTraceChunks([
-    { traceId: 'tr-1', kind: 'assistant.turn', chunked: true, createdAt: '2026-12-01T00:00:00Z', status: 'completed' },
-    {
-      kind: 'trace.chunk',
-      parentTraceId: 'tr-1',
-      partIndex: 0,
-      totalParts: 2,
-      payload:
-        '{"schemaVersion":1,"traceId":"tr-1","kind":"assistant.turn","status":"completed","systemPrompt":"TRUNCATED","createdAt":"2026-12-01T00:00:00Z"}',
-    },
-  ]);
-  assert.equal((truncatedStubOnly[0] as AssistantTurnTrace).systemPrompt, undefined);
-  assert.equal(truncatedStubOnly[0].chunked, true);
-
-  // Duplicate partIndex 0 (missing partIndex 1) must NOT parse as complete even when chunk count == expectedTotal!
-  const duplicateChunk = reassembleTraceChunks([
-    {
-      traceId: 'tr-1',
-      kind: 'assistant.turn',
-      chunked: true,
-      chunkIds: ['c0', 'c1'],
-      createdAt: '2026-12-01T00:00:00Z',
-      status: 'completed',
-    },
-    { id: 'c0', kind: 'trace.chunk', parentTraceId: 'tr-1', partIndex: 0, totalParts: 2, payload: p0 },
-    { id: 'c1', kind: 'trace.chunk', parentTraceId: 'tr-1', partIndex: 0, totalParts: 2, payload: p0 },
-  ]);
-  assert.equal((duplicateChunk[0] as AssistantTurnTrace).systemPrompt, undefined);
-
-  // Gap in partIndex (0 and 2 instead of 0 and 1) must NOT parse as complete!
-  const nonContiguous = reassembleTraceChunks([
-    {
-      traceId: 'tr-1',
-      kind: 'assistant.turn',
-      chunked: true,
-      chunkIds: ['c0', 'c2'],
-      createdAt: '2026-12-01T00:00:00Z',
-      status: 'completed',
-    },
-    { id: 'c0', kind: 'trace.chunk', parentTraceId: 'tr-1', partIndex: 0, totalParts: 2, payload: p0 },
-    { id: 'c2', kind: 'trace.chunk', parentTraceId: 'tr-1', partIndex: 2, totalParts: 2, payload: p1 },
-  ]);
-  assert.equal((nonContiguous[0] as AssistantTurnTrace).systemPrompt, undefined);
-
-  // Valid out-of-order + duplicate chunks with contiguous 0..totalParts-1 assemble cleanly!
-  const validWithDup = reassembleTraceChunks([
-    { traceId: 'tr-1', kind: 'assistant.turn', chunked: true, createdAt: '2026-12-01T00:00:00Z', status: 'completed' },
-    { kind: 'trace.chunk', parentTraceId: 'tr-1', partIndex: 1, totalParts: 2, payload: p1 },
-    { kind: 'trace.chunk', parentTraceId: 'tr-1', partIndex: 0, totalParts: 2, payload: p0 },
-    { kind: 'trace.chunk', parentTraceId: 'tr-1', partIndex: 0, totalParts: 2, payload: p0 },
-  ]);
-  assert.equal((validWithDup[0] as AssistantTurnTrace).systemPrompt, 'full-assembled-body');
+  for (const rows of [
+    [s(), c(0, full.replace('full-body', 'TRUNC'))],
+    [s(['c0', 'c1']), c(0, p0, 'c0'), c(0, p0, 'c1')],
+    [s(['c0', 'c2']), c(0, p0, 'c0'), c(2, p1, 'c2')],
+  ]) {
+    const [out] = reassembleTraceChunks(rows);
+    assert.deepEqual([(out as AssistantTurnTrace).systemPrompt, out.chunked], [undefined, true]);
+  }
+  const [ok] = reassembleTraceChunks([s(), c(1, p1), c(0, p0), c(0, p0)]);
+  assert.equal((ok as AssistantTurnTrace).systemPrompt, 'full-body');
 });

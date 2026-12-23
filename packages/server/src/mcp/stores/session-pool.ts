@@ -440,40 +440,27 @@ export class DelegatedDwnSessionPool {
   private async verifyActiveHandle(
     handle: CachedDelegateHandle,
     entry: ConnectorRegistrationEntry,
-    options: { verify: boolean; retain: boolean; alreadyRetained: boolean },
+    { verify, retain, alreadyRetained }: { verify: boolean; retain: boolean; alreadyRetained: boolean },
   ): Promise<CachedDelegateHandle | undefined> {
-    if (!options.alreadyRetained) {
-      handle.inUse += 1;
-    }
-    let released = false;
-    const releaseOnce = () => {
-      if (!released) {
-        released = true;
-        this.releaseHandle(handle);
-      }
-    };
+    if (!alreadyRetained) handle.inUse += 1;
+    let keep = false;
     try {
-      const status = await handle.auth.getConnectionStatus({ checkRevoked: options.verify });
+      const status = await handle.auth.getConnectionStatus({ checkRevoked: verify });
       if (!['active', 'expiring-soon'].includes(status.state)) {
-        releaseOnce();
+        this.releaseHandle(handle);
+        keep = true;
         await this.evictForConnector(entry.ownerDid, entry.entryId);
         throw new MemoryMcpError('Delegated wallet session was revoked or expired on the owner DWN.', 401, 'REVOKED');
       }
       if (handle.evicted) {
-        const wasRevoked = handle.revoked;
-        releaseOnce();
-        if (wasRevoked) {
+        if (handle.revoked)
           throw new MemoryMcpError('Delegated wallet session was revoked or evicted.', 401, 'REVOKED');
-        }
         return undefined;
       }
-      if (!options.retain) {
-        releaseOnce();
-      }
+      keep = retain;
       return handle;
-    } catch (err) {
-      releaseOnce();
-      throw err;
+    } finally {
+      if (!keep) this.releaseHandle(handle);
     }
   }
 

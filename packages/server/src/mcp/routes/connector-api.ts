@@ -151,11 +151,12 @@ function registerEnrollmentRoutes(
       if (body.allowedMemoryScopes !== undefined && !Array.isArray(body.allowedMemoryScopes)) {
         throw new TurnError(400, 'allowedMemoryScopes must be an array of memory scopes.');
       }
-      const explicitMemoryScopes = Array.isArray(body.allowedMemoryScopes);
-      const allowedMemoryScopes = explicitMemoryScopes
-        ? (body.allowedMemoryScopes as unknown[]).map(String)
-        : [...DEFAULT_CONNECTOR_MEMORY_SCOPES];
-      validateOwnerMemoryScopes(grantedScopes, allowedMemoryScopes as ConnectorMemoryScope[], explicitMemoryScopes);
+      const allowedMemoryScopes = (
+        Array.isArray(body.allowedMemoryScopes)
+          ? body.allowedMemoryScopes.map(String)
+          : [...DEFAULT_CONNECTOR_MEMORY_SCOPES]
+      ) as ConnectorMemoryScope[];
+      validateOwnerMemoryScopes(grantedScopes, allowedMemoryScopes, Array.isArray(body.allowedMemoryScopes));
       const clientId = String(body.clientId || 'claude-code').trim();
       const displayName = String(body.displayName || clientId || 'Claude Code')
         .trim()
@@ -167,7 +168,7 @@ function registerEnrollmentRoutes(
         displayName: displayName || clientId || 'Claude Code',
         mode: 'replace',
         allowedProtocols: requestedProtocols,
-        allowedMemoryScopes: allowedMemoryScopes as ConnectorMemoryScope[],
+        allowedMemoryScopes,
         grantedScopes,
         delegatedGrant:
           body.delegatedGrant && typeof body.delegatedGrant === 'object'

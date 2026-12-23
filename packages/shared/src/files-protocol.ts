@@ -81,11 +81,9 @@ export function moduleUsesFileLinks(bundle: Pick<ProtocolBundle, 'schemas'>): bo
   return Object.values(bundle.schemas ?? {}).some(schema => visit(schema, undefined, 0));
 }
 
-function isRecordReferenceNode(node: unknown, fieldName: string, depth = 0, seen?: WeakSet<object>): boolean {
-  if (depth > 12 || !node || typeof node !== 'object') return false;
-  const visited = seen ?? new WeakSet<object>();
-  if (visited.has(node)) return false;
-  visited.add(node);
+function isRecordReferenceNode(node: unknown, fieldName: string, depth = 0, seen = new WeakSet<object>()): boolean {
+  if (depth > 12 || !node || typeof node !== 'object' || seen.has(node)) return false;
+  seen.add(node);
   try {
     const obj = node as Record<string, unknown>;
     if (typeof obj.$ref === 'string' && /RecordReference/i.test(obj.$ref)) return true;
@@ -99,17 +97,13 @@ function isRecordReferenceNode(node: unknown, fieldName: string, depth = 0, seen
       }
       return FILE_LINK_FIELD_RE.test(fieldName) || Object.hasOwn(obj.properties, 'moduleUri');
     }
-    for (const kw of ['anyOf', 'oneOf', 'allOf'] as const) {
-      if (
+    return (['anyOf', 'oneOf', 'allOf'] as const).some(
+      kw =>
         Array.isArray(obj[kw]) &&
-        (obj[kw] as unknown[]).some(branch => isRecordReferenceNode(branch, fieldName, depth + 1, visited))
-      ) {
-        return true;
-      }
-    }
-    return false;
+        (obj[kw] as unknown[]).some(branch => isRecordReferenceNode(branch, fieldName, depth + 1, seen)),
+    );
   } finally {
-    visited.delete(node);
+    seen.delete(node);
   }
 }
 

@@ -2,19 +2,15 @@ import { moduleTitle, type DirectoryModule } from '@briand/shared/module-directo
 import { JobWaitError } from '../background-job-runner.js';
 import { ACCESS_RANK, mergeAccessLevel, type AccessLevel, type ReviewWait } from './types.js';
 
-export function normalizeModuleAccess(value: unknown): AccessLevel {
-  return value === 'delete' ? 'delete' : value === 'read' ? 'read' : 'write';
-}
+export const normalizeModuleAccess = (value: unknown): AccessLevel =>
+  value === 'delete' ? 'delete' : value === 'read' ? 'read' : 'write';
 
 export function mergeModuleAccessMap(map: Map<string, AccessLevel>, uri: string, level: AccessLevel): void {
   const prev = map.get(uri);
   if (!prev || ACCESS_RANK[level] > ACCESS_RANK[prev]) map.set(uri, level);
 }
 
-/**
- * Builds a single consolidated `waiting_permission` error from a map of required module
- * access levels, preserving mixed per-module access (`moduleAccess`) and optional connector name.
- */
+/** Builds a consolidated `waiting_permission` error preserving mixed per-module access and optional connector name. */
 export function buildPermissionWaitError(
   perModule: ReadonlyMap<string, AccessLevel>,
   directory: readonly DirectoryModule[],
@@ -25,14 +21,9 @@ export function buildPermissionWaitError(
     const match = directory.find(item => item.bundle.definition.module === uri);
     return match ? moduleTitle(match.bundle) : uri;
   });
-  const accessValues = [...perModule.values()];
-  const access: AccessLevel = accessValues.includes('delete')
-    ? 'delete'
-    : accessValues.includes('write')
-      ? 'write'
-      : 'read';
-  const distinctAccess = new Set(accessValues);
-  const moduleAccess = distinctAccess.size > 1 ? Object.fromEntries(perModule.entries()) : undefined;
+  const values = [...perModule.values()];
+  const access: AccessLevel = values.includes('delete') ? 'delete' : values.includes('write') ? 'write' : 'read';
+  const moduleAccess = new Set(values).size > 1 ? Object.fromEntries(perModule) : undefined;
   const verb = access === 'delete' ? 'remove' : access === 'read' ? 'read' : 'save';
   const message = moduleAccess
     ? `Allow access to ${labels.join(' and ')} to complete the requested changes.`
@@ -47,14 +38,12 @@ export function buildPermissionWaitError(
   });
 }
 
-/** Builds a single consolidated `waiting_review` error merging review IDs and required access levels. */
+/** Builds a consolidated `waiting_review` error merging review IDs and required access levels. */
 export function buildReviewWaitError(reviewWaits: readonly ReviewWait[]): JobWaitError {
   const [first] = reviewWaits;
-  const mergedRequiredAccess: Record<string, AccessLevel> = {};
+  const requiredAccess: Record<string, AccessLevel> = {};
   for (const wait of reviewWaits) {
-    for (const [mod, level] of Object.entries(wait.requiredAccess ?? {})) {
-      mergeAccessLevel(mergedRequiredAccess, mod, level);
-    }
+    for (const [mod, level] of Object.entries(wait.requiredAccess ?? {})) mergeAccessLevel(requiredAccess, mod, level);
   }
   return new JobWaitError(
     'waiting_review',
@@ -64,7 +53,7 @@ export function buildReviewWaitError(reviewWaits: readonly ReviewWait[]): JobWai
       reviewId: first.reviewId,
       reviewIds: reviewWaits.map(wait => wait.reviewId),
       ...(first.issues ? { issues: first.issues } : {}),
-      ...(Object.keys(mergedRequiredAccess).length ? { requiredAccess: mergedRequiredAccess } : {}),
+      ...(Object.keys(requiredAccess).length ? { requiredAccess } : {}),
     },
   );
 }

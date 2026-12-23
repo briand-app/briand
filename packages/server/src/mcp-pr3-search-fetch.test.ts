@@ -25,7 +25,14 @@ import { backupEncryptedStateDir, restoreEncryptedStateDir } from './cf-state-sy
 import type { CloudCoordinator } from './cloud-coordinator.js';
 import { InferenceAuth } from './inference-auth.js';
 import { PersistentMcpStagingStore, queryModuleRecordsPageFromEnbox } from './mcp/stores/index.js';
-import { MCP_RESULT_META, MemoryMcpServer, type MemoryMcpDataStore } from './mcp/server/index.js';
+import { collectPaginatedConversations, runSessionsPageQuery } from './mcp/stores/enbox-assistant-queries.js';
+import {
+  createDefaultLocalConnectorEntry,
+  MCP_RESULT_META,
+  MemoryMcpServer,
+  type MemoryMcpDataStore,
+} from './mcp/server/index.js';
+import { MemorySemanticIndex } from './memory-embeddings.js';
 import { InMemoryMcpStore } from './test-support/in-memory-mcp-store.js';
 import {
   createMcpFixtureInference,
@@ -1288,4 +1295,44 @@ test('Finding #5: files/v1 metadata search follows cursors past row 500 and aggr
     issuer.close();
     rmSync(dir, { recursive: true, force: true });
   }
+});
+
+test('readDelegatedRecordsPage scans past 50 lexically & 150 semantically without orphan hasMore; aborted sessions return partial/hasMore', async () => {
+  const ownerDid = 'did:dht:sem-del';
+  const protocol = PROTOCOL_CATALOG.find(i => i.id === 'tasks')!.definition.module;
+  const allowedProtocols = [BRIAND_PROTOCOL_URI, protocol];
+  const entry = await createDefaultLocalConnectorEntry({ ownerDid, clientId: 's', allowedProtocols });
+  const rows = Array.from({ length: 170 }, (_, i) => ({
+    id: `task-${i}`,
+    protocol,
+    path: 'task',
+    data: { title: i === 165 ? 'Call dentist' : i === 120 ? 'Book molar checkup' : `Chore ${i}`, state: 'todo' },
+    updatedAt: `2026-01-${String((i % 28) + 1).padStart(2, '0')}T00:00:00.000Z`,
+  }));
+  const store = new InMemoryMcpStore({ moduleRecords: rows });
+  const origQuery = store.queryLiveModuleRecordsPage.bind(store);
+  store.queryLiveModuleRecordsPage = i => origQuery({ ...i, limit: Math.min(i.limit, 50) });
+  const embed = async (ts: string[]) => ts.map(t => (/dentist|molar/i.test(t) ? [1, 0] : [0, 1]));
+  const semanticIndex = new MemorySemanticIndex({ provider: { model: 'm', embed } });
+  const mcp = new MemoryMcpServer({ ownerDid, connectorEntry: entry, store, semanticIndex });
+  const res = (await mcp.callTool('record_search', { protocol, path: 'task', query: 'dentist', limit: 5 })) as {
+    records: Array<{ id: string }>;
+    hasMore: boolean;
+    nextCursor?: string;
+    coverage: string;
+  };
+  const ids = res.records.map(r => r.id);
+  assert.ok(ids.includes('task-165') && ids.includes('task-120'));
+  assert.deepEqual([res.nextCursor, res.hasMore, res.coverage], [undefined, false, 'partial']);
+  const ac = new AbortController();
+  ac.abort();
+  const noFetch = async () => {
+    throw new Error('no-fetch');
+  };
+  const c = await collectPaginatedConversations(undefined, 50, new Set(), noFetch, ac.signal);
+  const fetchConversations = (n: number, seen: Set<string>) =>
+    collectPaginatedConversations(undefined, n, seen, async () => ({ rows: [] }), ac.signal);
+  const fetchMessages = async () => ({ byConv: new Map(), metadataOnly: false, messagesTruncated: false });
+  const p = await runSessionsPageQuery({ signal: ac.signal }, { fetchConversations, fetchMessages });
+  assert.deepEqual([c.rawConvs.length, c.hasMoreConversations, p.hasMore, p.coverage], [0, true, true, 'partial']);
 });

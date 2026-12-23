@@ -1,21 +1,8 @@
 /** Helpers for stripping and parsing native DeepSeek DSML tool-call markup. */
 
-const JSON_ESCAPE_MAP: Record<string, string> = {
-  '"': '"',
-  '\\': '\\',
-  '/': '/',
-  b: '\b',
-  f: '\f',
-  n: '\n',
-  r: '\r',
-  t: '\t',
-};
-
+const ESC: Record<string, string> = { '"': '"', '\\': '\\', '/': '/', b: '\b', f: '\f', n: '\n', r: '\r', t: '\t' };
 const BLOCKED_PARAM_NAMES = new Set(['__proto__', 'constructor', 'prototype']);
-
-function unescapeJsonStringFragment(frag: string): string {
-  return frag.replace(/\\(["\\/bfnrt])/g, (_match, ch: string) => JSON_ESCAPE_MAP[ch] ?? ch);
-}
+const unescapeJsonStringFragment = (frag: string) => frag.replace(/\\(["\\/bfnrt])/g, (_, ch: string) => ESC[ch] ?? ch);
 
 /**
  * Strips native DeepSeek DSML / XML tool-call markup (`<｜DSML｜ calls>...`, `<|DSML|function_calls>...`,

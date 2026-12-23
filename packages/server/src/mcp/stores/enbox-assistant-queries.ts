@@ -349,11 +349,9 @@ export async function collectPaginatedConversations(
   const rawConvs: RawConversationRow[] = [];
   let cursor: unknown = initialCursor;
   let pages = 0;
-  let abortedBeforeFirstPage = false;
   do {
     if (signal?.aborted) {
-      if (pages === 0) abortedBeforeFirstPage = true;
-      break;
+      return { rawConvs, hasMoreConversations: pages === 0 || Boolean(cursor), nextProviderCursor: cursor };
     }
     const page = await fetchPage(Math.min(50, maxConversations - rawConvs.length), cursor);
     rawConvs.push(...page.rows);
@@ -369,11 +367,7 @@ export async function collectPaginatedConversations(
     }
   } while (cursor && rawConvs.length < maxConversations && pages < 5);
 
-  return {
-    rawConvs,
-    hasMoreConversations: abortedBeforeFirstPage || Boolean(cursor),
-    nextProviderCursor: cursor,
-  };
+  return { rawConvs, hasMoreConversations: Boolean(cursor), nextProviderCursor: cursor };
 }
 
 export async function collectPaginatedSessionMessages(

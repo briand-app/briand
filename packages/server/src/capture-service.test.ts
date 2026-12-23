@@ -1204,6 +1204,52 @@ test('CaptureService batches multi-record safety checks into 1 call, honors preV
       Array.isArray(badReview.validationIssues) && badReview.validationIssues.length >= 1,
       'validationIssues persisted on CaptureReview',
     );
+
+    // 5. precheckBatchSafety skips review-required/uncertain candidates, and pending child reviews preserve requireReview.
+    safetyCalls.length = 0;
+    const enqueueWait = async (key: string, text: string, cands: Record<string, unknown>[]) => {
+      const input = {
+        source: 'site',
+        sourceId: key,
+        text,
+        candidates: cands.map(x => ({ excerpt: text, confidence: 0.99, ...x })),
+      };
+      const j = ledger.enqueue({ ownerDid: owner, kind: 'capture.records', title: key, idempotencyKey: key, input });
+      runner.tick();
+      await until(() => ledger.get(owner, j.id).status === 'waiting_review');
+      return j;
+    };
+    await enqueueWait('p2-skip', 'Save blurry holdings.', [
+      {
+        module: PRIVATE_HOLDINGS_URI,
+        path: 'holding',
+        data: { symbol: 'B1', status: 'watching' },
+        requireReview: true,
+      },
+      {
+        module: PRIVATE_HOLDINGS_URI,
+        path: 'holding',
+        data: { symbol: 'B2', status: 'watching' },
+        uncertainFields: [{ field: 'symbol', reason: 'blurry' }],
+      },
+    ]);
+    assert.equal(safetyCalls.length, 0);
+    const W = CANONICAL_STOCKS_PROTOCOL_URI;
+    const jChild = await enqueueWait('p2-child', 'Create Growth watchlist with NVDA.', [
+      { key: 'wl', module: W, path: 'watchlist', data: { name: 'Growth' }, requireReview: true },
+      {
+        parentKey: 'wl',
+        module: W,
+        path: 'watchlist/stock',
+        data: { symbol: 'NVDA', state: 'watching' },
+        requireReview: true,
+      },
+    ]);
+    const childRev = (await capture.reviews(owner)).find(
+      r => r.jobId === jChild.id && r.candidate.path === 'watchlist/stock',
+    );
+    assert.equal(childRev?.candidate.requireReview, true);
+    assert.match(childRev?.reason ?? '', /Confirm this edit/i);
   } finally {
     await env.cleanup();
   }
@@ -1803,191 +1849,35 @@ test('Batch 1 connector-records: allows files/v1 metadata path only (rejects fil
   }
 });
 
-test('P2 regressions: getReceiptDetail preserves DWN/403 read errors as unavailable, precheckBatchSafety skips review-required batches, and pending child reviews preserve requireReview', async () => {
-  const TASKS = findModule('tasks')!.bundle.definition.module;
-  const WATCHLISTS = CANONICAL_STOCKS_PROTOCOL_URI;
+test('P2 regressions: getReceiptDetail surfaces DWN/403 read errors as unavailable with canUndo: false', async () => {
+  const [TASKS, owner] = [findModule('tasks')!.bundle.definition.module, 'did:dht:cap-p2'];
   let readErr: Error | undefined;
-  const fakeReceipts = [
-    {
-      id: 'rcpt-write-id',
-      module: BRIAND_PROTOCOL_URI,
-      path: 'receipt',
-      data: {
-        schemaVersion: 1,
-        operationId: 'op-write-1',
-        module: TASKS,
-        path: 'task',
-        recordId: 'task-rec-1',
-        operation: 'create',
-        after: { title: 'Pay rent', state: 'todo' },
-        createdAt: '2026-12-01T00:00:00Z',
-        evidence: { source: 'site', sourceId: 's1', excerpt: 'Pay rent' },
-      },
-      dataCid: 'cid-rw',
-      createdAt: '2026-12-01T00:00:00Z',
-      updatedAt: '2026-12-01T00:00:00Z',
-    },
-    {
-      id: 'rcpt-del-id',
-      module: BRIAND_PROTOCOL_URI,
-      path: 'receipt',
-      data: {
-        schemaVersion: 1,
-        operationId: 'op-del-1',
-        module: TASKS,
-        path: 'task',
-        recordId: 'task-rec-2',
-        operation: 'delete',
-        before: { title: 'Old task', state: 'todo' },
-        createdAt: '2026-12-01T00:00:00Z',
-        evidence: { source: 'site', sourceId: 's2', excerpt: 'Delete old task' },
-      },
-      dataCid: 'cid-rd',
-      createdAt: '2026-12-01T00:00:00Z',
-      updatedAt: '2026-12-01T00:00:00Z',
-    },
-  ] satisfies BackgroundDataRecord[];
-
-  const owner = 'did:dht:capture-p2-owner';
-  const captureForReceipts = new CaptureService({
-    data: async (_owner, op) => {
-      if (op.operation === 'query' && op.module === BRIAND_PROTOCOL_URI && op.path === 'receipt') {
-        return { records: fakeReceipts };
-      }
-      if (op.operation === 'read-record' && readErr) {
-        throw readErr;
-      }
-      return { records: [] };
-    },
+  const mkR = (id: string, opId: string, op: string, body: string): BackgroundDataRecord =>
+    JSON.parse(
+      `{"id":"${id}","module":"${BRIAND_PROTOCOL_URI}","path":"receipt","dataCid":"c-${id}","createdAt":"2026-12-01T00:00:00Z","updatedAt":"2026-12-01T00:00:00Z","data":{"schemaVersion":1,"operationId":"${opId}","module":"${TASKS}","path":"task","recordId":"r-${id}","operation":"${op}","createdAt":"2026-12-01T00:00:00Z","evidence":{"source":"site","sourceId":"s","excerpt":"x"},${body}}}`,
+    );
+  const recs = [
+    mkR('w', 'op-w', 'create', '"after":{"title":"Rent","state":"todo"}'),
+    mkR('d', 'op-d', 'delete', '"before":{"title":"Old","state":"todo"}'),
+  ];
+  const cap = new CaptureService({
+    data: async (_o, op) =>
+      op.operation === 'query' && op.path === 'receipt'
+        ? { records: recs }
+        : op.operation === 'read-record' && readErr
+          ? Promise.reject(readErr)
+          : { records: [] },
   });
-
-  // 1a. DWN_UNAVAILABLE on write receipt -> unavailable: true, canUndo: false (NOT masked as deleted!)
-  readErr = Object.assign(new Error('DWN unreachable'), { code: 'DWN_UNAVAILABLE', status: 503 });
-  const writeUnavail = await captureForReceipts.receiptDetail(owner, 'op-write-1');
-  assert.ok(writeUnavail);
-  assert.equal(writeUnavail.live.unavailable, true);
-  assert.equal(writeUnavail.live.existsNow, false);
-  assert.equal(writeUnavail.live.changedSinceSave, false);
-  assert.equal(writeUnavail.live.canUndo, false);
-  assert.match(writeUnavail.live.reason ?? '', /Unable to reach your DWN/i);
-
-  // 1b. 403 / BACKGROUND_PERMISSION_REQUIRED on delete receipt -> unavailable: true, canUndo: false (NOT false canUndo: true!)
-  readErr = Object.assign(new Error('Forbidden'), { code: 'BACKGROUND_PERMISSION_REQUIRED', status: 403 });
-  const delPerm = await captureForReceipts.receiptDetail(owner, 'op-del-1');
-  assert.ok(delPerm);
-  assert.equal(delPerm.live.unavailable, true);
-  assert.equal(delPerm.live.canUndo, false);
-  assert.match(delPerm.live.reason ?? '', /Wallet access/i);
-
-  // 2. Unified review-policy evaluation: precheckBatchSafety skips safety classifier when candidates have requireReview or uncertainFields,
-  //    AND stagePendingChildReview preserves original.requireReview when staging child behind pending parent!
-  const env = await createWorkspaceTestEnv({ prefix: 'capture-p2-policy', approveModules: ['tasks'] });
-  const dwn = env.dwn!;
-  let safetyCalls = 0;
-  const captureWithSafety = new CaptureService({
-    data: async (_owner, op, context) => dwn.execute(op, context?.assertActive),
-    safety: {
-      check: async () => {
-        safetyCalls += 1;
-        return {
-          allowed: true,
-          categories: [],
-          usage: { promptTokens: 1, completionTokens: 1, totalTokens: 2 },
-          model: 'guard',
-          version: 'test',
-          durationMs: 1,
-        };
-      },
-    } as never,
-  });
-  env.runner.register('capture.records', (input, context) =>
-    captureWithSafety.run(input, context, { directRequest: true }),
-  );
-  try {
-    env.runner.start();
-    // Batch with requireReview / uncertainFields should stage review with 0 wasted safety classifier calls!
-    const jBatch = env.ledger.enqueue({
-      ownerDid: env.owner,
-      kind: 'capture.records',
-      title: 'Uncertain tasks',
-      idempotencyKey: 'p2-skip-safety-1',
-      input: {
-        source: 'site',
-        sourceId: 'p2-skip-safety',
-        text: 'Save blurry tasks.',
-        candidates: [
-          {
-            module: TASKS,
-            path: 'task',
-            data: { title: 'Blurry task A', state: 'todo' },
-            excerpt: 'Save blurry tasks.',
-            confidence: 0.99,
-            requireReview: true,
-          },
-          {
-            module: TASKS,
-            path: 'task',
-            data: { title: 'Blurry task B', state: 'todo' },
-            excerpt: 'Save blurry tasks.',
-            confidence: 0.99,
-            uncertainFields: [{ field: 'title', reason: 'blurry handwriting' }],
-          },
-        ],
-      },
-    });
-    env.runner.tick();
-    await until(() => env.ledger.get(env.owner, jBatch.id).status === 'waiting_review');
-    assert.equal(
-      safetyCalls,
-      0,
-      'precheckBatchSafety must not waste classifier calls on requireReview/uncertainFields',
+  for (const [opId, code, status, re] of [
+    ['op-w', 'DWN_UNAVAILABLE', 503, /Unable to reach your DWN/i],
+    ['op-d', 'BACKGROUND_PERMISSION_REQUIRED', 403, /Wallet access/i],
+  ] as const) {
+    readErr = Object.assign(new Error(code), { code, status });
+    const d = await cap.receiptDetail(owner, opId);
+    assert.deepEqual(
+      [d?.live.unavailable, d?.live.existsNow, d?.live.changedSinceSave, d?.live.canUndo],
+      [true, false, false, false],
     );
-
-    // Pending parent + child with original.requireReview=true: staged child review MUST keep requireReview & review reason!
-    const jChild = env.ledger.enqueue({
-      ownerDid: env.owner,
-      kind: 'capture.records',
-      title: 'Pending parent + child',
-      idempotencyKey: 'p2-child-rev-1',
-      input: {
-        source: 'site',
-        sourceId: 'p2-child-rev',
-        text: 'Create Growth watchlist with NVDA.',
-        candidates: [
-          {
-            key: 'wl-growth',
-            module: WATCHLISTS,
-            path: 'watchlist',
-            data: { name: 'Growth' },
-            excerpt: 'Create Growth watchlist with NVDA.',
-            confidence: 0.99,
-            requireReview: true,
-          },
-          {
-            parentKey: 'wl-growth',
-            module: WATCHLISTS,
-            path: 'watchlist/stock',
-            data: { symbol: 'NVDA', state: 'watching' },
-            excerpt: 'Create Growth watchlist with NVDA.',
-            confidence: 0.99,
-            requireReview: true,
-          },
-        ],
-      },
-    });
-    env.runner.tick();
-    await until(() => env.ledger.get(env.owner, jChild.id).status === 'waiting_review');
-    const childReview = (await captureWithSafety.reviews(env.owner)).find(
-      r => r.jobId === jChild.id && r.candidate.path === 'watchlist/stock',
-    );
-    assert.ok(childReview, 'child review must be staged behind pending parent');
-    assert.equal(
-      childReview.candidate.requireReview,
-      true,
-      'stagePendingChildReview must preserve original.requireReview',
-    );
-    assert.match(childReview.reason, /Confirm this edit/i);
-  } finally {
-    await env.cleanup();
+    assert.match(d?.live.reason ?? '', re);
   }
 });

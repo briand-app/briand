@@ -5,16 +5,7 @@ import type { CaptureCandidate, CaptureFileLink, CapturePolicy } from '@briand/s
 import { isExcerptSupported } from './parsing.js';
 import { hash, mergeAccessLevel, type AccessLevel, type CandidateExecutionContext } from './types.js';
 
-export interface ReviewPolicyEvaluation {
-  automatic: boolean;
-  needsReview: boolean;
-  reasons: string[];
-}
-
-/**
- * Single authoritative evaluation of whether a capture candidate requires owner review
- * before file promotion, safety precheck, or DWN write, plus human-readable review reasons.
- */
+/** Evaluates whether a capture candidate requires owner review and explains why. */
 export function evaluateCandidateReviewPolicy(params: {
   exec: Pick<CandidateExecutionContext, 'options' | 'input'>;
   item: DirectoryModule;
@@ -24,7 +15,7 @@ export function evaluateCandidateReviewPolicy(params: {
   valid?: boolean;
   accessMissing?: boolean;
   includeSourceAttachments?: boolean;
-}): ReviewPolicyEvaluation {
+}): { automatic: boolean; needsReview: boolean; reasons: string[] } {
   const {
     exec,
     item,
@@ -34,34 +25,31 @@ export function evaluateCandidateReviewPolicy(params: {
     accessMissing = false,
     includeSourceAttachments = false,
   } = params;
-  const data = params.data ?? candidate.data;
-  const evidenceSupported = isExcerptSupported(exec.input.text, candidate.evidence.excerpt);
-  // A direct, explicit save request authorizes this one routine write; it does not opt the
-  // module into future automatic extraction. Review/disabled policies and all sensitive,
-  // uncertain, or ambiguous checks still apply.
   const automatic =
     !exec.options.requireReview &&
     !candidate.requireReview &&
     ((exec.options.directRequest === true && (!policy || policy.mode === 'requested')) ||
       (policy?.mode === 'automatic' && policy.moduleFingerprint === hash(moduleFingerprintSource(item.bundle))));
-  const hasUncertainFields = Boolean(candidate.uncertainFields?.length);
-  const sensitive = hasSensitiveFields(data, item.capture);
-  const needsSourceConfirmation = Boolean(candidate.ambiguous || candidate.confidence < 0.9 || !evidenceSupported);
+  const hasUncertain = Boolean(candidate.uncertainFields?.length);
+  const sensitive = hasSensitiveFields(params.data ?? candidate.data, item.capture);
+  const needsSource = Boolean(
+    candidate.ambiguous ||
+      candidate.confidence < 0.9 ||
+      !isExcerptSupported(exec.input.text, candidate.evidence.excerpt),
+  );
   const needsReview = Boolean(
     accessMissing ||
       !valid ||
-      exec.options.requireReview ||
-      candidate.requireReview ||
-      hasUncertainFields ||
-      (includeSourceAttachments && candidate.sourceAttachments?.length) ||
       !automatic ||
-      needsSourceConfirmation ||
+      hasUncertain ||
+      (includeSourceAttachments && candidate.sourceAttachments?.length) ||
+      needsSource ||
       sensitive,
   );
   const reasons = [
     ...(accessMissing ? [`Review these fields and enable wallet access to ${item.bundle.label} before saving.`] : []),
     ...(!valid ? ['Some fields do not match the module schema.'] : []),
-    ...(hasUncertainFields
+    ...(hasUncertain
       ? ['Some extracted fields have low confidence — double-check the highlighted values before saving.']
       : []),
     ...(candidate.requireReview
@@ -71,30 +59,24 @@ export function evaluateCandidateReviewPolicy(params: {
         : !automatic
           ? ['Automatic saving is not enabled for this module version.']
           : []),
-    ...(needsSourceConfirmation ? ['The source or interpretation needs confirmation.'] : []),
+    ...(needsSource ? ['The source or interpretation needs confirmation.'] : []),
     ...(sensitive ? ['This change contains sensitive data.'] : []),
   ];
   return { automatic, needsReview, reasons };
 }
 
-/**
- * Computes missing wallet module permissions needed to verify or promote a candidate's
- * file links or `keepOriginalFiles` chat attachments into portable Enbox Files (`files/v1`).
- */
+/** Computes missing wallet permissions needed to verify or promote file links / original attachments into `files/v1`. */
 export function requiredFileAccess(
   fileLinks: readonly CaptureFileLink[] | undefined,
   grantedModules: readonly string[] | undefined,
   options?: { includeFileRead?: boolean; keepOriginalFiles?: boolean },
 ): Record<string, AccessLevel> {
   const required: Record<string, AccessLevel> = {};
-  const hasModule = (uri: string) => Boolean(grantedModules?.includes(uri));
-  const needsAttachmentPromotion = Boolean(
-    options?.keepOriginalFiles || fileLinks?.some(link => link.kind === 'attachment'),
-  );
-  if (needsAttachmentPromotion) {
-    if (!hasModule(BRIAND_PROTOCOL_URI)) mergeAccessLevel(required, BRIAND_PROTOCOL_URI, 'read');
-    if (!hasModule(FILES_PROTOCOL_URI)) mergeAccessLevel(required, FILES_PROTOCOL_URI, 'write');
-  } else if (fileLinks?.length && options?.includeFileRead !== false && !hasModule(FILES_PROTOCOL_URI)) {
+  const has = (uri: string) => Boolean(grantedModules?.includes(uri));
+  if (options?.keepOriginalFiles || fileLinks?.some(link => link.kind === 'attachment')) {
+    if (!has(BRIAND_PROTOCOL_URI)) mergeAccessLevel(required, BRIAND_PROTOCOL_URI, 'read');
+    if (!has(FILES_PROTOCOL_URI)) mergeAccessLevel(required, FILES_PROTOCOL_URI, 'write');
+  } else if (fileLinks?.length && options?.includeFileRead !== false && !has(FILES_PROTOCOL_URI)) {
     mergeAccessLevel(required, FILES_PROTOCOL_URI, 'read');
   }
   return required;

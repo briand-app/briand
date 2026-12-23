@@ -208,8 +208,7 @@ export function buildAppStoreDefinition(boot: AppBootData, typedModules: Map<str
           const key = JSON.stringify([moduleUri, path, normalizedIds]);
           let cached = childrenCache.get(key);
           if (!cached) {
-            let entry: ObservedCollectionStore<TypedMaterializedRecord<T>>;
-            entry = createMultiParentCollection<T>(
+            const entry = createMultiParentCollection<T>(
               context,
               getModuleStore(moduleUri),
               moduleUri,
@@ -220,8 +219,7 @@ export function buildAppStoreDefinition(boot: AppBootData, typedModules: Map<str
                 if (childrenCache.get(key) === entry) childrenCache.delete(key);
               },
             );
-            childrenCache.set(key, entry);
-            cached = entry;
+            childrenCache.set(key, (cached = entry));
           }
           return cached as ObservedCollectionStore<TypedMaterializedRecord<T>>;
         },

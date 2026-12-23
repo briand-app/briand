@@ -24,6 +24,7 @@ import {
   clearDecodedSnapshots,
   createObservedCollection,
   disposeValidatorWorker,
+  EMPTY_COLLECTION_STATE,
   FILES_PROTOCOL_URI,
   isSafeInlineImageMime,
   resolveDeclaredBinding,
@@ -348,15 +349,7 @@ export function createDemoApplication(boot: AppBootData): ApplicationRuntime {
     >({
       getVersion: () => stateVersion,
       computeSnapshot: (): StoreCollectionState<TypedMaterializedRecord<T>> => {
-        if (!connected) {
-          return Object.freeze({
-            status: 'idle' as const,
-            records: Object.freeze([]),
-            hasMore: false as const,
-            current: false as const,
-            isLoadingMore: false as const,
-          });
-        }
+        if (!connected) return EMPTY_COLLECTION_STATE;
         const raw = previewRows(fixtures, moduleUri, descriptor, within).records;
         const filtered = applyCollectionFilterAndSort(raw, options);
         const sliced = filtered.slice(0, visibleLimit);
@@ -438,19 +431,12 @@ export function createDemoApplication(boot: AppBootData): ApplicationRuntime {
       const key = JSON.stringify([moduleUri, path, normalized]);
       let cached = childrenCache.get(key);
       if (!cached) {
-        let entry: ObservedCollectionStore<TypedMaterializedRecord<T>>;
-        entry = createObservedCollection<TypedMaterializedRecord<T>>({
+        const entry: ObservedCollectionStore<TypedMaterializedRecord<T>> = createObservedCollection<
+          TypedMaterializedRecord<T>
+        >({
           getVersion: () => stateVersion,
           computeSnapshot: (): StoreCollectionState<TypedMaterializedRecord<T>> => {
-            if (!connected) {
-              return Object.freeze({
-                status: 'idle',
-                records: Object.freeze([]),
-                hasMore: false,
-                current: false,
-                isLoadingMore: false,
-              });
-            }
+            if (!connected) return EMPTY_COLLECTION_STATE;
             const rows = previewRows(fixtures, moduleUri, descriptor, undefined, normalized).records;
             return Object.freeze({
               status: 'ready',
@@ -472,8 +458,7 @@ export function createDemoApplication(boot: AppBootData): ApplicationRuntime {
             if (childrenCache.get(key) === entry) childrenCache.delete(key);
           },
         });
-        childrenCache.set(key, entry);
-        cached = entry;
+        childrenCache.set(key, (cached = entry));
       }
       return cached as ObservedCollectionStore<TypedMaterializedRecord<T>>;
     },

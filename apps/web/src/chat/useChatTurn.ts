@@ -300,10 +300,10 @@ export function useChatTurn({ session, data, nav, attachments, bridgeRef }: UseC
       customMessage !== undefined && !options?.fromDictation && !options?.quickCapture
         ? sanitizeAttachmentRefs(preservedAttachments)
         : [];
-    const sendingDrafts =
-      customMessage === undefined || options?.fromDictation || options?.quickCapture || options?.retryDraftAttachments
-        ? draftAttachments
-        : [];
+    const useDraftAttachments =
+      customMessage === undefined ||
+      Boolean(options?.fromDictation || options?.quickCapture || options?.retryDraftAttachments);
+    const sendingDrafts = useDraftAttachments ? draftAttachments : [];
     const isQuickCapture =
       options?.quickCapture === true || (!rawDraft.trim() && sendingDrafts.length > 0 && !voiceHooks?.voiceMode);
     const isVoiceDump = Boolean(
@@ -322,17 +322,14 @@ export function useChatTurn({ session, data, nav, attachments, bridgeRef }: UseC
       return;
     }
     if (!status?.connected || needsRenewal) {
-      if (voiceHooks) voiceHooks.onError('Connect your wallet before using voice mode.');
-      if (needsRenewal) {
-        const trimmed = rawDraft.trim();
-        void renewBrowser(
-          trimmed
-            ? { said: trimmed, purpose: 'Renew your Enbox Wallet access to send this message.' }
-            : { purpose: 'Renew your Enbox Wallet access to send this message.' },
-        );
-      } else {
-        void startConnection();
-      }
+      voiceHooks?.onError('Connect your wallet before using voice mode.');
+      const trimmed = rawDraft.trim();
+      void (needsRenewal
+        ? renewBrowser({
+            ...(trimmed ? { said: trimmed } : {}),
+            purpose: 'Renew your Enbox Wallet access to send this message.',
+          })
+        : startConnection());
       return;
     }
     if (sendingDrafts.length && !attachmentsAllowed) {
@@ -381,10 +378,7 @@ export function useChatTurn({ session, data, nav, attachments, bridgeRef }: UseC
       ? carriedAttachments
       : undefined;
     let draftsClearedByAccept = false;
-    const savedDraftRefsById = new Map<string, AttachmentRef>();
-    for (const d of sendingDrafts) {
-      if (d.ref) savedDraftRefsById.set(d.ref.recordId, d.ref);
-    }
+    const savedDraftRefsById = new Map(sendingDrafts.flatMap(d => (d.ref ? [[d.ref.recordId, d.ref] as const] : [])));
     const placeholder = `stream-${crypto.randomUUID()}`;
     activeJobIdRef.current = null;
     userStopped.current = false;
@@ -506,12 +500,7 @@ export function useChatTurn({ session, data, nav, attachments, bridgeRef }: UseC
                   createdAt: new Date().toISOString(),
                 },
               ]);
-              if (
-                customMessage === undefined ||
-                options?.fromDictation ||
-                options?.quickCapture ||
-                options?.retryDraftAttachments
-              ) {
+              if (useDraftAttachments) {
                 setDraft(currentDraft => (currentDraft === typedDraft ? '' : currentDraft));
                 setDraftAttachments([]);
                 draftsClearedByAccept = true;
@@ -572,25 +561,23 @@ export function useChatTurn({ session, data, nav, attachments, bridgeRef }: UseC
       }
     } catch (err) {
       if (!isCurrentTurn()) return;
-      const mergedFailureAttachments = submittedAttachments?.length
+      const failureAttachments = submittedAttachments?.length
         ? submittedAttachments
         : savedDraftRefsById.size
           ? [...savedDraftRefsById.values()]
           : undefined;
-      const keepDraftAttachments = sendingDrafts.length > 0 && !draftsClearedByAccept;
-      const stoppedByUser = userStopped.current || abort.signal.reason === 'user-stop';
-      if (stoppedByUser) {
+      const baseFailed = {
+        text: content,
+        messageId: submittedUserMessageId ?? optimisticUserId,
+        logicalId: submittedUserLogicalId,
+        createdAt: optimisticCreatedAt,
+        conversationId: id ?? null,
+        ...(failureAttachments?.length ? { attachments: failureAttachments } : {}),
+        ...(sendingDrafts.length > 0 && !draftsClearedByAccept ? { hasDraftAttachments: true } : {}),
+      };
+      if (userStopped.current || abort.signal.reason === 'user-stop') {
         clearAppError();
-        setFailedTurn({
-          text: content,
-          messageId: submittedUserMessageId ?? optimisticUserId,
-          logicalId: submittedUserLogicalId,
-          createdAt: optimisticCreatedAt,
-          conversationId: id ?? null,
-          reason: 'stopped',
-          ...(mergedFailureAttachments?.length ? { attachments: mergedFailureAttachments } : {}),
-          ...(keepDraftAttachments ? { hasDraftAttachments: true } : {}),
-        });
+        setFailedTurn({ ...baseFailed, reason: 'stopped' });
         backgroundWork.reload();
       } else {
         const failureMessage = abort.signal.aborted
@@ -601,17 +588,11 @@ export function useChatTurn({ session, data, nav, attachments, bridgeRef }: UseC
         setErrorCode(failureCode);
         voiceHooks?.onError(failureMessage);
         setFailedTurn({
-          text: content,
-          messageId: submittedUserMessageId ?? optimisticUserId,
-          logicalId: submittedUserLogicalId,
+          ...baseFailed,
           ...(activeJobIdRef.current ? { jobId: activeJobIdRef.current } : {}),
-          createdAt: optimisticCreatedAt,
-          conversationId: id ?? null,
           reason: 'failed',
           error: failureMessage,
           errorCode: failureCode,
-          ...(mergedFailureAttachments?.length ? { attachments: mergedFailureAttachments } : {}),
-          ...(keepDraftAttachments ? { hasDraftAttachments: true } : {}),
         });
       }
       if (id) {

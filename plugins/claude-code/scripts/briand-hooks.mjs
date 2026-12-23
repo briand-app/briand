@@ -82,21 +82,21 @@ export function getStateDir(override) {
   return resolve(override || process.env.BRIAND_HOOKS_DIR || join(homedir(), '.config', 'briand-hooks'));
 }
 
+function chmodSafe(filePath, mode) {
+  try {
+    chmodSync(filePath, mode);
+  } catch {
+    /* Ignore on non-POSIX filesystems */
+  }
+}
+
 function writeSecureJsonAtomic(filePath, data) {
   mkdirSync(dirname(filePath), { recursive: true, mode: 0o700 });
   const tmpPath = `${filePath}.tmp.${process.pid}.${randomBytes(6).toString('hex')}`;
   writeFileSync(tmpPath, JSON.stringify(data, null, 2), { mode: 0o600 });
-  try {
-    chmodSync(tmpPath, 0o600);
-  } catch {
-    /* Ignore chmod failures on non-POSIX filesystems */
-  }
+  chmodSafe(tmpPath, 0o600);
   renameSync(tmpPath, filePath);
-  try {
-    chmodSync(filePath, 0o600);
-  } catch {
-    /* Ignore chmod failures on non-POSIX filesystems */
-  }
+  chmodSafe(filePath, 0o600);
 }
 
 function readJsonSafe(filePath, fallback) {
@@ -218,11 +218,7 @@ function tryAcquireFileLockOnce(lockPath, now, lockId, staleMs) {
     writeFileSync(tmpPath, JSON.stringify({ pid: process.pid, lockId, startedAt: now, expiresAt: now + staleMs }), {
       mode: 0o600,
     });
-    try {
-      chmodSync(tmpPath, 0o600);
-    } catch {
-      /* Ignore chmod failures on non-POSIX filesystems */
-    }
+    chmodSafe(tmpPath, 0o600);
     linkSync(tmpPath, lockPath);
     return { lockPath, lockId };
   } catch (err) {
@@ -1786,39 +1782,26 @@ export function buildOpenBrowserCommand(url, platform = process.platform) {
 function openBrowser(url) {
   const { cmd, args } = buildOpenBrowserCommand(url);
   try {
-    const child = spawn(cmd, args, { stdio: 'ignore', detached: true });
-    child.unref();
+    spawn(cmd, args, { stdio: 'ignore', detached: true }).unref();
   } catch {
     /* User can open URL manually */
   }
 }
 
-async function runOAuthLoginAttempt(mcpUrl, scope, stateDir, options = {}) {
+export async function runOAuthLogin(mcpUrl, scope, stateDir, options = {}) {
   const cleanMcpUrl = mcpUrl.replace(/\/+$/, '');
   const baseUrl = new URL(cleanMcpUrl).origin;
   const authPath = join(stateDir, 'auth.json');
   const existing = readJsonSafe(authPath, {});
   const fetchFn = options.fetchImpl || globalThis.fetch;
   const nowFn = options.now || Date.now;
-  const loginTimeoutMs = options.loginTimeoutMs ?? OAUTH_LOGIN_TIMEOUT_MS;
   const openUrlFn = options.openBrowserImpl || openBrowser;
 
-  let settled = false;
   let resolveCode;
   let rejectCode;
   const codePromise = new Promise((res, rej) => {
-    resolveCode = val => {
-      if (!settled) {
-        settled = true;
-        res(val);
-      }
-    };
-    rejectCode = err => {
-      if (!settled) {
-        settled = true;
-        rej(err);
-      }
-    };
+    resolveCode = res;
+    rejectCode = rej;
   });
 
   const expectedState = randomBytes(24).toString('base64url');
@@ -1838,9 +1821,7 @@ async function runOAuthLoginAttempt(mcpUrl, scope, stateDir, options = {}) {
     if (err || !code || state !== expectedState) {
       res.writeHead(400, { 'Content-Type': 'text/html; charset=utf-8' });
       res.end('<h1>Briand sign-in failed</h1><p>You can close this tab and try again.</p>');
-      const callbackErr = new Error(err || 'Invalid OAuth callback');
-      if (err) callbackErr.oauthError = err;
-      rejectCode(callbackErr);
+      rejectCode(Object.assign(new Error(err || 'Invalid OAuth callback'), err ? { oauthError: err } : {}));
       return;
     }
     res.writeHead(200, { 'Content-Type': 'text/html; charset=utf-8' });
@@ -1849,28 +1830,28 @@ async function runOAuthLoginAttempt(mcpUrl, scope, stateDir, options = {}) {
   });
 
   await new Promise(r => callbackServer.listen(0, '127.0.0.1', r));
-  const port = callbackServer.address().port;
-  const redirectUri = `http://127.0.0.1:${port}/callback`;
-  const loginTimer = setTimeout(() => {
-    const timeoutErr = new Error('OAuth sign-in timed out after 5 minutes.');
-    timeoutErr.code = 'OAUTH_LOGIN_TIMEOUT';
-    rejectCode(timeoutErr);
-  }, loginTimeoutMs);
+  const redirectUri = `http://127.0.0.1:${callbackServer.address().port}/callback`;
+  const loginTimer = setTimeout(
+    () =>
+      rejectCode(Object.assign(new Error('OAuth sign-in timed out after 5 minutes.'), { code: 'OAUTH_LOGIN_TIMEOUT' })),
+    options.loginTimeoutMs ?? OAUTH_LOGIN_TIMEOUT_MS,
+  );
   loginTimer.unref?.();
 
+  let retryFreshDcr = false;
   try {
-    const priorRegisteredAt =
-      typeof existing.clientRegisteredAt === 'number' && Number.isFinite(existing.clientRegisteredAt)
-        ? existing.clientRegisteredAt
-        : Date.parse(existing.updatedAt || '') || 0;
-    const stalePriorClient =
-      !priorRegisteredAt || nowFn() - priorRegisteredAt > DCR_CLIENT_STALE_MS || Boolean(existing.reconnectRequired);
-    let clientId =
-      !options.forceFreshClient && existing.mcpUrl === cleanMcpUrl && existing.clientId && !stalePriorClient
-        ? existing.clientId
-        : undefined;
-    let clientRegisteredAt = clientId ? priorRegisteredAt : nowFn();
-    const reusedExistingClient = Boolean(clientId);
+    const priorAt = Number.isFinite(existing.clientRegisteredAt)
+      ? existing.clientRegisteredAt
+      : Date.parse(existing.updatedAt || '') || 0;
+    const canReuse =
+      !options.forceFreshClient &&
+      existing.mcpUrl === cleanMcpUrl &&
+      Boolean(existing.clientId) &&
+      priorAt > 0 &&
+      nowFn() - priorAt <= DCR_CLIENT_STALE_MS &&
+      !existing.reconnectRequired;
+    let clientId = canReuse ? existing.clientId : undefined;
+    let clientRegisteredAt = canReuse ? priorAt : nowFn();
     if (!clientId) {
       const regRes = await fetchFn(`${baseUrl}/oauth/register`, {
         method: 'POST',
@@ -1884,8 +1865,7 @@ async function runOAuthLoginAttempt(mcpUrl, scope, stateDir, options = {}) {
         }),
       });
       if (!regRes.ok) throw new Error(`Dynamic client registration failed (${regRes.status}).`);
-      const reg = await regRes.json();
-      clientId = reg.client_id;
+      clientId = (await regRes.json()).client_id;
       clientRegisteredAt = nowFn();
     }
 
@@ -1916,17 +1896,11 @@ async function runOAuthLoginAttempt(mcpUrl, scope, stateDir, options = {}) {
       }),
     });
     if (!tokenRes.ok) {
-      let oauthError;
-      try {
-        const body = await tokenRes.json();
-        if (body && typeof body.error === 'string') oauthError = body.error;
-      } catch {
-        /* Ignore non-JSON error body */
-      }
-      const tokenErr = new Error(`Token exchange failed (${tokenRes.status}).`);
-      if (oauthError) tokenErr.oauthError = oauthError;
-      if (reusedExistingClient) tokenErr.reusedExistingClient = true;
-      throw tokenErr;
+      const body = await tokenRes.json().catch(() => null);
+      throw Object.assign(
+        new Error(`Token exchange failed (${tokenRes.status}).`),
+        typeof body?.error === 'string' ? { oauthError: body.error } : {},
+      );
     }
     const tokens = await tokenRes.json();
     const claims = decodeJwtPayload(tokens.access_token);
@@ -1962,25 +1936,13 @@ async function runOAuthLoginAttempt(mcpUrl, scope, stateDir, options = {}) {
     }
     console.log('Signed in to Briand. Automatic hooks remain OFF by default until you run: briand-hooks enable');
   } catch (err) {
-    if (err && !options.forceFreshClient && err.oauthError === 'invalid_client') {
-      err.shouldRetryFreshDcr = true;
-    }
-    throw err;
+    if (!options.forceFreshClient && err?.oauthError === 'invalid_client') retryFreshDcr = true;
+    else throw err;
   } finally {
     clearTimeout(loginTimer);
     callbackServer.close();
   }
-}
-
-export async function runOAuthLogin(mcpUrl, scope, stateDir, options = {}) {
-  try {
-    return await runOAuthLoginAttempt(mcpUrl, scope, stateDir, options);
-  } catch (err) {
-    if (!options.forceFreshClient && err?.shouldRetryFreshDcr) {
-      return runOAuthLoginAttempt(mcpUrl, scope, stateDir, { ...options, forceFreshClient: true });
-    }
-    throw err;
-  }
+  if (retryFreshDcr) return runOAuthLogin(mcpUrl, scope, stateDir, { ...options, forceFreshClient: true });
 }
 
 export async function readBoundedStdin(
@@ -1996,45 +1958,40 @@ export async function readBoundedStdin(
     let total = 0;
     let settled = false;
     let idleTimer;
-    const finish = (flushDecoder = false) => {
+    const finish = (flush = false) => {
       if (settled) return;
       settled = true;
       clearTimeout(idleTimer);
       clearTimeout(deadlineTimer);
-      stream.off('data', onData);
-      stream.off('end', onEnd);
-      stream.off('error', onError);
-      if (flushDecoder) text += decoder.end();
-      resolveStdin(text);
+      for (const [ev, fn] of handlers) stream.off(ev, fn);
+      resolveStdin(flush ? text + decoder.end() : text);
     };
-    const armIdleTimer = () => {
+    const armIdle = () => {
       clearTimeout(idleTimer);
       idleTimer = setTimeout(() => finish(false), timeoutMs);
       idleTimer.unref?.();
     };
     const deadlineTimer = setTimeout(() => finish(false), maxWaitMs);
     deadlineTimer.unref?.();
-    const onData = chunk => {
-      const buf = Buffer.isBuffer(chunk) ? chunk : Buffer.from(String(chunk), 'utf8');
-      if (total + buf.length <= maxBytes) {
-        text += decoder.write(buf);
-        total += buf.length;
-        armIdleTimer();
-      } else {
-        const remaining = Math.max(0, maxBytes - total);
-        if (remaining > 0) {
-          text += decoder.write(buf.subarray(0, remaining));
-          total += remaining;
-        }
-        finish(false);
-      }
-    };
-    const onEnd = () => finish(true);
-    const onError = () => finish(false);
-    armIdleTimer();
-    stream.on('data', onData);
-    stream.on('end', onEnd);
-    stream.on('error', onError);
+    const handlers = [
+      [
+        'data',
+        chunk => {
+          const buf = Buffer.isBuffer(chunk) ? chunk : Buffer.from(String(chunk), 'utf8');
+          const take = Math.min(buf.length, Math.max(0, maxBytes - total));
+          if (take > 0) {
+            text += decoder.write(take < buf.length ? buf.subarray(0, take) : buf);
+            total += take;
+          }
+          if (take < buf.length) finish(false);
+          else armIdle();
+        },
+      ],
+      ['end', () => finish(true)],
+      ['error', () => finish(false)],
+    ];
+    armIdle();
+    for (const [ev, fn] of handlers) stream.on(ev, fn);
   });
 }
 
@@ -2133,18 +2090,10 @@ export async function runCli(args = process.argv.slice(2)) {
       const enabled = config.enabled === true || process.env.BRIAND_HOOKS_ENABLED === '1';
       if (enabled && existsSync(authPath)) {
         mkdirSync(stateDir, { recursive: true, mode: 0o700 });
-        try {
-          chmodSync(stateDir, 0o700);
-        } catch {
-          /* Ignore on non-POSIX */
-        }
+        chmodSafe(stateDir, 0o700);
         const tmpFile = join(stateDir, `session-end-${randomBytes(12).toString('hex')}.json`);
         writeFileSync(tmpFile, rawInput || '{}', { mode: 0o600 });
-        try {
-          chmodSync(tmpFile, 0o600);
-        } catch {
-          /* Ignore on non-POSIX */
-        }
+        chmodSafe(tmpFile, 0o600);
         const scriptPath = fileURLToPath(import.meta.url);
         const workerArgs = [scriptPath, 'hook', 'SessionEnd', '--worker', tmpFile];
         if (flag('--state-dir')) workerArgs.push('--state-dir', stateDir);

@@ -1,6 +1,6 @@
 import type { IncomingMessage, ServerResponse } from 'node:http';
 
-const BLOCKED_COOKIE_NAMES = new Set(['__proto__', 'constructor', 'prototype']);
+const BLOCKED_COOKIE = /^(?:__proto__|constructor|prototype)$/;
 
 /** Parses an HTTP `Cookie` header into a decoded key/value map (first value wins per RFC 6265 order). */
 export function parseCookieHeader(rawHeader: string | undefined): Record<string, string> {
@@ -10,7 +10,7 @@ export function parseCookieHeader(rawHeader: string | undefined): Record<string,
     const idx = part.indexOf('=');
     if (idx <= 0) continue;
     const name = part.slice(0, idx).trim();
-    if (!name || BLOCKED_COOKIE_NAMES.has(name) || Object.hasOwn(cookies, name)) continue;
+    if (!name || BLOCKED_COOKIE.test(name) || Object.hasOwn(cookies, name)) continue;
     const rawValue = part.slice(idx + 1).trim();
     try {
       cookies[name] = decodeURIComponent(rawValue);
@@ -27,49 +27,27 @@ export function readRawBody(req: IncomingMessage, maxBytes: number): Promise<Uin
     let total = 0;
     let settled = false;
     let ended = false;
-    const finish = (fn: () => void) => {
+    const finish = (err?: Error) => {
       if (settled) return;
       settled = true;
-      req.off('data', onData);
-      req.off('end', onEnd);
-      req.off('error', onError);
-      req.off('aborted', onAborted);
-      req.off('close', onClose);
-      fn();
+      req.off('data', onData).off('end', onEnd).off('error', finish).off('aborted', onAbort).off('close', onClose);
+      err ? rejectPromise(err) : resolvePromise(new Uint8Array(Buffer.concat(chunks, total)));
     };
     const onData = (chunk: Buffer | Uint8Array | string) => {
       const buf = Buffer.isBuffer(chunk) ? chunk : Buffer.from(chunk);
-      total += buf.byteLength;
-      if (total > maxBytes) {
-        finish(() => rejectPromise(new Error(`Request body exceeded ${maxBytes} bytes.`)));
+      if ((total += buf.byteLength) > maxBytes) {
+        finish(new Error(`Request body exceeded ${maxBytes} bytes.`));
         req.destroy();
-        return;
-      }
-      chunks.push(buf);
+      } else chunks.push(buf);
     };
     const onEnd = () => {
       ended = true;
-      finish(() => resolvePromise(new Uint8Array(Buffer.concat(chunks, total))));
+      finish();
     };
-    const onError = (err: Error) => {
-      finish(() => rejectPromise(err));
-    };
-    const onAborted = () => {
-      finish(() => rejectPromise(new Error('Request aborted before body completed.')));
-    };
-    const onClose = () => {
-      if (!ended) {
-        finish(() => rejectPromise(new Error('Request closed before body completed.')));
-      }
-    };
-    req.on('data', onData);
-    req.on('end', onEnd);
-    req.on('error', onError);
-    req.on('aborted', onAborted);
-    req.on('close', onClose);
-    if (req.aborted || req.destroyed) {
-      onAborted();
-    }
+    const onAbort = () => finish(new Error('Request aborted before body completed.'));
+    const onClose = () => !ended && finish(new Error('Request closed before body completed.'));
+    req.on('data', onData).on('end', onEnd).on('error', finish).on('aborted', onAbort).on('close', onClose);
+    if (req.aborted || req.destroyed) onAbort();
   });
 }
 

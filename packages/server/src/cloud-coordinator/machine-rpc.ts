@@ -74,12 +74,8 @@ export async function sendSignedMachineRequest<T>(
   let json: Record<string, any> | undefined;
   try {
     const parsed: unknown = JSON.parse(text);
-    if (parsed && typeof parsed === 'object' && !Array.isArray(parsed)) {
-      json = parsed as Record<string, any>;
-    }
-  } catch {
-    json = undefined;
-  }
+    if (parsed && typeof parsed === 'object' && !Array.isArray(parsed)) json = parsed as Record<string, any>;
+  } catch {}
   if (!json) {
     ctx.verifiedAwake.delete(accountId);
     if (res.status === 502 || res.status === 503 || res.status === 504) {

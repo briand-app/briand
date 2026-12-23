@@ -175,17 +175,9 @@ function parseAppVerificationChecks(
 
     const baseId = sanitizeCheckSlug(item.id, `check-${checks.length + 1}`);
     let id = baseId;
-    if (usedIds.has(id)) {
-      let n = 2;
-      while (true) {
-        const suffix = `-${n}`;
-        const candidate = `${baseId.slice(0, Math.max(1, 48 - suffix.length))}${suffix}`;
-        if (!usedIds.has(candidate)) {
-          id = candidate;
-          break;
-        }
-        n++;
-      }
+    for (let n = 2; usedIds.has(id); n++) {
+      const suffix = `-${n}`;
+      id = `${baseId.slice(0, Math.max(1, 48 - suffix.length))}${suffix}`;
     }
 
     const rawSteps = item.steps;
