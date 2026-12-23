@@ -1970,23 +1970,35 @@ test('PR #41 regressions: validator worker reuse, snapshot cap, lazy watch, sing
     const rFetch = async () => Response.json({ ok: true, artifact: corrupt });
     await assert.rejects(() => mk('rb', { remoteBuilderUrl: rUrl, remoteBuilderFetch: rFetch }).build(pkg), isCorrupt);
     const assertCoal = async (mkCall: (w: (s?: AbortSignal) => Promise<void>) => any, re: RegExp) => {
+      const defer = () => {
+        let resolve = () => {};
+        const promise = new Promise<void>(r => {
+          resolve = r;
+        });
+        return { promise, resolve };
+      };
+      let started = defer();
       const st = { calls: 0, aborted: false, release: () => {} };
       const onA = (j: any, s: AbortSignal) => () => ((st.aborted = true), j(s.reason ?? new Error('aborted')));
       const wait = (s?: AbortSignal) =>
-        new Promise<void>(
-          (r, j) => ((st.calls += 1), (st.release = r), s?.addEventListener('abort', onA(j, s), { once: true })),
-        );
+        new Promise<void>((r, j) => {
+          st.calls += 1;
+          st.release = r;
+          s?.addEventListener('abort', onA(j, s), { once: true });
+          started.resolve();
+        });
       const call = mkCall(wait);
       const ab = (ac: any, p: any, m: string, r: RegExp) => (ac.abort(new Error(m)), assert.rejects(() => p, r));
       const [a1, a2, a3, a4] = [0, 1, 2, 3].map(() => new AbortController());
       const [p1, p2] = [call('k1', a1!.signal), call('k1', a2!.signal)];
-      await tick();
+      await started.promise;
       await ab(a1, p1, 'caller-1-cancelled', re);
       assert.deepEqual([st.calls, st.aborted], [1, false]);
       st.release();
       assert.ok(await p2);
+      started = defer();
       const [p3, p4] = [call('k2', a3!.signal), call('k2', a4!.signal)];
-      await tick();
+      await started.promise;
       await ab(a3, p3, 'c3', /c3|cancelled/);
       assert.deepEqual([st.aborted, (await ab(a4, p4, 'c4', /c4|cancelled/), st.aborted)], [false, true]);
     };
