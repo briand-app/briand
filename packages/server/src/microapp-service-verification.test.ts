@@ -1399,3 +1399,107 @@ test('Phase 4 separate attempt counters, escalation schedule (medium->high, trun
     await env.cleanup();
   }
 });
+
+test('MicroAppService marks a first build failed immediately on APP_ARTIFACT_TOO_LARGE without wallet rejection prefix and preserves existing previews on rebuild', async () => {
+  const EVENTS = findModule('events')!.bundle.definition.module;
+  const sizeMessage =
+    'Built app artifact is 16.87 MiB (17,687,985 bytes), exceeding the 16 MiB hosting limit (15.98 MiB max before hosting headers). Reduce the number of writable modules or simplify the app and try again.';
+  let failTooLarge = true;
+  let buildCalls = 0;
+
+  const env = await createMicroAppTestEnv({
+    prefix: 'artifact-too-large',
+    approveModules: ['events'],
+    capturePreviews: false,
+    secret: 'artifact-too-large-secret-min-32b',
+    appArtifact: async (_owner, req, _signal, fallback) => {
+      if (req.operation === 'build') {
+        buildCalls += 1;
+        if (failTooLarge) {
+          throw Object.assign(new Error(sizeMessage), { code: 'APP_ARTIFACT_TOO_LARGE', status: 422 });
+        }
+      }
+      return fallback(req);
+    },
+  });
+
+  const inference: InferenceProvider = {
+    model: 'test-artifact-too-large',
+    models: testInferenceModels(),
+    run: async () =>
+      reply(
+        JSON.stringify({
+          name: 'Oversized Events',
+          description: 'Browse upcoming events.',
+          dataSources: [],
+          workflow: {
+            outcome: 'View events.',
+            interactions: [
+              { description: 'List events.', uses: [{ module: EVENTS, path: 'event', operation: 'read' }] },
+            ],
+          },
+        }),
+      ),
+    generate: async () => reply(JSON.stringify(minimalAppSource(EVENTS, 'event', { heading: 'Events' }))),
+  };
+
+  const workspace = env.createWorkspace({ inference });
+  try {
+    workspace.start();
+
+    // 1. First build fails immediately on attempt 1, transitions saved app building -> failed, and omits wallet prefix.
+    const firstJob = workspace.submit(
+      env.owner,
+      'apps.build',
+      { modules: [EVENTS], writeModules: [] },
+      'first-oversized-build',
+    );
+    await until(env.ledger, env.owner, firstJob.id, 'failed');
+    const doneFirst = env.ledger.get(env.owner, firstJob.id);
+    assert.equal(buildCalls, 1, 'oversized build must not loop or retry');
+    assert.equal(doneFirst.status, 'failed');
+    assert.equal(doneFirst.attempts, 1);
+    assert.equal(doneFirst.error?.code, 'APP_ARTIFACT_TOO_LARGE');
+    assert.equal(doneFirst.error?.message, sizeMessage);
+    assert.doesNotMatch(doneFirst.error?.message ?? '', /Your wallet did not accept this change/i);
+
+    const listed = (await workspace.apps(env.owner)).apps;
+    assert.equal(listed.length, 1);
+    assert.equal(listed[0]!.status, 'failed', 'first build failure must flip saved app from building to failed');
+    const directRead = await workspace.microapps.getOwnerApp(env.owner, listed[0]!.appId);
+    assert.equal(directRead?.status, 'failed');
+
+    // 2. Rebuild of an existing preview app preserves preview status and prior version on APP_ARTIFACT_TOO_LARGE.
+    failTooLarge = false;
+    buildCalls = 0;
+    const okJob = workspace.submit(
+      env.owner,
+      'apps.build',
+      { modules: [EVENTS], writeModules: [] },
+      'preview-base-build',
+    );
+    await until(env.ledger, env.owner, okJob.id, 'succeeded');
+    const previewRes = env.ledger.get(env.owner, okJob.id).result as { app: { appId: string }; versionId: string };
+
+    failTooLarge = true;
+    buildCalls = 0;
+    const rebuildJob = workspace.submit(
+      env.owner,
+      'apps.build',
+      { appId: previewRes.app.appId, modules: [EVENTS], writeModules: [], request: 'Make it bigger' },
+      'oversized-rebuild',
+    );
+    await until(env.ledger, env.owner, rebuildJob.id, 'failed');
+    const doneRebuild = env.ledger.get(env.owner, rebuildJob.id);
+    assert.equal(buildCalls, 1);
+    assert.equal(doneRebuild.attempts, 1);
+    assert.equal(doneRebuild.error?.code, 'APP_ARTIFACT_TOO_LARGE');
+    assert.doesNotMatch(doneRebuild.error?.message ?? '', /Your wallet did not accept this change/i);
+
+    const preserved = await workspace.microapps.getOwnerApp(env.owner, previewRes.app.appId);
+    assert.equal(preserved?.status, 'preview', 'failed rebuild must preserve prior preview status');
+    assert.equal(preserved?.currentVersion, previewRes.versionId);
+  } finally {
+    await env.cleanup();
+  }
+});

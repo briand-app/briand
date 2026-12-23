@@ -1,22 +1,6 @@
 /* Chat workspace cards: inline save receipts, drop-capture overlay, steering, turn plans, and provenance. */
 
 /* Inline post-save receipt strip beneath assistant replies */
-.inline-save-receipt {
-  display: flex;
-  flex-wrap: wrap;
-  align-items: center;
-  gap: 6px 8px;
-  margin-top: 8px;
-  padding: 6px 10px;
-  border-radius: var(--radius);
-  border: 1px solid var(--line);
-  background: var(--surface-2);
-  font-size: 12.5px;
-  color: var(--ink-2);
-}
-.inline-save-receipt.is-undone {
-  opacity: 0.75;
-}
 .inline-save-receipt-label {
   display: inline-flex;
   align-items: center;

@@ -1,7 +1,6 @@
 import type { DatabaseSync, StatementSync } from 'node:sqlite';
 import { createHash, randomUUID } from 'node:crypto';
 import type { EnclaveAttestationDocument } from '@briand/shared/enclave-attestation';
-import { DEFAULT_WORKER_MACHINE_SPEC, type WorkerMachineSpec } from './machine-provisioner.js';
 import { openSecureSqliteDatabase } from './sqlite.js';
 
 export type MachineStatus = 'running' | 'suspended';
@@ -9,7 +8,6 @@ export type MachineStatus = 'running' | 'suspended';
 export interface FleetMachineState {
   accountId: string;
   tier: string;
-  tierSpec: WorkerMachineSpec;
   machineId: string;
   volumeId: string;
   region: string;
@@ -101,22 +99,6 @@ export class FleetLedger {
       CREATE INDEX IF NOT EXISTS idx_fleet_pending_machine_ops_account ON fleet_pending_machine_ops(account_id, kind, created_at ASC);
       CREATE UNIQUE INDEX IF NOT EXISTS idx_fleet_pending_machine_ops_dedupe ON fleet_pending_machine_ops(account_id, kind, dedupe_key) WHERE dedupe_key IS NOT NULL;
     `);
-
-    const existingCols = new Set(
-      (this.db.prepare(`PRAGMA table_info(fleet_machines)`).all() as Array<{ name: string }>).map(c => c.name),
-    );
-    if (!existingCols.has('internal_url')) {
-      this.db.exec(`ALTER TABLE fleet_machines ADD COLUMN internal_url TEXT`);
-    }
-    if (!existingCols.has('enclave_public_key_jwk')) {
-      this.db.exec(`ALTER TABLE fleet_machines ADD COLUMN enclave_public_key_jwk TEXT`);
-    }
-    if (!existingCols.has('coordinator_public_key_jwk')) {
-      this.db.exec(`ALTER TABLE fleet_machines ADD COLUMN coordinator_public_key_jwk TEXT`);
-    }
-    if (!existingCols.has('enclave_attestation_json')) {
-      this.db.exec(`ALTER TABLE fleet_machines ADD COLUMN enclave_attestation_json TEXT`);
-    }
 
     this.getMachineStmt = this.db.prepare(`SELECT * FROM fleet_machines WHERE account_id = ?`);
     this.insertMachineStmt = this.db.prepare(`
@@ -271,7 +253,6 @@ export class FleetLedger {
     return {
       accountId: String(row.account_id),
       tier,
-      tierSpec: DEFAULT_WORKER_MACHINE_SPEC,
       machineId: String(row.machine_id),
       volumeId: String(row.volume_id),
       region: String(row.region),

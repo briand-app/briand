@@ -2,7 +2,7 @@ import { useCallback, useEffect, useRef, useState, type ClipboardEvent, type Dra
 import { validateAttachmentBatch } from '@briand/shared/attachments';
 import { applyAttachmentProgress } from './AttachmentComposer';
 import { browserAttachments } from '../attachment-store';
-import { browserData } from '../enbox-client';
+import { browserData } from '../enbox';
 import { errorText } from '../error-text';
 import { consumePendingShare, extractUrlShareParams, formatSharedDraftText } from '../share-target';
 import type { WorkspaceSessionController } from '../shell/useWorkspaceSession';

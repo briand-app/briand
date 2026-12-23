@@ -18,8 +18,8 @@ import { createObservedCollection, createSingletonCollection } from '@briand/mic
 import {
   buildTypedModulesMap,
   clearDecodedSnapshots,
-  disposeValidatorWorker,
-  validateRecordWithWorker,
+  setRecordValidator,
+  validateRecordData,
 } from '@briand/microapp-runtime/runtime-modules';
 import { buildAppStoreDefinition } from '@briand/microapp-runtime/runtime-store';
 import type { AppBuildPackage } from '@briand/shared/app-artifacts';
@@ -38,9 +38,13 @@ import {
 import { canonicalJson, protocolPaths, type ProtocolBundle } from '@briand/shared/record-schema';
 import { AppDataSources } from './app-data-sources.js';
 import { startBuilderServer } from './builder-machine-main.js';
-import { MicroAppArtifactStore, MicroAppBuildError } from './microapp-artifacts.js';
+import {
+  MAX_ARTIFACT_FILE_BYTES,
+  MAX_ARTIFACT_TOTAL_BYTES,
+  MicroAppArtifactStore,
+  MicroAppBuildError,
+} from './microapp-artifacts.js';
 import { validateImportedSchema } from './schema-validation.js';
-import { WorkerSandboxManager } from './worker-sandbox.js';
 import { buildStoredZip } from './zip-archive.js';
 
 const SYNTHETIC_CID_RE = /^bafyrei[a-z2-7]{52}$/;
@@ -80,7 +84,7 @@ test('all buildable catalog modules fit a real portable app and its encrypted ve
   const dir = await mkdtemp(join(tmpdir(), 'briand-app-whole-directory-'));
   const store = new MicroAppArtifactStore({
     rootDir: join(dir, 'artifacts'),
-    sandbox: new WorkerSandboxManager({ lotsBaseDir: join(dir, 'sandbox'), useBwrap: false }),
+    useBwrap: false,
   });
   try {
     const bundles = moduleDirectory().map(item => item.bundle);
@@ -143,7 +147,7 @@ test('Goals and Bookmarks preview usable authored records with valid combination
   const dir = await mkdtemp(join(tmpdir(), 'briand-app-sample-data-'));
   const store = new MicroAppArtifactStore({
     rootDir: join(dir, 'artifacts'),
-    sandbox: new WorkerSandboxManager({ lotsBaseDir: join(dir, 'sandbox'), useBwrap: false }),
+    useBwrap: false,
   });
   const goals = findModule('goals')!.bundle,
     bookmarks = findModule('bookmarks')!.bundle;
@@ -245,7 +249,7 @@ test('micro-app builds are real static bundles with portable source and immutabl
   const dir = await mkdtemp(join(tmpdir(), 'briand-app-build-'));
   const store = new MicroAppArtifactStore({
     rootDir: join(dir, 'artifacts'),
-    sandbox: new WorkerSandboxManager({ lotsBaseDir: join(dir, 'sandbox'), useBwrap: false }),
+    useBwrap: false,
   });
   try {
     const input = sampleAppPackage();
@@ -475,7 +479,7 @@ test('build.mjs catches invalid bindings, read-only writes, unauthorized deletes
   const dir = await mkdtemp(join(tmpdir(), 'briand-app-static-checks-'));
   const store = new MicroAppArtifactStore({
     rootDir: join(dir, 'artifacts'),
-    sandbox: new WorkerSandboxManager({ lotsBaseDir: join(dir, 'sandbox'), useBwrap: false }),
+    useBwrap: false,
   });
   try {
     const base = sampleAppPackage();
@@ -671,7 +675,7 @@ test('build.mjs rejects API-key-required or blocked map tile hosts and swapped E
   const dir = await mkdtemp(join(tmpdir(), 'briand-app-map-tile-checks-'));
   const store = new MicroAppArtifactStore({
     rootDir: join(dir, 'artifacts'),
-    sandbox: new WorkerSandboxManager({ lotsBaseDir: join(dir, 'sandbox'), useBwrap: false }),
+    useBwrap: false,
   });
   try {
     const base = sampleAppPackage();
@@ -744,7 +748,7 @@ test('MicroAppArtifactStore remoteBuilderUrl retries once on transient 503 and r
     const pkg = sampleAppPackage();
     const seedStore = new MicroAppArtifactStore({
       rootDir: localDir,
-      sandbox: new WorkerSandboxManager({ lotsBaseDir: join(localDir, 'sandbox'), useBwrap: false }),
+      useBwrap: false,
     });
     const built = await seedStore.build(pkg);
 
@@ -754,7 +758,7 @@ test('MicroAppArtifactStore remoteBuilderUrl retries once on transient 503 and r
     let attempts = 0;
     const remoteStore = new MicroAppArtifactStore({
       rootDir: remoteCacheDir,
-      sandbox: new WorkerSandboxManager({ lotsBaseDir: join(remoteCacheDir, 'sandbox'), useBwrap: false }),
+      useBwrap: false,
       remoteBuilderUrl: 'http://builder.briand.internal/build',
       remoteBuilderFetch: async () => {
         attempts++;
@@ -796,7 +800,7 @@ test('microapp builds emit branded title, light/dark theme-color, valid SVG/PNG 
   const dir = await mkdtemp(join(tmpdir(), 'briand-branded-artifact-'));
   const store = new MicroAppArtifactStore({
     rootDir: join(dir, 'artifacts'),
-    sandbox: new WorkerSandboxManager({ lotsBaseDir: join(dir, 'sandbox'), useBwrap: false }),
+    useBwrap: false,
   });
   try {
     const pkg = sampleAppPackage();
@@ -864,7 +868,7 @@ test('MicroAppArtifactStore remoteBuilderUrl classifies persistent 503 as APP_BU
     let calls = 0;
     const store = new MicroAppArtifactStore({
       rootDir: join(dir, 'artifacts'),
-      sandbox: new WorkerSandboxManager({ lotsBaseDir: join(dir, 'sandbox'), useBwrap: false }),
+      useBwrap: false,
       remoteBuilderUrl: 'https://builder.internal/build',
       remoteBuilderTimeoutMs: 10_000,
       remoteBuilderFetch: async () => {
@@ -894,7 +898,7 @@ test('MicroAppArtifactStore enforces affirmative complete verification on remote
   try {
     const localBuilder = new MicroAppArtifactStore({
       rootDir: join(dir, 'local-artifacts'),
-      sandbox: new WorkerSandboxManager({ lotsBaseDir: join(dir, 'local-sandbox'), useBwrap: false }),
+      useBwrap: false,
       capturePreviews: false,
     });
     const basePkg = sampleAppPackage();
@@ -914,7 +918,7 @@ test('MicroAppArtifactStore enforces affirmative complete verification on remote
     let nextVerification: unknown = undefined;
     const remoteStore = new MicroAppArtifactStore({
       rootDir: join(dir, 'remote-artifacts'),
-      sandbox: new WorkerSandboxManager({ lotsBaseDir: join(dir, 'remote-sandbox'), useBwrap: false }),
+      useBwrap: false,
       remoteBuilderUrl: 'https://builder.internal/build',
       remoteBuilderTimeoutMs: 10_000,
       remoteBuilderFetch: async () =>
@@ -1046,7 +1050,7 @@ test('Step 7 (Topics 6B, 8, 9): CID fixtures, cross-module RecordReference joins
   const dir = await mkdtemp(join(tmpdir(), 'briand-step7-'));
   const store = new MicroAppArtifactStore({
     rootDir: join(dir, 'artifacts'),
-    sandbox: new WorkerSandboxManager({ lotsBaseDir: join(dir, 'sandbox'), useBwrap: false }),
+    useBwrap: false,
   });
   try {
     // 1. CID-format demo recordIds, hierarchical contextIds, dataCids, and cross-module RecordReference joins.
@@ -1285,17 +1289,16 @@ test('template/build.mjs CURATED_PUBLIC_SERVICE_HOSTS stays in sync with @briand
   }
 });
 
-test('stored artifact reader accepts predecessor 12-file layout (icon.svg + icon-192.png) while new and remote builds strictly enforce the 11-file SVG-only layout', async () => {
-  const dir = await mkdtemp(join(tmpdir(), 'briand-artifact-predecessor-'));
+test('stored artifact reader strictly enforces the 10-file in-bundle layout and rejects extra or tampered files', async () => {
+  const dir = await mkdtemp(join(tmpdir(), 'briand-artifact-integrity-'));
   const artifactsRoot = join(dir, 'artifacts');
-  const sandbox = new WorkerSandboxManager({ lotsBaseDir: join(dir, 'sandbox'), useBwrap: false });
-  const store = new MicroAppArtifactStore({ rootDir: artifactsRoot, sandbox });
+  const store = new MicroAppArtifactStore({ rootDir: artifactsRoot, useBwrap: false });
   const sha = (buf: Buffer | string) => createHash('sha256').update(buf).digest('hex');
 
   try {
     const input = sampleAppPackage();
     const fresh = await store.build(input);
-    assert.equal(fresh.files.length, 11, 'new local builds strictly emit 11 SVG-only files');
+    assert.equal(fresh.files.length, 10, 'new local builds strictly emit 10 files (validator bundled into app.js)');
     assert.equal(
       fresh.files.some(file => file.path === 'icon.svg'),
       true,
@@ -1304,82 +1307,70 @@ test('stored artifact reader accepts predecessor 12-file layout (icon.svg + icon
       fresh.files.some(file => file.path === 'icon-192.png'),
       false,
     );
+    assert.equal(
+      fresh.files.some(file => file.path === 'validator.js'),
+      false,
+    );
 
-    // Synthesize a valid pre-PR-#38 12-file stored artifact containing icon.svg + icon-192.png.
+    // Extra legacy or rogue files are rejected with APP_ARTIFACT_CORRUPT even with valid sha/digest.
     const pngBytes = Buffer.from([0x89, 0x50, 0x4e, 0x47, 0x0d, 0x0a, 0x1a, 0x0a, 0x00, 0x00, 0x00, 0x0d]);
-    const legacyFiles = [
-      ...fresh.files,
-      {
-        path: 'icon-192.png',
-        sha256: sha(pngBytes),
-        size: pngBytes.length,
-        data: pngBytes.toString('base64'),
-      },
-    ];
-    const legacyDigest = sha(canonicalJson(legacyFiles.map(({ path, sha256, size }) => ({ path, sha256, size }))));
-    const legacyVersionId = `v-${'b'.repeat(40)}`;
-    const legacyArtifact = {
-      appId: input.manifest.appId,
-      versionId: legacyVersionId,
-      digest: legacyDigest,
-      files: legacyFiles,
-      verification: fresh.verification,
-    };
-    const legacyDir = join(artifactsRoot, input.manifest.appId, legacyVersionId);
-    const legacyFile = join(legacyDir, 'artifact.json');
-    const serialized = JSON.stringify(legacyArtifact);
-    await mkdir(legacyDir, { recursive: true });
-    await writeFile(legacyFile, serialized, 'utf8');
+    for (const [idx, extraName] of ['icon-192.png', 'validator.js', 'rogue.js'].entries()) {
+      const versionId = `v-${String(idx).repeat(40)}`;
+      const extraFiles = [
+        ...fresh.files,
+        { path: extraName, sha256: sha(pngBytes), size: pngBytes.length, data: pngBytes.toString('base64') },
+      ];
+      const extraDir = join(artifactsRoot, input.manifest.appId, versionId);
+      await mkdir(extraDir, { recursive: true });
+      await writeFile(
+        join(extraDir, 'artifact.json'),
+        JSON.stringify({
+          appId: input.manifest.appId,
+          versionId,
+          digest: sha(canonicalJson(extraFiles.map(({ path, sha256, size }) => ({ path, sha256, size })))),
+          files: extraFiles,
+          verification: fresh.verification,
+        }),
+        'utf8',
+      );
+      await assert.rejects(
+        store.read(input.manifest.appId, versionId),
+        (err: unknown) => err instanceof MicroAppBuildError && err.code === 'APP_ARTIFACT_CORRUPT',
+      );
+    }
 
-    const reopened = await store.read(input.manifest.appId, legacyVersionId);
-    assert.equal(reopened.files.length, 12);
-    assert.equal(reopened.digest, legacyDigest);
-    assert.ok(reopened.files.some(file => file.path === 'icon.svg'));
-    assert.ok(reopened.files.some(file => file.path === 'icon-192.png'));
-    assert.equal(await readFile(legacyFile, 'utf8'), serialized, 'historical artifact file is not rewritten');
-
-    // Tampered icon-192.png bytes are rejected with APP_ARTIFACT_CORRUPT.
-    const tamperedBytes = Buffer.from([0x89, 0x50, 0x4e, 0x47, 0xff]);
+    // Tampered file bytes are rejected with APP_ARTIFACT_CORRUPT.
+    const tamperedDir = join(artifactsRoot, input.manifest.appId, fresh.versionId);
     const tamperedArtifact = {
-      ...legacyArtifact,
-      files: legacyFiles.map(file =>
-        file.path === 'icon-192.png' ? { ...file, data: tamperedBytes.toString('base64') } : file,
+      ...fresh,
+      files: fresh.files.map(file =>
+        file.path === 'icon.svg' ? { ...file, data: Buffer.from('<svg>tampered</svg>').toString('base64') } : file,
       ),
     };
-    await writeFile(legacyFile, JSON.stringify(tamperedArtifact), 'utf8');
+    await writeFile(join(tamperedDir, 'artifact.json'), JSON.stringify(tamperedArtifact), 'utf8');
     await assert.rejects(
-      store.read(input.manifest.appId, legacyVersionId),
+      store.read(input.manifest.appId, fresh.versionId),
       (err: unknown) => err instanceof MicroAppBuildError && err.code === 'APP_ARTIFACT_CORRUPT',
     );
 
-    // An arbitrary extra 12th file (not icon-192.png) is rejected even with valid sha/digest.
-    const rogueFiles = [
+    // Remote builder validation strictly rejects extra files for new builds.
+    const extraRemoteFiles = [
       ...fresh.files,
-      { path: 'rogue.js', sha256: sha(pngBytes), size: pngBytes.length, data: pngBytes.toString('base64') },
+      { path: 'validator.js', sha256: sha(pngBytes), size: pngBytes.length, data: pngBytes.toString('base64') },
     ];
-    const rogueArtifact = {
-      ...legacyArtifact,
-      files: rogueFiles,
-      digest: sha(canonicalJson(rogueFiles.map(({ path, sha256, size }) => ({ path, sha256, size })))),
-    };
-    await writeFile(legacyFile, JSON.stringify(rogueArtifact), 'utf8');
-    await assert.rejects(
-      store.read(input.manifest.appId, legacyVersionId),
-      (err: unknown) => err instanceof MicroAppBuildError && err.code === 'APP_ARTIFACT_CORRUPT',
-    );
-
-    // Remote builder validation strictly rejects a 12-file response for new builds.
     const remoteStore = new MicroAppArtifactStore({
       rootDir: join(dir, 'remote-artifacts'),
-      sandbox,
+      useBwrap: false,
       remoteBuilderUrl: 'http://builder.internal/build',
       remoteBuilderFetch: async () =>
         new Response(
           JSON.stringify({
             ok: true,
             artifact: {
-              ...legacyArtifact,
+              appId: input.manifest.appId,
               versionId: fresh.versionId,
+              digest: sha(canonicalJson(extraRemoteFiles.map(({ path, sha256, size }) => ({ path, sha256, size })))),
+              files: extraRemoteFiles,
               verification: {
                 status: 'verified',
                 structuralPassed: true,
@@ -1398,6 +1389,119 @@ test('stored artifact reader accepts predecessor 12-file layout (icon.svg + icon
     await assert.rejects(
       remoteStore.build(input),
       (err: unknown) => err instanceof MicroAppBuildError && err.code === 'APP_ARTIFACT_CORRUPT',
+    );
+  } finally {
+    await rm(dir, { recursive: true, force: true });
+  }
+});
+
+test('artifact size budget aligns with the 16 MiB hosting ceiling on remote integrity verification', async () => {
+  const dir = await mkdtemp(join(tmpdir(), 'briand-artifact-size-budget-'));
+  const sha = (buf: Buffer | string) => createHash('sha256').update(buf).digest('hex');
+  try {
+    const pkg = sampleAppPackage();
+    const built = await new MicroAppArtifactStore({ rootDir: join(dir, 'seed'), useBwrap: false }).build(pkg);
+    const verifiedSummary = {
+      status: 'verified' as const,
+      structuralPassed: true,
+      requiredViews: [
+        { id: 'desktop-overview', completed: true },
+        { id: 'mobile-overview', completed: true },
+      ],
+      requestedCheckIds: [],
+      executedCheckIds: [],
+      passedCheckIds: [],
+      failedChecks: [],
+      timedOut: false,
+    };
+    const buildSizedArtifact = (targetTotal: number, appJsBytes = 10 * 1024 * 1024) => {
+      const otherBytes = built.files
+        .filter(f => f.path !== 'app.js' && f.path !== 'modules.json')
+        .reduce((sum, f) => sum + f.size, 0);
+      const modulesBytes = targetTotal - otherBytes - appJsBytes;
+      assert.ok(modulesBytes > 0 && modulesBytes <= MAX_ARTIFACT_FILE_BYTES);
+      const files = built.files.map(file => {
+        if (file.path !== 'app.js' && file.path !== 'modules.json') return file;
+        const buf = Buffer.alloc(file.path === 'app.js' ? appJsBytes : modulesBytes, 0x20);
+        return { path: file.path, sha256: sha(buf), size: buf.length, data: buf.toString('base64') };
+      });
+      return {
+        ...built,
+        files,
+        digest: sha(canonicalJson(files.map(({ path, sha256, size }) => ({ path, sha256, size })))),
+        verification: verifiedSummary,
+      };
+    };
+    const runRemote = (sub: string, artifact: ReturnType<typeof buildSizedArtifact>) =>
+      new MicroAppArtifactStore({
+        rootDir: join(dir, sub),
+        useBwrap: false,
+        remoteBuilderUrl: 'http://builder.internal/build',
+        remoteBuilderFetch: async () => Response.json({ ok: true, artifact }),
+      }).build(pkg);
+
+    // Exact MAX_ARTIFACT_TOTAL_BYTES passes integrity and size checks.
+    const atLimit = await runRemote('at-limit', buildSizedArtifact(MAX_ARTIFACT_TOTAL_BYTES));
+    assert.equal(
+      atLimit.files.reduce((sum, f) => sum + f.size, 0),
+      MAX_ARTIFACT_TOTAL_BYTES,
+    );
+
+    // One byte over MAX_ARTIFACT_TOTAL_BYTES is rejected with APP_ARTIFACT_TOO_LARGE (422) and actionable message.
+    await assert.rejects(
+      runRemote('over-total', buildSizedArtifact(MAX_ARTIFACT_TOTAL_BYTES + 1)),
+      (err: unknown) =>
+        err instanceof MicroAppBuildError &&
+        err.code === 'APP_ARTIFACT_TOO_LARGE' &&
+        err.status === 422 &&
+        /16 MiB hosting limit/.test(err.message) &&
+        /writable modules/.test(err.message),
+    );
+
+    // Single file over MAX_ARTIFACT_FILE_BYTES (even under total cap) is also rejected with APP_ARTIFACT_TOO_LARGE.
+    const overFileFiles = built.files.map(file => {
+      const buf = Buffer.alloc(file.path === 'app.js' ? MAX_ARTIFACT_FILE_BYTES + 1 : 16, 0x20);
+      return { path: file.path, sha256: sha(buf), size: buf.length, data: buf.toString('base64') };
+    });
+    const overFileArtifact = {
+      ...built,
+      files: overFileFiles,
+      digest: sha(canonicalJson(overFileFiles.map(({ path, sha256, size }) => ({ path, sha256, size })))),
+      verification: verifiedSummary,
+    };
+    await assert.rejects(
+      runRemote('over-file', overFileArtifact),
+      (err: unknown) =>
+        err instanceof MicroAppBuildError &&
+        err.code === 'APP_ARTIFACT_TOO_LARGE' &&
+        err.status === 422 &&
+        /app\.js/.test(err.message) &&
+        !/\bunder\b/i.test(err.message),
+    );
+
+    // Combined overflow (single file > MAX_ARTIFACT_FILE_BYTES AND total > MAX_ARTIFACT_TOTAL_BYTES) reports both violations cleanly.
+    const overBothFiles = built.files.map(file => {
+      const size =
+        file.path === 'app.js' ? MAX_ARTIFACT_FILE_BYTES + 1 : file.path === 'modules.json' ? 5 * 1024 * 1024 : 16;
+      const buf = Buffer.alloc(size, 0x20);
+      return { path: file.path, sha256: sha(buf), size: buf.length, data: buf.toString('base64') };
+    });
+    const overBothArtifact = {
+      ...built,
+      files: overBothFiles,
+      digest: sha(canonicalJson(overBothFiles.map(({ path, sha256, size }) => ({ path, sha256, size })))),
+      verification: verifiedSummary,
+    };
+    await assert.rejects(
+      runRemote('over-both', overBothArtifact),
+      (err: unknown) =>
+        err instanceof MicroAppBuildError &&
+        err.code === 'APP_ARTIFACT_TOO_LARGE' &&
+        err.status === 422 &&
+        /app\.js/.test(err.message) &&
+        /max 12\.00 MiB per file/.test(err.message) &&
+        /exceeding the 16 MiB hosting limit/.test(err.message) &&
+        !/\bunder\b/i.test(err.message),
     );
   } finally {
     await rm(dir, { recursive: true, force: true });
@@ -1447,7 +1551,7 @@ test('remote builder server leaves zero retained artifact bytes on disk across d
       assert.equal(res.status, 200);
       const body = (await res.json()) as { ok: boolean; artifact: { versionId: string; digest: string; files: any[] } };
       assert.equal(body.ok, true);
-      assert.equal(body.artifact.files.length, 11);
+      assert.equal(body.artifact.files.length, 10);
       return body.artifact;
     };
 
@@ -1478,22 +1582,15 @@ test('remote builder server leaves zero retained artifact bytes on disk across d
     assert.equal(a.digest, b.digest);
     assert.deepEqual(await countDiskBytes(builderRoot), { files: 0, bytes: 0 });
 
-    // 3. Direct coalescing proof: ephemeral store invokes sandbox exactly once for two concurrent identical builds.
-    let sandboxRuns = 0;
-    const sandbox = new WorkerSandboxManager({ lotsBaseDir: join(dir, 'ephemeral-lots'), useBwrap: false });
-    const origRun = sandbox.runLotCommand.bind(sandbox);
-    sandbox.runLotCommand = async (...args) => {
-      sandboxRuns++;
-      return origRun(...args);
-    };
+    // 3. Direct coalescing proof: ephemeral store returns the single shared artifact instance for two concurrent identical builds.
     const ephemeralRoot = join(dir, 'ephemeral-apps');
     const ephemeralStore = new MicroAppArtifactStore({
       rootDir: ephemeralRoot,
-      sandbox,
+      useBwrap: false,
       ephemeralArtifacts: true,
     });
     const [c1, c2] = await Promise.all([ephemeralStore.build(sharedPkg), ephemeralStore.build(sharedPkg)]);
-    assert.equal(sandboxRuns, 1, 'concurrent identical builds must coalesce into a single sandbox run');
+    assert.equal(c1, c2, 'concurrent identical builds must coalesce into a single build result');
     assert.equal(c1.digest, c2.digest);
     assert.deepEqual(await countDiskBytes(ephemeralRoot), { files: 0, bytes: 0 });
   } finally {
@@ -1507,7 +1604,7 @@ test('build.mjs closes static external-host consent bypasses (XHR, sendBeacon, b
   try {
     const store = new MicroAppArtifactStore({
       rootDir: join(dir, 'artifacts'),
-      sandbox: new WorkerSandboxManager({ lotsBaseDir: join(dir, 'sandbox'), useBwrap: false }),
+      useBwrap: false,
       capturePreviews: false,
     });
     const base = sampleAppPackage();
@@ -1825,7 +1922,7 @@ test('AppStore.module(uri) never exposes .native(), blocks unbound paths, and ru
   try {
     const store = new MicroAppArtifactStore({
       rootDir: join(dir, 'artifacts'),
-      sandbox: new WorkerSandboxManager({ lotsBaseDir: join(dir, 'sandbox'), useBwrap: false }),
+      useBwrap: false,
       capturePreviews: false,
     });
     const pkg = sampleAppPackage();
@@ -1844,31 +1941,26 @@ test('AppStore.module(uri) never exposes .native(), blocks unbound paths, and ru
   }
 });
 
-test('PR #41 regressions: validator worker reuse, snapshot cap, lazy watch, singletons, external $defs, setup cleanup, corrupt data, coalesced aborts', async () => {
+test('PR #41 regressions: in-bundle validator, snapshot cap, lazy watch, singletons, external $defs, setup cleanup, corrupt data, coalesced aborts', async () => {
   const tick = (ms = 12) => new Promise(r => setTimeout(r, ms));
-  const [prevW, prevUrl] = [(globalThis as any).Worker, (globalThis as any).__BRIAND_VALIDATOR_URL__];
-  let [spawned, terminated, failNext] = [0, 0, false];
-  const onW = (w: any) => (failNext ? ((failNext = false), w.onerror?.()) : w.onmessage?.({ data: { valid: true } }));
-  (globalThis as any).Worker = function (this: any) {
-    spawned += 1;
-    this.postMessage = () => queueMicrotask(() => onW(this));
-    this.terminate = () => (terminated += 1);
-  };
-  (globalThis as any).__BRIAND_VALIDATOR_URL__ = 'https://example.test/validator.js';
-  disposeValidatorWorker();
+  let calls = 0;
+  let failNext = false;
+  setRecordValidator(undefined);
+  assert.throws(() => validateRecordData('https://example.test/m', 'item', {}), /unavailable/i);
+  setRecordValidator(() => {
+    calls += 1;
+    return failNext ? ((failNext = false), { valid: false, errors: ['bad field'] }) : { valid: true, errors: [] };
+  });
   const [pkg, bPkg] = [sampleAppPackage(), sampleAppPackage()];
   bPkg.manifest.bindings[0]!.paths = ['watchlist', 'watchlist/stock'];
   bPkg.manifest.bindings[0]!.permissions = ['read', 'write'];
   const boot = { manifest: bPkg.manifest, modules: bPkg.modules as any, fixtures: {}, demo: false, demoSplash: false };
   try {
-    const val = (n: number) => validateRecordWithWorker('https://example.test/m', 'item', { n });
-    await val(1);
-    await Promise.all([val(2), val(3)]);
-    assert.deepEqual([spawned, terminated], [1, 0]);
+    validateRecordData('https://example.test/m', 'item', { n: 1 });
+    validateRecordData('https://example.test/m', 'item', { n: 2 });
+    assert.equal(calls, 2);
     failNext = true;
-    await assert.rejects(() => val(4), /validation failed/i);
-    await val(5);
-    assert.deepEqual([spawned, terminated], [2, 1]);
+    assert.throws(() => validateRecordData('https://example.test/m', 'item', { n: 3 }), /bad field/);
     const c = (buildTypedModulesMap(boot, () => undefined).get(WATCHLISTS_URI) as any).codecs.watchlist;
     const ctx = (recordId: string) => ({ modulePath: 'watchlist', recordId });
     for (let i = 0; i < 2005; i++)
@@ -1879,9 +1971,7 @@ test('PR #41 regressions: validator worker reuse, snapshot cap, lazy watch, sing
       [undefined, 'k2004', undefined],
     );
   } finally {
-    disposeValidatorWorker();
-    assert.equal(terminated, 2);
-    Object.assign(globalThis, { Worker: prevW, __BRIAND_VALIDATOR_URL__: prevUrl });
+    setRecordValidator(undefined);
   }
   let [att, det, idle, ver] = [0, 0, 0, 1];
   const base = { status: 'ready' as const, hasMore: false, current: true, isLoadingMore: false };
@@ -1933,9 +2023,8 @@ test('PR #41 regressions: validator worker reuse, snapshot cap, lazy watch, sing
   assert.deepEqual([patches, sets, subClosed], [1, 1, true]);
   const dir = await mkdtemp(join(tmpdir(), 'briand-artifact-p2-'));
   try {
-    const sb = new WorkerSandboxManager({ lotsBaseDir: join(dir, 'sb'), useBwrap: false });
     const mk = (sub: string, extra?: any) =>
-      new MicroAppArtifactStore({ rootDir: join(dir, sub), sandbox: sb, capturePreviews: false, ...extra });
+      new MicroAppArtifactStore({ rootDir: join(dir, sub), useBwrap: false, capturePreviews: false, ...extra });
     const store = mk('art');
     const isCorrupt = (e: unknown) => e instanceof MicroAppBuildError && e.code === 'APP_ARTIFACT_CORRUPT';
     const em = 'https://example.org/modules/ext-defs/v1';
@@ -1945,7 +2034,7 @@ test('PR #41 regressions: validator worker reuse, snapshot cap, lazy watch, sing
     const extTsx = `import React from 'react'; import { useFeature, useStore } from '@enbox/react'; import { AppStore } from './runtime';\nexport default function App(){ const col = useFeature(AppStore).collection('${em}','item'); return <main><button type="button" onClick={() => void col.create.run({ externalTitle: 'ok' })}>A</button>{useStore(col).records.length}</main>; }`;
     const mods = [{ ...ext.b, paths: protocolPaths(ext.b) }];
     const extPkg: AppBuildPackage = { manifest: ext.m, modules: mods, source: { tsx: extTsx, css: '' } };
-    assert.equal((await store.build(extPkg)).files.length, 11);
+    assert.equal((await store.build(extPkg)).files.length, 10);
     await assert.rejects(
       () => store.build({ ...extPkg, source: { tsx: extTsx.replace('externalTitle', 'bogusUnknownField'), css: '' } }),
       /bogusUnknownField|APP_BUILD_INVALID/i,

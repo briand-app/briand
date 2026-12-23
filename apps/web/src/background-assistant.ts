@@ -1,6 +1,6 @@
 import { followJob } from './change-stream';
 import { browserBackground, describeBackgroundStage } from './background-client';
-import { browserData } from './enbox-client';
+import { browserData } from './enbox';
 import { browserAttachments, type PendingAttachment } from './attachment-store';
 import { cancelJob } from './job-access';
 import { isTerminalJob } from '@briand/shared/background-jobs';

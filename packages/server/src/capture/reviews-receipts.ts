@@ -10,7 +10,8 @@ import {
   type CaptureValidationIssue,
 } from '@briand/shared/workspace-protocol';
 import { JobExecutionError, type JobExecutionContext, type JobOutcome } from '../background-job-runner.js';
-import { asData, hash, type AccessLevel, type CandidateExecutionContext, type CaptureHost } from './types.js';
+import type { CaptureService } from './service.js';
+import { asData, hash, type AccessLevel, type CandidateExecutionContext } from './types.js';
 
 interface StageReviewProposalParams {
   reviewId: string;
@@ -103,15 +104,119 @@ export async function stageReviewProposal(
   exec.waitForReview(params.waitCode, proposal.reason, params.reviewId, params.waitIssues, params.waitRequiredAccess);
 }
 
-export async function listReviews(host: CaptureHost, owner: string): Promise<Array<CaptureReview & { id: string }>> {
-  return (await host.listed(owner, WORKSPACE_PROTOCOL_URI, 'review')).map(record => ({
-    ...(record.data as unknown as CaptureReview),
-    id: record.id,
-  }));
+export async function restageRecordConflict(
+  exec: CandidateExecutionContext,
+  params: {
+    reviewId: string;
+    reviewRecord: BackgroundDataRecord | undefined;
+    candidate: CaptureCandidate;
+    refreshed?: BackgroundDataRecord;
+    refreshTargetId?: string;
+    fallbackBefore?: Record<string, unknown>;
+    retainedFiles?: PortableFileRef[];
+    operationPrefix: string;
+    reason: string | ((refreshed: BackgroundDataRecord | undefined) => string);
+  },
+): Promise<void> {
+  delete exec.checkpoint.resolved[params.candidate.id];
+  exec.context.checkpoint('record_changed', exec.checkpoint);
+  const refreshed = params.refreshTargetId
+    ? await exec.host.readRecordById(
+        exec.owner,
+        params.candidate.module,
+        params.candidate.path,
+        params.refreshTargetId,
+        exec.context,
+        params.candidate.parentContextId,
+      )
+    : params.refreshed;
+  const isDelete = params.candidate.operation === 'delete';
+  await stageReviewProposal(exec, {
+    reviewId: params.reviewId,
+    reviewRecord: params.reviewRecord,
+    candidate: {
+      ...params.candidate,
+      ...(isDelete ? { data: refreshed?.data ?? params.candidate.data } : {}),
+      ...(params.refreshTargetId ? { recordId: params.refreshTargetId } : {}),
+      expectedDataCid: refreshed?.dataCid,
+    },
+    ...(!isDelete ? { before: refreshed?.data ?? params.fallbackBefore } : {}),
+    reviewedDataCid: refreshed?.dataCid,
+    retainedFiles: params.retainedFiles?.length ? params.retainedFiles : undefined,
+    reason: typeof params.reason === 'function' ? params.reason(refreshed) : params.reason,
+    operationId: `${params.operationPrefix}:${params.candidate.id}:${hash(refreshed?.dataCid ?? 'missing').slice(0, 12)}:${exec.context.lease.generation}`,
+    waitCode: 'CAPTURE_RECORD_CONFLICT',
+  });
+}
+
+export async function commitReceiptAndResult(
+  exec: CandidateExecutionContext,
+  params: {
+    candidate: CaptureCandidate;
+    operation: 'create' | 'update' | 'delete';
+    recordId: string;
+    parentContextId?: string;
+    contextId?: string;
+    before?: Record<string, unknown>;
+    after: Record<string, unknown> | null;
+    afterDataCid?: string;
+    reviewId: string;
+    review: CaptureReview | undefined;
+    reviewRecord: BackgroundDataRecord | undefined;
+  },
+): Promise<void> {
+  const isDelete = params.operation === 'delete';
+  const receipt: CaptureReceipt = {
+    schemaVersion: 1,
+    operationId: params.candidate.id,
+    operation: params.operation,
+    module: params.candidate.module,
+    path: params.candidate.path,
+    recordId: params.recordId,
+    ...(params.parentContextId ? { parentContextId: params.parentContextId } : {}),
+    ...(params.before ? { before: params.before } : {}),
+    after: params.after,
+    ...(params.afterDataCid ? { afterDataCid: params.afterDataCid } : {}),
+    evidence: params.candidate.evidence,
+    createdAt: exec.context.lease.job.createdAt,
+  };
+  await exec.host.upsert(
+    exec.owner,
+    'receipt',
+    params.candidate.id,
+    asData(receipt),
+    `${isDelete ? 'capture-delete-receipt' : 'capture-receipt'}:${params.candidate.id}`,
+    exec.context,
+    exec.isFreshReceiptWrite ? null : undefined,
+  );
+  await markReviewCommitted(
+    exec,
+    params.review,
+    params.reviewId,
+    params.reviewRecord,
+    params.recordId,
+    `${isDelete ? 'review-delete-committed' : 'review-committed'}:${params.candidate.id}`,
+  );
+  exec.checkpoint.results.push({
+    candidateId: params.candidate.id,
+    module: params.candidate.module,
+    path: params.candidate.path,
+    recordId: params.recordId,
+    ...(params.contextId ? { contextId: params.contextId } : {}),
+    ...(isDelete
+      ? { status: 'deleted' as const }
+      : {
+          operationId: params.candidate.id,
+          operation: params.operation,
+          committedAt: new Date().toISOString(),
+          status: 'saved' as const,
+        }),
+  });
+  exec.context.checkpoint('capturing', exec.checkpoint);
 }
 
 export async function decideReview(
-  host: CaptureHost,
+  host: CaptureService,
   owner: string,
   reviewId: string,
   decision: 'approved' | 'dismissed',
@@ -210,18 +315,8 @@ export async function decideReview(
   return next;
 }
 
-export async function listReceipts(host: CaptureHost, owner: string): Promise<Array<CaptureReceipt & { id: string }>> {
-  return (await host.listed(owner, WORKSPACE_PROTOCOL_URI, 'receipt'))
-    .map(record => ({ ...(record.data as unknown as CaptureReceipt), id: record.id }))
-    .sort((a, b) => b.createdAt.localeCompare(a.createdAt));
-}
-
-/**
- * Resolves a single capture receipt by exact operationId (including receipts older than
- * the latest 30 shown in Inbox) along with a live comparison against the current DWN record.
- */
 export async function getReceiptDetail(
-  host: CaptureHost,
+  host: CaptureService,
   owner: string,
   operationId: string,
 ): Promise<
@@ -335,7 +430,7 @@ export async function getReceiptDetail(
 }
 
 async function undoDeleteReceipt(
-  host: CaptureHost,
+  host: CaptureService,
   owner: string,
   receipt: CaptureReceipt,
   receiptRecord: BackgroundDataRecord,
@@ -383,7 +478,7 @@ async function undoDeleteReceipt(
 }
 
 async function undoWriteReceipt(
-  host: CaptureHost,
+  host: CaptureService,
   owner: string,
   receipt: CaptureReceipt,
   receiptRecord: BackgroundDataRecord,
@@ -462,7 +557,11 @@ async function undoWriteReceipt(
   return { result: { status: 'undone', recordId: receipt.recordId } };
 }
 
-export async function undoCapture(host: CaptureHost, raw: unknown, context: JobExecutionContext): Promise<JobOutcome> {
+export async function undoCapture(
+  host: CaptureService,
+  raw: unknown,
+  context: JobExecutionContext,
+): Promise<JobOutcome> {
   if (!isRecord(raw) || typeof raw.operationId !== 'string')
     throw new JobExecutionError('INVALID_UNDO', 'Choose a captured save to undo.', false);
   const owner = context.lease.ownerDid;

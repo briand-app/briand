@@ -6,7 +6,7 @@ import { isRecord } from '@briand/shared/record-schema';
 import { APPS_PROTOCOL_URI } from '@briand/shared/workspace-protocol';
 import { backgroundApi, browserBackground } from '../background-client';
 import type { ActiveAppPane } from '../chat/ResponseDetails';
-import { browserData } from '../enbox-client';
+import { browserData } from '../enbox';
 import { jobPermission } from '../job-access';
 import {
   appBuildSteps,
@@ -233,7 +233,6 @@ export function useAppBuildState({
       liveAppRecord.currentVersion &&
       liveAppRecord.publishedVersion !== liveAppRecord.currentVersion,
   );
-  const shareSupportsDemo = (liveAppRecord?.manifest.runtimeVersion ?? editableApp?.manifest.runtimeVersion ?? 1) >= 1;
   const publicationState = extractPublicationState(build, publication);
   const publicationHeld = publicationState === 'held' && !publication;
   const verification = extractJobVerification(build);
@@ -409,7 +408,6 @@ export function useAppBuildState({
     url,
     shareUrl,
     shareHasNewerDraft,
-    shareSupportsDemo,
     publicationHeld,
     verification,
     verificationBadge,

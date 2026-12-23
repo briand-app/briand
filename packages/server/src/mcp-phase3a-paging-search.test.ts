@@ -36,7 +36,6 @@ function makeEntry(overrides: Partial<import('@briand/shared/capability-contract
   return {
     entryId: 'conn-3a',
     ownerDid: OWNER_DID,
-    parentSpiffeId: 'spiffe://enbox.id/owner/a/coordinator/cloud',
     spiffeId: 'spiffe://enbox.id/owner/a/connector/client-3a',
     clientId: 'client-3a',
     displayName: 'Phase 3a Tool',

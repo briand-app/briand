@@ -1,10 +1,17 @@
 import type { BackgroundDataRecord } from '@briand/shared/background-data';
-import { captureDescriptors, captureReadablePaths, type DirectoryModule } from '@briand/shared/module-directory';
+import type { DirectoryModule } from '@briand/shared/module-directory';
 import { canonicalJson } from '@briand/shared/record-schema';
-import type { CaptureCandidate, CaptureReceipt, CaptureReview } from '@briand/shared/workspace-protocol';
+import type { CaptureCandidate, CaptureReview } from '@briand/shared/workspace-protocol';
 import { JobExecutionError } from '../background-job-runner.js';
-import { markReviewCommitted, stageReviewProposal } from './reviews-receipts.js';
-import { asData, hash, safetyKey, type CandidateExecutionContext, type ResolvedCandidate } from './types.js';
+import { assertCandidateSafety } from './policy-helpers.js';
+import {
+  commitReceiptAndResult,
+  markReviewCommitted,
+  restageRecordConflict,
+  stageReviewProposal,
+} from './reviews-receipts.js';
+import { hash, type CandidateExecutionContext, type ResolvedCandidate } from './types.js';
+import { findDeletableDescriptor } from './validation.js';
 
 async function resolveDeleteTarget(
   exec: CandidateExecutionContext,
@@ -56,16 +63,13 @@ async function resolveDeleteTarget(
   }
 
   if (candidate.expectedDataCid && target.dataCid !== candidate.expectedDataCid) {
-    delete exec.checkpoint.resolved[candidate.id];
-    exec.context.checkpoint('record_changed', exec.checkpoint);
-    await stageReviewProposal(exec, {
+    await restageRecordConflict(exec, {
       reviewId,
       reviewRecord,
-      candidate: { ...candidate, operation: 'delete', data: target.data, expectedDataCid: target.dataCid },
-      reviewedDataCid: target.dataCid,
+      candidate: { ...candidate, operation: 'delete' },
+      refreshed: target,
+      operationPrefix: 'review-delete-stale',
       reason: 'This record changed since it was reviewed. Confirm before removing its latest version.',
-      operationId: `review-delete-stale:${candidate.id}:${hash(target.dataCid).slice(0, 12)}:${exec.context.lease.generation}`,
-      waitCode: 'CAPTURE_RECORD_CONFLICT',
     });
     return undefined;
   }
@@ -83,60 +87,6 @@ async function resolveDeleteTarget(
   return resolved;
 }
 
-async function writeDeleteReceiptAndResult(
-  exec: CandidateExecutionContext,
-  candidate: CaptureCandidate,
-  resolved: ResolvedCandidate,
-  reviewId: string,
-  review: CaptureReview | undefined,
-  reviewRecord: BackgroundDataRecord | undefined,
-): Promise<void> {
-  const parentContextId =
-    candidate.parentContextId ??
-    (resolved.contextId && resolved.contextId.includes('/')
-      ? resolved.contextId.split('/').slice(0, -1).join('/')
-      : undefined);
-  const receipt: CaptureReceipt = {
-    schemaVersion: 1,
-    operationId: candidate.id,
-    operation: 'delete',
-    module: candidate.module,
-    path: candidate.path,
-    recordId: resolved.recordId!,
-    ...(parentContextId ? { parentContextId } : {}),
-    before: resolved.before,
-    after: null,
-    evidence: candidate.evidence,
-    createdAt: exec.context.lease.job.createdAt,
-  };
-  await exec.host.upsert(
-    exec.owner,
-    'receipt',
-    candidate.id,
-    asData(receipt),
-    `capture-delete-receipt:${candidate.id}`,
-    exec.context,
-    exec.isFreshReceiptWrite ? null : undefined,
-  );
-  await markReviewCommitted(
-    exec,
-    review,
-    reviewId,
-    reviewRecord,
-    resolved.recordId,
-    `review-delete-committed:${candidate.id}`,
-  );
-  exec.checkpoint.results.push({
-    candidateId: candidate.id,
-    module: candidate.module,
-    path: candidate.path,
-    recordId: resolved.recordId,
-    ...(resolved.contextId ? { contextId: resolved.contextId } : {}),
-    status: 'deleted',
-  });
-  exec.context.checkpoint('capturing', exec.checkpoint);
-}
-
 async function commitDeleteAndReceipt(
   exec: CandidateExecutionContext,
   candidate: CaptureCandidate,
@@ -145,32 +95,7 @@ async function commitDeleteAndReceipt(
   review: CaptureReview | undefined,
   reviewRecord: BackgroundDataRecord | undefined,
 ): Promise<void> {
-  if (
-    exec.host.options.safety &&
-    !exec.options.preVetted &&
-    !exec.safetyPrechecked.has(safetyKey('delete', candidate.id, resolved.before))
-  ) {
-    const verdict = await exec.host.options.safety.check({
-      stage: 'tool',
-      intent:
-        "authorized_first_party_user_record_delete: remove the authenticated owner's confirmed record from their encrypted DWN.",
-      content: {
-        operation: 'delete',
-        module: candidate.module,
-        path: candidate.path,
-        recordId: resolved.recordId,
-        data: resolved.before,
-        source: candidate.evidence,
-      },
-      signal: exec.context.signal,
-    });
-    if (!verdict.allowed)
-      throw new JobExecutionError(
-        'CAPTURE_POLICY_BLOCKED',
-        'This deletion could not pass the hosted policy checks.',
-        false,
-      );
-  }
+  await assertCandidateSafety(exec, 'delete', { ...candidate, recordId: resolved.recordId }, resolved.before);
 
   let deleted;
   try {
@@ -188,38 +113,37 @@ async function commitDeleteAndReceipt(
     );
   } catch (error) {
     if ((error as { code?: string }).code !== 'BACKGROUND_RECORD_CONFLICT') throw error;
-    delete exec.checkpoint.resolved[candidate.id];
-    exec.context.checkpoint('record_changed', exec.checkpoint);
-    const refreshed = candidate.recordId
-      ? await exec.host.readRecordById(
-          exec.owner,
-          candidate.module,
-          candidate.path,
-          candidate.recordId,
-          exec.context,
-          candidate.parentContextId,
-        )
-      : undefined;
-    await stageReviewProposal(exec, {
+    await restageRecordConflict(exec, {
       reviewId,
       reviewRecord,
-      candidate: {
-        ...candidate,
-        operation: 'delete',
-        data: refreshed?.data ?? resolved.data,
-        expectedDataCid: refreshed?.dataCid,
-      },
-      reviewedDataCid: refreshed?.dataCid,
+      candidate: { ...candidate, operation: 'delete', data: resolved.data },
+      refreshTargetId: candidate.recordId,
+      operationPrefix: 'review-delete-changed',
       reason: 'This record changed while deleting. Confirm before removing its latest version.',
-      operationId: `review-delete-changed:${candidate.id}:${hash(refreshed?.dataCid ?? 'missing').slice(0, 12)}:${exec.context.lease.generation}`,
-      waitCode: 'CAPTURE_RECORD_CONFLICT',
     });
     return;
   }
 
   if (!deleted.deleted)
     throw new JobExecutionError('UNCONFIRMED_DWN_WRITE', 'The DWN has not confirmed deleting this record.');
-  await writeDeleteReceiptAndResult(exec, candidate, resolved, reviewId, review, reviewRecord);
+
+  const parentContextId =
+    candidate.parentContextId ??
+    (resolved.contextId && resolved.contextId.includes('/')
+      ? resolved.contextId.split('/').slice(0, -1).join('/')
+      : undefined);
+  await commitReceiptAndResult(exec, {
+    candidate,
+    operation: 'delete',
+    recordId: resolved.recordId!,
+    parentContextId,
+    contextId: resolved.contextId,
+    before: resolved.before,
+    after: null,
+    reviewId,
+    review,
+    reviewRecord,
+  });
 }
 
 export async function processDeleteCandidate(
@@ -231,10 +155,7 @@ export async function processDeleteCandidate(
   reviewRecord: BackgroundDataRecord | undefined,
   first: boolean,
 ): Promise<void> {
-  const deletePath =
-    captureDescriptors(item.bundle).find(p => p.path === candidate.path) ??
-    captureReadablePaths(item.bundle).find(p => p.path === candidate.path);
-  if (!deletePath || deletePath.role || !deletePath.encrypted) {
+  if (!findDeletableDescriptor(item.bundle, candidate.path)) {
     throw new JobExecutionError(
       'SPECIALIZED_MODULE_REQUIRED',
       item.bundle.workflow || `${item.bundle.label} records need their own app; Briand cannot remove them from a chat.`,

@@ -3,7 +3,7 @@ import { Check, ChevronDown, LoaderCircle, Lock, Ticket, Wallet, X } from 'lucid
 import { ApiError } from '../api';
 import { describeBackgroundStage, type BackgroundSetupStage } from '../background-client';
 import { InviteRedeemCard } from './InviteRedeemCard';
-import { planStarterPack, setPendingInviteCode, type InvitePreview } from '../mint-client';
+import { planStarterPack, setPendingInviteCode, type InvitePreview } from '../mint';
 import { verifyMintInviteCode } from './useOnboardingInvite';
 import { errorText, isEntitlementErrorCode, isRenewalRequiredError, isTenantInactiveError } from '../shared/ui';
 import { DEFAULT_WALLET_URL } from '../wallet-config';

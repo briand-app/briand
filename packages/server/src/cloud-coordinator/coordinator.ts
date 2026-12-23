@@ -16,7 +16,7 @@ import { DEFAULT_DWN_ENDPOINTS } from '../dwn-endpoints.js';
 import type { FleetLedger, FleetMachineState } from '../fleet-ledger.js';
 import { loadOrCreateGatewaySigningKey } from '../gateway-signing-key.js';
 import { LocalWorkerMachineProvisioner } from '../local-worker-provisioner.js';
-import type { MachineProvisioner, ProvisionedMachine } from '../machine-provisioner.js';
+import { WORKER_MACHINE_SPEC, type MachineProvisioner, type ProvisionedMachine } from '../machine-provisioner.js';
 import { MemoryMcpError } from '../mcp/server/index.js';
 import type {
   EnclaveDelegatedReadExecutor,
@@ -25,38 +25,25 @@ import type {
 } from '../mcp/stores/index.js';
 import type { EnclaveDelegatedSessionBridge, SealedDelegatePayload } from '../wallet-oauth/workload-sealer.js';
 import {
-  adminDestroyAllMachines as destroyAllMachinesOp,
-  adminDestroyMachine as destroyMachineOp,
-  adminListMachines as listMachinesOp,
-  type AdminMachineDeps,
-} from './admin.js';
-import {
   evictMachineDelegatedSession as evictSessionOp,
   executeDelegatedRead as executeDelegatedReadOp,
   purgeOwner as purgeOwnerOp,
   storeMachineDelegatedSession as storeSessionOp,
 } from './delegated-sessions.js';
+import { sendSignedMachineRequest, syncStateToAwakeMachine } from './machine-rpc.js';
 import {
-  clearIdleTimer,
-  ensureMachine as ensureMachineOp,
-  getMachineStatus as getMachineStatusOp,
-  resolveOwnerEnclaveKey as resolveOwnerEnclaveKeyOp,
-  scheduleIdleSuspendIfNeeded,
-  suspendMachine as suspendMachineOp,
-  wakeMachine as wakeMachineOp,
-  whileActive,
-  type MachineLifecycleDeps,
-} from './lifecycle.js';
-import { sendSignedMachineRequest } from './machine-rpc.js';
-import {
+  fullOwnerHash,
   isWorkerUnreachable,
+  ledgerMachineToProvisioned,
+  MACHINE_OP_DELEGATED_SESSION,
   resolveDefaultLotsRootDir,
   resolveDefaultTriggerMasterSecret,
   toPublicMachineStatus,
+  VERIFIED_AWAKE_MS,
   type CloudCoordinatorOptions,
   type GatewaySigningKeys,
-  type MachineRpcContext,
   type MachineStatusView,
+  type QueuedDelegatedSession,
 } from './types.js';
 
 /**
@@ -69,9 +56,6 @@ import {
  *   authenticated Ed25519 split-plane assertions (`GatewayToMachineClaims`).
  * - Keeps `OPENROUTER_API_KEY` and provider credentials on the Gateway: workers
  *   receive no model or search credentials.
- * - Maintains a key-free read mirror of `WorkerNodeDwnState` in `FleetLedger` so
- *   `GET /api/fleet/status` and `GET /api/fleet/workers/:slot` respond in `<2ms`
- *   without waking suspended Worker Machines ($0/hr idle compute).
  */
 export class CloudCoordinator implements EnclaveDelegatedSessionBridge, EnclaveDelegatedReadExecutor {
   readonly jobs: BackgroundJobLedger;
@@ -82,28 +66,26 @@ export class CloudCoordinator implements EnclaveDelegatedSessionBridge, EnclaveD
   private readonly lotsRootDir: string;
   private readonly defaultDwnEndpoints: string[];
   private readonly idleTimeoutMs: number;
-  private fetchImpl: typeof fetch;
+  /** @internal */ fetchImpl: typeof fetch;
   private readonly requestTimeouts: { check: number; data: number; build: number };
   private readonly slowOperationMs: number;
   private readonly beforeMachineWake?: (accountId: string) => void | Promise<void>;
-  private readonly now: () => string;
+  /** @internal */ readonly now: () => string;
 
-  private readonly gatewayKeysPromise: Promise<GatewaySigningKeys>;
+  /** @internal */ readonly gatewayKeysPromise: Promise<GatewaySigningKeys>;
 
   /** Machine operations in flight per account; a busy machine is never idle-suspended. */
   private readonly inFlight = new Map<string, number>();
   private readonly idleTimers = new Map<string, ReturnType<typeof setTimeout>>();
-  private readonly syncedAwakeMachines = new Set<string>();
-  private readonly backgroundSyncs = new Map<string, Promise<void>>();
+  /** @internal */ readonly syncedAwakeMachines = new Set<string>();
+  /** @internal */ readonly backgroundSyncs = new Map<string, Promise<void>>();
   private readonly wakeInFlight = new Map<string, Promise<ProvisionedMachine>>();
   /** Suspensions under way. A wake waits for one to finish: a request sent to a machine that is being frozen is never answered. */
-  private readonly suspending = new Map<string, Promise<void>>();
+  /** @internal */ readonly suspending = new Map<string, Promise<void>>();
   /** When each account's machine last proved it was up, by passing a wake or answering a request. */
-  private readonly verifiedAwake = new Map<string, number>();
+  /** @internal */ readonly verifiedAwake = new Map<string, number>();
   private readonly triggerMasterSecret: Buffer;
-  private readonly rpcCtx: MachineRpcContext;
-  private readonly lifecycleDeps: MachineLifecycleDeps;
-  private closed = false;
+  /** @internal */ closed = false;
   private closing?: Promise<void>;
 
   constructor(options: CloudCoordinatorOptions) {
@@ -136,21 +118,12 @@ export class CloudCoordinator implements EnclaveDelegatedSessionBridge, EnclaveD
     this.now = options.now ?? (() => new Date().toISOString());
 
     const explicitMasterKey = options.oauthMasterKey || process.env.ENBOX_OAUTH_MASTER_KEY || '';
-    const gatewayKeysPromise = options.gatewaySigningKeyPair
+    this.gatewayKeysPromise = options.gatewaySigningKeyPair
       ? Promise.resolve(options.gatewaySigningKeyPair)
       : loadOrCreateGatewaySigningKey(
           options.fleetLedger,
           explicitMasterKey ? Buffer.from(explicitMasterKey, 'utf8') : undefined,
         );
-    this.gatewayKeysPromise = gatewayKeysPromise;
-
-    this.rpcCtx = {
-      fleetLedger: this.fleetLedger,
-      gatewayKeysPromise: this.gatewayKeysPromise,
-      syncedAwakeMachines: this.syncedAwakeMachines,
-      verifiedAwake: this.verifiedAwake,
-      getFetch: () => this.fetchImpl,
-    };
 
     let provisioner: MachineProvisioner;
     if (options.provisioner) {
@@ -169,23 +142,8 @@ export class CloudCoordinator implements EnclaveDelegatedSessionBridge, EnclaveD
     }
     this.provisioner = provisioner;
 
-    this.lifecycleDeps = {
-      rpcCtx: this.rpcCtx,
-      provisioner: this.provisioner,
-      inFlight: this.inFlight,
-      idleTimers: this.idleTimers,
-      backgroundSyncs: this.backgroundSyncs,
-      wakeInFlight: this.wakeInFlight,
-      suspending: this.suspending,
-      idleTimeoutMs: this.idleTimeoutMs,
-      slowOperationMs: this.slowOperationMs,
-      beforeMachineWake: this.beforeMachineWake,
-      now: this.now,
-      isClosed: () => this.closed,
-    };
-
     if (provisioner instanceof LocalWorkerMachineProvisioner) {
-      void gatewayKeysPromise.then(
+      void this.gatewayKeysPromise.then(
         keys => provisioner.setGatewayDefaults({ gatewayPublicKeyJwk: keys.publicKeyJwk }),
         () => {},
       );
@@ -199,6 +157,51 @@ export class CloudCoordinator implements EnclaveDelegatedSessionBridge, EnclaveD
 
   deriveBackgroundSecret(purpose: string): Buffer {
     return Buffer.from(hkdfSync('sha256', this.triggerMasterSecret, 'enbox-background-services-v1', purpose, 32));
+  }
+
+  private clearIdleTimer(accountId: string): void {
+    const existing = this.idleTimers.get(accountId);
+    if (existing) {
+      clearTimeout(existing);
+      this.idleTimers.delete(accountId);
+    }
+  }
+
+  private scheduleIdleSuspendIfNeeded(accountId: string): void {
+    if (this.closed) return;
+    this.clearIdleTimer(accountId);
+    if (this.inFlight.has(accountId)) return;
+
+    const timer = setTimeout(() => {
+      this.idleTimers.delete(accountId);
+      if (this.closed || this.inFlight.has(accountId)) return;
+      void this.suspendMachine(accountId, { onlyIfIdle: true }).catch(error => {
+        console.warn(
+          JSON.stringify({
+            event: 'machine_idle_suspend_failed',
+            reason: error instanceof Error ? error.message : 'unknown',
+          }),
+        );
+        // Still running, so still owed a suspension: try again after another idle period.
+        this.scheduleIdleSuspendIfNeeded(accountId);
+      });
+    }, this.idleTimeoutMs);
+    timer.unref?.();
+    this.idleTimers.set(accountId, timer);
+  }
+
+  /** @internal Keeps the account's machine awake while `work` runs, then re-arms idle suspension. */
+  async whileActive<T>(accountId: string, work: () => Promise<T>): Promise<T> {
+    this.inFlight.set(accountId, (this.inFlight.get(accountId) ?? 0) + 1);
+    this.clearIdleTimer(accountId);
+    try {
+      return await work();
+    } finally {
+      const remaining = (this.inFlight.get(accountId) ?? 1) - 1;
+      if (remaining > 0) this.inFlight.set(accountId, remaining);
+      else this.inFlight.delete(accountId);
+      this.scheduleIdleSuspendIfNeeded(accountId);
+    }
   }
 
   /** Generic data work uses the account background delegate, with no named slot. */
@@ -219,7 +222,7 @@ export class CloudCoordinator implements EnclaveDelegatedSessionBridge, EnclaveD
     const meta = getBackgroundDataOperationMeta(request);
     const readOnly = meta.readOnly;
     const timeoutMs = meta.kind === 'control' ? this.requestTimeouts.check : this.requestTimeouts.data;
-    return whileActive(this.lifecycleDeps, accountId, async () => {
+    return this.whileActive(accountId, async () => {
       for (let attempt = 1; ; attempt++) {
         const began = performance.now();
         const machine = await this.wakeMachine(accountId);
@@ -231,7 +234,7 @@ export class CloudCoordinator implements EnclaveDelegatedSessionBridge, EnclaveD
             result: BackgroundDataResult;
             timing?: { workerMs?: number; sessionMs?: number };
           }>(
-            this.rpcCtx,
+            this,
             accountId,
             machine,
             'POST',
@@ -286,11 +289,11 @@ export class CloudCoordinator implements EnclaveDelegatedSessionBridge, EnclaveD
     signal?: AbortSignal,
   ): Promise<AppArtifact> {
     signal?.throwIfAborted();
-    return whileActive(this.lifecycleDeps, accountId, async () => {
+    return this.whileActive(accountId, async () => {
       const machine = await this.wakeMachine(accountId);
       signal?.throwIfAborted();
       const response = await sendSignedMachineRequest<{ artifact: AppArtifact }>(
-        this.rpcCtx,
+        this,
         accountId,
         machine,
         'POST',
@@ -306,11 +309,11 @@ export class CloudCoordinator implements EnclaveDelegatedSessionBridge, EnclaveD
   async deleteAppArtifact(accountId: string, appId: string, signal?: AbortSignal): Promise<void> {
     signal?.throwIfAborted();
     if (!this.fleetLedger.getMachine(accountId)) return;
-    await whileActive(this.lifecycleDeps, accountId, async () => {
+    await this.whileActive(accountId, async () => {
       const machine = await this.wakeMachine(accountId);
       signal?.throwIfAborted();
       await sendSignedMachineRequest<{ ok: boolean }>(
-        this.rpcCtx,
+        this,
         accountId,
         machine,
         'POST',
@@ -331,27 +334,198 @@ export class CloudCoordinator implements EnclaveDelegatedSessionBridge, EnclaveD
   reconcileAfterRestart(): string[] {
     const accounts = this.fleetLedger.listRunningMachineAccountIds();
     for (const accountId of accounts) {
-      scheduleIdleSuspendIfNeeded(this.lifecycleDeps, accountId);
+      this.scheduleIdleSuspendIfNeeded(accountId);
     }
     return accounts;
   }
 
-  ensureMachine(accountId: string, tier?: string): Promise<ProvisionedMachine> {
-    return ensureMachineOp(this.lifecycleDeps, accountId, tier);
+  async ensureMachine(accountId: string, tier?: string): Promise<ProvisionedMachine> {
+    await this.beforeMachineWake?.(accountId);
+    const existing = this.fleetLedger.getMachine(accountId);
+    const targetTier = tier ?? existing?.tier ?? 'standard';
+    const keys = await this.gatewayKeysPromise;
+    const provisioned = await this.provisioner.ensureMachine({
+      ownerDid: accountId,
+      accountId,
+      ownerDidHash: fullOwnerHash(accountId),
+      tier: targetTier,
+      knownMachineId: existing?.machineId,
+      knownVolumeId: existing?.volumeId,
+      gatewayPublicKeyJwk: keys.publicKeyJwk,
+    });
+    if (existing && existing.machineId !== provisioned.machineId) {
+      // Sealed credentials cannot be transplanted to a replacement machine.
+      // Keep historical records; the next background run asks for new access.
+      for (const op of this.fleetLedger.listMachineOps<QueuedDelegatedSession | { evict: true }>(
+        accountId,
+        MACHINE_OP_DELEGATED_SESSION,
+      )) {
+        if ('envelope' in op.payload && op.payload.envelope.machineId !== provisioned.machineId) {
+          this.fleetLedger.deleteMachineOp(op.opId);
+        }
+      }
+      this.syncedAwakeMachines.delete(accountId);
+    }
+    const row = this.fleetLedger.ensureMachine(accountId, {
+      tier: targetTier,
+      machineId: provisioned.machineId,
+      volumeId: provisioned.volumeId,
+      region: provisioned.region,
+      internalUrl: provisioned.internalUrl,
+      enclavePublicKeyJwk: provisioned.enclavePublicKeyJwk,
+      coordinatorPublicKeyJwk: provisioned.coordinatorPublicKeyJwk,
+      enclaveAttestation: provisioned.enclaveAttestation,
+    });
+    return ledgerMachineToProvisioned(row, this.now);
   }
 
-  wakeMachine(accountId: string): Promise<ProvisionedMachine> {
-    return wakeMachineOp(this.lifecycleDeps, accountId);
+  async wakeMachine(accountId: string): Promise<ProvisionedMachine> {
+    await this.beforeMachineWake?.(accountId);
+    this.clearIdleTimer(accountId);
+    const inflight = this.wakeInFlight.get(accountId);
+    if (inflight) return inflight;
+
+    // A machine that proved it was up moments ago, with nothing queued for it and no suspension since, is used
+    // as it is. Only this gateway suspends machines, so the answer cannot have changed; if the machine has gone
+    // anyway, the request fails fast and clears this.
+    const checked = this.verifiedAwake.get(accountId);
+    if (checked !== undefined && Date.now() - checked < VERIFIED_AWAKE_MS && !this.suspending.has(accountId)) {
+      const row = this.fleetLedger.getMachine(accountId);
+      if (
+        row?.status === 'running' &&
+        row.internalUrl &&
+        this.syncedAwakeMachines.has(accountId) &&
+        this.fleetLedger.countMachineOps(accountId) === 0
+      ) {
+        this.scheduleIdleSuspendIfNeeded(accountId);
+        return ledgerMachineToProvisioned(row, this.now);
+      }
+    }
+
+    const wakeTask = (async (): Promise<ProvisionedMachine> => {
+      const began = Date.now();
+      const suspension = this.suspending.get(accountId);
+      if (suspension) await Promise.race([suspension, new Promise(resolve => setTimeout(resolve, 45_000).unref?.())]);
+      const waited = Date.now();
+      const ensured = await this.ensureMachine(accountId);
+      const found = Date.now();
+      const preCheck = this.fleetLedger.getMachine(accountId)!;
+
+      const keys = await this.gatewayKeysPromise;
+      const woke = await this.provisioner
+        .wakeMachine(ensured.machineId, {
+          ownerDid: accountId,
+          tier: preCheck.tier,
+          gatewayPrivateKey: keys.privateKey,
+          gatewayPublicKeyJwk: keys.publicKeyJwk,
+        })
+        .catch(error => {
+          // A wake that failed may still have started the machine: record it as running so it is owed a suspension.
+          this.fleetLedger.markMachineAwake(accountId);
+          throw error;
+        });
+
+      this.fleetLedger.markMachineAwake(accountId);
+      const updated = this.fleetLedger.updateMachineMetadata(accountId, {
+        internalUrl: woke.internalUrl ?? ensured.internalUrl ?? null,
+        ...(woke.enclavePublicKeyJwk ? { enclavePublicKeyJwk: woke.enclavePublicKeyJwk } : {}),
+        ...(woke.coordinatorPublicKeyJwk ? { coordinatorPublicKeyJwk: woke.coordinatorPublicKeyJwk } : {}),
+        ...(woke.enclaveAttestation ? { enclaveAttestation: woke.enclaveAttestation } : {}),
+      });
+
+      const provisionResult = ledgerMachineToProvisioned(updated, this.now);
+      const awake = Date.now();
+
+      if (!this.syncedAwakeMachines.has(accountId) || this.fleetLedger.countMachineOps(accountId) > 0) {
+        await syncStateToAwakeMachine(this, accountId, provisionResult);
+      }
+
+      const ms = Date.now() - began;
+      if (ms >= this.slowOperationMs) {
+        console.warn(
+          JSON.stringify({
+            event: 'slow_machine_wake',
+            ms,
+            suspendWaitMs: waited - began,
+            lookupMs: found - waited,
+            startMs: awake - found,
+            syncMs: Date.now() - awake,
+          }),
+        );
+      }
+      this.verifiedAwake.set(accountId, Date.now());
+      return provisionResult;
+    })();
+
+    this.wakeInFlight.set(accountId, wakeTask);
+    try {
+      return await wakeTask;
+    } finally {
+      if (this.wakeInFlight.get(accountId) === wakeTask) {
+        this.wakeInFlight.delete(accountId);
+      }
+      // Re-arm even when the wake failed: a machine that was already running
+      // must still idle out instead of staying up with no timer.
+      this.scheduleIdleSuspendIfNeeded(accountId);
+    }
   }
 
-  suspendMachine(accountId: string, options: { onlyIfIdle?: boolean } = {}): Promise<ProvisionedMachine | undefined> {
-    return suspendMachineOp(this.lifecycleDeps, accountId, options);
+  /**
+   * Suspends the recorded machine. This never provisions: a machine destroyed
+   * outside the Gateway is already idle, and the next wake recreates it.
+   */
+  async suspendMachine(
+    accountId: string,
+    options: { onlyIfIdle?: boolean } = {},
+  ): Promise<ProvisionedMachine | undefined> {
+    this.clearIdleTimer(accountId);
+    while (this.backgroundSyncs.has(accountId)) {
+      await this.backgroundSyncs.get(accountId)?.catch(() => {});
+    }
+    await this.suspending.get(accountId);
+    const row = this.fleetLedger.getMachine(accountId);
+    if (!row || row.status !== 'running') return row && ledgerMachineToProvisioned(row, this.now);
+    // Work that began while this was waiting keeps the machine: idling out is never worth a lost request.
+    if (options.onlyIfIdle && (this.inFlight.has(accountId) || this.wakeInFlight.has(accountId))) {
+      return ledgerMachineToProvisioned(row, this.now);
+    }
+    this.verifiedAwake.delete(accountId);
+    // Registered in the same step as the check above, with nothing awaited between: from here a new request
+    // sees the suspension and waits for it, ledger update included, before waking the machine again.
+    const task = (async () => {
+      const keys = await this.gatewayKeysPromise;
+      await this.provisioner.suspendMachine(row.machineId, {
+        ownerDid: accountId,
+        tier: row.tier,
+        gatewayPrivateKey: keys.privateKey,
+      });
+      this.syncedAwakeMachines.delete(accountId);
+      return ledgerMachineToProvisioned(this.fleetLedger.markMachineSuspended(accountId), this.now);
+    })();
+    const settled = task.then(
+      () => {},
+      () => {},
+    );
+    this.suspending.set(accountId, settled);
+    try {
+      return await task;
+    } finally {
+      if (this.suspending.get(accountId) === settled) this.suspending.delete(accountId);
+    }
   }
 
-  resolveOwnerEnclaveKey(
+  async resolveOwnerEnclaveKey(
     ownerDid: string,
   ): Promise<{ machineId: string; enclavePublicKeyJwk: JsonWebKey } | undefined> {
-    return resolveOwnerEnclaveKeyOp(this.lifecycleDeps, ownerDid);
+    let machine = await this.ensureMachine(ownerDid);
+    if (!machine.enclavePublicKeyJwk) {
+      machine = await this.wakeMachine(ownerDid);
+    }
+    if (!machine.enclavePublicKeyJwk) return undefined;
+    return {
+      machineId: machine.machineId,
+      enclavePublicKeyJwk: machine.enclavePublicKeyJwk,
+    };
   }
 
   storeMachineDelegatedSession(input: {
@@ -361,11 +535,11 @@ export class CloudCoordinator implements EnclaveDelegatedSessionBridge, EnclaveD
     allowedProtocols: string[];
     envelope: SealedMachineDelegatedSessionEnvelope;
   }): Promise<void> {
-    return storeSessionOp(this.lifecycleDeps, input);
+    return storeSessionOp(this, input);
   }
 
   evictMachineDelegatedSession(ownerDid: string, contextId: string): Promise<void> {
-    return evictSessionOp(this.lifecycleDeps, ownerDid, contextId);
+    return evictSessionOp(this, ownerDid, contextId);
   }
 
   executeDelegatedRead(input: {
@@ -374,57 +548,210 @@ export class CloudCoordinator implements EnclaveDelegatedSessionBridge, EnclaveD
     unsealed: SealedDelegatePayload;
     request: MachineDelegatedReadOperation;
   }): Promise<MachineDelegatedReadResult> {
-    return executeDelegatedReadOp(this.lifecycleDeps, accountId => this.wakeMachine(accountId), input);
+    return executeDelegatedReadOp(this, input);
   }
 
   toPublicMachineStatus(machine: ProvisionedMachine, row?: FleetMachineState): MachineStatusView {
     return toPublicMachineStatus(machine, row);
   }
 
-  getMachineStatus(accountId: string): Promise<MachineStatusView> {
-    return getMachineStatusOp(this.lifecycleDeps, accountId);
+  /**
+   * Returns public machine metadata and enclave attestation for `accountId`,
+   * ensuring the machine record if missing or attestation is stale, without
+   * waking a suspended container.
+   */
+  async getMachineStatus(accountId: string): Promise<MachineStatusView> {
+    let ledgerMachine = this.fleetLedger.getMachine(accountId);
+    const nowMs = Date.parse(this.now()) || Date.now();
+    const attestationStale =
+      !ledgerMachine?.enclaveAttestation || Date.parse(ledgerMachine.enclaveAttestation.expiresAt) <= nowMs + 300_000;
+    let machine: ProvisionedMachine;
+    if (!ledgerMachine || attestationStale) {
+      machine = await this.ensureMachine(accountId);
+      ledgerMachine = this.fleetLedger.getMachine(accountId)!;
+    } else {
+      machine = ledgerMachineToProvisioned(ledgerMachine, this.now);
+    }
+    return toPublicMachineStatus(machine, ledgerMachine);
   }
 
   purgeOwner(
     accountId: string,
     input: { recordIds: readonly string[]; conversationIds?: readonly string[] },
   ): { ok: true; forgottenCount: number; forgottenJobIds: string[] } {
-    return purgeOwnerOp(
-      this.lifecycleDeps,
-      {
-        jobs: this.jobs,
-        jobRunner: this.jobRunner,
-      },
-      accountId,
-      input,
-    );
+    return purgeOwnerOp(this, accountId, input);
   }
 
-  private adminDeps(): AdminMachineDeps {
+  private async drainLifecycle(accountId?: string): Promise<void> {
+    const clear = () => {
+      if (accountId) {
+        this.clearIdleTimer(accountId);
+        this.verifiedAwake.delete(accountId);
+        this.syncedAwakeMachines.delete(accountId);
+      } else {
+        for (const timer of this.idleTimers.values()) clearTimeout(timer);
+        this.idleTimers.clear();
+        this.verifiedAwake.clear();
+        this.syncedAwakeMachines.clear();
+      }
+    };
+    clear();
+    for (let round = 0; round < 4; round++) {
+      const pending = accountId
+        ? [
+            this.wakeInFlight.get(accountId),
+            this.suspending.get(accountId),
+            this.backgroundSyncs.get(accountId),
+          ].filter(Boolean)
+        : [...this.wakeInFlight.values(), ...this.suspending.values(), ...this.backgroundSyncs.values()];
+      if (pending.length === 0) break;
+      await Promise.allSettled(pending);
+    }
+    clear();
+  }
+
+  async adminListMachines() {
+    const ledgerRows = this.fleetLedger.listAllMachines();
+    const [liveMachines, liveVolumes] = await Promise.all([
+      this.provisioner.listLiveMachines?.().catch(() => null) ?? Promise.resolve(null),
+      this.provisioner.listLiveVolumes?.().catch(() => null) ?? Promise.resolve(null),
+    ]);
+
+    const liveById = new Map((liveMachines ?? []).map(m => [m.id, m]));
+    const volumeByMachineId = new Map(
+      (liveVolumes ?? []).filter(v => v.attachedMachineId).map(v => [v.attachedMachineId!, v]),
+    );
+    const matchedLiveIds = new Set<string>();
+
+    const entries: Array<{
+      machineId: string;
+      volumeId: string;
+      accountId: string | null;
+      region: string;
+      tier: string;
+      ledgerStatus: string;
+      liveState: string | null;
+      activeComputeSeconds: number;
+      activeHours: number;
+      updatedAt: string;
+      volumeSizeGb: number;
+      orphaned: boolean;
+      name?: string;
+      ownerDidHash?: string;
+    }> = ledgerRows.map(row => {
+      const live = liveById.get(row.machineId);
+      if (live) matchedLiveIds.add(live.id);
+      const vol = volumeByMachineId.get(row.machineId);
+      return {
+        machineId: row.machineId,
+        volumeId: row.volumeId,
+        accountId: row.accountId,
+        region: live?.region ?? row.region,
+        tier: row.tier,
+        ledgerStatus: row.status,
+        liveState: live?.state ?? null,
+        activeComputeSeconds: row.activeComputeSeconds,
+        activeHours: row.activeHours,
+        updatedAt: row.updatedAt,
+        volumeSizeGb: vol?.sizeGb ?? WORKER_MACHINE_SPEC.volumeGb,
+        orphaned: false,
+      };
+    });
+
+    for (const live of liveMachines ?? []) {
+      if (matchedLiveIds.has(live.id)) continue;
+      const vol = volumeByMachineId.get(live.id);
+      entries.push({
+        machineId: live.id,
+        volumeId: live.volumeId ?? vol?.id ?? '',
+        accountId: null,
+        region: live.region,
+        tier: live.tier ?? 'standard',
+        ledgerStatus: 'orphaned',
+        liveState: live.state,
+        activeComputeSeconds: 0,
+        activeHours: 0,
+        updatedAt: live.createdAt ?? this.now(),
+        volumeSizeGb: vol?.sizeGb ?? WORKER_MACHINE_SPEC.volumeGb,
+        orphaned: true,
+        ...(live.name ? { name: live.name } : {}),
+        ...(live.ownerDidHash ? { ownerDidHash: live.ownerDidHash } : {}),
+      });
+    }
+
     return {
-      fleetLedger: this.fleetLedger,
-      provisioner: this.provisioner,
-      idleTimers: this.idleTimers,
-      verifiedAwake: this.verifiedAwake,
-      syncedAwakeMachines: this.syncedAwakeMachines,
-      wakeInFlight: this.wakeInFlight,
-      suspending: this.suspending,
-      backgroundSyncs: this.backgroundSyncs,
-      clearIdleTimer: accountId => clearIdleTimer(this.lifecycleDeps, accountId),
-      now: this.now,
+      machines: entries,
+      volumes: liveVolumes ?? [],
+      controlPlaneConfigured: Boolean(this.provisioner.listLiveMachines),
     };
   }
 
-  adminListMachines() {
-    return listMachinesOp(this.fleetLedger, this.provisioner, this.now);
+  async adminDestroyMachine(machineIdOrAccountId: string, options: { deleteVolume?: boolean } = {}) {
+    const deleteVolume = options.deleteVolume ?? true;
+    const match = this.fleetLedger
+      .listAllMachines()
+      .find(m => m.machineId === machineIdOrAccountId || m.accountId === machineIdOrAccountId);
+
+    if (match) {
+      await this.drainLifecycle(match.accountId);
+      const result = this.provisioner.destroyMachine
+        ? await this.provisioner.destroyMachine(match.machineId, {
+            deleteVolumeId: deleteVolume ? match.volumeId : undefined,
+          })
+        : { machineDestroyed: false, volumeDeleted: false };
+      this.fleetLedger.deleteAccountMachine(match.accountId);
+      return { machineId: match.machineId, accountId: match.accountId, ...result };
+    }
+
+    const live = (await this.provisioner.listLiveMachines?.().catch(() => [])) ?? [];
+    const liveMatch = live.find(m => m.id === machineIdOrAccountId);
+    const result = this.provisioner.destroyMachine
+      ? await this.provisioner.destroyMachine(machineIdOrAccountId, {
+          deleteVolumeId: deleteVolume ? liveMatch?.volumeId : undefined,
+        })
+      : { machineDestroyed: false, volumeDeleted: false };
+    return { machineId: machineIdOrAccountId, accountId: null, ...result };
   }
 
-  adminDestroyMachine(machineIdOrAccountId: string, options: { deleteVolume?: boolean } = {}) {
-    return destroyMachineOp(this.adminDeps(), machineIdOrAccountId, options);
-  }
+  async adminDestroyAllMachines(options: { deleteVolumes?: boolean } = {}) {
+    const deleteVolumes = options.deleteVolumes ?? true;
+    const ledgerRows = this.fleetLedger.listAllMachines();
+    await this.drainLifecycle();
 
-  adminDestroyAllMachines(options: { deleteVolumes?: boolean } = {}) {
-    return destroyAllMachinesOp(this.adminDeps(), options);
+    const targets = new Map<string, { machineId: string; volumeId?: string }>();
+    for (const row of ledgerRows) {
+      targets.set(row.machineId, { machineId: row.machineId, volumeId: row.volumeId });
+    }
+    const liveMachines = (await this.provisioner.listLiveMachines?.().catch(() => [])) ?? [];
+    for (const m of liveMachines) {
+      const prev = targets.get(m.id);
+      targets.set(m.id, { machineId: m.id, volumeId: m.volumeId ?? prev?.volumeId });
+    }
+
+    let destroyedMachines = 0;
+    let deletedVolumes = 0;
+
+    if (this.provisioner.destroyMachine) {
+      for (const target of targets.values()) {
+        const res = await this.provisioner.destroyMachine(target.machineId, {
+          deleteVolumeId: deleteVolumes ? target.volumeId : undefined,
+        });
+        if (res.machineDestroyed) destroyedMachines += 1;
+        if (res.volumeDeleted) deletedVolumes += 1;
+      }
+    }
+
+    if (deleteVolumes && this.provisioner.listLiveVolumes && this.provisioner.deleteVolume) {
+      const remainingVols = await this.provisioner.listLiveVolumes().catch(() => []);
+      for (const vol of remainingVols) {
+        if (await this.provisioner.deleteVolume(vol.id).catch(() => false)) {
+          deletedVolumes += 1;
+        }
+      }
+    }
+
+    const clearedLedgerRows = this.fleetLedger.clearAllMachines();
+    return { destroyedMachines, deletedVolumes, clearedLedgerRows };
   }
 
   close(): Promise<void> {

@@ -103,9 +103,6 @@ async function submitAppMutation(
     if (issue) throw new MemoryMcpError(issue, 400, 'INVALID_APP_SELECTION');
   }
   if (typeof input.appId === 'string') await assertAppAccess(ctx, entry, input.appId);
-  if (name === 'app_publish' && typeof input.appId !== 'string') {
-    throw new MemoryMcpError('Choose an authorized app.', 400);
-  }
   await ctx.screenProposalSafety(JSON.stringify(input));
   const jobKind = name === 'app_build' ? 'apps.build' : 'apps.publish';
   const job = workspace.submit(entry.ownerDid, jobKind, input, key, ctx.origin(entry, effectiveScopes));

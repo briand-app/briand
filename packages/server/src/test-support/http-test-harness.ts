@@ -50,7 +50,7 @@ export function createTestBrowserClient(baseUrl: string, options: TestBrowserCli
   const did = `did:jwk:${Buffer.from(JSON.stringify(publicJwk)).toString('base64url')}`;
   const associationPromise = syntheticAccountGrant(did, {
     ...(options.owner ? { owner: options.owner } : {}),
-    ...(options.management !== undefined ? { management: options.management } : {}),
+    management: options.management ?? true,
   });
 
   const request = async (path: string, body?: unknown, headers: Record<string, string> = {}) => {
@@ -148,7 +148,7 @@ export async function createTestAppServer(options: TestAppServerOptions = {}) {
     new InferenceAuth({
       audience: options.audience ?? defaultOrigin,
       secure: options.secure ?? options.production ?? false,
-      ...(options.managementVerifier ? { managementVerifier: options.managementVerifier } : {}),
+      managementVerifier: options.managementVerifier ?? (async () => true),
     });
   const {
     auth: _auth,

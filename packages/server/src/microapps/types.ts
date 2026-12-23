@@ -112,8 +112,6 @@ export interface BuildCheckpoint {
   };
   /** Fixes asked of the model after the build check rejected its source (canonical counter). */
   sourceRepairs?: number;
-  /** Legacy alias mirrored from sourceRepairs for backward-compatible job progress display. */
-  repairs?: number;
   /** Fixes asked after multimodal visual QA rejected the rendered preview screenshots. */
   visualRepairs?: number;
   /** Fixes asked after a reply that was cut off or was not a source package. */
@@ -277,7 +275,7 @@ export function extractRequiredWrites(
 }
 
 export function sourceRepairCount(state: BuildCheckpoint): number {
-  return state.sourceRepairs ?? state.repairs ?? 0;
+  return state.sourceRepairs ?? 0;
 }
 
 export function resetBuildCheckpointPlan(
@@ -303,7 +301,6 @@ export function resetBuildCheckpointPlan(
   state.repairSource = undefined;
   state.repairDiagnostics = undefined;
   state.sourceRepairs = 0;
-  state.repairs = 0;
   state.visualRepairs = 0;
   state.formatRepairs = 0;
   state.nextRepairKind = undefined;

@@ -208,6 +208,8 @@ interface RecallTurnMemoriesInput {
   query: string;
   memoryRows: readonly BackgroundDataRecord[];
   purgeRows: readonly BackgroundDataRecord[];
+  nowIso?: string;
+  semanticLimit?: number;
   signal?: AbortSignal;
 }
 
@@ -240,7 +242,17 @@ export async function recallTurnMemories(params: RecallTurnMemoriesInput): Promi
   recalledMemories: RecalledTraceMemory[];
   recalled: MemoryContext[];
 }> {
-  const { workspace, semanticIndex, owner, query, memoryRows, purgeRows, signal } = params;
+  const {
+    workspace,
+    semanticIndex,
+    owner,
+    query,
+    memoryRows,
+    purgeRows,
+    nowIso = new Date().toISOString(),
+    semanticLimit = 12,
+    signal,
+  } = params;
   const allMemories = memoryRows.map(record =>
     normalizeMemoryRecord({ ...record.data, id: record.id } as unknown as MemoryRecord),
   );
@@ -249,7 +261,6 @@ export async function recallTurnMemories(params: RecallTurnMemoriesInput): Promi
     suppressedDigests: suppressed,
     isForgotten: id => Boolean(workspace.coordinator?.jobs?.isForgottenSource?.(owner, id)),
   });
-  const nowIso = new Date().toISOString();
   const {
     detailed: detailedRecall,
     core: coreMemories,
@@ -264,7 +275,7 @@ export async function recallTurnMemories(params: RecallTurnMemoriesInput): Promi
     alreadyResolved: true,
     nowIso,
     semanticIndex,
-    semanticLimit: 12,
+    semanticLimit,
     semanticTimeoutMs: 800,
     coreLimit: 4,
     signal,

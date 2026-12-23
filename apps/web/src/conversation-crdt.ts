@@ -28,7 +28,7 @@ import {
   type SessionMessageLike,
 } from '@briand/shared/session-crdt';
 import { sha256Hex as hash } from '@briand/shared/capability-contract';
-import { browserData, BrowserDataClient, BrowserDataError } from './enbox-client';
+import { browserData, BrowserDataClient, BrowserDataError } from './enbox';
 import { errorStatusOf as statusCode } from './error-text';
 import { BriandProtocol } from '@briand/shared/briand-protocol';
 

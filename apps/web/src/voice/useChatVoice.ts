@@ -3,7 +3,7 @@ import { ApiError, clearInferenceSessionToken, synthesizeSpeech, transcribeSpeec
 import { browserBackground } from '../background-client';
 import type { ChatSendFn } from '../chat/types';
 import type { ChatTurnController } from '../chat/useChatTurn';
-import { browserData } from '../enbox-client';
+import { browserData } from '../enbox';
 import { errorText } from '../error-text';
 import { ensureInferenceSession, retrySignInNow } from '../inference-auth';
 import type { WorkspaceSessionController } from '../shell/useWorkspaceSession';

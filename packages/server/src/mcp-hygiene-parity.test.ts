@@ -648,7 +648,7 @@ test('OAuth & connector security: management auth on mutations, single-module re
     const readGrant = chooseGrant(BRIAND_PROTOCOL_URI, 'Read');
     const mgmtGrant = chooseGrant(WORKSPACE_PROTOCOL_URI, 'Write');
 
-    const issueBrowserToken = async (grant: unknown) => {
+    const requestBrowserSession = async (grant: unknown) => {
       const challenge = await (
         await fetch(`${baseUrl}/api/auth/challenge`, {
           method: 'POST',
@@ -659,30 +659,29 @@ test('OAuth & connector security: management auth on mutations, single-module re
       const proof = await syntheticAccountProof(challenge, delegateDid, { ownerDid: owner, grant }, data =>
         signer.sign({ data }),
       );
-      const sessionRes = await fetch(`${baseUrl}/api/auth/session`, {
+      return fetch(`${baseUrl}/api/auth/session`, {
         method: 'POST',
         headers: { Origin: origin, 'Content-Type': 'application/json' },
         body: JSON.stringify(proof),
       });
-      assert.equal(sessionRes.status, 200);
-      const verified = (await sessionRes.json()) as { token: string };
-      return verified.token;
     };
 
-    const readOnlyToken = await issueBrowserToken(readGrant);
-    const mgmtToken = await issueBrowserToken(mgmtGrant);
+    const readOnlySessionRes = await requestBrowserSession(readGrant);
+    assert.equal(readOnlySessionRes.status, 401, 'legacy read-only Assistant grant cannot mint browser session');
+    const mgmtSessionRes = await requestBrowserSession(mgmtGrant);
+    assert.equal(mgmtSessionRes.status, 200);
+    const mgmtToken = ((await mgmtSessionRes.json()) as { token: string }).token;
 
     for (const [path, body] of [
-      ['/api/connectors/enroll', { clientId: 'x' }],
       [`/api/connectors/${entry.entryId}/modules/revoke`, { module: TASKS_URI }],
       [`/api/connectors/${entry.entryId}/revoke`, {}],
     ] as const) {
       const denied = await fetch(`${baseUrl}${path}`, {
         method: 'POST',
-        headers: { Origin: origin, Authorization: `Bearer ${readOnlyToken}`, 'Content-Type': 'application/json' },
+        headers: { Origin: origin, 'Content-Type': 'application/json' },
         body: JSON.stringify(body),
       });
-      assert.equal(denied.status, 403, `${path} must reject read-only session with 403`);
+      assert.equal(denied.status, 401, `${path} must reject unauthenticated requests with 401`);
     }
     // Retired connector token mint endpoint returns 404
     const retiredTokenRes = await fetch(`${baseUrl}/api/connectors/${entry.entryId}/token`, {

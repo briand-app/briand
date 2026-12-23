@@ -65,6 +65,8 @@ export function WorkspaceViews({ app }: { app: WorkspaceAppState }) {
             key={ownerDid}
             connected={session.dataConnected}
             ownerDid={ownerDid}
+            jobs={data.backgroundWork.jobs}
+            onReloadJobs={data.backgroundWork.reload}
             onConnect={onConnect}
             onOpenSettings={() => nav.navigate('settings')}
           />
@@ -80,6 +82,7 @@ export function WorkspaceViews({ app }: { app: WorkspaceAppState }) {
             initializing={session.browser.phase === 'initializing'}
             connected={session.dataConnected}
             ownerDid={ownerDid}
+            backgroundWork={data.backgroundWork}
             onConnect={onConnect}
             onBack={() => nav.openActivity()}
             onApps={() => nav.setWorkspaceView('apps')}

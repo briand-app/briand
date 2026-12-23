@@ -102,7 +102,8 @@ export class BackgroundSyncService {
         : {}),
       provenance: {
         ...(isRecord(raw.memory.provenance) ? raw.memory.provenance : {}),
-        spiffeId: context.lease.job.origin?.actorId ?? 'background',
+        actorId: context.lease.job.origin?.actorId ?? 'background',
+        originClass: 'agent',
         recordedAt: createdAt,
       },
     } as any);
@@ -162,7 +163,6 @@ export class BackgroundSyncService {
     const externalId = rawExternalId;
     const actorScope = context.lease.job.origin?.actorId ?? 'site';
     const key = hash(`${actorScope}\0${source}\0${externalId}`);
-    const legacyKey = hash(`${source}\0${externalId}`);
     const createdAt = context.lease.job.createdAt;
     const title = `[${source === 'chatgpt' ? 'ChatGPT' : source === 'claude' ? 'Claude' : 'MCP'}] ${String(session.title || 'Conversation').slice(0, 140)}`;
     const checkpoint: {
@@ -178,21 +178,13 @@ export class BackgroundSyncService {
         context,
       );
       const scopedMatch = allConversations.filter(record => record.data.logicalId === `external-${key}`);
-      const legacyMatch = scopedMatch.length
-        ? scopedMatch
-        : allConversations.filter(
-            record =>
-              (record.data.logicalId === `external-${legacyKey}` ||
-                (record.data.externalSource === source && record.data.externalId === externalId)) &&
-              (!record.data.externalActorId || record.data.externalActorId === actorScope),
-          );
-      if (legacyMatch.length > 1)
+      if (scopedMatch.length > 1)
         throw new JobExecutionError(
           'CONVERSATION_SYNC_CONFLICT',
           'Multiple records claim this external conversation.',
           false,
         );
-      if (legacyMatch[0]) checkpoint.conversationId = legacyMatch[0].id;
+      if (scopedMatch[0]) checkpoint.conversationId = scopedMatch[0].id;
       else {
         const created = await this.workspace.data(
           owner,
@@ -240,7 +232,6 @@ export class BackgroundSyncService {
       const message = boundedMessages[index];
       const sourceMessageId = message.id || hash(`${index}\0${message.role}\0${message.content}`);
       const logicalId = `external-message-${hash(`${key}\0${sourceMessageId}`)}`;
-      const legacyLogicalId = `external-message-${hash(`${legacyKey}\0${sourceMessageId}`)}`;
       if (seenLogicalIds.has(logicalId)) {
         duplicateCount += 1;
         continue;
@@ -252,9 +243,7 @@ export class BackgroundSyncService {
         duplicateCount += 1;
         continue;
       }
-      const found = existing.find(
-        record => record.data.logicalId === logicalId || record.data.logicalId === legacyLogicalId,
-      );
+      const found = existing.find(record => record.data.logicalId === logicalId);
       if (found && suppressed.has(await purgeTargetDigest('message', found.id))) continue;
       const operationId = `external-message:${hash(`${key}\0${sourceMessageId}\0${found?.dataCid ?? ''}\0${contentHash}`)}`;
       let messageId = found?.id;

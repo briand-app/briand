@@ -12,7 +12,6 @@ export const BACKGROUND_JOB_KINDS = [
   'memory.propose',
   'memory.dream',
   'routine.run',
-  'records.read',
   'module.access',
 ] as const;
 export type BackgroundJobKind = (typeof BACKGROUND_JOB_KINDS)[number];

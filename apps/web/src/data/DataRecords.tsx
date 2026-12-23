@@ -7,7 +7,7 @@ import { appPathParent } from '@briand/shared/personal-apps';
 import { moduleParentSetup } from '@briand/shared/module-directory';
 import { isRecord, type ProtocolDetail } from '@briand/shared/record-schema';
 import { browserAttachments } from '../attachment-store';
-import { browserProtocols } from '../enbox-client';
+import { browserProtocols } from '../enbox';
 import { backgroundApi, browserBackground, useBackgroundConnection } from '../background-client';
 import { plural, recordFacts, recordTitle, typeLabel } from '@briand/shared/record-display';
 import './records.css';

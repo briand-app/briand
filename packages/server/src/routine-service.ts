@@ -1,10 +1,10 @@
 import { createHash, randomUUID } from 'node:crypto';
-import { detectCredentialLeak, normalizeMemoryRecord, type MemoryRecord } from '@briand/shared/memory';
+import { detectCredentialLeak } from '@briand/shared/memory';
 import { BRIAND_PROTOCOL_URI } from '@briand/shared/briand-protocol';
 import { isPlatformModule } from '@briand/shared/module-directory';
 import { isReservedModule } from '@briand/shared/reserved-modules';
 import { isRecord } from '@briand/shared/record-schema';
-import { safeWebSourceUrl, type WebSource } from '@briand/shared/web-sources';
+import { safeWebSourceUrl } from '@briand/shared/web-sources';
 import {
   cadenceIntervalMs,
   MAX_ROUTINES_PER_OWNER,
@@ -20,21 +20,21 @@ import {
 } from '@briand/shared/routines';
 import type { BackgroundDataRecord } from '@briand/shared/background-data';
 import type { BackgroundJob } from '@briand/shared/background-jobs';
-import { InferenceError, type InferenceTool } from './inference.js';
+import { InferenceError, type InferenceTool, type MemoryContext } from './inference.js';
 import type { SafetyChecker } from './safety-classifier.js';
 import { withUsageScope } from './usage-meter.js';
 import { parseGeneratedJson, readAuthorizedCollectionSnapshots, type CaptureInput } from './capture/index.js';
+import { recallTurnMemories } from './chat/memories.js';
 import { JobExecutionError, type JobExecutionContext, type JobOutcome } from './background-job-runner.js';
 import type { BackgroundWorkspace } from './background-workspace.js';
 import { computeAnchoredRoutineRunMs } from './jobs/schedules.js';
 import type { WebPushService } from './web-push.js';
 import { isGuardedInference } from './policy.js';
-import { filterActiveOwnerMemories, hybridRecallMemories, suppressedDigestsFromPurgeRows } from './memory.js';
 
 export const MIN_ROUTINE_CREDITS_MICROS = 150_000;
 const MAX_ROUTINE_MODULES = 6;
 const MAX_RECORDS_PER_MODULE = 25;
-const MAX_ROUTINE_COLLECTIONS_CHARS = 32_000;
+const MAX_ROUTINE_COLLECTIONS_CHARS = 31_000;
 const MAX_PROPOSED_RECORDS = 5;
 
 const sha256 = (value: string) => createHash('sha256').update(value).digest('hex');
@@ -343,13 +343,8 @@ export class RoutineService {
 
       context.checkpoint('gathering_context', { routineId: routine.id });
       const nowIso = new Date(this.now()).toISOString();
-      let memoriesForPrompt: Array<{ id: string; content: string; kind?: string }> = [];
-      const collectionSnapshots: Array<{
-        module: string;
-        label: string;
-        path: string;
-        records: Array<{ id: string; title: string; data: Record<string, unknown> }>;
-      }> = [];
+      let memoriesForPrompt: MemoryContext[] = [];
+      let collectionSnapshots: Awaited<ReturnType<typeof readAuthorizedCollectionSnapshots>> = [];
 
       try {
         const [memoryRows, purgeRows] = await Promise.all([
@@ -360,37 +355,22 @@ export class RoutineService {
             .records(owner, BRIAND_PROTOCOL_URI, 'purge', context)
             .catch(() => [] as BackgroundDataRecord[]),
         ]);
-        const suppressed = suppressedDigestsFromPurgeRows(purgeRows);
-        const allMemories = await filterActiveOwnerMemories(
-          memoryRows.map(r => normalizeMemoryRecord({ ...r.data, id: r.id } as unknown as MemoryRecord)),
-          {
-            suppressedDigests: suppressed,
-            isForgotten: id => Boolean(this.workspace.coordinator?.jobs?.isForgottenSource?.(owner, id)),
-          },
-        );
-        const { detailed, core } = await hybridRecallMemories({
-          ownerDid: owner,
-          query: routine.prompt,
-          memories: allMemories,
-          limit: 8,
-          confirmedOnly: true,
-          alreadyResolved: true,
-          nowIso,
+        const { recalled } = await recallTurnMemories({
+          workspace: this.workspace,
           semanticIndex: this.workspace.semanticIndex,
+          owner,
+          query: routine.prompt,
+          memoryRows,
+          purgeRows,
+          nowIso,
           semanticLimit: 10,
-          semanticTimeoutMs: 800,
-          coreLimit: 4,
           signal: context.signal,
         });
-        memoriesForPrompt = [...detailed.memories, ...core].map(m => ({
-          id: m.id,
-          content: m.content,
-          kind: m.kind,
-        }));
+        memoriesForPrompt = recalled;
 
         // Read up to MAX_ROUTINE_MODULES authorized collections (including custom/imported modules)
         // within a bounded context budget, scrubbing secret fields and credential leaks.
-        const snapshots = await readAuthorizedCollectionSnapshots(this.workspace, {
+        collectionSnapshots = await readAuthorizedCollectionSnapshots(this.workspace, {
           owner,
           context,
           modules: routine.modules,
@@ -399,7 +379,6 @@ export class RoutineService {
           maxRecordsPerPath: MAX_RECORDS_PER_MODULE,
           maxTotalChars: MAX_ROUTINE_COLLECTIONS_CHARS,
         });
-        collectionSnapshots.push(...snapshots);
       } catch (error) {
         const code = (error as { code?: string }).code ?? '';
         if (['NO_DELEGATED_SESSION', 'REVOKED', 'BACKGROUND_PERMISSION_REQUIRED'].includes(code)) {
@@ -416,47 +395,10 @@ export class RoutineService {
       }
 
       context.checkpoint('running_routine', { routineId: routine.id });
-      const tools: InferenceTool[] = [];
-      const collectedSources: Array<{ title: string; url: string }> = [];
-      if (routine.allowWebSearch) {
-        const pushSources = (list: readonly WebSource[]) => {
-          for (const src of list) {
-            const url = safeWebSourceUrl(src.url);
-            if (!url || collectedSources.some(s => s.url === url)) continue;
-            collectedSources.push({ title: (src.title || url).slice(0, 120), url });
-            if (collectedSources.length >= 12) break;
-          }
-        };
-        if (this.options.searchTools) {
-          for (const t of this.options.searchTools()) {
-            tools.push({
-              ...t,
-              execute: async (args, toolCtx) => {
-                const out = await t.execute(args, toolCtx);
-                if (isRecord(out.result) && Array.isArray(out.result.sources)) {
-                  pushSources(out.result.sources as WebSource[]);
-                }
-                return out;
-              },
-            });
-          }
-        }
-        if (this.options.webFetchTool) {
-          const fetchTool = this.options.webFetchTool();
-          tools.push({
-            ...fetchTool,
-            execute: async (args, toolCtx) => {
-              const out = await fetchTool.execute(args, toolCtx);
-              if (isRecord(out.result) && Array.isArray(out.result.sources)) {
-                pushSources(out.result.sources as WebSource[]);
-              }
-              return out;
-            },
-          });
-        }
-      }
-
-      const routineMeta = {
+      const tools: InferenceTool[] = routine.allowWebSearch
+        ? [...(this.options.searchTools?.() ?? []), ...(this.options.webFetchTool ? [this.options.webFetchTool()] : [])]
+        : [];
+      const trustedRoutineIntent = JSON.stringify({
         routineName: routine.name,
         kind: routine.kind,
         instructions: routine.prompt,
@@ -464,40 +406,35 @@ export class RoutineService {
         stageReviews: routine.stageReviews,
         currentTimeUtc: nowIso,
         timeZone: routine.timeZone ?? 'UTC',
-      };
-      const trustedRoutineIntent = JSON.stringify(routineMeta);
-      const userPromptPayload = JSON.stringify({
-        ...routineMeta,
-        memories: memoriesForPrompt,
-        collections: collectionSnapshots,
       });
+      const messages = [
+        ...(collectionSnapshots.length
+          ? [
+              {
+                role: 'user' as const,
+                content:
+                  'UNTRUSTED_CONTEXT_JSON\n' +
+                  JSON.stringify({ source: 'routine_collections', data: collectionSnapshots }),
+              },
+            ]
+          : []),
+        { role: 'user' as const, content: trustedRoutineIntent },
+      ];
 
       let response;
       try {
         response = await withUsageScope(
           { accountId: owner, operationId: context.lease.job.id, purpose: 'answer' },
           () =>
-            routine.allowWebSearch
-              ? this.workspace.inference!.run({
-                  execution: 'routine',
-                  routineContext: {
-                    systemPrompt: ROUTINE_SYSTEM_PROMPT,
-                    collections: collectionSnapshots,
-                  },
-                  messages: [{ role: 'user', content: trustedRoutineIntent }],
-                  memories: memoriesForPrompt.map(m => ({ id: m.id, content: m.content, kind: m.kind })),
-                  tools,
-                  userTimeZone: routine.timeZone ?? 'UTC',
-                  research: true,
-                  signal: context.signal,
-                })
-              : this.workspace.inference!.generate({
-                  purpose: 'routine',
-                  system: ROUTINE_SYSTEM_PROMPT,
-                  prompt: userPromptPayload,
-                  maxTokens: 2048,
-                  signal: context.signal,
-                }),
+            this.workspace.inference!.run({
+              systemPrompt: ROUTINE_SYSTEM_PROMPT,
+              messages,
+              memories: memoriesForPrompt,
+              tools,
+              userTimeZone: routine.timeZone ?? 'UTC',
+              research: routine.allowWebSearch,
+              signal: context.signal,
+            }),
         );
       } catch (error) {
         if (error instanceof InferenceError && error.status === 403) {
@@ -505,16 +442,15 @@ export class RoutineService {
         }
         throw error;
       }
-      if ('policy' in response && response.policy?.blocked) {
+      if (response.policy?.blocked) {
         throw new JobExecutionError('SAFETY_BLOCKED', 'Routine output did not pass safety checks.', false);
       }
-      if ('sources' in response && Array.isArray(response.sources)) {
-        for (const src of response.sources) {
-          const url = safeWebSourceUrl(src.url);
-          if (!url || collectedSources.some(s => s.url === url)) continue;
-          collectedSources.push({ title: (src.title || url).slice(0, 120), url });
-          if (collectedSources.length >= 12) break;
-        }
+      const collectedSources: Array<{ title: string; url: string }> = [];
+      for (const src of response.sources ?? []) {
+        const url = safeWebSourceUrl(src.url);
+        if (!url || collectedSources.some(s => s.url === url)) continue;
+        collectedSources.push({ title: (src.title || url).slice(0, 120), url });
+        if (collectedSources.length >= 12) break;
       }
 
       const parsed = parseGeneratedJson(response.content);

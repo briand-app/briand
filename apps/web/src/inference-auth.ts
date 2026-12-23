@@ -3,7 +3,6 @@ import { DwnInterface } from '@enbox/agent';
 import { toBase64Url } from '@briand/shared/capability-contract';
 import { WORKSPACE_PROTOCOL_URI } from '@briand/shared/workspace-protocol';
 import {
-  ACCOUNT_GRANT_PROTOCOL,
   accountGrantDigest,
   inferenceChallengeBytes,
   type InferenceChallenge,
@@ -55,11 +54,7 @@ function assertChallenge(value: unknown): asserts value is InferenceChallenge {
 }
 /** Uses the existing browser KMS and one existing public signed grant. No new
  * wallet prompt or private/decryption-key export is involved. */
-export async function signInferenceChallenge(
-  enbox: Enbox,
-  value: unknown,
-  requireManagement = false,
-): Promise<InferenceProof> {
+export async function signInferenceChallenge(enbox: Enbox, value: unknown): Promise<InferenceProof> {
   assertChallenge(value);
   const challenge = { id: value.id, nonce: value.nonce, audience: value.audience, expiresAt: value.expiresAt };
   const delegateDid = enbox.delegateDid;
@@ -76,15 +71,7 @@ export async function signInferenceChallenge(
       forceRefresh: true,
     });
   } catch {
-    if (requireManagement) throw new Error('Renew your wallet access to enable workspace controls.');
-    selected = await enbox.agent.permissions.getPermissionForRequest({
-      connectedDid: ownerDid,
-      delegateDid,
-      delegate: true,
-      messageType: DwnInterface.RecordsRead,
-      module: ACCOUNT_GRANT_PROTOCOL,
-      forceRefresh: true,
-    });
+    throw new Error('Renew your wallet access to enable workspace controls.');
   }
   const message = selected.message;
   if (message.authorization.authorDelegatedGrant || message.encryption || message.attestation)
@@ -117,14 +104,12 @@ function json<T>(path: string, body?: unknown): Promise<T> {
 }
 export async function ensureInferenceSession(
   enbox: Enbox,
-  requireManagement = false,
 ): Promise<Extract<InferenceSessionStatus, { authenticated: true }>> {
   const delegateDid = enbox.delegateDid;
   const ownerDid = enbox.connectedDid;
   if (!delegateDid) throw new Error('Connect your Enbox wallet first.');
   if (signing?.delegateDid === delegateDid && signing.ownerDid === ownerDid) {
-    const pending = await signing.operation;
-    if (!requireManagement || pending.canManageWorkspace) return pending;
+    return signing.operation;
   }
   // Badge, connector and activity polls share one failed attempt. An unavailable
   // DWN must not turn each poll into another challenge/proof and 401 cascade.
@@ -140,7 +125,7 @@ export async function ensureInferenceSession(
       current.authenticated &&
       current.principal === delegateDid &&
       current.ownerDid === ownerDid &&
-      (!requireManagement || current.canManageWorkspace) &&
+      current.canManageWorkspace &&
       Date.parse(current.expiresAt) > Date.now()
     ) {
       cachedSession = current;
@@ -148,7 +133,7 @@ export async function ensureInferenceSession(
     }
     clearInferenceSessionToken();
     const challenge = await json<InferenceChallenge>('/auth/challenge', {});
-    const proof = await signInferenceChallenge(enbox, challenge, requireManagement);
+    const proof = await signInferenceChallenge(enbox, challenge);
     const session = await json<InferenceSessionStatus>('/auth/session', proof);
     if (!session.authenticated || session.principal !== delegateDid || session.ownerDid !== ownerDid)
       throw new Error('Wallet session changed. Please reconnect your Enbox wallet.');
@@ -173,7 +158,6 @@ export async function ensureInferenceSession(
 
 export async function ensureGatewaySession(
   enbox: Enbox,
-  options: { requireManagement?: boolean } = {},
 ): Promise<Extract<InferenceSessionStatus, { authenticated: true }>> {
   const delegateDid = enbox.delegateDid;
   const ownerDid = enbox.connectedDid;
@@ -181,10 +165,10 @@ export async function ensureGatewaySession(
     cachedSession &&
     cachedSession.principal === delegateDid &&
     cachedSession.ownerDid === ownerDid &&
-    (!options.requireManagement || cachedSession.canManageWorkspace === true) &&
+    cachedSession.canManageWorkspace === true &&
     Date.parse(cachedSession.expiresAt) > Date.now() + 30_000
   ) {
     return cachedSession;
   }
-  return ensureInferenceSession(enbox, options.requireManagement);
+  return ensureInferenceSession(enbox);
 }

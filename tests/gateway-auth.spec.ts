@@ -28,7 +28,7 @@ export const retrySignInNow=()=>{};
       const { browserEnclave } = await import(enclaveModule);
       return Promise.allSettled([
         gatewayApi('/connectors'),
-        gatewayApi('/connectors/enroll', { method: 'POST', body: '{}' }),
+        gatewayApi('/connectors/test/revoke', { method: 'POST', body: '{}' }),
         browserEnclave.getMachineStatus(),
       ]).then(values =>
         values.map(value => (value.status === 'rejected' ? value.reason.message : 'unexpected success')),

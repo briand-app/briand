@@ -7,7 +7,7 @@ import { MAX_APP_BUILD_BYTES, type AppBuildPackage } from '@briand/shared/app-ar
 import { executeCodeLocally, type CodeSandboxInput } from './code-sandbox.js';
 import { readRawBody, sendJsonResponse } from './internal-http.js';
 import { MicroAppArtifactStore, MicroAppBuildError } from './microapp-artifacts.js';
-import { WorkerSandboxManager, WorkerSandboxSecurityError } from './worker-sandbox.js';
+import { WorkerSandboxSecurityError } from './worker-sandbox.js';
 
 const MAX_CODE_SANDBOX_REQ_BYTES = 12 * 1024 * 1024;
 
@@ -22,13 +22,9 @@ export async function startBuilderServer(env: NodeJS.ProcessEnv = process.env, o
 
   const ownsRootDir = !options?.rootDir;
   const rootDir = options?.rootDir ?? (await mkdtemp(join(tmpdir(), 'briand-builder-')));
-  const sandbox = new WorkerSandboxManager({
-    lotsBaseDir: join(rootDir, 'lots'),
-    useBwrap: false,
-  });
   const store = new MicroAppArtifactStore({
     rootDir: join(rootDir, 'apps'),
-    sandbox,
+    useBwrap: false,
     capturePreviews: env.ENBOX_CAPTURE_PREVIEWS !== 'false',
     ephemeralArtifacts: true,
   });

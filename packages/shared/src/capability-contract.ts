@@ -1,17 +1,8 @@
 /**
- * SPIFFE/SPIRE-inspired connector registration entries, actor provenance,
+ * Connector registration entries, actor provenance,
  * machine-enclave session sealing, and shared WebCrypto primitives.
- *
- * Trust Hierarchy:
- * - Trust domain: `enbox.id`
- * - Coordinator SPIFFE IDs: `spiffe://enbox.id/owner/<hash>/coordinator/<id>`
- * - Connector SPIFFE IDs: `spiffe://enbox.id/owner/<hash>/connector/<clientId>`
  */
 
-const SPIFFE_TRUST_DOMAIN = 'enbox.id';
-
-const WORKLOAD_KINDS = ['worker', 'coordinator', 'connector'] as const;
-type WorkloadKind = (typeof WORKLOAD_KINDS)[number];
 export const ACTOR_ORIGIN_CLASSES = ['user', 'tool', 'external', 'agent'] as const;
 export type ActorOriginClass = (typeof ACTOR_ORIGIN_CLASSES)[number];
 export type ConnectorMemoryScope = 'fact' | 'preference' | 'decision' | 'constraint' | 'session' | '*';
@@ -26,18 +17,15 @@ export const DEFAULT_CONNECTOR_MEMORY_SCOPES: readonly ConnectorMemoryScope[] = 
 
 const CONNECTOR_CLIENT_ID_PATTERN = /^[a-z0-9][a-z0-9._-]{0,63}$/;
 
-export interface SpiffeActorProvenance {
-  spiffeId: string;
-  workloadKind: WorkloadKind;
+export interface ActorProvenance {
+  actorId: string;
   originClass: ActorOriginClass;
-  parentSpiffeId?: string;
   registrationEntryId?: string;
   grantGeneration?: number;
   clientId?: string;
   displayName?: string;
   verifiedOrigin?: string;
-  taintLabels?: string[];
-  recordedAt: string;
+  recordedAt?: string;
 }
 
 export async function sha256Hex(value: string | Uint8Array | undefined): Promise<string> {
@@ -49,51 +37,19 @@ export async function sha256Hex(value: string | Uint8Array | undefined): Promise
 
 export async function ownerDidHash(ownerDid: string): Promise<string> {
   if (typeof ownerDid !== 'string' || !ownerDid.startsWith('did:')) {
-    throw new Error('Invalid owner DID for SPIFFE provenance.');
+    throw new Error('Invalid owner DID.');
   }
   return sha256Hex(ownerDid);
 }
 
-const SPIFFE_ACTOR_ID_PATTERN = new RegExp(
-  `^spiffe://${SPIFFE_TRUST_DOMAIN.replace(/\./g, '\\.')}/owner/([a-f0-9]{6,64})/(worker|coordinator|connector)/([a-zA-Z0-9][a-zA-Z0-9._-]{0,63})$`,
-);
-
-export function validateSpiffeActorProvenance(value: unknown): { valid: boolean; reason?: string } {
-  if (!value || typeof value !== 'object' || Array.isArray(value)) {
-    return { valid: false, reason: 'Provenance must be an object.' };
-  }
-  const prov = value as Partial<SpiffeActorProvenance>;
-  const match = typeof prov.spiffeId === 'string' ? SPIFFE_ACTOR_ID_PATTERN.exec(prov.spiffeId) : null;
-  if (!match || match[3].includes('..')) {
-    return {
-      valid: false,
-      reason: `Provenance spiffeId must be a valid actor ID in trust domain "${SPIFFE_TRUST_DOMAIN}".`,
-    };
-  }
-  if (!(WORKLOAD_KINDS as readonly string[]).includes(String(prov.workloadKind))) {
-    return { valid: false, reason: 'Invalid provenance workloadKind.' };
-  }
-  if (match[2] !== prov.workloadKind) {
-    return { valid: false, reason: 'Provenance spiffeId workload segment must match workloadKind.' };
-  }
-  if (!(ACTOR_ORIGIN_CLASSES as readonly string[]).includes(String(prov.originClass))) {
-    return { valid: false, reason: 'Invalid provenance originClass.' };
-  }
-  if (typeof prov.recordedAt !== 'string' || !Number.isFinite(Date.parse(prov.recordedAt))) {
-    return { valid: false, reason: 'Invalid provenance recordedAt timestamp.' };
-  }
-  return { valid: true };
-}
-
 /**
- * SPIRE-style Registration Entry binding an external MCP Connector (`claude-code`,
- * `codex`, `cursor`, OAuth 2.1 client, etc.) to a scoped `spiffe://enbox.id` identity,
+ * Registration entry binding an external MCP Connector (`claude-code`,
+ * `codex`, `cursor`, OAuth 2.1 client, etc.) to a scoped connector identity,
  * allowed protocol/memory scopes, and revocable `grantGeneration`.
  */
 export interface ConnectorRegistrationEntry {
   entryId: string;
   ownerDid: string;
-  parentSpiffeId: string;
   spiffeId: string;
   clientId: string;
   displayName: string;
@@ -128,16 +84,10 @@ export function assertValidConnectorClientId(clientId: string): string {
   return clientId;
 }
 
-export function buildCoordinatorSpiffeId(ownerHash: string, coordinatorId = 'coordinator'): string {
-  if (!/^[a-f0-9]{16,64}$/.test(ownerHash)) throw new Error('Invalid owner hash for SPIFFE ID.');
-  if (!/^[a-z0-9_-]{1,64}$/i.test(coordinatorId)) throw new Error('Invalid coordinator ID for SPIFFE ID.');
-  return `spiffe://${SPIFFE_TRUST_DOMAIN}/owner/${ownerHash}/coordinator/${coordinatorId}`;
-}
-
 export function buildConnectorSpiffeId(ownerHash: string, clientId: string): string {
-  if (!/^[a-f0-9]{16,64}$/.test(ownerHash)) throw new Error('Invalid owner hash for SPIFFE ID.');
+  if (!/^[a-f0-9]{16,64}$/.test(ownerHash)) throw new Error('Invalid owner hash for connector ID.');
   const validClient = assertValidConnectorClientId(clientId);
-  return `spiffe://${SPIFFE_TRUST_DOMAIN}/owner/${ownerHash}/connector/${validClient}`;
+  return `spiffe://enbox.id/owner/${ownerHash}/connector/${validClient}`;
 }
 
 export function toBase64Url(bytes: Uint8Array): string {

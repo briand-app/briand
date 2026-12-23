@@ -2,7 +2,7 @@ import { useCallback, useEffect, useRef, useState, useSyncExternalStore } from '
 import type { AccountOverviewResponse } from '@briand/shared/account-overview';
 import { API_BASE, api, type RedeemEntitlementsResponse } from '../api';
 import { browserBackground } from '../background-client';
-import { browserData } from '../enbox-client';
+import { browserData } from '../enbox';
 import { errorText } from '../error-text';
 import { ensureInferenceSession, retrySignInNow } from '../inference-auth';
 import {
@@ -25,7 +25,7 @@ import {
   redeemInviteForBriand,
   retryPendingBriandTokens,
   setPendingInviteCode,
-} from '../mint-client';
+} from '../mint';
 import { setStarterHandoffToken } from '../wallet-approval';
 import type { OnboardingConnectIntent } from './types';
 

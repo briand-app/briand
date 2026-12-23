@@ -28,6 +28,7 @@ import {
 import { findDirectoryBundle } from '../browser-protocols';
 import { JobAccessPrompt, waitsForWallet } from '../inbox/JobAccessCard';
 import {
+  deriveUndoStatus,
   refreshSharedReceipts,
   submitTrackedUndo,
   useSharedApps,
@@ -287,36 +288,20 @@ export function InlineSaveReceipt({
           candidate && candidate.module === summary.module && (!summary.path || candidate.path === summary.path)
             ? candidate
             : undefined;
-        const undoJob = undoJobByOpId.get(summary.operationId);
-        const tracked = trackedUndo.get(summary.operationId);
-        const isUndone = Boolean(verifiedReceipt?.undoneAt) || undoJob?.status === 'succeeded';
-        const waitingJob =
-          !isUndone &&
-          undoJob &&
-          (undoJob.status === 'waiting_permission' ||
-            undoJob.status === 'waiting_review' ||
-            undoJob.status === 'waiting_configuration')
-            ? undoJob
-            : undefined;
-        const undoCancelled = !isUndone && undoJob?.status === 'cancelled';
-        const undoFailure =
-          !isUndone && undoJob?.status === 'failed' ? undoJob.error?.message || 'Could not undo this item.' : undefined;
-        const isUndoing =
-          !isUndone &&
-          !waitingJob &&
-          !undoCancelled &&
-          !undoFailure &&
-          Boolean((undoJob && (undoJob.status === 'queued' || undoJob.status === 'running')) || (tracked && !undoJob));
+        const undo = deriveUndoStatus(
+          Boolean(verifiedReceipt?.undoneAt),
+          trackedUndo.get(summary.operationId),
+          undoJobByOpId.get(summary.operationId),
+        );
         return {
           summary,
           receipt: verifiedReceipt,
-          tracked,
-          undoJob,
-          waitingJob,
-          undoCancelled,
-          isUndone,
-          isUndoing,
-          undoFailure,
+          undoJob: undo.job,
+          waitingJob: undo.waitingJob,
+          undoCancelled: undo.cancelled,
+          isUndone: undo.done,
+          isUndoing: undo.running,
+          undoFailure: undo.failure,
         };
       }),
     [summaries, receiptByOpId, undoJobByOpId, trackedUndo],
@@ -368,30 +353,7 @@ export function InlineSaveReceipt({
     });
   }, [eligibleForIdeas, savedItems, apps]);
 
-  if (!modules.length) return null;
-
-  // Legacy single-line fallback for historical messages that only carry savedModules.
-  if (!hasSummaries) {
-    return (
-      <div className="inline-save-receipt is-legacy" role="status">
-        <span className="inline-save-receipt-label">
-          <Check size={13} aria-hidden="true" />
-          <span>Saved to</span>
-        </span>
-        <span className="inline-save-receipt-pills">
-          {modules.map(uri => (
-            <button key={uri} type="button" className="inline-save-pill" onClick={() => onOpenModule(uri)}>
-              <Database size={12} aria-hidden="true" />
-              <span>{collectionLabel(uri)}</span>
-            </button>
-          ))}
-        </span>
-        <button type="button" className="text-button inline-save-view" onClick={() => onOpenModule(modules[0]!)}>
-          View saved records
-        </button>
-      </div>
-    );
-  }
+  if (!hasSummaries || !modules.length) return null;
 
   const formatCount = (count: number) => (isAtCap ? `${count}+` : String(count));
 

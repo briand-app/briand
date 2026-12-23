@@ -7,7 +7,7 @@ import type { EnboxRpc } from '@enbox/dwn-clients';
 import type { EnclaveAttestationProvider } from '@briand/shared/enclave-attestation';
 import { signGatewayToMachineHeaders } from './gateway-machine-auth.js';
 import {
-  DEFAULT_WORKER_MACHINE_SPEC,
+  WORKER_MACHINE_SPEC,
   type EnsureMachineInput,
   type MachineProvisioner,
   type ProvisionedMachine,
@@ -113,15 +113,14 @@ export class LocalWorkerMachineProvisioner implements MachineProvisioner {
     if (pendingEnsure) {
       await pendingEnsure;
     }
-    const spec = DEFAULT_WORKER_MACHINE_SPEC;
     const tier = input.tier ?? 'standard';
     const existingMachineId = this.byOwnerDid.get(ownerDid);
     if (existingMachineId && this.byMachineId.has(existingMachineId)) {
       const existing = this.byMachineId.get(existingMachineId)!;
       existing.tier = tier;
-      existing.machine.vcpus = Math.max(2, spec.cpus);
-      existing.machine.memoryMb = Math.max(2048, spec.memoryMb);
-      existing.machine.volumeGb = Math.max(2, spec.volumeGb);
+      existing.machine.vcpus = WORKER_MACHINE_SPEC.cpus;
+      existing.machine.memoryMb = WORKER_MACHINE_SPEC.memoryMb;
+      existing.machine.volumeGb = WORKER_MACHINE_SPEC.volumeGb;
       if (input.gatewayPublicKeyJwk) existing.gatewayPublicKeyJwk = input.gatewayPublicKeyJwk;
       const nowMs = Date.parse(this.now()) || Date.now();
       const attExpiresMs = existing.machine.enclaveAttestation
@@ -158,9 +157,9 @@ export class LocalWorkerMachineProvisioner implements MachineProvisioner {
         volumeId,
         region: this.region,
         state: 'suspended',
-        vcpus: Math.max(2, spec.cpus),
-        memoryMb: Math.max(2048, spec.memoryMb),
-        volumeGb: Math.max(2, spec.volumeGb),
+        vcpus: WORKER_MACHINE_SPEC.cpus,
+        memoryMb: WORKER_MACHINE_SPEC.memoryMb,
+        volumeGb: WORKER_MACHINE_SPEC.volumeGb,
         enclavePublicKeyJwk: publicKeys.enclavePublicKeyJwk,
         coordinatorPublicKeyJwk: publicKeys.coordinatorPublicKeyJwk,
         enclaveAttestation,

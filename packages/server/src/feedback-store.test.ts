@@ -159,7 +159,7 @@ test('FeedbackStore persists to remote HTTP R2 endpoint and integrates with /api
   const keys = generateKeyPairSync('ed25519');
   const publicJwk = keys.publicKey.export({ format: 'jwk' });
   const did = 'did:jwk:' + Buffer.from(JSON.stringify(publicJwk)).toString('base64url');
-  const association = await syntheticAccountGrant(did);
+  const association = await syntheticAccountGrant(did, { management: true });
   const auth = new InferenceAuth({
     audience: 'http://127.0.0.1:3001',
     managementVerifier: async () => true,

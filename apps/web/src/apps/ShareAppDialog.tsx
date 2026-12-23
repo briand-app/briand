@@ -54,25 +54,46 @@ export function useShareAppDialog(ownerDid: string | undefined, apps: readonly P
   return { sharingApp, openShare, closeShare };
 }
 
+export function PublishedAppLinks({
+  url,
+  canShare,
+  hasNewerDraft = false,
+  onShare,
+}: {
+  url?: string;
+  canShare: boolean;
+  hasNewerDraft?: boolean;
+  onShare(): void;
+}) {
+  return (
+    <>
+      {url && (
+        <a className="button primary" href={url} target="_blank" rel="noopener noreferrer">
+          Open app <ExternalLink size={14} />
+        </a>
+      )}
+      {canShare && (
+        <button type="button" className="button secondary" onClick={onShare}>
+          <QrCode size={14} aria-hidden="true" /> {hasNewerDraft ? 'Share published version' : 'Share app'}
+        </button>
+      )}
+    </>
+  );
+}
+
 export interface ShareAppDialogProps {
   ownerDid: string;
-  appName: string;
-  publishedUrl: string;
-  supportsDemo?: boolean;
-  hasNewerDraft?: boolean;
+  app: PersonalApp;
   onClose(): void;
 }
 
-export default function ShareAppDialog({
-  ownerDid,
-  appName,
-  publishedUrl,
-  supportsDemo = true,
-  hasNewerDraft = false,
-  onClose,
-}: ShareAppDialogProps) {
-  const urls = useMemo(() => buildShareAppUrls(publishedUrl, { supportsDemo }), [publishedUrl, supportsDemo]);
-  const [mode, setMode] = useState<ShareAppMode>(() => (urls?.sampleDataUrl ? 'sample' : 'wallet'));
+export default function ShareAppDialog({ ownerDid, app, onClose }: ShareAppDialogProps) {
+  const appName = app.name;
+  const hasNewerDraft = Boolean(
+    app.publishedVersion && app.currentVersion && app.publishedVersion !== app.currentVersion,
+  );
+  const urls = useMemo(() => buildShareAppUrls(app.publishedUrl), [app.publishedUrl]);
+  const [mode, setMode] = useState<ShareAppMode>('sample');
   const [copied, setCopied] = useState(false);
   const [manualCopyHint, setManualCopyHint] = useState(false);
   const urlInputRef = useRef<HTMLInputElement>(null);
@@ -223,13 +244,6 @@ export default function ShareAppDialog({
           <p className="share-app-copy-fallback" role="status">
             Automatic copy is unavailable in this browser. The link above is selected — press Ctrl+C (or Cmd+C) to copy
             it.
-          </p>
-        )}
-
-        {!urls.sampleDataUrl && (
-          <p className="share-app-legacy-note">
-            <QrCode size={13} aria-hidden="true" /> Sample-data mode is unavailable for this older release; the QR opens
-            the live wallet sign-in link.
           </p>
         )}
       </div>

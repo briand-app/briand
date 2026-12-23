@@ -414,7 +414,7 @@ test('a secondary wallet approval explains itself and works in this browser and 
           'enbox:connect:lastChoice',
           JSON.stringify({ method: via, walletUrl: 'https://enbox-wallet.pages.dev' }),
         );
-        const { requestWalletApproval } = await import('/src/WalletApprovalDialog.tsx' as string);
+        const { requestWalletApproval } = await import('/src/wallet/WalletApprovalDialog.tsx' as string);
         const result = {
           connectedDid: 'did:dht:owner',
           delegatePortableDid: { uri: 'did:jwk:delegate' },

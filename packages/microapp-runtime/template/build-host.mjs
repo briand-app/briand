@@ -62,7 +62,6 @@ const assets = [
   'index.html',
   'host.js',
   'app.js',
-  'validator.js',
   'manifest.json',
   'modules.json',
   'fixtures.json',

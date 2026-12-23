@@ -1,6 +1,6 @@
 import type { Conversation, Message } from './api';
 import { browserConversationCrdt } from './conversation-crdt';
-import { browserData } from './enbox-client';
+import { browserData } from './enbox';
 
 export interface ExternalConversationMessage {
   role: 'user' | 'assistant';

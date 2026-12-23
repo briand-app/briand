@@ -1,10 +1,9 @@
 import type { BackgroundDataRecord } from '@briand/shared/background-data';
 import { FILES_PROTOCOL_URI } from '@briand/shared/files-protocol';
 import { captureReadablePaths, findModule } from '@briand/shared/module-directory';
-import { canonicalJson, isRecord, protocolPaths, validRecordParent } from '@briand/shared/record-schema';
+import { isRecord, protocolPaths, validRecordParent } from '@briand/shared/record-schema';
 import { fuseRecordRankings, summarizeRecordForEmbedding } from '@briand/shared/record-search-text';
 import {
-  compareRecordsByTemporalSort,
   extractRecordTimestampMs,
   matchesTemporalWindow,
   parseTemporalBound,
@@ -15,7 +14,9 @@ import { JobExecutionError, type JobExecutionContext } from '../background-job-r
 import { BackgroundJobError } from '../jobs/index.js';
 import { toMcpRecordDto } from '../mcp/server/index.js';
 import { cursorBindingDigest, isCrdtDeltaPath } from '../mcp/record-cursor.js';
-import { requestedModule, type WorkspaceHost, type WorkspaceOrigin } from './types.js';
+import { paginateModuleRecords } from '../mcp/stores/enbox-module-queries.js';
+import type { BackgroundWorkspace } from './service.js';
+import { requestedModule, type RecordCursorState, type WorkspaceOrigin } from './types.js';
 
 export interface ReadConnectorRecordsOptions {
   signal?: AbortSignal;
@@ -25,7 +26,7 @@ export interface ReadConnectorRecordsOptions {
 }
 
 export async function readConnectorRecords(
-  host: WorkspaceHost,
+  host: BackgroundWorkspace,
   owner: string,
   origin: WorkspaceOrigin,
   input: unknown,
@@ -150,8 +151,6 @@ export async function readConnectorRecords(
     };
   }
 
-  const limit = Math.max(1, Math.min(Number(input.limit) || 25, 50));
-  const maxScanRows = Math.max(limit, Math.min(options?.maxScanRows ?? 500, 1_000));
   const query = typeof input.query === 'string' && input.query.trim() !== '*' ? input.query.trim().toLowerCase() : '';
   const rawCursor = typeof input.cursor === 'string' && input.cursor.trim() ? input.cursor.trim() : undefined;
   if (rawCursor && rawCursor.length > 64) {
@@ -169,135 +168,92 @@ export async function readConnectorRecords(
     ordering: `${sort ?? 'default'}|${sinceBound.normalized ?? ''}|${untilBound.normalized ?? ''}`,
   });
 
-  let pathIndex = 0;
-  let providerCursor: unknown;
-  let overflowQueue: Array<ReturnType<typeof toMcpRecordDto> & { expectedVersion?: string }> = [];
-  const seenCursors = new Set<string>();
-  let resumedFromCursor = false;
-
+  let cursorState: RecordCursorState | undefined;
   if (rawCursor) {
-    if (!host.recordCursors.isOpaque(rawCursor)) {
+    cursorState = host.recordCursors.isOpaque(rawCursor) ? host.recordCursors.resolve(rawCursor, binding) : undefined;
+    if (!cursorState) {
       throw new BackgroundJobError('Cursor is invalid or expired. Restart from the first page.', 'INVALID_CURSOR', 400);
     }
-    const resolved = host.recordCursors.resolve(rawCursor, binding);
-    if (!resolved) {
-      throw new BackgroundJobError('Cursor is invalid or expired. Restart from the first page.', 'INVALID_CURSOR', 400);
-    }
-    resumedFromCursor = true;
-    pathIndex = resolved.pathIndex;
-    providerCursor = resolved.providerCursor;
-    overflowQueue = [...resolved.overflow];
-    for (const key of resolved.seenProviderCursors) seenCursors.add(key);
   }
 
-  const pageRecords: Array<ReturnType<typeof toMcpRecordDto> & { expectedVersion?: string }> = [];
-  let scannedCount = 0;
-  let hitScanBudget = false;
-
-  while (overflowQueue.length > 0 && pageRecords.length < limit) {
-    pageRecords.push(overflowQueue.shift()!);
-  }
-
-  const sortCollectAll = Boolean(sort && !resumedFromCursor);
+  const resumedFromCursor = Boolean(cursorState);
   const useSemantic = Boolean(query && !resumedFromCursor && host.semanticIndex);
-  const collectedForSort: Array<ReturnType<typeof toMcpRecordDto> & { expectedVersion?: string }> = [];
   const semanticCandidates: Array<{
     record: ReturnType<typeof toMcpRecordDto> & { expectedVersion?: string };
     text: string;
-    lexical: boolean;
   }> = [];
   const bundleLabel = findModule(module)?.bundle.label ?? '';
 
-  while ((sortCollectAll || pageRecords.length < limit) && pathIndex < paths.length && scannedCount < maxScanRows) {
-    if (options?.signal?.aborted) {
-      hitScanBudget = true;
-      break;
-    }
-    host.requireConnectorAccess(owner, origin, module, 'read');
-    const currentPath = paths[pathIndex];
-    const remainingBudget = Math.max(1, maxScanRows - scannedCount);
-    const pageSize = Math.min(100, remainingBudget);
-    const page = await host.data(
-      owner,
-      {
-        operation: 'query',
-        module,
-        path: currentPath.path,
-        limit: pageSize,
-        ...(parentContextId ? { parentContextId } : {}),
-        ...(providerCursor !== undefined ? { cursor: providerCursor } : {}),
-      },
-      context,
-    );
-
-    for (const row of page.records ?? []) {
-      scannedCount++;
-      const dto = toMcpRecordDto({ ...row, protocol: module });
-      const matchesQuery = !query || matchesSearchQuery(query, [JSON.stringify(dto.data)]);
-      const matchesWindow = matchesTemporalWindow(
-        extractRecordTimestampMs(dto.data, row.updatedAt),
-        sinceBound.ms,
-        untilBound.ms,
+  const page = await paginateModuleRecords({
+    paths,
+    limit: Number(input.limit) || 25,
+    maxScanRows: options?.maxScanRows,
+    sort,
+    state: cursorState,
+    signal: options?.signal,
+    fetchPage: async ({ path: currentPath, pageSize, providerCursor }) => {
+      host.requireConnectorAccess(owner, origin, module, 'read');
+      const res = await host.data(
+        owner,
+        {
+          operation: 'query',
+          module,
+          path: currentPath.path,
+          limit: pageSize,
+          ...(parentContextId ? { parentContextId } : {}),
+          ...(providerCursor !== undefined ? { cursor: providerCursor } : {}),
+        },
+        context,
       );
-      if (!matchesWindow) continue;
-      const expectedVersion =
-        matchesQuery || (useSemantic && semanticCandidates.length < 150)
-          ? options?.signVersion?.({
-              id: row.id,
-              path: row.path,
-              parentContextId: row.parentContextId,
-              dataCid: row.dataCid,
-            })
-          : undefined;
-      const record = { ...dto, ...(expectedVersion ? { expectedVersion } : {}) };
-      if (useSemantic && semanticCandidates.length < 150) {
-        semanticCandidates.push({
-          record,
-          text: summarizeRecordForEmbedding({ protocol: module, path: dto.path, data: dto.data }, bundleLabel),
-          lexical: matchesQuery,
-        });
+      const matches: Array<ReturnType<typeof toMcpRecordDto> & { expectedVersion?: string }> = [];
+      let scanned = 0;
+      for (const row of res.records ?? []) {
+        scanned++;
+        const dto = toMcpRecordDto({ ...row, protocol: module });
+        if (!matchesTemporalWindow(extractRecordTimestampMs(dto.data, row.updatedAt), sinceBound.ms, untilBound.ms)) {
+          continue;
+        }
+        const matchesQuery = !query || matchesSearchQuery(query, [JSON.stringify(dto.data)]);
+        const expectedVersion =
+          matchesQuery || (useSemantic && semanticCandidates.length < 150)
+            ? options?.signVersion?.({
+                id: row.id,
+                path: row.path,
+                parentContextId: row.parentContextId,
+                dataCid: row.dataCid,
+              })
+            : undefined;
+        const record = { ...dto, ...(expectedVersion ? { expectedVersion } : {}) };
+        if (useSemantic && semanticCandidates.length < 150) {
+          semanticCandidates.push({
+            record,
+            text: summarizeRecordForEmbedding({ protocol: module, path: dto.path, data: dto.data }, bundleLabel),
+          });
+        }
+        if (matchesQuery) matches.push(record);
       }
-      if (!matchesQuery) continue;
-      if (sortCollectAll) {
-        collectedForSort.push(record);
-      } else if (pageRecords.length < limit) {
-        pageRecords.push(record);
-      } else {
-        overflowQueue.push(record);
+      return { matches, scanned, cursor: res.cursor };
+    },
+    onStalledCursor: () =>
+      new BackgroundJobError(
+        'Record listing cursor did not advance. Restart from the first page.',
+        'INVALID_CURSOR',
+        400,
+      ),
+    transformResults: async ({ pageRecords, overflowQueue, collectedForSort, sortCollectAll, limit }) => {
+      if (
+        !useSemantic ||
+        !host.semanticIndex ||
+        semanticCandidates.length === 0 ||
+        pageRecords.length >= limit ||
+        options?.signal?.aborted
+      ) {
+        return;
       }
-    }
-
-    if (page.cursor !== undefined && page.cursor !== null) {
-      const key = `${pathIndex}:${canonicalJson(page.cursor)}`;
-      if (seenCursors.has(key)) {
-        throw new BackgroundJobError(
-          'Record listing cursor did not advance. Restart from the first page.',
-          'INVALID_CURSOR',
-          400,
-        );
-      }
-      seenCursors.add(key);
-      providerCursor = page.cursor;
-    } else {
-      pathIndex++;
-      providerCursor = undefined;
-    }
-
-    if (scannedCount >= maxScanRows && (providerCursor !== undefined || pathIndex < paths.length)) {
-      hitScanBudget = true;
-      break;
-    }
-  }
-
-  if (
-    useSemantic &&
-    host.semanticIndex &&
-    semanticCandidates.length > 0 &&
-    pageRecords.length < limit &&
-    !options?.signal?.aborted
-  ) {
-    const embedItems = semanticCandidates.filter(c => c.text.length > 0).map(c => ({ id: c.record.id, text: c.text }));
-    if (embedItems.length > 0) {
+      const embedItems = semanticCandidates
+        .filter(c => c.text.length > 0)
+        .map(c => ({ id: c.record.id, text: c.text }));
+      if (embedItems.length === 0) return;
       const semHits = await host.semanticIndex.rankItems({
         ownerDid: owner,
         query,
@@ -307,64 +263,45 @@ export async function readConnectorRecords(
         timeoutMs: 800,
         signal: options?.signal,
       });
-      if (semHits.length > 0) {
-        // Preserve ALL lexical matches across the full scan (including rows #151+ beyond the 150-row semantic cap)
-        // when fusing semantic hits with lexical results.
-        const existingLexical = sortCollectAll ? [...collectedForSort] : [...pageRecords, ...overflowQueue];
-        const allRecordsById = new Map<string, ReturnType<typeof toMcpRecordDto> & { expectedVersion?: string }>();
-        for (const rec of existingLexical) allRecordsById.set(rec.id, rec);
-        for (const cand of semanticCandidates) {
-          if (!allRecordsById.has(cand.record.id)) allRecordsById.set(cand.record.id, cand.record);
+      if (semHits.length === 0) return;
+      const existingLexical = sortCollectAll ? [...collectedForSort] : [...pageRecords, ...overflowQueue];
+      const allRecordsById = new Map<string, ReturnType<typeof toMcpRecordDto> & { expectedVersion?: string }>();
+      for (const rec of existingLexical) allRecordsById.set(rec.id, rec);
+      for (const cand of semanticCandidates) {
+        if (!allRecordsById.has(cand.record.id)) allRecordsById.set(cand.record.id, cand.record);
+      }
+      const allRecords = [...allRecordsById.values()];
+      const fused = fuseRecordRankings(existingLexical, semHits, allRecords, allRecords.length);
+      if (sortCollectAll) {
+        const seen = new Set(collectedForSort.map(r => r.id));
+        for (const rec of fused) {
+          if (!seen.has(rec.id)) {
+            collectedForSort.push(rec);
+            seen.add(rec.id);
+          }
         }
-        const allRecords = [...allRecordsById.values()];
-        const fused = fuseRecordRankings(existingLexical, semHits, allRecords, allRecords.length);
-        if (sortCollectAll) {
-          const seen = new Set(collectedForSort.map(r => r.id));
-          for (const rec of fused) {
-            if (!seen.has(rec.id)) {
-              collectedForSort.push(rec);
-              seen.add(rec.id);
-            }
-          }
-        } else {
-          pageRecords.length = 0;
-          overflowQueue.length = 0;
-          for (const rec of fused) {
-            if (pageRecords.length < limit) pageRecords.push(rec);
-            else overflowQueue.push(rec);
-          }
+      } else {
+        pageRecords.length = 0;
+        overflowQueue.length = 0;
+        for (const rec of fused) {
+          if (pageRecords.length < limit) pageRecords.push(rec);
+          else overflowQueue.push(rec);
         }
       }
-    }
-  }
-
-  if (sortCollectAll && sort) {
-    collectedForSort.sort((a, b) => compareRecordsByTemporalSort(a, b, sort));
-    for (const record of collectedForSort) {
-      if (pageRecords.length < limit) pageRecords.push(record);
-      else overflowQueue.push(record);
-    }
-  }
+    },
+  });
 
   host.requireConnectorAccess(owner, origin, module, 'read');
-  const hasMore = overflowQueue.length > 0 || providerCursor !== undefined || pathIndex < paths.length;
-  const provenComplete = !resumedFromCursor && !hasMore && !hitScanBudget;
-  const nextCursor = hasMore
-    ? host.recordCursors.issue(binding, {
-        pathIndex,
-        ...(providerCursor !== undefined ? { providerCursor } : {}),
-        overflow: overflowQueue,
-        seenProviderCursors: [...seenCursors].slice(-64),
-      })
-    : undefined;
+  const provenComplete = !resumedFromCursor && !page.hasMore && !page.hitScanBudget;
+  const nextCursor = page.nextState ? host.recordCursors.issue(binding, page.nextState) : undefined;
 
-  options?.onRawPageCoverage?.(hitScanBudget && !hasMore ? 'partial' : 'complete');
+  options?.onRawPageCoverage?.(page.hitScanBudget && !page.hasMore ? 'partial' : 'complete');
   return {
     ...base,
     coverage: (provenComplete ? 'complete' : 'partial') as 'complete' | 'partial',
-    records: pageRecords,
-    ...(provenComplete ? { totalRecordsAtPath: scannedCount, matchedCount: pageRecords.length } : {}),
-    hasMore,
+    records: page.records,
+    ...(provenComplete ? { totalRecordsAtPath: page.scannedCount, matchedCount: page.records.length } : {}),
+    hasMore: page.hasMore,
     ...(nextCursor ? { nextCursor } : {}),
   };
 }

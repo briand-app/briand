@@ -16,13 +16,6 @@ interface StagingStatements {
 
 function initStagingSchema(db: DatabaseSync): void {
   db.exec(`
-    DROP TABLE IF EXISTS mcp_memory_proposals;
-    DROP TABLE IF EXISTS mcp_input_continuations;
-    DROP TABLE IF EXISTS mcp_prepared_drafts;
-    DROP TABLE IF EXISTS mcp_legacy_url_usage;
-    DROP TABLE IF EXISTS mcp_legacy_telemetry_state;
-    DROP TABLE IF EXISTS mcp_owner_context;
-
     CREATE TABLE IF NOT EXISTS mcp_idempotency_keys (
       owner_did TEXT NOT NULL,
       actor_spiffe_id TEXT NOT NULL,

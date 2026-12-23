@@ -582,7 +582,7 @@ test('Persistent sealed Ed25519 JWKS survives SQLite restart & RFC 7009 /oauth/r
   }
 });
 
-test('P2 wallet-oauth: verify coalescing + setOwnerConsent, /wallet/connect limits, /enroll guards, /verify retry prefill & unit invariants', async () => {
+test('P2 wallet-oauth: verify coalescing, /wallet/connect limits, retired /enroll 404, /verify retry prefill & unit invariants', async () => {
   const wallet = await createWalletIdentityHarness();
   let releaseDid!: () => void;
   let markStarted!: () => void;
@@ -604,14 +604,10 @@ test('P2 wallet-oauth: verify coalescing + setOwnerConsent, /wallet/connect limi
     const p1 = runVerify();
     await started;
     const ps = [p1, runVerify(), runVerify(), runVerify()];
-    const memPref = ['fact', 'preference'] as ('fact' | 'preference')[];
-    const consent = { approvedScopes: ['memory:read', 'module:read'], allowedMemoryScopes: memPref };
-    wt.setOwnerConsent(tx.transactionId, consent);
     releaseDid();
     const res = await Promise.all(ps);
     assert.ok(res.every(r => r.ownerDid === wallet.ownerDid) && resolveCount <= 2);
     assert.equal(wt.getTransactionStatus(tx.transactionId).attemptsUsed, 1);
-    assert.deepEqual(res[0].ownerConsent, consent);
     const jsonH = { 'Content-Type': 'application/json' };
     const bigBody = JSON.stringify({ state: 'a'.repeat(32), pad: 'x'.repeat(5120) });
     const big = await post('/wallet/connect/handshake', bigBody, jsonH);
@@ -620,28 +616,19 @@ test('P2 wallet-oauth: verify coalescing + setOwnerConsent, /wallet/connect limi
     const badCt = { 'Content-Type': 'application/json; charset=iso-8859-1' };
     assert.equal((await post('/wallet/connect/handshake', '{}', badCt)).status, 415);
     assert.equal((await post('/wallet/connect/callback', '{}', jsonH)).status, 415);
-    const [ownerA, ownerB] = await Promise.all([mintBrowserToken(ctx.baseUrl), mintBrowserToken(ctx.baseUrl)]);
+    const ownerA = await mintBrowserToken(ctx.baseUrl);
     const hA = { ...jsonH, Origin: 'http://127.0.0.1:5173', Authorization: `Bearer ${ownerA.token}` };
-    const enroll = (b: unknown) => post('/api/connectors/enroll', JSON.stringify(b), hA);
-    assert.equal((await enroll({ clientId: 'bad', allowedMemoryScopes: ['bad'] })).status, 400);
-    const capRes = await enroll({ clientId: 'cap', displayName: 'A'.repeat(250), allowedMemoryScopes: ['fact'] });
-    assert.equal(capRes.status, 201);
-    assert.equal(((await capRes.json()) as { connector: { displayName: string } }).connector.displayName.length, 120);
-    let verifyCalls = 0;
-    const origVerify = wt.verifyWalletCallbackOnce.bind(wt);
-    wt.verifyWalletCallbackOnce = i => ((verifyCalls += 1), origVerify(i));
+    for (const retiredPath of [
+      '/api/connectors/enroll',
+      '/api/connectors/enroll/start',
+      '/api/connectors/enroll/verify',
+    ]) {
+      assert.equal((await post(retiredPath, '{}', hA)).status, 404);
+    }
     const redirectUri = 'http://127.0.0.1:9876/cb';
     const cc = ctx.oauthIssuer.connectController;
     const client = cc.registerDcrClient({ client_name: 'Retry Tool', redirect_uris: [redirectUri] });
     const chal = computeS256CodeChallenge('v'.repeat(43));
-    const ob1 = { clientId: client.clientId, redirectUri, codeChallenge: chal, codeChallengeMethod: 'S256' as const };
-    const oauthBinding = { ...ob1, resource: `${ctx.baseUrl}/mcp`, requestedScopes: ['memory:read'] };
-    const oauthTx = await wt.beginConnectTransaction({ ...txBase, expectedOwnerDid: ownerA.ownerDid, oauthBinding });
-    const foreignTx = await wt.beginConnectTransaction({ ...txBase, expectedOwnerDid: ownerB.ownerDid });
-    for (const transactionId of [oauthTx.transactionId, foreignTx.transactionId]) {
-      assert.equal((await post('/api/connectors/enroll/verify', JSON.stringify({ transactionId }), hA)).status, 404);
-    }
-    assert.equal(verifyCalls, 0);
     const c1 = { ownerDid: ownerA.ownerDid, clientId: client.clientId, displayName: client.displayName };
     const ms = ['fact', 'decision'] as ('fact' | 'decision')[];
     await cc.upsertConnectorEntry({

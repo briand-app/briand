@@ -21,16 +21,6 @@ import {
 type JobToolName = 'job_status' | 'job_respond';
 type JobRespondAction = 'answer' | 'cancel' | 'retry';
 
-function resolveRespondAction(name: JobToolName, args: Record<string, unknown>): JobRespondAction | undefined {
-  if (name === 'job_respond') {
-    if (args.action === 'answer' || args.action === 'cancel' || args.action === 'retry') {
-      return args.action;
-    }
-    throw new MemoryMcpError('Specify action "answer", "cancel", or "retry".', 400);
-  }
-  return undefined;
-}
-
 function assertTargetJobScope(call: McpToolCallContext, target: BackgroundJob, actionVerb: string): void {
   if (call.effectiveScopes === undefined) return;
   const targetReq = requiredScopeForJob(target);
@@ -77,7 +67,7 @@ async function answerJobQuestion(
   args: Record<string, unknown>,
 ): Promise<Record<string, unknown>> {
   const answer = typeof args.answer === 'string' ? args.answer.trim() : '';
-  if (!answer || answer.length > 2000 || detectCredentialLeak(answer).leaked) {
+  if (!answer || detectCredentialLeak(answer).leaked) {
     throw new MemoryMcpError('Provide a short answer without credentials.', 400);
   }
   if (isRecord(job.result) && Array.isArray(job.result.sharingApprovals)) {
@@ -100,20 +90,6 @@ async function answerJobQuestion(
   });
   workspace.coordinator.jobRunner.tick();
   return presentJobOutcome(ctx, resumed);
-}
-
-async function presentCompletedRecordsRead(
-  ctx: McpServerContext,
-  workspace: BackgroundWorkspace,
-  call: McpToolCallContext,
-  job: BackgroundJob,
-): Promise<Record<string, unknown>> {
-  const result = await workspace.readConnectorRecords(
-    call.entry.ownerDid,
-    ctx.origin(call.entry, call.effectiveScopes),
-    (job.result as Record<string, unknown>).readRequest,
-  );
-  return presentJobOutcome(ctx, job, result as Record<string, unknown>);
 }
 
 async function enrichMemoryProposeOutcome(
@@ -169,13 +145,7 @@ async function inspectJobStatus(
   job: BackgroundJob,
   args: Record<string, unknown>,
 ): Promise<Record<string, unknown>> {
-  if (job.kind === 'records.read' && job.status === 'succeeded' && isRecord(job.result)) {
-    return presentCompletedRecordsRead(ctx, workspace, call, job);
-  }
   const waited = await waitForJob(ctx, call.entry, job, Number(args.waitSeconds) || 0, call.signal);
-  if (waited.kind === 'records.read' && waited.status === 'succeeded' && isRecord(waited.result)) {
-    return presentCompletedRecordsRead(ctx, workspace, call, waited);
-  }
   const outcome = presentJobOutcome(ctx, waited);
   if (waited.kind === 'memory.propose' && waited.status === 'succeeded' && typeof outcome.memoryId === 'string') {
     return enrichMemoryProposeOutcome(ctx, workspace, call.entry.ownerDid, outcome, outcome.memoryId);
@@ -188,7 +158,7 @@ function makeJobToolHandler(name: JobToolName): McpToolHandler {
     const workspace = ctx.options.background;
     if (!workspace) throw new MemoryMcpError('Background jobs are unavailable.', 503);
     ctx.checkReadRateLimit(call.entry);
-    const respondAction = resolveRespondAction(name, args);
+    const respondAction = name === 'job_respond' ? (args.action as JobRespondAction) : undefined;
     const job = getJobForConnector(ctx, call.entry, String(args.jobId ?? ''), call.effectiveScopes, name);
     if (respondAction === 'retry') return retryFailedJob(ctx, workspace, call, job, args);
     if (respondAction === 'answer') return answerJobQuestion(ctx, workspace, call, job, args);

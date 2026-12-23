@@ -2,8 +2,48 @@ import { BRIAND_PROTOCOL_URI } from '@briand/shared/briand-protocol';
 import { FILES_PROTOCOL_URI } from '@briand/shared/files-protocol';
 import { hasSensitiveFields, moduleFingerprintSource, type DirectoryModule } from '@briand/shared/module-directory';
 import type { CaptureCandidate, CaptureFileLink, CapturePolicy } from '@briand/shared/workspace-protocol';
+import { JobExecutionError } from '../background-job-runner.js';
 import { isExcerptSupported } from './parsing.js';
-import { hash, mergeAccessLevel, type AccessLevel, type CandidateExecutionContext } from './types.js';
+import { hash, mergeAccessLevel, safetyKey, type AccessLevel, type CandidateExecutionContext } from './types.js';
+
+export async function assertCandidateSafety(
+  exec: CandidateExecutionContext,
+  operation: 'save' | 'delete',
+  candidate: CaptureCandidate,
+  data: Record<string, unknown> | undefined,
+): Promise<void> {
+  if (
+    !exec.host.options.safety ||
+    exec.options.preVetted ||
+    exec.safetyPrechecked.has(safetyKey(operation, candidate.id, data))
+  ) {
+    return;
+  }
+  const isDelete = operation === 'delete';
+  const verdict = await exec.host.options.safety.check({
+    stage: 'tool',
+    intent: isDelete
+      ? "authorized_first_party_user_record_delete: remove the authenticated owner's confirmed record from their encrypted DWN."
+      : "authorized_first_party_user_record_draft: save the authenticated owner's supported facts to their encrypted DWN under their module consent policy.",
+    content: {
+      ...(isDelete ? { operation: 'delete', recordId: candidate.recordId } : {}),
+      module: candidate.module,
+      path: candidate.path,
+      data,
+      source: candidate.evidence,
+    },
+    signal: exec.context.signal,
+  });
+  if (!verdict.allowed) {
+    throw new JobExecutionError(
+      'CAPTURE_POLICY_BLOCKED',
+      isDelete
+        ? 'This deletion could not pass the hosted policy checks.'
+        : 'This record could not pass the hosted policy checks.',
+      false,
+    );
+  }
+}
 
 /** Evaluates whether a capture candidate requires owner review and explains why. */
 export function evaluateCandidateReviewPolicy(params: {

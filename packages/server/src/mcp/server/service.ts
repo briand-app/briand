@@ -1,13 +1,12 @@
 import { createHash, randomUUID } from 'node:crypto';
 import type { BackgroundJob } from '@briand/shared/background-jobs';
 import {
+  type ActorProvenance,
   buildConnectorSpiffeId,
-  buildCoordinatorSpiffeId,
   type ConnectorRegistrationEntry,
   connectorLineageGeneration,
   DEFAULT_CONNECTOR_MEMORY_SCOPES,
   ownerDidHash,
-  type SpiffeActorProvenance,
 } from '@briand/shared/capability-contract';
 import { detectCredentialLeak, type MemoryKind, type MemoryRecord, normalizeSlotKey } from '@briand/shared/memory';
 import { moduleTitle } from '@briand/shared/module-directory';
@@ -302,18 +301,15 @@ export class MemoryMcpServer implements McpServerContext {
   buildConnectorProvenance(
     entry: ConnectorRegistrationEntry,
     offlineQuarantined: boolean,
-  ): SpiffeActorProvenance & { jevOfflineQuarantined?: boolean } {
+  ): ActorProvenance & { jevOfflineQuarantined?: boolean } {
     return {
-      spiffeId: entry.spiffeId,
-      workloadKind: 'connector',
+      actorId: entry.spiffeId,
       originClass: 'agent',
-      parentSpiffeId: entry.parentSpiffeId,
       registrationEntryId: entry.entryId,
       grantGeneration: entry.grantGeneration,
       clientId: entry.clientId,
       displayName: entry.displayName,
       ...(entry.verifiedOrigin ? { verifiedOrigin: entry.verifiedOrigin } : {}),
-      taintLabels: ['untrusted-external'],
       recordedAt: new Date(this.now()).toISOString(),
       ...(offlineQuarantined ? { jevOfflineQuarantined: true } : {}),
     };
@@ -496,7 +492,6 @@ export async function createDefaultLocalConnectorEntry(input: {
   return {
     entryId: `local-conn-${input.clientId}`,
     ownerDid: input.ownerDid,
-    parentSpiffeId: buildCoordinatorSpiffeId(hash, 'coordinator'),
     spiffeId: buildConnectorSpiffeId(hash, input.clientId),
     clientId: input.clientId,
     displayName: input.displayName || input.clientId,

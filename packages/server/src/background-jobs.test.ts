@@ -433,7 +433,7 @@ test('apps.build checkpoints expose only numeric repair progress and never leak 
     });
     const lease = f.ledger.claim(5000)!;
     f.ledger.checkpoint(lease, 'repairing_source', {
-      repairs: 2,
+      sourceRepairs: 2,
       formatRepairs: 1,
       repairSource: { tsx: 'SECRET_SOURCE_CODE', css: '' },
       repairDiagnostics: 'SECRET_DIAGNOSTICS',

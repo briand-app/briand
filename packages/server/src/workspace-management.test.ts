@@ -56,7 +56,7 @@ test('control APIs require explicit broad workspace-write authority and recheck 
       ).json();
       const proof =
         grant === management
-          ? await signInferenceChallenge(enbox, challenge, true)
+          ? await signInferenceChallenge(enbox, challenge)
           : await syntheticAccountProof(challenge, delegateDid, { ownerDid: f.owner.did.uri, grant }, data =>
               signer.sign({ data }),
             );
@@ -92,20 +92,7 @@ test('control APIs require explicit broad workspace-write authority and recheck 
       );
     }
     const weak = await login(read);
-    assert.equal(weak.status, 200);
-    assert.equal(weak.body.canManageWorkspace, undefined);
-    for (const path of [
-      '/api/background/jobs',
-      '/api/background/apps',
-      '/api/connectors',
-      '/api/background/machine/status',
-    ]) {
-      const response = await fetch(base + path, {
-        headers: { Origin: origin, Authorization: `Bearer ${weak.body.token}` },
-      });
-      assert.equal(response.status, 403, path);
-      assert.equal((await response.json()).code, 'WORKSPACE_MANAGEMENT_REQUIRED');
-    }
+    assert.equal(weak.status, 401, 'A read-only Assistant grant must not establish a gateway session.');
     const strong = await login(management);
     assert.equal(strong.status, 200);
     assert.equal(strong.body.canManageWorkspace, true);

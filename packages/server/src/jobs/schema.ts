@@ -11,11 +11,12 @@ export function initJobsSchema(db: DatabaseSync): void {
       attempts INTEGER NOT NULL DEFAULT 0, max_attempts INTEGER NOT NULL,
       lease_token TEXT, lease_generation INTEGER NOT NULL DEFAULT 0, lease_until INTEGER,
       available_at INTEGER NOT NULL, created_at INTEGER NOT NULL, updated_at INTEGER NOT NULL,
-      completed_at INTEGER,
+      completed_at INTEGER, parent_job_id TEXT,
       UNIQUE(owner_did, idempotency_key)
     );
     CREATE INDEX IF NOT EXISTS background_jobs_due ON background_jobs(status, available_at, lease_until);
     CREATE INDEX IF NOT EXISTS background_jobs_owner ON background_jobs(owner_did, created_at DESC);
+    CREATE INDEX IF NOT EXISTS background_job_children ON background_jobs(owner_did,parent_job_id,kind,created_at DESC);
     CREATE TABLE IF NOT EXISTS background_job_events (
       sequence INTEGER PRIMARY KEY AUTOINCREMENT, job_id TEXT NOT NULL,
       owner_did TEXT NOT NULL, status TEXT NOT NULL, stage TEXT NOT NULL, created_at INTEGER NOT NULL,
@@ -91,13 +92,4 @@ export function initJobsSchema(db: DatabaseSync): void {
     );
     CREATE INDEX IF NOT EXISTS background_job_steerings_job ON background_job_steerings(owner_did, job_id, created_at);
   `);
-  // Parent IDs were formerly kept only in the encrypted payload. New builds
-  // can retrieve their publication directly, including after queue restarts.
-  const columns = db.prepare('PRAGMA table_info(background_jobs)').all();
-  if (!columns.some(column => column.name === 'parent_job_id')) {
-    db.exec('ALTER TABLE background_jobs ADD COLUMN parent_job_id TEXT');
-  }
-  db.exec(
-    'CREATE INDEX IF NOT EXISTS background_job_children ON background_jobs(owner_did,parent_job_id,kind,created_at DESC)',
-  );
 }

@@ -1,3 +1,4 @@
+import type { ChildProcess } from 'node:child_process';
 import { closeDwnSockets, dwnTransportCounts } from './dwn-rpc-client.js';
 import { createHash } from 'node:crypto';
 import { join } from 'node:path';
@@ -17,17 +18,13 @@ import {
   type BackgroundDataResult,
 } from '@briand/shared/background-data';
 import { MicroAppArtifactStore } from './microapp-artifacts.js';
-import { BACKGROUND_CONTEXT_ID, internalWorkspaceBundle, BriandProtocol } from '@briand/shared/workspace-protocol';
+import { BACKGROUND_CONTEXT_ID, internalWorkspaceBundle } from '@briand/shared/workspace-protocol';
 import { FILES_PROTOCOL_URI } from '@briand/shared/files-protocol';
 import { NOTEBOOK_PROTOCOL_URI } from '@briand/shared/notebook-crdt';
 import { SESSION_PROTOCOL_URI } from '@briand/shared/session-protocol';
 import {
-  buildConnectorSpiffeId,
-  buildCoordinatorSpiffeId,
-  DEFAULT_CONNECTOR_MEMORY_SCOPES,
   ownerDidHash,
   unsealDelegatedSessionInMachine,
-  type ConnectorRegistrationEntry,
   type SealedMachineDelegatedSessionEnvelope,
 } from '@briand/shared/capability-contract';
 import { BRIAND_PROTOCOL_URI } from '@briand/shared/briand-protocol';
@@ -52,9 +49,9 @@ import {
   type MachineDelegatedReadResult,
 } from './mcp/stores/index.js';
 import { MemoryMcpError } from './mcp/server/index.js';
-import type { SealedDelegatePayload, SealedDelegatedSessionPayload } from './wallet-oauth/workload-sealer.js';
+import type { SealedDelegatedSessionPayload } from './wallet-oauth/workload-sealer.js';
 import { ensureDir0700, loadMachineCryptoKeys } from './worker-machine-keys.js';
-import { WorkerSandboxManager, type UseBwrapMode } from './worker-sandbox.js';
+import { killProcessTree, type UseBwrapMode } from './worker-sandbox.js';
 
 export { ensureSealedMachinePublicKeys, issueSealedMachineAttestation } from './worker-machine-keys.js';
 
@@ -93,10 +90,9 @@ export class WorkerMachineRuntime {
   readonly ownerDid: string;
   readonly ownerHash: string;
   readonly dataDir: string;
-  readonly sandboxManager: WorkerSandboxManager;
+  private readonly activeSandboxChildren = new Set<ChildProcess>();
   private readonly db: DatabaseSync;
-  private readonly delegatedSessionPool: DelegatedDwnSessionPool;
-  private readonly backgroundSessionPool: DelegatedDwnSessionPool;
+  private readonly sessionPool: DelegatedDwnSessionPool;
   /** Sessions the owner's DWN was found to refuse for a collection; cleared whenever the stored sessions change. */
   private readonly refusedSessions = new Set<string>();
   private readonly sessionMutations = new Map<string, Promise<unknown>>();
@@ -129,17 +125,12 @@ export class WorkerMachineRuntime {
     this.ownerHash = createHash('sha256').update(options.ownerDid).digest('hex').slice(0, 24);
     this.dataDir = options.dataDir;
     ensureDir0700(this.dataDir);
-    const lotsDir = join(this.dataDir, 'lots');
-    ensureDir0700(lotsDir);
 
-    this.sandboxManager = new WorkerSandboxManager({
-      lotsBaseDir: lotsDir,
-      useBwrap: options.useBwrap,
-      bwrapBinary: options.bwrapBinary,
-    });
     this.appArtifacts = new MicroAppArtifactStore({
       rootDir: join(this.dataDir, 'personal-apps'),
-      sandbox: this.sandboxManager,
+      useBwrap: options.useBwrap,
+      bwrapBinary: options.bwrapBinary,
+      activeChildrenSink: this.activeSandboxChildren,
       ...(options.remoteBuilderUrl ? { remoteBuilderUrl: options.remoteBuilderUrl } : {}),
       ...(options.remoteBuilderFetch ? { remoteBuilderFetch: options.remoteBuilderFetch } : {}),
     });
@@ -148,18 +139,9 @@ export class WorkerMachineRuntime {
     this.customAttestationProvider = options.attestationProvider;
     this.now = options.now ?? (() => new Date().toISOString());
 
-    this.delegatedSessionPool = new DelegatedDwnSessionPool({
-      defaultDwnEndpoints: this.defaultDwnEndpoints,
-      production: options.dwnSessionPoolOptions?.production,
-      didResolver: options.dwnSessionPoolOptions?.didResolver,
-      didDhtNetwork: options.dwnSessionPoolOptions?.didDhtNetwork,
-      rpcClient: options.dwnSessionPoolOptions?.rpcClient,
-    });
-    this.backgroundSessionPool = new DelegatedDwnSessionPool({
+    this.sessionPool = new DelegatedDwnSessionPool({
       defaultDwnEndpoints: this.defaultDwnEndpoints,
       ...options.dwnSessionPoolOptions,
-      backgroundWrites: true,
-      additionalModules: [{ module: BriandProtocol, permissions: ['read', 'write', 'delete'] }],
     });
     this.backgroundDwn = new BackgroundDwnStore({
       ownerDid: this.ownerDid,
@@ -285,8 +267,7 @@ export class WorkerMachineRuntime {
           // Strict-subset narrowing of allowedProtocols for identical credentials at the same
           // generation is safe (e.g. revoking one connector module without revoking the rest).
           if (incomingSorted.every(uri => prevSet.has(uri))) {
-            await this.delegatedSessionPool.evictForConnector(this.ownerDid, input.contextId);
-            await this.backgroundSessionPool.evictForConnector(this.ownerDid, input.contextId);
+            await this.sessionPool.evictForConnector(this.ownerDid, input.contextId);
             this.upsertDelegatedSessionStmt.run(
               input.contextId,
               input.grantGeneration,
@@ -324,13 +305,13 @@ export class WorkerMachineRuntime {
               existing.sealed_envelope_json,
               this.now(),
             );
-            await this.backgroundSessionPool.evictForConnector(this.ownerDid, archive);
+            await this.sessionPool.evictForConnector(this.ownerDid, archive);
           }
         }
         if (incomingDid) {
           const archive = `${BACKGROUND_CONTEXT_ID}-${createHash('sha256').update(incomingDid).digest('hex').slice(0, 24)}`;
           this.deleteDelegatedSessionStmt.run(archive);
-          await this.backgroundSessionPool.evictForConnector(this.ownerDid, archive);
+          await this.sessionPool.evictForConnector(this.ownerDid, archive);
         }
         const old = this.db
           .prepare(
@@ -339,11 +320,10 @@ export class WorkerMachineRuntime {
           .all(`${BACKGROUND_CONTEXT_ID}-%`) as Array<{ context_id: string }>;
         for (const row of old) {
           this.deleteDelegatedSessionStmt.run(row.context_id);
-          await this.backgroundSessionPool.evictForConnector(this.ownerDid, row.context_id);
+          await this.sessionPool.evictForConnector(this.ownerDid, row.context_id);
         }
       }
-      await this.delegatedSessionPool.evictForConnector(this.ownerDid, input.contextId);
-      await this.backgroundSessionPool.evictForConnector(this.ownerDid, input.contextId);
+      await this.sessionPool.evictForConnector(this.ownerDid, input.contextId);
       this.upsertDelegatedSessionStmt.run(
         input.contextId,
         input.grantGeneration,
@@ -366,11 +346,13 @@ export class WorkerMachineRuntime {
           .run(contextId, current.grant_generation);
       this.deleteDelegatedSessionStmt.run(contextId);
       if (contextId === BACKGROUND_CONTEXT_ID) {
+        const archived = this.db
+          .prepare('SELECT context_id FROM delegated_dwn_sessions WHERE context_id LIKE ?')
+          .all(`${BACKGROUND_CONTEXT_ID}-%`) as Array<{ context_id: string }>;
         this.db.prepare('DELETE FROM delegated_dwn_sessions WHERE context_id LIKE ?').run(`${BACKGROUND_CONTEXT_ID}-%`);
-        await this.backgroundSessionPool.close();
+        await Promise.all(archived.map(row => this.sessionPool.evictForConnector(this.ownerDid, row.context_id)));
       }
-      await this.delegatedSessionPool.evictForConnector(this.ownerDid, contextId);
-      await this.backgroundSessionPool.evictForConnector(this.ownerDid, contextId);
+      await this.sessionPool.evictForConnector(this.ownerDid, contextId);
       return { ok: true };
     });
   }
@@ -387,8 +369,7 @@ export class WorkerMachineRuntime {
   private async acquireDelegatedHandle(
     contextId: string,
     grantGeneration: number | undefined,
-    pool = this.delegatedSessionPool,
-    verify = true,
+    { verify = true, backgroundWrites = false }: { verify?: boolean; backgroundWrites?: boolean } = {},
   ) {
     const row = this.getDelegatedSessionStmt.get(contextId) as
       | {
@@ -414,39 +395,17 @@ export class WorkerMachineRuntime {
       keys.enclavePrivateKey,
     )) as unknown as SealedDelegatedSessionPayload;
 
-    const syntheticEntry: ConnectorRegistrationEntry = {
-      entryId: contextId,
-      ownerDid: this.ownerDid,
-      parentSpiffeId: buildCoordinatorSpiffeId(this.ownerHash, 'coordinator'),
-      spiffeId: buildConnectorSpiffeId(this.ownerHash, contextId),
-      clientId: contextId,
-      displayName: `Account background service (${contextId})`,
-      allowedProtocols,
-      allowedMemoryScopes: [...DEFAULT_CONNECTOR_MEMORY_SCOPES],
-      grantGeneration: Number(row.grant_generation),
-      defaultTtlSeconds: 300,
-      createdAt: unsealedSession.createdAt,
-      updatedAt: unsealedSession.createdAt,
-    };
-
-    const syntheticDelegate: SealedDelegatePayload = {
-      ownerDid: this.ownerDid,
-      entryId: contextId,
-      clientId: contextId,
-      grantGeneration: Number(row.grant_generation),
-      allowedProtocols,
-      allowedMemoryScopes: [...DEFAULT_CONNECTOR_MEMORY_SCOPES],
-      providerDid: unsealedSession.providerDid,
-      delegatePortableDid: unsealedSession.delegatePortableDid,
-      delegateGrants: unsealedSession.delegateGrants,
-      sessionRevocations: unsealedSession.sessionRevocations,
-      dwnEndpoints: unsealedSession.dwnEndpoints,
-      scopeProtocols: unsealedSession.scopeProtocols,
-      delegatedSession: unsealedSession,
-      sealedAt: unsealedSession.createdAt,
-    };
-
-    const handle = await pool.acquireHandle(syntheticEntry, syntheticDelegate, { verify });
+    const handle = await this.sessionPool.acquireHandle(
+      {
+        ownerDid: this.ownerDid,
+        contextId,
+        grantGeneration: Number(row.grant_generation),
+        allowedProtocols,
+        session: unsealedSession,
+        backgroundWrites,
+      },
+      { verify },
+    );
     return { handle, allowedProtocols, unsealedSession };
   }
 
@@ -518,12 +477,10 @@ export class WorkerMachineRuntime {
       // to answer it cost about four seconds per session each time the worker woke, before anything was done.
       // Whether a session still stands is learned when it is used.
       try {
-        const main = await this.acquireDelegatedHandle(
-          BACKGROUND_CONTEXT_ID,
-          undefined,
-          this.backgroundSessionPool,
-          false,
-        );
+        const main = await this.acquireDelegatedHandle(BACKGROUND_CONTEXT_ID, undefined, {
+          verify: false,
+          backgroundWrites: true,
+        });
         return {
           enbox: main.handle.enbox,
           allowedModules: [
@@ -546,12 +503,10 @@ export class WorkerMachineRuntime {
     for (const contextId of candidates) {
       if (module && !verify && this.refusedSessions.has(refusal(contextId, module))) continue;
       try {
-        const { handle, allowedProtocols } = await this.acquireDelegatedHandle(
-          contextId,
-          undefined,
-          this.backgroundSessionPool,
+        const { handle, allowedProtocols } = await this.acquireDelegatedHandle(contextId, undefined, {
           verify,
-        );
+          backgroundWrites: true,
+        });
         if (module && !allowedProtocols.includes(module)) continue;
         if (operation?.operation === 'promote-attachment-to-file' && !allowedProtocols.includes(BRIAND_PROTOCOL_URI))
           continue;
@@ -710,7 +665,7 @@ export class WorkerMachineRuntime {
       const code = (err as { status?: { code?: number } })?.status?.code;
       const msg = err instanceof Error ? err.message : String(err);
       if (code === 401 || code === 403 || /unauthorized|forbidden|revoked|grant/i.test(msg)) {
-        await this.delegatedSessionPool.evictForConnector(this.ownerDid, input.contextId);
+        await this.sessionPool.evictForConnector(this.ownerDid, input.contextId);
         throw new MemoryMcpError('Remote DWN rejected delegated read grant (revoked or unauthorized).', 401, 'REVOKED');
       }
       throw err;
@@ -739,9 +694,11 @@ export class WorkerMachineRuntime {
    * - Checkpoints SQLite WAL to disk
    */
   async prepareSuspend(): Promise<{ ok: true; preparedAt: string }> {
-    await this.sandboxManager.terminateAll();
-    await this.delegatedSessionPool.close();
-    await this.backgroundSessionPool.close();
+    for (const child of this.activeSandboxChildren) {
+      killProcessTree(child);
+    }
+    this.activeSandboxChildren.clear();
+    await this.sessionPool.close();
     // A frozen machine must not be holding a connection: the DWN would find it dead, and so would the next request.
     closeDwnSockets();
     // How this spell of work reached the DWN (counts only), then start counting afresh.

@@ -6,7 +6,7 @@ import type { PersonalApp } from '@briand/shared/personal-apps';
 import { steerJob } from '../background-client';
 import { Modal, errorText } from '../shared/ui';
 import AppCreator, { draftFromApp } from './AppCreator';
-import AppPreview from './AppPreview';
+import AppLiveFrame from './AppLiveFrame';
 import ShareAppDialog from './ShareAppDialog';
 
 export function AppBuildSteerBox({
@@ -115,12 +115,13 @@ export function AppBuildModals({
     <>
       {preview && appId && version && (
         <Modal workspace title={name} className="app-preview-modal" closeLabel="Close preview" onClose={onClosePreview}>
-          <AppPreview
+          <AppLiveFrame
             appId={appId}
             versionId={version}
             appName={name}
             publishedUrl={url}
             versionIsPublished={versionIsPublished}
+            layout="modal"
           />
         </Modal>
       )}
@@ -140,12 +141,13 @@ export function AppBuildModals({
               <span>{verification.failedChecks[0]!.summary}</span>
             </div>
           ) : null}
-          <AppPreview
+          <AppLiveFrame
             appId={appId}
             versionId={version}
             appName={name}
             publishedUrl={url}
             versionIsPublished={versionIsPublished}
+            layout="modal"
           />
           <div className="app-card-actions" style={{ marginTop: 14 }}>
             <button type="button" className="button secondary" disabled={busy} onClick={onCloseHeldReview}>
@@ -162,20 +164,7 @@ export function AppBuildModals({
           </div>
         </Modal>
       )}
-      {sharingApp && sharingApp.publishedUrl && (
-        <ShareAppDialog
-          ownerDid={owner}
-          appName={sharingApp.name}
-          publishedUrl={sharingApp.publishedUrl}
-          supportsDemo={(sharingApp.manifest.runtimeVersion ?? 1) >= 1}
-          hasNewerDraft={Boolean(
-            sharingApp.publishedVersion &&
-              sharingApp.currentVersion &&
-              sharingApp.publishedVersion !== sharingApp.currentVersion,
-          )}
-          onClose={onCloseShare}
-        />
-      )}
+      {sharingApp?.publishedUrl && <ShareAppDialog ownerDid={owner} app={sharingApp} onClose={onCloseShare} />}
       {editing && editableApp && (
         <AppCreator
           owner={owner}

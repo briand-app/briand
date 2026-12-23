@@ -366,7 +366,7 @@ test('MCP safety framing, recursive scrubbing, memory_propose batch jobIds and j
     coordinator: { jobs: ledger, jobRunner: runner },
     submit: (
       ownerDid: string,
-      kind: 'memory.propose' | 'records.read' | 'conversation.sync',
+      kind: 'memory.propose' | 'module.access' | 'conversation.sync',
       input: unknown,
       requestId: string,
       jobOrigin: typeof origin,
@@ -432,26 +432,25 @@ test('MCP safety framing, recursive scrubbing, memory_propose batch jobIds and j
       (err: unknown) => err instanceof MemoryMcpError && err.code === 'JEV_BLOCKED',
     );
 
-    // job_status(waitSeconds) fetches records.read result when job completes during the wait.
-    const readJob = ledger.enqueue({
+    // job_status(waitSeconds) waits for a running job to settle during the wait window.
+    const accessJob = ledger.enqueue({
       ownerDid: owner,
-      kind: 'records.read',
-      title: 'records.read',
-      input: { module: 'https://enbox.id/modules/watchlist', path: 'holding' },
-      idempotencyKey: 'read-wait-1',
+      kind: 'module.access',
+      title: 'module.access',
+      input: { module: 'https://enbox.id/modules/watchlist', access: 'read' },
+      idempotencyKey: 'access-wait-1',
       origin,
     });
     setTimeout(() => {
-      const lease = ledger.claim(30_000, ['records.read']);
+      const lease = ledger.claim(30_000, ['module.access']);
       if (lease) {
-        ledger.complete(lease, { readRequest: { module: 'https://enbox.id/modules/watchlist', path: 'holding' } });
+        ledger.complete(lease, { module: 'https://enbox.id/modules/watchlist', access: 'read', installed: true });
       }
     }, 120);
 
-    const waited = await mcp.callTool('job_status', { jobId: readJob.id, waitSeconds: 3 });
+    const waited = await mcp.callTool('job_status', { jobId: accessJob.id, waitSeconds: 3 });
     assert.equal(waited.status, 'succeeded');
-    assert.equal(waited.job, undefined);
-    assert.deepEqual(waited.records, [{ id: 'rec-wait-1', data: { symbol: 'NVDA' } }]);
+    assert.equal(waited.jobId, accessJob.id);
   } finally {
     runner.close();
     ledger.close();

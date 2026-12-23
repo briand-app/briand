@@ -136,193 +136,82 @@ async function writeNotebookDelta(
   op: Extract<BackgroundDataOperation, { operation: 'notebook-write' }>,
   assertActive: () => void,
 ): Promise<BackgroundDataResult> {
-  const semanticHash = digest(
-    canonicalJson({
-      pageContextId: op.pageContextId,
-      mode: op.mode,
-      text: op.text,
-    }),
-  );
+  const semanticHash = digest(canonicalJson({ pageContextId: op.pageContextId, mode: op.mode, text: op.text }));
+  let planned: ReturnType<typeof planNotebookEdit> | undefined;
+  let initialDeltaCount = 0;
 
-  // Check/replay any existing outbox row by semantic digest before calling planNotebookEdit
-  // (which creates a fresh random Yjs clientID and different delta bytes on every call).
-  const existingRow = (ctx.db
-    .prepare('SELECT operation_id, digest, state, record_id, data_cid FROM background_dwn_outbox WHERE operation_id=?')
-    .get(op.operationId) ??
-    ctx.db
-      .prepare(
-        'SELECT operation_id, digest, state, record_id, data_cid FROM background_dwn_outbox WHERE operation_id=?',
-      )
-      .get(`${op.operationId}:repub`)) as
-    | { operation_id: string; digest: string; state: string; record_id: string; data_cid: string }
-    | undefined;
-
-  if (existingRow) {
-    if (existingRow.state === 'forgotten') {
-      throw new BackgroundDwnError('This source was forgotten.', 'SOURCE_FORGOTTEN', 410);
-    }
-    if (existingRow.digest !== semanticHash) {
-      throw new BackgroundDwnError(
-        'This operation key was already used for different binary data.',
-        'BACKGROUND_OPERATION_CONFLICT',
-        409,
-      );
-    }
-    let fallbackPlanned: ReturnType<typeof planNotebookEdit> | undefined;
+  try {
     try {
-      try {
-        const written = await executeOutboxWrite(ctx, {
-          enbox,
-          bundle,
-          module: NOTEBOOK_PROTOCOL_URI,
-          path: 'notebook/page/delta',
-          operationId: existingRow.operation_id,
-          sourceJobId: op.sourceJobId,
-          hash: semanticHash,
-          conflictMessage: 'This operation key was already used for different binary data.',
-          recordConflictMessage: 'The binary record already exists with different content.',
-          encryptionErrorMessage: 'The delegate could not prepare an encrypted binary write.',
-          assertActive,
-          prepare: async delegatedGrant => {
-            const deltas = await readNotebookDeltas(enbox, op.pageContextId, { unsentOnRefusal: true });
-            fallbackPlanned = planNotebookEdit(deltas, { mode: op.mode, text: op.text });
-            if (!fallbackPlanned.delta || !fallbackPlanned.delta.byteLength) {
-              throw new NotebookNoopError(fallbackPlanned.text, deltas.length);
-            }
-            assertActive();
-            const draft = await enbox.agent.processDwnRequest({
-              author: enbox.connectedDid,
-              target: enbox.connectedDid,
-              granteeDid: enbox.delegateDid,
-              messageType: DwnInterface.RecordsWrite,
-              store: false,
-              messageParams: {
-                module: NOTEBOOK_PROTOCOL_URI,
-                modulePath: 'notebook/page/delta',
-                dataFormat: 'application/octet-stream',
-                delegatedGrant,
-                parentContextId: op.pageContextId,
-              },
-              dataStream: new Blob([new Uint8Array(fallbackPlanned.delta)], { type: 'application/octet-stream' }),
-            });
-            return { draft };
-          },
-        });
-        const hydrated = await readNotebookDeltas(enbox, op.pageContextId);
+      const written = await executeOutboxWrite(ctx, {
+        enbox,
+        bundle,
+        module: NOTEBOOK_PROTOCOL_URI,
+        path: 'notebook/page/delta',
+        operationId: op.operationId,
+        sourceJobId: op.sourceJobId,
+        hash: semanticHash,
+        conflictMessage: 'This operation key was already used for different binary data.',
+        recordConflictMessage: 'The binary record already exists with different content.',
+        encryptionErrorMessage: 'The delegate could not prepare an encrypted binary write.',
+        assertActive,
+        prepare: async delegatedGrant => {
+          const deltas = await readNotebookDeltas(enbox, op.pageContextId, { unsentOnRefusal: true });
+          initialDeltaCount = deltas.length;
+          planned = planNotebookEdit(deltas, { mode: op.mode, text: op.text });
+          if (!planned.delta || !planned.delta.byteLength) {
+            throw new NotebookNoopError(planned.text, deltas.length);
+          }
+          assertActive();
+          const draft = await enbox.agent.processDwnRequest({
+            author: enbox.connectedDid,
+            target: enbox.connectedDid,
+            granteeDid: enbox.delegateDid,
+            messageType: DwnInterface.RecordsWrite,
+            store: false,
+            messageParams: {
+              module: NOTEBOOK_PROTOCOL_URI,
+              modulePath: 'notebook/page/delta',
+              dataFormat: 'application/octet-stream',
+              delegatedGrant,
+              parentContextId: op.pageContextId,
+            },
+            dataStream: new Blob([new Uint8Array(planned.delta)], { type: 'application/octet-stream' }),
+          });
+          return { draft };
+        },
+      });
+      if (planned) {
         return {
           committed: true,
           recordId: written.recordId,
           dataCid: written.dataCid,
           notebookPage: {
             pageContextId: op.pageContextId,
-            text: hydrateNotebookText(hydrated),
-            deltaCount: hydrated.length,
+            text: planned.text,
+            deltaCount: initialDeltaCount + 1,
             deltaRecordId: written.recordId,
           },
         };
-      } catch (error) {
-        if (error instanceof NotebookNoopError) {
-          return {
-            committed: true,
-            notebookPage: { pageContextId: op.pageContextId, text: error.text, deltaCount: error.deltaCount },
-          };
-        }
-        const dwnReply = (
-          error as { dwnReply?: { code?: number; errorCode?: string; info?: { squashFloorTimestamp?: string } } }
-        )?.dwnReply;
-        if (
-          dwnReply &&
-          classifyNotebookWriteResult({
-            code: dwnReply.code ?? 409,
-            errorCode: dwnReply.errorCode,
-            info: dwnReply.info,
-          }) === 'backstop'
-        ) {
-          const floor = notebookSquashFloorTimestamp({
-            code: dwnReply.code ?? 409,
-            errorCode: dwnReply.errorCode,
-            info: dwnReply.info,
-          });
-          const existingDeltas = await readNotebookDeltas(enbox, op.pageContextId, { unsentOnRefusal: true });
-          const replanned = fallbackPlanned ?? planNotebookEdit(existingDeltas, { mode: op.mode, text: op.text });
-          if (!fallbackPlanned) fallbackPlanned = replanned;
-          const republish = replanned.republish(floor);
-          if (republish && republish.delta.byteLength) {
-            const written = await writeBinaryRecord(
-              ctx,
-              enbox,
-              bundle,
-              {
-                module: NOTEBOOK_PROTOCOL_URI,
-                path: 'notebook/page/delta',
-                operationId: op.operationId,
-                parentContextId: op.pageContextId,
-                bytes: Buffer.from(republish.delta),
-                dataFormat: 'application/octet-stream',
-                digest: semanticHash,
-                ...(republish.messageTimestamp ? { messageTimestamp: republish.messageTimestamp } : {}),
-                ...(op.sourceJobId ? { sourceJobId: op.sourceJobId } : {}),
-              },
-              assertActive,
-            );
-            return {
-              committed: true,
-              recordId: written.recordId,
-              dataCid: written.dataCid,
-              notebookPage: {
-                pageContextId: op.pageContextId,
-                text: replanned.text,
-                deltaCount: existingDeltas.length + 1,
-                deltaRecordId: written.recordId,
-              },
-            };
-          }
-        }
-        throw error;
       }
-    } finally {
-      fallbackPlanned?.destroy();
-    }
-  }
-
-  const existingDeltas = await readNotebookDeltas(enbox, op.pageContextId, { unsentOnRefusal: true });
-  const planned = planNotebookEdit(existingDeltas, { mode: op.mode, text: op.text });
-  try {
-    if (!planned.delta || !planned.delta.byteLength) {
-      return {
-        committed: true,
-        notebookPage: { pageContextId: op.pageContextId, text: planned.text, deltaCount: existingDeltas.length },
-      };
-    }
-    try {
-      const written = await writeBinaryRecord(
-        ctx,
-        enbox,
-        bundle,
-        {
-          module: NOTEBOOK_PROTOCOL_URI,
-          path: 'notebook/page/delta',
-          operationId: op.operationId,
-          parentContextId: op.pageContextId,
-          bytes: Buffer.from(planned.delta),
-          dataFormat: 'application/octet-stream',
-          digest: semanticHash,
-          ...(op.sourceJobId ? { sourceJobId: op.sourceJobId } : {}),
-        },
-        assertActive,
-      );
+      const hydrated = await readNotebookDeltas(enbox, op.pageContextId);
       return {
         committed: true,
         recordId: written.recordId,
         dataCid: written.dataCid,
         notebookPage: {
           pageContextId: op.pageContextId,
-          text: planned.text,
-          deltaCount: existingDeltas.length + 1,
+          text: hydrateNotebookText(hydrated),
+          deltaCount: hydrated.length,
           deltaRecordId: written.recordId,
         },
       };
     } catch (error) {
+      if (error instanceof NotebookNoopError) {
+        return {
+          committed: true,
+          notebookPage: { pageContextId: op.pageContextId, text: error.text, deltaCount: error.deltaCount },
+        };
+      }
       const dwnReply = (
         error as { dwnReply?: { code?: number; errorCode?: string; info?: { squashFloorTimestamp?: string } } }
       )?.dwnReply;
@@ -339,6 +228,11 @@ async function writeNotebookDelta(
           errorCode: dwnReply.errorCode,
           info: dwnReply.info,
         });
+        if (!planned) {
+          const existingDeltas = await readNotebookDeltas(enbox, op.pageContextId, { unsentOnRefusal: true });
+          initialDeltaCount = existingDeltas.length;
+          planned = planNotebookEdit(existingDeltas, { mode: op.mode, text: op.text });
+        }
         const republish = planned.republish(floor);
         if (republish && republish.delta.byteLength) {
           const written = await writeBinaryRecord(
@@ -365,7 +259,7 @@ async function writeNotebookDelta(
             notebookPage: {
               pageContextId: op.pageContextId,
               text: planned.text,
-              deltaCount: existingDeltas.length + 1,
+              deltaCount: initialDeltaCount + 1,
               deltaRecordId: written.recordId,
             },
           };
@@ -374,6 +268,6 @@ async function writeNotebookDelta(
       throw error;
     }
   } finally {
-    planned.destroy();
+    planned?.destroy();
   }
 }

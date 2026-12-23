@@ -23,13 +23,12 @@ import {
   AppStore,
   clearDecodedSnapshots,
   createObservedCollection,
-  disposeValidatorWorker,
   EMPTY_COLLECTION_STATE,
   FILES_PROTOCOL_URI,
   isSafeInlineImageMime,
   resolveDeclaredBinding,
   setBootData,
-  validateRecordWithWorker,
+  validateRecordData,
   type AcquiredFileMedia,
   type AppBootData,
   type AppCollectionOptions,
@@ -223,7 +222,6 @@ export function createDemoApplication(boot: AppBootData): ApplicationRuntime {
     async disconnect() {
       connected = false;
       clearDecodedSnapshots();
-      disposeValidatorWorker();
       publishConn();
       return connSnapshot;
     },
@@ -273,7 +271,7 @@ export function createDemoApplication(boot: AppBootData): ApplicationRuntime {
       }
       const normalized = normalizeRecordForSchema(inputData as Record<string, unknown>, schema, bundle.schemas);
       if (schema) {
-        await validateRecordWithWorker(moduleUri, path, normalized);
+        validateRecordData(moduleUri, path, normalized);
         await validateBriandRefs(normalized, schema, lookupBriandTargets(moduleUri), bundle.schemas, path);
       }
       const res = writePreviewRecord(fixtures, 'records.create', descriptor, {
@@ -314,7 +312,7 @@ export function createDemoApplication(boot: AppBootData): ApplicationRuntime {
         { mode: 'merge' },
       );
       if (schema) {
-        await validateRecordWithWorker(moduleUri, path, toValidate);
+        validateRecordData(moduleUri, path, toValidate);
         await validateBriandRefs(toWrite, schema, lookupBriandTargets(moduleUri), bundle.schemas, path);
       }
       writePreviewRecord(fixtures, 'records.update', descriptor, {
@@ -516,7 +514,6 @@ export function createDemoApplication(boot: AppBootData): ApplicationRuntime {
     async dispose() {
       await connection.dispose();
       clearDecodedSnapshots();
-      disposeValidatorWorker();
       collectionCache.clear();
       childrenCache.clear();
       appListeners.clear();

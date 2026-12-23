@@ -8,9 +8,8 @@ import {
 } from '@briand/shared/attachments';
 import {
   detectBubblewrapAvailable,
-  executeWorkerLotCommand,
+  executeSandboxedCommand,
   normalizeUseBwrapOption,
-  resolveWorkerLotLayout,
   type UseBwrapMode,
   WorkerSandboxSecurityError,
 } from '../worker-sandbox.js';
@@ -93,26 +92,26 @@ export async function executeCodeLocally(
   const rawRootDir = await mkdtemp(join(tmpdir(), 'briand-code-'));
   const rootDir = await realpath(rawRootDir).catch(() => rawRootDir);
   try {
-    const layout = resolveWorkerLotLayout(join(rootDir, 'lots'), 1, 'code-sandbox');
-    await mkdir(join(layout.workDir, 'inputs'), { recursive: true, mode: 0o700 });
-    await mkdir(join(layout.workDir, 'outputs'), { recursive: true, mode: 0o700 });
-    await writeFile(join(layout.workDir, '_data.json'), dataJson, 'utf8');
-    await writeFile(join(layout.workDir, '_user.js'), input.code, 'utf8');
-    await writeFile(join(layout.workDir, '_runner.mjs'), SANDBOX_RUNNER_SCRIPT, 'utf8');
+    const workDir = join(rootDir, 'work');
+    await mkdir(join(workDir, 'inputs'), { recursive: true, mode: 0o700 });
+    await mkdir(join(workDir, 'outputs'), { recursive: true, mode: 0o700 });
+    await writeFile(join(workDir, '_data.json'), dataJson, 'utf8');
+    await writeFile(join(workDir, '_user.js'), input.code, 'utf8');
+    await writeFile(join(workDir, '_runner.mjs'), SANDBOX_RUNNER_SCRIPT, 'utf8');
     for (const file of files) {
       const safe = validateSandboxFilename(file.name);
-      await writeFile(join(layout.workDir, 'inputs', safe), file.content, 'utf8');
+      await writeFile(join(workDir, 'inputs', safe), file.content, 'utf8');
     }
 
     const bwrapMode = normalizeUseBwrapOption(options.useBwrap);
     const willUseBwrap =
       bwrapMode === 'required' || (bwrapMode === 'auto' && (await detectBubblewrapAvailable(options.bwrapBinary)));
-    const sandboxWorkDir = willUseBwrap ? '/workspace' : layout.workDir;
+    const sandboxWorkDir = willUseBwrap ? '/workspace' : workDir;
 
     let execResult;
     try {
-      execResult = await executeWorkerLotCommand(
-        layout,
+      execResult = await executeSandboxedCommand(
+        workDir,
         [
           process.execPath,
           '--permission',
@@ -145,7 +144,7 @@ export async function executeCodeLocally(
       throw err;
     }
 
-    const outputsDir = join(layout.workDir, 'outputs');
+    const outputsDir = join(workDir, 'outputs');
     let parsedResult: { ok?: boolean; result?: unknown; error?: string } | undefined;
     try {
       const rawRes = await readFile(join(outputsDir, '_result.json'), 'utf8');

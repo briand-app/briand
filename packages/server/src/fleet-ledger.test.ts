@@ -2,26 +2,26 @@ import { describe, it } from 'node:test';
 import assert from 'node:assert/strict';
 import { createHash } from 'node:crypto';
 import { DidDht } from '@enbox/dids';
-import { ACCOUNT_GRANT_PROTOCOL } from '@briand/shared/auth-contract';
+import { WORKSPACE_PROTOCOL_URI } from '@briand/shared/workspace-protocol';
 import { syntheticAccountGrant } from '@briand/shared/synthetic-account';
 import { verifyWorkloadGrantProof } from './account-proof.js';
 import { FleetLedger } from './fleet-ledger.js';
 
 describe('Workload Account Proofs and Machine Ledger', () => {
-  it('verifies owner-signed account grants on the active protocol', async () => {
+  it('verifies owner-signed workspace write grants', async () => {
     const owner = await DidDht.create({ options: { publish: false } });
     const delegate = await DidDht.create({ options: { publish: false } });
     const expiresAt = Date.now() + 60_000;
     const { grant } = await syntheticAccountGrant(delegate.uri, {
       owner,
       expiresAt,
-      protocol: ACCOUNT_GRANT_PROTOCOL,
+      management: true,
     });
 
     const verified = await verifyWorkloadGrantProof(grant, owner.uri, delegate.uri);
     assert.equal(verified.ownerDid, owner.uri);
     assert.equal(verified.granteeDid, delegate.uri);
-    assert.equal(verified.protocol, ACCOUNT_GRANT_PROTOCOL);
+    assert.equal(verified.protocol, WORKSPACE_PROTOCOL_URI);
     assert.equal(verified.expiresAt, expiresAt);
   });
 
@@ -33,9 +33,6 @@ describe('Workload Account Proofs and Machine Ledger', () => {
     const machine = ledger.ensureMachine(accountId);
     assert.equal(machine.tier, 'standard');
     assert.equal(machine.status, 'suspended');
-    assert.equal(machine.tierSpec.cpus, 2);
-    assert.equal(machine.tierSpec.memoryMb, 2048);
-    assert.equal(machine.tierSpec.volumeGb, 2);
 
     ledger.markMachineAwake(accountId);
     assert.equal(ledger.getMachine(accountId)?.status, 'running');

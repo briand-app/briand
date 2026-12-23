@@ -7,7 +7,7 @@ import type { ProtocolDetail } from '@briand/shared/record-schema';
 import { backgroundApi } from '../background-client';
 import { findDirectoryBundle } from '../browser-protocols';
 import '../data/records.css';
-import { browserProtocols } from '../enbox-client';
+import { browserProtocols } from '../enbox';
 import {
   canOneClickSaveAll,
   draftClientIssues,

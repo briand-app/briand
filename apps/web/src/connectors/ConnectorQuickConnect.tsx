@@ -1,28 +1,26 @@
 import type { ReactNode } from 'react';
 import type { ConnectorRegistrationEntry } from '@briand/shared/capability-contract';
-import { Check, Copy, Download, ExternalLink, LoaderCircle, Sparkles } from 'lucide-react';
+import { Check, Copy, Download, ExternalLink, Sparkles } from 'lucide-react';
 import { type ConnectorConnectionBundle, QUICK_CONNECT_PRESETS, type QuickConnectPreset } from './connector-helpers';
-import { CopyField, CopyLabel } from './ConnectorSetupCard';
+import { CopyField, CopyLabel, OAuthSnippetFields } from './ConnectorSetupCard';
+
+type SetupTarget = Pick<ConnectorRegistrationEntry, 'clientId' | 'displayName'>;
 
 interface QuickConnectPresetCardProps {
   preset: QuickConnectPreset;
   existing?: ConnectorRegistrationEntry;
   bundle?: ConnectorConnectionBundle;
-  isBusy: boolean;
   copiedKey: string | null;
   onCopy: (key: string, text: string) => void;
-  onQuickConnect: (preset: QuickConnectPreset) => void;
-  onOpenConnectionSetup: (conn: ConnectorRegistrationEntry, options?: { openUrl?: string }) => void;
+  onOpenConnectionSetup: (target: SetupTarget, options?: { openUrl?: string }) => void;
 }
 
 function QuickConnectPresetCard({
   preset,
   existing,
   bundle,
-  isBusy,
   copiedKey,
   onCopy,
-  onQuickConnect,
   onOpenConnectionSetup,
 }: QuickConnectPresetCardProps) {
   const justCopied = copiedKey === `quick-${preset.clientId}`;
@@ -50,28 +48,15 @@ function QuickConnectPresetCard({
       <p>{preset.tagline}</p>
       <div className="card-actions">
         {!existing ? (
-          <button type="button" className="button primary" disabled={isBusy} onClick={() => onQuickConnect(preset)}>
-            {isBusy ? (
-              <>
-                <LoaderCircle size={14} className="spin" /> Connecting…
-              </>
-            ) : (
-              <>
-                <Sparkles size={14} /> Connect {preset.displayName}
-              </>
-            )}
+          <button type="button" className="button primary" onClick={() => onOpenConnectionSetup(preset)}>
+            <Sparkles size={14} /> Connect {preset.displayName}
           </button>
         ) : preset.kind === 'cursor' && bundle?.cursorDeepLink ? (
           <>
             <a href={bundle.cursorDeepLink} className="button primary">
               <ExternalLink size={14} /> Install in Cursor
             </a>
-            <button
-              type="button"
-              className="button secondary"
-              disabled={isBusy}
-              onClick={() => onOpenConnectionSetup(existing)}
-            >
+            <button type="button" className="button secondary" onClick={() => onOpenConnectionSetup(existing)}>
               {justCopied ? (
                 <>
                   <Check size={14} /> Copied
@@ -89,7 +74,6 @@ function QuickConnectPresetCard({
               <button
                 type="button"
                 className="button primary"
-                disabled={isBusy}
                 onClick={() => onOpenConnectionSetup(existing, { openUrl: preset.webSettingsUrl })}
               >
                 {justCopied ? (
@@ -106,14 +90,9 @@ function QuickConnectPresetCard({
             <button
               type="button"
               className={preset.webSettingsUrl ? 'button secondary' : 'button primary'}
-              disabled={isBusy}
               onClick={() => onOpenConnectionSetup(existing)}
             >
-              {isBusy ? (
-                <>
-                  <LoaderCircle size={14} className="spin" /> Preparing…
-                </>
-              ) : justCopied ? (
+              {justCopied ? (
                 <>
                   <Check size={14} /> Copied
                 </>
@@ -153,11 +132,9 @@ interface ConnectorQuickConnectProps {
   publicSetup: ConnectorConnectionBundle | null;
   activeConnectors: ConnectorRegistrationEntry[];
   connectionBundlesByClient: Record<string, ConnectorConnectionBundle>;
-  quickBusyClientId: string | null;
   copiedKey: string | null;
   onCopy: (key: string, text: string) => void;
-  onQuickConnect: (preset: QuickConnectPreset) => void;
-  onOpenConnectionSetup: (conn: ConnectorRegistrationEntry, options?: { openUrl?: string }) => void;
+  onOpenConnectionSetup: (target: SetupTarget, options?: { openUrl?: string }) => void;
   children?: ReactNode;
 }
 
@@ -165,10 +142,8 @@ export function ConnectorQuickConnect({
   publicSetup,
   activeConnectors,
   connectionBundlesByClient,
-  quickBusyClientId,
   copiedKey,
   onCopy,
-  onQuickConnect,
   onOpenConnectionSetup,
   children,
 }: ConnectorQuickConnectProps) {
@@ -196,30 +171,10 @@ export function ConnectorQuickConnect({
           />
           <details style={{ marginTop: '0.5rem' }}>
             <summary className="text-button">OpenAPI Actions, Claude Code &amp; Codex OAuth setup</summary>
-            <CopyField
-              label="Public OpenAPI 3.1 Action URL (OAuth 2.1 — credential-free)"
-              value={publicSetup.openApiUrl}
-              copyKey="public-openapi-url"
-              buttonLabel="Copy"
-              ariaLabel="Public OpenAPI Action URL"
-              copiedKey={copiedKey}
-              onCopy={onCopy}
-            />
-            <CopyField
-              label="Claude Code (OAuth 2.1)"
-              value={publicSetup.claudeCodeCommand}
-              copyKey="public-claude-code-cmd"
-              buttonLabel="Copy"
-              ariaLabel="Public Claude Code OAuth command"
-              copiedKey={copiedKey}
-              onCopy={onCopy}
-            />
-            <CopyField
-              label="Codex (OAuth 2.1)"
-              value={publicSetup.codexCommand || `codex mcp add briand --url ${publicSetup.baseMcpUrl}`}
-              copyKey="public-codex-cmd"
-              buttonLabel="Copy"
-              ariaLabel="Public Codex OAuth command"
+            <OAuthSnippetFields
+              connection={publicSetup}
+              keyPrefix="public"
+              includeOpenApi
               copiedKey={copiedKey}
               onCopy={onCopy}
             />
@@ -234,10 +189,8 @@ export function ConnectorQuickConnect({
             preset={preset}
             existing={activeConnectors.find(c => c.clientId === preset.clientId)}
             bundle={connectionBundlesByClient[preset.clientId] ?? publicSetup ?? undefined}
-            isBusy={quickBusyClientId === preset.clientId}
             copiedKey={copiedKey}
             onCopy={onCopy}
-            onQuickConnect={onQuickConnect}
             onOpenConnectionSetup={onOpenConnectionSetup}
           />
         ))}

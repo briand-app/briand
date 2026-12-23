@@ -5,12 +5,7 @@ import {
   type PurgeTombstoneRecord,
   type RecordType,
 } from '@briand/shared/briand-protocol';
-import {
-  buildCoordinatorSpiffeId,
-  ownerDidHash,
-  type ActorOriginClass,
-  type SpiffeActorProvenance,
-} from '@briand/shared/capability-contract';
+import { ownerDidHash, type ActorOriginClass, type ActorProvenance } from '@briand/shared/capability-contract';
 import {
   computeMemoryRevisionFingerprint,
   confirmMemoryStatus,
@@ -40,11 +35,10 @@ export async function buildBrowserProvenanceRecord(
   owner: string,
   originClass: ActorOriginClass = 'user',
   coordinatorId = 'browser-workspace',
-): Promise<SpiffeActorProvenance> {
+): Promise<ActorProvenance> {
   const hash = await ownerDidHash(owner);
   return {
-    spiffeId: buildCoordinatorSpiffeId(hash, coordinatorId),
-    workloadKind: 'coordinator',
+    actorId: `coordinator:${hash}:${coordinatorId}`,
     originClass,
     recordedAt: nowIso(),
   };
@@ -137,7 +131,7 @@ export async function writePurgeTombstone(
     targetDigest,
     cascadedDigests: [...new Set(cascadedDigests)],
     createdAt: nowIso(),
-    actorSpiffeId: prov.spiffeId,
+    actorSpiffeId: prov.actorId,
   };
   await withBrowserLock(`enbox-purge-tombstones:${owner}`, async () => {
     const existingLocal = (await ctx.readLocalState<string[]>(owner, 'purge-tombstones')) || [];

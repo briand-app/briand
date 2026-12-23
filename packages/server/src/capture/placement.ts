@@ -5,7 +5,8 @@ import { canonicalJson, isRecord, validRecordParent } from '@briand/shared/recor
 import type { CaptureCandidate } from '@briand/shared/workspace-protocol';
 import type { JobExecutionContext } from '../background-job-runner.js';
 import { parentLabelOf, resolveParentChain, type ParentChainCache } from './links.js';
-import type { CaptureCheckpoint, CaptureHost, CaptureInput } from './types.js';
+import type { CaptureService } from './service.js';
+import type { CaptureCheckpoint, CaptureInput } from './types.js';
 
 function wordMatches(label: string, haystack: string): boolean {
   if (label.length < 2 || !haystack) return false;
@@ -102,7 +103,7 @@ function matchParentPool(
  * truncated traversal. Automatic capture abstains on missing access, zero, or ambiguous parents.
  */
 export async function placeNested(
-  host: CaptureHost,
+  host: CaptureService,
   owner: string,
   input: CaptureInput,
   checkpoint: CaptureCheckpoint,

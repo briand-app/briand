@@ -150,34 +150,9 @@ function openPreparedSeccompFd(workDir: string): number | undefined {
   return openSync(filterPath, 'r');
 }
 
-interface WorkerLotLayout {
-  lotRootDir: string;
-  slotIndex: number;
-  workerDid: string;
-  workDir: string;
-  vaultDir: string;
-}
-
-export function resolveWorkerLotLayout(baseLotsDir: string, slotIndex: number, workerDid: string): WorkerLotLayout {
-  if (!Number.isInteger(slotIndex) || slotIndex < 1 || slotIndex > 100) {
-    throw new WorkerSandboxSecurityError('Invalid worker lot slot index.', 'INVALID_SLOT_INDEX', 400);
-  }
-  const padded = String(slotIndex).padStart(2, '0');
-  const lotRootDir = resolve(baseLotsDir, `slot-${padded}`);
-  const workDir = join(lotRootDir, 'work');
-  const vaultDir = join(lotRootDir, 'vault');
-  return {
-    lotRootDir,
-    slotIndex,
-    workerDid,
-    workDir,
-    vaultDir,
-  };
-}
-
-/** Builds the hardened Bubblewrap (bwrap) command arguments for an air-gapped worker lot. */
+/** Builds the hardened Bubblewrap (bwrap) command arguments for an air-gapped build or code workspace. */
 export function buildWorkerBwrapArgs(
-  layout: WorkerLotLayout,
+  workDir: string,
   command: readonly string[],
   options: { extraReadOnlyPaths?: readonly string[]; seccompFd?: number } = {},
 ): string[] {
@@ -224,13 +199,6 @@ export function buildWorkerBwrapArgs(
 
   for (const extraRo of options.extraReadOnlyPaths ?? []) {
     const resolvedRo = resolve(extraRo);
-    if (resolvedRo === layout.vaultDir || resolvedRo.startsWith(`${layout.vaultDir}/`)) {
-      throw new WorkerSandboxSecurityError(
-        'Cannot mount worker vault directory inside sandbox.',
-        'VAULT_MOUNT_FORBIDDEN',
-        403,
-      );
-    }
     if (existsSync(resolvedRo)) {
       args.push('--ro-bind', resolvedRo, resolvedRo);
     }
@@ -249,7 +217,7 @@ export function buildWorkerBwrapArgs(
     '--tmpfs',
     '/tmp',
     '--bind',
-    layout.workDir,
+    resolve(workDir),
     '/workspace',
     '--chdir',
     '/workspace',
@@ -263,19 +231,13 @@ export function buildWorkerBwrapArgs(
     '--setenv',
     'PATH',
     pathEnv,
-    '--setenv',
-    'ENBOX_WORKER_DID',
-    layout.workerDid,
-    '--setenv',
-    'ENBOX_SLOT_INDEX',
-    String(layout.slotIndex),
   );
 
   args.push('--', ...command);
   return args;
 }
 
-interface SandboxExecutionResult {
+export interface SandboxExecutionResult {
   command: string[];
   cwd: string;
   exitCode: number;
@@ -346,7 +308,7 @@ export function normalizeUseBwrapOption(useBwrap?: UseBwrapMode): 'required' | '
   return process.env.ENBOX_UNSAFE_NO_SANDBOX === '1' ? 'auto' : 'required';
 }
 
-interface ExecuteWorkerLotCommandOptions {
+export interface SandboxExecutionOptions {
   timeoutMs?: number;
   maxOutputBytes?: number;
   strictMaxOutput?: boolean;
@@ -358,7 +320,7 @@ interface ExecuteWorkerLotCommandOptions {
   signal?: AbortSignal;
 }
 
-function killProcessTree(child: ChildProcess): void {
+export function killProcessTree(child: ChildProcess): void {
   if (process.platform !== 'win32' && typeof child.pid === 'number' && child.pid > 0) {
     try {
       process.kill(-child.pid, 'SIGKILL');
@@ -373,18 +335,19 @@ function killProcessTree(child: ChildProcess): void {
   }
 }
 
-/** Executes a command inside a worker's isolated lot work directory.
+/** Executes a command inside an isolated workspace directory.
  * Enforces sanitized environment (zero secrets), working directory isolation,
  * bounded stdout/stderr, wall-clock timeout, and fail-closed bwrap isolation when required. */
-export async function executeWorkerLotCommand(
-  layout: WorkerLotLayout,
+export async function executeSandboxedCommand(
+  workDir: string,
   command: readonly string[],
-  options: ExecuteWorkerLotCommandOptions = {},
+  options: SandboxExecutionOptions = {},
 ): Promise<SandboxExecutionResult> {
   if (!command.length || command.some(arg => typeof arg !== 'string' || !arg.length || arg.includes('\u0000'))) {
     throw new WorkerSandboxSecurityError('Provide a non-empty command array.', 'INVALID_COMMAND', 400);
   }
-  await mkdir(layout.workDir, { recursive: true, mode: 0o700 });
+  const resolvedWorkDir = resolve(workDir);
+  await mkdir(resolvedWorkDir, { recursive: true, mode: 0o700 });
 
   const timeoutMs = Math.max(100, Math.min(60_000, options.timeoutMs ?? 10_000));
   const maxOutputBytes = options.maxOutputBytes ?? 32_768;
@@ -407,26 +370,24 @@ export async function executeWorkerLotCommand(
     useBwrap = await detectBubblewrapAvailable(options.bwrapBinary);
   }
 
-  const seccompHostFd = useBwrap ? openPreparedSeccompFd(layout.workDir) : undefined;
+  const seccompHostFd = useBwrap ? openPreparedSeccompFd(resolvedWorkDir) : undefined;
   const executable = useBwrap ? bwrapBin : command[0];
   const args = useBwrap
-    ? buildWorkerBwrapArgs(layout, command, {
+    ? buildWorkerBwrapArgs(resolvedWorkDir, command, {
         extraReadOnlyPaths: options.extraReadOnlyPaths,
         seccompFd: seccompHostFd !== undefined ? 3 : undefined,
       })
     : command.slice(1);
 
   const env: NodeJS.ProcessEnv = {
-    HOME: layout.workDir,
+    HOME: resolvedWorkDir,
     TMPDIR: tmpdir(),
     PATH: `/usr/local/bin:/usr/bin:/bin:${dirname(process.execPath)}`,
-    ENBOX_WORKER_DID: layout.workerDid,
-    ENBOX_SLOT_INDEX: String(layout.slotIndex),
   };
 
   return new Promise<SandboxExecutionResult>((resolvePromise, rejectPromise) => {
     if (options.signal?.aborted) {
-      rejectPromise(new WorkerSandboxSecurityError('Worker lot command aborted.', 'SANDBOX_ABORTED', 499));
+      rejectPromise(new WorkerSandboxSecurityError('Sandbox command aborted.', 'SANDBOX_ABORTED', 499));
       return;
     }
     const hasStdin = options.stdin !== undefined;
@@ -434,7 +395,7 @@ export async function executeWorkerLotCommand(
     let child: ChildProcess;
     try {
       child = spawn(executable, args, {
-        cwd: layout.workDir,
+        cwd: resolvedWorkDir,
         env,
         detached: isPosix,
         stdio:
@@ -517,18 +478,18 @@ export async function executeWorkerLotCommand(
       cleanup();
       if (timedOut) {
         rejectPromise(
-          new WorkerSandboxSecurityError(`Worker lot command timed out after ${timeoutMs}ms.`, 'SANDBOX_TIMEOUT', 408),
+          new WorkerSandboxSecurityError(`Sandbox command timed out after ${timeoutMs}ms.`, 'SANDBOX_TIMEOUT', 408),
         );
         return;
       }
       if (aborted) {
-        rejectPromise(new WorkerSandboxSecurityError('Worker lot command aborted.', 'SANDBOX_ABORTED', 499));
+        rejectPromise(new WorkerSandboxSecurityError('Sandbox command aborted.', 'SANDBOX_ABORTED', 499));
         return;
       }
       if (outputOverflow) {
         rejectPromise(
           new WorkerSandboxSecurityError(
-            `Worker lot stdout exceeded maximum cap of ${maxOutputBytes} bytes.`,
+            `Sandbox stdout exceeded maximum cap of ${maxOutputBytes} bytes.`,
             'SANDBOX_OUTPUT_OVERFLOW',
             413,
           ),
@@ -537,7 +498,7 @@ export async function executeWorkerLotCommand(
       }
       resolvePromise({
         command: [...command],
-        cwd: layout.workDir,
+        cwd: resolvedWorkDir,
         exitCode: code ?? 1,
         stdout: clampOutput(Buffer.concat(outChunks), maxOutputBytes),
         stderr: clampOutput(Buffer.concat(errChunks), maxOutputBytes),
@@ -546,45 +507,4 @@ export async function executeWorkerLotCommand(
       });
     });
   });
-}
-
-/**
- * Per-machine sandbox manager tracking active lot child processes across slots,
- * enforcing air-gapped `bwrap` execution (`--unshare-net`), real `/proc` socket peer
- * attestation, and clean process termination on machine `prepareSuspend()`.
- */
-export class WorkerSandboxManager {
-  private readonly activeChildProcesses = new Set<ChildProcess>();
-
-  constructor(
-    private readonly options: {
-      lotsBaseDir: string;
-      useBwrap?: UseBwrapMode;
-      bwrapBinary?: string;
-    },
-  ) {}
-
-  resolveLotLayout(slotIndex: number, workerDid: string): WorkerLotLayout {
-    return resolveWorkerLotLayout(this.options.lotsBaseDir, slotIndex, workerDid);
-  }
-
-  async runLotCommand(
-    layout: WorkerLotLayout,
-    command: readonly string[],
-    execOptions: Omit<ExecuteWorkerLotCommandOptions, 'activeChildrenSink'> = {},
-  ): Promise<SandboxExecutionResult> {
-    return executeWorkerLotCommand(layout, command, {
-      ...execOptions,
-      useBwrap: execOptions.useBwrap ?? this.options.useBwrap,
-      bwrapBinary: execOptions.bwrapBinary ?? this.options.bwrapBinary,
-      activeChildrenSink: this.activeChildProcesses,
-    });
-  }
-
-  async terminateAll(): Promise<void> {
-    for (const child of this.activeChildProcesses) {
-      killProcessTree(child);
-    }
-    this.activeChildProcesses.clear();
-  }
 }

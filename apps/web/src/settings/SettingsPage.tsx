@@ -1,15 +1,8 @@
-import { lazy, Suspense, useCallback, useEffect, useRef, useState } from 'react';
+import { lazy, Suspense, useEffect, useState } from 'react';
 import { ArrowRight, ExternalLink, Fingerprint, Globe, Lock, Palette, User, Wallet } from 'lucide-react';
-import {
-  api,
-  ApiError,
-  type AccountEntitlementOverview,
-  type AccountOverviewResponse,
-  type ModelRouting,
-  type SpeechVoiceOption,
-} from '../api';
+import { api, ApiError, type AccountOverviewResponse, type ModelRouting, type SpeechVoiceOption } from '../api';
 import { browserBackground } from '../background-client';
-import { browserData } from '../enbox-client';
+import { browserData } from '../enbox';
 import { ensureInferenceSession, retrySignInNow } from '../inference-auth';
 import type { UserProfile } from '../profile-service';
 import { ThemeChoiceControl } from '../shared/ThemeToggle';
@@ -85,79 +78,45 @@ export default function SettingsPage({
   onDisconnect(): void;
 }) {
   const [overview, setOverview] = useState<AccountOverviewResponse | null>(null);
-  const [fallbackEntitlements, setFallbackEntitlements] = useState<AccountEntitlementOverview | null>(null);
   const [loadingOverview, setLoadingOverview] = useState(false);
   const [overviewError, setOverviewError] = useState('');
-  const mountedRef = useRef(true);
-  const overviewGenRef = useRef(0);
-  const ownerRef = useRef(ownerDid);
-  ownerRef.current = ownerDid;
+  const [overviewRev, setOverviewRev] = useState(0);
+  const reloadOverview = () => setOverviewRev(n => n + 1);
 
   useEffect(() => {
-    mountedRef.current = true;
-    return () => {
-      mountedRef.current = false;
-      overviewGenRef.current++;
-    };
-  }, []);
-
-  const loadOverview = useCallback(async () => {
-    const gen = ++overviewGenRef.current;
     if (!connected || !ownerDid || needsRenewal || tenantInactive) {
       setOverview(null);
-      setFallbackEntitlements(null);
       setOverviewError('');
       setLoadingOverview(false);
       return;
     }
-    const expected = ownerDid;
-    const isCurrent = () =>
-      mountedRef.current &&
-      overviewGenRef.current === gen &&
-      ownerRef.current === expected &&
-      browserData.getSnapshot().did === expected;
+    let active = true;
+    const isCurrent = () => active && browserData.getSnapshot().did === ownerDid;
     setLoadingOverview(true);
     setOverviewError('');
-    try {
-      const enbox = await browserData.localAccess(expected);
-      await ensureInferenceSession(enbox);
-      if (!isCurrent()) return;
+    void (async () => {
       try {
+        const enbox = await browserData.localAccess(ownerDid);
+        await ensureInferenceSession(enbox);
+        if (!isCurrent()) return;
         const res = await api<AccountOverviewResponse>('/account/overview');
         if (!res?.accountId) throw new ApiError('Overview unavailable.', 404);
         if (isCurrent()) {
           setOverview(res);
-          setFallbackEntitlements(res.entitlements);
           setOverviewError('');
         }
       } catch (err) {
-        if (err instanceof ApiError && err.status === 404) {
-          const summary = await api<AccountEntitlementOverview>('/entitlements');
-          if (isCurrent()) {
-            setOverview(null);
-            setFallbackEntitlements(summary);
-            setOverviewError('');
-          }
-        } else {
-          throw err;
-        }
+        if (isCurrent()) setOverviewError(errorText(err));
+      } finally {
+        if (isCurrent()) setLoadingOverview(false);
       }
-    } catch (err) {
-      if (isCurrent()) {
-        setOverviewError(errorText(err));
-      }
-    } finally {
-      if (isCurrent()) {
-        setLoadingOverview(false);
-      }
-    }
-  }, [connected, ownerDid, needsRenewal, tenantInactive]);
+    })();
+    return () => {
+      active = false;
+    };
+  }, [connected, ownerDid, needsRenewal, tenantInactive, overviewRev]);
 
-  useEffect(() => {
-    void loadOverview();
-  }, [loadOverview]);
-
-  const entitlements = overview?.entitlements ?? fallbackEntitlements;
+  const entitlements = overview?.entitlements ?? null;
   const walletCreditsHref = overview?.walletCreditsUrl || `${DEFAULT_WALLET_URL}/settings/credits`;
   const safeWebsite = safeHttpUrl(profile?.data.website);
 
@@ -286,22 +245,19 @@ export default function SettingsPage({
           entitlements={entitlements}
           loadingOverview={loadingOverview}
           overviewError={overviewError}
-          onReloadOverview={() => void loadOverview()}
+          onReloadOverview={reloadOverview}
           onRedeemedStatus={status => {
             if (status) {
-              setFallbackEntitlements(status);
               setOverview(prev => (prev ? { ...prev, entitlements: status } : prev));
             }
             retrySignInNow();
             void browserBackground.ensureReady().catch(() => {});
-            void loadOverview();
+            reloadOverview();
           }}
         />
       )}
 
-      {connected && !needsRenewal && (
-        <WorkspaceSection workspace={overview?.workspace} onStopped={() => void loadOverview()} />
-      )}
+      {connected && !needsRenewal && <WorkspaceSection workspace={overview?.workspace} onStopped={reloadOverview} />}
 
       {connected && !needsRenewal && (
         <MemoryDreamingSection
@@ -317,7 +273,7 @@ export default function SettingsPage({
           storage={overview.storage}
           walletCreditsHref={walletCreditsHref}
           loadingOverview={loadingOverview}
-          onReloadOverview={() => void loadOverview()}
+          onReloadOverview={reloadOverview}
         />
       )}
 

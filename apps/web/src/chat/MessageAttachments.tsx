@@ -2,7 +2,7 @@ import { useEffect, useRef, useState, useSyncExternalStore } from 'react';
 import { createFileEnvelopeUrlStore, type FileEnvelopeUrlLease, type FileEnvelopeUrlStore } from '@enbox/browser';
 import { Download, Eye, File, Film, Image as ImageIcon, LoaderCircle, X } from 'lucide-react';
 import { browserAttachments } from '../attachment-store';
-import { browserData } from '../enbox-client';
+import { browserData } from '../enbox';
 import { isImageAttachment, sanitizeAttachmentRefs, type AttachmentRef } from '@briand/shared/attachments';
 import { fileSize } from './AttachmentComposer';
 import './attachments.css';

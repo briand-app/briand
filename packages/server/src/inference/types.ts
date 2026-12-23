@@ -12,13 +12,11 @@ export interface ChatMessage {
 
 export interface MemoryProvenance {
   protocol?: string;
-  protocolId?: string;
   path?: string;
   recordId?: string;
   field?: string;
   conversationId?: string;
   sourceMessageId?: string;
-  sourceType?: string;
   updatedAt?: string;
   trust?: string;
   actorSpiffeId?: string;
@@ -133,9 +131,9 @@ export interface ProviderMessage {
 
 export interface InferenceRequest {
   /** Application-owned execution mode; public inference payloads cannot set it. */
-  execution?: 'background' | 'app-planning' | 'routine';
-  /** Server-only routine prompt and untrusted collection snapshots (isolated from currentUserIntent). */
-  routineContext?: { systemPrompt: string; collections: unknown };
+  execution?: 'background' | 'app-planning';
+  /** Server-only system prompt override for non-chat server executions (e.g. routines). */
+  systemPrompt?: string;
   /** Server-only per-call model override; public inference APIs reject unexpected fields. */
   modelOverride?: string;
   /** Server-only reasoning effort hint. */
@@ -205,7 +203,7 @@ export interface GenerationImageInput {
 
 export interface GenerationRequest {
   /** Trusted server-selected output category; never accepted from inference API callers. */
-  purpose?: 'memory' | 'capture' | 'app-code' | 'app-visual-qa' | 'routine';
+  purpose?: 'memory' | 'capture' | 'app-code' | 'app-visual-qa';
   /** Server-only per-call model override; public inference APIs reject unexpected fields. */
   modelOverride?: string;
   /** Server-only reasoning effort hint. */

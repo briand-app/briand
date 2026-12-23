@@ -438,7 +438,6 @@ test('Plan 04: canonical payload digest detects changed text, appended items, sh
   const entry = {
     entryId: 'conn-idem',
     ownerDid: 'did:dht:owner-idem',
-    parentSpiffeId: 'spiffe://enbox.id/owner/hash/coordinator',
     spiffeId: 'spiffe://enbox.id/owner/hash/connector/idem-client',
     clientId: 'idem-client',
     displayName: 'Idem Client',

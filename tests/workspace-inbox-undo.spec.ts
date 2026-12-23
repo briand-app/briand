@@ -24,7 +24,7 @@ test('a linked request shows only the verified requester and scope, then resumes
   await mockEnclaveClientModule(page);
   const job = {
     id: 'job-claude',
-    kind: 'records.read',
+    kind: 'module.access',
     title: 'Read saved records',
     status: 'queued',
     createdAt: date,
@@ -323,16 +323,7 @@ test('upgraded inline save receipt coalesces reads, masks sensitive rows, suppor
 
   mock.records.conversation.push({ id: 'conv-receipts', title: 'Demo day schedule', createdAt: date, updatedAt: date });
   mock.records.message.push(
-    // 1. Legacy savedModules-only message -> single-line fallback with View saved records
-    {
-      id: 'msg-legacy',
-      conversationId: 'conv-receipts',
-      role: 'assistant',
-      content: 'Earlier watchlist update.',
-      savedModules: [STOCKS_PROTOCOL_URI],
-      createdAt: '2026-11-15T00:00:00Z',
-    },
-    // 2. Mixed Events + sensitive Bills + duplicate opId (must dedupe!) + duplicate status (must not inflate saved count!)
+    // 1. Mixed Events + sensitive Bills + duplicate opId (must dedupe!) + duplicate status (must not inflate saved count!)
     {
       id: 'msg-mixed',
       conversationId: 'conv-receipts',
@@ -367,12 +358,6 @@ test('upgraded inline save receipt coalesces reads, masks sensitive rows, suppor
 
     // Coalesced shared read: multiple receipt messages trigger ONLY ONE initial GET /api/background/receipts!
     await expect.poll(() => receiptsFetches).toBe(1);
-
-    // Legacy fallback rendered cleanly with View saved records
-    const legacyStrip = page.locator('.inline-save-receipt.is-legacy');
-    await expect(legacyStrip).toContainText('Saved to');
-    await expect(legacyStrip).toContainText('Stock Watchlists');
-    await expect(legacyStrip.getByRole('button', { name: 'View saved records' })).toBeVisible();
 
     // Mixed card: deduped count = 3 saved + 1 already saved; Events rows readable; sensitive Bills masked!
     const receiptCards = page.locator('.inline-save-receipt-card');

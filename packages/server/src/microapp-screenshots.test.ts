@@ -19,7 +19,6 @@ import {
 } from './microapps/screenshots/index.js';
 import { closeDistServer, launchHeadlessChromium, startDistServer } from './microapps/screenshots/browser.js';
 import { createScreenshotCollector } from './microapps/screenshots/views.js';
-import { WorkerSandboxManager } from './worker-sandbox.js';
 
 const TASKS_BUNDLE = findModule('tasks')!.bundle;
 const TASKS_PROTOCOL_URI = TASKS_BUNDLE.definition.module;
@@ -179,9 +178,16 @@ test('sanitizePreviewScreenshots drops invalid entries, preserves viewport metad
 test('MicroAppArtifactStore captures desktop, mobile, interactive view, dark mode, and connect-screen demo screenshots without changing artifact digest', async () => {
   const baseDir = await mkdtemp(join(tmpdir(), 'briand-shots-'));
   try {
-    const sandbox = new WorkerSandboxManager({ lotsBaseDir: join(baseDir, 'lots'), useBwrap: false });
-    const plainStore = new MicroAppArtifactStore({ rootDir: join(baseDir, 'plain'), sandbox, capturePreviews: false });
-    const shotStore = new MicroAppArtifactStore({ rootDir: join(baseDir, 'shots'), sandbox, capturePreviews: true });
+    const plainStore = new MicroAppArtifactStore({
+      rootDir: join(baseDir, 'plain'),
+      useBwrap: false,
+      capturePreviews: false,
+    });
+    const shotStore = new MicroAppArtifactStore({
+      rootDir: join(baseDir, 'shots'),
+      useBwrap: false,
+      capturePreviews: true,
+    });
     const pkg = createMapTabsBuildPackage();
 
     const plain = await plainStore.build(pkg);
@@ -252,8 +258,11 @@ test('formatRuntimeIssuesForRepair highlights blocking runtime diagnostics clean
 test('MicroAppArtifactStore rejects apps with runaway fetch loops, collapsed Leaflet maps, or severe mobile overflow during headless verification', async () => {
   const baseDir = await mkdtemp(join(tmpdir(), 'briand-runtime-checks-'));
   try {
-    const sandbox = new WorkerSandboxManager({ lotsBaseDir: join(baseDir, 'lots'), useBwrap: false });
-    const store = new MicroAppArtifactStore({ rootDir: join(baseDir, 'shots'), sandbox, capturePreviews: true });
+    const store = new MicroAppArtifactStore({
+      rootDir: join(baseDir, 'shots'),
+      useBwrap: false,
+      capturePreviews: true,
+    });
     const base = createMapTabsBuildPackage();
 
     // 1. Runaway fetch loop + collapsed 0px Leaflet map + severe mobile horizontal overflow.
@@ -449,8 +458,11 @@ test('sanitizeAppVerificationChecks clamps limits, deduplicates IDs, and extract
 test('MicroAppArtifactStore executes app-specific intent checks (map pins, filter, demo write + Ajv validation) and rejects empty maps, missing demo data, or broken forms', async () => {
   const baseDir = await mkdtemp(join(tmpdir(), 'briand-intent-checks-'));
   try {
-    const sandbox = new WorkerSandboxManager({ lotsBaseDir: join(baseDir, 'lots'), useBwrap: false });
-    const store = new MicroAppArtifactStore({ rootDir: join(baseDir, 'shots'), sandbox, capturePreviews: true });
+    const store = new MicroAppArtifactStore({
+      rootDir: join(baseDir, 'shots'),
+      useBwrap: false,
+      capturePreviews: true,
+    });
     const base = createMapTabsBuildPackage();
     const writableBindings = base.manifest.bindings.map(binding => ({
       ...binding,
@@ -688,7 +700,7 @@ test('captureAppPreviewsWithReport never passes on Chromium launch failure or pa
   try {
     const store = new MicroAppArtifactStore({
       rootDir: join(baseDir, 'artifacts'),
-      sandbox: new WorkerSandboxManager({ lotsBaseDir: join(baseDir, 'sandbox'), useBwrap: false }),
+      useBwrap: false,
       capturePreviews: true,
     });
     const base = createMapTabsBuildPackage();
@@ -880,7 +892,7 @@ export default function App() {
     };
     const noPreviewStore = new MicroAppArtifactStore({
       rootDir: join(baseDir, 'slow-store'),
-      sandbox: new WorkerSandboxManager({ lotsBaseDir: join(baseDir, 'slow-sandbox'), useBwrap: false }),
+      useBwrap: false,
       capturePreviews: false,
     });
     const builtSlow = await noPreviewStore.build(slowPkg);
@@ -939,15 +951,14 @@ export default function App() {
 test('published microapp CSP forbids blob: workers and startDistServer enforces dist/_headers during Playwright verification', async () => {
   const baseDir = await mkdtemp(join(tmpdir(), 'briand-csp-verify-'));
   try {
-    const sandbox = new WorkerSandboxManager({ lotsBaseDir: join(baseDir, 'lots'), useBwrap: false });
     const buildOnlyStore = new MicroAppArtifactStore({
       rootDir: join(baseDir, 'build-only'),
-      sandbox,
+      useBwrap: false,
       capturePreviews: false,
     });
     const verifyingStore = new MicroAppArtifactStore({
       rootDir: join(baseDir, 'verifying'),
-      sandbox,
+      useBwrap: false,
       capturePreviews: true,
     });
 
@@ -1042,8 +1053,7 @@ test('createScreenshotCollector steps down JPEG quality (78 -> 60 -> 40) and Doc
   assert.deepEqual([qs, shots.length], [[78, 60, 40], 1]);
 
   const dir = await mkdtemp(join(tmpdir(), 'briand-dock-'));
-  const sb = new WorkerSandboxManager({ lotsBaseDir: join(dir, 'sb'), useBwrap: false });
-  const store = new MicroAppArtifactStore({ rootDir: join(dir, 'a'), sandbox: sb, capturePreviews: false });
+  const store = new MicroAppArtifactStore({ rootDir: join(dir, 'a'), useBwrap: false, capturePreviews: false });
   let browser: Awaited<ReturnType<typeof launchHeadlessChromium>> | undefined;
   let server: Awaited<ReturnType<typeof startDistServer>>['server'] | undefined;
   try {
@@ -1074,7 +1084,8 @@ export default function App() { return location.search.includes('demo=1') ? <Cra
     assert.equal(await page.textContent('#app h1'), 'Recovered cleanly');
     assert.equal(await page.textContent('#runtime-status'), 'Sample data preview');
 
-    const dsPage = await ctx.newPage();
+    const dsCtx = await browser.newContext({ viewport: DESKTOP_VIEWPORT, serviceWorkers: 'block' });
+    const dsPage = await dsCtx.newPage();
     let [releaseSlow, slowCount]: [() => void, number] = [() => {}, 0];
     const cors = { 'Access-Control-Allow-Origin': '*' };
     await dsPage.route('https://api.coinbase.com/**', async route => {

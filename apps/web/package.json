@@ -6,6 +6,12 @@
   "license": "AGPL-3.0",
   "description": "Briand consumer web application: browser-owned encrypted workspace on Enbox.",
   "exports": {
+    "./enbox-client": "./src/enbox/index.ts",
+    "./enbox-client.js": "./src/enbox/index.ts",
+    "./mint-client": "./src/mint/index.ts",
+    "./mint-client.js": "./src/mint/index.ts",
+    "./enbox": "./src/enbox/index.ts",
+    "./mint": "./src/mint/index.ts",
     "./*.js": "./src/*.ts",
     "./*": "./src/*.ts"
   },

@@ -1,7 +1,7 @@
 import type { BackgroundJob } from '@briand/shared/background-jobs';
 import { isRecord, type ModuleAccess } from '@briand/shared/record-schema';
 import { backgroundApi, browserBackground } from './background-client';
-import { browserData } from './enbox-client';
+import { browserData } from './enbox';
 import { isConnectCancelledError } from './error-text';
 import { withApprovalReason, type ApprovalReason } from './wallet-approval';
 

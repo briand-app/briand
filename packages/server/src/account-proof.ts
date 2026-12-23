@@ -7,9 +7,8 @@ import {
   RecordsWrite,
   type DataEncodedRecordsWriteMessage,
 } from '@enbox/dwn-sdk-js';
-import { ACCOUNT_GRANT_PROTOCOL, serializeAccountGrant } from '@briand/shared/auth-contract';
-
-export const WORKLOAD_GRANT_PROTOCOLS: readonly string[] = [ACCOUNT_GRANT_PROTOCOL];
+import { serializeAccountGrant } from '@briand/shared/auth-contract';
+import { WORKSPACE_PROTOCOL_URI } from '@briand/shared/workspace-protocol';
 
 export class AccountProofError extends Error {
   constructor() {
@@ -53,28 +52,14 @@ export function ownerRootKey(ownerDid: string, kid: unknown): KeyObject {
   return createPublicKey({ format: 'jwk', key: { kty: 'OKP', crv: 'Ed25519', x } });
 }
 
-/** Historical owner-to-delegate association for usage attribution, NOT a fresh
- * owner approval or assertion that a DWN grant has not since been revoked.
- * SDK helpers below validate public bytes only; no agent, vault or DWN client
- * is created and no record is read or written. */
-export async function verifyAccountProof(
-  value: unknown,
-  ownerDid: string,
-  delegateDid: string,
-  now = Date.now(),
-): Promise<{ ownerDid: string; expiresAt: number }> {
-  const result = await verifyWorkloadGrantProof(value, ownerDid, delegateDid, [ACCOUNT_GRANT_PROTOCOL], now, true);
-  return { ownerDid: result.ownerDid, expiresAt: result.expiresAt };
-}
-
 export async function verifyWorkloadGrantProof(
   value: unknown,
   ownerDid: string,
   granteeDid: string,
-  allowedProtocols: readonly string[] = WORKLOAD_GRANT_PROTOCOLS,
+  allowedProtocols: readonly string[] = [WORKSPACE_PROTOCOL_URI],
   now = Date.now(),
   strictRootKid = false,
-  method: 'Read' | 'Write' = 'Read',
+  method: 'Read' | 'Write' = 'Write',
 ): Promise<{ ownerDid: string; granteeDid: string; protocol: string; grantId: string; expiresAt: number }> {
   try {
     serializeAccountGrant(value);

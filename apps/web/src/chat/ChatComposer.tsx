@@ -1,6 +1,6 @@
 import { ArrowDown, ArrowUp, LoaderCircle, ShieldCheck, Square, X } from 'lucide-react';
 import { describeBackgroundStage } from '../background-client';
-import { browserData } from '../enbox-client';
+import { browserData } from '../enbox';
 import { errorText } from '../error-text';
 import { isEntitlementErrorCode, isRenewalRequiredError, isTenantInactiveError } from '../shared/ui';
 import type { WorkspaceAppState } from '../shell/useWorkspaceApp';

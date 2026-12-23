@@ -1,6 +1,7 @@
 import { createHmac, randomUUID, timingSafeEqual } from 'node:crypto';
-import { BACKGROUND_JOB_KINDS, type BackgroundJob, type BackgroundJobKind } from '@briand/shared/background-jobs';
+import { BACKGROUND_JOB_KINDS, type BackgroundJobKind } from '@briand/shared/background-jobs';
 import { canonicalJson } from '@briand/shared/record-schema';
+import type { BackgroundJobLedger } from './ledger.js';
 import {
   BackgroundJobError,
   boundedJson,
@@ -10,11 +11,10 @@ import {
   sourceReferences,
   type EnqueueJob,
   type JobLease,
-  type JobLedgerContext,
   type JobRow,
 } from './types.js';
 
-export function insertJob(ctx: JobLedgerContext, input: EnqueueJob): JobRow {
+export function insertJob(ctx: BackgroundJobLedger, input: EnqueueJob): JobRow {
   const owner = boundedText(input.ownerDid, 'owner', 2048);
   if (!owner.startsWith('did:')) throw new BackgroundJobError('Invalid owner.', 'INVALID_JOB');
   if (!BACKGROUND_JOB_KINDS.includes(input.kind)) throw new BackgroundJobError('Unsupported job kind.', 'INVALID_JOB');
@@ -87,48 +87,10 @@ export function insertJob(ctx: JobLedgerContext, input: EnqueueJob): JobRow {
     .prepare('SELECT * FROM background_jobs WHERE owner_did=? AND idempotency_key=?')
     .get(owner, key) as JobRow | undefined;
   if (existing) {
-    const hashesMatch = (a: string, b: string): boolean => {
-      const ab = Buffer.from(a, 'hex');
-      const bb = Buffer.from(b, 'hex');
-      return ab.byteLength === bb.byteLength && ab.byteLength > 0 && timingSafeEqual(ab, bb);
-    };
-    if (!hashesMatch(String(existing.request_hash), hash)) {
-      let legacyMatch = false;
-      if (sanitizedOrigin?.channel === 'mcp' && resolvedLineage !== undefined && existing.kind === input.kind) {
-        const existingPayload = ctx.unseal(owner, existing.id, 'payload', existing.payload) as {
-          input?: unknown;
-          origin?: BackgroundJob['origin'];
-        } | null;
-        const existingOrigin = existingPayload?.origin;
-        const existingLineage = existingOrigin?.lineageGeneration ?? existingOrigin?.grantGeneration;
-        if (
-          existingOrigin?.channel === 'mcp' &&
-          existingOrigin.actorId === sanitizedOrigin.actorId &&
-          existingLineage !== undefined &&
-          existingLineage === resolvedLineage &&
-          canonicalJson(existingPayload?.input ?? null) === canonicalJson(payload.input)
-        ) {
-          const legacyHashOrigin = {
-            channel: 'mcp' as const,
-            actorId: existingOrigin.actorId,
-            ...(existingOrigin.grantGeneration !== undefined
-              ? { grantGeneration: existingOrigin.grantGeneration }
-              : {}),
-            ...(existingOrigin.lineageGeneration !== undefined
-              ? { lineageGeneration: existingOrigin.lineageGeneration }
-              : {}),
-          };
-          const legacyHash = createHmac('sha256', ctx.key)
-            .update(
-              canonicalJson({ kind: existing.kind, input: existingPayload?.input ?? null, origin: legacyHashOrigin }),
-            )
-            .digest('hex');
-          legacyMatch = hashesMatch(String(existing.request_hash), legacyHash);
-        }
-      }
-      if (!legacyMatch) {
-        throw new BackgroundJobError('This request key was already used for different work.', 'JOB_KEY_CONFLICT', 409);
-      }
+    const ab = Buffer.from(String(existing.request_hash), 'hex');
+    const bb = Buffer.from(hash, 'hex');
+    if (ab.byteLength !== bb.byteLength || ab.byteLength === 0 || !timingSafeEqual(ab, bb)) {
+      throw new BackgroundJobError('This request key was already used for different work.', 'JOB_KEY_CONFLICT', 409);
     }
     return existing;
   }
@@ -174,7 +136,7 @@ export function insertJob(ctx: JobLedgerContext, input: EnqueueJob): JobRow {
 }
 
 export function claimJob(
-  ctx: JobLedgerContext,
+  ctx: BackgroundJobLedger,
   leaseMs: number,
   kinds: readonly BackgroundJobKind[] = BACKGROUND_JOB_KINDS,
   excludeIds: readonly string[] = [],
@@ -235,7 +197,7 @@ export function claimJob(
   });
 }
 
-export function assertJobLease(ctx: JobLedgerContext, lease: JobLease): void {
+export function assertJobLease(ctx: BackgroundJobLedger, lease: JobLease): void {
   const row = ctx.row(lease.ownerDid, lease.job.id);
   if (
     row.status !== 'running' ||
@@ -246,7 +208,7 @@ export function assertJobLease(ctx: JobLedgerContext, lease: JobLease): void {
     throw new JobLeaseLostError();
 }
 
-export function heartbeatJob(ctx: JobLedgerContext, lease: JobLease, leaseMs: number): void {
+export function heartbeatJob(ctx: BackgroundJobLedger, lease: JobLease, leaseMs: number): void {
   ctx.transaction(() => {
     assertJobLease(ctx, lease);
     const now = ctx.now();
@@ -257,7 +219,7 @@ export function heartbeatJob(ctx: JobLedgerContext, lease: JobLease, leaseMs: nu
   });
 }
 
-export function checkpointJob(ctx: JobLedgerContext, lease: JobLease, stage: string, checkpoint: unknown): void {
+export function checkpointJob(ctx: BackgroundJobLedger, lease: JobLease, stage: string, checkpoint: unknown): void {
   if (!/^[a-z][a-z0-9_.-]{0,79}$/.test(stage)) throw new Error('Job stage must be an application-owned identifier.');
   ctx.transaction(() => {
     assertJobLease(ctx, lease);
@@ -270,7 +232,7 @@ export function checkpointJob(ctx: JobLedgerContext, lease: JobLease, stage: str
 }
 
 export function completeJob(
-  ctx: JobLedgerContext,
+  ctx: BackgroundJobLedger,
   lease: JobLease,
   result: unknown,
   followups: Omit<EnqueueJob, 'ownerDid'>[] = [],
@@ -316,7 +278,7 @@ export function completeJob(
   });
 }
 
-export function enqueuePendingFollowups(ctx: JobLedgerContext): number {
+export function enqueuePendingFollowups(ctx: BackgroundJobLedger): number {
   return ctx.transaction(() => {
     const rows = ctx.db
       .prepare('SELECT * FROM background_job_outbox ORDER BY created_at,rowid LIMIT 100')
@@ -356,7 +318,7 @@ export function enqueuePendingFollowups(ctx: JobLedgerContext): number {
 }
 
 export function listActorJobs(
-  ctx: JobLedgerContext,
+  ctx: BackgroundJobLedger,
   owner: string,
   actorId: string,
   lineageGeneration?: number,
@@ -379,7 +341,7 @@ export function listActorJobs(
     .map(row => row.id);
 }
 
-export function forgetOwnerSources(ctx: JobLedgerContext, owner: string, references: readonly string[]): string[] {
+export function forgetOwnerSources(ctx: BackgroundJobLedger, owner: string, references: readonly string[]): string[] {
   return ctx.transaction(() => {
     const targets = new Set(references.filter(Boolean));
     const rows = ctx.db.prepare('SELECT * FROM background_jobs WHERE owner_did=?').all(owner) as JobRow[];
@@ -440,7 +402,7 @@ export function forgetOwnerSources(ctx: JobLedgerContext, owner: string, referen
   });
 }
 
-export function discardActorFollowups(ctx: JobLedgerContext, owner: string, actorId: string): void {
+export function discardActorFollowups(ctx: BackgroundJobLedger, owner: string, actorId: string): void {
   ctx.transaction(() => {
     for (const row of ctx.db.prepare('SELECT * FROM background_job_outbox WHERE owner_did=?').all(owner) as JobRow[]) {
       if (ctx.unseal(owner, row.id, 'followup', row.payload).origin?.actorId === actorId)
@@ -450,7 +412,7 @@ export function discardActorFollowups(ctx: JobLedgerContext, owner: string, acto
 }
 
 export function waitJob(
-  ctx: JobLedgerContext,
+  ctx: BackgroundJobLedger,
   lease: JobLease,
   status: 'waiting_permission' | 'waiting_review' | 'waiting_configuration',
   reason: { code: string; message: string },
@@ -490,7 +452,7 @@ export function waitJob(
   });
 }
 
-export function requeueInterruptedJob(ctx: JobLedgerContext, lease: JobLease): void {
+export function requeueInterruptedJob(ctx: BackgroundJobLedger, lease: JobLease): void {
   ctx.transaction(() => {
     assertJobLease(ctx, lease);
     const now = ctx.now();
@@ -504,7 +466,7 @@ export function requeueInterruptedJob(ctx: JobLedgerContext, lease: JobLease): v
 }
 
 export function failJob(
-  ctx: JobLedgerContext,
+  ctx: BackgroundJobLedger,
   lease: JobLease,
   error: { code: string; message: string },
   options: { retryable?: boolean; delayMs?: number } = {},

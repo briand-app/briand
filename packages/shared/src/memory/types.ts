@@ -1,4 +1,4 @@
-import { ACTOR_ORIGIN_CLASSES, type ActorOriginClass, type SpiffeActorProvenance } from '../capability-contract.js';
+import { ACTOR_ORIGIN_CLASSES, type ActorOriginClass, type ActorProvenance } from '../capability-contract.js';
 
 export const MEMORY_CATEGORIES = ['profile', 'preference', 'project', 'fact'] as const;
 export type MemoryCategory = (typeof MEMORY_CATEGORIES)[number];
@@ -65,7 +65,7 @@ export interface MemoryRecord {
   supersededById?: string;
   validFrom?: string;
   effectiveUntil?: string;
-  provenance?: SpiffeActorProvenance;
+  provenance?: ActorProvenance;
   sourceConversationId?: string;
   sourceMessageId?: string;
   /** Optional consolidation salience score (0..1). */

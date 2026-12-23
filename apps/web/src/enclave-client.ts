@@ -5,7 +5,7 @@ import {
   type EnclaveAttestationVerifier,
 } from '@briand/shared/enclave-attestation';
 import { gatewayApi } from './approval-service';
-import { browserData } from './enbox-client';
+import { browserData } from './enbox';
 
 export interface MachineStatusView {
   machineId: string;

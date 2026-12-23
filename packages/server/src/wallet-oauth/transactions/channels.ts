@@ -12,7 +12,7 @@ import {
 } from '@enbox/connect';
 import type { Jwk } from '@enbox/crypto';
 import { DidJwk } from '@enbox/dids';
-import type { WalletTransactionDb } from './db.js';
+import type { WalletTransactionStore } from '../wallet-transactions.js';
 import {
   assertValidCompactResponse,
   CONNECT_TOKEN_RE,
@@ -40,7 +40,7 @@ function checkExistingWalletEpk(existing: Jwk | undefined, normalizedWalletEpk: 
  * and derives the 3 verification symbols bound to the sealed request.
  */
 export async function acceptWalletHandshake(
-  txDb: WalletTransactionDb,
+  txDb: WalletTransactionStore,
   input: { state: string; walletEpk: Jwk },
 ): Promise<{ received: true; created: boolean }> {
   if (!CONNECT_TOKEN_RE.test(input.state)) {
@@ -151,10 +151,10 @@ export async function acceptWalletHandshake(
  * pending popup request while keeping the cross-device relay link intact.
  */
 export async function issuePopupRequest(
-  txDb: WalletTransactionDb,
-  walletOrigin: string,
+  txDb: WalletTransactionStore,
   input: { transactionId: string; walletEpk: Jwk; walletOrigin: string },
 ): Promise<{ jwe: string; walletOrigin: string }> {
+  const walletOrigin = txDb.walletOrigin;
   if (typeof input.walletOrigin !== 'string' || input.walletOrigin !== walletOrigin) {
     throw new WalletConnectError('wallet-origin-mismatch', 400, 'Wallet origin does not match configured wallet.');
   }
@@ -229,7 +229,7 @@ export async function issuePopupRequest(
 }
 
 function recordWalletResponse(
-  txDb: WalletTransactionDb,
+  txDb: WalletTransactionStore,
   params: {
     resolveTransactionId: () => string;
     idToken: string;
@@ -303,7 +303,7 @@ function recordWalletResponse(
  * same-browser `/oauth/authorize` page. First-write-wins idempotency matches the relay callback.
  */
 export function acceptPopupResponse(
-  txDb: WalletTransactionDb,
+  txDb: WalletTransactionStore,
   input: { transactionId: string; payload: string },
 ): { received: true; denied: boolean } {
   assertValidCompactResponse(input.payload, {
@@ -334,7 +334,7 @@ export function acceptPopupResponse(
  * 410 if expired/terminal, 404 if unknown.
  */
 export function acceptWalletCallback(
-  txDb: WalletTransactionDb,
+  txDb: WalletTransactionStore,
   input: { state: string; idToken: string },
 ): { received: true; denied: boolean } {
   if (!CONNECT_TOKEN_RE.test(input.state)) {

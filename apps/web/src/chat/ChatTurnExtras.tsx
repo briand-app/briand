@@ -16,108 +16,39 @@ import { MessageSources } from './MessageSources';
 import TurnPlanCard, { jobPlanPreview } from './TurnPlanCard';
 import type { FailedTurnState } from './types';
 
-function FailedJobNotice({ app, job }: { app: WorkspaceAppState; job: BackgroundJob }) {
+function FailedTurnBanner({
+  app,
+  job,
+  failedTurn,
+}: {
+  app: WorkspaceAppState;
+  job?: BackgroundJob;
+  failedTurn?: FailedTurnState;
+}) {
   const { data, nav, session, chat } = app;
-  const ownerDid = session.browser.did;
-  const jobUserMsg = isRecord(job.progress?.userMessage) ? job.progress.userMessage : undefined;
-  const jobTarget = [...chat.shownMessages]
-    .reverse()
-    .find(
-      message =>
-        message.role === 'user' &&
-        ((typeof jobUserMsg?.id === 'string' && message.id === jobUserMsg.id) ||
-          message.logicalId === `${job.id}-user`),
-    );
-  const failureText = errorText(
-    new ApiError(job.error?.message || 'Briand could not finish this reply.', 500, [], job.error?.code),
-  );
-  return (
-    <div className="turn-feedback is-error" role="alert">
-      <span>{failureText}</span>
-      <div className="turn-feedback-actions">
-        {isEntitlementErrorCode(job.error?.code) && (
-          <button type="button" className="button primary small" onClick={() => nav.navigate('settings')}>
-            Open Plan &amp; Credits
-          </button>
-        )}
-        <button
-          type="button"
-          className="button secondary small"
-          onClick={() => {
-            void backgroundApi(`/jobs/${encodeURIComponent(job.id)}/retry`, {
-              method: 'POST',
-            })
-              .then(() => data.backgroundWork.reload())
-              .catch(err => session.setAppError(err));
-          }}
-        >
-          <RotateCcw size={13} /> Retry
-        </button>
-        {ownerDid && Boolean(chat.current) && (
-          <button
-            type="button"
-            className="button secondary small"
-            onClick={() =>
-              chat.setFeedbackModal({
-                rating: 'down',
-                targetMessageId: jobTarget?.id,
-                targetTraceId: job.id,
-                failure: {
-                  source: 'chat-job',
-                  title: job.title,
-                  jobId: job.id,
-                  jobKind: job.kind,
-                  jobStatus: job.status,
-                  jobStage: job.stage,
-                  attempts: job.attempts,
-                  maxAttempts: job.maxAttempts,
-                  ...(job.error?.code ? { errorCode: job.error.code } : {}),
-                  errorMessage: failureText,
-                  ...(jobTarget?.content ? { promptPreview: jobTarget.content.slice(0, 400) } : {}),
-                  ...(job.progress?.steps?.length ? { steps: job.progress.steps } : {}),
-                  occurredAt: job.completedAt || job.updatedAt,
-                },
-              })
-            }
-          >
-            <Flag size={13} /> Report issue
-          </button>
-        )}
-        {chat.canManageChatTurns && jobTarget && (
-          <button
-            type="button"
-            className="button secondary small"
-            onClick={() => {
-              chat.setEditingMessageId(jobTarget.id);
-              chat.setEditingDraft(jobTarget.content);
-            }}
-          >
-            <Pencil size={13} /> Edit prompt
-          </button>
-        )}
-      </div>
-    </div>
-  );
-}
-
-function FailedTurnNotice({ app, failedTurn }: { app: WorkspaceAppState; failedTurn: FailedTurnState }) {
-  const { nav, session, chat } = app;
-  const ownerDid = session.browser.did;
+  const jobUserMsg = job && isRecord(job.progress?.userMessage) ? job.progress.userMessage : undefined;
   const target = [...chat.shownMessages]
     .reverse()
     .find(
-      message =>
-        message.role === 'user' &&
-        ((failedTurn.messageId && message.id === failedTurn.messageId) ||
-          (failedTurn.logicalId && message.logicalId === failedTurn.logicalId)),
+      m =>
+        m.role === 'user' &&
+        (job
+          ? (typeof jobUserMsg?.id === 'string' && m.id === jobUserMsg.id) || m.logicalId === `${job.id}-user`
+          : (Boolean(failedTurn?.messageId) && m.id === failedTurn?.messageId) ||
+            (Boolean(failedTurn?.logicalId) && m.logicalId === failedTurn?.logicalId)),
     );
-  const isFailed = failedTurn.reason === 'failed';
-  const failureText = failedTurn.error || 'Briand could not finish this reply.';
+  const isError = Boolean(job || failedTurn?.reason === 'failed');
+  const errorCode = job ? job.error?.code : failedTurn?.errorCode;
+  const failureText = job
+    ? errorText(new ApiError(job.error?.message || 'Briand could not finish this reply.', 500, [], job.error?.code))
+    : failedTurn?.error || 'Briand could not finish this reply.';
+  const canEdit = job ? chat.canManageChatTurns && Boolean(target) : true;
+
   return (
-    <div className={`turn-feedback${isFailed ? ' is-error' : ''}`} role={isFailed ? 'alert' : undefined}>
-      <span>{isFailed ? failureText : 'Stopped before finishing.'}</span>
+    <div className={`turn-feedback${isError ? ' is-error' : ''}`} role={isError ? 'alert' : undefined}>
+      <span>{isError ? failureText : 'Stopped before finishing.'}</span>
       <div className="turn-feedback-actions">
-        {isFailed && isEntitlementErrorCode(failedTurn.errorCode) && (
+        {isError && isEntitlementErrorCode(errorCode) && (
           <button type="button" className="button primary small" onClick={() => nav.navigate('settings')}>
             Open Plan &amp; Credits
           </button>
@@ -126,6 +57,13 @@ function FailedTurnNotice({ app, failedTurn }: { app: WorkspaceAppState; failedT
           type="button"
           className="button secondary small"
           onClick={() => {
+            if (job) {
+              void backgroundApi(`/jobs/${encodeURIComponent(job.id)}/retry`, { method: 'POST' })
+                .then(() => data.backgroundWork.reload())
+                .catch(err => session.setAppError(err));
+              return;
+            }
+            if (!failedTurn) return;
             const retryOptions = failedTurn.hasDraftAttachments ? { retryDraftAttachments: true } : undefined;
             if (target) void chat.resubmitEdited(target, failedTurn.text, failedTurn.attachments, retryOptions);
             else {
@@ -136,46 +74,71 @@ function FailedTurnNotice({ app, failedTurn }: { app: WorkspaceAppState; failedT
         >
           <RotateCcw size={13} /> Retry
         </button>
-        {isFailed && ownerDid && Boolean(chat.current) && (
+        {isError && session.browser.did && Boolean(chat.current) && (
           <button
             type="button"
             className="button secondary small"
             onClick={() =>
-              chat.setFeedbackModal({
-                rating: 'down',
-                targetMessageId: target?.id ?? failedTurn.messageId,
-                targetTraceId: failedTurn.jobId,
-                failure: {
-                  source: 'chat-turn',
-                  ...(failedTurn.jobId ? { jobId: failedTurn.jobId } : {}),
-                  ...(failedTurn.errorCode ? { errorCode: failedTurn.errorCode } : {}),
-                  errorMessage: failureText,
-                  ...(failedTurn.text ? { promptPreview: failedTurn.text.slice(0, 400) } : {}),
-                  occurredAt: failedTurn.createdAt,
-                },
-              })
+              chat.setFeedbackModal(
+                job
+                  ? {
+                      rating: 'down',
+                      targetMessageId: target?.id,
+                      targetTraceId: job.id,
+                      failure: {
+                        source: 'chat-job',
+                        title: job.title,
+                        jobId: job.id,
+                        jobKind: job.kind,
+                        jobStatus: job.status,
+                        jobStage: job.stage,
+                        attempts: job.attempts,
+                        maxAttempts: job.maxAttempts,
+                        ...(job.error?.code ? { errorCode: job.error.code } : {}),
+                        errorMessage: failureText,
+                        ...(target?.content ? { promptPreview: target.content.slice(0, 400) } : {}),
+                        ...(job.progress?.steps?.length ? { steps: job.progress.steps } : {}),
+                        occurredAt: job.completedAt || job.updatedAt,
+                      },
+                    }
+                  : {
+                      rating: 'down',
+                      targetMessageId: target?.id ?? failedTurn?.messageId,
+                      targetTraceId: failedTurn?.jobId,
+                      failure: {
+                        source: 'chat-turn',
+                        ...(failedTurn?.jobId ? { jobId: failedTurn.jobId } : {}),
+                        ...(failedTurn?.errorCode ? { errorCode: failedTurn.errorCode } : {}),
+                        errorMessage: failureText,
+                        ...(failedTurn?.text ? { promptPreview: failedTurn.text.slice(0, 400) } : {}),
+                        occurredAt: failedTurn?.createdAt ?? new Date().toISOString(),
+                      },
+                    },
+              )
             }
           >
             <Flag size={13} /> Report issue
           </button>
         )}
-        <button
-          type="button"
-          className="button secondary small"
-          onClick={() => {
-            if (target) {
-              chat.setEditingMessageId(target.id);
-              chat.setEditingDraft(target.content);
-            } else {
-              chat.setDraft(failedTurn.text);
-              chat.composerRef.current?.focus();
-              chat.setFailedTurn(null);
-            }
-          }}
-        >
-          <Pencil size={13} /> Edit prompt
-        </button>
-        {isFailed && chat.selected && (
+        {canEdit && (
+          <button
+            type="button"
+            className="button secondary small"
+            onClick={() => {
+              if (target) {
+                chat.setEditingMessageId(target.id);
+                chat.setEditingDraft(target.content);
+              } else if (failedTurn) {
+                chat.setDraft(failedTurn.text);
+                chat.composerRef.current?.focus();
+                chat.setFailedTurn(null);
+              }
+            }}
+          >
+            <Pencil size={13} /> Edit prompt
+          </button>
+        )}
+        {!job && isError && chat.selected && (
           <button
             type="button"
             className="button secondary small"
@@ -292,10 +255,12 @@ export function ChatTurnExtras({ app }: { app: WorkspaceAppState }) {
           </article>
         ))}
 
-      {chat.conversationFailed && !chat.editingMessageId && <FailedJobNotice app={app} job={chat.conversationFailed} />}
+      {chat.conversationFailed && !chat.editingMessageId && (
+        <FailedTurnBanner app={app} job={chat.conversationFailed} />
+      )}
 
       {!chat.busy && chat.failedTurn && chat.canManageChatTurns && !chat.editingMessageId && (
-        <FailedTurnNotice app={app} failedTurn={chat.failedTurn} />
+        <FailedTurnBanner app={app} failedTurn={chat.failedTurn} />
       )}
 
       {/* Approvals this chat asked for appear right here, below any findings/explanation Briand produced; the Inbox shows the same requests. */}

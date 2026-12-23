@@ -30,6 +30,7 @@ import { extractCandidates } from './extract.js';
 import { buildExecutionLanes, orderParentCandidates, runLanesWithRetry } from './lanes.js';
 import { placeNested } from './placement.js';
 import { evaluateCandidateReviewPolicy } from './policy-helpers.js';
+import type { CaptureService } from './service.js';
 import {
   ACCESS_RANK,
   extractPermissionRequest,
@@ -39,7 +40,6 @@ import {
   type CandidateExecutionContext,
   type CaptureCheckpoint,
   type CaptureCheckpointTrace,
-  type CaptureHost,
   type CaptureInput,
   type CaptureRunOptions,
   type ReviewWait,
@@ -48,7 +48,7 @@ import { validateCaptureInput } from './validation.js';
 import { buildPermissionWaitError, buildReviewWaitError } from './wait-merge.js';
 
 async function isSourceSuppressed(
-  host: CaptureHost,
+  host: CaptureService,
   owner: string,
   input: CaptureInput,
   options: CaptureRunOptions,
@@ -63,7 +63,7 @@ async function isSourceSuppressed(
 }
 
 async function prepareCheckpointCandidates(
-  host: CaptureHost,
+  host: CaptureService,
   owner: string,
   input: CaptureInput,
   options: CaptureRunOptions,
@@ -97,7 +97,7 @@ async function prepareCheckpointCandidates(
 }
 
 function createDeleteAccessChecker(
-  host: CaptureHost,
+  host: CaptureService,
   owner: string,
   context: JobExecutionContext,
 ): (module: string) => Promise<boolean> {
@@ -136,7 +136,7 @@ function createDeleteAccessChecker(
 }
 
 function createExecutionContext(
-  host: CaptureHost,
+  host: CaptureService,
   owner: string,
   input: CaptureInput,
   options: CaptureRunOptions,
@@ -369,7 +369,7 @@ function throwAggregatedWaits(
 type CaptureRunState = { checkpoint: CaptureCheckpoint | undefined; traceMeta: CaptureCheckpointTrace };
 
 function createCaptureTracePersister(
-  host: CaptureHost,
+  host: CaptureService,
   owner: string,
   input: CaptureInput,
   context: JobExecutionContext,
@@ -451,7 +451,7 @@ async function persistCaptureErrorTrace(
 }
 
 export async function runCapture(
-  host: CaptureHost,
+  host: CaptureService,
   raw: unknown,
   context: JobExecutionContext,
   options: CaptureRunOptions = {},

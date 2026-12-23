@@ -1,6 +1,6 @@
 import { createHmac } from 'node:crypto';
 import type { BackgroundJob } from '@briand/shared/background-jobs';
-import type { ConnectorRegistrationEntry, SpiffeActorProvenance } from '@briand/shared/capability-contract';
+import type { ActorProvenance, ConnectorRegistrationEntry } from '@briand/shared/capability-contract';
 import {
   normalizeMemoryRecord,
   scrubSecretFields,
@@ -389,7 +389,7 @@ export interface McpServerContext {
   buildConnectorProvenance(
     entry: ConnectorRegistrationEntry,
     offlineQuarantined: boolean,
-  ): SpiffeActorProvenance & { jevOfflineQuarantined?: boolean };
+  ): ActorProvenance & { jevOfflineQuarantined?: boolean };
   checkProposalTextSync(text: string): void;
   screenProposalSafety(text: string): Promise<{ offlineQuarantined: boolean }>;
 

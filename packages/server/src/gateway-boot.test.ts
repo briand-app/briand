@@ -273,7 +273,7 @@ describe('Production Gateway boot path (index.ts wiring)', () => {
     assert.equal(cfControl.containers.size, 1);
     const container = [...cfControl.containers.values()][0];
     assert.deepEqual(container.gatewayPublicKeyJwk, firstKey);
-    const selected = await (container.worker!.runtime as any).backgroundSessionPool.selectedDwnEndpoints(OWNER, [
+    const selected = await (container.worker!.runtime as any).sessionPool.selectedDwnEndpoints(OWNER, [
       'https://wallet-selected.provider.test:8443/dwn',
     ]);
     assert.deepEqual(

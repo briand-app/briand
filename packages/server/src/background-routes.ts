@@ -52,41 +52,15 @@ export function createBackgroundRouter(options: {
     res.json({ machine: workspace.coordinator.toPublicMachineStatus(machine, row) });
   });
   router.post('/forget', (req, res) => {
-    exact(req.body, [
-      'recordIds',
-      'conversationIds',
-      'purgeRecordId',
-      'targetType',
-      'targetId',
-      'memoryIds',
-      'messageIds',
-      'runIds',
-      'indexSourceIds',
-    ]);
+    exact(req.body, ['recordIds', 'conversationIds']);
     const idList = (value: unknown, label: string, maxItems = 200): string[] => {
       if (value === undefined) return [];
       if (!Array.isArray(value) || value.length > maxItems)
         throw new TurnError(400, `Provide an array of at most ${maxItems} ${label}.`);
       return value.map(item => string(item, label, 256));
     };
-    const recordIds = [
-      ...idList(req.body.recordIds, 'record IDs', 200),
-      ...idList(req.body.memoryIds, 'memory IDs', 200),
-      ...idList(req.body.messageIds, 'message IDs', 200),
-      ...idList(req.body.runIds, 'run IDs', 200),
-      ...idList(req.body.indexSourceIds, 'index source IDs', 200),
-    ];
-    const conversationIds = [...idList(req.body.conversationIds, 'conversation IDs', 50)];
-    if (req.body.purgeRecordId !== undefined) string(req.body.purgeRecordId, 'purge record ID', 256);
-    if (req.body.targetType !== undefined) {
-      if (req.body.targetType !== 'memory' && req.body.targetType !== 'conversation')
-        throw new TurnError(400, 'Invalid forget target type.');
-    }
-    if (req.body.targetId !== undefined) {
-      const targetId = string(req.body.targetId, 'target ID', 256);
-      if (req.body.targetType === 'conversation') conversationIds.push(targetId);
-      else recordIds.push(targetId);
-    }
+    const recordIds = idList(req.body.recordIds, 'record IDs', 200);
+    const conversationIds = idList(req.body.conversationIds, 'conversation IDs', 50);
     res.json(workspace.coordinator.purgeOwner(owner(req), { recordIds, conversationIds }));
   });
   router.get('/jobs', (req, res) =>
@@ -114,7 +88,7 @@ export function createBackgroundRouter(options: {
     exact(req.body, ['kind', 'input', 'requestId']);
     const kind = string(req.body.kind, 'job kind') as BackgroundJobKind;
     if (!BACKGROUND_JOB_KINDS.includes(kind)) throw new TurnError(400, 'Unsupported background job.');
-    if (['conversation.sync', 'memory.propose', 'module.access', 'records.read'].includes(kind))
+    if (['conversation.sync', 'memory.propose', 'module.access'].includes(kind))
       throw new TurnError(400, 'This job is submitted through its authenticated connector.');
     let input = req.body.input;
     if (kind === 'capture.records') {
@@ -243,10 +217,7 @@ export function createBackgroundRouter(options: {
       }
       res.json(status);
     } catch (error) {
-      // A valid Briand login can have no worker copy yet. New clients represent
-      // that setup state explicitly; preserve the older client's 401 contract.
       if (
-        req.query.state === '1' &&
         ['NO_DELEGATED_SESSION', 'REVOKED', 'BACKGROUND_PERMISSION_REQUIRED'].includes(
           (error as { code?: string }).code ?? '',
         )

@@ -1,15 +1,13 @@
 import assert from 'node:assert/strict';
-import { createHash, createHmac, randomBytes } from 'node:crypto';
+import { createHash, randomBytes } from 'node:crypto';
 import { mkdtempSync, rmSync } from 'node:fs';
 import { tmpdir } from 'node:os';
 import { join } from 'node:path';
-import { DatabaseSync } from 'node:sqlite';
 import test from 'node:test';
 import { EnboxUserAgent } from '@enbox/agent';
 import { PlatformAgentTestHarness } from '@enbox/agent/test';
 import { Enbox } from '@enbox/api';
 import { BriandProtocol, BRIAND_PROTOCOL_URI } from '@briand/shared/briand-protocol';
-import { canonicalJson } from '@briand/shared/record-schema';
 import { createApp } from './app.js';
 import { BackgroundJobLedger } from './background-jobs.js';
 import { InferenceAuth } from './inference-auth.js';
@@ -25,63 +23,8 @@ import {
 } from './test-support/mcp-http-harness.js';
 import { MCP_TOOL_INPUT_SCHEMAS, validateMcpToolArguments } from './mcp/tool-contracts.js';
 import { computeS256CodeChallenge, OAuthIssuer, resolveOwnerApprovedOAuthScopes } from './wallet-oauth/oidc-issuer.js';
-import { WalletTransactionStore } from './wallet-oauth/wallet-transactions.js';
 
 const TEST_MASTER_KEY = 'pr1-acceptance-master-key-minimum-32-bytes!!';
-
-test('PR1: wallet_transactions SQLite migration preserves wallet_transport_indexes FK and accepts wallet_verified_pending_consent', () => {
-  const dir = mkdtempSync(join(tmpdir(), 'briand-pr1-mig-'));
-  const dbPath = join(dir, 'oauth.sqlite');
-  try {
-    const legacy = new DatabaseSync(dbPath);
-    legacy.exec(`
-      PRAGMA foreign_keys = ON;
-      CREATE TABLE wallet_transactions (
-        transaction_id TEXT PRIMARY KEY,
-        mode TEXT NOT NULL CHECK (mode IN ('authenticate', 'delegate-read')),
-        status TEXT NOT NULL CHECK (status IN ('awaiting_wallet','callback_received','claimed','completed','cancelled','expired','failed')),
-        attempt_count INTEGER NOT NULL DEFAULT 0,
-        expires_at INTEGER NOT NULL,
-        created_at INTEGER NOT NULL,
-        updated_at INTEGER NOT NULL,
-        completed_at INTEGER,
-        oauth_binding_hash TEXT,
-        callback_response_hash TEXT,
-        public_meta_json TEXT NOT NULL,
-        encrypted_payload BLOB
-      );
-      CREATE TABLE wallet_transport_indexes (
-        transaction_id TEXT NOT NULL REFERENCES wallet_transactions(transaction_id),
-        authorize_handle_hash TEXT NOT NULL UNIQUE,
-        callback_state_hash TEXT NOT NULL UNIQUE,
-        challenge_hash TEXT NOT NULL UNIQUE,
-        created_at INTEGER NOT NULL,
-        PRIMARY KEY (transaction_id)
-      );
-      INSERT INTO wallet_transactions VALUES ('wtx_legacy', 'delegate-read', 'awaiting_wallet', 0, 9999999999999, 1, 1, NULL, NULL, NULL, '{"mode":"delegate-read"}', NULL);
-      INSERT INTO wallet_transport_indexes VALUES ('wtx_legacy', 'h1', 's1', 'c1', 1);
-    `);
-    legacy.close();
-
-    const store = new WalletTransactionStore({
-      dbPath,
-      masterKey: TEST_MASTER_KEY,
-      issuerUrl: 'http://127.0.0.1:8080',
-    });
-    assert.equal(store.getTransactionStatus('wtx_legacy').status, 'awaiting_wallet');
-    store.db
-      .prepare(
-        `UPDATE wallet_transactions SET status = 'wallet_verified_pending_consent' WHERE transaction_id = 'wtx_legacy'`,
-      )
-      .run();
-    assert.equal(store.getTransactionStatus('wtx_legacy').status, 'wallet_verified_pending_consent');
-    const fkIssues = store.db.prepare('PRAGMA foreign_key_check').all();
-    assert.equal(fkIssues.length, 0, 'child wallet_transport_indexes FK remains intact after migration');
-    store.close();
-  } finally {
-    rmSync(dir, { recursive: true, force: true });
-  }
-});
 
 test('PR1: verified upgrade confirmation pauses unauthenticated upgrades, hides prefill from non-matching sessions, survives restart, and allows at most one concurrent Continue', async () => {
   const dir = mkdtempSync(join(tmpdir(), 'briand-pr1-oauth-'));
@@ -689,15 +632,10 @@ test('PR1: stable MCP job identity across scope upgrades for new, legacy lineage
     memory: { content: 'Prefers dark mode in editor.', category: 'preference', kind: 'preference' },
   };
 
-  const computeKeyedHash = (key: Buffer, origin: Record<string, unknown>) =>
-    createHmac('sha256', key)
-      .update(canonicalJson({ kind: 'memory.propose', input: payloadInput, origin }))
-      .digest('hex');
-
   try {
-    let ledger = new BackgroundJobLedger({ path: dbPath, secret });
+    const ledger = new BackgroundJobLedger({ path: dbPath, secret });
 
-    // 1. New row: identical request across grantGeneration 1 -> 2 (same lineageGeneration 1) returns same job ID
+    // Identical request across grantGeneration 1 -> 2 (same lineageGeneration 1) returns same job ID
     const newJob = ledger.enqueue({
       ownerDid: owner,
       kind: 'memory.propose',
@@ -746,76 +684,6 @@ test('PR1: stable MCP job identity across scope upgrades for new, legacy lineage
           input: { memory: { content: 'Different content.' } },
           idempotencyKey: 'k-new',
           origin: { channel: 'mcp', actorId, grantGeneration: 2, lineageGeneration: 1 },
-        }),
-      /different work/,
-    );
-
-    // 2. Seed a legacy row whose request_hash included BOTH grantGeneration AND lineageGeneration
-    const legacyRow = ledger.enqueue({
-      ownerDid: owner,
-      kind: 'memory.propose',
-      title: 'Legacy row',
-      input: payloadInput,
-      idempotencyKey: 'k-legacy-lineage',
-      origin: { channel: 'mcp', actorId, grantGeneration: 1, lineageGeneration: 1 },
-    });
-    // 3. Seed a pre-lineage row whose origin had grantGeneration only (no lineageGeneration)
-    const preLineageRow = ledger.enqueue({
-      ownerDid: owner,
-      kind: 'memory.propose',
-      title: 'Pre-lineage row',
-      input: payloadInput,
-      idempotencyKey: 'k-pre-lineage',
-      origin: { channel: 'mcp', actorId, grantGeneration: 1 },
-    });
-    const derivedKey = Buffer.from((ledger as unknown as { key: Buffer }).key);
-    ledger.close();
-
-    // Rewrite stored request_hash values directly in SQLite to simulate rows persisted before this deployment
-    const rawDb = new DatabaseSync(dbPath);
-    rawDb
-      .prepare('UPDATE background_jobs SET request_hash = ? WHERE id = ?')
-      .run(
-        computeKeyedHash(derivedKey, { channel: 'mcp', actorId, grantGeneration: 1, lineageGeneration: 1 }),
-        legacyRow.id,
-      );
-    rawDb
-      .prepare('UPDATE background_jobs SET request_hash = ? WHERE id = ?')
-      .run(computeKeyedHash(derivedKey, { channel: 'mcp', actorId, grantGeneration: 1 }), preLineageRow.id);
-    rawDb.close();
-
-    // Reopen ledger (simulating deployment restart) and retry both across grantGeneration upgrade 1 -> 2
-    ledger = new BackgroundJobLedger({ path: dbPath, secret });
-    const legacyRetry = ledger.enqueue({
-      ownerDid: owner,
-      kind: 'memory.propose',
-      title: 'Legacy row',
-      input: payloadInput,
-      idempotencyKey: 'k-legacy-lineage',
-      origin: { channel: 'mcp', actorId, grantGeneration: 2, lineageGeneration: 1 },
-    });
-    assert.equal(legacyRetry.id, legacyRow.id);
-
-    const preLineageRetry = ledger.enqueue({
-      ownerDid: owner,
-      kind: 'memory.propose',
-      title: 'Pre-lineage row',
-      input: payloadInput,
-      idempotencyKey: 'k-pre-lineage',
-      origin: { channel: 'mcp', actorId, grantGeneration: 2, lineageGeneration: 1 },
-    });
-    assert.equal(preLineageRetry.id, preLineageRow.id);
-
-    // Pre-lineage row must NOT match a replacement connection (lineage 2 != 1)
-    assert.throws(
-      () =>
-        ledger.enqueue({
-          ownerDid: owner,
-          kind: 'memory.propose',
-          title: 'Pre-lineage row',
-          input: payloadInput,
-          idempotencyKey: 'k-pre-lineage',
-          origin: { channel: 'mcp', actorId, grantGeneration: 2, lineageGeneration: 2 },
         }),
       /different work/,
     );

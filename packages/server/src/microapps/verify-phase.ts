@@ -224,7 +224,7 @@ function handleVerificationInfraFailure(
   }
   // Keep state.source intact and consume zero source repairs so retry re-verifies the same candidate.
   ctx.persistCheckpoint('verification_interrupted');
-  ctx.note('verification_unavailable', { code: infraCode, repairs: ctx.state.repairs ?? 0 });
+  ctx.note('verification_unavailable', { code: infraCode, repairs: ctx.state.sourceRepairs ?? 0 });
   throw new JobExecutionError(
     infraCode,
     infraSummary.timedOut
@@ -282,7 +282,7 @@ async function tryWorkflowUnverifiedFallback(
     };
     ctx.state.verification = heldVerification;
     ctx.note('workflow_unverified_preview', {
-      repairs: ctx.state.repairs ?? 0,
+      repairs: ctx.state.sourceRepairs ?? 0,
       unverifiedChecks: errorVerification.failedChecks.length,
     });
     return {
@@ -321,6 +321,13 @@ export async function handleBuildCheckFailure(
         diagnostics: error instanceof Error ? error.message.slice(0, 4000) : 'Build check failed.',
       };
       ctx.state.codeAttempts!.push(pendingCodeAttempt);
+    }
+    if (buildCode === 'APP_ARTIFACT_TOO_LARGE') {
+      throw new JobExecutionError(
+        'APP_ARTIFACT_TOO_LARGE',
+        error instanceof Error && error.message ? error.message : 'App artifact exceeds the 16 MiB hosting limit.',
+        false,
+      );
     }
     throw error;
   }
@@ -376,7 +383,6 @@ export async function handleBuildCheckFailure(
   ctx.state.repairDiagnostics = errors;
   ctx.state.repairSource = ctx.state.source;
   ctx.state.sourceRepairs = sourceRepairCount(ctx.state) + 1;
-  ctx.state.repairs = ctx.state.sourceRepairs;
   ctx.state.nextRepairKind = 'source';
   ctx.state.source = undefined;
   ctx.persistCheckpoint('repairing_source');

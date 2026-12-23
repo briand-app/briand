@@ -1,7 +1,7 @@
 import { BriandProtocol } from '@briand/shared/briand-protocol';
 import { computePurgePreview, type PurgePreviewPlan } from '@briand/shared/purge-plan';
 import { gatewayApi } from './approval-service';
-import { browserData } from './enbox-client';
+import { browserData } from './enbox';
 import { markBrowserIndexDirty } from './index-data';
 import { LocalMemoryIndex } from './memory-index';
 
@@ -13,12 +13,10 @@ export async function previewCleanForget(
   const owner = expectedOwner || snap.did;
   const memories = owner ? await browserData.memories(owner) : [];
   let messages: { id: string; conversationId?: string }[] = [];
-  let runs: { id: string; conversationId?: string; recalledMemoryIds?: string[] }[] = [];
   if (target.type === 'conversation' && owner) {
     try {
-      const [m, r] = await Promise.all([browserData.messages(target.id, owner), browserData.runs(target.id, owner)]);
+      const m = await browserData.messages(target.id, owner);
       messages = m.map(item => ({ id: item.id, conversationId: item.conversationId || target.id }));
-      runs = r.map(item => ({ id: item.id, conversationId: target.id, recalledMemoryIds: item.recalledMemoryIds }));
     } catch {
       /* Proceed with memory preview even if conversation messages are unavailable. */
     }
@@ -28,7 +26,6 @@ export async function previewCleanForget(
     target,
     memories,
     messages,
-    runs,
   });
 }
 
@@ -38,7 +35,7 @@ export async function executeCleanForget(plan: PurgePreviewPlan, expectedOwner?:
   if (!owner) throw new Error('Connect your wallet before forgetting records.');
 
   // 1. Write durable hashed suppression tombstone FIRST so offline sync replicas cannot resurrect forgotten items
-  const tombstone = await browserData.recordPurgeTombstone({
+  await browserData.recordPurgeTombstone({
     targetType: plan.target.type,
     targetId: plan.target.id,
     cascadedMemoryIds: plan.allMemoryIds,
@@ -74,14 +71,7 @@ export async function executeCleanForget(plan: PurgePreviewPlan, expectedOwner?:
       {
         method: 'POST',
         body: JSON.stringify({
-          purgeRecordId: tombstone.purgeId,
-          targetType: plan.target.type,
-          targetId: plan.target.id,
           recordIds: [...plan.allMemoryIds, ...plan.messageIds],
-          memoryIds: plan.allMemoryIds,
-          messageIds: plan.messageIds,
-          runIds: plan.runIds,
-          indexSourceIds: plan.indexSourceIds,
           ...(plan.target.type === 'conversation' ? { conversationIds: [plan.target.id] } : {}),
         }),
       },

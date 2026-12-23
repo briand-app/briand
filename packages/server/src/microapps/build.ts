@@ -668,7 +668,7 @@ export async function runAppBuild(
       state.readyAt ??= new Date().toISOString();
       persistCheckpoint('saving_app');
       note('built', {
-        repairs: state.repairs ?? 0,
+        repairs: state.sourceRepairs ?? 0,
         visualRepairs: state.visualRepairs ?? 0,
         formatRepairs: state.formatRepairs ?? 0,
         verificationStatus: finalVerification?.status ?? 'legacy',

@@ -59,14 +59,19 @@ async function proof(
   account?: Awaited<ReturnType<typeof syntheticAccountGrant>>,
 ): Promise<InferenceProof> {
   const signer = await did.getSigner();
-  return syntheticAccountProof(challenge, did.uri, account ?? (await syntheticAccountGrant(did.uri)), data =>
-    signer.sign({ data }),
+  return syntheticAccountProof(
+    challenge,
+    did.uri,
+    account ?? (await syntheticAccountGrant(did.uri, { management: true })),
+    data => signer.sign({ data }),
   );
 }
 
-test('real browser-key proof creates an inference-only session, mints Bearer token + rotates secure cookies, and expires without server storage', async () => {
+const allowManagement = async () => true;
+
+test('real browser-key proof creates an authenticated session, mints Bearer token + rotates secure cookies, and expires without server storage', async () => {
   let now = Date.now();
-  const auth = new InferenceAuth({ audience, secure: true, now: () => now });
+  const auth = new InferenceAuth({ audience, secure: true, now: () => now, managementVerifier: allowManagement });
   const b = browser();
   const did = await DidJwk.create();
   const challenge = auth.challenge(b.req, b.res);
@@ -85,6 +90,7 @@ test('real browser-key proof creates an inference-only session, mints Bearer tok
     ownerDid: signed.ownerDid,
     expiresAt: new Date(now + 12 * 3600000).toISOString(),
     token: status.token,
+    canManageWorkspace: true,
   });
   assert.equal(auth.principal(b.req), did.uri);
   assert.notEqual(b.cookie, anonymous);
@@ -99,6 +105,7 @@ test('real browser-key proof creates an inference-only session, mints Bearer tok
     principal: did.uri,
     ownerDid: signed.ownerDid,
     expiresAt: new Date(now + 12 * 3600000).toISOString(),
+    canManageWorkspace: true,
   });
   assert.deepEqual(
     new InferenceAuth({ audience, secure: true }).status(b.req),
@@ -111,7 +118,11 @@ test('real browser-key proof creates an inference-only session, mints Bearer tok
 });
 
 test('cross-origin Bearer sessions work without cookies, fail closed on invalid Bearer headers, and revoke on logout', async () => {
-  const auth = new InferenceAuth({ audience: 'https://briand.app, https://briand.pages.dev', secure: true });
+  const auth = new InferenceAuth({
+    audience: 'https://briand.app, https://briand.pages.dev',
+    secure: true,
+    managementVerifier: allowManagement,
+  });
   const allowedOrigin = 'https://briand.pages.dev';
   const noopRes = { cookie() {}, clearCookie() {} } as unknown as Response;
   const did = await DidJwk.create();
@@ -130,6 +141,7 @@ test('cross-origin Bearer sessions work without cookies, fail closed on invalid 
     principal: did.uri,
     ownerDid: signed.ownerDid,
     expiresAt: established.expiresAt,
+    canManageWorkspace: true,
   });
 
   // Invalid Bearer header must fail closed even if a valid cookie is also present.
@@ -151,7 +163,7 @@ test('cross-origin Bearer sessions work without cookies, fail closed on invalid 
 });
 
 test('challenges are cookie-bound when cookies are sent, single-use, audience-bound, and cannot nominate another principal', async () => {
-  const auth = new InferenceAuth({ audience, secure: true });
+  const auth = new InferenceAuth({ audience, secure: true, managementVerifier: allowManagement });
   const alice = browser(),
     other = browser();
   const aliceDid = await DidJwk.create(),
@@ -231,7 +243,7 @@ test('expired challenges, foreign origins, owner claims, network DIDs and privat
 });
 
 test('logout invalidates only its session and legacy delegation cookies are ignored', async () => {
-  const auth = new InferenceAuth({ audience, secure: true });
+  const auth = new InferenceAuth({ audience, secure: true, managementVerifier: allowManagement });
   const a = browser(),
     b = browser();
   const first = await DidJwk.create(),
@@ -254,7 +266,7 @@ test('logout invalidates only its session and legacy delegation cookies are igno
 });
 
 test('usage account attribution survives delegate rotation and cannot swap a signed owner or grant', async () => {
-  const auth = new InferenceAuth({ audience, secure: true });
+  const auth = new InferenceAuth({ audience, secure: true, managementVerifier: allowManagement });
   const owner = await DidJwk.create(),
     otherOwner = await DidJwk.create();
   const first = await DidJwk.create(),
@@ -265,7 +277,7 @@ test('usage account attribution survives delegate rotation and cannot swap a sig
     [a, first],
     [b, second],
   ] as const) {
-    const association = await syntheticAccountGrant(delegate.uri, { owner });
+    const association = await syntheticAccountGrant(delegate.uri, { owner, management: true });
     await auth.establish(
       client.req,
       client.res,
@@ -274,8 +286,8 @@ test('usage account attribution survives delegate rotation and cannot swap a sig
     assert.equal(auth.account(client.req), owner.uri);
     assert.equal(auth.principal(client.req), delegate.uri);
   }
-  const association = await syntheticAccountGrant(first.uri, { owner });
-  const otherAssociation = await syntheticAccountGrant(first.uri, { owner: otherOwner });
+  const association = await syntheticAccountGrant(first.uri, { owner, management: true });
+  const otherAssociation = await syntheticAccountGrant(first.uri, { owner: otherOwner, management: true });
   const original = await proof(auth.challenge(a.req, a.res), first, association);
   await assert.rejects(
     auth.establish(a.req, a.res, { ...original, ownerDid: otherOwner.uri, grant: otherAssociation.grant }),
@@ -290,17 +302,17 @@ test('usage account attribution survives delegate rotation and cannot swap a sig
 
 test('account sessions expire with their signed grant and logout cannot be undone by asynchronous proof verification', async () => {
   let now = Date.now();
-  const auth = new InferenceAuth({ audience, secure: true, now: () => now });
+  const auth = new InferenceAuth({ audience, secure: true, now: () => now, managementVerifier: allowManagement });
   const b = browser();
   const delegate = await DidJwk.create();
-  const association = await syntheticAccountGrant(delegate.uri, { expiresAt: now + 60000 });
+  const association = await syntheticAccountGrant(delegate.uri, { expiresAt: now + 60000, management: true });
   const result = await auth.establish(b.req, b.res, await proof(auth.challenge(b.req, b.res), delegate, association));
   assert.equal(result.authenticated, true);
   if (result.authenticated) assert.equal(Date.parse(result.expiresAt), now + 60000);
   assert.equal(b.options.maxAge, 60000);
   now += 60000;
   assert.equal(auth.account(b.req), undefined);
-  const fresh = await syntheticAccountGrant(delegate.uri, { expiresAt: now + 60000 });
+  const fresh = await syntheticAccountGrant(delegate.uri, { expiresAt: now + 60000, management: true });
   const signed = await proof(auth.challenge(b.req, b.res), delegate, fresh);
   const verifying = auth.establish(b.req, b.res, signed);
   auth.logout(b.req, b.res);
@@ -320,7 +332,13 @@ test('configured development origins are selected explicitly, never from Host he
 });
 
 test('5,000 unauthenticated /api/auth/challenge requests do NOT evict established authenticated sessions or block legitimate sign-in', async () => {
-  const auth = new InferenceAuth({ audience, secure: true, maxEntries: 100, maxPendingChallenges: 1_000 });
+  const auth = new InferenceAuth({
+    audience,
+    secure: true,
+    maxEntries: 100,
+    maxPendingChallenges: 1_000,
+    managementVerifier: allowManagement,
+  });
   const establishedClient = browser();
   const establishedDid = await DidJwk.create();
   const initialChallenge = auth.challenge(establishedClient.req, establishedClient.res);
@@ -343,6 +361,7 @@ test('5,000 unauthenticated /api/auth/challenge requests do NOT evict establishe
     principal: establishedDid.uri,
     ownerDid: initialSigned.ownerDid,
     expiresAt: established.expiresAt,
+    canManageWorkspace: true,
   });
   const bearerReq = { headers: { origin: audience, authorization: `Bearer ${established.token}` } } as Request;
   assert.equal(auth.principal(bearerReq), establishedDid.uri);
@@ -383,14 +402,17 @@ test('browser uses its managed delegate KMS and attaches Bearer tokens across VI
       connectedDid: fixture.agent.agentDid.uri,
       delegateDid: identity.did.uri,
     });
-    const association = await syntheticAccountGrant(identity.did.uri, { owner: fixture.agent.agentDid });
+    const association = await syntheticAccountGrant(identity.did.uri, {
+      owner: fixture.agent.agentDid,
+      management: true,
+    });
     await processConnectedGrants({
       agent: fixture.agent as EnboxUserAgent,
       connectedDid: fixture.agent.agentDid.uri,
       delegateDid: identity.did.uri,
       grants: [association.grant],
     });
-    const auth = new InferenceAuth({ audience, secure: true });
+    const auth = new InferenceAuth({ audience, secure: true, managementVerifier: allowManagement });
     const noopRes = { cookie() {}, clearCookie() {} } as unknown as Response;
     const paths: string[] = [];
     const seenCredentials: (RequestCredentials | undefined)[] = [];
@@ -500,6 +522,35 @@ test('browser uses its managed delegate KMS and attaches Bearer tokens across VI
       }),
       /challenge/,
     );
+
+    // A delegate holding only a read-only Assistant grant fails immediately without falling back.
+    const readOnlyIdentity = await fixture.agent.identity.create({
+      didMethod: 'jwk',
+      metadata: { name: 'Read-only delegate' },
+    });
+    const readOnlyGrant = await syntheticAccountGrant(readOnlyIdentity.did.uri, {
+      owner: fixture.agent.agentDid,
+      management: false,
+    });
+    await processConnectedGrants({
+      agent: fixture.agent as EnboxUserAgent,
+      connectedDid: fixture.agent.agentDid.uri,
+      delegateDid: readOnlyIdentity.did.uri,
+      grants: [readOnlyGrant.grant],
+    });
+    const readOnlyEnbox = new Enbox({
+      agent: fixture.agent,
+      connectedDid: fixture.agent.agentDid.uri,
+      delegateDid: readOnlyIdentity.did.uri,
+    });
+    try {
+      await assert.rejects(
+        signInferenceChallenge(readOnlyEnbox, auth.challenge({ headers: { origin: audience } } as Request, noopRes)),
+        /Renew your wallet access to enable workspace controls\./,
+      );
+    } finally {
+      readOnlyEnbox.close();
+    }
   } finally {
     clearInferenceSessionToken();
     setApiOriginForTesting();

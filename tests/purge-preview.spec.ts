@@ -137,10 +137,8 @@ test('shows Clean Forget cascading impact preview, scrubs derived memories + bac
   await expect(panel.getByText('Spend at most $2,500 on vanity under the $5,000 budget.')).toHaveCount(0);
   await expect(panel.getByText('Use matte porcelain floor tile in bathroom.')).toBeVisible();
   expect(mock.forgetCalls).toHaveLength(1);
+  expect(Object.keys(mock.forgetCalls[0]).sort()).toEqual(['recordIds']);
   expect(mock.forgetCalls[0].recordIds.sort()).toEqual(['claim-c1', 'derived-d1']);
-  expect(mock.forgetCalls[0].memoryIds.sort()).toEqual(['claim-c1', 'derived-d1']);
-  expect(mock.forgetCalls[0].targetType).toBe('memory');
-  expect(mock.forgetCalls[0].targetId).toBe('claim-c1');
   expect(mock.records.purge).toHaveLength(1);
 
   // Simulate stale offline replica re-injecting `derived-d1` into raw DWN storage:

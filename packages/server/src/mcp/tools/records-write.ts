@@ -43,12 +43,11 @@ function tryReplayRecordPrepareJob(
   ctx: McpServerContext,
   entry: ConnectorRegistrationEntry,
   rows: RecordRequestRow[],
-  args: Record<string, unknown>,
+  idempotencyKey: string,
   mcpRequestDigest: string,
 ): Record<string, unknown> | undefined {
   // Plan 15: Replay of a settled idempotency key returns its prior job and receipt even after the record changed.
-  if (typeof args.idempotencyKey !== 'string' || !args.idempotencyKey.trim()) return undefined;
-  const explicitBgKey = `capture.records:${ctx.backgroundKey(entry, args.idempotencyKey.trim())}`;
+  const explicitBgKey = `capture.records:${ctx.backgroundKey(entry, idempotencyKey)}`;
   const existingJob = ctx.options.background!.coordinator.jobs.findByIdempotencyKey(entry.ownerDid, explicitBgKey);
   if (!existingJob) return undefined;
   if (
@@ -366,11 +365,12 @@ async function submitRecordRequest(
 ): Promise<Record<string, unknown>> {
   const sourceText = typeof args.sourceText === 'string' ? args.sourceText : '';
   const timeZone = knownTimeZone(args.timeZone);
-  const rows = parseRecordRequestRows(ctx, entry, args, sourceText);
+  const key = String(args.idempotencyKey).trim();
+  const rows = parseRecordRequestRows(ctx, entry, args);
   const mcpRequestDigest = createHash('sha256')
     .update(canonicalJson({ rows, sourceText, ...(timeZone ? { timeZone } : {}) }))
     .digest('hex');
-  const replayed = tryReplayRecordPrepareJob(ctx, entry, rows, args, mcpRequestDigest);
+  const replayed = tryReplayRecordPrepareJob(ctx, entry, rows, key, mcpRequestDigest);
   if (replayed) return replayed;
   if (detectCredentialLeak(JSON.stringify(rows)).leaked || detectCredentialLeak(sourceText).leaked) {
     throw new MemoryMcpError('Authentication secrets cannot be saved in module records.', 400, 'CREDENTIAL_BLOCKED');
@@ -408,10 +408,6 @@ async function submitRecordRequest(
   await ctx.screenProposalSafety(JSON.stringify(rows));
   if (sourceText.trim()) await ctx.screenProposalSafety(sourceText);
 
-  const key =
-    typeof args.idempotencyKey === 'string' && args.idempotencyKey
-      ? args.idempotencyKey
-      : createHash('sha256').update(canonicalJson({ rows, sourceText })).digest('hex');
   const job = ctx.options.background!.submit(
     entry.ownerDid,
     'capture.records',
@@ -451,12 +447,8 @@ export const handleModuleInstall: McpToolHandler = async (ctx, call, args) => {
   if (!captureDescriptors(bundle).length) {
     return { status: 'specialized_workflow', protocol, workflow: bundle.workflow };
   }
-  const access = args.access ?? 'read';
-  if (access !== 'read' && access !== 'write') throw new MemoryMcpError('Choose read or write access.', 400);
-  const key = typeof args.idempotencyKey === 'string' ? args.idempotencyKey.trim() : '';
-  if (!key || key.length > 240) {
-    throw new MemoryMcpError('Provide a stable idempotencyKey for module_install.', 400);
-  }
+  const access = (args.access ?? 'read') as 'read' | 'write';
+  const key = String(args.idempotencyKey).trim();
   const job = ctx.options.background.submit(
     entry.ownerDid,
     'module.access',

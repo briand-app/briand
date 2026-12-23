@@ -630,9 +630,7 @@ describe('Cloud Coordinator, Cloudflare container provisioner and /api/backgroun
         idempotencyKey: 'forget-route-1',
       });
       const forgetRes = await request('/api/background/forget', {
-        targetType: 'memory',
-        targetId: 'mem-forget-1',
-        memoryIds: ['mem-forget-1'],
+        recordIds: ['mem-forget-1'],
       });
       assert.equal(forgetRes.status, 200);
       const forgetJson = await forgetRes.json();
@@ -783,7 +781,6 @@ describe('Cloud Coordinator, Cloudflare container provisioner and /api/backgroun
         entry: {
           entryId: 'conn-1',
           ownerDid: owner,
-          parentSpiffeId: 'spiffe://briand/coord',
           spiffeId: 'spiffe://briand/conn-1',
           clientId: 'client-1',
           displayName: 'Test connector',

@@ -430,7 +430,7 @@ export class R2AppPublisher implements AppPublisher {
     }
 
     let total = 0;
-    const publicFiles = [];
+    const publicFiles: PublicReleaseFile[] = [];
     for (const file of artifact.files) {
       if (
         !/^[a-zA-Z0-9_.-]+$/.test(file.path) ||
@@ -441,20 +441,27 @@ export class R2AppPublisher implements AppPublisher {
         throw new JobExecutionError('INVALID_STATIC_ARTIFACT', 'Only verified static assets may be published.', false);
       }
       const bytes = Buffer.from(file.data, 'base64');
-      total += bytes.length;
-      if (
-        bytes.length !== file.size ||
-        createHash('sha256').update(bytes).digest('hex') !== file.sha256 ||
-        total > MAX_RELEASE_BYTES
-      ) {
+      if (bytes.length !== file.size || createHash('sha256').update(bytes).digest('hex') !== file.sha256) {
         throw new JobExecutionError('INVALID_STATIC_ARTIFACT', 'App artifact integrity validation failed.', false);
       }
-      publicFiles.push(
-        releaseFile(file.path, file.path === '_headers' ? Buffer.from(hostedHeaders(bytes.toString('utf8'))) : bytes),
+      const published = releaseFile(
+        file.path,
+        file.path === '_headers' ? Buffer.from(hostedHeaders(bytes.toString('utf8'))) : bytes,
       );
+      total += published.size;
+      publicFiles.push(published);
     }
     if (!publicFiles.some(file => file.path === '_headers')) {
-      publicFiles.push(releaseFile('_headers', Buffer.from(hostedHeaders(''))));
+      const generatedHeaders = releaseFile('_headers', Buffer.from(hostedHeaders('')));
+      total += generatedHeaders.size;
+      publicFiles.push(generatedHeaders);
+    }
+    if (total > MAX_RELEASE_BYTES) {
+      throw new JobExecutionError(
+        'APP_ARTIFACT_TOO_LARGE',
+        `App release is ${(total / (1024 * 1024)).toFixed(2)} MiB (${total.toLocaleString('en-US')} bytes), exceeding the 16 MiB hosting limit. Reduce the number of writable modules or simplify the app and rebuild.`,
+        false,
+      );
     }
 
     const hostingDigest = releaseDigest(publicFiles);

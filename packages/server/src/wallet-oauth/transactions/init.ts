@@ -12,7 +12,7 @@ import {
 import { X25519 } from '@enbox/crypto';
 import { Did, DidJwk } from '@enbox/dids';
 import type { ModuleDefinition } from '@enbox/dwn-sdk-js';
-import type { WalletTransactionDb } from './db.js';
+import type { WalletTransactionStore } from '../wallet-transactions.js';
 import { buildReadOnlyConnectPermissionRequests } from './grants.js';
 import {
   canonicalJson,
@@ -25,19 +25,10 @@ import {
   SUPPORTED_DID_METHODS,
   WalletConnectError,
   type CanonicalOAuthBinding,
-  type ConnectorEnrollmentMeta,
   type EncryptedTransactionPayload,
   type WalletConnectMode,
   type WalletTransactionStatus,
 } from './types.js';
-
-export interface BeginConnectConfig {
-  issuerUrl: string;
-  authAudience: string;
-  walletConnectUrl: string;
-  appName: string;
-  production: boolean;
-}
 
 export interface BeginConnectInput {
   mode: WalletConnectMode;
@@ -47,15 +38,13 @@ export interface BeginConnectInput {
   scopeProtocols?: string[];
   extraDefinitions?: ModuleDefinition[];
   oauthBinding?: CanonicalOAuthBinding;
-  connectorMeta?: ConnectorEnrollmentMeta;
   challengeOverride?: string;
   ttlMs?: number;
   bindBrowserConsent?: boolean;
 }
 
 export async function beginConnectTransaction(
-  txDb: WalletTransactionDb,
-  config: BeginConnectConfig,
+  txDb: WalletTransactionStore,
   input: BeginConnectInput,
 ): Promise<{
   transactionId: string;
@@ -85,9 +74,9 @@ export async function beginConnectTransaction(
     }
   }
 
-  const base = (input.transportBaseUrl || config.issuerUrl).replace(/\/+$/, '');
+  const base = (input.transportBaseUrl || txDb.issuerUrl).replace(/\/+$/, '');
   const baseParsed = new URL(base);
-  if (config.production && baseParsed.protocol !== 'https:') {
+  if (txDb.production && baseParsed.protocol !== 'https:') {
     throw new WalletConnectError('invalid-input', 400, 'Production requires https:// transportBaseUrl.');
   }
 
@@ -114,11 +103,11 @@ export async function beginConnectTransaction(
 
   const request: ConnectRequest = {
     clientDid: signer.uri,
-    appName: (input.appName || input.connectorMeta?.displayName || config.appName).slice(0, 256),
+    appName: (input.appName || txDb.appName).slice(0, 256),
     requestType: 'connect',
     authentication: {
       version: 1,
-      audience: config.authAudience,
+      audience: txDb.authAudience,
       challenge,
     },
     permissionRequests,
@@ -149,7 +138,7 @@ export async function beginConnectTransaction(
   const transactionId = `wtx_${randomBytes(24).toString('base64url')}`;
   const authorizeHandleHash = txDb.blindIndex('authorize-handle', authorizeHandle);
   const callbackStateHash = txDb.blindIndex('callback-state', state);
-  const challengeHash = txDb.blindIndex('challenge', `${config.authAudience}\0${challenge}`);
+  const challengeHash = txDb.blindIndex('challenge', `${txDb.authAudience}\0${challenge}`);
   const browserConsent = input.bindBrowserConsent
     ? {
         browserNonce: randomBytes(32).toString('base64url'),
@@ -161,7 +150,7 @@ export async function beginConnectTransaction(
     : undefined;
 
   const connectUri = buildWalletConnectUri({
-    walletUri: config.walletConnectUrl,
+    walletUri: txDb.walletConnectUrl,
     requestUri: authorizeUrl,
     encryptionKey: requestKey,
   });
@@ -169,7 +158,7 @@ export async function beginConnectTransaction(
   const payload: EncryptedTransactionPayload = {
     transactionId,
     mode: input.mode,
-    audience: config.authAudience,
+    audience: txDb.authAudience,
     challenge,
     authorizeHandle,
     callbackState: state,
@@ -178,7 +167,6 @@ export async function beginConnectTransaction(
     scopeProtocols,
     ...(input.expectedOwnerDid ? { expectedOwnerDid: input.expectedOwnerDid } : {}),
     ...(normalizedOAuth ? { oauthBinding: normalizedOAuth } : {}),
-    ...(input.connectorMeta ? { connectorMeta: input.connectorMeta } : {}),
     ...(browserConsentHash ? { browserConsentHash } : {}),
     fetchedByWallet: false,
     secrets: {
@@ -193,7 +181,6 @@ export async function beginConnectTransaction(
     mode: input.mode,
     scopeProtocols,
     ...(normalizedOAuth ? { oauthBinding: normalizedOAuth } : {}),
-    ...(input.connectorMeta ? { connectorMeta: input.connectorMeta } : {}),
     ...(input.expectedOwnerDid ? { expectedOwnerDid: input.expectedOwnerDid } : {}),
   };
 
@@ -286,7 +273,7 @@ export async function beginConnectTransaction(
  * Returns 410 once callback is submitted, expired, completed, cancelled, or failed; 404 if unknown.
  */
 export function readAuthorizeJwt(
-  txDb: WalletTransactionDb,
+  txDb: WalletTransactionStore,
   authorizeHandle: string,
 ): { jwe: string; expiresAt: number } {
   if (!CONNECT_TOKEN_RE.test(authorizeHandle)) {
@@ -332,7 +319,7 @@ export function readAuthorizeJwt(
  * Public completion check (`GET /wallet/connect/complete/:state`).
  * Returns `true` ONLY when `status === 'completed'`.
  */
-export function isConnectComplete(txDb: WalletTransactionDb, state: string): boolean {
+export function isConnectComplete(txDb: WalletTransactionStore, state: string): boolean {
   if (!CONNECT_TOKEN_RE.test(state)) {
     throw new WalletConnectError('invalid-input', 400, 'Invalid state parameter.');
   }
@@ -351,7 +338,7 @@ export function isConnectComplete(txDb: WalletTransactionDb, state: string): boo
   });
 }
 
-export function getPendingWalletUri(txDb: WalletTransactionDb, transactionId: string): string | undefined {
+export function getPendingWalletUri(txDb: WalletTransactionStore, transactionId: string): string | undefined {
   return txDb.runTransaction((decisionTime, markExpired) => {
     const row = txDb.db
       .prepare(`SELECT status, expires_at, encrypted_payload FROM wallet_transactions WHERE transaction_id = ?`)
@@ -372,7 +359,7 @@ export function getPendingWalletUri(txDb: WalletTransactionDb, transactionId: st
 }
 
 export function getTransactionStatus(
-  txDb: WalletTransactionDb,
+  txDb: WalletTransactionStore,
   transactionId: string,
 ): {
   transactionId: string;
@@ -384,7 +371,6 @@ export function getTransactionStatus(
   attemptsRemaining: number;
   expiresAt: number;
   oauthBinding?: CanonicalOAuthBinding;
-  connectorMeta?: ConnectorEnrollmentMeta;
   expectedOwnerDid?: string;
 } {
   return txDb.runTransaction((decisionTime, markExpired) => {
@@ -409,7 +395,6 @@ export function getTransactionStatus(
     const meta = JSON.parse(String(row.public_meta_json)) as {
       mode: WalletConnectMode;
       oauthBinding?: CanonicalOAuthBinding;
-      connectorMeta?: ConnectorEnrollmentMeta;
       expectedOwnerDid?: string;
     };
     let verificationSymbols: ConnectVerificationSymbol[] | undefined;
@@ -434,7 +419,6 @@ export function getTransactionStatus(
       attemptsRemaining: Math.max(0, CONNECT_VERIFICATION_ATTEMPTS - attemptsUsed),
       expiresAt,
       ...(meta.oauthBinding ? { oauthBinding: meta.oauthBinding } : {}),
-      ...(meta.connectorMeta ? { connectorMeta: meta.connectorMeta } : {}),
       ...(meta.expectedOwnerDid ? { expectedOwnerDid: meta.expectedOwnerDid } : {}),
     };
   });

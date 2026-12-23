@@ -12,7 +12,7 @@ import { isActiveMemory, resolveMemorySet } from '@briand/shared/memory';
 import type { PurgePreviewPlan } from '@briand/shared/purge-plan';
 import type { Conversation, Memory, Message } from '../api';
 import { findDirectoryBundle } from '../browser-protocols';
-import { browserData, browserProtocols } from '../enbox-client';
+import { browserData, browserProtocols } from '../enbox';
 import { errorText } from '../error-text';
 import { markBrowserIndexDirty } from '../index-data';
 import type { IndexHit } from '../memory-index';

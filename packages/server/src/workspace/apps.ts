@@ -6,10 +6,11 @@ import { isRecord } from '@briand/shared/record-schema';
 import { APPS_PROTOCOL_URI } from '@briand/shared/workspace-protocol';
 import { JobExecutionError, JobWaitError } from '../background-job-runner.js';
 import { EntitlementError } from '../entitlement-ledger.js';
-import { hashText, type WorkspaceHost } from './types.js';
+import type { BackgroundWorkspace } from './service.js';
+import { hashText } from './types.js';
 
 export async function listOwnerApps(
-  host: WorkspaceHost,
+  host: BackgroundWorkspace,
   owner: string,
 ): Promise<{ apps: PersonalApp[]; accessRequired?: boolean }> {
   let apps: PersonalApp[] = [];
@@ -79,7 +80,7 @@ export async function listOwnerApps(
 }
 
 export async function deleteOwnerApp(
-  host: WorkspaceHost,
+  host: BackgroundWorkspace,
   owner: string,
   appId: string,
 ): Promise<{ deleted: true; appId: string }> {

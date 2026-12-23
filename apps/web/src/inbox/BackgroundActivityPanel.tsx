@@ -5,7 +5,7 @@ import type { BackgroundJob, BackgroundJobStatus } from '@briand/shared/backgrou
 import { ApiError, type Memory } from '../api';
 import { backgroundApi } from '../background-client';
 import { watchChanges } from '../change-stream';
-import { useBackgroundJobs } from '../use-background-jobs';
+import { useBackgroundJobs, type BackgroundWorkState } from '../use-background-jobs';
 import { JobAccessPrompt, waitsForWallet } from './JobAccessCard';
 import TurnPlanCard, { jobPlanPreview } from '../chat/TurnPlanCard';
 import { ReviewRequest, reviewRequests, useReviews } from './ReviewRequest';
@@ -13,7 +13,7 @@ import { AppBuildCard } from '../apps/ContextApp';
 import { BriandMark } from '../shared/BriandMark';
 import { jobStep } from '../job-progress';
 import { RoutinesPanel } from './RoutinesPanel';
-import { submitTrackedUndo, useSharedReceipts, useTrackedUndo } from '../workspace-stores';
+import { deriveUndoStatus, submitTrackedUndo, useSharedReceipts, useTrackedUndo } from '../workspace-stores';
 import { errorText, isEntitlementErrorCode } from '../shared/ui';
 import './activity.css';
 
@@ -86,6 +86,7 @@ export default function BackgroundActivityPanel({
   initializing = false,
   connected,
   ownerDid,
+  backgroundWork,
   onConnect,
   onBack,
   onApps,
@@ -101,6 +102,7 @@ export default function BackgroundActivityPanel({
   initializing?: boolean;
   connected: boolean;
   ownerDid?: string;
+  backgroundWork: BackgroundWorkState;
   onConnect(): void;
   onBack(): void;
   onApps(): void;
@@ -113,8 +115,8 @@ export default function BackgroundActivityPanel({
   jobId?: string;
   receiptId?: string;
 }) {
-  // Keep useBackgroundJobs active on receipt detail too so submitted capture.undo jobs are tracked live.
-  const { jobs, error: jobError, loading: loadingJobs, reload } = useBackgroundJobs(ownerDid, connected, jobId);
+  const focusedWork = useBackgroundJobs(ownerDid, connected && Boolean(jobId), jobId);
+  const { jobs, error: jobError, loading: loadingJobs, reload } = jobId ? focusedWork : backgroundWork;
   const trackedUndo = useTrackedUndo(ownerDid, jobs);
   const {
     reviews: allReviews,
@@ -471,35 +473,16 @@ export default function BackgroundActivityPanel({
               </p>
             </div>
             {(() => {
-              const undoTracked = trackedUndo.get(rec.operationId);
-              const undoJob = resolveUndoJob(rec.operationId);
-              const undoDone = Boolean(rec.undoneAt) || undoJob?.status === 'succeeded';
-              const undoWaiting =
-                !undoDone &&
-                undoJob &&
-                (undoJob.status === 'waiting_permission' ||
-                  undoJob.status === 'waiting_review' ||
-                  undoJob.status === 'waiting_configuration')
-                  ? undoJob
-                  : undefined;
-              const undoFailed =
-                !undoDone && undoJob?.status === 'failed'
-                  ? undoJob.error?.message || 'Could not undo this item.'
-                  : undefined;
-              const undoRunning =
-                !undoDone &&
-                !undoWaiting &&
-                !undoFailed &&
-                undoJob?.status !== 'cancelled' &&
-                Boolean(
-                  (undoJob && (undoJob.status === 'queued' || undoJob.status === 'running')) ||
-                    (undoTracked && !undoJob),
-                );
+              const undo = deriveUndoStatus(
+                Boolean(rec.undoneAt),
+                trackedUndo.get(rec.operationId),
+                resolveUndoJob(rec.operationId),
+              );
               return (
                 <>
-                  {undoWaiting && waitsForWallet(undoWaiting) && (
+                  {undo.waitingJob && waitsForWallet(undo.waitingJob) && (
                     <JobAccessPrompt
-                      job={undoWaiting}
+                      job={undo.waitingJob}
                       reason={{
                         purpose: summary.isDelete
                           ? 'Restore this removed record in your Enbox Node.'
@@ -511,17 +494,17 @@ export default function BackgroundActivityPanel({
                       }}
                     />
                   )}
-                  {undoFailed && (
+                  {undo.failure && (
                     <p className="background-error" role="alert">
-                      {undoFailed}
+                      {undo.failure}
                     </p>
                   )}
                   <div className="review-actions">
-                    {live.canUndo && !undoDone && !undoWaiting && (
+                    {live.canUndo && !undo.done && !undo.waitingJob && (
                       <button
                         className="button primary"
                         data-testid="receipt-undo-button"
-                        disabled={!!busy || undoRunning}
+                        disabled={!!busy || undo.running}
                         onClick={() =>
                           void act(rec.operationId, async () => {
                             await submitReceiptUndo(rec);
@@ -529,8 +512,8 @@ export default function BackgroundActivityPanel({
                           })
                         }
                       >
-                        {busy === rec.operationId || undoRunning ? <LoaderCircle size={14} className="spin" /> : null}
-                        {undoRunning
+                        {busy === rec.operationId || undo.running ? <LoaderCircle size={14} className="spin" /> : null}
+                        {undo.running
                           ? summary.isDelete
                             ? 'Restoring…'
                             : 'Undoing…'
@@ -689,38 +672,27 @@ export default function BackgroundActivityPanel({
               <div className="background-job-list">
                 {receipts.slice(0, 30).map(receipt => {
                   const { isDelete, title, statusLabel } = receiptSummary(receipt);
-                  const undoTracked = trackedUndo.get(receipt.operationId);
-                  const undoJob = resolveUndoJob(receipt.operationId);
-                  const undoDone = Boolean(receipt.undoneAt) || undoJob?.status === 'succeeded';
-                  const undoRunning =
-                    !undoDone &&
-                    undoJob?.status !== 'failed' &&
-                    undoJob?.status !== 'cancelled' &&
-                    undoJob?.status !== 'waiting_permission' &&
-                    undoJob?.status !== 'waiting_review' &&
-                    undoJob?.status !== 'waiting_configuration' &&
-                    Boolean(
-                      (undoJob && (undoJob.status === 'queued' || undoJob.status === 'running')) ||
-                        (undoTracked && !undoJob),
-                    );
+                  const undo = deriveUndoStatus(
+                    Boolean(receipt.undoneAt),
+                    trackedUndo.get(receipt.operationId),
+                    resolveUndoJob(receipt.operationId),
+                  );
                   return (
                     <article className="background-job" key={receipt.operationId}>
                       <div className="job-description">
                         <h3>{title}</h3>
                         <p>
-                          {undoDone ? 'Undone' : statusLabel} · {new Date(receipt.createdAt).toLocaleString()}
+                          {undo.done ? 'Undone' : statusLabel} · {new Date(receipt.createdAt).toLocaleString()}
                         </p>
-                        {!undoDone && undoJob?.status === 'failed' && undoJob.error?.message && (
-                          <p className="job-error">{undoJob.error.message}</p>
-                        )}
+                        {undo.failure && <p className="job-error">{undo.failure}</p>}
                       </div>
-                      {!undoDone && (
+                      {!undo.done && (
                         <button
                           className="button secondary"
-                          disabled={!!busy || undoRunning}
+                          disabled={!!busy || undo.running}
                           onClick={() => void act(receipt.operationId, () => submitReceiptUndo(receipt))}
                         >
-                          {busy === receipt.operationId || undoRunning ? (
+                          {busy === receipt.operationId || undo.running ? (
                             <>
                               <LoaderCircle size={14} className="spin" /> {isDelete ? 'Restoring…' : 'Undoing…'}
                             </>

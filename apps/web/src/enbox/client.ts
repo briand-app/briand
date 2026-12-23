@@ -5,7 +5,7 @@ import {
   type PurgeTombstoneRecord,
   type RecordType,
 } from '@briand/shared/briand-protocol';
-import { sha256Hex, type ActorOriginClass, type SpiffeActorProvenance } from '@briand/shared/capability-contract';
+import { sha256Hex, type ActorOriginClass, type ActorProvenance } from '@briand/shared/capability-contract';
 import { DwnPacers } from '@briand/shared/dwn-pacing';
 import type { ModuleAccess, ModuleAccessRequest, ProtocolBundle } from '@briand/shared/record-schema';
 import { SESSION_PROTOCOL_URI } from '@briand/shared/session-protocol';
@@ -466,7 +466,7 @@ export class BrowserDataClient {
     owner: string,
     originClass: ActorOriginClass = 'user',
     coordinatorId = 'browser-workspace',
-  ): Promise<SpiffeActorProvenance> {
+  ): Promise<ActorProvenance> {
     return buildBrowserProvenanceRecord(owner, originClass, coordinatorId);
   }
   purgedTargetDigests(expectedOwner?: string): Promise<Set<string>> {

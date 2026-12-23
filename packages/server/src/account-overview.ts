@@ -16,6 +16,7 @@ import {
   type DnsResolvedAddress,
 } from './egress-guard.js';
 import type { EntitlementLedger } from './entitlement-ledger.js';
+import { WORKER_MACHINE_SPEC } from './machine-provisioner.js';
 import { readBoundedJson } from './openrouter-http.js';
 import type { UsageLedger } from './usage-ledger.js';
 
@@ -412,9 +413,9 @@ export async function buildAccountOverview(options: BuildAccountOverviewOptions)
         status: ledgerMachine.status === 'running' ? 'running' : 'suspended',
         region: ledgerMachine.region,
         tier: ledgerMachine.tier,
-        vcpus: ledgerMachine.tierSpec.cpus,
-        memoryMb: ledgerMachine.tierSpec.memoryMb,
-        volumeGb: ledgerMachine.tierSpec.volumeGb,
+        vcpus: WORKER_MACHINE_SPEC.cpus,
+        memoryMb: WORKER_MACHINE_SPEC.memoryMb,
+        volumeGb: WORKER_MACHINE_SPEC.volumeGb,
         activeComputeSeconds: ledgerMachine.activeComputeSeconds,
         activeHours: ledgerMachine.activeHours,
         activeStartedAt: ledgerMachine.activeStartedAt,

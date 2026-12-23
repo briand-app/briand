@@ -3,14 +3,17 @@ import { createRoot, type Root } from 'react-dom/client';
 import { EnboxProvider, useEnboxConnection } from '@enbox/react';
 import type { ApplicationRuntime } from '@enbox/browser';
 import App from './App';
+import { validateRecord } from './compiled-validators.cjs';
 import { createDemoApplication } from './demo-application';
 import {
   clearDecodedSnapshots,
   createLiveApplication,
-  disposeValidatorWorker,
   externalHostsOf,
+  setRecordValidator,
   type AppBootData,
 } from './runtime';
+
+setRecordValidator(validateRecord);
 
 declare const __APP_CUSTOM_WALLET_UI__: boolean | undefined;
 
@@ -398,7 +401,6 @@ export function mountEnboxApp(
       root.unmount();
       if (activeRoot === root) activeRoot = undefined;
       clearDecodedSnapshots();
-      disposeValidatorWorker();
       void application.dispose().catch(() => {});
     },
   };

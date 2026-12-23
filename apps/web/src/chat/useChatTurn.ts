@@ -6,7 +6,7 @@ import type { FeedbackRecord } from '@briand/shared/traces';
 import type { Activity, Conversation, Message, Run } from '../api';
 import { runBackgroundAssistant } from '../background-assistant';
 import { steerJob } from '../background-client';
-import { browserData } from '../enbox-client';
+import { browserData } from '../enbox';
 import { errorCodeOf, errorText } from '../error-text';
 import { retrySignInNow } from '../inference-auth';
 import { cancelJob } from '../job-access';

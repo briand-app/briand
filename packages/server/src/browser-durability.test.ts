@@ -321,7 +321,6 @@ test('forgetMemory and executeCleanForget pin expectedOwner so a mid-forget wall
             derivedMemoryIds: ['mem-derived-1'],
             allMemoryIds: ['mem-1', 'mem-derived-1'],
             messageIds: [],
-            runIds: [],
             indexSourceIds: ['mem-1', 'mem-derived-1'],
             estimatedIndexPassages: 0,
             summaryText: 'Test',

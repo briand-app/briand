@@ -3,11 +3,12 @@ import { MAX_BACKGROUND_FILE_BYTES, schemaAllowsFileReference } from '@briand/sh
 import { captureDescriptors } from '@briand/shared/module-directory';
 import type { CaptureFileLink, CaptureReceipt, CaptureReview } from '@briand/shared/workspace-protocol';
 import { JobExecutionError } from '../background-job-runner.js';
-import type { ReviewDecision, ReviewFileAttachmentChoice, WorkspaceHost } from './types.js';
+import type { BackgroundWorkspace } from './service.js';
+import type { ReviewDecision, ReviewFileAttachmentChoice } from './types.js';
 
 /** Reads bounded file or attachment metadata (16 MiB cap + SHA-256) for review links. */
 async function readAttachedFileMetadata(
-  host: WorkspaceHost,
+  host: BackgroundWorkspace,
   owner: string,
   kind: 'file' | 'attachment',
   recordId: string,
@@ -54,7 +55,7 @@ async function readAttachedFileMetadata(
 
 /** Records every decision first, then resumes each affected job once, so a request saves as a whole. */
 export async function decideReviews(
-  host: WorkspaceHost,
+  host: BackgroundWorkspace,
   owner: string,
   decisions: ReviewDecision[],
   requestId: string,
@@ -180,7 +181,11 @@ export async function decideReviews(
   return decided;
 }
 
-export function continueDecidedReviews(host: WorkspaceHost, owner: string, reviews: readonly CaptureReview[]): void {
+export function continueDecidedReviews(
+  host: BackgroundWorkspace,
+  owner: string,
+  reviews: readonly CaptureReview[],
+): void {
   if (host.deciding.has(owner)) return;
   const byJob = new Map<string, CaptureReview[]>();
   for (const review of reviews) byJob.set(review.jobId, [...(byJob.get(review.jobId) ?? []), review]);
@@ -210,7 +215,7 @@ export function continueDecidedReviews(host: WorkspaceHost, owner: string, revie
 }
 
 export function filterActionableReviews<T extends CaptureReview>(
-  host: WorkspaceHost,
+  host: BackgroundWorkspace,
   owner: string,
   reviews: T[],
 ): T[] {
@@ -224,7 +229,11 @@ export function filterActionableReviews<T extends CaptureReview>(
   });
 }
 
-export function redactForgottenReceipt<T extends CaptureReceipt>(host: WorkspaceHost, owner: string, receipt: T): T {
+export function redactForgottenReceipt<T extends CaptureReceipt>(
+  host: BackgroundWorkspace,
+  owner: string,
+  receipt: T,
+): T {
   const evidence = receipt.evidence;
   const forgotten = [evidence.sourceId, evidence.conversationId, evidence.messageId].some(
     id => id && host.coordinator.jobs.isForgottenSource(owner, id),

@@ -1,10 +1,38 @@
 import { MAX_BACKGROUND_FILE_BYTES } from '@briand/shared/files-protocol';
 import { detectCredentialLeak, hasSecretFieldKey } from '@briand/shared/memory';
+import { captureDescriptors, captureReadablePaths } from '@briand/shared/module-directory';
 import { NOTEBOOK_PROTOCOL_URI } from '@briand/shared/notebook-crdt';
-import { isRecord, validRecordParent } from '@briand/shared/record-schema';
+import { isRecord, type ProtocolBundle, validRecordParent } from '@briand/shared/record-schema';
 import { JobExecutionError } from '../background-job-runner.js';
 import { knownTimeZone } from '../record-repair.js';
 import { MAX_CAPTURE_CANDIDATES, type CaptureInput } from './types.js';
+
+type RawCapturePathDescriptor = ReturnType<typeof captureDescriptors>[number];
+export type CapturePathDescriptor = RawCapturePathDescriptor & {
+  schema: NonNullable<RawCapturePathDescriptor['schema']>;
+};
+
+export function findWritableDescriptor(bundle: ProtocolBundle, pathName: string): CapturePathDescriptor | undefined {
+  const desc = captureDescriptors(bundle).find(entry => entry.path === pathName);
+  return desc?.supported && !desc.role && desc.encrypted && desc.schema ? { ...desc, schema: desc.schema } : undefined;
+}
+
+export function findDeletableDescriptor(bundle: ProtocolBundle, pathName: string) {
+  const desc =
+    captureDescriptors(bundle).find(entry => entry.path === pathName) ??
+    captureReadablePaths(bundle).find(entry => entry.path === pathName);
+  return desc && !desc.role && desc.encrypted ? desc : undefined;
+}
+
+export function assertNoSecretData(data: Record<string, unknown>): void {
+  if (hasSecretFieldKey(data) || detectCredentialLeak(JSON.stringify(data)).leaked) {
+    throw new JobExecutionError(
+      'CREDENTIAL_BLOCKED',
+      'Authentication secrets cannot be saved or staged in module records.',
+      false,
+    );
+  }
+}
 
 function validateCandidateFileSpec(candidate: Record<string, unknown>): void {
   if (candidate.fileLinks !== undefined) {
@@ -129,12 +157,7 @@ function validateCandidate(candidate: unknown): void {
     (typeof candidate.parentKey !== 'string' || !candidate.parentKey || candidate.parentKey.length > 120)
   )
     throw new JobExecutionError('INVALID_PARENT', 'Invalid candidate parent key.', false);
-  if (hasSecretFieldKey(candidate.data) || detectCredentialLeak(JSON.stringify(candidate.data)).leaked)
-    throw new JobExecutionError(
-      'CREDENTIAL_BLOCKED',
-      'Authentication secrets cannot be saved or staged in module records.',
-      false,
-    );
+  assertNoSecretData(candidate.data);
   if (
     candidate.expectedDataCid !== undefined &&
     (typeof candidate.expectedDataCid !== 'string' ||

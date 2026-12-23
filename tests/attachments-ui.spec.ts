@@ -15,7 +15,7 @@ async function fixture(page: Page, options: { loseFirstUpload?: boolean; connect
     return route.fulfill({
       contentType: 'application/javascript',
       body: `
-import {browserData} from '/src/enbox-client.ts';
+import {browserData} from '/src/enbox/index.ts';
 import {inspectAttachmentMimeType} from '/src/attachment-store.ts?attachmentFixtureActual=1';
 export {inspectAttachmentMimeType};
 async function q(path,body,method){const response=await fetch('/__attachment-test'+path,{method:method||(body===undefined?'GET':'POST'),headers:{'content-type':'application/json'},...(body===undefined?{}:{body:JSON.stringify(body)})});const value=await response.json();if(!response.ok)throw new Error(value.error);return value;}
@@ -260,7 +260,7 @@ test('accepts pasted images and dropped files without executing HTML, and submit
     };
   });
   await page.evaluate(async () => {
-    const path = '/src/enbox-client.ts';
+    const path = '/src/enbox/index.ts';
     const { browserData } = await import(path);
     browserData.getSnapshot().connection = 'revoked';
     await browserData.flushPending();

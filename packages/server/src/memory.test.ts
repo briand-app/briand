@@ -17,11 +17,7 @@ import {
   type MemoryRecord,
 } from '@briand/shared/memory';
 import { createJsonlUserLineScanner } from '@briand/shared/memory-extraction-rules';
-import {
-  buildConnectorSpiffeId,
-  buildCoordinatorSpiffeId,
-  validateSpiffeActorProvenance,
-} from '@briand/shared/capability-contract';
+import { buildConnectorSpiffeId } from '@briand/shared/capability-contract';
 
 test('memory recall ranks relevant facts ahead of general preferences and excludes unrelated facts', () => {
   const memories = [
@@ -521,81 +517,33 @@ test('credentials hardening detects reordered/RSA JWKs, base64url after benign p
   assert.deepEqual(scrubSecretFields({ kty: 'OKP', d: 'top-level-secret' }), {});
 });
 
-test('normalizeMemoryRecord strips invalid provenance and validateSpiffeActorProvenance strictly validates SPIFFE IDs', () => {
+test('normalizeMemoryRecord strips invalid provenance and buildConnectorSpiffeId validates connector IDs', () => {
   const validOwnerHash = '0123456789abcdef0123456789abcdef';
   const validConn = {
-    spiffeId: buildConnectorSpiffeId(validOwnerHash, 'claude-code'),
-    workloadKind: 'connector' as const,
+    actorId: buildConnectorSpiffeId(validOwnerHash, 'claude-code'),
     originClass: 'agent' as const,
     recordedAt: '2026-12-20T00:00:00.000Z',
   };
-  assert.equal(validateSpiffeActorProvenance(validConn).valid, true);
-
-  const validCoord = {
-    spiffeId: buildCoordinatorSpiffeId(validOwnerHash, 'browser-workspace'),
-    workloadKind: 'coordinator' as const,
-    originClass: 'user' as const,
-    recordedAt: '2026-12-20T00:00:00.000Z',
-  };
-  assert.equal(validateSpiffeActorProvenance(validCoord).valid, true);
-
-  const validWorker = {
-    spiffeId: `spiffe://enbox.id/owner/${validOwnerHash}/worker/wkr-1`,
-    workloadKind: 'worker' as const,
-    originClass: 'agent' as const,
-    recordedAt: '2026-12-20T00:00:00.000Z',
-  };
-  assert.equal(validateSpiffeActorProvenance(validWorker).valid, true);
-
-  // Short hex test fixtures (6+ hex chars) remain valid while non-hex and <6 chars are rejected.
-  assert.equal(
-    validateSpiffeActorProvenance({
-      spiffeId: 'spiffe://enbox.id/owner/abc123/connector/cimd-claude.ai-11223344',
-      workloadKind: 'connector',
-      originClass: 'agent',
-      recordedAt: '2026-12-20T00:00:00.000Z',
-    }).valid,
-    true,
-  );
-
-  // Invalid SPIFFE IDs that a loose startsWith('spiffe://enbox.id/owner/') previously accepted
-  const badSpiffeIds = [
-    'spiffe://enbox.id/owner/',
-    'spiffe://enbox.id/owner/abc12/connector/claude-code',
-    'spiffe://enbox.id/owner/not-hex/connector/claude-code',
-    `spiffe://enbox.id/owner/${validOwnerHash}/unknown/claude-code`,
-    `spiffe://enbox.id/owner/${validOwnerHash}/connector/bad..client`,
-    `spiffe://enbox.id/owner/${validOwnerHash}/connector/claude-code/extra`,
-    `spiffe://enbox.id/owner/${validOwnerHash}/connector/claude-code?foo=bar`,
-    `spiffe://enbox.id/owner/${validOwnerHash}/coordinator/browser-workspace`, // mismatched with workloadKind: 'connector'
-  ];
-  for (const spiffeId of badSpiffeIds) {
-    assert.equal(
-      validateSpiffeActorProvenance({
-        spiffeId,
-        workloadKind: 'connector',
-        originClass: 'agent',
-        recordedAt: '2026-12-20T00:00:00.000Z',
-      }).valid,
-      false,
-      `Expected invalid SPIFFE provenance for ${spiffeId}`,
-    );
-  }
+  assert.equal(validConn.actorId, `spiffe://enbox.id/owner/${validOwnerHash}/connector/claude-code`);
+  assert.throws(() => buildConnectorSpiffeId('abc12', 'claude-code'));
+  assert.throws(() => buildConnectorSpiffeId('not-hex-at-all-000', 'claude-code'));
+  assert.throws(() => buildConnectorSpiffeId(validOwnerHash, 'bad..client'));
 
   // normalizeMemoryRecord MUST delete invalid provenance rather than preserving it via ...record spread.
-  const normalizedBad = normalizeMemoryRecord({
-    id: 'm-bad-prov',
-    content: 'Lives in Portland.',
-    category: 'profile',
-    provenance: {
-      spiffeId: 'spiffe://enbox.id/owner/../../spoofed',
-      workloadKind: 'connector',
-      originClass: 'agent',
-      recordedAt: '2026-12-20T00:00:00.000Z',
-    },
-  });
-  assert.equal(normalizedBad.provenance, undefined);
-  assert.equal('provenance' in normalizedBad, false);
+  for (const badProv of [
+    { actorId: '   ', originClass: 'agent' },
+    { actorId: validConn.actorId, originClass: 'bogus' },
+    { spiffeId: 'spiffe://enbox.id/owner/../../spoofed', originClass: 'agent' },
+  ]) {
+    const normalizedBad = normalizeMemoryRecord({
+      id: 'm-bad-prov',
+      content: 'Lives in Portland.',
+      category: 'profile',
+      provenance: badProv as unknown as MemoryRecord['provenance'],
+    });
+    assert.equal(normalizedBad.provenance, undefined);
+    assert.equal('provenance' in normalizedBad, false);
+  }
 
   const normalizedGood = normalizeMemoryRecord({
     id: 'm-good-prov',

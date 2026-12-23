@@ -4,12 +4,12 @@ import { internalWorkspaceBundle } from '@briand/shared/workspace-protocol';
 import { api, type Status } from '../api';
 import { browserBackground, describeBackgroundStage, useBackgroundConnection } from '../background-client';
 import { serviceWorkerUpdates } from '../browser-startup';
-import { browserData } from '../enbox-client';
+import { browserData } from '../enbox';
 import { errorCodeOf, errorText, isConnectCancelledError } from '../error-text';
 import { resetReviewStoreState } from '../inbox/review-store';
 import { resetBrowserIndexState, restrictBrowserIndex } from '../index-data';
 import { retrySignInNow } from '../inference-auth';
-import { hasUnresolvedOnboardingHandoff } from '../mint-client';
+import { hasUnresolvedOnboardingHandoff } from '../mint';
 import {
   browserProfile,
   hasSeenProfileOnboarding,

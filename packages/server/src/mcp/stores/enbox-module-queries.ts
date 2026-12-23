@@ -290,25 +290,125 @@ async function queryModulePathPage(
   return { matches, scanned, cursor: page.cursor };
 }
 
-function advanceModuleCursor(
-  pageCursor: unknown,
-  pathIndex: number,
-  seenCursors: Set<string>,
-): { pathIndex: number; providerCursor: unknown } {
-  if (!pageCursor) {
-    return { pathIndex: pathIndex + 1, providerCursor: undefined };
+export interface PaginatedModuleCursorState<TRecord> {
+  pathIndex: number;
+  providerCursor?: unknown;
+  overflow: TRecord[];
+  seenProviderCursors?: string[];
+}
+
+export async function paginateModuleRecords<
+  TPath,
+  TRecord extends { id: string; data: Record<string, unknown>; updatedAt?: string },
+>(options: {
+  paths: readonly TPath[];
+  limit: number;
+  maxScanRows?: number;
+  sort?: RecordSortOrder;
+  state?: PaginatedModuleCursorState<TRecord>;
+  signal?: AbortSignal;
+  fetchPage: (input: {
+    path: TPath;
+    pathIndex: number;
+    pageSize: number;
+    providerCursor: unknown;
+  }) => Promise<{ matches: TRecord[]; scanned: number; cursor: unknown }>;
+  onStalledCursor: () => Error;
+  transformResults?: (input: {
+    pageRecords: TRecord[];
+    overflowQueue: TRecord[];
+    collectedForSort: TRecord[];
+    sortCollectAll: boolean;
+    limit: number;
+  }) => Promise<void>;
+}): Promise<{
+  records: TRecord[];
+  hasMore: boolean;
+  hitScanBudget: boolean;
+  scannedCount: number;
+  nextState?: PaginatedModuleCursorState<TRecord> & { seenProviderCursors: string[] };
+}> {
+  const limit = Math.max(1, Math.min(50, Math.floor(options.limit || 25)));
+  const maxScanRows = Math.max(limit, Math.min(options.maxScanRows ?? 500, 1_000));
+  let pathIndex = options.state?.pathIndex ?? 0;
+  let providerCursor: unknown = options.state?.providerCursor;
+  const overflowQueue: TRecord[] = [...(options.state?.overflow ?? [])];
+  const seenCursors = new Set<string>(options.state?.seenProviderCursors ?? []);
+  const pageRecords: TRecord[] = [];
+  let scannedCount = 0;
+
+  while (overflowQueue.length > 0 && pageRecords.length < limit) {
+    pageRecords.push(overflowQueue.shift()!);
   }
-  const key = `${pathIndex}:${canonicalJson(pageCursor)}`;
-  if (seenCursors.has(key)) {
-    // Non-advancing provider cursor: stop rather than looping indefinitely.
-    throw new MemoryMcpError(
-      'Record listing cursor did not advance. Restart from the first page.',
-      400,
-      'INVALID_CURSOR',
-    );
+
+  let hitScanBudget = false;
+  const sortCollectAll = Boolean(options.sort && !options.state);
+  const collectedForSort: TRecord[] = [];
+
+  while (
+    (sortCollectAll || pageRecords.length < limit) &&
+    pathIndex < options.paths.length &&
+    scannedCount < maxScanRows
+  ) {
+    if (options.signal?.aborted) {
+      hitScanBudget = true;
+      break;
+    }
+    const page = await options.fetchPage({
+      path: options.paths[pathIndex],
+      pathIndex,
+      pageSize: Math.min(100, Math.max(1, maxScanRows - scannedCount)),
+      providerCursor,
+    });
+    scannedCount += page.scanned;
+    for (const item of page.matches) {
+      if (sortCollectAll) collectedForSort.push(item);
+      else if (pageRecords.length < limit) pageRecords.push(item);
+      else overflowQueue.push(item);
+    }
+
+    if (page.cursor === undefined || page.cursor === null) {
+      pathIndex++;
+      providerCursor = undefined;
+    } else {
+      const key = `${pathIndex}:${canonicalJson(page.cursor)}`;
+      if (seenCursors.has(key)) throw options.onStalledCursor();
+      seenCursors.add(key);
+      providerCursor = page.cursor;
+    }
+    if (scannedCount >= maxScanRows && (providerCursor !== undefined || pathIndex < options.paths.length)) {
+      hitScanBudget = true;
+      break;
+    }
   }
-  seenCursors.add(key);
-  return { pathIndex, providerCursor: pageCursor };
+
+  await options.transformResults?.({ pageRecords, overflowQueue, collectedForSort, sortCollectAll, limit });
+
+  if (sortCollectAll && options.sort) {
+    collectedForSort.sort((a, b) => compareRecordsByTemporalSort(a, b, options.sort!));
+    for (const item of collectedForSort) {
+      if (pageRecords.length < limit) pageRecords.push(item);
+      else overflowQueue.push(item);
+    }
+  }
+
+  const hasMore = overflowQueue.length > 0 || providerCursor !== undefined || pathIndex < options.paths.length;
+  return {
+    records: pageRecords,
+    hasMore,
+    hitScanBudget,
+    scannedCount,
+    ...(hasMore
+      ? {
+          nextState: {
+            pathIndex,
+            ...(providerCursor !== undefined ? { providerCursor } : {}),
+            overflow: overflowQueue,
+            seenProviderCursors: [...seenCursors].slice(-64),
+          },
+        }
+      : {}),
+  };
 }
 
 interface ModuleRecordsPageQueryOptions {
@@ -331,8 +431,6 @@ export async function queryModuleRecordsPageFromEnbox(
   options: ModuleRecordsPageQueryOptions,
 ): Promise<McpModuleRecordPageResult> {
   const { protocol, path, allowDataCatalog, parentContextId, signal } = options;
-  const limit = Math.max(1, Math.min(50, Math.floor(options.limit || 25)));
-  const maxScanRows = Math.max(limit, Math.min(options.maxScanRows ?? 500, 1_000));
   const query = options.query && options.query !== '*' ? options.query.trim().toLowerCase() : '';
   const sinceBound = parseTemporalBound(options.since, 'start');
   const untilBound = parseTemporalBound(options.until, 'end');
@@ -346,86 +444,46 @@ export async function queryModuleRecordsPageFromEnbox(
     return { records: [], hasMore: false, coverage: 'complete', scannedCount: 0 };
   }
 
-  let pathIndex = options.state?.pathIndex ?? 0;
-  let providerCursor: unknown = options.state?.providerCursor;
-  const overflowQueue: McpModuleRecord[] = [...(options.state?.overflow ?? [])];
-  const seenCursors = new Set<string>(options.state?.seenProviderCursors ?? []);
-  const matched: McpModuleRecord[] = [];
-  let scannedCount = 0;
-
-  // Drain any unconsumed matched overflow from the prior page first.
-  while (overflowQueue.length > 0 && matched.length < limit) {
-    matched.push(overflowQueue.shift()!);
-  }
-
   // Always re-verify active grants before returning or querying.
   const initialPathIndex = options.state?.pathIndex ?? 0;
   await assertDelegateModuleReadGrants(
     enbox,
     protocol,
-    selectedPaths[Math.min(pathIndex, selectedPaths.length - 1)]?.path,
+    selectedPaths[Math.min(initialPathIndex, selectedPaths.length - 1)]?.path,
   );
 
-  let hitScanBudget = false;
-  const sortCollectAll = Boolean(sort && !options.state);
-  const collectedForSort: McpModuleRecord[] = [];
-  while ((sortCollectAll || matched.length < limit) && pathIndex < selectedPaths.length && scannedCount < maxScanRows) {
-    if (signal?.aborted) {
-      hitScanBudget = true;
-      break;
-    }
-    const pathDesc = selectedPaths[pathIndex];
-    if (pathIndex > initialPathIndex) {
-      await assertDelegateModuleReadGrants(enbox, protocol, pathDesc.path);
-    }
-    const page = await queryModulePathPage(enbox, {
-      protocol,
-      canonicalPath: pathDesc.path,
-      schemaUri: pathDesc.schemaUri,
-      parentContextId,
-      pageSize: Math.min(100, Math.max(1, maxScanRows - scannedCount)),
-      providerCursor,
-      query,
-      sinceMs,
-      untilMs,
-    });
-    scannedCount += page.scanned;
-    for (const item of page.matches) {
-      if (sortCollectAll) collectedForSort.push(item);
-      else if (matched.length < limit) matched.push(item);
-      else overflowQueue.push(item);
-    }
+  const page = await paginateModuleRecords({
+    paths: selectedPaths,
+    limit: options.limit,
+    maxScanRows: options.maxScanRows,
+    sort,
+    state: options.state,
+    signal,
+    fetchPage: async ({ path: pathDesc, pathIndex, pageSize, providerCursor }) => {
+      if (pathIndex > initialPathIndex) {
+        await assertDelegateModuleReadGrants(enbox, protocol, pathDesc.path);
+      }
+      return queryModulePathPage(enbox, {
+        protocol,
+        canonicalPath: pathDesc.path,
+        schemaUri: pathDesc.schemaUri,
+        parentContextId,
+        pageSize,
+        providerCursor,
+        query,
+        sinceMs,
+        untilMs,
+      });
+    },
+    onStalledCursor: () =>
+      new MemoryMcpError('Record listing cursor did not advance. Restart from the first page.', 400, 'INVALID_CURSOR'),
+  });
 
-    ({ pathIndex, providerCursor } = advanceModuleCursor(page.cursor, pathIndex, seenCursors));
-    if (scannedCount >= maxScanRows && (providerCursor !== undefined || pathIndex < selectedPaths.length)) {
-      hitScanBudget = true;
-      break;
-    }
-  }
-
-  if (sortCollectAll && sort) {
-    collectedForSort.sort((a, b) => compareRecordsByTemporalSort(a, b, sort));
-    for (const item of collectedForSort) {
-      if (matched.length < limit) matched.push(item);
-      else overflowQueue.push(item);
-    }
-  }
-
-  const hasMore = overflowQueue.length > 0 || providerCursor !== undefined || pathIndex < selectedPaths.length;
   return {
-    records: matched,
-    hasMore,
-    coverage: hasMore || hitScanBudget ? 'partial' : 'complete',
-    scannedCount,
-    ...(hasMore
-      ? {
-          nextState: {
-            pathIndex,
-            ...(providerCursor !== undefined ? { providerCursor } : {}),
-            overflow: overflowQueue,
-            seenProviderCursors: [...seenCursors].slice(-64),
-          },
-        }
-      : {}),
+    records: page.records,
+    hasMore: page.hasMore,
+    coverage: page.hasMore || page.hitScanBudget ? 'partial' : 'complete',
+    scannedCount: page.scannedCount,
+    ...(page.nextState ? { nextState: page.nextState } : {}),
   };
 }

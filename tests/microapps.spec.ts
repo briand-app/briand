@@ -6,7 +6,6 @@ import { join } from 'node:path';
 import { createHash } from 'node:crypto';
 import { build } from 'esbuild';
 import { MicroAppArtifactStore } from '@briand/server/microapp-artifacts';
-import { WorkerSandboxManager } from '@briand/server/worker-sandbox';
 import { protocolPaths, type ProtocolBundle } from '@briand/shared/record-schema';
 import { findModule, moduleFingerprintSource } from '@briand/shared/module-directory';
 import { appBindingPaths } from '@briand/shared/personal-apps';
@@ -106,7 +105,7 @@ test.beforeAll(async () => {
   dir = await mkdtemp(join(tmpdir(), 'briand-microapp-browser-'));
   store = new MicroAppArtifactStore({
     rootDir: join(dir, 'artifacts'),
-    sandbox: new WorkerSandboxManager({ lotsBaseDir: join(dir, 'sandbox'), useBwrap: false }),
+    useBwrap: false,
   });
   const nested = pkg(`import React,{useState} from 'react';
     import {useFeature,useStore} from '@enbox/react';
@@ -988,17 +987,7 @@ test('the Enbox worker controls the first wallet page, handles DRLs and caches o
     return urls.sort();
   });
   expect(entries).toEqual(
-    [
-      '',
-      'host.js',
-      'app.js',
-      'validator.js',
-      'manifest.json',
-      'modules.json',
-      'fixtures.json',
-      'styles.css',
-      'icon.svg',
-    ]
+    ['', 'host.js', 'app.js', 'manifest.json', 'modules.json', 'fixtures.json', 'styles.css', 'icon.svg']
       .map(file => origin + file)
       .sort(),
   );

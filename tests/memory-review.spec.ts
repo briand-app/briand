@@ -54,8 +54,7 @@ async function setupMemoryReviewMock(page: Page) {
         status: 'unreviewed',
         originClass: 'agent',
         provenance: {
-          spiffeId: 'spiffe://enbox.id/owner/0123456789abcdef0123456789abcdef/connector/claude-code',
-          workloadKind: 'connector',
+          actorId: 'spiffe://enbox.id/owner/0123456789abcdef0123456789abcdef/connector/claude-code',
           originClass: 'agent',
           displayName: 'Claude',
           verifiedOrigin: 'https://claude.ai',
@@ -71,8 +70,7 @@ async function setupMemoryReviewMock(page: Page) {
         status: 'confirmed',
         originClass: 'agent',
         provenance: {
-          spiffeId: 'spiffe://enbox.id/owner/0123456789abcdef0123456789abcdef/connector/client-9f8a1b',
-          workloadKind: 'connector',
+          actorId: 'spiffe://enbox.id/owner/0123456789abcdef0123456789abcdef/connector/client-9f8a1b',
           originClass: 'agent',
           displayName: 'Custom Remodel Helper',
           recordedAt: initialDate,

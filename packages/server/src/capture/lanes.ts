@@ -1,5 +1,5 @@
 import type { BackgroundDataRecord } from '@briand/shared/background-data';
-import { captureDescriptors, type DirectoryModule } from '@briand/shared/module-directory';
+import type { DirectoryModule } from '@briand/shared/module-directory';
 import { canonicalJson } from '@briand/shared/record-schema';
 import type { CaptureCandidate, CaptureReview } from '@briand/shared/workspace-protocol';
 import {
@@ -8,7 +8,7 @@ import {
   JobWaitError,
   type JobExecutionContext,
 } from '../background-job-runner.js';
-import { ancestorChain, extractTypedRefs, readTypedRefValues, type TypedRef } from './links.js';
+import { ancestorChain } from './links.js';
 import { hash, SAVE_CONCURRENCY, type CaptureCheckpoint } from './types.js';
 
 /**
@@ -53,104 +53,9 @@ export function orderParentCandidates(checkpoint: CaptureCheckpoint, directory: 
     .sort((a, b) => depthOf(a) - depthOf(b) || schemaDepthOf(a) - schemaDepthOf(b) || linkDepthOf(a) - linkDepthOf(b));
 }
 
-async function findSelfRefCoupling(
-  candidates: CaptureCandidate[],
-  rootSet: Set<CaptureCandidate>,
-  directory: DirectoryModule[],
-  getReviewRecord: (reviewId: string) => Promise<BackgroundDataRecord | undefined>,
-): Promise<{
-  selfRefCoupledIds: Set<string>;
-  selfRefModules: Set<string>;
-  effectiveDataById: Map<string, Record<string, unknown>>;
-}> {
-  const selfRefCoupledIds = new Set<string>();
-  const selfRefModules = new Set<string>();
-  const effectiveDataById = new Map<string, Record<string, unknown>>();
-  // Identify only candidates that actually participate in a same-type self-reference chain
-  // (either citing a self-ref field or targeted by a sibling in this batch) so independent
-  // rows keep SAVE_CONCURRENCY parallelism while base->derived chains strictly serialize.
-  const byModPath = new Map<string, CaptureCandidate[]>();
-  for (const candidate of candidates) {
-    if (rootSet.has(candidate)) continue;
-    const mp = `${candidate.module}\0${candidate.path}`;
-    const list = byModPath.get(mp) ?? [];
-    list.push(candidate);
-    byModPath.set(mp, list);
-  }
-  for (const [mp, group] of byModPath.entries()) {
-    const [mod, pName] = mp.split('\0');
-    const item = directory.find(entry => entry.bundle.definition.module === mod);
-    const desc = item && captureDescriptors(item.bundle).find(p => p.path === pName);
-    const selfRefs = extractTypedRefs(desc?.schema).filter(r => r.targetType === pName);
-    if (!selfRefs.length) continue;
-    const referencedVals = new Set<string>();
-    for (const cand of group) {
-      const rev = (await getReviewRecord(`capture-${cand.id}`))?.data as unknown as CaptureReview | undefined;
-      effectiveDataById.set(cand.id, rev?.status === 'approved' ? rev.candidate.data : cand.data);
-    }
-    for (const cand of group) {
-      const data = effectiveDataById.get(cand.id) ?? cand.data;
-      for (const ref of selfRefs) {
-        const vals = readTypedRefValues(data, ref);
-        if (vals.length) {
-          selfRefCoupledIds.add(cand.id);
-          selfRefModules.add(mp);
-          for (const v of vals) referencedVals.add(`${ref.targetField}:${v}`);
-        }
-      }
-    }
-    if (referencedVals.size) {
-      for (const cand of group) {
-        const data = effectiveDataById.get(cand.id) ?? cand.data;
-        for (const ref of selfRefs) {
-          const v = data[ref.targetField];
-          if (typeof v === 'string' && referencedVals.has(`${ref.targetField}:${v.trim()}`)) {
-            selfRefCoupledIds.add(cand.id);
-          }
-        }
-      }
-    }
-  }
-  return { selfRefCoupledIds, selfRefModules, effectiveDataById };
-}
-
-function topoSortSelfRefLane(
-  lane: CaptureCandidate[],
-  selfRefs: TypedRef[],
-  effectiveDataById: Map<string, Record<string, unknown>>,
-): CaptureCandidate[] {
-  const byTargetVal = new Map<string, CaptureCandidate>();
-  for (const cand of lane) {
-    const data = effectiveDataById.get(cand.id) ?? cand.data;
-    for (const ref of selfRefs) {
-      const v = data[ref.targetField];
-      if (typeof v === 'string' && v.trim()) byTargetVal.set(`${ref.targetField}:${v.trim()}`, cand);
-    }
-  }
-  const ordered: CaptureCandidate[] = [];
-  const visited = new Set<string>();
-  const visiting = new Set<string>();
-  const visit = (cand: CaptureCandidate) => {
-    if (visited.has(cand.id) || visiting.has(cand.id)) return;
-    visiting.add(cand.id);
-    const data = effectiveDataById.get(cand.id) ?? cand.data;
-    for (const ref of selfRefs) {
-      for (const v of readTypedRefValues(data, ref)) {
-        const dep = byTargetVal.get(`${ref.targetField}:${v}`);
-        if (dep && dep.id !== cand.id) visit(dep);
-      }
-    }
-    visiting.delete(cand.id);
-    visited.add(cand.id);
-    ordered.push(cand);
-  };
-  for (const cand of lane) visit(cand);
-  return ordered;
-}
-
 /**
  * Groups leaf candidates into parallel execution lanes: two records that could be the same thing
- * (same record, same identity, identical fields, or coupled self-references) share a lane and take turns.
+ * (same record, same identity, or identical fields) share a lane and take turns.
  */
 export async function buildExecutionLanes(
   checkpoint: CaptureCheckpoint,
@@ -158,12 +63,6 @@ export async function buildExecutionLanes(
   rootSet: Set<CaptureCandidate>,
   getReviewRecord: (reviewId: string) => Promise<BackgroundDataRecord | undefined>,
 ): Promise<CaptureCandidate[][]> {
-  const { selfRefCoupledIds, selfRefModules, effectiveDataById } = await findSelfRefCoupling(
-    checkpoint.candidates,
-    rootSet,
-    directory,
-    getReviewRecord,
-  );
   const lanes = new Map<string, CaptureCandidate[]>();
   const leafCandidates = checkpoint.candidates.filter(candidate => !rootSet.has(candidate));
   const reviewRecords: Array<BackgroundDataRecord | undefined> = new Array(leafCandidates.length);
@@ -182,29 +81,16 @@ export async function buildExecutionLanes(
     const resolved = checkpoint.resolved[candidate.id];
     const effectiveRecordId = approvedCand?.recordId ?? resolved?.recordId ?? candidate.recordId;
     const effectiveParentContextId = approvedCand?.parentContextId ?? candidate.parentContextId;
-    const effectiveData = approvedCand?.data ?? effectiveDataById.get(candidate.id) ?? resolved?.data ?? candidate.data;
+    const effectiveData = approvedCand?.data ?? resolved?.data ?? candidate.data;
     const item = directory.find(entry => entry.bundle.definition.module === candidate.module);
     const identity = item?.bundle.source === 'imported' ? (item.capture.identityFields?.[candidate.path] ?? []) : [];
-    const same = selfRefCoupledIds.has(candidate.id)
-      ? `selfref:${candidate.path}`
-      : effectiveRecordId
-        ? `record:${effectiveRecordId}`
-        : identity.length && identity.every(field => effectiveData[field] !== undefined && effectiveData[field] !== '')
-          ? `identity:${canonicalJson(identity.map(field => effectiveData[field] ?? null))}`
-          : `fields:${hash(canonicalJson(effectiveData))}`;
+    const same = effectiveRecordId
+      ? `record:${effectiveRecordId}`
+      : identity.length && identity.every(field => effectiveData[field] !== undefined && effectiveData[field] !== '')
+        ? `identity:${canonicalJson(identity.map(field => effectiveData[field] ?? null))}`
+        : `fields:${hash(canonicalJson(effectiveData))}`;
     const key = `${candidate.module}\0${candidate.path}\0${effectiveParentContextId ?? ''}\0${same}`;
     lanes.set(key, [...(lanes.get(key) ?? []), candidate]);
-  }
-  // For types with same-type self-references (e.g. release.baseReleaseIds -> release.releaseId),
-  // topologically order referenced base candidates before derived candidates in their shared lane.
-  for (const [laneKey, lane] of lanes.entries()) {
-    const [mod, pName] = laneKey.split('\0');
-    if (!selfRefModules.has(`${mod}\0${pName}`) || lane.length < 2) continue;
-    const item = directory.find(entry => entry.bundle.definition.module === mod);
-    const desc = item && captureDescriptors(item.bundle).find(p => p.path === pName);
-    const selfRefs = extractTypedRefs(desc?.schema).filter(r => r.targetType === pName);
-    if (!selfRefs.length) continue;
-    lanes.set(laneKey, topoSortSelfRefLane(lane, selfRefs, effectiveDataById));
   }
   return [...lanes.values()];
 }

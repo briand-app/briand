@@ -2,13 +2,10 @@ import type {
   ConnectorRegistrationEntry,
   SealedMachineDelegatedSessionEnvelope,
 } from '@briand/shared/capability-contract';
-import type { BackgroundJobLedger } from '../background-jobs.js';
-import type { BackgroundJobRunner } from '../background-job-runner.js';
-import type { ProvisionedMachine } from '../machine-provisioner.js';
 import { MemoryMcpError } from '../mcp/server/index.js';
 import type { MachineDelegatedReadOperation, MachineDelegatedReadResult } from '../mcp/stores/index.js';
 import type { SealedDelegatePayload } from '../wallet-oauth/workload-sealer.js';
-import { whileActive, type MachineLifecycleDeps } from './lifecycle.js';
+import type { CloudCoordinator } from './coordinator.js';
 import { sendSignedMachineRequest } from './machine-rpc.js';
 import {
   ledgerMachineToProvisioned,
@@ -21,14 +18,14 @@ import {
 const evictDedupeKey = (contextId: string) => `evict:${contextId}`;
 const storeDedupeKey = (contextId: string) => `store:${contextId}`;
 
-function listPendingContextOps(deps: MachineLifecycleDeps, ownerDid: string, contextId: string) {
-  return deps.rpcCtx.fleetLedger
+function listPendingContextOps(coord: CloudCoordinator, ownerDid: string, contextId: string) {
+  return coord.fleetLedger
     .listMachineOps<QueuedDelegatedSession | { contextId: string; evict: true }>(ownerDid, MACHINE_OP_DELEGATED_SESSION)
     .filter(op => op.payload.contextId === contextId);
 }
 
 export async function storeMachineDelegatedSession(
-  deps: MachineLifecycleDeps,
+  coord: CloudCoordinator,
   input: {
     ownerDid: string;
     contextId: string;
@@ -37,67 +34,59 @@ export async function storeMachineDelegatedSession(
     envelope: SealedMachineDelegatedSessionEnvelope;
   },
 ): Promise<void> {
-  const ctx = deps.rpcCtx;
   const payload: QueuedDelegatedSession = {
     contextId: input.contextId,
     grantGeneration: input.grantGeneration,
     allowedProtocols: [...input.allowedProtocols],
     envelope: input.envelope,
   };
-  // Clean up any legacy non-evict store op sharing bare contextId, while NEVER
-  // overwriting a pending `{ evict: true }` op for this contextId.
-  for (const op of listPendingContextOps(deps, input.ownerDid, input.contextId)) {
-    if (!('evict' in op.payload) && op.dedupeKey === input.contextId) {
-      ctx.fleetLedger.deleteMachineOp(op.opId);
-    }
-  }
   // Persist first so a Gateway restart or unreachable machine never drops the session.
-  const opId = ctx.fleetLedger.enqueueMachineOp({
+  const opId = coord.fleetLedger.enqueueMachineOp({
     accountId: input.ownerDid,
     kind: MACHINE_OP_DELEGATED_SESSION,
     dedupeKey: storeDedupeKey(input.contextId),
     payload,
   });
 
-  ctx.syncedAwakeMachines.delete(input.ownerDid);
-  if (deps.suspending.has(input.ownerDid)) return;
-  const ledgerMachine = ctx.fleetLedger.getMachine(input.ownerDid);
+  coord.syncedAwakeMachines.delete(input.ownerDid);
+  if (coord.suspending.has(input.ownerDid)) return;
+  const ledgerMachine = coord.fleetLedger.getMachine(input.ownerDid);
   if (ledgerMachine?.status === 'running' && ledgerMachine.internalUrl) {
-    await whileActive(deps, input.ownerDid, async () => {
-      if (deps.suspending.has(input.ownerDid)) return;
-      const current = ctx.fleetLedger.getMachine(input.ownerDid);
+    await coord.whileActive(input.ownerDid, async () => {
+      if (coord.suspending.has(input.ownerDid)) return;
+      const current = coord.fleetLedger.getMachine(input.ownerDid);
       if (current?.status !== 'running' || !current.internalUrl) return;
-      const machine = ledgerMachineToProvisioned(current, deps.now);
+      const machine = ledgerMachineToProvisioned(current, coord.now);
       // Execute any pending eviction for this contextId BEFORE storing the new session,
       // so archived revoked delegates are cleared first.
-      const pendingEvicts = listPendingContextOps(deps, input.ownerDid, input.contextId).filter(
+      const pendingEvicts = listPendingContextOps(coord, input.ownerDid, input.contextId).filter(
         op => 'evict' in op.payload,
       );
       for (const evictOp of pendingEvicts) {
         await sendSignedMachineRequest(
-          ctx,
+          coord,
           input.ownerDid,
           machine,
           'DELETE',
           '/internal/worker/dwn/delegated-session',
           { contextId: input.contextId },
         );
-        ctx.fleetLedger.deleteMachineOp(evictOp.opId);
+        coord.fleetLedger.deleteMachineOp(evictOp.opId);
       }
       try {
         await sendSignedMachineRequest(
-          ctx,
+          coord,
           input.ownerDid,
           machine,
           'POST',
           '/internal/worker/dwn/delegated-session',
           payload,
         );
-        ctx.fleetLedger.deleteMachineOp(opId);
+        coord.fleetLedger.deleteMachineOp(opId);
       } catch (error) {
         const status = (error as { status?: number })?.status;
         if (status === 400 || status === 403 || status === 409) {
-          ctx.fleetLedger.deleteMachineOp(opId);
+          coord.fleetLedger.deleteMachineOp(opId);
           console.warn(JSON.stringify({ event: 'machine_op_dropped', kind: MACHINE_OP_DELEGATED_SESSION, status }));
         }
         throw error;
@@ -107,44 +96,42 @@ export async function storeMachineDelegatedSession(
 }
 
 export async function evictMachineDelegatedSession(
-  deps: MachineLifecycleDeps,
+  coord: CloudCoordinator,
   ownerDid: string,
   contextId: string,
 ): Promise<void> {
-  const ctx = deps.rpcCtx;
   // An eviction supersedes any queued (unsent) store for this contextId.
-  for (const op of listPendingContextOps(deps, ownerDid, contextId)) {
-    if (!('evict' in op.payload) || op.dedupeKey === contextId) {
-      ctx.fleetLedger.deleteMachineOp(op.opId);
+  for (const op of listPendingContextOps(coord, ownerDid, contextId)) {
+    if (!('evict' in op.payload)) {
+      coord.fleetLedger.deleteMachineOp(op.opId);
     }
   }
-  const opId = ctx.fleetLedger.enqueueMachineOp({
+  const opId = coord.fleetLedger.enqueueMachineOp({
     accountId: ownerDid,
     kind: MACHINE_OP_DELEGATED_SESSION,
     dedupeKey: evictDedupeKey(contextId),
     payload: { contextId, evict: true },
   });
-  ctx.syncedAwakeMachines.delete(ownerDid);
-  if (deps.suspending.has(ownerDid)) return;
-  const ledgerMachine = ctx.fleetLedger.getMachine(ownerDid);
+  coord.syncedAwakeMachines.delete(ownerDid);
+  if (coord.suspending.has(ownerDid)) return;
+  const ledgerMachine = coord.fleetLedger.getMachine(ownerDid);
   if (ledgerMachine?.status === 'running' && ledgerMachine.internalUrl) {
-    await whileActive(deps, ownerDid, async () => {
-      if (deps.suspending.has(ownerDid)) return;
-      const current = ctx.fleetLedger.getMachine(ownerDid);
+    await coord.whileActive(ownerDid, async () => {
+      if (coord.suspending.has(ownerDid)) return;
+      const current = coord.fleetLedger.getMachine(ownerDid);
       if (current?.status !== 'running' || !current.internalUrl) return;
-      const machine = ledgerMachineToProvisioned(current, deps.now);
-      await sendSignedMachineRequest(ctx, ownerDid, machine, 'DELETE', '/internal/worker/dwn/delegated-session', {
+      const machine = ledgerMachineToProvisioned(current, coord.now);
+      await sendSignedMachineRequest(coord, ownerDid, machine, 'DELETE', '/internal/worker/dwn/delegated-session', {
         contextId,
       })
-        .then(() => ctx.fleetLedger.deleteMachineOp(opId))
+        .then(() => coord.fleetLedger.deleteMachineOp(opId))
         .catch(() => {});
     });
   }
 }
 
 export async function executeDelegatedRead(
-  deps: MachineLifecycleDeps,
-  wakeMachine: (accountId: string) => Promise<ProvisionedMachine>,
+  coord: CloudCoordinator,
   input: {
     ownerDid: string;
     entry: ConnectorRegistrationEntry;
@@ -155,9 +142,8 @@ export async function executeDelegatedRead(
   if (!input.unsealed.enclaveDelegatedEnvelope) {
     throw new Error(`Connector "${input.entry.entryId}" has no enclave-sealed delegated session envelope.`);
   }
-  const ctx = deps.rpcCtx;
-  return whileActive(deps, input.ownerDid, async () => {
-    const machine = await wakeMachine(input.ownerDid);
+  return coord.whileActive(input.ownerDid, async () => {
+    const machine = await coord.wakeMachine(input.ownerDid);
     if (input.unsealed.enclaveDelegatedEnvelope!.machineId !== machine.machineId) {
       throw new MemoryMcpError(
         'This connector was authorized for an earlier worker machine. Renew its wallet access in Briand.',
@@ -167,7 +153,7 @@ export async function executeDelegatedRead(
     }
     const invokeRead = async () =>
       sendSignedMachineRequest<{ ok: true; result: MachineDelegatedReadResult }>(
-        ctx,
+        coord,
         input.ownerDid,
         machine,
         'POST',
@@ -188,12 +174,19 @@ export async function executeDelegatedRead(
       const msg = err instanceof Error ? err.message : String(err);
       // Re-sync the sealed envelope if the VM did not yet have this session on its volume
       if (status === 404 || /not found|no delegated session/i.test(msg)) {
-        await sendSignedMachineRequest(ctx, input.ownerDid, machine, 'POST', '/internal/worker/dwn/delegated-session', {
-          contextId: input.entry.entryId,
-          grantGeneration: input.entry.grantGeneration,
-          allowedProtocols: input.unsealed.allowedProtocols,
-          envelope: input.unsealed.enclaveDelegatedEnvelope,
-        });
+        await sendSignedMachineRequest(
+          coord,
+          input.ownerDid,
+          machine,
+          'POST',
+          '/internal/worker/dwn/delegated-session',
+          {
+            contextId: input.entry.entryId,
+            grantGeneration: input.entry.grantGeneration,
+            allowedProtocols: input.unsealed.allowedProtocols,
+            envelope: input.unsealed.enclaveDelegatedEnvelope,
+          },
+        );
         try {
           const retried = await invokeRead();
           return retried.result;
@@ -222,57 +215,52 @@ export async function executeDelegatedRead(
  * or durably queued for its next wake.
  */
 export function purgeOwner(
-  deps: MachineLifecycleDeps,
-  extras: {
-    jobs: BackgroundJobLedger;
-    jobRunner: BackgroundJobRunner;
-  },
+  coord: CloudCoordinator,
   accountId: string,
   input: { recordIds: readonly string[]; conversationIds?: readonly string[] },
 ): { ok: true; forgottenCount: number; forgottenJobIds: string[] } {
-  const ctx = deps.rpcCtx;
   const cleanRecordIds = [...new Set(input.recordIds.filter(Boolean))];
   const cleanConvIds = [...new Set((input.conversationIds ?? []).filter(Boolean))];
-  const jobIds = extras.jobs.forgetSources(accountId, [...cleanRecordIds, ...cleanConvIds]);
-  for (const id of jobIds) extras.jobRunner.cancel(accountId, id);
+  const jobIds = coord.jobs.forgetSources(accountId, [...cleanRecordIds, ...cleanConvIds]);
+  for (const id of jobIds) coord.jobRunner.cancel(accountId, id);
 
   if (cleanRecordIds.length > 0 || cleanConvIds.length > 0) {
-    const opId = ctx.fleetLedger.enqueueMachineOp({
+    const opId = coord.fleetLedger.enqueueMachineOp({
       accountId,
       kind: MACHINE_OP_PURGE,
       payload: { recordIds: cleanRecordIds, conversationIds: cleanConvIds, jobIds } satisfies QueuedPurge,
     });
-    ctx.syncedAwakeMachines.delete(accountId);
-    const ledgerMachine = ctx.fleetLedger.getMachine(accountId);
-    if (!deps.suspending.has(accountId) && ledgerMachine?.status === 'running' && ledgerMachine.internalUrl) {
-      const prev = deps.backgroundSyncs.get(accountId) ?? Promise.resolve();
+    coord.syncedAwakeMachines.delete(accountId);
+    const ledgerMachine = coord.fleetLedger.getMachine(accountId);
+    if (!coord.suspending.has(accountId) && ledgerMachine?.status === 'running' && ledgerMachine.internalUrl) {
+      const prev = coord.backgroundSyncs.get(accountId) ?? Promise.resolve();
       const bg = prev
         .catch(() => {})
         .then(async () => {
-          if (deps.isClosed() || deps.suspending.has(accountId)) return;
-          await whileActive(deps, accountId, async () => {
-            if (deps.isClosed() || deps.suspending.has(accountId)) return;
-            const current = ctx.fleetLedger.getMachine(accountId);
+          if (coord.closed || coord.suspending.has(accountId)) return;
+          await coord.whileActive(accountId, async () => {
+            if (coord.closed || coord.suspending.has(accountId)) return;
+            const current = coord.fleetLedger.getMachine(accountId);
             if (current?.status !== 'running' || !current.internalUrl) return;
-            const machine = ledgerMachineToProvisioned(current, deps.now);
-            await sendSignedMachineRequest(ctx, accountId, machine, 'POST', '/internal/worker/purge', {
+            const machine = ledgerMachineToProvisioned(current, coord.now);
+            await sendSignedMachineRequest(coord, accountId, machine, 'POST', '/internal/worker/purge', {
               recordIds: cleanRecordIds,
               conversationIds: cleanConvIds,
               jobIds,
             });
-            if (deps.isClosed()) return;
-            ctx.fleetLedger.deleteMachineOp(opId);
+            if (coord.closed) return;
+            coord.fleetLedger.deleteMachineOp(opId);
           });
         })
         .catch(() => {
           /* Already queued durably for the next wake. */
         })
         .finally(() => {
-          if (deps.backgroundSyncs.get(accountId) === bg) {
-            deps.backgroundSyncs.delete(accountId);
+          if (coord.backgroundSyncs.get(accountId) === bg) {
+            coord.backgroundSyncs.delete(accountId);
           }
         });
-      deps.backgroundSyncs.set(accountId, bg);
+      coord.backgroundSyncs.set(accountId, bg);
     }
   }
 

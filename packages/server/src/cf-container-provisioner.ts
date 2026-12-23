@@ -6,7 +6,7 @@ import {
 } from '@briand/shared/enclave-attestation';
 import { signGatewayToMachineHeaders } from './gateway-machine-auth.js';
 import {
-  DEFAULT_WORKER_MACHINE_SPEC,
+  WORKER_MACHINE_SPEC,
   type EnsureMachineInput,
   type LiveMachineInfo,
   type LiveVolumeInfo,
@@ -84,7 +84,6 @@ export class CloudflareContainerProvisioner implements MachineProvisioner {
       throw new Error('ensureMachine requires ownerDid.');
     }
     const ownerHash = input.ownerDidHash ?? createHash('sha256').update(ownerDid).digest('hex');
-    const spec = DEFAULT_WORKER_MACHINE_SPEC;
 
     const res = await this.fetchImpl(`${this.controlUrl}/machines/ensure`, {
       method: 'POST',
@@ -112,9 +111,9 @@ export class CloudflareContainerProvisioner implements MachineProvisioner {
       volumeId: json.volumeId ?? `cf-r2-${ownerHash.slice(0, 16)}`,
       region: json.region ?? this.region,
       state: json.state === 'awake' ? 'awake' : 'suspended',
-      vcpus: json.vcpus ?? Math.max(2, spec.cpus),
-      memoryMb: json.memoryMb ?? Math.max(2048, spec.memoryMb),
-      volumeGb: json.volumeGb ?? Math.max(2, spec.volumeGb),
+      vcpus: json.vcpus ?? WORKER_MACHINE_SPEC.cpus,
+      memoryMb: json.memoryMb ?? WORKER_MACHINE_SPEC.memoryMb,
+      volumeGb: json.volumeGb ?? WORKER_MACHINE_SPEC.volumeGb,
       internalUrl: json.internalUrl ?? `${this.controlUrl}/proxy/${ownerHash}`,
       ...(json.enclavePublicKeyJwk ? { enclavePublicKeyJwk: json.enclavePublicKeyJwk } : {}),
       ...(json.coordinatorPublicKeyJwk ? { coordinatorPublicKeyJwk: json.coordinatorPublicKeyJwk } : {}),

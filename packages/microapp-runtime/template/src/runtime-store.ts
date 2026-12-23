@@ -14,7 +14,7 @@ import {
   createSingletonCollection,
   wrapCollectionWithPermissions,
 } from './runtime-collections';
-import { clearDecodedSnapshots, disposeValidatorWorker } from './runtime-modules';
+import { clearDecodedSnapshots } from './runtime-modules';
 import {
   FILES_PROTOCOL_URI,
   isSafeInlineImageMime,
@@ -107,7 +107,6 @@ export function buildAppStoreDefinition(boot: AppBootData, typedModules: Map<str
       context.onClose(() => {
         blobUrlPool.dispose();
         clearDecodedSnapshots();
-        disposeValidatorWorker();
         collectionCache.clear();
         childrenCache.clear();
       });

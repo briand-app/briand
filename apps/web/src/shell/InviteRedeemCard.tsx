@@ -19,7 +19,7 @@ import {
   type BriandAllocationMode,
   type InvitePreview,
   type RedeemInviteResult,
-} from '../mint-client';
+} from '../mint';
 import { DEFAULT_WALLET_URL } from '../wallet-config';
 import { errorText } from '../shared/ui';
 import {

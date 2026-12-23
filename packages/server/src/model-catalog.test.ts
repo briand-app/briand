@@ -14,7 +14,6 @@ import { CaptureService } from './capture/index.js';
 import { validateImportedSchema } from './schema-validation.js';
 import { createBackgroundDwnHarness } from './test-support/background-dwn-harness.js';
 import { MicroAppArtifactStore } from './microapp-artifacts.js';
-import { WorkerSandboxManager } from './worker-sandbox.js';
 import { WorkerMachineRuntime } from './worker-machine-runtime.js';
 
 const MODEL_URI = 'https://briand.app/modules/examples/open-weight-models/v1';
@@ -414,7 +413,7 @@ test('a private model catalog survives import, delegated capture, comparison and
 async function checkPreview(dir: string, bundle: ProtocolBundle) {
   const store = new MicroAppArtifactStore({
     rootDir: join(dir, 'artifacts'),
-    sandbox: new WorkerSandboxManager({ lotsBaseDir: join(dir, 'sandbox'), useBwrap: false }),
+    useBwrap: false,
   });
   const module = bundle.definition.module;
   const fingerprint = createHash('sha256').update(moduleFingerprintSource(bundle)).digest('hex');

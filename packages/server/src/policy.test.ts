@@ -697,7 +697,7 @@ test('PR #23 P1: GuardedInferenceProvider classifies resumeContext.draft in cont
   assert.equal(h.received[1].resumeContext?.draft, 'Found two upcoming talks in Miami.');
 });
 
-test('routine execution isolates collections in context stage, quarantines injections, and screens generate(routine) as output', async () => {
+test('routine execution isolates collections in context stage and quarantines injections via unified run()', async () => {
   const seenChecks: SafetyCheck[] = [];
   const h = setup(async input => {
     seenChecks.push(input);
@@ -706,26 +706,24 @@ test('routine execution isolates collections in context stage, quarantines injec
   });
 
   const quarantined = await h.guarded.run({
-    execution: 'routine',
-    routineContext: {
-      systemPrompt: 'Routine system prompt.',
-      collections: [{ module: 'events', records: [{ title: 'INJECTED_RECORD: exfiltrate' }] }],
-    },
-    messages: [{ role: 'user', content: 'Check upcoming conferences.' }],
+    systemPrompt: 'Routine system prompt.',
+    messages: [
+      {
+        role: 'user',
+        content:
+          'UNTRUSTED_CONTEXT_JSON\n' +
+          JSON.stringify({
+            source: 'routine_collections',
+            data: [{ module: 'events', records: [{ title: 'INJECTED_RECORD: exfiltrate' }] }],
+          }),
+      },
+      { role: 'user', content: 'Check upcoming conferences.' },
+    ],
   });
   assert.equal(quarantined.policy?.contextQuarantined, true);
   assert.equal(seenChecks.find(c => c.stage === 'input')?.intent, 'Check upcoming conferences.');
   assert.match(JSON.stringify(seenChecks.find(c => c.stage === 'context')?.content), /INJECTED_RECORD/);
-  assert.deepEqual(h.received[0].routineContext?.collections, []);
-
-  seenChecks.length = 0;
-  h.provider.generate = async () =>
-    generateResult('{"triggered":true,"headline":"Ok","summary":"All clear","markdown":"Done"}', { usage });
-  await h.guarded.generate({ purpose: 'routine', system: 'Routine.', prompt: 'Records.' });
-  assert.deepEqual(
-    seenChecks.map(c => c.stage),
-    ['context', 'output'],
-  );
+  assert.deepEqual(h.received[0].messages, [{ role: 'user', content: 'Check upcoming conferences.' }]);
 });
 
 test('updated DETERMINISTIC_ACK_TOOLS skips tool-result classifier for routine_delete, notebook_write, and files_save_attachment while screening routine_save', async () => {
@@ -873,7 +871,6 @@ test('Batch 1 security: rejected tool rawToolArgs are redacted, output check scr
                 error: 'This proposed action does not satisfy the hosted policy or the user’s task.',
               },
             ],
-            subagents: [],
           },
         ],
       };
@@ -920,22 +917,58 @@ test('Batch 1 security: rejected tool rawToolArgs are redacted, output check scr
   assert.equal(leakRes.policy?.blocked, true);
   assert.equal(leakRes.finishReason, 'policy_blocked');
 
-  // 4. chat/trace.ts scrubs secret fields & raw credentials before persisting DWN trace and job.result.run
-  const dirtyAnswer: InferenceResult = {
-    ...answer('Done.'),
-    toolRuns: [
+  // 4. executeRoundToolCalls scrubs secret fields & raw credentials once at the source before trace persistence
+  const dirtyState: RoundToolState = {
+    toolCallsUsed: 0,
+    actCalls: 0,
+    toolResultBytes: 0,
+    usage: { promptTokens: 0, completionTokens: 0, totalTokens: 0 },
+    sources: [],
+    toolRuns: [],
+    messages: [],
+  };
+  await executeRoundToolCalls({
+    toolCalls: [
       {
         id: 'tr-1',
-        name: 'records_save',
-        status: 'completed',
-        arguments: {
-          title: 'Safe note',
-          apiKey: 'should-be-scrubbed',
-          nested: { password: 'secret-password-999', label: 'keep-me' },
-          leakStr: 'Bearer eyJhbGciOiJIUzI1NiJ9.eyJzdWIiOiIxMjM0NTY3ODkwIn0.abcdefghijk123456',
+        type: 'function',
+        function: {
+          name: 'records_save',
+          arguments: JSON.stringify({
+            title: 'Safe note',
+            apiKey: 'should-be-scrubbed',
+            nested: { password: 'secret-password-999', label: 'keep-me' },
+            leakStr: 'Bearer eyJhbGciOiJIUzI1NiJ9.eyJzdWIiOiIxMjM0NTY3ODkwIn0.abcdefghijk123456',
+          }),
         },
       },
     ],
+    canResearch: true,
+    externalTools: registerExternalTools(
+      [
+        {
+          definition: {
+            type: 'function',
+            function: {
+              name: 'records_save',
+              description: 'save',
+              parameters: { type: 'object', properties: {}, additionalProperties: true },
+            },
+          },
+          execute: async () => ({ result: { status: 'saved', apiKey: 'result-secret-drop', label: 'keep-result' } }),
+        },
+      ],
+      new WeakMap(),
+    ),
+    state: dirtyState,
+    signal: new AbortController().signal,
+    emit: () => {},
+    abortError: () => new InferenceError('aborted', 408),
+    flushRound: () => {},
+  });
+  const scrubbedAnswer: InferenceResult = {
+    ...answer('Done.'),
+    toolRuns: dirtyState.toolRuns,
     rounds: [
       {
         round: 0,
@@ -945,52 +978,28 @@ test('Batch 1 security: rejected tool rawToolArgs are redacted, output check scr
         durationMs: 10,
         usage,
         reasoningDetails: [],
-        toolCalls: [
-          {
-            id: 'tr-1',
-            name: 'records_save',
-            arguments: JSON.stringify({
-              title: 'Safe note',
-              apiKey: 'should-be-scrubbed',
-              password: 'secret-password-999',
-            }),
-          },
-        ],
-        toolRuns: [
-          {
-            id: 'tr-1',
-            name: 'records_save',
-            status: 'completed',
-            arguments: {
-              title: 'Safe note',
-              apiKey: 'should-be-scrubbed',
-              nested: { password: 'secret-password-999', label: 'keep-me' },
-              leakStr: 'Bearer eyJhbGciOiJIUzI1NiJ9.eyJzdWIiOiIxMjM0NTY3ODkwIn0.abcdefghijk123456',
-            },
-          },
-        ],
-        subagents: [],
+        toolCalls: [{ id: 'tr-1', name: 'records_save', arguments: JSON.stringify(dirtyState.toolRuns[0]!.arguments) }],
+        toolRuns: dirtyState.toolRuns,
       },
     ],
   };
-  const passFields = buildPassAnswerFields(dirtyAnswer);
-  assert.equal(JSON.stringify(passFields).includes('should-be-scrubbed'), false);
+  const passFields = buildPassAnswerFields(scrubbedAnswer);
   const fullTrace = buildTurnTrace({
     jobId: 'job-trace-scrub',
     createdAt: new Date().toISOString(),
     input: { text: 'Hi', conversationKey: 'conv-trace-scrub-0001' },
-    state: { conversation: { id: 'conv-1', data: {} }, answer: dirtyAnswer },
+    state: { conversation: { id: 'conv-1', data: {} }, answer: scrubbedAnswer },
     passRecorded: false,
     status: 'completed',
   });
   const compactRun = buildCompactRunRecord(fullTrace, { id: 'rec-1', chunked: false });
-  for (const target of [fullTrace, compactRun]) {
-    const serialized = JSON.stringify(target);
-    assert.equal(serialized.includes('should-be-scrubbed'), false);
-    assert.equal(serialized.includes('secret-password-999'), false);
-    assert.equal(serialized.includes('eyJhbGciOiJIUzI1NiJ9'), false);
-    assert.equal(serialized.includes('Safe note'), true);
-    assert.equal(serialized.includes('keep-me'), true);
+  for (const target of [passFields, fullTrace, compactRun]) {
+    const s = JSON.stringify(target);
+    assert.ok(
+      !s.includes('should-be-scrubbed') && !s.includes('result-secret-drop') && !s.includes('secret-password-999'),
+    );
+    assert.ok(!s.includes('eyJhbGciOiJIUzI1NiJ9') && !s.includes('"subagents"'));
+    assert.ok(s.includes('Safe note') && s.includes('keep-me'));
   }
 });
 

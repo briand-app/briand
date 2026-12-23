@@ -1,7 +1,5 @@
 import { createHmac } from 'node:crypto';
-import type { DatabaseSync } from 'node:sqlite';
 import type { BackgroundJob, BackgroundJobKind, BackgroundJobStatus } from '@briand/shared/background-jobs';
-import type { OwnerChangeListeners } from '../change-feed.js';
 
 export class BackgroundJobError extends Error {
   constructor(
@@ -59,22 +57,6 @@ export interface StoredPushSubscription {
   createdAt: string;
   lastDeliveredAt?: string;
   lastError?: string;
-}
-
-export interface JobLedgerContext {
-  readonly db: DatabaseSync;
-  readonly key: Buffer;
-  readonly now: () => number;
-  readonly changes: OwnerChangeListeners;
-  seal(owner: string, id: string, field: string, value: unknown): string;
-  unseal(owner: string, id: string, field: string, value: string | null): any;
-  transaction<T>(fn: () => T): T;
-  event(row: Pick<JobRow, 'id' | 'owner_did' | 'status' | 'stage'>): void;
-  row(owner: string, id: string): JobRow;
-  publicJob(row: JobRow): BackgroundJob;
-  insert(input: EnqueueJob): JobRow;
-  get(owner: string, id: string): BackgroundJob;
-  referenceDigest(owner: string, reference: string): string;
 }
 
 export const MAX_INPUT_BYTES = 512 * 1024;

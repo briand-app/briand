@@ -8,7 +8,7 @@ import {
   type InferenceSessionEstablished,
   type InferenceSessionStatus,
 } from '@briand/shared/auth-contract';
-import { verifyAccountProof, verifyWorkloadGrantProof } from './account-proof.js';
+import { verifyWorkloadGrantProof } from './account-proof.js';
 import { WORKSPACE_PROTOCOL_URI } from '@briand/shared/workspace-protocol';
 import { WorkspacePermissionCheckError } from './workspace-management.js';
 
@@ -51,8 +51,8 @@ interface BrowserSession {
   principal: string;
   ownerDid: string;
   expiresAt: number;
-  managementGrantId?: string;
-  managementCheckedAt?: number;
+  managementGrantId: string;
+  managementCheckedAt: number;
 }
 /** Reads (the UI polls these) may reuse a recent revocation check; writes always check live. */
 const MANAGEMENT_READ_REUSE_MS = 60_000;
@@ -236,7 +236,7 @@ export class InferenceAuth {
       throw new InferenceAuthenticationError('Request origin is not allowed.', 403);
     }
     let account: { ownerDid: string; expiresAt: number };
-    let managementGrantId: string | undefined;
+    let managementGrantId: string;
     try {
       const grant = JSON.parse(serializeAccountGrant(proof.grant));
       const grantDigest = createHash('sha256').update(serializeAccountGrant(grant)).digest('hex');
@@ -275,42 +275,35 @@ export class InferenceAuth {
         )
       )
         throw new Error('Invalid signature');
-      let management;
-      try {
-        management = await verifyWorkloadGrantProof(
-          grant,
-          proof.ownerDid,
-          proof.delegateDid,
-          [WORKSPACE_PROTOCOL_URI],
-          this.now(),
-          true,
-          'Write',
+      const management = await verifyWorkloadGrantProof(
+        grant,
+        proof.ownerDid,
+        proof.delegateDid,
+        [WORKSPACE_PROTOCOL_URI],
+        this.now(),
+        true,
+        'Write',
+      );
+      if (!this.managementVerifier)
+        throw new InferenceAuthenticationError(
+          'Workspace permission verification is unavailable.',
+          503,
+          'WORKSPACE_AUTH_UNAVAILABLE',
         );
-      } catch {
-        /* The historical read proof remains valid only for inference/usage. */
+      let valid;
+      try {
+        valid = await this.managementVerifier(proof.ownerDid, management.grantId);
+      } catch (error) {
+        throw managementCheckFailure(error);
       }
-      if (management) {
-        if (!this.managementVerifier)
-          throw new InferenceAuthenticationError(
-            'Workspace permission verification is unavailable.',
-            503,
-            'WORKSPACE_AUTH_UNAVAILABLE',
-          );
-        let valid;
-        try {
-          valid = await this.managementVerifier(proof.ownerDid, management.grantId);
-        } catch (error) {
-          throw managementCheckFailure(error);
-        }
-        if (!valid)
-          throw new InferenceAuthenticationError(
-            'Workspace permission was revoked. Renew wallet access in your wallet.',
-            401,
-            'WORKSPACE_MANAGEMENT_REVOKED',
-          );
-        account = management;
-        managementGrantId = management.grantId;
-      } else account = await verifyAccountProof(grant, proof.ownerDid, proof.delegateDid, this.now());
+      if (!valid)
+        throw new InferenceAuthenticationError(
+          'Workspace permission was revoked. Renew wallet access in your wallet.',
+          401,
+          'WORKSPACE_MANAGEMENT_REVOKED',
+        );
+      account = management;
+      managementGrantId = management.grantId;
     } catch (error) {
       this.inFlightChallenges.delete(proof.challengeId);
       if (error instanceof InferenceAuthenticationError) throw error;
@@ -325,11 +318,12 @@ export class InferenceAuth {
       if (oldest !== undefined) this.sessions.delete(oldest);
     }
     this.sessions.delete(browser);
-    const session = {
+    const session: BrowserSession = {
       principal: proof.delegateDid,
       ownerDid: account.ownerDid,
       expiresAt: Math.min(this.now() + this.sessionTtl, account.expiresAt),
-      ...(managementGrantId ? { managementGrantId, managementCheckedAt: this.now() } : {}),
+      managementGrantId,
+      managementCheckedAt: this.now(),
     };
     const { token } = this.issueSession(res, session);
     return {
@@ -338,7 +332,7 @@ export class InferenceAuth {
       ownerDid: session.ownerDid,
       expiresAt: new Date(session.expiresAt).toISOString(),
       token,
-      ...(managementGrantId ? { canManageWorkspace: true } : {}),
+      canManageWorkspace: true,
     };
   }
   private activeSession(req: Request) {
@@ -410,7 +404,7 @@ export class InferenceAuth {
           principal: session.principal,
           ownerDid: session.ownerDid,
           expiresAt: new Date(session.expiresAt).toISOString(),
-          ...(session.managementGrantId ? { canManageWorkspace: true } : {}),
+          canManageWorkspace: true,
         }
       : { authenticated: false };
   }

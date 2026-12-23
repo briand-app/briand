@@ -1,12 +1,9 @@
 import assert from 'node:assert/strict';
-import { createHash } from 'node:crypto';
-import { mkdir, writeFile } from 'node:fs/promises';
 import { join } from 'node:path';
 import test from 'node:test';
 import { hasCompleteAppVerification } from '@briand/shared/app-artifacts';
 import { findModule } from '@briand/shared/module-directory';
-import type { PersonalApp, PersonalAppVersion } from '@briand/shared/personal-apps';
-import { canonicalJson } from '@briand/shared/record-schema';
+import type { PersonalApp } from '@briand/shared/personal-apps';
 import { APPS_PROTOCOL_URI } from '@briand/shared/workspace-protocol';
 import express from 'express';
 import { AppDataSources } from './app-data-sources.js';
@@ -1565,128 +1562,6 @@ test('Step 8 (Topics 7, 10, 14, Items 4 & 5): auto-attaches files/v1, grants del
       undefined,
       'CORS-direct sources must omit Briand proxy services for zero server dependency',
     );
-  } finally {
-    await env.cleanup();
-  }
-});
-
-test('pre-PR-#38 12-file stored app artifact (icon.svg + icon-192.png) reopens cleanly for preview and republish', async () => {
-  const env = await createMicroAppTestEnv({
-    prefix: 'legacy-12file-publish',
-    secret: 'legacy-12file-publish-secret-32-bytes!',
-  });
-  const STOCKS_URI = env.f.stockBundle.definition.module;
-  const sha = (buf: Buffer | string) => createHash('sha256').update(buf).digest('hex');
-
-  let publishedArtifact: { files: Array<{ path: string }>; digest: string; versionId: string } | undefined;
-  const workspace = env.createWorkspace({
-    publisher: {
-      configured: true,
-      publish: async (_owner, artifact) => {
-        publishedArtifact = artifact;
-        return {
-          url: `https://${artifact.appId}.apps.example`,
-          deploymentId: 'dep-legacy-12file',
-          publishedAt: new Date().toISOString(),
-        };
-      },
-    },
-  });
-  try {
-    workspace.start();
-    const appId = 'app-legacy-12file';
-    const versionId = `v-${'c'.repeat(40)}`;
-    const manifest: PersonalApp['manifest'] = {
-      schemaVersion: 1,
-      appId,
-      name: 'Legacy Watchlist',
-      description: 'Pre-PR-#38 production artifact.',
-      runtimeVersion: 1,
-      bindings: [
-        {
-          module: STOCKS_URI,
-          fingerprint: 'fp-legacy',
-          paths: ['watchlist'],
-          permissions: ['read'],
-        },
-      ],
-      dataSources: [],
-    };
-    const fileEntries: Array<[string, Buffer]> = [
-      ['index.html', Buffer.from('<!doctype html><html><body>legacy</body></html>')],
-      ['host.js', Buffer.from('console.log("host");')],
-      ['app.js', Buffer.from('console.log("app");')],
-      ['validator.js', Buffer.from('console.log("validator");')],
-      ['manifest.json', Buffer.from(JSON.stringify(manifest))],
-      ['modules.json', Buffer.from('[]')],
-      ['fixtures.json', Buffer.from('{}')],
-      ['styles.css', Buffer.from('body{margin:0}')],
-      ['icon.svg', Buffer.from('<svg xmlns="http://www.w3.org/2000/svg"></svg>')],
-      ['icon-192.png', Buffer.from([0x89, 0x50, 0x4e, 0x47, 0x0d, 0x0a, 0x1a, 0x0a, 0x01, 0x02])],
-      ['sw.js', Buffer.from('self.addEventListener("fetch",()=>{});')],
-      ['_headers', Buffer.from('/*\n  Referrer-Policy: strict-origin\n')],
-    ];
-    const files = fileEntries.map(([path, buf]) => ({
-      path,
-      sha256: sha(buf),
-      size: buf.length,
-      data: buf.toString('base64'),
-    }));
-    const digest = sha(canonicalJson(files.map(({ path, sha256, size }) => ({ path, sha256, size }))));
-    const legacyDir = join(env.f.dir, 'legacy-12file-publish-artifacts', appId, versionId);
-    await mkdir(legacyDir, { recursive: true });
-    await writeFile(join(legacyDir, 'artifact.json'), JSON.stringify({ appId, versionId, digest, files }), 'utf8');
-
-    const now = new Date().toISOString();
-    const appRecord: PersonalApp = {
-      schemaVersion: 1,
-      appId,
-      name: manifest.name,
-      description: manifest.description,
-      status: 'preview',
-      currentVersion: versionId,
-      manifest,
-      createdAt: now,
-      updatedAt: now,
-    };
-    const versionRecord: PersonalAppVersion = {
-      schemaVersion: 1,
-      appId,
-      versionId,
-      manifest,
-      source: { tsx: 'export default function App(){return null;}', css: '' },
-      artifactDigest: digest,
-      createdAt: now,
-    };
-    await workspace.capture.upsertModule(
-      env.owner,
-      APPS_PROTOCOL_URI,
-      'app',
-      appId,
-      appRecord as unknown as Record<string, unknown>,
-      'seed-legacy-app',
-    );
-    await workspace.capture.upsertModule(
-      env.owner,
-      APPS_PROTOCOL_URI,
-      'appVersion',
-      `${appId}:${versionId}`,
-      versionRecord as unknown as Record<string, unknown>,
-      'seed-legacy-ver',
-    );
-
-    // 1. Preview / artifact reader opens the 12-file artifact cleanly with exact digest.
-    const opened = await workspace.microapps.artifact(env.owner, appId, versionId);
-    assert.equal(opened.files.length, 12);
-    assert.equal(opened.digest, digest);
-    assert.ok(opened.files.some(file => file.path === 'icon-192.png'));
-
-    // 2. Publishing / republishing succeeds and delivers all 12 files intact to the host publisher.
-    const pubJob = workspace.submit(env.owner, 'apps.publish', { appId, versionId }, 'republish-legacy-12file');
-    await until(env.ledger, env.owner, pubJob.id, 'succeeded');
-    assert.equal(publishedArtifact?.files.length, 12);
-    assert.equal(publishedArtifact?.digest, digest);
-    assert.ok(publishedArtifact?.files.some(file => file.path === 'icon-192.png'));
   } finally {
     await env.cleanup();
   }

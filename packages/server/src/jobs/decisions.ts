@@ -1,11 +1,12 @@
 import { randomUUID } from 'node:crypto';
 import type { BackgroundJob, JobSteeringNote, TurnPlanPreview, TurnPlanStep } from '@briand/shared/background-jobs';
 import { detectCredentialLeak } from '@briand/shared/memory';
+import type { BackgroundJobLedger } from './ledger.js';
 import { assertJobLease } from './queue.js';
-import { BackgroundJobError, boundedText, iso, type JobLease, type JobLedgerContext } from './types.js';
+import { BackgroundJobError, boundedText, iso, type JobLease } from './types.js';
 
 export function retryFailedJob(
-  ctx: JobLedgerContext,
+  ctx: BackgroundJobLedger,
   owner: string,
   id: string,
   options: { expectedAttempt: number; idempotencyKey: string },
@@ -72,7 +73,7 @@ export function retryFailedJob(
   });
 }
 
-export function resumeJob(ctx: JobLedgerContext, owner: string, id: string): BackgroundJob {
+export function resumeJob(ctx: BackgroundJobLedger, owner: string, id: string): BackgroundJob {
   return ctx.transaction(() => {
     const row = ctx.row(owner, id);
     if (!['waiting_permission', 'waiting_review', 'waiting_configuration', 'failed'].includes(row.status))
@@ -88,7 +89,7 @@ export function resumeJob(ctx: JobLedgerContext, owner: string, id: string): Bac
 }
 
 export function answerJob(
-  ctx: JobLedgerContext,
+  ctx: BackgroundJobLedger,
   owner: string,
   id: string,
   answer: string,
@@ -146,7 +147,7 @@ export function answerJob(
   });
 }
 
-export function listJobSteerings(ctx: JobLedgerContext, owner: string, jobId: string): JobSteeringNote[] {
+export function listJobSteerings(ctx: BackgroundJobLedger, owner: string, jobId: string): JobSteeringNote[] {
   const rows = ctx.db
     .prepare(
       'SELECT id, payload, applied_at, created_at FROM background_job_steerings WHERE owner_did=? AND job_id=? ORDER BY created_at ASC, rowid ASC LIMIT 10',
@@ -166,7 +167,7 @@ export function listJobSteerings(ctx: JobLedgerContext, owner: string, jobId: st
 }
 
 export function addJobSteering(
-  ctx: JobLedgerContext,
+  ctx: BackgroundJobLedger,
   owner: string,
   id: string,
   rawText: string,
@@ -209,14 +210,14 @@ export function addJobSteering(
         'INSERT INTO background_job_steerings(id, job_id, owner_did, payload, applied_at, created_at) VALUES(?,?,?,?,NULL,?)',
       )
       .run(steeringId, id, owner, ctx.seal(owner, id, 'steering', { text }), now);
-    ctx.changes.emit(owner, id);
+    ctx.emitChange(owner, id);
     const steering: JobSteeringNote = { id: steeringId, text, status: 'queued', createdAt: iso(now) };
     return { job: ctx.publicJob(ctx.row(owner, id)), steering };
   });
 }
 
 export function consumeJobSteerings(
-  ctx: JobLedgerContext,
+  ctx: BackgroundJobLedger,
   lease: JobLease,
 ): Array<{ id: string; text: string; createdAt: string }> {
   return ctx.transaction(() => {
@@ -241,13 +242,13 @@ export function consumeJobSteerings(
         consumed.push({ id: row.id, text: decoded.text.trim(), createdAt: iso(Number(row.created_at)) });
       }
     }
-    ctx.changes.emit(lease.ownerDid, lease.job.id);
+    ctx.emitChange(lease.ownerDid, lease.job.id);
     return consumed;
   });
 }
 
 export function decideJobPlan(
-  ctx: JobLedgerContext,
+  ctx: BackgroundJobLedger,
   owner: string,
   id: string,
   decision: { action: 'approve' | 'skip'; steps?: TurnPlanStep[]; userNote?: string },
@@ -344,7 +345,7 @@ export function decideJobPlan(
   });
 }
 
-export function cancelJob(ctx: JobLedgerContext, owner: string, id: string): BackgroundJob {
+export function cancelJob(ctx: BackgroundJobLedger, owner: string, id: string): BackgroundJob {
   return ctx.transaction(() => {
     const row = ctx.row(owner, id);
     if (['succeeded', 'failed', 'cancelled'].includes(row.status)) return ctx.publicJob(row);
