@@ -38,7 +38,12 @@ import {
 import { canonicalJson, protocolPaths, type ProtocolBundle } from '@briand/shared/record-schema';
 import { AppDataSources } from './app-data-sources.js';
 import { startBuilderServer } from './builder-machine-main.js';
-import { MicroAppArtifactStore, MicroAppBuildError } from './microapp-artifacts.js';
+import {
+  MAX_ARTIFACT_FILE_BYTES,
+  MAX_ARTIFACT_TOTAL_BYTES,
+  MicroAppArtifactStore,
+  MicroAppBuildError,
+} from './microapp-artifacts.js';
 import { validateImportedSchema } from './schema-validation.js';
 import { buildStoredZip } from './zip-archive.js';
 
@@ -1384,6 +1389,93 @@ test('stored artifact reader strictly enforces the 10-file in-bundle layout and 
     await assert.rejects(
       remoteStore.build(input),
       (err: unknown) => err instanceof MicroAppBuildError && err.code === 'APP_ARTIFACT_CORRUPT',
+    );
+  } finally {
+    await rm(dir, { recursive: true, force: true });
+  }
+});
+
+test('artifact size budget aligns with the 16 MiB hosting ceiling on remote integrity verification', async () => {
+  const dir = await mkdtemp(join(tmpdir(), 'briand-artifact-size-budget-'));
+  const sha = (buf: Buffer | string) => createHash('sha256').update(buf).digest('hex');
+  try {
+    const pkg = sampleAppPackage();
+    const built = await new MicroAppArtifactStore({ rootDir: join(dir, 'seed'), useBwrap: false }).build(pkg);
+    const verifiedSummary = {
+      status: 'verified' as const,
+      structuralPassed: true,
+      requiredViews: [
+        { id: 'desktop-overview', completed: true },
+        { id: 'mobile-overview', completed: true },
+      ],
+      requestedCheckIds: [],
+      executedCheckIds: [],
+      passedCheckIds: [],
+      failedChecks: [],
+      timedOut: false,
+    };
+    const buildSizedArtifact = (targetTotal: number, appJsBytes = 10 * 1024 * 1024) => {
+      const otherBytes = built.files
+        .filter(f => f.path !== 'app.js' && f.path !== 'modules.json')
+        .reduce((sum, f) => sum + f.size, 0);
+      const modulesBytes = targetTotal - otherBytes - appJsBytes;
+      assert.ok(modulesBytes > 0 && modulesBytes <= MAX_ARTIFACT_FILE_BYTES);
+      const files = built.files.map(file => {
+        if (file.path !== 'app.js' && file.path !== 'modules.json') return file;
+        const buf = Buffer.alloc(file.path === 'app.js' ? appJsBytes : modulesBytes, 0x20);
+        return { path: file.path, sha256: sha(buf), size: buf.length, data: buf.toString('base64') };
+      });
+      return {
+        ...built,
+        files,
+        digest: sha(canonicalJson(files.map(({ path, sha256, size }) => ({ path, sha256, size })))),
+        verification: verifiedSummary,
+      };
+    };
+    const runRemote = (sub: string, artifact: ReturnType<typeof buildSizedArtifact>) =>
+      new MicroAppArtifactStore({
+        rootDir: join(dir, sub),
+        useBwrap: false,
+        remoteBuilderUrl: 'http://builder.internal/build',
+        remoteBuilderFetch: async () => Response.json({ ok: true, artifact }),
+      }).build(pkg);
+
+    // Exact MAX_ARTIFACT_TOTAL_BYTES passes integrity and size checks.
+    const atLimit = await runRemote('at-limit', buildSizedArtifact(MAX_ARTIFACT_TOTAL_BYTES));
+    assert.equal(
+      atLimit.files.reduce((sum, f) => sum + f.size, 0),
+      MAX_ARTIFACT_TOTAL_BYTES,
+    );
+
+    // One byte over MAX_ARTIFACT_TOTAL_BYTES is rejected with APP_ARTIFACT_TOO_LARGE (422) and actionable message.
+    await assert.rejects(
+      runRemote('over-total', buildSizedArtifact(MAX_ARTIFACT_TOTAL_BYTES + 1)),
+      (err: unknown) =>
+        err instanceof MicroAppBuildError &&
+        err.code === 'APP_ARTIFACT_TOO_LARGE' &&
+        err.status === 422 &&
+        /16 MiB hosting limit/.test(err.message) &&
+        /writable modules/.test(err.message),
+    );
+
+    // Single file over MAX_ARTIFACT_FILE_BYTES (even under total cap) is also rejected with APP_ARTIFACT_TOO_LARGE.
+    const overFileFiles = built.files.map(file => {
+      const buf = Buffer.alloc(file.path === 'app.js' ? MAX_ARTIFACT_FILE_BYTES + 1 : 16, 0x20);
+      return { path: file.path, sha256: sha(buf), size: buf.length, data: buf.toString('base64') };
+    });
+    const overFileArtifact = {
+      ...built,
+      files: overFileFiles,
+      digest: sha(canonicalJson(overFileFiles.map(({ path, sha256, size }) => ({ path, sha256, size })))),
+      verification: verifiedSummary,
+    };
+    await assert.rejects(
+      runRemote('over-file', overFileArtifact),
+      (err: unknown) =>
+        err instanceof MicroAppBuildError &&
+        err.code === 'APP_ARTIFACT_TOO_LARGE' &&
+        err.status === 422 &&
+        /app\.js/.test(err.message),
     );
   } finally {
     await rm(dir, { recursive: true, force: true });

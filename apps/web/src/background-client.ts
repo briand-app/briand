@@ -24,7 +24,7 @@ export async function backgroundApi<T>(path: string, options?: RequestInit): Pro
 /** Opens the Gateway change stream (see `change-stream.ts`) with the same session checks as `backgroundApi`. */
 export async function openChangeStream(owner: string, signal: AbortSignal): Promise<Response> {
   const enbox = await browserData.localAccess(owner);
-  await ensureGatewaySession(enbox, { requireManagement: true });
+  await ensureGatewaySession(enbox);
   if (browserData.getSnapshot().did !== owner) throw new Error('The connected wallet changed.');
   const response = await fetch(apiUrl('/background/stream'), {
     credentials: apiCredentials(),

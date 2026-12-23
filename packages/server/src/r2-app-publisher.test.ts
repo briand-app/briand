@@ -200,6 +200,52 @@ test('R2AppPublisher rejects tampered artifact digests and unconfigured publishe
   const tampered = makeArtifact();
   tampered.files[0]!.size += 10;
   await assert.rejects(configured.publish('did:dht:alice', tampered, 'req-bad'), /integrity/i);
+
+  // Generated _headers bytes count toward the 16 MiB MAX_RELEASE_BYTES limit (exact byte parity with apps-host).
+  const maxRelease = 16 * 1024 * 1024;
+  const generatedHeadersBytes = Buffer.byteLength('/*\n  Referrer-Policy: strict-origin\n', 'utf8');
+  const buildNoHeadersArtifact = (appId: string, totalAssetBytes: number): AppArtifact => {
+    const indexHtml = Buffer.from('<!doctype html><html></html>');
+    const pad = Buffer.alloc(totalAssetBytes - indexHtml.length, 0x20);
+    const files = [
+      { path: 'index.html', buf: indexHtml },
+      { path: 'app.js', buf: pad },
+    ].map(({ path, buf }) => ({ path, sha256: sha(buf), size: buf.length, data: buf.toString('base64') }));
+    return {
+      appId,
+      versionId: `v-${'c'.repeat(40)}`,
+      digest: sha(canonicalJson(files.map(({ path, sha256, size }) => ({ path, sha256, size })))),
+      files,
+    };
+  };
+  let putCalls = 0;
+  const sizedPublisher = new R2AppPublisher({
+    path: ':memory:',
+    hostApiUrl: 'http://apps-host.briand.internal',
+    publicDomain: 'on.briand.app',
+    ownershipSecret: 'secret-key-at-least-32-bytes-long-ok',
+    fetch: async (_input, init) => {
+      if ((init?.method ?? 'GET') === 'HEAD') return new Response(null, { status: 404 });
+      putCalls++;
+      return Response.json({ ok: true, deploymentId: 'dep-max', publishedAt: new Date().toISOString() });
+    },
+  });
+  await assert.rejects(
+    sizedPublisher.publish(
+      'did:dht:alice',
+      buildNoHeadersArtifact('app-sizeover123', maxRelease - generatedHeadersBytes + 1),
+      'req-over',
+    ),
+    (err: unknown) => err instanceof Error && (err as { code?: string }).code === 'APP_ARTIFACT_TOO_LARGE',
+  );
+  assert.equal(putCalls, 0);
+  await sizedPublisher.publish(
+    'did:dht:alice',
+    buildNoHeadersArtifact('app-sizeexact12', maxRelease - generatedHeadersBytes),
+    'req-exact',
+  );
+  assert.equal(putCalls, 1);
+  sizedPublisher.close();
   configured.close();
 });
 

@@ -56,7 +56,7 @@ test('control APIs require explicit broad workspace-write authority and recheck 
       ).json();
       const proof =
         grant === management
-          ? await signInferenceChallenge(enbox, challenge, true)
+          ? await signInferenceChallenge(enbox, challenge)
           : await syntheticAccountProof(challenge, delegateDid, { ownerDid: f.owner.did.uri, grant }, data =>
               signer.sign({ data }),
             );

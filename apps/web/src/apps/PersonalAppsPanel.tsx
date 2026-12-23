@@ -203,7 +203,7 @@ export default function PersonalAppsPanel({
     action('export', async () => {
       if (ownerDid) {
         const enbox = await browserData.localAccess(ownerDid);
-        await ensureGatewaySession(enbox, { requireManagement: true });
+        await ensureGatewaySession(enbox);
       }
       const response = await fetch(
         apiUrl(

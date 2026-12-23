@@ -75,8 +75,25 @@ const identifier = (value: string) => /^[a-z0-9][a-z0-9-]{8,79}$/.test(value);
 const appVersionId = (input: AppBuildPackage, runtimeFingerprint: string, fixtureDigest: string) =>
   `v-${sha(canonicalJson({ input, runtimeFingerprint, fixtureDigest })).slice(0, 40)}`;
 
-const MAX_ARTIFACT_FILE_BYTES = 12 * 1024 * 1024;
-const MAX_ARTIFACT_TOTAL_BYTES = 20 * 1024 * 1024;
+export const MAX_ARTIFACT_FILE_BYTES = 12 * 1024 * 1024;
+export const MAX_ARTIFACT_TOTAL_BYTES = 16 * 1024 * 1024 - 16 * 1024;
+
+function formatMiB(bytes: number): string {
+  return `${(bytes / (1024 * 1024)).toFixed(2)} MiB`;
+}
+
+function artifactTooLargeError(
+  measuredBytes: number,
+  oversizedFile?: { path: string; size: number },
+): MicroAppBuildError {
+  const reason = oversizedFile
+    ? `Built asset ${oversizedFile.path} is ${formatMiB(oversizedFile.size)} (${oversizedFile.size.toLocaleString('en-US')} bytes, max ${formatMiB(MAX_ARTIFACT_FILE_BYTES)} per file; ${formatMiB(measuredBytes)} total under the 16 MiB hosting limit)`
+    : `Built app artifact is ${formatMiB(measuredBytes)} (${measuredBytes.toLocaleString('en-US')} bytes), exceeding the 16 MiB hosting limit (${formatMiB(MAX_ARTIFACT_TOTAL_BYTES)} max before hosting headers)`;
+  return new MicroAppBuildError(
+    `${reason}. Reduce the number of writable modules or simplify the app and try again.`,
+    'APP_ARTIFACT_TOO_LARGE',
+  );
+}
 
 function verifyArtifactIntegrity(
   raw: unknown,
@@ -103,22 +120,25 @@ function verifyArtifactIntegrity(
     fail();
   }
   let totalBytes = 0;
+  let oversizedFile: { path: string; size: number } | undefined;
   for (const file of artifact.files) {
     if (!isRecord(file) || typeof file.data !== 'string' || typeof file.path !== 'string') fail();
     const bytes = Buffer.from(file.data, 'base64');
     totalBytes += bytes.length;
-    if (
-      (expected.checkSizeLimits && (bytes.length > MAX_ARTIFACT_FILE_BYTES || totalBytes > MAX_ARTIFACT_TOTAL_BYTES)) ||
-      bytes.length !== file.size ||
-      sha(bytes) !== file.sha256
-    ) {
+    if (bytes.length !== file.size || sha(bytes) !== file.sha256) {
       fail();
+    }
+    if (expected.checkSizeLimits && !oversizedFile && bytes.length > MAX_ARTIFACT_FILE_BYTES) {
+      oversizedFile = { path: file.path, size: bytes.length };
     }
   }
   if (
     sha(canonicalJson(artifact.files.map(({ path, sha256, size }) => ({ path, sha256, size })))) !== artifact.digest
   ) {
     fail(`${expected.label} digest mismatch.`);
+  }
+  if (expected.checkSizeLimits && (oversizedFile || totalBytes > MAX_ARTIFACT_TOTAL_BYTES)) {
+    throw artifactTooLargeError(totalBytes, oversizedFile);
   }
   return artifact;
 }
@@ -502,15 +522,23 @@ export class MicroAppArtifactStore {
           `The generated app failed validation:\n${(result.stderr || result.stdout).slice(0, 12000)}`,
           'APP_BUILD_INVALID',
         );
-      const files: AppArtifact['files'] = [];
-      let total = 0;
-      for (const name of distFiles) {
-        const bytes = await readFile(join(workDir, 'dist', name));
-        total += bytes.length;
-        if (bytes.length > MAX_ARTIFACT_FILE_BYTES || total > MAX_ARTIFACT_TOTAL_BYTES)
-          throw new MicroAppBuildError('App artifacts exceed their size limit.', 'APP_ARTIFACT_TOO_LARGE');
-        files.push({ path: name, sha256: sha(bytes), size: bytes.length, data: bytes.toString('base64') });
+      const rawFiles = await Promise.all(
+        distFiles.map(async name => ({ path: name, bytes: await readFile(join(workDir, 'dist', name)) })),
+      );
+      const total = rawFiles.reduce((sum, file) => sum + file.bytes.length, 0);
+      const oversizedFile = rawFiles.find(file => file.bytes.length > MAX_ARTIFACT_FILE_BYTES);
+      if (oversizedFile || total > MAX_ARTIFACT_TOTAL_BYTES) {
+        throw artifactTooLargeError(
+          total,
+          oversizedFile ? { path: oversizedFile.path, size: oversizedFile.bytes.length } : undefined,
+        );
       }
+      const files: AppArtifact['files'] = rawFiles.map(({ path, bytes }) => ({
+        path,
+        sha256: sha(bytes),
+        size: bytes.length,
+        data: bytes.toString('base64'),
+      }));
       const digest = sha(canonicalJson(files.map(({ path, sha256, size }) => ({ path, sha256, size }))));
       let previews: AppArtifact['previews'] = [];
       let verification: AppVerificationSummary;

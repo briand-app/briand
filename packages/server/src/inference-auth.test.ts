@@ -522,6 +522,35 @@ test('browser uses its managed delegate KMS and attaches Bearer tokens across VI
       }),
       /challenge/,
     );
+
+    // A delegate holding only a read-only Assistant grant fails immediately without falling back.
+    const readOnlyIdentity = await fixture.agent.identity.create({
+      didMethod: 'jwk',
+      metadata: { name: 'Read-only delegate' },
+    });
+    const readOnlyGrant = await syntheticAccountGrant(readOnlyIdentity.did.uri, {
+      owner: fixture.agent.agentDid,
+      management: false,
+    });
+    await processConnectedGrants({
+      agent: fixture.agent as EnboxUserAgent,
+      connectedDid: fixture.agent.agentDid.uri,
+      delegateDid: readOnlyIdentity.did.uri,
+      grants: [readOnlyGrant.grant],
+    });
+    const readOnlyEnbox = new Enbox({
+      agent: fixture.agent,
+      connectedDid: fixture.agent.agentDid.uri,
+      delegateDid: readOnlyIdentity.did.uri,
+    });
+    try {
+      await assert.rejects(
+        signInferenceChallenge(readOnlyEnbox, auth.challenge({ headers: { origin: audience } } as Request, noopRes)),
+        /Renew your wallet access to enable workspace controls\./,
+      );
+    } finally {
+      readOnlyEnbox.close();
+    }
   } finally {
     clearInferenceSessionToken();
     setApiOriginForTesting();

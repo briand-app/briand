@@ -34,7 +34,7 @@ export async function gatewayApi<T>(
   }
   if (!owner || snap.did !== owner) throw new Error('The connected wallet changed.');
   const enbox = await dataClient.localAccess(owner);
-  await ensureGatewaySession(enbox, { requireManagement: true });
+  await ensureGatewaySession(enbox);
   if (dataClient.getSnapshot().did !== owner) throw new Error('The connected wallet changed.');
   const request: RequestInit & { timeoutMs?: number } = {
     ...init,
@@ -60,7 +60,7 @@ export async function gatewayApi<T>(
   } catch (err) {
     if (err instanceof ApiError && err.status === 401) {
       clearInferenceSessionToken();
-      await ensureGatewaySession(enbox, { requireManagement: true });
+      await ensureGatewaySession(enbox);
       if (dataClient.getSnapshot().did !== owner) throw new Error('The connected wallet changed.');
       return send();
     }
