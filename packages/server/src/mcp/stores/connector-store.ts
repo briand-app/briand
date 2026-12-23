@@ -558,6 +558,7 @@ export class DelegatedConnectorMcpStore implements MemoryMcpDataStore {
     operation: string;
     idempotencyKey: string;
     payloadDigest: string;
+    reserve?: boolean;
     result?: Record<string, unknown>;
   }): { conflict: boolean; existingResult?: Record<string, unknown> } {
     return this.options.staging.checkIdempotencyKey({

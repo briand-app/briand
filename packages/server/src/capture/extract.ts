@@ -270,7 +270,7 @@ async function repairInvalidExtractedRecords(
 function buildCandidates(input: CaptureInput, extracted: CaptureInput['candidates']): CaptureCandidate[] {
   const candidates = (extracted ?? []).map((item, index) => ({
     id: hash(
-      `${input.actorId ?? 'owner'}:${input.source}:${input.sourceId}:${index}:${item.operation && item.operation !== 'save' ? `${item.operation}:` : ''}${item.module}:${item.path}:${item.recordId ?? ''}:${item.expectedDataCid ?? ''}:${canonicalJson(item.data)}:${canonicalJson(item.defaultedFields ?? [])}:${canonicalJson(item.fileLinks ?? [])}:${canonicalJson(item.fileRequests ?? [])}${item.parentContextId ? ':' + item.parentContextId : ''}`,
+      `${input.actorId ?? 'owner'}:${input.source}:${input.sourceId}:${index}:${item.operation && item.operation !== 'save' ? `${item.operation}:` : ''}${item.module}:${item.path}:${item.recordId ?? ''}:${item.expectedDataCid ?? ''}:${canonicalJson(item.data)}:${canonicalJson(item.fileLinks ?? [])}:${canonicalJson(item.fileRequests ?? [])}${item.parentContextId ? ':' + item.parentContextId : ''}`,
     ),
     ...(item.operation && item.operation !== 'save' ? { operation: item.operation } : {}),
     ...(item.replaceData ? { replaceData: true } : {}),
@@ -307,7 +307,6 @@ function buildCandidates(input: CaptureInput, extracted: CaptureInput['candidate
         ? Math.max(0, Math.min(1, item.confidence))
         : 0,
     ambiguous: Boolean(item.ambiguous),
-    ...(item.defaultedFields?.length ? { defaultedFields: item.defaultedFields } : {}),
     evidence: {
       source: input.source,
       sourceId: input.sourceId,

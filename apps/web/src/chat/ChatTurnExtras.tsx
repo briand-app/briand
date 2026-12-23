@@ -1,6 +1,4 @@
-import { Fragment, type ComponentPropsWithoutRef } from 'react';
-import ReactMarkdown from 'react-markdown';
-import remarkGfm from 'remark-gfm';
+import { Fragment } from 'react';
 import { ArrowRight, Flag, Inbox, LoaderCircle, Pencil, RotateCcw, Wallet } from 'lucide-react';
 import type { BackgroundJob } from '@briand/shared/background-jobs';
 import { isRecord } from '@briand/shared/record-schema';
@@ -10,21 +8,13 @@ import { JobAccessPrompt, waitsForWallet } from '../inbox/JobAccessCard';
 import { ReviewRequest } from '../inbox/ReviewRequest';
 import { turnStep } from '../job-progress';
 import { BriandMark } from '../shared/BriandMark';
+import { MarkdownContent } from '../shared/markdown';
 import { errorText, isEntitlementErrorCode } from '../shared/ui';
 import type { WorkspaceAppState } from '../shell/useWorkspaceApp';
 import { ChatThinking } from './ChatThinking';
 import { MessageSources } from './MessageSources';
 import TurnPlanCard, { jobPlanPreview } from './TurnPlanCard';
 import type { FailedTurnState } from './types';
-
-const markdownPlugins = [remarkGfm];
-const markdownComponents = {
-  table: ({ children, ...props }: ComponentPropsWithoutRef<'table'>) => (
-    <div className="table-scroll">
-      <table {...props}>{children}</table>
-    </div>
-  ),
-};
 
 function FailedJobNotice({ app, job }: { app: WorkspaceAppState; job: BackgroundJob }) {
   const { data, nav, session, chat } = app;
@@ -136,10 +126,11 @@ function FailedTurnNotice({ app, failedTurn }: { app: WorkspaceAppState; failedT
           type="button"
           className="button secondary small"
           onClick={() => {
-            if (target) void chat.resubmitEdited(target, failedTurn.text, failedTurn.attachments);
+            const retryOptions = failedTurn.hasDraftAttachments ? { retryDraftAttachments: true } : undefined;
+            if (target) void chat.resubmitEdited(target, failedTurn.text, failedTurn.attachments, retryOptions);
             else {
               chat.setFailedTurn(null);
-              void chat.send(undefined, failedTurn.text, failedTurn.attachments);
+              void chat.send(undefined, failedTurn.text, failedTurn.attachments, undefined, retryOptions);
             }
           }}
         >
@@ -256,9 +247,7 @@ function WaitingTurnItem({
           <div className="message-body">
             <div className="message-author">Briand</div>
             <div className="markdown">
-              <ReactMarkdown remarkPlugins={markdownPlugins} components={markdownComponents}>
-                {draftText}
-              </ReactMarkdown>
+              <MarkdownContent>{draftText}</MarkdownContent>
             </div>
             <MessageSources sources={job.progress?.draftSources} />
           </div>
@@ -289,9 +278,7 @@ export function ChatTurnExtras({ app }: { app: WorkspaceAppState }) {
               <div className="message-author">Briand</div>
               <div className="markdown">
                 {job.progress?.text ? (
-                  <ReactMarkdown remarkPlugins={markdownPlugins} components={markdownComponents}>
-                    {job.progress.text}
-                  </ReactMarkdown>
+                  <MarkdownContent>{job.progress.text}</MarkdownContent>
                 ) : (
                   <ChatThinking
                     label={turnStep(job)}

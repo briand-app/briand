@@ -70,6 +70,46 @@ export type BackgroundDataOperation = (
     }
 ) & { sourceJobId?: string };
 
+export type BackgroundDataOperationName = BackgroundDataOperation['operation'];
+export type BackgroundDataOperationKind = 'read' | 'write' | 'delete' | 'control';
+
+export interface BackgroundDataOperationMeta {
+  readonly readOnly: boolean;
+  readonly kind: BackgroundDataOperationKind;
+  readonly retryWithBackupSession: boolean;
+}
+
+/** Canonical per-operation metadata shared across worker, outbox, coordinator, and workspace layers. */
+export const BACKGROUND_DATA_OPERATION_META: Readonly<
+  Record<BackgroundDataOperationName, BackgroundDataOperationMeta>
+> = {
+  status: { readOnly: true, kind: 'control', retryWithBackupSession: false },
+  'check-access': { readOnly: true, kind: 'control', retryWithBackupSession: false },
+  query: { readOnly: true, kind: 'read', retryWithBackupSession: true },
+  exists: { readOnly: true, kind: 'read', retryWithBackupSession: true },
+  'read-record': { readOnly: true, kind: 'read', retryWithBackupSession: true },
+  attachment: { readOnly: true, kind: 'read', retryWithBackupSession: true },
+  'read-file': { readOnly: true, kind: 'read', retryWithBackupSession: true },
+  'notebook-read': { readOnly: true, kind: 'read', retryWithBackupSession: true },
+  'session-snapshots': { readOnly: true, kind: 'read', retryWithBackupSession: true },
+  commit: { readOnly: false, kind: 'write', retryWithBackupSession: false },
+  'write-attachment': { readOnly: false, kind: 'write', retryWithBackupSession: false },
+  'write-file': { readOnly: false, kind: 'write', retryWithBackupSession: false },
+  'promote-attachment-to-file': { readOnly: false, kind: 'write', retryWithBackupSession: false },
+  'notebook-write': { readOnly: false, kind: 'write', retryWithBackupSession: false },
+  delete: { readOnly: false, kind: 'delete', retryWithBackupSession: false },
+};
+
+export function getBackgroundDataOperationMeta(
+  op: BackgroundDataOperation | BackgroundDataOperationName,
+): BackgroundDataOperationMeta {
+  return BACKGROUND_DATA_OPERATION_META[typeof op === 'string' ? op : op.operation];
+}
+
+export function isReadOnlyBackgroundOperation(op: BackgroundDataOperation | BackgroundDataOperationName): boolean {
+  return getBackgroundDataOperationMeta(op).readOnly;
+}
+
 export interface BackgroundDataRecord {
   id: string;
   module: string;

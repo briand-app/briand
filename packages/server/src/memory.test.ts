@@ -4,13 +4,17 @@ import {
   confirmMemoryStatus,
   detectCredentialLeak,
   detectSlotConflicts,
+  fuseRecallRankings,
+  hasSecretFieldKey,
+  isSecretFieldKey,
   normalizeMemoryRecord,
   parseMemoryCandidates,
   recallMemories,
   recallMemoriesDetailed,
   resolveMemorySet,
-} from './memory.js';
-import { fuseRecallRankings, hasSecretFieldKey, isSecretFieldKey, scrubSecretFields } from '@briand/shared/memory';
+  scrubSecretFields,
+  type MemoryRecord,
+} from '@briand/shared/memory';
 import {
   buildConnectorSpiffeId,
   buildCoordinatorSpiffeId,
@@ -68,7 +72,7 @@ test('normalizeMemoryRecord and resolveMemorySet handle legacy records, offline 
   assert.equal(legacy.kind, 'fact');
 
   // Offline partial-sync: confirmed successor arrived with supersedesId before predecessor's status updated
-  const resolved = resolveMemorySet<import('./memory.js').MemoryRecord>([
+  const resolved = resolveMemorySet<MemoryRecord>([
     {
       id: 'seattle',
       content: 'Lives in Seattle.',

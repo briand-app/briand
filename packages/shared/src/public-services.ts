@@ -9,6 +9,8 @@ export interface PublicServiceEntry {
   browserCors: boolean;
   shape: string;
   notes: string;
+  companionHosts?: readonly string[];
+  hostSuffixes?: readonly string[];
 }
 
 export const PUBLIC_KEYLESS_SERVICES: readonly PublicServiceEntry[] = [
@@ -37,6 +39,7 @@ export const PUBLIC_KEYLESS_SERVICES: readonly PublicServiceEntry[] = [
     shape: '256x256 PNG tiles (standard {z}/{x}/{y} order, subdomains a/b/c)',
     notes:
       'Attribution: © OpenStreetMap contributors, Tiles style by Humanitarian OpenStreetMap Team. Works without an API key or Referer header (unlike tile.openstreetmap.org, which blocks requests when browsers omit Referer).',
+    hostSuffixes: ['.tile.openstreetmap.fr'],
   },
   {
     id: 'arcgis-geocode',
@@ -140,6 +143,7 @@ export const PUBLIC_KEYLESS_SERVICES: readonly PublicServiceEntry[] = [
     browserCors: true,
     shape: '{title,description,extract,thumbnail?:{source},coordinates?:{lat,lon},content_urls?:{desktop:{page}}}',
     notes: 'Encode spaces as _ or %20.',
+    hostSuffixes: ['.wikipedia.org'],
   },
   {
     id: 'openlibrary-books',
@@ -153,6 +157,7 @@ export const PUBLIC_KEYLESS_SERVICES: readonly PublicServiceEntry[] = [
     browserCors: true,
     shape: '{docs:[{title,author_name,first_publish_year,cover_i,key}]}',
     notes: 'Cover image URL: https://covers.openlibrary.org/b/id/{cover_i}-M.jpg.',
+    companionHosts: ['covers.openlibrary.org'],
   },
   {
     id: 'itunes-media',
@@ -184,15 +189,47 @@ export const PUBLIC_KEYLESS_SERVICES: readonly PublicServiceEntry[] = [
     name: 'Sunrise-Sunset Solar Times',
     purpose: 'Calculate sunrise, sunset, and daylight hours for coordinates',
     url: 'https://api.sunrise-sunset.org/json?lat={lat}&lng={lng}&formatted=0',
-    probeUrl: 'https://api.sunrise-sunset.org/json?lat=28.5383&longitude=-81.3792&formatted=0'.replace(
-      'longitude=',
-      'lng=',
-    ),
+    probeUrl: 'https://api.sunrise-sunset.org/json?lat=28.5383&lng=-81.3792&formatted=0',
     format: 'json',
     browserCors: true,
     shape: '{results:{sunrise,sunset,solar_noon,day_length}}',
     notes: 'ISO-8601 UTC timestamps when formatted=0.',
   },
+];
+
+export const CURATED_PUBLIC_SERVICE_HOSTS: ReadonlySet<string> = new Set(
+  PUBLIC_KEYLESS_SERVICES.flatMap(entry => {
+    const hosts: string[] = [];
+    if (!entry.url.includes('{s}.')) {
+      try {
+        hosts.push(new URL(entry.probeUrl).hostname.toLowerCase());
+      } catch {
+        /* ignore */
+      }
+    }
+    for (const companion of entry.companionHosts ?? []) {
+      hosts.push(companion.toLowerCase());
+    }
+    return hosts;
+  }),
+);
+
+export const CURATED_PUBLIC_SERVICE_SUFFIXES: readonly string[] = [
+  ...new Set(
+    PUBLIC_KEYLESS_SERVICES.flatMap(entry => {
+      const suffixes = (entry.hostSuffixes ?? []).map(suffix => suffix.toLowerCase());
+      if (entry.url.includes('{s}.')) {
+        try {
+          const probeHost = new URL(entry.probeUrl).hostname.toLowerCase();
+          const dot = probeHost.indexOf('.');
+          if (dot >= 0) suffixes.push(probeHost.slice(dot));
+        } catch {
+          /* ignore */
+        }
+      }
+      return suffixes;
+    }),
+  ),
 ];
 
 export function describeServicePurpose(urlOrHost: string, explicitPurpose?: string, label?: string): string {
@@ -211,6 +248,8 @@ export function describeServicePurpose(urlOrHost: string, explicitPurpose?: stri
     try {
       const entryHost = new URL(entry.probeUrl).hostname.toLowerCase();
       if (host === entryHost) return entry.purpose;
+      if (entry.companionHosts?.some(companion => host === companion.toLowerCase())) return entry.purpose;
+      if (entry.hostSuffixes?.some(suffix => host.endsWith(suffix.toLowerCase()))) return entry.purpose;
       if (entry.url.includes('{s}.')) {
         const suffix = entryHost.slice(entryHost.indexOf('.'));
         if (host.endsWith(suffix)) return entry.purpose;
@@ -218,9 +257,6 @@ export function describeServicePurpose(urlOrHost: string, explicitPurpose?: stri
     } catch {
       /* ignore */
     }
-  }
-  if (host === 'tile.openstreetmap.org' || host.endsWith('.tile.openstreetmap.org')) {
-    return 'Load OpenStreetMap street and basemap tiles';
   }
   if (typeof label === 'string' && label.trim()) {
     return label.trim().slice(0, 200);

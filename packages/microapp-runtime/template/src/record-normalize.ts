@@ -1,4 +1,4 @@
-type SchemaNode = {
+export type SchemaNode = {
   $ref?: string;
   $comment?: string;
   type?: string | string[];
@@ -15,9 +15,10 @@ type SchemaNode = {
   oneOf?: SchemaNode[];
   anyOf?: SchemaNode[];
   allOf?: SchemaNode[];
+  [key: string]: unknown;
 };
 
-type SchemaMap = Record<string, SchemaNode>;
+type SchemaMap = Record<string, Record<string, unknown>>;
 
 interface BriandTypedRef {
   field: string;
@@ -26,46 +27,54 @@ interface BriandTypedRef {
   array: boolean;
 }
 
-const BRIAND_REF_COMMENT_RE = /^briand-ref:([a-z][a-zA-Z0-9]{0,47})\.([a-z][a-zA-Z0-9]{0,63})$/;
+export const BRIAND_REF_COMMENT_RE = /^briand-ref:([a-z][a-zA-Z0-9]{0,47})\.([a-z][a-zA-Z0-9]{0,63})$/;
 
 /** Resolve local `#/definitions/...`, `#/$defs/...`, and external bundled `$ref` pointers safely without cycles. */
-function resolveSchemaNode(
-  node: SchemaNode | undefined,
-  rootSchema?: SchemaNode,
+export function resolveSchemaNode(
+  node: Record<string, unknown> | undefined,
+  rootSchema?: Record<string, unknown>,
   schemas?: SchemaMap,
   seen = new Set<string>(),
 ): SchemaNode | undefined {
-  if (!node || typeof node !== 'object') return node;
-  if (typeof node.$ref !== 'string' || !node.$ref) return node;
-  const ref = node.$ref;
-  if (seen.has(ref)) return node;
+  if (!node || typeof node !== 'object' || Array.isArray(node)) return node as SchemaNode | undefined;
+  const schemaNode = node as SchemaNode;
+  if (typeof schemaNode.$ref !== 'string' || !schemaNode.$ref) return schemaNode;
+  const ref = schemaNode.$ref;
+  if (seen.has(ref)) return schemaNode;
   const nextSeen = new Set(seen);
   nextSeen.add(ref);
 
-  let target: SchemaNode | undefined;
+  let target: unknown;
+  let nextRoot = rootSchema;
   const localMatch = /^#\/(definitions|\$defs)\/([^/]+)$/.exec(ref);
-  if (localMatch && rootSchema) {
-    const bucket = localMatch[1] === '$defs' ? rootSchema.$defs : rootSchema.definitions;
-    target = bucket?.[decodeURIComponent(localMatch[2])];
+  if (localMatch && rootSchema && typeof rootSchema === 'object' && !Array.isArray(rootSchema)) {
+    const bucket = (localMatch[1] === '$defs' ? rootSchema.$defs : rootSchema.definitions) as
+      | Record<string, unknown>
+      | undefined;
+    if (bucket && typeof bucket === 'object') target = bucket[decodeURIComponent(localMatch[2])];
   } else if (schemas) {
     const [baseUri, fragment] = ref.split('#');
     const externalRoot = baseUri ? schemas[baseUri] : rootSchema;
-    if (externalRoot) {
+    if (externalRoot && typeof externalRoot === 'object' && !Array.isArray(externalRoot)) {
+      nextRoot = externalRoot;
       if (!fragment) {
         target = externalRoot;
       } else {
         const fragMatch = /^\/(definitions|\$defs)\/([^/]+)$/.exec(fragment);
         if (fragMatch) {
-          const bucket = fragMatch[1] === '$defs' ? externalRoot.$defs : externalRoot.definitions;
-          target = bucket?.[decodeURIComponent(fragMatch[2])];
+          const bucket = (fragMatch[1] === '$defs' ? externalRoot.$defs : externalRoot.definitions) as
+            | Record<string, unknown>
+            | undefined;
+          if (bucket && typeof bucket === 'object') target = bucket[decodeURIComponent(fragMatch[2])];
         }
       }
     }
   }
-  if (!target) return node;
-  const resolvedTarget = resolveSchemaNode(target, rootSchema, schemas, nextSeen) ?? target;
+  if (!target || typeof target !== 'object' || Array.isArray(target)) return schemaNode;
+  const resolvedTarget =
+    resolveSchemaNode(target as Record<string, unknown>, nextRoot, schemas, nextSeen) ?? (target as SchemaNode);
   // Preserve sibling keywords alongside the resolved target (Draft 2020-12 semantics).
-  const { $ref: _ignoredRef, ...siblings } = node;
+  const { $ref: _ignoredRef, ...siblings } = schemaNode;
   return Object.keys(siblings).length ? { ...resolvedTarget, ...siblings } : resolvedTarget;
 }
 
@@ -247,10 +256,7 @@ function normalizeValue(
       const childTypes = schemaTypes(childSchema, rootSchema, schemas);
       const isRequired = required.has(key);
 
-      if (raw === null && !childTypes.includes('null')) {
-        if (!isRequired) continue;
-        continue;
-      }
+      if (raw === null && !childTypes.includes('null')) continue;
       if (raw === '' && !isRequired) continue;
 
       // Drop completely blank optional sub-objects (e.g. an untouched form section `{ value: '', unit: '' }`).

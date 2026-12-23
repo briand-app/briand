@@ -122,6 +122,29 @@ test('executeCodeLocally parses RFC-4180 CSV attachments with quoted commas/newl
   assert.match(csvDecoded, /category,total\nGroceries,230\nSoftware,49/);
 });
 
+test('executeCodeLocally chart helpers escape XML special characters via shared escapeHtml', async () => {
+  const out = await executeCodeLocally(
+    {
+      code: `
+        const svg = charts.bar({
+          title: 'R&D <Q4> "Net" & Joe\\'s',
+          labels: ['A & B', 'C < D'],
+          values: [12, 34],
+          valuePrefix: '$',
+        });
+        writeChart('escaped.svg', svg);
+        return { hasEscapedAmp: svg.includes('&amp;'), hasEscapedLt: svg.includes('&lt;') };
+      `,
+    },
+    { useBwrap: 'auto' },
+  );
+  assert.equal(out.ok, true, out.error);
+  assert.deepEqual(out.result, { hasEscapedAmp: true, hasEscapedLt: true });
+  assert.equal(out.files.length, 1);
+  assert.equal(out.files[0]?.mimeType, 'image/png');
+  assert.equal(sniffImageMimeType(Buffer.from(out.files[0]!.data, 'base64')), 'image/png');
+});
+
 test('sanitizeSvgForRaster rejects unsafe SVG constructs and rasterizeSvgToPng produces valid PNG', async () => {
   for (const evil of [
     '<svg xmlns="http://www.w3.org/2000/svg"><script>alert(1)</script></svg>',

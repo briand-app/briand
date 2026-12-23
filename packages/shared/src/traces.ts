@@ -439,6 +439,31 @@ export interface FeedbackRecord {
   createdAt: string;
 }
 
+/** Formats OpenRouter/model `reasoningDetails` entries into plain display text. */
+export function formatReasoningDetails(details: unknown, options?: { fallbackJson?: boolean }): string | undefined {
+  if (!Array.isArray(details) || !details.length) return undefined;
+  const text = details
+    .map(item => {
+      if (typeof item === 'string') return item;
+      if (item && typeof item === 'object') {
+        const rec = item as Record<string, unknown>;
+        if (typeof rec.text === 'string') return rec.text;
+        if (typeof rec.summary === 'string') return rec.summary;
+        if (options?.fallbackJson) {
+          try {
+            return JSON.stringify(rec);
+          } catch {
+            return '';
+          }
+        }
+      }
+      return '';
+    })
+    .filter(Boolean)
+    .join('\n');
+  return text || undefined;
+}
+
 /** Stitches `kind: 'trace.chunk'` overflow records back into full traces while preserving DWN record IDs. */
 export function reassembleTraceChunks(rows: readonly Record<string, unknown>[]): AnyTraceRecord[] {
   const chunksByParent = new Map<
@@ -448,11 +473,14 @@ export function reassembleTraceChunks(rows: readonly Record<string, unknown>[]):
   const parents: Record<string, unknown>[] = [];
   for (const row of rows) {
     if (row && typeof row === 'object' && row.kind === 'trace.chunk' && typeof row.parentTraceId === 'string') {
+      if (typeof row.partIndex !== 'number' || !Number.isInteger(row.partIndex) || row.partIndex < 0) continue;
       const list = chunksByParent.get(row.parentTraceId) ?? [];
       list.push({
         ...(typeof row.id === 'string' ? { id: row.id } : {}),
-        partIndex: typeof row.partIndex === 'number' ? row.partIndex : 0,
-        ...(typeof row.totalParts === 'number' ? { totalParts: row.totalParts } : {}),
+        partIndex: row.partIndex,
+        ...(typeof row.totalParts === 'number' && Number.isInteger(row.totalParts) && row.totalParts > 0
+          ? { totalParts: row.totalParts }
+          : {}),
         payload: typeof row.payload === 'string' ? row.payload : '',
       });
       chunksByParent.set(row.parentTraceId, list);
@@ -471,20 +499,46 @@ export function reassembleTraceChunks(rows: readonly Record<string, unknown>[]):
         const matched =
           expectedIds.length && allChunks.some(chunk => chunk.id && expectedIds.includes(chunk.id))
             ? allChunks.filter(chunk => chunk.id && expectedIds.includes(chunk.id))
-            : allChunks;
-        const expectedTotal = expectedIds.length || matched.length;
-        const sorted = [...matched].sort((a, b) => a.partIndex - b.partIndex).slice(0, expectedTotal);
-        if (sorted.length >= expectedTotal) {
-          try {
-            const parsed = JSON.parse(sorted.map(c => c.payload).join('')) as Record<string, unknown>;
-            output.push({
-              ...parsed,
-              ...(typeof row.id === 'string' ? { id: row.id } : {}),
-              ...(row.pendingSync === true ? { pendingSync: true } : {}),
-            } as AnyTraceRecord);
-            continue;
-          } catch {
-            // Fall through to stub if chunk assembly fails.
+            : expectedIds.length && allChunks.some(chunk => typeof chunk.id === 'string')
+              ? []
+              : allChunks;
+        const reportedTotals = new Set(
+          matched
+            .map(chunk => chunk.totalParts)
+            .filter((total): total is number => typeof total === 'number' && Number.isInteger(total) && total > 0),
+        );
+        const inferredTotal = reportedTotals.size === 1 ? [...reportedTotals][0] : undefined;
+        const expectedTotal = expectedIds.length || inferredTotal || 0;
+        if (expectedTotal > 0) {
+          const byIndex = new Map<number, string>();
+          for (const chunk of matched) {
+            if (chunk.partIndex < 0 || chunk.partIndex >= expectedTotal) continue;
+            if (!byIndex.has(chunk.partIndex)) byIndex.set(chunk.partIndex, chunk.payload);
+          }
+          if (byIndex.size === expectedTotal) {
+            const payloads: string[] = [];
+            let complete = true;
+            for (let i = 0; i < expectedTotal; i++) {
+              const part = byIndex.get(i);
+              if (part === undefined) {
+                complete = false;
+                break;
+              }
+              payloads.push(part);
+            }
+            if (complete) {
+              try {
+                const parsed = JSON.parse(payloads.join('')) as Record<string, unknown>;
+                output.push({
+                  ...parsed,
+                  ...(typeof row.id === 'string' ? { id: row.id } : {}),
+                  ...(row.pendingSync === true ? { pendingSync: true } : {}),
+                } as AnyTraceRecord);
+                continue;
+              } catch {
+                // Fall through to stub if chunk assembly fails.
+              }
+            }
           }
         }
       }

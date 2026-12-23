@@ -16,7 +16,7 @@
 
 .voice-mode-trigger:hover:not(:disabled) {
   background: var(--accent);
-  color: #fff;
+  color: var(--on-accent);
   transform: translateY(-1px) scale(1.04);
   box-shadow: 0 8px 18px -8px rgba(var(--accent-shadow), .7);
 }
@@ -39,7 +39,7 @@
 
 .message.is-speaking .message-avatar {
   border-radius: 50%;
-  box-shadow: 0 0 0 3px var(--amber-soft), 0 0 0 5px rgba(255, 182, 39, .22);
+  box-shadow: 0 0 0 3px var(--amber-soft), 0 0 0 5px var(--glow-gold);
   transition: box-shadow .25s ease;
 }
 
@@ -100,7 +100,7 @@
   align-items: center;
   justify-content: center;
   padding: 18px;
-  background: rgba(16, 18, 34, .56);
+  background: rgba(var(--shadow-ink), .56);
   backdrop-filter: blur(18px);
   -webkit-backdrop-filter: blur(18px);
   animation: voice-fade-in .2s ease-out;
@@ -638,7 +638,7 @@
   height: 64px;
   border-radius: 50%;
   background: var(--accent-gradient);
-  color: #fff;
+  color: var(--on-accent);
   box-shadow: 0 12px 28px -10px rgba(var(--accent-shadow), .75);
   transition: transform .22s var(--spring), filter .15s, background .2s ease, color .2s ease, border-color .2s ease, box-shadow .2s ease;
 }
@@ -686,18 +686,6 @@
   border: 0;
   color: var(--surface);
   box-shadow: 0 10px 24px -12px rgba(var(--shadow-ink), .45);
-}
-
-.sr-only {
-  position: absolute;
-  width: 1px;
-  height: 1px;
-  padding: 0;
-  margin: -1px;
-  overflow: hidden;
-  clip: rect(0, 0, 0, 0);
-  white-space: nowrap;
-  border: 0;
 }
 
 .settings-voice-row {

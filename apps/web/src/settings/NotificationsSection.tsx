@@ -229,7 +229,7 @@ export function NotificationsSection({
                         setPushBusy(true);
                         setPushError('');
                         try {
-                          await unsubscribePushDevice(sub.id, sub.endpointHost);
+                          await unsubscribePushDevice(sub.id);
                           if (!isSameOwner()) return;
                           setPushSubs(prev => prev.filter(s => s.id !== sub.id));
                         } catch (err) {

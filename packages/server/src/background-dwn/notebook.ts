@@ -15,6 +15,7 @@ import { executeOutboxWrite, writeBinaryRecord } from './outbox.js';
 import { BackgroundDwnError, digest, remoteError, type OutboxContext } from './types.js';
 
 const PAGE_CONTEXT_ID_RE = /^[a-zA-Z0-9]+\/[a-zA-Z0-9]+$/;
+const MAX_NOTEBOOK_DELTA_PAGES = 200;
 
 class NotebookNoopError extends Error {
   constructor(
@@ -28,11 +29,20 @@ class NotebookNoopError extends Error {
 async function readNotebookDeltas(
   enbox: Enbox,
   pageContextId: string,
-  options: { unsentOnRefusal?: boolean } = {},
+  options: { unsentOnRefusal?: boolean; maxPages?: number } = {},
 ): Promise<NotebookDeltaRecord[]> {
+  const maxPages = options.maxPages ?? MAX_NOTEBOOK_DELTA_PAGES;
   const deltas: NotebookDeltaRecord[] = [];
+  const seenCursors = new Set<string>();
   let cursor: unknown;
-  for (let page = 0; page < 10; page++) {
+  for (let page = 0; ; page++) {
+    if (page >= maxPages) {
+      throw new BackgroundDwnError(
+        'This notebook page has too many unsquashed edits to load safely.',
+        'NOTEBOOK_DELTA_LIMIT_EXCEEDED',
+        422,
+      );
+    }
     const result = await enbox.dwn.records.query({
       from: enbox.connectedDid,
       filter: { module: NOTEBOOK_PROTOCOL_URI, modulePath: 'notebook/page/delta', contextId: pageContextId },
@@ -57,6 +67,15 @@ async function readNotebookDeltas(
       });
     }
     if (!result.cursor || !result.records?.length) break;
+    const cursorKey = JSON.stringify(result.cursor);
+    if (seenCursors.has(cursorKey)) {
+      throw new BackgroundDwnError(
+        'The DWN returned a stalled pagination cursor while reading this notebook page.',
+        'NOTEBOOK_PAGINATION_STALLED',
+        502,
+      );
+    }
+    seenCursors.add(cursorKey);
     cursor = result.cursor;
   }
   return deltas;

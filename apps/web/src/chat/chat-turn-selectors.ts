@@ -142,7 +142,7 @@ export function deriveChatTurnState({
     failedTurn,
   );
   // What the user last asked in this chat: the "why" on a wallet approval the turn needs.
-  const lastAsked = [...messages]
+  const lastAsked = [...shownMessages]
     .reverse()
     .find(message => message.role === 'user')
     ?.content.trim();

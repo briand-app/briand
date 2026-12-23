@@ -8,10 +8,10 @@
  * - Connector SPIFFE IDs: `spiffe://enbox.id/owner/<hash>/connector/<clientId>`
  */
 
-export const SPIFFE_TRUST_DOMAIN = 'enbox.id';
+const SPIFFE_TRUST_DOMAIN = 'enbox.id';
 
-export const WORKLOAD_KINDS = ['worker', 'coordinator', 'connector'] as const;
-export type WorkloadKind = (typeof WORKLOAD_KINDS)[number];
+const WORKLOAD_KINDS = ['worker', 'coordinator', 'connector'] as const;
+type WorkloadKind = (typeof WORKLOAD_KINDS)[number];
 export const ACTOR_ORIGIN_CLASSES = ['user', 'tool', 'external', 'agent'] as const;
 export type ActorOriginClass = (typeof ACTOR_ORIGIN_CLASSES)[number];
 export type ConnectorMemoryScope = 'fact' | 'preference' | 'decision' | 'constraint' | 'session' | '*';
@@ -24,7 +24,7 @@ export const DEFAULT_CONNECTOR_MEMORY_SCOPES: readonly ConnectorMemoryScope[] = 
   'session',
 ];
 
-export const CONNECTOR_CLIENT_ID_PATTERN = /^[a-z0-9][a-z0-9._-]{0,63}$/;
+const CONNECTOR_CLIENT_ID_PATTERN = /^[a-z0-9][a-z0-9._-]{0,63}$/;
 
 export interface SpiffeActorProvenance {
   spiffeId: string;
@@ -33,7 +33,6 @@ export interface SpiffeActorProvenance {
   parentSpiffeId?: string;
   registrationEntryId?: string;
   grantGeneration?: number;
-  svidId?: string;
   clientId?: string;
   displayName?: string;
   verifiedOrigin?: string;

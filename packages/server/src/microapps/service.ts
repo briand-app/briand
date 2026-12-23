@@ -167,10 +167,15 @@ export class MicroAppService {
     if (!version) return undefined;
     const directory = await this.workspace.capture.directory(ownerDid);
     const byUri = new Map(directory.map(item => [item.bundle.definition.module, item.bundle]));
+    const snapshotByUri = new Map<string, PersonalAppBinding['schemaSnapshot']>();
+    for (const binding of version.manifest.bindings) {
+      if (binding.schemaSnapshot) snapshotByUri.set(binding.module, binding.schemaSnapshot);
+    }
     const modules: RuntimeModuleBundle[] = [];
-    const addModule = (uri: string, snapshot?: PersonalAppBinding['schemaSnapshot']) => {
+    const addModule = (uri: string) => {
       if (modules.some(bundle => bundle.definition.module === uri)) return;
       const live = byUri.get(uri) ?? (uri === FILES_PROTOCOL_URI ? findModule('files')?.bundle : undefined);
+      const snapshot = snapshotByUri.get(uri);
       const bundle: ProtocolBundle | undefined = snapshot
         ? {
             id: live?.id ?? uri.split('/').filter(Boolean).at(-2) ?? 'module',
@@ -186,7 +191,7 @@ export class MicroAppService {
       for (const dependency of Object.values(bundle.definition.uses ?? {})) addModule(dependency);
     };
     for (const binding of version.manifest.bindings) {
-      addModule(binding.module, binding.schemaSnapshot);
+      addModule(binding.module);
     }
     const zip = await buildSourceZip({
       manifest: portableManifest(version.manifest),

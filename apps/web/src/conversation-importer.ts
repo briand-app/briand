@@ -65,9 +65,18 @@ function isImportActive(expectedOwner: string, signal?: AbortSignal): boolean {
   return snap.phase === 'connected' && snap.did === expectedOwner;
 }
 
-export async function upsertExternalConversationToDwn(
+interface ImportBatchContext {
+  importMap: Record<string, ImportedConversationMapEntry>;
+  existingConvs: Array<Conversation & { id: string }>;
+  messagesByConvId: Map<string, Message[]>;
+  crdtAuthorized?: boolean;
+  dirtyMap: boolean;
+}
+
+async function upsertExternalConversationInternal(
   input: ExternalConversationInput,
   options?: ConversationImportOptions,
+  batch?: ImportBatchContext,
 ): Promise<{
   conversationId: string;
   created: boolean;
@@ -87,15 +96,19 @@ export async function upsertExternalConversationToDwn(
 
   const mapKey = `${input.source}:${input.externalId}`;
   const importMap =
+    batch?.importMap ??
     (await browserData
       .readLocalState<Record<string, ImportedConversationMapEntry>>(owner, IMPORT_MAP_STATE_KEY)
-      .catch(() => undefined)) ?? {};
+      .catch(() => undefined)) ??
+    {};
   if (!isImportActive(owner, options?.signal)) return null;
 
   const formattedTitle = formatSourcePrefix(input.source, input.title);
-  const existingConvs = (await browserData.list('conversation', owner).catch(() => [])) as unknown as Array<
-    Conversation & { id: string }
-  >;
+  const existingConvs =
+    batch?.existingConvs ??
+    ((await browserData.list('conversation', owner).catch(() => [])) as unknown as Array<
+      Conversation & { id: string }
+    >);
   if (!isImportActive(owner, options?.signal)) return null;
   let targetConv: (Conversation & { id: string }) | undefined;
 
@@ -130,14 +143,24 @@ export async function upsertExternalConversationToDwn(
       owner,
     );
     created = true;
+    if (batch) {
+      batch.existingConvs.push(targetConv);
+      batch.messagesByConvId.set(targetConv.id, []);
+    }
   }
 
   if (!isImportActive(owner, options?.signal)) return null;
-  const allExistingMessages = (await browserData.list('message', owner).catch(() => [])) as unknown as Message[];
-  if (!isImportActive(owner, options?.signal)) return null;
-  const convMessages = allExistingMessages
-    .filter(m => m.conversationId === targetConv!.id)
-    .sort((a, b) => String(a.createdAt).localeCompare(String(b.createdAt)) || a.id.localeCompare(b.id));
+  let convMessages: Message[];
+  if (batch) {
+    convMessages = batch.messagesByConvId.get(targetConv.id) ?? [];
+    if (!batch.messagesByConvId.has(targetConv.id)) batch.messagesByConvId.set(targetConv.id, convMessages);
+  } else {
+    const allExistingMessages = (await browserData.list('message', owner).catch(() => [])) as unknown as Message[];
+    if (!isImportActive(owner, options?.signal)) return null;
+    convMessages = allExistingMessages
+      .filter(m => m.conversationId === targetConv!.id)
+      .sort((a, b) => String(a.createdAt).localeCompare(String(b.createdAt)) || a.id.localeCompare(b.id));
+  }
 
   const existingSignatures = new Set(convMessages.map(m => `${m.role}\0${m.content.trim()}`));
 
@@ -174,7 +197,10 @@ export async function upsertExternalConversationToDwn(
     }
     if (!isImportActive(owner, options?.signal)) return null;
     try {
-      if (await browserConversationCrdt.authorized(owner)) {
+      const canCrdt = batch
+        ? (batch.crdtAuthorized ??= await browserConversationCrdt.authorized(owner).catch(() => false))
+        : await browserConversationCrdt.authorized(owner);
+      if (canCrdt) {
         if (!isImportActive(owner, options?.signal)) return null;
         await browserConversationCrdt.adopt(owner, targetConv, convMessages);
       }
@@ -192,7 +218,11 @@ export async function upsertExternalConversationToDwn(
     messageCount: convMessages.length,
     updatedAt: convUpdatedAt,
   };
-  await browserData.writeLocalState(owner, IMPORT_MAP_STATE_KEY, importMap).catch(() => undefined);
+  if (batch) {
+    batch.dirtyMap = true;
+  } else {
+    await browserData.writeLocalState(owner, IMPORT_MAP_STATE_KEY, importMap).catch(() => undefined);
+  }
 
   return {
     conversationId: targetConv.id,
@@ -200,6 +230,18 @@ export async function upsertExternalConversationToDwn(
     addedMessages,
     totalMessages: convMessages.length,
   };
+}
+
+export async function upsertExternalConversationToDwn(
+  input: ExternalConversationInput,
+  options?: ConversationImportOptions,
+): Promise<{
+  conversationId: string;
+  created: boolean;
+  addedMessages: number;
+  totalMessages: number;
+} | null> {
+  return upsertExternalConversationInternal(input, options);
 }
 
 export async function importExternalConversationsBatch(
@@ -223,43 +265,87 @@ export async function importExternalConversationsBatch(
     };
   }
 
+  if (conversations.length === 0) {
+    return { importedConversations: 0, updatedConversations: 0, addedMessages: 0 };
+  }
+
+  // Preload conversations, messages, and import map once for the whole batch (O(1) DWN scans).
+  const [rawImportMap, rawExistingConvs, rawAllMessages] = await Promise.all([
+    browserData
+      .readLocalState<Record<string, ImportedConversationMapEntry>>(expectedOwner, IMPORT_MAP_STATE_KEY)
+      .catch(() => undefined),
+    browserData.list('conversation', expectedOwner).catch(() => []),
+    browserData.list('message', expectedOwner).catch(() => []),
+  ]);
+  if (!isImportActive(expectedOwner, options?.signal)) {
+    return { importedConversations: 0, updatedConversations: 0, addedMessages: 0, aborted: true };
+  }
+
+  const messagesByConvId = new Map<string, Message[]>();
+  for (const msg of rawAllMessages as unknown as Message[]) {
+    if (!msg?.conversationId) continue;
+    const list = messagesByConvId.get(msg.conversationId);
+    if (list) list.push(msg);
+    else messagesByConvId.set(msg.conversationId, [msg]);
+  }
+  for (const list of messagesByConvId.values()) {
+    list.sort((a, b) => String(a.createdAt).localeCompare(String(b.createdAt)) || a.id.localeCompare(b.id));
+  }
+
+  const batch: ImportBatchContext = {
+    importMap: rawImportMap ?? {},
+    existingConvs: [...(rawExistingConvs as unknown as Array<Conversation & { id: string }>)],
+    messagesByConvId,
+    dirtyMap: false,
+  };
+
   let importedConversations = 0;
   let updatedConversations = 0;
   let addedMessages = 0;
   let lastConversationId: string | undefined;
   let aborted = false;
 
-  for (let i = 0; i < conversations.length; i += 1) {
-    if (!isImportActive(expectedOwner, options?.signal)) {
-      aborted = true;
-      break;
-    }
-    const item = conversations[i]!;
-    onProgress?.(i + 1, conversations.length, item.title);
-    let res: Awaited<ReturnType<typeof upsertExternalConversationToDwn>>;
-    try {
-      res = await upsertExternalConversationToDwn(item, {
-        signal: options?.signal,
-        expectedOwner,
-      });
-    } catch (error) {
+  try {
+    for (let i = 0; i < conversations.length; i += 1) {
       if (!isImportActive(expectedOwner, options?.signal)) {
         aborted = true;
         break;
       }
-      throw error;
-    }
-    if (!res) {
-      if (!isImportActive(expectedOwner, options?.signal)) {
-        aborted = true;
-        break;
+      const item = conversations[i]!;
+      onProgress?.(i + 1, conversations.length, item.title);
+      let res: Awaited<ReturnType<typeof upsertExternalConversationInternal>>;
+      try {
+        res = await upsertExternalConversationInternal(
+          item,
+          {
+            signal: options?.signal,
+            expectedOwner,
+          },
+          batch,
+        );
+      } catch (error) {
+        if (!isImportActive(expectedOwner, options?.signal)) {
+          aborted = true;
+          break;
+        }
+        throw error;
       }
-      continue;
+      if (!res) {
+        if (!isImportActive(expectedOwner, options?.signal)) {
+          aborted = true;
+          break;
+        }
+        continue;
+      }
+      lastConversationId = res.conversationId;
+      if (res.created) importedConversations += 1;
+      else if (res.addedMessages > 0) updatedConversations += 1;
+      addedMessages += res.addedMessages;
     }
-    lastConversationId = res.conversationId;
-    if (res.created) importedConversations += 1;
-    else if (res.addedMessages > 0) updatedConversations += 1;
-    addedMessages += res.addedMessages;
+  } finally {
+    if (batch.dirtyMap && isImportActive(expectedOwner)) {
+      await browserData.writeLocalState(expectedOwner, IMPORT_MAP_STATE_KEY, batch.importMap).catch(() => undefined);
+    }
   }
 
   if ((importedConversations > 0 || updatedConversations > 0) && isImportActive(expectedOwner, options?.signal)) {

@@ -5,12 +5,13 @@ import { join } from 'node:path';
 import test from 'node:test';
 import { BRIAND_PROTOCOL_URI } from '@briand/shared/briand-protocol';
 import { BackgroundJobLedger } from './background-jobs.js';
-import { BackgroundJobRunner } from './background-job-runner.js';
+import { BackgroundJobRunner, JobExecutionError } from './background-job-runner.js';
 import type { BackgroundWorkspace } from './background-workspace.js';
 import { requestedRoutineDelete, requestedRoutineSave } from './chat/intent.js';
 import { buildRoutineTools } from './chat/tools/routines.js';
 import type { ChatTurnContext } from './chat/types.js';
 import type { CloudCoordinator } from './cloud-coordinator.js';
+import { computeAnchoredRoutineRunMs } from './jobs/schedules.js';
 import { RoutineService } from './routine-service.js';
 import {
   createStubInference,
@@ -519,5 +520,207 @@ test('Finding #4: real routine_save handler rejects read/one-time briefing queri
     assert.equal(res.result.status, 'updated', `expected updated for: ${updatePrompt}`);
     assert.equal(res.createCount, 0);
     assert.equal(res.updateCount, 1);
+  }
+});
+
+test('P2 regressions: routine tools timeZone fallback & JobExecutionError handling, custom modules + credential leak filtering, and weekly anchor stability', async () => {
+  const owner = 'did:dht:routine-p2-owner';
+
+  // 1. routine_save falls back to ctx.input.timeZone on invalid args.timeZone and surfaces JobExecutionError cleanly
+  let receivedTz: string | undefined;
+  let throwErr = false;
+  const mockCtx = {
+    owner,
+    input: {
+      text: 'Brief me every morning at 8am and delete my old routine if needed.',
+      conversationKey: 'conv-rt-p2-0001',
+      timeZone: 'America/New_York',
+    },
+    state: { appliedSteerings: [] },
+    context: { lease: { job: { origin: { channel: 'chat' } } } },
+    workspace: {
+      routines: {
+        list: () => ({ routines: [], briefings: [], unreadCount: 0 }),
+        create: (_owner: string, input: { timeZone?: string }) => {
+          if (throwErr) throw new JobExecutionError('ROUTINE_LIMIT', 'You can keep up to 10 routines.', false);
+          receivedTz = input.timeZone;
+          return { id: 'rt-tz-1', ...input };
+        },
+        update: () => {
+          throw new JobExecutionError('ROUTINE_NOT_FOUND', 'Routine not found.', false);
+        },
+        delete: () => {
+          throw new JobExecutionError('ROUTINE_DELETE_FAILED', 'Cannot delete routine right now.', false);
+        },
+      },
+    },
+  } as unknown as ChatTurnContext;
+
+  const tools = buildRoutineTools(mockCtx);
+  const saveTool = tools.find(t => t.definition.function.name === 'routine_save')!;
+  const delTool = tools.find(t => t.definition.function.name === 'routine_delete')!;
+  const execCtx = { signal: new AbortController().signal, callId: 'call-p2' };
+
+  const tzRes = await saveTool.execute(
+    {
+      name: 'Morning brief',
+      kind: 'briefing',
+      prompt: 'Summarize my schedule.',
+      cadence: 'daily',
+      hourLocal: 8,
+      timeZone: 'Mars/Olympus',
+    },
+    execCtx,
+  );
+  assert.equal((tzRes.result as { status: string }).status, 'created');
+  assert.equal(receivedTz, 'America/New_York', 'invalid args.timeZone falls back to ctx.input.timeZone');
+
+  throwErr = true;
+  const limitRes = await saveTool.execute(
+    {
+      name: 'Overflow brief',
+      kind: 'briefing',
+      prompt: 'Summarize my schedule.',
+      cadence: 'daily',
+    },
+    execCtx,
+  );
+  assert.deepEqual(limitRes.result, {
+    status: 'error',
+    code: 'ROUTINE_LIMIT',
+    message: 'You can keep up to 10 routines.',
+  });
+
+  const delErrRes = await delTool.execute({ routineId: 'rt-1' }, execCtx);
+  assert.deepEqual(delErrRes.result, {
+    status: 'error',
+    code: 'ROUTINE_DELETE_FAILED',
+    message: 'Cannot delete routine right now.',
+  });
+
+  // 2. Shared snapshot reader: RoutineService includes custom/imported modules via capture.directory() AND strips credential-leaking records
+  const CUSTOM_URI = 'https://custom.example/modules/plants/v1';
+  const dir = mkdtempSync(join(tmpdir(), 'briand-routine-p2-'));
+  let nowMs = Date.parse('2026-03-02T14:00:00Z'); // Monday 09:00 America/New_York (EST, UTC-5)
+  const jobs = new BackgroundJobLedger({ path: join(dir, 'jobs.sqlite'), secret: SECRET, now: () => nowMs });
+  const runner = new BackgroundJobRunner(jobs);
+  let capturedPrompt = '';
+
+  const customDirEntry = {
+    bundle: {
+      id: 'custom-plants',
+      label: 'Houseplants',
+      version: '1.0.0',
+      definition: {
+        module: CUSTOM_URI,
+        published: false,
+        types: {
+          plant: {
+            schema: `${CUSTOM_URI}/schemas/plant`,
+            dataFormats: ['application/json'],
+            encryptionRequired: true,
+          },
+        },
+        structure: { plant: {} },
+      },
+      schemas: {
+        [`${CUSTOM_URI}/schemas/plant`]: {
+          type: 'object',
+          properties: { name: { type: 'string' }, note: { type: 'string' } },
+        },
+      },
+    },
+  };
+
+  const fakeWorkspace = {
+    coordinator: { jobs, jobRunner: runner } as unknown as CloudCoordinator,
+    inference: createStubInference({
+      model: 'routine-p2-model',
+      generate: async req => {
+        capturedPrompt = req.prompt;
+        return generateResult(
+          JSON.stringify({
+            triggered: true,
+            headline: 'Plant check',
+            summary: 'Water Monstera.',
+            markdown: 'Water it.',
+          }),
+        );
+      },
+    }),
+    listingChanges: { emit() {} },
+    capture: {
+      directory: async () => [customDirEntry],
+      records: async (_owner: string, module: string, path: string) => {
+        if (module === CUSTOM_URI && path === 'plant') {
+          return [
+            { id: 'p-clean', data: { name: 'Monstera deliciosa', note: 'Water every Tuesday' } },
+            {
+              id: 'p-leaked',
+              data: { name: 'Secret Plant', note: 'sk-proj-1234567890abcdefghijklmnopqrstuvwxyz123456' },
+            },
+          ];
+        }
+        return [];
+      },
+    },
+    data: async () => ({ modules: [CUSTOM_URI] }),
+  } as unknown as BackgroundWorkspace;
+
+  const service = new RoutineService(fakeWorkspace, { now: () => nowMs });
+  try {
+    const routine = service.create(owner, {
+      name: 'Weekly plant brief',
+      kind: 'briefing',
+      prompt: 'Summarize my houseplants.',
+      cadence: 'weekly',
+      hourLocal: 8,
+      timeZone: 'America/New_York',
+      modules: [CUSTOM_URI],
+    });
+    const jCustom = jobs.enqueue({
+      ownerDid: owner,
+      kind: 'routine.run',
+      title: routine.name,
+      input: { trigger: 'manual', routineId: routine.id },
+      idempotencyKey: 'rt-p2-custom',
+    });
+    const lCustom = jobs.claim(30_000, ['routine.run'])!;
+    assert.equal(lCustom.job.id, jCustom.id);
+    await service.run(lCustom.input, {
+      lease: lCustom,
+      signal: new AbortController().signal,
+      assertActive() {},
+      checkpoint() {},
+    });
+    assert.match(capturedPrompt, /Monstera deliciosa/, 'custom/imported module records must be read by routines');
+    assert.doesNotMatch(capturedPrompt, /sk-proj-/, 'credential-leaking values must be filtered from routine prompts');
+
+    // 3. Weekly schedule anchor stays pinned to Monday 08:00 America/New_York across DST spring-forward (2026-03-08) AND late runs!
+    const initialSchedule = jobs.listSchedules(owner)[0]!;
+    // Created Mon 2026-03-02 09:00 EST -> first weekly run is Mon 2026-03-09 08:00 EDT (12:00Z, after DST spring-forward!)
+    assert.equal(initialSchedule.nextRunAt, '2026-03-09T12:00:00.000Z');
+    // Simulate late tick 2 days late (Wed 2026-03-11 15:00Z): next run MUST still stay anchored on Monday 2026-03-16 08:00 EDT (12:00Z), NOT drift to Wednesday!
+    nowMs = Date.parse('2026-03-11T15:00:00Z');
+    const enqueued = jobs.enqueueDueSchedules();
+    assert.equal(enqueued, 1);
+    const afterLateRun = jobs.listSchedules(owner)[0]!;
+    assert.equal(
+      afterLateRun.nextRunAt,
+      '2026-03-16T12:00:00.000Z',
+      'weekly schedule must preserve Monday local weekday anchor after a late run and DST change',
+    );
+    // Direct helper check: editing hourLocal on Wednesday still preserves the Monday anchor!
+    const editedNext = computeAnchoredRoutineRunMs({
+      cadence: 'weekly',
+      hourLocal: 9,
+      timeZone: 'America/New_York',
+      nowMs: Date.parse('2026-03-11T15:00:00Z'),
+      anchorMs: Date.parse('2026-03-16T12:00:00.000Z'),
+    });
+    assert.equal(new Date(editedNext).toISOString(), '2026-03-16T13:00:00.000Z');
+  } finally {
+    jobs.close();
+    rmSync(dir, { recursive: true, force: true });
   }
 });

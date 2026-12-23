@@ -1,11 +1,8 @@
 import assert from 'node:assert/strict';
 import test from 'node:test';
 import vm from 'node:vm';
-import {
-  READ_ONLY_CONSENT_OAUTH_SCOPES,
-  renderOAuthAuthorizeHtml,
-  renderOAuthUpgradeConfirmHtml,
-} from './mcp/oauth-consent-pages.js';
+import { renderOAuthAuthorizeHtml, renderOAuthUpgradeConfirmHtml } from './mcp/consent/pages.js';
+import { READ_ONLY_CONSENT_OAUTH_SCOPES } from './mcp/consent/scopes.js';
 
 const BASE_AUTHORIZE = {
   transactionId: 'wtx_test123',
@@ -152,4 +149,129 @@ test('renderOAuthUpgradeConfirmHtml renders zero scripts, clear what-is-changing
     existingMemoryScopes: ['fact'],
   });
   assert.match(csrfUpgradeHtml, /<input type="hidden" name="consent_csrf" value="csrf-token-val-1234567890" \/>/);
+});
+
+test('authorize script coalesces overlapping /status polls via pollInFlight and updates consent_mode on applyUpgradePrefill', async () => {
+  const html = renderOAuthAuthorizeHtml({
+    ...BASE_AUTHORIZE,
+    walletOrigin: 'https://wallet.enbox.id',
+  });
+  const scriptMatch = html.match(/<script nonce="[^"]+">([\s\S]*?)<\/script>/);
+  assert.ok(scriptMatch?.[1], 'inline authorize script must be present');
+  const scriptBody = scriptMatch[1];
+
+  let intervalCb: (() => void) | undefined;
+  let fetchCalls = 0;
+  let resolveFetch!: (val: unknown) => void;
+  let fetchPromise = new Promise(resolve => {
+    resolveFetch = resolve;
+  });
+
+  const consentModeInput = { name: 'consent_mode', value: 'initial' };
+  const scopeBoxes = [
+    { name: 'approved_scopes', value: 'memory:read', checked: true },
+    { name: 'approved_scopes', value: 'apps:publish', checked: false },
+  ];
+  const memBoxes = [
+    { name: 'allowed_memory_scopes', value: 'fact', checked: true },
+    { name: 'allowed_memory_scopes', value: 'preference', checked: true },
+  ];
+  const makeNode = (id: string) => ({
+    id,
+    hidden: false,
+    disabled: false,
+    open: false,
+    textContent: '',
+    className: '',
+    dataset: {} as Record<string, string>,
+    value: '0',
+    addEventListener: () => {},
+    getAttribute: () => '',
+    setAttribute: () => {},
+    appendChild: () => {},
+    submit: () => {},
+    querySelectorAll: (sel: string) =>
+      sel.includes('approved_scopes') ? scopeBoxes : sel.includes('allowed_memory_scopes') ? memBoxes : [],
+    querySelector: (sel: string) => (sel.includes('consent_mode') ? consentModeInput : null),
+  });
+  const nodes = new Map<string, ReturnType<typeof makeNode>>();
+  const getById = (id: string) => {
+    let n = nodes.get(id);
+    if (!n) {
+      n = makeNode(id);
+      nodes.set(id, n);
+    }
+    return n;
+  };
+
+  const sandbox = {
+    document: {
+      getElementById: getById,
+      querySelectorAll: () => [],
+      createElement: () => makeNode('el'),
+      createTextNode: (t: string) => ({ textContent: t }),
+    },
+    window: {
+      addEventListener: () => {},
+      removeEventListener: () => {},
+      screen: { width: 1280, height: 800 },
+    },
+    navigator: {},
+    setInterval: (fn: () => void) => {
+      intervalCb = fn;
+      return 1;
+    },
+    clearInterval: () => {},
+    setTimeout: () => 1,
+    clearTimeout: () => {},
+    encodeURIComponent,
+    fetch: () => {
+      fetchCalls += 1;
+      return fetchPromise;
+    },
+  };
+
+  vm.runInNewContext(scriptBody, sandbox);
+  assert.ok(intervalCb, 'poll interval registered');
+
+  // Overlapping ticks while first /status fetch is still pending must not start a second request.
+  intervalCb();
+  intervalCb();
+  intervalCb();
+  assert.equal(fetchCalls, 1, 'pollInFlight prevents overlapping /status polls');
+
+  // Resolve with an upgrade prefill payload -> applyUpgradePrefill updates consent_mode to upgrade_prefilled.
+  resolveFetch({
+    ok: true,
+    json: async () => ({
+      has_wallet_response: true,
+      is_upgrade: true,
+      prefill_scopes: ['memory:read', 'apps:publish'],
+      existing_memory_scopes: ['fact'],
+    }),
+  });
+  await new Promise(resolve => setTimeout(resolve, 20));
+  assert.equal(consentModeInput.value, 'upgrade_prefilled', 'applyUpgradePrefill sets consent_mode=upgrade_prefilled');
+  assert.equal(scopeBoxes[1]?.checked, true);
+  assert.equal(memBoxes[1]?.checked, false);
+
+  // Also ensure a non-ready response releases pollInFlight for the next tick.
+  fetchCalls = 0;
+  fetchPromise = Promise.resolve({
+    ok: true,
+    json: async () => ({ has_wallet_response: false, status: 'awaiting_wallet' }),
+  });
+  const html2 = renderOAuthAuthorizeHtml({ ...BASE_AUTHORIZE, walletOrigin: 'https://wallet.enbox.id' });
+  let intervalCb2: (() => void) | undefined;
+  vm.runInNewContext(html2.match(/<script nonce="[^"]+">([\s\S]*?)<\/script>/)![1], {
+    ...sandbox,
+    setInterval: (fn: () => void) => {
+      intervalCb2 = fn;
+      return 2;
+    },
+  });
+  intervalCb2!();
+  await new Promise(resolve => setTimeout(resolve, 20));
+  intervalCb2!();
+  assert.equal(fetchCalls, 2, 'pollInFlight resets after completion so subsequent ticks proceed');
 });

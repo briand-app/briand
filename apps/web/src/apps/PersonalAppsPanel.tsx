@@ -23,7 +23,7 @@ import { appLibraryStatus, describeVerification } from '../job-progress';
 import AppPreview from './AppPreview';
 import { AppBuildCard } from './ContextApp';
 import AppCreator, { draftFromApp, type AppDraft } from './AppCreator';
-import ShareAppDialog, { buildShareAppUrls, resolveShareableApp } from './ShareAppDialog';
+import ShareAppDialog, { buildShareAppUrls, useShareAppDialog } from './ShareAppDialog';
 import { mergeJobs, watchChanges } from '../change-stream';
 import { refreshSharedApps, useSharedApps } from '../workspace-stores';
 import { withApprovalReason } from '../wallet-approval';
@@ -39,7 +39,6 @@ export default function PersonalAppsPanel({
   connected: boolean;
   ownerDid?: string;
   onConnect(): void;
-  onActivity?: () => void;
   onOpenSettings?(): void;
 }) {
   const sharedApps = useSharedApps(ownerDid, connected && Boolean(ownerDid));
@@ -56,7 +55,15 @@ export default function PersonalAppsPanel({
   const [busy, setBusy] = useState('');
   const [form, setForm] = useState<AppDraft>();
   const [selected, setSelected] = useState<PersonalApp>();
-  const [sharingApp, setSharingApp] = useState<PersonalApp>();
+  const {
+    sharingApp,
+    openShare: openShareById,
+    closeShare,
+  } = useShareAppDialog(
+    ownerDid,
+    sharedApps.apps,
+    sharedApps.loaded && !sharedApps.error && !sharedApps.accessRequired,
+  );
   const [confirmDelete, setConfirmDelete] = useState<PersonalApp>();
   const [deleteError, setDeleteError] = useState('');
   const linkedApp = useRef(new URLSearchParams(location.search).get('app'));
@@ -114,28 +121,7 @@ export default function PersonalAppsPanel({
 
   useEffect(() => {
     if (!sharedApps.loaded || sharedApps.error) return;
-    setSelected(current => {
-      if (!current) return undefined;
-      const fresh = sharedApps.apps.find(item => item.appId === current.appId);
-      if (!fresh) {
-        setVersions([]);
-        setPreviewVersion(undefined);
-        setPreviewError('');
-        return undefined;
-      }
-      return fresh;
-    });
-    setSharingApp(current => {
-      if (!current) return undefined;
-      const fresh = sharedApps.apps.find(item => item.appId === current.appId);
-      // Close if deleted, unpublished, or published version changed under the open dialog.
-      return fresh &&
-        fresh.publishedVersion &&
-        fresh.publishedUrl &&
-        fresh.publishedVersion === current.publishedVersion
-        ? fresh
-        : undefined;
-    });
+    setSelected(current => (current ? sharedApps.apps.find(item => item.appId === current.appId) : undefined));
     if (linkedApp.current && !sharedApps.accessRequired) {
       const requested = sharedApps.apps.find(app => app.appId === linkedApp.current);
       if (requested) setSelected(requested);
@@ -148,8 +134,8 @@ export default function PersonalAppsPanel({
     if (!ownerDid) return;
     setActionError('');
     setActionErrorCode(undefined);
-    const { app: shareable } = await resolveShareableApp(ownerDid, app.appId);
-    setSharingApp(shareable);
+    const { error: shareError } = await openShareById(app.appId);
+    if (shareError) setActionError(shareError);
   };
   useEffect(() => {
     if (!connected || !ownerDid) return;
@@ -178,9 +164,16 @@ export default function PersonalAppsPanel({
     });
   }, [refreshJobs, connected, ownerDid]);
   useEffect(() => {
-    if (!selected) return;
+    if (!selected) {
+      setVersions([]);
+      setPreviewVersion(undefined);
+      setPreviewError('');
+      return;
+    }
     let active = true;
-    void backgroundApi<{ versions: Array<Omit<PersonalAppVersion, 'source'>> }>(`/apps/${selected.appId}/versions`)
+    void backgroundApi<{ versions: Array<Omit<PersonalAppVersion, 'source'>> }>(
+      `/apps/${encodeURIComponent(selected.appId)}/versions`,
+    )
       .then(result => {
         if (active) {
           setVersions(result.versions);
@@ -229,7 +222,9 @@ export default function PersonalAppsPanel({
 
   const publish = (app: PersonalApp, versionId: string, acknowledgeUnverifiedVersionId?: string) =>
     action('publish', async () => {
-      await browserBackground.ensureReady([APPS_PROTOCOL_URI], 'write');
+      await withApprovalReason({ purpose: `Publish “${app.name}” as a live personal app.` }, () =>
+        browserBackground.ensureReady([APPS_PROTOCOL_URI], 'write'),
+      );
       if (browserData.getSnapshot().did !== ownerDid) throw new Error('The connected wallet changed.');
       const job = await browserBackground.submit('apps.publish', {
         appId: app.appId,
@@ -247,10 +242,15 @@ export default function PersonalAppsPanel({
         const enbox = await browserData.localAccess(ownerDid);
         await ensureGatewaySession(enbox, { requireManagement: true });
       }
-      const response = await fetch(apiUrl(`/background/apps/${app.appId}/versions/${versionId}/source.zip`), {
-        credentials: apiCredentials(),
-        headers: authHeaders(),
-      });
+      const response = await fetch(
+        apiUrl(
+          `/background/apps/${encodeURIComponent(app.appId)}/versions/${encodeURIComponent(versionId)}/source.zip`,
+        ),
+        {
+          credentials: apiCredentials(),
+          headers: authHeaders(),
+        },
+      );
       if (!response.ok) throw new Error('Source export is unavailable. Reconnect and retry.');
       const url = URL.createObjectURL(await response.blob());
       const link = document.createElement('a');
@@ -266,7 +266,9 @@ export default function PersonalAppsPanel({
   };
   const rebuildWithNewFields = (app: PersonalApp) =>
     action(`rebuild:${app.appId}`, async () => {
-      await browserBackground.ensureReady([APPS_PROTOCOL_URI], 'write');
+      await withApprovalReason({ purpose: `Rebuild “${app.name}” with updated collection fields.` }, () =>
+        browserBackground.ensureReady([APPS_PROTOCOL_URI], 'write'),
+      );
       if (browserData.getSnapshot().did !== ownerDid) throw new Error('The connected wallet changed.');
       const additiveUpdates = (app.schemaUpdates ?? []).filter(u => u.compatibility === 'additive');
       const updatedNames = additiveUpdates.map(u => u.label).join(', ');
@@ -293,7 +295,7 @@ export default function PersonalAppsPanel({
       await backgroundApi(`/apps/${encodeURIComponent(app.appId)}`, { method: 'DELETE' });
       setConfirmDelete(undefined);
       if (selected?.appId === app.appId) closePreview();
-      if (sharingApp?.appId === app.appId) setSharingApp(undefined);
+      if (sharingApp?.appId === app.appId) closeShare();
       await refresh();
     } catch (error) {
       setDeleteError(errorText(error));
@@ -361,7 +363,13 @@ export default function PersonalAppsPanel({
             <button
               className="button secondary"
               disabled={!!busy}
-              onClick={() => void action('read', () => browserBackground.ensureReady([APPS_PROTOCOL_URI], 'read'))}
+              onClick={() =>
+                void action('read', () =>
+                  withApprovalReason({ purpose: 'View your saved personal apps.' }, () =>
+                    browserBackground.ensureReady([APPS_PROTOCOL_URI], 'read'),
+                  ),
+                )
+              }
             >
               Open saved apps
             </button>
@@ -722,7 +730,7 @@ export default function PersonalAppsPanel({
               sharingApp.currentVersion &&
               sharingApp.publishedVersion !== sharingApp.currentVersion,
           )}
-          onClose={() => setSharingApp(undefined)}
+          onClose={closeShare}
         />
       )}
       {confirmDelete && (

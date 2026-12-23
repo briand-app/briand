@@ -86,11 +86,7 @@ export async function cancelJob(jobId: string): Promise<BackgroundJob> {
   return reply.job;
 }
 
-export async function approveJobAccess(
-  job: BackgroundJob,
-  reason?: ApprovalReason,
-  options?: { keepPendingOnDeny?: boolean },
-): Promise<BackgroundJob> {
+export async function approveJobAccess(job: BackgroundJob, reason?: ApprovalReason): Promise<BackgroundJob> {
   const permission = jobPermission(job);
   if (!permission) throw new Error('This access request is no longer available.');
   const owner = browserData.getSnapshot().did;
@@ -100,14 +96,13 @@ export async function approveJobAccess(
       reason ??
       (permission.connectorName
         ? { purpose: `${permission.connectorName} asked to use this through Briand.` }
-        : undefined);
+        : { purpose: `Continue “${job.title}”.` });
     await withApprovalReason(why, () =>
       browserBackground.authorize(permission.modules, true, permission.moduleAccess ?? permission.access),
     );
   } catch (error) {
     // Closing or clicking "Not now" in the wallet dialog pauses rather than destroying the turn.
     if (browserData.getSnapshot().did === owner && isConnectCancelledError(error)) {
-      if (options?.keepPendingOnDeny) return job;
       throw new Error('Wallet approval wasn’t completed. You can try again when ready or cancel the request.');
     }
     throw error;

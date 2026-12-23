@@ -25,11 +25,6 @@ type SettledBuildSavesVerdict =
   | { outcome: 'skipped_dismissed' }
   | { outcome: 'blocked_missing_modules'; missingModules: string[]; failureReason: string };
 
-/** Returns all turn save entries. */
-export function getNonProposalSaveEntries(state: Pick<ChatCheckpoint, 'saves'>): Array<[string, ChatSaveEntry]> {
-  return Object.entries(state.saves ?? {});
-}
-
 /** Collects every distinct module URI referenced by a save entry's candidates or outcome records. */
 function saveEntryModules(save: Pick<ChatSaveEntry, 'input' | 'outcome'>): string[] {
   const fromCandidates = (save.input.candidates ?? [])
@@ -82,13 +77,13 @@ export function summarizeSaveKeys(state: Pick<ChatCheckpoint, 'saves'>, keys: re
   };
 }
 
-/** Finds non-proposal save keys relevant to an app build's explicit modules (or all turn saves if omitted). */
+/** Finds save keys relevant to an app build's explicit modules (or all turn saves if omitted). */
 export function findRelevantSaveKeys(
   state: Pick<ChatCheckpoint, 'saves'>,
   explicitModules?: readonly string[],
   existingKeys?: readonly string[],
 ): string[] {
-  const entries = getNonProposalSaveEntries(state);
+  const entries = Object.entries(state.saves ?? {});
   if (!entries.length) return [];
   const keys = new Set<string>((existingKeys ?? []).filter(k => Boolean(state.saves?.[k])));
   if (explicitModules?.length) {
@@ -121,10 +116,7 @@ function moduleLabelList(uris: readonly string[], dir: readonly DirectoryModule[
 
 /** True when this turn or conversation already has saved collections or prior app builds as context. */
 export async function hasAppBuildContext(ctx: ChatTurnContext): Promise<boolean> {
-  const freshCommitted = summarizeSaveKeys(
-    ctx.state,
-    getNonProposalSaveEntries(ctx.state).map(([k]) => k),
-  ).committedModules;
+  const freshCommitted = summarizeSaveKeys(ctx.state, Object.keys(ctx.state.saves ?? {})).committedModules;
   if (freshCommitted.length > 0) return true;
   const recent = await ctx.getRecentModules();
   return recent.length > 0 || ctx.hasHistoryAppBuilds;
@@ -210,14 +202,12 @@ export async function submitAppBuildIntent(
     intent.status = 'queued';
     intent.jobId = job.id;
     intent.resolvedModules = modules;
-    intent.awaitEndOfPass = undefined;
     recordQueuedApp(ctx.state, { jobId: job.id, kind: 'apps.build' });
     ctx.persist('app_queued');
     return { status: job.status, jobId: job.id };
   } catch (error) {
     if (ctx.context.signal.aborted) throw error;
     intent.status = 'failed';
-    intent.awaitEndOfPass = undefined;
     intent.failureReason = error instanceof Error ? error.message.slice(0, 300) : 'App build could not be queued.';
     ctx.persist('app_build_failed');
     return { status: 'failed', message: intent.failureReason };
@@ -291,16 +281,13 @@ export async function reconcilePendingAppBuilds(
     intent.saveKeys = relevantKeys;
     const summary = summarizeSaveKeys(ctx.state, relevantKeys);
     if (opts.attachOnly) {
-      if (relevantKeys.length > 0) intent.awaitEndOfPass = undefined;
       continue;
     }
     // Wait until every relevant save has settled.
     if (summary.pendingKeys.length > 0) {
-      intent.awaitEndOfPass = undefined;
       continue;
     }
     if (relevantKeys.length > 0) {
-      intent.awaitEndOfPass = undefined;
       const verdict = evaluateSettledBuildSaves(ctx.state, intent.explicitModules, relevantKeys, dir!);
       if (verdict.outcome === 'skipped_dismissed') {
         intent.status = 'skipped_dismissed';
@@ -316,7 +303,6 @@ export async function reconcilePendingAppBuilds(
       }
       await submitAppBuildIntent(ctx, intent, dir!, verdict.resolvedModules);
     } else if (opts.endOfPass) {
-      intent.awaitEndOfPass = undefined;
       if (intent.requiresSave) {
         intent.status = 'blocked_missing_modules';
         if (intent.explicitModules?.length) intent.missingModules = [...intent.explicitModules];

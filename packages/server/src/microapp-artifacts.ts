@@ -21,7 +21,7 @@ import {
   formatRuntimeIssuesForRepair,
   sanitizePreviewScreenshots,
   type AppRuntimeIssue,
-} from './microapp-screenshots.js';
+} from './microapps/screenshots/index.js';
 import { WorkerSandboxManager } from './worker-sandbox.js';
 import { buildStoredZip } from './zip-archive.js';
 
@@ -78,11 +78,28 @@ const identifier = (value: string) => /^[a-z0-9][a-z0-9-]{8,79}$/.test(value);
 const appVersionId = (input: AppBuildPackage, runtimeFingerprint: string, fixtureDigest: string) =>
   `v-${sha(canonicalJson({ input, runtimeFingerprint, fixtureDigest })).slice(0, 40)}`;
 
-export interface SourceExportInput {
+interface SourceExportInput {
   manifest: PersonalAppManifest;
   modules: AppBuildPackage['modules'];
   source: { tsx: string; css: string };
   fixtureDate?: string;
+}
+
+interface CoalescedBuild {
+  promise: Promise<AppArtifact>;
+  controller: AbortController;
+  callers: number;
+}
+
+async function writeArtifactAtomically(root: string, artifact: AppArtifact): Promise<void> {
+  const pending = join(root, `artifact-${randomUUID()}.tmp`);
+  try {
+    await writeFile(pending, JSON.stringify(artifact), { mode: 0o600 });
+    await rename(pending, join(root, 'artifact.json'));
+  } catch (error) {
+    await rm(pending, { force: true }).catch(() => {});
+    throw error;
+  }
 }
 
 function normalizeRuntimeModules(modules: AppBuildPackage['modules']): AppBuildPackage['modules'] {
@@ -293,7 +310,7 @@ export async function buildSourceZip(
 /** Only maintained build scripts execute, inside the existing air-gapped
  * per-account sandbox. The model supplies bounded TSX and CSS, never commands. */
 export class MicroAppArtifactStore {
-  private readonly active = new Map<string, Promise<AppArtifact>>();
+  private readonly active = new Map<string, CoalescedBuild>();
   private fingerprint?: Promise<string>;
   constructor(
     private readonly options: {
@@ -368,15 +385,70 @@ export class MicroAppArtifactStore {
     const fixtureJson = JSON.stringify(generateAppFixtures(input, anchorMs), null, 2);
     const versionId = appVersionId(input, await this.fingerprint, sha(fixtureJson));
     const key = `${input.manifest.appId}/${versionId}`;
-    const existing = this.active.get(key);
-    if (existing) return existing;
-    const promise = this.buildOnce(input, versionId, fixtureJson, buildOptions);
-    this.active.set(key, promise);
-    try {
-      return await promise;
-    } finally {
-      if (this.active.get(key) === promise) this.active.delete(key);
+    let entry = this.active.get(key);
+    if (!entry || entry.controller.signal.aborted) {
+      const controller = new AbortController();
+      const created: CoalescedBuild = {
+        controller,
+        callers: 0,
+        promise: undefined!,
+      };
+      created.promise = this.buildOnce(input, versionId, fixtureJson, {
+        timeoutMs: buildOptions?.timeoutMs,
+        signal: controller.signal,
+      }).finally(() => {
+        if (this.active.get(key) === created) this.active.delete(key);
+      });
+      created.promise.catch(() => {});
+      this.active.set(key, created);
+      entry = created;
     }
+    entry.callers += 1;
+    const callerSignal = buildOptions?.signal;
+    let released = false;
+    const releaseCaller = (aborted: boolean) => {
+      if (released) return;
+      released = true;
+      entry.callers -= 1;
+      if (aborted && entry.callers === 0) {
+        if (this.active.get(key) === entry) this.active.delete(key);
+        entry.controller.abort(callerSignal?.reason);
+      }
+    };
+    if (!callerSignal) {
+      try {
+        return await entry.promise;
+      } finally {
+        releaseCaller(false);
+      }
+    }
+    return await new Promise<AppArtifact>((resolve, reject) => {
+      const cleanup = () => {
+        callerSignal.removeEventListener('abort', onAbort);
+      };
+      const onAbort = () => {
+        cleanup();
+        releaseCaller(true);
+        reject(callerSignal.reason ?? new DOMException('The operation was aborted.', 'AbortError'));
+      };
+      if (callerSignal.aborted) {
+        onAbort();
+        return;
+      }
+      callerSignal.addEventListener('abort', onAbort, { once: true });
+      entry.promise.then(
+        value => {
+          cleanup();
+          releaseCaller(false);
+          resolve(value);
+        },
+        error => {
+          cleanup();
+          releaseCaller(false);
+          reject(error);
+        },
+      );
+    });
   }
 
   private async buildOnce(
@@ -421,30 +493,31 @@ export class MicroAppArtifactStore {
       workDir,
       vaultDir: join(buildRoot, 'vault'),
     };
-    await mkdir(join(workDir, 'src'), { recursive: true, mode: 0o700 });
-    const dependencyDir =
-      this.options.dependencyDir ?? fileURLToPath(new URL('../../../node_modules/', import.meta.url));
-    const sourceFiles = await buildSourceFiles(input, {
-      templateDir: this.options.templateDir,
-      now: this.options.now,
-      fixtureJson,
-      alreadyNormalized: true,
-    });
-    for (const [path, content] of Object.entries(sourceFiles))
-      await writeFile(join(workDir, path), content, { mode: 0o600 });
-    const buildArgs = [process.execPath, '--max-old-space-size=512', 'build.mjs'];
-    if (input.requiredWrites?.length) {
-      await writeFile(join(workDir, 'required-writes.json'), JSON.stringify(input.requiredWrites), { mode: 0o600 });
-      buildArgs.push('--check-planned-writes');
-    }
-    if (input.requireWalletUi) buildArgs.push('--check-wallet-ui');
-    await symlink(dependencyDir, join(workDir, 'node_modules'), 'dir');
     try {
+      await mkdir(join(workDir, 'src'), { recursive: true, mode: 0o700 });
+      const dependencyDir =
+        this.options.dependencyDir ?? fileURLToPath(new URL('../../../node_modules/', import.meta.url));
+      const sourceFiles = await buildSourceFiles(input, {
+        templateDir: this.options.templateDir,
+        now: this.options.now,
+        fixtureJson,
+        alreadyNormalized: true,
+      });
+      for (const [path, content] of Object.entries(sourceFiles))
+        await writeFile(join(workDir, path), content, { mode: 0o600 });
+      const buildArgs = [process.execPath, '--max-old-space-size=512', 'build.mjs'];
+      if (input.requiredWrites?.length) {
+        await writeFile(join(workDir, 'required-writes.json'), JSON.stringify(input.requiredWrites), { mode: 0o600 });
+        buildArgs.push('--check-planned-writes');
+      }
+      if (input.requireWalletUi) buildArgs.push('--check-wallet-ui');
+      await symlink(dependencyDir, join(workDir, 'node_modules'), 'dir');
       const result = await this.options.sandbox.runLotCommand(isolated, buildArgs, {
         timeoutMs: 60_000,
         maxOutputBytes: 32_000,
         strictMaxOutput: true,
         extraReadOnlyPaths: [dependencyDir],
+        signal: buildOptions?.signal,
       });
       if (result.exitCode !== 0)
         throw new MicroAppBuildError(
@@ -500,9 +573,7 @@ export class MicroAppArtifactStore {
         verification,
       };
       if (!ephemeral) {
-        const pending = join(root, `artifact-${randomUUID()}.tmp`);
-        await writeFile(pending, JSON.stringify(artifact), { mode: 0o600 });
-        await rename(pending, join(root, 'artifact.json'));
+        await writeArtifactAtomically(root, artifact);
       }
       return artifact;
     } finally {
@@ -604,7 +675,7 @@ export class MicroAppArtifactStore {
       );
     }
     const artifact = payload.artifact;
-    const storedPaths = new Set((artifact.files ?? []).map(f => f.path));
+    const storedPaths = new Set((artifact.files ?? []).map(f => (isRecord(f) ? f.path : undefined)));
     if (
       artifact.appId !== input.manifest.appId ||
       artifact.versionId !== versionId ||
@@ -620,6 +691,13 @@ export class MicroAppArtifactStore {
     }
     let remoteTotal = 0;
     for (const file of artifact.files) {
+      if (!isRecord(file) || typeof file.data !== 'string' || typeof file.path !== 'string') {
+        throw new MicroAppBuildError(
+          'Remote builder artifact failed integrity validation.',
+          'APP_ARTIFACT_CORRUPT',
+          502,
+        );
+      }
       const bytes = Buffer.from(file.data, 'base64');
       remoteTotal += bytes.length;
       if (
@@ -655,9 +733,7 @@ export class MicroAppArtifactStore {
       ...(sanitizedPreviews.length ? { previews: sanitizedPreviews } : {}),
       verification: artifactVerification,
     };
-    const pending = join(root, `artifact-${randomUUID()}.tmp`);
-    await writeFile(pending, JSON.stringify(validatedArtifact), { mode: 0o600 });
-    await rename(pending, join(root, 'artifact.json'));
+    await writeArtifactAtomically(root, validatedArtifact);
     return validatedArtifact;
   }
 
@@ -672,9 +748,14 @@ export class MicroAppArtifactStore {
         throw new MicroAppBuildError('App artifact not found.', 'APP_ARTIFACT_NOT_FOUND', 404);
       throw error;
     }
-    if (!Array.isArray(artifact.files) || artifact.appId !== appId || artifact.versionId !== versionId)
+    if (
+      !isRecord(artifact) ||
+      !Array.isArray(artifact.files) ||
+      artifact.appId !== appId ||
+      artifact.versionId !== versionId
+    )
       throw new MicroAppBuildError('Stored app artifact failed integrity validation.', 'APP_ARTIFACT_CORRUPT', 500);
-    const storedPaths = new Set(artifact.files.map(file => file.path));
+    const storedPaths = new Set(artifact.files.map(file => (isRecord(file) ? file.path : undefined)));
     const expectedFiles = acceptedStoredDistLayouts.find(
       layout =>
         artifact.files.length === layout.length &&
@@ -684,6 +765,8 @@ export class MicroAppArtifactStore {
     if (!expectedFiles)
       throw new MicroAppBuildError('Stored app artifact failed integrity validation.', 'APP_ARTIFACT_CORRUPT', 500);
     for (const file of artifact.files) {
+      if (!isRecord(file) || typeof file.data !== 'string' || typeof file.path !== 'string')
+        throw new MicroAppBuildError('Stored app artifact failed integrity validation.', 'APP_ARTIFACT_CORRUPT', 500);
       const bytes = Buffer.from(file.data, 'base64');
       if (!expectedFiles.includes(file.path) || bytes.length !== file.size || sha(bytes) !== file.sha256)
         throw new MicroAppBuildError('Stored app artifact failed integrity validation.', 'APP_ARTIFACT_CORRUPT', 500);

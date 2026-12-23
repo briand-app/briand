@@ -1,19 +1,12 @@
 import { createHash, randomUUID } from 'node:crypto';
-import {
-  detectCredentialLeak,
-  normalizeMemoryRecord,
-  scrubSecretFields,
-  type MemoryRecord,
-} from '@briand/shared/memory';
+import { detectCredentialLeak, normalizeMemoryRecord, type MemoryRecord } from '@briand/shared/memory';
 import { BRIAND_PROTOCOL_URI } from '@briand/shared/briand-protocol';
-import { captureReadablePaths, findModule, isPlatformModule } from '@briand/shared/module-directory';
+import { isPlatformModule } from '@briand/shared/module-directory';
 import { isReservedModule } from '@briand/shared/reserved-modules';
 import { isRecord } from '@briand/shared/record-schema';
-import { recordTitle } from '@briand/shared/record-display';
 import { safeWebSourceUrl, type WebSource } from '@briand/shared/web-sources';
 import {
   cadenceIntervalMs,
-  computeNextRoutineRunMs,
   MAX_ROUTINES_PER_OWNER,
   normalizeTimeZone,
   ROUTINE_CADENCES,
@@ -30,9 +23,10 @@ import type { BackgroundJob } from '@briand/shared/background-jobs';
 import { InferenceError, type InferenceTool } from './inference.js';
 import type { SafetyChecker } from './safety-classifier.js';
 import { withUsageScope } from './usage-meter.js';
-import { parseGeneratedJson, type CaptureInput } from './capture/index.js';
+import { parseGeneratedJson, readAuthorizedCollectionSnapshots, type CaptureInput } from './capture/index.js';
 import { JobExecutionError, type JobExecutionContext, type JobOutcome } from './background-job-runner.js';
 import type { BackgroundWorkspace } from './background-workspace.js';
+import { computeAnchoredRoutineRunMs } from './jobs/schedules.js';
 import type { WebPushService } from './web-push.js';
 import { isGuardedInference } from './policy.js';
 import { filterActiveOwnerMemories, hybridRecallMemories, suppressedDigestsFromPurgeRows } from './memory.js';
@@ -44,7 +38,7 @@ const MAX_ROUTINE_COLLECTIONS_CHARS = 32_000;
 const MAX_PROPOSED_RECORDS = 5;
 
 const sha256 = (value: string) => createHash('sha256').update(value).digest('hex');
-export const routineScheduleId = (ownerDid: string, routineId: string) =>
+const routineScheduleId = (ownerDid: string, routineId: string) =>
   `routine-${sha256(`${ownerDid}:${routineId}`).slice(0, 32)}`;
 
 function cleanText(value: unknown, label: string, max: number, min = 1): string {
@@ -143,13 +137,22 @@ export class RoutineService {
     };
   }
 
-  private syncSchedule(ownerDid: string, routine: RoutineDefinition): RoutineDefinition {
+  private syncSchedule(ownerDid: string, routine: RoutineDefinition, preserveAnchor = false): RoutineDefinition {
     const schedId = routineScheduleId(ownerDid, routine.id);
-    const nextRunAt = computeNextRoutineRunMs({
+    const existingSched = preserveAnchor
+      ? this.workspace.coordinator.jobs.listSchedules(ownerDid).find(item => item.id === schedId)
+      : undefined;
+    const anchorMs = preserveAnchor
+      ? existingSched
+        ? Date.parse(existingSched.nextRunAt)
+        : Date.parse(routine.createdAt)
+      : undefined;
+    const nextRunAt = computeAnchoredRoutineRunMs({
       cadence: routine.cadence,
       hourLocal: routine.hourLocal,
       timeZone: routine.timeZone,
       nowMs: this.now(),
+      ...(anchorMs && Number.isFinite(anchorMs) ? { anchorMs } : {}),
     });
     const sched = this.workspace.coordinator.jobs.upsertSchedule({
       ownerDid,
@@ -255,7 +258,7 @@ export class RoutineService {
       updatedAt: new Date(this.now()).toISOString(),
     };
     const saved = this.workspace.coordinator.jobs.upsertRoutine(ownerDid, updated);
-    const synced = this.syncSchedule(ownerDid, saved);
+    const synced = this.syncSchedule(ownerDid, saved, current.cadence === saved.cadence);
     this.emitChanged(ownerDid);
     return synced;
   }
@@ -315,7 +318,7 @@ export class RoutineService {
       rescheduled = true;
       try {
         const latest = this.workspace.coordinator.jobs.getRoutine(owner, routine.id);
-        if (latest?.enabled) this.syncSchedule(owner, latest);
+        if (latest?.enabled) this.syncSchedule(owner, latest, true);
       } catch {
         /* Best-effort reschedule during shutdown or deletion. */
       }
@@ -385,60 +388,18 @@ export class RoutineService {
           kind: m.kind,
         }));
 
-        // Read up to MAX_ROUTINE_MODULES authorized collections within a bounded context budget.
-        let targetModules: string[] = [];
-        if (routine.modules?.length) {
-          targetModules = routine.modules.slice(0, MAX_ROUTINE_MODULES);
-        } else {
-          const access = await this.workspace.data(owner, { operation: 'status' }, context);
-          targetModules = (access.modules ?? [])
-            .filter(uri => !isPlatformModule(uri) && !isReservedModule(uri))
-            .slice(0, MAX_ROUTINE_MODULES);
-        }
-
-        let collectionChars = 2;
-        for (const modUri of targetModules) {
-          if (collectionChars >= MAX_ROUTINE_COLLECTIONS_CHARS) break;
-          const found = findModule(modUri);
-          if (!found) continue;
-          const bundle = found.bundle;
-          const readablePaths = captureReadablePaths(bundle)
-            .filter(p => !p.parentPath)
-            .slice(0, 2);
-          for (const p of readablePaths) {
-            if (collectionChars >= MAX_ROUTINE_COLLECTIONS_CHARS) break;
-            try {
-              const rows = await this.workspace.capture.records(owner, modUri, p.path, context);
-              const cleanRows: Array<{ id: string; title: string; data: Record<string, unknown> }> = [];
-              const headerChars =
-                JSON.stringify({ module: modUri, label: bundle.label, path: p.path, records: [] }).length + 1;
-              let addedHeader = false;
-              for (const r of rows.slice(0, MAX_RECORDS_PER_MODULE)) {
-                const safe = scrubSecretFields(r.data);
-                const entry = {
-                  id: r.id,
-                  title: recordTitle(safe) || p.path,
-                  data: safe,
-                };
-                const entryChars = JSON.stringify(entry).length + 1 + (addedHeader ? 0 : headerChars);
-                if (collectionChars + entryChars > MAX_ROUTINE_COLLECTIONS_CHARS) break;
-                collectionChars += entryChars;
-                addedHeader = true;
-                cleanRows.push(entry);
-              }
-              if (cleanRows.length > 0) {
-                collectionSnapshots.push({
-                  module: modUri,
-                  label: bundle.label,
-                  path: p.path,
-                  records: cleanRows,
-                });
-              }
-            } catch {
-              // Skip unauthorized or unreadable paths gracefully.
-            }
-          }
-        }
+        // Read up to MAX_ROUTINE_MODULES authorized collections (including custom/imported modules)
+        // within a bounded context budget, scrubbing secret fields and credential leaks.
+        const snapshots = await readAuthorizedCollectionSnapshots(this.workspace, {
+          owner,
+          context,
+          modules: routine.modules,
+          maxModules: MAX_ROUTINE_MODULES,
+          maxPathsPerModule: 2,
+          maxRecordsPerPath: MAX_RECORDS_PER_MODULE,
+          maxTotalChars: MAX_ROUTINE_COLLECTIONS_CHARS,
+        });
+        collectionSnapshots.push(...snapshots);
       } catch (error) {
         const code = (error as { code?: string }).code ?? '';
         if (['NO_DELEGATED_SESSION', 'REVOKED', 'BACKGROUND_PERMISSION_REQUIRED'].includes(code)) {

@@ -266,7 +266,6 @@ test('MicroAppService runs multimodal visual QA on preview screenshots, self-hea
         appPlanning: 'test-visual-qa-builder',
         appCode: 'test-visual-qa-builder',
         appVisualQa: null,
-        specialist: 'test-visual-qa-builder',
         webSearch: 'test-visual-qa-builder',
       },
     };
@@ -558,7 +557,6 @@ test('MicroAppService enforces release rules: rejects broken Save, retries infra
     models: testInferenceModels({
       chat: 'test-chat',
       catalog: 'test-catalog',
-      specialist: 'test-specialist',
       webSearch: 'test-search',
       appPlanning: 'test-planner',
       appCode: 'test-coder',
@@ -809,7 +807,6 @@ test('MicroAppService recovers the exact last genuinely verified candidate (vers
     models: testInferenceModels({
       chat: 'test-chat',
       catalog: 'test-catalog',
-      specialist: 'test-specialist',
       webSearch: 'test-search',
       appPlanning: 'test-planner',
       appCode: 'test-coder',

@@ -140,7 +140,6 @@ function mountPublicMcpEndpoints(
   app.options('/mcp/tools/:toolName', handleMcpOptions);
   app.post('/mcp/tools/:toolName', http.mcpJsonMiddleware, async (req, res) => {
     const baseUrl = resolveSafeBaseUrl(oauthIssuer, req);
-    if (!http.applyMcpCorsAndCheckOrigin(req, res)) return rejectDisallowedOrigin(res);
     const controller = new AbortController();
     const onClose = () => {
       if (!res.writableEnded) controller.abort();

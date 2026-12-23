@@ -322,6 +322,9 @@ export function AppCreatorModulePicker({
         placeholder="Search collections…"
         value={query}
         onChange={event => onChangeFilter(prev => ({ ...prev, query: event.target.value }))}
+        onKeyDown={event => {
+          if (event.key === 'Enter') event.preventDefault();
+        }}
       />
       {query && (
         <button

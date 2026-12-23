@@ -384,7 +384,7 @@ function sanitizeSyncMessages(ctx: McpServerContext, rawMessages: unknown[]) {
       omittedCount += 1;
       continue;
     }
-    if (role === 'user') ctx.checkProposalTextSync(content);
+    ctx.checkProposalTextSync(content);
     const msgId = typeof rec.id === 'string' && rec.id.trim() && rec.id.length <= 160 ? rec.id.trim() : undefined;
     if (msgId) {
       if (seenIds.has(msgId)) {
@@ -417,11 +417,7 @@ function resolveSyncExternalId(
   firstMessageContent: string,
 ): string {
   const suppliedExtRaw =
-    typeof raw.externalId === 'string' && raw.externalId.trim()
-      ? raw.externalId.trim()
-      : typeof raw.sessionId === 'string' && raw.sessionId.trim()
-        ? raw.sessionId.trim()
-        : undefined;
+    typeof raw.externalId === 'string' && raw.externalId.trim() ? raw.externalId.trim() : undefined;
   if (suppliedExtRaw && suppliedExtRaw.length > 160) {
     throw new MemoryMcpError('externalId must be at most 160 characters.', 400);
   }
@@ -443,11 +439,18 @@ function resolveSyncExternalId(
     idempotencyKey: retryKey,
     payloadDigest: threadDigest,
   });
+  if (existingBinding?.conflict) {
+    throw new MemoryMcpError(
+      'This idempotencyKey was already used for a different conversation sync.',
+      409,
+      'IDEMPOTENCY_CONFLICT',
+    );
+  }
   if (existingBinding?.existingResult && typeof existingBinding.existingResult.externalId === 'string') {
     return existingBinding.existingResult.externalId;
   }
   const generated = `thread-${randomUUID()}`;
-  ctx.options.store.checkIdempotencyBatch?.({
+  const storedBinding = ctx.options.store.checkIdempotencyBatch?.({
     actorSpiffeId: entry.spiffeId,
     grantGeneration: ctx.lineage(entry),
     operation: 'conversation_sync_thread',
@@ -455,6 +458,16 @@ function resolveSyncExternalId(
     payloadDigest: threadDigest,
     result: { externalId: generated },
   });
+  if (storedBinding?.conflict) {
+    throw new MemoryMcpError(
+      'This idempotencyKey was already used for a different conversation sync.',
+      409,
+      'IDEMPOTENCY_CONFLICT',
+    );
+  }
+  if (storedBinding?.existingResult && typeof storedBinding.existingResult.externalId === 'string') {
+    return storedBinding.existingResult.externalId;
+  }
   return generated;
 }
 
@@ -473,21 +486,45 @@ async function syncConversationPayload(
   | undefined
 > {
   const workspace = ctx.options.background!;
+  if (typeof raw.title === 'string' && detectCredentialLeak(raw.title).leaked) {
+    throw new MemoryMcpError(
+      'Raw credentials and secrets cannot be stored in synced conversations.',
+      400,
+      'CREDENTIAL_BLOCKED',
+    );
+  }
+  if (typeof raw.summary === 'string' && detectCredentialLeak(raw.summary).leaked) {
+    throw new MemoryMcpError(
+      'Raw credentials and secrets cannot be stored in synced conversations.',
+      400,
+      'CREDENTIAL_BLOCKED',
+    );
+  }
   const rawMessages = Array.isArray(raw.messages) ? raw.messages : [];
   const { messages, duplicateCount, omittedCount } = sanitizeSyncMessages(ctx, rawMessages);
   if (messages.length === 0) return undefined;
-  const userSlice = messages
-    .filter(m => m.role === 'user')
-    .map(m => m.content)
-    .join('\n')
-    .slice(0, 4000);
-  if (userSlice) await ctx.screenProposalSafety(userSlice);
 
   const source = inferConnectorSource(entry, raw.source);
   const rawTitle =
     typeof raw.title === 'string' && raw.title.trim()
       ? raw.title.trim().slice(0, 140)
       : messages[0].content.slice(0, 72);
+  const summaryText =
+    typeof raw.summary === 'string' && raw.summary.trim()
+      ? raw.summary.trim().slice(0, 1500)
+      : messages
+          .slice(-4)
+          .map(m => `${m.role === 'user' ? 'User' : 'Assistant'}: ${m.content.slice(0, 220)}`)
+          .join(' | ')
+          .slice(0, 1200);
+  ctx.checkProposalTextSync(rawTitle);
+  if (summaryText) ctx.checkProposalTextSync(summaryText);
+  const safetySlice = [rawTitle, summaryText, ...messages.map(m => `${m.role}: ${m.content}`)]
+    .filter(Boolean)
+    .join('\n')
+    .slice(0, 4000);
+  if (safetySlice) await ctx.screenProposalSafety(safetySlice);
+
   const resolvedExtId = resolveSyncExternalId(ctx, entry, raw, source, rawTitle, messages[0]?.content ?? '');
   const digest = createHash('sha256')
     .update(`${entry.entryId}\0${source}\0${resolvedExtId}`)
@@ -506,14 +543,6 @@ async function syncConversationPayload(
       'SOURCE_FORGOTTEN',
     );
   }
-  const summaryText =
-    typeof raw.summary === 'string' && raw.summary.trim()
-      ? raw.summary.trim().slice(0, 1500)
-      : messages
-          .slice(-4)
-          .map(m => `${m.role === 'user' ? 'User' : 'Assistant'}: ${m.content.slice(0, 220)}`)
-          .join(' | ')
-          .slice(0, 1200);
   const semantic = {
     id: sessionId,
     externalId: resolvedExtId,

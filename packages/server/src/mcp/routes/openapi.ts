@@ -6,7 +6,7 @@ import {
   listVisibleMcpTools,
   TOOL_REQUIRED_SCOPE,
 } from '../server/index.js';
-import { OAUTH_SCOPE_LABELS } from '../oauth-consent-pages.js';
+import { OAUTH_SCOPE_LABELS } from '../consent/scopes.js';
 import { CANONICAL_MCP_TOOL_NAMES } from '../tool-contracts.js';
 
 const OPENAPI_ERROR_RESPONSE_SCHEMA = {

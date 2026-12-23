@@ -99,6 +99,7 @@ class BrowserBackgroundClient {
   private pending?: { owner: string; promise: Promise<void> };
   private snapshot: BackgroundConnection = { phase: 'idle', modules: [] };
   private checkedAt = 0;
+  private connectGeneration = 0;
   private readonly listeners = new Set<() => void>();
   getSnapshot = () => this.snapshot;
   subscribe = (listener: () => void) => {
@@ -115,6 +116,8 @@ class BrowserBackgroundClient {
     browserData.subscribe(() => {
       const owner = browserData.getSnapshot().did;
       if (owner !== this.snapshot.owner) {
+        this.connectGeneration++;
+        this.pending = undefined;
         this.checkedAt = 0;
         this.publish({ owner, phase: 'idle', modules: [] });
       }
@@ -150,19 +153,26 @@ class BrowserBackgroundClient {
       return this.connect(requested, forceSync, access);
     }
     const previous = this.snapshot;
+    const gen = this.connectGeneration;
+    const isCancelled = () => this.connectGeneration !== gen;
+    const assertActive = () => {
+      if (browserData.getSnapshot().did !== owner) throw new Error('The connected wallet changed.');
+      if (isCancelled()) throw new Error('Background workspace connection was cancelled.');
+    };
     const promise = (async () => {
       const existingModules = this.snapshot.owner === owner ? this.snapshot.modules : [];
       const setStage = (stage: BackgroundSetupStage) => {
-        if (browserData.getSnapshot().did === owner) {
+        if (browserData.getSnapshot().did === owner && !isCancelled()) {
           this.publish({ owner, phase: 'connecting', stage, modules: existingModules });
         }
       };
       let authorizedMissing = false;
       for (let attempt = 0; ; attempt++) {
+        assertActive();
         setStage('checking_session');
         try {
           const ready = await backgroundApi<SessionStatus>('/session');
-          if (browserData.getSnapshot().did !== owner) throw new Error('The connected wallet changed.');
+          assertActive();
           // Each check is a round trip to the worker; ask about every collection at once.
           const missing = (
             await Promise.all(
@@ -173,7 +183,7 @@ class BrowserBackgroundClient {
               }),
             )
           ).filter((module): module is string => module !== undefined);
-          if (browserData.getSnapshot().did !== owner) throw new Error('The connected wallet changed.');
+          assertActive();
           if (ready.ready && !missing.length && (!forceSync || requested.length > 0)) {
             this.checkedAt = Date.now();
             this.publish({ owner, phase: 'ready', modules: ready.modules });
@@ -187,34 +197,42 @@ class BrowserBackgroundClient {
             await browserData.connect(bundles, false, access);
             authorizedMissing = true;
           }
-          if (browserData.getSnapshot().did !== owner) throw new Error('The connected wallet changed.');
+          assertActive();
           setStage('starting_workspace');
           const status = await getMachineStatus();
+          assertActive();
           const machine = status.machine?.enclavePublicKeyJwk ? status.machine : (await wakeMachine()).machine;
+          assertActive();
           setStage('verifying_workspace');
           const key = await verifyAndPinMachineEnclave(machine);
+          assertActive();
           if (!key || !machine?.machineId) throw new Error('Couldn’t verify your private workspace. Please retry.');
           setStage('securing_connection');
           const sealed = await browserData.sealWorkspaceSession(machine.machineId, key, Date.now());
-          if (browserData.getSnapshot().did !== owner) throw new Error('The connected wallet changed.');
+          assertActive();
           const connected = await backgroundApi<SessionStatus>('/session', {
             method: 'POST',
             body: JSON.stringify(sealed),
           });
-          if (browserData.getSnapshot().did !== owner) throw new Error('The connected wallet changed.');
+          assertActive();
           if (missing.some(module => !connected.modules?.includes(module)))
             throw new Error('Some requested permissions weren’t approved in your wallet.');
           this.checkedAt = Date.now();
           this.publish({ owner, phase: 'ready', modules: connected.modules ?? [] });
           return;
         } catch (error) {
-          if (attempt === 0 && isTransientWorkspaceConnectError(error) && browserData.getSnapshot().did === owner) {
+          if (
+            attempt === 0 &&
+            !isCancelled() &&
+            isTransientWorkspaceConnectError(error) &&
+            browserData.getSnapshot().did === owner
+          ) {
             await new Promise(resolve => setTimeout(resolve, 1500));
-            if (browserData.getSnapshot().did !== owner) throw new Error('The connected wallet changed.');
+            assertActive();
             retrySignInNow();
             continue;
           }
-          if (browserData.getSnapshot().did === owner) {
+          if (browserData.getSnapshot().did === owner && !isCancelled()) {
             if (requested.length && previous.owner === owner && previous.phase === 'ready') this.publish(previous);
             else {
               this.publish({
@@ -239,7 +257,11 @@ class BrowserBackgroundClient {
   }
   async disable(): Promise<void> {
     const owner = browserData.getSnapshot().did;
+    if (!owner) return;
+    this.connectGeneration++;
+    if (this.pending?.owner === owner) this.pending = undefined;
     await backgroundApi('/session', { method: 'DELETE' });
+    if (browserData.getSnapshot().did !== owner) return;
     this.checkedAt = 0;
     this.publish({ owner, phase: 'idle', modules: [] });
   }

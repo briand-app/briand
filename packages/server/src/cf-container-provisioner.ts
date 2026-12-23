@@ -1,6 +1,10 @@
 import { createHash, randomUUID } from 'node:crypto';
-import type { EnclaveAttestationDocument } from '@briand/shared/enclave-attestation';
-import { sha256BodyHex, signSplitPlaneAssertion, type GatewayToMachineClaims } from '@briand/shared/split-plane-auth';
+import {
+  computeP256JwkThumbprint,
+  DefaultEnclaveAttestationVerifier,
+  type EnclaveAttestationDocument,
+} from '@briand/shared/enclave-attestation';
+import { signGatewayToMachineHeaders } from './gateway-machine-auth.js';
 import {
   DEFAULT_WORKER_MACHINE_SPEC,
   type EnsureMachineInput,
@@ -12,6 +16,8 @@ import {
   type WakeMachineOptions,
   type WakeMachineResult,
 } from './machine-provisioner.js';
+
+class WorkerHealthVerificationError extends Error {}
 
 export interface CloudflareContainerProvisionerOptions {
   controlUrl: string;
@@ -36,6 +42,7 @@ export class CloudflareContainerProvisioner implements MachineProvisioner {
   private readonly wakeTimeoutMs: number;
   private readonly fetchImpl: typeof fetch;
   private readonly now: () => string;
+  private readonly attestationVerifier = new DefaultEnclaveAttestationVerifier();
 
   constructor(options: CloudflareContainerProvisionerOptions) {
     this.controlUrl = options.controlUrl.replace(/\/+$/, '');
@@ -59,27 +66,16 @@ export class CloudflareContainerProvisioner implements MachineProvisioner {
     if (!privKey || !ownerDid) {
       return { 'Content-Type': 'application/json' };
     }
-    const nowSec = Math.floor(Date.now() / 1000);
-    const ownerDidHash = createHash('sha256').update(ownerDid).digest('hex');
-    const claims: GatewayToMachineClaims = {
-      purpose: 'enbox-gateway-to-machine-v1',
-      iss: 'enbox-gateway',
-      aud: machineId,
+    return signGatewayToMachineHeaders({
+      machineId,
       ownerDid,
-      ownerDidHash,
-      tier: options?.tier ?? 'starter',
+      tier: options?.tier,
       method,
       path,
-      bodySha256: await sha256BodyHex(bodyStr),
-      iat: nowSec,
-      exp: nowSec + 30,
-      jti: randomUUID(),
-    };
-    const token = await signSplitPlaneAssertion(claims, privKey);
-    return {
-      'Content-Type': 'application/json',
-      Authorization: `Bearer ${token}`,
-    };
+      body: bodyStr,
+      privateKey: privKey,
+      ttlSeconds: 30,
+    });
   }
 
   async ensureMachine(input: EnsureMachineInput): Promise<ProvisionedMachine> {
@@ -176,12 +172,50 @@ export class CloudflareContainerProvisioner implements MachineProvisioner {
         if (hRes.ok) {
           const hJson = (await hRes.json()) as {
             ok?: boolean;
+            machineId?: string;
+            ownerDid?: string;
+            nonce?: string;
             enclavePublicKeyJwk?: JsonWebKey;
             coordinatorPublicKeyJwk?: { kty: 'OKP'; crv: 'Ed25519'; x: string };
             enclaveAttestation?: EnclaveAttestationDocument;
           };
           if (hJson?.ok !== true || !hJson.enclavePublicKeyJwk || !hJson.coordinatorPublicKeyJwk) {
             throw new Error('Worker container health response is incomplete.');
+          }
+          if (hJson.machineId !== machineId) {
+            throw new WorkerHealthVerificationError(
+              `Worker container health machineId mismatch (expected "${machineId}", got "${String(hJson.machineId ?? '')}").`,
+            );
+          }
+          if (options?.ownerDid && hJson.ownerDid !== options.ownerDid) {
+            throw new WorkerHealthVerificationError('Worker container health ownerDid mismatch.');
+          }
+          if (hJson.nonce !== undefined && hJson.nonce !== nonce) {
+            throw new WorkerHealthVerificationError('Worker container health nonce mismatch.');
+          }
+          if (hJson.enclaveAttestation) {
+            const verification = await this.attestationVerifier.verifyAttestation(hJson.enclaveAttestation, {
+              expectedMachineId: machineId,
+              ...(options?.ownerDid ? { expectedOwnerDid: options.ownerDid } : {}),
+              expectedNonce: nonce,
+              now: Date.parse(this.now()) || Date.now(),
+            });
+            if (!verification.valid || !verification.enclaveKeyThumbprint) {
+              throw new WorkerHealthVerificationError(
+                `Worker container enclave attestation failed: ${verification.reason ?? 'invalid attestation'}`,
+              );
+            }
+            const directThumbprint = await computeP256JwkThumbprint(hJson.enclavePublicKeyJwk).catch(() => undefined);
+            if (directThumbprint !== verification.enclaveKeyThumbprint) {
+              throw new WorkerHealthVerificationError(
+                'Worker container enclavePublicKeyJwk does not match signed attestation.',
+              );
+            }
+            if (hJson.coordinatorPublicKeyJwk.x !== hJson.enclaveAttestation.coordinatorPublicKeyJwk.x) {
+              throw new WorkerHealthVerificationError(
+                'Worker container coordinatorPublicKeyJwk does not match signed attestation.',
+              );
+            }
           }
           enclavePublicKeyJwk = hJson.enclavePublicKeyJwk;
           coordinatorPublicKeyJwk = hJson.coordinatorPublicKeyJwk;
@@ -190,7 +224,8 @@ export class CloudflareContainerProvisioner implements MachineProvisioner {
           break;
         }
         await hRes.body?.cancel();
-      } catch {
+      } catch (err) {
+        if (err instanceof WorkerHealthVerificationError) throw err;
         /* container still listening / restoring state */
       }
       if (attempt + 1 < this.healthPollAttempts) {

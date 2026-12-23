@@ -194,3 +194,60 @@ test('an idle socket closes by itself, and closing them all leaves nothing open'
     await dwn.close();
   }
 });
+
+test('closeAll aborts in-flight opening sockets and restingUntil is bounded at 256 entries', async () => {
+  const { createServer } = await import('node:http');
+  // 1. In-flight locate(): closeAll() while locate() is pending prevents connecting afterwards.
+  let resolveLocate!: (addr: { address: string; family: 4 }) => void;
+  const sockets = new DwnSockets();
+  const dwn = await dwnSocketServer(() => ({ result: { reply: { status: { code: 200 } } } }));
+  try {
+    const pendingLocate = sockets.get(
+      dwn.url,
+      () =>
+        new Promise(resolve => {
+          resolveLocate = resolve;
+        }),
+    );
+    sockets.closeAll();
+    resolveLocate({ address: '127.0.0.1', family: 4 });
+    assert.equal(await pendingLocate, undefined);
+    assert.equal(sockets.size, 0);
+    assert.equal(dwn.seen.connections, 0, 'in-flight locate aborted by closeAll must not open a WebSocket');
+
+    // 2. In-flight WebSocket upgrade handshake: closeAll() terminates the pending upgrade socket.
+    let upgradeReceived!: () => void;
+    const upgradeStarted = new Promise<void>(resolve => {
+      upgradeReceived = resolve;
+    });
+    const stalledSockets = new Set<import('node:stream').Duplex>();
+    const stallingServer = createServer();
+    stallingServer.on('upgrade', (_req, socket) => {
+      stalledSockets.add(socket);
+      upgradeReceived();
+    });
+    await new Promise<void>(resolve => stallingServer.listen(0, '127.0.0.1', resolve));
+    const stallPort = (stallingServer.address() as AddressInfo).port;
+    const stallUrl = new URL(`http://stalled.invalid:${stallPort}/dwn`);
+    try {
+      const opening = sockets.get(stallUrl, async () => ({ address: '127.0.0.1', family: 4 }));
+      await upgradeStarted;
+      sockets.closeAll();
+      assert.equal(await opening, undefined);
+      assert.equal(sockets.size, 0);
+      assert.equal(sockets.restingSize, 0, 'closeAll abort must not poison restingUntil');
+    } finally {
+      for (const s of stalledSockets) s.destroy();
+      await new Promise<void>(resolve => stallingServer.close(() => resolve()));
+    }
+
+    // 3. restingUntil is bounded at 256 entries regardless of attacker-controlled DWN URLs.
+    for (let i = 0; i < 320; i++) {
+      sockets.rest(new URL(`https://attacker-${i}.example/dwn`));
+    }
+    assert.equal(sockets.restingSize, 256);
+  } finally {
+    sockets.closeAll();
+    await dwn.close();
+  }
+});

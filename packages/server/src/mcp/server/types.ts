@@ -145,6 +145,7 @@ export interface MemoryMcpDataStore {
     operation: string;
     idempotencyKey: string;
     payloadDigest: string;
+    reserve?: boolean;
     result?: Record<string, unknown>;
   }): { conflict: boolean; existingResult?: Record<string, unknown> };
   listPurgedDigests?(): Promise<ReadonlySet<string>>;
@@ -353,7 +354,10 @@ export interface McpServerContext {
   readonly versionSecret: string;
   readonly recordCursors: OpaqueCursorStore<McpModuleRecordPageState>;
   readonly sessionCursors: OpaqueCursorStore<McpSessionsPageState>;
-  readonly batchIdempotency: Map<string, { payloadDigest: string; result: Record<string, unknown> }>;
+  readonly batchIdempotency: Map<
+    string,
+    { payloadDigest: string; result?: Record<string, unknown>; pending?: Promise<Record<string, unknown>> }
+  >;
   readonly profileHintCache: Map<string, { value: McpConnectedProfile | null; expiresAt: number }>;
 
   site(): string;

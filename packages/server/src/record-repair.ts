@@ -35,28 +35,183 @@ function offsetMinutes(zone: string, instant: number): number {
   );
 }
 
+const BLOCKED_POINTER_KEYS = new Set(['__proto__', 'constructor', 'prototype']);
+
 /**
- * A wall-clock time ("2026-11-23T09:00" or with seconds) as an RFC 3339 date-time in a zone
+ * A wall-clock time ("2026-11-23T09:00" or with seconds / fractional seconds) as an RFC 3339 date-time in a zone
  * ("2026-11-23T09:00:00-08:00"). A model writing a calendar entry gives the time on the clock; collections
- * require the offset. Returns undefined for anything that is not a plain wall-clock time.
+ * require the offset. Returns undefined for anything that is not a valid plain wall-clock time.
  */
 export function wallClockInZone(value: string, zone: string): string | undefined {
-  const match = /^(\d{4})-(\d{2})-(\d{2})[T ](\d{2}):(\d{2})(?::(\d{2}))?(?:\.\d+)?$/.exec(value.trim());
+  const match = /^(\d{4})-(\d{2})-(\d{2})[T ](\d{2}):(\d{2})(?::(\d{2})(\.\d+)?)?$/.exec(value.trim());
   if (!match) return undefined;
-  const [, year, month, day, hour, minute, second = '00'] = match;
-  const wall = Date.UTC(Number(year), Number(month) - 1, Number(day), Number(hour), Number(minute), Number(second));
-  if (!Number.isFinite(wall) || new Date(wall).getUTCDate() !== Number(day)) return undefined;
+  const [, year, month, day, hour, minute, second = '00', fraction = ''] = match;
+  const y = Number(year);
+  const mo = Number(month);
+  const d = Number(day);
+  const h = Number(hour);
+  const mi = Number(minute);
+  const s = Number(second);
+  if (mo < 1 || mo > 12 || d < 1 || d > 31 || h > 23 || mi > 59 || s > 59) return undefined;
+  const wall = Date.UTC(y, mo - 1, d, h, mi, s);
+  if (!Number.isFinite(wall)) return undefined;
+  const check = new Date(wall);
+  if (
+    check.getUTCFullYear() !== y ||
+    check.getUTCMonth() !== mo - 1 ||
+    check.getUTCDate() !== d ||
+    check.getUTCHours() !== h ||
+    check.getUTCMinutes() !== mi ||
+    check.getUTCSeconds() !== s
+  ) {
+    return undefined;
+  }
   // The offset in force at that wall-clock time: look once, then again at the instant that offset implies, which
   // settles the hours either side of a daylight-saving change.
   let offset = offsetMinutes(zone, wall);
   offset = offsetMinutes(zone, wall - offset * 60000);
   const sign = offset < 0 ? '-' : '+',
     size = Math.abs(offset);
-  return `${year}-${month}-${day}T${hour}:${minute}:${second}${sign}${String(Math.floor(size / 60)).padStart(2, '0')}:${String(size % 60).padStart(2, '0')}`;
+  return `${year}-${month}-${day}T${hour}:${minute}:${second}${fraction}${sign}${String(Math.floor(size / 60)).padStart(2, '0')}:${String(size % 60).padStart(2, '0')}`;
+}
+
+function isPlainObject(value: unknown): value is Record<string, unknown> {
+  return Boolean(value && typeof value === 'object' && !Array.isArray(value));
+}
+
+function resolveLocalRef(node: Record<string, unknown>, root: Record<string, unknown>): Record<string, unknown> {
+  let current = node;
+  const seen = new Set<string>();
+  while (typeof current.$ref === 'string' && current.$ref.startsWith('#/')) {
+    if (seen.has(current.$ref) || seen.size > 16) break;
+    seen.add(current.$ref);
+    const parts = current.$ref
+      .slice(2)
+      .split('/')
+      .map(part => part.replace(/~1/g, '/').replace(/~0/g, '~'));
+    let target: unknown = root;
+    for (const part of parts) {
+      if (BLOCKED_POINTER_KEYS.has(part) || !isPlainObject(target)) {
+        target = undefined;
+        break;
+      }
+      target = target[part];
+    }
+    if (!isPlainObject(target)) break;
+    current = target;
+  }
+  return current;
+}
+
+function isDateTimeSchema(rawNode: unknown, root: Record<string, unknown>, depth = 0): boolean {
+  if (depth > 12 || !isPlainObject(rawNode)) return false;
+  const node = resolveLocalRef(rawNode, root);
+  if (node.format === 'date-time') return true;
+  for (const key of ['anyOf', 'oneOf', 'allOf'] as const) {
+    const branches = node[key];
+    if (Array.isArray(branches) && branches.some(branch => isDateTimeSchema(branch, root, depth + 1))) {
+      return true;
+    }
+  }
+  return false;
+}
+
+function collectNodeVariants(
+  rawNode: unknown,
+  root: Record<string, unknown>,
+  depth = 0,
+  out: Record<string, unknown>[] = [],
+): Record<string, unknown>[] {
+  if (depth > 8 || !isPlainObject(rawNode)) return out;
+  const node = resolveLocalRef(rawNode, root);
+  out.push(node);
+  for (const key of ['anyOf', 'oneOf', 'allOf'] as const) {
+    const branches = node[key];
+    if (Array.isArray(branches)) {
+      for (const branch of branches) collectNodeVariants(branch, root, depth + 1, out);
+    }
+  }
+  return out;
+}
+
+function completeValue(
+  value: unknown,
+  rawNode: unknown,
+  root: Record<string, unknown>,
+  zone: string,
+  depth: number,
+): unknown {
+  if (depth > 12 || !isPlainObject(rawNode)) return value;
+  if (typeof value === 'string') {
+    if (!isDateTimeSchema(rawNode, root)) return value;
+    return wallClockInZone(value, zone) ?? value;
+  }
+  if (Array.isArray(value)) {
+    const itemSchemas = collectNodeVariants(rawNode, root)
+      .map(variant => variant.items)
+      .filter(isPlainObject);
+    if (!itemSchemas.length) return value;
+    let changed: unknown[] | undefined;
+    for (let i = 0; i < value.length; i++) {
+      let next = value[i];
+      for (const itemSchema of itemSchemas) {
+        const candidate = completeValue(next, itemSchema, root, zone, depth + 1);
+        if (candidate !== next) {
+          next = candidate;
+          break;
+        }
+      }
+      if (next !== value[i]) {
+        changed ??= [...value];
+        changed[i] = next;
+      }
+    }
+    return changed ?? value;
+  }
+  if (isPlainObject(value)) {
+    const variants = collectNodeVariants(rawNode, root);
+    const propSchemasByKey = new Map<string, Record<string, unknown>[]>();
+    const extraSchemas: Record<string, unknown>[] = [];
+    for (const variant of variants) {
+      if (isPlainObject(variant.properties)) {
+        for (const [k, prop] of Object.entries(variant.properties)) {
+          if (!isPlainObject(prop)) continue;
+          const list = propSchemasByKey.get(k);
+          if (list) list.push(prop);
+          else propSchemasByKey.set(k, [prop]);
+        }
+      }
+      if (isPlainObject(variant.additionalProperties)) {
+        extraSchemas.push(variant.additionalProperties);
+      }
+    }
+    if (!propSchemasByKey.size && !extraSchemas.length) return value;
+    const localZone = knownTimeZone(value.timeZone) ?? zone;
+    let changed: Record<string, unknown> | undefined;
+    for (const [field, fieldVal] of Object.entries(value)) {
+      const candidates = propSchemasByKey.get(field) ?? extraSchemas;
+      if (!candidates.length) continue;
+      let next = fieldVal;
+      for (const propSchema of candidates) {
+        const candidate = completeValue(next, propSchema, root, localZone, depth + 1);
+        if (candidate !== next) {
+          next = candidate;
+          break;
+        }
+      }
+      if (next !== fieldVal) {
+        changed ??= { ...value };
+        changed[field] = next;
+      }
+    }
+    return changed ?? value;
+  }
+  return value;
 }
 
 /**
- * Completes wall-clock times in a record's date-time fields with the offset of the record's own `timeZone`, or
+ * Completes wall-clock times in a record's date-time fields (including `anyOf`/`oneOf`, local `$ref`
+ * definitions, and nested objects/arrays) with the offset of the record's own `timeZone`, or
  * failing that the owner's. Fields already carrying an offset, and records with no usable zone, are left as given.
  */
 export function completeDateTimes(
@@ -64,17 +219,13 @@ export function completeDateTimes(
   schema: JsonSchema | undefined,
   ownerZone?: string,
 ): Record<string, unknown> {
-  const properties = (schema as { properties?: Record<string, { format?: string }> } | undefined)?.properties;
-  if (!properties) return data;
+  if (!isPlainObject(schema)) return data;
   const zone = knownTimeZone(data.timeZone) ?? ownerZone;
   if (!zone) return data;
-  let changed: Record<string, unknown> | undefined;
-  for (const [field, value] of Object.entries(data)) {
-    if (typeof value !== 'string' || properties[field]?.format !== 'date-time') continue;
-    const complete = wallClockInZone(value, zone);
-    if (complete) (changed ??= { ...data })[field] = complete;
-  }
+  const completed = completeValue(data, schema, schema, zone, 0) as Record<string, unknown>;
+  if (completed === data) return data;
+  const rootProps = isPlainObject(schema.properties) ? schema.properties : undefined;
   // Say which zone the times were read in, where the collection has a place for it.
-  if (changed && properties.timeZone && changed.timeZone === undefined) changed.timeZone = zone;
-  return changed ?? data;
+  if (rootProps?.timeZone && completed.timeZone === undefined) completed.timeZone = zone;
+  return completed;
 }

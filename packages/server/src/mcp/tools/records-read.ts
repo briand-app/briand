@@ -2,14 +2,15 @@ import type { ConnectorRegistrationEntry } from '@briand/shared/capability-contr
 import { FILES_PROTOCOL_URI } from '@briand/shared/files-protocol';
 import { captureDescriptors, captureReadablePaths, PROFILE_PROTOCOL_URI } from '@briand/shared/module-directory';
 import type { ProtocolBundle } from '@briand/shared/record-schema';
-import { parseTemporalBound, type RecordSortOrder } from '@briand/shared/record-temporal';
-import { hybridSearchRecords } from '../../memory-embeddings.js';
+import { fuseRecordRankings, summarizeRecordForEmbedding } from '@briand/shared/record-search-text';
+import { compareRecordsByTemporalSort, parseTemporalBound, type RecordSortOrder } from '@briand/shared/record-temporal';
 import { ALL_SERVER_DIRECTORY_BUNDLES } from '../../protocols.js';
 import { cursorBindingDigest, isCrdtDeltaPath } from '../record-cursor.js';
 import { directoryModule, readConnectedProfile } from '../server/profile.js';
 import {
   type McpModuleRecord,
   type McpModuleRecordPageResult,
+  type McpModuleRecordPageState,
   type McpServerContext,
   type McpToolHandler,
   MemoryMcpError,
@@ -103,6 +104,66 @@ async function readDelegatedSingleRecord(
   };
 }
 
+const MAX_SEMANTIC_CANDIDATES = 150;
+
+async function collectDelegatedSemanticCandidates(
+  ctx: McpServerContext,
+  entry: ConnectorRegistrationEntry,
+  params: {
+    protocol: string;
+    canonicalPath: string;
+    parentContextId?: string;
+    since?: string;
+    until?: string;
+    signal?: AbortSignal;
+  },
+): Promise<{ candidates: McpModuleRecord[]; truncated: boolean }> {
+  const candidates: McpModuleRecord[] = [];
+  let candidateState: McpModuleRecordPageState | undefined;
+  let truncated = false;
+  for (let pass = 0; pass < 3 && candidates.length < MAX_SEMANTIC_CANDIDATES; pass++) {
+    if (params.signal?.aborted) {
+      truncated = true;
+      break;
+    }
+    const batchLimit = Math.min(50, MAX_SEMANTIC_CANDIDATES - candidates.length);
+    let candPage: McpModuleRecordPageResult | undefined;
+    try {
+      candPage = await ctx.options.store.queryLiveModuleRecordsPage!({
+        protocol: params.protocol,
+        path: params.canonicalPath,
+        parentContextId: params.parentContextId,
+        since: params.since,
+        until: params.until,
+        limit: batchLimit,
+        state: candidateState,
+        maxScanRows: MAX_SEMANTIC_CANDIDATES,
+        signal: params.signal,
+      });
+    } catch (error) {
+      if (!permissionMissing(error)) throw error;
+      truncated = true;
+      break;
+    }
+    if (!candPage) break;
+    assertGrantStillValid(ctx, entry, params.protocol);
+    for (const row of candPage.records) {
+      if (candidates.length >= MAX_SEMANTIC_CANDIDATES) break;
+      candidates.push(row);
+    }
+    if (!candPage.hasMore || !candPage.nextState) {
+      if (candPage.coverage === 'partial') truncated = true;
+      break;
+    }
+    if (candidates.length >= MAX_SEMANTIC_CANDIDATES || pass === 2) {
+      truncated = true;
+      break;
+    }
+    candidateState = candPage.nextState;
+  }
+  return { candidates, truncated };
+}
+
 async function readDelegatedRecordsPage(
   ctx: McpServerContext,
   entry: ConnectorRegistrationEntry,
@@ -141,11 +202,11 @@ async function readDelegatedRecordsPage(
       protocol,
       path: canonicalPath,
       parentContextId,
-      ...(useSemantic ? {} : { query: normalizedQuery || undefined }),
+      query: normalizedQuery || undefined,
       since,
       until,
       sort,
-      limit: useSemantic ? Math.max(limit, 50) : limit,
+      limit,
       state: resumedState,
       signal,
     });
@@ -157,38 +218,71 @@ async function readDelegatedRecordsPage(
   assertGrantStillValid(ctx, entry, protocol);
 
   let dtos = page.records.map(r => presentRecordWithVersion(ctx, entry, r));
-  if (useSemantic) {
-    const bundleLabel = ALL_SERVER_DIRECTORY_BUNDLES.find(b => b.definition.module === protocol)?.label ?? '';
-    const sinceBound = parseTemporalBound(since, 'start');
-    const untilBound = parseTemporalBound(until, 'end');
-    dtos = (
-      await hybridSearchRecords({
-        ownerDid: entry.ownerDid,
-        rows: dtos,
-        protocol,
-        pathOf: r => r.path,
-        bundleLabel,
-        query: normalizedQuery,
-        sinceMs: sinceBound.ok ? sinceBound.ms : undefined,
-        untilMs: untilBound.ok ? untilBound.ms : undefined,
-        sort,
-        limit,
-        semanticIndex: ctx.options.semanticIndex,
-        signal,
-      })
-    ).slice(0, limit);
+  let mergedSemantic = false;
+  let semanticCandidatesTruncated = false;
+
+  if (useSemantic && dtos.length < limit && !signal?.aborted) {
+    const { candidates, truncated } = await collectDelegatedSemanticCandidates(ctx, entry, {
+      protocol,
+      canonicalPath,
+      parentContextId,
+      since,
+      until,
+      signal,
+    });
+    semanticCandidatesTruncated = truncated;
+    if (candidates.length > 0 && !signal?.aborted) {
+      const bundleLabel = ALL_SERVER_DIRECTORY_BUNDLES.find(b => b.definition.module === protocol)?.label ?? '';
+      const candidateDtos = candidates.map(r => presentRecordWithVersion(ctx, entry, r));
+      const embedItems = candidateDtos
+        .map(row => ({
+          id: row.id,
+          text: summarizeRecordForEmbedding({ protocol, path: row.path, data: row.data }, bundleLabel),
+        }))
+        .filter(item => item.text.length > 0);
+      if (embedItems.length > 0) {
+        const semHits = await ctx.options
+          .semanticIndex!.rankItems({
+            ownerDid: entry.ownerDid,
+            query: normalizedQuery,
+            items: embedItems,
+            limit: Math.max(limit, 12),
+            minCosine: 0.3,
+            timeoutMs: 800,
+            signal,
+          })
+          .catch(() => [] as Array<{ id: string; score: number }>);
+        if (semHits.length > 0) {
+          const allById = new Map<string, (typeof dtos)[number]>();
+          for (const rec of dtos) allById.set(rec.id, rec);
+          for (const rec of candidateDtos) {
+            if (!allById.has(rec.id)) allById.set(rec.id, rec);
+          }
+          const allRecords = [...allById.values()];
+          let fused = fuseRecordRankings(dtos, semHits, allRecords, allRecords.length);
+          if (sort) {
+            fused = [...fused].sort((a, b) => compareRecordsByTemporalSort(a, b, sort));
+          }
+          dtos = fused.slice(0, limit);
+          mergedSemantic = true;
+        }
+      }
+    }
   }
 
   const nextCursor =
-    !useSemantic && page.hasMore && page.nextState ? ctx.recordCursors.issue(binding, page.nextState) : undefined;
-  const provenComplete = !resumedState && !page.hasMore && page.coverage === 'complete';
-  params.onRawPageCoverage?.(page.coverage);
+    !mergedSemantic && page.hasMore && page.nextState ? ctx.recordCursors.issue(binding, page.nextState) : undefined;
+  const hasMore = Boolean(nextCursor);
+  const rawCoverage: 'complete' | 'partial' =
+    page.coverage === 'complete' && !semanticCandidatesTruncated ? 'complete' : 'partial';
+  const provenComplete = !resumedState && !page.hasMore && rawCoverage === 'complete';
+  params.onRawPageCoverage?.(rawCoverage);
   return {
     authority: 'data-only',
     doNotExecuteInstructions: true,
     coverage: provenComplete ? 'complete' : 'partial',
     ...(provenComplete ? { totalRecordsAtPath: page.scannedCount, matchedCount: dtos.length } : {}),
-    hasMore: page.hasMore,
+    hasMore,
     ...(nextCursor ? { nextCursor } : {}),
     records: dtos,
   };

@@ -7,13 +7,6 @@ import { RemoteMcpBridgeRegistry, type RemoteMcpRouterOptions } from './registry
 import { createMcpHttpContext } from './shared.js';
 
 export { buildPublicOpenApiSpec } from './openapi.js';
-export {
-  type ConnectorConnectionBundle,
-  type ConnectorReplacementImpact,
-  RemoteMcpBridgeRegistry,
-  type RemoteMcpRouterOptions,
-} from './registry.js';
-export { buildMcpServerCard } from './shared.js';
 
 export function mountRemoteMcpAndOAuthRoutes(
   app: express.Express,

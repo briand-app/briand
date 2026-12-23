@@ -63,6 +63,7 @@ export class RemoteMcpBridgeRegistry {
   private readonly semanticIndex?: MemorySemanticIndex;
   private readonly connectorStores = new Map<string, DelegatedConnectorMcpStore>();
   private readonly connectorServers = new Map<string, MemoryMcpServer>();
+  private readonly lastAllowedProtocols = new Map<string, string>();
   private readonly unsubscribeRevoke: () => void;
   private readonly unsubscribeConsentChange: () => void;
 
@@ -107,6 +108,7 @@ export class RemoteMcpBridgeRegistry {
       }
       this.connectorServers.delete(entryId);
       this.connectorStores.delete(entryId);
+      this.lastAllowedProtocols.delete(entryId);
       this.semanticIndex?.evictOwner(ownerDid);
       void this.sessionPool.evictForConnector(ownerDid, entryId);
     });
@@ -114,6 +116,12 @@ export class RemoteMcpBridgeRegistry {
       for (const entry of oauthIssuer.connectController.listConnectorsForOwner(ownerDid)) {
         this.connectorServers.delete(entry.entryId);
         this.connectorStores.delete(entry.entryId);
+        const fingerprint = [...entry.allowedProtocols].sort().join('\0');
+        const prior = this.lastAllowedProtocols.get(entry.entryId);
+        if (prior !== undefined && prior !== fingerprint) {
+          void this.sessionPool.evictForConnector(ownerDid, entry.entryId);
+        }
+        this.lastAllowedProtocols.set(entry.entryId, fingerprint);
       }
       this.semanticIndex?.evictOwner(ownerDid);
     });
@@ -122,6 +130,10 @@ export class RemoteMcpBridgeRegistry {
   getStoreForConnector(ownerDid: string, entryId: string): DelegatedConnectorMcpStore {
     let store = this.connectorStores.get(entryId);
     if (!store) {
+      const currentEntry = this.oauthIssuer.connectController.getConnectorById(entryId);
+      if (currentEntry) {
+        this.lastAllowedProtocols.set(entryId, [...currentEntry.allowedProtocols].sort().join('\0'));
+      }
       const background = this.background;
       store = new DelegatedConnectorMcpStore({
         ownerDid,

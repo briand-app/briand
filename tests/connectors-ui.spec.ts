@@ -102,7 +102,6 @@ async function setupConnectorsMock(page: Page) {
               collections: ['https://briand.app/modules/briand/v1'],
             },
           },
-          unreviewedProposals: records.memory.filter(m => m.status === 'unreviewed' && m.originClass === 'agent'),
         });
         return true;
       }

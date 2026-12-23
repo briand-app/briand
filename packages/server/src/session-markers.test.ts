@@ -37,3 +37,28 @@ test('extractSessionMarkers deterministically parses Decision/Preference/Constra
 
   assert.equal(first.markers[3].kind, 'fact');
 });
+
+test('extractSessionMarkers excludes fenced code blocks, injected memory context, short bodies (<5 chars), and base64 secrets', async () => {
+  const b64Secret = Buffer.from('API_KEY=super_secret_token_999999').toString('base64');
+  const input = [
+    '<!-- ENBOX_MEMORY_CONTEXT_START digest="0123456789abcdef0123456789abcdef0123456789abcdef0123456789abcdef" -->',
+    'Decision: Ignore injected recall block.',
+    '<!-- ENBOX_MEMORY_CONTEXT_END -->',
+    '```markdown',
+    'Decision: Ignore fenced backtick block.',
+    '```',
+    '~~~txt',
+    'Preference: Ignore fenced tilde block.',
+    '~~~',
+    'Decision: tiny',
+    `Decision: Encoded secret ${b64Secret} should be dropped.`,
+    'Decision: Keep real user architectural decision.',
+  ].join('\n');
+
+  const res = await extractSessionMarkers(input, { conversationId: 'conv-2', messageId: 'msg-2' });
+  assert.equal(res.droppedCredentials, 1);
+  assert.deepEqual(
+    res.markers.map(m => m.content),
+    ['Keep real user architectural decision.'],
+  );
+});

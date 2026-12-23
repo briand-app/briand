@@ -13,7 +13,7 @@ import {
   Upload,
   User,
 } from 'lucide-react';
-import { Modal, errorText } from '../shared/ui';
+import { Modal, errorText, useBlobUrl } from '../shared/ui';
 import { formatBytes } from '../format';
 import { browserData } from '../enbox-client';
 import {
@@ -55,20 +55,6 @@ function validateSelectedImage(file: File, maxBytes: number, label: string): str
     return `${label} must be smaller than ${Math.round(maxBytes / (1024 * 1024))} MB.`;
   }
   return null;
-}
-
-function useBlobUrl(blob: Blob | null | undefined): string | undefined {
-  const [url, setUrl] = useState<string | undefined>(undefined);
-  useEffect(() => {
-    if (!blob) {
-      setUrl(undefined);
-      return;
-    }
-    const next = URL.createObjectURL(blob);
-    setUrl(next);
-    return () => URL.revokeObjectURL(next);
-  }, [blob]);
-  return url;
 }
 
 function ProfileImageDropzone({

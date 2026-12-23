@@ -134,16 +134,17 @@ test('the save card shows the request, opens approval through the host, uses <=5
   expect((await calls()).some(call => call.method === 'ui/notifications/size-changed')).toBe(true);
 });
 
-test('moduleProposal and sharingApprovals render owner links only (never an inline answer form)', async ({ page }) => {
+test('sharingApprovals renders owner links only (never an inline answer form)', async ({ page }) => {
   await page.setContent(
     host(SAVE_CARD_HTML, {
       initial: {
         status: 'waiting_review',
-        jobId: 'job-mp',
-        approvalUrl: 'https://briand.app/?view=activity&job=job-mp',
-        headline: 'Create Wine Cellar collection',
-        message: 'Waiting for the user to review and approve “Wine Cellar” in Briand.',
-        moduleProposal: { proposalId: 'mp-1', title: 'Wine Cellar' },
+        jobId: 'job-share',
+        approvalUrl: 'https://briand.app/?view=activity&job=job-share',
+        headline: 'Share Watchlist field',
+        message:
+          'Waiting for the user to decide in Briand whether this app may share information with an outside service.',
+        sharingApprovals: ['share-1'],
         question: 'Should not show inline input',
       },
       statusResponse: 'hang',

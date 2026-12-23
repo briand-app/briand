@@ -45,6 +45,7 @@ const NATURAL_LANGUAGE_PATTERNS = [
 ];
 
 const SPEAKER_PREFIX_RE = /^\s*(user|assistant|system|tool)\s*:\s*/i;
+const ALLOWED_USER_ROOT_TYPES = new Set(['user', 'human', 'message']);
 
 export function detectSecretLeak(text) {
   return SECRET_RE.test(String(text || ''));
@@ -317,15 +318,17 @@ export function createJsonlUserLineScanner(maxUserTextBytes = 2 * 1024 * 1024) {
       clipped = true;
       return;
     }
-    const bytes = Buffer.byteLength(trimmed, 'utf8');
-    if (bytes > remaining) {
-      targetArr.push(Buffer.from(trimmed, 'utf8').subarray(0, remaining).toString('utf8'));
+    const buf = Buffer.from(trimmed, 'utf8');
+    if (buf.length > remaining) {
+      let end = remaining;
+      while (end > 0 && (buf[end] & 0xc0) === 0x80) end -= 1;
+      if (end > 0) targetArr.push(buf.subarray(0, end).toString('utf8'));
       usedTextBytes = maxUserTextBytes;
       clipped = true;
       return;
     }
     targetArr.push(trimmed);
-    usedTextBytes += bytes;
+    usedTextBytes += buf.length;
   };
 
   const commitBlock = blockFrame => {
@@ -412,7 +415,10 @@ export function createJsonlUserLineScanner(maxUserTextBytes = 2 * 1024 * 1024) {
 
   const pushDecodedChar = ch => {
     if (strKind === 'skip') return;
-    const chBytes = Buffer.byteLength(ch, 'utf8');
+    const chCode = ch.charCodeAt(0);
+    const prevCode = strBuf.length > 0 ? strBuf.charCodeAt(strBuf.length - 1) : 0;
+    const completesSurrogatePair = chCode >= 0xdc00 && chCode <= 0xdfff && prevCode >= 0xd800 && prevCode <= 0xdbff;
+    const chBytes = completesSurrogatePair ? 1 : Buffer.byteLength(ch, 'utf8');
     if (strKind === 'key' || strKind === 'meta') {
       if (strBytes + chBytes <= strCapBytes) {
         strBuf += ch;
@@ -451,7 +457,7 @@ export function createJsonlUserLineScanner(maxUserTextBytes = 2 * 1024 * 1024) {
       if (top.role === 'root') {
         if (top.key === 'type') {
           rootType = val;
-          if (val === 'summary' || val === 'system' || val === 'assistant' || val === 'tool' || val === 'tool_result') {
+          if (!ALLOWED_USER_ROOT_TYPES.has(val)) {
             rejected = true;
           }
         } else if (top.key === 'role') {
@@ -468,12 +474,20 @@ export function createJsonlUserLineScanner(maxUserTextBytes = 2 * 1024 * 1024) {
         }
       }
     } else if (strKind === 'text' && strTargetArr) {
+      let finalText = strBuf;
+      const wasClipped = strTargetIsBlock ? Boolean(top.clipped) : clipped;
+      if (wasClipped && finalText.length > 0) {
+        const lastCode = finalText.charCodeAt(finalText.length - 1);
+        if (lastCode >= 0xd800 && lastCode <= 0xdbff) {
+          finalText = finalText.slice(0, -1);
+        }
+      }
       if (strTargetIsBlock) {
         if (top.blockType === undefined || top.blockType === 'text') {
-          if (strBuf.trim()) strTargetArr.push(strBuf.trim());
+          if (finalText.trim()) strTargetArr.push(finalText.trim());
         }
       } else {
-        appendUserText(strTargetArr, strBuf, false);
+        appendUserText(strTargetArr, finalText, false);
       }
     }
     markValueDone();
@@ -669,12 +683,15 @@ export function createJsonlUserLineScanner(maxUserTextBytes = 2 * 1024 * 1024) {
     if (!complete || rejected) {
       return { complete, userText: undefined, clipped: false };
     }
+    if (rootType !== undefined && !ALLOWED_USER_ROOT_TYPES.has(rootType)) {
+      return { complete: true, userText: undefined, clipped: false };
+    }
     const isUser =
       messageRole !== undefined
         ? messageRole === 'user'
         : rootRole !== undefined
           ? rootRole === 'user'
-          : rootType === 'user';
+          : rootType === 'user' || rootType === 'human';
     if (!isUser) {
       return { complete: true, userText: undefined, clipped: false };
     }

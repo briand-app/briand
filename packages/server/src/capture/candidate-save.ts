@@ -1,12 +1,6 @@
-import { BRIAND_PROTOCOL_URI } from '@briand/shared/briand-protocol';
 import type { BackgroundDataRecord, BackgroundDataResult } from '@briand/shared/background-data';
-import { FILES_PROTOCOL_URI, type PortableFileRef } from '@briand/shared/files-protocol';
-import {
-  captureDescriptors,
-  hasSensitiveFields,
-  moduleFingerprintSource,
-  type DirectoryModule,
-} from '@briand/shared/module-directory';
+import type { PortableFileRef } from '@briand/shared/files-protocol';
+import { captureDescriptors, type DirectoryModule } from '@briand/shared/module-directory';
 import { canonicalJson } from '@briand/shared/record-schema';
 import type { CaptureCandidate, CapturePolicy, CaptureReceipt, CaptureReview } from '@briand/shared/workspace-protocol';
 import { JobExecutionError } from '../background-job-runner.js';
@@ -19,15 +13,13 @@ import {
   promoteKeepOriginalFiles,
 } from './files.js';
 import { validateRecordReferences, validateTypedLinks } from './links.js';
-import { isExcerptSupported } from './parsing.js';
+import { evaluateCandidateReviewPolicy, requiredFileAccess } from './policy-helpers.js';
 import { markReviewCommitted, stageReviewProposal } from './reviews-receipts.js';
 import {
   asData,
   hash,
-  mergeAccessLevel,
   safetyKey,
   toValidationIssues,
-  type AccessLevel,
   type CandidateExecutionContext,
   type ResolvedCandidate,
 } from './types.js';
@@ -152,16 +144,10 @@ async function resolveExistingAndConflicts(
       return undefined;
     }
     const target = matches[0];
-    const changes = { ...candidate.data };
-    if (target) {
-      for (const field of candidate.defaultedFields ?? []) {
-        if (Object.hasOwn(target.data, field)) delete changes[field];
-      }
-    }
     resolved = {
       candidateDigest,
       data: completeDateTimes(
-        target && !candidate.replaceData ? { ...target.data, ...changes } : changes,
+        target && !candidate.replaceData ? { ...target.data, ...candidate.data } : { ...candidate.data },
         path.schema,
         exec.input.timeZone,
       ),
@@ -209,53 +195,18 @@ async function stageInitialReviewIfNeeded(
   schemaIssues: ReturnType<typeof toValidationIssues>,
 ): Promise<boolean> {
   const { exec, item, policy, reviewId, review, reviewRecord } = ctx;
-  const evidenceSupported = isExcerptSupported(exec.input.text, candidate.evidence.excerpt);
-  // A direct, explicit save request authorizes this one routine write; it
-  // does not opt the module into future automatic extraction. An explicit
-  // review/disabled policy and all sensitive/ambiguous checks still apply.
-  const automatic =
-    !exec.options.requireReview &&
-    !candidate.requireReview &&
-    ((exec.options.directRequest === true && (!policy || policy.mode === 'requested')) ||
-      (policy?.mode === 'automatic' && policy.moduleFingerprint === hash(moduleFingerprintSource(item.bundle))));
-  const hasUncertainFields = Boolean(candidate.uncertainFields?.length);
-  const needsInitialReview =
-    (!review || review.status === 'pending') &&
-    (!valid ||
-      exec.options.requireReview ||
-      candidate.requireReview ||
-      hasUncertainFields ||
-      !automatic ||
-      candidate.ambiguous ||
-      candidate.confidence < 0.9 ||
-      !evidenceSupported ||
-      hasSensitiveFields(candidate.data, item.capture));
+  const { needsReview, reasons } = evaluateCandidateReviewPolicy({
+    exec,
+    item,
+    candidate,
+    policy,
+    data: candidate.data,
+    valid,
+  });
+  const needsInitialReview = (!review || review.status === 'pending') && needsReview;
   if (!needsInitialReview) return false;
 
-  const reasons = [
-    ...(!valid ? ['Some fields do not match the module schema.'] : []),
-    ...(hasUncertainFields
-      ? ['Some extracted fields have low confidence — double-check the highlighted values before saving.']
-      : []),
-    ...(candidate.requireReview
-      ? ['Confirm this edit against the latest record before saving.']
-      : exec.options.requireReview
-        ? ['Confirm these initial records for your new collection before saving.']
-        : !automatic
-          ? ['Automatic saving is not enabled for this module version.']
-          : []),
-    ...(candidate.ambiguous || candidate.confidence < 0.9 || !evidenceSupported
-      ? ['The source or interpretation needs confirmation.']
-      : []),
-    ...(hasSensitiveFields(candidate.data, item.capture) ? ['This change contains sensitive data.'] : []),
-  ];
-  const reviewRequiredAccess: Record<string, AccessLevel> = {};
-  if (candidate.fileLinks?.some(link => link.kind === 'attachment')) {
-    if (!access.modules?.includes(BRIAND_PROTOCOL_URI))
-      mergeAccessLevel(reviewRequiredAccess, BRIAND_PROTOCOL_URI, 'read');
-    if (!access.modules?.includes(FILES_PROTOCOL_URI))
-      mergeAccessLevel(reviewRequiredAccess, FILES_PROTOCOL_URI, 'write');
-  }
+  const reviewRequiredAccess = requiredFileAccess(candidate.fileLinks, access.modules, { includeFileRead: false });
   const hasRequiredAccess = Object.keys(reviewRequiredAccess).length > 0;
   await stageReviewProposal(exec, {
     reviewId,
@@ -535,7 +486,6 @@ export async function processSaveCandidate(
       data: candidate.data,
       recordId: candidate.recordId ?? null,
       expectedDataCid: candidate.expectedDataCid ?? null,
-      defaultedFields: candidate.defaultedFields ?? [],
       replaceData: candidate.replaceData ?? false,
     }),
   );

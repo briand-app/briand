@@ -29,7 +29,7 @@ import {
 import { setStarterHandoffToken } from '../wallet-approval';
 import type { OnboardingConnectIntent } from './types';
 
-export const INVALID_INVITE_MESSAGE = 'That invite code is invalid, already used, or expired.';
+const INVALID_INVITE_MESSAGE = 'That invite code is invalid, already used, or expired.';
 
 export async function redeemBlindTokensOnGateway(
   ownerDid: string,

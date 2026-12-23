@@ -1,13 +1,59 @@
-import { sanitizeAttachmentRefs } from '@briand/shared/attachments';
 import type { BackgroundDataRecord } from '@briand/shared/background-data';
 import { BRIAND_PROTOCOL_URI } from '@briand/shared/briand-protocol';
 import { isRecord } from '@briand/shared/record-schema';
 import { JobExecutionError, type JobExecutionContext } from '../background-job-runner.js';
 import type { BackgroundWorkspace } from '../background-workspace.js';
-import { MAX_ASSISTANT_ATTACHMENTS } from './attachments.js';
+import { formatApprovedPlanUserMessage } from '../inference/prompts.js';
+import { sanitizeAssistantAttachmentRefs, withAttachmentNote } from './attachments.js';
 import type { BackgroundChatInput, ChatCheckpoint, ChatStepNotifier, StoredChatRecord } from './types.js';
 
 const CONVERSATION_DELETED_DURING_REPLY = 'This conversation was deleted while the reply was running.';
+
+/** Builds the chronological conversation message list for inference, appending any approved plan and steering notes. */
+export function buildConversationMessages(
+  history: readonly BackgroundDataRecord[],
+  input: BackgroundChatInput,
+  isQuickCapture: boolean,
+  attachments: ChatCheckpoint['attachments'],
+  appliedSteerings?: ChatCheckpoint['appliedSteerings'],
+  approvedPlan?: ChatCheckpoint['plan'],
+) {
+  const planMessage = formatApprovedPlanUserMessage(approvedPlan);
+  const baseUserContent = withAttachmentNote(
+    input.text ||
+      (isQuickCapture
+        ? 'Extract structured items from the attached file(s) and stage a Save card in the right collection(s) with low-confidence fields highlighted.'
+        : 'Please review the attached files.'),
+    attachments,
+  );
+  const steeringBlock = appliedSteerings?.length
+    ? '\n\n' +
+      appliedSteerings
+        .map(item => `[Mid-turn steering from the user — apply to your remaining steps and reply]: ${item.text}`)
+        .join('\n')
+    : '';
+  const finalUserContent = steeringBlock
+    ? steeringBlock.length >= 32_000
+      ? steeringBlock.slice(-32_000)
+      : `${baseUserContent.slice(0, Math.max(0, 32_000 - steeringBlock.length))}${steeringBlock}`
+    : baseUserContent;
+  return [
+    ...history.map(record => {
+      const rawContent = String(record.data.content || '');
+      const base =
+        rawContent || (sanitizeAssistantAttachmentRefs(record.data.attachments).length ? '(Attached files)' : '');
+      return {
+        role: record.data.role as 'user' | 'assistant',
+        content: withAttachmentNote(base, record.data.attachments),
+      };
+    }),
+    ...(planMessage ? [{ role: 'user' as const, content: planMessage }] : []),
+    {
+      role: 'user' as const,
+      content: finalUserContent,
+    },
+  ];
+}
 
 /** Ensures the assistant message timestamp sorts strictly after the user message timestamp. */
 export function nextAnswerCreatedAt(state: ChatCheckpoint): string {
@@ -111,10 +157,10 @@ function collectAssistantReplyMetadata(state: ChatCheckpoint) {
   const publications = (state.queuedApps ?? [])
     .filter(job => job.kind === 'apps.publish' && !job.buildJobId)
     .map(job => job.jobId);
-  const assistantAttachments = sanitizeAttachmentRefs([
+  const assistantAttachments = sanitizeAssistantAttachmentRefs([
     ...(state.derivedAttachments ?? []).map(item => item.ref),
     ...(state.generatedAttachments ?? []),
-  ]).slice(0, MAX_ASSISTANT_ATTACHMENTS);
+  ]);
   return { savedModules, savedReceipts, builds, publications, assistantAttachments };
 }
 

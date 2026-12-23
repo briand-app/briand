@@ -3,6 +3,8 @@ export type JsonSchema =
   | boolean
   | {
       [key: string]: unknown;
+      $id?: string;
+      $schema?: string;
       type?: string | string[];
       title?: string;
       description?: string;
@@ -32,16 +34,44 @@ export type JsonSchema =
       additionalProperties?: JsonSchema;
       readOnly?: boolean;
     };
-const record = (value: unknown): Record<string, unknown> =>
-  value && typeof value === 'object' && !Array.isArray(value) ? (value as Record<string, unknown>) : {};
+const BLOCKED_POINTER_SEGMENTS = new Set(['__proto__', 'constructor', 'prototype']);
+const MAX_REF_HOPS = 16;
 
-/** Follows a local `#/...` reference, keeping the referring schema's own keywords. */
+function lookupLocalPointer(root: JsonSchema, ref: string): unknown {
+  if (!ref.startsWith('#/') || typeof root === 'boolean') return undefined;
+  let current: unknown = root;
+  for (const rawPart of ref.slice(2).split('/')) {
+    const part = rawPart.replace(/~1/g, '/').replace(/~0/g, '~');
+    if (BLOCKED_POINTER_SEGMENTS.has(part)) return undefined;
+    if (!current || typeof current !== 'object' || !Object.hasOwn(current, part)) return undefined;
+    current = (current as Record<string, unknown>)[part];
+  }
+  return current;
+}
+
+/** Follows local `#/...` references (bounded multi-hop with cycle and prototype guards), keeping referring keywords. */
 export function resolveSchema(schema: JsonSchema, root: JsonSchema): JsonSchema {
   if (typeof schema === 'boolean' || !schema.$ref?.startsWith('#/')) return schema;
-  let current: unknown = root;
-  for (const part of schema.$ref.slice(2).split('/'))
-    current = record(current)[part.replace(/~1/g, '/').replace(/~0/g, '~')];
-  return current && typeof current === 'object'
-    ? ({ ...record(current), ...schema, $ref: undefined } as JsonSchema)
-    : schema;
+  const layers: Array<Record<string, unknown>> = [schema];
+  const seen = new Set<string>();
+  let ref: string | undefined = schema.$ref;
+  for (let hop = 0; hop < MAX_REF_HOPS && typeof ref === 'string' && ref.startsWith('#/'); hop++) {
+    if (seen.has(ref)) break;
+    seen.add(ref);
+    const target = lookupLocalPointer(root, ref);
+    if (typeof target === 'boolean') {
+      return layers.length === 1 && Object.keys(schema).every(key => key === '$ref') ? target : schema;
+    }
+    if (!target || typeof target !== 'object' || Array.isArray(target)) break;
+    const targetObj = target as Record<string, unknown>;
+    layers.push(targetObj);
+    ref = typeof targetObj.$ref === 'string' ? targetObj.$ref : undefined;
+  }
+  if (layers.length === 1) return schema;
+  const merged: Record<string, unknown> = {};
+  for (let i = layers.length - 1; i >= 0; i--) {
+    Object.assign(merged, layers[i]);
+  }
+  merged.$ref = undefined;
+  return merged as JsonSchema;
 }

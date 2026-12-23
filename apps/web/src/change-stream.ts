@@ -259,7 +259,7 @@ export class ChangeStream {
             if (stopped()) break;
             if (jobs !== 'same') this.emit('jobs');
             if (jobs === 'changed')
-              for (const topic of ['reviews', 'receipts', 'apps', 'directory'] as const) this.emit(topic);
+              for (const topic of ['reviews', 'receipts', 'apps', 'directory', 'routines'] as const) this.emit(topic);
           }
         }
       })();
@@ -293,23 +293,50 @@ export function mergeJobs(
 
 /**
  * Follows one job without polling: each `next()` resolves with the job's next state as the
- * stream pushes it. When the stream could only say "something changed" (or stays quiet for
- * `maxWaitMs`, as a safety net), it reads the job instead.
+ * stream pushes it. Call with `initialJobId` omitted before `submit()` and call `bind(job.id, job)`
+ * right after so fast SSE transitions during `submit()` are captured immediately without a 20 s wait.
+ * When the stream could only say "something changed" (or stays quiet for `maxWaitMs`, as a safety
+ * net), it reads the job instead.
  */
-export function followJob(owner: string, jobId: string) {
+export function followJob(owner: string, initialJobId?: string) {
+  let targetId = initialJobId;
+  const buffered = new Map<string, BackgroundJob>();
   let latest: BackgroundJob | undefined,
     stale = false,
     wake: (() => void) | undefined;
   const unwatch = watchChanges(owner, 'jobs', detail => {
-    if (!detail?.jobs) stale = true;
-    else {
-      const job = detail.jobs.find(item => item.id === jobId);
+    if (!detail?.jobs) {
+      stale = true;
+    } else if (!targetId) {
+      for (const item of detail.jobs) {
+        const prev = buffered.get(item.id);
+        if (!prev || (item.updatedAt ?? '') >= (prev.updatedAt ?? '')) buffered.set(item.id, item);
+      }
+      return;
+    } else {
+      const job = detail.jobs.find(item => item.id === targetId);
       if (!job) return;
       latest = job;
     }
     wake?.();
   });
   return {
+    bind(jobId: string, current?: BackgroundJob) {
+      targetId = jobId;
+      const seen = buffered.get(jobId);
+      buffered.clear();
+      if (
+        seen &&
+        (!current ||
+          (seen.updatedAt ?? '') > (current.updatedAt ?? '') ||
+          seen.status !== current.status ||
+          seen.stage !== current.stage ||
+          (seen.progress?.text ?? '') !== (current.progress?.text ?? '') ||
+          (seen.progress?.steps?.length ?? 0) !== (current.progress?.steps?.length ?? 0))
+      ) {
+        latest = seen;
+      }
+    },
     async next(signal: AbortSignal, read: () => Promise<BackgroundJob>, maxWaitMs = 20_000): Promise<BackgroundJob> {
       signal.throwIfAborted();
       if (!latest && !stale) {

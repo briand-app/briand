@@ -1,5 +1,5 @@
 import { randomBytes } from 'node:crypto';
-import type { ConnectorMemoryScope } from '@briand/shared/capability-contract';
+import type { ConnectorMemoryScope, ConnectorRegistrationEntry } from '@briand/shared/capability-contract';
 import type { NextFunction, Request, Response } from 'express';
 import { EntitlementError } from '../../entitlement-ledger.js';
 import type { InferenceAuth } from '../../inference-auth.js';
@@ -13,7 +13,7 @@ import {
 import { PKCE_S256_CHALLENGE_RE } from '../../wallet-oauth/issuer/types.js';
 import type { OAuthIssuer } from '../../wallet-oauth/oidc-issuer.js';
 import { WalletConnectError } from '../../wallet-oauth/wallet-transactions.js';
-import { renderOAuthAuthorizeHtml, renderOAuthUpgradeConfirmHtml } from '../oauth-consent-pages.js';
+import { renderOAuthAuthorizeHtml, renderOAuthUpgradeConfirmHtml } from '../consent/pages.js';
 import {
   buildAuthorizeFormActionCsp,
   clearConsentSessionCookie,
@@ -215,105 +215,99 @@ export async function parseAuthorizeQuery(req: Request, oauthIssuer: OAuthIssuer
   };
 }
 
-function tryRenderVerifyInvalidScope(
+export function sendAuthorizeHtmlPage(
+  res: Response,
+  oauthIssuer: OAuthIssuer,
+  input: {
+    status?: number;
+    transactionId: string;
+    client?: RegisteredOAuthClient;
+    redirectUri: string;
+    walletUri?: string;
+    walletApproved?: boolean;
+    verificationSymbols?: ReadonlyArray<{ id: number; emoji: string; label: string }>;
+    requestedScopes: string[];
+    activeExisting?: ConnectorRegistrationEntry;
+    selectedScopes?: string[];
+    selectedMemoryScopes?: ConnectorMemoryScope[];
+    consentCsrf?: string;
+    errorMessage?: string;
+  },
+): Response {
+  const cspNonce = randomBytes(16).toString('base64');
+  setAuthorizeHtmlHeaders(res, input.redirectUri, cspNonce);
+  return res
+    .status(input.status ?? 200)
+    .type('html')
+    .send(
+      renderOAuthAuthorizeHtml({
+        transactionId: input.transactionId,
+        displayName: input.client?.displayName ?? 'Your AI tool',
+        verifiedOrigin: input.client?.verifiedOrigin,
+        redirectUri: input.redirectUri,
+        allLoopbackRedirects: isAllLoopbackRedirects(input.client?.redirectUris),
+        walletUri: input.walletUri,
+        walletOrigin: oauthIssuer.walletTransactions.walletOrigin,
+        ...(input.walletApproved !== undefined ? { walletApproved: input.walletApproved } : {}),
+        ...(input.verificationSymbols ? { verificationSymbols: input.verificationSymbols } : {}),
+        requestedScopes: input.requestedScopes,
+        ...(input.activeExisting
+          ? {
+              isUpgrade: true,
+              existingScopes: input.activeExisting.grantedScopes ?? [],
+              existingMemoryScopes: input.activeExisting.allowedMemoryScopes,
+            }
+          : {}),
+        ...(input.selectedScopes !== undefined ? { selectedScopes: input.selectedScopes } : {}),
+        ...(input.selectedMemoryScopes !== undefined ? { selectedMemoryScopes: input.selectedMemoryScopes } : {}),
+        cspNonce,
+        ...(input.consentCsrf ? { consentCsrf: input.consentCsrf } : {}),
+        ...(input.errorMessage ? { errorMessage: input.errorMessage } : {}),
+      }),
+    );
+}
+
+function tryRenderVerifyRetryPage(
   req: Request,
   res: Response,
   deps: Pick<OAuthBrowserAuthorizeDeps, 'auth' | 'oauthIssuer'>,
   txId: string,
   txStatus: NonNullable<ReturnType<typeof getTxStatusSafe>>,
-  err: OAuthEnrollmentError,
-  consentCsrf?: string,
+  options: {
+    status: number;
+    errorMessage: string;
+    defaultEmptyScopesOnMissing?: boolean;
+    consentCsrf?: string;
+  },
 ): boolean {
   if (!txStatus.oauthBinding) return false;
   const { auth, oauthIssuer } = deps;
   const client = oauthIssuer.connectController.getClient(txStatus.oauthBinding.clientId);
   const verifiedOwner = oauthIssuer.walletTransactions.getCachedVerifiedOwnerDid(txId);
   const browserOwner = auth.account(req);
+  const matchedOwner = browserOwner && (!verifiedOwner || browserOwner === verifiedOwner) ? browserOwner : undefined;
   const existingConn =
-    browserOwner && verifiedOwner && browserOwner === verifiedOwner && client
-      ? oauthIssuer.connectController.getConnectorByClient(verifiedOwner, client.clientId)
+    matchedOwner && client
+      ? oauthIssuer.connectController.getConnectorByClient(matchedOwner, client.clientId)
       : undefined;
   const activeExisting = existingConn && !existingConn.revokedAt ? existingConn : undefined;
-  const { rawApprovedScopes: retryApprovedScopes, rawMemoryScopes: retryMemoryScopes } = extractConsentScopeInputs(
-    (req.body || {}) as Record<string, unknown>,
-  );
-  const cspNonce = randomBytes(16).toString('base64');
-  setAuthorizeHtmlHeaders(res, txStatus.oauthBinding.redirectUri, cspNonce);
-  res
-    .status(err.status)
-    .type('html')
-    .send(
-      renderOAuthAuthorizeHtml({
-        transactionId: txStatus.transactionId,
-        displayName: client?.displayName ?? 'Your AI tool',
-        verifiedOrigin: client?.verifiedOrigin,
-        redirectUri: txStatus.oauthBinding.redirectUri,
-        allLoopbackRedirects: isAllLoopbackRedirects(client?.redirectUris),
-        walletUri: txStatus.hasWalletResponse ? undefined : oauthIssuer.walletTransactions.getPendingWalletUri(txId),
-        walletOrigin: oauthIssuer.walletTransactions.walletOrigin,
-        walletApproved: txStatus.hasWalletResponse,
-        verificationSymbols: txStatus.verificationSymbols,
-        requestedScopes: Array.isArray(txStatus.oauthBinding.requestedScopes)
-          ? txStatus.oauthBinding.requestedScopes
-          : [],
-        isUpgrade: Boolean(activeExisting),
-        existingScopes: activeExisting?.grantedScopes,
-        existingMemoryScopes: activeExisting?.allowedMemoryScopes,
-        selectedScopes: retryApprovedScopes ?? [],
-        selectedMemoryScopes:
-          retryMemoryScopes !== undefined
-            ? (retryMemoryScopes as ConnectorMemoryScope[])
-            : activeExisting?.allowedMemoryScopes,
-        cspNonce,
-        ...(consentCsrf ? { consentCsrf } : {}),
-        errorMessage: err.message,
-      }),
-    );
-  return true;
-}
-
-function tryRenderVerifyWalletRetry(
-  res: Response,
-  oauthIssuer: OAuthIssuer,
-  txId: string,
-  txStatus: NonNullable<ReturnType<typeof getTxStatusSafe>>,
-  err: WalletConnectError,
-  consentCsrf?: string,
-): boolean {
-  if (!txStatus.oauthBinding || txStatus.attemptsRemaining <= 0) return false;
-  const client = oauthIssuer.connectController.getClient(txStatus.oauthBinding.clientId);
-  const cspNonce = randomBytes(16).toString('base64');
-  const friendlyMessage =
-    err.code === 'connect-response-pending' || !txStatus.hasWalletResponse
-      ? txStatus.verificationSymbols?.length === 3
-        ? 'Finish matching the 3 symbols and approving in your Enbox Wallet first.'
-        : 'Finish approving in your Enbox Wallet first.'
-      : err.code === 'wallet-verification-failed'
-        ? 'Wallet verification did not match. Please try again.'
-        : err.message;
-  const scopes = Array.isArray(txStatus.oauthBinding.requestedScopes) ? txStatus.oauthBinding.requestedScopes : [];
-  const walletUri = txStatus.hasWalletResponse ? undefined : oauthIssuer.walletTransactions.getPendingWalletUri(txId);
-  setAuthorizeHtmlHeaders(res, txStatus.oauthBinding.redirectUri, cspNonce);
-  res
-    .status(err.status)
-    .type('html')
-    .send(
-      renderOAuthAuthorizeHtml({
-        transactionId: txStatus.transactionId,
-        displayName: client?.displayName ?? 'Your AI tool',
-        verifiedOrigin: client?.verifiedOrigin,
-        redirectUri: txStatus.oauthBinding.redirectUri,
-        allLoopbackRedirects: isAllLoopbackRedirects(client?.redirectUris),
-        walletUri,
-        walletOrigin: oauthIssuer.walletTransactions.walletOrigin,
-        walletApproved: txStatus.hasWalletResponse,
-        verificationSymbols: txStatus.verificationSymbols,
-        requestedScopes: scopes,
-        cspNonce,
-        ...(consentCsrf ? { consentCsrf } : {}),
-        errorMessage: friendlyMessage,
-      }),
-    );
+  const { rawApprovedScopes, rawMemoryScopes } = extractConsentScopeInputs((req.body || {}) as Record<string, unknown>);
+  sendAuthorizeHtmlPage(res, oauthIssuer, {
+    status: options.status,
+    transactionId: txStatus.transactionId,
+    client,
+    redirectUri: txStatus.oauthBinding.redirectUri,
+    walletUri: txStatus.hasWalletResponse ? undefined : oauthIssuer.walletTransactions.getPendingWalletUri(txId),
+    walletApproved: txStatus.hasWalletResponse,
+    verificationSymbols: txStatus.verificationSymbols,
+    requestedScopes: Array.isArray(txStatus.oauthBinding.requestedScopes) ? txStatus.oauthBinding.requestedScopes : [],
+    activeExisting,
+    selectedScopes:
+      rawApprovedScopes !== undefined ? rawApprovedScopes : options.defaultEmptyScopesOnMissing ? [] : undefined,
+    selectedMemoryScopes: rawMemoryScopes !== undefined ? (rawMemoryScopes as ConnectorMemoryScope[]) : undefined,
+    consentCsrf: options.consentCsrf,
+    errorMessage: options.errorMessage,
+  });
   return true;
 }
 
@@ -343,10 +337,35 @@ export function handleVerifyError(
     const retryable = Boolean(txStatus?.oauthBinding && !TERMINAL_TX_STATUSES.includes(txStatus.status));
     if (retryable && txStatus) {
       if (err instanceof OAuthEnrollmentError && err.code === 'invalid_scope') {
-        if (tryRenderVerifyInvalidScope(req, res, deps, txId, txStatus, err, consentCsrf)) return;
+        if (
+          tryRenderVerifyRetryPage(req, res, deps, txId, txStatus, {
+            status: err.status,
+            errorMessage: err.message,
+            defaultEmptyScopesOnMissing: true,
+            consentCsrf,
+          })
+        ) {
+          return;
+        }
       }
-      if (err instanceof WalletConnectError) {
-        if (tryRenderVerifyWalletRetry(res, deps.oauthIssuer, txId, txStatus, err, consentCsrf)) return;
+      if (err instanceof WalletConnectError && txStatus.attemptsRemaining > 0) {
+        const friendlyMessage =
+          err.code === 'connect-response-pending' || !txStatus.hasWalletResponse
+            ? txStatus.verificationSymbols?.length === 3
+              ? 'Finish matching the 3 symbols and approving in your Enbox Wallet first.'
+              : 'Finish approving in your Enbox Wallet first.'
+            : err.code === 'wallet-verification-failed'
+              ? 'Wallet verification did not match. Please try again.'
+              : err.message;
+        if (
+          tryRenderVerifyRetryPage(req, res, deps, txId, txStatus, {
+            status: err.status,
+            errorMessage: friendlyMessage,
+            consentCsrf,
+          })
+        ) {
+          return;
+        }
       }
     }
     return sendOAuthHtmlError(res, err.status, {

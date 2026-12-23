@@ -1,7 +1,7 @@
 import assert from 'node:assert/strict';
 import test from 'node:test';
 import { AppDataSources, expandAppSource } from './app-data-sources.js';
-import { readFieldByPath, type AppDataSource } from '@briand/shared/app-data-sources';
+import type { AppDataSource } from '@briand/shared/app-data-sources';
 import { parseCsv, parseRss } from '@briand/microapp-runtime/data-parsers';
 
 const source: AppDataSource = {
@@ -110,14 +110,7 @@ test('AppDataSources queues concurrent bursts instead of rejecting with 503 and 
   assert.equal(peakInFlight, 8);
 });
 
-test('readFieldByPath resolves flat and nested dot-paths safely and probe reports corsDirect', async () => {
-  assert.equal(readFieldByPath({ symbol: 'AAPL' }, 'symbol'), 'AAPL');
-  assert.equal(readFieldByPath({ instrument: { symbol: 'NVDA', exchange: 'NASDAQ' } }, 'instrument.symbol'), 'NVDA');
-  assert.equal(readFieldByPath({ amount: { value: 42, currency: 'EUR' } }, 'amount.currency'), 'EUR');
-  assert.equal(readFieldByPath({ amount: { currency: 'USD' } }, 'amount.missing'), undefined);
-  assert.equal(readFieldByPath({ a: 1 }, '__proto__.polluted'), undefined);
-  assert.equal(readFieldByPath({ a: 1 }, 'constructor.name'), undefined);
-
+test('probe reports corsDirect', async () => {
   const service = new AppDataSources({
     secret: 'test-cors-probe-secret-minimum-32-bytes!',
     dnsLookup: async () => [{ address: '93.184.216.34', family: 4 }],

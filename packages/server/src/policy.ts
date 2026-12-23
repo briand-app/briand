@@ -136,7 +136,6 @@ export class GuardedInferenceProvider implements InferenceProvider {
       content: REFUSAL,
       model: result?.model ?? this.model,
       reasoningDetails: [],
-      subagents: [],
       toolRuns: [],
       sources: [],
       durationMs: Date.now() - started,
@@ -338,16 +337,6 @@ export class GuardedInferenceProvider implements InferenceProvider {
           // the browser. Progress contains only application-selected status labels.
           if (this.containsSecret(event)) return;
           if (event.type === 'steering') emit({ type: 'steering', text: 'Applying your guidance' });
-          if (event.type === 'agent')
-            emit({
-              type: 'agent',
-              agent: {
-                id: event.agent.id,
-                role: event.agent.role,
-                status: event.agent.status,
-                task: 'Working on the current request.',
-              },
-            });
           if (event.type === 'tool')
             emit({
               type: 'tool',
@@ -405,7 +394,6 @@ export class GuardedInferenceProvider implements InferenceProvider {
       const outputForCheck = {
         content: result.content,
         reasoningDetails: result.reasoningDetails,
-        subagents: result.subagents,
         ...(result.sources?.length ? { sources: result.sources } : {}),
         generationIds: result.generationIds,
         finishReason: result.finishReason,
@@ -423,7 +411,6 @@ export class GuardedInferenceProvider implements InferenceProvider {
         return blocked;
       }
       progress('output', 'completed', 'Response checked');
-      for (const agent of result.subagents) emit({ type: 'agent', agent });
       const reasoning = result.reasoningDetails.map((detail: any) => detail?.text || detail?.summary || '').join('\n');
       if (reasoning) emit({ type: 'reasoning', content: reasoning });
       emit({ type: 'delta', content: result.content });
@@ -473,7 +460,6 @@ export class GuardedInferenceProvider implements InferenceProvider {
       failure.partialResult = {
         content: '',
         reasoningDetails: [],
-        subagents: [],
         toolRuns: coarseToolRuns,
         sources: [],
         model: partial?.model ?? this.model,

@@ -94,6 +94,7 @@ export function createSecurityMiddleware(options: {
     onStateDirty,
   } = options;
   return (req, res, next) => {
+    res.locals.production = production;
     const pathLower = req.path.toLowerCase();
     const isStateMutation =
       (['POST', 'PATCH', 'PUT', 'DELETE'].includes(req.method) &&
@@ -247,10 +248,16 @@ export function createApiBodyObjectMiddleware(): express.RequestHandler {
   };
 }
 
-export function createErrorHandler(expandedSecrets: readonly string[]): express.ErrorRequestHandler {
+export function createErrorHandler(
+  expandedSecrets: readonly string[],
+  options?: { production?: boolean },
+): express.ErrorRequestHandler {
   return (error: any, req: Request, res: Response, _next: NextFunction) => {
     if (res.headersSent) return res.end();
-    const status = Number(error.status) || 500;
+    const rawStatus = Number(error?.status);
+    const status = Number.isInteger(rawStatus) && rawStatus >= 400 && rawStatus <= 599 ? rawStatus : 500;
+    const isProduction =
+      options?.production ?? (res.locals.production === true || process.env.NODE_ENV === 'production');
     if (status >= 500) {
       console.warn(
         JSON.stringify({
@@ -262,9 +269,12 @@ export function createErrorHandler(expandedSecrets: readonly string[]): express.
         }),
       );
     }
-    res.status(status >= 400 && status <= 599 ? status : 500).json({
-      error: formatSafeErrorMessage(error, expandedSecrets),
-      ...(typeof error?.code === 'string' ? { code: error.code } : {}),
+    const isExplicitHttpError =
+      error instanceof TurnError || (error instanceof Error && (error as { expose?: unknown }).expose === true);
+    const redactInternal500 = status === 500 && isProduction && !isExplicitHttpError;
+    res.status(status).json({
+      error: redactInternal500 ? 'Internal server error.' : formatSafeErrorMessage(error, expandedSecrets),
+      ...(typeof error?.code === 'string' && !redactInternal500 ? { code: error.code } : {}),
     });
   };
 }

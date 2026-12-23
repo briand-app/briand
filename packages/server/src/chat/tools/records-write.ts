@@ -5,14 +5,14 @@ import { detectCredentialLeak, hasSecretFieldKey } from '@briand/shared/memory';
 import { captureDescriptors, captureReadablePaths, type DirectoryModule } from '@briand/shared/module-directory';
 import { appPathParent } from '@briand/shared/personal-apps';
 import { canonicalJson, isRecord, validRecordParent } from '@briand/shared/record-schema';
-import { JobExecutionError, JobWaitError } from '../../background-job-runner.js';
+import { JobExecutionError } from '../../background-job-runner.js';
 import { type CaptureInput, MAX_CAPTURE_BATCH_RECORDS } from '../../capture/index.js';
 import type { InferenceTool } from '../../inference.js';
 import { completeDateTimes } from '../../record-repair.js';
 import { type SchemaValidationResult, validateImportedSchema } from '../../schema-validation.js';
 import { enrichIdentityDocumentSources, IDENTITY_DOCUMENT_MODULE } from '../attachments.js';
 import { parentRecordRequiredResult } from '../directory.js';
-import { type ChatTurnContext, defineChatTool } from '../types.js';
+import { captureToolWait, type ChatTurnContext, defineChatTool } from '../types.js';
 import {
   alreadySettledResult,
   filterSettledSaveRecords,
@@ -21,18 +21,6 @@ import {
 } from './records-write-settled.js';
 
 type CaptureDescriptor = ReturnType<typeof captureDescriptors>[number];
-
-function captureWaitResult(ctx: ChatTurnContext, error: unknown, message: string | ((wait: JobWaitError) => string)) {
-  if (!(error instanceof JobWaitError)) throw error;
-  ctx.waits.push(error);
-  return {
-    result: {
-      status: error.status,
-      message: typeof message === 'function' ? message(error) : message,
-      ...(isRecord(error.result) ? error.result : {}),
-    },
-  };
-}
 
 function formatSchemaProblems(
   errors: SchemaValidationResult['errors'],
@@ -72,7 +60,7 @@ async function loadExistingRecordsById(
   try {
     await ctx.workspace.data(ctx.owner, { operation: 'check-access', module: moduleUri, access }, ctx.context);
   } catch (error) {
-    return { ok: false as const, response: captureWaitResult(ctx, error, accessMsg) };
+    return { ok: false as const, response: captureToolWait(ctx, error, accessMsg) };
   }
   let existing: BackgroundDataRecord[];
   try {
@@ -85,7 +73,7 @@ async function loadExistingRecordsById(
       parentContextId,
     );
   } catch (error) {
-    return { ok: false as const, response: captureWaitResult(ctx, error, readMsg) };
+    return { ok: false as const, response: captureToolWait(ctx, error, readMsg) };
   }
   const byId = new Map(existing.map(row => [row.id, row]));
   if (requiredIds) {
@@ -270,6 +258,7 @@ async function validateSaveRecordLinks(
   schema: NonNullable<CaptureDescriptor['schema']>,
   records: Record<string, unknown>[],
   hasSchemaProblems: boolean,
+  mode: 'save' | 'update' = 'save',
 ) {
   // Pre-validate compiled typed foreign keys (`briand-ref:...`) and horizontal Enbox
   // RecordReference links before staging reviews so broken IDs return to the model.
@@ -295,13 +284,15 @@ async function validateSaveRecordLinks(
     }
   }
   if (!linkProblems.length) return undefined;
+  const isSave = mode === 'save';
   return {
     result: {
       status: 'invalid_records',
       code: 'CAPTURE_INVALID_REFERENCE',
-      saved: 0,
-      message:
-        'Nothing was saved. One or more referenced IDs do not exist in your authorized collections or belong to a different parent record. Verify existing IDs with module_records and correct the fields.',
+      [isSave ? 'saved' : 'updated']: 0,
+      message: isSave
+        ? 'Nothing was saved. One or more referenced IDs do not exist in your authorized collections or belong to a different parent record. Verify existing IDs with module_records and correct the fields.'
+        : 'Nothing was updated. One or more referenced IDs do not exist in your authorized collections or belong to a different parent record. Verify existing IDs with module_records and correct the fields.',
       problems: linkProblems.slice(0, MAX_CAPTURE_BATCH_RECORDS),
     },
   };
@@ -588,7 +579,7 @@ function buildRecordsSaveTool(ctx: ChatTurnContext): InferenceTool {
             result: { status: 'invalid_records', code: 'CAPTURE_INVALID_REFERENCE', message: error.message },
           };
         }
-        return captureWaitResult(
+        return captureToolWait(
           ctx,
           error,
           wait => `${wait.message} Continue with any other requested saves; the user approves them together.`,
@@ -699,6 +690,16 @@ function buildRecordsUpdateTool(ctx: ChatTurnContext): InferenceTool {
         'update',
       );
       if (validation.response) return validation.response;
+      const linkError = await validateSaveRecordLinks(
+        ctx,
+        collection.bundle,
+        pathName,
+        descriptor.schema,
+        pendingPrepared.map(item => item.data),
+        validation.hasProblems,
+        'update',
+      );
+      if (linkError) return linkError;
       const key = createHash('sha256')
         .update('update:' + canonicalJson({ moduleUri, pathName, parentContextId, updates: pendingPrepared }))
         .digest('hex');
@@ -717,7 +718,12 @@ function buildRecordsUpdateTool(ctx: ChatTurnContext): InferenceTool {
       try {
         return { result: (await ctx.saveRecords(key, candidates, { preVetted: ctx.inTurnPreVetted })).result };
       } catch (error) {
-        return captureWaitResult(ctx, error, wait => `${wait.message} Confirm the update review when prompted.`);
+        if (error instanceof JobExecutionError && error.code === 'CAPTURE_INVALID_REFERENCE') {
+          return {
+            result: { status: 'invalid_records', code: 'CAPTURE_INVALID_REFERENCE', message: error.message },
+          };
+        }
+        return captureToolWait(ctx, error, wait => `${wait.message} Confirm the update review when prompted.`);
       }
     },
   );
@@ -806,7 +812,7 @@ function buildRecordsDeleteTool(ctx: ChatTurnContext): InferenceTool {
       try {
         return { result: (await ctx.saveRecords(key, candidates, { preVetted: ctx.inTurnPreVetted })).result };
       } catch (error) {
-        return captureWaitResult(ctx, error, 'Briand is waiting for owner confirmation before deleting these records.');
+        return captureToolWait(ctx, error, 'Briand is waiting for owner confirmation before deleting these records.');
       }
     },
   );

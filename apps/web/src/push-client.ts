@@ -54,6 +54,68 @@ export async function getExistingPushSubscription(): Promise<PushSubscription | 
   return reg.pushManager.getSubscription();
 }
 
+const LOCAL_PUSH_ENDPOINTS_KEY = 'briand:push-endpoints:v1';
+
+function readLocalPushEndpoints(): Record<string, string> {
+  try {
+    if (typeof localStorage === 'undefined') return {};
+    const raw = localStorage.getItem(LOCAL_PUSH_ENDPOINTS_KEY);
+    if (!raw) return {};
+    const parsed = JSON.parse(raw);
+    if (!parsed || typeof parsed !== 'object' || Array.isArray(parsed)) return {};
+    const out: Record<string, string> = {};
+    for (const [k, v] of Object.entries(parsed)) {
+      if (typeof v === 'string' && v) out[k] = v;
+    }
+    return out;
+  } catch {
+    return {};
+  }
+}
+
+function writeLocalPushEndpoints(map: Record<string, string>): void {
+  try {
+    if (typeof localStorage === 'undefined') return;
+    const entries = Object.entries(map).slice(-24);
+    if (!entries.length) localStorage.removeItem(LOCAL_PUSH_ENDPOINTS_KEY);
+    else localStorage.setItem(LOCAL_PUSH_ENDPOINTS_KEY, JSON.stringify(Object.fromEntries(entries)));
+  } catch {
+    /* ignore storage failures */
+  }
+}
+
+function rememberLocalPushEndpoint(subscriptionId: string, endpoint: string): void {
+  const map = readLocalPushEndpoints();
+  map[subscriptionId] = endpoint;
+  writeLocalPushEndpoints(map);
+}
+
+function takeLocalPushEndpoint(subscriptionId: string): string | undefined {
+  const map = readLocalPushEndpoints();
+  const endpoint = map[subscriptionId];
+  if (subscriptionId in map) {
+    delete map[subscriptionId];
+    writeLocalPushEndpoints(map);
+  }
+  return endpoint;
+}
+
+function sameApplicationServerKey(
+  existingKey: ArrayBuffer | ArrayBufferView | null | undefined,
+  expected: Uint8Array,
+): boolean {
+  if (!existingKey) return false;
+  const actual =
+    existingKey instanceof ArrayBuffer
+      ? new Uint8Array(existingKey)
+      : new Uint8Array(existingKey.buffer, existingKey.byteOffset, existingKey.byteLength);
+  if (actual.byteLength !== expected.byteLength) return false;
+  for (let i = 0; i < actual.byteLength; i++) {
+    if (actual[i] !== expected[i]) return false;
+  }
+  return true;
+}
+
 export async function subscribeToWebPush(vapidPublicKey: string): Promise<PushSubscriptionPublic> {
   if (!isWebPushSupported()) {
     throw new Error('This browser does not support Web Push notifications.');
@@ -63,12 +125,17 @@ export async function subscribeToWebPush(vapidPublicKey: string): Promise<PushSu
     throw new Error('Notification permission was not granted.');
   }
   const reg = await navigator.serviceWorker.ready;
-  const existing = await reg.pushManager.getSubscription();
+  const expectedKey = new Uint8Array(fromBase64Url(vapidPublicKey));
+  let existing = await reg.pushManager.getSubscription();
+  if (existing && existing.options && !sameApplicationServerKey(existing.options.applicationServerKey, expectedKey)) {
+    await existing.unsubscribe().catch(() => {});
+    existing = null;
+  }
   const sub =
     existing ??
     (await reg.pushManager.subscribe({
       userVisibleOnly: true,
-      applicationServerKey: new Uint8Array(fromBase64Url(vapidPublicKey)),
+      applicationServerKey: expectedKey,
     }));
   const rawP256dh = sub.getKey('p256dh');
   const rawAuth = sub.getKey('auth');
@@ -85,16 +152,20 @@ export async function subscribeToWebPush(vapidPublicKey: string): Promise<PushSu
       label: deviceLabel(),
     }),
   });
+  rememberLocalPushEndpoint(res.subscription.id, sub.endpoint);
   return res.subscription;
 }
 
-export async function unsubscribePushDevice(subscriptionId: string, matchEndpointHost?: string): Promise<void> {
+export async function unsubscribePushDevice(subscriptionId: string, matchEndpoint?: string): Promise<void> {
   await backgroundApi(`/push/subscriptions/${encodeURIComponent(subscriptionId)}`, {
     method: 'DELETE',
   });
+  const storedEndpoint = takeLocalPushEndpoint(subscriptionId);
+  const expectedEndpoint = matchEndpoint ?? storedEndpoint;
+  if (!expectedEndpoint) return;
   try {
     const existing = await getExistingPushSubscription();
-    if (existing && (!matchEndpointHost || new URL(existing.endpoint).hostname === matchEndpointHost)) {
+    if (existing && existing.endpoint === expectedEndpoint) {
       await existing.unsubscribe();
     }
   } catch {

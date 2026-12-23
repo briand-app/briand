@@ -134,6 +134,8 @@ export function buildAuthorizeConsentScriptBlock(): string {
           }
         }
         upgradePrefilled = true;
+        var consentModeInput = formEl.querySelector('input[name="consent_mode"]');
+        if (consentModeInput) consentModeInput.value = 'upgrade_prefilled';
         refreshSummary();
         return changed;
       }`;

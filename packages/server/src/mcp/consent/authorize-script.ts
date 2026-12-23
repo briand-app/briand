@@ -211,8 +211,10 @@ ${buildAuthorizePopupScriptBlock()}
       window.addEventListener('pagehide', function() { cleanupPopup(false); });
 
       var pollTimer = null;
+      var pollInFlight = false;
       function pollStatusOnce() {
-        if (ready) return;
+        if (ready || pollInFlight) return;
+        pollInFlight = true;
         fetch('/oauth/authorize/' + encodeURIComponent(txId) + '/status')
           .then(function(r) { return r.ok ? r.json() : null; })
           .then(function(data) {
@@ -253,7 +255,8 @@ ${buildAuthorizePopupScriptBlock()}
               if (pollTimer) { clearInterval(pollTimer); pollTimer = null; }
             }
           })
-          .catch(function() {});
+          .catch(function() {})
+          .finally(function() { pollInFlight = false; });
       }
 
       if (!ready) {

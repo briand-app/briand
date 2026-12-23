@@ -56,7 +56,36 @@ const sharedSockets = new DwnSockets();
 const MAX_SOCKET_REQUEST_BYTES = 64 * 1024;
 /** How long a DWN's answer about whether it offers sockets is remembered. */
 const SOCKET_SUPPORT_TTL_MS = 10 * 60_000;
-const sharedSocketSupport = new Map<string, { answer: Promise<boolean>; until: number }>();
+/** Cap cached DWN socket-support entries so attacker-supplied DID DWN URLs cannot OOM the process. */
+const MAX_SOCKET_SUPPORT_ENTRIES = 256;
+type SocketSupportEntry = { answer: Promise<boolean>; until: number };
+const sharedSocketSupport = new Map<string, SocketSupportEntry>();
+
+function setBoundedSocketSupport(map: Map<string, SocketSupportEntry>, key: string, entry: SocketSupportEntry): void {
+  const now = Date.now();
+  map.delete(key);
+  if (map.size >= MAX_SOCKET_SUPPORT_ENTRIES) {
+    for (const [k, existing] of map) {
+      if (existing.until <= now) map.delete(k);
+    }
+    while (map.size >= MAX_SOCKET_SUPPORT_ENTRIES) {
+      const oldest = map.keys().next().value;
+      if (oldest === undefined) break;
+      map.delete(oldest);
+    }
+  }
+  map.set(key, entry);
+}
+
+function retryAfterSeconds(primary: unknown, fallback?: unknown): number {
+  const first = Number(primary);
+  if (Number.isFinite(first) && first > 0) return first;
+  if (fallback !== undefined) {
+    const second = Number(fallback);
+    if (Number.isFinite(second) && second > 0) return second;
+  }
+  return 1;
+}
 
 /** Closes this process's DWN sockets. A worker calls it before it is suspended: a frozen machine must not hold one. */
 export function closeDwnSockets(): void {
@@ -169,7 +198,8 @@ export class PublicDwnRpcClient implements EnboxRpc {
   private readonly dns: DnsLookupAllFn;
   private readonly pacers: DwnPacers;
   private readonly sockets: DwnSockets | undefined;
-  private readonly socketSupport: Map<string, { answer: Promise<boolean>; until: number }>;
+  private readonly socketSupport: Map<string, SocketSupportEntry>;
+  private closed = false;
   constructor(private readonly options: PublicDwnRpcOptions = {}) {
     this.pacers = options.pace ? new DwnPacers(options.pace) : sharedPacers;
     this.sockets =
@@ -188,7 +218,8 @@ export class PublicDwnRpcClient implements EnboxRpc {
     return { ok: false, status: { code: 501, message: 'Use the DID resolver for identity operations.' } };
   }
   async close(): Promise<void> {
-    for (const controller of this.controllers) controller.abort();
+    this.closed = true;
+    for (const controller of [...this.controllers]) controller.abort();
     this.controllers.clear();
     this.tokens.clear();
   }
@@ -219,16 +250,28 @@ export class PublicDwnRpcClient implements EnboxRpc {
     }
   }
 
-  private async fetch(endpoint: string, init: RequestInit, timeoutMs = 30000, info = false): Promise<Response> {
+  private async fetch(
+    endpoint: string,
+    init: RequestInit,
+    timeoutMs = 30000,
+    info = false,
+    trackController = true,
+  ): Promise<Response> {
     const normalized = normalizeDwnEndpoint(endpoint, this.options.allowLoopback);
     const url = new URL(normalized + (info ? '/info' : ''));
     const controller = new AbortController();
-    this.controllers.add(controller);
+    if (trackController) this.controllers.add(controller);
     const timeout = setTimeout(() => controller.abort(), Math.min(Math.max(timeoutMs, 1000), 300000));
+    timeout.unref?.();
     const signal = init.signal ? AbortSignal.any([init.signal, controller.signal]) : controller.signal;
+    let onAbort: (() => void) | undefined;
     const cleanup = () => {
       clearTimeout(timeout);
-      this.controllers.delete(controller);
+      if (trackController) this.controllers.delete(controller);
+      if (onAbort) {
+        signal.removeEventListener('abort', onAbort);
+        onAbort = undefined;
+      }
     };
     try {
       const address = await this.locate(url, signal);
@@ -247,7 +290,7 @@ export class PublicDwnRpcClient implements EnboxRpc {
             maxUploadBytes: 64 * 1024 * 1024,
           });
       if (response.status >= 300 && response.status < 400) {
-        await response.body?.cancel();
+        await response.body?.cancel().catch(() => {});
         throw new DwnEndpointError(
           'DWN redirects are not followed. Update the server address in your wallet.',
           'DWN_REDIRECT_BLOCKED',
@@ -260,6 +303,25 @@ export class PublicDwnRpcClient implements EnboxRpc {
       const reader = response.body.getReader();
       let size = 0;
       const maxBytes = this.options.maxResponseBytes ?? 64 * 1024 * 1024;
+      const releaseReader = () => {
+        try {
+          reader.releaseLock();
+        } catch {
+          /* already released */
+        }
+      };
+      onAbort = () => {
+        cleanup();
+        void reader
+          .cancel()
+          .catch(() => {})
+          .finally(releaseReader);
+      };
+      if (signal.aborted) {
+        onAbort();
+        throw signal.reason ?? new Error('The request was cancelled.');
+      }
+      signal.addEventListener('abort', onAbort, { once: true });
       return new Response(
         new ReadableStream<Uint8Array>({
           async pull(stream) {
@@ -268,6 +330,7 @@ export class PublicDwnRpcClient implements EnboxRpc {
               const next = await reader.read();
               if (next.done) {
                 cleanup();
+                releaseReader();
                 stream.close();
                 return;
               }
@@ -275,23 +338,25 @@ export class PublicDwnRpcClient implements EnboxRpc {
               if (size > maxBytes) throw new Error('DWN response exceeds its size limit.');
               stream.enqueue(next.value);
             } catch (error) {
-              controller.abort();
               cleanup();
+              controller.abort();
               await reader.cancel().catch(() => {});
+              releaseReader();
               stream.error(error);
             }
           },
           async cancel(reason) {
-            controller.abort();
             cleanup();
+            controller.abort();
             await reader.cancel(reason).catch(() => {});
+            releaseReader();
           },
         }),
         { status: response.status, headers: response.headers },
       );
     } catch (error) {
-      controller.abort();
       cleanup();
+      controller.abort();
       throw error;
     }
   }
@@ -387,9 +452,7 @@ export class PublicDwnRpcClient implements EnboxRpc {
     }
     if (answer.error) {
       if (answer.error.code === JsonRpcErrorCodes.TooManyRequests)
-        throw new RateLimitError(
-          Number(answer.error.data?.retryAfterSec) > 0 ? Number(answer.error.data.retryAfterSec) : 1,
-        );
+        throw new RateLimitError(retryAfterSeconds(answer.error.data?.retryAfterSec));
       throw new DwnRpcError(answer.error.code, 'The DWN could not complete the request.');
     }
     const reply = answer.result?.reply as DwnRpcResponse | undefined;
@@ -400,23 +463,40 @@ export class PublicDwnRpcClient implements EnboxRpc {
   /** Whether the DWN says it answers on a socket. Asked once and remembered; a DWN that cannot say is treated as not. */
   private offersSockets(normalized: string): Promise<boolean> {
     const known = this.socketSupport.get(normalized);
-    if (known && known.until > Date.now()) return known.answer;
+    if (known && known.until > Date.now()) {
+      // Refresh LRU position on cache hit.
+      this.socketSupport.delete(normalized);
+      this.socketSupport.set(normalized, known);
+      return known.answer;
+    }
+    const isShared = this.socketSupport === sharedSocketSupport;
+    let abortedByClose = false;
     const answer = (async () => {
+      let response: Response | undefined;
       try {
-        const response = await this.fetch(normalized, {}, 10_000, true);
+        // Never bind a shared /info probe to a single client's lifecycle: closing one client must
+        // not abort the probe and poison sharedSocketSupport for other clients.
+        response = await this.fetch(normalized, {}, 10_000, true, !isShared);
         if (!response.ok) {
-          await response.body?.cancel();
+          await response.body?.cancel().catch(() => {});
           return false;
         }
         return ((await response.json()) as ServerInfo).webSocketSupport === true;
       } catch {
+        await response?.body?.cancel().catch(() => {});
+        if (!isShared && this.closed) abortedByClose = true;
         return false;
       }
     })();
-    this.socketSupport.set(normalized, { answer, until: Date.now() + SOCKET_SUPPORT_TTL_MS });
-    // An answer of no (often a passing failure to ask) is asked again sooner.
+    setBoundedSocketSupport(this.socketSupport, normalized, { answer, until: Date.now() + SOCKET_SUPPORT_TTL_MS });
+    // An answer of no (often a passing failure to ask) is asked again sooner; an aborted per-client probe is not cached.
     void answer.then(yes => {
-      if (!yes) this.socketSupport.set(normalized, { answer, until: Date.now() + 60_000 });
+      if (this.socketSupport.get(normalized)?.answer !== answer) return;
+      if (abortedByClose) {
+        this.socketSupport.delete(normalized);
+      } else if (!yes) {
+        setBoundedSocketSupport(this.socketSupport, normalized, { answer, until: Date.now() + 60_000 });
+      }
     });
     return answer;
   }
@@ -455,9 +535,9 @@ export class PublicDwnRpcClient implements EnboxRpc {
       request.timeoutMs,
     );
     if (response.status === 429) {
-      const after = Number(response.headers.get('retry-after'));
-      await response.body?.cancel();
-      throw new RateLimitError(Number.isFinite(after) && after > 0 ? after : 1);
+      const waitSec = retryAfterSeconds(response.headers.get('retry-after'));
+      await response.body?.cancel().catch(() => {});
+      throw new RateLimitError(waitSec);
     }
     if (response.status === 413 || response.status === 507) {
       await response.body?.cancel().catch(() => {});
@@ -471,7 +551,7 @@ export class PublicDwnRpcClient implements EnboxRpc {
     }
     // A gateway in front of the DWN answering for it: the DWN itself never saw the request.
     if ([502, 503, 504].includes(response.status) && !response.headers.get('dwn-response')) {
-      await response.body?.cancel();
+      await response.body?.cancel().catch(() => {});
       throw Object.assign(new Error('The DWN is temporarily unavailable.'), { transient: true });
     }
     const header = response.headers.get('dwn-response');
@@ -488,16 +568,22 @@ export class PublicDwnRpcClient implements EnboxRpc {
     }
     if (parsed.error) {
       await response.body?.cancel().catch(() => {});
-      if (parsed.error.code === JsonRpcErrorCodes.TooManyRequests) throw new RateLimitError(1);
+      if (parsed.error.code === JsonRpcErrorCodes.TooManyRequests) {
+        throw new RateLimitError(
+          retryAfterSeconds(parsed.error.data?.retryAfterSec, response.headers.get('retry-after')),
+        );
+      }
       throw new DwnRpcError(parsed.error.code, 'The DWN could not complete the request.');
     }
     if (header) {
       const entry = parsed.result.reply?.entry ?? parsed.result.reply?.record;
-      if (!entry || !response.body) {
-        await response.body?.cancel();
+      if (!entry || !response.body || typeof parsed.result.reply?.status?.code !== 'number') {
+        await response.body?.cancel().catch(() => {});
         throw new Error('The DWN returned an invalid record stream.');
       }
       entry.data = response.body;
+    } else if (response.body && !response.bodyUsed) {
+      await response.body.cancel().catch(() => {});
     }
     return parsed.result;
   }
@@ -562,10 +648,16 @@ export class PublicDwnRpcClient implements EnboxRpc {
   async getServerInfo(endpoint: string): Promise<ServerInfo> {
     const response = await this.fetch(endpoint, {}, 15000, true);
     if (!response.ok) {
-      await response.body?.cancel();
+      await response.body?.cancel().catch(() => {});
       throw new Error('The DWN server information is unavailable.');
     }
-    const info = (await response.json()) as ServerInfo;
+    let info: ServerInfo;
+    try {
+      info = (await response.json()) as ServerInfo;
+    } catch (error) {
+      await response.body?.cancel().catch(() => {});
+      throw error;
+    }
     return { ...info, url: normalizeDwnEndpoint(endpoint, this.options.allowLoopback), webSocketSupport: false };
   }
 }

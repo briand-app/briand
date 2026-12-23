@@ -1,6 +1,7 @@
 import { spawn } from 'node:child_process';
 import { readdirSync } from 'node:fs';
 import { join } from 'node:path';
+import { fileURLToPath } from 'node:url';
 
 const MICROAPPS_RE = /^microapp-.*\.test\.ts$/;
 const MICROAPPS_RUNTIME_RE = /^microapp-(?:hardening|intent-checks|screenshots)\.test\.ts$/;
@@ -19,7 +20,7 @@ const CONCURRENCY = {
   integration: 3,
 };
 
-const srcDir = new URL('../src', import.meta.url).pathname;
+const srcDir = fileURLToPath(new URL('../src', import.meta.url));
 const allFiles = readdirSync(srcDir)
   .filter(name => name.endsWith('.test.ts'))
   .sort();
@@ -82,7 +83,7 @@ const concurrency = bucketFlag ? CONCURRENCY[bucketFlag] : 3;
 
 const child = spawn(process.execPath, ['--import', 'tsx', '--test', `--test-concurrency=${concurrency}`, ...selected], {
   stdio: 'inherit',
-  cwd: new URL('..', import.meta.url).pathname,
+  cwd: fileURLToPath(new URL('..', import.meta.url)),
 });
 child.on('exit', (code, signal) => {
   if (signal) process.kill(process.pid, signal);

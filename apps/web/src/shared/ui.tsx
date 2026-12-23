@@ -14,6 +14,24 @@ export {
 const FOCUSABLE_SELECTOR =
   'button:enabled, a[href], input:enabled, textarea:enabled, select:enabled, summary, iframe, [tabindex="0"]';
 
+/** Stack of active focus-trap tokens so Escape and Tab only affect the topmost modal/drawer. */
+const activeFocusTrapStack: symbol[] = [];
+
+/** Creates and revokes an object URL for a Blob/File safely across renders and unmount. */
+export function useBlobUrl(blob: Blob | null | undefined): string | undefined {
+  const [url, setUrl] = useState<string | undefined>(undefined);
+  useEffect(() => {
+    if (!blob) {
+      setUrl(undefined);
+      return;
+    }
+    const created = URL.createObjectURL(blob);
+    setUrl(created);
+    return () => URL.revokeObjectURL(created);
+  }, [blob]);
+  return url;
+}
+
 /** Traps Tab focus within `containerRef`, handles Escape, and optionally focuses/restores focus. */
 export function useFocusTrap(
   containerRef: RefObject<HTMLElement | null>,
@@ -43,10 +61,13 @@ export function useFocusTrap(
 
   useEffect(() => {
     if (!active) return;
+    const token = Symbol('focus-trap');
+    activeFocusTrapStack.push(token);
     const previous = restoreFocus ? (document.activeElement as HTMLElement | null) : null;
     if (autoFocus) containerRef.current?.focus();
 
     function handleKeyDown(event: KeyboardEvent) {
+      if (activeFocusTrapStack[activeFocusTrapStack.length - 1] !== token) return;
       const container = containerRef.current;
       if (!container) return;
       if (event.key === 'Escape') {
@@ -78,6 +99,8 @@ export function useFocusTrap(
 
     document.addEventListener('keydown', handleKeyDown);
     return () => {
+      const idx = activeFocusTrapStack.lastIndexOf(token);
+      if (idx >= 0) activeFocusTrapStack.splice(idx, 1);
       document.removeEventListener('keydown', handleKeyDown);
       if (previous?.isConnected) previous.focus();
     };

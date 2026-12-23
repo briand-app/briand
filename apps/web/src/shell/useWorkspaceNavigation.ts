@@ -6,6 +6,26 @@ import type { Conversation } from '../api';
 import { initialView } from './Sidebar';
 import type { ActiveAppPane, EditingAppPane, UrlLocators, WorkspaceView } from './types';
 
+const VIEW_LOCATORS: Record<WorkspaceView, readonly string[]> = {
+  chat: ['conversation', 'message'],
+  activity: ['job', 'receipt', 'tab'],
+  memory: ['memory', 'review'],
+  data: ['module', 'record', 'path', 'parent'],
+  apps: ['app', 'version', 'job'],
+  connections: [],
+  search: [],
+  settings: [],
+};
+
+const ALL_URL_LOCATORS = [...new Set(Object.values(VIEW_LOCATORS).flat())];
+
+function clearUrlLocators(url: URL, keep: readonly string[] = []): void {
+  const kept = new Set(keep);
+  for (const key of ALL_URL_LOCATORS) {
+    if (!kept.has(key)) url.searchParams.delete(key);
+  }
+}
+
 function parseUrlLocators(): UrlLocators {
   const params = new URLSearchParams(window.location.search);
   const view = initialView();
@@ -173,6 +193,7 @@ export function useWorkspaceNavigation({ jobs, bridgeRef }: UseWorkspaceNavigati
   );
   const conversationLink = useRef<string | null>(initialLocators.conversationId ?? null);
   const suppressHistoryRef = useRef(false);
+  const [popSeq, setPopSeq] = useState(0);
   const prevWorkspaceViewRef = useRef<WorkspaceView>(workspaceView);
 
   const pushOrReplaceUrl = useCallback((url: URL, mode: 'push' | 'replace' = 'push') => {
@@ -187,36 +208,28 @@ export function useWorkspaceNavigation({ jobs, bridgeRef }: UseWorkspaceNavigati
   useEffect(() => {
     const prev = prevWorkspaceViewRef.current;
     prevWorkspaceViewRef.current = workspaceView;
-    if (suppressHistoryRef.current) return;
+    if (suppressHistoryRef.current) {
+      suppressHistoryRef.current = false;
+      return;
+    }
     const url = new URL(window.location.href);
     const target = url.searchParams.get('view');
     if (workspaceView === target || (!target && workspaceView === 'chat')) return;
-    // Clear incompatible selection locators when switching views.
-    url.searchParams.delete('app');
-    url.searchParams.delete('version');
+    // Clear incompatible selection locators when switching views (including ?tab=briefings when leaving Inbox).
+    clearUrlLocators(url, workspaceView === 'apps' ? [] : VIEW_LOCATORS[workspaceView]);
     if (workspaceView !== 'chat') {
-      url.searchParams.delete('conversation');
-      url.searchParams.delete('message');
       setFocusedMessageId(undefined);
       setPendingConversationId(undefined);
     }
     if (workspaceView !== 'activity') {
-      url.searchParams.delete('job');
-      url.searchParams.delete('receipt');
       setFocusedJobId(undefined);
       setFocusedReceiptId(undefined);
     }
     if (workspaceView !== 'memory') {
-      url.searchParams.delete('memory');
-      url.searchParams.delete('review');
       setFocusedMemoryId(undefined);
       setFocusedReviewId(undefined);
     }
     if (workspaceView !== 'data') {
-      url.searchParams.delete('module');
-      url.searchParams.delete('record');
-      url.searchParams.delete('path');
-      url.searchParams.delete('parent');
       setFocusedModuleUri(undefined);
       setFocusedRecordId(undefined);
       setFocusedRecordPath(undefined);
@@ -225,30 +238,15 @@ export function useWorkspaceNavigation({ jobs, bridgeRef }: UseWorkspaceNavigati
     if (workspaceView === 'chat') url.searchParams.delete('view');
     else url.searchParams.set('view', workspaceView);
     pushOrReplaceUrl(url, prev !== workspaceView ? 'push' : 'replace');
-  }, [workspaceView, pushOrReplaceUrl]);
+  }, [workspaceView, popSeq, pushOrReplaceUrl]);
 
   const openActivity = useCallback(
     (jobId?: string) => {
       bridgeRef.current?.onStopReadAloud();
       const url = new URL(window.location.href);
+      clearUrlLocators(url, jobId ? ['job'] : []);
       url.searchParams.set('view', 'activity');
-      for (const k of [
-        'module',
-        'record',
-        'path',
-        'parent',
-        'memory',
-        'review',
-        'conversation',
-        'message',
-        'app',
-        'version',
-      ]) {
-        url.searchParams.delete(k);
-      }
       if (jobId) url.searchParams.set('job', jobId);
-      else url.searchParams.delete('job');
-      url.searchParams.delete('receipt');
       pushOrReplaceUrl(url, 'push');
       setFocusedJobId(jobId);
       setFocusedReceiptId(undefined);
@@ -264,6 +262,22 @@ export function useWorkspaceNavigation({ jobs, bridgeRef }: UseWorkspaceNavigati
       setActiveAppPane(undefined);
       setWorkspaceView('activity');
       setSidebar(false);
+    },
+    [bridgeRef, pushOrReplaceUrl],
+  );
+
+  const openApp = useCallback(
+    (appId: string) => {
+      bridgeRef.current?.onStopReadAloud();
+      const url = new URL(window.location.href);
+      clearUrlLocators(url);
+      url.searchParams.set('view', 'apps');
+      url.searchParams.set('app', appId);
+      pushOrReplaceUrl(url, 'push');
+      setDetailsOpen(false);
+      setActiveAppPane(undefined);
+      setSidebar(false);
+      setWorkspaceView('apps');
     },
     [bridgeRef, pushOrReplaceUrl],
   );
@@ -302,11 +316,9 @@ export function useWorkspaceNavigation({ jobs, bridgeRef }: UseWorkspaceNavigati
     (module: string) => {
       bridgeRef.current?.onStopReadAloud();
       const url = new URL(window.location.href);
+      clearUrlLocators(url);
       url.searchParams.set('view', 'data');
       url.searchParams.set('module', module);
-      for (const k of ['job', 'memory', 'review', 'conversation', 'message', 'record', 'path', 'parent']) {
-        url.searchParams.delete(k);
-      }
       pushOrReplaceUrl(url, 'push');
       setFocusedModuleUri(module);
       setFocusedRecordId(undefined);
@@ -323,16 +335,12 @@ export function useWorkspaceNavigation({ jobs, bridgeRef }: UseWorkspaceNavigati
     (target: { moduleUri: string; recordId: string; path?: string; parentContextId?: string }) => {
       bridgeRef.current?.onStopReadAloud();
       const url = new URL(window.location.href);
+      clearUrlLocators(url);
       url.searchParams.set('view', 'data');
       url.searchParams.set('module', target.moduleUri);
       url.searchParams.set('record', target.recordId);
       if (target.path) url.searchParams.set('path', target.path);
-      else url.searchParams.delete('path');
       if (target.parentContextId) url.searchParams.set('parent', target.parentContextId);
-      else url.searchParams.delete('parent');
-      for (const k of ['job', 'receipt', 'memory', 'review', 'conversation', 'message', 'app', 'version']) {
-        url.searchParams.delete(k);
-      }
       pushOrReplaceUrl(url, 'push');
       setFocusedModuleUri(target.moduleUri);
       setFocusedRecordId(target.recordId);
@@ -349,6 +357,7 @@ export function useWorkspaceNavigation({ jobs, bridgeRef }: UseWorkspaceNavigati
     (id: string | null, options?: { messageId?: string; mode?: 'push' | 'replace' }) => {
       const url = new URL(window.location.href);
       if (id) {
+        clearUrlLocators(url, ['conversation', 'message']);
         url.searchParams.delete('view');
         url.searchParams.set('conversation', id);
         if (options?.messageId) url.searchParams.set('message', options.messageId);
@@ -368,6 +377,7 @@ export function useWorkspaceNavigation({ jobs, bridgeRef }: UseWorkspaceNavigati
       const next = parseUrlLocators();
       suppressHistoryRef.current = true;
       setWorkspaceView(next.view);
+      setPopSeq(n => n + 1);
       setFocusedJobId(next.jobId);
       setFocusedReceiptId(next.receiptId);
       setFocusedMemoryId(next.memoryId);
@@ -390,9 +400,6 @@ export function useWorkspaceNavigation({ jobs, bridgeRef }: UseWorkspaceNavigati
           bridgeRef.current?.onClearSelectedChat();
         }
       }
-      queueMicrotask(() => {
-        suppressHistoryRef.current = false;
-      });
     };
     window.addEventListener('popstate', onPopState);
     return () => window.removeEventListener('popstate', onPopState);
@@ -440,23 +447,8 @@ export function useWorkspaceNavigation({ jobs, bridgeRef }: UseWorkspaceNavigati
     setFocusedJobId(undefined);
     setFocusedReceiptId(undefined);
     const cleanUrl = new URL(window.location.href);
-    for (const k of [
-      'view',
-      'conversation',
-      'message',
-      'memory',
-      'review',
-      'module',
-      'record',
-      'path',
-      'parent',
-      'job',
-      'receipt',
-      'app',
-      'version',
-    ]) {
-      cleanUrl.searchParams.delete(k);
-    }
+    cleanUrl.searchParams.delete('view');
+    clearUrlLocators(cleanUrl);
     window.history.replaceState(null, '', cleanUrl);
     setWorkspaceView('chat');
   }, []);
@@ -508,6 +500,7 @@ export function useWorkspaceNavigation({ jobs, bridgeRef }: UseWorkspaceNavigati
     conversationLink,
     pushOrReplaceUrl,
     openActivity,
+    openApp,
     navigate,
     openSavedModule,
     openModuleRecord,

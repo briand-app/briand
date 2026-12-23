@@ -1,12 +1,20 @@
 /** Helpers for stripping and parsing native DeepSeek DSML tool-call markup. */
 
+const JSON_ESCAPE_MAP: Record<string, string> = {
+  '"': '"',
+  '\\': '\\',
+  '/': '/',
+  b: '\b',
+  f: '\f',
+  n: '\n',
+  r: '\r',
+  t: '\t',
+};
+
+const BLOCKED_PARAM_NAMES = new Set(['__proto__', 'constructor', 'prototype']);
+
 function unescapeJsonStringFragment(frag: string): string {
-  return frag
-    .replace(/\\n/g, '\n')
-    .replace(/\\r/g, '\r')
-    .replace(/\\t/g, '\t')
-    .replace(/\\"/g, '"')
-    .replace(/\\\\/g, '\\');
+  return frag.replace(/\\(["\\/bfnrt])/g, (_match, ch: string) => JSON_ESCAPE_MAP[ch] ?? ch);
 }
 
 /**
@@ -74,7 +82,7 @@ export function parseDsmlToolCalls(raw: string): {
       const paramName = paramMatch[1].trim();
       const paramAttrs = paramMatch[2] ?? '';
       const rawVal = (paramMatch[3] ?? '').trim();
-      if (!paramName) continue;
+      if (!paramName || BLOCKED_PARAM_NAMES.has(paramName)) continue;
       if (/string\s*=\s*"false"/i.test(paramAttrs)) {
         try {
           args[paramName] = JSON.parse(rawVal);

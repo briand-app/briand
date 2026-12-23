@@ -13,6 +13,7 @@ export class OAuthKeyManager {
   private readonly storage: OAuthIssuerStorage;
   private readonly sealer: WorkloadKeySealer;
   private readonly now: () => number;
+  private readonly configuredKeyPair?: OAuthIssuerOptions['issuerKeyPair'];
   private keyPairPromise?: Promise<LoadedIssuerKeyPair>;
 
   constructor(options: {
@@ -24,24 +25,37 @@ export class OAuthKeyManager {
     this.storage = options.storage;
     this.sealer = options.sealer;
     this.now = options.now;
+    this.configuredKeyPair = options.issuerKeyPair;
+  }
 
-    if (options.issuerKeyPair) {
-      const pair = options.issuerKeyPair;
-      const kid = computeEd25519JwkThumbprint(pair.publicKeyJwk.x);
-      this.keyPairPromise = (async () => ({
-        kid,
-        privateKey: pair.privateKey,
-        publicKey:
-          pair.publicKey ??
-          (await crypto.subtle.importKey('jwk', pair.publicKeyJwk, { name: 'Ed25519' }, true, ['verify'])),
-        publicKeyJwk: pair.publicKeyJwk,
-      }))();
-    }
+  private async loadConfiguredIssuerKeys(
+    pair: NonNullable<OAuthIssuerOptions['issuerKeyPair']>,
+  ): Promise<LoadedIssuerKeyPair> {
+    const kid = computeEd25519JwkThumbprint(pair.publicKeyJwk.x);
+    return {
+      kid,
+      privateKey: pair.privateKey,
+      publicKey:
+        pair.publicKey ??
+        (await crypto.subtle.importKey('jwk', pair.publicKeyJwk, { name: 'Ed25519' }, true, ['verify'])),
+      publicKeyJwk: pair.publicKeyJwk,
+    };
   }
 
   async getIssuerKeys(): Promise<LoadedIssuerKeyPair> {
     if (!this.keyPairPromise) {
-      this.keyPairPromise = this.loadOrCreatePersistentIssuerKeys();
+      let loadPromise!: Promise<LoadedIssuerKeyPair>;
+      loadPromise = (
+        this.configuredKeyPair
+          ? this.loadConfiguredIssuerKeys(this.configuredKeyPair)
+          : this.loadOrCreatePersistentIssuerKeys()
+      ).catch(err => {
+        if (this.keyPairPromise === loadPromise) {
+          this.keyPairPromise = undefined;
+        }
+        throw err;
+      });
+      this.keyPairPromise = loadPromise;
     }
     return this.keyPairPromise;
   }

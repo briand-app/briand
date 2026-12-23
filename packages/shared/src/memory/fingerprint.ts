@@ -34,18 +34,18 @@ export async function computeMemoryRevisionFingerprint(
     queue.push({ id, depth });
   };
 
-  // Pre-index reverse supersession edges (e.g., multiple Dream merge predecessors pointing to `keepId`).
+  // Pre-index reverse supersession and Dream merge edges (e.g., multiple predecessors pointing to `keepId`).
   const incomingByTarget = new Map<string, string[]>();
+  const addIncoming = (targetIdKey: string, sourceId: string) => {
+    const list = incomingByTarget.get(targetIdKey) ?? [];
+    list.push(sourceId);
+    incomingByTarget.set(targetIdKey, list);
+  };
   for (const item of resolved) {
-    if (item.supersededById) {
-      const list = incomingByTarget.get(item.supersededById) ?? [];
-      list.push(item.id);
-      incomingByTarget.set(item.supersededById, list);
-    }
-    if (item.supersedesId) {
-      const list = incomingByTarget.get(item.supersedesId) ?? [];
-      list.push(item.id);
-      incomingByTarget.set(item.supersedesId, list);
+    if (item.supersededById) addIncoming(item.supersededById, item.id);
+    if (item.supersedesId) addIncoming(item.supersedesId, item.id);
+    for (const mergedId of item.mergedFromIds ?? []) {
+      addIncoming(mergedId, item.id);
     }
   }
 
@@ -67,7 +67,7 @@ export async function computeMemoryRevisionFingerprint(
   const slotRows = slotKey
     ? resolved
         .filter(item => item.slotKey === slotKey && item.status !== 'hidden')
-        .sort((a, b) => a.id.localeCompare(b.id))
+        .sort((a, b) => (a.id < b.id ? -1 : a.id > b.id ? 1 : 0))
         .map(item => ({
           id: item.id,
           status: item.status,

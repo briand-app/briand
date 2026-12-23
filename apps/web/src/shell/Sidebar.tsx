@@ -1,4 +1,4 @@
-import { useRef, useState, type RefObject } from 'react';
+import { useEffect, useRef, useState, type RefObject } from 'react';
 import { BriandMark, BriandWordmark } from '../shared/BriandMark';
 import { ThemeToggle } from '../shared/ThemeToggle';
 import { useFocusTrap } from '../shared/ui';
@@ -31,19 +31,11 @@ const destinations = [
   { view: 'connections', label: 'Connected tools', icon: Plug, mobile: false },
 ] as const;
 
-const pageTitles: Record<Exclude<WorkspaceView, 'chat'>, string> = {
-  activity: 'Inbox',
-  memory: 'Your memory',
-  data: 'Your data',
-  apps: 'Your apps',
-  connections: 'Connected tools',
-  search: 'Search',
-  settings: 'Settings',
-};
+const VALID_VIEWS = new Set<WorkspaceView>(['activity', 'memory', 'data', 'apps', 'connections', 'search', 'settings']);
 
 export function initialView(): WorkspaceView {
   const view = new URLSearchParams(window.location.search).get('view');
-  if (view && Object.prototype.hasOwnProperty.call(pageTitles, view)) return view as WorkspaceView;
+  if (view && VALID_VIEWS.has(view as WorkspaceView)) return view as WorkspaceView;
   return 'chat';
 }
 
@@ -144,6 +136,9 @@ export function Sidebar({
 }) {
   const [filter, setFilter] = useState('');
   const sidebarRef = useRef<HTMLElement>(null);
+  useEffect(() => {
+    if (conversations.length === 0 && filter) setFilter('');
+  }, [conversations.length, filter]);
   useFocusTrap(sidebarRef, {
     active: open,
     onEscape: onClose,
@@ -208,7 +203,7 @@ export function Sidebar({
           </button>
         )}
       </div>
-      {conversations.length > 6 && (
+      {(conversations.length > 6 || filter.length > 0) && (
         <label className="sidebar-filter">
           <Search size={14} />
           <input

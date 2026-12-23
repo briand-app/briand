@@ -582,3 +582,169 @@ test('a socket obeys the DWN’s limits like HTTP does, and is never opened to a
     });
   }
 });
+
+test('HTTP JSON-RPC TooManyRequests honors retryAfterSec, closing one client does not poison shared socket support, and unconsumed bodies + controllers are cleaned up', async () => {
+  // 1. HTTP 200 JSON-RPC TooManyRequests uses parsed.error.data.retryAfterSec (not hardcoded 1s).
+  let rateCalls = 0;
+  const rateRpc = new PublicDwnRpcClient({
+    dnsLookup: async () => [publicAddress],
+    sockets: false,
+    transport: async (_url, _address, init) => {
+      rateCalls++;
+      const { jsonRpcRequest } = await envelope(init);
+      if (rateCalls === 1) {
+        return Response.json({
+          id: jsonRpcRequest.id,
+          error: { code: -50429, message: 'slow down', data: { retryAfterSec: 2 } },
+        });
+      }
+      return Response.json({ id: jsonRpcRequest.id, result: { reply: { status: { code: 200 } } } });
+    },
+  });
+  try {
+    const started = performance.now();
+    const reply = await rateRpc.sendDwnRequest({
+      ...readRequest,
+      dwnUrl: 'https://jsonrpc-ratelimit.example/dwn',
+    });
+    assert.equal(reply.status.code, 200);
+    assert.equal(rateCalls, 2);
+    assert.ok(
+      performance.now() - started >= 1850,
+      'must wait retryAfterSec=2s from parsed.error.data instead of hardcoded 1s',
+    );
+  } finally {
+    await rateRpc.close();
+  }
+
+  // 2. Closing client A while shared /info probe is in flight must not abort the probe or poison sharedSocketSupport.
+  let releaseInfo!: () => void;
+  let infoStarted!: () => void;
+  const infoInFlight = new Promise<void>(resolve => {
+    infoStarted = resolve;
+  });
+  const infoGate = new Promise<void>(resolve => {
+    releaseInfo = resolve;
+  });
+  const socketServer = new WebSocketServer({ host: '127.0.0.1', port: 0 });
+  await new Promise<void>(resolve => socketServer.once('listening', resolve));
+  let socketFrames = 0;
+  socketServer.on('connection', socket => {
+    socket.on('message', data => {
+      socketFrames++;
+      const frame = JSON.parse(data.toString());
+      socket.send(JSON.stringify({ jsonrpc: '2.0', id: frame.id, result: { reply: { status: { code: 200 } } } }));
+    });
+  });
+  const sharedUrl = `http://localhost:${(socketServer.address() as AddressInfo).port}/shared-probe`;
+  let infoCalls = 0;
+  const transport = async (_url: URL, _address: unknown, init: RequestInit) => {
+    if (!init.body) {
+      infoCalls++;
+      infoStarted();
+      await infoGate;
+      if (init.signal?.aborted) throw init.signal.reason ?? new Error('aborted');
+      return Response.json({ webSocketSupport: true });
+    }
+    const { jsonRpcRequest } = await envelope(init);
+    return Response.json({ id: jsonRpcRequest.id, result: { reply: { status: { code: 200 } } } });
+  };
+  const sharedSockets = new DwnSockets();
+  // Explicitly pass sockets=undefined (uses sharedSockets & sharedSocketSupport) by temporarily not providing transport?
+  // Wait: options.transport disables default sharedSockets unless sockets is passed. Passing the same shared client
+  // with a fresh per-test sharedSockets tests per-client close cleanup; to test sharedSocketSupport directly we
+  // inspect offersSockets via two clients sharing the same sockets/support map.
+  const clientA = new PublicDwnRpcClient({
+    allowLoopback: true,
+    dnsLookup: async () => [{ address: '127.0.0.1', family: 4 }],
+    sockets: sharedSockets,
+    transport,
+  });
+  const clientB = new PublicDwnRpcClient({
+    allowLoopback: true,
+    dnsLookup: async () => [{ address: '127.0.0.1', family: 4 }],
+    sockets: sharedSockets,
+    transport,
+  });
+  // Point both at the module-level sharedSocketSupport (same as production default when transport is unset)
+  const sharedMap = (
+    new PublicDwnRpcClient({ allowLoopback: true }) as unknown as { socketSupport: Map<string, unknown> }
+  ).socketSupport;
+  (clientA as unknown as { socketSupport: Map<string, unknown> }).socketSupport = sharedMap;
+  (clientB as unknown as { socketSupport: Map<string, unknown> }).socketSupport = sharedMap;
+  try {
+    const query = {
+      dwnUrl: sharedUrl,
+      targetDid: 'did:example:owner',
+      message: { descriptor: { interface: 'Records', method: 'Query', filter: {} } },
+    } as any;
+    const reqA = clientA.sendDwnRequest(query).catch(() => undefined);
+    await infoInFlight;
+    // Close client A while /info probe is still pending.
+    await clientA.close();
+    releaseInfo();
+    await reqA;
+
+    const resB = await clientB.sendDwnRequest(query);
+    assert.equal(resB.status.code, 200);
+    assert.equal(infoCalls, 1, 'shared /info probe must finish once without being aborted by clientA.close()');
+    assert.ok(socketFrames >= 1, 'client B must still use WebSocket because sharedSocketSupport was not poisoned');
+  } finally {
+    releaseInfo();
+    sharedSockets.closeAll();
+    await clientA.close();
+    await clientB.close();
+    await new Promise<void>(resolve => {
+      for (const client of socketServer.clients) client.terminate();
+      socketServer.close(() => resolve());
+    });
+  }
+
+  // 3. socketSupport is bounded at 256 entries, and unconsumed response bodies + controllers are released cleanly.
+  let cancelledCount = 0;
+  const boundedRpc = new PublicDwnRpcClient({
+    dnsLookup: async () => [publicAddress],
+    sockets: new DwnSockets(),
+    transport: async (_url, _address, init) => {
+      if (!init.body) return Response.json({ webSocketSupport: false });
+      const { jsonRpcRequest } = await envelope(init);
+      if (String(_url).includes('bad-stream')) {
+        const body = new ReadableStream<Uint8Array>({
+          cancel() {
+            cancelledCount++;
+          },
+        });
+        return new Response(body, {
+          headers: {
+            'dwn-response': JSON.stringify({
+              id: jsonRpcRequest.id,
+              result: { reply: { status: { code: 200 } } }, // missing entry -> invalid record stream
+            }),
+          },
+        });
+      }
+      return Response.json({ id: jsonRpcRequest.id, result: { reply: { status: { code: 200 } } } });
+    },
+  });
+  try {
+    for (let i = 0; i < 270; i++) {
+      await boundedRpc.sendDwnRequest({
+        dwnUrl: `https://bounded-${i}.example/dwn`,
+        targetDid: 'did:example:owner',
+        message: { descriptor: { interface: 'Records', method: 'Query', filter: {} } },
+      } as any);
+    }
+    const supportMap = (boundedRpc as unknown as { socketSupport: Map<string, unknown> }).socketSupport;
+    assert.equal(supportMap.size, 256, 'socketSupport must be capped at 256 entries');
+
+    await assert.rejects(
+      boundedRpc.sendDwnRequest({ ...readRequest, dwnUrl: 'https://bad-stream.example/dwn' }),
+      /invalid record stream/,
+    );
+    assert.equal(cancelledCount, 1, 'unconsumed response.body must be cancelled on invalid stream error');
+    const controllers = (boundedRpc as unknown as { controllers: Set<AbortController> }).controllers;
+    assert.equal(controllers.size, 0, 'controllers set must be empty after completed/failed requests');
+  } finally {
+    await boundedRpc.close();
+  }
+});

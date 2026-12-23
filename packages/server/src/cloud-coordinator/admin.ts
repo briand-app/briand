@@ -7,10 +7,29 @@ export interface AdminMachineDeps {
   readonly idleTimers: Map<string, ReturnType<typeof setTimeout>>;
   readonly verifiedAwake: Map<string, number>;
   readonly syncedAwakeMachines: Set<string>;
+  readonly wakeInFlight: Map<string, Promise<unknown>>;
   readonly suspending: Map<string, Promise<void>>;
   readonly backgroundSyncs: Map<string, Promise<void>>;
   readonly clearIdleTimer: (accountId: string) => void;
   readonly now: () => string;
+}
+
+async function drainAccountLifecycle(deps: AdminMachineDeps, accountId: string): Promise<void> {
+  deps.clearIdleTimer(accountId);
+  deps.verifiedAwake.delete(accountId);
+  deps.syncedAwakeMachines.delete(accountId);
+  for (let round = 0; round < 4; round++) {
+    const pending = [
+      deps.wakeInFlight.get(accountId),
+      deps.suspending.get(accountId),
+      deps.backgroundSyncs.get(accountId),
+    ].filter((p): p is Promise<unknown> => Boolean(p));
+    if (pending.length === 0) break;
+    await Promise.allSettled(pending);
+  }
+  deps.clearIdleTimer(accountId);
+  deps.verifiedAwake.delete(accountId);
+  deps.syncedAwakeMachines.delete(accountId);
 }
 
 export async function adminListMachines(fleetLedger: FleetLedger, provisioner: MachineProvisioner, now: () => string) {
@@ -99,11 +118,7 @@ export async function adminDestroyMachine(
   const match = all.find(m => m.machineId === machineIdOrAccountId || m.accountId === machineIdOrAccountId);
 
   if (match) {
-    deps.clearIdleTimer(match.accountId);
-    deps.verifiedAwake.delete(match.accountId);
-    deps.syncedAwakeMachines.delete(match.accountId);
-    await deps.suspending.get(match.accountId)?.catch(() => {});
-    await deps.backgroundSyncs.get(match.accountId)?.catch(() => {});
+    await drainAccountLifecycle(deps, match.accountId);
     const result = deps.provisioner.destroyMachine
       ? await deps.provisioner.destroyMachine(match.machineId, {
           deleteVolumeId: deleteVolume ? match.volumeId : undefined,
@@ -127,6 +142,15 @@ export async function adminDestroyMachine(
 export async function adminDestroyAllMachines(deps: AdminMachineDeps, options: { deleteVolumes?: boolean } = {}) {
   const deleteVolumes = options.deleteVolumes ?? true;
   const ledgerRows = deps.fleetLedger.listAllMachines();
+  for (const timer of deps.idleTimers.values()) clearTimeout(timer);
+  deps.idleTimers.clear();
+  deps.verifiedAwake.clear();
+  deps.syncedAwakeMachines.clear();
+  for (let round = 0; round < 4; round++) {
+    const pending = [...deps.wakeInFlight.values(), ...deps.suspending.values(), ...deps.backgroundSyncs.values()];
+    if (pending.length === 0) break;
+    await Promise.allSettled(pending);
+  }
   for (const timer of deps.idleTimers.values()) clearTimeout(timer);
   deps.idleTimers.clear();
   deps.verifiedAwake.clear();

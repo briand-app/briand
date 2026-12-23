@@ -1,8 +1,8 @@
 import type { ModuleDefinition } from '@enbox/dwn-sdk-js';
+import type { JsonSchema } from './json-schema.js';
 
 export type ProtocolDefinition = ModuleDefinition;
-
-export type JsonSchema = boolean | { [key: string]: any };
+export type { JsonSchema };
 export interface ProtocolBundle {
   id: string;
   label: string;
@@ -54,17 +54,6 @@ export interface ProtocolDetail extends Omit<ProtocolSummary, 'paths'> {
   schemas: Record<string, JsonSchema>;
   paths: ProtocolPathDescriptor[];
 }
-export interface ProtocolRecordInput {
-  path: string;
-  data: unknown;
-  recordId?: string;
-  parentContextId?: string;
-  recipient?: string;
-  tags?: Record<string, unknown>;
-  protocolRole?: string;
-  dataFormat?: string;
-  idempotencyKey?: string;
-}
 export interface ProtocolRecord {
   id: string;
   path: string;
@@ -83,16 +72,6 @@ export interface ProtocolRecord {
 export interface FieldIssue {
   path: string;
   message: string;
-}
-export interface PreparedRecord {
-  valid: boolean;
-  issues: FieldIssue[];
-  protocolId: string;
-  path: string;
-  data: unknown;
-  metadata: Omit<ProtocolRecordInput, 'data' | 'path' | 'idempotencyKey'>;
-  immutable: boolean;
-  encrypted: boolean;
 }
 
 import { canonicalJsonStringify } from '@enbox/common';

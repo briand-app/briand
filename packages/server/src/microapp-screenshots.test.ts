@@ -8,7 +8,7 @@ import { sanitizeAppVerificationChecks, type AppBuildPackage } from '@briand/sha
 import { findModule, moduleFingerprintSource } from '@briand/shared/module-directory';
 import { protocolPaths } from '@briand/shared/record-schema';
 import { MicroAppArtifactStore, MicroAppBuildError } from './microapp-artifacts.js';
-import { extractFixtureDisplayTokens } from './microapp-intent-checks.js';
+import { extractFixtureDisplayTokens } from './microapps/intent-checks/index.js';
 import {
   captureAppPreviewsWithReport,
   closeWithTimeout,
@@ -16,7 +16,8 @@ import {
   formatRuntimeIssuesForRepair,
   MOBILE_VIEWPORT,
   sanitizePreviewScreenshots,
-} from './microapp-screenshots.js';
+} from './microapps/screenshots/index.js';
+import { createScreenshotCollector } from './microapps/screenshots/views.js';
 import { WorkerSandboxManager } from './worker-sandbox.js';
 
 const TASKS_BUNDLE = findModule('tasks')!.bundle;
@@ -1028,6 +1029,219 @@ export default function App() {
       },
     );
   } finally {
+    await rm(baseDir, { recursive: true, force: true });
+  }
+});
+
+test('createScreenshotCollector steps down JPEG quality (78 -> 60 -> 40) when initial shots exceed 400 KiB', async () => {
+  const qualitiesTried: number[] = [];
+  const fakePage = {
+    screenshot: async ({ quality }: { type: 'jpeg'; quality: number }) => {
+      qualitiesTried.push(quality);
+      // Oversized at 78 and 60, fits under 400 KiB at 40.
+      return Buffer.alloc(quality > 40 ? 450_000 : 180_000, 0xaa);
+    },
+  } as any;
+  const shots: any[] = [];
+  const takeShot = createScreenshotCollector({ shots, maxScreenshots: 4, isTimedOut: () => false });
+  const ok = await takeShot(fakePage, 'desktop-overview', 'Desktop overview', 'desktop', DESKTOP_VIEWPORT);
+  assert.equal(ok, true, 'must succeed after stepping down JPEG quality to 40');
+  assert.deepEqual(qualitiesTried, [78, 60, 40]);
+  assert.equal(shots.length, 1);
+});
+
+test('Dock Refresh resets renderError and useDataSource ignores stale responses across rapid switches and disconnect', async () => {
+  const baseDir = await mkdtemp(join(tmpdir(), 'briand-dock-refresh-'));
+  const sandbox = new WorkerSandboxManager({ lotsBaseDir: join(baseDir, 'sandbox'), useBwrap: false });
+  const store = new MicroAppArtifactStore({ rootDir: join(baseDir, 'artifacts'), sandbox, capturePreviews: false });
+  const { startDistServer, closeDistServer, launchHeadlessChromium } = await import(
+    './microapps/screenshots/browser.js'
+  );
+  let browser: Awaited<ReturnType<typeof launchHeadlessChromium>> | undefined;
+  let server: Awaited<ReturnType<typeof startDistServer>>['server'] | undefined;
+  let server2: Awaited<ReturnType<typeof startDistServer>>['server'] | undefined;
+  try {
+    // 1. Dock Refresh clears renderError after AppErrorBoundary catches a crash.
+    const pkg = createMapTabsBuildPackage();
+    pkg.manifest.appId = 'app-dock-refresh-err';
+    pkg.source.tsx = `import React from 'react';
+export default function App() {
+  if (sessionStorage.getItem('briand-allow-recover') !== '1') {
+    throw new Error('Transient render boom');
+  }
+  return <main><h1>Recovered cleanly</h1></main>;
+}`;
+    const artifact = await store.build(pkg);
+    const distDir = join(baseDir, 'dist');
+    await mkdir(distDir, { recursive: true });
+    for (const file of artifact.files) {
+      await writeFile(join(distDir, file.path), Buffer.from(file.data, 'base64'));
+    }
+    const srv = await startDistServer(distDir);
+    server = srv.server;
+    browser = await launchHeadlessChromium(15_000, () => false);
+    const context = await browser.newContext({ viewport: DESKTOP_VIEWPORT });
+    const page = await context.newPage();
+    await page.goto(`${srv.baseUrl}/?demo=1`, { waitUntil: 'domcontentloaded' });
+    await page.waitForSelector('[role="alert"]', { timeout: 10_000 });
+    assert.match((await page.textContent('#runtime-status')) ?? '', /Transient render boom/);
+
+    // Allow recovery on next mount, then click Dock toggle + Refresh -> error boundary remounts AND renderError clears!
+    await page.evaluate(() => sessionStorage.setItem('briand-allow-recover', '1'));
+    await page.click('#runtime-dock-toggle');
+    await page.click('#runtime-refresh');
+    await page.waitForSelector('#app h1', { timeout: 10_000 });
+    assert.equal(await page.textContent('#app h1'), 'Recovered cleanly');
+    assert.equal(await page.textContent('#runtime-status'), 'Sample data preview');
+
+    // 2. useDataSource ignores stale out-of-order responses on rapid switch and disconnect.
+    const dsPkg = createMapTabsBuildPackage();
+    dsPkg.manifest.appId = 'app-datasource-race';
+    dsPkg.manifest.dataSources = [
+      {
+        id: 'slow',
+        label: 'Slow Source',
+        url: 'https://api.coinbase.com/v2/prices/BTC-USD/spot',
+        format: 'json',
+        corsDirect: true,
+      },
+      {
+        id: 'fast',
+        label: 'Fast Source',
+        url: 'https://api.coinbase.com/v2/prices/ETH-USD/spot',
+        format: 'json',
+        corsDirect: true,
+      },
+    ];
+    dsPkg.source.tsx = `import React, { useState } from 'react';
+import { useDataSource } from './runtime';
+export default function App() {
+  const [src, setSrc] = useState<'slow' | 'fast'>('slow');
+  const { data, loading } = useDataSource<{ value: string }>(src);
+  return (
+    <main>
+      <button type="button" id="switch-fast" onClick={() => setSrc('fast')}>Fast</button>
+      <button type="button" id="switch-slow" onClick={() => setSrc('slow')}>Slow</button>
+      <div id="ds-state">{loading ? 'loading' : 'idle'}:{data?.value ?? 'none'}</div>
+    </main>
+  );
+}`;
+    const dsArtifact = await store.build(dsPkg);
+    const distDir2 = join(baseDir, 'dist-ds');
+    await mkdir(distDir2, { recursive: true });
+    for (const file of dsArtifact.files) {
+      await writeFile(join(distDir2, file.path), Buffer.from(file.data, 'base64'));
+    }
+    const srv2 = await startDistServer(distDir2);
+    server2 = srv2.server;
+
+    const dsPage = await context.newPage();
+    const dsErrors: string[] = [];
+    dsPage.on('pageerror', (err: Error) => dsErrors.push(err.message));
+    let releaseSlow!: () => void;
+    let slowCount = 0;
+    await dsPage.route('https://api.coinbase.com/**', async route => {
+      const url = route.request().url();
+      if (url.includes('BTC-USD')) {
+        slowCount += 1;
+        await new Promise<void>(resolve => {
+          releaseSlow = resolve;
+        });
+        await route.fulfill({
+          status: 200,
+          contentType: 'application/json',
+          headers: { 'Access-Control-Allow-Origin': '*' },
+          body: JSON.stringify({ value: `stale-btc-${slowCount}` }),
+        });
+        return;
+      }
+      await route.fulfill({
+        status: 200,
+        contentType: 'application/json',
+        headers: { 'Access-Control-Allow-Origin': '*' },
+        body: JSON.stringify({ value: 'fresh-eth' }),
+      });
+    });
+
+    // Prevent host.js auto-bootstrap so we can mount app.js cleanly with a controllable ApplicationRuntime stub.
+    await dsPage.route('**/host.js', route =>
+      route.fulfill({ status: 200, contentType: 'application/javascript', body: '' }),
+    );
+    await dsPage.goto(`${srv2.baseUrl}/`, { waitUntil: 'domcontentloaded' });
+    await dsPage.evaluate(`(async () => {
+      const [manifest, modules] = await Promise.all([
+        fetch('./manifest.json').then(r => r.json()),
+        fetch('./modules.json').then(r => r.json()),
+      ]);
+      const boot = { manifest, modules, fixtures: {}, demo: false, demoSplash: false };
+      globalThis.__BRIAND_APP_BOOT__ = boot;
+      const appMod = await import(new URL('./app.js', location.href).href);
+      const listeners = new Set();
+      const ac = new AbortController();
+      let snap = Object.freeze({
+        phase: 'connected',
+        enbox: { connectedDid: 'did:jwk:test' },
+        session: { did: 'did:jwk:test', identity: { name: 'Test' }, signal: ac.signal },
+        sync: { state: 'idle', connectivity: 'online' },
+      });
+      const conn = {
+        getSnapshot() { return snap; },
+        subscribe(fn) {
+          listeners.add(fn);
+          return () => listeners.delete(fn);
+        },
+        async initialize() { return snap; },
+        async connect() { return snap; },
+        async connectVault() { return snap; },
+        async refresh() { return snap; },
+        async refreshDwnEndpoints() { return snap; },
+        async retryRemote() { return snap; },
+        async dispose() { ac.abort(); },
+        async disconnect() {
+          snap = Object.freeze({ phase: 'disconnected' });
+          for (const fn of [...listeners]) fn(snap);
+          return snap;
+        },
+      };
+      globalThis.__disconnectTestApp = () => conn.disconnect();
+      const fakeApp = {
+        manifest: { modules: [] },
+        connection: conn,
+        subscribe() { return () => {}; },
+        store() { return {}; },
+        async initialize() { return snap; },
+        async dispose() { await conn.dispose(); },
+      };
+      appMod.mountEnboxApp(document.getElementById('app'), boot, fakeApp);
+    })()`);
+
+    // Request 1 (slow) is in flight -> switch rapidly to fast -> fast resolves immediately.
+    await dsPage.waitForSelector('#ds-state', { timeout: 10_000 }).catch((err: unknown) => {
+      throw new Error(`${err instanceof Error ? err.message : String(err)} | pageerrors=${JSON.stringify(dsErrors)}`);
+    });
+    await dsPage.waitForFunction(() => document.getElementById('ds-state')?.textContent === 'loading:none');
+    await dsPage.click('#switch-fast');
+    await dsPage.waitForFunction(() => document.getElementById('ds-state')?.textContent === 'idle:fresh-eth');
+
+    // Now resolve the stale slow request -> MUST NOT overwrite fresh-eth!
+    releaseSlow();
+    await dsPage.waitForTimeout(100);
+    assert.equal(await dsPage.textContent('#ds-state'), 'idle:fresh-eth');
+
+    // Switch back to slow (in-flight), then disconnect before it resolves -> late response must stay ignored!
+    await dsPage.click('#switch-slow');
+    await dsPage.waitForFunction(() => document.getElementById('ds-state')?.textContent?.startsWith('loading:'));
+    await dsPage.evaluate(() => (globalThis as any).__disconnectTestApp());
+    releaseSlow();
+    await dsPage.waitForTimeout(100);
+    assert.equal(await dsPage.locator('#ds-state').count(), 0, 'disconnected app stays unmounted');
+  } finally {
+    if (browser) {
+      const toClose = browser;
+      await closeWithTimeout(() => toClose.close(), 5_000);
+    }
+    if (server) await closeDistServer(server);
+    if (server2) await closeDistServer(server2);
     await rm(baseDir, { recursive: true, force: true });
   }
 });

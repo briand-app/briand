@@ -16,6 +16,7 @@ import { BRIAND_PROTOCOL_URI } from '@briand/shared/briand-protocol';
 import { JobExecutionError, JobWaitError } from '../../background-job-runner.js';
 import { BackgroundJobError } from '../../background-jobs.js';
 import { EntitlementError } from '../../entitlement-ledger.js';
+import { FixedWindowRateLimiter } from '../../http-error.js';
 import { ALL_SERVER_DIRECTORY_BUNDLES } from '../../protocols.js';
 import { withUsageScope } from '../../usage-meter.js';
 import { formatInsufficientScopeMessage, requiredScopeHeaderValue, scopeAllowsRequirement } from '../mcp-prompts.js';
@@ -57,18 +58,23 @@ export class MemoryMcpServer implements McpServerContext {
   readonly versionSecret: string;
   readonly recordCursors: OpaqueCursorStore<McpModuleRecordPageState>;
   readonly sessionCursors: OpaqueCursorStore<McpSessionsPageState>;
-  readonly batchIdempotency = new Map<string, { payloadDigest: string; result: Record<string, unknown> }>();
+  readonly batchIdempotency = new Map<
+    string,
+    { payloadDigest: string; result?: Record<string, unknown>; pending?: Promise<Record<string, unknown>> }
+  >();
   readonly profileHintCache = new Map<string, { value: McpConnectedProfile | null; expiresAt: number }>();
 
   private readonly maxReadsPerMinute: number;
   private readonly maxWritesPerMinute: number;
-  private readonly readWindow = new Map<string, { count: number; resetAt: number }>();
-  private readonly writeWindow = new Map<string, { count: number; resetAt: number }>();
+  private readonly readLimiter: FixedWindowRateLimiter;
+  private readonly writeLimiter: FixedWindowRateLimiter;
 
   constructor(readonly options: MemoryMcpServerOptions) {
     this.now = options.now ?? Date.now;
     this.maxReadsPerMinute = options.maxReadsPerMinute ?? 60;
     this.maxWritesPerMinute = options.maxWritesPerMinute ?? 30;
+    this.readLimiter = new FixedWindowRateLimiter({ windowMs: 60_000, evictOldestOnFull: true, now: this.now });
+    this.writeLimiter = new FixedWindowRateLimiter({ windowMs: 60_000, evictOldestOnFull: true, now: this.now });
     this.recordCursors = new OpaqueCursorStore({ prefix: 'rc_', now: this.now });
     this.sessionCursors = new OpaqueCursorStore({ prefix: 'sc_', now: this.now });
     this.versionSecret =
@@ -224,41 +230,26 @@ export class MemoryMcpServer implements McpServerContext {
     return entry;
   }
 
-  private consumeRateWindow(
-    window: Map<string, { count: number; resetAt: number }>,
+  private consumeRateLimit(
+    limiter: FixedWindowRateLimiter,
     key: string,
     limit: number,
     units: number,
     message: string,
   ): void {
-    const nowMs = this.now();
-    if (window.size > 10_000) {
-      for (const [k, v] of window) {
-        if (v.resetAt <= nowMs) window.delete(k);
-      }
-      while (window.size >= 10_000) {
-        const oldest = window.keys().next().value;
-        if (oldest === undefined) break;
-        window.delete(oldest);
-      }
-    }
-    const bucket = window.get(key);
-    if (!bucket || bucket.resetAt <= nowMs) {
-      if (units > limit) {
-        throw new MemoryMcpError(message, 429, 'RATE_LIMITED');
-      }
-      window.set(key, { count: units, resetAt: nowMs + 60_000 });
-      return;
-    }
-    if (bucket.count + units > limit) {
+    if (units > limit) {
       throw new MemoryMcpError(message, 429, 'RATE_LIMITED');
     }
-    bucket.count += units;
+    for (let i = 0; i < units; i++) {
+      if (!limiter.check(key, limit).allowed) {
+        throw new MemoryMcpError(message, 429, 'RATE_LIMITED');
+      }
+    }
   }
 
   checkReadRateLimit(entry: ConnectorRegistrationEntry): void {
-    this.consumeRateWindow(
-      this.readWindow,
+    this.consumeRateLimit(
+      this.readLimiter,
       entry.entryId,
       this.maxReadsPerMinute,
       1,
@@ -267,8 +258,8 @@ export class MemoryMcpServer implements McpServerContext {
   }
 
   checkWriteRateLimit(entry: ConnectorRegistrationEntry, cost = 1): void {
-    this.consumeRateWindow(
-      this.writeWindow,
+    this.consumeRateLimit(
+      this.writeLimiter,
       entry.entryId,
       this.maxWritesPerMinute,
       Math.max(1, Math.floor(cost)),

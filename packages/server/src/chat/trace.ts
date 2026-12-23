@@ -8,8 +8,12 @@ import type {
   TraceReferencedRecord,
   TurnPassTrace,
 } from '@briand/shared/traces';
+import { JobExecutionError, type JobExecutionContext, JobWaitError } from '../background-job-runner.js';
+import type { BackgroundWorkspace } from '../background-workspace.js';
+import { errorOrigin } from '../error-origin.js';
 import type { InferenceResult, ToolRun } from '../inference.js';
 import { sumUsage } from '../openrouter-http.js';
+import { writeTraceBestEffort } from '../trace-writer.js';
 import type { BackgroundChatInput, ChatCheckpoint } from './types.js';
 
 function sanitizeTraceToolRun(tr: ToolRun): ToolRun {
@@ -75,11 +79,55 @@ function sanitizeTraceRounds(rounds: readonly InferenceRoundTrace[] | undefined)
   });
 }
 
-function sanitizeTracePasses(passes: readonly TurnPassTrace[]): TurnPassTrace[] {
+function sanitizeTracePasses(passes: readonly TurnPassTrace[], stripSinglePassRounds = false): TurnPassTrace[] {
+  return passes.map((pass, idx) => {
+    const hasRounds = Boolean(pass.rounds?.length);
+    const { toolRuns: _toolRuns, reasoningDetails: _reasoning, subagents: _subagents, rounds, ...rest } = pass;
+    const omitRounds = stripSinglePassRounds && passes.length === 1 && idx === 0;
+    if (hasRounds) {
+      return {
+        ...rest,
+        ...(!omitRounds ? { rounds: sanitizeTraceRounds(rounds) } : {}),
+      };
+    }
+    return {
+      ...rest,
+      ...(pass.reasoningDetails?.length ? { reasoningDetails: pass.reasoningDetails } : {}),
+      ...(pass.toolRuns?.length ? { toolRuns: sanitizeTraceToolRuns(pass.toolRuns as ToolRun[]) } : {}),
+    };
+  });
+}
+
+function compactTraceRounds(rounds: readonly InferenceRoundTrace[] | undefined): InferenceRoundTrace[] | undefined {
+  if (!rounds?.length) return undefined;
+  return sanitizeTraceRounds(rounds)?.map(round => ({
+    round: round.round,
+    phase: round.phase,
+    model: round.model,
+    ...(round.generationId ? { generationId: round.generationId } : {}),
+    finishReason: round.finishReason,
+    durationMs: round.durationMs,
+    usage: round.usage,
+    reasoningDetails: round.reasoningDetails,
+    toolCalls: [],
+    toolRuns: (round.toolRuns ?? []).map(({ result: _result, ...tool }) => tool),
+    subagents: [],
+  }));
+}
+
+function compactTracePasses(passes: readonly TurnPassTrace[] | undefined): TurnPassTrace[] | undefined {
+  if (!passes?.length) return undefined;
   return passes.map(pass => ({
-    ...pass,
-    ...(pass.toolRuns ? { toolRuns: sanitizeTraceToolRuns(pass.toolRuns as ToolRun[]) } : {}),
-    ...(pass.rounds ? { rounds: sanitizeTraceRounds(pass.rounds) } : {}),
+    pass: pass.pass,
+    startedAt: pass.startedAt,
+    endedAt: pass.endedAt,
+    durationMs: pass.durationMs,
+    status: pass.status,
+    ...(pass.waitCode ? { waitCode: pass.waitCode } : {}),
+    ...(pass.model ? { model: pass.model } : {}),
+    ...(pass.finishReason ? { finishReason: pass.finishReason } : {}),
+    ...(pass.usage ? { usage: pass.usage } : {}),
+    ...(pass.error ? { error: pass.error } : {}),
   }));
 }
 
@@ -154,6 +202,7 @@ export function buildTurnTrace(params: {
   const { jobId, createdAt, input, state, passRecorded, lastPassAnswer, status, errorInfo } = params;
   const passes = state.passes ?? [];
   const ans = state.answer ?? lastPassAnswer;
+  const ansRounds = ans?.rounds?.length ? sanitizeTraceRounds(ans.rounds) : undefined;
   const totalUsage = sumUsage([...passes.map(p => p.usage), ...(!passRecorded && ans ? [ans.usage] : [])]);
   const generationIds = [...new Set([...passes.flatMap(p => p.generationIds ?? []), ...(ans?.generationIds ?? [])])];
   const savesEntries = Object.entries(state.saves ?? {});
@@ -197,15 +246,19 @@ export function buildTurnTrace(params: {
     ...(state.steps?.length ? { steps: state.steps } : {}),
     ...(ans
       ? {
-          reasoningDetails: ans.reasoningDetails as AssistantTurnTrace['reasoningDetails'],
-          toolRuns: sanitizeTraceToolRuns(ans.toolRuns),
-          subagents: ans.subagents,
-          ...(ans.rounds ? { rounds: sanitizeTraceRounds(ans.rounds) } : {}),
+          ...(ansRounds
+            ? { rounds: ansRounds }
+            : {
+                ...(ans.reasoningDetails.length
+                  ? { reasoningDetails: ans.reasoningDetails as AssistantTurnTrace['reasoningDetails'] }
+                  : {}),
+                ...(ans.toolRuns.length ? { toolRuns: sanitizeTraceToolRuns(ans.toolRuns) } : {}),
+              }),
           ...(ans.policy ? { policy: ans.policy } : {}),
           sources: ans.sources ?? [],
         }
       : {}),
-    ...(passes.length ? { passes: sanitizeTracePasses(passes) } : {}),
+    ...(passes.length ? { passes: sanitizeTracePasses(passes, Boolean(ansRounds)) } : {}),
     ...(savesSummary ? { saves: savesSummary } : {}),
     ...(state.queuedApps?.length ? { queuedApps: state.queuedApps } : {}),
     ...(errorInfo ? { error: errorInfo } : {}),
@@ -215,47 +268,197 @@ export function buildTurnTrace(params: {
 }
 
 export function buildPassAnswerFields(answer: InferenceResult, includePartialContent = false): PassTraceExtra {
+  const hasRounds = Boolean(answer.rounds?.length);
   return {
     model: answer.model,
     finishReason: answer.finishReason,
     generationIds: answer.generationIds,
     usage: answer.usage,
-    ...(answer.rounds ? { rounds: sanitizeTraceRounds(answer.rounds) } : {}),
-    reasoningDetails: answer.reasoningDetails,
-    toolRuns: sanitizeTraceToolRuns(answer.toolRuns),
-    subagents: answer.subagents,
+    ...(hasRounds
+      ? { rounds: sanitizeTraceRounds(answer.rounds) }
+      : {
+          ...(answer.reasoningDetails.length ? { reasoningDetails: answer.reasoningDetails } : {}),
+          ...(answer.toolRuns.length ? { toolRuns: sanitizeTraceToolRuns(answer.toolRuns) } : {}),
+        }),
     ...(answer.policy ? { policy: answer.policy } : {}),
     ...(includePartialContent && answer.content ? { partialContent: answer.content.slice(0, 24_000) } : {}),
   };
 }
 
+/**
+ * Produces the lean `job.result.run` payload stored in SQLite and pushed over SSE.
+ * Keeps canonical `rounds` (without bulky tool results or duplicate `toolCalls`/`assistantText`)
+ * and strips DWN-only payloads (`systemPrompt`, `saves`, `attachments`, nested pass copies).
+ */
 export function buildCompactRunRecord(fullTrace: AssistantTurnTrace, written: { id: string; chunked: boolean }) {
-  const sanitizedTrace: AssistantTurnTrace = {
-    ...fullTrace,
-    ...(fullTrace.toolRuns ? { toolRuns: sanitizeTraceToolRuns(fullTrace.toolRuns as ToolRun[]) } : {}),
-    ...(fullTrace.rounds ? { rounds: sanitizeTraceRounds(fullTrace.rounds) } : {}),
-    ...(fullTrace.passes ? { passes: sanitizeTracePasses(fullTrace.passes) } : {}),
+  if (written.chunked) {
+    return {
+      schemaVersion: fullTrace.schemaVersion,
+      traceId: fullTrace.traceId,
+      kind: fullTrace.kind,
+      logicalId: fullTrace.logicalId,
+      conversationId: fullTrace.conversationId,
+      userMessageId: fullTrace.userMessageId,
+      assistantMessageId: fullTrace.assistantMessageId,
+      status: fullTrace.status,
+      model: fullTrace.model,
+      usage: fullTrace.usage,
+      durationMs: fullTrace.durationMs,
+      finishReason: fullTrace.finishReason,
+      generationIds: fullTrace.generationIds,
+      sources: fullTrace.sources ?? [],
+      chunked: true,
+      createdAt: fullTrace.createdAt,
+      updatedAt: fullTrace.updatedAt,
+      id: written.id,
+    };
+  }
+  const {
+    systemPrompt: _systemPrompt,
+    saves: _saves,
+    attachments: _attachments,
+    subagents: _subagents,
+    toolRuns,
+    reasoningDetails,
+    rounds,
+    passes,
+    ...rest
+  } = fullTrace;
+  const compactRounds = compactTraceRounds(rounds);
+  const compactPasses = compactTracePasses(passes);
+  return {
+    ...rest,
+    ...(compactRounds
+      ? { rounds: compactRounds }
+      : {
+          ...(reasoningDetails?.length ? { reasoningDetails } : {}),
+          ...(toolRuns?.length
+            ? { toolRuns: sanitizeTraceToolRuns(toolRuns as ToolRun[]).map(({ result: _r, ...t }) => t) }
+            : {}),
+        }),
+    ...(compactPasses ? { passes: compactPasses } : {}),
+    id: written.id,
   };
-  const compactRun: Record<string, unknown> = written.chunked
-    ? {
-        schemaVersion: sanitizedTrace.schemaVersion,
-        traceId: sanitizedTrace.traceId,
-        kind: sanitizedTrace.kind,
-        logicalId: sanitizedTrace.logicalId,
-        conversationId: sanitizedTrace.conversationId,
-        userMessageId: sanitizedTrace.userMessageId,
-        assistantMessageId: sanitizedTrace.assistantMessageId,
-        status: sanitizedTrace.status,
-        model: sanitizedTrace.model,
-        usage: sanitizedTrace.usage,
-        durationMs: sanitizedTrace.durationMs,
-        finishReason: sanitizedTrace.finishReason,
-        generationIds: sanitizedTrace.generationIds,
-        sources: sanitizedTrace.sources ?? [],
-        chunked: true,
-        createdAt: sanitizedTrace.createdAt,
-        updatedAt: sanitizedTrace.updatedAt,
+}
+
+export interface TurnTraceTracker {
+  passRecorded(): boolean;
+  lastPassAnswer(): InferenceResult | undefined;
+  setLastPassAnswer(answer: InferenceResult): void;
+  recordPass(status: TurnPassTrace['status'], extra?: PassTraceExtra): void;
+  makeTrace(status: AssistantTurnTrace['status'], errorInfo?: AssistantTurnTrace['error']): AssistantTurnTrace;
+}
+
+export function createTurnTraceTracker(
+  jobId: string,
+  createdAt: string,
+  input: BackgroundChatInput,
+  state: ChatCheckpoint,
+): TurnTraceTracker {
+  const passStartedAt = new Date().toISOString();
+  const passStartMs = Date.now();
+  let passRecorded = false;
+  let lastPassAnswer: InferenceResult | undefined;
+  return {
+    passRecorded: () => passRecorded,
+    lastPassAnswer: () => lastPassAnswer,
+    setLastPassAnswer: answer => {
+      lastPassAnswer = answer;
+    },
+    recordPass: (status, extra = {}) => {
+      if (passRecorded) return;
+      passRecorded = true;
+      (state.passes ??= []).push({
+        pass: (state.passes?.length ?? 0) + 1,
+        startedAt: passStartedAt,
+        endedAt: new Date().toISOString(),
+        durationMs: Math.max(0, Date.now() - passStartMs),
+        status,
+        ...extra,
+      });
+    },
+    makeTrace: (status, errorInfo) =>
+      buildTurnTrace({ jobId, createdAt, input, state, passRecorded, lastPassAnswer, status, errorInfo }),
+  };
+}
+
+/**
+ * Records a turn failure or wait trace (using `cleanupCheckpoint`/`cleanupSignal` on runner
+ * deadline expiry) and bounds `INFERENCE_TIMEOUT` retries without counting earlier wait/resume passes.
+ */
+export async function handleTurnError(
+  workspace: BackgroundWorkspace,
+  session: {
+    owner: string;
+    context: JobExecutionContext;
+    state: ChatCheckpoint;
+    persist: (stage: string) => void;
+    trace: TurnTraceTracker;
+  },
+  error: unknown,
+): Promise<never> {
+  const { owner, context, state, persist, trace } = session;
+  const errCode = typeof (error as { code?: string }).code === 'string' ? (error as { code?: string }).code : undefined;
+  const isTimeout = errCode === 'INFERENCE_TIMEOUT';
+  const deadlineExpired = Boolean(context.deadlineExceeded?.());
+  const saveCleanupCheckpoint = (stage: string) => {
+    try {
+      if (deadlineExpired && context.cleanupCheckpoint) {
+        context.cleanupCheckpoint(stage, state);
+      } else {
+        persist(stage);
       }
-    : { ...(sanitizedTrace as unknown as Record<string, unknown>) };
-  return { ...compactRun, id: written.id };
+    } catch {
+      /* Never mask the primary error if lease/checkpoint fails during cleanup. */
+    }
+  };
+  if (isTimeout) {
+    state.timeoutRetries = (state.timeoutRetries ?? 0) + 1;
+  }
+  if (!trace.passRecorded() && state.conversation) {
+    const waitErr = error instanceof JobWaitError ? error : undefined;
+    const lastAnswer = trace.lastPassAnswer();
+    const status: AssistantTurnTrace['status'] =
+      waitErr && (waitErr.status === 'waiting_permission' || waitErr.status === 'waiting_review')
+        ? waitErr.status
+        : !isTimeout && !deadlineExpired && (context.signal.aborted || errCode === 'INFERENCE_ABORTED')
+          ? 'cancelled'
+          : errCode === 'INFERENCE_POLICY_BLOCKED' || lastAnswer?.policy?.blocked
+            ? 'blocked'
+            : 'failed';
+    const errorInfo = waitErr
+      ? undefined
+      : {
+          ...(errCode ? { code: errCode } : {}),
+          message: error instanceof Error ? error.message.slice(0, 500) : 'Assistant turn failed.',
+          ...(errorOrigin(error) ? { at: errorOrigin(error) } : {}),
+        };
+    trace.recordPass(status, {
+      ...(waitErr ? { waitCode: waitErr.code } : {}),
+      ...(lastAnswer ? buildPassAnswerFields(lastAnswer, true) : {}),
+      ...(errorInfo ? { error: errorInfo } : {}),
+    });
+    saveCleanupCheckpoint('error_traced');
+    const traceContext: JobExecutionContext =
+      deadlineExpired && context.cleanupSignal
+        ? {
+            ...context,
+            signal: context.cleanupSignal,
+            assertActive: () => (context.assertLeaseActive ? context.assertLeaseActive() : context.assertActive()),
+          }
+        : context;
+    await writeTraceBestEffort(workspace, owner, trace.makeTrace(status, errorInfo), traceContext);
+  } else if (isTimeout) {
+    saveCleanupCheckpoint('timeout_counted');
+  }
+  if (isTimeout) {
+    // Bound timeout retries to at most 1 retry per turn without counting earlier wait/resume passes.
+    const canRetryOnce = (state.timeoutRetries ?? 1) <= 1;
+    throw new JobExecutionError(
+      'JOB_TIMED_OUT',
+      'This request took too long to finish. Try asking for a smaller set of items or retry.',
+      canRetryOnce,
+    );
+  }
+  throw error;
 }

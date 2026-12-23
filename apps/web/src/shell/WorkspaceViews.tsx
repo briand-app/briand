@@ -66,7 +66,6 @@ export function WorkspaceViews({ app }: { app: WorkspaceAppState }) {
             connected={session.dataConnected}
             ownerDid={ownerDid}
             onConnect={onConnect}
-            onActivity={() => nav.openActivity()}
             onOpenSettings={() => nav.navigate('settings')}
           />
         </Suspense>
@@ -152,7 +151,15 @@ export function WorkspaceViews({ app }: { app: WorkspaceAppState }) {
               icon={<Search size={22} />}
               title="Connect your wallet to search"
               action={
-                <button className="button primary" onClick={onConnect}>
+                <button
+                  className="button primary"
+                  onClick={
+                    session.needsRenewal
+                      ? () =>
+                          void session.renewBrowser({ purpose: 'Renew your Enbox Wallet access to search your data.' })
+                      : onConnect
+                  }
+                >
                   {session.needsRenewal ? 'Renew access' : 'Connect wallet'}
                 </button>
               }

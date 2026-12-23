@@ -144,16 +144,7 @@ function readCachedVerifiedCallback(
   };
 }
 
-/**
- * Verifies the wallet callback once, purges transport secrets, and transitions
- * `callback_received -> wallet_verified_pending_consent` without mutating grants
- * or issuing an OAuth code. Reuses cached verified state on subsequent calls.
- */
-export async function verifyWalletCallbackOnce(
-  txDb: WalletTransactionDb,
-  config: VerificationRuntimeConfig,
-  input: { transactionId: string; expectedOAuthBinding?: CanonicalOAuthBinding },
-): Promise<{
+export interface VerifiedWalletCallbackResult {
   ownerDid: string;
   session: VerifiedWalletSession;
   oauthBinding?: CanonicalOAuthBinding;
@@ -161,16 +152,27 @@ export async function verifyWalletCallbackOnce(
   ownerConsent?: WalletOwnerConsentSelection;
   alreadyVerified: boolean;
   hasConfirmationChallenge: boolean;
-}> {
-  const cached = txDb.runTransaction((decisionTime, markExpired) => {
-    const { row, status } = txDb.loadActiveTx(input.transactionId, decisionTime, markExpired, {
-      expectedOAuthBinding: input.expectedOAuthBinding,
-    });
-    if (status !== 'wallet_verified_pending_consent') return undefined;
-    return readCachedVerifiedCallback(txDb, input.transactionId, row, decisionTime, markExpired);
-  });
-  if (cached) return cached;
+}
 
+const inflightVerificationsByDb = new WeakMap<
+  WalletTransactionDb,
+  Map<string, Promise<VerifiedWalletCallbackResult>>
+>();
+
+function getInflightVerifications(txDb: WalletTransactionDb): Map<string, Promise<VerifiedWalletCallbackResult>> {
+  let map = inflightVerificationsByDb.get(txDb);
+  if (!map) {
+    map = new Map();
+    inflightVerificationsByDb.set(txDb, map);
+  }
+  return map;
+}
+
+async function runWalletCallbackVerification(
+  txDb: WalletTransactionDb,
+  config: VerificationRuntimeConfig,
+  input: { transactionId: string; expectedOAuthBinding?: CanonicalOAuthBinding },
+): Promise<VerifiedWalletCallbackResult> {
   const reserved = reserveConnectVerification(txDb, input);
   let verifiedProof: Awaited<ReturnType<typeof verifyConnectResponsePayload>>['verifiedProof'];
   let verifiedSession: VerifiedWalletSession;
@@ -221,8 +223,11 @@ export async function verifyWalletCallbackOnce(
       throw new WalletConnectError('proof-expired', 410, 'Owner authentication proof expired or mismatched.');
     }
 
+    // Re-decrypt the current row so concurrent `setOwnerConsent` updates during async DID resolution are preserved.
+    const latestPayload = txDb.decryptPayload(input.transactionId, row.encrypted_payload as Uint8Array | null);
     const verifiedPayload: EncryptedTransactionPayload = {
       ...reserved.payload,
+      ...(latestPayload.ownerConsent ? { ownerConsent: latestPayload.ownerConsent } : {}),
       secrets: undefined,
       verifiedCallback: {
         ownerDid: verifiedSession.ownerDid,
@@ -248,6 +253,41 @@ export async function verifyWalletCallbackOnce(
       hasConfirmationChallenge: false,
     };
   });
+}
+
+/**
+ * Verifies the wallet callback once, purges transport secrets, and transitions
+ * `callback_received -> wallet_verified_pending_consent` without mutating grants
+ * or issuing an OAuth code. Reuses cached verified state on subsequent calls and
+ * coalesces concurrent in-flight verifications per transaction ID.
+ */
+export async function verifyWalletCallbackOnce(
+  txDb: WalletTransactionDb,
+  config: VerificationRuntimeConfig,
+  input: { transactionId: string; expectedOAuthBinding?: CanonicalOAuthBinding },
+): Promise<VerifiedWalletCallbackResult> {
+  const cached = txDb.runTransaction((decisionTime, markExpired) => {
+    const { row, status } = txDb.loadActiveTx(input.transactionId, decisionTime, markExpired, {
+      expectedOAuthBinding: input.expectedOAuthBinding,
+    });
+    if (status !== 'wallet_verified_pending_consent') return undefined;
+    return readCachedVerifiedCallback(txDb, input.transactionId, row, decisionTime, markExpired);
+  });
+  if (cached) return cached;
+
+  const inflightMap = getInflightVerifications(txDb);
+  const existing = inflightMap.get(input.transactionId);
+  if (existing) {
+    return existing;
+  }
+
+  const pending = runWalletCallbackVerification(txDb, config, input).finally(() => {
+    if (inflightMap.get(input.transactionId) === pending) {
+      inflightMap.delete(input.transactionId);
+    }
+  });
+  inflightMap.set(input.transactionId, pending);
+  return pending;
 }
 
 /**

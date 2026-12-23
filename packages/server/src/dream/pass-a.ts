@@ -131,13 +131,6 @@ export async function runPassASynthesis(dream: DreamContext, inputs: DreamGather
   const { owner, traceId, nowIso, jobContext, inference, ledger } = dream;
   jobContext.checkpoint('synthesizing', { conversations: inputs.selectedConversations.length });
 
-  const existingCompactForPassA = [...ledger.activeById.values()].slice(0, MAX_ACTIVE_MEMORIES_IN_PROMPT).map(m => ({
-    id: m.id,
-    content: m.content.slice(0, 300),
-    kind: m.kind,
-    slotKey: m.slotKey,
-  }));
-
   let usage: TraceUsage | undefined;
   let modelUsed: string | undefined;
   let skippedBlockedConversations = 0;
@@ -147,6 +140,28 @@ export async function runPassASynthesis(dream: DreamContext, inputs: DreamGather
     const msgs = (inputs.messagesByConv.get(conv.id) ?? []).slice(-MAX_MESSAGES_PER_CONVERSATION);
     const userMsgMap = new Map(msgs.filter(m => m.role === 'user').map(m => [m.id, m]));
     if (userMsgMap.size === 0) continue;
+
+    // Refresh existing memories before each conversation (newest first, UTF-8 byte-bounded to half the
+    // prompt budget so heavy multi-byte memories never starve the conversation's own messages) so
+    // memories synthesized from earlier chats in this batch are visible and never duplicated.
+    const maxExistingBytes = Math.floor(MAX_PROMPT_BYTES / 2);
+    const existingCompactForPassA: Array<{ id: string; content: string; kind?: string; slotKey?: string }> = [];
+    let existingBytes = 2;
+    const sortedActive = [...ledger.activeById.values()]
+      .sort((a, b) => (b.updatedAt ?? b.createdAt ?? '').localeCompare(a.updatedAt ?? a.createdAt ?? ''))
+      .slice(0, MAX_ACTIVE_MEMORIES_IN_PROMPT);
+    for (const m of sortedActive) {
+      const item = {
+        id: m.id,
+        content: m.content.slice(0, 300),
+        kind: m.kind,
+        slotKey: m.slotKey,
+      };
+      const itemBytes = Buffer.byteLength(JSON.stringify(item), 'utf8') + 1;
+      if (existingBytes + itemBytes > maxExistingBytes) break;
+      existingCompactForPassA.push(item);
+      existingBytes += itemBytes;
+    }
 
     // Bound per-conversation prompt strictly under MAX_PROMPT_BYTES (60 KiB << 262 KiB SafetyClassifier cap).
     const promptMsgs: DreamMessage[] = [];

@@ -1,7 +1,7 @@
-import { useEffect, useRef, useState } from 'react';
+import { useCallback, useEffect, useRef, useState } from 'react';
 import { ArrowRight, ChevronDown, RefreshCw, Search, SlidersHorizontal } from 'lucide-react';
 import { LocalMemoryIndex, type IndexCoverage, type IndexHit, type IndexKind } from '../memory-index';
-import { browserProtocols } from '../enbox-client';
+import { browserData, browserProtocols } from '../enbox-client';
 import { attachBrowserIndexUpdates, needsBrowserIndexRefresh, refreshBrowserIndex } from '../index-data';
 import { PageHeader, errorText } from '../shared/ui';
 import { BriandMark } from '../shared/BriandMark';
@@ -52,14 +52,58 @@ export function LocalSearchPanel({
   const [hits, setHits] = useState<IndexHit[]>([]);
   const [coverage, setCoverage] = useState<IndexCoverage>();
   const [collections, setCollections] = useState<Array<{ protocol: string; label: string }>>([]);
-  const [error, setError] = useState('');
+  const [searchError, setSearchError] = useState('');
+  const [refreshError, setRefreshError] = useState('');
   const [refreshing, setRefreshing] = useState(false);
   const [revision, setRevision] = useState(0);
   const input = useRef<HTMLInputElement>(null);
+  const refreshAbortRef = useRef<AbortController | null>(null);
+  const mountedRef = useRef(true);
+  const error = refreshError || searchError;
 
   useEffect(() => {
+    mountedRef.current = true;
     input.current?.focus();
+    return () => {
+      mountedRef.current = false;
+      refreshAbortRef.current?.abort();
+      refreshAbortRef.current = null;
+    };
   }, []);
+
+  const runRefresh = useCallback(
+    async (targetIndex: LocalMemoryIndex, targetOwner: string, outerSignal?: AbortSignal) => {
+      if (refreshAbortRef.current) return;
+      const controller = new AbortController();
+      refreshAbortRef.current = controller;
+      const onOuterAbort = () => controller.abort();
+      outerSignal?.addEventListener('abort', onOuterAbort, { once: true });
+      setRefreshing(true);
+      setRefreshError('');
+      try {
+        await refreshBrowserIndex(targetIndex, targetOwner, { signal: controller.signal, background: true });
+        if (!mountedRef.current || controller.signal.aborted || browserData.getSnapshot().did !== targetOwner) return;
+        setRevision(rev => rev + 1);
+        if (needsBrowserIndexRefresh(targetOwner)) {
+          await refreshBrowserIndex(targetIndex, targetOwner, { signal: controller.signal, background: true });
+          if (!mountedRef.current || controller.signal.aborted || browserData.getSnapshot().did !== targetOwner) return;
+          setRevision(rev => rev + 1);
+        }
+      } catch (err) {
+        if (mountedRef.current && !controller.signal.aborted && browserData.getSnapshot().did === targetOwner) {
+          setRefreshError(errorText(err));
+        }
+      } finally {
+        outerSignal?.removeEventListener('abort', onOuterAbort);
+        if (refreshAbortRef.current === controller) {
+          refreshAbortRef.current = null;
+          if (mountedRef.current) setRefreshing(false);
+        }
+      }
+    },
+    [],
+  );
+
   useEffect(() => {
     let active = true;
     void browserProtocols
@@ -85,13 +129,17 @@ export function LocalSearchPanel({
     let stopped = false;
     let opened: LocalMemoryIndex | undefined;
     const abort = new AbortController();
+    refreshAbortRef.current?.abort();
+    refreshAbortRef.current = null;
     const stopUpdates = attachBrowserIndexUpdates(ownerDid, undefined, () => {
       if (!stopped) setRevision(rev => rev + 1);
     });
     setIndex(undefined);
     setHits([]);
     setCoverage(undefined);
-    setError('');
+    setSearchError('');
+    setRefreshError('');
+    setRefreshing(false);
     void LocalMemoryIndex.open(ownerDid)
       .then(async value => {
         opened = value;
@@ -102,27 +150,39 @@ export function LocalSearchPanel({
         setIndex(value);
         // Lazy-index on first Search open, and refresh again on reopen if data changed while Search was closed.
         if (needsBrowserIndexRefresh(ownerDid)) {
-          setRefreshing(true);
-          try {
-            await refreshBrowserIndex(value, ownerDid, { signal: abort.signal, background: true });
-            if (!stopped) setRevision(rev => rev + 1);
-          } catch (err) {
-            if (!stopped && !abort.signal.aborted) setError(errorText(err));
-          } finally {
-            if (!stopped) setRefreshing(false);
-          }
+          await runRefresh(value, ownerDid, abort.signal);
         }
       })
-      .catch(error => {
-        if (!stopped) setError(errorText(error));
+      .catch(err => {
+        if (!stopped) setSearchError(errorText(err));
       });
     return () => {
       stopped = true;
       abort.abort();
+      refreshAbortRef.current?.abort();
+      refreshAbortRef.current = null;
       stopUpdates();
       opened?.close();
     };
-  }, [ownerDid]);
+  }, [ownerDid, runRefresh]);
+  useEffect(() => {
+    if (!index) return;
+    const recheck = () => {
+      if (document.visibilityState === 'visible' && needsBrowserIndexRefresh(ownerDid)) {
+        void runRefresh(index, ownerDid);
+      }
+    };
+    const onConversationsUpdated = () => {
+      if (needsBrowserIndexRefresh(ownerDid)) void runRefresh(index, ownerDid);
+    };
+    if (needsBrowserIndexRefresh(ownerDid)) void runRefresh(index, ownerDid);
+    document.addEventListener('visibilitychange', recheck);
+    window.addEventListener('enbox:conversations-updated', onConversationsUpdated);
+    return () => {
+      document.removeEventListener('visibilitychange', recheck);
+      window.removeEventListener('enbox:conversations-updated', onConversationsUpdated);
+    };
+  }, [index, ownerDid, runRefresh]);
   useEffect(() => {
     if (!index) return;
     let stopped = false;
@@ -140,11 +200,11 @@ export function LocalSearchPanel({
           if (!stopped) {
             setHits(result.hits);
             setCoverage(result.coverage);
-            setError('');
+            setSearchError('');
           }
         })
-        .catch(error => {
-          if (!stopped) setError(errorText(error));
+        .catch(err => {
+          if (!stopped) setSearchError(errorText(err));
         });
     }, 150);
     return () => {
@@ -153,18 +213,9 @@ export function LocalSearchPanel({
     };
   }, [index, query, kind, protocol, after, before, includeAssistant, revision]);
 
-  const update = async () => {
+  const update = () => {
     if (!index || refreshing) return;
-    setRefreshing(true);
-    setError('');
-    try {
-      await refreshBrowserIndex(index, ownerDid, { background: true });
-      setRevision(value => value + 1);
-    } catch (error) {
-      setError(errorText(error));
-    } finally {
-      setRefreshing(false);
-    }
+    void runRefresh(index, ownerDid);
   };
   const latest = coverage?.scopes
     .map(scope => scope.updatedAt)

@@ -32,37 +32,52 @@ export class BackgroundSyncService {
       );
     }
     const createdAt = context.lease.job.createdAt;
-    const synced = isRecord(raw.session) ? await this.conversation({ session: raw.session }, context) : undefined;
-    const syncResult = synced?.result as { status?: string; conversationId?: string } | undefined;
-    if (syncResult?.status === 'source-forgotten') return { result: { status: 'source-forgotten' } };
-    let sourceConversationId = syncResult?.conversationId;
-    if (!sourceConversationId && Array.isArray(raw.memory.evidence)) {
-      const firstConvRef = raw.memory.evidence.find(
-        ev =>
-          isRecord(ev) &&
-          typeof ev.conversationId === 'string' &&
-          ev.conversationId.trim().length > 0 &&
-          ev.conversationId.trim().length <= 160,
-      ) as { conversationId?: string } | undefined;
-      const convRef = firstConvRef?.conversationId?.trim();
-      if (convRef) {
-        if (this.workspace.coordinator.jobs.isForgottenSource(owner, convRef)) {
-          return { result: { status: 'source-forgotten' } };
-        }
-        const conversations = await this.workspace.capture.records(owner, BRIAND_PROTOCOL_URI, 'conversation', context);
-        const actor = context.lease.job.origin?.actorId;
-        const matched = conversations.find(
-          c =>
-            c.id === convRef ||
-            (c.data.externalId === convRef && (!c.data.externalActorId || !actor || c.data.externalActorId === actor)),
-        );
-        if (matched) {
-          const purges = await this.workspace.capture.records(owner, BRIAND_PROTOCOL_URI, 'purge', context);
-          const suppressed = suppressedDigestsFromPurgeRows(purges);
-          if (suppressed.has(await purgeTargetDigest('conversation', matched.id))) {
+    let sourceConversationId: string | undefined;
+    if (Array.isArray(raw.memory.evidence)) {
+      const convRefs = [
+        ...new Set(
+          raw.memory.evidence
+            .filter(
+              (ev): ev is { conversationId: string } =>
+                isRecord(ev) &&
+                typeof ev.conversationId === 'string' &&
+                ev.conversationId.trim().length > 0 &&
+                ev.conversationId.trim().length <= 160,
+            )
+            .map(ev => ev.conversationId.trim()),
+        ),
+      ];
+      if (convRefs.length > 0) {
+        for (const convRef of convRefs) {
+          if (this.workspace.coordinator.jobs.isForgottenSource(owner, convRef)) {
             return { result: { status: 'source-forgotten' } };
           }
-          sourceConversationId = matched.id;
+        }
+        const [conversations, purges] = await Promise.all([
+          this.workspace.capture.records(owner, BRIAND_PROTOCOL_URI, 'conversation', context),
+          this.workspace.capture.records(owner, BRIAND_PROTOCOL_URI, 'purge', context),
+        ]);
+        const suppressed = suppressedDigestsFromPurgeRows(purges);
+        const actor = context.lease.job.origin?.actorId;
+        for (const convRef of convRefs) {
+          if (suppressed.has(await purgeTargetDigest('conversation', convRef))) {
+            return { result: { status: 'source-forgotten' } };
+          }
+          const matched = conversations.find(
+            c =>
+              c.id === convRef ||
+              (c.data.externalId === convRef &&
+                (!c.data.externalActorId || !actor || c.data.externalActorId === actor)),
+          );
+          if (matched) {
+            if (
+              this.workspace.coordinator.jobs.isForgottenSource(owner, matched.id) ||
+              suppressed.has(await purgeTargetDigest('conversation', matched.id))
+            ) {
+              return { result: { status: 'source-forgotten' } };
+            }
+            sourceConversationId ??= matched.id;
+          }
         }
       }
     }
@@ -111,7 +126,6 @@ export class BackgroundSyncService {
         memoryId: committed.recordId,
         ...(sourceConversationId ? { conversationId: sourceConversationId } : {}),
       },
-      followups: synced?.followups,
     };
   }
   async conversation(raw: unknown, context: JobExecutionContext): Promise<JobOutcome> {
@@ -186,7 +200,7 @@ export class BackgroundSyncService {
             operation: 'commit',
             module: BRIAND_PROTOCOL_URI,
             path: 'conversation',
-            operationId: `external-conversation:${key}`,
+            operationId: `external-conversation:${context.lease.job.id}:${key}`,
             data: {
               logicalId: `external-${key}`,
               externalActorId: actorScope,
@@ -233,8 +247,8 @@ export class BackgroundSyncService {
       }
       seenLogicalIds.add(logicalId);
       const contentHash = hash(`${message.role}\0${message.content}`);
-      const operationId = `external-message:${hash(`${key}\0${sourceMessageId}\0${contentHash}`)}`;
-      if (checkpoint.mirrored?.includes(operationId)) {
+      const mirrorKey = `${logicalId}:${contentHash}`;
+      if (checkpoint.mirrored?.includes(mirrorKey)) {
         duplicateCount += 1;
         continue;
       }
@@ -242,6 +256,7 @@ export class BackgroundSyncService {
         record => record.data.logicalId === logicalId || record.data.logicalId === legacyLogicalId,
       );
       if (found && suppressed.has(await purgeTargetDigest('message', found.id))) continue;
+      const operationId = `external-message:${hash(`${key}\0${sourceMessageId}\0${found?.dataCid ?? ''}\0${contentHash}`)}`;
       let messageId = found?.id;
       if (!found || found.data.content !== message.content || found.data.role !== message.role) {
         const timestamp =
@@ -275,7 +290,7 @@ export class BackgroundSyncService {
       } else {
         duplicateCount += 1;
       }
-      (checkpoint.mirrored ??= []).push(operationId);
+      (checkpoint.mirrored ??= []).push(mirrorKey);
       if (message.role === 'user' && messageId) (checkpoint.captures ??= []).push({ messageId, text: message.content });
       context.checkpoint('messages_saved', checkpoint);
     }

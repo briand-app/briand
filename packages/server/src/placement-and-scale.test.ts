@@ -1123,7 +1123,7 @@ test('Finding #14b: chat module_directory and MCP protocol_list enforce byte bud
   const uri = 'https://example.test/modules/oversized-schema/v1';
   const hugeSchemaUri = `${uri}/schemas/huge`;
   const smallSchemaUri = `${uri}/schemas/small`;
-  const hugeProps: Record<string, unknown> = {};
+  const hugeProps: Record<string, import('@briand/shared/json-schema').JsonSchema> = {};
   for (let i = 0; i < 320; i++) {
     hugeProps[`very_long_descriptive_field_name_${String(i).padStart(3, '0')}`] = {
       type: 'string',

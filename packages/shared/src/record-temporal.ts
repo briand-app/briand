@@ -3,6 +3,8 @@ import { isRecord } from './record-schema';
 export type RecordSortOrder = 'recent' | 'oldest';
 
 const DATE_ONLY_RE = /^(\d{4})-(\d{2})-(\d{2})$/;
+const LOCAL_DATETIME_RE = /^(\d{4})-(\d{2})-(\d{2})T(\d{2}):(\d{2})(?::(\d{2}))?$/;
+const ISO_DATETIME_RE = /^(\d{4})-(\d{2})-(\d{2})T(\d{2}):(\d{2})(?::(\d{2})(?:\.\d{1,9})?)?(Z|[+-](\d{2}):(\d{2}))?$/i;
 const ISO_DATE_PREFIX_RE = /^(\d{4})-(\d{2})-(\d{2})T/;
 
 export function isValidCalendarDate(year: number, month: number, day: number): boolean {
@@ -10,12 +12,29 @@ export function isValidCalendarDate(year: number, month: number, day: number): b
   return check.getUTCFullYear() === year && check.getUTCMonth() === month - 1 && check.getUTCDate() === day;
 }
 
+function isValidClockTime(hour: number, minute: number, second: number): boolean {
+  return hour >= 0 && hour <= 23 && minute >= 0 && minute <= 59 && second >= 0 && second <= 59;
+}
+
+function isValidOffset(offsetHourRaw?: string, offsetMinRaw?: string): boolean {
+  if (offsetHourRaw === undefined && offsetMinRaw === undefined) return true;
+  const hh = Number(offsetHourRaw);
+  const mm = Number(offsetMinRaw);
+  return hh >= 0 && hh <= 23 && mm >= 0 && mm <= 59;
+}
+
 /** Formats a local `YYYY-MM-DDTHH:MM[:SS]` datetime string with the host's numeric UTC offset. */
 export function localOffsetIso(localDateTime: string): string {
-  const match = /^(\d{4}-\d{2}-\d{2})T(\d{2}:\d{2})(?::(\d{2}))?$/.exec(localDateTime.trim());
+  const match = LOCAL_DATETIME_RE.exec(localDateTime.trim());
   if (!match) return localDateTime;
-  const [, day, hm, sec] = match;
-  const base = `${day}T${hm}:${sec ?? '00'}`;
+  const [, yearStr, monthStr, dayStr, hourStr, minStr, secStr] = match;
+  if (
+    !isValidCalendarDate(Number(yearStr), Number(monthStr), Number(dayStr)) ||
+    !isValidClockTime(Number(hourStr), Number(minStr), Number(secStr ?? '0'))
+  ) {
+    return localDateTime;
+  }
+  const base = `${yearStr}-${monthStr}-${dayStr}T${hourStr}:${minStr}:${secStr ?? '00'}`;
   const parsed = new Date(base);
   if (Number.isNaN(parsed.getTime())) return localDateTime;
   const offsetMin = -parsed.getTimezoneOffset();
@@ -63,12 +82,22 @@ export function parseTemporalBound(
     const iso = edge === 'start' ? `${trimmed}T00:00:00.000Z` : `${trimmed}T23:59:59.999Z`;
     return { ok: true, ms: Date.parse(iso), normalized: trimmed };
   }
-  const tsPrefix = ISO_DATE_PREFIX_RE.exec(trimmed);
-  if (!tsPrefix) {
+  const tsMatch = ISO_DATETIME_RE.exec(trimmed);
+  if (!tsMatch) {
     return { ok: false, message: `Invalid date bound "${trimmed}". Use YYYY-MM-DD or an ISO-8601 timestamp.` };
   }
-  if (!isValidCalendarDate(Number(tsPrefix[1]), Number(tsPrefix[2]), Number(tsPrefix[3]))) {
+  const [, yearStr, monthStr, dayStr, hourStr, minStr, secStr, tzOffset, offHourStr, offMinStr] = tsMatch;
+  if (!isValidCalendarDate(Number(yearStr), Number(monthStr), Number(dayStr))) {
     return { ok: false, message: `Invalid calendar date "${trimmed}".` };
+  }
+  if (!isValidClockTime(Number(hourStr), Number(minStr), Number(secStr ?? '0'))) {
+    return { ok: false, message: `Invalid ISO-8601 timestamp "${trimmed}".` };
+  }
+  if (!tzOffset || !isValidOffset(offHourStr, offMinStr)) {
+    return {
+      ok: false,
+      message: `ISO-8601 timestamp "${trimmed}" must include a valid timezone offset (Z or ±HH:MM).`,
+    };
   }
   const ms = Date.parse(trimmed);
   if (!Number.isFinite(ms)) {
@@ -91,9 +120,17 @@ function parseValueToMs(val: unknown): number | undefined {
     }
     return Date.UTC(year, month - 1, day);
   }
-  const tsPrefix = ISO_DATE_PREFIX_RE.exec(trimmed);
-  if (tsPrefix && !isValidCalendarDate(Number(tsPrefix[1]), Number(tsPrefix[2]), Number(tsPrefix[3]))) {
-    return undefined;
+  if (ISO_DATE_PREFIX_RE.test(trimmed)) {
+    const tsMatch = ISO_DATETIME_RE.exec(trimmed);
+    if (!tsMatch) return undefined;
+    const [, yearStr, monthStr, dayStr, hourStr, minStr, secStr, , offHourStr, offMinStr] = tsMatch;
+    if (
+      !isValidCalendarDate(Number(yearStr), Number(monthStr), Number(dayStr)) ||
+      !isValidClockTime(Number(hourStr), Number(minStr), Number(secStr ?? '0')) ||
+      !isValidOffset(offHourStr, offMinStr)
+    ) {
+      return undefined;
+    }
   }
   const ms = Date.parse(trimmed);
   return Number.isFinite(ms) ? ms : undefined;

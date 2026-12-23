@@ -3,7 +3,6 @@ import type { ConnectAuthenticationResolver } from '@enbox/connect';
 import type { Jwk } from '@enbox/crypto';
 import { createDidDhtMethod, DidDht, DidJwk, UniversalResolver } from '@enbox/dids';
 import { DEFAULT_DWN_ENDPOINTS } from '../dwn-endpoints.js';
-import { openSecureSqliteDatabase, secureSqliteFiles } from '../sqlite.js';
 import * as channels from './transactions/channels.js';
 import { WalletTransactionDb } from './transactions/db.js';
 import * as init from './transactions/init.js';
@@ -15,17 +14,11 @@ import {
 } from './transactions/types.js';
 import * as verification from './transactions/verification.js';
 
-export { openSecureSqliteDatabase, secureSqliteFiles };
 export {
-  canonicalJson,
   WalletConnectError,
   type CanonicalOAuthBinding,
-  type ConnectorEnrollmentMeta,
   type VerifiedWalletSession,
-  type WalletConnectMode,
   type WalletOwnerConsentSelection,
-  type WalletTransactionStatus,
-  type WalletTransactionStoreOptions,
 } from './transactions/types.js';
 export { buildReadOnlyConnectPermissionRequests, buildReadOnlyPermissionRequest } from './transactions/grants.js';
 

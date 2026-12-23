@@ -14,6 +14,7 @@ import {
   createSingletonCollection,
   wrapCollectionWithPermissions,
 } from './runtime-collections';
+import { clearDecodedSnapshots, disposeValidatorWorker } from './runtime-modules';
 import {
   FILES_PROTOCOL_URI,
   isSafeInlineImageMime,
@@ -101,10 +102,15 @@ export function buildAppStoreDefinition(boot: AppBootData, typedModules: Map<str
     modules: storeModules,
     create(context): AppStoreApi {
       const blobUrlPool = createBlobUrlPool();
-      context.onClose(() => blobUrlPool.dispose());
-
       const collectionCache = new Map<string, any>();
       const childrenCache = new Map<string, ObservedCollectionStore<TypedMaterializedRecord<any>>>();
+      context.onClose(() => {
+        blobUrlPool.dispose();
+        clearDecodedSnapshots();
+        disposeValidatorWorker();
+        collectionCache.clear();
+        childrenCache.clear();
+      });
 
       const getModuleStore = (moduleUri: string): ModuleStore<any> => {
         const key = keyByUri.get(moduleUri);
@@ -202,15 +208,20 @@ export function buildAppStoreDefinition(boot: AppBootData, typedModules: Map<str
           const key = JSON.stringify([moduleUri, path, normalizedIds]);
           let cached = childrenCache.get(key);
           if (!cached) {
-            cached = createMultiParentCollection<T>(
+            let entry: ObservedCollectionStore<TypedMaterializedRecord<T>>;
+            entry = createMultiParentCollection<T>(
               context,
               getModuleStore(moduleUri),
               moduleUri,
               path,
               descriptor,
               normalizedIds,
+              () => {
+                if (childrenCache.get(key) === entry) childrenCache.delete(key);
+              },
             );
-            childrenCache.set(key, cached);
+            childrenCache.set(key, entry);
+            cached = entry;
           }
           return cached as ObservedCollectionStore<TypedMaterializedRecord<T>>;
         },

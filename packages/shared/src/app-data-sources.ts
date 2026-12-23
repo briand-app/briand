@@ -30,19 +30,3 @@ export interface AppDataSourceResult {
   demo?: boolean;
   corsDirect?: boolean;
 }
-
-const BLOCKED_PATH_SEGMENTS = new Set(['__proto__', 'constructor', 'prototype']);
-
-/** Safely read a flat or dot-separated nested field from a record payload (e.g. `instrument.symbol`). */
-export function readFieldByPath(data: unknown, fieldPath: string): unknown {
-  if (!data || typeof data !== 'object' || typeof fieldPath !== 'string' || !fieldPath.trim()) return undefined;
-  const segments = fieldPath.split('.');
-  if (segments.length > 8 || segments.some(seg => !seg || BLOCKED_PATH_SEGMENTS.has(seg))) return undefined;
-  let current: unknown = data;
-  for (const segment of segments) {
-    if (!current || typeof current !== 'object' || Array.isArray(current)) return undefined;
-    if (!Object.hasOwn(current, segment)) return undefined;
-    current = (current as Record<string, unknown>)[segment];
-  }
-  return current;
-}

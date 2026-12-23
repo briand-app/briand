@@ -119,7 +119,6 @@ async function setupCitationMock(page: Page, options: { connected: boolean }) {
     page,
     { conversation: conversations, message: messages, memory: memories, run: [], trace: [], feedback: [], purge: [] },
     {
-      connectors: { unreviewedProposals: [] },
       onRoute: async ({ path, json }) => {
         if (path === '/api/background/jobs') {
           await json({ jobs: [] });

@@ -109,6 +109,7 @@ export async function mintTokenPair(
 
   deps.storage.runImmediate(() => {
     deps.storage.pruneExpiredRefreshStmt.run(new Date(nowMs - 86_400_000).toISOString());
+    deps.storage.pruneStaleRevokedFamilies(nowMs);
     const alreadyRevoked = deps.storage.isGrantFamilyRevoked(input.grantFamilyId) ? createdAt : null;
     deps.storage.insertRefreshTokenStmt.run(
       hashToken(refreshToken),

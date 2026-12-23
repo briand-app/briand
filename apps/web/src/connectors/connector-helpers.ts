@@ -1,7 +1,6 @@
 import type { ConnectorRegistrationEntry } from '@briand/shared/capability-contract';
 import { isPlatformModule } from '@briand/shared/module-directory';
 import { PROTOCOL_CATALOG } from '@briand/shared/protocol-catalog';
-import type { Memory } from '../api.js';
 import { copyTextToClipboard, formatHost, formatProtocolLabel } from '../format';
 
 export { copyTextToClipboard, formatProtocolLabel };
@@ -42,7 +41,6 @@ export interface ConnectorsApiResponse {
   setup?: ConnectorConnectionBundle;
   connections?: Record<string, ConnectorConnectionBundle>;
   impacts?: Record<string, ConnectorReplacementImpact>;
-  unreviewedProposals?: Memory[];
 }
 
 export interface WalletEnrollSymbol {

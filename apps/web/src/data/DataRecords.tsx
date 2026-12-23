@@ -1,4 +1,4 @@
-import { useEffect, useState } from 'react';
+import { useCallback, useEffect, useRef, useState } from 'react';
 import { ChevronRight, Download, LoaderCircle } from 'lucide-react';
 import { BRIAND_PROTOCOL_URI } from '@briand/shared/briand-protocol';
 import { FILES_PROTOCOL_URI, isSafeInlineImageMime } from '@briand/shared/files-protocol';
@@ -125,7 +125,9 @@ function Collection({
   useEffect(() => {
     if (!hasAccess || denied) return;
     let active = true;
+    let loadSeq = 0;
     const load = async () => {
+      const seq = ++loadSeq;
       try {
         let result: Page;
         if (local) {
@@ -138,23 +140,44 @@ function Collection({
               ...(parentContextId ? { parentContextId } : {}),
               ...(cursor ? { cursor } : {}),
             });
-            if (!active) return;
+            if (!active || seq !== loadSeq) return;
             records.push(...next.records);
             cursor = next.nextCursor;
             if (!cursor) break;
           }
           result = { records, nextCursor: cursor };
         } else {
-          const query = new URLSearchParams({ module: detail.protocol, path });
-          if (parentContextId) query.set('parentContextId', parentContextId);
-          result = await backgroundApi<Page>('/records?' + query.toString());
+          const records: Row[] = [];
+          let cursor: string | undefined;
+          const seenCursors = new Set<string>();
+          for (let i = 0; i < pages; i++) {
+            const query = new URLSearchParams({ module: detail.protocol, path });
+            if (parentContextId) query.set('parentContextId', parentContextId);
+            if (cursor) query.set('cursor', cursor);
+            const next = await backgroundApi<Page>('/records?' + query.toString());
+            if (!active || seq !== loadSeq) return;
+            records.push(...next.records);
+            cursor = next.nextCursor;
+            if (!cursor || seenCursors.has(cursor)) {
+              cursor = undefined;
+              break;
+            }
+            seenCursors.add(cursor);
+          }
+          const seenIds = new Set<string>();
+          const unique = records.filter(row => {
+            if (seenIds.has(row.id)) return false;
+            seenIds.add(row.id);
+            return true;
+          });
+          result = { records: unique, nextCursor: cursor };
         }
-        if (active) {
+        if (active && seq === loadSeq) {
           setPage(result);
           setError('');
         }
       } catch (problem) {
-        if (!active) return;
+        if (!active || seq !== loadSeq) return;
         setPage(undefined);
         if ([401, 403].includes(Number((problem as { status?: number })?.status))) {
           setDenied(true);
@@ -354,10 +377,32 @@ function LinkedAttachmentGallery({ owner, refs }: { owner: string; refs: readonl
   const [items, setItems] = useState<
     Array<{ recordId: string; filename: string; mimeType: string; url: string; inlineImage: boolean }>
   >([]);
+  const renderedUrlsRef = useRef<string[]>([]);
+
+  // Revoke previously rendered object URLs only AFTER React commits the replacement items (prevents broken-image flash).
+  useEffect(() => {
+    const nextUrls = items.map(item => item.url);
+    const keep = new Set(nextUrls);
+    for (const prev of renderedUrlsRef.current) {
+      if (!keep.has(prev)) URL.revokeObjectURL(prev);
+    }
+    renderedUrlsRef.current = nextUrls;
+  }, [items]);
+
+  useEffect(
+    () => () => {
+      for (const url of renderedUrlsRef.current) URL.revokeObjectURL(url);
+      renderedUrlsRef.current = [];
+    },
+    [],
+  );
+
+  const refsKey = refs.map(r => `${r.kind}:${r.recordId}`).join(',');
   useEffect(() => {
     let active = true;
     const controller = new AbortController();
     const createdUrls: string[] = [];
+    let committed = false;
     void (async () => {
       try {
         const loaded: Array<{
@@ -385,17 +430,24 @@ function LinkedAttachmentGallery({ owner, refs }: { owner: string; refs: readonl
             // Skip unavailable, unauthorized, or deleted file references cleanly.
           }
         }
-        if (active) setItems(loaded);
+        if (active) {
+          committed = true;
+          setItems(loaded);
+        } else {
+          for (const url of createdUrls) URL.revokeObjectURL(url);
+        }
       } catch {
-        // Ignore unauthorized or offline reads here.
+        for (const url of createdUrls) URL.revokeObjectURL(url);
       }
     })();
     return () => {
       active = false;
       controller.abort();
-      for (const url of createdUrls) URL.revokeObjectURL(url);
+      if (!committed) {
+        for (const url of createdUrls) URL.revokeObjectURL(url);
+      }
     };
-  }, [owner, refs.map(r => `${r.kind}:${r.recordId}`).join(',')]);
+  }, [owner, refsKey]);
 
   if (!items.length) return null;
   return (
@@ -578,9 +630,9 @@ export default function DataRecords({
       active = false;
     };
   }, [detail]);
-  const handleResolved = (found: boolean) => {
+  const handleResolved = useCallback((found: boolean) => {
     setCitationState(prev => (found ? 'found' : prev === 'found' ? 'found' : 'missing'));
-  };
+  }, []);
   if (error)
     return (
       <p className="background-error" role="alert">

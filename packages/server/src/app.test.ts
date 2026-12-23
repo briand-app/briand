@@ -455,3 +455,47 @@ test('serves admin UI static JS/CSS assets from adminHtmlPath directory and 404s
     rmSync(root, { recursive: true, force: true });
   }
 });
+
+test('createErrorHandler redacts unhandled 500 error messages in production while preserving explicit TurnError and HttpError messages', async () => {
+  const express = (await import('express')).default;
+  const { createErrorHandler } = await import('./app/security-middleware.js');
+  const { TurnError } = await import('./http-error.js');
+
+  const app = express();
+  app.get('/unhandled-500', () => {
+    throw Object.assign(new Error('SQLITE_CONSTRAINT: private_table.secret_col'), { code: 'ERR_SQLITE_ERROR' });
+  });
+  app.get('/explicit-turn-500', () => {
+    throw new TurnError(500, 'Explicit turn failure.');
+  });
+  app.get('/explicit-http-500', () => {
+    throw Object.assign(new Error('Explicit HttpError message.'), { status: 500, expose: true, code: 'EXPLICIT_CODE' });
+  });
+  app.get('/explicit-400', () => {
+    throw new TurnError(400, 'Invalid input field.');
+  });
+  app.use(createErrorHandler([], { production: true }));
+
+  const server = app.listen(0, '127.0.0.1');
+  await new Promise<void>(resolve => server.once('listening', resolve));
+  const base = `http://127.0.0.1:${(server.address() as { port: number }).port}`;
+  try {
+    const unhandled = await fetch(`${base}/unhandled-500`);
+    assert.equal(unhandled.status, 500);
+    assert.deepEqual(await unhandled.json(), { error: 'Internal server error.' });
+
+    const turn500 = await fetch(`${base}/explicit-turn-500`);
+    assert.equal(turn500.status, 500);
+    assert.deepEqual(await turn500.json(), { error: 'Explicit turn failure.' });
+
+    const http500 = await fetch(`${base}/explicit-http-500`);
+    assert.equal(http500.status, 500);
+    assert.deepEqual(await http500.json(), { error: 'Explicit HttpError message.', code: 'EXPLICIT_CODE' });
+
+    const bad400 = await fetch(`${base}/explicit-400`);
+    assert.equal(bad400.status, 400);
+    assert.deepEqual(await bad400.json(), { error: 'Invalid input field.' });
+  } finally {
+    await new Promise<void>((resolve, reject) => server.close(err => (err ? reject(err) : resolve())));
+  }
+});

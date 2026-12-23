@@ -1,7 +1,10 @@
 import type { DatabaseSync } from 'node:sqlite';
 import { DwnResponseError, type Enbox } from '@enbox/api';
-import type { BackgroundDataOperation, BackgroundDataResult } from '@briand/shared/background-data';
-import type { ProtocolBundle } from '@briand/shared/record-schema';
+import {
+  getBackgroundDataOperationMeta,
+  type BackgroundDataOperation,
+  type BackgroundDataResult,
+} from '@briand/shared/background-data';
 import { SESSION_PROTOCOL_URI } from '@briand/shared/session-protocol';
 import { readSessionSnapshotsFromEnbox } from '../mcp/session-reader.js';
 import { openSecureSqliteDatabase } from '../sqlite.js';
@@ -12,12 +15,7 @@ import {
   readPortableFile,
 } from './attachments-files.js';
 import { handleWriteNotebook, readNotebookPage } from './notebook.js';
-import {
-  assertNotForgotten,
-  forgetOutboxSources,
-  initBackgroundDwnSchema,
-  writeBinaryRecord as writeBinaryRecordToOutbox,
-} from './outbox.js';
+import { assertNotForgotten, forgetOutboxSources, initBackgroundDwnSchema } from './outbox.js';
 import { handleModuleOperation } from './records.js';
 import { BackgroundDwnError, remoteError, type BackgroundDwnStoreOptions, type OutboxContext } from './types.js';
 
@@ -82,19 +80,7 @@ export class BackgroundDwnStore {
       // when the refusal came before anything was sent. When no session stands, the DWN's refusal is the answer.
       const standing = await acquire(true).catch(() => undefined);
       const unsent = Boolean((error as { unsent?: boolean }).unsent);
-      if (
-        !standing ||
-        !(
-          op.operation === 'query' ||
-          op.operation === 'exists' ||
-          op.operation === 'read-record' ||
-          op.operation === 'attachment' ||
-          op.operation === 'read-file' ||
-          op.operation === 'notebook-read' ||
-          op.operation === 'session-snapshots' ||
-          unsent
-        )
-      ) {
+      if (!standing || !(getBackgroundDataOperationMeta(op).retryWithBackupSession || unsent)) {
         throw error;
       }
       try {
@@ -165,26 +151,12 @@ export class BackgroundDwnStore {
     forgetOutboxSources(this.db, recordIds, jobIds);
   }
 
-  /**
-   * Verified encrypted binary write helper shared by `files/v1` (`file/content`) and
-   * `notebook/v1` (`notebook/page/delta`), backed by the SQLite outbox for idempotent retries.
-   */
-  writeBinaryRecord(
-    enbox: Enbox,
-    bundle: ProtocolBundle,
-    input: {
-      module: string;
-      path: string;
-      operationId: string;
-      bytes: Buffer;
-      dataFormat: string;
-      parentContextId?: string;
-      messageTimestamp?: string;
-      sourceJobId?: string;
-    },
-    assertActive: () => void,
-  ): Promise<{ recordId: string; dataCid: string }> {
-    return writeBinaryRecordToOutbox(this.ctx, enbox, bundle, input, assertActive);
+  checkpoint(): void {
+    try {
+      this.db.exec('PRAGMA wal_checkpoint(TRUNCATE);');
+    } catch {
+      /* ignore checkpoint error on read-only/closing db */
+    }
   }
 
   close(): void {

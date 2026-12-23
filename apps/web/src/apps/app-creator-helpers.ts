@@ -62,18 +62,11 @@ export function draftFromApp(app: PersonalApp): AppDraft {
   const allModules = app.manifest.bindings.map(binding => binding.module);
   const userModules = allModules.filter(uri => !isPlatformModule(uri));
   const modules = userModules.length ? userModules : allModules;
-  const userSet = new Set(modules);
   return {
     appId: app.appId,
     appName: app.name,
-    appDescription: app.description,
     publishedUrl: app.publishedUrl,
     modules,
-    // Track writable bindings separately; revisions using "Keep current access" omit writeModules
-    // so the server preserves exact existing write and delete-only bindings without promoting delete to write.
-    writeModules: app.manifest.bindings
-      .filter(binding => userSet.has(binding.module) && binding.permissions.includes('write'))
-      .map(binding => binding.module),
     dataSources: app.manifest.dataSources.map(({ id, label, url }) => ({ id, label, url })),
   };
 }

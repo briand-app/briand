@@ -92,7 +92,6 @@ export interface ModelRouting {
   catalog: string;
   appPlanning: string;
   appCode: string;
-  specialist: string;
   webSearch: string;
 }
 
@@ -170,7 +169,6 @@ export interface Memory {
   supersededById?: string;
   mergedFromIds?: string[];
   reviewedPredecessorVersion?: string;
-  stagingProposalId?: string;
   validFrom?: string;
   effectiveUntil?: string;
   provenance?: SpiffeActorProvenance;

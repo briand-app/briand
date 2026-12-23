@@ -2,7 +2,12 @@ import assert from 'node:assert/strict';
 import { join } from 'node:path';
 import test from 'node:test';
 import { BRIAND_PROTOCOL_URI } from '@briand/shared/briand-protocol';
-import { reassembleTraceChunks, type AnyTraceRecord, type AssistantTurnTrace } from '@briand/shared/traces';
+import {
+  formatReasoningDetails,
+  reassembleTraceChunks,
+  type AnyTraceRecord,
+  type AssistantTurnTrace,
+} from '@briand/shared/traces';
 import { createBackgroundDwnHarness } from './test-support/background-dwn-harness.js';
 import { BackgroundDwnStore } from './background-dwn-store.js';
 import { BackgroundJobLedger } from './background-jobs.js';
@@ -122,4 +127,84 @@ test('writeTrace stores normal traces directly and splits oversized traces with 
     dwn.close();
     await f.close();
   }
+});
+
+test('formatReasoningDetails formats reasoning entries and reassembleTraceChunks enforces totalParts, dedup, and contiguous indices', () => {
+  assert.equal(formatReasoningDetails(undefined), undefined);
+  assert.equal(formatReasoningDetails([]), undefined);
+  assert.equal(
+    formatReasoningDetails(['Step 1', { text: 'Step 2' }, { summary: 'Step 3' }, { type: 'reasoning.encrypted' }]),
+    'Step 1\nStep 2\nStep 3',
+  );
+  assert.equal(
+    formatReasoningDetails([{ type: 'reasoning.encrypted', data: 'abc' }], { fallbackJson: true }),
+    '{"type":"reasoning.encrypted","data":"abc"}',
+  );
+
+  const payloadFull = JSON.stringify({
+    schemaVersion: 1,
+    traceId: 'tr-1',
+    kind: 'assistant.turn',
+    conversationId: 'c1',
+    status: 'completed',
+    systemPrompt: 'full-assembled-body',
+    createdAt: '2026-12-01T00:00:00Z',
+  });
+  const half = Math.floor(payloadFull.length / 2);
+  const p0 = payloadFull.slice(0, half);
+  const p1 = payloadFull.slice(half);
+
+  // Without chunkIds, totalParts must be honored: single partial chunk must NOT parse as complete!
+  const truncatedStubOnly = reassembleTraceChunks([
+    { traceId: 'tr-1', kind: 'assistant.turn', chunked: true, createdAt: '2026-12-01T00:00:00Z', status: 'completed' },
+    {
+      kind: 'trace.chunk',
+      parentTraceId: 'tr-1',
+      partIndex: 0,
+      totalParts: 2,
+      payload:
+        '{"schemaVersion":1,"traceId":"tr-1","kind":"assistant.turn","status":"completed","systemPrompt":"TRUNCATED","createdAt":"2026-12-01T00:00:00Z"}',
+    },
+  ]);
+  assert.equal((truncatedStubOnly[0] as AssistantTurnTrace).systemPrompt, undefined);
+  assert.equal(truncatedStubOnly[0].chunked, true);
+
+  // Duplicate partIndex 0 (missing partIndex 1) must NOT parse as complete even when chunk count == expectedTotal!
+  const duplicateChunk = reassembleTraceChunks([
+    {
+      traceId: 'tr-1',
+      kind: 'assistant.turn',
+      chunked: true,
+      chunkIds: ['c0', 'c1'],
+      createdAt: '2026-12-01T00:00:00Z',
+      status: 'completed',
+    },
+    { id: 'c0', kind: 'trace.chunk', parentTraceId: 'tr-1', partIndex: 0, totalParts: 2, payload: p0 },
+    { id: 'c1', kind: 'trace.chunk', parentTraceId: 'tr-1', partIndex: 0, totalParts: 2, payload: p0 },
+  ]);
+  assert.equal((duplicateChunk[0] as AssistantTurnTrace).systemPrompt, undefined);
+
+  // Gap in partIndex (0 and 2 instead of 0 and 1) must NOT parse as complete!
+  const nonContiguous = reassembleTraceChunks([
+    {
+      traceId: 'tr-1',
+      kind: 'assistant.turn',
+      chunked: true,
+      chunkIds: ['c0', 'c2'],
+      createdAt: '2026-12-01T00:00:00Z',
+      status: 'completed',
+    },
+    { id: 'c0', kind: 'trace.chunk', parentTraceId: 'tr-1', partIndex: 0, totalParts: 2, payload: p0 },
+    { id: 'c2', kind: 'trace.chunk', parentTraceId: 'tr-1', partIndex: 2, totalParts: 2, payload: p1 },
+  ]);
+  assert.equal((nonContiguous[0] as AssistantTurnTrace).systemPrompt, undefined);
+
+  // Valid out-of-order + duplicate chunks with contiguous 0..totalParts-1 assemble cleanly!
+  const validWithDup = reassembleTraceChunks([
+    { traceId: 'tr-1', kind: 'assistant.turn', chunked: true, createdAt: '2026-12-01T00:00:00Z', status: 'completed' },
+    { kind: 'trace.chunk', parentTraceId: 'tr-1', partIndex: 1, totalParts: 2, payload: p1 },
+    { kind: 'trace.chunk', parentTraceId: 'tr-1', partIndex: 0, totalParts: 2, payload: p0 },
+    { kind: 'trace.chunk', parentTraceId: 'tr-1', partIndex: 0, totalParts: 2, payload: p0 },
+  ]);
+  assert.equal((validWithDup[0] as AssistantTurnTrace).systemPrompt, 'full-assembled-body');
 });

@@ -3,7 +3,7 @@ import { AlertTriangle, ExternalLink, Globe, LoaderCircle, Monitor, Pencil, Rota
 import type { AppArtifact, AppPreviewScreenshot } from '@briand/shared/app-artifacts';
 import type { PersonalAppManifest } from '@briand/shared/personal-apps';
 import { backgroundApi } from '../background-client';
-import { AppScreenshotsGallery, ExternalServicesList } from './AppPreview';
+import { AppScreenshotsGallery, ExternalServicesList } from './AppPreviewParts';
 import { errorText } from '../shared/ui';
 import './apps.css';
 

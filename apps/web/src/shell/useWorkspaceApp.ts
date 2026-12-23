@@ -61,7 +61,7 @@ export function useWorkspaceApp() {
       data.bumpDataGeneration();
     },
     onDisconnectCleanup: () => {
-      data.clearOnDisconnect();
+      data.resetForOwnerSwitch(true);
       nav.clearOnDisconnect();
       chat.clearOnDisconnect();
       attachments.clearDraftAttachments();

@@ -485,3 +485,29 @@ test("passive background jobs never block the same owner's interactive assistant
     await f.close();
   }
 });
+
+test('runner persists a valid outcome even if the execution deadline fires right before the handler returns', async () => {
+  const f = await fixture();
+  const runner = new BackgroundJobRunner(f.ledger, {
+    pollMs: 10,
+    kindTimeoutMs: { 'capture.records': 25 },
+  });
+  runner.register('capture.records', async (_input, context) => {
+    // Wait until the runner execution deadline has definitely aborted context.signal, then return a valid outcome.
+    await new Promise<void>(resolve => {
+      if (context.signal.aborted) resolve();
+      else context.signal.addEventListener('abort', () => resolve(), { once: true });
+    });
+    assert.equal(context.deadlineExceeded?.(), true);
+    return { result: { completedRightAtDeadline: true } };
+  });
+  try {
+    const job = f.ledger.enqueue(request('deadline-on-return'));
+    runner.start();
+    await until(() => f.ledger.get(alice, job.id).status === 'succeeded');
+    assert.deepEqual(f.ledger.get(alice, job.id).result, { completedRightAtDeadline: true });
+  } finally {
+    await runner.close();
+    await f.close();
+  }
+});

@@ -9,6 +9,7 @@ import { APPS_PROTOCOL_URI } from '@briand/shared/workspace-protocol';
 import type { InferenceProvider } from './inference.js';
 import { detectAppPromptCapabilities, planningModule, validateAppWorkflow } from './microapp-planning.js';
 import { MicroAppService } from './microapps/index.js';
+import { resolveBuildAccess } from './microapps/permissions.js';
 import {
   createMicroAppTestEnv,
   createMockR2Publisher,
@@ -944,6 +945,175 @@ test('MicroAppService reads authoritative DWN app record (not 5-min listed cache
     );
   } finally {
     mockR2.close();
+    await env.cleanup();
+  }
+});
+
+test('resolveBuildAccess drops delete when explicit writeModules removes a prior read/write/delete module while keeping delete-only modules', () => {
+  const ACCOUNTS = findModule('financial-accounts')!;
+  const HOLDINGS = findModule('stock-watchlists')!;
+  const EVENTS = findModule('events')!;
+  const PLACES = findModule('places')!;
+  const selectedBundles = [ACCOUNTS.bundle, HOLDINGS.bundle, EVENTS.bundle, PLACES.bundle];
+  const previous: PersonalApp = {
+    schemaVersion: 1,
+    appId: 'app-perm-rev-drop-delete',
+    name: 'Perm Drop Delete',
+    description: 'Test dropping write+delete via explicit writeModules.',
+    status: 'preview',
+    manifest: {
+      schemaVersion: 1,
+      appId: 'app-perm-rev-drop-delete',
+      name: 'Perm Drop Delete',
+      description: 'Test',
+      runtimeVersion: 1,
+      bindings: [
+        {
+          module: ACCOUNTS.bundle.definition.module,
+          fingerprint: 'fp1',
+          paths: ['account'],
+          permissions: ['read', 'write', 'delete'],
+        },
+        {
+          module: HOLDINGS.bundle.definition.module,
+          fingerprint: 'fp2',
+          paths: ['watchlist'],
+          permissions: ['read', 'write'],
+        },
+        {
+          module: EVENTS.bundle.definition.module,
+          fingerprint: 'fp3',
+          paths: ['event'],
+          permissions: ['read', 'delete'],
+        },
+      ],
+      dataSources: [],
+    },
+    createdAt: '2026-01-01T00:00:00Z',
+    updatedAt: '2026-01-01T00:00:00Z',
+  };
+
+  // Explicit writeModules keeps HOLDINGS (was read+write) and adds PLACES, while removing ACCOUNTS (was read+write+delete).
+  const { allowedWrites, allowedDeletes } = resolveBuildAccess(
+    {
+      appId: previous.appId,
+      modules: selectedBundles.map(b => b.definition.module),
+      writeModules: [HOLDINGS.bundle.definition.module, PLACES.bundle.definition.module],
+    },
+    previous,
+    selectedBundles,
+  );
+  assert.equal(allowedWrites.has(ACCOUNTS.bundle.definition.module), false);
+  assert.equal(
+    allowedDeletes.has(ACCOUNTS.bundle.definition.module),
+    false,
+    'Removing a prior read/write/delete module from explicit writeModules must also drop delete',
+  );
+  assert.equal(allowedWrites.has(HOLDINGS.bundle.definition.module), true);
+  assert.equal(
+    allowedDeletes.has(HOLDINGS.bundle.definition.module),
+    false,
+    'Existing read/write module still must not expand to delete',
+  );
+  assert.equal(allowedWrites.has(EVENTS.bundle.definition.module), false);
+  assert.equal(
+    allowedDeletes.has(EVENTS.bundle.definition.module),
+    true,
+    'Genuinely delete-only module must retain delete',
+  );
+  assert.equal(allowedWrites.has(PLACES.bundle.definition.module), true);
+  assert.equal(allowedDeletes.has(PLACES.bundle.definition.module), true);
+});
+
+test('exportAppSourceZip pre-indexes schemaSnapshot so child bindings preceding parent dependencies still use pinned parent snapshot', async () => {
+  const env = await createMicroAppTestEnv({
+    prefix: 'zip-snapshot-order',
+    approveModules: ['tasks'],
+    secret: 'zip-snapshot-order-secret-min-32-bytes!',
+  });
+  const workspace = env.createWorkspace({});
+  try {
+    const parentUri = 'https://example.org/modules/parent-dep/v1';
+    const childUri = 'https://example.org/modules/child-dep/v1';
+    const parentSchemaUri = `${parentUri}/schemas/root`;
+    const childSchemaUri = `${childUri}/schemas/entry`;
+    const pinnedMarker = 'PINNED_PARENT_SNAPSHOT_MARKER_V1';
+
+    const appId = 'app-zip-parent-snap';
+    const versionId = `v-${'a'.repeat(40)}`;
+    const versionRecord = {
+      schemaVersion: 1,
+      appId,
+      versionId,
+      artifactDigest: 'd'.repeat(64),
+      createdAt: '2026-01-01T00:00:00Z',
+      source: { tsx: 'export default function App() { return null; }', css: '' },
+      manifest: {
+        schemaVersion: 1,
+        appId,
+        name: 'Snapshot Order App',
+        description: 'Verify parent snapshot order.',
+        runtimeVersion: 1,
+        // Child listed BEFORE parent dependency!
+        bindings: [
+          {
+            module: childUri,
+            fingerprint: 'fp-child',
+            paths: ['entry'],
+            permissions: ['read'],
+            schemaSnapshot: {
+              definition: {
+                module: childUri,
+                published: true,
+                uses: { parent: parentUri },
+                types: { entry: { schema: childSchemaUri, dataFormats: ['application/json'] } },
+                structure: { entry: {} },
+              },
+              schemas: {
+                [childSchemaUri]: { type: 'object', properties: { note: { type: 'string' } } },
+              },
+            },
+          },
+          {
+            module: parentUri,
+            fingerprint: 'fp-parent',
+            paths: ['root'],
+            permissions: ['read'],
+            schemaSnapshot: {
+              definition: {
+                module: parentUri,
+                published: true,
+                types: { root: { schema: parentSchemaUri, dataFormats: ['application/json'] } },
+                structure: { root: {} },
+              },
+              schemas: {
+                [parentSchemaUri]: {
+                  type: 'object',
+                  description: pinnedMarker,
+                  properties: { title: { type: 'string' } },
+                },
+              },
+            },
+          },
+        ],
+        dataSources: [],
+      },
+    };
+    await workspace.capture.upsertModule(
+      env.owner,
+      APPS_PROTOCOL_URI,
+      'appVersion',
+      `${appId}:${versionId}`,
+      versionRecord,
+      'seed-zip-snap-version',
+    );
+    const exported = await workspace.microapps.exportAppSourceZip(env.owner, appId, versionId);
+    assert.ok(exported);
+    assert.ok(
+      exported.zip.toString('utf8').includes(pinnedMarker),
+      'exportAppSourceZip must include parent pinned schemaSnapshot even when child binding appears first',
+    );
+  } finally {
     await env.cleanup();
   }
 });

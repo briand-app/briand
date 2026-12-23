@@ -1,9 +1,6 @@
 import { createServer, type Server } from 'node:http';
 import { test, expect } from '@playwright/test';
-import {
-  renderOAuthAuthorizeHtml,
-  renderOAuthUpgradeConfirmHtml,
-} from '../packages/server/src/mcp/oauth-consent-pages';
+import { renderOAuthAuthorizeHtml, renderOAuthUpgradeConfirmHtml } from '../packages/server/src/mcp/consent/pages';
 
 const TEST_NONCE = 'pw-nonce-123456';
 

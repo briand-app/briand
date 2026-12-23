@@ -156,11 +156,8 @@ async function applyReconciliations(
     const target = ledger.activeById.get(rec.targetId);
     if (!target) continue;
     const newContent = rec.newContent.trim();
-    if (
-      newContent.length < 5 ||
-      newContent.length > 1500 ||
-      normalizeText(newContent) === normalizeText(target.content)
-    ) {
+    const normNew = normalizeText(newContent);
+    if (newContent.length < 5 || newContent.length > 1500 || normNew === normalizeText(target.content)) {
       continue;
     }
     if (!(await ledger.screenText(newContent))) continue;
@@ -181,6 +178,18 @@ async function applyReconciliations(
       confidence >= 0.85 &&
       validBacking &&
       !isProtectedRule;
+    // Skip staging a duplicate unreviewed proposal when an active memory (including an earlier
+    // unreviewed proposal) already captures the exact same normalized text; also skip auto-applying
+    // a duplicate when a different confirmed active memory already holds that exact text.
+    if (!canAutoApply && ledger.seenActiveContent.has(normNew)) continue;
+    if (
+      canAutoApply &&
+      [...ledger.activeById.values()].some(
+        m => m.id !== target.id && m.status === 'confirmed' && normalizeText(m.content) === normNew,
+      )
+    ) {
+      continue;
+    }
 
     const reason =
       typeof rec.reason === 'string' ? rec.reason.slice(0, 240) : 'Updated memory to match latest records.';
@@ -344,6 +353,46 @@ function collectConflicts(
   }
 }
 
+function buildBoundedPassBPrompt(
+  today: string,
+  activeMemories: Array<Record<string, unknown>>,
+  slotConflicts: Array<Record<string, unknown>>,
+  structuredRecords: readonly StructuredSummary[],
+): string {
+  let recLimit = Math.min(structuredRecords.length, 60);
+  let conflictLimit = slotConflicts.length;
+  let memLimit = activeMemories.length;
+  const serialize = () =>
+    JSON.stringify({
+      today,
+      activeMemories: activeMemories.slice(0, memLimit),
+      slotConflicts: slotConflicts.slice(0, conflictLimit),
+      structuredRecords: structuredRecords.slice(0, recLimit),
+    });
+  let prompt = serialize();
+  while (Buffer.byteLength(prompt, 'utf8') > MAX_PROMPT_BYTES) {
+    if (recLimit > 0) {
+      recLimit = Math.floor(recLimit / 2);
+    } else if (conflictLimit > 0) {
+      conflictLimit = Math.floor(conflictLimit / 2);
+    } else if (memLimit > 1) {
+      memLimit = Math.max(1, Math.floor(memLimit / 2));
+    } else {
+      return JSON.stringify({
+        today,
+        activeMemories: activeMemories.slice(0, 1).map(m => ({
+          id: m.id,
+          content: typeof m.content === 'string' ? m.content.slice(0, 200) : '',
+        })),
+        slotConflicts: [],
+        structuredRecords: [],
+      });
+    }
+    prompt = serialize();
+  }
+  return prompt;
+}
+
 /** Pass B: Cross-Memory & Structured-Record Reconciliation. */
 export async function runPassBReconciliation(
   dream: DreamContext,
@@ -369,27 +418,21 @@ export async function runPassBReconciliation(
     keywords: m.keywords,
     updatedAt: m.updatedAt,
   }));
-  const passBPayloadObj = {
-    today: nowIso.slice(0, 10),
-    activeMemories: promptMemories,
-    slotConflicts: slotConflicts.map(c => ({
-      slotKey: c.slotKey,
-      candidates: c.candidates.map(item => ({
-        id: item.id,
-        content: item.content.slice(0, 250),
-        originClass: item.originClass,
-        updatedAt: item.updatedAt,
-      })),
+  const promptConflicts = slotConflicts.map(c => ({
+    slotKey: c.slotKey,
+    candidates: c.candidates.map(item => ({
+      id: item.id,
+      content: item.content.slice(0, 250),
+      originClass: item.originClass,
+      updatedAt: item.updatedAt,
     })),
-    structuredRecords: structuredSummaries.slice(0, 60),
-  };
-  let passBPrompt = JSON.stringify(passBPayloadObj);
-  if (Buffer.byteLength(passBPrompt) > MAX_PROMPT_BYTES) {
-    passBPrompt = JSON.stringify({ ...passBPayloadObj, structuredRecords: structuredSummaries.slice(0, 20) }).slice(
-      0,
-      MAX_PROMPT_BYTES,
-    );
-  }
+  }));
+  const passBPrompt = buildBoundedPassBPrompt(
+    nowIso.slice(0, 10),
+    promptMemories,
+    promptConflicts,
+    structuredSummaries,
+  );
 
   let usage: TraceUsage | undefined;
   let modelUsed: string | undefined;

@@ -57,7 +57,6 @@ export const SAVE_CARD_HTML = `<!doctype html>
   const waiting = (status) => status === 'waiting_permission' || status === 'waiting_review';
   const busy = (status) => status === 'queued' || status === 'running';
   const isOwnerOnlyDecision = (s) =>
-    Boolean(s && s.moduleProposal) ||
     Boolean(s && Array.isArray(s.sharingApprovals) && s.sharingApprovals.length > 0) ||
     Boolean(s && s.status === 'waiting_permission');
   const questionKeyFor = (s) => {
@@ -138,7 +137,6 @@ export const SAVE_CARD_HTML = `<!doctype html>
     if (data.status && data.status !== 'waiting_review') {
       delete next.question;
       delete next.questionRound;
-      delete next.moduleProposal;
       delete next.sharingApprovals;
     }
     if (data.status && !waiting(data.status)) delete next.approvalUrl;

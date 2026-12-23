@@ -12,16 +12,6 @@ import type {
   UsageTotals,
   UsageSummary,
 } from '@briand/shared/usage';
-export type {
-  UsageStatus,
-  UsageBegin,
-  UsageUpdate,
-  UsageEntry,
-  UsageRange,
-  UsageMetric,
-  UsageTotals,
-  UsageSummary,
-} from '@briand/shared/usage';
 
 type DbRow = Record<string, any>;
 const object = (value: unknown): value is Record<string, unknown> =>

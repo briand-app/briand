@@ -82,11 +82,7 @@ export function AppBuildModals({
   verification,
   busy,
   onConfirmHeldPublish,
-  sharingVersion,
-  shareUrl,
-  liveAppRecord,
-  shareSupportsDemo,
-  shareHasNewerDraft,
+  sharingApp,
   onCloseShare,
   editing,
   editableApp,
@@ -107,11 +103,7 @@ export function AppBuildModals({
   verification?: AppVerificationSummary;
   busy: boolean;
   onConfirmHeldPublish(versionId: string): void;
-  sharingVersion?: string;
-  shareUrl?: string;
-  liveAppRecord?: PersonalApp;
-  shareSupportsDemo: boolean;
-  shareHasNewerDraft: boolean;
+  sharingApp?: PersonalApp;
   onCloseShare(): void;
   editing: boolean;
   editableApp?: PersonalApp;
@@ -170,13 +162,17 @@ export function AppBuildModals({
           </div>
         </Modal>
       )}
-      {sharingVersion && shareUrl && liveAppRecord?.publishedVersion === sharingVersion && (
+      {sharingApp && sharingApp.publishedUrl && (
         <ShareAppDialog
           ownerDid={owner}
-          appName={liveAppRecord?.name ?? name}
-          publishedUrl={shareUrl}
-          supportsDemo={shareSupportsDemo}
-          hasNewerDraft={shareHasNewerDraft}
+          appName={sharingApp.name}
+          publishedUrl={sharingApp.publishedUrl}
+          supportsDemo={(sharingApp.manifest.runtimeVersion ?? 1) >= 1}
+          hasNewerDraft={Boolean(
+            sharingApp.publishedVersion &&
+              sharingApp.currentVersion &&
+              sharingApp.publishedVersion !== sharingApp.currentVersion,
+          )}
           onClose={onCloseShare}
         />
       )}

@@ -1,6 +1,3 @@
-import type { ComponentPropsWithoutRef } from 'react';
-import ReactMarkdown from 'react-markdown';
-import remarkGfm from 'remark-gfm';
 import {
   ChevronDown,
   LoaderCircle,
@@ -19,22 +16,13 @@ import { stripDsmlMarkup } from '@briand/shared/dsml';
 import type { Message } from '../api';
 import { AppBuildCard, CollectionApp, messageAppJobs } from '../apps/ContextApp';
 import { BriandMark } from '../shared/BriandMark';
+import { MarkdownContent } from '../shared/markdown';
 import { CopyButton } from '../shared/ui';
 import type { WorkspaceAppState } from '../shell/useWorkspaceApp';
 import { ChatThinking } from './ChatThinking';
 import { InlineSaveReceipt } from './InlineSaveReceipt';
 import { MessageSources } from './MessageSources';
 import MessageAttachments from './MessageAttachments';
-
-/** GitHub-flavored markdown: tables, task lists and strikethrough in replies. */
-const markdownPlugins = [remarkGfm];
-const markdownComponents = {
-  table: ({ children, ...props }: ComponentPropsWithoutRef<'table'>) => (
-    <div className="table-scroll">
-      <table {...props}>{children}</table>
-    </div>
-  ),
-};
 
 function resolveCollectionModules(message: Message): string[] | null {
   const validModules =
@@ -259,9 +247,7 @@ export function ChatMessageItem({ app, message: raw }: { app: WorkspaceAppState;
           (m.content || isAssistant || !hasAttachments) && (
             <div className="markdown">
               {m.content ? (
-                <ReactMarkdown remarkPlugins={markdownPlugins} components={markdownComponents}>
-                  {m.content}
-                </ReactMarkdown>
+                <MarkdownContent>{m.content}</MarkdownContent>
               ) : chat.busy && isAssistant ? (
                 <ChatThinking
                   label={chat.turnStatus}
@@ -312,14 +298,7 @@ export function ChatMessageItem({ app, message: raw }: { app: WorkspaceAppState;
                 },
               });
             }}
-            onOpenExistingApp={existingApp => {
-              const url = new URL(location.href);
-              url.searchParams.set('view', 'apps');
-              url.searchParams.set('app', existingApp.appId);
-              url.searchParams.delete('job');
-              history.replaceState(null, '', url);
-              nav.setWorkspaceView('apps');
-            }}
+            onOpenExistingApp={existingApp => nav.openApp(existingApp.appId)}
             onReloadJobs={data.backgroundWork.reload}
           />
         )}

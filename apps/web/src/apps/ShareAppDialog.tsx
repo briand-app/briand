@@ -1,4 +1,4 @@
-import { useEffect, useId, useMemo, useRef, useState } from 'react';
+import { useCallback, useEffect, useId, useMemo, useRef, useState } from 'react';
 import { Check, Copy, ExternalLink, QrCode, Sparkles, Wallet } from 'lucide-react';
 import { QRCodeSVG } from 'qrcode.react';
 import type { PersonalApp } from '@briand/shared/personal-apps';
@@ -24,6 +24,50 @@ export async function resolveShareableApp(
     return { app: current };
   }
   return {};
+}
+
+/** Shared ShareAppDialog controller: verifies fresh published release on open and auto-closes on delete/unpublish/republish. */
+export function useShareAppDialog(ownerDid: string | undefined, apps: readonly PersonalApp[], appsConfirmed: boolean) {
+  const [sharingApp, setSharingApp] = useState<PersonalApp | undefined>(undefined);
+  const checkingRef = useRef(false);
+
+  useEffect(() => {
+    setSharingApp(undefined);
+  }, [ownerDid]);
+
+  useEffect(() => {
+    if (!appsConfirmed) return;
+    setSharingApp(current => {
+      if (!current) return undefined;
+      const fresh = apps.find(item => item.appId === current.appId);
+      return fresh &&
+        fresh.publishedVersion &&
+        fresh.publishedUrl &&
+        fresh.publishedVersion === current.publishedVersion &&
+        buildShareAppUrls(fresh.publishedUrl)?.ownWalletUrl
+        ? fresh
+        : undefined;
+    });
+  }, [apps, appsConfirmed]);
+
+  const openShare = useCallback(
+    async (appId: string): Promise<{ app?: PersonalApp; error?: string }> => {
+      if (!ownerDid || checkingRef.current) return {};
+      checkingRef.current = true;
+      try {
+        const res = await resolveShareableApp(ownerDid, appId);
+        setSharingApp(res.app);
+        return res;
+      } finally {
+        checkingRef.current = false;
+      }
+    },
+    [ownerDid],
+  );
+
+  const closeShare = useCallback(() => setSharingApp(undefined), []);
+
+  return { sharingApp, openShare, closeShare };
 }
 
 export interface ShareAppDialogProps {

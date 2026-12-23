@@ -1,11 +1,12 @@
-import { useCallback, useEffect, useState, type FormEvent } from 'react';
-import ReactMarkdown from 'react-markdown';
-import remarkGfm from 'remark-gfm';
+import { useCallback, useEffect, useRef, useState, type FormEvent } from 'react';
 import { Bell, Check, Clock, ExternalLink, LoaderCircle, Play, Plus, Trash2 } from 'lucide-react';
 import type { RoutineBriefing, RoutineCadence, RoutineDefinition, RoutineKind } from '@briand/shared/routines';
+import { safeWebSourceUrl } from '@briand/shared/web-sources';
 import { backgroundApi } from '../background-client';
 import { watchChanges } from '../change-stream';
+import { browserData } from '../enbox-client';
 import { fetchPushConfig, getPushPermissionState, isWebPushSupported, subscribeToWebPush } from '../push-client';
+import { MarkdownContent } from '../shared/markdown';
 import { errorText } from '../shared/ui';
 import './activity.css';
 
@@ -67,63 +68,118 @@ export function RoutinesPanel({
   const [pushBusy, setPushBusy] = useState(false);
   const [pushNotice, setPushNotice] = useState('');
 
+  const mountedRef = useRef(true);
+  const ownerRef = useRef(ownerDid);
+  ownerRef.current = ownerDid;
+  const loadGenRef = useRef(0);
+
+  useEffect(() => {
+    mountedRef.current = true;
+    return () => {
+      mountedRef.current = false;
+      loadGenRef.current++;
+    };
+  }, []);
+
   const load = useCallback(async () => {
     if (!connected || !ownerDid) return;
+    const expected = ownerDid;
+    const gen = ++loadGenRef.current;
+    const isCurrent = () =>
+      mountedRef.current &&
+      loadGenRef.current === gen &&
+      ownerRef.current === expected &&
+      browserData.getSnapshot().did === expected;
     try {
       const res = await backgroundApi<{
         routines: RoutineDefinition[];
         briefings: RoutineBriefing[];
         unreadCount: number;
       }>('/routines');
+      if (!isCurrent()) return;
       setRoutines(res.routines);
       setBriefings(res.briefings);
       onUnreadChange?.(res.unreadCount);
       setError('');
     } catch (err) {
-      setError(errorText(err));
+      if (isCurrent()) setError(errorText(err));
     } finally {
-      setLoading(false);
+      if (isCurrent()) setLoading(false);
     }
   }, [connected, ownerDid, onUnreadChange]);
 
   useEffect(() => {
+    loadGenRef.current++;
+    setRoutines([]);
+    setBriefings([]);
+    setError('');
+    setPushVapidKey('');
+    setPushCount(0);
+    setPushNotice('');
+    setBusy('');
+    setPushBusy(false);
     if (!connected || !ownerDid) {
       setLoading(false);
       return;
     }
+    setLoading(true);
+    const expected = ownerDid;
+    let active = true;
     void load();
     void fetchPushConfig()
       .then(cfg => {
+        if (
+          !active ||
+          !mountedRef.current ||
+          ownerRef.current !== expected ||
+          browserData.getSnapshot().did !== expected
+        ) {
+          return;
+        }
         setPushVapidKey(cfg.vapidPublicKey);
         setPushCount(cfg.subscriptions.length);
       })
       .catch(() => {});
-    return watchChanges(ownerDid, 'routines', () => {
-      void load();
+    const unwatch = watchChanges(expected, 'routines', () => {
+      if (active && ownerRef.current === expected && browserData.getSnapshot().did === expected) {
+        void load();
+      }
     });
+    return () => {
+      active = false;
+      unwatch();
+    };
   }, [connected, ownerDid, load]);
 
   const showPushBanner =
     isWebPushSupported() && getPushPermissionState() !== 'denied' && Boolean(pushVapidKey) && pushCount === 0;
 
   async function enablePush() {
-    if (!pushVapidKey) return;
+    const expected = ownerDid;
+    if (!pushVapidKey || !expected || browserData.getSnapshot().did !== expected) return;
+    const isSameOwner = () =>
+      mountedRef.current && ownerRef.current === expected && browserData.getSnapshot().did === expected;
     setPushBusy(true);
     setError('');
     setPushNotice('');
     try {
       await subscribeToWebPush(pushVapidKey);
+      if (!isSameOwner()) return;
       setPushCount(1);
       setPushNotice('Notifications enabled for this device.');
     } catch (err) {
-      setError(errorText(err));
+      if (isSameOwner()) setError(errorText(err));
     } finally {
-      setPushBusy(false);
+      if (mountedRef.current && ownerRef.current === expected) setPushBusy(false);
     }
   }
 
   async function createRoutine(event: FormEvent) {
     event.preventDefault();
+    const expected = ownerDid;
+    if (!expected || browserData.getSnapshot().did !== expected) return;
+    const isSameOwner = () =>
+      mountedRef.current && ownerRef.current === expected && browserData.getSnapshot().did === expected;
     setBusy('create');
     setError('');
     try {
@@ -143,27 +199,33 @@ export function RoutinesPanel({
           enabled: true,
         }),
       });
+      if (!isSameOwner()) return;
       setName('');
       setPrompt('');
       setCreating(false);
       await load();
     } catch (err) {
-      setError(errorText(err));
+      if (isSameOwner()) setError(errorText(err));
     } finally {
-      setBusy('');
+      if (mountedRef.current && ownerRef.current === expected) setBusy('');
     }
   }
 
   async function act(key: string, work: () => Promise<unknown>) {
+    const expected = ownerDid;
+    if (!expected || browserData.getSnapshot().did !== expected) return;
+    const isSameOwner = () =>
+      mountedRef.current && ownerRef.current === expected && browserData.getSnapshot().did === expected;
     setBusy(key);
     setError('');
     try {
       await work();
+      if (!isSameOwner()) return;
       await load();
     } catch (err) {
-      setError(errorText(err));
+      if (isSameOwner()) setError(errorText(err));
     } finally {
-      setBusy('');
+      if (mountedRef.current && ownerRef.current === expected) setBusy('');
     }
   }
 
@@ -255,19 +317,26 @@ export function RoutinesPanel({
                   </div>
                 </header>
                 <div className="routine-briefing-body">
-                  <ReactMarkdown remarkPlugins={[remarkGfm]}>{brief.markdown}</ReactMarkdown>
+                  <MarkdownContent>{brief.markdown}</MarkdownContent>
                 </div>
-                {brief.sources && brief.sources.length > 0 && (
-                  <ul className="routine-sources">
-                    {brief.sources.slice(0, 6).map(src => (
-                      <li key={src.url}>
-                        <a href={src.url} target="_blank" rel="noopener noreferrer">
-                          {src.title} <ExternalLink size={11} />
-                        </a>
-                      </li>
-                    ))}
-                  </ul>
-                )}
+                {(() => {
+                  const safeSources = (brief.sources ?? [])
+                    .slice(0, 6)
+                    .map(src => ({ ...src, safeUrl: safeWebSourceUrl(src.url) }))
+                    .filter((src): src is typeof src & { safeUrl: string } => Boolean(src.safeUrl));
+                  if (!safeSources.length) return null;
+                  return (
+                    <ul className="routine-sources">
+                      {safeSources.map(src => (
+                        <li key={src.safeUrl}>
+                          <a href={src.safeUrl} target="_blank" rel="noopener noreferrer">
+                            {src.title} <ExternalLink size={11} />
+                          </a>
+                        </li>
+                      ))}
+                    </ul>
+                  );
+                })()}
               </article>
             ))}
           </div>

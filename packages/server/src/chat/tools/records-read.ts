@@ -5,17 +5,10 @@ import { recordTitle } from '@briand/shared/record-display';
 import { validRecordParent } from '@briand/shared/record-schema';
 import { summarizeRecordForEmbedding } from '@briand/shared/record-search-text';
 import { parseTemporalBound, type RecordSortOrder } from '@briand/shared/record-temporal';
-import { JobWaitError } from '../../background-job-runner.js';
 import type { InferenceTool } from '../../inference.js';
 import { hybridSearchRecords } from '../../memory-embeddings.js';
 import { chatModuleDirectory, MAX_BATCH_DESCRIBE_PATHS, MAX_DIRECTORY_PAGE_SIZE } from '../directory.js';
-import { type ChatTurnContext, defineChatTool } from '../types.js';
-
-function captureReadWait(ctx: ChatTurnContext, error: unknown, message: string) {
-  if (!(error instanceof JobWaitError)) throw error;
-  ctx.waits.push(error);
-  return { result: { status: error.status, message } };
-}
+import { captureToolWait, type ChatTurnContext, defineChatTool } from '../types.js';
 
 function buildModuleDirectoryTool(ctx: ChatTurnContext): InferenceTool {
   return defineChatTool(
@@ -154,10 +147,11 @@ function buildModuleRecordsTool(ctx: ChatTurnContext): InferenceTool {
           },
         };
       } catch (error) {
-        return captureReadWait(
+        return captureToolWait(
           ctx,
           error,
           `${item.bundle.label} is not authorized in the user’s wallet yet. If you only wanted to check for duplicates before saving new records, proceed with records_save directly—Briand will show your results and proposed records first, ask for wallet access only if the user approves, and deduplicate automatically before writing. Otherwise, briefly explain inline in your reply why you need access to ${item.bundle.label} so the user understands before clicking Allow access.`,
+          { includeResult: false },
         );
       }
     },
@@ -234,10 +228,11 @@ function buildFilesSearchTool(ctx: ChatTurnContext): InferenceTool {
           },
         };
       } catch (error) {
-        return captureReadWait(
+        return captureToolWait(
           ctx,
           error,
           'Files is not authorized in the user’s wallet yet. Briefly explain inline why you need access to Files before the user approves.',
+          { includeResult: false },
         );
       }
     },

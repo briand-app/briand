@@ -101,6 +101,7 @@ export class BackgroundJobRunner {
       concurrency?: number;
       appConcurrency?: number;
       pollMs?: number;
+      kindTimeoutMs?: Partial<Record<BackgroundJobKind, number>>;
       onDiagnostic?: (event: JobDiagnosticEvent) => void;
     } = {},
   ) {
@@ -211,7 +212,8 @@ export class BackgroundJobRunner {
       Math.max(250, Math.floor(this.leaseMs / 3)),
     );
     heartbeat.unref();
-    const timeoutMs = KIND_TIMEOUT_MS[lease.job.kind] ?? DEFAULT_JOB_TIMEOUT_MS;
+    const timeoutMs =
+      this.options.kindTimeoutMs?.[lease.job.kind] ?? KIND_TIMEOUT_MS[lease.job.kind] ?? DEFAULT_JOB_TIMEOUT_MS;
     const deadlineAt = Date.now() + timeoutMs;
     const deadlineSignal = AbortSignal.timeout(timeoutMs);
     const signal = AbortSignal.any([controller.signal, deadlineSignal]);
@@ -246,7 +248,6 @@ export class BackgroundJobRunner {
     try {
       context.assertActive();
       const outcome = await this.handlers.get(lease.job.kind)!(lease.input, context);
-      context.assertActive();
       this.ledger.complete(lease, outcome.result, outcome.followups);
     } catch (error) {
       try {

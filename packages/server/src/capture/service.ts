@@ -19,30 +19,15 @@ import { runCapture } from './run.js';
 import type { CaptureHost, CaptureRunOptions, CaptureServiceOptions } from './types.js';
 
 /** Shared by site and MCP. No LLM-facing tool can change the user's save policy. */
-export class CaptureService {
+export class CaptureService implements CaptureHost {
   private readonly listings: CaptureListingStore;
-  private readonly host: CaptureHost;
 
-  constructor(private readonly options: CaptureServiceOptions) {
+  constructor(readonly options: CaptureServiceOptions) {
     this.listings = new CaptureListingStore(
       (owner, module, path) =>
         this.records(owner, module, path, undefined, undefined, undefined, { maxRecords: 2000, truncate: true }),
       options.onListingChange,
     );
-    this.host = {
-      options: this.options,
-      listed: (owner, module, path) => this.listed(owner, module, path),
-      records: (owner, module, path, context, tags, parentContextId, opts) =>
-        this.records(owner, module, path, context, tags, parentContextId, opts),
-      readRecordById: (owner, module, path, recordId, context, parentContextId) =>
-        this.readRecordById(owner, module, path, recordId, context, parentContextId),
-      directory: (owner, context) => this.directory(owner, context),
-      upsert: (owner, path, key, data, operationId, context, known) =>
-        this.upsert(owner, path, key, data, operationId, context, known),
-      upsertModule: (owner, module, path, key, data, operationId, context, known) =>
-        this.upsertModule(owner, module, path, key, data, operationId, context, known),
-      policies: (owner, context) => this.policies(owner, context),
-    };
   }
 
   /**
@@ -74,7 +59,7 @@ export class CaptureService {
     parentContextId?: string,
     options?: { maxRecords?: number; truncate?: boolean },
   ): Promise<BackgroundDataRecord[]> {
-    return queryRecords(this.host, owner, module, path, context, tags, parentContextId, options);
+    return queryRecords(this, owner, module, path, context, tags, parentContextId, options);
   }
 
   /**
@@ -90,11 +75,11 @@ export class CaptureService {
     context?: JobExecutionContext,
     parentContextId?: string,
   ): Promise<BackgroundDataRecord | undefined> {
-    return readRecordById(this.host, owner, module, path, recordId, context, parentContextId);
+    return readRecordById(this, owner, module, path, recordId, context, parentContextId);
   }
 
   directory(owner: string, context?: JobExecutionContext): Promise<DirectoryModule[]> {
-    return loadDirectory(this.host, owner, context);
+    return loadDirectory(this, owner, context);
   }
 
   upsert(
@@ -106,7 +91,7 @@ export class CaptureService {
     context?: JobExecutionContext,
     known?: BackgroundDataRecord | null,
   ): Promise<string> {
-    return upsertWorkspaceRecord(this.host, owner, path, key, data, operationId, context, known);
+    return upsertWorkspaceRecord(this, owner, path, key, data, operationId, context, known);
   }
 
   /**
@@ -124,19 +109,19 @@ export class CaptureService {
     context?: JobExecutionContext,
     known?: BackgroundDataRecord | null,
   ): Promise<string> {
-    return upsertModuleRecord(this.host, this.listings, owner, module, path, key, data, operationId, context, known);
+    return upsertModuleRecord(this, this.listings, owner, module, path, key, data, operationId, context, known);
   }
 
   policies(owner: string, context?: JobExecutionContext): Promise<CapturePolicy[]> {
-    return loadPolicies(this.host, owner, context);
+    return loadPolicies(this, owner, context);
   }
 
   setPolicy(owner: string, module: string, mode: CapturePolicy['mode'], requestId: string): Promise<CapturePolicy> {
-    return setCapturePolicy(this.host, owner, module, mode, requestId);
+    return setCapturePolicy(this, owner, module, mode, requestId);
   }
 
   reviews(owner: string): Promise<Array<CaptureReview & { id: string }>> {
-    return listReviews(this.host, owner);
+    return listReviews(this, owner);
   }
 
   decideReview(
@@ -151,7 +136,7 @@ export class CaptureService {
     keepOriginalFiles?: boolean,
   ): Promise<CaptureReview> {
     return decideReview(
-      this.host,
+      this,
       owner,
       reviewId,
       decision,
@@ -165,7 +150,7 @@ export class CaptureService {
   }
 
   receipts(owner: string): Promise<Array<CaptureReceipt & { id: string }>> {
-    return listReceipts(this.host, owner);
+    return listReceipts(this, owner);
   }
 
   /**
@@ -173,11 +158,11 @@ export class CaptureService {
    * the latest 30 shown in Inbox) along with a live comparison against the current DWN record.
    */
   receiptDetail(owner: string, operationId: string) {
-    return getReceiptDetail(this.host, owner, operationId);
+    return getReceiptDetail(this, owner, operationId);
   }
 
   undo(raw: unknown, context: JobExecutionContext): Promise<JobOutcome> {
-    return undoCapture(this.host, raw, context);
+    return undoCapture(this, raw, context);
   }
 
   /**
@@ -195,20 +180,10 @@ export class CaptureService {
     batchSiblings?: readonly Record<string, unknown>[],
     authorizedModules?: readonly string[],
   ): Promise<Array<{ path: string; message: string }>> {
-    return validateRecordLinks(
-      this.host,
-      owner,
-      bundle,
-      pathName,
-      schema,
-      data,
-      context,
-      batchSiblings,
-      authorizedModules,
-    );
+    return validateRecordLinks(this, owner, bundle, pathName, schema, data, context, batchSiblings, authorizedModules);
   }
 
   run(raw: unknown, context: JobExecutionContext, options: CaptureRunOptions = {}): Promise<JobOutcome> {
-    return runCapture(this.host, raw, context, options);
+    return runCapture(this, raw, context, options);
   }
 }

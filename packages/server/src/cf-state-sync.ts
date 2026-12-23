@@ -1,5 +1,5 @@
 import { spawn } from 'node:child_process';
-import { chmodSync, copyFileSync, existsSync, lstatSync, mkdirSync, readdirSync } from 'node:fs';
+import { chmodSync, copyFileSync, existsSync, lstatSync, mkdirSync, readdirSync, unlinkSync } from 'node:fs';
 import { mkdtemp, rm } from 'node:fs/promises';
 import { tmpdir } from 'node:os';
 import { dirname, join, relative } from 'node:path';
@@ -18,21 +18,30 @@ const VACUUM_WORKER_SCRIPT = `
   }
 `;
 
-export function vacuumSqliteOffThread(srcPath: string, dstPath: string): Promise<void> {
+function vacuumSqliteOffThread(srcPath: string, dstPath: string, timeoutMs = 30_000): Promise<void> {
   return new Promise((resolvePromise, rejectPromise) => {
     const worker = new Worker(VACUUM_WORKER_SCRIPT, {
       eval: true,
       workerData: { srcPath, dstPath },
     });
     let settled = false;
+    const timer = setTimeout(() => {
+      if (settled) return;
+      settled = true;
+      void worker.terminate().catch(() => {});
+      rejectPromise(new Error(`SQLite vacuum worker timed out after ${timeoutMs}ms.`));
+    }, timeoutMs);
+    timer.unref?.();
     worker.once('error', err => {
       if (settled) return;
       settled = true;
+      clearTimeout(timer);
       rejectPromise(err);
     });
     worker.once('exit', code => {
       if (settled) return;
       settled = true;
+      clearTimeout(timer);
       if (code === 0) resolvePromise();
       else rejectPromise(new Error(`SQLite vacuum worker exited with code ${code}.`));
     });
@@ -66,6 +75,15 @@ function runProcess(command: string, args: string[], input?: Buffer, timeoutMs =
 
     child.stdout.on('data', (chunk: Buffer) => stdoutChunks.push(chunk));
     child.stderr.on('data', (chunk: Buffer) => stderrChunks.push(chunk));
+    child.stdin.on('error', err => {
+      // Ignore EPIPE when the child exits early before reading all stdin; close handler reports the exit code.
+      if ((err as NodeJS.ErrnoException).code === 'EPIPE') return;
+      if (settled) return;
+      settled = true;
+      clearTimeout(timer);
+      child.kill('SIGKILL');
+      rejectPromise(err);
+    });
     child.once('error', err => {
       if (settled) return;
       settled = true;
@@ -132,7 +150,15 @@ function dirFingerprint(rootDir: string): string {
       return;
     }
     for (const name of entries) {
-      if (name === 'lots' || name.endsWith('.tmp')) continue;
+      if (
+        name === 'lots' ||
+        name === 'feedback-blobs' ||
+        name.endsWith('.tmp') ||
+        name.endsWith('.sqlite-shm') ||
+        name.endsWith('.sqlite-journal') ||
+        name.startsWith('.DS_Store')
+      )
+        continue;
       const full = join(current, name);
       try {
         const st = lstatSync(full);
@@ -141,6 +167,7 @@ function dirFingerprint(rootDir: string): string {
         if (st.isDirectory()) {
           walk(full, depth + 1);
         } else if (st.isFile()) {
+          if (name.endsWith('.sqlite-wal') && st.size === 0) continue;
           items.push(`${rel}:${st.size}:${Math.trunc(st.mtimeMs)}`);
         }
       } catch {
@@ -219,6 +246,31 @@ export interface StateSyncOptions {
   fetchImpl?: typeof fetch;
 }
 
+function removeStaleSqliteSidecars(rootDir: string): void {
+  if (!existsSync(rootDir)) return;
+  const walk = (current: string) => {
+    for (const entry of readdirSync(current, { withFileTypes: true })) {
+      const fullPath = join(current, entry.name);
+      if (entry.isSymbolicLink()) continue;
+      if (entry.isDirectory()) {
+        walk(fullPath);
+      } else if (
+        entry.isFile() &&
+        (entry.name.endsWith('.sqlite-wal') ||
+          entry.name.endsWith('.sqlite-shm') ||
+          entry.name.endsWith('.sqlite-journal'))
+      ) {
+        try {
+          unlinkSync(fullPath);
+        } catch {
+          /* ignore */
+        }
+      }
+    }
+  };
+  walk(rootDir);
+}
+
 export async function restoreEncryptedStateDir(
   options: StateSyncOptions,
 ): Promise<{ restored: boolean; bytes: number; etag?: string }> {
@@ -245,6 +297,7 @@ export async function restoreEncryptedStateDir(
     headerError: 'Encrypted state snapshot header is invalid.',
   });
 
+  removeStaleSqliteSidecars(options.dir);
   await runProcess('tar', ['-xzf', '-', '-C', options.dir], tarGz, 45_000);
   tightenPermissions(options.dir);
   return { restored: true, bytes: tarGz.byteLength, ...(etag ? { etag } : {}) };
@@ -398,7 +451,7 @@ export class StateSyncScheduler {
     });
   }
 
-  async flushNow(): Promise<void> {
+  async flushNow(options?: { skipIfUnchanged?: boolean }): Promise<void> {
     if (this.debounceTimer) {
       clearTimeout(this.debounceTimer);
       this.debounceTimer = undefined;
@@ -410,6 +463,9 @@ export class StateSyncScheduler {
     return this.serialize(async () => {
       if (this.superseded) {
         throw this.supersededError ?? new StateSyncSupersededError();
+      }
+      if (options?.skipIfUnchanged && this.currentEtag && dirFingerprint(this.options.dir) === this.lastFingerprint) {
+        return;
       }
       const changedDuringBackup = await this.performBackupOnce();
       if (changedDuringBackup && !this.stopped && !this.superseded) {

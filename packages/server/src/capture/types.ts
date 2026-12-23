@@ -75,7 +75,6 @@ export interface CaptureInput {
     excerpt?: string;
     confidence?: number;
     ambiguous?: boolean;
-    defaultedFields?: string[];
     expectedDataCid?: string;
     requireReview?: boolean;
     fileLinks?: CaptureFileLink[];

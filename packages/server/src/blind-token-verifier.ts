@@ -1,5 +1,6 @@
 import { createHash } from 'node:crypto';
 import { fromBase64Url, toBase64Url } from '@briand/shared/capability-contract';
+import { readBoundedJson } from './openrouter-http.js';
 
 export const DEFAULT_MINT_URL = 'https://mint.enbox.id';
 export const BRIAND_AUDIENCE = 'briand';
@@ -128,35 +129,12 @@ export class BriandBlindTokenVerifier {
       await res.body?.cancel().catch(() => {});
       throw new Error(`Mint config fetch failed with HTTP ${res.status}`);
     }
-    const contentLength = Number(res.headers.get('content-length'));
-    if (Number.isFinite(contentLength) && contentLength > BriandBlindTokenVerifier.MAX_MINT_CONFIG_BYTES) {
-      await res.body?.cancel().catch(() => {});
-      throw new Error('Mint config document exceeds size limit.');
-    }
-    let config: MintConfigDocument;
-    if (res.body) {
-      const reader = res.body.getReader();
-      const chunks: Uint8Array[] = [];
-      let total = 0;
-      try {
-        for (;;) {
-          const { done, value } = await reader.read();
-          if (done) break;
-          total += value.byteLength;
-          if (total > BriandBlindTokenVerifier.MAX_MINT_CONFIG_BYTES) {
-            await reader.cancel().catch(() => {});
-            throw new Error('Mint config document exceeds size limit.');
-          }
-          chunks.push(value);
-        }
-        config = JSON.parse(Buffer.concat(chunks, total).toString('utf8')) as MintConfigDocument;
-      } catch (err) {
-        await reader.cancel().catch(() => {});
-        throw err;
-      }
-    } else {
-      config = (await res.json()) as MintConfigDocument;
-    }
+    const config = res.body
+      ? await readBoundedJson<MintConfigDocument>(res, {
+          maxBytes: BriandBlindTokenVerifier.MAX_MINT_CONFIG_BYTES,
+          tooLargeError: () => new Error('Mint config document exceeds size limit.'),
+        })
+      : ((await res.json()) as MintConfigDocument);
     this.cachedKeys = {
       keys: Array.isArray(config.keys) ? config.keys : [],
       config,

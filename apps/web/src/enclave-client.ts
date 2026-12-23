@@ -61,7 +61,7 @@ export class BrowserEnclaveClient {
         enclavePublicKeyJwk: machine.enclavePublicKeyJwk,
         coordinatorPublicKeyJwk: machine.coordinatorPublicKeyJwk,
         attestation: machine.enclaveAttestation,
-        expectedOwnerDid: snap.phase === 'connected' ? snap.did : undefined,
+        expectedOwnerDid: snap.phase === 'connected' || snap.phase === 'connecting' ? snap.did : undefined,
         verifier: this.enclaveVerifier,
         requireAttestation: this.requireEnclaveAttestation,
       });

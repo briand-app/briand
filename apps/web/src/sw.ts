@@ -11,7 +11,8 @@ declare let self: ServiceWorkerGlobalScope & { __WB_MANIFEST: Array<{ url: strin
 if (import.meta.env.PROD) {
   precacheAndRoute(self.__WB_MANIFEST);
   cleanupOutdatedCaches();
-  const reserved = /^\/(?:api|auth|connect|dwn|drl|assets|admin|robots\.txt|\.well-known)(?:\/|$)|^\/admin\.html$/i;
+  const reserved =
+    /^\/(?:api|auth|connect|oauth|mcp|wallet\/connect|dwn|drl|assets|admin|robots\.txt|\.well-known)(?:\/|$)|^\/admin\.html$/i;
   const appShellHandler = createHandlerBoundToURL('index.html');
   registerRoute(
     ({ request, url }) =>

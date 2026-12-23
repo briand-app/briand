@@ -3,12 +3,13 @@ import { attachPcmTap, PcmResampler, type PcmTapHandle } from './voice-pcm-strea
 export type SpeechAudioFormat = 'wav' | 'webm' | 'mp4' | 'm4a' | 'ogg' | 'mp3';
 
 export const MAX_VOICE_DURATION_MS = 120_000;
-export const MAX_VOICE_BYTES = 6 * 1024 * 1024;
+const MAX_VOICE_BYTES = 6 * 1024 * 1024;
 const TARGET_SAMPLE_RATE = 16_000;
 const MIN_DURATION_MS = 250;
 const SILENCE_PEAK_THRESHOLD = 0.0025;
+const STOP_RECORDER_TIMEOUT_MS = 2_500;
 
-export type VoiceCaptureErrorCode =
+type VoiceCaptureErrorCode =
   'unsupported' | 'permission-denied' | 'no-device' | 'device-busy' | 'empty-audio' | 'too-large' | 'capture-failed';
 
 export class VoiceCaptureError extends Error {
@@ -36,7 +37,7 @@ export interface VoiceCaptureSession {
   hasLivePcm: () => boolean;
 }
 
-export interface StartVoiceCaptureOptions {
+interface StartVoiceCaptureOptions {
   onLevel?: (level: number) => void;
   onPcm16k?: (samples: Float32Array, isSpeech: boolean) => void;
   onVadTick?: (isSpeech: boolean) => void;
@@ -248,7 +249,7 @@ export async function normalizeAudioBlob(
   };
 }
 
-export function mapGetUserMediaError(error: unknown): VoiceCaptureError {
+function mapGetUserMediaError(error: unknown): VoiceCaptureError {
   if (error instanceof VoiceCaptureError) return error;
   const name = error instanceof Error ? error.name : '';
   if (name === 'NotAllowedError' || name === 'PermissionDeniedError' || name === 'SecurityError') {
@@ -269,7 +270,7 @@ export function mapGetUserMediaError(error: unknown): VoiceCaptureError {
   return new VoiceCaptureError('capture-failed', 'Could not start microphone recording. Please try again.');
 }
 
-export interface MicMonitorFrame {
+interface MicMonitorFrame {
   now: number;
   rms: number;
   visualLevel: number;
@@ -277,7 +278,7 @@ export interface MicMonitorFrame {
   ctxRunning: boolean;
 }
 
-export interface MicMonitorHandle {
+interface MicMonitorHandle {
   readonly stream: MediaStream;
   hasLivePcm: () => boolean;
   sawAnalyserFrames: () => boolean;
@@ -594,7 +595,13 @@ export async function startVoiceCapture(options: StartVoiceCaptureOptions = {}):
     stopped = true;
     const elapsedMs = Date.now() - startedAt;
 
-    stopPromise = stopRecorderToBlob(recorder, chunks, chosenMime, 'Audio recording failed. Please try again.').then(
+    stopPromise = stopRecorderToBlob(
+      recorder,
+      chunks,
+      chosenMime,
+      'Audio recording failed. Please try again.',
+      STOP_RECORDER_TIMEOUT_MS,
+    ).then(
       async blob => {
         const hadFrames = mic.sawAnalyserFrames();
         cleanup();

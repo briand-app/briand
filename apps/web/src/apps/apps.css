@@ -14,16 +14,14 @@
   flex-wrap: wrap;
   margin: 0 0 18px;
 }
-.app-version-toolbar label,
-.app-refresh-settings label {
+.app-version-toolbar label {
   font-size: 12px;
   color: var(--ink-3);
   display: flex;
   gap: 6px;
   flex-direction: column;
 }
-.app-version-toolbar select,
-.app-refresh-settings select {
+.app-version-toolbar select {
   border: 1px solid var(--line);
   border-radius: 8px;
   padding: 9px;
@@ -47,12 +45,6 @@
   color: var(--ink-3);
   font-size: 12px;
   border-bottom: 1px solid var(--line);
-}
-.app-refresh-settings {
-  display: flex;
-  gap: 12px;
-  align-items: flex-end;
-  margin-top: 18px;
 }
 .app-screenshot-gallery:focus-visible {
   outline: 2px solid var(--focus);
@@ -470,10 +462,6 @@
   margin: 0;
   flex: 0 0 auto;
 }
-.library-suggestions {
-  margin-top: 24px;
-}
-.library-suggestions > summary,
 .preview-options > summary {
   cursor: pointer;
   color: var(--ink-2);
@@ -676,8 +664,8 @@
   bottom: 8px;
   padding: 3px 8px;
   border-radius: 999px;
-  background: rgba(17, 19, 24, 0.82);
-  color: #f8fafc;
+  background: var(--scrim-bg);
+  color: var(--scrim-ink);
   font-size: 11px;
   font-weight: 600;
   letter-spacing: 0.01em;
@@ -1253,14 +1241,8 @@
   .app-version-toolbar label {
     flex-basis: 100%;
   }
-  .app-version-toolbar select,
-  .app-refresh-settings select {
+  .app-version-toolbar select {
     font-size: 16px;
-  }
-  .app-refresh-settings {
-    flex-direction: column;
-    align-items: stretch;
-    gap: 10px;
   }
 
   .context-app-card {
@@ -1325,25 +1307,6 @@
     max-width: 100%;
     overflow: hidden;
     text-overflow: ellipsis;
-  }
-  .library-suggestions .app-suggestion {
-    display: grid;
-    grid-template-columns: minmax(0, 1fr) auto;
-    gap: 10px;
-    padding: 14px;
-  }
-  .library-suggestions .app-suggestion > div {
-    grid-column: 1;
-  }
-  .library-suggestions .app-suggestion .icon-button {
-    grid-column: 2;
-    grid-row: 1;
-    align-self: start;
-  }
-  .library-suggestions .app-suggestion .button {
-    grid-column: 1;
-    grid-row: 2;
-    justify-self: start;
   }
 
   .share-app-modes {

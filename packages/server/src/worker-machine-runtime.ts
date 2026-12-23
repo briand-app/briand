@@ -1,10 +1,8 @@
 import { closeDwnSockets, dwnTransportCounts } from './dwn-rpc-client.js';
-import { createHash, randomBytes } from 'node:crypto';
-import { chmodSync, existsSync, mkdirSync, readFileSync, writeFileSync } from 'node:fs';
-import { dirname, join } from 'node:path';
+import { createHash } from 'node:crypto';
+import { join } from 'node:path';
 import type { DatabaseSync, StatementSync } from 'node:sqlite';
 import { withKeyedLock } from './async-lock.js';
-import { openWithHkdf, sealWithHkdf } from './crypto-seal.js';
 import { openSecureSqliteDatabase } from './sqlite.js';
 import type { ConnectAuthenticationResolver } from '@enbox/connect';
 import type { DidDhtNetworkConfig } from '@enbox/dids';
@@ -13,7 +11,11 @@ import type { Enbox } from '@enbox/api';
 import { DwnInterface } from '@enbox/agent';
 import { BackgroundDwnStore } from './background-dwn-store.js';
 import { DEFAULT_DWN_ENDPOINTS } from './dwn-endpoints.js';
-import type { BackgroundDataOperation, BackgroundDataResult } from '@briand/shared/background-data';
+import {
+  getBackgroundDataOperationMeta,
+  type BackgroundDataOperation,
+  type BackgroundDataResult,
+} from '@briand/shared/background-data';
 import { MicroAppArtifactStore } from './microapp-artifacts.js';
 import { BACKGROUND_CONTEXT_ID, internalWorkspaceBundle, BriandProtocol } from '@briand/shared/workspace-protocol';
 import { FILES_PROTOCOL_URI } from '@briand/shared/files-protocol';
@@ -23,7 +25,6 @@ import {
   buildConnectorSpiffeId,
   buildCoordinatorSpiffeId,
   DEFAULT_CONNECTOR_MEMORY_SCOPES,
-  generateEd25519KeyPair,
   ownerDidHash,
   unsealDelegatedSessionInMachine,
   type ConnectorRegistrationEntry,
@@ -52,215 +53,10 @@ import {
 } from './mcp/stores/index.js';
 import { MemoryMcpError } from './mcp/server/index.js';
 import type { SealedDelegatePayload, SealedDelegatedSessionPayload } from './wallet-oauth/workload-sealer.js';
+import { ensureDir0700, loadMachineCryptoKeys } from './worker-machine-keys.js';
 import { WorkerSandboxManager, type UseBwrapMode } from './worker-sandbox.js';
 
-interface SealedEnclaveKeysEnvelope {
-  version: 1 | 2;
-  saltHex: string;
-  ivHex: string;
-  tagHex: string;
-  ciphertextHex: string;
-  enclavePublicKeyJwk: JsonWebKey;
-  coordinatorPublicKeyJwk: { kty: 'OKP'; crv: 'Ed25519'; x: string };
-}
-
-interface UnsealedMachineKeyMaterial {
-  enclavePrivateKeyJwk: JsonWebKey;
-  enclavePublicKeyJwk: JsonWebKey;
-  coordinatorPrivateKeyJwk: JsonWebKey;
-  coordinatorPublicKeyJwk: { kty: 'OKP'; crv: 'Ed25519'; x: string };
-}
-
-function ensureDir0700(dirPath: string): void {
-  mkdirSync(dirPath, { recursive: true, mode: 0o700 });
-  try {
-    chmodSync(dirPath, 0o700);
-  } catch {
-    /* non-POSIX fallback */
-  }
-}
-
-function writeFile0600(filePath: string, content: string | Buffer): void {
-  ensureDir0700(dirname(filePath));
-  writeFileSync(filePath, content, { mode: 0o600 });
-  try {
-    chmodSync(filePath, 0o600);
-  } catch {
-    /* non-POSIX fallback */
-  }
-}
-
-function resolveVolumeSecretBytes(dataDir: string): Buffer {
-  const envSecret = process.env.ENBOX_MACHINE_VOLUME_SECRET;
-  if (envSecret && envSecret.length >= 16) {
-    return Buffer.from(envSecret, 'utf8');
-  }
-  const keyFile = join(dataDir, '.volume.key');
-  if (existsSync(keyFile)) {
-    return Buffer.from(readFileSync(keyFile, 'utf8').trim(), 'hex');
-  }
-  const generated = randomBytes(32);
-  writeFile0600(keyFile, generated.toString('hex'));
-  return generated;
-}
-
-/**
- * Ensures `/data/enclave-keys.sealed.json` (`0600`, AES-256-GCM via HKDF) exists on the
- * per-user `/data` directory and returns ONLY the public keys without retaining private keys.
- */
-export async function ensureSealedMachinePublicKeys(
-  dataDir: string,
-  ownerDid: string,
-  machineId: string,
-): Promise<{
-  enclavePublicKeyJwk: JsonWebKey;
-  coordinatorPublicKeyJwk: { kty: 'OKP'; crv: 'Ed25519'; x: string };
-}> {
-  ensureDir0700(dataDir);
-  const sealedPath = join(dataDir, 'enclave-keys.sealed.json');
-  if (existsSync(sealedPath)) {
-    const parsed = JSON.parse(readFileSync(sealedPath, 'utf8')) as SealedEnclaveKeysEnvelope;
-    if (
-      (parsed.version === 1 || parsed.version === 2) &&
-      parsed.enclavePublicKeyJwk &&
-      parsed.coordinatorPublicKeyJwk
-    ) {
-      return {
-        enclavePublicKeyJwk: parsed.enclavePublicKeyJwk,
-        coordinatorPublicKeyJwk: parsed.coordinatorPublicKeyJwk,
-      };
-    }
-  }
-
-  const ecdhPair = (await crypto.subtle.generateKey({ name: 'ECDH', namedCurve: 'P-256' }, true, [
-    'deriveKey',
-    'deriveBits',
-  ])) as CryptoKeyPair;
-  const [enclavePrivateKeyJwk, enclavePublicKeyJwk, coordinatorKeys] = await Promise.all([
-    crypto.subtle.exportKey('jwk', ecdhPair.privateKey),
-    crypto.subtle.exportKey('jwk', ecdhPair.publicKey),
-    generateEd25519KeyPair(),
-  ]);
-
-  const material: UnsealedMachineKeyMaterial = {
-    enclavePrivateKeyJwk,
-    enclavePublicKeyJwk,
-    coordinatorPrivateKeyJwk: coordinatorKeys.privateKeyJwk,
-    coordinatorPublicKeyJwk: coordinatorKeys.publicKeyJwk,
-  };
-
-  const secret = resolveVolumeSecretBytes(dataDir);
-  const plaintext = Buffer.from(JSON.stringify(material), 'utf8');
-  const {
-    salt,
-    iv,
-    tag,
-    ciphertext: encrypted,
-  } = sealWithHkdf(secret, plaintext, {
-    info: `enbox-machine-enclave-v2:${ownerDid}`,
-    aad: ownerDid,
-  });
-
-  // Scrub transient JWK private scalars immediately
-  if (enclavePrivateKeyJwk.d) enclavePrivateKeyJwk.d = '';
-  if (coordinatorKeys.privateKeyJwk.d) coordinatorKeys.privateKeyJwk.d = '';
-  plaintext.fill(0);
-
-  const envelope: SealedEnclaveKeysEnvelope = {
-    version: 2,
-    saltHex: salt.toString('hex'),
-    ivHex: iv.toString('hex'),
-    tagHex: tag.toString('hex'),
-    ciphertextHex: encrypted.toString('hex'),
-    enclavePublicKeyJwk,
-    coordinatorPublicKeyJwk: coordinatorKeys.publicKeyJwk,
-  };
-  writeFile0600(sealedPath, JSON.stringify(envelope, null, 2));
-
-  return {
-    enclavePublicKeyJwk,
-    coordinatorPublicKeyJwk: coordinatorKeys.publicKeyJwk,
-  };
-}
-
-async function loadMachineCryptoKeys(
-  dataDir: string,
-  ownerDid: string,
-  machineId: string,
-): Promise<{
-  enclavePrivateKey: CryptoKey;
-  enclavePublicKeyJwk: JsonWebKey;
-  coordinatorPrivateKey: CryptoKey;
-  coordinatorPublicKeyJwk: { kty: 'OKP'; crv: 'Ed25519'; x: string };
-}> {
-  await ensureSealedMachinePublicKeys(dataDir, ownerDid, machineId);
-  const sealedPath = join(dataDir, 'enclave-keys.sealed.json');
-  const envelope = JSON.parse(readFileSync(sealedPath, 'utf8')) as SealedEnclaveKeysEnvelope;
-  const secret = resolveVolumeSecretBytes(dataDir);
-  const isV2 = envelope.version === 2;
-  const decrypted = openWithHkdf(
-    secret,
-    {
-      salt: Buffer.from(envelope.saltHex, 'hex'),
-      iv: Buffer.from(envelope.ivHex, 'hex'),
-      tag: Buffer.from(envelope.tagHex, 'hex'),
-      ciphertext: Buffer.from(envelope.ciphertextHex, 'hex'),
-    },
-    {
-      info: isV2 ? `enbox-machine-enclave-v2:${ownerDid}` : `enbox-machine-enclave-v1:${ownerDid}:${machineId}`,
-      aad: isV2 ? ownerDid : `${ownerDid}:${machineId}`,
-    },
-  );
-
-  const material = JSON.parse(decrypted.toString('utf8')) as UnsealedMachineKeyMaterial;
-  decrypted.fill(0);
-
-  // Import both private keys as non-extractable Web Crypto CryptoKeys!
-  const [enclavePrivateKey, coordinatorPrivateKey] = await Promise.all([
-    crypto.subtle.importKey('jwk', material.enclavePrivateKeyJwk, { name: 'ECDH', namedCurve: 'P-256' }, false, [
-      'deriveKey',
-      'deriveBits',
-    ]),
-    crypto.subtle.importKey('jwk', material.coordinatorPrivateKeyJwk, { name: 'Ed25519' }, false, ['sign']),
-  ]);
-
-  if (material.enclavePrivateKeyJwk.d) {
-    material.enclavePrivateKeyJwk.d = '';
-    delete material.enclavePrivateKeyJwk.d;
-  }
-  if (material.coordinatorPrivateKeyJwk.d) {
-    material.coordinatorPrivateKeyJwk.d = '';
-    delete material.coordinatorPrivateKeyJwk.d;
-  }
-
-  return {
-    enclavePrivateKey,
-    enclavePublicKeyJwk: material.enclavePublicKeyJwk,
-    coordinatorPrivateKey,
-    coordinatorPublicKeyJwk: material.coordinatorPublicKeyJwk,
-  };
-}
-
-export async function issueSealedMachineAttestation(
-  dataDir: string,
-  ownerDid: string,
-  machineId: string,
-  options?: { nonce?: string; ttlSeconds?: number; now?: () => number },
-): Promise<EnclaveAttestationDocument> {
-  const [keys, resolvedOwnerHash] = await Promise.all([
-    loadMachineCryptoKeys(dataDir, ownerDid, machineId),
-    ownerDidHash(ownerDid),
-  ]);
-  const provider = new SoftwareEnclaveAttestationProvider({
-    machineId,
-    ownerDidHash: resolvedOwnerHash,
-    enclavePublicKeyJwk: keys.enclavePublicKeyJwk,
-    coordinatorPublicKeyJwk: keys.coordinatorPublicKeyJwk,
-    coordinatorPrivateKey: keys.coordinatorPrivateKey,
-    now: options?.now,
-  });
-  return provider.issueAttestation({ nonce: options?.nonce, ttlSeconds: options?.ttlSeconds });
-}
+export { ensureSealedMachinePublicKeys, issueSealedMachineAttestation } from './worker-machine-keys.js';
 
 export interface WorkerMachineRuntimeOptions {
   machineId: string;
@@ -478,13 +274,29 @@ export class WorkerMachineRuntime {
           JSON.parse(existing.sealed_envelope_json),
           keys.enclavePrivateKey,
         );
-        // Re-sealing identical credentials produces new ciphertext and is safe.
-        if (
-          canonicalJson(previous) === canonicalJson(unsealed) &&
-          canonicalJson(JSON.parse(existing.allowed_protocols_json).sort()) ===
-            canonicalJson([...input.allowedProtocols].sort())
-        )
-          return { ok: true, contextId: input.contextId, grantGeneration: input.grantGeneration };
+        if (canonicalJson(previous) === canonicalJson(unsealed)) {
+          const prevSet = new Set(JSON.parse(existing.allowed_protocols_json) as string[]);
+          const incomingSorted = [...new Set(input.allowedProtocols)].sort();
+          const prevSorted = [...prevSet].sort();
+          // Re-sealing identical credentials produces new ciphertext and is safe.
+          if (canonicalJson(prevSorted) === canonicalJson(incomingSorted)) {
+            return { ok: true, contextId: input.contextId, grantGeneration: input.grantGeneration };
+          }
+          // Strict-subset narrowing of allowedProtocols for identical credentials at the same
+          // generation is safe (e.g. revoking one connector module without revoking the rest).
+          if (incomingSorted.every(uri => prevSet.has(uri))) {
+            await this.delegatedSessionPool.evictForConnector(this.ownerDid, input.contextId);
+            await this.backgroundSessionPool.evictForConnector(this.ownerDid, input.contextId);
+            this.upsertDelegatedSessionStmt.run(
+              input.contextId,
+              input.grantGeneration,
+              JSON.stringify(input.allowedProtocols),
+              JSON.stringify(input.envelope),
+              this.now(),
+            );
+            return { ok: true, contextId: input.contextId, grantGeneration: input.grantGeneration };
+          }
+        }
       }
       if (existing && existing.grant_generation >= input.grantGeneration)
         throw new MemoryMcpError(
@@ -655,17 +467,14 @@ export class WorkerMachineRuntime {
     // so the choice made without asking is the same one asking would make, and the refused session is not tried
     // again for that collection. Without this, the access check answered "ready" (through the session that
     // stands) while every save went to the refused one and failed.
+    const opMeta = operation ? getBackgroundDataOperationMeta(operation) : undefined;
     const kind =
-      operation?.operation === 'commit' ||
-      operation?.operation === 'write-attachment' ||
-      operation?.operation === 'write-file' ||
-      operation?.operation === 'promote-attachment-to-file' ||
-      operation?.operation === 'notebook-write'
-        ? 'write'
-        : operation?.operation === 'delete'
-          ? 'delete'
-          : operation?.operation === 'check-access'
-            ? operation.access
+      operation?.operation === 'check-access'
+        ? operation.access
+        : opMeta?.kind === 'write'
+          ? 'write'
+          : opMeta?.kind === 'delete'
+            ? 'delete'
             : 'read';
     const refusal = (contextId: string, module: string) => `${contextId}\0${module}\0${kind}`;
     const archived = this.db
@@ -747,27 +556,26 @@ export class WorkerMachineRuntime {
         if (operation?.operation === 'promote-attachment-to-file' && !allowedProtocols.includes(BRIAND_PROTOCOL_URI))
           continue;
         if (module) {
-          let methods = [DwnInterface.RecordsQuery, DwnInterface.RecordsRead];
-          if (operation?.operation === 'commit') methods = [DwnInterface.RecordsWrite];
-          if (operation?.operation === 'delete') methods = [DwnInterface.RecordsDelete];
-          if (
-            operation?.operation === 'attachment' ||
-            operation?.operation === 'read-file' ||
-            operation?.operation === 'notebook-read' ||
-            operation?.operation === 'session-snapshots'
-          )
-            methods = [DwnInterface.RecordsRead, DwnInterface.RecordsQuery];
-          if (
-            operation?.operation === 'write-attachment' ||
-            operation?.operation === 'write-file' ||
-            operation?.operation === 'promote-attachment-to-file' ||
-            operation?.operation === 'notebook-write'
-          )
+          let methods: DwnInterface[];
+          if (operation?.operation === 'commit') {
+            methods = [DwnInterface.RecordsWrite];
+          } else if (opMeta?.kind === 'delete') {
+            methods = [DwnInterface.RecordsDelete];
+          } else if (opMeta?.kind === 'write') {
             methods = [DwnInterface.RecordsWrite, DwnInterface.RecordsRead, DwnInterface.RecordsQuery];
-          if (operation?.operation === 'check-access' && operation.access === 'write')
-            methods.push(DwnInterface.RecordsWrite);
-          if (operation?.operation === 'check-access' && operation.access === 'delete')
-            methods.push(DwnInterface.RecordsDelete);
+          } else if (operation?.operation === 'check-access') {
+            methods = [
+              DwnInterface.RecordsQuery,
+              DwnInterface.RecordsRead,
+              ...(operation.access === 'write'
+                ? [DwnInterface.RecordsWrite]
+                : operation.access === 'delete'
+                  ? [DwnInterface.RecordsDelete]
+                  : []),
+            ];
+          } else {
+            methods = [DwnInterface.RecordsQuery, DwnInterface.RecordsRead];
+          }
           const hasPrimaryGrants = await hasCurrentModuleGrants(handle.enbox, module, operationPath, methods, verify);
           const hasAttachmentReadGrants =
             operation?.operation !== 'promote-attachment-to-file' ||
@@ -945,6 +753,7 @@ export class WorkerMachineRuntime {
       dwnTransportCounts.refusedForRate =
         0;
     if (!this.closed) {
+      this.backgroundDwn.checkpoint();
       try {
         this.db.exec(`PRAGMA wal_checkpoint(TRUNCATE);`);
       } catch {

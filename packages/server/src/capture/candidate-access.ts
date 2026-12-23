@@ -1,10 +1,6 @@
-import { BRIAND_PROTOCOL_URI } from '@briand/shared/briand-protocol';
 import type { BackgroundDataRecord, BackgroundDataResult } from '@briand/shared/background-data';
-import { FILES_PROTOCOL_URI } from '@briand/shared/files-protocol';
 import {
   captureDescriptors,
-  hasSensitiveFields,
-  moduleFingerprintSource,
   moduleParentSetup,
   moduleTitle,
   type DirectoryModule,
@@ -15,7 +11,7 @@ import type { CaptureCandidate, CapturePolicy, CaptureReview } from '@briand/sha
 import { JobExecutionError, JobWaitError } from '../background-job-runner.js';
 import { completeDateTimes } from '../record-repair.js';
 import { ancestorChain, resolveParentChain } from './links.js';
-import { isExcerptSupported } from './parsing.js';
+import { evaluateCandidateReviewPolicy, requiredFileAccess } from './policy-helpers.js';
 import { stageReviewProposal } from './reviews-receipts.js';
 import {
   asData,
@@ -99,27 +95,15 @@ async function stagePendingChildReview(
 
   const normalizedChildData = completeDateTimes(original.data, childPath.schema, exec.input.timeZone);
   const childValidation = await exec.validate(childPath.schema, childItem.bundle.schemas, normalizedChildData);
-  const childEvidenceSupported = isExcerptSupported(exec.input.text, original.evidence.excerpt);
-  const childAutomatic =
-    !exec.options.requireReview &&
-    ((exec.options.directRequest === true && (!childPolicy || childPolicy.mode === 'requested')) ||
-      (childPolicy?.mode === 'automatic' &&
-        childPolicy.moduleFingerprint === hash(moduleFingerprintSource(childItem.bundle))));
-  const childReasons = [
-    ...(childAccessMissing
-      ? [`Review these fields and enable wallet access to ${childItem.bundle.label} before saving.`]
-      : []),
-    ...(!childValidation.valid ? ['Some fields do not match the module schema.'] : []),
-    ...(exec.options.requireReview
-      ? ['Confirm these initial records for your new collection before saving.']
-      : !childAutomatic
-        ? ['Automatic saving is not enabled for this module version.']
-        : []),
-    ...(original.ambiguous || original.confidence < 0.9 || !childEvidenceSupported
-      ? ['The source or interpretation needs confirmation.']
-      : []),
-    ...(hasSensitiveFields(normalizedChildData, childItem.capture) ? ['This change contains sensitive data.'] : []),
-  ];
+  const { reasons: childReasons } = evaluateCandidateReviewPolicy({
+    exec,
+    item: childItem,
+    candidate: original,
+    policy: childPolicy,
+    data: normalizedChildData,
+    valid: childValidation.valid,
+    accessMissing: childAccessMissing,
+  });
   const childIssues = !childValidation.valid ? toValidationIssues(childValidation.errors) : undefined;
   const childRequiredAccess: Record<string, AccessLevel> | undefined = childAccessMissing
     ? { [original.module]: 'write' }
@@ -361,11 +345,8 @@ async function checkTopLevelAccess(
   const validation = await exec.validate(path.schema, item.bundle.schemas, normalizedData);
   const schemaIssues = !validation.valid ? toValidationIssues(validation.errors) : [];
   const requiredAccess: Record<string, AccessLevel> = { [candidate.module]: 'write' };
-  if (candidate.fileLinks?.some(link => link.kind === 'attachment')) {
-    if (!access.modules?.includes(BRIAND_PROTOCOL_URI)) mergeAccessLevel(requiredAccess, BRIAND_PROTOCOL_URI, 'read');
-    if (!access.modules?.includes(FILES_PROTOCOL_URI)) mergeAccessLevel(requiredAccess, FILES_PROTOCOL_URI, 'write');
-  } else if (candidate.fileLinks?.length && !access.modules?.includes(FILES_PROTOCOL_URI)) {
-    mergeAccessLevel(requiredAccess, FILES_PROTOCOL_URI, 'read');
+  for (const [mod, level] of Object.entries(requiredFileAccess(candidate.fileLinks, access.modules))) {
+    mergeAccessLevel(requiredAccess, mod, level);
   }
   await stageReviewProposal(exec, {
     reviewId,

@@ -16,7 +16,7 @@ import { BRIAND_PROTOCOL_URI } from '@briand/shared/briand-protocol';
 import { FILES_PROTOCOL_URI } from '@briand/shared/files-protocol';
 import { fuseRecordRankings, summarizeRecordForEmbedding } from '@briand/shared/record-search-text';
 import { computeNextRoutineRunMs } from '@briand/shared/routines';
-import { MemorySemanticIndex } from './memory-embeddings.js';
+import { hybridSearchRecords, MemorySemanticIndex } from './memory-embeddings.js';
 import { MemoryMcpServer, createDefaultLocalConnectorEntry } from './mcp/server/index.js';
 import { InMemoryMcpStore } from './test-support/in-memory-mcp-store.js';
 import { buildVapidAuthorizationHeader, encryptWebPushPayload, resolveVapidKeys, WebPushService } from './web-push.js';
@@ -866,4 +866,73 @@ test('RoutineService with allowWebSearch isolates DWN records, bounds >40KB coll
     jobs.close();
     rmSync(dir, { recursive: true, force: true });
   }
+});
+
+test('P2 regressions: MemorySemanticIndex ranks newest items first past #150 (rankMemories & hybridSearchRecords) and evictOwner clears cache', async () => {
+  let embedCalls = 0;
+  const sem = new MemorySemanticIndex({
+    provider: {
+      model: 'p2-embed',
+      async embed(texts) {
+        embedCalls += 1;
+        return texts.map(t => (/(kyoto|ramen|noodle)/i.test(t) ? [1, 0] : [0, 1]));
+      },
+    },
+    minCosine: 0.5,
+  });
+  const owner = 'did:dht:sem-p2-owner';
+
+  // 1. 200 memories ordered oldest-first: item #199 (newest, past 150 cap!) MUST be embedded and returned!
+  const memories = Array.from({ length: 200 }, (_, i) => {
+    const ts = new Date(Date.parse('2025-01-01T00:00:00Z') + i * 86_400_000).toISOString();
+    return {
+      id: `mem-${String(i).padStart(3, '0')}`,
+      content: i === 199 ? 'Loves rich tonkotsu ramen in Kyoto' : `Old unrelated archive note #${i}`,
+      category: 'fact' as const,
+      kind: 'fact' as const,
+      status: 'confirmed' as const,
+      originClass: 'user' as const,
+      createdAt: ts,
+      updatedAt: ts,
+    };
+  });
+  const memHits = await sem.rankMemories({ ownerDid: owner, query: 'favorite Japanese noodle soup', memories });
+  assert.deepEqual(
+    memHits.map(h => h.id),
+    ['mem-199'],
+    'newest memory past index 150 must be semantically searchable',
+  );
+
+  // 2. 200 collection records ordered oldest-first: newest record #199 past 150 cap MUST be found via hybridSearchRecords!
+  const rows = Array.from({ length: 200 }, (_, i) => {
+    const ts = new Date(Date.parse('2025-01-01T00:00:00Z') + i * 86_400_000).toISOString();
+    return {
+      id: `ev-${String(i).padStart(3, '0')}`,
+      data: {
+        title: i === 199 ? 'Kyoto Ramen Tasting' : `Older meeting ${i}`,
+        startsAt: ts,
+      },
+      updatedAt: ts,
+    };
+  });
+  const matched = await hybridSearchRecords({
+    ownerDid: owner,
+    rows,
+    protocol: EVENTS_URI,
+    path: 'event',
+    query: 'Japanese noodle dinner',
+    semanticIndex: sem,
+  });
+  assert.ok(
+    matched.some(r => r.id === 'ev-199'),
+    `newest record past #150 must be found via hybridSearchRecords, got ${matched.map(r => r.id)}`,
+  );
+
+  // 3. evictOwner drops cached vectors immediately so next query re-embeds cleanly
+  const callsBeforeEvict = embedCalls;
+  await sem.rankMemories({ ownerDid: owner, query: 'favorite Japanese noodle soup', memories: [memories[199]!] });
+  assert.equal(embedCalls, callsBeforeEvict, 'warm cache serves without calling provider');
+  sem.evictOwner(owner);
+  await sem.rankMemories({ ownerDid: owner, query: 'favorite Japanese noodle soup', memories: [memories[199]!] });
+  assert.equal(embedCalls, callsBeforeEvict + 1, 'evictOwner clears cached vectors for owner');
 });

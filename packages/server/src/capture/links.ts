@@ -340,15 +340,13 @@ export async function resolveParentChain(
   context: JobExecutionContext,
   cache?: ParentChainCache,
 ): Promise<{
-  chain: Array<{ module: string; path: string }>;
   missingModules: string[];
-  missingConnectorModules: string[];
   connectorName?: string;
   rows: Array<{ record: BackgroundDataRecord; trail: string[] }> | undefined;
   truncated: boolean;
 }> {
   const chain = ancestorChain(bundle, childPath, directory);
-  if (!chain.length) return { chain, missingModules: [], missingConnectorModules: [], rows: [], truncated: false };
+  if (!chain.length) return { missingModules: [], rows: [], truncated: false };
   const uniqueMods = [...new Set(chain.map(step => step.module))];
   const missingWorkerModules = uniqueMods.filter(mod => !accessModules?.includes(mod));
   const missingConnectorModules: string[] = [];
@@ -368,16 +366,14 @@ export async function resolveParentChain(
   }
   const missingModules = [...new Set([...missingWorkerModules, ...missingConnectorModules])];
   if (missingModules.length) {
-    return { chain, missingModules, missingConnectorModules, connectorName, rows: undefined, truncated: false };
+    return { missingModules, connectorName, rows: undefined, truncated: false };
   }
   const cacheKey = chain.map(step => `${step.module} ${step.path}`).join(' -> ');
   const promise = cache?.get(cacheKey) ?? loadParentChainRows(host, owner, chain, context);
   if (cache && !cache.has(cacheKey)) cache.set(cacheKey, promise);
   const loaded = await promise;
   return {
-    chain,
     missingModules: [],
-    missingConnectorModules: [],
     connectorName,
     rows: loaded?.rows,
     truncated: loaded?.truncated ?? false,

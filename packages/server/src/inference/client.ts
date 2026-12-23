@@ -15,7 +15,6 @@ import {
   MAX_TOTAL_ROUNDS,
   RESEARCH_ROUNDS,
   TOOL_CALL_BUDGET,
-  type AgentRun,
   type Completion,
   type GenerationRequest,
   type GenerationResult,
@@ -78,7 +77,6 @@ export class OpenRouterClient implements InferenceProvider {
       toolRuns: [],
       messages,
     };
-    const subagents: AgentRun[] = [];
     const reasoningDetails: unknown[] = [];
     const generationIds: string[] = [];
     let content = '';
@@ -93,7 +91,6 @@ export class OpenRouterClient implements InferenceProvider {
           phase: 'research' | 'act' | 'final';
           startedAt: number;
           toolStartIdx: number;
-          agentStartIdx: number;
           completion?: Completion;
         }
       | undefined;
@@ -116,7 +113,7 @@ export class OpenRouterClient implements InferenceProvider {
           arguments: call.function.arguments,
         })),
         toolRuns: state.toolRuns.slice(currentRound.toolStartIdx),
-        subagents: subagents.slice(currentRound.agentStartIdx),
+        subagents: [],
       });
       currentRound = undefined;
     };
@@ -198,7 +195,6 @@ export class OpenRouterClient implements InferenceProvider {
           phase,
           startedAt: Date.now(),
           toolStartIdx: state.toolRuns.length,
-          agentStartIdx: subagents.length,
         };
         const completion = await completeWithRetry(this.options, this.model, messages, {
           signal,
@@ -266,7 +262,6 @@ export class OpenRouterClient implements InferenceProvider {
         content,
         reasoningDetails,
         usage: state.usage,
-        subagents,
         model: runModel,
         durationMs: Date.now() - started,
         generationIds,
@@ -303,7 +298,6 @@ export class OpenRouterClient implements InferenceProvider {
         content: content + stepText,
         reasoningDetails,
         usage: state.usage,
-        subagents,
         model: runModel,
         durationMs: Date.now() - started,
         generationIds,

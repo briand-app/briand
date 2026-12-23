@@ -87,6 +87,12 @@ export interface WorkloadKeySealer {
     expectedGrantGeneration: number,
   ): Promise<SealedDelegatePayload | undefined>;
   hasDelegate(ownerDid: string, entryId: string, expectedGrantGeneration: number): boolean;
+  updateDelegateAllowedProtocols?(
+    ownerDid: string,
+    entryId: string,
+    expectedGrantGeneration: number,
+    allowedProtocols: string[],
+  ): Promise<void>;
   deleteDelegate(ownerDid: string, entryId: string): void;
   setEnclaveSessionBridge?(bridge?: EnclaveDelegatedSessionBridge): void;
   sealIssuerKey?(payload: SealedIssuerSigningKeyPayload): Buffer;
@@ -291,6 +297,64 @@ export class HkdfSqliteWorkloadSealer implements WorkloadKeySealer {
       },
     );
     return JSON.parse(decrypted.toString('utf8')) as SealedDelegatePayload;
+  }
+
+  async updateDelegateAllowedProtocols(
+    ownerDid: string,
+    entryId: string,
+    expectedGrantGeneration: number,
+    allowedProtocols: string[],
+  ): Promise<void> {
+    const existing = await this.unsealDelegate(ownerDid, entryId, expectedGrantGeneration);
+    if (!existing) return;
+    const nextAllowed = [...allowedProtocols];
+    const allowedSet = new Set(nextAllowed);
+    const nextScopeProtocols = existing.scopeProtocols?.filter(uri => allowedSet.has(uri));
+    const nextDelegatedSession = existing.delegatedSession
+      ? {
+          ...existing.delegatedSession,
+          scopeProtocols: existing.delegatedSession.scopeProtocols.filter(uri => allowedSet.has(uri)),
+        }
+      : undefined;
+    const updated: SealedDelegatePayload = {
+      ...existing,
+      allowedProtocols: nextAllowed,
+      ...(nextScopeProtocols ? { scopeProtocols: nextScopeProtocols } : {}),
+      ...(nextDelegatedSession ? { delegatedSession: nextDelegatedSession } : {}),
+    };
+
+    const plaintext = Buffer.from(JSON.stringify(updated), 'utf8');
+    const { salt, iv, tag, ciphertext } = sealWithHkdf(this.masterKey, plaintext, {
+      info: this.delegateInfo(updated.ownerDid, updated.entryId, updated.grantGeneration),
+      aad: this.buildAad(updated.ownerDid, updated.entryId, updated.grantGeneration),
+    });
+    plaintext.fill(0);
+    this.upsertDelegateStmt.run(
+      updated.ownerDid,
+      updated.entryId,
+      updated.grantGeneration,
+      salt.toString('hex'),
+      iv.toString('hex'),
+      tag.toString('hex'),
+      ciphertext.toString('hex'),
+      updated.sealedAt,
+    );
+
+    if (this.enclaveBridge && updated.enclaveDelegatedEnvelope) {
+      try {
+        await this.enclaveBridge.storeMachineDelegatedSession({
+          ownerDid,
+          contextId: entryId,
+          grantGeneration: expectedGrantGeneration,
+          allowedProtocols: nextAllowed,
+          envelope: updated.enclaveDelegatedEnvelope,
+        });
+      } catch {
+        // Fail closed if the worker rejected same-generation protocol narrowing (e.g. older worker):
+        // evict the stale broader session so revoked modules cannot stay authorized on the enclave.
+        await this.enclaveBridge.evictMachineDelegatedSession(ownerDid, entryId).catch(() => {});
+      }
+    }
   }
 
   deleteDelegate(ownerDid: string, entryId: string): void {

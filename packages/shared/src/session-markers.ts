@@ -1,6 +1,6 @@
 import { detectCredentialLeak, type MemoryCategory, type MemoryKind } from './memory';
 import { sha256Hex } from './capability-contract';
-import { EXPLICIT_MARKER_LINE_RE, markerMapping, normalizeSlotKey } from './memory-extraction-rules.mjs';
+import { extractHookMemoryMarkers } from './memory-extraction-rules.mjs';
 
 export type SessionMarkerType = 'decision' | 'preference' | 'constraint' | 'correction';
 
@@ -20,7 +20,8 @@ export interface SessionMarkerExtractionResult {
 }
 
 /** Deterministic extractor for explicit `Decision:`, `Preference:`, `Constraint:`,
- * and `Correction:` lines. Screens every line through `detectCredentialLeak` and
+ * and `Correction:` lines. Reuses `extractHookMemoryMarkers` (excluding fenced code
+ * blocks and injected memory context), screens through `detectCredentialLeak`, and
  * derives a stable SHA-256 idempotency key from `(conversationId, messageId, lineIndex)`. */
 export async function extractSessionMarkers(
   text: string,
@@ -30,32 +31,23 @@ export async function extractSessionMarkers(
     return { markers: [], droppedCredentials: 0 };
   }
   const maxMarkers = Math.max(1, Math.min(100, Math.floor(context.maxMarkers ?? 10)));
-  const lines = text.split(/\r?\n/);
+  const extracted = extractHookMemoryMarkers(text, { includeNaturalLanguage: false });
   const pendingMarkers: Array<Omit<ExtractedSessionMarker, 'idempotencyKey'>> = [];
-  let droppedCredentials = 0;
+  let droppedCredentials = extracted.droppedCredentials;
 
-  for (let lineIndex = 0; lineIndex < lines.length; lineIndex++) {
-    const match = EXPLICIT_MARKER_LINE_RE.exec(lines[lineIndex]);
-    if (!match) continue;
-    const markerType = match[1].toLowerCase() as SessionMarkerType;
-    const rawSlot = match[2] ?? match[3];
-    const body = match[4].trim();
-    if (body.length < 4 || body.length > 1500) continue;
-
-    if (detectCredentialLeak(body).leaked) {
+  for (const item of extracted.markers) {
+    if (!item.markerType) continue;
+    if (detectCredentialLeak(item.content).leaked) {
       droppedCredentials++;
       continue;
     }
-
-    const { category, kind } = markerMapping(markerType);
-    const slotKey = normalizeSlotKey(rawSlot);
     pendingMarkers.push({
-      markerType,
-      content: body,
-      category,
-      kind,
-      ...(slotKey ? { slotKey } : {}),
-      lineIndex,
+      markerType: item.markerType,
+      content: item.content,
+      category: item.category,
+      kind: item.kind,
+      ...(item.slotKey ? { slotKey: item.slotKey } : {}),
+      lineIndex: item.lineIndex,
     });
     if (pendingMarkers.length >= maxMarkers) break;
   }

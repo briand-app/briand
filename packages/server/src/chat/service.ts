@@ -1,10 +1,8 @@
-import { sanitizeAttachmentRefs } from '@briand/shared/attachments';
 import type { BackgroundDataRecord, BackgroundDataResult } from '@briand/shared/background-data';
 import type { JobProgressStep } from '@briand/shared/background-jobs';
 import { BRIAND_PROTOCOL_URI } from '@briand/shared/briand-protocol';
 import type { DirectoryModule } from '@briand/shared/module-directory';
 import { isRecord } from '@briand/shared/record-schema';
-import type { AssistantTurnTrace, TurnPassTrace } from '@briand/shared/traces';
 import {
   JobExecutionError,
   type JobExecutionContext,
@@ -13,9 +11,8 @@ import {
 } from '../background-job-runner.js';
 import type { BackgroundWorkspace } from '../background-workspace.js';
 import type { CaptureRunOptions } from '../capture/index.js';
-import { errorOrigin } from '../error-origin.js';
+import { EntitlementError } from '../entitlement-ledger.js';
 import type { InferenceEvent, InferenceProvider, InferenceResult } from '../inference.js';
-import { formatApprovedPlanUserMessage } from '../inference/prompts.js';
 import { isGuardedInference } from '../policy.js';
 import { isDirectRecordRequest, isExplicitSaveRequest, isExplicitUpdateRequest } from '../record-requests.js';
 import { writeTrace, writeTraceBestEffort } from '../trace-writer.js';
@@ -23,6 +20,7 @@ import { draftTurnPlan, isCompoundMultiStepRequest, TURN_PLAN_WAIT_CODE } from '
 import { withUsageScope } from '../usage-meter.js';
 import { analyzeTurnAttachments, buildAttachmentCatalog, withAttachmentNote } from './attachments.js';
 import {
+  buildConversationMessages,
   ensureConversation,
   nextAnswerCreatedAt,
   touchConversation,
@@ -38,9 +36,10 @@ import { buildChatTools, chatToolLabel } from './tools/index.js';
 import {
   buildCompactRunRecord,
   buildPassAnswerFields,
-  buildTurnTrace,
-  type PassTraceExtra,
+  createTurnTraceTracker,
+  handleTurnError,
   recordSavedProvenance,
+  type TurnTraceTracker,
   upsertReferencedRecord,
 } from './trace.js';
 import type {
@@ -57,14 +56,6 @@ interface PrefetchedState {
   purgeRows?: BackgroundDataRecord[];
   directory?: DirectoryModule[];
   status?: BackgroundDataResult;
-}
-
-interface TurnTraceTracker {
-  passRecorded(): boolean;
-  lastPassAnswer(): InferenceResult | undefined;
-  setLastPassAnswer(answer: InferenceResult): void;
-  recordPass(status: TurnPassTrace['status'], extra?: PassTraceExtra): void;
-  makeTrace(status: AssistantTurnTrace['status'], errorInfo?: AssistantTurnTrace['error']): AssistantTurnTrace;
 }
 
 interface TurnSession {
@@ -103,39 +94,6 @@ function createStepNotifier(
   };
 }
 
-function createTurnTraceTracker(
-  jobId: string,
-  createdAt: string,
-  input: BackgroundChatInput,
-  state: ChatCheckpoint,
-): TurnTraceTracker {
-  const passStartedAt = new Date().toISOString();
-  const passStartMs = Date.now();
-  let passRecorded = false;
-  let lastPassAnswer: InferenceResult | undefined;
-  return {
-    passRecorded: () => passRecorded,
-    lastPassAnswer: () => lastPassAnswer,
-    setLastPassAnswer: answer => {
-      lastPassAnswer = answer;
-    },
-    recordPass: (status, extra = {}) => {
-      if (passRecorded) return;
-      passRecorded = true;
-      (state.passes ??= []).push({
-        pass: (state.passes?.length ?? 0) + 1,
-        startedAt: passStartedAt,
-        endedAt: new Date().toISOString(),
-        durationMs: Math.max(0, Date.now() - passStartMs),
-        status,
-        ...extra,
-      });
-    },
-    makeTrace: (status, errorInfo) =>
-      buildTurnTrace({ jobId, createdAt, input, state, passRecorded, lastPassAnswer, status, errorInfo }),
-  };
-}
-
 function createInferenceEventHandler(
   session: TurnSession,
   getResolvedDirectory: () => readonly DirectoryModule[] | undefined,
@@ -158,14 +116,6 @@ function createInferenceEventHandler(
         state.activity = 'Analyzing results';
         persist('answering');
       }
-    } else if (event.type === 'agent') {
-      const role = ['analyst', 'reviewer', 'planner'].includes(event.agent.role) ? event.agent.role : 'specialist';
-      noteStep(
-        `agent-${event.agent.id}`,
-        `Running ${role} analysis`,
-        event.agent.status === 'running' ? 'running' : event.agent.status === 'failed' ? 'failed' : 'completed',
-        'answering',
-      );
     } else if (event.type === 'policy') {
       noteStep(
         `policy-${event.stage}`,
@@ -193,50 +143,6 @@ function createInferenceEventHandler(
   };
 }
 
-function buildConversationMessages(
-  history: readonly BackgroundDataRecord[],
-  input: BackgroundChatInput,
-  isQuickCapture: boolean,
-  attachments: ChatCheckpoint['attachments'],
-  appliedSteerings?: ChatCheckpoint['appliedSteerings'],
-  approvedPlan?: ChatCheckpoint['plan'],
-) {
-  const planMessage = formatApprovedPlanUserMessage(approvedPlan);
-  const baseUserContent = withAttachmentNote(
-    input.text ||
-      (isQuickCapture
-        ? 'Extract structured items from the attached file(s) and stage a Save card in the right collection(s) with low-confidence fields highlighted.'
-        : 'Please review the attached files.'),
-    attachments,
-  );
-  const steeringBlock = appliedSteerings?.length
-    ? '\n\n' +
-      appliedSteerings
-        .map(item => `[Mid-turn steering from the user — apply to your remaining steps and reply]: ${item.text}`)
-        .join('\n')
-    : '';
-  const finalUserContent = steeringBlock
-    ? steeringBlock.length >= 32_000
-      ? steeringBlock.slice(-32_000)
-      : `${baseUserContent.slice(0, Math.max(0, 32_000 - steeringBlock.length))}${steeringBlock}`
-    : baseUserContent;
-  return [
-    ...history.map(record => {
-      const rawContent = String(record.data.content || '');
-      const base = rawContent || (sanitizeAttachmentRefs(record.data.attachments).length ? '(Attached files)' : '');
-      return {
-        role: record.data.role as 'user' | 'assistant',
-        content: withAttachmentNote(base, record.data.attachments),
-      };
-    }),
-    ...(planMessage ? [{ role: 'user' as const, content: planMessage }] : []),
-    {
-      role: 'user' as const,
-      content: finalUserContent,
-    },
-  ];
-}
-
 function createSteeringPoller(session: TurnSession) {
   return () => {
     const incoming = session.context.consumeSteerings?.() ?? [];
@@ -254,49 +160,6 @@ function createSteeringPoller(session: TurnSession) {
     }
     return incoming.map(item => item.text);
   };
-}
-
-async function handleTurnError(workspace: BackgroundWorkspace, session: TurnSession, error: unknown): Promise<never> {
-  const { owner, context, state, persist, trace } = session;
-  if (!trace.passRecorded() && state.conversation) {
-    const waitErr = error instanceof JobWaitError ? error : undefined;
-    const errCode =
-      typeof (error as { code?: string }).code === 'string' ? (error as { code?: string }).code : undefined;
-    const isTimeout = errCode === 'INFERENCE_TIMEOUT';
-    const lastAnswer = trace.lastPassAnswer();
-    const status: AssistantTurnTrace['status'] =
-      waitErr && (waitErr.status === 'waiting_permission' || waitErr.status === 'waiting_review')
-        ? waitErr.status
-        : !isTimeout && (context.signal.aborted || errCode === 'INFERENCE_ABORTED')
-          ? 'cancelled'
-          : errCode === 'INFERENCE_POLICY_BLOCKED' || lastAnswer?.policy?.blocked
-            ? 'blocked'
-            : 'failed';
-    const errorInfo = waitErr
-      ? undefined
-      : {
-          ...(errCode ? { code: errCode } : {}),
-          message: error instanceof Error ? error.message.slice(0, 500) : 'Assistant turn failed.',
-          ...(errorOrigin(error) ? { at: errorOrigin(error) } : {}),
-        };
-    trace.recordPass(status, {
-      ...(waitErr ? { waitCode: waitErr.code } : {}),
-      ...(lastAnswer ? buildPassAnswerFields(lastAnswer, true) : {}),
-      ...(errorInfo ? { error: errorInfo } : {}),
-    });
-    persist('error_traced');
-    await writeTraceBestEffort(workspace, owner, trace.makeTrace(status, errorInfo), context);
-  }
-  if ((error as { code?: string })?.code === 'INFERENCE_TIMEOUT') {
-    // Bound timeout retries to at most 1 retry instead of 4× full-duration retries.
-    const canRetryOnce = context.lease.job.attempts < 2;
-    throw new JobExecutionError(
-      'JOB_TIMED_OUT',
-      'This request took too long to finish. Try asking for a smaller set of items or retry.',
-      canRetryOnce,
-    );
-  }
-  throw error;
 }
 
 /** All context selection, tools and final writes survive the browser request. */
@@ -446,7 +309,6 @@ export class BackgroundChatService {
       if (save.outcome) continue;
       try {
         await saveRecords(key, save.input.candidates, {
-          ...(key.startsWith('proposal-initial') ? { directRequest: false, requireReview: true } : {}),
           preserveOnError: true,
         });
       } catch (error) {
@@ -618,11 +480,19 @@ export class BackgroundChatService {
     let accessStatusPromise: Promise<BackgroundDataResult> | undefined = prefetched.status
       ? Promise.resolve(prefetched.status)
       : undefined;
-    const getAccessStatus = () =>
-      (accessStatusPromise ??= this.workspace.data(owner, { operation: 'status' }, context).then(status => {
-        prefetched.status = status;
-        return status;
-      }));
+    const getAccessStatus = () => {
+      if (!accessStatusPromise) {
+        const pending = this.workspace.data(owner, { operation: 'status' }, context).then(status => {
+          prefetched.status = status;
+          return status;
+        });
+        accessStatusPromise = pending;
+        pending.catch(() => {
+          if (accessStatusPromise === pending) accessStatusPromise = undefined;
+        });
+      }
+      return accessStatusPromise;
+    };
 
     // Every save in a turn runs; the turn then waits once for all of them (see combinedWait).
     const turnCtx: ChatTurnContext = {
@@ -712,6 +582,7 @@ export class BackgroundChatService {
         onEvent: createInferenceEventHandler(session, getResolvedDirectory),
       })
       .catch(async error => {
+        if (error instanceof EntitlementError) throw error;
         const partial = (error as { partialResult?: InferenceResult })?.partialResult;
         if (partial) {
           trace.setLastPassAnswer(partial);
@@ -784,6 +655,7 @@ export class BackgroundChatService {
         /* Best-effort post-turn memory capture must never fail or block a completed reply. */
       }
       state.postTurnMemoryDone = true;
+      session.persist('memories_captured');
     }
 
     if (!trace.passRecorded() && state.answer) {

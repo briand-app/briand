@@ -9,7 +9,7 @@ const SAFE_VIEW_BUTTON_PATTERN =
 const MUTATING_BUTTON_PATTERN =
   /\b(delete|remove|reset|clear|disconnect|logout|sign\s*out|cancel|close|submit|save|create|add|edit|connect)\b/i;
 
-export interface CandidateButton {
+interface CandidateButton {
   label: string;
   x: number;
   y: number;
@@ -96,8 +96,10 @@ export function createScreenshotCollector(options: {
     if (options.isTimedOut() || options.shots.length >= options.maxScreenshots) return false;
     try {
       let buf = await page.screenshot({ type: 'jpeg', quality: 78 });
-      if (buf.byteLength > MAX_PREVIEW_BYTES_EACH) {
-        buf = await page.screenshot({ type: 'jpeg', quality: 60 });
+      for (const quality of [60, 40, 25]) {
+        if (buf.byteLength <= MAX_PREVIEW_BYTES_EACH) break;
+        if (options.isTimedOut()) return false;
+        buf = await page.screenshot({ type: 'jpeg', quality });
       }
       if (buf.byteLength === 0 || buf.byteLength > MAX_PREVIEW_BYTES_EACH) return false;
       if (totalBytes + buf.byteLength > MAX_PREVIEW_BYTES_TOTAL) return false;

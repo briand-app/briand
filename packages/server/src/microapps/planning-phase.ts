@@ -562,6 +562,7 @@ function finalizePlannedManifest(
         }
       : {}),
   };
+  ctx.state.pendingPlan = undefined;
   recordPlanningAttempt(ctx, attemptState, approvedPlan, 'planned');
   ctx.persistCheckpoint('app_specified');
 }
@@ -615,6 +616,8 @@ async function handlePlanningError(
     }
     const clarifyQuestion =
       'I could not verify a working public data source for all requested features. Which features are essential, and is there an existing service you already use? I can also build the views from your saved data first. Do not paste credentials.';
+    ctx.state.pendingPlan = undefined;
+    ctx.persistCheckpoint('needs_app_clarification');
     await ctx.writeBuildTrace('waiting_review', { question: clarifyQuestion });
     throw new JobWaitError(
       'waiting_review',
@@ -694,11 +697,16 @@ export async function runPlanningPhase(ctx: BuildRuntimeContext): Promise<void> 
           : ctx.input.modules;
       const previousApp = buildPreviousAppDiff(ctx.state.previous, ctx.input.modules, planningModuleUris);
       // A plan the owner just allowed sharing for is used as is: approving never sends the
-      // builder back to pick another service and ask again.
-      const approvedPlan = ctx.state.pendingPlan?.keys.every(key => ctx.input.approvedSourceBindings?.includes(key))
-        ? ctx.state.pendingPlan.description
-        : undefined;
-      ctx.state.pendingPlan = undefined;
+      // builder back to pick another service and ask again. Keep pendingPlan intact until
+      // finalizePlannedManifest checkpoints it so transient probe failures never lose consent.
+      const pendingPlan = ctx.state.pendingPlan;
+      const approvedPlan =
+        pendingPlan &&
+        pendingPlan.keys.length > 0 &&
+        pendingPlan.keys.every(key => ctx.input.approvedSourceBindings?.includes(key))
+          ? pendingPlan.description
+          : undefined;
+      if (!approvedPlan) ctx.state.pendingPlan = undefined;
       const currentDate = ctx.state.fixtureDate!;
       const interactiveMode =
         (ctx.input.interactive === true || ctx.input.interactive === 'auto') && !ctx.input.clarifications?.length

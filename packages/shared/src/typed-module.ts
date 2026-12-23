@@ -25,10 +25,20 @@ export interface CreateTypedProtocolOptions {
   createError?: (message: string) => Error;
 }
 
+const MAX_DEPENDENCY_DEPTH = 32;
+
 /** Shared isomorphic codec factory for dynamically defined Enbox modules. */
 export function createTypedProtocol(
   bundle: ProtocolBundle,
   options: CreateTypedProtocolOptions = {},
+): TypedModule<any, any> {
+  return createTypedProtocolInternal(bundle, options, new Set<string>());
+}
+
+function createTypedProtocolInternal(
+  bundle: ProtocolBundle,
+  options: CreateTypedProtocolOptions,
+  visited: ReadonlySet<string>,
 ): TypedModule<any, any> {
   const {
     selected,
@@ -74,10 +84,16 @@ export function createTypedProtocol(
     };
   }
 
+  const nextVisited = new Set(visited);
+  nextVisited.add(bundle.definition.module);
+
   const uses = (bundle.definition as { uses?: Record<string, string> }).uses;
   const dependencies: Record<string, TypedModule<any, any>> = {};
   if (uses && typeof uses === 'object') {
     for (const [alias, depUri] of Object.entries(uses)) {
+      if (nextVisited.has(depUri) || nextVisited.size > MAX_DEPENDENCY_DEPTH) {
+        throw createError(`Circular or excessively deep module dependency "${depUri}" for alias "${alias}".`);
+      }
       const depBundle = findDirectoryBundle(depUri, extraBundles);
       if (!depBundle) {
         if (strictDependencies) {
@@ -85,12 +101,19 @@ export function createTypedProtocol(
         }
         continue;
       }
-      dependencies[alias] = createTypedProtocol(depBundle, {
-        extraBundles,
-        strictDependencies,
-        decodeBinary,
-        createError,
-      });
+      if (nextVisited.has(depBundle.definition.module)) {
+        throw createError(`Circular module dependency "${depBundle.definition.module}" for alias "${alias}".`);
+      }
+      dependencies[alias] = createTypedProtocolInternal(
+        depBundle,
+        {
+          extraBundles,
+          strictDependencies,
+          decodeBinary,
+          createError,
+        },
+        nextVisited,
+      );
     }
   }
 

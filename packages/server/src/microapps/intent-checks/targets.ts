@@ -6,7 +6,7 @@ export const SUBMIT_LABEL_PATTERN = /\b(save|submit|create|add|update|log|record
 
 export type ResolveMode = 'click' | 'fill' | 'select' | 'toggle' | 'element';
 
-export interface ResolvedTarget {
+interface ResolvedTarget {
   found: boolean;
   tagName?: string;
   inputType?: string;

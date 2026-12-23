@@ -378,8 +378,8 @@ async function submitRecordRequest(
   const problems: string[] = [];
   const candidates: CaptureCandidate[] = [];
   const parentKeys = new Map<string, string>();
-  const confidence = typeof args.confidence === 'number' ? args.confidence : sourceText ? 0.95 : 0;
-  const ambiguous = args.ambiguous === true || !sourceText;
+  const confidence = sourceText ? 0.95 : 0;
+  const ambiguous = !sourceText;
 
   for (const [index, row] of rows.entries()) {
     await planRecordRowCandidate(ctx, entry, {

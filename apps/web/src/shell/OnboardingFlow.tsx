@@ -545,7 +545,7 @@ export function OnboardingFlow({
             </button>
           )}
           {tenantInactive && (
-            <a className="button secondary" href={DEFAULT_WALLET_URL} target="_blank" rel="noreferrer">
+            <a className="button secondary" href={DEFAULT_WALLET_URL} target="_blank" rel="noopener noreferrer">
               Open Enbox Wallet
             </a>
           )}

@@ -36,14 +36,6 @@ test('an agent hears what each waiting job needs from the user, and can relay an
     }),
     'Waiting for the user to decide in Briand whether this app may send symbol to quotes.example.com.',
   );
-  assert.equal(
-    statusSentence({
-      status: 'waiting_review',
-      kind: 'assistant.turn',
-      result: { moduleProposal: { title: 'Wine Cellar' }, question: 'Approve?' },
-    }),
-    'Waiting for the user to review and approve “Wine Cellar” in Briand.',
-  );
   assert.match(
     statusSentence({
       status: 'waiting_configuration',
@@ -69,15 +61,15 @@ test('an agent hears what each waiting job needs from the user, and can relay an
     }),
     /link to approve in Briand/,
   );
-  const proposalText = resultText({
+  const sharingText = resultText({
     status: 'waiting_review',
     jobId: 'job-3',
-    moduleProposal: { title: 'Wine Cellar' },
+    sharingApprovals: ['key'],
     question: 'Approve?',
     approvalUrl: 'https://briand.example/?view=activity&job=job-3',
   });
-  assert.match(proposalText, /link to approve in Briand/);
-  assert.doesNotMatch(proposalText, /call job_respond/);
+  assert.match(sharingText, /link to approve in Briand/);
+  assert.doesNotMatch(sharingText, /call job_respond/);
 });
 
 test('SAVE_CARD_HTML inline script compiles cleanly and safeCardUrl enforces HTTPS and local dev URLs only', () => {

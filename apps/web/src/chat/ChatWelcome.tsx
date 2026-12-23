@@ -78,7 +78,7 @@ export function ChatWelcome({ app }: { app: WorkspaceAppState }) {
         inviteApplyError={invite.inviteApplyError}
         onPendingInviteChange={invite.setPendingInvite}
         onPendingInvitePreviewChange={invite.setPendingInvitePreview}
-        onConnect={intent => void session.startConnection(undefined, intent)}
+        onConnect={intent => void session.startConnection(intent)}
         onConnectWithoutInvite={session.connectWithoutInvite}
         onRetryInvite={() => {
           if (!session.browser.did) return;

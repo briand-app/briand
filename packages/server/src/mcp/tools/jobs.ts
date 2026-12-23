@@ -31,6 +31,20 @@ function resolveRespondAction(name: JobToolName, args: Record<string, unknown>):
   return undefined;
 }
 
+function assertTargetJobScope(call: McpToolCallContext, target: BackgroundJob, actionVerb: string): void {
+  if (call.effectiveScopes === undefined) return;
+  const targetReq = requiredScopeForJob(target);
+  if (targetReq && !scopeAllowsRequirement(call.effectiveScopes, targetReq)) {
+    const challengeScope = requiredScopeHeaderValue(targetReq);
+    throw new MemoryMcpError(
+      formatInsufficientScopeMessage(challengeScope, call.effectiveScopes, `${actionVerb} this ${target.kind} request`),
+      403,
+      'INSUFFICIENT_SCOPE',
+      challengeScope,
+    );
+  }
+}
+
 function retryFailedJob(
   ctx: McpServerContext,
   workspace: BackgroundWorkspace,
@@ -42,18 +56,7 @@ function retryFailedJob(
   const retryKey = String(args.idempotencyKey).trim();
   const presented = presentAppJob(ctx, job);
   const target = presented.status !== 'failed' && presented.publicationJob ? presented.publicationJob : job;
-  if (call.effectiveScopes !== undefined) {
-    const targetReq = requiredScopeForJob(target);
-    if (targetReq && !scopeAllowsRequirement(call.effectiveScopes, targetReq)) {
-      const challengeScope = requiredScopeHeaderValue(targetReq);
-      throw new MemoryMcpError(
-        formatInsufficientScopeMessage(challengeScope, call.effectiveScopes, `Retrying this ${target.kind} request`),
-        403,
-        'INSUFFICIENT_SCOPE',
-        challengeScope,
-      );
-    }
-  }
+  assertTargetJobScope(call, target, 'Retrying');
   const { replayed } = workspace.coordinator.jobs.retryFailed(call.entry.ownerDid, target.id, {
     expectedAttempt,
     idempotencyKey: ctx.backgroundKey(call.entry, `retry:${retryKey}`),
@@ -80,13 +83,6 @@ async function answerJobQuestion(
   if (isRecord(job.result) && Array.isArray(job.result.sharingApprovals)) {
     throw new MemoryMcpError(
       'Confirm this field-sharing decision in briand using the job activity link.',
-      403,
-      'OWNER_REVIEW_REQUIRED',
-    );
-  }
-  if (isRecord(job.result) && isRecord(job.result.moduleProposal)) {
-    throw new MemoryMcpError(
-      'Review and approve private collection creation in Briand using the approval link.',
       403,
       'OWNER_REVIEW_REQUIRED',
     );
@@ -198,6 +194,7 @@ function makeJobToolHandler(name: JobToolName): McpToolHandler {
     if (respondAction === 'answer') return answerJobQuestion(ctx, workspace, call, job, args);
     if (respondAction === 'cancel') {
       const target = presentAppJob(ctx, job).publicationJob ?? job;
+      assertTargetJobScope(call, target, 'Cancelling');
       workspace.coordinator.jobRunner.cancel(call.entry.ownerDid, target.id);
       return presentJobOutcome(ctx, workspace.coordinator.jobs.get(call.entry.ownerDid, job.id));
     }

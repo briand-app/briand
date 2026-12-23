@@ -14,17 +14,17 @@ const RESEARCH_RE = /\b(?:find|search|look\s+up|research|gather|collect|scrape|c
 const SAVE_VERB_RE = /\b(?:save|add|track|record|organize|store|put|import|capture|log)\b/i;
 
 const DATA_CATEGORY_PATTERNS: readonly RegExp[] = [
-  /\bevents?|calendar|conference|meetup|agenda|schedule\b/i,
-  /\bplaces?|venues?|restaurants?|hotels?|map|locations?\b/i,
-  /\btasks?|todos?|to-dos?|checklist|action\s+items?\b/i,
-  /\bexpenses?|receipts?|bills?|invoices?|transactions?|budget\b/i,
-  /\btrips?|flights?|itinerar(?:y|ies)|bookings?|reservations?\b/i,
-  /\bbookmarks?|links?|reading\s+list|articles?\b/i,
-  /\bnotes?|notebook|pages?|journal\b/i,
-  /\bcontacts?|people|emails?\b/i,
-  /\bwatchlist|stocks?|tickers?|portfolio\b/i,
-  /\breminders?\b/i,
-  /\bgoals?|habits?\b/i,
+  /\b(?:events?|calendar|conference|meetup|agenda|schedule)\b/i,
+  /\b(?:places?|venues?|restaurants?|hotels?|map|locations?)\b/i,
+  /\b(?:tasks?|todos?|to-dos?|checklist|action\s+items?)\b/i,
+  /\b(?:expenses?|receipts?|bills?|invoices?|transactions?|budget)\b/i,
+  /\b(?:trips?|flights?|itinerar(?:y|ies)|bookings?|reservations?)\b/i,
+  /\b(?:bookmarks?|links?|reading\s+list|articles?)\b/i,
+  /\b(?:notes?|notebook|pages?|journal)\b/i,
+  /\b(?:contacts?|people|emails?)\b/i,
+  /\b(?:watchlist|stocks?|tickers?|portfolio)\b/i,
+  /\b(?:reminders?)\b/i,
+  /\b(?:goals?|habits?)\b/i,
 ];
 
 /**
@@ -127,7 +127,12 @@ export async function draftTurnPlan(
         typeof raw.id === 'string' && /^[a-z0-9][a-z0-9_-]{0,40}$/i.test(raw.id.trim())
           ? raw.id.trim()
           : `step-${idx + 1}`;
-      const id = seen.has(rawId) ? `step-${idx + 1}` : rawId;
+      let id = rawId;
+      if (seen.has(id)) {
+        let suffix = idx + 1;
+        while (seen.has(`step-${suffix}`)) suffix++;
+        id = `step-${suffix}`;
+      }
       seen.add(id);
       const detail = typeof raw.detail === 'string' && raw.detail.trim() ? raw.detail.trim().slice(0, 240) : undefined;
       steps.push({ id, title, ...(detail ? { detail } : {}), enabled: true });

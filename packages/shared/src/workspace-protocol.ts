@@ -58,13 +58,10 @@ export interface CaptureCandidate {
   parentContextId?: string;
   parentCandidateId?: string;
   needsPlacement?: boolean;
-  expectedUpdatedAt?: string;
   evidence: CaptureEvidence;
   confidence: number;
   /** Missing required facts or uncertain interpretation always require review. */
   ambiguous?: boolean;
-  /** Defaults fill new records but never overwrite facts in an existing row. */
-  defaultedFields?: string[];
   /** Authoritative record version CID bound when an MCP client supplied an `expectedVersion` handle. */
   expectedDataCid?: string;
   /** Forces owner review (e.g., an MCP edit submitted without a read `expectedVersion` handle). */

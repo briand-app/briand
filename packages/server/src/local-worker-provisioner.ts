@@ -1,12 +1,11 @@
-import { createHash, randomUUID } from 'node:crypto';
-import { chmodSync, mkdirSync } from 'node:fs';
+import { createHash } from 'node:crypto';
 import { tmpdir } from 'node:os';
 import { join } from 'node:path';
 import type { ConnectAuthenticationResolver } from '@enbox/connect';
 import type { DidDhtNetworkConfig } from '@enbox/dids';
 import type { EnboxRpc } from '@enbox/dwn-clients';
 import type { EnclaveAttestationProvider } from '@briand/shared/enclave-attestation';
-import { sha256BodyHex, signSplitPlaneAssertion, type GatewayToMachineClaims } from '@briand/shared/split-plane-auth';
+import { signGatewayToMachineHeaders } from './gateway-machine-auth.js';
 import {
   DEFAULT_WORKER_MACHINE_SPEC,
   type EnsureMachineInput,
@@ -16,6 +15,7 @@ import {
   type WakeMachineOptions,
   type WakeMachineResult,
 } from './machine-provisioner.js';
+import { ensureDir0700 } from './worker-machine-keys.js';
 import {
   WorkerMachineRuntime,
   ensureSealedMachinePublicKeys,
@@ -50,15 +50,6 @@ interface LocalMachineEntry {
   gatewayPublicKeyJwk?: { kty: 'OKP'; crv: 'Ed25519'; x: string };
   activeServer?: WorkerMachineServer;
   wakeInFlight?: Promise<WakeMachineResult>;
-}
-
-function ensureDir0700(dirPath: string): void {
-  mkdirSync(dirPath, { recursive: true, mode: 0o700 });
-  try {
-    chmodSync(dirPath, 0o700);
-  } catch {
-    /* non-POSIX fallback */
-  }
 }
 
 /**
@@ -312,28 +303,20 @@ export class LocalWorkerMachineProvisioner implements MachineProvisioner {
         try {
           const preparePath = '/internal/worker/prepare-suspend';
           const bodyStr = '{}';
-          const nowSec = Math.floor(Date.now() / 1000);
-          const claims: GatewayToMachineClaims = {
-            purpose: 'enbox-gateway-to-machine-v1',
-            iss: 'enbox-gateway',
-            aud: machineId,
+          const headers = await signGatewayToMachineHeaders({
+            machineId,
             ownerDid: entry.ownerDid,
             ownerDidHash: entry.ownerDidHash,
             tier: options.tier ?? entry.tier,
             method: 'POST',
             path: preparePath,
-            bodySha256: await sha256BodyHex(bodyStr),
-            iat: nowSec,
-            exp: nowSec + 30,
-            jti: randomUUID(),
-          };
-          const token = await signSplitPlaneAssertion(claims, options.gatewayPrivateKey);
+            body: bodyStr,
+            privateKey: options.gatewayPrivateKey,
+            ttlSeconds: 30,
+          });
           await fetch(`${baseUrl}${preparePath}`, {
             method: 'POST',
-            headers: {
-              'Content-Type': 'application/json',
-              Authorization: `Bearer ${token}`,
-            },
+            headers,
             body: bodyStr,
           });
         } catch {

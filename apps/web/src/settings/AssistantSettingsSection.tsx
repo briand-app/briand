@@ -9,7 +9,6 @@ const MODEL_ROLE_LABELS: Array<[keyof ModelRouting, string]> = [
   ['catalog', 'Structured cataloguing'],
   ['appPlanning', 'App planning'],
   ['appCode', 'App code builder'],
-  ['specialist', 'Specialist analysis'],
   ['webSearch', 'Web search'],
 ];
 
@@ -42,6 +41,14 @@ export function AssistantSettingsSection({
       previewPlayerRef.current = null;
     };
   }, []);
+
+  useEffect(() => {
+    if (!connected || !ttsReady || !onPreviewTtsVoice) {
+      previewPlayerRef.current?.stop();
+      setPreviewState('idle');
+      setPreviewError('');
+    }
+  }, [connected, ttsReady, onPreviewTtsVoice]);
 
   function toggleVoicePreview() {
     if (!onPreviewTtsVoice) return;

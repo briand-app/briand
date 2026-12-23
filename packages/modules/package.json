@@ -8,7 +8,7 @@
   "exports": {
     "./index.json": "./index.json"
   },
-  "dependencies": {
+  "devDependencies": {
     "@enbox/dwn-sdk-js": "0.5.1",
     "@enbox/modules": "0.2.131"
   },

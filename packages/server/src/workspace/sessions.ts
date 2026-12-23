@@ -1,4 +1,8 @@
-import type { BackgroundDataOperation, BackgroundDataResult } from '@briand/shared/background-data';
+import {
+  getBackgroundDataOperationMeta,
+  type BackgroundDataOperation,
+  type BackgroundDataResult,
+} from '@briand/shared/background-data';
 import type { SealedMachineDelegatedSessionEnvelope } from '@briand/shared/capability-contract';
 import { FILES_PROTOCOL_URI } from '@briand/shared/files-protocol';
 import { findModule } from '@briand/shared/module-directory';
@@ -36,17 +40,13 @@ export async function executeWorkspaceData(
           : undefined;
   const domainModule = effectiveModule && !isReservedModule(effectiveModule) ? effectiveModule : undefined;
   const saving = context?.savingRecords || context?.lease.job.kind === 'capture.records';
-  const access =
+  const opKind = getBackgroundDataOperationMeta(request).kind;
+  const access: WorkspaceAccess | 'delete' =
     request.operation === 'check-access'
       ? request.access
-      : request.operation === 'delete'
+      : opKind === 'delete'
         ? 'delete'
-        : request.operation === 'commit' ||
-            request.operation === 'write-attachment' ||
-            request.operation === 'write-file' ||
-            request.operation === 'promote-attachment-to-file' ||
-            request.operation === 'notebook-write' ||
-            saving
+        : opKind === 'write' || saving
           ? 'write'
           : 'read';
   const checkActive = () => {
@@ -216,15 +216,28 @@ export async function authorizeWorkspaceJob(
   );
   if (verified.some(result => !result.ready))
     throw new BackgroundJobError('Wallet access is still required.', 'BACKGROUND_PERMISSION_REQUIRED', 403);
-  const { job } = waiting();
+  const { job, pendingMap: currentMap } = waiting();
   const origin = job.origin;
   if (origin?.channel === 'mcp') {
     const appStorage = job.kind.startsWith('apps.') && modules.length === 1 && modules[0] === APPS_PROTOCOL_URI;
-    if (access === 'delete' || (!appStorage && modules.some(isReservedModule)))
+    const hasDelete =
+      access === 'delete' || (currentMap ? Object.values(currentMap).some(level => level === 'delete') : false);
+    if (hasDelete || (!appStorage && modules.some(isReservedModule)))
       throw new BackgroundJobError('This connector cannot request that permission.', 'INVALID_PERMISSION', 403);
     host.connector(owner, origin, modules[0]);
     const lineage = origin.lineageGeneration ?? origin.grantGeneration!;
-    if (!appStorage) connectorAccess!.approveConnectorModules(owner, origin.actorId, lineage, modules, access);
+    if (!appStorage) {
+      if (currentMap) {
+        const readModules = modules.filter(uri => currentMap[uri] === 'read');
+        const writeModules = modules.filter(uri => currentMap[uri] === 'write');
+        if (readModules.length)
+          connectorAccess!.approveConnectorModules(owner, origin.actorId, lineage, readModules, 'read');
+        if (writeModules.length)
+          connectorAccess!.approveConnectorModules(owner, origin.actorId, lineage, writeModules, 'write');
+      } else {
+        connectorAccess!.approveConnectorModules(owner, origin.actorId, lineage, modules, access as WorkspaceAccess);
+      }
+    }
   }
   const resumed = host.coordinator.jobs.resume(owner, id);
   host.coordinator.jobRunner.tick();
@@ -233,6 +246,7 @@ export async function authorizeWorkspaceJob(
 
 export async function disableWorkspace(host: WorkspaceHost, owner: string): Promise<void> {
   host.capture.invalidateListing(owner);
+  host.semanticIndex?.evictOwner(owner);
   host.coordinator.jobs.disableSchedules(owner);
   for (const job of host.coordinator.jobs.list(owner, { activeOnly: true, limit: 100 }))
     host.coordinator.jobRunner.cancel(owner, job.id);

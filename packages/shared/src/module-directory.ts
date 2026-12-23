@@ -244,43 +244,63 @@ export { SENSITIVE_CATALOG_MODULE_IDS };
 const SENSITIVE_URI_PATTERN =
   /passport|licen[cs]e|identity.document|government.id|medical|health|bank|payment|tax|insurance/i;
 
+function toDirectoryModule(bundle: ProtocolBundle): DirectoryModule {
+  const extraSensitive = bundle.source !== 'imported' ? EXTRA_SENSITIVE_FIELDS[bundle.id] : undefined;
+  const mergedSensitiveFields = extraSensitive?.length
+    ? [...new Set([...(bundle.capture?.sensitiveFields ?? []), ...extraSensitive])]
+    : bundle.capture?.sensitiveFields;
+  const keywords = moduleKeywords(bundle);
+  return {
+    bundle,
+    capture: {
+      ...bundle.capture,
+      ...(keywords.length ? { keywords } : {}),
+      ...(mergedSensitiveFields ? { sensitiveFields: mergedSensitiveFields } : {}),
+      sensitive:
+        (bundle.source === 'imported'
+          ? bundle.capture?.sensitive === true
+          : SENSITIVE_CATALOG_MODULE_IDS.has(bundle.id)) ||
+        SENSITIVE_URI_PATTERN.test(bundle.id + ' ' + bundle.definition.module),
+    },
+  };
+}
+
+const STATIC_CATALOG_DIRECTORY: readonly DirectoryModule[] = PROTOCOL_CATALOG.filter(
+  bundle => !isReservedModule(bundle.definition.module),
+).map(toDirectoryModule);
+
+const STATIC_CATALOG_BY_KEY = new Map<string, DirectoryModule>();
+for (const entry of STATIC_CATALOG_DIRECTORY) {
+  STATIC_CATALOG_BY_KEY.set(entry.bundle.definition.module, entry);
+  STATIC_CATALOG_BY_KEY.set(entry.bundle.id, entry);
+}
+
 export function moduleDirectory(imported: readonly ProtocolBundle[] = []): DirectoryModule[] {
-  const merged = new Map(catalogByUri);
+  if (!imported.length) return [...STATIC_CATALOG_DIRECTORY];
+  const seenUris = new Set(catalogByUri.keys());
+  const extras: DirectoryModule[] = [];
   for (const bundle of imported) {
-    if (
-      bundle.source === 'imported' &&
-      !isReservedModule(bundle.definition.module) &&
-      !merged.has(bundle.definition.module)
-    ) {
-      merged.set(bundle.definition.module, bundle);
+    const uri = bundle.definition.module;
+    if (bundle.source === 'imported' && !isReservedModule(uri) && !seenUris.has(uri)) {
+      seenUris.add(uri);
+      extras.push(toDirectoryModule(bundle));
     }
   }
-  return [...merged.values()]
-    .filter(bundle => !isReservedModule(bundle.definition.module))
-    .map(bundle => {
-      const extraSensitive = bundle.source !== 'imported' ? EXTRA_SENSITIVE_FIELDS[bundle.id] : undefined;
-      const mergedSensitiveFields = extraSensitive?.length
-        ? [...new Set([...(bundle.capture?.sensitiveFields ?? []), ...extraSensitive])]
-        : bundle.capture?.sensitiveFields;
-      const keywords = moduleKeywords(bundle);
-      return {
-        bundle,
-        capture: {
-          ...bundle.capture,
-          ...(keywords.length ? { keywords } : {}),
-          ...(mergedSensitiveFields ? { sensitiveFields: mergedSensitiveFields } : {}),
-          sensitive:
-            (bundle.source === 'imported'
-              ? bundle.capture?.sensitive === true
-              : SENSITIVE_CATALOG_MODULE_IDS.has(bundle.id)) ||
-            SENSITIVE_URI_PATTERN.test(bundle.id + ' ' + bundle.definition.module),
-        },
-      };
-    });
+  return [...STATIC_CATALOG_DIRECTORY, ...extras];
 }
 
 export function findModule(id: string, imported: readonly ProtocolBundle[] = []): DirectoryModule | undefined {
-  return moduleDirectory(imported).find(item => item.bundle.id === id || item.bundle.definition.module === id);
+  const staticMatch = STATIC_CATALOG_BY_KEY.get(id);
+  if (staticMatch) return staticMatch;
+  if (!imported.length) return undefined;
+  const seen = new Set<string>();
+  for (const bundle of imported) {
+    const uri = bundle.definition.module;
+    if (bundle.source !== 'imported' || isReservedModule(uri) || catalogByUri.has(uri) || seen.has(uri)) continue;
+    seen.add(uri);
+    if (bundle.id === id || uri === id) return toDirectoryModule(bundle);
+  }
+  return undefined;
 }
 
 /** Pure schema contract source used for module fingerprints in both browser and server
@@ -360,17 +380,28 @@ const PHRASE_NOISE_WORDS = new Set([
 
 /** Data and the app picker share the same user-facing terms. */
 export function matchesModuleSearch(
-  item: { protocol: string; label: string; description?: string },
+  item: {
+    protocol: string;
+    label: string;
+    description?: string;
+    keywords?: readonly string[];
+    capture?: Pick<ModuleCaptureHints, 'keywords'>;
+  },
   term: string,
+  imported?: readonly ProtocolBundle[],
 ): boolean {
   const query = term.trim().toLowerCase();
   if (!query) return true;
+  const importedBundle = imported?.find(bundle => bundle.definition.module === item.protocol);
   return [
     item.label,
     item.description,
     moduleCategory(item.protocol),
     item.protocol,
     ...moduleKeywords(item.protocol),
+    ...(item.keywords ?? []),
+    ...(item.capture?.keywords ?? []),
+    ...(importedBundle ? moduleKeywords(importedBundle) : []),
   ].some(value => value?.toLowerCase().includes(query));
 }
 

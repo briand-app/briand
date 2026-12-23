@@ -36,6 +36,8 @@ const allowedImports = new Set([
   'lucide-react',
 ]);
 
+// Kept standalone for exported source.zip builds; verified 1-to-1 against
+// CURATED_PUBLIC_SERVICE_HOSTS and CURATED_PUBLIC_SERVICE_SUFFIXES in @briand/shared/public-services.
 const CURATED_PUBLIC_SERVICE_HOSTS = new Set([
   'server.arcgisonline.com',
   'geocode.arcgis.com',
@@ -743,23 +745,35 @@ for (const module of modules) {
 }
 
 const strictSchemaKeys = new Map();
-function collectSchemaKeys(node, schemas, target, seen = new Set()) {
+function collectSchemaKeys(node, schemas, target, rootSchema = node, seen = new Set()) {
   if (!node || typeof node !== 'object' || seen.has(node)) return;
   seen.add(node);
   if (typeof node.$ref === 'string') {
     const hashRef = /^#\/(definitions|\$defs)\/([^/]+)$/.exec(node.$ref);
     if (hashRef) {
-      const root = [...seen][0];
-      if (root?.[hashRef[1]]?.[hashRef[2]]) collectSchemaKeys(root[hashRef[1]][hashRef[2]], schemas, target, seen);
-    } else if (schemas[node.$ref]) {
-      collectSchemaKeys(schemas[node.$ref], schemas, target, seen);
+      const refTarget = rootSchema?.[hashRef[1]]?.[decodeURIComponent(hashRef[2])];
+      if (refTarget) collectSchemaKeys(refTarget, schemas, target, rootSchema, seen);
+    } else {
+      const [baseUri, fragment] = node.$ref.split('#');
+      const externalRoot = baseUri ? schemas[baseUri] : rootSchema;
+      if (externalRoot && typeof externalRoot === 'object') {
+        if (!fragment) {
+          collectSchemaKeys(externalRoot, schemas, target, externalRoot, seen);
+        } else {
+          const fragMatch = /^\/(definitions|\$defs)\/([^/]+)$/.exec(fragment);
+          const refTarget = fragMatch ? externalRoot?.[fragMatch[1]]?.[decodeURIComponent(fragMatch[2])] : undefined;
+          if (refTarget) collectSchemaKeys(refTarget, schemas, target, externalRoot, seen);
+        }
+      }
     }
   }
   if (node.properties && typeof node.properties === 'object') {
     for (const key of Object.keys(node.properties)) target.add(key);
   }
   for (const key of ['oneOf', 'anyOf', 'allOf']) {
-    if (Array.isArray(node[key])) for (const branch of node[key]) collectSchemaKeys(branch, schemas, target, seen);
+    if (Array.isArray(node[key])) {
+      for (const branch of node[key]) collectSchemaKeys(branch, schemas, target, rootSchema, seen);
+    }
   }
 }
 const bindingByModule = new Map(

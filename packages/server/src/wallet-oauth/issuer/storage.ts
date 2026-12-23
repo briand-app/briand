@@ -21,6 +21,7 @@ export class OAuthIssuerStorage {
   readonly pruneExpiredRefreshStmt: StatementSync;
   readonly upsertRevokedFamilyStmt: StatementSync;
   readonly selectRevokedFamilyStmt: StatementSync;
+  readonly pruneRevokedFamiliesStmt: StatementSync;
   readonly upsertRevokedJtiStmt: StatementSync;
   readonly selectRevokedJtiStmt: StatementSync;
   readonly pruneRevokedJtiStmt: StatementSync;
@@ -76,6 +77,7 @@ export class OAuthIssuerStorage {
         entry_id TEXT NOT NULL,
         revoked_at TEXT NOT NULL
       );
+      CREATE INDEX IF NOT EXISTS idx_oauth_revoked_families_revoked ON oauth_revoked_families(revoked_at);
 
       CREATE TABLE IF NOT EXISTS oauth_revoked_jti (
         jti TEXT PRIMARY KEY,
@@ -146,6 +148,7 @@ export class OAuthIssuerStorage {
     this.selectRevokedFamilyStmt = this.db.prepare(
       `SELECT 1 AS revoked FROM oauth_revoked_families WHERE grant_family_id = ?`,
     );
+    this.pruneRevokedFamiliesStmt = this.db.prepare(`DELETE FROM oauth_revoked_families WHERE revoked_at <= ?`);
 
     this.upsertRevokedJtiStmt = this.db.prepare(`
       INSERT INTO oauth_revoked_jti (jti, expires_at, revoked_at)
@@ -184,7 +187,16 @@ export class OAuthIssuerStorage {
     return Boolean(this.selectRevokedFamilyStmt.get(grantFamilyId));
   }
 
+  pruneStaleRevokedFamilies(nowMs: number): void {
+    const cutoffIso = new Date(nowMs - 91 * 86_400_000).toISOString();
+    this.pruneRevokedFamiliesStmt.run(cutoffIso);
+  }
+
   revokeGrantFamilyInTx(grantFamilyId: string, entryId: string, nowIso: string): void {
+    const nowMs = Date.parse(nowIso);
+    if (Number.isFinite(nowMs)) {
+      this.pruneStaleRevokedFamilies(nowMs);
+    }
     if (grantFamilyId) {
       this.upsertRevokedFamilyStmt.run(grantFamilyId, entryId, nowIso);
       this.revokeFamilyRefreshStmt.run(nowIso, grantFamilyId);

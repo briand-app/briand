@@ -1,9 +1,36 @@
+import { useSyncExternalStore } from 'react';
 import { stripDsmlMarkup } from '@briand/shared/dsml';
-import { createExternalStore, readLocalStorage, writeLocalStorage } from './flag-store';
 import { getAudioContextConstructor } from './voice-capture';
 
 const VOICE_PREF_KEY = 'briand:tts-voice:v1';
-const voicePreferenceStore = createExternalStore(() => readLocalStorage(VOICE_PREF_KEY).trim());
+
+function readVoicePref(): string {
+  try {
+    return typeof localStorage !== 'undefined' ? (localStorage.getItem(VOICE_PREF_KEY) ?? '').trim() : '';
+  } catch {
+    return '';
+  }
+}
+
+function writeVoicePref(value: string | null): void {
+  try {
+    if (typeof localStorage === 'undefined') return;
+    if (value === null) localStorage.removeItem(VOICE_PREF_KEY);
+    else localStorage.setItem(VOICE_PREF_KEY, value);
+  } catch {
+    /* ignore private mode / storage failures */
+  }
+}
+
+let voicePrefSnapshot = readVoicePref();
+const voicePrefListeners = new Set<() => void>();
+const subscribeVoicePref = (listener: () => void) => {
+  voicePrefListeners.add(listener);
+  return () => {
+    voicePrefListeners.delete(listener);
+  };
+};
+const getVoicePrefSnapshot = () => voicePrefSnapshot;
 let primedAudioContext: AudioContext | undefined;
 
 /** Call synchronously inside a user tap/click before opening Voice Mode so iOS
@@ -36,13 +63,14 @@ function takePrimedAudioContext(): AudioContext | undefined {
 }
 
 export function useStoredVoiceId(): string {
-  return voicePreferenceStore.useStore();
+  return useSyncExternalStore(subscribeVoicePref, getVoicePrefSnapshot);
 }
 
 export function setStoredVoiceId(voiceId: string): void {
   const cleaned = voiceId.trim();
-  writeLocalStorage(VOICE_PREF_KEY, cleaned || null);
-  voicePreferenceStore.notify();
+  writeVoicePref(cleaned || null);
+  voicePrefSnapshot = readVoicePref();
+  for (const listener of voicePrefListeners) listener();
 }
 
 /** Converts assistant Markdown replies into clean natural text suitable for TTS. */

@@ -14,6 +14,8 @@ import {
 import { appPathParent } from '@briand/shared/personal-apps';
 import { isRecord, type ModuleAccess } from '@briand/shared/record-schema';
 import { JobWaitError } from '../background-job-runner.js';
+import { ACCESS_RANK } from '../capture/types.js';
+import { buildPermissionWaitError, mergeModuleAccessMap, normalizeModuleAccess } from '../capture/wait-merge.js';
 
 export const MAX_BATCH_DESCRIBE_PATHS = 8;
 const MAX_BATCH_SCHEMA_BYTES = 32_000;
@@ -334,15 +336,6 @@ export function chatModuleDirectory(
   };
 }
 
-const ACCESS_RANK: Record<ModuleAccess, number> = { read: 0, write: 1, delete: 2 };
-const normalizeModuleAccess = (value: unknown): ModuleAccess =>
-  value === 'delete' ? 'delete' : value === 'read' ? 'read' : 'write';
-
-function mergeModuleAccess(map: Map<string, ModuleAccess>, uri: string, level: ModuleAccess): void {
-  const prev = map.get(uri);
-  if (!prev || ACCESS_RANK[level] > ACCESS_RANK[prev]) map.set(uri, level);
-}
-
 /**
  * One wait for a whole turn, so the owner answers once: staged record reviews
  * (which already carry `requiredAccess` and only trigger wallet approval when
@@ -357,7 +350,7 @@ export function combinedWait(waits: readonly JobWaitError[], directory: readonly
     const req = isRecord(wait.result) && isRecord(wait.result.requiredAccess) ? wait.result.requiredAccess : undefined;
     if (!req) continue;
     for (const [uri, level] of Object.entries(req)) {
-      mergeModuleAccess(reviewCoveredAccess, uri, normalizeModuleAccess(level));
+      mergeModuleAccessMap(reviewCoveredAccess, uri, normalizeModuleAccess(level));
     }
   }
   const permissionWaits = waits.filter(wait => wait.status === 'waiting_permission');
@@ -365,7 +358,8 @@ export function combinedWait(waits: readonly JobWaitError[], directory: readonly
     isRecord(wait.result) && isRecord(wait.result.permissionRequest) ? wait.result.permissionRequest : undefined,
   );
   if (requests.length) {
-    if (requests.some(request => !request)) return permissionWaits[0]!;
+    const bareRenewalWait = permissionWaits.find((_wait, idx) => !requests[idx]);
+    if (bareRenewalWait) return bareRenewalWait;
     const perModule = new Map<string, ModuleAccess>();
     for (const request of requests) {
       const mods = Array.isArray(request?.modules)
@@ -379,30 +373,11 @@ export function combinedWait(waits: readonly JobWaitError[], directory: readonly
         // avoid interrupting the user with a bare wallet prompt before they see the proposed records.
         const covered = reviewCoveredAccess.get(uri);
         if (covered && ACCESS_RANK[covered] >= ACCESS_RANK[wanted]) continue;
-        mergeModuleAccess(perModule, uri, wanted);
+        mergeModuleAccessMap(perModule, uri, wanted);
       }
     }
-    const modules = [...perModule.keys()];
-    if (modules.length) {
-      const labels = modules.map(uri => {
-        const match = directory.find(item => item.bundle.definition.module === uri);
-        return match ? moduleTitle(match.bundle) : uri;
-      });
-      const accessValues = [...perModule.values()];
-      const access: ModuleAccess = accessValues.includes('delete')
-        ? 'delete'
-        : accessValues.includes('write')
-          ? 'write'
-          : 'read';
-      const distinctAccess = new Set(accessValues);
-      const moduleAccess = distinctAccess.size > 1 ? Object.fromEntries(perModule.entries()) : undefined;
-      const verb = access === 'delete' ? 'remove' : access === 'read' ? 'read' : 'save';
-      const message = moduleAccess
-        ? `Allow access to ${labels.join(' and ')} to complete the requested changes.`
-        : `Allow ${labels.join(' and ')} access to ${verb} the requested records.`;
-      return new JobWaitError('waiting_permission', 'CAPTURE_MODULE_ACCESS_REQUIRED', message, {
-        permissionRequest: { modules, access, ...(moduleAccess ? { moduleAccess } : {}) },
-      });
+    if (perModule.size) {
+      return buildPermissionWaitError(perModule, directory);
     }
     if (!reviews.length) return permissionWaits[0]!;
   }

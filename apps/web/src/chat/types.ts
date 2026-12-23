@@ -14,9 +14,7 @@ export interface AppDraft {
   modules: readonly string[];
   appId?: string;
   initialRequest?: string;
-  writeModules?: readonly string[];
   appName?: string;
-  appDescription?: string;
   publishedUrl?: string;
   dataSources?: ReadonlyArray<{ id: string; label: string; url: string }>;
 }
@@ -39,6 +37,7 @@ export interface FailedTurnState {
   error?: string;
   errorCode?: string;
   attachments?: Message['attachments'];
+  hasDraftAttachments?: boolean;
 }
 
 /** Callbacks wired from Voice Mode into the chat turn runner. */
@@ -55,6 +54,7 @@ export interface VoiceTurnCallbacks {
 export interface ChatSendOptions {
   fromDictation?: boolean;
   quickCapture?: boolean;
+  retryDraftAttachments?: boolean;
 }
 
 /** Signature of the chat turn sender shared by composer, voice dictation, and voice mode. */

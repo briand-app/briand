@@ -37,6 +37,7 @@ export interface CachedDelegateHandle {
 
 interface InflightDelegateEntry {
   promise: Promise<CachedDelegateHandle>;
+  verified: boolean;
   evicted: boolean;
   revoked: boolean;
   retainedWaiters: number;
@@ -436,6 +437,46 @@ export class DelegatedDwnSessionPool {
     }
   }
 
+  private async verifyActiveHandle(
+    handle: CachedDelegateHandle,
+    entry: ConnectorRegistrationEntry,
+    options: { verify: boolean; retain: boolean; alreadyRetained: boolean },
+  ): Promise<CachedDelegateHandle | undefined> {
+    if (!options.alreadyRetained) {
+      handle.inUse += 1;
+    }
+    let released = false;
+    const releaseOnce = () => {
+      if (!released) {
+        released = true;
+        this.releaseHandle(handle);
+      }
+    };
+    try {
+      const status = await handle.auth.getConnectionStatus({ checkRevoked: options.verify });
+      if (!['active', 'expiring-soon'].includes(status.state)) {
+        releaseOnce();
+        await this.evictForConnector(entry.ownerDid, entry.entryId);
+        throw new MemoryMcpError('Delegated wallet session was revoked or expired on the owner DWN.', 401, 'REVOKED');
+      }
+      if (handle.evicted) {
+        const wasRevoked = handle.revoked;
+        releaseOnce();
+        if (wasRevoked) {
+          throw new MemoryMcpError('Delegated wallet session was revoked or evicted.', 401, 'REVOKED');
+        }
+        return undefined;
+      }
+      if (!options.retain) {
+        releaseOnce();
+      }
+      return handle;
+    } catch (err) {
+      releaseOnce();
+      throw err;
+    }
+  }
+
   /**
    * `verify: false` skips asking the owner's DWN whether the session was revoked. The DWN refuses a revoked or
    * expired permission on the request itself, so a caller that reads that refusal need not ask first.
@@ -464,41 +505,13 @@ export class DelegatedDwnSessionPool {
         if (!existingResolved.evicted && existingResolved.expiresAt > this.now()) {
           // Retain synchronously BEFORE awaiting `getConnectionStatus` so concurrent
           // `evictForConnector` / `pruneCacheIfNeeded` cannot destroy this handle mid-flight.
-          existingResolved.inUse += 1;
-          let released = false;
-          const releaseOnce = () => {
-            if (!released) {
-              released = true;
-              this.releaseHandle(existingResolved);
-            }
-          };
-          try {
-            const status = await existingResolved.auth.getConnectionStatus({ checkRevoked: verify });
-            if (!['active', 'expiring-soon'].includes(status.state)) {
-              releaseOnce();
-              await this.evictForConnector(entry.ownerDid, entry.entryId);
-              throw new MemoryMcpError(
-                'Delegated wallet session was revoked or expired on the owner DWN.',
-                401,
-                'REVOKED',
-              );
-            }
-            if (existingResolved.evicted) {
-              const wasRevoked = existingResolved.revoked;
-              releaseOnce();
-              if (wasRevoked) {
-                throw new MemoryMcpError('Delegated wallet session was revoked or evicted.', 401, 'REVOKED');
-              }
-              continue;
-            }
-            if (!retain) {
-              releaseOnce();
-            }
-            return existingResolved;
-          } catch (err) {
-            releaseOnce();
-            throw err;
-          }
+          const verified = await this.verifyActiveHandle(existingResolved, entry, {
+            verify,
+            retain,
+            alreadyRetained: false,
+          });
+          if (!verified) continue;
+          return verified;
         }
         this.cache.delete(cacheKey);
         this.resolvedHandles.delete(cacheKey);
@@ -526,6 +539,15 @@ export class DelegatedDwnSessionPool {
           }
           continue;
         }
+        if (verify && !existingInflight.verified) {
+          const verified = await this.verifyActiveHandle(handle, entry, {
+            verify: true,
+            retain,
+            alreadyRetained: retain,
+          });
+          if (!verified) continue;
+          return verified;
+        }
         return handle;
       }
 
@@ -534,6 +556,7 @@ export class DelegatedDwnSessionPool {
       // is already accounted for in `handle.inUse` before `createPromise` resolves.
       const inflightEntry: InflightDelegateEntry = {
         promise: undefined as unknown as Promise<CachedDelegateHandle>,
+        verified: verify,
         evicted: false,
         revoked: false,
         retainedWaiters: retain ? 1 : 0,

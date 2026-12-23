@@ -66,35 +66,14 @@ function buildOriginChecker(options: {
   };
 }
 
-function isStrictJsonContentType(rawHeader: string | undefined): boolean {
+function isStrictContentType(rawHeader: string | undefined, expectedType: string): boolean {
   if (typeof rawHeader !== 'string' || !rawHeader.trim()) return false;
   const parts = rawHeader
     .split(';')
     .map(s => s.trim())
     .filter(Boolean);
   if (parts.length === 0) return false;
-  if (parts[0].toLowerCase() !== 'application/json') {
-    return false;
-  }
-  for (let i = 1; i < parts.length; i++) {
-    const [rawParam, rawVal, ...rest] = parts[i].split('=');
-    if (rest.length > 0 || !rawParam || !rawVal) return false;
-    const param = rawParam.trim().toLowerCase();
-    const val = rawVal.trim().replace(/^"|"$/g, '').toLowerCase();
-    if (param === 'charset' && val === 'utf-8') continue;
-    return false;
-  }
-  return true;
-}
-
-function isStrictFormUrlEncodedContentType(rawHeader: string | undefined): boolean {
-  if (typeof rawHeader !== 'string' || !rawHeader.trim()) return false;
-  const parts = rawHeader
-    .split(';')
-    .map(s => s.trim())
-    .filter(Boolean);
-  if (parts.length === 0) return false;
-  if (parts[0].toLowerCase() !== 'application/x-www-form-urlencoded') {
+  if (parts[0].toLowerCase() !== expectedType) {
     return false;
   }
   for (let i = 1; i < parts.length; i++) {
@@ -117,6 +96,8 @@ function isIdentityContentEncoding(rawHeader: string | string[] | undefined): bo
 
 async function readBoundedCallbackStream(req: Request, maxBytes: number, deadlineMs: number): Promise<string> {
   const startedAt = performance.now();
+  const limitLabel = maxBytes % 1024 === 0 ? `${Math.round(maxBytes / 1024)} KiB` : `${maxBytes} bytes`;
+  const tooLargeMessage = `Request body exceeds ${limitLabel} limit.`;
 
   const contentLengthHeader = req.headers['content-length'];
   if (typeof contentLengthHeader === 'string' && contentLengthHeader.trim() !== '') {
@@ -125,7 +106,7 @@ async function readBoundedCallbackStream(req: Request, maxBytes: number, deadlin
       throw new WalletConnectError('invalid-content-length', 400, 'Invalid Content-Length header.');
     }
     if (declared > maxBytes) {
-      throw new WalletConnectError('payload-too-large', 413, 'Callback body exceeds 96 KiB limit.');
+      throw new WalletConnectError('payload-too-large', 413, tooLargeMessage);
     }
   }
 
@@ -165,7 +146,7 @@ async function readBoundedCallbackStream(req: Request, maxBytes: number, deadlin
       const buf = Buffer.isBuffer(chunk) ? chunk : Buffer.from(chunk, 'utf8');
       totalBytes += buf.byteLength;
       if (totalBytes > maxBytes) {
-        finishError(new WalletConnectError('payload-too-large', 413, 'Callback body exceeds 96 KiB limit.'));
+        finishError(new WalletConnectError('payload-too-large', 413, tooLargeMessage));
         return;
       }
       chunks.push(buf);
@@ -405,7 +386,7 @@ export function createWalletConnectRoutes(options: WalletConnectRoutesOptions): 
       if (!isIdentityContentEncoding(req.headers['content-encoding'])) {
         throw new WalletConnectError('unsupported-media-type', 415, 'Content-Encoding must be identity.');
       }
-      if (!isStrictJsonContentType(req.headers['content-type'])) {
+      if (!isStrictContentType(req.headers['content-type'], 'application/json')) {
         throw new WalletConnectError('unsupported-media-type', 415, 'Content-Type must be application/json.');
       }
 
@@ -429,7 +410,7 @@ export function createWalletConnectRoutes(options: WalletConnectRoutesOptions): 
       if (!isIdentityContentEncoding(req.headers['content-encoding'])) {
         throw new WalletConnectError('unsupported-media-type', 415, 'Content-Encoding must be identity.');
       }
-      if (!isStrictFormUrlEncodedContentType(req.headers['content-type'])) {
+      if (!isStrictContentType(req.headers['content-type'], 'application/x-www-form-urlencoded')) {
         throw new WalletConnectError(
           'unsupported-media-type',
           415,

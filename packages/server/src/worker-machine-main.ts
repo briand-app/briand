@@ -29,6 +29,7 @@ export async function startWorkerMachineFromEnv(env: NodeJS.ProcessEnv = process
   server: WorkerMachineServer;
   baseUrl: string;
   flushState: () => Promise<void>;
+  stopStateSync: () => void;
 }> {
   const ownerDid = (env.ENBOX_OWNER_DID ?? '').trim();
   if (!ownerDid.startsWith('did:')) {
@@ -79,7 +80,7 @@ export async function startWorkerMachineFromEnv(env: NodeJS.ProcessEnv = process
     onPrepareSuspend: async () => {
       if (stateSync) {
         try {
-          await stateSync.flushNow();
+          await stateSync.flushNow({ skipIfUnchanged: true });
         } catch (err) {
           if (!(err instanceof StateSyncSupersededError)) throw err;
         }
@@ -98,23 +99,26 @@ export async function startWorkerMachineFromEnv(env: NodeJS.ProcessEnv = process
     port,
   });
   const baseUrl = await server.start();
+  const stopStateSync = () => {
+    stateSync?.stop();
+  };
   const flushState = async () => {
     if (!stateSync) return;
     stateSync.stop();
     try {
-      await stateSync.flushNow();
+      await stateSync.flushNow({ skipIfUnchanged: true });
     } catch (err) {
       if (!(err instanceof StateSyncSupersededError)) throw err;
     }
   };
-  return { runtime, server, baseUrl, flushState };
+  return { runtime, server, baseUrl, flushState, stopStateSync };
 }
 
 const isMainModule = typeof process.argv[1] === 'string' && import.meta.url === pathToFileURL(process.argv[1]).href;
 
 if (isMainModule) {
   startWorkerMachineFromEnv()
-    .then(({ server, baseUrl, runtime, flushState }) => {
+    .then(({ server, baseUrl, runtime, flushState, stopStateSync }) => {
       process.stdout.write(
         JSON.stringify({
           event: 'worker_machine_listening',
@@ -127,11 +131,17 @@ if (isMainModule) {
       const shutdown = async () => {
         if (stopping) return;
         stopping = true;
+        const deadline = setTimeout(() => process.exit(1), 35_000);
+        deadline.unref();
         try {
+          stopStateSync();
           await server.close();
           await flushState();
-        } finally {
+          clearTimeout(deadline);
           process.exit(0);
+        } catch {
+          clearTimeout(deadline);
+          process.exit(1);
         }
       };
       process.once('SIGINT', () => void shutdown());

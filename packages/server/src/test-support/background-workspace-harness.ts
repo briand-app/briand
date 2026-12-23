@@ -29,7 +29,6 @@ export function inferenceResult(content: string, overrides: Partial<InferenceRes
     reasoningDetails: [],
     usage: { ...DEFAULT_USAGE },
     durationMs: 1,
-    subagents: [],
     generationIds: [],
     finishReason: 'stop',
     toolRuns: [],

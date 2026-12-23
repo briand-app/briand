@@ -1,19 +1,6 @@
 import { type AttachmentRef, attachmentFilename } from '@briand/shared/attachments';
 import { FILES_PROTOCOL_URI } from '@briand/shared/files-protocol';
-import { isRecord } from '@briand/shared/record-schema';
 import { JobExecutionError, JobWaitError } from '../../background-job-runner.js';
-
-function captureMediaWait(ctx: ChatTurnContext, error: unknown, message: string) {
-  if (!(error instanceof JobWaitError)) throw error;
-  ctx.waits.push(error);
-  return {
-    result: {
-      status: error.status,
-      message,
-      ...(isRecord(error.result) ? error.result : {}),
-    },
-  };
-}
 import {
   GEOCODE_ATTRIBUTION,
   geocodePublicPlaces,
@@ -24,7 +11,7 @@ import { IMAGE_ASPECT_RATIOS, type ImageAspectRatio, ImageGenerationError } from
 import type { InferenceTool } from '../../inference.js';
 import { AttachmentAnalysisError } from '../../media-analysis.js';
 import { ANALYZABLE_ATTACHMENT_MIMES } from '../attachments.js';
-import { type ChatTurnContext, defineChatTool } from '../types.js';
+import { captureToolWait, type ChatTurnContext, defineChatTool } from '../types.js';
 
 const MAX_GENERATED_IMAGES_PER_TURN = 2;
 const MAX_ATTACHMENT_INSPECTIONS_PER_TURN = 4;
@@ -58,7 +45,8 @@ function buildGenerateImageTool(ctx: ChatTurnContext): InferenceTool {
     ['prompt'],
     async (args, toolContext) => {
       const generatedList = (ctx.state.generatedAttachments ??= []);
-      if (generatedList.length >= MAX_GENERATED_IMAGES_PER_TURN) {
+      const imageCount = ctx.state.generatedImageCount ?? 0;
+      if (imageCount >= MAX_GENERATED_IMAGES_PER_TURN) {
         return {
           result: {
             status: 'limit_reached',
@@ -100,7 +88,7 @@ function buildGenerateImageTool(ctx: ChatTurnContext): InferenceTool {
             ctx.context,
           );
         } catch (error) {
-          return captureMediaWait(ctx, error, 'Briand needs wallet access to read the referenced image.');
+          return captureToolWait(ctx, error, 'Briand needs wallet access to read the referenced image.');
         }
         if (!loaded.attachment?.data) {
           return {
@@ -116,7 +104,7 @@ function buildGenerateImageTool(ctx: ChatTurnContext): InferenceTool {
         };
       }
 
-      const genIndex = generatedList.length + 1;
+      const genIndex = imageCount + 1;
       ctx.noteStep(`image-${genIndex}`, 'Generating image', 'running', 'generating_image');
       let generated;
       try {
@@ -173,7 +161,7 @@ function buildGenerateImageTool(ctx: ChatTurnContext): InferenceTool {
         );
       } catch (error) {
         ctx.noteStep(`image-${genIndex}`, 'Waiting for wallet access', 'failed', 'answering');
-        return captureMediaWait(ctx, error, 'Briand needs wallet access to save the generated image.');
+        return captureToolWait(ctx, error, 'Briand needs wallet access to save the generated image.');
       }
       if (!written.attachmentRef) {
         ctx.noteStep(`image-${genIndex}`, 'Image save unconfirmed', 'failed', 'answering');
@@ -196,6 +184,7 @@ function buildGenerateImageTool(ctx: ChatTurnContext): InferenceTool {
         },
       };
       generatedList.push(ref);
+      ctx.state.generatedImageCount = genIndex;
       ctx.knownAttachments.set(ref.recordId, ref);
       ctx.noteStep(`image-${genIndex}`, 'Generated image', 'completed', 'answering');
       return {
@@ -282,7 +271,7 @@ function buildAttachmentInspectTool(ctx: ChatTurnContext): InferenceTool {
         );
       } catch (error) {
         ctx.noteStep(`inspect-${nextCount}`, 'Waiting for wallet access', 'failed', 'answering');
-        return captureMediaWait(ctx, error, 'Briand needs wallet access to inspect this attachment.');
+        return captureToolWait(ctx, error, 'Briand needs wallet access to inspect this attachment.');
       }
       if (!loaded.attachment) {
         ctx.noteStep(`inspect-${nextCount}`, 'Attachment unavailable', 'failed', 'answering');
@@ -442,7 +431,7 @@ function buildFilesSaveAttachmentTool(ctx: ChatTurnContext): InferenceTool {
           },
         };
       } catch (error) {
-        return captureMediaWait(ctx, error, 'Briand will save this file after wallet approval for Files.');
+        return captureToolWait(ctx, error, 'Briand will save this file after wallet approval for Files.');
       }
     },
   );

@@ -236,12 +236,8 @@ export function AppBuildCard({
         verification={s.verification}
         busy={s.busy}
         onConfirmHeldPublish={versionId => void s.publish(versionId)}
-        sharingVersion={s.sharingVersion}
-        shareUrl={s.shareUrl}
-        liveAppRecord={s.liveAppRecord}
-        shareSupportsDemo={s.shareSupportsDemo}
-        shareHasNewerDraft={s.shareHasNewerDraft}
-        onCloseShare={() => s.setSharingVersion(undefined)}
+        sharingApp={s.sharingApp}
+        onCloseShare={s.closeShare}
         editing={s.editing}
         editableApp={s.editableApp}
         appContext={s.build?.appContext}
@@ -284,7 +280,9 @@ export function CollectionApp({
   const recent = jobs.find(
     job =>
       job.kind === 'apps.build' &&
-      (messageId ? job.appContext?.messageId === messageId : job.appContext?.module === originModule),
+      (messageId
+        ? job.appContext?.messageId === messageId
+        : Boolean(originModule && job.appContext?.module === originModule)),
   );
   const id = accepted?.id ?? recent?.id ?? storedId;
   useEffect(() => {

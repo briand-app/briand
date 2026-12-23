@@ -30,6 +30,7 @@ export async function revokeToken(deps: TokenVerifyDeps, rawToken: string, _toke
   const refreshHash = hashToken(token);
   deps.storage.runImmediate(() => {
     deps.storage.pruneRevokedJtiStmt.run(nowSec);
+    deps.storage.pruneStaleRevokedFamilies(nowMs);
     const refreshRow = deps.storage.selectRefreshTokenStmt.get(refreshHash) as Record<string, unknown> | undefined;
     if (refreshRow) {
       deps.storage.revokeGrantFamilyInTx(String(refreshRow.grant_family_id), String(refreshRow.entry_id), nowIso);

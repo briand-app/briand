@@ -5,6 +5,7 @@ import { appBindingPaths, appModuleParentOptions, reachableAppPaths } from '@bri
 import { describeServicePurpose, PUBLIC_KEYLESS_SERVICES } from '@briand/shared/public-services';
 import { protocolPaths } from '@briand/shared/record-schema';
 import { APPS_PROTOCOL_URI } from '@briand/shared/workspace-protocol';
+import { AppDataSources } from './app-data-sources.js';
 import type { JobExecutionContext } from './background-job-runner.js';
 import type { BackgroundWorkspace } from './background-workspace.js';
 import type { InferenceProvider } from './inference.js';
@@ -134,7 +135,9 @@ test('generation and repair instructions expose normal web APIs, leaflet, lucide
     /basemap tiles/i,
   );
   assert.match(describeServicePurpose('https://a.tile.openstreetmap.fr/hot/10/280/425.png'), /basemap tiles/i);
-  assert.match(describeServicePurpose('https://tile.openstreetmap.org/10/280/425.png'), /basemap tiles/i);
+  assert.match(describeServicePurpose('https://covers.openlibrary.org/b/id/42-M.jpg'), /cover art/i);
+  assert.match(describeServicePurpose('https://fr.wikipedia.org/api/rest_v1/page/summary/Paris'), /wikipedia/i);
+  assert.equal(describeServicePurpose('https://tile.openstreetmap.org/10/280/425.png'), 'Fetch external public data');
   assert.match(
     describeServicePurpose(
       'https://geocode.arcgis.com/arcgis/rest/services/World/GeocodeServer/findAddressCandidates?SingleLine=Miami&f=json&forStorage=false',
@@ -1016,6 +1019,102 @@ test('Phase 3 conditional app prompt slices omit unused map/API bloat and preser
       recordedGenSystems[2],
       /server\.arcgisonline\.com/,
       'codegen retains Leaflet map slice during revision',
+    );
+  } finally {
+    await env.cleanup();
+  }
+});
+
+test('planning preserves owner-approved pendingPlan across transient source probe failures and ignores empty keys', async () => {
+  const STOCKS = findModule('stock-watchlists')!.bundle.definition.module;
+  const env = await createMicroAppTestEnv({
+    prefix: 'pending-plan-probe',
+    approveModules: ['stock-watchlists'],
+    secret: 'pending-plan-probe-secret-min-32-bytes!',
+  });
+  let planCalls = 0;
+  let probeCalls = 0;
+  const dataSources = new AppDataSources({
+    secret: 'pending-plan-datasource-secret-32-bytes!',
+    dnsLookup: async () => [{ address: '93.184.216.34', family: 4 }],
+    transport: async () => {
+      probeCalls += 1;
+      if (probeCalls === 1) {
+        throw new Error('Transient upstream 503 during first probe');
+      }
+      return {
+        body: JSON.stringify({ symbol: 'AAPL', price: 215.5 }),
+        contentType: 'application/json',
+        corsDirect: true,
+      };
+    },
+  });
+  const inference: InferenceProvider = {
+    model: 'test-pending-plan',
+    run: async () => {
+      planCalls += 1;
+      return reply(
+        JSON.stringify({
+          name: 'Quote Tracker',
+          description: 'Track stock quotes.',
+          dataSources: [
+            {
+              id: 'quotes',
+              label: 'Public Quote Feed',
+              purpose: 'Fetch latest stock quotes',
+              url: 'https://quotes.example.com/v1/{symbol}',
+              format: 'json',
+              parameters: {
+                symbol: { module: STOCKS, path: 'watchlist/stock', field: 'symbol', sample: 'AAPL' },
+              },
+            },
+          ],
+          workflow: {
+            outcome: 'Display saved stocks alongside latest quotes.',
+            interactions: [
+              {
+                description: 'Inspect watchlists and stocks.',
+                uses: [
+                  { module: STOCKS, path: 'watchlist', operation: 'read' },
+                  { module: STOCKS, path: 'watchlist/stock', operation: 'read' },
+                ],
+              },
+            ],
+          },
+        }),
+      );
+    },
+    generate: async () => reply(JSON.stringify(minimalAppSource(STOCKS, 'watchlist'))),
+  };
+  const workspace = env.createWorkspace({ inference, dataSources });
+  try {
+    workspace.start();
+    const job = workspace.submit(
+      env.owner,
+      'apps.build',
+      {
+        modules: [STOCKS],
+        writeModules: [],
+        request: 'Build a stock tracker using live quotes.',
+        publish: false,
+      },
+      'pending-plan-transient-probe',
+    );
+    await until(env.ledger, env.owner, job.id, 'waiting_review');
+    const paused = env.ledger.get(env.owner, job.id);
+    const sharingApprovals = (paused?.result as { sharingApprovals?: string[] })?.sharingApprovals ?? [];
+    assert.equal(sharingApprovals.length, 1);
+    assert.equal(planCalls, 1);
+
+    // Owner approves sharing consent. First probe throws a transient error; second probe succeeds.
+    // Because pendingPlan stays intact until finalizePlannedManifest checkpoints it, LLM planning is NOT called again!
+    env.ledger.answer(env.owner, job.id, 'Allow sharing.', true);
+    await until(env.ledger, env.owner, job.id, 'succeeded');
+    assert.equal(probeCalls, 2, 'probe should retry once after transient failure');
+    assert.equal(
+      planCalls,
+      1,
+      'LLM planning must NOT be re-invoked after transient probe failure on an owner-approved plan',
     );
   } finally {
     await env.cleanup();

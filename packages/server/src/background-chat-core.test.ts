@@ -2,7 +2,10 @@ import assert from 'node:assert/strict';
 import test from 'node:test';
 import type { BackgroundDataOperation } from '@briand/shared/background-data';
 import { BRIAND_PROTOCOL_URI } from '@briand/shared/briand-protocol';
+import { moduleDirectory } from '@briand/shared/module-directory';
+import { JobWaitError } from './background-job-runner.js';
 import {
+  combinedWait,
   describeAppBuildStatusForResume,
   isSimpleGeneralTurn,
   matchesPriorQueuedBuildIntent,
@@ -17,9 +20,11 @@ import { isDirectRecordRequest, isExplicitSaveRequest } from './record-requests.
 import {
   createStubInference,
   createWorkspaceTestEnv,
+  generateResult,
   inferenceResult,
   until,
 } from './test-support/background-workspace-harness.js';
+import { draftTurnPlan, isCompoundMultiStepRequest } from './turn-plan.js';
 
 test('public release requires an affirmative instruction about the app in this turn', () => {
   for (const text of [
@@ -611,4 +616,54 @@ test('assistant.turn caps INFERENCE_TIMEOUT retries at 2 attempts and reports JO
   } finally {
     await env.cleanup();
   }
+});
+
+test('P2 regressions: requestedAppChange negation/multi-verb handling, turn-plan word boundaries & unique IDs, and combinedWait bare renewal priority', async () => {
+  // 1. requestedAppChange false-negation & first-verb stop fixes
+  assert.equal(
+    requestedAppChange('Build an expense tracker app without making duplicate entries.', false, false),
+    true,
+  );
+  assert.equal(requestedAppChange("Create a budget app, don't make it cluttered.", false, false), true);
+  assert.equal(requestedAppChange('Show me my events and then build me an interactive calendar.', false, false), true);
+  assert.equal(requestedAppChange('Give me a quick overview and create a budget tracker.', false, false), true);
+  // True negations still return false
+  assert.equal(requestedAppChange('Save these without building an app.', false, false), false);
+  assert.equal(requestedAppChange("Don't create an app yet.", false, false), false);
+
+  // 2. turn-plan.ts unparenthesized \b fix ("sitemap" must not match "map"; "blog" must not match "log")
+  assert.equal(isCompoundMultiStepRequest('Find sitemap details and save them to my blog.'), false);
+  assert.equal(isCompoundMultiStepRequest('Find conference venues on a map and save them to my calendar.'), true);
+
+  // 3. turn-plan.ts duplicate step-2 ID collision fix
+  const stubInf = createStubInference({
+    model: 'plan-dup-id',
+    generate: async () =>
+      generateResult(
+        JSON.stringify({
+          summary: 'Research and save',
+          steps: [
+            { id: 'step-2', title: 'Look up details' },
+            { id: 'step-2', title: 'Save records' },
+            { id: 'step-2', title: 'Summarize findings' },
+          ],
+        }),
+      ),
+  });
+  const plan = await draftTurnPlan(stubInf, 'Find events and save them to my calendar.');
+  assert.equal(plan.steps.length, 3);
+  assert.equal(new Set(plan.steps.map(s => s.id)).size, 3, `step IDs must be unique: ${JSON.stringify(plan.steps)}`);
+
+  // 4. combinedWait returns bare renewal wait (no permissionRequest) even when ordered AFTER a module wait
+  const directory = moduleDirectory();
+  const billsUri = directory.find(item => item.bundle.id === 'bills')!.bundle.definition.module;
+  const moduleWait = new JobWaitError('waiting_permission', 'CAPTURE_MODULE_ACCESS_REQUIRED', 'Allow Bills.', {
+    permissionRequest: { modules: [billsUri], access: 'write' },
+  });
+  const bareRenewalWait = new JobWaitError(
+    'waiting_permission',
+    'BACKGROUND_PERMISSION_REQUIRED',
+    'Reconnect wallet access.',
+  );
+  assert.equal(combinedWait([moduleWait, bareRenewalWait], directory), bareRenewalWait);
 });

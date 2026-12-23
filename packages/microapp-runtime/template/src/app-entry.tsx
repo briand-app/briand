@@ -4,7 +4,13 @@ import { EnboxProvider, useEnboxConnection } from '@enbox/react';
 import type { ApplicationRuntime } from '@enbox/browser';
 import App from './App';
 import { createDemoApplication } from './demo-application';
-import { createLiveApplication, externalHostsOf, type AppBootData } from './runtime';
+import {
+  clearDecodedSnapshots,
+  createLiveApplication,
+  disposeValidatorWorker,
+  externalHostsOf,
+  type AppBootData,
+} from './runtime';
 
 declare const __APP_CUSTOM_WALLET_UI__: boolean | undefined;
 
@@ -197,6 +203,7 @@ function AppShell({ boot, container }: { boot: AppBootData; container: HTMLEleme
     const refreshBtn = el('runtime-refresh');
     const onRefresh = () => {
       setDockOpen(false);
+      setRenderError(undefined);
       setRemountKey(k => k + 1);
     };
     refreshBtn?.addEventListener('click', onRefresh);
@@ -390,6 +397,8 @@ export function mountEnboxApp(
     unmount() {
       root.unmount();
       if (activeRoot === root) activeRoot = undefined;
+      clearDecodedSnapshots();
+      disposeValidatorWorker();
       void application.dispose().catch(() => {});
     },
   };

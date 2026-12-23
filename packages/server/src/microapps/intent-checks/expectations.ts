@@ -107,14 +107,15 @@ export async function evaluateExpectation(
 
   if (exp.kind === 'text_absent') {
     const needle = exp.text.toLowerCase();
-    const snap = await collectWorkspaceSnapshot(page);
-    if (snap.text.toLowerCase().includes(needle)) {
-      return {
-        kind: 'assertion_failed',
-        detail: `Expected text "${exp.text}" to disappear or stay absent, but it is still visible in #app.`,
-      };
+    for (let attempt = 0; attempt < 6; attempt++) {
+      const snap = await collectWorkspaceSnapshot(page);
+      if (!snap.text.toLowerCase().includes(needle)) return undefined;
+      if (attempt < 5) await page.waitForTimeout(200);
     }
-    return undefined;
+    return {
+      kind: 'assertion_failed',
+      detail: `Expected text "${exp.text}" to disappear or stay absent, but it is still visible in #app.`,
+    };
   }
 
   if (exp.kind === 'element_visible') {

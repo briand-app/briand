@@ -2,37 +2,129 @@ import { defineModule, type RecordCodec, type TypedModule } from '@enbox/browser
 import { normalizeRecordForSchema, prepareForwardCompatiblePatch, validateBriandRefs } from './record-normalize';
 import type { AppBootData, AppModuleBundle } from './runtime-types';
 
-/** Run the compiled standalone Ajv validator in its dedicated Web Worker. */
-export async function validateRecordWithWorker(moduleUri: string, path: string, data: unknown): Promise<void> {
+let sharedValidator: Worker | undefined;
+let sharedValidatorUrl: string | undefined;
+let validatorQueue: Promise<void> = Promise.resolve();
+let abortInFlightValidation: (() => void) | undefined;
+
+/** Terminate the lazily reused schema validator Worker (e.g. on dispose/disconnect or worker error). */
+export function disposeValidatorWorker(): void {
+  const abort = abortInFlightValidation;
+  abortInFlightValidation = undefined;
+  const worker = sharedValidator;
+  sharedValidator = undefined;
+  sharedValidatorUrl = undefined;
+  if (worker) {
+    try {
+      worker.terminate();
+    } catch {
+      /* ignore */
+    }
+  }
+  abort?.();
+}
+
+function getValidatorWorker(): Worker {
   const customValidatorUrl = (globalThis as { __BRIAND_VALIDATOR_URL__?: string }).__BRIAND_VALIDATOR_URL__;
-  const validator = new Worker(customValidatorUrl || new URL('./validator.js', location.href));
-  try {
+  const url = customValidatorUrl || new URL('./validator.js', location.href).href;
+  if (sharedValidator && sharedValidatorUrl !== url) {
+    disposeValidatorWorker();
+  }
+  if (!sharedValidator) {
+    sharedValidator = new Worker(url);
+    sharedValidatorUrl = url;
+  }
+  return sharedValidator;
+}
+
+/** Run the compiled standalone Ajv validator in its lazily reused Web Worker. */
+export function validateRecordWithWorker(moduleUri: string, path: string, data: unknown): Promise<void> {
+  const run = async (): Promise<void> => {
+    const validator = getValidatorWorker();
     await new Promise<void>((resolve, reject) => {
+      let settled = false;
+      const cleanup = () => {
+        clearTimeout(timeout);
+        if (abortInFlightValidation === onDispose) abortInFlightValidation = undefined;
+        validator.onmessage = null;
+        validator.onerror = null;
+      };
+      const failAndReset = (err: Error) => {
+        if (settled) return;
+        settled = true;
+        cleanup();
+        if (sharedValidator === validator) {
+          disposeValidatorWorker();
+        } else {
+          try {
+            validator.terminate();
+          } catch {
+            /* ignore */
+          }
+        }
+        reject(err);
+      };
+      const onDispose = () => {
+        if (settled) return;
+        settled = true;
+        cleanup();
+        reject(new Error('Record validation was cancelled.'));
+      };
+      abortInFlightValidation = onDispose;
       const timeout = setTimeout(() => {
-        validator.terminate();
-        reject(new Error('Record validation timed out.'));
+        failAndReset(new Error('Record validation timed out.'));
       }, 1500);
       validator.onmessage = event => {
-        clearTimeout(timeout);
-        event.data?.valid
-          ? resolve()
-          : reject(new Error(event.data?.errors?.join('; ') || 'The record does not match its module.'));
+        if (settled) return;
+        settled = true;
+        cleanup();
+        if (event.data?.valid) resolve();
+        else reject(new Error(event.data?.errors?.join('; ') || 'The record does not match its module.'));
       };
       validator.onerror = () => {
-        clearTimeout(timeout);
-        reject(new Error('Record validation failed.'));
+        failAndReset(new Error('Record validation failed.'));
       };
-      validator.postMessage({ module: moduleUri, path, data });
+      try {
+        validator.postMessage({ module: moduleUri, path, data });
+      } catch {
+        failAndReset(new Error('Record validation failed.'));
+      }
     });
-  } finally {
-    validator.terminate();
+  };
+  const next = validatorQueue.then(run, run);
+  validatorQueue = next.catch(() => {});
+  return next;
+}
+
+// Track the last decoded snapshot per recordId (bounded LRU) so forward-compatible `patch`
+// preserves untouched unknown fields added by newer additive in-place module upgrades.
+const MAX_DECODED_SNAPSHOTS = 2000;
+const decodedSnapshots = new Map<string, Record<string, unknown>>();
+const snapshotCacheKey = (moduleUri: string, path: string, recordId: string) => `${moduleUri}#${path}#${recordId}`;
+
+function setDecodedSnapshot(key: string, value: Record<string, unknown>): void {
+  if (decodedSnapshots.has(key)) decodedSnapshots.delete(key);
+  decodedSnapshots.set(key, value);
+  while (decodedSnapshots.size > MAX_DECODED_SNAPSHOTS) {
+    const oldestKey = decodedSnapshots.keys().next().value;
+    if (oldestKey === undefined) break;
+    decodedSnapshots.delete(oldestKey);
   }
 }
 
-// Track the last decoded snapshot per recordId so forward-compatible `patch` preserves
-// untouched unknown fields added by newer additive in-place module upgrades.
-const decodedSnapshots = new Map<string, Record<string, unknown>>();
-const snapshotCacheKey = (moduleUri: string, path: string, recordId: string) => `${moduleUri}#${path}#${recordId}`;
+function getDecodedSnapshot(key: string): Record<string, unknown> | undefined {
+  const value = decodedSnapshots.get(key);
+  if (value !== undefined) {
+    decodedSnapshots.delete(key);
+    decodedSnapshots.set(key, value);
+  }
+  return value;
+}
+
+/** Clear cached decoded record snapshots (called on wallet disconnect/dispose). */
+export function clearDecodedSnapshots(): void {
+  decodedSnapshots.clear();
+}
 
 export function buildTypedModulesMap(boot: AppBootData, getEnbox: () => any): Map<string, TypedModule<any, any>> {
   const built = new Map<string, TypedModule<any, any>>();
@@ -72,7 +164,7 @@ export function buildTypedModulesMap(boot: AppBootData, getEnbox: () => any): Ma
             let toValidate: Record<string, unknown>;
             let toWrite: Record<string, unknown>;
             if (context?.recordId) {
-              const prior = decodedSnapshots.get(snapshotCacheKey(uri, modulePath, context.recordId)) ?? {};
+              const prior = getDecodedSnapshot(snapshotCacheKey(uri, modulePath, context.recordId)) ?? {};
               const prepared = prepareForwardCompatiblePatch(prior, rawObj, schema, bundle.schemas, {
                 mode: 'replace',
               });
@@ -138,7 +230,7 @@ export function buildTypedModulesMap(boot: AppBootData, getEnbox: () => any): Ma
               throw new Error('A saved record has an unsupported format.');
             }
             if (context?.recordId) {
-              decodedSnapshots.set(
+              setDecodedSnapshot(
                 snapshotCacheKey(uri, modulePath, context.recordId),
                 structuredClone(parsed as Record<string, unknown>),
               );
