@@ -224,6 +224,7 @@ export interface CandidateExecutionContext {
   worker(): Promise<BackgroundDataResult>;
   getReviewRecord(reviewId: string): Promise<BackgroundDataRecord | undefined>;
   collection(candidate: CaptureCandidate, shared: boolean): Promise<BackgroundDataRecord[]>;
+  invalidateCollection(module?: string, path?: string, parentContextId?: string): void;
   validate: typeof validateImportedSchema;
 }
 

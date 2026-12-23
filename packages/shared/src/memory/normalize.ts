@@ -147,7 +147,7 @@ export function normalizeMemoryRecord<T extends MemoryRecord>(record: T): Normal
     ? (record.archiveReason as MemoryArchiveReason)
     : undefined;
 
-  return {
+  const normalized: NormalizedMemoryRecord<T> = {
     ...record,
     kind: resolvedKind,
     status: resolvedStatus,
@@ -157,8 +157,10 @@ export function normalizeMemoryRecord<T extends MemoryRecord>(record: T): Normal
     ...(keywords ? { keywords } : { keywords: undefined }),
     ...(salience !== undefined ? { salience } : { salience: undefined }),
     ...(archiveReason ? { archiveReason } : { archiveReason: undefined }),
-    ...(validProvenance ? { provenance: validProvenance } : {}),
+    provenance: validProvenance,
   };
+  if (!validProvenance) delete normalized.provenance;
+  return normalized;
 }
 
 /** Promotes a memory's review status to `'confirmed'` without mutating its immutable `originClass`. */

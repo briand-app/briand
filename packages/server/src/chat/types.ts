@@ -78,6 +78,14 @@ export interface QueuedAppEntry {
   buildJobId?: string;
 }
 
+export interface ChatNotebookWriteEntry {
+  mode: 'create' | 'append' | 'replace';
+  pageContextId: string;
+  title?: string;
+  pass: number;
+  result: Record<string, unknown>;
+}
+
 export interface ChatCheckpoint {
   conversation?: StoredChatRecord;
   userMessage?: StoredChatRecord;
@@ -101,6 +109,8 @@ export interface ChatCheckpoint {
   /** True once a pass has paused for owner review/permission so resume skips redundant research even if draft is empty. */
   resumedFromWait?: boolean;
   saves?: Record<string, ChatSaveEntry>;
+  /** Completed notebook writes in this turn, used to prevent duplicate appends/creates on resumed passes. */
+  notebookWrites?: Record<string, ChatNotebookWriteEntry>;
   postTurnMemoryDone?: boolean;
   recentContext?: Array<{ role: 'user' | 'assistant'; content: string }>;
   passes?: TurnPassTrace[];
@@ -133,7 +143,10 @@ export type ChatStepNotifier = (
 export type ChatSaveRecordsFn = (
   key: string,
   candidates?: CaptureInput['candidates'],
-  runOpts?: Pick<CaptureRunOptions, 'preVetted' | 'directRequest' | 'requireReview'>,
+  runOpts?: Pick<CaptureRunOptions, 'preVetted' | 'directRequest' | 'requireReview'> & {
+    /** Keep `state.saves[key]` on non-wait errors when resuming an already-persisted save entry. */
+    preserveOnError?: boolean;
+  },
 ) => Promise<JobOutcome>;
 
 /** Shared mutable turn-pass context replacing the closure inside `BackgroundChatService.run()`. */

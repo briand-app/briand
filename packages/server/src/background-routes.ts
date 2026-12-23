@@ -102,6 +102,7 @@ export function createBackgroundRouter(options: {
   // One long-lived stream per tab announcing which topics changed (see ChangeFeed).
   router.get('/stream', (req, res) => {
     const id = owner(req);
+    if (res.closed || res.destroyed || res.writableEnded) return;
     const stillAuthorized = async () => (await options.auth.requireManagement(req)) === id;
     if (!options.changes?.open(id, res, stillAuthorized))
       throw new TurnError(503, 'Live updates are unavailable. Reload to retry.');

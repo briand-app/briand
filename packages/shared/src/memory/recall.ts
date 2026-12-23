@@ -1,10 +1,8 @@
 import { detectCredentialLeak } from './credentials.js';
 import {
   isActiveMemory,
-  isMemoryRecord,
   isTemporallyActive,
   memoryDate,
-  normalizeMemoryRecord,
   normalizeMemoryText,
   normalizeSlotKey,
   resolveMemorySet,
@@ -39,7 +37,7 @@ function stemWord(word: string): string {
 export function detectSlotConflicts<T extends MemoryRecord>(
   records: readonly T[],
   filterSlotKey?: string,
-  options?: { alreadyResolved?: boolean },
+  options?: { alreadyResolved?: boolean; nowIso?: string },
 ): MemorySlotConflict<T>[] {
   const resolved = options?.alreadyResolved
     ? (records as readonly NormalizedMemoryRecord<T>[])
@@ -49,9 +47,11 @@ export function detectSlotConflicts<T extends MemoryRecord>(
 
   for (const item of resolved) {
     if (!isActiveMemory(item)) continue;
+    if (!isTemporallyActive(item, options?.nowIso)) continue;
     if (item.status === 'unreviewed') continue;
     if (!item.slotKey) continue;
     if (targetSlot && item.slotKey !== targetSlot) continue;
+    if (detectCredentialLeak(item.content).leaked) continue;
     let group = bySlot.get(item.slotKey);
     if (!group) bySlot.set(item.slotKey, (group = []));
     group.push(item);
@@ -76,8 +76,10 @@ function surfaceWithRelevantConflicts<T extends MemoryRecord>(
   ranked: ReadonlyArray<{ memory: NormalizedMemoryRecord<T> }>,
   boundedLimit: number,
   allowedIds?: ReadonlyMap<string, NormalizedMemoryRecord<T>>,
+  nowIso?: string,
 ): RecallMemoriesResult<T> {
-  const allConflicts = detectSlotConflicts(resolved, undefined, { alreadyResolved: true });
+  const eligible = allowedIds ? resolved.filter(item => allowedIds.has(item.id)) : resolved;
+  const allConflicts = detectSlotConflicts(eligible, undefined, { alreadyResolved: true, nowIso });
   const matchedSlots = new Set(ranked.map(item => item.memory.slotKey).filter((s): s is string => !!s));
   const relevantConflicts = allConflicts.filter(conflict => matchedSlots.has(conflict.slotKey));
 
@@ -121,14 +123,24 @@ export function recallMemoriesDetailed<T extends MemoryRecord>(
   if (boundedLimit === 0) {
     return { memories: [], conflict: false, conflicts: [] };
   }
-  const sourceMemories =
-    options?.confirmedOnly && !options.alreadyResolved
-      ? memories.filter(item => isMemoryRecord(item) && normalizeMemoryRecord(item).status === 'confirmed')
-      : memories;
+  // Resolve full supersession chains BEFORE filtering to confirmedOnly so intermediate
+  // superseded nodes in multi-hop chains (A(stale confirmed) <- B(superseded) <- C(confirmed))
+  // are never dropped and stale A is never resurrected.
   const resolvedBase = options?.alreadyResolved
-    ? (sourceMemories as readonly NormalizedMemoryRecord<T>[])
-    : resolveMemorySet(sourceMemories);
+    ? (memories as readonly NormalizedMemoryRecord<T>[])
+    : resolveMemorySet(memories);
   const resolved = options?.confirmedOnly ? resolvedBase.filter(memory => memory.status === 'confirmed') : resolvedBase;
+  const allowedIds = new Map<string, NormalizedMemoryRecord<T>>();
+  for (const memory of resolved) {
+    if (
+      isActiveMemory(memory) &&
+      isTemporallyActive(memory, options?.nowIso) &&
+      (!options?.confirmedOnly || memory.status === 'confirmed') &&
+      !detectCredentialLeak(memory.content).leaked
+    ) {
+      allowedIds.set(memory.id, memory);
+    }
+  }
   const terms = new Set(words(query));
   const termStems = new Set([...terms].map(stemWord));
   const generalRecall = /\b(remember|know)\b.{0,30}\b(me|myself|about me)\b/i.test(query);
@@ -137,13 +149,7 @@ export function recallMemoriesDetailed<T extends MemoryRecord>(
 
   const scored = resolved
     .map((memory, index) => {
-      if (!isActiveMemory(memory) || !isTemporallyActive(memory, options?.nowIso)) {
-        return { memory, score: 0, index };
-      }
-      if (options?.confirmedOnly && memory.status !== 'confirmed') {
-        return { memory, score: 0, index };
-      }
-      if (detectCredentialLeak(memory.content).leaked) {
+      if (!allowedIds.has(memory.id)) {
         return { memory, score: 0, index };
       }
       const tokens = new Set(words(memory.content));
@@ -204,7 +210,7 @@ export function recallMemoriesDetailed<T extends MemoryRecord>(
         a.index - b.index,
     );
 
-  return surfaceWithRelevantConflicts(resolved, scored, boundedLimit);
+  return surfaceWithRelevantConflicts(resolved, scored, boundedLimit, allowedIds, options?.nowIso);
 }
 
 /** Selects a compact, deduplicated core brief of durable profile, constraint, and preference memories. */
@@ -304,7 +310,7 @@ export function fuseRecallRankings<T extends MemoryRecord>(
         a.memory.id.localeCompare(b.memory.id),
     );
 
-  return surfaceWithRelevantConflicts(resolved, ranked, boundedLimit, byId);
+  return surfaceWithRelevantConflicts(resolved, ranked, boundedLimit, byId, options?.nowIso);
 }
 
 /** Lexical recall keeps the source records, rather than creating unsupported summaries. */

@@ -134,4 +134,22 @@ test('renderOAuthUpgradeConfirmHtml renders zero scripts, clear what-is-changing
   });
   assert.match(errHtml, /<details class="advanced-box" id="advanced-permissions" open>/);
   assert.match(errHtml, /No new permissions requested/);
+
+  const csrfAuthHtml = renderOAuthAuthorizeHtml({
+    ...BASE_AUTHORIZE,
+    consentCsrf: 'csrf-token-val-1234567890',
+  });
+  assert.match(csrfAuthHtml, /<input type="hidden" name="consent_csrf" value="csrf-token-val-1234567890" \/>/);
+  assert.match(csrfAuthHtml, /var consentCsrf = "csrf-token-val-1234567890";/);
+
+  const csrfUpgradeHtml = renderOAuthUpgradeConfirmHtml({
+    transactionId: 'wtx_upg',
+    displayName: 'Claude',
+    confirmToken: 'tok-xyz',
+    consentCsrf: 'csrf-token-val-1234567890',
+    existingScopes: ['memory:read'],
+    requestedScopes: ['module:read'],
+    existingMemoryScopes: ['fact'],
+  });
+  assert.match(csrfUpgradeHtml, /<input type="hidden" name="consent_csrf" value="csrf-token-val-1234567890" \/>/);
 });

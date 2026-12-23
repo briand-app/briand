@@ -1,6 +1,6 @@
 import { BriandProtocol } from '@briand/shared/briand-protocol';
 import { computePurgePreview, type PurgePreviewPlan } from '@briand/shared/purge-plan';
-import { backgroundApi } from './background-client';
+import { gatewayApi } from './approval-service';
 import { browserData } from './enbox-client';
 import { markBrowserIndexDirty } from './index-data';
 import { LocalMemoryIndex } from './memory-index';
@@ -67,30 +67,39 @@ export async function executeCleanForget(plan: PurgePreviewPlan, expectedOwner?:
     index?.close();
   }
 
-  // 3. Scrub server-side job and background DWN state
+  // 3. Scrub server-side job and background DWN state (pinned to owner so a mid-forget switch cannot target another account)
   try {
-    await backgroundApi('/forget', {
-      method: 'POST',
-      body: JSON.stringify({
-        purgeRecordId: tombstone.purgeId,
-        targetType: plan.target.type,
-        targetId: plan.target.id,
-        recordIds: [...plan.allMemoryIds, ...plan.messageIds],
-        memoryIds: plan.allMemoryIds,
-        messageIds: plan.messageIds,
-        runIds: plan.runIds,
-        indexSourceIds: plan.indexSourceIds,
-        ...(plan.target.type === 'conversation' ? { conversationIds: [plan.target.id] } : {}),
-      }),
-    });
+    await gatewayApi(
+      '/background/forget',
+      {
+        method: 'POST',
+        body: JSON.stringify({
+          purgeRecordId: tombstone.purgeId,
+          targetType: plan.target.type,
+          targetId: plan.target.id,
+          recordIds: [...plan.allMemoryIds, ...plan.messageIds],
+          memoryIds: plan.allMemoryIds,
+          messageIds: plan.messageIds,
+          runIds: plan.runIds,
+          indexSourceIds: plan.indexSourceIds,
+          ...(plan.target.type === 'conversation' ? { conversationIds: [plan.target.id] } : {}),
+        }),
+      },
+      {
+        expectedOwner: owner,
+        timeoutMs: 240_000,
+        friendlyNetworkError: true,
+        requireConnectedPhase: false,
+      },
+    );
   } catch {
     /* Local DWN erasure still completes if the background service is offline. */
   }
 
   // 4. Delete derived memories and the primary target from the user's DWN
-  await Promise.allSettled(plan.derivedMemoryIds.map(derivedId => browserData.forgetMemory(derivedId)));
+  await Promise.allSettled(plan.derivedMemoryIds.map(derivedId => browserData.forgetMemory(derivedId, owner)));
   if (plan.target.type === 'memory') {
-    await browserData.forgetMemory(plan.target.id);
+    await browserData.forgetMemory(plan.target.id, owner);
   } else {
     await browserData.deleteConversation(plan.target.id, owner);
   }

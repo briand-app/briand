@@ -1,4 +1,6 @@
 import assert from 'node:assert/strict';
+import { createHash } from 'node:crypto';
+import { join } from 'node:path';
 import test from 'node:test';
 import type { AppArtifact } from '@briand/shared/app-artifacts';
 import { findModule } from '@briand/shared/module-directory';
@@ -9,9 +11,12 @@ import { detectAppPromptCapabilities, planningModule, validateAppWorkflow } from
 import { MicroAppService } from './microapps/index.js';
 import {
   createMicroAppTestEnv,
+  createMockR2Publisher,
+  minimalAppSource,
   minimalAppTsx,
   parsePlanningPayload,
   reply,
+  testInferenceModels,
   until,
 } from './test-support/microapp-test-harness.js';
 
@@ -720,6 +725,225 @@ test('PR #23 regressions: delete-only revisions, implicit files/v1 diff, singula
       assert.equal(autoMods.find(m => m.module === uri)?.paths[0].operations.includes('delete'), true);
     }
   } finally {
+    await env.cleanup();
+  }
+});
+
+test('applyPostVerifySteerings passes steering diagnostics to rebuild without dropping them or leaking stale prior build errors', async () => {
+  const EVENTS = findModule('events')!.bundle.definition.module;
+  const env = await createMicroAppTestEnv({
+    prefix: 'steering-diag',
+    approveModules: ['events'],
+    capturePreviews: false,
+    secret: 'steering-diag-regression-secret-32-bytes!',
+  });
+
+  const observedRepairDiagnostics: Array<string | undefined> = [];
+  let genAttempt = 0;
+  let queuedSteering = false;
+  let activeJobId = '';
+
+  const inference: InferenceProvider = {
+    model: 'test-steering-diag',
+    models: testInferenceModels(),
+    run: async () =>
+      reply(
+        JSON.stringify({
+          name: 'Event Radar',
+          description: 'Track upcoming events.',
+          dataSources: [],
+          workflow: {
+            outcome: 'View events.',
+            interactions: [
+              { description: 'List events.', uses: [{ module: EVENTS, path: 'event', operation: 'read' }] },
+            ],
+          },
+        }),
+      ),
+    generate: async input => {
+      genAttempt += 1;
+      const parsedPrompt = JSON.parse(input.prompt) as { repairDiagnostics?: string };
+      observedRepairDiagnostics.push(parsedPrompt.repairDiagnostics);
+      if (genAttempt === 1) {
+        // Attempt 1 intentionally fails build check so stale compile errors populate `errors` / `repairDiagnostics`.
+        return reply(
+          JSON.stringify({
+            tsx: `import React from 'react'; export default function App() { return <main>{nonExistentSymbol}</main>; }`,
+            css: 'main{padding:12px}',
+          }),
+        );
+      }
+      if (genAttempt === 2) {
+        // Attempt 2 fixes the compile error. Enqueue a live user steering note BEFORE verification finishes so
+        // `applyPostVerifySteerings` picks it up right after `buildAndVerifyArtifact` passes.
+        if (!queuedSteering && activeJobId) {
+          queuedSteering = true;
+          env.ledger.addSteering(env.owner, activeJobId, 'Add a high-contrast summary banner at the top.');
+        }
+        return reply(JSON.stringify(minimalAppSource(EVENTS, 'event', { heading: 'Clean Build V1' })));
+      }
+      // Attempt 3: steered rebuild
+      return reply(JSON.stringify(minimalAppSource(EVENTS, 'event', { heading: 'Steered High-Contrast Banner' })));
+    },
+  };
+
+  const workspace = env.createWorkspace({ inference });
+  try {
+    workspace.start();
+    const job = workspace.submit(
+      env.owner,
+      'apps.build',
+      { modules: [EVENTS], writeModules: [], publish: false, request: 'Show my upcoming events.' },
+      'steering-diag-job-1',
+    );
+    activeJobId = job.id;
+    await until(env.ledger, env.owner, job.id, 'succeeded');
+
+    assert.equal(genAttempt, 3, 'Expected initial failing build + repaired build + steered rebuild');
+    assert.equal(observedRepairDiagnostics[0], undefined, 'Initial attempt has no repair diagnostics');
+    assert.match(
+      observedRepairDiagnostics[1] ?? '',
+      /nonExistentSymbol/,
+      'Second attempt receives compile error from attempt 1',
+    );
+    assert.match(
+      observedRepairDiagnostics[2] ?? '',
+      /Apply these live user steering instructions[\s\S]*Add a high-contrast summary banner at the top\./,
+      'Steered rebuild MUST receive steering instructions in repairDiagnostics',
+    );
+    assert.doesNotMatch(
+      observedRepairDiagnostics[2] ?? '',
+      /nonExistentSymbol/,
+      'Steered rebuild MUST NOT receive stale prior compile errors',
+    );
+  } finally {
+    await env.cleanup();
+  }
+});
+
+test('MicroAppService reads authoritative DWN app record (not 5-min listed cache) for publish expectedPublishedVersion CAS and revision builds', async () => {
+  const STOCKS = findModule('stock-watchlists')!.bundle.definition.module;
+  const env = await createMicroAppTestEnv({
+    prefix: 'auth-app-cas',
+    capturePreviews: false,
+    secret: 'auth-app-cas-regression-secret-32-bytes!',
+  });
+
+  let r2PutCalls = 0;
+  const mockR2 = createMockR2Publisher({
+    path: join(env.f.dir, 'auth-app-cas-r2.sqlite'),
+    ownershipSecret: 'auth-app-cas-r2-secret-min-32-bytes!',
+    onBeforePut: async () => {
+      r2PutCalls += 1;
+    },
+  });
+
+  let buildNum = 0;
+  let observedRevisionPrevDescription: string | undefined;
+  const inference: InferenceProvider = {
+    model: 'test-auth-cas',
+    models: testInferenceModels(),
+    run: async input => {
+      buildNum += 1;
+      const payload = parsePlanningPayload(input.messages);
+      if (payload.previousApp) {
+        observedRevisionPrevDescription = payload.previousApp.description;
+      }
+      return reply(
+        JSON.stringify({
+          name: `Auth CAS App V${buildNum}`,
+          description: `Description V${buildNum}`,
+          dataSources: [],
+          workflow: {
+            outcome: 'View watchlist.',
+            interactions: [
+              { description: 'List watchlist.', uses: [{ module: STOCKS, path: 'watchlist', operation: 'read' }] },
+            ],
+          },
+        }),
+      );
+    },
+    generate: async () => reply(JSON.stringify(minimalAppSource(STOCKS, 'watchlist', { heading: `CAS V${buildNum}` }))),
+  };
+
+  const workspace = env.createWorkspace({ inference, publisher: mockR2.publisher });
+  try {
+    workspace.start();
+
+    // 1. Build & publish v1 cleanly.
+    const b1 = workspace.submit(
+      env.owner,
+      'apps.build',
+      { modules: [STOCKS], writeModules: [], publish: false },
+      'cas-b1',
+    );
+    await until(env.ledger, env.owner, b1.id, 'succeeded');
+    const appId = (env.ledger.get(env.owner, b1.id).result as any).app.appId as string;
+    const v1Id = (env.ledger.get(env.owner, b1.id).result as any).versionId as string;
+
+    const p1 = workspace.submit(env.owner, 'apps.publish', { appId, versionId: v1Id }, 'cas-p1');
+    await until(env.ledger, env.owner, p1.id, 'succeeded');
+    assert.equal(r2PutCalls, 1);
+
+    // 2. Warm the 5-min in-memory listing cache so workspace.apps(owner) caches publishedVersion === v1Id.
+    const cachedBefore = (await workspace.apps(env.owner)).apps.find(a => a.appId === appId);
+    assert.equal(cachedBefore?.publishedVersion, v1Id);
+
+    // 3. Simulate an out-of-band DWN update (e.g. another device/instance) that changes publishedVersion & description
+    //    directly in DWN WITHOUT updating CaptureService's in-memory listing cache!
+    const existingRows = await workspace.capture.records(env.owner, APPS_PROTOCOL_URI, 'app');
+    const liveRow = existingRows.find(r => r.data?.appId === appId)!;
+    assert.ok(liveRow);
+    const outOfBandUpdated = {
+      ...liveRow.data,
+      publishedVersion: 'v-external-device-v2',
+      description: 'Authoritative Out-Of-Band Description',
+      updatedAt: new Date(Date.now() + 10_000).toISOString(),
+    };
+    const commitRes = await workspace.data(env.owner, {
+      operation: 'commit',
+      module: APPS_PROTOCOL_URI,
+      path: 'app',
+      operationId: 'out-of-band-dwn-update',
+      recordId: liveRow.id,
+      expectedDataCid: liveRow.dataCid,
+      data: outOfBandUpdated,
+      tags: { key: createHash('sha256').update(appId).digest('hex') },
+    });
+    assert.ok(commitRes && 'recordId' in commitRes && commitRes.recordId);
+
+    // Confirm the 5-min cache is STILL stale (still reports v1Id and old description)!
+    const staleCached = (await workspace.apps(env.owner)).apps.find(a => a.appId === appId);
+    assert.equal(staleCached?.publishedVersion, v1Id, 'In-memory listed cache must still be stale for this test');
+
+    // 4. Publishing with expectedPublishedVersion: v1Id (matching stale cache, NOT authoritative DWN)
+    //    MUST fail with STALE_PUBLISHED_VERSION BEFORE any R2 upload occurs!
+    const stalePublishJob = workspace.submit(
+      env.owner,
+      'apps.publish',
+      { appId, versionId: v1Id, expectedPublishedVersion: v1Id },
+      'cas-stale-publish',
+    );
+    await until(env.ledger, env.owner, stalePublishJob.id, 'failed');
+    const failedJob = env.ledger.get(env.owner, stalePublishJob.id);
+    assert.equal(failedJob.error?.code, 'STALE_PUBLISHED_VERSION');
+    assert.equal(r2PutCalls, 1, 'Stale CAS MUST reject before any R2 upload occurs');
+
+    // 5. Revising the app MUST also load the authoritative DWN app record (seeing out-of-band description, not stale cache)!
+    const revJob = workspace.submit(
+      env.owner,
+      'apps.build',
+      { appId, modules: [STOCKS], writeModules: [], publish: false, request: 'Polish colors.' },
+      'cas-revise-authoritative',
+    );
+    await until(env.ledger, env.owner, revJob.id, 'succeeded');
+    assert.equal(
+      observedRevisionPrevDescription,
+      'Authoritative Out-Of-Band Description',
+      'Revision build must read authoritative DWN app record rather than stale listed cache',
+    );
+  } finally {
+    mockR2.close();
     await env.cleanup();
   }
 });

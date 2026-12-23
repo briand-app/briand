@@ -181,10 +181,27 @@ test('strict CORS allows configured APP_ORIGIN preflight while rejecting wildcar
       });
       assert.equal(preflight.status, 204);
       assert.equal(preflight.headers.get('access-control-allow-origin'), approved);
-      assert.equal(preflight.headers.get('access-control-allow-methods'), 'GET, POST, PATCH, DELETE, OPTIONS');
+      assert.equal(preflight.headers.get('access-control-allow-methods'), 'GET, POST, PUT, PATCH, DELETE, OPTIONS');
       assert.equal(preflight.headers.get('access-control-allow-headers'), 'Content-Type, Authorization, X-Enbox-Owner');
       assert.equal(preflight.headers.get('access-control-max-age'), '600');
       assert.equal(preflight.headers.get('vary'), 'Origin');
+
+      for (const putPath of ['/api/background/memory/dream/schedule', '/api/background/push/preferences']) {
+        const putPreflight = await fetch(h.url + putPath, {
+          method: 'OPTIONS',
+          headers: {
+            origin: approved,
+            'access-control-request-method': 'PUT',
+            'access-control-request-headers': 'content-type, authorization, x-enbox-owner',
+          },
+        });
+        assert.equal(putPreflight.status, 204, putPath);
+        assert.equal(putPreflight.headers.get('access-control-allow-origin'), approved);
+        assert.ok(
+          (putPreflight.headers.get('access-control-allow-methods') ?? '').split(/,\s*/).includes('PUT'),
+          `PUT must be allowed in CORS preflight for ${putPath}`,
+        );
+      }
 
       const healthCors = await fetch(h.url + '/healthz', { headers: { origin: approved } });
       assert.equal(healthCors.status, 200);

@@ -1,4 +1,5 @@
 import type { ConnectorRegistrationEntry } from '@briand/shared/capability-contract';
+import { FILES_PROTOCOL_URI } from '@briand/shared/files-protocol';
 import { captureDescriptors, captureReadablePaths, PROFILE_PROTOCOL_URI } from '@briand/shared/module-directory';
 import type { ProtocolBundle } from '@briand/shared/record-schema';
 import { parseTemporalBound, type RecordSortOrder } from '@briand/shared/record-temporal';
@@ -92,7 +93,7 @@ async function readDelegatedSingleRecord(
   }
   if (!delegatedAvailable) return undefined;
   assertGrantStillValid(ctx, entry, protocol);
-  if (!found || isCrdtDeltaPath(protocol, found.path)) {
+  if (!found || isCrdtDeltaPath(protocol, found.path) || (protocol === FILES_PROTOCOL_URI && found.path !== 'file')) {
     throw new MemoryMcpError('Module record not found.', 404, 'NOT_FOUND');
   }
   return {
@@ -292,8 +293,20 @@ async function parseBackgroundReadQuery(
   protocol: string,
   path: string,
   args: Record<string, unknown>,
+  allowFilesMetadata = false,
 ) {
   const bundle = await directoryModule(ctx, entry, protocol);
+  if (protocol === FILES_PROTOCOL_URI) {
+    if (!allowFilesMetadata || path !== 'file') {
+      throw new MemoryMcpError('Choose a supported record path.', 400);
+    }
+    return {
+      bundle,
+      canonicalPath: 'file',
+      parentContextId: undefined,
+      ...parseRecordQueryParams(args),
+    };
+  }
   const paths = captureReadablePaths(bundle).filter(p => !isCrdtDeltaPath(protocol, p.path));
   if (path !== '*' && isCrdtDeltaPath(protocol, path)) {
     throw new MemoryMcpError('Choose a supported record path.', 400);
@@ -323,9 +336,14 @@ export async function readCollectionRecords(
   effectiveScopes?: readonly string[],
   signal?: AbortSignal,
   onRawPageCoverage?: (rawCoverage: 'complete' | 'partial') => void,
+  options?: { allowFilesMetadata?: boolean },
 ): Promise<Record<string, unknown>> {
+  const allowFilesMetadata = Boolean(options?.allowFilesMetadata);
   const workspace = ctx.options.background;
   if (!workspace || typeof workspace.readConnectorRecords !== 'function') {
+    if (protocol === FILES_PROTOCOL_URI && (!allowFilesMetadata || path !== 'file')) {
+      throw new MemoryMcpError('Choose a supported record path.', 400);
+    }
     ctx.assertProtocolAllowed(entry, protocol);
     const parentContextId =
       typeof args.parentContextId === 'string' && args.parentContextId.trim() ? args.parentContextId.trim() : undefined;
@@ -357,7 +375,7 @@ export async function readCollectionRecords(
       records: [],
     };
   }
-  const q = await parseBackgroundReadQuery(ctx, entry, protocol, path, args);
+  const q = await parseBackgroundReadQuery(ctx, entry, protocol, path, args, allowFilesMetadata);
 
   if (entry.moduleAccess?.[protocol]) {
     const input = {

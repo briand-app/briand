@@ -1,10 +1,87 @@
+import { detectCredentialLeak, hasSecretFieldKey, scrubSecretFields } from '@briand/shared/memory';
 import type { DirectoryModule } from '@briand/shared/module-directory';
 import { recordTitle } from '@briand/shared/record-display';
 import { isRecord } from '@briand/shared/record-schema';
-import type { AssistantTurnTrace, TraceReferencedRecord, TurnPassTrace } from '@briand/shared/traces';
-import type { InferenceResult } from '../inference.js';
+import type {
+  AssistantTurnTrace,
+  InferenceRoundTrace,
+  TraceReferencedRecord,
+  TurnPassTrace,
+} from '@briand/shared/traces';
+import type { InferenceResult, ToolRun } from '../inference.js';
 import { sumUsage } from '../openrouter-http.js';
 import type { BackgroundChatInput, ChatCheckpoint } from './types.js';
+
+function sanitizeTraceToolRun(tr: ToolRun): ToolRun {
+  const args = isRecord(tr.arguments) ? tr.arguments : {};
+  const alreadyRedacted = args.redacted === true && Object.keys(args).length === 1;
+  const isRejectedSecretOrPolicy =
+    !alreadyRedacted &&
+    tr.status === 'failed' &&
+    ((typeof tr.error === 'string' &&
+      /does not satisfy the hosted policy|authentication secrets|credential/i.test(tr.error)) ||
+      hasSecretFieldKey(args) ||
+      detectCredentialLeak(JSON.stringify(args)).leaked);
+  const safeArgs = alreadyRedacted
+    ? { redacted: true }
+    : isRejectedSecretOrPolicy
+      ? { redacted: true }
+      : scrubSecretFields(args);
+  const safeResult = isRecord(tr.result) ? scrubSecretFields(tr.result) : tr.result;
+  return {
+    ...tr,
+    arguments: safeArgs,
+    ...(tr.result !== undefined ? { result: safeResult } : {}),
+  };
+}
+
+function sanitizeTraceToolRuns(toolRuns: readonly ToolRun[] | undefined): ToolRun[] {
+  return (toolRuns ?? []).map(sanitizeTraceToolRun);
+}
+
+function sanitizeTraceRounds(rounds: readonly InferenceRoundTrace[] | undefined): InferenceRoundTrace[] | undefined {
+  if (!rounds?.length) return undefined;
+  return rounds.map(round => {
+    const safeRuns = Array.isArray(round.toolRuns) ? round.toolRuns.map(sanitizeTraceToolRun) : round.toolRuns;
+    const redactedIds = new Set(
+      (safeRuns ?? [])
+        .filter(
+          tr => isRecord(tr.arguments) && tr.arguments.redacted === true && Object.keys(tr.arguments).length === 1,
+        )
+        .map(tr => tr.id),
+    );
+    const safeCalls = Array.isArray(round.toolCalls)
+      ? round.toolCalls.map(call => {
+          if (redactedIds.has(call.id)) return { ...call, arguments: '{"redacted":true}' };
+          try {
+            const parsed = JSON.parse(call.arguments);
+            if (isRecord(parsed)) {
+              return { ...call, arguments: JSON.stringify(scrubSecretFields(parsed)) };
+            }
+          } catch {
+            /* fall through to string leak check */
+          }
+          if (detectCredentialLeak(call.arguments).leaked) {
+            return { ...call, arguments: '[redacted]' };
+          }
+          return call;
+        })
+      : round.toolCalls;
+    return {
+      ...round,
+      toolCalls: safeCalls,
+      toolRuns: safeRuns,
+    };
+  });
+}
+
+function sanitizeTracePasses(passes: readonly TurnPassTrace[]): TurnPassTrace[] {
+  return passes.map(pass => ({
+    ...pass,
+    ...(pass.toolRuns ? { toolRuns: sanitizeTraceToolRuns(pass.toolRuns as ToolRun[]) } : {}),
+    ...(pass.rounds ? { rounds: sanitizeTraceRounds(pass.rounds) } : {}),
+  }));
+}
 
 export type PassTraceExtra = Omit<TurnPassTrace, 'pass' | 'startedAt' | 'endedAt' | 'durationMs' | 'status'>;
 
@@ -121,14 +198,14 @@ export function buildTurnTrace(params: {
     ...(ans
       ? {
           reasoningDetails: ans.reasoningDetails as AssistantTurnTrace['reasoningDetails'],
-          toolRuns: ans.toolRuns,
+          toolRuns: sanitizeTraceToolRuns(ans.toolRuns),
           subagents: ans.subagents,
-          ...(ans.rounds ? { rounds: ans.rounds } : {}),
+          ...(ans.rounds ? { rounds: sanitizeTraceRounds(ans.rounds) } : {}),
           ...(ans.policy ? { policy: ans.policy } : {}),
           sources: ans.sources ?? [],
         }
       : {}),
-    ...(passes.length ? { passes } : {}),
+    ...(passes.length ? { passes: sanitizeTracePasses(passes) } : {}),
     ...(savesSummary ? { saves: savesSummary } : {}),
     ...(state.queuedApps?.length ? { queuedApps: state.queuedApps } : {}),
     ...(errorInfo ? { error: errorInfo } : {}),
@@ -143,9 +220,9 @@ export function buildPassAnswerFields(answer: InferenceResult, includePartialCon
     finishReason: answer.finishReason,
     generationIds: answer.generationIds,
     usage: answer.usage,
-    ...(answer.rounds ? { rounds: answer.rounds } : {}),
+    ...(answer.rounds ? { rounds: sanitizeTraceRounds(answer.rounds) } : {}),
     reasoningDetails: answer.reasoningDetails,
-    toolRuns: answer.toolRuns,
+    toolRuns: sanitizeTraceToolRuns(answer.toolRuns),
     subagents: answer.subagents,
     ...(answer.policy ? { policy: answer.policy } : {}),
     ...(includePartialContent && answer.content ? { partialContent: answer.content.slice(0, 24_000) } : {}),
@@ -153,26 +230,32 @@ export function buildPassAnswerFields(answer: InferenceResult, includePartialCon
 }
 
 export function buildCompactRunRecord(fullTrace: AssistantTurnTrace, written: { id: string; chunked: boolean }) {
+  const sanitizedTrace: AssistantTurnTrace = {
+    ...fullTrace,
+    ...(fullTrace.toolRuns ? { toolRuns: sanitizeTraceToolRuns(fullTrace.toolRuns as ToolRun[]) } : {}),
+    ...(fullTrace.rounds ? { rounds: sanitizeTraceRounds(fullTrace.rounds) } : {}),
+    ...(fullTrace.passes ? { passes: sanitizeTracePasses(fullTrace.passes) } : {}),
+  };
   const compactRun: Record<string, unknown> = written.chunked
     ? {
-        schemaVersion: fullTrace.schemaVersion,
-        traceId: fullTrace.traceId,
-        kind: fullTrace.kind,
-        logicalId: fullTrace.logicalId,
-        conversationId: fullTrace.conversationId,
-        userMessageId: fullTrace.userMessageId,
-        assistantMessageId: fullTrace.assistantMessageId,
-        status: fullTrace.status,
-        model: fullTrace.model,
-        usage: fullTrace.usage,
-        durationMs: fullTrace.durationMs,
-        finishReason: fullTrace.finishReason,
-        generationIds: fullTrace.generationIds,
-        sources: fullTrace.sources ?? [],
+        schemaVersion: sanitizedTrace.schemaVersion,
+        traceId: sanitizedTrace.traceId,
+        kind: sanitizedTrace.kind,
+        logicalId: sanitizedTrace.logicalId,
+        conversationId: sanitizedTrace.conversationId,
+        userMessageId: sanitizedTrace.userMessageId,
+        assistantMessageId: sanitizedTrace.assistantMessageId,
+        status: sanitizedTrace.status,
+        model: sanitizedTrace.model,
+        usage: sanitizedTrace.usage,
+        durationMs: sanitizedTrace.durationMs,
+        finishReason: sanitizedTrace.finishReason,
+        generationIds: sanitizedTrace.generationIds,
+        sources: sanitizedTrace.sources ?? [],
         chunked: true,
-        createdAt: fullTrace.createdAt,
-        updatedAt: fullTrace.updatedAt,
+        createdAt: sanitizedTrace.createdAt,
+        updatedAt: sanitizedTrace.updatedAt,
       }
-    : { ...(fullTrace as unknown as Record<string, unknown>) };
+    : { ...(sanitizedTrace as unknown as Record<string, unknown>) };
   return { ...compactRun, id: written.id };
 }

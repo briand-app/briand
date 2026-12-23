@@ -123,15 +123,30 @@ export async function placeNested(
       kept.push(clean);
       continue;
     }
-    if (
-      kept.some(
-        other =>
-          other.module === clean.module &&
-          other.path === clean.path &&
-          canonicalJson(other.data) === canonicalJson(clean.data),
-      )
-    )
-      continue;
+
+    const pushIfNotDuplicateForParent = (placed: CaptureCandidate) => {
+      const duplicate = kept.some(other => {
+        if (
+          other.module !== placed.module ||
+          other.path !== placed.path ||
+          canonicalJson(other.data) !== canonicalJson(placed.data)
+        ) {
+          return false;
+        }
+        if (placed.parentContextId || other.parentContextId) {
+          return other.parentContextId === placed.parentContextId;
+        }
+        if (placed.parentCandidateId || other.parentCandidateId) {
+          return other.parentCandidateId === placed.parentCandidateId;
+        }
+        // Both unplaced: only collapse if they also come from the exact same excerpt so two
+        // distinct items targeting different parents aren't dropped before parent selection.
+        return Boolean(
+          other.needsPlacement && placed.needsPlacement && other.evidence.excerpt === placed.evidence.excerpt,
+        );
+      });
+      if (!duplicate) kept.push(placed);
+    };
 
     const resolvedChain = await resolveParentChain(
       host,
@@ -146,7 +161,7 @@ export async function placeNested(
     if (resolvedChain.rows === undefined) {
       // Parent access (worker or connector) is missing: interactive requests (chat/MCP) wait
       // for combined parent+child access; passive extraction abstains cleanly.
-      if (interactive) kept.push({ ...clean, needsPlacement: true });
+      if (interactive) pushIfNotDuplicateForParent({ ...clean, needsPlacement: true });
       continue;
     }
 
@@ -159,9 +174,11 @@ export async function placeNested(
       fullRequestText,
       interactive,
     );
-    if (decision.kind === 'attach-existing') kept.push({ ...clean, parentContextId: decision.contextId });
-    else if (decision.kind === 'attach-batch') kept.push({ ...clean, parentCandidateId: decision.candidateId });
-    else if (decision.kind === 'needs-placement') kept.push({ ...clean, needsPlacement: true });
+    if (decision.kind === 'attach-existing')
+      pushIfNotDuplicateForParent({ ...clean, parentContextId: decision.contextId });
+    else if (decision.kind === 'attach-batch')
+      pushIfNotDuplicateForParent({ ...clean, parentCandidateId: decision.candidateId });
+    else if (decision.kind === 'needs-placement') pushIfNotDuplicateForParent({ ...clean, needsPlacement: true });
   }
   checkpoint.candidates = kept;
 }

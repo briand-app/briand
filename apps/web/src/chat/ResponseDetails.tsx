@@ -26,6 +26,7 @@ import type {
 import type { PersonalApp } from '@briand/shared/personal-apps';
 import type { Activity, Memory, Run } from '../api';
 import AppLiveFrame from '../apps/AppLiveFrame';
+import { errorText } from '../error-text';
 import type { ActiveAppPane } from '../shell/types';
 import './chat-workspace.css';
 
@@ -123,7 +124,10 @@ interface ProvenanceCallbacks {
   onForgetMemory?: (memory: Memory) => void;
   onOpenConversation?: (conversationId: string) => void;
   onOpenModule?: (moduleUri: string) => void;
-  onUndoReceipt?: (operationId: string) => Promise<void> | void;
+  onUndoReceipt?: (
+    operationId: string,
+    context?: { module?: string; action?: TraceReferencedRecord['action'] },
+  ) => Promise<void> | void;
 }
 
 function AssistantTurnDetails({ trace, provenance }: { trace: AssistantTurnTrace; provenance: ProvenanceCallbacks }) {
@@ -131,6 +135,7 @@ function AssistantTurnDetails({ trace, provenance }: { trace: AssistantTurnTrace
   const [editDraft, setEditDraft] = useState('');
   const [savingId, setSavingId] = useState<string | null>(null);
   const [undoingOpId, setUndoingOpId] = useState<string | null>(null);
+  const [actionError, setActionError] = useState('');
   const reasoning = fmtReasoning(trace.reasoningDetails);
   const rounds = trace.rounds ?? [];
   const passes = trace.passes ?? [];
@@ -140,6 +145,11 @@ function AssistantTurnDetails({ trace, provenance }: { trace: AssistantTurnTrace
   const steerings = trace.steerings ?? [];
   return (
     <>
+      {actionError && (
+        <p className="inline-error" role="alert">
+          {actionError}
+        </p>
+      )}
       {trace.error && (
         <div className="trace-error-box" role="status">
           <strong>{trace.error.code || 'Turn error'}</strong>
@@ -212,10 +222,17 @@ function AssistantTurnDetails({ trace, provenance }: { trace: AssistantTurnTrace
                           onClick={() => {
                             if (!provenance.onCorrectMemory) return;
                             setSavingId(mem.id);
-                            void Promise.resolve(provenance.onCorrectMemory(mem.id, editDraft.trim())).finally(() => {
-                              setSavingId(null);
-                              setEditingMemoryId(null);
-                            });
+                            setActionError('');
+                            void Promise.resolve(provenance.onCorrectMemory(mem.id, editDraft.trim()))
+                              .then(() => {
+                                setEditingMemoryId(null);
+                              })
+                              .catch(err => {
+                                setActionError(errorText(err));
+                              })
+                              .finally(() => {
+                                setSavingId(null);
+                              });
                           }}
                         >
                           {savingId === mem.id ? <LoaderCircle size={12} className="spin" /> : <Check size={12} />}
@@ -298,9 +315,14 @@ function AssistantTurnDetails({ trace, provenance }: { trace: AssistantTurnTrace
                         disabled={undoingOpId === rec.operationId}
                         onClick={() => {
                           setUndoingOpId(rec.operationId!);
-                          void Promise.resolve(provenance.onUndoReceipt!(rec.operationId!)).finally(() =>
-                            setUndoingOpId(null),
-                          );
+                          setActionError('');
+                          void Promise.resolve(
+                            provenance.onUndoReceipt!(rec.operationId!, { module: rec.module, action: rec.action }),
+                          )
+                            .catch(err => {
+                              setActionError(errorText(err));
+                            })
+                            .finally(() => setUndoingOpId(null));
                         }}
                       >
                         {undoingOpId === rec.operationId ? (

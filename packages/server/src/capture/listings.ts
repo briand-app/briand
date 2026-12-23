@@ -24,14 +24,22 @@ const listingDigest = (listing: Listing) =>
 
 export class CaptureListingStore {
   private readonly listings = new Map<string, Listing>();
-  private readonly loading = new Map<string, Promise<Listing>>();
+  private readonly loading = new Map<string, { generation: number; promise: Promise<Listing> }>();
+  /** Monotonic invalidation generations so in-flight reads started before invalidation never write stale rows back. */
+  private nextGeneration = 1;
+  private readonly ownerInvalidatedGen = new Map<string, number>();
+  private readonly keyInvalidatedGen = new Map<string, number>();
   /** Writes made while a list was being read from the wallet, applied over what that read returns. */
-  private readonly patches = new Map<string, Array<{ at: number; row: BackgroundDataRecord }>>();
+  private readonly patches = new Map<string, Array<{ at: number; generation: number; row: BackgroundDataRecord }>>();
 
   constructor(
     private readonly loadRecords: (owner: string, module: string, path: string) => Promise<BackgroundDataRecord[]>,
     private readonly onListingChange?: (owner: string, module: string, path: string) => void,
   ) {}
+
+  private currentGeneration(owner: string, id: string): number {
+    return Math.max(this.ownerInvalidatedGen.get(owner) ?? 0, this.keyInvalidatedGen.get(id) ?? 0);
+  }
 
   /**
    * The records of a list the Inbox or Apps page shows (reviews, receipts, apps), from memory.
@@ -47,11 +55,15 @@ export class CaptureListingStore {
       // Most recently used last, so the least used lists are the ones dropped.
       this.listings.delete(id);
       this.listings.set(id, listing);
-      if (Date.now() - listing.loadedAt > LIST_REVALIDATE_MS && !this.loading.has(id)) {
+      const gen = this.currentGeneration(owner, id);
+      const activeLoad = this.loading.get(id);
+      if (Date.now() - listing.loadedAt > LIST_REVALIDATE_MS && (!activeLoad || activeLoad.generation !== gen)) {
         const before = listingDigest(listing);
         void this.loadListing(owner, module, path).then(
           next => {
-            if (listingDigest(next) !== before) this.onListingChange?.(owner, module, path);
+            if (this.currentGeneration(owner, id) === gen && listingDigest(next) !== before) {
+              this.onListingChange?.(owner, module, path);
+            }
           },
           () => undefined,
         );
@@ -68,12 +80,16 @@ export class CaptureListingStore {
 
   /** Clears cached UI listings for an owner (optionally restricted to one module path). */
   invalidateListing(owner: string, module?: string, path?: string): void {
+    const gen = this.nextGeneration++;
     if (module && path) {
       const id = listingId(owner, module, path);
+      this.keyInvalidatedGen.set(id, gen);
       this.listings.delete(id);
       this.patches.delete(id);
+      this.loading.delete(id);
       return;
     }
+    this.ownerInvalidatedGen.set(owner, gen);
     const prefix = `${owner}\n`;
     for (const key of this.listings.keys()) {
       if (key.startsWith(prefix)) this.listings.delete(key);
@@ -81,29 +97,45 @@ export class CaptureListingStore {
     for (const key of this.patches.keys()) {
       if (key.startsWith(prefix)) this.patches.delete(key);
     }
+    for (const key of this.loading.keys()) {
+      if (key.startsWith(prefix)) this.loading.delete(key);
+    }
   }
 
   patchListing(owner: string, row: BackgroundDataRecord): void {
     const id = listingId(owner, row.module, row.path);
     if (!LISTED_PATHS.has(`${row.module} ${row.path}`)) return;
     this.listings.get(id)?.rows.set(row.id, row);
-    if (this.loading.has(id)) {
+    const activeLoad = this.loading.get(id);
+    const gen = this.currentGeneration(owner, id);
+    if (activeLoad && activeLoad.generation === gen) {
       const prev = this.patches.get(id) ?? [];
-      this.patches.set(id, [...prev.slice(-199), { at: Date.now(), row }]);
+      this.patches.set(id, [...prev.slice(-199), { at: Date.now(), generation: gen, row }]);
     }
     this.onListingChange?.(owner, row.module, row.path);
   }
 
   private loadListing(owner: string, module: string, path: string): Promise<Listing> {
     const id = listingId(owner, module, path);
+    const genAtStart = this.currentGeneration(owner, id);
     const running = this.loading.get(id);
-    if (running) return running;
+    if (running && running.generation === genAtStart) return running.promise;
     const startedAt = Date.now();
+    const entry: { generation: number; promise: Promise<Listing> } = {
+      generation: genAtStart,
+      promise: Promise.resolve({ rows: new Map(), loadedAt: 0 }),
+    };
     const load = this.loadRecords(owner, module, path)
       .then(
         rows => {
           const listing: Listing = { rows: new Map(rows.map(row => [row.id, row])), loadedAt: Date.now() };
-          const recent = (this.patches.get(id) ?? []).filter(patch => patch.at >= startedAt - 1000);
+          // If invalidateListing() ran while this fetch was in flight, never write stale pre-invalidation rows back.
+          if (this.currentGeneration(owner, id) !== genAtStart) {
+            return this.listings.get(id) ?? listing;
+          }
+          const recent = (this.patches.get(id) ?? []).filter(
+            patch => patch.generation === genAtStart && patch.at >= startedAt - 1000,
+          );
           for (const patch of recent) listing.rows.set(patch.row.id, patch.row);
           this.patches.delete(id);
           this.listings.delete(id);
@@ -112,14 +144,48 @@ export class CaptureListingStore {
           return listing;
         },
         error => {
-          this.patches.delete(id);
+          if (this.currentGeneration(owner, id) === genAtStart) this.patches.delete(id);
           throw error;
         },
       )
-      .finally(() => this.loading.delete(id));
-    this.loading.set(id, load);
+      .finally(() => {
+        if (this.loading.get(id) === entry) this.loading.delete(id);
+      });
+    entry.promise = load;
+    this.loading.set(id, entry);
     return load;
   }
+}
+
+function retainNewestListingRows(
+  rows: BackgroundDataRecord[],
+  maxRecords: number,
+  path: string,
+): BackgroundDataRecord[] {
+  if (rows.length <= maxRecords) return rows;
+  const isActionableReview = (row: BackgroundDataRecord) => {
+    if (path !== 'review') return false;
+    const status = (row.data as { status?: unknown })?.status;
+    return status === 'pending' || status === 'approved';
+  };
+  const tsOf = (row: BackgroundDataRecord) => {
+    const data = row.data as { updatedAt?: unknown; createdAt?: unknown };
+    return (
+      (typeof data.updatedAt === 'string' && data.updatedAt) ||
+      (typeof data.createdAt === 'string' && data.createdAt) ||
+      row.updatedAt ||
+      row.createdAt ||
+      ''
+    );
+  };
+  return [...rows]
+    .sort((a, b) => {
+      const aAct = isActionableReview(a) ? 1 : 0;
+      const bAct = isActionableReview(b) ? 1 : 0;
+      if (aAct !== bAct) return bAct - aAct;
+      return tsOf(b).localeCompare(tsOf(a)) || b.id.localeCompare(a.id);
+    })
+    .slice(0, maxRecords);
 }
 
 export async function queryRecords(
@@ -132,9 +198,12 @@ export async function queryRecords(
   parentContextId?: string,
   options?: { maxRecords?: number; truncate?: boolean },
 ): Promise<BackgroundDataRecord[]> {
-  const all: BackgroundDataRecord[] = [];
+  let all: BackgroundDataRecord[] = [];
   const seen = new Set<string>();
   const maxRecords = options?.maxRecords ?? 10_000;
+  const maxScan = options?.truncate ? Math.max(maxRecords, 10_000) : maxRecords;
+  let scanned = 0;
+  let truncated = false;
   let cursor: unknown;
   do {
     const page = await host.options.data(
@@ -150,20 +219,19 @@ export async function queryRecords(
       },
       context,
     );
-    all.push(...(page.records ?? []));
+    const pageRows = page.records ?? [];
+    scanned += pageRows.length;
+    all.push(...pageRows);
+    if (options?.truncate && all.length > maxRecords * 2) {
+      all = retainNewestListingRows(all, maxRecords, path);
+      truncated = true;
+    }
     cursor = page.cursor;
     if (cursor) {
       const key = canonicalJson(cursor);
-      if (seen.has(key) || all.length >= maxRecords) {
+      if (seen.has(key) || scanned >= maxScan) {
         if (options?.truncate) {
-          console.warn(
-            JSON.stringify({
-              event: 'capture_listing_truncated',
-              module,
-              path,
-              count: Math.min(all.length, maxRecords),
-            }),
-          );
+          truncated = true;
           break;
         }
         throw new JobExecutionError(
@@ -174,7 +242,22 @@ export async function queryRecords(
       seen.add(key);
     }
   } while (cursor);
-  return all.length > maxRecords ? all.slice(0, maxRecords) : all;
+  if (all.length > maxRecords) {
+    all = options?.truncate ? retainNewestListingRows(all, maxRecords, path) : all.slice(0, maxRecords);
+    if (options?.truncate) truncated = true;
+  }
+  if (truncated) {
+    console.warn(
+      JSON.stringify({
+        event: 'capture_listing_truncated',
+        module,
+        path,
+        count: all.length,
+        scanned,
+      }),
+    );
+  }
+  return all;
 }
 
 /**

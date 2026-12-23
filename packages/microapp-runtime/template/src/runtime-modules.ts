@@ -86,9 +86,13 @@ export function buildTypedModulesMap(boot: AppBootData, getEnbox: () => any): Ma
             const hasSchemaBinding = boot.manifest.bindings.some(
               b => b.module === uri && b.paths.includes(modulePath) && b.permissions.includes('write'),
             );
-            if (schema && hasSchemaBinding) {
-              await validateRecordWithWorker(uri, modulePath, toValidate);
+            if (!hasSchemaBinding) {
+              throw new Error('This app has not requested write permission for this collection.');
             }
+            if (!schema) {
+              throw new Error('This collection cannot be written because its schema is unavailable.');
+            }
+            await validateRecordWithWorker(uri, modulePath, toValidate);
 
             if (schema) {
               const enbox = getEnbox();

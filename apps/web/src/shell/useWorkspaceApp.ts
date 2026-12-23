@@ -62,7 +62,7 @@ export function useWorkspaceApp() {
     },
     onDisconnectCleanup: () => {
       data.clearOnDisconnect();
-      nav.setWorkspaceView('chat');
+      nav.clearOnDisconnect();
       chat.clearOnDisconnect();
       attachments.clearDraftAttachments();
       voice.resetVoice();

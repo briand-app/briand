@@ -205,6 +205,9 @@ export class OAuthIssuer {
     confirmToken?: string;
     browserNonce?: string;
     requireConfirmation: boolean;
+    browserConsentNonce?: string;
+    browserConsentCsrf?: string;
+    requireBrowserConsent?: boolean;
     allowedMemoryScopes?: ConnectorMemoryScope[];
     approvedScopes?: string[];
     explicitMemoryScopes?: boolean;

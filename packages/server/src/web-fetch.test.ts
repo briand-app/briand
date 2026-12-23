@@ -1,6 +1,14 @@
 import assert from 'node:assert/strict';
+import { createServer } from 'node:http';
 import test from 'node:test';
-import { createWebFetchTool, extractHtmlDocument, MAX_WEB_FETCHES } from './web-fetch.js';
+import { gzipSync } from 'node:zlib';
+import {
+  createWebFetchTool,
+  extractHtmlDocument,
+  MAX_FETCH_DECOMPRESSED_BYTES,
+  MAX_WEB_FETCHES,
+  readPinnedResponse,
+} from './web-fetch.js';
 
 const publicDns = async () => [{ address: '93.184.216.34', family: 4 as const }];
 
@@ -162,5 +170,42 @@ test('web_fetch follows bounded public redirects, blocks redirects to private ho
   await assert.rejects(
     tool.execute({ url: 'https://dest.example.test/overflow.json' }, ctx),
     /limit for this reply has been reached/i,
+  );
+});
+
+test('readPinnedResponse rejects gzip zip-bombs even on boundary chunk instead of resolving truncated', async () => {
+  const bomb = gzipSync(Buffer.alloc(MAX_FETCH_DECOMPRESSED_BYTES + 256 * 1024, 'A'));
+  assert.ok(bomb.byteLength < 65_536, 'zip-bomb fixture must be compact before decompression');
+  const server = createServer((_req, res) => {
+    res.writeHead(200, { 'content-type': 'text/plain', 'content-encoding': 'gzip' });
+    res.end(bomb);
+  });
+  await new Promise<void>(resolve => server.listen(0, '127.0.0.1', resolve));
+  const port = (server.address() as { port: number }).port;
+  try {
+    await assert.rejects(
+      readPinnedResponse(
+        new URL(`http://bomb.example:${port}/`),
+        { address: '127.0.0.1', family: 4 },
+        AbortSignal.timeout(5_000),
+      ),
+      /expanded past the safe size limit/i,
+    );
+  } finally {
+    await new Promise<void>(resolve => server.close(() => resolve()));
+  }
+});
+
+test('web_fetch passes AbortSignal to resolveSafeAddress so hung DNS lookups time out cleanly', async () => {
+  const tool = createWebFetchTool({
+    timeoutMs: 40,
+    dnsLookup: () => new Promise(() => {}),
+  });
+  await assert.rejects(
+    tool.execute(
+      { url: 'https://slow-dns.example.test/page' },
+      { signal: new AbortController().signal, callId: 'wf-dns-timeout' },
+    ),
+    /timed out/i,
   );
 });

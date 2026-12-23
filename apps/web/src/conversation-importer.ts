@@ -52,14 +52,32 @@ function normalizeIsoTimestamp(raw: unknown, fallbackMs: number): string {
   return new Date(fallbackMs).toISOString();
 }
 
-export async function upsertExternalConversationToDwn(input: ExternalConversationInput): Promise<{
+export interface ConversationImportOptions {
+  signal?: AbortSignal;
+  expectedOwner?: string;
+}
+
+export const MAX_CONVERSATION_EXPORT_BYTES = 64 * 1024 * 1024; // 64 MiB
+
+function isImportActive(expectedOwner: string, signal?: AbortSignal): boolean {
+  if (signal?.aborted) return false;
+  const snap = browserData.getSnapshot();
+  return snap.phase === 'connected' && snap.did === expectedOwner;
+}
+
+export async function upsertExternalConversationToDwn(
+  input: ExternalConversationInput,
+  options?: ConversationImportOptions,
+): Promise<{
   conversationId: string;
   created: boolean;
   addedMessages: number;
   totalMessages: number;
 } | null> {
+  if (options?.signal?.aborted) return null;
   const snap = browserData.getSnapshot();
   if (snap.phase !== 'connected' || !snap.did) return null;
+  if (options?.expectedOwner && snap.did !== options.expectedOwner) return null;
   const owner = snap.did;
 
   const validMessages = input.messages.filter(
@@ -72,11 +90,13 @@ export async function upsertExternalConversationToDwn(input: ExternalConversatio
     (await browserData
       .readLocalState<Record<string, ImportedConversationMapEntry>>(owner, IMPORT_MAP_STATE_KEY)
       .catch(() => undefined)) ?? {};
+  if (!isImportActive(owner, options?.signal)) return null;
 
   const formattedTitle = formatSourcePrefix(input.source, input.title);
   const existingConvs = (await browserData.list('conversation', owner).catch(() => [])) as unknown as Array<
     Conversation & { id: string }
   >;
+  if (!isImportActive(owner, options?.signal)) return null;
   let targetConv: (Conversation & { id: string }) | undefined;
 
   const mappedEntry = importMap[mapKey];
@@ -99,6 +119,7 @@ export async function upsertExternalConversationToDwn(input: ExternalConversatio
 
   let created = false;
   if (!targetConv) {
+    if (!isImportActive(owner, options?.signal)) return null;
     targetConv = await browserData.createDurable<Conversation & { id: string }>(
       'conversation',
       {
@@ -111,7 +132,9 @@ export async function upsertExternalConversationToDwn(input: ExternalConversatio
     created = true;
   }
 
+  if (!isImportActive(owner, options?.signal)) return null;
   const allExistingMessages = (await browserData.list('message', owner).catch(() => [])) as unknown as Message[];
+  if (!isImportActive(owner, options?.signal)) return null;
   const convMessages = allExistingMessages
     .filter(m => m.conversationId === targetConv!.id)
     .sort((a, b) => String(a.createdAt).localeCompare(String(b.createdAt)) || a.id.localeCompare(b.id));
@@ -121,6 +144,7 @@ export async function upsertExternalConversationToDwn(input: ExternalConversatio
   let addedMessages = 0;
   const baseMs = Date.parse(convCreatedAt) || nowMs - validMessages.length * 1000;
   for (let i = 0; i < validMessages.length; i += 1) {
+    if (!isImportActive(owner, options?.signal)) return null;
     const msg = validMessages[i]!;
     const sig = `${msg.role}\0${msg.content.trim()}`;
     if (existingSignatures.has(sig)) continue;
@@ -141,14 +165,17 @@ export async function upsertExternalConversationToDwn(input: ExternalConversatio
     addedMessages += 1;
   }
 
+  if (!isImportActive(owner, options?.signal)) return null;
   if (addedMessages > 0 || created) {
     if (!created && addedMessages > 0) {
       await browserData
         .updateDurable<Conversation>('conversation', targetConv.id, { updatedAt: convUpdatedAt }, owner)
         .catch(() => undefined);
     }
+    if (!isImportActive(owner, options?.signal)) return null;
     try {
       if (await browserConversationCrdt.authorized(owner)) {
+        if (!isImportActive(owner, options?.signal)) return null;
         await browserConversationCrdt.adopt(owner, targetConv, convMessages);
       }
     } catch {
@@ -156,6 +183,7 @@ export async function upsertExternalConversationToDwn(input: ExternalConversatio
     }
   }
 
+  if (!isImportActive(owner, options?.signal)) return null;
   importMap[mapKey] = {
     conversationId: targetConv.id,
     externalId: input.externalId,
@@ -177,31 +205,66 @@ export async function upsertExternalConversationToDwn(input: ExternalConversatio
 export async function importExternalConversationsBatch(
   conversations: readonly ExternalConversationInput[],
   onProgress?: (completed: number, total: number, currentTitle: string) => void,
+  options?: ConversationImportOptions,
 ): Promise<{
   importedConversations: number;
   updatedConversations: number;
   addedMessages: number;
   lastConversationId?: string;
+  aborted?: boolean;
 }> {
+  const expectedOwner = options?.expectedOwner ?? browserData.getSnapshot().did;
+  if (!expectedOwner || !isImportActive(expectedOwner, options?.signal)) {
+    return {
+      importedConversations: 0,
+      updatedConversations: 0,
+      addedMessages: 0,
+      ...(options?.signal?.aborted ? { aborted: true } : {}),
+    };
+  }
+
   let importedConversations = 0;
   let updatedConversations = 0;
   let addedMessages = 0;
   let lastConversationId: string | undefined;
+  let aborted = false;
 
   for (let i = 0; i < conversations.length; i += 1) {
+    if (!isImportActive(expectedOwner, options?.signal)) {
+      aborted = true;
+      break;
+    }
     const item = conversations[i]!;
     onProgress?.(i + 1, conversations.length, item.title);
-    const res = await upsertExternalConversationToDwn(item);
-    if (!res) continue;
+    let res: Awaited<ReturnType<typeof upsertExternalConversationToDwn>>;
+    try {
+      res = await upsertExternalConversationToDwn(item, {
+        signal: options?.signal,
+        expectedOwner,
+      });
+    } catch (error) {
+      if (!isImportActive(expectedOwner, options?.signal)) {
+        aborted = true;
+        break;
+      }
+      throw error;
+    }
+    if (!res) {
+      if (!isImportActive(expectedOwner, options?.signal)) {
+        aborted = true;
+        break;
+      }
+      continue;
+    }
     lastConversationId = res.conversationId;
     if (res.created) importedConversations += 1;
     else if (res.addedMessages > 0) updatedConversations += 1;
     addedMessages += res.addedMessages;
   }
 
-  if (importedConversations > 0 || updatedConversations > 0) {
-    await browserData.flushPending().catch(() => undefined);
-    if (typeof window !== 'undefined') {
+  if ((importedConversations > 0 || updatedConversations > 0) && isImportActive(expectedOwner, options?.signal)) {
+    await browserData.flushPending(expectedOwner).catch(() => undefined);
+    if (isImportActive(expectedOwner, options?.signal) && typeof window !== 'undefined') {
       window.dispatchEvent(
         new CustomEvent('enbox:conversations-updated', {
           detail: { lastConversationId },
@@ -215,10 +278,14 @@ export async function importExternalConversationsBatch(
     updatedConversations,
     addedMessages,
     lastConversationId,
+    ...(aborted ? { aborted: true } : {}),
   };
 }
 
-async function inflateRawBytes(compressed: Uint8Array): Promise<Uint8Array> {
+export async function inflateRawBytes(
+  compressed: Uint8Array,
+  maxBytes = MAX_CONVERSATION_EXPORT_BYTES,
+): Promise<Uint8Array> {
   if (typeof DecompressionStream === 'undefined') {
     throw new Error(
       'This browser does not support DecompressionStream for .zip archives; please upload conversations.json directly.',
@@ -226,21 +293,32 @@ async function inflateRawBytes(compressed: Uint8Array): Promise<Uint8Array> {
   }
   const ds = new DecompressionStream('deflate-raw');
   const writer = ds.writable.getWriter();
-  void writer
+  const writePromise = writer
     .write(new Uint8Array(compressed))
     .then(() => writer.close())
     .catch(() => {});
   const reader = ds.readable.getReader();
   const chunks: Uint8Array[] = [];
   let total = 0;
-  while (true) {
-    const { done, value } = await reader.read();
-    if (done) break;
-    if (value) {
-      chunks.push(value);
-      total += value.byteLength;
+  try {
+    while (true) {
+      const { done, value } = await reader.read();
+      if (done) break;
+      if (value) {
+        total += value.byteLength;
+        if (total > maxBytes) {
+          const limitMb = Math.max(1, Math.round(maxBytes / (1024 * 1024)));
+          const err = new Error(`Archive entry exceeds the ${limitMb} MiB decompression safety limit.`);
+          await Promise.allSettled([reader.cancel(err), writer.abort(err)]);
+          throw err;
+        }
+        chunks.push(value);
+      }
     }
+  } finally {
+    reader.releaseLock();
   }
+  await writePromise;
   const out = new Uint8Array(total);
   let offset = 0;
   for (const chunk of chunks) {
@@ -318,13 +396,20 @@ async function extractConversationsJsonFromZip(buffer: ArrayBuffer): Promise<str
   const localNameLen = view.getUint16(localPos + 26, true);
   const localExtraLen = view.getUint16(localPos + 28, true);
   const dataStart = localPos + 30 + localNameLen + localExtraLen;
+  if (dataStart + target.compressedSize > bytes.byteLength) {
+    throw new Error('Corrupt .zip archive entry bounds.');
+  }
   const rawSlice = bytes.subarray(dataStart, dataStart + target.compressedSize);
 
   if (target.compressionMethod === 0) {
+    if (rawSlice.byteLength > MAX_CONVERSATION_EXPORT_BYTES) {
+      const limitMb = Math.round(MAX_CONVERSATION_EXPORT_BYTES / (1024 * 1024));
+      throw new Error(`Archive entry exceeds the ${limitMb} MiB size safety limit.`);
+    }
     return decoder.decode(rawSlice);
   }
   if (target.compressionMethod === 8) {
-    const inflated = await inflateRawBytes(rawSlice);
+    const inflated = await inflateRawBytes(rawSlice, MAX_CONVERSATION_EXPORT_BYTES);
     return decoder.decode(inflated);
   }
   throw new Error(

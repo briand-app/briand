@@ -179,7 +179,11 @@ export function useChatTurn({ session, data, nav, attachments, bridgeRef }: UseC
     setMessages([]);
     setRuns([]);
     setFeedbacks([]);
+    setFeedbackModal(null);
     setActivities([]);
+    setTurnSteps([]);
+    setTurnSteerings([]);
+    setTurnStatus('Thinking');
   }, []);
 
   const sync = useConversationSync({
@@ -209,6 +213,7 @@ export function useChatTurn({ session, data, nav, attachments, bridgeRef }: UseC
       setFeedbackModal(null);
       setActivities([]);
       setTurnSteps([]);
+      setTurnSteerings([]);
       setTurnStatus('Thinking');
       setFailedTurn(null);
       clearEditingRef.current();
@@ -231,12 +236,16 @@ export function useChatTurn({ session, data, nav, attachments, bridgeRef }: UseC
     conversationWaitsCount: conversationWaits.length,
     conversationFailed,
     conversationViewRef: conversationView,
+    selectionGenerationRef: sync.selectionGeneration,
     selectConversation: sync.selectConversation,
     sendRef,
     setError,
     clearAppError,
   });
-  clearEditingRef.current = () => mutations.setEditingMessageId(null);
+  clearEditingRef.current = () => {
+    mutations.setEditingMessageId(null);
+    mutations.setEditingDraft('');
+  };
 
   // Auto-scroll to bottom when messages or live turn activity grows unless the user scrolled away.
   useEffect(() => {
@@ -357,6 +366,11 @@ export function useChatTurn({ session, data, nav, attachments, bridgeRef }: UseC
     clearAppError();
     setFailedTurn(null);
     mutations.setEditingMessageId(null);
+    mutations.setEditingDraft('');
+    if (focusedMessageId) {
+      nav.setFocusedMessageId(undefined);
+      if (id) rememberConversation(id, { mode: 'replace' });
+    }
     setActivities([]);
     setTurnStatus(sendingDrafts.length ? 'Uploading files…' : 'Connecting to workspace…');
     setTurnSteps([]);
@@ -682,15 +696,22 @@ export function useChatTurn({ session, data, nav, attachments, bridgeRef }: UseC
     setMessages([]);
   }, []);
 
-  const resetForOwnerSwitch = useCallback(
-    (hadPreviousOwner: boolean) => {
+  const resetChatState = useCallback(
+    (clearDraftAndIdeas: boolean) => {
       sync.bumpSelectionGeneration();
       controller.current?.abort();
+      controller.current = null;
+      activeJobIdRef.current = null;
+      userStopped.current = false;
       outgoingDraft.current = undefined;
       clearForNewAccount();
       setDismissedFailedJobIds([]);
       setFailedTurn(null);
-      if (hadPreviousOwner) {
+      setBusy(false);
+      setStopping(false);
+      setSteerBusy(false);
+      setTurnStartedAt(null);
+      if (clearDraftAndIdeas) {
         setPendingAppIdea(null);
         setDraft('');
       }
@@ -700,13 +721,16 @@ export function useChatTurn({ session, data, nav, attachments, bridgeRef }: UseC
     [clearForNewAccount, resetMutationState, sync.bumpSelectionGeneration],
   );
 
+  const resetForOwnerSwitch = useCallback(
+    (hadPreviousOwner: boolean) => {
+      resetChatState(hadPreviousOwner);
+    },
+    [resetChatState],
+  );
+
   const clearOnDisconnect = useCallback(() => {
-    clearForNewAccount();
-    setDismissedFailedJobIds([]);
-    setFailedTurn(null);
-    setPendingAppIdea(null);
-    setDraft('');
-  }, [clearForNewAccount]);
+    resetChatState(true);
+  }, [resetChatState]);
 
   return {
     selected,

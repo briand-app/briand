@@ -20,7 +20,6 @@ export const MCP_APPS_EXTENSION = 'io.modelcontextprotocol/ui';
 export const HANDSHAKE_ALLOWED_RPC_METHODS = new Set([
   'initialize',
   'server/discover',
-  'notifications/initialized',
   'ping',
   'tools/list',
   'tools/call',
@@ -63,6 +62,7 @@ const MCP_TRUSTED_BROWSER_ORIGINS = new Set([
 ]);
 
 export const OAUTH_UPGRADE_CONFIRM_COOKIE = 'briand_oauth_confirm';
+export const OAUTH_CONSENT_SESSION_COOKIE = 'briand_oauth_consent';
 const OAUTH_STATIC_HTML_CSP =
   "default-src 'none'; img-src 'self' data:; style-src 'unsafe-inline'; frame-ancestors 'none'";
 
@@ -272,22 +272,23 @@ export function isSecureCookieRequest(req: Request, production: boolean): boolea
   return production || req.protocol === 'https' || req.headers['x-forwarded-proto'] === 'https';
 }
 
-function writeUpgradeConfirmCookie(
+function writeOAuthTxCookie(
   res: Response,
+  cookieName: string,
   transactionId: string,
   value: string,
   maxAgeSeconds: number,
   secure: boolean,
 ): void {
   const parts = [
-    `${OAUTH_UPGRADE_CONFIRM_COOKIE}=${value}`,
+    `${cookieName}=${value}`,
     `Path=/oauth/authorize/${encodeURIComponent(transactionId)}`,
     'HttpOnly',
     'SameSite=Lax',
     `Max-Age=${maxAgeSeconds}`,
   ];
   if (secure) parts.push('Secure');
-  res.setHeader('Set-Cookie', parts.join('; '));
+  res.append('Set-Cookie', parts.join('; '));
 }
 
 export function setUpgradeConfirmCookie(
@@ -296,11 +297,24 @@ export function setUpgradeConfirmCookie(
   browserNonce: string,
   secure: boolean,
 ): void {
-  writeUpgradeConfirmCookie(res, transactionId, encodeURIComponent(browserNonce), 600, secure);
+  writeOAuthTxCookie(res, OAUTH_UPGRADE_CONFIRM_COOKIE, transactionId, encodeURIComponent(browserNonce), 600, secure);
 }
 
 export function clearUpgradeConfirmCookie(res: Response, transactionId: string, secure: boolean): void {
-  writeUpgradeConfirmCookie(res, transactionId, '', 0, secure);
+  writeOAuthTxCookie(res, OAUTH_UPGRADE_CONFIRM_COOKIE, transactionId, '', 0, secure);
+}
+
+export function setConsentSessionCookie(
+  res: Response,
+  transactionId: string,
+  browserNonce: string,
+  secure: boolean,
+): void {
+  writeOAuthTxCookie(res, OAUTH_CONSENT_SESSION_COOKIE, transactionId, encodeURIComponent(browserNonce), 600, secure);
+}
+
+export function clearConsentSessionCookie(res: Response, transactionId: string, secure: boolean): void {
+  writeOAuthTxCookie(res, OAUTH_CONSENT_SESSION_COOKIE, transactionId, '', 0, secure);
 }
 
 export function sendOAuthHtmlError(res: Response, status: number, params: { title: string; message: string }) {
@@ -524,13 +538,16 @@ export interface McpHttpContext {
 
 export function createMcpHttpContext(options: RemoteMcpRouterOptions): McpHttpContext {
   const assertBrowserOrigin = (req: Request): void => {
+    const secFetchSite = req.get('sec-fetch-site')?.trim().toLowerCase();
+    if (!['GET', 'HEAD', 'OPTIONS'].includes(req.method) && secFetchSite && secFetchSite !== 'same-origin') {
+      throw new OAuthEnrollmentError('Request origin is not allowed.', 403, 'access_denied');
+    }
     const reqOrigin = req.headers.origin;
     if (reqOrigin !== undefined) {
-      if (options.isAllowedOrigin && !options.isAllowedOrigin(reqOrigin)) {
+      const expectedOrigin = new URL(resolveSafeBaseUrl(options.oauthIssuer, req)).origin;
+      if (reqOrigin !== expectedOrigin) {
         throw new OAuthEnrollmentError('Request origin is not allowed.', 403, 'access_denied');
       }
-    } else if (!['GET', 'HEAD', 'OPTIONS'].includes(req.method) && req.get('sec-fetch-site') === 'cross-site') {
-      throw new OAuthEnrollmentError('Request origin is not allowed.', 403, 'access_denied');
     }
   };
 

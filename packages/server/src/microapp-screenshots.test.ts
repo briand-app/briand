@@ -933,3 +933,101 @@ export default function App() {
     await rm(baseDir, { recursive: true, force: true });
   }
 });
+
+test('published microapp CSP forbids blob: workers and startDistServer enforces dist/_headers during Playwright verification', async () => {
+  const baseDir = await mkdtemp(join(tmpdir(), 'briand-csp-verify-'));
+  try {
+    const sandbox = new WorkerSandboxManager({ lotsBaseDir: join(baseDir, 'lots'), useBwrap: false });
+    const buildOnlyStore = new MicroAppArtifactStore({
+      rootDir: join(baseDir, 'build-only'),
+      sandbox,
+      capturePreviews: false,
+    });
+    const verifyingStore = new MicroAppArtifactStore({
+      rootDir: join(baseDir, 'verifying'),
+      sandbox,
+      capturePreviews: true,
+    });
+
+    // 1. Verify built _headers tightens worker-src strictly to 'self' (no blob:).
+    const cleanPkg = createMapTabsBuildPackage();
+    const built = await buildOnlyStore.build(cleanPkg);
+    const headersFile = built.files.find(f => f.path === '_headers');
+    assert.ok(headersFile, 'built artifact must include _headers');
+    const headersText = Buffer.from(headersFile.data, 'base64').toString('utf8');
+    assert.match(headersText, /worker-src 'self';/);
+    assert.doesNotMatch(headersText, /worker-src[^;]*blob:/);
+
+    // 2. Verify startDistServer applies Content-Security-Policy from dist/_headers and hides /_headers itself,
+    //    and works gracefully when dist/_headers is absent.
+    const { startDistServer, closeDistServer } = await import('./microapps/screenshots/browser.js');
+    const distWithHeaders = join(baseDir, 'dist-with-headers');
+    await mkdir(distWithHeaders, { recursive: true });
+    for (const file of built.files) {
+      const target = join(distWithHeaders, file.path);
+      await mkdir(join(target, '..'), { recursive: true });
+      await writeFile(target, Buffer.from(file.data, 'base64'));
+    }
+    const srv1 = await startDistServer(distWithHeaders);
+    try {
+      const res = await fetch(`${srv1.baseUrl}/`);
+      assert.equal(res.status, 200);
+      const csp = res.headers.get('content-security-policy') ?? '';
+      assert.match(csp, /worker-src 'self';/);
+      assert.doesNotMatch(csp, /worker-src[^;]*blob:/);
+      assert.equal(res.headers.get('x-content-type-options'), 'nosniff');
+      const rawHeadersRes = await fetch(`${srv1.baseUrl}/_headers`);
+      assert.equal(rawHeadersRes.status, 404, '/_headers itself must not be served as a static asset');
+    } finally {
+      await closeDistServer(srv1.server);
+    }
+
+    const distWithoutHeaders = join(baseDir, 'dist-no-headers');
+    await mkdir(distWithoutHeaders, { recursive: true });
+    await writeFile(join(distWithoutHeaders, 'index.html'), '<!doctype html><main>ok</main>', 'utf8');
+    const srv2 = await startDistServer(distWithoutHeaders);
+    try {
+      const res = await fetch(`${srv2.baseUrl}/`);
+      assert.equal(res.status, 200);
+      assert.equal(res.headers.get('content-security-policy'), null);
+    } finally {
+      await closeDistServer(srv2.server);
+    }
+
+    // 3. Verify Playwright catches a blob: Worker CSP bypass attempt at verification time.
+    const blobWorkerPkg: AppBuildPackage = {
+      ...cleanPkg,
+      manifest: { ...cleanPkg.manifest, appId: 'app-csp-blob-worker-test', dataSources: [] },
+      source: {
+        tsx: `import React, { useEffect } from 'react';
+import { useEnboxConnection, useFeature, useStore } from '@enbox/react';
+import { AppStore } from './runtime';
+export default function App() {
+  const conn = useEnboxConnection();
+  const app = useFeature(AppStore);
+  const { records } = useStore(app.collection('${TASKS_PROTOCOL_URI}', 'task'));
+  useEffect(() => {
+    if (!conn.isConnected) return;
+    const blob = new Blob(['self.postMessage("pwned")'], { type: 'application/javascript' });
+    const w = new Worker(URL.createObjectURL(blob));
+    return () => w.terminate();
+  }, [conn.isConnected]);
+  if (!conn.isConnected) return <main><button type="button" onClick={() => void conn.connect()}>Connect</button></main>;
+  return <main><h1>Blob Worker Test</h1><ul>{records.map(r => <li key={r.record.id}>{String(r.value.title ?? r.record.id)}</li>)}</ul></main>;
+}`,
+        css: 'main { padding: 16px; }',
+      },
+    };
+    await assert.rejects(
+      () => verifyingStore.build(blobWorkerPkg),
+      (err: unknown) => {
+        assert.ok(err instanceof MicroAppBuildError);
+        assert.equal(err.code, 'APP_RUNTIME_INVALID');
+        assert.match(err.message, /Content Security Policy|worker-src|SecurityError/i);
+        return true;
+      },
+    );
+  } finally {
+    await rm(baseDir, { recursive: true, force: true });
+  }
+});

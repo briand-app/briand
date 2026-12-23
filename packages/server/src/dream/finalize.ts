@@ -3,7 +3,8 @@ import type { MemoryDreamTrace, TraceUsage } from '@briand/shared/traces';
 import type { JobOutcome } from '../background-job-runner.js';
 import type { BackgroundWorkspace } from '../background-workspace.js';
 import { writeTraceBestEffort } from '../trace-writer.js';
-import { writeDreamState } from './state.js';
+import { sha256 } from './helpers.js';
+import { getScheduleConfig, readDreamState, writeDreamState } from './state.js';
 import type { DreamContext, DreamGatheredInputs } from './types.js';
 
 interface DreamFinalizeMetrics {
@@ -59,19 +60,26 @@ export async function finalizeDreamRun(
 
   await writeTraceBestEffort(workspace, owner, dreamTrace, jobContext);
 
+  // Re-read the live dream-state record right before committing so a mid-run `updateDreamSchedule`
+  // edit does not cause a non-retryable 409 conflict or get clobbered by stale gather-time state.
+  const live = await readDreamState(workspace, owner, jobContext);
+  const effectivePrevState = live.state ?? prevState;
+  const effectiveStateRecord = live.record ?? stateRecord;
+  const liveScheduleCfg = getScheduleConfig(workspace, owner).config;
+
   const batchMax = selectedConversations.reduce<string | undefined>(
     (max, conv) => (!max || conv.updatedAt.localeCompare(max) > 0 ? conv.updatedAt : max),
     undefined,
   );
   const nextWatermark = batchMax
-    ? prevState?.watermarkAt && prevState.watermarkAt.localeCompare(batchMax) > 0
-      ? prevState.watermarkAt
+    ? effectivePrevState?.watermarkAt && effectivePrevState.watermarkAt.localeCompare(batchMax) > 0
+      ? effectivePrevState.watermarkAt
       : batchMax
-    : (prevState?.watermarkAt ?? nowIso);
+    : (effectivePrevState?.watermarkAt ?? nowIso);
   const nextWatermarkMs = Date.parse(nextWatermark);
   const seenAtWatermark = new Set<string>(
-    prevState?.watermarkAt && Date.parse(prevState.watermarkAt) === nextWatermarkMs
-      ? (prevState.watermarkSeenIds ?? [])
+    effectivePrevState?.watermarkAt && Date.parse(effectivePrevState.watermarkAt) === nextWatermarkMs
+      ? (effectivePrevState.watermarkSeenIds ?? [])
       : [],
   );
   for (const conv of selectedConversations) {
@@ -80,9 +88,12 @@ export async function finalizeDreamRun(
     }
   }
   const nextWatermarkSeenIds = [...seenAtWatermark].slice(-200);
+  const mergedConfig = live.state?.config
+    ? { ...live.state.config, ...liveScheduleCfg }
+    : { ...metrics.scheduleCfg, ...liveScheduleCfg };
   const nextState: MemoryDreamState = {
     schemaVersion: 1,
-    config: { ...metrics.scheduleCfg, mode: effectiveMode },
+    config: mergedConfig,
     watermarkAt: nextWatermark,
     ...(nextWatermarkSeenIds.length ? { watermarkSeenIds: nextWatermarkSeenIds } : {}),
     lastDreamAt: nowIso,
@@ -90,9 +101,17 @@ export async function finalizeDreamRun(
     lastStatus: 'completed',
     lastSummary: summary,
   };
-  await writeDreamState(workspace, owner, nextState, `dream-state:${traceId}`, now, jobContext, stateRecord);
+  await writeDreamState(
+    workspace,
+    owner,
+    nextState,
+    `dream-state:${traceId}:${sha256(effectiveStateRecord?.dataCid ?? 'init').slice(0, 12)}`,
+    now,
+    jobContext,
+    effectiveStateRecord,
+  );
   workspace.coordinator.jobs.recordDreamCompleted(owner, finishedMs);
-  if (eligibleConversations.length > selectedConversations.length) {
+  if (trigger !== 'manual' && eligibleConversations.length > selectedConversations.length) {
     // Keep backlog eligible for the next scheduled tick instead of idle-skipping remaining chats.
     workspace.coordinator.jobs.recordOwnerActivity(owner, finishedMs + 1);
   }

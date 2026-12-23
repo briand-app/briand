@@ -1,4 +1,4 @@
-import { useCallback, useEffect, useState, useSyncExternalStore } from 'react';
+import { useCallback, useEffect, useRef, useState, useSyncExternalStore } from 'react';
 import { BRIAND_PROTOCOL_URI } from '@briand/shared/briand-protocol';
 import { FILES_PROTOCOL_URI } from '@briand/shared/files-protocol';
 import type { ModuleAccess } from '@briand/shared/record-schema';
@@ -25,47 +25,104 @@ export function useReviews(owner: string | undefined, connected: boolean) {
     error: '',
     loaded: false,
   });
+  const mountedRef = useRef(true);
+  const ownerRef = useRef(owner);
+  ownerRef.current = owner;
+  const requestGenRef = useRef(0);
+  const abortRef = useRef<AbortController | null>(null);
+
+  useEffect(() => {
+    mountedRef.current = true;
+    return () => {
+      mountedRef.current = false;
+      requestGenRef.current++;
+      abortRef.current?.abort();
+      abortRef.current = null;
+    };
+  }, []);
+
   const refresh = useCallback(async () => {
+    const gen = ++requestGenRef.current;
+    abortRef.current?.abort();
+    abortRef.current = null;
     if (!connected || !owner) {
       setState({ owner, reviews: [], error: '', loaded: false });
       return;
     }
+    const expectedOwner = owner;
+    const controller = new AbortController();
+    abortRef.current = controller;
+    const isCurrent = () =>
+      mountedRef.current &&
+      !controller.signal.aborted &&
+      requestGenRef.current === gen &&
+      ownerRef.current === expectedOwner &&
+      browserData.getSnapshot().did === expectedOwner;
     try {
-      const result = await backgroundApi<{ reviews: PendingReview[] }>('/reviews');
+      const result = await backgroundApi<{ reviews: PendingReview[] }>('/reviews', { signal: controller.signal });
+      if (!isCurrent()) return;
+      const activeReviews = result.reviews.filter(
+        review => review.status === 'pending' || review.status === 'approved',
+      );
+      pruneSettledReviewEntries(activeReviews);
       setState({
-        owner,
-        reviews: result.reviews.filter(review => review.status === 'pending' || review.status === 'approved'),
+        owner: expectedOwner,
+        reviews: activeReviews,
         error: '',
         loaded: true,
       });
     } catch (problem) {
+      if (!isCurrent()) return;
       setState(previous => ({
-        owner,
-        reviews: previous.owner === owner ? previous.reviews : [],
+        owner: expectedOwner,
+        reviews: previous.owner === expectedOwner ? previous.reviews : [],
         error: errorText(problem),
         loaded: true,
       }));
+    } finally {
+      if (abortRef.current === controller) abortRef.current = null;
     }
   }, [connected, owner]);
+
   useEffect(() => {
     void refresh();
-    return connected && owner
-      ? watchChanges(owner, 'reviews', detail => {
-          if (detail?.reviews) {
-            setState({
-              owner,
-              reviews: (detail.reviews as PendingReview[]).filter(
-                review => review.status === 'pending' || review.status === 'approved',
-              ),
-              error: '',
-              loaded: true,
-            });
-          } else {
-            void refresh();
-          }
-        })
-      : undefined;
+    if (!connected || !owner) return undefined;
+    const expectedOwner = owner;
+    const unwatch = watchChanges(expectedOwner, 'reviews', detail => {
+      if (
+        !mountedRef.current ||
+        ownerRef.current !== expectedOwner ||
+        browserData.getSnapshot().did !== expectedOwner
+      ) {
+        return;
+      }
+      if (detail?.reviews) {
+        // Supersede any older in-flight GET /reviews so a stale response cannot overwrite this newer push.
+        requestGenRef.current++;
+        abortRef.current?.abort();
+        abortRef.current = null;
+        const activeReviews = (detail.reviews as PendingReview[]).filter(
+          review => review.status === 'pending' || review.status === 'approved',
+        );
+        pruneSettledReviewEntries(activeReviews);
+        setState({
+          owner: expectedOwner,
+          reviews: activeReviews,
+          error: '',
+          loaded: true,
+        });
+      } else {
+        void refresh();
+      }
+    });
+    return () => {
+      requestGenRef.current++;
+      abortRef.current?.abort();
+      abortRef.current = null;
+      unwatch();
+    };
   }, [refresh, connected, owner, connection.phase]);
+
   const active = Boolean(connected && owner && state.owner === owner);
   return {
     reviews: active ? state.reviews : [],
@@ -122,12 +179,42 @@ export function reviewStanding(review: PendingReview): 'pending' | Verdict {
   return decision && decision.updatedAt === review.updatedAt ? decision.verdict : 'pending';
 }
 
+export function resetReviewStoreState(): void {
+  const hadEntries = inFlight.size > 0 || accepted.size > 0 || failed.size > 0;
+  inFlight.clear();
+  accepted.clear();
+  failed.clear();
+  if (hadEntries) changed();
+}
+
+function pruneSettledReviewEntries(latestReviews: readonly PendingReview[]) {
+  const presentById = new Map(latestReviews.map(review => [review.reviewId, review]));
+  let mutated = false;
+  for (const [reviewId, entry] of accepted.entries()) {
+    const current = presentById.get(reviewId);
+    if (!current || current.updatedAt !== entry.updatedAt || current.status !== 'pending') {
+      accepted.delete(reviewId);
+      mutated = true;
+    }
+  }
+  for (const reviewId of failed.keys()) {
+    if (!presentById.has(reviewId) && !inFlight.has(reviewId)) {
+      failed.delete(reviewId);
+      mutated = true;
+    }
+  }
+  if (mutated) changed();
+}
+
 export function pruneStaleAcceptedReviews(reviews: readonly PendingReview[]) {
+  let mutated = false;
   for (const review of reviews) {
     if (accepted.has(review.reviewId) && accepted.get(review.reviewId)!.updatedAt !== review.updatedAt) {
       accepted.delete(review.reviewId);
+      mutated = true;
     }
   }
+  if (mutated) changed();
 }
 
 export function getReviewRequestState(reviews: readonly PendingReview[]) {
@@ -189,10 +276,22 @@ export async function submitReviewDecisions({
   heading: string;
   onDecided(): void;
 }) {
+  const owner = browserData.getSnapshot().did;
+  if (!owner) {
+    for (const review of deciding) failed.set(review.reviewId, 'Connect your Enbox wallet first.');
+    changed();
+    return;
+  }
+  const assertSameOwner = () => {
+    if (browserData.getSnapshot().did !== owner) {
+      throw new Error('The connected wallet changed.');
+    }
+  };
   for (const review of deciding) inFlight.set(review.reviewId, approving.includes(review) ? 'approved' : 'dismissed');
   for (const review of deciding) failed.delete(review.reviewId);
   changed();
   retrySignInNow();
+  let submittedReviews = false;
   try {
     const accessRank: Record<ModuleAccess, number> = { read: 1, write: 2, delete: 3 };
     const accessMap: Record<string, ModuleAccess> = {};
@@ -219,18 +318,23 @@ export async function submitReviewDecisions({
       }
     }
     const touched = Object.keys(accessMap);
-    if (touched.length)
+    if (touched.length) {
       await withApprovalReason({ purpose: heading + '.' }, () => browserBackground.authorize(touched, true, accessMap));
+      assertSameOwner();
+    }
     if (approve) {
       for (const group of groups) {
         if (automaticByModule[group.module] && canAutomateModule(group) && touched.includes(group.module)) {
+          assertSameOwner();
           await backgroundApi('/policies', {
             method: 'POST',
             body: JSON.stringify({ module: group.module, mode: 'automatic', requestId: crypto.randomUUID() }),
           });
+          assertSameOwner();
         }
       }
     }
+    assertSameOwner();
     const decisions = deciding.map(review => {
       const draft = drafts[review.reviewId];
       if (!approving.includes(review)) return { reviewId: review.reviewId, verdict: 'dismissed' };
@@ -251,15 +355,23 @@ export async function submitReviewDecisions({
             ...(hasKeepChoice ? { keepOriginalFiles: draft?.keepOriginalFiles !== false } : {}),
           };
     });
+    submittedReviews = true;
     await backgroundApi('/reviews', {
       method: 'POST',
       body: JSON.stringify({ decisions, requestId: crypto.randomUUID() }),
     });
-    for (const review of deciding)
-      accepted.set(review.reviewId, { updatedAt: review.updatedAt, verdict: inFlight.get(review.reviewId)! });
+    if (browserData.getSnapshot().did !== owner) return;
+    for (const review of deciding) {
+      const verdict = inFlight.get(review.reviewId);
+      if (verdict) accepted.set(review.reviewId, { updatedAt: review.updatedAt, verdict });
+    }
     onDecided();
   } catch (problem) {
-    for (const review of deciding) failed.set(review.reviewId, errorText(problem));
+    if (browserData.getSnapshot().did === owner) {
+      for (const review of deciding) failed.set(review.reviewId, errorText(problem));
+      // Even when POST /reviews fails partway through a batch, refresh so already-committed decisions surface.
+      if (submittedReviews) onDecided();
+    }
   } finally {
     for (const review of deciding) inFlight.delete(review.reviewId);
     changed();

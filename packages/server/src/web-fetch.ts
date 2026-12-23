@@ -225,7 +225,7 @@ export function extractHtmlDocument(html: string): {
   };
 }
 
-function readPinnedResponse(
+export function readPinnedResponse(
   url: URL,
   address: DnsResolvedAddress,
   signal: AbortSignal,
@@ -260,11 +260,11 @@ function readPinnedResponse(
         const encoding = rawEncoding.split(',')[0]?.trim() || '';
         const decompressor: Transform | undefined =
           encoding === 'gzip' || encoding === 'x-gzip'
-            ? createGunzip({ flush: zlibConstants.Z_SYNC_FLUSH })
+            ? createGunzip({ flush: zlibConstants.Z_SYNC_FLUSH, maxOutputLength: MAX_FETCH_DECOMPRESSED_BYTES + 1 })
             : encoding === 'deflate'
-              ? createInflate({ flush: zlibConstants.Z_SYNC_FLUSH })
+              ? createInflate({ flush: zlibConstants.Z_SYNC_FLUSH, maxOutputLength: MAX_FETCH_DECOMPRESSED_BYTES + 1 })
               : encoding === 'br'
-                ? createBrotliDecompress()
+                ? createBrotliDecompress({ maxOutputLength: MAX_FETCH_DECOMPRESSED_BYTES + 1 })
                 : undefined;
 
         const outChunks: Buffer[] = [];
@@ -279,7 +279,7 @@ function readPinnedResponse(
           cleanup();
           res.destroy();
           decompressor?.destroy();
-          if (err && !truncated) {
+          if (err) {
             rejectPromise(err);
             return;
           }
@@ -291,26 +291,31 @@ function readPinnedResponse(
           });
         };
 
+        const isZipBomb = (expandedBytes: number) =>
+          Boolean(decompressor) && rawBytes < 65_536 && expandedBytes >= MAX_FETCH_DECOMPRESSED_BYTES;
+
         const acceptOutput = (chunk: Buffer) => {
+          if (settled) return;
           const remaining = MAX_FETCH_DECOMPRESSED_BYTES - outBytes;
-          if (remaining <= 0) {
-            truncated = true;
-            if (rawBytes < 65_536 && outBytes >= MAX_FETCH_DECOMPRESSED_BYTES) {
+          if (remaining <= 0 || chunk.byteLength > remaining) {
+            const expandedBytes = outBytes + chunk.byteLength;
+            if (isZipBomb(expandedBytes)) {
               finish(new InferenceToolError('The web page expanded past the safe size limit.'));
               return;
             }
-            finish();
-            return;
-          }
-          if (chunk.byteLength > remaining) {
-            outChunks.push(chunk.subarray(0, remaining));
-            outBytes += remaining;
+            if (remaining > 0) {
+              outChunks.push(chunk.subarray(0, remaining));
+              outBytes += remaining;
+            }
             truncated = true;
             finish();
             return;
           }
           outChunks.push(chunk);
           outBytes += chunk.byteLength;
+          if (isZipBomb(outBytes)) {
+            finish(new InferenceToolError('The web page expanded past the safe size limit.'));
+          }
         };
 
         if (decompressor) {
@@ -399,8 +404,9 @@ export function createWebFetchTool(options: WebFetchOptions = {}): InferenceTool
           signal.throwIfAborted();
           let address: DnsResolvedAddress;
           try {
-            address = await resolveSafeAddress(currentUrl, { allowHttp: true, dnsLookup });
-          } catch {
+            address = await resolveSafeAddress(currentUrl, { allowHttp: true, dnsLookup, signal });
+          } catch (error) {
+            if (signal.aborted) throw error;
             throw new InferenceToolError(
               'That web address resolves to a private or local network and cannot be fetched.',
             );

@@ -270,14 +270,12 @@ export default function PersonalAppsPanel({
       if (browserData.getSnapshot().did !== ownerDid) throw new Error('The connected wallet changed.');
       const additiveUpdates = (app.schemaUpdates ?? []).filter(u => u.compatibility === 'additive');
       const updatedNames = additiveUpdates.map(u => u.label).join(', ');
-      // Preserve explicit writeModules ceiling (including [] for read-only apps).
-      const writeModules = app.manifest.bindings
-        .filter(b => b.permissions.includes('write') || b.permissions.includes('delete'))
-        .map(b => b.module);
+      // Keep each existing binding's exact permissions (including read-only and delete-only)
+      // without passing writeModules, which would promote delete-only bindings to write.
       const job = await browserBackground.submit('apps.build', {
         appId: app.appId,
         modules: app.manifest.bindings.map(b => b.module),
-        writeModules,
+        revisionAccess: 'keep',
         request: `Rebuild to support the updated collection schema and newly added fields in ${updatedNames || 'bound collections'} while keeping the existing design and workflow.`,
       });
       closePreview();

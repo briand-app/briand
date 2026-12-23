@@ -114,22 +114,33 @@ export function useConversationSync({
   const onDeletedSelectedRef = useRef(onDeletedSelected);
   onDeletedSelectedRef.current = onDeletedSelected;
 
-  // Scroll and move keyboard focus to a cited message once CRDT projection finishes.
+  const scrolledCitationRef = useRef<string | null>(null);
+  const matchedCitedMessageId =
+    focusedMessageId && selected && !loadingChat && citedMessageVisible
+      ? shownMessages.find(m => m.id === focusedMessageId || (Boolean(m.logicalId) && m.logicalId === focusedMessageId))
+          ?.id
+      : undefined;
+
+  // Scroll and move keyboard focus to a cited message once per (selected, focusedMessageId) visit,
+  // avoiding re-running on every streaming delta.
   useEffect(() => {
-    if (!focusedMessageId || !selected || loadingChat || !citedMessageVisible) return;
-    const match = shownMessages.find(
-      m => m.id === focusedMessageId || (Boolean(m.logicalId) && m.logicalId === focusedMessageId),
-    );
-    if (!match) return;
+    if (!focusedMessageId || !selected || loadingChat || workspaceView !== 'chat') {
+      scrolledCitationRef.current = null;
+      return;
+    }
+    if (!matchedCitedMessageId) return;
+    const key = `${selected}:${focusedMessageId}`;
+    if (scrolledCitationRef.current === key) return;
     const frame = window.requestAnimationFrame(() => {
-      const node = document.querySelector<HTMLElement>(`[data-message-id="${CSS.escape(match.id)}"]`);
+      const node = document.querySelector<HTMLElement>(`[data-message-id="${CSS.escape(matchedCitedMessageId)}"]`);
       if (node) {
+        scrolledCitationRef.current = key;
         node.scrollIntoView({ behavior: 'smooth', block: 'center' });
         node.focus({ preventScroll: false });
       }
     });
     return () => window.cancelAnimationFrame(frame);
-  }, [focusedMessageId, selected, loadingChat, citedMessageVisible, shownMessages]);
+  }, [focusedMessageId, selected, loadingChat, workspaceView, matchedCitedMessageId]);
 
   useEffect(() => {
     const conversationId = selected;

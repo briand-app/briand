@@ -187,7 +187,10 @@ export function continueDecidedReviews(host: WorkspaceHost, owner: string, revie
   const now = Date.now();
   let resumed = false;
   for (const [jobId, list] of byJob) {
-    if (list.some(review => review.status === 'pending') || !list.some(review => review.status === 'approved'))
+    if (
+      list.some(review => review.status === 'pending') ||
+      !list.some(review => review.status === 'approved' || review.status === 'dismissed')
+    )
       continue;
     if (now - (host.continued.get(jobId) ?? 0) < 60_000) continue;
     try {

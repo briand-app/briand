@@ -1,5 +1,4 @@
 import type {
-  ModuleStore,
   ObservedStore,
   RecordViewState,
   StoreCollection,
@@ -120,11 +119,18 @@ export type ObservedCollectionStore<Item> = ObservedStore<RecordViewState<Item>>
   loadMore(): Promise<void>;
 };
 
+export interface GuardedModuleStore {
+  collection<Path extends string, T = Record<string, any>>(
+    path: Path,
+    options?: AppCollectionOptions,
+  ): Path extends `${string}/${string}` ? StoreCollectionFamily<T> : StoreCollection<T>;
+}
+
 export interface AppStoreApi {
   readonly manifest: AppManifest;
   readonly demo: boolean;
-  /** Resolve the underlying Enbox ModuleStore for a declared module URI. */
-  module(moduleUri: string): ModuleStore<any>;
+  /** Resolve a permission-guarded module handle exposing `.collection(path)` for a declared module URI. */
+  module(moduleUri: string): GuardedModuleStore;
   /**
    * Resolve a reactive StoreCollection (for root paths) or StoreCollectionFamily (for nested paths;
    * call `.within(parentContextId)` to get a StoreCollection). Pass the resulting collection to

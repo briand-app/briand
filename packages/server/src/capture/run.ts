@@ -219,6 +219,13 @@ function createExecutionContext(
       if (!known) collections.set(key, (known = read()));
       return known;
     },
+    invalidateCollection(module, path, parentContextId) {
+      if (!module || !path) {
+        collections.clear();
+        return;
+      }
+      collections.delete(`${module}\0${path}\0${parentContextId ?? ''}`);
+    },
     validate(...args) {
       const check = checking.then(() => validateImportedSchema(...args));
       checking = check.catch(() => {});
@@ -549,7 +556,11 @@ export async function runCapture(
 
       const save = (candidate: CaptureCandidate, first: boolean) => processCandidate(exec, candidate, first);
       const parentsOrdered = orderParentCandidates(activeCheckpoint, directory);
-      for (const parentCandidate of parentsOrdered) await save(parentCandidate, true);
+      for (const parentCandidate of parentsOrdered) {
+        await save(parentCandidate, true);
+        exec.invalidateCollection(parentCandidate.module, parentCandidate.path, parentCandidate.parentContextId);
+      }
+      if (parentsOrdered.length) exec.invalidateCollection();
       const lanes = await buildExecutionLanes(
         activeCheckpoint,
         directory,

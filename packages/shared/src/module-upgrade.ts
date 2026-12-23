@@ -18,19 +18,90 @@ function sameJson(a: unknown, b: unknown): boolean {
   return canonicalJson(a ?? null) === canonicalJson(b ?? null);
 }
 
+function resolveLocalRef(root: JsonSchema | undefined, ref: string): JsonSchema | undefined {
+  if (!isRecord(root) || !ref.startsWith('#/')) return undefined;
+  const parts = ref
+    .slice(2)
+    .split('/')
+    .map(seg => seg.replace(/~1/g, '/').replace(/~0/g, '~'));
+  let current: unknown = root;
+  for (const part of parts) {
+    if (!isRecord(current) || !Object.hasOwn(current, part)) return undefined;
+    current = current[part];
+  }
+  return current as JsonSchema;
+}
+
+function derefLocalSchema(
+  schema: JsonSchema,
+  root: JsonSchema | undefined,
+): { resolved: JsonSchema; terminalRef?: string; unresolvedRef?: string; cycle?: boolean } {
+  let current: JsonSchema = schema;
+  const seen = new Set<string>();
+  let terminalRef: string | undefined;
+  while (isRecord(current) && typeof current.$ref === 'string') {
+    const ref = current.$ref;
+    if (seen.has(ref)) {
+      return { resolved: current, terminalRef: ref, cycle: true };
+    }
+    seen.add(ref);
+    const target = resolveLocalRef(root, ref);
+    if (target === undefined) {
+      return { resolved: current, unresolvedRef: ref };
+    }
+    terminalRef = ref;
+    if (typeof target === 'boolean' || !isRecord(target)) {
+      return { resolved: target, terminalRef };
+    }
+    const { $ref: _drop, ...siblings } = current;
+    current = Object.keys(siblings).length > 0 ? { ...target, ...siblings } : target;
+  }
+  return { resolved: current, terminalRef };
+}
+
 function checkSchemaAdditive(
-  prev: JsonSchema | undefined,
-  next: JsonSchema | undefined,
+  prevRaw: JsonSchema | undefined,
+  nextRaw: JsonSchema | undefined,
   path: string,
   reasons: string[],
   depth = 0,
+  prevRoot: JsonSchema | undefined = prevRaw,
+  nextRoot: JsonSchema | undefined = nextRaw,
+  visitedRefs: ReadonlySet<string> = new Set(),
 ): void {
   if (depth > 16) return;
-  if (prev === undefined) return;
-  if (next === undefined) {
+  if (prevRaw === undefined) return;
+  if (nextRaw === undefined) {
     reasons.push(`Removed schema at ${path}.`);
     return;
   }
+
+  const prevDeref = derefLocalSchema(prevRaw, prevRoot);
+  const nextDeref = derefLocalSchema(nextRaw, nextRoot);
+  if (prevDeref.unresolvedRef !== undefined || nextDeref.unresolvedRef !== undefined) {
+    if (prevDeref.unresolvedRef !== nextDeref.unresolvedRef) {
+      reasons.push(`Changed unresolved $ref at ${path}.`);
+    }
+    return;
+  }
+  if (prevDeref.cycle || nextDeref.cycle) {
+    if (prevDeref.terminalRef !== nextDeref.terminalRef) {
+      reasons.push(`Changed cyclic $ref at ${path}.`);
+    }
+    return;
+  }
+
+  let nextVisitedRefs = visitedRefs;
+  if (prevDeref.terminalRef || nextDeref.terminalRef) {
+    const refKey = `${prevDeref.terminalRef ?? ''}\0${nextDeref.terminalRef ?? ''}`;
+    if (visitedRefs.has(refKey)) return;
+    nextVisitedRefs = new Set(visitedRefs);
+    (nextVisitedRefs as Set<string>).add(refKey);
+  }
+
+  const prev = prevDeref.resolved;
+  const next = nextDeref.resolved;
+
   if (typeof prev === 'boolean' || typeof next === 'boolean') {
     if (prev !== next) reasons.push(`Changed boolean schema at ${path}.`);
     return;
@@ -54,9 +125,13 @@ function checkSchemaAdditive(
     reasons.push(`Narrowed type constraint at ${path}.`);
   }
 
-  // Const / typed reference comments cannot change on existing fields.
-  if (Object.hasOwn(prev, 'const') && !sameJson(prev.const, next.const)) {
-    reasons.push(`Changed const value at ${path}.`);
+  // Const / typed reference comments cannot change or be newly added on existing fields.
+  if (Object.hasOwn(prev, 'const')) {
+    if (!sameJson(prev.const, next.const)) {
+      reasons.push(`Changed const value at ${path}.`);
+    }
+  } else if (Object.hasOwn(next, 'const')) {
+    reasons.push(`Added const restriction to previously open field at ${path}.`);
   }
   if (typeof prev.$comment === 'string' && prev.$comment !== next.$comment) {
     reasons.push(`Changed reference constraint at ${path}.`);
@@ -123,12 +198,57 @@ function checkSchemaAdditive(
     }
   }
 
+  // Tightening `additionalProperties` (e.g. adding `additionalProperties: false` or a restrictive schema) is breaking.
+  const prevAp = prev.additionalProperties;
+  const nextAp = next.additionalProperties;
+  if (nextAp === false && prevAp !== false) {
+    reasons.push(`Restricted additionalProperties to false at ${path}.`);
+  } else if (isRecord(nextAp)) {
+    if (prevAp === undefined || prevAp === true) {
+      reasons.push(`Added additionalProperties schema restriction at ${path}.`);
+    } else if (isRecord(prevAp)) {
+      checkSchemaAdditive(
+        prevAp as JsonSchema,
+        nextAp as JsonSchema,
+        `${path}.additionalProperties`,
+        reasons,
+        depth + 1,
+        prevRoot,
+        nextRoot,
+        nextVisitedRefs,
+      );
+    }
+  }
+
   // Conditional rules (`if`/`then`/`allOf`/`oneOf`/`anyOf`) cannot be newly tightened on existing types.
   for (const kw of ['if', 'then', 'else', 'allOf', 'oneOf', 'anyOf'] as const) {
     if (Object.hasOwn(prev, kw) || Object.hasOwn(next, kw)) {
       if (!sameJson(prev[kw], next[kw])) {
         reasons.push(`Changed conditional/combinator rule (${kw}) at ${path}.`);
       }
+    }
+  }
+
+  // Existing definitions / $defs entries must remain backward-compatible.
+  for (const defsKey of ['$defs', 'definitions'] as const) {
+    const prevDefs = isRecord(prev[defsKey]) ? prev[defsKey] : undefined;
+    if (!prevDefs) continue;
+    const nextDefs = isRecord(next[defsKey]) ? next[defsKey] : undefined;
+    for (const [defName, prevDef] of Object.entries(prevDefs)) {
+      if (!nextDefs || !Object.hasOwn(nextDefs, defName)) {
+        reasons.push(`Removed ${defsKey} entry "${defName}" at ${path}.`);
+        continue;
+      }
+      checkSchemaAdditive(
+        prevDef as JsonSchema,
+        nextDefs[defName] as JsonSchema,
+        `${path}.${defsKey}.${defName}`,
+        reasons,
+        depth + 1,
+        prevRoot,
+        nextRoot,
+        nextVisitedRefs,
+      );
     }
   }
 
@@ -146,6 +266,9 @@ function checkSchemaAdditive(
         `${path}.${propName}`,
         reasons,
         depth + 1,
+        prevRoot,
+        nextRoot,
+        nextVisitedRefs,
       );
     }
   }
@@ -155,7 +278,16 @@ function checkSchemaAdditive(
     if (Array.isArray(prev.items) || Array.isArray(next.items)) {
       if (!sameJson(prev.items, next.items)) reasons.push(`Changed tuple items at ${path}.`);
     } else if (prev.items !== undefined) {
-      checkSchemaAdditive(prev.items as JsonSchema, next.items as JsonSchema, `${path}[]`, reasons, depth + 1);
+      checkSchemaAdditive(
+        prev.items as JsonSchema,
+        next.items as JsonSchema,
+        `${path}[]`,
+        reasons,
+        depth + 1,
+        prevRoot,
+        nextRoot,
+        nextVisitedRefs,
+      );
     } else if (next.items !== undefined) {
       reasons.push(`Added array item restriction at ${path}.`);
     }
@@ -196,9 +328,24 @@ function checkStructureAdditive(
       checkStructureAdditive(prevVal, nextNode[key] as Record<string, unknown>, path, reasons, depth + 1);
     }
   }
-  // Reject introducing $immutable on an existing node that was previously mutable.
-  if (nextNode.$immutable === true && prevNode.$immutable !== true) {
-    reasons.push(`Made existing path "${prefix || '/'}" immutable.`);
+  // Reject introducing restrictive/auth protocol directives on an existing structure path.
+  for (const [key, nextVal] of Object.entries(nextNode)) {
+    if (!key.startsWith('$') || Object.hasOwn(prevNode, key) || nextVal === undefined) continue;
+    if (key === '$immutable') {
+      if (nextVal === true) {
+        reasons.push(`Made existing path "${prefix || '/'}" immutable.`);
+      }
+      continue;
+    }
+    if (key === '$role') {
+      if (nextVal === true) {
+        reasons.push(`Added protocol rule $role on existing path "${prefix || '/'}".`);
+      }
+      continue;
+    }
+    if (key === '$size' || key === '$tags' || key === '$actions' || key === '$recordLimit') {
+      reasons.push(`Added protocol rule ${key} on existing path "${prefix || '/'}".`);
+    }
   }
 }
 

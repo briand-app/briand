@@ -19,6 +19,7 @@ import {
   CONNECT_TOKEN_RE,
   CONNECT_VERIFICATION_ATTEMPTS,
   DEFAULT_TTL_MS,
+  hashBrowserConsentToken,
   MAX_TTL_MS,
   normalizeOAuthBinding,
   SUPPORTED_DID_METHODS,
@@ -49,6 +50,7 @@ export interface BeginConnectInput {
   connectorMeta?: ConnectorEnrollmentMeta;
   challengeOverride?: string;
   ttlMs?: number;
+  bindBrowserConsent?: boolean;
 }
 
 export async function beginConnectTransaction(
@@ -65,6 +67,7 @@ export async function beginConnectTransaction(
   state: string;
   expiresAt: number;
   maxAttempts: number;
+  browserConsent?: { browserNonce: string; csrfToken: string };
 }> {
   const ttlMs = input.ttlMs ?? DEFAULT_TTL_MS;
   if (!Number.isSafeInteger(ttlMs) || ttlMs <= 0 || ttlMs > MAX_TTL_MS) {
@@ -147,6 +150,15 @@ export async function beginConnectTransaction(
   const authorizeHandleHash = txDb.blindIndex('authorize-handle', authorizeHandle);
   const callbackStateHash = txDb.blindIndex('callback-state', state);
   const challengeHash = txDb.blindIndex('challenge', `${config.authAudience}\0${challenge}`);
+  const browserConsent = input.bindBrowserConsent
+    ? {
+        browserNonce: randomBytes(32).toString('base64url'),
+        csrfToken: randomBytes(32).toString('base64url'),
+      }
+    : undefined;
+  const browserConsentHash = browserConsent
+    ? hashBrowserConsentToken(transactionId, browserConsent.browserNonce, browserConsent.csrfToken).toString('hex')
+    : undefined;
 
   const connectUri = buildWalletConnectUri({
     walletUri: config.walletConnectUrl,
@@ -167,6 +179,7 @@ export async function beginConnectTransaction(
     ...(input.expectedOwnerDid ? { expectedOwnerDid: input.expectedOwnerDid } : {}),
     ...(normalizedOAuth ? { oauthBinding: normalizedOAuth } : {}),
     ...(input.connectorMeta ? { connectorMeta: input.connectorMeta } : {}),
+    ...(browserConsentHash ? { browserConsentHash } : {}),
     fetchedByWallet: false,
     secrets: {
       requestKeyB64u: requestKey.toString('base64url'),
@@ -264,6 +277,7 @@ export async function beginConnectTransaction(
     state,
     expiresAt,
     maxAttempts: CONNECT_VERIFICATION_ATTEMPTS,
+    ...(browserConsent ? { browserConsent } : {}),
   };
 }
 

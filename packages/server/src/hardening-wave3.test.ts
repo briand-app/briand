@@ -18,7 +18,7 @@ import {
 import { InMemoryMcpStore } from './test-support/in-memory-mcp-store.js';
 import { createBackgroundDwnHarness } from './test-support/background-dwn-harness.js';
 import type { PolicyDecision, SafetyChecker } from './safety-classifier.js';
-import { WalletConnectController } from './wallet-oauth/connect-controller.js';
+import { matchesRegisteredRedirectUri, WalletConnectController } from './wallet-oauth/connect-controller.js';
 import { computeS256CodeChallenge, OAuthIssuer } from './wallet-oauth/oidc-issuer.js';
 import { syntheticAccountGrant, syntheticAccountProof } from '@briand/shared/synthetic-account';
 import { hasSecretFieldKey, isSecretFieldKey } from '@briand/shared/memory';
@@ -575,4 +575,328 @@ test('unified secret field detection catches auth secrets and preserves benign /
     }),
     { documentNumber: 'D123456', pinned: true, secretary: 'Ada' },
   );
+});
+
+test('Batch 1 Fix 2: strict redirect_uri exact equality, fragment/userinfo rejection, and RFC 7636 PKCE validation', async () => {
+  // 1. matchesRegisteredRedirectUri compares search, rejects #hash and userinfo
+  assert.equal(
+    matchesRegisteredRedirectUri(['http://127.0.0.1:4321/cb?mode=a'], 'http://127.0.0.1:59999/cb?mode=a'),
+    true,
+    'dynamic loopback port with matching pathname and query succeeds',
+  );
+  assert.equal(
+    matchesRegisteredRedirectUri(['http://127.0.0.1:4321/cb'], 'http://127.0.0.1:59999/cb?injected=1'),
+    false,
+    'mismatched loopback query string must be rejected',
+  );
+  assert.equal(
+    matchesRegisteredRedirectUri(['http://127.0.0.1:4321/cb'], 'http://127.0.0.1:4321/cb#frag'),
+    false,
+    'fragment must be rejected',
+  );
+  assert.equal(
+    matchesRegisteredRedirectUri(['http://127.0.0.1:4321/cb'], 'http://user:pass@127.0.0.1:4321/cb'),
+    false,
+    'userinfo must be rejected',
+  );
+
+  // 2. DCR and CIMD reject #fragment and userinfo redirect_uris
+  const ctx = await startWave3Server();
+  const f = await createBackgroundDwnHarness();
+  try {
+    for (const badRedirect of [
+      'https://app.example/cb#frag',
+      'http://127.0.0.1:4321/cb#frag',
+      'cursor://callback#frag',
+      'https://user:pass@app.example/cb',
+      'http://user@127.0.0.1:4321/cb',
+    ]) {
+      const regRes = await fetch(`${ctx.baseUrl}/oauth/register`, {
+        method: 'POST',
+        headers: { 'Content-Type': 'application/json' },
+        body: JSON.stringify({ redirect_uris: [badRedirect] }),
+      });
+      assert.equal(regRes.status, 400, `Expected DCR rejection for ${badRedirect}`);
+    }
+
+    const cimdDb = new DatabaseSync(':memory:');
+    const cimdController = new WalletConnectController({
+      db: cimdDb,
+      sealer: ctx.oauthIssuer.sealer,
+      lookupImpl: async () => [{ address: '93.184.216.34', family: 4 }],
+      fetchImpl: async url => {
+        const href = String(url);
+        const badRedirect = href.includes('frag') ? 'https://cimd.example/cb#secret' : 'https://u:p@cimd.example/cb';
+        return new Response(
+          JSON.stringify({ client_id: href, client_name: 'Bad CIMD', redirect_uris: [badRedirect] }),
+          { status: 200, headers: { 'Content-Type': 'application/json' } },
+        );
+      },
+    });
+    await assert.rejects(
+      () => cimdController.registerCimdClient('https://cimd.example/frag.json'),
+      /fragment|credentials/i,
+    );
+    await assert.rejects(
+      () => cimdController.registerCimdClient('https://cimd.example/userinfo.json'),
+      /fragment|credentials/i,
+    );
+    cimdDb.close();
+
+    // 3. /oauth/authorize enforces RFC 7636 43-char base64url S256 code_challenge
+    const dcr = (await (
+      await fetch(`${ctx.baseUrl}/oauth/register`, {
+        method: 'POST',
+        headers: { 'Content-Type': 'application/json' },
+        body: JSON.stringify({ redirect_uris: ['http://127.0.0.1:4321/cb'] }),
+      })
+    ).json()) as { client_id: string };
+
+    for (const badChallenge of ['short', 'a'.repeat(42), 'a'.repeat(44), `${'a'.repeat(42)}+`, `${'a'.repeat(42)}=`]) {
+      const badRes = await fetch(
+        `${ctx.baseUrl}/oauth/authorize?format=json&client_id=${encodeURIComponent(dcr.client_id)}&redirect_uri=${encodeURIComponent('http://127.0.0.1:4321/cb')}&response_type=code&code_challenge=${encodeURIComponent(badChallenge)}&code_challenge_method=S256&resource=${encodeURIComponent(`${ctx.baseUrl}/mcp`)}`,
+      );
+      assert.equal(badRes.status, 400, `Expected 400 for invalid code_challenge "${badChallenge}"`);
+    }
+
+    // 4. /oauth/token enforces exact redirect_uri string equality (rejects mismatched loopback port/query)
+    //    and RFC 7636 code_verifier format (rejects empty/short/overlong/invalid-char verifiers)
+    const verifier = 'wave3-exact-pkce-verifier-0123456789-abcdefghij';
+    const challenge = computeS256CodeChallenge(verifier);
+    const authRedirect = 'http://127.0.0.1:54321/cb';
+    const authRes = await fetch(
+      `${ctx.baseUrl}/oauth/authorize?format=json&client_id=${encodeURIComponent(dcr.client_id)}&redirect_uri=${encodeURIComponent(authRedirect)}&response_type=code&code_challenge=${challenge}&code_challenge_method=S256&resource=${encodeURIComponent(`${ctx.baseUrl}/mcp`)}`,
+    );
+    assert.equal(authRes.status, 200);
+    const { transaction_id: txId, wallet_uri: walletUri } = (await authRes.json()) as {
+      transaction_id: string;
+      wallet_uri: string;
+    };
+
+    // Approve via test issuer with in-process resolver
+    const { approveWalletConnectRelay } = await import('./test-support/mcp-http-harness.js');
+    const e2eIssuer = new OAuthIssuer({
+      masterKey: TEST_MASTER_KEY,
+      didResolver: f.harness.agent.did,
+      defaultDwnEndpoints: ['https://dwn.example.test'],
+    });
+    const e2eApp = createApp({
+      auth: new InferenceAuth({
+        managementVerifier: async () => true,
+        audience: ['http://127.0.0.1:5173'],
+        secure: false,
+      }),
+      origin: 'http://127.0.0.1:5173',
+      oauthIssuer: e2eIssuer,
+      didResolver: f.harness.agent.did,
+      dwnRpcClient: f.rpc,
+    });
+    const e2eServer = await new Promise<ReturnType<typeof e2eApp.listen>>(resolve => {
+      const s = e2eApp.listen(0, '127.0.0.1', () => resolve(s));
+    });
+    const e2eBase = `http://127.0.0.1:${(e2eServer.address() as AddressInfo).port}`;
+    try {
+      void txId;
+      void walletUri;
+      const e2eClient = e2eIssuer.connectController.registerDcrClient({
+        client_name: 'Token Strict Client',
+        redirect_uris: ['http://127.0.0.1:4321/cb'],
+      });
+      const e2eAuthRes = await fetch(
+        `${e2eBase}/oauth/authorize?format=json&client_id=${encodeURIComponent(e2eClient.clientId)}&redirect_uri=${encodeURIComponent(authRedirect)}&response_type=code&code_challenge=${challenge}&code_challenge_method=S256&resource=${encodeURIComponent(`${e2eBase}/mcp`)}`,
+      );
+      assert.equal(e2eAuthRes.status, 200);
+      const e2eAuth = (await e2eAuthRes.json()) as { transaction_id: string; wallet_uri: string };
+      await approveWalletConnectRelay(e2eAuth.wallet_uri, f.harness, f.owner.did.uri);
+      const verifyRes = await fetch(`${e2eBase}/oauth/authorize/${e2eAuth.transaction_id}/verify`, {
+        method: 'POST',
+        headers: { 'Content-Type': 'application/json', Accept: 'application/json' },
+        body: JSON.stringify({}),
+      });
+      assert.equal(verifyRes.status, 200);
+      const { code } = (await verifyRes.json()) as { code: string };
+
+      // Invalid/empty code_verifier rejected before consuming the code
+      for (const badVerifier of ['', 'too-short-verifier', 'v'.repeat(129), `${'v'.repeat(43)} invalid!`]) {
+        const res = await fetch(`${e2eBase}/oauth/token`, {
+          method: 'POST',
+          headers: { 'Content-Type': 'application/json' },
+          body: JSON.stringify({
+            grant_type: 'authorization_code',
+            code,
+            client_id: e2eClient.clientId,
+            redirect_uri: authRedirect,
+            code_verifier: badVerifier,
+            resource: `${e2eBase}/mcp`,
+          }),
+        });
+        assert.equal(res.status, 400, `Expected 400 for invalid code_verifier "${badVerifier}"`);
+      }
+
+      // Mismatched loopback port and mismatched query string rejected on /oauth/token
+      for (const wrongRedirect of ['http://127.0.0.1:59999/cb', 'http://127.0.0.1:54321/cb?extra=1']) {
+        const res = await fetch(`${e2eBase}/oauth/token`, {
+          method: 'POST',
+          headers: { 'Content-Type': 'application/json' },
+          body: JSON.stringify({
+            grant_type: 'authorization_code',
+            code,
+            client_id: e2eClient.clientId,
+            redirect_uri: wrongRedirect,
+            code_verifier: verifier,
+            resource: `${e2eBase}/mcp`,
+          }),
+        });
+        assert.equal(res.status, 400, `Expected 400 for mismatched redirect_uri "${wrongRedirect}"`);
+      }
+
+      // Exact redirect_uri + valid RFC 7636 verifier succeeds!
+      const okTok = await fetch(`${e2eBase}/oauth/token`, {
+        method: 'POST',
+        headers: { 'Content-Type': 'application/json' },
+        body: JSON.stringify({
+          grant_type: 'authorization_code',
+          code,
+          client_id: e2eClient.clientId,
+          redirect_uri: authRedirect,
+          code_verifier: verifier,
+          resource: `${e2eBase}/mcp`,
+        }),
+      });
+      assert.equal(okTok.status, 200);
+    } finally {
+      await e2eApp.locals.mcpRegistry?.close();
+      await e2eApp.locals.coordinator?.close();
+      e2eIssuer.close();
+      e2eServer.closeAllConnections();
+      await new Promise<void>(resolve => e2eServer.close(() => resolve()));
+    }
+  } finally {
+    await f.close();
+    await ctx.close();
+  }
+});
+
+test('Batch 1 Fix 7: DelegatedDwnSessionPool acquireHandle protects handle from concurrent eviction/LRU pruning mid-getConnectionStatus and withHandle avoids double-retain', async () => {
+  const f = await createBackgroundDwnHarness();
+  const pool = new DelegatedDwnSessionPool({
+    didResolver: f.harness.agent.did,
+    rpcClient: f.rpc,
+    maxCacheEntries: 1,
+    backgroundWrites: true,
+    additionalModules: [{ module: BriandProtocol, permissions: ['read', 'write'] as const }],
+  });
+  try {
+    const makeEntry = async (clientId: string) =>
+      createDefaultLocalConnectorEntry({
+        ownerDid: f.owner.did.uri,
+        clientId,
+        allowedProtocols: f.allowedModules,
+      });
+    const makePayload = (entry: Awaited<ReturnType<typeof makeEntry>>) => ({
+      ...f.sessionPayload,
+      entryId: entry.entryId,
+      clientId: entry.clientId,
+      grantGeneration: 1,
+      allowedProtocols: f.allowedModules,
+      allowedMemoryScopes: ['*'] as ['*'],
+      sealedAt: new Date().toISOString(),
+    });
+
+    // Part A: concurrent evictForConnector during getConnectionStatus cannot destroy handle mid-flight
+    const entryA = await makeEntry('race-evict-a');
+    const payloadA = makePayload(entryA);
+    const initialA = await pool.acquireHandle(entryA, payloadA);
+    const origStatusA = initialA.auth.getConnectionStatus.bind(initialA.auth);
+    let releaseStatusA!: () => void;
+    const statusEnteredA = new Promise<void>(resolve => {
+      initialA.auth.getConnectionStatus = async opts => {
+        resolve();
+        await new Promise<void>(r => {
+          releaseStatusA = r;
+        });
+        return origStatusA(opts);
+      };
+    });
+
+    const acquireDuringEvict = pool.acquireHandle(entryA, payloadA, { retain: true });
+    await statusEnteredA;
+    // Handle is retained mid-getConnectionStatus: concurrent eviction must NOT delete tempDir yet
+    assert.equal(initialA.inUse, 1);
+    const evictPromise = pool.evictForConnector(f.owner.did.uri, entryA.entryId);
+    await new Promise(r => setTimeout(r, 20));
+    assert.equal(initialA.evicted, true);
+    assert.equal(existsSync(initialA.tempDir), true, 'tempDir must stay intact while getConnectionStatus is active');
+
+    releaseStatusA();
+    await assert.rejects(acquireDuringEvict, (err: unknown) => (err as { code?: string }).code === 'REVOKED');
+    await evictPromise;
+    const deadlineA = Date.now() + 2000;
+    while (existsSync(initialA.tempDir) && Date.now() < deadlineA) {
+      await new Promise(r => setTimeout(r, 20));
+    }
+    assert.equal(existsSync(initialA.tempDir), false, 'evicted handle tempDir cleaned up once acquireHandle releases');
+
+    // Part B: concurrent LRU pruneCacheIfNeeded (maxCacheEntries=1) mid-getConnectionStatus defers teardown and retries cleanly
+    const entryB1 = await makeEntry('race-lru-1');
+    const payloadB1 = makePayload(entryB1);
+    const entryB2 = await makeEntry('race-lru-2');
+    const payloadB2 = makePayload(entryB2);
+
+    const handleB1 = await pool.acquireHandle(entryB1, payloadB1);
+    const origStatusB1 = handleB1.auth.getConnectionStatus.bind(handleB1.auth);
+    let releaseStatusB1!: () => void;
+    const statusEnteredB1 = new Promise<void>(resolve => {
+      handleB1.auth.getConnectionStatus = async opts => {
+        resolve();
+        await new Promise<void>(r => {
+          releaseStatusB1 = r;
+        });
+        return origStatusB1(opts);
+      };
+    });
+
+    const acquireB1DuringLru = pool.acquireHandle(entryB1, payloadB1, { retain: true });
+    await statusEnteredB1;
+    assert.equal(handleB1.inUse, 1);
+    // Acquiring entryB2 triggers pruneCacheIfNeeded on entryB1 (maxCacheEntries=1)
+    const handleB2 = await pool.acquireHandle(entryB2, payloadB2);
+    assert.equal(handleB1.evicted, true);
+    assert.equal(
+      existsSync(handleB1.tempDir),
+      true,
+      'LRU-evicted handle must not be destroyed mid-getConnectionStatus',
+    );
+    assert.ok(handleB2.enbox);
+
+    releaseStatusB1();
+    const freshB1 = await acquireB1DuringLru;
+    assert.notEqual(freshB1, handleB1, 'acquireHandle retried after non-revoked LRU eviction');
+    assert.equal(freshB1.evicted, false);
+    assert.equal(freshB1.inUse, 1);
+    assert.equal(existsSync(freshB1.tempDir), true);
+    pool.releaseHandle(freshB1);
+
+    // Part C: withHandle holds inUse === 1 (never double-incremented) and releases cleanly in finally
+    const entryC = await makeEntry('race-with-handle');
+    const payloadC = makePayload(entryC);
+    let observedInUse = -1;
+    let capturedHandle: Awaited<ReturnType<typeof pool.acquireHandle>> | undefined;
+    await pool.withHandle(entryC, payloadC, async handle => {
+      observedInUse = handle.inUse;
+      capturedHandle = handle;
+      await pool.evictForConnector(f.owner.did.uri, entryC.entryId);
+      assert.equal(existsSync(handle.tempDir), true, 'handle stays alive while inside withHandle');
+    });
+    assert.equal(observedInUse, 1, 'withHandle must retain exactly once (inUse === 1)');
+    assert.equal(capturedHandle?.inUse, 0, 'withHandle must release in finally');
+    const deadlineC = Date.now() + 2000;
+    while (capturedHandle && existsSync(capturedHandle.tempDir) && Date.now() < deadlineC) {
+      await new Promise(r => setTimeout(r, 20));
+    }
+    assert.equal(existsSync(capturedHandle!.tempDir), false);
+  } finally {
+    await pool.close();
+    await f.close();
+  }
 });

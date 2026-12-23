@@ -35,6 +35,14 @@ export async function syncRemoteGrantsForClient(
   ownerDid: string,
   delegateDid: string,
 ): Promise<{ addedModules: string[] }> {
+  const isCurrentSession = async (): Promise<boolean> => {
+    if (ctx.getEnbox() !== api || api.connectedDid !== ownerDid) return false;
+    const auth = await ctx.auth();
+    return ctx.getEnbox() === api && auth.session?.did === ownerDid;
+  };
+
+  if (!(await isCurrentSession())) return { addedModules: [] };
+
   const [remoteEntries, localEntries] = await Promise.all([
     api.agent.permissions.fetchGrants({
       author: delegateDid,
@@ -56,6 +64,8 @@ export async function syncRemoteGrantsForClient(
       .catch(() => [] as Awaited<ReturnType<typeof api.agent.permissions.fetchGrants>>),
   ]);
 
+  if (!(await isCurrentSession())) return { addedModules: [] };
+
   const nowMs = Date.now();
   const activeRemote = remoteEntries.filter(({ grant }) => {
     const expiresAt = Date.parse(grant.dateExpires);
@@ -71,6 +81,7 @@ export async function syncRemoteGrantsForClient(
   let importedMessagesRead = false;
 
   for (const entry of newEntries) {
+    if (!(await isCurrentSession())) return { addedModules: [] };
     const encodedData = entry.message.encodedData;
     if (typeof encodedData !== 'string' || encodedData.length === 0) continue;
     const { encodedData: _discard, ...rawMessage } = entry.message;
@@ -122,6 +133,7 @@ export async function syncRemoteGrantsForClient(
     }
   }
 
+  if (!(await isCurrentSession())) return { addedModules: [] };
   if (newRevocations.length > 0) {
     mergeStoredSessionRevocations(newRevocations);
   }
@@ -144,7 +156,9 @@ export async function syncRemoteGrantsForClient(
     }
   }
 
+  if (!(await isCurrentSession())) return { addedModules: [] };
   const existingSaved = await ctx.approvedBundles();
+  if (!(await isCurrentSession())) return { addedModules: [] };
   const beforeByModule = new Map(existingSaved.map(bundle => [bundle.definition.module, bundle]));
   const nextByModule = new Map<string, ApprovedBundle>(existingSaved.map(bundle => [bundle.definition.module, bundle]));
   for (const base of baseIdentityBundles()) {
@@ -206,16 +220,18 @@ export async function syncRemoteGrantsForClient(
   }
 
   if (bundlesChanged) {
+    if (!(await isCurrentSession())) return { addedModules: [] };
     const auth = await ctx.auth();
-    const secretOwner = auth.session?.did || ownerDid;
+    if (ctx.getEnbox() !== api || auth.session?.did !== ownerDid) return { addedModules: [] };
     await auth.agent.secrets.put(
-      await ctx.approvalKey(secretOwner),
+      await ctx.approvalKey(ownerDid),
       new TextEncoder().encode(JSON.stringify([...nextByModule.values()])),
     );
   }
 
   const allBundles = [...nextByModule.values()];
   for (const bundle of bundlesToPrepare) {
+    if (!(await isCurrentSession())) return { addedModules: [] };
     try {
       const manifest = defineApplicationManifest({
         modules: [
@@ -231,7 +247,7 @@ export async function syncRemoteGrantsForClient(
     }
   }
 
-  if (importedMessagesRead) {
+  if (importedMessagesRead && (await isCurrentSession())) {
     const syncModules = [
       ...new Set(
         activeRemote.flatMap(({ grant }) => {
@@ -256,6 +272,7 @@ export async function syncRemoteGrantsForClient(
     }
   }
 
+  if (!(await isCurrentSession())) return { addedModules: [] };
   const resultModules = [...addedModules];
   if (importedCount > 0 || resultModules.length > 0) {
     ctx.clearInFlightQueries();

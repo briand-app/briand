@@ -226,7 +226,7 @@ export class CloudflareContainerProvisioner implements MachineProvisioner {
         const headers = await this.signMachineInternalHeaders(machineId, 'POST', preparePath, bodyStr, options);
         const prep = await this.fetchImpl(`${this.controlUrl}/proxy/${ownerHash}${preparePath}`, {
           method: 'POST',
-          headers,
+          headers: { ...headers, 'X-Briand-No-Wake': '1' },
           body: bodyStr,
           signal: AbortSignal.timeout(15_000),
         });

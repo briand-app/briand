@@ -13,9 +13,14 @@ import { type SchemaValidationResult, validateImportedSchema } from '../../schem
 import { enrichIdentityDocumentSources, IDENTITY_DOCUMENT_MODULE } from '../attachments.js';
 import { parentRecordRequiredResult } from '../directory.js';
 import { type ChatTurnContext, defineChatTool } from '../types.js';
+import {
+  alreadySettledResult,
+  filterSettledSaveRecords,
+  type ParentSaveInput,
+  settledCandidates,
+} from './records-write-settled.js';
 
 type CaptureDescriptor = ReturnType<typeof captureDescriptors>[number];
-type ParentSaveInput = { module: string; path: string; data: Record<string, unknown>; parentContextId?: string };
 
 function captureWaitResult(ctx: ChatTurnContext, error: unknown, message: string | ((wait: JobWaitError) => string)) {
   if (!(error instanceof JobWaitError)) throw error;
@@ -36,32 +41,6 @@ function formatSchemaProblems(
   return [
     ...new Set(errors.map(error => `${error.instancePath || rootLabel} ${error.message ?? error.keyword}`)),
   ].slice(0, 6);
-}
-
-function settledCandidates(
-  state: ChatTurnContext['state'],
-  excludeParentSetupRequired = false,
-): NonNullable<CaptureInput['candidates']> {
-  return Object.values(state.saves ?? {})
-    .filter(
-      save =>
-        save.outcome &&
-        (!excludeParentSetupRequired ||
-          (save.outcome.result as { status?: string } | undefined)?.status !== 'parent_setup_required'),
-    )
-    .flatMap(save => save.input.candidates ?? []);
-}
-
-function alreadySettledResult(state: ChatTurnContext['state'], message: string) {
-  return {
-    result: {
-      status: 'already_settled',
-      message,
-      records: Object.values(state.saves ?? {})
-        .flatMap(save => (save.outcome?.result as { records?: unknown[] } | undefined)?.records ?? [])
-        .slice(0, 100),
-    },
-  };
 }
 
 function recordNotFoundResult(missingRecordIds: string[]) {
@@ -337,9 +316,10 @@ function buildSaveCandidates(
   parentInput: ParentSaveInput | undefined,
   records: Record<string, unknown>[],
   args: Record<string, unknown>,
+  rawUncertainFields: unknown = args.uncertainFields,
 ) {
   const boundSourceAttachments = collectSourceAttachments(ctx, args.sourceAttachmentIds);
-  const uncertainByRecord = collectUncertainFields(args.uncertainFields, records.length);
+  const uncertainByRecord = collectUncertainFields(rawUncertainFields, records.length);
   const forceReview =
     args.requireReview === true ||
     ctx.isQuickCapture ||
@@ -541,28 +521,23 @@ function buildRecordsSaveTool(ctx: ChatTurnContext): InferenceTool {
       // When a turn runs again after the owner's decision, the model sees the same request and tends to
       // save the same records a second time, slightly reworded: the owner then got the card they had just
       // answered. What this turn has already settled (saved, found already present, or dismissed by the
-      // owner) is not proposed again. A record is the same when every field the two have in common agrees.
-      if (!parentInput) {
-        const settled = settledCandidates(ctx.state, true).filter(
-          candidate =>
-            candidate.module === moduleUri &&
-            candidate.path === pathName &&
-            (candidate.parentContextId ?? undefined) === (args.parentContextId ?? undefined),
-        );
-        if (settled.length) {
-          const same = (a: Record<string, unknown>, b: Record<string, unknown>) => {
-            const shared = Object.keys(a).filter(field => field in b);
-            return shared.length > 0 && shared.every(field => canonicalJson(a[field]) === canonicalJson(b[field]));
-          };
-          records = records.filter(record => !settled.some(candidate => same(record, candidate.data)));
-          if (!records.length) {
-            return alreadySettledResult(
-              ctx.state,
-              'These records were already settled earlier in this turn (saved, already present, or declined by the user). Do not save them again; tell the user the outcome.',
-            );
-          }
-        }
-      }
+      // owner) is not proposed again — scoped to non-delete operations with meaningful/identity overlap
+      // (never generic fields like `currency` or `status`), including parent+child saves.
+      const filtered = filterSettledSaveRecords({
+        state: ctx.state,
+        directoryList,
+        collection,
+        moduleUri,
+        pathName,
+        records,
+        rawUncertainFields: args.uncertainFields,
+        parentContextId: args.parentContextId as string | undefined,
+        parentInput,
+      });
+      if (filtered.settled) return filtered.response;
+      records = filtered.records;
+      const { remappedUncertainFields, effectiveParentContextId } = filtered;
+      parentInput = filtered.parentInput;
       if (collection && descriptor?.schema) {
         const validation = await validateRecordsForCorrection(
           ctx,
@@ -587,10 +562,11 @@ function buildRecordsSaveTool(ctx: ChatTurnContext): InferenceTool {
         key,
         moduleUri,
         pathName,
-        args.parentContextId as string | undefined,
+        effectiveParentContextId,
         parentInput,
         records,
         args,
+        remappedUncertainFields,
       );
       try {
         return {

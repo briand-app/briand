@@ -11,9 +11,14 @@ import {
   createConnectVerificationHandshake,
   parseWalletConnectUri,
   postRelayHandshake,
+  type ConnectRequest,
 } from '@enbox/connect';
-import { BriandProtocol } from '@briand/shared/briand-protocol';
+import { BriandProtocol, BRIAND_PROTOCOL_URI } from '@briand/shared/briand-protocol';
+import { PROFILE_PROTOCOL_URI } from '@briand/shared/module-directory';
+import { PROTOCOL_CATALOG } from '@briand/shared/protocol-catalog';
 import { purgeTargetDigest } from '@briand/shared/purge-plan';
+import { DwnInterfaceName, DwnMethodName } from '@enbox/dwn-sdk-js';
+import { assertReadOnlyGrants } from './wallet-oauth/transactions/grants.js';
 import { createApp } from './app.js';
 import { InferenceAuth } from './inference-auth.js';
 import { createInProcessDwnRpc } from './test-support/background-dwn-harness.js';
@@ -707,6 +712,161 @@ test('Full OAuth 2.1 + @enbox/connect delegate-read E2E with encrypted remote DW
     assert.match(mcpAfterRevoke.headers.get('www-authenticate') || '', /resource_metadata=/);
   } finally {
     aliceEnbox.close();
+    await app.locals.mcpRegistry?.close();
+    await app.locals.coordinator?.close();
+    oauthIssuer.close();
+    server.closeAllConnections();
+    await closeServer();
+    await (harness.agent as EnboxUserAgent).shutdown({ syncStopTimeoutMs: 250 });
+    await harness.closeStorage();
+    await rm(testDir, { recursive: true, force: true });
+  }
+});
+
+test('Batch 1 Fix 3: transitive `uses` dependency (devices/v1 -> belongings/v1) passes verifyConnectResponsePayload with Modules.Query only', async () => {
+  const testDir = await mkdtemp(join(tmpdir(), 'enbox-connect-transitive-'));
+  const harness = await PlatformAgentTestHarness.setup({
+    agentClass: EnboxUserAgent,
+    agentStores: 'memory',
+    testDataLocation: testDir,
+  });
+  await harness.createAgentDid({ publish: false });
+  const inProcessRpc = createInProcessDwnRpc(harness);
+  harness.agent.rpc = inProcessRpc;
+  const alice = await harness.createIdentity({
+    name: 'Alice Devices',
+    publish: false,
+    testDwnUrls: [TEST_DWN_URL],
+  });
+
+  const devicesBundle = PROTOCOL_CATALOG.find(b => b.id === 'devices')!;
+  const belongingsBundle = PROTOCOL_CATALOG.find(b => b.id === 'belongings')!;
+  const devicesUri = devicesBundle.definition.module;
+  const belongingsUri = belongingsBundle.definition.module;
+
+  const oauthIssuer = new OAuthIssuer({
+    masterKey: TEST_MASTER_KEY,
+    issuerUrl: 'https://enbox.id',
+    didResolver: harness.agent.did,
+  });
+  const app = createApp({
+    auth: new InferenceAuth({
+      managementVerifier: async () => true,
+      audience: ['http://127.0.0.1:5173'],
+      secure: false,
+    }),
+    origin: 'http://127.0.0.1:5173',
+    oauthIssuer,
+    didResolver: harness.agent.did,
+    dwnRpcClient: inProcessRpc,
+  });
+  const { server, baseUrl, close: closeServer } = await startHttpServer(app);
+
+  try {
+    const tx = await oauthIssuer.walletTransactions.beginConnectTransaction({
+      mode: 'delegate-read',
+      scopeProtocols: ['devices'],
+      transportBaseUrl: baseUrl,
+    });
+    const parsedUri = parseWalletConnectUri(tx.connectUri)!;
+    const requestJwe = await (await fetch(parsedUri.requestUri)).text();
+    const openedReq = await ConnectProvider.openRequest({
+      jwe: requestJwe,
+      decryption: { mode: 'dir', requestKey: parsedUri.encryptionKey },
+    });
+
+    // Verify request includes belongings/v1 with Modules.Query ONLY
+    const belongingsReq = openedReq.permissionRequests.find(r => r.moduleDefinition.module === belongingsUri);
+    assert.ok(belongingsReq, 'expected transitive belongings/v1 permission request');
+    assert.ok(
+      belongingsReq.permissionScopes.every(
+        s => s.interface === DwnInterfaceName.Modules && s.method === DwnMethodName.Query,
+      ),
+      'transitive dependency must request Modules.Query only',
+    );
+
+    const { responseSigner, ...connectApproval } = await executeConnectApproval({
+      agent: harness.agent,
+      providerDid: alice.did.uri,
+      request: openedReq,
+      transport: 'relay',
+      verifiedRequesterOrigin: 'https://enbox.id',
+    });
+    const handshake = await createConnectVerificationHandshake({ request: openedReq, requestJwe });
+    assert.equal(openedReq.reply.mode, 'direct_post');
+    await postRelayHandshake({
+      callbackUrl: openedReq.reply.callbackUrl,
+      state: openedReq.state,
+      walletEpk: handshake.walletEpk,
+    });
+    const sealedResponse = await ConnectProvider.sealApprovedResponse({
+      request: openedReq,
+      providerDid: alice.did.uri,
+      approval: connectApproval,
+      signer: responseSigner,
+      handshakeKey: handshake.walletEpk,
+    });
+    const cbRes = await fetch(openedReq.reply.callbackUrl, {
+      method: 'POST',
+      headers: { 'Content-Type': 'application/x-www-form-urlencoded' },
+      body: new URLSearchParams({ state: openedReq.state, id_token: sealedResponse }).toString(),
+    });
+    assert.equal(cbRes.status, 201);
+
+    // verifyWalletCallbackOnce -> verifyConnectResponsePayload must succeed cleanly
+    const verified = await oauthIssuer.walletTransactions.verifyWalletCallbackOnce({
+      transactionId: tx.transactionId,
+    });
+    assert.equal(verified.ownerDid, alice.did.uri);
+    assert.deepEqual(
+      new Set(verified.session.scopeProtocols),
+      new Set([BRIAND_PROTOCOL_URI, PROFILE_PROTOCOL_URI, devicesUri]),
+      'scopeProtocols must remain scoped to direct requested modules only (excluding transitive belongings/v1)',
+    );
+
+    // Security invariant: a Records.Read grant for a transitive-only module MUST still be rejected!
+    const forgedReq: ConnectRequest = {
+      ...openedReq,
+      permissionRequests: [
+        ...openedReq.permissionRequests.filter(r => r.moduleDefinition.module !== belongingsUri),
+        {
+          moduleDefinition: belongingsReq.moduleDefinition,
+          permissionScopes: [
+            {
+              module: belongingsUri,
+              interface: DwnInterfaceName.Modules as const,
+              method: DwnMethodName.Query as const,
+            },
+            {
+              module: belongingsUri,
+              interface: DwnInterfaceName.Records as const,
+              method: DwnMethodName.Read as const,
+            },
+          ],
+        },
+      ],
+    };
+    const forgedApproval = await executeConnectApproval({
+      agent: harness.agent,
+      providerDid: alice.did.uri,
+      request: forgedReq,
+      transport: 'relay',
+      verifiedRequesterOrigin: 'https://enbox.id',
+    });
+    assert.throws(
+      () =>
+        assertReadOnlyGrants(
+          forgedApproval.delegateGrants!,
+          forgedApproval.sessionRevocations ?? [],
+          new Set([BRIAND_PROTOCOL_URI, PROFILE_PROTOCOL_URI, devicesUri]),
+          alice.did.uri,
+          forgedApproval.delegatePortableDid!.uri,
+          new Set([belongingsUri]),
+        ),
+      /was not requested/,
+      'Records.Read grant for transitive dependency must be rejected',
+    );
+  } finally {
     await app.locals.mcpRegistry?.close();
     await app.locals.coordinator?.close();
     oauthIssuer.close();

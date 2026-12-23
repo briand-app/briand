@@ -163,35 +163,312 @@ function inspectUrlLiteral(node, text, problems) {
   }
 }
 
-function extractUrlString(expr) {
-  if (!expr) return undefined;
-  if (ts.isStringLiteral(expr) || ts.isNoSubstitutionTemplateLiteral(expr)) return expr.text;
-  if (ts.isTemplateExpression(expr)) {
-    return expr.head.text + expr.templateSpans.map(span => 'placeholder' + span.literal.text).join('');
-  }
-  if (
-    ts.isNewExpression(expr) &&
-    ts.isIdentifier(expr.expression) &&
-    expr.expression.text === 'URL' &&
-    expr.arguments?.length
+const GLOBAL_CONTAINER_NAMES = new Set(['globalThis', 'window', 'self', 'top', 'parent', 'frames']);
+const BLOCKED_BRACKET_GLOBAL_PROPS = new Set([
+  'fetch',
+  'Request',
+  'WebSocket',
+  'EventSource',
+  'XMLHttpRequest',
+  'sendBeacon',
+  'eval',
+  'Function',
+  'importScripts',
+  'navigator',
+]);
+const NETWORK_CONSTRUCTOR_NAMES = new Set(['Request', 'WebSocket', 'EventSource']);
+const URL_MUTATION_PROPS = new Set(['href', 'origin', 'protocol', 'host', 'hostname', 'port', 'username', 'password']);
+
+function unwrapSyntaxExpr(expr) {
+  let cur = expr;
+  while (
+    cur &&
+    (ts.isParenthesizedExpression(cur) ||
+      ts.isAsExpression(cur) ||
+      ts.isNonNullExpression(cur) ||
+      ts.isSatisfiesExpression(cur))
   ) {
-    return extractUrlString(expr.arguments[0]);
+    cur = cur.expression;
+  }
+  return cur;
+}
+
+function getGlobalOrNavigatorName(expr) {
+  const unwrapped = unwrapSyntaxExpr(expr);
+  if (!unwrapped) return undefined;
+  if (ts.isIdentifier(unwrapped)) {
+    if (GLOBAL_CONTAINER_NAMES.has(unwrapped.text) || unwrapped.text === 'navigator') return unwrapped.text;
+    return undefined;
+  }
+  if (ts.isPropertyAccessExpression(unwrapped)) {
+    const base = getGlobalOrNavigatorName(unwrapped.expression);
+    if (base && (GLOBAL_CONTAINER_NAMES.has(unwrapped.name.text) || unwrapped.name.text === 'navigator')) {
+      return `${base}.${unwrapped.name.text}`;
+    }
   }
   return undefined;
 }
 
-function checkNetworkCallUrl(node, argNode, problems) {
-  const raw = extractUrlString(argNode);
-  if (!raw) return;
-  const match = /^(https?|wss?):\/\/([^/\s?#]+)/i.exec(raw.trim());
-  if (!match) return;
+function collectMutatedUrlIdentifiers(root) {
+  const mutated = new Set();
+  const visit = node => {
+    if (ts.isBinaryExpression(node) && node.operatorToken.kind === ts.SyntaxKind.EqualsToken) {
+      const lhs = unwrapSyntaxExpr(node.left);
+      if (
+        ts.isPropertyAccessExpression(lhs) &&
+        ts.isIdentifier(lhs.expression) &&
+        URL_MUTATION_PROPS.has(lhs.name.text)
+      ) {
+        mutated.add(lhs.expression.text);
+      } else if (ts.isElementAccessExpression(lhs) && ts.isIdentifier(lhs.expression)) {
+        mutated.add(lhs.expression.text);
+      }
+    } else if (
+      ts.isCallExpression(node) &&
+      ts.isPropertyAccessExpression(node.expression) &&
+      ts.isIdentifier(node.expression.expression) &&
+      node.expression.expression.text === 'Object' &&
+      (node.expression.name.text === 'assign' || node.expression.name.text === 'defineProperty') &&
+      node.arguments.length >= 1 &&
+      ts.isIdentifier(unwrapSyntaxExpr(node.arguments[0]))
+    ) {
+      mutated.add(unwrapSyntaxExpr(node.arguments[0]).text);
+    }
+    ts.forEachChild(node, visit);
+  };
+  visit(root);
+  return mutated;
+}
+
+const mutatedUrlIdentifiers = collectMutatedUrlIdentifiers(generatedSource);
+
+function normalizeSegments(segments) {
+  const merged = [];
+  for (const seg of segments) {
+    const prev = merged[merged.length - 1];
+    if ('static' in seg && prev && 'static' in prev) {
+      prev.static += seg.static;
+    } else if ('dynamic' in seg && prev && 'dynamic' in prev) {
+      continue;
+    } else if ('static' in seg && seg.static === '') {
+      continue;
+    } else {
+      merged.push('static' in seg ? { static: seg.static } : { dynamic: true });
+    }
+  }
+  return merged.length ? merged : [{ static: '' }];
+}
+
+function combineSegmentBranches(leftBranches, rightBranches) {
+  const out = [];
+  for (const l of leftBranches) {
+    for (const r of rightBranches) {
+      out.push(normalizeSegments([...l, ...r]));
+      if (out.length >= 8) return out;
+    }
+  }
+  return out;
+}
+
+function resolveFullyStaticString(expr, scope, seen = new Set(), depth = 0) {
+  const branches = resolveUrlBranches(expr, scope, seen, depth);
+  if (!branches || branches.length !== 1) return undefined;
+  const segs = branches[0];
+  if (segs.length === 1 && 'static' in segs[0]) return segs[0].static;
+  return undefined;
+}
+
+function resolveUrlBranches(rawExpr, scope, seen = new Set(), depth = 0) {
+  if (!rawExpr || depth > 12) return null;
+  const expr = unwrapSyntaxExpr(rawExpr);
+  if (!expr) return null;
+
+  if (ts.isStringLiteral(expr) || ts.isNoSubstitutionTemplateLiteral(expr)) {
+    return [[{ static: expr.text }]];
+  }
+  if (ts.isTemplateExpression(expr)) {
+    let branches = [[{ static: expr.head.text }]];
+    for (const span of expr.templateSpans) {
+      const spanBranches = resolveUrlBranches(span.expression, scope, seen, depth + 1);
+      const nextPart = spanBranches ?? [[{ dynamic: true }]];
+      branches = combineSegmentBranches(branches, nextPart);
+      if (span.literal.text) {
+        branches = combineSegmentBranches(branches, [[{ static: span.literal.text }]]);
+      }
+    }
+    return branches;
+  }
+  if (ts.isBinaryExpression(expr) && expr.operatorToken.kind === ts.SyntaxKind.PlusToken) {
+    const leftBranches = resolveUrlBranches(expr.left, scope, seen, depth + 1);
+    const rightBranches = resolveUrlBranches(expr.right, scope, seen, depth + 1);
+    if (!leftBranches) return null;
+    return combineSegmentBranches(leftBranches, rightBranches ?? [[{ dynamic: true }]]);
+  }
+  if (ts.isConditionalExpression(expr)) {
+    const whenTrue = resolveUrlBranches(expr.whenTrue, scope, seen, depth + 1);
+    const whenFalse = resolveUrlBranches(expr.whenFalse, scope, seen, depth + 1);
+    if (!whenTrue || !whenFalse) return null;
+    return [...whenTrue, ...whenFalse].slice(0, 8);
+  }
+  if (ts.isIdentifier(expr)) {
+    if (seen.has(expr.text)) return null;
+    const init = scope.get(expr.text);
+    if (!init) return null;
+    const nextSeen = new Set(seen);
+    nextSeen.add(expr.text);
+    if (
+      ts.isNewExpression(unwrapSyntaxExpr(init)) &&
+      ts.isIdentifier(unwrapSyntaxExpr(init).expression) &&
+      unwrapSyntaxExpr(init).expression.text === 'URL' &&
+      mutatedUrlIdentifiers.has(expr.text)
+    ) {
+      return null;
+    }
+    return resolveUrlBranches(init, scope, nextSeen, depth + 1);
+  }
+  if (ts.isNewExpression(expr)) {
+    const ctor = unwrapSyntaxExpr(expr.expression);
+    const ctorName = ts.isIdentifier(ctor)
+      ? ctor.text
+      : ts.isPropertyAccessExpression(ctor) && getGlobalOrNavigatorName(ctor.expression)
+        ? ctor.name.text
+        : undefined;
+    if (ctorName === 'URL' && expr.arguments?.length) {
+      if (expr.arguments.length === 1) {
+        return resolveUrlBranches(expr.arguments[0], scope, seen, depth + 1);
+      }
+      const firstBranches = resolveUrlBranches(expr.arguments[0], scope, seen, depth + 1);
+      const baseBranches = resolveUrlBranches(expr.arguments[1], scope, seen, depth + 1);
+      if (!firstBranches) return null;
+      const resolved = [];
+      for (const segs of firstBranches) {
+        const firstSeg = segs[0];
+        if (!firstSeg || !('static' in firstSeg)) return null;
+        const trimmed = firstSeg.static.trimStart();
+        if (/^(https?|wss?):\/\//i.test(trimmed)) {
+          resolved.push(segs);
+          continue;
+        }
+        if (trimmed.startsWith('//') || !baseBranches) return null;
+        for (const baseSegs of baseBranches) {
+          const baseFirst = baseSegs[0];
+          if (!baseFirst || !('static' in baseFirst) || baseSegs.some(s => 'dynamic' in s)) return null;
+          try {
+            const combined = new URL(trimmed, baseFirst.static).href;
+            resolved.push(normalizeSegments([{ static: combined }, ...segs.slice(1)]));
+          } catch {
+            return null;
+          }
+        }
+      }
+      return resolved.length ? resolved.slice(0, 8) : null;
+    }
+    if (ctorName === 'Request' && expr.arguments?.length) {
+      return resolveUrlBranches(expr.arguments[0], scope, seen, depth + 1);
+    }
+  }
+  if (ts.isCallExpression(expr) && ts.isPropertyAccessExpression(expr.expression)) {
+    const method = expr.expression.name.text;
+    if (method === 'toString' && expr.arguments.length === 0) {
+      return resolveUrlBranches(expr.expression.expression, scope, seen, depth + 1);
+    }
+    if (method === 'concat') {
+      let branches = resolveUrlBranches(expr.expression.expression, scope, seen, depth + 1);
+      if (!branches) return null;
+      for (const arg of expr.arguments) {
+        const argBranches = resolveUrlBranches(arg, scope, seen, depth + 1);
+        branches = combineSegmentBranches(branches, argBranches ?? [[{ dynamic: true }]]);
+      }
+      return branches;
+    }
+  }
+  if (ts.isPropertyAccessExpression(expr) && expr.name.text === 'href') {
+    const target = unwrapSyntaxExpr(expr.expression);
+    if (ts.isIdentifier(target) && mutatedUrlIdentifiers.has(target.text)) return null;
+    return resolveUrlBranches(target, scope, seen, depth + 1);
+  }
+  return null;
+}
+
+function validateUrlSegments(node, segments, problems) {
+  const first = segments[0];
+  const hasDynamic = segments.some(seg => 'dynamic' in seg);
+  if (!first || !('static' in first)) {
+    problems.push(
+      located(
+        lineOf(node),
+        'External network request URL cannot be statically verified. Use a literal URL for an approved public service, a relative path, or fetchDataSource()/useDataSource() for declared manifest dataSources.',
+      ),
+    );
+    return;
+  }
+  const prefix = first.static.trimStart();
+  if (!prefix) {
+    problems.push(
+      located(
+        lineOf(node),
+        'External network request URL cannot be statically verified. Use a literal URL for an approved public service, a relative path, or fetchDataSource()/useDataSource() for declared manifest dataSources.',
+      ),
+    );
+    return;
+  }
+  // Relative same-origin paths (strictly disallowing protocol-relative '//' and '/' + dynamic).
+  if (
+    prefix.startsWith('./') ||
+    prefix.startsWith('../') ||
+    /^\/[^/\\]/.test(prefix) ||
+    (!hasDynamic && prefix === '/') ||
+    (!hasDynamic && /^[a-zA-Z0-9._-]+(?:\/[a-zA-Z0-9._-]+)*(?:\?[^#]*)?(?:#.*)?$/.test(prefix))
+  ) {
+    return;
+  }
+  if (prefix.startsWith('//')) {
+    problems.push(
+      located(
+        lineOf(node),
+        'Protocol-relative external URLs are not allowed. Use an explicit https:// URL for an approved keyless public service or fetchDataSource()/useDataSource().',
+      ),
+    );
+    return;
+  }
+  const absMatch = /^(https?|wss?):\/\/([^/\s?#]*)(.*)$/i.exec(prefix);
+  if (!absMatch) {
+    problems.push(
+      located(
+        lineOf(node),
+        'External network request URL cannot be statically verified. Use a literal https:// URL for an approved public service, a relative path, or fetchDataSource()/useDataSource().',
+      ),
+    );
+    return;
+  }
+  const rawAuthority = absMatch[2];
+  const afterAuthority = absMatch[3];
+  // When dynamic segments follow, require a fixed authority terminated by '/', '?', or '#' in the static prefix.
+  if (!rawAuthority || (hasDynamic && !/^[/#?]/.test(afterAuthority))) {
+    problems.push(
+      located(
+        lineOf(node),
+        'External network request host must be statically fixed to an approved service. Use fetchDataSource()/useDataSource() for dynamic external URLs.',
+      ),
+    );
+    return;
+  }
   let host = '';
   try {
-    host = new URL(raw.replace(/\{[^}]+\}/g, 's')).hostname.toLowerCase();
+    host = new URL(prefix.replace(/\{[^}]+\}/g, 's')).hostname.toLowerCase();
   } catch {
-    host = match[2].split(':')[0].toLowerCase();
+    host = '';
   }
-  if (!host || host === 'localhost' || host === '127.0.0.1') return;
+  if (!host) {
+    problems.push(
+      located(
+        lineOf(node),
+        'External network request URL is malformed or cannot be verified against an approved host.',
+      ),
+    );
+    return;
+  }
+  if (host === 'localhost' || host === '127.0.0.1') return;
   if (!isApprovedExternalHost(host)) {
     problems.push(
       located(
@@ -202,7 +479,93 @@ function checkNetworkCallUrl(node, argNode, problems) {
   }
 }
 
-function inspectSource(node, problems) {
+function checkNetworkCallUrl(node, argNode, scope, problems) {
+  if (!argNode) {
+    problems.push(
+      located(
+        lineOf(node),
+        'External network request URL cannot be statically verified. Use a literal URL for an approved public service, a relative path, or fetchDataSource()/useDataSource().',
+      ),
+    );
+    return;
+  }
+  const branches = resolveUrlBranches(argNode, scope);
+  if (!branches || !branches.length) {
+    problems.push(
+      located(
+        lineOf(node),
+        'External network request URL cannot be statically verified. Use a literal URL for an approved public service, a relative path, or fetchDataSource()/useDataSource() for dynamic URLs.',
+      ),
+    );
+    return;
+  }
+  for (const segments of branches) {
+    validateUrlSegments(node, segments, problems);
+  }
+}
+
+function collectBoundNames(nameNode, out) {
+  if (ts.isIdentifier(nameNode)) {
+    out.push(nameNode.text);
+  } else if (ts.isObjectBindingPattern(nameNode) || ts.isArrayBindingPattern(nameNode)) {
+    for (const el of nameNode.elements) {
+      if (ts.isBindingElement(el)) collectBoundNames(el.name, out);
+    }
+  }
+}
+
+function extendScopeForContainer(node, parentScope) {
+  const needsScope =
+    ts.isSourceFile(node) ||
+    ts.isBlock(node) ||
+    ts.isModuleBlock(node) ||
+    ts.isCaseClause(node) ||
+    ts.isDefaultClause(node) ||
+    ts.isFunctionLike(node);
+  if (!needsScope) return parentScope;
+
+  const childScope = new Map(parentScope);
+  if (ts.isFunctionLike(node)) {
+    for (const param of node.parameters) {
+      const names = [];
+      collectBoundNames(param.name, names);
+      for (const n of names) childScope.set(n, null);
+    }
+  }
+  const statements =
+    ts.isSourceFile(node) ||
+    ts.isBlock(node) ||
+    ts.isModuleBlock(node) ||
+    ts.isCaseClause(node) ||
+    ts.isDefaultClause(node)
+      ? node.statements
+      : undefined;
+  if (statements) {
+    for (const stmt of statements) {
+      if (ts.isVariableStatement(stmt)) {
+        const isConst = (stmt.declarationList.flags & ts.NodeFlags.Const) !== 0;
+        for (const decl of stmt.declarationList.declarations) {
+          if (ts.isIdentifier(decl.name)) {
+            childScope.set(decl.name.text, isConst && decl.initializer ? decl.initializer : null);
+          } else {
+            const names = [];
+            collectBoundNames(decl.name, names);
+            for (const n of names) childScope.set(n, null);
+          }
+        }
+      } else if (ts.isFunctionDeclaration(stmt) && stmt.name) {
+        childScope.set(stmt.name.text, null);
+      } else if (ts.isClassDeclaration(stmt) && stmt.name) {
+        childScope.set(stmt.name.text, null);
+      }
+    }
+  }
+  return childScope;
+}
+
+function inspectSource(node, problems, parentScope = new Map()) {
+  const scope = extendScopeForContainer(node, parentScope);
+
   let specifier;
   if (ts.isImportDeclaration(node) || ts.isExportDeclaration(node)) specifier = node.moduleSpecifier;
   else if (
@@ -230,18 +593,102 @@ function inspectSource(node, problems) {
     const combined = node.head.text + node.templateSpans.map(span => '${expr}' + span.literal.text).join('');
     inspectUrlLiteral(node, combined, problems);
   }
+  // Block computed/bracket access on global containers and navigator (prevents globalThis['fetch'], window['fe'+'tch'], etc.).
+  if (ts.isElementAccessExpression(node)) {
+    const targetName = getGlobalOrNavigatorName(node.expression);
+    if (targetName) {
+      const propName = resolveFullyStaticString(node.argumentExpression, scope);
+      if (propName === undefined || BLOCKED_BRACKET_GLOBAL_PROPS.has(propName)) {
+        problems.push(
+          located(
+            lineOf(node),
+            `Bracket access on '${targetName}'${propName ? ` for '${propName}'` : ''} is not allowed in generated app code. Call fetch() directly with an approved URL or use fetchDataSource()/useDataSource().`,
+          ),
+        );
+      }
+    }
+  }
+  // Block destructuring network/code globals directly from globalThis/window/self/navigator.
+  if (ts.isVariableDeclaration(node) && ts.isObjectBindingPattern(node.name) && node.initializer) {
+    const targetName = getGlobalOrNavigatorName(node.initializer);
+    if (targetName) {
+      for (const el of node.name.elements) {
+        if (!ts.isBindingElement(el)) continue;
+        let propName;
+        if (!el.propertyName) {
+          propName = ts.isIdentifier(el.name) ? el.name.text : undefined;
+        } else if (ts.isIdentifier(el.propertyName) || ts.isStringLiteral(el.propertyName)) {
+          propName = el.propertyName.text;
+        } else if (ts.isComputedPropertyName(el.propertyName)) {
+          propName = resolveFullyStaticString(el.propertyName.expression, scope);
+          if (propName === undefined) {
+            problems.push(
+              located(lineOf(el), `Computed destructuring from '${targetName}' is not allowed in generated app code.`),
+            );
+            continue;
+          }
+        }
+        if (propName && BLOCKED_BRACKET_GLOBAL_PROPS.has(propName)) {
+          problems.push(
+            located(
+              lineOf(el),
+              `Destructuring '${propName}' from '${targetName}' is not allowed in generated app code. Call fetch() directly with an approved URL or use fetchDataSource()/useDataSource().`,
+            ),
+          );
+        }
+      }
+    }
+  }
+  // Block navigator.sendBeacon / sendBeacon and XMLHttpRequest across all call/property/new forms.
+  if (ts.isPropertyAccessExpression(node)) {
+    if (node.name.text === 'sendBeacon') {
+      problems.push(
+        located(
+          lineOf(node),
+          'navigator.sendBeacon is not allowed in generated app code. Use fetchDataSource()/useDataSource() for declared external sources.',
+        ),
+      );
+    } else if (node.name.text === 'XMLHttpRequest' && getGlobalOrNavigatorName(node.expression)) {
+      problems.push(
+        located(
+          lineOf(node),
+          'XMLHttpRequest is not allowed in generated app code. Use fetch() with an approved public service or fetchDataSource()/useDataSource().',
+        ),
+      );
+    }
+  }
   // Topic 14: enforce external API consent statically while keeping CSP connect-src open for arbitrary DWNs.
   if (ts.isCallExpression(node)) {
-    const callee = node.expression;
-    if (
+    const callee = unwrapSyntaxExpr(node.expression);
+    if (ts.isIdentifier(callee) && callee.text === 'sendBeacon') {
+      problems.push(
+        located(
+          lineOf(node),
+          'sendBeacon is not allowed in generated app code. Use fetchDataSource()/useDataSource() for declared external sources.',
+        ),
+      );
+    } else if (
       (ts.isIdentifier(callee) && callee.text === 'fetch') ||
       (ts.isPropertyAccessExpression(callee) && callee.name.text === 'fetch')
     ) {
-      checkNetworkCallUrl(node, node.arguments[0], problems);
+      checkNetworkCallUrl(node, node.arguments[0], scope, problems);
     }
-  } else if (ts.isNewExpression(node) && ts.isIdentifier(node.expression)) {
-    if (['Request', 'WebSocket', 'EventSource'].includes(node.expression.text) && node.arguments?.length) {
-      checkNetworkCallUrl(node, node.arguments[0], problems);
+  } else if (ts.isNewExpression(node)) {
+    const ctor = unwrapSyntaxExpr(node.expression);
+    const ctorName = ts.isIdentifier(ctor)
+      ? ctor.text
+      : ts.isPropertyAccessExpression(ctor) && getGlobalOrNavigatorName(ctor.expression)
+        ? ctor.name.text
+        : undefined;
+    if (ctorName === 'XMLHttpRequest') {
+      problems.push(
+        located(
+          lineOf(node),
+          'XMLHttpRequest is not allowed in generated app code. Use fetch() with an approved public service or fetchDataSource()/useDataSource().',
+        ),
+      );
+    } else if (ctorName && NETWORK_CONSTRUCTOR_NAMES.has(ctorName)) {
+      checkNetworkCallUrl(node, node.arguments?.[0], scope, problems);
     }
   }
   if (ts.isJsxOpeningElement(node) || ts.isJsxSelfClosingElement(node)) {
@@ -261,7 +708,7 @@ function inspectSource(node, problems) {
       }
     }
   }
-  ts.forEachChild(node, child => inspectSource(child, problems));
+  ts.forEachChild(node, child => inspectSource(child, problems, scope));
 }
 {
   const problems = [];
@@ -352,14 +799,17 @@ const breakingCodes = new Set([
   2304, 2552, 2580, 2581, 2582, 2583, 2584, 2591, 2593, 2503, 2307, 2305, 2306, 2614, 2724, 2349, 2351, 2448, 2449,
   2450, 2451, 2300, 2393, 2604, 2657, 2693,
 ]);
-const disallowedGlobals = new Set(['eval', 'Function', 'importScripts']);
+const disallowedGlobals = new Set(['eval', 'Function', 'importScripts', 'XMLHttpRequest']);
+const directCallOnlyNetworkGlobals = new Set(['fetch', 'Request', 'WebSocket', 'EventSource']);
 function breaks(diagnostic) {
   if (diagnostic.category !== ts.DiagnosticCategory.Error) return false;
   const code = diagnostic.code;
   if (code < 2000 || (code >= 17000 && code < 18000) || breakingCodes.has(code)) return true;
   return (
     code === 2339 &&
-    /does not exist on type 'typeof /.test(ts.flattenDiagnosticMessageText(diagnostic.messageText, ' '))
+    /does not exist on type '(?:typeof |GuardedModuleStore')/.test(
+      ts.flattenDiagnosticMessageText(diagnostic.messageText, ' '),
+    )
   );
 }
 
@@ -423,6 +873,29 @@ function checkTypes(requiredWrites, checkWalletUi) {
   let usesWalletUi = false;
   let referencesWalletConnect = false;
 
+  function isTypeOnlyPosition(node) {
+    let cur = node;
+    while (cur && cur.parent) {
+      const p = cur.parent;
+      if (
+        ts.isTypeNode(p) ||
+        ts.isTypeReferenceNode(p) ||
+        ts.isTypeQueryNode(p) ||
+        ts.isTypeAliasDeclaration(p) ||
+        ts.isInterfaceDeclaration(p) ||
+        ts.isExpressionWithTypeArguments(p)
+      ) {
+        return true;
+      }
+      if (ts.isQualifiedName(p) || ts.isPropertyAccessExpression(p)) {
+        cur = p;
+        continue;
+      }
+      break;
+    }
+    return false;
+  }
+
   function inspectGlobals(node) {
     if (ts.isIdentifier(node) && disallowedGlobals.has(node.text) && !reported.has(node.text)) {
       const parent = node.parent;
@@ -430,9 +903,8 @@ function checkTypes(requiredWrites, checkWalletUi) {
         (ts.isPropertyAccessExpression(parent) && parent.name === node) ||
         (ts.isPropertyAssignment(parent) && parent.name === node) ||
         ts.isJsxAttribute(parent) ||
-        ts.isTypeReferenceNode(parent) ||
+        isTypeOnlyPosition(node) ||
         ts.isTypeOfExpression(parent) ||
-        ts.isTypeQueryNode(parent) ||
         ((ts.isPropertySignature(parent) ||
           ts.isBindingElement(parent) ||
           ts.isParameter(parent) ||
@@ -447,6 +919,49 @@ function checkTypes(requiredWrites, checkWalletUi) {
             `${node.text} is not allowed in generated app code.`,
           ),
         );
+      }
+    }
+    if (ts.isIdentifier(node) && directCallOnlyNetworkGlobals.has(node.text)) {
+      const parent = node.parent;
+      const isGlobalProp =
+        ts.isPropertyAccessExpression(parent) &&
+        parent.name === node &&
+        Boolean(getGlobalOrNavigatorName(parent.expression));
+      const nonGlobalNamed =
+        (ts.isPropertyAccessExpression(parent) && parent.name === node && !isGlobalProp) ||
+        (ts.isPropertyAssignment(parent) && parent.name === node) ||
+        ts.isJsxAttribute(parent) ||
+        isTypeOnlyPosition(node) ||
+        ts.isTypeOfExpression(parent) ||
+        (ts.isBinaryExpression(parent) &&
+          parent.operatorToken.kind === ts.SyntaxKind.InstanceOfKeyword &&
+          parent.right === node) ||
+        ((ts.isPropertySignature(parent) ||
+          ts.isBindingElement(parent) ||
+          ts.isParameter(parent) ||
+          ts.isVariableDeclaration(parent)) &&
+          parent.name === node);
+      if (!nonGlobalNamed) {
+        const refNode = isGlobalProp ? parent : node;
+        const refParent = refNode.parent;
+        const isDirectCall =
+          (node.text === 'fetch' &&
+            ts.isCallExpression(refParent) &&
+            unwrapSyntaxExpr(refParent.expression) === refNode) ||
+          (node.text !== 'fetch' &&
+            ts.isNewExpression(refParent) &&
+            unwrapSyntaxExpr(refParent.expression) === refNode);
+        if (!isDirectCall) {
+          const declarations = checker.getSymbolAtLocation(node)?.declarations ?? [];
+          if (declarations.length && declarations.every(declaration => declaration.getSourceFile() !== appFile)) {
+            problems.push(
+              located(
+                appFile.getLineAndCharacterOfPosition(node.getStart(appFile)).line + 1,
+                `Do not alias or indirectly invoke '${node.text}'. Call ${node.text === 'fetch' ? 'fetch()' : `new ${node.text}()`} directly with an approved URL or use fetchDataSource()/useDataSource().`,
+              ),
+            );
+          }
+        }
       }
     }
     if (ts.isPropertyAccessExpression(node) && node.name.text === 'connect') {

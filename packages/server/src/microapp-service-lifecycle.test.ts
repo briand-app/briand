@@ -1375,6 +1375,7 @@ test('cancelling v2 publish with transient DWN read failure keeps live v1 online
     assert.equal(mockR2.releases.get(slug)?.state, 'active');
     assert.equal(mockR2.releases.get(slug)?.versionId, v1Id);
     assert.equal(mockR2.releases.get(slug)?.deploymentId, p1Pub.deploymentId);
+    failAppQueryOnce = false;
 
     // 3. Finding #3: Start a v1 republish that uploads to host then fails BEFORE DWN metadata write;
     //    then publish v2 to completion; then resume the old failed v1 job -> DWN MUST stay on v2 (matching host)!

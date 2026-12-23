@@ -186,21 +186,23 @@ export class DelegatedConnectorMcpStore implements MemoryMcpDataStore {
     live: { entry: ConnectorRegistrationEntry; unsealed: SealedDelegatePayload },
     fn: (enbox: Enbox) => Promise<T>,
   ): Promise<T> {
-    const handle = await this.options.sessionPool.acquireHandle(live.entry, live.unsealed);
-    this.options.sessionPool.retainHandle(handle);
-    try {
-      return await fn(handle.enbox);
-    } catch (err) {
-      const code = (err as { status?: { code?: number } })?.status?.code;
-      const msg = err instanceof Error ? err.message : String(err);
-      if (code === 401 || code === 403 || /unauthorized|forbidden|revoked|grant/i.test(msg)) {
-        await this.options.sessionPool.evictForConnector(live.entry.ownerDid, live.entry.entryId);
-        throw new MemoryMcpError('Remote DWN rejected delegated read grant (revoked or unauthorized).', 401, 'REVOKED');
+    return this.options.sessionPool.withHandle(live.entry, live.unsealed, async handle => {
+      try {
+        return await fn(handle.enbox);
+      } catch (err) {
+        const code = (err as { status?: { code?: number } })?.status?.code;
+        const msg = err instanceof Error ? err.message : String(err);
+        if (code === 401 || code === 403 || /unauthorized|forbidden|revoked|grant/i.test(msg)) {
+          await this.options.sessionPool.evictForConnector(live.entry.ownerDid, live.entry.entryId);
+          throw new MemoryMcpError(
+            'Remote DWN rejected delegated read grant (revoked or unauthorized).',
+            401,
+            'REVOKED',
+          );
+        }
+        throw err;
       }
-      throw err;
-    } finally {
-      this.options.sessionPool.releaseHandle(handle);
-    }
+    });
   }
 
   async listMemoriesWithCoverage(): Promise<{ memories: MemoryRecord[]; complete: boolean }> {

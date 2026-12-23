@@ -1,5 +1,5 @@
 import type { DatabaseSync } from 'node:sqlite';
-import type { Enbox } from '@enbox/api';
+import { DwnResponseError, type Enbox } from '@enbox/api';
 import type { BackgroundDataOperation, BackgroundDataResult } from '@briand/shared/background-data';
 import type { ProtocolBundle } from '@briand/shared/record-schema';
 import { SESSION_PROTOCOL_URI } from '@briand/shared/session-protocol';
@@ -19,7 +19,7 @@ import {
   writeBinaryRecord as writeBinaryRecordToOutbox,
 } from './outbox.js';
 import { handleModuleOperation } from './records.js';
-import { BackgroundDwnError, type BackgroundDwnStoreOptions, type OutboxContext } from './types.js';
+import { BackgroundDwnError, remoteError, type BackgroundDwnStoreOptions, type OutboxContext } from './types.js';
 
 /** Per-account worker outbox. A signed, encrypted RecordsWrite is durably saved
  * BEFORE it is sent; retries replay that exact record instead of minting a new
@@ -70,9 +70,12 @@ export class BackgroundDwnStore {
       return session;
     };
     const session = await acquire(asked);
+    const normalizeError = (err: unknown): unknown =>
+      err instanceof DwnResponseError ? remoteError(err.status.code) : err;
     try {
       return await this.perform(op, assertActive, session.enbox, session.allowedModules);
-    } catch (error) {
+    } catch (rawError) {
+      const error = normalizeError(rawError);
       if (asked || !(error instanceof BackgroundDwnError) || !(error as { refused?: boolean }).refused) throw error;
       // Refused. Now ask, which finds a session that still stands (the worker remembers which one was refused and
       // passes over it from here on). The operation is then made again on that session: a read always, a write
@@ -84,15 +87,21 @@ export class BackgroundDwnStore {
         !(
           op.operation === 'query' ||
           op.operation === 'exists' ||
+          op.operation === 'read-record' ||
           op.operation === 'attachment' ||
           op.operation === 'read-file' ||
           op.operation === 'notebook-read' ||
+          op.operation === 'session-snapshots' ||
           unsent
         )
       ) {
         throw error;
       }
-      return this.perform(op, assertActive, standing.enbox, standing.allowedModules);
+      try {
+        return await this.perform(op, assertActive, standing.enbox, standing.allowedModules);
+      } catch (retryError) {
+        throw normalizeError(retryError);
+      }
     }
   }
 
@@ -126,7 +135,10 @@ export class BackgroundDwnStore {
             403,
           );
         }
-        const { snapshots } = await readSessionSnapshotsFromEnbox(enbox, op.conversationIds);
+        const { snapshots, crdtAuthorized } = await readSessionSnapshotsFromEnbox(enbox, op.conversationIds);
+        if (!crdtAuthorized) {
+          throw remoteError(403);
+        }
         return { sessionSnapshots: snapshots };
       }
       default:

@@ -1,4 +1,12 @@
-import { useCallback, useState, type Dispatch, type FormEvent, type RefObject, type SetStateAction } from 'react';
+import {
+  useCallback,
+  useRef,
+  useState,
+  type Dispatch,
+  type FormEvent,
+  type RefObject,
+  type SetStateAction,
+} from 'react';
 import { type AttachmentRef, sanitizeAttachmentRefs } from '@briand/shared/attachments';
 import type { BackgroundJob } from '@briand/shared/background-jobs';
 import { ApiError, type Conversation, type Message } from '../api';
@@ -24,6 +32,7 @@ interface UseChatMutationsOptions {
   conversationWaitsCount: number;
   conversationFailed: BackgroundJob | undefined;
   conversationViewRef: RefObject<ConversationViewSnapshot>;
+  selectionGenerationRef: RefObject<number>;
   selectConversation: (id: string | null) => Promise<void>;
   sendRef: RefObject<ChatSendFn | null>;
   setError: (message: string) => void;
@@ -45,6 +54,7 @@ export function useChatMutations({
   conversationWaitsCount,
   conversationFailed,
   conversationViewRef,
+  selectionGenerationRef,
   selectConversation,
   sendRef,
   setError,
@@ -57,10 +67,14 @@ export function useChatMutations({
   const [deletingError, setDeletingError] = useState('');
   const [renaming, setRenaming] = useState(false);
   const [newTitle, setNewTitle] = useState('');
+  const tailMutationRef = useRef<symbol | null>(null);
 
-  async function deleteTailMessages(fromMessageId: string) {
-    const owner = browserData.getSnapshot().did;
-    const convId = selected;
+  async function deleteTailMessages(
+    fromMessageId: string,
+    owner: string | undefined,
+    convId: string | null,
+    generation: number,
+  ) {
     const idx = shownMessages.findIndex(item => item.id === fromMessageId);
     const tail = idx >= 0 ? shownMessages.slice(idx) : [];
     const removeIds = new Set(tail.map(item => item.id));
@@ -80,7 +94,13 @@ export function useChatMutations({
         );
       }
     }
-    setMessages(previous => previous.filter(item => !removeIds.has(item.id)));
+    if (
+      browserData.getSnapshot().did === owner &&
+      conversationViewRef.current.selected === convId &&
+      selectionGenerationRef.current === generation
+    ) {
+      setMessages(previous => previous.filter(item => !removeIds.has(item.id)));
+    }
   }
 
   async function reportJobFailure(job: BackgroundJob) {
@@ -93,6 +113,7 @@ export function useChatMutations({
         : linkedConv && owner
           ? await browserData.messages(linkedConv.id, owner).catch(() => [])
           : [];
+    if (owner && browserData.getSnapshot().did !== owner) return;
     const errorMessage = job.error
       ? errorText(new ApiError(job.error.message, 500, [], job.error.code))
       : 'The background operation could not finish.';
@@ -122,39 +143,64 @@ export function useChatMutations({
     const keptAttachments = sanitizeAttachmentRefs(
       targetMsg.attachments?.length ? targetMsg.attachments : fallbackAttachments,
     );
-    if ((!nextText && !keptAttachments.length) || busy) return;
+    if ((!nextText && !keptAttachments.length) || busy || tailMutationRef.current) return;
+    const owner = browserData.getSnapshot().did;
+    const convId = selected;
+    const generation = selectionGenerationRef.current;
+    const isStillCurrent = () =>
+      browserData.getSnapshot().did === owner &&
+      conversationViewRef.current.selected === convId &&
+      selectionGenerationRef.current === generation;
+    const token = Symbol('resubmit');
+    tailMutationRef.current = token;
     if (conversationFailed) {
       setDismissedFailedJobIds(previous =>
         previous.includes(conversationFailed.id) ? previous : [...previous, conversationFailed.id],
       );
     }
     setEditingMessageId(null);
+    setEditingDraft('');
     setFailedTurn(null);
     clearAppError();
     try {
-      await deleteTailMessages(targetMsg.id);
+      await deleteTailMessages(targetMsg.id, owner, convId, generation);
     } catch (e) {
-      setError(errorText(e));
+      if (isStillCurrent()) setError(errorText(e));
       return;
+    } finally {
+      if (tailMutationRef.current === token) tailMutationRef.current = null;
     }
+    if (!isStillCurrent()) return;
     void sendRef.current?.(undefined, nextText, keptAttachments);
   }
 
   async function regenerateLast() {
-    if (busy || conversationWorkCount || conversationWaitsCount) return;
+    if (busy || conversationWorkCount || conversationWaitsCount || tailMutationRef.current) return;
     const lastAssistantIdx = shownMessages.findLastIndex(message => message.role === 'assistant');
     if (lastAssistantIdx < 0) return;
     const precedingUser = [...shownMessages.slice(0, lastAssistantIdx)]
       .reverse()
       .find(message => message.role === 'user');
     if (!precedingUser) return;
+    const owner = browserData.getSnapshot().did;
+    const convId = selected;
+    const generation = selectionGenerationRef.current;
+    const isStillCurrent = () =>
+      browserData.getSnapshot().did === owner &&
+      conversationViewRef.current.selected === convId &&
+      selectionGenerationRef.current === generation;
+    const token = Symbol('regenerate');
+    tailMutationRef.current = token;
     setFailedTurn(null);
     try {
-      await deleteTailMessages(precedingUser.id);
+      await deleteTailMessages(precedingUser.id, owner, convId, generation);
     } catch (e) {
-      setError(errorText(e));
+      if (isStillCurrent()) setError(errorText(e));
       return;
+    } finally {
+      if (tailMutationRef.current === token) tailMutationRef.current = null;
     }
+    if (!isStillCurrent()) return;
     void sendRef.current?.(undefined, precedingUser.content, precedingUser.attachments);
   }
 
@@ -220,7 +266,11 @@ export function useChatMutations({
   }
 
   const resetMutationState = useCallback(() => {
+    tailMutationRef.current = null;
+    setEditingMessageId(null);
+    setEditingDraft('');
     setRenaming(false);
+    setNewTitle('');
     setDeleting(null);
     setDeletingBusy(false);
     setDeletingError('');

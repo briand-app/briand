@@ -5,7 +5,12 @@ import { mkdtemp, rm } from 'node:fs/promises';
 import { tmpdir } from 'node:os';
 import { join } from 'node:path';
 import { DatabaseSync } from 'node:sqlite';
-import { backupEncryptedStateDir, restoreEncryptedStateDir, StateSyncScheduler } from './cf-state-sync.js';
+import {
+  backupEncryptedStateDir,
+  restoreEncryptedStateDir,
+  StateSyncScheduler,
+  StateSyncSupersededError,
+} from './cf-state-sync.js';
 
 describe('cf-state-sync encrypted R2 snapshots', () => {
   it('handles 404 cold boots cleanly and restores consistent live-WAL SQLite + secret files', async () => {
@@ -162,6 +167,196 @@ describe('cf-state-sync encrypted R2 snapshots', () => {
       scheduler.markDirty();
       await new Promise(resolve => setTimeout(resolve, 100));
       assert.equal(puts, 1);
+    } finally {
+      scheduler.stop();
+      await rm(dir, { recursive: true, force: true });
+    }
+  });
+
+  it('serializes concurrent flushNow calls without 412 self-fencing and re-enqueues mid-backup writes', async () => {
+    const dir = await mkdtemp(join(tmpdir(), 'briand-sync-concurrent-'));
+    let currentEtag = '"etag-0"';
+    let inFlightPuts = 0;
+    let maxConcurrentPuts = 0;
+    let putCount = 0;
+    let midBackupMutated = false;
+    const errors: unknown[] = [];
+
+    const scheduler = new StateSyncScheduler({
+      dir,
+      url: 'http://state.briand.internal/snapshot',
+      secretKey: 'concurrent-flush-secret-key-32-bytes-min!',
+      context: 'concurrent-test',
+      initialEtag: currentEtag,
+      debounceMs: 50,
+      pollIntervalMs: 5000,
+      onError: err => errors.push(err),
+      fetchImpl: async (_input, init) => {
+        if ((init?.method ?? 'GET').toUpperCase() === 'PUT') {
+          inFlightPuts += 1;
+          maxConcurrentPuts = Math.max(maxConcurrentPuts, inFlightPuts);
+          const ifMatch = new Headers(init?.headers).get('if-match');
+          await new Promise(resolve => setTimeout(resolve, 40));
+          // Simulate a concurrent write on disk during the first PUT so mid-backup mutation is detected.
+          if (!midBackupMutated && putCount === 0) {
+            midBackupMutated = true;
+            writeFileSync(join(dir, 'mid-backup.json'), '{"written":"during-put-1"}');
+          }
+          inFlightPuts -= 1;
+          if (ifMatch !== currentEtag) {
+            return new Response('Precondition Failed', { status: 412 });
+          }
+          putCount += 1;
+          currentEtag = `"etag-${putCount}"`;
+          return new Response('ok', { status: 200, headers: { ETag: currentEtag } });
+        }
+        return new Response('ok', { status: 200 });
+      },
+    });
+    try {
+      writeFileSync(join(dir, 'state.json'), '{"v":1}');
+      // Fire 3 concurrent flushNow() calls at the same instant; none may overlap or hit 412.
+      await Promise.all([scheduler.flushNow(), scheduler.flushNow(), scheduler.flushNow()]);
+      assert.equal(maxConcurrentPuts, 1, 'R2 PUTs must never overlap');
+      assert.equal(putCount, 3);
+      assert.equal(errors.length, 0);
+
+      // Now verify a single flushNow() that suffers a mid-backup mutation automatically re-enqueues a follow-up backup.
+      midBackupMutated = false;
+      const beforeSingle = putCount;
+      let mutatedOnSingle = false;
+      const origWrite = () => {
+        if (!mutatedOnSingle) {
+          mutatedOnSingle = true;
+          writeFileSync(join(dir, 'late-write.json'), '{"v":999,"extra":"longer-content"}');
+        }
+      };
+      // Trigger mutation right after starting a single flushNow().
+      const p = scheduler.flushNow();
+      setTimeout(origWrite, 15);
+      await p;
+      const deadline = performance.now() + 2_000;
+      while (putCount < beforeSingle + 2 && performance.now() < deadline) {
+        await new Promise(resolve => setTimeout(resolve, 15));
+      }
+      assert.equal(maxConcurrentPuts, 1, 'follow-up backup must remain serialized');
+      assert.ok(putCount >= beforeSingle + 2, 'mid-backup write must trigger a follow-up backup');
+      assert.equal(errors.length, 0);
+    } finally {
+      scheduler.stop();
+      await rm(dir, { recursive: true, force: true });
+    }
+  });
+
+  it('rejects first, concurrent queued, and subsequent flushNow() calls with StateSyncSupersededError after HTTP 412 with only one upload attempt', async () => {
+    const dir = await mkdtemp(join(tmpdir(), 'briand-sync-superseded-'));
+    let putCount = 0;
+    let releasePut!: () => void;
+    let markPutStarted!: () => void;
+    const firstPutInFlight = new Promise<void>(resolve => {
+      markPutStarted = resolve;
+    });
+    const allowPutToFinish = new Promise<void>(resolve => {
+      releasePut = resolve;
+    });
+    const backgroundErrors: unknown[] = [];
+
+    const scheduler = new StateSyncScheduler({
+      dir,
+      url: 'http://state.briand.internal/snapshot',
+      secretKey: 'superseded-flush-secret-key-32-bytes-min!',
+      context: 'superseded-test',
+      initialEtag: '"stale-etag"',
+      debounceMs: 50,
+      pollIntervalMs: 200,
+      onError: err => backgroundErrors.push(err),
+      fetchImpl: async (_input, init) => {
+        if ((init?.method ?? 'GET').toUpperCase() === 'PUT') {
+          putCount += 1;
+          markPutStarted();
+          await allowPutToFinish;
+          return new Response('Precondition Failed', { status: 412 });
+        }
+        return new Response('ok', { status: 200 });
+      },
+    });
+    try {
+      writeFileSync(join(dir, 'state.json'), '{"v":1}');
+      scheduler.start();
+
+      // Start first flushNow() and queue a second concurrent flushNow() while the first PUT is in flight.
+      const firstFlush = scheduler.flushNow();
+      await firstPutInFlight;
+      const queuedFlush = scheduler.flushNow();
+      releasePut();
+
+      const isSuperseded = (err: unknown) =>
+        err instanceof StateSyncSupersededError && err.status === 412 && err.code === 'STATE_SYNC_SUPERSEDED';
+
+      await assert.rejects(firstFlush, isSuperseded, 'first flushNow() must reject on HTTP 412');
+      await assert.rejects(queuedFlush, isSuperseded, 'concurrent queued flushNow() must also reject after HTTP 412');
+
+      // A subsequent retry flushNow() must also reject immediately without issuing another upload.
+      await assert.rejects(
+        scheduler.flushNow(),
+        isSuperseded,
+        'subsequent retry flushNow() must reject with StateSyncSupersededError',
+      );
+      assert.equal(putCount, 1, 'must perform only one upload attempt across all three flushNow() calls');
+
+      // Background timers/debounced triggers must remain stopped and produce no extra PUTs or errors.
+      writeFileSync(join(dir, 'state.json'), '{"v":2}');
+      scheduler.markDirty();
+      await new Promise(resolve => setTimeout(resolve, 260));
+      assert.equal(putCount, 1, 'background polling and markDirty must remain stopped after 412');
+      assert.equal(backgroundErrors.length, 0);
+    } finally {
+      scheduler.stop();
+      await rm(dir, { recursive: true, force: true });
+    }
+  });
+
+  it('rejects subsequent flushNow() after a background debounced backup encounters HTTP 412 without unhandled rejections', async () => {
+    const dir = await mkdtemp(join(tmpdir(), 'briand-sync-bg-412-'));
+    let putCount = 0;
+    const backgroundErrors: unknown[] = [];
+
+    const scheduler = new StateSyncScheduler({
+      dir,
+      url: 'http://state.briand.internal/snapshot',
+      secretKey: 'bg-412-flush-secret-key-32-bytes-minimum!',
+      context: 'bg-412-test',
+      initialEtag: '"stale-bg-etag"',
+      debounceMs: 50,
+      pollIntervalMs: 5000,
+      onError: err => backgroundErrors.push(err),
+      fetchImpl: async (_input, init) => {
+        if ((init?.method ?? 'GET').toUpperCase() === 'PUT') {
+          putCount += 1;
+          return new Response('Precondition Failed', { status: 412 });
+        }
+        return new Response('ok', { status: 200 });
+      },
+    });
+    try {
+      writeFileSync(join(dir, 'state.json'), '{"v":1}');
+      scheduler.start();
+      scheduler.markDirty();
+
+      const deadline = performance.now() + 2_000;
+      while (backgroundErrors.length === 0 && performance.now() < deadline) {
+        await new Promise(resolve => setTimeout(resolve, 15));
+      }
+      assert.equal(backgroundErrors.length, 1);
+      assert.ok(backgroundErrors[0] instanceof StateSyncSupersededError);
+      assert.equal(putCount, 1);
+
+      await assert.rejects(
+        scheduler.flushNow(),
+        (err: unknown) =>
+          err instanceof StateSyncSupersededError && err.status === 412 && err.code === 'STATE_SYNC_SUPERSEDED',
+      );
+      assert.equal(putCount, 1);
     } finally {
       scheduler.stop();
       await rm(dir, { recursive: true, force: true });

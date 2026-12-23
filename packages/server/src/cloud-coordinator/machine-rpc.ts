@@ -113,12 +113,18 @@ export async function syncStateToAwakeMachine(
 ): Promise<void> {
   if (!machine.internalUrl) return;
 
-  // Deliver queued operations in order; each is removed only after the machine accepts it,
+  // Deliver queued operations in order (evictions strictly before stores so archived
+  // revoked delegates are cleared first); each is removed only after the machine accepts it,
   // so a failure mid-sync leaves the remainder queued for the next wake.
-  for (const op of ctx.fleetLedger.listMachineOps<QueuedDelegatedSession | { contextId: string; evict: true }>(
+  const sessionOps = ctx.fleetLedger.listMachineOps<QueuedDelegatedSession | { contextId: string; evict: true }>(
     accountId,
     MACHINE_OP_DELEGATED_SESSION,
-  )) {
+  );
+  const orderedSessionOps = [
+    ...sessionOps.filter(op => 'evict' in op.payload),
+    ...sessionOps.filter(op => !('evict' in op.payload)),
+  ];
+  for (const op of orderedSessionOps) {
     try {
       await sendSignedMachineRequest(
         ctx,

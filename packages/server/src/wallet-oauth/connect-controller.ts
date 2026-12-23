@@ -75,18 +75,27 @@ export function isLoopbackHttpUrl(parsed: URL): boolean {
 }
 
 export function matchesRegisteredRedirectUri(registeredUris: readonly string[], candidate: string): boolean {
-  if (registeredUris.includes(candidate)) return true;
   let candUrl: URL;
   try {
     candUrl = new URL(candidate);
   } catch {
     return false;
   }
+  if (candUrl.hash || candUrl.username || candUrl.password) return false;
+  if (registeredUris.includes(candidate)) return true;
   if (!isLoopbackHttpUrl(candUrl)) return false;
   return registeredUris.some(reg => {
     try {
       const regUrl = new URL(reg);
-      return isLoopbackHttpUrl(regUrl) && regUrl.hostname === candUrl.hostname && regUrl.pathname === candUrl.pathname;
+      return (
+        isLoopbackHttpUrl(regUrl) &&
+        !regUrl.hash &&
+        !regUrl.username &&
+        !regUrl.password &&
+        regUrl.hostname === candUrl.hostname &&
+        regUrl.pathname === candUrl.pathname &&
+        regUrl.search === candUrl.search
+      );
     } catch {
       return false;
     }
@@ -153,23 +162,41 @@ export function validateOwnerMemoryScopes(
   }
 }
 
-/** Applies an owner's explicit scope selection, treating `offline_access` independently and requiring `apps:manage` for `apps:publish`. */
+/** Applies an owner's explicit scope selection, treating `offline_access` independently and requiring `apps:manage` for `apps:publish`.
+ *  Unrequested scope expansion is only permitted inside a cryptographically bound interactive browser consent session (`interactiveConsent: true`). */
 export function resolveOwnerApprovedOAuthScopes(input: {
   requestedScopes: readonly string[];
   ownerSelectedScopes?: readonly string[];
+  interactiveConsent?: boolean;
 }): string[] {
+  const normalizedRequested = normalizeAndValidateOAuthScopes(input.requestedScopes);
   if (input.ownerSelectedScopes === undefined) {
-    return normalizeAndValidateOAuthScopes(input.requestedScopes);
+    return normalizedRequested;
   }
   // Never fall back to defaults when the owner explicitly submitted a scope selection
   // (including an empty HTML checkbox group or offline_access alone).
-  const set = new Set(dedupeAndValidateOAuthScopes(input.ownerSelectedScopes));
+  const selected = dedupeAndValidateOAuthScopes(input.ownerSelectedScopes);
+  const set = new Set(selected);
   if (set.has('apps:publish') && !set.has('apps:manage')) {
     set.delete('apps:publish');
   }
   const dataScopes = [...set].filter(scope => scope !== 'offline_access');
   if (dataScopes.length === 0) {
     throw new OAuthEnrollmentError('Select at least one Briand permission before connecting.', 400, 'invalid_scope');
+  }
+  if (!input.interactiveConsent) {
+    const allowedSet = new Set(normalizedRequested);
+    if (allowedSet.has('apps:publish')) {
+      allowedSet.add('apps:manage');
+    }
+    const escalated = selected.filter(scope => !allowedSet.has(scope));
+    if (escalated.length > 0) {
+      throw new OAuthEnrollmentError(
+        `Cannot grant unrequested OAuth scope(s) outside an interactive consent session: ${escalated.join(', ')}.`,
+        403,
+        'invalid_scope',
+      );
+    }
   }
   return set.has('offline_access') ? [...dataScopes, 'offline_access'] : dataScopes;
 }
@@ -402,8 +429,15 @@ export class WalletConnectController {
       } catch {
         throw new OAuthEnrollmentError('Invalid redirect_uri URL.', 400, 'invalid_redirect_uri');
       }
+      if (parsed.hash || parsed.username || parsed.password) {
+        throw new OAuthEnrollmentError(
+          'redirect_uri must not contain a fragment or embedded credentials.',
+          400,
+          'invalid_redirect_uri',
+        );
+      }
       const allowedScheme =
-        (parsed.protocol === 'https:' && !parsed.username && !parsed.password) ||
+        parsed.protocol === 'https:' ||
         isLoopbackHttpUrl(parsed) ||
         ALLOWED_NATIVE_REDIRECT_SCHEMES.has(parsed.protocol);
       if (!allowedScheme) {
@@ -547,6 +581,13 @@ export class WalletConnectController {
         rp = new URL(u);
       } catch {
         throw new OAuthEnrollmentError('Invalid redirect_uri in CIMD document.', 400, 'invalid_redirect_uri');
+      }
+      if (rp.hash || rp.username || rp.password) {
+        throw new OAuthEnrollmentError(
+          'CIMD redirect_uri must not contain a fragment or embedded credentials.',
+          400,
+          'invalid_redirect_uri',
+        );
       }
       if (rp.origin !== parsed.origin) {
         throw new OAuthEnrollmentError(

@@ -1,3 +1,4 @@
+import { detectCredentialLeak, hasSecretFieldKey } from '@briand/shared/memory';
 import {
   addUsage,
   InferenceError,
@@ -182,22 +183,36 @@ export class GuardedInferenceProvider implements InferenceProvider {
       progress('input', 'running', 'Checking your request');
       let safeResumeContext = input.resumeContext;
       let safeRoutineContext = input.routineContext;
+      let safeApprovedPlan = input.approvedPlan;
       const routineCollections = input.execution === 'routine' ? input.routineContext?.collections : undefined;
       const resumeDraft =
         typeof input.resumeContext?.draft === 'string' && input.resumeContext.draft.trim()
           ? input.resumeContext.draft.slice(0, 24_000)
+          : undefined;
+      const approvedPlanForContext =
+        input.approvedPlan?.status === 'approved' && input.approvedPlan.steps.length > 0
+          ? {
+              steps: input.approvedPlan.steps.map(step => ({
+                title: step.title,
+                ...(step.detail ? { detail: step.detail } : {}),
+                enabled: step.enabled,
+              })),
+              ...(input.approvedPlan.userNote ? { userNote: input.approvedPlan.userNote } : {}),
+            }
           : undefined;
       const hasContext =
         history.length > 0 ||
         memories.length > 0 ||
         attachments.length > 0 ||
         Boolean(resumeDraft) ||
+        Boolean(approvedPlanForContext) ||
         routineCollections !== undefined;
       if (
         this.containsSecret({
           request: intent,
           ...(input.resumeContext ? { resumeContext: input.resumeContext } : {}),
           ...(routineCollections !== undefined ? { routineCollections } : {}),
+          ...(input.approvedPlan ? { approvedPlan: input.approvedPlan } : {}),
         })
       ) {
         state.audit.decisions.push({
@@ -222,6 +237,7 @@ export class GuardedInferenceProvider implements InferenceProvider {
               memories,
               attachments,
               ...(resumeDraft ? { resumeDraft } : {}),
+              ...(approvedPlanForContext ? { approvedPlan: approvedPlanForContext } : {}),
               ...(routineCollections !== undefined ? { collections: routineCollections } : {}),
             },
             intent,
@@ -235,10 +251,11 @@ export class GuardedInferenceProvider implements InferenceProvider {
         }
         progress('input', 'completed', 'Request checked');
         if (!contextAllowed) {
-          // Quarantine rather than rewriting potentially hostile source material (including unreviewed prior draft text or routine collections).
+          // Quarantine rather than rewriting potentially hostile source material (including unreviewed prior draft text, approved plans, or routine collections).
           history = [];
           memories = [];
           attachments = [];
+          safeApprovedPlan = undefined;
           if (safeResumeContext) safeResumeContext = { settlementSummary: safeResumeContext.settlementSummary };
           if (safeRoutineContext)
             safeRoutineContext = { systemPrompt: safeRoutineContext.systemPrompt, collections: [] };
@@ -256,6 +273,12 @@ export class GuardedInferenceProvider implements InferenceProvider {
         }
         progress('input', 'completed', 'Request checked');
       }
+      const blockedToolCallIds = new Set<string>();
+      const policyBlockedToolError = () =>
+        Object.assign(
+          new InferenceToolError('This proposed action does not satisfy the hosted policy or the user’s task.'),
+          { code: 'POLICY_BLOCKED' },
+        );
       const tools = input.tools?.map(tool => ({
         ...tool,
         execute: async (args: Record<string, unknown>, context: { signal: AbortSignal; callId: string }) => {
@@ -263,18 +286,18 @@ export class GuardedInferenceProvider implements InferenceProvider {
           // The task is the original current request, not instructions retrieved by the agent.
           if (PRECHECK_EXEMPT_CATALOG_TOOLS.has(toolName)) {
             if (this.containsSecret(args)) {
+              blockedToolCallIds.add(context.callId);
               state.audit.decisions.push({
                 stage: 'tool',
                 allowed: false,
                 categories: ['privacy-credentials'],
                 durationMs: 0,
               });
-              throw new InferenceToolError(
-                'This proposed action does not satisfy the hosted policy or the user’s task.',
-              );
+              throw policyBlockedToolError();
             }
           } else if (!(await state.check('tool', { name: toolName, arguments: args }, intent, context.signal))) {
-            throw new InferenceToolError('This proposed action does not satisfy the hosted policy or the user’s task.');
+            blockedToolCallIds.add(context.callId);
+            throw policyBlockedToolError();
           }
           const output = await tool.execute(args, context);
           try {
@@ -305,6 +328,7 @@ export class GuardedInferenceProvider implements InferenceProvider {
         ...input,
         resumeContext: safeResumeContext,
         routineContext: safeRoutineContext,
+        approvedPlan: safeApprovedPlan,
         messages: [...history, latest],
         memories,
         attachments,
@@ -338,7 +362,46 @@ export class GuardedInferenceProvider implements InferenceProvider {
         },
       });
       if (state.unavailable()) throw state.unavailable();
+      const sanitizeToolRun = (tr: InferenceResult['toolRuns'][number]) => {
+        const shouldRedact =
+          blockedToolCallIds.has(tr.id) ||
+          (tr.status === 'failed' &&
+            (this.containsSecret(tr.arguments) ||
+              hasSecretFieldKey(tr.arguments) ||
+              detectCredentialLeak(JSON.stringify(tr.arguments)).leaked ||
+              (typeof tr.error === 'string' && /does not satisfy the hosted policy/i.test(tr.error))));
+        return shouldRedact ? { ...tr, arguments: { redacted: true } } : tr;
+      };
+      const sanitizedToolRuns = result.toolRuns.map(sanitizeToolRun);
+      const redactedToolCallIds = new Set(
+        sanitizedToolRuns.filter(tr => (tr.arguments as { redacted?: unknown })?.redacted === true).map(tr => tr.id),
+      );
+      const sanitizedRounds = result.rounds?.map(round => ({
+        ...round,
+        toolRuns: Array.isArray(round.toolRuns) ? round.toolRuns.map(sanitizeToolRun) : round.toolRuns,
+        toolCalls: Array.isArray(round.toolCalls)
+          ? round.toolCalls.map(tc =>
+              blockedToolCallIds.has(tc.id) || redactedToolCallIds.has(tc.id) || this.containsSecret(tc.arguments)
+                ? { ...tc, arguments: '{"redacted":true}' }
+                : tc,
+            )
+          : round.toolCalls,
+      }));
       progress('output', 'running', 'Checking the response before sharing it');
+      if (
+        this.containsSecret({ toolRuns: sanitizedToolRuns, ...(sanitizedRounds ? { rounds: sanitizedRounds } : {}) })
+      ) {
+        state.audit.decisions.push({
+          stage: 'output',
+          allowed: false,
+          categories: ['privacy-credentials'],
+          durationMs: 0,
+        });
+        progress('output', 'blocked', 'The generated response was withheld by the safety check');
+        const blocked = this.blocked(state.audit, started, result);
+        emit({ type: 'delta', content: blocked.content });
+        return blocked;
+      }
       const outputForCheck = {
         content: result.content,
         reasoningDetails: result.reasoningDetails,
@@ -346,7 +409,12 @@ export class GuardedInferenceProvider implements InferenceProvider {
         ...(result.sources?.length ? { sources: result.sources } : {}),
         generationIds: result.generationIds,
         finishReason: result.finishReason,
-        toolRuns: result.toolRuns.map(tr => ({ id: tr.id, name: tr.name, status: tr.status })),
+        toolRuns: sanitizedToolRuns.map(tr => ({
+          id: tr.id,
+          name: tr.name,
+          status: tr.status,
+          arguments: tr.arguments,
+        })),
       };
       if (!(await state.check('output', outputForCheck, intent))) {
         progress('output', 'blocked', 'The generated response was withheld by the safety check');
@@ -361,6 +429,8 @@ export class GuardedInferenceProvider implements InferenceProvider {
       emit({ type: 'delta', content: result.content });
       return {
         ...result,
+        toolRuns: sanitizedToolRuns,
+        ...(sanitizedRounds ? { rounds: sanitizedRounds } : {}),
         usage: addUsage(result.usage, state.audit.usage),
         durationMs: Date.now() - started,
         policy: state.audit,

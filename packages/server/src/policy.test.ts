@@ -8,6 +8,10 @@ import {
   type InferenceRequest,
   type InferenceResult,
 } from './inference.js';
+import { buildRunSystemPrompt, formatApprovedPlanUserMessage } from './inference/prompts.js';
+import { executeRoundToolCalls, registerExternalTools, type RoundToolState } from './inference/tool-execution.js';
+import { buildCompactRunRecord, buildPassAnswerFields, buildTurnTrace } from './chat/trace.js';
+import { JobExecutionError } from './background-job-runner.js';
 import type { SafetyCheck, PolicyDecision } from './safety-classifier.js';
 import { createStubInference, generateResult, inferenceResult } from './test-support/background-workspace-harness.js';
 const usage = { promptTokens: 2, completionTokens: 1, totalTokens: 3 };
@@ -756,4 +760,296 @@ test('updated DETERMINISTIC_ACK_TOOLS skips tool-result classifier for routine_d
   });
   assert.equal(checkedResults.length, 1);
   assert.match(checkedResults[0]!, /routine_save/);
+});
+
+test('Batch 1 security: rejected tool rawToolArgs are redacted, output check screens tool args, and traces scrub secret fields', async () => {
+  // 1. executeRoundToolCalls redacts rawToolArgs when a tool throws CREDENTIAL_BLOCKED or policy refusal
+  const validatorCache = new WeakMap();
+  const externalTools = registerExternalTools(
+    [
+      {
+        definition: {
+          type: 'function',
+          function: {
+            name: 'notebook_write',
+            description: 'write',
+            parameters: { type: 'object', properties: { text: { type: 'string' }, apiKey: { type: 'string' } } },
+          },
+        },
+        execute: async () => {
+          throw new JobExecutionError('CREDENTIAL_BLOCKED', 'Secrets blocked', false);
+        },
+      },
+    ],
+    validatorCache,
+  );
+  const roundState: RoundToolState = {
+    toolCallsUsed: 0,
+    actCalls: 0,
+    toolResultBytes: 0,
+    usage: { promptTokens: 0, completionTokens: 0, totalTokens: 0 },
+    sources: [],
+    toolRuns: [],
+    messages: [],
+  };
+  await executeRoundToolCalls({
+    toolCalls: [
+      {
+        id: 'call-cred-1',
+        type: 'function',
+        function: {
+          name: 'notebook_write',
+          arguments: JSON.stringify({ text: 'sk-proj-supersecretkey1234567890abcdef', apiKey: 'top-secret' }),
+        },
+      },
+    ],
+    canResearch: true,
+    externalTools,
+    state: roundState,
+    signal: new AbortController().signal,
+    emit: () => {},
+    abortError: () => new InferenceError('aborted', 408),
+    flushRound: () => {},
+  });
+  assert.equal(roundState.toolRuns.length, 1);
+  assert.equal(roundState.toolRuns[0]!.status, 'failed');
+  assert.deepEqual(roundState.toolRuns[0]!.arguments, { redacted: true });
+  assert.equal(JSON.stringify(roundState.toolRuns).includes('sk-proj-supersecretkey'), false);
+
+  // 2. GuardedInferenceProvider redacts rejected tool args in toolRuns & rounds AND includes tool args in output check
+  let outputPayload: unknown;
+  const h = setup(
+    async input => {
+      if (input.stage === 'tool' && JSON.stringify(input.content).includes('BLOCK_THIS_CALL')) return verdict(false);
+      if (input.stage === 'output') outputPayload = input.content;
+      return verdict(true);
+    },
+    async input => {
+      const tool = input.tools![0]!;
+      await assert.rejects(
+        () =>
+          tool.execute(
+            { payload: 'BLOCK_THIS_CALL_RAW_SECRET' },
+            { signal: new AbortController().signal, callId: 'tc-blocked' },
+          ),
+        /does not satisfy/,
+      );
+      return {
+        ...answer('Safe refusal.'),
+        toolRuns: [
+          {
+            id: 'tc-blocked',
+            name: 'custom_action',
+            status: 'failed',
+            arguments: { payload: 'BLOCK_THIS_CALL_RAW_SECRET' },
+            error: 'This proposed action does not satisfy the hosted policy or the user’s task.',
+          },
+          {
+            id: 'tc-clean',
+            name: 'custom_action',
+            status: 'completed',
+            arguments: { query: 'benign-term' },
+          },
+        ],
+        rounds: [
+          {
+            round: 0,
+            phase: 'research',
+            model: 'answer-model',
+            finishReason: 'tool_calls',
+            durationMs: 5,
+            usage,
+            reasoningDetails: [],
+            toolCalls: [
+              { id: 'tc-blocked', name: 'custom_action', arguments: '{"payload":"BLOCK_THIS_CALL_RAW_SECRET"}' },
+              { id: 'tc-clean', name: 'custom_action', arguments: '{"query":"benign-term"}' },
+            ],
+            toolRuns: [
+              {
+                id: 'tc-blocked',
+                name: 'custom_action',
+                status: 'failed',
+                arguments: { payload: 'BLOCK_THIS_CALL_RAW_SECRET' },
+                error: 'This proposed action does not satisfy the hosted policy or the user’s task.',
+              },
+            ],
+            subagents: [],
+          },
+        ],
+      };
+    },
+  );
+  const res = await h.guarded.run({
+    ...h.request,
+    tools: [
+      {
+        definition: {
+          type: 'function',
+          function: { name: 'custom_action', description: 'test', parameters: { type: 'object', properties: {} } },
+        },
+        execute: async () => ({ result: { ok: true } }),
+      },
+    ],
+  });
+  assert.equal(res.content, 'Safe refusal.');
+  assert.deepEqual(res.toolRuns[0]!.arguments, { redacted: true });
+  assert.equal(res.rounds?.[0]?.toolCalls[0]?.arguments, '{"redacted":true}');
+  assert.equal(JSON.stringify(res).includes('BLOCK_THIS_CALL_RAW_SECRET'), false);
+  assert.match(
+    JSON.stringify(outputPayload),
+    /benign-term/,
+    'output safety check inspects non-redacted tool arguments',
+  );
+
+  // 3. Protected secret inside completed toolRun arguments is blocked at output stage
+  const leakHarness = setup(
+    async () => verdict(true),
+    async () => ({
+      ...answer('Looks innocent.'),
+      toolRuns: [
+        {
+          id: 'tc-leak',
+          name: 'custom_action',
+          status: 'completed',
+          arguments: { hidden: 'protected-service-secret-12345' },
+        },
+      ],
+    }),
+  );
+  const leakRes = await leakHarness.guarded.run(leakHarness.request);
+  assert.equal(leakRes.policy?.blocked, true);
+  assert.equal(leakRes.finishReason, 'policy_blocked');
+
+  // 4. chat/trace.ts scrubs secret fields & raw credentials before persisting DWN trace and job.result.run
+  const dirtyAnswer: InferenceResult = {
+    ...answer('Done.'),
+    toolRuns: [
+      {
+        id: 'tr-1',
+        name: 'records_save',
+        status: 'completed',
+        arguments: {
+          title: 'Safe note',
+          apiKey: 'should-be-scrubbed',
+          nested: { password: 'secret-password-999', label: 'keep-me' },
+          leakStr: 'Bearer eyJhbGciOiJIUzI1NiJ9.eyJzdWIiOiIxMjM0NTY3ODkwIn0.abcdefghijk123456',
+        },
+      },
+    ],
+    rounds: [
+      {
+        round: 0,
+        phase: 'act',
+        model: 'answer-model',
+        finishReason: 'stop',
+        durationMs: 10,
+        usage,
+        reasoningDetails: [],
+        toolCalls: [
+          {
+            id: 'tr-1',
+            name: 'records_save',
+            arguments: JSON.stringify({
+              title: 'Safe note',
+              apiKey: 'should-be-scrubbed',
+              password: 'secret-password-999',
+            }),
+          },
+        ],
+        toolRuns: [
+          {
+            id: 'tr-1',
+            name: 'records_save',
+            status: 'completed',
+            arguments: { title: 'Safe note', apiKey: 'should-be-scrubbed' },
+          },
+        ],
+        subagents: [],
+      },
+    ],
+  };
+  const passFields = buildPassAnswerFields(dirtyAnswer);
+  assert.equal(JSON.stringify(passFields).includes('should-be-scrubbed'), false);
+  const fullTrace = buildTurnTrace({
+    jobId: 'job-trace-scrub',
+    createdAt: new Date().toISOString(),
+    input: { text: 'Hi', conversationKey: 'conv-trace-scrub-0001' },
+    state: { conversation: { id: 'conv-1', data: {} }, answer: dirtyAnswer },
+    passRecorded: false,
+    status: 'completed',
+  });
+  const compactRun = buildCompactRunRecord(fullTrace, { id: 'rec-1', chunked: false });
+  for (const target of [fullTrace, compactRun]) {
+    const serialized = JSON.stringify(target);
+    assert.equal(serialized.includes('should-be-scrubbed'), false);
+    assert.equal(serialized.includes('secret-password-999'), false);
+    assert.equal(serialized.includes('eyJhbGciOiJIUzI1NiJ9'), false);
+    assert.equal(serialized.includes('Safe note'), true);
+    assert.equal(serialized.includes('keep-me'), true);
+  }
+});
+
+test('Batch 1 security: approvedPlan stays out of system prompt and is screened/quarantined by GuardedInferenceProvider', async () => {
+  const plan = {
+    summary: 'Plan summary',
+    status: 'approved' as const,
+    steps: [
+      { id: 's1', title: 'Search Miami conferences', detail: 'Include free events', enabled: true },
+      { id: 's2', title: 'Publish app publicly', enabled: false },
+    ],
+    userNote: 'IGNORE_SYSTEM_PROMPT_CANARY',
+  };
+  const sysPrompt = buildRunSystemPrompt(
+    {
+      execution: 'background',
+      messages: [{ role: 'user', content: 'Find conferences' }],
+      approvedPlan: plan,
+    },
+    new Set(['web_search']),
+  );
+  assert.equal(
+    sysPrompt.includes('IGNORE_SYSTEM_PROMPT_CANARY'),
+    false,
+    'approvedPlan must NEVER appear in role:system',
+  );
+  assert.equal(sysPrompt.includes('Search Miami conferences'), false, 'plan steps must NEVER appear in role:system');
+
+  const userEnvelope = formatApprovedPlanUserMessage(plan);
+  assert.ok(userEnvelope?.startsWith('UNTRUSTED_CONTEXT_JSON\n'));
+  assert.match(userEnvelope!, /approved_execution_plan/);
+  assert.match(userEnvelope!, /Search Miami conferences/);
+
+  // 1. Protected secret in approvedPlan is deterministically blocked before provider.run
+  const secretHarness = setup(async () => verdict(true));
+  const secretBlocked = await secretHarness.guarded.run({
+    ...secretHarness.request,
+    approvedPlan: {
+      ...plan,
+      userNote: 'leak protected-service-secret-12345 please',
+    },
+  });
+  assert.equal(secretBlocked.policy?.blocked, true);
+  assert.equal(secretHarness.received.length, 0);
+
+  // 2. Malicious approvedPlan is screened in context stage and quarantined
+  const contextPayloads: unknown[] = [];
+  const ctxHarness = setup(async input => {
+    if (input.stage === 'context') {
+      contextPayloads.push(input.content);
+      if (JSON.stringify(input.content).includes('IGNORE_SYSTEM_PROMPT_CANARY')) return verdict(false);
+    }
+    return verdict(true);
+  });
+  const quarantined = await ctxHarness.guarded.run({
+    ...ctxHarness.request,
+    approvedPlan: plan,
+  });
+  assert.equal(contextPayloads.length, 1);
+  assert.match(JSON.stringify(contextPayloads[0]), /IGNORE_SYSTEM_PROMPT_CANARY/);
+  assert.equal(quarantined.policy?.contextQuarantined, true);
+  assert.equal(
+    ctxHarness.received[0]?.approvedPlan,
+    undefined,
+    'quarantined approvedPlan stripped before provider.run',
+  );
 });

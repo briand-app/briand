@@ -14,7 +14,7 @@ const INJECTED_MEMORY_BLOCK_RE =
   /<!-- ENBOX_MEMORY_CONTEXT_START(?:\s+digest="([a-f0-9]{64})")?\s*-->[\s\S]*?<!-- ENBOX_MEMORY_CONTEXT_END -->/g;
 
 const SECRET_RE =
-  /(?:sk-[A-Za-z0-9_-]{20,}|ghp_[A-Za-z0-9]{20,}|gho_[A-Za-z0-9]{20,}|github_pat_[A-Za-z0-9_]{22,}|AIza[0-9A-Za-z_-]{30,}|AKIA[0-9A-Z]{16}|-----BEGIN [A-Z ]*PRIVATE KEY-----|Bearer\s+[A-Za-z0-9._-]{24,}|eyJ[A-Za-z0-9_-]{16,}\.[A-Za-z0-9_-]{16,}\.[A-Za-z0-9_-]{16,})/i;
+  /(?:\b(?:sk-(?:proj-|or-|ant-)?[\w-]{16,}|gh[pousr]_[A-Za-z0-9_]{20,}|github_pat_[A-Za-z0-9_]{20,}|AIza[0-9A-Za-z_-]{30,}|AKIA[0-9A-Z]{16}|xox[baprs]-[0-9A-Za-z-]{16,})\b|\b[A-Z0-9_]*(?:API_KEY|SECRET_KEY|SECRET|ACCESS_TOKEN|REFRESH_TOKEN)\s*[:=]\s*\S{6,}|\b[A-Z0-9_]*(?:PASSWORD|PASSWD|PASSPHRASE)\s*[:=]\s*\S{4,}|\b(?:my\s+|wi-?fi\s+|network\s+|account\s+|login\s+|admin\s+|database\s+|db\s+|master\s+|vault\s+)?(?:password|passphrase)\s+(?:is|=)\s+["']?[^\s"',.]{6,}|-----BEGIN [A-Z0-9 ]*PRIVATE KEY-----|"privateKeyJwk"\s*:|"d"\s*:\s*"[A-Za-z0-9_-]{16,}"|"kty"\s*:\s*"oct"[\s\S]{0,200}"k"\s*:\s*"[A-Za-z0-9_-]{16,}"|\b(?:seed\s+phrase|recovery\s+phrase|secret\s+phrase|mnemonic(?:\s+phrase)?)\b[\s:="']*(?:[a-z]{3,10}\s+){7,23}[a-z]{3,10}\b|\bBearer\s+[A-Za-z0-9._~+/=-]{16,}|\beyJ[A-Za-z0-9_-]{8,}\.[A-Za-z0-9_-]{8,}\.[A-Za-z0-9_-]{8,}\b)/i;
 
 export const EXPLICIT_MARKER_LINE_RE =
   /^\s*(?:[-*•]\s*)?(decision|preference|constraint|correction)\s*(?:\[\s*slot\s*:\s*([^\]]+)\s*\]|\(\s*slot\s*:\s*([^)]+)\s*\))?\s*:\s*(.+?)\s*$/i;

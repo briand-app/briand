@@ -391,16 +391,32 @@ async function commitRecordAndReceipt(
     if ((error as { code?: string }).code !== 'BACKGROUND_RECORD_CONFLICT') throw error;
     delete exec.checkpoint.resolved[candidate.id];
     exec.context.checkpoint('record_changed', exec.checkpoint);
+    const targetId = resolved.recordId ?? candidate.recordId;
+    const refreshed = targetId
+      ? await exec.host.readRecordById(
+          exec.owner,
+          candidate.module,
+          candidate.path,
+          targetId,
+          exec.context,
+          candidate.parentContextId,
+        )
+      : undefined;
     await stageReviewProposal(exec, {
       reviewId,
       reviewRecord,
-      candidate,
-      before: resolved.before,
+      candidate: {
+        ...candidate,
+        ...(targetId ? { recordId: targetId } : {}),
+        expectedDataCid: refreshed?.dataCid,
+      },
+      before: refreshed?.data ?? resolved.before,
+      reviewedDataCid: refreshed?.dataCid,
       retainedFiles: retainedFiles.length ? retainedFiles : undefined,
       reason: retainedFiles.length
         ? 'This record changed while saving. Your approved file was safely retained in Files — review the fields again before applying them to the latest version.'
         : 'This record changed while saving. Review the fields again before applying them to its latest version.',
-      operationId: `review-changed:${candidate.id}:${exec.context.lease.generation}`,
+      operationId: `review-changed:${candidate.id}:${hash(refreshed?.dataCid ?? 'missing').slice(0, 12)}:${exec.context.lease.generation}`,
       waitCode: 'CAPTURE_RECORD_CONFLICT',
     });
     return;
@@ -489,6 +505,8 @@ export async function processSaveCandidate(
   const retainedFiles: PortableFileRef[] = [];
   const promoted = await promoteFileLinks(
     exec,
+    item,
+    policy,
     candidate,
     path.schema,
     accessCheck.access,

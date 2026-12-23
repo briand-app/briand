@@ -1,11 +1,6 @@
 import { randomBytes, randomUUID } from 'node:crypto';
 import type { ConnectorRegistrationEntry } from '@briand/shared/capability-contract';
-import {
-  DEFAULT_OAUTH_SCOPES,
-  matchesRegisteredRedirectUri,
-  OAuthEnrollmentError,
-  type WalletConnectController,
-} from '../connect-controller.js';
+import { DEFAULT_OAUTH_SCOPES, OAuthEnrollmentError, type WalletConnectController } from '../connect-controller.js';
 import type { WorkloadKeySealer } from '../workload-sealer.js';
 import type { OAuthKeyManager } from './keys.js';
 import type { OAuthIssuerStorage } from './storage.js';
@@ -13,6 +8,7 @@ import {
   computeS256CodeChallenge,
   hashToken,
   normalizeResource,
+  PKCE_CODE_VERIFIER_RE,
   resolveEffectiveTokenScopes,
   type OAuthAccessTokenClaims,
   type TokenResponse,
@@ -165,8 +161,16 @@ export async function exchangeAuthorizationCode(
     resource: string;
   },
 ): Promise<TokenResponse> {
+  const codeVerifier = String(input.codeVerifier || '');
+  if (!PKCE_CODE_VERIFIER_RE.test(codeVerifier)) {
+    throw new OAuthEnrollmentError(
+      'Invalid PKCE code_verifier format (must be 43-128 RFC 7636 unreserved characters).',
+      400,
+      'invalid_grant',
+    );
+  }
   const codeHash = hashToken(String(input.code || ''));
-  const computedChallenge = computeS256CodeChallenge(String(input.codeVerifier || ''));
+  const computedChallenge = computeS256CodeChallenge(codeVerifier);
 
   // Atomic synchronous BEGIN IMMEDIATE single-winner consume
   const consumedOutcome = deps.storage.runImmediate((): TokenGrantOutcome => {
@@ -207,8 +211,7 @@ export async function exchangeAuthorizationCode(
     const storedClientId = String(row.client_id);
     const clientMatches =
       Boolean(input.clientId) && deps.connectController.matchesClientId(storedClientId, input.clientId);
-    const redirectMatches =
-      Boolean(input.redirectUri) && matchesRegisteredRedirectUri([String(row.redirect_uri)], input.redirectUri);
+    const redirectMatches = Boolean(input.redirectUri) && input.redirectUri === String(row.redirect_uri);
     const storedResource = normalizeResource(String(row.resource));
     const suppliedResource = normalizeResource(input.resource);
     const resourceMatches = !suppliedResource || suppliedResource === storedResource;

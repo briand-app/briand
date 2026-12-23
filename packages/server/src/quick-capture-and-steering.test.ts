@@ -803,3 +803,152 @@ test('#6: HTTP routes /jobs/:id/steer and /jobs/:id/plan enforce auth and accept
     ledger.close();
   }
 });
+
+test('Batch 1 regressions: decideTurnPlan rejects malformed non-object steps with 400 (never 500) and Pass-2 resumes re-inject appliedSteerings + user-role approvedPlan', async () => {
+  const mem = makeInMemoryData([BRIAND_PROTOCOL_URI, WORKSPACE_PROTOCOL_URI, BOOKMARKS_URI]);
+  const ledger = new BackgroundJobLedger({ path: ':memory:', secret: SECRET });
+  const fakeRunner = { register() {}, start() {}, tick() {}, async close() {} };
+  const seenRequests: InferenceRequest[] = [];
+  let passCount = 0;
+
+  const workspace = new BackgroundWorkspace(
+    { jobs: ledger, jobRunner: fakeRunner, executeBackgroundData: mem.exec } as unknown as CloudCoordinator,
+    {
+      safety: {
+        async check() {
+          return {
+            allowed: true,
+            categories: [],
+            durationMs: 1,
+            model: 'guard',
+            version: 'v1',
+            usage: { promptTokens: 1, completionTokens: 1, totalTokens: 2 },
+          };
+        },
+      },
+      inference: makeFakeInference({
+        run: async req => {
+          seenRequests.push(req);
+          passCount++;
+          if (passCount === 1) {
+            // Consume mid-flight steering during Pass 1, then pause via a tool wait!
+            const notes = req.pollSteering?.() ?? [];
+            assert.deepEqual(notes, ['Use concise bullet points and exclude paid events.']);
+            const saveTool = req.tools!.find(t => t.definition.function.name === 'records_save')!;
+            await saveTool.execute(
+              {
+                module: BOOKMARKS_URI,
+                path: 'bookmark',
+                records: [{ url: 'https://miami.example/free', title: 'Free Miami Conf' }],
+                requireReview: true,
+              },
+              { signal: new AbortController().signal, callId: 'save-steer-1' },
+            );
+            return inferenceResult('Staged Free Miami Conf for review.', { model: 'fake' });
+          }
+          return inferenceResult('Saved Free Miami Conf (concise bullets).', { model: 'fake' });
+        },
+      }),
+    },
+  );
+  const chat = new BackgroundChatService(workspace, { semanticIndex: undefined });
+
+  try {
+    // 1. decideTurnPlan rejects non-object steps ([null], ["bad"]) and non-string userNote with 400 instead of 500 TypeError
+    const planJob = ledger.enqueue({
+      ownerDid: OWNER,
+      kind: 'assistant.turn',
+      title: 'Malformed plan test',
+      input: {
+        text: 'Find 3 conferences in Miami, save them, and build a calendar app.',
+        conversationKey: 'conv-bad-plan-0001',
+        planPreview: 'always',
+      },
+      idempotencyKey: 'bad-plan-1',
+    });
+    const planLease = ledger.claim(10_000, ['assistant.turn'])!;
+    ledger.checkpoint(planLease, 'plan_preview', {
+      plan: { summary: 'Plan', steps: [{ id: 's1', title: 'Step 1', enabled: true }], status: 'pending' },
+    });
+    ledger.wait(planLease, 'waiting_review', { code: TURN_PLAN_WAIT_CODE, message: 'Review plan' });
+
+    for (const badPayload of [
+      { action: 'approve', steps: [null] },
+      { action: 'approve', steps: ['not-an-object'] },
+      { action: 'approve', steps: [{ title: 123, enabled: true }] },
+      { action: 'approve', userNote: 42 },
+    ]) {
+      await assert.rejects(
+        () => workspace.decideTurnPlan(OWNER, planJob.id, badPayload as never),
+        (err: unknown) =>
+          (err as { status?: number; code?: string }).status === 400 &&
+          (err as { code?: string }).code === 'INVALID_PLAN',
+      );
+    }
+
+    // Valid approval moves approvedPlan into user-role UNTRUSTED_CONTEXT_JSON message (never system)
+    await workspace.decideTurnPlan(OWNER, planJob.id, {
+      action: 'approve',
+      steps: [{ id: 's1', title: 'Only free Miami events', enabled: true }],
+      userNote: 'Skip paid workshops',
+    });
+    const leasePass1 = ledger.claim(10_000, ['assistant.turn'])!;
+    await assert.rejects(
+      () =>
+        chat.run(leasePass1.input, {
+          lease: leasePass1,
+          signal: new AbortController().signal,
+          assertActive() {},
+          checkpoint(stage, value) {
+            ledger.checkpoint(leasePass1, stage, value);
+          },
+          consumeSteerings: () => [
+            {
+              id: 'st-pass1',
+              text: 'Use concise bullet points and exclude paid events.',
+              createdAt: new Date().toISOString(),
+            },
+          ],
+        }),
+      (err: unknown) => (err as { status?: string }).status === 'waiting_review',
+    );
+    ledger.wait(leasePass1, 'waiting_review', { code: 'CAPTURE_REVIEW_REQUIRED', message: 'Review' });
+    assert.equal(seenRequests.length, 1);
+    assert.ok(
+      seenRequests[0]!.messages.some(
+        m =>
+          m.role === 'user' &&
+          m.content.startsWith('UNTRUSTED_CONTEXT_JSON') &&
+          m.content.includes('Only free Miami events'),
+      ),
+      'approvedPlan must be delivered as a user-role UNTRUSTED_CONTEXT_JSON message',
+    );
+
+    // Approve the staged bookmark review and resume into Pass 2 with NO new steerings in SQLite
+    const reviews = await workspace.capture.reviews(OWNER);
+    assert.equal(reviews.length, 1);
+    await workspace.capture.decideReview(OWNER, reviews[0]!.reviewId, 'approved', 'approve-steer-bk');
+    ledger.resume(OWNER, planJob.id);
+
+    const leasePass2 = ledger.claim(10_000, ['assistant.turn'])!;
+    await chat.run(leasePass2.input, {
+      lease: leasePass2,
+      signal: new AbortController().signal,
+      assertActive() {},
+      checkpoint(stage, value) {
+        ledger.checkpoint(leasePass2, stage, value);
+      },
+      consumeSteerings: () => [],
+    });
+    assert.equal(seenRequests.length, 2);
+    const pass2LastUser = seenRequests[1]!.messages.at(-1)?.content ?? '';
+    assert.match(
+      pass2LastUser,
+      /Use concise bullet points and exclude paid events/,
+      'Pass-1 steering notes must be re-injected on resumed Pass 2 even when consumeSteerings() is empty',
+    );
+  } finally {
+    await fakeRunner.close();
+    ledger.close();
+  }
+});

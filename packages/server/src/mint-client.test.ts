@@ -13,6 +13,7 @@ import {
   computePendingBriandBatchId,
   countMintTokenCredits,
   createMemoryStorage,
+  createStarterStorageMessageListener,
   fromBase64Url,
   getOnboardingMintTokens,
   getPendingBriandBatchId,
@@ -1380,6 +1381,277 @@ describe('src/mint-client blind invite redemption & allocation', () => {
       assert.equal(getPendingBriandTokens(ownerDid, storage).length, 0);
     } finally {
       ledger.close();
+    }
+  });
+
+  it('merges existingSplit.tokens back into pool when re-splitting for a different blindTokenEndpoints count (conserving 100% of credits)', async () => {
+    clearMintConfigCache();
+    const mint = await createTestMint();
+    const storage = createMemoryStorage();
+
+    // 1. 104cr starter split for 2 nodes -> 20cr in split + 84cr in pool
+    const split2 = await claimInviteAndSplitForWallet({
+      inviteCode: 'ENBOX-STARTER104',
+      blindTokenEndpoints: 2,
+      mintUrl: 'https://mint.example.test',
+      storage,
+      fetchFn: mint.fetchFn,
+    });
+    assert.equal(countMintTokenCredits(split2.tokens, mint.config), 20);
+    assert.equal(split2.remainingCredits, 84);
+
+    // Re-split for 3 nodes without inviteCode -> must merge 20cr split + 84cr pool = 104cr before splitting!
+    const expectedPlan3 = planStarterPack(104, 3, mint.config);
+    const split3 = await claimInviteAndSplitForWallet({
+      blindTokenEndpoints: 3,
+      mintUrl: 'https://mint.example.test',
+      storage,
+      fetchFn: mint.fetchFn,
+    });
+    const split3Credits = countMintTokenCredits(split3.tokens, mint.config);
+    const pool3Credits = countMintTokenCredits(getOnboardingMintTokens(storage), mint.config);
+    assert.equal(split3Credits, expectedPlan3.storageCredits);
+    assert.equal(pool3Credits, 104 - expectedPlan3.storageCredits);
+    assert.equal(split3Credits + pool3Credits, 104, 'Total bearer credit value must be 100% conserved across re-split');
+
+    // 2. 2cr zero-remainder invite split for 2 nodes -> 2cr in split, 0cr in pool.
+    //    Re-splitting for 1 node must merge the 2cr split back instead of throwing "No invite code available".
+    const storage2 = createMemoryStorage();
+    const split2cr = await claimInviteAndSplitForWallet({
+      inviteCode: 'ENBOX-2CR',
+      blindTokenEndpoints: 2,
+      mintUrl: 'https://mint.example.test',
+      storage: storage2,
+      fetchFn: mint.fetchFn,
+    });
+    assert.equal(countMintTokenCredits(split2cr.tokens, mint.config), 2);
+    assert.equal(getOnboardingMintTokens(storage2).length, 0);
+
+    const split1Node = await claimInviteAndSplitForWallet({
+      blindTokenEndpoints: 1,
+      mintUrl: 'https://mint.example.test',
+      storage: storage2,
+      fetchFn: mint.fetchFn,
+    });
+    const split1Credits = countMintTokenCredits(split1Node.tokens, mint.config);
+    const pool1Credits = countMintTokenCredits(getOnboardingMintTokens(storage2), mint.config);
+    assert.equal(split1Credits + pool1Credits, 2, 'Zero-remainder split must conserve all 2 credits on re-split');
+  });
+
+  it('enbox:check-starter-storage-credits never advertises another wallet’s boundOwnerDid split or handoff, and enbox:claim persists openerClaimed inside onboarding lock', async () => {
+    clearMintConfigCache();
+    const mint = await createTestMint();
+    const storage = createMemoryStorage();
+
+    // Seed a split bound to wallet A
+    storage.setItem(
+      'briand:onboarding-storage-split:v1',
+      JSON.stringify({
+        mintUrl: 'https://mint.example.test',
+        blindNodes: 2,
+        tokens: [{ kid: 'mint:c1:2026-Q4', msg: 'm1', sig: 's1' }],
+        blocksPerEndpoint: 10,
+        storageMbPerNode: 500,
+        boundOwnerDid: 'did:dht:walletA',
+      }),
+    );
+
+    const prevWindow = (globalThis as { window?: unknown }).window;
+    const listeners = new Set<(event: MessageEvent) => void>();
+    (globalThis as { window?: unknown }).window = {
+      addEventListener: (type: string, fn: (event: MessageEvent) => void) => {
+        if (type === 'message') listeners.add(fn);
+      },
+      removeEventListener: (type: string, fn: (event: MessageEvent) => void) => {
+        if (type === 'message') listeners.delete(fn);
+      },
+    };
+
+    try {
+      const posted: Array<{ payload: Record<string, unknown>; origin: string }> = [];
+      const fakeSource = {
+        postMessage: (payload: Record<string, unknown>, origin: string) => {
+          posted.push({ payload, origin });
+        },
+      };
+
+      const stopBound = createStarterStorageMessageListener({
+        getInviteCode: () => 'ENBOX-STARTER104',
+        getInviteCredits: () => 104,
+        mintUrl: 'https://mint.example.test',
+        storage,
+        fetchFn: mint.fetchFn,
+      });
+
+      for (const fn of listeners) {
+        fn({
+          origin: 'https://wallet.enbox.id',
+          source: fakeSource,
+          data: { type: 'enbox:check-starter-storage-credits', requestId: 'req-bound-split', blindTokenEndpoints: 2 },
+        } as unknown as MessageEvent);
+      }
+      await new Promise(resolve => setTimeout(resolve, 20));
+      assert.equal(posted.length, 0, 'Bound split must not be advertised to another wallet');
+
+      // Also verify bound handoff alone (without split) blocks advertisement
+      storage.removeItem('briand:onboarding-storage-split:v1');
+      storage.setItem(
+        'briand:onboarding-handoff:v1',
+        JSON.stringify({
+          handoffId: 'h-bound',
+          reclaimSecret: 'sec',
+          apiBase: 'https://api.briand.app',
+          expiresAt: new Date(Date.now() + 600_000).toISOString(),
+          token: 'h-bound',
+          boundOwnerDid: 'did:dht:walletA',
+        }),
+      );
+      for (const fn of listeners) {
+        fn({
+          origin: 'https://wallet.enbox.id',
+          source: fakeSource,
+          data: { type: 'enbox:check-starter-storage-credits', requestId: 'req-bound-handoff', blindTokenEndpoints: 2 },
+        } as unknown as MessageEvent);
+      }
+      await new Promise(resolve => setTimeout(resolve, 20));
+      assert.equal(posted.length, 0, 'Bound handoff must not be advertised to another wallet');
+      stopBound();
+
+      // Now test overlapping enbox:claim-starter-storage-credits + reconcileAndMigrateOnboardingTokens
+      // serialized by enbox-mint:onboarding lock so openerClaimed: true is persisted before reconcile runs.
+      const claimStorage = createMemoryStorage();
+      let pauseRedeem = true;
+      let redeemEntered!: () => void;
+      const redeemEnteredPromise = new Promise<void>(resolve => {
+        redeemEntered = resolve;
+      });
+      let releaseRedeem!: () => void;
+      const releaseRedeemPromise = new Promise<void>(resolve => {
+        releaseRedeem = resolve;
+      });
+      const gatedFetch: typeof fetch = async (input, init) => {
+        if (String(input).endsWith('/v1/invites/redeem') && pauseRedeem) {
+          pauseRedeem = false;
+          redeemEntered();
+          await releaseRedeemPromise;
+        }
+        return mint.fetchFn(input, init);
+      };
+
+      const stopClaim = createStarterStorageMessageListener({
+        getInviteCode: () => 'ENBOX-STARTER104',
+        getInviteCredits: () => 104,
+        mintUrl: 'https://mint.example.test',
+        storage: claimStorage,
+        fetchFn: gatedFetch,
+      });
+
+      for (const fn of listeners) {
+        fn({
+          origin: 'https://wallet.enbox.id',
+          source: fakeSource,
+          data: { type: 'enbox:claim-starter-storage-credits', requestId: 'req-claim-lock', blindTokenEndpoints: 2 },
+        } as unknown as MessageEvent);
+      }
+      await redeemEnteredPromise;
+
+      // Start reconcile while claim still holds enbox-mint:onboarding lock.
+      const reconcilePromise = reconcileAndMigrateOnboardingTokens({
+        ownerDid: 'did:dht:claim-race-owner',
+        storage: claimStorage,
+        fetchFn: gatedFetch,
+      });
+      await new Promise(resolve => setTimeout(resolve, 20));
+      releaseRedeem();
+
+      const reconciled = await reconcilePromise;
+      stopClaim();
+
+      assert.equal(reconciled.reclaim.claimed, true, 'Reconcile must wait for openerClaimed: true under lock');
+      assert.equal(reconciled.reclaim.unresolved, false);
+      assert.equal(getSavedMintChangeCredits('did:dht:claim-race-owner', mint.config, claimStorage), 84);
+      assert.equal(
+        posted.some(
+          m => m.payload.type === 'enbox:starter-storage-credits' && m.payload.requestId === 'req-claim-lock',
+        ),
+        true,
+      );
+
+      // Also verify prepareOnboardingStorageHandoff serializes under enbox-mint:onboarding lock with reconcile:
+      const handoffStorage = createMemoryStorage();
+      const handoffStore = new OnboardingStorageHandoffStore({ production: true });
+      let pausePost = true;
+      let postEntered!: () => void;
+      const postEnteredPromise = new Promise<void>(resolve => {
+        postEntered = resolve;
+      });
+      let releasePost!: () => void;
+      const releasePostPromise = new Promise<void>(resolve => {
+        releasePost = resolve;
+      });
+      const gatedHandoffFetch: typeof fetch = async (input, init) => {
+        const url = typeof input === 'string' ? input : input instanceof URL ? input.toString() : input.url;
+        if (url === 'https://api.briand.app/api/onboarding/storage-handoff' && init?.method === 'POST') {
+          if (pausePost) {
+            pausePost = false;
+            postEntered();
+            await releasePostPromise;
+          }
+          const created = handoffStore.create(JSON.parse(String(init.body)));
+          return new Response(JSON.stringify(created), {
+            status: 201,
+            headers: { 'Content-Type': 'application/json' },
+          });
+        }
+        if (url.startsWith('https://api.briand.app/api/onboarding/storage-handoff/') && init?.method === 'DELETE') {
+          const id = decodeURIComponent(url.slice(url.lastIndexOf('/') + 1));
+          const body = JSON.parse(String(init.body)) as { reclaimSecret: string };
+          return new Response(JSON.stringify(handoffStore.reclaim(id, body.reclaimSecret)), {
+            status: 200,
+            headers: { 'Content-Type': 'application/json' },
+          });
+        }
+        return mint.fetchFn(input, init);
+      };
+
+      const mintForHandoff = await createTestMint();
+      const gatedHandoffFetch2: typeof fetch = (input, init) => {
+        const url = typeof input === 'string' ? input : input instanceof URL ? input.toString() : input.url;
+        if (url.startsWith('https://api.briand.app/api/onboarding/storage-handoff')) {
+          return gatedHandoffFetch(input, init);
+        }
+        return mintForHandoff.fetchFn(input, init);
+      };
+
+      const prepPromise = prepareOnboardingStorageHandoff({
+        inviteCode: 'ENBOX-STARTER104',
+        apiBase: 'https://api.briand.app',
+        mintUrl: 'https://mint.example.test',
+        storage: handoffStorage,
+        fetchFn: gatedHandoffFetch2,
+      });
+      await postEnteredPromise;
+
+      const recAfterPrepPromise = reconcileAndMigrateOnboardingTokens({
+        ownerDid: 'did:dht:handoff-lock-owner',
+        storage: handoffStorage,
+        fetchFn: gatedHandoffFetch2,
+      });
+      await new Promise(resolve => setTimeout(resolve, 20));
+      releasePost();
+
+      const [prepared, recAfterPrep] = await Promise.all([prepPromise, recAfterPrepPromise]);
+      assert.ok(prepared);
+      assert.equal(
+        recAfterPrep.reclaim.reclaimed,
+        true,
+        'Reconcile must wait for prepareOnboardingStorageHandoff to finish under lock',
+      );
+      assert.equal(recAfterPrep.reclaim.restoredCredits, 20);
+      assert.equal(getSavedMintChangeCredits('did:dht:handoff-lock-owner', mintForHandoff.config, handoffStorage), 104);
+    } finally {
+      if (prevWindow === undefined) delete (globalThis as { window?: unknown }).window;
+      else (globalThis as { window?: unknown }).window = prevWindow;
     }
   });
 });

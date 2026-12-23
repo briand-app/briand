@@ -39,6 +39,7 @@ export function renderOAuthUpgradeConfirmHtml(params: {
   redirectUri?: string;
   allLoopbackRedirects?: boolean;
   confirmToken: string;
+  consentCsrf?: string;
   existingScopes: string[];
   requestedScopes: string[];
   selectedScopes?: string[];
@@ -49,6 +50,7 @@ export function renderOAuthUpgradeConfirmHtml(params: {
   const safeName = escapeHtml(params.displayName);
   const safeTx = escapeHtml(params.transactionId);
   const safeToken = escapeHtml(params.confirmToken);
+  const safeConsentCsrf = params.consentCsrf ? escapeHtml(params.consentCsrf) : '';
   const safeOrigin = params.verifiedOrigin ? escapeHtml(params.verifiedOrigin) : '';
   const redirectHost = formatRedirectHost(params.redirectUri);
   const safeRedirectHost = redirectHost ? escapeHtml(redirectHost) : '';
@@ -101,7 +103,7 @@ export function renderOAuthUpgradeConfirmHtml(params: {
     </section>
     <form id="confirm-upgrade-form" method="POST" action="/oauth/authorize/${safeTx}/confirm">
       <input type="hidden" name="consent_submitted" value="1" />
-      <input type="hidden" name="confirm_token" value="${safeToken}" />
+      <input type="hidden" name="confirm_token" value="${safeToken}" />${safeConsentCsrf ? `\n      <input type="hidden" name="consent_csrf" value="${safeConsentCsrf}" />` : ''}
       ${advancedHtml}
       <div class="btn-row">
         <button class="btn" type="submit" name="decision" value="continue">Continue to ${safeName}</button>
@@ -129,10 +131,12 @@ export function renderOAuthAuthorizeHtml(params: {
   selectedMemoryScopes?: ConnectorMemoryScope[];
   isUpgrade?: boolean;
   cspNonce: string;
+  consentCsrf?: string;
   errorMessage?: string;
 }): string {
   const safeName = escapeHtml(params.displayName);
   const safeTx = escapeHtml(params.transactionId);
+  const safeConsentCsrf = params.consentCsrf ? escapeHtml(params.consentCsrf) : '';
   const safeWalletUri = params.walletUri ? escapeHtml(params.walletUri) : '';
   const popupWalletOrigin = (() => {
     if (!params.walletOrigin) return '';
@@ -211,7 +215,7 @@ export function renderOAuthAuthorizeHtml(params: {
     ${safeErr ? `<div class="err" role="alert">${safeErr}</div>` : ''}
 
     <form id="verify-form" method="POST" action="/oauth/authorize/${safeTx}/verify">
-      <input type="hidden" name="consent_submitted" value="1" />
+      <input type="hidden" name="consent_submitted" value="1" />${safeConsentCsrf ? `\n      <input type="hidden" name="consent_csrf" value="${safeConsentCsrf}" />` : ''}
       <input type="hidden" id="consent-edited-input" name="consent_edited" value="0" />
       <input type="hidden" id="scopes-edited-input" name="scopes_edited" value="0" />
       <input type="hidden" id="memory-scopes-edited-input" name="memory_scopes_edited" value="0" />
@@ -298,6 +302,7 @@ export function renderOAuthAuthorizeHtml(params: {
     requestedScopes: params.requestedScopes,
     isUpgrade,
     approved,
+    consentCsrf: params.consentCsrf,
   });
 
   return renderOAuthPageShell({

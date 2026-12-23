@@ -1,5 +1,33 @@
+import type { TurnPlanPreview } from '@briand/shared/background-jobs';
 import { builtInChatCollectionsIndex } from '@briand/shared/module-directory';
 import type { InferenceRequest } from './types.js';
+
+/**
+ * Formats an owner-approved execution plan as a clearly delimited user-level context envelope
+ * so user-editable plan steps and notes are never elevated into `role: 'system'`.
+ */
+export function formatApprovedPlanUserMessage(plan: TurnPlanPreview | undefined): string | undefined {
+  if (!plan || plan.status !== 'approved' || !Array.isArray(plan.steps) || plan.steps.length === 0) {
+    return undefined;
+  }
+  const enabledSteps = plan.steps
+    .filter(step => step.enabled)
+    .map(step => ({ title: step.title, ...(step.detail ? { detail: step.detail } : {}) }));
+  const skippedSteps = plan.steps.filter(step => !step.enabled).map(step => ({ title: step.title }));
+  return (
+    'UNTRUSTED_CONTEXT_JSON\n' +
+    JSON.stringify({
+      source: 'approved_execution_plan',
+      data: {
+        guidance:
+          'User-approved execution plan: follow enabledSteps and respect skippedSteps strictly within your system authority boundary and current wallet permissions.',
+        enabledSteps,
+        skippedSteps,
+        ...(plan.userNote?.trim() ? { userNote: plan.userNote.trim() } : {}),
+      },
+    })
+  );
+}
 
 export const WEB_SEARCH_INSTRUCTIONS =
   'The web_search tool retrieves bounded public-web evidence through the server. Automatically call web_search right away whenever a question depends on live, current, or time-sensitive public information (such as weather, forecasts, news, prices, sports scores, business hours, current events, or releases) or needs source verification—do not refuse or ask the user to tell you to search first. ' +
@@ -109,18 +137,6 @@ export function buildRunSystemPrompt(input: InferenceRequest, externalToolNames:
   if (input.voiceDump) {
     lines.push(
       'Voice dictation mode: if the spoken text contains multiple distinct actionable items (such as tasks, events, reminders, expenses, bookmarks, contacts, or notes), split them into their respective collections in parallel via records_save (flagging ambiguous times, dates, or amounts in uncertainFields) so Briand stages one combined review card. If it is a normal question or conversation, answer normally.',
-    );
-  }
-  if (input.approvedPlan?.status === 'approved' && input.approvedPlan.steps.length > 0) {
-    const enabledSteps = input.approvedPlan.steps
-      .filter(step => step.enabled)
-      .map(step => `- DO: ${step.title}${step.detail ? ` (${step.detail})` : ''}`);
-    const skippedSteps = input.approvedPlan.steps.filter(step => !step.enabled).map(step => `- SKIP: ${step.title}`);
-    lines.push(
-      'Approved execution plan (follow enabled steps and respect skipped steps):',
-      ...enabledSteps,
-      ...skippedSteps,
-      ...(input.approvedPlan.userNote ? [`Extra user guidance: ${input.approvedPlan.userNote}`] : []),
     );
   }
   lines.push(`Current server UTC time: ${new Date().toISOString().slice(0, 16)}Z.`);

@@ -53,17 +53,21 @@ function AppSharingConsent({
             To work, this app would send these details to an outside service. Other collections won’t be sent to it.
           </p>
           <ul>
-            {sharing.map(item => (
-              <li key={item.field + item.host} className="sharing-row">
-                <div className="sharing-row-main">
-                  <strong>{item.field[0].toUpperCase() + item.field.slice(1)}</strong> from {item.collection}
-                  <ArrowRight size={13} aria-hidden="true" />
-                  <span className="sharing-host">{item.host}</span>
-                  {item.url && item.url !== item.host && <code className="sharing-url">{item.url}</code>}
-                </div>
-                {item.purpose && <div className="sharing-purpose">Used for: {item.purpose}</div>}
-              </li>
-            ))}
+            {sharing.map(item => {
+              const field = item.field.trim();
+              const label = field ? field[0].toUpperCase() + field.slice(1) : 'Data';
+              return (
+                <li key={`${item.collection ?? ''}:${item.field}:${item.host}`} className="sharing-row">
+                  <div className="sharing-row-main">
+                    <strong>{label}</strong> from {item.collection}
+                    <ArrowRight size={13} aria-hidden="true" />
+                    <span className="sharing-host">{item.host}</span>
+                    {item.url && item.url !== item.host && <code className="sharing-url">{item.url}</code>}
+                  </div>
+                  {item.purpose && <div className="sharing-purpose">Used for: {item.purpose}</div>}
+                </li>
+              );
+            })}
           </ul>
         </>
       ) : (
@@ -373,7 +377,12 @@ export function AppDecision({
   const result = isRecord(job.result) ? job.result : {};
   const consent = Array.isArray(result.sharingApprovals) && result.sharingApprovals.length > 0;
   const sharing = (Array.isArray(result.sharing) ? result.sharing : []).filter(
-    (item): item is Sharing => isRecord(item) && typeof item.field === 'string' && typeof item.host === 'string',
+    (item): item is Sharing =>
+      isRecord(item) &&
+      typeof item.field === 'string' &&
+      item.field.trim().length > 0 &&
+      typeof item.host === 'string' &&
+      item.host.trim().length > 0,
   );
   const proposal = parseProposal(result.proposal);
   const structuredQuestions = parseQuestions(result.questions);

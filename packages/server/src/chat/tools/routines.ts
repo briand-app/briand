@@ -1,7 +1,12 @@
 import { ROUTINE_CADENCES, ROUTINE_KINDS, type RoutineCadence, type RoutineKind } from '@briand/shared/routines';
 import type { InferenceTool } from '../../inference.js';
 import { knownTimeZone } from '../../record-repair.js';
+import { requestedRoutineDelete, requestedRoutineSave } from '../intent.js';
 import { type ChatTurnContext, defineChatTool } from '../types.js';
+
+function userTurnText(ctx: ChatTurnContext): string {
+  return [ctx.input.text, ...(ctx.state.appliedSteerings ?? []).map(item => item.text)].filter(Boolean).join('\n');
+}
 
 function buildRoutinesListTool(ctx: ChatTurnContext): InferenceTool {
   return defineChatTool(
@@ -35,7 +40,7 @@ function buildRoutinesListTool(ctx: ChatTurnContext): InferenceTool {
 function buildRoutineSaveTool(ctx: ChatTurnContext): InferenceTool {
   return defineChatTool(
     'routine_save',
-    'Create or update a proactive scheduled briefing or condition watch routine (e.g. "Every weekday at 8am, review my Events and Tasks and write me a brief"). Routines read data, optionally check the web, deliver Inbox briefings + push notifications, and can optionally stage Inbox review cards — they never auto-write collections silently.',
+    'Create or update a proactive scheduled briefing or condition watch routine (e.g. "Every weekday at 8am, review my Events and Tasks and write me a brief"). Never call this for one-time summaries or questions about existing briefings. Routines read data, optionally check the web, deliver Inbox briefings + push notifications, and can optionally stage Inbox review cards — they never auto-write collections silently.',
     {
       routineId: {
         type: 'string',
@@ -78,7 +83,25 @@ function buildRoutineSaveTool(ctx: ChatTurnContext): InferenceTool {
     },
     ['name', 'kind', 'prompt', 'cadence'],
     async args => {
+      if (ctx.context.lease.job.origin?.channel === 'mcp') {
+        return {
+          result: {
+            status: 'routine_forbidden',
+            message: 'Connected tools cannot create or modify scheduled routines.',
+          },
+        };
+      }
       const routineId = typeof args.routineId === 'string' && args.routineId.trim() ? args.routineId.trim() : undefined;
+      if (!requestedRoutineSave(userTurnText(ctx), Boolean(routineId))) {
+        return {
+          result: {
+            status: 'no_routine_requested',
+            message: routineId
+              ? 'Only update, pause, or resume an existing routine when the user explicitly asks to change it; omit routineId to create a new routine, or answer directly if they only asked a question.'
+              : 'No new recurring routine was requested. Answer the user directly (or read existing briefings with routines_list) and ask for clarification before scheduling a routine.',
+          },
+        };
+      }
       const kind = (ROUTINE_KINDS as readonly string[]).includes(String(args.kind))
         ? (args.kind as RoutineKind)
         : 'briefing';
@@ -127,6 +150,22 @@ function buildRoutineDeleteTool(ctx: ChatTurnContext): InferenceTool {
     },
     ['routineId'],
     async args => {
+      if (ctx.context.lease.job.origin?.channel === 'mcp') {
+        return {
+          result: {
+            status: 'routine_forbidden',
+            message: 'Connected tools cannot delete scheduled routines.',
+          },
+        };
+      }
+      if (!requestedRoutineDelete(userTurnText(ctx))) {
+        return {
+          result: {
+            status: 'no_routine_requested',
+            message: 'Only delete a routine when the user explicitly asks to remove or cancel it.',
+          },
+        };
+      }
       const deleted = ctx.workspace.routines.delete(ctx.owner, String(args.routineId).trim());
       return { result: { status: deleted ? 'deleted' : 'not_found' } };
     },

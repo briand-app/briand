@@ -46,7 +46,9 @@ export function buildAuthorizePopupScriptBlock(): string {
             var targetWin = popupWin;
             fetch('/oauth/authorize/' + encodeURIComponent(txId) + '/popup-request', {
               method: 'POST',
-              headers: { 'Content-Type': 'application/json' },
+              headers: consentCsrf
+                ? { 'Content-Type': 'application/json', 'X-Briand-Consent-Csrf': consentCsrf }
+                : { 'Content-Type': 'application/json' },
               body: JSON.stringify({ walletEpk: msg.walletEpk, walletOrigin: msg.walletOrigin }),
             })
               .then(function(r) {
@@ -100,7 +102,9 @@ export function buildAuthorizePopupScriptBlock(): string {
             }
             fetch('/oauth/authorize/' + encodeURIComponent(txId) + '/popup-response', {
               method: 'POST',
-              headers: { 'Content-Type': 'application/json' },
+              headers: consentCsrf
+                ? { 'Content-Type': 'application/json', 'X-Briand-Consent-Csrf': consentCsrf }
+                : { 'Content-Type': 'application/json' },
               body: JSON.stringify({ payload: msg.payload }),
             })
               .then(function(r) {

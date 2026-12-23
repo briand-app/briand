@@ -260,6 +260,7 @@ export class LiveSpeechTranscriber {
     endSample: number;
     promise: Promise<void>;
   } | null = null;
+  private finalizeController: AbortController | null = null;
 
   constructor(private readonly options: LiveSpeechTranscriberOptions) {
     this.chunkIntervalMs = options.chunkIntervalMs ?? DEFAULT_CHUNK_INTERVAL_MS;
@@ -414,7 +415,7 @@ export class LiveSpeechTranscriber {
    * Returns in ~0 ms if a full-context partial already transcribed through the end of speech,
    * otherwise flushes the active full-context window cleanly. */
   async finalize(externalSignal?: AbortSignal): Promise<string> {
-    if (this.disposed) return '';
+    if (this.disposed || externalSignal?.aborted) return '';
     this.finalizing = true;
     const gen = this.generation;
     const endSample = this.totalSamples;
@@ -422,7 +423,14 @@ export class LiveSpeechTranscriber {
 
     if (this.inFlight && this.inFlight.gen === gen) {
       if (this.inFlight.endSample >= this.lastVoiceSample - tailTolerance) {
-        await this.inFlight.promise;
+        const flight = this.inFlight;
+        const onAbortDuringInFlight = () => flight.controller.abort();
+        externalSignal?.addEventListener('abort', onAbortDuringInFlight, { once: true });
+        try {
+          await flight.promise;
+        } finally {
+          externalSignal?.removeEventListener('abort', onAbortDuringInFlight);
+        }
       } else {
         this.inFlight.controller.abort();
         this.inFlight = null;
@@ -445,6 +453,8 @@ export class LiveSpeechTranscriber {
     }
 
     const controller = new AbortController();
+    this.finalizeController?.abort();
+    this.finalizeController = controller;
     const onExternalAbort = () => controller.abort();
     externalSignal?.addEventListener('abort', onExternalAbort, { once: true });
     try {
@@ -459,16 +469,23 @@ export class LiveSpeechTranscriber {
       }
       return this.currentText;
     } finally {
+      if (this.finalizeController === controller) {
+        this.finalizeController = null;
+      }
       externalSignal?.removeEventListener('abort', onExternalAbort);
     }
   }
 
-  /** Reset buffers and abort any in-flight partial for the next utterance (used between Voice Mode turns). */
+  /** Reset buffers and abort any in-flight partial or finalize request for the next utterance. */
   reset(): void {
     this.generation++;
     if (this.inFlight) {
       this.inFlight.controller.abort();
       this.inFlight = null;
+    }
+    if (this.finalizeController) {
+      this.finalizeController.abort();
+      this.finalizeController = null;
     }
     this.chunks = [];
     this.totalSamples = 0;

@@ -91,7 +91,11 @@ export class BrowserDataClient {
   private recordListeners = new Set<(event: BrowserRecordEvent) => void>();
   private readStatus = new Map<string, boolean>();
   private flushing = new Map<string, Promise<{ remaining: number }>>();
-  private remoteGrantSyncInFlight?: Promise<{ addedModules: string[] }>;
+  private remoteGrantSyncInFlight?: {
+    api: Enbox;
+    ownerDid: string;
+    promise: Promise<{ addedModules: string[] }>;
+  };
   private lastRemoteGrantSyncAt = 0;
   private conversationCrdt?: ConversationCrdtStore;
   private dirtySessions = new Map<string, Set<string>>();
@@ -125,6 +129,7 @@ export class BrowserDataClient {
     clearInFlightQueries: () => this.clearInFlightQueries(),
     resetRemoteGrantSyncCooldown: () => {
       this.lastRemoteGrantSyncAt = 0;
+      this.remoteGrantSyncInFlight = undefined;
     },
     grantsChanged: (addedModules: string[]) => this.grantsChanged(addedModules),
     changed: (event: BrowserRecordEvent) => this.changed(event),
@@ -312,7 +317,13 @@ export class BrowserDataClient {
     const ownerDid = api?.connectedDid;
     const delegateDid = api?.delegateDid;
     if (!api || !ownerDid || !delegateDid || delegateDid === ownerDid) return { addedModules: [] };
-    if (this.remoteGrantSyncInFlight) return this.remoteGrantSyncInFlight;
+    if (
+      this.remoteGrantSyncInFlight &&
+      this.remoteGrantSyncInFlight.api === api &&
+      this.remoteGrantSyncInFlight.ownerDid === ownerDid
+    ) {
+      return this.remoteGrantSyncInFlight.promise;
+    }
     if (
       !options.force &&
       this.lastRemoteGrantSyncAt > 0 &&
@@ -321,13 +332,16 @@ export class BrowserDataClient {
       return { addedModules: [] };
     }
     const task = syncRemoteGrantsForClient(this.host, api, ownerDid, delegateDid).finally(() => {
-      this.lastRemoteGrantSyncAt = Date.now();
+      if (this.enbox === api && this.remoteGrantSyncInFlight?.promise === task) {
+        this.lastRemoteGrantSyncAt = Date.now();
+      }
     });
-    this.remoteGrantSyncInFlight = task;
+    const inFlight = { api, ownerDid, promise: task };
+    this.remoteGrantSyncInFlight = inFlight;
     try {
       return await task;
     } finally {
-      if (this.remoteGrantSyncInFlight === task) this.remoteGrantSyncInFlight = undefined;
+      if (this.remoteGrantSyncInFlight === inFlight) this.remoteGrantSyncInFlight = undefined;
     }
   }
   sealWorkspaceSession(machineId: string, machinePublicKeyJwk: JsonWebKey, grantGeneration: number) {
@@ -483,7 +497,7 @@ export class BrowserDataClient {
   hideMemory(id: string, expectedOwner?: string): Promise<Memory> {
     return hideMemoryRecord(this.host, id, expectedOwner);
   }
-  forgetMemory(id: string) {
-    return this.remove('memory', id);
+  forgetMemory(id: string, expectedOwner?: string) {
+    return this.remove('memory', id, expectedOwner);
   }
 }

@@ -194,7 +194,7 @@ async function resolvePublishTarget(
       'APP_PUBLISHER_NOT_CONFIGURED',
       'The operator must configure the app hosting account before publication can continue.',
     );
-  const app = (await store.workspace.apps(owner)).apps.find(item => item.appId === validated.appId);
+  const app = await store.getOwnerApp(owner, validated.appId, context);
   if (
     context.lease.job.origin?.channel === 'mcp' &&
     (!app || !store.workspace.connectorOwnsApp(owner, context.lease.job.origin, app))

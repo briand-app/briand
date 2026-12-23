@@ -1,10 +1,11 @@
-import { useEffect, useState } from 'react';
+import { useEffect, useRef, useState } from 'react';
 import { Bell, LoaderCircle, Trash2 } from 'lucide-react';
 import {
   DEFAULT_NOTIFICATION_PREFERENCES,
   type NotificationPreferences,
   type PushSubscriptionPublic,
 } from '@briand/shared/routines';
+import { browserData } from '../enbox-client';
 import {
   fetchPushConfig,
   getPushPermissionState,
@@ -42,12 +43,44 @@ export function NotificationsSection({
   const [pushNotice, setPushNotice] = useState('');
   const [pushError, setPushError] = useState('');
 
+  const mountedRef = useRef(true);
+  const ownerRef = useRef(ownerDid);
+  ownerRef.current = ownerDid;
+  const loadGenRef = useRef(0);
+  const prefsGenRef = useRef(0);
+
   useEffect(() => {
+    mountedRef.current = true;
+    return () => {
+      mountedRef.current = false;
+      loadGenRef.current++;
+      prefsGenRef.current++;
+    };
+  }, []);
+
+  useEffect(() => {
+    const gen = ++loadGenRef.current;
+    prefsGenRef.current++;
+    setPushVapidKey('');
+    setPushPrefs({ ...DEFAULT_NOTIFICATION_PREFERENCES });
+    setPushSubs([]);
+    setPushBusy(false);
+    setPushNotice('');
+    setPushError('');
     if (!connected || !ownerDid || needsRenewal || tenantInactive) return;
     let active = true;
+    const expected = ownerDid;
     void fetchPushConfig()
       .then(res => {
-        if (!active) return;
+        if (
+          !active ||
+          !mountedRef.current ||
+          loadGenRef.current !== gen ||
+          ownerRef.current !== expected ||
+          browserData.getSnapshot().did !== expected
+        ) {
+          return;
+        }
         setPushVapidKey(res.vapidPublicKey);
         setPushPrefs(res.preferences);
         setPushSubs(res.subscriptions);
@@ -83,17 +116,22 @@ export function NotificationsSection({
                 className="button secondary small"
                 disabled={pushBusy || !pushVapidKey || getPushPermissionState() === 'denied'}
                 onClick={async () => {
+                  const expected = ownerDid;
+                  if (!expected || browserData.getSnapshot().did !== expected) return;
+                  const isSameOwner = () =>
+                    mountedRef.current && ownerRef.current === expected && browserData.getSnapshot().did === expected;
                   setPushBusy(true);
                   setPushError('');
                   setPushNotice('');
                   try {
                     const sub = await subscribeToWebPush(pushVapidKey);
+                    if (!isSameOwner()) return;
                     setPushSubs(prev => (prev.some(s => s.id === sub.id) ? prev : [sub, ...prev]));
                     setPushNotice('This device is now subscribed to Briand notifications.');
                   } catch (err) {
-                    setPushError(errorText(err));
+                    if (isSameOwner()) setPushError(errorText(err));
                   } finally {
-                    setPushBusy(false);
+                    if (mountedRef.current && ownerRef.current === expected) setPushBusy(false);
                   }
                 }}
               >
@@ -106,18 +144,23 @@ export function NotificationsSection({
                   className="button secondary small"
                   disabled={pushBusy}
                   onClick={async () => {
+                    const expected = ownerDid;
+                    if (!expected || browserData.getSnapshot().did !== expected) return;
+                    const isSameOwner = () =>
+                      mountedRef.current && ownerRef.current === expected && browserData.getSnapshot().did === expected;
                     setPushBusy(true);
                     setPushError('');
                     setPushNotice('');
                     try {
                       const res = await sendTestPush();
+                      if (!isSameOwner()) return;
                       setPushNotice(
                         res.delivered > 0 ? 'Test notification sent.' : 'No devices accepted the test notification.',
                       );
                     } catch (err) {
-                      setPushError(errorText(err));
+                      if (isSameOwner()) setPushError(errorText(err));
                     } finally {
-                      setPushBusy(false);
+                      if (mountedRef.current && ownerRef.current === expected) setPushBusy(false);
                     }
                   }}
                 >
@@ -136,14 +179,23 @@ export function NotificationsSection({
                     checked={pushPrefs[key]}
                     disabled={pushBusy || (key !== 'pushEnabled' && !pushPrefs.pushEnabled)}
                     onChange={async event => {
-                      const next = { ...pushPrefs, [key]: event.target.checked };
+                      const expected = ownerDid;
+                      if (!expected || browserData.getSnapshot().did !== expected) return;
+                      const gen = ++prefsGenRef.current;
+                      const isCurrent = () =>
+                        mountedRef.current &&
+                        prefsGenRef.current === gen &&
+                        ownerRef.current === expected &&
+                        browserData.getSnapshot().did === expected;
+                      const checked = event.target.checked;
+                      const next = { ...pushPrefs, [key]: checked };
                       setPushPrefs(next);
                       setPushError('');
                       try {
-                        const saved = await updateNotificationPreferences({ [key]: event.target.checked });
-                        setPushPrefs(saved);
+                        const saved = await updateNotificationPreferences({ [key]: checked });
+                        if (isCurrent()) setPushPrefs(saved);
                       } catch (err) {
-                        setPushError(errorText(err));
+                        if (isCurrent()) setPushError(errorText(err));
                       }
                     }}
                   />
@@ -168,15 +220,22 @@ export function NotificationsSection({
                       aria-label={`Remove ${sub.label}`}
                       disabled={pushBusy}
                       onClick={async () => {
+                        const expected = ownerDid;
+                        if (!expected || browserData.getSnapshot().did !== expected) return;
+                        const isSameOwner = () =>
+                          mountedRef.current &&
+                          ownerRef.current === expected &&
+                          browserData.getSnapshot().did === expected;
                         setPushBusy(true);
                         setPushError('');
                         try {
                           await unsubscribePushDevice(sub.id, sub.endpointHost);
+                          if (!isSameOwner()) return;
                           setPushSubs(prev => prev.filter(s => s.id !== sub.id));
                         } catch (err) {
-                          setPushError(errorText(err));
+                          if (isSameOwner()) setPushError(errorText(err));
                         } finally {
-                          setPushBusy(false);
+                          if (mountedRef.current && ownerRef.current === expected) setPushBusy(false);
                         }
                       }}
                     >

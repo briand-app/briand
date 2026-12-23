@@ -365,11 +365,11 @@ export class CloudCoordinator implements EnclaveDelegatedSessionBridge, EnclaveD
     allowedProtocols: string[];
     envelope: SealedMachineDelegatedSessionEnvelope;
   }): Promise<void> {
-    return storeSessionOp(this.rpcCtx, this.now, input);
+    return storeSessionOp(this.lifecycleDeps, input);
   }
 
   evictMachineDelegatedSession(ownerDid: string, contextId: string): Promise<void> {
-    return evictSessionOp(this.rpcCtx, this.now, ownerDid, contextId);
+    return evictSessionOp(this.lifecycleDeps, ownerDid, contextId);
   }
 
   executeDelegatedRead(input: {
@@ -378,7 +378,7 @@ export class CloudCoordinator implements EnclaveDelegatedSessionBridge, EnclaveD
     unsealed: SealedDelegatePayload;
     request: MachineDelegatedReadOperation;
   }): Promise<MachineDelegatedReadResult> {
-    return executeDelegatedReadOp(this.rpcCtx, accountId => this.wakeMachine(accountId), input);
+    return executeDelegatedReadOp(this.lifecycleDeps, accountId => this.wakeMachine(accountId), input);
   }
 
   toPublicMachineStatus(machine: ProvisionedMachine, row?: FleetMachineState): MachineStatusView {
@@ -394,13 +394,10 @@ export class CloudCoordinator implements EnclaveDelegatedSessionBridge, EnclaveD
     input: { recordIds: readonly string[]; conversationIds?: readonly string[] },
   ): { ok: true; forgottenCount: number; forgottenJobIds: string[] } {
     return purgeOwnerOp(
-      this.rpcCtx,
+      this.lifecycleDeps,
       {
         jobs: this.jobs,
         jobRunner: this.jobRunner,
-        backgroundSyncs: this.backgroundSyncs,
-        now: this.now,
-        isClosed: () => this.closed,
       },
       accountId,
       input,

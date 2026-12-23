@@ -95,6 +95,7 @@ export function assertReadOnlyGrants(
   allowedModules: ReadonlySet<string>,
   expectedOwnerDid: string,
   expectedDelegateDid: string,
+  transitiveQueryModules: ReadonlySet<string> = new Set(),
 ): void {
   if (!Array.isArray(grants) || grants.length === 0) {
     throw new Error('Delegated connect response contained no permission grants.');
@@ -144,14 +145,17 @@ export function assertReadOnlyGrants(
     ) {
       throw new Error(`Mutating grant ${scope.interface}.${scope.method} is forbidden.`);
     }
-    const isAllowedRead =
-      (scope.interface === DwnInterfaceName.Records &&
-        (scope.method === DwnMethodName.Read || scope.method === DwnMethodName.Query)) ||
-      (scope.interface === DwnInterfaceName.Modules && scope.method === DwnMethodName.Query);
-    if (!isAllowedRead) {
+    const isRecordsReadOrQuery =
+      scope.interface === DwnInterfaceName.Records &&
+      (scope.method === DwnMethodName.Read || scope.method === DwnMethodName.Query);
+    const isModulesQuery = scope.interface === DwnInterfaceName.Modules && scope.method === DwnMethodName.Query;
+    if (!isRecordsReadOrQuery && !isModulesQuery) {
       throw new Error(`Unsupported grant scope ${scope.interface}.${scope.method}.`);
     }
-    if (!scope.module || !allowedModules.has(scope.module)) {
+    const moduleUri = scope.module;
+    const allowedDirect = Boolean(moduleUri && allowedModules.has(moduleUri));
+    const allowedTransitiveQuery = Boolean(isModulesQuery && moduleUri && transitiveQueryModules.has(moduleUri));
+    if (!allowedDirect && !allowedTransitiveQuery) {
       throw new Error(`Grant scope module "${String(scope.module)}" was not requested.`);
     }
     if (scope.interface === DwnInterfaceName.Records) {
@@ -209,12 +213,27 @@ export async function verifyConnectResponsePayload(params: {
     throw new Error('delegatePortableDid URI mismatch.');
   }
   const { portableDid: augmentedDelegateDid } = await ensureDelegateX25519PrivateKey(connectRes.delegatePortableDid);
+  const directModules = new Set(payload.scopeProtocols);
+  const transitiveQueryModules = new Set<string>();
+  for (const req of activeRequest.permissionRequests ?? []) {
+    const uri = req.moduleDefinition?.module;
+    if (!uri || directModules.has(uri)) continue;
+    const onlyModulesQuery =
+      req.permissionScopes.length > 0 &&
+      req.permissionScopes.every(
+        scope => scope.interface === DwnInterfaceName.Modules && scope.method === DwnMethodName.Query,
+      );
+    if (onlyModulesQuery) {
+      transitiveQueryModules.add(uri);
+    }
+  }
   assertReadOnlyGrants(
     connectRes.delegateGrants,
     connectRes.sessionRevocations ?? [],
-    new Set(payload.scopeProtocols),
+    directModules,
     verifiedProof.subject,
     augmentedDelegateDid.uri,
+    transitiveQueryModules,
   );
   const dwnEndpoints = await resolveOwnerDwnEndpoints(verifiedProof.subject, params.didResolver, {
     fallback: [...params.defaultDwnEndpoints],

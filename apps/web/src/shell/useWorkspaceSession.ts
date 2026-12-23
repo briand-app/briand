@@ -6,6 +6,7 @@ import { browserBackground, describeBackgroundStage, useBackgroundConnection } f
 import { serviceWorkerUpdates } from '../browser-startup';
 import { browserData, browserProtocols } from '../enbox-client';
 import { errorCodeOf, errorText, isConnectCancelledError } from '../error-text';
+import { resetReviewStoreState } from '../inbox/review-store';
 import { resetBrowserIndexState, restrictBrowserIndex } from '../index-data';
 import { retrySignInNow } from '../inference-auth';
 import { hasUnresolvedOnboardingHandoff } from '../mint-client';
@@ -145,6 +146,8 @@ export function useWorkspaceSession({ invite, data, nav, bridgeRef }: UseWorkspa
   const [disconnectWarning, setDisconnectWarning] = useState<string | null>(null);
   const [disconnecting, setDisconnecting] = useState(false);
 
+  const disconnectingRef = useRef(false);
+  const renewAttemptRef = useRef<Promise<void> | null>(null);
   const connectionAttemptRef = useRef<{ id: number; did?: string; promise: Promise<void> } | null>(null);
   const activeOwner = useRef<string | undefined>(undefined);
   const onboardingInitialized = useRef(false);
@@ -287,10 +290,16 @@ export function useWorkspaceSession({ invite, data, nav, bridgeRef }: UseWorkspa
     activeOwner.current = browser.did;
     if (previous === browser.did) return;
     if (previous) {
-      sessionFenceRef.current++;
+      if (!disconnectingRef.current || Boolean(browser.did)) {
+        sessionFenceRef.current++;
+      }
       connectionAttemptRef.current = null;
       resetBrowserIndexState(previous);
       clearOwnerWorkspaceStores(previous);
+      resetReviewStoreState();
+    } else if (browser.did && disconnectingRef.current) {
+      // A reconnect completed while a prior logout request was still finishing.
+      sessionFenceRef.current++;
     }
     resetInviteState({
       clearInFlight: Boolean(previous),
@@ -331,6 +340,7 @@ export function useWorkspaceSession({ invite, data, nav, bridgeRef }: UseWorkspa
 
   const startConnection = useCallback(
     async (protocolId?: string, intent?: OnboardingConnectIntent) => {
+      if (disconnectingRef.current) return;
       if (!protocolId && connectionAttemptRef.current) {
         return connectionAttemptRef.current.promise;
       }
@@ -433,7 +443,7 @@ export function useWorkspaceSession({ invite, data, nav, bridgeRef }: UseWorkspa
   );
 
   const connectWithoutInvite = useCallback(() => {
-    if (connectionAttemptRef.current) return;
+    if (disconnectingRef.current || connectionAttemptRef.current) return;
     // Sign-in-only connects without reclaiming or preparing any prior wallet's storage split;
     // any pending split is reconciled only after the connecting DID is known.
     clearForSignInOnly();
@@ -441,30 +451,51 @@ export function useWorkspaceSession({ invite, data, nav, bridgeRef }: UseWorkspa
   }, [clearForSignInOnly, startConnection]);
 
   const renewBrowser = useCallback(async () => {
-    clearAppError();
-    try {
-      await browserData.renew();
-      await browserBackground.sync();
-      await bridgeRef.current?.onRefreshData();
-      bridgeRef.current?.onProtocolCatalogChanged();
-    } catch (err) {
-      if (isConnectCancelledError(err)) {
-        clearAppError();
-        setError('Wallet renewal was cancelled. Renew access whenever you’re ready.');
-      } else {
-        setAppError(err);
+    if (disconnectingRef.current) return;
+    if (renewAttemptRef.current) return renewAttemptRef.current;
+    const owner = browserData.getSnapshot().did;
+    const fence = sessionFenceRef.current;
+    let run!: Promise<void>;
+    run = (async () => {
+      clearAppError();
+      try {
+        await browserData.renew();
+        if (sessionFenceRef.current !== fence || (owner && browserData.getSnapshot().did !== owner)) return;
+        await browserBackground.sync();
+        if (sessionFenceRef.current !== fence || (owner && browserData.getSnapshot().did !== owner)) return;
+        await bridgeRef.current?.onRefreshData();
+        if (sessionFenceRef.current !== fence || (owner && browserData.getSnapshot().did !== owner)) return;
+        bridgeRef.current?.onProtocolCatalogChanged();
+      } catch (err) {
+        if (sessionFenceRef.current !== fence) return;
+        if (isConnectCancelledError(err)) {
+          clearAppError();
+          setError('Wallet renewal was cancelled. Renew access whenever you’re ready.');
+        } else {
+          setAppError(err);
+        }
+      } finally {
+        if (renewAttemptRef.current === run) renewAttemptRef.current = null;
       }
-    }
-  }, [bridgeRef, clearAppError, setAppError]);
+    })();
+    renewAttemptRef.current = run;
+    return run;
+  }, [bridgeRef, clearAppError, sessionFenceRef, setAppError]);
 
   const disconnect = useCallback(
     async (force = false) => {
-      if (disconnecting) return;
+      if (disconnectingRef.current) return;
+      disconnectingRef.current = true;
       setDisconnecting(true);
       if (force) setDisconnectWarning(null);
+      // Bump sessionFenceRef BEFORE browserData.disconnect so any racing startConnection /
+      // renewBrowser / invite work is invalidated immediately.
+      sessionFenceRef.current++;
+      connectionAttemptRef.current = null;
       try {
         await browserData.disconnect({ force });
       } catch (err) {
+        disconnectingRef.current = false;
         setDisconnecting(false);
         if (!force) {
           setDisconnectWarning(errorText(err));
@@ -473,35 +504,43 @@ export function useWorkspaceSession({ invite, data, nav, bridgeRef }: UseWorkspa
         setAppError(err);
         return;
       }
-      sessionFenceRef.current++;
+      const logoutFence = ++sessionFenceRef.current;
       connectionAttemptRef.current = null;
       resetInviteState({ clearInFlight: true, clearPreparing: true });
+      clearOwnerWorkspaceStores();
+      resetReviewStoreState();
       bridgeRef.current?.onDisconnectBeforeLogout();
       try {
         await api('/auth/logout', { method: 'POST', body: '{}' });
       } catch {
         /* Browser data access can end while inference is offline. */
       } finally {
-        setServerStatus(prev =>
-          prev
-            ? {
-                ...prev,
-                connected: false,
-                userDid: undefined,
-                authenticated: false,
-                principal: undefined,
-              }
-            : null,
-        );
-        clearOwnerWorkspaceStores();
-        resetInviteState({ clearNote: true });
-        bridgeRef.current?.onDisconnectCleanup();
-        setDisconnectWarning(null);
+        const stillDisconnected =
+          sessionFenceRef.current === logoutFence && !browserData.getSnapshot().did && !connectionAttemptRef.current;
+        if (stillDisconnected) {
+          setServerStatus(prev =>
+            prev
+              ? {
+                  ...prev,
+                  connected: false,
+                  userDid: undefined,
+                  authenticated: false,
+                  principal: undefined,
+                }
+              : null,
+          );
+          clearOwnerWorkspaceStores();
+          resetReviewStoreState();
+          resetInviteState({ clearNote: true });
+          bridgeRef.current?.onDisconnectCleanup();
+          setDisconnectWarning(null);
+          clearAppError();
+        }
+        disconnectingRef.current = false;
         setDisconnecting(false);
-        clearAppError();
       }
     },
-    [bridgeRef, clearAppError, disconnecting, resetInviteState, sessionFenceRef, setAppError],
+    [bridgeRef, clearAppError, resetInviteState, sessionFenceRef, setAppError],
   );
 
   const applyAppUpdate = useCallback(async (updateBlocked: boolean) => {

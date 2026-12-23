@@ -44,15 +44,24 @@ export async function decodeRecordEnvelope(
   };
 }
 
+function preSendRemoteError(status: number): BackgroundDwnError {
+  const err = remoteError(status);
+  return status === 401 || status === 403 ? Object.assign(err, { unsent: true }) : err;
+}
+
 export async function readVersion(
   enbox: Enbox,
   recordId: string,
   module: string,
   modulePath: string,
+  options: { unsent?: boolean } = {},
 ): Promise<RecordVersionInfo | undefined> {
   const result = await enbox.dwn.records.read({ from: enbox.connectedDid, filter: { recordId, module, modulePath } });
   if (result.status.code === 404) return undefined;
-  if (result.status.code !== 200 || !result.record) throw remoteError(result.status.code);
+  if (result.status.code !== 200 || !result.record) {
+    const code = result.status.code === 200 ? 503 : result.status.code;
+    throw options.unsent === false ? remoteError(code) : preSendRemoteError(code);
+  }
   const message = result.record.rawMessage;
   if (message.descriptor.method !== 'Write') return undefined;
   return { cid: result.record.dataCid!, descriptor: message.descriptor, contextId: result.record.contextId };
@@ -151,10 +160,10 @@ export async function publishAudienceControls(
     };
     const remote = () => enbox.dwn.records.query({ from: enbox.connectedDid, filter });
     const existing = await remote();
-    if (existing.status.code !== 200) throw remoteError(existing.status.code);
+    if (existing.status.code !== 200) throw preSendRemoteError(existing.status.code);
     if (existing.records.length) continue;
     const local = await enbox.dwn.records.query({ filter });
-    if (local.status.code !== 200) throw remoteError(local.status.code);
+    if (local.status.code !== 200) throw preSendRemoteError(local.status.code);
     const control = local.records[0];
     if (!control || control.rawMessage.descriptor.method !== 'Write') {
       throw new BackgroundDwnError(
@@ -172,7 +181,7 @@ export async function publishAudienceControls(
       rawMessage: control.rawMessage as RecordsWriteMessage,
       dataStream: await control.data.blob(),
     });
-    if (![202, 409].includes(sent.reply.status.code)) throw remoteError(sent.reply.status.code);
+    if (![202, 409].includes(sent.reply.status.code)) throw preSendRemoteError(sent.reply.status.code);
     const verified = await remote();
     if (
       verified.status.code !== 200 ||
@@ -199,7 +208,7 @@ export async function importOwnerDefinitions(
   let importedForSession = ctx.importedDefinitions.get(enbox);
   if (importedForSession?.has(cacheKey)) return;
   const remote = await enbox.dwn.modules.query({ from: enbox.connectedDid, filter: { module } });
-  if (remote.status.code !== 200) throw remoteError(remote.status.code);
+  if (remote.status.code !== 200) throw preSendRemoteError(remote.status.code);
   const configured = remote.modules.find(item => item.definition.module === module);
   if (!configured || !authoredModuleDefinitionsEqual(bundle.definition, configured.definition)) {
     throw new BackgroundDwnError(
@@ -222,7 +231,7 @@ export async function importOwnerDefinitions(
   // Copy the already owner-signed configuration into the disposable local
   // crypto workspace. This neither authors nor installs a remote module.
   const imported = await enbox.dwn.importModuleConfiguration(configured.toJSON());
-  if (imported.status.code >= 300 && imported.status.code !== 409) throw remoteError(imported.status.code);
+  if (imported.status.code >= 300 && imported.status.code !== 409) throw preSendRemoteError(imported.status.code);
   if (!importedForSession) {
     importedForSession = new Set<string>();
     ctx.importedDefinitions.set(enbox, importedForSession);

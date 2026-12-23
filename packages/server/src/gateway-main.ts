@@ -97,6 +97,27 @@ function parseCsvList(raw: string | undefined): string[] {
     .filter(Boolean);
 }
 
+/**
+ * Computes graceful HTTP drain and idle-wait budgets for Gateway shutdown.
+ * When state sync is enabled, defaults to an 8 s drain so drain + SQLite close +
+ * R2 snapshot flush comfortably complete inside Cloudflare DO `stopDeadline` (40 s).
+ */
+export function resolveGatewayShutdownTimeouts(
+  cfg: Pick<GatewayConfig, 'cfWorkersControlUrl' | 'stateSyncUrl'>,
+  env: NodeJS.ProcessEnv = process.env,
+): { drainTimeoutMs: number; idleTimeoutMs: number } {
+  const hasStateSync = Boolean(cfg.stateSyncUrl || env.ENBOX_STATE_SYNC_URL);
+  const isCloudflareRuntime = Boolean(cfg.cfWorkersControlUrl || hasStateSync);
+  const defaultDrainMs = hasStateSync ? 8_000 : 25_000;
+  const hasExplicitDrain = typeof env.ENBOX_SHUTDOWN_DRAIN_MS === 'string' && env.ENBOX_SHUTDOWN_DRAIN_MS.trim() !== '';
+  const rawDrain = hasExplicitDrain ? Number(env.ENBOX_SHUTDOWN_DRAIN_MS) : defaultDrainMs;
+  const drainTimeoutMs = isCloudflareRuntime
+    ? Math.max(2_000, Math.min(40_000, Number.isFinite(rawDrain) ? rawDrain : defaultDrainMs))
+    : 200_000;
+  const idleTimeoutMs = isCloudflareRuntime ? 5_000 : 10_000;
+  return { drainTimeoutMs, idleTimeoutMs };
+}
+
 /** Fails fast on configuration that is unsafe or non-durable in production. */
 export function assertProductionGatewayConfig(cfg: GatewayConfig, env: NodeJS.ProcessEnv = process.env): void {
   if (!cfg.production) return;
@@ -453,12 +474,7 @@ export async function startGateway(
   let closing: Promise<void> | undefined;
   const close = () => {
     app.locals.closeChanges();
-    const isCloudflareRuntime = Boolean(cfg.cfWorkersControlUrl || cfg.stateSyncUrl);
-    const rawDrain = Number(env.ENBOX_SHUTDOWN_DRAIN_MS || 25_000);
-    const drainTimeoutMs = isCloudflareRuntime
-      ? Math.max(2_000, Math.min(40_000, Number.isFinite(rawDrain) ? rawDrain : 25_000))
-      : 200_000;
-    const idleTimeoutMs = isCloudflareRuntime ? 5_000 : 10_000;
+    const { drainTimeoutMs, idleTimeoutMs } = resolveGatewayShutdownTimeouts(cfg, env);
     return (closing ??= shutdownServer(
       server,
       app.locals.waitForIdle,

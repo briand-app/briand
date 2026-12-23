@@ -304,6 +304,7 @@ export class StateSyncScheduler {
   private currentEtag?: string;
   private stopped = false;
   private superseded = false;
+  private supersededError?: StateSyncSupersededError;
 
   constructor(
     private readonly options: StateSyncOptions & {
@@ -341,59 +342,37 @@ export class StateSyncScheduler {
     this.debounceTimer.unref?.();
   }
 
-  private enqueueBackup(): Promise<void> {
-    if (this.inFlight) {
-      this.pending = true;
-      return this.inFlight;
-    }
-    const run = (async () => {
-      do {
-        this.pending = false;
-        const fpBefore = dirFingerprint(this.options.dir);
-        try {
-          const result = await backupEncryptedStateDir({
-            ...this.options,
-            expectedEtag: this.currentEtag,
-          });
-          if (result.etag) this.currentEtag = result.etag;
-          this.lastFingerprint = fpBefore;
-        } catch (err) {
-          if (err instanceof StateSyncSupersededError) {
-            this.superseded = true;
-            this.stop();
-            console.warn(JSON.stringify({ event: 'state_sync_superseded', context: this.options.context }));
-            this.options.onError?.(err);
-            return;
-          }
-          this.options.onError?.(err);
-        }
-      } while (this.pending && !this.stopped && !this.superseded);
-    })();
-    this.inFlight = run.finally(() => {
-      if (this.inFlight === run) this.inFlight = undefined;
+  private serialize<T>(fn: () => Promise<T>): Promise<T> {
+    const prev = this.inFlight ?? Promise.resolve();
+    const next = prev.then(fn, fn);
+    const settled = next.then(
+      () => undefined,
+      () => undefined,
+    );
+    this.inFlight = settled;
+    void settled.finally(() => {
+      if (this.inFlight === settled) this.inFlight = undefined;
     });
-    return this.inFlight;
+    return next;
   }
 
-  async flushNow(): Promise<void> {
-    if (this.debounceTimer) {
-      clearTimeout(this.debounceTimer);
-      this.debounceTimer = undefined;
+  private async performBackupOnce(): Promise<boolean> {
+    if (this.superseded) {
+      throw this.supersededError ?? new StateSyncSupersededError();
     }
-    if (this.inFlight) {
-      await this.inFlight.catch(() => {});
-    }
-    if (this.superseded) return;
+    const fpBefore = dirFingerprint(this.options.dir);
     try {
       const result = await backupEncryptedStateDir({
         ...this.options,
         expectedEtag: this.currentEtag,
       });
       if (result.etag) this.currentEtag = result.etag;
-      this.lastFingerprint = dirFingerprint(this.options.dir);
+      this.lastFingerprint = fpBefore;
+      return dirFingerprint(this.options.dir) !== fpBefore;
     } catch (err) {
       if (err instanceof StateSyncSupersededError) {
         this.superseded = true;
+        this.supersededError = err;
         this.stop();
         console.warn(JSON.stringify({ event: 'state_sync_superseded', context: this.options.context }));
       }
@@ -401,8 +380,47 @@ export class StateSyncScheduler {
     }
   }
 
+  private enqueueBackup(): Promise<void> {
+    if (this.stopped || this.superseded) return this.inFlight ?? Promise.resolve();
+    if (this.pending) return this.inFlight ?? Promise.resolve();
+    this.pending = true;
+    return this.serialize(async () => {
+      if (this.stopped || this.superseded || !this.pending) return;
+      this.pending = false;
+      try {
+        const changedDuringBackup = await this.performBackupOnce();
+        if (changedDuringBackup && !this.stopped && !this.superseded) {
+          this.enqueueBackup();
+        }
+      } catch (err) {
+        this.options.onError?.(err);
+      }
+    });
+  }
+
+  async flushNow(): Promise<void> {
+    if (this.debounceTimer) {
+      clearTimeout(this.debounceTimer);
+      this.debounceTimer = undefined;
+    }
+    this.pending = false;
+    if (this.superseded) {
+      throw this.supersededError ?? new StateSyncSupersededError();
+    }
+    return this.serialize(async () => {
+      if (this.superseded) {
+        throw this.supersededError ?? new StateSyncSupersededError();
+      }
+      const changedDuringBackup = await this.performBackupOnce();
+      if (changedDuringBackup && !this.stopped && !this.superseded) {
+        this.enqueueBackup();
+      }
+    });
+  }
+
   stop(): void {
     this.stopped = true;
+    this.pending = false;
     if (this.debounceTimer) {
       clearTimeout(this.debounceTimer);
       this.debounceTimer = undefined;

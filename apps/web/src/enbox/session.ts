@@ -258,7 +258,7 @@ export async function disconnectSession(ctx: SessionAccessContext, options?: { f
   if (owner)
     await ctx
       .getConversationCrdt()
-      ?.closeOwner(owner, { clearPersistence: true })
+      ?.closeOwner(owner, { clearPersistence: true, force: options?.force })
       .catch(err => {
         if (!options?.force) throw err;
       });

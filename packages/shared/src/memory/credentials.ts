@@ -1,5 +1,21 @@
 import type { CredentialLeakKind } from './types.js';
 
+function hasPrivateJwkText(text: string): boolean {
+  const ktyRe = /"kty"\s*:\s*"(OKP|EC|RSA|oct)"/g;
+  let match: RegExpExecArray | null;
+  while ((match = ktyRe.exec(text)) !== null) {
+    const start = Math.max(0, match.index - 2048);
+    const end = Math.min(text.length, match.index + match[0].length + 2048);
+    const windowText = text.slice(start, end);
+    if (match[1] === 'oct') {
+      if (/"k"\s*:\s*"[A-Za-z0-9_-]{16,}"/.test(windowText)) return true;
+    } else if (/"d"\s*:\s*"[A-Za-z0-9_-]{16,}"/.test(windowText)) {
+      return true;
+    }
+  }
+  return false;
+}
+
 function detectPlainCredentialLeak(text: string): {
   leaked: boolean;
   kind?: CredentialLeakKind;
@@ -24,7 +40,7 @@ function detectPlainCredentialLeak(text: string): {
   if (
     /-----BEGIN [A-Z0-9 ]*PRIVATE KEY-----/.test(text) ||
     /"privateKeyJwk"\s*:/.test(text) ||
-    /"kty"\s*:\s*"(?:OKP|EC|RSA)"[\s\S]{0,160}"d"\s*:\s*"[A-Za-z0-9_-]{16,}"/.test(text)
+    hasPrivateJwkText(text)
   ) {
     return { leaked: true, kind: 'private-key', reason: 'Detected private cryptographic key material.' };
   }
@@ -51,7 +67,10 @@ function detectPlainCredentialLeak(text: string): {
 
 function decodeBase64Ascii(token: string): string | undefined {
   try {
-    const padded = token.length % 4 === 0 ? token : token + '='.repeat(4 - (token.length % 4));
+    const normalized = token.replace(/-/g, '+').replace(/_/g, '/');
+    const mod = normalized.length % 4;
+    if (mod === 1) return undefined;
+    const padded = mod === 0 ? normalized : normalized + '='.repeat(4 - mod);
     const decoded =
       typeof atob === 'function'
         ? atob(padded)
@@ -95,12 +114,21 @@ export function detectCredentialLeak(text: string): {
   const direct = detectPlainCredentialLeak(text);
   if (direct.leaked) return direct;
 
-  // Bounded check for base64- or hex-encoded secret smuggling.
-  const b64Matches = text.match(/[A-Za-z0-9+/]{24,512}={0,2}/g);
+  // Bounded check for base64/base64url- or hex-encoded secret smuggling.
+  // Skip non-printable decodes (e.g. benign file paths/slugs) before counting toward the decoded-check budget.
+  const b64Matches = text.match(/[A-Za-z0-9+/_-]{24,512}={0,2}/g);
   if (b64Matches) {
-    for (const token of b64Matches.slice(0, 8)) {
+    const seenB64 = new Set<string>();
+    let scanned = 0;
+    let decodedChecks = 0;
+    for (const token of b64Matches) {
+      if (scanned >= 128 || decodedChecks >= 32) break;
+      if (seenB64.has(token)) continue;
+      seenB64.add(token);
+      scanned++;
       const decoded = decodeBase64Ascii(token);
       if (decoded) {
+        decodedChecks++;
         const check = detectPlainCredentialLeak(decoded);
         if (check.leaked) return check;
       }
@@ -108,9 +136,15 @@ export function detectCredentialLeak(text: string): {
   }
   const hexMatches = text.match(/\b(?:[0-9a-f]{2}){16,256}\b/gi);
   if (hexMatches) {
-    for (const token of hexMatches.slice(0, 8)) {
+    const seenHex = new Set<string>();
+    let decodedChecks = 0;
+    for (const token of hexMatches) {
+      if (decodedChecks >= 32) break;
+      if (seenHex.has(token)) continue;
+      seenHex.add(token);
       const decoded = decodeHexAscii(token);
       if (decoded) {
+        decodedChecks++;
         const check = detectPlainCredentialLeak(decoded);
         if (check.leaked) return check;
       }
@@ -124,22 +158,37 @@ const SECRET_FIELD_EXACT_RE = /^(?:pin|pin[_-]?code|passcode)$/i;
 const SECRET_FIELD_COMPOUND_RE =
   /(?:api|private|secret|recovery|signing|encryption|master)[_-]?key(?:jwk)?|(?:access|refresh|auth|bearer|session|id)[_-]?token|(?:seed|recovery)[_-]?phrase/i;
 const SECRET_FIELD_TOKENS = new Set(['password', 'passphrase', 'passwd', 'secret', 'mnemonic', 'authorization']);
+const DANGEROUS_OBJECT_KEYS = new Set(['__proto__', 'constructor', 'prototype']);
 
-/** Matches authentication-secret field names without flagging benign words or ID document numbers. */
-export function isSecretFieldKey(keyOrPath: string): boolean {
-  const key = keyOrPath.includes('.') ? keyOrPath.slice(keyOrPath.lastIndexOf('.') + 1) : keyOrPath;
-  if (!key) return false;
-  if (SECRET_FIELD_EXACT_RE.test(key) || SECRET_FIELD_COMPOUND_RE.test(key)) return true;
-  return key
+function isSecretFieldSegment(segment: string): boolean {
+  if (!segment) return false;
+  if (SECRET_FIELD_EXACT_RE.test(segment) || SECRET_FIELD_COMPOUND_RE.test(segment)) return true;
+  return segment
     .replace(/([a-z0-9])([A-Z])/g, '$1_$2')
     .toLowerCase()
     .split(/[^a-z0-9]+/)
     .some(token => SECRET_FIELD_TOKENS.has(token));
 }
 
+function isPrivateJwkObject(value: unknown): boolean {
+  if (!value || typeof value !== 'object' || Array.isArray(value)) return false;
+  const obj = value as Record<string, unknown>;
+  if (!Object.hasOwn(obj, 'kty') || typeof obj.kty !== 'string') return false;
+  if (Object.hasOwn(obj, 'd') && obj.d !== undefined) return true;
+  if (obj.kty === 'oct' && Object.hasOwn(obj, 'k') && obj.k !== undefined) return true;
+  return false;
+}
+
+/** Matches authentication-secret field names across all dotted segments without flagging benign words or ID document numbers. */
+export function isSecretFieldKey(keyOrPath: string): boolean {
+  if (!keyOrPath) return false;
+  return keyOrPath.split('.').some(segment => isSecretFieldSegment(segment));
+}
+
 export function hasSecretFieldKey(data: unknown, depth = 0): boolean {
   if (depth > 24) return true;
   if (!data || typeof data !== 'object') return false;
+  if (isPrivateJwkObject(data)) return true;
   return Object.entries(data).some(([key, child]) => isSecretFieldKey(key) || hasSecretFieldKey(child, depth + 1));
 }
 
@@ -150,21 +199,27 @@ function scrubSecretValue(value: unknown, depth: number): unknown {
     const cleaned: unknown[] = [];
     for (const item of value) {
       if (typeof item === 'string' && detectCredentialLeak(item).leaked) continue;
+      if (isPrivateJwkObject(item)) continue;
       const scrubbed = scrubSecretValue(item, depth + 1);
       if (scrubbed !== undefined) cleaned.push(scrubbed);
     }
     return cleaned;
   }
-  if (value && typeof value === 'object') return scrubSecretFieldsInternal(value as Record<string, unknown>, depth + 1);
+  if (value && typeof value === 'object') {
+    if (isPrivateJwkObject(value)) return undefined;
+    return scrubSecretFieldsInternal(value as Record<string, unknown>, depth + 1);
+  }
   return value;
 }
 
 function scrubSecretFieldsInternal(data: Record<string, unknown>, depth: number): Record<string, unknown> {
-  if (depth > 12) return {};
+  if (depth > 12 || isPrivateJwkObject(data)) return {};
   const out: Record<string, unknown> = {};
   for (const [key, value] of Object.entries(data)) {
+    if (DANGEROUS_OBJECT_KEYS.has(key)) continue;
     if (isSecretFieldKey(key)) continue;
     if (typeof value === 'string' && detectCredentialLeak(value).leaked) continue;
+    if (isPrivateJwkObject(value)) continue;
     const scrubbed = scrubSecretValue(value, depth);
     if (scrubbed !== undefined) out[key] = scrubbed;
   }

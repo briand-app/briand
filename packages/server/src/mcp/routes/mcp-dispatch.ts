@@ -481,7 +481,9 @@ async function dispatchJsonRpcMethod(rpc: McpRpcCallContext, method: string): Pr
   const readOnlyHandled = await handleReadOnlyRpcMethod(rpc, method);
   if (readOnlyHandled) return readOnlyHandled;
 
-  // method === 'tools/call'
+  if (method !== 'tools/call') {
+    return res.status(rpc.stateless ? 404 : 200).json(rpcError(requestId, -32601, `Method not found: ${method}`));
+  }
   return handleToolsCall(rpc);
 }
 

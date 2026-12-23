@@ -29,7 +29,7 @@ export function orderParentCandidates(checkpoint: CaptureCheckpoint, directory: 
       unplacedAncestorKeys.add(`${step.module}\0${step.path}`);
     }
   }
-  const depthOf = (candidate: CaptureCandidate): number => {
+  const linkDepthOf = (candidate: CaptureCandidate): number => {
     let depth = 0;
     let current: CaptureCandidate | undefined = candidate;
     const visited = new Set<string>();
@@ -40,11 +40,17 @@ export function orderParentCandidates(checkpoint: CaptureCheckpoint, directory: 
     }
     return depth;
   };
+  const schemaDepthOf = (candidate: CaptureCandidate): number => {
+    const item = directory.find(entry => entry.bundle.definition.module === candidate.module);
+    if (item) return ancestorChain(item.bundle, candidate.path, directory).length;
+    return Math.max(0, candidate.path.split('/').length - 1);
+  };
+  const depthOf = (candidate: CaptureCandidate): number => Math.max(linkDepthOf(candidate), schemaDepthOf(candidate));
   return checkpoint.candidates
     .filter(
       candidate => parentIds.has(candidate.id) || unplacedAncestorKeys.has(`${candidate.module}\0${candidate.path}`),
     )
-    .sort((a, b) => depthOf(a) - depthOf(b));
+    .sort((a, b) => depthOf(a) - depthOf(b) || schemaDepthOf(a) - schemaDepthOf(b) || linkDepthOf(a) - linkDepthOf(b));
 }
 
 async function findSelfRefCoupling(
@@ -159,19 +165,34 @@ export async function buildExecutionLanes(
     getReviewRecord,
   );
   const lanes = new Map<string, CaptureCandidate[]>();
-  for (const candidate of checkpoint.candidates) {
-    if (rootSet.has(candidate)) continue;
+  const leafCandidates = checkpoint.candidates.filter(candidate => !rootSet.has(candidate));
+  const reviewRecords: Array<BackgroundDataRecord | undefined> = new Array(leafCandidates.length);
+  let nextIdx = 0;
+  const loadReviewsWorker = async () => {
+    while (nextIdx < leafCandidates.length) {
+      const idx = nextIdx++;
+      reviewRecords[idx] = await getReviewRecord(`capture-${leafCandidates[idx]!.id}`);
+    }
+  };
+  await Promise.all(Array.from({ length: Math.min(SAVE_CONCURRENCY, leafCandidates.length) }, loadReviewsWorker));
+  for (let i = 0; i < leafCandidates.length; i++) {
+    const candidate = leafCandidates[i]!;
+    const review = reviewRecords[i]?.data as unknown as CaptureReview | undefined;
+    const approvedCand = review?.status === 'approved' ? review.candidate : undefined;
+    const resolved = checkpoint.resolved[candidate.id];
+    const effectiveRecordId = approvedCand?.recordId ?? resolved?.recordId ?? candidate.recordId;
+    const effectiveParentContextId = approvedCand?.parentContextId ?? candidate.parentContextId;
+    const effectiveData = approvedCand?.data ?? effectiveDataById.get(candidate.id) ?? resolved?.data ?? candidate.data;
     const item = directory.find(entry => entry.bundle.definition.module === candidate.module);
     const identity = item?.bundle.source === 'imported' ? (item.capture.identityFields?.[candidate.path] ?? []) : [];
     const same = selfRefCoupledIds.has(candidate.id)
       ? `selfref:${candidate.path}`
-      : candidate.recordId
-        ? `record:${candidate.recordId}`
-        : identity.length &&
-            identity.every(field => candidate.data[field] !== undefined && candidate.data[field] !== '')
-          ? `identity:${canonicalJson(identity.map(field => candidate.data[field] ?? null))}`
-          : `fields:${hash(canonicalJson(candidate.data))}`;
-    const key = `${candidate.module}\0${candidate.path}\0${candidate.parentContextId ?? ''}\0${same}`;
+      : effectiveRecordId
+        ? `record:${effectiveRecordId}`
+        : identity.length && identity.every(field => effectiveData[field] !== undefined && effectiveData[field] !== '')
+          ? `identity:${canonicalJson(identity.map(field => effectiveData[field] ?? null))}`
+          : `fields:${hash(canonicalJson(effectiveData))}`;
+    const key = `${candidate.module}\0${candidate.path}\0${effectiveParentContextId ?? ''}\0${same}`;
     lanes.set(key, [...(lanes.get(key) ?? []), candidate]);
   }
   // For types with same-type self-references (e.g. release.baseReleaseIds -> release.releaseId),

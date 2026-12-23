@@ -77,6 +77,7 @@ export interface MicroAppStore {
     merge: (existing: PersonalApp | undefined) => T,
     options?: MutateAppRecordOptions,
   ): Promise<T>;
+  getOwnerApp(owner: string, appId: string, context?: JobExecutionContext): Promise<PersonalApp | undefined>;
   versions(owner: string, appId: string): Promise<PersonalAppVersion[]>;
   artifact(owner: string, appId: string, versionId: string): Promise<AppArtifact>;
   unpublish(owner: string, appId: string, signal?: AbortSignal): Promise<void>;

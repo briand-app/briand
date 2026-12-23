@@ -422,6 +422,9 @@ export function useWorkspaceNavigation({ jobs, bridgeRef }: UseWorkspaceNavigati
   const resetForOwnerSwitch = useCallback((hadPreviousOwner: boolean) => {
     setDetailsOpen(false);
     setActiveAppPane(undefined);
+    setEditingAppPane(undefined);
+    setFocusedTraceId(undefined);
+    setImporting(false);
     // Initial wallet restoration can finish after a collection link renders.
     // Leave that destination in place. Clear it when leaving an actual owner.
     if (!hadPreviousOwner) return;
@@ -457,6 +460,10 @@ export function useWorkspaceNavigation({ jobs, bridgeRef }: UseWorkspaceNavigati
     window.history.replaceState(null, '', cleanUrl);
     setWorkspaceView('chat');
   }, []);
+
+  const clearOnDisconnect = useCallback(() => {
+    resetForOwnerSwitch(true);
+  }, [resetForOwnerSwitch]);
 
   return {
     sidebar,
@@ -506,5 +513,6 @@ export function useWorkspaceNavigation({ jobs, bridgeRef }: UseWorkspaceNavigati
     openModuleRecord,
     rememberConversation,
     resetForOwnerSwitch,
+    clearOnDisconnect,
   };
 }

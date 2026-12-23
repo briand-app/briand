@@ -161,6 +161,7 @@ async function readCollectionPage(
   cursor: string | undefined,
   budgetSignal: AbortSignal,
   onRawPageCoverage?: (rawCoverage: 'complete' | 'partial') => void,
+  allowFilesMetadata = false,
 ): Promise<Record<string, unknown> | undefined> {
   return readCollectionRecords(
     ctx,
@@ -172,24 +173,42 @@ async function readCollectionPage(
     call.effectiveScopes,
     budgetSignal,
     onRawPageCoverage,
+    { allowFilesMetadata },
   );
+}
+
+interface CollectionScanTarget {
+  protocol: string;
+  path: string;
+  allowFilesMetadata: boolean;
+}
+
+interface CollectionScanOutcome {
+  hits: SearchResultItem[];
+  scanned: boolean;
+  partial: boolean;
+  failed: boolean;
+  timedOut: boolean;
 }
 
 async function scanCollection(
   ctx: McpServerContext,
   call: McpToolCallContext,
-  protocol: string,
+  target: CollectionScanTarget,
   bundleLabel: string,
   query: string,
   budgetSignal: AbortSignal,
   deadlineMs: number,
-): Promise<{ hits: SearchResultItem[]; scanned: boolean; partial: boolean; timedOut: boolean }> {
+): Promise<CollectionScanOutcome> {
+  const { protocol, path, allowFilesMetadata } = target;
+  const isFilesMetadata = allowFilesMetadata && protocol === FILES_PROTOCOL_URI;
   const hits: SearchResultItem[] = [];
   let cursor: string | undefined;
   let pagesRead = 0;
   let kept = 0;
   let collectionComplete = true;
   let sawRecordsPage = false;
+  let failed = false;
   let timedOut = false;
   const seenRecordKeys = new Set<string>();
 
@@ -200,12 +219,30 @@ async function scanCollection(
       break;
     }
     let rawPageCoverage: 'complete' | 'partial' | undefined;
-    const res = await raceWithAbort(
-      readCollectionPage(ctx, call, protocol, '*', query, cursor, budgetSignal, raw => {
-        rawPageCoverage = raw;
-      }),
-      budgetSignal,
-    );
+    let res: Record<string, unknown> | undefined;
+    try {
+      res = await raceWithAbort(
+        readCollectionPage(
+          ctx,
+          call,
+          protocol,
+          path,
+          query,
+          cursor,
+          budgetSignal,
+          raw => {
+            rawPageCoverage = raw;
+          },
+          allowFilesMetadata,
+        ),
+        budgetSignal,
+      );
+    } catch {
+      timedOut = budgetSignal.aborted || ctx.now() >= deadlineMs;
+      failed = !timedOut;
+      collectionComplete = false;
+      break;
+    }
     if (budgetSignal.aborted || ctx.now() >= deadlineMs) {
       timedOut = true;
       collectionComplete = false;
@@ -220,17 +257,21 @@ async function scanCollection(
     const rows = res.records as FetchedRecordData[];
     for (const row of rows) {
       if (kept >= 8) break;
-      const dedupeKey = `${row.path}\0${row.parentContextId ?? ''}\0${row.id}`;
+      if (isFilesMetadata && row.path && row.path !== 'file') continue;
+      const hitPath = isFilesMetadata ? 'file' : row.path;
+      const dedupeKey = `${hitPath}\0${row.parentContextId ?? ''}\0${row.id}`;
       if (seenRecordKeys.has(dedupeKey)) continue;
       seenRecordKeys.add(dedupeKey);
-      const title = recordTitle(row.data) || `${typeLabel(row.path)}${bundleLabel ? ` (${bundleLabel})` : ''}`;
+      const title = isFilesMetadata
+        ? (typeof row.data?.name === 'string' && row.data.name.trim()) || recordTitle(row.data) || 'Saved file'
+        : recordTitle(row.data) || `${typeLabel(row.path)}${bundleLabel ? ` (${bundleLabel})` : ''}`;
       if (
         !ctx.options.semanticIndex &&
-        !matchesSearchQuery(query, [title, bundleLabel, row.path, JSON.stringify(row.data)])
+        !matchesSearchQuery(query, [title, bundleLabel, hitPath, JSON.stringify(row.data)])
       ) {
         continue;
       }
-      hits.push(toRecordSearchHit(ctx, call.entry, protocol, row.path, row, title));
+      hits.push(toRecordSearchHit(ctx, call.entry, protocol, hitPath, row, title));
       kept += 1;
     }
     const pageCoverage =
@@ -251,35 +292,10 @@ async function scanCollection(
   return {
     hits,
     scanned: sawRecordsPage,
-    partial: !collectionComplete && !(budgetSignal.aborted || ctx.now() >= deadlineMs),
+    partial: !collectionComplete && !failed && !timedOut && !(budgetSignal.aborted || ctx.now() >= deadlineMs),
+    failed,
     timedOut,
   };
-}
-
-async function searchFilesMetadataSource(
-  ctx: McpServerContext,
-  call: McpToolCallContext,
-  query: string,
-  budgetSignal: AbortSignal,
-  resultsCount: () => number,
-  pushResult: (item: SearchResultItem) => void,
-): Promise<void> {
-  // Also search `files/v1` metadata (never raw bytes) when authorized; fail open.
-  try {
-    const res = await raceWithAbort(
-      readCollectionPage(ctx, call, FILES_PROTOCOL_URI, 'file', query, undefined, budgetSignal),
-      budgetSignal,
-    );
-    const fileRows = res && 'records' in res && Array.isArray(res.records) ? (res.records as FetchedRecordData[]) : [];
-    for (const row of fileRows) {
-      if (resultsCount() >= 20) break;
-      const title =
-        (typeof row.data.name === 'string' && row.data.name.trim()) || recordTitle(row.data) || 'Saved file';
-      pushResult(toRecordSearchHit(ctx, call.entry, FILES_PROTOCOL_URI, 'file', row, title));
-    }
-  } catch {
-    // Fail open: file metadata search never breaks unified search coverage.
-  }
 }
 
 function mergeRoundRobinHits(
@@ -299,15 +315,14 @@ function mergeRoundRobinHits(
 async function scanSingleCollection(
   ctx: McpServerContext,
   call: McpToolCallContext,
-  protocol: string,
+  target: CollectionScanTarget,
   query: string,
   budgetSignal: AbortSignal,
   deadlineMs: number,
-): Promise<{ hits: SearchResultItem[]; scanned: boolean; partial: boolean; failed: boolean; timedOut: boolean }> {
-  const bundleLabel = ALL_SERVER_DIRECTORY_BUNDLES.find(b => b.definition.module === protocol)?.label ?? '';
+): Promise<CollectionScanOutcome> {
+  const bundleLabel = ALL_SERVER_DIRECTORY_BUNDLES.find(b => b.definition.module === target.protocol)?.label ?? '';
   try {
-    const outcome = await scanCollection(ctx, call, protocol, bundleLabel, query, budgetSignal, deadlineMs);
-    return { ...outcome, failed: false };
+    return await scanCollection(ctx, call, target, bundleLabel, query, budgetSignal, deadlineMs);
   } catch {
     const timedOut = budgetSignal.aborted || ctx.now() >= deadlineMs;
     return { hits: [], scanned: false, partial: false, failed: !timedOut, timedOut };
@@ -343,19 +358,27 @@ async function searchCollectionsSource(
         .filter(uri => !isPlatformModule(uri) && !isReservedModule(uri) && uri !== PROFILE_PROTOCOL_URI)
         .sort((a, b) => (a < b ? -1 : a > b ? 1 : 0))
     : [];
-  const perCollectionHits: SearchResultItem[][] = protocols.map(() => []);
+  // Include authorized `files/v1` metadata (`file` path only, never raw `file/content` bytes)
+  // in the same bounded cursor scan and coverage/failure/timeout accounting as other collections.
+  const scanTargets: CollectionScanTarget[] = [
+    ...protocols.map(protocol => ({ protocol, path: '*', allowFilesMetadata: false })),
+    ...(authorized?.has(FILES_PROTOCOL_URI)
+      ? [{ protocol: FILES_PROTOCOL_URI, path: 'file', allowFilesMetadata: true }]
+      : []),
+  ];
+  const perCollectionHits: SearchResultItem[][] = scanTargets.map(() => []);
   let nextIndex = 0;
 
   const runWorker = async () => {
-    while (nextIndex < protocols.length) {
+    while (nextIndex < scanTargets.length) {
       if (budgetSignal.aborted || ctx.now() >= deadlineMs) {
         timedOut = true;
-        collectionsTimedOut += protocols.length - nextIndex;
-        nextIndex = protocols.length;
+        collectionsTimedOut += scanTargets.length - nextIndex;
+        nextIndex = scanTargets.length;
         return;
       }
       const idx = nextIndex++;
-      const outcome = await scanSingleCollection(ctx, call, protocols[idx], query, budgetSignal, deadlineMs);
+      const outcome = await scanSingleCollection(ctx, call, scanTargets[idx], query, budgetSignal, deadlineMs);
       perCollectionHits[idx].push(...outcome.hits);
       if (outcome.scanned) collectionsScanned += 1;
       if (outcome.timedOut) {
@@ -367,17 +390,13 @@ async function searchCollectionsSource(
     }
   };
 
-  await Promise.all(Array.from({ length: Math.min(4, protocols.length) }, () => runWorker()));
+  await Promise.all(Array.from({ length: Math.min(4, scanTargets.length) }, () => runWorker()));
   mergeRoundRobinHits(perCollectionHits, resultsCount, pushResult);
-
-  if (authorized?.has(FILES_PROTOCOL_URI) && resultsCount() < 20 && !budgetSignal.aborted && ctx.now() < deadlineMs) {
-    await searchFilesMetadataSource(ctx, call, query, budgetSignal, resultsCount, pushResult);
-  }
 
   return {
     moduleDiscoveryFailed,
     timedOut,
-    collectionsAuthorized: protocols.length,
+    collectionsAuthorized: scanTargets.length,
     collectionsScanned,
     collectionsTimedOut,
     collectionsFailed,

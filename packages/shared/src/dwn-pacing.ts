@@ -89,9 +89,11 @@ export class DwnPacer {
    */
   refused(retryAfterMs: number): void {
     const now = this.now();
+    const waitMs =
+      !Number.isFinite(retryAfterMs) || retryAfterMs <= 0 ? 1_000 : Math.min(Math.max(retryAfterMs, 50), 15_000);
     this.tokens = 0;
-    this.refilledAt = now;
-    this.pausedUntil = Math.max(this.pausedUntil, now + Math.min(Math.max(retryAfterMs, 50), 15_000));
+    this.pausedUntil = Math.max(this.pausedUntil, now + waitMs);
+    this.refilledAt = Math.max(this.refilledAt, this.pausedUntil);
     this.pump();
   }
 
@@ -101,11 +103,10 @@ export class DwnPacer {
       this.timer = undefined;
     }
     const now = this.now();
-    this.tokens = Math.min(
-      this.pace.burst,
-      this.tokens + (Math.max(0, now - this.refilledAt) / 1000) * this.pace.perSecond,
-    );
-    this.refilledAt = now;
+    if (now > this.refilledAt) {
+      this.tokens = Math.min(this.pace.burst, this.tokens + ((now - this.refilledAt) / 1000) * this.pace.perSecond);
+      this.refilledAt = now;
+    }
     while (this.waiting.length && this.active < this.pace.inFlight && now >= this.pausedUntil && this.tokens >= 1) {
       this.tokens -= 1;
       this.active++;

@@ -231,9 +231,8 @@ export async function suspendMachine(
   options: { onlyIfIdle?: boolean } = {},
 ): Promise<ProvisionedMachine | undefined> {
   clearIdleTimer(deps, accountId);
-  const pendingSync = deps.backgroundSyncs.get(accountId);
-  if (pendingSync) {
-    await pendingSync.catch(() => {});
+  while (deps.backgroundSyncs.has(accountId)) {
+    await deps.backgroundSyncs.get(accountId)?.catch(() => {});
   }
   await deps.suspending.get(accountId);
   const { fleetLedger, gatewayKeysPromise, syncedAwakeMachines, verifiedAwake } = deps.rpcCtx;

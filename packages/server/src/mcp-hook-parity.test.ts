@@ -8,6 +8,7 @@ import test from 'node:test';
 import { promisify } from 'node:util';
 import {
   createJsonlUserLineScanner,
+  detectSecretLeak,
   extractHookMemoryMarkers,
   normalizeSlotKey,
 } from '@briand/shared/memory-extraction-rules';
@@ -837,5 +838,50 @@ test('SessionStart injects [PROFILE] and [COLLECTIONS] inside data-only envelope
     assert.equal(promptRes.injectedContext, undefined);
   } finally {
     rmSync(tmp, { recursive: true, force: true });
+  }
+});
+
+test('strengthened SECRET_RE catches env secrets, Slack/GitHub tokens, JWK private keys, seed phrases, and shorter JWTs across shared and plugin rules', async () => {
+  const pluginPath = join(REPO_ROOT, 'plugins/claude-code/scripts/memory-extraction-rules.mjs');
+  const pluginRules = await import(pluginPath);
+
+  const fakeSlackToken = ['xoxb', '1234567890', 'abcdef1234567890'].join('-');
+  const fakeGhUserToken = ['ghu', '1234567890abcdefghij1234'].join('_');
+  const fakeGhServerToken = ['ghs', '1234567890abcdefghij1234'].join('_');
+  const fakeGhRefreshToken = ['ghr', '1234567890abcdefghij1234'].join('_');
+
+  const secrets = [
+    'Decision: Set PASSWORD=supersecret123 in staging.',
+    'Decision: Configure PASSWD=mytopsecret99 on worker.',
+    'Decision: Use API_KEY=abcdef1234567890 for geocoding.',
+    'Decision: Keep SECRET=my_signing_secret_42 in env.',
+    'Decision: Store ACCESS_TOKEN=tok_live_abcdef12345678.',
+    `Decision: Slack bot uses ${fakeSlackToken}.`,
+    `Decision: GitHub token is ${fakeGhUserToken}.`,
+    `Decision: GitHub server token is ${fakeGhServerToken}.`,
+    `Decision: GitHub refresh token is ${fakeGhRefreshToken}.`,
+    'Decision: JWK key {"kty":"OKP","d":"abcdefghijklmnopqrstuvwxyz012345"} saved.',
+    'Decision: Wallet seed phrase: abandon ability able about above absent absorb abstract absurd abuse access accident.',
+    'Decision: Short JWT eyJhbGciOiJFUzI1NiJ9.eyJzdWIiOiIxMjM0NSJ9.abcdefgh1234 for test.',
+  ];
+  for (const line of secrets) {
+    assert.equal(detectSecretLeak(line), true, `shared detectSecretLeak must catch: ${line}`);
+    assert.equal(pluginRules.detectSecretLeak(line), true, `plugin detectSecretLeak must catch: ${line}`);
+    const extracted = extractHookMemoryMarkers(line);
+    assert.equal(extracted.markers.length, 0, `must drop secret marker: ${line}`);
+    assert.equal(extracted.droppedCredentials, 1, `must count dropped credential: ${line}`);
+  }
+
+  const benign = [
+    'Decision: Keep master keys and passwords out of source control.',
+    'Preference: I prefer concise summaries with clear next steps.',
+    'Constraint: Always verify JWT signatures before trusting claims.',
+  ];
+  for (const line of benign) {
+    assert.equal(detectSecretLeak(line), false, `must not false-positive on: ${line}`);
+    assert.equal(pluginRules.detectSecretLeak(line), false, `plugin must not false-positive on: ${line}`);
+    const extracted = extractHookMemoryMarkers(line);
+    assert.equal(extracted.markers.length, 1, `must preserve benign marker: ${line}`);
+    assert.equal(extracted.droppedCredentials, 0);
   }
 });

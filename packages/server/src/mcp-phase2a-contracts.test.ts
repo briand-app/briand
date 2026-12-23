@@ -16,6 +16,7 @@ import { BackgroundJobLedger } from './background-jobs.js';
 import type { CloudCoordinator } from './cloud-coordinator.js';
 import { InferenceAuth } from './inference-auth.js';
 import { MemoryMcpServer } from './mcp/server/index.js';
+import { validateMcpToolArguments } from './mcp/tool-contracts.js';
 import { PersistentMcpStagingStore } from './mcp/stores/index.js';
 import { createBackgroundDwnHarness } from './test-support/background-dwn-harness.js';
 import { until } from './test-support/background-workspace-harness.js';
@@ -87,7 +88,7 @@ test('Plan 01 + 03 + 04: owner consent profiles, HTTP header/method/CORS validat
         ownerDid: owner,
         clientId,
         redirectUri,
-        requestedScope: opts.requestedScope,
+        requestedScope: opts.requestedScope ?? opts.approvedScopes?.join(' '),
         approvedScopes: opts.approvedScopes,
         memoryScopes: opts.memoryScopes,
       });
@@ -235,6 +236,64 @@ test('Plan 01 + 03 + 04: owner consent profiles, HTTP header/method/CORS validat
     const badTok = await postMcpRpc(baseUrl, 'not-a-valid-jwt', 'ping', {}, { id: 1 });
     assert.equal(badTok.status, 401);
     assert.match(badTok.headers.get('www-authenticate') ?? '', /Bearer error="invalid_token", resource_metadata=/);
+
+    // --- Batch 1 Fix 4: job_respond schema accepts expectedQuestion (used by Save Card) ---
+    const validJobAnswer = validateMcpToolArguments('job_respond', {
+      jobId: 'job-save-card-1',
+      action: 'answer',
+      answer: 'Use USD for amounts',
+      expectedQuestion: 'Which currency should I use?',
+      expectedRound: 1,
+    });
+    assert.equal(validJobAnswer.ok, true, 'job_respond must accept expectedQuestion alongside answer');
+    const emptyExpectedQuestion = validateMcpToolArguments('job_respond', {
+      jobId: 'job-save-card-1',
+      action: 'answer',
+      answer: 'Use USD',
+      expectedQuestion: '',
+    });
+    assert.equal(emptyExpectedQuestion.ok, false, 'empty expectedQuestion must fail minLength: 1');
+    const unknownJobField = validateMcpToolArguments('job_respond', {
+      jobId: 'job-save-card-1',
+      action: 'answer',
+      answer: 'Use USD',
+      unexpectedField: 'nope',
+    });
+    assert.equal(unknownJobField.ok, false, 'additionalProperties: false must still reject unknown fields');
+
+    // --- Batch 1 Fix 5: { id, method: "notifications/initialized" } returns -32601 and never invokes tools ---
+    const notifWithIdRes = await fetch(`${baseUrl}/mcp`, {
+      method: 'POST',
+      headers: {
+        Authorization: `Bearer ${omittedTok.access_token}`,
+        'Content-Type': 'application/json',
+      },
+      body: JSON.stringify({
+        jsonrpc: '2.0',
+        id: 777,
+        method: 'notifications/initialized',
+        params: { name: 'memory_recall', arguments: { query: 'should-not-run' } },
+      }),
+    });
+    const notifWithIdBody = (await notifWithIdRes.json()) as {
+      id: number;
+      result?: unknown;
+      error?: { code: number; message: string };
+    };
+    assert.equal(notifWithIdBody.id, 777);
+    assert.equal(notifWithIdBody.result, undefined, 'notifications/initialized with id must never invoke tools/call');
+    assert.equal(notifWithIdBody.error?.code, -32601);
+
+    // True notification (without id) still returns 202
+    const realNotifRes = await fetch(`${baseUrl}/mcp`, {
+      method: 'POST',
+      headers: {
+        Authorization: `Bearer ${omittedTok.access_token}`,
+        'Content-Type': 'application/json',
+      },
+      body: JSON.stringify({ jsonrpc: '2.0', method: 'notifications/initialized' }),
+    });
+    assert.equal(realNotifRes.status, 202);
 
     // --- Plan 01: Preview-only cannot publish (compound all-of check returns 403 with both scopes) ---
     const previewTok = await issueToken({ approvedScopes: ['apps:manage', 'memory:read'] });

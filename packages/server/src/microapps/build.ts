@@ -506,7 +506,7 @@ async function prepareBuildRuntimeContext(params: {
   );
   state.moduleLabels = selectedBundles.map(bundle => moduleTitle(bundle).slice(0, 60)).slice(0, 12);
   if (input.appId) {
-    const existing = (await store.workspace.apps(owner)).apps.find(app => app.appId === input.appId);
+    const existing = await store.getOwnerApp(owner, input.appId, context);
     if (
       !existing ||
       (context.lease.job.origin?.channel === 'mcp' &&

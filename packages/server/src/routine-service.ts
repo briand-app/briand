@@ -114,6 +114,26 @@ export class RoutineService {
     this.workspace.listingChanges.emit(ownerDid, 'routines');
   }
 
+  /**
+   * Re-reads the live routine row before patching runtime status fields so concurrent user edits
+   * are never clobbered and routines deleted mid-run are never resurrected.
+   */
+  private patchRoutineRunStatus(
+    ownerDid: string,
+    routineId: string,
+    patch: Pick<RoutineDefinition, 'lastRunAt' | 'lastStatus' | 'lastSummary' | 'lastTriggeredAt'>,
+  ): RoutineDefinition | undefined {
+    const live = this.workspace.coordinator.jobs.getRoutine(ownerDid, routineId);
+    if (!live) return undefined;
+    return this.workspace.coordinator.jobs.upsertRoutine(ownerDid, {
+      ...live,
+      ...(patch.lastRunAt !== undefined ? { lastRunAt: patch.lastRunAt } : {}),
+      ...(patch.lastStatus !== undefined ? { lastStatus: patch.lastStatus } : {}),
+      ...(patch.lastSummary !== undefined ? { lastSummary: patch.lastSummary } : {}),
+      ...(patch.lastTriggeredAt !== undefined ? { lastTriggeredAt: patch.lastTriggeredAt } : {}),
+    });
+  }
+
   private hydrateNextRun(ownerDid: string, routine: RoutineDefinition): RoutineDefinition {
     const schedId = routineScheduleId(ownerDid, routine.id);
     const sched = this.workspace.coordinator.jobs.listSchedules(ownerDid).find(item => item.id === schedId);
@@ -289,26 +309,27 @@ export class RoutineService {
       return { result: { skipped: true, reason: 'routine_disabled' } };
     }
 
+    let rescheduled = false;
     const rescheduleNext = () => {
-      if (trigger === 'schedule' && routine.enabled) {
-        try {
-          const latest = this.workspace.coordinator.jobs.getRoutine(owner, routine.id);
-          if (latest?.enabled) this.syncSchedule(owner, latest);
-        } catch {
-          /* Best-effort reschedule during shutdown or deletion. */
-        }
+      if (rescheduled || trigger !== 'schedule') return;
+      rescheduled = true;
+      try {
+        const latest = this.workspace.coordinator.jobs.getRoutine(owner, routine.id);
+        if (latest?.enabled) this.syncSchedule(owner, latest);
+      } catch {
+        /* Best-effort reschedule during shutdown or deletion. */
       }
     };
 
     try {
       if (trigger === 'schedule' && this.options.canRunRoutine && !this.options.canRunRoutine(owner)) {
         const nowIso = new Date(this.now()).toISOString();
-        this.workspace.coordinator.jobs.upsertRoutine(owner, {
-          ...routine,
+        const patched = this.patchRoutineRunStatus(owner, routine.id, {
           lastRunAt: nowIso,
           lastStatus: 'skipped',
           lastSummary: 'Skipped (insufficient credits).',
         });
+        if (!patched) return { result: { skipped: true, reason: 'routine_deleted' } };
         this.emitChanged(owner);
         return { result: { skipped: true, reason: 'insufficient_credits' } };
       }
@@ -421,12 +442,12 @@ export class RoutineService {
       } catch (error) {
         const code = (error as { code?: string }).code ?? '';
         if (['NO_DELEGATED_SESSION', 'REVOKED', 'BACKGROUND_PERMISSION_REQUIRED'].includes(code)) {
-          this.workspace.coordinator.jobs.upsertRoutine(owner, {
-            ...routine,
+          const patched = this.patchRoutineRunStatus(owner, routine.id, {
             lastRunAt: nowIso,
             lastStatus: 'waiting_permission',
             lastSummary: 'Reconnect your wallet to run this routine.',
           });
+          if (!patched) return { result: { skipped: true, reason: 'routine_deleted' } };
           this.emitChanged(owner);
           return { result: { skipped: true, reason: 'waiting_permission' } };
         }
@@ -614,13 +635,18 @@ export class RoutineService {
         }
       }
 
+      const liveRoutine = this.workspace.coordinator.jobs.getRoutine(owner, routine.id);
+      if (!liveRoutine) {
+        return { result: { skipped: true, reason: 'routine_deleted' } };
+      }
+
       const shouldSaveBriefing = routine.kind === 'briefing' || triggered || trigger === 'manual';
       let briefing: RoutineBriefing | undefined;
       if (shouldSaveBriefing) {
         briefing = this.workspace.coordinator.jobs.saveBriefing(owner, {
           id: `br-${randomUUID()}`,
           routineId: routine.id,
-          routineName: routine.name,
+          routineName: liveRoutine.name,
           kind: routine.kind,
           triggered,
           headline: rawHeadline,
@@ -631,23 +657,24 @@ export class RoutineService {
         });
       }
 
-      const updatedRoutine: RoutineDefinition = {
-        ...routine,
+      const updatedRoutine = this.patchRoutineRunStatus(owner, routine.id, {
         lastRunAt: nowIso,
         lastStatus: 'succeeded',
         lastSummary: rawSummary,
         ...(triggered ? { lastTriggeredAt: nowIso } : {}),
-      };
-      this.workspace.coordinator.jobs.upsertRoutine(owner, updatedRoutine);
+      });
+      if (!updatedRoutine) {
+        return { result: { skipped: true, reason: 'routine_deleted' } };
+      }
       rescheduleNext();
       this.emitChanged(owner);
 
       const shouldPush =
-        Boolean(this.options.webPush) && routine.notifyPush && (routine.kind === 'briefing' || triggered);
+        Boolean(this.options.webPush) && updatedRoutine.notifyPush && (routine.kind === 'briefing' || triggered);
       if (shouldPush) {
         // Lock-screen privacy: keep push bodies high-level with a deep link; never expose raw DWN data.
         await this.options.webPush!.notifyOwner(owner, routine.kind === 'watch' ? 'watch_alert' : 'routine_briefing', {
-          title: routine.kind === 'watch' ? `Alert: ${routine.name}` : routine.name,
+          title: routine.kind === 'watch' ? `Alert: ${updatedRoutine.name}` : updatedRoutine.name,
           body: rawHeadline.slice(0, 120) || 'Open Briand Inbox to read your update.',
           url: '/?view=activity&tab=briefings',
           tag: `routine-${routine.id}`,

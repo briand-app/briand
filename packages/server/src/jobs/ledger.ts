@@ -50,6 +50,7 @@ export class BackgroundJobLedger {
   private readonly key: Buffer;
   private readonly now: () => number;
   private readonly ctx: JobLedgerContext;
+  private pendingChanges?: Array<[owner: string, id?: string]>;
   private closed = false;
 
   constructor(options: { path: string; secret: string | Uint8Array; now?: () => number }) {
@@ -59,11 +60,14 @@ export class BackgroundJobLedger {
     this.now = options.now ?? Date.now;
     this.db = openSecureSqliteDatabase(options.path, { synchronous: 'NORMAL' });
     initJobsSchema(this.db);
+    const bufferedChanges = Object.create(OwnerChangeListeners.prototype) as OwnerChangeListeners;
+    bufferedChanges.add = listener => this.changes.add(listener);
+    bufferedChanges.emit = (owner, key) => this.emitChange(owner, key);
     this.ctx = {
       db: this.db,
       key: this.key,
       now: this.now,
-      changes: this.changes,
+      changes: bufferedChanges,
       seal: (owner, id, field, value) => this.seal(owner, id, field, value),
       unseal: (owner, id, field, value) => this.unseal(owner, id, field, value),
       transaction: fn => this.transaction(fn),
@@ -74,6 +78,14 @@ export class BackgroundJobLedger {
       get: (owner, id) => this.get(owner, id),
       referenceDigest: (owner, reference) => computeReferenceDigest(this.key, owner, reference),
     };
+  }
+
+  private emitChange(owner: string, id?: string): void {
+    if (this.pendingChanges) {
+      this.pendingChanges.push([owner, id]);
+    } else {
+      this.changes.emit(owner, id);
+    }
   }
 
   private seal(owner: string, id: string, field: string, value: unknown): string {
@@ -90,27 +102,39 @@ export class BackgroundJobLedger {
 
   private transaction<T>(fn: () => T): T {
     this.db.exec('BEGIN IMMEDIATE');
+    const buffered: Array<[owner: string, id?: string]> = [];
+    this.pendingChanges = buffered;
+    let value: T;
     try {
-      const value = fn();
+      value = fn();
       this.db.exec('COMMIT');
-      return value;
     } catch (error) {
-      this.db.exec('ROLLBACK');
+      this.pendingChanges = undefined;
+      try {
+        this.db.exec('ROLLBACK');
+      } catch {
+        /* ignore rollback failure if transaction already aborted */
+      }
       throw error;
     }
+    this.pendingChanges = undefined;
+    for (const [owner, id] of buffered) {
+      this.changes.emit(owner, id);
+    }
+    return value;
   }
 
   private event(row: Pick<JobRow, 'id' | 'owner_did' | 'status' | 'stage'>): void {
     this.db
       .prepare('INSERT INTO background_job_events(job_id,owner_did,status,stage,created_at) VALUES(?,?,?,?,?)')
       .run(row.id, row.owner_did, row.status, row.stage, this.now());
-    this.changes.emit(row.owner_did, row.id);
+    this.emitChange(row.owner_did, row.id);
     const parent = (
       this.db
         .prepare('SELECT parent_job_id FROM background_jobs WHERE owner_did=? AND id=?')
         .get(row.owner_did, row.id) as { parent_job_id?: string | null } | undefined
     )?.parent_job_id;
-    if (parent) this.changes.emit(row.owner_did, parent);
+    if (parent) this.emitChange(row.owner_did, parent);
   }
 
   private row(owner: string, id: string): JobRow {
