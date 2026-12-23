@@ -1,11 +1,12 @@
 import { withBrowserLock } from '../browser-lock';
-import { claimInviteAndSplitForWallet } from './onboarding-split';
+import { claimInviteAndSplitForWalletUnlocked } from './onboarding-split';
 import { countMintTokenCredits } from './planning';
 import { fetchMintConfig } from './protocol';
 import {
   getOnboardingMintTokens,
   mergeTokenLists,
   mergeTokensIntoOwnerChange,
+  normalizeBaseUrl,
   readOnboardingStorageHandoff,
   readOnboardingStorageSplit,
   readTokenList,
@@ -13,6 +14,7 @@ import {
   writeTokenList,
 } from './storage';
 import {
+  DEFAULT_MINT_URL,
   DEFAULT_PUBLIC_API_ORIGIN,
   MINT_CHANGE_PREFIX,
   ONBOARDING_HANDOFF_KEY,
@@ -81,68 +83,86 @@ export async function prepareOnboardingStorageHandoff(params: {
   storage?: StorageLike;
   fetchFn?: typeof fetch;
 }): Promise<OnboardingStorageHandoff | null> {
-  const storage = resolveStorage(params.storage);
   const apiBase = params.apiBase.trim().replace(/\/+$/, '');
   if (!apiBase) return null;
 
-  const existingSplit = readOnboardingStorageSplit(storage);
-  const existingHandoff = readOnboardingStorageHandoff(storage);
-  // Never reuse or hand out a storage split/handoff bound to a prior wallet.
-  if (existingSplit?.boundOwnerDid || existingHandoff?.boundOwnerDid) {
-    return null;
-  }
-  const hasPool = getOnboardingMintTokens(storage).length > 0;
-  const code = params.inviteCode?.trim() || '';
-  if (!existingSplit && !hasPool && !code) {
-    return null;
-  }
+  return withBrowserLock('enbox-mint:onboarding', async () => {
+    const storage = resolveStorage(params.storage);
+    const existingSplit = readOnboardingStorageSplit(storage);
+    const existingHandoff = readOnboardingStorageHandoff(storage);
+    // Never reuse or hand out a storage split/handoff bound to a prior wallet.
+    if (existingSplit?.boundOwnerDid || existingHandoff?.boundOwnerDid) {
+      return null;
+    }
+    const hasPool = getOnboardingMintTokens(storage).length > 0;
+    const code = params.inviteCode?.trim() || '';
+    if (!existingSplit && !hasPool && !code) {
+      return null;
+    }
 
-  const blindNodes = Math.max(1, Math.floor(params.blindTokenEndpoints ?? 2));
-  const split = await claimInviteAndSplitForWallet({
-    inviteCode: code || null,
-    blindTokenEndpoints: blindNodes,
-    mintUrl: params.mintUrl,
-    storage,
-    fetchFn: params.fetchFn,
+    const blindNodes = Math.max(1, Math.floor(params.blindTokenEndpoints ?? 2));
+    const mintUrl = normalizeBaseUrl(params.mintUrl || DEFAULT_MINT_URL);
+    const splitMatchesExisting = Boolean(
+      existingSplit && existingSplit.mintUrl === mintUrl && existingSplit.blindNodes === blindNodes,
+    );
+    const existingExpiryMs = existingHandoff ? Date.parse(existingHandoff.expiresAt) : NaN;
+    if (
+      splitMatchesExisting &&
+      existingHandoff &&
+      existingHandoff.apiBase === apiBase &&
+      Number.isFinite(existingExpiryMs) &&
+      existingExpiryMs - Date.now() > 120_000
+    ) {
+      return existingHandoff;
+    }
+
+    const split = await claimInviteAndSplitForWalletUnlocked({
+      inviteCode: code || null,
+      blindTokenEndpoints: blindNodes,
+      mintUrl,
+      storage,
+      fetchFn: params.fetchFn,
+    });
+
+    const currentHandoff = readOnboardingStorageHandoff(storage);
+    const expiryMs = currentHandoff ? Date.parse(currentHandoff.expiresAt) : NaN;
+    if (
+      splitMatchesExisting &&
+      currentHandoff &&
+      currentHandoff.apiBase === apiBase &&
+      Number.isFinite(expiryMs) &&
+      expiryMs - Date.now() > 120_000
+    ) {
+      return currentHandoff;
+    }
+
+    const fetchFn = params.fetchFn ?? fetch;
+    const response = await fetchFn(`${apiBase}/api/onboarding/storage-handoff`, {
+      method: 'POST',
+      headers: { 'Content-Type': 'application/json' },
+      body: JSON.stringify({
+        mintUrl: split.mintUrl,
+        tokens: split.tokens,
+        blocksPerEndpoint: split.blocksPerEndpoint,
+        storageMbPerNode: split.storageMbPerNode,
+        credits: split.blocksPerEndpoint * blindNodes,
+      }),
+    });
+    if (!response.ok) {
+      const detail = (await response.json().catch(() => null)) as { error?: string } | null;
+      throw new Error(detail?.error || `Failed to prepare wallet starter credit handoff (${response.status}).`);
+    }
+    const created = (await response.json()) as { handoffId: string; reclaimSecret: string; expiresAt: string };
+    const record: OnboardingStorageHandoff = {
+      handoffId: created.handoffId,
+      reclaimSecret: created.reclaimSecret,
+      apiBase,
+      expiresAt: created.expiresAt,
+      token: encodeStarterHandoffToken(created.handoffId, apiBase),
+    };
+    storage.setItem(ONBOARDING_HANDOFF_KEY, JSON.stringify(record));
+    return record;
   });
-
-  const currentHandoff = readOnboardingStorageHandoff(storage);
-  const expiryMs = currentHandoff ? Date.parse(currentHandoff.expiresAt) : NaN;
-  if (
-    currentHandoff &&
-    currentHandoff.apiBase === apiBase &&
-    Number.isFinite(expiryMs) &&
-    expiryMs - Date.now() > 120_000
-  ) {
-    return currentHandoff;
-  }
-
-  const fetchFn = params.fetchFn ?? fetch;
-  const response = await fetchFn(`${apiBase}/api/onboarding/storage-handoff`, {
-    method: 'POST',
-    headers: { 'Content-Type': 'application/json' },
-    body: JSON.stringify({
-      mintUrl: split.mintUrl,
-      tokens: split.tokens,
-      blocksPerEndpoint: split.blocksPerEndpoint,
-      storageMbPerNode: split.storageMbPerNode,
-      credits: split.blocksPerEndpoint * blindNodes,
-    }),
-  });
-  if (!response.ok) {
-    const detail = (await response.json().catch(() => null)) as { error?: string } | null;
-    throw new Error(detail?.error || `Failed to prepare wallet starter credit handoff (${response.status}).`);
-  }
-  const created = (await response.json()) as { handoffId: string; reclaimSecret: string; expiresAt: string };
-  const record: OnboardingStorageHandoff = {
-    handoffId: created.handoffId,
-    reclaimSecret: created.reclaimSecret,
-    apiBase,
-    expiresAt: created.expiresAt,
-    token: encodeStarterHandoffToken(created.handoffId, apiBase),
-  };
-  storage.setItem(ONBOARDING_HANDOFF_KEY, JSON.stringify(record));
-  return record;
 }
 
 async function reclaimUnusedOnboardingStorageSplitUnlocked(params: {

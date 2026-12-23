@@ -26,20 +26,28 @@ function AttachmentCard({
   const [loading, setLoading] = useState(false);
   const [error, setError] = useState('');
   const live = useRef(true);
+  const requestGen = useRef(0);
+  const pendingGen = useRef<number | null>(null);
   const activeLease = useRef<FileEnvelopeUrlLease | undefined>(undefined);
   const player = useRef<HTMLVideoElement>(null);
   useEffect(() => {
     live.current = true;
     return () => {
       live.current = false;
+      requestGen.current++;
+      pendingGen.current = null;
       player.current?.pause();
       activeLease.current?.release();
       activeLease.current = undefined;
       setLease(undefined);
+      setLoading(false);
     };
   }, [owner, attachment.recordId, store]);
   async function open(download = false, isCancelled?: () => boolean) {
-    if (loading) return;
+    if (pendingGen.current !== null) return;
+    const gen = ++requestGen.current;
+    pendingGen.current = gen;
+    const stale = () => !live.current || requestGen.current !== gen || Boolean(isCancelled?.());
     setLoading(true);
     setError('');
     let loaded: FileEnvelopeUrlLease | undefined;
@@ -47,7 +55,7 @@ function AttachmentCard({
       await browserData.localAccess(owner);
       loaded = lease || (await store.acquire({ owner, recordId: attachment.recordId }));
       await browserData.localAccess(owner);
-      if (!live.current || isCancelled?.()) {
+      if (stale()) {
         if (loaded && loaded !== lease && loaded !== activeLease.current) loaded.release();
         return;
       }
@@ -67,10 +75,12 @@ function AttachmentCard({
       }
     } catch (problem) {
       if (loaded && loaded !== lease && loaded !== activeLease.current) loaded.release();
-      if (live.current && !isCancelled?.())
-        setError(problem instanceof Error ? problem.message : 'The attachment could not be loaded.');
+      if (!stale()) setError(problem instanceof Error ? problem.message : 'The attachment could not be loaded.');
     } finally {
-      if (live.current && !isCancelled?.()) setLoading(false);
+      if (pendingGen.current === gen) {
+        pendingGen.current = null;
+        if (live.current) setLoading(false);
+      }
     }
   }
   function close() {
@@ -87,6 +97,9 @@ function AttachmentCard({
     void open(false, () => cancelled);
     return () => {
       cancelled = true;
+      requestGen.current++;
+      pendingGen.current = null;
+      setLoading(false);
     };
   }, [inlineImage, owner, attachment.recordId, store]);
   if (inlineImage) {

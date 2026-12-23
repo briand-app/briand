@@ -325,8 +325,53 @@ export function issueUpgradeConfirmationChallenge(
 }
 
 /**
+ * Validates the browser consent session cookie + CSRF token for an active transaction
+ * without mutating state. When `required` is true (production) or the transaction carries
+ * a `browserConsentHash` (any HTML `/oauth/authorize` session), a valid cookie + CSRF token
+ * is mandatory.
+ */
+export function assertBrowserConsentSession(
+  txDb: WalletTransactionDb,
+  input: {
+    transactionId: string;
+    browserNonce?: string;
+    csrfToken?: string;
+    required: boolean;
+  },
+): {
+  verified: boolean;
+  oauthBinding?: CanonicalOAuthBinding;
+  ownerDid?: string;
+} {
+  return txDb.runTransaction((decisionTime, markExpired) => {
+    const { row, status } = txDb.loadActiveTx(input.transactionId, decisionTime, markExpired);
+    if (
+      status !== 'awaiting_wallet' &&
+      status !== 'callback_received' &&
+      status !== 'wallet_verified_pending_consent'
+    ) {
+      throw new WalletConnectError('transaction-not-active', 409, `Transaction is already ${status}.`);
+    }
+    const payload = txDb.decryptPayload(input.transactionId, row.encrypted_payload as Uint8Array | null);
+    const verified = txDb.assertBrowserConsentBinding(
+      input.transactionId,
+      payload,
+      input.csrfToken,
+      input.browserNonce,
+      input.required,
+    );
+    return {
+      verified,
+      ...(payload.oauthBinding ? { oauthBinding: payload.oauthBinding } : {}),
+      ...(payload.verifiedCallback ? { ownerDid: payload.verifiedCallback.ownerDid } : {}),
+    };
+  });
+}
+
+/**
  * Atomically validates confirmation binding (when required or when a challenge hash exists),
- * transitions `wallet_verified_pending_consent -> completed`, purges `encrypted_payload`,
+ * browser consent session binding (when required or present), transitions
+ * `wallet_verified_pending_consent -> completed`, purges `encrypted_payload`,
  * and returns the verified session. Concurrent submissions can succeed at most once.
  */
 export function consumeVerifiedTransaction(
@@ -337,17 +382,29 @@ export function consumeVerifiedTransaction(
     confirmToken?: string;
     browserNonce?: string;
     requireConfirmation: boolean;
+    browserConsentNonce?: string;
+    browserConsentCsrf?: string;
+    requireBrowserConsent?: boolean;
   },
 ): {
   session: VerifiedWalletSession;
   oauthBinding?: CanonicalOAuthBinding;
   connectorMeta?: ConnectorEnrollmentMeta;
   ownerConsent?: WalletOwnerConsentSelection;
+  interactiveConsentVerified: boolean;
 } {
   return txDb.runTransaction((decisionTime, markExpired) => {
     const { payload, verifiedCallback } = txDb.loadPendingVerifiedTx(input.transactionId, decisionTime, markExpired, {
       expectedOAuthBinding: input.expectedOAuthBinding,
     });
+
+    const interactiveConsentVerified = txDb.assertBrowserConsentBinding(
+      input.transactionId,
+      payload,
+      input.browserConsentCsrf,
+      input.browserConsentNonce,
+      Boolean(input.requireBrowserConsent),
+    );
 
     if (input.requireConfirmation || Boolean(verifiedCallback.confirmTokenHash)) {
       txDb.assertUpgradeConfirmBinding(input.transactionId, verifiedCallback, input.confirmToken, input.browserNonce);
@@ -369,22 +426,38 @@ export function consumeVerifiedTransaction(
       ...(payload.oauthBinding ? { oauthBinding: payload.oauthBinding } : {}),
       ...(payload.connectorMeta ? { connectorMeta: payload.connectorMeta } : {}),
       ...(payload.ownerConsent ? { ownerConsent: payload.ownerConsent } : {}),
+      interactiveConsentVerified,
     };
   });
 }
 
 /**
- * Declines a pending verified confirmation after validating its single-use token
- * and browser nonce cookie, purging confirmation material and leaving prior grants intact.
+ * Declines a pending verified confirmation after validating its single-use token,
+ * browser nonce cookie, and browser consent session binding, purging confirmation
+ * material and leaving prior grants intact.
  */
 export function declinePendingConfirmation(
   txDb: WalletTransactionDb,
-  input: { transactionId: string; confirmToken: string; browserNonce: string },
+  input: {
+    transactionId: string;
+    confirmToken: string;
+    browserNonce: string;
+    browserConsentNonce?: string;
+    browserConsentCsrf?: string;
+    requireBrowserConsent?: boolean;
+  },
 ): void {
   txDb.runTransaction((decisionTime, markExpired) => {
-    const { verifiedCallback } = txDb.loadPendingVerifiedTx(input.transactionId, decisionTime, markExpired, {
+    const { payload, verifiedCallback } = txDb.loadPendingVerifiedTx(input.transactionId, decisionTime, markExpired, {
       checkProofExpiry: false,
     });
+    txDb.assertBrowserConsentBinding(
+      input.transactionId,
+      payload,
+      input.browserConsentCsrf,
+      input.browserConsentNonce,
+      Boolean(input.requireBrowserConsent),
+    );
     txDb.assertUpgradeConfirmBinding(input.transactionId, verifiedCallback, input.confirmToken, input.browserNonce);
     txDb.db
       .prepare(

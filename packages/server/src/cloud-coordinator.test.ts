@@ -626,4 +626,177 @@ describe('Cloud Coordinator, Cloudflare container provisioner and /api/backgroun
       await new Promise<void>((resolve, reject) => server.close(err => (err ? reject(err) : resolve())));
     }
   });
+
+  it('preserves pending eviction before subsequent store on wake, skips direct RPCs while suspending, holds whileActive on delegated reads, and chains backgroundSyncs purges', async () => {
+    const owner = 'did:dht:evict-and-sync-order';
+    let releaseSuspend!: () => void;
+    let suspendGate: Promise<void> | undefined;
+    const { fleetLedger, provisioner, events } = quietMachine(owner, {
+      suspend: async () => {
+        if (suspendGate) await suspendGate;
+      },
+    });
+    fleetLedger.markMachineSuspended(owner);
+
+    const rpcLog: Array<{ method: string; path: string; body: any }> = [];
+    let releasePurge1!: () => void;
+    let purge1Gate: Promise<void> | undefined;
+    let releaseRead!: () => void;
+    let readGate: Promise<void> | undefined;
+
+    const coordinator = new CloudCoordinator({
+      fleetLedger,
+      provisioner,
+      idleTimeoutMs: 15,
+      fetchImpl: async (input, init) => {
+        const url = new URL(String(input));
+        const method = (init?.method ?? 'GET').toUpperCase();
+        const body = init?.body ? JSON.parse(String(init.body)) : undefined;
+        rpcLog.push({ method, path: url.pathname, body });
+        if (url.pathname.endsWith('/internal/worker/purge') && purge1Gate) {
+          const gate = purge1Gate;
+          purge1Gate = undefined;
+          await gate;
+        }
+        if (url.pathname.endsWith('/internal/worker/dwn/delegated-read') && readGate) {
+          const gate = readGate;
+          readGate = undefined;
+          await gate;
+          return Response.json({ ok: true, result: { memories: [], memoriesComplete: true } });
+        }
+        return Response.json({ ok: true, result: { ready: true, modules: [] } });
+      },
+    });
+
+    const fakeEnvelope = (gen: number) => ({
+      version: 1 as const,
+      ownerDid: owner,
+      machineId: 'm-quiet',
+      contextId: 'background',
+      grantGeneration: gen,
+      epk: { kty: 'EC', crv: 'P-256', x: 'x', y: 'y' },
+      iv: '00'.repeat(12),
+      ciphertext: 'aa',
+      sealedAt: new Date().toISOString(),
+    });
+
+    try {
+      await coordinator.ready();
+
+      // 1. Machine suspended: evict then store must NOT overwrite the evict op; wake must run DELETE strictly before POST.
+      await coordinator.evictMachineDelegatedSession(owner, 'background');
+      await coordinator.storeMachineDelegatedSession({
+        ownerDid: owner,
+        contextId: 'background',
+        grantGeneration: 2,
+        allowedProtocols: ['https://briand.app/modules/assistant/v1'],
+        envelope: fakeEnvelope(2),
+      });
+      const queuedBeforeWake = fleetLedger.listMachineOps(owner, 'delegated-session');
+      assert.equal(queuedBeforeWake.length, 2, 'store must not overwrite pending evict op');
+
+      await coordinator.wakeMachine(owner);
+      const sessionRpcs = rpcLog.filter(r => r.path.endsWith('/internal/worker/dwn/delegated-session'));
+      assert.deepEqual(
+        sessionRpcs.map(r => r.method),
+        ['DELETE', 'POST'],
+        'pending eviction must run strictly before store on wake',
+      );
+      assert.equal(fleetLedger.countMachineOps(owner, 'delegated-session'), 0);
+
+      // 2. While suspending: store, evict, and purge skip direct RPCs and enqueue durably for next wake.
+      rpcLog.length = 0;
+      suspendGate = new Promise<void>(resolve => {
+        releaseSuspend = resolve;
+      });
+      const suspendingPromise = coordinator.suspendMachine(owner);
+      for (let waited = 0; !events.includes('suspend-start') && waited < 2000; waited += 5) {
+        await new Promise(resolve => setTimeout(resolve, 5));
+      }
+      await coordinator.evictMachineDelegatedSession(owner, 'background');
+      await coordinator.storeMachineDelegatedSession({
+        ownerDid: owner,
+        contextId: 'background',
+        grantGeneration: 3,
+        allowedProtocols: ['https://briand.app/modules/assistant/v1'],
+        envelope: fakeEnvelope(3),
+      });
+      coordinator.purgeOwner(owner, { recordIds: ['rec-while-suspending'] });
+      assert.equal(rpcLog.length, 0, 'no direct RPCs may be sent while suspending');
+      assert.equal(fleetLedger.countMachineOps(owner, 'delegated-session'), 2);
+      assert.equal(fleetLedger.countMachineOps(owner, 'purge'), 1);
+
+      releaseSuspend();
+      suspendGate = undefined;
+      await suspendingPromise;
+
+      // Next wake delivers DELETE, POST (gen 3), and purge in order.
+      await coordinator.wakeMachine(owner);
+      assert.deepEqual(
+        rpcLog.map(r => `${r.method} ${r.path.split('/').slice(-2).join('/')}`),
+        ['DELETE dwn/delegated-session', 'POST dwn/delegated-session', 'POST worker/purge'],
+      );
+
+      // 3. Back-to-back purgeOwner calls chain on backgroundSyncs so suspendMachine waits for BOTH.
+      rpcLog.length = 0;
+      purge1Gate = new Promise<void>(resolve => {
+        releasePurge1 = resolve;
+      });
+      coordinator.purgeOwner(owner, { recordIds: ['rec-chain-1'] });
+      coordinator.purgeOwner(owner, { recordIds: ['rec-chain-2'] });
+      events.length = 0;
+      const suspendAfterPurges = coordinator.suspendMachine(owner);
+      await new Promise(resolve => setTimeout(resolve, 25));
+      assert.equal(events.includes('suspend-start'), false, 'suspend must wait for chained backgroundSyncs purges');
+      releasePurge1();
+      await suspendAfterPurges;
+      const purgeBodies = rpcLog.filter(r => r.path.endsWith('/internal/worker/purge')).map(r => r.body.recordIds[0]);
+      assert.deepEqual(purgeBodies, ['rec-chain-1', 'rec-chain-2'], 'both chained purges complete before suspend');
+
+      // 4. executeDelegatedRead holds whileActive so idle timer does not suspend mid-read.
+      events.length = 0;
+      readGate = new Promise<void>(resolve => {
+        releaseRead = resolve;
+      });
+      const readPromise = coordinator.executeDelegatedRead({
+        ownerDid: owner,
+        entry: {
+          entryId: 'conn-1',
+          ownerDid: owner,
+          parentSpiffeId: 'spiffe://briand/coord',
+          spiffeId: 'spiffe://briand/conn-1',
+          clientId: 'client-1',
+          displayName: 'Test connector',
+          allowedProtocols: [],
+          allowedMemoryScopes: [],
+          grantGeneration: 1,
+          defaultTtlSeconds: 300,
+          createdAt: new Date().toISOString(),
+          updatedAt: new Date().toISOString(),
+        },
+        unsealed: {
+          ownerDid: owner,
+          entryId: 'conn-1',
+          clientId: 'client-1',
+          grantGeneration: 1,
+          allowedProtocols: [],
+          allowedMemoryScopes: [],
+          enclaveDelegatedEnvelope: { ...fakeEnvelope(1), contextId: 'conn-1' },
+          sealedAt: new Date().toISOString(),
+        },
+        request: { operation: 'listMemories' },
+      });
+      await new Promise(resolve => setTimeout(resolve, 60));
+      assert.equal(events.includes('suspend-start'), false, 'delegated read must keep machine active via whileActive');
+      releaseRead();
+      const readResult = await readPromise;
+      assert.deepEqual(readResult, { memories: [], memoriesComplete: true });
+    } finally {
+      releaseSuspend?.();
+      releasePurge1?.();
+      releaseRead?.();
+      await coordinator.close();
+      fleetLedger.close();
+    }
+  });
 });

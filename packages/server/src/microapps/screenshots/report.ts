@@ -13,7 +13,7 @@ export const RUNAWAY_SAME_URL_THRESHOLD = 6;
 export const RUNAWAY_TOTAL_API_THRESHOLD = 40;
 export const MOBILE_OVERFLOW_TOLERANCE_PX = 48;
 export const FATAL_CONSOLE_ERROR_PATTERN =
-  /\b(?:maximum update depth exceeded|too many re-renders|invalid hook call|uncaught|typeerror|referenceerror|rangeerror|syntaxerror|objects are not valid as a react child|map container is already initialized|map container not found)\b/i;
+  /\b(?:maximum update depth exceeded|too many re-renders|invalid hook call|uncaught|typeerror|referenceerror|rangeerror|syntaxerror|securityerror|content security policy|objects are not valid as a react child|map container is already initialized|map container not found)\b/i;
 
 export type AppRuntimeIssueCode =
   | 'PAGE_ERROR'

@@ -112,10 +112,18 @@ export function buildAppStoreDefinition(boot: AppBootData, typedModules: Map<str
         return context.modules[key];
       };
 
-      return {
+      const api: AppStoreApi = {
         manifest: boot.manifest,
         demo: false,
-        module: getModuleStore,
+        module(moduleUri: string) {
+          if (!keyByUri.has(moduleUri)) {
+            throw new Error('This app has not requested that data permission.');
+          }
+          return Object.freeze({
+            collection: (path: string, options?: AppCollectionOptions) =>
+              api.collection(moduleUri, path, options) as any,
+          });
+        },
         collection(moduleUri: string, path: string, options?: AppCollectionOptions): any {
           const { binding, bundle, descriptor } = resolveDeclaredBinding(boot, moduleUri, path, 'read');
           const modStore = getModuleStore(moduleUri);
@@ -208,6 +216,7 @@ export function buildAppStoreDefinition(boot: AppBootData, typedModules: Map<str
         },
         files: createSafeFilesApi(() => context.enbox(), blobUrlPool, boot.manifest),
       };
+      return api;
     },
   });
 }

@@ -10,6 +10,9 @@ import {
 import type { ProtocolBundle } from '@briand/shared/record-schema';
 import { BrowserProtocolService } from '@briand/web/browser-protocols';
 import { CaptureService, selectStage1CaptureDirectory } from './capture/index.js';
+import { buildExecutionLanes, orderParentCandidates } from './capture/lanes.js';
+import { placeNested } from './capture/placement.js';
+import type { CaptureCheckpoint } from './capture/types.js';
 import { chatModuleDirectory } from './chat/index.js';
 import { MemoryMcpServer, createDefaultLocalConnectorEntry } from './mcp/server/index.js';
 import { InMemoryMcpStore } from './test-support/in-memory-mcp-store.js';
@@ -1805,6 +1808,194 @@ test('Step 3 (Topic 2): records_save creates a nested parent (item/device) under
     );
     assert.equal(configs2.length, 1);
     assert.equal(configs2[0].data.name, 'Explicit Parent APN');
+  } finally {
+    await env.cleanup();
+  }
+});
+
+test('Batch 1 lanes & placement: 3-level ancestor depth sort, per-parent nested dedup, edited-review lane rebuild, and post-parent collection invalidation', async () => {
+  const BELONGINGS = findModule('belongings')!.bundle;
+  const DEVICES = findModule('devices')!.bundle;
+  const WATCHLISTS = findModule('stock-watchlists')!.bundle;
+  const dir = moduleDirectory();
+
+  // 1. orderParentCandidates sorts 3-level unplaced ancestors strictly by schema path depth (item -> item/device)
+  // even when the child ancestor appears before the grandparent in candidates!
+  const makeCand = (id: string, module: string, path: string, data: Record<string, unknown>, excerpt = '') => ({
+    id,
+    module,
+    path,
+    data,
+    confidence: 0.99,
+    ambiguous: false,
+    evidence: { source: 'site' as const, sourceId: 's', excerpt },
+  });
+  const cp3Level: CaptureCheckpoint = {
+    candidates: [
+      makeCand('c-cfg', DEVICES.definition.module, 'item/device/configuration', { name: 'SSH' }),
+      makeCand('c-dev', DEVICES.definition.module, 'item/device', { kind: 'computer' }),
+      makeCand('c-item', BELONGINGS.definition.module, 'item', { name: 'ThinkPad' }),
+    ],
+    results: [],
+    resolved: {},
+  };
+  const orderedParents = orderParentCandidates(cp3Level, dir);
+  assert.deepEqual(
+    orderedParents.map(c => c.id),
+    ['c-item', 'c-dev'],
+    '3-level ancestors must run grandparent (belongings/item) before parent (devices/item/device)',
+  );
+
+  // 2. placeNested deduplicates scoped per parent: identical AAPL ticker placed into two different watchlists keeps BOTH!
+  const wlUri = WATCHLISTS.definition.module;
+  const cpTwoLists: CaptureCheckpoint = {
+    candidates: [
+      makeCand('s-tech', wlUri, 'watchlist/stock', { symbol: 'AAPL', state: 'watching' }, 'Add AAPL to Tech watchlist'),
+      makeCand(
+        's-div',
+        wlUri,
+        'watchlist/stock',
+        { symbol: 'AAPL', state: 'watching' },
+        'Add AAPL to Dividend watchlist',
+      ),
+      makeCand(
+        's-tech-dup',
+        wlUri,
+        'watchlist/stock',
+        { symbol: 'AAPL', state: 'watching' },
+        'Also AAPL in Tech watchlist',
+      ),
+    ],
+    results: [],
+    resolved: {},
+  };
+  const fakeHost = {
+    options: {
+      data: async () => ({ ready: true, modules: [wlUri] }),
+    },
+    records: async () => [
+      {
+        id: 'wlTech001',
+        contextId: 'wlTech001',
+        module: wlUri,
+        path: 'watchlist',
+        data: { name: 'Tech' },
+        dataCid: 'c1',
+        createdAt: '2026-01-01T00:00:00Z',
+        updatedAt: '2026-01-01T00:00:00Z',
+      },
+      {
+        id: 'wlDiv002',
+        contextId: 'wlDiv002',
+        module: wlUri,
+        path: 'watchlist',
+        data: { name: 'Dividend' },
+        dataCid: 'c2',
+        createdAt: '2026-01-01T00:00:00Z',
+        updatedAt: '2026-01-01T00:00:00Z',
+      },
+    ],
+  } as any;
+  await placeNested(
+    fakeHost,
+    'did:dht:place-test',
+    { source: 'site', sourceId: 's', text: 'Add AAPL to Tech and Dividend' },
+    cpTwoLists,
+    dir,
+    { lease: { ownerDid: 'did:dht:place-test', job: { id: 'j' } } } as any,
+    true,
+  );
+  assert.equal(cpTwoLists.candidates.length, 2, 'same symbol in two different watchlists must NOT collapse');
+  assert.deepEqual(cpTwoLists.candidates.map(c => c.parentContextId).sort(), ['wlDiv002', 'wlTech001']);
+
+  // 3. buildExecutionLanes rebuilds lanes using approved/edited review data (selectedRecordId & edited fields)!
+  const eventsUri = findModule('events')!.bundle.definition.module;
+  const cand1 = makeCand('rev-1', eventsUri, 'event', { title: 'Draft A', startsOn: '2026-12-01' });
+  const cand2 = makeCand('rev-2', eventsUri, 'event', { title: 'Draft B', startsOn: '2026-12-02' });
+  const lanes = await buildExecutionLanes(
+    { candidates: [cand1, cand2], results: [], resolved: {} },
+    dir,
+    new Set(),
+    async reviewId => ({
+      id: reviewId,
+      module: 'ws',
+      path: 'review',
+      dataCid: 'cid',
+      createdAt: '2026-01-01T00:00:00Z',
+      updatedAt: '2026-01-01T00:00:00Z',
+      data: {
+        status: 'approved',
+        // Owner selected the SAME target recordId for both reviewed items -> MUST share ONE serial lane!
+        candidate: {
+          ...(reviewId === 'capture-rev-1' ? cand1 : cand2),
+          recordId: 'shared-event-id',
+          data: { title: 'Unified Title', startsOn: '2026-12-01' },
+        },
+      },
+    }),
+  );
+  assert.equal(
+    lanes.length,
+    1,
+    'two candidates edited/targeted to the same recordId in review must share one serial lane',
+  );
+  assert.equal(lanes[0]!.length, 2);
+
+  // 4. Parent commit invalidates collections cache so a subsequent leaf in the same collection sees the committed parent!
+  let watchlistQueryCount = 0;
+  const env = await createWorkspaceTestEnv({
+    prefix: 'parent-cache-inval',
+    executeBackgroundData: async (_owner, op, opts, fallback) => {
+      if (op.operation === 'query' && op.module === wlUri && op.path === 'watchlist') watchlistQueryCount++;
+      return fallback(op, opts);
+    },
+  });
+  try {
+    await env.workspace.setPolicy(env.owner, wlUri, 'automatic', 'auto-wl-inval');
+    env.workspace.start();
+    const job = env.workspace.submit(
+      env.owner,
+      'capture.records',
+      {
+        source: 'site',
+        sourceId: 'parent-inval-1',
+        text: 'Create Tech watchlist with AAPL and also save Tech watchlist.',
+        candidates: [
+          {
+            key: 'p-tech',
+            module: wlUri,
+            path: 'watchlist',
+            data: { name: 'Tech' },
+            excerpt: 'Create Tech watchlist',
+            confidence: 0.99,
+          },
+          {
+            parentKey: 'p-tech',
+            module: wlUri,
+            path: 'watchlist/stock',
+            data: { symbol: 'AAPL', state: 'watching' },
+            excerpt: 'with AAPL',
+            confidence: 0.99,
+          },
+          {
+            module: wlUri,
+            path: 'watchlist',
+            data: { name: 'Tech' },
+            excerpt: 'also save Tech watchlist',
+            confidence: 0.99,
+          },
+        ],
+      },
+      'parent-inval-job',
+    );
+    await env.untilJob(job.id, 'succeeded', 15_000);
+    const lists = await env.workspace.capture.records(env.owner, wlUri, 'watchlist');
+    assert.equal(
+      lists.length,
+      1,
+      'second Tech watchlist leaf sees newly committed parent and deduplicates instead of creating a duplicate',
+    );
+    assert.ok(watchlistQueryCount >= 2, 'collection cache was invalidated after parent commit');
   } finally {
     await env.cleanup();
   }

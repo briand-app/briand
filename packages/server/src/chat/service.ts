@@ -15,6 +15,7 @@ import type { BackgroundWorkspace } from '../background-workspace.js';
 import type { CaptureRunOptions } from '../capture/index.js';
 import { errorOrigin } from '../error-origin.js';
 import type { InferenceEvent, InferenceProvider, InferenceResult } from '../inference.js';
+import { formatApprovedPlanUserMessage } from '../inference/prompts.js';
 import { isGuardedInference } from '../policy.js';
 import { isDirectRecordRequest, isExplicitSaveRequest, isExplicitUpdateRequest } from '../record-requests.js';
 import { writeTrace, writeTraceBestEffort } from '../trace-writer.js';
@@ -197,7 +198,28 @@ function buildConversationMessages(
   input: BackgroundChatInput,
   isQuickCapture: boolean,
   attachments: ChatCheckpoint['attachments'],
+  appliedSteerings?: ChatCheckpoint['appliedSteerings'],
+  approvedPlan?: ChatCheckpoint['plan'],
 ) {
+  const planMessage = formatApprovedPlanUserMessage(approvedPlan);
+  const baseUserContent = withAttachmentNote(
+    input.text ||
+      (isQuickCapture
+        ? 'Extract structured items from the attached file(s) and stage a Save card in the right collection(s) with low-confidence fields highlighted.'
+        : 'Please review the attached files.'),
+    attachments,
+  );
+  const steeringBlock = appliedSteerings?.length
+    ? '\n\n' +
+      appliedSteerings
+        .map(item => `[Mid-turn steering from the user — apply to your remaining steps and reply]: ${item.text}`)
+        .join('\n')
+    : '';
+  const finalUserContent = steeringBlock
+    ? steeringBlock.length >= 32_000
+      ? steeringBlock.slice(-32_000)
+      : `${baseUserContent.slice(0, Math.max(0, 32_000 - steeringBlock.length))}${steeringBlock}`
+    : baseUserContent;
   return [
     ...history.map(record => {
       const rawContent = String(record.data.content || '');
@@ -207,15 +229,10 @@ function buildConversationMessages(
         content: withAttachmentNote(base, record.data.attachments),
       };
     }),
+    ...(planMessage ? [{ role: 'user' as const, content: planMessage }] : []),
     {
       role: 'user' as const,
-      content: withAttachmentNote(
-        input.text ||
-          (isQuickCapture
-            ? 'Extract structured items from the attached file(s) and stage a Save card in the right collection(s) with low-confidence fields highlighted.'
-            : 'Please review the attached files.'),
-        attachments,
-      ),
+      content: finalUserContent,
     },
   ];
 }
@@ -397,12 +414,20 @@ export class BackgroundChatService {
               ...(prefetched.status ? { status: prefetched.status } : {}),
             }
           : undefined;
-      task.outcome = await this.workspace.capture.run(task.input, captureContext, {
-        directRequest: runOpts?.directRequest ?? (isExplicitSaveRequest(input.text) || explicitUpdate),
-        ...(runOpts?.requireReview ? { requireReview: true } : {}),
-        ...(prefetchedOpt ? { prefetched: prefetchedOpt } : {}),
-        ...(runOpts?.preVetted ? { preVetted: true } : {}),
-      });
+      try {
+        task.outcome = await this.workspace.capture.run(task.input, captureContext, {
+          directRequest: runOpts?.directRequest ?? (isExplicitSaveRequest(input.text) || explicitUpdate),
+          ...(runOpts?.requireReview ? { requireReview: true } : {}),
+          ...(prefetchedOpt ? { prefetched: prefetchedOpt } : {}),
+          ...(runOpts?.preVetted ? { preVetted: true } : {}),
+        });
+      } catch (error) {
+        if (!(error instanceof JobWaitError) && !runOpts?.preserveOnError && state.saves) {
+          delete state.saves[key];
+          persist('answering');
+        }
+        throw error;
+      }
       if (task.outcome.followups) {
         task.outcome.followups = task.outcome.followups.map(job => ({
           ...job,
@@ -416,15 +441,19 @@ export class BackgroundChatService {
 
   private async resumePendingSaves(session: TurnSession, saveRecords: ChatSaveRecordsFn): Promise<void> {
     const { owner, state, prefetched, context, persist } = session;
+    const waits: JobWaitError[] = [];
     for (const [key, save] of Object.entries(state.saves ?? {})) {
       if (save.outcome) continue;
       try {
-        await saveRecords(
-          key,
-          save.input.candidates,
-          key.startsWith('proposal-initial') ? { directRequest: false, requireReview: true } : undefined,
-        );
+        await saveRecords(key, save.input.candidates, {
+          ...(key.startsWith('proposal-initial') ? { directRequest: false, requireReview: true } : {}),
+          preserveOnError: true,
+        });
       } catch (error) {
+        if (error instanceof JobWaitError) {
+          waits.push(error);
+          continue;
+        }
         if (error instanceof JobExecutionError && error.code === 'PARENT_RECORD_REQUIRED') {
           const dir = prefetched.directory ?? (await this.workspace.capture.directory(owner, context));
           prefetched.directory = dir;
@@ -437,6 +466,11 @@ export class BackgroundChatService {
         }
         throw error;
       }
+    }
+    if (waits.length) {
+      const dir = prefetched.directory ?? (await this.workspace.capture.directory(owner, context));
+      prefetched.directory = dir;
+      throw combinedWait(waits, dir);
     }
   }
 
@@ -456,7 +490,7 @@ export class BackgroundChatService {
         'message_saved',
       );
     }
-    const [[allMessages, memoryRows, purgeRows]] = await Promise.all([
+    const [[allMessages, memoryRows, purgeRows, accessStatus]] = await Promise.all([
       Promise.all([
         skipMessageScan
           ? Promise.resolve<BackgroundDataRecord[]>([])
@@ -467,6 +501,12 @@ export class BackgroundChatService {
         skipMemoryScan
           ? Promise.resolve<BackgroundDataRecord[]>([])
           : this.workspace.capture.records(owner, BRIAND_PROTOCOL_URI, 'purge', context),
+        prefetched.status
+          ? Promise.resolve<BackgroundDataResult | undefined>(prefetched.status)
+          : this.workspace.data(owner, { operation: 'status' }, context).catch(err => {
+              if (err instanceof JobWaitError) throw err;
+              return undefined;
+            }),
       ]),
       ensureUserMessage(),
     ]);
@@ -474,6 +514,7 @@ export class BackgroundChatService {
       noteStep('context', 'Context ready', 'completed', 'message_saved');
     }
     if (!skipMemoryScan) prefetched.purgeRows = purgeRows;
+    if (accessStatus) prefetched.status = accessStatus;
 
     const { recalledMemories, recalled } = await recallTurnMemories({
       workspace: this.workspace,
@@ -535,7 +576,14 @@ export class BackgroundChatService {
       conversationAttachments,
       hasHistoryAppBuilds: history.some(row => Array.isArray(row.data.appBuildJobIds)),
       getRecentModules,
-      messages: buildConversationMessages(history, input, isQuickCapture, state.attachments),
+      messages: buildConversationMessages(
+        history,
+        input,
+        isQuickCapture,
+        state.attachments,
+        state.appliedSteerings,
+        state.plan,
+      ),
     };
   }
 

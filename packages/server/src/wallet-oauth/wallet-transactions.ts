@@ -139,17 +139,36 @@ export class WalletTransactionStore {
     return verification.issueUpgradeConfirmationChallenge(this.txDb, input);
   }
 
+  assertBrowserConsentSession(input: {
+    transactionId: string;
+    browserNonce?: string;
+    csrfToken?: string;
+    required: boolean;
+  }) {
+    return verification.assertBrowserConsentSession(this.txDb, input);
+  }
+
   consumeVerifiedTransaction(input: {
     transactionId: string;
     expectedOAuthBinding?: CanonicalOAuthBinding;
     confirmToken?: string;
     browserNonce?: string;
     requireConfirmation: boolean;
+    browserConsentNonce?: string;
+    browserConsentCsrf?: string;
+    requireBrowserConsent?: boolean;
   }) {
     return verification.consumeVerifiedTransaction(this.txDb, input);
   }
 
-  declinePendingConfirmation(input: { transactionId: string; confirmToken: string; browserNonce: string }) {
+  declinePendingConfirmation(input: {
+    transactionId: string;
+    confirmToken: string;
+    browserNonce: string;
+    browserConsentNonce?: string;
+    browserConsentCsrf?: string;
+    requireBrowserConsent?: boolean;
+  }) {
     return verification.declinePendingConfirmation(this.txDb, input);
   }
 

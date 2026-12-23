@@ -394,6 +394,127 @@ function extractIntentTokens(text: string): Set<string> {
 const MULTIPLE_APPS_REQUEST_RE =
   /\b(?:two|three|four|2|3|4|multiple|several|both|separate|distinct|different|another|second)\s+(?:[\w-]+\s+){0,3}(?:apps?|dapps?|micro-?apps?|micro-?dapps?|calendars?|maps?|dashboards?|trackers?|views?|boards?|tools?|workspaces?)\b|\b(?:and\s+(?:a|an)\s+(?:separate|second|different|distinct|another)\b)/i;
 
+const ROUTINE_TARGET_NOUN_RE =
+  /\b(?:routine|routines|briefing|briefings|brief|digest|digests|watch|watcher|watchers|monitor|monitors|alert|alerts|check-?in|check-?ins|recurring\s+reminders?|scheduled\s+(?:checks?|briefs?|briefings?|summar(?:y|ies)|reports?|updates?|tasks?|reminders?))\b/i;
+
+const ROUTINE_SAVE_VERB_RE =
+  /\b(?:create|set\s+up|setup|add|make|schedule|save|configure|enable|start|turn\s+on|activate|register|update|edit|change|modify|adjust|reschedule|move|rename|pause|resume|disable|turn\s+off|toggle|snooze|stop)\b/i;
+
+const ROUTINE_CADENCE_RE =
+  /\b(?:every|each)\s+(?:hour|morning|evening|night|day|weekday|weekdays|week|month|monday|tuesday|wednesday|thursday|friday|saturday|sunday|\d+\s*(?:hours?|days?|weeks?))\b/i;
+
+const ROUTINE_CADENCE_ACTION_RE =
+  /\b(?:brief|check|review|summarize|summary|digest|report|update|alert|notify|ping|tell|let\s+me\s+know|remind|watch|monitor|scan|look\s+for|track|send|give|post|run|recap)\b/i;
+
+const ROUTINE_PROACTIVE_PHRASE_RE =
+  /\b(?:brief\s+me|send\s+me\s+(?:a|an)?\s*(?:daily|weekly|hourly|weekday|morning|evening|nightly|proactive|scheduled|regular|recurring)?\s*(?:brief|briefing|digest|summary|update|report|alert|recap)|give\s+me\s+(?:a|an)\s+(?:daily|weekly|hourly|weekday|morning|evening|nightly|proactive|scheduled|regular|recurring)\s+(?:brief|briefing|digest|summary|update|report|recap)|(?:daily|weekly|hourly|weekdays?)\s+(?:at\s+\d{1,2}(?::\d{2})?\s*(?:am|pm)?|brief|briefing|digest|summary|check|alert|watch|monitor|reminder|report|update))\b/i;
+
+const ROUTINE_IMPERATIVE_WATCH_RE =
+  /^(?:watch\b(?!\s+(?:this|that|the|a|an|my)?\s*(?:video|movie|film|show|episode|clip|stream|youtube|lecture|talk|recording)\b)|monitor\b|keep\s+an?\s+eye\s+on\b|alert\s+me\b|notify\s+me\b|ping\s+me\b|warn\s+me\b|(?:let\s+me\s+know|tell\s+me)\s+(?:when|if|whenever|every|daily|weekly|hourly)\b)/i;
+
+const ROUTINE_DELETE_VERB_RE =
+  /\b(?:delete|remove|cancel|clear|drop|erase|destroy|get\s+rid\s+of|trash|unsubscribe\s+from)\b/i;
+
+/**
+ * Returns true only when the user's own turn text explicitly asks to create, update,
+ * schedule, pause/resume, or configure a proactive routine, briefing, or condition watch.
+ * Prevents prompt-injected web/record results from silently persisting routines.
+ */
+export function requestedRoutineSave(text: string, updating: boolean): boolean {
+  const unquoted = text.replace(/["“][^"”]*["”]|`[^`]*`/g, '').trim();
+  if (!unquoted || isSelfAdviceQuestion(unquoted)) return false;
+  if (
+    /\b(?:don['’]t|do not|never|without|avoid|no need to)\s+(?:\w+\s+){0,3}(?:create|set\s+up|add|make|save|schedule|enable|start|update|change|modify|edit|run)\s+(?:\w+\s+){0,3}(?:routine|briefing|brief|digest|watch|alert|reminder)\b/i.test(
+      unquoted,
+    )
+  ) {
+    return false;
+  }
+  for (const clause of splitRequestClauses(unquoted)) {
+    if (isNegatedSaveClause(clause)) continue;
+    const action = stripSavePrefix(clause);
+    if (!action) continue;
+    if (ROUTINE_SAVE_VERB_RE.test(action) && ROUTINE_TARGET_NOUN_RE.test(action)) return true;
+    if (
+      updating &&
+      ROUTINE_SAVE_VERB_RE.test(action) &&
+      /\b(?:schedule|cadence|hourly|daily|weekly|weekdays?|morning|evening|reminder|brief(?:ing)?|watch|alert|routine)\b/i.test(
+        action,
+      )
+    ) {
+      return true;
+    }
+    if (ROUTINE_PROACTIVE_PHRASE_RE.test(action)) return true;
+    if (ROUTINE_CADENCE_RE.test(action) && ROUTINE_CADENCE_ACTION_RE.test(unquoted)) return true;
+    if (ROUTINE_IMPERATIVE_WATCH_RE.test(action)) return true;
+  }
+  return false;
+}
+
+/**
+ * Returns true only when the user's own turn text explicitly asks to delete or remove a routine,
+ * briefing, watch, or scheduled alert.
+ */
+export function requestedRoutineDelete(text: string): boolean {
+  const unquoted = text.replace(/["“][^"”]*["”]|`[^`]*`/g, '').trim();
+  if (!unquoted || isSelfAdviceQuestion(unquoted)) return false;
+  if (
+    /\b(?:don['’]t|do not|never|without|avoid|no need to)\s+(?:\w+\s+){0,3}(?:delete|remove|cancel|clear|drop)\s+(?:\w+\s+){0,3}(?:routine|briefing|brief|digest|watch|alert|schedule)\b/i.test(
+      unquoted,
+    )
+  ) {
+    return false;
+  }
+  for (const clause of splitRequestClauses(unquoted)) {
+    if (isNegatedSaveClause(clause)) continue;
+    const action = stripSavePrefix(clause);
+    if (!action) continue;
+    if (ROUTINE_DELETE_VERB_RE.test(action) && ROUTINE_TARGET_NOUN_RE.test(action)) return true;
+  }
+  return false;
+}
+
+const NOTEBOOK_TARGET_RE =
+  /\b(?:note|notes|notebook|notebooks|notesd|page|pages|journal|memo|memos|markdown|doc|document|draft|scratchpad|outline|summary\s+page)\b/i;
+
+const NOTEBOOK_WRITE_ACTION_RE =
+  /\b(?:write|save|create|add|append|put|jot|draft|log|keep|record|store|capture|take\s+notes?|make\s+(?:a|an|me\s+a|new)?\s*(?:note|page|memo|journal|doc|markdown|draft)|update|edit|replace|overwrite|rewrite|revise|reformat|reorganize|clean\s+up|fix|change|modify|clear)\b/i;
+
+const NOTEBOOK_REPLACE_ACTION_RE =
+  /\b(?:replace|overwrite|rewrite|redo|reformat|reorganize|clean\s+up|clear|wipe|reset|edit|update|revise|fix|change|modify)\b/i;
+
+/**
+ * Returns true only when the user's own turn text explicitly asks to create, append to,
+ * or update a notebook page. Prevents indirect prompt injection from writing or overwriting pages.
+ */
+export function requestedNotebookWrite(text: string, mode: 'create' | 'append' | 'replace'): boolean {
+  const unquoted = text.replace(/["“][^"”]*["”]|`[^`]*`/g, '').trim();
+  if (!unquoted || isSelfAdviceQuestion(unquoted)) return false;
+  if (
+    /\b(?:don['’]t|do not|never|without|avoid|no need to)\s+(?:\w+\s+){0,3}(?:write|save|create|append|replace|overwrite|rewrite|edit|modify|update)\s+(?:\w+\s+){0,3}(?:note|notes|notebook|page|journal|memo)\b/i.test(
+      unquoted,
+    )
+  ) {
+    return false;
+  }
+  const hasNotebookMention = NOTEBOOK_TARGET_RE.test(unquoted);
+  for (const clause of splitRequestClauses(unquoted)) {
+    if (isNegatedSaveClause(clause)) continue;
+    const action = stripSavePrefix(clause);
+    if (!action) continue;
+    if (mode === 'replace') {
+      if (NOTEBOOK_REPLACE_ACTION_RE.test(action) && (NOTEBOOK_TARGET_RE.test(action) || hasNotebookMention)) {
+        return true;
+      }
+      continue;
+    }
+    if (NOTEBOOK_WRITE_ACTION_RE.test(action) && (NOTEBOOK_TARGET_RE.test(action) || hasNotebookMention)) {
+      return true;
+    }
+  }
+  return false;
+}
+
 /**
  * Decides whether a resumed Pass-2 `app_build` call is a reworded duplicate of an already-queued
  * Pass-1 build intent, rather than a genuinely distinct app over the same collections (e.g. a

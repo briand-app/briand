@@ -1,7 +1,10 @@
 import { sanitizeAttachmentRefs } from '@briand/shared/attachments';
 import { browserBackground } from '../background-client';
+import { browserData } from '../enbox-client';
 import { BriandMark } from '../shared/BriandMark';
 import type { WorkspaceAppState } from '../shell/useWorkspaceApp';
+import { withApprovalReason } from '../wallet-approval';
+import { refreshSharedReceipts, trackUndoJob } from '../workspace-stores';
 import { ChatComposer } from './ChatComposer';
 import { ChatMessageItem } from './ChatMessageItem';
 import { ChatTurnExtras } from './ChatTurnExtras';
@@ -61,9 +64,40 @@ export function ChatWorkspace({ app }: { app: WorkspaceAppState }) {
           onForgetMemory={memory => void data.forgetMemory(memory)}
           onOpenConversation={conversationId => void chat.selectConversation(conversationId)}
           onOpenModule={nav.openSavedModule}
-          onUndoReceipt={async operationId => {
-            await browserBackground.submit('capture.undo', { operationId }, `undo:${operationId}`);
+          onUndoReceipt={async (operationId, context) => {
+            const ownerDid = session.browser.did;
+            if (!ownerDid) throw new Error('Connect your wallet before undoing a save.');
+            let moduleUri = context?.module;
+            let isRestoreOrEdit = context?.action === 'deleted' || context?.action === 'updated';
+            if (!moduleUri || context?.action === 'saved') {
+              const receipts = await refreshSharedReceipts(ownerDid);
+              if (browserData.getSnapshot().did !== ownerDid) throw new Error('The connected wallet changed.');
+              const matched = receipts.find(r => r.operationId === operationId);
+              if (matched) {
+                moduleUri = matched.module;
+                isRestoreOrEdit =
+                  matched.operation === 'delete' || matched.operation === 'update' || Boolean(matched.before);
+              }
+            }
+            if (moduleUri) {
+              const needed: 'write' | 'delete' = isRestoreOrEdit ? 'write' : 'delete';
+              await withApprovalReason(
+                {
+                  purpose:
+                    context?.action === 'deleted'
+                      ? 'Restore this removed record in your Enbox Node.'
+                      : needed === 'delete'
+                        ? 'Undo this saved record in your Enbox Node.'
+                        : 'Restore the previous version of this edited record.',
+                },
+                () => browserBackground.authorize([moduleUri], true, { [moduleUri]: needed }),
+              );
+              if (browserData.getSnapshot().did !== ownerDid) throw new Error('The connected wallet changed.');
+            }
+            const job = await browserBackground.submit('capture.undo', { operationId }, `undo:${operationId}`);
+            trackUndoJob(ownerDid, operationId, job);
             data.backgroundWork.reload();
+            void refreshSharedReceipts(ownerDid);
           }}
           onShareFeedback={
             chat.current && session.browser.did ? () => chat.setFeedbackModal({ rating: 'note' }) : undefined

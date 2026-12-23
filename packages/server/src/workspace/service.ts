@@ -396,17 +396,41 @@ export class BackgroundWorkspace {
     jobId: string,
     decision: { action: 'approve' | 'skip'; steps?: TurnPlanStep[]; userNote?: string },
   ) {
-    if (this.safety && decision.action === 'approve' && (decision.steps?.length || decision.userNote?.trim())) {
+    if (!isRecord(decision) || (decision.action !== 'approve' && decision.action !== 'skip')) {
+      throw new BackgroundJobError('Choose whether to approve or skip this plan.', 'INVALID_PLAN', 400);
+    }
+    if (decision.userNote !== undefined && typeof decision.userNote !== 'string') {
+      throw new BackgroundJobError('Plan note must be text.', 'INVALID_PLAN', 400);
+    }
+    let validatedSteps: Array<{ title: string; detail?: string; enabled: boolean }> | undefined;
+    if (decision.steps !== undefined) {
+      if (!Array.isArray(decision.steps) || decision.steps.length < 1 || decision.steps.length > 8) {
+        throw new BackgroundJobError('Provide between 1 and 8 plan steps.', 'INVALID_PLAN', 400);
+      }
+      validatedSteps = decision.steps.map(step => {
+        if (
+          !isRecord(step) ||
+          typeof step.title !== 'string' ||
+          (step.detail !== undefined && typeof step.detail !== 'string') ||
+          typeof step.enabled !== 'boolean'
+        ) {
+          throw new BackgroundJobError('Invalid plan step.', 'INVALID_PLAN', 400);
+        }
+        return {
+          title: step.title,
+          ...(step.detail ? { detail: step.detail } : {}),
+          enabled: step.enabled,
+        };
+      });
+    }
+    const cleanNote = typeof decision.userNote === 'string' ? decision.userNote.trim() : '';
+    if (this.safety && decision.action === 'approve' && (validatedSteps?.length || cleanNote)) {
       const verdict = await this.safety.check({
         stage: 'input',
         intent: 'Owner-edited execution plan preview for a compound assistant request.',
         content: {
-          steps: (decision.steps ?? []).map(step => ({
-            title: step.title,
-            ...(step.detail ? { detail: step.detail } : {}),
-            enabled: step.enabled,
-          })),
-          ...(decision.userNote?.trim() ? { userNote: decision.userNote.trim() } : {}),
+          steps: validatedSteps ?? [],
+          ...(cleanNote ? { userNote: cleanNote } : {}),
         },
       });
       if (!verdict.allowed) {

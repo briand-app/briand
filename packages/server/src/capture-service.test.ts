@@ -1,13 +1,19 @@
 import assert from 'node:assert/strict';
 import test from 'node:test';
 import { BRIAND_PROTOCOL_URI } from '@briand/shared/briand-protocol';
+import { FILES_PROTOCOL_URI } from '@briand/shared/files-protocol';
 import { findModule, type ModuleCaptureHints } from '@briand/shared/module-directory';
 import type { ProtocolBundle } from '@briand/shared/record-schema';
-import { internalWorkspaceBundle } from '@briand/shared/workspace-protocol';
+import { internalWorkspaceBundle, WORKSPACE_PROTOCOL_URI } from '@briand/shared/workspace-protocol';
 import { CaptureService, isExcerptSupported, parseGeneratedJson, type CaptureInput } from './capture/index.js';
 import { validateRecordReferences } from './capture/links.js';
+import { MemorySemanticIndex } from './memory-embeddings.js';
 import { isExplicitUpdateRequest } from './record-requests.js';
-import type { BackgroundDataOperation, BackgroundDataResult } from '@briand/shared/background-data';
+import type {
+  BackgroundDataOperation,
+  BackgroundDataRecord,
+  BackgroundDataResult,
+} from '@briand/shared/background-data';
 import { CANONICAL_STOCKS_PROTOCOL_URI } from './test-support/background-dwn-harness.js';
 import {
   createStubInference,
@@ -1280,6 +1286,518 @@ test('O(1) exists check and validateRecordReferences verify real RecordReference
       fakeContext,
     );
     assert.deepEqual(skippedIssues, []);
+  } finally {
+    await env.cleanup();
+  }
+});
+
+test('Batch 1 listings: retains newest reviews/receipts past 2,000 AND generation invalidation prevents stale in-flight write-back', async () => {
+  // 1. Over 2,050 paginated rows (oldest-first from DWN): newest rows and pending review at #2050 are retained, NOT dropped!
+  const totalRows = 2_050;
+  const rows: BackgroundDataRecord[] = Array.from({ length: totalRows }, (_, i) => {
+    const ts = new Date(Date.parse('2025-01-01T00:00:00Z') + i * 60_000).toISOString();
+    return {
+      id: `rev-${String(i).padStart(4, '0')}`,
+      module: WORKSPACE_PROTOCOL_URI,
+      path: 'review',
+      data: {
+        schemaVersion: 1,
+        reviewId: `r-${i}`,
+        jobId: `j-${i}`,
+        status: i === totalRows - 1 ? 'pending' : 'committed',
+        createdAt: ts,
+        updatedAt: ts,
+      },
+      dataCid: `cid-${i}`,
+      createdAt: ts,
+      updatedAt: ts,
+    };
+  });
+
+  const capLarge = new CaptureService({
+    data: async (_owner, op) => {
+      if (op.operation === 'query') {
+        const offset = typeof op.cursor === 'number' ? op.cursor : 0;
+        const limit = op.limit ?? 100;
+        const slice = rows.slice(offset, offset + limit);
+        return {
+          records: slice,
+          ...(offset + limit < rows.length ? { cursor: offset + limit } : {}),
+        };
+      }
+      return {};
+    },
+  });
+  const listed = await capLarge.listed('did:dht:big', WORKSPACE_PROTOCOL_URI, 'review');
+  assert.equal(listed.length, 2_000);
+  assert.ok(
+    listed.some(r => r.id === `rev-${totalRows - 1}`),
+    'newest pending review past #2,000 must be retained instead of dropped',
+  );
+  assert.equal(
+    listed.some(r => r.id === 'rev-0000'),
+    false,
+    'oldest committed review #0 is evicted before newest rows',
+  );
+
+  // 2. Generation counter prevents stale in-flight loadListing from overwriting post-invalidation cache!
+  let fetchCount = 0;
+  let releaseFirstFetch!: () => void;
+  const firstFetchGate = new Promise<void>(resolve => {
+    releaseFirstFetch = resolve;
+  });
+  const staleRow: BackgroundDataRecord = {
+    id: 'stale-row',
+    module: WORKSPACE_PROTOCOL_URI,
+    path: 'review',
+    data: { reviewId: 'stale', status: 'pending' },
+    dataCid: 'cid-stale',
+    createdAt: '2026-01-01T00:00:00Z',
+    updatedAt: '2026-01-01T00:00:00Z',
+  };
+  const freshRow: BackgroundDataRecord = {
+    id: 'fresh-row',
+    module: WORKSPACE_PROTOCOL_URI,
+    path: 'review',
+    data: { reviewId: 'fresh', status: 'pending' },
+    dataCid: 'cid-fresh',
+    createdAt: '2026-01-02T00:00:00Z',
+    updatedAt: '2026-01-02T00:00:00Z',
+  };
+  const capRace = new CaptureService({
+    data: async () => {
+      const n = ++fetchCount;
+      if (n === 1) {
+        await firstFetchGate;
+        return { records: [staleRow] };
+      }
+      return { records: [freshRow] };
+    },
+  });
+
+  const inFlightOld = capRace.listed('did:dht:race', WORKSPACE_PROTOCOL_URI, 'review');
+  // Invalidate while fetch #1 is still in flight
+  capRace.invalidateListing('did:dht:race', WORKSPACE_PROTOCOL_URI, 'review');
+  // Fetch #2 starts immediately (does NOT reuse fetch #1 promise) and populates freshRow
+  const freshResult = await capRace.listed('did:dht:race', WORKSPACE_PROTOCOL_URI, 'review');
+  assert.equal(fetchCount, 2, 'listed() after invalidateListing must start a fresh fetch');
+  assert.deepEqual(
+    freshResult.map(r => r.id),
+    ['fresh-row'],
+  );
+  // Now resolve the stale pre-invalidation fetch #1 -> must NOT write staleRow back into cache!
+  releaseFirstFetch();
+  await inFlightOld;
+  assert.deepEqual(
+    capRace.cachedListing('did:dht:race', WORKSPACE_PROTOCOL_URI, 'review')?.map(r => r.id),
+    ['fresh-row'],
+    'stale pre-invalidation loadListing must never overwrite cache with stale data',
+  );
+});
+
+test('Batch 1 capture: promoteFileLinks respects review policy, array fileLinks keep all files, and continueDecidedReviews resumes all-dismissed jobs', async () => {
+  const BILLS = findModule('bills')!.bundle;
+  const BILLS_URI = BILLS.definition.module;
+  const FILES_BUNDLE = findModule(FILES_PROTOCOL_URI)!.bundle;
+  let promotedCount = 0;
+
+  const env = await createWorkspaceTestEnv({
+    prefix: 'capture-files-reviews',
+    approveModules: ['bills'],
+    workspace: { decidedGraceMs: 0 },
+    executeBackgroundData: async (_owner, op, opts, fallback) => {
+      if (op.operation === 'promote-attachment-to-file') promotedCount++;
+      return fallback(op, opts);
+    },
+  });
+  const { f, owner, workspace } = env;
+  const dwn = env.dwn!;
+
+  try {
+    await f.approveModule(FILES_BUNDLE);
+    const att1 = await dwn.execute({
+      operation: 'write-attachment',
+      operationId: 'b1-att-1',
+      filename: 'invoice-1.txt',
+      mimeType: 'text/plain',
+      data: Buffer.from('Invoice #1 $88').toString('base64'),
+    });
+    const att2 = await dwn.execute({
+      operation: 'write-attachment',
+      operationId: 'b1-att-2',
+      filename: 'invoice-2.txt',
+      mimeType: 'text/plain',
+      data: Buffer.from('Invoice #2 $10').toString('base64'),
+    });
+
+    // 1. Under policy.mode === 'review', explicit fileLinks MUST NOT promote attachments to files/v1 before approval!
+    await workspace.setPolicy(owner, BILLS_URI, 'review', 'bills-review-policy');
+    workspace.start();
+    const reviewJob = workspace.submit(
+      owner,
+      'capture.records',
+      {
+        source: 'site',
+        sourceId: 'file-gate-1',
+        text: 'Save my electric bill $88 due Dec 15.',
+        candidates: [
+          {
+            module: BILLS_URI,
+            path: 'bill',
+            data: {
+              payee: 'Austin Energy',
+              amount: { value: '88.00', currency: 'USD' },
+              dueOn: '2026-12-15',
+              state: 'open',
+            },
+            excerpt: 'Save my electric bill $88 due Dec 15.',
+            confidence: 0.99,
+            fileLinks: [
+              {
+                field: 'document',
+                kind: 'attachment',
+                targetRecordId: att1.recordId!,
+                name: 'invoice-1.txt',
+                mediaType: 'text/plain',
+              },
+            ],
+          },
+        ],
+      },
+      'file-gate-job-1',
+    );
+    await env.untilJob(reviewJob.id, 'waiting_review', 15_000);
+    assert.equal(promotedCount, 0, 'attachment must NOT be promoted to files/v1 before review approval');
+
+    // Dismissing the review directly via capture.decideReview (simulating lost resume) -> continueDecidedReviews resumes all-dismissed job!
+    const stagedReviews = (await workspace.capture.reviews(owner)).filter(r => r.jobId === reviewJob.id);
+    assert.equal(stagedReviews.length, 1);
+    await workspace.capture.decideReview(owner, stagedReviews[0]!.reviewId, 'dismissed', 'dismiss-file-gate');
+    // Calling workspace.reviews() triggers continueDecidedReviews even when all reviews are dismissed!
+    await workspace.reviews(owner);
+    await env.untilJob(reviewJob.id, 'succeeded', 15_000);
+    assert.equal(promotedCount, 0, 'dismissed review leaves zero orphaned files in files/v1');
+
+    // 2. Array RecordReference[] fileLinks: attaching 2 files to the same array field preserves BOTH (never overwrites!)
+    await workspace.capture.upsert(
+      owner,
+      'review',
+      'array-link-rev',
+      {
+        schemaVersion: 1,
+        reviewId: 'array-link-rev',
+        jobId: reviewJob.id,
+        status: 'pending',
+        reason: 'Attach multiple files',
+        createdAt: new Date().toISOString(),
+        updatedAt: new Date().toISOString(),
+        candidate: {
+          id: 'cand-arr-1',
+          module: BILLS_URI,
+          path: 'bill',
+          data: { payee: 'Multi File', amount: '10.00', currency: 'USD', dueOn: '2026-12-20', state: 'upcoming' },
+          confidence: 1,
+          ambiguous: false,
+          evidence: { source: 'site', sourceId: 's', excerpt: '' },
+        },
+      },
+      'seed-array-link-rev',
+    );
+    const decidedArr = await workspace.capture.decideReview(
+      owner,
+      'array-link-rev',
+      'approved',
+      'attach-two-files',
+      undefined,
+      undefined,
+      undefined,
+      [
+        { field: 'sources', kind: 'attachment', targetRecordId: att1.recordId!, isArray: true, name: 'invoice-1.txt' },
+        { field: 'sources', kind: 'attachment', targetRecordId: att2.recordId!, isArray: true, name: 'invoice-2.txt' },
+      ],
+    );
+    assert.equal(decidedArr.candidate.fileLinks?.length, 2, 'array RecordReference[] must retain all attached files');
+    assert.deepEqual(
+      decidedArr.candidate.fileLinks?.map(l => l.targetRecordId),
+      [att1.recordId!, att2.recordId!],
+    );
+  } finally {
+    await env.cleanup();
+  }
+});
+
+test('Batch 1 conflict guards: delete persists reviewedDataCid against concurrent edits & save conflict refreshes before/expectedDataCid', async () => {
+  const EVENTS = findModule('events')!.bundle.definition.module;
+  let injectSaveConflictOnce = true;
+
+  const env = await createWorkspaceTestEnv({
+    prefix: 'capture-conflicts',
+    approveModules: ['events'],
+    executeBackgroundData: async (_owner, op, opts, fallback) => {
+      if (op.operation === 'commit' && op.module === EVENTS && op.recordId && injectSaveConflictOnce) {
+        injectSaveConflictOnce = false;
+        // Simulate a concurrent edit happening right before this commit lands!
+        await fallback(
+          {
+            operation: 'commit',
+            module: EVENTS,
+            path: 'event',
+            operationId: 'concurrent-external-edit',
+            recordId: op.recordId,
+            expectedDataCid: op.expectedDataCid,
+            data: { title: 'Concurrent External Title', startsOn: '2026-12-01' },
+          },
+          opts,
+        );
+      }
+      return fallback(op, opts);
+    },
+  });
+  const { owner, workspace } = env;
+  const dwn = env.dwn!;
+
+  try {
+    await env.f.approveModule(findModule('events')!.bundle, 'delete');
+    workspace.start();
+    // 1. Delete review persists reviewedDataCid; concurrent edit before approval stops delete with CAPTURE_RECORD_CONFLICT!
+    const createdForDelete = await dwn.execute({
+      operation: 'commit',
+      module: EVENTS,
+      path: 'event',
+      operationId: 'seed-del-1',
+      data: { title: 'Original Event', startsOn: '2026-12-01' },
+    });
+    const delJob = workspace.submit(
+      owner,
+      'capture.records',
+      {
+        source: 'site',
+        sourceId: 'del-conflict-1',
+        text: 'Delete Original Event',
+        candidates: [
+          {
+            operation: 'delete',
+            module: EVENTS,
+            path: 'event',
+            recordId: createdForDelete.recordId!,
+            data: { title: 'Original Event', startsOn: '2026-12-01' },
+            excerpt: 'Delete Original Event',
+            confidence: 1,
+          },
+        ],
+      },
+      'del-conflict-job',
+    );
+    await env.untilJob(delJob.id, 'waiting_review', 15_000);
+    const delRev = (await workspace.reviews(owner)).find(r => r.jobId === delJob.id)!;
+    assert.ok(delRev.reviewedDataCid, 'delete review must persist reviewedDataCid');
+    assert.equal(delRev.reviewedDataCid, createdForDelete.dataCid);
+
+    // Concurrent edit changes the record AFTER review was staged!
+    const editedBeforeDelete = await dwn.execute({
+      operation: 'commit',
+      module: EVENTS,
+      path: 'event',
+      operationId: 'concurrent-edit-before-delete',
+      recordId: createdForDelete.recordId!,
+      expectedDataCid: createdForDelete.dataCid!,
+      data: { title: 'Important Concurrent Update', startsOn: '2026-12-02' },
+    });
+    await workspace.decideReviews(owner, [{ reviewId: delRev.reviewId, verdict: 'approved' }], 'approve-stale-del');
+    await env.untilJob(delJob.id, 'waiting_review', 15_000);
+    const conflictDelJob = env.ledger.get(owner, delJob.id);
+    assert.equal(conflictDelJob.error?.code, 'CAPTURE_RECORD_CONFLICT', 'stale delete must stop on concurrent edit');
+    const stillPresent = await workspace.capture.readRecordById(owner, EVENTS, 'event', createdForDelete.recordId!);
+    assert.equal(
+      stillPresent?.data.title,
+      'Important Concurrent Update',
+      'concurrent edit must not be silently deleted',
+    );
+    const refreshedDelRev = (await workspace.reviews(owner)).find(r => r.jobId === delJob.id)!;
+    assert.equal(
+      refreshedDelRev.reviewedDataCid,
+      editedBeforeDelete.dataCid,
+      're-staged delete carries fresh reviewedDataCid',
+    );
+
+    // 2. Save conflict refreshes `before`, `expectedDataCid`, and `reviewedDataCid` so approving succeeds on next pass!
+    await workspace.setPolicy(owner, EVENTS, 'automatic', 'auto-events-conflict');
+    const createdForSave = await dwn.execute({
+      operation: 'commit',
+      module: EVENTS,
+      path: 'event',
+      operationId: 'seed-save-conflict',
+      data: { title: 'Initial Title', startsOn: '2026-12-01' },
+    });
+    const saveJob = workspace.submit(
+      owner,
+      'capture.records',
+      {
+        source: 'site',
+        sourceId: 'save-conflict-1',
+        text: 'Update event title to My New Title',
+        candidates: [
+          {
+            operation: 'update',
+            module: EVENTS,
+            path: 'event',
+            recordId: createdForSave.recordId!,
+            data: { title: 'My New Title', startsOn: '2026-12-01' },
+            excerpt: 'Update event title to My New Title',
+            confidence: 1,
+          },
+        ],
+      },
+      'save-conflict-job',
+    );
+    await env.untilJob(saveJob.id, 'waiting_review', 15_000);
+    const saveConflictRev = (await workspace.reviews(owner)).find(r => r.jobId === saveJob.id)!;
+    assert.equal(
+      (saveConflictRev.before as { title?: string })?.title,
+      'Concurrent External Title',
+      'save conflict review refreshes `before` from live DWN record',
+    );
+    assert.ok(saveConflictRev.reviewedDataCid && saveConflictRev.reviewedDataCid !== createdForSave.dataCid);
+    assert.equal(saveConflictRev.candidate.expectedDataCid, saveConflictRev.reviewedDataCid);
+
+    await workspace.decideReviews(
+      owner,
+      [{ reviewId: saveConflictRev.reviewId, verdict: 'approved', data: saveConflictRev.candidate.data }],
+      'approve-refreshed-save',
+    );
+    await env.untilJob(saveJob.id, 'succeeded', 15_000);
+    const finalSaved = await workspace.capture.readRecordById(owner, EVENTS, 'event', createdForSave.recordId!);
+    assert.equal(finalSaved?.data.title, 'My New Title');
+  } finally {
+    await env.cleanup();
+  }
+});
+
+test('Batch 1 connector-records: allows files/v1 metadata path only (rejects file/content) and preserves lexical hits past row #150 during semantic fusion', async () => {
+  const TASKS = findModule('tasks')!.bundle.definition.module;
+  const semanticIndex = new MemorySemanticIndex({
+    provider: {
+      model: 'mock-embed',
+      async embed(texts) {
+        return texts.map(t => (t.includes('semantic target') || t.includes('quarterly budget') ? [1, 0] : [0, 1]));
+      },
+    },
+    minCosine: 0.3,
+  });
+
+  const fakeTasks: BackgroundDataRecord[] = Array.from({ length: 200 }, (_, idx) => ({
+    id: `task-${String(idx).padStart(3, '0')}`,
+    module: TASKS,
+    path: 'task',
+    data: {
+      title:
+        idx === 4
+          ? 'Review quarterly budget deck'
+          : idx === 179
+            ? 'Unique semantic target row 180'
+            : `Routine item ${idx}`,
+      state: 'todo',
+    },
+    dataCid: `cid-t-${idx}`,
+    createdAt: '2026-01-01T00:00:00Z',
+    updatedAt: '2026-01-01T00:00:00Z',
+  }));
+  const fakeFileMeta: BackgroundDataRecord = {
+    id: 'file-meta-1',
+    module: FILES_PROTOCOL_URI,
+    path: 'file',
+    data: { name: 'lease-2026.pdf', mediaType: 'application/pdf', byteLength: 1024 },
+    dataCid: 'cid-file-1',
+    createdAt: '2026-01-01T00:00:00Z',
+    updatedAt: '2026-01-01T00:00:00Z',
+  };
+  const fakeFileContent: BackgroundDataRecord = {
+    id: 'file-content-1',
+    module: FILES_PROTOCOL_URI,
+    path: 'file/content',
+    data: { rawBytes: 'SHOULD_NEVER_BE_READ' },
+    dataCid: 'cid-content-1',
+    createdAt: '2026-01-01T00:00:00Z',
+    updatedAt: '2026-01-01T00:00:00Z',
+  };
+
+  const env = await createWorkspaceTestEnv({
+    prefix: 'connector-records-b1',
+    workspace: {
+      semanticIndex,
+      connectorAccess: {
+        connectorModuleAccess: () => ({ name: 'Claude', read: true, write: false }),
+        approveConnectorModules() {},
+      },
+    },
+    executeBackgroundData: async (_owner, op) => {
+      if (op.operation === 'read-record' && op.module === FILES_PROTOCOL_URI) {
+        if (op.recordId === fakeFileMeta.id) return { record: fakeFileMeta };
+        if (op.recordId === fakeFileContent.id) return { record: fakeFileContent };
+        return {};
+      }
+      if (op.operation === 'query' && op.module === FILES_PROTOCOL_URI && op.path === 'file') {
+        return { records: [fakeFileMeta] };
+      }
+      if (op.operation === 'query' && op.module === TASKS && op.path === 'task') {
+        const offset = typeof op.cursor === 'number' ? op.cursor : 0;
+        const limit = op.limit ?? 100;
+        const slice = fakeTasks.slice(offset, offset + limit);
+        return {
+          records: slice,
+          ...(offset + limit < fakeTasks.length ? { cursor: offset + limit } : {}),
+        };
+      }
+      return { records: [] };
+    },
+  });
+  const origin = { channel: 'mcp' as const, actorId: 'mcp-test', grantGeneration: 1 };
+
+  try {
+    // 1. FILES_PROTOCOL_URI allows read-only metadata path 'file' (and '*') and rejects 'file/content'!
+    const filesList = (await env.workspace.readConnectorRecords(env.owner, origin, {
+      module: FILES_PROTOCOL_URI,
+      path: 'file',
+      query: 'lease',
+    })) as { records?: Array<{ id: string }> };
+    assert.equal(filesList.records?.length, 1);
+    assert.equal(filesList.records?.[0]?.id, 'file-meta-1');
+
+    const filesWildcard = (await env.workspace.readConnectorRecords(env.owner, origin, {
+      module: FILES_PROTOCOL_URI,
+      path: '*',
+      recordId: 'file-meta-1',
+    })) as { record?: { id: string } };
+    assert.equal(filesWildcard.record?.id, 'file-meta-1');
+
+    await assert.rejects(
+      () =>
+        env.workspace.readConnectorRecords(env.owner, origin, {
+          module: FILES_PROTOCOL_URI,
+          path: 'file/content',
+        }),
+      (err: unknown) => (err as { code?: string }).code === 'MODULE_PATH_NOT_FOUND',
+    );
+    await assert.rejects(
+      () =>
+        env.workspace.readConnectorRecords(env.owner, origin, {
+          module: FILES_PROTOCOL_URI,
+          path: '*',
+          recordId: 'file-content-1',
+        }),
+      (err: unknown) => (err as { code?: string }).code === 'NOT_FOUND',
+    );
+
+    // 2. Semantic fusion over >150 rows preserves lexical match from row #180 alongside semantic hit from row #5!
+    const searchRes = (await env.workspace.readConnectorRecords(env.owner, origin, {
+      module: TASKS,
+      path: 'task',
+      query: 'semantic target',
+      limit: 10,
+    })) as { records?: Array<{ id: string }> };
+    const ids = (searchRes.records ?? []).map(r => r.id);
+    assert.ok(ids.includes('task-179'), `lexical match at row #180 must be preserved after semantic fusion: ${ids}`);
+    assert.ok(ids.includes('task-004'), `semantic hit at row #5 must also be included: ${ids}`);
   } finally {
     await env.cleanup();
   }

@@ -161,6 +161,7 @@ async function readCollectionPage(
   cursor: string | undefined,
   budgetSignal: AbortSignal,
   onRawPageCoverage?: (rawCoverage: 'complete' | 'partial') => void,
+  allowFilesMetadata = false,
 ): Promise<Record<string, unknown> | undefined> {
   return readCollectionRecords(
     ctx,
@@ -172,6 +173,7 @@ async function readCollectionPage(
     call.effectiveScopes,
     budgetSignal,
     onRawPageCoverage,
+    { allowFilesMetadata },
   );
 }
 
@@ -267,12 +269,13 @@ async function searchFilesMetadataSource(
   // Also search `files/v1` metadata (never raw bytes) when authorized; fail open.
   try {
     const res = await raceWithAbort(
-      readCollectionPage(ctx, call, FILES_PROTOCOL_URI, 'file', query, undefined, budgetSignal),
+      readCollectionPage(ctx, call, FILES_PROTOCOL_URI, 'file', query, undefined, budgetSignal, undefined, true),
       budgetSignal,
     );
     const fileRows = res && 'records' in res && Array.isArray(res.records) ? (res.records as FetchedRecordData[]) : [];
     for (const row of fileRows) {
       if (resultsCount() >= 20) break;
+      if (row.path && row.path !== 'file') continue;
       const title =
         (typeof row.data.name === 'string' && row.data.name.trim()) || recordTitle(row.data) || 'Saved file';
       pushResult(toRecordSearchHit(ctx, call.entry, FILES_PROTOCOL_URI, 'file', row, title));

@@ -96,6 +96,7 @@ export function WorkspaceViews({ app }: { app: WorkspaceAppState }) {
 
       {nav.workspaceView === 'memory' && (
         <MemoryPanel
+          key={ownerDid}
           memories={data.memories}
           conversations={data.conversations}
           connected={connected}
@@ -131,6 +132,7 @@ export function WorkspaceViews({ app }: { app: WorkspaceAppState }) {
       {nav.workspaceView === 'connections' && (
         <Suspense fallback={<PanelFallback label="Loading connected tools…" />}>
           <ConnectorPanel
+            key={ownerDid}
             ownerDid={ownerDid}
             connected={connected}
             memories={data.memories}
@@ -163,6 +165,7 @@ export function WorkspaceViews({ app }: { app: WorkspaceAppState }) {
       {nav.workspaceView === 'settings' && (
         <Suspense fallback={<PanelFallback label="Loading settings…" />}>
           <SettingsPage
+            key={ownerDid}
             connected={connected}
             needsRenewal={session.needsRenewal}
             tenantInactive={session.tenantInactive}

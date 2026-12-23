@@ -62,6 +62,11 @@ describe('CloudflareContainerProvisioner', () => {
         });
       }
       if (method === 'POST' && url.pathname === `/proxy/${ownerHash}/internal/worker/prepare-suspend`) {
+        assert.equal(
+          new Headers(init?.headers).get('x-briand-no-wake'),
+          '1',
+          'prepare-suspend must send X-Briand-No-Wake: 1 so sleeping containers are not cold-booted',
+        );
         return Response.json({ ok: true, preparedAt: '2026-11-24T00:00:00Z' });
       }
       if (method === 'POST' && url.pathname === `/machines/${machineId}/suspend`) {

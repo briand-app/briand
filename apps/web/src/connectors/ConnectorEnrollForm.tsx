@@ -1,10 +1,11 @@
-import { type Dispatch, type FormEvent, type SetStateAction, useCallback, useEffect, useState } from 'react';
+import { type Dispatch, type FormEvent, type SetStateAction, useCallback, useEffect, useRef, useState } from 'react';
 import type { ConnectorRegistrationEntry } from '@briand/shared/capability-contract';
 import { isPlatformModule } from '@briand/shared/module-directory';
 import { BRIAND_PROTOCOL_URI } from '@briand/shared/briand-protocol';
 import { PROTOCOL_CATALOG } from '@briand/shared/protocol-catalog';
 import { Check, ExternalLink, LoaderCircle, Wallet } from 'lucide-react';
 import { gatewayApi } from '../approval-service.js';
+import { browserData } from '../enbox-client';
 import { VerificationSymbols, errorText } from '../shared/ui';
 import {
   CONNECTOR_CAPABILITY_OPTIONS,
@@ -187,6 +188,7 @@ function EnrollScopeChecklists({
 }
 
 interface ConnectorEnrollFormProps {
+  ownerDid?: string;
   activeConnectors: ConnectorRegistrationEntry[];
   impactsByClient: Record<string, ConnectorReplacementImpact>;
   enrollScopes: string[];
@@ -198,6 +200,7 @@ interface ConnectorEnrollFormProps {
 }
 
 export function ConnectorEnrollForm({
+  ownerDid,
   activeConnectors,
   impactsByClient,
   enrollScopes,
@@ -217,56 +220,105 @@ export function ConnectorEnrollForm({
   const [enrollBusy, setEnrollBusy] = useState(false);
   const [replaceConfirmed, setReplaceConfirmed] = useState(false);
 
+  const mountedRef = useRef(true);
+  const ownerRef = useRef(ownerDid);
+  ownerRef.current = ownerDid;
+  const enrollGenRef = useRef(0);
+
+  useEffect(() => {
+    mountedRef.current = true;
+    return () => {
+      mountedRef.current = false;
+      enrollGenRef.current++;
+    };
+  }, []);
+
   const resetChallenge = useCallback(() => {
+    enrollGenRef.current++;
     setEnrollChallenge(null);
     setEnrollSymbols(null);
     setEnrollReady(false);
   }, []);
 
+  useEffect(() => {
+    resetChallenge();
+    setShowEnrollForm(false);
+    setEnrollBusy(false);
+    setReplaceConfirmed(false);
+  }, [ownerDid, resetChallenge]);
+
   async function handleStartWalletEnroll(e: FormEvent) {
     e.preventDefault();
+    const expected = ownerDid ?? browserData.getSnapshot().did;
+    if (!expected || browserData.getSnapshot().did !== expected) return;
+    const gen = ++enrollGenRef.current;
+    const isCurrent = () =>
+      mountedRef.current &&
+      enrollGenRef.current === gen &&
+      (!ownerRef.current || ownerRef.current === expected) &&
+      browserData.getSnapshot().did === expected;
     setEnrollBusy(true);
     onError('');
     try {
-      const started = await gatewayApi<WalletEnrollChallenge>('/connectors/enroll/start', {
-        method: 'POST',
-        body: JSON.stringify({
-          clientId: enrollClientId.trim(),
-          displayName: enrollDisplayName.trim() || enrollClientId.trim(),
-          allowedProtocols: [BRIAND_PROTOCOL_URI, ...enrollModules],
-          allowedMemoryScopes: enrollMemoryScopes,
-          grantedScopes: enrollScopes,
-        }),
-      });
+      const started = await gatewayApi<WalletEnrollChallenge>(
+        '/connectors/enroll/start',
+        {
+          method: 'POST',
+          body: JSON.stringify({
+            clientId: enrollClientId.trim(),
+            displayName: enrollDisplayName.trim() || enrollClientId.trim(),
+            allowedProtocols: [BRIAND_PROTOCOL_URI, ...enrollModules],
+            allowedMemoryScopes: enrollMemoryScopes,
+            grantedScopes: enrollScopes,
+          }),
+        },
+        expected,
+      );
+      if (!isCurrent()) return;
       setEnrollChallenge(started);
       setEnrollSymbols(null);
       setEnrollReady(false);
     } catch (err) {
-      onError(errorText(err));
+      if (isCurrent()) onError(errorText(err));
     } finally {
-      setEnrollBusy(false);
+      if (isCurrent()) setEnrollBusy(false);
     }
   }
 
   const completeWalletEnroll = useCallback(
-    async (transactionId: string) => {
+    async (transactionId: string, expectedOwner?: string, expectedGen?: number) => {
+      const expected = expectedOwner ?? ownerRef.current ?? browserData.getSnapshot().did;
+      if (!expected || browserData.getSnapshot().did !== expected) return;
+      const gen = expectedGen ?? enrollGenRef.current;
+      const isCurrent = () =>
+        mountedRef.current &&
+        enrollGenRef.current === gen &&
+        (!ownerRef.current || ownerRef.current === expected) &&
+        browserData.getSnapshot().did === expected;
       setEnrollBusy(true);
       onError('');
       try {
         const res = await gatewayApi<{
           connector: ConnectorRegistrationEntry;
           connection?: ConnectorConnectionBundle;
-        }>('/connectors/enroll/verify', {
-          method: 'POST',
-          body: JSON.stringify({ transactionId }),
-        });
+        }>(
+          '/connectors/enroll/verify',
+          {
+            method: 'POST',
+            body: JSON.stringify({ transactionId }),
+          },
+          expected,
+        );
+        if (!isCurrent()) return;
         onEnrolled(res.connector, res.connection);
         resetChallenge();
         setShowEnrollForm(false);
       } catch (err) {
-        onError(errorText(err));
+        if (isCurrent()) onError(errorText(err));
       } finally {
-        setEnrollBusy(false);
+        if (mountedRef.current && (!ownerRef.current || ownerRef.current === expected)) {
+          setEnrollBusy(false);
+        }
       }
     },
     [onEnrolled, onError, resetChallenge],
@@ -275,28 +327,38 @@ export function ConnectorEnrollForm({
   async function handleVerifyWalletEnroll(e: FormEvent) {
     e.preventDefault();
     if (!enrollChallenge) return;
-    await completeWalletEnroll(enrollChallenge.transactionId);
+    await completeWalletEnroll(enrollChallenge.transactionId, ownerDid, enrollGenRef.current);
   }
 
   useEffect(() => {
     if (!enrollChallenge) return;
     let active = true;
     let finishing = false;
+    const expected = ownerRef.current ?? browserData.getSnapshot().did;
+    const gen = enrollGenRef.current;
+    const isCurrent = () =>
+      active &&
+      mountedRef.current &&
+      enrollGenRef.current === gen &&
+      Boolean(expected) &&
+      (!ownerRef.current || ownerRef.current === expected) &&
+      browserData.getSnapshot().did === expected;
     const poll = async () => {
+      if (!isCurrent()) return;
       try {
         const status = await gatewayApi<{
           status: string;
           hasWalletResponse: boolean;
           verificationSymbols?: WalletEnrollSymbol[] | null;
-        }>(`/connectors/enroll/${encodeURIComponent(enrollChallenge.transactionId)}/status`);
-        if (!active) return;
+        }>(`/connectors/enroll/${encodeURIComponent(enrollChallenge.transactionId)}/status`, {}, expected);
+        if (!isCurrent()) return;
         if (Array.isArray(status.verificationSymbols) && status.verificationSymbols.length === 3) {
           setEnrollSymbols(status.verificationSymbols);
         }
         if (status.hasWalletResponse && !finishing) {
           finishing = true;
           setEnrollReady(true);
-          void completeWalletEnroll(enrollChallenge.transactionId);
+          void completeWalletEnroll(enrollChallenge.transactionId, expected, gen);
         } else if (status.status === 'cancelled' || status.status === 'failed' || status.status === 'expired') {
           onError(
             status.status === 'expired'

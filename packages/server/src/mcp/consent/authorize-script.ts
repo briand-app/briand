@@ -14,10 +14,12 @@ export function renderOAuthAuthorizeScript(params: {
   requestedScopes: readonly string[];
   isUpgrade: boolean;
   approved: boolean;
+  consentCsrf?: string;
 }): string {
   return `<script nonce="${params.safeNonce}">
     (function() {
       var txId = ${safeInlineJson(params.transactionId)};
+      var consentCsrf = ${safeInlineJson(params.consentCsrf ?? '')};
       var appName = ${safeInlineJson(params.displayName)};
       var walletUri = ${safeInlineJson(params.walletUri ?? '')};
       var popupWalletOrigin = ${safeInlineJson(params.popupWalletOrigin)};

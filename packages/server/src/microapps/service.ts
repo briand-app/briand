@@ -106,10 +106,23 @@ export class MicroAppService {
         this.mutateAppRecord(owner, appId, operationId, context, merge, options),
       mutateAppRecordUnlocked: (owner, appId, operationId, context, merge, options) =>
         this.mutateAppRecordUnlocked(owner, appId, operationId, context, merge, options),
+      getOwnerApp: (owner, appId, context) => this.getOwnerApp(owner, appId, context),
       versions: (owner, appId) => this.versions(owner, appId),
       artifact: (owner, appId, versionId) => this.artifact(owner, appId, versionId),
       unpublish: (owner, appId, signal) => this.unpublish(owner, appId, signal),
     };
+  }
+
+  /** Authoritatively reads a PersonalApp record directly from DWN (never from the 5-min in-memory listing cache). */
+  async getOwnerApp(owner: string, appId: string, context?: JobExecutionContext): Promise<PersonalApp | undefined> {
+    if (!appIdPattern.test(appId)) return undefined;
+    const matches = await this.workspace.capture.records(owner, APPS_PROTOCOL_URI, 'app', context, {
+      key: hash(appId),
+    });
+    if (matches.length > 1) {
+      throw new JobExecutionError('METADATA_CONFLICT', 'Conflicting workspace records require review.', false);
+    }
+    return matches[0] ? (matches[0].data as unknown as PersonalApp) : undefined;
   }
 
   /** Loads all app versions for this owner in a single DWN query, grouped by appId and sorted deterministically. */

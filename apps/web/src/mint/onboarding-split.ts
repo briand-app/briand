@@ -5,6 +5,7 @@ import { claimMintInvite, fetchMintConfig, previewMintInvite, splitMintTokensFor
 import {
   getOnboardingMintCredits,
   getOnboardingMintTokens,
+  mergeTokenLists,
   normalizeBaseUrl,
   readOnboardingStorageHandoff,
   readOnboardingStorageSplit,
@@ -50,13 +51,111 @@ export function isAllowedWalletOrigin(origin: string, extraAllowed: readonly str
   return false;
 }
 
-let activeSplitPromise: Promise<{
+export async function claimInviteAndSplitForWalletUnlocked(params: {
+  inviteCode?: string | null;
+  blindTokenEndpoints: number;
+  mintUrl?: string;
+  storage?: StorageLike;
+  fetchFn?: typeof fetch;
+}): Promise<{
   mintUrl: string;
   tokens: BlindToken[];
   blocksPerEndpoint: number;
   storageMbPerNode: number;
   remainingCredits: number;
-}> | null = null;
+}> {
+  const mintUrl = normalizeBaseUrl(params.mintUrl || DEFAULT_MINT_URL);
+  const fetchFn = params.fetchFn ?? fetch;
+  const storage = resolveStorage(params.storage);
+  const config = await fetchMintConfig(mintUrl, fetchFn);
+  const blindNodes = Math.max(1, Math.floor(params.blindTokenEndpoints || 2));
+
+  const existingSplit = readOnboardingStorageSplit(storage);
+  const existingHandoff = readOnboardingStorageHandoff(storage);
+  if (existingSplit?.boundOwnerDid || existingHandoff?.boundOwnerDid) {
+    throw new Error(
+      'A previous wallet’s cloud storage credit handoff is waiting to be reconciled. Sign back into that wallet to finish recovery first.',
+    );
+  }
+  if (existingSplit) {
+    if (existingSplit.mintUrl === mintUrl && existingSplit.blindNodes === blindNodes) {
+      const remaining = getOnboardingMintTokens(storage);
+      return {
+        mintUrl: existingSplit.mintUrl,
+        tokens: existingSplit.tokens,
+        blocksPerEndpoint: existingSplit.blocksPerEndpoint,
+        storageMbPerNode: existingSplit.storageMbPerNode,
+        remainingCredits: countMintTokenCredits(remaining, config),
+      };
+    }
+    if (existingSplit.openerClaimed) {
+      const remaining = getOnboardingMintTokens(storage);
+      return {
+        mintUrl: existingSplit.mintUrl,
+        tokens: existingSplit.tokens,
+        blocksPerEndpoint: existingSplit.blocksPerEndpoint,
+        storageMbPerNode: existingSplit.storageMbPerNode,
+        remainingCredits: countMintTokenCredits(remaining, config),
+      };
+    }
+    if (existingSplit.mintUrl !== mintUrl) {
+      throw new Error(
+        'Starter storage credits were already prepared for another mint. Reconcile or finish connecting before changing mints.',
+      );
+    }
+  }
+
+  let pool = getOnboardingMintTokens(storage);
+  if (existingSplit && existingSplit.mintUrl === mintUrl && existingSplit.blindNodes !== blindNodes) {
+    // Re-splitting for a different blindNodes count must merge previously split bearer tokens
+    // back into the pool instead of overwriting ONBOARDING_STORAGE_SPLIT_KEY and losing them.
+    pool = mergeTokenLists(pool, existingSplit.tokens).merged;
+  }
+  if (pool.length === 0) {
+    const code = params.inviteCode?.trim();
+    if (!code) {
+      throw new Error('No invite code available to fund Enbox Node storage.');
+    }
+    const claimed = await claimMintInvite({ inviteCode: code, mintUrl, config, fetchFn });
+    pool = claimed.tokens;
+    setOnboardingMintTokens(pool, storage);
+  }
+
+  const totalCredits = countMintTokenCredits(pool, config);
+  const plan = planStarterPack(totalCredits, blindNodes, config);
+  if (plan.storageBlocksPerNode <= 0 || plan.storageCredits <= 0) {
+    throw new Error(
+      `This invite (${totalCredits} credits) is below the ${blindNodes}-credit minimum for cloud Enbox Nodes.`,
+    );
+  }
+
+  const { selected, remaining } = await splitMintTokensForAmount({
+    tokens: pool,
+    targetCredits: plan.storageCredits,
+    config,
+    mintUrl,
+    fetchFn,
+  });
+  storage.setItem(
+    ONBOARDING_STORAGE_SPLIT_KEY,
+    JSON.stringify({
+      mintUrl,
+      blindNodes,
+      tokens: selected,
+      blocksPerEndpoint: plan.storageBlocksPerNode,
+      storageMbPerNode: plan.storageMbPerNode,
+    } satisfies OnboardingStorageSplit),
+  );
+  setOnboardingMintTokens(remaining, storage);
+
+  return {
+    mintUrl,
+    tokens: selected,
+    blocksPerEndpoint: plan.storageBlocksPerNode,
+    storageMbPerNode: plan.storageMbPerNode,
+    remainingCredits: countMintTokenCredits(remaining, config),
+  };
+}
 
 export async function claimInviteAndSplitForWallet(params: {
   inviteCode?: string | null;
@@ -71,87 +170,7 @@ export async function claimInviteAndSplitForWallet(params: {
   storageMbPerNode: number;
   remainingCredits: number;
 }> {
-  if (activeSplitPromise) {
-    return activeSplitPromise;
-  }
-
-  const run = () =>
-    withBrowserLock('enbox-mint:onboarding', async () => {
-      const mintUrl = normalizeBaseUrl(params.mintUrl || DEFAULT_MINT_URL);
-      const fetchFn = params.fetchFn ?? fetch;
-      const storage = resolveStorage(params.storage);
-      const config = await fetchMintConfig(mintUrl, fetchFn);
-      const blindNodes = Math.max(1, Math.floor(params.blindTokenEndpoints || 2));
-
-      const existingSplit = readOnboardingStorageSplit(storage);
-      const existingHandoff = readOnboardingStorageHandoff(storage);
-      if (existingSplit?.boundOwnerDid || existingHandoff?.boundOwnerDid) {
-        throw new Error(
-          'A previous wallet’s cloud storage credit handoff is waiting to be reconciled. Sign back into that wallet to finish recovery first.',
-        );
-      }
-      if (existingSplit && existingSplit.mintUrl === mintUrl && existingSplit.blindNodes === blindNodes) {
-        const remaining = getOnboardingMintTokens(storage);
-        return {
-          mintUrl: existingSplit.mintUrl,
-          tokens: existingSplit.tokens,
-          blocksPerEndpoint: existingSplit.blocksPerEndpoint,
-          storageMbPerNode: existingSplit.storageMbPerNode,
-          remainingCredits: countMintTokenCredits(remaining, config),
-        };
-      }
-
-      let pool = getOnboardingMintTokens(storage);
-      if (pool.length === 0) {
-        const code = params.inviteCode?.trim();
-        if (!code) {
-          throw new Error('No invite code available to fund Enbox Node storage.');
-        }
-        const claimed = await claimMintInvite({ inviteCode: code, mintUrl, config, fetchFn });
-        pool = claimed.tokens;
-        setOnboardingMintTokens(pool, storage);
-      }
-
-      const totalCredits = countMintTokenCredits(pool, config);
-      const plan = planStarterPack(totalCredits, blindNodes, config);
-      if (plan.storageBlocksPerNode <= 0 || plan.storageCredits <= 0) {
-        throw new Error(
-          `This invite (${totalCredits} credits) is below the ${blindNodes}-credit minimum for cloud Enbox Nodes.`,
-        );
-      }
-
-      const { selected, remaining } = await splitMintTokensForAmount({
-        tokens: pool,
-        targetCredits: plan.storageCredits,
-        config,
-        mintUrl,
-        fetchFn,
-      });
-      storage.setItem(
-        ONBOARDING_STORAGE_SPLIT_KEY,
-        JSON.stringify({
-          mintUrl,
-          blindNodes,
-          tokens: selected,
-          blocksPerEndpoint: plan.storageBlocksPerNode,
-          storageMbPerNode: plan.storageMbPerNode,
-        } satisfies OnboardingStorageSplit),
-      );
-      setOnboardingMintTokens(remaining, storage);
-
-      return {
-        mintUrl,
-        tokens: selected,
-        blocksPerEndpoint: plan.storageBlocksPerNode,
-        storageMbPerNode: plan.storageMbPerNode,
-        remainingCredits: countMintTokenCredits(remaining, config),
-      };
-    });
-
-  activeSplitPromise = run().finally(() => {
-    activeSplitPromise = null;
-  });
-  return activeSplitPromise;
+  return withBrowserLock('enbox-mint:onboarding', () => claimInviteAndSplitForWalletUnlocked(params));
 }
 
 export function createStarterStorageMessageListener(options: StarterStorageMessageListenerOptions): () => void {
@@ -175,6 +194,10 @@ export function createStarterStorageMessageListener(options: StarterStorageMessa
         try {
           const storage = resolveStorage(options.storage);
           const existingSplit = readOnboardingStorageSplit(storage);
+          const existingHandoff = readOnboardingStorageHandoff(storage);
+          if (existingSplit?.boundOwnerDid || existingHandoff?.boundOwnerDid) {
+            return;
+          }
           if (existingSplit) {
             target.postMessage(
               {
@@ -225,22 +248,25 @@ export function createStarterStorageMessageListener(options: StarterStorageMessa
     }
 
     if (data.type === 'enbox:claim-starter-storage-credits') {
-      void claimInviteAndSplitForWallet({
-        inviteCode: options.getInviteCode(),
-        blindTokenEndpoints: blindNodes,
-        mintUrl: options.mintUrl,
-        storage: options.storage,
-        fetchFn: options.fetchFn,
+      void withBrowserLock('enbox-mint:onboarding', async () => {
+        const res = await claimInviteAndSplitForWalletUnlocked({
+          inviteCode: options.getInviteCode(),
+          blindTokenEndpoints: blindNodes,
+          mintUrl: options.mintUrl,
+          storage: options.storage,
+          fetchFn: options.fetchFn,
+        });
+        const resolved = resolveStorage(options.storage);
+        const currentSplit = readOnboardingStorageSplit(resolved);
+        if (currentSplit) {
+          resolved.setItem(
+            ONBOARDING_STORAGE_SPLIT_KEY,
+            JSON.stringify({ ...currentSplit, openerClaimed: true } satisfies OnboardingStorageSplit),
+          );
+        }
+        return res;
       })
         .then(res => {
-          const resolved = resolveStorage(options.storage);
-          const currentSplit = readOnboardingStorageSplit(resolved);
-          if (currentSplit) {
-            resolved.setItem(
-              ONBOARDING_STORAGE_SPLIT_KEY,
-              JSON.stringify({ ...currentSplit, openerClaimed: true } satisfies OnboardingStorageSplit),
-            );
-          }
           options.onInviteClaimed?.({
             remainingCredits: res.remainingCredits,
             blocksPerEndpoint: res.blocksPerEndpoint,

@@ -154,15 +154,17 @@ export function ChatComposer({
           ref={chat.composerRef}
           aria-label="Message Briand"
           placeholder={
-            voice.phase === 'recording'
-              ? 'Listening…'
-              : voice.phase === 'transcribing'
-                ? 'Transcribing…'
-                : isRunning
-                  ? 'Send guidance mid-flight (or press Stop)…'
-                  : chat.selected
-                    ? 'Reply to Briand…'
-                    : 'Ask Briand anything, or share something worth remembering…'
+            voice.phase === 'starting'
+              ? 'Starting microphone…'
+              : voice.phase === 'recording'
+                ? 'Listening…'
+                : voice.phase === 'transcribing'
+                  ? 'Transcribing…'
+                  : isRunning
+                    ? 'Send guidance mid-flight (or press Stop)…'
+                    : chat.selected
+                      ? 'Reply to Briand…'
+                      : 'Ask Briand anything, or share something worth remembering…'
           }
           value={chat.draft}
           readOnly={voice.phase !== 'idle'}

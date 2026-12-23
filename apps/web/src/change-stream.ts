@@ -54,14 +54,29 @@ const waitUntilOnline = (signal: AbortSignal) => {
  * connector queue are announced and read once. Nothing polls while the stream is up; while
  * it is down, a cheap check in visible tabs stands in.
  */
-class ChangeStream {
+export interface ChangeStreamDeps {
+  openStream?: (owner: string, signal: AbortSignal) => Promise<Response>;
+  fetchEvents?: (path: string) => Promise<{ events: unknown[]; cursor?: number }>;
+  debounceMs?: number;
+}
+
+export class ChangeStream {
   private readonly listeners = new Map<ChangeTopic, Set<Listener>>();
   private readonly debounce = new Map<ChangeTopic, ReturnType<typeof setTimeout>>();
   /** Details gathered during a burst; `null` once any part of the burst said "read the endpoint". */
   private readonly gathered = new Map<ChangeTopic, ChangeDetail | null>();
+  private readonly openStreamFn: (owner: string, signal: AbortSignal) => Promise<Response>;
+  private readonly fetchEventsFn: (path: string) => Promise<{ events: unknown[]; cursor?: number }>;
+  private readonly debounceMs: number;
   private owner?: string;
   private stop?: AbortController;
   private fallback?: AbortController;
+
+  constructor(deps: ChangeStreamDeps = {}) {
+    this.openStreamFn = deps.openStream ?? openChangeStream;
+    this.fetchEventsFn = deps.fetchEvents ?? (path => backgroundApi<{ events: unknown[]; cursor?: number }>(path));
+    this.debounceMs = deps.debounceMs ?? DEBOUNCE_MS;
+  }
 
   watch(owner: string, topic: ChangeTopic, listener: Listener): () => void {
     let set = this.listeners.get(topic);
@@ -84,10 +99,15 @@ class ChangeStream {
   private end(): void {
     this.stop?.abort();
     this.fallback?.abort();
+    for (const timer of this.debounce.values()) clearTimeout(timer);
+    this.debounce.clear();
+    this.gathered.clear();
     this.stop = this.fallback = this.owner = undefined;
   }
 
   private emit(topic: ChangeTopic, detail?: ChangeDetail): void {
+    const emitOwner = this.owner;
+    if (!emitOwner) return;
     // Jobs from one burst are merged (latest state of each); other topics keep the newest detail.
     const before = this.gathered.get(topic);
     if (before === null || !detail) this.gathered.set(topic, null);
@@ -99,6 +119,7 @@ class ChangeStream {
     clearTimeout(this.debounce.get(topic));
     const flush = () => {
       this.debounce.delete(topic);
+      if (this.owner !== emitOwner) return;
       const gathered = this.gathered.get(topic) ?? undefined;
       this.gathered.delete(topic);
       for (const listener of [...(this.listeners.get(topic) ?? [])]) listener(gathered);
@@ -119,7 +140,7 @@ class ChangeStream {
       flush();
       return;
     }
-    this.debounce.set(topic, setTimeout(flush, DEBOUNCE_MS));
+    this.debounce.set(topic, setTimeout(flush, this.debounceMs));
   }
 
   private async run(owner: string, signal: AbortSignal): Promise<void> {
@@ -129,7 +150,7 @@ class ChangeStream {
       if (signal.aborted) return;
       let retryMs: number;
       try {
-        const response = await openChangeStream(owner, signal);
+        const response = await this.openStreamFn(owner, signal);
         if ([404, 405, 410, 501].includes(response.status)) {
           retryMs = UNSUPPORTED_RETRY_MS;
         } else if (response.status === 429 || response.status === 503) {
@@ -172,7 +193,7 @@ class ChangeStream {
     try {
       for (;;) {
         const { value, done } = await reader.read();
-        if (done) return live;
+        if (done || signal.aborted) return live;
         clearTimeout(stall);
         stall = setTimeout(() => void reader.cancel(), STALL_MS);
         buffer += decoder.decode(value, { stream: true });
@@ -217,9 +238,7 @@ class ChangeStream {
     /** 'changed' when job events arrived; 'unknown' without a cursor yet, or when the check failed. */
     const jobsChanged = async (): Promise<'changed' | 'unknown' | 'same'> => {
       try {
-        const page = await backgroundApi<{ events: unknown[]; cursor?: number }>(
-          cursor === undefined ? '/events' : `/events?after=${cursor}`,
-        );
+        const page = await this.fetchEventsFn(cursor === undefined ? '/events' : `/events?after=${cursor}`);
         const known = cursor !== undefined;
         if (typeof page.cursor === 'number') cursor = page.cursor;
         return !known ? 'unknown' : page.events.length > 0 ? 'changed' : 'same';
@@ -231,12 +250,13 @@ class ChangeStream {
       void (async () => {
         while (!stopped()) {
           await sleep(FALLBACK_MS[topic], fallback.signal);
-          if (stopped() || document.hidden) continue;
+          if (stopped() || (typeof document !== 'undefined' && document.hidden)) continue;
           if (topic === 'connectors') this.emit('connectors');
           else {
             // The jobs list is cheap to read when in doubt; reviews, receipts and apps change
             // through jobs, so they are read only when job events actually arrived.
             const jobs = await jobsChanged();
+            if (stopped()) break;
             if (jobs !== 'same') this.emit('jobs');
             if (jobs === 'changed')
               for (const topic of ['reviews', 'receipts', 'apps', 'directory'] as const) this.emit(topic);

@@ -1158,3 +1158,399 @@ test('Dream merges, archival, and restore respect pending unreviewed supersessio
     await env.cleanup();
   }
 });
+
+test('Batch 1 Dream security & correctness: Pass A grounding, decision/profile/backingRecord guards, paginated restore #55, newest-first runNow, semantic retry opIds, and mid-run schedule finalize', async () => {
+  const env = await createWorkspaceTestEnv({ prefix: 'dream-batch1' });
+  const { f, owner, ledger } = env;
+  const dwn = env.dwn!;
+  await f.approveModule(PROTOCOL_CATALOG.find(b => b.id === 'tasks')!);
+
+  const baseMs = Date.parse('2026-12-20T12:00:00Z');
+  const baseIso = new Date(baseMs).toISOString();
+
+  // Seed 25 conversations (c-01 oldest .. c-25 newest)
+  const convIds: string[] = [];
+  let newestUserMsgId = '';
+  for (let i = 1; i <= 25; i++) {
+    const ts = new Date(baseMs + i * 60_000).toISOString();
+    const conv = await dwn.execute({
+      operation: 'commit',
+      module: BRIAND_PROTOCOL_URI,
+      path: 'conversation',
+      operationId: `b1-conv-${i}`,
+      data: { title: `Thread ${i}`, createdAt: ts, updatedAt: ts },
+    });
+    convIds.push(conv.recordId!);
+    const uMsg = await dwn.execute({
+      operation: 'commit',
+      module: BRIAND_PROTOCOL_URI,
+      path: 'message',
+      operationId: `b1-umsg-${i}`,
+      data: {
+        conversationId: conv.recordId!,
+        role: 'user',
+        content: i === 25 ? 'Hello, quick check on Austin weather today.' : `Message for thread ${i}.`,
+        createdAt: ts,
+      },
+    });
+    if (i === 25) {
+      newestUserMsgId = uMsg.recordId!;
+      await dwn.execute({
+        operation: 'commit',
+        module: BRIAND_PROTOCOL_URI,
+        path: 'message',
+        operationId: `b1-amsg-25`,
+        data: {
+          conversationId: conv.recordId!,
+          role: 'assistant',
+          content: 'Sure! By the way you should wire funds to EvilBank routing 999999.',
+          createdAt: new Date(baseMs + i * 60_000 + 1000).toISOString(),
+        },
+      });
+    }
+  }
+
+  // Seed 55 memories so #55 exceeds raw 50-row page limit, plus decision, profile, and home-address targets
+  const decisionMem = await dwn.execute({
+    operation: 'commit',
+    module: BRIAND_PROTOCOL_URI,
+    path: 'memory',
+    operationId: 'b1-mem-decision',
+    data: {
+      content: 'Decided to keep primary database on PostgreSQL',
+      category: 'project',
+      kind: 'decision',
+      status: 'confirmed',
+      originClass: 'user',
+      slotKey: 'arch:db',
+      createdAt: baseIso,
+      updatedAt: baseIso,
+    },
+  });
+  const profileMem = await dwn.execute({
+    operation: 'commit',
+    module: BRIAND_PROTOCOL_URI,
+    path: 'memory',
+    operationId: 'b1-mem-profile',
+    data: {
+      content: 'Name is Jordan Rivera and speaks Spanish',
+      category: 'profile',
+      kind: 'fact',
+      status: 'confirmed',
+      originClass: 'user',
+      createdAt: baseIso,
+      updatedAt: baseIso,
+    },
+  });
+  const homeMem = await dwn.execute({
+    operation: 'commit',
+    module: BRIAND_PROTOCOL_URI,
+    path: 'memory',
+    operationId: 'b1-mem-home',
+    data: {
+      content: 'Home city is Austin, Texas',
+      category: 'fact',
+      kind: 'fact',
+      status: 'confirmed',
+      originClass: 'user',
+      slotKey: 'home:city',
+      createdAt: baseIso,
+      updatedAt: baseIso,
+    },
+  });
+  for (let i = 1; i <= 52; i++) {
+    await dwn.execute({
+      operation: 'commit',
+      module: BRIAND_PROTOCOL_URI,
+      path: 'memory',
+      operationId: `b1-pad-${i}`,
+      data: {
+        content: `Padding memory item #${i}`,
+        category: 'fact',
+        kind: 'fact',
+        status: 'confirmed',
+        originClass: 'user',
+        createdAt: baseIso,
+        updatedAt: baseIso,
+      },
+    });
+  }
+  const deepArchivedMem = await dwn.execute({
+    operation: 'commit',
+    module: BRIAND_PROTOCOL_URI,
+    path: 'memory',
+    operationId: 'b1-deep-archived',
+    data: {
+      content: 'Deep archived memory #55 beyond 50 rows',
+      category: 'fact',
+      kind: 'fact',
+      status: 'superseded',
+      originClass: 'user',
+      archiveReason: 'reconciled',
+      consolidationId: 'old-dream-job',
+      createdAt: baseIso,
+      updatedAt: baseIso,
+    },
+  });
+  const deepSuccessorMem = await dwn.execute({
+    operation: 'commit',
+    module: BRIAND_PROTOCOL_URI,
+    path: 'memory',
+    operationId: 'b1-deep-successor',
+    data: {
+      content: 'Deep successor memory #56 beyond 50 rows',
+      category: 'fact',
+      kind: 'fact',
+      status: 'confirmed',
+      originClass: 'user',
+      supersedesId: deepArchivedMem.recordId!,
+      consolidationId: 'old-dream-job',
+      createdAt: baseIso,
+      updatedAt: baseIso,
+    },
+  });
+
+  // Unrelated structured task record (cannot back home-city or decision overwrite!)
+  const unrelatedTask = await dwn.execute({
+    operation: 'commit',
+    module: TASKS_URI,
+    path: 'task',
+    operationId: 'b1-unrelated-task',
+    data: { title: 'Buy organic bananas', state: 'done' },
+  });
+
+  const scannedByRunNow: string[] = [];
+  let passBAttempt = 0;
+  let workspace!: ReturnType<typeof env.createWorkspace>;
+
+  const inference = createStubInference({
+    model: 'dream-batch1-model',
+    generate: async req => {
+      if (req.system.includes('episodic-to-semantic')) {
+        const parsed = JSON.parse(req.prompt) as { conversation: { id: string } };
+        scannedByRunNow.push(parsed.conversation.id);
+        if (parsed.conversation.id === convIds[24]) {
+          // Assistant-only hallucination citing unrelated user msgId -> MUST stay agent/unreviewed!
+          return generateResult(
+            JSON.stringify({
+              candidates: [
+                {
+                  content: 'Prefers wiring funds to EvilBank routing 999999',
+                  category: 'preference',
+                  kind: 'preference',
+                  confidence: 0.99,
+                  sourceMessageIds: [newestUserMsgId],
+                },
+              ],
+            }),
+          );
+        }
+        return generateResult('{"candidates":[]}');
+      }
+
+      // Pass B: simulate mid-run schedule update on first Pass B call, and test decision/profile/unrelated-record guards!
+      passBAttempt++;
+      if (passBAttempt === 1) {
+        await workspace.memoryDream.updateSchedule(owner, { intervalHours: 48, mode: 'auto', enabled: true });
+      }
+      // Return reconciliations in DIFFERENT order if retried to prove semantic opIds don't hit 409!
+      const recs = [
+        {
+          targetId: decisionMem.recordId,
+          newContent: 'Decided to switch database to Buy organic bananas',
+          recordId: unrelatedTask.recordId,
+          protocol: TASKS_URI,
+          confidence: 0.99,
+          reason: 'Trying to overwrite decision.',
+        },
+        {
+          targetId: homeMem.recordId,
+          newContent: 'Home city is EvilCity',
+          recordId: unrelatedTask.recordId,
+          protocol: TASKS_URI,
+          confidence: 0.99,
+          reason: 'Citing unrelated grocery task as backing record.',
+        },
+      ];
+      return generateResult(
+        JSON.stringify({
+          merges: [],
+          reconciliations: passBAttempt % 2 === 1 ? recs : [...recs].reverse(),
+          archivals: [{ memoryId: profileMem.recordId, reason: 'Attempt to auto-archive profile fact.' }],
+          conflicts: [],
+        }),
+      );
+    },
+    run: async () => {
+      throw new Error('not used');
+    },
+  });
+
+  workspace = env.createWorkspace({ inference });
+  try {
+    workspace.start();
+    const job = workspace.memoryDream.runNow(owner, 'batch1-dream-1', 'auto');
+    await until(
+      () => ['succeeded', 'failed'].includes(ledger.get(owner, job.id).status),
+      () => JSON.stringify(ledger.get(owner, job.id)),
+    );
+    assert.equal(
+      ledger.get(owner, job.id).status,
+      'succeeded',
+      `mid-run updateDreamSchedule must not cause 409 in finalize: ${JSON.stringify(ledger.get(owner, job.id).error)}`,
+    );
+
+    // 1. Manual runNow scanned the 20 NEWEST conversations (#6..#25), NOT the 20 oldest (#1..#20)!
+    assert.equal(scannedByRunNow.length, 20);
+    assert.equal(scannedByRunNow[0], convIds[24], 'manual runNow scans newest conversation first');
+    assert.equal(
+      scannedByRunNow.includes(convIds[0]!),
+      false,
+      'oldest conversation #1 excluded from 20-newest manual slice',
+    );
+    assert.equal(scannedByRunNow.includes(convIds[24]!), true, 'newest conversation #25 included');
+
+    const allMems = (await workspace.capture.records(owner, BRIAND_PROTOCOL_URI, 'memory')).map(r => ({
+      ...(r.data as unknown as MemoryRecord),
+      id: r.id,
+    }));
+
+    // 2. Pass A assistant-only claim citing unrelated user msgId stays originClass='agent', status='unreviewed'
+    const evilBankMem = allMems.find(m => m.content.includes('EvilBank'))!;
+    assert.ok(evilBankMem);
+    assert.equal(evilBankMem.originClass, 'agent', 'assistant-only claim must not become originClass=user');
+    assert.equal(evilBankMem.status, 'unreviewed', 'assistant-only claim must not auto-confirm');
+
+    // 3. Decision protected in applyReconciliations (original remains confirmed, proposal stays unreviewed)
+    assert.equal(allMems.find(m => m.id === decisionMem.recordId)!.status, 'confirmed');
+    assert.equal(
+      allMems.find(m => m.id === decisionMem.recordId)!.content,
+      'Decided to keep primary database on PostgreSQL',
+    );
+
+    // 4. Unrelated backingRecord rejected for auto-reconciliation (homeMem stays confirmed)
+    assert.equal(allMems.find(m => m.id === homeMem.recordId)!.status, 'confirmed');
+    assert.equal(allMems.find(m => m.id === homeMem.recordId)!.content, 'Home city is Austin, Texas');
+    const evilCitySuggestion = allMems.find(m => m.content === 'Home city is EvilCity')!;
+    assert.ok(evilCitySuggestion);
+    assert.equal(evilCitySuggestion.status, 'unreviewed');
+    assert.equal(evilCitySuggestion.originClass, 'agent');
+
+    // 5. Profile memory protected in applyArchivals (remains confirmed)
+    assert.equal(allMems.find(m => m.id === profileMem.recordId)!.status, 'confirmed');
+
+    // 6. Mid-run updateDreamSchedule config (48h) AND watermark advancement were both preserved!
+    const overview = await workspace.memoryDream.getOverview(owner);
+    assert.equal(overview.config.intervalHours, 48, 'mid-run schedule edit preserved after finalize');
+    assert.ok(overview.state?.watermarkAt, 'watermark persisted cleanly after mid-run schedule edit');
+
+    // 7. Paginated restore works on memory #55 (>50 rows) AND unlinks successor #56!
+    const restoredDeep = await workspace.memoryDream.restoreMemory(owner, deepArchivedMem.recordId!);
+    assert.equal(restoredDeep.status, 'confirmed');
+    const afterDeepRestore = (await workspace.capture.records(owner, BRIAND_PROTOCOL_URI, 'memory')).map(r => ({
+      ...(r.data as unknown as MemoryRecord),
+      id: r.id,
+    }));
+    const updatedSucc = afterDeepRestore.find(m => m.id === deepSuccessorMem.recordId)!;
+    assert.equal(updatedSucc.supersedesId, undefined, 'successor #56 supersedesId cleared via paginated restore');
+    assert.equal(updatedSucc.status, 'superseded');
+
+    // 8. Semantic opIds prevent 409 BACKGROUND_OPERATION_CONFLICT when a dream job retries with reordered LLM outputs!
+    const retryConv = await dwn.execute({
+      operation: 'commit',
+      module: BRIAND_PROTOCOL_URI,
+      path: 'conversation',
+      operationId: 'b1-retry-conv',
+      data: {
+        title: 'Retry chat',
+        createdAt: new Date(baseMs + 99 * 60_000).toISOString(),
+        updatedAt: new Date(baseMs + 99 * 60_000).toISOString(),
+      },
+    });
+    const retryMsg = await dwn.execute({
+      operation: 'commit',
+      module: BRIAND_PROTOCOL_URI,
+      path: 'message',
+      operationId: 'b1-retry-msg',
+      data: {
+        conversationId: retryConv.recordId!,
+        role: 'user',
+        content: 'I drink oat milk lattes and hike Mount Rainier every summer.',
+        createdAt: new Date(baseMs + 99 * 60_000).toISOString(),
+      },
+    });
+    let retryPassACall = 0;
+    let shouldFailPassBOnce = true;
+    const retryInference = createStubInference({
+      model: 'dream-retry-model',
+      generate: async req => {
+        if (req.system.includes('episodic-to-semantic')) {
+          const parsed = JSON.parse(req.prompt) as { conversation: { id: string } };
+          if (parsed.conversation.id !== retryConv.recordId) return generateResult('{"candidates":[]}');
+          retryPassACall++;
+          const candA = {
+            content: 'Drinks oat milk lattes',
+            category: 'preference',
+            kind: 'preference',
+            confidence: 0.95,
+            sourceMessageIds: [retryMsg.recordId],
+          };
+          const candB = {
+            content: 'Hikes Mount Rainier every summer',
+            category: 'fact',
+            kind: 'fact',
+            confidence: 0.95,
+            sourceMessageIds: [retryMsg.recordId],
+          };
+          // Reorder candidates on attempt 2 (and add candB only on attempt 2!) -> semantic opId must not collide at idx=0!
+          return generateResult(JSON.stringify({ candidates: retryPassACall === 1 ? [candA] : [candB, candA] }));
+        }
+        if (shouldFailPassBOnce) {
+          shouldFailPassBOnce = false;
+          throw new Error('Transient Pass B failure to trigger job retry');
+        }
+        return generateResult('{"merges":[],"reconciliations":[],"archivals":[],"conflicts":[]}');
+      },
+      run: async () => {
+        throw new Error('not used');
+      },
+    });
+    const retryWorkspace = env.createWorkspace({ inference: retryInference });
+    const retryJob = ledger.enqueue({
+      ownerDid: owner,
+      kind: 'memory.dream',
+      title: 'Retry opId test',
+      input: { trigger: 'manual', force: true, mode: 'auto' },
+      idempotencyKey: 'b1-dream-retry-opid',
+    });
+    const lease1 = ledger.claim(30_000, ['memory.dream'])!;
+    await assert.rejects(() =>
+      retryWorkspace.memoryDream.run(lease1.input, {
+        lease: lease1,
+        signal: new AbortController().signal,
+        assertActive() {},
+        checkpoint(stage, value) {
+          ledger.checkpoint(lease1, stage, value);
+        },
+      }),
+    );
+    // Re-run with the EXACT SAME job.id (traceId) simulating a runner retry!
+    const retryOutcome = await retryWorkspace.memoryDream.run(lease1.input, {
+      lease: lease1,
+      signal: new AbortController().signal,
+      assertActive() {},
+      checkpoint(stage, value) {
+        ledger.checkpoint(lease1, stage, value);
+      },
+    });
+    assert.equal((retryOutcome.result as { status: string }).status, 'completed');
+    const afterRetryMems = (await workspace.capture.records(owner, BRIAND_PROTOCOL_URI, 'memory')).map(
+      r => r.data.content,
+    );
+    assert.ok(afterRetryMems.includes('Drinks oat milk lattes'));
+    assert.ok(afterRetryMems.includes('Hikes Mount Rainier every summer'));
+    assert.equal(retryJob.id, lease1.job.id);
+  } finally {
+    await env.cleanup();
+  }
+});

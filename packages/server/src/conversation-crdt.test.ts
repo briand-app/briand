@@ -354,3 +354,47 @@ test('own anchor creation and capability changes invalidate the inventory rather
     await f.store.closeOwner(owner);
   }
 });
+
+test('closeOwner with force: true always detaches, clears persistence, disposes, and deletes owner even when writes fail or wallet switched', async () => {
+  const oldIndexedDB = Object.getOwnPropertyDescriptor(globalThis, 'indexedDB');
+  const oldKeyRange = Object.getOwnPropertyDescriptor(globalThis, 'IDBKeyRange');
+  Object.defineProperty(globalThis, 'indexedDB', { value: new IDBFactory(), configurable: true });
+  Object.defineProperty(globalThis, 'IDBKeyRange', { value: IDBKeyRange, configurable: true });
+  const f = fixture('force-close');
+  let store1: ConversationCrdtStore | undefined;
+  let store2: ConversationCrdtStore | undefined;
+  try {
+    store1 = new ConversationCrdtStore(f.data);
+    f.failWrites = true;
+    await assert.rejects(store1.adopt(owner, conversation, [message]), /native write failed/);
+    assert.equal((store1 as any).owners.has(owner), true);
+
+    // Normal closeOwner still blocks on failed drain
+    await assert.rejects(store1.closeOwner(owner, { clearPersistence: true }), /native write failed/);
+    assert.equal((store1 as any).owners.has(owner), true);
+
+    // Simulate wallet switching away to Bob while Alice's writes fail; force close must still clean up completely
+    f.current = 'did:example:bob';
+    await store1.closeOwner(owner, { clearPersistence: true, force: true });
+    assert.equal((store1 as any).owners.has(owner), false, 'force closeOwner must delete owner runtime');
+
+    // Reopening Alice later on a fresh store must NOT resurrect discarded IndexedDB state
+    f.current = owner;
+    f.failWrites = false;
+    store2 = new ConversationCrdtStore(f.data);
+    await store2.adopt(owner, conversation, []);
+    const view = await store2.project(owner, conversation, [message]);
+    assert.equal(view.messages.length, 1);
+    assert.equal([...f.local.values()].filter(row => row.protocolPath === 'session/delta').length, 1);
+  } finally {
+    f.current = owner;
+    f.failWrites = false;
+    if (store1) await store1.closeOwner(owner, { clearPersistence: true, force: true });
+    if (store2) await store2.closeOwner(owner, { clearPersistence: true, force: true });
+    await f.store.closeOwner(owner, { force: true });
+    if (oldIndexedDB) Object.defineProperty(globalThis, 'indexedDB', oldIndexedDB);
+    else delete (globalThis as any).indexedDB;
+    if (oldKeyRange) Object.defineProperty(globalThis, 'IDBKeyRange', oldKeyRange);
+    else delete (globalThis as any).IDBKeyRange;
+  }
+});

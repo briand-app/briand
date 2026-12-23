@@ -10,11 +10,13 @@ import {
   OAuthEnrollmentError,
   type RegisteredOAuthClient,
 } from '../../wallet-oauth/connect-controller.js';
+import { PKCE_S256_CHALLENGE_RE } from '../../wallet-oauth/issuer/types.js';
 import type { OAuthIssuer } from '../../wallet-oauth/oidc-issuer.js';
 import { WalletConnectError } from '../../wallet-oauth/wallet-transactions.js';
 import { renderOAuthAuthorizeHtml, renderOAuthUpgradeConfirmHtml } from '../oauth-consent-pages.js';
 import {
   buildAuthorizeFormActionCsp,
+  clearConsentSessionCookie,
   clearUpgradeConfirmCookie,
   extractConsentScopeInputs,
   isAllLoopbackRedirects,
@@ -173,7 +175,7 @@ export async function parseAuthorizeQuery(req: Request, oauthIssuer: OAuthIssuer
   if (responseType !== 'code') {
     throw new OAuthEnrollmentError('response_type must be "code".', 400, 'unsupported_response_type');
   }
-  if (codeChallengeMethod !== 'S256' || codeChallenge.length < 32) {
+  if (codeChallengeMethod !== 'S256' || !PKCE_S256_CHALLENGE_RE.test(codeChallenge)) {
     throw new OAuthEnrollmentError('S256 PKCE code_challenge is required.', 400, 'invalid_request');
   }
   let parsedResource: URL | undefined;
@@ -220,6 +222,7 @@ function tryRenderVerifyInvalidScope(
   txId: string,
   txStatus: NonNullable<ReturnType<typeof getTxStatusSafe>>,
   err: OAuthEnrollmentError,
+  consentCsrf?: string,
 ): boolean {
   if (!txStatus.oauthBinding) return false;
   const { auth, oauthIssuer } = deps;
@@ -262,6 +265,7 @@ function tryRenderVerifyInvalidScope(
             ? (retryMemoryScopes as ConnectorMemoryScope[])
             : activeExisting?.allowedMemoryScopes,
         cspNonce,
+        ...(consentCsrf ? { consentCsrf } : {}),
         errorMessage: err.message,
       }),
     );
@@ -274,6 +278,7 @@ function tryRenderVerifyWalletRetry(
   txId: string,
   txStatus: NonNullable<ReturnType<typeof getTxStatusSafe>>,
   err: WalletConnectError,
+  consentCsrf?: string,
 ): boolean {
   if (!txStatus.oauthBinding || txStatus.attemptsRemaining <= 0) return false;
   const client = oauthIssuer.connectController.getClient(txStatus.oauthBinding.clientId);
@@ -305,6 +310,7 @@ function tryRenderVerifyWalletRetry(
         verificationSymbols: txStatus.verificationSymbols,
         requestedScopes: scopes,
         cspNonce,
+        ...(consentCsrf ? { consentCsrf } : {}),
         errorMessage: friendlyMessage,
       }),
     );
@@ -319,6 +325,7 @@ export function handleVerifyError(
   txId: string,
   wantsJson: boolean,
   err: unknown,
+  consentCsrf?: string,
 ) {
   if (err instanceof EntitlementError) {
     if (wantsJson) {
@@ -330,14 +337,16 @@ export function handleVerifyError(
     });
   }
   if (!wantsJson && (err instanceof WalletConnectError || err instanceof OAuthEnrollmentError)) {
-    const txStatus = getTxStatusSafe(deps.oauthIssuer, txId);
+    const isSecurityRejection =
+      err.status === 403 || err.code === 'consent-session-mismatch' || err.code === 'confirm-mismatch';
+    const txStatus = isSecurityRejection ? undefined : getTxStatusSafe(deps.oauthIssuer, txId);
     const retryable = Boolean(txStatus?.oauthBinding && !TERMINAL_TX_STATUSES.includes(txStatus.status));
     if (retryable && txStatus) {
       if (err instanceof OAuthEnrollmentError && err.code === 'invalid_scope') {
-        if (tryRenderVerifyInvalidScope(req, res, deps, txId, txStatus, err)) return;
+        if (tryRenderVerifyInvalidScope(req, res, deps, txId, txStatus, err, consentCsrf)) return;
       }
       if (err instanceof WalletConnectError) {
-        if (tryRenderVerifyWalletRetry(res, deps.oauthIssuer, txId, txStatus, err)) return;
+        if (tryRenderVerifyWalletRetry(res, deps.oauthIssuer, txId, txStatus, err, consentCsrf)) return;
       }
     }
     return sendOAuthHtmlError(res, err.status, {
@@ -364,6 +373,7 @@ export function tryRenderConfirmInvalidScope(
   rawApprovedScopes: string[] | undefined,
   rawMemoryScopes: string[] | undefined,
   err: OAuthEnrollmentError,
+  consentCsrf?: string,
 ): boolean {
   const verifiedOwner = oauthIssuer.walletTransactions.getCachedVerifiedOwnerDid(txId);
   const txStatus = getTxStatusSafe(oauthIssuer, txId);
@@ -384,6 +394,7 @@ export function tryRenderConfirmInvalidScope(
         redirectUri: txStatus.oauthBinding.redirectUri,
         allLoopbackRedirects: isAllLoopbackRedirects(client?.redirectUris),
         confirmToken,
+        ...(consentCsrf ? { consentCsrf } : {}),
         existingScopes: existing?.grantedScopes ?? [],
         requestedScopes: txStatus.oauthBinding.requestedScopes,
         selectedScopes: rawApprovedScopes ?? [],
@@ -407,14 +418,23 @@ export function handleDeclineConfirmation(
   browserNonce: string,
   wantsJson: boolean,
   secureCookie: boolean,
+  browserConsent?: { browserNonce: string; csrfToken: string; required: boolean },
 ) {
   try {
     oauthIssuer.walletTransactions.declinePendingConfirmation({
       transactionId: txId,
       confirmToken,
       browserNonce,
+      ...(browserConsent
+        ? {
+            browserConsentNonce: browserConsent.browserNonce,
+            browserConsentCsrf: browserConsent.csrfToken,
+            requireBrowserConsent: browserConsent.required,
+          }
+        : {}),
     });
     clearUpgradeConfirmCookie(res, txId, secureCookie);
+    clearConsentSessionCookie(res, txId, secureCookie);
     if (wantsJson) {
       res.setHeader('Cache-Control', 'no-store');
       return res.status(200).json({ status: 'cancelled', declined: true });
@@ -425,7 +445,10 @@ export function handleDeclineConfirmation(
     });
   } catch (err) {
     if (!wantsJson && (err instanceof WalletConnectError || err instanceof OAuthEnrollmentError)) {
-      clearUpgradeConfirmCookie(res, txId, secureCookie);
+      if (err.status !== 403) {
+        clearUpgradeConfirmCookie(res, txId, secureCookie);
+        clearConsentSessionCookie(res, txId, secureCookie);
+      }
       return sendOAuthHtmlError(res, err.status, {
         title: 'Permission update could not be declined',
         message: err.message,
@@ -436,6 +459,14 @@ export function handleDeclineConfirmation(
 }
 
 export function checkAuthorizePopupOrigin(oauthIssuer: OAuthIssuer, req: Request, res: Response): boolean {
+  const secFetchSite = req.get('sec-fetch-site')?.trim().toLowerCase();
+  if (secFetchSite && secFetchSite !== 'same-origin') {
+    res.status(403).json({
+      error: 'invalid_origin',
+      error_description: 'Request Origin is not allowed.',
+    });
+    return false;
+  }
   const originHeader = req.headers.origin;
   if (!originHeader) return true;
   const expectedOrigin = new URL(resolveSafeBaseUrl(oauthIssuer, req)).origin;

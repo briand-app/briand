@@ -5,7 +5,7 @@ import { join } from 'node:path';
 import { after, describe, it } from 'node:test';
 import { FleetLedger } from './fleet-ledger.js';
 import { loadGatewayConfig } from './gateway-config.js';
-import { assertProductionGatewayConfig } from './gateway-main.js';
+import { assertProductionGatewayConfig, resolveGatewayShutdownTimeouts } from './gateway-main.js';
 import { loadOrCreateGatewaySigningKey } from './gateway-signing-key.js';
 import { normalizeUseBwrapOption } from './worker-sandbox.js';
 
@@ -110,5 +110,37 @@ describe('Gateway configuration', () => {
     assert.throws(() => assertProductionGatewayConfig(loadGatewayConfig(env), env), /BRIAND_CF_WORKERS_URL/);
     const withCloudflare = { ...env, BRIAND_CF_WORKERS_URL: 'http://workers.briand.internal' };
     assert.doesNotThrow(() => assertProductionGatewayConfig(loadGatewayConfig(withCloudflare), withCloudflare));
+  });
+
+  it('defaults shutdown drain to 8s when state sync is enabled so R2 flush finishes within DO stopDeadline, while remaining env-overridable', () => {
+    assert.deepEqual(
+      resolveGatewayShutdownTimeouts(
+        { cfWorkersControlUrl: 'http://workers.briand.internal', stateSyncUrl: 'http://state.briand.internal' },
+        {},
+      ),
+      { drainTimeoutMs: 8_000, idleTimeoutMs: 5_000 },
+    );
+    assert.deepEqual(
+      resolveGatewayShutdownTimeouts(
+        { cfWorkersControlUrl: '', stateSyncUrl: '' },
+        { ENBOX_STATE_SYNC_URL: 'http://state.briand.internal' },
+      ),
+      { drainTimeoutMs: 8_000, idleTimeoutMs: 5_000 },
+    );
+    assert.deepEqual(
+      resolveGatewayShutdownTimeouts(
+        { cfWorkersControlUrl: 'http://workers.briand.internal', stateSyncUrl: 'http://state.briand.internal' },
+        { ENBOX_SHUTDOWN_DRAIN_MS: '14000' },
+      ),
+      { drainTimeoutMs: 14_000, idleTimeoutMs: 5_000 },
+    );
+    assert.deepEqual(
+      resolveGatewayShutdownTimeouts({ cfWorkersControlUrl: 'http://workers.briand.internal', stateSyncUrl: '' }, {}),
+      { drainTimeoutMs: 25_000, idleTimeoutMs: 5_000 },
+    );
+    assert.deepEqual(resolveGatewayShutdownTimeouts({ cfWorkersControlUrl: '', stateSyncUrl: '' }, {}), {
+      drainTimeoutMs: 200_000,
+      idleTimeoutMs: 10_000,
+    });
   });
 });

@@ -1,6 +1,7 @@
 import type { BackgroundDataRecord } from '@briand/shared/background-data';
+import { FILES_PROTOCOL_URI } from '@briand/shared/files-protocol';
 import { captureReadablePaths, findModule } from '@briand/shared/module-directory';
-import { canonicalJson, isRecord, validRecordParent } from '@briand/shared/record-schema';
+import { canonicalJson, isRecord, protocolPaths, validRecordParent } from '@briand/shared/record-schema';
 import { fuseRecordRankings, summarizeRecordForEmbedding } from '@briand/shared/record-search-text';
 import {
   compareRecordsByTemporalSort,
@@ -55,9 +56,20 @@ export async function readConnectorRecords(
   }
   host.requireConnectorAccess(owner, origin, module, 'read');
   const item = (await host.capture.directory(owner, context)).find(entry => entry.bundle.definition.module === module);
-  const availablePaths = (item ? captureReadablePaths(item.bundle) : []).filter(
-    path => !isCrdtDeltaPath(module, path.path),
-  );
+  const rawReadablePaths = !item
+    ? []
+    : module === FILES_PROTOCOL_URI
+      ? // Companion fix for MCP `files/v1` search & fetch: expose read-only `file` JSON metadata only (never raw `file/content` bytes).
+        protocolPaths(item.bundle).filter(
+          path =>
+            path.path === 'file' &&
+            path.supported &&
+            path.encrypted &&
+            !path.role &&
+            path.dataFormats.includes('application/json'),
+        )
+      : captureReadablePaths(item.bundle);
+  const availablePaths = rawReadablePaths.filter(path => !isCrdtDeltaPath(module, path.path));
   const paths = availablePaths.filter(path => (input.path === '*' ? !path.parentPath : input.path === path.path));
   if (!paths.length) throw new JobExecutionError('MODULE_PATH_NOT_FOUND', 'This collection is unavailable.', false);
   const parentContextId = input.parentContextId;
@@ -116,7 +128,11 @@ export async function readConnectorRecords(
       }
     }
     host.requireConnectorAccess(owner, origin, module, 'read');
-    if (!foundRow || isCrdtDeltaPath(module, foundRow.path)) {
+    if (
+      !foundRow ||
+      isCrdtDeltaPath(module, foundRow.path) ||
+      (module === FILES_PROTOCOL_URI && foundRow.path !== 'file')
+    ) {
       throw new BackgroundJobError('Module record not found.', 'NOT_FOUND', 404);
     }
     const expectedVersion = options?.signVersion?.({
@@ -292,9 +308,16 @@ export async function readConnectorRecords(
         signal: options?.signal,
       });
       if (semHits.length > 0) {
-        const allRecords = semanticCandidates.map(c => c.record);
-        const lexicalRecords = semanticCandidates.filter(c => c.lexical).map(c => c.record);
-        const fused = fuseRecordRankings(lexicalRecords, semHits, allRecords, allRecords.length);
+        // Preserve ALL lexical matches across the full scan (including rows #151+ beyond the 150-row semantic cap)
+        // when fusing semantic hits with lexical results.
+        const existingLexical = sortCollectAll ? [...collectedForSort] : [...pageRecords, ...overflowQueue];
+        const allRecordsById = new Map<string, ReturnType<typeof toMcpRecordDto> & { expectedVersion?: string }>();
+        for (const rec of existingLexical) allRecordsById.set(rec.id, rec);
+        for (const cand of semanticCandidates) {
+          if (!allRecordsById.has(cand.record.id)) allRecordsById.set(cand.record.id, cand.record);
+        }
+        const allRecords = [...allRecordsById.values()];
+        const fused = fuseRecordRankings(existingLexical, semHits, allRecords, allRecords.length);
         if (sortCollectAll) {
           const seen = new Set(collectedForSort.map(r => r.id));
           for (const rec of fused) {

@@ -1,4 +1,4 @@
-import { lazy, Suspense, useCallback, useEffect, useState } from 'react';
+import { lazy, Suspense, useCallback, useEffect, useRef, useState } from 'react';
 import { ArrowRight, ExternalLink, Fingerprint, Globe, Lock, Palette, User, Wallet } from 'lucide-react';
 import {
   api,
@@ -23,6 +23,21 @@ import './settings.css';
 import { NodeStorageSection, WorkspaceSection } from './WorkspaceAndStorageSections';
 
 const UsagePanel = lazy(() => import('./UsagePanel'));
+
+function safeHttpUrl(raw: string | undefined): string | undefined {
+  if (!raw || typeof raw !== 'string') return undefined;
+  const trimmed = raw.trim();
+  if (!trimmed) return undefined;
+  try {
+    const parsed = new URL(trimmed);
+    if (parsed.protocol === 'http:' || parsed.protocol === 'https:') {
+      return parsed.href;
+    }
+  } catch {
+    return undefined;
+  }
+  return undefined;
+}
 
 export default function SettingsPage({
   connected,
@@ -73,25 +88,44 @@ export default function SettingsPage({
   const [fallbackEntitlements, setFallbackEntitlements] = useState<AccountEntitlementOverview | null>(null);
   const [loadingOverview, setLoadingOverview] = useState(false);
   const [overviewError, setOverviewError] = useState('');
+  const mountedRef = useRef(true);
+  const overviewGenRef = useRef(0);
+  const ownerRef = useRef(ownerDid);
+  ownerRef.current = ownerDid;
+
+  useEffect(() => {
+    mountedRef.current = true;
+    return () => {
+      mountedRef.current = false;
+      overviewGenRef.current++;
+    };
+  }, []);
 
   const loadOverview = useCallback(async () => {
+    const gen = ++overviewGenRef.current;
     if (!connected || !ownerDid || needsRenewal || tenantInactive) {
       setOverview(null);
       setFallbackEntitlements(null);
       setOverviewError('');
+      setLoadingOverview(false);
       return;
     }
     const expected = ownerDid;
+    const isCurrent = () =>
+      mountedRef.current &&
+      overviewGenRef.current === gen &&
+      ownerRef.current === expected &&
+      browserData.getSnapshot().did === expected;
     setLoadingOverview(true);
     setOverviewError('');
     try {
       const enbox = await browserData.localAccess(expected);
       await ensureInferenceSession(enbox);
-      if (browserData.getSnapshot().did !== expected) return;
+      if (!isCurrent()) return;
       try {
         const res = await api<AccountOverviewResponse>('/account/overview');
         if (!res?.accountId) throw new ApiError('Overview unavailable.', 404);
-        if (browserData.getSnapshot().did === expected) {
+        if (isCurrent()) {
           setOverview(res);
           setFallbackEntitlements(res.entitlements);
           setOverviewError('');
@@ -99,7 +133,7 @@ export default function SettingsPage({
       } catch (err) {
         if (err instanceof ApiError && err.status === 404) {
           const summary = await api<AccountEntitlementOverview>('/entitlements');
-          if (browserData.getSnapshot().did === expected) {
+          if (isCurrent()) {
             setOverview(null);
             setFallbackEntitlements(summary);
             setOverviewError('');
@@ -109,11 +143,11 @@ export default function SettingsPage({
         }
       }
     } catch (err) {
-      if (browserData.getSnapshot().did === expected) {
+      if (isCurrent()) {
         setOverviewError(errorText(err));
       }
     } finally {
-      if (browserData.getSnapshot().did === expected) {
+      if (isCurrent()) {
         setLoadingOverview(false);
       }
     }
@@ -125,6 +159,7 @@ export default function SettingsPage({
 
   const entitlements = overview?.entitlements ?? fallbackEntitlements;
   const walletCreditsHref = overview?.walletCreditsUrl || `${DEFAULT_WALLET_URL}/settings/credits`;
+  const safeWebsite = safeHttpUrl(profile?.data.website);
 
   return (
     <section className="page narrow" aria-label="Settings">
@@ -159,8 +194,8 @@ export default function SettingsPage({
                   {profile?.data.bio && <p className="field-hint">{profile.data.bio}</p>}
                   <div className="settings-profile-badges">
                     {profile?.data.location && <span className="pill muted">{profile.data.location}</span>}
-                    {profile?.data.website && (
-                      <a className="pill muted" href={profile.data.website} target="_blank" rel="noopener noreferrer">
+                    {safeWebsite && (
+                      <a className="pill muted" href={safeWebsite} target="_blank" rel="noopener noreferrer">
                         <Globe size={11} /> Website
                       </a>
                     )}

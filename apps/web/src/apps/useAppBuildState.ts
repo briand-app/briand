@@ -17,7 +17,7 @@ import {
 } from '../job-progress';
 import { errorText } from '../shared/ui';
 import { useBackgroundJobs } from '../use-background-jobs';
-import { useSharedApps } from '../workspace-stores';
+import { refreshSharedApps, useSharedApps } from '../workspace-stores';
 import { buildShareAppUrls, resolveShareableApp } from './ShareAppDialog';
 
 export type JobViewProps = { owner: string; jobs: BackgroundJob[]; reload: () => void };
@@ -138,17 +138,42 @@ export function useAppBuildState({
   // GET + SSE watcher across all mounted cards) so deleted drafts and published apps stay closed
   // across dialog closes, navigation, and reload.
   const sharedApps = useSharedApps(owner, Boolean(appId));
+  const appKey = appId ? `${owner}:${appId}` : undefined;
   const [deletedConfirmed, setDeletedConfirmed] = useState(false);
+  const [verifiedAppKey, setVerifiedAppKey] = useState<string | undefined>(undefined);
   useEffect(() => {
     setDeletedConfirmed(false);
+    setVerifiedAppKey(undefined);
   }, [owner, appId]);
   const liveAppRecord = appId ? sharedApps.apps.find(item => item.appId === appId) : undefined;
   const appsStateConfirmed = sharedApps.loaded && !sharedApps.accessRequired && !sharedApps.error;
   useEffect(() => {
-    if (!appsStateConfirmed || !appId) return;
-    setDeletedConfirmed(!liveAppRecord);
-  }, [appsStateConfirmed, appId, liveAppRecord]);
-  const confirmedDeleted = (appsStateConfirmed && !liveAppRecord) || deletedConfirmed;
+    if (!appId || !appKey || !appsStateConfirmed) return;
+    if (liveAppRecord) {
+      setVerifiedAppKey(appKey);
+      setDeletedConfirmed(false);
+      return;
+    }
+    if (verifiedAppKey === appKey) {
+      setDeletedConfirmed(true);
+      return;
+    }
+    // Never latch deletedConfirmed / call onAppDeleted from a pre-build apps cache snapshot:
+    // require a refreshSharedApps triggered AFTER this appId appeared to complete first.
+    let active = true;
+    void refreshSharedApps(owner, { markDirtyIfInFlight: true }).then(fresh => {
+      if (!active || !fresh || fresh.ownerDid !== owner) return;
+      if (fresh.accessRequired || fresh.error) return;
+      setVerifiedAppKey(appKey);
+      setDeletedConfirmed(!fresh.apps.some(item => item.appId === appId));
+    });
+    return () => {
+      active = false;
+    };
+  }, [owner, appId, appKey, appsStateConfirmed, liveAppRecord, verifiedAppKey]);
+  const confirmedDeleted = Boolean(
+    appKey && verifiedAppKey === appKey && ((appsStateConfirmed && !liveAppRecord) || deletedConfirmed),
+  );
   const confirmedUnpublished = Boolean(
     appsStateConfirmed &&
       liveAppRecord &&

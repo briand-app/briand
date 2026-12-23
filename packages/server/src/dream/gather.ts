@@ -123,9 +123,14 @@ async function gatherConversationsAndMessages(
       ...(typeof row.data.externalSource === 'string' ? { externalSource: row.data.externalSource } : {}),
     });
   }
-  // Process oldest unprocessed conversations first so advancing the watermark through the
-  // processed batch never leaps past older backlog conversations.
-  eligibleConversations.sort((a, b) => a.updatedAt.localeCompare(b.updatedAt) || a.id.localeCompare(b.id));
+  // Manual forced runs prioritize the most recently updated chats so `runNow` scans recent
+  // activity instead of the 20 oldest chats forever. Scheduled runs process oldest unprocessed
+  // conversations first so advancing the watermark never skips older backlog conversations.
+  if (force) {
+    eligibleConversations.sort((a, b) => b.updatedAt.localeCompare(a.updatedAt) || b.id.localeCompare(a.id));
+  } else {
+    eligibleConversations.sort((a, b) => a.updatedAt.localeCompare(b.updatedAt) || a.id.localeCompare(b.id));
+  }
   const selectedConversations = eligibleConversations.slice(0, MAX_DREAM_CONVERSATIONS);
   const selectedConvIds = new Set(selectedConversations.map(c => c.id));
 

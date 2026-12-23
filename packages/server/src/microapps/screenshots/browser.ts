@@ -103,21 +103,75 @@ export async function launchHeadlessChromium(timeoutMs: number, isTimedOut: () =
   }
 }
 
+interface DistHeaderRule {
+  pattern: string;
+  headers: Record<string, string>;
+}
+
+function parseDistHeaders(raw: string): DistHeaderRule[] {
+  const rules: DistHeaderRule[] = [];
+  let current: DistHeaderRule | undefined;
+  for (const rawLine of raw.split(/\r?\n/)) {
+    const trimmed = rawLine.trim();
+    if (!trimmed || trimmed.startsWith('#')) continue;
+    if (!/^\s/.test(rawLine)) {
+      current = { pattern: trimmed, headers: {} };
+      rules.push(current);
+      continue;
+    }
+    if (!current) continue;
+    const colon = trimmed.indexOf(':');
+    if (colon <= 0) continue;
+    const name = trimmed.slice(0, colon).trim();
+    const value = trimmed.slice(colon + 1).trim();
+    if (name && value) current.headers[name] = value;
+  }
+  return rules;
+}
+
+function matchesHeaderPattern(pattern: string, pathname: string): boolean {
+  if (pattern === '/*' || pattern === '*') return true;
+  if (pattern.endsWith('/*')) {
+    return pathname.startsWith(pattern.slice(0, -1));
+  }
+  return pathname === pattern;
+}
+
 export async function startDistServer(distDir: string): Promise<{ server: Server; baseUrl: string }> {
   const root = resolve(distDir);
+  let headerRules: DistHeaderRule[] = [];
+  try {
+    const rawHeaders = await readFile(resolve(root, '_headers'), 'utf8');
+    headerRules = parseDistHeaders(rawHeaders);
+  } catch {
+    // Gracefully omit custom headers when dist/_headers does not exist.
+  }
+
   const server = createServer(async (req, res) => {
     try {
       const reqUrl = new URL(req.url ?? '/', 'http://127.0.0.1');
-      const pathname = decodeURIComponent(reqUrl.pathname === '/' ? '/index.html' : reqUrl.pathname);
+      const rawPathname = decodeURIComponent(reqUrl.pathname);
+      const pathname = rawPathname === '/' ? '/index.html' : rawPathname;
       const targetPath = resolve(root, `.${pathname}`);
-      if (targetPath !== root && !targetPath.startsWith(`${root}${sep}`)) {
+      if (pathname === '/_headers' || (targetPath !== root && !targetPath.startsWith(`${root}${sep}`))) {
         res.writeHead(404, { Connection: 'close' });
         res.end();
         return;
       }
       const data = await readFile(targetPath);
       const contentType = MIME_BY_EXT[extname(targetPath).toLowerCase()] ?? 'application/octet-stream';
-      res.writeHead(200, { 'Content-Type': contentType, 'Cache-Control': 'no-store', Connection: 'close' });
+      const extraHeaders: Record<string, string> = {};
+      for (const rule of headerRules) {
+        if (matchesHeaderPattern(rule.pattern, rawPathname) || matchesHeaderPattern(rule.pattern, pathname)) {
+          Object.assign(extraHeaders, rule.headers);
+        }
+      }
+      res.writeHead(200, {
+        ...extraHeaders,
+        'Content-Type': contentType,
+        'Cache-Control': 'no-store',
+        Connection: 'close',
+      });
       res.end(data);
     } catch {
       res.writeHead(404, { Connection: 'close' });

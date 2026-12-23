@@ -6,18 +6,20 @@ import {
   type MemoryRecord,
   type MemorySlotConflict,
 } from '@briand/shared/memory';
-import { isRecord } from '@briand/shared/record-schema';
+import { canonicalJson, isRecord } from '@briand/shared/record-schema';
 import type { TraceUsage } from '@briand/shared/traces';
 import { parseGeneratedJson } from '../capture/index.js';
 import { InferenceError } from '../inference.js';
 import { withUsageScope } from '../usage-meter.js';
 import {
   PASS_B_SYSTEM,
+  backingRecordMatchesReconciliation,
   clampConfidence,
   clampSalience,
   extractNumbers,
   mergeUsage,
   normalizeText,
+  sha256,
   unionEvidence,
   validIsoDate,
 } from './helpers.js';
@@ -32,7 +34,7 @@ import {
 async function applyMerges(dream: DreamContext, rawMerges: unknown): Promise<void> {
   const { ledger, effectiveMode, traceId } = dream;
   const merges = Array.isArray(rawMerges) ? rawMerges : [];
-  for (const [idx, merge] of merges.slice(0, 12).entries()) {
+  for (const merge of merges.slice(0, 12)) {
     if (!isRecord(merge) || typeof merge.keepId !== 'string' || !Array.isArray(merge.mergeIds)) continue;
     const keep = ledger.activeById.get(merge.keepId);
     if (!keep) continue;
@@ -95,6 +97,14 @@ async function applyMerges(dream: DreamContext, rawMerges: unknown): Promise<voi
     const slotKey = normalizeSlotKey(merge.slotKey) ?? keep.slotKey;
     const salience = clampSalience(merge.salience);
 
+    const mergeHash = sha256(
+      canonicalJson({
+        keepId: keep.id,
+        mergeIds: mergeTargets.map(m => m.id).sort(),
+        content: normalizeText(mergedContent),
+      }),
+    ).slice(0, 16);
+
     const updated = await ledger.updateAndTrack(
       keep,
       {
@@ -105,7 +115,7 @@ async function applyMerges(dream: DreamContext, rawMerges: unknown): Promise<voi
         ...(mergedKeywords ? { keywords: mergedKeywords } : {}),
         ...(salience !== undefined ? { salience } : {}),
       },
-      `dream:${traceId}:merge-keep:${idx}:${keep.id}`,
+      `dream:${traceId}:merge-keep:${keep.id.slice(0, 24)}:${mergeHash}`,
     );
     if (!updated) continue;
 
@@ -113,7 +123,7 @@ async function applyMerges(dream: DreamContext, rawMerges: unknown): Promise<voi
       await ledger.archiveMemory(
         dup,
         { reason: 'merged', supersededById: keep.id },
-        `dream:${traceId}:merge-dup:${idx}:${dup.id}`,
+        `dream:${traceId}:merge-dup:${dup.id.slice(0, 24)}:${mergeHash}`,
       );
     }
     ledger.actions.push({
@@ -141,7 +151,7 @@ async function applyReconciliations(
   const recordSummaryMap = new Map(structuredSummaries.map(r => [r.recordId, r]));
   const reconciliations = Array.isArray(rawReconciliations) ? rawReconciliations : [];
 
-  for (const [idx, rec] of reconciliations.slice(0, 12).entries()) {
+  for (const rec of reconciliations.slice(0, 12)) {
     if (!isRecord(rec) || typeof rec.targetId !== 'string' || typeof rec.newContent !== 'string') continue;
     const target = ledger.activeById.get(rec.targetId);
     if (!target) continue;
@@ -156,30 +166,39 @@ async function applyReconciliations(
     if (!(await ledger.screenText(newContent))) continue;
 
     const backingRecord = typeof rec.recordId === 'string' ? recordSummaryMap.get(rec.recordId) : undefined;
+    const validBacking =
+      Boolean(backingRecord) && backingRecordMatchesReconciliation(target, newContent, backingRecord!, rec.protocol);
     const confidence = clampConfidence(rec.confidence, 0.7);
-    const isProtectedConstraint =
-      target.originClass === 'user' && target.status === 'confirmed' && target.kind === 'constraint';
-    // Anti-MINJA guard: never auto-overwrite user-confirmed constraints, and require verified structured-record backing + high confidence for auto-reconciliation.
+    const isProtectedRule =
+      target.originClass === 'user' &&
+      target.status === 'confirmed' &&
+      (target.kind === 'constraint' || target.kind === 'decision');
+    // Anti-MINJA guard: never auto-overwrite user-confirmed constraints or decisions, and require
+    // structured-record backing that actually corresponds to the target memory and replacement claim.
     const canAutoApply =
       effectiveMode === 'auto' &&
       target.status === 'confirmed' &&
       confidence >= 0.85 &&
-      Boolean(backingRecord) &&
-      !isProtectedConstraint;
+      validBacking &&
+      !isProtectedRule;
 
     const reason =
       typeof rec.reason === 'string' ? rec.reason.slice(0, 240) : 'Updated memory to match latest records.';
     const slotKey = normalizeSlotKey(rec.slotKey) ?? target.slotKey;
     const expiresAt = validIsoDate(rec.expiresAt);
-    const evidence: MemoryEvidence[] = backingRecord
-      ? [
-          {
-            recordId: backingRecord.recordId,
-            protocol: backingRecord.module,
-            excerpt: `${backingRecord.label}: ${backingRecord.title}`.slice(0, 300),
-          },
-        ]
-      : [];
+    const evidence: MemoryEvidence[] =
+      backingRecord && validBacking
+        ? [
+            {
+              recordId: backingRecord.recordId,
+              protocol: backingRecord.module,
+              excerpt: `${backingRecord.label}: ${backingRecord.title}`.slice(0, 300),
+            },
+          ]
+        : [];
+    const recHash = sha256(
+      canonicalJson({ targetId: target.id, content: normalizeText(newContent), slotKey: slotKey ?? null }),
+    ).slice(0, 16);
 
     if (canAutoApply) {
       const successor: Omit<MemoryRecord, 'id'> = {
@@ -200,11 +219,14 @@ async function applyReconciliations(
         createdAt: nowIso,
         updatedAt: nowIso,
       };
-      const created = await ledger.commitAndTrack(successor, `dream:${traceId}:reconcile-new:${idx}`);
+      const created = await ledger.commitAndTrack(
+        successor,
+        `dream:${traceId}:reconcile-new:${target.id.slice(0, 24)}:${recHash}`,
+      );
       await ledger.archiveMemory(
         target,
         { reason: 'reconciled', supersededById: created.recordId },
-        `dream:${traceId}:reconcile-old:${idx}:${target.id}`,
+        `dream:${traceId}:reconcile-old:${target.id.slice(0, 24)}:${recHash}`,
       );
       ledger.activeById.delete(target.id);
       ledger.actions.push({
@@ -233,7 +255,10 @@ async function applyReconciliations(
         createdAt: nowIso,
         updatedAt: nowIso,
       };
-      const created = await ledger.commitAndTrack(suggestion, `dream:${traceId}:reconcile-review:${idx}`);
+      const created = await ledger.commitAndTrack(
+        suggestion,
+        `dream:${traceId}:reconcile-review:${target.id.slice(0, 24)}:${recHash}`,
+      );
       ledger.actions.push({
         type: 'staged_review',
         memoryId: created.recordId,
@@ -250,18 +275,19 @@ async function applyReconciliations(
 async function applyArchivals(dream: DreamContext, rawArchivals: unknown): Promise<void> {
   const { ledger, effectiveMode, traceId } = dream;
   const archivals = Array.isArray(rawArchivals) ? rawArchivals : [];
-  for (const [idx, arch] of archivals.slice(0, 12).entries()) {
+  for (const arch of archivals.slice(0, 12)) {
     if (!isRecord(arch) || typeof arch.memoryId !== 'string') continue;
     const target = ledger.activeById.get(arch.memoryId);
     if (!target || target.status !== 'confirmed') continue;
-    // Never auto-archive decisions or constraints via LLM archival suggestion.
-    if (target.kind === 'decision' || target.kind === 'constraint') continue;
+    // Never auto-archive decisions, constraints, or core profile facts via LLM archival suggestion.
+    if (target.kind === 'decision' || target.kind === 'constraint' || target.category === 'profile') continue;
     const reason = typeof arch.reason === 'string' ? arch.reason.slice(0, 240) : 'Temporary fact is no longer current.';
     if (effectiveMode === 'auto') {
+      const archHash = sha256(canonicalJson({ memoryId: target.id, reason: 'expired' })).slice(0, 16);
       const archived = await ledger.archiveMemory(
         target,
         { reason: 'expired' },
-        `dream:${traceId}:archive:${idx}:${target.id}`,
+        `dream:${traceId}:archive:${target.id.slice(0, 24)}:${archHash}`,
       );
       if (!archived) continue;
       ledger.actions.push({

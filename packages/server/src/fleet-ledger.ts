@@ -1,5 +1,5 @@
 import type { DatabaseSync, StatementSync } from 'node:sqlite';
-import { randomUUID } from 'node:crypto';
+import { createHash, randomUUID } from 'node:crypto';
 import type { EnclaveAttestationDocument } from '@briand/shared/enclave-attestation';
 import { DEFAULT_WORKER_MACHINE_SPEC, type WorkerMachineSpec } from './machine-provisioner.js';
 import { openSecureSqliteDatabase } from './sqlite.js';
@@ -192,7 +192,7 @@ export class FleetLedger {
     }
     const tier = defaults.tier ?? this.defaultTier;
     const nowIso = this.isoNow();
-    const shortHash = Buffer.from(accountId).toString('hex').slice(0, 12);
+    const shortHash = createHash('sha256').update(accountId).digest('hex').slice(0, 12);
     const machineId = defaults.machineId ?? `cf-wkr-${shortHash}`;
     const volumeId = defaults.volumeId ?? `vol_${shortHash}`;
     const region = defaults.region ?? 'iad';

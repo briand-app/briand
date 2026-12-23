@@ -167,4 +167,79 @@ describe('cf-state-sync encrypted R2 snapshots', () => {
       await rm(dir, { recursive: true, force: true });
     }
   });
+
+  it('serializes concurrent flushNow calls without 412 self-fencing and re-enqueues mid-backup writes', async () => {
+    const dir = await mkdtemp(join(tmpdir(), 'briand-sync-concurrent-'));
+    let currentEtag = '"etag-0"';
+    let inFlightPuts = 0;
+    let maxConcurrentPuts = 0;
+    let putCount = 0;
+    let midBackupMutated = false;
+    const errors: unknown[] = [];
+
+    const scheduler = new StateSyncScheduler({
+      dir,
+      url: 'http://state.briand.internal/snapshot',
+      secretKey: 'concurrent-flush-secret-key-32-bytes-min!',
+      context: 'concurrent-test',
+      initialEtag: currentEtag,
+      debounceMs: 50,
+      pollIntervalMs: 5000,
+      onError: err => errors.push(err),
+      fetchImpl: async (_input, init) => {
+        if ((init?.method ?? 'GET').toUpperCase() === 'PUT') {
+          inFlightPuts += 1;
+          maxConcurrentPuts = Math.max(maxConcurrentPuts, inFlightPuts);
+          const ifMatch = new Headers(init?.headers).get('if-match');
+          await new Promise(resolve => setTimeout(resolve, 40));
+          // Simulate a concurrent write on disk during the first PUT so mid-backup mutation is detected.
+          if (!midBackupMutated && putCount === 0) {
+            midBackupMutated = true;
+            writeFileSync(join(dir, 'mid-backup.json'), '{"written":"during-put-1"}');
+          }
+          inFlightPuts -= 1;
+          if (ifMatch !== currentEtag) {
+            return new Response('Precondition Failed', { status: 412 });
+          }
+          putCount += 1;
+          currentEtag = `"etag-${putCount}"`;
+          return new Response('ok', { status: 200, headers: { ETag: currentEtag } });
+        }
+        return new Response('ok', { status: 200 });
+      },
+    });
+    try {
+      writeFileSync(join(dir, 'state.json'), '{"v":1}');
+      // Fire 3 concurrent flushNow() calls at the same instant; none may overlap or hit 412.
+      await Promise.all([scheduler.flushNow(), scheduler.flushNow(), scheduler.flushNow()]);
+      assert.equal(maxConcurrentPuts, 1, 'R2 PUTs must never overlap');
+      assert.equal(putCount, 3);
+      assert.equal(errors.length, 0);
+
+      // Now verify a single flushNow() that suffers a mid-backup mutation automatically re-enqueues a follow-up backup.
+      midBackupMutated = false;
+      const beforeSingle = putCount;
+      let mutatedOnSingle = false;
+      const origWrite = () => {
+        if (!mutatedOnSingle) {
+          mutatedOnSingle = true;
+          writeFileSync(join(dir, 'late-write.json'), '{"v":999,"extra":"longer-content"}');
+        }
+      };
+      // Trigger mutation right after starting a single flushNow().
+      const p = scheduler.flushNow();
+      setTimeout(origWrite, 15);
+      await p;
+      const deadline = performance.now() + 2_000;
+      while (putCount < beforeSingle + 2 && performance.now() < deadline) {
+        await new Promise(resolve => setTimeout(resolve, 15));
+      }
+      assert.equal(maxConcurrentPuts, 1, 'follow-up backup must remain serialized');
+      assert.ok(putCount >= beforeSingle + 2, 'mid-backup write must trigger a follow-up backup');
+      assert.equal(errors.length, 0);
+    } finally {
+      scheduler.stop();
+      await rm(dir, { recursive: true, force: true });
+    }
+  });
 });

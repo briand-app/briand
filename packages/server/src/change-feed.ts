@@ -67,31 +67,46 @@ export class ChangeFeed {
 
   /** Streams changes for `owner` until the client leaves, loses access, or the Gateway stops. */
   open(owner: string, res: Response, stillAuthorized: () => Promise<boolean>): boolean {
-    if (this.closed || this.count >= MAX_STREAMS) return false;
+    if (this.closed || this.count >= MAX_STREAMS || res.closed || res.destroyed || res.writableEnded) return false;
     res.writeHead(200, {
       'Content-Type': 'text/event-stream; charset=utf-8',
       'Cache-Control': 'no-cache, no-transform',
       'X-Accel-Buffering': 'no',
     });
     let beats = 0;
+    const heartbeat = setInterval(() => {
+      this.write(stream, ': ping\n\n');
+      if (++beats % REAUTHORIZE_EVERY_BEATS === 0) {
+        void stillAuthorized().then(
+          ok => {
+            if (!ok) {
+              this.remove(stream);
+              res.end();
+            }
+          },
+          () => {
+            this.remove(stream);
+            res.end();
+          },
+        );
+      }
+    }, HEARTBEAT_MS);
+    heartbeat.unref?.();
     const stream: Stream = {
       owner,
       res,
-      heartbeat: setInterval(() => {
-        this.write(stream, ': ping\n\n');
-        if (++beats % REAUTHORIZE_EVERY_BEATS === 0) {
-          void stillAuthorized().then(
-            ok => {
-              if (!ok) res.end();
-            },
-            () => res.end(),
-          );
-        }
-      }, HEARTBEAT_MS),
+      heartbeat,
     };
     let owned = this.streams.get(owner);
+    if (owned && owned.size >= MAX_STREAMS_PER_OWNER) {
+      const oldest = owned.values().next().value;
+      if (oldest) {
+        this.remove(oldest);
+        oldest.res.destroy();
+      }
+      owned = this.streams.get(owner);
+    }
     if (!owned) this.streams.set(owner, (owned = new Set()));
-    if (owned.size >= MAX_STREAMS_PER_OWNER) owned.values().next().value?.res.end();
     owned.add(stream);
     this.count++;
     res.on('close', () => this.remove(stream));
@@ -103,7 +118,12 @@ export class ChangeFeed {
   /** Ends every stream; called when the Gateway shuts down so it can drain. */
   close(): void {
     this.closed = true;
-    for (const owned of this.streams.values()) for (const stream of owned) stream.res.end();
+    for (const owned of [...this.streams.values()]) {
+      for (const stream of [...owned]) {
+        this.remove(stream);
+        stream.res.end();
+      }
+    }
   }
 
   private flush(owner: string): void {
@@ -120,14 +140,18 @@ export class ChangeFeed {
       }
       let frame = `event: change\ndata: ${JSON.stringify({ ...detail, topic })}\n\n`;
       if (frame.length > MAX_EVENT_BYTES) frame = `event: change\ndata: ${JSON.stringify({ topic })}\n\n`;
-      for (const stream of streams) this.write(stream, frame);
+      for (const stream of [...streams]) this.write(stream, frame);
     }
   }
 
   private write(stream: Stream, frame: string): void {
-    if (stream.res.writableEnded) return;
+    if (stream.res.writableEnded || stream.res.destroyed || stream.res.closed) {
+      this.remove(stream);
+      return;
+    }
     if (stream.res.writableLength > MAX_BUFFERED_BYTES) {
-      stream.res.end();
+      this.remove(stream);
+      stream.res.destroy();
       return;
     }
     stream.res.write(frame);

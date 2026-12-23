@@ -71,7 +71,18 @@ export async function startVoiceMonitor(options: VoiceMonitorOptions): Promise<V
   let modeGen = 0;
   let segmentStartedAt = 0;
   let segmentPeakRms = 0;
-  let committing = false;
+  let commitGen: number | null = null;
+  let commitAbort: AbortController | null = null;
+  const isCommitting = () => commitGen !== null && commitGen === modeGen;
+  const abortCommit = () => {
+    commitAbort?.abort();
+    commitAbort = null;
+    commitGen = null;
+  };
+  const bumpModeGen = () => {
+    modeGen++;
+    abortCommit();
+  };
 
   // VAD tracking state
   let noiseFloor = 0.005;
@@ -92,7 +103,7 @@ export async function startVoiceMonitor(options: VoiceMonitorOptions): Promise<V
     ? new LiveSpeechTranscriber({
         transcribe: options.transcribeStream,
         onPartial: text => {
-          if (disposed || mode !== 'listening' || committing) return;
+          if (disposed || mode !== 'listening' || isCommitting()) return;
           if (speechDetected || !handsFree) options.onPartialTranscript?.(text);
         },
       })
@@ -162,9 +173,12 @@ export async function startVoiceMonitor(options: VoiceMonitorOptions): Promise<V
   };
 
   const commitSegment = async (allowManualShort = false): Promise<void> => {
-    if (disposed || committing || !activeSegment) return;
-    committing = true;
+    if (disposed || isCommitting() || !activeSegment) return;
     const genAtStart = modeGen;
+    commitGen = genAtStart;
+    const controller = new AbortController();
+    commitAbort?.abort();
+    commitAbort = controller;
     const { recorder: active, chunks: segmentChunks } = activeSegment;
     const elapsedMs = Date.now() - segmentStartedAt;
     const peak = segmentPeakRms;
@@ -190,12 +204,14 @@ export async function startVoiceMonitor(options: VoiceMonitorOptions): Promise<V
           if (active.state !== 'inactive') active.stop();
         } catch {}
         options.onFinalizing?.();
-        const transcript = (await liveTranscriber.finalize()).trim();
+        const transcript = (await liveTranscriber.finalize(controller.signal)).trim();
+        if (disposed || genAtStart !== modeGen || controller.signal.aborted) return;
         resetLiveBuffers();
-        if (disposed || genAtStart !== modeGen) return;
         if (!transcript) {
           if (!allowManualShort) {
             if (!muted) {
+              if (commitGen === genAtStart) commitGen = null;
+              if (commitAbort === controller) commitAbort = null;
               mode = 'listening';
               startRecorderSegment();
               options.onSpeechDiscard?.();
@@ -217,15 +233,17 @@ export async function startVoiceMonitor(options: VoiceMonitorOptions): Promise<V
         'Audio capture failed. Please try again.',
         STOP_RECORDER_TIMEOUT_MS,
       );
-      if (disposed || genAtStart !== modeGen) return;
+      if (disposed || genAtStart !== modeGen || controller.signal.aborted) return;
       const fallbackFormat = formatFromMimeType(blob.type || active.mimeType || chosenMime || '');
       const captured = await normalizeAudioBlob(blob, fallbackFormat, elapsedMs, peak, hadFrames);
-      if (disposed || genAtStart !== modeGen) return;
+      if (disposed || genAtStart !== modeGen || controller.signal.aborted) return;
       options.onUtterance(captured);
     } catch (error) {
-      if (disposed || genAtStart !== modeGen) return;
+      if (disposed || genAtStart !== modeGen || controller.signal.aborted) return;
       if (error instanceof VoiceCaptureError && error.code === 'empty-audio' && !allowManualShort) {
         if (!muted) {
+          if (commitGen === genAtStart) commitGen = null;
+          if (commitAbort === controller) commitAbort = null;
           mode = 'listening';
           startRecorderSegment();
           options.onSpeechDiscard?.();
@@ -238,7 +256,8 @@ export async function startVoiceMonitor(options: VoiceMonitorOptions): Promise<V
         );
       }
     } finally {
-      committing = false;
+      if (commitAbort === controller) commitAbort = null;
+      if (commitGen === genAtStart) commitGen = null;
     }
   };
 
@@ -251,7 +270,7 @@ export async function startVoiceMonitor(options: VoiceMonitorOptions): Promise<V
     ...(liveTranscriber
       ? {
           onPcm16k: (pcm16k: Float32Array) => {
-            if (disposed || muted || mode !== 'listening' || committing) return;
+            if (disposed || muted || mode !== 'listening' || isCommitting()) return;
             if (!handsFree) {
               liveTranscriber.pushSamples(pcm16k, true);
             } else if (!speechDetected) {
@@ -271,7 +290,7 @@ export async function startVoiceMonitor(options: VoiceMonitorOptions): Promise<V
       options.onLevel?.(visualLevel);
       if (muted) return;
 
-      if (mode === 'listening' && activeSegment && !committing) {
+      if (mode === 'listening' && activeSegment && !isCommitting()) {
         if (effectiveRms > segmentPeakRms) segmentPeakRms = effectiveRms;
 
         if (!handsFree && now - segmentStartedAt >= MANUAL_MAX_TURN_MS) {
@@ -347,7 +366,7 @@ export async function startVoiceMonitor(options: VoiceMonitorOptions): Promise<V
     if (disposed) return;
     if (document.visibilityState === 'hidden') {
       if (mode === 'listening') void stopRecorderSilently();
-    } else if (mode === 'listening' && !muted && !activeSegment && !committing) {
+    } else if (mode === 'listening' && !muted && !activeSegment && !isCommitting()) {
       startRecorderSegment();
     }
   };
@@ -365,7 +384,7 @@ export async function startVoiceMonitor(options: VoiceMonitorOptions): Promise<V
       } else if (mode === nextMode && (nextMode !== 'listening' || activeSegment)) {
         return;
       }
-      modeGen++;
+      bumpModeGen();
       mode = nextMode;
       bargeInCandidateSince = 0;
       if (nextMode === 'listening') {
@@ -376,7 +395,7 @@ export async function startVoiceMonitor(options: VoiceMonitorOptions): Promise<V
     },
     setMuted(nextMuted) {
       if (disposed || muted === nextMuted) return;
-      modeGen++;
+      bumpModeGen();
       muted = nextMuted;
       applyTrackMute();
       bargeInCandidateSince = 0;
@@ -403,7 +422,7 @@ export async function startVoiceMonitor(options: VoiceMonitorOptions): Promise<V
     dispose() {
       if (disposed) return;
       disposed = true;
-      modeGen++;
+      bumpModeGen();
       if (typeof document !== 'undefined') {
         document.removeEventListener('visibilitychange', onVisibilityChange);
       }

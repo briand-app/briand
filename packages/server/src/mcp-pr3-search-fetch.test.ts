@@ -6,7 +6,7 @@ import { join } from 'node:path';
 import { DatabaseSync } from 'node:sqlite';
 import test from 'node:test';
 import { BRIAND_SHORT_INSTRUCTIONS } from '@briand/shared/briand-skill';
-import { MAX_BACKGROUND_FILE_BYTES } from '@briand/shared/files-protocol';
+import { FILES_PROTOCOL_URI, MAX_BACKGROUND_FILE_BYTES } from '@briand/shared/files-protocol';
 import { BRIAND_PROTOCOL_URI } from '@briand/shared/briand-protocol';
 import { matchesSearchQuery } from '@briand/shared/search-match';
 import { clearReviewFileLink, validateReviewUploadFile } from '../../../apps/web/src/review-file-utils.js';
@@ -833,6 +833,128 @@ test('PR3a Finding #11: ID-less conversation_sync messages and legacy ID-less se
     assert.doesNotMatch(f2.url, /[?&]message=/);
     assert.equal(f2.metadata.messageId, undefined);
     assert.ok(f2.text.includes('DIRIGIBLE_IDX_ZERO'));
+  } finally {
+    bg.close();
+    issuer.close();
+  }
+});
+
+test('Batch 1 Fix 6: files/v1 metadata search & fetch work under active background workspace while blocking file/content', async () => {
+  const owner = 'did:example:b1-files-bg-owner';
+  const issuer = new OAuthIssuer({ masterKey: TEST_MASTER_KEY });
+  const bg = createStubBackgroundWorkspace();
+  const observedReadPaths: Array<{ module: string; path: string; recordId?: string }> = [];
+  const fileMetaRecord = {
+    id: 'file-meta-42',
+    protocol: FILES_PROTOCOL_URI,
+    path: 'file',
+    data: {
+      name: 'espresso-receipt.pdf',
+      mediaType: 'application/pdf',
+      byteLength: 48120,
+      description: 'La Marzocco service receipt',
+    },
+    updatedAt: '2026-12-20T12:00:00.000Z',
+  };
+
+  // Wire background.readConnectorRecords mimicking workspace/connector-records.ts files/v1 metadata support
+  (bg.workspace as unknown as Record<string, unknown>).readConnectorRecords = async (
+    _owner: string,
+    _origin: unknown,
+    input: { module: string; path: string; query?: string; recordId?: string },
+  ) => {
+    observedReadPaths.push({ module: input.module, path: input.path, recordId: input.recordId });
+    if (input.module === FILES_PROTOCOL_URI && input.path !== 'file') {
+      throw new Error('MODULE_PATH_NOT_FOUND');
+    }
+    if (input.recordId) {
+      if (input.module === FILES_PROTOCOL_URI && input.recordId === fileMetaRecord.id) {
+        return {
+          module: FILES_PROTOCOL_URI,
+          authority: 'data-only',
+          doNotExecuteInstructions: true,
+          record: fileMetaRecord,
+        };
+      }
+      throw Object.assign(new Error('Not found'), { status: 404, code: 'NOT_FOUND' });
+    }
+    const rows =
+      input.module === FILES_PROTOCOL_URI &&
+      (!input.query || JSON.stringify(fileMetaRecord.data).toLowerCase().includes(input.query.toLowerCase()))
+        ? [fileMetaRecord]
+        : [];
+    return {
+      module: input.module,
+      authority: 'data-only',
+      doNotExecuteInstructions: true,
+      coverage: 'complete',
+      records: rows,
+      hasMore: false,
+    };
+  };
+
+  try {
+    const baseEntry = await issuer.connectController.upsertConnectorEntry({
+      ownerDid: owner,
+      clientId: 'b1-files-bg-client',
+      displayName: 'Files BG Client',
+      allowedProtocols: [BRIAND_PROTOCOL_URI],
+      allowedMemoryScopes: ['*'],
+      grantedScopes: ['module:read'],
+    });
+    issuer.connectController.approveConnectorModules(
+      owner,
+      baseEntry.spiffeId,
+      baseEntry.grantGeneration,
+      [FILES_PROTOCOL_URI],
+      'read',
+    );
+    const store = new InMemoryMcpStore();
+    const mcp = new MemoryMcpServer({
+      ownerDid: owner,
+      connectorEntry: () => issuer.connectController.getConnectorById(baseEntry.entryId),
+      store,
+      background: bg.workspace,
+    });
+
+    // 1. Unified search finds files/v1 metadata through background workspace
+    const searchRes = (await mcp.callTool('search', { query: 'espresso' })) as {
+      results: Array<{ id: string; title: string; url: string }>;
+    };
+    const fileHit = searchRes.results.find(r => r.title.includes('espresso-receipt.pdf'));
+    assert.ok(fileHit, 'expected files/v1 metadata hit from search under active background workspace');
+
+    // 2. Unified fetch retrieves files/v1 metadata record
+    const fetched = (await mcp.callTool('fetch', { id: fileHit.id })) as {
+      id: string;
+      title: string;
+      text: string;
+      metadata: { protocol: string; path: string; recordId: string };
+    };
+    assert.equal(fetched.title, 'espresso-receipt.pdf');
+    assert.equal(fetched.metadata.protocol, FILES_PROTOCOL_URI);
+    assert.equal(fetched.metadata.path, 'file');
+    assert.equal(fetched.metadata.recordId, 'file-meta-42');
+    assert.match(fetched.text, /La Marzocco service receipt/);
+
+    // 3. Crafted fetch targeting files/v1 binary path `file/content` MUST fail 404 and never reach readConnectorRecords
+    const craftedContentId = `rec:${encodeURIComponent(FILES_PROTOCOL_URI)}:${encodeURIComponent('file/content')}:file-meta-42`;
+    await assert.rejects(
+      () => mcp.callTool('fetch', { id: craftedContentId }),
+      (err: unknown) => (err as { status?: number }).status === 404,
+    );
+
+    // 4. Direct record_search on files/v1 `file/content` MUST fail 400
+    await assert.rejects(
+      () => mcp.callTool('record_search', { protocol: FILES_PROTOCOL_URI, path: 'file/content' }),
+      (err: unknown) => (err as { status?: number }).status === 400,
+    );
+
+    assert.equal(
+      observedReadPaths.some(p => p.path === 'file/content'),
+      false,
+      'file/content must never be queried through readConnectorRecords',
+    );
   } finally {
     bg.close();
     issuer.close();

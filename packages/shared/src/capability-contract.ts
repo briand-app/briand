@@ -55,16 +55,27 @@ export async function ownerDidHash(ownerDid: string): Promise<string> {
   return sha256Hex(ownerDid);
 }
 
+const SPIFFE_ACTOR_ID_PATTERN = new RegExp(
+  `^spiffe://${SPIFFE_TRUST_DOMAIN.replace(/\./g, '\\.')}/owner/([a-f0-9]{6,64})/(worker|coordinator|connector)/([a-zA-Z0-9][a-zA-Z0-9._-]{0,63})$`,
+);
+
 export function validateSpiffeActorProvenance(value: unknown): { valid: boolean; reason?: string } {
   if (!value || typeof value !== 'object' || Array.isArray(value)) {
     return { valid: false, reason: 'Provenance must be an object.' };
   }
   const prov = value as Partial<SpiffeActorProvenance>;
-  if (typeof prov.spiffeId !== 'string' || !prov.spiffeId.startsWith(`spiffe://${SPIFFE_TRUST_DOMAIN}/owner/`)) {
-    return { valid: false, reason: `Provenance spiffeId must belong to trust domain "${SPIFFE_TRUST_DOMAIN}".` };
+  const match = typeof prov.spiffeId === 'string' ? SPIFFE_ACTOR_ID_PATTERN.exec(prov.spiffeId) : null;
+  if (!match || match[3].includes('..')) {
+    return {
+      valid: false,
+      reason: `Provenance spiffeId must be a valid actor ID in trust domain "${SPIFFE_TRUST_DOMAIN}".`,
+    };
   }
   if (!(WORKLOAD_KINDS as readonly string[]).includes(String(prov.workloadKind))) {
     return { valid: false, reason: 'Invalid provenance workloadKind.' };
+  }
+  if (match[2] !== prov.workloadKind) {
+    return { valid: false, reason: 'Provenance spiffeId workload segment must match workloadKind.' };
   }
   if (!(ACTOR_ORIGIN_CLASSES as readonly string[]).includes(String(prov.originClass))) {
     return { valid: false, reason: 'Invalid provenance originClass.' };

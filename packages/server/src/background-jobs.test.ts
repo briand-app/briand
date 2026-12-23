@@ -128,24 +128,40 @@ test('cancel invalidates running effects immediately; waits and errors persist a
   }
 });
 
-test('completion and downstream work commit atomically, and conflicting follow-ups roll back completion', async () => {
+test('completion and downstream work commit atomically, and conflicting follow-ups roll back completion without emitting change events', async () => {
   const f = await fixture();
   try {
     const first = f.ledger.enqueue(request('capture'));
     const lease = f.ledger.claim(5000)!;
     const { ownerDid: _, ...followup } = request('capture');
-    assert.throws(
-      () => f.ledger.complete(lease, { saved: true }, [{ ...followup, kind: 'memory.propose' }]),
-      /different work/,
-    );
-    assert.equal(f.ledger.get(alice, first.id).status, 'running');
-    f.ledger.complete(lease, { saved: true }, [
-      { ...followup, idempotencyKey: 'after-capture', kind: 'memory.propose' },
-    ]);
-    assert.equal(f.ledger.get(alice, first.id).status, 'succeeded');
-    const next = f.ledger.claim(5000)!;
-    assert.equal(next.job.kind, 'memory.propose');
-    assert.equal(f.ledger.list(alice).length, 2);
+    const emitted: Array<{ owner: string; id?: string; statusSeen: string }> = [];
+    const unsubscribe = f.ledger.changes.add((owner, id) => {
+      emitted.push({ owner, id, statusSeen: id ? f.ledger.get(owner, id).status : 'none' });
+    });
+    try {
+      assert.throws(
+        () => f.ledger.complete(lease, { saved: true }, [{ ...followup, kind: 'memory.propose' }]),
+        /different work/,
+      );
+      assert.equal(f.ledger.get(alice, first.id).status, 'running');
+      assert.equal(emitted.length, 0, 'rolled-back transaction must discard buffered change notifications');
+
+      f.ledger.complete(lease, { saved: true }, [
+        { ...followup, idempotencyKey: 'after-capture', kind: 'memory.propose' },
+      ]);
+      assert.equal(f.ledger.get(alice, first.id).status, 'succeeded');
+      assert.ok(emitted.length >= 2, 'committed transaction emits buffered change notifications');
+      assert.equal(
+        emitted.find(entry => entry.id === first.id)?.statusSeen,
+        'succeeded',
+        'listeners only observe committed state after COMMIT',
+      );
+      const next = f.ledger.claim(5000)!;
+      assert.equal(next.job.kind, 'memory.propose');
+      assert.equal(f.ledger.list(alice).length, 2);
+    } finally {
+      unsubscribe();
+    }
   } finally {
     await f.close();
   }

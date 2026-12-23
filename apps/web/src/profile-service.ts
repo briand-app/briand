@@ -358,19 +358,35 @@ function extractMaterializedImage(
   return { blob, recordId: entry.record.id, format };
 }
 
-function sanitizeProfileJson(raw: unknown): ProfileData {
+function sanitizeHttpUrl(raw: unknown): string | undefined {
+  if (typeof raw !== 'string') return undefined;
+  const trimmed = raw.trim();
+  if (!trimmed || trimmed.length > 500) return undefined;
+  try {
+    const parsed = new URL(trimmed);
+    if ((parsed.protocol !== 'http:' && parsed.protocol !== 'https:') || !parsed.hostname) {
+      return undefined;
+    }
+    return trimmed;
+  } catch {
+    return undefined;
+  }
+}
+
+export function sanitizeProfileJson(raw: unknown): ProfileData {
   if (!raw || typeof raw !== 'object' || Array.isArray(raw)) {
     return { displayName: '' };
   }
   const obj = raw as Record<string, unknown>;
   const str = (key: string): string | undefined =>
     typeof obj[key] === 'string' && (obj[key] as string).trim() ? (obj[key] as string).trim() : undefined;
+  const website = sanitizeHttpUrl(obj.website);
   return {
     displayName: typeof obj.displayName === 'string' ? obj.displayName.trim() : '',
     ...(str('bio') ? { bio: str('bio') } : {}),
     ...(str('tagline') ? { tagline: str('tagline') } : {}),
     ...(str('location') ? { location: str('location') } : {}),
-    ...(str('website') ? { website: str('website') } : {}),
+    ...(website ? { website } : {}),
     ...(str('pronouns') ? { pronouns: str('pronouns') } : {}),
   };
 }
@@ -400,10 +416,11 @@ function buildUserProfile(
   for (const item of linkEntries) {
     if (contextId && item.record.contextId && !item.record.contextId.startsWith(contextId)) continue;
     const val = item.value;
-    if (typeof val?.url === 'string' && typeof val?.title === 'string') {
+    const safeUrl = sanitizeHttpUrl(val?.url);
+    if (safeUrl && typeof val?.title === 'string') {
       links.push({
         recordId: item.record.id,
-        url: val.url,
+        url: safeUrl,
         title: val.title,
         ...(typeof val.icon === 'string' ? { icon: val.icon } : {}),
         ...(typeof val.sortOrder === 'number' ? { sortOrder: val.sortOrder } : {}),

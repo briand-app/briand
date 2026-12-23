@@ -17,14 +17,7 @@ export async function restoreDreamMemory(
   if (!cleanId || cleanId.length > 200) {
     throw new JobExecutionError('INVALID_MEMORY_ID', 'Choose a valid memory to restore.', false);
   }
-  const allRows =
-    (
-      await workspace.data(ownerDid, {
-        operation: 'query',
-        module: BRIAND_PROTOCOL_URI,
-        path: 'memory',
-      })
-    ).records ?? [];
+  const allRows = await workspace.capture.records(ownerDid, BRIAND_PROTOCOL_URI, 'memory');
   const found = allRows.find(row => row.id === cleanId);
   if (!found) {
     throw new JobExecutionError('MEMORY_NOT_FOUND', 'That memory could not be found.', false);

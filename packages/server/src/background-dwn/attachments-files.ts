@@ -1,6 +1,6 @@
 import { createHash } from 'node:crypto';
 import { DwnInterface } from '@enbox/agent';
-import type { Enbox } from '@enbox/api';
+import { DwnResponseError, type Enbox } from '@enbox/api';
 import {
   attachmentFilename,
   isTextAttachment,
@@ -33,9 +33,15 @@ export async function readAttachment(
       403,
     );
   }
-  const record = await enbox
-    .using(BriandProtocol)
-    .records.read('attachment', { from: enbox.connectedDid, filter: { recordId: op.recordId } });
+  let record;
+  try {
+    record = await enbox
+      .using(BriandProtocol)
+      .records.read('attachment', { from: enbox.connectedDid, filter: { recordId: op.recordId } });
+  } catch (error) {
+    if (error instanceof DwnResponseError) throw remoteError(error.status.code);
+    throw error;
+  }
   if (!record) throw new BackgroundDwnError('Attachment not found.', 'ATTACHMENT_NOT_FOUND', 404);
   const file = await record.value();
   const base = { filename: file.filename ?? 'Attachment', mimeType: file.mimeType, size: file.blob.size };
@@ -211,9 +217,19 @@ export async function handleWriteOrPromoteFile(
         403,
       );
     }
-    const record = await enbox
-      .using(BriandProtocol)
-      .records.read('attachment', { from: enbox.connectedDid, filter: { recordId: op.attachmentRecordId } });
+    let record;
+    try {
+      record = await enbox
+        .using(BriandProtocol)
+        .records.read('attachment', { from: enbox.connectedDid, filter: { recordId: op.attachmentRecordId } });
+    } catch (error) {
+      if (error instanceof DwnResponseError) {
+        const mapped = remoteError(error.status.code);
+        if ((mapped as { refused?: boolean }).refused) Object.assign(mapped, { unsent: true });
+        throw mapped;
+      }
+      throw error;
+    }
     if (!record) throw new BackgroundDwnError('Attachment not found.', 'ATTACHMENT_NOT_FOUND', 404);
     const att = await record.value();
     name = attachmentFilename(op.name || att.filename || 'file');
@@ -369,10 +385,13 @@ export async function readPortableFile(
     from: enbox.connectedDid,
     filter: { recordId: op.recordId, module: FILES_PROTOCOL_URI, modulePath: 'file' },
   });
-  if (fileRead.status.code === 404 || !fileRead.record) {
+  if (fileRead.status.code === 404) {
     throw new BackgroundDwnError('File not found.', 'FILE_NOT_FOUND', 404);
   }
   if (fileRead.status.code !== 200) throw remoteError(fileRead.status.code);
+  if (!fileRead.record) {
+    throw new BackgroundDwnError('File not found.', 'FILE_NOT_FOUND', 404);
+  }
   const meta = await fileRead.record.data.json();
   if (!isRecord(meta) || typeof meta.name !== 'string' || typeof meta.mediaType !== 'string') {
     throw new BackgroundDwnError('Stored file metadata is invalid.', 'INVALID_RECORD_DATA', 422);
@@ -391,6 +410,7 @@ export async function readPortableFile(
       },
       pagination: { limit: 1 },
     });
+    if (children.status.code !== 200) throw remoteError(children.status.code);
     contentRecordId = children.records?.[0]?.id;
   }
   let dataBase64: string | undefined;
@@ -400,12 +420,16 @@ export async function readPortableFile(
       from: enbox.connectedDid,
       filter: { recordId: contentRecordId, module: FILES_PROTOCOL_URI, modulePath: 'file/content' },
     });
-    if (contentRead.status.code === 200 && contentRead.record) {
-      const blob = await contentRead.record.data.blob();
-      byteLength = blob.size;
-      if (blob.size <= maxBytes) {
-        dataBase64 = Buffer.from(await blob.arrayBuffer()).toString('base64');
-      }
+    if (contentRead.status.code === 404) {
+      throw new BackgroundDwnError('File content not found.', 'FILE_NOT_FOUND', 404);
+    }
+    if (contentRead.status.code !== 200 || !contentRead.record) {
+      throw remoteError(contentRead.status.code === 200 ? 503 : contentRead.status.code);
+    }
+    const blob = await contentRead.record.data.blob();
+    byteLength = blob.size;
+    if (blob.size <= maxBytes) {
+      dataBase64 = Buffer.from(await blob.arrayBuffer()).toString('base64');
     }
   }
   return {

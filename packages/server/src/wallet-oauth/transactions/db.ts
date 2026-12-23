@@ -5,6 +5,7 @@ import { openSecureSqliteDatabase, secureSqliteFiles } from '../../sqlite.js';
 import {
   canonicalJson,
   CIPHER_VERSION_PREFIX,
+  hashBrowserConsentToken,
   hashUpgradeConfirmToken,
   normalizeOAuthBinding,
   WalletConnectError,
@@ -381,6 +382,43 @@ export class WalletTransactionDb {
     if (expectedHash.byteLength !== suppliedHash.byteLength || !timingSafeEqual(expectedHash, suppliedHash)) {
       throw new WalletConnectError('confirm-mismatch', 403, 'Confirmation token does not match this browser session.');
     }
+  }
+
+  assertBrowserConsentBinding(
+    transactionId: string,
+    payload: EncryptedTransactionPayload,
+    csrfToken: string | undefined,
+    browserNonce: string | undefined,
+    required: boolean,
+  ): boolean {
+    if (!required && !payload.browserConsentHash) {
+      return false;
+    }
+    if (
+      !payload.browserConsentHash ||
+      typeof csrfToken !== 'string' ||
+      csrfToken.length < 16 ||
+      csrfToken.length > 256 ||
+      typeof browserNonce !== 'string' ||
+      browserNonce.length < 16 ||
+      browserNonce.length > 256
+    ) {
+      throw new WalletConnectError(
+        'consent-session-mismatch',
+        403,
+        'Browser consent session cookie or CSRF token is missing or invalid.',
+      );
+    }
+    const expectedHash = Buffer.from(payload.browserConsentHash, 'hex');
+    const suppliedHash = hashBrowserConsentToken(transactionId, browserNonce, csrfToken);
+    if (expectedHash.byteLength !== suppliedHash.byteLength || !timingSafeEqual(expectedHash, suppliedHash)) {
+      throw new WalletConnectError(
+        'consent-session-mismatch',
+        403,
+        'Browser consent session does not match this authorization request.',
+      );
+    }
+    return true;
   }
 
   markFailedExhausted(transactionId: string): void {

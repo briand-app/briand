@@ -524,16 +524,46 @@ export class ConversationCrdtStore {
       await this.fence(owner, runtime);
     }
   }
-  async closeOwner(owner: string, options: { clearPersistence?: boolean } = {}) {
+  async closeOwner(owner: string, options: { clearPersistence?: boolean; force?: boolean } = {}) {
     const runtime = this.owners.get(owner);
     if (!runtime) return;
-    await this.drainOwner(owner);
-    await this.fence(owner, runtime);
-    for (const entry of runtime.entries.values()) entry.off?.();
-    if (options.clearPersistence)
-      for (const key of runtime.entries.keys()) await runtime.sessions.discard(key, { clearPersistence: true });
-    await runtime.sessions.dispose();
-    if (this.owners.get(owner) === runtime) this.owners.delete(owner);
+    if (!options.force) {
+      await this.drainOwner(owner);
+      await this.fence(owner, runtime);
+    }
+    const detachAll = () => {
+      for (const entry of runtime.entries.values()) {
+        const off = entry.off;
+        entry.off = undefined;
+        try {
+          off?.();
+        } catch (err) {
+          if (!options.force) throw err;
+        }
+      }
+    };
+    try {
+      detachAll();
+      if (options.clearPersistence || options.force) {
+        for (const key of [...runtime.entries.keys()]) {
+          try {
+            await runtime.sessions.discard(key, { clearPersistence: true });
+          } catch (err) {
+            if (!options.force) throw err;
+          }
+        }
+      }
+    } finally {
+      detachAll();
+      try {
+        await runtime.sessions.dispose();
+      } catch (err) {
+        if (!options.force) throw err;
+      } finally {
+        runtime.entries.clear();
+        if (this.owners.get(owner) === runtime) this.owners.delete(owner);
+      }
+    }
   }
 }
 export const browserConversationCrdt = new ConversationCrdtStore();

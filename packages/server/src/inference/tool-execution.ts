@@ -1,4 +1,5 @@
 import Ajv, { type ValidateFunction } from 'ajv';
+import { detectCredentialLeak, hasSecretFieldKey } from '@briand/shared/memory';
 import { MAX_WEB_SOURCES, sanitizeWebSources, webSourceIdentity, type WebSource } from '@briand/shared/web-sources';
 import { EntitlementError } from '../entitlement-ledger.js';
 import { addUsage } from '../openrouter-http.js';
@@ -254,23 +255,50 @@ export async function executeRoundToolCalls(options: {
     return serialized;
   };
 
+  const isSafetyOrCredentialRejection = (error: unknown, rawArgs: Record<string, unknown>): boolean => {
+    const code = typeof (error as { code?: unknown })?.code === 'string' ? (error as { code: string }).code : '';
+    if (
+      [
+        'CREDENTIAL_BLOCKED',
+        'POLICY_BLOCKED',
+        'INFERENCE_POLICY_BLOCKED',
+        'CAPTURE_POLICY_BLOCKED',
+        'SAFETY_BLOCKED',
+      ].includes(code)
+    ) {
+      return true;
+    }
+    if (error instanceof InferenceToolError && /does not satisfy the hosted policy/i.test(error.message)) {
+      return true;
+    }
+    if (hasSecretFieldKey(rawArgs) || detectCredentialLeak(JSON.stringify(rawArgs)).leaked) {
+      return true;
+    }
+    return false;
+  };
+
   const settleToolCall = (
     item: Extract<PreparedToolCall, { kind: 'tool' }>,
     outcome: ExecutedToolCall,
   ): { content: string; entitlementError?: EntitlementError; aborted?: boolean } => {
     const failTool = (error: unknown) => {
+      const errCode = typeof (error as { code?: unknown })?.code === 'string' ? (error as { code: string }).code : '';
       const message =
         error instanceof InferenceToolError
           ? error.message
-          : signal.aborted
-            ? callerSignal?.aborted
-              ? 'The request was stopped.'
-              : 'The model took too long. Please try again.'
-            : 'The tool could not complete this request. Please try again.';
+          : errCode === 'CREDENTIAL_BLOCKED'
+            ? 'Authentication secrets cannot be saved or sent via tools.'
+            : signal.aborted
+              ? callerSignal?.aborted
+                ? 'The request was stopped.'
+                : 'The model took too long. Please try again.'
+              : 'The tool could not complete this request. Please try again.';
+      const redactedArgs = isSafetyOrCredentialRejection(error, item.rawToolArgs) ? { redacted: true } : undefined;
       Object.assign(item.toolRun, {
         status: 'failed',
         error: message,
         durationMs: Date.now() - outcome.toolStart,
+        ...(redactedArgs ? { arguments: redactedArgs } : {}),
       });
       emit({ type: 'tool', tool: { ...item.toolRun } });
       return {

@@ -10,6 +10,12 @@ import {
   recallMemoriesDetailed,
   resolveMemorySet,
 } from './memory.js';
+import { fuseRecallRankings, hasSecretFieldKey, isSecretFieldKey, scrubSecretFields } from '@briand/shared/memory';
+import {
+  buildConnectorSpiffeId,
+  buildCoordinatorSpiffeId,
+  validateSpiffeActorProvenance,
+} from '@briand/shared/capability-contract';
 
 test('memory recall ranks relevant facts ahead of general preferences and excludes unrelated facts', () => {
   const memories = [
@@ -320,4 +326,276 @@ test('unreviewed supersession proposal keeps confirmed memory active until confi
     },
   ]);
   assert.equal(hiddenPred.find(m => m.id === 'hidden-a')!.status, 'hidden');
+});
+
+test('expired or credential-leaking conflicting siblings never leak into detectSlotConflicts, recallMemoriesDetailed, or fuseRecallRankings', () => {
+  const nowIso = '2026-12-20T00:00:00.000Z';
+  const records = [
+    {
+      id: 'city-active',
+      content: 'Lives in Austin, Texas.',
+      category: 'profile',
+      kind: 'fact' as const,
+      slotKey: 'profile:city',
+      status: 'confirmed' as const,
+      updatedAt: '2026-12-01T00:00:00.000Z',
+    },
+    {
+      id: 'city-expired',
+      content: 'Lives in Seattle, Washington.',
+      category: 'profile',
+      kind: 'fact' as const,
+      slotKey: 'profile:city',
+      status: 'confirmed' as const,
+      effectiveUntil: '2026-06-01T00:00:00.000Z',
+      updatedAt: '2026-01-01T00:00:00.000Z',
+    },
+    {
+      id: 'city-secret',
+      content: 'Lives in Boston and API_KEY=supersecretvalue123456',
+      category: 'profile',
+      kind: 'fact' as const,
+      slotKey: 'profile:city',
+      status: 'confirmed' as const,
+      updatedAt: '2026-12-05T00:00:00.000Z',
+    },
+  ];
+
+  // detectSlotConflicts filters expired (when nowIso given) and credential-leaking records.
+  assert.deepEqual(detectSlotConflicts(records, 'profile:city', { nowIso }), []);
+
+  const detailed = recallMemoriesDetailed('Where do I live? Austin Seattle Boston', records, 8, { nowIso });
+  assert.equal(detailed.conflict, false);
+  assert.deepEqual(detailed.conflicts, []);
+  assert.deepEqual(
+    detailed.memories.map(m => m.id),
+    ['city-active'],
+  );
+
+  const fused = fuseRecallRankings(
+    detailed.memories,
+    [
+      { id: 'city-active', score: 0.9 },
+      { id: 'city-expired', score: 0.95 },
+      { id: 'city-secret', score: 0.99 },
+    ],
+    records,
+    8,
+    { nowIso },
+  );
+  assert.equal(fused.conflict, false);
+  assert.deepEqual(fused.conflicts, []);
+  assert.deepEqual(
+    fused.memories.map(m => m.id),
+    ['city-active'],
+  );
+});
+
+test('recallMemoriesDetailed with confirmedOnly resolves multi-hop superseded chains without resurrecting stale predecessors', () => {
+  const chain = [
+    {
+      id: 'city-a',
+      content: 'Lives in Cork.',
+      category: 'profile',
+      kind: 'fact' as const,
+      slotKey: 'profile:city',
+      status: 'confirmed' as const,
+      updatedAt: '2026-01-01T00:00:00Z',
+    },
+    {
+      id: 'city-b',
+      content: 'Lives in Dublin.',
+      category: 'profile',
+      kind: 'fact' as const,
+      slotKey: 'profile:city',
+      status: 'superseded' as const,
+      supersedesId: 'city-a',
+      updatedAt: '2026-06-01T00:00:00Z',
+    },
+    {
+      id: 'city-c',
+      content: 'Lives in Galway.',
+      category: 'profile',
+      kind: 'fact' as const,
+      slotKey: 'profile:city',
+      status: 'confirmed' as const,
+      supersedesId: 'city-b',
+      updatedAt: '2026-11-01T00:00:00Z',
+    },
+  ];
+
+  // Call without alreadyResolved so recallMemoriesDetailed runs resolveMemorySet itself.
+  const detailed = recallMemoriesDetailed('Where do I live? Cork Dublin Galway', chain, 8, { confirmedOnly: true });
+  assert.equal(detailed.conflict, false, 'Stale city-a must not resurrect and conflict with city-c');
+  assert.deepEqual(detailed.conflicts, []);
+  assert.deepEqual(
+    detailed.memories.map(m => m.id),
+    ['city-c'],
+  );
+});
+
+test('credentials hardening detects reordered/RSA JWKs, base64url after benign paths, dotted secret keys, raw JWK objects, and prototype keys', () => {
+  // Reordered JWK ("d" before "kty")
+  const reversedJwk = JSON.stringify({
+    crv: 'Ed25519',
+    d: 'abcdefghijklmnopqrstuvwxyz0123456789_-ABCD',
+    kty: 'OKP',
+    x: '11qYAYKxCrfVS_7TyWQHOg7hcvPapiMlrwIaaPcHURo',
+  });
+  assert.equal(detectCredentialLeak(`Key backup: ${reversedJwk}`).leaked, true);
+
+  // 2048-bit RSA JWK where "n" is ~342+ chars between "kty" and "d"
+  const rsaPrivateJwk = JSON.stringify({
+    kty: 'RSA',
+    n: 'A'.repeat(360),
+    e: 'AQAB',
+    d: 'B'.repeat(360),
+  });
+  assert.equal(detectCredentialLeak(`RSA key: ${rsaPrivateJwk}`).leaked, true);
+
+  // Symmetric oct JWK with "k"
+  const octJwk = JSON.stringify({ kty: 'oct', k: 'GawgguFyGrWKav7AX4VKUg' });
+  assert.equal(detectCredentialLeak(`Symmetric key: ${octJwk}`).leaked, true);
+
+  // Public JWK (no "d" / "k") must NOT be falsely flagged
+  const publicJwk = JSON.stringify({
+    kty: 'OKP',
+    crv: 'Ed25519',
+    x: '11qYAYKxCrfVS_7TyWQHOg7hcvPapiMlrwIaaPcHURo',
+  });
+  assert.equal(detectCredentialLeak(`Public verification key: ${publicJwk}`).leaked, false);
+
+  // Base64url (- / _) encoded secret AFTER 10 benign file paths (old cap of 8 matches missed this!)
+  const benignPaths = Array.from(
+    { length: 10 },
+    (_, i) => `/home/alice/projects/briand/packages/shared/src/module_dir_${i}/component`,
+  ).join(' ');
+  const b64UrlSecret = Buffer.from('API_KEY=super_secret_token_999999?>>').toString('base64url');
+  assert.match(b64UrlSecret, /[-_]/, 'Ensure fixture exercises base64url alphabet');
+  assert.equal(detectCredentialLeak(`${benignPaths} ${b64UrlSecret}`).leaked, true);
+
+  // isSecretFieldKey checks ALL dotted segments
+  assert.equal(isSecretFieldKey('privateKeyJwk.d'), true);
+  assert.equal(isSecretFieldKey('auth.apiKey.id'), true);
+  assert.equal(isSecretFieldKey('user.profile.displayName'), false);
+
+  // scrubSecretFields redacts raw private JWK objects and ignores prototype pollution keys
+  const rawPayload = JSON.parse(
+    JSON.stringify({
+      title: 'Safe note',
+      jwkPrivate: { kty: 'EC', crv: 'P-256', x: 'abc', y: 'def', d: 'secret-scalar-1234' },
+      jwkOct: { kty: 'oct', k: 'symmetric-secret-1234' },
+      jwkPublic: { kty: 'OKP', crv: 'Ed25519', x: 'public-only-value' },
+      mixedList: [
+        { kty: 'OKP', crv: 'Ed25519', x: 'pub', d: 'priv' },
+        { kty: 'OKP', crv: 'Ed25519', x: 'pub-kept' },
+      ],
+    }),
+  );
+  Object.defineProperty(rawPayload, '__proto__', {
+    value: { polluted: true },
+    enumerable: true,
+    configurable: true,
+    writable: true,
+  });
+  rawPayload.constructor = { evil: true };
+  rawPayload.prototype = { evil: true };
+
+  assert.equal(hasSecretFieldKey({ key: { kty: 'OKP', d: 'secret' } }), true);
+  const scrubbed = scrubSecretFields(rawPayload);
+  assert.deepEqual(scrubbed, {
+    title: 'Safe note',
+    jwkPublic: { kty: 'OKP', crv: 'Ed25519', x: 'public-only-value' },
+    mixedList: [{ kty: 'OKP', crv: 'Ed25519', x: 'pub-kept' }],
+  });
+  assert.equal(({} as { polluted?: boolean }).polluted, undefined);
+  assert.equal(Object.hasOwn(scrubbed, '__proto__'), false);
+  assert.equal(Object.hasOwn(scrubbed, 'constructor'), false);
+  assert.equal(Object.hasOwn(scrubbed, 'prototype'), false);
+  assert.deepEqual(scrubSecretFields({ kty: 'OKP', d: 'top-level-secret' }), {});
+});
+
+test('normalizeMemoryRecord strips invalid provenance and validateSpiffeActorProvenance strictly validates SPIFFE IDs', () => {
+  const validOwnerHash = '0123456789abcdef0123456789abcdef';
+  const validConn = {
+    spiffeId: buildConnectorSpiffeId(validOwnerHash, 'claude-code'),
+    workloadKind: 'connector' as const,
+    originClass: 'agent' as const,
+    recordedAt: '2026-12-20T00:00:00.000Z',
+  };
+  assert.equal(validateSpiffeActorProvenance(validConn).valid, true);
+
+  const validCoord = {
+    spiffeId: buildCoordinatorSpiffeId(validOwnerHash, 'browser-workspace'),
+    workloadKind: 'coordinator' as const,
+    originClass: 'user' as const,
+    recordedAt: '2026-12-20T00:00:00.000Z',
+  };
+  assert.equal(validateSpiffeActorProvenance(validCoord).valid, true);
+
+  const validWorker = {
+    spiffeId: `spiffe://enbox.id/owner/${validOwnerHash}/worker/wkr-1`,
+    workloadKind: 'worker' as const,
+    originClass: 'agent' as const,
+    recordedAt: '2026-12-20T00:00:00.000Z',
+  };
+  assert.equal(validateSpiffeActorProvenance(validWorker).valid, true);
+
+  // Short hex test fixtures (6+ hex chars) remain valid while non-hex and <6 chars are rejected.
+  assert.equal(
+    validateSpiffeActorProvenance({
+      spiffeId: 'spiffe://enbox.id/owner/abc123/connector/cimd-claude.ai-11223344',
+      workloadKind: 'connector',
+      originClass: 'agent',
+      recordedAt: '2026-12-20T00:00:00.000Z',
+    }).valid,
+    true,
+  );
+
+  // Invalid SPIFFE IDs that a loose startsWith('spiffe://enbox.id/owner/') previously accepted
+  const badSpiffeIds = [
+    'spiffe://enbox.id/owner/',
+    'spiffe://enbox.id/owner/abc12/connector/claude-code',
+    'spiffe://enbox.id/owner/not-hex/connector/claude-code',
+    `spiffe://enbox.id/owner/${validOwnerHash}/unknown/claude-code`,
+    `spiffe://enbox.id/owner/${validOwnerHash}/connector/bad..client`,
+    `spiffe://enbox.id/owner/${validOwnerHash}/connector/claude-code/extra`,
+    `spiffe://enbox.id/owner/${validOwnerHash}/connector/claude-code?foo=bar`,
+    `spiffe://enbox.id/owner/${validOwnerHash}/coordinator/browser-workspace`, // mismatched with workloadKind: 'connector'
+  ];
+  for (const spiffeId of badSpiffeIds) {
+    assert.equal(
+      validateSpiffeActorProvenance({
+        spiffeId,
+        workloadKind: 'connector',
+        originClass: 'agent',
+        recordedAt: '2026-12-20T00:00:00.000Z',
+      }).valid,
+      false,
+      `Expected invalid SPIFFE provenance for ${spiffeId}`,
+    );
+  }
+
+  // normalizeMemoryRecord MUST delete invalid provenance rather than preserving it via ...record spread.
+  const normalizedBad = normalizeMemoryRecord({
+    id: 'm-bad-prov',
+    content: 'Lives in Portland.',
+    category: 'profile',
+    provenance: {
+      spiffeId: 'spiffe://enbox.id/owner/../../spoofed',
+      workloadKind: 'connector',
+      originClass: 'agent',
+      recordedAt: '2026-12-20T00:00:00.000Z',
+    },
+  });
+  assert.equal(normalizedBad.provenance, undefined);
+  assert.equal('provenance' in normalizedBad, false);
+
+  const normalizedGood = normalizeMemoryRecord({
+    id: 'm-good-prov',
+    content: 'Lives in Portland.',
+    category: 'profile',
+    provenance: validConn,
+  });
+  assert.deepEqual(normalizedGood.provenance, validConn);
 });

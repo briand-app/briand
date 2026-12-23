@@ -421,7 +421,7 @@ async function runVisualQaPolish(
 function applyPostVerifySteerings(
   ctx: BuildRuntimeContext,
   artifact: AppArtifact,
-): { steered: true; lastVerified: VerifiedCandidate } | { steered: false } {
+): { steered: true; lastVerified: VerifiedCandidate; errors: string } | { steered: false } {
   const postVerifySteerings = ctx.drainSteerings('applying_steering');
   if (
     postVerifySteerings.length > 0 &&
@@ -445,7 +445,7 @@ function applyPostVerifySteerings(
     ctx.state.nextRepairKind = 'source';
     ctx.state.source = undefined;
     ctx.persistCheckpoint('applying_steering');
-    return { steered: true, lastVerified: savedVerified };
+    return { steered: true, lastVerified: savedVerified, errors: ctx.state.repairDiagnostics ?? '' };
   }
   return { steered: false };
 }
@@ -485,6 +485,8 @@ export async function runCodegenAndVerifyPhase(
       errors = outcome.errors;
       continue;
     }
+    errors = '';
+    ctx.state.repairDiagnostics = undefined;
     const visual = await runVisualQaPolish(ctx, artifact, pendingCodeAttempt);
     if (visual.status === 'polish') {
       errors = visual.errors;
@@ -495,6 +497,7 @@ export async function runCodegenAndVerifyPhase(
     artifact = visual.artifact;
     const steered = applyPostVerifySteerings(ctx, artifact);
     if (steered.steered) {
+      errors = steered.errors;
       lastVerified = steered.lastVerified;
       artifact = undefined;
       continue;

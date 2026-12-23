@@ -212,7 +212,8 @@ export const SAVE_CARD_HTML = `<!doctype html>
     actionBusy = true;
     render();
     try {
-      const payload = { jobId: submittedJobId, action: 'answer', answer, expectedQuestion: submittedQuestion };
+      const payload = { jobId: submittedJobId, action: 'answer', answer };
+      if (submittedQuestion) payload.expectedQuestion = submittedQuestion;
       if (typeof submittedRound === 'number') payload.expectedRound = submittedRound;
       const res = await bridge.callHostTool('job_respond', payload);
       if (isClosed() || epoch !== jobEpoch || state.jobId !== submittedJobId) return;

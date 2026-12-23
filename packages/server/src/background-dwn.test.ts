@@ -2,10 +2,11 @@ import assert from 'node:assert/strict';
 import { mkdtemp, rm } from 'node:fs/promises';
 import { tmpdir } from 'node:os';
 import { join } from 'node:path';
+import { DatabaseSync } from 'node:sqlite';
 import test from 'node:test';
 import { DwnInterface, DwnPermissionGrant, EnboxUserAgent, executeConnectApproval } from '@enbox/agent';
 import { PlatformAgentTestHarness } from '@enbox/agent/test';
-import { defineModule } from '@enbox/api';
+import { defineModule, DwnResponseError } from '@enbox/api';
 import { normalizeModuleRequests } from '@enbox/auth';
 import { MAX_ATTACHMENT_BYTES } from '@briand/shared/attachments';
 import {
@@ -1224,5 +1225,641 @@ test('upgrade compatibility: wallets installed with main BriandProtocol definiti
     );
   } finally {
     await mismatched.close();
+  }
+});
+
+test('notebook-write retries cleanly without 409 conflict and republishes after a squash backstop 409', async () => {
+  const { NOTEBOOK_PROTOCOL_URI } = await import('@briand/shared/notebook-crdt');
+  const { findModule } = await import('@briand/shared/module-directory');
+  const { internalWorkspaceBundle } = await import('@briand/shared/workspace-protocol');
+
+  const f = await createBackgroundDwnHarness({ startWithoutStock: true });
+  const notebookBundle = findModule(NOTEBOOK_PROTOCOL_URI)!.bundle;
+  let failBeforeAdmissionOnce = false;
+  let forceBackstopOnce = false;
+  let capturedRepublishTimestamp: string | undefined;
+  const backstopFloor = '2030-01-01T00:00:00.000000Z';
+
+  const through = <T extends object>(target: T, swap: (key: PropertyKey, value: unknown) => unknown): T =>
+    new Proxy(target, {
+      get: (object, key) => {
+        const value = Reflect.get(object, key);
+        return swap(key, typeof value === 'function' ? value.bind(object) : value);
+      },
+    });
+
+  const outboxPath = join(f.dir, 'notebook-retry-backstop.sqlite');
+  const store = new BackgroundDwnStore({
+    ownerDid: f.owner.did.uri,
+    path: outboxPath,
+    acquire: async () => {
+      const session = await f.acquire();
+      const enbox = through(session.enbox, (key, value) => {
+        if (key !== 'agent') return value;
+        return through(value as object, (name, method) => {
+          if (name !== 'sendDwnRequest') return method;
+          return async (req: any) => {
+            if (req.rawMessage?.descriptor?.modulePath === 'notebook/page/delta') {
+              if (failBeforeAdmissionOnce) {
+                failBeforeAdmissionOnce = false;
+                throw new Error('Simulated loss before remote admission.');
+              }
+              if (forceBackstopOnce) {
+                forceBackstopOnce = false;
+                return {
+                  reply: {
+                    status: {
+                      code: 409,
+                      detail: 'ModuleAuthorizationSquashBackstop: older than squash floor',
+                      errorCode: 'ModuleAuthorizationSquashBackstop',
+                      info: { squashFloorTimestamp: backstopFloor },
+                    },
+                  },
+                };
+              }
+              if (
+                capturedRepublishTimestamp === undefined &&
+                req.rawMessage?.descriptor?.messageTimestamp > backstopFloor
+              ) {
+                capturedRepublishTimestamp = req.rawMessage.descriptor.messageTimestamp;
+              }
+            }
+            return (method as (...args: any[]) => Promise<any>)(req);
+          };
+        });
+      });
+      return { ...session, enbox };
+    },
+    resolveBundle: async module => internalWorkspaceBundle(module) ?? findModule(module)?.bundle,
+  });
+
+  try {
+    await f.approveModule(notebookBundle);
+    const nb = await store.execute({
+      operation: 'commit',
+      module: NOTEBOOK_PROTOCOL_URI,
+      path: 'notebook',
+      operationId: 'nb-retry-root',
+      data: { name: 'Retry Notebook' },
+    });
+    const page = await store.execute({
+      operation: 'commit',
+      module: NOTEBOOK_PROTOCOL_URI,
+      path: 'notebook/page',
+      parentContextId: nb.recordId!,
+      operationId: 'nb-retry-page',
+      data: { title: 'Daily Log' },
+    });
+    const pageContextId = `${nb.recordId!}/${page.recordId!}`;
+
+    // 1. Lose the first write before admission, then retry with the SAME operationId and semantic edit.
+    const firstWriteOp = {
+      operation: 'notebook-write' as const,
+      operationId: 'nb-retry-op-1',
+      pageContextId,
+      mode: 'create' as const,
+      text: 'Entry one',
+    };
+    failBeforeAdmissionOnce = true;
+    await assert.rejects(store.execute(firstWriteOp), /before remote admission/);
+
+    const inspectPrepared = new DatabaseSync(outboxPath);
+    try {
+      const row = inspectPrepared
+        .prepare('SELECT state FROM background_dwn_outbox WHERE operation_id = ?')
+        .get('nb-retry-op-1') as { state: string } | undefined;
+      assert.equal(row?.state, 'prepared', 'prepared outbox row must exist before retry');
+    } finally {
+      inspectPrepared.close();
+    }
+
+    const retried = await store.execute(firstWriteOp);
+    assert.equal(retried.committed, true);
+    assert.equal(retried.notebookPage?.text, 'Entry one');
+    assert.equal(retried.notebookPage?.deltaCount, 1);
+
+    // 2. Replaying an already-committed append with the same operationId must NOT duplicate text or 409.
+    const appendOp = {
+      operation: 'notebook-write' as const,
+      operationId: 'nb-retry-op-2',
+      pageContextId,
+      mode: 'append' as const,
+      text: 'Entry two',
+    };
+    const appended = await store.execute(appendOp);
+    assert.equal(appended.notebookPage?.text, 'Entry one\n\nEntry two');
+    const replayedAppend = await store.execute(appendOp);
+    assert.equal(replayedAppend.recordId, appended.recordId);
+    assert.equal(replayedAppend.notebookPage?.text, 'Entry one\n\nEntry two');
+    assert.equal(replayedAppend.notebookPage?.deltaCount, 2);
+
+    // Reusing an operationId with DIFFERENT semantic data still fails with 409 BACKGROUND_OPERATION_CONFLICT.
+    await assert.rejects(
+      store.execute({ ...appendOp, text: 'Different content' }),
+      (err: Error & { code?: string; status?: number }) =>
+        err.code === 'BACKGROUND_OPERATION_CONFLICT' && err.status === 409,
+    );
+
+    // 3. Simulate a DWN 409 squash backstop: outbox deletes the rejected prepared row, attaches dwnReply,
+    // and notebook.ts republishes cleanly above squashFloorTimestamp!
+    forceBackstopOnce = true;
+    const backstopWrite = await store.execute({
+      operation: 'notebook-write',
+      operationId: 'nb-backstop-op-3',
+      pageContextId,
+      mode: 'append',
+      text: 'After squash',
+    });
+    assert.equal(backstopWrite.committed, true);
+    assert.ok(capturedRepublishTimestamp && capturedRepublishTimestamp > backstopFloor);
+    assert.equal(backstopWrite.notebookPage?.text, 'Entry one\n\nEntry two\n\nAfter squash');
+
+    const readAfter = await store.execute({ operation: 'notebook-read', pageContextId });
+    assert.equal(readAfter.notebookPage?.text, 'Entry one\n\nEntry two\n\nAfter squash');
+  } finally {
+    store.close();
+    await f.close();
+  }
+});
+
+test('committed outbox writes zero encrypted_data and message_json while retaining metadata, and deletes track delegate_did with rotation + 401/403 failover', async () => {
+  const f = await createBackgroundDwnHarness();
+  const outboxPath = join(f.dir, 'zero-and-delete.sqlite');
+
+  // Pre-create a legacy background_dwn_deletes table without delegate_did to verify idempotent ALTER TABLE migration.
+  const seedDb = new DatabaseSync(outboxPath);
+  seedDb.exec(`
+    CREATE TABLE background_dwn_deletes (
+      operation_id TEXT PRIMARY KEY, digest TEXT NOT NULL, record_id TEXT NOT NULL,
+      message_json TEXT NOT NULL, committed INTEGER NOT NULL DEFAULT 0
+    );
+  `);
+  seedDb.close();
+
+  const through = <T extends object>(target: T, swap: (key: PropertyKey, value: unknown) => unknown): T =>
+    new Proxy(target, {
+      get: (object, key) => {
+        const value = Reflect.get(object, key);
+        return swap(key, typeof value === 'function' ? value.bind(object) : value);
+      },
+    });
+
+  let deleteSendMode: 'ok' | 'fail-503' | 'refuse-403-once' = 'ok';
+  const acquireCalls: boolean[] = [];
+
+  const store = new BackgroundDwnStore({
+    ownerDid: f.owner.did.uri,
+    path: outboxPath,
+    acquire: async (_op, verify = false) => {
+      acquireCalls.push(verify);
+      const session = await f.acquire();
+      if (verify || deleteSendMode === 'ok') return session;
+      const mode = deleteSendMode;
+      if (mode === 'refuse-403-once') deleteSendMode = 'ok';
+      const enbox = through(session.enbox, (key, value) => {
+        if (key !== 'agent') return value;
+        return through(value as object, (name, method) => {
+          if (name !== 'sendDwnRequest') return method;
+          return async (req: any) => {
+            if (req.messageType === DwnInterface.RecordsDelete) {
+              if (mode === 'fail-503') {
+                return { reply: { status: { code: 503, detail: 'transient outage' } } };
+              }
+              if (mode === 'refuse-403-once') {
+                return { reply: { status: { code: 403, detail: 'revoked delegate' } } };
+              }
+            }
+            return (method as (...args: any[]) => Promise<any>)(req);
+          };
+        });
+      });
+      return { ...session, enbox };
+    },
+    resolveBundle: async () => f.stockBundle,
+  });
+
+  try {
+    // Verify legacy background_dwn_deletes gained delegate_did column on open.
+    const colsDb = new DatabaseSync(outboxPath);
+    try {
+      const cols = colsDb.prepare('PRAGMA table_info(background_dwn_deletes)').all() as Array<{ name: string }>;
+      assert.ok(
+        cols.some(c => c.name === 'delegate_did'),
+        'ALTER TABLE migration must add delegate_did',
+      );
+    } finally {
+      colsDb.close();
+    }
+
+    // 1. Commit a record and verify committed outbox row retains metadata with 0-byte encrypted_data and empty message_json.
+    const first = await store.execute({
+      operation: 'commit',
+      module: CANONICAL_STOCKS_PROTOCOL_URI,
+      path: 'watchlist',
+      operationId: 'zero-blob-write-1',
+      data: { name: 'ZERO-ME' },
+    });
+    assert.equal(first.committed, true);
+
+    const inspectAfterWrite = new DatabaseSync(outboxPath);
+    try {
+      const row = inspectAfterWrite
+        .prepare(
+          'SELECT operation_id, record_id, data_cid, state, message_json, encrypted_data, committed_at FROM background_dwn_outbox WHERE operation_id = ?',
+        )
+        .get('zero-blob-write-1') as
+        | {
+            operation_id: string;
+            record_id: string;
+            data_cid: string;
+            state: string;
+            message_json: string;
+            encrypted_data: Uint8Array;
+            committed_at: string | null;
+          }
+        | undefined;
+      assert.equal(row?.operation_id, 'zero-blob-write-1');
+      assert.equal(row?.record_id, first.recordId);
+      assert.equal(row?.data_cid, first.dataCid);
+      assert.equal(row?.state, 'committed');
+      assert.ok(row?.committed_at);
+      assert.equal(row?.message_json, '');
+      assert.equal(Buffer.from(row!.encrypted_data).byteLength, 0);
+    } finally {
+      inspectAfterWrite.close();
+    }
+
+    // 2. Prepare a delete that fails with 503, verify delegate_did is persisted, rotate delegate, and retry.
+    const oldDelegateDid = f.sessionPayload.delegatePortableDid.uri;
+    deleteSendMode = 'fail-503';
+    const deleteOp1 = {
+      operation: 'delete' as const,
+      module: CANONICAL_STOCKS_PROTOCOL_URI,
+      path: 'watchlist',
+      operationId: 'del-rotate-1',
+      recordId: first.recordId!,
+      expectedDataCid: first.dataCid!,
+    };
+    await assert.rejects(store.execute(deleteOp1), /reconciled/);
+
+    const inspectPreparedDelete = new DatabaseSync(outboxPath);
+    try {
+      const row = inspectPreparedDelete
+        .prepare('SELECT committed, delegate_did, message_json FROM background_dwn_deletes WHERE operation_id = ?')
+        .get('del-rotate-1') as { committed: number; delegate_did: string | null; message_json: string } | undefined;
+      assert.equal(row?.committed, 0);
+      assert.equal(row?.delegate_did, oldDelegateDid);
+      assert.ok(row!.message_json.length > 0);
+    } finally {
+      inspectPreparedDelete.close();
+    }
+
+    // Rotate delegate and retry delete: must re-prepare with the new delegate, succeed, and clear message_json.
+    await f.renew();
+    assert.notEqual(f.sessionPayload.delegatePortableDid.uri, oldDelegateDid);
+    deleteSendMode = 'ok';
+    const deleted1 = await store.execute(deleteOp1);
+    assert.equal(deleted1.deleted, true);
+
+    const inspectCommittedDelete = new DatabaseSync(outboxPath);
+    try {
+      const row = inspectCommittedDelete
+        .prepare('SELECT committed, delegate_did, message_json FROM background_dwn_deletes WHERE operation_id = ?')
+        .get('del-rotate-1') as { committed: number; delegate_did: string | null; message_json: string } | undefined;
+      assert.equal(row?.committed, 1);
+      assert.equal(row?.delegate_did, f.sessionPayload.delegatePortableDid.uri);
+      assert.equal(row?.message_json, '');
+    } finally {
+      inspectCommittedDelete.close();
+    }
+
+    // 3. Delete encountering 403 refusal deletes uncommitted row and throws { unsent: true } for backup-session failover.
+    const second = await store.execute({
+      operation: 'commit',
+      module: CANONICAL_STOCKS_PROTOCOL_URI,
+      path: 'watchlist',
+      operationId: 'zero-blob-write-2',
+      data: { name: 'FAILOVER-DEL' },
+    });
+    acquireCalls.length = 0;
+    deleteSendMode = 'refuse-403-once';
+    const deleted2 = await store.execute({
+      operation: 'delete',
+      module: CANONICAL_STOCKS_PROTOCOL_URI,
+      path: 'watchlist',
+      operationId: 'del-failover-2',
+      recordId: second.recordId!,
+      expectedDataCid: second.dataCid!,
+    });
+    assert.equal(deleted2.deleted, true);
+    assert.deepEqual(acquireCalls, [false, true], '403 delete refusal triggers backup-session retry via unsent: true');
+  } finally {
+    store.close();
+    await f.close();
+  }
+});
+
+test('revocation & error mapping: read-file status separation, DwnResponseError mapping, read-record & session-snapshots failover, and pre-send unsent', async () => {
+  const { FILES_PROTOCOL_URI } = await import('@briand/shared/files-protocol');
+  const { findModule } = await import('@briand/shared/module-directory');
+  const { internalWorkspaceBundle } = await import('@briand/shared/workspace-protocol');
+
+  const f = await createBackgroundDwnHarness();
+  const filesBundle = findModule(FILES_PROTOCOL_URI)!.bundle;
+  await f.approveModule(filesBundle);
+
+  const through = <T extends object>(target: T, swap: (key: PropertyKey, value: unknown) => unknown): T =>
+    new Proxy(target, {
+      get: (object, key) => {
+        const value = Reflect.get(object, key);
+        return swap(key, typeof value === 'function' ? value.bind(object) : value);
+      },
+    });
+
+  type FaultMode =
+    | 'none'
+    | 'file-503'
+    | 'file-403'
+    | 'content-503'
+    | 'content-403'
+    | 'attachment-dwn-error-403'
+    | 'read-record-401'
+    | 'session-snapshots-403'
+    | 'modules-query-403';
+
+  let fault: FaultMode = 'none';
+  let backupStanding = true;
+  const asked: boolean[] = [];
+
+  const store = new BackgroundDwnStore({
+    ownerDid: f.owner.did.uri,
+    path: join(f.dir, 'revocation-hardening.sqlite'),
+    acquire: async (_op, verify = false) => {
+      asked.push(verify);
+      const session = await f.acquire();
+      if (verify) {
+        if (!backupStanding) {
+          throw Object.assign(new Error('No standing session'), {
+            status: 403,
+            code: 'BACKGROUND_PERMISSION_REQUIRED',
+          });
+        }
+        return session;
+      }
+      if (fault === 'none') return session;
+      const activeFault = fault;
+      const enbox = through(session.enbox, (key, value) => {
+        if (
+          key === 'using' &&
+          (activeFault === 'attachment-dwn-error-403' || activeFault === 'session-snapshots-403')
+        ) {
+          return (protocol: any) => {
+            const typed = (value as (p: any) => any)(protocol);
+            return through(typed, (tKey, tVal) => {
+              if (tKey !== 'records') return tVal;
+              return through(tVal as object, (rKey, rVal) => {
+                if (activeFault === 'attachment-dwn-error-403' && rKey === 'read') {
+                  return async () => {
+                    throw new DwnResponseError('TypedEnbox.records.read', { code: 403, detail: 'grant revoked' });
+                  };
+                }
+                if (activeFault === 'session-snapshots-403' && rKey === 'query') {
+                  return async () => {
+                    throw new DwnResponseError('TypedEnbox.records.query', { code: 403, detail: 'grant revoked' });
+                  };
+                }
+                return rVal;
+              });
+            });
+          };
+        }
+        if (key === 'dwn') {
+          return through(value as object, (dKey, dVal) => {
+            if (dKey === 'modules' && activeFault === 'modules-query-403') {
+              return through(dVal as object, (mKey, mVal) =>
+                mKey === 'query' ? async () => ({ status: { code: 403, detail: 'revoked' }, modules: [] }) : mVal,
+              );
+            }
+            if (dKey === 'records') {
+              return through(dVal as object, (rKey, rVal) => {
+                if (rKey !== 'read') return rVal;
+                return async (params: any) => {
+                  const mp = params?.filter?.modulePath;
+                  if (activeFault === 'file-503' && mp === 'file') {
+                    return { status: { code: 503, detail: 'unavailable' }, record: undefined };
+                  }
+                  if (activeFault === 'file-403' && mp === 'file') {
+                    return { status: { code: 403, detail: 'revoked' }, record: undefined };
+                  }
+                  if (activeFault === 'content-503' && mp === 'file/content') {
+                    return { status: { code: 503, detail: 'unavailable' }, record: undefined };
+                  }
+                  if (activeFault === 'content-403' && mp === 'file/content') {
+                    return { status: { code: 403, detail: 'revoked' }, record: undefined };
+                  }
+                  if (activeFault === 'read-record-401') {
+                    return { status: { code: 401, detail: 'revoked' }, record: undefined };
+                  }
+                  return (rVal as (...args: any[]) => Promise<any>)(params);
+                };
+              });
+            }
+            return dVal;
+          });
+        }
+        return value;
+      });
+      return { ...session, enbox };
+    },
+    resolveBundle: async module => internalWorkspaceBundle(module) ?? findModule(module)?.bundle,
+  });
+
+  try {
+    // Seed a portable file, a watchlist record, and a text attachment.
+    const filePayload = Buffer.from('portable file contents', 'utf8');
+    const writtenFile = await store.execute({
+      operation: 'write-file',
+      operationId: 'rev-file-1',
+      name: 'notes.txt',
+      mediaType: 'text/plain',
+      data: filePayload.toString('base64'),
+    });
+    const writtenRec = await store.execute({
+      operation: 'commit',
+      module: CANONICAL_STOCKS_PROTOCOL_URI,
+      path: 'watchlist',
+      operationId: 'rev-rec-1',
+      data: { name: 'STOCK-1' },
+    });
+    const writtenAtt = await store.execute({
+      operation: 'write-attachment',
+      operationId: 'rev-att-1',
+      filename: 'memo.txt',
+      mimeType: 'text/plain',
+      data: Buffer.from('hello attachment', 'utf8').toString('base64'),
+    });
+
+    // 1. readPortableFile: 503 on `file` throws 503 DWN_UNAVAILABLE (NEVER 404 FILE_NOT_FOUND!).
+    fault = 'file-503';
+    await assert.rejects(
+      store.execute({ operation: 'read-file', recordId: writtenFile.recordId! }),
+      (err: Error & { code?: string; status?: number }) => err.code === 'DWN_UNAVAILABLE' && err.status === 503,
+    );
+
+    // 2. readPortableFile: 403 on `file` throws 403 when no backup stands, and succeeds via backup failover when standing.
+    fault = 'file-403';
+    backupStanding = false;
+    await assert.rejects(
+      store.execute({ operation: 'read-file', recordId: writtenFile.recordId! }),
+      (err: Error & { code?: string; status?: number }) =>
+        err.code === 'BACKGROUND_PERMISSION_REQUIRED' && err.status === 403,
+    );
+    backupStanding = true;
+    asked.length = 0;
+    const recoveredFile = await store.execute({ operation: 'read-file', recordId: writtenFile.recordId! });
+    assert.deepEqual(Buffer.from(recoveredFile.file!.data!, 'base64'), filePayload);
+    assert.deepEqual(asked, [false, true]);
+
+    // 3. readPortableFile: 503 / 403 on `file/content` propagates error instead of returning 200 { data: undefined }.
+    fault = 'content-503';
+    await assert.rejects(
+      store.execute({ operation: 'read-file', recordId: writtenFile.recordId! }),
+      (err: Error & { code?: string; status?: number }) => err.code === 'DWN_UNAVAILABLE' && err.status === 503,
+    );
+    fault = 'content-403';
+    backupStanding = false;
+    await assert.rejects(
+      store.execute({ operation: 'read-file', recordId: writtenFile.recordId! }),
+      (err: Error & { code?: string; status?: number }) =>
+        err.code === 'BACKGROUND_PERMISSION_REQUIRED' && err.status === 403,
+    );
+    backupStanding = true;
+    asked.length = 0;
+    const recoveredContent = await store.execute({ operation: 'read-file', recordId: writtenFile.recordId! });
+    assert.deepEqual(Buffer.from(recoveredContent.file!.data!, 'base64'), filePayload);
+    assert.deepEqual(asked, [false, true]);
+
+    // 4. DwnResponseError(403) in readAttachment maps to remoteError(403) and retries on backup session.
+    fault = 'attachment-dwn-error-403';
+    backupStanding = false;
+    await assert.rejects(
+      store.execute({ operation: 'attachment', recordId: writtenAtt.recordId! }),
+      (err: Error & { code?: string; status?: number }) =>
+        err.code === 'BACKGROUND_PERMISSION_REQUIRED' && err.status === 403,
+    );
+    backupStanding = true;
+    asked.length = 0;
+    const recoveredAtt = await store.execute({ operation: 'attachment', recordId: writtenAtt.recordId! });
+    assert.equal(recoveredAtt.attachment?.text, 'hello attachment');
+    assert.deepEqual(asked, [false, true]);
+
+    // 5. read-record is included in backup-session retry set.
+    fault = 'read-record-401';
+    asked.length = 0;
+    const recoveredRecord = await store.execute({
+      operation: 'read-record',
+      module: CANONICAL_STOCKS_PROTOCOL_URI,
+      path: 'watchlist',
+      recordId: writtenRec.recordId!,
+    });
+    assert.equal(recoveredRecord.record?.data.name, 'STOCK-1');
+    assert.deepEqual(asked, [false, true]);
+
+    // 6. session-snapshots throws 403 when !crdtAuthorized and retries on backup session.
+    fault = 'session-snapshots-403';
+    backupStanding = false;
+    await assert.rejects(
+      store.execute({ operation: 'session-snapshots' }),
+      (err: Error & { code?: string; status?: number }) =>
+        err.code === 'BACKGROUND_PERMISSION_REQUIRED' && err.status === 403,
+    );
+    backupStanding = true;
+    asked.length = 0;
+    const recoveredSnaps = await store.execute({ operation: 'session-snapshots' });
+    assert.deepEqual(recoveredSnaps.sessionSnapshots, {});
+    assert.deepEqual(asked, [false, true]);
+
+    // 7. Pre-send 403 in importOwnerDefinitions sets { unsent: true } so commit fails over to standing backup session.
+    fault = 'modules-query-403';
+    asked.length = 0;
+    const failoverCommit = await store.execute({
+      operation: 'commit',
+      module: CANONICAL_STOCKS_PROTOCOL_URI,
+      path: 'watchlist',
+      operationId: 'pre-send-failover-commit',
+      data: { name: 'PRE-SEND-RECOVERED' },
+    });
+    assert.equal(failoverCommit.committed, true);
+    assert.deepEqual(asked, [false, true]);
+  } finally {
+    store.close();
+    await f.close();
+  }
+});
+
+test('WorkerMachineRuntime maps session-snapshots to SESSION_PROTOCOL_URI so revoked primary delegate fails over to standing archived delegate', async () => {
+  const f = await createBackgroundDwnHarness();
+  const runtime = new WorkerMachineRuntime({
+    ownerDid: f.owner.did.uri,
+    machineId: 'session-snapshots-failover',
+    dataDir: join(f.dir, 'session-snapshots-worker'),
+    useBwrap: false,
+    dwnSessionPoolOptions: { didResolver: f.harness.agent.did, rpcClient: f.rpc },
+  });
+  try {
+    const key = (await runtime.getPublicKeys()).enclavePublicKeyJwk;
+    const standingPayload = f.sessionPayload;
+    const first = await sealDelegatedSessionForMachine({
+      ownerDid: f.owner.did.uri,
+      machineId: runtime.machineId,
+      contextId: BACKGROUND_CONTEXT_ID,
+      grantGeneration: 1,
+      sessionPayload: standingPayload,
+      machinePublicKeyJwk: key,
+    });
+    await runtime.storeDelegatedReadSession({
+      contextId: BACKGROUND_CONTEXT_ID,
+      grantGeneration: 1,
+      allowedProtocols: f.allowedModules,
+      envelope: first,
+    });
+
+    // Replace primary session with a second delegate, archiving the first.
+    await f.renew();
+    const newerPayload = f.sessionPayload;
+    const second = await sealDelegatedSessionForMachine({
+      ownerDid: f.owner.did.uri,
+      machineId: runtime.machineId,
+      contextId: BACKGROUND_CONTEXT_ID,
+      grantGeneration: 2,
+      sessionPayload: newerPayload,
+      machinePublicKeyJwk: key,
+    });
+    await runtime.storeDelegatedReadSession({
+      contextId: BACKGROUND_CONTEXT_ID,
+      grantGeneration: 2,
+      allowedProtocols: f.allowedModules,
+      envelope: second,
+    });
+
+    // Revoke BriandProtocol/SessionProtocol read grants on the NEWER (primary) delegate ONLY.
+    for (const grant of newerPayload.delegateGrants
+      .map(message => DwnPermissionGrant.parse(message))
+      .filter(
+        g =>
+          g.scope.interface === 'Records' &&
+          ['Query', 'Read'].includes(g.scope.method) &&
+          g.scope.module === BRIAND_PROTOCOL_URI,
+      )) {
+      await f.harness.agent.permissions.createRevocation({ author: f.owner.did.uri, grant, store: true });
+    }
+
+    // session-snapshots must detect the 403 refusal on the primary delegate, verify candidates for
+    // SESSION_PROTOCOL_URI, mark primary refused, and succeed via the standing archived delegate!
+    const res = await runtime.executeBackgroundData({ operation: 'session-snapshots' }, Date.now() + 30_000);
+    assert.deepEqual(res.sessionSnapshots, {});
+  } finally {
+    await runtime.close();
+    await f.close();
   }
 });

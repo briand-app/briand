@@ -4,6 +4,7 @@ import { DwnInterface } from '@enbox/agent';
 import type { Enbox } from '@enbox/api';
 import type { RecordsWriteMessage } from '@enbox/dwn-sdk-js';
 import type { BackgroundDataOperation } from '@briand/shared/background-data';
+import { classifyNotebookWriteResult } from '@briand/shared/notebook-crdt';
 import { canonicalJson, type ProtocolBundle } from '@briand/shared/record-schema';
 import { currentWriteGrant, importOwnerDefinitions, readVersion } from './dwn-helpers.js';
 import {
@@ -25,7 +26,7 @@ export function initBackgroundDwnSchema(db: DatabaseSync): void {
       );
       CREATE TABLE IF NOT EXISTS background_dwn_deletes (
         operation_id TEXT PRIMARY KEY, digest TEXT NOT NULL, record_id TEXT NOT NULL,
-        message_json TEXT NOT NULL, committed INTEGER NOT NULL DEFAULT 0
+        message_json TEXT NOT NULL, committed INTEGER NOT NULL DEFAULT 0, delegate_did TEXT
       );
       CREATE TABLE IF NOT EXISTS background_dwn_job_operations (job_id TEXT NOT NULL, operation_id TEXT NOT NULL, PRIMARY KEY(job_id,operation_id));
       CREATE TABLE IF NOT EXISTS background_dwn_forgotten_jobs (job_id TEXT PRIMARY KEY);
@@ -33,6 +34,10 @@ export function initBackgroundDwnSchema(db: DatabaseSync): void {
   const outboxCols = db.prepare('PRAGMA table_info(background_dwn_outbox)').all() as Array<{ name?: string }>;
   if (!outboxCols.some(col => col.name === 'delegate_did')) {
     db.exec('ALTER TABLE background_dwn_outbox ADD COLUMN delegate_did TEXT');
+  }
+  const deleteCols = db.prepare('PRAGMA table_info(background_dwn_deletes)').all() as Array<{ name?: string }>;
+  if (!deleteCols.some(col => col.name === 'delegate_did')) {
+    db.exec('ALTER TABLE background_dwn_deletes ADD COLUMN delegate_did TEXT');
   }
 }
 
@@ -69,10 +74,9 @@ export function forgetOutboxSources(db: DatabaseSync, recordIds: readonly string
 }
 
 function markOutboxCommitted(db: DatabaseSync, operationId: string): void {
-  db.prepare("UPDATE background_dwn_outbox SET state='committed',committed_at=? WHERE operation_id=?").run(
-    new Date().toISOString(),
-    operationId,
-  );
+  db.prepare(
+    "UPDATE background_dwn_outbox SET state='committed',message_json='',encrypted_data=x'',committed_at=? WHERE operation_id=?",
+  ).run(new Date().toISOString(), operationId);
 }
 
 function deletePreparedOutbox(db: DatabaseSync, operationId: string): void {
@@ -228,8 +232,29 @@ export async function executeOutboxWrite(
       ctx.importedDefinitions.delete(enbox);
     }
     if (!(options.trust202OnSend && sent.reply.status.code === 202)) {
-      const verified = await readVersion(enbox, prepared.record_id, module, path);
-      if (verified?.cid !== prepared.data_cid) throw remoteError(503);
+      const verified = await readVersion(enbox, prepared.record_id, module, path, { unsent: false });
+      if (verified?.cid !== prepared.data_cid) {
+        const err = remoteError(503);
+        if (sent.reply.status.code === 409) {
+          const replyStatus = sent.reply.status as {
+            code?: number;
+            detail?: string;
+            errorCode?: string;
+            info?: Record<string, unknown>;
+          };
+          (err as { dwnReply?: unknown }).dwnReply = replyStatus;
+          if (
+            classifyNotebookWriteResult({
+              code: replyStatus.code ?? 409,
+              errorCode: replyStatus.errorCode,
+              info: replyStatus.info,
+            }) === 'backstop'
+          ) {
+            deletePreparedOutbox(ctx.db, operationId);
+          }
+        }
+        throw err;
+      }
     }
   }
   assertActive();
@@ -254,18 +279,21 @@ export async function writeBinaryRecord(
     parentContextId?: string;
     messageTimestamp?: string;
     sourceJobId?: string;
+    digest?: string;
   },
   assertActive: () => void,
 ): Promise<{ recordId: string; dataCid: string }> {
-  const hash = digest(
-    canonicalJson({
-      module: input.module,
-      path: input.path,
-      parentContextId: input.parentContextId ?? null,
-      dataFormat: input.dataFormat,
-      sha256: createHash('sha256').update(input.bytes).digest('hex'),
-    }),
-  );
+  const hash =
+    input.digest ??
+    digest(
+      canonicalJson({
+        module: input.module,
+        path: input.path,
+        parentContextId: input.parentContextId ?? null,
+        dataFormat: input.dataFormat,
+        sha256: createHash('sha256').update(input.bytes).digest('hex'),
+      }),
+    );
   return executeOutboxWrite(ctx, {
     enbox,
     bundle,

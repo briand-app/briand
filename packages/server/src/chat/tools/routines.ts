@@ -1,7 +1,12 @@
 import { ROUTINE_CADENCES, ROUTINE_KINDS, type RoutineCadence, type RoutineKind } from '@briand/shared/routines';
 import type { InferenceTool } from '../../inference.js';
 import { knownTimeZone } from '../../record-repair.js';
+import { requestedRoutineDelete, requestedRoutineSave } from '../intent.js';
 import { type ChatTurnContext, defineChatTool } from '../types.js';
+
+function userTurnText(ctx: ChatTurnContext): string {
+  return [ctx.input.text, ...(ctx.state.appliedSteerings ?? []).map(item => item.text)].filter(Boolean).join('\n');
+}
 
 function buildRoutinesListTool(ctx: ChatTurnContext): InferenceTool {
   return defineChatTool(
@@ -78,7 +83,24 @@ function buildRoutineSaveTool(ctx: ChatTurnContext): InferenceTool {
     },
     ['name', 'kind', 'prompt', 'cadence'],
     async args => {
+      if (ctx.context.lease.job.origin?.channel === 'mcp') {
+        return {
+          result: {
+            status: 'routine_forbidden',
+            message: 'Connected tools cannot create or modify scheduled routines.',
+          },
+        };
+      }
       const routineId = typeof args.routineId === 'string' && args.routineId.trim() ? args.routineId.trim() : undefined;
+      if (!requestedRoutineSave(userTurnText(ctx), Boolean(routineId))) {
+        return {
+          result: {
+            status: 'no_routine_requested',
+            message:
+              'Offer to set up or update a routine if useful, and wait for the user to ask before creating or changing one.',
+          },
+        };
+      }
       const kind = (ROUTINE_KINDS as readonly string[]).includes(String(args.kind))
         ? (args.kind as RoutineKind)
         : 'briefing';
@@ -127,6 +149,22 @@ function buildRoutineDeleteTool(ctx: ChatTurnContext): InferenceTool {
     },
     ['routineId'],
     async args => {
+      if (ctx.context.lease.job.origin?.channel === 'mcp') {
+        return {
+          result: {
+            status: 'routine_forbidden',
+            message: 'Connected tools cannot delete scheduled routines.',
+          },
+        };
+      }
+      if (!requestedRoutineDelete(userTurnText(ctx))) {
+        return {
+          result: {
+            status: 'no_routine_requested',
+            message: 'Only delete a routine when the user explicitly asks to remove or cancel it.',
+          },
+        };
+      }
       const deleted = ctx.workspace.routines.delete(ctx.owner, String(args.routineId).trim());
       return { result: { status: deleted ? 'deleted' : 'not_found' } };
     },

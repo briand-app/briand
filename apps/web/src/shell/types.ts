@@ -46,6 +46,7 @@ export interface EditingAppPane {
 
 /** Cascading forget preview displayed before permanently removing a memory. */
 export interface PurgePreviewState {
+  ownerDid?: string;
   memory?: Memory;
   plan: PurgePreviewPlan;
 }

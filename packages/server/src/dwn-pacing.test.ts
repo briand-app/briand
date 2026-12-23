@@ -126,3 +126,49 @@ test('a request that is cancelled while waiting gives up its place, and accounts
   assert.ok(performance.now() - started < 500, 'Bob should not wait for Alice’s 1s refill');
   alice();
 });
+
+test('refused guards non-finite or non-positive retryAfterMs and does not refill burst tokens during rate-limit pause', async () => {
+  // 1. Non-finite / non-positive retryAfterMs must fall back to a finite pause instead of spinning on NaN forever.
+  let clock = 10_000;
+  const pacerNan = new DwnPacer({ perSecond: 10, burst: 10, inFlight: 4 }, () => clock);
+  for (const bad of [Number.NaN, Number.POSITIVE_INFINITY, Number.NEGATIVE_INFINITY, 0, -500]) {
+    pacerNan.refused(bad);
+  }
+  const internalNan = pacerNan as unknown as { pausedUntil: number; refilledAt: number; tokens: number };
+  assert.equal(Number.isFinite(internalNan.pausedUntil), true, 'pausedUntil must remain finite');
+  assert.equal(internalNan.pausedUntil, 11_000, 'fallback pause must be bounded (1000ms)');
+  assert.equal(internalNan.refilledAt, 11_000, 'refilledAt must advance to pausedUntil');
+  assert.equal(internalNan.tokens, 0);
+
+  // 2. Bucket must resume from an empty bucket after pause instead of accumulating full burst tokens during the pause.
+  let t = 50_000;
+  const pacer = new DwnPacer({ perSecond: 10, burst: 20, inFlight: 8 }, () => t);
+  pacer.refused(2_000); // pausedUntil = 52_000, refilledAt = 52_000, tokens = 0
+
+  let granted = 0;
+  const pending = Array.from({ length: 5 }, () =>
+    pacer.take().then(release => {
+      granted += 1;
+      release();
+    }),
+  );
+
+  // Jump right to pause end: bucket must still have 0 tokens (not 20 burst tokens!).
+  t = 52_000;
+  (pacer as unknown as { pump(): void }).pump();
+  await Promise.resolve();
+  assert.equal(granted, 0, 'No full burst tokens may refill during the pause');
+
+  // After 100ms past pause end at 10/s -> exactly 1 token available, not a burst of 5.
+  t = 52_100;
+  (pacer as unknown as { pump(): void }).pump();
+  await Promise.resolve();
+  assert.equal(granted, 1, 'Exactly one token should accrue after 100ms at 10 req/s');
+
+  // Advance enough time for remaining 4 tokens (400ms) and clean up timer.
+  t = 52_500;
+  (pacer as unknown as { pump(): void }).pump();
+  await Promise.all(pending);
+  assert.equal(granted, 5);
+  assert.equal(pacer.idle, true);
+});

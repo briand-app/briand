@@ -475,6 +475,13 @@ export const MCP_TOOL_INPUT_SCHEMAS: Readonly<Record<string, Record<string, unkn
         maximum: 10,
         description: 'Question round number from job_status when answering a clarification.',
       },
+      expectedQuestion: {
+        type: 'string',
+        minLength: 1,
+        maxLength: 2000,
+        description:
+          'Question prompt text from job_status when answering a clarification to guard against stale replies.',
+      },
       expectedAttempt: {
         type: 'integer',
         minimum: 1,

@@ -106,6 +106,7 @@ export interface EncryptedTransactionPayload {
   oauthBinding?: CanonicalOAuthBinding;
   connectorMeta?: ConnectorEnrollmentMeta;
   ownerConsent?: WalletOwnerConsentSelection;
+  browserConsentHash?: string;
   fetchedByWallet: boolean;
   secrets?: {
     requestKeyB64u: string;
@@ -177,6 +178,12 @@ export function hashUpgradeConfirmToken(
 ): Buffer {
   return createHash('sha256')
     .update(`enbox:wallet-upgrade-confirm:v1\0${transactionId}\0${ownerDid}\0${browserNonce}\0${confirmToken}`, 'utf8')
+    .digest();
+}
+
+export function hashBrowserConsentToken(transactionId: string, browserNonce: string, csrfToken: string): Buffer {
+  return createHash('sha256')
+    .update(`enbox:wallet-browser-consent:v1\0${transactionId}\0${browserNonce}\0${csrfToken}`, 'utf8')
     .digest();
 }
 

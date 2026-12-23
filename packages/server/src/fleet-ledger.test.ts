@@ -1,5 +1,6 @@
 import { describe, it } from 'node:test';
 import assert from 'node:assert/strict';
+import { createHash } from 'node:crypto';
 import { DidDht } from '@enbox/dids';
 import { ACCOUNT_GRANT_PROTOCOL } from '@briand/shared/auth-contract';
 import { syntheticAccountGrant } from '@briand/shared/synthetic-account';
@@ -52,5 +53,23 @@ describe('Workload Account Proofs and Machine Ledger', () => {
     assert.ok(ledger.getMachine(accountId)!.activeHours > 2000);
     assert.doesNotThrow(() => ledger.markMachineAwake(accountId));
     ledger.close();
+  });
+
+  it('derives distinct SHA-256 machineId and volumeId defaults for distinct did:dht accounts', () => {
+    const ledger = new FleetLedger({ path: ':memory:' });
+    try {
+      const a = ledger.ensureMachine('did:dht:account-alpha-111111');
+      const b = ledger.ensureMachine('did:dht:account-beta-222222');
+      assert.notEqual(a.machineId, b.machineId);
+      assert.notEqual(a.volumeId, b.volumeId);
+      const expectedA = createHash('sha256').update('did:dht:account-alpha-111111').digest('hex').slice(0, 12);
+      const expectedB = createHash('sha256').update('did:dht:account-beta-222222').digest('hex').slice(0, 12);
+      assert.equal(a.machineId, `cf-wkr-${expectedA}`);
+      assert.equal(a.volumeId, `vol_${expectedA}`);
+      assert.equal(b.machineId, `cf-wkr-${expectedB}`);
+      assert.equal(b.volumeId, `vol_${expectedB}`);
+    } finally {
+      ledger.close();
+    }
   });
 });

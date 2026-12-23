@@ -1,6 +1,16 @@
 import test from 'node:test';
 import assert from 'node:assert/strict';
-import { BrowserDataClient } from '@briand/web/enbox-client';
+import { deflateRawSync } from 'node:zlib';
+import { BrowserDataClient, browserData } from '@briand/web/enbox-client';
+import { ChangeStream } from '@briand/web/change-stream';
+import {
+  importExternalConversationsBatch,
+  inflateRawBytes,
+  upsertExternalConversationToDwn,
+} from '@briand/web/conversation-importer';
+import { sanitizeProfileJson } from '@briand/web/profile-service';
+import { executeCleanForget } from '@briand/web/purge-service';
+import { hydrateNotebookText, planNotebookEdit } from '@briand/shared/notebook-crdt';
 
 function fixture() {
   const owner = 'did:example:alice';
@@ -192,4 +202,242 @@ test('uncertain remote deletion retains local data until a successful retry conf
   await client.remove('message', saved.id, f.owner);
   assert.equal(f.local.size, 0);
   assert.equal(client.getSnapshot().pendingSync, 0);
+});
+
+test('sanitizeProfileJson drops unsafe website schemes on read while keeping http/https URLs', () => {
+  assert.equal(sanitizeProfileJson({ displayName: 'Alice', website: 'javascript:alert(1)' }).website, undefined);
+  assert.equal(sanitizeProfileJson({ displayName: 'Alice', website: '  JAVASCRIPT:alert(1) ' }).website, undefined);
+  assert.equal(
+    sanitizeProfileJson({ displayName: 'Alice', website: 'data:text/html,<script>alert(1)</script>' }).website,
+    undefined,
+  );
+  assert.equal(sanitizeProfileJson({ displayName: 'Alice', website: 'vbscript:msgbox(1)' }).website, undefined);
+  assert.equal(sanitizeProfileJson({ displayName: 'Alice', website: 'not-a-valid-url' }).website, undefined);
+  assert.equal(
+    sanitizeProfileJson({ displayName: 'Alice', website: 'https://alice.example.com/bio' }).website,
+    'https://alice.example.com/bio',
+  );
+  assert.equal(
+    sanitizeProfileJson({ displayName: 'Alice', website: 'http://alice.example.com' }).website,
+    'http://alice.example.com',
+  );
+});
+
+test('ChangeStream clears pending debounce timers and gathered events in end() so Account A events never fire into Account B', async () => {
+  const controllers = new Map<string, ReadableStreamDefaultController<Uint8Array>>();
+  const stream = new ChangeStream({
+    debounceMs: 40,
+    openStream: async (owner, signal) => {
+      const body = new ReadableStream<Uint8Array>({
+        start(controller) {
+          controllers.set(owner, controller);
+          signal.addEventListener(
+            'abort',
+            () => {
+              try {
+                controller.close();
+              } catch {}
+            },
+            { once: true },
+          );
+        },
+      });
+      return new Response(body, { status: 200, headers: { 'Content-Type': 'text/event-stream' } });
+    },
+  });
+
+  const receivedA: unknown[] = [];
+  const receivedB: unknown[] = [];
+  const encoder = new TextEncoder();
+
+  const unsubA = stream.watch('did:dht:alice', 'reviews', detail => receivedA.push(detail));
+  await new Promise(resolve => setTimeout(resolve, 10));
+
+  // Push a debounced Account A event (buffered for 40ms)
+  controllers
+    .get('did:dht:alice')
+    ?.enqueue(encoder.encode('event: change\ndata: {"topic":"reviews","reviews":[{"id":"alice-secret-review"}]}\n\n'));
+  await new Promise(resolve => setTimeout(resolve, 10));
+
+  // Immediately switch to Account B before Account A's 40ms debounce timer fires!
+  unsubA();
+  const unsubB = stream.watch('did:dht:bob', 'reviews', detail => receivedB.push(detail));
+
+  // Wait past debounce window — Account B MUST NEVER receive Account A's buffered review!
+  await new Promise(resolve => setTimeout(resolve, 80));
+  unsubB();
+
+  assert.deepEqual(receivedA, []);
+  assert.deepEqual(receivedB, [], 'Account A buffered SSE event must never fire into Account B');
+});
+
+test('forgetMemory and executeCleanForget pin expectedOwner so a mid-forget wallet switch cannot delete records from another account', async () => {
+  const f = fixture();
+  const client = f.reopen();
+  const saved = await client.createDurable<any>('memory', { content: 'Alice memory' }, f.owner);
+  // Switch active wallet to Bob
+  (client as any).enbox = { connectedDid: 'did:example:bob' };
+  await assert.rejects(client.forgetMemory(saved.id, f.owner), /wallet changed/);
+  assert.equal(f.local.size, 1, 'Switched wallet must not delete record');
+
+  // Verify executeCleanForget passes owner to forgetMemory and refuses when wallet switches mid-forget
+  const origGetSnapshot = browserData.getSnapshot;
+  const origRecordTombstone = browserData.recordPurgeTombstone;
+  const origForgetMemory = browserData.forgetMemory;
+  const origLocalAccess = browserData.localAccess;
+  const forgetCalls: Array<{ id: string; owner?: string }> = [];
+  let activeDid = 'did:dht:alice-purge';
+  try {
+    (browserData as any).getSnapshot = () => ({ phase: 'connected', did: activeDid, connection: 'active' });
+    (browserData as any).recordPurgeTombstone = async () => {
+      // Wallet switches to Bob right after tombstone write, before /background/forget and forgetMemory!
+      activeDid = 'did:dht:bob-purge';
+      return {
+        schemaVersion: 1,
+        purgeId: 'purge-1',
+        targetType: 'memory',
+        targetDigest: '0'.repeat(64),
+        cascadedDigests: [],
+        createdAt: new Date().toISOString(),
+        actorSpiffeId: 'spiffe://enbox.id/owner/0123456789abcdef/coordinator/browser-workspace',
+      };
+    };
+    (browserData as any).localAccess = async (expected?: string) => {
+      if (expected && expected !== activeDid) throw new Error('The connected wallet changed.');
+      throw new Error('Should not reach gateway for switched wallet');
+    };
+    (browserData as any).forgetMemory = async (id: string, expectedOwner?: string) => {
+      forgetCalls.push({ id, owner: expectedOwner });
+      if (expectedOwner && expectedOwner !== activeDid) throw new Error('The connected wallet changed.');
+    };
+
+    await assert.rejects(
+      () =>
+        executeCleanForget(
+          {
+            algorithm: 'inverse-dependency/v1',
+            target: { type: 'memory', id: 'mem-1' },
+            primaryMemoryIds: ['mem-1'],
+            derivedMemoryIds: ['mem-derived-1'],
+            allMemoryIds: ['mem-1', 'mem-derived-1'],
+            messageIds: [],
+            runIds: [],
+            indexSourceIds: ['mem-1', 'mem-derived-1'],
+            estimatedIndexPassages: 0,
+            summaryText: 'Test',
+          },
+          'did:dht:alice-purge',
+        ),
+      /wallet changed/,
+    );
+    assert.deepEqual(forgetCalls, [
+      { id: 'mem-derived-1', owner: 'did:dht:alice-purge' },
+      { id: 'mem-1', owner: 'did:dht:alice-purge' },
+    ]);
+  } finally {
+    (browserData as any).getSnapshot = origGetSnapshot;
+    (browserData as any).recordPurgeTombstone = origRecordTombstone;
+    (browserData as any).forgetMemory = origForgetMemory;
+    (browserData as any).localAccess = origLocalAccess;
+  }
+});
+
+test('conversation importer stops cleanly on abort or owner switch and inflateRawBytes enforces decompression size cap', async () => {
+  // 1. Decompression bomb cap in inflateRawBytes
+  const uncompressed = new Uint8Array(2 * 1024 * 1024); // 2 MiB of zeroes compresses tiny
+  const deflated = new Uint8Array(deflateRawSync(uncompressed));
+  assert.ok(deflated.byteLength < 10_000, 'Compressed fixture should be highly compressible');
+  await assert.rejects(() => inflateRawBytes(deflated, 256 * 1024), /decompression safety limit/i);
+  // Under cap succeeds cleanly
+  const okSmall = await inflateRawBytes(new Uint8Array(deflateRawSync(new TextEncoder().encode('hello world'))), 1024);
+  assert.equal(new TextDecoder().decode(okSmall), 'hello world');
+
+  // 2. Abort & owner switch stop importing into Account B's DWN
+  const origGetSnapshot = browserData.getSnapshot;
+  const origReadLocalState = browserData.readLocalState;
+  const origList = browserData.list;
+  const origCreateDurable = browserData.createDurable;
+  const origWriteLocalState = browserData.writeLocalState;
+  const origFlushPending = browserData.flushPending;
+  const createdForOwners: string[] = [];
+  let activeDid = 'did:dht:alice-import';
+
+  try {
+    (browserData as any).getSnapshot = () => ({ phase: 'connected', did: activeDid, connection: 'active' });
+    (browserData as any).readLocalState = async () => ({});
+    (browserData as any).list = async () => [];
+    (browserData as any).writeLocalState = async () => {};
+    (browserData as any).flushPending = async () => ({ remaining: 0 });
+    (browserData as any).createDurable = async (_type: string, data: any, owner: string) => {
+      createdForOwners.push(owner);
+      // Simulate account switch right after first conversation starts
+      if (createdForOwners.length === 1) {
+        activeDid = 'did:dht:bob-import';
+      }
+      return { id: `rec-${createdForOwners.length}`, ...data };
+    };
+
+    const resSwitched = await importExternalConversationsBatch(
+      [
+        {
+          externalId: 'c1',
+          title: 'Conv 1',
+          source: 'claude',
+          messages: [{ role: 'user', content: 'Hello from Alice' }],
+        },
+        {
+          externalId: 'c2',
+          title: 'Conv 2',
+          source: 'claude',
+          messages: [{ role: 'user', content: 'Must not go to Bob' }],
+        },
+      ],
+      undefined,
+      { expectedOwner: 'did:dht:alice-import' },
+    );
+    assert.equal(resSwitched.aborted, true);
+    assert.equal(createdForOwners.includes('did:dht:bob-import'), false, 'Must never write into Account B');
+
+    // Aborted signal stops immediately with zero writes
+    activeDid = 'did:dht:alice-import';
+    createdForOwners.length = 0;
+    const ac = new AbortController();
+    ac.abort();
+    const resAborted = await upsertExternalConversationToDwn(
+      {
+        externalId: 'c3',
+        title: 'Aborted',
+        source: 'chatgpt',
+        messages: [{ role: 'user', content: 'Should not write' }],
+      },
+      { signal: ac.signal, expectedOwner: 'did:dht:alice-import' },
+    );
+    assert.equal(resAborted, null);
+    assert.equal(createdForOwners.length, 0);
+  } finally {
+    (browserData as any).getSnapshot = origGetSnapshot;
+    (browserData as any).readLocalState = origReadLocalState;
+    (browserData as any).list = origList;
+    (browserData as any).createDurable = origCreateDurable;
+    (browserData as any).writeLocalState = origWriteLocalState;
+    (browserData as any).flushPending = origFlushPending;
+  }
+});
+
+test('hydrateNotebookText and planNotebookEdit throw on corrupt/non-envelope deltas instead of silently dropping content', () => {
+  const corruptDelta = { recordId: 'delta-bad-1', bytes: new Uint8Array([0xde, 0xad, 0xbe, 0xef]) };
+  assert.throws(() => hydrateNotebookText([corruptDelta]), /Failed to apply notebook delta delta-bad-1/);
+  assert.throws(
+    () => planNotebookEdit([corruptDelta], { mode: 'append', text: 'More notes' }),
+    /Failed to apply notebook delta delta-bad-1/,
+  );
+
+  // Valid round-trip still works cleanly
+  const created = planNotebookEdit([], { mode: 'create', text: 'Initial note' });
+  try {
+    assert.ok(created.delta);
+    assert.equal(hydrateNotebookText([{ recordId: 'delta-1', bytes: created.delta }]), 'Initial note');
+  } finally {
+    created.destroy();
+  }
 });

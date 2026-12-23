@@ -5,11 +5,15 @@ import type { Response } from 'express';
 import { ChangeFeed, OwnerChangeListeners } from './change-feed.js';
 
 /** Just enough of an Express response to observe what the feed writes. */
-function fakeResponse(options: { buffered?: number } = {}) {
+function fakeResponse(
+  options: { buffered?: number; closed?: boolean; destroyed?: boolean; writableEnded?: boolean } = {},
+) {
   const emitter = new EventEmitter();
   const frames: string[] = [];
   const res = {
-    writableEnded: false,
+    closed: options.closed ?? false,
+    destroyed: options.destroyed ?? false,
+    writableEnded: options.writableEnded ?? false,
     writableLength: options.buffered ?? 0,
     status: 0,
     writeHead(status: number) {
@@ -23,6 +27,15 @@ function fakeResponse(options: { buffered?: number } = {}) {
     end() {
       if (!res.writableEnded) {
         res.writableEnded = true;
+        res.closed = true;
+        emitter.emit('close');
+      }
+      return res;
+    },
+    destroy() {
+      if (!res.destroyed) {
+        res.destroyed = true;
+        res.closed = true;
         emitter.emit('close');
       }
       return res;
@@ -58,19 +71,35 @@ test('a burst of writes reaches the owner as one change per topic, and no other 
   feed.close();
 });
 
-test('each owner keeps a bounded number of streams, and a tab that stops reading is dropped', async () => {
+test('each owner keeps a bounded number of streams, and a tab that stops reading is destroyed immediately', async () => {
   const feed = new ChangeFeed();
   const tabs = Array.from({ length: 9 }, () => fakeResponse());
   for (const tab of tabs) feed.open('did:alice', tab.typed, async () => true);
-  assert.equal(tabs[0].res.writableEnded, true, 'the oldest tab makes room for the ninth');
-  assert.ok(tabs.slice(1).every(tab => !tab.res.writableEnded));
+  assert.equal(tabs[0].res.destroyed, true, 'the oldest tab is destroyed immediately to make room for the ninth');
+  assert.ok(tabs.slice(1).every(tab => !tab.res.writableEnded && !tab.res.destroyed));
 
   const stuck = fakeResponse({ buffered: 1024 * 1024 });
   const other = new ChangeFeed();
   other.open('did:carol', stuck.typed, async () => true);
+  assert.equal(stuck.res.destroyed, true, 'backpressured stream is destroyed immediately on write');
   other.notify('did:carol', 'jobs');
   await tick();
-  assert.equal(stuck.res.writableEnded, true);
+  assert.equal(stuck.frames.length, 0);
+
+  // Already-closed / destroyed / ended responses are refused by open().
+  assert.equal(
+    feed.open('did:alice', fakeResponse({ closed: true }).typed, async () => true),
+    false,
+  );
+  assert.equal(
+    feed.open('did:alice', fakeResponse({ destroyed: true }).typed, async () => true),
+    false,
+  );
+  assert.equal(
+    feed.open('did:alice', fakeResponse({ writableEnded: true }).typed, async () => true),
+    false,
+  );
+
   feed.close();
   other.close();
 });

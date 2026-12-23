@@ -397,6 +397,58 @@ function reattachUnknownFields(
   return merged;
 }
 
+function isPlainObject(value: unknown): value is Record<string, unknown> {
+  return Boolean(value && typeof value === 'object' && !Array.isArray(value));
+}
+
+function deepEqualUnknown(a: unknown, b: unknown, depth = 0): boolean {
+  if (Object.is(a, b)) return true;
+  if (depth > 20 || a === null || b === null || typeof a !== 'object' || typeof b !== 'object') return false;
+  if (Array.isArray(a) || Array.isArray(b)) {
+    if (!Array.isArray(a) || !Array.isArray(b) || a.length !== b.length) return false;
+    for (let i = 0; i < a.length; i++) {
+      if (!deepEqualUnknown(a[i], b[i], depth + 1)) return false;
+    }
+    return true;
+  }
+  const aKeys = Object.keys(a as Record<string, unknown>);
+  const bKeys = Object.keys(b as Record<string, unknown>);
+  if (aKeys.length !== bKeys.length) return false;
+  for (const key of aKeys) {
+    if (!Object.prototype.hasOwnProperty.call(b, key)) return false;
+    if (!deepEqualUnknown((a as Record<string, unknown>)[key], (b as Record<string, unknown>)[key], depth + 1)) {
+      return false;
+    }
+  }
+  return true;
+}
+
+function stripInheritedUnknownFields(
+  value: Record<string, unknown>,
+  existingUnknown: Record<string, unknown>,
+  schema: SchemaNode | undefined,
+  rootSchema?: SchemaNode,
+  schemas?: SchemaMap,
+  depth = 0,
+): Record<string, unknown> {
+  if (depth > 10 || Object.keys(existingUnknown).length === 0) return value;
+  const knownProps = collectKnownPropertyKeys(schema, rootSchema, schemas);
+  if (knownProps.size === 0) return value;
+  const out: Record<string, unknown> = { ...value };
+  for (const [key, unknownEntry] of Object.entries(existingUnknown)) {
+    if (!(key in out)) continue;
+    const childSchema = knownProps.get(key);
+    if (!childSchema) {
+      if (deepEqualUnknown(out[key], unknownEntry)) {
+        delete out[key];
+      }
+    } else if (isPlainObject(out[key]) && isPlainObject(unknownEntry)) {
+      out[key] = stripInheritedUnknownFields(out[key], unknownEntry, childSchema, rootSchema, schemas, depth + 1);
+    }
+  }
+  return out;
+}
+
 /**
  * Forward-compatible patch preparation for strictly additive in-place module upgrades.
  *
@@ -431,17 +483,11 @@ export function prepareForwardCompatiblePatch(
       }
     }
   }
-  // If an app copied `...record.data` including unknown fields from an additive upgrade, strip
-  // ONLY exact-match inherited unknown fields from `toValidate` (they are re-attached into `toWrite`),
-  // while keeping any brand-new unknown fields the app invented so Ajv rejects typos.
-  const knownProps = collectKnownPropertyKeys(root, root, schemaMap);
-  if (knownProps.size > 0) {
-    for (const key of Object.keys(existingUnknown)) {
-      if (!knownProps.has(key) && key in combined && combined[key] === existingUnknown[key]) {
-        delete combined[key];
-      }
-    }
-  }
+  // If an app copied `...record.data` including unknown fields from an additive upgrade (including
+  // non-primitive objects/arrays and nested unknown fields), strip ONLY deep-equal inherited unknown
+  // fields from `toValidate` (they are re-attached into `toWrite`), while keeping any brand-new or
+  // modified unknown fields the app invented so Ajv rejects typos.
+  combined = stripInheritedUnknownFields(combined, existingUnknown, root, root, schemaMap);
 
   const toValidate = normalizeRecordForSchema(combined, schema, schemas, options?.nowIso);
   const toWrite = reattachUnknownFields(toValidate, existingUnknown);

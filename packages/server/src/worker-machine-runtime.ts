@@ -18,6 +18,7 @@ import { MicroAppArtifactStore } from './microapp-artifacts.js';
 import { BACKGROUND_CONTEXT_ID, internalWorkspaceBundle, BriandProtocol } from '@briand/shared/workspace-protocol';
 import { FILES_PROTOCOL_URI } from '@briand/shared/files-protocol';
 import { NOTEBOOK_PROTOCOL_URI } from '@briand/shared/notebook-crdt';
+import { SESSION_PROTOCOL_URI } from '@briand/shared/session-protocol';
 import {
   buildConnectorSpiffeId,
   buildCoordinatorSpiffeId,
@@ -675,19 +676,29 @@ export class WorkerMachineRuntime {
     const module =
       operation?.operation === 'attachment' || operation?.operation === 'write-attachment'
         ? BRIAND_PROTOCOL_URI
-        : operation?.operation === 'write-file' ||
-            operation?.operation === 'promote-attachment-to-file' ||
-            operation?.operation === 'read-file'
-          ? FILES_PROTOCOL_URI
-          : operation?.operation === 'notebook-read' || operation?.operation === 'notebook-write'
-            ? NOTEBOOK_PROTOCOL_URI
-            : operation && 'module' in operation
-              ? operation.module
-              : undefined;
+        : operation?.operation === 'session-snapshots'
+          ? SESSION_PROTOCOL_URI
+          : operation?.operation === 'write-file' ||
+              operation?.operation === 'promote-attachment-to-file' ||
+              operation?.operation === 'read-file'
+            ? FILES_PROTOCOL_URI
+            : operation?.operation === 'notebook-read' || operation?.operation === 'notebook-write'
+              ? NOTEBOOK_PROTOCOL_URI
+              : operation && 'module' in operation
+                ? operation.module
+                : undefined;
+    const operationPath =
+      operation && 'path' in operation && operation.path && operation.path !== '*' ? operation.path : undefined;
     const candidates = [
       BACKGROUND_CONTEXT_ID,
       ...archived
-        .filter(row => !module || (JSON.parse(row.allowed_protocols_json) as string[]).includes(module))
+        .filter(row => {
+          const allowed = JSON.parse(row.allowed_protocols_json) as string[];
+          if (module && !allowed.includes(module)) return false;
+          if (operation?.operation === 'promote-attachment-to-file' && !allowed.includes(BRIAND_PROTOCOL_URI))
+            return false;
+          return true;
+        })
         .map(row => row.context_id),
     ];
     let first: { enbox: Enbox; allowedModules: readonly string[] } | undefined;
@@ -733,6 +744,8 @@ export class WorkerMachineRuntime {
           verify,
         );
         if (module && !allowedProtocols.includes(module)) continue;
+        if (operation?.operation === 'promote-attachment-to-file' && !allowedProtocols.includes(BRIAND_PROTOCOL_URI))
+          continue;
         if (module) {
           let methods = [DwnInterface.RecordsQuery, DwnInterface.RecordsRead];
           if (operation?.operation === 'commit') methods = [DwnInterface.RecordsWrite];
@@ -740,7 +753,8 @@ export class WorkerMachineRuntime {
           if (
             operation?.operation === 'attachment' ||
             operation?.operation === 'read-file' ||
-            operation?.operation === 'notebook-read'
+            operation?.operation === 'notebook-read' ||
+            operation?.operation === 'session-snapshots'
           )
             methods = [DwnInterface.RecordsRead, DwnInterface.RecordsQuery];
           if (
@@ -754,15 +768,17 @@ export class WorkerMachineRuntime {
             methods.push(DwnInterface.RecordsWrite);
           if (operation?.operation === 'check-access' && operation.access === 'delete')
             methods.push(DwnInterface.RecordsDelete);
-          if (
-            !(await hasCurrentModuleGrants(
+          const hasPrimaryGrants = await hasCurrentModuleGrants(handle.enbox, module, operationPath, methods, verify);
+          const hasAttachmentReadGrants =
+            operation?.operation !== 'promote-attachment-to-file' ||
+            (await hasCurrentModuleGrants(
               handle.enbox,
-              module,
-              operation && 'path' in operation ? operation.path : undefined,
-              methods,
+              BRIAND_PROTOCOL_URI,
+              undefined,
+              [DwnInterface.RecordsRead, DwnInterface.RecordsQuery],
               verify,
-            ))
-          ) {
+            ));
+          if (!hasPrimaryGrants || !hasAttachmentReadGrants) {
             if (verify) this.refusedSessions.add(refusal(contextId, module));
             continue;
           }

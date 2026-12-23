@@ -355,6 +355,22 @@ export interface ExecuteWorkerLotCommandOptions {
   stdin?: string | Buffer;
   extraReadOnlyPaths?: readonly string[];
   activeChildrenSink?: Set<ChildProcess>;
+  signal?: AbortSignal;
+}
+
+function killProcessTree(child: ChildProcess): void {
+  if (process.platform !== 'win32' && typeof child.pid === 'number' && child.pid > 0) {
+    try {
+      process.kill(-child.pid, 'SIGKILL');
+    } catch {
+      /* process group may have already exited */
+    }
+  }
+  try {
+    child.kill('SIGKILL');
+  } catch {
+    /* process may have already exited */
+  }
 }
 
 /** Executes a command inside a worker's isolated lot work directory.
@@ -409,12 +425,18 @@ export async function executeWorkerLotCommand(
   };
 
   return new Promise<SandboxExecutionResult>((resolvePromise, rejectPromise) => {
+    if (options.signal?.aborted) {
+      rejectPromise(new WorkerSandboxSecurityError('Worker lot command aborted.', 'SANDBOX_ABORTED', 499));
+      return;
+    }
     const hasStdin = options.stdin !== undefined;
+    const isPosix = process.platform !== 'win32';
     let child: ChildProcess;
     try {
       child = spawn(executable, args, {
         cwd: layout.workDir,
         env,
+        detached: isPosix,
         stdio:
           seccompHostFd !== undefined
             ? [hasStdin ? 'pipe' : 'ignore', 'pipe', 'pipe', seccompHostFd]
@@ -431,7 +453,18 @@ export async function executeWorkerLotCommand(
     }
     options.activeChildrenSink?.add(child);
 
+    let timedOut = false;
+    let aborted = false;
+    let outputOverflow = false;
+
+    const onAbort = () => {
+      aborted = true;
+      killProcessTree(child);
+    };
+    options.signal?.addEventListener('abort', onAbort, { once: true });
+
     const cleanup = () => {
+      options.signal?.removeEventListener('abort', onAbort);
       options.activeChildrenSink?.delete(child);
     };
 
@@ -444,18 +477,16 @@ export async function executeWorkerLotCommand(
     const errChunks: Buffer[] = [];
     let outLen = 0;
     let errLen = 0;
-    let timedOut = false;
-    let outputOverflow = false;
 
     const timer = setTimeout(() => {
       timedOut = true;
-      child.kill('SIGKILL');
+      killProcessTree(child);
     }, timeoutMs);
 
     child.stdout?.on('data', (chunk: Buffer) => {
       if (options.strictMaxOutput && outLen + chunk.byteLength > maxOutputBytes) {
         outputOverflow = true;
-        child.kill('SIGKILL');
+        killProcessTree(child);
         return;
       }
       if (outLen < maxOutputBytes * 2) {
@@ -469,8 +500,12 @@ export async function executeWorkerLotCommand(
         errLen += chunk.byteLength;
       }
     });
+    child.on('exit', () => {
+      killProcessTree(child);
+    });
     child.on('error', err => {
       clearTimeout(timer);
+      killProcessTree(child);
       cleanup();
       rejectPromise(
         new WorkerSandboxSecurityError(`Sandbox process failed to start: ${err.message}`, 'SANDBOX_EXEC_ERROR', 500),
@@ -478,11 +513,16 @@ export async function executeWorkerLotCommand(
     });
     child.on('close', code => {
       clearTimeout(timer);
+      killProcessTree(child);
       cleanup();
       if (timedOut) {
         rejectPromise(
           new WorkerSandboxSecurityError(`Worker lot command timed out after ${timeoutMs}ms.`, 'SANDBOX_TIMEOUT', 408),
         );
+        return;
+      }
+      if (aborted) {
+        rejectPromise(new WorkerSandboxSecurityError('Worker lot command aborted.', 'SANDBOX_ABORTED', 499));
         return;
       }
       if (outputOverflow) {
@@ -543,11 +583,7 @@ export class WorkerSandboxManager {
 
   async terminateAll(): Promise<void> {
     for (const child of this.activeChildProcesses) {
-      try {
-        child.kill('SIGKILL');
-      } catch {
-        /* ignore exited process */
-      }
+      killProcessTree(child);
     }
     this.activeChildProcesses.clear();
   }

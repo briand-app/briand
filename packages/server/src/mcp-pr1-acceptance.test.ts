@@ -24,7 +24,7 @@ import {
   postMcpRpc,
 } from './test-support/mcp-http-harness.js';
 import { MCP_TOOL_INPUT_SCHEMAS, validateMcpToolArguments } from './mcp/tool-contracts.js';
-import { computeS256CodeChallenge, OAuthIssuer } from './wallet-oauth/oidc-issuer.js';
+import { computeS256CodeChallenge, OAuthIssuer, resolveOwnerApprovedOAuthScopes } from './wallet-oauth/oidc-issuer.js';
 import { WalletTransactionStore } from './wallet-oauth/wallet-transactions.js';
 
 const TEST_MASTER_KEY = 'pr1-acceptance-master-key-minimum-32-bytes!!';
@@ -1011,5 +1011,343 @@ test('PR1: host-compatible memory_propose schema, key-only rejection across all 
     http.closeAllConnections();
     await closeServer();
     issuer.close();
+  }
+});
+
+test('Batch 1 Fix 1: production OAuth blocks format=json, cross-origin/missing-cookie /verify & /confirm, JSON confirm_token, and programmatic scope escalation', async () => {
+  const dir = mkdtempSync(join(tmpdir(), 'briand-b1-oauth-prod-'));
+  const h = await PlatformAgentTestHarness.setup({
+    agentClass: EnboxUserAgent,
+    agentStores: 'memory',
+    testDataLocation: join(dir, 'agent'),
+  });
+  await h.createAgentDid({ publish: false });
+  h.agent.rpc = createInProcessDwnRpc(h);
+  const alice = await h.createIdentity({
+    name: 'Alice Prod Consent',
+    publish: false,
+    testDwnUrls: ['https://dwn.example.test'],
+  });
+  const aliceEnbox = new Enbox({ agent: h.agent, connectedDid: alice.did.uri });
+  await aliceEnbox.using(BriandProtocol).configure();
+  const resolver = { resolve: async (did: string) => h.agent.did.resolve(did) };
+
+  // Unit check: resolveOwnerApprovedOAuthScopes rejects unrequested scope escalation outside interactiveConsent
+  assert.throws(
+    () =>
+      resolveOwnerApprovedOAuthScopes({
+        requestedScopes: ['memory:read'],
+        ownerSelectedScopes: ['memory:read', 'apps:publish', 'apps:manage'],
+      }),
+    (err: unknown) =>
+      (err as { status?: number; code?: string }).status === 403 && (err as { code?: string }).code === 'invalid_scope',
+  );
+  // Inside interactiveConsent: owner checking default/optional capabilities succeeds
+  assert.deepEqual(
+    resolveOwnerApprovedOAuthScopes({
+      requestedScopes: ['memory:read'],
+      ownerSelectedScopes: ['memory:read', 'memory:propose', 'offline_access'],
+      interactiveConsent: true,
+    }),
+    ['memory:read', 'memory:propose', 'offline_access'],
+  );
+
+  // Production OAuth server pinned to https://api.briand.app (real production topology:
+  // consumer web origin https://briand.app, OAuth issuer origin https://api.briand.app).
+  const prodIssuerUrl = 'https://api.briand.app';
+  const prodIssuer = new OAuthIssuer({
+    dbPath: join(dir, 'prod-oauth.sqlite'),
+    masterKey: TEST_MASTER_KEY,
+    issuerUrl: prodIssuerUrl,
+    production: true,
+    didResolver: resolver as never,
+    defaultDwnEndpoints: ['https://dwn.example.test'],
+  });
+  const prodApp = createApp({
+    origin: 'https://briand.app',
+    production: true,
+    auth: new InferenceAuth({
+      managementVerifier: async () => true,
+      audience: ['https://briand.app'],
+      secure: false,
+    }),
+    oauthIssuer: prodIssuer,
+    inference: createMcpFixtureInference(),
+  });
+  const started = await startHttpServer(prodApp);
+  const { baseUrl } = started;
+
+  try {
+    const client = prodIssuer.connectController.registerDcrClient({
+      client_name: 'Prod Test Client',
+      redirect_uris: ['https://client.example/callback'],
+    });
+    const verifier = randomBytes(32).toString('base64url');
+    const challenge = computeS256CodeChallenge(verifier);
+    const baseQuery =
+      `response_type=code&client_id=${encodeURIComponent(client.clientId)}` +
+      `&redirect_uri=${encodeURIComponent('https://client.example/callback')}` +
+      `&code_challenge=${challenge}&code_challenge_method=S256` +
+      `&resource=${encodeURIComponent(`${prodIssuerUrl}/mcp`)}&scope=${encodeURIComponent('memory:read')}`;
+
+    // 1. Production rejects ?format=json and JSON-only Accept on GET /oauth/authorize with 400
+    const jsonQueryRes = await fetch(`${baseUrl}/oauth/authorize?${baseQuery}&format=json`);
+    assert.equal(jsonQueryRes.status, 400);
+    const jsonAcceptRes = await fetch(`${baseUrl}/oauth/authorize?${baseQuery}`, {
+      headers: { Accept: 'application/json' },
+    });
+    assert.equal(jsonAcceptRes.status, 400);
+
+    // 2. HTML GET /oauth/authorize sets HttpOnly SameSite=Lax Secure consent cookie and renders consent_csrf
+    const htmlRes = await fetch(`${baseUrl}/oauth/authorize?${baseQuery}`, {
+      headers: { Accept: 'text/html' },
+    });
+    assert.equal(htmlRes.status, 200);
+    const setCookieHeader = htmlRes.headers.get('set-cookie') || '';
+    assert.match(setCookieHeader, /^briand_oauth_consent=/);
+    assert.match(setCookieHeader, /HttpOnly/i);
+    assert.match(setCookieHeader, /SameSite=Lax/i);
+    assert.match(setCookieHeader, /Secure/i);
+    const consentCookie = setCookieHeader.split(';')[0]!;
+    const html = await htmlRes.text();
+    const txMatch = /action="\/oauth\/authorize\/([^/]+)\/verify"/.exec(html);
+    const csrfMatch = /name="consent_csrf" value="([^"]+)"/.exec(html);
+    assert.ok(txMatch?.[1], 'expected transactionId in form action');
+    assert.ok(csrfMatch?.[1], 'expected consent_csrf hidden input in authorize HTML');
+    const txId = txMatch[1];
+    const consentCsrf = csrfMatch[1];
+
+    // 3. Cross-origin (including https://evil.example and sibling origin https://briand.app) & cross-site POST /verify are rejected with 403
+    for (const badOrigin of ['https://evil.example', 'https://briand.app']) {
+      const crossOriginVerify = await fetch(`${baseUrl}/oauth/authorize/${txId}/verify`, {
+        method: 'POST',
+        headers: {
+          Origin: badOrigin,
+          Cookie: consentCookie,
+          'Content-Type': 'application/x-www-form-urlencoded',
+          Accept: 'text/html',
+        },
+        body: new URLSearchParams({
+          consent_submitted: '1',
+          consent_csrf: consentCsrf,
+          approved_scopes: 'memory:read',
+        }).toString(),
+      });
+      assert.equal(crossOriginVerify.status, 403, `Expected 403 for Origin ${badOrigin}`);
+    }
+
+    const crossSiteVerify = await fetch(`${baseUrl}/oauth/authorize/${txId}/verify`, {
+      method: 'POST',
+      headers: {
+        'Sec-Fetch-Site': 'cross-site',
+        Cookie: consentCookie,
+        'Content-Type': 'application/x-www-form-urlencoded',
+        Accept: 'text/html',
+      },
+      body: new URLSearchParams({
+        consent_submitted: '1',
+        consent_csrf: consentCsrf,
+        approved_scopes: 'memory:read',
+      }).toString(),
+    });
+    assert.equal(crossSiteVerify.status, 403);
+
+    // 4. Missing consent cookie or wrong consent_csrf on /verify is rejected with 403 (and leaks no retry form)
+    const missingCookieVerify = await fetch(`${baseUrl}/oauth/authorize/${txId}/verify`, {
+      method: 'POST',
+      headers: {
+        Origin: prodIssuerUrl,
+        'Content-Type': 'application/x-www-form-urlencoded',
+        Accept: 'text/html',
+      },
+      body: new URLSearchParams({
+        consent_submitted: '1',
+        consent_csrf: consentCsrf,
+        approved_scopes: 'memory:read',
+      }).toString(),
+    });
+    assert.equal(missingCookieVerify.status, 403);
+    assert.doesNotMatch(await missingCookieVerify.text(), /id="verify-form"/);
+
+    const badCsrfVerify = await fetch(`${baseUrl}/oauth/authorize/${txId}/verify`, {
+      method: 'POST',
+      headers: {
+        Origin: prodIssuerUrl,
+        Cookie: consentCookie,
+        'Content-Type': 'application/x-www-form-urlencoded',
+        Accept: 'text/html',
+      },
+      body: new URLSearchParams({
+        consent_submitted: '1',
+        consent_csrf: 'wrong-csrf-token-00000000',
+        approved_scopes: 'memory:read',
+      }).toString(),
+    });
+    assert.equal(badCsrfVerify.status, 403);
+
+    // 5. Production blocks ?format=json on /verify with 400
+    const formatJsonVerify = await fetch(`${baseUrl}/oauth/authorize/${txId}/verify?format=json`, {
+      method: 'POST',
+      headers: { Origin: prodIssuerUrl, Cookie: consentCookie, 'Content-Type': 'application/json' },
+      body: JSON.stringify({ consent_csrf: consentCsrf }),
+    });
+    assert.equal(formatJsonVerify.status, 400);
+
+    // 6. Seed an existing connection, approve via relay on local test server, and trigger Step 2 upgrade via /verify
+    //    with Accept: application/json: production must NEVER return confirm_token in JSON alongside Set-Cookie; must return HTML!
+    await prodIssuer.connectController.upsertConnectorEntry({
+      ownerDid: alice.did.uri,
+      clientId: client.clientId,
+      displayName: client.displayName,
+      allowedProtocols: [BRIAND_PROTOCOL_URI],
+      allowedMemoryScopes: ['fact'],
+      grantedScopes: ['memory:read'],
+    });
+    const pendingUri = prodIssuer.walletTransactions.getPendingWalletUri(txId)!;
+    assert.ok(pendingUri);
+    const { ConnectProvider, createConnectVerificationHandshake, parseWalletConnectUri, postRelayHandshake } =
+      await import('@enbox/connect');
+    const { executeConnectApproval } = await import('@enbox/agent');
+    const parsedWalletUri = parseWalletConnectUri(pendingUri)!;
+    const localReqUrl = parsedWalletUri.requestUri.replace(prodIssuerUrl, baseUrl);
+    const reqJwe = await (await fetch(localReqUrl)).text();
+    const openedReq = await ConnectProvider.openRequest({
+      jwe: reqJwe,
+      decryption: { mode: 'dir', requestKey: parsedWalletUri.encryptionKey },
+    });
+    assert.equal(openedReq.reply.mode, 'direct_post');
+    const handshake = await createConnectVerificationHandshake({ request: openedReq, requestJwe: reqJwe });
+    const localCallbackUrl = openedReq.reply.callbackUrl.replace(prodIssuerUrl, baseUrl);
+    await postRelayHandshake({
+      callbackUrl: localCallbackUrl,
+      state: openedReq.state,
+      walletEpk: handshake.walletEpk,
+    });
+    const approvalResult = await executeConnectApproval({
+      agent: h.agent,
+      providerDid: alice.did.uri,
+      request: openedReq,
+      transport: 'relay',
+      verifiedRequesterOrigin: prodIssuerUrl,
+    });
+    const { responseSigner, ...connectApproval } = approvalResult;
+    const sealedApproval = await ConnectProvider.sealApprovedResponse({
+      request: openedReq,
+      providerDid: alice.did.uri,
+      approval: connectApproval,
+      signer: responseSigner,
+      handshakeKey: handshake.walletEpk,
+    });
+    const cbRes = await fetch(localCallbackUrl, {
+      method: 'POST',
+      headers: { 'Content-Type': 'application/x-www-form-urlencoded' },
+      body: new URLSearchParams({ state: openedReq.state, id_token: sealedApproval }).toString(),
+    });
+    assert.equal(cbRes.status, 201);
+
+    const upgradeVerifyRes = await fetch(`${baseUrl}/oauth/authorize/${txId}/verify`, {
+      method: 'POST',
+      headers: {
+        Origin: prodIssuerUrl,
+        Cookie: consentCookie,
+        'Content-Type': 'application/x-www-form-urlencoded',
+        Accept: 'application/json',
+      },
+      body: new URLSearchParams({
+        consent_submitted: '1',
+        consent_csrf: consentCsrf,
+        consent_mode: 'initial',
+        approved_scopes: 'memory:read',
+      }).toString(),
+    });
+    assert.equal(upgradeVerifyRes.status, 200);
+    assert.match(
+      upgradeVerifyRes.headers.get('content-type') || '',
+      /text\/html/,
+      'production must return HTML, never JSON confirm_token',
+    );
+    const confirmCookie = (upgradeVerifyRes.headers.get('set-cookie') || '').split(';')[0]!;
+    assert.ok(confirmCookie.startsWith('briand_oauth_confirm='));
+    const confirmHtml = await upgradeVerifyRes.text();
+    const confirmTokMatch = /name="confirm_token" value="([^"]+)"/.exec(confirmHtml);
+    assert.ok(confirmTokMatch?.[1]);
+
+    // 7. Cross-origin and missing-consent-cookie /confirm are rejected with 403
+    const crossOriginConfirm = await fetch(`${baseUrl}/oauth/authorize/${txId}/confirm`, {
+      method: 'POST',
+      headers: {
+        Origin: 'https://evil.example',
+        Cookie: `${consentCookie}; ${confirmCookie}`,
+        'Content-Type': 'application/x-www-form-urlencoded',
+        Accept: 'text/html',
+      },
+      body: new URLSearchParams({
+        consent_submitted: '1',
+        consent_csrf: consentCsrf,
+        confirm_token: confirmTokMatch[1],
+        decision: 'continue',
+        approved_scopes: 'memory:read',
+        allowed_memory_scopes: 'fact',
+      }).toString(),
+    });
+    assert.equal(crossOriginConfirm.status, 403);
+
+    const missingConsentCookieConfirm = await fetch(`${baseUrl}/oauth/authorize/${txId}/confirm`, {
+      method: 'POST',
+      headers: {
+        Origin: prodIssuerUrl,
+        Cookie: confirmCookie,
+        'Content-Type': 'application/x-www-form-urlencoded',
+        Accept: 'text/html',
+      },
+      body: new URLSearchParams({
+        consent_submitted: '1',
+        consent_csrf: consentCsrf,
+        confirm_token: confirmTokMatch[1],
+        decision: 'continue',
+        approved_scopes: 'memory:read',
+        allowed_memory_scopes: 'fact',
+      }).toString(),
+    });
+    assert.equal(missingConsentCookieConfirm.status, 403);
+
+    // 8. Legitimate same-origin HTML /confirm with BOTH cookies + CSRF + confirm_token succeeds (303)
+    //    and allows owner-selected opt-out/optional scopes inside the bound interactive session!
+    const confirmParams = new URLSearchParams({
+      consent_submitted: '1',
+      consent_csrf: consentCsrf,
+      confirm_token: confirmTokMatch[1],
+      decision: 'continue',
+      allowed_memory_scopes: 'fact',
+    });
+    confirmParams.append('approved_scopes', 'memory:read');
+    confirmParams.append('approved_scopes', 'memory:propose');
+    const okConfirm = await fetch(`${baseUrl}/oauth/authorize/${txId}/confirm`, {
+      method: 'POST',
+      headers: {
+        Origin: prodIssuerUrl,
+        'Sec-Fetch-Site': 'same-origin',
+        Cookie: `${consentCookie}; ${confirmCookie}`,
+        'Content-Type': 'application/x-www-form-urlencoded',
+        Accept: 'text/html',
+      },
+      body: confirmParams.toString(),
+      redirect: 'manual',
+    });
+    assert.equal(okConfirm.status, 303);
+    const redirectLoc = new URL(okConfirm.headers.get('location')!);
+    assert.ok(redirectLoc.searchParams.get('code'));
+    assert.deepEqual(
+      prodIssuer.connectController.getConnectorByClient(alice.did.uri, client.clientId)?.grantedScopes?.sort(),
+      ['memory:propose', 'memory:read'],
+    );
+  } finally {
+    started.server.closeAllConnections();
+    await started.close();
+    prodIssuer.close();
+    aliceEnbox.close();
+    await (h.agent as EnboxUserAgent).shutdown({ syncStopTimeoutMs: 250 });
+    await h.closeStorage();
+    rmSync(dir, { recursive: true, force: true });
   }
 });

@@ -17,6 +17,7 @@ export function AppModals({ app }: { app: WorkspaceAppState }) {
     <>
       {nav.editingAppPane && ownerDid && (
         <AppCreator
+          key={ownerDid}
           owner={ownerDid}
           draft={draftFromApp(nav.editingAppPane.app)}
           context={nav.editingAppPane.buildJobId ? { buildJobId: nav.editingAppPane.buildJobId } : undefined}
@@ -48,6 +49,7 @@ export function AppModals({ app }: { app: WorkspaceAppState }) {
         ownerDid &&
         (chat.feedbackModal.conversation || chat.current || chat.feedbackModal.failure) && (
           <FeedbackDialog
+            key={ownerDid}
             owner={ownerDid}
             conversation={chat.feedbackModal.conversation ?? chat.current}
             messages={
@@ -65,14 +67,14 @@ export function AppModals({ app }: { app: WorkspaceAppState }) {
           />
         )}
 
-      {nav.importing && (
+      {nav.importing && ownerDid && (
         <Modal
           title="Import past conversations"
           description="Bring your ChatGPT or Claude history into Briand."
           onClose={() => nav.setImporting(false)}
           wide
         >
-          <ConversationImport />
+          <ConversationImport key={ownerDid} ownerDid={ownerDid} />
         </Modal>
       )}
 
@@ -99,7 +101,7 @@ export function AppModals({ app }: { app: WorkspaceAppState }) {
         </Modal>
       )}
 
-      {data.purgePreview && (
+      {data.purgePreview && ownerDid && (!data.purgePreview.ownerDid || data.purgePreview.ownerDid === ownerDid) && (
         <Modal
           title="Forget and remove related items"
           description="Forgetting this also removes everything that was derived from it. Here is what will be cleared."
@@ -228,6 +230,7 @@ export function AppModals({ app }: { app: WorkspaceAppState }) {
       {session.profileWizardMode && ownerDid && (
         <Suspense fallback={null}>
           <ProfileWizard
+            key={ownerDid}
             ownerDid={ownerDid}
             mode={session.profileWizardMode}
             initialProfile={session.userProfile}

@@ -41,6 +41,210 @@ export function extractNumbers(text: string): string[] {
   return (text.match(/\d+(?:[.,]\d+)*/g) ?? []).map(token => token.replace(/,/g, '')).sort();
 }
 
+const DREAM_STOPWORDS = new Set([
+  'the',
+  'and',
+  'for',
+  'that',
+  'this',
+  'with',
+  'from',
+  'have',
+  'has',
+  'had',
+  'was',
+  'were',
+  'are',
+  'been',
+  'will',
+  'would',
+  'should',
+  'could',
+  'about',
+  'into',
+  'over',
+  'under',
+  'they',
+  'them',
+  'their',
+  'there',
+  'here',
+  'when',
+  'where',
+  'what',
+  'which',
+  'some',
+  'more',
+  'very',
+  'just',
+  'only',
+  'also',
+  'always',
+  'never',
+  'really',
+  'still',
+  'currently',
+  'user',
+  'prefers',
+  'prefer',
+  'preferred',
+  'likes',
+  'like',
+  'uses',
+  'using',
+  'used',
+  'wants',
+  'want',
+  'needs',
+  'need',
+  'said',
+  'says',
+  'mentioned',
+  'noted',
+  'completed',
+  'done',
+  'finished',
+  'updated',
+  'changed',
+  'considering',
+  'lives',
+  'living',
+  'live',
+  'now',
+  'not',
+  'but',
+  'can',
+  'may',
+  'all',
+  'any',
+  'our',
+  'you',
+  'your',
+  'she',
+  'his',
+  'her',
+  'its',
+]);
+
+export function significantTokens(text: string): string[] {
+  const seen = new Set<string>();
+  const out: string[] = [];
+  for (const tok of normalizeText(text).split(/\s+/)) {
+    if (!tok) continue;
+    if (!/\d/.test(tok) && (tok.length < 3 || DREAM_STOPWORDS.has(tok))) continue;
+    if (!seen.has(tok)) {
+      seen.add(tok);
+      out.push(tok);
+    }
+  }
+  return out;
+}
+
+function tokenMatchesList(needle: string, haystack: readonly string[]): boolean {
+  for (const hay of haystack) {
+    if (needle === hay) return true;
+    if (needle.length >= 5 && hay.length >= 5 && needle.slice(0, 5) === hay.slice(0, 5)) return true;
+  }
+  return false;
+}
+
+export function countTokenOverlap(needles: readonly string[], haystack: readonly string[]): number {
+  let count = 0;
+  for (const needle of needles) {
+    if (tokenMatchesList(needle, haystack)) count++;
+  }
+  return count;
+}
+
+/**
+ * Verifies that a Pass A memory candidate is actually grounded in the cited user message(s),
+ * rather than assistant-only claims citing an unrelated user msgId.
+ */
+export function isGroundedInCitedUserMessages(
+  candidateContent: string,
+  citedUserMsgs: ReadonlyArray<{ content: string }>,
+  assistantMsgs: ReadonlyArray<{ content: string }>,
+): boolean {
+  if (!citedUserMsgs.length) return false;
+  const candTokens = significantTokens(candidateContent);
+  if (!candTokens.length) return false;
+  const userText = citedUserMsgs.map(m => m.content).join(' ');
+  const userTokens = significantTokens(userText);
+  if (!userTokens.length) return false;
+  const matchedInUser = countTokenOverlap(candTokens, userTokens);
+  if (matchedInUser < 1) return false;
+  if (matchedInUser < 2 && matchedInUser / candTokens.length < 0.35) return false;
+
+  if (assistantMsgs.length > 0) {
+    const assistantText = assistantMsgs.map(m => m.content).join(' ');
+    const userNums = new Set(extractNumbers(userText));
+    const assistantNums = new Set(extractNumbers(assistantText));
+    for (const num of extractNumbers(candidateContent)) {
+      if (!userNums.has(num) && assistantNums.has(num)) return false;
+    }
+    const assistantTokens = significantTokens(assistantText);
+    let assistantOnlyMatches = 0;
+    for (const tok of candTokens) {
+      if (!tokenMatchesList(tok, userTokens) && tokenMatchesList(tok, assistantTokens)) {
+        assistantOnlyMatches++;
+      }
+    }
+    if (assistantOnlyMatches > matchedInUser && matchedInUser / candTokens.length < 0.5) {
+      return false;
+    }
+  }
+  return true;
+}
+
+/**
+ * Verifies that a structured backing record actually corresponds to BOTH the target memory's
+ * domain/claim AND the proposed replacement content (preventing arbitrary recordId spoofing).
+ */
+export function backingRecordMatchesReconciliation(
+  target: {
+    content: string;
+    slotKey?: string;
+    keywords?: readonly string[];
+    evidence?: ReadonlyArray<{ recordId?: string; protocol?: string }>;
+  },
+  newContent: string,
+  backingRecord: {
+    module: string;
+    label: string;
+    path: string;
+    recordId: string;
+    title: string;
+    summary: Record<string, unknown>;
+  },
+  citedProtocol?: unknown,
+): boolean {
+  if (typeof citedProtocol === 'string' && citedProtocol.trim() && citedProtocol.trim() !== backingRecord.module) {
+    return false;
+  }
+  const recordText = [
+    backingRecord.label,
+    backingRecord.path,
+    backingRecord.title,
+    ...Object.entries(backingRecord.summary).flatMap(([k, v]) => [k, typeof v === 'string' ? v : JSON.stringify(v)]),
+  ].join(' ');
+  const recordTokens = significantTokens(recordText);
+  if (!recordTokens.length) return false;
+
+  const newTokens = significantTokens(newContent);
+  if (!newTokens.length || countTokenOverlap(newTokens, recordTokens) < 1) {
+    return false;
+  }
+
+  const sameProvenance = Boolean(
+    target.evidence?.some(e => e.recordId === backingRecord.recordId || e.protocol === backingRecord.module),
+  );
+  if (sameProvenance) return true;
+
+  const targetText = [target.content, target.slotKey ?? '', ...(target.keywords ?? [])].join(' ');
+  const targetTokens = significantTokens(targetText);
+  return targetTokens.length > 0 && countTokenOverlap(targetTokens, recordTokens) >= 1;
+}
+
 export function unionEvidence(lists: ReadonlyArray<readonly MemoryEvidence[] | undefined>): MemoryEvidence[] {
   const seen = new Set<string>();
   const out: MemoryEvidence[] = [];

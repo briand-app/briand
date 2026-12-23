@@ -1,3 +1,4 @@
+import { FILES_PROTOCOL_URI } from '@briand/shared/files-protocol';
 import { PROFILE_PROTOCOL_URI } from '@briand/shared/module-directory';
 import { abbreviateDid } from '@briand/shared/profile-identity';
 import { recordTitle, typeLabel } from '@briand/shared/record-display';
@@ -121,6 +122,8 @@ async function lookupFetchRecord(
       true,
       effectiveScopes,
       signal,
+      undefined,
+      { allowFilesMetadata: target.protocol === FILES_PROTOCOL_URI && target.path === 'file' },
     );
     return 'record' in res && res.record && isRecord(res.record) ? (res.record as FetchedRecordData) : undefined;
   } catch (err) {
@@ -149,15 +152,26 @@ async function fetchRecordItem(
           handle: parsed.handle,
         })
       : parsed;
-  if (!resolvedTarget || isCrdtDeltaPath(resolvedTarget.protocol, resolvedTarget.path)) {
+  if (
+    !resolvedTarget ||
+    isCrdtDeltaPath(resolvedTarget.protocol, resolvedTarget.path) ||
+    (resolvedTarget.protocol === FILES_PROTOCOL_URI && resolvedTarget.path !== 'file')
+  ) {
     throw notFoundError();
   }
   const foundRecord = await lookupFetchRecord(ctx, call, resolvedTarget);
-  if (!foundRecord) throw notFoundError();
+  if (!foundRecord || (foundRecord.protocol === FILES_PROTOCOL_URI && foundRecord.path !== 'file')) {
+    throw notFoundError();
+  }
   const bundleLabel =
     ALL_SERVER_DIRECTORY_BUNDLES.find(b => b.definition.module === foundRecord.protocol)?.label ??
     typeLabel(foundRecord.path);
-  const title = recordTitle(foundRecord.data) || `${typeLabel(foundRecord.path)} (${bundleLabel})`;
+  const title =
+    (foundRecord.protocol === FILES_PROTOCOL_URI &&
+      typeof foundRecord.data.name === 'string' &&
+      foundRecord.data.name.trim()) ||
+    recordTitle(foundRecord.data) ||
+    `${typeLabel(foundRecord.path)} (${bundleLabel})`;
   const url =
     foundRecord.citationUrl ||
     recordCitationUrl(ctx.site(), foundRecord.protocol, foundRecord.id, {

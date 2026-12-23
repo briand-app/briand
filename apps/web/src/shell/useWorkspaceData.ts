@@ -84,19 +84,27 @@ export function useWorkspaceData(bridgeRef: RefObject<WorkspaceDataBridge | null
   useEffect(() => {
     const onConversationsUpdated = () => {
       const snap = browserData.getSnapshot();
-      if (!snap.did || snap.phase !== 'connected') return;
-      markBrowserIndexDirty(snap.did);
+      const owner = snap.did;
+      if (!owner || snap.phase !== 'connected') return;
+      markBrowserIndexDirty(owner);
       void browserData
-        .conversations(snap.did)
+        .conversations(owner)
         .then(list => {
+          if (browserData.getSnapshot().did !== owner) return;
           setConversations(list);
-          const activeSelected = bridgeRef.current?.getActiveChat().selected ?? null;
-          if (activeSelected) {
-            if (!list.some(c => c.id === activeSelected)) {
+          const active = bridgeRef.current?.getActiveChat();
+          const targetId = active?.selected ?? null;
+          if (targetId && !active?.busy) {
+            if (!list.some(c => c.id === targetId)) {
               bridgeRef.current?.onSelectConversation(null);
               return;
             }
-            return browserData.messages(activeSelected, snap.did).then(msgs => bridgeRef.current?.onSetMessages(msgs));
+            return browserData.messages(targetId, owner).then(msgs => {
+              const latest = bridgeRef.current?.getActiveChat();
+              if (browserData.getSnapshot().did !== owner) return;
+              if (!latest || latest.selected !== targetId || latest.busy) return;
+              bridgeRef.current?.onSetMessages(msgs);
+            });
           }
         })
         .catch(() => {});
@@ -150,11 +158,15 @@ export function useWorkspaceData(bridgeRef: RefObject<WorkspaceDataBridge | null
     void refreshData().catch(() => {});
     const owner = browser.did;
     const active = bridgeRef.current?.getActiveChat();
-    if (active?.selected && !active.busy) {
+    const targetId = active?.selected ?? null;
+    if (targetId && !active?.busy) {
       void browserData
-        .messages(active.selected, owner)
+        .messages(targetId, owner)
         .then(records => {
-          if (browserData.getSnapshot().did === owner) bridgeRef.current?.onSetMessages(records);
+          const latest = bridgeRef.current?.getActiveChat();
+          if (browserData.getSnapshot().did !== owner) return;
+          if (!latest || latest.selected !== targetId || latest.busy) return;
+          bridgeRef.current?.onSetMessages(records);
         })
         .catch(() => {});
     }
@@ -261,8 +273,11 @@ export function useWorkspaceData(bridgeRef: RefObject<WorkspaceDataBridge | null
   );
 
   const applyCleanForgetPlan = useCallback(
-    async (plan: PurgePreviewPlan) => {
-      await executeCleanForget(plan, browser.did);
+    async (plan: PurgePreviewPlan, expectedOwner?: string) => {
+      const owner = expectedOwner ?? browserData.getSnapshot().did ?? browser.did;
+      if (!owner || browserData.getSnapshot().did !== owner) return;
+      await executeCleanForget(plan, owner);
+      if (browserData.getSnapshot().did !== owner) return;
       const removedIds = new Set(plan.allMemoryIds);
       setMemories(prev => prev.filter(m => !removedIds.has(m.id)));
     },
@@ -271,20 +286,23 @@ export function useWorkspaceData(bridgeRef: RefObject<WorkspaceDataBridge | null
 
   const forgetMemory = useCallback(
     async (memory: Memory) => {
+      const owner = browserData.getSnapshot().did ?? browser.did;
+      if (!owner) return;
       setMemoryBusy(true);
       try {
         const plan = await previewCleanForget(
           { type: 'memory', id: memory.id, label: memory.content.slice(0, 80) },
-          browser.did,
+          owner,
         );
+        if (browserData.getSnapshot().did !== owner) return;
         const hasCascadingImpact = plan.derivedMemoryIds.length > 0;
         if (hasCascadingImpact) {
-          setPurgePreview({ memory, plan });
+          setPurgePreview({ ownerDid: owner, memory, plan });
           return;
         }
-        await applyCleanForgetPlan(plan);
+        await applyCleanForgetPlan(plan, owner);
       } catch (e) {
-        bridgeRef.current?.onError(errorText(e));
+        if (browserData.getSnapshot().did === owner) bridgeRef.current?.onError(errorText(e));
       } finally {
         setMemoryBusy(false);
       }
@@ -294,12 +312,17 @@ export function useWorkspaceData(bridgeRef: RefObject<WorkspaceDataBridge | null
 
   const confirmCleanForget = useCallback(async () => {
     if (!purgePreview) return;
+    const owner = purgePreview.ownerDid ?? browserData.getSnapshot().did;
+    if (!owner || browserData.getSnapshot().did !== owner) {
+      setPurgePreview(null);
+      return;
+    }
     setMemoryBusy(true);
     try {
-      await applyCleanForgetPlan(purgePreview.plan);
-      setPurgePreview(null);
+      await applyCleanForgetPlan(purgePreview.plan, owner);
+      if (browserData.getSnapshot().did === owner) setPurgePreview(null);
     } catch (e) {
-      bridgeRef.current?.onError(errorText(e));
+      if (browserData.getSnapshot().did === owner) bridgeRef.current?.onError(errorText(e));
     } finally {
       setMemoryBusy(false);
     }
@@ -310,21 +333,20 @@ export function useWorkspaceData(bridgeRef: RefObject<WorkspaceDataBridge | null
     setMemories([]);
   }, []);
 
-  const clearOnDisconnect = useCallback(() => {
+  const resetForOwnerSwitch = useCallback((hadPreviousOwner: boolean) => {
+    dataGeneration.current++;
     setConversations([]);
     setMemories([]);
+    if (hadPreviousOwner) setDataLoadedOwner(null);
+    setEditingMemory(null);
+    setEditText('');
+    setPurgePreview(null);
+    setLoadingData(false);
   }, []);
 
-  const resetForOwnerSwitch = useCallback(
-    (hadPreviousOwner: boolean) => {
-      dataGeneration.current++;
-      clearOnDisconnect();
-      if (hadPreviousOwner) setDataLoadedOwner(null);
-      setEditingMemory(null);
-      setLoadingData(false);
-    },
-    [clearOnDisconnect],
-  );
+  const clearOnDisconnect = useCallback(() => {
+    resetForOwnerSwitch(true);
+  }, [resetForOwnerSwitch]);
 
   return {
     conversations,

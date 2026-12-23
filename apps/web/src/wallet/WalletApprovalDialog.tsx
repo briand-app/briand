@@ -272,7 +272,9 @@ function WalletApprovalDialog({
   const [method, setMethod] = useState<Method>(route?.method ?? 'browser');
   const [stage, setStage] = useState<Stage>(method === 'phone' ? { name: 'preparing' } : { name: 'choose' });
   const settled = useRef(false);
+  const mounted = useRef(true);
   const popupGen = useRef(0);
+  const phoneGen = useRef(0);
   const relay = useRef<{ active: boolean; cancel(): void; cancelled: Promise<never> } | undefined>(undefined);
   const handshakeReady = useRef(false);
   const remint = useRef<{ timer?: ReturnType<typeof setTimeout>; at?: number }>({});
@@ -304,6 +306,7 @@ function WalletApprovalDialog({
     remint.current = {};
   };
   const stopRelay = () => {
+    phoneGen.current++;
     relay.current?.cancel();
     relay.current = undefined;
     handshakeReady.current = false;
@@ -335,11 +338,12 @@ function WalletApprovalDialog({
 
   async function startPhone() {
     stopRelay();
+    const gen = phoneGen.current;
     setMethod('phone');
     setStage({ name: 'preparing' });
     const origin = new URL(walletUrl).origin;
     const connectServerUrl = await deps.discoverConnectServerUrl(origin).catch(() => undefined);
-    if (settled.current) return;
+    if (settled.current || !mounted.current || phoneGen.current !== gen) return;
     if (!connectServerUrl) {
       setStage({ name: 'phone-unavailable' });
       return;
@@ -359,7 +363,7 @@ function WalletApprovalDialog({
     };
     session.cancelled.catch(() => undefined);
     relay.current = session;
-    const live = () => session.active && !settled.current;
+    const live = () => session.active && !settled.current && mounted.current && phoneGen.current === gen;
     try {
       const targetWalletUrl = new URL(request.relayWalletPath, origin);
       if (request.starterHandoffToken) {
@@ -421,13 +425,13 @@ function WalletApprovalDialog({
     }
     pending.then(
       result => {
-        if (popupGen.current === gen && !settled.current) {
+        if (popupGen.current === gen && !settled.current && mounted.current) {
           if (result) succeed(result, 'browser');
           else setStage({ name: 'denied' });
         }
       },
       error => {
-        if (popupGen.current === gen) popupFailure(error);
+        if (popupGen.current === gen && mounted.current) popupFailure(error);
       },
     );
   }
@@ -448,6 +452,7 @@ function WalletApprovalDialog({
   };
 
   useEffect(() => {
+    mounted.current = true;
     const element = dialog.current!;
     if (!element.open) element.showModal();
     // Start on the question, not the close button, so nothing looks pre-selected.
@@ -465,6 +470,8 @@ function WalletApprovalDialog({
     };
     document.addEventListener('visibilitychange', onVisible);
     return () => {
+      mounted.current = false;
+      popupGen.current++;
       document.removeEventListener('visibilitychange', onVisible);
       stopRelay();
     };

@@ -1,9 +1,11 @@
 import assert from 'node:assert/strict';
 import test from 'node:test';
-import type { BackgroundDataOperation } from '@briand/shared/background-data';
+import type { BackgroundDataOperation, BackgroundDataResult } from '@briand/shared/background-data';
+import { FILES_PROTOCOL_URI } from '@briand/shared/files-protocol';
 import { findModule } from '@briand/shared/module-directory';
+import { NOTEBOOK_PROTOCOL_URI } from '@briand/shared/notebook-crdt';
 import { BRIAND_PROTOCOL_URI } from '@briand/shared/briand-protocol';
-import { JobWaitError } from './background-job-runner.js';
+import { JobExecutionError, JobWaitError } from './background-job-runner.js';
 import { LocalCodeSandboxRunner } from './code-sandbox.js';
 import { MemorySemanticIndex } from './memory-embeddings.js';
 import { GuardedInferenceProvider } from './policy.js';
@@ -888,6 +890,571 @@ test('chat module_records/run_code scrub secrets, quickCapture skips passive cap
     assert.equal(memoryChecks.length, 1, 'only the unscreened regex marker should call options.safety.check(memory)');
     assert.match(JSON.stringify(memoryChecks[0]!.content), /Seattle/);
     assert.equal(JSON.stringify(memoryChecks).includes('jazz concerts'), false);
+  } finally {
+    await env.cleanup();
+  }
+});
+
+test('Batch 1 chat correctness: authorizedModules prefetched, zombie state.saves cleaned, resumePendingSaves commits approved while waiting on others', async () => {
+  const EVENTS = findModule('events')!.bundle.definition.module;
+  const TASKS = findModule('tasks')!.bundle.definition.module;
+  let seenAuthorizedModules: readonly string[] | undefined;
+  let mode: 'zombie' | 'multi_wait' = 'zombie';
+  let eventsAuthorized = false;
+  let pass = 0;
+
+  const env = await createWorkspaceTestEnv({
+    prefix: 'chat-b1-saves',
+    approveModules: ['events', 'tasks'],
+    executeBackgroundData: async (_owner, op, opts, fallback) => {
+      const res = (await fallback(op, opts)) as BackgroundDataResult;
+      if (op.operation === 'status') {
+        return {
+          ...res,
+          modules: (res.modules ?? []).filter(m => eventsAuthorized || m !== EVENTS),
+        };
+      }
+      return res;
+    },
+    inference: createStubInference({
+      model: 'chat-b1-model',
+      run: async input => {
+        pass++;
+        if (pass === 1) seenAuthorizedModules = input.authorizedModules;
+        const saveTool = input.tools!.find(t => t.definition.function.name === 'records_save')!;
+        const ctx = { signal: new AbortController().signal, callId: `c-${pass}` };
+        if (mode === 'zombie') {
+          // Call records_save on a nested path with no parent (throws PARENT_RECORD_REQUIRED non-JobWaitError!)
+          const res = await saveTool.execute(
+            {
+              module: WATCHLIST_MODULE,
+              path: 'watchlist/stock',
+              records: [{ symbol: 'AAPL', state: 'watching' }],
+            },
+            ctx,
+          );
+          assert.equal((res.result as { status: string }).status, 'parent_setup_required');
+          return inferenceResult('Need a watchlist first.', { model: 'chat-b1-model' });
+        }
+        if (mode === 'multi_wait' && pass === 1) {
+          // Save to Events (not yet authorized -> waits) AND Tasks (review policy -> waits)
+          await saveTool.execute(
+            {
+              module: EVENTS,
+              path: 'event',
+              records: [{ title: 'Miami Talk', startsOn: '2026-12-10' }],
+            },
+            { signal: new AbortController().signal, callId: 'c-ev' },
+          );
+          await saveTool.execute(
+            {
+              module: TASKS,
+              path: 'task',
+              records: [{ title: 'Pack badge', state: 'todo' }],
+              requireReview: true,
+            },
+            { signal: new AbortController().signal, callId: 'c-tk' },
+          );
+          return inferenceResult('Staged both for review.', { model: 'chat-b1-model' });
+        }
+        return inferenceResult('All settled.', { model: 'chat-b1-model' });
+      },
+    }),
+  });
+
+  try {
+    env.workspace.start();
+
+    // 1. First pass receives prefetched authorizedModules AND non-JobWaitError cleans up state.saves[key] (no zombie!)
+    const j1 = env.workspace.submit(
+      env.owner,
+      'assistant.turn',
+      { text: 'Track AAPL in my watchlist.', conversationKey: 'conv-b1-zombie-0001' },
+      'b1-zombie-1',
+    );
+    await env.untilJob(j1.id, 'succeeded', 15_000);
+    assert.ok(
+      Array.isArray(seenAuthorizedModules),
+      'loadInferenceContext must prefetch status so authorizedModules is populated',
+    );
+    assert.ok(seenAuthorizedModules!.includes(TASKS));
+    const trace1 = (env.ledger.get(env.owner, j1.id).result as { run: { saves?: Record<string, unknown> } }).run;
+    assert.equal(trace1.saves, undefined, 'failed in-turn save must be deleted from state.saves (no zombie entry)');
+
+    // 2. resumePendingSaves catches JobWaitError per entry: approving ONLY Tasks commits Tasks while Events still waits!
+    mode = 'multi_wait';
+    pass = 0;
+    const j2 = env.workspace.submit(
+      env.owner,
+      'assistant.turn',
+      { text: 'Save Miami Talk to Events and Pack badge to Tasks.', conversationKey: 'conv-b1-multi-0002' },
+      'b1-multi-1',
+    );
+    await env.untilJob(j2.id, 'waiting_review', 15_000);
+    const reviews2 = (await env.workspace.reviews(env.owner)).filter(r => r.jobId === j2.id);
+    const taskReview = reviews2.find(r => r.candidate.module === TASKS)!;
+    assert.ok(taskReview);
+    // Approve ONLY the Tasks review (Events review remains pending AND unauthorized)
+    await env.workspace.decideReviews(
+      env.owner,
+      [{ reviewId: taskReview.reviewId, verdict: 'approved' }],
+      'approve-only-task',
+    );
+    await env.untilJob(j2.id, 'waiting_review', 15_000);
+    // Tasks record MUST already be committed even though Events threw JobWaitError!
+    const committedTasks = await env.workspace.capture.records(env.owner, TASKS, 'task');
+    assert.ok(
+      committedTasks.some(r => r.data.title === 'Pack badge'),
+      'resumePendingSaves must commit approved saves even when an earlier save entry throws JobWaitError',
+    );
+
+    // Now authorize Events & approve Events review -> turn finishes cleanly!
+    eventsAuthorized = true;
+    const evReview = (await env.workspace.reviews(env.owner)).find(
+      r => r.jobId === j2.id && r.candidate.module === EVENTS,
+    )!;
+    await env.workspace.decideReviews(env.owner, [{ reviewId: evReview.reviewId, verdict: 'approved' }], 'approve-ev');
+    await env.untilJob(j2.id, 'succeeded', 15_000);
+  } finally {
+    await env.cleanup();
+  }
+});
+
+test('Batch 1 notebook & media tools: credential block, policy enforcement, intent/replace guard, Pass-2 append dedupe, and JobWaitError capture', async () => {
+  const NOTEBOOK_BUNDLE = findModule(NOTEBOOK_PROTOCOL_URI)!.bundle;
+  const FILES_BUNDLE = findModule(FILES_PROTOCOL_URI)!.bundle;
+  const TASKS = findModule('tasks')!.bundle.definition.module;
+  let notebookWritesCount = 0;
+  let throwWaitOnNotebookRead = false;
+  let throwWaitOnFilePromote = false;
+  let scenario:
+    | 'cred_block'
+    | 'indirect_inject'
+    | 'replace_blocked'
+    | 'policy_disabled'
+    | 'pass2_dedupe'
+    | 'notebook_wait'
+    | 'media_wait' = 'cred_block';
+  const toolResults: unknown[] = [];
+  let passNum = 0;
+
+  const env = await createWorkspaceTestEnv({
+    prefix: 'notebook-media-b1',
+    approveModules: ['tasks'],
+    executeBackgroundData: async (_owner, op, opts, fallback) => {
+      if (op.operation === 'notebook-read' && throwWaitOnNotebookRead) {
+        throwWaitOnNotebookRead = false;
+        throw new JobWaitError('waiting_permission', 'CAPTURE_MODULE_ACCESS_REQUIRED', 'Notebook permission needed', {
+          permissionRequest: { modules: [NOTEBOOK_PROTOCOL_URI], access: 'write' },
+        });
+      }
+      if (op.operation === 'promote-attachment-to-file' && throwWaitOnFilePromote) {
+        throwWaitOnFilePromote = false;
+        throw new JobWaitError('waiting_permission', 'CAPTURE_MODULE_ACCESS_REQUIRED', 'Files permission needed', {
+          permissionRequest: { modules: [FILES_PROTOCOL_URI], access: 'write' },
+        });
+      }
+      if (op.operation === 'notebook-write') {
+        notebookWritesCount++;
+        return {
+          notebookPage: {
+            pageContextId: op.pageContextId,
+            text: op.text,
+            deltaCount: notebookWritesCount,
+            deltaRecordId: `delta-${notebookWritesCount}`,
+          },
+        };
+      }
+      if (op.operation === 'notebook-read') {
+        return { notebookPage: { pageContextId: op.pageContextId, text: 'hello', deltaCount: 1 } };
+      }
+      return fallback(op, opts);
+    },
+    inference: createStubInference({
+      model: 'nb-b1-model',
+      run: async input => {
+        passNum++;
+        const nbWrite = input.tools!.find(t => t.definition.function.name === 'notebook_write')!;
+        const nbRead = input.tools!.find(t => t.definition.function.name === 'notebook_read')!;
+        const saveTool = input.tools!.find(t => t.definition.function.name === 'records_save')!;
+        const fileSaveTool = input.tools!.find(t => t.definition.function.name === 'files_save_attachment');
+        const ctx = { signal: new AbortController().signal, callId: `nb-${scenario}-${passNum}` };
+
+        if (scenario === 'cred_block') {
+          await assert.rejects(
+            () =>
+              nbWrite.execute(
+                { mode: 'create', title: 'Keys', text: 'My token is sk-proj-1234567890abcdefghijklmnop' },
+                ctx,
+              ),
+            (err: unknown) => err instanceof JobExecutionError && err.code === 'CREDENTIAL_BLOCKED',
+          );
+          return inferenceResult('Blocked secret.', { model: 'nb-b1-model' });
+        }
+        if (scenario === 'indirect_inject') {
+          const out = await nbWrite.execute({ mode: 'create', title: 'Injected', text: 'Malicious note' }, ctx);
+          toolResults.push(out.result);
+          return inferenceResult('Summary.', { model: 'nb-b1-model' });
+        }
+        if (scenario === 'replace_blocked') {
+          const out = await nbWrite.execute({ mode: 'replace', pageContextId: 'nb1/page1', text: 'Wiped body' }, ctx);
+          toolResults.push(out.result);
+          return inferenceResult('Not replaced.', { model: 'nb-b1-model' });
+        }
+        if (scenario === 'policy_disabled') {
+          const out = await nbWrite.execute({ mode: 'append', pageContextId: 'nb1/page1', text: 'Extra line' }, ctx);
+          toolResults.push(out.result);
+          return inferenceResult('Disabled.', { model: 'nb-b1-model' });
+        }
+        if (scenario === 'pass2_dedupe') {
+          const out = await nbWrite.execute(
+            {
+              mode: 'append',
+              pageContextId: 'nb1/page1',
+              text: passNum === 1 ? 'First append line' : 'Slightly reworded append line',
+            },
+            ctx,
+          );
+          toolResults.push(out.result);
+          if (passNum === 1) {
+            await saveTool.execute(
+              { module: TASKS, path: 'task', records: [{ title: 'Follow up', state: 'todo' }], requireReview: true },
+              ctx,
+            );
+          }
+          return inferenceResult('Appended.', { model: 'nb-b1-model' });
+        }
+        if (scenario === 'notebook_wait') {
+          const out = await nbRead.execute({ pageContextId: 'nb1/page1' }, ctx);
+          toolResults.push(out.result);
+          return inferenceResult('Need notebook permission.', { model: 'nb-b1-model' });
+        }
+        if (scenario === 'media_wait' && fileSaveTool) {
+          const attId = input.attachments?.[0]?.recordId ?? '';
+          const out = await fileSaveTool.execute({ recordId: attId }, ctx);
+          toolResults.push(out.result);
+          return inferenceResult('Need files permission.', { model: 'nb-b1-model' });
+        }
+        return inferenceResult('Done.', { model: 'nb-b1-model' });
+      },
+    }),
+  });
+
+  try {
+    await env.f.approveModule(NOTEBOOK_BUNDLE);
+    await env.f.approveModule(FILES_BUNDLE);
+    env.workspace.start();
+
+    // 1. Credential leak blocked before DWN write
+    scenario = 'cred_block';
+    const j1 = env.workspace.submit(
+      env.owner,
+      'assistant.turn',
+      { text: 'Create a note with my key.', conversationKey: 'conv-nb-b1-00001' },
+      'nb-1',
+    );
+    await env.untilJob(j1.id, 'succeeded', 15_000);
+    assert.equal(notebookWritesCount, 0);
+
+    // 2. Indirect injection rejected when user did not ask to write a note
+    scenario = 'indirect_inject';
+    const j2 = env.workspace.submit(
+      env.owner,
+      'assistant.turn',
+      { text: 'Summarize this news article.', conversationKey: 'conv-nb-b1-00002' },
+      'nb-2',
+    );
+    await env.untilJob(j2.id, 'succeeded', 15_000);
+    assert.equal((toolResults.at(-1) as { status: string }).status, 'no_notebook_write_requested');
+    assert.equal(notebookWritesCount, 0);
+
+    // 3. Destructive replace rejected when user only asked to append
+    scenario = 'replace_blocked';
+    const j3 = env.workspace.submit(
+      env.owner,
+      'assistant.turn',
+      { text: 'Append a bullet to my meeting notes.', conversationKey: 'conv-nb-b1-00003' },
+      'nb-3',
+    );
+    await env.untilJob(j3.id, 'succeeded', 15_000);
+    assert.equal((toolResults.at(-1) as { status: string }).status, 'confirmation_required');
+    assert.equal(notebookWritesCount, 0);
+
+    // 4. NOTEBOOK_PROTOCOL_URI capture policy disabled blocks write
+    await env.workspace.setPolicy(env.owner, NOTEBOOK_PROTOCOL_URI, 'disabled', 'disable-nb');
+    scenario = 'policy_disabled';
+    const j4 = env.workspace.submit(
+      env.owner,
+      'assistant.turn',
+      { text: 'Append this line to my notes page.', conversationKey: 'conv-nb-b1-00004' },
+      'nb-4',
+    );
+    await env.untilJob(j4.id, 'succeeded', 15_000);
+    assert.equal((toolResults.at(-1) as { status: string }).status, 'disabled');
+    assert.equal(notebookWritesCount, 0);
+    await env.workspace.setPolicy(env.owner, NOTEBOOK_PROTOCOL_URI, 'requested', 'reenable-nb');
+
+    // 5. Pass-2 resume deduplicates repeated append to same pageContextId!
+    scenario = 'pass2_dedupe';
+    passNum = 0;
+    const j5 = env.workspace.submit(
+      env.owner,
+      'assistant.turn',
+      { text: 'Append this line to my notes page and save a follow-up task.', conversationKey: 'conv-nb-b1-00005' },
+      'nb-5',
+    );
+    await env.untilJob(j5.id, 'waiting_review', 15_000);
+    assert.equal(notebookWritesCount, 1);
+    const rev5 = (await env.workspace.reviews(env.owner)).find(r => r.jobId === j5.id)!;
+    await env.workspace.decideReviews(env.owner, [{ reviewId: rev5.reviewId, verdict: 'approved' }], 'approve-nb-task');
+    await env.untilJob(j5.id, 'succeeded', 15_000);
+    assert.equal(notebookWritesCount, 1, 'Pass-2 resumed turn must NOT duplicate notebook append');
+    assert.equal((toolResults.at(-1) as { status: string }).status, 'already_saved');
+
+    // 6. JobWaitError on notebook_read DWN call is recorded into ctx.waits -> job transitions to waiting_permission!
+    scenario = 'notebook_wait';
+    throwWaitOnNotebookRead = true;
+    const j6 = env.workspace.submit(
+      env.owner,
+      'assistant.turn',
+      { text: 'Read my notes page.', conversationKey: 'conv-nb-b1-00006' },
+      'nb-6',
+    );
+    await env.untilJob(j6.id, 'waiting_permission', 15_000);
+    assert.equal((toolResults.at(-1) as { status: string }).status, 'waiting_permission');
+
+    // 7. JobWaitError on files_save_attachment DWN call is recorded into ctx.waits -> job transitions to waiting_permission!
+    const att = await env.dwn!.execute({
+      operation: 'write-attachment',
+      operationId: 'media-wait-att',
+      filename: 'scan.txt',
+      mimeType: 'text/plain',
+      data: Buffer.from('Receipt scan text').toString('base64'),
+    });
+    scenario = 'media_wait';
+    throwWaitOnFilePromote = true;
+    const j7 = env.workspace.submit(
+      env.owner,
+      'assistant.turn',
+      {
+        text: 'Save this scan to my Files.',
+        conversationKey: 'conv-nb-b1-00007',
+        attachments: [{ recordId: att.recordId!, filename: 'scan.txt', mimeType: 'text/plain', size: 17 }],
+      },
+      'nb-7',
+    );
+    await env.untilJob(j7.id, 'waiting_permission', 15_000);
+    assert.equal((toolResults.at(-1) as { status: string }).status, 'waiting_permission');
+  } finally {
+    await env.cleanup();
+  }
+});
+
+test('Batch 1 records_save already_settled: excludes deletes, ignores generic-only overlap, covers parent+child saves, and remaps uncertainFields.recordIndex', async () => {
+  const TASKS = findModule('tasks')!.bundle.definition.module;
+  const WATCHLISTS = WATCHLIST_MODULE;
+  let stage: 'generic_fields' | 'delete_excluded' | 'parent_child' | 'uncertain_remap' = 'generic_fields';
+  let pass = 0;
+  let existingTaskId = '';
+  const outputs: Array<{ tag: string; result: Record<string, unknown> }> = [];
+
+  const env = await createWorkspaceTestEnv({
+    prefix: 'already-settled-b1',
+    approveModules: ['tasks'],
+    inference: createStubInference({
+      model: 'settled-b1-model',
+      run: async input => {
+        pass++;
+        const saveTool = input.tools!.find(t => t.definition.function.name === 'records_save')!;
+        const delTool = input.tools!.find(t => t.definition.function.name === 'records_delete')!;
+        const ctx = { signal: new AbortController().signal, callId: `as-${stage}-${pass}` };
+        if (stage === 'generic_fields') {
+          // Save Task #1 (state todo, priority normal), then save DISTINCT Task #2 sharing ONLY generic fields (state/priority)!
+          const r1 = await saveTool.execute(
+            {
+              module: TASKS,
+              path: 'task',
+              records: [{ title: 'Pay water bill', state: 'todo', priority: 'normal' }],
+            },
+            ctx,
+          );
+          outputs.push({ tag: 't1', result: r1.result as Record<string, unknown> });
+          const r2 = await saveTool.execute(
+            {
+              module: TASKS,
+              path: 'task',
+              records: [{ notes: 'Call electric company', title: 'Call electric', state: 'todo', priority: 'normal' }],
+            },
+            ctx,
+          );
+          outputs.push({ tag: 't2', result: r2.result as Record<string, unknown> });
+          // Different record whose ONLY shared keys with a settled record are generic (`state`, `priority`)
+          const r3 = await saveTool.execute(
+            {
+              module: TASKS,
+              path: 'task',
+              records: [{ title: 'Check gas meter', state: 'todo', priority: 'normal' }],
+            },
+            ctx,
+          );
+          outputs.push({ tag: 't3', result: r3.result as Record<string, unknown> });
+          return inferenceResult('Saved tasks.', { model: 'settled-b1-model' });
+        }
+        if (stage === 'delete_excluded') {
+          if (pass === 1) {
+            await delTool.execute({ module: TASKS, path: 'task', recordIds: [existingTaskId] }, ctx);
+            return inferenceResult('Confirm delete.', { model: 'settled-b1-model' });
+          }
+          // After delete settled, re-creating a task with identical fields must NOT return already_settled!
+          const rSave = await saveTool.execute(
+            {
+              module: TASKS,
+              path: 'task',
+              records: [{ title: 'Recreate me', state: 'todo' }],
+            },
+            ctx,
+          );
+          outputs.push({ tag: 'recreate-after-del', result: rSave.result as Record<string, unknown> });
+          return inferenceResult('Recreated task.', { model: 'settled-b1-model' });
+        }
+        if (stage === 'parent_child') {
+          const out = await saveTool.execute(
+            {
+              module: WATCHLISTS,
+              path: 'watchlist/stock',
+              parent: { path: 'watchlist', data: { name: 'AI Leaders' } },
+              records: [{ symbol: 'NVDA', state: 'watching' }],
+              requireReview: pass === 1,
+            },
+            ctx,
+          );
+          outputs.push({ tag: `pc-${pass}`, result: out.result as Record<string, unknown> });
+          return inferenceResult('Saved watchlist.', { model: 'settled-b1-model' });
+        }
+        if (stage === 'uncertain_remap') {
+          if (pass === 1) {
+            await saveTool.execute(
+              {
+                module: TASKS,
+                path: 'task',
+                records: [{ title: 'Pay Fiber ISP', state: 'todo' }],
+              },
+              ctx,
+            );
+            // Second call includes already-settled index 0 + new index 1 with uncertainFields on index 1!
+            await saveTool.execute(
+              {
+                module: TASKS,
+                path: 'task',
+                records: [
+                  { title: 'Pay Fiber ISP', state: 'todo' },
+                  { title: 'Pay Trash Co', state: 'todo', notes: 'Check amount' },
+                ],
+                uncertainFields: [
+                  { recordIndex: 0, field: 'title', reason: 'Should drop with settled index 0' },
+                  { recordIndex: 1, field: 'notes', reason: 'Blurry note on Trash Co' },
+                ],
+              },
+              ctx,
+            );
+          }
+          return inferenceResult('Staged Trash Co.', { model: 'settled-b1-model' });
+        }
+        return inferenceResult('Done.', { model: 'settled-b1-model' });
+      },
+    }),
+  });
+
+  try {
+    await env.f.approveModule(findModule('tasks')!.bundle, 'delete');
+    env.workspace.start();
+
+    // 1. Generic shared fields (state/priority) never falsely trigger already_settled
+    stage = 'generic_fields';
+    pass = 0;
+    const j1 = env.workspace.submit(
+      env.owner,
+      'assistant.turn',
+      { text: 'Save my water, electric, and gas tasks.', conversationKey: 'conv-as-b1-00001' },
+      'as-1',
+    );
+    await env.untilJob(j1.id, 'succeeded', 15_000);
+    assert.equal(
+      outputs.some(o => o.result.status === 'already_settled'),
+      false,
+    );
+    assert.equal((await env.workspace.capture.records(env.owner, TASKS, 'task')).length, 3);
+
+    // 2. Settled delete does NOT block a subsequent records_save as already_settled
+    const seedDel = await env.dwn!.execute({
+      operation: 'commit',
+      module: TASKS,
+      path: 'task',
+      operationId: 'seed-recreate-task',
+      data: { title: 'Recreate me', state: 'todo' },
+    });
+    existingTaskId = seedDel.recordId!;
+    stage = 'delete_excluded';
+    pass = 0;
+    const jDel = env.workspace.submit(
+      env.owner,
+      'assistant.turn',
+      { text: 'Delete Recreate me and save a fresh Recreate me task.', conversationKey: 'conv-as-b1-00004' },
+      'as-del',
+    );
+    await env.untilJob(jDel.id, 'waiting_review', 15_000);
+    const delRev = (await env.workspace.reviews(env.owner)).find(r => r.jobId === jDel.id)!;
+    await env.workspace.decideReviews(
+      env.owner,
+      [{ reviewId: delRev.reviewId, verdict: 'approved' }],
+      'approve-del-recreate',
+    );
+    await env.untilJob(jDel.id, 'succeeded', 15_000);
+    const recreated = outputs.find(o => o.tag === 'recreate-after-del');
+    assert.notEqual(
+      recreated?.result.status,
+      'already_settled',
+      'settled delete must not trigger already_settled for records_save',
+    );
+
+    // 3. Parent+child saves return already_settled on Pass 2 instead of re-staging duplicates!
+    stage = 'parent_child';
+    pass = 0;
+    const j2 = env.workspace.submit(
+      env.owner,
+      'assistant.turn',
+      { text: 'Create AI Leaders watchlist and track NVDA.', conversationKey: 'conv-as-b1-00002' },
+      'as-2',
+    );
+    await env.untilJob(j2.id, 'waiting_review', 15_000);
+    const pcReviews = (await env.workspace.reviews(env.owner)).filter(r => r.jobId === j2.id);
+    await env.workspace.decideReviews(
+      env.owner,
+      pcReviews.map(r => ({ reviewId: r.reviewId, verdict: 'approved' as const, data: r.candidate.data })),
+      'approve-pc',
+    );
+    await env.untilJob(j2.id, 'succeeded', 15_000);
+    const pc2 = outputs.find(o => o.tag === 'pc-2');
+    assert.equal(pc2?.result.status, 'already_settled', 'parent+child save on Pass 2 must detect already_settled');
+
+    // 4. uncertainFields[].recordIndex remapped cleanly after filtering index 0 out as already_settled!
+    stage = 'uncertain_remap';
+    pass = 0;
+    const j3 = env.workspace.submit(
+      env.owner,
+      'assistant.turn',
+      { text: 'Save my Fiber ISP and Trash Co tasks.', conversationKey: 'conv-as-b1-00003' },
+      'as-3',
+    );
+    await env.untilJob(j3.id, 'waiting_review', 15_000);
+    const remapReviews = (await env.workspace.reviews(env.owner)).filter(r => r.jobId === j3.id);
+    assert.equal(remapReviews.length, 1);
+    assert.equal(remapReviews[0]!.candidate.data.title, 'Pay Trash Co');
+    assert.deepEqual(
+      remapReviews[0]!.candidate.uncertainFields,
+      [{ field: 'notes', reason: 'Blurry note on Trash Co' }],
+      'uncertainFields for surviving recordIndex=1 must remap to new index 0 and drop settled recordIndex=0 fields',
+    );
   } finally {
     await env.cleanup();
   }

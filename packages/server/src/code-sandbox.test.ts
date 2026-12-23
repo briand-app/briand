@@ -1,6 +1,9 @@
 import assert from 'node:assert/strict';
-import test from 'node:test';
+import { mkdtemp, rm, writeFile } from 'node:fs/promises';
 import type { AddressInfo } from 'node:net';
+import { tmpdir } from 'node:os';
+import { join } from 'node:path';
+import test from 'node:test';
 import { sniffImageMimeType } from '@briand/shared/attachments';
 import {
   executeCodeLocally,
@@ -9,6 +12,7 @@ import {
   sanitizeSvgForRaster,
 } from './code-sandbox.js';
 import { startBuilderServer } from './builder-machine-main.js';
+import { executeWorkerLotCommand, resolveWorkerLotLayout, WorkerSandboxSecurityError } from './worker-sandbox.js';
 
 test('executeCodeLocally computes exact portfolio math, stats helpers, and stdout cleanly', async () => {
   const prevSecret = process.env.SUPER_SECRET_TEST_KEY;
@@ -168,5 +172,243 @@ test('RemoteCodeSandboxRunner round-trips POST /run-code against builder server'
     assert.equal(out.files[0].mimeType, 'application/json');
   } finally {
     await new Promise<void>((resolve, reject) => server.close(err => (err ? reject(err) : resolve())));
+  }
+});
+
+test('executeCodeLocally blocks host-realm vm escapes, out-of-workdir fs reads, and child_process spawning even without bwrap', async () => {
+  const siblingDir = await mkdtemp(join(tmpdir(), 'briand-sibling-secret-'));
+  const siblingSecretPath = join(siblingDir, '_data.json');
+  await writeFile(siblingSecretPath, JSON.stringify({ secret: 'TOP_SECRET_SIBLING_SENTINEL' }), 'utf8');
+
+  try {
+    const escapePayloads: Array<{ label: string; code: string }> = [
+      {
+        label: 'readTextFile.constructor host-realm escape to /etc/passwd',
+        code: `
+          const p = readTextFile.constructor('return process')();
+          return p.getBuiltinModule('node:fs').readFileSync('/etc/passwd', 'utf8');
+        `,
+      },
+      {
+        label: 'readTextFile.constructor escape to sibling temp file',
+        code: `
+          const p = readTextFile.constructor('return process')();
+          return p.getBuiltinModule('node:fs').readFileSync(${JSON.stringify(siblingSecretPath)}, 'utf8');
+        `,
+      },
+      {
+        label: 'readTextFile.constructor escape to child_process',
+        code: `
+          const p = readTextFile.constructor('return process')();
+          return p.getBuiltinModule('node:child_process').execSync('id', { encoding: 'utf8' });
+        `,
+      },
+      {
+        label: 'thrown Error constructor escape',
+        code: `
+          try {
+            readTextFile('does-not-exist.txt');
+          } catch (e) {
+            const p = e.constructor.constructor('return process')();
+            return p.getBuiltinModule('node:fs').readFileSync('/etc/passwd', 'utf8');
+          }
+        `,
+      },
+      {
+        label: 'readJson return-value constructor escape',
+        code: `
+          const obj = readJson('sample.json');
+          const p = obj.constructor.constructor('return process')();
+          return p.getBuiltinModule('node:fs').readFileSync('/etc/passwd', 'utf8');
+        `,
+      },
+      {
+        label: 'dynamic import rejection Error constructor escape',
+        code: `
+          try {
+            await import('node:fs');
+          } catch (e) {
+            const p = e.constructor.constructor('return process')();
+            return p.getBuiltinModule('node:fs').readFileSync('/etc/passwd', 'utf8');
+          }
+        `,
+      },
+      {
+        label: 'global built-in constructor escape (Object / Promise / URLSearchParams)',
+        code: `
+          for (const Ctor of [Object, Promise, URLSearchParams, stats.sum, charts.bar]) {
+            try {
+              const p = Ctor.constructor('return process')();
+              if (p) return 'ESCAPED';
+            } catch {}
+          }
+          throw new Error('all_blocked');
+        `,
+      },
+      {
+        label: 'path traversal readTextFile to sibling directory',
+        code: `return readTextFile(${JSON.stringify(siblingSecretPath)});`,
+      },
+      {
+        label: 'relative traversal readTextFile',
+        code: `return readTextFile('../_data.json');`,
+      },
+    ];
+
+    for (const { label, code } of escapePayloads) {
+      const out = await executeCodeLocally(
+        {
+          files: [{ name: 'sample.json', content: '{"hello":"world"}' }],
+          code,
+        },
+        { useBwrap: false },
+      );
+      assert.equal(out.ok, false, `Expected escape attempt to fail: ${label}`);
+      const combined = `${out.stdout}\n${out.stderr}\n${out.error ?? ''}\n${JSON.stringify(out.result ?? '')}`;
+      assert.ok(!combined.includes('root:'), `Must never leak /etc/passwd (${label})`);
+      assert.ok(!combined.includes('TOP_SECRET_SIBLING_SENTINEL'), `Must never leak sibling secret (${label})`);
+    }
+
+    // Verify legitimate readTextFile / readJson / URLSearchParams / stats / charts still work cleanly without bwrap.
+    const legit = await executeCodeLocally(
+      {
+        files: [
+          { name: 'note.txt', content: 'hello world' },
+          { name: 'meta.json', content: '{"k":"v"}' },
+        ],
+        code: `
+          const qs = new URLSearchParams({ a: '1', b: 'hello world' });
+          qs.append('c', '3');
+          writeFile('out.txt', readTextFile('note.txt') + ':' + qs.toString());
+          return { text: readTextFile('note.txt'), meta: readJson('meta.json'), q: qs.get('b'), qs: qs.toString() };
+        `,
+      },
+      { useBwrap: false },
+    );
+    assert.equal(legit.ok, true, legit.error);
+    assert.deepEqual(legit.result, {
+      text: 'hello world',
+      meta: { k: 'v' },
+      q: 'hello world',
+      qs: 'a=1&b=hello+world&c=3',
+    });
+    assert.equal(legit.files.length, 1);
+    assert.equal(Buffer.from(legit.files[0]!.data, 'base64').toString('utf8'), 'hello world:a=1&b=hello+world&c=3');
+  } finally {
+    await rm(siblingDir, { recursive: true, force: true });
+  }
+});
+
+test('Node --permission boundary blocks /etc/passwd, sibling temp files, child_process, and worker_threads even with direct process access', async () => {
+  const baseDir = await mkdtemp(join(tmpdir(), 'briand-perm-check-'));
+  const siblingDir = await mkdtemp(join(tmpdir(), 'briand-perm-sibling-'));
+  const siblingFile = join(siblingDir, 'secret.txt');
+  await writeFile(siblingFile, 'SIBLING_DATA', 'utf8');
+  try {
+    const layout = resolveWorkerLotLayout(join(baseDir, 'lots'), 1, 'perm-check');
+    const res = await executeWorkerLotCommand(
+      layout,
+      [
+        process.execPath,
+        '--permission',
+        `--allow-fs-read=${layout.workDir}`,
+        `--allow-fs-write=${layout.workDir}`,
+        '--no-addons',
+        '-e',
+        `
+          const fs = process.getBuiltinModule('node:fs');
+          const cp = process.getBuiltinModule('node:child_process');
+          const wt = process.getBuiltinModule('node:worker_threads');
+          const check = (fn) => { try { fn(); return 'ALLOWED'; } catch (e) { return e.code || e.message; } };
+          console.log(JSON.stringify({
+            etcPasswd: check(() => fs.readFileSync('/etc/passwd', 'utf8')),
+            sibling: check(() => fs.readFileSync(${JSON.stringify(siblingFile)}, 'utf8')),
+            childProcess: check(() => cp.execSync('id')),
+            worker: check(() => new wt.Worker('1', { eval: true })),
+          }));
+        `,
+      ],
+      { useBwrap: false, timeoutMs: 5_000 },
+    );
+    assert.equal(res.exitCode, 0, res.stderr);
+    const parsed = JSON.parse(res.stdout.trim()) as Record<string, string>;
+    assert.equal(parsed.etcPasswd, 'ERR_ACCESS_DENIED');
+    assert.equal(parsed.sibling, 'ERR_ACCESS_DENIED');
+    assert.equal(parsed.childProcess, 'ERR_ACCESS_DENIED');
+    assert.equal(parsed.worker, 'ERR_ACCESS_DENIED');
+  } finally {
+    await rm(baseDir, { recursive: true, force: true });
+    await rm(siblingDir, { recursive: true, force: true });
+  }
+});
+
+test('executeWorkerLotCommand kills entire POSIX process group on timeout and exit so detached grandchildren cannot survive', async t => {
+  if (process.platform === 'win32') {
+    t.skip('POSIX process-group kill test');
+    return;
+  }
+  const baseDir = await mkdtemp(join(tmpdir(), 'briand-pgid-kill-'));
+  const pidFile = join(baseDir, 'grandchild.pid');
+  const isAlive = (pid: number): boolean => {
+    try {
+      process.kill(pid, 0);
+      return true;
+    } catch {
+      return false;
+    }
+  };
+  try {
+    const layout = resolveWorkerLotLayout(join(baseDir, 'lots'), 1, 'pgid-test');
+    // 1. Timeout kills both leader and lingering grandchild in its process group.
+    await assert.rejects(
+      () =>
+        executeWorkerLotCommand(
+          layout,
+          [
+            process.execPath,
+            '-e',
+            `
+              const { spawn } = require('node:child_process');
+              const fs = require('node:fs');
+              const gc = spawn(process.execPath, ['-e', 'setInterval(() => {}, 1000)'], { stdio: 'ignore' });
+              fs.writeFileSync(${JSON.stringify(pidFile)}, String(gc.pid));
+              setInterval(() => {}, 1000);
+            `,
+          ],
+          { useBwrap: false, timeoutMs: 400 },
+        ),
+      (err: unknown) => err instanceof WorkerSandboxSecurityError && err.code === 'SANDBOX_TIMEOUT',
+    );
+    const fsMod = await import('node:fs/promises');
+    const gcPidTimeout = Number((await fsMod.readFile(pidFile, 'utf8')).trim());
+    assert.ok(gcPidTimeout > 0);
+    await new Promise(r => setTimeout(r, 80));
+    assert.equal(isAlive(gcPidTimeout), false, `grandchild PID ${gcPidTimeout} must be killed on timeout`);
+
+    // 2. Normal exit of leader also kills lingering grandchild in the same process group.
+    const pidFileExit = join(baseDir, 'grandchild-exit.pid');
+    const exitRes = await executeWorkerLotCommand(
+      layout,
+      [
+        process.execPath,
+        '-e',
+        `
+          const { spawn } = require('node:child_process');
+          const fs = require('node:fs');
+          const gc = spawn(process.execPath, ['-e', 'setInterval(() => {}, 1000)'], { stdio: 'ignore' });
+          fs.writeFileSync(${JSON.stringify(pidFileExit)}, String(gc.pid));
+          gc.unref();
+          process.exit(0);
+        `,
+      ],
+      { useBwrap: false, timeoutMs: 3_000 },
+    );
+    assert.equal(exitRes.exitCode, 0);
+    const gcPidExit = Number((await fsMod.readFile(pidFileExit, 'utf8')).trim());
+    assert.ok(gcPidExit > 0);
+    await new Promise(r => setTimeout(r, 80));
+    assert.equal(isAlive(gcPidExit), false, `grandchild PID ${gcPidExit} must be killed when leader exits`);
+  } finally {
+    await rm(baseDir, { recursive: true, force: true });
   }
 });

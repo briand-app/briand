@@ -135,6 +135,9 @@ export async function finalizeVerifiedWalletConnectAndIssueCode(
     confirmToken?: string;
     browserNonce?: string;
     requireConfirmation: boolean;
+    browserConsentNonce?: string;
+    browserConsentCsrf?: string;
+    requireBrowserConsent?: boolean;
     allowedMemoryScopes?: ConnectorMemoryScope[];
     approvedScopes?: string[];
     explicitMemoryScopes?: boolean;
@@ -147,12 +150,32 @@ export async function finalizeVerifiedWalletConnectAndIssueCode(
   connectorEntry: ConnectorRegistrationEntry;
   session: VerifiedWalletSession;
 }> {
-  // Pre-validate explicit scope & memory-kind selections BEFORE consuming the single-use
-  // transaction so an invalid form submission leaves the transaction retryable and prior grants intact.
+  // Pre-validate browser consent session, scope selections, and memory-kind selections BEFORE
+  // consuming the single-use transaction so an invalid submission leaves the transaction retryable
+  // and prior grants intact.
+  const preConsent = deps.walletTransactions.assertBrowserConsentSession({
+    transactionId: input.walletTransactionId,
+    browserNonce: input.browserConsentNonce,
+    csrfToken: input.browserConsentCsrf,
+    required: Boolean(input.requireBrowserConsent),
+  });
   if (input.approvedScopes !== undefined) {
+    const preBinding = preConsent.oauthBinding ?? input.expectedOAuthBinding;
+    const preClient = preBinding ? deps.connectController.getClient(preBinding.clientId) : undefined;
+    const preExisting =
+      preConsent.ownerDid && preClient
+        ? deps.connectController.getConnectorByClient(preConsent.ownerDid, preClient.clientId)
+        : undefined;
+    const preIsUpgrade = Boolean(preExisting && !preExisting.revokedAt);
+    const preRequested = preBinding
+      ? preIsUpgrade && preExisting?.grantedScopes?.length
+        ? Array.from(new Set([...preExisting.grantedScopes, ...preBinding.requestedScopes]))
+        : preBinding.requestedScopes
+      : input.approvedScopes;
     const preValidatedScopes = resolveOwnerApprovedOAuthScopes({
-      requestedScopes: input.approvedScopes,
+      requestedScopes: preRequested,
       ownerSelectedScopes: input.approvedScopes,
+      interactiveConsent: preConsent.verified,
     });
     if (input.explicitMemoryScopes === true) {
       validateOwnerMemoryScopes(preValidatedScopes, input.allowedMemoryScopes ?? [], true);
@@ -165,6 +188,9 @@ export async function finalizeVerifiedWalletConnectAndIssueCode(
     confirmToken: input.confirmToken,
     browserNonce: input.browserNonce,
     requireConfirmation: input.requireConfirmation,
+    browserConsentNonce: input.browserConsentNonce,
+    browserConsentCsrf: input.browserConsentCsrf,
+    requireBrowserConsent: input.requireBrowserConsent,
   });
 
   const binding = completed.oauthBinding;
@@ -206,6 +232,7 @@ export async function finalizeVerifiedWalletConnectAndIssueCode(
   const effectiveScopes = resolveOwnerApprovedOAuthScopes({
     requestedScopes: mergedRequestedScopes,
     ownerSelectedScopes,
+    interactiveConsent: completed.interactiveConsentVerified,
   });
   const explicitMemoryScopes =
     input.explicitMemoryScopes !== undefined

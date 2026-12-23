@@ -15,8 +15,16 @@ async function resolveDeleteTarget(
   first: boolean,
 ): Promise<ResolvedCandidate | undefined> {
   let resolved: ResolvedCandidate | undefined = exec.checkpoint.resolved[candidate.id];
-  const candidateDigest = hash(canonicalJson({ operation: 'delete', recordId: candidate.recordId }));
-  if (resolved?.candidateDigest !== candidateDigest || !first) resolved = undefined;
+  const candidateDigest = hash(
+    canonicalJson({
+      operation: 'delete',
+      recordId: candidate.recordId,
+      expectedDataCid: candidate.expectedDataCid ?? null,
+    }),
+  );
+  // Always re-verify when approved against a specific reviewedDataCid (`expectedDataCid`) or
+  // when following another candidate in the lane so retries never silently delete concurrent edits.
+  if (resolved?.candidateDigest !== candidateDigest || !first || candidate.expectedDataCid) resolved = undefined;
   if (resolved) return resolved;
 
   const target = await exec.host.readRecordById(
@@ -44,6 +52,21 @@ async function resolveDeleteTarget(
       status: 'deleted',
     });
     exec.context.checkpoint('capturing', exec.checkpoint);
+    return undefined;
+  }
+
+  if (candidate.expectedDataCid && target.dataCid !== candidate.expectedDataCid) {
+    delete exec.checkpoint.resolved[candidate.id];
+    exec.context.checkpoint('record_changed', exec.checkpoint);
+    await stageReviewProposal(exec, {
+      reviewId,
+      reviewRecord,
+      candidate: { ...candidate, operation: 'delete', data: target.data, expectedDataCid: target.dataCid },
+      reviewedDataCid: target.dataCid,
+      reason: 'This record changed since it was reviewed. Confirm before removing its latest version.',
+      operationId: `review-delete-stale:${candidate.id}:${hash(target.dataCid).slice(0, 12)}:${exec.context.lease.generation}`,
+      waitCode: 'CAPTURE_RECORD_CONFLICT',
+    });
     return undefined;
   }
 
@@ -180,9 +203,15 @@ async function commitDeleteAndReceipt(
     await stageReviewProposal(exec, {
       reviewId,
       reviewRecord,
-      candidate: { ...candidate, operation: 'delete', data: refreshed?.data ?? resolved.data },
+      candidate: {
+        ...candidate,
+        operation: 'delete',
+        data: refreshed?.data ?? resolved.data,
+        expectedDataCid: refreshed?.dataCid,
+      },
+      reviewedDataCid: refreshed?.dataCid,
       reason: 'This record changed while deleting. Confirm before removing its latest version.',
-      operationId: `review-delete-changed:${candidate.id}:${exec.context.lease.generation}`,
+      operationId: `review-delete-changed:${candidate.id}:${hash(refreshed?.dataCid ?? 'missing').slice(0, 12)}:${exec.context.lease.generation}`,
       waitCode: 'CAPTURE_RECORD_CONFLICT',
     });
     return;
@@ -233,6 +262,7 @@ export async function processDeleteCandidate(
       reviewId,
       reviewRecord,
       candidate: { ...candidate, operation: 'delete', data: resolved.data },
+      reviewedDataCid: resolved.expectedDataCid,
       reason: 'Confirm before removing this record from your Enbox Node.',
       operationId: `review-delete:${candidate.id}:${hash(resolved.expectedDataCid ?? '').slice(0, 12)}`,
       waitCode: 'CAPTURE_DELETE_CONFIRMATION',

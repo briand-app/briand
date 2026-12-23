@@ -160,10 +160,17 @@ export async function decideReview(
     return current;
   const mergedFileLinks = (() => {
     if (!attachedFileLinks?.length) return current.candidate.fileLinks;
-    const byField = new Map<string, CaptureFileLink>();
-    for (const existing of current.candidate.fileLinks ?? []) byField.set(existing.field, existing);
-    for (const attached of attachedFileLinks) byField.set(attached.field, attached);
-    return [...byField.values()].slice(0, 8);
+    const arrayFields = new Set(
+      [...(current.candidate.fileLinks ?? []), ...attachedFileLinks]
+        .filter(link => link.isArray)
+        .map(link => link.field),
+    );
+    const linkKey = (link: CaptureFileLink) =>
+      link.isArray || arrayFields.has(link.field) ? `${link.field}\0${link.targetRecordId}` : link.field;
+    const byKey = new Map<string, CaptureFileLink>();
+    for (const existing of current.candidate.fileLinks ?? []) byKey.set(linkKey(existing), existing);
+    for (const attached of attachedFileLinks) byKey.set(linkKey(attached), attached);
+    return [...byKey.values()].slice(0, 8);
   })();
   const fulfilledFields = new Set((mergedFileLinks ?? []).map(link => link.field));
   const remainingFileRequests = current.candidate.fileRequests?.filter(req => !fulfilledFields.has(req.field));

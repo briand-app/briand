@@ -7,11 +7,18 @@ import {
   schemaAllowsFileReference,
   type PortableFileRef,
 } from '@briand/shared/files-protocol';
+import { hasSensitiveFields, moduleFingerprintSource, type DirectoryModule } from '@briand/shared/module-directory';
 import { isRecord } from '@briand/shared/record-schema';
-import type { CaptureCandidate, CaptureFileLink, CaptureReview } from '@briand/shared/workspace-protocol';
+import type {
+  CaptureCandidate,
+  CaptureFileLink,
+  CapturePolicy,
+  CaptureReview,
+} from '@briand/shared/workspace-protocol';
 import { JobExecutionError } from '../background-job-runner.js';
+import { isExcerptSupported } from './parsing.js';
 import { stageReviewProposal } from './reviews-receipts.js';
-import type { AccessLevel, CandidateExecutionContext } from './types.js';
+import { hash, type AccessLevel, type CandidateExecutionContext } from './types.js';
 
 /** Auto-links source chat attachments into a native `files/v1` schema reference field when available. */
 export function autoLinkSourceAttachments(candidate: CaptureCandidate, schema: unknown): CaptureCandidate {
@@ -145,12 +152,43 @@ async function verifyAndBuildPortableFileRef(
 }
 
 /**
+ * Returns true when policy, sensitivity, ambiguity, confidence, excerpt provenance, or
+ * explicit review flags require owner confirmation before committing or promoting files.
+ */
+function candidateWillRequireReview(
+  exec: CandidateExecutionContext,
+  item: DirectoryModule,
+  candidate: CaptureCandidate,
+  policy: CapturePolicy | undefined,
+): boolean {
+  const automatic =
+    !exec.options.requireReview &&
+    !candidate.requireReview &&
+    ((exec.options.directRequest === true && (!policy || policy.mode === 'requested')) ||
+      (policy?.mode === 'automatic' && policy.moduleFingerprint === hash(moduleFingerprintSource(item.bundle))));
+  return Boolean(
+    exec.options.requireReview ||
+      candidate.requireReview ||
+      candidate.uncertainFields?.length ||
+      candidate.sourceAttachments?.length ||
+      !automatic ||
+      candidate.ambiguous ||
+      candidate.confidence < 0.9 ||
+      !isExcerptSupported(exec.input.text, candidate.evidence.excerpt) ||
+      hasSensitiveFields(candidate.data, item.capture),
+  );
+}
+
+/**
  * Plan 17: Resolves/promotes owner-approved file links with separate checkpointing BEFORE record commit.
  * Existing files are verified via `read-file`; attachments are promoted with deterministic operationIds
  * so worker replacement or retry never duplicates a file.
+ * Gated on the full review policy so attachments are never promoted to `files/v1` before owner approval.
  */
 export async function promoteFileLinks(
   exec: CandidateExecutionContext,
+  item: DirectoryModule,
+  policy: CapturePolicy | undefined,
   candidate: CaptureCandidate,
   schema: unknown,
   access: BackgroundDataResult,
@@ -159,12 +197,7 @@ export async function promoteFileLinks(
   retainedFiles: PortableFileRef[],
 ): Promise<{ candidate: CaptureCandidate; waited: boolean }> {
   const canPromoteFileLinksNow =
-    review?.status === 'approved' ||
-    (!review &&
-      !candidate.requireReview &&
-      !exec.options.requireReview &&
-      !candidate.uncertainFields?.length &&
-      !candidate.sourceAttachments?.length);
+    review?.status === 'approved' || (!review && !candidateWillRequireReview(exec, item, candidate, policy));
   if (!candidate.fileLinks?.length || !canPromoteFileLinksNow) return { candidate, waited: false };
 
   exec.checkpoint.promotedFiles ??= {};

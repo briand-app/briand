@@ -1,4 +1,4 @@
-import { useCallback, useEffect, useState } from 'react';
+import { useCallback, useEffect, useRef, useState } from 'react';
 import { BRIAND_AGENT_SKILL_MD, BRIAND_SHORT_INSTRUCTIONS } from '@briand/shared/briand-skill';
 import type { ConnectorRegistrationEntry } from '@briand/shared/capability-contract';
 import { BRIAND_PROTOCOL_URI } from '@briand/shared/briand-protocol';
@@ -19,6 +19,7 @@ import type { Memory } from '../api.js';
 import { gatewayApi } from '../approval-service';
 import { browserBackground } from '../background-client';
 import { watchChanges } from '../change-stream';
+import { browserData } from '../enbox-client';
 import { isConnectCancelledError } from '../error-text';
 import { EmptyState, PageHeader, errorText } from '../shared/ui';
 import { withApprovalReason } from '../wallet-approval';
@@ -160,10 +161,45 @@ export function ConnectorPanel({
   const [setupCopied, setSetupCopied] = useState(false);
   const [copiedKey, setCopiedKey] = useState<string | null>(null);
 
+  const mountedRef = useRef(true);
+  const ownerRef = useRef(ownerDid);
+  ownerRef.current = ownerDid;
+  const loadGenRef = useRef(0);
+  const bundlesOwnerRef = useRef<string | undefined>(ownerDid);
+
+  useEffect(() => {
+    mountedRef.current = true;
+    return () => {
+      mountedRef.current = false;
+      loadGenRef.current++;
+    };
+  }, []);
+
+  useEffect(() => {
+    loadGenRef.current++;
+    bundlesOwnerRef.current = ownerDid;
+    setConnectors([]);
+    setPublicSetup(null);
+    setImpactsByClient({});
+    setConnectionBundlesByClient({});
+    setActiveConnection(null);
+    setGrantingEntryId(null);
+    setGrantBusyEntryId(null);
+    setRevokingId(null);
+    setRevokingModuleKey(null);
+    setQuickBusyClientId(null);
+    setSetupCopied(false);
+    setError('');
+  }, [ownerDid]);
+
   const copyValue = useCallback(async (key: string, text: string): Promise<boolean> => {
     const copied = await copyTextToClipboard(text);
-    setCopiedKey(key);
-    setTimeout(() => setCopiedKey(prev => (prev === key ? null : prev)), 2800);
+    if (mountedRef.current) {
+      setCopiedKey(key);
+      setTimeout(() => {
+        if (mountedRef.current) setCopiedKey(prev => (prev === key ? null : prev));
+      }, 2800);
+    }
     return copied;
   }, []);
 
@@ -178,6 +214,10 @@ export function ConnectorPanel({
   );
 
   async function handleQuickConnect(preset: QuickConnectPreset) {
+    const expected = ownerDid;
+    if (!expected || browserData.getSnapshot().did !== expected) return;
+    const isSameOwner = () =>
+      mountedRef.current && ownerRef.current === expected && browserData.getSnapshot().did === expected;
     setQuickBusyClientId(preset.clientId);
     setError('');
     try {
@@ -196,22 +236,24 @@ export function ConnectorPanel({
             grantedScopes: enrollScopes,
           }),
         },
-        ownerDid,
+        expected,
       );
+      if (!isSameOwner()) return;
       setConnectors(prev => upsertConnector(prev, res.connector));
       if (res.connection) {
         setConnectionBundlesByClient(prev => ({
-          ...prev,
+          ...(bundlesOwnerRef.current === expected ? prev : {}),
           [res.connector.clientId]: res.connection,
         }));
+        bundlesOwnerRef.current = expected;
         setActiveConnection({ connector: res.connector, connection: res.connection });
         const copied = await copyValue(`quick-${preset.clientId}`, res.connection.mcpUrl);
-        setSetupCopied(copied);
+        if (isSameOwner()) setSetupCopied(copied);
       }
     } catch (err) {
-      setError(errorText(err));
+      if (isSameOwner()) setError(errorText(err));
     } finally {
-      setQuickBusyClientId(null);
+      if (mountedRef.current && ownerRef.current === expected) setQuickBusyClientId(null);
     }
   }
 
@@ -224,36 +266,52 @@ export function ConnectorPanel({
     setError('');
     setActiveConnection({ connector: conn, connection: bundle });
     const copied = await copyValue(`quick-${conn.clientId}`, bundle.baseMcpUrl || bundle.mcpUrl);
-    setSetupCopied(copied);
+    if (mountedRef.current) setSetupCopied(copied);
     if (options?.openUrl && typeof window !== 'undefined') {
       window.open(options.openUrl, '_blank', 'noopener,noreferrer');
     }
   }
 
   const loadConnectors = useCallback(async () => {
+    const gen = ++loadGenRef.current;
     if (!connected || !ownerDid) {
       setConnectors([]);
+      setPublicSetup(null);
+      setImpactsByClient({});
+      setConnectionBundlesByClient({});
+      setActiveConnection(null);
+      setLoading(false);
       return;
     }
+    const expected = ownerDid;
+    const isCurrent = () =>
+      mountedRef.current &&
+      loadGenRef.current === gen &&
+      ownerRef.current === expected &&
+      browserData.getSnapshot().did === expected;
     setLoading(true);
     setError('');
     try {
-      const data = await gatewayApi<ConnectorsApiResponse>('/connectors');
+      const data = await gatewayApi<ConnectorsApiResponse>('/connectors', {}, expected);
+      if (!isCurrent()) return;
       setConnectors(Array.isArray(data.connectors) ? data.connectors : []);
-      if (data.setup) setPublicSetup(data.setup);
-      if (data.impacts && typeof data.impacts === 'object') {
-        setImpactsByClient(data.impacts);
-      }
+      setPublicSetup(data.setup ?? null);
+      setImpactsByClient(data.impacts && typeof data.impacts === 'object' ? data.impacts : {});
       if (data.connections && typeof data.connections === 'object') {
+        const nextConnections = data.connections;
         setConnectionBundlesByClient(prev => ({
-          ...prev,
-          ...data.connections,
+          ...(bundlesOwnerRef.current === expected ? prev : {}),
+          ...nextConnections,
         }));
+        bundlesOwnerRef.current = expected;
+      } else if (bundlesOwnerRef.current !== expected) {
+        setConnectionBundlesByClient({});
+        bundlesOwnerRef.current = expected;
       }
     } catch (err) {
-      setError(errorText(err));
+      if (isCurrent()) setError(errorText(err));
     } finally {
-      setLoading(false);
+      if (isCurrent()) setLoading(false);
     }
   }, [connected, ownerDid]);
 
@@ -268,6 +326,10 @@ export function ConnectorPanel({
   );
 
   async function handleRevokeModule(entryId: string, moduleUri: string) {
+    const expected = ownerDid;
+    if (!expected || browserData.getSnapshot().did !== expected) return;
+    const isSameOwner = () =>
+      mountedRef.current && ownerRef.current === expected && browserData.getSnapshot().did === expected;
     const busyKey = `${entryId}:${moduleUri}`;
     setRevokingModuleKey(busyKey);
     setError('');
@@ -278,18 +340,22 @@ export function ConnectorPanel({
           method: 'POST',
           body: JSON.stringify({ module: moduleUri }),
         },
-        ownerDid,
+        expected,
       );
+      if (!isSameOwner()) return;
       setConnectors(prev => replaceConnector(prev, entryId, res.connector));
     } catch (err) {
-      setError(errorText(err));
+      if (isSameOwner()) setError(errorText(err));
     } finally {
-      setRevokingModuleKey(null);
+      if (mountedRef.current && ownerRef.current === expected) setRevokingModuleKey(null);
     }
   }
 
   async function handleGrantModule(conn: ConnectorRegistrationEntry, moduleUri: string, access: 'read' | 'write') {
-    if (!ownerDid || !moduleUri) return;
+    const expected = ownerDid;
+    if (!expected || !moduleUri || browserData.getSnapshot().did !== expected) return;
+    const isSameOwner = () =>
+      mountedRef.current && ownerRef.current === expected && browserData.getSnapshot().did === expected;
     setGrantBusyEntryId(conn.entryId);
     setError('');
     const label =
@@ -301,13 +367,16 @@ export function ConnectorPanel({
         },
         () => browserBackground.authorize([moduleUri], true, access),
       );
+      if (!isSameOwner()) return;
     } catch (err) {
-      if (isConnectCancelledError(err)) {
-        setError('Wallet approval wasn’t completed. Try again when ready.');
-      } else {
-        setError(errorText(err));
+      if (isSameOwner()) {
+        if (isConnectCancelledError(err)) {
+          setError('Wallet approval wasn’t completed. Try again when ready.');
+        } else {
+          setError(errorText(err));
+        }
       }
-      setGrantBusyEntryId(null);
+      if (mountedRef.current && ownerRef.current === expected) setGrantBusyEntryId(null);
       return;
     }
     try {
@@ -317,18 +386,23 @@ export function ConnectorPanel({
           method: 'POST',
           body: JSON.stringify({ module: moduleUri, access }),
         },
-        ownerDid,
+        expected,
       );
+      if (!isSameOwner()) return;
       setConnectors(prev => replaceConnector(prev, conn.entryId, res.connector));
       setGrantingEntryId(prev => (prev === conn.entryId ? null : prev));
     } catch (err) {
-      setError(errorText(err));
+      if (isSameOwner()) setError(errorText(err));
     } finally {
-      setGrantBusyEntryId(null);
+      if (mountedRef.current && ownerRef.current === expected) setGrantBusyEntryId(null);
     }
   }
 
   async function handleRevoke(entryId: string) {
+    const expected = ownerDid;
+    if (!expected || browserData.getSnapshot().did !== expected) return;
+    const isSameOwner = () =>
+      mountedRef.current && ownerRef.current === expected && browserData.getSnapshot().did === expected;
     setRevokingId(entryId);
     setError('');
     try {
@@ -338,8 +412,9 @@ export function ConnectorPanel({
           method: 'POST',
           body: '{}',
         },
-        ownerDid,
+        expected,
       );
+      if (!isSameOwner()) return;
       setConnectors(prev => replaceConnector(prev, entryId, res.connector));
       setConnectionBundlesByClient(prev => {
         if (!prev[res.connector.clientId]) return prev;
@@ -349,9 +424,9 @@ export function ConnectorPanel({
       });
       setActiveConnection(prev => (prev?.connector.entryId === entryId ? null : prev));
     } catch (err) {
-      setError(errorText(err));
+      if (isSameOwner()) setError(errorText(err));
     } finally {
-      setRevokingId(null);
+      if (mountedRef.current && ownerRef.current === expected) setRevokingId(null);
     }
   }
 
@@ -525,6 +600,7 @@ export function ConnectorPanel({
               </p>
               <div className="card-actions">
                 <ConnectorEnrollForm
+                  ownerDid={ownerDid}
                   activeConnectors={activeConnectors}
                   impactsByClient={impactsByClient}
                   enrollScopes={enrollScopes}

@@ -1,4 +1,4 @@
-import { useCallback, useEffect, useMemo, useState } from 'react';
+import { useCallback, useEffect, useMemo, useRef, useState } from 'react';
 import {
   BookOpen,
   Check,
@@ -29,6 +29,7 @@ import {
 import type { MemoryDreamActionRecord, MemoryDreamTrace } from '@briand/shared/traces';
 import { backgroundApi } from '../background-client';
 import { watchChanges } from '../change-stream';
+import { browserData } from '../enbox-client';
 import { EmptyState, PageHeader, PanelFallback, errorText, timeAgo } from '../shared/ui';
 
 export type MemoryFilterTab = 'all' | 'decisions' | 'preferences' | 'review';
@@ -155,27 +156,61 @@ export default function MemoryPanel({
   const [dreamBusy, setDreamBusy] = useState(false);
   const [restoringId, setRestoringId] = useState<string | null>(null);
   const [confirmError, setConfirmError] = useState('');
+  const [dreamError, setDreamError] = useState('');
+  const [showJournal, setShowJournal] = useState(false);
+
+  const mountedRef = useRef(true);
+  const ownerRef = useRef(ownerDid);
+  ownerRef.current = ownerDid;
+  const dreamGenRef = useRef(0);
+
   useEffect(() => {
+    mountedRef.current = true;
+    return () => {
+      mountedRef.current = false;
+      dreamGenRef.current++;
+    };
+  }, []);
+
+  useEffect(() => {
+    dreamGenRef.current++;
     setConfirmError('');
+    setDreamError('');
+    setDream(null);
+    setDreamBusy(false);
+    setRestoringId(null);
   }, [ownerDid]);
+
   const handleConfirm = async (memory: Memory) => {
+    const expected = ownerDid;
     setConfirmError('');
     try {
       await onConfirm(memory);
     } catch (err) {
-      setConfirmError(errorText(err));
+      if (mountedRef.current && ownerRef.current === expected) {
+        setConfirmError(errorText(err));
+      }
     }
   };
-  const [dreamError, setDreamError] = useState('');
-  const [showJournal, setShowJournal] = useState(false);
 
   const loadDream = useCallback(async () => {
+    const gen = ++dreamGenRef.current;
     if (!connected || !ownerDid) {
       setDream(null);
+      setDreamError('');
       return;
     }
+    const expected = ownerDid;
     try {
       const overview = await backgroundApi<DreamOverviewResponse>('/memory/dream');
+      if (
+        !mountedRef.current ||
+        dreamGenRef.current !== gen ||
+        ownerRef.current !== expected ||
+        browserData.getSnapshot().did !== expected
+      ) {
+        return;
+      }
       setDream(overview);
       setDreamError('');
     } catch {
@@ -196,6 +231,10 @@ export default function MemoryPanel({
   }, [connected, ownerDid, loadDream, dream?.activeJob, onMemoriesChanged]);
 
   async function handleRunDreamNow() {
+    const expected = ownerDid;
+    if (!expected || browserData.getSnapshot().did !== expected) return;
+    const isSameOwner = () =>
+      mountedRef.current && ownerRef.current === expected && browserData.getSnapshot().did === expected;
     setDreamBusy(true);
     setDreamError('');
     try {
@@ -203,15 +242,20 @@ export default function MemoryPanel({
         method: 'POST',
         body: JSON.stringify({ requestId: `manual-${Date.now()}` }),
       });
+      if (!isSameOwner()) return;
       setDream(prev => (prev ? { ...prev, activeJob: job } : prev));
     } catch (err) {
-      setDreamError(errorText(err));
+      if (isSameOwner()) setDreamError(errorText(err));
     } finally {
-      setDreamBusy(false);
+      if (mountedRef.current && ownerRef.current === expected) setDreamBusy(false);
     }
   }
 
   async function handleRestoreMemory(memoryId: string) {
+    const expected = ownerDid;
+    if (!expected || browserData.getSnapshot().did !== expected) return;
+    const isSameOwner = () =>
+      mountedRef.current && ownerRef.current === expected && browserData.getSnapshot().did === expected;
     setRestoringId(memoryId);
     setDreamError('');
     try {
@@ -219,12 +263,13 @@ export default function MemoryPanel({
         method: 'POST',
         body: JSON.stringify({ memoryId }),
       });
+      if (!isSameOwner()) return;
       onMemoriesChanged?.();
       void loadDream();
     } catch (err) {
-      setDreamError(errorText(err));
+      if (isSameOwner()) setDreamError(errorText(err));
     } finally {
-      setRestoringId(null);
+      if (mountedRef.current && ownerRef.current === expected) setRestoringId(null);
     }
   }
 

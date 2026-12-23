@@ -403,3 +403,104 @@ test('revoking one device delegate preserves encrypted access on sibling device'
     await env.cleanup();
   }
 });
+
+test('disconnect or account switch during in-flight syncRemoteGrants fences bundle writes and clears remoteGrantSyncInFlight', async () => {
+  const secrets = new Map<string, Uint8Array>();
+  let releaseFetchA!: () => void;
+  const fetchAGate = new Promise<void>(resolve => {
+    releaseFetchA = resolve;
+  });
+  let fetchAEntered!: () => void;
+  const fetchAEnteredPromise = new Promise<void>(resolve => {
+    fetchAEntered = resolve;
+  });
+  let fetchBCalls = 0;
+
+  const ownerA = 'did:dht:account-a';
+  const ownerB = 'did:dht:account-b';
+  let currentSession: { did: string; delegateDid: string; agent: any } | undefined;
+
+  const makeFakeAgent = (owner: string) => ({
+    secrets: {
+      get: async (key: string) => secrets.get(key),
+      put: async (key: string, value: Uint8Array) => {
+        secrets.set(key, value);
+      },
+    },
+    permissions: {
+      fetchGrants: async (opts: { remote?: boolean }) => {
+        if (owner === ownerA && opts.remote) {
+          fetchAEntered();
+          await fetchAGate;
+          return [
+            {
+              message: { recordId: 'grant-a-1' },
+              grant: {
+                dateExpires: '2099-01-01T00:00:00.000Z',
+                scope: { interface: 'Records', method: 'Write', module: GOALS_URI },
+              },
+            },
+          ];
+        }
+        if (owner === ownerB && opts.remote) {
+          fetchBCalls += 1;
+          return [];
+        }
+        return [];
+      },
+      clear: async () => {},
+    },
+  });
+
+  const agentA = makeFakeAgent(ownerA);
+  const agentB = makeFakeAgent(ownerB);
+  const authStub: any = {
+    get agent() {
+      return currentSession?.agent ?? agentA;
+    },
+    get session() {
+      return currentSession;
+    },
+    restoreSession: async () => currentSession,
+    getConnectionStatus: async () => ({ state: 'active' as const, expiresAt: '2099-01-01T00:00:00.000Z' }),
+    disconnect: async () => {
+      currentSession = undefined;
+    },
+  };
+
+  currentSession = { did: ownerA, delegateDid: 'did:jwk:del-a', agent: agentA };
+  const client = new BrowserDataClient({ createAuth: async () => authStub });
+  const internal = client as any;
+  const apiA: any = { connectedDid: ownerA, delegateDid: 'did:jwk:del-a', agent: agentA, close() {} };
+  const apiB: any = { connectedDid: ownerB, delegateDid: 'did:jwk:del-b', agent: agentB, close() {} };
+  internal.enbox = apiA;
+  internal.snapshot = { phase: 'connected', did: ownerA, delegateDid: 'did:jwk:del-a', connection: 'active' };
+  internal.initialized = Promise.resolve(internal.snapshot);
+
+  const grantEvents: string[][] = [];
+  client.subscribeGrants(mods => grantEvents.push(mods));
+
+  // Start Account A's remote grant sync and pause while fetchGrants is in flight.
+  const syncAPromise = client.syncRemoteGrants({ api: apiA, force: true });
+  await fetchAEnteredPromise;
+
+  // Disconnect Account A (must clear remoteGrantSyncInFlight) and switch to Account B.
+  await client.disconnect({ force: true });
+  assert.equal(internal.remoteGrantSyncInFlight, undefined);
+
+  currentSession = { did: ownerB, delegateDid: 'did:jwk:del-b', agent: agentB };
+  internal.enbox = apiB;
+  internal.snapshot = { phase: 'connected', did: ownerB, delegateDid: 'did:jwk:del-b', connection: 'active' };
+
+  // Account B must start its own sync immediately without reusing Account A's promise!
+  const syncBRes = await client.syncRemoteGrants({ api: apiB, force: true });
+  assert.deepEqual(syncBRes.addedModules, []);
+  assert.equal(fetchBCalls, 1);
+
+  // Now let Account A's stale fetchGrants finish -> MUST NOT write Account A's Goals bundle into Account B's secrets or emit grant events!
+  releaseFetchA();
+  const syncARes = await syncAPromise;
+  assert.deepEqual(syncARes.addedModules, []);
+  assert.equal(grantEvents.length, 0);
+  assert.deepEqual(await client.approvedBundles(), []);
+});

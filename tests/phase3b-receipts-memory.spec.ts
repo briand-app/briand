@@ -196,6 +196,10 @@ async function setupPhase3bMock(page: Page, options: { connected: boolean }) {
           });
           return true;
         }
+        if (path === '/api/background/access') {
+          await json({ ready: true });
+          return true;
+        }
         if (path === '/__dwn-test/wallet/connect') {
           await json({ ok: true });
           return true;

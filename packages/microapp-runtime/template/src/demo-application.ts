@@ -382,16 +382,14 @@ export function createDemoApplication(boot: AppBootData): ApplicationRuntime {
   const demoStoreApi: AppStoreApi = {
     manifest: boot.manifest,
     demo: true,
-    module(moduleUri: string): any {
+    module(moduleUri: string) {
       if (!boot.manifest.bindings.some(b => b.module === moduleUri)) {
         throw new Error('This app has not requested that data permission.');
       }
-      return {
-        collection: (path: string, options?: AppCollectionOptions) => demoStoreApi.collection(moduleUri, path, options),
-        native: () => {
-          throw new Error('Direct native DWN handles are unavailable in demo mode.');
-        },
-      };
+      return Object.freeze({
+        collection: (path: string, options?: AppCollectionOptions) =>
+          demoStoreApi.collection(moduleUri, path, options) as any,
+      });
     },
     collection(moduleUri: string, path: string, options?: AppCollectionOptions): any {
       const { descriptor } = resolveDeclaredBinding(boot, moduleUri, path, 'read');

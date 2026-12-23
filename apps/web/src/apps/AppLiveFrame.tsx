@@ -1,4 +1,4 @@
-import { useCallback, useEffect, useMemo, useRef, useState } from 'react';
+import { useCallback, useEffect, useLayoutEffect, useMemo, useRef, useState } from 'react';
 import { AlertTriangle, ExternalLink, Globe, LoaderCircle, Monitor, Pencil, RotateCw, Smartphone } from 'lucide-react';
 import type { AppArtifact, AppPreviewScreenshot } from '@briand/shared/app-artifacts';
 import type { PersonalAppManifest } from '@briand/shared/personal-apps';
@@ -52,10 +52,17 @@ function safePublishedAppUrl(url: string | undefined): string | undefined {
   if (!url || typeof url !== 'string') return undefined;
   try {
     const parsed = new URL(url);
+    if (typeof window !== 'undefined' && parsed.origin === window.location.origin) {
+      return undefined;
+    }
     if (parsed.protocol === 'https:' && PUBLISHED_APP_HOST_RE.test(parsed.hostname)) {
       return parsed.origin;
     }
-    if (parsed.protocol === 'http:' && (parsed.hostname === 'localhost' || parsed.hostname === '127.0.0.1')) {
+    if (
+      import.meta.env.DEV &&
+      parsed.protocol === 'http:' &&
+      (parsed.hostname === 'localhost' || parsed.hostname === '127.0.0.1')
+    ) {
       return parsed.origin;
     }
   } catch {
@@ -121,6 +128,7 @@ export default function AppLiveFrame({
     setDataMode(isPublishedLive ? 'live' : 'sample');
     setViewport('desktop');
     setServicesOpen(false);
+    setArtifactLoading(false);
     setArtifactError('');
     setSandboxError('');
     setSandboxState('idle');
@@ -131,8 +139,14 @@ export default function AppLiveFrame({
   const needFullArtifact = !isPublishedLive && view === 'live';
   const needPreviewArtifact = view === 'screenshots';
   useEffect(() => {
-    if (!needFullArtifact && !needPreviewArtifact) return;
-    if (currentArtifact && (currentArtifact.fullLoaded || needPreviewArtifact)) return;
+    if (!needFullArtifact && !needPreviewArtifact) {
+      setArtifactLoading(false);
+      return;
+    }
+    if (currentArtifact && (currentArtifact.fullLoaded || needPreviewArtifact)) {
+      setArtifactLoading(false);
+      return;
+    }
     let disposed = false;
     setArtifactLoading(true);
     setArtifactError('');
@@ -174,6 +188,7 @@ export default function AppLiveFrame({
       });
     return () => {
       disposed = true;
+      setArtifactLoading(false);
     };
   }, [appId, versionId, artifactKey, needFullArtifact, needPreviewArtifact, currentArtifact]);
 
@@ -195,8 +210,9 @@ export default function AppLiveFrame({
   }, [sendThemeToSandbox]);
 
   // Perform the one-time MessageChannel boot handshake with preview.on.briand.app/sandbox.
+  // Attached in useLayoutEffect so the listener is registered before a cached iframe emits preview-ready.
   const draftIframeActive = !isPublishedLive && view === 'live' && Boolean(currentArtifact?.appJs);
-  useEffect(() => {
+  useLayoutEffect(() => {
     if (!draftIframeActive || !currentArtifact?.appJs) {
       portRef.current?.close();
       portRef.current = null;
@@ -207,6 +223,8 @@ export default function AppLiveFrame({
     setSandboxError('');
 
     let disposed = false;
+    let settled = false;
+    let mountTimeout: number | undefined;
     const timeout = window.setTimeout(() => {
       if (disposed || bootSentRef.current) return;
       setSandboxError('Interactive preview did not respond in time.');
@@ -227,14 +245,12 @@ export default function AppLiveFrame({
       const channel = new MessageChannel();
       portRef.current?.close();
       portRef.current = channel.port1;
-      const mountTimeout = window.setTimeout(() => {
-        if (disposed) return;
-        setSandboxState(current => {
-          if (current !== 'loading') return current;
-          setSandboxError('Interactive preview timed out while starting.');
-          if (currentArtifact.previews.length > 0) setView('screenshots');
-          return 'error';
-        });
+      mountTimeout = window.setTimeout(() => {
+        if (disposed || settled) return;
+        settled = true;
+        setSandboxState('error');
+        setSandboxError('Interactive preview timed out while starting.');
+        if (currentArtifact.previews.length > 0) setView('screenshots');
       }, BOOT_TIMEOUT_MS);
 
       channel.port1.onmessage = portEvent => {
@@ -242,11 +258,13 @@ export default function AppLiveFrame({
         const msg = portEvent.data as { type?: unknown; message?: unknown } | null;
         if (!msg || typeof msg !== 'object') return;
         if (msg.type === 'briand:preview-mounted') {
-          window.clearTimeout(mountTimeout);
+          settled = true;
+          if (mountTimeout !== undefined) window.clearTimeout(mountTimeout);
           setSandboxState('ready');
           setSandboxError('');
         } else if (msg.type === 'briand:preview-error') {
-          window.clearTimeout(mountTimeout);
+          settled = true;
+          if (mountTimeout !== undefined) window.clearTimeout(mountTimeout);
           const message =
             typeof msg.message === 'string' && msg.message.trim()
               ? msg.message.trim()
@@ -278,6 +296,7 @@ export default function AppLiveFrame({
     return () => {
       disposed = true;
       window.clearTimeout(timeout);
+      if (mountTimeout !== undefined) window.clearTimeout(mountTimeout);
       window.removeEventListener('message', onMessage);
       portRef.current?.close();
       portRef.current = null;

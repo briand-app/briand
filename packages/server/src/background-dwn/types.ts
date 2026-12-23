@@ -53,7 +53,10 @@ export interface OutboxContext {
 
 export const digest = (value: string): string => createHash('sha256').update(value).digest('hex');
 
-export function preparedMessageDelegateDid(prepared: PreparedWrite): string | undefined {
+export function preparedMessageDelegateDid(prepared: {
+  delegate_did?: string | null;
+  message_json: string;
+}): string | undefined {
   if (typeof prepared.delegate_did === 'string' && prepared.delegate_did) return prepared.delegate_did;
   try {
     const msg = JSON.parse(prepared.message_json) as {

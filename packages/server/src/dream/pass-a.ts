@@ -8,12 +8,21 @@ import {
   type MemoryKind,
   type MemoryRecord,
 } from '@briand/shared/memory';
-import { isRecord } from '@briand/shared/record-schema';
+import { canonicalJson, isRecord } from '@briand/shared/record-schema';
 import type { TraceUsage } from '@briand/shared/traces';
 import { parseGeneratedJson } from '../capture/index.js';
 import { InferenceError } from '../inference.js';
 import { withUsageScope } from '../usage-meter.js';
-import { PASS_A_SYSTEM, clampConfidence, clampSalience, mergeUsage, normalizeText, validIsoDate } from './helpers.js';
+import {
+  PASS_A_SYSTEM,
+  clampConfidence,
+  clampSalience,
+  isGroundedInCitedUserMessages,
+  mergeUsage,
+  normalizeText,
+  sha256,
+  validIsoDate,
+} from './helpers.js';
 import {
   MAX_ACTIVE_MEMORIES_IN_PROMPT,
   MAX_MESSAGES_PER_CONVERSATION,
@@ -29,8 +38,8 @@ async function processPassACandidate(
   dream: DreamContext,
   conv: EligibleConversation,
   userMsgMap: ReadonlyMap<string, DreamMessage>,
+  assistantMsgs: readonly DreamMessage[],
   cand: unknown,
-  idx: number,
 ): Promise<void> {
   if (!isRecord(cand) || typeof cand.content !== 'string') return;
   const content = cand.content.trim();
@@ -44,7 +53,8 @@ async function processPassACandidate(
   const citedUserMsgs = (Array.isArray(cand.sourceMessageIds) ? cand.sourceMessageIds : [])
     .filter((id): id is string => typeof id === 'string' && userMsgMap.has(id))
     .map(id => userMsgMap.get(id)!);
-  const isFirstPartyUserGrounded = !conv.externalSource && citedUserMsgs.length > 0;
+  const isFirstPartyUserGrounded =
+    !conv.externalSource && isGroundedInCitedUserMessages(content, citedUserMsgs, assistantMsgs);
   const confidence = clampConfidence(cand.confidence, 0.75);
   const category: MemoryCategory = (MEMORY_CATEGORIES as readonly string[]).includes(String(cand.category))
     ? (cand.category as MemoryCategory)
@@ -97,7 +107,11 @@ async function processPassACandidate(
     updatedAt: nowIso,
   };
 
-  const committed = await ledger.commitAndTrack(newMemory, `dream:${traceId}:add:${conv.id.slice(0, 12)}:${idx}`);
+  // Semantically hashed opId prevents 409 BACKGROUND_OPERATION_CONFLICT when retries reorder LLM candidates.
+  const opHash = sha256(
+    canonicalJson({ convId: conv.id, content: norm, slotKey: slotKey ?? null, kind, category }),
+  ).slice(0, 16);
+  const committed = await ledger.commitAndTrack(newMemory, `dream:${traceId}:add:${conv.id.slice(0, 12)}:${opHash}`);
   ledger.actions.push({
     type: autoConfirm ? 'added' : 'staged_review',
     memoryId: committed.recordId,
@@ -182,9 +196,10 @@ export async function runPassASynthesis(dream: DreamContext, inputs: DreamGather
     } catch {
       continue;
     }
+    const assistantMsgs = promptMsgs.filter(m => m.role === 'assistant');
     const candidates = isRecord(parsedA) && Array.isArray(parsedA.candidates) ? parsedA.candidates : [];
-    for (const [idx, cand] of candidates.slice(0, 8).entries()) {
-      await processPassACandidate(dream, conv, userMsgMap, cand, idx);
+    for (const cand of candidates.slice(0, 8)) {
+      await processPassACandidate(dream, conv, userMsgMap, assistantMsgs, cand);
     }
   }
 

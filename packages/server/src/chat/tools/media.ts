@@ -1,6 +1,19 @@
 import { type AttachmentRef, attachmentFilename } from '@briand/shared/attachments';
 import { FILES_PROTOCOL_URI } from '@briand/shared/files-protocol';
+import { isRecord } from '@briand/shared/record-schema';
 import { JobExecutionError, JobWaitError } from '../../background-job-runner.js';
+
+function captureMediaWait(ctx: ChatTurnContext, error: unknown, message: string) {
+  if (!(error instanceof JobWaitError)) throw error;
+  ctx.waits.push(error);
+  return {
+    result: {
+      status: error.status,
+      message,
+      ...(isRecord(error.result) ? error.result : {}),
+    },
+  };
+}
 import {
   GEOCODE_ATTRIBUTION,
   geocodePublicPlaces,
@@ -79,11 +92,16 @@ function buildGenerateImageTool(ctx: ChatTurnContext): InferenceTool {
             },
           };
         }
-        const loaded = await ctx.workspace.data(
-          ctx.owner,
-          { operation: 'attachment', recordId: chosen.recordId },
-          ctx.context,
-        );
+        let loaded;
+        try {
+          loaded = await ctx.workspace.data(
+            ctx.owner,
+            { operation: 'attachment', recordId: chosen.recordId },
+            ctx.context,
+          );
+        } catch (error) {
+          return captureMediaWait(ctx, error, 'Briand needs wallet access to read the referenced image.');
+        }
         if (!loaded.attachment?.data) {
           return {
             result: {
@@ -140,17 +158,23 @@ function buildGenerateImageTool(ctx: ChatTurnContext): InferenceTool {
       const stem = rawName.replace(/\.(?:png|jpe?g|webp|gif)$/i, '') || `briand-image-${genIndex}`;
       const targetFilename = attachmentFilename(`${stem}.${ext}`);
 
-      const written = await ctx.workspace.data(
-        ctx.owner,
-        {
-          operation: 'write-attachment',
-          operationId: `generated-image:${ctx.context.lease.job.id}:${genIndex}`,
-          filename: targetFilename,
-          mimeType: generated.mimeType,
-          data: Buffer.from(generated.bytes).toString('base64'),
-        },
-        ctx.context,
-      );
+      let written;
+      try {
+        written = await ctx.workspace.data(
+          ctx.owner,
+          {
+            operation: 'write-attachment',
+            operationId: `generated-image:${ctx.context.lease.job.id}:${genIndex}`,
+            filename: targetFilename,
+            mimeType: generated.mimeType,
+            data: Buffer.from(generated.bytes).toString('base64'),
+          },
+          ctx.context,
+        );
+      } catch (error) {
+        ctx.noteStep(`image-${genIndex}`, 'Waiting for wallet access', 'failed', 'answering');
+        return captureMediaWait(ctx, error, 'Briand needs wallet access to save the generated image.');
+      }
       if (!written.attachmentRef) {
         ctx.noteStep(`image-${genIndex}`, 'Image save unconfirmed', 'failed', 'answering');
         throw new JobExecutionError(
@@ -249,11 +273,17 @@ function buildAttachmentInspectTool(ctx: ChatTurnContext): InferenceTool {
       const nextCount = inspectCount + 1;
       ctx.state.attachmentInspectCount = nextCount;
       ctx.noteStep(`inspect-${nextCount}`, `Inspecting ${chosen.filename}`, 'running', 'answering');
-      const loaded = await ctx.workspace.data(
-        ctx.owner,
-        { operation: 'attachment', recordId: chosen.recordId },
-        ctx.context,
-      );
+      let loaded;
+      try {
+        loaded = await ctx.workspace.data(
+          ctx.owner,
+          { operation: 'attachment', recordId: chosen.recordId },
+          ctx.context,
+        );
+      } catch (error) {
+        ctx.noteStep(`inspect-${nextCount}`, 'Waiting for wallet access', 'failed', 'answering');
+        return captureMediaWait(ctx, error, 'Briand needs wallet access to inspect this attachment.');
+      }
       if (!loaded.attachment) {
         ctx.noteStep(`inspect-${nextCount}`, 'Attachment unavailable', 'failed', 'answering');
         return {
@@ -364,52 +394,56 @@ function buildFilesSaveAttachmentTool(ctx: ChatTurnContext): InferenceTool {
           },
         };
       }
-      const accessNow = await ctx.getAccessStatus();
-      if (!accessNow.modules?.includes(FILES_PROTOCOL_URI)) {
-        const wait = new JobWaitError(
-          'waiting_permission',
-          'CAPTURE_MODULE_ACCESS_REQUIRED',
-          'Allow Files access so Briand can store this file portably in your Enbox wallet.',
-          { permissionRequest: { modules: [FILES_PROTOCOL_URI], access: 'write' } },
+      try {
+        const accessNow = await ctx.getAccessStatus();
+        if (!accessNow.modules?.includes(FILES_PROTOCOL_URI)) {
+          const wait = new JobWaitError(
+            'waiting_permission',
+            'CAPTURE_MODULE_ACCESS_REQUIRED',
+            'Allow Files access so Briand can store this file portably in your Enbox wallet.',
+            { permissionRequest: { modules: [FILES_PROTOCOL_URI], access: 'write' } },
+          );
+          ctx.waits.push(wait);
+          return {
+            result: {
+              status: 'waiting_permission',
+              message: 'Briand will save this file after wallet approval for Files.',
+            },
+          };
+        }
+        const saved = await ctx.workspace.data(
+          ctx.owner,
+          {
+            operation: 'promote-attachment-to-file',
+            operationId: `promote-file:${ctx.context.lease.job.id}:${chosen.recordId}`,
+            attachmentRecordId: chosen.recordId,
+            ...(typeof args.name === 'string' && args.name.trim()
+              ? { name: args.name.trim() }
+              : { name: chosen.filename }),
+            ...(typeof args.description === 'string' && args.description.trim()
+              ? { description: args.description.trim() }
+              : {}),
+          },
+          ctx.context,
         );
-        ctx.waits.push(wait);
+        if (!saved.fileRef) {
+          return { result: { status: 'failed', message: 'Could not save the file to Enbox Files.' } };
+        }
         return {
           result: {
-            status: 'waiting_permission',
-            message: 'Briand will save this file after wallet approval for Files.',
+            status: 'saved',
+            reference: {
+              recordId: saved.fileRef.recordId,
+              moduleUri: FILES_PROTOCOL_URI,
+              modulePath: 'file',
+              contextId: saved.fileRef.contextId,
+            },
+            file: saved.fileRef,
           },
         };
+      } catch (error) {
+        return captureMediaWait(ctx, error, 'Briand will save this file after wallet approval for Files.');
       }
-      const saved = await ctx.workspace.data(
-        ctx.owner,
-        {
-          operation: 'promote-attachment-to-file',
-          operationId: `promote-file:${ctx.context.lease.job.id}:${chosen.recordId}`,
-          attachmentRecordId: chosen.recordId,
-          ...(typeof args.name === 'string' && args.name.trim()
-            ? { name: args.name.trim() }
-            : { name: chosen.filename }),
-          ...(typeof args.description === 'string' && args.description.trim()
-            ? { description: args.description.trim() }
-            : {}),
-        },
-        ctx.context,
-      );
-      if (!saved.fileRef) {
-        return { result: { status: 'failed', message: 'Could not save the file to Enbox Files.' } };
-      }
-      return {
-        result: {
-          status: 'saved',
-          reference: {
-            recordId: saved.fileRef.recordId,
-            moduleUri: FILES_PROTOCOL_URI,
-            modulePath: 'file',
-            contextId: saved.fileRef.contextId,
-          },
-          file: saved.fileRef,
-        },
-      };
     },
   );
 }
