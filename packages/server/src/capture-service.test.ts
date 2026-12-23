@@ -15,12 +15,7 @@ import type {
   BackgroundDataResult,
 } from '@briand/shared/background-data';
 import { CANONICAL_STOCKS_PROTOCOL_URI } from './test-support/background-dwn-harness.js';
-import {
-  createStubInference,
-  createWorkspaceTestEnv,
-  generateResult,
-  until,
-} from './test-support/background-workspace-harness.js';
+import { createWorkspaceTestEnv, until } from './test-support/background-workspace-harness.js';
 
 const PRIVATE_HOLDINGS_URI = 'https://private.example/modules/holdings/v1';
 const PRIVATE_HOLDING_SCHEMA_URI = `${PRIVATE_HOLDINGS_URI}/schemas/holding`;
@@ -577,48 +572,12 @@ test('saving a request’s records survives one decision failing, and a request 
   }
 });
 
-test('organizing a message files stocks inside the owner’s single existing watchlist and deduplicates repeats', async () => {
-  const prompts: string[] = [];
-  let watchlists = '';
-  const inference = createStubInference({
-    model: 'nested-test',
-    generate: async input => {
-      prompts.push(input.prompt);
-      const content = input.system.startsWith('Match')
-        ? JSON.stringify({ modules: [watchlists] })
-        : JSON.stringify({
-            records: [
-              {
-                module: watchlists,
-                path: 'watchlist/stock',
-                data: { symbol: 'XYZ', state: 'watching' },
-                excerpt: 'XYZ',
-                confidence: 0.9,
-              },
-              {
-                module: watchlists,
-                path: 'watchlist/stock',
-                data: { symbol: 'GOOG', state: 'watching' },
-                excerpt: 'GOOG',
-                confidence: 0.9,
-              },
-              {
-                module: watchlists,
-                path: 'watchlist/stock',
-                data: { symbol: 'GOOG', state: 'watching' },
-                excerpt: 'GOOG',
-                confidence: 0.9,
-              },
-            ],
-          });
-      return generateResult(content);
-    },
-  });
-  const env = await createWorkspaceTestEnv({ prefix: 'nested', inference });
+test('nested candidates auto-attach to the owner’s single existing watchlist and deduplicate repeats', async () => {
+  const env = await createWorkspaceTestEnv({ prefix: 'nested' });
   const { f, owner, ledger, runner, workspace } = env;
   const dwn = env.dwn!;
   const capture = workspace.capture;
-  watchlists = f.stockBundle.definition.module;
+  const watchlists = f.stockBundle.definition.module;
   try {
     const list = await dwn.execute({
       operation: 'commit',
@@ -633,8 +592,35 @@ test('organizing a message files stocks inside the owner’s single existing wat
     const job = ledger.enqueue({
       ownerDid: owner,
       kind: 'capture.records',
-      title: 'Organize conversation data',
-      input: { source: 'site', sourceId: 'nested-message', text },
+      title: 'Save watchlist stocks',
+      input: {
+        source: 'site',
+        sourceId: 'nested-message',
+        text,
+        candidates: [
+          {
+            module: watchlists,
+            path: 'watchlist/stock',
+            data: { symbol: 'XYZ', state: 'watching' },
+            excerpt: 'XYZ',
+            confidence: 0.9,
+          },
+          {
+            module: watchlists,
+            path: 'watchlist/stock',
+            data: { symbol: 'GOOG', state: 'watching' },
+            excerpt: 'GOOG',
+            confidence: 0.9,
+          },
+          {
+            module: watchlists,
+            path: 'watchlist/stock',
+            data: { symbol: 'GOOG', state: 'watching' },
+            excerpt: 'GOOG',
+            confidence: 0.9,
+          },
+        ],
+      },
       idempotencyKey: 'nested',
     });
     runner.tick();
@@ -642,11 +628,6 @@ test('organizing a message files stocks inside the owner’s single existing wat
       ['succeeded', 'failed', 'waiting_review', 'waiting_permission'].includes(ledger.get(owner, job.id).status),
     );
     assert.equal(ledger.get(owner, job.id).status, 'succeeded', JSON.stringify(ledger.get(owner, job.id).error));
-    assert.match(
-      prompts.at(-1)!,
-      /"path":"watchlist\/stock","inside":"watchlist"/,
-      'The extractor is shown that stocks live inside a watchlist.',
-    );
     const tech = (await capture.records(owner, watchlists, 'watchlist')).map(record => record.data.name);
     assert.deepEqual(tech, ['Tech'], 'No watchlist is created for a ticker.');
     const stocks = await capture.records(
@@ -751,39 +732,12 @@ test('the Inbox lists come from memory: read once, then kept current by Briand�
   }
 });
 
-test('nested records extracted before module access is granted stage review with requiredAccess and link to My watchlist on resume', async () => {
+test('nested candidates before module access is granted stage review with requiredAccess and link to My watchlist on resume', async () => {
   const env = await createWorkspaceTestEnv({ prefix: 'ungranted-nested' });
   const { f, owner, ledger, runner } = env;
   const dwn = env.dwn!;
   const watchlists = f.stockBundle.definition.module;
   let allowed = false;
-  const inference = createStubInference({
-    model: 'nested-test',
-    generate: async input => {
-      assert.equal(input.purpose, 'capture');
-      const content = input.system.startsWith('Match')
-        ? JSON.stringify({ modules: [watchlists] })
-        : JSON.stringify({
-            records: [
-              {
-                module: watchlists,
-                path: 'watchlist/stock',
-                data: { symbol: 'AAPL', state: 'watching' },
-                excerpt: 'AAPL',
-                confidence: 0.95,
-              },
-              {
-                module: watchlists,
-                path: 'watchlist/stock',
-                data: { symbol: 'NVDA', state: 'watching' },
-                excerpt: 'NVDA',
-                confidence: 0.95,
-              },
-            ],
-          });
-      return generateResult(content);
-    },
-  });
   const capture = new CaptureService({
     data: async (_owner, op, context) => {
       const result = await dwn.execute(op, context?.assertActive);
@@ -791,7 +745,6 @@ test('nested records extracted before module access is granted stage review with
         ? { ...result, modules: result.modules?.filter(uri => allowed || uri !== watchlists) }
         : result;
     },
-    inference,
   });
   runner.register('capture.records', (input, context) => capture.run(input, context, { directRequest: true }));
   try {
@@ -807,7 +760,27 @@ test('nested records extracted before module access is granted stage review with
       ownerDid: owner,
       kind: 'capture.records',
       title: 'Track stocks',
-      input: { source: 'site', sourceId: 'missing-perm', text: 'Track aapl and nvda.' },
+      input: {
+        source: 'site',
+        sourceId: 'missing-perm',
+        text: 'Track aapl and nvda.',
+        candidates: [
+          {
+            module: watchlists,
+            path: 'watchlist/stock',
+            data: { symbol: 'AAPL', state: 'watching' },
+            excerpt: 'AAPL',
+            confidence: 0.95,
+          },
+          {
+            module: watchlists,
+            path: 'watchlist/stock',
+            data: { symbol: 'NVDA', state: 'watching' },
+            excerpt: 'NVDA',
+            confidence: 0.95,
+          },
+        ],
+      },
       idempotencyKey: 'missing-perm',
     });
     runner.tick();
@@ -853,98 +826,7 @@ test('nested records extracted before module access is granted stage review with
   }
 });
 
-test('extraction sends clock, timeZone, utterances, distinguish notes, examples and repairs Ajv failures once', async () => {
-  const env = await createWorkspaceTestEnv({ prefix: 'repair-extract' });
-  const { f, owner, ledger, runner } = env;
-  const dwn = env.dwn!;
-  const eventsBundle = findModule('events')!.bundle;
-  const EVENTS = eventsBundle.definition.module;
-  const prompts: Array<{ system: string; prompt: string }> = [];
-  let phase = 0;
-  const inference = createStubInference({
-    model: 'repair-test',
-    generate: async input => {
-      prompts.push({ system: input.system, prompt: input.prompt });
-      phase++;
-      if (phase === 1) return generateResult(JSON.stringify({ modules: [EVENTS] }));
-      if (phase === 2) {
-        // Invalid status enum 'pending' instead of 'planned' triggers the 1-shot schema-repair pass.
-        return generateResult(
-          JSON.stringify({
-            records: [
-              {
-                module: EVENTS,
-                path: 'event',
-                data: { title: 'Team review', startsOn: '2026-12-01', state: 'pending' },
-                excerpt: 'Team review on Dec 1',
-                confidence: 0.95,
-                ambiguous: false,
-              },
-            ],
-          }),
-        );
-      }
-      return generateResult(
-        JSON.stringify({
-          records: [
-            {
-              index: 0,
-              module: EVENTS,
-              path: 'event',
-              data: { title: 'Team review', startsOn: '2026-12-01', state: 'planned' },
-              excerpt: 'Team review on Dec 1',
-              confidence: 0.95,
-              ambiguous: false,
-            },
-          ],
-        }),
-      );
-    },
-  });
-  const capture = new CaptureService({
-    data: async (_owner, op, context) => dwn.execute(op, context?.assertActive),
-    inference,
-  });
-  runner.register('capture.records', (input, context) => capture.run(input, context, { directRequest: true }));
-  try {
-    await f.approveModule(eventsBundle);
-    await capture.setPolicy(owner, EVENTS, 'automatic', 'auto-events-repair');
-    runner.start();
-    const job = ledger.enqueue({
-      ownerDid: owner,
-      kind: 'capture.records',
-      title: 'Save event',
-      input: {
-        source: 'site',
-        sourceId: 'event-repair-1',
-        timeZone: 'America/Los_Angeles',
-        recentContext: [{ role: 'assistant', content: 'When is the meeting?' }],
-        text: 'Save Team review on Dec 1.',
-      },
-      idempotencyKey: 'event-repair-1',
-    });
-    runner.tick();
-    await until(() => ['succeeded', 'failed', 'waiting_review'].includes(ledger.get(owner, job.id).status));
-    assert.equal(ledger.get(owner, job.id).status, 'succeeded', JSON.stringify(ledger.get(owner, job.id).error));
-    assert.equal(prompts.length, 3, 'Stage 1 + Stage 2 + 1-shot schema repair');
-    const stage1 = JSON.parse(prompts[0].prompt);
-    assert.ok(stage1.recentContext?.length === 1);
-    assert.ok(stage1.directory.some((entry: { distinguish?: string }) => Boolean(entry.distinguish)));
-    assert.match(prompts[1].system, /Current server UTC time:/);
-    assert.match(prompts[1].system, /America\/Los_Angeles/);
-    const stage2 = JSON.parse(prompts[1].prompt);
-    assert.ok(stage2.modules[0].agentGuidance);
-    assert.ok(stage2.modules[0].paths[0].example);
-    assert.match(prompts[2].system, /^Fix schema validation errors/);
-    const saved = await capture.records(owner, EVENTS, 'event');
-    assert.equal(saved.length, 1);
-    assert.equal(saved[0].data.state, 'planned');
-  } finally {
-    await env.cleanup();
-  }
-});
-
-test('multi-parent nested capture attaches to an unambiguously named parent and handles excerpt punctuation/ellipses', async () => {
+test('multi-parent nested capture prompts parentChoices, attaches to the chosen parent, and handles excerpt punctuation/ellipses', async () => {
   assert.equal(isExcerptSupported('Save my “electric bill” ($140, due Fri)!', '“electric bill” ($140'), true);
   assert.equal(isExcerptSupported('Save my “electric bill” ($140, due Fri)!', '"electric bill"'), true);
   assert.equal(isExcerptSupported('Add electric bill for $140 due next Friday.', 'electric bill...next Friday'), true);
@@ -954,29 +836,8 @@ test('multi-parent nested capture attaches to an unambiguously named parent and 
   const { f, owner, ledger, runner } = env;
   const dwn = env.dwn!;
   const WATCHLIST = f.stockBundle.definition.module;
-  const inference = createStubInference({
-    model: 'multiparent-test',
-    generate: async input => {
-      const content = input.system.startsWith('Match')
-        ? JSON.stringify({ modules: [WATCHLIST] })
-        : JSON.stringify({
-            records: [
-              {
-                module: WATCHLIST,
-                path: 'watchlist/stock',
-                data: { symbol: 'NVDA', state: 'watching' },
-                excerpt: 'NVDA to my Tech',
-                confidence: 0.95,
-                ambiguous: false,
-              },
-            ],
-          });
-      return generateResult(content);
-    },
-  });
   const capture = new CaptureService({
     data: async (_owner, op, context) => dwn.execute(op, context?.assertActive),
-    inference,
   });
   runner.register('capture.records', (input, context) => capture.run(input, context, { directRequest: true }));
   try {
@@ -1000,11 +861,40 @@ test('multi-parent nested capture attaches to an unambiguously named parent and 
       ownerDid: owner,
       kind: 'capture.records',
       title: 'Watchlist add',
-      input: { source: 'site', sourceId: 'multi-named', text: 'Add NVDA to my Tech watchlist.' },
+      input: {
+        source: 'site',
+        sourceId: 'multi-named',
+        text: 'Add NVDA to my Tech watchlist.',
+        candidates: [
+          {
+            module: WATCHLIST,
+            path: 'watchlist/stock',
+            data: { symbol: 'NVDA', state: 'watching' },
+            excerpt: 'NVDA to my Tech',
+            confidence: 0.95,
+            ambiguous: false,
+          },
+        ],
+      },
       idempotencyKey: 'multi-named',
     });
     runner.tick();
     await until(() => ['succeeded', 'failed', 'waiting_review'].includes(ledger.get(owner, job.id).status));
+    assert.equal(ledger.get(owner, job.id).status, 'waiting_review');
+    const review = (await capture.reviews(owner)).find(r => r.jobId === job.id)!;
+    assert.equal(review.parentChoices?.length, 2);
+    await capture.decideReview(
+      owner,
+      review.reviewId,
+      'approved',
+      'pick-tech',
+      review.candidate.data,
+      undefined,
+      tech.recordId,
+    );
+    ledger.resume(owner, job.id);
+    runner.tick();
+    await until(() => ['succeeded', 'failed'].includes(ledger.get(owner, job.id).status));
     assert.equal(ledger.get(owner, job.id).status, 'succeeded');
     const techStocks = await capture.records(owner, WATCHLIST, 'watchlist/stock', undefined, undefined, tech.recordId);
     const retireStocks = await capture.records(

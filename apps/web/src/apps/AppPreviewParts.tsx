@@ -3,7 +3,7 @@ import { ChevronLeft, ChevronRight, Globe, ImageOff, LoaderCircle, Monitor, Smar
 import type { AppPreviewScreenshot } from '@briand/shared/app-artifacts';
 import type { PersonalAppManifest } from '@briand/shared/personal-apps';
 import { describeServicePurpose } from '@briand/shared/public-services';
-import { formatHost } from './app-creator-helpers';
+import { formatHost } from '../format';
 import './apps.css';
 
 function shotViewport(shot: AppPreviewScreenshot): 'desktop' | 'mobile' {

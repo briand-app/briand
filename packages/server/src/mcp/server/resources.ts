@@ -13,7 +13,6 @@ import {
   requiredScopeHeaderValue,
   scopeAllowsRequirement,
 } from '../mcp-prompts.js';
-import { BRIAND_SKILL_URI, readMcpSkillResource } from '../mcp-skills.js';
 import { MEMORY_CARD_HTML } from '../memory-card.js';
 import { RECORDS_CARD_HTML } from '../records-card.js';
 import { MCP_APP_MIME_TYPE, SAVE_CARD_HTML } from '../save-card.js';
@@ -200,9 +199,6 @@ export async function readResource(
   uri: string,
   options: { expectedGrantGeneration?: number; grantedScopes?: readonly string[] } = {},
 ): Promise<ReadResourceResult> {
-  if (uri === BRIAND_SKILL_URI) {
-    return readMcpSkillResource(uri);
-  }
   if (uri === SAVE_CARD_URI || uri === RECORDS_CARD_URI || uri === MEMORY_CARD_URI) {
     const html =
       uri === RECORDS_CARD_URI ? RECORDS_CARD_HTML : uri === MEMORY_CARD_URI ? MEMORY_CARD_HTML : SAVE_CARD_HTML;

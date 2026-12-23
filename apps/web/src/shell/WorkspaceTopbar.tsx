@@ -9,7 +9,7 @@ export function WorkspaceTopbar({ app }: { app: WorkspaceAppState }) {
   const { data, nav, session, chat, updateBlocked } = app;
   const connected = !!session.status?.connected;
   const ownerDid = session.browser.did;
-  const hasDetails = chat.runs.length > 0 || chat.activities.length > 0;
+  const hasDetails = chat.runs.length > 0;
 
   return (
     <>

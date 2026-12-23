@@ -131,20 +131,12 @@ export function useChatVoice({ session, chat, hasDraftAttachments }: UseChatVoic
   }, [composerRef, draftRef]);
 
   const handleVoiceTranscribe = useCallback(
-    (audio: CapturedVoiceAudio, signal: AbortSignal, options?: { replace?: boolean }) =>
+    (audio: CapturedVoiceAudio, signal: AbortSignal) =>
       runAuthenticatedVoiceRequest('Connect your wallet before using voice dictation.', signal, async () => {
-        const result = await transcribeSpeech({ audio: audio.audio, format: audio.format }, signal, options);
+        const result = await transcribeSpeech({ audio: audio.audio, format: audio.format }, signal);
         return result.text;
       }),
     [],
-  );
-
-  const handleVoicePartialTranscript = useCallback(
-    (partialText: string) => {
-      const { combined } = composeDictatedDraft(composerSelectionRef.current, draftRef.current, partialText);
-      setDraft(combined);
-    },
-    [draftRef, setDraft],
   );
 
   const handleVoiceCancelTranscript = useCallback(() => {
@@ -191,7 +183,6 @@ export function useChatVoice({ session, chat, hasDraftAttachments }: UseChatVoic
     disabled: loadingChat || (busy && hasDraftAttachments),
     onBeforeStart: handleVoiceBeforeStart,
     onTranscribe: handleVoiceTranscribe,
-    onPartialTranscript: handleVoicePartialTranscript,
     onTranscript: handleVoiceTranscript,
     onAutoSubmit: handleVoiceAutoSubmit,
     onCancelTranscript: handleVoiceCancelTranscript,

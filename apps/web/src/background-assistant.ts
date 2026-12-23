@@ -130,58 +130,21 @@ export async function runBackgroundAssistant(input: AssistantTurnInput): Promise
       steps: job.progress?.steps ?? [],
       ...(job.progress?.steerings?.length ? { steerings: job.progress.steerings } : {}),
     });
-    input.onEvent({
-      type: 'activity',
-      activity: {
-        id: job.id,
-        label: turnStep(job),
-        status: job.status === 'queued' ? 'pending' : 'running',
-        detail: 'Updates live as Briand works.',
-      },
-    });
     let conversationId: string | undefined;
     let userMessageId: string | undefined;
     let displayed = '';
     let answerReadyEmitted = false;
-    const emittedSteps = new Set<string>();
     while (true) {
       input.signal.throwIfAborted();
       if (browserData.getSnapshot().did !== owner) throw new Error('The connected wallet changed.');
       const progress = job.progress;
       if (job.status === 'running' || job.status === 'queued') {
-        const statusLabel = turnStep(job);
         input.onEvent({
           type: 'status',
-          status: statusLabel,
+          status: turnStep(job),
           steps: progress?.steps ?? [],
           ...(progress?.steerings?.length ? { steerings: progress.steerings } : {}),
         });
-        for (const step of progress?.steps ?? []) {
-          const signature = `${step.id}:${step.status}:${step.label}`;
-          if (!emittedSteps.has(signature)) {
-            emittedSteps.add(signature);
-            input.onEvent({
-              type: 'activity',
-              activity: {
-                id: `${job.id}:${step.id}`,
-                label: step.label,
-                status: step.status,
-                ...(step.detail ? { detail: step.detail } : {}),
-              },
-            });
-          }
-        }
-        if (!progress?.steps?.length) {
-          input.onEvent({
-            type: 'activity',
-            activity: {
-              id: job.id,
-              label: statusLabel,
-              status: job.status === 'queued' ? 'pending' : 'running',
-              detail: 'Updates live as Briand works.',
-            },
-          });
-        }
       }
       if (
         progress?.conversation &&
@@ -227,18 +190,14 @@ export async function runBackgroundAssistant(input: AssistantTurnInput): Promise
         job.status === 'waiting_configuration'
       ) {
         input.onEvent({
-          type: 'activity',
-          activity: {
-            id: job.id,
-            label:
-              job.status === 'waiting_permission'
-                ? 'Wallet permission needed'
-                : job.status === 'waiting_review'
-                  ? 'Review needed'
-                  : 'Service setup needed',
-            status: 'pending',
-            detail: job.error?.message,
-          },
+          type: 'waiting',
+          kind:
+            job.status === 'waiting_permission'
+              ? 'permission'
+              : job.status === 'waiting_review'
+                ? 'review'
+                : 'configuration',
+          detail: job.error?.message,
         });
         return undefined;
       }
@@ -271,15 +230,6 @@ export async function runBackgroundAssistant(input: AssistantTurnInput): Promise
           job = await browserBackground.job(current.id);
         } catch {
           input.signal.throwIfAborted();
-          input.onEvent({
-            type: 'activity',
-            activity: {
-              id: job.id,
-              label: 'Work continues in the background',
-              status: 'running',
-              detail: 'Check Inbox to see the result once it finishes.',
-            },
-          });
           return undefined;
         }
       }

@@ -9,14 +9,18 @@ import { buildRecordReadTools } from './records-read.js';
 import { buildRecordWriteTools } from './records-write.js';
 import { buildRoutineTools } from './routines.js';
 
-/** Assembles all chat tools for a single inference pass in canonical registration order. */
-export function buildChatTools(ctx: ChatTurnContext): InferenceTool[] {
+/** Assembles chat tools for a single inference pass, omitting mutation tools on finishing passes. */
+export function buildChatTools(
+  ctx: ChatTurnContext,
+  options?: { finishing?: boolean; omitAppBuild?: boolean },
+): InferenceTool[] {
+  const finishing = options?.finishing === true;
   return [
     ...buildRecordReadTools(ctx),
-    ...buildRecordWriteTools(ctx),
-    ...buildNotebookTools(ctx),
+    ...(finishing ? [] : buildRecordWriteTools(ctx)),
+    ...buildNotebookTools(ctx, { omitWrite: finishing }),
     ...buildRoutineTools(ctx),
-    ...buildAppTools(ctx),
+    ...buildAppTools(ctx, { omitAppBuild: options?.omitAppBuild }),
     ...buildCodeSandboxTools(ctx),
     ...buildMediaTools(ctx),
     ...(ctx.options.webFetchTool ? [ctx.options.webFetchTool()] : []),

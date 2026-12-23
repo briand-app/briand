@@ -8,7 +8,6 @@ import { reachableAppPaths } from '@briand/shared/personal-apps';
 import { BriandProtocol } from '@briand/shared/briand-protocol';
 import { BACKGROUND_CONTEXT_ID } from '@briand/shared/workspace-protocol';
 import { protocolPaths, type ProtocolBundle } from '@briand/shared/record-schema';
-import { BrowserProtocolService } from '@briand/web/browser-protocols';
 import { BackgroundJobLedger } from './background-jobs.js';
 import { CaptureService } from './capture/index.js';
 import { validateImportedSchema } from './schema-validation.js';
@@ -38,7 +37,11 @@ const schemaOf = (
   required: [...required, 'source'],
   ...extra,
 });
-const definition: Parameters<BrowserProtocolService['import']>[0] = {
+const bundle: ProtocolBundle = {
+  id: 'open-weight-models',
+  label: 'Open-weight models',
+  description: 'Compare LLM releases, artifacts, benchmarks, hardware runtimes and leaderboard rankings.',
+  source: 'imported',
   definition: {
     module: MODEL_URI,
     published: false,
@@ -277,16 +280,13 @@ test('a private model catalog survives import, delegated capture, comparison and
     secret: 'local-model-catalog-test-secret-0123456789',
   });
   try {
-    const browser = new BrowserProtocolService({
-      getEnbox: async () => (await f.acquire()).enbox,
-      authorizeProtocol: bundle => f.approveModule(bundle),
-      validateSchema: validateImportedSchema,
+    const enbox = (await f.acquire()).enbox;
+    await enbox.using(BriandProtocol).records.create('catalog', {
+      from: owner,
+      data: { key: 'imported-catalog', value: [bundle], updatedAt: new Date().toISOString() },
+      tags: { key: 'imported-catalog' },
     });
-    const detail = await browser.import(definition);
-    assert.equal(detail.authorized, false, 'Importing a definition does not grant access');
-    assert.equal((await browser.import(definition)).id, detail.id);
-    const bundle = await browser.bundle(detail.id);
-    const module = detail.protocol;
+    const module = bundle.definition.module;
     const paths = Object.keys(fixture).sort();
     assert.deepEqual(
       captureDescriptors(bundle)
@@ -304,7 +304,7 @@ test('a private model catalog survives import, delegated capture, comparison and
     assert.ok(badScore.errors.some(issue => issue.instancePath === '/score'));
 
     await checkPreview(f.dir, bundle);
-    await browser.authorize(detail.id);
+    await f.approveModule(bundle);
     // Like the browser, include the private definition in the sealed request. It isn't in the worker's static directory.
     const moduleRequests = [BriandProtocol.definition, bundle.definition].map(module => ({
       module,

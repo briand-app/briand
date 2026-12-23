@@ -10,15 +10,31 @@ import { normalizeModuleRequests, processConnectedGrants } from '@enbox/auth';
 import { EnboxRpcClient } from '@enbox/dwn-clients';
 import { ProfileDefinition, ProfileModule } from '@enbox/modules';
 import type { Memory } from '@briand/web/api';
+import { browserData } from '@briand/web/enbox';
 import {
   BrowserProfileService,
   extractRealNameFromMemory,
   isNewlyCreatedProfile,
   isPlaceholderDisplayName,
   REAL_NAME_SLOT_KEY,
+  type ProfileViewState,
   validateProfileInput,
 } from '@briand/web/profile-service';
 import { toDataStream } from './test-support/background-dwn-harness.js';
+
+function observeOnce(service: BrowserProfileService, ownerDid: string): Promise<ProfileViewState> {
+  return new Promise((resolve, reject) => {
+    const timer = setTimeout(() => {
+      stop();
+      reject(new Error('Timed out waiting for profile observation'));
+    }, 5_000);
+    const stop = service.observe(ownerDid, state => {
+      clearTimeout(timer);
+      stop();
+      resolve(state);
+    });
+  });
+}
 
 test('detects placeholder display names and newly-created profiles accurately', () => {
   assert.equal(isPlaceholderDisplayName(''), true);
@@ -198,11 +214,12 @@ test('BrowserProfileService loads, creates, and updates singleton profile, image
     assert.ok([202, 409].includes(remote.status.code));
 
     const storedMemories: Memory[] = [];
-    const profileService = new BrowserProfileService({
-      localAccess: async () => owner,
-      writeAccess: async () => owner,
-      memories: async () => [...storedMemories],
-      createMemory: async data => {
+    const profileService = new BrowserProfileService();
+    const mocks = [
+      mock.method(browserData, 'localAccess', async () => owner),
+      mock.method(browserData, 'access', async () => owner),
+      mock.method(browserData, 'memories', async () => [...storedMemories]),
+      mock.method(browserData, 'createDurable', async (_type: string, data: Record<string, unknown>) => {
         const mem: Memory = {
           id: `mem-${storedMemories.length + 1}`,
           content: String(data.content),
@@ -214,8 +231,8 @@ test('BrowserProfileService loads, creates, and updates singleton profile, image
         };
         storedMemories.push(mem);
         return mem;
-      },
-      supersedeMemory: async (predecessorId, nextData) => {
+      }),
+      mock.method(browserData, 'supersedeMemory', async (predecessorId: string, nextData: Record<string, unknown>) => {
         const idx = storedMemories.findIndex(item => item.id === predecessorId);
         const created: Memory = {
           id: `mem-${storedMemories.length + 1}`,
@@ -229,112 +246,105 @@ test('BrowserProfileService loads, creates, and updates singleton profile, image
         if (idx >= 0) storedMemories.splice(idx, 1, created);
         else storedMemories.push(created);
         return { created };
-      },
-      hideMemory: async id => {
+      }),
+      mock.method(browserData, 'hideMemory', async (id: string) => {
         const idx = storedMemories.findIndex(item => item.id === id);
         const [removed] = idx >= 0 ? storedMemories.splice(idx, 1) : [];
         return removed;
-      },
-      flushPending: async () => {},
-      buildProvenance: async () => ({
+      }),
+      mock.method(browserData, 'flushPending', async () => ({ remaining: 0 })),
+      mock.method(browserData, 'buildBrowserProvenance', async () => ({
         spiffeId: 'spiffe://enbox.local/coordinator/test',
         workloadKind: 'coordinator',
         originClass: 'user',
         recordedAt: new Date().toISOString(),
-      }),
-    });
+      })),
+    ];
 
-    const initial = await profileService.load(ownerDid);
-    assert.ok(initial);
-    assert.equal(initial.exists, false);
-    assert.equal(initial.isNewlyCreated, true);
+    try {
+      const initial = (await observeOnce(profileService, ownerDid)).profile;
+      assert.ok(initial);
+      assert.equal(initial.exists, false);
+      assert.equal(initial.isNewlyCreated, true);
 
-    const pngBytes = new Uint8Array([137, 80, 78, 71, 13, 10, 26, 10, 0, 0, 0, 1]);
-    const jpgBytes = new Uint8Array([255, 216, 255, 224, 0, 16, 74, 70, 73, 70]);
-    const created = await profileService.save(
-      ownerDid,
-      {
-        displayName: 'Alex Rivera',
-        realName: 'Alexandra Rivera',
-        pronouns: 'they/them',
-        tagline: 'Local-first builder',
-        bio: 'Working on portable personal clouds.',
-        location: 'San Francisco',
-        website: 'alex.example.test',
-        avatarFile: new Blob([pngBytes], { type: 'image/png' }),
-        heroFile: new Blob([jpgBytes], { type: 'image/jpeg' }),
-        links: [{ title: 'GitHub', url: 'https://github.com/alex' }],
-      },
-      initial,
-    );
-
-    assert.equal(created.exists, true);
-    assert.equal(created.isNewlyCreated, false);
-    assert.equal(created.data.displayName, 'Alex Rivera');
-    assert.equal(created.realName, 'Alexandra Rivera');
-    assert.equal(storedMemories.length, 1);
-    assert.equal(storedMemories[0].content, 'Real name: Alexandra Rivera');
-
-    const reloaded = await profileService.load(ownerDid);
-    assert.ok(reloaded);
-    assert.equal(reloaded.recordId, created.recordId);
-    assert.equal(reloaded.contextId, created.contextId);
-    assert.equal(reloaded.isNewlyCreated, false);
-    assert.equal(reloaded.data.displayName, 'Alex Rivera');
-    assert.equal(reloaded.data.website, 'https://alex.example.test');
-    assert.equal(reloaded.realName, 'Alexandra Rivera');
-    assert.ok(reloaded.avatarBlob);
-    assert.deepEqual(new Uint8Array(await reloaded.avatarBlob.arrayBuffer()), pngBytes);
-    assert.ok(reloaded.heroBlob);
-    assert.deepEqual(new Uint8Array(await reloaded.heroBlob.arrayBuffer()), jpgBytes);
-    assert.equal(reloaded.links.length, 1);
-    assert.equal(reloaded.links[0].title, 'GitHub');
-
-    // Update singleton profile & avatar in place without violating $recordLimit: { max: 1 }.
-    const updatedPng = new Uint8Array([137, 80, 78, 71, 13, 10, 26, 10, 9, 9, 9, 9]);
-    const updated = await profileService.save(
-      ownerDid,
-      {
-        displayName: 'Alex R.',
-        realName: 'Alexandra Maria Rivera',
-        tagline: 'Updated tagline',
-        avatarFile: new Blob([updatedPng], { type: 'image/png' }),
-        links: [{ recordId: reloaded.links[0].recordId, title: 'GitHub Profile', url: 'https://github.com/alex' }],
-      },
-      reloaded,
-    );
-
-    assert.equal(updated.recordId, created.recordId);
-    assert.equal(updated.contextId, created.contextId);
-    assert.equal(updated.data.displayName, 'Alex R.');
-    assert.equal(updated.realName, 'Alexandra Maria Rivera');
-    assert.equal(storedMemories[0].content, 'Real name: Alexandra Maria Rivera');
-
-    const finalLoad = await profileService.load(ownerDid);
-    assert.ok(finalLoad);
-    assert.equal(finalLoad.data.displayName, 'Alex R.');
-    assert.equal(finalLoad.data.tagline, 'Updated tagline');
-    assert.equal(finalLoad.links.length, 1);
-    assert.equal(finalLoad.links[0].title, 'GitHub Profile');
-    assert.deepEqual(new Uint8Array(await finalLoad.avatarBlob!.arrayBuffer()), updatedPng);
-
-    // Storage/query failures must return null so onboarding never misfires.
-    const failingApi = {
-      connectedDid: ownerDid,
-      dwn: { records: { query: async () => ({ records: [] }) } },
-      using: () => ({
-        records: {
-          query: async () => {
-            throw new Error('Store unavailable');
-          },
+      const pngBytes = new Uint8Array([137, 80, 78, 71, 13, 10, 26, 10, 0, 0, 0, 1]);
+      const jpgBytes = new Uint8Array([255, 216, 255, 224, 0, 16, 74, 70, 73, 70]);
+      const created = await profileService.save(
+        ownerDid,
+        {
+          displayName: 'Alex Rivera',
+          realName: 'Alexandra Rivera',
+          pronouns: 'they/them',
+          tagline: 'Local-first builder',
+          bio: 'Working on portable personal clouds.',
+          location: 'San Francisco',
+          website: 'alex.example.test',
+          avatarFile: new Blob([pngBytes], { type: 'image/png' }),
+          heroFile: new Blob([jpgBytes], { type: 'image/jpeg' }),
+          links: [{ title: 'GitHub', url: 'https://github.com/alex' }],
         },
-      }),
-    } as unknown as Enbox;
-    const failingService = new BrowserProfileService({
-      localAccess: async () => failingApi,
-      memories: async () => [],
-    });
-    assert.equal(await failingService.load(ownerDid), null);
+        initial,
+      );
+
+      assert.equal(created.exists, true);
+      assert.equal(created.isNewlyCreated, false);
+      assert.equal(created.data.displayName, 'Alex Rivera');
+      assert.equal(created.realName, 'Alexandra Rivera');
+      assert.equal(storedMemories.length, 1);
+      assert.equal(storedMemories[0].content, 'Real name: Alexandra Rivera');
+
+      const reloaded = (await observeOnce(profileService, ownerDid)).profile;
+      assert.ok(reloaded);
+      assert.equal(reloaded.recordId, created.recordId);
+      assert.equal(reloaded.contextId, created.contextId);
+      assert.equal(reloaded.isNewlyCreated, false);
+      assert.equal(reloaded.data.displayName, 'Alex Rivera');
+      assert.equal(reloaded.data.website, 'https://alex.example.test');
+      assert.equal(reloaded.realName, 'Alexandra Rivera');
+      assert.ok(reloaded.avatarBlob);
+      assert.deepEqual(new Uint8Array(await reloaded.avatarBlob.arrayBuffer()), pngBytes);
+      assert.ok(reloaded.heroBlob);
+      assert.deepEqual(new Uint8Array(await reloaded.heroBlob.arrayBuffer()), jpgBytes);
+      assert.equal(reloaded.links.length, 1);
+      assert.equal(reloaded.links[0].title, 'GitHub');
+
+      // Update singleton profile & avatar in place without violating $recordLimit: { max: 1 }.
+      const updatedPng = new Uint8Array([137, 80, 78, 71, 13, 10, 26, 10, 9, 9, 9, 9]);
+      const updated = await profileService.save(
+        ownerDid,
+        {
+          displayName: 'Alex R.',
+          realName: 'Alexandra Maria Rivera',
+          tagline: 'Updated tagline',
+          avatarFile: new Blob([updatedPng], { type: 'image/png' }),
+          links: [{ recordId: reloaded.links[0].recordId, title: 'GitHub Profile', url: 'https://github.com/alex' }],
+        },
+        reloaded,
+      );
+
+      assert.equal(updated.recordId, created.recordId);
+      assert.equal(updated.contextId, created.contextId);
+      assert.equal(updated.data.displayName, 'Alex R.');
+      assert.equal(updated.realName, 'Alexandra Maria Rivera');
+      assert.equal(storedMemories[0].content, 'Real name: Alexandra Maria Rivera');
+
+      const finalLoad = (await observeOnce(profileService, ownerDid)).profile;
+      assert.ok(finalLoad);
+      assert.equal(finalLoad.data.displayName, 'Alex R.');
+      assert.equal(finalLoad.data.tagline, 'Updated tagline');
+      assert.equal(finalLoad.links.length, 1);
+      assert.equal(finalLoad.links[0].title, 'GitHub Profile');
+      assert.deepEqual(new Uint8Array(await finalLoad.avatarBlob!.arrayBuffer()), updatedPng);
+
+      // Observe failures emit null + current: false so onboarding never misfires.
+      mocks[0].mock.mockImplementation(async () => {
+        throw new Error('Store unavailable');
+      });
+      const failedState = await observeOnce(profileService, ownerDid);
+      assert.deepEqual(failedState, { profile: null, current: false });
+    } finally {
+      for (const m of mocks) m.mock.restore();
+    }
   } finally {
     rpc.mock.restore();
     await harness.closeStorage();
@@ -457,42 +467,37 @@ test('BrowserProfileService observes and syncs wallet-created placeholder profil
     });
     await delegateEnbox.modules.ensureReady({ application: appManifest });
 
-    const profileService = new BrowserProfileService({
-      localAccess: async () => delegateEnbox,
-      writeAccess: async () => delegateEnbox,
-      memories: async () => [],
-      flushPending: async () => {},
-    });
+    const profileService = new BrowserProfileService();
+    const mocks = [
+      mock.method(browserData, 'localAccess', async () => delegateEnbox),
+      mock.method(browserData, 'access', async () => delegateEnbox),
+      mock.method(browserData, 'memories', async () => []),
+      mock.method(browserData, 'flushPending', async () => ({ remaining: 0 })),
+    ];
 
-    const observedStates: Array<{ displayName?: string; exists?: boolean; hasAvatar?: boolean; current: boolean }> = [];
-    const waitForState = async (
-      predicate: (state: { displayName?: string; exists?: boolean; hasAvatar?: boolean; current: boolean }) => boolean,
-    ) => {
+    const observedStates: ProfileViewState[] = [];
+    const waitForState = async (predicate: (state: ProfileViewState) => boolean) => {
       const deadline = Date.now() + 5_000;
       while (Date.now() < deadline) {
         const match = observedStates.find(predicate);
         if (match) return match;
         await new Promise(resolve => setTimeout(resolve, 25));
       }
-      throw new Error(`Timed out waiting for observed profile state. Saw: ${JSON.stringify(observedStates)}`);
+      throw new Error(`Timed out waiting for observed profile state. Saw ${observedStates.length} states`);
     };
 
     const stopObserving = profileService.observe(ownerDid, state => {
-      observedStates.push({
-        displayName: state.profile?.data.displayName,
-        exists: state.profile?.exists,
-        hasAvatar: Boolean(state.profile?.avatarBlob),
-        current: state.current,
-      });
+      observedStates.push(state);
     });
 
     try {
       // Pull wallet-created placeholder profile into the delegate's synced local DWN;
       // RecordView wakes up automatically with the materialized placeholder + unpublished images.
       await delegateHarness.agent.sync.sync('pull', { did: ownerDid });
-      await waitForState(s => s.displayName === 'Mystic Ember' && s.hasAvatar === true);
-
-      const loaded = await profileService.load(ownerDid);
+      const matched = await waitForState(
+        s => s.profile?.data.displayName === 'Mystic Ember' && Boolean(s.profile?.avatarBlob),
+      );
+      const loaded = matched.profile;
       assert.ok(loaded);
       assert.equal(loaded.exists, true);
       assert.equal(loaded.data.displayName, 'Mystic Ember');
@@ -520,7 +525,7 @@ test('BrowserProfileService observes and syncs wallet-created placeholder profil
       assert.equal(updated.isNewlyCreated, false);
       assert.equal(updated.data.displayName, 'Liran');
 
-      await waitForState(s => s.displayName === 'Liran');
+      await waitForState(s => s.profile?.data.displayName === 'Liran');
 
       // Explicit push verifies delegated writes sync back to the owner's remote DWN.
       await delegateHarness.agent.sync.sync('push', { did: ownerDid });
@@ -541,9 +546,10 @@ test('BrowserProfileService observes and syncs wallet-created placeholder profil
         published: true,
       });
       await delegateHarness.agent.sync.sync('pull', { did: ownerDid });
-      await waitForState(s => s.displayName === 'Liran Cohen');
+      await waitForState(s => s.profile?.data.displayName === 'Liran Cohen');
     } finally {
       stopObserving();
+      for (const m of mocks) m.mock.restore();
     }
   } finally {
     rpcApply.mock.restore();

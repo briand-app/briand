@@ -190,7 +190,6 @@ test('WorkerMachineRuntime v2 sealed enclave keys survive machine replacement an
     });
     const keys2 = await runtime2.getPublicKeys();
     assert.deepEqual(keys2.enclavePublicKeyJwk, keys1.enclavePublicKeyJwk);
-    assert.deepEqual(keys2.coordinatorPublicKeyJwk, keys1.coordinatorPublicKeyJwk);
 
     wrongOwner = new WorkerMachineRuntime({
       ownerDid: 'did:example:different-owner',
@@ -211,7 +210,6 @@ test('PublicDwnRpcClient buffers replayable ReadableStream payloads <= 4 MiB acr
   let attempts = 0;
   const rpc = new PublicDwnRpcClient({
     allowLoopback: true,
-    sockets: false,
     dnsLookup: async () => [publicAddress],
     transport: async (_url, _address, init) => {
       attempts++;
@@ -234,7 +232,6 @@ test('PublicDwnRpcClient buffers replayable ReadableStream payloads <= 4 MiB acr
   let storageFullAttempts = 0;
   const fullRpc = new PublicDwnRpcClient({
     allowLoopback: true,
-    sockets: false,
     dnsLookup: async () => [publicAddress],
     transport: async () => {
       storageFullAttempts++;

@@ -1,5 +1,4 @@
 import type { ChildProcess } from 'node:child_process';
-import { closeDwnSockets, dwnTransportCounts } from './dwn-rpc-client.js';
 import { createHash } from 'node:crypto';
 import { join } from 'node:path';
 import type { DatabaseSync, StatementSync } from 'node:sqlite';
@@ -23,16 +22,10 @@ import { FILES_PROTOCOL_URI } from '@briand/shared/files-protocol';
 import { NOTEBOOK_PROTOCOL_URI } from '@briand/shared/notebook-crdt';
 import { SESSION_PROTOCOL_URI } from '@briand/shared/session-protocol';
 import {
-  ownerDidHash,
   unsealDelegatedSessionInMachine,
   type SealedMachineDelegatedSessionEnvelope,
 } from '@briand/shared/capability-contract';
 import { BRIAND_PROTOCOL_URI } from '@briand/shared/briand-protocol';
-import {
-  SoftwareEnclaveAttestationProvider,
-  type EnclaveAttestationDocument,
-  type EnclaveAttestationProvider,
-} from '@briand/shared/enclave-attestation';
 import { PROFILE_PROTOCOL_URI } from '@briand/shared/module-directory';
 import { canonicalJson } from '@briand/shared/record-schema';
 import {
@@ -53,7 +46,7 @@ import type { SealedDelegatedSessionPayload } from './wallet-oauth/workload-seal
 import { ensureDir0700, loadMachineCryptoKeys } from './worker-machine-keys.js';
 import { killProcessTree, type UseBwrapMode } from './worker-sandbox.js';
 
-export { ensureSealedMachinePublicKeys, issueSealedMachineAttestation } from './worker-machine-keys.js';
+export { ensureSealedMachinePublicKeys } from './worker-machine-keys.js';
 
 export interface WorkerMachineRuntimeOptions {
   machineId: string;
@@ -65,7 +58,6 @@ export interface WorkerMachineRuntimeOptions {
   remoteBuilderUrl?: string;
   remoteBuilderFetch?: typeof fetch;
   onPrepareSuspend?: () => Promise<void>;
-  attestationProvider?: EnclaveAttestationProvider;
   dwnSessionPoolOptions?: {
     production?: boolean;
     didResolver?: ConnectAuthenticationResolver;
@@ -99,15 +91,12 @@ export class WorkerMachineRuntime {
   private readonly backgroundDwn: BackgroundDwnStore;
   readonly appArtifacts: MicroAppArtifactStore;
   private readonly onPrepareSuspend?: () => Promise<void>;
-  private readonly customAttestationProvider?: EnclaveAttestationProvider;
   private readonly defaultDwnEndpoints: string[];
   private readonly now: () => string;
 
   private readonly keysPromise: Promise<{
     enclavePrivateKey: CryptoKey;
     enclavePublicKeyJwk: JsonWebKey;
-    coordinatorPrivateKey: CryptoKey;
-    coordinatorPublicKeyJwk: { kty: 'OKP'; crv: 'Ed25519'; x: string };
   }>;
 
   private closed = false;
@@ -136,7 +125,6 @@ export class WorkerMachineRuntime {
     });
     this.onPrepareSuspend = options.onPrepareSuspend;
     this.defaultDwnEndpoints = options.defaultDwnEndpoints ?? [...DEFAULT_DWN_ENDPOINTS];
-    this.customAttestationProvider = options.attestationProvider;
     this.now = options.now ?? (() => new Date().toISOString());
 
     this.sessionPool = new DelegatedDwnSessionPool({
@@ -183,31 +171,9 @@ export class WorkerMachineRuntime {
     this.keysPromise = loadMachineCryptoKeys(this.dataDir, this.ownerDid, this.machineId);
   }
 
-  async getPublicKeys(): Promise<{
-    enclavePublicKeyJwk: JsonWebKey;
-    coordinatorPublicKeyJwk: { kty: 'OKP'; crv: 'Ed25519'; x: string };
-  }> {
+  async getPublicKeys(): Promise<{ enclavePublicKeyJwk: JsonWebKey }> {
     const keys = await this.keysPromise;
-    return {
-      enclavePublicKeyJwk: keys.enclavePublicKeyJwk,
-      coordinatorPublicKeyJwk: keys.coordinatorPublicKeyJwk,
-    };
-  }
-
-  async getEnclaveAttestation(options?: { nonce?: string; ttlSeconds?: number }): Promise<EnclaveAttestationDocument> {
-    if (this.customAttestationProvider) {
-      return this.customAttestationProvider.issueAttestation(options);
-    }
-    const [keys, resolvedOwnerHash] = await Promise.all([this.keysPromise, ownerDidHash(this.ownerDid)]);
-    const provider = new SoftwareEnclaveAttestationProvider({
-      machineId: this.machineId,
-      ownerDidHash: resolvedOwnerHash,
-      enclavePublicKeyJwk: keys.enclavePublicKeyJwk,
-      coordinatorPublicKeyJwk: keys.coordinatorPublicKeyJwk,
-      coordinatorPrivateKey: keys.coordinatorPrivateKey,
-      now: () => Date.parse(this.now()) || Date.now(),
-    });
-    return provider.issueAttestation(options);
+    return { enclavePublicKeyJwk: keys.enclavePublicKeyJwk };
   }
 
   private mutateSession<T>(contextId: string, action: () => Promise<T>): Promise<T> {
@@ -699,16 +665,6 @@ export class WorkerMachineRuntime {
     }
     this.activeSandboxChildren.clear();
     await this.sessionPool.close();
-    // A frozen machine must not be holding a connection: the DWN would find it dead, and so would the next request.
-    closeDwnSockets();
-    // How this spell of work reached the DWN (counts only), then start counting afresh.
-    if (dwnTransportCounts.socket + dwnTransportCounts.http > 0)
-      console.log(JSON.stringify({ event: 'dwn_transport', ...dwnTransportCounts }));
-    dwnTransportCounts.socket =
-      dwnTransportCounts.http =
-      dwnTransportCounts.socketFallback =
-      dwnTransportCounts.refusedForRate =
-        0;
     if (!this.closed) {
       this.backgroundDwn.checkpoint();
       try {

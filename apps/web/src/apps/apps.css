@@ -1123,9 +1123,6 @@
   border-radius: 18px;
   box-shadow: var(--shadow-lg);
 }
-.app-live-frame.is-dragging .app-live-iframe {
-  pointer-events: none;
-}
 .app-live-overlay {
   position: absolute;
   inset: 0;

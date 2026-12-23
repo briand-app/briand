@@ -11,15 +11,12 @@ import {
 import { isActiveMemory, resolveMemorySet } from '@briand/shared/memory';
 import type { PurgePreviewPlan } from '@briand/shared/purge-plan';
 import type { Conversation, Memory, Message } from '../api';
-import { findDirectoryBundle } from '../browser-protocols';
-import { browserData, browserProtocols } from '../enbox';
+import { browserData } from '../enbox';
 import { errorText } from '../error-text';
-import { markBrowserIndexDirty } from '../index-data';
-import type { IndexHit } from '../memory-index';
 import { executeCleanForget, previewCleanForget } from '../purge-service';
 import { useReviews } from '../inbox/ReviewRequest';
 import { useBackgroundJobs } from '../use-background-jobs';
-import type { PurgePreviewState, WorkspaceView } from './types';
+import type { PurgePreviewState } from './types';
 
 function mergeSupersededMemory(
   list: Memory[],
@@ -35,14 +32,6 @@ function mergeSupersededMemory(
 
 export interface WorkspaceDataBridge {
   onError: (message: string) => void;
-  onSetDetailsOpen: (open: boolean) => void;
-  onNavigate: (view: WorkspaceView) => void;
-  onOpenIndexedRecord: (target: {
-    moduleUri: string;
-    recordId: string;
-    path?: string;
-    parentContextId?: string;
-  }) => void;
   onSelectConversation: (id: string | null) => void;
   onSetMessages: (messages: Message[]) => void;
   getActiveChat: () => { selected: string | null; busy: boolean };
@@ -74,8 +63,6 @@ export function useWorkspaceData(bridgeRef: RefObject<WorkspaceDataBridge | null
 
   const bumpProtocolRevision = useCallback(() => {
     setProtocolRevision(value => value + 1);
-    const owner = browserData.getSnapshot().did;
-    if (owner) markBrowserIndexDirty(owner);
   }, []);
   const bumpDataGeneration = useCallback(() => {
     dataGeneration.current++;
@@ -86,7 +73,6 @@ export function useWorkspaceData(bridgeRef: RefObject<WorkspaceDataBridge | null
       const snap = browserData.getSnapshot();
       const owner = snap.did;
       if (!owner || snap.phase !== 'connected') return;
-      markBrowserIndexDirty(owner);
       void browserData
         .conversations(owner)
         .then(list => {
@@ -154,7 +140,6 @@ export function useWorkspaceData(bridgeRef: RefObject<WorkspaceDataBridge | null
     if (lastCompletedJobs.current === signature) return;
     lastCompletedJobs.current = signature;
     if (!browser.did || !backgroundWork.jobs.some(job => job.status === 'succeeded')) return;
-    markBrowserIndexDirty(browser.did);
     void refreshData().catch(() => {});
     const owner = browser.did;
     const active = bridgeRef.current?.getActiveChat();
@@ -171,41 +156,6 @@ export function useWorkspaceData(bridgeRef: RefObject<WorkspaceDataBridge | null
         .catch(() => {});
     }
   }, [backgroundWork.jobs, browser.did, refreshData, bridgeRef]);
-
-  const openIndexedSource = useCallback(
-    async (hit: IndexHit) => {
-      const owner = browserData.getSnapshot().did;
-      if (!owner) return;
-      if (hit.conversationId) {
-        bridgeRef.current?.onSelectConversation(hit.conversationId);
-        bridgeRef.current?.onSetDetailsOpen(false);
-        return;
-      }
-      try {
-        const bundles = await browserData.approvedBundles();
-        if (browserData.getSnapshot().did !== owner) return;
-        const bundle = findDirectoryBundle(hit.protocol, bundles);
-        if (!bundle) {
-          bridgeRef.current?.onNavigate('memory');
-          return;
-        }
-        const record = await browserProtocols.getRecord(bundle.id, {
-          path: hit.path,
-          recordId: hit.recordId,
-        });
-        if (browserData.getSnapshot().did !== owner) return;
-        bridgeRef.current?.onOpenIndexedRecord({
-          moduleUri: bundle.definition.module,
-          recordId: hit.recordId,
-          path: hit.path,
-          parentContextId: record.parentContextId,
-        });
-      } catch (error) {
-        if (browserData.getSnapshot().did === owner) bridgeRef.current?.onError(errorText(error));
-      }
-    },
-    [bridgeRef],
-  );
 
   const saveMemory = useCallback(
     async (e: FormEvent) => {
@@ -228,15 +178,6 @@ export function useWorkspaceData(bridgeRef: RefObject<WorkspaceDataBridge | null
     },
     [bridgeRef, editText, editingMemory],
   );
-
-  const correctMemory = useCallback(async (memoryId: string, newContent: string) => {
-    const { created, superseded } = await browserData.supersedeMemory(memoryId, {
-      content: newContent,
-      status: 'confirmed',
-      originClass: 'user',
-    });
-    setMemories(prev => mergeSupersededMemory(prev, memoryId, created, superseded));
-  }, []);
 
   // Callers that render their own error state (e.g. the Inbox) pass `rethrow` so a
   // failed write is reported where the user is looking instead of in the hidden chat view.
@@ -366,9 +307,7 @@ export function useWorkspaceData(bridgeRef: RefObject<WorkspaceDataBridge | null
     purgePreview,
     setPurgePreview,
     refreshData,
-    openIndexedSource,
     saveMemory,
-    correctMemory,
     confirmMemory,
     hideMemory,
     forgetMemory,

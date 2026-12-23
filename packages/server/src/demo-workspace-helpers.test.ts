@@ -116,7 +116,7 @@ test('deriveReceiptAppIdeas suggests up to 2 schema-driven editable ideas withou
   assert.match(genericResult.ideas[0]!.label, /explorer/i);
 });
 
-test('job-progress renders truthful steps, repair attempts, held publication, and leaves historical unlabelled apps untouched', () => {
+test('job-progress renders truthful steps, repair attempts, verification badges, and leaves historical unlabelled apps untouched', () => {
   const repairingJob: BackgroundJob = {
     id: 'job-1',
     kind: 'apps.build',
@@ -143,7 +143,7 @@ test('job-progress renders truthful steps, repair attempts, held publication, an
   );
   assert.equal(repairSteps.find(s => s.id === 'repair')?.state, 'current');
   assert.equal(
-    repairSteps.some(s => s.id === 'questions' || s.id === 'sources' || s.id === 'visual' || s.id === 'publish'),
+    repairSteps.some(s => s.id === 'questions' || s.id === 'sources' || s.id === 'publish'),
     false,
   );
 
@@ -165,63 +165,45 @@ test('job-progress renders truthful steps, repair attempts, held publication, an
     'Format repair must never mark Testing complete before compilation',
   );
 
-  // Restored fallback candidate after failed visual polish retains failed visual review notice!
-  const restoredFallbackBadge = describeVerification({
+  const verifiedBadge = describeVerification({
     status: 'verified',
     structuralPassed: true,
     requiredViews: [{ id: 'desktop-overview', completed: true }],
-    requestedCheckIds: ['create-event'],
-    executedCheckIds: ['create-event'],
-    passedCheckIds: ['create-event'],
-    failedChecks: [],
     timedOut: false,
-    visualQaStatus: 'failed',
   });
-  assert.equal(restoredFallbackBadge?.tone, 'ok');
-  assert.equal(restoredFallbackBadge?.label, 'Verified (1/1 checks)');
-  assert.match(restoredFallbackBadge?.detail ?? '', /visual polish reverted/i);
+  assert.equal(verifiedBadge?.tone, 'ok');
+  assert.equal(verifiedBadge?.label, 'Verified preview');
 
-  const heldBuild: BackgroundJob = {
+  const interruptedBadge = describeVerification({
+    status: 'unavailable',
+    structuralPassed: false,
+    requiredViews: [],
+    timedOut: true,
+  });
+  assert.equal(interruptedBadge?.tone, 'warn');
+  assert.equal(interruptedBadge?.label, 'Verification timed out');
+
+  const pendingBuild: BackgroundJob = {
     ...repairingJob,
     status: 'succeeded',
     stage: 'completed',
-    progress: {
-      appName: 'My itinerary',
-      publicationState: 'held',
-      verification: {
-        status: 'workflow_unverified',
-        structuralPassed: true,
-        requiredViews: [{ id: 'desktop-overview', completed: true }],
-        requestedCheckIds: ['create-event'],
-        executedCheckIds: ['create-event'],
-        passedCheckIds: [],
-        failedChecks: [{ id: 'create-event', kind: 'target_not_found', summary: 'No Add button found' }],
-        timedOut: false,
-      },
-    },
-    result: { publicationRequested: false, publicationState: 'held' },
+    progress: { appName: 'My itinerary', publicationState: 'pending' },
+    result: { publicationRequested: true, publicationState: 'pending' },
   };
-  assert.equal(extractPublicationState(heldBuild), 'held');
-  assert.equal(describeVerification(heldBuild.progress?.verification)?.label, 'Workflow not verified');
-  const heldSteps = appBuildSteps(heldBuild);
-  assert.equal(heldSteps.find(s => s.id === 'test')?.state, 'warning');
-  assert.equal(
-    heldSteps.some(s => s.id === 'publish'),
-    false,
-  );
+  assert.equal(extractPublicationState(pendingBuild), 'pending');
+  assert.equal(appBuildSteps(pendingBuild).find(s => s.id === 'publish')?.state, 'current');
 
-  // Legacy historical app without verification summary stays clean ("Published", never "unverified")
+  // Legacy historical app without verification summary stays clean ("Published")
   const legacyApp = sampleApp({ verification: undefined });
   assert.equal(describeVerification(legacyApp.verification), undefined);
   assert.equal(appLibraryStatus(legacyApp, undefined), 'Published');
 
-  const unverifiedApp = sampleApp({
+  const previewApp = sampleApp({
     status: 'preview',
     publishedVersion: undefined,
     publishedUrl: undefined,
-    verification: heldBuild.progress!.verification,
   });
-  assert.equal(appLibraryStatus(unverifiedApp, undefined), 'Workflow not verified');
+  assert.equal(appLibraryStatus(previewApp, undefined), 'Preview ready');
 
   // Format repair FOLLOWING a failed source repair must keep Testing in warning (never done)
   const formatAfterSourceRepair: BackgroundJob = {
@@ -236,30 +218,4 @@ test('job-progress renders truthful steps, repair attempts, held publication, an
     'Format repair after a failed source repair must not mark Testing green/done',
   );
   assert.equal(formatAfterSteps.find(s => s.id === 'repair')?.state, 'current');
-
-  // Visual review skipped during saving must NOT appear as green/done
-  const savingVisualSkipped: BackgroundJob = {
-    ...repairingJob,
-    stage: 'saving_app',
-    progress: {
-      appName: 'My itinerary',
-      verification: {
-        status: 'verified',
-        structuralPassed: true,
-        requiredViews: [{ id: 'desktop-overview', completed: true }],
-        requestedCheckIds: [],
-        executedCheckIds: [],
-        passedCheckIds: [],
-        failedChecks: [],
-        timedOut: false,
-        visualQaStatus: 'skipped',
-      },
-    },
-  };
-  const skippedVisualSteps = appBuildSteps(savingVisualSkipped);
-  assert.equal(
-    skippedVisualSteps.some(s => s.id === 'visual' && s.state === 'done'),
-    false,
-    'Skipped visual review must never render as complete/done during saving',
-  );
 });

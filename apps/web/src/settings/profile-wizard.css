@@ -1,4 +1,4 @@
-/* Profile setup wizard (extends the shared .modal.app-creator shell in workspace-base.css). */
+/* Single-page profile modal (extends .modal.app-creator shell in workspace-base.css). */
 
 .modal.profile-wizard {
   width: min(620px, 100%);
@@ -11,12 +11,14 @@
   flex-shrink: 0;
 }
 .profile-preview-hero {
-  height: 76px;
+  height: 68px;
   background: linear-gradient(125deg, var(--accent-softer), var(--amber-soft));
   border-bottom: 1px solid var(--line);
   overflow: hidden;
 }
-.profile-preview-hero img {
+.profile-preview-hero img,
+.profile-preview-avatar img,
+.profile-dropzone-preview img {
   width: 100%;
   height: 100%;
   object-fit: cover;
@@ -25,35 +27,28 @@
 .profile-preview-identity {
   display: flex;
   align-items: center;
-  gap: 13px;
-  padding: 12px 15px;
+  gap: 12px;
+  padding: 10px 14px;
 }
 .profile-preview-avatar {
   display: inline-flex;
   align-items: center;
   justify-content: center;
-  width: 52px;
-  height: 52px;
+  width: 48px;
+  height: 48px;
   flex-shrink: 0;
   border-radius: 50%;
   background: var(--accent-soft);
   color: var(--accent);
   border: 2px solid var(--surface);
-  margin-top: -26px;
+  margin-top: -22px;
   overflow: hidden;
   box-shadow: var(--shadow-sm);
 }
-.profile-preview-avatar img {
-  width: 100%;
-  height: 100%;
-  object-fit: cover;
-  display: block;
-}
 .profile-preview-initials {
   font-family: var(--font-display);
-  font-size: 18px;
+  font-size: 17px;
   font-weight: 650;
-  letter-spacing: -.02em;
 }
 .profile-preview-text {
   flex: 1;
@@ -74,13 +69,10 @@
   color: var(--ink-3);
   overflow-wrap: anywhere;
 }
-.profile-step-pane {
-  gap: 14px;
-}
 .profile-field {
   display: flex;
   flex-direction: column;
-  gap: 6px;
+  gap: 5px;
   min-width: 0;
 }
 .profile-field label {
@@ -98,13 +90,9 @@
 .profile-field-hint {
   font-size: 12px;
   color: var(--ink-3);
-  line-height: 1.45;
+  line-height: 1.4;
 }
-.profile-field-row {
-  display: grid;
-  grid-template-columns: repeat(2, minmax(0, 1fr));
-  gap: 12px;
-}
+.profile-field-row,
 .profile-upload-grid {
   display: grid;
   grid-template-columns: repeat(2, minmax(0, 1fr));
@@ -113,30 +101,27 @@
 .profile-dropzone {
   display: flex;
   flex-direction: column;
-  align-items: flex-start;
-  gap: 10px;
-  padding: 14px;
-  border: 1px dashed var(--line-strong);
+  gap: 8px;
+  padding: 11px 12px;
+  border: 1px solid var(--line);
   border-radius: var(--radius-lg);
   background: var(--surface-2);
-  transition: border-color .15s, background .15s;
-}
-.profile-dropzone.is-dragging {
-  border-color: var(--accent);
-  background: var(--accent-softer);
 }
 .profile-dropzone-head {
   display: flex;
-  flex-direction: column;
-  gap: 2px;
-  font-size: 13.5px;
+  align-items: center;
+  justify-content: space-between;
+  gap: 8px;
+  font-size: 13px;
 }
 .profile-dropzone-head strong {
   color: var(--ink);
   font-weight: 600;
 }
-.profile-dropzone-head span {
-  font-size: 12px;
+.profile-dropzone-actions {
+  display: flex;
+  align-items: center;
+  gap: 6px;
 }
 .profile-dropzone-preview {
   display: flex;
@@ -148,26 +133,14 @@
   overflow: hidden;
 }
 .profile-dropzone-preview.is-avatar {
-  width: 76px;
-  height: 76px;
+  width: 56px;
+  height: 56px;
   border-radius: 50%;
 }
 .profile-dropzone-preview.is-hero {
   width: 100%;
-  height: 76px;
+  height: 56px;
   border-radius: var(--radius);
-}
-.profile-dropzone-preview img {
-  width: 100%;
-  height: 100%;
-  object-fit: cover;
-  display: block;
-}
-.profile-dropzone-actions {
-  display: flex;
-  align-items: center;
-  flex-wrap: wrap;
-  gap: 8px;
 }
 .profile-links-list {
   display: flex;
@@ -179,28 +152,6 @@
   grid-template-columns: minmax(0, 1fr) minmax(0, 1.35fr) auto;
   gap: 8px;
   align-items: center;
-}
-.profile-visibility-note {
-  display: flex;
-  flex-direction: column;
-  gap: 6px;
-  padding: 11px 13px;
-  border-radius: var(--radius);
-  background: var(--surface-2);
-  border: 1px solid var(--line);
-  font-size: 12.5px;
-  line-height: 1.45;
-  color: var(--ink-2);
-}
-.profile-visibility-note > div {
-  display: flex;
-  align-items: flex-start;
-  gap: 7px;
-}
-.profile-visibility-note svg {
-  flex-shrink: 0;
-  margin-top: 2px;
-  color: var(--ink-3);
 }
 
 @media (max-width: 760px) {

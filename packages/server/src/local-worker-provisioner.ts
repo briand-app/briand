@@ -4,7 +4,6 @@ import { join } from 'node:path';
 import type { ConnectAuthenticationResolver } from '@enbox/connect';
 import type { DidDhtNetworkConfig } from '@enbox/dids';
 import type { EnboxRpc } from '@enbox/dwn-clients';
-import type { EnclaveAttestationProvider } from '@briand/shared/enclave-attestation';
 import { signGatewayToMachineHeaders } from './gateway-machine-auth.js';
 import {
   WORKER_MACHINE_SPEC,
@@ -16,11 +15,7 @@ import {
   type WakeMachineResult,
 } from './machine-provisioner.js';
 import { ensureDir0700 } from './worker-machine-keys.js';
-import {
-  WorkerMachineRuntime,
-  ensureSealedMachinePublicKeys,
-  issueSealedMachineAttestation,
-} from './worker-machine-runtime.js';
+import { WorkerMachineRuntime, ensureSealedMachinePublicKeys } from './worker-machine-runtime.js';
 import { WorkerMachineServer } from './worker-machine-server.js';
 import type { UseBwrapMode } from './worker-sandbox.js';
 
@@ -31,7 +26,6 @@ export interface LocalWorkerMachineProvisionerOptions {
   defaultDwnEndpoints?: string[];
   useBwrap?: UseBwrapMode;
   bwrapBinary?: string;
-  attestationProvider?: EnclaveAttestationProvider;
   dwnSessionPoolOptions?: {
     production?: boolean;
     didResolver?: ConnectAuthenticationResolver;
@@ -69,7 +63,6 @@ export class LocalWorkerMachineProvisioner implements MachineProvisioner {
   private readonly defaultDwnEndpoints?: string[];
   private readonly useBwrap?: UseBwrapMode;
   private readonly bwrapBinary?: string;
-  private readonly attestationProvider?: EnclaveAttestationProvider;
   private readonly dwnSessionPoolOptions?: LocalWorkerMachineProvisionerOptions['dwnSessionPoolOptions'];
   private readonly now: () => string;
 
@@ -85,7 +78,6 @@ export class LocalWorkerMachineProvisioner implements MachineProvisioner {
     this.defaultDwnEndpoints = options.defaultDwnEndpoints;
     this.useBwrap = options.useBwrap;
     this.bwrapBinary = options.bwrapBinary;
-    this.attestationProvider = options.attestationProvider;
     this.dwnSessionPoolOptions = options.dwnSessionPoolOptions;
     this.now = options.now ?? (() => new Date().toISOString());
   }
@@ -122,17 +114,6 @@ export class LocalWorkerMachineProvisioner implements MachineProvisioner {
       existing.machine.memoryMb = WORKER_MACHINE_SPEC.memoryMb;
       existing.machine.volumeGb = WORKER_MACHINE_SPEC.volumeGb;
       if (input.gatewayPublicKeyJwk) existing.gatewayPublicKeyJwk = input.gatewayPublicKeyJwk;
-      const nowMs = Date.parse(this.now()) || Date.now();
-      const attExpiresMs = existing.machine.enclaveAttestation
-        ? Date.parse(existing.machine.enclaveAttestation.expiresAt)
-        : 0;
-      if (!existing.machine.enclaveAttestation || !Number.isFinite(attExpiresMs) || attExpiresMs <= nowMs + 300_000) {
-        existing.machine.enclaveAttestation = this.attestationProvider
-          ? await this.attestationProvider.issueAttestation()
-          : await issueSealedMachineAttestation(existing.dataDir, ownerDid, existing.machine.machineId, {
-              now: () => Date.parse(this.now()) || Date.now(),
-            });
-      }
       return structuredClone(existing.machine);
     }
 
@@ -147,11 +128,6 @@ export class LocalWorkerMachineProvisioner implements MachineProvisioner {
       ensureDir0700(dataDir);
 
       const publicKeys = await ensureSealedMachinePublicKeys(dataDir, ownerDid, machineId);
-      const enclaveAttestation = this.attestationProvider
-        ? await this.attestationProvider.issueAttestation()
-        : await issueSealedMachineAttestation(dataDir, ownerDid, machineId, {
-            now: () => Date.parse(this.now()) || Date.now(),
-          });
       const machine: ProvisionedMachine = {
         machineId,
         volumeId,
@@ -161,8 +137,6 @@ export class LocalWorkerMachineProvisioner implements MachineProvisioner {
         memoryMb: WORKER_MACHINE_SPEC.memoryMb,
         volumeGb: WORKER_MACHINE_SPEC.volumeGb,
         enclavePublicKeyJwk: publicKeys.enclavePublicKeyJwk,
-        coordinatorPublicKeyJwk: publicKeys.coordinatorPublicKeyJwk,
-        enclaveAttestation,
       };
 
       const entry: LocalMachineEntry = {
@@ -203,15 +177,10 @@ export class LocalWorkerMachineProvisioner implements MachineProvisioner {
     const wakeTask = (async (): Promise<WakeMachineResult> => {
       if (entry.activeServer && entry.activeServer.isListening()) {
         const baseUrl = entry.activeServer.getBaseUrl()!;
-        const [pubKeys, enclaveAttestation] = await Promise.all([
-          entry.activeServer.runtime.getPublicKeys(),
-          entry.activeServer.runtime.getEnclaveAttestation(),
-        ]);
+        const pubKeys = await entry.activeServer.runtime.getPublicKeys();
         entry.machine.state = 'awake';
         entry.machine.internalUrl = baseUrl;
         entry.machine.enclavePublicKeyJwk = pubKeys.enclavePublicKeyJwk;
-        entry.machine.coordinatorPublicKeyJwk = pubKeys.coordinatorPublicKeyJwk;
-        entry.machine.enclaveAttestation = enclaveAttestation;
         return {
           machineId,
           state: 'awake',
@@ -219,8 +188,6 @@ export class LocalWorkerMachineProvisioner implements MachineProvisioner {
           wakeLatencyMs: 2,
           internalUrl: baseUrl,
           enclavePublicKeyJwk: pubKeys.enclavePublicKeyJwk,
-          coordinatorPublicKeyJwk: pubKeys.coordinatorPublicKeyJwk,
-          enclaveAttestation,
         };
       }
 
@@ -239,14 +206,10 @@ export class LocalWorkerMachineProvisioner implements MachineProvisioner {
         defaultDwnEndpoints: this.defaultDwnEndpoints,
         useBwrap: this.useBwrap,
         bwrapBinary: this.bwrapBinary,
-        attestationProvider: this.attestationProvider,
         dwnSessionPoolOptions: this.dwnSessionPoolOptions,
         now: this.now,
       });
-      const [pubKeys, enclaveAttestation] = await Promise.all([
-        runtime.getPublicKeys(),
-        runtime.getEnclaveAttestation(),
-      ]);
+      const pubKeys = await runtime.getPublicKeys();
       const server = new WorkerMachineServer({
         machineId,
         ownerDid: entry.ownerDid,
@@ -261,8 +224,6 @@ export class LocalWorkerMachineProvisioner implements MachineProvisioner {
       entry.machine.state = 'awake';
       entry.machine.internalUrl = internalUrl;
       entry.machine.enclavePublicKeyJwk = pubKeys.enclavePublicKeyJwk;
-      entry.machine.coordinatorPublicKeyJwk = pubKeys.coordinatorPublicKeyJwk;
-      entry.machine.enclaveAttestation = enclaveAttestation;
 
       return {
         machineId,
@@ -271,8 +232,6 @@ export class LocalWorkerMachineProvisioner implements MachineProvisioner {
         wakeLatencyMs: Math.max(1, Date.now() - startedMs),
         internalUrl,
         enclavePublicKeyJwk: pubKeys.enclavePublicKeyJwk,
-        coordinatorPublicKeyJwk: pubKeys.coordinatorPublicKeyJwk,
-        enclaveAttestation,
       };
     })();
 

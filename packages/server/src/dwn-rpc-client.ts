@@ -1,6 +1,5 @@
 import { randomUUID } from 'node:crypto';
 import { DwnPacers, type DwnPace } from '@briand/shared/dwn-pacing';
-import { DwnSockets, SocketUnavailable } from './dwn-socket.js';
 import {
   createHttpDwnRpcRequestBody,
   HTTP_DWN_RPC_MEDIA_TYPE,
@@ -36,12 +35,6 @@ export interface PublicDwnRpcOptions {
   transport?: (url: URL, address: Address, init: RequestInit) => Promise<Response>;
   /** How fast to send to one account at one DWN. Defaults to a little under the DWN server's own default limits. */
   pace?: DwnPace;
-  /**
-   * The sockets to use for requests that carry no record data, or false for HTTP only. Defaults to the process's
-   * shared sockets, unless ENBOX_DWN_SOCKETS=off or an in-process `transport` stands in for the network (a socket
-   * would go around it).
-   */
-  sockets?: DwnSockets | false;
 }
 
 /** How many times a request refused for rate is sent before the refusal is reported. Each wait is the DWN's own. */
@@ -50,44 +43,8 @@ const MAX_RATE_ATTEMPTS = 8;
 const MAX_FAULT_ATTEMPTS = 4;
 /** Every client in the process paces together: the DWN counts an account's requests whichever session sent them. */
 const sharedPacers = new DwnPacers();
-/** And shares its sockets: one connection to a DWN serves every session. */
-const sharedSockets = new DwnSockets();
-/** The largest request sent as a socket frame; the same bound @enbox/dwn-clients uses for one without record data. */
-const MAX_SOCKET_REQUEST_BYTES = 64 * 1024;
-/** How long a DWN's answer about whether it offers sockets is remembered. */
-const SOCKET_SUPPORT_TTL_MS = 10 * 60_000;
-type SocketSupportEntry = { answer: Promise<boolean>; until: number };
-const sharedSocketSupport = new Map<string, SocketSupportEntry>();
-
-function setBoundedSupport(map: Map<string, SocketSupportEntry>, key: string, entry: SocketSupportEntry): void {
-  map.delete(key);
-  if (map.size >= 256) map.delete(map.keys().next().value!);
-  map.set(key, entry);
-}
 
 const retryAfterSeconds = (...values: unknown[]) => values.map(Number).find(n => Number.isFinite(n) && n > 0) ?? 1;
-
-/** Closes this process's DWN sockets. A worker calls it before it is suspended: a frozen machine must not hold one. */
-export function closeDwnSockets(): void {
-  sharedSockets.closeAll();
-}
-
-/** How this process's DWN requests have travelled, for the logs. Counts only. */
-export const dwnTransportCounts = { socket: 0, http: 0, socketFallback: 0, refusedForRate: 0 };
-
-/**
- * Whether a request can travel as one JSON frame each way: no record data out (a write) or back (a read), and no
- * subscription. The rule is @enbox/dwn-clients' own (`WebSocketDwnRpcClient.canSendDwnMessage`).
- */
-function fitsSocket(
-  request: DwnRpcRequest | DwnReplicationApplyRequest,
-  message: { descriptor?: { interface?: string; method?: string } },
-): boolean {
-  if (request.data !== undefined || ('subscription' in request && request.subscription)) return false;
-  const descriptor = message.descriptor;
-  if (!descriptor || (descriptor.interface === 'Records' && descriptor.method === 'Write')) return false;
-  return descriptor.method !== 'Read';
-}
 
 /** Largest DWN upload payload buffered in memory so ReadableStream writes can retry on 429/503. */
 export const MAX_REPLAYABLE_UPLOAD_BYTES = 4 * 1024 * 1024;
@@ -168,27 +125,15 @@ function faultDelay(error: unknown, attempt: number): number | undefined {
 
 /** Provider-neutral DWN transport. Each connection resolves and pins public DNS
  * addresses; redirects cannot forward signed messages or credentials elsewhere.
- * Requests that carry no record data travel on the DWN's socket when it offers one;
- * writes and reads, which carry the record, use HTTP. Cloud jobs use bounded
- * operations either way, never persistent subscriptions. */
+ * Cloud jobs use bounded HTTP operations, never persistent subscriptions. */
 export class PublicDwnRpcClient implements EnboxRpc {
   readonly transportProtocols = ['http:', 'https:'];
   private readonly tokens = new Map<string, string>();
   private readonly controllers = new Set<AbortController>();
   private readonly dns: DnsLookupAllFn;
   private readonly pacers: DwnPacers;
-  private readonly sockets: DwnSockets | undefined;
-  private readonly socketSupport: Map<string, SocketSupportEntry>;
-  private closed = false;
   constructor(private readonly options: PublicDwnRpcOptions = {}) {
     this.pacers = options.pace ? new DwnPacers(options.pace) : sharedPacers;
-    this.sockets =
-      options.sockets === false ||
-      (options.sockets === undefined && (process.env.ENBOX_DWN_SOCKETS === 'off' || options.transport))
-        ? undefined
-        : (options.sockets ?? sharedSockets);
-    // What a DWN said about sockets is the same for every client in the process that reaches it over the network.
-    this.socketSupport = this.sockets === sharedSockets ? sharedSocketSupport : new Map();
     this.dns = options.dnsLookup ?? defaultDnsLookupAll;
   }
   setDwnEndpointBearerToken(endpoint: string, token: string): void {
@@ -198,7 +143,6 @@ export class PublicDwnRpcClient implements EnboxRpc {
     return { ok: false, status: { code: 501, message: 'Use the DID resolver for identity operations.' } };
   }
   async close(): Promise<void> {
-    this.closed = true;
     for (const controller of [...this.controllers]) controller.abort();
     this.controllers.clear();
     this.tokens.clear();
@@ -206,7 +150,7 @@ export class PublicDwnRpcClient implements EnboxRpc {
 
   /**
    * The address to connect to for a DWN: resolved once, refused if any answer is private, local or reserved, and
-   * then used as given by HTTP and sockets alike, so that a second lookup cannot lead somewhere the check refused.
+   * then used as given so that a second lookup cannot lead somewhere the check refused.
    */
   private async locate(url: URL, signal: AbortSignal): Promise<Address> {
     try {
@@ -230,24 +174,18 @@ export class PublicDwnRpcClient implements EnboxRpc {
     }
   }
 
-  private async fetch(
-    endpoint: string,
-    init: RequestInit,
-    timeoutMs = 30000,
-    info = false,
-    trackController = true,
-  ): Promise<Response> {
+  private async fetch(endpoint: string, init: RequestInit, timeoutMs = 30000, info = false): Promise<Response> {
     const normalized = normalizeDwnEndpoint(endpoint, this.options.allowLoopback);
     const url = new URL(normalized + (info ? '/info' : ''));
     const controller = new AbortController();
-    if (trackController) this.controllers.add(controller);
+    this.controllers.add(controller);
     const timeout = setTimeout(() => controller.abort(), Math.min(Math.max(timeoutMs, 1000), 300000));
     timeout.unref?.();
     const signal = init.signal ? AbortSignal.any([init.signal, controller.signal]) : controller.signal;
     let onAbort: (() => void) | undefined;
     const cleanup = () => {
       clearTimeout(timeout);
-      if (trackController) this.controllers.delete(controller);
+      this.controllers.delete(controller);
       if (onAbort) signal.removeEventListener('abort', onAbort);
       onAbort = undefined;
     };
@@ -343,10 +281,7 @@ export class PublicDwnRpcClient implements EnboxRpc {
    * after a short wait. Processing a DWN message is idempotent, so sending one again is safe; a body that can be
    * read only once (streams larger than MAX_REPLAYABLE_UPLOAD_BYTES or Node streams) is never re-sent, and an answer about the request itself is final.
    */
-  private async rpc(
-    request: DwnRpcRequest | DwnReplicationApplyRequest,
-    method: string,
-  ): Promise<{ reply?: DwnRpcResponse; [key: string]: any }> {
+  private async rpc(request: DwnRpcRequest, method: string): Promise<{ reply?: DwnRpcResponse; [key: string]: any }> {
     const pacer = this.pacers.for(request.dwnUrl, request.targetDid);
     const prepared = await prepareReplayableData(request.data, request.signal);
     const effectiveRequest = prepared.data === request.data ? request : { ...request, data: prepared.data };
@@ -361,7 +296,6 @@ export class PublicDwnRpcClient implements EnboxRpc {
         if (error instanceof RateLimitError) {
           if (attempt >= MAX_RATE_ATTEMPTS) throw error;
           // The DWN's number, in full. The next take waits it out, along with every other request to this account.
-          dwnTransportCounts.refusedForRate++;
           pacer.refused(error.retryAfterSec * 1000);
         } else {
           const delay = attempt < MAX_FAULT_ATTEMPTS ? faultDelay(error, attempt) : undefined;
@@ -385,97 +319,9 @@ export class PublicDwnRpcClient implements EnboxRpc {
         });
     }
   }
-  /**
-   * Sends a request that carries no record data over the DWN's socket. Resolves undefined when it has to go over
-   * HTTP instead: it does not fit a socket, the DWN offers none, or the socket could not carry it just now. A
-   * request that a socket dropped may already have been processed; processing is idempotent, so it is sent again.
-   */
-  private async overSocket(
-    request: DwnRpcRequest,
-    sockets: DwnSockets,
-  ): Promise<{ reply: DwnRpcResponse } | undefined> {
-    const candidate = request.message as { toJSON?: () => unknown };
-    const message = (typeof candidate.toJSON === 'function' ? candidate.toJSON() : request.message) as {
-      descriptor?: { interface?: string; method?: string };
-    };
-    if (!fitsSocket(request, message)) return undefined;
-    const params = { target: request.targetDid, message };
-    if (Buffer.byteLength(JSON.stringify(params)) > MAX_SOCKET_REQUEST_BYTES - 512) return undefined;
-    const normalized = normalizeDwnEndpoint(request.dwnUrl, this.options.allowLoopback);
-    if (!(await this.offersSockets(normalized))) return undefined;
-    const endpoint = new URL(normalized),
-      token = this.tokens.get(normalized);
-    const headers: Record<string, string> = token ? { authorization: `Bearer ${token}` } : {};
-    const socket = await sockets.get(
-      endpoint,
-      () => this.locate(endpoint, request.signal ?? AbortSignal.timeout(10_000)),
-      headers,
-    );
-    if (!socket) return undefined;
-    let answer;
-    try {
-      answer = await socket.request('dwn.processMessage', params, {
-        signal: request.signal,
-        timeoutMs: request.timeoutMs,
-      });
-    } catch (error) {
-      if (!(error instanceof SocketUnavailable)) throw error;
-      sockets.rest(endpoint, headers);
-      dwnTransportCounts.socketFallback++;
-      return undefined;
-    }
-    if (answer.error) {
-      if (answer.error.code === JsonRpcErrorCodes.TooManyRequests)
-        throw new RateLimitError(retryAfterSeconds(answer.error.data?.retryAfterSec));
-      throw new DwnRpcError(answer.error.code, 'The DWN could not complete the request.');
-    }
-    const reply = answer.result?.reply as DwnRpcResponse | undefined;
-    if (!reply?.status || typeof reply.status.code !== 'number') throw new Error('The DWN returned no reply status.');
-    return { reply };
-  }
 
-  /** Whether the DWN says it answers on a socket. Asked once and remembered; a DWN that cannot say is treated as not. */
-  private offersSockets(normalized: string): Promise<boolean> {
-    const known = this.socketSupport.get(normalized);
-    if (known && known.until > Date.now()) return known.answer;
-    const isShared = this.socketSupport === sharedSocketSupport;
-    const answer = (async () => {
-      let response: Response | undefined;
-      try {
-        response = await this.fetch(normalized, {}, 10_000, true, !isShared);
-        if (!response.ok) {
-          await response.body?.cancel().catch(() => {});
-          return false;
-        }
-        return ((await response.json()) as ServerInfo).webSocketSupport === true;
-      } catch {
-        await response?.body?.cancel().catch(() => {});
-        return false;
-      }
-    })();
-    setBoundedSupport(this.socketSupport, normalized, { answer, until: Date.now() + SOCKET_SUPPORT_TTL_MS });
-    void answer.then(yes => {
-      if (this.socketSupport.get(normalized)?.answer !== answer) return;
-      if (!isShared && this.closed) this.socketSupport.delete(normalized);
-      else if (!yes) setBoundedSupport(this.socketSupport, normalized, { answer, until: Date.now() + 60_000 });
-    });
-    return answer;
-  }
-
-  private async once(
-    request: DwnRpcRequest | DwnReplicationApplyRequest,
-    method: string,
-  ): Promise<{ reply?: DwnRpcResponse; [key: string]: any }> {
-    if ('subscription' in request && request.subscription)
-      throw new Error('Background DWN operations use HTTP polling.');
-    if (method === 'dwn.processMessage' && this.sockets) {
-      const answered = await this.overSocket(request as DwnRpcRequest, this.sockets);
-      if (answered) {
-        dwnTransportCounts.socket++;
-        return answered;
-      }
-    }
-    dwnTransportCounts.http++;
+  private async once(request: DwnRpcRequest, method: string): Promise<{ reply?: DwnRpcResponse; [key: string]: any }> {
+    if (request.subscription) throw new Error('Background DWN operations use HTTP polling.');
     const envelope = {
       jsonrpc: '2.0' as const,
       id: randomUUID(),
@@ -483,10 +329,6 @@ export class PublicDwnRpcClient implements EnboxRpc {
       params: {
         target: request.targetDid,
         message: request.message,
-        ...('ancestryOnly' in request && request.ancestryOnly ? { ancestryOnly: true } : {}),
-        ...('includeMaterializationConfirmation' in request && request.includeMaterializationConfirmation
-          ? { includeMaterializationConfirmation: true }
-          : {}),
       },
     };
     const body = createHttpDwnRpcRequestBody(envelope, request.data);
@@ -552,57 +394,8 @@ export class PublicDwnRpcClient implements EnboxRpc {
       throw new Error('The DWN returned no reply status.');
     return result.reply;
   }
-  async applyReplicatedMessage(request: DwnReplicationApplyRequest): Promise<ReplicationApplyResult> {
-    const result = await this.rpc(request, 'dwn.applyReplicatedMessage');
-    const value = result.result;
-    if (!value || typeof value !== 'object') throw new Error('The DWN returned an invalid replication result.');
-    if (
-      value.kind === 'Applied' &&
-      (value.ancestryOnly === undefined || value.ancestryOnly === true) &&
-      (value.position === undefined ||
-        ['streamId', 'epoch', 'position'].every(
-          key => typeof value.position?.[key] === 'string' && value.position[key],
-        ))
-    )
-      return value;
-    if (value.kind === 'Duplicate' && (value.materialized === undefined || value.materialized === true)) return value;
-    if (
-      value.kind === 'Superseded' &&
-      (value.currentWriteMaterialized === undefined || value.currentWriteMaterialized === true)
-    )
-      return value;
-    if (value.kind === 'Invalid' && typeof value.reason === 'string') return value;
-    if (
-      value.kind === 'Deferred' &&
-      ['record-data-unavailable', 'resolver-unavailable', 'storage', 'tenant-inactive'].includes(value.reason)
-    )
-      return value;
-    if (
-      value.kind === 'Incomplete' &&
-      Array.isArray(value.missing) &&
-      value.missing.every((ref: any) => {
-        if (
-          !ref ||
-          typeof ref !== 'object' ||
-          (ref.messageCid !== undefined && typeof ref.messageCid !== 'string') ||
-          (ref.terminal !== undefined && typeof ref.terminal !== 'boolean')
-        )
-          return false;
-        const keys: Record<string, string[]> = {
-          Module: ['module'],
-          InitialWrite: ['recordId'],
-          Parent: ['recordId', 'module'],
-          Ancestor: ['recordId'],
-          Role: ['module', 'modulePath', 'recipient'],
-          Grant: ['permissionGrantId'],
-          EncryptionControl: ['module', 'modulePath'],
-          RecordData: ['recordId', 'dataCid'],
-        };
-        return Object.hasOwn(keys, ref.type) && keys[ref.type].every(key => typeof ref[key] === 'string');
-      })
-    )
-      return value;
-    throw new Error('The DWN returned an invalid replication result.');
+  async applyReplicatedMessage(_request: DwnReplicationApplyRequest): Promise<ReplicationApplyResult> {
+    throw new Error('DWN replication is not supported.');
   }
   async getServerInfo(endpoint: string): Promise<ServerInfo> {
     const response = await this.fetch(endpoint, {}, 15000, true);

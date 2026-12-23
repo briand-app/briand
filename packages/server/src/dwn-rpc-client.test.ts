@@ -1,11 +1,8 @@
 import assert from 'node:assert/strict';
 import test from 'node:test';
 import { Readable } from 'node:stream';
-import type { AddressInfo } from 'node:net';
-import { WebSocketServer } from 'ws';
 import { parseHttpDwnRpcRequestBody } from '@enbox/dwn-clients';
-import { MAX_REPLAYABLE_UPLOAD_BYTES, PublicDwnRpcClient, dwnTransportCounts } from './dwn-rpc-client.js';
-import { DwnSockets } from './dwn-socket.js';
+import { MAX_REPLAYABLE_UPLOAD_BYTES, PublicDwnRpcClient } from './dwn-rpc-client.js';
 import { DwnEndpointError, normalizeDwnEndpoints, resolveOwnerDwnEndpoints } from './dwn-endpoints.js';
 import { findModule } from '@briand/shared/module-directory';
 import { createBackgroundDwnHarness } from './test-support/background-dwn-harness.js';
@@ -52,11 +49,6 @@ test('provider-neutral RPC preserves framed data and streamed reads and scopes b
       if (!init.body) return Response.json({ server: 'owner-hosted-dwn', maxFileSize: 100000, webSocketSupport: true });
       const request = await envelope(init);
       if (request.dataStream) assert.equal(await new Response(request.dataStream).text(), 'encrypted upload bytes');
-      if (request.jsonRpcRequest.method === 'dwn.applyReplicatedMessage')
-        return Response.json({
-          id: request.jsonRpcRequest.id,
-          result: { result: { kind: 'Duplicate', materialized: true } },
-        });
       return new Response('encrypted response bytes', {
         headers: {
           'dwn-response': JSON.stringify({
@@ -74,8 +66,10 @@ test('provider-neutral RPC preserves framed data and streamed reads and scopes b
     assert.equal(await new Response(reply.entry!.data as any).text(), 'encrypted response bytes');
     const other = await rpc.sendDwnRequest({ ...readRequest, dwnUrl: 'https://different-provider.example/dwn' });
     await other.entry!.data!.cancel();
-    const replicated = await rpc.applyReplicatedMessage({ ...readRequest, message: readRequest.message as any });
-    assert.deepEqual(replicated, { kind: 'Duplicate', materialized: true });
+    await assert.rejects(
+      rpc.applyReplicatedMessage({ ...readRequest, message: readRequest.message as any }),
+      /not supported/,
+    );
     assert.equal(calls[0].url, readRequest.dwnUrl + '/info');
     assert.equal(calls[0].auth, 'Bearer synthetic-endpoint-token');
     assert.equal(calls[2].auth, null);
@@ -326,311 +320,13 @@ test('the public transport round-trips real encrypted DWN records for an unregis
   }
 });
 
-test('requests without record data travel on the DWN’s socket, writes and reads over HTTP, and the records are the same', async () => {
-  // A real DWN processes every message; only the way it arrives differs.
-  const f = await createBackgroundDwnHarness({ startWithoutStock: true });
-  await f.approveModule(GOALS_BUNDLE);
-  const dwn = f.rpc.sendDwnRequest.bind(f.rpc);
-  const kind = (message: any) => `${message.descriptor.interface}${message.descriptor.method}`;
-  const overSocket: string[] = [],
-    overHttp: string[] = [];
-  const socketServer = new WebSocketServer({ host: '127.0.0.1', port: 0 });
-  await new Promise<void>(resolve => socketServer.once('listening', resolve));
-  socketServer.on('connection', socket =>
-    socket.on('message', async data => {
-      const frame = JSON.parse(data.toString());
-      overSocket.push(kind(frame.params.message));
-      const reply = await dwn({ dwnUrl: f.endpoint, targetDid: frame.params.target, message: frame.params.message });
-      socket.send(JSON.stringify({ jsonrpc: '2.0', id: frame.id, result: { reply } }));
-    }),
-  );
-  const local = `http://localhost:${(socketServer.address() as AddressInfo).port}/dwn`;
-  const sockets = new DwnSockets();
-  const rpc = new PublicDwnRpcClient({
-    allowLoopback: true,
-    dnsLookup: async () => [{ address: '127.0.0.1', family: 4 }],
-    sockets,
-    transport: async (_url, _address, init) => {
-      if (!init.body) return Response.json({ server: 'test-dwn', webSocketSupport: true });
-      const { jsonRpcRequest, dataStream } = await envelope(init);
-      const params = jsonRpcRequest.params as any;
-      overHttp.push(kind(params.message));
-      const reply = await dwn({
-        dwnUrl: f.endpoint,
-        targetDid: params.target,
-        message: params.message,
-        data: dataStream,
-      });
-      const entry = (reply as any).entry ?? (reply as any).record;
-      if (entry?.data) {
-        const { data, ...metadata } = entry;
-        return new Response(data instanceof Readable ? (Readable.toWeb(data) as ReadableStream<Uint8Array>) : data, {
-          headers: {
-            'dwn-response': JSON.stringify({
-              id: jsonRpcRequest.id,
-              result: { reply: { ...reply, [(reply as any).entry ? 'entry' : 'record']: metadata } },
-            }),
-          },
-        });
-      }
-      return Response.json({ id: jsonRpcRequest.id, result: { reply } });
-    },
-  });
-  f.rpc.sendDwnRequest = request => rpc.sendDwnRequest({ ...request, dwnUrl: local });
-  const before = { ...dwnTransportCounts };
-  try {
-    const { enbox } = await f.acquire();
-    const goal = { name: 'SOCK', state: 'active' };
-    const created = await enbox.dwn.records.write({
-      from: enbox.connectedDid,
-      module: GOALS_PROTOCOL_URI,
-      modulePath: 'goal',
-      schema: GOALS_BUNDLE.definition.types.goal.schema,
-      dataFormat: 'application/json',
-      data: new Blob([JSON.stringify(goal)]),
-    } as any);
-    assert.equal(created.status.code, 202);
-    overSocket.length = 0;
-    overHttp.length = 0;
-
-    // A query has no record data in either direction: it goes on the socket, and finds the record.
-    const listed = await enbox.dwn.records.query({
-      from: enbox.connectedDid,
-      filter: { module: GOALS_PROTOCOL_URI, modulePath: 'goal' },
-    } as any);
-    assert.equal(listed.status.code, 200);
-    assert.deepEqual(await Promise.all((listed.records ?? []).map(record => record.data.json())), [goal]);
-    assert.ok(
-      overSocket.includes('RecordsQuery'),
-      `the query went on the socket: socket ${overSocket.join(',')} | http ${overHttp.join(',')}`,
-    );
-    assert.ok(!overHttp.includes('RecordsQuery'));
-
-    // A read returns the record itself and a write carries it: both stay on HTTP.
-    const read = await enbox.dwn.records.read({
-      from: enbox.connectedDid,
-      filter: { recordId: created.record!.id, module: GOALS_PROTOCOL_URI },
-    } as any);
-    assert.equal(read.status.code, 200);
-    assert.deepEqual(await read.record!.data.json(), goal);
-    const second = await enbox.dwn.records.write({
-      from: enbox.connectedDid,
-      module: GOALS_PROTOCOL_URI,
-      modulePath: 'goal',
-      schema: GOALS_BUNDLE.definition.types.goal.schema,
-      dataFormat: 'application/json',
-      data: new Blob([JSON.stringify({ name: 'HTTP', state: 'active' })]),
-    } as any);
-    assert.equal(second.status.code, 202);
-    assert.ok(overHttp.includes('RecordsRead') && overHttp.includes('RecordsWrite'));
-    assert.ok(
-      !overSocket.includes('RecordsWrite') && !overSocket.includes('RecordsRead'),
-      `no record data on the socket: ${overSocket.join(',')}`,
-    );
-    assert.ok(dwnTransportCounts.socket > before.socket && dwnTransportCounts.http > before.http);
-
-    // The socket goes away. The next query is answered over HTTP, and says the same.
-    for (const client of socketServer.clients) client.terminate();
-    await new Promise<void>(resolve => socketServer.close(() => resolve()));
-    overSocket.length = 0;
-    overHttp.length = 0;
-    const fallback = await enbox.dwn.records.query({
-      from: enbox.connectedDid,
-      filter: { module: GOALS_PROTOCOL_URI, modulePath: 'goal' },
-    } as any);
-    assert.equal(fallback.status.code, 200);
-    assert.deepEqual(
-      (await Promise.all((fallback.records ?? []).map(record => record.data.json())))
-        .map(data => (data as { name: string }).name)
-        .sort(),
-      ['HTTP', 'SOCK'],
-    );
-    assert.ok(overHttp.includes('RecordsQuery') && !overSocket.length);
-    assert.equal(sockets.size, 0);
-  } finally {
-    sockets.closeAll();
-    await rpc.close();
-    socketServer.close();
-    await f.close();
-  }
-});
-
-test('a socket obeys the DWN’s limits like HTTP does, and is never opened to an address HTTP would refuse', async () => {
-  let refuse = 2;
-  const frames: any[] = [];
-  const socketServer = new WebSocketServer({ host: '127.0.0.1', port: 0 });
-  await new Promise<void>(resolve => socketServer.once('listening', resolve));
-  socketServer.on('connection', socket =>
-    socket.on('message', data => {
-      const frame = JSON.parse(data.toString());
-      frames.push(frame);
-      socket.send(
-        JSON.stringify({
-          jsonrpc: '2.0',
-          id: frame.id,
-          ...(refuse-- > 0
-            ? {
-                error: {
-                  code: -50429,
-                  message: 'tenant rate limit exceeded, retry after 1s',
-                  data: { retryAfterSec: 1 },
-                },
-              }
-            : { result: { reply: { status: { code: 200 }, entries: [] } } }),
-        }),
-      );
-    }),
-  );
-  const local = `http://localhost:${(socketServer.address() as AddressInfo).port}/dwn`;
-  const query = {
-    dwnUrl: local,
-    targetDid: 'did:example:owner',
-    message: { descriptor: { interface: 'Records', method: 'Query', filter: {} } },
-  } as any;
-  const sockets = new DwnSockets();
-  let http = 0;
-  const rpc = new PublicDwnRpcClient({
-    allowLoopback: true,
-    dnsLookup: async () => [{ address: '127.0.0.1', family: 4 }],
-    sockets,
-    transport: async (_url, _address, init) => {
-      if (!init.body) return Response.json({ webSocketSupport: true });
-      http++;
-      return Response.json({
-        id: (await envelope(init)).jsonRpcRequest.id,
-        result: { reply: { status: { code: 200 } } },
-      });
-    },
-  });
-  try {
-    // Refused for rate twice on the socket: it waits the time the DWN gave and asks again on the socket.
-    const started = performance.now();
-    assert.equal((await rpc.sendDwnRequest(query)).status.code, 200);
-    assert.equal(frames.length, 3);
-    assert.equal(http, 0, 'a refusal for rate is not dodged by switching to HTTP');
-    assert.ok(performance.now() - started >= 1850, 'the DWN’s wait was observed in full, twice');
-    // The frame is what @enbox/dwn-clients sends: a JSON-RPC request for dwn.processMessage with target and message.
-    assert.deepEqual(Object.keys(frames[0]).sort(), ['id', 'jsonrpc', 'method', 'params']);
-    assert.deepEqual(
-      [frames[0].jsonrpc, frames[0].method, frames[0].params.target, frames[0].params.message.descriptor.method],
-      ['2.0', 'dwn.processMessage', 'did:example:owner', 'Query'],
-    );
-
-    // A DWN that does not offer sockets is never sent one, and HTTP alone is used when sockets are turned off.
-    const plain = new PublicDwnRpcClient({
-      allowLoopback: true,
-      dnsLookup: async () => [{ address: '127.0.0.1', family: 4 }],
-      sockets,
-      transport: async (_url, _address, init) => {
-        if (!init.body) return Response.json({ webSocketSupport: false });
-        http++;
-        return Response.json({
-          id: (await envelope(init)).jsonRpcRequest.id,
-          result: { reply: { status: { code: 200 } } },
-        });
-      },
-    });
-    frames.length = 0;
-    http = 0;
-    assert.equal(
-      (await plain.sendDwnRequest({ ...query, dwnUrl: local.replace('/dwn', '/no-sockets') })).status.code,
-      200,
-    );
-    const off = new PublicDwnRpcClient({
-      allowLoopback: true,
-      dnsLookup: async () => [{ address: '127.0.0.1', family: 4 }],
-      sockets: false,
-      transport: async (_url, _address, init) => {
-        http++;
-        return Response.json({
-          id: (await envelope(init)).jsonRpcRequest.id,
-          result: { reply: { status: { code: 200 } } },
-        });
-      },
-    });
-    assert.equal((await off.sendDwnRequest(query)).status.code, 200);
-    assert.deepEqual([frames.length, http], [0, 2]);
-    await plain.close();
-    await off.close();
-
-    // A name that first resolves somewhere public and then somewhere private is refused, not connected to.
-    let lookups = 0,
-      reached = false;
-    const guarded = new DwnSockets();
-    const rebound = new PublicDwnRpcClient({
-      dnsLookup: async () => (++lookups === 1 ? [publicAddress] : [{ address: '10.0.0.1', family: 4 }]),
-      sockets: guarded,
-      transport: async (_url, _address, init) => {
-        if (!init.body) return Response.json({ webSocketSupport: true });
-        reached = true;
-        return Response.json({});
-      },
-    });
-    await assert.rejects(
-      rebound.sendDwnRequest({ ...query, dwnUrl: 'https://rebinding-storage.example/dwn' }),
-      DwnEndpointError,
-    );
-    assert.equal(reached, false);
-    assert.equal(guarded.size, 0);
-    await rebound.close();
-
-    // Closing one client while a shared /info probe is in flight must not abort or poison sharedSocketSupport.
-    let releaseInfo!: () => void;
-    let infoStarted!: () => void;
-    const infoInFlight = new Promise<void>(r => (infoStarted = r));
-    const infoGate = new Promise<void>(r => (releaseInfo = r));
-    let infoCalls = 0;
-    frames.length = 0;
-    const transport = async (_u: URL, _a: unknown, init: RequestInit) => {
-      if (init.body)
-        return Response.json({
-          id: (await envelope(init)).jsonRpcRequest.id,
-          result: { reply: { status: { code: 200 } } },
-        });
-      infoCalls++;
-      infoStarted();
-      await infoGate;
-      if (init.signal?.aborted) throw new Error('aborted');
-      return Response.json({ webSocketSupport: true });
-    };
-    const opts = {
-      allowLoopback: true,
-      dnsLookup: async () => [{ address: '127.0.0.1', family: 4 as const }],
-      sockets,
-      transport,
-    };
-    const [cA, cB] = [new PublicDwnRpcClient(opts), new PublicDwnRpcClient(opts)];
-    (cA as any).socketSupport = (cB as any).socketSupport = (
-      new PublicDwnRpcClient({ allowLoopback: true }) as any
-    ).socketSupport;
-    const sharedQ = { ...query, dwnUrl: local.replace('/dwn', '/shared-probe') };
-    const reqA = cA.sendDwnRequest(sharedQ).catch(() => undefined);
-    await infoInFlight;
-    await cA.close();
-    releaseInfo();
-    await reqA;
-    assert.ok((await cB.sendDwnRequest(sharedQ)).status.code === 200 && infoCalls === 1 && frames.length >= 1);
-    await cB.close();
-  } finally {
-    sockets.closeAll();
-    await rpc.close();
-    await new Promise<void>(resolve => {
-      for (const client of socketServer.clients) client.terminate();
-      socketServer.close(() => resolve());
-    });
-  }
-});
-
-test('HTTP JSON-RPC TooManyRequests honors retryAfterSec, socketSupport is bounded at 256, and unconsumed bodies clean up', async () => {
+test('HTTP JSON-RPC TooManyRequests honors retryAfterSec and unconsumed bodies clean up', async () => {
   const ok = (id: unknown) => Response.json({ id, result: { reply: { status: { code: 200 } } } });
-  const qMsg = { descriptor: { interface: 'Records', method: 'Query', filter: {} } };
   let rateCalls = 0;
   let cancelled = 0;
   const rpc = new PublicDwnRpcClient({
     dnsLookup: async () => [publicAddress],
-    sockets: new DwnSockets(),
     transport: async (url, _a, init) => {
-      if (!init.body) return Response.json({ webSocketSupport: false });
       const { id } = (await envelope(init)).jsonRpcRequest;
       if (String(url).includes('rl.') && ++rateCalls === 1)
         return Response.json({ id, error: { code: -50429, data: { retryAfterSec: 2 } } });
@@ -645,9 +341,6 @@ test('HTTP JSON-RPC TooManyRequests honors retryAfterSec, socketSupport is bound
     const t0 = performance.now();
     const r = await rpc.sendDwnRequest({ ...readRequest, dwnUrl: 'https://rl.example/dwn' });
     assert.ok(r.status.code === 200 && rateCalls === 2 && performance.now() - t0 >= 1850);
-    for (let i = 0; i < 270; i++)
-      await rpc.sendDwnRequest({ dwnUrl: `https://b-${i}.example/dwn`, targetDid: 'did:ex:o', message: qMsg } as any);
-    assert.equal((rpc as any).socketSupport.size, 256);
     await assert.rejects(
       rpc.sendDwnRequest({ ...readRequest, dwnUrl: 'https://bad.example/dwn' }),
       /invalid record stream/,

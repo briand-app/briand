@@ -352,78 +352,6 @@
   gap: 0;
   overflow: hidden;
 }
-.app-wizard-steps {
-  flex: 0 0 auto;
-  display: grid;
-  grid-template-columns: repeat(3, minmax(0, 1fr));
-  gap: 8px;
-  padding: 10px 24px;
-  background: var(--surface-2);
-  border-bottom: 1px solid var(--line);
-}
-.app-wizard-step {
-  display: flex;
-  align-items: center;
-  gap: 8px;
-  min-width: 0;
-  padding: 7px 10px;
-  border: 1px solid transparent;
-  border-radius: var(--radius);
-  background: transparent;
-  color: var(--ink-3);
-  font: inherit;
-  font-size: 13px;
-  font-weight: 550;
-  cursor: pointer;
-  text-align: left;
-  transition: background .15s, border-color .15s, color .15s, box-shadow .15s;
-}
-.app-wizard-step:hover:not(:disabled):not(.is-current) {
-  background: var(--surface);
-  color: var(--ink-2);
-}
-.app-wizard-step:disabled {
-  opacity: .55;
-  cursor: default;
-}
-.app-wizard-step.is-current {
-  background: var(--surface);
-  border-color: var(--accent-line);
-  color: var(--ink);
-  font-weight: 650;
-  box-shadow: var(--shadow-sm);
-}
-.app-wizard-step.is-done {
-  color: var(--ink-2);
-}
-.wizard-step-badge {
-  display: inline-flex;
-  align-items: center;
-  justify-content: center;
-  width: 20px;
-  height: 20px;
-  border-radius: 999px;
-  flex-shrink: 0;
-  font-size: 11px;
-  font-weight: 700;
-  font-variant-numeric: tabular-nums;
-  background: var(--surface-3);
-  color: var(--ink-2);
-}
-.app-wizard-step.is-current .wizard-step-badge {
-  background: var(--accent);
-  color: var(--on-accent);
-}
-.app-wizard-step.is-done .wizard-step-badge {
-  background: var(--success-soft);
-  color: var(--success-ink);
-}
-.wizard-step-label {
-  min-width: 0;
-  overflow: hidden;
-  text-overflow: ellipsis;
-  white-space: nowrap;
-}
 
 .app-creator-body {
   flex: 1 1 auto;
@@ -553,20 +481,6 @@
   }
   .modal.app-creator > header {
     padding: 16px 16px 12px;
-  }
-  .app-wizard-steps {
-    padding: 8px 14px;
-    gap: 6px;
-  }
-  .app-wizard-step {
-    padding: 6px 8px;
-    font-size: 12px;
-    gap: 6px;
-  }
-  .wizard-step-badge {
-    width: 18px;
-    height: 18px;
-    font-size: 10.5px;
   }
   .app-creator-body {
     padding: 14px 16px 16px;

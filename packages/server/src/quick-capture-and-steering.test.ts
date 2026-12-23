@@ -569,10 +569,6 @@ test('#6: MicroAppService consumes mid-flight steering during build and falls ba
                 { id: 'mobile-overview', completed: true },
                 { id: 'connect-screen', completed: true },
               ],
-              requestedCheckIds: [],
-              executedCheckIds: [],
-              passedCheckIds: [],
-              failedChecks: [],
               timedOut: false,
             },
           };

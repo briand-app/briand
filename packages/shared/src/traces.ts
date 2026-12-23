@@ -175,23 +175,6 @@ export interface AppPlanningAttemptTrace {
   outcome: 'planned' | 'clarification' | 'sharing_consent' | 'failed';
 }
 
-export interface AppVisualQaIssueTrace {
-  severity: 'blocking' | 'minor';
-  screenshotId: string;
-  category: 'contrast' | 'overlap' | 'clipping' | 'map' | 'layout' | 'splash' | 'styling';
-  message: string;
-}
-
-export interface AppVisualQaTrace {
-  pass: boolean;
-  skipped?: boolean;
-  summary: string;
-  model?: string;
-  durationMs: number;
-  usage?: TraceUsage;
-  issues: AppVisualQaIssueTrace[];
-}
-
 export interface AppCodeAttemptTrace {
   attempt: number;
   kind: 'initial' | 'format_repair' | 'source_repair';
@@ -207,7 +190,6 @@ export interface AppCodeAttemptTrace {
   rawContent?: string;
   source?: { tsx: string; css: string };
   buildCheck?: { ok: boolean; code?: string; diagnostics?: string };
-  visualQa?: AppVisualQaTrace;
   error?: TraceErrorInfo;
 }
 

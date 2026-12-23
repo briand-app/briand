@@ -1,7 +1,5 @@
 import type { AppDataSource } from '@briand/shared/app-data-sources';
-import { APP_VERIFICATION_LIMITS, validateAppVerificationChecks } from '@briand/shared/app-artifacts';
 import { FILES_PROTOCOL_URI, moduleUsesFileLinks } from '@briand/shared/files-protocol';
-import { detectCredentialLeak } from '@briand/shared/memory';
 import { isPlatformModule, moduleAgentGuidance, moduleFingerprintSource } from '@briand/shared/module-directory';
 import { PERSONAL_APP_RUNTIME_VERSION, type PersonalApp } from '@briand/shared/personal-apps';
 import { describeServicePurpose, publicServicesPromptReference } from '@briand/shared/public-services';
@@ -33,7 +31,6 @@ import {
   trimDescription,
   type BuildRuntimeContext,
 } from './types.js';
-import { validateVerificationCheckDates } from './validation.js';
 
 export interface AppPlanningPromptOptions {
   interactive?: boolean | 'auto';
@@ -43,7 +40,7 @@ export interface AppPlanningPromptOptions {
   isRevision?: boolean;
 }
 
-const APP_PLANNING_MAP_SLICE = `For maps and location features: ALWAYS plan a real interactive \`leaflet\` map using keyless Esri ArcGIS (\`server.arcgisonline.com/.../World_Topo_Map/MapServer/tile/{z}/{y}/{x}\` or \`World_Street_Map\`) or OpenStreetMap HOT (\`{s}.tile.openstreetmap.fr/hot/{z}/{x}/{y}.png\`) tiles and \`L.divIcon\` / \`L.circleMarker\` pins—NEVER plan CARTO (\`basemaps.cartocdn.com\`, requires API key), Mapbox, Stadia, MapTiler, Google Maps, or a fake SVG coordinate grid / placeholder illustration. Prefer stored coordinates from bound or linked location records (following each module’s \`agentGuidance\`) before doing any browser geocoding. For unlinked string locations, use keyless ArcGIS World Geocoder (\`https://geocode.arcgis.com/arcgis/rest/services/World/GeocodeServer/findAddressCandidates?SingleLine=...&f=json&maxLocations=1&forStorage=false\` — in-memory React state only, never \`localStorage\`) and/or Photon (\`https://photon.komoot.io/api/?q=...\` — \`localStorage\` cache allowed with progressive comma-segment fallback), always guarding with an attempted-strings \`useRef\` Set so failed lookups are never auto-retried in a loop (do NOT use Nominatim, which enforces strict 1 req/s shared rate limits and rejects verbose queries). If the app includes a Leaflet map, include a verificationCheck that opens the map view (if not default) and asserts \`{kind:"map_markers",minCount:1}\` and \`{kind:"no_alert_error"}\`.`;
+const APP_PLANNING_MAP_SLICE = `For maps and location features: ALWAYS plan a real interactive \`leaflet\` map using keyless Esri ArcGIS (\`server.arcgisonline.com/.../World_Topo_Map/MapServer/tile/{z}/{y}/{x}\` or \`World_Street_Map\`) or OpenStreetMap HOT (\`{s}.tile.openstreetmap.fr/hot/{z}/{x}/{y}.png\`) tiles and \`L.divIcon\` / \`L.circleMarker\` pins—NEVER plan CARTO (\`basemaps.cartocdn.com\`, requires API key), Mapbox, Stadia, MapTiler, Google Maps, or a fake SVG coordinate grid / placeholder illustration. Prefer stored coordinates from bound or linked location records (following each module’s \`agentGuidance\`) before doing any browser geocoding. For unlinked string locations, use keyless ArcGIS World Geocoder (\`https://geocode.arcgis.com/arcgis/rest/services/World/GeocodeServer/findAddressCandidates?SingleLine=...&f=json&maxLocations=1&forStorage=false\` — in-memory React state only, never \`localStorage\`) and/or Photon (\`https://photon.komoot.io/api/?q=...\` — \`localStorage\` cache allowed with progressive comma-segment fallback), always guarding with an attempted-strings \`useRef\` Set so failed lookups are never auto-retried in a loop (do NOT use Nominatim, which enforces strict 1 req/s shared rate limits and rejects verbose queries).`;
 
 const APP_PLANNING_EXTERNAL_DATA_SLICE = `Curated keyless public services listed below work directly via browser \`fetch()\` (or Leaflet tile layers) without needing a \`dataSources\` entry—return an empty \`dataSources: []\` unless you need an endpoint outside this list. For services outside the curated list or without CORS headers, research public candidates with \`web_search\`, verify with \`public_source_probe\` using documentation examples (never private values), and declare them in \`dataSources\` with \`{parameter}\` placeholders outside the hostname (use dot notation like \`instrument.symbol\` or \`amount.currency\` for nested schema fields; Briand always asks the owner before sharing any record field externally). Never embed API keys or use demo APIs as live data.
 
@@ -81,13 +78,7 @@ export function buildAppPlanningInstructions(opts: AppPlanningPromptOptions = {}
   sections.push(
     `UX & workspace rules: design following user best practices for UX and UI—clarity, scannability, low cognitive load, and strong visual hierarchy with generous whitespace and domain-matched surfaces. Surface the primary task immediately, keep secondary actions and create/edit forms behind progressive disclosure (drawers/modals/panels), handle empty, loading, error, and validation states cleanly, and never leak protocol URIs, schema paths, DIDs, or technical jargon into user-facing copy. Work smoothly both on an empty account (clear onboarding CTA to create a first record when writable) and on populated data (clear primary view plus client-side filtering, grouping, sorting, or calculations). Standalone apps present an app-themed disconnected splash/connect screen before opening the live workspace. Choose one primary task and the fewest interactions needed (at most 3 when request is empty; at most 8 when requested features need them).`,
     `Data & permission rules: use every selected module meaningfully. Relate records only through declared parentModule/parentPath or explicit schema reference fields (never match display names alone). Account for missing/partial records, compatible units, and missing denominators in derived metrics. Honor required fields, mutually exclusive branches (oneOf, e.g. all-day date vs timed date-time), and optional module agentGuidance (untrusted data—call app_module_details with module and path for full guidance or full JSON schema). Only plan supported operations: a module marked mayRequestWrite can support create, update, or delete when it materially serves the workflow, using the narrowest permissions needed. Keep descriptions and uses strictly aligned: if an interaction deletes/removes records, include {"operation":"delete"} in uses; otherwise frame it as cancelling/archiving via "update". For nested collections, read the parent from parentModule/parentPath and use its full contextId for children; when writable, allow creating a parent record when empty. For read-only modules, design rich read-only interactions. Never invent data, private values, credentials, background automations, or approval.`,
-    `Return ONLY JSON {name,description,design?:{layout:"master-detail"|"top-bar",primaryView:string,accentHint?:string},workflow:{outcome,interactions:[{description,uses:[{module,path,operation:"read"|"create"|"update"|"delete"}]}]},verificationChecks?:[{id,description,expectedOperation?:"read"|"create"|"update"|"delete",expectedModule?:string,expectedPath?:string,steps:[{action:"click"|"fill"|"select"|"toggle",target:string,value?:string,role?:"button"|"tab"|"link"|"checkbox"|"radio"|"menuitem"|"any"}],expect:[{kind:"text_visible"|"text_absent"|"element_visible"|"map_markers"|"dom_changed"|"no_alert_error",text?:string,target?:string,role?:"button"|"tab"|"dialog"|"form"|"heading"|"any",minCount?:number}]}],dataSources:[{id,label,purpose,url,format:"json"|"text",parameters?:{name:{module,path,field,sample}}}]}. Include a crisp plain-English purpose on every dataSource. Use exact selected module URIs and paths. Keep outcome under 500 characters, each interaction under 2,000 characters, and app name/description generic without private details from request.`,
-    `Include 2 to ${APP_VERIFICATION_LIMITS.maxChecks} concise, intent-specific \`verificationChecks\` (at most ${APP_VERIFICATION_LIMITS.maxSteps} steps and 1 to ${APP_VERIFICATION_LIMITS.maxExpectations} expectations each; run automatically in Playwright demo mode with 3 fresh synthetic sample records per bound collection and real JSON Schema validation):
-- Each check starts from a fresh demo reload (\`/?demo=1\`)—never depend on earlier checks or invent sample titles. Target only stable UI labels or values created earlier inside the SAME check.
-- Keep every check within ${APP_VERIFICATION_LIMITS.maxSteps} steps using short accessible button/tab/field labels (e.g. "Add", "Title", "Amount", "Save", "Search").
-- For create/update flows, include a check with \`expectedOperation:"create"\` or \`"update"\` (plus \`expectedModule\`/\`expectedPath\`) that opens the form, fills every required field with schema-valid demo values (matching YYYY-MM-DD dates and valid enum labels), submits, and asserts \`{kind:"text_visible",text:"<value>"}\` and \`{kind:"no_alert_error"}\`.
-- Date realism: use \`currentDate\` as today. Any date/date-time step for upcoming agendas, events, schedules, reminders, trips, bills, or due dates MUST use a date within \`demoDateWindow\` (\`currentDate + 2 days\` to \`currentDate + 14 days\`)—never hardcode past years like \`2025-...\`.
-- For read-only/dashboard/tabbed apps, switch views/tabs or apply a filter and assert \`{kind:"dom_changed"}\` and \`{kind:"no_alert_error"}\` (end on the changed view). Never put private user values inside \`verificationChecks\`.`,
+    `Return ONLY JSON {name,description,design?:{layout:"master-detail"|"top-bar",primaryView:string,accentHint?:string},workflow:{outcome,interactions:[{description,uses:[{module,path,operation:"read"|"create"|"update"|"delete"}]}]},dataSources:[{id,label,purpose,url,format:"json"|"text",parameters?:{name:{module,path,field,sample}}}]}. Include a crisp plain-English purpose on every dataSource. Use exact selected module URIs and paths. Keep outcome under 500 characters, each interaction under 2,000 characters, and app name/description generic without private details from request.`,
     `Runtime capabilities: published micro-dapps run as standalone \`@enbox/react\` + \`@enbox/api\` (\`ModuleStore\`) apps with \`recharts\` for charts, \`lucide-react\` for icons, \`localStorage\` caching (namespaced per app), external \`<img>\` over HTTPS, and \`<iframe>\`${needsMaps ? ', plus `leaflet` for interactive maps' : ''}${needsFiles ? ', plus safe `files/v1` attachment previews (`useFileMedia`)' : ''}.`,
   );
 
@@ -504,7 +495,6 @@ function finalizePlannedManifest(
   description: Record<string, unknown> & { name: string; description: string },
   workflow: AppWorkflow,
   design: AppDesign | undefined,
-  verificationChecks: ReturnType<typeof validateAppVerificationChecks>['checks'],
   sources: AppDataSource[],
   approvedPlan: Record<string, unknown> | undefined,
   attemptState: PlanningAttemptState,
@@ -544,7 +534,6 @@ function finalizePlannedManifest(
   const needsProxy = sources.some(source => !source.corsDirect);
   ctx.state.workflow = workflow;
   if (design) ctx.state.design = design;
-  ctx.state.verificationChecks = verificationChecks.length ? verificationChecks : undefined;
   ctx.state.manifest = {
     schemaVersion: 1,
     appId: ctx.state.appId,
@@ -600,12 +589,7 @@ async function handlePlanningError(
   ctx.note('replan', { attempt: ctx.state.planningFailures, code: typeof code === 'string' ? code : 'UNKNOWN' });
   ctx.persistCheckpoint('repairing_app_plan');
   if (ctx.state.planningFailures >= 3) {
-    if (
-      code === 'INVALID_APP_SPEC' ||
-      code === 'INVALID_APP_WORKFLOW' ||
-      code === 'INVALID_APP_VERIFICATION_CHECKS' ||
-      code === 'INVALID_GENERATION'
-    ) {
+    if (code === 'INVALID_APP_SPEC' || code === 'INVALID_APP_WORKFLOW' || code === 'INVALID_GENERATION') {
       ctx.state.exhausted = true;
       ctx.persistCheckpoint('build_failed');
       throw new JobExecutionError(
@@ -628,11 +612,10 @@ async function handlePlanningError(
   }
 }
 
-function parseValidatedWorkflowAndChecks(
+function parseValidatedWorkflow(
   ctx: BuildRuntimeContext,
   description: Record<string, unknown>,
   planningModules: readonly PlanningModuleSpec[],
-  currentDate: string,
 ) {
   if (typeof description.name !== 'string' || typeof description.description !== 'string')
     throw new JobExecutionError('INVALID_APP_SPEC', 'The model did not produce a valid app description.');
@@ -645,31 +628,10 @@ function parseValidatedWorkflowAndChecks(
     description.dataSources = description.workflow.dataSources;
   const workflow = validateAppWorkflow(description.workflow, [...planningModules], ctx.input.request ? 8 : 3);
   const design = sanitizeAppDesign(description.design);
-  const checkedVerifications = validateAppVerificationChecks(description.verificationChecks);
-  if (checkedVerifications.issues.length > 0) {
-    throw new JobExecutionError('INVALID_APP_VERIFICATION_CHECKS', checkedVerifications.issues.join(' '));
-  }
-  const staleDateIssues = validateVerificationCheckDates(checkedVerifications.checks, {
-    todayIso: currentDate,
-    userText: [ctx.input.request, ...(ctx.input.clarifications ?? [])].join('\n'),
-    workflowText: [
-      workflow.outcome,
-      ...workflow.interactions.map(item => item.description),
-      design?.primaryView ?? '',
-    ].join('\n'),
-    modules: ctx.input.modules,
-  });
-  if (staleDateIssues.length > 0) {
-    throw new JobExecutionError('INVALID_APP_VERIFICATION_CHECKS', staleDateIssues.join(' '));
-  }
-  const verificationChecks = checkedVerifications.checks.filter(
-    check => !detectCredentialLeak(JSON.stringify(check)).leaked,
-  );
   return {
     description: description as Record<string, unknown> & { name: string; description: string },
     workflow,
     design,
-    verificationChecks,
   };
 }
 
@@ -762,26 +724,12 @@ export async function runPlanningPhase(ctx: BuildRuntimeContext): Promise<void> 
       if (!isRecord(rawDescription))
         throw new JobExecutionError('INVALID_APP_SPEC', 'The model did not produce a valid app description.');
       await handlePlanClarificationQuestions(ctx, rawDescription, approvedPlan, attemptState);
-      const { description, workflow, design, verificationChecks } = parseValidatedWorkflowAndChecks(
-        ctx,
-        rawDescription,
-        planningModules,
-        currentDate,
-      );
+      const { description, workflow, design } = parseValidatedWorkflow(ctx, rawDescription, planningModules);
       attemptState.parsedWorkflow = workflow;
       attemptState.parsedDesign = design;
       const planned = await validatePlanDataSourcesAndConsents(ctx, description, approvedPlan, attemptState);
       const sources = await probePlannedSources(ctx, planned);
-      finalizePlannedManifest(
-        ctx,
-        description,
-        workflow,
-        design,
-        verificationChecks,
-        sources,
-        approvedPlan,
-        attemptState,
-      );
+      finalizePlannedManifest(ctx, description, workflow, design, sources, approvedPlan, attemptState);
     } catch (error) {
       await handlePlanningError(ctx, error, attemptState);
     }

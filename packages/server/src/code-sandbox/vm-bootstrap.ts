@@ -1,7 +1,4 @@
-import { SANDBOX_VM_CHARTS_SCRIPT } from './vm-charts.js';
-
-const SANDBOX_VM_BOOTSTRAP =
-  String.raw`
+const SANDBOX_VM_BOOTSTRAP = String.raw`
 (function(bridge, initialDataJson) {
   'use strict';
   const __jsonParse = JSON.parse;
@@ -161,64 +158,6 @@ const SANDBOX_VM_BOOTSTRAP =
       return Math.round(Number(value) * factor) / factor;
     },
   };
-` +
-  SANDBOX_VM_CHARTS_SCRIPT +
-  String.raw`
-  class SandboxURLSearchParams {
-    constructor(init = '') {
-      this._entries = [];
-      if (typeof init === 'string') {
-        const s = init.startsWith('?') ? init.slice(1) : init;
-        if (s) {
-          for (const part of s.split('&')) {
-            if (!part) continue;
-            const eq = part.indexOf('=');
-            const k = eq >= 0 ? part.slice(0, eq) : part;
-            const v = eq >= 0 ? part.slice(eq + 1) : '';
-            this._entries.push([decodeURIComponent(k.replace(/\+/g, ' ')), decodeURIComponent(v.replace(/\+/g, ' '))]);
-          }
-        }
-      } else if (init && typeof init[Symbol.iterator] === 'function') {
-        for (const pair of init) {
-          if (!Array.isArray(pair) || pair.length !== 2) throw new TypeError('Invalid URLSearchParams entry.');
-          this._entries.push([String(pair[0]), String(pair[1])]);
-        }
-      } else if (init && typeof init === 'object') {
-        for (const [k, v] of Object.entries(init)) this._entries.push([String(k), String(v)]);
-      }
-    }
-    get size() { return this._entries.length; }
-    append(name, value) { this._entries.push([String(name), String(value)]); }
-    delete(name) { const n = String(name); this._entries = this._entries.filter(([k]) => k !== n); }
-    get(name) { const n = String(name); const hit = this._entries.find(([k]) => k === n); return hit ? hit[1] : null; }
-    getAll(name) { const n = String(name); return this._entries.filter(([k]) => k === n).map(([, v]) => v); }
-    has(name) { const n = String(name); return this._entries.some(([k]) => k === n); }
-    set(name, value) {
-      const n = String(name), v = String(value);
-      let replaced = false;
-      this._entries = this._entries.filter(([k]) => {
-        if (k !== n) return true;
-        if (!replaced) { replaced = true; return true; }
-        return false;
-      });
-      if (replaced) {
-        const item = this._entries.find(([k]) => k === n);
-        if (item) item[1] = v;
-      } else {
-        this._entries.push([n, v]);
-      }
-    }
-    entries() { return this._entries[Symbol.iterator](); }
-    keys() { return this._entries.map(([k]) => k)[Symbol.iterator](); }
-    values() { return this._entries.map(([, v]) => v)[Symbol.iterator](); }
-    forEach(cb, thisArg) { for (const [k, v] of this._entries) cb.call(thisArg, v, k, this); }
-    [Symbol.iterator]() { return this.entries(); }
-    toString() {
-      return this._entries
-        .map(([k, v]) => encodeURIComponent(k).replace(/%20/g, '+') + '=' + encodeURIComponent(v).replace(/%20/g, '+'))
-        .join('&');
-    }
-  }
 
   function readTextFile(name) { return invoke('read', name); }
   function readJson(name) { return __jsonParse(readTextFile(name)); }
@@ -227,13 +166,11 @@ const SANDBOX_VM_BOOTSTRAP =
     const text = typeof content === 'string' ? content : __jsonStringify(content, null, 2);
     return invoke('write', filename, text);
   }
-  function writeChart(filename, svgMarkup) { return invoke('writeChart', filename, svgMarkup); }
 
   const parsedInput = __jsonParse(initialDataJson);
   delete parsedInput.__timeoutMs;
 
   globalThis.input = parsedInput;
-  globalThis.URLSearchParams = SandboxURLSearchParams;
   globalThis.console = Object.freeze({
     log: (...a) => { invoke('stdout', formatArgs(a)); },
     info: (...a) => { invoke('stdout', formatArgs(a)); },
@@ -245,9 +182,7 @@ const SANDBOX_VM_BOOTSTRAP =
   globalThis.readCsv = readCsv;
   globalThis.csv = Object.freeze({ parse: parseCsvText, stringify: stringifyCsvRows });
   globalThis.stats = Object.freeze(statsApi);
-  globalThis.charts = Object.freeze(chartsApi);
   globalThis.writeFile = writeFile;
-  globalThis.writeChart = writeChart;
 
   return function serializeOutcome(val) {
     return __jsonStringify({ ok: true, result: val === undefined ? null : val });
@@ -283,7 +218,7 @@ for (const key of Object.keys(process.env)) {
 }
 
 const SAFE_NAME = /^[a-zA-Z0-9][a-zA-Z0-9._-]{0,119}$/;
-const ALLOWED_EXTS = new Set(['csv', 'json', 'txt', 'md', 'markdown', 'ics', 'svg']);
+const ALLOWED_EXTS = new Set(['csv', 'json', 'txt', 'md', 'markdown', 'ics']);
 function assertSafeFilename(name) {
   if (typeof name !== 'string') throw new Error('Filename must be a string.');
   const trimmed = name.trim();
@@ -300,7 +235,7 @@ function writeSandboxFile(filename, content) {
   const extMatch = /\.([a-z0-9]{1,10})$/i.exec(safe);
   const ext = extMatch ? extMatch[1].toLowerCase() : '';
   if (!ALLOWED_EXTS.has(ext)) {
-    throw new Error('Unsupported output extension. Allowed: csv, json, txt, md, ics, svg.');
+    throw new Error('Unsupported output extension. Allowed: csv, json, txt, md, ics.');
   }
   if (!writtenFiles.has(safe) && writtenFiles.size >= 4) {
     throw new Error('At most 4 output files can be written per run.');
@@ -333,11 +268,6 @@ function hostCall(op, arg1, arg2) {
     }
     if (op === 'write') {
       return JSON.stringify({ ok: true, value: writeSandboxFile(arg1, arg2) });
-    }
-    if (op === 'writeChart') {
-      const safe = assertSafeFilename(arg1);
-      const target = /\.svg$/i.test(safe) ? safe : safe.replace(/\.[^.]+$/, '') + '.svg';
-      return JSON.stringify({ ok: true, value: writeSandboxFile(target, arg2) });
     }
     return JSON.stringify({ ok: false, error: 'Unsupported sandbox operation.' });
   } catch (err) {

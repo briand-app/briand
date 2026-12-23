@@ -776,10 +776,6 @@ test('MicroAppArtifactStore remoteBuilderUrl retries once on transient 503 and r
                 { id: 'desktop-overview', completed: true },
                 { id: 'mobile-overview', completed: true },
               ],
-              requestedCheckIds: [],
-              executedCheckIds: [],
-              passedCheckIds: [],
-              failedChecks: [],
               timedOut: false,
             },
           },
@@ -902,18 +898,7 @@ test('MicroAppArtifactStore enforces affirmative complete verification on remote
       capturePreviews: false,
     });
     const basePkg = sampleAppPackage();
-    const pkgWithChecks = {
-      ...basePkg,
-      verificationChecks: [
-        {
-          id: 'check-list',
-          description: 'View holdings',
-          steps: [],
-          expect: [{ kind: 'text_visible' as const, text: 'DEMO' }],
-        },
-      ],
-    };
-    const rawBuilt = await localBuilder.build(pkgWithChecks);
+    const rawBuilt = await localBuilder.build(basePkg);
 
     let nextVerification: unknown = undefined;
     const remoteStore = new MicroAppArtifactStore({
@@ -942,16 +927,12 @@ test('MicroAppArtifactStore enforces affirmative complete verification on remote
           status: 'skipped',
           structuralPassed: false,
           requiredViews: [],
-          requestedCheckIds: ['check-list'],
-          executedCheckIds: [],
-          passedCheckIds: [],
-          failedChecks: [],
           timedOut: false,
         },
         code: 'APP_VERIFIER_UNAVAILABLE',
       },
       {
-        label: 'timed-out verified report with zero executed checks',
+        label: 'timed-out verified report',
         report: {
           status: 'verified',
           structuralPassed: true,
@@ -959,10 +940,6 @@ test('MicroAppArtifactStore enforces affirmative complete verification on remote
             { id: 'desktop-overview', completed: true },
             { id: 'mobile-overview', completed: true },
           ],
-          requestedCheckIds: ['check-list'],
-          executedCheckIds: [],
-          passedCheckIds: [],
-          failedChecks: [],
           timedOut: true,
         },
         code: 'APP_VERIFICATION_TIMEOUT',
@@ -973,27 +950,6 @@ test('MicroAppArtifactStore enforces affirmative complete verification on remote
           status: 'verified',
           structuralPassed: true,
           requiredViews: [{ id: 'desktop-overview', completed: true }],
-          requestedCheckIds: ['check-list'],
-          executedCheckIds: ['check-list'],
-          passedCheckIds: ['check-list'],
-          failedChecks: [],
-          timedOut: false,
-        },
-        code: 'APP_VERIFIER_UNAVAILABLE',
-      },
-      {
-        label: 'wrong check IDs',
-        report: {
-          status: 'verified',
-          structuralPassed: true,
-          requiredViews: [
-            { id: 'desktop-overview', completed: true },
-            { id: 'mobile-overview', completed: true },
-          ],
-          requestedCheckIds: ['other-check'],
-          executedCheckIds: ['other-check'],
-          passedCheckIds: ['other-check'],
-          failedChecks: [],
           timedOut: false,
         },
         code: 'APP_VERIFIER_UNAVAILABLE',
@@ -1003,7 +959,7 @@ test('MicroAppArtifactStore enforces affirmative complete verification on remote
     for (const tc of badReports) {
       nextVerification = tc.report;
       await assert.rejects(
-        remoteStore.build(pkgWithChecks),
+        remoteStore.build(basePkg),
         (err: unknown) => err instanceof MicroAppBuildError && err.code === tc.code,
         `Expected ${tc.label} to be rejected with ${tc.code}`,
       );
@@ -1017,13 +973,9 @@ test('MicroAppArtifactStore enforces affirmative complete verification on remote
         { id: 'desktop-overview', completed: true },
         { id: 'mobile-overview', completed: true },
       ],
-      requestedCheckIds: ['check-list'],
-      executedCheckIds: ['check-list'],
-      passedCheckIds: ['check-list'],
-      failedChecks: [],
       timedOut: false,
     };
-    const ok = await remoteStore.build(pkgWithChecks);
+    const ok = await remoteStore.build(basePkg);
     assert.equal(ok.verification?.status, 'verified');
 
     // A cached artifact missing verification cannot satisfy a verification-enabled build,
@@ -1038,7 +990,7 @@ test('MicroAppArtifactStore enforces affirmative complete verification on remote
     // Calling build() with a verification-enabled store must NOT accept the unverified cached artifact!
     nextVerification = undefined;
     await assert.rejects(
-      remoteStore.build(pkgWithChecks),
+      remoteStore.build(basePkg),
       (err: unknown) => err instanceof MicroAppBuildError && err.code === 'APP_VERIFIER_UNAVAILABLE',
     );
   } finally {
@@ -1375,10 +1327,6 @@ test('stored artifact reader strictly enforces the 10-file in-bundle layout and 
                 status: 'verified',
                 structuralPassed: true,
                 requiredViews: ['desktop', 'mobile'],
-                requestedCheckIds: [],
-                executedCheckIds: [],
-                passedCheckIds: [],
-                failedChecks: [],
                 timedOut: false,
               },
             },
@@ -1408,10 +1356,6 @@ test('artifact size budget aligns with the 16 MiB hosting ceiling on remote inte
         { id: 'desktop-overview', completed: true },
         { id: 'mobile-overview', completed: true },
       ],
-      requestedCheckIds: [],
-      executedCheckIds: [],
-      passedCheckIds: [],
-      failedChecks: [],
       timedOut: false,
     };
     const buildSizedArtifact = (targetTotal: number, appJsBytes = 10 * 1024 * 1024) => {
@@ -2092,7 +2036,7 @@ test('PR #41 regressions: in-bundle validator, snapshot cap, lazy watch, singlet
       assert.deepEqual([st.aborted, (await ab(a4, p4, 'c4', /c4|cancelled/), st.aborted)], [false, true]);
     };
     const vJson =
-      '{"status":"verified","structuralPassed":true,"requiredViews":[{"id":"desktop-overview","completed":true},{"id":"mobile-overview","completed":true}],"requestedCheckIds":[],"executedCheckIds":[],"passedCheckIds":[],"failedChecks":[],"timedOut":false}';
+      '{"status":"verified","structuralPassed":true,"requiredViews":[{"id":"desktop-overview","completed":true},{"id":"mobile-overview","completed":true}],"timedOut":false}';
     const artifact = { ...built, verification: JSON.parse(vJson) };
     const pkg2 = { ...pkg, manifest: { ...pkg.manifest, appId: 'app-coalesce-all-abort' } };
     await assertCoal(w => {

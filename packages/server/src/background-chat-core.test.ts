@@ -8,12 +8,10 @@ import {
   combinedWait,
   describeAppBuildStatusForResume,
   isSimpleGeneralTurn,
-  matchesPriorQueuedBuildIntent,
   needsDeepReasoning,
   needsLiveWebLookup,
   requestedAppChange,
   requestedPublication,
-  requiresFreshRecordSaveForBuild,
 } from './chat/index.js';
 import { InferenceError } from './inference.js';
 import { isDirectRecordRequest, isExplicitSaveRequest } from './record-requests.js';
@@ -152,45 +150,6 @@ test('isExplicitSaveRequest and requestedAppChange distinguish explicit save com
   assert.equal(isExplicitSaveRequest('Create an interactive calendar from my saved events.'), false);
   assert.equal(isExplicitSaveRequest('Create a calendar from my saved events.'), false);
 
-  assert.equal(requiresFreshRecordSaveForBuild('Add a dark mode toggle to my Events app.', true), false);
-  assert.equal(requiresFreshRecordSaveForBuild('Add a dark mode toggle to my Events app.', false), false);
-  assert.equal(requiresFreshRecordSaveForBuild('Add a dark mode toggle to my calendar app.', true), false);
-  assert.equal(requiresFreshRecordSaveForBuild('Add a dark mode toggle.', true), false);
-  assert.equal(requiresFreshRecordSaveForBuild('Create an interactive calendar from my saved events.', false), false);
-  assert.equal(requiresFreshRecordSaveForBuild('Create a calendar from my saved events.', false), false);
-  assert.equal(
-    requiresFreshRecordSaveForBuild(
-      'Build two separate apps for my events: an upcoming agenda and a venue breakdown.',
-      false,
-    ),
-    false,
-  );
-  assert.equal(
-    requiresFreshRecordSaveForBuild('Save these 3 events and build an interactive calendar app.', false),
-    true,
-  );
-  assert.equal(requiresFreshRecordSaveForBuild('Save these 3 events into an interactive calendar app.', false), true);
-  assert.equal(
-    requiresFreshRecordSaveForBuild('Add AAPL and NVDA to my watchlist and build a stock tracker.', false),
-    true,
-  );
-  assert.equal(requiresFreshRecordSaveForBuild('Add AAPL to my watchlist and update my stock app.', true), true);
-  assert.equal(
-    requiresFreshRecordSaveForBuild('Add the new conference to my calendar and update my Events app to show it.', true),
-    true,
-  );
-  assert.equal(
-    requiresFreshRecordSaveForBuild('Schedule a dentist appointment tomorrow and update my Events app.', true),
-    true,
-  );
-  assert.equal(
-    requiresFreshRecordSaveForBuild(
-      'Add a dark mode toggle to my Events app and save my dentist appointment tomorrow at 2pm.',
-      true,
-    ),
-    true,
-  );
-
   assert.equal(requestedAppChange('Build an app from my watchlist', false, false), true);
   assert.equal(requestedAppChange('Build an interactive map app', false, false), true);
   assert.equal(requestedAppChange('Build me an interactive calendar for my events', false, false), true);
@@ -227,7 +186,6 @@ test('feature additions in a new app request do not require new records', () => 
     'Build a calendar app from my saved events and add a weekly view.',
   ]) {
     assert.equal(isExplicitSaveRequest(text), false, text);
-    assert.equal(requiresFreshRecordSaveForBuild(text, false), false, text);
   }
   for (const text of [
     'Add a conference to my calendar and build a dashboard.',
@@ -235,117 +193,7 @@ test('feature additions in a new app request do not require new records', () => 
     'Build a dashboard and add a map to my bookmarks.',
   ]) {
     assert.equal(isExplicitSaveRequest(text), true, text);
-    assert.equal(requiresFreshRecordSaveForBuild(text, false), true, text);
   }
-});
-
-test('matchesPriorQueuedBuildIntent distinguishes distinct apps over identical collections while collapsing reworded duplicates', () => {
-  const EVENTS = 'https://enbox.id/modules/events/v1';
-  const PLACES = 'https://enbox.id/modules/places/v1';
-  const priorCalendar = {
-    explicitModules: [EVENTS],
-    resolvedModules: [EVENTS],
-    request: 'Build a Miami events calendar.',
-  };
-
-  // Reworded duplicates of the same calendar collapse:
-  assert.equal(
-    matchesPriorQueuedBuildIntent(priorCalendar, {
-      explicitModules: [EVENTS],
-      request: 'Build a Miami events calendar again.',
-    }),
-    true,
-  );
-  assert.equal(
-    matchesPriorQueuedBuildIntent(priorCalendar, {
-      explicitModules: [EVENTS],
-      request: 'Create an interactive schedule for my events.',
-    }),
-    true,
-  );
-  assert.equal(matchesPriorQueuedBuildIntent(priorCalendar, { explicitModules: [EVENTS] }), true);
-  assert.equal(matchesPriorQueuedBuildIntent(priorCalendar, {}), true);
-
-  // Distinct apps over the exact same collection do NOT collapse:
-  assert.equal(
-    matchesPriorQueuedBuildIntent(priorCalendar, { explicitModules: [EVENTS], request: 'Build a Miami venue map.' }),
-    false,
-  );
-  assert.equal(
-    matchesPriorQueuedBuildIntent(priorCalendar, {
-      explicitModules: [EVENTS],
-      request: 'Build a venue analytics breakdown chart.',
-    }),
-    false,
-  );
-  // Distinct apps of the SAME type over the same collection compare meaningful subjects first:
-  assert.equal(
-    matchesPriorQueuedBuildIntent(
-      { explicitModules: [EVENTS], resolvedModules: [EVENTS], request: 'Work calendar' },
-      { explicitModules: [EVENTS], request: 'Family calendar' },
-    ),
-    false,
-  );
-  assert.equal(
-    matchesPriorQueuedBuildIntent(
-      { explicitModules: [EVENTS], resolvedModules: [EVENTS], request: 'Work calendar' },
-      { explicitModules: [EVENTS], request: 'Personal calendar' },
-    ),
-    false,
-  );
-  assert.equal(
-    matchesPriorQueuedBuildIntent(
-      { explicitModules: [EVENTS], resolvedModules: [EVENTS], request: 'Build a work calendar for upcoming events.' },
-      { explicitModules: [EVENTS], request: 'Build a family calendar for upcoming events.' },
-    ),
-    false,
-  );
-  assert.equal(
-    matchesPriorQueuedBuildIntent(
-      { explicitModules: [EVENTS], resolvedModules: [EVENTS], request: 'Art Basel talks calendar.' },
-      { explicitModules: [EVENTS], request: 'Art Basel parties calendar.' },
-    ),
-    false,
-  );
-  assert.equal(
-    matchesPriorQueuedBuildIntent(
-      { explicitModules: [EVENTS], resolvedModules: [EVENTS], request: 'Events calendar' },
-      { explicitModules: [EVENTS], request: 'Family calendar' },
-      'Build two separate calendars: one for work and one for family.',
-    ),
-    false,
-  );
-  // Same-subject reworded duplicate still collapses:
-  assert.equal(
-    matchesPriorQueuedBuildIntent(
-      { explicitModules: [EVENTS], resolvedModules: [EVENTS], request: 'Work calendar' },
-      { explicitModules: [EVENTS], request: 'Create an interactive work calendar for my saved events.' },
-    ),
-    true,
-  );
-  assert.equal(
-    matchesPriorQueuedBuildIntent(
-      { explicitModules: [EVENTS], resolvedModules: [EVENTS], request: 'Calendar of Art Basel talks.' },
-      { explicitModules: [EVENTS], request: 'Calendar of family birthdays.' },
-    ),
-    false,
-  );
-  // Different modules or different appId never collapse:
-  assert.equal(
-    matchesPriorQueuedBuildIntent(priorCalendar, {
-      explicitModules: [EVENTS, PLACES],
-      request: 'Build a Miami events calendar.',
-    }),
-    false,
-  );
-  assert.equal(
-    matchesPriorQueuedBuildIntent(priorCalendar, {
-      appId: 'app-existing123',
-      explicitModules: [EVENTS],
-      request: 'Build a Miami events calendar.',
-    }),
-    false,
-  );
 });
 
 test('describeAppBuildStatusForResume maps every BackgroundJobStatus exhaustively without misreporting waiting_configuration as building', () => {

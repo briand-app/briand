@@ -25,7 +25,7 @@ export type BackgroundJobStatus =
   | 'failed'
   | 'cancelled';
 
-export type AppPublicationState = 'not_requested' | 'pending' | 'held' | 'published' | 'failed';
+export type AppPublicationState = 'not_requested' | 'pending' | 'published' | 'failed';
 
 /** Where an app request should appear when its initiating view is reopened.
  * These references are for navigation. They confer no access to an app or job. */
@@ -105,8 +105,6 @@ export interface BackgroundJob {
     maxRepairs?: number;
     formatRepairs?: number;
     maxFormatRepairs?: number;
-    visualRepairs?: number;
-    maxVisualRepairs?: number;
     verification?: AppVerificationSummary;
     publicationState?: AppPublicationState;
   };

@@ -1188,14 +1188,6 @@ test('sample data mode (?demo=1) opens without wallet prompt, supports in-memory
   await expect(app.getByRole('status')).toHaveText('Task saved');
   await expect(app.locator('li')).toHaveCount(initialCount + 1);
   await expect(app.getByText('Keynote rehearsal')).toBeVisible();
-  const demoWrites = await page.evaluate(() => document.documentElement.dataset.briandDemoWrites);
-  expect(demoWrites).toBe('1');
-  const demoWriteLog = await page.evaluate(() =>
-    JSON.parse(document.documentElement.dataset.briandDemoWriteLog || '[]'),
-  );
-  expect(demoWriteLog).toHaveLength(1);
-  expect(demoWriteLog[0]).toMatchObject({ operation: 'create', path: 'task' });
-  expect(demoWriteLog[0].data.title).toBe('Keynote rehearsal');
 
   // Reloading ?demo=1 resets in-memory demo writes back to the clean sample dataset.
   await page.reload();

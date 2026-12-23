@@ -2,8 +2,7 @@ import { ROUTINE_CADENCES, ROUTINE_KINDS, type RoutineCadence, type RoutineKind 
 import { JobExecutionError } from '../../background-job-runner.js';
 import type { InferenceTool } from '../../inference.js';
 import { knownTimeZone } from '../../record-repair.js';
-import { requestedRoutineDelete, requestedRoutineSave } from '../intent.js';
-import { type ChatTurnContext, defineChatTool, userTurnText } from '../types.js';
+import { type ChatTurnContext, defineChatTool } from '../types.js';
 
 function buildRoutinesListTool(ctx: ChatTurnContext): InferenceTool {
   return defineChatTool(
@@ -89,16 +88,6 @@ function buildRoutineSaveTool(ctx: ChatTurnContext): InferenceTool {
         };
       }
       const routineId = typeof args.routineId === 'string' && args.routineId.trim() ? args.routineId.trim() : undefined;
-      if (!requestedRoutineSave(userTurnText(ctx), Boolean(routineId))) {
-        return {
-          result: {
-            status: 'no_routine_requested',
-            message: routineId
-              ? 'Only update, pause, or resume an existing routine when the user explicitly asks to change it; omit routineId to create a new routine, or answer directly if they only asked a question.'
-              : 'No new recurring routine was requested. Answer the user directly (or read existing briefings with routines_list) and ask for clarification before scheduling a routine.',
-          },
-        };
-      }
       const kind = (ROUTINE_KINDS as readonly string[]).includes(String(args.kind))
         ? (args.kind as RoutineKind)
         : 'briefing';
@@ -156,14 +145,6 @@ function buildRoutineDeleteTool(ctx: ChatTurnContext): InferenceTool {
           result: {
             status: 'routine_forbidden',
             message: 'Connected tools cannot delete scheduled routines.',
-          },
-        };
-      }
-      if (!requestedRoutineDelete(userTurnText(ctx))) {
-        return {
-          result: {
-            status: 'no_routine_requested',
-            message: 'Only delete a routine when the user explicitly asks to remove or cancel it.',
           },
         };
       }

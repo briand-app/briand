@@ -5,9 +5,9 @@ import {
   MAX_VOICE_DURATION_MS,
   startVoiceCapture,
   VoiceCaptureError,
+  type CapturedVoiceAudio,
   type VoiceCaptureSession,
 } from '../voice-capture';
-import { LiveSpeechTranscriber, type StreamTranscribeFn } from '../voice-pcm-stream';
 import { errorText } from '../error-text';
 import './voice-dictation.css';
 
@@ -16,8 +16,7 @@ export type VoiceDictationPhase = 'idle' | 'starting' | 'recording' | 'transcrib
 export interface VoiceDictationProps {
   enabled: boolean;
   disabled: boolean;
-  onTranscribe: StreamTranscribeFn;
-  onPartialTranscript?: (text: string) => void;
+  onTranscribe: (audio: CapturedVoiceAudio, signal: AbortSignal) => Promise<string>;
   onTranscript: (text: string) => void;
   onAutoSubmit?: (text: string) => void;
   onCancelTranscript?: () => void;
@@ -134,7 +133,6 @@ export function useVoiceDictation({
   enabled,
   disabled,
   onTranscribe,
-  onPartialTranscript,
   onTranscript,
   onAutoSubmit,
   onCancelTranscript,
@@ -143,11 +141,9 @@ export function useVoiceDictation({
   const [phase, setPhase] = useState<VoiceDictationPhase>('idle');
   const [elapsedMs, setElapsedMs] = useState(0);
   const [notice, setNotice] = useState('');
-  const [liveStreaming, setLiveStreaming] = useState(false);
   const supported = isVoiceCaptureSupported();
 
   const sessionRef = useRef<VoiceCaptureSession | null>(null);
-  const streamerRef = useRef<LiveSpeechTranscriber | null>(null);
   const abortRef = useRef<AbortController | null>(null);
   const levelRef = useRef(0);
   const startedAtRef = useRef(0);
@@ -155,14 +151,12 @@ export function useVoiceDictation({
   const startSeqRef = useRef(0);
   const mountedRef = useRef(true);
   const onTranscribeRef = useRef(onTranscribe);
-  const onPartialRef = useRef(onPartialTranscript);
   const onTranscriptRef = useRef(onTranscript);
   const onAutoSubmitRef = useRef(onAutoSubmit);
   const onCancelTranscriptRef = useRef(onCancelTranscript);
   const onBeforeStartRef = useRef(onBeforeStart);
 
   onTranscribeRef.current = onTranscribe;
-  onPartialRef.current = onPartialTranscript;
   onTranscriptRef.current = onTranscript;
   onAutoSubmitRef.current = onAutoSubmit;
   onCancelTranscriptRef.current = onCancelTranscript;
@@ -178,15 +172,10 @@ export function useVoiceDictation({
     const wasActive = phaseRef.current !== 'idle';
     sessionRef.current?.cancel();
     sessionRef.current = null;
-    streamerRef.current?.dispose();
-    streamerRef.current = null;
     abortRef.current?.abort();
     abortRef.current = null;
     levelRef.current = 0;
-    if (mountedRef.current) {
-      setLiveStreaming(false);
-      setElapsedMs(0);
-    }
+    if (mountedRef.current) setElapsedMs(0);
     if (wasActive) onCancelTranscriptRef.current?.();
     if (mountedRef.current) updatePhase('idle');
     else phaseRef.current = 'idle';
@@ -196,29 +185,17 @@ export function useVoiceDictation({
     async (options?: { autoSubmit?: boolean }) => {
       const activeSession = sessionRef.current;
       if (!activeSession || phaseRef.current !== 'recording') return;
-      const streamer = streamerRef.current;
       sessionRef.current = null;
-      streamerRef.current = null;
       levelRef.current = 0;
-      setLiveStreaming(false);
       updatePhase('transcribing');
 
       const controller = new AbortController();
       abortRef.current = controller;
 
       try {
-        let text = '';
-        if (streamer && activeSession.hasLivePcm() && streamer.hasAudio && streamer.hasSpeech) {
-          // Mic can release immediately; streamer flushes only any remaining unsent tail (~0-300 ms).
-          activeSession.cancel();
-          text = (await streamer.finalize(controller.signal)).trim();
-          streamer.dispose();
-        } else {
-          streamer?.dispose();
-          const captured = await activeSession.stop();
-          if (!mountedRef.current || controller.signal.aborted) return;
-          text = (await onTranscribeRef.current(captured, controller.signal, { replace: true })).trim();
-        }
+        const captured = await activeSession.stop();
+        if (!mountedRef.current || controller.signal.aborted) return;
+        const text = (await onTranscribeRef.current(captured, controller.signal)).trim();
         if (!mountedRef.current || controller.signal.aborted) return;
         if (!text) {
           onCancelTranscriptRef.current?.();
@@ -262,29 +239,11 @@ export function useVoiceDictation({
     setNotice('');
     onBeforeStartRef.current?.();
 
-    const streamer = new LiveSpeechTranscriber({
-      transcribe: (audio, signal, opts) => onTranscribeRef.current(audio, signal, opts),
-      onPartial: partial => {
-        if (!mountedRef.current || startSeqRef.current !== seq || currentPhase() !== 'recording') return;
-        onPartialRef.current?.(partial);
-      },
-    });
-    streamerRef.current = streamer;
-
     try {
       const session = await startVoiceCapture({
         maxDurationMs: MAX_VOICE_DURATION_MS,
         onLevel: level => {
           if (startSeqRef.current === seq) levelRef.current = level;
-        },
-        onPcm16k: (samples, isSpeech) => {
-          if (!mountedRef.current || startSeqRef.current !== seq || currentPhase() !== 'recording') return;
-          setLiveStreaming(true);
-          streamer.pushSamples(samples, isSpeech);
-        },
-        onVadTick: isSpeech => {
-          if (!mountedRef.current || startSeqRef.current !== seq || currentPhase() !== 'recording') return;
-          streamer.tick(isSpeech);
         },
         onSilencePause: () => {
           if (mountedRef.current && startSeqRef.current === seq && currentPhase() === 'recording') {
@@ -304,8 +263,6 @@ export function useVoiceDictation({
       });
       if (!mountedRef.current || startSeqRef.current !== seq || currentPhase() !== 'starting') {
         session.cancel();
-        streamer.dispose();
-        if (streamerRef.current === streamer) streamerRef.current = null;
         return;
       }
       sessionRef.current = session;
@@ -313,10 +270,7 @@ export function useVoiceDictation({
       setElapsedMs(0);
       updatePhase('recording');
     } catch (error) {
-      streamer.dispose();
-      if (streamerRef.current === streamer) streamerRef.current = null;
       if (!mountedRef.current || startSeqRef.current !== seq) return;
-      setLiveStreaming(false);
       setNotice(error instanceof VoiceCaptureError ? error.message : errorText(error));
       updatePhase('idle');
     }
@@ -351,13 +305,10 @@ export function useVoiceDictation({
       startSeqRef.current++;
       sessionRef.current?.cancel();
       sessionRef.current = null;
-      streamerRef.current?.dispose();
-      streamerRef.current = null;
       abortRef.current?.abort();
       abortRef.current = null;
       levelRef.current = 0;
       if (mountedRef.current) {
-        setLiveStreaming(false);
         setElapsedMs(0);
         updatePhase('idle');
       } else {
@@ -379,7 +330,6 @@ export function useVoiceDictation({
     phase,
     elapsedMs,
     notice,
-    liveStreaming,
     levelRef,
     start,
     finish,
@@ -406,14 +356,12 @@ export function VoiceDictationButton({ disabled, onStart }: { disabled: boolean;
 export function VoiceDictationBar({
   phase,
   elapsedMs,
-  liveStreaming,
   levelRef,
   onCancel,
   onFinish,
 }: {
   phase: Exclude<VoiceDictationPhase, 'idle'>;
   elapsedMs: number;
-  liveStreaming?: boolean;
   levelRef: React.MutableRefObject<number>;
   onCancel: () => void;
   onFinish: () => void;
@@ -426,7 +374,6 @@ export function VoiceDictationBar({
           <>
             <span className="voice-rec-dot" aria-hidden="true" />
             <VoiceWaveform levelRef={levelRef} active={true} />
-            {liveStreaming && <span className="voice-live-hint">Pause to send</span>}
             <span className={`voice-timer${nearLimit ? ' near-limit' : ''}`}>{formatClock(elapsedMs)}</span>
           </>
         ) : (

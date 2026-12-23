@@ -1,7 +1,6 @@
 export {
   ACT_CALL_RESERVE,
   ACT_ROUNDS,
-  DEFAULT_APP_VISUAL_QA_MODEL,
   InferenceError,
   InferenceToolError,
   RESEARCH_ROUNDS,

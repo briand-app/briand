@@ -176,12 +176,6 @@ export interface Memory {
   sourceMessageId?: string;
   pendingSync?: boolean;
 }
-export interface Activity {
-  id?: string;
-  label: string;
-  status?: string;
-  detail?: string;
-}
 export interface Run {
   id: string;
   traceId?: string;

@@ -144,10 +144,6 @@ test('Item 0: OAuth scope upgrade preserves lineage (apps, jobs, collections, id
           { id: 'desktop', completed: true },
           { id: 'mobile', completed: true },
         ],
-        requestedCheckIds: ['boot'],
-        executedCheckIds: ['boot'],
-        passedCheckIds: ['boot'],
-        failedChecks: [],
         timedOut: false,
       },
       manifest,
@@ -386,7 +382,7 @@ test('Item 0: OAuth scope upgrade preserves lineage (apps, jobs, collections, id
   }
 });
 
-test('Items 1, 2, 4, 6, 9, 11: permission discovery, ChatGPT mcp/www_authenticate, consent hardening, 2026-07-28 headers, Server Card, SKILL.md, and legacy URL retirement', async () => {
+test('Items 1, 2, 6, 9: permission discovery, ChatGPT mcp/www_authenticate, consent hardening, 2025-11-25 transport, Server Card, SKILL.md, and legacy URL retirement', async () => {
   const owner = 'did:example:interop-http-owner';
   const issuer = new OAuthIssuer({
     masterKey: 'interop-http-master-key-at-least-32-bytes',
@@ -561,70 +557,38 @@ test('Items 1, 2, 4, 6, 9, 11: permission discovery, ChatGPT mcp/www_authenticat
     assert.match(openaiWww, /error="insufficient_scope"/);
     assert.match(openaiWww, /scope="module:prepare"/);
 
-    // --- Item 4 & 11: base64 Mcp-Name, list freshness ttlMs, notification 202/400, strict 2026-07-28 headers ---
-    const b64Uri = `=?base64?${Buffer.from('briand://collections', 'utf8').toString('base64')}?=`;
-    const b64Read = await postMcpRpc<{ result: { ttlMs: number; cacheScope: string } }>(
+    // Standard 2025-11-25 requests (including briand-hooks-style _meta and extra headers) succeed cleanly
+    const resRead = await postMcpRpc<{ result: { contents: Array<{ uri: string }> } }>(
       baseUrl,
       stdTok.access_token,
       'resources/read',
-      { uri: 'briand://collections' },
-      { id: 4, stateless: true, mcpName: b64Uri },
+      {
+        uri: 'briand://collections',
+        _meta: {
+          'io.modelcontextprotocol/protocolVersion': '2025-11-25',
+          'io.modelcontextprotocol/clientCapabilities': {},
+        },
+      },
+      {
+        id: 4,
+        headers: {
+          'MCP-Protocol-Version': '2025-11-25',
+          'Mcp-Method': 'resources/read',
+          'Mcp-Name': 'briand://collections',
+        },
+      },
     );
-    assert.equal(b64Read.status, 200);
-    assert.equal(b64Read.body.result.cacheScope, 'private');
-    assert.ok(b64Read.body.result.ttlMs > 0);
+    assert.equal(resRead.status, 200);
+    assert.equal(resRead.body.result.contents[0]?.uri, 'briand://collections');
 
-    // Private list freshness (Item 11): 60_000 <= ttlMs <= 300_000
-    for (const listMethod of ['tools/list', 'prompts/list', 'resources/list', 'resources/templates/list']) {
-      const listRes = await postMcpRpc<{ result: { ttlMs: number; cacheScope: string } }>(
-        baseUrl,
-        stdTok.access_token,
-        listMethod,
-        {},
-        { id: `list-${listMethod}`, stateless: true },
-      );
-      assert.equal(listRes.status, 200);
-      assert.equal(listRes.body.result.cacheScope, 'private');
-      assert.ok(
-        listRes.body.result.ttlMs >= 60_000 && listRes.body.result.ttlMs <= 300_000,
-        `${listMethod} ttlMs (${listRes.body.result.ttlMs}) in [60s, 300s]`,
-      );
-    }
-
-    // Stateless notifications: 202 for accepted, 400 -32601 for unknown
     const notifOk = await postMcpRpc(
       baseUrl,
       stdTok.access_token,
       'notifications/cancelled',
       { requestId: 99 },
-      { id: null, headers: { 'MCP-Protocol-Version': '2026-07-28', 'Mcp-Method': 'notifications/cancelled' } },
+      { id: null, headers: { 'MCP-Protocol-Version': '2025-11-25' } },
     );
     assert.equal(notifOk.status, 202);
-    const notifBad = await postMcpRpc<{ error: { code: number } }>(
-      baseUrl,
-      stdTok.access_token,
-      'notifications/unknown',
-      {},
-      { id: null, headers: { 'MCP-Protocol-Version': '2026-07-28', 'Mcp-Method': 'notifications/unknown' } },
-    );
-    assert.equal(notifBad.status, 400);
-    assert.equal(notifBad.body.error.code, -32601);
-
-    // Stateless 2026-07-28 _meta requires modern HTTP headers uniformly (no legacy bridge exemption)
-    const missingHeadersReq = await postMcpRpc<{ error: { code: number } }>(
-      baseUrl,
-      stdTok.access_token,
-      'tools/list',
-      {
-        _meta: {
-          'io.modelcontextprotocol/protocolVersion': '2026-07-28',
-          'io.modelcontextprotocol/clientCapabilities': {},
-        },
-      },
-      { id: 'missing-headers-1' },
-    );
-    assert.equal(missingHeadersReq.status, 400);
-    assert.equal(missingHeadersReq.body.error.code, -32020);
 
     // --- Item 6: SKILL.md, SEP-2127 Server Card, Registry server.json ---
     const skillRes = await fetch(`${baseUrl}/mcp/skill/SKILL.md`);
@@ -653,7 +617,8 @@ test('Items 1, 2, 4, 6, 9, 11: permission discovery, ChatGPT mcp/www_authenticat
       assert.ok(card.version && card.description);
       assert.equal(card.remotes[0]?.type, 'streamable-http');
       assert.equal(card.remotes[0]?.url, `${baseUrl}/mcp`);
-      assert.ok(card.remotes[0]?.supportedProtocolVersions.includes('2026-07-28'));
+      assert.ok(card.remotes[0]?.supportedProtocolVersions.includes('2025-11-25'));
+      assert.equal(card.remotes[0]?.supportedProtocolVersions.includes('2026-07-28'), false);
     }
 
     const serverJson = JSON.parse(readFileSync(join(REPO_ROOT, 'server.json'), 'utf8')) as {
@@ -666,13 +631,15 @@ test('Items 1, 2, 4, 6, 9, 11: permission discovery, ChatGPT mcp/www_authenticat
     assert.equal(serverJson.remotes[0]?.type, 'streamable-http');
     assert.equal(serverJson.remotes[0]?.url, 'https://api.briand.app/mcp');
 
-    // --- Item 9: Legacy /mcp/c/:connectorToken* endpoints & pre-signed authorize are retired ---
+    // --- Item 9: Legacy /mcp/c/:connectorToken*, OpenAPI REST, and .mcpb endpoints are retired ---
     const legacyTok = stdTok.access_token;
     for (const [method, url] of [
       ['POST', `${baseUrl}/mcp/c/${encodeURIComponent(legacyTok)}`],
       ['GET', `${baseUrl}/mcp/c/${encodeURIComponent(legacyTok)}/openapi.json`],
       ['POST', `${baseUrl}/mcp/c/${encodeURIComponent(legacyTok)}/tools/memory_recall`],
       ['GET', `${baseUrl}/mcp/c/${encodeURIComponent(legacyTok)}/briand.mcpb`],
+      ['GET', `${baseUrl}/mcp/briand.mcpb`],
+      ['POST', `${baseUrl}/mcp/tools/memory_recall`],
     ] as const) {
       const legacyRes = await fetch(url, {
         method,
@@ -680,6 +647,11 @@ test('Items 1, 2, 4, 6, 9, 11: permission discovery, ChatGPT mcp/www_authenticat
       });
       assert.equal(legacyRes.status, 404, `retired legacy route ${method} ${url} returns 404`);
     }
+    const openApiRes = await fetch(`${baseUrl}/openapi.json`);
+    assert.ok(
+      openApiRes.status === 404 || !(openApiRes.headers.get('content-type') ?? '').includes('application/json'),
+      'retired /openapi.json no longer serves an OpenAPI JSON document',
+    );
     const legacyAuthzRes = await fetch(
       `${baseUrl}/oauth/authorize?response_type=code&client_id=${encodeURIComponent(loopbackReg.client_id)}&redirect_uri=${encodeURIComponent('http://127.0.0.1:4321/callback')}&code_challenge=${'c'.repeat(43)}&code_challenge_method=S256&resource=${encodeURIComponent(`${baseUrl}/mcp/c/${legacyTok}`)}&scope=memory:read`,
       { headers: { Accept: 'application/json' }, redirect: 'manual' },
@@ -693,178 +665,138 @@ test('Items 1, 2, 4, 6, 9, 11: permission discovery, ChatGPT mcp/www_authenticat
   }
 });
 
-test('Items 3 & 8: schema/validator/handler 3-way boundary agreement, OpenAPI distinct read response schemas, and parameter/tool descriptions', async () => {
-  const issuer = new OAuthIssuer({ masterKey: 'item3-8-issuer-secret-at-least-32-bytes' });
-  const app = createApp({
-    origin: 'http://127.0.0.1:5173',
-    auth: new InferenceAuth({ audience: 'http://127.0.0.1:5173' }),
-    oauthIssuer: issuer,
-    inference: createMcpFixtureInference(),
-  });
-  const { server: http, baseUrl, close: closeServer } = await startHttpServer(app);
-
-  try {
-    // Boundary assertions: schema validator and validateMcpToolArguments agree on every tool row from Item 3
-    const boundaryCases: Array<{ tool: string; valid: Record<string, unknown>; invalid: Record<string, unknown> }> = [
-      {
-        tool: 'memory_recall',
-        valid: { query: 'a'.repeat(1000), mode: 'search', limit: 20 },
-        invalid: { query: 'x', limit: 21 },
+test('Items 3 & 8: schema/validator/handler 3-way boundary agreement and parameter/tool descriptions', async () => {
+  // Boundary assertions: schema validator and validateMcpToolArguments agree on every tool row from Item 3
+  const boundaryCases: Array<{ tool: string; valid: Record<string, unknown>; invalid: Record<string, unknown> }> = [
+    {
+      tool: 'memory_recall',
+      valid: { query: 'a'.repeat(1000), mode: 'search', limit: 20 },
+      invalid: { query: 'x', limit: 21 },
+    },
+    { tool: 'session_search', valid: { query: 'q'.repeat(500), limit: 20 }, invalid: { query: 'q'.repeat(501) } },
+    { tool: 'session_search', valid: { query: 'hi', limit: 20 }, invalid: { query: 'hi', limit: 21 } },
+    {
+      tool: 'memory_propose',
+      valid: {
+        content: 'My favorite coffee is espresso.',
+        idempotencyKey: 'k'.repeat(240),
+        conversationExternalId: 'c'.repeat(160),
+        evidence: [{ conversationId: 'c1', excerpt: 'espresso' }],
       },
-      { tool: 'session_search', valid: { query: 'q'.repeat(500), limit: 20 }, invalid: { query: 'q'.repeat(501) } },
-      { tool: 'session_search', valid: { query: 'hi', limit: 20 }, invalid: { query: 'hi', limit: 21 } },
-      {
-        tool: 'memory_propose',
-        valid: {
-          content: 'My favorite coffee is espresso.',
-          idempotencyKey: 'k'.repeat(240),
-          conversationExternalId: 'c'.repeat(160),
-          evidence: [{ conversationId: 'c1', excerpt: 'espresso' }],
-        },
-        invalid: { content: 'My favorite coffee is espresso.', idempotencyKey: 'k'.repeat(241) },
+      invalid: { content: 'My favorite coffee is espresso.', idempotencyKey: 'k'.repeat(241) },
+    },
+    {
+      tool: 'protocol_list',
+      valid: { query: 'p'.repeat(200), module: 'm'.repeat(1024) },
+      invalid: { query: 'p'.repeat(201) },
+    },
+    {
+      tool: 'record_search',
+      valid: { protocol: 'u'.repeat(1024), recordId: 'r'.repeat(256) },
+      invalid: { protocol: 'u'.repeat(1024), recordId: 'r'.repeat(257) },
+    },
+    {
+      tool: 'record_prepare',
+      valid: { items: [{ protocol: BILLS_URI, data: { payee: 'A' } }], idempotencyKey: 'i'.repeat(240) },
+      invalid: { items: [{ protocol: BILLS_URI, data: { payee: 'A' } }], idempotencyKey: 'i'.repeat(241) },
+    },
+    {
+      tool: 'module_install',
+      valid: { protocol: 'u'.repeat(1024), idempotencyKey: 'i'.repeat(240) },
+      invalid: { protocol: 'u'.repeat(1025), idempotencyKey: 'i' },
+    },
+    { tool: 'job_status', valid: { jobId: 'j'.repeat(200) }, invalid: { jobId: 'j'.repeat(201) } },
+    {
+      tool: 'conversation_sync',
+      valid: {
+        title: 't'.repeat(140),
+        externalId: 'e'.repeat(160),
+        idempotencyKey: 'k'.repeat(240),
+        messages: [{ role: 'user', content: 'hi' }],
       },
-      {
-        tool: 'protocol_list',
-        valid: { query: 'p'.repeat(200), module: 'm'.repeat(1024) },
-        invalid: { query: 'p'.repeat(201) },
-      },
-      {
-        tool: 'record_search',
-        valid: { protocol: 'u'.repeat(1024), recordId: 'r'.repeat(256) },
-        invalid: { protocol: 'u'.repeat(1024), recordId: 'r'.repeat(257) },
-      },
-      {
-        tool: 'record_prepare',
-        valid: { items: [{ protocol: BILLS_URI, data: { payee: 'A' } }], idempotencyKey: 'i'.repeat(240) },
-        invalid: { items: [{ protocol: BILLS_URI, data: { payee: 'A' } }], idempotencyKey: 'i'.repeat(241) },
-      },
-      {
-        tool: 'module_install',
-        valid: { protocol: 'u'.repeat(1024), idempotencyKey: 'i'.repeat(240) },
-        invalid: { protocol: 'u'.repeat(1025), idempotencyKey: 'i' },
-      },
-      { tool: 'job_status', valid: { jobId: 'j'.repeat(200) }, invalid: { jobId: 'j'.repeat(201) } },
-      {
-        tool: 'conversation_sync',
-        valid: {
-          title: 't'.repeat(140),
-          externalId: 'e'.repeat(160),
-          idempotencyKey: 'k'.repeat(240),
-          messages: [{ role: 'user', content: 'hi' }],
-        },
-        invalid: { messages: [{ role: 'user', content: 'hi' }] },
-      },
-      { tool: 'search', valid: { query: 's'.repeat(500) }, invalid: { query: 's'.repeat(501) } },
-      { tool: 'fetch', valid: { id: 'f'.repeat(1024) }, invalid: { id: 'f'.repeat(1025) } },
-    ];
-    for (const c of boundaryCases) {
-      const ajvValidate = getToolSchemaValidator(c.tool)!;
-      assert.equal(Boolean(ajvValidate(c.valid)), true, `${c.tool} Ajv accepts valid boundary`);
-      assert.equal(validateMcpToolArguments(c.tool, c.valid).ok, true, `${c.tool} validator accepts valid boundary`);
-      assert.equal(Boolean(ajvValidate(c.invalid)), false, `${c.tool} Ajv rejects invalid boundary`);
-      assert.equal(
-        validateMcpToolArguments(c.tool, c.invalid).ok,
-        false,
-        `${c.tool} validator rejects invalid boundary`,
-      );
-    }
-
-    // Plugin hook's memory_propose payload validates against advertised schema
-    const proposeValidator = getToolSchemaValidator('memory_propose')!;
-    const pluginMod = await import(join(REPO_ROOT, 'plugins/claude-code/scripts/briand-hooks.mjs'));
-    const hookStateDir = mkdtempSync(join(tmpdir(), 'briand-interop-hook-'));
-    let capturedHookArgs: Record<string, unknown> | undefined;
-    try {
-      await pluginMod.runHookFromPayload(
-        'PreCompact',
-        {
-          session_id: 'sess-hook-schema-check-' + 'x'.repeat(140),
-          transcriptText: 'User: Decision: Always validate MCP hook payloads against the advertised JSON Schema.',
-        },
-        {
-          stateDir: hookStateDir,
-          forceEnabled: true,
-          auth: {
-            mcpUrl: 'https://api.briand.app/mcp',
-            clientId: 'interop-hook-client',
-            authEpoch: 'epoch-interop-hook',
-            accessToken: 'fake-token',
-            ownerDid: 'did:example:interop-hook-owner',
-            connectorEntryId: 'conn-interop-hook',
-            grantGeneration: 1,
-            scope: 'memory:read memory:propose offline_access',
-          },
-          callTool: async (name: string, args: Record<string, unknown>) => {
-            if (name === 'memory_propose') capturedHookArgs = args;
-            return { stagedCount: 1, results: [{ deduplicated: false }] };
-          },
-        },
-      );
-    } finally {
-      rmSync(hookStateDir, { recursive: true, force: true });
-    }
-    assert.ok(capturedHookArgs, 'plugin hook issued memory_propose');
-    assert.equal(
-      Boolean(proposeValidator(capturedHookArgs)),
-      true,
-      'hook memory_propose args validate cleanly against advertised schema',
-    );
-
-    // OpenAPI read tools with outputSchema (search, fetch) emit their own response schemas, NOT JobStatusResponse
-    const spec = (await (await fetch(`${baseUrl}/openapi.json`)).json()) as {
-      paths: Record<
-        string,
-        {
-          post?: {
-            responses?: { '200'?: { content?: { 'application/json'?: { schema?: Record<string, unknown> } } } };
-          };
-        }
-      >;
-    };
-    const searchResp = spec.paths['/tools/search']?.post?.responses?.['200']?.content?.['application/json']?.schema;
-    const fetchResp = spec.paths['/tools/fetch']?.post?.responses?.['200']?.content?.['application/json']?.schema;
-    const prepareResp =
-      spec.paths['/tools/record_prepare']?.post?.responses?.['200']?.content?.['application/json']?.schema;
-    assert.equal((searchResp as { $ref?: string })?.$ref, undefined, 'search does not map to JobStatusResponse');
-    assert.ok((searchResp as { properties?: Record<string, unknown> })?.properties?.results);
-    assert.equal((fetchResp as { $ref?: string })?.$ref, undefined, 'fetch does not map to JobStatusResponse');
-    assert.ok((fetchResp as { properties?: Record<string, unknown> })?.properties?.text);
-    assert.equal((prepareResp as { $ref?: string })?.$ref, '#/components/schemas/JobStatusResponse');
-
-    // Item 8: Every canonical tool has a "use this" clause and every required parameter has a description
-    assert.equal(MEMORY_MCP_TOOLS.length, CANONICAL_MCP_TOOL_NAMES.length);
-    for (const tool of MEMORY_MCP_TOOLS) {
-      assert.match(tool.description, /use this/i, `${tool.name} description includes a "use this" clause`);
-    }
-    const checkParamDesc = (tool: string, path: string[], pattern?: RegExp) => {
-      let cur: unknown = MCP_TOOL_INPUT_SCHEMAS[tool];
-      for (const seg of path) cur = (cur as Record<string, unknown>)?.[seg];
-      const desc = (cur as { description?: string } | undefined)?.description ?? '';
-      assert.ok(desc.trim().length > 10, `${tool}.${path.join('.')} has a parameter description`);
-      if (pattern) assert.match(desc, pattern, `${tool}.${path.join('.')} description matches ${pattern}`);
-    };
-    checkParamDesc('memory_recall', ['properties', 'mode']);
-    checkParamDesc('memory_recall', ['properties', 'kinds']);
-    checkParamDesc('memory_propose', ['properties', 'slotKey']);
-    checkParamDesc('memory_propose', ['properties', 'supersedesId']);
-    checkParamDesc('memory_propose', ['properties', 'expectedVersion']);
-    checkParamDesc('protocol_list', ['properties', 'includeDirectory']);
-    checkParamDesc('protocol_list', ['properties', 'module'], /module URI/i);
-    checkParamDesc('record_search', ['properties', 'protocol'], /protocol_list/i);
-    checkParamDesc('record_search', ['properties', 'parentContextId']);
-    checkParamDesc('record_prepare', ['properties', 'sourceText']);
-    checkParamDesc('record_prepare', ['properties', 'timeZone']);
-    checkParamDesc('record_prepare', ['properties', 'items', 'items', 'properties', 'protocol'], /protocol_list/i);
-    checkParamDesc('record_prepare', ['properties', 'items', 'items', 'properties', 'expectedVersion']);
-    checkParamDesc('record_prepare', ['properties', 'items', 'items', 'properties', 'parentContextId']);
-    checkParamDesc('record_prepare', ['properties', 'items', 'items', 'properties', 'fileRequests']);
-    checkParamDesc('module_install', ['properties', 'protocol'], /protocol_list/i);
-    checkParamDesc('app_build', ['properties', 'modules'], /protocol_list/i);
-  } finally {
-    http.closeAllConnections();
-    await closeServer();
-    issuer.close();
+      invalid: { messages: [{ role: 'user', content: 'hi' }] },
+    },
+    { tool: 'search', valid: { query: 's'.repeat(500) }, invalid: { query: 's'.repeat(501) } },
+    { tool: 'fetch', valid: { id: 'f'.repeat(1024) }, invalid: { id: 'f'.repeat(1025) } },
+  ];
+  for (const c of boundaryCases) {
+    const ajvValidate = getToolSchemaValidator(c.tool)!;
+    assert.equal(Boolean(ajvValidate(c.valid)), true, `${c.tool} Ajv accepts valid boundary`);
+    assert.equal(validateMcpToolArguments(c.tool, c.valid).ok, true, `${c.tool} validator accepts valid boundary`);
+    assert.equal(Boolean(ajvValidate(c.invalid)), false, `${c.tool} Ajv rejects invalid boundary`);
+    assert.equal(validateMcpToolArguments(c.tool, c.invalid).ok, false, `${c.tool} validator rejects invalid boundary`);
   }
+
+  // Plugin hook's memory_propose payload validates against advertised schema
+  const proposeValidator = getToolSchemaValidator('memory_propose')!;
+  const pluginMod = await import(join(REPO_ROOT, 'plugins/claude-code/scripts/briand-hooks.mjs'));
+  const hookStateDir = mkdtempSync(join(tmpdir(), 'briand-interop-hook-'));
+  let capturedHookArgs: Record<string, unknown> | undefined;
+  try {
+    await pluginMod.runHookFromPayload(
+      'PreCompact',
+      {
+        session_id: 'sess-hook-schema-check-' + 'x'.repeat(140),
+        transcriptText: 'User: Decision: Always validate MCP hook payloads against the advertised JSON Schema.',
+      },
+      {
+        stateDir: hookStateDir,
+        forceEnabled: true,
+        auth: {
+          mcpUrl: 'https://api.briand.app/mcp',
+          clientId: 'interop-hook-client',
+          authEpoch: 'epoch-interop-hook',
+          accessToken: 'fake-token',
+          ownerDid: 'did:example:interop-hook-owner',
+          connectorEntryId: 'conn-interop-hook',
+          grantGeneration: 1,
+          scope: 'memory:read memory:propose offline_access',
+        },
+        callTool: async (name: string, args: Record<string, unknown>) => {
+          if (name === 'memory_propose') capturedHookArgs = args;
+          return { stagedCount: 1, results: [{ deduplicated: false }] };
+        },
+      },
+    );
+  } finally {
+    rmSync(hookStateDir, { recursive: true, force: true });
+  }
+  assert.ok(capturedHookArgs, 'plugin hook issued memory_propose');
+  assert.equal(
+    Boolean(proposeValidator(capturedHookArgs)),
+    true,
+    'hook memory_propose args validate cleanly against advertised schema',
+  );
+
+  // Item 8: Every canonical tool has a "use this" clause and every required parameter has a description
+  assert.equal(MEMORY_MCP_TOOLS.length, CANONICAL_MCP_TOOL_NAMES.length);
+  for (const tool of MEMORY_MCP_TOOLS) {
+    assert.match(tool.description, /use this/i, `${tool.name} description includes a "use this" clause`);
+  }
+  const checkParamDesc = (tool: string, path: string[], pattern?: RegExp) => {
+    let cur: unknown = MCP_TOOL_INPUT_SCHEMAS[tool];
+    for (const seg of path) cur = (cur as Record<string, unknown>)?.[seg];
+    const desc = (cur as { description?: string } | undefined)?.description ?? '';
+    assert.ok(desc.trim().length > 10, `${tool}.${path.join('.')} has a parameter description`);
+    if (pattern) assert.match(desc, pattern, `${tool}.${path.join('.')} description matches ${pattern}`);
+  };
+  checkParamDesc('memory_recall', ['properties', 'mode']);
+  checkParamDesc('memory_recall', ['properties', 'kinds']);
+  checkParamDesc('memory_propose', ['properties', 'slotKey']);
+  checkParamDesc('memory_propose', ['properties', 'supersedesId']);
+  checkParamDesc('memory_propose', ['properties', 'expectedVersion']);
+  checkParamDesc('protocol_list', ['properties', 'includeDirectory']);
+  checkParamDesc('protocol_list', ['properties', 'module'], /module URI/i);
+  checkParamDesc('record_search', ['properties', 'protocol'], /protocol_list/i);
+  checkParamDesc('record_search', ['properties', 'parentContextId']);
+  checkParamDesc('record_prepare', ['properties', 'sourceText']);
+  checkParamDesc('record_prepare', ['properties', 'timeZone']);
+  checkParamDesc('record_prepare', ['properties', 'items', 'items', 'properties', 'protocol'], /protocol_list/i);
+  checkParamDesc('record_prepare', ['properties', 'items', 'items', 'properties', 'expectedVersion']);
+  checkParamDesc('record_prepare', ['properties', 'items', 'items', 'properties', 'parentContextId']);
+  checkParamDesc('record_prepare', ['properties', 'items', 'items', 'properties', 'fileRequests']);
+  checkParamDesc('module_install', ['properties', 'protocol'], /protocol_list/i);
+  checkParamDesc('app_build', ['properties', 'modules'], /protocol_list/i);
 });
 
 test('Item 5: search and fetch return absolute citation URLs, filter by read scope, do exact memory-by-id lookup, and refuse revoked collection IDs', async () => {

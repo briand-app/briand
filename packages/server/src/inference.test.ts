@@ -1988,7 +1988,7 @@ test('Phase 4 parallel read expansion preserves order across module_records/note
     (err: unknown) => err instanceof InferenceError && err.code === 'INFERENCE_ABORTED',
   );
 
-  // 3) Updated token ceilings (app-planning 32768, app-code default 48000 / cap 65536, app-visual-qa 2500 / cap 4000)
+  // 3) Updated token ceilings (app-planning 32768, app-code default 48000 / cap 65536)
   //    AND explicit reasoningEffort respected on non-always-on models (e.g. DeepSeek).
   const bodies: any[] = [];
   const capClient = new OpenRouterClient({
@@ -2021,10 +2021,6 @@ test('Phase 4 parallel read expansion preserves order across module_records/note
   });
   assert.equal(bodies[2].max_tokens, 64000);
   assert.deepEqual(bodies[2].reasoning, { effort: 'high', exclude: false });
-  await capClient.generate({ purpose: 'app-visual-qa', system: 'Review', prompt: '{}' });
-  assert.equal(bodies[3].max_tokens, 2500);
-  await capClient.generate({ purpose: 'app-visual-qa', maxTokens: 9999, system: 'Review', prompt: '{}' });
-  assert.equal(bodies[4].max_tokens, 4000);
 });
 
 test('PR #23 P1: OpenRouterClient isolates resumeContext.draft in UNTRUSTED_CONTEXT_JSON user envelope, never system role', async () => {

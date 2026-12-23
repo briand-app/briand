@@ -1,4 +1,4 @@
-import type { Enbox, MaterializedRecord, Record as DwnRecord } from '@enbox/api';
+import type { MaterializedRecord, Record as DwnRecord } from '@enbox/api';
 import { ProfileModule, type ProfileData } from '@enbox/modules';
 import { ownerDidHash } from '@briand/shared/capability-contract';
 import { isPlaceholderDisplayName } from '@briand/shared/profile-identity';
@@ -52,21 +52,6 @@ export type ProfileSaveInput = {
   heroFile?: File | Blob | null;
   links?: ProfileLinkItem[];
   removedLinkIds?: string[];
-};
-
-export type ProfileStoreAdapters = {
-  localAccess?: (ownerDid: string) => Promise<Enbox>;
-  writeAccess?: (ownerDid: string) => Promise<Enbox>;
-  memories?: (ownerDid: string) => Promise<Memory[]>;
-  createMemory?: (data: Record<string, unknown>, ownerDid: string) => Promise<Memory>;
-  supersedeMemory?: (
-    predecessorId: string,
-    nextData: Record<string, unknown>,
-    ownerDid: string,
-  ) => Promise<{ created: Memory }>;
-  hideMemory?: (id: string, ownerDid: string) => Promise<Memory>;
-  flushPending?: (ownerDid: string) => Promise<unknown>;
-  buildProvenance?: (ownerDid: string) => Promise<Record<string, unknown>>;
 };
 
 /**
@@ -458,21 +443,9 @@ function buildUserProfile(
 }
 
 export class BrowserProfileService {
-  constructor(private readonly adapters: ProfileStoreAdapters = {}) {}
-
-  private async accessLocal(ownerDid: string): Promise<Enbox> {
-    return this.adapters.localAccess ? this.adapters.localAccess(ownerDid) : browserData.localAccess(ownerDid);
-  }
-
-  private async accessWrite(ownerDid: string): Promise<Enbox> {
-    return this.adapters.writeAccess ? this.adapters.writeAccess(ownerDid) : browserData.access(ownerDid);
-  }
-
   private async readRealName(ownerDid: string): Promise<string> {
     try {
-      const memories = this.adapters.memories
-        ? await this.adapters.memories(ownerDid)
-        : await browserData.memories(ownerDid);
+      const memories = await browserData.memories(ownerDid);
       return extractRealNameFromMemory(memories.find(item => item.slotKey === REAL_NAME_SLOT_KEY)?.content);
     } catch {
       return '';
@@ -490,13 +463,13 @@ export class BrowserProfileService {
     const closers: Array<() => void | Promise<void>> = [];
     let emitSeq = 0;
 
-    void this.accessLocal(ownerDid)
+    void browserData
+      .localAccess(ownerDid)
       .then(async api => {
         if (controller.signal.aborted || !api || api.connectedDid !== ownerDid) return;
         const typed = api.using(ProfileModule);
         if (typeof typed.records?.observe !== 'function') {
-          const loaded = await this.load(ownerDid);
-          if (!controller.signal.aborted) onState({ profile: loaded, current: loaded !== null });
+          onState({ profile: null, current: false });
           return;
         }
 
@@ -613,50 +586,13 @@ export class BrowserProfileService {
     };
   }
 
-  async load(ownerDid: string): Promise<UserProfile | null> {
-    const api = await this.accessLocal(ownerDid);
-    if (
-      !api ||
-      typeof (api as unknown as { dwn?: { records?: { query?: unknown } } }).dwn?.records?.query !== 'function'
-    ) {
-      return null;
-    }
-    if (api.connectedDid !== ownerDid) return null;
-    const typed = api.using(ProfileModule);
-
-    try {
-      const [profilePage, realName] = await Promise.all([
-        typed.records.query('profile', {
-          materialize: PROFILE_MATERIALIZATION,
-          pagination: { limit: 1 },
-        }),
-        this.readRealName(ownerDid),
-      ]);
-
-      const root = profilePage.records[0] as unknown as MaterializedProfileEntry | undefined;
-      const linksPage = root?.record.contextId
-        ? await typed.records
-            .query('profile/link', {
-              within: root.record.contextId,
-              materialize: true,
-              pagination: { limit: 50 },
-            })
-            .catch(() => ({ records: [] }))
-        : { records: [] };
-
-      return buildUserProfile(root, linksPage.records as unknown as MaterializedLinkEntry[], realName);
-    } catch {
-      return null;
-    }
-  }
-
   async save(ownerDid: string, input: ProfileSaveInput, current?: UserProfile | null): Promise<UserProfile> {
     const validated = validateProfileInput(input);
     if (!validated.valid) {
       throw new Error(validated.error);
     }
     const { profileData, links, realName } = validated;
-    const api = await this.accessWrite(ownerDid);
+    const api = await browserData.access(ownerDid);
     if (api.connectedDid !== ownerDid) {
       throw new Error('The connected wallet changed.');
     }
@@ -779,18 +715,12 @@ export class BrowserProfileService {
 
     let savedRealName = current?.realName ?? '';
     if (input.realName !== undefined && realName !== savedRealName) {
-      const existingMemories = this.adapters.memories
-        ? await this.adapters.memories(ownerDid)
-        : await browserData.memories(ownerDid).catch(() => [] as Memory[]);
+      const existingMemories = await browserData.memories(ownerDid).catch(() => [] as Memory[]);
       const existingRealNameMem = existingMemories.find(item => item.slotKey === REAL_NAME_SLOT_KEY);
       if (realName) {
         const content = `${REAL_NAME_PREFIX}${realName}`;
         if (existingRealNameMem) {
-          const doSupersede =
-            this.adapters.supersedeMemory ??
-            ((id, next, owner) =>
-              browserData.supersedeMemory(id, next as Parameters<typeof browserData.supersedeMemory>[1], owner));
-          await doSupersede(
+          await browserData.supersedeMemory(
             existingRealNameMem.id,
             {
               content,
@@ -803,14 +733,9 @@ export class BrowserProfileService {
           );
         } else {
           const ts = new Date().toISOString();
-          const provenance = this.adapters.buildProvenance
-            ? await this.adapters.buildProvenance(ownerDid)
-            : await browserData.buildBrowserProvenance(ownerDid, 'user');
-          const doCreate =
-            this.adapters.createMemory ??
-            ((data, owner) =>
-              browserData.createDurable('memory', data as Parameters<typeof browserData.createDurable>[1], owner));
-          await doCreate(
+          const provenance = await browserData.buildBrowserProvenance(ownerDid, 'user');
+          await browserData.createDurable(
+            'memory',
             {
               content,
               category: 'profile',
@@ -828,12 +753,10 @@ export class BrowserProfileService {
         }
         savedRealName = realName;
       } else if (existingRealNameMem) {
-        const doHide = this.adapters.hideMemory ?? ((id, owner) => browserData.hideMemory(id, owner));
-        await doHide(existingRealNameMem.id, ownerDid);
+        await browserData.hideMemory(existingRealNameMem.id, ownerDid);
         savedRealName = '';
       }
-      const doFlush = this.adapters.flushPending ?? (owner => browserData.flushPending(owner));
-      void doFlush(ownerDid).catch(() => {});
+      void browserData.flushPending(ownerDid).catch(() => {});
     }
 
     await markProfileOnboardingSeen(ownerDid);

@@ -4,11 +4,11 @@ import test from 'node:test';
 import { mkdir, mkdtemp, rm, writeFile } from 'node:fs/promises';
 import { tmpdir } from 'node:os';
 import { join } from 'node:path';
-import { sanitizeAppVerificationChecks, type AppBuildPackage } from '@briand/shared/app-artifacts';
+import type { AppBuildPackage } from '@briand/shared/app-artifacts';
 import { findModule, moduleFingerprintSource } from '@briand/shared/module-directory';
 import { protocolPaths } from '@briand/shared/record-schema';
 import { MicroAppArtifactStore, MicroAppBuildError } from './microapp-artifacts.js';
-import { extractFixtureDisplayTokens } from './microapps/intent-checks/index.js';
+import { extractFixtureDisplayTokens } from './microapps/screenshots/snapshot.js';
 import {
   captureAppPreviewsWithReport,
   closeWithTimeout,
@@ -357,84 +357,7 @@ export default function App() {
   }
 });
 
-test('sanitizeAppVerificationChecks clamps limits, deduplicates IDs, and extractFixtureDisplayTokens filters non-display fields', () => {
-  const checks = sanitizeAppVerificationChecks([
-    {
-      id: 'Add Item!!',
-      description: 'Create a new holding',
-      steps: [
-        { action: 'click', target: 'Add Holding', role: 'button' },
-        { action: 'fill', target: 'Shares', value: 12.5 },
-        { action: 'invalid', target: 'Ignored' },
-        { action: 'select', target: 'Status', value: 'watching' },
-        { action: 'toggle', target: 'Active' },
-      ],
-      expect: [
-        { kind: 'text_visible', text: 'NVDA' },
-        { kind: 'map_markers', minCount: 99 },
-        { kind: 'no_alert_error' },
-      ],
-    },
-    {
-      id: 'add-item',
-      description: 'Duplicate id gets deduplicated',
-      steps: [],
-      expect: [{ kind: 'dom_changed' }],
-    },
-    {
-      id: 'missing-expect',
-      description: 'Dropped when no valid expectations exist',
-      steps: [{ action: 'click', target: 'Anything' }],
-      expect: [{ kind: 'unknown' }],
-    },
-    { id: 'c3', description: 'Check 3', steps: [], expect: [{ kind: 'no_alert_error' }] },
-    { id: 'c4', description: 'Check 4', steps: [], expect: [{ kind: 'no_alert_error' }] },
-    { id: 'c5-dropped', description: 'Check 5 exceeds cap', steps: [], expect: [{ kind: 'no_alert_error' }] },
-  ]);
-
-  assert.equal(checks.length, 4);
-  assert.equal(checks[0]?.id, 'add-item');
-  assert.equal(checks[0]?.steps.length, 4);
-  assert.deepEqual(checks[0]?.steps[1], { action: 'fill', target: 'Shares', value: '12.5' });
-  assert.deepEqual(checks[0]?.expect[1], { kind: 'map_markers', minCount: 20 });
-  assert.equal(checks[1]?.id, 'add-item-2');
-
-  const isolatedChecks = sanitizeAppVerificationChecks([
-    {
-      id: 'create_task',
-      description: 'Create a task',
-      steps: [
-        { action: 'click', target: 'Add task', role: 'button' },
-        { action: 'fill', target: 'Title', value: 'Confirm venue setup' },
-        { action: 'click', target: 'Save task', role: 'button' },
-      ],
-      expect: [{ kind: 'text_visible', text: 'Confirm venue setup' }],
-    },
-    {
-      id: 'depends_on_create_task',
-      description: 'Impossible check targeting record created in earlier check',
-      steps: [
-        { action: 'click', target: 'Confirm venue setup', role: 'link' },
-        { action: 'fill', target: 'Checklist item', value: 'Collect badges' },
-      ],
-      expect: [{ kind: 'text_visible', text: 'Collect badges' }],
-    },
-    {
-      id: 'self_contained_create_and_open',
-      description: 'Valid check clicking a title created in the SAME check',
-      steps: [
-        { action: 'fill', target: 'Title', value: 'Confirm venue setup' },
-        { action: 'click', target: 'Save task', role: 'button' },
-        { action: 'click', target: 'Confirm venue setup', role: 'link' },
-      ],
-      expect: [{ kind: 'no_alert_error' }],
-    },
-  ]);
-  assert.deepEqual(
-    isolatedChecks.map(c => c.id),
-    ['create_task', 'self_contained_create_and_open'],
-  );
-
+test('extractFixtureDisplayTokens filters non-display fields', () => {
   const extracted = extractFixtureDisplayTokens({
     'https://enbox.id/modules/events/v1#event': [
       {
@@ -455,8 +378,8 @@ test('sanitizeAppVerificationChecks clamps limits, deduplicates IDs, and extract
   assert.ok(!extracted.tokens.some(token => token.includes('2026-06-10') || token.includes('https://')));
 });
 
-test('MicroAppArtifactStore executes app-specific intent checks (map pins, filter, demo write + Ajv validation) and rejects empty maps, missing demo data, or broken forms', async () => {
-  const baseDir = await mkdtemp(join(tmpdir(), 'briand-intent-checks-'));
+test('MicroAppArtifactStore captures interactive map/tab previews and rejects empty maps or missing demo data', async () => {
+  const baseDir = await mkdtemp(join(tmpdir(), 'briand-structural-checks-'));
   try {
     const store = new MicroAppArtifactStore({
       rootDir: join(baseDir, 'shots'),
@@ -471,38 +394,7 @@ test('MicroAppArtifactStore executes app-specific intent checks (map pins, filte
 
     const interactivePkg: AppBuildPackage = {
       ...base,
-      manifest: { ...base.manifest, appId: 'app-intent-passing', bindings: writableBindings },
-      verificationChecks: [
-        {
-          id: 'map-view-pins',
-          description: 'Switch to Map View and verify stop markers render',
-          steps: [{ action: 'click', target: 'Map View', role: 'tab' }],
-          expect: [{ kind: 'map_markers', minCount: 1 }, { kind: 'no_alert_error' }],
-        },
-        {
-          id: 'search-filter',
-          description: 'Filter tasks by title dentist 2',
-          steps: [{ action: 'fill', target: 'Search tasks', value: 'dentist 2' }],
-          expect: [
-            { kind: 'text_visible', text: 'Call the dentist 2' },
-            { kind: 'text_absent', text: 'Call the dentist 3' },
-            { kind: 'dom_changed' },
-            { kind: 'no_alert_error' },
-          ],
-        },
-        {
-          id: 'add-task',
-          description: 'Open Add Task form, create Book flights, and verify it renders without schema errors',
-          steps: [
-            { action: 'click', target: 'Add Task', role: 'button' },
-            { action: 'fill', target: 'Title', value: 'Book flights' },
-            { action: 'select', target: 'State', value: 'todo' },
-            { action: 'fill', target: 'Notes', value: 'Morning departure' },
-            { action: 'click', target: 'Save Task', role: 'button' },
-          ],
-          expect: [{ kind: 'text_visible', text: 'Book flights' }, { kind: 'no_alert_error' }],
-        },
-      ],
+      manifest: { ...base.manifest, appId: 'app-structural-passing', bindings: writableBindings },
       source: {
         tsx: `import { useEffect, useRef, useState } from 'react';
 import L from 'leaflet';
@@ -647,27 +539,6 @@ export default function App() {
       assert.doesNotMatch(err.message, /useRecords|useChildRecords|wallet\.demo/);
       return true;
     });
-
-    // 3. Broken write form violating Ajv JSON schema fails its intent check with exact alert diagnostics.
-    const brokenFormPkg: AppBuildPackage = {
-      ...interactivePkg,
-      manifest: { ...interactivePkg.manifest, appId: 'app-intent-broken-form' },
-      verificationChecks: [interactivePkg.verificationChecks![2]!],
-      source: {
-        tsx: interactivePkg.source.tsx.replace('\n        state,', "\n        state: 'invalid-enum-state',"),
-        css: base.source.css,
-      },
-    };
-
-    await assert.rejects(store.build(brokenFormPkg), (err: unknown) => {
-      assert.ok(err instanceof MicroAppBuildError);
-      assert.equal(err.code, 'APP_RUNTIME_INVALID');
-      assert.equal(err.status, 422);
-      assert.match(err.message, /\[INTENT_CHECK_FAILED\]/);
-      assert.match(err.message, /add-task/);
-      assert.match(err.message, /alert|allowed values/i);
-      return true;
-    });
   } finally {
     await rm(baseDir, { recursive: true, force: true });
   }
@@ -694,7 +565,7 @@ test('closeWithTimeout bounds hung teardown promises and swallows sync and async
   assert.ok(elapsed < 1_500, `Expected bounded teardown timeout, got ${Math.round(elapsed)}ms`);
 });
 
-test('captureAppPreviewsWithReport never passes on Chromium launch failure or partial timeout, and classifies target_not_found vs validation_error cleanly', async () => {
+test('captureAppPreviewsWithReport never passes on Chromium launch failure or partial timeout', async () => {
   const baseDir = await mkdtemp(join(tmpdir(), 'briand-verifier-truth-'));
   const prevExec = process.env.ENBOX_SCREENSHOT_CHROMIUM;
   try {
@@ -720,138 +591,22 @@ test('captureAppPreviewsWithReport never passes on Chromium launch failure or pa
     if (prevExec === undefined) delete process.env.ENBOX_SCREENSHOT_CHROMIUM;
     else process.env.ENBOX_SCREENSHOT_CHROMIUM = prevExec;
 
-    // 2. Unresolved target produces verification.status === 'workflow_unverified' with kind 'target_not_found'.
-    await assert.rejects(
-      store.build({
-        ...base,
-        manifest: { ...base.manifest, appId: 'app-verifier-target-miss' },
-        verificationChecks: [
-          {
-            id: 'missing-btn',
-            description: 'Click nonexistent button',
-            steps: [{ action: 'click', target: 'Completely Nonexistent Action', role: 'button' }],
-            expect: [{ kind: 'dom_changed' }],
-          },
-        ],
-      }),
-      (err: unknown) => {
-        assert.ok(err instanceof MicroAppBuildError);
-        assert.equal(err.code, 'APP_RUNTIME_INVALID');
-        assert.equal(err.verification?.status, 'workflow_unverified');
-        assert.equal(err.verification?.structuralPassed, true);
-        assert.equal(err.verification?.failedChecks[0]?.kind, 'target_not_found');
-        return true;
-      },
-    );
-
-    // 3. 7-step form create runs completely without truncating Save and records a real demo write!
-    const sevenStepPkg: AppBuildPackage = {
-      ...base,
-      manifest: {
-        ...base.manifest,
-        appId: 'app-verifier-7step-create',
-        bindings: base.manifest.bindings.map(b => ({
-          ...b,
-          permissions: ['read', 'write'] as Array<'read' | 'write'>,
-        })),
-      },
-      verificationChecks: [
-        {
-          id: 'seven-step-create',
-          description: 'Open form, fill 5 fields, and save',
-          steps: [
-            { action: 'click', target: 'Add task', role: 'button' },
-            { action: 'fill', target: 'Title', value: 'SEVN' },
-            { action: 'fill', target: 'Category', value: 'Seven Corp' },
-            { action: 'fill', target: 'Area', value: 'Cloud' },
-            { action: 'fill', target: 'Notes', value: 'Verified seven-step flow' },
-            { action: 'select', target: 'State', value: 'todo' },
-            { action: 'click', target: 'Save task', role: 'button' },
-          ],
-          expect: [{ kind: 'text_visible', text: 'SEVN' }, { kind: 'no_alert_error' }],
-        },
-      ],
-      source: {
-        tsx: `import React, { useState } from 'react';
-import { useEnboxConnection, useFeature, useStore } from '@enbox/react';
-import { AppStore } from './runtime';
-const M = '${TASKS_PROTOCOL_URI}';
-export default function App() {
-  const conn = useEnboxConnection();
-  const app = useFeature(AppStore);
-  const col = app.collection(M, 'task');
-  const { records } = useStore(col);
-  const [open, setOpen] = useState(false);
-  const [title, setTitle] = useState('');
-  const [category, setCategory] = useState('');
-  const [area, setArea] = useState('');
-  const [notes, setNotes] = useState('');
-  const [state, setState] = useState('todo');
-  const [err, setErr] = useState('');
-  if (!conn.isConnected) {
-    return <main><button type="button" onClick={() => void conn.connect()}>Connect</button></main>;
-  }
-  const onSubmit = async (e: React.FormEvent) => {
-    e.preventDefault();
-    setErr('');
-    try {
-      await col.create.run({ title, state, notes: [category, area, notes].filter(Boolean).join(' · ') });
-      setOpen(false);
-    } catch (error) {
-      setErr(error instanceof Error ? error.message : 'Save failed');
-    }
-  };
-  return (
-    <main className="app-shell">
-      <header><h1>Tasks</h1><button type="button" onClick={() => setOpen(true)}>Add task</button></header>
-      {open && (
-        <form onSubmit={onSubmit}>
-          <label>Title<input value={title} onChange={e => setTitle(e.target.value)} /></label>
-          <label>Category<input value={category} onChange={e => setCategory(e.target.value)} /></label>
-          <label>Area<input value={area} onChange={e => setArea(e.target.value)} /></label>
-          <label>Notes<input value={notes} onChange={e => setNotes(e.target.value)} /></label>
-          <label>State<select value={state} onChange={e => setState(e.target.value)}><option value="todo">todo</option><option value="done">done</option></select></label>
-          {err && <p role="alert">{err}</p>}
-          <button type="submit">Save task</button>
-        </form>
-      )}
-      <ul>{records.map(r => <li key={r.record.id}>{String((r.value as any).title || '')}</li>)}</ul>
-    </main>
-  );
-}`,
-        css: base.source.css,
-      },
-    };
-    const verifiedSeven = await store.build(sevenStepPkg);
-    assert.equal(verifiedSeven.verification?.status, 'verified');
-    assert.deepEqual(verifiedSeven.verification?.passedCheckIds, ['seven-step-create']);
-
-    // Partial timeout MUST classify as unavailable / timedOut (never misclassified as a pure source defect).
-    // Also verify the mixed case: an earlier check fails (`target_not_found`) and a subsequent check
-    // triggers deadline exhaustion -> report MUST still classify as `unavailable` / `timedOut: true`.
+    // 2. Partial timeout MUST classify as unavailable / timedOut (never misclassified as a pure source defect).
+    const noPreviewStore = new MicroAppArtifactStore({
+      rootDir: join(baseDir, 'no-preview'),
+      useBwrap: false,
+      capturePreviews: false,
+    });
+    const builtBase = await noPreviewStore.build(base);
     const partialDistDir = join(baseDir, 'partial-timeout-dist');
     await mkdir(partialDistDir, { recursive: true });
-    for (const file of verifiedSeven.files) {
+    for (const file of builtBase.files) {
       const target = join(partialDistDir, file.path);
       await mkdir(join(target, '..'), { recursive: true });
       await writeFile(target, Buffer.from(file.data, 'base64'));
     }
     const partialTimeoutReport = await captureAppPreviewsWithReport(partialDistDir, {
       timeoutMs: 300,
-      verificationChecks: [
-        {
-          id: 'missing-first',
-          description: 'Fails first before timeout',
-          steps: [{ action: 'click', target: 'Nonexistent Trigger', role: 'button' }],
-          expect: [{ kind: 'text_visible', text: 'Never' }],
-        },
-        {
-          id: 'never-reached-second',
-          description: 'Interrupted by timeout',
-          steps: [{ action: 'click', target: 'Another Trigger', role: 'button' }],
-          expect: [{ kind: 'text_visible', text: 'Never' }],
-        },
-      ],
     });
     assert.equal(
       partialTimeoutReport.verification.status,
@@ -860,87 +615,6 @@ export default function App() {
     );
     assert.equal(partialTimeoutReport.verification.timedOut, true);
     assert.equal(partialTimeoutReport.verification.infrastructureError?.code, 'APP_VERIFICATION_TIMEOUT');
-
-    // Mixed failure + timeout: build an app with a slow button that pushes check #2 past timeoutMs
-    // AFTER check #1 already recorded a blocking validation_error/target_not_found failure.
-    const slowPkg = {
-      ...base,
-      manifest: { ...base.manifest, appId: 'app-mixed-fail-timeout' },
-      source: {
-        tsx: `import React from 'react';
-import { useEnboxConnection, useFeature, useStore } from '@enbox/react';
-import { AppStore } from './runtime';
-const MOD = ${JSON.stringify(base.manifest.bindings[0]!.module)};
-export default function App() {
-  const conn = useEnboxConnection();
-  const app = useFeature(AppStore);
-  const { records } = useStore(app.collection(MOD, 'task'));
-  if (!conn.isConnected) {
-    return <main><button type="button" onClick={() => void conn.connect()}>Connect wallet</button></main>;
-  }
-  const stall = () => { const end = Date.now() + 2600; while (Date.now() < end) {} };
-  return (
-    <main style={{ padding: 24 }}>
-      <h1>Mixed Timeout App</h1>
-      <button type="button" onClick={stall}>Slow action</button>
-      <ul>{records.map(r => <li key={r.record.id}>{String((r.value as any).title || 'Task')}</li>)}</ul>
-    </main>
-  );
-}`,
-        css: base.source.css,
-      },
-    };
-    const noPreviewStore = new MicroAppArtifactStore({
-      rootDir: join(baseDir, 'slow-store'),
-      useBwrap: false,
-      capturePreviews: false,
-    });
-    const builtSlow = await noPreviewStore.build(slowPkg);
-    const slowDistDir = join(baseDir, 'slow-dist');
-    await mkdir(slowDistDir, { recursive: true });
-    for (const file of builtSlow.files) {
-      const target = join(slowDistDir, file.path);
-      await mkdir(join(target, '..'), { recursive: true });
-      await writeFile(target, Buffer.from(file.data, 'base64'));
-    }
-    // Baseline structural capture time varies across machines (~2-5s), so use a generous window
-    // and enough slow clicks in check #2 (6 * 2.6s = 15.6s) to guarantee check #1 fails first and
-    // check #2 expires timeoutMs.
-    const mixedReport = await captureAppPreviewsWithReport(slowDistDir, {
-      timeoutMs: 11_000,
-      verificationChecks: [
-        {
-          id: 'fails-first',
-          description: 'Fails with target_not_found before timeout',
-          steps: [{ action: 'click', target: 'Nonexistent Control', role: 'button' }],
-          expect: [{ kind: 'text_visible', text: 'Never' }],
-        },
-        {
-          id: 'times-out-second',
-          description: 'Stalls past verifier deadline',
-          steps: [
-            { action: 'click', target: 'Slow action', role: 'button' },
-            { action: 'click', target: 'Slow action', role: 'button' },
-            { action: 'click', target: 'Slow action', role: 'button' },
-            { action: 'click', target: 'Slow action', role: 'button' },
-            { action: 'click', target: 'Slow action', role: 'button' },
-            { action: 'click', target: 'Slow action', role: 'button' },
-          ],
-          expect: [{ kind: 'no_alert_error' }],
-        },
-      ],
-    });
-    assert.equal(mixedReport.verification.timedOut, true, 'Second check must hit verifier deadline');
-    assert.equal(
-      mixedReport.verification.status,
-      'unavailable',
-      'Mixed earlier failure + later timeout must classify as unavailable, never failed/workflow_unverified',
-    );
-    assert.equal(mixedReport.verification.infrastructureError?.code, 'APP_VERIFICATION_TIMEOUT');
-    assert.ok(
-      mixedReport.verification.failedChecks.some(c => c.id === 'fails-first'),
-      'Earlier failed check diagnostic is preserved alongside unavailable status',
-    );
   } finally {
     if (prevExec === undefined) delete process.env.ENBOX_SCREENSHOT_CHROMIUM;
     else process.env.ENBOX_SCREENSHOT_CHROMIUM = prevExec;

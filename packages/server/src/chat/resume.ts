@@ -3,7 +3,7 @@ import type { BackgroundWorkspace } from '../background-workspace.js';
 import { describeAppBuildStatusForResume, requestedAppChange } from './intent.js';
 import type { BackgroundChatInput, ChatCheckpoint } from './types.js';
 
-/** Builds the Pass-2 resume settlement prompt and whether research tools should be disabled. */
+/** Builds the Pass-2 resume settlement prompt and whether research/mutation tools should be disabled. */
 export function buildResumeContext(params: {
   workspace: BackgroundWorkspace;
   owner: string;
@@ -22,12 +22,14 @@ export function buildResumeContext(params: {
     save =>
       save.outcome && (save.outcome.result as { status?: string } | undefined)?.status !== 'parent_setup_required',
   );
-  const settledAppBuilds = (state.pendingAppBuilds ?? []).filter(item => item.status !== 'pending');
+  const queuedBuilds = (state.queuedApps ?? []).filter(item => item.kind !== 'apps.publish');
+  const buildOutcomes = state.appBuildOutcomes ?? [];
+  const hasSettledBuilds = queuedBuilds.length > 0 || buildOutcomes.length > 0;
   const finishing =
     Boolean(
       state.resumedFromWait || (typeof state.draft?.content === 'string' && state.draft.content.trim().length > 0),
     ) &&
-    (hasSettledSaves || settledAppBuilds.length > 0) &&
+    (hasSettledSaves || hasSettledBuilds) &&
     !parentSetupNeeded.length;
 
   if (finishing) {
@@ -36,37 +38,31 @@ export function buildResumeContext(params: {
     );
     const parts: string[] = [
       anyCommitted
-        ? 'Those records are now settled, as the verified outcomes above say. Report the saved/duplicate/skipped record outcomes separately from any app status. Do not look anything up again and do not call records_save again.'
-        : 'The user chose not to save those proposed records. Keep your helpful findings and briefly confirm that nothing was saved. Do not look anything up again and do not call records_save.',
+        ? 'Those records are now settled, as the verified outcomes above say. Report the saved/duplicate/skipped record outcomes separately from any app status. Do not look anything up again.'
+        : 'The user chose not to save those proposed records. Keep your helpful findings and briefly confirm that nothing was saved. Do not look anything up again.',
     ];
-    for (const build of settledAppBuilds) {
-      if (build.status === 'queued' && build.jobId) {
-        const liveJob = workspace.coordinator.jobs.get(owner, build.jobId);
-        const liveStatus = liveJob?.status ?? 'queued';
-        const buildOutcomePrompt = describeAppBuildStatusForResume(liveStatus, liveJob?.error?.message);
+    for (const build of queuedBuilds) {
+      const liveJob = workspace.coordinator.jobs.get(owner, build.jobId);
+      const liveStatus = liveJob?.status ?? 'queued';
+      const buildOutcomePrompt = describeAppBuildStatusForResume(liveStatus, liveJob?.error?.message);
+      parts.push(
+        `App build status: ${liveStatus} (jobId: ${build.jobId}). ${buildOutcomePrompt} and refer to the app card for live status.`,
+      );
+    }
+    for (const outcome of buildOutcomes) {
+      if (outcome.status === 'skipped_dismissed') {
+        parts.push('App build status: not started because the records required for the app were dismissed.');
+      } else if (outcome.status === 'blocked_missing_modules') {
         parts.push(
-          `App build status: ${liveStatus} (jobId: ${build.jobId}). Do NOT call app_build again for this request; ${buildOutcomePrompt} and refer to the app card for live status.`,
+          `App build status: waiting on user decision — ${outcome.reason ?? 'a required collection was not saved'}. Explain the missing dependency clearly and ask how the user would like to proceed.`,
         );
-      } else if (build.status === 'skipped_dismissed') {
+      } else {
         parts.push(
-          'App build status: not started because the records required for the app were dismissed. Do not call app_build.',
-        );
-      } else if (build.status === 'blocked_missing_modules') {
-        parts.push(
-          `App build status: waiting on user decision — ${build.failureReason ?? 'a required collection was not saved'}. Explain the missing dependency clearly and ask how the user would like to proceed; do not call app_build yet.`,
-        );
-      } else if (build.status === 'failed') {
-        parts.push(
-          `App build status: failed to queue (${build.failureReason ?? 'unexpected error'}). Make clear that the saved records are intact in the user’s wallet while the app build did not start.`,
+          `App build status: failed to queue (${outcome.reason ?? 'unexpected error'}). Make clear that the saved records are intact in the user’s wallet while the app build did not start.`,
         );
       }
     }
-    if (
-      anyCommitted &&
-      !settledAppBuilds.length &&
-      !state.queuedApps?.length &&
-      requestedAppChange(input.text, false, true)
-    ) {
+    if (anyCommitted && !hasSettledBuilds && requestedAppChange(input.text, false, true)) {
       parts.push(
         'The user’s original request also asked to build an app. Call app_build now over the newly saved collection(s) before writing your final reply.',
       );

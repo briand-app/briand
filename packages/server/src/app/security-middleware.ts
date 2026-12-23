@@ -126,14 +126,7 @@ export function createSecurityMiddleware(options: {
       'Content-Security-Policy',
       "default-src 'self'; img-src 'self' data: blob: https://wallet.enbox.id https://orange-enbox-wallet.pages.dev; media-src 'self' blob:; style-src 'self' 'unsafe-inline'; script-src 'self'; connect-src 'self' https: wss:; worker-src 'self' blob:; font-src 'self'; frame-ancestors 'none'; base-uri 'self'; form-action 'self'",
     );
-    if (/^\/assets\/schema-validation\.worker-/.test(pathLower)) {
-      res.setHeader(
-        'Content-Security-Policy',
-        "default-src 'none'; script-src 'self' 'unsafe-eval'; connect-src 'none'",
-      );
-    }
     const isOAuthOrMcp =
-      pathLower === '/openapi.json' ||
       pathLower === '/mcp' ||
       pathLower.startsWith('/mcp/') ||
       pathLower.startsWith('/oauth/') ||

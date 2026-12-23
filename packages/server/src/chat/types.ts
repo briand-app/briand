@@ -1,7 +1,6 @@
 import type { AttachmentRef } from '@briand/shared/attachments';
 import type { BackgroundDataResult } from '@briand/shared/background-data';
 import type { JobProgressStep, TurnPlanPreview } from '@briand/shared/background-jobs';
-import type { PortableFileRef } from '@briand/shared/files-protocol';
 import type { DirectoryModule } from '@briand/shared/module-directory';
 import { isRecord } from '@briand/shared/record-schema';
 import type { AssistantTurnTrace, TraceReferencedRecord, TurnPassTrace } from '@briand/shared/traces';
@@ -14,15 +13,6 @@ import type { InferenceResult, InferenceTool } from '../inference.js';
 import type { AttachmentAnalyzer } from '../media-analysis.js';
 import type { MemorySemanticIndex } from '../memory-embeddings.js';
 import type { SafetyChecker } from '../safety-classifier.js';
-
-export interface DerivedAttachmentEntry {
-  sourceRecordId: string;
-  kind: 'id-portrait';
-  documentType?: string;
-  ref: AttachmentRef;
-  portablePortraitRef?: PortableFileRef;
-  portableSourceRef?: PortableFileRef;
-}
 
 export interface BackgroundChatInput {
   text: string;
@@ -41,23 +31,21 @@ export interface BackgroundChatInput {
   planPreview?: 'auto' | 'always' | 'never';
 }
 
-export interface PendingAppBuildIntent {
+export interface DeferredAppBuild {
   id: string;
   request?: string;
   explicitModules?: string[];
   writeModules?: string[];
   appId?: string;
   publish: boolean;
-  /** Keys in `state.saves` relevant to this app build intent. */
-  saveKeys: string[];
-  /** True when this build depends on an explicit save from this turn that has not occurred yet. */
-  requiresSave?: boolean;
-  status: 'pending' | 'queued' | 'skipped_dismissed' | 'blocked_missing_modules' | 'failed';
-  jobId?: string;
   idempotencyKey: string;
-  resolvedModules?: string[];
+}
+
+export interface AppBuildOutcomeNote {
+  status: 'skipped_dismissed' | 'blocked_missing_modules' | 'failed';
+  appId?: string;
   missingModules?: string[];
-  failureReason?: string;
+  reason?: string;
 }
 
 export interface StoredChatRecord {
@@ -75,13 +63,14 @@ export interface QueuedAppEntry {
   jobId: string;
   kind?: 'apps.build' | 'apps.publish';
   buildJobId?: string;
+  appId?: string;
+  modules?: string[];
 }
 
 export interface ChatNotebookWriteEntry {
   mode: 'create' | 'append' | 'replace';
   pageContextId: string;
   title?: string;
-  pass: number;
   result: Record<string, unknown>;
 }
 
@@ -90,7 +79,6 @@ export interface ChatCheckpoint {
   userMessage?: StoredChatRecord;
   userCreatedAt?: string;
   attachments?: AttachmentRef[];
-  derivedAttachments?: DerivedAttachmentEntry[];
   generatedAttachments?: AttachmentRef[];
   generatedImageCount?: number;
   codeRunCount?: number;
@@ -100,7 +88,8 @@ export interface ChatCheckpoint {
   answerCreatedAt?: string;
   assistantMessage?: StoredChatRecord;
   queuedApps?: QueuedAppEntry[];
-  pendingAppBuilds?: PendingAppBuildIntent[];
+  deferredAppBuilds?: DeferredAppBuild[];
+  appBuildOutcomes?: AppBuildOutcomeNote[];
   partialText?: string;
   answerReady?: boolean;
   activity?: string;
@@ -110,7 +99,7 @@ export interface ChatCheckpoint {
   /** True once a pass has paused for owner review/permission so resume skips redundant research even if draft is empty. */
   resumedFromWait?: boolean;
   saves?: Record<string, ChatSaveEntry>;
-  /** Completed notebook writes in this turn, used to prevent duplicate appends/creates on resumed passes. */
+  /** Completed notebook writes in this turn (exact opHash dedupe). */
   notebookWrites?: Record<string, ChatNotebookWriteEntry>;
   postTurnMemoryDone?: boolean;
   recentContext?: Array<{ role: 'user' | 'assistant'; content: string }>;
@@ -169,11 +158,6 @@ export interface ChatTurnContext {
   readonly waits: JobWaitError[];
   /** Schema-correction retries already asked in this pass (shared by `records_save` and `records_update`, capped at 2). */
   correctionsAsked: number;
-  /**
-   * Build intent IDs already queued before the current inference pass started.
-   * Populated after pre-pass reconciliation and read at tool-execution time (never snapshot at tool creation).
-   */
-  priorQueuedAppBuildIds: ReadonlySet<string>;
   persist(stage: string): void;
   noteStep: ChatStepNotifier;
   saveRecords: ChatSaveRecordsFn;
@@ -203,11 +187,6 @@ export function captureToolWait(
       ...(options?.includeResult !== false && isRecord(error.result) ? error.result : {}),
     },
   };
-}
-
-/** Concatenates the user's turn message with any applied mid-flight steering notes. */
-export function userTurnText(ctx: ChatTurnContext): string {
-  return [ctx.input.text, ...(ctx.state.appliedSteerings ?? []).map(item => item.text)].filter(Boolean).join('\n');
 }
 
 /** Builds a strict JSON-schema `InferenceTool` matching the chat function-calling contract. */

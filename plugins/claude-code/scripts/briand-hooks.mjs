@@ -49,7 +49,7 @@ export { stripInjectedMemoryContext };
 const DEFAULT_MCP_URL = 'https://api.briand.app/mcp';
 const DEFAULT_LOGIN_SCOPES = 'memory:read memory:propose offline_access';
 const EXPECTED_SCOPES = ['memory:read', 'memory:propose', 'offline_access'];
-const PROTOCOL_VERSION = '2026-07-28';
+const PROTOCOL_VERSION = '2025-11-25';
 const USER_AGENT = 'briand-hooks/1.0.0';
 const MAX_STDIN_BYTES = 65_536;
 const MAX_INJECTED_CONTEXT_CHARS = 9_500;

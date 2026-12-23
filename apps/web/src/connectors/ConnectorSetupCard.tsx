@@ -1,5 +1,5 @@
 import type { ConnectorRegistrationEntry } from '@briand/shared/capability-contract';
-import { Check, Copy, Download, ExternalLink } from 'lucide-react';
+import { Check, Copy, ExternalLink } from 'lucide-react';
 import { type ConnectorConnectionBundle, QUICK_CONNECT_PRESETS } from './connector-helpers';
 
 export function CopyLabel({ copiedKey, copyKey, idle }: { copiedKey: string | null; copyKey: string; idle: string }) {
@@ -61,30 +61,18 @@ export function CopyField({
 export function OAuthSnippetFields({
   connection,
   keyPrefix,
-  includeOpenApi = false,
   includeOpenCode = false,
   copiedKey,
   onCopy,
 }: {
   connection: ConnectorConnectionBundle;
   keyPrefix: string;
-  includeOpenApi?: boolean;
   includeOpenCode?: boolean;
   copiedKey: string | null;
   onCopy: (key: string, text: string) => void;
 }) {
   const mcpEndpoint = connection.baseMcpUrl || connection.mcpUrl;
   const rows: Array<[string, string, string, string]> = [
-    ...(includeOpenApi
-      ? [
-          [
-            'Public OpenAPI 3.1 Action URL (OAuth 2.1 — credential-free)',
-            connection.openApiUrl,
-            'openapi-url',
-            'Public OpenAPI Action URL',
-          ] as [string, string, string, string],
-        ]
-      : []),
     ['Claude Code (OAuth 2.1)', connection.claudeCodeCommand, 'claude-code-cmd', 'Claude Code CLI command'],
     [
       'Codex (OAuth 2.1)',
@@ -245,7 +233,6 @@ export function ConnectorSetupCard({
     : isChatGpt
       ? connection.chatGptWebSettingsUrl || 'https://chatgpt.com/#settings/Connectors'
       : QUICK_CONNECT_PRESETS.find(preset => preset.clientId === client)?.webSettingsUrl;
-  const dxtUrl = connection.claudeDesktopBundleUrl || `${mcpEndpoint.replace(/\/+$/, '')}/briand.mcpb`;
   const desktopJson = JSON.stringify({ mcpServers: { briand: { url: mcpEndpoint } } }, null, 2);
   const urlCopied = setupCopied || copiedKey === 'mcp-url' || copiedKey === `quick-${connector.clientId}`;
 
@@ -310,11 +297,6 @@ export function ConnectorSetupCard({
             <ExternalLink size={14} /> Open {connector.displayName}
           </a>
         )}
-        {isClaude && (
-          <a href={dxtUrl} download="briand.mcpb" className="button secondary">
-            <Download size={14} /> Claude Desktop extension (.mcpb)
-          </a>
-        )}
         {isCursor && connection.cursorDeepLink && (
           <a href={connection.cursorDeepLink} className="button secondary">
             <ExternalLink size={14} /> Install in Cursor
@@ -326,23 +308,6 @@ export function ConnectorSetupCard({
           </a>
         )}
       </div>
-      {isChatGpt && (
-        <details>
-          <summary>Use a Custom GPT instead</summary>
-          <p className="field-hint">
-            Create a GPT, open Configure → Actions → Import from URL, paste this public OpenAPI URL, and choose OAuth
-            2.1 authentication.
-          </p>
-          <CopyField
-            label="Custom GPT OpenAPI URL"
-            value={connection.openApiUrl}
-            copyKey="openapi-url"
-            ariaLabel="OpenAPI Action URL"
-            copiedKey={copiedKey}
-            onCopy={onCopy}
-          />
-        </details>
-      )}
       <details>
         <summary>CLI &amp; editor setup (OAuth 2.1)</summary>
         <OAuthSnippetFields

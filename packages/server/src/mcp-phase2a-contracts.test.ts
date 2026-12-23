@@ -126,92 +126,46 @@ test('Plan 01 + 03 + 04: owner consent profiles, HTTP header/method/CORS validat
     ).json()) as { access_token: string; scope: string };
     assert.equal(refreshed.scope, 'memory:read');
 
-    // --- Plan 03: Handshake revisions + stateless 2026-07-28 + header/method/CORS/Origin validation ---
+    // --- Plan 03: Handshake revisions + protocol version & CORS/Origin validation ---
     for (const version of ['2024-11-05', '2025-03-26', '2025-06-18', '2025-11-25']) {
       const initRes = await postMcpRpc<{ id: number; result: { protocolVersion: string } }>(
         baseUrl,
         refreshed.access_token,
         'initialize',
         { protocolVersion: version },
-        { id: 0, headers: { 'Mcp-Method': 'initialize' } },
+        { id: 0 },
       );
       assert.equal(initRes.status, 200);
       assert.equal(initRes.body.id, 0, 'preserves JSON-RPC request id 0');
       assert.equal(initRes.body.result.protocolVersion, version);
     }
 
-    // Stateless 2026-07-28 discovery (both modern with _meta and unversioned probe get resultType: complete)
-    const discoverRes = await postMcpRpc<{ id: number; result: { resultType: string; supportedVersions: string[] } }>(
-      baseUrl,
-      refreshed.access_token,
-      'server/discover',
-      {},
-      { id: 0, stateless: true },
-    );
-    assert.equal(discoverRes.status, 200);
-    assert.equal(discoverRes.body.id, 0);
-    assert.equal(discoverRes.body.result.resultType, 'complete');
-    assert.ok(discoverRes.body.result.supportedVersions.includes('2026-07-28'));
+    // Unknown or retired RPC methods rejected with -32601 BEFORE tool lookup, preserving id 0
+    for (const method of ['tools/evil', 'server/discover', 'skills/list', 'tasks/get']) {
+      const unknownMethodRes = await fetch(`${baseUrl}/mcp`, {
+        method: 'POST',
+        headers: { Authorization: `Bearer ${refreshed.access_token}`, 'Content-Type': 'application/json' },
+        body: JSON.stringify({ jsonrpc: '2.0', id: 0, method, tool: 'memory_recall' }),
+      });
+      assert.equal(unknownMethodRes.status, 200);
+      const unknownBody = (await unknownMethodRes.json()) as { id: number; error: { code: number } };
+      assert.equal(unknownBody.id, 0);
+      assert.equal(unknownBody.error.code, -32601);
+    }
 
-    const unversionedDiscover = await postMcpRpc<{
-      result: { resultType: string; _meta?: Record<string, unknown> };
-    }>(baseUrl, refreshed.access_token, 'server/discover', {}, { id: 'disc-bare' });
-    assert.equal(unversionedDiscover.status, 200);
-    assert.equal(unversionedDiscover.body.result.resultType, 'complete');
-    assert.ok(unversionedDiscover.body.result._meta?.['io.modelcontextprotocol/serverInfo']);
-
-    // Unknown RPC method rejected with -32601 BEFORE tool lookup, preserving id 0
-    const unknownMethodRes = await fetch(`${baseUrl}/mcp`, {
-      method: 'POST',
-      headers: { Authorization: `Bearer ${refreshed.access_token}`, 'Content-Type': 'application/json' },
-      body: JSON.stringify({ jsonrpc: '2.0', id: 0, method: 'tools/evil', tool: 'memory_recall' }),
-    });
-    assert.equal(unknownMethodRes.status, 200);
-    const unknownBody = (await unknownMethodRes.json()) as { id: number; error: { code: number } };
-    assert.equal(unknownBody.id, 0);
-    assert.equal(unknownBody.error.code, -32601);
-
-    // Unsupported MCP-Protocol-Version returns HTTP 400 -32022 with { requested, supported }
-    const badVersion = await postMcpRpc<{
-      id: number;
-      error: { code: number; data: { requested: string; supported: string[] } };
-    }>(baseUrl, refreshed.access_token, 'ping', {}, { id: 9, headers: { 'MCP-Protocol-Version': '2099-01-01' } });
-    assert.equal(badVersion.status, 400);
-    assert.equal(badVersion.body.id, 9);
-    assert.equal(badVersion.body.error.code, -32022);
-    assert.equal(badVersion.body.error.data.requested, '2099-01-01');
-    assert.ok(badVersion.body.error.data.supported.includes('2026-07-28'));
-
-    // Mcp-Method and Mcp-Name mismatch return HTTP 400 -32020 HeaderMismatch and invoke zero tools
-    const methodMismatch = await postMcpRpc<{ error: { code: number; data: { reason: string } } }>(
-      baseUrl,
-      refreshed.access_token,
-      'ping',
-      {},
-      { id: 10, headers: { 'Mcp-Method': 'tools/list' } },
-    );
-    assert.equal(methodMismatch.status, 400);
-    assert.equal(methodMismatch.body.error.data.reason, 'HeaderMismatch');
-
-    const nameMismatch = await postMcpRpc<{ error: { code: number } }>(
-      baseUrl,
-      refreshed.access_token,
-      'tools/call',
-      { name: 'memory_recall', arguments: { query: 'hi' } },
-      { id: 11, headers: { 'Mcp-Method': 'tools/call', 'Mcp-Name': 'memory_propose' } },
-    );
-    assert.equal(nameMismatch.status, 400);
-    assert.equal(nameMismatch.body.error.code, -32020);
-
-    // Percent-encoded resource URI in Mcp-Name succeeds
-    const encodedResRead = await postMcpRpc(
-      baseUrl,
-      refreshed.access_token,
-      'resources/read',
-      { uri: 'briand://collections' },
-      { id: 12, headers: { 'Mcp-Method': 'resources/read', 'Mcp-Name': encodeURIComponent('briand://collections') } },
-    );
-    assert.equal(encodedResRead.status, 200);
+    // Unsupported MCP-Protocol-Version (including dropped 2026-07-28) returns HTTP 400 -32022 with { requested, supported }
+    for (const requested of ['2099-01-01', '2026-07-28']) {
+      const badVersion = await postMcpRpc<{
+        id: number;
+        error: { code: number; data: { requested: string; supported: string[] } };
+      }>(baseUrl, refreshed.access_token, 'ping', {}, { id: 9, headers: { 'MCP-Protocol-Version': requested } });
+      assert.equal(badVersion.status, 400);
+      assert.equal(badVersion.body.id, 9);
+      assert.equal(badVersion.body.error.code, -32022);
+      assert.equal(badVersion.body.error.data.requested, requested);
+      assert.ok(badVersion.body.error.data.supported.includes('2025-11-25'));
+      assert.equal(badVersion.body.error.data.supported.includes('2026-07-28'), false);
+    }
 
     // CORS preflight & Origin validation (allow trusted browser host, reject untrusted origin)
     const preflightOk = await fetch(`${baseUrl}/mcp`, {
@@ -220,8 +174,7 @@ test('Plan 01 + 03 + 04: owner consent profiles, HTTP header/method/CORS validat
     });
     assert.equal(preflightOk.status, 204);
     assert.equal(preflightOk.headers.get('access-control-allow-origin'), 'https://claude.ai');
-    assert.match(preflightOk.headers.get('access-control-allow-headers') ?? '', /Mcp-Method/);
-    assert.match(preflightOk.headers.get('access-control-allow-headers') ?? '', /Mcp-Name/);
+    assert.match(preflightOk.headers.get('access-control-allow-headers') ?? '', /MCP-Protocol-Version/);
     assert.match(preflightOk.headers.get('access-control-expose-headers') ?? '', /WWW-Authenticate/);
     assert.match(preflightOk.headers.get('access-control-expose-headers') ?? '', /Retry-After/);
 

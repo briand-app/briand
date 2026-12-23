@@ -1,9 +1,6 @@
-import { BriandProtocol } from '@briand/shared/briand-protocol';
 import { computePurgePreview, type PurgePreviewPlan } from '@briand/shared/purge-plan';
 import { gatewayApi } from './approval-service';
 import { browserData } from './enbox';
-import { markBrowserIndexDirty } from './index-data';
-import { LocalMemoryIndex } from './memory-index';
 
 export async function previewCleanForget(
   target: { type: 'memory' | 'conversation'; id: string; label?: string },
@@ -43,28 +40,7 @@ export async function executeCleanForget(plan: PurgePreviewPlan, expectedOwner?:
     expectedOwner: owner,
   });
 
-  // 2. Evict and suppress matching sources in LocalMemoryIndex
-  markBrowserIndexDirty(owner);
-  let index: LocalMemoryIndex | undefined;
-  try {
-    index = await LocalMemoryIndex.open(owner);
-    if (plan.target.type === 'conversation') {
-      await index.suppressConversation(BriandProtocol.definition.module, plan.target.id);
-    }
-    for (const memId of plan.allMemoryIds) {
-      await index.removeSource(BriandProtocol.definition.module, memId);
-      await index.suppressSource(BriandProtocol.definition.module, memId);
-    }
-    for (const msgId of plan.messageIds) {
-      await index.suppressSource(BriandProtocol.definition.module, msgId);
-    }
-  } catch {
-    /* Index may be closed or unavailable in non-IndexedDB environments */
-  } finally {
-    index?.close();
-  }
-
-  // 3. Scrub server-side job and background DWN state (pinned to owner so a mid-forget switch cannot target another account)
+  // 2. Scrub server-side job and background DWN state (pinned to owner so a mid-forget switch cannot target another account)
   try {
     await gatewayApi(
       '/background/forget',

@@ -64,12 +64,6 @@ export interface GatewayDependencies {
   machineProvisioner?: MachineProvisioner;
   /** Optional custom app publisher factory injected by an internal deployment overlay. */
   createAppPublisher?: (ctx: GatewayAppPublisherContext) => AppPublisher | undefined;
-  /** Optional per-account inference key resolver factory injected by an internal deployment overlay. */
-  createInferenceKeyResolver?: (ctx: {
-    cfg: GatewayConfig;
-    entitlementLedger: EntitlementLedger;
-    fetch?: typeof fetch;
-  }) => (accountId: string, fallbackKey: string) => Promise<string | undefined>;
   /** Optional operator admin router factory injected by an internal deployment overlay. */
   createAdminRouter?: (ctx: GatewayAdminContext) => Router;
   adminOrigins?: readonly string[];
@@ -172,17 +166,11 @@ export async function startGateway(
     walletConnectUrl: cfg.walletConnectUrl,
   });
 
-  const resolveInferenceApiKey = deps.createInferenceKeyResolver?.({
-    cfg,
-    entitlementLedger,
-    ...(deps.fetch ? { fetch: deps.fetch } : {}),
-  });
-
   const usageMeter = new UsageMeter({
     ledger: usageLedger,
     apiKey: cfg.apiKey,
     onDiagnostic: code => console.warn(JSON.stringify({ event: 'usage-tracking', code })),
-    beforeDispatch: async scope => {
+    beforeDispatch: scope => {
       if (!scope.accountId || scope.accountId.startsWith('system:')) return;
       const spentMicros = usageLedger.accountSpentMicros(scope.accountId);
       const reservation = entitlementLedger.reserveLlm(
@@ -190,16 +178,7 @@ export async function startGateway(
         spentMicros,
         scope.purpose === 'speech' ? 2_000 : undefined,
       );
-      try {
-        if (resolveInferenceApiKey) {
-          const apiKey = await resolveInferenceApiKey(scope.accountId, cfg.apiKey);
-          if (apiKey) return { apiKey, release: reservation.release };
-        }
-        return { release: reservation.release };
-      } catch (err) {
-        reservation.release();
-        throw err;
-      }
+      return { release: reservation.release };
     },
   });
   usageMeter.start();
@@ -228,7 +207,6 @@ export async function startGateway(
   const protectedValues = [
     cfg.apiKey,
     cfg.adminToken,
-    cfg.openRouterProvisioningKey,
     cfg.mintAdminToken,
     cfg.dwnEastAdminToken,
     cfg.dwnWestAdminToken,

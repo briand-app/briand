@@ -1,10 +1,5 @@
 import { createHash } from 'node:crypto';
-import type {
-  AppArtifact,
-  AppRuntimeCheck,
-  AppVerificationSummary,
-  RuntimeModuleBundle,
-} from '@briand/shared/app-artifacts';
+import type { AppArtifact, AppVerificationSummary, RuntimeModuleBundle } from '@briand/shared/app-artifacts';
 import type { DirectoryModule } from '@briand/shared/module-directory';
 import type {
   AppBuildInput,
@@ -94,30 +89,19 @@ export interface BuildCheckpoint {
   manifest?: PersonalAppManifest;
   workflow?: AppWorkflow;
   design?: AppDesign;
-  verificationChecks?: AppRuntimeCheck[];
   source?: { tsx: string; css: string };
   artifact?: {
     versionId: string;
     digest: string;
-    requestedCheckIds?: string[];
     verification?: AppVerificationSummary;
   };
   verification?: AppVerificationSummary;
-  /** Lightweight checkpoint reference to the last genuinely verified candidate before visual polish (no screenshots or trace histories). */
-  lastVerified?: {
-    versionId: string;
-    digest: string;
-    source: { tsx: string; css: string };
-    verification?: AppVerificationSummary;
-  };
   /** Fixes asked of the model after the build check rejected its source (canonical counter). */
   sourceRepairs?: number;
-  /** Fixes asked after multimodal visual QA rejected the rendered preview screenshots. */
-  visualRepairs?: number;
   /** Fixes asked after a reply that was cut off or was not a source package. */
   formatRepairs?: number;
   /** Explicit kind of the next scheduled codegen repair attempt. */
-  nextRepairKind?: 'source' | 'visual' | 'format' | 'truncated';
+  nextRepairKind?: 'source' | 'format' | 'truncated';
   /** True when the last codegen reply ended with finishReason === 'length' so truncation recovery takes precedence. */
   lastCodeTruncated?: boolean;
   /** Set when a budget ran out, so the owner's retry starts a fresh round from the last candidate. */
@@ -176,13 +160,11 @@ export interface BuildRuntimeContext {
 }
 
 export const MAX_SOURCE_REPAIRS = 3;
-export const MAX_VISUAL_REPAIRS = 1;
 export const MAX_FORMAT_REPAIRS = 2;
 
-// Budget every planning, codegen, and visual QA call against the parent 720 s build execution
+// Budget every planning and codegen call against the parent 720 s build execution
 // deadline, reserving enough time for compilation, Playwright verification, and DWN persistence.
 export const BUILD_FINALIZE_RESERVE_MS = 90_000;
-export const BUILD_VISUAL_QA_RESERVE_MS = 35_000;
 export const MIN_LLM_BUDGET_MS = 20_000;
 export const HIGH_REASONING_MIN_BUDGET_MS = 120_000;
 
@@ -292,16 +274,13 @@ export function resetBuildCheckpointPlan(
   if (options.fixtureDate !== undefined) state.fixtureDate = options.fixtureDate;
   state.workflow = undefined;
   state.design = undefined;
-  state.verificationChecks = undefined;
   state.manifest = undefined;
   state.source = undefined;
   state.artifact = undefined;
-  state.lastVerified = undefined;
   state.verification = undefined;
   state.repairSource = undefined;
   state.repairDiagnostics = undefined;
   state.sourceRepairs = 0;
-  state.visualRepairs = 0;
   state.formatRepairs = 0;
   state.nextRepairKind = undefined;
   state.lastCodeTruncated = false;

@@ -1,7 +1,7 @@
 import { createHash } from 'node:crypto';
 import type { Page } from 'playwright-core';
 import type { AppPreviewScreenshot } from '@briand/shared/app-artifacts';
-import { collectWorkspaceSnapshot, type WorkspaceSnapshot } from '../intent-checks/index.js';
+import { collectWorkspaceSnapshot, type WorkspaceSnapshot } from './snapshot.js';
 import { MAX_PREVIEW_BYTES_EACH, MAX_PREVIEW_BYTES_TOTAL, type AppRuntimeIssue } from './report.js';
 
 const SAFE_VIEW_BUTTON_PATTERN =

@@ -223,14 +223,14 @@ export function buildCodeSandboxTools(ctx: ChatTurnContext): InferenceTool[] {
   return [
     defineChatTool(
       'run_code',
-      'Execute isolated JavaScript (no network access) for exact calculations, statistics, full parsing of uploaded CSV/JSON/Markdown/ICS/text attachments (pass recordIds in attachmentIds), multi-record collection analysis (pass collections to load up to 500 records per key as input.collections[key]), rendering PNG charts via charts.bar/line/pie + writeChart(filename, svg), and exporting CSV/JSON/Markdown/ICS files via writeFile(filename, content). Output files save encrypted to the user’s wallet and attach directly to your reply.',
+      'Execute isolated JavaScript (no network access) for exact calculations, statistics, full parsing of uploaded CSV/JSON/Markdown/ICS/text attachments (pass recordIds in attachmentIds), multi-record collection analysis (pass collections to load up to 500 records per key as input.collections[key]), and exporting CSV/JSON/Markdown/ICS files via writeFile(filename, content). Output files save encrypted to the user’s wallet and attach directly to your reply.',
       {
         code: {
           type: 'string',
           minLength: 1,
           maxLength: 24_000,
           description:
-            'JavaScript body returning a summary value (use input.collections, input.params, readCsv/readJson/readTextFile, csv.parse/stringify, stats, charts, writeChart, writeFile).',
+            'JavaScript body returning a summary value (use input.collections, input.params, readCsv/readJson/readTextFile, csv.parse/stringify, stats, writeFile).',
         },
         purpose: { type: 'string', maxLength: 120, description: 'Short label shown while running.' },
         collections: {

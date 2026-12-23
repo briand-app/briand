@@ -1,9 +1,4 @@
-import { createHash, randomUUID } from 'node:crypto';
-import {
-  computeP256JwkThumbprint,
-  DefaultEnclaveAttestationVerifier,
-  type EnclaveAttestationDocument,
-} from '@briand/shared/enclave-attestation';
+import { createHash } from 'node:crypto';
 import { signGatewayToMachineHeaders } from './gateway-machine-auth.js';
 import {
   WORKER_MACHINE_SPEC,
@@ -42,7 +37,6 @@ export class CloudflareContainerProvisioner implements MachineProvisioner {
   private readonly wakeTimeoutMs: number;
   private readonly fetchImpl: typeof fetch;
   private readonly now: () => string;
-  private readonly attestationVerifier = new DefaultEnclaveAttestationVerifier();
 
   constructor(options: CloudflareContainerProvisionerOptions) {
     this.controlUrl = options.controlUrl.replace(/\/+$/, '');
@@ -116,8 +110,6 @@ export class CloudflareContainerProvisioner implements MachineProvisioner {
       volumeGb: json.volumeGb ?? WORKER_MACHINE_SPEC.volumeGb,
       internalUrl: json.internalUrl ?? `${this.controlUrl}/proxy/${ownerHash}`,
       ...(json.enclavePublicKeyJwk ? { enclavePublicKeyJwk: json.enclavePublicKeyJwk } : {}),
-      ...(json.coordinatorPublicKeyJwk ? { coordinatorPublicKeyJwk: json.coordinatorPublicKeyJwk } : {}),
-      ...(json.enclaveAttestation ? { enclaveAttestation: json.enclaveAttestation } : {}),
     };
   }
 
@@ -152,18 +144,14 @@ export class CloudflareContainerProvisioner implements MachineProvisioner {
       throw new Error(`Worker container ${machineId} did not return an internalUrl.`);
     }
 
-    const nonce = randomUUID();
     const healthPath = '/internal/worker/healthz';
-    const healthQuery = `?nonce=${encodeURIComponent(nonce)}`;
     let enclavePublicKeyJwk: JsonWebKey | undefined;
-    let coordinatorPublicKeyJwk: { kty: 'OKP'; crv: 'Ed25519'; x: string } | undefined;
-    let enclaveAttestation: EnclaveAttestationDocument | undefined;
     let healthy = false;
 
     for (let attempt = 0; attempt < this.healthPollAttempts && Date.now() < deadline; attempt += 1) {
       try {
         const headers = await this.signMachineInternalHeaders(machineId, 'GET', healthPath, '', options);
-        const hRes = await this.fetchImpl(`${internalUrl}${healthPath}${healthQuery}`, {
+        const hRes = await this.fetchImpl(`${internalUrl}${healthPath}`, {
           method: 'GET',
           headers,
           signal: AbortSignal.timeout(Math.max(1000, Math.min(5000, deadline - Date.now()))),
@@ -173,12 +161,9 @@ export class CloudflareContainerProvisioner implements MachineProvisioner {
             ok?: boolean;
             machineId?: string;
             ownerDid?: string;
-            nonce?: string;
             enclavePublicKeyJwk?: JsonWebKey;
-            coordinatorPublicKeyJwk?: { kty: 'OKP'; crv: 'Ed25519'; x: string };
-            enclaveAttestation?: EnclaveAttestationDocument;
           };
-          if (hJson?.ok !== true || !hJson.enclavePublicKeyJwk || !hJson.coordinatorPublicKeyJwk) {
+          if (hJson?.ok !== true || !hJson.enclavePublicKeyJwk) {
             throw new Error('Worker container health response is incomplete.');
           }
           const failVerify = (msg: string): never => {
@@ -190,25 +175,7 @@ export class CloudflareContainerProvisioner implements MachineProvisioner {
             );
           if (options?.ownerDid && hJson.ownerDid !== options.ownerDid)
             failVerify('Worker container health ownerDid mismatch.');
-          if (hJson.nonce !== undefined && hJson.nonce !== nonce) failVerify('Worker container health nonce mismatch.');
-          if (hJson.enclaveAttestation) {
-            const v = await this.attestationVerifier.verifyAttestation(hJson.enclaveAttestation, {
-              expectedMachineId: machineId,
-              ...(options?.ownerDid ? { expectedOwnerDid: options.ownerDid } : {}),
-              expectedNonce: nonce,
-              now: Date.parse(this.now()) || Date.now(),
-            });
-            if (!v.valid || !v.enclaveKeyThumbprint)
-              failVerify(`Worker container enclave attestation failed: ${v.reason ?? 'invalid attestation'}`);
-            const direct = await computeP256JwkThumbprint(hJson.enclavePublicKeyJwk).catch(() => undefined);
-            if (direct !== v.enclaveKeyThumbprint)
-              failVerify('Worker container enclavePublicKeyJwk does not match signed attestation.');
-            if (hJson.coordinatorPublicKeyJwk.x !== hJson.enclaveAttestation.coordinatorPublicKeyJwk.x)
-              failVerify('Worker container coordinatorPublicKeyJwk does not match signed attestation.');
-          }
           enclavePublicKeyJwk = hJson.enclavePublicKeyJwk;
-          coordinatorPublicKeyJwk = hJson.coordinatorPublicKeyJwk;
-          enclaveAttestation = hJson.enclaveAttestation;
           healthy = true;
           break;
         }
@@ -233,8 +200,6 @@ export class CloudflareContainerProvisioner implements MachineProvisioner {
       wakeLatencyMs: Math.max(1, Date.now() - startMs),
       internalUrl,
       ...(enclavePublicKeyJwk ? { enclavePublicKeyJwk } : {}),
-      ...(coordinatorPublicKeyJwk ? { coordinatorPublicKeyJwk } : {}),
-      ...(enclaveAttestation ? { enclaveAttestation } : {}),
     };
   }
 

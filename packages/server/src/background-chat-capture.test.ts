@@ -1,15 +1,17 @@
 import assert from 'node:assert/strict';
 import test from 'node:test';
-import { sniffImageMimeType } from '@briand/shared/attachments';
 import type { BackgroundDataOperation } from '@briand/shared/background-data';
-import { FILES_PROTOCOL_URI } from '@briand/shared/files-protocol';
 import { findModule, moduleDirectory } from '@briand/shared/module-directory';
-import sharp from 'sharp';
 import { JobWaitError } from './background-job-runner.js';
 import { combinedWait } from './chat/index.js';
 import { LocalCodeSandboxRunner } from './code-sandbox.js';
 import { isDirectRecordRequest } from './record-requests.js';
 import { CANONICAL_STOCKS_PROTOCOL_URI } from './test-support/background-dwn-harness.js';
+
+const TINY_PNG = Buffer.from(
+  'iVBORw0KGgoAAAANSUhEUgAAAAEAAAABCAQAAAC1HAwCAAAAC0lEQVR42mP8/x8AAwMCAO+a3WQAAAAASUVORK5CYII=',
+  'base64',
+);
 
 const WATCHLIST_MODULE = CANONICAL_STOCKS_PROTOCOL_URI;
 const WATCHLIST_STOCK_PATH = 'watchlist/stock';
@@ -126,7 +128,10 @@ test('the requested six-symbol watchlist saves through records_save + parent, re
             { signal: input.signal!, callId: 'unsolicited-build' },
           );
         assert.equal((unsolicited.result as { status: string }).status, 'no_app_requested');
-        assert.ok(input.tools?.some(tool => tool.definition.function.name === 'records_save'));
+        assert.equal(
+          input.tools?.some(tool => tool.definition.function.name === 'records_save'),
+          input.research !== false,
+        );
         return inferenceResult('Your watchlist now includes XYZ, GOOG, KDP, TGT, NFLX, and NVDA.', {
           model: 'watchlist-regression',
         });
@@ -444,7 +449,7 @@ test('records_save creates a new parent and child stocks together and exposes sa
   }
 });
 
-test('anaphoric direct requests bypass pre-LLM shortcut and passive capture receives timeZone and recentContext', async () => {
+test('anaphoric direct requests bypass pre-LLM shortcut and turns without records_save enqueue no passive capture', async () => {
   for (const phrase of [
     'Add those to my calendar.',
     'Save the first two to my bookmarks.',
@@ -462,20 +467,10 @@ test('anaphoric direct requests bypass pre-LLM shortcut and passive capture rece
     assert.equal(isDirectRecordRequest(phrase), true, `Expected explicit inline command to stay direct: ${phrase}`);
   }
 
-  const captureCalls: Array<{ system: string; prompt: string }> = [];
-  const EVENTS_URI = 'https://enbox.id/modules/events/v1';
   const env = await createWorkspaceTestEnv({
     prefix: 'followup',
     inference: createStubInference({
       model: 'followup-test',
-      generate: async input => {
-        captureCalls.push({ system: input.system, prompt: input.prompt });
-        return generateResult(
-          input.system.startsWith('Match')
-            ? JSON.stringify({ modules: [EVENTS_URI] })
-            : JSON.stringify({ records: [] }),
-        );
-      },
       run: async input =>
         inferenceResult(`Got it: ${input.messages.at(-1)?.content}`, {
           model: 'followup-test',
@@ -504,154 +499,11 @@ test('anaphoric direct requests bypass pre-LLM shortcut and passive capture rece
       'turn-2',
     );
     await env.untilJob(second.id, 'succeeded', 10_000);
-    await until(
-      () => captureCalls.filter(call => JSON.parse(call.prompt).source === 'Add those to my calendar.').length >= 2,
-      'Passive capture followup did not run both stages',
-      10_000,
-      10,
-    );
-    const calls = captureCalls.filter(call => JSON.parse(call.prompt).source === 'Add those to my calendar.');
-    const stage1Payload = JSON.parse(calls[0].prompt);
-    assert.ok(Array.isArray(stage1Payload.recentContext));
     assert.equal(
-      stage1Payload.recentContext.some((m: { content: string }) => m.content.includes('Standup')),
-      true,
+      env.ledger.list(env.owner, { kind: 'capture.records' }).length,
+      0,
+      'turns without records_save must not enqueue passive capture.records jobs',
     );
-    assert.match(calls[1].system, /America\/New_York/);
-  } finally {
-    await env.cleanup();
-  }
-});
-
-test('identity document analysis crops the holder portrait to DWN, links portable files/v1 sources on identity-documents, and attaches to the reply', async () => {
-  const ID_BUNDLE = findModule('identity-documents')!.bundle;
-  const env = await createWorkspaceTestEnv({
-    prefix: 'id-portrait',
-    approveModules: ['identity-documents', FILES_PROTOCOL_URI],
-    inference: createStubInference({
-      model: 'id-test',
-      run: async input => {
-        if (!input.recordResults?.length) {
-          const saveTool = input.tools!.find(t => t.definition.function.name === 'records_save')!;
-          await saveTool.execute(
-            {
-              module: ID_BUNDLE.definition.module,
-              path: 'document',
-              records: [
-                {
-                  label: 'Driver License',
-                  documentType: 'drivers-licence',
-                  reviewState: 'unreviewed',
-                  fields: { holder: { fullName: 'Ada Lovelace' }, documentNumber: 'DL-1815' },
-                },
-              ],
-            },
-            { signal: new AbortController().signal, callId: 'save-id' },
-          );
-        }
-        return inferenceResult('Saved your driver’s license and cropped the portrait photo.', {
-          model: 'id-test',
-          usage: { promptTokens: 2, completionTokens: 2, totalTokens: 4 },
-          durationMs: 2,
-        });
-      },
-    }),
-    workspace: {
-      attachmentAnalyzer: {
-        analyze: async () => ({
-          status: 'ready',
-          text: 'Holder: Ada Lovelace, DL-1815',
-          coverage: 'Readable text and portrait inspected.',
-          model: 'vision-test',
-          usage: { promptTokens: 4, completionTokens: 4, totalTokens: 8 },
-          documentPortrait: {
-            detected: true,
-            documentType: 'drivers-licence',
-            box: { ymin: 200, xmin: 100, ymax: 800, xmax: 400 },
-          },
-        }),
-      },
-    },
-  });
-
-  try {
-    // Synthesize a 200x120 PNG ID card image with a blue rectangle portrait region at xmin:100..400, ymin:200..800.
-    const imgBuf = await sharp({
-      create: { width: 200, height: 120, channels: 3, background: { r: 230, g: 230, b: 230 } },
-    })
-      .composite([
-        {
-          input: await sharp({ create: { width: 60, height: 72, channels: 3, background: { r: 25, g: 90, b: 200 } } })
-            .png()
-            .toBuffer(),
-          left: 20,
-          top: 24,
-        },
-      ])
-      .png()
-      .toBuffer();
-    const uploaded = await env.dwn!.execute({
-      operation: 'write-attachment',
-      operationId: 'id-source-upload-0001',
-      filename: 'license.png',
-      mimeType: 'image/png',
-      data: imgBuf.toString('base64'),
-    });
-    const uploadedId = uploaded.recordId!;
-
-    env.workspace.start();
-    const job = env.workspace.submit(
-      env.owner,
-      'assistant.turn',
-      {
-        text: 'Save my driver license.',
-        conversationKey: 'id-portrait-conv-1',
-        attachments: [
-          { recordId: uploadedId, filename: 'license.png', mimeType: 'image/png', size: imgBuf.byteLength },
-        ],
-      },
-      'id-turn-1',
-    );
-
-    await env.untilJob(job.id, 'waiting_review', 20_000);
-    const reviews = (await env.workspace.reviews(env.owner)).filter(r => r.jobId === job.id);
-    assert.equal(reviews.length, 1);
-    const sources = (reviews[0].candidate.data.sources ?? []) as Array<{
-      recordId: string;
-      moduleUri?: string;
-      modulePath?: string;
-    }>;
-    assert.equal(sources.length, 2, 'sources links both extracted portrait and source document');
-    for (const sourceRef of sources) {
-      assert.equal(
-        sourceRef.moduleUri,
-        FILES_PROTOCOL_URI,
-        'identity-documents sources must link portable files/v1 records',
-      );
-      assert.equal(sourceRef.modulePath, 'file');
-      const portableRead = await env.dwn!.execute({ operation: 'read-file', recordId: sourceRef.recordId });
-      assert.ok(
-        portableRead.file?.data && portableRead.file.byteLength > 0,
-        'portable files/v1 record must hold decrypted image bytes',
-      );
-    }
-
-    await env.workspace.decideReviews(
-      env.owner,
-      reviews.map(r => ({ reviewId: r.reviewId, verdict: 'approved' as const, data: r.candidate.data })),
-      'approve-id',
-    );
-    const done = await env.untilJob(job.id, 'succeeded', 20_000);
-    const result = done.result as {
-      assistantMessage: { attachments?: Array<{ recordId: string; mimeType: string; filename: string }> };
-    };
-    assert.equal(result.assistantMessage.attachments?.length, 1);
-    assert.equal(result.assistantMessage.attachments![0].mimeType, 'image/jpeg');
-
-    const storedDoc = (
-      await env.dwn!.execute({ operation: 'query', module: ID_BUNDLE.definition.module, path: 'document' })
-    ).records![0];
-    assert.equal((storedDoc.data.sources as Array<{ recordId: string }>).length, 2);
   } finally {
     await env.cleanup();
   }
@@ -730,7 +582,7 @@ test('generate_image tool saves generated image encrypted to DWN, attaches to re
   }
 });
 
-test('chat turn uses web_fetch provenance and run_code over full >25KB CSV attachment to attach PNG chart and CSV export', async () => {
+test('chat turn uses web_fetch provenance and run_code over full >25KB CSV attachment to attach JSON and CSV exports', async () => {
   const webFetchTool = createWebFetchTool({
     dnsLookup: async () => [{ address: '93.184.216.34', family: 4 }],
     transport: async () => ({
@@ -766,7 +618,7 @@ test('chat turn uses web_fetch provenance and run_code over full >25KB CSV attac
           const rows = readCsv('expenses-2026.csv');
           const totals = { Food: 0, Travel: 0 };
           for (const r of rows) totals[r.category] = (totals[r.category] || 0) + Number(r.amount);
-          writeChart('category-spend.svg', charts.bar({ title: 'Spend by Category', labels: ['Food', 'Travel'], values: [totals.Food, totals.Travel], valuePrefix: '$' }));
+          writeFile('category-totals.json', { rows: rows.length, totals });
           writeFile('category-totals.csv', csv.stringify([{ category: 'Food', total: totals.Food }, { category: 'Travel', total: totals.Travel }]));
           return { rows: rows.length, totals };
         `,
@@ -832,17 +684,15 @@ test('chat turn uses web_fetch provenance and run_code over full >25KB CSV attac
     };
     assert.equal(done.assistantMessage.sources?.[0]?.url, 'https://irs-guide.example.test/expenses');
     assert.equal(done.assistantMessage.attachments?.length, 2);
-    const chartRef = done.assistantMessage.attachments!.find(a => a.filename === 'category-spend.png')!;
+    const jsonRef = done.assistantMessage.attachments!.find(a => a.filename === 'category-totals.json')!;
     const csvRef = done.assistantMessage.attachments!.find(a => a.filename === 'category-totals.csv')!;
-    assert.ok(chartRef && csvRef);
-    assert.equal(chartRef.mimeType, 'image/png');
+    assert.ok(jsonRef && csvRef);
+    assert.equal(jsonRef.mimeType, 'application/json');
     assert.equal(csvRef.mimeType, 'text/csv');
 
-    const chartBytes = Buffer.from(
-      (await env.dwn!.execute({ operation: 'attachment', recordId: chartRef.recordId })).attachment!.data!,
-      'base64',
-    );
-    assert.equal(sniffImageMimeType(chartBytes), 'image/png');
+    const jsonText = (await env.dwn!.execute({ operation: 'attachment', recordId: jsonRef.recordId })).attachment!
+      .text!;
+    assert.deepEqual(JSON.parse(jsonText), { rows: 1200, totals: { Food: 3300, Travel: 3300 } });
     const csvText = (await env.dwn!.execute({ operation: 'attachment', recordId: csvRef.recordId })).attachment!.text!;
     assert.match(csvText, /category,total\nFood,3300\nTravel,3300/);
   } finally {
@@ -851,17 +701,9 @@ test('chat turn uses web_fetch provenance and run_code over full >25KB CSV attac
 });
 
 test('multi-turn conversation preserves earlier attachments, full analysis (>1500 chars), attachment_inspect, and cross-turn image editing', async () => {
-  const shot1Buf = await sharp({ create: { width: 32, height: 32, channels: 3, background: { r: 30, g: 80, b: 180 } } })
-    .png()
-    .toBuffer();
-  const shot2Buf = await sharp({
-    create: { width: 32, height: 32, channels: 3, background: { r: 220, g: 160, b: 40 } },
-  })
-    .png()
-    .toBuffer();
-  const editedBuf = await sharp({ create: { width: 32, height: 32, channels: 3, background: { r: 20, g: 24, b: 36 } } })
-    .png()
-    .toBuffer();
+  const shot1Buf = TINY_PNG;
+  const shot2Buf = TINY_PNG;
+  const editedBuf = TINY_PNG;
 
   const longAnalysis = `Portfolio rows: ${'TGT=465.792; GOOG=288.693; '.repeat(90)}XYZ qty=210 cost=50.04; BRK.B qty=50 cost=482.98.`;
   assert.ok(longAnalysis.length > 2000);

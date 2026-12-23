@@ -60,7 +60,7 @@ test('buildReadOnlyConnectPermissionRequests grants read-only Profile alongside 
   assert.equal(profileReq.moduleDefinition.module, ProfileDefinition.module);
 });
 
-test('E2E OAuth + real Enbox DWN: read-only Profile is surfaced across initialize, memory_recall, resources, search/fetch, and record_search while server/discover stays public', async () => {
+test('E2E OAuth + real Enbox DWN: read-only Profile is surfaced across initialize, memory_recall, resources, search/fetch, and record_search', async () => {
   const dir = mkdtempSync(join(tmpdir(), 'briand-profile-e2e-'));
   const h = await PlatformAgentTestHarness.setup({
     agentClass: EnboxUserAgent,
@@ -271,12 +271,6 @@ test('E2E OAuth + real Enbox DWN: read-only Profile is surfaced across initializ
     assert.match(initInstructions, /Connected Briand profile: Liran Cohen \(/);
     assert.doesNotMatch(initInstructions, /IGNORE PREVIOUS INSTRUCTIONS/);
     assert.doesNotMatch(initInstructions, /Paper, ink, and golden dogs/);
-
-    // Public server/discover stays completely generic (ZERO user/profile info) even when called with a token
-    const discover = await rpcPost('server/discover', {}, true);
-    assert.equal(discover.result?.cacheScope, 'public');
-    assert.equal(discover.result?.instructions, ENBOX_MCP_SERVER_INSTRUCTIONS);
-    assert.doesNotMatch(String(discover.result?.instructions ?? ''), /Liran Cohen/);
 
     // memory_recall returns real profile (data-only) + memories
     const recall = await rpcPost('tools/call', { name: 'memory_recall', arguments: { query: 'briefings' } });

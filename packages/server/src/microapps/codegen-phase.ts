@@ -1,4 +1,4 @@
-import type { AppArtifact, AppVerificationSummary, AppVisualQaStatus } from '@briand/shared/app-artifacts';
+import type { AppArtifact } from '@briand/shared/app-artifacts';
 import { FILES_PROTOCOL_URI, moduleUsesFileLinks } from '@briand/shared/files-protocol';
 import { moduleAgentGuidance, moduleDescription, moduleTitle } from '@briand/shared/module-directory';
 import { protocolPaths } from '@briand/shared/record-schema';
@@ -7,19 +7,11 @@ import { JobExecutionError } from '../background-job-runner.js';
 import { EntitlementError } from '../entitlement-ledger.js';
 import { errorOrigin } from '../error-origin.js';
 import { appGenerationPrompt, appPathCapabilities, detectAppPromptCapabilities } from '../microapp-planning.js';
-import {
-  DEFAULT_APP_VISUAL_QA_MODEL,
-  formatVisualIssuesForRepair,
-  reviewAppVisuals,
-  type AppVisualQaVerdict,
-} from '../microapp-visual-qa.js';
 import { buildAppGenerationInstructions, buildAppRepairInstructions } from './instructions.js';
 import {
   BUILD_FINALIZE_RESERVE_MS,
-  BUILD_VISUAL_QA_RESERVE_MS,
   HIGH_REASONING_MIN_BUDGET_MS,
   MAX_FORMAT_REPAIRS,
-  MAX_VISUAL_REPAIRS,
   MIN_LLM_BUDGET_MS,
   portableManifest,
   sourceRepairCount,
@@ -28,9 +20,9 @@ import {
 import { parseAppSource } from './validation.js';
 import {
   buildAndVerifyArtifact,
-  fallbackToVerified,
   handleBuildCheckFailure,
   loadCheckpointedArtifact,
+  restorePreviousArtifact,
   type VerifiedCandidate,
 } from './verify-phase.js';
 
@@ -59,13 +51,13 @@ function buildCodegenPromptModules(ctx: BuildRuntimeContext) {
   });
 }
 
-async function handleMissingParsedSource(
+function handleMissingParsedSource(
   ctx: BuildRuntimeContext,
   generationContent: string,
   truncated: boolean,
   pendingCodeAttempt: AppCodeAttemptTrace,
-  lastVerified: VerifiedCandidate | undefined,
-): Promise<{ status: 'retry_format'; errors: string } | { status: 'fallback'; artifact: AppArtifact }> {
+  previousArtifact: VerifiedCandidate | undefined,
+): { status: 'retry_format'; errors: string } | { status: 'fallback'; artifact: AppArtifact } {
   const formatCode = truncated ? 'TRUNCATED' : 'INVALID_FORMAT';
   ctx.note('repair', { kind: truncated ? 'truncated' : 'format', attempt: (ctx.state.formatRepairs ?? 0) + 1 });
   if ((ctx.state.formatRepairs ?? 0) >= MAX_FORMAT_REPAIRS) {
@@ -75,7 +67,7 @@ async function handleMissingParsedSource(
       diagnostics: 'Format repair budget exhausted.',
     };
     ctx.state.codeAttempts!.push(pendingCodeAttempt);
-    const restored = await fallbackToVerified(ctx, lastVerified, formatCode);
+    const restored = restorePreviousArtifact(ctx, previousArtifact);
     if (restored) return { status: 'fallback', artifact: restored };
     ctx.state.exhausted = true;
     ctx.persistCheckpoint('build_failed');
@@ -114,11 +106,9 @@ function resolveCodegenConfig(
   codeBudgetMs: number,
   previousSource: { tsx: string; css: string } | undefined,
 ) {
-  const isVisualRepair = Boolean(ctx.state.repairSource && ctx.state.nextRepairKind === 'visual');
   const isTruncationRetry = ctx.state.lastCodeTruncated === true;
-  const isSourceRepair = Boolean(ctx.state.repairSource && !isVisualRepair);
-  const completedSourceRepairs = sourceRepairCount(ctx.state);
   const isRepair = Boolean(ctx.state.repairSource);
+  const completedSourceRepairs = sourceRepairCount(ctx.state);
   const codeModuleUris = [
     ...new Set([
       ...ctx.state.manifest!.bindings.map(binding => binding.module),
@@ -144,14 +134,14 @@ function resolveCodegenConfig(
   });
   // Escalation policy:
   // - Truncation recovery takes precedence (low effort, 48k) so thinking tokens don't starve output.
-  // - 2nd+ source repair (never visual polish) escalates to high effort + 64k when >=2 min remains.
-  // - Initial generation, 1st source repair, visual polish, and format retries use medium + 48k.
+  // - 2nd+ source repair escalates to high effort + 64k when >=2 min remains.
+  // - Initial generation, 1st source repair, and format retries use medium + 48k.
   const reasoningEffort: 'low' | 'medium' | 'high' = isTruncationRetry
     ? 'low'
-    : isSourceRepair && completedSourceRepairs >= 2 && codeBudgetMs >= HIGH_REASONING_MIN_BUDGET_MS
+    : isRepair && completedSourceRepairs >= 2 && codeBudgetMs >= HIGH_REASONING_MIN_BUDGET_MS
       ? 'high'
       : 'medium';
-  const maxTokens = isTruncationRetry ? 48_000 : isSourceRepair && completedSourceRepairs >= 2 ? 64_000 : 48_000;
+  const maxTokens = isTruncationRetry ? 48_000 : isRepair && completedSourceRepairs >= 2 ? 64_000 : 48_000;
   const attemptKind: AppCodeAttemptTrace['kind'] = isRepair
     ? 'source_repair'
     : ctx.state.formatRepairs
@@ -160,15 +150,15 @@ function resolveCodegenConfig(
   return { isRepair, codeCapabilities, reasoningEffort, maxTokens, attemptKind };
 }
 
-async function handleCodegenInferenceError(
+function handleCodegenInferenceError(
   ctx: BuildRuntimeContext,
   error: unknown,
   attemptKind: AppCodeAttemptTrace['kind'],
   codeStartedAt: string,
   codeStartMs: number,
   errors: string,
-  lastVerified: VerifiedCandidate | undefined,
-): Promise<AppArtifact> {
+  previousArtifact: VerifiedCandidate | undefined,
+): AppArtifact {
   const partial = (
     error as {
       partialCompletion?: {
@@ -200,7 +190,7 @@ async function handleCodegenInferenceError(
     },
   });
   if (!(error instanceof EntitlementError) && !ctx.context.signal.aborted) {
-    const restored = await fallbackToVerified(ctx, lastVerified, 'GENERATION_FAILED');
+    const restored = restorePreviousArtifact(ctx, previousArtifact);
     if (restored) return restored;
   }
   if (
@@ -219,29 +209,22 @@ async function handleCodegenInferenceError(
 async function generateAppCodeAttempt(
   ctx: BuildRuntimeContext,
   errors: string,
-  lastVerified: VerifiedCandidate | undefined,
+  previousArtifact: VerifiedCandidate | undefined,
 ): Promise<
   | { status: 'generated'; pendingCodeAttempt: AppCodeAttemptTrace }
   | { status: 'retry_format'; errors: string }
   | { status: 'fallback'; artifact: AppArtifact }
 > {
   ctx.drainSteerings('applying_steering');
-  const isVisualRepair = Boolean(ctx.state.repairSource && ctx.state.nextRepairKind === 'visual');
   const completedSourceRepairs = sourceRepairCount(ctx.state);
   if (!errors) {
     ctx.step('writing_app');
   } else {
-    ctx.step(
-      isVisualRepair
-        ? 'polishing_app_visuals'
-        : ctx.state.formatRepairs && !completedSourceRepairs
-          ? 'repairing_source_format'
-          : 'repairing_source',
-    );
+    ctx.step(ctx.state.formatRepairs && !completedSourceRepairs ? 'repairing_source_format' : 'repairing_source');
   }
   const codeBudgetMs = ctx.remainingLlmBudgetMs(BUILD_FINALIZE_RESERVE_MS);
   if (codeBudgetMs < MIN_LLM_BUDGET_MS) {
-    const restored = await fallbackToVerified(ctx, lastVerified, 'BUILD_DEADLINE_EXCEEDED');
+    const restored = restorePreviousArtifact(ctx, previousArtifact);
     if (restored) return { status: 'fallback', artifact: restored };
     ctx.state.exhausted = true;
     ctx.persistCheckpoint('build_failed');
@@ -276,7 +259,6 @@ async function generateAppCodeAttempt(
         currentDate: ctx.state.fixtureDate!,
         workflow: ctx.state.workflow,
         ...(ctx.state.design ? { design: ctx.state.design } : {}),
-        ...(ctx.state.verificationChecks?.length ? { verificationChecks: ctx.state.verificationChecks } : {}),
         manifest: { ...portableManifest(ctx.state.manifest!), services: undefined },
         modules: buildCodegenPromptModules(ctx),
         previousSource,
@@ -287,16 +269,18 @@ async function generateAppCodeAttempt(
       maxTokens,
     });
   } catch (error) {
-    const restored = await handleCodegenInferenceError(
-      ctx,
-      error,
-      attemptKind,
-      codeStartedAt,
-      codeStartMs,
-      errors,
-      lastVerified,
-    );
-    return { status: 'fallback', artifact: restored };
+    return {
+      status: 'fallback',
+      artifact: handleCodegenInferenceError(
+        ctx,
+        error,
+        attemptKind,
+        codeStartedAt,
+        codeStartMs,
+        errors,
+        previousArtifact,
+      ),
+    };
   }
   const truncated = generation.finishReason === 'length';
   const source = truncated ? undefined : parseAppSource(generation.content);
@@ -316,7 +300,7 @@ async function generateAppCodeAttempt(
     ...(source ? { source } : {}),
   };
   if (!source) {
-    return handleMissingParsedSource(ctx, generation.content, truncated, pendingCodeAttempt, lastVerified);
+    return handleMissingParsedSource(ctx, generation.content, truncated, pendingCodeAttempt, previousArtifact);
   }
   ctx.state.source = source;
   ctx.state.repairSource = undefined;
@@ -326,102 +310,10 @@ async function generateAppCodeAttempt(
   return { status: 'generated', pendingCodeAttempt };
 }
 
-async function runVisualQaPolish(
-  ctx: BuildRuntimeContext,
-  artifact: AppArtifact,
-  pendingCodeAttempt: AppCodeAttemptTrace | undefined,
-): Promise<
-  { status: 'polish'; errors: string; lastVerified: VerifiedCandidate } | { status: 'done'; artifact: AppArtifact }
-> {
-  let visualQa: AppVisualQaVerdict | undefined;
-  let visualQaStatus: AppVisualQaStatus = 'not_run';
-  const configuredVisualQaModel = ctx.workspace.inference!.models?.appVisualQa;
-  const visualQaBudgetMs = ctx.remainingLlmBudgetMs(BUILD_VISUAL_QA_RESERVE_MS);
-  if (
-    artifact.previews?.length &&
-    configuredVisualQaModel !== null &&
-    (ctx.state.visualRepairs ?? 0) < MAX_VISUAL_REPAIRS &&
-    visualQaBudgetMs >= 15_000
-  ) {
-    ctx.step('reviewing_app_visuals');
-    try {
-      visualQa = await reviewAppVisuals(ctx.workspace.inference!, {
-        appName: ctx.state.manifest!.name,
-        description: ctx.state.manifest!.description,
-        request: ctx.input.request,
-        previews: artifact.previews,
-        model: configuredVisualQaModel || DEFAULT_APP_VISUAL_QA_MODEL,
-        timeoutMs: Math.min(30_000, visualQaBudgetMs),
-        signal: ctx.context.signal,
-        onOutcome: status => {
-          visualQaStatus = status;
-        },
-      });
-    } catch (error) {
-      if (pendingCodeAttempt) {
-        pendingCodeAttempt.buildCheck = { ok: true };
-        ctx.state.codeAttempts!.push(pendingCodeAttempt);
-      }
-      throw error;
-    }
-  }
-  const attachVisualQa = (verdict: AppVisualQaVerdict) => {
-    const target =
-      pendingCodeAttempt ??
-      (ctx.state.codeAttempts!.length ? ctx.state.codeAttempts![ctx.state.codeAttempts!.length - 1] : undefined);
-    if (target && !target.visualQa) target.visualQa = verdict;
-  };
-  if (visualQa && !visualQa.pass && ctx.remainingLlmBudgetMs(BUILD_FINALIZE_RESERVE_MS) >= MIN_LLM_BUDGET_MS) {
-    const visualErrors = formatVisualIssuesForRepair(visualQa.issues);
-    attachVisualQa(visualQa);
-    if (pendingCodeAttempt) {
-      pendingCodeAttempt.buildCheck = { ok: false, code: 'APP_VISUAL_QA_FAILED', diagnostics: visualErrors };
-      ctx.state.codeAttempts!.push(pendingCodeAttempt);
-    }
-    ctx.note('repair', {
-      kind: 'visual',
-      attempt: (ctx.state.visualRepairs ?? 0) + 1,
-      problems: visualQa.issues.filter(item => item.severity === 'blocking').length,
-    });
-    const verifiedBeforePolish: AppVerificationSummary | undefined = artifact.verification
-      ? { ...artifact.verification, visualQaStatus: 'failed' }
-      : undefined;
-    const nextLastVerified: VerifiedCandidate = {
-      artifact: verifiedBeforePolish ? { ...artifact, verification: verifiedBeforePolish } : artifact,
-      source: ctx.state.source!,
-    };
-    ctx.state.lastVerified = {
-      versionId: artifact.versionId,
-      digest: artifact.digest,
-      source: ctx.state.source!,
-      ...(verifiedBeforePolish ? { verification: verifiedBeforePolish } : {}),
-    };
-    ctx.state.verification = verifiedBeforePolish;
-    ctx.state.repairDiagnostics = visualErrors;
-    ctx.state.repairSource = ctx.state.source;
-    // Track visual polish separately from sourceRepairs so visual QA never consumes
-    // source repair slots or triggers high-effort source escalation.
-    ctx.state.visualRepairs = (ctx.state.visualRepairs ?? 0) + 1;
-    ctx.state.nextRepairKind = 'visual';
-    ctx.state.source = undefined;
-    ctx.persistCheckpoint('polishing_app_visuals');
-    return { status: 'polish', errors: visualErrors, lastVerified: nextLastVerified };
-  }
-  const updatedArtifact: AppArtifact = artifact.verification
-    ? { ...artifact, verification: { ...artifact.verification, visualQaStatus } }
-    : artifact;
-  if (visualQa) attachVisualQa(visualQa);
-  if (pendingCodeAttempt) {
-    pendingCodeAttempt.buildCheck = { ok: true };
-    ctx.state.codeAttempts!.push(pendingCodeAttempt);
-  }
-  return { status: 'done', artifact: updatedArtifact };
-}
-
 function applyPostVerifySteerings(
   ctx: BuildRuntimeContext,
   artifact: AppArtifact,
-): { steered: true; lastVerified: VerifiedCandidate; errors: string } | { steered: false } {
+): { steered: true; previousArtifact: VerifiedCandidate; errors: string } | { steered: false } {
   const postVerifySteerings = ctx.drainSteerings('applying_steering');
   if (
     postVerifySteerings.length > 0 &&
@@ -429,13 +321,7 @@ function applyPostVerifySteerings(
     ctx.remainingLlmBudgetMs(BUILD_FINALIZE_RESERVE_MS) >= MIN_LLM_BUDGET_MS &&
     ctx.state.source
   ) {
-    const savedVerified: VerifiedCandidate = { artifact, source: ctx.state.source };
-    ctx.state.lastVerified = {
-      versionId: artifact.versionId,
-      digest: artifact.digest,
-      source: ctx.state.source,
-      ...(artifact.verification ? { verification: artifact.verification } : {}),
-    };
+    const previousArtifact: VerifiedCandidate = { artifact, source: ctx.state.source };
     ctx.state.verification = artifact.verification;
     ctx.state.steeringPasses = (ctx.state.steeringPasses ?? 0) + 1;
     ctx.state.repairSource = ctx.state.source;
@@ -445,25 +331,20 @@ function applyPostVerifySteerings(
     ctx.state.nextRepairKind = 'source';
     ctx.state.source = undefined;
     ctx.persistCheckpoint('applying_steering');
-    return { steered: true, lastVerified: savedVerified, errors: ctx.state.repairDiagnostics ?? '' };
+    return { steered: true, previousArtifact, errors: ctx.state.repairDiagnostics ?? '' };
   }
   return { steered: false };
 }
 
-export async function runCodegenAndVerifyPhase(
-  ctx: BuildRuntimeContext,
-  expectedCheckIds: readonly string[],
-): Promise<AppArtifact> {
-  let artifact = await loadCheckpointedArtifact(ctx, expectedCheckIds);
+export async function runCodegenAndVerifyPhase(ctx: BuildRuntimeContext): Promise<AppArtifact> {
+  let artifact = await loadCheckpointedArtifact(ctx);
   let errors = ctx.state.repairDiagnostics ?? '';
-  // Keep the last compiled + Playwright-verified candidate in memory and in a lightweight
-  // checkpoint reference so an interrupted or failed visual polish never loses a verified app.
-  let lastVerified: VerifiedCandidate | undefined;
+  let previousArtifact: VerifiedCandidate | undefined;
 
   while (!artifact) {
     let pendingCodeAttempt: AppCodeAttemptTrace | undefined;
     if (!ctx.state.source) {
-      const gen = await generateAppCodeAttempt(ctx, errors, lastVerified);
+      const gen = await generateAppCodeAttempt(ctx, errors, previousArtifact);
       if (gen.status === 'fallback') {
         artifact = gen.artifact;
         break;
@@ -475,9 +356,9 @@ export async function runCodegenAndVerifyPhase(
       pendingCodeAttempt = gen.pendingCodeAttempt;
     }
     try {
-      artifact = await buildAndVerifyArtifact(ctx, expectedCheckIds);
+      artifact = await buildAndVerifyArtifact(ctx);
     } catch (error) {
-      const outcome = await handleBuildCheckFailure(ctx, error, expectedCheckIds, pendingCodeAttempt, lastVerified);
+      const outcome = await handleBuildCheckFailure(ctx, error, pendingCodeAttempt, previousArtifact);
       if (outcome.status === 'fallback') {
         artifact = outcome.artifact;
         break;
@@ -487,18 +368,14 @@ export async function runCodegenAndVerifyPhase(
     }
     errors = '';
     ctx.state.repairDiagnostics = undefined;
-    const visual = await runVisualQaPolish(ctx, artifact, pendingCodeAttempt);
-    if (visual.status === 'polish') {
-      errors = visual.errors;
-      lastVerified = visual.lastVerified;
-      artifact = undefined;
-      continue;
+    if (pendingCodeAttempt) {
+      pendingCodeAttempt.buildCheck = { ok: true };
+      ctx.state.codeAttempts!.push(pendingCodeAttempt);
     }
-    artifact = visual.artifact;
     const steered = applyPostVerifySteerings(ctx, artifact);
     if (steered.steered) {
       errors = steered.errors;
-      lastVerified = steered.lastVerified;
+      previousArtifact = steered.previousArtifact;
       artifact = undefined;
       continue;
     }

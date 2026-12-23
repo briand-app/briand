@@ -37,27 +37,6 @@ import {
   type ObservedCollectionStore,
 } from './runtime';
 
-function recordDemoMutation(
-  operation: 'create' | 'update' | 'delete',
-  moduleUri: string,
-  path: string,
-  recordId: string,
-  data: Record<string, unknown>,
-) {
-  const prevCount = Number(document.documentElement.dataset.briandDemoWrites || '0');
-  document.documentElement.dataset.briandDemoWrites = String((Number.isFinite(prevCount) ? prevCount : 0) + 1);
-  try {
-    const parsed = JSON.parse(document.documentElement.dataset.briandDemoWriteLog || '[]');
-    const prevLog = Array.isArray(parsed) ? parsed : [];
-    document.documentElement.dataset.briandDemoWriteLog = JSON.stringify([
-      ...prevLog.slice(-19),
-      { operation, module: moduleUri, path, recordId, data },
-    ]);
-  } catch {
-    /* keep write count authoritative */
-  }
-}
-
 function makeDemoMaterialized<T>(moduleUri: string, path: string, row: PreviewRow): TypedMaterializedRecord<T> {
   const parentId = row.parentContextId ? row.parentContextId.split('/').at(-1) : undefined;
   const record: any = {
@@ -280,7 +259,6 @@ export function createDemoApplication(boot: AppBootData): ApplicationRuntime {
         data: normalized,
         parentContextId: within,
       });
-      recordDemoMutation('create', moduleUri, path, res.recordId, normalized);
       notifyDataChanged(moduleUri, path);
       const createdRow = (fixtures[`${moduleUri}#${path}`] ?? []).find(r => r.id === res.recordId)!;
       return makeDemoMaterialized<T>(moduleUri, path, createdRow).record;
@@ -321,7 +299,6 @@ export function createDemoApplication(boot: AppBootData): ApplicationRuntime {
         recordId: id,
         data: toWrite,
       });
-      recordDemoMutation('update', moduleUri, path, id, toWrite);
       notifyDataChanged(moduleUri, path);
       const updatedRow = (fixtures[`${moduleUri}#${path}`] ?? []).find(r => r.id === id)!;
       return makeDemoMaterialized<T>(moduleUri, path, updatedRow).record;
@@ -337,7 +314,6 @@ export function createDemoApplication(boot: AppBootData): ApplicationRuntime {
         throw new Error(`Store collection: record '${id}' belongs to another parent context.`);
       }
       deletePreviewRecord(fixtures, moduleUri, descriptor, id);
-      recordDemoMutation('delete', moduleUri, path, id, {});
       notifyDataChanged(moduleUri, path);
     });
 

@@ -196,7 +196,6 @@ export function ChatComposer({
             <VoiceDictationBar
               phase={voice.phase}
               elapsedMs={voice.elapsedMs}
-              liveStreaming={voice.liveStreaming}
               levelRef={voice.levelRef}
               onCancel={voice.cancel}
               onFinish={() => void voice.finish()}

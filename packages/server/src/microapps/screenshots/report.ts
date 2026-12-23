@@ -1,4 +1,4 @@
-import type { AppPreviewScreenshot, AppRuntimeCheckResult, AppVerificationSummary } from '@briand/shared/app-artifacts';
+import type { AppPreviewScreenshot, AppVerificationSummary } from '@briand/shared/app-artifacts';
 import { isRecord } from '@briand/shared/record-schema';
 
 export const MAX_PREVIEW_SCREENSHOTS = 6;
@@ -24,8 +24,7 @@ type AppRuntimeIssueCode =
   | 'RUNAWAY_FETCH_LOOP'
   | 'COLLAPSED_MAP'
   | 'MOBILE_OVERFLOW'
-  | 'BROKEN_SPLASH'
-  | 'INTENT_CHECK_FAILED';
+  | 'BROKEN_SPLASH';
 
 export interface AppRuntimeIssue {
   severity: 'error' | 'warning';
@@ -36,7 +35,6 @@ export interface AppRuntimeIssue {
 export interface AppPreviewCaptureReport {
   previews: AppPreviewScreenshot[];
   issues: AppRuntimeIssue[];
-  checks: AppRuntimeCheckResult[];
   timedOut: boolean;
   verification: AppVerificationSummary;
 }
@@ -104,8 +102,6 @@ export function sanitizePreviewScreenshots(raw: unknown): AppPreviewScreenshot[]
 export function buildCaptureReport(state: {
   shots: readonly AppPreviewScreenshot[];
   issues: AppRuntimeIssue[];
-  checkResults: AppRuntimeCheckResult[];
-  requestedCheckIds: string[];
   desktopViewCompleted: boolean;
   requireMobileView: boolean;
   mobileViewCompleted: boolean;
@@ -120,21 +116,8 @@ export function buildCaptureReport(state: {
     ...(state.requireMobileView ? [{ id: 'mobile-overview', completed: state.mobileViewCompleted }] : []),
     ...(state.requireConnectView ? [{ id: 'connect-screen', completed: state.connectViewCompleted }] : []),
   ];
-  const structuralBlocking = state.issues.filter(
-    item => item.severity === 'error' && item.code !== 'INTENT_CHECK_FAILED',
-  );
-  const executedCheckIds = state.checkResults.map(item => item.id);
-  const passedCheckIds = state.checkResults.filter(item => item.passed).map(item => item.id);
-  const failedChecks = state.checkResults
-    .filter(item => !item.passed)
-    .map(item => ({
-      id: item.id,
-      kind: item.failureKind ?? 'assertion_failed',
-      summary: (item.detail ?? 'Verification check failed.').replace(/\s+/g, ' ').trim().slice(0, 240),
-    }));
+  const structuralBlocking = state.issues.filter(item => item.severity === 'error');
   const allRequiredViewsCompleted = requiredViews.every(view => view.completed);
-  const allRequestedChecksExecuted =
-    state.requestedCheckIds.length === 0 || executedCheckIds.length >= state.requestedCheckIds.length;
   const structuralPassed =
     structuralBlocking.length === 0 && allRequiredViewsCompleted && !state.infrastructureError && !state.timedOut;
 
@@ -144,17 +127,11 @@ export function buildCaptureReport(state: {
       code: 'APP_VERIFICATION_TIMEOUT',
       message: 'Headless app verification timed out before completing all required checks.',
     };
-  } else if (
-    !resolvedInfra &&
-    structuralBlocking.length === 0 &&
-    (!allRequiredViewsCompleted || !allRequestedChecksExecuted)
-  ) {
+  } else if (!resolvedInfra && structuralBlocking.length === 0 && !allRequiredViewsCompleted) {
     const missing = requiredViews.filter(view => !view.completed).map(view => view.id);
     resolvedInfra = {
       code: 'APP_VERIFIER_UNAVAILABLE',
-      message: missing.length
-        ? `Headless app verification did not complete required views (${missing.join(', ')}).`
-        : `Headless app verification completed ${executedCheckIds.length} of ${state.requestedCheckIds.length} requested workflow checks.`,
+      message: `Headless app verification did not complete required views (${missing.join(', ')}).`,
     };
   }
 
@@ -163,27 +140,18 @@ export function buildCaptureReport(state: {
     status = 'unavailable';
   } else if (structuralBlocking.length > 0) {
     status = 'failed';
-  } else if (failedChecks.length === 0) {
-    status = 'verified';
-  } else if (failedChecks.every(check => check.kind === 'target_not_found')) {
-    status = 'workflow_unverified';
   } else {
-    status = 'failed';
+    status = 'verified';
   }
 
   return {
     previews: sanitizedShots,
     issues: state.issues,
-    checks: state.checkResults,
     timedOut: state.timedOut,
     verification: {
       status,
       structuralPassed,
       requiredViews,
-      requestedCheckIds: state.requestedCheckIds,
-      executedCheckIds,
-      passedCheckIds,
-      failedChecks,
       timedOut: state.timedOut,
       ...(resolvedInfra ? { infrastructureError: resolvedInfra } : {}),
     },

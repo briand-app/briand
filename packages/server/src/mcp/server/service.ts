@@ -372,7 +372,7 @@ export class MemoryMcpServer implements McpServerContext {
 
   /**
    * Builds per-connection MCP `initialize` instructions with a sanitized, bounded one-line
-   * connected profile & collection hint. Public `server/discover` must never call this.
+   * connected profile & collection hint.
    */
   buildInitializeInstructions(
     options: { expectedGrantGeneration?: number; grantedScopes?: readonly string[]; timeoutMs?: number } = {},

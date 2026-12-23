@@ -56,7 +56,7 @@ export async function storeMachineDelegatedSession(
       if (coord.suspending.has(input.ownerDid)) return;
       const current = coord.fleetLedger.getMachine(input.ownerDid);
       if (current?.status !== 'running' || !current.internalUrl) return;
-      const machine = ledgerMachineToProvisioned(current, coord.now);
+      const machine = ledgerMachineToProvisioned(current);
       // Execute any pending eviction for this contextId BEFORE storing the new session,
       // so archived revoked delegates are cleared first.
       const pendingEvicts = listPendingContextOps(coord, input.ownerDid, input.contextId).filter(
@@ -120,7 +120,7 @@ export async function evictMachineDelegatedSession(
       if (coord.suspending.has(ownerDid)) return;
       const current = coord.fleetLedger.getMachine(ownerDid);
       if (current?.status !== 'running' || !current.internalUrl) return;
-      const machine = ledgerMachineToProvisioned(current, coord.now);
+      const machine = ledgerMachineToProvisioned(current);
       await sendSignedMachineRequest(coord, ownerDid, machine, 'DELETE', '/internal/worker/dwn/delegated-session', {
         contextId,
       })
@@ -242,7 +242,7 @@ export function purgeOwner(
             if (coord.closed || coord.suspending.has(accountId)) return;
             const current = coord.fleetLedger.getMachine(accountId);
             if (current?.status !== 'running' || !current.internalUrl) return;
-            const machine = ledgerMachineToProvisioned(current, coord.now);
+            const machine = ledgerMachineToProvisioned(current);
             await sendSignedMachineRequest(coord, accountId, machine, 'POST', '/internal/worker/purge', {
               recordIds: cleanRecordIds,
               conversationIds: cleanConvIds,

@@ -7,7 +7,6 @@ import { MICROAPP_TEMPLATE_DIR } from '@briand/microapp-runtime';
 import {
   MAX_APP_BUILD_BYTES,
   hasCompleteAppVerification,
-  sanitizeAppVerificationChecks,
   sanitizeAppVerificationSummary,
   type AppArtifact,
   type AppBuildPackage,
@@ -185,7 +184,6 @@ function normalizeRuntimeModules(modules: AppBuildPackage['modules']): AppBuildP
  */
 export function assertArtifactVerification(
   raw: unknown,
-  expectedCheckIds: readonly string[],
   options: {
     requireWalletUi?: boolean;
     allowSkipped?: boolean;
@@ -233,22 +231,14 @@ export function assertArtifactVerification(
       verification,
     );
   }
-  if (
-    options.rejectFailedStatus &&
-    (verification.status === 'failed' || verification.status === 'workflow_unverified')
-  ) {
-    throw new MicroAppBuildError(
-      verification.failedChecks[0]?.summary || `${label} verification failed.`,
-      'APP_RUNTIME_INVALID',
-      422,
-      verification,
-    );
+  if (options.rejectFailedStatus && verification.status === 'failed') {
+    throw new MicroAppBuildError(`${label} verification failed.`, 'APP_RUNTIME_INVALID', 422, verification);
   }
   const shouldCheckCompleteness =
     options.checkCompleteness !== false && (verification.status === 'verified' || options.rejectFailedStatus === true);
   if (
     shouldCheckCompleteness &&
-    !hasCompleteAppVerification(verification, expectedCheckIds, { requireWalletUi: options.requireWalletUi })
+    !hasCompleteAppVerification(verification, { requireWalletUi: options.requireWalletUi })
   ) {
     throw new MicroAppBuildError(
       `${label} verification returned an incomplete or mismatched verification report.`,
@@ -428,16 +418,13 @@ export class MicroAppArtifactStore {
     const unsafeCss = /expression\s*\(|(?<![\w-])behavior\s*:|url\s*\(\s*["']?\s*javascript:/i.exec(input.source.css);
     if (unsafeCss)
       throw new MicroAppBuildError(`App styles cannot use ${unsafeCss[0].replace(/\s+/g, '')}.`, 'APP_EXTERNAL_CSS');
-    const { verificationChecks: rawChecks, ...restInput } = input;
-    const sanitizedChecks = sanitizeAppVerificationChecks(rawChecks);
     const { fixtureDate: pinnedFixtureDate, anchorMs } = resolveFixtureDateAnchor(
-      restInput.fixtureDate,
+      input.fixtureDate,
       (this.options.now ?? Date.now)(),
     );
     input = {
-      ...restInput,
+      ...input,
       fixtureDate: pinnedFixtureDate,
-      ...(sanitizedChecks.length ? { verificationChecks: sanitizedChecks } : {}),
       modules: normalizeRuntimeModules(input.modules),
     };
     this.fingerprint ??= (async () => {
@@ -463,7 +450,6 @@ export class MicroAppArtifactStore {
     fixtureJson: string,
     buildOptions?: { signal?: AbortSignal; timeoutMs?: number },
   ): Promise<AppArtifact> {
-    const expectedCheckIds = (input.verificationChecks ?? []).map(check => check.id);
     const needsVerification = Boolean(this.options.capturePreviews || this.options.remoteBuilderUrl);
     const ephemeral = this.options.ephemeralArtifacts === true;
     if (!ephemeral) {
@@ -474,7 +460,7 @@ export class MicroAppArtifactStore {
           cached.files.length === distFiles.length &&
           distFiles.every(path => cachedPaths.has(path)) &&
           (!needsVerification ||
-            hasCompleteAppVerification(cached.verification, expectedCheckIds, {
+            hasCompleteAppVerification(cached.verification, {
               requireWalletUi: input.requireWalletUi,
             }))
         ) {
@@ -487,7 +473,7 @@ export class MicroAppArtifactStore {
     const root = ephemeral ? this.options.rootDir : join(this.options.rootDir, input.manifest.appId, versionId);
     await mkdir(root, { recursive: true, mode: 0o700 });
     if (this.options.remoteBuilderUrl) {
-      return this.buildRemotely(input, versionId, expectedCheckIds, root, buildOptions);
+      return this.buildRemotely(input, versionId, root, buildOptions);
     }
     // Each build gets an isolated workspace instead of persistent worker persona state.
     const buildRoot = join(root, `build-${randomUUID()}`);
@@ -549,11 +535,10 @@ export class MicroAppArtifactStore {
       if (this.options.capturePreviews) {
         const report = await captureAppPreviewsWithReport(join(workDir, 'dist'), {
           requireWalletUi: input.requireWalletUi,
-          ...(input.verificationChecks?.length ? { verificationChecks: input.verificationChecks } : {}),
         });
         const blocking = report.issues.filter(issue => issue.severity === 'error');
         const enforceRuntime = this.options.verifyRuntime !== false;
-        verification = assertArtifactVerification(report.verification, expectedCheckIds, {
+        verification = assertArtifactVerification(report.verification, {
           requireWalletUi: input.requireWalletUi,
           allowSkipped: false,
           rejectFailedStatus: enforceRuntime,
@@ -567,10 +552,6 @@ export class MicroAppArtifactStore {
           status: 'skipped',
           structuralPassed: false,
           requiredViews: [],
-          requestedCheckIds: expectedCheckIds,
-          executedCheckIds: [],
-          passedCheckIds: [],
-          failedChecks: [],
           timedOut: false,
         };
       }
@@ -594,7 +575,6 @@ export class MicroAppArtifactStore {
   private async buildRemotely(
     input: AppBuildPackage,
     versionId: string,
-    expectedCheckIds: readonly string[],
     root: string,
     buildOptions?: { signal?: AbortSignal; timeoutMs?: number },
   ): Promise<AppArtifact> {
@@ -692,7 +672,7 @@ export class MicroAppArtifactStore {
       checkSizeLimits: true,
     });
     const sanitizedPreviews = sanitizePreviewScreenshots(artifact.previews);
-    const artifactVerification = assertArtifactVerification(artifact.verification, expectedCheckIds, {
+    const artifactVerification = assertArtifactVerification(artifact.verification, {
       requireWalletUi: input.requireWalletUi,
       allowSkipped: false,
       rejectFailedStatus: true,

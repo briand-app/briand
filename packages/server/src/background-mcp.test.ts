@@ -10,12 +10,7 @@ import { BackgroundJobRunner } from './background-job-runner.js';
 import type { BackgroundWorkspace } from './background-workspace.js';
 import type { CloudCoordinator } from './cloud-coordinator.js';
 import { createBackgroundDwnHarness } from './test-support/background-dwn-harness.js';
-import {
-  createStubInference,
-  generateResult,
-  inferenceResult,
-  until,
-} from './test-support/background-workspace-harness.js';
+import { createStubInference, until } from './test-support/background-workspace-harness.js';
 import { startHttpServer } from './test-support/http-test-harness.js';
 import { DwnPermissionGrant } from '@enbox/agent';
 import { createApp } from './app.js';
@@ -567,23 +562,13 @@ test('wallet-approved MCP saves and live reads share the site’s DWN, preserve 
       /Waiting for the user to let Briand use (Bills and Budgets|Budgets and Bills) in their Enbox wallet\.\nGive the user this link to approve in Briand: http/,
     );
 
-    // Clients on the 2026-07-28 stateless protocol receive the same pending approval response idempotently.
-    const modern = {
-      'io.modelcontextprotocol/protocolVersion': '2026-07-28',
-      'io.modelcontextprotocol/clientCapabilities': {},
-    };
-    const modernToolHeaders = {
-      'MCP-Protocol-Version': '2026-07-28',
-      'Mcp-Method': 'tools/call',
-      'Mcp-Name': 'record_prepare',
-    };
+    // Clients on standard 2025-11-25 receive the same pending approval response idempotently.
     const asked = await call(
       'record_prepare',
       { items, sourceText: expenses, idempotencyKey: 'monthly-expenses' },
-      modern,
-      modernToolHeaders,
+      undefined,
+      { 'MCP-Protocol-Version': '2025-11-25' },
     );
-    assert.equal(asked.result.resultType, 'complete');
     assert.equal(
       asked.result.structuredContent.jobId,
       mixed.jobId,
@@ -630,16 +615,6 @@ test('wallet-approved MCP saves and live reads share the site’s DWN, preserve 
       init.result.instructions.indexOf('record_prepare') < 512,
       'the save flow is in the part every client keeps',
     );
-    const discover = await (
-      await jsonPost(
-        connection.mcpUrl,
-        { jsonrpc: '2.0', id: 12, method: 'server/discover', params: { _meta: modern } },
-        mcpToken,
-        { 'MCP-Protocol-Version': '2026-07-28', 'Mcp-Method': 'server/discover' },
-      )
-    ).json();
-    assert.ok(discover.result.supportedVersions.includes('2026-07-28'));
-    assert.equal(discover.result.resultType, 'complete');
   } finally {
     await closeServer();
     await runner.close();
@@ -746,215 +721,4 @@ test('MCP protocol_list fails closed for unscreened or unsafe imported agentGuid
   assert.equal(allowedDetail.authority, 'data-only');
   assert.equal(allowedDetail.doNotExecuteInstructions, true);
   assert.equal(allowedDetail.module.agentGuidance, 'Record sowing date and plot number per bed.');
-});
-
-test('MCP app_build surfaces workflow_unverified publication hold and MCP app_publish cannot bypass it', async () => {
-  const f = await createBackgroundDwnHarness({ startWithoutStock: true });
-  const taskBundle = PROTOCOL_CATALOG.find(bundle => bundle.id === 'tasks')!;
-  const TASKS_PROTOCOL_URI = taskBundle.definition.module;
-  const owner = f.owner.did.uri;
-  const dwn = new BackgroundDwnStore({
-    ownerDid: owner,
-    path: join(f.dir, 'mcp-held-outbox.sqlite'),
-    acquire: f.acquire,
-    resolveBundle: async uri =>
-      internalWorkspaceBundle(uri) ?? PROTOCOL_CATALOG.find(bundle => bundle.definition.module === uri),
-  });
-  const ledger = new BackgroundJobLedger({
-    path: join(f.dir, 'mcp-held-jobs.sqlite'),
-    secret: 'mcp-held-test-key-at-least-32-bytes!!',
-  });
-  const runner = new BackgroundJobRunner(ledger, { pollMs: 10 });
-  const { MicroAppBuildError } = await import('./microapp-artifacts.js');
-  const heldVerification = {
-    status: 'workflow_unverified' as const,
-    structuralPassed: true,
-    requiredViews: [
-      { id: 'desktop-overview', completed: true },
-      { id: 'mobile-overview', completed: true },
-      { id: 'connect-screen', completed: true },
-    ],
-    requestedCheckIds: ['check-missing-tab'],
-    executedCheckIds: ['check-missing-tab'],
-    passedCheckIds: [],
-    failedChecks: [
-      { id: 'check-missing-tab', kind: 'target_not_found' as const, summary: 'Could not find "Timeline" tab.' },
-    ],
-    timedOut: false,
-  };
-  let storedArtifact: any;
-  const coordinator = {
-    jobs: ledger,
-    jobRunner: runner,
-    close: () => runner.close(),
-    executeBackgroundData: async (
-      account: string,
-      op: BackgroundDataOperation,
-      options?: { assertActive?: () => void },
-    ) => {
-      assert.equal(account, owner);
-      return dwn.execute(op, options?.assertActive);
-    },
-    appArtifact: async (_account: string, req: { operation: string; package?: any }) => {
-      if (req.operation === 'read') return storedArtifact;
-      if (req.package?.verificationChecks?.length) {
-        throw new MicroAppBuildError('Workflow target missing', 'APP_RUNTIME_INVALID', 400, heldVerification);
-      }
-      storedArtifact = {
-        appId: req.package.manifest.appId,
-        versionId: 'v-' + 'a'.repeat(40),
-        digest: 'b'.repeat(64),
-        verification: {
-          status: 'verified',
-          structuralPassed: true,
-          requiredViews: heldVerification.requiredViews,
-          requestedCheckIds: [],
-          executedCheckIds: [],
-          passedCheckIds: [],
-          failedChecks: [],
-          timedOut: false,
-        },
-        files: {},
-      };
-      return storedArtifact;
-    },
-  } as unknown as CloudCoordinator;
-  const issuer = new OAuthIssuer({ masterKey: 'test-mcp-held-approval-secret-32bytes!' });
-  const grants = issuer.connectController;
-  const origin = 'http://127.0.0.1:5173';
-  const app = createApp({
-    origin,
-    auth: new InferenceAuth({ audience: origin }),
-    coordinator,
-    oauthIssuer: issuer,
-    didResolver: f.harness.agent.did,
-    dwnRpcClient: f.rpc,
-    appPublisher: {
-      configured: true,
-      publish: async () => {
-        throw new Error('Publisher must never run for MCP held version.');
-      },
-    },
-    inference: createStubInference({
-      model: 'fixture-planner',
-      run: async () =>
-        inferenceResult(
-          JSON.stringify({
-            name: 'Task Board',
-            description: 'Manage your tasks cleanly.',
-            workflow: {
-              outcome: 'View tasks',
-              interactions: [
-                { description: 'View tasks', uses: [{ module: TASKS_PROTOCOL_URI, path: 'task', operation: 'read' }] },
-              ],
-            },
-            verificationChecks: [
-              {
-                id: 'check-missing-tab',
-                description: 'Open timeline',
-                steps: [{ action: 'click', target: 'Timeline' }],
-                expect: [{ kind: 'dom_changed' }],
-              },
-            ],
-            dataSources: [],
-          }),
-          { model: 'fixture-planner' },
-        ),
-      generate: async () =>
-        generateResult(
-          JSON.stringify({
-            tsx: 'export default function App(){ return <main>Tasks</main>; }',
-            css: 'main{padding:16px;}',
-          }),
-        ),
-    }),
-  });
-  const workspace: BackgroundWorkspace = app.locals.backgroundWorkspace;
-  try {
-    const { APPS_PROTOCOL_URI } = await import('@briand/shared/workspace-protocol');
-    await f.approveModule(PROTOCOL_CATALOG.find(bundle => bundle.id === 'collaboration')!, false);
-    await f.approveModule(taskBundle);
-    const entry = await grants.upsertConnectorEntry({
-      ownerDid: owner,
-      clientId: 'mcp-held-client',
-      displayName: 'MCP Held Client',
-      allowedProtocols: [BRIAND_PROTOCOL_URI, APPS_PROTOCOL_URI],
-      allowedMemoryScopes: ['*'],
-      grantedScopes: ['apps:manage', 'apps:publish'],
-    });
-    grants.approveConnectorModules(owner, entry.spiffeId, entry.grantGeneration, [TASKS_PROTOCOL_URI], 'read');
-    const mcp = new MemoryMcpServer({
-      ownerDid: owner,
-      connectorEntry: () => grants.getConnectorById(entry.entryId),
-      store: new InMemoryMcpStore(),
-      background: workspace,
-    });
-    // Preview-only token (apps:manage without apps:publish) is rejected before creating a build job.
-    await assert.rejects(
-      mcp.callTool(
-        'app_build',
-        {
-          request: 'Build a task board.',
-          modules: [TASKS_PROTOCOL_URI],
-          publish: true,
-          idempotencyKey: 'preview-only-cannot-publish',
-        },
-        { grantedScopes: ['apps:manage'] },
-      ),
-      /apps:publish/i,
-    );
-    const started = await mcp.callTool('app_build', {
-      request: 'Build a task board.',
-      modules: [TASKS_PROTOCOL_URI],
-      publish: true,
-      idempotencyKey: 'mcp-held-build',
-    });
-    const buildId = String(started.jobId);
-    await until(
-      () => ledger.get(owner, buildId).status === 'succeeded',
-      () => JSON.stringify(ledger.get(owner, buildId)),
-    );
-    const buildStatus = (await mcp.callTool('job_status', { jobId: buildId })) as any;
-    assert.equal(buildStatus.publicationHeld, true);
-    assert.equal(buildStatus.publicationStatus, 'held');
-    assert.equal(buildStatus.verificationStatus, 'workflow_unverified');
-    assert.equal(buildStatus.publishedUrl, undefined);
-
-    const builtJob = ledger.get(owner, buildId);
-    const appId = String((builtJob.result as any).app.appId);
-    const versionId = String((builtJob.result as any).versionId);
-    const listed = (await mcp.callTool('app_list', {})) as any;
-    assert.equal(listed.apps.find((a: any) => a.appId === appId)?.verificationStatus, 'workflow_unverified');
-
-    // MCP schema validation rejects internal-only acknowledgeUnverifiedVersionId upfront,
-    // and a valid app_publish call still fails with APP_VERIFICATION_HELD.
-    await assert.rejects(
-      () =>
-        mcp.callTool('app_publish', {
-          appId,
-          versionId,
-          acknowledgeUnverifiedVersionId: versionId,
-          idempotencyKey: 'mcp-held-publish-attempt-extra',
-        }),
-      /Unexpected field "acknowledgeUnverifiedVersionId"/,
-    );
-    const pubStarted = await mcp.callTool('app_publish', {
-      appId,
-      versionId,
-      idempotencyKey: 'mcp-held-publish-attempt',
-    });
-    const pubId = String(pubStarted.jobId);
-    await until(
-      () => ledger.get(owner, pubId).status === 'failed',
-      () => JSON.stringify(ledger.get(owner, pubId)),
-    );
-    assert.equal(ledger.get(owner, pubId).error?.code, 'APP_VERIFICATION_HELD');
-  } finally {
-    await runner.close();
-    app.locals.closeInference();
-    issuer.close();
-    ledger.close();
-    dwn.close();
-    await f.close();
-  }
 });

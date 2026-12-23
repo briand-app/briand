@@ -134,16 +134,6 @@ export async function createBackgroundSseServer(page: Page) {
   };
 }
 
-/** Stubs `src/enclave-client.ts` with a pinned test enclave key so browser sessions seal cleanly. */
-export async function mockEnclaveClientModule(page: Page) {
-  await page.route('**/src/enclave-client.ts*', route =>
-    route.fulfill({
-      contentType: 'application/javascript',
-      body: "const machine={machineId:'test-machine',enclavePublicKeyJwk:{kty:'EC'}};export const getMachineStatus=async()=>({machine});export const wakeMachine=async()=>({machine});export const verifyAndPinMachineEnclave=async()=>({kty:'EC'});export const browserEnclave={getMachineStatus,wakeMachine,verifyAndPinMachineEnclave};",
-    }),
-  );
-}
-
 /** The browser submits record references and observes durable cloud results. */
 export async function mockBackgroundApi(
   page: Page,
@@ -172,8 +162,10 @@ export async function mockBackgroundApi(
       const json = (value: unknown, status = 200) =>
         route.fulfill({ status, contentType: 'application/json', body: JSON.stringify(value) });
       if (path.endsWith('/session')) return json({ ready: true, modules: [] });
-      if (path.endsWith('/machine/status')) return json({ machine: { machineId: 'test-machine', state: 'awake' } });
-      if (path.endsWith('/machine/wake')) return json({ machine: { machineId: 'test-machine', state: 'awake' } });
+      if (path.endsWith('/machine/status'))
+        return json({ machine: { machineId: 'test-machine', state: 'awake', enclavePublicKeyJwk: { kty: 'EC' } } });
+      if (path.endsWith('/machine/wake'))
+        return json({ machine: { machineId: 'test-machine', state: 'awake', enclavePublicKeyJwk: { kty: 'EC' } } });
       if (path.endsWith('/forget') && method === 'POST')
         return json({ ok: true, forgottenCount: 0, forgottenJobIds: [] });
       if (path.endsWith('/reviews')) return json({ reviews: [] });

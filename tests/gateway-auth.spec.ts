@@ -23,18 +23,18 @@ export const retrySignInNow=()=>{};
   );
   await page.goto('/auth-regression');
   const results = await page.evaluate(
-    async ([approvalModule, enclaveModule]) => {
+    async ([approvalModule, backgroundModule]) => {
       const { gatewayApi } = await import(approvalModule);
-      const { browserEnclave } = await import(enclaveModule);
+      const { backgroundApi } = await import(backgroundModule);
       return Promise.allSettled([
         gatewayApi('/connectors'),
         gatewayApi('/connectors/test/revoke', { method: 'POST', body: '{}' }),
-        browserEnclave.getMachineStatus(),
+        backgroundApi('/machine/status'),
       ]).then(values =>
         values.map(value => (value.status === 'rejected' ? value.reason.message : 'unexpected success')),
       );
     },
-    ['/src/approval-service.ts', '/src/enclave-client.ts'],
+    ['/src/approval-service.ts', '/src/background-client.ts'],
   );
   expect(results).toEqual(Array(3).fill('Wallet permission check is unavailable.'));
   expect(protectedRequests).toEqual([]);

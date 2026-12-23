@@ -11,7 +11,6 @@ import {
   type MemoryRecord,
 } from '@briand/shared/memory';
 import { purgeTargetDigest } from '@briand/shared/purge-plan';
-import { InferenceError } from './inference.js';
 import {
   createStubInference,
   createWorkspaceTestEnv,
@@ -19,8 +18,7 @@ import {
   inferenceResult,
   until,
 } from './test-support/background-workspace-harness.js';
-import { dreamScheduleId } from './dream/index.js';
-import { MAX_PROMPT_BYTES } from './dream/types.js';
+import { dreamScheduleId, MAX_PROMPT_BYTES } from './dream/index.js';
 import { hasPersonalMemorySignal } from './chat/index.js';
 
 const TASKS_URI = PROTOCOL_CATALOG.find(b => b.id === 'tasks')!.definition.module;
@@ -104,7 +102,7 @@ test('Phase 0 $0 idle skip, credit floor gate, and purge-safe recurring schedule
   }
 });
 
-test('Full 3-pass memory dreaming: purge non-resurrection, per-conv 403 isolation, MINJA provenance guard, record reconciliation, expiration archival + Restore, and MemDream lexical self-probing', async () => {
+test('Memory dreaming: purge non-resurrection, MINJA provenance guard, record reconciliation, expiration archival + Restore, and journal overview', async () => {
   const env = await createWorkspaceTestEnv({ prefix: 'dream-full' });
   const { f, owner, ledger } = env;
   const dwn = env.dwn!;
@@ -112,100 +110,34 @@ test('Full 3-pass memory dreaming: purge non-resurrection, per-conv 403 isolatio
   await f.approveModule(PROTOCOL_CATALOG.find(b => b.id === 'collaboration')!, false);
   await f.approveModule(PROTOCOL_CATALOG.find(b => b.id === 'tasks')!);
 
-  // Seed conversations (1 normal first-party, 1 external Claude sync, 1 blocked by safety 403, 1 purged!)
   const nowIso = new Date().toISOString();
-  const c1 = await dwn.execute({
+  const purgedMem = await dwn.execute({
     operation: 'commit',
     module: BRIAND_PROTOCOL_URI,
-    path: 'conversation',
-    operationId: 'c1',
-    data: { title: 'Travel & diet', createdAt: nowIso, updatedAt: nowIso },
-  });
-  const m1 = await dwn.execute({
-    operation: 'commit',
-    module: BRIAND_PROTOCOL_URI,
-    path: 'message',
-    operationId: 'm1',
+    path: 'memory',
+    operationId: 'mpurge',
     data: {
-      conversationId: c1.recordId!,
-      role: 'user',
-      content: 'I am severely allergic to peanuts and prefer window seats when flying.',
-      createdAt: nowIso,
-    },
-  });
-
-  const cExt = await dwn.execute({
-    operation: 'commit',
-    module: BRIAND_PROTOCOL_URI,
-    path: 'conversation',
-    operationId: 'cext',
-    data: {
-      title: '[Claude] External chat',
-      externalSource: 'claude',
-      externalId: 'ext-1',
+      content: 'PURGED_CANARY_MUST_NEVER_APPEAR',
+      category: 'fact',
+      kind: 'fact',
+      status: 'confirmed',
+      originClass: 'user',
       createdAt: nowIso,
       updatedAt: nowIso,
     },
   });
-  const mExt = await dwn.execute({
-    operation: 'commit',
-    module: BRIAND_PROTOCOL_URI,
-    path: 'message',
-    operationId: 'mext',
-    data: {
-      conversationId: cExt.recordId!,
-      role: 'user',
-      content: 'Maybe switch to Rust for CLI tools.',
-      createdAt: nowIso,
-    },
-  });
-
-  const cBlocked = await dwn.execute({
-    operation: 'commit',
-    module: BRIAND_PROTOCOL_URI,
-    path: 'conversation',
-    operationId: 'cblk',
-    data: { title: 'Blocked thread', createdAt: nowIso, updatedAt: nowIso },
-  });
-  await dwn.execute({
-    operation: 'commit',
-    module: BRIAND_PROTOCOL_URI,
-    path: 'message',
-    operationId: 'mblk',
-    data: { conversationId: cBlocked.recordId!, role: 'user', content: 'TRIGGER_SAFETY_403_TEST', createdAt: nowIso },
-  });
-
-  const cPurged = await dwn.execute({
-    operation: 'commit',
-    module: BRIAND_PROTOCOL_URI,
-    path: 'conversation',
-    operationId: 'cpurge',
-    data: { title: 'Purged secret thread', createdAt: nowIso, updatedAt: nowIso },
-  });
-  await dwn.execute({
-    operation: 'commit',
-    module: BRIAND_PROTOCOL_URI,
-    path: 'message',
-    operationId: 'mpurge',
-    data: {
-      conversationId: cPurged.recordId!,
-      role: 'user',
-      content: 'PURGED_CANARY_MUST_NEVER_APPEAR',
-      createdAt: nowIso,
-    },
-  });
-  const purgedConvDigest = await purgeTargetDigest('conversation', cPurged.recordId!);
+  const purgedMemDigest = await purgeTargetDigest('memory', purgedMem.recordId!);
   await dwn.execute({
     operation: 'commit',
     module: BRIAND_PROTOCOL_URI,
     path: 'purge',
-    operationId: 'purge-c4',
-    tags: { key: 'purge-c4' },
+    operationId: 'purge-m4',
+    tags: { key: 'purge-m4' },
     data: {
       schemaVersion: 1,
-      purgeId: 'purge-c4',
-      targetType: 'conversation',
-      targetDigest: purgedConvDigest,
+      purgeId: 'purge-m4',
+      targetType: 'memory',
+      targetDigest: purgedMemDigest,
       cascadedDigests: [],
       createdAt: nowIso,
     },
@@ -380,54 +312,10 @@ test('Full 3-pass memory dreaming: purge non-resurrection, per-conv 403 isolatio
       assert.equal(
         req.prompt.includes('PURGED_CANARY_MUST_NEVER_APPEAR'),
         false,
-        'purged conversation never enters LLM prompt',
+        'purged memory never enters LLM prompt',
       );
 
-      if (req.prompt.includes('TRIGGER_SAFETY_403_TEST')) {
-        throw new InferenceError('Blocked by safety classifier', 403);
-      }
-      if (req.system.includes('episodic-to-semantic')) {
-        const parsed = JSON.parse(req.prompt) as { conversation: { id: string; externalSource: string | null } };
-        if (parsed.conversation.id === c1.recordId) {
-          return generateResult(
-            JSON.stringify({
-              candidates: [
-                {
-                  content: 'Prefers window seats when flying',
-                  category: 'preference',
-                  kind: 'preference',
-                  slotKey: 'travel:seat',
-                  salience: 0.85,
-                  confidence: 0.95,
-                  sourceMessageIds: [m1.recordId],
-                },
-              ],
-            }),
-            { usage: { promptTokens: 50, completionTokens: 30, totalTokens: 80 } },
-          );
-        }
-        if (parsed.conversation.id === cExt.recordId) {
-          return generateResult(
-            JSON.stringify({
-              candidates: [
-                {
-                  content: 'Considering Rust for CLI tools',
-                  category: 'project',
-                  kind: 'fact',
-                  confidence: 0.95,
-                  sourceMessageIds: [mExt.recordId],
-                },
-              ],
-            }),
-            { usage: { promptTokens: 40, completionTokens: 20, totalTokens: 60 } },
-          );
-        }
-        return generateResult('{"candidates":[]}', {
-          usage: { promptTokens: 10, completionTokens: 5, totalTokens: 15 },
-        });
-      }
-
-      // Pass B reconciliation + MemDream probes
+      // Cross-memory & structured-record reconciliation
       return generateResult(
         JSON.stringify({
           merges: [
@@ -493,21 +381,7 @@ test('Full 3-pass memory dreaming: purge non-resurrection, per-conv 403 isolatio
       await dwn.execute({ operation: 'query', module: BRIAND_PROTOCOL_URI, path: 'memory' })
     ).records!.map(r => ({ ...(r.data as unknown as MemoryRecord), id: r.id }));
 
-    // 1. First-party Pass A synthesis auto-confirmed with user origin + conversation evidence
-    const seatMem = allMems.find(m => m.content === 'Prefers window seats when flying');
-    assert.ok(seatMem);
-    assert.equal(seatMem.status, 'confirmed');
-    assert.equal(seatMem.originClass, 'user');
-    assert.equal(seatMem.evidence?.[0]?.conversationId, c1.recordId);
-    assert.equal(seatMem.evidence?.[0]?.messageId, m1.recordId);
-
-    // 2. External synced conversation synthesis stays unreviewed + agent origin (anti-MINJA)
-    const rustMem = allMems.find(m => m.content === 'Considering Rust for CLI tools');
-    assert.ok(rustMem);
-    assert.equal(rustMem.status, 'unreviewed');
-    assert.equal(rustMem.originClass, 'agent');
-
-    // 3. Semantic dedup merged dupB into dupA and unioned evidence
+    // 1. Semantic dedup merged dupB into dupA and unioned evidence
     const keptDup = allMems.find(m => m.id === dupA.recordId)!;
     const mergedDup = allMems.find(m => m.id === dupB.recordId)!;
     assert.equal(mergedDup.status, 'superseded');
@@ -568,14 +442,9 @@ test('Full 3-pass memory dreaming: purge non-resurrection, per-conv 403 isolatio
     assert.equal(unlinkedSuccessor.supersedesId, undefined, 'successor supersedesId link removed on restore');
     assert.equal(unlinkedSuccessor.status, 'superseded', 'dream-generated successor archived cleanly on restore');
 
-    // 7. Dream Journal trace persisted and returned by getOverview() with skippedBlockedConversations = 1
+    // 5. Dream Journal trace persisted and returned by getOverview()
     const overview = await workspace.memoryDream.getOverview(owner);
     assert.equal(overview.journals.length, 1);
-    assert.equal(
-      overview.journals[0].skippedBlockedConversations,
-      1,
-      '403 conversation isolated without failing dream cycle',
-    );
     assert.ok(overview.state?.lastTraceId === job.id);
   } finally {
     await env.cleanup();
@@ -731,7 +600,7 @@ test('Memory dreaming mode:"review" stages proposals without auto-mutating confi
   }
 });
 
-test('PR #21 review regressions: journal purge scrubbing, review-mode keyword/recall isolation, merge constraint guard, 21-chat watermark catchup, and existing-session schedule backfill', async () => {
+test('PR #21 review regressions: journal purge scrubbing, review-mode isolation, merge constraint guard, and existing-session schedule backfill', async () => {
   const env = await createWorkspaceTestEnv({ prefix: 'dream-reg' });
   const { f, owner, ledger } = env;
   const dwn = env.dwn!;
@@ -785,63 +654,23 @@ test('PR #21 review regressions: journal purge scrubbing, review-mode keyword/re
     },
   });
 
-  // Seed 21 conversations (c-01 oldest .. c-21 newest) to verify multi-batch scheduled catchup!
-  const convIds: string[] = [];
-  for (let i = 1; i <= 21; i++) {
-    const ts = new Date(nowMs - (30 - i) * 60_000).toISOString();
-    const conv = await dwn.execute({
-      operation: 'commit',
-      module: BRIAND_PROTOCOL_URI,
-      path: 'conversation',
-      operationId: `reg-conv-${i}`,
-      data: { title: `Chat #${String(i).padStart(2, '0')}`, createdAt: ts, updatedAt: ts },
-    });
-    convIds.push(conv.recordId!);
-    await dwn.execute({
-      operation: 'commit',
-      module: BRIAND_PROTOCOL_URI,
-      path: 'message',
-      operationId: `reg-msg-${i}`,
-      data: { conversationId: conv.recordId!, role: 'user', content: `Short note from chat ${i}`, createdAt: ts },
-    });
-  }
-
-  let phaseMode: 'review' | 'auto-merge' | 'backlog' = 'review';
-  const scannedConvIdsByRun: string[][] = [];
-  let currentRunScanned: string[] = [];
+  let phaseMode: 'review' | 'auto-merge' = 'review';
 
   const inference = createStubInference({
     model: 'dream-reg-model',
-    generate: async req => {
-      if (req.system.includes('episodic-to-semantic')) {
-        const parsed = JSON.parse(req.prompt) as { conversation: { id: string } };
-        currentRunScanned.push(parsed.conversation.id);
-        if (phaseMode === 'review' && currentRunScanned.length === 1) {
-          return generateResult(
-            JSON.stringify({
-              candidates: [
-                {
-                  content: 'Unapproved suggestion about preferring aisle seats in economy',
-                  category: 'preference',
-                  kind: 'preference',
-                  confidence: 0.95,
-                  sourceMessageIds: [],
-                },
-              ],
-            }),
-            { usage: { promptTokens: 10, completionTokens: 10, totalTokens: 20 } },
-          );
-        }
-        return generateResult('{"candidates":[]}', {
-          usage: { promptTokens: 10, completionTokens: 5, totalTokens: 15 },
-        });
-      }
-
+    generate: async () => {
       if (phaseMode === 'review') {
         return generateResult(
           JSON.stringify({
             merges: [],
-            reconciliations: [],
+            reconciliations: [
+              {
+                targetId: dupNote.recordId,
+                newContent: 'Unapproved suggestion about preferring aisle seats in economy',
+                confidence: 0.95,
+                reason: 'Suggested travel preference update.',
+              },
+            ],
             archivals: [
               {
                 memoryId: blindMem.recordId,
@@ -854,29 +683,22 @@ test('PR #21 review regressions: journal purge scrubbing, review-mode keyword/re
         );
       }
 
-      if (phaseMode === 'auto-merge') {
-        return generateResult(
-          JSON.stringify({
-            merges: [
-              {
-                keepId: ruleMem.recordId,
-                mergeIds: [dupNote.recordId],
-                mergedContent: 'Never spend more than $2,000 per night on hotels',
-                reason: 'Attempted to rewrite confirmed $500 rule to $2,000 via merge.',
-              },
-            ],
-            reconciliations: [],
-            archivals: [],
-            conflicts: [],
-            probes: [],
-          }),
-          { usage: { promptTokens: 10, completionTokens: 10, totalTokens: 20 } },
-        );
-      }
-
-      return generateResult('{"merges":[],"reconciliations":[],"archivals":[],"conflicts":[],"probes":[]}', {
-        usage: { promptTokens: 10, completionTokens: 10, totalTokens: 20 },
-      });
+      return generateResult(
+        JSON.stringify({
+          merges: [
+            {
+              keepId: ruleMem.recordId,
+              mergeIds: [dupNote.recordId],
+              mergedContent: 'Never spend more than $2,000 per night on hotels',
+              reason: 'Attempted to rewrite confirmed $500 rule to $2,000 via merge.',
+            },
+          ],
+          reconciliations: [],
+          archivals: [],
+          conflicts: [],
+        }),
+        { usage: { promptTokens: 10, completionTokens: 10, totalTokens: 20 } },
+      );
     },
     run: async req => {
       // Verify chat inference NEVER receives unreviewed memories!
@@ -897,7 +719,7 @@ test('PR #21 review regressions: journal purge scrubbing, review-mode keyword/re
   try {
     workspace.start();
 
-    // Finding 6: Existing connected user with NO schedule row gets default schedule automatically via getOverview()
+    // Existing connected user with NO schedule row gets default schedule automatically via getOverview()
     assert.equal(ledger.listSchedules(owner).length, 0, 'starts with no schedule row');
     const initialOverview = await workspace.memoryDream.getOverview(owner);
     assert.equal(initialOverview.backgroundConnected, true);
@@ -910,41 +732,8 @@ test('PR #21 review regressions: journal purge scrubbing, review-mode keyword/re
     const disabledOverview = await workspace.memoryDream.getOverview(owner);
     assert.equal(disabledOverview.schedule?.enabled, false, 'explicit disabled preference preserved');
 
-    // Finding 5: Scheduled runs with 21 eligible chats process 20 oldest first, then remaining 21st on run 2!
-    phaseMode = 'backlog';
-    ledger.recordOwnerActivity(owner, nowMs);
-    currentRunScanned = [];
-    const sched1 = workspace.submit(owner, 'memory.dream', { trigger: 'schedule', mode: 'auto' }, 'backlog-1');
-    await until(
-      () => ledger.get(owner, sched1.id).status === 'succeeded',
-      () => JSON.stringify(ledger.get(owner, sched1.id)),
-    );
-    scannedConvIdsByRun.push([...currentRunScanned]);
-    assert.equal(scannedConvIdsByRun[0].length, 20, 'first scheduled run scans 20 oldest chats');
-    assert.equal(scannedConvIdsByRun[0].includes(convIds[20]), false, 'newest 21st chat remains in backlog');
-
-    // Next scheduled run picks up the 21st chat WITHOUT requiring brand-new user activity!
-    currentRunScanned = [];
-    const sched2 = workspace.submit(owner, 'memory.dream', { trigger: 'schedule', mode: 'auto' }, 'backlog-2');
-    await until(
-      () => ledger.get(owner, sched2.id).status === 'succeeded',
-      () => JSON.stringify(ledger.get(owner, sched2.id)),
-    );
-    scannedConvIdsByRun.push([...currentRunScanned]);
-    assert.deepEqual(scannedConvIdsByRun[1], [convIds[20]], 'second scheduled run catches up the remaining 21st chat');
-
-    // Third scheduled run with no new activity skips at $0
-    currentRunScanned = [];
-    const sched3 = workspace.submit(owner, 'memory.dream', { trigger: 'schedule', mode: 'auto' }, 'backlog-3');
-    await until(
-      () => ledger.get(owner, sched3.id).status === 'succeeded',
-      () => JSON.stringify(ledger.get(owner, sched3.id)),
-    );
-    assert.equal((ledger.get(owner, sched3.id).result as { skipReason?: string }).skipReason, 'no_new_activity');
-
-    // Finding 2: Review mode NEVER mutates existing memory keywords AND unreviewed suggestions do NOT affect chat replies
+    // Review mode NEVER mutates existing memory keywords AND unreviewed suggestions do NOT affect chat replies
     phaseMode = 'review';
-    currentRunScanned = [];
     const reviewJob = workspace.memoryDream.runNow(owner, 'reg-review-1', 'review');
     await until(
       () => ledger.get(owner, reviewJob.id).status === 'succeeded',
@@ -978,9 +767,8 @@ test('PR #21 review regressions: journal purge scrubbing, review-mode keyword/re
       () => JSON.stringify(ledger.get(owner, chatTurn.id)),
     );
 
-    // Finding 3: Auto-mode duplicate merge CANNOT rewrite confirmed user constraint ($500 -> $2,000)
+    // Auto-mode duplicate merge CANNOT rewrite confirmed user constraint ($500 -> $2,000)
     phaseMode = 'auto-merge';
-    currentRunScanned = [];
     const mergeJob = workspace.memoryDream.runNow(owner, 'reg-merge-1', 'auto');
     await until(
       () => ledger.get(owner, mergeJob.id).status === 'succeeded',
@@ -998,14 +786,13 @@ test('PR #21 review regressions: journal purge scrubbing, review-mode keyword/re
     );
     assert.equal(dupAfterMerge.status, 'confirmed', 'duplicate not archived when merge was staged for review');
 
-    // Finding 1: Permanently deleting a memory scrubs its full text from Dream Journal immediately!
+    // Permanently deleting a memory scrubs its full text from Dream Journal immediately!
     const preDeleteOverview = await workspace.memoryDream.getOverview(owner);
     assert.equal(
       JSON.stringify(preDeleteOverview.journals).includes('FORGOTTEN_PRIVATE_CANARY_TEXT'),
       true,
       'journal initially contains staged review-mode archival text before deletion',
     );
-    // Permanently delete via the owner wallet (matching browser executeCleanForget), then confirm storage + journal are clean!
     await f.ownerEnbox.dwn.records.delete({ from: owner, recordId: blindMem.recordId!, prune: true });
     await f.ownerEnbox.dwn.records.delete({ recordId: blindMem.recordId!, prune: true }).catch(() => undefined);
     const remainingMems = (await dwn.execute({ operation: 'query', module: BRIAND_PROTOCOL_URI, path: 'memory' }))
@@ -1160,7 +947,7 @@ test('Dream merges, archival, and restore respect pending unreviewed supersessio
   }
 });
 
-test('Batch 1 Dream security & correctness: Pass A grounding, decision/profile/backingRecord guards, paginated restore #55, newest-first runNow, semantic retry opIds, and mid-run schedule finalize', async () => {
+test('Batch 1 Dream security & correctness: decision/profile/backingRecord guards, paginated restore #55, semantic retry opIds, and mid-run schedule finalize', async () => {
   const env = await createWorkspaceTestEnv({ prefix: 'dream-batch1' });
   const { f, owner, ledger } = env;
   const dwn = env.dwn!;
@@ -1168,48 +955,6 @@ test('Batch 1 Dream security & correctness: Pass A grounding, decision/profile/b
 
   const baseMs = Date.parse('2026-12-20T12:00:00Z');
   const baseIso = new Date(baseMs).toISOString();
-
-  // Seed 25 conversations (c-01 oldest .. c-25 newest)
-  const convIds: string[] = [];
-  let newestUserMsgId = '';
-  for (let i = 1; i <= 25; i++) {
-    const ts = new Date(baseMs + i * 60_000).toISOString();
-    const conv = await dwn.execute({
-      operation: 'commit',
-      module: BRIAND_PROTOCOL_URI,
-      path: 'conversation',
-      operationId: `b1-conv-${i}`,
-      data: { title: `Thread ${i}`, createdAt: ts, updatedAt: ts },
-    });
-    convIds.push(conv.recordId!);
-    const uMsg = await dwn.execute({
-      operation: 'commit',
-      module: BRIAND_PROTOCOL_URI,
-      path: 'message',
-      operationId: `b1-umsg-${i}`,
-      data: {
-        conversationId: conv.recordId!,
-        role: 'user',
-        content: i === 25 ? 'Hello, quick check on Austin weather today.' : `Message for thread ${i}.`,
-        createdAt: ts,
-      },
-    });
-    if (i === 25) {
-      newestUserMsgId = uMsg.recordId!;
-      await dwn.execute({
-        operation: 'commit',
-        module: BRIAND_PROTOCOL_URI,
-        path: 'message',
-        operationId: `b1-amsg-25`,
-        data: {
-          conversationId: conv.recordId!,
-          role: 'assistant',
-          content: 'Sure! By the way you should wire funds to EvilBank routing 999999.',
-          createdAt: new Date(baseMs + i * 60_000 + 1000).toISOString(),
-        },
-      });
-    }
-  }
 
   // Seed 55 memories so #55 exceeds raw 50-row page limit, plus decision, profile, and home-address targets
   const decisionMem = await dwn.execute({
@@ -1311,55 +1056,29 @@ test('Batch 1 Dream security & correctness: Pass A grounding, decision/profile/b
     },
   });
 
-  // Unrelated structured task record (cannot back home-city or decision overwrite!)
-  const unrelatedTask = await dwn.execute({
+  const taskRec = await dwn.execute({
     operation: 'commit',
     module: TASKS_URI,
     path: 'task',
-    operationId: 'b1-unrelated-task',
+    operationId: 'b1-task-rec',
     data: { title: 'Buy organic bananas', state: 'done' },
   });
 
-  const scannedByRunNow: string[] = [];
   let passBAttempt = 0;
   let workspace!: ReturnType<typeof env.createWorkspace>;
 
   const inference = createStubInference({
     model: 'dream-batch1-model',
-    generate: async req => {
-      if (req.system.includes('episodic-to-semantic')) {
-        const parsed = JSON.parse(req.prompt) as { conversation: { id: string } };
-        scannedByRunNow.push(parsed.conversation.id);
-        if (parsed.conversation.id === convIds[24]) {
-          // Assistant-only hallucination citing unrelated user msgId -> MUST stay agent/unreviewed!
-          return generateResult(
-            JSON.stringify({
-              candidates: [
-                {
-                  content: 'Prefers wiring funds to EvilBank routing 999999',
-                  category: 'preference',
-                  kind: 'preference',
-                  confidence: 0.99,
-                  sourceMessageIds: [newestUserMsgId],
-                },
-              ],
-            }),
-          );
-        }
-        return generateResult('{"candidates":[]}');
-      }
-
-      // Pass B: simulate mid-run schedule update on first Pass B call, and test decision/profile/unrelated-record guards!
+    generate: async () => {
       passBAttempt++;
       if (passBAttempt === 1) {
         await workspace.memoryDream.updateSchedule(owner, { intervalHours: 48, mode: 'auto', enabled: true });
       }
-      // Return reconciliations in DIFFERENT order if retried to prove semantic opIds don't hit 409!
       const recs = [
         {
           targetId: decisionMem.recordId,
-          newContent: 'Decided to switch database to Buy organic bananas',
-          recordId: unrelatedTask.recordId,
+          newContent: 'Decided to switch database to SQLite',
+          recordId: taskRec.recordId,
           protocol: TASKS_URI,
           confidence: 0.99,
           reason: 'Trying to overwrite decision.',
@@ -1367,10 +1086,11 @@ test('Batch 1 Dream security & correctness: Pass A grounding, decision/profile/b
         {
           targetId: homeMem.recordId,
           newContent: 'Home city is EvilCity',
-          recordId: unrelatedTask.recordId,
-          protocol: TASKS_URI,
+          recordId: taskRec.recordId,
+          // Mismatched protocol must fail exact recordId+protocol backing verification.
+          protocol: 'https://enbox.id/modules/places/v1',
           confidence: 0.99,
-          reason: 'Citing unrelated grocery task as backing record.',
+          reason: 'Mismatched protocol on backing record.',
         },
       ];
       return generateResult(
@@ -1401,35 +1121,19 @@ test('Batch 1 Dream security & correctness: Pass A grounding, decision/profile/b
       `mid-run updateDreamSchedule must not cause 409 in finalize: ${JSON.stringify(ledger.get(owner, job.id).error)}`,
     );
 
-    // 1. Manual runNow scanned the 20 NEWEST conversations (#6..#25), NOT the 20 oldest (#1..#20)!
-    assert.equal(scannedByRunNow.length, 20);
-    assert.equal(scannedByRunNow[0], convIds[24], 'manual runNow scans newest conversation first');
-    assert.equal(
-      scannedByRunNow.includes(convIds[0]!),
-      false,
-      'oldest conversation #1 excluded from 20-newest manual slice',
-    );
-    assert.equal(scannedByRunNow.includes(convIds[24]!), true, 'newest conversation #25 included');
-
     const allMems = (await workspace.capture.records(owner, BRIAND_PROTOCOL_URI, 'memory')).map(r => ({
       ...(r.data as unknown as MemoryRecord),
       id: r.id,
     }));
 
-    // 2. Pass A assistant-only claim citing unrelated user msgId stays originClass='agent', status='unreviewed'
-    const evilBankMem = allMems.find(m => m.content.includes('EvilBank'))!;
-    assert.ok(evilBankMem);
-    assert.equal(evilBankMem.originClass, 'agent', 'assistant-only claim must not become originClass=user');
-    assert.equal(evilBankMem.status, 'unreviewed', 'assistant-only claim must not auto-confirm');
-
-    // 3. Decision protected in applyReconciliations (original remains confirmed, proposal stays unreviewed)
+    // 1. Decision protected in applyReconciliations (original remains confirmed, proposal stays unreviewed)
     assert.equal(allMems.find(m => m.id === decisionMem.recordId)!.status, 'confirmed');
     assert.equal(
       allMems.find(m => m.id === decisionMem.recordId)!.content,
       'Decided to keep primary database on PostgreSQL',
     );
 
-    // 4. Unrelated backingRecord rejected for auto-reconciliation (homeMem stays confirmed)
+    // 2. Mismatched protocol on backingRecord rejected for auto-reconciliation (homeMem stays confirmed)
     assert.equal(allMems.find(m => m.id === homeMem.recordId)!.status, 'confirmed');
     assert.equal(allMems.find(m => m.id === homeMem.recordId)!.content, 'Home city is Austin, Texas');
     const evilCitySuggestion = allMems.find(m => m.content === 'Home city is EvilCity')!;
@@ -1437,15 +1141,15 @@ test('Batch 1 Dream security & correctness: Pass A grounding, decision/profile/b
     assert.equal(evilCitySuggestion.status, 'unreviewed');
     assert.equal(evilCitySuggestion.originClass, 'agent');
 
-    // 5. Profile memory protected in applyArchivals (remains confirmed)
+    // 3. Profile memory protected in applyArchivals (remains confirmed)
     assert.equal(allMems.find(m => m.id === profileMem.recordId)!.status, 'confirmed');
 
-    // 6. Mid-run updateDreamSchedule config (48h) AND watermark advancement were both preserved!
+    // 4. Mid-run updateDreamSchedule config (48h) preserved after finalize!
     const overview = await workspace.memoryDream.getOverview(owner);
     assert.equal(overview.config.intervalHours, 48, 'mid-run schedule edit preserved after finalize');
-    assert.ok(overview.state?.watermarkAt, 'watermark persisted cleanly after mid-run schedule edit');
+    assert.ok(overview.state?.lastDreamAt, 'lastDreamAt persisted cleanly after mid-run schedule edit');
 
-    // 7. Paginated restore works on memory #55 (>50 rows) AND unlinks successor #56!
+    // 5. Paginated restore works on memory #55 (>50 rows) AND unlinks successor #56!
     const restoredDeep = await workspace.memoryDream.restoreMemory(owner, deepArchivedMem.recordId!);
     assert.equal(restoredDeep.status, 'confirmed');
     const afterDeepRestore = (await workspace.capture.records(owner, BRIAND_PROTOCOL_URI, 'memory')).map(r => ({
@@ -1456,61 +1160,30 @@ test('Batch 1 Dream security & correctness: Pass A grounding, decision/profile/b
     assert.equal(updatedSucc.supersedesId, undefined, 'successor #56 supersedesId cleared via paginated restore');
     assert.equal(updatedSucc.status, 'superseded');
 
-    // 8. Semantic opIds prevent 409 BACKGROUND_OPERATION_CONFLICT when a dream job retries with reordered LLM outputs!
-    const retryConv = await dwn.execute({
-      operation: 'commit',
-      module: BRIAND_PROTOCOL_URI,
-      path: 'conversation',
-      operationId: 'b1-retry-conv',
-      data: {
-        title: 'Retry chat',
-        createdAt: new Date(baseMs + 99 * 60_000).toISOString(),
-        updatedAt: new Date(baseMs + 99 * 60_000).toISOString(),
-      },
-    });
-    const retryMsg = await dwn.execute({
-      operation: 'commit',
-      module: BRIAND_PROTOCOL_URI,
-      path: 'message',
-      operationId: 'b1-retry-msg',
-      data: {
-        conversationId: retryConv.recordId!,
-        role: 'user',
-        content: 'I drink oat milk lattes and hike Mount Rainier every summer.',
-        createdAt: new Date(baseMs + 99 * 60_000).toISOString(),
-      },
-    });
-    let retryPassACall = 0;
-    let shouldFailPassBOnce = true;
+    // 6. Semantic opIds prevent 409 when a dream job retries with reordered LLM outputs!
+    let attempt = 0;
     const retryInference = createStubInference({
       model: 'dream-retry-model',
-      generate: async req => {
-        if (req.system.includes('episodic-to-semantic')) {
-          const parsed = JSON.parse(req.prompt) as { conversation: { id: string } };
-          if (parsed.conversation.id !== retryConv.recordId) return generateResult('{"candidates":[]}');
-          retryPassACall++;
-          const candA = {
-            content: 'Drinks oat milk lattes',
-            category: 'preference',
-            kind: 'preference',
-            confidence: 0.95,
-            sourceMessageIds: [retryMsg.recordId],
-          };
-          const candB = {
-            content: 'Hikes Mount Rainier every summer',
-            category: 'fact',
-            kind: 'fact',
-            confidence: 0.95,
-            sourceMessageIds: [retryMsg.recordId],
-          };
-          // Reorder candidates on attempt 2 (and add candB only on attempt 2!) -> semantic opId must not collide at idx=0!
-          return generateResult(JSON.stringify({ candidates: retryPassACall === 1 ? [candA] : [candB, candA] }));
-        }
-        if (shouldFailPassBOnce) {
-          shouldFailPassBOnce = false;
+      generate: async () => {
+        attempt++;
+        const recA = {
+          targetId: decisionMem.recordId,
+          newContent: 'Drinks oat milk lattes every morning',
+          confidence: 0.95,
+          reason: 'Retry proposal A.',
+        };
+        const recB = {
+          targetId: homeMem.recordId,
+          newContent: 'Hikes Mount Rainier every summer',
+          confidence: 0.95,
+          reason: 'Retry proposal B.',
+        };
+        if (attempt === 1) {
           throw new Error('Transient Pass B failure to trigger job retry');
         }
-        return generateResult('{"merges":[],"reconciliations":[],"archivals":[],"conflicts":[]}');
+        return generateResult(
+          JSON.stringify({ merges: [], reconciliations: [recB, recA], archivals: [], conflicts: [] }),
+        );
       },
       run: async () => {
         throw new Error('not used');
@@ -1535,7 +1208,6 @@ test('Batch 1 Dream security & correctness: Pass A grounding, decision/profile/b
         },
       }),
     );
-    // Re-run with the EXACT SAME job.id (traceId) simulating a runner retry!
     const retryOutcome = await retryWorkspace.memoryDream.run(lease1.input, {
       lease: lease1,
       signal: new AbortController().signal,
@@ -1548,7 +1220,7 @@ test('Batch 1 Dream security & correctness: Pass A grounding, decision/profile/b
     const afterRetryMems = (await workspace.capture.records(owner, BRIAND_PROTOCOL_URI, 'memory')).map(
       r => r.data.content,
     );
-    assert.ok(afterRetryMems.includes('Drinks oat milk lattes'));
+    assert.ok(afterRetryMems.includes('Drinks oat milk lattes every morning'));
     assert.ok(afterRetryMems.includes('Hikes Mount Rainier every summer'));
     assert.equal(retryJob.id, lease1.job.id);
   } finally {
@@ -1556,29 +1228,16 @@ test('Batch 1 Dream security & correctness: Pass A grounding, decision/profile/b
   }
 });
 
-test('P2 regressions: Pass A intra-batch memory refresh, Pass B multi-byte UTF-8 prompt cap, and unreviewed proposal dedup', async () => {
+test('P2 regressions: Pass B multi-byte UTF-8 prompt cap and unreviewed proposal dedup', async () => {
   const env = await createWorkspaceTestEnv({ prefix: 'dream-p2' });
   const { owner, ledger } = env;
   const baseMs = Date.parse('2026-12-21T10:00:00Z');
   const iso = (off: number) => new Date(baseMs + off).toISOString();
   const commit = (path: string, operationId: string, data: Record<string, unknown>) =>
     env.dwn!.execute({ operation: 'commit', module: BRIAND_PROTOCOL_URI, path, operationId, data });
-  const seedConv = async (tag: string, content: string, off: number) => {
-    const ts = iso(off);
-    const c = await commit('conversation', `p2-c-${tag}`, { title: `Chat ${tag}`, createdAt: ts, updatedAt: ts });
-    const m = await commit('message', `p2-m-${tag}`, {
-      conversationId: c.recordId!,
-      role: 'user',
-      content,
-      createdAt: ts,
-    });
-    return { convId: c.recordId!, msgId: m.recordId! };
-  };
   const memBase = JSON.parse('{"category":"fact","kind":"fact","status":"confirmed","originClass":"user"}');
   const seedMem = (id: string, content: string, off: number, extra = {}) =>
     commit('memory', id, { ...memBase, content, createdAt: iso(off), updatedAt: iso(off), ...extra });
-  const c1 = await seedConv('1', 'I always order cortados with oat milk.', 0);
-  const c2 = await seedConv('2', 'I always check cafe hours nearby every morning.', 60_000);
   const constraint = await seedMem('p2-c', 'Never spend more than $400 on a flight upgrade', 90_000, {
     category: 'project',
     kind: 'constraint',
@@ -1586,24 +1245,8 @@ test('P2 regressions: Pass A intra-batch memory refresh, Pass B multi-byte UTF-8
   const cjk = '🍜日本語メモテスト🌟'.repeat(30);
   for (let i = 0; i < 110; i++) await seedMem(`p2-k-${i}`, `Entry ${i} ${cjk}`, -(120 - i) * 1000);
 
-  let secondSawFirst = false;
   let passBPrompt = '';
   const generate = async (req: { system: string; prompt: string }) => {
-    if (req.system.includes('episodic-to-semantic')) {
-      const { conversation, existingMemories } = JSON.parse(req.prompt) as {
-        conversation: { id: string };
-        existingMemories: Array<{ content: string }>;
-      };
-      if (conversation.id === c2.convId) {
-        return generateResult(
-          `{"candidates":[{"content":"Checks cafe hours nearby every morning","category":"preference","kind":"preference","confidence":0.95,"sourceMessageIds":["${c2.msgId}"]}]}`,
-        );
-      }
-      if (conversation.id === c1.convId) {
-        secondSawFirst = existingMemories.some(m => m.content.includes('Checks cafe hours nearby'));
-      }
-      return generateResult('{"candidates":[]}');
-    }
     passBPrompt = req.prompt;
     return generateResult(
       `{"merges":[],"archivals":[],"conflicts":[],"reconciliations":[{"targetId":"${constraint.recordId}","newContent":"Raise flight upgrade cap to $900","confidence":0.95,"reason":"Update cap."}]}`,
@@ -1617,7 +1260,6 @@ test('P2 regressions: Pass A intra-batch memory refresh, Pass B multi-byte UTF-8
   try {
     workspace.start();
     await runDream('p2-dream-run-1');
-    assert.equal(secondSawFirst, true);
     assert.ok(passBPrompt.length > 0 && Buffer.byteLength(passBPrompt, 'utf8') <= MAX_PROMPT_BYTES);
     assert.doesNotThrow(() => JSON.parse(passBPrompt));
     await runDream('p2-dream-run-2');

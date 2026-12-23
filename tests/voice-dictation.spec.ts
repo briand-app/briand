@@ -1,7 +1,6 @@
 import { test, expect, type Page } from '@playwright/test';
 import { mockBrowserData } from './browser-data-mock';
 import { mockBackgroundApi, mockStandardApiRoutes } from './background-api-mock';
-import { joinTranscriptParts, LiveSpeechTranscriber, PcmResampler } from '../apps/web/src/voice-pcm-stream';
 
 async function installMockMic(page: Page, options: { denyPermission?: boolean; emitVoice?: boolean } = {}) {
   const { denyPermission = false, emitVoice = true } = options;
@@ -275,80 +274,38 @@ test('hides microphone button when speechReady is false on the server', async ({
   await expect(page.getByRole('button', { name: 'Dictate message', exact: true })).toHaveCount(0);
 });
 
-test('LiveSpeechTranscriber downsamples cleanly at 44.1/48kHz, self-corrects early partials from sample 0, and finalizes in 0ms when caught up', async () => {
-  // Exact fractional decimation at 48 kHz and stateful 44.1 kHz across chunk boundaries
-  const src48 = new Float32Array(4800).fill(0.5);
-  const down48 = new PcmResampler(48_000, 16_000).push(src48);
-  expect(down48.length).toBe(1600);
-  expect(down48[0]).toBeCloseTo(0.5, 4);
-
-  const resampler44 = new PcmResampler(44_100, 16_000);
-  let total44 = 0;
-  for (let i = 0; i < 10; i++) {
-    const out = resampler44.push(new Float32Array(2048).fill(0.25));
-    total44 += out.length;
-    if (out.length) expect(out[0]).toBeCloseTo(0.25, 4);
-  }
-  expect(total44).toBeGreaterThanOrEqual(7420);
-  expect(total44).toBeLessThanOrEqual(7440);
-
-  // Overlap deduplication removes boundary duplicates and stray partial periods
-  expect(joinTranscriptParts('What is the weather in Miami.', 'in Miami today and tomorrow?')).toBe(
-    'What is the weather in Miami today and tomorrow?',
-  );
-  expect(joinTranscriptParts('Hello world', 'how are you?')).toBe('Hello world how are you?');
-
-  // LiveSpeechTranscriber keeps full audio from sample 0 (even after a brief 500ms breath pause!)
-  // so an early garbled partial self-corrects completely instead of freezing a bad prefix.
-  const partials: string[] = [];
-  const calls: Array<{ durationMs: number; replace?: boolean }> = [];
-  const replies = ['When the man', "I'm going to Miami BitDevs tonight, what are some good topics?"];
-  const streamer = new LiveSpeechTranscriber({
-    chunkIntervalMs: 500,
-    clausePauseMs: 300,
-    transcribe: async (audio, _signal, opts) => {
-      calls.push({ durationMs: audio.durationMs, replace: opts?.replace });
-      return replies.shift() ?? "I'm going to Miami BitDevs tonight, what are some good topics?";
-    },
-    onPartial: text => partials.push(text),
-  });
-
-  const makeSpeech = (ms: number) => {
-    const out = new Float32Array(Math.round(16 * ms));
-    for (let i = 0; i < out.length; i++) out[i] = Math.sin(i * 0.15) * 0.35;
-    return out;
-  };
-
-  // Push 600 ms of speech -> early garbled partial arrives
-  streamer.pushSamples(makeSpeech(600), true, 1000);
-  await new Promise(r => setTimeout(r, 20));
-  expect(partials).toEqual(['When the man']);
-  expect(calls.length).toBe(1);
-  expect(calls[0].replace).toBe(true);
-
-  // Brief 400ms breath pause + second clause -> full audio from sample 0 is sent and self-corrects!
-  streamer.tick(false, 1400);
-  streamer.pushSamples(makeSpeech(700), true, 1700);
-  await new Promise(r => setTimeout(r, 20));
-  expect(partials.at(-1)).toBe("I'm going to Miami BitDevs tonight, what are some good topics?");
-  expect(calls.length).toBe(2);
-  expect(calls[1].durationMs).toBeGreaterThanOrEqual(1200);
-
-  // Finalize after speech already caught up -> 0 extra STT calls and clean self-corrected text!
-  const finalText = await streamer.finalize();
-  expect(finalText).toBe("I'm going to Miami BitDevs tonight, what are some good topics?");
-  expect(calls.length).toBe(2);
-  streamer.dispose();
-});
-
-test('streaming composer dictation populates the prompt live while speaking, restores draft on cancel, and auto-submits on pause', async ({
-  page,
-}) => {
-  // Install PCM-streaming mock mic with controllable speaking/paused state
+test('hands-free dictation transcribes once on pause and auto-submits cleanly', async ({ page }) => {
   await page.addInitScript(() => {
-    const stoppedTracks: string[] = [];
-    const state = { speaking: true, stoppedTracks };
-    (window as any).__streamVoice = state;
+    const state = { speaking: true };
+    (window as any).__pauseVoice = state;
+
+    function makeSyntheticWav(): Uint8Array {
+      const sampleRate = 16000;
+      const count = 6400;
+      const dataBytes = count * 2;
+      const buf = new ArrayBuffer(44 + dataBytes);
+      const view = new DataView(buf);
+      const write = (off: number, s: string) => {
+        for (let i = 0; i < s.length; i++) view.setUint8(off + i, s.charCodeAt(i));
+      };
+      write(0, 'RIFF');
+      view.setUint32(4, 36 + dataBytes, true);
+      write(8, 'WAVE');
+      write(12, 'fmt ');
+      view.setUint32(16, 16, true);
+      view.setUint16(20, 1, true);
+      view.setUint16(22, 1, true);
+      view.setUint32(24, sampleRate, true);
+      view.setUint32(28, sampleRate * 2, true);
+      view.setUint16(32, 2, true);
+      view.setUint16(34, 16, true);
+      write(36, 'data');
+      view.setUint32(40, dataBytes, true);
+      for (let i = 0; i < count; i++) {
+        view.setInt16(44 + i * 2, Math.round(Math.sin((2 * Math.PI * 440 * i) / sampleRate) * 0.4 * 0x7fff), true);
+      }
+      return new Uint8Array(buf);
+    }
 
     Object.defineProperty(navigator, 'mediaDevices', {
       configurable: true,
@@ -359,10 +316,7 @@ test('streaming composer dictation populates the prompt live while speaking, res
             readyState: 'live',
             onended: null as (() => void) | null,
             stop() {
-              if (this.readyState !== 'ended') {
-                this.readyState = 'ended';
-                stoppedTracks.push('stopped');
-              }
+              this.readyState = 'ended';
             },
           };
           return { getTracks: () => [track], getAudioTracks: () => [track] };
@@ -381,16 +335,18 @@ test('streaming composer dictation populates the prompt live while speaking, res
         this.state = 'recording';
       }
       stop() {
+        if (this.state === 'inactive') return;
         this.state = 'inactive';
+        const wav = makeSyntheticWav();
+        this.ondataavailable?.({ data: new Blob([wav.buffer as ArrayBuffer], { type: 'audio/wav' }) });
         this.dispatchEvent(new Event('stop'));
       }
     }
     (window as any).MediaRecorder = MockMediaRecorder;
 
-    class StreamingMockAudioContext {
+    class PauseMockAudioContext {
       state = 'running';
       sampleRate = 16000;
-      destination = {};
       resume() {
         return Promise.resolve();
       }
@@ -399,9 +355,6 @@ test('streaming composer dictation populates the prompt live while speaking, res
       }
       createMediaStreamSource() {
         return { connect() {}, disconnect() {} };
-      }
-      createGain() {
-        return { gain: { value: 0 }, connect() {}, disconnect() {} };
       }
       createAnalyser() {
         return {
@@ -422,46 +375,24 @@ test('streaming composer dictation populates the prompt live while speaking, res
           },
         };
       }
-      createScriptProcessor(bufferSize: number) {
-        const proc: any = {
-          onaudioprocess: null as ((ev: any) => void) | null,
-          connect() {},
-          disconnect() {
-            clearInterval(timer);
-          },
-        };
-        const timer = setInterval(() => {
-          if (!proc.onaudioprocess) return;
-          const samples = new Float32Array(bufferSize);
-          if (state.speaking) {
-            for (let i = 0; i < samples.length; i++) {
-              samples[i] = Math.sin(i * 0.15) * 0.35;
-            }
-          }
-          proc.onaudioprocess({
-            inputBuffer: { getChannelData: () => samples },
-          });
-        }, 120);
-        return proc;
+      decodeAudioData() {
+        return Promise.reject(new Error('Use raw wav directly in mock'));
       }
     }
-    (window as any).AudioContext = StreamingMockAudioContext;
+    (window as any).AudioContext = PauseMockAudioContext;
   });
 
   await mockBrowserData(page, { connected: true });
   const records: Record<string, any[]> = { conversation: [], message: [], memory: [], run: [] };
-  const requests: Array<{ path: string; method: string; body: any; url?: string }> = [];
-  let sttCalls = 0;
+  const requests: Array<{ path: string; method: string; body: any }> = [];
 
   await mockStandardApiRoutes(page, records, {
     requests,
     status: { speechReady: true },
     onRoute: async ({ path, json }) => {
       if (path === '/api/inference/transcribe') {
-        sttCalls++;
-        const text = sttCalls === 1 ? 'What is the weather' : 'What is the weather in Miami today?';
         await json({
-          text,
+          text: 'What is the weather in Miami today?',
           model: 'mistralai/voxtral-mini-transcribe-3-0',
           durationSeconds: 1.0,
           usage: { promptTokens: 0, completionTokens: 0, totalTokens: 15, cost: 0.0001 },
@@ -482,26 +413,15 @@ test('streaming composer dictation populates the prompt live while speaking, res
   await page.route('**/api/background/access?*', route => route.fulfill({ json: { ready: true } }));
 
   await page.goto('/');
-  const textbox = page.getByRole('textbox', { name: 'Message Briand' });
-
-  // 1) Start dictating with an existing draft, verify live words populate BEFORE stopping, then cancel restores original draft
-  await textbox.fill('Existing note');
   await page.getByRole('button', { name: 'Dictate message', exact: true }).click();
-  await expect(textbox).toHaveValue(/Existing note What is the weather/, { timeout: 4000 });
   await expect(page.locator('.voice-waveform')).toBeVisible();
-  await page.getByRole('button', { name: 'Cancel dictation', exact: true }).click();
-  await expect(textbox).toHaveValue('Existing note');
-
-  // 2) Clear draft, start dictating again, see prompt populate live, then pause -> auto-submits!
-  await textbox.fill('');
-  await page.getByRole('button', { name: 'Dictate message', exact: true }).click();
-  await expect(textbox).toHaveValue(/What is the weather in Miami today\?/, { timeout: 4000 });
-  // Simulate user pausing (silence)
+  // Speak past minSpeechMs (350ms), then pause -> single transcribe call and auto-submit!
+  await page.waitForTimeout(550);
+  expect(requests.filter(r => r.path === '/api/inference/transcribe')).toHaveLength(0);
   await page.evaluate(() => {
-    (window as any).__streamVoice.speaking = false;
+    (window as any).__pauseVoice.speaking = false;
   });
 
-  // Pause triggers automatic submission without clicking Finish or Send
   await expect(page.locator('.message-assistant')).toContainText('sunny and 78 degrees in Miami', { timeout: 6000 });
-  expect(requests.some(r => r.path === '/api/inference/transcribe' && r.url?.includes('replace=1'))).toBe(true);
+  expect(requests.filter(r => r.path === '/api/inference/transcribe')).toHaveLength(1);
 });

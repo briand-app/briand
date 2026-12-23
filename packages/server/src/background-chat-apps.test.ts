@@ -162,7 +162,7 @@ test('Phase 1 save-to-build handoff: survives approval, duplicates, timeout-with
     | 'app_before_save'
     | 'unrelated_read_wait';
   let scenario: Scenario = 'approve';
-  const observedResumes: Array<{ research?: boolean; lastUserMsg: string; settlement?: string; dupResult?: unknown }> =
+  const observedResumes: Array<{ research?: boolean; lastUserMsg: string; settlement?: string; toolNames: string[] }> =
     [];
   const observedUnrelatedBuild: Array<unknown> = [];
 
@@ -184,21 +184,11 @@ test('Phase 1 save-to-build handoff: survives approval, duplicates, timeout-with
           });
 
         if (input.resumeContext) {
-          let dupResult: unknown;
-          if (scenario === 'approve') {
-            // Simulate model trying to call app_build again on resume; must suppress duplicate.
-            dupResult = (
-              await appTool.execute(
-                { modules: [EVENTS], request: 'Build an interactive event app.' },
-                { signal, callId: 'dup-app' },
-              )
-            ).result;
-          }
           observedResumes.push({
             research: input.research,
             lastUserMsg: input.messages.at(-1)?.content ?? '',
             settlement: input.resumeContext.settlementSummary,
-            dupResult,
+            toolNames: (input.tools ?? []).map(t => t.definition.function.name),
           });
           return reply('Settled records and app status confirmed.');
         }
@@ -406,9 +396,14 @@ test('Phase 1 save-to-build handoff: survives approval, duplicates, timeout-with
       'original user prompt preserved as last message (policy intent)',
     );
     assert.equal(
-      (observedResumes[0].dupResult as { status: string }).status,
-      'already_queued',
-      'Pass 2 duplicate app_build suppressed',
+      observedResumes[0].toolNames.includes('app_build'),
+      false,
+      'Pass 2 finishing pass omits app_build when build is already queued',
+    );
+    assert.equal(
+      observedResumes[0].toolNames.includes('records_save'),
+      false,
+      'Pass 2 finishing pass omits records_save',
     );
     assert.equal(
       (done1.result as { assistantMessage: { appBuildJobIds?: string[] } }).assistantMessage.appBuildJobIds?.length,

@@ -4,7 +4,6 @@ import { apiCredentials, apiUrl, authHeaders, clearInferenceSessionToken } from 
 import { gatewayApi } from './approval-service';
 import { errorCodeOf, isTransientWorkspaceConnectError } from './error-text';
 import { ensureGatewaySession, retrySignInNow } from './inference-auth';
-import { getMachineStatus, verifyAndPinMachineEnclave, wakeMachine } from './enclave-client';
 import { requestedAccess, type ModuleAccessRequest } from '@briand/shared/record-schema';
 import { internalWorkspaceBundle } from '@briand/shared/workspace-protocol';
 import type { BackgroundJob, BackgroundJobKind, JobSteeringNote, TurnPlanStep } from '@briand/shared/background-jobs';
@@ -37,7 +36,7 @@ export async function openChangeStream(owner: string, signal: AbortSignal): Prom
 }
 
 export type BackgroundSetupStage =
-  'checking_session' | 'approving_access' | 'starting_workspace' | 'verifying_workspace' | 'securing_connection';
+  'checking_session' | 'approving_access' | 'starting_workspace' | 'securing_connection';
 
 export function describeBackgroundStage(stage?: BackgroundSetupStage): {
   title: string;
@@ -62,12 +61,6 @@ export function describeBackgroundStage(stage?: BackgroundSetupStage): {
         title: 'Starting your Briand workspace…',
         detail: 'Waking your private Briand workspace — first startup can take 10–20 seconds.',
         short: 'Starting workspace…',
-      };
-    case 'verifying_workspace':
-      return {
-        title: 'Verifying your Briand workspace…',
-        detail: 'Verifying your workspace before handing off your session.',
-        short: 'Verifying workspace…',
       };
     case 'securing_connection':
       return {
@@ -198,14 +191,16 @@ class BrowserBackgroundClient {
           }
           assertActive();
           setStage('starting_workspace');
-          const status = await getMachineStatus();
+          type MachineStatus = { machine?: { machineId?: string; enclavePublicKeyJwk?: JsonWebKey } | null };
+          const status = await backgroundApi<MachineStatus>('/machine/status');
           assertActive();
-          const machine = status.machine?.enclavePublicKeyJwk ? status.machine : (await wakeMachine()).machine;
+          const machine = status.machine?.enclavePublicKeyJwk
+            ? status.machine
+            : (await backgroundApi<MachineStatus>('/machine/wake', { method: 'POST', body: JSON.stringify({}) }))
+                .machine;
           assertActive();
-          setStage('verifying_workspace');
-          const key = await verifyAndPinMachineEnclave(machine);
-          assertActive();
-          if (!key || !machine?.machineId) throw new Error('Couldn’t verify your private workspace. Please retry.');
+          const key = machine?.enclavePublicKeyJwk;
+          if (!key || !machine?.machineId) throw new Error('Couldn’t reach your private workspace. Please retry.');
           setStage('securing_connection');
           const sealed = await browserData.sealWorkspaceSession(machine.machineId, key, Date.now());
           assertActive();

@@ -3,7 +3,6 @@ import { chmodSync, mkdtempSync, readFileSync, writeFileSync } from 'node:fs';
 import { tmpdir } from 'node:os';
 import { join } from 'node:path';
 import type { SealedMachineDelegatedSessionEnvelope } from '@briand/shared/capability-contract';
-import type { EnclaveAttestationDocument } from '@briand/shared/enclave-attestation';
 import type { JobDiagnosticEvent } from '../background-job-runner.js';
 import type { FleetLedger, FleetMachineState, MachineStatus } from '../fleet-ledger.js';
 import type { LocalWorkerMachineProvisionerOptions } from '../local-worker-provisioner.js';
@@ -20,8 +19,6 @@ export interface MachineStatusView {
   memoryMb: number;
   volumeGb: number;
   enclavePublicKeyJwk?: JsonWebKey;
-  coordinatorPublicKeyJwk?: { kty: 'OKP'; crv: 'Ed25519'; x: string };
-  enclaveAttestation?: EnclaveAttestationDocument;
   updatedAt?: string;
 }
 
@@ -133,10 +130,7 @@ export function resolveDefaultLotsRootDir(ledger: FleetLedger): string {
   return existing;
 }
 
-export function ledgerMachineToProvisioned(row: FleetMachineState, now: () => string): ProvisionedMachine {
-  const nowMs = Date.parse(now()) || Date.now();
-  const validAttestation =
-    row.enclaveAttestation && Date.parse(row.enclaveAttestation.expiresAt) > nowMs ? row.enclaveAttestation : undefined;
+export function ledgerMachineToProvisioned(row: FleetMachineState): ProvisionedMachine {
   return {
     machineId: row.machineId,
     volumeId: row.volumeId,
@@ -147,8 +141,6 @@ export function ledgerMachineToProvisioned(row: FleetMachineState, now: () => st
     volumeGb: WORKER_MACHINE_SPEC.volumeGb,
     ...(row.internalUrl ? { internalUrl: row.internalUrl } : {}),
     ...(row.enclavePublicKeyJwk ? { enclavePublicKeyJwk: row.enclavePublicKeyJwk } : {}),
-    ...(row.coordinatorPublicKeyJwk ? { coordinatorPublicKeyJwk: row.coordinatorPublicKeyJwk } : {}),
-    ...(validAttestation ? { enclaveAttestation: validAttestation } : {}),
   };
 }
 

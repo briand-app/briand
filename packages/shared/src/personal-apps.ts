@@ -91,7 +91,7 @@ export interface PersonalAppBinding {
   fingerprint: string;
   paths: string[];
   permissions: Array<'read' | 'write' | 'delete'>;
-  /** Compact schema contract snapshot captured at build time for additive vs breaking upgrade checks (Plan 18). */
+  /** Compact schema contract snapshot captured at build time for standalone source ZIP export. */
   schemaSnapshot?: {
     definition: ProtocolBundle['definition'];
     schemas: ProtocolBundle['schemas'];
@@ -108,14 +108,11 @@ export interface PersonalAppManifest {
   dataSources: import('./app-data-sources.js').AppDataSource[];
   services?: { dataSources: string; sourceToken: string };
 }
-export type SchemaUpdateCompatibility = 'additive' | 'breaking' | 'unknown';
-
 export interface PersonalAppSchemaUpdate {
   module: string;
   label: string;
   currentFingerprint: string;
-  compatibility: SchemaUpdateCompatibility;
-  reasons?: string[];
+  summary: string;
 }
 
 export interface PersonalApp {

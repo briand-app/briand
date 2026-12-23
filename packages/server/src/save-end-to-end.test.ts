@@ -359,12 +359,6 @@ test('a chat turn that proposes events with times on the clock: one press of Sav
     model: 'scripted',
     run: async input => {
       zoneTold = (input as { userTimeZone?: string }).userTimeZone;
-      const save = input.tools!.find(item => item.definition.function.name === 'records_save')!;
-      const call = (records: Record<string, unknown>[]) =>
-        save.execute({ module: EVENTS, path: 'event', records }, {} as never).then(outcome => {
-          toolResults.push((outcome as { result: unknown }).result);
-          return (outcome as { result: any }).result;
-        });
       if (input.recordResults?.length) {
         resumedWith = {
           research: (input as { research?: boolean }).research,
@@ -372,15 +366,18 @@ test('a chat turn that proposes events with times on the clock: one press of Sav
           asked: String(input.resumeContext?.settlementSummary ?? ''),
           lastUser: String(input.messages.at(-1)?.content ?? ''),
         };
-        // Run again after the owner's decision, the model sees the same request and saves the same things once
-        // more, reworded a little (seen live: the owner got the card they had just answered).
-        const repeat = await call([
-          ...clock.map(([title, time]) => ({ title, startsAt: `2026-11-23T${time}:00`, state: 'planned' })),
-          { title: 'Team offsite', startsOn: '2026-11-27', state: 'confirmed' },
-        ]);
-        resaved = repeat.status;
+        // On a finishing pass, records_save is omitted so the model cannot re-propose settled records.
+        resaved = input.tools!.some(item => item.definition.function.name === 'records_save')
+          ? 'tool_present'
+          : 'tool_omitted';
         return reply('Those are on your calendar.');
       }
+      const save = input.tools!.find(item => item.definition.function.name === 'records_save')!;
+      const call = (records: Record<string, unknown>[]) =>
+        save.execute({ module: EVENTS, path: 'event', records }, {} as never).then(outcome => {
+          toolResults.push((outcome as { result: unknown }).result);
+          return (outcome as { result: any }).result;
+        });
       // First the way the model wrote them. One is wrong in a way no zone can fix: an end with no start.
       const first = await call([
         ...clock.map(([title, time]) => ({
@@ -478,7 +475,7 @@ test('a chat turn that proposes events with times on the clock: one press of Sav
     );
     const done = ledger.get(owner, job.id);
     assert.equal(done.status, 'succeeded', `the turn ended ${done.status}: ${done.error?.code} ${done.error?.message}`);
-    assert.equal(resaved, 'already_settled', 'what the turn has saved is not proposed to the owner a second time');
+    assert.equal(resaved, 'tool_omitted', 'finishing pass omits records_save so settled items cannot be re-proposed');
     // Run again after approval, the turn finishes from what it had already found: no second round of looking up,
     // and the original user prompt stays in messages.at(-1) while draft + settlement live in server-owned resumeContext.
     assert.equal(resumedWith?.research, false);
