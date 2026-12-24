@@ -20,7 +20,6 @@ export function AppModals({ app }: { app: WorkspaceAppState }) {
           key={ownerDid}
           owner={ownerDid}
           draft={draftFromApp(nav.editingAppPane.app)}
-          context={nav.editingAppPane.buildJobId ? { buildJobId: nav.editingAppPane.buildJobId } : undefined}
           onClose={() => nav.setEditingAppPane(undefined)}
           onCreated={() => {
             nav.setEditingAppPane(undefined);

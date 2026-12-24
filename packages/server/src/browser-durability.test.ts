@@ -10,6 +10,7 @@ import {
 } from '@briand/web/conversation-importer';
 import { sanitizeProfileJson } from '@briand/web/profile-service';
 import { executeCleanForget } from '@briand/web/purge-service';
+import { buildConversationBundle } from '@briand/web/trace-bundle';
 import { hydrateNotebookText, planNotebookEdit } from '@briand/shared/notebook-crdt';
 
 function fixture() {
@@ -439,4 +440,97 @@ test('hydrateNotebookText and planNotebookEdit throw on corrupt/non-envelope del
   } finally {
     created.destroy();
   }
+});
+
+test('buildConversationBundle redacts API keys, Bearer tokens, secret keys, and JWK private fields across messages, traces, and memories', () => {
+  const secretSk = 'sk-proj-abc1234567890SECRETKEYXYZ';
+  const secretGh = 'ghp_1234567890abcdefghijklmnop';
+  const secretAws = 'AKIAIOSFODNN7EXAMPLE';
+  const secretBearer = 'eyJhbGciOiJIUzI1NiIsInR5cCI6IkpXVCJ9.eyJzdWIiOiIxMjM0NTY3ODkwIn0.signatureSecret123';
+  const secretPassword = 'super-secret-password-99';
+  const secretToken = 'opaque-session-token-xyz';
+  const secretJwkD = 'private-jwk-d-material-1234567890';
+  const secretJwkK = 'symmetric-jwk-k-material-1234567890';
+
+  const result = buildConversationBundle(
+    {
+      owner: 'did:example:alice',
+      conversation: {
+        id: 'conv-1',
+        title: `Debug ${secretSk}`,
+        createdAt: '2026-12-20T00:00:00Z',
+        updatedAt: '2026-12-20T00:00:00Z',
+      },
+      safeMessages: [
+        {
+          id: 'm1',
+          role: 'user',
+          content: `Keys: ${secretSk}, ${secretGh}, ${secretAws}, Authorization: Bearer ${secretBearer}`,
+          createdAt: '2026-12-20T00:00:00Z',
+        },
+      ],
+      traces: [
+        {
+          schemaVersion: 1,
+          traceId: 'trace-1',
+          kind: 'assistant.turn',
+          conversationId: 'conv-1',
+          status: 'completed',
+          usage: { promptTokens: 120, completionTokens: 45, totalTokens: 165 },
+          createdAt: '2026-12-20T00:00:00Z',
+          extra: {
+            password: secretPassword,
+            token: secretToken,
+            oauthToken: secretToken,
+            jwk: { kty: 'OKP', crv: 'Ed25519', x: 'public-x-value', d: secretJwkD },
+            symKey: { kty: 'oct', k: secretJwkK },
+          },
+        } as any,
+      ],
+      linkedJobs: [],
+      linkedApps: [],
+      linkedAppVersions: [],
+      linkedMemories: [
+        {
+          id: 'mem-1',
+          category: 'fact',
+          content: `GitHub token ${secretGh} and Bearer ${secretBearer}`,
+          updatedAt: '2026-12-20T00:00:00Z',
+        },
+      ],
+      linkedReviews: [],
+      linkedReceipts: [],
+    },
+    {
+      rating: 'down',
+      note: `Failed with key ${secretAws}`,
+      includeDiagnostics: true,
+      feedbackId: 'fb-redact-test',
+      submittedAt: '2026-12-20T00:00:00Z',
+    },
+  );
+
+  for (const leak of [
+    secretSk,
+    secretGh,
+    secretAws,
+    secretBearer,
+    secretPassword,
+    secretToken,
+    secretJwkD,
+    secretJwkK,
+  ]) {
+    assert.equal(result.json.includes(leak), false, `serialized JSON must not leak ${leak}`);
+    assert.equal(JSON.stringify(result.bundle).includes(leak), false, `bundle object must not leak ${leak}`);
+  }
+
+  const trace = result.bundle.traces?.[0] as any;
+  assert.deepEqual(trace.usage, { promptTokens: 120, completionTokens: 45, totalTokens: 165 });
+  assert.equal(trace.extra.password, '[redacted]');
+  assert.equal(trace.extra.token, '[redacted]');
+  assert.equal(trace.extra.oauthToken, '[redacted]');
+  assert.equal(trace.extra.jwk.x, 'public-x-value');
+  assert.equal(trace.extra.jwk.d, '[redacted]');
+  assert.equal(trace.extra.symKey.k, '[redacted]');
+  assert.ok(String((result.bundle.messages?.[0] as any).content).includes('Bearer [redacted]'));
 });

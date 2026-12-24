@@ -245,7 +245,6 @@ export class BackgroundSyncService {
       const found = existing.find(record => record.data.logicalId === logicalId);
       if (found && suppressed.has(await purgeTargetDigest('message', found.id))) continue;
       const operationId = `external-message:${hash(`${key}\0${sourceMessageId}\0${found?.dataCid ?? ''}\0${contentHash}`)}`;
-      let savedAny = false;
       if (!found || found.data.content !== message.content || found.data.role !== message.role) {
         const timestamp =
           typeof message.createdAt === 'string' && Number.isFinite(Date.parse(message.createdAt))
@@ -273,12 +272,10 @@ export class BackgroundSyncService {
         );
         if (!saved.committed || !saved.recordId)
           throw new JobExecutionError('SYNC_WRITE_UNCONFIRMED', 'The DWN has not confirmed a synced message.');
-        savedAny = true;
         acceptedCount += 1;
       } else {
         duplicateCount += 1;
       }
-      void savedAny;
       (checkpoint.mirrored ??= []).push(mirrorKey);
       context.checkpoint('messages_saved', checkpoint);
     }

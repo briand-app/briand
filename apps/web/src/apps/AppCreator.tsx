@@ -157,6 +157,10 @@ export default function AppCreator({
       removedModules.length > 0 ||
       writeChangedOnEdit);
 
+  useEffect(() => {
+    if (selected.length === 0 && selectedOnly) setSelectedOnly(false);
+  }, [selected.length, selectedOnly]);
+
   const toggleModule = (uri: string) => {
     const removing = selectedUris.has(uri);
     setSelected(current => (removing ? current.filter(value => value !== uri) : [...current, uri]));
@@ -223,6 +227,15 @@ export default function AppCreator({
         writeModules = selectedWriteModules;
       }
 
+      let cleanContext: AppJobContext | undefined;
+      if (context) {
+        const { buildJobId: _omitBuildJobId, ...rest } = context;
+        const kept = Object.fromEntries(
+          Object.entries(rest).filter(([, value]) => typeof value === 'string' && value.length > 0),
+        ) as AppJobContext;
+        if (Object.keys(kept).length > 0) cleanContext = kept;
+      }
+
       const input = {
         modules,
         request: request.trim().slice(0, MAX_APP_REQUEST_LENGTH),
@@ -231,7 +244,7 @@ export default function AppCreator({
         ...(writeModules !== undefined ? { writeModules } : {}),
         ...(revisionAccess ? { revisionAccess } : {}),
         ...(draft.appId ? { appId: draft.appId } : {}),
-        ...(context ? { context } : {}),
+        ...(cleanContext ? { context: cleanContext } : {}),
       };
       const requestId = 'app-draft:' + (await sha256Hex(JSON.stringify([draftKey, input])));
       await withApprovalReason(
@@ -428,7 +441,9 @@ export default function AppCreator({
                 })}
               </div>
             ) : (
-              <p className="background-muted">{term ? 'No matching modules.' : 'No modules available.'}</p>
+              <p className="background-muted">
+                {term ? 'No matching modules.' : selectedOnly ? 'No collections selected.' : 'No modules available.'}
+              </p>
             )}
           </fieldset>
 

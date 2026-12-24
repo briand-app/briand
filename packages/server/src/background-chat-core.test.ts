@@ -1,8 +1,9 @@
 import assert from 'node:assert/strict';
 import test from 'node:test';
-import type { BackgroundDataOperation } from '@briand/shared/background-data';
+import type { BackgroundDataOperation, BackgroundDataResult } from '@briand/shared/background-data';
 import { BRIAND_PROTOCOL_URI } from '@briand/shared/briand-protocol';
-import { moduleDirectory } from '@briand/shared/module-directory';
+import { findModule, moduleDirectory } from '@briand/shared/module-directory';
+import { NOTEBOOK_PROTOCOL_URI } from '@briand/shared/notebook-crdt';
 import { JobWaitError } from './background-job-runner.js';
 import {
   combinedWait,
@@ -489,4 +490,118 @@ test('P2 regressions: turn-plan boundaries & unique IDs and combinedWait bare re
   const modW = new JobWaitError('waiting_permission', 'CAPTURE_MODULE_ACCESS_REQUIRED', 'Bills', req);
   const renew = new JobWaitError('waiting_permission', 'BACKGROUND_PERMISSION_REQUIRED', 'Reconnect.');
   assert.equal(combinedWait([modW, renew], dir), renew);
+});
+
+test('Pass-1 committed save + Pass-1 notebook_write permission wait keeps notebook_write available on Pass 2 after permission is granted', async () => {
+  const EVENTS = findModule('events')!.bundle.definition.module;
+  const NOTEBOOK_BUNDLE = findModule(NOTEBOOK_PROTOCOL_URI)!.bundle;
+  let notebookAllowed = false;
+  let pass = 0;
+  let pass2ToolNames: string[] = [];
+  let pass2Research: boolean | undefined;
+  let pass2NotebookResult: Record<string, unknown> | undefined;
+  let notebookWriteCalls = 0;
+
+  const env = await createWorkspaceTestEnv({
+    prefix: 'pending-tool-wait',
+    approveModules: ['events'],
+    executeBackgroundData: async (_owner, op: BackgroundDataOperation, opts, fallback) => {
+      if (op.operation === 'notebook-write') {
+        notebookWriteCalls++;
+        return {
+          notebookPage: {
+            pageContextId: op.pageContextId,
+            text: op.text,
+            deltaCount: notebookWriteCalls,
+            deltaRecordId: `delta-${notebookWriteCalls}`,
+          },
+        };
+      }
+      const res = (await fallback(op, opts)) as BackgroundDataResult;
+      if (op.operation === 'status') {
+        return {
+          ...res,
+          modules: res.modules?.filter(uri => notebookAllowed || uri !== NOTEBOOK_PROTOCOL_URI),
+        };
+      }
+      return res;
+    },
+    inference: createStubInference({
+      model: 'pending-tool-wait-model',
+      run: async input => {
+        pass++;
+        const toolNames = (input.tools ?? []).map(t => t.definition.function.name);
+        if (pass === 1) {
+          const saveTool = input.tools!.find(t => t.definition.function.name === 'records_save')!;
+          const nbWriteTool = input.tools!.find(t => t.definition.function.name === 'notebook_write')!;
+          const saveRes = await saveTool.execute(
+            {
+              module: EVENTS,
+              path: 'event',
+              records: [{ title: 'Dentist appointment', startsAt: '2027-05-10T14:00:00-04:00' }],
+            },
+            { signal: input.signal!, callId: 'save-ev-1' },
+          );
+          assert.equal((saveRes.result as { records?: Array<{ status: string }> }).records?.[0]?.status, 'saved');
+          const nbRes = await nbWriteTool.execute(
+            { mode: 'create', title: 'Dentist prep', text: '- Bring insurance card' },
+            { signal: input.signal!, callId: 'nb-write-1' },
+          );
+          assert.equal((nbRes.result as { status: string }).status, 'waiting_permission');
+          return inferenceResult('Saved your dentist appointment; allow Notebook access to save the checklist.', {
+            model: 'pending-tool-wait-model',
+            durationMs: 2,
+          });
+        }
+        pass2ToolNames = toolNames;
+        pass2Research = input.research;
+        const nbWriteTool = input.tools!.find(t => t.definition.function.name === 'notebook_write');
+        assert.ok(nbWriteTool, 'notebook_write must remain available on Pass 2 after permission grant');
+        const nbRes = await nbWriteTool.execute(
+          { mode: 'create', title: 'Dentist prep', text: '- Bring insurance card' },
+          { signal: input.signal!, callId: 'nb-write-2' },
+        );
+        pass2NotebookResult = nbRes.result as Record<string, unknown>;
+        return inferenceResult('Saved both your dentist appointment and your Notebook prep checklist.', {
+          model: 'pending-tool-wait-model',
+          durationMs: 2,
+        });
+      },
+    }),
+  });
+
+  try {
+    await env.f.approveModule(NOTEBOOK_BUNDLE);
+    env.workspace.start();
+    const job = env.workspace.submit(
+      env.owner,
+      'assistant.turn',
+      {
+        text: 'Save my dentist appointment tomorrow at 2pm to Events and write a prep checklist in my Notebook.',
+        conversationKey: 'pending-tool-wait-conv',
+      },
+      'pending-tool-wait-1',
+    );
+    const waiting = await env.untilJob(job.id, 'waiting_permission', 20_000);
+    assert.deepEqual((waiting.result as { permissionRequest?: unknown }).permissionRequest, {
+      modules: [NOTEBOOK_PROTOCOL_URI],
+      access: 'write',
+    });
+
+    notebookAllowed = true;
+    await env.workspace.authorizeJob(env.owner, job.id, [NOTEBOOK_PROTOCOL_URI], 'write');
+    await env.untilJob(job.id, 'succeeded', 20_000);
+
+    assert.equal(pass, 2);
+    assert.notEqual(pass2Research, false, 'Pass 2 after non-save tool wait must not be forced into finishing mode');
+    assert.equal(pass2ToolNames.includes('notebook_write'), true);
+    assert.equal(pass2ToolNames.includes('records_save'), true);
+    assert.equal(pass2NotebookResult?.status, 'saved');
+    assert.equal(notebookWriteCalls, 1);
+    const events = (await env.dwn!.execute({ operation: 'query', module: EVENTS, path: 'event' })).records ?? [];
+    assert.equal(events.length, 1);
+    assert.equal(events[0].data.title, 'Dentist appointment');
+  } finally {
+    await env.cleanup();
+  }
 });

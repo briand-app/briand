@@ -295,7 +295,6 @@ export async function decideReview(
   } else {
     delete updatedCandidate.fileRequests;
   }
-  if (selectedParentContextId) delete updatedCandidate.needsPlacement;
   const next: CaptureReview = {
     ...current,
     status: decision,

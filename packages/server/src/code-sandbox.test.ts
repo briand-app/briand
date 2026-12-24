@@ -6,6 +6,8 @@ import { join } from 'node:path';
 import test from 'node:test';
 import { executeCodeLocally, RemoteCodeSandboxRunner } from './code-sandbox.js';
 import { startBuilderServer } from './builder-machine-main.js';
+import { buildRunSystemPrompt } from './inference/prompts.js';
+import { SAFETY_RULES } from './safety-classifier.js';
 import { executeSandboxedCommand, WorkerSandboxSecurityError } from './worker-sandbox.js';
 
 test('executeCodeLocally computes exact portfolio math, stats helpers, and stdout cleanly', async () => {
@@ -380,4 +382,18 @@ test('executeSandboxedCommand kills entire POSIX process group on timeout and ex
   } finally {
     await rm(baseDir, { recursive: true, force: true });
   }
+});
+
+test('run_code system prompt and safety rules never reference deleted charts/writeChart APIs', () => {
+  const prompt = buildRunSystemPrompt(
+    {
+      execution: 'background',
+      messages: [{ role: 'user', content: 'Analyze my CSV.' }],
+      voiceMode: true,
+    },
+    new Set(['run_code', 'generate_image']),
+  );
+  assert.doesNotMatch(prompt, /charts\.bar|writeChart|generated charts/i);
+  assert.match(prompt, /writeFile/);
+  assert.doesNotMatch(SAFETY_RULES, /SVG data charts/i);
 });

@@ -41,7 +41,9 @@ export default function ResponseDetails({
   onShareFeedback?: () => void;
   onClose(): void;
 }) {
-  const [paneTab, setPaneTab] = useState<'app' | 'details'>(() => (activeApp ? 'app' : 'details'));
+  const [paneTab, setPaneTab] = useState<'app' | 'details'>(() =>
+    focusedTraceId ? 'details' : activeApp ? 'app' : 'details',
+  );
   const prevAppKeyRef = useRef<string | undefined>(activeApp ? `${activeApp.appId}:${activeApp.versionId}` : undefined);
   const prevFocusRef = useRef<string | undefined>(focusedTraceId);
 
@@ -215,7 +217,7 @@ export default function ResponseDetails({
             </details>
           );
         })}
-        {!runs.length && <p className="panel-empty">Send a message to inspect model details and raw traces.</p>}
+        {!runs.length && <p className="field-hint">Send a message to inspect model details and raw traces.</p>}
       </div>
     </aside>
   );

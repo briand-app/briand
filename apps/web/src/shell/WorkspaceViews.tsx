@@ -149,11 +149,13 @@ export function WorkspaceViews({ app }: { app: WorkspaceAppState }) {
         (ownerDid && session.dataReady ? (
           <LocalSearchPanel
             key={ownerDid}
+            ownerDid={ownerDid}
+            loading={data.loadingData}
             conversations={data.conversations}
             memories={data.memories}
             messages={chat.messages}
-            onOpenConversation={id => {
-              onSelectConversation(id);
+            onOpenConversation={(id, messageId) => {
+              void chat.selectConversation(id, false, messageId ? { messageId } : undefined);
               nav.setDetailsOpen(false);
             }}
             onOpenMemory={memoryId => {

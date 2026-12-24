@@ -98,6 +98,8 @@ export interface ChatCheckpoint {
   draft?: { content: string; sources?: InferenceResult['sources'] };
   /** True once a pass has paused for owner review/permission so resume skips redundant research even if draft is empty. */
   resumedFromWait?: boolean;
+  /** True when the last pause included a non-save tool wait (e.g. notebook_write/module_records permission) so resume keeps mutation tools available. */
+  pendingToolWait?: boolean;
   saves?: Record<string, ChatSaveEntry>;
   /** Completed notebook writes in this turn (exact opHash dedupe). */
   notebookWrites?: Record<string, ChatNotebookWriteEntry>;
@@ -156,6 +158,10 @@ export interface ChatTurnContext {
   readonly knownAttachments: Map<string, AttachmentRef>;
   /** Waits accumulated across tool calls in this pass; combined once via `combinedWait` after inference. */
   readonly waits: JobWaitError[];
+  /** Waits originating from `ctx.saveRecords` so non-save tool waits can be distinguished on pause. */
+  readonly saveWaits: WeakSet<JobWaitError>;
+  /** True when a non-save mutating tool (e.g. notebook_write or records_update/delete pre-check) paused in this pass. */
+  hasNonSaveMutationWait: boolean;
   /** Schema-correction retries already asked in this pass (shared by `records_save` and `records_update`, capped at 2). */
   correctionsAsked: number;
   persist(stage: string): void;
@@ -176,9 +182,11 @@ export function captureToolWait(
   ctx: ChatTurnContext,
   error: unknown,
   message: string | ((wait: JobWaitError) => string),
-  options?: { includeResult?: boolean },
+  options?: { includeResult?: boolean; fromSave?: boolean; mutation?: boolean },
 ): { result: Record<string, unknown> } {
   if (!(error instanceof JobWaitError)) throw error;
+  if (options?.fromSave) ctx.saveWaits.add(error);
+  if (options?.mutation) ctx.hasNonSaveMutationWait = true;
   ctx.waits.push(error);
   return {
     result: {

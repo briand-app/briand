@@ -1421,3 +1421,122 @@ test('Apps page trailing 503 during Share refuses stale QR while preserving libr
     closeSse();
   }
 });
+
+test('editing an app from the chat split pane or an apps.publish card omits context.buildJobId, and clearing Selected filter restores catalog', async ({
+  page,
+}) => {
+  const mock = await mockWorkspace(page);
+  const splitApp = {
+    ...mock.app,
+    appId: 'app-split-edit-1',
+    name: 'Split Pane Watchlist',
+    status: 'preview',
+    currentVersion: mock.versionId,
+  };
+  await page.route(
+    url => url.pathname === '/api/background/apps',
+    route =>
+      route.fulfill({
+        status: 200,
+        contentType: 'application/json',
+        body: JSON.stringify({ apps: [splitApp], suggestions: [], accessRequired: false }),
+      }),
+  );
+
+  const buildJob = {
+    id: 'job-split-orig',
+    kind: 'apps.build',
+    status: 'succeeded',
+    stage: 'completed',
+    title: 'Build Split Pane Watchlist',
+    attempts: 1,
+    maxAttempts: 3,
+    createdAt: date,
+    updatedAt: date,
+    nextAttemptAt: date,
+    result: {
+      app: splitApp,
+      versionId: mock.versionId,
+      publicationRequested: false,
+      publicationState: 'not_requested',
+    },
+  };
+  const publishJob = {
+    id: 'job-pub-orig',
+    kind: 'apps.publish',
+    status: 'succeeded',
+    stage: 'published',
+    title: 'Publish Split Pane Watchlist',
+    attempts: 1,
+    maxAttempts: 3,
+    createdAt: date,
+    updatedAt: date,
+    nextAttemptAt: date,
+    appContext: { buildJobId: 'job-split-orig', conversationId: 'conv-split-edit' },
+    result: { app: splitApp, versionId: mock.versionId, publication: { url: 'https://split-edit.on.briand.app' } },
+  };
+  mock.jobs.push(buildJob, publishJob);
+  mock.records.conversation.push({ id: 'conv-split-edit', title: 'Split edit chat', createdAt: date, updatedAt: date });
+  mock.records.trace.push({
+    id: 'trace-split-edit',
+    schemaVersion: 1,
+    traceId: 'trace-split-edit',
+    kind: 'assistant.turn',
+    conversationId: 'conv-split-edit',
+    status: 'completed',
+    model: 'test-model',
+    createdAt: date,
+  });
+  mock.records.message.push({
+    id: 'msg-split-edit',
+    conversationId: 'conv-split-edit',
+    role: 'assistant',
+    content: 'Your split-pane app is ready.',
+    runId: 'trace-split-edit',
+    appBuildJobIds: ['job-split-orig'],
+    createdAt: date,
+  });
+
+  // 1. Open in chat split pane -> hide via topbar -> reopen via message "Response details" opens Details tab -> switch back to app -> Edit omits context.buildJobId.
+  await page.goto('/?conversation=conv-split-edit');
+  const buildCard = page.getByRole('article', { name: 'App build' });
+  await buildCard.getByRole('button', { name: 'Preview app', exact: true }).click();
+  const splitPane = page.getByRole('complementary', { name: 'Split Pane Watchlist preview' });
+  await expect(splitPane).toBeVisible();
+  await page.getByRole('button', { name: 'Hide response details', exact: true }).click();
+  await expect(splitPane).toBeHidden();
+  await page.getByRole('button', { name: 'Response details', exact: true }).click();
+  const detailsPane = page.getByRole('complementary', { name: 'Response details' });
+  await expect(detailsPane).toBeVisible();
+  await expect(detailsPane.getByRole('tab', { name: 'Details', exact: true })).toHaveAttribute('aria-selected', 'true');
+  await detailsPane.getByRole('tab', { name: 'Split Pane Watchlist', exact: true }).click();
+  await expect(splitPane).toBeVisible();
+  await splitPane.getByRole('button', { name: 'Edit', exact: true }).click();
+
+  const dialog = page.getByRole('dialog', { name: 'Request changes to Split Pane Watchlist' });
+  await expect(dialog).toBeVisible();
+  await dialog.getByRole('button', { name: 'Selected (1)' }).click();
+  await dialog.getByRole('checkbox', { name: watchlist.label, exact: true }).uncheck();
+  await expect(dialog.getByText('No modules available.')).toHaveCount(0);
+  await expect(dialog.getByRole('checkbox', { name: tasks.label, exact: true })).toBeVisible();
+  await dialog.getByRole('checkbox', { name: watchlist.label, exact: true }).check();
+
+  await dialog.getByLabel('What should change or improve?').fill('Add a compact sparkline column.');
+  await dialog.getByRole('button', { name: 'Update app', exact: true }).click();
+  await expect.poll(() => mock.requests.filter(r => r.body?.kind === 'apps.build').length).toBe(1);
+  const splitInput = mock.requests.find(r => r.body?.kind === 'apps.build')!.body.input;
+  expect(splitInput.appId).toBe(splitApp.appId);
+  expect(splitInput.context).toBeUndefined();
+
+  // 2. Editing from an apps.publish job card whose appContext has buildJobId strips buildJobId while keeping conversationId.
+  await page.goto('/?view=activity&job=job-pub-orig');
+  const pubCard = page.getByRole('article', { name: 'App build' });
+  await pubCard.getByRole('button', { name: 'Edit app', exact: true }).click();
+  const pubDialog = page.getByRole('dialog', { name: 'Request changes to Split Pane Watchlist' });
+  await pubDialog.getByLabel('What should change or improve?').fill('Improve dark mode contrast.');
+  await pubDialog.getByRole('button', { name: 'Update app', exact: true }).click();
+  await expect.poll(() => mock.requests.filter(r => r.body?.kind === 'apps.build').length).toBe(2);
+  const pubEditInput = mock.requests.filter(r => r.body?.kind === 'apps.build')[1]!.body.input;
+  expect(pubEditInput.context).toEqual({ conversationId: 'conv-split-edit' });
+  expect(pubEditInput.context).not.toHaveProperty('buildJobId');
+});

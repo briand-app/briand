@@ -406,7 +406,9 @@ export default function MemoryPanel({
                             <time>{timeAgo(entry.createdAt)}</time>
                           </div>
                           <p className="dream-entry-stats">
-                            {entry.conversationsScanned} chat{entry.conversationsScanned === 1 ? '' : 's'} ·{' '}
+                            {entry.conversationsScanned > 0
+                              ? `${entry.conversationsScanned} chat${entry.conversationsScanned === 1 ? '' : 's'} · `
+                              : ''}
                             {entry.memoriesScanned} memor{entry.memoriesScanned === 1 ? 'y' : 'ies'}
                             {entry.recordsScanned > 0 ? ` · ${entry.recordsScanned} records` : ''}
                           </p>

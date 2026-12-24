@@ -334,6 +334,13 @@ test('in-memory Search filters loaded memories and conversations without trace s
     createdAt: date,
     updatedAt: date,
   });
+  mock.records.message.push({
+    id: 'msg-bike-detail',
+    conversationId: 'conv-search-1',
+    role: 'user',
+    content: 'Remember to pack the titanium tire levers for Marin headlands.',
+    createdAt: date,
+  });
   mock.records.memory.push(
     {
       id: 'mem-cobalt',
@@ -370,6 +377,9 @@ test('in-memory Search filters loaded memories and conversations without trace s
   await searchInput.fill('Weekend bike');
   await expect(page.locator('.search-results')).toContainText('Weekend bike route');
 
+  await searchInput.fill('titanium tire levers');
+  await expect(page.locator('.search-results')).toContainText('Marin headlands');
+
   await searchInput.fill('nonexistent-xyz');
   await expect(page.locator('.search-results')).toContainText('No matches');
 
@@ -377,4 +387,11 @@ test('in-memory Search filters loaded memories and conversations without trace s
   expect(
     mock.requests.filter(request => request.method === 'GET' && request.path === '/__dwn-test/records/trace'),
   ).toHaveLength(0);
+
+  // Clicking Open on a message hit opens the conversation and forwards messageId
+  await searchInput.fill('titanium tire levers');
+  await page.locator('.search-result').first().getByRole('button', { name: 'Open' }).click();
+  await expect(page).toHaveURL(/conversation=conv-search-1/);
+  await expect(page).toHaveURL(/message=msg-bike-detail/);
+  await expect(page.getByText('Remember to pack the titanium tire levers for Marin headlands.')).toBeVisible();
 });

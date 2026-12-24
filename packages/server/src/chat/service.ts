@@ -277,7 +277,8 @@ export class BackgroundChatService {
           : undefined;
       try {
         task.outcome = await this.workspace.capture.run(task.input, captureContext, {
-          directRequest: runOpts?.directRequest ?? (isExplicitSaveRequest(input.text) || explicitUpdate),
+          directRequest:
+            runOpts?.directRequest ?? (session.isQuickCapture || isExplicitSaveRequest(input.text) || explicitUpdate),
           ...(runOpts?.requireReview ? { requireReview: true } : {}),
           ...(prefetchedOpt ? { prefetched: prefetchedOpt } : {}),
           ...(runOpts?.preVetted ? { preVetted: true } : {}),
@@ -505,6 +506,8 @@ export class BackgroundChatService {
       hasHistoryAppBuilds: loaded.hasHistoryAppBuilds,
       knownAttachments: loaded.knownAttachments,
       waits: [],
+      saveWaits: new WeakSet(),
+      hasNonSaveMutationWait: false,
       correctionsAsked: 0,
       persist,
       noteStep,
@@ -556,6 +559,10 @@ export class BackgroundChatService {
         !needsLiveWebLookup(input.text) &&
         !needsDeepReasoning(input.text));
 
+    const hasPendingToolWait = (wait: JobWaitError) =>
+      (turnCtx.waits.some(w => !turnCtx.saveWaits.has(w)) && wait.status !== 'waiting_review') ||
+      turnCtx.hasNonSaveMutationWait;
+
     const answer = await inference
       .run({
         execution: 'background',
@@ -589,9 +596,11 @@ export class BackgroundChatService {
         // Never mask a hard turn timeout as a blank wallet permission prompt when no
         // proposed records or draft findings were staged for the user to inspect.
         if (turnCtx.waits.length && (!isTimeout || hasReviewWait)) {
+          const wait = combinedWait(turnCtx.waits, await turnCtx.getDirectory());
           state.resumedFromWait = true;
+          state.pendingToolWait = hasPendingToolWait(wait) ? true : undefined;
           persist('answering');
-          throw combinedWait(turnCtx.waits, await turnCtx.getDirectory());
+          throw wait;
         }
         throw error;
       });
@@ -606,6 +615,7 @@ export class BackgroundChatService {
       state.resumedFromWait = true;
       state.partialText = undefined;
       const wait = combinedWait(turnCtx.waits, await turnCtx.getDirectory());
+      state.pendingToolWait = hasPendingToolWait(wait) ? true : undefined;
       const waitStatus = wait.status === 'waiting_permission' ? 'waiting_permission' : 'waiting_review';
       trace.recordPass(waitStatus, { waitCode: wait.code, ...buildPassAnswerFields(answer, true) });
       persist('answering');
@@ -613,6 +623,7 @@ export class BackgroundChatService {
       throw wait;
     }
 
+    delete state.pendingToolWait;
     await submitSettledAppBuilds(turnCtx, { endOfPass: true });
     if (finishing && !answer.sources?.length && state.draft?.sources?.length) {
       answer.sources = state.draft.sources;

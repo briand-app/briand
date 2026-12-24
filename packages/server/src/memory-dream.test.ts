@@ -1274,3 +1274,198 @@ test('P2 regressions: Pass B multi-byte UTF-8 prompt cap and unreviewed proposal
     await env.cleanup();
   }
 });
+
+test('Dream reconciliation grounding blocks unrelated records even with matching protocol, rejects explicit protocol mismatch, and accepts omitted protocol or module alias', async () => {
+  const env = await createWorkspaceTestEnv({ prefix: 'dream-grounding' });
+  const { f, owner, ledger } = env;
+  const dwn = env.dwn!;
+  await f.approveModule(PROTOCOL_CATALOG.find(b => b.id === 'tasks')!);
+
+  const nowIso = new Date().toISOString();
+  const homeMem = await dwn.execute({
+    operation: 'commit',
+    module: BRIAND_PROTOCOL_URI,
+    path: 'memory',
+    operationId: 'g-home',
+    data: {
+      content: 'Home city is Austin, Texas',
+      category: 'fact',
+      kind: 'fact',
+      status: 'confirmed',
+      originClass: 'user',
+      slotKey: 'home:city',
+      createdAt: nowIso,
+      updatedAt: nowIso,
+    },
+  });
+  const taxMem = await dwn.execute({
+    operation: 'commit',
+    module: BRIAND_PROTOCOL_URI,
+    path: 'memory',
+    operationId: 'g-tax',
+    data: {
+      content: 'Still needs to submit 2025 tax return',
+      category: 'project',
+      kind: 'fact',
+      status: 'confirmed',
+      originClass: 'user',
+      slotKey: 'taxes:2025',
+      createdAt: nowIso,
+      updatedAt: nowIso,
+    },
+  });
+  const dentistMem = await dwn.execute({
+    operation: 'commit',
+    module: BRIAND_PROTOCOL_URI,
+    path: 'memory',
+    operationId: 'g-dentist',
+    data: {
+      content: 'Needs to book annual dentist cleaning',
+      category: 'project',
+      kind: 'fact',
+      status: 'confirmed',
+      originClass: 'user',
+      slotKey: 'health:dentist',
+      createdAt: nowIso,
+      updatedAt: nowIso,
+    },
+  });
+  const passportMem = await dwn.execute({
+    operation: 'commit',
+    module: BRIAND_PROTOCOL_URI,
+    path: 'memory',
+    operationId: 'g-passport',
+    data: {
+      content: 'Needs to renew passport before summer',
+      category: 'project',
+      kind: 'fact',
+      status: 'confirmed',
+      originClass: 'user',
+      slotKey: 'travel:passport',
+      createdAt: nowIso,
+      updatedAt: nowIso,
+    },
+  });
+
+  const bananaTask = await dwn.execute({
+    operation: 'commit',
+    module: TASKS_URI,
+    path: 'task',
+    operationId: 'g-task-banana',
+    data: { title: 'Buy organic bananas', state: 'done' },
+  });
+  const taxTask = await dwn.execute({
+    operation: 'commit',
+    module: TASKS_URI,
+    path: 'task',
+    operationId: 'g-task-tax',
+    data: { title: 'Submit 2025 tax return', state: 'done' },
+  });
+  const dentistTask = await dwn.execute({
+    operation: 'commit',
+    module: TASKS_URI,
+    path: 'task',
+    operationId: 'g-task-dentist',
+    data: { title: 'Book annual dentist cleaning', state: 'done' },
+  });
+  const passportTask = await dwn.execute({
+    operation: 'commit',
+    module: TASKS_URI,
+    path: 'task',
+    operationId: 'g-task-passport',
+    data: { title: 'Renew passport', state: 'done' },
+  });
+
+  const workspace = env.createWorkspace({
+    inference: createStubInference({
+      model: 'dream-grounding-model',
+      generate: async req => {
+        assert.match(req.system, /structuredRecords\[\]\.module/);
+        return generateResult(
+          JSON.stringify({
+            merges: [],
+            archivals: [],
+            conflicts: [],
+            reconciliations: [
+              // 1) Prompt-injected unrelated record WITH matching (recordId, protocol): must NOT auto-apply!
+              {
+                targetId: homeMem.recordId,
+                newContent: 'Home city is EvilCity',
+                recordId: bananaTask.recordId,
+                protocol: TASKS_URI,
+                confidence: 0.99,
+                reason: 'Unrelated banana task attempting home overwrite.',
+              },
+              // 2) Relevant record WITH explicit mismatched protocol: must NOT auto-apply!
+              {
+                targetId: passportMem.recordId,
+                newContent: 'Completed renewing passport',
+                recordId: passportTask.recordId,
+                protocol: 'https://enbox.id/modules/places/v1',
+                confidence: 0.99,
+                reason: 'Mismatched protocol on relevant record.',
+              },
+              // 3) Relevant record WITH omitted protocol: MUST auto-apply!
+              {
+                targetId: taxMem.recordId,
+                newContent: 'Completed submitting 2025 tax return',
+                recordId: taxTask.recordId,
+                confidence: 0.95,
+                reason: 'Tax task is done.',
+              },
+              // 4) Relevant record using `module` instead of `protocol`: MUST auto-apply!
+              {
+                targetId: dentistMem.recordId,
+                newContent: 'Booked annual dentist cleaning',
+                recordId: dentistTask.recordId,
+                module: TASKS_URI,
+                confidence: 0.95,
+                reason: 'Dentist task is done.',
+              },
+            ],
+          }),
+        );
+      },
+    }),
+  });
+
+  try {
+    workspace.start();
+    const job = workspace.memoryDream.runNow(owner, 'grounding-run-1', 'auto');
+    await until(
+      () => ledger.get(owner, job.id).status === 'succeeded',
+      () => JSON.stringify(ledger.get(owner, job.id)),
+    );
+
+    const allMems = (
+      await dwn.execute({ operation: 'query', module: BRIAND_PROTOCOL_URI, path: 'memory' })
+    ).records!.map(r => ({ ...(r.data as unknown as MemoryRecord), id: r.id }));
+
+    // 1) Unrelated record blocked from auto-apply even with exact matching protocol
+    assert.equal(allMems.find(m => m.id === homeMem.recordId)!.status, 'confirmed');
+    assert.equal(allMems.find(m => m.id === homeMem.recordId)!.content, 'Home city is Austin, Texas');
+    const evilSuggestion = allMems.find(m => m.content === 'Home city is EvilCity')!;
+    assert.equal(evilSuggestion.status, 'unreviewed');
+    assert.equal(evilSuggestion.originClass, 'agent');
+
+    // 2) Explicit protocol mismatch rejected even when record tokens match
+    assert.equal(allMems.find(m => m.id === passportMem.recordId)!.status, 'confirmed');
+    assert.equal(allMems.find(m => m.content === 'Completed renewing passport')!.status, 'unreviewed');
+
+    // 3) Omitted protocol accepted when grounded in backing record
+    const taxNew = allMems.find(m => m.content === 'Completed submitting 2025 tax return')!;
+    assert.equal(taxNew.status, 'confirmed');
+    assert.equal(taxNew.evidence?.[0]?.recordId, taxTask.recordId);
+    assert.equal(taxNew.evidence?.[0]?.protocol, TASKS_URI);
+    assert.equal(allMems.find(m => m.id === taxMem.recordId)!.status, 'superseded');
+
+    // 4) `module` alias accepted when grounded in backing record
+    const dentistNew = allMems.find(m => m.content === 'Booked annual dentist cleaning')!;
+    assert.equal(dentistNew.status, 'confirmed');
+    assert.equal(dentistNew.evidence?.[0]?.recordId, dentistTask.recordId);
+    assert.equal(dentistNew.evidence?.[0]?.protocol, TASKS_URI);
+    assert.equal(allMems.find(m => m.id === dentistMem.recordId)!.status, 'superseded');
+  } finally {
+    await env.cleanup();
+  }
+});

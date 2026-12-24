@@ -119,11 +119,9 @@ export interface ToolCall {
   function: { name: string; arguments: string };
 }
 
-export type ProviderContentPart = { type: 'text'; text: string } | { type: 'image_url'; image_url: { url: string } };
-
 export interface ProviderMessage {
   role: 'system' | 'user' | 'assistant' | 'tool';
-  content: string | ProviderContentPart[] | null;
+  content: string | null;
   tool_calls?: ToolCall[];
   tool_call_id?: string;
   reasoning_details?: unknown[];

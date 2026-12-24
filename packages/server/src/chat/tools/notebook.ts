@@ -15,6 +15,7 @@ async function ensureNotebookAccess(
 ): Promise<{ result: { status: 'waiting_permission'; message: string } } | undefined> {
   const accessNow = await ctx.getAccessStatus();
   if (accessNow.modules?.includes(NOTEBOOK_PROTOCOL_URI)) return undefined;
+  if (access === 'write') ctx.hasNonSaveMutationWait = true;
   ctx.waits.push(
     new JobWaitError('waiting_permission', 'CAPTURE_MODULE_ACCESS_REQUIRED', waitMessage, {
       permissionRequest: { modules: [NOTEBOOK_PROTOCOL_URI], access },
@@ -350,7 +351,9 @@ function buildNotebookWriteTool(ctx: ChatTurnContext): InferenceTool {
         ctx.persist('notebook_written');
         return { result: resultPayload };
       } catch (error) {
-        return captureToolWait(ctx, error, 'Briand will save this note after wallet approval for Notebook.');
+        return captureToolWait(ctx, error, 'Briand will save this note after wallet approval for Notebook.', {
+          mutation: true,
+        });
       }
     },
   );

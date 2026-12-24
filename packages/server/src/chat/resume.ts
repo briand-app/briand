@@ -30,7 +30,8 @@ export function buildResumeContext(params: {
       state.resumedFromWait || (typeof state.draft?.content === 'string' && state.draft.content.trim().length > 0),
     ) &&
     (hasSettledSaves || hasSettledBuilds) &&
-    !parentSetupNeeded.length;
+    !parentSetupNeeded.length &&
+    !state.pendingToolWait;
 
   if (finishing) {
     const anyCommitted = freshSaved.some(

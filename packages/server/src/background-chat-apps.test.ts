@@ -4,6 +4,7 @@ import type { BackgroundDataOperation } from '@briand/shared/background-data';
 import { findModule } from '@briand/shared/module-directory';
 import { BRIAND_PROTOCOL_URI } from '@briand/shared/briand-protocol';
 import { JobWaitError } from './background-job-runner.js';
+import { requiresSaveBeforeBuild } from './chat/tools/apps.js';
 import { InferenceError } from './inference.js';
 import { CANONICAL_STOCKS_PROTOCOL_URI } from './test-support/background-dwn-harness.js';
 
@@ -406,6 +407,21 @@ test('Phase 1 save-to-build handoff: survives approval, duplicates, timeout-with
       'Pass 2 finishing pass omits records_save',
     );
     assert.equal(
+      observedResumes[0].toolNames.includes('routine_save'),
+      false,
+      'Pass 2 finishing pass omits routine_save',
+    );
+    assert.equal(
+      observedResumes[0].toolNames.includes('routine_delete'),
+      false,
+      'Pass 2 finishing pass omits routine_delete',
+    );
+    assert.equal(
+      observedResumes[0].toolNames.includes('routines_list'),
+      true,
+      'Pass 2 finishing pass keeps routines_list',
+    );
+    assert.equal(
       (done1.result as { assistantMessage: { appBuildJobIds?: string[] } }).assistantMessage.appBuildJobIds?.length,
       1,
     );
@@ -538,6 +554,100 @@ test('Phase 1 save-to-build handoff: survives approval, duplicates, timeout-with
       typeof (observedUnrelatedBuild[0] as { jobId?: string })?.jobId === 'string',
       'app_build submits cleanly despite unrelated read wait',
     );
+  } finally {
+    await env.cleanup();
+  }
+});
+
+test('app_build queues UI-feature revisions ("Add a pie chart.") and new-app feature requests ("Build a task dashboard and add a progress bar.") immediately without waiting for records_save', async () => {
+  for (const text of [
+    'Add a pie chart.',
+    'Add a map view.',
+    'Add a map view to it.',
+    'Add filters by category.',
+    'Add sorting by date.',
+    'Add a countdown timer.',
+    'Add a dark mode toggle to my Events app.',
+  ]) {
+    assert.equal(requiresSaveBeforeBuild(text, true), false, `revision should not require save: ${text}`);
+  }
+  for (const text of [
+    'Add AAPL to my watchlist and update the dashboard.',
+    'Save these events and add a pie chart.',
+    'Log $40 for lunch and add a pie chart.',
+    'Bookmark https://example.com and update the app.',
+  ]) {
+    assert.equal(requiresSaveBeforeBuild(text, true), true, `revision with data save should require save: ${text}`);
+  }
+  for (const text of [
+    'Build a task dashboard and add a progress bar.',
+    'Create a budget tracker and track spending by category.',
+    'Build a dashboard for my existing events and add a map.',
+  ]) {
+    assert.equal(requiresSaveBeforeBuild(text, false), false, `new app UI clause should not require save: ${text}`);
+  }
+  for (const text of [
+    'Find conferences, save them, and build an interactive event app.',
+    'Add a conference to my calendar and build a dashboard.',
+    'Build a dashboard and add a map to my bookmarks.',
+    'Track these stocks: AAPL, GOOG and build a watchlist app.',
+  ]) {
+    assert.equal(requiresSaveBeforeBuild(text, false), true, `new app with explicit save should require save: ${text}`);
+  }
+
+  const EVENTS = findModule('events')!.bundle.definition.module;
+  const TASKS = findModule('tasks')!.bundle.definition.module;
+  const buildResults: Array<Record<string, unknown>> = [];
+  let mode: 'revise' | 'new_app' = 'revise';
+  const env = await createWorkspaceTestEnv({
+    prefix: 'app-feature-add',
+    approveModules: ['events', 'tasks'],
+    inference: createStubInference({
+      model: 'app-feature-add-model',
+      run: async input => {
+        const appTool = input.tools!.find(t => t.definition.function.name === 'app_build')!;
+        const args =
+          mode === 'revise'
+            ? { appId: 'app-existing-1', modules: [EVENTS], request: 'Add a pie chart.' }
+            : { modules: [TASKS], request: 'Build a task dashboard with a progress bar.' };
+        const res = await appTool.execute(args, { signal: input.signal!, callId: `build-${mode}` });
+        buildResults.push(res.result as Record<string, unknown>);
+        return inferenceResult('Queued the app build.', { model: 'app-feature-add-model', durationMs: 2 });
+      },
+    }),
+  });
+  try {
+    env.workspace.start();
+    env.runner.register('apps.build', async () => ({ result: { ok: true } }));
+
+    mode = 'revise';
+    const revTurn = env.workspace.submit(
+      env.owner,
+      'assistant.turn',
+      { text: 'Add a pie chart.', conversationKey: 'app-feature-rev-conv' },
+      'app-feat-rev',
+    );
+    await env.untilJob(revTurn.id, 'succeeded', 15_000);
+    assert.equal(
+      buildResults[0]?.status,
+      'queued',
+      `Expected revision build queued, got ${JSON.stringify(buildResults[0])}`,
+    );
+
+    mode = 'new_app';
+    const newTurn = env.workspace.submit(
+      env.owner,
+      'assistant.turn',
+      { text: 'Build a task dashboard and add a progress bar.', conversationKey: 'app-feature-new-conv' },
+      'app-feat-new',
+    );
+    await env.untilJob(newTurn.id, 'succeeded', 15_000);
+    assert.equal(
+      buildResults[1]?.status,
+      'queued',
+      `Expected new-app build queued, got ${JSON.stringify(buildResults[1])}`,
+    );
+    assert.equal(env.ledger.list(env.owner, { kind: 'apps.build' }).length, 2);
   } finally {
     await env.cleanup();
   }

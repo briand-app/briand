@@ -539,3 +539,154 @@ test('MicroAppService marks a first build failed immediately on APP_ARTIFACT_TOO
     await env.cleanup();
   }
 });
+
+test('MicroAppService rejects returned failed verification summary (triggering repair) and enforces publish verification allowlist', async () => {
+  const EVENTS = findModule('events')!.bundle.definition.module;
+  let buildCalls = 0;
+  let genCount = 0;
+  let publishCalls = 0;
+
+  const env = await createMicroAppTestEnv({
+    prefix: 'verify-allowlist',
+    approveModules: ['events'],
+    capturePreviews: false,
+    secret: 'verify-allowlist-secret-min-32-by',
+    appArtifact: async (_owner, req, _signal, fallback) => {
+      if (req.operation === 'build') {
+        buildCalls += 1;
+        const built = await fallback(req);
+        if (buildCalls === 1) {
+          // Return an artifact with status: 'failed' (without throwing) — verify-phase must reject and trigger repair.
+          return {
+            ...built,
+            verification: {
+              status: 'failed' as const,
+              structuralPassed: false,
+              requiredViews: [{ id: 'desktop-overview', completed: true }],
+              timedOut: false,
+            },
+          };
+        }
+        return {
+          ...built,
+          verification: {
+            status: 'verified' as const,
+            structuralPassed: true,
+            requiredViews: [
+              { id: 'desktop-overview', completed: true },
+              { id: 'mobile-overview', completed: true },
+              { id: 'connect-screen', completed: true },
+            ],
+            timedOut: false,
+          },
+        };
+      }
+      return fallback(req);
+    },
+  });
+
+  const inference: InferenceProvider = {
+    model: 'test-verify-allowlist',
+    models: testInferenceModels(),
+    run: async () =>
+      reply(
+        JSON.stringify({
+          name: 'Verified Events',
+          description: 'Browse upcoming events.',
+          dataSources: [],
+          workflow: {
+            outcome: 'View upcoming events.',
+            interactions: [
+              { description: 'List events.', uses: [{ module: EVENTS, path: 'event', operation: 'read' }] },
+            ],
+          },
+        }),
+      ),
+    generate: async () => {
+      genCount += 1;
+      return reply(
+        JSON.stringify(minimalAppSource(EVENTS, 'event', { heading: genCount === 1 ? 'Broken' : 'Verified' })),
+      );
+    },
+  };
+
+  const publisher = {
+    configured: true,
+    publish: async (_owner: string, artifact: any) => {
+      publishCalls += 1;
+      return {
+        url: `https://${artifact.appId}.on.briand.app`,
+        deploymentId: `dep-${publishCalls}`,
+        publishedAt: new Date().toISOString(),
+      };
+    },
+  };
+
+  const workspace = env.createWorkspace({ inference, publisher });
+  try {
+    workspace.start();
+
+    // 1. Returned `{ status: 'failed', structuralPassed: false }` triggers source repair instead of persisting a broken preview.
+    const buildJob = workspace.submit(
+      env.owner,
+      'apps.build',
+      { modules: [EVENTS], writeModules: [], publish: false },
+      'failed-status-repair',
+    );
+    await until(env.ledger, env.owner, buildJob.id, 'succeeded');
+    assert.equal(buildCalls, 2, 'failed verification summary must trigger a repair rebuild');
+    assert.equal(genCount, 2, 'failed verification summary must invoke source repair generation');
+    const buildRes = env.ledger.get(env.owner, buildJob.id).result as { app: { appId: string }; versionId: string };
+    const { appId } = buildRes.app;
+    const { versionId } = buildRes;
+
+    // 2. Missing, malformed, or unrecognized verification in stored DWN appVersion is rejected by publish allowlist.
+    const [storedVersion] = await workspace.microapps.versions(env.owner, appId);
+    assert.ok(storedVersion);
+    const { verification: _originalVerification, ...versionWithoutVerification } = storedVersion as unknown as Record<
+      string,
+      unknown
+    >;
+    for (const [label, payload] of [
+      ['missing-verification', versionWithoutVerification],
+      [
+        'unrecognized-status',
+        {
+          ...versionWithoutVerification,
+          verification: { status: 'workflow_unverified', structuralPassed: false, requiredViews: [], timedOut: false },
+        },
+      ],
+      ['malformed-null', { ...versionWithoutVerification, verification: null }],
+      ['malformed-empty-object', { ...versionWithoutVerification, verification: {} }],
+    ] as const) {
+      await workspace.capture.upsertModule(
+        env.owner,
+        APPS_PROTOCOL_URI,
+        'appVersion',
+        `${appId}:${versionId}`,
+        payload,
+        `tamper-${label}`,
+      );
+      const pubJob = workspace.submit(env.owner, 'apps.publish', { appId, versionId }, `publish-${label}`);
+      await until(env.ledger, env.owner, pubJob.id, 'failed');
+      const failedPub = env.ledger.get(env.owner, pubJob.id);
+      assert.equal(failedPub.error?.code, 'APP_NOT_PUBLISHABLE', `${label}: must fail with APP_NOT_PUBLISHABLE`);
+    }
+    assert.equal(publishCalls, 0, 'publisher must never be invoked for malformed/unrecognized verification');
+
+    // 3. Restoring valid complete verification allows publish to succeed.
+    await workspace.capture.upsertModule(
+      env.owner,
+      APPS_PROTOCOL_URI,
+      'appVersion',
+      `${appId}:${versionId}`,
+      storedVersion as unknown as Record<string, unknown>,
+      'restore-valid-verification',
+    );
+    const okPub = workspace.submit(env.owner, 'apps.publish', { appId, versionId }, 'publish-valid');
+    await until(env.ledger, env.owner, okPub.id, 'succeeded');
+    assert.equal(publishCalls, 1);
+  } finally {
+    await env.cleanup();
+  }
+});

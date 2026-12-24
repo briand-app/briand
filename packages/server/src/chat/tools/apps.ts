@@ -3,7 +3,6 @@ import type { DirectoryModule } from '@briand/shared/module-directory';
 import { appModuleSelectionIssue, MAX_APP_REQUEST_LENGTH } from '@briand/shared/personal-apps';
 import { canonicalJson, isRecord } from '@briand/shared/record-schema';
 import type { InferenceTool } from '../../inference.js';
-import { isExplicitSaveRequest } from '../../record-requests.js';
 import { requestedAppChange, requestedPublication } from '../intent.js';
 import {
   type ChatCheckpoint,
@@ -13,6 +12,42 @@ import {
   type QueuedAppEntry,
   defineChatTool,
 } from '../types.js';
+
+const SELF_ADVICE_RE =
+  /^\s*(?:(?:how|why|what|when|where|which|who)\s+(?:should|can|could|would|do|did|will)\s+i\b|(?:should|do|would)\s+i\b)/i;
+const NEGATED_CLAUSE_RE = /^(?:please\s+)?(?:do\s+not|don['’]t|never|avoid|skip|no\s+need\s+to)\b/i;
+const SAVE_PREFIX_RE =
+  /^(?:(?:please|also|now)\s+)*(?:(?:i(?:['’]d|\s+would)?\s+(?:like|love|want|need)(?:\s+(?:for\s+)?you)?\s+to|(?:can|could|would|will)\s+(?:you|we)(?:\s+please)?)\s+)?(?:(?:please\s+)?go\s+ahead\s+and\s+)?/i;
+const CLAUSE_SPLIT_RE =
+  /(?:[.!?;]+|\s*,\s*|\s+\b(?:and|then|but)\b\s+(?=(?:please\s+)?(?:(?:i(?:['’]d|\s+would)?\s+(?:like|love|want|need)|(?:can|could|would|will)\s+(?:you|we)|go\s+ahead\s+and|do\s+not|don['’]t|never|avoid|skip|no\s+need\s+to|save|remember|record|log|store|add|track|watch|follow|keep\s+track|bookmark|catalog(?:ue)?|schedule|put|create|make|build|generate|design|turn|convert|craft|spin\s+up|update|edit|revise|redesign|improve|remove|change|fix|refresh|rebuild|modify|upgrade|extend|explain|tell|show|find|search|look\s+up|check|keep|use|switch|set|rename|mark|delete)\b)))/i;
+const EXPLICIT_SAVE_VERB_RE =
+  /^(?:save|remember|record|log|store|bookmark|catalog(?:ue)?|schedule)\b(?!\s+(?:the\s+|this\s+|that\s+|my\s+|our\s+)?(?:app|apps|dapp|dapps|micro-?apps?|micro-?dapps?|changes?|edits?|preview|version)\b)/i;
+const COLLECTION_TARGET_RE =
+  /\b(?:to|in|into|on|under)\s+(?:my|the|our)\s+(?:[\w-]+\s+){0,2}(?:watchlist|watchlists|calendar|events?|places?|bookmarks?|notes?|tasks?|todos?|to-dos?|reminders?|expenses?|receipts?|recipes?|contacts?|goals?|habits?|portfolio|holdings?|positions?|accounts?|collection|collections|wallet|dwn)\b(?!\s+(?:app|apps|dapp|dapps|micro-?apps?|micro-?dapps?|dashboard|tracker|viewer|website|workspace|interface|portal|preview|ui)\b)/i;
+const TRACK_CONCRETE_RE =
+  /^(?:(?:track|watch|keep\s+track(?:\s+of)?)\s+(?:(?:these|those|them|this|that|the\s+(?:above|following|new|stocks?|tickers?|events?|tasks?|items?|expenses?|bills?|links?))\b|.*:)|follow\s+(?:this|that|these|those|them|the\s+(?:stock|ticker|company|companies))\b|(?:track|watch|keep\s+track(?:\s+of)?)\b.+\b(?:to|in|into|on|under)\s+(?:my|the|our)\s+)/i;
+const CREATE_RECORD_RE =
+  /^(?:create|make)\s+(?:me\s+|us\s+)?(?:(?:a|an|some|the|my|\d+)\s+)?(?:\w+\s+){0,2}(?:event|events|task|tasks|todo|todos|to-do|to-dos|reminder|reminders|note|notes|bookmark|bookmarks|expense|expenses|watchlist|watchlists|entry|entries|record|records|holdings?|positions?)\b(?!\s+(?:app|apps|dapp|dapps|dashboard|tracker|board|website|tool|viewer|workspace|explorer|visualizer|portal|ui|interface|views?|charts?|cards?|widgets?|maps?|calendars?|agendas?|planners?|galleries|gallery|showcases?|managers?|organizers?|pages?|screens?|panels?|modals?|tabs?)\b)/i;
+
+/**
+ * Returns true only when an app build/revision turn also explicitly requested saving new records first,
+ * ignoring UI feature clauses ("Add a pie chart.", "Build a task dashboard and add a progress bar.").
+ */
+export function requiresSaveBeforeBuild(text: string, isRevision: boolean): boolean {
+  if (SELF_ADVICE_RE.test(text)) return false;
+  for (const rawClause of text.split(CLAUSE_SPLIT_RE)) {
+    const clause = rawClause.trim();
+    if (!clause || NEGATED_CLAUSE_RE.test(clause)) continue;
+    const action = clause.replace(SAVE_PREFIX_RE, '').trim();
+    if (!action) continue;
+    if (EXPLICIT_SAVE_VERB_RE.test(action)) return true;
+    if (/^(?:add|put)\b/i.test(action) && COLLECTION_TARGET_RE.test(action)) return true;
+    if (requestedAppChange(clause, isRevision, false)) continue;
+    if (TRACK_CONCRETE_RE.test(action)) return true;
+    if (CREATE_RECORD_RE.test(action)) return true;
+  }
+  return false;
+}
 
 const nonEmptyUniqueStrings = (raw: unknown): string[] =>
   Array.isArray(raw) ? [...new Set(raw.filter((m): m is string => typeof m === 'string' && m.trim().length > 0))] : [];
@@ -217,7 +252,7 @@ export async function submitSettledAppBuilds(ctx: ChatTurnContext, opts: { endOf
       remaining.push(spec);
       continue;
     }
-    if (isExplicitSaveRequest(ctx.input.text)) {
+    if (requiresSaveBeforeBuild(ctx.input.text, Boolean(spec.appId))) {
       (ctx.state.appBuildOutcomes ??= []).push({
         status: 'blocked_missing_modules',
         ...(spec.appId ? { appId: spec.appId } : {}),
@@ -316,7 +351,7 @@ async function executeAppBuild(
   };
 
   const summary = summarizeSaves(ctx.state, explicitModules);
-  if (summary.hasPending || (summary.relevantCount === 0 && isExplicitSaveRequest(ctx.input.text))) {
+  if (summary.hasPending || (summary.relevantCount === 0 && requiresSaveBeforeBuild(ctx.input.text, Boolean(appId)))) {
     (ctx.state.deferredAppBuilds ??= []).push(spec);
     ctx.persist('app_build_deferred');
     return {

@@ -48,6 +48,8 @@ export function restorePreviousArtifact(
   ctx.state.verification = previousArtifact.artifact.verification;
   ctx.state.repairSource = undefined;
   ctx.state.repairDiagnostics = undefined;
+  ctx.state.nextRepairKind = undefined;
+  ctx.state.lastCodeTruncated = false;
   return previousArtifact.artifact;
 }
 
@@ -92,7 +94,7 @@ export async function buildAndVerifyArtifact(ctx: BuildRuntimeContext): Promise<
       const builtVerification = assertArtifactVerification(built.verification, {
         requireWalletUi: true,
         allowSkipped: true,
-        rejectFailedStatus: false,
+        rejectFailedStatus: true,
         sourceLabel: 'App',
       });
       return { ...built, verification: builtVerification };
@@ -170,6 +172,19 @@ export async function handleBuildCheckFailure(
   const buildCode = (error as { code?: string }).code;
   const errorVerification = sanitizeAppVerificationSummary((error as { verification?: unknown }).verification);
   if (isInfraBuildFailure(error)) {
+    if (previousArtifact && !ctx.context.signal.aborted) {
+      const infraCode = typeof buildCode === 'string' && buildCode ? buildCode : 'APP_BUILDER_UNAVAILABLE';
+      if (pendingCodeAttempt) {
+        pendingCodeAttempt.buildCheck = {
+          ok: false,
+          code: infraCode,
+          diagnostics: error instanceof Error ? error.message.slice(0, 4000) : 'Verification interrupted.',
+        };
+        ctx.state.codeAttempts!.push(pendingCodeAttempt);
+      }
+      const restored = restorePreviousArtifact(ctx, previousArtifact);
+      if (restored) return { status: 'fallback', artifact: restored };
+    }
     handleVerificationInfraFailure(ctx, error, pendingCodeAttempt);
   }
   if (buildCode !== 'APP_BUILD_INVALID' && buildCode !== 'APP_EXTERNAL_CSS' && buildCode !== 'APP_RUNTIME_INVALID') {
@@ -182,6 +197,10 @@ export async function handleBuildCheckFailure(
       ctx.state.codeAttempts!.push(pendingCodeAttempt);
     }
     if (buildCode === 'APP_ARTIFACT_TOO_LARGE') {
+      if (previousArtifact && !ctx.context.signal.aborted) {
+        const restored = restorePreviousArtifact(ctx, previousArtifact);
+        if (restored) return { status: 'fallback', artifact: restored };
+      }
       throw new JobExecutionError(
         'APP_ARTIFACT_TOO_LARGE',
         error instanceof Error && error.message ? error.message : 'App artifact exceeds the 16 MiB hosting limit.',

@@ -87,8 +87,7 @@ function hasForbiddenBinaryKey(obj: unknown): boolean {
 }
 
 /**
- * Shared request argument validation applied identically across MCP JSON-RPC (`tools/call`)
- * and REST `/tools/:toolName` (OpenAPI) endpoints before execution.
+ * Shared request argument validation applied to MCP JSON-RPC (`tools/call`) before execution.
  */
 export function validateMcpToolArguments(
   toolName: string,

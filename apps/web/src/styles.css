@@ -783,14 +783,6 @@ code { font-family: var(--mono); font-size: .88em; }
 .panel-heading > div { display: flex; align-items: center; gap: 9px; color: var(--ink-3); }
 .panel-heading h2 { margin: 0; font-size: 15px; font-weight: 600; color: var(--ink); }
 .panel-body { flex: 1; overflow-y: auto; overscroll-behavior-y: contain; padding: 16px 20px; }
-.activity-group { padding-bottom: 18px; }
-.activity-group > h3 { margin: 0 0 12px; font-size: 12px; font-weight: 600; color: var(--ink-3); text-transform: uppercase; letter-spacing: .06em; }
-.activity-item { position: relative; display: flex; gap: 11px; padding-bottom: 16px; font-size: 13px; }
-.activity-item:not(:last-child)::before { content: ''; position: absolute; left: 10px; top: 24px; bottom: 0; width: 1px; background: var(--line-strong); }
-.activity-node { display: flex; align-items: center; justify-content: center; min-width: 21px; height: 21px; border-radius: 50%; background: var(--accent-soft); color: var(--accent); }
-.activity-item strong { display: block; margin: 1px 0 4px; font-weight: 600; }
-.activity-item p { margin: 0 0 4px; color: var(--ink-2); line-height: 1.55; white-space: pre-wrap; overflow-wrap: anywhere; }
-.activity-item small { color: var(--ink-3); text-transform: capitalize; }
 .run-card { margin-bottom: 10px; padding: 12px 14px; border: 1px solid var(--line); border-radius: var(--radius); background: var(--bg); }
 .run-card > summary { display: flex; align-items: center; justify-content: space-between; cursor: pointer; list-style: none; font-size: 13.5px; font-weight: 550; }
 .run-card > summary::-webkit-details-marker { display: none; }
@@ -1322,22 +1314,17 @@ code { font-family: var(--mono); font-size: .88em; }
 .trace-status.status-failed, .trace-status.status-blocked { background: var(--danger-soft); color: var(--danger-ink); }
 .trace-status.status-waiting_review, .trace-status.status-waiting_permission { background: var(--warn-soft); color: var(--warn-ink); }
 
-.trace-sublist { padding: 4px 12px 12px; display: flex; flex-direction: column; gap: 8px; }
-.trace-subrow { display: flex; justify-content: space-between; gap: 10px; font-size: 12.5px; color: var(--ink-2); }
-.trace-round { padding: 8px 10px; border-radius: var(--radius-sm); background: var(--surface); border: 1px solid var(--line); display: flex; flex-direction: column; gap: 6px; }
 .trace-pre {
   margin: 0; padding: 8px 10px; border-radius: var(--radius-sm);
   background: var(--surface-2); border: 1px solid var(--line);
   font-family: var(--mono); font-size: 11.5px; line-height: 1.5;
   color: var(--ink-2); max-height: 240px; overflow: auto; white-space: pre-wrap; word-break: break-word;
 }
-.trace-tool-item { font-size: 12px; color: var(--ink-2); padding-left: 6px; border-left: 2px solid var(--line-strong); }
 .trace-error-box {
   margin-top: 10px; padding: 9px 11px; border-radius: var(--radius-sm);
   background: var(--danger-soft); border: 1px solid var(--danger-line); color: var(--danger-ink);
   font-size: 12.5px; display: flex; flex-direction: column; gap: 3px;
 }
-.trace-note { margin-top: 10px; font-size: 13px; color: var(--ink-2); }
 
 .feedback-dialog { display: flex; flex-direction: column; gap: 12px; }
 .feedback-failure-summary {
@@ -1372,11 +1359,6 @@ code { font-family: var(--mono); font-size: .88em; }
   display: flex; flex-direction: column; gap: 8px; padding: 12px 14px;
   border-radius: var(--radius); border: 1px solid var(--line); background: var(--surface-2);
 }
-.feedback-sections-head {
-  display: flex; justify-content: space-between; align-items: center;
-  font-size: 12px; font-weight: 650; text-transform: uppercase; letter-spacing: .04em; color: var(--ink-3);
-}
-.feedback-size { font-family: var(--mono); color: var(--ink-2); text-transform: none; letter-spacing: 0; }
 .feedback-check {
   display: grid; grid-template-columns: auto 1fr auto; align-items: center; gap: 10px;
   font-size: 13.5px; color: var(--ink); cursor: pointer;
@@ -1451,7 +1433,6 @@ code { font-family: var(--mono); font-size: .88em; }
 @media (max-width: 760px) {
   .offline-banner, .app-update-banner { padding: 10px 14px; font-size: 13px; }
   .topbar-actions .topbar-feedback-btn { min-width: 40px; min-height: 40px; padding: 0; justify-content: center; border-radius: 10px; }
-  .trace-subrow { flex-wrap: wrap; gap: 4px 10px; }
   .feedback-rating-btn { min-height: 38px; flex: 1 1 auto; justify-content: center; }
   .feedback-note { font-size: 16px; }
   .feedback-check { grid-template-columns: auto 1fr; gap: 4px 10px; align-items: start; padding: 4px 0; }

@@ -1058,3 +1058,173 @@ test('unauthorized collection saves show draft findings and proposed records fir
     await env.cleanup();
   }
 });
+
+test('Quick Capture on nested modules stages parent-selection (2+ parents) and missing-ancestor-access review cards instead of dropping as disabled', async () => {
+  const BELONGINGS = findModule('belongings')!.bundle.definition.module;
+  const DEVICES = findModule('devices')!.bundle.definition.module;
+  let scenario: 'two_parents' | 'missing_ancestor' = 'two_parents';
+  let belongingsAllowed = false;
+  let devicesAllowed = false;
+  let photoId = '';
+
+  const env = await createWorkspaceTestEnv({
+    prefix: 'qc-nested',
+    approveModules: ['belongings', 'devices'],
+    executeBackgroundData: async (_owner, op: BackgroundDataOperation, opts, fallback) => {
+      const mod = 'module' in op ? op.module : undefined;
+      if (mod === BELONGINGS && !belongingsAllowed) {
+        throw new JobWaitError('waiting_permission', 'CAPTURE_MODULE_ACCESS_REQUIRED', 'Allow Belongings.', {
+          permissionRequest: { modules: [BELONGINGS], access: 'read' },
+        });
+      }
+      if (mod === DEVICES && !devicesAllowed) {
+        throw new JobWaitError('waiting_permission', 'CAPTURE_MODULE_ACCESS_REQUIRED', 'Allow Devices.', {
+          permissionRequest: { modules: [DEVICES], access: 'write' },
+        });
+      }
+      const res = (await fallback(op, opts)) as { modules?: string[] };
+      return op.operation === 'status'
+        ? {
+            ...res,
+            modules: res.modules?.filter(
+              uri => (uri !== BELONGINGS || belongingsAllowed) && (uri !== DEVICES || devicesAllowed),
+            ),
+          }
+        : res;
+    },
+    inference: createStubInference({
+      model: 'qc-nested-model',
+      run: async input => {
+        if (input.research === false) {
+          return inferenceResult('Saved your Quick Capture item.', { model: 'qc-nested-model', durationMs: 2 });
+        }
+        const saveTool = input.tools!.find(t => t.definition.function.name === 'records_save')!;
+        if (scenario === 'two_parents') {
+          await saveTool.execute(
+            {
+              module: WATCHLIST_MODULE,
+              path: WATCHLIST_STOCK_PATH,
+              records: [{ symbol: 'MSFT', state: 'watching' }],
+            },
+            { signal: input.signal!, callId: 'qc-stock-1' },
+          );
+        } else {
+          await saveTool.execute(
+            {
+              module: DEVICES,
+              path: 'item/device',
+              records: [{ kind: 'computer', operatingSystem: 'macOS 15', operatingState: 'active' }],
+            },
+            { signal: input.signal!, callId: 'qc-device-1' },
+          );
+        }
+        return inferenceResult('Staged Quick Capture for review.', { model: 'qc-nested-model', durationMs: 2 });
+      },
+    }),
+    workspace: {
+      attachmentAnalyzer: {
+        analyze: async () => ({
+          status: 'ready',
+          text: 'Screenshot showing MSFT ticker and MacBook Pro specs.',
+          coverage: 'Full image read.',
+          model: 'vision-qc-test',
+          usage: { promptTokens: 2, completionTokens: 4, totalTokens: 6 },
+        }),
+      },
+    },
+  });
+
+  try {
+    const uploaded = await env.dwn!.execute({
+      operation: 'write-attachment',
+      operationId: 'qc-photo-1',
+      filename: 'capture.png',
+      mimeType: 'image/png',
+      data: TINY_PNG.toString('base64'),
+    });
+    photoId = uploaded.recordId!;
+    const attachment = {
+      recordId: photoId,
+      filename: 'capture.png',
+      mimeType: 'image/png',
+      size: uploaded.attachmentRef!.size,
+      sha256: uploaded.attachmentRef!.sha256,
+    };
+
+    // Seed 2 existing watchlists so Watchlists has 2+ parent choices.
+    const techList = await env.dwn!.execute({
+      operation: 'commit',
+      module: WATCHLIST_MODULE,
+      path: 'watchlist',
+      operationId: 'qc-wl-tech',
+      data: { name: 'Tech' },
+    });
+    await env.dwn!.execute({
+      operation: 'commit',
+      module: WATCHLIST_MODULE,
+      path: 'watchlist',
+      operationId: 'qc-wl-energy',
+      data: { name: 'Energy' },
+    });
+
+    env.workspace.start();
+
+    // (a) Photo-only Quick Capture (empty text) with 2+ parents stages parent-selection review (never silently disabled).
+    scenario = 'two_parents';
+    const j1 = env.workspace.submit(
+      env.owner,
+      'assistant.turn',
+      { text: '', quickCapture: true, attachments: [attachment], conversationKey: 'qc-nested-parents-conv' },
+      'qc-nested-1',
+    );
+    await env.untilJob(j1.id, 'waiting_review', 20_000);
+    const reviews1 = (await env.workspace.reviews(env.owner)).filter(r => r.jobId === j1.id);
+    assert.equal(reviews1.length, 1);
+    assert.equal(reviews1[0].candidate.requireReview, true, 'Quick Capture preserves requireReview');
+    assert.equal(reviews1[0].parentChoices?.length, 2, 'stages both existing watchlists for parent choice');
+    await env.workspace.decideReviews(
+      env.owner,
+      [
+        {
+          reviewId: reviews1[0].reviewId,
+          verdict: 'approved',
+          data: reviews1[0].candidate.data,
+          parentContextId: techList.recordId!,
+        },
+      ],
+      'qc-nested-approve-1',
+    );
+    await env.untilJob(j1.id, 'succeeded', 20_000);
+    const savedStocks = (
+      await env.dwn!.execute({
+        operation: 'query',
+        module: WATCHLIST_MODULE,
+        path: WATCHLIST_STOCK_PATH,
+        parentContextId: techList.recordId!,
+      })
+    ).records!;
+    assert.deepEqual(
+      savedStocks.map(r => r.data.symbol),
+      ['MSFT'],
+    );
+
+    // (b) Quick Capture on nested Devices with missing ancestor (Belongings) access stages review with requiredAccess.
+    scenario = 'missing_ancestor';
+    const j2 = env.workspace.submit(
+      env.owner,
+      'assistant.turn',
+      { text: '', quickCapture: true, attachments: [attachment], conversationKey: 'qc-nested-access-conv' },
+      'qc-nested-2',
+    );
+    const waiting2 = await env.untilJob(j2.id, 'waiting_review', 20_000);
+    assert.deepEqual((waiting2.result as { requiredAccess?: Record<string, string> }).requiredAccess, {
+      [BELONGINGS]: 'read',
+      [DEVICES]: 'write',
+    });
+    const reviews2 = (await env.workspace.reviews(env.owner)).filter(r => r.jobId === j2.id);
+    assert.equal(reviews2.length, 1);
+    assert.deepEqual(reviews2[0].requiredAccess, { [BELONGINGS]: 'read', [DEVICES]: 'write' });
+  } finally {
+    await env.cleanup();
+  }
+});

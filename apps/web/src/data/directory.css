@@ -160,32 +160,6 @@
   font: inherit;
   font-size: 13.5px;
 }
-.module-definition {
-  margin-top: 6px;
-  border-top: 1px solid var(--line);
-  padding-top: 12px;
-}
-.module-definition summary {
-  display: flex;
-  align-items: center;
-  gap: 8px;
-  cursor: pointer;
-  font-size: 13px;
-  color: var(--ink-3);
-}
-.module-definition p,
-.module-definition code {
-  font-size: 12px;
-  color: var(--ink-3);
-}
-.module-definition pre {
-  max-height: 350px;
-  overflow: auto;
-  font-size: 11px;
-  background: var(--surface-2);
-  padding: 16px;
-  border-radius: 9px;
-}
 
 @media (max-width: 1000px) {
   .directory-layout {
@@ -200,20 +174,6 @@
   }
 }
 
-.directory-tools {
-  display: flex;
-  align-items: center;
-  flex-wrap: wrap;
-  justify-content: flex-end;
-  gap: 8px 14px;
-  flex-shrink: 0;
-}
-.directory-tools .text-button {
-  display: inline-flex;
-  align-items: center;
-  gap: 6px;
-  font-size: 13px;
-}
 .directory-return {
   display: none;
 }
@@ -272,11 +232,6 @@
     padding: 6px 8px 6px 0;
     align-items: center;
     font-size: 14px;
-  }
-  .directory-tools {
-    width: 100%;
-    justify-content: flex-start;
-    gap: 10px;
   }
   .module-directory .directory-module {
     min-height: 48px;

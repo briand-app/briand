@@ -2,8 +2,9 @@ import { useEffect, useMemo, useRef, useState } from 'react';
 import { ArrowRight, Search } from 'lucide-react';
 import { isActiveMemory, resolveMemorySet } from '@briand/shared/memory';
 import type { Conversation, Memory, Message } from '../api';
+import { browserData } from '../enbox';
 import { BriandMark } from '../shared/BriandMark';
-import { PageHeader } from '../shared/ui';
+import { PageHeader, PanelFallback } from '../shared/ui';
 
 type SearchKind = '' | 'memory' | 'conversation';
 
@@ -16,6 +17,7 @@ interface SearchEntry {
   haystack: string;
   updatedAt?: string;
   conversationId?: string;
+  messageId?: string;
   memoryId?: string;
 }
 
@@ -26,32 +28,64 @@ const KINDS: ReadonlyArray<[SearchKind, string]> = [
 ];
 
 const MAX_RESULTS = 50;
+const MAX_INDEXED_MESSAGES = 5_000;
 
-/** Lightweight in-memory filter over already-loaded memories, conversations, and loaded messages. */
+/** Lightweight in-memory filter over memories, conversations, and on-demand conversation messages. */
 export function LocalSearchPanel({
+  ownerDid,
+  loading = false,
   conversations,
   memories,
   messages,
   onOpenConversation,
   onOpenMemory,
 }: {
+  ownerDid: string;
+  loading?: boolean;
   conversations: Conversation[];
   memories: Memory[];
   messages: Message[];
-  onOpenConversation: (id: string) => void;
+  onOpenConversation: (id: string, messageId?: string) => void;
   onOpenMemory: (id: string) => void;
 }) {
   const [query, setQuery] = useState('');
   const [kind, setKind] = useState<SearchKind>('');
+  const [loadedMessages, setLoadedMessages] = useState<Message[]>([]);
+  const [loadingMessages, setLoadingMessages] = useState(true);
   const inputRef = useRef<HTMLInputElement>(null);
 
   useEffect(() => {
     inputRef.current?.focus();
   }, []);
 
+  useEffect(() => {
+    let active = true;
+    setLoadingMessages(true);
+    void browserData
+      .list('message', ownerDid)
+      .then(rows => {
+        if (!active || browserData.getSnapshot().did !== ownerDid) return;
+        const list = (rows as unknown as Message[])
+          .filter(msg => Boolean(msg?.id && msg.conversationId && msg.content?.trim()))
+          .sort((a, b) => String(b.createdAt ?? '').localeCompare(String(a.createdAt ?? '')))
+          .slice(0, MAX_INDEXED_MESSAGES);
+        setLoadedMessages(list);
+      })
+      .catch(() => {
+        if (active) setLoadedMessages([]);
+      })
+      .finally(() => {
+        if (active) setLoadingMessages(false);
+      });
+    return () => {
+      active = false;
+    };
+  }, [ownerDid]);
+
   const entries = useMemo<SearchEntry[]>(() => {
     const activeMemories = resolveMemorySet(memories).filter(isActiveMemory);
     const items: SearchEntry[] = [];
+    const conversationTitles = new Map<string, string>();
 
     for (const memory of activeMemories) {
       const category = memory.category || memory.kind;
@@ -69,6 +103,7 @@ export function LocalSearchPanel({
 
     for (const conv of conversations) {
       const title = conv.title?.trim() || 'Untitled conversation';
+      conversationTitles.set(conv.id, title);
       items.push({
         id: `conv:${conv.id}`,
         kind: 'conversation',
@@ -80,22 +115,35 @@ export function LocalSearchPanel({
       });
     }
 
+    const mergedMessages = new Map<string, Message>();
+    for (const msg of loadedMessages) {
+      if (!msg.conversationId || !conversationTitles.has(msg.conversationId)) continue;
+      mergedMessages.set(msg.logicalId || msg.id, msg);
+    }
     for (const msg of messages) {
       if (!msg.content?.trim() || !msg.conversationId) continue;
+      mergedMessages.set(msg.logicalId || msg.id, msg);
+    }
+
+    for (const msg of mergedMessages.values()) {
+      if (!msg.content?.trim() || !msg.conversationId) continue;
+      const convTitle = conversationTitles.get(msg.conversationId);
       items.push({
         id: `msg:${msg.id}`,
         kind: 'conversation',
         label: msg.role === 'assistant' ? 'Assistant reply' : 'Your message',
+        badge: convTitle,
         text: msg.content,
-        haystack: msg.content.toLowerCase(),
+        haystack: `${msg.content} ${convTitle ?? ''}`.toLowerCase(),
         updatedAt: msg.createdAt,
         conversationId: msg.conversationId,
+        messageId: msg.id,
       });
     }
 
     items.sort((a, b) => (b.updatedAt ?? '').localeCompare(a.updatedAt ?? ''));
     return items;
-  }, [conversations, memories, messages]);
+  }, [conversations, loadedMessages, memories, messages]);
 
   const hits = useMemo(() => {
     const trimmed = query.trim().toLowerCase();
@@ -112,14 +160,16 @@ export function LocalSearchPanel({
     return matched;
   }, [entries, kind, query]);
 
+  const isLoading = Boolean(loading || loadingMessages);
+
   const openEntry = (entry: SearchEntry) => {
-    if (entry.conversationId) onOpenConversation(entry.conversationId);
+    if (entry.conversationId) onOpenConversation(entry.conversationId, entry.messageId);
     else if (entry.memoryId) onOpenMemory(entry.memoryId);
   };
 
   return (
     <section className="page narrow" aria-label="Search your data">
-      <PageHeader title="Search" description="Filter your loaded memories and conversations privately in memory." />
+      <PageHeader title="Search" description="Filter your memories and conversations privately on this device." />
       <label className="search-box">
         <Search size={19} aria-hidden="true" />
         <input
@@ -152,8 +202,14 @@ export function LocalSearchPanel({
       <div className="search-meta">
         <span>
           {query.trim()
-            ? `${hits.length} ${hits.length === 1 ? 'result' : 'results'}`
-            : `${entries.length} ${entries.length === 1 ? 'item' : 'items'} loaded`}
+            ? isLoading && !hits.length
+              ? 'Searching…'
+              : `${hits.length} ${hits.length === 1 ? 'result' : 'results'}${isLoading ? ' · Loading messages…' : ''}`
+            : isLoading
+              ? entries.length > 0
+                ? `${entries.length} ${entries.length === 1 ? 'item' : 'items'} loaded · Loading messages…`
+                : 'Loading your memories and conversations…'
+              : `${entries.length} ${entries.length === 1 ? 'item' : 'items'} loaded`}
         </span>
       </div>
 
@@ -173,19 +229,24 @@ export function LocalSearchPanel({
             </div>
           </article>
         ))}
-        {!hits.length && (
-          <div className="empty-state">
-            <div className="empty-briand">
-              <BriandMark className="lively" follow />
+        {!hits.length &&
+          (isLoading && (query.trim() || !entries.length) ? (
+            <PanelFallback
+              label={query.trim() ? 'Searching your conversations…' : 'Loading your memories and conversations…'}
+            />
+          ) : (
+            <div className="empty-state">
+              <div className="empty-briand">
+                <BriandMark className="lively" follow />
+              </div>
+              <h3>{query.trim() ? 'No matches' : 'Start typing to search'}</h3>
+              <p>
+                {query.trim()
+                  ? 'Try another phrase or switch the filter above.'
+                  : 'Matches across your memories and conversations appear as you type.'}
+              </p>
             </div>
-            <h3>{query.trim() ? 'No matches' : 'Start typing to search'}</h3>
-            <p>
-              {query.trim()
-                ? 'Try another phrase or switch the filter above.'
-                : 'Matches across your memories and loaded conversations appear as you type.'}
-            </p>
-          </div>
-        )}
+          ))}
       </div>
     </section>
   );

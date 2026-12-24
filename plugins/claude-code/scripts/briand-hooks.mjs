@@ -950,8 +950,6 @@ async function callRemoteMcpTool(auth, authPath, toolName, toolArgs, signal, sta
         Accept: 'application/json',
         'User-Agent': USER_AGENT,
         'MCP-Protocol-Version': PROTOCOL_VERSION,
-        'Mcp-Method': 'tools/call',
-        'Mcp-Name': toolName,
       },
       body: JSON.stringify({
         jsonrpc: '2.0',
@@ -960,11 +958,6 @@ async function callRemoteMcpTool(auth, authPath, toolName, toolArgs, signal, sta
         params: {
           name: toolName,
           arguments: toolArgs,
-          _meta: {
-            'io.modelcontextprotocol/protocolVersion': PROTOCOL_VERSION,
-            'io.modelcontextprotocol/clientCapabilities': {},
-            'io.modelcontextprotocol/clientInfo': { name: 'briand-hooks', version: '1.0.0' },
-          },
         },
       }),
     });

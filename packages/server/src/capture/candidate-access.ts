@@ -292,7 +292,6 @@ async function resolveNestedAccessAndParent(
     !createdInBatchContextIds.has(validParentRows[0].record.contextId!)
   ) {
     candidate.parentContextId = validParentRows[0].record.contextId;
-    delete candidate.needsPlacement;
     return false;
   }
   if (!isInteractiveRequest) {

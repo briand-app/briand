@@ -48,7 +48,7 @@ jobs:
       - name: Run standalone Claude Code plugin tests
         run: node --test plugins/claude-code/briand-hooks.test.mjs
 
-      - name: Run MCP 2026-07-28 conformance suite
+      - name: Run MCP 2025-11-25 conformance suite
         run: bun run test:mcp-conformance
 
   test-unit:

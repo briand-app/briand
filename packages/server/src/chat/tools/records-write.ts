@@ -118,7 +118,7 @@ async function loadExistingRecordsById(
   try {
     await ctx.workspace.data(ctx.owner, { operation: 'check-access', module: moduleUri, access }, ctx.context);
   } catch (error) {
-    return { ok: false as const, response: captureToolWait(ctx, error, accessMsg) };
+    return { ok: false as const, response: captureToolWait(ctx, error, accessMsg, { mutation: true }) };
   }
   const uniqueIds = [...new Set(requiredIds)];
   let fetched: Array<BackgroundDataRecord | undefined>;
@@ -129,7 +129,7 @@ async function loadExistingRecordsById(
       ),
     );
   } catch (error) {
-    return { ok: false as const, response: captureToolWait(ctx, error, readMsg) };
+    return { ok: false as const, response: captureToolWait(ctx, error, readMsg, { mutation: true }) };
   }
   const byId = new Map<string, BackgroundDataRecord>();
   const missingRecordIds: string[] = [];
@@ -628,6 +628,7 @@ function buildRecordsSaveTool(ctx: ChatTurnContext): InferenceTool {
           ctx,
           error,
           wait => `${wait.message} Continue with any other requested saves; the user approves them together.`,
+          { fromSave: true },
         );
       }
     },
@@ -752,7 +753,9 @@ function buildRecordsUpdateTool(ctx: ChatTurnContext): InferenceTool {
             result: { status: 'invalid_records', code: 'CAPTURE_INVALID_REFERENCE', message: error.message },
           };
         }
-        return captureToolWait(ctx, error, wait => `${wait.message} Confirm the update review when prompted.`);
+        return captureToolWait(ctx, error, wait => `${wait.message} Confirm the update review when prompted.`, {
+          fromSave: true,
+        });
       }
     },
   );
@@ -837,7 +840,9 @@ function buildRecordsDeleteTool(ctx: ChatTurnContext): InferenceTool {
       try {
         return { result: (await ctx.saveRecords(key, candidates, { preVetted: ctx.inTurnPreVetted })).result };
       } catch (error) {
-        return captureToolWait(ctx, error, 'Briand is waiting for owner confirmation before deleting these records.');
+        return captureToolWait(ctx, error, 'Briand is waiting for owner confirmation before deleting these records.', {
+          fromSave: true,
+        });
       }
     },
   );

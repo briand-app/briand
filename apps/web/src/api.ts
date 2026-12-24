@@ -318,10 +318,8 @@ export interface SpeechTranscriptionResponse {
 export async function transcribeSpeech(
   body: { audio: string; format: 'wav' | 'webm' | 'mp4' | 'm4a' | 'ogg' | 'mp3'; language?: string },
   signal?: AbortSignal,
-  options?: { replace?: boolean },
 ): Promise<SpeechTranscriptionResponse> {
-  const path = options?.replace ? '/inference/transcribe?replace=1' : '/inference/transcribe';
-  return api<SpeechTranscriptionResponse>(path, {
+  return api<SpeechTranscriptionResponse>('/inference/transcribe', {
     method: 'POST',
     body: JSON.stringify(body),
     signal,

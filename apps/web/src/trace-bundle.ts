@@ -1,4 +1,5 @@
 import type { BackgroundJob } from '@briand/shared/background-jobs';
+import { detectCredentialLeak, isSecretFieldKey } from '@briand/shared/memory';
 import { isRecord } from '@briand/shared/record-schema';
 import type {
   AnyTraceRecord,
@@ -293,6 +294,70 @@ export async function fetchConversationBundleData(params: {
   };
 }
 
+const REDACTED = '[redacted]';
+const INLINE_SECRET_TOKEN_RE =
+  /\b(?:sk-(?:proj-|or-v1-|or-|ant-)?[\w-]{12,}|gh[pousr]_[A-Za-z0-9_]{20,}|github_pat_[A-Za-z0-9_]{20,}|AKIA[0-9A-Z]{16}|AIza[0-9A-Za-z_-]{32,}|xox[baprs]-[0-9A-Za-z-]{16,})\b/g;
+const INLINE_BEARER_RE =
+  /\bBearer\s+(?:(?=[A-Za-z0-9._~+/=-]*[0-9._~+/=-])[A-Za-z0-9._~+/=-]{8,}|[A-Za-z0-9._~+/=-]{16,})/gi;
+const INLINE_JWT_RE = /\beyJ[A-Za-z0-9_-]{8,}\.eyJ[A-Za-z0-9_-]{8,}\.[A-Za-z0-9_-]{8,}\b/g;
+const INLINE_PEM_RE = /-----BEGIN [A-Z0-9 ]*PRIVATE KEY-----[\s\S]*?-----END [A-Z0-9 ]*PRIVATE KEY-----/g;
+const INLINE_ASSIGN_RE =
+  /\b([A-Z0-9_]*(?:API_KEY|SECRET_KEY|SECRET|ACCESS_TOKEN|REFRESH_TOKEN|PASSWORD|PASSPHRASE))\s*([:=])\s*\S+/gi;
+const INLINE_JWK_KTY_RE = /"kty"\s*:\s*"(?:OKP|EC|RSA|oct)"/;
+const INLINE_JWK_PRIV_RE = /"([dk])"\s*:\s*"[^"]+"/g;
+const SINGULAR_TOKEN_KEY_RE = /^(?:.*[_-])?token$/i;
+const CAMEL_TOKEN_KEY_RE = /[a-z0-9]Token$/;
+
+function isRedactedKey(key: string): boolean {
+  return isSecretFieldKey(key) || SINGULAR_TOKEN_KEY_RE.test(key) || CAMEL_TOKEN_KEY_RE.test(key);
+}
+
+function redactString(text: string): string {
+  if (!text) return text;
+  let next = text
+    .replace(INLINE_PEM_RE, REDACTED)
+    .replace(INLINE_SECRET_TOKEN_RE, REDACTED)
+    .replace(INLINE_BEARER_RE, `Bearer ${REDACTED}`)
+    .replace(INLINE_JWT_RE, REDACTED)
+    .replace(INLINE_ASSIGN_RE, `$1$2${REDACTED}`);
+  if (INLINE_JWK_KTY_RE.test(next)) {
+    next = next.replace(INLINE_JWK_PRIV_RE, `"$1":"${REDACTED}"`);
+  }
+  return detectCredentialLeak(next).leaked ? REDACTED : next;
+}
+
+function redactBundleValue(value: unknown, depth = 0, seen = new WeakSet<object>()): unknown {
+  if (value === null || value === undefined) return value;
+  if (typeof value === 'string') return redactString(value);
+  if (typeof value === 'number' || typeof value === 'boolean') return value;
+  if (depth > 30 || typeof value !== 'object' || seen.has(value)) return undefined;
+  seen.add(value);
+  try {
+    if (Array.isArray(value)) {
+      return value.map(item => redactBundleValue(item, depth + 1, seen));
+    }
+    const obj = value as Record<string, unknown>;
+    const looksLikeJwk = typeof obj.kty === 'string';
+    const out: Record<string, unknown> = {};
+    for (const [key, item] of Object.entries(obj)) {
+      if (
+        isRedactedKey(key) ||
+        (looksLikeJwk &&
+          (key === 'd' ||
+            key === 'k' ||
+            (obj.kty === 'RSA' && (key === 'p' || key === 'q' || key === 'dp' || key === 'dq' || key === 'qi'))))
+      ) {
+        out[key] = REDACTED;
+        continue;
+      }
+      out[key] = redactBundleValue(item, depth + 1, seen);
+    }
+    return out;
+  } finally {
+    seen.delete(value);
+  }
+}
+
 export function buildConversationBundle(
   sources: ConversationBundleSources,
   params: {
@@ -331,7 +396,7 @@ export function buildConversationBundle(
     approxBytes: 0,
   };
 
-  const bundle: SharedFeedbackBundle = {
+  const rawBundle: SharedFeedbackBundle = {
     schemaVersion: 1,
     feedbackId: params.feedbackId ?? `fb-${crypto.randomUUID()}`,
     submittedAt: params.submittedAt ?? new Date().toISOString(),
@@ -359,6 +424,7 @@ export function buildConversationBundle(
       : {}),
   };
 
+  const bundle = redactBundleValue(rawBundle) as SharedFeedbackBundle;
   const compactBytes = new TextEncoder().encode(JSON.stringify(bundle)).byteLength;
   bundle.summary.approxBytes = compactBytes;
   const json = JSON.stringify(bundle, null, 2);

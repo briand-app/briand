@@ -57,7 +57,6 @@ export interface CaptureCandidate {
   recordId?: string;
   parentContextId?: string;
   parentCandidateId?: string;
-  needsPlacement?: boolean;
   evidence: CaptureEvidence;
   confidence: number;
   /** Missing required facts or uncertain interpretation always require review. */
