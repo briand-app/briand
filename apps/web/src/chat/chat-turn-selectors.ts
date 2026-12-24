@@ -149,7 +149,8 @@ export function deriveChatTurnState({
 
   const canManageChatTurns = !busy && !conversationWork.length && !conversationWaits.length;
   const lastUserMessageId = [...shownMessages].reverse().find(message => message.role === 'user')?.id;
-  const lastAssistantMessageId = [...shownMessages].reverse().find(message => message.role === 'assistant')?.id;
+  const finalMessage = shownMessages[shownMessages.length - 1];
+  const lastAssistantMessageId = finalMessage?.role === 'assistant' ? finalMessage.id : undefined;
   const latestSavedMessageId = [...shownMessages]
     .reverse()
     .find(

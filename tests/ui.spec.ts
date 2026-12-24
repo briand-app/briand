@@ -553,6 +553,39 @@ test('failed or partial message deletion on Edit and Regenerate surfaces errors,
   await expect(page.locator('.message-user')).toContainText('Preserved edited draft');
   await expect(page.locator('.message-assistant')).toContainText('Answer #2 for: Preserved edited draft');
   expect(turnCount).toBe(2);
+
+  // 5. Two-turn partial failure on Regenerate -> answer 2 deleted, question 2 remains,
+  //    answer 1 must NOT become regenerable while question 2 is the final unanswered message.
+  await page.getByRole('textbox', { name: 'Message Briand' }).fill('Follow-up question');
+  await page.getByRole('button', { name: 'Send message' }).click();
+  await expect(page.locator('.message-assistant')).toHaveCount(2);
+  await expect(page.locator('.message-assistant').last()).toContainText('Answer #3 for: Follow-up question');
+  expect(turnCount).toBe(3);
+
+  failDeleteMode = 'user-only';
+  const regenerate = page.getByRole('button', { name: 'Regenerate', exact: true });
+  await regenerate.click();
+  await expect(page.getByRole('alert')).toContainText('Remote DWN delete failed');
+  await expect(page.locator('.message-user')).toHaveCount(2);
+  await expect(page.locator('.message-assistant')).toHaveCount(1);
+  await expect(page.locator('.message-user').nth(1)).toContainText('Follow-up question');
+  await expect(regenerate).toHaveCount(0);
+  expect(turnCount).toBe(3);
+
+  // Recover the trailing unanswered question via Edit -> all 4 visible & stored messages stay intact.
+  failDeleteMode = 'none';
+  await page.getByRole('button', { name: 'Edit', exact: true }).click();
+  await page.getByRole('textbox', { name: 'Edit message' }).fill('Follow-up question');
+  await page.getByRole('button', { name: 'Save & send', exact: true }).click();
+  await expect(page.locator('.message-assistant')).toHaveCount(2);
+  await expect(page.locator('.message-assistant').last()).toContainText('Answer #4 for: Follow-up question');
+  expect(mock.records.message.map(m => m.content)).toEqual([
+    'Preserved edited draft',
+    'Answer #2 for: Preserved edited draft',
+    'Follow-up question',
+    'Answer #4 for: Follow-up question',
+  ]);
+  expect(turnCount).toBe(4);
 });
 
 test('shows failure details inline, preserves the failed prompt, and edits the failed prompt instead of the last successful one', async ({

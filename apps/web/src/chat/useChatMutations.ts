@@ -217,8 +217,8 @@ export function useChatMutations({
 
   async function regenerateLast() {
     if (busy || conversationWorkCount || conversationWaitsCount || tailMutationRef.current) return;
-    const lastAssistantIdx = shownMessages.findLastIndex(message => message.role === 'assistant');
-    if (lastAssistantIdx < 0) return;
+    const lastAssistantIdx = shownMessages.length - 1;
+    if (lastAssistantIdx < 0 || shownMessages[lastAssistantIdx]?.role !== 'assistant') return;
     const precedingUser = [...shownMessages.slice(0, lastAssistantIdx)]
       .reverse()
       .find(message => message.role === 'user');
