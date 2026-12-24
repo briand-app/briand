@@ -1,50 +1,47 @@
+import type { DatabaseSync } from 'node:sqlite';
 import { sanitizeAppVerificationSummary } from '@briand/shared/app-artifacts';
-import type { AppPublicationState, BackgroundJob, TurnPlanPreview } from '@briand/shared/background-jobs';
+import type {
+  AppPublicationState,
+  BackgroundJob,
+  JobSteeringNote,
+  TurnPlanPreview,
+} from '@briand/shared/background-jobs';
 import { sanitizeWebSources } from '@briand/shared/web-sources';
-import { listJobSteerings } from './decisions.js';
-import type { BackgroundJobLedger } from './ledger.js';
 import { iso, type JobRow } from './types.js';
 
-export function projectPublicJob(ctx: BackgroundJobLedger, row: JobRow): BackgroundJob {
+export interface JobProjectionContext {
+  readonly db: DatabaseSync;
+  unseal(owner: string, id: string, field: string, value: string | null): any;
+  listSteerings(owner: string, jobId: string): JobSteeringNote[];
+}
+
+export function projectPublicJob(ctx: JobProjectionContext, row: JobRow): BackgroundJob {
   const payload = ctx.unseal(row.owner_did, row.id, 'payload', row.payload);
-  const checkpoint =
-    row.kind === 'assistant.turn' && row.checkpoint
+  const notForgotten = row.stage !== 'forgotten';
+  const rawCheckpoint =
+    row.checkpoint && (row.kind === 'assistant.turn' || (row.kind === 'apps.build' && notForgotten))
       ? ctx.unseal(row.owner_did, row.id, 'checkpoint', row.checkpoint)
       : undefined;
-  const appCheckpoint =
-    row.kind === 'apps.build' && row.checkpoint && row.stage !== 'forgotten'
-      ? (ctx.unseal(row.owner_did, row.id, 'checkpoint', row.checkpoint) as
-          | {
-              sourceRepairs?: unknown;
-              formatRepairs?: unknown;
-              moduleLabels?: unknown;
-              manifest?: { name?: unknown };
-              verification?: unknown;
-            }
-          | undefined)
-      : undefined;
-  const appRepairs =
-    typeof appCheckpoint?.sourceRepairs === 'number' && appCheckpoint.sourceRepairs > 0
-      ? Math.floor(appCheckpoint.sourceRepairs)
-      : undefined;
-  const appFormatRepairs =
-    typeof appCheckpoint?.formatRepairs === 'number' && appCheckpoint.formatRepairs > 0
-      ? Math.floor(appCheckpoint.formatRepairs)
-      : undefined;
+  const checkpoint = row.kind === 'assistant.turn' ? rawCheckpoint : undefined;
+  const appCheckpoint = row.kind === 'apps.build' ? rawCheckpoint : undefined;
+
+  const posInt = (v: unknown) => (typeof v === 'number' && v > 0 ? Math.floor(v) : undefined);
+  const appRepairs = posInt(appCheckpoint?.sourceRepairs);
+  const appFormatRepairs = posInt(appCheckpoint?.formatRepairs);
   const appName =
     typeof appCheckpoint?.manifest?.name === 'string' && appCheckpoint.manifest.name.trim()
       ? appCheckpoint.manifest.name.trim().slice(0, 80)
       : undefined;
   const moduleLabels = Array.isArray(appCheckpoint?.moduleLabels)
     ? appCheckpoint.moduleLabels
-        .filter((label): label is string => typeof label === 'string' && label.trim().length > 0)
-        .map(label => label.trim().slice(0, 60))
+        .filter((l: unknown): l is string => typeof l === 'string' && l.trim().length > 0)
+        .map((l: string) => l.trim().slice(0, 60))
         .slice(0, 12)
     : undefined;
-  const checkpointVerification = sanitizeAppVerificationSummary(appCheckpoint?.verification);
+
   const failedTurnInput =
     row.kind === 'assistant.turn' &&
-    row.stage !== 'forgotten' &&
+    notForgotten &&
     ['failed', 'waiting_configuration'].includes(row.status) &&
     payload.input &&
     typeof payload.input === 'object'
@@ -66,6 +63,7 @@ export function projectPublicJob(ctx: BackgroundJobLedger, row: JobRow): Backgro
           createdAt: iso(row.created_at),
         }
       : undefined;
+
   const result = ctx.unseal(row.owner_did, row.id, 'result', row.result);
   let publicationJob: BackgroundJob | undefined;
   let publicationState: AppPublicationState | undefined;
@@ -77,33 +75,26 @@ export function projectPublicJob(ctx: BackgroundJobLedger, row: JobRow): Backgro
       .get(row.owner_did, row.id) as JobRow | undefined;
     if (publication) {
       publicationJob = projectPublicJob(ctx, publication);
+      const s = publicationJob.status;
       publicationState =
-        publicationJob!.status === 'succeeded'
-          ? 'published'
-          : publicationJob!.status === 'failed'
-            ? 'failed'
-            : publicationJob!.status === 'cancelled'
-              ? 'not_requested'
-              : 'pending';
-      result.publicationRequested = publicationJob!.status !== 'cancelled';
-      result.publicationJobId = publication.id;
-      result.publicationState = publicationState;
-    } else if (
-      payload.input?.publish &&
-      result.publicationRequested !== false &&
-      result.publicationState !== 'not_requested'
-    ) {
-      publicationState = 'pending';
-      result.publicationRequested = true;
-      result.publicationState = 'pending';
+        s === 'succeeded' ? 'published' : s === 'failed' ? 'failed' : s === 'cancelled' ? 'not_requested' : 'pending';
+      Object.assign(result, {
+        publicationRequested: s !== 'cancelled',
+        publicationJobId: publication.id,
+        publicationState,
+      });
     } else {
-      publicationState = 'not_requested';
-      result.publicationRequested = false;
-      result.publicationState = 'not_requested';
+      const pending = Boolean(
+        payload.input?.publish && result.publicationRequested !== false && result.publicationState !== 'not_requested',
+      );
+      publicationState = pending ? 'pending' : 'not_requested';
+      Object.assign(result, { publicationRequested: pending, publicationState });
     }
   }
-  const resultVerification = sanitizeAppVerificationSummary(result?.verification ?? result?.app?.verification);
-  const verification = resultVerification ?? checkpointVerification;
+
+  const verification =
+    sanitizeAppVerificationSummary(result?.verification ?? result?.app?.verification) ??
+    sanitizeAppVerificationSummary(appCheckpoint?.verification);
   const isWaitingOnOwner = row.status === 'waiting_permission' || row.status === 'waiting_review';
   const waitingDraftText =
     isWaitingOnOwner && typeof checkpoint?.draft?.content === 'string' && checkpoint.draft.content.trim()
@@ -114,11 +105,11 @@ export function projectPublicJob(ctx: BackgroundJobLedger, row: JobRow): Backgro
       ? sanitizeWebSources(checkpoint.draft.sources)
       : undefined;
   const steerings =
-    row.stage !== 'forgotten' && (row.kind === 'assistant.turn' || row.kind === 'apps.build')
-      ? listJobSteerings(ctx, row.owner_did, row.id)
+    notForgotten && (row.kind === 'assistant.turn' || row.kind === 'apps.build')
+      ? ctx.listSteerings(row.owner_did, row.id)
       : [];
   const planPreview =
-    row.stage !== 'forgotten' &&
+    notForgotten &&
     row.kind === 'assistant.turn' &&
     checkpoint?.plan &&
     typeof checkpoint.plan === 'object' &&
@@ -127,39 +118,29 @@ export function projectPublicJob(ctx: BackgroundJobLedger, row: JobRow): Backgro
     Array.isArray(checkpoint.plan.steps)
       ? (checkpoint.plan as TurnPlanPreview)
       : undefined;
-  const progress =
-    checkpoint ||
-    conversationProgress ||
-    userMessageProgress ||
-    appName ||
-    (moduleLabels && moduleLabels.length > 0) ||
-    appRepairs !== undefined ||
-    appFormatRepairs !== undefined ||
-    verification ||
-    publicationState ||
-    steerings.length > 0 ||
-    planPreview
-      ? {
-          ...(typeof checkpoint?.partialText === 'string' ? { text: checkpoint.partialText } : {}),
-          ...(waitingDraftText ? { draftText: waitingDraftText } : {}),
-          ...(waitingDraftSources?.length ? { draftSources: waitingDraftSources } : {}),
-          ...(checkpoint?.answerReady === true ? { answerReady: true } : {}),
-          ...(typeof checkpoint?.activity === 'string' && checkpoint.activity.trim()
-            ? { activity: checkpoint.activity.slice(0, 120) }
-            : {}),
-          ...(Array.isArray(checkpoint?.steps) ? { steps: checkpoint.steps.slice(-12) } : {}),
-          ...(steerings.length ? { steerings } : {}),
-          ...(planPreview ? { plan: planPreview } : {}),
-          ...(conversationProgress ? { conversation: conversationProgress } : {}),
-          ...(userMessageProgress ? { userMessage: userMessageProgress } : {}),
-          ...(appName ? { appName } : {}),
-          ...(moduleLabels?.length ? { moduleLabels } : {}),
-          ...(appRepairs !== undefined ? { repairs: appRepairs, maxRepairs: 3 } : {}),
-          ...(appFormatRepairs !== undefined ? { formatRepairs: appFormatRepairs, maxFormatRepairs: 2 } : {}),
-          ...(verification ? { verification } : {}),
-          ...(publicationState ? { publicationState } : {}),
-        }
-      : undefined;
+
+  const progress = {
+    ...(typeof checkpoint?.partialText === 'string' ? { text: checkpoint.partialText } : {}),
+    ...(waitingDraftText ? { draftText: waitingDraftText } : {}),
+    ...(waitingDraftSources?.length ? { draftSources: waitingDraftSources } : {}),
+    ...(checkpoint?.answerReady === true ? { answerReady: true } : {}),
+    ...(typeof checkpoint?.activity === 'string' && checkpoint.activity.trim()
+      ? { activity: checkpoint.activity.slice(0, 120) }
+      : {}),
+    ...(Array.isArray(checkpoint?.steps) ? { steps: checkpoint.steps.slice(-12) } : {}),
+    ...(steerings.length ? { steerings } : {}),
+    ...(planPreview ? { plan: planPreview } : {}),
+    ...(conversationProgress ? { conversation: conversationProgress } : {}),
+    ...(userMessageProgress ? { userMessage: userMessageProgress } : {}),
+    ...(appName ? { appName } : {}),
+    ...(moduleLabels?.length ? { moduleLabels } : {}),
+    ...(appRepairs !== undefined ? { repairs: appRepairs, maxRepairs: 3 } : {}),
+    ...(appFormatRepairs !== undefined ? { formatRepairs: appFormatRepairs, maxFormatRepairs: 2 } : {}),
+    ...(verification ? { verification } : {}),
+    ...(publicationState ? { publicationState } : {}),
+  };
+  const hasProgress = Boolean(checkpoint || Object.keys(progress).length);
+
   return {
     id: row.id,
     kind: row.kind,
@@ -178,7 +159,7 @@ export function projectPublicJob(ctx: BackgroundJobLedger, row: JobRow): Backgro
       ? { appContext: payload.input.context }
       : {}),
     ...(publicationJob ? { publicationJob } : {}),
-    ...(progress ? { progress } : {}),
+    ...(hasProgress ? { progress } : {}),
     ...(payload.origin ? { origin: payload.origin } : {}),
   };
 }

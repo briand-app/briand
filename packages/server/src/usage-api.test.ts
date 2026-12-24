@@ -19,7 +19,7 @@ async function harness() {
       return new Response(
         '{"id":"gen-usage-api-' +
           dispatched +
-          '","model":"actual/model","provider":"Test provider","choices":[{"finish_reason":"stop","message":{"content":"DO_NOT_STORE_REPLY"}}],"usage":{"prompt_tokens":100,"completion_tokens":20,"total_tokens":120,"prompt_tokens_details":{"cached_tokens":60,"cache_write_tokens":5},"completion_tokens_details":{"reasoning_tokens":7},"cost":0.000000000000000123456789}}',
+          '","model":"actual/model","provider":"Test provider","choices":[{"finish_reason":"stop","message":{"content":"DO_NOT_STORE_REPLY"}}],"usage":{"prompt_tokens":100,"completion_tokens":20,"total_tokens":120,"cost":0.000125}}',
         { headers: { 'Content-Type': 'application/json' } },
       );
     },
@@ -101,8 +101,8 @@ test('usage is measured from individual provider calls with verified owner scope
     const admin = h.ledger.summary(first.accountId);
     assert.equal(admin.attempts, 5);
     assert.equal(admin.inputTokens.total, '500');
-    assert.equal(admin.cachedInputTokens.total, '300');
-    assert.equal(admin.providerReportedCost.total, '0.000000000000000617283945');
+    assert.equal(admin.costMicros, 625);
+    assert.equal(admin.providerReportedCost.total, '0.000625');
     const separate = await (await other.request('/api/usage')).json();
     assert.deepEqual(separate.summary.inputTokens.total, null);
     assert.deepEqual(separate.entries, []);

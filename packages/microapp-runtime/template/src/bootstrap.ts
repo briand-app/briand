@@ -25,8 +25,7 @@ async function start() {
   const boot = { manifest, modules, fixtures, demo, demoSplash };
   (globalThis as { __BRIAND_APP_BOOT__?: unknown }).__BRIAND_APP_BOOT__ = boot;
 
-  const appUrl = new URL('./app.js', import.meta.url).href;
-  const appBundle = (await import(appUrl)) as {
+  const appBundle = (await import(new URL('./app.js', import.meta.url).href)) as {
     mountEnboxApp: (container: HTMLElement, bootData: typeof boot) => void;
   };
   const container = document.getElementById('app');
@@ -35,16 +34,34 @@ async function start() {
 }
 
 void start().catch(error => {
-  const status = document.getElementById('runtime-status');
-  if (status) {
-    status.setAttribute('role', 'alert');
-    status.textContent = error instanceof Error ? error.message : 'The app could not start.';
-    const retry = document.createElement('button');
-    retry.type = 'button';
-    retry.textContent = 'Retry';
-    retry.onclick = () => location.reload();
-    status.append(' ', retry);
-  }
-  const welcome = document.getElementById('runtime-welcome');
-  if (welcome) welcome.hidden = false;
+  const host = document.getElementById('runtime-boot-error') ?? document.body;
+  const mk = <K extends keyof HTMLElementTagNameMap>(
+    tag: K,
+    props: Record<string, string>,
+    ...children: (Node | string)[]
+  ) => {
+    const el = document.createElement(tag);
+    for (const [k, v] of Object.entries(props)) el.setAttribute(k, v);
+    el.append(...children);
+    return el;
+  };
+  const retry = mk('button', { type: 'button' }, 'Retry');
+  retry.onclick = () => location.reload();
+  const status = mk(
+    'span',
+    { id: 'runtime-status', role: 'alert' },
+    error instanceof Error ? error.message : 'The app could not start.',
+  );
+  host.replaceChildren(
+    mk(
+      'main',
+      { id: 'runtime-welcome' },
+      mk(
+        'section',
+        { class: 'welcome-card' },
+        mk('div', { id: 'runtime-welcome-status', class: 'welcome-status', 'data-tone': 'error' }, status, ' ', retry),
+      ),
+    ),
+  );
+  host.hidden = false;
 });

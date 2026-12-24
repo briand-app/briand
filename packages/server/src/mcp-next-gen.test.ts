@@ -14,9 +14,13 @@ import {
 } from '@briand/shared/memory';
 import { PROTOCOL_CATALOG } from '@briand/shared/protocol-catalog';
 import { parseTemporalBound } from '@briand/shared/record-temporal';
-import { createDefaultLocalConnectorEntry, MemoryMcpServer } from './mcp/server/index.js';
+import { MemoryMcpServer } from './mcp/server/index.js';
 import { MemorySemanticIndex, OpenRouterEmbeddingProvider, type MemoryEmbeddingProvider } from './memory-embeddings.js';
 import { InMemoryMcpStore } from './test-support/in-memory-mcp-store.js';
+import {
+  createDefaultLocalConnectorEntry,
+  createInMemoryBackgroundWorkspace,
+} from './test-support/mcp-http-harness.js';
 
 const EVENTS_URI = PROTOCOL_CATALOG.find(b => b.id === 'events')!.definition.module;
 const TASKS_URI = PROTOCOL_CATALOG.find(b => b.id === 'tasks')!.definition.module;
@@ -200,6 +204,7 @@ test('Item 1: memory_recall returns coreContext & hybrid results; record_search 
     ownerDid,
     clientId: 'nextgen-client',
     allowedProtocols: [BRIAND_PROTOCOL_URI, EVENTS_URI, TASKS_URI],
+    moduleAccess: { [EVENTS_URI]: 'read', [TASKS_URI]: 'read' },
   });
   const store = new InMemoryMcpStore({
     memories: [
@@ -273,96 +278,105 @@ test('Item 1: memory_recall returns coreContext & hybrid results; record_search 
     minCosine: 0.5,
   });
 
+  const bg = createInMemoryBackgroundWorkspace(store, {
+    entry,
+    semanticIndex,
+    now: () => Date.parse('2026-12-21T16:00:00Z'),
+  });
   const mcp = new MemoryMcpServer({
     ownerDid,
     connectorEntry: entry,
     store,
+    background: bg.workspace,
     semanticIndex,
     now: () => Date.parse('2026-12-21T16:00:00Z'),
   });
+  try {
+    // Semantic hit surfaces "golden retriever" for "pet care"; expired excluded from current but present in history
+    const recall = (await mcp.callTool('memory_recall', { query: 'pet care tips' })) as {
+      memories: Array<{ id: string }>;
+      coreContext?: Array<{ id: string }>;
+    };
+    assert.ok(recall.memories.some(m => m.id === 'mem-sem'));
+    assert.ok(recall.coreContext?.some(m => m.id === 'mem-constraint'));
+    assert.ok(recall.memories.some(m => m.id === 'mem-core') || recall.coreContext?.some(m => m.id === 'mem-core'));
+    assert.equal(
+      recall.memories.some(m => m.id === 'mem-constraint') && recall.coreContext?.some(m => m.id === 'mem-constraint'),
+      false,
+    );
+    assert.equal(
+      recall.memories.some(m => m.id === 'mem-exp'),
+      false,
+    );
+    assert.equal(
+      recall.coreContext?.some(m => m.id === 'mem-exp'),
+      false,
+    );
 
-  // Semantic hit surfaces "golden retriever" for "pet care"; expired excluded from current but present in history
-  const recall = (await mcp.callTool('memory_recall', { query: 'pet care tips' })) as {
-    memories: Array<{ id: string }>;
-    coreContext?: Array<{ id: string }>;
-  };
-  assert.ok(recall.memories.some(m => m.id === 'mem-sem'));
-  assert.ok(recall.coreContext?.some(m => m.id === 'mem-constraint'));
-  assert.ok(recall.memories.some(m => m.id === 'mem-core') || recall.coreContext?.some(m => m.id === 'mem-core'));
-  assert.equal(
-    recall.memories.some(m => m.id === 'mem-constraint') && recall.coreContext?.some(m => m.id === 'mem-constraint'),
-    false,
-  );
-  assert.equal(
-    recall.memories.some(m => m.id === 'mem-exp'),
-    false,
-  );
-  assert.equal(
-    recall.coreContext?.some(m => m.id === 'mem-exp'),
-    false,
-  );
+    const history = (await mcp.callTool('memory_recall', { query: 'quantum', mode: 'history' })) as {
+      memories: Array<{ id: string }>;
+      coreContext?: Array<{ id: string }>;
+    };
+    assert.ok(history.memories.some(m => m.id === 'mem-exp'));
+    assert.equal(history.coreContext, undefined);
 
-  const history = (await mcp.callTool('memory_recall', { query: 'quantum', mode: 'history' })) as {
-    memories: Array<{ id: string }>;
-    coreContext?: Array<{ id: string }>;
-  };
-  assert.ok(history.memories.some(m => m.id === 'mem-exp'));
-  assert.equal(history.coreContext, undefined);
+    // Calendar validation rejects impossible date 2026-02-31 (both date-only and timestamp) and since > until
+    assert.equal(parseTemporalBound('2026-02-31', 'start').ok, false);
+    assert.equal(parseTemporalBound('2026-02-31T10:00:00Z', 'start').ok, false);
+    await assert.rejects(() => mcp.callTool('record_search', { protocol: EVENTS_URI, since: '2026-02-31' }));
+    await assert.rejects(() => mcp.callTool('record_search', { protocol: EVENTS_URI, since: '2026-02-31T10:00:00Z' }));
+    await assert.rejects(() =>
+      mcp.callTool('record_search', { protocol: EVENTS_URI, since: '2026-12-01', until: '2026-01-01' }),
+    );
 
-  // Calendar validation rejects impossible date 2026-02-31 (both date-only and timestamp) and since > until
-  assert.equal(parseTemporalBound('2026-02-31', 'start').ok, false);
-  assert.equal(parseTemporalBound('2026-02-31T10:00:00Z', 'start').ok, false);
-  await assert.rejects(() => mcp.callTool('record_search', { protocol: EVENTS_URI, since: '2026-02-31' }));
-  await assert.rejects(() => mcp.callTool('record_search', { protocol: EVENTS_URI, since: '2026-02-31T10:00:00Z' }));
-  await assert.rejects(() =>
-    mcp.callTool('record_search', { protocol: EVENTS_URI, since: '2026-12-01', until: '2026-01-01' }),
-  );
+    // Temporal window filter returns only matching events (never falls back to all rows!)
+    const windowed = (await mcp.callTool('record_search', {
+      protocol: EVENTS_URI,
+      since: '2026-06-01',
+      until: '2026-12-31',
+      sort: 'recent',
+    })) as { records: Array<{ id: string }> };
+    assert.deepEqual(
+      windowed.records.map(r => r.id),
+      ['ev-3', 'ev-2'],
+    );
 
-  // Temporal window filter returns only matching events (never falls back to all rows!)
-  const windowed = (await mcp.callTool('record_search', {
-    protocol: EVENTS_URI,
-    since: '2026-06-01',
-    until: '2026-12-31',
-    sort: 'recent',
-  })) as { records: Array<{ id: string }> };
-  assert.deepEqual(
-    windowed.records.map(r => r.id),
-    ['ev-3', 'ev-2'],
-  );
+    const emptyWindow = (await mcp.callTool('record_search', {
+      protocol: EVENTS_URI,
+      since: '2028-01-01',
+    })) as { records: Array<{ id: string }> };
+    assert.deepEqual(emptyWindow.records, []);
 
-  const emptyWindow = (await mcp.callTool('record_search', {
-    protocol: EVENTS_URI,
-    since: '2028-01-01',
-  })) as { records: Array<{ id: string }> };
-  assert.deepEqual(emptyWindow.records, []);
+    // Sort puts undated last, recent first
+    const sortedPage1 = (await mcp.callTool('record_search', {
+      protocol: EVENTS_URI,
+      sort: 'recent',
+      limit: 2,
+    })) as { records: Array<{ id: string }>; nextCursor?: string };
+    assert.deepEqual(
+      sortedPage1.records.map(r => r.id),
+      ['ev-3', 'ev-2'],
+    );
+    assert.ok(sortedPage1.nextCursor);
 
-  // Sort puts undated last, recent first
-  const sortedPage1 = (await mcp.callTool('record_search', {
-    protocol: EVENTS_URI,
-    sort: 'recent',
-    limit: 2,
-  })) as { records: Array<{ id: string }>; nextCursor?: string };
-  assert.deepEqual(
-    sortedPage1.records.map(r => r.id),
-    ['ev-3', 'ev-2'],
-  );
-  assert.ok(sortedPage1.nextCursor);
-
-  // Cursor rejects reuse with different sort order
-  await assert.rejects(
-    () => mcp.callTool('record_search', { protocol: EVENTS_URI, sort: 'oldest', cursor: sortedPage1.nextCursor }),
-    (err: { code?: string }) => err.code === 'INVALID_CURSOR',
-  );
-  const sortedPage2 = (await mcp.callTool('record_search', {
-    protocol: EVENTS_URI,
-    sort: 'recent',
-    limit: 2,
-    cursor: sortedPage1.nextCursor,
-  })) as { records: Array<{ id: string }> };
-  assert.deepEqual(
-    sortedPage2.records.map(r => r.id),
-    ['ev-1', 'ev-nodate'],
-  );
+    // Cursor rejects reuse with different sort order
+    await assert.rejects(
+      () => mcp.callTool('record_search', { protocol: EVENTS_URI, sort: 'oldest', cursor: sortedPage1.nextCursor }),
+      (err: { code?: string }) => err.code === 'INVALID_CURSOR',
+    );
+    const sortedPage2 = (await mcp.callTool('record_search', {
+      protocol: EVENTS_URI,
+      sort: 'recent',
+      limit: 2,
+      cursor: sortedPage1.nextCursor,
+    })) as { records: Array<{ id: string }> };
+    assert.deepEqual(
+      sortedPage2.records.map(r => r.id),
+      ['ev-1', 'ev-nodate'],
+    );
+  } finally {
+    bg.close();
+  }
 });
 
 test('Hook SessionStart falls back to coreContext when query-matched memories are empty', async () => {

@@ -22,12 +22,13 @@ import {
 
 export function isPermissionError(error: unknown): boolean {
   const err = error as
-    | { status?: { code?: number } | number; statusCode?: number; code?: string; name?: string }
+    | { status?: { code?: number } | number | string; statusCode?: number; code?: string; name?: string }
     | undefined;
+  if (err?.status === 'waiting_permission') return true;
   const numericStatus =
     typeof err?.status === 'number'
       ? err.status
-      : typeof err?.status?.code === 'number'
+      : typeof err?.status === 'object' && typeof err?.status?.code === 'number'
         ? err.status.code
         : typeof err?.statusCode === 'number'
           ? err.statusCode

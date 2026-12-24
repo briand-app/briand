@@ -17,14 +17,10 @@ import { BackgroundJobLedger } from './background-jobs.js';
 import { BackgroundJobRunner } from './background-job-runner.js';
 import { BackgroundWorkspace } from './background-workspace.js';
 import type { CloudCoordinator } from './cloud-coordinator.js';
-import {
-  DelegatedConnectorMcpStore,
-  queryModuleRecordByIdFromEnbox,
-  queryModuleRecordsPageFromEnbox,
-  querySessionsPageFromEnbox,
-} from './mcp/stores/index.js';
-import { MemoryMcpServer, type McpModuleRecordPageState } from './mcp/server/index.js';
+import { DelegatedConnectorMcpStore, paginateModuleRecords, querySessionsPageFromEnbox } from './mcp/stores/index.js';
+import { MemoryMcpServer } from './mcp/server/index.js';
 import { InMemoryMcpStore } from './test-support/in-memory-mcp-store.js';
+import { createInMemoryBackgroundWorkspace } from './test-support/mcp-http-harness.js';
 import { mkdtempSync, rmSync } from 'node:fs';
 import { tmpdir } from 'node:os';
 
@@ -273,100 +269,79 @@ test('Plan 10: delegated source paging traverses 60 matches (25/25/10 & 50/10), 
     },
     timestamp: `2026-12-18T00:00:${String(i % 60).padStart(2, '0')}.000Z`,
   }));
-  const enbox = createSyntheticEnbox({ moduleRecords: records });
+  // 1-5. paginateModuleRecords traverses 60 matches at limit 25 and 50, reaches row 501 across scan slices, and rejects stalled cursors
+  const fetchFromRecords =
+    (stallCursor = false) =>
+    async ({ pageSize, providerCursor, query }: { pageSize: number; providerCursor: unknown; query: string }) => {
+      const offset = Number((providerCursor as { offset?: number } | undefined)?.offset ?? 0);
+      const slice = records.slice(offset, offset + pageSize);
+      const matches = slice.filter(r => JSON.stringify(r.data).toLowerCase().includes(query));
+      const cursor =
+        offset + slice.length < records.length ? { offset: stallCursor ? offset : offset + slice.length } : undefined;
+      return { matches, scanned: slice.length, cursor };
+    };
 
-  // 1. 60 matches traverse cleanly as 25 / 25 / 10 with unique IDs
-  const seen25 = new Set<string>();
-  let state25: McpModuleRecordPageState | undefined;
-  const counts25: number[] = [];
-  for (let i = 0; i < 10; i++) {
-    const page = await queryModuleRecordsPageFromEnbox(enbox, {
-      protocol: TASKS_URI,
-      path: 'task',
-      allowDataCatalog: false,
-      query: 'alpha',
-      limit: 25,
-      state: state25,
-    });
-    if (page.records.length) counts25.push(page.records.length);
-    for (const r of page.records) {
-      assert.equal(seen25.has(r.id), false, `duplicate id ${r.id}`);
-      seen25.add(r.id);
+  const onStalledCursor = () => Object.assign(new Error('Stalled cursor'), { code: 'INVALID_CURSOR' });
+  const runPaged = async (limit: number, query: string, maxScanRows?: number, stall = false) => {
+    const seen = new Set<string>();
+    const counts: number[] = [];
+    let state:
+      | { pathIndex: number; providerCursor?: unknown; overflow: typeof records; seenProviderCursors?: string[] }
+      | undefined;
+    for (let i = 0; i < 10; i++) {
+      const page = await paginateModuleRecords({
+        paths: [{ path: 'task' }],
+        limit,
+        maxScanRows,
+        state,
+        onStalledCursor,
+        fetchPage: ({ pageSize, providerCursor }) => fetchFromRecords(stall)({ pageSize, providerCursor, query }),
+      });
+      if (page.records.length) counts.push(page.records.length);
+      for (const r of page.records) {
+        assert.equal(seen.has(r.id), false, `duplicate id ${r.id}`);
+        seen.add(r.id);
+      }
+      if (!page.hasMore) break;
+      state = page.nextState;
     }
-    if (!page.hasMore) break;
-    state25 = page.nextState;
-  }
-  assert.deepEqual(counts25, [25, 25, 10]);
-  assert.equal(seen25.size, 60);
+    return { counts, seen };
+  };
+  const r25 = await runPaged(25, 'alpha');
+  assert.deepEqual(r25.counts, [25, 25, 10]);
+  assert.equal(r25.seen.size, 60);
+  const r50 = await runPaged(50, 'alpha');
+  assert.deepEqual(r50.counts, [50, 10]);
+  assert.equal(r50.seen.size, 60);
 
-  // 2. 60 matches traverse cleanly as 50 / 10 with unique IDs
-  const seen50 = new Set<string>();
-  let state50: McpModuleRecordPageState | undefined;
-  const counts50: number[] = [];
-  for (let i = 0; i < 10; i++) {
-    const page = await queryModuleRecordsPageFromEnbox(enbox, {
-      protocol: TASKS_URI,
-      path: 'task',
-      allowDataCatalog: false,
-      query: 'alpha',
-      limit: 50,
-      state: state50,
-    });
-    if (page.records.length) counts50.push(page.records.length);
-    for (const r of page.records) seen50.add(r.id);
-    if (!page.hasMore) break;
-    state50 = page.nextState;
-  }
-  assert.deepEqual(counts50, [50, 10]);
-  assert.equal(seen50.size, 60);
-
-  // 3. Delegated reader reaches row 501 across scan slices (first slice yields 0 matches + partial coverage + continuation)
-  const slice1 = await queryModuleRecordsPageFromEnbox(enbox, {
-    protocol: TASKS_URI,
-    path: 'task',
-    allowDataCatalog: false,
-    query: 'needle-501',
+  const slice1 = await paginateModuleRecords({
+    paths: [{ path: 'task' }],
     limit: 25,
     maxScanRows: 500,
+    onStalledCursor,
+    fetchPage: ({ pageSize, providerCursor }) => fetchFromRecords()({ pageSize, providerCursor, query: 'needle-501' }),
   });
   assert.equal(slice1.records.length, 0);
   assert.equal(slice1.hasMore, true);
-  assert.equal(slice1.coverage, 'partial');
+  assert.equal(slice1.hitScanBudget, true);
   assert.ok(slice1.nextState);
-
-  const slice2 = await queryModuleRecordsPageFromEnbox(enbox, {
-    protocol: TASKS_URI,
-    path: 'task',
-    allowDataCatalog: false,
-    query: 'needle-501',
+  const slice2 = await paginateModuleRecords({
+    paths: [{ path: 'task' }],
     limit: 25,
-    state: slice1.nextState,
     maxScanRows: 500,
+    state: slice1.nextState,
+    onStalledCursor,
+    fetchPage: ({ pageSize, providerCursor }) => fetchFromRecords()({ pageSize, providerCursor, query: 'needle-501' }),
   });
   assert.equal(slice2.records.length, 1);
   assert.equal(slice2.records[0].id, 'task-0501');
 
-  // 4. Exact lookup outside first 500 delegated rows succeeds directly via records.read
-  const direct = await queryModuleRecordByIdFromEnbox(enbox, TASKS_URI, 'task', 'task-0515', false);
-  assert.equal(direct?.id, 'task-0515');
-  assert.equal(direct?.data.title, 'Direct lookup target 515');
-
-  // 5. Non-advancing provider cursor rejected instead of looping
-  const stalledEnbox = createSyntheticEnbox({ moduleRecords: records, stallCursor: true });
   await assert.rejects(
-    () =>
-      queryModuleRecordsPageFromEnbox(stalledEnbox, {
-        protocol: TASKS_URI,
-        path: 'task',
-        allowDataCatalog: false,
-        query: 'nonexistent',
-        limit: 25,
-        maxScanRows: 300,
-      }),
+    () => runPaged(25, 'nonexistent', 300, true),
     (err: { code?: string }) => err.code === 'INVALID_CURSOR',
   );
 
-  // 6. Cursor binding, expiry, registration change, and CRDT delta exclusion on MemoryMcpServer
+  // 6. Cursor binding, expiry, registration change, and CRDT delta exclusion on MemoryMcpServer (via BackgroundWorkspace)
   let clockMs = Date.UTC(2026, 11, 18, 12, 0, 0);
   let activeEntry = makeEntry();
   const memStore = new InMemoryMcpStore({
@@ -378,6 +353,14 @@ test('Plan 10: delegated source paging traverses 60 matches (25/25/10 & 50/10), 
         data: { title: `Work item ${i + 1}`, state: 'todo' },
         updatedAt: '2026-12-18T00:00:00.000Z',
       })),
+      ...Array.from({ length: 4 }, (_, i) => ({
+        id: `stk-${i + 1}`,
+        protocol: STOCKS_URI,
+        path: 'watchlist/stock',
+        parentContextId: 'bafyctxparent1',
+        data: { ticker: `TKR${i + 1}`, name: `Work stock ${i + 1}` },
+        updatedAt: '2026-12-18T00:00:00.000Z',
+      })),
       {
         id: 'delta-1',
         protocol: NOTEBOOK_PROTOCOL_URI,
@@ -387,76 +370,95 @@ test('Plan 10: delegated source paging traverses 60 matches (25/25/10 & 50/10), 
       },
     ],
   });
+  const bg = createInMemoryBackgroundWorkspace(memStore, { entry: activeEntry, now: () => clockMs });
   const mcp = new MemoryMcpServer({
     ownerDid: OWNER_DID,
     connectorEntry: () => activeEntry,
+    background: bg.workspace,
     store: memStore,
     now: () => clockMs,
   });
 
-  // CRDT delta path is rejected
-  await assert.rejects(
-    () => mcp.callTool('record_search', { protocol: NOTEBOOK_PROTOCOL_URI, path: 'notebook/page/delta' }),
-    (err: { status?: number }) => err.status === 400,
-  );
+  try {
+    // CRDT delta path is rejected
+    await assert.rejects(
+      () => mcp.callTool('record_search', { protocol: NOTEBOOK_PROTOCOL_URI, path: 'notebook/page/delta' }),
+      (err: { status?: number }) => err.status === 400,
+    );
 
-  const p1 = (await mcp.callTool('record_search', { protocol: TASKS_URI, path: 'task', limit: 2, query: 'work' })) as {
-    nextCursor: string;
-  };
-  assert.ok(p1.nextCursor.startsWith('rc_') && p1.nextCursor.length <= 64);
+    const p1 = (await mcp.callTool('record_search', {
+      protocol: TASKS_URI,
+      path: 'task',
+      limit: 2,
+      query: 'work',
+    })) as {
+      nextCursor: string;
+    };
+    assert.ok(p1.nextCursor.startsWith('rc_') && p1.nextCursor.length <= 64);
 
-  // Changed query cannot reuse cursor
-  await assert.rejects(
-    () =>
-      mcp.callTool('record_search', {
-        protocol: TASKS_URI,
-        path: 'task',
-        limit: 2,
-        query: 'different',
-        cursor: p1.nextCursor,
-      }),
-    (err: { code?: string }) => err.code === 'INVALID_CURSOR',
-  );
-  // Changed parent cannot reuse cursor
-  await assert.rejects(
-    () =>
-      mcp.callTool('record_search', {
-        protocol: TASKS_URI,
-        path: 'task',
-        limit: 2,
-        query: 'work',
-        parentContextId: 'ctx-parent',
-        cursor: p1.nextCursor,
-      }),
-    (err: { code?: string }) => err.code === 'INVALID_CURSOR',
-  );
-  // Changed registration / generation cannot reuse cursor
-  activeEntry = makeEntry({ grantGeneration: 2 });
-  await assert.rejects(
-    () =>
-      mcp.callTool('record_search', {
-        protocol: TASKS_URI,
-        path: 'task',
-        limit: 2,
-        query: 'work',
-        cursor: p1.nextCursor,
-      }),
-    (err: { code?: string }) => err.code === 'INVALID_CURSOR',
-  );
-  // Restored generation + expired TTL cannot reuse cursor
-  activeEntry = makeEntry({ grantGeneration: 1 });
-  clockMs += 20 * 60_000;
-  await assert.rejects(
-    () =>
-      mcp.callTool('record_search', {
-        protocol: TASKS_URI,
-        path: 'task',
-        limit: 2,
-        query: 'work',
-        cursor: p1.nextCursor,
-      }),
-    (err: { code?: string }) => err.code === 'INVALID_CURSOR',
-  );
+    // Changed query cannot reuse cursor
+    await assert.rejects(
+      () =>
+        mcp.callTool('record_search', {
+          protocol: TASKS_URI,
+          path: 'task',
+          limit: 2,
+          query: 'different',
+          cursor: p1.nextCursor,
+        }),
+      (err: { code?: string }) => err.code === 'INVALID_CURSOR',
+    );
+    // Changed parent cannot reuse cursor (nested path)
+    const nestedP1 = (await mcp.callTool('record_search', {
+      protocol: STOCKS_URI,
+      path: 'watchlist/stock',
+      parentContextId: 'bafyctxparent1',
+      limit: 2,
+      query: 'work',
+    })) as { nextCursor: string };
+    assert.ok(nestedP1.nextCursor.startsWith('rc_'));
+    await assert.rejects(
+      () =>
+        mcp.callTool('record_search', {
+          protocol: STOCKS_URI,
+          path: 'watchlist/stock',
+          limit: 2,
+          query: 'work',
+          parentContextId: 'bafyctxparent2',
+          cursor: nestedP1.nextCursor,
+        }),
+      (err: { code?: string }) => err.code === 'INVALID_CURSOR',
+    );
+    // Changed registration / generation cannot reuse cursor
+    activeEntry = makeEntry({ grantGeneration: 2 });
+    await assert.rejects(
+      () =>
+        mcp.callTool('record_search', {
+          protocol: TASKS_URI,
+          path: 'task',
+          limit: 2,
+          query: 'work',
+          cursor: p1.nextCursor,
+        }),
+      (err: { code?: string }) => err.code === 'INVALID_CURSOR',
+    );
+    // Restored generation + expired TTL cannot reuse cursor
+    activeEntry = makeEntry({ grantGeneration: 1 });
+    clockMs += 20 * 60_000;
+    await assert.rejects(
+      () =>
+        mcp.callTool('record_search', {
+          protocol: TASKS_URI,
+          path: 'task',
+          limit: 2,
+          query: 'work',
+          cursor: p1.nextCursor,
+        }),
+      (err: { code?: string }) => err.code === 'INVALID_CURSOR',
+    );
+  } finally {
+    bg.close();
+  }
 });
 
 test('Plan 10: background collection exceeding 10,000 rows pages past scan budget, exact ID lookup succeeds, and capture write refuses partial read', async () => {
@@ -789,68 +791,37 @@ test('Plan 09: delegated & background session_search find markers after char 600
     (err: { code?: string }) => err.code === 'DWN_UNAVAILABLE',
   );
 
-  // 3. Background reader parity (via DelegatedConnectorMcpStore.querySessionsPage using executeOwnerData)
+  // 3. Enclave-routed reader parity via DelegatedConnectorMcpStore.querySessionsPage
   const bgStore = new DelegatedConnectorMcpStore({
     ownerDid: OWNER_DID,
     getConnectorEntry: () => makeEntry(),
-    sealer: { unsealDelegate: async () => undefined } as never,
+    sealer: {
+      unsealDelegate: async () => ({
+        version: 1,
+        ownerDid: OWNER_DID,
+        entryId: 'conn-3a',
+        clientId: 'client-3a',
+        grantGeneration: 1,
+        allowedProtocols: [ASSISTANT_PROTOCOL_URI],
+        allowedMemoryScopes: ['*'],
+        sealedAt: '2026-12-18T00:00:00.000Z',
+        enclaveDelegatedEnvelope: { machineId: 'm-3a', sealedBase64: 'ok' },
+      }),
+    } as never,
     staging: {} as never,
-    sessionPool: {} as never,
-    executeOwnerData: async (op: BackgroundDataOperation): Promise<BackgroundDataResult> => {
-      if (op.operation === 'session-snapshots') {
-        return { sessionSnapshots: { 'conv-001': crdtDoc.snapshot() } };
-      }
-      if (op.operation === 'read-record' && op.path === 'conversation') {
-        const c = conversations.find(item => item.id === op.recordId);
-        return c
-          ? {
-              record: {
-                id: c.id,
-                module: ASSISTANT_PROTOCOL_URI,
-                path: 'conversation',
-                data: c as unknown as Record<string, unknown>,
-                dataCid: 'cid',
-                createdAt: c.updatedAt,
-                updatedAt: c.updatedAt,
-              },
-            }
-          : {};
-      }
-      if (op.operation === 'query' && op.path === 'conversation') {
-        const offset = Number((op.cursor as { offset?: number } | undefined)?.offset ?? 0);
-        const limit = op.limit ?? 50;
-        const slice = conversations.slice(offset, offset + limit).map(c => ({
-          id: c.id,
-          module: ASSISTANT_PROTOCOL_URI,
-          path: 'conversation',
-          data: c as unknown as Record<string, unknown>,
-          dataCid: 'cid',
-          createdAt: c.updatedAt,
-          updatedAt: c.updatedAt,
-        }));
-        return {
-          records: slice,
-          ...(offset + slice.length < conversations.length ? { cursor: { offset: offset + slice.length } } : {}),
-        };
-      }
-      if (op.operation === 'query' && op.path === 'message') {
-        const offset = Number((op.cursor as { offset?: number } | undefined)?.offset ?? 0);
-        const limit = op.limit ?? 100;
-        const slice = nativeMessages.slice(offset, offset + limit).map(m => ({
-          id: m.id,
-          module: ASSISTANT_PROTOCOL_URI,
-          path: 'message',
-          data: m as unknown as Record<string, unknown>,
-          dataCid: 'cid',
-          createdAt: m.createdAt,
-          updatedAt: m.createdAt,
-        }));
-        return {
-          records: slice,
-          ...(offset + slice.length < nativeMessages.length ? { cursor: { offset: offset + slice.length } } : {}),
-        };
-      }
-      return { records: [] };
+    enclaveReadExecutor: {
+      executeDelegatedRead: async ({ request }) => {
+        if (request.operation === 'querySessionsPage') {
+          return {
+            sessionsPage: await querySessionsPageFromEnbox(enbox, {
+              conversationId: request.conversationId,
+              state: request.state,
+              maxConversations: request.maxConversations,
+            }),
+          };
+        }
+        return {};
+      },
     },
   });
   const bgMcp = new MemoryMcpServer({

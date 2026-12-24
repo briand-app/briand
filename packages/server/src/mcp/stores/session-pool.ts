@@ -3,20 +3,19 @@ import { mkdtemp, rm } from 'node:fs/promises';
 import { tmpdir } from 'node:os';
 import { join } from 'node:path';
 import { Enbox } from '@enbox/api';
-import { EnboxUserAgent, HdIdentityVault, InMemorySecretStore, ensureDelegateX25519PrivateKey } from '@enbox/agent';
+import { EnboxUserAgent, ensureDelegateX25519PrivateKey, HdIdentityVault, InMemorySecretStore } from '@enbox/agent';
 import { AuthManager, MemoryStorage, type ConnectHandler, type ModulePermissionRequest } from '@enbox/auth';
 import type { ConnectAuthenticationResolver } from '@enbox/connect';
 import { DidDht, DidJwk, UniversalResolver, createDidDhtMethod, type DidDhtNetworkConfig } from '@enbox/dids';
 import type { EnboxRpc } from '@enbox/dwn-clients';
 import { ProfileModule } from '@enbox/modules';
-import type { ConnectorRegistrationEntry } from '@briand/shared/capability-contract';
 import { PROFILE_PROTOCOL_URI } from '@briand/shared/module-directory';
 import { BRIAND_PROTOCOL_URI, BriandProtocol } from '@briand/shared/briand-protocol';
 import { internalWorkspaceBundle } from '@briand/shared/workspace-protocol';
 import { normalizeDwnEndpoints, resolveOwnerDwnEndpoints } from '../../dwn-endpoints.js';
 import { PublicDwnRpcClient } from '../../dwn-rpc-client.js';
 import { ALL_SERVER_DIRECTORY_BUNDLES, typedProtocol } from '../../protocols.js';
-import type { SealedDelegatePayload, SealedDelegatedSessionPayload } from '../../wallet-oauth/workload-sealer.js';
+import type { SealedDelegatedSessionPayload } from '../../wallet-oauth/workload-sealer.js';
 import { MemoryMcpError } from '../server/types.js';
 
 export interface DirectDelegatedSessionInput {
@@ -26,21 +25,6 @@ export interface DirectDelegatedSessionInput {
   allowedProtocols?: readonly string[];
   session: SealedDelegatedSessionPayload;
   backgroundWrites?: boolean;
-}
-
-interface NormalizedDelegateTarget {
-  ownerDid: string;
-  entryId: string;
-  grantGeneration: number;
-  allowedProtocols: readonly string[];
-  providerDid?: string;
-  delegatePortableDid?: SealedDelegatedSessionPayload['delegatePortableDid'];
-  delegateGrants?: SealedDelegatedSessionPayload['delegateGrants'];
-  sessionRevocations: NonNullable<SealedDelegatedSessionPayload['sessionRevocations']>;
-  rawEndpoints?: readonly string[];
-  scopeProtocols?: readonly string[];
-  moduleRequests?: SealedDelegatedSessionPayload['moduleRequests'];
-  backgroundWrites: boolean;
 }
 
 export interface CachedDelegateHandle {
@@ -59,12 +43,15 @@ export interface CachedDelegateHandle {
   destroyed: boolean;
 }
 
-interface InflightDelegateEntry {
+interface PoolSlot {
   promise: Promise<CachedDelegateHandle>;
+  handle?: CachedDelegateHandle;
   verified: boolean;
+  expiresAt: number;
+  inUse: number;
   evicted: boolean;
   revoked: boolean;
-  retainedWaiters: number;
+  destroyed: boolean;
 }
 
 const DEFAULT_CACHE_MAX_ENTRIES = 32;
@@ -94,41 +81,38 @@ async function cleanupHandleResources(
     try {
       enbox.close();
     } catch {
-      // Best-effort close
+      /* best-effort */
     }
   }
   if (auth) {
     try {
       await auth.shutdown({ timeout: 500 });
     } catch {
-      // Best-effort auth shutdown
+      /* best-effort */
     }
   }
   if (agent) {
     try {
       await agent.shutdown({ syncStopTimeoutMs: 500 });
     } catch {
-      // Best-effort shutdown
+      /* best-effort */
     }
   }
   if (tempDir) {
     try {
       await rm(tempDir, { recursive: true, force: true });
     } catch {
-      // Best-effort temp cleanup
+      /* best-effort */
     }
   }
 }
 
 /**
- * Hydrates isolated read-only `@enbox/api` `Enbox` sessions from `WorkloadKeySealer`
- * delegated session grants, using wallet-selected DWNs with safe cloud transport, grant revocation checks,
- * and bounded TTL eviction (`<= 32` entries).
+ * Hydrates isolated `@enbox/api` `Enbox` sessions from sealed delegated wallet grants
+ * inside `WorkerMachineRuntime`, with grant revocation checks and bounded TTL eviction.
  */
 export class DelegatedDwnSessionPool {
-  private readonly cache = new Map<string, Promise<CachedDelegateHandle>>();
-  private readonly inflight = new Map<string, InflightDelegateEntry>();
-  private readonly resolvedHandles = new Map<string, CachedDelegateHandle>();
+  private readonly slots = new Map<string, PoolSlot>();
   private readonly pendingDestructions = new Set<Promise<void>>();
   private readonly production: boolean;
   private readonly maxEntries: number;
@@ -143,14 +127,16 @@ export class DelegatedDwnSessionPool {
   }
 
   private async selectedDwnEndpoints(ownerDid: string, candidates: readonly string[] | undefined): Promise<string[]> {
-    const options = { fallback: this.options.defaultDwnEndpoints, allowLoopback: !this.production };
     if (candidates?.length) return normalizeDwnEndpoints(candidates, !this.production);
     const resolver =
       this.options.didResolver ??
       new UniversalResolver({
         didResolvers: [this.options.didDhtNetwork ? createDidDhtMethod(this.options.didDhtNetwork) : DidDht, DidJwk],
       });
-    return resolveOwnerDwnEndpoints(ownerDid, resolver, options);
+    return resolveOwnerDwnEndpoints(ownerDid, resolver, {
+      fallback: this.options.defaultDwnEndpoints,
+      allowLoopback: !this.production,
+    });
   }
 
   private destroyHandle(handle: CachedDelegateHandle): Promise<void> {
@@ -158,38 +144,28 @@ export class DelegatedDwnSessionPool {
     handle.destroyed = true;
     const p = cleanupHandleResources(handle.tempDir, handle.auth, handle.agent, handle.enbox);
     this.pendingDestructions.add(p);
-    void p.finally(() => {
-      this.pendingDestructions.delete(p);
-    });
+    void p.finally(() => this.pendingDestructions.delete(p));
     return p;
   }
 
-  private evictKey(key: string, { revoked = false }: { revoked?: boolean } = {}): Promise<void> | undefined {
-    const inflight = this.inflight.get(key);
-    const pending = this.cache.get(key);
-    const resolved = this.resolvedHandles.get(key);
-    this.inflight.delete(key);
-    this.cache.delete(key);
-    this.resolvedHandles.delete(key);
-    if (inflight) {
-      inflight.evicted = true;
-      if (revoked) inflight.revoked = true;
+  private evictSlot(key: string, { revoked = false }: { revoked?: boolean } = {}): Promise<void> | undefined {
+    const slot = this.slots.get(key);
+    if (!slot) return undefined;
+    this.slots.delete(key);
+    slot.evicted = true;
+    if (revoked) slot.revoked = true;
+    if (slot.handle) {
+      slot.handle.evicted = true;
+      if (revoked) slot.handle.revoked = true;
+      return slot.handle.inUse === 0 ? this.destroyHandle(slot.handle) : undefined;
     }
-    if (resolved) {
-      resolved.evicted = true;
-      if (revoked) resolved.revoked = true;
-      return resolved.inUse === 0 ? this.destroyHandle(resolved) : undefined;
-    }
-    if (pending) {
-      return pending
-        .then(h => {
-          h.evicted = true;
-          if (revoked) h.revoked = true;
-          if (h.inUse === 0) return this.destroyHandle(h);
-        })
-        .catch(() => {});
-    }
-    return undefined;
+    return slot.promise
+      .then(h => {
+        h.evicted = true;
+        if (revoked) h.revoked = true;
+        if (h.inUse === 0) return this.destroyHandle(h);
+      })
+      .catch(() => {});
   }
 
   retainHandle(handle: CachedDelegateHandle): void {
@@ -206,9 +182,9 @@ export class DelegatedDwnSessionPool {
   async evictForConnector(ownerDid: string, entryId: string): Promise<void> {
     const prefix = `${ownerDid}\0${entryId}\0`;
     const toDestroy: Promise<void>[] = [];
-    for (const key of [...this.cache.keys()]) {
+    for (const key of [...this.slots.keys()]) {
       if (key.startsWith(prefix)) {
-        const teardown = this.evictKey(key, { revoked: true });
+        const teardown = this.evictSlot(key, { revoked: true });
         if (teardown) toDestroy.push(teardown);
       }
     }
@@ -217,34 +193,36 @@ export class DelegatedDwnSessionPool {
 
   private async pruneCacheIfNeeded(excludeKey?: string): Promise<void> {
     const nowMs = this.now();
-    for (const [key, handle] of [...this.resolvedHandles.entries()]) {
-      if (key !== excludeKey && handle.expiresAt <= nowMs) {
-        const teardown = this.evictKey(key);
+    for (const [key, slot] of [...this.slots.entries()]) {
+      if (key !== excludeKey && slot.handle && slot.expiresAt <= nowMs) {
+        const teardown = this.evictSlot(key);
         if (teardown) await teardown;
       }
     }
-    const maxAllowed = excludeKey && !this.cache.has(excludeKey) ? Math.max(0, this.maxEntries - 1) : this.maxEntries;
-    while (this.cache.size > maxAllowed) {
+    const maxAllowed = excludeKey && !this.slots.has(excludeKey) ? Math.max(0, this.maxEntries - 1) : this.maxEntries;
+    while (this.slots.size > maxAllowed) {
       let oldestKey: string | undefined;
-      for (const candidate of this.cache.keys()) {
+      for (const candidate of this.slots.keys()) {
         if (candidate !== excludeKey) {
           oldestKey = candidate;
           break;
         }
       }
       if (oldestKey === undefined) break;
-      const teardown = this.evictKey(oldestKey);
+      const teardown = this.evictSlot(oldestKey);
       if (teardown) await teardown;
     }
   }
 
-  private buildModulePermissionRequests(target: NormalizedDelegateTarget): ModulePermissionRequest[] {
+  private buildModulePermissionRequests(
+    input: DirectDelegatedSessionInput,
+    backgroundWrites: boolean,
+  ): ModulePermissionRequest[] {
     const scopeUris = new Set<string>([
       BRIAND_PROTOCOL_URI,
-      ...(target.scopeProtocols ?? []),
-      ...target.allowedProtocols,
+      ...(input.session.scopeProtocols ?? []),
+      ...(input.allowedProtocols ?? []),
     ]);
-    const backgroundWrites = target.backgroundWrites;
     const permissions = backgroundWrites ? (['read', 'write'] as const) : (['read'] as const);
     const internalUris = new Set<string>([BRIAND_PROTOCOL_URI, PROFILE_PROTOCOL_URI]);
     const catalogModules = [...scopeUris]
@@ -262,7 +240,6 @@ export class DelegatedDwnSessionPool {
     const defaultsByUri = new Map<string, ModulePermissionRequest>();
     for (const req of [
       { module: BriandProtocol, permissions: backgroundWrites ? (['read', 'write', 'delete'] as const) : permissions },
-      // Profile is strictly read-only for delegated MCP connections, even if backgroundWrites is enabled.
       ...(scopeUris.has(PROFILE_PROTOCOL_URI) ? [{ module: ProfileModule, permissions: ['read'] as const }] : []),
       ...catalogModules,
       ...(this.options.additionalModules ?? []),
@@ -274,7 +251,7 @@ export class DelegatedDwnSessionPool {
       else defaultsByUri.set(uri, { ...prev, permissions: [...new Set([...prev.permissions, ...req.permissions])] });
     }
 
-    const modules = target.moduleRequests ?? [...defaultsByUri.values()];
+    const modules = input.session.moduleRequests ?? [...defaultsByUri.values()];
     if (
       modules.some(request => {
         const definition = 'module' in request ? request.module : request.definition;
@@ -293,156 +270,105 @@ export class DelegatedDwnSessionPool {
     providerDid: string | undefined,
     backgroundWrites: boolean,
   ): Promise<EnboxUserAgent> {
-    const agentVault = new HdIdentityVault({ keyDerivationWorkFactor: 1 });
     const agent = await EnboxUserAgent.create({
       dataPath: join(tempDir, 'agent'),
-      agentVault,
+      agentVault: new HdIdentityVault({ keyDerivationWorkFactor: 1 }),
       secretsApi: new InMemorySecretStore(),
       localDwnStrategy: backgroundWrites ? 'prefer' : 'off',
       didDhtNetwork: this.options.didDhtNetwork,
       rpcClient: this.options.rpcClient ?? new PublicDwnRpcClient({ allowLoopback: !this.production }),
     });
-    // Ephemeral server-side delegate vault DID is strictly local and disposable;
-    // never publish it to the public Pkarr DHT.
     agent.did.publish = async ({ did }) => ({
       didDocument: did.document,
       didDocumentMetadata: { published: true },
       didRegistrationMetadata: {},
     });
-
     if (this.options.didResolver) {
-      const didsToPin = new Set<string>([ownerDid]);
-      if (providerDid) {
-        didsToPin.add(providerDid);
-      }
-      for (const didUri of didsToPin) {
+      for (const didUri of new Set<string>([ownerDid, ...(providerDid ? [providerDid] : [])])) {
         const resolved = await this.options.didResolver.resolve(didUri);
-        if (resolved.didDocument) {
-          await agent.did.pinResolution(didUri, resolved);
-        }
+        if (resolved.didDocument) await agent.did.pinResolution(didUri, resolved);
       }
     }
     return agent;
   }
 
-  private async createHandle(input: {
+  private async createHandle(params: {
     cacheKey: string;
-    target: NormalizedDelegateTarget;
-    delegatePortableDid: NonNullable<SealedDelegatePayload['delegatePortableDid']>;
-    delegateGrants: NonNullable<SealedDelegatePayload['delegateGrants']>;
+    input: DirectDelegatedSessionInput;
+    backgroundWrites: boolean;
     verify: boolean;
-    inflight: InflightDelegateEntry;
+    slot: PoolSlot;
     staleDestroy?: Promise<void>;
   }): Promise<CachedDelegateHandle> {
-    const { cacheKey, target, delegatePortableDid, delegateGrants, verify, inflight, staleDestroy } = input;
+    const { cacheKey, input, backgroundWrites, verify, slot, staleDestroy } = params;
+    const { session } = input;
+    const delegatePortableDid = session.delegatePortableDid!;
+    const delegateGrants = session.delegateGrants!;
 
     let tempDir: string | undefined;
     let agent: EnboxUserAgent | undefined;
     let auth: AuthManager | undefined;
     try {
-      if (staleDestroy) {
-        await staleDestroy;
-      }
+      if (staleDestroy) await staleDestroy;
       await this.pruneCacheIfNeeded(cacheKey);
-      const dwnEndpoints = await this.selectedDwnEndpoints(target.ownerDid, target.rawEndpoints);
+      const dwnEndpoints = await this.selectedDwnEndpoints(input.ownerDid, session.dwnEndpoints);
       tempDir = await mkdtemp(join(tmpdir(), 'enbox-mcp-delegate-'));
-      const vaultPassword = randomBytes(32).toString('base64url');
-
-      agent = await this.createEphemeralAgent(tempDir, target.ownerDid, target.providerDid, target.backgroundWrites);
-      const modules = this.buildModulePermissionRequests(target);
+      agent = await this.createEphemeralAgent(tempDir, input.ownerDid, session.providerDid, backgroundWrites);
+      const modules = this.buildModulePermissionRequests(input, backgroundWrites);
 
       auth = await AuthManager.create({
         agent,
         storage: new MemoryStorage(),
-        password: vaultPassword,
-        localDwnStrategy: target.backgroundWrites ? 'prefer' : 'off',
+        password: randomBytes(32).toString('base64url'),
+        localDwnStrategy: backgroundWrites ? 'prefer' : 'off',
         sync: 'off',
         dwnEndpoints,
       });
 
-      // Earlier exported did:jwk sessions retained only the signing key.
-      // Derive its existing agreement key inside the worker to recover those
-      // approvals without another wallet ceremony or any additional authority.
       const portable = delegatePortableDid.uri.startsWith('did:jwk:')
         ? (await ensureDelegateX25519PrivateKey(delegatePortableDid)).portableDid
         : delegatePortableDid;
       const connectHandler: ConnectHandler = {
         requestAccess: async () => ({
-          connectedDid: target.ownerDid,
-          providerDid: target.providerDid ?? target.ownerDid,
+          connectedDid: input.ownerDid,
+          providerDid: session.providerDid ?? input.ownerDid,
           delegateDid: delegatePortableDid.uri,
           delegatePortableDid: portable,
           delegateGrants,
-          sessionRevocations: target.sessionRevocations,
+          sessionRevocations: session.sessionRevocations ?? [],
         }),
       };
 
-      const session = await auth.connect({
-        modules,
-        connectHandler,
-        sync: 'off',
-      });
-
+      const connected = await auth.connect({ modules, connectHandler, sync: 'off' });
       const status = await auth.getConnectionStatus({ checkRevoked: verify });
       if (!['active', 'expiring-soon'].includes(status.state)) {
         throw new MemoryMcpError('Delegated wallet session is revoked or expired on the owner DWN.', 401, 'REVOKED');
       }
 
-      const enbox = Enbox.fromSession(session);
+      const expiresAt = this.now() + this.ttlMs;
       const handle: CachedDelegateHandle = {
         cacheKey,
-        ownerDid: target.ownerDid,
-        entryId: target.entryId,
-        grantGeneration: target.grantGeneration,
-        expiresAt: this.now() + this.ttlMs,
+        ownerDid: input.ownerDid,
+        entryId: input.contextId,
+        grantGeneration: input.grantGeneration,
+        expiresAt,
         tempDir,
         agent,
         auth,
-        enbox,
-        inUse: inflight.retainedWaiters,
-        evicted: inflight.evicted,
-        revoked: inflight.revoked,
+        enbox: Enbox.fromSession(connected),
+        inUse: slot.inUse,
+        evicted: slot.evicted,
+        revoked: slot.revoked,
         destroyed: false,
       };
-      if (this.inflight.get(cacheKey) === inflight) {
-        this.inflight.delete(cacheKey);
-      }
-      if (inflight.evicted) {
-        if (handle.inUse === 0) {
-          void this.destroyHandle(handle);
-        }
-      } else {
-        this.resolvedHandles.set(cacheKey, handle);
-      }
+      slot.handle = handle;
+      slot.expiresAt = expiresAt;
+      if (slot.evicted && handle.inUse === 0) void this.destroyHandle(handle);
       return handle;
     } catch (err) {
-      if (this.inflight.get(cacheKey) === inflight) {
-        this.inflight.delete(cacheKey);
-      }
-      if (this.cache.get(cacheKey) === inflight.promise) {
-        this.cache.delete(cacheKey);
-      }
-      this.resolvedHandles.delete(cacheKey);
+      if (this.slots.get(cacheKey) === slot) this.slots.delete(cacheKey);
       await cleanupHandleResources(tempDir, auth, agent);
       throw err;
-    }
-  }
-
-  /**
-   * Acquires a handle with an atomic refcount hold (`retain: true`), runs `fn`, and
-   * always releases in `finally` so concurrent eviction cannot destroy the handle in use.
-   */
-  async withHandle<T>(
-    entry: ConnectorRegistrationEntry,
-    unsealed: SealedDelegatePayload,
-    fn: (handle: CachedDelegateHandle) => Promise<T>,
-    options: { verify?: boolean } = {},
-  ): Promise<T> {
-    const handle = await this.acquireHandle(entry, unsealed, { ...options, retain: true });
-    try {
-      return await fn(handle);
-    } finally {
-      this.releaseHandle(handle);
     }
   }
 
@@ -463,8 +389,9 @@ export class DelegatedDwnSessionPool {
         throw new MemoryMcpError('Delegated wallet session was revoked or expired on the owner DWN.', 401, 'REVOKED');
       }
       if (handle.evicted) {
-        if (handle.revoked)
+        if (handle.revoked) {
           throw new MemoryMcpError('Delegated wallet session was revoked or evicted.', 401, 'REVOKED');
+        }
         return undefined;
       }
       keep = retain;
@@ -475,78 +402,29 @@ export class DelegatedDwnSessionPool {
   }
 
   /**
-   * `verify: false` skips asking the owner's DWN whether the session was revoked. The DWN refuses a revoked or
-   * expired permission on the request itself, so a caller that reads that refusal need not ask first.
-   * Pass `retain: true` (or use `withHandle`) to keep the synchronous refcount hold acquired before any `await`.
+   * `verify: false` skips asking the owner's DWN whether the session was revoked.
+   * Pass `retain: true` to keep the synchronous refcount hold acquired before any `await`.
    */
   async acquireHandle(
     input: DirectDelegatedSessionInput,
-    options?: { verify?: boolean; retain?: boolean },
-  ): Promise<CachedDelegateHandle>;
-  async acquireHandle(
-    entry: ConnectorRegistrationEntry,
-    unsealed: SealedDelegatePayload,
-    options?: { verify?: boolean; retain?: boolean },
-  ): Promise<CachedDelegateHandle>;
-  async acquireHandle(
-    entryOrInput: ConnectorRegistrationEntry | DirectDelegatedSessionInput,
-    unsealedOrOptions?: SealedDelegatePayload | { verify?: boolean; retain?: boolean },
-    maybeOptions?: { verify?: boolean; retain?: boolean },
+    options: { verify?: boolean; retain?: boolean } = {},
   ): Promise<CachedDelegateHandle> {
-    let target: NormalizedDelegateTarget;
-    let opts: { verify?: boolean; retain?: boolean };
-    if ('session' in entryOrInput) {
-      const s = entryOrInput.session;
-      target = {
-        ownerDid: entryOrInput.ownerDid,
-        entryId: entryOrInput.contextId,
-        grantGeneration: entryOrInput.grantGeneration,
-        allowedProtocols: entryOrInput.allowedProtocols ?? s.scopeProtocols ?? [],
-        providerDid: s.providerDid,
-        delegatePortableDid: s.delegatePortableDid,
-        delegateGrants: s.delegateGrants,
-        sessionRevocations: s.sessionRevocations ?? [],
-        rawEndpoints: s.dwnEndpoints,
-        scopeProtocols: s.scopeProtocols,
-        moduleRequests: s.moduleRequests,
-        backgroundWrites: entryOrInput.backgroundWrites ?? Boolean(this.options.backgroundWrites),
-      };
-      opts = (unsealedOrOptions as { verify?: boolean; retain?: boolean } | undefined) ?? {};
-    } else {
-      const unsealed = unsealedOrOptions as SealedDelegatePayload;
-      target = {
-        ownerDid: entryOrInput.ownerDid,
-        entryId: entryOrInput.entryId,
-        grantGeneration: unsealed.grantGeneration,
-        allowedProtocols: entryOrInput.allowedProtocols,
-        providerDid: unsealed.providerDid,
-        delegatePortableDid: unsealed.delegatePortableDid ?? unsealed.delegatedSession?.delegatePortableDid,
-        delegateGrants: unsealed.delegateGrants ?? unsealed.delegatedSession?.delegateGrants,
-        sessionRevocations: unsealed.sessionRevocations ?? unsealed.delegatedSession?.sessionRevocations ?? [],
-        rawEndpoints: unsealed.dwnEndpoints ?? unsealed.delegatedSession?.dwnEndpoints,
-        scopeProtocols: unsealed.scopeProtocols,
-        moduleRequests: unsealed.delegatedSession?.moduleRequests,
-        backgroundWrites: Boolean(this.options.backgroundWrites),
-      };
-      opts = maybeOptions ?? {};
-    }
-    const { verify = true, retain = false } = opts;
-    const { delegatePortableDid, delegateGrants } = target;
-
-    if (!delegatePortableDid || !delegateGrants || delegateGrants.length === 0) {
+    const { verify = true, retain = false } = options;
+    const { delegatePortableDid, delegateGrants } = input.session;
+    if (!delegatePortableDid || !delegateGrants?.length) {
       throw new MemoryMcpError('Connector does not hold an active delegated DWN session.', 401, 'NO_DELEGATED_SESSION');
     }
 
-    const cacheKey = `${target.ownerDid}\0${target.entryId}\0${target.grantGeneration}\0${target.backgroundWrites ? 'rw' : 'ro'}`;
+    const backgroundWrites = input.backgroundWrites ?? Boolean(this.options.backgroundWrites);
+    const cacheKey = `${input.ownerDid}\0${input.contextId}\0${input.grantGeneration}\0${backgroundWrites ? 'rw' : 'ro'}`;
 
     for (let attempt = 0; attempt < 3; attempt += 1) {
-      const existingResolved = this.resolvedHandles.get(cacheKey);
+      const existing = this.slots.get(cacheKey);
       let staleDestroy: Promise<void> | undefined;
-      if (existingResolved) {
-        if (!existingResolved.evicted && existingResolved.expiresAt > this.now()) {
-          // Retain synchronously BEFORE awaiting `getConnectionStatus` so concurrent
-          // `evictForConnector` / `pruneCacheIfNeeded` cannot destroy this handle mid-flight.
-          const verified = await this.verifyActiveHandle(existingResolved, target.ownerDid, target.entryId, {
+
+      if (existing?.handle) {
+        if (!existing.handle.evicted && existing.expiresAt > this.now()) {
+          const verified = await this.verifyActiveHandle(existing.handle, input.ownerDid, input.contextId, {
             verify,
             retain,
             alreadyRetained: false,
@@ -554,34 +432,24 @@ export class DelegatedDwnSessionPool {
           if (!verified) continue;
           return verified;
         }
-        this.cache.delete(cacheKey);
-        this.resolvedHandles.delete(cacheKey);
-        existingResolved.evicted = true;
-        staleDestroy = existingResolved.inUse === 0 ? this.destroyHandle(existingResolved) : undefined;
-      }
-
-      const existingInflight = this.inflight.get(cacheKey);
-      if (existingInflight) {
-        if (retain) existingInflight.retainedWaiters += 1;
+        staleDestroy = this.evictSlot(cacheKey);
+      } else if (existing) {
+        if (retain) existing.inUse += 1;
         let handle: CachedDelegateHandle;
         try {
-          handle = await existingInflight.promise;
+          handle = await existing.promise;
         } catch (err) {
-          if (retain) {
-            existingInflight.retainedWaiters = Math.max(0, existingInflight.retainedWaiters - 1);
-          }
+          if (retain) existing.inUse = Math.max(0, existing.inUse - 1);
           throw err;
         }
         if (handle.evicted) {
           const wasRevoked = handle.revoked;
           if (retain) this.releaseHandle(handle);
-          if (wasRevoked) {
-            throw new MemoryMcpError('Delegated wallet session was revoked or evicted.', 401, 'REVOKED');
-          }
+          if (wasRevoked) throw new MemoryMcpError('Delegated wallet session was revoked or evicted.', 401, 'REVOKED');
           continue;
         }
-        if (verify && !existingInflight.verified) {
-          const verified = await this.verifyActiveHandle(handle, target.ownerDid, target.entryId, {
+        if (verify && !existing.verified) {
+          const verified = await this.verifyActiveHandle(handle, input.ownerDid, input.contextId, {
             verify: true,
             retain,
             alreadyRetained: retain,
@@ -592,36 +460,23 @@ export class DelegatedDwnSessionPool {
         return handle;
       }
 
-      // Register `inflight` + `createPromise` synchronously before any `await` so concurrent
-      // MCP reads coalesce onto one single `EnboxUserAgent` + LevelDB handle, and `retainedWaiters`
-      // is already accounted for in `handle.inUse` before `createPromise` resolves.
-      const inflightEntry: InflightDelegateEntry = {
+      const slot: PoolSlot = {
         promise: undefined as unknown as Promise<CachedDelegateHandle>,
         verified: verify,
+        expiresAt: 0,
+        inUse: retain ? 1 : 0,
         evicted: false,
         revoked: false,
-        retainedWaiters: retain ? 1 : 0,
+        destroyed: false,
       };
-      const createPromise = this.createHandle({
-        cacheKey,
-        target,
-        delegatePortableDid,
-        delegateGrants,
-        verify,
-        inflight: inflightEntry,
-        staleDestroy,
-      });
-      inflightEntry.promise = createPromise;
-      this.inflight.set(cacheKey, inflightEntry);
-      this.cache.set(cacheKey, createPromise);
+      slot.promise = this.createHandle({ cacheKey, input, backgroundWrites, verify, slot, staleDestroy });
+      this.slots.set(cacheKey, slot);
 
-      const handle = await createPromise;
+      const handle = await slot.promise;
       if (handle.evicted) {
         const wasRevoked = handle.revoked;
         if (retain) this.releaseHandle(handle);
-        if (wasRevoked) {
-          throw new MemoryMcpError('Delegated wallet session was revoked or evicted.', 401, 'REVOKED');
-        }
+        if (wasRevoked) throw new MemoryMcpError('Delegated wallet session was revoked or evicted.', 401, 'REVOKED');
         continue;
       }
       return handle;
@@ -631,33 +486,11 @@ export class DelegatedDwnSessionPool {
   }
 
   async close(): Promise<void> {
-    for (const inflight of this.inflight.values()) {
-      inflight.evicted = true;
-      inflight.revoked = true;
-    }
-    const inflightEntries = [...this.cache.entries()];
-    const resolvedSnapshot = new Map(this.resolvedHandles);
-    this.inflight.clear();
-    this.cache.clear();
-    this.resolvedHandles.clear();
+    const keys = [...this.slots.keys()];
     const tasks: Promise<void>[] = [...this.pendingDestructions];
-    for (const [key, pending] of inflightEntries) {
-      const resolved = resolvedSnapshot.get(key);
-      if (resolved) {
-        resolved.evicted = true;
-        resolved.revoked = true;
-        tasks.push(this.destroyHandle(resolved));
-      } else {
-        tasks.push(
-          pending
-            .then(h => {
-              h.evicted = true;
-              h.revoked = true;
-              return this.destroyHandle(h);
-            })
-            .catch(() => {}),
-        );
-      }
+    for (const key of keys) {
+      const teardown = this.evictSlot(key, { revoked: true });
+      if (teardown) tasks.push(teardown);
     }
     await Promise.allSettled(tasks);
   }

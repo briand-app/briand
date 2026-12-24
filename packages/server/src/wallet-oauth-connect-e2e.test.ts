@@ -23,6 +23,7 @@ import { createApp } from './app.js';
 import { InferenceAuth } from './inference-auth.js';
 import { createInProcessDwnRpc } from './test-support/background-dwn-harness.js';
 import { mintBrowserToken, startHttpServer } from './test-support/http-test-harness.js';
+import { parseAuthorizePageHtml } from './test-support/mcp-http-harness.js';
 import { OAuthIssuer, computeS256CodeChallenge } from './wallet-oauth/oidc-issuer.js';
 import { WalletConnectError } from './wallet-oauth/wallet-transactions.js';
 
@@ -433,12 +434,11 @@ test('Full OAuth 2.1 + @enbox/connect delegate-read E2E with encrypted remote DW
     assert.equal(regRes.status, 201);
     const client = (await regRes.json()) as { client_id: string };
 
-    // 2. Initiate standard OAuth 2.1 GET /oauth/authorize?format=json with S256 PKCE
+    // 2. Initiate standard OAuth 2.1 GET /oauth/authorize HTML with S256 PKCE
     const codeVerifier = 'v'.repeat(64);
     const codeChallenge = computeS256CodeChallenge(codeVerifier);
     const resourceUrl = `${baseUrl}/mcp`;
     const authzUrl = new URL(`${baseUrl}/oauth/authorize`);
-    authzUrl.searchParams.set('format', 'json');
     authzUrl.searchParams.set('client_id', client.client_id);
     authzUrl.searchParams.set('redirect_uri', 'http://127.0.0.1:54321/callback');
     authzUrl.searchParams.set('response_type', 'code');
@@ -450,15 +450,11 @@ test('Full OAuth 2.1 + @enbox/connect delegate-read E2E with encrypted remote DW
 
     const authzRes = await fetch(authzUrl);
     assert.equal(authzRes.status, 200);
-    const authzJson = (await authzRes.json()) as {
-      transaction_id: string;
-      wallet_uri: string;
-      request_uri: string;
-    };
-    assert.ok(authzJson.transaction_id);
+    const parsedAuthz = parseAuthorizePageHtml(authzRes, await authzRes.text());
+    assert.ok(parsedAuthz.txId && parsedAuthz.walletUri && parsedAuthz.cookie && parsedAuthz.consentCsrf);
 
     // 3. Wallet opens request, publishes SAS handshake, verifies matching 3 symbols via /status, runs executeConnectApproval, and posts callback
-    const parsedWalletUri = parseWalletConnectUri(authzJson.wallet_uri);
+    const parsedWalletUri = parseWalletConnectUri(parsedAuthz.walletUri);
     assert.ok(parsedWalletUri);
 
     const requestJwe = await (await fetch(parsedWalletUri.requestUri)).text();
@@ -479,7 +475,7 @@ test('Full OAuth 2.1 + @enbox/connect delegate-read E2E with encrypted remote DW
       walletEpk: handshake.walletEpk,
     });
 
-    const statusRes = await fetch(`${baseUrl}/oauth/authorize/${authzJson.transaction_id}/status`);
+    const statusRes = await fetch(`${baseUrl}/oauth/authorize/${parsedAuthz.txId}/status`);
     assert.equal(statusRes.status, 200);
     const statusJson = (await statusRes.json()) as {
       verification_symbols: Array<{ id: number; emoji: string; label: string }>;
@@ -489,13 +485,15 @@ test('Full OAuth 2.1 + @enbox/connect delegate-read E2E with encrypted remote DW
     assert.deepEqual(statusJson.verification_symbols, handshake.symbols);
 
     // 4a. Submitting browser HTML form before wallet approval renders friendly retry HTML with the 3 symbols
-    const pendingHtmlRes = await fetch(`${baseUrl}/oauth/authorize/${authzJson.transaction_id}/verify`, {
+    const pendingHtmlRes = await fetch(`${baseUrl}/oauth/authorize/${parsedAuthz.txId}/verify`, {
       method: 'POST',
       headers: {
         'Content-Type': 'application/x-www-form-urlencoded',
         Accept: 'text/html,application/xhtml+xml',
+        Cookie: parsedAuthz.cookie,
+        Origin: baseUrl,
       },
-      body: '',
+      body: new URLSearchParams({ consent_csrf: parsedAuthz.consentCsrf }).toString(),
     });
     assert.equal(pendingHtmlRes.status, 409);
     assert.match(pendingHtmlRes.headers.get('content-type') || '', /text\/html/);
@@ -531,25 +529,22 @@ test('Full OAuth 2.1 + @enbox/connect delegate-read E2E with encrypted remote DW
     });
     assert.equal(cbRes.status, 201);
 
-    // 4b. Complete verified SAS handshake at /oauth/authorize/:txId/verify -> get authorization code
-    const verifyRes = await fetch(`${baseUrl}/oauth/authorize/${authzJson.transaction_id}/verify`, {
+    // 4b. Complete verified SAS handshake at /oauth/authorize/:txId/verify -> 303 redirect with authorization code
+    const verifyRes = await fetch(`${baseUrl}/oauth/authorize/${parsedAuthz.txId}/verify`, {
       method: 'POST',
       headers: {
-        'Content-Type': 'application/json',
-        Accept: 'application/json',
+        'Content-Type': 'application/x-www-form-urlencoded',
+        Cookie: parsedAuthz.cookie,
+        Origin: baseUrl,
       },
-      body: JSON.stringify({}),
+      body: new URLSearchParams({ consent_csrf: parsedAuthz.consentCsrf }).toString(),
+      redirect: 'manual',
     });
-    assert.equal(verifyRes.status, 200);
-    const verifiedJson = (await verifyRes.json()) as {
-      code: string;
-      state: string;
-      owner_did: string;
-      entry_id: string;
-      grant_generation: number;
-    };
-    assert.equal(verifiedJson.owner_did, alice.did.uri);
-    assert.equal(verifiedJson.state, 'oauth-state-xyz');
+    assert.equal(verifyRes.status, 303);
+    const redirectUrl = new URL(verifyRes.headers.get('location') ?? '');
+    const authCode = redirectUrl.searchParams.get('code') ?? '';
+    assert.ok(authCode, 'Expected authorization code in 303 redirect');
+    assert.equal(redirectUrl.searchParams.get('state'), 'oauth-state-xyz');
 
     // 5. Exchange authorization code + PKCE verifier at POST /oauth/token
     const tokenRes = await fetch(`${baseUrl}/oauth/token`, {
@@ -557,7 +552,7 @@ test('Full OAuth 2.1 + @enbox/connect delegate-read E2E with encrypted remote DW
       headers: { 'Content-Type': 'application/json' },
       body: JSON.stringify({
         grant_type: 'authorization_code',
-        code: verifiedJson.code,
+        code: authCode,
         client_id: client.client_id,
         redirect_uri: 'http://127.0.0.1:54321/callback',
         code_verifier: codeVerifier,
@@ -684,7 +679,8 @@ test('Full OAuth 2.1 + @enbox/connect delegate-read E2E with encrypted remote DW
     assert.ok(['queued', 'running', 'waiting_permission'].includes(pending.status));
 
     // Revoke connector -> evicts live DelegatedDwnSessionPool handle and invalidates OAuth access token
-    const revokeRes = await fetch(`${baseUrl}/api/connectors/${verifiedJson.entry_id}/revoke`, {
+    const createdEntry = oauthIssuer.connectController.getConnectorByClient(alice.did.uri, client.client_id)!;
+    const revokeRes = await fetch(`${baseUrl}/api/connectors/${createdEntry.entryId}/revoke`, {
       method: 'POST',
       headers: {
         Origin: 'http://127.0.0.1:5173',
@@ -723,8 +719,8 @@ test('Full OAuth 2.1 + @enbox/connect delegate-read E2E with encrypted remote DW
   }
 });
 
-test('Batch 1 Fix 3: transitive `uses` dependency (devices/v1 -> belongings/v1) passes verifyConnectResponsePayload with Modules.Query only', async () => {
-  const testDir = await mkdtemp(join(tmpdir(), 'enbox-connect-transitive-'));
+test('delegate-read OAuth connect requests only Briand + Profile and rejects unrequested collection grants', async () => {
+  const testDir = await mkdtemp(join(tmpdir(), 'enbox-connect-core-only-'));
   const harness = await PlatformAgentTestHarness.setup({
     agentClass: EnboxUserAgent,
     agentStores: 'memory',
@@ -734,14 +730,12 @@ test('Batch 1 Fix 3: transitive `uses` dependency (devices/v1 -> belongings/v1) 
   const inProcessRpc = createInProcessDwnRpc(harness);
   harness.agent.rpc = inProcessRpc;
   const alice = await harness.createIdentity({
-    name: 'Alice Devices',
+    name: 'Alice Core',
     publish: false,
     testDwnUrls: [TEST_DWN_URL],
   });
 
-  const devicesBundle = PROTOCOL_CATALOG.find(b => b.id === 'devices')!;
   const belongingsBundle = PROTOCOL_CATALOG.find(b => b.id === 'belongings')!;
-  const devicesUri = devicesBundle.definition.module;
   const belongingsUri = belongingsBundle.definition.module;
 
   const oauthIssuer = new OAuthIssuer({
@@ -765,7 +759,6 @@ test('Batch 1 Fix 3: transitive `uses` dependency (devices/v1 -> belongings/v1) 
   try {
     const tx = await oauthIssuer.walletTransactions.beginConnectTransaction({
       mode: 'delegate-read',
-      scopeProtocols: ['devices'],
       transportBaseUrl: baseUrl,
     });
     const parsedUri = parseWalletConnectUri(tx.connectUri)!;
@@ -775,62 +768,19 @@ test('Batch 1 Fix 3: transitive `uses` dependency (devices/v1 -> belongings/v1) 
       decryption: { mode: 'dir', requestKey: parsedUri.encryptionKey },
     });
 
-    // Verify request includes belongings/v1 with Modules.Query ONLY
-    const belongingsReq = openedReq.permissionRequests.find(r => r.moduleDefinition.module === belongingsUri);
-    assert.ok(belongingsReq, 'expected transitive belongings/v1 permission request');
-    assert.ok(
-      belongingsReq.permissionScopes.every(
-        s => s.interface === DwnInterfaceName.Modules && s.method === DwnMethodName.Query,
-      ),
-      'transitive dependency must request Modules.Query only',
-    );
-
-    const { responseSigner, ...connectApproval } = await executeConnectApproval({
-      agent: harness.agent,
-      providerDid: alice.did.uri,
-      request: openedReq,
-      transport: 'relay',
-      verifiedRequesterOrigin: 'https://enbox.id',
-    });
-    const handshake = await createConnectVerificationHandshake({ request: openedReq, requestJwe });
-    assert.equal(openedReq.reply.mode, 'direct_post');
-    await postRelayHandshake({
-      callbackUrl: openedReq.reply.callbackUrl,
-      state: openedReq.state,
-      walletEpk: handshake.walletEpk,
-    });
-    const sealedResponse = await ConnectProvider.sealApprovedResponse({
-      request: openedReq,
-      providerDid: alice.did.uri,
-      approval: connectApproval,
-      signer: responseSigner,
-      handshakeKey: handshake.walletEpk,
-    });
-    const cbRes = await fetch(openedReq.reply.callbackUrl, {
-      method: 'POST',
-      headers: { 'Content-Type': 'application/x-www-form-urlencoded' },
-      body: new URLSearchParams({ state: openedReq.state, id_token: sealedResponse }).toString(),
-    });
-    assert.equal(cbRes.status, 201);
-
-    // verifyWalletCallbackOnce -> verifyConnectResponsePayload must succeed cleanly
-    const verified = await oauthIssuer.walletTransactions.verifyWalletCallbackOnce({
-      transactionId: tx.transactionId,
-    });
-    assert.equal(verified.ownerDid, alice.did.uri);
     assert.deepEqual(
-      new Set(verified.session.scopeProtocols),
-      new Set([BRIAND_PROTOCOL_URI, PROFILE_PROTOCOL_URI, devicesUri]),
-      'scopeProtocols must remain scoped to direct requested modules only (excluding transitive belongings/v1)',
+      new Set(openedReq.permissionRequests.map(r => r.moduleDefinition.module)),
+      new Set([BRIAND_PROTOCOL_URI, PROFILE_PROTOCOL_URI]),
+      'delegate-read connect requests only Briand + Profile',
     );
 
-    // Security invariant: a Records.Read grant for a transitive-only module MUST still be rejected!
+    // Security invariant: a Records.Read grant for any unrequested collection MUST be rejected!
     const forgedReq: ConnectRequest = {
       ...openedReq,
       permissionRequests: [
-        ...openedReq.permissionRequests.filter(r => r.moduleDefinition.module !== belongingsUri),
+        ...openedReq.permissionRequests,
         {
-          moduleDefinition: belongingsReq.moduleDefinition,
+          moduleDefinition: belongingsBundle.definition as never,
           permissionScopes: [
             {
               module: belongingsUri,
@@ -858,13 +808,12 @@ test('Batch 1 Fix 3: transitive `uses` dependency (devices/v1 -> belongings/v1) 
         assertReadOnlyGrants(
           forgedApproval.delegateGrants!,
           forgedApproval.sessionRevocations ?? [],
-          new Set([BRIAND_PROTOCOL_URI, PROFILE_PROTOCOL_URI, devicesUri]),
+          new Set([BRIAND_PROTOCOL_URI, PROFILE_PROTOCOL_URI]),
           alice.did.uri,
           forgedApproval.delegatePortableDid!.uri,
-          new Set([belongingsUri]),
         ),
       /was not requested/,
-      'Records.Read grant for transitive dependency must be rejected',
+      'Records.Read grant for unrequested collection must be rejected',
     );
   } finally {
     await app.locals.mcpRegistry?.close();

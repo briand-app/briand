@@ -16,12 +16,9 @@ import { WalletConnectError } from '../../wallet-oauth/wallet-transactions.js';
 import { renderOAuthAuthorizeHtml, renderOAuthUpgradeConfirmHtml } from '../consent/pages.js';
 import {
   buildAuthorizeFormActionCsp,
-  clearConsentSessionCookie,
-  clearUpgradeConfirmCookie,
   extractConsentScopeInputs,
   isAllLoopbackRedirects,
   type McpHttpContext,
-  parseScopeListInput,
   resolveSafeBaseUrl,
   sendOAuthHtmlError,
 } from './shared.js';
@@ -32,7 +29,6 @@ export interface OAuthBrowserAuthorizeDeps {
   http: McpHttpContext;
 }
 
-const ALL_CONCRETE_MEMORY_KINDS: ConnectorMemoryScope[] = ['fact', 'preference', 'decision', 'constraint', 'session'];
 const TERMINAL_TX_STATUSES = ['expired', 'exhausted', 'failed', 'completed', 'cancelled'];
 
 export function setAuthorizeHtmlHeaders(res: Response, redirectUri?: string, cspNonce?: string): void {
@@ -52,96 +48,20 @@ function getTxStatusSafe(oauthIssuer: OAuthIssuer, txId: string) {
   }
 }
 
-export function computeUpgradeSelections(
-  body: Record<string, unknown>,
-  existingMemoryScopes: ConnectorMemoryScope[],
-  prefillScopes: string[],
-  rawApprovedScopes: string[] | undefined,
-  rawMemoryScopes: string[] | undefined,
-): { selectedScopes: string[]; selectedMemoryScopes: ConnectorMemoryScope[] } {
-  const consentEdited = body.consent_edited === '1' || body.consent_edited === true;
-  const hasSplitFlags = body.scopes_edited !== undefined || body.memory_scopes_edited !== undefined;
-  const scopesEdited = hasSplitFlags
-    ? body.scopes_edited === '1' || body.scopes_edited === true
-    : consentEdited && rawApprovedScopes !== undefined;
-  const memoryEdited = hasSplitFlags
-    ? body.memory_scopes_edited === '1' || body.memory_scopes_edited === true
-    : consentEdited && (body.allowed_memory_scopes !== undefined || body.allowedMemoryScopes !== undefined);
-  const rawInitialScopes =
-    body.initial_approved_scopes !== undefined ? parseScopeListInput(body.initial_approved_scopes) : undefined;
-  const rawInitialMemory =
-    body.initial_memory_scopes !== undefined ? parseScopeListInput(body.initial_memory_scopes) : undefined;
-
-  let selectedScopes: string[] = prefillScopes;
-  if (scopesEdited && rawApprovedScopes !== undefined) {
-    if (rawInitialScopes !== undefined) {
-      const initialSet = new Set(rawInitialScopes);
-      const postedSet = new Set(rawApprovedScopes);
-      const added = rawApprovedScopes.filter(s => !initialSet.has(s));
-      const removed = new Set(rawInitialScopes.filter(s => !postedSet.has(s)));
-      selectedScopes = Array.from(new Set([...prefillScopes.filter(s => !removed.has(s)), ...added]));
-    } else {
-      selectedScopes = rawApprovedScopes;
-    }
-  }
-
-  let selectedMemoryScopes: ConnectorMemoryScope[] = existingMemoryScopes;
-  if (memoryEdited && rawMemoryScopes !== undefined) {
-    if (rawInitialMemory !== undefined) {
-      const baseMemory: ConnectorMemoryScope[] = existingMemoryScopes.includes('*')
-        ? ALL_CONCRETE_MEMORY_KINDS
-        : [...existingMemoryScopes];
-      const initialMemSet = new Set(rawInitialMemory);
-      const postedMemSet = new Set(rawMemoryScopes);
-      const addedMem = rawMemoryScopes.filter(s => !initialMemSet.has(s)) as ConnectorMemoryScope[];
-      const removedMem = new Set(rawInitialMemory.filter(s => !postedMemSet.has(s)));
-      selectedMemoryScopes = Array.from(new Set([...baseMemory.filter(s => !removedMem.has(s)), ...addedMem]));
-    } else {
-      selectedMemoryScopes = rawMemoryScopes as ConnectorMemoryScope[];
-    }
-  }
-
-  return { selectedScopes, selectedMemoryScopes };
-}
-
-export function sendAuthorizedCodeResponse(
+export function sendAuthorizedCodeRedirect(
   req: Request,
   res: Response,
   oauthIssuer: OAuthIssuer,
-  verified: {
-    code: string;
-    redirectUri: string;
-    state?: string;
-    ownerDid: string;
-    connectorEntry: { entryId: string; spiffeId: string; grantGeneration: number };
-  },
-  wantsJson: boolean,
-  noStore = false,
+  verified: { code: string; redirectUri: string; state?: string },
 ) {
   const redirectTarget = new URL(verified.redirectUri);
   redirectTarget.searchParams.set('code', verified.code);
-  if (verified.state) {
-    redirectTarget.searchParams.set('state', verified.state);
-  }
+  if (verified.state) redirectTarget.searchParams.set('state', verified.state);
   redirectTarget.searchParams.set(
     'iss',
     oauthIssuer.getOpenIdConfiguration(resolveSafeBaseUrl(oauthIssuer, req)).issuer,
   );
-  if (noStore) {
-    res.setHeader('Cache-Control', 'no-store');
-  }
-  if (wantsJson) {
-    return res.status(200).json({
-      code: verified.code,
-      redirect_uri: verified.redirectUri,
-      redirect_to: redirectTarget.href,
-      state: verified.state ?? null,
-      owner_did: verified.ownerDid,
-      entry_id: verified.connectorEntry.entryId,
-      spiffe_id: verified.connectorEntry.spiffeId,
-      grant_generation: verified.connectorEntry.grantGeneration,
-    });
-  }
+  res.setHeader('Cache-Control', 'no-store');
   return res.redirect(303, redirectTarget.href);
 }
 
@@ -193,9 +113,7 @@ export async function parseAuthorizeQuery(req: Request, oauthIssuer: OAuthIssuer
   if (!client && rawClientId.startsWith('https://')) {
     client = await oauthIssuer.connectController.registerCimdClient(rawClientId);
   }
-  if (!client) {
-    throw new OAuthEnrollmentError('Unknown OAuth client_id.', 400, 'invalid_client');
-  }
+  if (!client) throw new OAuthEnrollmentError('Unknown OAuth client_id.', 400, 'invalid_client');
   if (!matchesRegisteredRedirectUri(client.redirectUris, redirectUri)) {
     throw new OAuthEnrollmentError(
       'redirect_uri does not match registered client redirect_uris.',
@@ -204,15 +122,7 @@ export async function parseAuthorizeQuery(req: Request, oauthIssuer: OAuthIssuer
     );
   }
 
-  return {
-    baseUrl,
-    client,
-    redirectUri,
-    codeChallenge,
-    resource,
-    state,
-    requestedScopes,
-  };
+  return { baseUrl, client, redirectUri, codeChallenge, resource, state, requestedScopes };
 }
 
 export function sendAuthorizeHtmlPage(
@@ -230,6 +140,8 @@ export function sendAuthorizeHtmlPage(
     activeExisting?: ConnectorRegistrationEntry;
     selectedScopes?: string[];
     selectedMemoryScopes?: ConnectorMemoryScope[];
+    scopesEdited?: boolean;
+    memoryScopesEdited?: boolean;
     consentCsrf?: string;
     errorMessage?: string;
   },
@@ -260,6 +172,8 @@ export function sendAuthorizeHtmlPage(
           : {}),
         ...(input.selectedScopes !== undefined ? { selectedScopes: input.selectedScopes } : {}),
         ...(input.selectedMemoryScopes !== undefined ? { selectedMemoryScopes: input.selectedMemoryScopes } : {}),
+        ...(input.scopesEdited ? { scopesEdited: true } : {}),
+        ...(input.memoryScopesEdited ? { memoryScopesEdited: true } : {}),
         cspNonce,
         ...(input.consentCsrf ? { consentCsrf: input.consentCsrf } : {}),
         ...(input.errorMessage ? { errorMessage: input.errorMessage } : {}),
@@ -273,12 +187,7 @@ function tryRenderVerifyRetryPage(
   deps: Pick<OAuthBrowserAuthorizeDeps, 'auth' | 'oauthIssuer'>,
   txId: string,
   txStatus: NonNullable<ReturnType<typeof getTxStatusSafe>>,
-  options: {
-    status: number;
-    errorMessage: string;
-    defaultEmptyScopesOnMissing?: boolean;
-    consentCsrf?: string;
-  },
+  options: { status: number; errorMessage: string; defaultEmptyScopesOnMissing?: boolean; consentCsrf?: string },
 ): boolean {
   if (!txStatus.oauthBinding) return false;
   const { auth, oauthIssuer } = deps;
@@ -291,7 +200,10 @@ function tryRenderVerifyRetryPage(
       ? oauthIssuer.connectController.getConnectorByClient(matchedOwner, client.clientId)
       : undefined;
   const activeExisting = existingConn && !existingConn.revokedAt ? existingConn : undefined;
-  const { rawApprovedScopes, rawMemoryScopes } = extractConsentScopeInputs((req.body || {}) as Record<string, unknown>);
+  const body = (req.body || {}) as Record<string, unknown>;
+  const { rawApprovedScopes, rawMemoryScopes } = extractConsentScopeInputs(body);
+  const scopesEdited = body.scopes_edited === '1' || body.scopes_edited === true;
+  const memoryScopesEdited = body.memory_scopes_edited === '1' || body.memory_scopes_edited === true;
   sendAuthorizeHtmlPage(res, oauthIssuer, {
     status: options.status,
     transactionId: txStatus.transactionId,
@@ -305,6 +217,8 @@ function tryRenderVerifyRetryPage(
     selectedScopes:
       rawApprovedScopes !== undefined ? rawApprovedScopes : options.defaultEmptyScopesOnMissing ? [] : undefined,
     selectedMemoryScopes: rawMemoryScopes !== undefined ? (rawMemoryScopes as ConnectorMemoryScope[]) : undefined,
+    scopesEdited,
+    memoryScopesEdited,
     consentCsrf: options.consentCsrf,
     errorMessage: options.errorMessage,
   });
@@ -317,20 +231,13 @@ export function handleVerifyError(
   next: NextFunction,
   deps: Pick<OAuthBrowserAuthorizeDeps, 'auth' | 'oauthIssuer'>,
   txId: string,
-  wantsJson: boolean,
   err: unknown,
   consentCsrf?: string,
 ) {
   if (err instanceof EntitlementError) {
-    if (wantsJson) {
-      return res.status(err.status).json({ error: err.code, error_description: err.message });
-    }
-    return sendOAuthHtmlError(res, err.status, {
-      title: 'Connection could not be finished',
-      message: err.message,
-    });
+    return sendOAuthHtmlError(res, err.status, { title: 'Connection could not be finished', message: err.message });
   }
-  if (!wantsJson && (err instanceof WalletConnectError || err instanceof OAuthEnrollmentError)) {
+  if (err instanceof WalletConnectError || err instanceof OAuthEnrollmentError) {
     const isSecurityRejection =
       err.status === 403 || err.code === 'consent-session-mismatch' || err.code === 'confirm-mismatch';
     const txStatus = isSecurityRejection ? undefined : getTxStatusSafe(deps.oauthIssuer, txId);
@@ -370,11 +277,10 @@ export function handleVerifyError(
   return next(err);
 }
 
-export function tryRenderConfirmInvalidScope(
+export function tryRenderUpgradeInvalidScope(
   res: Response,
   oauthIssuer: OAuthIssuer,
   txId: string,
-  confirmToken: string,
   rawApprovedScopes: string[] | undefined,
   rawMemoryScopes: string[] | undefined,
   err: OAuthEnrollmentError,
@@ -382,9 +288,7 @@ export function tryRenderConfirmInvalidScope(
 ): boolean {
   const verifiedOwner = oauthIssuer.walletTransactions.getCachedVerifiedOwnerDid(txId);
   const txStatus = getTxStatusSafe(oauthIssuer, txId);
-  if (!verifiedOwner || !txStatus?.oauthBinding || txStatus.status !== 'wallet_verified_pending_consent') {
-    return false;
-  }
+  if (!verifiedOwner || !txStatus?.oauthBinding || txStatus.status !== 'wallet_verified_pending_consent') return false;
   const existing = oauthIssuer.connectController.getConnectorByClient(verifiedOwner, txStatus.oauthBinding.clientId);
   const client = oauthIssuer.connectController.getClient(txStatus.oauthBinding.clientId);
   setAuthorizeHtmlHeaders(res, txStatus.oauthBinding.redirectUri);
@@ -398,7 +302,6 @@ export function tryRenderConfirmInvalidScope(
         verifiedOrigin: client?.verifiedOrigin,
         redirectUri: txStatus.oauthBinding.redirectUri,
         allLoopbackRedirects: isAllLoopbackRedirects(client?.redirectUris),
-        confirmToken,
         ...(consentCsrf ? { consentCsrf } : {}),
         existingScopes: existing?.grantedScopes ?? [],
         requestedScopes: txStatus.oauthBinding.requestedScopes,
@@ -414,72 +317,15 @@ export function tryRenderConfirmInvalidScope(
   return true;
 }
 
-export function handleDeclineConfirmation(
-  oauthIssuer: OAuthIssuer,
-  res: Response,
-  next: NextFunction,
-  txId: string,
-  confirmToken: string,
-  browserNonce: string,
-  wantsJson: boolean,
-  secureCookie: boolean,
-  browserConsent?: { browserNonce: string; csrfToken: string; required: boolean },
-) {
-  try {
-    oauthIssuer.walletTransactions.declinePendingConfirmation({
-      transactionId: txId,
-      confirmToken,
-      browserNonce,
-      ...(browserConsent
-        ? {
-            browserConsentNonce: browserConsent.browserNonce,
-            browserConsentCsrf: browserConsent.csrfToken,
-            requireBrowserConsent: browserConsent.required,
-          }
-        : {}),
-    });
-    clearUpgradeConfirmCookie(res, txId, secureCookie);
-    clearConsentSessionCookie(res, txId, secureCookie);
-    if (wantsJson) {
-      res.setHeader('Cache-Control', 'no-store');
-      return res.status(200).json({ status: 'cancelled', declined: true });
-    }
-    return sendOAuthHtmlError(res, 200, {
-      title: 'Permission update declined',
-      message: 'Your existing permissions were kept unchanged. You can close this tab.',
-    });
-  } catch (err) {
-    if (!wantsJson && (err instanceof WalletConnectError || err instanceof OAuthEnrollmentError)) {
-      if (err.status !== 403) {
-        clearUpgradeConfirmCookie(res, txId, secureCookie);
-        clearConsentSessionCookie(res, txId, secureCookie);
-      }
-      return sendOAuthHtmlError(res, err.status, {
-        title: 'Permission update could not be declined',
-        message: err.message,
-      });
-    }
-    return next(err);
-  }
-}
-
 export function checkAuthorizePopupOrigin(oauthIssuer: OAuthIssuer, req: Request, res: Response): boolean {
   const secFetchSite = req.get('sec-fetch-site')?.trim().toLowerCase();
   if (secFetchSite && secFetchSite !== 'same-origin') {
-    res.status(403).json({
-      error: 'invalid_origin',
-      error_description: 'Request Origin is not allowed.',
-    });
+    res.status(403).json({ error: 'invalid_origin', error_description: 'Request Origin is not allowed.' });
     return false;
   }
   const originHeader = req.headers.origin;
-  if (!originHeader) return true;
-  const expectedOrigin = new URL(resolveSafeBaseUrl(oauthIssuer, req)).origin;
-  if (originHeader !== expectedOrigin) {
-    res.status(403).json({
-      error: 'invalid_origin',
-      error_description: 'Request Origin is not allowed.',
-    });
+  if (originHeader && originHeader !== new URL(resolveSafeBaseUrl(oauthIssuer, req)).origin) {
+    res.status(403).json({ error: 'invalid_origin', error_description: 'Request Origin is not allowed.' });
     return false;
   }
   return true;

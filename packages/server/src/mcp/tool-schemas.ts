@@ -27,11 +27,7 @@ export const SEARCH_OUTPUT_SCHEMA = {
       type: 'array',
       items: {
         type: 'object',
-        properties: {
-          id: { type: 'string' },
-          title: { type: 'string' },
-          url: { type: 'string' },
-        },
+        properties: { id: { type: 'string' }, title: { type: 'string' }, url: { type: 'string' } },
         required: ['id', 'title', 'url'],
         additionalProperties: false,
       },
@@ -54,19 +50,43 @@ export const FETCH_OUTPUT_SCHEMA = {
   additionalProperties: false,
 } as const;
 
+const str = (maxLength: number, description?: string, minLength?: number) => ({
+  type: 'string',
+  ...(minLength !== undefined ? { minLength } : {}),
+  maxLength,
+  ...(description ? { description } : {}),
+});
+const reqStr = (maxLength: number, description?: string) => str(maxLength, description, 1);
+const idempotencyKey = (description?: string) => reqStr(240, description);
+const protocolUri = (description?: string) => reqStr(1024, description);
+const recordIdProp = (description?: string) => reqStr(256, description);
+const parentCtxProp = (description?: string) => str(600, description);
+const versionProp = (description?: string) => reqStr(256, description);
+
+const MEMORY_KIND_SCHEMA = { type: 'string', enum: ['fact', 'preference', 'decision', 'constraint'] } as const;
+const MEMORY_CATEGORY_SCHEMA = { type: 'string', enum: ['profile', 'preference', 'project', 'fact'] } as const;
 const MEMORY_EVIDENCE_SCHEMA = {
   type: 'array',
   maxItems: 10,
   items: {
     type: 'object',
-    properties: {
-      conversationId: { type: 'string', maxLength: 160 },
-      messageId: { type: 'string', maxLength: 160 },
-      excerpt: { type: 'string', maxLength: 500 },
-    },
+    properties: { conversationId: str(160), messageId: str(160), excerpt: str(500) },
     additionalProperties: false,
   },
 } as const;
+
+const memoryProposeFields = (withDesc: boolean) => ({
+  content: str(1500, withDesc ? 'Single memory (5-1500 chars); provide content or items[].' : undefined, 5),
+  category: { ...MEMORY_CATEGORY_SCHEMA, ...(withDesc ? { description: 'Memory category.' } : {}) },
+  kind: { ...MEMORY_KIND_SCHEMA, ...(withDesc ? { description: 'Memory kind.' } : {}) },
+  slotKey: str(120, withDesc ? 'Stable key for a mutable attribute (e.g. "home.city").' : undefined),
+  supersedesId: str(200, withDesc ? 'Memory ID from memory_recall to replace.' : undefined),
+  expectedVersion: versionProp(withDesc ? 'Version handle from memory_recall for conflict checks.' : undefined),
+  evidence: {
+    ...MEMORY_EVIDENCE_SCHEMA,
+    ...(withDesc ? { description: 'Source excerpts supporting this memory.' } : {}),
+  },
+});
 
 /**
  * Single source of truth for MCP tool JSON Schemas.
@@ -76,12 +96,7 @@ export const MCP_TOOL_INPUT_SCHEMAS: Readonly<Record<string, Record<string, unkn
   memory_recall: {
     type: 'object',
     properties: {
-      query: {
-        type: 'string',
-        minLength: 1,
-        maxLength: 1000,
-        description: 'Topic, keywords, or "*" to recall confirmed memories.',
-      },
+      query: reqStr(1000, 'Topic, keywords, or "*" to recall confirmed memories.'),
       mode: {
         type: 'string',
         enum: ['current', 'history', 'search'],
@@ -90,7 +105,7 @@ export const MCP_TOOL_INPUT_SCHEMAS: Readonly<Record<string, Record<string, unkn
       },
       kinds: {
         type: 'array',
-        items: { type: 'string', enum: ['fact', 'preference', 'decision', 'constraint'] },
+        items: MEMORY_KIND_SCHEMA,
         description:
           'Optional filter limiting recalled memories to specific kinds (fact, preference, decision, constraint).',
       },
@@ -102,28 +117,8 @@ export const MCP_TOOL_INPUT_SCHEMAS: Readonly<Record<string, Record<string, unkn
   memory_propose: {
     type: 'object',
     properties: {
-      content: {
-        type: 'string',
-        minLength: 5,
-        maxLength: 1500,
-        description: 'Single memory (5-1500 chars); provide content or items[].',
-      },
-      category: { type: 'string', enum: ['profile', 'preference', 'project', 'fact'], description: 'Memory category.' },
-      kind: { type: 'string', enum: ['fact', 'preference', 'decision', 'constraint'], description: 'Memory kind.' },
-      slotKey: {
-        type: 'string',
-        maxLength: 120,
-        description: 'Stable key for a mutable attribute (e.g. "home.city").',
-      },
-      supersedesId: { type: 'string', maxLength: 200, description: 'Memory ID from memory_recall to replace.' },
-      expectedVersion: {
-        type: 'string',
-        minLength: 1,
-        maxLength: 256,
-        description: 'Version handle from memory_recall for conflict checks.',
-      },
-      conversationExternalId: { type: 'string', maxLength: 160, description: 'Optional client thread ID.' },
-      evidence: { ...MEMORY_EVIDENCE_SCHEMA, description: 'Source excerpts supporting this memory.' },
+      ...memoryProposeFields(true),
+      conversationExternalId: str(160, 'Optional client thread ID.'),
       items: {
         type: 'array',
         minItems: 1,
@@ -132,25 +127,14 @@ export const MCP_TOOL_INPUT_SCHEMAS: Readonly<Record<string, Record<string, unkn
         items: {
           type: 'object',
           properties: {
-            content: { type: 'string', minLength: 5, maxLength: 1500 },
-            category: { type: 'string', enum: ['profile', 'preference', 'project', 'fact'] },
-            kind: { type: 'string', enum: ['fact', 'preference', 'decision', 'constraint'] },
-            slotKey: { type: 'string', maxLength: 120 },
-            supersedesId: { type: 'string', maxLength: 200 },
-            expectedVersion: { type: 'string', minLength: 1, maxLength: 256 },
-            evidence: { ...MEMORY_EVIDENCE_SCHEMA },
-            idempotencyKey: { type: 'string', minLength: 1, maxLength: 240 },
+            ...memoryProposeFields(false),
+            idempotencyKey: idempotencyKey(),
           },
           required: ['content'],
           additionalProperties: false,
         },
       },
-      idempotencyKey: {
-        type: 'string',
-        minLength: 1,
-        maxLength: 240,
-        description: 'Stable caller key for safe retries (1-240 chars).',
-      },
+      idempotencyKey: idempotencyKey('Stable caller key for safe retries (1-240 chars).'),
     },
     required: ['idempotencyKey'],
     additionalProperties: false,
@@ -158,25 +142,11 @@ export const MCP_TOOL_INPUT_SCHEMAS: Readonly<Record<string, Record<string, unkn
   conversation_sync: {
     type: 'object',
     properties: {
-      externalId: {
-        type: 'string',
-        maxLength: 160,
-        description: 'Stable external thread ID so later chunks update the same Briand conversation.',
-      },
-      title: {
-        type: 'string',
-        minLength: 1,
-        maxLength: 140,
-        description: 'Short conversation title displayed in Briand.',
-      },
+      externalId: str(160, 'Stable external thread ID so later chunks update the same Briand conversation.'),
+      title: reqStr(140, 'Short conversation title displayed in Briand.'),
       source: { type: 'string', enum: ['claude', 'chatgpt', 'mcp'], description: 'Originating client label.' },
-      summary: { type: 'string', maxLength: 2000, description: 'Optional short summary of the conversation.' },
-      idempotencyKey: {
-        type: 'string',
-        minLength: 1,
-        maxLength: 240,
-        description: 'Optional stable key to deduplicate chunk retries.',
-      },
+      summary: str(2000, 'Optional short summary of the conversation.'),
+      idempotencyKey: idempotencyKey('Optional stable key to deduplicate chunk retries.'),
       messages: {
         type: 'array',
         minItems: 1,
@@ -185,14 +155,10 @@ export const MCP_TOOL_INPUT_SCHEMAS: Readonly<Record<string, Record<string, unkn
         items: {
           type: 'object',
           properties: {
-            id: {
-              type: 'string',
-              maxLength: 160,
-              description: 'Optional stable message ID for deduplication across chunks.',
-            },
+            id: str(160, 'Optional stable message ID for deduplication across chunks.'),
             role: { type: 'string', enum: ['user', 'assistant'] },
-            content: { type: 'string', minLength: 1, maxLength: 16000 },
-            createdAt: { type: 'string', maxLength: 64 },
+            content: reqStr(16000),
+            createdAt: str(64),
           },
           required: ['role', 'content'],
           additionalProperties: false,
@@ -205,48 +171,23 @@ export const MCP_TOOL_INPUT_SCHEMAS: Readonly<Record<string, Record<string, unkn
   session_search: {
     type: 'object',
     properties: {
-      query: {
-        type: 'string',
-        maxLength: 500,
-        description: 'Keyword query across mirrored conversation titles, summaries, and messages.',
-      },
+      query: str(500, 'Keyword query across mirrored conversation titles, summaries, and messages.'),
       limit: { type: 'integer', minimum: 1, maximum: 20, description: 'Maximum conversations to return (1-20).' },
-      cursor: {
-        type: 'string',
-        minLength: 1,
-        maxLength: 64,
-        description: 'Opaque pagination cursor returned by a previous session_search call.',
-      },
-      conversationId: {
-        type: 'string',
-        minLength: 1,
-        maxLength: 256,
-        description: 'Exact Briand conversation ID to inspect with message context.',
-      },
-      messageId: {
-        type: 'string',
-        minLength: 1,
-        maxLength: 256,
-        description: 'Specific message ID to center the returned context window around.',
-      },
+      cursor: reqStr(64, 'Opaque pagination cursor returned by a previous session_search call.'),
+      conversationId: recordIdProp('Exact Briand conversation ID to inspect with message context.'),
+      messageId: recordIdProp('Specific message ID to center the returned context window around.'),
     },
     additionalProperties: false,
   },
   protocol_list: {
     type: 'object',
     properties: {
-      query: { type: 'string', maxLength: 200, description: 'Search collections by name, topic, or keywords.' },
-      module: { type: 'string', maxLength: 1024, description: 'Module URI to inspect paths and field schemas.' },
-      path: { type: 'string', maxLength: 256, description: 'Record path to inspect.' },
-      paths: {
-        type: 'array',
-        minItems: 1,
-        maxItems: 8,
-        items: { type: 'string', maxLength: 256 },
-        description: 'Up to 8 paths to inspect.',
-      },
+      query: str(200, 'Search collections by name, topic, or keywords.'),
+      module: str(1024, 'Module URI to inspect paths and field schemas.'),
+      path: str(256, 'Record path to inspect.'),
+      paths: { type: 'array', minItems: 1, maxItems: 8, items: str(256), description: 'Up to 8 paths to inspect.' },
       limit: { type: 'integer', minimum: 1, maximum: 100, description: 'Max collections per page.' },
-      cursor: { type: 'string', maxLength: 32, description: 'Pagination cursor.' },
+      cursor: str(32, 'Pagination cursor.'),
       includeDirectory: {
         type: 'boolean',
         description: 'False returns only authorized collections, not the full wallet.',
@@ -257,16 +198,16 @@ export const MCP_TOOL_INPUT_SCHEMAS: Readonly<Record<string, Record<string, unkn
   record_search: {
     type: 'object',
     properties: {
-      protocol: { type: 'string', minLength: 1, maxLength: 1024, description: 'Module URI from protocol_list.' },
-      path: { type: 'string', minLength: 1, maxLength: 256, description: 'Record path (or "*" for top-level).' },
-      recordId: { type: 'string', minLength: 1, maxLength: 256, description: 'Exact record ID to fetch.' },
-      parentContextId: { type: 'string', maxLength: 600, description: 'Parent contextId for nested child records.' },
-      query: { type: 'string', maxLength: 500, description: 'Keyword filter across records.' },
-      since: { type: 'string', maxLength: 64, description: 'Lower date bound (YYYY-MM-DD or ISO-8601).' },
-      until: { type: 'string', maxLength: 64, description: 'Upper date bound (YYYY-MM-DD or ISO-8601).' },
+      protocol: protocolUri('Module URI from protocol_list.'),
+      path: reqStr(256, 'Record path (or "*" for top-level).'),
+      recordId: recordIdProp('Exact record ID to fetch.'),
+      parentContextId: parentCtxProp('Parent contextId for nested child records.'),
+      query: str(500, 'Keyword filter across records.'),
+      since: str(64, 'Lower date bound (YYYY-MM-DD or ISO-8601).'),
+      until: str(64, 'Upper date bound (YYYY-MM-DD or ISO-8601).'),
       sort: { type: 'string', enum: ['recent', 'oldest'], description: 'Sort by record date: recent or oldest.' },
       limit: { type: 'integer', minimum: 1, maximum: 50, description: 'Max records per page (1-50).' },
-      cursor: { type: 'string', minLength: 1, maxLength: 64, description: 'Opaque pagination cursor.' },
+      cursor: reqStr(64, 'Opaque pagination cursor.'),
     },
     required: ['protocol'],
     additionalProperties: false,
@@ -282,21 +223,16 @@ export const MCP_TOOL_INPUT_SCHEMAS: Readonly<Record<string, Record<string, unkn
         items: {
           type: 'object',
           properties: {
-            protocol: { type: 'string', minLength: 1, maxLength: 1024, description: 'Module URI from protocol_list.' },
-            path: { type: 'string', maxLength: 256, description: 'Record path from protocol_list.' },
+            protocol: protocolUri('Module URI from protocol_list.'),
+            path: str(256, 'Record path from protocol_list.'),
             operation: { type: 'string', enum: ['create', 'update'], description: 'create or update.' },
-            recordId: { type: 'string', minLength: 1, maxLength: 256, description: 'Existing record ID for updates.' },
-            expectedVersion: {
-              type: 'string',
-              minLength: 1,
-              maxLength: 256,
-              description: 'Version handle from record_search.',
-            },
+            recordId: recordIdProp('Existing record ID for updates.'),
+            expectedVersion: versionProp('Version handle from record_search.'),
             data: { type: 'object', additionalProperties: true, description: 'Fields matching protocol_list schema.' },
             removeFields: {
               type: 'array',
               maxItems: 20,
-              items: { type: 'string', minLength: 1, maxLength: 100 },
+              items: reqStr(100),
               description: 'Top-level fields to clear on update.',
             },
             fileRequests: {
@@ -306,27 +242,23 @@ export const MCP_TOOL_INPUT_SCHEMAS: Readonly<Record<string, Record<string, unkn
               items: {
                 type: 'object',
                 properties: {
-                  field: { type: 'string', minLength: 1, maxLength: 80 },
-                  label: { type: 'string', minLength: 1, maxLength: 120 },
-                  accept: {
-                    type: 'array',
-                    maxItems: 10,
-                    items: { type: 'string', minLength: 1, maxLength: 80 },
-                  },
+                  field: reqStr(80),
+                  label: reqStr(120),
+                  accept: { type: 'array', maxItems: 10, items: reqStr(80) },
                 },
                 required: ['field'],
                 additionalProperties: false,
               },
             },
-            parentContextId: { type: 'string', maxLength: 600, description: 'Parent contextId for nested records.' },
+            parentContextId: parentCtxProp('Parent contextId for nested records.'),
             parent: {
               type: 'object',
               description: 'Inline parent record to create if missing.',
               properties: {
-                protocol: { type: 'string', minLength: 1, maxLength: 1024 },
-                path: { type: 'string', minLength: 1, maxLength: 256 },
+                protocol: protocolUri(),
+                path: reqStr(256),
                 data: { type: 'object', additionalProperties: true },
-                parentContextId: { type: 'string', maxLength: 600 },
+                parentContextId: parentCtxProp(),
               },
               required: ['path', 'data'],
               additionalProperties: false,
@@ -336,9 +268,9 @@ export const MCP_TOOL_INPUT_SCHEMAS: Readonly<Record<string, Record<string, unkn
           additionalProperties: false,
         },
       },
-      sourceText: { type: 'string', maxLength: 64000, description: 'User words justifying this save.' },
-      timeZone: { type: 'string', maxLength: 64, description: 'Owner IANA time zone (e.g. America/New_York).' },
-      idempotencyKey: { type: 'string', minLength: 1, maxLength: 240, description: 'Stable key for safe retries.' },
+      sourceText: str(64000, 'User words justifying this save.'),
+      timeZone: str(64, 'Owner IANA time zone (e.g. America/New_York).'),
+      idempotencyKey: idempotencyKey('Stable key for safe retries.'),
     },
     required: ['items', 'idempotencyKey'],
     additionalProperties: false,
@@ -346,14 +278,9 @@ export const MCP_TOOL_INPUT_SCHEMAS: Readonly<Record<string, Record<string, unkn
   module_install: {
     type: 'object',
     properties: {
-      protocol: { type: 'string', minLength: 1, maxLength: 1024, description: 'Module URI from protocol_list.' },
+      protocol: protocolUri('Module URI from protocol_list.'),
       access: { type: 'string', enum: ['read', 'write'], description: 'Wallet access level.' },
-      idempotencyKey: {
-        type: 'string',
-        minLength: 1,
-        maxLength: 240,
-        description: 'Stable key to deduplicate access-request retries.',
-      },
+      idempotencyKey: idempotencyKey('Stable key to deduplicate access-request retries.'),
     },
     required: ['protocol', 'idempotencyKey'],
     additionalProperties: false,
@@ -366,38 +293,18 @@ export const MCP_TOOL_INPUT_SCHEMAS: Readonly<Record<string, Record<string, unkn
   app_build: {
     type: 'object',
     properties: {
-      request: {
-        type: 'string',
-        maxLength: MAX_APP_REQUEST_LENGTH,
-        description: 'Optional description of what the personal app should do or how to revise it.',
-      },
-      modules: {
-        type: 'array',
-        minItems: 1,
-        items: { type: 'string', minLength: 1, maxLength: 1024 },
-        description: 'Module URIs from protocol_list.',
-      },
-      writeModules: {
-        type: 'array',
-        items: { type: 'string', minLength: 1, maxLength: 1024 },
-        description: 'Editable module URIs ([] for read-only).',
-      },
-      appId: {
-        type: 'string',
-        minLength: 1,
-        maxLength: 200,
-        description: 'Existing app ID from app_list when revising an app.',
-      },
+      request: str(
+        MAX_APP_REQUEST_LENGTH,
+        'Optional description of what the personal app should do or how to revise it.',
+      ),
+      modules: { type: 'array', minItems: 1, items: protocolUri(), description: 'Module URIs from protocol_list.' },
+      writeModules: { type: 'array', items: protocolUri(), description: 'Editable module URIs ([] for read-only).' },
+      appId: reqStr(200, 'Existing app ID from app_list when revising an app.'),
       publish: {
         type: 'boolean',
         description: 'When true, publish automatically after build verification (requires apps:publish scope).',
       },
-      idempotencyKey: {
-        type: 'string',
-        minLength: 1,
-        maxLength: 240,
-        description: 'Stable key to deduplicate build retries.',
-      },
+      idempotencyKey: idempotencyKey('Stable key to deduplicate build retries.'),
     },
     required: ['modules', 'idempotencyKey'],
     additionalProperties: false,
@@ -405,25 +312,15 @@ export const MCP_TOOL_INPUT_SCHEMAS: Readonly<Record<string, Record<string, unkn
   app_publish: {
     type: 'object',
     properties: {
-      appId: { type: 'string', minLength: 1, maxLength: 200, description: 'Authorized app ID from app_list.' },
-      versionId: {
-        type: 'string',
-        minLength: 1,
-        maxLength: 64,
-        description: 'Verified version ID from app_list or app_build to publish or roll back to.',
-      },
+      appId: reqStr(200, 'Authorized app ID from app_list.'),
+      versionId: reqStr(64, 'Verified version ID from app_list or app_build to publish or roll back to.'),
       expectedPublishedVersion: {
         type: ['string', 'null'],
         maxLength: 64,
         pattern: '^$|\\S',
         description: 'Currently published version ID (or null if unpublished) to prevent conflicting publishes.',
       },
-      idempotencyKey: {
-        type: 'string',
-        minLength: 1,
-        maxLength: 240,
-        description: 'Stable key to deduplicate publish retries.',
-      },
+      idempotencyKey: idempotencyKey('Stable key to deduplicate publish retries.'),
     },
     required: ['appId', 'versionId', 'idempotencyKey'],
     additionalProperties: false,
@@ -431,12 +328,10 @@ export const MCP_TOOL_INPUT_SCHEMAS: Readonly<Record<string, Record<string, unkn
   job_status: {
     type: 'object',
     properties: {
-      jobId: {
-        type: 'string',
-        minLength: 1,
-        maxLength: 200,
-        description: 'Job ID returned by record_prepare, module_install, conversation_sync, app_build, or app_publish.',
-      },
+      jobId: reqStr(
+        200,
+        'Job ID returned by record_prepare, module_install, conversation_sync, app_build, or app_publish.',
+      ),
       waitSeconds: {
         type: 'integer',
         minimum: 0,
@@ -450,43 +345,30 @@ export const MCP_TOOL_INPUT_SCHEMAS: Readonly<Record<string, Record<string, unkn
   job_respond: {
     type: 'object',
     properties: {
-      jobId: { type: 'string', minLength: 1, maxLength: 200, description: 'Job ID to answer, cancel, or retry.' },
+      jobId: reqStr(200, 'Job ID to answer, cancel, or retry.'),
       action: {
         type: 'string',
         enum: ['answer', 'cancel', 'retry'],
         description: 'Action to perform: "answer" a builder question, "cancel" an active job, or "retry" a failed job.',
       },
-      answer: {
-        type: 'string',
-        minLength: 1,
-        maxLength: 2000,
-        description: 'User’s reply to an app-builder clarification question (required when action is "answer").',
-      },
+      answer: reqStr(2000, 'User’s reply to an app-builder clarification question (required when action is "answer").'),
       expectedRound: {
         type: 'integer',
         minimum: 1,
         maximum: 10,
         description: 'Question round number from job_status when answering a clarification.',
       },
-      expectedQuestion: {
-        type: 'string',
-        minLength: 1,
-        maxLength: 2000,
-        description:
-          'Question prompt text from job_status when answering a clarification to guard against stale replies.',
-      },
+      expectedQuestion: reqStr(
+        2000,
+        'Question prompt text from job_status when answering a clarification to guard against stale replies.',
+      ),
       expectedAttempt: {
         type: 'integer',
         minimum: 1,
         maximum: 100,
         description: 'Failed attempt number from job_status when retrying a failed job.',
       },
-      idempotencyKey: {
-        type: 'string',
-        minLength: 1,
-        maxLength: 240,
-        description: 'Stable key required when action is "retry".',
-      },
+      idempotencyKey: idempotencyKey('Stable key required when action is "retry".'),
       userConfirmed: {
         type: 'boolean',
         description: 'Must be true when action is "retry" to confirm the user asked to retry.',
@@ -498,13 +380,10 @@ export const MCP_TOOL_INPUT_SCHEMAS: Readonly<Record<string, Record<string, unkn
   search: {
     type: 'object',
     properties: {
-      query: {
-        type: 'string',
-        minLength: 1,
-        maxLength: 500,
-        description:
-          'Search query across confirmed Briand memories, authorized collections, and mirrored conversations.',
-      },
+      query: reqStr(
+        500,
+        'Search query across confirmed Briand memories, authorized collections, and mirrored conversations.',
+      ),
     },
     required: ['query'],
     additionalProperties: false,
@@ -512,12 +391,7 @@ export const MCP_TOOL_INPUT_SCHEMAS: Readonly<Record<string, Record<string, unkn
   fetch: {
     type: 'object',
     properties: {
-      id: {
-        type: 'string',
-        minLength: 1,
-        maxLength: 1024,
-        description: 'Opaque item identifier returned by the search tool.',
-      },
+      id: reqStr(1024, 'Opaque item identifier returned by the search tool.'),
     },
     required: ['id'],
     additionalProperties: false,

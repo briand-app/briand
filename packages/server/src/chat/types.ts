@@ -112,7 +112,6 @@ export interface ChatCheckpoint {
   /** Completed routine writes/deletes in this turn (exact opHash dedupe). */
   routineWrites?: Record<string, ChatRoutineWriteEntry>;
   postTurnMemoryDone?: boolean;
-  recentContext?: Array<{ role: 'user' | 'assistant'; content: string }>;
   passes?: TurnPassTrace[];
   recalledMemories?: AssistantTurnTrace['recalledMemories'];
   referencedRecords?: TraceReferencedRecord[];

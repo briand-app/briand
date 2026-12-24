@@ -1,6 +1,7 @@
 import { randomBytes, randomUUID } from 'node:crypto';
+import type { StatementSync } from 'node:sqlite';
 import type { ConnectorRegistrationEntry } from '@briand/shared/capability-contract';
-import { DEFAULT_OAUTH_SCOPES, OAuthEnrollmentError } from '../connect-controller.js';
+import { OAuthEnrollmentError } from '../connect-controller.js';
 import type { OAuthIssuer } from '../oidc-issuer.js';
 import {
   computeS256CodeChallenge,
@@ -38,24 +39,6 @@ function revokeReplayInTx(
   deps.storage.revokeGrantFamilyInTx(grantFamilyId, entryId, nowIso);
   deps.storage.revokeEntryRefreshStmt.run(nowIso, entryId);
   deps.connectController.revokeConnectorEntry(ownerDid, entryId);
-}
-
-function getActiveConnectorEntry(
-  deps: OAuthIssuer,
-  ownerDid: string,
-  entryId: string,
-  expectedGeneration: number,
-): ConnectorRegistrationEntry | undefined {
-  const entry = deps.connectController.getConnectorById(entryId);
-  if (
-    !entry ||
-    entry.revokedAt ||
-    entry.grantGeneration !== expectedGeneration ||
-    !deps.sealer.hasDelegate(ownerDid, entryId, entry.grantGeneration)
-  ) {
-    return undefined;
-  }
-  return entry;
 }
 
 export async function mintTokenPair(
@@ -123,31 +106,125 @@ export async function mintTokenPair(
   };
 }
 
-/** Mints a standard short-lived access + refresh token pair for an active connector entry. */
-export async function issueAccessToken(
+async function consumeGrantAndMint(
   deps: OAuthIssuer,
-  input: { entry: ConnectorRegistrationEntry; resource: string; scope?: string },
+  spec: {
+    tokenHash: string;
+    clientId: string;
+    resource: string;
+    selectStmt: StatementSync;
+    consumeStmt: StatementSync;
+    errorStatus: number;
+    missingMessage: string;
+    expiredMessage: string;
+    bindingMismatchMessage: string;
+    inactiveEntryMessage: string;
+    replayMessage: string;
+    isAlreadyReplayed: (row: Record<string, unknown>, grantFamilyId: string) => boolean;
+    extraChecks?: (row: Record<string, unknown>) => OAuthEnrollmentError | undefined;
+  },
 ): Promise<TokenResponse> {
-  const scope =
-    input.scope ?? (input.entry.grantedScopes?.length ? input.entry.grantedScopes : DEFAULT_OAUTH_SCOPES).join(' ');
+  const outcome = deps.storage.runImmediate((): TokenGrantOutcome => {
+    const row = spec.selectStmt.get(spec.tokenHash) as Record<string, unknown> | undefined;
+    if (!row)
+      return { ok: false, error: new OAuthEnrollmentError(spec.missingMessage, spec.errorStatus, 'invalid_grant') };
+
+    const nowMs = deps.now();
+    const nowIso = new Date(nowMs).toISOString();
+    const ownerDid = String(row.owner_did);
+    const entryId = String(row.entry_id);
+    const grantFamilyId = String(row.grant_family_id || '') || `gf-${randomUUID()}`;
+
+    if (spec.isAlreadyReplayed(row, grantFamilyId)) {
+      revokeReplayInTx(deps, grantFamilyId, ownerDid, entryId, nowIso);
+      return {
+        ok: false,
+        revokedConnector: { ownerDid, entryId },
+        error: new OAuthEnrollmentError(spec.replayMessage, spec.errorStatus, 'invalid_grant'),
+      };
+    }
+    if (Date.parse(String(row.expires_at)) <= nowMs) {
+      return { ok: false, error: new OAuthEnrollmentError(spec.expiredMessage, spec.errorStatus, 'invalid_grant') };
+    }
+
+    const storedClientId = String(row.client_id);
+    const clientMatches =
+      Boolean(spec.clientId) && deps.connectController.matchesClientId(storedClientId, spec.clientId);
+    const suppliedResource = normalizeResource(spec.resource);
+    const resourceMatches = !suppliedResource || suppliedResource === normalizeResource(String(row.resource));
+    if (!clientMatches || !resourceMatches) {
+      return {
+        ok: false,
+        error: new OAuthEnrollmentError(spec.bindingMismatchMessage, spec.errorStatus, 'invalid_grant'),
+      };
+    }
+
+    const extraError = spec.extraChecks?.(row);
+    if (extraError) return { ok: false, error: extraError };
+
+    const entry = deps.connectController.getConnectorById(entryId);
+    const activeEntry =
+      entry &&
+      !entry.revokedAt &&
+      entry.grantGeneration === Number(row.grant_generation) &&
+      deps.sealer.hasDelegate(ownerDid, entryId, entry.grantGeneration)
+        ? entry
+        : undefined;
+    if (!activeEntry) {
+      return {
+        ok: false,
+        error: new OAuthEnrollmentError(spec.inactiveEntryMessage, spec.errorStatus, 'invalid_grant'),
+      };
+    }
+
+    if (spec.consumeStmt.run(nowIso, spec.tokenHash).changes !== 1) {
+      revokeReplayInTx(deps, grantFamilyId, ownerDid, entryId, nowIso);
+      return {
+        ok: false,
+        revokedConnector: { ownerDid, entryId },
+        error: new OAuthEnrollmentError(spec.replayMessage, spec.errorStatus, 'invalid_grant'),
+      };
+    }
+
+    const effectiveScopes = resolveEffectiveTokenScopes(String(row.scope || ''), activeEntry.grantedScopes);
+    if (!effectiveScopes) {
+      return {
+        ok: false,
+        error: new OAuthEnrollmentError('Connector scopes are no longer granted.', 401, 'invalid_grant'),
+      };
+    }
+
+    return {
+      ok: true,
+      ownerDid,
+      entry: activeEntry,
+      oauthClientId: storedClientId,
+      resource: String(row.resource),
+      scope: effectiveScopes.join(' '),
+      grantFamilyId,
+    };
+  });
+
+  if (!outcome.ok) {
+    if (outcome.revokedConnector) {
+      deps.notifyConnectorRevoked(outcome.revokedConnector.ownerDid, outcome.revokedConnector.entryId);
+    }
+    throw outcome.error;
+  }
+
   return mintTokenPair(deps, {
-    ownerDid: input.entry.ownerDid,
-    entry: input.entry,
-    resource: input.resource,
-    scope,
-    grantFamilyId: `gf-${randomUUID()}`,
+    ownerDid: outcome.ownerDid,
+    entry: outcome.entry,
+    oauthClientId: outcome.oauthClientId,
+    resource: outcome.resource,
+    scope: outcome.scope,
+    grantFamilyId: outcome.grantFamilyId,
   });
 }
 
 export async function exchangeAuthorizationCode(
   deps: OAuthIssuer,
-  input: {
-    code: string;
-    clientId: string;
-    redirectUri: string;
-    codeVerifier: string;
-    resource: string;
-  },
+  input: { code: string; clientId: string; redirectUri: string; codeVerifier: string; resource: string },
 ): Promise<TokenResponse> {
   const codeVerifier = String(input.codeVerifier || '');
   if (!PKCE_CODE_VERIFIER_RE.test(codeVerifier)) {
@@ -157,126 +234,33 @@ export async function exchangeAuthorizationCode(
       'invalid_grant',
     );
   }
-  const codeHash = hashToken(String(input.code || ''));
   const computedChallenge = computeS256CodeChallenge(codeVerifier);
-
-  // Atomic synchronous BEGIN IMMEDIATE single-winner consume
-  const consumedOutcome = deps.storage.runImmediate((): TokenGrantOutcome => {
-    const row = deps.storage.selectAuthCodeStmt.get(codeHash) as Record<string, unknown> | undefined;
-    if (!row) {
-      return {
-        ok: false,
-        error: new OAuthEnrollmentError('Invalid authorization code.', 400, 'invalid_grant'),
-      };
-    }
-
-    const nowMs = deps.now();
-    const nowIso = new Date(nowMs).toISOString();
-    const ownerDid = String(row.owner_did);
-    const entryId = String(row.entry_id);
-    const grantFamilyId = String(row.grant_family_id || '') || `gf-${randomUUID()}`;
-
-    if (row.consumed_at) {
-      revokeReplayInTx(deps, grantFamilyId, ownerDid, entryId, nowIso);
-      return {
-        ok: false,
-        revokedConnector: { ownerDid, entryId },
-        error: new OAuthEnrollmentError(
-          'Authorization code has already been used; grant family revoked.',
-          400,
-          'invalid_grant',
-        ),
-      };
-    }
-
-    if (Date.parse(String(row.expires_at)) <= nowMs) {
-      return {
-        ok: false,
-        error: new OAuthEnrollmentError('Authorization code has expired.', 400, 'invalid_grant'),
-      };
-    }
-
-    const storedClientId = String(row.client_id);
-    const clientMatches =
-      Boolean(input.clientId) && deps.connectController.matchesClientId(storedClientId, input.clientId);
-    const redirectMatches = Boolean(input.redirectUri) && input.redirectUri === String(row.redirect_uri);
-    const storedResource = normalizeResource(String(row.resource));
-    const suppliedResource = normalizeResource(input.resource);
-    const resourceMatches = !suppliedResource || suppliedResource === storedResource;
-
-    if (!clientMatches || !redirectMatches || !resourceMatches) {
-      return {
-        ok: false,
-        error: new OAuthEnrollmentError(
+  return consumeGrantAndMint(deps, {
+    tokenHash: hashToken(String(input.code || '')),
+    clientId: input.clientId,
+    resource: input.resource,
+    selectStmt: deps.storage.selectAuthCodeStmt,
+    consumeStmt: deps.storage.consumeAuthCodeAtomicStmt,
+    errorStatus: 400,
+    missingMessage: 'Invalid authorization code.',
+    expiredMessage: 'Authorization code has expired.',
+    bindingMismatchMessage: 'Authorization code binding mismatch (client_id, redirect_uri, or resource).',
+    inactiveEntryMessage: 'Connector registration is no longer active.',
+    replayMessage: 'Authorization code has already been used; grant family revoked.',
+    isAlreadyReplayed: row => Boolean(row.consumed_at),
+    extraChecks: row => {
+      if (!input.redirectUri || input.redirectUri !== String(row.redirect_uri)) {
+        return new OAuthEnrollmentError(
           'Authorization code binding mismatch (client_id, redirect_uri, or resource).',
           400,
           'invalid_grant',
-        ),
-      };
-    }
-
-    if (computedChallenge !== String(row.code_challenge)) {
-      return {
-        ok: false,
-        error: new OAuthEnrollmentError('PKCE S256 code_verifier verification failed.', 400, 'invalid_grant'),
-      };
-    }
-
-    const updateRes = deps.storage.consumeAuthCodeAtomicStmt.run(nowIso, codeHash);
-    if (updateRes.changes !== 1) {
-      revokeReplayInTx(deps, grantFamilyId, ownerDid, entryId, nowIso);
-      return {
-        ok: false,
-        revokedConnector: { ownerDid, entryId },
-        error: new OAuthEnrollmentError(
-          'Authorization code replay detected; grant family revoked.',
-          400,
-          'invalid_grant',
-        ),
-      };
-    }
-
-    const entry = getActiveConnectorEntry(deps, ownerDid, entryId, Number(row.grant_generation));
-    if (!entry) {
-      return {
-        ok: false,
-        error: new OAuthEnrollmentError('Connector registration is no longer active.', 400, 'invalid_grant'),
-      };
-    }
-
-    const effectiveScopes = resolveEffectiveTokenScopes(String(row.scope || ''), entry.grantedScopes);
-    if (!effectiveScopes) {
-      return {
-        ok: false,
-        error: new OAuthEnrollmentError('Connector scopes are no longer granted.', 401, 'invalid_grant'),
-      };
-    }
-
-    return {
-      ok: true,
-      ownerDid,
-      entry,
-      oauthClientId: storedClientId,
-      resource: String(row.resource),
-      scope: effectiveScopes.join(' '),
-      grantFamilyId,
-    };
-  });
-
-  if (!consumedOutcome.ok) {
-    if (consumedOutcome.revokedConnector) {
-      deps.notifyConnectorRevoked(consumedOutcome.revokedConnector.ownerDid, consumedOutcome.revokedConnector.entryId);
-    }
-    throw consumedOutcome.error;
-  }
-
-  return mintTokenPair(deps, {
-    ownerDid: consumedOutcome.ownerDid,
-    entry: consumedOutcome.entry,
-    oauthClientId: consumedOutcome.oauthClientId,
-    resource: consumedOutcome.resource,
-    scope: consumedOutcome.scope,
-    grantFamilyId: consumedOutcome.grantFamilyId,
+        );
+      }
+      if (computedChallenge !== String(row.code_challenge)) {
+        return new OAuthEnrollmentError('PKCE S256 code_verifier verification failed.', 400, 'invalid_grant');
+      }
+      return undefined;
+    },
   });
 }
 
@@ -284,112 +268,19 @@ export async function rotateRefreshToken(
   deps: OAuthIssuer,
   input: { refreshToken: string; clientId: string; resource: string },
 ): Promise<TokenResponse> {
-  const tokenHash = hashToken(String(input.refreshToken || ''));
-
-  // Atomic synchronous BEGIN IMMEDIATE single-winner consume
-  const rotatedOutcome = deps.storage.runImmediate((): TokenGrantOutcome => {
-    const row = deps.storage.selectRefreshTokenStmt.get(tokenHash) as Record<string, unknown> | undefined;
-    if (!row) {
-      return {
-        ok: false,
-        error: new OAuthEnrollmentError('Invalid refresh token.', 401, 'invalid_grant'),
-      };
-    }
-
-    const grantFamilyId = String(row.grant_family_id);
-    const ownerDid = String(row.owner_did);
-    const entryId = String(row.entry_id);
-    const nowMs = deps.now();
-    const nowIso = new Date(nowMs).toISOString();
-
-    if (row.consumed_at || row.revoked_at || deps.storage.isGrantFamilyRevoked(grantFamilyId)) {
-      revokeReplayInTx(deps, grantFamilyId, ownerDid, entryId, nowIso);
-      return {
-        ok: false,
-        revokedConnector: { ownerDid, entryId },
-        error: new OAuthEnrollmentError(
-          'Refresh token replay detected; entire grant family and connector delegation revoked.',
-          401,
-          'invalid_grant',
-        ),
-      };
-    }
-
-    if (Date.parse(String(row.expires_at)) <= nowMs) {
-      return {
-        ok: false,
-        error: new OAuthEnrollmentError('Refresh token has expired.', 401, 'invalid_grant'),
-      };
-    }
-
-    const storedClientId = String(row.client_id);
-    const clientMatches =
-      Boolean(input.clientId) && deps.connectController.matchesClientId(storedClientId, input.clientId);
-    const storedResource = normalizeResource(String(row.resource));
-    const suppliedResource = normalizeResource(input.resource);
-    const resourceMatches = !suppliedResource || suppliedResource === storedResource;
-
-    if (!clientMatches || !resourceMatches) {
-      return {
-        ok: false,
-        error: new OAuthEnrollmentError('Refresh token client_id or resource binding mismatch.', 401, 'invalid_grant'),
-      };
-    }
-
-    const entry = getActiveConnectorEntry(deps, ownerDid, entryId, Number(row.grant_generation));
-    if (!entry) {
-      return {
-        ok: false,
-        error: new OAuthEnrollmentError('Connector access has been revoked.', 401, 'invalid_grant'),
-      };
-    }
-
-    const updateRes = deps.storage.consumeRefreshTokenAtomicStmt.run(nowIso, tokenHash);
-    if (updateRes.changes !== 1) {
-      revokeReplayInTx(deps, grantFamilyId, ownerDid, entryId, nowIso);
-      return {
-        ok: false,
-        revokedConnector: { ownerDid, entryId },
-        error: new OAuthEnrollmentError(
-          'Refresh token replay detected; entire grant family and connector delegation revoked.',
-          401,
-          'invalid_grant',
-        ),
-      };
-    }
-
-    const effectiveScopes = resolveEffectiveTokenScopes(String(row.scope || ''), entry.grantedScopes);
-    if (!effectiveScopes) {
-      return {
-        ok: false,
-        error: new OAuthEnrollmentError('Connector scopes are no longer granted.', 401, 'invalid_grant'),
-      };
-    }
-
-    return {
-      ok: true,
-      ownerDid,
-      entry,
-      oauthClientId: storedClientId,
-      resource: String(row.resource),
-      scope: effectiveScopes.join(' '),
-      grantFamilyId,
-    };
-  });
-
-  if (!rotatedOutcome.ok) {
-    if (rotatedOutcome.revokedConnector) {
-      deps.notifyConnectorRevoked(rotatedOutcome.revokedConnector.ownerDid, rotatedOutcome.revokedConnector.entryId);
-    }
-    throw rotatedOutcome.error;
-  }
-
-  return mintTokenPair(deps, {
-    ownerDid: rotatedOutcome.ownerDid,
-    entry: rotatedOutcome.entry,
-    oauthClientId: rotatedOutcome.oauthClientId,
-    resource: rotatedOutcome.resource,
-    scope: rotatedOutcome.scope,
-    grantFamilyId: rotatedOutcome.grantFamilyId,
+  return consumeGrantAndMint(deps, {
+    tokenHash: hashToken(String(input.refreshToken || '')),
+    clientId: input.clientId,
+    resource: input.resource,
+    selectStmt: deps.storage.selectRefreshTokenStmt,
+    consumeStmt: deps.storage.consumeRefreshTokenAtomicStmt,
+    errorStatus: 401,
+    missingMessage: 'Invalid refresh token.',
+    expiredMessage: 'Refresh token has expired.',
+    bindingMismatchMessage: 'Refresh token client_id or resource binding mismatch.',
+    inactiveEntryMessage: 'Connector access has been revoked.',
+    replayMessage: 'Refresh token replay detected; entire grant family and connector delegation revoked.',
+    isAlreadyReplayed: (row, grantFamilyId) =>
+      Boolean(row.consumed_at || row.revoked_at || deps.storage.isGrantFamilyRevoked(grantFamilyId)),
   });
 }

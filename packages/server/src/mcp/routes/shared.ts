@@ -45,7 +45,6 @@ const MCP_TRUSTED_BROWSER_ORIGINS = new Set([
   'https://orange-enbox-wallet.pages.dev',
 ]);
 
-export const OAUTH_UPGRADE_CONFIRM_COOKIE = 'briand_oauth_confirm';
 export const OAUTH_CONSENT_SESSION_COOKIE = 'briand_oauth_consent';
 const OAUTH_STATIC_HTML_CSP =
   "default-src 'none'; img-src 'self' data:; style-src 'unsafe-inline'; frame-ancestors 'none'";
@@ -102,10 +101,6 @@ export function buildMcpServerInfo(baseUrl: string) {
   };
 }
 
-/**
- * SEP-2127 MCP Server Card metadata document for pre-connection discovery.
- * Intentionally omits dynamic tool/resource/prompt lists (discovered at runtime).
- */
 export function buildMcpServerCard(baseUrl: string) {
   const cleanBase = baseUrl.replace(/\/+$/, '');
   return {
@@ -116,10 +111,7 @@ export function buildMcpServerCard(baseUrl: string) {
     description:
       'Personal AI memory, encrypted Enbox collections, and wallet-connected personal apps with owner approval on every write.',
     websiteUrl: 'https://briand.app',
-    repository: {
-      url: 'https://github.com/briand-app/briand',
-      source: 'github',
-    },
+    repository: { url: 'https://github.com/briand-app/briand', source: 'github' },
     icons: [{ src: `${cleanBase}/favicon.svg`, mimeType: 'image/svg+xml' }],
     remotes: [
       {
@@ -144,22 +136,16 @@ export function formatRegisteredClient(registered: RegisteredOAuthClient) {
 }
 
 export function resolveSafeBaseUrl(oauthIssuer: OAuthIssuer, req: Request): string {
-  return oauthIssuer.resolvePublicBaseUrl({
-    protocol: req.protocol,
-    host: req.get('host') || undefined,
-  });
+  return oauthIssuer.resolvePublicBaseUrl({ protocol: req.protocol, host: req.get('host') || undefined });
 }
 
 export function extractBearerOnly(req: Request): string {
-  // Explicitly ignore any Cookie header on /mcp and /oauth endpoints.
   const header = req.headers.authorization;
   if (typeof header !== 'string' || !header.startsWith('Bearer ')) {
     throw new OAuthEnrollmentError('OAuth 2.1 Bearer token is required in Authorization header.', 401, 'missing_token');
   }
   const token = header.slice('Bearer '.length).trim();
-  if (!token) {
-    throw new OAuthEnrollmentError('Empty Bearer token.', 401, 'invalid_token');
-  }
+  if (!token) throw new OAuthEnrollmentError('Empty Bearer token.', 401, 'invalid_token');
   return token;
 }
 
@@ -168,9 +154,7 @@ export function buildAuthorizeFormActionCsp(redirectUri?: string): string {
   if (redirectUri) {
     try {
       const proto = new URL(redirectUri).protocol;
-      if (ALLOWED_NATIVE_REDIRECT_SCHEMES.has(proto)) {
-        extra = ` ${proto}`;
-      }
+      if (ALLOWED_NATIVE_REDIRECT_SCHEMES.has(proto)) extra = ` ${proto}`;
     } catch {
       /* ignore */
     }
@@ -179,7 +163,7 @@ export function buildAuthorizeFormActionCsp(redirectUri?: string): string {
 }
 
 export function isAllLoopbackRedirects(redirectUris?: readonly string[]): boolean {
-  if (!redirectUris || redirectUris.length === 0) return false;
+  if (!redirectUris?.length) return false;
   return redirectUris.every(uri => {
     try {
       return isLoopbackHttpUrl(new URL(uri));
@@ -205,16 +189,15 @@ export function isSecureCookieRequest(req: Request, production: boolean): boolea
   return production || req.protocol === 'https' || req.headers['x-forwarded-proto'] === 'https';
 }
 
-function writeOAuthTxCookie(
+function writeConsentCookie(
   res: Response,
-  cookieName: string,
   transactionId: string,
   value: string,
   maxAgeSeconds: number,
   secure: boolean,
 ): void {
   const parts = [
-    `${cookieName}=${value}`,
+    `${OAUTH_CONSENT_SESSION_COOKIE}=${value}`,
     `Path=/oauth/authorize/${encodeURIComponent(transactionId)}`,
     'HttpOnly',
     'SameSite=Lax',
@@ -224,30 +207,17 @@ function writeOAuthTxCookie(
   res.append('Set-Cookie', parts.join('; '));
 }
 
-export function setUpgradeConfirmCookie(
-  res: Response,
-  transactionId: string,
-  browserNonce: string,
-  secure: boolean,
-): void {
-  writeOAuthTxCookie(res, OAUTH_UPGRADE_CONFIRM_COOKIE, transactionId, encodeURIComponent(browserNonce), 600, secure);
-}
-
-export function clearUpgradeConfirmCookie(res: Response, transactionId: string, secure: boolean): void {
-  writeOAuthTxCookie(res, OAUTH_UPGRADE_CONFIRM_COOKIE, transactionId, '', 0, secure);
-}
-
 export function setConsentSessionCookie(
   res: Response,
   transactionId: string,
   browserNonce: string,
   secure: boolean,
 ): void {
-  writeOAuthTxCookie(res, OAUTH_CONSENT_SESSION_COOKIE, transactionId, encodeURIComponent(browserNonce), 600, secure);
+  writeConsentCookie(res, transactionId, encodeURIComponent(browserNonce), 600, secure);
 }
 
 export function clearConsentSessionCookie(res: Response, transactionId: string, secure: boolean): void {
-  writeOAuthTxCookie(res, OAUTH_CONSENT_SESSION_COOKIE, transactionId, '', 0, secure);
+  writeConsentCookie(res, transactionId, '', 0, secure);
 }
 
 export function sendOAuthHtmlError(res: Response, status: number, params: { title: string; message: string }) {
@@ -269,10 +239,9 @@ function formatInsufficientScopeWwwAuthenticate(
     .slice(0, 240);
   const scopeAttr = safeScope ? `, scope="${safeScope}"` : '';
   const descAttr = safeDesc ? `, error_description="${safeDesc}"` : '';
-  if (order === 'openai') {
-    return `Bearer resource_metadata="${metaUrl}", error="insufficient_scope"${scopeAttr}${descAttr}`;
-  }
-  return `Bearer error="insufficient_scope"${scopeAttr}, resource_metadata="${metaUrl}"${descAttr}`;
+  return order === 'openai'
+    ? `Bearer resource_metadata="${metaUrl}", error="insufficient_scope"${scopeAttr}${descAttr}`
+    : `Bearer error="insufficient_scope"${scopeAttr}, resource_metadata="${metaUrl}"${descAttr}`;
 }
 
 export function buildChatGptInsufficientScopeReply(
@@ -306,15 +275,6 @@ function setOAuthCorsHeaders(res: Response): void {
   res.setHeader('Access-Control-Allow-Methods', 'GET, POST, OPTIONS');
   res.setHeader('Access-Control-Allow-Headers', 'Content-Type, Authorization, Accept');
   res.setHeader('Access-Control-Max-Age', '600');
-}
-
-function browserWantsJson(req: Request): boolean {
-  return (
-    req.query.format === 'json' ||
-    (typeof req.headers.accept === 'string' &&
-      req.headers.accept.includes('application/json') &&
-      !req.headers.accept.includes('text/html'))
-  );
 }
 
 function createMcpRateLimiter(): (key: string, limit?: number) => void {
@@ -366,9 +326,7 @@ function createMcpCorsAndOriginChecker(
     const reqOrigin = req.headers.origin;
     if (typeof reqOrigin === 'string') {
       res.setHeader('Vary', 'Origin');
-      if (!isAllowedMcpOrigin(reqOrigin, production, customCheck)) {
-        return false;
-      }
+      if (!isAllowedMcpOrigin(reqOrigin, production, customCheck)) return false;
       res.setHeader('Access-Control-Allow-Origin', reqOrigin);
     }
     return true;
@@ -440,7 +398,6 @@ function createMcpJsonMiddleware(
 export interface McpHttpContext {
   checkMcpRateLimit: (key: string, limit?: number) => void;
   setOAuthCorsHeaders: (res: Response) => void;
-  browserWantsJson: (req: Request) => boolean;
   assertBrowserOrigin: (req: Request) => void;
   applyMcpCorsAndCheckOrigin: (req: Request, res: Response) => boolean;
   sendMcpErrorResponse: (
@@ -476,7 +433,6 @@ export function createMcpHttpContext(options: RemoteMcpRouterOptions): McpHttpCo
   return {
     checkMcpRateLimit: createMcpRateLimiter(),
     setOAuthCorsHeaders,
-    browserWantsJson,
     assertBrowserOrigin,
     applyMcpCorsAndCheckOrigin,
     sendMcpErrorResponse: createMcpErrorResponder(applyMcpCorsAndCheckOrigin),

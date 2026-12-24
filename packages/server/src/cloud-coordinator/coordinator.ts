@@ -604,15 +604,8 @@ export class CloudCoordinator implements EnclaveDelegatedSessionBridge, EnclaveD
 
   async adminListMachines() {
     const ledgerRows = this.fleetLedger.listAllMachines();
-    const [liveMachines, liveVolumes] = await Promise.all([
-      this.provisioner.listLiveMachines?.().catch(() => null) ?? Promise.resolve(null),
-      this.provisioner.listLiveVolumes?.().catch(() => null) ?? Promise.resolve(null),
-    ]);
-
+    const liveMachines = (await this.provisioner.listLiveMachines?.().catch(() => null)) ?? null;
     const liveById = new Map((liveMachines ?? []).map(m => [m.id, m]));
-    const volumeByMachineId = new Map(
-      (liveVolumes ?? []).filter(v => v.attachedMachineId).map(v => [v.attachedMachineId!, v]),
-    );
     const matchedLiveIds = new Set<string>();
 
     const entries: Array<{
@@ -633,7 +626,6 @@ export class CloudCoordinator implements EnclaveDelegatedSessionBridge, EnclaveD
     }> = ledgerRows.map(row => {
       const live = liveById.get(row.machineId);
       if (live) matchedLiveIds.add(live.id);
-      const vol = volumeByMachineId.get(row.machineId);
       return {
         machineId: row.machineId,
         volumeId: row.volumeId,
@@ -645,17 +637,16 @@ export class CloudCoordinator implements EnclaveDelegatedSessionBridge, EnclaveD
         activeComputeSeconds: row.activeComputeSeconds,
         activeHours: row.activeHours,
         updatedAt: row.updatedAt,
-        volumeSizeGb: vol?.sizeGb ?? WORKER_MACHINE_SPEC.volumeGb,
+        volumeSizeGb: WORKER_MACHINE_SPEC.volumeGb,
         orphaned: false,
       };
     });
 
     for (const live of liveMachines ?? []) {
       if (matchedLiveIds.has(live.id)) continue;
-      const vol = volumeByMachineId.get(live.id);
       entries.push({
         machineId: live.id,
-        volumeId: live.volumeId ?? vol?.id ?? '',
+        volumeId: live.volumeId ?? '',
         accountId: null,
         region: live.region,
         tier: live.tier ?? 'standard',
@@ -664,7 +655,7 @@ export class CloudCoordinator implements EnclaveDelegatedSessionBridge, EnclaveD
         activeComputeSeconds: 0,
         activeHours: 0,
         updatedAt: live.createdAt ?? this.now(),
-        volumeSizeGb: vol?.sizeGb ?? WORKER_MACHINE_SPEC.volumeGb,
+        volumeSizeGb: WORKER_MACHINE_SPEC.volumeGb,
         orphaned: true,
         ...(live.name ? { name: live.name } : {}),
         ...(live.ownerDidHash ? { ownerDidHash: live.ownerDidHash } : {}),
@@ -673,13 +664,11 @@ export class CloudCoordinator implements EnclaveDelegatedSessionBridge, EnclaveD
 
     return {
       machines: entries,
-      volumes: liveVolumes ?? [],
       controlPlaneConfigured: Boolean(this.provisioner.listLiveMachines),
     };
   }
 
-  async adminDestroyMachine(machineIdOrAccountId: string, options: { deleteVolume?: boolean } = {}) {
-    const deleteVolume = options.deleteVolume ?? true;
+  async adminDestroyMachine(machineIdOrAccountId: string, _options?: { deleteVolume?: boolean }) {
     const match = this.fleetLedger
       .listAllMachines()
       .find(m => m.machineId === machineIdOrAccountId || m.accountId === machineIdOrAccountId);
@@ -687,58 +676,35 @@ export class CloudCoordinator implements EnclaveDelegatedSessionBridge, EnclaveD
     if (match) {
       await this.drainLifecycle(match.accountId);
       const result = this.provisioner.destroyMachine
-        ? await this.provisioner.destroyMachine(match.machineId, {
-            deleteVolumeId: deleteVolume ? match.volumeId : undefined,
-          })
+        ? await this.provisioner.destroyMachine(match.machineId)
         : { machineDestroyed: false, volumeDeleted: false };
       this.fleetLedger.deleteAccountMachine(match.accountId);
       return { machineId: match.machineId, accountId: match.accountId, ...result };
     }
 
-    const live = (await this.provisioner.listLiveMachines?.().catch(() => [])) ?? [];
-    const liveMatch = live.find(m => m.id === machineIdOrAccountId);
     const result = this.provisioner.destroyMachine
-      ? await this.provisioner.destroyMachine(machineIdOrAccountId, {
-          deleteVolumeId: deleteVolume ? liveMatch?.volumeId : undefined,
-        })
+      ? await this.provisioner.destroyMachine(machineIdOrAccountId)
       : { machineDestroyed: false, volumeDeleted: false };
     return { machineId: machineIdOrAccountId, accountId: null, ...result };
   }
 
-  async adminDestroyAllMachines(options: { deleteVolumes?: boolean } = {}) {
-    const deleteVolumes = options.deleteVolumes ?? true;
+  async adminDestroyAllMachines(_options?: { deleteVolumes?: boolean }) {
     const ledgerRows = this.fleetLedger.listAllMachines();
     await this.drainLifecycle();
 
-    const targets = new Map<string, { machineId: string; volumeId?: string }>();
-    for (const row of ledgerRows) {
-      targets.set(row.machineId, { machineId: row.machineId, volumeId: row.volumeId });
-    }
-    const liveMachines = (await this.provisioner.listLiveMachines?.().catch(() => [])) ?? [];
-    for (const m of liveMachines) {
-      const prev = targets.get(m.id);
-      targets.set(m.id, { machineId: m.id, volumeId: m.volumeId ?? prev?.volumeId });
+    const targetIds = new Set<string>(ledgerRows.map(row => row.machineId));
+    for (const m of (await this.provisioner.listLiveMachines?.().catch(() => [])) ?? []) {
+      targetIds.add(m.id);
     }
 
     let destroyedMachines = 0;
     let deletedVolumes = 0;
 
     if (this.provisioner.destroyMachine) {
-      for (const target of targets.values()) {
-        const res = await this.provisioner.destroyMachine(target.machineId, {
-          deleteVolumeId: deleteVolumes ? target.volumeId : undefined,
-        });
+      for (const machineId of targetIds) {
+        const res = await this.provisioner.destroyMachine(machineId);
         if (res.machineDestroyed) destroyedMachines += 1;
         if (res.volumeDeleted) deletedVolumes += 1;
-      }
-    }
-
-    if (deleteVolumes && this.provisioner.listLiveVolumes && this.provisioner.deleteVolume) {
-      const remainingVols = await this.provisioner.listLiveVolumes().catch(() => []);
-      for (const vol of remainingVols) {
-        if (await this.provisioner.deleteVolume(vol.id).catch(() => false)) {
-          deletedVolumes += 1;
-        }
       }
     }
 

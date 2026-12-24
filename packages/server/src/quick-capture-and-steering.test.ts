@@ -393,7 +393,7 @@ test('#6: OpenRouterClient injects mid-flight steering between rounds and emits 
 
 test('#7: CaptureService gates uncertainFields for review and promotes standalone keepOriginalFiles after approval', async () => {
   const mem = makeInMemoryData([BRIAND_PROTOCOL_URI, WORKSPACE_PROTOCOL_URI, BOOKMARKS_URI, FILES_PROTOCOL_URI]);
-  const capture = new CaptureService({ data: mem.exec, inference: makeFakeInference({}) });
+  const capture = new CaptureService({ data: mem.exec });
   const ledger = new BackgroundJobLedger({ path: ':memory:', secret: SECRET });
   try {
     ledger.enqueue({
@@ -465,7 +465,7 @@ test('#7: CaptureService gates uncertainFields for review and promotes standalon
 
 test('#7: CaptureService auto-links bills.bill.document without pre-approval promotion, then promotes on approval', async () => {
   const mem = makeInMemoryData([BRIAND_PROTOCOL_URI, WORKSPACE_PROTOCOL_URI, BILLS_URI, FILES_PROTOCOL_URI]);
-  const capture = new CaptureService({ data: mem.exec, inference: makeFakeInference({}) });
+  const capture = new CaptureService({ data: mem.exec });
   const ledger = new BackgroundJobLedger({ path: ':memory:', secret: SECRET });
   try {
     ledger.enqueue({

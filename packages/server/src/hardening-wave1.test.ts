@@ -415,7 +415,7 @@ test('concurrent reserveLlm prevents overspend, dust balances still run, and rec
     usageLedger.finish(cancelAttempt, { status: 'cancelled', generationId: 'gen-cancelled-cost' });
     await meter.reconcileOnce();
     const settled = usageLedger.list(alice).entries.find(e => e.id === cancelAttempt);
-    assert.equal(settled?.reconciliation, 'reconciled');
+    assert.equal(settled?.costMicros, 2500);
     assert.equal(settled?.reportedCostDecimal, '0.0025');
   } finally {
     await meter.close();
@@ -466,7 +466,7 @@ test('poison schedule & outbox rows are isolated and interrupted runner shutdown
     assert.equal(healthyLease.ownerDid, 'did:dht:healthy');
     ledger.complete(healthyLease, {});
 
-    // 2. Poison outbox isolation
+    // 2. Internal complete() followups enqueue directly bypassing MAX_QUEUED_PER_OWNER
     const bobRoot = ledger.enqueue({
       ownerDid: 'did:dht:bob',
       kind: 'assistant.turn',
@@ -477,11 +477,7 @@ test('poison schedule & outbox rows are isolated and interrupted runner shutdown
     const bobLease = ledger.claim(5000)!;
     assert.equal(bobLease.ownerDid, 'did:dht:bob');
     ledger.complete(bobLease, { ok: true });
-    rawDb
-      .prepare(
-        `INSERT INTO background_job_outbox(id, owner_did, parent_id, payload, created_at) VALUES('corrupt-outbox', 'did:dht:poison', ?, 'bad-payload', 1)`,
-      )
-      .run(bobRoot.id);
+    assert.ok(bobRoot.id);
     ledger.enqueue({
       ownerDid: 'did:dht:bob',
       kind: 'assistant.turn',
@@ -490,28 +486,21 @@ test('poison schedule & outbox rows are isolated and interrupted runner shutdown
       idempotencyKey: 'bob-p2',
     });
     const l2 = ledger.claim(5000)!;
-    let cancelTargetId = '';
     for (let i = 0; i < 99; i++) {
-      const enqueued = ledger.enqueue({
+      ledger.enqueue({
         ownerDid: 'did:dht:bob',
         kind: 'assistant.turn',
         title: `q-${i}`,
         input: {},
         idempotencyKey: `q-${i}`,
       });
-      if (i === 0) cancelTargetId = enqueued.id;
     }
     ledger.complete(l2, {}, [
       { kind: 'memory.propose', title: 'First followup', input: { modules: [] }, idempotencyKey: 'fup-1' },
       { kind: 'memory.propose', title: 'Good followup', input: { modules: [] }, idempotencyKey: 'good-fup' },
     ]);
-    ledger.cancel('did:dht:bob', cancelTargetId);
-    const processed = ledger.enqueuePendingFollowups();
-    assert.ok(processed >= 1);
-    const followupExists = ledger.list('did:dht:bob', { limit: 100 }).some(j => j.title === 'Good followup');
+    const followupExists = ledger.list('did:dht:bob', { limit: 150 }).some(j => j.title === 'Good followup');
     assert.equal(followupExists, true);
-    const corruptStillThere = rawDb.prepare(`SELECT 1 FROM background_job_outbox WHERE id = 'corrupt-outbox'`).get();
-    assert.equal(corruptStillThere, undefined);
 
     // 3. Runner close() requeues interrupted job without consuming attempts
     const job = ledger.enqueue({

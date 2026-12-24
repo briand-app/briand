@@ -12,9 +12,9 @@ export interface UsageUpdate {
   generationId?: string;
   actualModel?: string;
   provider?: string;
-  usage?: unknown;
-  providerStats?: unknown;
-  reportedCostDecimal?: string;
+  inputTokens?: number | null;
+  outputTokens?: number | null;
+  costMicros?: number | null;
   receivedAt?: string;
   httpStatus?: number;
 }
@@ -32,20 +32,11 @@ export interface UsageEntry {
   finishedAt: string | null;
   status: UsageStatus;
   generationId: string | null;
-  duplicateOf: string | null;
-  usage: Record<string, unknown> | null;
-  providerStats: Record<string, unknown> | null;
+  costMicros: number | null;
   reportedCostDecimal: string | null;
-  costSource: 'reported-decimal' | 'reported-number' | null;
   inputTokens: number | null;
   outputTokens: number | null;
-  cachedInputTokens: number | null;
-  nonCachedInputTokens: number | null;
-  reasoningTokens: number | null;
   httpStatus: number | null;
-  reconciliation: 'none' | 'pending' | 'reconciled' | 'unavailable';
-  reconcileAttempts: number;
-  lastReconcileError: string | null;
 }
 export interface UsageRange {
   from?: string;
@@ -60,9 +51,7 @@ export interface UsageTotals {
   attempts: number;
   inputTokens: UsageMetric;
   outputTokens: UsageMetric;
-  cachedInputTokens: UsageMetric;
-  nonCachedInputTokens: UsageMetric;
-  reasoningTokens: UsageMetric;
+  costMicros: number;
   providerReportedCost: UsageMetric;
   statuses: Record<UsageStatus, number>;
 }

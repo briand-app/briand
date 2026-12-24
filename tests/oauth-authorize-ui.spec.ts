@@ -108,7 +108,7 @@ test.beforeAll(async () => {
           displayName: 'Claude',
           verifiedOrigin: 'https://claude.ai',
           redirectUri: 'https://claude.ai/api/mcp/auth_callback',
-          confirmToken: 'tok-pw-1',
+          consentCsrf: 'tok-pw-1',
           existingScopes: ['memory:read', 'module:read', 'offline_access'],
           requestedScopes: ['module:prepare', 'apps:publish'],
           existingMemoryScopes: ['fact', 'preference'],
@@ -197,8 +197,6 @@ test('OAuth authorize screen: calm initial state, presets, advanced drawer, apps
   await expect(page.locator('#access-mode-badge')).toHaveText('Read only');
   await expect(page.locator('[data-preset="readonly"]')).toHaveAttribute('aria-pressed', 'true');
   await expect(page.locator('#access-summary-list')).toContainText('nothing is changed');
-  await expect(page.locator('#scopes-edited-input')).toHaveValue('1');
-  await expect(page.locator('#memory-scopes-edited-input')).toHaveValue('0');
   const readOnlyChecked = await page
     .locator('input[name="approved_scopes"]:checked')
     .evaluateAll(els => els.map(el => (el as HTMLInputElement).value).sort());
@@ -215,7 +213,7 @@ test('OAuth authorize screen: calm initial state, presets, advanced drawer, apps
   await expect(page.locator('input[name="approved_scopes"][value="apps:publish"]')).not.toBeChecked();
 
   await page.locator('input[name="allowed_memory_scopes"][value="decision"]').uncheck();
-  await expect(page.locator('#memory-scopes-edited-input')).toHaveValue('1');
+  await expect(page.locator('input[name="allowed_memory_scopes"][value="decision"]')).not.toBeChecked();
 
   // Relay fallback: polling returns 3 verification symbols -> switches cleanly to stage=symbols
   nextStatus = {
@@ -320,4 +318,29 @@ test('OAuth authorize screen renders cleanly in dark mode and upgrade confirmati
     () => document.documentElement.scrollWidth - document.documentElement.clientWidth,
   );
   expect(overflowUpg).toBeLessThanOrEqual(0);
+});
+
+test('OAuth authorize screen tracks scopes_edited and memory_scopes_edited independently', async ({ page }) => {
+  await page.goto(`${baseUrl}/oauth/authorize`);
+  await expect(page.locator('input[name="scopes_edited"]')).toHaveValue('0');
+  await expect(page.locator('input[name="memory_scopes_edited"]')).toHaveValue('0');
+
+  // Preset edit flips scopes_edited only
+  await page.locator('[data-preset="readonly"]').click();
+  await expect(page.locator('input[name="scopes_edited"]')).toHaveValue('1');
+  await expect(page.locator('input[name="memory_scopes_edited"]')).toHaveValue('0');
+
+  // Scope checkbox edit flips scopes_edited only
+  await page.goto(`${baseUrl}/oauth/authorize`);
+  await page.locator('#advanced-permissions > summary').click();
+  await page.locator('input[name="approved_scopes"][value="apps:publish"]').check();
+  await expect(page.locator('input[name="scopes_edited"]')).toHaveValue('1');
+  await expect(page.locator('input[name="memory_scopes_edited"]')).toHaveValue('0');
+
+  // Memory-category edit flips memory_scopes_edited only
+  await page.goto(`${baseUrl}/oauth/authorize`);
+  await page.locator('#advanced-permissions > summary').click();
+  await page.locator('input[name="allowed_memory_scopes"][value="preference"]').uncheck();
+  await expect(page.locator('input[name="scopes_edited"]')).toHaveValue('0');
+  await expect(page.locator('input[name="memory_scopes_edited"]')).toHaveValue('1');
 });

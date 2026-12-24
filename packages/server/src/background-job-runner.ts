@@ -133,11 +133,6 @@ export class BackgroundJobRunner {
       } catch {
         this.options.onDiagnostic?.({ code: 'BACKGROUND_SCHEDULES_UNAVAILABLE' });
       }
-      try {
-        this.ledger.enqueuePendingFollowups();
-      } catch {
-        this.options.onDiagnostic?.({ code: 'BACKGROUND_OUTBOX_UNAVAILABLE' });
-      }
       const kinds = [...this.handlers.keys()];
       const mainKinds = kinds.filter(
         kind => !APP_JOB_KINDS.includes(kind) && !DREAM_JOB_KINDS.includes(kind) && !ROUTINE_JOB_KINDS.includes(kind),

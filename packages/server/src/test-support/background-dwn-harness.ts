@@ -22,7 +22,6 @@ import { PROTOCOL_CATALOG } from '@briand/shared/protocol-catalog';
 import type { ProtocolBundle } from '@briand/shared/record-schema';
 import { typedProtocol } from '../protocols.js';
 import { DelegatedDwnSessionPool } from '../mcp/stores/index.js';
-import { createDefaultLocalConnectorEntry } from '../mcp/server/index.js';
 
 export const CANONICAL_STOCKS_PROTOCOL_URI = 'https://enbox.id/modules/stock-watchlists/v1';
 
@@ -179,12 +178,6 @@ export async function createBackgroundDwnHarness(options: { startWithoutStock?: 
     ]),
   );
   let hasCustomModule = false;
-  const entry = await createDefaultLocalConnectorEntry({
-    ownerDid: owner.did.uri,
-    clientId: BACKGROUND_CONTEXT_ID,
-    allowedProtocols: allowedModules,
-  });
-  entry.entryId = BACKGROUND_CONTEXT_ID;
   const pool = new DelegatedDwnSessionPool({
     didResolver: harness.agent.did,
     rpcClient: rpc,
@@ -242,7 +235,7 @@ export async function createBackgroundDwnHarness(options: { startWithoutStock?: 
           ),
         },
       });
-      await pool.evictForConnector(owner.did.uri, entry.entryId);
+      await pool.evictForConnector(owner.did.uri, BACKGROUND_CONTEXT_ID);
       generation++;
       if (!allowedModules.includes(module)) allowedModules.push(module);
       const prevReq = approvedRequests.get(module);
@@ -267,7 +260,7 @@ export async function createBackgroundDwnHarness(options: { startWithoutStock?: 
         verifiedRequesterOrigin: 'https://briand.pages.dev',
         request: { appName: 'Background test renewal', permissionRequests: normalizeModuleRequests(requestedModules) },
       });
-      await pool.evictForConnector(owner.did.uri, entry.entryId);
+      await pool.evictForConnector(owner.did.uri, BACKGROUND_CONTEXT_ID);
       generation++;
       sessionPayload = {
         ...sessionPayload,
@@ -278,17 +271,14 @@ export async function createBackgroundDwnHarness(options: { startWithoutStock?: 
       };
     },
     acquire: async () => {
-      const handle = await pool.acquireHandle(entry, {
-        ...sessionPayload,
-        entryId: entry.entryId,
-        clientId: entry.clientId,
+      const handle = await pool.acquireHandle({
+        ownerDid: owner.did.uri,
+        contextId: BACKGROUND_CONTEXT_ID,
         grantGeneration: generation,
         allowedProtocols: allowedModules,
-        allowedMemoryScopes: entry.allowedMemoryScopes,
-        sealedAt: new Date().toISOString(),
-        ...(hasCustomModule
-          ? { delegatedSession: { ...sessionPayload, moduleRequests: [...approvedRequests.values()] } }
-          : {}),
+        session: hasCustomModule
+          ? { ...sessionPayload, moduleRequests: [...approvedRequests.values()] }
+          : sessionPayload,
       });
       return { enbox: handle.enbox, allowedModules };
     },

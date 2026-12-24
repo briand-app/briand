@@ -8,7 +8,7 @@ import type { AppBuildPackage } from '@briand/shared/app-artifacts';
 import { findModule, moduleFingerprintSource } from '@briand/shared/module-directory';
 import { protocolPaths } from '@briand/shared/record-schema';
 import { MicroAppArtifactStore, MicroAppBuildError } from './microapp-artifacts.js';
-import { extractFixtureDisplayTokens } from './microapps/screenshots/snapshot.js';
+import { createScreenshotCollector, extractFixtureDisplayTokens } from './microapps/screenshots/capture.js';
 import {
   captureAppPreviewsWithReport,
   closeWithTimeout,
@@ -18,7 +18,6 @@ import {
   sanitizePreviewScreenshots,
 } from './microapps/screenshots/index.js';
 import { closeDistServer, launchHeadlessChromium, startDistServer } from './microapps/screenshots/browser.js';
-import { createScreenshotCollector } from './microapps/screenshots/views.js';
 
 const TASKS_BUNDLE = findModule('tasks')!.bundle;
 const TASKS_PROTOCOL_URI = TASKS_BUNDLE.definition.module;

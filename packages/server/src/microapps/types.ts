@@ -1,20 +1,15 @@
 import { createHash } from 'node:crypto';
 import type { AppArtifact, AppVerificationSummary, RuntimeModuleBundle } from '@briand/shared/app-artifacts';
 import type { DirectoryModule } from '@briand/shared/module-directory';
-import type {
-  AppBuildInput,
-  PersonalApp,
-  PersonalAppBinding,
-  PersonalAppManifest,
-  PersonalAppVersion,
-} from '@briand/shared/personal-apps';
+import type { AppBuildInput, PersonalApp, PersonalAppBinding, PersonalAppManifest } from '@briand/shared/personal-apps';
 import { isRecord, type ProtocolBundle } from '@briand/shared/record-schema';
 import type { AppBuildTrace, AppCodeAttemptTrace, AppPlanningAttemptTrace } from '@briand/shared/traces';
 import type { AppDataSources } from '../app-data-sources.js';
 import type { JobExecutionContext } from '../background-job-runner.js';
 import type { BackgroundWorkspace } from '../background-workspace.js';
+import { errorOrigin } from '../error-origin.js';
 import type { InferenceTool } from '../inference.js';
-import type { AppDesign, AppWorkflow } from '../microapp-planning.js';
+import type { AppDesign, AppWorkflow } from './planning.js';
 
 export interface AppPublication {
   url: string;
@@ -52,32 +47,6 @@ export interface MutateAppRecordOptions {
   isApplied?: (existing: PersonalApp | undefined) => boolean;
 }
 
-export interface MicroAppStore {
-  readonly workspace: BackgroundWorkspace;
-  readonly options: MicroAppServiceOptions;
-  withAppLock<T>(owner: string, appId: string, fn: () => Promise<T>): Promise<T>;
-  mutateAppRecord<T extends Record<string, unknown>>(
-    owner: string,
-    appId: string,
-    operationId: string,
-    context: JobExecutionContext,
-    merge: (existing: PersonalApp | undefined) => T,
-    options?: MutateAppRecordOptions,
-  ): Promise<T>;
-  mutateAppRecordUnlocked<T extends Record<string, unknown>>(
-    owner: string,
-    appId: string,
-    operationId: string,
-    context: JobExecutionContext,
-    merge: (existing: PersonalApp | undefined) => T,
-    options?: MutateAppRecordOptions,
-  ): Promise<T>;
-  getOwnerApp(owner: string, appId: string, context?: JobExecutionContext): Promise<PersonalApp | undefined>;
-  versions(owner: string, appId: string): Promise<PersonalAppVersion[]>;
-  artifact(owner: string, appId: string, versionId: string): Promise<AppArtifact>;
-  unpublish(owner: string, appId: string, signal?: AbortSignal): Promise<void>;
-}
-
 export interface BuildModels {
   appPlanning: string;
   appCode: string;
@@ -96,12 +65,10 @@ export interface BuildCheckpoint {
     verification?: AppVerificationSummary;
   };
   verification?: AppVerificationSummary;
-  /** Fixes asked of the model after the build check rejected its source (canonical counter). */
+  /** Fixes asked of the model after the build check rejected its source. */
   sourceRepairs?: number;
   /** Fixes asked after a reply that was cut off or was not a source package. */
   formatRepairs?: number;
-  /** Explicit kind of the next scheduled codegen repair attempt. */
-  nextRepairKind?: 'source' | 'format' | 'truncated';
   /** True when the last codegen reply ended with finishReason === 'length' so truncation recovery takes precedence. */
   lastCodeTruncated?: boolean;
   /** Set when a budget ran out, so the owner's retry starts a fresh round from the last candidate. */
@@ -112,19 +79,14 @@ export interface BuildCheckpoint {
   previous?: PersonalApp;
   answersSeen?: number;
   planningFailures?: number;
-  /** Separate counter for truncated planning outputs (`finishReason === 'length'`) so truncations do not starve semantic plan repairs. */
+  /** Separate counter for truncated planning outputs (`finishReason === 'length'`). */
   planningTruncations?: number;
-  /** Mid-flight user steering notes consumed during this app build. */
   appliedSteerings?: Array<{ id: string; text: string; createdAt: string; appliedAt: string }>;
-  /** Number of steering-triggered rebuild passes after a verified candidate. */
   steeringPasses?: number;
-  /** Pinned UTC calendar date (YYYY-MM-DD) shared across planning, generation, fixtures, and remote builds even across UTC midnight. */
   fixtureDate?: string;
-  /** A plan waiting on the owner's consent to share fields; reused once they allow it. */
   pendingPlan?: { description: Record<string, unknown>; keys: string[] };
   planningDiagnostics?: string;
   startedAt?: string;
-  /** Deterministic timestamp persisted once the build enters saving_app so lost-ack retries never change payload digest. */
   readyAt?: string;
   planningAttempts?: AppPlanningAttemptTrace[];
   codeAttempts?: AppCodeAttemptTrace[];
@@ -161,9 +123,6 @@ export interface BuildRuntimeContext {
 
 export const MAX_SOURCE_REPAIRS = 3;
 export const MAX_FORMAT_REPAIRS = 2;
-
-// Budget every planning and codegen call against the parent 720 s build execution
-// deadline, reserving enough time for compilation, Playwright verification, and DWN persistence.
 export const BUILD_FINALIZE_RESERVE_MS = 90_000;
 export const MIN_LLM_BUDGET_MS = 20_000;
 export const HIGH_REASONING_MIN_BUDGET_MS = 120_000;
@@ -177,6 +136,24 @@ const INFRA_BUILD_CODES = new Set([
 ]);
 
 export const hash = (value: string) => createHash('sha256').update(value).digest('hex');
+
+export function stripUndefined<T extends object>(obj: T): T {
+  return Object.fromEntries(Object.entries(obj).filter(([, value]) => value !== undefined)) as T;
+}
+
+export function traceError(
+  error: unknown,
+  fallbackMessage: string,
+  fallbackCode?: string,
+): { code?: string; message: string; at?: string } {
+  const code =
+    typeof (error as { code?: unknown })?.code === 'string' ? (error as { code: string }).code : fallbackCode;
+  return stripUndefined({
+    code,
+    message: error instanceof Error ? error.message.slice(0, 500) : fallbackMessage,
+    at: errorOrigin(error),
+  });
+}
 
 export function trimDescription(text: string, max = 300): string {
   const cleaned = text.trim().replace(/\s+/g, ' ');
@@ -204,36 +181,6 @@ export function isInfraBuildFailure(error: unknown): boolean {
   return status !== undefined && status >= 500 && status <= 599 && code !== 'APP_ARTIFACT_CORRUPT';
 }
 
-/** Attaches bounded schema snapshots ONLY onto DWN-persisted PersonalApp/PersonalAppVersion manifests for upgrade checks (Plan 18). */
-export function manifestWithSchemaSnapshots(
-  manifest: PersonalAppManifest,
-  bundles: readonly ProtocolBundle[],
-): PersonalAppManifest {
-  const byUri = new Map(bundles.map(b => [b.definition.module, b]));
-  let remainingBudget = 128_000;
-  return {
-    ...manifest,
-    bindings: manifest.bindings.map(binding => {
-      const { schemaSnapshot: _existing, ...clean } = binding;
-      const bundle = byUri.get(binding.module);
-      if (!bundle) return clean;
-      const snapshot = { definition: bundle.definition, schemas: bundle.schemas };
-      const size = Buffer.byteLength(JSON.stringify(snapshot), 'utf8');
-      if (size > 65_536 || size > remainingBudget) return clean;
-      remainingBudget -= size;
-      return { ...clean, schemaSnapshot: snapshot };
-    }),
-  };
-}
-
-/** Removes internal build-time schema snapshots before serializing a manifest into prompts or portable artifacts. */
-export function portableManifest(manifest: PersonalAppManifest): PersonalAppManifest {
-  return {
-    ...manifest,
-    bindings: manifest.bindings.map(({ schemaSnapshot: _snapshot, ...binding }) => binding),
-  };
-}
-
 export function sourceExample(value: unknown, depth = 0): unknown {
   if (depth > 12) return null;
   if (Array.isArray(value)) return value.slice(0, 3).map(item => sourceExample(item, depth + 1));
@@ -254,10 +201,6 @@ export function extractRequiredWrites(
       use.operation === 'read' ? [] : [{ module: use.module, path: use.path, operation: use.operation }],
     ),
   );
-}
-
-export function sourceRepairCount(state: BuildCheckpoint): number {
-  return state.sourceRepairs ?? 0;
 }
 
 export function resetBuildCheckpointPlan(
@@ -282,7 +225,6 @@ export function resetBuildCheckpointPlan(
   state.repairDiagnostics = undefined;
   state.sourceRepairs = 0;
   state.formatRepairs = 0;
-  state.nextRepairKind = undefined;
   state.lastCodeTruncated = false;
   state.planningFailures = 0;
   if (options.resetPlanningTruncations) state.planningTruncations = 0;

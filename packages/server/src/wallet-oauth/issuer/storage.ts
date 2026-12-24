@@ -1,11 +1,10 @@
 import type { DatabaseSync, StatementSync } from 'node:sqlite';
-import { secureSqliteFiles } from '../../sqlite.js';
+import { runSqliteTx, secureSqliteFiles } from '../../sqlite.js';
 
 export class OAuthIssuerStorage {
   readonly db: DatabaseSync;
   private readonly dbPath?: string;
   private readonly ownsDb: boolean;
-  private inSyncTx = false;
 
   readonly selectIssuerKeyStmt: StatementSync;
   readonly upsertIssuerKeyStmt: StatementSync;
@@ -87,9 +86,7 @@ export class OAuthIssuerStorage {
       CREATE INDEX IF NOT EXISTS idx_oauth_revoked_jti_exp ON oauth_revoked_jti(expires_at);
     `);
 
-    if (this.dbPath) {
-      secureSqliteFiles(this.dbPath);
-    }
+    if (this.dbPath) secureSqliteFiles(this.dbPath);
 
     this.selectIssuerKeyStmt = this.db.prepare(
       `SELECT kid, public_jwk_json, sealed_key FROM oauth_issuer_keys WHERE singleton = 1`,
@@ -153,31 +150,11 @@ export class OAuthIssuerStorage {
   }
 
   runImmediate<T>(fn: () => T): T {
-    if (this.inSyncTx) {
-      return fn();
-    }
-    this.db.exec('BEGIN IMMEDIATE');
-    this.inSyncTx = true;
-    try {
-      const result = fn();
-      if (this.dbPath) secureSqliteFiles(this.dbPath);
-      this.db.exec('COMMIT');
-      return result;
-    } catch (err) {
-      try {
-        this.db.exec('ROLLBACK');
-      } catch {
-        // Ignore if already rolled back
-      }
-      throw err;
-    } finally {
-      this.inSyncTx = false;
-    }
+    return runSqliteTx(this.db, fn, this.dbPath);
   }
 
   isGrantFamilyRevoked(grantFamilyId: string): boolean {
-    if (!grantFamilyId) return false;
-    return Boolean(this.selectRevokedFamilyStmt.get(grantFamilyId));
+    return Boolean(grantFamilyId && this.selectRevokedFamilyStmt.get(grantFamilyId));
   }
 
   pruneStaleRevokedFamilies(nowMs: number): void {

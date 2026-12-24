@@ -13,10 +13,8 @@ const totals: UsageTotals = {
   attempts: 2,
   inputTokens: metric('120'),
   outputTokens: metric('30'),
-  cachedInputTokens: metric('80'),
-  nonCachedInputTokens: metric('40'),
-  reasoningTokens: metric('12'),
-  providerReportedCost: metric('0.000000123456789'),
+  costMicros: 123,
+  providerReportedCost: metric('0.000123'),
   statuses: { completed: 1, unknown: 1, pending: 0, failed: 0, cancelled: 0 },
 };
 const entry: UsageEntry = {
@@ -33,24 +31,11 @@ const entry: UsageEntry = {
   finishedAt: time,
   status: 'completed',
   generationId: 'generation-a',
-  duplicateOf: null,
-  usage: {
-    prompt_tokens: 120,
-    completion_tokens: 30,
-    prompt_tokens_details: { cached_tokens: 80, cache_write_tokens: 8 },
-  },
-  providerStats: { provider_name: 'Groq', generation_time: 300, native_finish_reason: 'stop' },
-  reportedCostDecimal: '0.000000123456789',
-  costSource: 'reported-decimal',
+  costMicros: 123,
+  reportedCostDecimal: '0.000123',
   inputTokens: 120,
   outputTokens: 30,
-  cachedInputTokens: 80,
-  nonCachedInputTokens: 40,
-  reasoningTokens: 12,
   httpStatus: 200,
-  reconciliation: 'reconciled',
-  reconcileAttempts: 0,
-  lastReconcileError: null,
 };
 async function fixture(page: Page, mismatched = false) {
   await mockBrowserData(page);
@@ -71,14 +56,10 @@ async function fixture(page: Page, mismatched = false) {
                 generationId: null,
                 status: 'unknown' as const,
                 actualModel: null,
-                usage: null,
-                providerStats: null,
+                costMicros: null,
                 reportedCostDecimal: null,
                 inputTokens: null,
                 outputTokens: null,
-                cachedInputTokens: null,
-                nonCachedInputTokens: null,
-                reasoningTokens: null,
               }
             : entry;
           const result: UsageResponse = {

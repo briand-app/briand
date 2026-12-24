@@ -88,25 +88,10 @@ describe('CloudflareContainerProvisioner', () => {
           ],
         });
       }
-      if (method === 'GET' && url.pathname === '/volumes') {
-        return Response.json({
-          volumes: volumeExists
-            ? [
-                {
-                  id: volumeId,
-                  name: ownerHash.slice(0, 16),
-                  region: 'cloudflare',
-                  sizeGb: 2,
-                  state: 'created',
-                  attachedMachineId: machineId,
-                },
-              ]
-            : [],
-        });
-      }
       if (method === 'DELETE' && url.pathname === `/machines/${machineId}`) {
-        volumeExists = url.searchParams.get('deleteVolume') !== '1';
-        return Response.json({ machineDestroyed: true, volumeDeleted: !volumeExists });
+        assert.equal(url.searchParams.get('deleteVolume'), '1');
+        volumeExists = false;
+        return Response.json({ machineDestroyed: true, volumeDeleted: true });
       }
       return new Response('Not found', { status: 404 });
     };
@@ -153,11 +138,10 @@ describe('CloudflareContainerProvisioner', () => {
 
     const machines = await provisioner.listLiveMachines();
     assert.equal(machines.length, 1);
-    const volumes = await provisioner.listLiveVolumes();
-    assert.equal(volumes.length, 1);
 
-    const destroyed = await provisioner.destroyMachine(machineId, { deleteVolumeId: volumeId });
+    const destroyed = await provisioner.destroyMachine(machineId);
     assert.deepEqual(destroyed, { machineDestroyed: true, volumeDeleted: true });
+    assert.equal(volumeExists, false);
     assert.ok(calls.includes(`POST /proxy/${ownerHash}/internal/worker/prepare-suspend`));
   });
 });

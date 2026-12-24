@@ -47,14 +47,7 @@ export async function listOwnerApps(
         });
       }
     }
-    const cleanApp: PersonalApp = {
-      ...app,
-      manifest: {
-        ...app.manifest,
-        bindings: app.manifest.bindings.map(({ schemaSnapshot: _snapshot, ...binding }) => binding),
-      },
-    };
-    return updates.length ? { ...cleanApp, schemaUpdates: updates } : cleanApp;
+    return updates.length ? { ...app, schemaUpdates: updates } : app;
   });
   return {
     apps: enrichedApps,

@@ -4,7 +4,6 @@ import {
   WORKER_MACHINE_SPEC,
   type EnsureMachineInput,
   type LiveMachineInfo,
-  type LiveVolumeInfo,
   type MachineProvisioner,
   type ProvisionedMachine,
   type SuspendMachineOptions,
@@ -255,54 +254,23 @@ export class CloudflareContainerProvisioner implements MachineProvisioner {
     return Array.isArray(raw) ? raw : Array.isArray(raw.machines) ? raw.machines : [];
   }
 
-  async listLiveVolumes(): Promise<LiveVolumeInfo[]> {
-    const res = await this.fetchImpl(`${this.controlUrl}/volumes`, {
-      method: 'GET',
-      signal: AbortSignal.timeout(15_000),
+  async destroyMachine(machineId: string): Promise<{ machineDestroyed: boolean; volumeDeleted: boolean }> {
+    const res = await this.fetchImpl(`${this.controlUrl}/machines/${encodeURIComponent(machineId)}?deleteVolume=1`, {
+      method: 'DELETE',
+      signal: AbortSignal.timeout(20_000),
     });
-    if (!res.ok) {
-      await res.body?.cancel();
-      throw new Error(`Cloudflare worker snapshot list failed (${res.status}).`);
-    }
-    const raw = (await res.json()) as { volumes?: LiveVolumeInfo[] } | LiveVolumeInfo[];
-    return Array.isArray(raw) ? raw : Array.isArray(raw.volumes) ? raw.volumes : [];
-  }
-
-  async destroyMachine(
-    machineId: string,
-    options?: { deleteVolumeId?: string },
-  ): Promise<{ machineDestroyed: boolean; volumeDeleted: boolean }> {
-    const deleteVol = options?.deleteVolumeId ? '1' : '0';
-    const res = await this.fetchImpl(
-      `${this.controlUrl}/machines/${encodeURIComponent(machineId)}?deleteVolume=${deleteVol}`,
-      { method: 'DELETE', signal: AbortSignal.timeout(20_000) },
-    );
     if (!res.ok && res.status !== 404) {
       await res.body?.cancel();
       throw new Error(`Cloudflare worker container destroy failed (${res.status}).`);
     }
     if (res.status === 404) {
       await res.body?.cancel();
-      const volumeDeleted = options?.deleteVolumeId ? await this.deleteVolume(options.deleteVolumeId) : false;
-      return { machineDestroyed: false, volumeDeleted };
+      return { machineDestroyed: false, volumeDeleted: false };
     }
     const json = (await res.json()) as { machineDestroyed?: boolean; volumeDeleted?: boolean };
-    let volumeDeleted = Boolean(json.volumeDeleted);
-    if (!volumeDeleted && options?.deleteVolumeId) {
-      volumeDeleted = await this.deleteVolume(options.deleteVolumeId);
-    }
     return {
       machineDestroyed: json.machineDestroyed ?? true,
-      volumeDeleted,
+      volumeDeleted: Boolean(json.volumeDeleted),
     };
-  }
-
-  async deleteVolume(volumeId: string): Promise<boolean> {
-    const res = await this.fetchImpl(`${this.controlUrl}/volumes/${encodeURIComponent(volumeId)}`, {
-      method: 'DELETE',
-      signal: AbortSignal.timeout(15_000),
-    });
-    await res.body?.cancel();
-    return res.ok;
   }
 }

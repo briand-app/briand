@@ -1,9 +1,11 @@
+import { createHash } from 'node:crypto';
 import { existsSync } from 'node:fs';
 import { readFile } from 'node:fs/promises';
 import { createServer, type Server } from 'node:http';
 import type { AddressInfo } from 'node:net';
 import { extname, resolve, sep } from 'node:path';
-import { chromium, type Browser, type Page } from 'playwright-core';
+import { chromium, type Browser, type BrowserContext, type Page, type Route } from 'playwright-core';
+import { SAMPLE_DEMO_GEO_POINTS, utcDateString } from '../../microapp-fixtures.js';
 
 const CHROMIUM_ARGS = [
   '--no-sandbox',
@@ -27,11 +29,139 @@ const MIME_BY_EXT: Record<string, string> = {
   '.png': 'image/png',
 };
 
+const OFFLINE_TILE_SVG =
+  '<svg xmlns="http://www.w3.org/2000/svg" width="256" height="256"><rect width="256" height="256" fill="#f2efe8"/><path d="M0 92H256M96 0V256" stroke="#fff" stroke-width="6"/><path d="M0 150Q128 135 256 145" stroke="#bad4ea" stroke-width="12" fill="none"/></svg>';
+
+const MAP_TILE_HOST_RE =
+  /(?:^|\.)(?:arcgisonline\.com|tile\.openstreetmap\.(?:org|fr|de)|tile\.opentopomap\.org)|\.tile\./i;
+const MAP_TILE_PATH_RE = /\/MapServer\/tile\/\d+\/\d+\/\d+$|\/\d+\/\d+\/\d+(?:@\d+x)?\.(?:png|jpe?g|webp)$/i;
+const isMapTileRequest = (parsed: URL): boolean =>
+  MAP_TILE_HOST_RE.test(parsed.hostname) || MAP_TILE_PATH_RE.test(parsed.pathname);
+
+function pickDemoGeoPoints(query: string) {
+  const hash = createHash('sha256')
+    .update(query.trim().toLowerCase() || 'default')
+    .digest();
+  const offset = hash[0]! % SAMPLE_DEMO_GEO_POINTS.length;
+  return Array.from({ length: 3 }, (_, i) => SAMPLE_DEMO_GEO_POINTS[(offset + i) % SAMPLE_DEMO_GEO_POINTS.length]!);
+}
+
+const OFFLINE_JSON_MOCKS: Record<string, (url: URL) => unknown> = {
+  'geocode.arcgis.com': url => ({
+    spatialReference: { wkid: 4326, latestWkid: 4326 },
+    candidates: pickDemoGeoPoints(url.searchParams.get('SingleLine') ?? url.searchParams.get('singleLine') ?? '').map(
+      p => ({
+        address: `${p.name}, ${p.city}, ${p.state}`,
+        location: { x: p.lon, y: p.lat },
+        score: 100,
+      }),
+    ),
+  }),
+  'photon.komoot.io': url => ({
+    type: 'FeatureCollection',
+    features: pickDemoGeoPoints(url.searchParams.get('q') ?? '').map(p => ({
+      type: 'Feature',
+      geometry: { type: 'Point', coordinates: [p.lon, p.lat] },
+      properties: { name: p.name, city: p.city, state: p.state, country: p.country },
+    })),
+  }),
+  'geocoding-api.open-meteo.com': url => {
+    const pt = pickDemoGeoPoints(url.searchParams.get('name') ?? '')[0]!;
+    return {
+      results: [
+        {
+          name: pt.city,
+          latitude: pt.lat,
+          longitude: pt.lon,
+          country: pt.country,
+          country_code: 'US',
+          admin1: pt.state,
+          timezone: 'America/New_York',
+        },
+      ],
+    };
+  },
+  'api.open-meteo.com': () => ({
+    latitude: 25.77,
+    longitude: -80.19,
+    timezone: 'America/New_York',
+    current: { temperature_2m: 25.2, weather_code: 1, wind_speed_10m: 9.2 },
+    daily: {
+      time: Array.from({ length: 7 }, (_, i) => utcDateString(i)),
+      temperature_2m_max: [27.4, 28.1, 26.8, 27.0, 26.5, 27.9, 28.3],
+      temperature_2m_min: [19.9, 20.3, 19.1, 19.5, 19.2, 20.0, 20.4],
+      weather_code: [1, 2, 0, 1, 2, 1, 0],
+    },
+  }),
+  'api.frankfurter.dev': () => ({
+    amount: 1,
+    base: 'USD',
+    date: utcDateString(0),
+    rates: { EUR: 0.92, GBP: 0.79, JPY: 152.4, CAD: 1.39 },
+  }),
+};
+
+export interface ExternalRequestTracker {
+  countsByUrl: Map<string, number>;
+  totalNonTileApiRequests: number;
+}
+
+async function fulfillOfflineRoute(route: Route, parsed: URL): Promise<void> {
+  const cors = { 'Access-Control-Allow-Origin': '*' };
+  if (isMapTileRequest(parsed)) {
+    await route.fulfill({
+      status: 200,
+      contentType: 'image/svg+xml',
+      headers: { ...cors, 'Cache-Control': 'public, max-age=3600' },
+      body: OFFLINE_TILE_SVG,
+    });
+    return;
+  }
+  const mock = OFFLINE_JSON_MOCKS[parsed.hostname.toLowerCase()];
+  if (mock) {
+    await route.fulfill({
+      status: 200,
+      contentType: 'application/json',
+      headers: cors,
+      body: JSON.stringify(mock(parsed)),
+    });
+    return;
+  }
+  await route.abort();
+}
+
+export async function attachOfflineRoutes(
+  context: BrowserContext,
+  baseUrl: string,
+  tracker: ExternalRequestTracker,
+): Promise<void> {
+  const localOrigin = new URL(baseUrl).origin;
+  await context.route(
+    url => url.protocol === 'https:' || (url.protocol === 'http:' && url.origin !== localOrigin),
+    route => {
+      let parsed: URL;
+      try {
+        parsed = new URL(route.request().url());
+      } catch {
+        void route.abort();
+        return;
+      }
+      if (!isMapTileRequest(parsed)) {
+        const key = `${parsed.origin}${parsed.pathname}${parsed.search}`.slice(0, 300);
+        tracker.totalNonTileApiRequests += 1;
+        tracker.countsByUrl.set(key, (tracker.countsByUrl.get(key) ?? 0) + 1);
+      }
+      if (parsed.protocol === 'https:') void fulfillOfflineRoute(route, parsed);
+      else void route.abort();
+    },
+  );
+}
+
 /** Runs an async cleanup step with a hard upper bound so hung browser/socket teardowns never wedge CI or builders. */
 export async function closeWithTimeout(task: () => Promise<unknown>, timeoutMs: number): Promise<boolean> {
   let handle: ReturnType<typeof setTimeout> | undefined;
   try {
-    const settled = await Promise.race([
+    return await Promise.race([
       Promise.resolve()
         .then(task)
         .then(
@@ -43,7 +173,6 @@ export async function closeWithTimeout(task: () => Promise<unknown>, timeoutMs: 
         handle.unref?.();
       }),
     ]);
-    return settled;
   } finally {
     if (handle) clearTimeout(handle);
   }
@@ -57,100 +186,66 @@ export async function forceCloseBrowser(browser: Browser, graceMs: number): Prom
         process?: () => { exitCode?: number | null; signalCode?: string | null; kill?: (sig: string) => void } | null;
       }
     ).process?.();
-    const stillAlive = proc != null && proc.exitCode === null && proc.signalCode === null;
-    if (!closed || stillAlive) {
-      proc?.kill?.('SIGKILL');
-    }
+    if (!closed || (proc != null && proc.exitCode === null && proc.signalCode === null)) proc?.kill?.('SIGKILL');
   } catch {
     // Process may have already exited.
   }
 }
 
-function resolveChromiumExecutable(): string | undefined {
-  const candidates = [
+export async function launchHeadlessChromium(timeoutMs: number, isTimedOut: () => boolean): Promise<Browser> {
+  const executablePath = [
     process.env.ENBOX_SCREENSHOT_CHROMIUM?.trim(),
     '/usr/bin/chromium',
     '/usr/bin/chromium-browser',
-  ].filter((value): value is string => Boolean(value));
-
-  for (const candidate of candidates) {
-    if (existsSync(candidate)) return candidate;
-  }
-  return undefined;
-}
-
-export async function launchHeadlessChromium(timeoutMs: number, isTimedOut: () => boolean): Promise<Browser> {
-  const executablePath = resolveChromiumExecutable();
+  ].find((value): value is string => Boolean(value) && existsSync(value!));
   const launchStarted = Date.now();
-  const launchBrowser = () => {
-    const remaining = Math.max(5_000, timeoutMs - (Date.now() - launchStarted));
-    return chromium.launch({
+  const launchBrowser = () =>
+    chromium.launch({
       headless: true,
-      timeout: Math.min(45_000, remaining),
+      timeout: Math.min(45_000, Math.max(5_000, timeoutMs - (Date.now() - launchStarted))),
       ...(executablePath ? { executablePath } : {}),
       args: CHROMIUM_ARGS,
     });
-  };
   try {
     return await launchBrowser();
   } catch (launchError) {
     const launchMsg = launchError instanceof Error ? launchError.message : String(launchError);
-    const remaining = timeoutMs - (Date.now() - launchStarted);
-    if (!isTimedOut() && /Timeout \d+ms exceeded/i.test(launchMsg) && remaining >= 15_000) {
+    if (
+      !isTimedOut() &&
+      /Timeout \d+ms exceeded/i.test(launchMsg) &&
+      timeoutMs - (Date.now() - launchStarted) >= 15_000
+    ) {
       return await launchBrowser();
     }
     throw launchError;
   }
 }
 
-interface DistHeaderRule {
-  pattern: string;
-  headers: Record<string, string>;
-}
-
-function parseDistHeaders(raw: string): DistHeaderRule[] {
-  const rules: DistHeaderRule[] = [];
-  let current: DistHeaderRule | undefined;
-  for (const rawLine of raw.split(/\r?\n/)) {
-    const trimmed = rawLine.trim();
+function parseDistHeaders(raw: string): Record<string, string> {
+  const headers: Record<string, string> = {};
+  let inWildcard = false;
+  for (const line of raw.split(/\r?\n/)) {
+    const trimmed = line.trim();
     if (!trimmed || trimmed.startsWith('#')) continue;
-    if (!/^\s/.test(rawLine)) {
-      current = { pattern: trimmed, headers: {} };
-      rules.push(current);
+    if (!/^\s/.test(line)) {
+      inWildcard = trimmed === '/*' || trimmed === '*';
       continue;
     }
-    if (!current) continue;
-    const colon = trimmed.indexOf(':');
-    if (colon <= 0) continue;
-    const name = trimmed.slice(0, colon).trim();
-    const value = trimmed.slice(colon + 1).trim();
-    if (name && value) current.headers[name] = value;
+    const colon = inWildcard ? trimmed.indexOf(':') : -1;
+    if (colon > 0) headers[trimmed.slice(0, colon).trim()] = trimmed.slice(colon + 1).trim();
   }
-  return rules;
-}
-
-function matchesHeaderPattern(pattern: string, pathname: string): boolean {
-  if (pattern === '/*' || pattern === '*') return true;
-  if (pattern.endsWith('/*')) {
-    return pathname.startsWith(pattern.slice(0, -1));
-  }
-  return pathname === pattern;
+  return headers;
 }
 
 export async function startDistServer(distDir: string): Promise<{ server: Server; baseUrl: string }> {
   const root = resolve(distDir);
-  let headerRules: DistHeaderRule[] = [];
-  try {
-    const rawHeaders = await readFile(resolve(root, '_headers'), 'utf8');
-    headerRules = parseDistHeaders(rawHeaders);
-  } catch {
-    // Gracefully omit custom headers when dist/_headers does not exist.
-  }
+  const extraHeaders = await readFile(resolve(root, '_headers'), 'utf8')
+    .then(parseDistHeaders)
+    .catch(() => ({}));
 
   const server = createServer(async (req, res) => {
     try {
-      const reqUrl = new URL(req.url ?? '/', 'http://127.0.0.1');
-      const rawPathname = decodeURIComponent(reqUrl.pathname);
+      const rawPathname = decodeURIComponent(new URL(req.url ?? '/', 'http://127.0.0.1').pathname);
       const pathname = rawPathname === '/' ? '/index.html' : rawPathname;
       const targetPath = resolve(root, `.${pathname}`);
       if (pathname === '/_headers' || (targetPath !== root && !targetPath.startsWith(`${root}${sep}`))) {
@@ -159,16 +254,9 @@ export async function startDistServer(distDir: string): Promise<{ server: Server
         return;
       }
       const data = await readFile(targetPath);
-      const contentType = MIME_BY_EXT[extname(targetPath).toLowerCase()] ?? 'application/octet-stream';
-      const extraHeaders: Record<string, string> = {};
-      for (const rule of headerRules) {
-        if (matchesHeaderPattern(rule.pattern, rawPathname) || matchesHeaderPattern(rule.pattern, pathname)) {
-          Object.assign(extraHeaders, rule.headers);
-        }
-      }
       res.writeHead(200, {
         ...extraHeaders,
-        'Content-Type': contentType,
+        'Content-Type': MIME_BY_EXT[extname(targetPath).toLowerCase()] ?? 'application/octet-stream',
         'Cache-Control': 'no-store',
         Connection: 'close',
       });
@@ -187,8 +275,7 @@ export async function startDistServer(distDir: string): Promise<{ server: Server
     });
   });
 
-  const addr = server.address() as AddressInfo;
-  return { server, baseUrl: `http://127.0.0.1:${addr.port}` };
+  return { server, baseUrl: `http://127.0.0.1:${(server.address() as AddressInfo).port}` };
 }
 
 export async function closeDistServer(server: Server): Promise<void> {
@@ -217,8 +304,7 @@ export async function waitForAppSettled(page: Page, settleMs = 550): Promise<voi
         const app = document.getElementById('app');
         if (app && !app.hidden && (app.children.length > 0 || (app.textContent?.trim().length ?? 0) > 0)) return true;
         const welcome = document.getElementById('runtime-welcome');
-        if (welcome && !welcome.hidden && (welcome.textContent?.trim().length ?? 0) > 0) return true;
-        return false;
+        return Boolean(welcome && !welcome.hidden && (welcome.textContent?.trim().length ?? 0) > 0);
       },
       { timeout: 15_000 },
     )

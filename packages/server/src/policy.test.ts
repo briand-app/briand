@@ -992,7 +992,7 @@ test('Batch 1 security: rejected tool rawToolArgs are redacted, output check scr
     passRecorded: false,
     status: 'completed',
   });
-  const compactRun = buildCompactRunRecord(fullTrace, { id: 'rec-1', chunked: false });
+  const compactRun = buildCompactRunRecord(fullTrace, { id: 'rec-1' });
   for (const target of [passFields, fullTrace, compactRun]) {
     const s = JSON.stringify(target);
     assert.ok(

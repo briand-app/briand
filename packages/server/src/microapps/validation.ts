@@ -7,7 +7,7 @@ import { JobExecutionError } from '../background-job-runner.js';
 export const appIdPattern = /^[a-z0-9][a-z0-9-]{8,79}$/;
 const versionIdPattern = /^v-[a-f0-9]{40}$/;
 
-const REVISION_ACCESS_MODES = new Set<AppRevisionAccess>(['keep', 'allow-added', 'automatic', 'read-only']);
+const REVISION_ACCESS_MODES = new Set<AppRevisionAccess>(['keep', 'read-only']);
 
 /** The source a generation returned: two fenced blocks (tsx, then css), or the JSON object
  * {"tsx","css"} that earlier prompts asked for. A fence left inside either string is removed. */

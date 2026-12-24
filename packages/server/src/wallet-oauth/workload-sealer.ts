@@ -43,18 +43,10 @@ export interface SealedDelegatePayload {
   grantGeneration: number;
   allowedProtocols: string[];
   allowedMemoryScopes: string[];
-  delegatedGrant?: Record<string, unknown>;
-  delegateGrant?: Record<string, unknown>;
-  providerDid?: string;
-  delegatePortableDid?: PortableDid;
-  delegateGrants?: EnboxConnectGrant[];
-  sessionRevocations?: SessionRevocationEntry[];
-  dwnEndpoints?: string[];
-  scopeProtocols?: string[];
-  delegatedSession?: SealedDelegatedSessionPayload;
+  session?: SealedDelegatedSessionPayload;
   /**
    * When sealed to the owner's isolated Worker Machine (`Option A2 + U4`), the Gateway
-   * strips `delegatePortableDid` private keys and stores ONLY this P-256 ECDH-ES envelope
+   * strips `session` (private keys and grants) and stores ONLY this P-256 ECDH-ES envelope
    * encrypted to the user's VM `enclavePublicKeyJwk`.
    */
   enclaveDelegatedEnvelope?: SealedMachineDelegatedSessionEnvelope;
@@ -87,12 +79,6 @@ export interface WorkloadKeySealer {
     expectedGrantGeneration: number,
   ): Promise<SealedDelegatePayload | undefined>;
   hasDelegate(ownerDid: string, entryId: string, expectedGrantGeneration: number): boolean;
-  updateDelegateAllowedProtocols?(
-    ownerDid: string,
-    entryId: string,
-    expectedGrantGeneration: number,
-    allowedProtocols: string[],
-  ): Promise<void>;
   deleteDelegate(ownerDid: string, entryId: string): void;
   setEnclaveSessionBridge?(bridge?: EnclaveDelegatedSessionBridge): void;
   sealIssuerKey?(payload: SealedIssuerSigningKeyPayload): Buffer;
@@ -101,48 +87,57 @@ export interface WorkloadKeySealer {
   close(): void;
 }
 
-const DEFAULT_DEV_MASTER_KEY = 'enbox-dev-only-oauth-master-key-32-bytes-minimum!!';
-const ISSUER_KEY_INFO = 'enbox-oauth-issuer-ed25519-key:v1';
-const ISSUER_KEY_AAD = 'oauth-issuer-ed25519-key:v1';
-const ENVELOPE_MAGIC = Buffer.from([0x01]);
+const ISSUER_KEY_INFO = 'enbox-oauth-issuer-key-v1';
+const ISSUER_KEY_AAD = 'enbox-oauth-issuer-signing-key-singleton';
+const ENVELOPE_MAGIC = Buffer.from('ENBXK1', 'ascii');
 
+/**
+ * Encrypts per-connector delegated credentials and OAuth issuer signing keys at rest
+ * using HKDF-SHA256 derived AES-256-GCM keys bound to (ownerDid, entryId, grantGeneration) AAD.
+ */
 export class HkdfSqliteWorkloadSealer implements WorkloadKeySealer {
   private readonly db: DatabaseSync;
   private readonly ownsDb: boolean;
   private readonly masterKey: Buffer;
   private enclaveBridge?: EnclaveDelegatedSessionBridge;
+
   private readonly upsertDelegateStmt: StatementSync;
-  private readonly selectGenerationStmt: StatementSync;
   private readonly selectDelegateStmt: StatementSync;
+  private readonly selectGenerationStmt: StatementSync;
   private readonly deleteDelegateStmt: StatementSync;
 
   constructor(
     options: {
       db?: DatabaseSync;
-      path?: string;
+      dbPath?: string;
       masterKey?: string;
       production?: boolean;
       enclaveBridge?: EnclaveDelegatedSessionBridge;
     } = {},
   ) {
-    this.enclaveBridge = options.enclaveBridge;
+    const production = options.production ?? process.env.NODE_ENV === 'production';
     const rawKey = options.masterKey ?? process.env.ENBOX_OAUTH_MASTER_KEY;
-    if (options.production && (!rawKey || Buffer.byteLength(rawKey, 'utf8') < 32)) {
-      throw new Error('Production requires ENBOX_OAUTH_MASTER_KEY of at least 32 bytes.');
+    if (production && (!rawKey || Buffer.byteLength(rawKey, 'utf8') < 32)) {
+      throw new Error('ENBOX_OAUTH_MASTER_KEY (>= 32 bytes) is required in production.');
     }
-    if (!options.production && rawKey && Buffer.byteLength(rawKey, 'utf8') < 32) {
-      throw new Error('ENBOX_OAUTH_MASTER_KEY must be at least 32 bytes when specified.');
+    const effectiveKey = rawKey || 'enbox-dev-only-oauth-master-key-32-bytes-minimum!!';
+    if (Buffer.byteLength(effectiveKey, 'utf8') < 32) {
+      throw new Error('ENBOX_OAUTH_MASTER_KEY must be at least 32 bytes.');
     }
-    this.masterKey = Buffer.from(!options.production && !rawKey ? DEFAULT_DEV_MASTER_KEY : rawKey!, 'utf8');
+    this.masterKey = Buffer.from(effectiveKey, 'utf8');
+    this.enclaveBridge = options.enclaveBridge;
+
     if (options.db) {
       this.db = options.db;
       this.ownsDb = false;
+      this.db.exec('PRAGMA busy_timeout = 5000; PRAGMA foreign_keys = ON;');
     } else {
-      this.db = openSecureSqliteDatabase(options.path || ':memory:');
+      this.db = openSecureSqliteDatabase(options.dbPath || ':memory:');
       this.ownsDb = true;
     }
+
     this.db.exec(`
-      CREATE TABLE IF NOT EXISTS sealed_connector_delegates (
+      CREATE TABLE IF NOT EXISTS sealed_delegates (
         owner_did TEXT NOT NULL,
         entry_id TEXT NOT NULL,
         grant_generation INTEGER NOT NULL,
@@ -154,8 +149,9 @@ export class HkdfSqliteWorkloadSealer implements WorkloadKeySealer {
         PRIMARY KEY (owner_did, entry_id)
       );
     `);
+
     this.upsertDelegateStmt = this.db.prepare(`
-      INSERT INTO sealed_connector_delegates (
+      INSERT INTO sealed_delegates (
         owner_did, entry_id, grant_generation, salt_hex, iv_hex, tag_hex, ciphertext_hex, sealed_at
       ) VALUES (?, ?, ?, ?, ?, ?, ?, ?)
       ON CONFLICT(owner_did, entry_id) DO UPDATE SET
@@ -166,15 +162,11 @@ export class HkdfSqliteWorkloadSealer implements WorkloadKeySealer {
         ciphertext_hex = excluded.ciphertext_hex,
         sealed_at = excluded.sealed_at
     `);
+    this.selectDelegateStmt = this.db.prepare(`SELECT * FROM sealed_delegates WHERE owner_did = ? AND entry_id = ?`);
     this.selectGenerationStmt = this.db.prepare(
-      `SELECT grant_generation FROM sealed_connector_delegates WHERE owner_did = ? AND entry_id = ?`,
+      `SELECT grant_generation FROM sealed_delegates WHERE owner_did = ? AND entry_id = ?`,
     );
-    this.selectDelegateStmt = this.db.prepare(
-      `SELECT * FROM sealed_connector_delegates WHERE owner_did = ? AND entry_id = ?`,
-    );
-    this.deleteDelegateStmt = this.db.prepare(
-      `DELETE FROM sealed_connector_delegates WHERE owner_did = ? AND entry_id = ?`,
-    );
+    this.deleteDelegateStmt = this.db.prepare(`DELETE FROM sealed_delegates WHERE owner_did = ? AND entry_id = ?`);
   }
 
   getMasterKeyBytes(): Buffer {
@@ -186,7 +178,7 @@ export class HkdfSqliteWorkloadSealer implements WorkloadKeySealer {
   }
 
   private delegateInfo(ownerDid: string, entryId: string, grantGeneration: number): string {
-    return `enbox-wallet-oauth-sealer-v1\0${ownerDid}\0${entryId}\0${grantGeneration}`;
+    return `enbox-delegate-v1:${ownerDid}:${entryId}:${grantGeneration}`;
   }
 
   private buildAad(ownerDid: string, entryId: string, grantGeneration: number): string {
@@ -194,34 +186,18 @@ export class HkdfSqliteWorkloadSealer implements WorkloadKeySealer {
   }
 
   async sealDelegate(payload: SealedDelegatePayload): Promise<void> {
-    let normalized: SealedDelegatePayload = {
-      ...payload,
-      delegatedGrant: payload.delegatedGrant ?? payload.delegateGrant ?? {},
-    };
+    let normalized: SealedDelegatePayload = payload;
+    const session = payload.session;
 
-    const delegatePortableDid = payload.delegatePortableDid ?? payload.delegatedSession?.delegatePortableDid;
-    const delegateGrants = payload.delegateGrants ?? payload.delegatedSession?.delegateGrants;
-
-    if (this.enclaveBridge && delegatePortableDid && delegateGrants && delegateGrants.length > 0) {
+    if (this.enclaveBridge && session?.delegatePortableDid && session.delegateGrants?.length) {
       const targetMachine = await this.enclaveBridge.resolveOwnerEnclaveKey(payload.ownerDid);
       if (targetMachine?.enclavePublicKeyJwk) {
-        const sensitiveSession: SealedDelegatedSessionPayload = {
-          ownerDid: payload.ownerDid,
-          providerDid: payload.providerDid ?? payload.delegatedSession?.providerDid,
-          delegatePortableDid,
-          delegateGrants,
-          sessionRevocations: payload.sessionRevocations ?? payload.delegatedSession?.sessionRevocations ?? [],
-          dwnEndpoints: payload.dwnEndpoints ?? payload.delegatedSession?.dwnEndpoints ?? [],
-          scopeProtocols:
-            payload.scopeProtocols ?? payload.delegatedSession?.scopeProtocols ?? payload.allowedProtocols,
-          createdAt: payload.delegatedSession?.createdAt ?? payload.sealedAt,
-        };
         const enclaveEnvelope = await sealDelegatedSessionForMachine({
           ownerDid: payload.ownerDid,
           machineId: targetMachine.machineId,
           contextId: payload.entryId,
           grantGeneration: payload.grantGeneration,
-          sessionPayload: sensitiveSession as unknown as Record<string, unknown>,
+          sessionPayload: session as unknown as Record<string, unknown>,
           machinePublicKeyJwk: targetMachine.enclavePublicKeyJwk,
         });
         await this.enclaveBridge.storeMachineDelegatedSession({
@@ -231,7 +207,7 @@ export class HkdfSqliteWorkloadSealer implements WorkloadKeySealer {
           allowedProtocols: payload.allowedProtocols,
           envelope: enclaveEnvelope,
         });
-        // Strip raw delegate private keys and grants before persisting to Gateway SQLite!
+        // Strip raw delegate private keys and grants before persisting to Gateway SQLite.
         normalized = {
           ownerDid: payload.ownerDid,
           entryId: payload.entryId,
@@ -239,10 +215,6 @@ export class HkdfSqliteWorkloadSealer implements WorkloadKeySealer {
           grantGeneration: payload.grantGeneration,
           allowedProtocols: payload.allowedProtocols,
           allowedMemoryScopes: payload.allowedMemoryScopes,
-          delegatedGrant: normalized.delegatedGrant,
-          providerDid: payload.providerDid ?? payload.delegatedSession?.providerDid,
-          dwnEndpoints: payload.dwnEndpoints ?? payload.delegatedSession?.dwnEndpoints,
-          scopeProtocols: payload.scopeProtocols ?? payload.delegatedSession?.scopeProtocols,
           enclaveDelegatedEnvelope: enclaveEnvelope,
           sealedAt: payload.sealedAt,
         };
@@ -297,40 +269,6 @@ export class HkdfSqliteWorkloadSealer implements WorkloadKeySealer {
       },
     );
     return JSON.parse(decrypted.toString('utf8')) as SealedDelegatePayload;
-  }
-
-  async updateDelegateAllowedProtocols(
-    ownerDid: string,
-    entryId: string,
-    expectedGrantGeneration: number,
-    allowedProtocols: string[],
-  ): Promise<void> {
-    const existing = await this.unsealDelegate(ownerDid, entryId, expectedGrantGeneration);
-    if (!existing) return;
-    const allow = new Set(allowedProtocols);
-    const filter = (uris: string[]) => uris.filter(u => allow.has(u));
-    const updated: SealedDelegatePayload = {
-      ...existing,
-      allowedProtocols: [...allowedProtocols],
-      ...(existing.scopeProtocols && { scopeProtocols: filter(existing.scopeProtocols) }),
-      ...(existing.delegatedSession && {
-        delegatedSession: {
-          ...existing.delegatedSession,
-          scopeProtocols: filter(existing.delegatedSession.scopeProtocols),
-        },
-      }),
-    };
-    await this.sealDelegate(updated);
-    if (!this.enclaveBridge || !updated.enclaveDelegatedEnvelope) return;
-    await this.enclaveBridge
-      .storeMachineDelegatedSession({
-        ownerDid,
-        contextId: entryId,
-        grantGeneration: expectedGrantGeneration,
-        allowedProtocols: updated.allowedProtocols,
-        envelope: updated.enclaveDelegatedEnvelope,
-      })
-      .catch(() => this.enclaveBridge!.evictMachineDelegatedSession(ownerDid, entryId).catch(() => {}));
   }
 
   deleteDelegate(ownerDid: string, entryId: string): void {

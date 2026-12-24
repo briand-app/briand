@@ -13,7 +13,6 @@ import { presentJobOutcome } from '../server/jobs.js';
 import { directoryModule } from '../server/profile.js';
 import { type McpServerContext, type McpToolHandler, MemoryMcpError, parentContext } from '../server/types.js';
 import {
-  assertNotNotebookCollaborativeEdit,
   type CaptureDescriptor,
   type ParentInput,
   parseRecordRequestRows,
@@ -37,39 +36,6 @@ interface CandidateBuildBase {
   ambiguous: boolean;
   problems: string[];
   candidates: CaptureCandidate[];
-}
-
-function tryReplayRecordPrepareJob(
-  ctx: McpServerContext,
-  entry: ConnectorRegistrationEntry,
-  rows: RecordRequestRow[],
-  idempotencyKey: string,
-  mcpRequestDigest: string,
-): Record<string, unknown> | undefined {
-  // Plan 15: Replay of a settled idempotency key returns its prior job and receipt even after the record changed.
-  const explicitBgKey = `capture.records:${ctx.backgroundKey(entry, idempotencyKey)}`;
-  const existingJob = ctx.options.background!.coordinator.jobs.findByIdempotencyKey(entry.ownerDid, explicitBgKey);
-  if (!existingJob) return undefined;
-  if (
-    existingJob.kind !== 'capture.records' ||
-    existingJob.origin?.channel !== 'mcp' ||
-    existingJob.origin.actorId !== entry.spiffeId ||
-    (ctx.originLineage(existingJob.origin) !== undefined &&
-      ctx.originLineage(existingJob.origin) !== ctx.lineage(entry))
-  ) {
-    throw new BackgroundJobError('This request key was already used for different work.', 'JOB_KEY_CONFLICT', 409);
-  }
-  const existingInput = ctx.options.background!.coordinator.jobs.input(entry.ownerDid, existingJob.id);
-  if (!isRecord(existingInput) || existingInput.mcpRequestDigest !== mcpRequestDigest) return undefined;
-  const singleRow = new Set(rows.map(r => r.protocol)).size === 1;
-  const existingCands = Array.isArray(existingInput.candidates) ? existingInput.candidates : [];
-  const firstCand = isRecord(existingCands[0]) ? existingCands[0] : undefined;
-  return {
-    ...presentJobOutcome(ctx, existingJob),
-    ...(singleRow && typeof firstCand?.module === 'string' && typeof firstCand?.path === 'string'
-      ? { protocol: firstCand.module, path: firstCand.path }
-      : {}),
-  };
 }
 
 async function buildUpdateCandidate(
@@ -167,23 +133,16 @@ async function buildUpdateCandidate(
   });
 }
 
-async function buildExplicitParentCandidate(
+async function resolveExplicitParentKey(
   ctx: McpServerContext,
   entry: ConnectorRegistrationEntry,
-  params: CandidateBuildBase & {
-    parentInput: ParentInput;
-    completedData: Record<string, unknown>;
-    parentKeys: Map<string, string>;
-  },
-): Promise<void> {
+  params: CandidateBuildBase & { parentInput: ParentInput; parentKeys: Map<string, string> },
+): Promise<string | undefined> {
   const {
-    row,
     parentInput,
     bundle,
     target,
     prefix,
-    attachments,
-    completedData,
     sourceText,
     timeZone,
     confidence,
@@ -195,28 +154,28 @@ async function buildExplicitParentCandidate(
   const expectedParent = appPathParent(bundle, target.path);
   if (!expectedParent) {
     problems.push(`${prefix}: this path is not nested and does not take a parent.`);
-    return;
+    return undefined;
   }
   const parentModule = parentInput.protocol ?? expectedParent.module;
   if (parentModule !== expectedParent.module || parentInput.path !== expectedParent.path) {
     problems.push(`${prefix}: parent must be ${expectedParent.module} path "${expectedParent.path}".`);
-    return;
+    return undefined;
   }
   const parentBundle =
     parentModule === bundle.definition.module ? bundle : await directoryModule(ctx, entry, parentModule);
   const parentTarget = captureDescriptors(parentBundle).find(item => item.path === expectedParent.path);
   if (!parentTarget?.schema) {
     problems.push(`${prefix}: parent path "${expectedParent.path}" cannot be created directly.`);
-    return;
+    return undefined;
   }
   if (parentInput.parentContextId !== undefined) {
     if (!parentTarget.parentPath) {
       problems.push(`${prefix} parent (${parentTarget.path}): root parent path does not accept parentContextId.`);
-      return;
+      return undefined;
     }
     if (!validRecordParent(parentTarget.path, parentInput.parentContextId)) {
       problems.push(`${prefix} parent (${parentTarget.path}): provide a valid grandparent parentContextId or omit it.`);
-      return;
+      return undefined;
     }
   }
   const completedParent = completeDateTimes(parentInput.data, parentTarget.schema, timeZone);
@@ -225,7 +184,7 @@ async function buildExplicitParentCandidate(
     problems.push(
       `${prefix} parent (${parentBundle.label} ${parentTarget.path}): ${schemaProblems(parentCheck.errors)}`,
     );
-    return;
+    return undefined;
   }
   const dedupParent = `${parentModule}\0${expectedParent.path}\0${parentInput.parentContextId ?? ''}\0${canonicalJson(completedParent)}`;
   let rootKey = parentKeys.get(dedupParent);
@@ -243,18 +202,7 @@ async function buildExplicitParentCandidate(
       ambiguous,
     });
   }
-  candidates.push({
-    module: row.protocol,
-    path: target.path,
-    parentKey: rootKey,
-    ...(attachments.cleanFileRequests?.length
-      ? { requireReview: true, fileRequests: attachments.cleanFileRequests }
-      : {}),
-    data: completedData,
-    excerpt: sourceText,
-    confidence,
-    ambiguous,
-  });
+  return rootKey;
 }
 
 async function buildCreateCandidate(
@@ -283,21 +231,23 @@ async function buildCreateCandidate(
   );
   if (!check.valid) problems.push(`${prefix}: ${schemaProblems(check.errors)}`);
 
+  let parentKey: string | undefined;
+  let parentContextId: string | undefined;
   if (row.parent) {
-    await buildExplicitParentCandidate(ctx, entry, { ...params, parentInput: row.parent, completedData });
-    return;
+    parentKey = await resolveExplicitParentKey(ctx, entry, { ...params, parentInput: row.parent });
+    if (!parentKey) return;
+  } else {
+    const allowPlacementWithoutParent =
+      row.parentContextId === undefined &&
+      target.path.includes('/') &&
+      target.path !== 'watchlist/stock' &&
+      Boolean(appPathParent(bundle, target.path));
+    parentContextId = allowPlacementWithoutParent ? undefined : parentContext(target.path, row.parentContextId);
   }
-
-  const allowPlacementWithoutParent =
-    row.parentContextId === undefined &&
-    target.path.includes('/') &&
-    target.path !== 'watchlist/stock' &&
-    Boolean(appPathParent(bundle, target.path));
-  const parentContextId = allowPlacementWithoutParent ? undefined : parentContext(target.path, row.parentContextId);
   candidates.push({
     module: row.protocol,
     path: target.path,
-    ...(parentContextId ? { parentContextId } : {}),
+    ...(parentKey ? { parentKey } : parentContextId ? { parentContextId } : {}),
     ...(attachments.cleanFileRequests?.length
       ? { requireReview: true, fileRequests: attachments.cleanFileRequests }
       : {}),
@@ -308,55 +258,6 @@ async function buildCreateCandidate(
   });
 }
 
-async function planRecordRowCandidate(
-  ctx: McpServerContext,
-  entry: ConnectorRegistrationEntry,
-  params: {
-    row: RecordRequestRow;
-    index: number;
-    totalRows: number;
-    sourceText: string;
-    timeZone?: string;
-    confidence: number;
-    ambiguous: boolean;
-    parentKeys: Map<string, string>;
-    problems: string[];
-    candidates: CaptureCandidate[];
-  },
-): Promise<void> {
-  const { row, index, totalRows, problems } = params;
-  const bundle = await directoryModule(ctx, entry, row.protocol);
-  const paths = captureDescriptors(bundle);
-  if (!paths.length) {
-    throw new MemoryMcpError(
-      bundle.workflow || `${bundle.label} needs its own app; it cannot be saved from here.`,
-      400,
-      'SPECIALIZED_MODULE_REQUIRED',
-    );
-  }
-  const target = paths.find(item => item.path === (row.path ?? paths[0].path));
-  if (!target) {
-    problems.push(
-      `${bundle.label}: ${row.path} is not a supported save path; use ${paths.map(item => item.path).join(' or ')}.`,
-    );
-    return;
-  }
-  const prefix =
-    totalRows > 1 ? `Record ${index + 1} (${bundle.label} ${target.path})` : `${bundle.label} ${target.path}`;
-  assertNotNotebookCollaborativeEdit(row, target.path);
-  const attachments = validateRowFileAttachments(prefix, target.schema, row);
-  if (row.operation === 'update' && row.recordId) {
-    await buildUpdateCandidate(ctx, entry, { ...params, bundle, target, prefix, attachments });
-  } else {
-    await buildCreateCandidate(ctx, entry, { ...params, bundle, target, prefix, attachments });
-  }
-}
-
-/**
- * Queues one capture job for a whole request. `items` may span collections (two bills and a
- * budget), create or update records, and atomically create nested parents. Each record is
- * checked against its schema first, so the model gets a precise, fixable error immediately.
- */
 async function submitRecordRequest(
   ctx: McpServerContext,
   entry: ConnectorRegistrationEntry,
@@ -370,11 +271,33 @@ async function submitRecordRequest(
   const mcpRequestDigest = createHash('sha256')
     .update(canonicalJson({ rows, sourceText, ...(timeZone ? { timeZone } : {}) }))
     .digest('hex');
-  const replayed = tryReplayRecordPrepareJob(ctx, entry, rows, key, mcpRequestDigest);
-  if (replayed) return replayed;
+
+  const replayed = ctx.findReplayableJob(entry, {
+    kind: 'capture.records',
+    idempotencyKey: key,
+    digestField: 'mcpRequestDigest',
+    digestValue: mcpRequestDigest,
+    throwOnOwnerConflict: () =>
+      new BackgroundJobError('This request key was already used for different work.', 'JOB_KEY_CONFLICT', 409),
+  });
+  if (replayed) {
+    const singleRow = new Set(rows.map(r => r.protocol)).size === 1;
+    const firstCand =
+      Array.isArray(replayed.jobInput.candidates) && isRecord(replayed.jobInput.candidates[0])
+        ? replayed.jobInput.candidates[0]
+        : undefined;
+    return {
+      ...presentJobOutcome(ctx, replayed.job),
+      ...(singleRow && typeof firstCand?.module === 'string' && typeof firstCand?.path === 'string'
+        ? { protocol: firstCand.module, path: firstCand.path }
+        : {}),
+    };
+  }
+
   if (detectCredentialLeak(JSON.stringify(rows)).leaked || detectCredentialLeak(sourceText).leaked) {
     throw new MemoryMcpError('Authentication secrets cannot be saved in module records.', 400, 'CREDENTIAL_BLOCKED');
   }
+
   const problems: string[] = [];
   const candidates: CaptureCandidate[] = [];
   const parentKeys = new Map<string, string>();
@@ -382,19 +305,42 @@ async function submitRecordRequest(
   const ambiguous = !sourceText;
 
   for (const [index, row] of rows.entries()) {
-    await planRecordRowCandidate(ctx, entry, {
+    const bundle = await directoryModule(ctx, entry, row.protocol);
+    const paths = captureDescriptors(bundle);
+    if (!paths.length) {
+      throw new MemoryMcpError(
+        bundle.workflow || `${bundle.label} needs its own app; it cannot be saved from here.`,
+        400,
+        'SPECIALIZED_MODULE_REQUIRED',
+      );
+    }
+    const target = paths.find(item => item.path === (row.path ?? paths[0].path));
+    if (!target) {
+      problems.push(
+        `${bundle.label}: ${row.path} is not a supported save path; use ${paths.map(item => item.path).join(' or ')}.`,
+      );
+      continue;
+    }
+    const prefix =
+      rows.length > 1 ? `Record ${index + 1} (${bundle.label} ${target.path})` : `${bundle.label} ${target.path}`;
+    const attachments = validateRowFileAttachments(prefix, target.schema, row);
+    const base: CandidateBuildBase = {
       row,
-      index,
-      totalRows: rows.length,
+      bundle,
+      target,
+      prefix,
+      attachments,
       sourceText,
       timeZone,
       confidence,
       ambiguous,
-      parentKeys,
       problems,
       candidates,
-    });
+    };
+    if (row.operation === 'update' && row.recordId) await buildUpdateCandidate(ctx, entry, base);
+    else await buildCreateCandidate(ctx, entry, { ...base, parentKeys });
   }
+
   if (problems.length) {
     throw new MemoryMcpError(
       `Nothing was saved. Fix these fields and call record_prepare again (protocol_list with module shows each field): ${problems.join(' ')}`,
@@ -431,29 +377,23 @@ async function submitRecordRequest(
 }
 
 export const handleRecordPrepare: McpToolHandler = async (ctx, call, args) => {
-  if (!ctx.options.background) {
-    throw new MemoryMcpError('Background workspace is unavailable.', 503);
-  }
+  if (!ctx.options.background) throw new MemoryMcpError('Background workspace is unavailable.', 503);
   return submitRecordRequest(ctx, call.entry, args, call.effectiveScopes);
 };
 
 export const handleModuleInstall: McpToolHandler = async (ctx, call, args) => {
-  if (!ctx.options.background) {
-    throw new MemoryMcpError('Background workspace is unavailable.', 503);
-  }
+  if (!ctx.options.background) throw new MemoryMcpError('Background workspace is unavailable.', 503);
   const { entry, effectiveScopes } = call;
   const protocol = ctx.resolveModuleProtocolUri(String(args.protocol || ''), entry);
   const bundle = await directoryModule(ctx, entry, protocol);
   if (!captureDescriptors(bundle).length) {
     return { status: 'specialized_workflow', protocol, workflow: bundle.workflow };
   }
-  const access = (args.access ?? 'read') as 'read' | 'write';
-  const key = String(args.idempotencyKey).trim();
   const job = ctx.options.background.submit(
     entry.ownerDid,
     'module.access',
-    { module: protocol, access },
-    ctx.backgroundKey(entry, key),
+    { module: protocol, access: (args.access ?? 'read') as 'read' | 'write' },
+    ctx.backgroundKey(entry, String(args.idempotencyKey).trim()),
     ctx.origin(entry, effectiveScopes),
   );
   return presentJobOutcome(ctx, job);

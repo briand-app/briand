@@ -21,18 +21,6 @@ import { findWritableDescriptor, type CapturePathDescriptor } from './validation
 
 export type { CapturePathDescriptor };
 
-async function normalizeAndValidate(
-  exec: CandidateExecutionContext,
-  item: DirectoryModule,
-  schema: CapturePathDescriptor['schema'],
-  data: Record<string, unknown>,
-) {
-  const normalizedData = completeDateTimes(data, schema, exec.input.timeZone);
-  const validation = await exec.validate(schema, item.bundle.schemas, normalizedData);
-  const issues = !validation.valid ? toValidationIssues(validation.errors) : [];
-  return { normalizedData, valid: validation.valid, issues };
-}
-
 export interface SaveContext {
   exec: CandidateExecutionContext;
   item: DirectoryModule;
@@ -44,6 +32,12 @@ export interface SaveContext {
   reviewRecord: BackgroundDataRecord | undefined;
 }
 
+const waitDirectlyForPermission = (
+  exec: CandidateExecutionContext,
+  review: CaptureReview | undefined,
+  connectorName: string | undefined,
+) => Boolean(connectorName) || exec.isMcpChannel || review?.status === 'approved';
+
 function recordDisabledCandidate(exec: CandidateExecutionContext, original: CaptureCandidate): void {
   exec.checkpoint.results.push({
     candidateId: original.id,
@@ -52,6 +46,90 @@ function recordDisabledCandidate(exec: CandidateExecutionContext, original: Capt
     status: 'disabled',
   });
   exec.context.checkpoint('capturing', exec.checkpoint);
+}
+
+function checkConnectorAccess(
+  exec: CandidateExecutionContext,
+  module: string,
+): { connectorName?: string; missing: boolean } {
+  try {
+    return { connectorName: exec.host.options.checkRequester?.(exec.context, module), missing: false };
+  } catch (error) {
+    const request = extractPermissionRequest(error);
+    if (!request) throw error;
+    return {
+      connectorName: typeof request.connectorName === 'string' ? request.connectorName : undefined,
+      missing: true,
+    };
+  }
+}
+
+/** Normalizes, validates, and stages a candidate review proposal (with optional required wallet access). */
+async function stageCandidateForAccessOrReview(
+  exec: CandidateExecutionContext,
+  item: DirectoryModule,
+  path: CapturePathDescriptor,
+  candidate: CaptureCandidate,
+  reviewId: string,
+  reviewRecord: BackgroundDataRecord | undefined,
+  opts: {
+    requiredAccess?: Record<string, AccessLevel>;
+    reason: string | ((norm: { normalizedData: Record<string, unknown>; valid: boolean }) => string);
+    operationId: string;
+    waitCode: string;
+  },
+): Promise<void> {
+  const normalizedData = completeDateTimes(candidate.data, path.schema, exec.input.timeZone);
+  const validation = await exec.validate(path.schema, item.bundle.schemas, normalizedData);
+  const issues = !validation.valid ? toValidationIssues(validation.errors) : [];
+  const validationIssues = issues.length ? issues : undefined;
+  const reason =
+    typeof opts.reason === 'function' ? opts.reason({ normalizedData, valid: validation.valid }) : opts.reason;
+  await stageReviewProposal(exec, {
+    reviewId,
+    reviewRecord,
+    candidate: { ...candidate, data: normalizedData },
+    reason,
+    requiredAccess: opts.requiredAccess,
+    validationIssues,
+    operationId: opts.operationId,
+    waitCode: opts.waitCode,
+    waitIssues: validationIssues,
+    waitRequiredAccess: opts.requiredAccess,
+  });
+}
+
+async function handleMissingModuleAccess(
+  ctx: SaveContext,
+  candidate: CaptureCandidate,
+  missingModules: Record<string, AccessLevel>,
+  connectorName: string | undefined,
+  opts?: { abstainIfPassive?: boolean; includeFileAccess?: BackgroundDataResult['modules'] },
+): Promise<void> {
+  const { exec, item, path, original, reviewId, review, reviewRecord } = ctx;
+  if (waitDirectlyForPermission(exec, review, connectorName)) {
+    for (const [mod, level] of Object.entries(missingModules)) exec.addPermissionWait(mod, level, connectorName);
+    return;
+  }
+  if (opts?.abstainIfPassive) {
+    recordDisabledCandidate(exec, original);
+    return;
+  }
+  const requiredAccess: Record<string, AccessLevel> = { ...missingModules };
+  if (opts?.includeFileAccess !== undefined) {
+    for (const [mod, level] of Object.entries(requiredFileAccess(candidate.fileLinks, opts.includeFileAccess))) {
+      mergeAccessLevel(requiredAccess, mod, level);
+    }
+  }
+  const missingLabels = Object.keys(missingModules).map(
+    uri => exec.directory.find(entry => entry.bundle.definition.module === uri)?.bundle.label ?? uri,
+  );
+  await stageCandidateForAccessOrReview(exec, item, path, candidate, reviewId, reviewRecord, {
+    requiredAccess,
+    reason: `Review these fields and enable wallet access to ${missingLabels.join(' and ')} before saving.`,
+    operationId: `review-access:${candidate.id}:${exec.context.lease.generation}`,
+    waitCode: 'CAPTURE_MODULE_ACCESS_REQUIRED',
+  });
 }
 
 async function stagePendingChildReview(
@@ -63,22 +141,13 @@ async function stagePendingChildReview(
   const childPolicy = childItem ? (await exec.policies()).find(policy => policy.module === original.module) : undefined;
   if (!childItem || childPolicy?.mode === 'disabled') return;
 
-  let childConnector: string | undefined;
-  try {
-    childConnector = exec.host.options.checkRequester?.(exec.context, original.module);
-  } catch (error) {
-    const request = extractPermissionRequest(error);
-    if (!request) throw error;
-    exec.addPermissionWait(
-      original.module,
-      original.operation === 'delete' ? 'delete' : 'write',
-      typeof request.connectorName === 'string' ? request.connectorName : undefined,
-    );
+  const accessLevel: AccessLevel = original.operation === 'delete' ? 'delete' : 'write';
+  const req = checkConnectorAccess(exec, original.module);
+  if (req.missing) {
+    exec.addPermissionWait(original.module, accessLevel, req.connectorName);
     return;
   }
-
-  const access = await exec.worker();
-  const childAccessMissing = !access.modules?.includes(original.module);
+  const childAccessMissing = !(await exec.worker()).modules?.includes(original.module);
   const childReviewId = `capture-${original.id}`;
   const childReviewRecord = await exec.getReviewRecord(childReviewId);
   const childReview = childReviewRecord?.data as unknown as CaptureReview | undefined;
@@ -86,56 +155,48 @@ async function stagePendingChildReview(
     recordDisabledCandidate(exec, original);
     return;
   }
-  if (childAccessMissing && (Boolean(childConnector) || exec.isMcpChannel || childReview?.status === 'approved')) {
-    exec.addPermissionWait(original.module, original.operation === 'delete' ? 'delete' : 'write', childConnector);
+  if (childAccessMissing && waitDirectlyForPermission(exec, childReview, req.connectorName)) {
+    exec.addPermissionWait(original.module, accessLevel, req.connectorName);
     return;
   }
-  if (exec.permissionModules.size || !exec.reviewWaits.some(wait => wait.reviewId === `capture-${linkParentId}`)) {
+  if (
+    exec.permissionModules.size ||
+    !exec.reviewWaits.some(w => w.reviewId === `capture-${linkParentId}`) ||
+    childReview?.status === 'approved'
+  ) {
     return;
   }
-  if (childReview?.status === 'approved') return;
-
   const childPath = findWritableDescriptor(childItem.bundle, original.path);
   if (!childPath) return;
 
-  const {
-    normalizedData: normalizedChildData,
-    valid: childValid,
-    issues,
-  } = await normalizeAndValidate(exec, childItem, childPath.schema, original.data);
-  const { reasons: childReasons } = evaluateCandidateReviewPolicy({
+  await stageCandidateForAccessOrReview(
     exec,
-    item: childItem,
-    candidate: original,
-    policy: childPolicy,
-    data: normalizedChildData,
-    valid: childValid,
-    accessMissing: childAccessMissing,
-  });
-  const childIssues = issues.length ? issues : undefined;
-  const childRequiredAccess: Record<string, AccessLevel> | undefined = childAccessMissing
-    ? { [original.module]: 'write' }
-    : undefined;
-  await stageReviewProposal(exec, {
-    reviewId: childReviewId,
-    reviewRecord: childReviewRecord,
-    candidate: { ...original, parentCandidateId: linkParentId, data: normalizedChildData },
-    reason: childReasons.length
-      ? childReasons.join(' ')
-      : 'Waiting for its parent record to be confirmed before saving.',
-    requiredAccess: childRequiredAccess,
-    validationIssues: childIssues,
-    operationId: `review:${original.id}`,
-    waitCode: childAccessMissing ? 'CAPTURE_MODULE_ACCESS_REQUIRED' : 'CAPTURE_REVIEW_REQUIRED',
-    waitIssues: childIssues,
-    waitRequiredAccess: childRequiredAccess,
-  });
+    childItem,
+    childPath,
+    { ...original, parentCandidateId: linkParentId },
+    childReviewId,
+    childReviewRecord,
+    {
+      requiredAccess: childAccessMissing ? { [original.module]: 'write' } : undefined,
+      reason: ({ normalizedData, valid }) => {
+        const { reasons } = evaluateCandidateReviewPolicy({
+          exec,
+          item: childItem,
+          candidate: original,
+          policy: childPolicy,
+          data: normalizedData,
+          valid,
+          accessMissing: childAccessMissing,
+        });
+        return reasons.length ? reasons.join(' ') : 'Waiting for its parent record to be confirmed before saving.';
+      },
+      operationId: `review:${original.id}`,
+      waitCode: childAccessMissing ? 'CAPTURE_MODULE_ACCESS_REQUIRED' : 'CAPTURE_REVIEW_REQUIRED',
+    },
+  );
 }
 
-/**
- * Resolves a batch parent link before preparing a child candidate.
- * Returns `true` when the child was already handled (disabled or staged alongside a waiting parent).
- */
+/** Resolves a batch parent link before preparing a child candidate; returns `true` when already handled. */
 export async function resolvePendingParentLink(
   exec: CandidateExecutionContext,
   original: CaptureCandidate,
@@ -146,35 +207,26 @@ export async function resolvePendingParentLink(
   const root = exec.checkpoint.results.find(result => result.candidateId === linkParentId);
   if (root?.status === 'disabled') {
     const childReviewId = `capture-${original.id}`;
-    const existingChildReviewRecord = await exec.getReviewRecord(childReviewId);
-    const existingChildReview = existingChildReviewRecord?.data as unknown as CaptureReview | undefined;
-    if (
-      existingChildReview &&
-      existingChildReview.status !== 'dismissed' &&
-      existingChildReview.status !== 'committed'
-    ) {
+    const rec = await exec.getReviewRecord(childReviewId);
+    const rev = rec?.data as unknown as CaptureReview | undefined;
+    if (rev && rev.status !== 'dismissed' && rev.status !== 'committed') {
       await exec.host.upsert(
         exec.owner,
         'review',
         childReviewId,
-        asData({ ...existingChildReview, status: 'dismissed', updatedAt: exec.context.lease.job.createdAt }),
+        asData({ ...rev, status: 'dismissed', updatedAt: exec.context.lease.job.createdAt }),
         `review-parent-dismissed:${original.id}`,
         exec.context,
-        existingChildReviewRecord ?? null,
+        rec ?? null,
       );
     }
     recordDisabledCandidate(exec, original);
     return true;
   }
-
-  // When the parent is waiting for permission or review, check child permissions too;
-  // if permissions are satisfied and the parent is waiting for review, stage the child
-  // review alongside the parent so the owner confirms parent + children in one pass.
   if (!root?.recordId && (exec.reviewWaits.length || exec.permissionModules.size)) {
     await stagePendingChildReview(exec, original, linkParentId);
     return true;
   }
-
   if (!root?.recordId) {
     throw new JobExecutionError(
       'UNCONFIRMED_DWN_WRITE',
@@ -185,50 +237,6 @@ export async function resolvePendingParentLink(
   return false;
 }
 
-async function handleMissingNestedAccess(
-  ctx: SaveContext,
-  candidate: CaptureCandidate,
-  missingParentModules: string[],
-  childAccessMissing: boolean,
-  effectiveConnector: string | undefined,
-  isInteractiveRequest: boolean,
-): Promise<void> {
-  const { exec, item, path, original, reviewId, review, reviewRecord } = ctx;
-  if (Boolean(effectiveConnector) || exec.isMcpChannel || review?.status === 'approved') {
-    for (const missingMod of missingParentModules) {
-      exec.addPermissionWait(missingMod, missingMod === candidate.module ? 'write' : 'read', effectiveConnector);
-    }
-    if (childAccessMissing) exec.addPermissionWait(candidate.module, 'write', effectiveConnector);
-    return;
-  }
-  if (!isInteractiveRequest && missingParentModules.length > 0) {
-    // Passive extraction abstains when ancestor access is missing so it never asks for incomplete grants.
-    recordDisabledCandidate(exec, original);
-    return;
-  }
-  const requiredAccess: Record<string, AccessLevel> = {};
-  for (const missingMod of missingParentModules) {
-    requiredAccess[missingMod] = missingMod === candidate.module ? 'write' : 'read';
-  }
-  if (childAccessMissing) requiredAccess[candidate.module] = 'write';
-  const missingLabels = Object.keys(requiredAccess).map(
-    uri => exec.directory.find(entry => entry.bundle.definition.module === uri)?.bundle.label ?? uri,
-  );
-  const { normalizedData, issues: schemaIssues } = await normalizeAndValidate(exec, item, path.schema, candidate.data);
-  await stageReviewProposal(exec, {
-    reviewId,
-    reviewRecord,
-    candidate: { ...candidate, data: normalizedData },
-    reason: `Review these fields and enable wallet access to ${missingLabels.join(' and ')} before saving.`,
-    requiredAccess,
-    validationIssues: schemaIssues.length ? schemaIssues : undefined,
-    operationId: `review-access:${candidate.id}:${exec.context.lease.generation}`,
-    waitCode: 'CAPTURE_MODULE_ACCESS_REQUIRED',
-    waitIssues: schemaIssues.length ? schemaIssues : undefined,
-    waitRequiredAccess: requiredAccess,
-  });
-}
-
 async function resolveNestedAccessAndParent(
   ctx: SaveContext,
   candidate: CaptureCandidate,
@@ -237,8 +245,8 @@ async function resolveNestedAccessAndParent(
   connectorName: string | undefined,
 ): Promise<boolean> {
   const { exec, item, original, reviewId, reviewRecord } = ctx;
-  const isInteractiveRequest = exec.options.directRequest === true || Boolean(connectorName) || exec.isMcpChannel;
-  const resolvedChain = await resolveParentChain(
+  const isInteractive = exec.options.directRequest === true || Boolean(connectorName) || exec.isMcpChannel;
+  const chain = await resolveParentChain(
     exec.host,
     exec.owner,
     item.bundle,
@@ -247,22 +255,17 @@ async function resolveNestedAccessAndParent(
     access.modules,
     exec.context,
   );
-  const effectiveConnector = connectorName ?? resolvedChain.connectorName;
   const childAccessMissing = !access.modules?.includes(candidate.module);
-  if (resolvedChain.missingModules.length > 0 || childAccessMissing) {
-    await handleMissingNestedAccess(
-      ctx,
-      candidate,
-      resolvedChain.missingModules,
-      childAccessMissing,
-      effectiveConnector,
-      isInteractiveRequest,
-    );
+  if (chain.missingModules.length > 0 || childAccessMissing) {
+    const missingModules: Record<string, AccessLevel> = {};
+    for (const mod of chain.missingModules) missingModules[mod] = mod === candidate.module ? 'write' : 'read';
+    if (childAccessMissing) missingModules[candidate.module] = 'write';
+    await handleMissingModuleAccess(ctx, candidate, missingModules, connectorName ?? chain.connectorName, {
+      abstainIfPassive: !isInteractive && chain.missingModules.length > 0,
+    });
     return true;
   }
 
-  // Wait if a compatible batch parent candidate in this same job is still pending permission or review,
-  // so the owner sees live parent choices only after batch parents are decided (and never rejected ones).
   const pendingBatchParent = exec.checkpoint.candidates.some(
     other =>
       other.id !== original.id &&
@@ -272,36 +275,28 @@ async function resolveNestedAccessAndParent(
   );
   if (pendingBatchParent && (exec.reviewWaits.length || exec.permissionModules.size)) return true;
 
-  const validParentRows = (resolvedChain.rows ?? []).filter(entry =>
-    validRecordParent(candidate.path, entry.record.contextId),
-  );
-  const createdInBatchContextIds = new Set(
+  const validParents = (chain.rows ?? []).filter(entry => validRecordParent(candidate.path, entry.record.contextId));
+  const createdInBatch = new Set(
     exec.checkpoint.results
       .filter(
-        res =>
-          res.status === 'saved' &&
-          res.contextId &&
-          res.module === resolvedParent.module &&
-          res.path === resolvedParent.path,
+        r =>
+          r.status === 'saved' && r.contextId && r.module === resolvedParent.module && r.path === resolvedParent.path,
       )
-      .map(res => res.contextId!),
+      .map(r => r.contextId!),
   );
-  if (
-    !resolvedChain.truncated &&
-    validParentRows.length === 1 &&
-    !createdInBatchContextIds.has(validParentRows[0].record.contextId!)
-  ) {
-    candidate.parentContextId = validParentRows[0].record.contextId;
+  if (!chain.truncated && validParents.length === 1 && !createdInBatch.has(validParents[0].record.contextId!)) {
+    candidate.parentContextId = validParents[0].record.contextId;
     return false;
   }
-  if (!isInteractiveRequest) {
+  if (!isInteractive) {
     recordDisabledCandidate(exec, original);
     return true;
   }
-  if (validParentRows.length >= 1) {
+  if (validParents.length >= 1) {
     const parentBundle = exec.directory.find(entry => entry.bundle.definition.module === resolvedParent.module)?.bundle;
     const parentLabel = parentBundle ? moduleTitle(parentBundle) : resolvedParent.module;
-    const parentChoices = validParentRows.slice(0, 50).map(entry => ({
+    const childLeaf = candidate.path.split('/').at(-1) ?? 'record';
+    const parentChoices = validParents.slice(0, 50).map(entry => ({
       contextId: entry.record.contextId!,
       label: `${entry.trail.join(' › ').slice(0, 100)} · ${entry.record.updatedAt}`,
       module: resolvedParent.module,
@@ -312,20 +307,19 @@ async function resolveNestedAccessAndParent(
       reviewRecord,
       candidate,
       reason:
-        validParentRows.length === 1
-          ? `Confirm which ${parentLabel} record this ${candidate.path.split('/').at(-1) ?? 'record'} belongs to before saving.`
-          : `Multiple parent records exist in ${parentLabel}. Choose which one this ${candidate.path.split('/').at(-1) ?? 'record'} belongs to before saving.`,
+        validParents.length === 1
+          ? `Confirm which ${parentLabel} record this ${childLeaf} belongs to before saving.`
+          : `Multiple parent records exist in ${parentLabel}. Choose which one this ${childLeaf} belongs to before saving.`,
       parentChoices,
       operationId: `review-parent:${candidate.id}:${hash(canonicalJson(parentChoices)).slice(0, 16)}`,
       waitCode: 'CAPTURE_PARENT_REQUIRED',
     });
     return true;
   }
-  const setup = moduleParentSetup(
+  const req = moduleParentSetup(
     item.bundle,
-    exec.directory.map(entry => entry.bundle),
-  );
-  const req = setup.requirements.find(entry => entry.childPath === candidate.path);
+    exec.directory.map(e => e.bundle),
+  ).requirements.find(e => e.childPath === candidate.path);
   throw new JobExecutionError(
     'PARENT_RECORD_REQUIRED',
     req?.explanation ??
@@ -334,78 +328,43 @@ async function resolveNestedAccessAndParent(
   );
 }
 
-async function checkTopLevelAccess(
-  ctx: SaveContext,
-  candidate: CaptureCandidate,
-  access: BackgroundDataResult,
-  connectorName: string | undefined,
-): Promise<boolean> {
-  const { exec, item, path, reviewId, review, reviewRecord } = ctx;
-  if (access.modules?.includes(candidate.module)) return false;
-  if (Boolean(connectorName) || exec.isMcpChannel || review?.status === 'approved') {
-    exec.addPermissionWait(candidate.module, 'write', connectorName);
-    return true;
-  }
-  const { normalizedData, issues: schemaIssues } = await normalizeAndValidate(exec, item, path.schema, candidate.data);
-  const requiredAccess: Record<string, AccessLevel> = { [candidate.module]: 'write' };
-  for (const [mod, level] of Object.entries(requiredFileAccess(candidate.fileLinks, access.modules))) {
-    mergeAccessLevel(requiredAccess, mod, level);
-  }
-  await stageReviewProposal(exec, {
-    reviewId,
-    reviewRecord,
-    candidate: { ...candidate, data: normalizedData },
-    reason: `Review these fields and enable wallet access to ${item.bundle.label} before saving.`,
-    requiredAccess,
-    validationIssues: schemaIssues.length ? schemaIssues : undefined,
-    operationId: `review-access:${candidate.id}:${exec.context.lease.generation}`,
-    waitCode: 'CAPTURE_MODULE_ACCESS_REQUIRED',
-    waitIssues: schemaIssues.length ? schemaIssues : undefined,
-    waitRequiredAccess: requiredAccess,
-  });
-  return true;
-}
-
 export async function checkAccessAndPlacement(
   ctx: SaveContext,
   candidate: CaptureCandidate,
 ): Promise<{ waited: true } | { waited: false; access: BackgroundDataResult; connectorName?: string }> {
   const { exec, item } = ctx;
-  let connectorName: string | undefined;
-  let childConnectorMissing = false;
-  try {
-    connectorName = exec.host.options.checkRequester?.(exec.context, candidate.module);
-  } catch (error) {
-    // A connected tool needs the owner's approval per collection: gather ancestor + child into one request.
-    const request = extractPermissionRequest(error);
-    if (!request) throw error;
-    childConnectorMissing = true;
-    connectorName = typeof request.connectorName === 'string' ? request.connectorName : undefined;
-  }
+  const req = checkConnectorAccess(exec, candidate.module);
   const access = await exec.worker();
   const resolvedParent =
     !candidate.parentContextId && !candidate.parentCandidateId ? appPathParent(item.bundle, candidate.path) : undefined;
-  if (childConnectorMissing) {
+  if (req.missing) {
     if (resolvedParent) {
-      const chain = ancestorChain(item.bundle, candidate.path, exec.directory);
-      for (const mod of [...new Set(chain.map(step => step.module))]) {
-        let modConnectorMissing = false;
+      for (const mod of [...new Set(ancestorChain(item.bundle, candidate.path, exec.directory).map(s => s.module))]) {
+        let modMissing = false;
         try {
           exec.host.options.checkRequester?.(exec.context, mod, mod === candidate.module ? 'write' : 'read');
         } catch (err) {
-          if (err instanceof JobWaitError && err.status === 'waiting_permission') modConnectorMissing = true;
+          if (err instanceof JobWaitError && err.status === 'waiting_permission') modMissing = true;
           else throw err;
         }
-        if (modConnectorMissing || !access.modules?.includes(mod)) {
-          exec.addPermissionWait(mod, mod === candidate.module ? 'write' : 'read', connectorName);
+        if (modMissing || !access.modules?.includes(mod)) {
+          exec.addPermissionWait(mod, mod === candidate.module ? 'write' : 'read', req.connectorName);
         }
       }
     }
-    exec.addPermissionWait(candidate.module, 'write', connectorName);
+    exec.addPermissionWait(candidate.module, 'write', req.connectorName);
     return { waited: true };
   }
-  const waited = resolvedParent
-    ? await resolveNestedAccessAndParent(ctx, candidate, resolvedParent, access, connectorName)
-    : await checkTopLevelAccess(ctx, candidate, access, connectorName);
-  return waited ? { waited: true } : { waited: false, access, connectorName };
+  if (resolvedParent) {
+    return (await resolveNestedAccessAndParent(ctx, candidate, resolvedParent, access, req.connectorName))
+      ? { waited: true }
+      : { waited: false, access, connectorName: req.connectorName };
+  }
+  if (!access.modules?.includes(candidate.module)) {
+    await handleMissingModuleAccess(ctx, candidate, { [candidate.module]: 'write' }, req.connectorName, {
+      includeFileAccess: access.modules ?? [],
+    });
+    return { waited: true };
+  }
+  return { waited: false, access, connectorName: req.connectorName };
 }

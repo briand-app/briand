@@ -212,10 +212,11 @@ export class CaptureService {
   async readRecordById(
     owner: string,
     module: string,
-    path: string,
+    path: string | undefined,
     recordId: string,
     context?: JobExecutionContext,
     parentContextId?: string,
+    fallbackPaths?: readonly string[],
   ): Promise<BackgroundDataRecord | undefined> {
     try {
       const direct = await this.options.data(
@@ -223,7 +224,7 @@ export class CaptureService {
         {
           operation: 'read-record',
           module,
-          path,
+          ...(path ? { path } : {}),
           recordId,
           ...(parentContextId ? { parentContextId } : {}),
         },
@@ -248,19 +249,23 @@ export class CaptureService {
         throw error;
       }
     }
-    const queried = await this.options.data(
-      owner,
-      {
-        operation: 'query',
-        module,
-        path,
-        recordId,
-        limit: 1,
-        ...(parentContextId ? { parentContextId } : {}),
-      },
-      context,
-    );
-    return (queried.records ?? []).find(r => r.id === recordId);
+    for (const queryPath of path ? [path] : (fallbackPaths ?? [])) {
+      const queried = await this.options.data(
+        owner,
+        {
+          operation: 'query',
+          module,
+          path: queryPath,
+          recordId,
+          limit: 1,
+          ...(parentContextId ? { parentContextId } : {}),
+        },
+        context,
+      );
+      const match = (queried.records ?? []).find(r => r.id === recordId);
+      if (match) return match;
+    }
+    return undefined;
   }
 
   async directory(owner: string, context?: JobExecutionContext): Promise<DirectoryModule[]> {

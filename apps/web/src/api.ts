@@ -196,15 +196,6 @@ export interface Run {
   finishReason?: string;
   generationIds?: string[];
   usage?: { promptTokens?: number; completionTokens?: number; totalTokens?: number; cost?: number };
-  subagents?: {
-    id: string;
-    role: string;
-    task: string;
-    status: string;
-    content?: string;
-    reasoningDetails?: unknown[];
-    durationMs?: number;
-  }[];
   reasoningDetails?: Array<Record<string, unknown> & { text?: string; summary?: string }>;
   toolRuns?: TraceToolRun[];
   rounds?: InferenceRoundTrace[];
@@ -221,10 +212,8 @@ export interface Run {
   question?: string;
   url?: string;
   deploymentId?: string;
-  rawOutput?: string;
   extractedCount?: number;
   savedCount?: number;
-  rejectedCandidates?: Array<{ module?: string; path?: string; reason: string }>;
   reviewIds?: string[];
   receiptIds?: string[];
   error?: TraceErrorInfo;

@@ -7,7 +7,7 @@ import { findModule } from '@briand/shared/module-directory';
 import type { PersonalApp } from '@briand/shared/personal-apps';
 import { APPS_PROTOCOL_URI } from '@briand/shared/workspace-protocol';
 import type { InferenceProvider } from './inference.js';
-import { detectAppPromptCapabilities, planningModule, validateAppWorkflow } from './microapp-planning.js';
+import { detectAppPromptCapabilities, planningModule, validateAppWorkflow } from './microapps/planning.js';
 import { MicroAppService } from './microapps/index.js';
 import { resolveBuildAccess } from './microapps/permissions.js';
 import {
@@ -593,68 +593,8 @@ test('PR #23 regressions: delete-only revisions, implicit files/v1 diff, singula
     assert.equal(keepMods.find(m => m.module === EVENTS)?.mayRequestWrite, false);
     assert.equal(effectiveDelete(keepMods.find(m => m.module === EVENTS)), true);
 
-    // (b) Allow edits on added (revisionAccess: 'allow-added'):
-    // Existing bindings keep exact per-operation permissions (ACCOUNTS read-only, HOLDINGS write-only WITHOUT delete,
-    // EVENTS delete-only WITHOUT write), while newly added PLACES is eligible for write & delete!
-    const addedJob = permWorkspace.submit(
-      env.owner,
-      'apps.build',
-      {
-        appId: seededAppId,
-        modules: [ACCOUNTS, HOLDINGS, EVENTS, PLACES],
-        revisionAccess: 'allow-added',
-        request: 'Add a places tab.',
-        interactive: 'auto',
-        publish: false,
-      },
-      'pr23-allow-added-only',
-    );
-    await until(env.ledger, env.owner, addedJob.id, 'succeeded');
-    const addedMods = observedPermPayloads[1].modules as PlanMod[];
-    assert.equal(
-      addedMods.find(m => m.module === ACCOUNTS)?.mayRequestWrite,
-      false,
-      'Allow edits on added must keep existing read-only parent read-only',
-    );
-    assert.equal(effectiveDelete(addedMods.find(m => m.module === ACCOUNTS)), false);
-    assert.equal(
-      addedMods.find(m => m.module === HOLDINGS)?.mayRequestWrite,
-      true,
-      'Allow edits on added preserves existing write permission',
-    );
-    assert.equal(
-      effectiveDelete(addedMods.find(m => m.module === HOLDINGS)),
-      false,
-      'Allow edits on added must NOT expand existing read/write binding to delete',
-    );
-    assert.equal(
-      addedMods.find(m => m.module === HOLDINGS)?.paths[0].operations.includes('delete'),
-      false,
-      'Allow edits on added must NOT expose delete on existing read/write paths',
-    );
-    assert.equal(
-      addedMods.find(m => m.module === EVENTS)?.mayRequestWrite,
-      false,
-      'Allow edits on added must keep existing delete-only collection non-writable',
-    );
-    assert.equal(
-      effectiveDelete(addedMods.find(m => m.module === EVENTS)),
-      true,
-      'Allow edits on added must preserve existing delete-only capability',
-    );
-    assert.equal(
-      addedMods.find(m => m.module === PLACES)?.mayRequestWrite,
-      true,
-      'Newly added collection becomes writable',
-    );
-    assert.equal(
-      effectiveDelete(addedMods.find(m => m.module === PLACES)),
-      true,
-      'Newly added collection becomes deletable',
-    );
-
-    // (c) Direct/legacy API caller omitting revisionAccess and passing writeModules: [HOLDINGS, PLACES]
-    // also preserves HOLDINGS as write-only WITHOUT expanding delete!
+    // (b) Direct/legacy API caller omitting revisionAccess and passing writeModules: [HOLDINGS, PLACES]
+    // preserves HOLDINGS as write-only WITHOUT expanding delete while allowing write+delete on newly added PLACES.
     await permWorkspace.capture.upsertModule(
       env.owner,
       APPS_PROTOCOL_URI,
@@ -677,7 +617,7 @@ test('PR #23 regressions: delete-only revisions, implicit files/v1 diff, singula
       'pr23-legacy-write-modules-added',
     );
     await until(env.ledger, env.owner, legacyAddedJob.id, 'succeeded');
-    const legacyMods = observedPermPayloads[2].modules as PlanMod[];
+    const legacyMods = observedPermPayloads[1].modules as PlanMod[];
     assert.equal(legacyMods.find(m => m.module === HOLDINGS)?.mayRequestWrite, true);
     assert.equal(
       effectiveDelete(legacyMods.find(m => m.module === HOLDINGS)),
@@ -687,44 +627,6 @@ test('PR #23 regressions: delete-only revisions, implicit files/v1 diff, singula
     assert.equal(legacyMods.find(m => m.module === HOLDINGS)?.paths[0].operations.includes('delete'), false);
     assert.equal(legacyMods.find(m => m.module === PLACES)?.mayRequestWrite, true);
     assert.equal(effectiveDelete(legacyMods.find(m => m.module === PLACES)), true);
-
-    // (d) Choose based on app features (revisionAccess: 'automatic'): reconsiders write & delete on ALL collections!
-    await permWorkspace.capture.upsertModule(
-      env.owner,
-      APPS_PROTOCOL_URI,
-      'app',
-      seededAppId,
-      seededApp as unknown as Record<string, unknown>,
-      'reseed-perm-app-auto',
-    );
-    const autoJob = permWorkspace.submit(
-      env.owner,
-      'apps.build',
-      {
-        appId: seededAppId,
-        modules: [ACCOUNTS, HOLDINGS, EVENTS, PLACES],
-        revisionAccess: 'automatic',
-        request: 'Let me manage all four collections freely.',
-        interactive: 'auto',
-        publish: false,
-      },
-      'pr23-auto-reconsider',
-    );
-    await until(env.ledger, env.owner, autoJob.id, 'succeeded');
-    const autoMods = observedPermPayloads[3].modules as PlanMod[];
-    for (const uri of [ACCOUNTS, HOLDINGS, EVENTS, PLACES]) {
-      assert.equal(
-        autoMods.find(m => m.module === uri)?.mayRequestWrite,
-        true,
-        `automatic revision reconsiders write for ${uri}`,
-      );
-      assert.equal(
-        effectiveDelete(autoMods.find(m => m.module === uri)),
-        true,
-        `automatic revision reconsiders delete for ${uri}`,
-      );
-      assert.equal(autoMods.find(m => m.module === uri)?.paths[0].operations.includes('delete'), true);
-    }
   } finally {
     await env.cleanup();
   }
@@ -976,27 +878,45 @@ test('resolveBuildAccess drops delete on removed writeModules while preserving d
   );
 });
 
-test('exportAppSourceZip pre-indexes schemaSnapshot when child binding precedes parent dependency', async () => {
-  const env = await createMicroAppTestEnv({ prefix: 'zip-snap', approveModules: ['tasks'], secret: 'z'.repeat(32) });
+test('exportAppSourceZip resolves child and parent dependencies from the live module directory', async () => {
+  const env = await createMicroAppTestEnv({
+    prefix: 'zip-live',
+    approveModules: ['warranties', 'belongings'],
+    secret: 'z'.repeat(32),
+  });
   const workspace = env.createWorkspace({});
   try {
-    const pUri = 'https://example.org/modules/parent-dep/v1';
-    const cUri = 'https://example.org/modules/child-dep/v1';
-    const marker = 'PINNED_PARENT_SNAPSHOT_MARKER_V1';
-    const [appId, versionId] = ['app-zip-parent-snap', `v-${'a'.repeat(40)}`];
-    const ver = JSON.parse(
-      `{"schemaVersion":1,"appId":"${appId}","versionId":"${versionId}","artifactDigest":"${'d'.repeat(64)}","createdAt":"2026-01-01T00:00:00Z","source":{"tsx":"export default function App(){return null;}","css":""},"manifest":{"schemaVersion":1,"appId":"${appId}","name":"Snap","description":"Snap","runtimeVersion":1,"dataSources":[],"bindings":[{"module":"${cUri}","fingerprint":"fc","paths":["entry"],"permissions":["read"],"schemaSnapshot":{"definition":{"module":"${cUri}","published":true,"uses":{"parent":"${pUri}"},"types":{"entry":{"schema":"${cUri}/s","dataFormats":["application/json"]}},"structure":{"entry":{}}},"schemas":{"${cUri}/s":{"type":"object","properties":{"note":{"type":"string"}}}}}},{"module":"${pUri}","fingerprint":"fp","paths":["root"],"permissions":["read"],"schemaSnapshot":{"definition":{"module":"${pUri}","published":true,"types":{"root":{"schema":"${pUri}/s","dataFormats":["application/json"]}},"structure":{"root":{}}},"schemas":{"${pUri}/s":{"type":"object","description":"${marker}","properties":{"title":{"type":"string"}}}}}}]}}`,
-    );
+    const wUri = findModule('warranties')!.bundle.definition.module;
+    const bUri = findModule('belongings')!.bundle.definition.module;
+    const [appId, versionId] = ['app-zip-parent-live', `v-${'a'.repeat(40)}`];
     await workspace.capture.upsertModule(
       env.owner,
       APPS_PROTOCOL_URI,
       'appVersion',
       `${appId}:${versionId}`,
-      ver,
+      {
+        schemaVersion: 1,
+        appId,
+        versionId,
+        artifactDigest: 'd'.repeat(64),
+        createdAt: '2026-01-01T00:00:00Z',
+        source: { tsx: 'export default function App(){return null;}', css: '' },
+        manifest: {
+          schemaVersion: 1,
+          appId,
+          name: 'Warranties',
+          description: 'Warranties',
+          runtimeVersion: 1,
+          dataSources: [],
+          bindings: [{ module: wUri, fingerprint: 'fw', paths: ['item/warranty'], permissions: ['read'] }],
+        },
+      },
       'seed-zip',
     );
     const exported = await workspace.microapps.exportAppSourceZip(env.owner, appId, versionId);
-    assert.ok(exported?.zip.toString('utf8').includes(marker));
+    const content = exported?.zip.toString('utf8') ?? '';
+    assert.ok(content.includes(wUri), 'exported ZIP includes bound child module');
+    assert.ok(content.includes(bUri), 'exported ZIP transitively includes live parent module dependency');
   } finally {
     await env.cleanup();
   }

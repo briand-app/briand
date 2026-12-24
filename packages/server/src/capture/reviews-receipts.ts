@@ -314,31 +314,94 @@ export async function decideReview(
   return next;
 }
 
+interface ReceiptLiveState {
+  existsNow: boolean;
+  unavailable?: boolean;
+  currentData?: Record<string, unknown>;
+  currentDataCid?: string;
+  changedSinceSave: boolean;
+  canUndo: boolean;
+  reason?: string;
+}
+
+const isDeleteReceipt = (receipt: CaptureReceipt) =>
+  receipt.operation === 'delete' || (receipt.after === null && isRecord(receipt.before));
+
+function evaluateReceiptLiveState(
+  receipt: CaptureReceipt,
+  current: BackgroundDataRecord | undefined,
+  readError?: unknown,
+): ReceiptLiveState {
+  const cur = current ? { currentData: current.data, currentDataCid: current.dataCid } : {};
+  if (receipt.undoneAt) {
+    return {
+      existsNow: Boolean(current),
+      ...(readError ? { unavailable: true } : {}),
+      ...cur,
+      changedSinceSave: false,
+      canUndo: false,
+      reason: 'This change has already been undone.',
+    };
+  }
+  if (readError) {
+    const err = readError as { code?: unknown; status?: unknown };
+    const isPerm =
+      err.status === 401 ||
+      err.status === 403 ||
+      ['BACKGROUND_PERMISSION_REQUIRED', 'NO_DELEGATED_SESSION', 'REVOKED'].includes(String(err.code ?? ''));
+    return {
+      existsNow: false,
+      unavailable: true,
+      changedSinceSave: false,
+      canUndo: false,
+      reason: isPerm
+        ? 'Wallet access to this collection is needed to verify the current record before undoing.'
+        : 'Unable to reach your DWN to verify the current record right now. Try again shortly.',
+    };
+  }
+  if (isDeleteReceipt(receipt)) {
+    const existsNow = Boolean(current);
+    return {
+      existsNow,
+      ...cur,
+      changedSinceSave: existsNow,
+      canUndo: !existsNow,
+      ...(existsNow ? { reason: 'A record with this ID already exists.' } : {}),
+    };
+  }
+  if (!current) {
+    return {
+      existsNow: false,
+      changedSinceSave: true,
+      canUndo: false,
+      reason: 'This record was already deleted after the save.',
+    };
+  }
+  const changedSinceSave = receipt.afterDataCid
+    ? current.dataCid !== receipt.afterDataCid
+    : canonicalJson(current.data) !== canonicalJson(receipt.after);
+  return {
+    existsNow: true,
+    ...cur,
+    changedSinceSave,
+    canUndo: !changedSinceSave,
+    ...(changedSinceSave
+      ? { reason: 'This record was edited after the saved change. Automatic undo will not overwrite newer edits.' }
+      : {}),
+  };
+}
+
 export async function getReceiptDetail(
   host: CaptureService,
   owner: string,
   operationId: string,
-): Promise<
-  | {
-      receipt: CaptureReceipt & { id: string };
-      live: {
-        existsNow: boolean;
-        unavailable?: boolean;
-        currentData?: Record<string, unknown>;
-        currentDataCid?: string;
-        changedSinceSave: boolean;
-        canUndo: boolean;
-        reason?: string;
-      };
-    }
-  | undefined
-> {
+): Promise<{ receipt: CaptureReceipt & { id: string }; live: ReceiptLiveState } | undefined> {
   if (!operationId || operationId.length > 240) return undefined;
-  const rows = await host.records(owner, WORKSPACE_PROTOCOL_URI, 'receipt', undefined, { key: hash(operationId) });
-  const record = rows[0];
+  const record = (
+    await host.records(owner, WORKSPACE_PROTOCOL_URI, 'receipt', undefined, { key: hash(operationId) })
+  )[0];
   if (!record) return undefined;
   const receipt = { ...(record.data as unknown as CaptureReceipt), id: record.id };
-  const isDelete = receipt.operation === 'delete' || (receipt.after === null && isRecord(receipt.before));
   let current: BackgroundDataRecord | undefined;
   let readError: unknown;
   try {
@@ -352,208 +415,8 @@ export async function getReceiptDetail(
     );
   } catch (error) {
     readError = error;
-    current = undefined;
   }
-  if (receipt.undoneAt) {
-    return {
-      receipt,
-      live: {
-        existsNow: Boolean(current),
-        ...(readError ? { unavailable: true } : {}),
-        ...(current ? { currentData: current.data, currentDataCid: current.dataCid } : {}),
-        changedSinceSave: false,
-        canUndo: false,
-        reason: 'This change has already been undone.',
-      },
-    };
-  }
-  if (readError) {
-    const err = readError as { code?: unknown; status?: unknown };
-    const isPerm =
-      err.status === 401 ||
-      err.status === 403 ||
-      ['BACKGROUND_PERMISSION_REQUIRED', 'NO_DELEGATED_SESSION', 'REVOKED'].includes(String(err.code ?? ''));
-    return {
-      receipt,
-      live: {
-        existsNow: false,
-        unavailable: true,
-        changedSinceSave: false,
-        canUndo: false,
-        reason: isPerm
-          ? 'Wallet access to this collection is needed to verify the current record before undoing.'
-          : 'Unable to reach your DWN to verify the current record right now. Try again shortly.',
-      },
-    };
-  }
-  if (isDelete) {
-    const existsNow = Boolean(current);
-    return {
-      receipt,
-      live: {
-        existsNow,
-        ...(current ? { currentData: current.data, currentDataCid: current.dataCid } : {}),
-        changedSinceSave: existsNow,
-        canUndo: !existsNow,
-        ...(existsNow ? { reason: 'A record with this ID already exists.' } : {}),
-      },
-    };
-  }
-  if (!current) {
-    return {
-      receipt,
-      live: {
-        existsNow: false,
-        changedSinceSave: true,
-        canUndo: false,
-        reason: 'This record was already deleted after the save.',
-      },
-    };
-  }
-  const changedSinceSave = receipt.afterDataCid
-    ? current.dataCid !== receipt.afterDataCid
-    : canonicalJson(current.data) !== canonicalJson(receipt.after);
-  return {
-    receipt,
-    live: {
-      existsNow: true,
-      currentData: current.data,
-      currentDataCid: current.dataCid,
-      changedSinceSave,
-      canUndo: !changedSinceSave,
-      ...(changedSinceSave
-        ? { reason: 'This record was edited after the saved change. Automatic undo will not overwrite newer edits.' }
-        : {}),
-    },
-  };
-}
-
-async function undoDeleteReceipt(
-  host: CaptureService,
-  owner: string,
-  receipt: CaptureReceipt,
-  receiptRecord: BackgroundDataRecord,
-  context: JobExecutionContext,
-): Promise<JobOutcome> {
-  const existing = (
-    await host.options.data(
-      owner,
-      {
-        operation: 'query',
-        module: receipt.module,
-        path: receipt.path,
-        recordId: receipt.recordId,
-        parentContextId: receipt.parentContextId,
-      },
-      context,
-    )
-  ).records?.[0];
-  if (existing) throw new JobExecutionError('UNDO_RECORD_CHANGED', 'This record already exists in your DWN.', false);
-  const operationId = `undo:${receipt.operationId}`;
-  const result = await host.options.data(
-    owner,
-    {
-      operation: 'commit',
-      module: receipt.module,
-      path: receipt.path,
-      operationId,
-      ...(receipt.parentContextId ? { parentContextId: receipt.parentContextId } : {}),
-      data: receipt.before as Record<string, unknown>,
-    },
-    context,
-  );
-  if (!result.committed || !result.recordId)
-    throw new JobExecutionError('UNDO_UNCONFIRMED', 'The DWN has not confirmed restoring this record.');
-  await host.upsert(
-    owner,
-    'receipt',
-    receipt.operationId,
-    asData({ ...receipt, undoneAt: context.lease.job.createdAt }),
-    `undo-receipt:${receipt.operationId}`,
-    context,
-    receiptRecord,
-  );
-  return { result: { status: 'undone', recordId: result.recordId } };
-}
-
-async function undoWriteReceipt(
-  host: CaptureService,
-  owner: string,
-  receipt: CaptureReceipt,
-  receiptRecord: BackgroundDataRecord,
-  context: JobExecutionContext,
-): Promise<JobOutcome> {
-  let checkpoint = context.lease.checkpoint as { expectedDataCid?: string } | undefined;
-  if (!checkpoint?.expectedDataCid) {
-    const current = (
-      await host.options.data(
-        owner,
-        {
-          operation: 'query',
-          module: receipt.module,
-          path: receipt.path,
-          recordId: receipt.recordId,
-          parentContextId: receipt.parentContextId,
-        },
-        context,
-      )
-    ).records?.[0];
-    if (
-      !current ||
-      (receipt.afterDataCid
-        ? current.dataCid !== receipt.afterDataCid
-        : canonicalJson(current.data) !== canonicalJson(receipt.after))
-    )
-      throw new JobExecutionError(
-        'UNDO_RECORD_CHANGED',
-        'This record was edited after it was saved, so undo would overwrite that edit. Open it in Data to change it.',
-        false,
-      );
-    checkpoint = { expectedDataCid: current.dataCid };
-    context.checkpoint('undo_prepared', checkpoint);
-  }
-  const operationId = `undo:${receipt.operationId}`;
-  if (isRecord(receipt.before)) {
-    const result = await host.options.data(
-      owner,
-      {
-        operation: 'commit',
-        module: receipt.module,
-        path: receipt.path,
-        operationId,
-        recordId: receipt.recordId,
-        expectedDataCid: checkpoint.expectedDataCid,
-        ...(receipt.parentContextId ? { parentContextId: receipt.parentContextId } : {}),
-        data: receipt.before,
-      },
-      context,
-    );
-    if (!result.committed) throw new JobExecutionError('UNDO_UNCONFIRMED', 'The DWN has not confirmed this undo.');
-  } else {
-    const result = await host.options.data(
-      owner,
-      {
-        operation: 'delete',
-        module: receipt.module,
-        path: receipt.path,
-        operationId,
-        recordId: receipt.recordId,
-        expectedDataCid: checkpoint.expectedDataCid!,
-      },
-      context,
-    );
-    if (!result.deleted) throw new JobExecutionError('UNDO_UNCONFIRMED', 'The DWN has not confirmed this undo.');
-  }
-  await host.upsert(
-    owner,
-    'receipt',
-    receipt.operationId,
-    asData({ ...receipt, undoneAt: context.lease.job.createdAt }),
-    `undo-receipt:${receipt.operationId}`,
-    context,
-    receiptRecord,
-  );
-  return { result: { status: 'undone', recordId: receipt.recordId } };
+  return { receipt, live: evaluateReceiptLiveState(receipt, current, readError) };
 }
 
 export async function undoCapture(
@@ -570,8 +433,75 @@ export async function undoCapture(
   if (!receiptRecord) throw new JobExecutionError('RECEIPT_NOT_FOUND', 'The captured save could not be found.', false);
   const receipt = receiptRecord.data as unknown as CaptureReceipt;
   if (receipt.undoneAt) return { result: { status: 'undone', recordId: receipt.recordId } };
-  if (receipt.operation === 'delete' || (receipt.after === null && isRecord(receipt.before))) {
-    return undoDeleteReceipt(host, owner, receipt, receiptRecord, context);
+
+  const isDelete = isDeleteReceipt(receipt);
+  let checkpoint = context.lease.checkpoint as { expectedDataCid?: string } | undefined;
+  if (isDelete || !checkpoint?.expectedDataCid) {
+    const current = await host.readRecordById(
+      owner,
+      receipt.module,
+      receipt.path,
+      receipt.recordId,
+      context,
+      receipt.parentContextId,
+    );
+    if (!evaluateReceiptLiveState(receipt, current).canUndo) {
+      throw new JobExecutionError(
+        'UNDO_RECORD_CHANGED',
+        isDelete
+          ? 'This record already exists in your DWN.'
+          : 'This record was edited after it was saved, so undo would overwrite that edit. Open it in Data to change it.',
+        false,
+      );
+    }
+    if (!isDelete) {
+      checkpoint = { expectedDataCid: current!.dataCid };
+      context.checkpoint('undo_prepared', checkpoint);
+    }
   }
-  return undoWriteReceipt(host, owner, receipt, receiptRecord, context);
+
+  const operationId = `undo:${receipt.operationId}`;
+  const restoresData = isDelete || isRecord(receipt.before);
+  const result = restoresData
+    ? await host.options.data(
+        owner,
+        {
+          operation: 'commit',
+          module: receipt.module,
+          path: receipt.path,
+          operationId,
+          ...(!isDelete ? { recordId: receipt.recordId, expectedDataCid: checkpoint!.expectedDataCid } : {}),
+          ...(receipt.parentContextId ? { parentContextId: receipt.parentContextId } : {}),
+          data: receipt.before as Record<string, unknown>,
+        },
+        context,
+      )
+    : await host.options.data(
+        owner,
+        {
+          operation: 'delete',
+          module: receipt.module,
+          path: receipt.path,
+          operationId,
+          recordId: receipt.recordId,
+          expectedDataCid: checkpoint!.expectedDataCid!,
+        },
+        context,
+      );
+  if (restoresData ? !result.committed || (isDelete && !result.recordId) : !result.deleted) {
+    throw new JobExecutionError(
+      'UNDO_UNCONFIRMED',
+      isDelete ? 'The DWN has not confirmed restoring this record.' : 'The DWN has not confirmed this undo.',
+    );
+  }
+  await host.upsert(
+    owner,
+    'receipt',
+    receipt.operationId,
+    asData({ ...receipt, undoneAt: context.lease.job.createdAt }),
+    `undo-receipt:${receipt.operationId}`,
+    context,
+    receiptRecord,
+  );
+  return { result: { status: 'undone', recordId: isDelete ? result.recordId! : receipt.recordId } };
 }

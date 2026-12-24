@@ -270,7 +270,6 @@ describe('Cloud Coordinator, Cloudflare container provisioner and /api/backgroun
         events.push(`destroy:${id}`), { machineDestroyed: true, volumeDeleted: true }
       ),
       listLiveMachines: async () => [],
-      listLiveVolumes: async () => [],
     };
     return { fleetLedger, provisioner, events };
   }

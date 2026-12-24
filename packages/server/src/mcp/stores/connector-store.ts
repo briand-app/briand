@@ -1,65 +1,23 @@
-import type { Enbox } from '@enbox/api';
-import type {
-  BackgroundDataOperation,
-  BackgroundDataRecord,
-  BackgroundDataResult,
-} from '@briand/shared/background-data';
 import { BRIAND_PROTOCOL_URI } from '@briand/shared/briand-protocol';
 import type { ConnectorRegistrationEntry } from '@briand/shared/capability-contract';
-import { normalizeMemoryRecord, type MemoryRecord } from '@briand/shared/memory';
+import type { MemoryRecord } from '@briand/shared/memory';
 import { PROFILE_PROTOCOL_URI } from '@briand/shared/module-directory';
 import type { McpConnectedProfile } from '@briand/shared/profile-identity';
-import type { RecordSortOrder } from '@briand/shared/record-temporal';
-import { suppressedDigestsFromPurgeRows } from '../../memory.js';
 import type { SealedDelegatePayload, WorkloadKeySealer } from '../../wallet-oauth/workload-sealer.js';
 import {
   MemoryMcpError,
-  type McpModuleRecord,
-  type McpModuleRecordPageResult,
-  type McpModuleRecordPageState,
   type McpSessionRecord,
   type McpSessionsPageResult,
   type McpSessionsPageState,
   type MemoryMcpDataStore,
   type SearchRecordHandleTarget,
 } from '../server/types.js';
-import { isPermissionError } from '../session-reader.js';
-import {
-  appendNativeSessionMessage,
-  collectPaginatedConversations,
-  collectPaginatedSessionMessages,
-  projectConnectedProfile,
-  queryMemoriesWithCoverageFromEnbox,
-  queryProfileFromEnbox,
-  queryPurgedDigestsWithCoverageFromEnbox,
-  querySessionsPageFromEnbox,
-  runSessionsPageQuery,
-  toRawConversationRow,
-  type NativeSessionMessage,
-  type RawConversationRow,
-} from './enbox-assistant-queries.js';
-import { queryModuleRecordByIdFromEnbox, queryModuleRecordsPageFromEnbox } from './enbox-module-queries.js';
-import type { DelegatedDwnSessionPool } from './session-pool.js';
 import type { PersistentMcpStagingStore } from './staging-store.js';
 
 export type MachineDelegatedReadOperation =
   | { operation: 'listMemories' }
   | { operation: 'listPurgedDigests' }
   | { operation: 'querySessionsPage'; conversationId?: string; state?: McpSessionsPageState; maxConversations?: number }
-  | {
-      operation: 'queryModuleRecordsPage';
-      protocol: string;
-      path: string;
-      parentContextId?: string;
-      query?: string;
-      since?: string;
-      until?: string;
-      sort?: RecordSortOrder;
-      limit: number;
-      state?: McpModuleRecordPageState;
-      maxScanRows?: number;
-    }
-  | { operation: 'getModuleRecord'; protocol: string; path: string; recordId: string; parentContextId?: string }
   | { operation: 'readProfile' };
 
 export interface MachineDelegatedReadResult {
@@ -69,8 +27,6 @@ export interface MachineDelegatedReadResult {
   purgedDigestsComplete?: boolean;
   sessions?: McpSessionRecord[];
   sessionsPage?: McpSessionsPageResult;
-  moduleRecordsPage?: McpModuleRecordPageResult;
-  moduleRecord?: McpModuleRecord;
   profile?: McpConnectedProfile;
 }
 
@@ -88,90 +44,42 @@ export interface DelegatedConnectorMcpStoreOptions {
   getConnectorEntry: () => ConnectorRegistrationEntry | undefined;
   sealer: WorkloadKeySealer;
   staging: PersistentMcpStagingStore;
-  sessionPool: DelegatedDwnSessionPool;
   enclaveReadExecutor?: EnclaveDelegatedReadExecutor;
-  /**
-   * Reads the owner's DWN through Briand's own background session on the worker.
-   * Used for tools connected without a wallet delegate of their own (quick connect);
-   * the MCP server still applies the connector's memory and session scopes.
-   */
-  readOwnerRecords?: (module: string, path: string) => Promise<BackgroundDataRecord[]>;
-  executeOwnerData?: (op: BackgroundDataOperation) => Promise<BackgroundDataResult>;
-}
-
-type LiveDelegate =
-  | { mode: 'enclave'; entry: ConnectorRegistrationEntry; unsealed: SealedDelegatePayload }
-  | { mode: 'local-pool'; entry: ConnectorRegistrationEntry; unsealed: SealedDelegatePayload };
-
-function mapOwnerSessionError(error: unknown): never {
-  if (
-    ['NO_DELEGATED_SESSION', 'BACKGROUND_PERMISSION_REQUIRED', 'REVOKED'].includes(
-      (error as { code?: string }).code ?? '',
-    )
-  ) {
-    throw new MemoryMcpError(
-      'Open Briand and allow background access so connected tools can read your data.',
-      403,
-      'NO_DELEGATED_SESSION',
-    );
-  }
-  throw error;
-}
-
-function liveDelegateScopes(live: LiveDelegate): readonly string[] {
-  return live.unsealed.scopeProtocols ?? live.unsealed.delegatedSession?.scopeProtocols ?? [];
 }
 
 /**
- * The MCP data source for one connected tool. Every read goes to the owner's DWN:
- * through the tool's own sealed wallet delegate when it has one (OAuth), otherwise
- * through Briand's background session. The Gateway keeps no copy of the data.
+ * Enclave-only MCP data adapter for one connected tool. Every delegated read is
+ * executed inside the owner's isolated Worker Machine (`enclaveReadExecutor`),
+ * keeping per-connector DWN delegate keys off the Gateway.
  */
 export class DelegatedConnectorMcpStore implements MemoryMcpDataStore {
   constructor(private readonly options: DelegatedConnectorMcpStoreOptions) {}
 
-  private async resolveLiveDelegate(): Promise<LiveDelegate | undefined> {
+  private async resolveEnclaveDelegate(): Promise<{
+    entry: ConnectorRegistrationEntry;
+    unsealed: SealedDelegatePayload;
+  }> {
     const entry = this.options.getConnectorEntry();
-    if (!entry || entry.revokedAt) return undefined;
+    if (!entry || entry.revokedAt) {
+      throw new MemoryMcpError('Connector registration is missing or revoked.', 401, 'REVOKED');
+    }
     const unsealed = await this.options.sealer.unsealDelegate(
       this.options.ownerDid,
       entry.entryId,
       entry.grantGeneration,
     );
-    if (!unsealed) return undefined;
-    if (unsealed.enclaveDelegatedEnvelope && this.options.enclaveReadExecutor) {
-      return { mode: 'enclave', entry, unsealed };
+    if (!unsealed?.enclaveDelegatedEnvelope || !this.options.enclaveReadExecutor) {
+      throw new MemoryMcpError(
+        'Open Briand and reconnect this tool so it can read your data.',
+        403,
+        'NO_DELEGATED_SESSION',
+      );
     }
-    const delegateDid = unsealed.delegatePortableDid ?? unsealed.delegatedSession?.delegatePortableDid;
-    const grants = unsealed.delegateGrants ?? unsealed.delegatedSession?.delegateGrants;
-    if (!delegateDid || !grants || grants.length === 0) {
-      return undefined;
-    }
-    return { mode: 'local-pool', entry, unsealed };
+    return { entry, unsealed };
   }
 
-  private async resolveLiveModuleAccess(
-    protocol: string,
-  ): Promise<{ live: LiveDelegate; scopes: readonly string[] } | undefined> {
-    const live = await this.resolveLiveDelegate();
-    if (!live) return undefined;
-    const scopes = liveDelegateScopes(live);
-    if (!live.entry.allowedProtocols.includes(protocol) || !scopes.includes(protocol)) return undefined;
-    return { live, scopes };
-  }
-
-  /** Reads through Briand's background session, explaining the one fix the owner can make. */
-  private async ownerRecords(module: string, path: string): Promise<BackgroundDataRecord[]> {
-    if (!this.options.readOwnerRecords) return [];
-    try {
-      return await this.options.readOwnerRecords(module, path);
-    } catch (error) {
-      mapOwnerSessionError(error);
-    }
-  }
-
-  private executeEnclaveRead(
-    live: LiveDelegate,
+  private async executeRead(
+    live: { entry: ConnectorRegistrationEntry; unsealed: SealedDelegatePayload },
     request: MachineDelegatedReadOperation,
   ): Promise<MachineDelegatedReadResult> {
     return this.options.enclaveReadExecutor!.executeDelegatedRead({
@@ -182,100 +90,20 @@ export class DelegatedConnectorMcpStore implements MemoryMcpDataStore {
     });
   }
 
-  private async withRemoteEnbox<T>(
-    live: { entry: ConnectorRegistrationEntry; unsealed: SealedDelegatePayload },
-    fn: (enbox: Enbox) => Promise<T>,
-  ): Promise<T> {
-    return this.options.sessionPool.withHandle(live.entry, live.unsealed, async handle => {
-      try {
-        return await fn(handle.enbox);
-      } catch (err) {
-        const code = (err as { status?: { code?: number } })?.status?.code;
-        const msg = err instanceof Error ? err.message : String(err);
-        if (code === 401 || code === 403 || /unauthorized|forbidden|revoked|grant/i.test(msg)) {
-          await this.options.sessionPool.evictForConnector(live.entry.ownerDid, live.entry.entryId);
-          throw new MemoryMcpError(
-            'Remote DWN rejected delegated read grant (revoked or unauthorized).',
-            401,
-            'REVOKED',
-          );
-        }
-        throw err;
-      }
-    });
-  }
-
   async listMemoriesWithCoverage(): Promise<{ memories: MemoryRecord[]; complete: boolean }> {
-    const live = await this.resolveLiveDelegate();
-    let stored: MemoryRecord[];
-    let complete = true;
-    if (!live) {
-      const records = await this.ownerRecords(BRIAND_PROTOCOL_URI, 'memory');
-      stored = records.map(record =>
-        normalizeMemoryRecord({ ...record.data, id: record.id } as unknown as MemoryRecord),
-      );
-    } else if (live.mode === 'enclave') {
-      const res = await this.executeEnclaveRead(live, { operation: 'listMemories' });
-      stored = res.memories ?? [];
-      complete = res.memoriesComplete !== false;
-    } else {
-      const res = await this.withRemoteEnbox(live, enbox => queryMemoriesWithCoverageFromEnbox(enbox));
-      stored = res.memories;
-      complete = res.complete;
-    }
-    return { memories: stored, complete };
+    const live = await this.resolveEnclaveDelegate();
+    const res = await this.executeRead(live, { operation: 'listMemories' });
+    return { memories: res.memories ?? [], complete: res.memoriesComplete !== false };
   }
 
   async listMemories(): Promise<MemoryRecord[]> {
     return (await this.listMemoriesWithCoverage()).memories;
   }
 
-  private async readOwnerProfile(): Promise<McpConnectedProfile | undefined> {
-    const entry = this.options.getConnectorEntry();
-    if (!entry || entry.revokedAt || !entry.allowedProtocols.includes(PROFILE_PROTOCOL_URI)) {
-      return undefined;
-    }
-    if (!this.options.readOwnerRecords) return undefined;
-    try {
-      const profiles = await this.ownerRecords(PROFILE_PROTOCOL_URI, 'profile');
-      const root = profiles[0];
-      if (!root) {
-        return { ownerDid: this.options.ownerDid, exists: false, isPlaceholderDisplayName: true };
-      }
-      let linkRows: Array<{ data: unknown; contextId?: string }> = [];
-      try {
-        const rawLinks = await this.ownerRecords(PROFILE_PROTOCOL_URI, 'profile/link');
-        linkRows = rawLinks.slice(0, 20).map(r => ({
-          data: r.data,
-          ...(r.contextId ? { contextId: r.contextId } : {}),
-        }));
-      } catch {
-        // Links are optional.
-      }
-      return projectConnectedProfile(this.options.ownerDid, root.data, linkRows, {
-        rootContextId: root.contextId,
-        updatedAt: root.updatedAt || root.createdAt || undefined,
-      });
-    } catch (error) {
-      if (error instanceof MemoryMcpError && (error.code === 'NO_DELEGATED_SESSION' || error.code === 'REVOKED')) {
-        throw error;
-      }
-      return undefined;
-    }
-  }
-
   async readProfile(): Promise<McpConnectedProfile | undefined> {
-    const live = await this.resolveLiveDelegate();
-    if (!live) return this.readOwnerProfile();
-    const scopes = liveDelegateScopes(live);
-    if (!live.entry.allowedProtocols.includes(PROFILE_PROTOCOL_URI) || !scopes.includes(PROFILE_PROTOCOL_URI)) {
-      return undefined;
-    }
-    if (live.mode === 'enclave') {
-      const res = await this.executeEnclaveRead(live, { operation: 'readProfile' });
-      return res.profile;
-    }
-    return this.withRemoteEnbox(live, enbox => queryProfileFromEnbox(enbox));
+    const live = await this.resolveEnclaveDelegate();
+    if (!live.entry.allowedProtocols.includes(PROFILE_PROTOCOL_URI)) return undefined;
+    return (await this.executeRead(live, { operation: 'readProfile' })).profile;
   }
 
   async listPurgedDigestsWithCoverage(): Promise<{
@@ -283,25 +111,16 @@ export class DelegatedConnectorMcpStore implements MemoryMcpDataStore {
     complete: boolean;
     dataAuthorized: boolean;
   }> {
-    const live = await this.resolveLiveDelegate();
-    if (!live) {
-      const tombstones = await this.ownerRecords(BRIAND_PROTOCOL_URI, 'purge');
-      return { digests: suppressedDigestsFromPurgeRows(tombstones), complete: true, dataAuthorized: true };
-    }
-    const scopes = new Set([...(live.unsealed.scopeProtocols ?? []), ...live.entry.allowedProtocols]);
-    if (!scopes.has(BRIAND_PROTOCOL_URI)) {
+    const live = await this.resolveEnclaveDelegate();
+    if (!live.entry.allowedProtocols.includes(BRIAND_PROTOCOL_URI)) {
       return { digests: new Set(), complete: false, dataAuthorized: false };
     }
-    if (live.mode === 'enclave') {
-      const res = await this.executeEnclaveRead(live, { operation: 'listPurgedDigests' });
-      return {
-        digests: new Set(res.purgedDigests ?? []),
-        complete: res.purgedDigestsComplete !== false,
-        dataAuthorized: true,
-      };
-    }
-    const res = await this.withRemoteEnbox(live, enbox => queryPurgedDigestsWithCoverageFromEnbox(enbox));
-    return { digests: new Set(res.digests), complete: res.complete, dataAuthorized: true };
+    const res = await this.executeRead(live, { operation: 'listPurgedDigests' });
+    return {
+      digests: new Set(res.purgedDigests ?? []),
+      complete: res.purgedDigestsComplete !== false,
+      dataAuthorized: true,
+    };
   }
 
   async listPurgedDigests(): Promise<ReadonlySet<string>> {
@@ -316,240 +135,14 @@ export class DelegatedConnectorMcpStore implements MemoryMcpDataStore {
       signal?: AbortSignal;
     } = {},
   ): Promise<McpSessionsPageResult> {
-    const live = await this.resolveLiveDelegate();
-    if (!live) {
-      return this.queryOwnerSessionsPage(input);
-    }
-    if (live.mode === 'enclave') {
-      const result = await this.executeEnclaveRead(live, {
-        operation: 'querySessionsPage',
-        ...(input.conversationId ? { conversationId: input.conversationId } : {}),
-        ...(input.state ? { state: input.state } : {}),
-        ...(input.maxConversations ? { maxConversations: input.maxConversations } : {}),
-      });
-      return result.sessionsPage ?? { sessions: result.sessions ?? [], hasMore: false, coverage: 'complete' };
-    }
-    return this.withRemoteEnbox(live, enbox => querySessionsPageFromEnbox(enbox, input));
-  }
-
-  private async fetchOwnerConversationsPage(
-    input: { conversationId?: string; state?: McpSessionsPageState; signal?: AbortSignal },
-    maxConversations: number,
-    seenCursors: Set<string>,
-  ): Promise<{ rawConvs: RawConversationRow[]; hasMoreConversations: boolean; nextProviderCursor: unknown }> {
-    const executeData = this.options.executeOwnerData;
-    if (!executeData) {
-      const allConvs = await this.ownerRecords(BRIAND_PROTOCOL_URI, 'conversation');
-      const filtered = input.conversationId ? allConvs.filter(c => c.id === input.conversationId) : allConvs;
-      return {
-        rawConvs: filtered.map(r => toRawConversationRow(r.id, r.data, r.updatedAt)),
-        hasMoreConversations: false,
-        nextProviderCursor: undefined,
-      };
-    }
-
-    try {
-      if (input.conversationId) {
-        const read = await executeData({
-          operation: 'read-record',
-          module: BRIAND_PROTOCOL_URI,
-          path: 'conversation',
-          recordId: input.conversationId,
-        });
-        return {
-          rawConvs: read.record ? [toRawConversationRow(read.record.id, read.record.data, read.record.updatedAt)] : [],
-          hasMoreConversations: false,
-          nextProviderCursor: undefined,
-        };
-      }
-      return await collectPaginatedConversations(
-        input.state?.providerCursor,
-        maxConversations,
-        seenCursors,
-        async (limit, cursor) => {
-          const page = await executeData({
-            operation: 'query',
-            module: BRIAND_PROTOCOL_URI,
-            path: 'conversation',
-            limit,
-            ...(cursor ? { cursor } : {}),
-          });
-          return {
-            rows: (page.records ?? []).map(r => toRawConversationRow(r.id, r.data, r.updatedAt)),
-            cursor: page.cursor,
-          };
-        },
-        input.signal,
-      );
-    } catch (error) {
-      mapOwnerSessionError(error);
-    }
-  }
-
-  private async fetchOwnerMessagesForConversations(
-    targetIds: ReadonlySet<string>,
-    signal?: AbortSignal,
-  ): Promise<{ byConv: Map<string, NativeSessionMessage[]>; metadataOnly: boolean; messagesTruncated: boolean }> {
-    const executeData = this.options.executeOwnerData;
-    if (executeData) {
-      return collectPaginatedSessionMessages(
-        targetIds,
-        async msgCursor => {
-          const page = await executeData({
-            operation: 'query',
-            module: BRIAND_PROTOCOL_URI,
-            path: 'message',
-            limit: 100,
-            ...(msgCursor ? { cursor: msgCursor } : {}),
-          });
-          return {
-            records: (page.records ?? []).map(msg => ({
-              id: msg.id,
-              data: msg.data,
-              fallbackCreatedAt: msg.createdAt || msg.updatedAt,
-            })),
-            cursor: page.cursor,
-          };
-        },
-        signal,
-      );
-    }
-
-    const byConv = new Map<string, NativeSessionMessage[]>();
-    let metadataOnly = false;
-    try {
-      const messages = await this.ownerRecords(BRIAND_PROTOCOL_URI, 'message');
-      for (const msg of messages) {
-        appendNativeSessionMessage(byConv, targetIds, msg.id, msg.data, msg.createdAt || msg.updatedAt);
-      }
-    } catch (error) {
-      if (isPermissionError(error)) {
-        metadataOnly = true;
-      } else {
-        throw new MemoryMcpError('The DWN could not confirm this message read.', 503, 'DWN_UNAVAILABLE');
-      }
-    }
-    return { byConv, metadataOnly, messagesTruncated: false };
-  }
-
-  private async queryOwnerSessionsPage(input: {
-    conversationId?: string;
-    state?: McpSessionsPageState;
-    maxConversations?: number;
-    signal?: AbortSignal;
-  }): Promise<McpSessionsPageResult> {
-    const executeOwnerData = this.options.executeOwnerData;
-    return runSessionsPageQuery(input, {
-      fetchConversations: (maxConversations, seenCursors) =>
-        this.fetchOwnerConversationsPage(input, maxConversations, seenCursors),
-      fetchMessages: targetIds => this.fetchOwnerMessagesForConversations(targetIds, input.signal),
-      ...(executeOwnerData
-        ? {
-            fetchSnapshots: async targetIds => {
-              const res = await executeOwnerData({
-                operation: 'session-snapshots',
-                conversationIds: [...targetIds],
-              });
-              return res.sessionSnapshots ?? {};
-            },
-          }
-        : {}),
+    const live = await this.resolveEnclaveDelegate();
+    const result = await this.executeRead(live, {
+      operation: 'querySessionsPage',
+      ...(input.conversationId ? { conversationId: input.conversationId } : {}),
+      ...(input.state ? { state: input.state } : {}),
+      ...(input.maxConversations ? { maxConversations: input.maxConversations } : {}),
     });
-  }
-
-  async liveModuleScopes(): Promise<string[]> {
-    const live = await this.resolveLiveDelegate();
-    if (!live) return [];
-    const scopes = liveDelegateScopes(live);
-    return live.entry.allowedProtocols.filter(uri => scopes.includes(uri));
-  }
-
-  async queryLiveModuleRecordsPage(input: {
-    protocol: string;
-    path: string;
-    parentContextId?: string;
-    query?: string;
-    since?: string;
-    until?: string;
-    sort?: RecordSortOrder;
-    limit: number;
-    state?: McpModuleRecordPageState;
-    maxScanRows?: number;
-    signal?: AbortSignal;
-  }): Promise<McpModuleRecordPageResult | undefined> {
-    const access = await this.resolveLiveModuleAccess(input.protocol);
-    if (!access) return undefined;
-    const { live, scopes } = access;
-    if (live.mode === 'enclave') {
-      const result = await this.executeEnclaveRead(live, {
-        operation: 'queryModuleRecordsPage',
-        protocol: input.protocol,
-        path: input.path,
-        ...(input.parentContextId ? { parentContextId: input.parentContextId } : {}),
-        ...(input.query ? { query: input.query } : {}),
-        ...(input.since ? { since: input.since } : {}),
-        ...(input.until ? { until: input.until } : {}),
-        ...(input.sort ? { sort: input.sort } : {}),
-        limit: input.limit,
-        ...(input.state ? { state: input.state } : {}),
-        ...(input.maxScanRows ? { maxScanRows: input.maxScanRows } : {}),
-      });
-      return (
-        result.moduleRecordsPage ?? {
-          records: [],
-          hasMore: false,
-          coverage: 'complete',
-          scannedCount: 0,
-        }
-      );
-    }
-    return this.withRemoteEnbox(live, enbox =>
-      queryModuleRecordsPageFromEnbox(enbox, {
-        protocol: input.protocol,
-        path: input.path,
-        allowDataCatalog: scopes.includes(BRIAND_PROTOCOL_URI),
-        parentContextId: input.parentContextId,
-        query: input.query,
-        since: input.since,
-        until: input.until,
-        sort: input.sort,
-        limit: input.limit,
-        state: input.state,
-        maxScanRows: input.maxScanRows,
-        signal: input.signal,
-      }),
-    );
-  }
-
-  async getLiveModuleRecord(
-    protocol: string,
-    path: string,
-    recordId: string,
-    parentContextId?: string,
-  ): Promise<McpModuleRecord | undefined> {
-    const access = await this.resolveLiveModuleAccess(protocol);
-    if (!access) return undefined;
-    const { live, scopes } = access;
-    if (live.mode === 'enclave') {
-      const result = await this.executeEnclaveRead(live, {
-        operation: 'getModuleRecord',
-        protocol,
-        path,
-        recordId,
-        ...(parentContextId ? { parentContextId } : {}),
-      });
-      return result.moduleRecord;
-    }
-    return this.withRemoteEnbox(live, enbox =>
-      queryModuleRecordByIdFromEnbox(
-        enbox,
-        protocol,
-        path,
-        recordId,
-        scopes.includes(BRIAND_PROTOCOL_URI),
-        parentContextId,
-      ),
-    );
+    return result.sessionsPage ?? { sessions: result.sessions ?? [], hasMore: false, coverage: 'complete' };
   }
 
   checkIdempotencyBatch(input: {
@@ -561,10 +154,7 @@ export class DelegatedConnectorMcpStore implements MemoryMcpDataStore {
     reserve?: boolean;
     result?: Record<string, unknown>;
   }): { conflict: boolean; existingResult?: Record<string, unknown> } {
-    return this.options.staging.checkIdempotencyKey({
-      ownerDid: this.options.ownerDid,
-      ...input,
-    });
+    return this.options.staging.checkIdempotencyKey({ ownerDid: this.options.ownerDid, ...input });
   }
 
   putSearchHandle(input: { ownerDid: string; connectorEntryId: string; target: SearchRecordHandleTarget }): string {

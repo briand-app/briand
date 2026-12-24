@@ -1,3 +1,4 @@
+import { createHash } from 'node:crypto';
 import type { BackgroundDataRecord, BackgroundDataResult } from '@briand/shared/background-data';
 import {
   FILES_PROTOCOL_URI,
@@ -8,27 +9,20 @@ import {
 } from '@briand/shared/files-protocol';
 import type { DirectoryModule } from '@briand/shared/module-directory';
 import { isRecord } from '@briand/shared/record-schema';
-import type {
-  CaptureCandidate,
-  CaptureFileLink,
-  CapturePolicy,
-  CaptureReview,
-} from '@briand/shared/workspace-protocol';
-import { JobExecutionError } from '../background-job-runner.js';
+import type { CaptureCandidate, CapturePolicy, CaptureReview } from '@briand/shared/workspace-protocol';
+import { JobExecutionError, type JobExecutionContext } from '../background-job-runner.js';
 import { evaluateCandidateReviewPolicy, requiredFileAccess } from './policy-helpers.js';
 import { stageReviewProposal } from './reviews-receipts.js';
-import type { AccessLevel, CandidateExecutionContext } from './types.js';
+import type { AccessLevel, BackgroundDataExecutor, CandidateExecutionContext } from './types.js';
 
 /** Auto-links source chat attachments into a native `files/v1` schema reference field when available. */
 export function autoLinkSourceAttachments(candidate: CaptureCandidate, schema: unknown): CaptureCandidate {
   if (!candidate.sourceAttachments?.length || candidate.fileLinks?.length) return candidate;
-  const refFields = findFileReferenceFields(schema);
-  if (refFields.length === 0) return candidate;
-  const target = refFields[0]!;
-  const chosen = target.isArray ? candidate.sourceAttachments.slice(0, 4) : candidate.sourceAttachments.slice(0, 1);
+  const target = findFileReferenceFields(schema)[0];
+  if (!target) return candidate;
   return {
     ...candidate,
-    fileLinks: chosen.map(att => ({
+    fileLinks: candidate.sourceAttachments.slice(0, target.isArray ? 4 : 1).map(att => ({
       field: target.field,
       kind: 'attachment' as const,
       targetRecordId: att.recordId,
@@ -39,10 +33,7 @@ export function autoLinkSourceAttachments(candidate: CaptureCandidate, schema: u
   };
 }
 
-/**
- * Item 10: When an MCP save requests owner-approved file attachments on named fields,
- * pause in waiting_review with approvalUrl BEFORE running file promotion or record commit.
- */
+/** Pauses MCP saves requesting owner-approved file attachments BEFORE promotion or record commit. */
 export async function checkFileRequestsGate(
   exec: CandidateExecutionContext,
   candidate: CaptureCandidate,
@@ -50,20 +41,16 @@ export async function checkFileRequestsGate(
   review: CaptureReview | undefined,
   reviewRecord: BackgroundDataRecord | undefined,
 ): Promise<boolean> {
-  const pendingFileRequests = (candidate.fileRequests ?? []).filter(
+  const pending = (candidate.fileRequests ?? []).filter(
     req => !(candidate.fileLinks ?? []).some(link => link.field === req.field),
   );
-  if (pendingFileRequests.length === 0 || (review && review.status !== 'pending')) return false;
-  const requestedNames = pendingFileRequests.map(r => r.label || r.field).join(', ');
-  const requiredAccess: Record<string, AccessLevel> = {
-    [candidate.module]: 'write',
-    [FILES_PROTOCOL_URI]: 'read',
-  };
+  if (!pending.length || (review && review.status !== 'pending')) return false;
+  const requiredAccess: Record<string, AccessLevel> = { [candidate.module]: 'write', [FILES_PROTOCOL_URI]: 'read' };
   await stageReviewProposal(exec, {
     reviewId,
     reviewRecord,
     candidate,
-    reason: `Attach the requested file (${requestedNames}) and confirm before saving.`,
+    reason: `Attach the requested file (${pending.map(r => r.label || r.field).join(', ')}) and confirm before saving.`,
     requiredAccess,
     operationId: `review-files:${candidate.id}:${exec.context.lease.generation}`,
     waitCode: 'CAPTURE_FILE_ATTACHMENT_REQUIRED',
@@ -72,54 +59,94 @@ export async function checkFileRequestsGate(
   return true;
 }
 
-async function verifyAndBuildPortableFileRef(
-  exec: CandidateExecutionContext,
-  candidate: CaptureCandidate,
-  link: CaptureFileLink,
+async function promoteAttachmentToFile(
+  data: BackgroundDataExecutor,
+  owner: string,
+  operationId: string,
+  attachmentRecordId: string,
+  name: string | undefined,
+  context?: JobExecutionContext,
 ): Promise<PortableFileRef> {
-  let targetFileId = link.targetRecordId;
-  let promotedRef: PortableFileRef | undefined;
-  if (link.kind === 'attachment') {
-    const promoted = await exec.host.options.data(
-      exec.owner,
-      {
-        operation: 'promote-attachment-to-file',
-        operationId: `file-promote:${candidate.id}:${link.field}:${link.targetRecordId}`.slice(0, 240),
-        attachmentRecordId: link.targetRecordId,
-        ...(link.name ? { name: link.name } : {}),
-      },
-      exec.context,
-    );
-    if (!promoted.fileRef) {
-      throw new JobExecutionError(
-        'FILE_PROMOTION_FAILED',
-        'Could not promote the approved attachment into your Files collection.',
-      );
-    }
-    promotedRef = promoted.fileRef;
-    targetFileId = promoted.fileRef.recordId;
-  }
-  // Verify encrypted content and digest through `read-file` (within 16 MiB ceiling).
-  const verified = await exec.host.options.data(
-    exec.owner,
+  const promoted = await data(
+    owner,
     {
-      operation: 'read-file',
-      recordId: targetFileId,
-      maxBytes: MAX_BACKGROUND_FILE_BYTES,
+      operation: 'promote-attachment-to-file',
+      operationId: operationId.slice(0, 240),
+      attachmentRecordId,
+      ...(name ? { name } : {}),
     },
-    exec.context,
+    context,
   );
-  if (!verified.file) {
+  if (!promoted.fileRef) {
+    throw new JobExecutionError(
+      'FILE_PROMOTION_FAILED',
+      'Could not promote the approved attachment into your Files collection.',
+    );
+  }
+  return promoted.fileRef;
+}
+
+/** Verifies an owner file or chat attachment (16 MiB cap, optional digest/mediaType), promoting attachments when requested. */
+export async function verifyAndPromoteFileRef(
+  data: BackgroundDataExecutor,
+  owner: string,
+  spec: {
+    kind: 'file' | 'attachment';
+    recordId: string;
+    promote?: boolean;
+    operationId?: string;
+    name?: string;
+    sha256?: string;
+    mediaType?: string;
+  },
+  context?: JobExecutionContext,
+): Promise<PortableFileRef> {
+  if (spec.kind === 'attachment' && !spec.promote) {
+    const read = await data(owner, { operation: 'attachment', recordId: spec.recordId }, context);
+    if (!read.attachment?.data)
+      throw new JobExecutionError('FILE_NOT_FOUND', 'Selected attachment was not found.', false);
+    const buf = Buffer.from(read.attachment.data, 'base64');
+    if (buf.byteLength <= 0 || buf.byteLength > MAX_BACKGROUND_FILE_BYTES) {
+      throw new JobExecutionError('FILE_TOO_LARGE', 'Selected attachment exceeds the 16 MiB limit.', false);
+    }
+    return {
+      recordId: spec.recordId,
+      contentRecordId: spec.recordId,
+      moduleUri: FILES_PROTOCOL_URI,
+      modulePath: 'file',
+      contextId: spec.recordId,
+      name: read.attachment.filename ?? '',
+      mediaType: read.attachment.mimeType ?? '',
+      byteLength: buf.byteLength,
+      sha256: createHash('sha256').update(buf).digest('hex'),
+    };
+  }
+  const promotedRef =
+    spec.kind === 'attachment'
+      ? await promoteAttachmentToFile(
+          data,
+          owner,
+          spec.operationId ?? `file-promote:${spec.recordId}`,
+          spec.recordId,
+          spec.name,
+          context,
+        )
+      : undefined;
+  const { file } = await data(
+    owner,
+    { operation: 'read-file', recordId: promotedRef?.recordId ?? spec.recordId, maxBytes: MAX_BACKGROUND_FILE_BYTES },
+    context,
+  );
+  if (!file)
     throw new JobExecutionError(
       'FILE_NOT_FOUND',
       'The selected file could not be verified in your Files collection.',
       false,
     );
-  }
-  if (verified.file.byteLength <= 0 || verified.file.byteLength > MAX_BACKGROUND_FILE_BYTES) {
+  if (file.byteLength <= 0 || file.byteLength > MAX_BACKGROUND_FILE_BYTES) {
     throw new JobExecutionError('FILE_TOO_LARGE', 'File exceeds the 16 MiB background binary size limit.', false);
   }
-  if (link.sha256 && verified.file.sha256 && verified.file.sha256 !== link.sha256) {
+  if (spec.sha256 && file.sha256 && file.sha256 !== spec.sha256) {
     throw new JobExecutionError(
       'FILE_DIGEST_MISMATCH',
       'The selected file content no longer matches the approved digest.',
@@ -127,9 +154,9 @@ async function verifyAndBuildPortableFileRef(
     );
   }
   if (
-    link.mediaType &&
-    verified.file.mediaType &&
-    verified.file.mediaType.split(';')[0].trim().toLowerCase() !== link.mediaType.split(';')[0].trim().toLowerCase()
+    spec.mediaType &&
+    file.mediaType &&
+    file.mediaType.split(';')[0].trim().toLowerCase() !== spec.mediaType.split(';')[0].trim().toLowerCase()
   ) {
     throw new JobExecutionError(
       'FILE_TYPE_MISMATCH',
@@ -138,24 +165,46 @@ async function verifyAndBuildPortableFileRef(
     );
   }
   return {
-    recordId: promotedRef?.recordId ?? verified.file.recordId,
-    contentRecordId: promotedRef?.contentRecordId ?? verified.file.contentRecordId ?? verified.file.recordId,
+    recordId: promotedRef?.recordId ?? file.recordId,
+    contentRecordId: promotedRef?.contentRecordId ?? file.contentRecordId ?? file.recordId,
     moduleUri: FILES_PROTOCOL_URI,
     modulePath: 'file',
-    contextId: promotedRef?.contextId ?? verified.file.recordId,
-    name: promotedRef?.name ?? verified.file.name,
-    mediaType: promotedRef?.mediaType ?? verified.file.mediaType,
-    byteLength: verified.file.byteLength,
-    sha256: promotedRef?.sha256 ?? verified.file.sha256 ?? link.sha256 ?? '',
+    contextId: promotedRef?.contextId ?? file.recordId,
+    name: promotedRef?.name ?? file.name,
+    mediaType: promotedRef?.mediaType ?? file.mediaType,
+    byteLength: file.byteLength,
+    sha256: promotedRef?.sha256 ?? file.sha256 ?? spec.sha256 ?? '',
   };
 }
 
-/**
- * Plan 17: Resolves/promotes owner-approved file links with separate checkpointing BEFORE record commit.
- * Existing files are verified via `read-file`; attachments are promoted with deterministic operationIds
- * so worker replacement or retry never duplicates a file.
- * Gated on the full review policy so attachments are never promoted to `files/v1` before owner approval.
- */
+function waitMissingFilePermissions(
+  exec: CandidateExecutionContext,
+  missing: Record<string, AccessLevel>,
+  connectorName: string | undefined,
+): boolean {
+  const entries = Object.entries(missing);
+  for (const [mod, level] of entries) exec.addPermissionWait(mod, level, connectorName);
+  return entries.length > 0;
+}
+
+async function resolveCheckpointedFile(
+  exec: CandidateExecutionContext,
+  cacheKey: string,
+  retainedFiles: PortableFileRef[],
+  produce: () => Promise<PortableFileRef>,
+): Promise<PortableFileRef> {
+  const cache = (exec.checkpoint.promotedFiles ??= {});
+  let ref = cache[cacheKey];
+  if (!ref) {
+    ref = await produce();
+    cache[cacheKey] = ref;
+    exec.context.checkpoint('files_linked', exec.checkpoint);
+  }
+  retainedFiles.push(ref);
+  return ref;
+}
+
+/** Resolves/promotes owner-approved file links with separate checkpointing BEFORE record commit. */
 export async function promoteFileLinks(
   exec: CandidateExecutionContext,
   item: DirectoryModule,
@@ -167,20 +216,14 @@ export async function promoteFileLinks(
   review: CaptureReview | undefined,
   retainedFiles: PortableFileRef[],
 ): Promise<{ candidate: CaptureCandidate; waited: boolean }> {
-  const canPromoteFileLinksNow =
+  const canPromote =
     review?.status === 'approved' ||
     (!review &&
       !evaluateCandidateReviewPolicy({ exec, item, candidate, policy, includeSourceAttachments: true }).needsReview);
-  if (!candidate.fileLinks?.length || !canPromoteFileLinksNow) return { candidate, waited: false };
-
-  exec.checkpoint.promotedFiles ??= {};
-  const missingFilePermissions = requiredFileAccess(candidate.fileLinks, access.modules);
-  const missingEntries = Object.entries(missingFilePermissions);
-  for (const [mod, level] of missingEntries) {
-    exec.addPermissionWait(mod, level, connectorName);
+  if (!candidate.fileLinks?.length || !canPromote) return { candidate, waited: false };
+  if (waitMissingFilePermissions(exec, requiredFileAccess(candidate.fileLinks, access.modules), connectorName)) {
+    return { candidate, waited: true };
   }
-  if (missingEntries.length > 0) return { candidate, waited: true };
-
   const updatedData: Record<string, unknown> = { ...candidate.data };
   for (const link of candidate.fileLinks) {
     const fieldCheck = schemaAllowsFileReference(schema, link.field);
@@ -191,28 +234,38 @@ export async function promoteFileLinks(
         false,
       );
     }
-    const linkKey = `${candidate.id}:${link.field}:${link.kind}:${link.targetRecordId}`;
-    let portableRef = exec.checkpoint.promotedFiles[linkKey];
-    if (!portableRef) {
-      portableRef = await verifyAndBuildPortableFileRef(exec, candidate, link);
-      exec.checkpoint.promotedFiles[linkKey] = portableRef;
-      exec.context.checkpoint('files_linked', exec.checkpoint);
-    }
-    retainedFiles.push(portableRef);
-    const recordRefValue: Record<string, unknown> = {
-      recordId: portableRef.recordId,
+    const ref = await resolveCheckpointedFile(
+      exec,
+      `${candidate.id}:${link.field}:${link.kind}:${link.targetRecordId}`,
+      retainedFiles,
+      () =>
+        verifyAndPromoteFileRef(
+          exec.host.options.data,
+          exec.owner,
+          {
+            kind: link.kind,
+            recordId: link.targetRecordId,
+            promote: true,
+            operationId: `file-promote:${candidate.id}:${link.field}:${link.targetRecordId}`,
+            name: link.name,
+            sha256: link.sha256,
+            mediaType: link.mediaType,
+          },
+          exec.context,
+        ),
+    );
+    const refVal: Record<string, unknown> = {
+      recordId: ref.recordId,
       moduleUri: FILES_PROTOCOL_URI,
       modulePath: 'file',
-      ...(portableRef.contextId ? { contextId: portableRef.contextId } : {}),
+      ...(ref.contextId ? { contextId: ref.contextId } : {}),
     };
     if (fieldCheck.isArray || link.isArray) {
-      const prevArr = Array.isArray(updatedData[link.field]) ? [...(updatedData[link.field] as unknown[])] : [];
-      if (!prevArr.some(item => isRecord(item) && item.recordId === portableRef.recordId)) {
-        prevArr.push(recordRefValue);
-      }
-      updatedData[link.field] = prevArr;
+      const prev = Array.isArray(updatedData[link.field]) ? [...(updatedData[link.field] as unknown[])] : [];
+      if (!prev.some(entry => isRecord(entry) && entry.recordId === ref.recordId)) prev.push(refVal);
+      updatedData[link.field] = prev;
     } else {
-      updatedData[link.field] = recordRefValue;
+      updatedData[link.field] = refVal;
     }
   }
   return { candidate: { ...candidate, data: updatedData }, waited: false };
@@ -226,53 +279,31 @@ export async function promoteKeepOriginalFiles(
   connectorName: string | undefined,
   retainedFiles: PortableFileRef[],
 ): Promise<boolean> {
-  const hasPendingKeepFiles = Boolean(
-    review?.status === 'approved' &&
-      candidate.keepOriginalFiles === true &&
-      candidate.sourceAttachments?.some(
-        att =>
-          !(candidate.fileLinks ?? []).some(link => link.kind === 'attachment' && link.targetRecordId === att.recordId),
-      ),
-  );
-  if (!hasPendingKeepFiles) return false;
-
-  exec.checkpoint.promotedFiles ??= {};
-  const missingKeepPermissions = requiredFileAccess(undefined, access.modules, { keepOriginalFiles: true });
-  const missingEntries = Object.entries(missingKeepPermissions);
-  for (const [mod, level] of missingEntries) {
-    exec.addPermissionWait(mod, level, connectorName);
-  }
-  if (missingEntries.length > 0) return true;
-
-  const linkedAttachmentIds = new Set(
+  const linkedIds = new Set(
     (candidate.fileLinks ?? []).filter(l => l.kind === 'attachment').map(l => l.targetRecordId),
   );
-  for (const att of candidate.sourceAttachments ?? []) {
-    if (linkedAttachmentIds.has(att.recordId)) continue;
-    const keepKey = `keep:${candidate.id}:${att.recordId}`;
-    let portableRef = exec.checkpoint.promotedFiles[keepKey];
-    if (!portableRef) {
-      const promoted = await exec.host.options.data(
+  const unlinked = (candidate.sourceAttachments ?? []).filter(att => !linkedIds.has(att.recordId));
+  if (!(review?.status === 'approved' && candidate.keepOriginalFiles === true && unlinked.length)) return false;
+  if (
+    waitMissingFilePermissions(
+      exec,
+      requiredFileAccess(undefined, access.modules, { keepOriginalFiles: true }),
+      connectorName,
+    )
+  ) {
+    return true;
+  }
+  for (const att of unlinked) {
+    await resolveCheckpointedFile(exec, `keep:${candidate.id}:${att.recordId}`, retainedFiles, () =>
+      promoteAttachmentToFile(
+        exec.host.options.data,
         exec.owner,
-        {
-          operation: 'promote-attachment-to-file',
-          operationId: `file-keep:${candidate.id}:${att.recordId}`.slice(0, 240),
-          attachmentRecordId: att.recordId,
-          ...(att.filename ? { name: att.filename } : {}),
-        },
+        `file-keep:${candidate.id}:${att.recordId}`,
+        att.recordId,
+        att.filename,
         exec.context,
-      );
-      if (!promoted.fileRef) {
-        throw new JobExecutionError(
-          'FILE_PROMOTION_FAILED',
-          'Could not save the original file into your Enbox Files collection.',
-        );
-      }
-      portableRef = promoted.fileRef;
-      exec.checkpoint.promotedFiles[keepKey] = portableRef;
-      exec.context.checkpoint('files_linked', exec.checkpoint);
-    }
-    retainedFiles.push(portableRef);
+      ),
+    );
   }
   return false;
 }

@@ -91,11 +91,6 @@ export interface PersonalAppBinding {
   fingerprint: string;
   paths: string[];
   permissions: Array<'read' | 'write' | 'delete'>;
-  /** Compact schema contract snapshot captured at build time for standalone source ZIP export. */
-  schemaSnapshot?: {
-    definition: ProtocolBundle['definition'];
-    schemas: ProtocolBundle['schemas'];
-  };
 }
 export interface PersonalAppManifest {
   schemaVersion: 1;
@@ -159,7 +154,7 @@ export interface AppBuildQuestion {
   placeholder?: string;
 }
 
-export type AppRevisionAccess = 'keep' | 'allow-added' | 'automatic' | 'read-only';
+export type AppRevisionAccess = 'keep' | 'read-only';
 
 export interface AppBuildInput {
   /** Optional requirements for the workflow inferred from the selected modules. */
@@ -172,13 +167,7 @@ export interface AppBuildInput {
   /**
    * Explicit permission mode for app revisions (`appId` set); ignored on new builds.
    * - `'keep'` (default when `writeModules` is omitted on a revision): preserve each existing
-   *   collection's exact prior read/write/delete operations; newly added collections stay read-only.
-   * - `'allow-added'`: preserve each existing collection's exact prior read/write/delete operations
-   *   independently (so an existing `['read', 'write']` binding never gains `'delete'`, an existing
-   *   `['read', 'delete']` binding never gains `'write'`, and existing read-only collections stay
-   *   read-only), while allowing write/delete on newly added collections only.
-   * - `'automatic'`: reconsider read/write/delete permissions across all selected collections based
-   *   on requested app features.
+   *   collection's prior read/write/delete operations; newly added collections stay read-only.
    * - `'read-only'`: lock all selected collections to read-only.
    */
   revisionAccess?: AppRevisionAccess;

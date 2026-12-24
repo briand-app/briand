@@ -4,11 +4,12 @@ import { detectCredentialLeak } from '@briand/shared/memory';
 import { isRecord } from '@briand/shared/record-schema';
 import {
   EgressGuardError,
-  openPinnedHttpRequest,
+  pinnedHttpsRequest,
   resolveSafeAddress,
   type DnsLookupAllFn,
   type DnsResolvedAddress,
 } from './egress-guard.js';
+import { readBoundedBody } from './openrouter-http.js';
 
 export class AppSourceError extends Error {
   constructor(
@@ -18,8 +19,10 @@ export class AppSourceError extends Error {
     super(message);
   }
 }
-const credentialNames =
-  /^(?:api[_-]?(?:key|token)|key|token|access[_-]?token|refresh[_-]?token|password|secret|authorization|x[_-]?(?:api[_-]?key|auth[_-]?token|rapidapi[_-]?key))$/i;
+
+const CREDENTIAL_PARAM_NAMES =
+  /^(?:api[_-]?(?:key|token)|apikey|key|token|access[_-]?token|refresh[_-]?token|id[_-]?token|auth(?:_?token)?|authorization|password|passwd|secret|client_secret|sig|signature|x[_-]?(?:api[_-]?key|auth[_-]?token|rapidapi[_-]?key|amz[_-]?(?:credential|signature)))$/i;
+
 export function expandAppSource(source: AppDataSource, params: Record<string, unknown>): URL {
   if (
     !source ||
@@ -70,12 +73,13 @@ export function expandAppSource(source: AppDataSource, params: Record<string, un
   )
     throw new AppSourceError('Data sources must use public HTTPS without credentials or custom ports.');
   for (const key of url.searchParams.keys())
-    if (credentialNames.test(key))
+    if (CREDENTIAL_PARAM_NAMES.test(key))
       throw new AppSourceError(
         'This source requires authenticated access. Ask the app user to connect it instead of publishing a credential.',
       );
   return url;
 }
+
 interface AppDataSourcesOptions {
   secret: string | Uint8Array;
   dnsLookup?: DnsLookupAllFn;
@@ -130,6 +134,7 @@ export async function coalesceAbortable<T>(
     release(false);
   }
 }
+
 /** General public-data capability, not a finance integration. The agent chooses
  * sources, probes them, and binds explicit public lookup fields. Browser apps
  * receive a signed capability for those exact sources, never arbitrary URLs. */
@@ -142,11 +147,13 @@ export class AppDataSources {
   private active = 0;
   private windowStart = 0;
   private windowRequests = 0;
+
   constructor(private readonly options: AppDataSourcesOptions) {
     this.secret = Buffer.from(options.secret);
     if (this.secret.length < 32) throw new Error('App source capabilities require a stable secret.');
     this.now = options.now ?? Date.now;
   }
+
   private acquireSlot(signal?: AbortSignal): Promise<void> {
     if (signal?.aborted) return Promise.reject(new AppSourceError('The source request was cancelled.', 499));
     if (this.active < 8) {
@@ -173,11 +180,13 @@ export class AppDataSources {
       this.queue.push(waiter);
     });
   }
+
   private releaseSlot(): void {
     const next = this.queue.shift();
     if (next) next.resolve();
     else this.active--;
   }
+
   issue(appId: string, sources: AppDataSource[]): string {
     if (sources.length > 6) throw new AppSourceError('Apps support at most six external data sources.');
     const clean = sources.map(({ sampleData: _sample, ...source }) => source);
@@ -190,6 +199,7 @@ export class AppDataSources {
     if (body.length > 32_000) throw new AppSourceError('Data-source capability is too large.');
     return `${body}.${createHmac('sha256', this.secret).update(body).digest('base64url')}`;
   }
+
   async readCapability(
     token: string,
     sourceId: string,
@@ -217,9 +227,11 @@ export class AppDataSources {
     if (!source) throw new AppSourceError('This data source is not authorized for the app.', 403);
     return this.read(source, parameters, signal);
   }
+
   async probe(url: string, format: 'json' | 'text', signal?: AbortSignal): Promise<AppDataSourceResult> {
     return this.read({ id: 'probe', label: 'Public source probe', url, format }, {}, signal);
   }
+
   async read(
     source: AppDataSource,
     parameters: Record<string, unknown>,
@@ -286,78 +298,57 @@ export class AppDataSources {
       () => new AppSourceError('The source request was cancelled.', 499),
     );
   }
-  private fetchPinned(
+
+  private async fetchPinned(
     url: URL,
     address: DnsResolvedAddress,
     signal?: AbortSignal,
   ): Promise<{ body: string; contentType: string; corsDirect: boolean }> {
-    return new Promise((resolve, reject) => {
-      if (signal?.aborted) {
-        reject(new AppSourceError('The source request was cancelled.', 499));
-        return;
-      }
-      const request = openPinnedHttpRequest(
-        url,
-        address,
-        {
-          method: 'GET',
-          timeoutMs: 15_000,
-          headers: {
-            Accept: 'application/json, text/plain, text/csv, application/rss+xml, application/xml;q=0.8',
-            'User-Agent': 'briand-app-data/1.0',
-            Origin: 'https://briand-probe.invalid',
-          },
+    if (signal?.aborted) throw new AppSourceError('The source request was cancelled.', 499);
+    const toError = (error: unknown): AppSourceError => {
+      if (error instanceof AppSourceError) return error;
+      if (signal?.aborted) return new AppSourceError('The source request was cancelled.', 499);
+      if (error instanceof EgressGuardError && error.code === 'TIMEOUT')
+        return new AppSourceError('The public data source timed out.', 504);
+      return new AppSourceError('The public data source could not be reached.', 502);
+    };
+    let response: Response;
+    try {
+      response = await pinnedHttpsRequest(url, address, {
+        method: 'GET',
+        timeoutMs: 15_000,
+        signal,
+        headers: {
+          Accept: 'application/json, text/plain, text/csv, application/rss+xml, application/xml;q=0.8',
+          'User-Agent': 'briand-app-data/1.0',
+          Origin: 'https://briand-probe.invalid',
         },
-        response => {
-          if ((response.statusCode ?? 0) < 200 || (response.statusCode ?? 0) >= 300) {
-            response.resume();
-            request.destroy(
-              new AppSourceError(
-                `The source returned HTTP ${response.statusCode}. Redirects and authentication are not followed.`,
-                502,
-              ),
-            );
-            return;
-          }
-          const acao = Array.isArray(response.headers['access-control-allow-origin'])
-            ? response.headers['access-control-allow-origin'][0]
-            : response.headers['access-control-allow-origin'];
-          const corsDirect = typeof acao === 'string' && acao.trim() === '*';
-          const chunks: Buffer[] = [];
-          let bytes = 0;
-          response.on('data', (chunk: Buffer) => {
-            bytes += chunk.length;
-            if (bytes > 262_144) request.destroy(new AppSourceError('The public data response is too large.', 502));
-            else chunks.push(chunk);
-          });
-          response.on('end', () => {
-            cleanup();
-            resolve({
-              body: Buffer.concat(chunks).toString('utf8'),
-              contentType: String(response.headers['content-type'] ?? ''),
-              corsDirect,
-            });
-          });
-          response.on('error', error => {
-            cleanup();
-            reject(error);
-          });
-        },
-      );
-      const abort = () => request.destroy(new AppSourceError('The source request was cancelled.', 499));
-      const cleanup = () => signal?.removeEventListener('abort', abort);
-      signal?.addEventListener('abort', abort, { once: true });
-      request.on('error', error => {
-        cleanup();
-        if (error instanceof AppSourceError) {
-          reject(error);
-        } else if (error instanceof EgressGuardError && error.code === 'TIMEOUT') {
-          reject(new AppSourceError('The public data source timed out.', 504));
-        } else {
-          reject(new AppSourceError('The public data source could not be reached.', 502));
-        }
       });
-      request.end();
-    });
+    } catch (error) {
+      throw toError(error);
+    }
+    if (response.status < 200 || response.status >= 300) {
+      await response.body?.cancel().catch(() => {});
+      throw new AppSourceError(
+        `The source returned HTTP ${response.status}. Redirects and authentication are not followed.`,
+        502,
+      );
+    }
+    try {
+      const body = response.body
+        ? await readBoundedBody(response, signal, {
+            maxBytes: 262_144,
+            tooLargeError: () => new AppSourceError('The public data response is too large.', 502),
+            mapAbort: () => new AppSourceError('The source request was cancelled.', 499),
+          })
+        : '';
+      return {
+        body,
+        contentType: response.headers.get('content-type') ?? '',
+        corsDirect: response.headers.get('access-control-allow-origin')?.trim() === '*',
+      };
+    } catch (error) {
+      throw toError(error);
+    }
   }
 }

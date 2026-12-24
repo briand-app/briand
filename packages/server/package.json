@@ -26,7 +26,6 @@
     "ajv-formats": "^3.0.1",
     "dotenv": "^17.2.3",
     "express": "^5.1.0",
-    "lossless-json": "^4.3.3",
     "playwright-core": "^1.56.1"
   },
   "devDependencies": {

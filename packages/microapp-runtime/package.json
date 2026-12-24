@@ -11,8 +11,6 @@
     "./runtime.js": "./template/src/runtime.ts",
     "./data-parsers": "./template/src/data-parsers.ts",
     "./data-parsers.js": "./template/src/data-parsers.ts",
-    "./preview-records": "./template/src/preview-records.ts",
-    "./preview-records.js": "./template/src/preview-records.ts",
     "./record-normalize": "./template/src/record-normalize.ts",
     "./record-normalize.js": "./template/src/record-normalize.ts",
     "./runtime-store": "./template/src/runtime-store.ts",

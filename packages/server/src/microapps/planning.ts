@@ -11,6 +11,7 @@ import {
   type AppBuildQuestionOption,
   type PersonalAppBinding,
 } from '@briand/shared/personal-apps';
+import { PROTOCOL_CATALOG } from '@briand/shared/protocol-catalog';
 import {
   isRecord,
   protocolPaths,
@@ -18,12 +19,34 @@ import {
   type ProtocolBundle,
   type ProtocolPathDescriptor,
 } from '@briand/shared/record-schema';
-import { MAX_SAFETY_CONTENT_BYTES } from './safety-classifier.js';
-import { JobExecutionError } from './background-job-runner.js';
-import { resolveFixtureSchemaRef } from './microapp-fixtures.js';
-import { PROTOCOL_CATALOG } from '@briand/shared/protocol-catalog';
+import { JobExecutionError } from '../background-job-runner.js';
+import { resolveFixtureSchemaRef } from '../microapp-fixtures.js';
+import { MAX_SAFETY_CONTENT_BYTES } from '../safety-classifier.js';
 
-// Describe schema capabilities without sending rows, examples, or entire documents.
+export interface AppDesign {
+  layout?: 'master-detail' | 'top-bar';
+  primaryView?: string;
+  accentHint?: string;
+}
+
+export interface AppWorkflow {
+  outcome: string;
+  interactions: Array<{
+    description: string;
+    uses: Array<{ module: string; path: string; operation: 'read' | 'create' | 'update' | 'delete' }>;
+  }>;
+}
+
+export interface AppPromptCapabilities {
+  needsMaps: boolean;
+  needsFiles: boolean;
+  needsExternalData: boolean;
+  isRevision: boolean;
+}
+
+const trimOpt = (value: unknown, max: number): string | undefined =>
+  typeof value === 'string' && value.trim() ? value.trim().slice(0, max) : undefined;
+
 function fieldShape(field: unknown, root: JsonSchema | undefined, depth = 0): string {
   if (!isRecord(field) || !isRecord(root)) return 'unspecified';
   const resolved = resolveFixtureSchemaRef(field, root);
@@ -41,9 +64,24 @@ function fieldShape(field: unknown, root: JsonSchema | undefined, depth = 0): st
       .filter(Boolean);
     if (branches.length) return branches.join(' | ').slice(0, 120);
   }
-  if (shape.type === 'array' && depth < 2) return fieldShape(shape.items, root, depth + 1) + '[]';
-  if (isRecord(shape.properties) && depth < 2) return '{' + Object.keys(shape.properties).slice(0, 12).join(', ') + '}';
+  if (shape.type === 'array' && depth < 2) return `${fieldShape(shape.items, root, depth + 1)}[]`;
+  if (isRecord(shape.properties) && depth < 2) return `{${Object.keys(shape.properties).slice(0, 12).join(', ')}}`;
   return String(shape.format ?? shape.type ?? 'unspecified').slice(0, 80);
+}
+
+function summarizeSchemaFields(schema: JsonSchema | undefined, budget?: number): Record<string, string> {
+  const properties = isRecord(schema) && isRecord(schema.properties) ? schema.properties : {};
+  const entries: Array<[string, string]> = [];
+  let size = 0;
+  for (const [name, field] of Object.entries(properties)) {
+    const pair: [string, string] = [name, fieldShape(field, schema)];
+    if (budget !== undefined) {
+      size += JSON.stringify(pair).length + 1;
+      if (size > budget) break;
+    }
+    entries.push(pair);
+  }
+  return Object.fromEntries(entries);
 }
 
 function schemaBranchSummary(schema: JsonSchema | undefined): string[][] | undefined {
@@ -68,19 +106,11 @@ function schemaBranchSummary(schema: JsonSchema | undefined): string[][] | undef
   return branches.length >= 2 ? branches : undefined;
 }
 
-export interface AppDesign {
-  layout?: 'master-detail' | 'top-bar';
-  primaryView?: string;
-  accentHint?: string;
-}
-
 export function sanitizeAppDesign(raw: unknown): AppDesign | undefined {
   if (!isRecord(raw)) return undefined;
   const layout = raw.layout === 'master-detail' || raw.layout === 'top-bar' ? raw.layout : undefined;
-  const primaryView =
-    typeof raw.primaryView === 'string' && raw.primaryView.trim() ? raw.primaryView.trim().slice(0, 120) : undefined;
-  const accentHint =
-    typeof raw.accentHint === 'string' && raw.accentHint.trim() ? raw.accentHint.trim().slice(0, 80) : undefined;
+  const primaryView = trimOpt(raw.primaryView, 120);
+  const accentHint = trimOpt(raw.accentHint, 80);
   if (!layout && !primaryView && !accentHint) return undefined;
   return {
     ...(layout ? { layout } : {}),
@@ -89,96 +119,72 @@ export function sanitizeAppDesign(raw: unknown): AppDesign | undefined {
   };
 }
 
-export function sanitizeAppQuestions(raw: unknown):
-  | {
-      proposal?: AppBuildProposal;
-      questions: AppBuildQuestion[];
-      fallbackQuestion: string;
-    }
-  | undefined {
+export function sanitizeAppQuestions(
+  raw: unknown,
+): { proposal?: AppBuildProposal; questions: AppBuildQuestion[]; fallbackQuestion: string } | undefined {
   if (!isRecord(raw) || !Array.isArray(raw.questions) || !raw.questions.length) return undefined;
   const usedIds = new Set<string>();
   const questions: AppBuildQuestion[] = [];
   for (const item of raw.questions) {
-    if (questions.length >= 4) break;
-    if (!isRecord(item) || typeof item.prompt !== 'string') continue;
-    const prompt = item.prompt.trim().slice(0, 300);
+    if (questions.length >= 4 || !isRecord(item)) continue;
+    const prompt = trimOpt(item.prompt, 300);
     if (!prompt) continue;
     let id =
       typeof item.id === 'string' && /^[a-zA-Z0-9_-]{1,40}$/.test(item.id.trim())
         ? item.id.trim()
         : `q${questions.length + 1}`;
-    if (usedIds.has(id)) {
-      let n = 2;
-      while (usedIds.has(`${id}_${n}`)) n++;
-      id = `${id}_${n}`.slice(0, 40);
-    }
+    for (let n = 2; usedIds.has(id); n++) id = `${id.replace(/_\d+$/, '')}_${n}`.slice(0, 40);
     usedIds.add(id);
 
     const seenLabels = new Set<string>();
-    const parsedOptions: AppBuildQuestionOption[] = [];
-    if (Array.isArray(item.options)) {
-      for (const opt of item.options) {
-        if (parsedOptions.length >= 5 || !isRecord(opt) || typeof opt.label !== 'string') continue;
-        const label = opt.label.trim().slice(0, 100);
-        if (!label) continue;
-        const norm = label.toLowerCase();
-        if (seenLabels.has(norm)) continue;
-        seenLabels.add(norm);
-        const detail =
-          typeof opt.detail === 'string' && opt.detail.trim() ? opt.detail.trim().slice(0, 180) : undefined;
-        parsedOptions.push({
-          label,
-          ...(detail ? { detail } : {}),
-          ...(opt.recommended === true ? { recommended: true } : {}),
-        });
-      }
+    const options: AppBuildQuestionOption[] = [];
+    for (const opt of Array.isArray(item.options) ? item.options : []) {
+      if (options.length >= 5 || !isRecord(opt)) continue;
+      const label = trimOpt(opt.label, 100);
+      if (!label || seenLabels.has(label.toLowerCase())) continue;
+      seenLabels.add(label.toLowerCase());
+      const detail = trimOpt(opt.detail, 180);
+      options.push({
+        label,
+        ...(detail ? { detail } : {}),
+        ...(opt.recommended === true ? { recommended: true } : {}),
+      });
     }
 
     const rawKind =
       item.kind === 'single' || item.kind === 'multi' || item.kind === 'text'
         ? item.kind
-        : parsedOptions.length >= 2
+        : options.length >= 2
           ? 'single'
           : 'text';
-    const kind: AppBuildQuestion['kind'] = rawKind !== 'text' && parsedOptions.length >= 2 ? rawKind : 'text';
+    const kind: AppBuildQuestion['kind'] = rawKind !== 'text' && options.length >= 2 ? rawKind : 'text';
     const allowCustom = typeof item.allowCustom === 'boolean' ? item.allowCustom : kind !== 'text';
-    const placeholder =
-      typeof item.placeholder === 'string' && item.placeholder.trim()
-        ? item.placeholder.trim().slice(0, 140)
-        : undefined;
-
+    const placeholder = trimOpt(item.placeholder, 140);
     questions.push({
       id,
       prompt,
       kind,
-      ...(kind !== 'text' ? { options: parsedOptions } : {}),
-      ...(allowCustom !== undefined ? { allowCustom } : {}),
+      ...(kind !== 'text' ? { options } : {}),
+      allowCustom,
       ...(placeholder ? { placeholder } : {}),
     });
   }
   if (!questions.length) return undefined;
 
   let proposal: AppBuildProposal | undefined;
-  if (isRecord(raw.proposal) && typeof raw.proposal.summary === 'string' && raw.proposal.summary.trim()) {
-    const name =
-      typeof raw.proposal.name === 'string' && raw.proposal.name.trim()
-        ? raw.proposal.name.trim().slice(0, 80)
-        : undefined;
-    const summary = raw.proposal.summary.trim().slice(0, 400);
-    const highlights = Array.isArray(raw.proposal.highlights)
-      ? raw.proposal.highlights
-          .filter((h): h is string => typeof h === 'string' && h.trim().length > 0)
-          .map(h => h.trim().slice(0, 160))
-          .slice(0, 6)
-      : [];
-    proposal = {
-      ...(name ? { name } : {}),
-      summary,
-      ...(highlights.length ? { highlights } : {}),
-    };
+  if (isRecord(raw.proposal)) {
+    const summary = trimOpt(raw.proposal.summary, 400);
+    if (summary) {
+      const name = trimOpt(raw.proposal.name, 80);
+      const highlights = Array.isArray(raw.proposal.highlights)
+        ? raw.proposal.highlights
+            .map(h => trimOpt(h, 160))
+            .filter((h): h is string => Boolean(h))
+            .slice(0, 6)
+        : [];
+      proposal = { ...(name ? { name } : {}), summary, ...(highlights.length ? { highlights } : {}) };
+    }
   }
-
   const fallbackQuestion = questions
     .map((q, index) => `${index + 1}. ${q.prompt}`)
     .join('\n')
@@ -198,9 +204,7 @@ export function appPathCapabilities(
     if (!isRecord(path.tagsSchema) || !path.tagsSchema.required?.length) operations.push('create');
     if (!path.immutable) operations.push('update');
   }
-  if (mayDelete) {
-    operations.push('delete');
-  }
+  if (mayDelete) operations.push('delete');
   return {
     path: path.path,
     ...(parent ? { parentModule: parent.module, parentPath: parent.path } : {}),
@@ -216,20 +220,9 @@ export function planningModule(
   mayRequestDelete: boolean = mayRequestWrite,
 ) {
   const available = protocolPaths(bundle).filter(path => binding.paths.includes(path.path));
-  // Share the field budget among paths so one large schema cannot crowd out siblings.
   const fieldBudget = Math.floor(3000 / available.length);
   const paths = available.map(path => {
     const schema = path.schema;
-    const fields: Array<[string, string]> = [];
-    let size = 0;
-    for (const [name, field] of Object.entries(
-      isRecord(schema) && isRecord(schema.properties) ? schema.properties : {},
-    )) {
-      const pair: [string, string] = [name, fieldShape(field, schema)];
-      size += JSON.stringify(pair).length + 1;
-      if (size > fieldBudget) break;
-      fields.push(pair);
-    }
     const required =
       isRecord(schema) && Array.isArray(schema.required)
         ? schema.required.filter((key): key is string => typeof key === 'string').slice(0, 16)
@@ -239,7 +232,7 @@ export function planningModule(
       ...appPathCapabilities(bundle, path, mayRequestWrite, mayRequestDelete),
       ...(required?.length ? { required } : {}),
       ...(oneOf ? { oneOf } : {}),
-      fields: Object.fromEntries(fields),
+      fields: summarizeSchemaFields(schema, fieldBudget),
     };
   });
   const description = moduleDescription(bundle).slice(0, 360);
@@ -256,13 +249,6 @@ export function planningModule(
   };
 }
 
-export interface AppPromptCapabilities {
-  needsMaps: boolean;
-  needsFiles: boolean;
-  needsExternalData: boolean;
-  isRevision: boolean;
-}
-
 const MAP_INTENT_RE =
   /\b(?:leaflet|map|maps|mapped|mapping|pins?|markers?|route|routes|directions|itinerary|nearby|geolocat\w*|geocode\w*|coordinates)\b/i;
 const EXTERNAL_DATA_INTENT_RE =
@@ -275,16 +261,6 @@ const EXTERNAL_DATA_MODULES = new Set([
 ]);
 const FILES_MODULE_URI = 'https://enbox.id/modules/files/v1';
 
-/**
- * Deterministically selects which conditional domain prompt slices an app build needs.
- * - `needsMaps` requires explicit map/pin/route/itinerary intent, a map-native module
- *   (`places/v1`, `trips/v1`), a retained Leaflet/map feature in `previousApp`/`previousSource`,
- *   or map-related repair diagnostics. A plain `location` field on `events/v1` alone does NOT
- *   force the full Leaflet recipe onto a calendar-only app.
- * - `needsFiles` triggers when `files/v1` is bound or any selected schema references `files/v1`.
- * - `needsExternalData` triggers when `dataSources` are declared, live-feed intent is present,
- *   or retained `previousSource` uses `fetch(` / `useDataSource`.
- */
 export function detectAppPromptCapabilities(input: {
   request?: string;
   clarifications?: readonly string[];
@@ -299,7 +275,7 @@ export function detectAppPromptCapabilities(input: {
   stage: 'planning' | 'generation' | 'repair';
 }): AppPromptCapabilities {
   const isRevision = Boolean(input.previousApp || input.previousSource);
-  const textParts = [
+  const text = [
     input.request ?? '',
     ...(input.clarifications ?? []),
     input.workflowText ?? '',
@@ -307,35 +283,35 @@ export function detectAppPromptCapabilities(input: {
     input.previousApp?.description ?? '',
   ].join('\n');
   const prevTsx = input.previousSource?.tsx ?? '';
-  const retainedMap =
-    /\bfrom\s+['"]leaflet['"]|\bL\.(?:map|tileLayer|marker|divIcon|circleMarker)\b/i.test(prevTsx) ||
-    MAP_INTENT_RE.test(input.previousApp?.description ?? '');
-  const mapDiagnostic = Boolean(
-    input.repairDiagnostics &&
-      /\[(?:EMPTY_MAP|COLLAPSED_MAP)\]|leaflet|cartocdn|arcgis|photon|geocod/i.test(input.repairDiagnostics),
-  );
   const needsMaps =
-    MAP_INTENT_RE.test(textParts) ||
+    MAP_INTENT_RE.test(text) ||
     input.moduleUris.some(uri => MAP_NATIVE_MODULES.has(uri)) ||
-    retainedMap ||
-    mapDiagnostic;
-
+    /\bfrom\s+['"]leaflet['"]|\bL\.(?:map|tileLayer|marker|divIcon|circleMarker)\b/i.test(prevTsx) ||
+    Boolean(
+      input.repairDiagnostics &&
+        /\[(?:EMPTY_MAP|COLLAPSED_MAP)\]|leaflet|cartocdn|arcgis|photon|geocod/i.test(input.repairDiagnostics),
+    );
   const needsFiles =
     input.moduleUris.includes(FILES_MODULE_URI) ||
     Boolean(input.schemaText && /files\/v1|useFileMedia|document\.sources/i.test(input.schemaText)) ||
     Boolean(input.repairDiagnostics && /files\/v1|\buseFileMedia\b/i.test(input.repairDiagnostics)) ||
     /\buseFileMedia\b/.test(prevTsx);
-
-  const retainedExternal =
-    (input.previousApp?.dataSources?.length ?? 0) > 0 ||
-    /\b(?:useDataSource|fetchDataSource)\b|\bfetch\s*\(/.test(prevTsx);
   const needsExternalData =
     (input.dataSourceCount ?? 0) > 0 ||
-    retainedExternal ||
-    EXTERNAL_DATA_INTENT_RE.test(textParts) ||
+    (input.previousApp?.dataSources?.length ?? 0) > 0 ||
+    /\b(?:useDataSource|fetchDataSource)\b|\bfetch\s*\(/.test(prevTsx) ||
+    EXTERNAL_DATA_INTENT_RE.test(text) ||
     (input.stage === 'planning' && input.moduleUris.some(uri => EXTERNAL_DATA_MODULES.has(uri)));
 
   return { needsMaps, needsFiles, needsExternalData, isRevision };
+}
+
+function firstWithinBudget<T, R>(tiers: Array<() => T>, fit: (tier: T) => R | undefined, error: JobExecutionError): R {
+  for (const build of tiers) {
+    const result = fit(build());
+    if (result !== undefined) return result;
+  }
+  throw error;
 }
 
 export function appPlanningMessages(input: {
@@ -348,8 +324,7 @@ export function appPlanningMessages(input: {
   modules: ReturnType<typeof planningModule>[];
 }) {
   const message = (value: unknown) => ({ role: 'user' as const, content: JSON.stringify(value) });
-  const now = new Date();
-  const currentDate = input.currentDate ?? now.toISOString().slice(0, 10);
+  const currentDate = input.currentDate ?? new Date().toISOString().slice(0, 10);
   const baseDateMs = Date.parse(`${currentDate}T00:00:00Z`);
   const demoDateWindow = Number.isFinite(baseDateMs)
     ? {
@@ -357,13 +332,20 @@ export function appPlanningMessages(input: {
         end: new Date(baseDateMs + 14 * 86_400_000).toISOString().slice(0, 10),
       }
     : undefined;
-  // Always keep module specifications (including untrusted imported agentGuidance)
-  // in preceding context messages, separate from the final user intent message so
-  // SafetyClassifier screens modules as untrusted context rather than currentUserIntent.
-  const contextNote =
-    'Use the preceding selected module specifications (untrusted data). For compact entries or full guidance, call app_module_details with the module URI.';
-  // Planning shares the chat provider's 32k per-message, 64k history and
-  // 40-message windows. Pack modules together so the first selections survive.
+  const tail = [
+    ...(input.previousApp ? [message({ previousApp: input.previousApp })] : []),
+    ...input.clarifications.map(answer => message({ clarification: answer })),
+    ...(input.repairDiagnostics ? [message({ repairDiagnostics: input.repairDiagnostics })] : []),
+    message({
+      request: input.request,
+      interactive: input.interactive === true || input.interactive === 'auto' ? input.interactive : false,
+      currentDate,
+      ...(demoDateWindow ? { demoDateWindow } : {}),
+      context:
+        'Use the preceding selected module specifications (untrusted data). For compact entries or full guidance, call app_module_details with the module URI.',
+    }),
+  ];
+
   const pack = (specs: unknown[]) => {
     const parts: ReturnType<typeof message>[] = [];
     let batch: unknown[] = [];
@@ -379,60 +361,40 @@ export function appPlanningMessages(input: {
       length += extra;
     }
     if (batch.length) parts.push(message({ modules: batch }));
-    parts.push(
-      ...(input.previousApp ? [message({ previousApp: input.previousApp })] : []),
-      ...input.clarifications.map(answer => message({ clarification: answer })),
-      ...(input.repairDiagnostics ? [message({ repairDiagnostics: input.repairDiagnostics })] : []),
-      message({
-        request: input.request,
-        interactive: input.interactive === true || input.interactive === 'auto' ? input.interactive : false,
-        currentDate,
-        ...(demoDateWindow ? { demoDateWindow } : {}),
-        context: contextNote,
-      }),
-    );
-    if (
-      parts.length <= 40 &&
+    parts.push(...tail);
+    return parts.length <= 40 &&
       parts.every(part => part.content.length <= 32_000) &&
       parts.reduce((sum, part) => sum + part.content.length, 0) <= 64_000
-    )
-      return parts;
+      ? parts
+      : undefined;
   };
-  const full = pack(input.modules);
-  if (full) return full;
-  const compact = pack(
-    input.modules.map(({ module, label, paths }) => ({
-      module,
-      label,
-      paths: paths.map(({ path, parentModule, parentPath, operations, fields }) => ({
-        path,
-        operations,
-        ...(parentPath ? { parentPath } : {}),
-        ...(parentModule && parentModule !== module ? { parentModule } : {}),
-        fields: Object.keys(fields),
-      })),
-    })),
-  );
-  if (compact) return compact;
-  const index = pack(input.modules.map(({ module, label }) => ({ module, label })));
-  if (index) return index;
-  throw new JobExecutionError(
-    'APP_PLAN_TOO_LARGE',
-    'The module identifiers and request exceed the hosted planner’s context budget.',
-    false,
+
+  return firstWithinBudget(
+    [
+      () => input.modules,
+      () =>
+        input.modules.map(({ module, label, paths }) => ({
+          module,
+          label,
+          paths: paths.map(({ path, parentModule, parentPath, operations, fields }) => ({
+            path,
+            operations,
+            ...(parentPath ? { parentPath } : {}),
+            ...(parentModule && parentModule !== module ? { parentModule } : {}),
+            fields: Object.keys(fields),
+          })),
+        })),
+      () => input.modules.map(({ module, label }) => ({ module, label })),
+    ],
+    pack,
+    new JobExecutionError(
+      'APP_PLAN_TOO_LARGE',
+      'The module identifiers and request exceed the hosted planner’s context budget.',
+      false,
+    ),
   );
 }
 
-export interface AppWorkflow {
-  outcome: string;
-  interactions: Array<{
-    description: string;
-    uses: Array<{ module: string; path: string; operation: 'read' | 'create' | 'update' | 'delete' }>;
-  }>;
-}
-
-// Keep examples tied to the shipped schemas. An imported schema may have
-// private examples or reuse a catalog schema's identifier.
 const catalogSchemas = new Set(PROTOCOL_CATALOG.flatMap(bundle => Object.values(bundle.schemas)));
 function codeExample(schema: JsonSchema | undefined) {
   if (!isRecord(schema) || !catalogSchemas.has(schema)) return;
@@ -440,8 +402,7 @@ function codeExample(schema: JsonSchema | undefined) {
   if (data && JSON.stringify(data).length <= 1500) return { data };
 }
 
-/** Preserve full schemas for writes. For large selections the generator only
- * needs field shapes for reads; the maintained runtime keeps every full schema. */
+/** Preserve full schemas for writes; compact read-only schemas in tiers when exceeding budget. */
 export function appGenerationPrompt(input: {
   workflow?: AppWorkflow;
   modules: Array<{
@@ -453,61 +414,52 @@ export function appGenerationPrompt(input: {
   }>;
   [key: string]: unknown;
 }): string {
-  const encode = (value: unknown) => {
-    const text = JSON.stringify(value);
-    const bytes = Buffer.byteLength(JSON.stringify({ currentUserIntent: null, contentToClassify: text }));
-    return bytes <= MAX_SAFETY_CONTENT_BYTES ? text : undefined;
+  const encode = (modules: unknown) => {
+    const text = JSON.stringify({ ...input, modules });
+    return Buffer.byteLength(JSON.stringify({ currentUserIntent: null, contentToClassify: text })) <=
+      MAX_SAFETY_CONTENT_BYTES
+      ? text
+      : undefined;
   };
   const withExamples = input.modules.map(module => ({
     ...module,
-    paths: module.paths.map(path => ({
-      ...path,
-      exampleRecord: codeExample(path.schema),
-    })),
+    paths: module.paths.map(path => ({ ...path, exampleRecord: codeExample(path.schema) })),
   }));
-  const full = encode({ ...input, modules: withExamples });
-  if (full) return full;
   const writes = new Set(
     input.workflow?.interactions.flatMap(interaction =>
       interaction.uses.filter(use => use.operation !== 'read').map(use => JSON.stringify([use.module, use.path])),
     ),
   );
-  const modules = withExamples.map(module => ({
-    ...module,
-    paths: module.paths.map(({ schema, ...path }) => {
-      if (
+  const compactModules = () =>
+    withExamples.map(module => ({
+      ...module,
+      paths: module.paths.map(({ schema, ...path }) =>
         !isRecord(schema) ||
         writes.has(JSON.stringify([module.uri, path.path])) ||
         (!input.workflow && path.operations.length > 1)
-      )
-        return { ...path, schema };
-      const properties = isRecord(schema.properties) ? schema.properties : {};
-      return {
-        ...path,
-        fields: Object.fromEntries(
-          Object.entries(properties).map(([name, field]) => [name, fieldShape(field, schema)]),
-        ),
-        required: schema.required,
-      };
-    }),
-  }));
-  const compact = encode({ ...input, modules });
-  if (compact) return compact;
-  const compactNoExamples = modules.map(module => ({
-    ...module,
-    paths: module.paths.map(({ exampleRecord, ...path }) => path),
-  }));
-  const withoutExamples = encode({ ...input, modules: compactNoExamples });
-  if (withoutExamples) return withoutExamples;
-  const withoutGuidance = encode({
-    ...input,
-    modules: compactNoExamples.map(({ agentGuidance: _guidance, description: _description, ...module }) => module),
-  });
-  if (withoutGuidance) return withoutGuidance;
-  throw new JobExecutionError(
-    'APP_SOURCE_CONTEXT_TOO_LARGE',
-    'The requested features and schema definitions exceed the generation context budget.',
-    false,
+          ? { ...path, schema }
+          : { ...path, fields: summarizeSchemaFields(schema), required: schema.required },
+      ),
+    }));
+
+  let cachedCompact: ReturnType<typeof compactModules> | undefined;
+  const getCompact = () => (cachedCompact ??= compactModules());
+  const stripExamples = (mods: ReturnType<typeof compactModules>) =>
+    mods.map(module => ({ ...module, paths: module.paths.map(({ exampleRecord: _e, ...path }) => path) }));
+
+  return firstWithinBudget(
+    [
+      () => withExamples,
+      () => getCompact(),
+      () => stripExamples(getCompact()),
+      () => stripExamples(getCompact()).map(({ agentGuidance: _g, description: _d, ...module }) => module),
+    ],
+    encode,
+    new JobExecutionError(
+      'APP_SOURCE_CONTEXT_TOO_LARGE',
+      'The requested features and schema definitions exceed the generation context budget.',
+      false,
+    ),
   );
 }
 

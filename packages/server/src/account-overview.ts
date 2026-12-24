@@ -26,30 +26,20 @@ const PROBE_TIMEOUT_MS = 4500;
 const DAY_MS = 86_400_000;
 
 interface CfDwnAdminTenantResponse {
-  registration?: {
-    did?: string;
-    suspended?: boolean;
-  };
-  quota?: {
-    maxMessages?: number | null;
-    maxStorageBytes?: number | null;
-    enforceStorageLeaseQuota?: boolean;
-  };
-  usage?: {
-    messageCount?: number;
-    storageBytes?: number;
-  };
-  leases?: {
-    activeBytes?: number;
-    leases?: Array<{ bytes?: number; expiresAt?: string }>;
-  };
+  registration?: { did?: string; suspended?: boolean };
+  quota?: { maxMessages?: number | null; maxStorageBytes?: number | null; enforceStorageLeaseQuota?: boolean };
+  usage?: { messageCount?: number; storageBytes?: number };
+  leases?: { activeBytes?: number; leases?: Array<{ bytes?: number; expiresAt?: string }> };
 }
 
-interface PublicDwnInfoResponse {
-  server?: unknown;
-  maxFileSize?: unknown;
-  registrationRequirements?: unknown;
+interface PublicDwnInfo {
+  ok: boolean;
+  server: string | null;
+  maxFileSize: number | null;
+  registrationRequired: boolean | null;
 }
+
+const EMPTY_INFO: PublicDwnInfo = { ok: false, server: null, maxFileSize: null, registrationRequired: null };
 
 export interface BuildAccountOverviewOptions {
   accountId: string;
@@ -72,85 +62,71 @@ export interface BuildAccountOverviewOptions {
   now?: () => number;
 }
 
-function normalizeEndpointUrl(url: string | undefined): string {
-  return (url || '').trim().replace(/\/+$/, '');
-}
+const normalizeEndpointUrl = (url: string | undefined) => (url || '').trim().replace(/\/+$/, '');
 
 function toOriginOrFallback(url: string | undefined, fallback: string): string {
-  if (!url) return fallback;
   try {
-    return new URL(url).origin;
+    return url ? new URL(url).origin : fallback;
   } catch {
     return fallback;
   }
 }
 
-async function resolvePinnedAddress(
+function dwnStatus(
   endpoint: string,
-  allowLoopback: boolean,
-  dnsLookup: DnsLookupAllFn,
-): Promise<DnsResolvedAddress | null> {
-  try {
-    return await resolveSafeAddress(endpoint, { allowLoopback, dnsLookup });
-  } catch {
-    return null;
-  }
+  provider: AccountDwnNodeStatus['provider'],
+  info: PublicDwnInfo,
+  overrides: Partial<AccountDwnNodeStatus> = {},
+): AccountDwnNodeStatus {
+  return {
+    endpoint,
+    provider,
+    reachable: info.ok,
+    registered: null,
+    suspended: null,
+    quotaEnforced: null,
+    storage: null,
+    leases: [],
+    server: info.server,
+    maxFileSize: info.maxFileSize,
+    registrationRequired: info.registrationRequired,
+    ...overrides,
+  };
 }
 
-async function readProbeJson(response: Response, maxBytes = MAX_PROBE_BYTES): Promise<unknown> {
+async function readProbeJson<T>(response: Response): Promise<T | null> {
   try {
-    return await readBoundedJson(response, { maxBytes });
+    return await readBoundedJson<T>(response, { maxBytes: MAX_PROBE_BYTES });
   } catch {
     return null;
   }
 }
 
 async function safeProbeFetch(
-  urlString: string,
-  init: { method?: string; headers?: Record<string, string>; signal?: AbortSignal },
-  opts: {
-    customFetch?: typeof fetch;
-    pinnedAddress?: DnsResolvedAddress;
-  },
+  url: string,
+  init: { headers?: Record<string, string> },
+  opts: { customFetch?: typeof fetch; pinnedAddress?: DnsResolvedAddress },
 ): Promise<Response> {
-  if (opts.customFetch) {
-    return await opts.customFetch(urlString, {
-      method: init.method ?? 'GET',
-      headers: init.headers,
-      redirect: 'error',
-      signal: init.signal,
-    });
+  const signal = AbortSignal.timeout(PROBE_TIMEOUT_MS);
+  if (!opts.customFetch && opts.pinnedAddress) {
+    return pinnedHttpsRequest(url, opts.pinnedAddress, { method: 'GET', ...init, signal, rejectRedirects: true });
   }
-  if (opts.pinnedAddress) {
-    return await pinnedHttpsRequest(urlString, opts.pinnedAddress, { ...init, rejectRedirects: true });
-  }
-  return await fetch(urlString, {
-    method: init.method ?? 'GET',
-    headers: init.headers,
-    redirect: 'error',
-    signal: init.signal,
-  });
+  return (opts.customFetch ?? fetch)(url, { method: 'GET', ...init, redirect: 'error', signal });
 }
 
 async function probeDwnInfo(
   endpoint: string,
   customFetch?: typeof fetch,
-  pinnedAddress?: { address: string; family: 4 | 6 },
-): Promise<{ ok: boolean; server: string | null; maxFileSize: number | null; registrationRequired: boolean | null }> {
+  pinnedAddress?: DnsResolvedAddress,
+): Promise<PublicDwnInfo> {
   try {
-    const res = await safeProbeFetch(
-      `${endpoint}/info`,
-      { method: 'GET', signal: AbortSignal.timeout(PROBE_TIMEOUT_MS) },
-      { customFetch, pinnedAddress },
-    );
+    const res = await safeProbeFetch(`${endpoint}/info`, {}, { customFetch, pinnedAddress });
     if (!res.ok) {
       await res.body?.cancel().catch(() => {});
-      return { ok: false, server: null, maxFileSize: null, registrationRequired: null };
+      return EMPTY_INFO;
     }
-    const info = (await readProbeJson(res)) as PublicDwnInfoResponse | null;
-    if (!info || typeof info !== 'object') {
-      return { ok: true, server: null, maxFileSize: null, registrationRequired: null };
-    }
+    const info = await readProbeJson<Record<string, unknown>>(res);
+    if (!info || typeof info !== 'object') return { ...EMPTY_INFO, ok: true };
     return {
       ok: true,
       server: typeof info.server === 'string' && info.server.trim() ? info.server.trim() : null,
@@ -160,7 +136,7 @@ async function probeDwnInfo(
         : null,
     };
   } catch {
-    return { ok: false, server: null, maxFileSize: null, registrationRequired: null };
+    return EMPTY_INFO;
   }
 }
 
@@ -183,174 +159,69 @@ async function inspectDwnEndpoint(params: {
         ? 'enbox-cf-west'
         : 'external';
 
-  const adminToken =
-    provider === 'enbox-cf-east'
-      ? params.eastAdminToken
-      : provider === 'enbox-cf-west'
-        ? params.westAdminToken
-        : undefined;
-
   if (provider === 'external') {
-    const pinnedAddress = await resolvePinnedAddress(endpoint, params.allowLoopback, params.dnsLookup);
+    const pinnedAddress = await resolveSafeAddress(endpoint, {
+      allowLoopback: params.allowLoopback,
+      dnsLookup: params.dnsLookup,
+    }).catch(() => null);
     if (!pinnedAddress) {
-      return {
-        endpoint,
-        provider,
-        reachable: false,
-        registered: null,
-        suspended: null,
-        quotaEnforced: null,
-        storage: null,
-        leases: [],
-        server: null,
-        maxFileSize: null,
-        registrationRequired: null,
+      return dwnStatus(endpoint, provider, EMPTY_INFO, {
         note: 'Private or local DWN address cannot be checked from Briand.',
-      };
+      });
     }
     const info = await probeDwnInfo(endpoint, params.customFetch, pinnedAddress);
-    return {
-      endpoint,
-      provider,
-      reachable: info.ok,
-      registered: null,
-      suspended: null,
-      quotaEnforced: null,
-      storage: null,
-      leases: [],
-      server: info.server,
-      maxFileSize: info.maxFileSize,
-      registrationRequired: info.registrationRequired,
+    return dwnStatus(endpoint, provider, info, {
       note: info.ok
         ? 'Hosted outside Enbox Cloudflare Nodes — storage usage is managed by your DWN host.'
         : 'Could not reach this Enbox Node right now.',
-    };
+    });
   }
 
+  const adminToken = provider === 'enbox-cf-east' ? params.eastAdminToken : params.westAdminToken;
   const infoPromise = probeDwnInfo(endpoint, params.customFetch);
-
   if (!adminToken) {
-    const info = await infoPromise;
-    return {
-      endpoint,
-      provider,
-      reachable: info.ok,
-      registered: null,
-      suspended: null,
-      quotaEnforced: null,
-      storage: null,
-      leases: [],
-      server: info.server,
-      maxFileSize: info.maxFileSize,
-      registrationRequired: info.registrationRequired,
+    return dwnStatus(endpoint, provider, await infoPromise, {
       note: 'Storage details are temporarily unavailable from the gateway. Check storage in Enbox Wallet.',
-    };
+    });
   }
 
-  let tenantRes: Response | null = null;
-  try {
-    tenantRes = await safeProbeFetch(
-      `${endpoint}/admin/api/tenants/${encodeURIComponent(params.accountId)}`,
-      {
-        method: 'GET',
-        headers: { Authorization: `Bearer ${adminToken}` },
-        signal: AbortSignal.timeout(PROBE_TIMEOUT_MS),
-      },
-      { customFetch: params.customFetch },
-    );
-  } catch {
-    tenantRes = null;
-  }
-
+  const tenantRes = await safeProbeFetch(
+    `${endpoint}/admin/api/tenants/${encodeURIComponent(params.accountId)}`,
+    { headers: { Authorization: `Bearer ${adminToken}` } },
+    { customFetch: params.customFetch },
+  ).catch(() => null);
   const info = await infoPromise;
 
   if (!tenantRes) {
-    return {
-      endpoint,
-      provider,
-      reachable: info.ok,
-      registered: null,
-      suspended: null,
-      quotaEnforced: null,
-      storage: null,
-      leases: [],
-      server: info.server,
-      maxFileSize: info.maxFileSize,
-      registrationRequired: info.registrationRequired,
-      note: 'Could not reach this Enbox Node right now.',
-    };
+    return dwnStatus(endpoint, provider, info, { note: 'Could not reach this Enbox Node right now.' });
   }
-
   if (tenantRes.status === 404) {
     await tenantRes.body?.cancel().catch(() => {});
-    return {
-      endpoint,
-      provider,
+    return dwnStatus(endpoint, provider, info, {
       reachable: true,
       registered: false,
       suspended: false,
-      quotaEnforced: null,
-      storage: {
-        usedBytes: 0,
-        limitBytes: 0,
-        remainingBytes: null,
-        messageCount: 0,
-        maxMessages: null,
-      },
-      leases: [],
-      server: info.server,
-      maxFileSize: info.maxFileSize,
-      registrationRequired: info.registrationRequired,
+      storage: { usedBytes: 0, limitBytes: 0, remainingBytes: null, messageCount: 0, maxMessages: null },
       note: 'Not yet registered on this Enbox Node.',
-    };
+    });
   }
-
   if (!tenantRes.ok) {
     await tenantRes.body?.cancel().catch(() => {});
-    return {
-      endpoint,
-      provider,
-      reachable: info.ok,
-      registered: null,
-      suspended: null,
-      quotaEnforced: null,
-      storage: null,
-      leases: [],
-      server: info.server,
-      maxFileSize: info.maxFileSize,
-      registrationRequired: info.registrationRequired,
+    return dwnStatus(endpoint, provider, info, {
       note: `Could not read storage metrics (HTTP ${tenantRes.status}).`,
-    };
+    });
   }
 
-  const parsed = (await readProbeJson(tenantRes)) as CfDwnAdminTenantResponse | null;
+  const parsed = await readProbeJson<CfDwnAdminTenantResponse>(tenantRes);
   if (!parsed || typeof parsed !== 'object') {
-    return {
-      endpoint,
-      provider,
-      reachable: info.ok,
-      registered: null,
-      suspended: null,
-      quotaEnforced: null,
-      storage: null,
-      leases: [],
-      server: info.server,
-      maxFileSize: info.maxFileSize,
-      registrationRequired: info.registrationRequired,
-      note: 'Received an unexpected storage status response.',
-    };
+    return dwnStatus(endpoint, provider, info, { note: 'Received an unexpected storage status response.' });
   }
 
   const usedBytes = Math.max(0, Number(parsed.usage?.storageBytes ?? 0) || 0);
   const quotaEnforced =
     typeof parsed.quota?.enforceStorageLeaseQuota === 'boolean' ? parsed.quota.enforceStorageLeaseQuota : null;
-  const leaseLimit = Math.max(0, Number(parsed.leases?.activeBytes ?? 0) || 0);
   const quotaLimit = Math.max(0, Number(parsed.quota?.maxStorageBytes ?? 0) || 0);
-  const limitBytes = quotaLimit > 0 ? quotaLimit : leaseLimit;
-  const remainingBytes = quotaEnforced && limitBytes > 0 ? Math.max(0, limitBytes - usedBytes) : null;
-  const messageCount = typeof parsed.usage?.messageCount === 'number' ? parsed.usage.messageCount : null;
-  const maxMessages = typeof parsed.quota?.maxMessages === 'number' ? parsed.quota.maxMessages : null;
-
+  const limitBytes = quotaLimit > 0 ? quotaLimit : Math.max(0, Number(parsed.leases?.activeBytes ?? 0) || 0);
   const leases: AccountStorageLease[] = Array.isArray(parsed.leases?.leases)
     ? parsed.leases.leases
         .filter(
@@ -360,9 +231,7 @@ async function inspectDwnEndpoint(params: {
         .map(item => ({ bytes: item.bytes, expiresAt: item.expiresAt }))
     : [];
 
-  return {
-    endpoint,
-    provider,
+  return dwnStatus(endpoint, provider, info, {
     reachable: true,
     registered: Boolean(parsed.registration),
     suspended: Boolean(parsed.registration?.suspended),
@@ -370,15 +239,12 @@ async function inspectDwnEndpoint(params: {
     storage: {
       usedBytes,
       limitBytes,
-      remainingBytes,
-      messageCount,
-      maxMessages,
+      remainingBytes: quotaEnforced && limitBytes > 0 ? Math.max(0, limitBytes - usedBytes) : null,
+      messageCount: typeof parsed.usage?.messageCount === 'number' ? parsed.usage.messageCount : null,
+      maxMessages: typeof parsed.quota?.maxMessages === 'number' ? parsed.quota.maxMessages : null,
     },
     leases,
-    server: info.server,
-    maxFileSize: info.maxFileSize,
-    registrationRequired: info.registrationRequired,
-  };
+  });
 }
 
 export async function buildAccountOverview(options: BuildAccountOverviewOptions): Promise<AccountOverviewResponse> {
@@ -388,7 +254,10 @@ export async function buildAccountOverview(options: BuildAccountOverviewOptions)
   const toIso = new Date(nowMs).toISOString();
 
   const usageOverview = options.usageLedger
-    ? options.usageLedger.accountPurposeSummary(accountId, { from: fromIso, to: toIso })
+    ? options.usageLedger.accountPurposeSummary(accountId, {
+        from: fromIso,
+        to: new Date(nowMs + 1).toISOString(),
+      })
     : {
         totalSpentMicros: 0,
         periodSpentMicros: 0,
@@ -400,41 +269,27 @@ export async function buildAccountOverview(options: BuildAccountOverviewOptions)
         byPurpose: [],
       };
 
-  const entitlements = options.entitlementLedger
+  const rawEntitlements = options.entitlementLedger
     ? options.entitlementLedger.getAccountStatus(accountId, usageOverview.totalSpentMicros, true)
     : null;
+  const entitlements = rawEntitlements ? (({ notes: _notes, ...rest }) => rest)(rawEntitlements) : null;
 
   // Read-only lookup: never wake or provision a container just to view Settings.
-  const ledgerMachine = options.coordinator?.fleetLedger.getMachine(accountId);
-  const workspace: AccountWorkspaceSummary = ledgerMachine
-    ? {
-        provisioned: true,
-        provider: options.provider ?? 'local',
-        status: ledgerMachine.status === 'running' ? 'running' : 'suspended',
-        region: ledgerMachine.region,
-        tier: ledgerMachine.tier,
-        vcpus: WORKER_MACHINE_SPEC.cpus,
-        memoryMb: WORKER_MACHINE_SPEC.memoryMb,
-        volumeGb: WORKER_MACHINE_SPEC.volumeGb,
-        activeComputeSeconds: ledgerMachine.activeComputeSeconds,
-        activeHours: ledgerMachine.activeHours,
-        activeStartedAt: ledgerMachine.activeStartedAt,
-        updatedAt: ledgerMachine.updatedAt,
-      }
-    : {
-        provisioned: false,
-        provider: options.provider ?? 'local',
-        status: 'not_provisioned',
-        region: null,
-        tier: null,
-        vcpus: null,
-        memoryMb: null,
-        volumeGb: null,
-        activeComputeSeconds: 0,
-        activeHours: 0,
-        activeStartedAt: null,
-        updatedAt: null,
-      };
+  const m = options.coordinator?.fleetLedger.getMachine(accountId);
+  const workspace: AccountWorkspaceSummary = {
+    provisioned: Boolean(m),
+    provider: options.provider ?? 'local',
+    status: !m ? 'not_provisioned' : m.status === 'running' ? 'running' : 'suspended',
+    region: m?.region ?? null,
+    tier: m?.tier ?? null,
+    vcpus: m ? WORKER_MACHINE_SPEC.cpus : null,
+    memoryMb: m ? WORKER_MACHINE_SPEC.memoryMb : null,
+    volumeGb: m ? WORKER_MACHINE_SPEC.volumeGb : null,
+    activeComputeSeconds: m?.activeComputeSeconds ?? 0,
+    activeHours: m?.activeHours ?? 0,
+    activeStartedAt: m?.activeStartedAt ?? null,
+    updatedAt: m?.updatedAt ?? null,
+  };
 
   const resolver =
     options.didResolver ??
@@ -457,9 +312,7 @@ export async function buildAccountOverview(options: BuildAccountOverviewOptions)
 
   const eastUrl = normalizeEndpointUrl(options.dwnEastUrl);
   const westUrl = normalizeEndpointUrl(options.dwnWestUrl);
-  const customFetch = options.fetchFn;
   const dnsLookup = options.dnsLookup ?? defaultDnsLookupAll;
-
   const dwnNodes = await Promise.all(
     endpoints.slice(0, MAX_INSPECTED_ENDPOINTS).map(endpoint =>
       inspectDwnEndpoint({
@@ -470,41 +323,21 @@ export async function buildAccountOverview(options: BuildAccountOverviewOptions)
         eastAdminToken: options.dwnEastAdminToken,
         westAdminToken: options.dwnWestAdminToken,
         allowLoopback,
-        customFetch,
+        customFetch: options.fetchFn,
         dnsLookup,
       }),
     ),
   );
 
-  const walletOrigin = toOriginOrFallback(options.walletUrl, 'https://wallet.enbox.id');
-
   return {
     accountId,
     mintUrl: normalizeEndpointUrl(options.mintUrl || 'https://mint.enbox.id'),
-    walletCreditsUrl: `${walletOrigin}/settings/credits`,
-    entitlements: entitlements
-      ? {
-          accountId: entitlements.accountId,
-          suspended: entitlements.suspended,
-          vmSeatExpiresAt: entitlements.vmSeatExpiresAt,
-          vmSeatActive: entitlements.vmSeatActive,
-          llmGrantedMicros: entitlements.llmGrantedMicros,
-          llmSpentMicros: entitlements.llmSpentMicros,
-          llmRemainingMicros: entitlements.llmRemainingMicros,
-          entitlementsEnforced: entitlements.entitlementsEnforced,
-          updatedAt: entitlements.updatedAt,
-          grants: entitlements.grants,
-        }
-      : null,
+    walletCreditsUrl: `${toOriginOrFallback(options.walletUrl, 'https://wallet.enbox.id')}/settings/credits`,
+    entitlements,
     llmUsage: {
-      totalSpentMicros: usageOverview.totalSpentMicros,
-      periodSpentMicros: usageOverview.periodSpentMicros,
-      periodInputTokens: usageOverview.periodInputTokens,
-      periodOutputTokens: usageOverview.periodOutputTokens,
-      periodCalls: usageOverview.periodCalls,
+      ...usageOverview,
       from: usageOverview.from ?? fromIso,
-      to: usageOverview.to ?? toIso,
-      byPurpose: usageOverview.byPurpose,
+      to: toIso,
     },
     workspace,
     storage: {

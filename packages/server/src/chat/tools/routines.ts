@@ -4,7 +4,7 @@ import { ROUTINE_CADENCES, ROUTINE_KINDS, type RoutineCadence, type RoutineKind 
 import { JobExecutionError } from '../../background-job-runner.js';
 import type { InferenceTool } from '../../inference.js';
 import { knownTimeZone } from '../../record-repair.js';
-import { EXPLICIT_DELETE_CLAUSE_RE, isExplicitDeleteRequest } from '../intent.js';
+import { EXPLICIT_DELETE_CLAUSE_RE, isExplicitDeleteRequest, splitIntentClauses } from '../intent.js';
 import { type ChatTurnContext, defineChatTool } from '../types.js';
 
 function buildRoutinesListTool(ctx: ChatTurnContext): InferenceTool {
@@ -175,10 +175,7 @@ function requestsRoutineDelete(text: string, name: string): boolean {
     trimmed.length >= 3
       ? new RegExp(`(?<![a-z0-9])${trimmed.replace(/[.*+?^${}()|[\]\\]/g, '\\$&')}(?![a-z0-9])`, 'i')
       : undefined;
-  const clauses = text
-    .split(/[.!?;,\n]+|\b(?:and\s+then|then|and|but)\b|(?=\b(?:without|except)\b)/i)
-    .map(c => c.trim())
-    .filter(Boolean);
+  const clauses = splitIntentClauses(text, true);
   const mentions = (c: string, byName: boolean) => (byName ? Boolean(nameRe?.test(c)) : ROUTINE_TARGET_RE.test(c));
   const kept = (byName: boolean) => clauses.some(c => ROUTINE_KEEP_RE.test(c) && mentions(c, byName));
   const deleted = (byName: boolean) =>

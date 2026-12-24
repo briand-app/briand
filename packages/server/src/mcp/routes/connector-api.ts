@@ -1,5 +1,6 @@
 import { type ConnectorRegistrationEntry, connectorLineageGeneration } from '@briand/shared/capability-contract';
 import { isReservedModule } from '@briand/shared/reserved-modules';
+import { isPermissionError } from '../session-reader.js';
 import express, { type Request, type Router } from 'express';
 import { TurnError } from '../../http-error.js';
 import type { InferenceAuth } from '../../inference-auth.js';
@@ -116,12 +117,7 @@ async function assertConnectorModuleGrantReady(
     });
     ready = Boolean(check.ready);
   } catch (err) {
-    const problem = err as { status?: unknown; code?: string };
-    if (
-      problem.status === 401 ||
-      problem.status === 403 ||
-      ['NO_DELEGATED_SESSION', 'REVOKED', 'BACKGROUND_PERMISSION_REQUIRED'].includes(problem.code ?? '')
-    ) {
+    if (isPermissionError(err)) {
       throw new TurnError(403, 'Wallet access is still required for this collection.');
     }
     throw err;
@@ -176,7 +172,6 @@ function registerConnectorManagementRoutes(router: Router, deps: ConnectorApiDep
       }
       const updated = oauthIssuer.connectController.revokeConnectorModule(ownerDid, entryId, moduleUri);
       if (!updated) throw new TurnError(404, 'Active connector registration entry not found.');
-      await oauthIssuer.connectController.flushDelegateProtocolSync(ownerDid, entryId);
       res.json({ connector: updated });
     } catch (err) {
       next(err);

@@ -8,7 +8,7 @@ import { findModule, moduleFingerprintSource } from '@briand/shared/module-direc
 import { protocolPaths } from '@briand/shared/record-schema';
 import type { AppBuildPackage } from '@briand/shared/app-artifacts';
 import { MicroAppArtifactStore, MicroAppBuildError } from './microapp-artifacts.js';
-import { appPathCapabilities, appPlanningMessages } from './microapp-planning.js';
+import { appPathCapabilities, appPlanningMessages } from './microapps/planning.js';
 import { generateResult, inferenceResult, untilJob } from './test-support/background-workspace-harness.js';
 import { createMicroAppTestEnv } from './test-support/microapp-test-harness.js';
 

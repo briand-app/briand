@@ -17,7 +17,7 @@ import {
   planningModule,
   sanitizeAppQuestions,
   validateAppWorkflow,
-} from './microapp-planning.js';
+} from './microapps/planning.js';
 import {
   buildAppGenerationInstructions,
   buildAppPlanningInstructions,
@@ -691,21 +691,15 @@ test('Phase 2 interactive: "auto" builds concrete edits directly, asks once when
     'keep',
   );
   assert.equal(
-    validateAppBuild({ modules: [EVENTS], appId: 'app-existing123', revisionAccess: 'allow-added' }).revisionAccess,
-    'allow-added',
-  );
-  assert.equal(
-    validateAppBuild({ modules: [EVENTS], appId: 'app-existing123', revisionAccess: 'automatic' }).revisionAccess,
-    'automatic',
-  );
-  assert.equal(
     validateAppBuild({ modules: [EVENTS], appId: 'app-existing123', revisionAccess: 'read-only' }).revisionAccess,
     'read-only',
   );
-  assert.throws(
-    () => validateAppBuild({ modules: [EVENTS], appId: 'app-existing123', revisionAccess: 'full' }),
-    /Invalid app revision access option/,
-  );
+  for (const invalid of ['allow-added', 'automatic', 'full']) {
+    assert.throws(
+      () => validateAppBuild({ modules: [EVENTS], appId: 'app-existing123', revisionAccess: invalid }),
+      /Invalid app revision access option/,
+    );
+  }
 
   const env = await createMicroAppTestEnv({
     prefix: 'phase2-auto',

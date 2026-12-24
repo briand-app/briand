@@ -21,21 +21,16 @@ import { PROFILE_PROTOCOL_URI } from '@briand/shared/module-directory';
 import { createApp } from './app.js';
 import { InferenceAuth } from './inference-auth.js';
 import { BRIAND_MEMORY_PROFILE_URI, BRIAND_PROFILE_URI } from './mcp/mcp-prompts.js';
-import {
-  ENBOX_MCP_SERVER_INSTRUCTIONS,
-  MemoryMcpServer,
-  createDefaultLocalConnectorEntry,
-} from './mcp/server/index.js';
+import { ENBOX_MCP_SERVER_INSTRUCTIONS, MemoryMcpServer } from './mcp/server/index.js';
 import { InMemoryMcpStore } from './test-support/in-memory-mcp-store.js';
 import { createInProcessDwnRpc } from './test-support/background-dwn-harness.js';
 import { pkceChallenge, startHttpServer } from './test-support/http-test-harness.js';
-import { createMcpFixtureInference } from './test-support/mcp-http-harness.js';
 import {
-  DelegatedConnectorMcpStore,
-  DelegatedDwnSessionPool,
-  PersistentMcpStagingStore,
-  queryProfileFromEnbox,
-} from './mcp/stores/index.js';
+  createDefaultLocalConnectorEntry,
+  createMcpFixtureInference,
+  parseAuthorizePageHtml,
+} from './test-support/mcp-http-harness.js';
+import { DelegatedConnectorMcpStore, PersistentMcpStagingStore, queryProfileFromEnbox } from './mcp/stores/index.js';
 import { OAuthIssuer } from './wallet-oauth/oidc-issuer.js';
 import { buildReadOnlyConnectPermissionRequests } from './wallet-oauth/wallet-transactions.js';
 
@@ -152,16 +147,21 @@ test('E2E OAuth + real Enbox DWN: read-only Profile is surfaced across initializ
     });
     const verifier = randomBytes(32).toString('base64url');
     const authzRes = await fetch(
-      `${baseUrl}/oauth/authorize?response_type=code&client_id=${encodeURIComponent(client.clientId)}&redirect_uri=${encodeURIComponent('http://127.0.0.1:9989/cb')}&code_challenge=${pkceChallenge(verifier)}&code_challenge_method=S256&resource=${encodeURIComponent(`${baseUrl}/mcp`)}&scope=${encodeURIComponent('memory:read module:read module:prepare offline_access')}&format=json`,
+      `${baseUrl}/oauth/authorize?response_type=code&client_id=${encodeURIComponent(client.clientId)}&redirect_uri=${encodeURIComponent('http://127.0.0.1:9989/cb')}&code_challenge=${pkceChallenge(verifier)}&code_challenge_method=S256&resource=${encodeURIComponent(`${baseUrl}/mcp`)}&scope=${encodeURIComponent('memory:read module:read module:prepare offline_access')}`,
     );
     assert.equal(authzRes.status, 200);
-    const tx = (await authzRes.json()) as { transaction_id: string };
+    const parsedAuthz = parseAuthorizePageHtml(authzRes, await authzRes.text());
 
     const priv = await X25519.generateKey();
     const pub = await X25519.computePublicKey({ key: priv });
-    const popRes = await fetch(`${baseUrl}/oauth/authorize/${tx.transaction_id}/popup-request`, {
+    const popRes = await fetch(`${baseUrl}/oauth/authorize/${parsedAuthz.txId}/popup-request`, {
       method: 'POST',
-      headers: { Origin: baseUrl, 'Content-Type': 'application/json' },
+      headers: {
+        Origin: baseUrl,
+        'Content-Type': 'application/json',
+        Cookie: parsedAuthz.cookie,
+        'X-Briand-Consent-Csrf': parsedAuthz.consentCsrf,
+      },
       body: JSON.stringify({ walletEpk: pub, walletOrigin: WALLET_ORIGIN }),
     });
     assert.equal(popRes.status, 200);
@@ -200,20 +200,31 @@ test('E2E OAuth + real Enbox DWN: read-only Profile is surfaced across initializ
     });
     assert.equal(
       (
-        await fetch(`${baseUrl}/oauth/authorize/${tx.transaction_id}/popup-response`, {
+        await fetch(`${baseUrl}/oauth/authorize/${parsedAuthz.txId}/popup-response`, {
           method: 'POST',
-          headers: { Origin: baseUrl, 'Content-Type': 'application/json' },
+          headers: {
+            Origin: baseUrl,
+            'Content-Type': 'application/json',
+            Cookie: parsedAuthz.cookie,
+            'X-Briand-Consent-Csrf': parsedAuthz.consentCsrf,
+          },
           body: JSON.stringify({ payload: sealed }),
         })
       ).status,
       200,
     );
 
-    const verifyRes = await fetch(`${baseUrl}/oauth/authorize/${tx.transaction_id}/verify`, {
+    const verifyRes = await fetch(`${baseUrl}/oauth/authorize/${parsedAuthz.txId}/verify`, {
       method: 'POST',
-      headers: { 'Content-Type': 'application/x-www-form-urlencoded', Accept: 'text/html' },
+      headers: {
+        'Content-Type': 'application/x-www-form-urlencoded',
+        Accept: 'text/html',
+        Cookie: parsedAuthz.cookie,
+        Origin: baseUrl,
+      },
       redirect: 'manual',
       body: new URLSearchParams({
+        consent_csrf: parsedAuthz.consentCsrf,
         consent_submitted: '1',
         consent_mode: 'initial',
         approved_scopes: 'memory:read module:read module:prepare offline_access',
@@ -461,14 +472,12 @@ test('Least-privilege, placeholder/injection filtering, fail-open initialize, au
 test('DelegatedConnectorMcpStore enforces strict least-privilege on readProfile for connectors without Profile scope', async () => {
   const db = new DatabaseSync(':memory:');
   const staging = new PersistentMcpStagingStore(db);
-  const pool = new DelegatedDwnSessionPool({ production: false });
   const ownerDid = 'did:dht:strict-owner-123';
   try {
     let enclaveCalled = false;
     const store = new DelegatedConnectorMcpStore({
       ownerDid,
       staging,
-      sessionPool: pool,
       sealer: {
         unsealDelegate: async () => ({
           version: 1,
@@ -476,7 +485,6 @@ test('DelegatedConnectorMcpStore enforces strict least-privilege on readProfile 
           entryId: 'conn-1',
           grantGeneration: 1,
           allowedProtocols: [ASSISTANT_PROTOCOL_URI],
-          scopeProtocols: [ASSISTANT_PROTOCOL_URI],
           enclaveDelegatedEnvelope: { machineId: 'm-1', sealedBase64: 'abc' },
         }),
       } as never,
@@ -506,7 +514,6 @@ test('DelegatedConnectorMcpStore enforces strict least-privilege on readProfile 
     assert.equal(res, undefined);
     assert.equal(enclaveCalled, false);
   } finally {
-    await pool.close();
     db.close();
   }
 });

@@ -2,21 +2,16 @@ import assert from 'node:assert/strict';
 import { join } from 'node:path';
 import test from 'node:test';
 import { BRIAND_PROTOCOL_URI } from '@briand/shared/briand-protocol';
-import {
-  formatReasoningDetails,
-  reassembleTraceChunks,
-  type AnyTraceRecord,
-  type AssistantTurnTrace,
-} from '@briand/shared/traces';
-import { createBackgroundDwnHarness } from './test-support/background-dwn-harness.js';
-import { BackgroundDwnStore } from './background-dwn-store.js';
-import { BackgroundJobLedger } from './background-jobs.js';
-import { BackgroundJobRunner } from './background-job-runner.js';
-import { CaptureService } from './capture/index.js';
-import { MAX_SINGLE_TRACE_BYTES, writeTrace, writeTraceBestEffort } from './trace-writer.js';
+import { formatReasoningDetails, type AssistantTurnTrace } from '@briand/shared/traces';
 import { internalWorkspaceBundle } from '@briand/shared/workspace-protocol';
+import { BackgroundDwnStore } from './background-dwn-store.js';
+import { BackgroundJobRunner } from './background-job-runner.js';
+import { BackgroundJobLedger } from './background-jobs.js';
+import { CaptureService } from './capture/index.js';
+import { createBackgroundDwnHarness } from './test-support/background-dwn-harness.js';
+import { MAX_SINGLE_TRACE_BYTES, writeTrace, writeTraceBestEffort } from './trace-writer.js';
 
-test('writeTrace stores normal traces directly and splits oversized traces with UTF-8 emojis cleanly', async () => {
+test('writeTrace stores normal traces directly and trims oversized traces below 1.8 MiB in a single record', async () => {
   const f = await createBackgroundDwnHarness({ startWithoutStock: true });
   const owner = f.owner.did.uri;
   const dwn = new BackgroundDwnStore({
@@ -53,17 +48,15 @@ test('writeTrace stores normal traces directly and splits oversized traces with 
           assistantText: 'Done!',
           toolCalls: [],
           toolRuns: [],
-          subagents: [],
         },
       ],
       createdAt: '2026-11-25T00:00:00Z',
     };
 
     const resSmall = await writeTrace({ capture }, owner, small);
-    assert.equal(resSmall.chunked, false);
-    assert.equal(resSmall.chunkCount, 0);
+    assert.equal(resSmall.trimmed, false);
 
-    // Oversized trace (~2.2 MB) with 4-byte UTF-8 emojis to verify surrogate pair boundary safety.
+    // Oversized trace (~2.2 MB) trims bulky fields so it still lands in a single DWN record.
     const hugePrompt = '🔍✨ '.repeat(550_000);
     const large: AssistantTurnTrace = {
       ...small,
@@ -73,38 +66,21 @@ test('writeTrace stores normal traces directly and splits oversized traces with 
     assert.ok(Buffer.byteLength(JSON.stringify(large), 'utf8') > MAX_SINGLE_TRACE_BYTES);
 
     const resLarge = await writeTrace({ capture }, owner, large);
-    assert.equal(resLarge.chunked, true);
-    assert.ok(resLarge.chunkCount >= 2, `Expected multiple chunks, got ${resLarge.chunkCount}`);
+    assert.equal(resLarge.trimmed, true);
 
     const rawRows =
       (await dwn.execute({ operation: 'query', module: BRIAND_PROTOCOL_URI, path: 'trace', limit: 50 })).records ?? [];
+    assert.equal(rawRows.length, 2);
     for (const row of rawRows) {
       assert.ok(
-        Buffer.byteLength(JSON.stringify(row.data), 'utf8') <= MAX_SINGLE_TRACE_BYTES + 1024,
-        'Every stored trace/chunk record stays well under 2 MiB limit',
+        Buffer.byteLength(JSON.stringify(row.data), 'utf8') <= MAX_SINGLE_TRACE_BYTES,
+        'Every stored trace record stays within the single-record ceiling',
       );
     }
-
-    const chunkRows = rawRows.filter(r => r.data.kind === 'trace.chunk');
-    assert.equal(chunkRows.length, resLarge.chunkCount);
-    assert.ok(chunkRows.every(r => r.data.conversationId === 'conv-1'));
-
-    const assembled = reassembleTraceChunks(rawRows.map(r => ({ ...r.data, id: r.id })));
-    assert.equal(assembled.length, 2);
-    const reconstructedLarge = assembled.find(t => t.traceId === 'job-large-1') as AnyTraceRecord & AssistantTurnTrace;
-    assert.ok(reconstructedLarge);
-    assert.equal(reconstructedLarge.id, resLarge.id);
-    assert.equal(reconstructedLarge.systemPrompt, hugePrompt, 'Reassembled UTF-8 text matches verbatim');
-
-    // Shrinking the same traceId later preserves valid reassembly without corrupting with stale chunks.
-    const shrunk: AssistantTurnTrace = { ...small, traceId: 'job-large-1', systemPrompt: 'compact-now' };
-    const resShrunk = await writeTrace({ capture }, owner, shrunk);
-    assert.equal(resShrunk.chunked, false);
-    const rawAfter =
-      (await dwn.execute({ operation: 'query', module: BRIAND_PROTOCOL_URI, path: 'trace', limit: 50 })).records ?? [];
-    const reassembledAfter = reassembleTraceChunks(rawAfter.map(r => ({ ...r.data, id: r.id })));
-    const foundShrunk = reassembledAfter.find(t => t.traceId === 'job-large-1') as AssistantTurnTrace;
-    assert.equal(foundShrunk.systemPrompt, 'compact-now');
+    const storedLarge = rawRows.find(r => r.data.traceId === 'job-large-1')?.data as unknown as AssistantTurnTrace;
+    assert.ok(storedLarge);
+    assert.equal(storedLarge.systemPrompt, undefined);
+    assert.equal(storedLarge.rounds?.length, 1);
 
     // writeTraceBestEffort swallows errors cleanly.
     const failingCapture = {
@@ -129,7 +105,7 @@ test('writeTrace stores normal traces directly and splits oversized traces with 
   }
 });
 
-test('formatReasoningDetails & reassembleTraceChunks enforce totalParts, dedup, and contiguous indices', () => {
+test('formatReasoningDetails extracts text/summary lines and handles encrypted fallback', () => {
   assert.deepEqual([formatReasoningDetails(undefined), formatReasoningDetails([])], [undefined, undefined]);
   assert.equal(
     formatReasoningDetails(['S1', { text: 'S2' }, { summary: 'S3' }, { type: 'reasoning.encrypted' }]),
@@ -137,29 +113,4 @@ test('formatReasoningDetails & reassembleTraceChunks enforce totalParts, dedup, 
   );
   const enc = [{ type: 'reasoning.encrypted', data: 'abc' }];
   assert.equal(formatReasoningDetails(enc, { fallbackJson: true }), JSON.stringify(enc[0]));
-  const full =
-    '{"schemaVersion":1,"traceId":"tr-1","kind":"assistant.turn","conversationId":"c1","status":"completed","systemPrompt":"full-body","createdAt":"2026-12-01T00:00:00Z"}';
-  const [p0, p1] = [full.slice(0, full.length >> 1), full.slice(full.length >> 1)];
-  const s = (ids?: string[]) =>
-    JSON.parse(
-      `{"traceId":"tr-1","kind":"assistant.turn","chunked":true,"createdAt":"2026-12-01T00:00:00Z","status":"completed"${ids ? `,"chunkIds":${JSON.stringify(ids)}` : ''}}`,
-    );
-  const c = (i: number, p: string, id?: string) => ({
-    kind: 'trace.chunk',
-    parentTraceId: 'tr-1',
-    partIndex: i,
-    totalParts: 2,
-    payload: p,
-    ...(id ? { id } : {}),
-  });
-  for (const rows of [
-    [s(), c(0, full.replace('full-body', 'TRUNC'))],
-    [s(['c0', 'c1']), c(0, p0, 'c0'), c(0, p0, 'c1')],
-    [s(['c0', 'c2']), c(0, p0, 'c0'), c(2, p1, 'c2')],
-  ]) {
-    const [out] = reassembleTraceChunks(rows);
-    assert.deepEqual([(out as AssistantTurnTrace).systemPrompt, out.chunked], [undefined, true]);
-  }
-  const [ok] = reassembleTraceChunks([s(), c(1, p1), c(0, p0), c(0, p0)]);
-  assert.equal((ok as AssistantTurnTrace).systemPrompt, 'full-body');
 });

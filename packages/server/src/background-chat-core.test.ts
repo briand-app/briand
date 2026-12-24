@@ -18,7 +18,7 @@ import {
 import { buildMediaTools } from './chat/tools/media.js';
 import type { ChatTurnContext } from './chat/types.js';
 import { InferenceError } from './inference.js';
-import { isDirectRecordRequest, isExplicitSaveRequest } from './record-requests.js';
+import { isDirectRecordRequest, isExplicitSaveRequest } from './chat/intent.js';
 import {
   createStubInference,
   createWorkspaceTestEnv,

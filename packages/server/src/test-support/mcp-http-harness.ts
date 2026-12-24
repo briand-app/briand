@@ -1,10 +1,18 @@
 import assert from 'node:assert/strict';
+import { randomUUID } from 'node:crypto';
 import { mkdtemp, rm } from 'node:fs/promises';
 import { tmpdir } from 'node:os';
 import { join } from 'node:path';
 import type { BackgroundDataOperation } from '@briand/shared/background-data';
 import type { BackgroundJob, BackgroundJobKind } from '@briand/shared/background-jobs';
-import type { ConnectorMemoryScope, ConnectorRegistrationEntry } from '@briand/shared/capability-contract';
+import { BRIAND_PROTOCOL_URI } from '@briand/shared/briand-protocol';
+import {
+  buildConnectorSpiffeId,
+  type ConnectorMemoryScope,
+  type ConnectorRegistrationEntry,
+  DEFAULT_CONNECTOR_MEMORY_SCOPES,
+  ownerDidHash,
+} from '@briand/shared/capability-contract';
 import { PROTOCOL_CATALOG } from '@briand/shared/protocol-catalog';
 import { syntheticAccountProof } from '@briand/shared/synthetic-account';
 import { internalWorkspaceBundle, WORKSPACE_PROTOCOL_URI } from '@briand/shared/workspace-protocol';
@@ -21,8 +29,12 @@ import { BackgroundJobRunner } from '../background-job-runner.js';
 import { BackgroundJobLedger } from '../background-jobs.js';
 import { BackgroundWorkspace, type BackgroundWorkspaceOptions } from '../background-workspace.js';
 import type { CloudCoordinator } from '../cloud-coordinator.js';
+import type { MemorySemanticIndex } from '../memory-embeddings.js';
 import { MemoryMcpServer } from '../mcp/server/index.js';
 import type { MemoryMcpDataStore } from '../mcp/server/types.js';
+import { DEFAULT_OAUTH_SCOPES } from '../wallet-oauth/connect-controller.js';
+import { mintTokenPair } from '../wallet-oauth/issuer/token-grants.js';
+import type { TokenResponse } from '../wallet-oauth/issuer/types.js';
 import type { OAuthIssuer } from '../wallet-oauth/oidc-issuer.js';
 import { OAuthIssuer as OAuthIssuerClass } from '../wallet-oauth/oidc-issuer.js';
 import { createBackgroundDwnHarness, createInProcessDwnRpc } from './background-dwn-harness.js';
@@ -34,6 +46,75 @@ type BackgroundDwnHarness = Awaited<ReturnType<typeof createBackgroundDwnHarness
 
 export const DEFAULT_TEST_ORIGIN = 'http://127.0.0.1:5173';
 export const DEFAULT_TEST_MASTER_KEY = 'mcp-test-harness-master-key-32-bytes-ok!';
+
+export async function createDefaultLocalConnectorEntry(input: {
+  ownerDid: string;
+  clientId: string;
+  displayName?: string;
+  allowedProtocols?: string[];
+  moduleAccess?: Record<string, 'read' | 'write'>;
+}): Promise<ConnectorRegistrationEntry> {
+  const hash = await ownerDidHash(input.ownerDid);
+  const nowIso = new Date().toISOString();
+  return {
+    entryId: `local-conn-${input.clientId}`,
+    ownerDid: input.ownerDid,
+    spiffeId: buildConnectorSpiffeId(hash, input.clientId),
+    clientId: input.clientId,
+    displayName: input.displayName || input.clientId,
+    allowedProtocols: input.allowedProtocols ?? [BRIAND_PROTOCOL_URI],
+    ...(input.moduleAccess ? { moduleAccess: input.moduleAccess } : {}),
+    allowedMemoryScopes: [...DEFAULT_CONNECTOR_MEMORY_SCOPES],
+    grantGeneration: 1,
+    defaultTtlSeconds: 300,
+    createdAt: nowIso,
+    updatedAt: nowIso,
+  };
+}
+
+export async function issueTestAccessToken(
+  issuer: OAuthIssuer,
+  input: { entry: ConnectorRegistrationEntry; resource: string; scope?: string },
+): Promise<TokenResponse> {
+  const scope =
+    input.scope ?? (input.entry.grantedScopes?.length ? input.entry.grantedScopes : DEFAULT_OAUTH_SCOPES).join(' ');
+  return mintTokenPair(issuer, {
+    ownerDid: input.entry.ownerDid,
+    entry: input.entry,
+    resource: input.resource,
+    scope,
+    grantFamilyId: `gf-${randomUUID()}`,
+  });
+}
+
+export function extractConsentCookie(res: Response): string {
+  const setCookies =
+    typeof res.headers.getSetCookie === 'function'
+      ? res.headers.getSetCookie()
+      : res.headers.get('set-cookie')
+        ? [res.headers.get('set-cookie')!]
+        : [];
+  for (const raw of setCookies) {
+    const pair = raw.split(';')[0]?.trim() ?? '';
+    if (pair.startsWith('briand_oauth_consent=')) return pair;
+  }
+  return '';
+}
+
+export function parseAuthorizePageHtml(
+  res: Response,
+  html: string,
+): { txId: string; walletUri: string; consentCsrf: string; cookie: string } {
+  const parseJsVar = (name: string): string => {
+    const m = html.match(new RegExp(`var ${name} = ("(?:\\\\.|[^"\\\\])*");`));
+    return m ? (JSON.parse(m[1]!) as string) : '';
+  };
+  const txId = parseJsVar('txId') || html.match(/action="\/oauth\/authorize\/([^/"]+)\/verify"/)?.[1] || '';
+  const walletUri = parseJsVar('walletUri');
+  const consentCsrf = parseJsVar('consentCsrf') || html.match(/name="consent_csrf"[^>]*value="([^"]*)"/)?.[1] || '';
+  const cookie = extractConsentCookie(res);
+  return { txId, walletUri, consentCsrf, cookie };
+}
 
 export function createMcpFixtureInference() {
   return createStubInference({
@@ -97,6 +178,106 @@ export function createStubBackgroundWorkspace(options?: {
       return job;
     },
   } as unknown as BackgroundWorkspace;
+  return {
+    workspace,
+    ledger,
+    close: () => {
+      void runner.close();
+      ledger.close();
+    },
+  };
+}
+
+/**
+ * Real `BackgroundWorkspace` backed by `InMemoryMcpStore.moduleRecords` in memory (no DWN),
+ * exercising production `readConnectorRecords` (temporal bounds, cursors, `files/v1`, semantic search).
+ */
+export function createInMemoryBackgroundWorkspace(
+  store: InMemoryMcpStore,
+  options?: {
+    entry?: ConnectorRegistrationEntry | (() => ConnectorRegistrationEntry | undefined);
+    semanticIndex?: MemorySemanticIndex;
+    now?: () => number;
+  },
+): { workspace: BackgroundWorkspace; ledger: BackgroundJobLedger; close: () => void } {
+  const resolveEntry = () => (typeof options?.entry === 'function' ? options.entry() : options?.entry);
+  const ledger = new BackgroundJobLedger({
+    path: ':memory:',
+    secret: DEFAULT_TEST_MASTER_KEY,
+    ...(options?.now ? { now: options.now } : {}),
+  });
+  const runner = new BackgroundJobRunner(ledger, { pollMs: 60_000 });
+  const coordinator = {
+    jobs: ledger,
+    jobRunner: runner,
+    close: () => runner.close(),
+    evictMachineDelegatedSession: async () => undefined,
+    resolveOwnerEnclaveKey: async () => undefined,
+    executeBackgroundData: async (_owner: string, req: BackgroundDataOperation) => {
+      if (req.operation === 'read-record') {
+        const hit = store.moduleRecords.find(
+          r =>
+            r.protocol === req.module &&
+            r.id === req.recordId &&
+            (!req.path || r.path === req.path) &&
+            (!req.parentContextId || r.parentContextId === req.parentContextId),
+        );
+        return hit
+          ? {
+              record: {
+                id: hit.id,
+                path: hit.path,
+                data: structuredClone(hit.data),
+                updatedAt: hit.updatedAt,
+                parentContextId: hit.parentContextId,
+                dataCid: hit.dataCid,
+              },
+            }
+          : {};
+      }
+      if (req.operation === 'query') {
+        const rows = store.moduleRecords.filter(
+          r =>
+            r.protocol === req.module &&
+            (!req.path || r.path === req.path) &&
+            (!req.parentContextId || r.parentContextId === req.parentContextId),
+        );
+        const offset = typeof req.cursor === 'number' ? req.cursor : 0;
+        const limit = Math.max(1, req.limit ?? 50);
+        const slice = rows.slice(offset, offset + limit);
+        const nextOffset = offset + slice.length;
+        return {
+          records: slice.map(r => ({
+            id: r.id,
+            path: r.path,
+            data: structuredClone(r.data),
+            updatedAt: r.updatedAt,
+            parentContextId: r.parentContextId,
+            dataCid: r.dataCid,
+          })),
+          ...(nextOffset < rows.length ? { cursor: nextOffset } : {}),
+        };
+      }
+      return {};
+    },
+  } as unknown as CloudCoordinator;
+  const workspace = new BackgroundWorkspace(coordinator, {
+    ...(options?.semanticIndex ? { semanticIndex: options.semanticIndex } : {}),
+    ...(options?.now ? { now: options.now } : {}),
+    connectorAccess: {
+      approveConnectorModules: () => undefined,
+      connectorModuleAccess: (_owner, _actorId, _lineage, module) => {
+        const entry = resolveEntry();
+        const access = entry?.moduleAccess?.[module];
+        return {
+          name: entry?.displayName ?? 'Test Client',
+          read: Boolean(access),
+          write: access === 'write',
+          grantedScopes: entry?.grantedScopes,
+        };
+      },
+    },
+  });
   return {
     workspace,
     ledger,
@@ -344,9 +525,9 @@ export async function approveWalletConnectRelay(
 }
 
 /**
- * Completes a real browser OAuth 2.1 authorization_code ceremony (`GET /oauth/authorize?format=json`
- * -> `@enbox/connect` relay approval -> `POST /oauth/authorize/:txId/verify` -> optional `/confirm`
- * on upgrade -> `POST /oauth/token`).
+ * Completes a real browser OAuth 2.1 authorization_code ceremony (`GET /oauth/authorize` HTML
+ * -> `@enbox/connect` relay approval -> `POST /oauth/authorize/:txId/verify` (with second confirm
+ * POST on upgrade using the same `briand_oauth_consent` cookie + `consent_csrf`) -> `POST /oauth/token`).
  */
 export async function completeBrowserOAuthFlow(options: {
   baseUrl: string;
@@ -357,7 +538,6 @@ export async function completeBrowserOAuthFlow(options: {
   requestedScope?: string;
   approvedScopes?: string[];
   memoryScopes?: ConnectorMemoryScope[];
-  protocols?: string[];
   state?: string;
   codeVerifier?: string;
   skipTokenExchange?: boolean;
@@ -373,7 +553,6 @@ export async function completeBrowserOAuthFlow(options: {
   const codeVerifier = options.codeVerifier ?? `pkce-${Math.random().toString(36).slice(2)}-${'v'.repeat(42)}`;
   const resource = `${options.baseUrl}/mcp`;
   const authzUrl = new URL(`${options.baseUrl}/oauth/authorize`);
-  authzUrl.searchParams.set('format', 'json');
   authzUrl.searchParams.set('response_type', 'code');
   authzUrl.searchParams.set('client_id', options.clientId);
   authzUrl.searchParams.set('redirect_uri', options.redirectUri);
@@ -382,68 +561,56 @@ export async function completeBrowserOAuthFlow(options: {
   authzUrl.searchParams.set('resource', resource);
   if (options.requestedScope) authzUrl.searchParams.set('scope', options.requestedScope);
   if (options.state) authzUrl.searchParams.set('state', options.state);
-  if (options.protocols?.length) authzUrl.searchParams.set('protocols', options.protocols.join(','));
 
   const authzRes = await fetch(authzUrl);
   assert.equal(authzRes.status, 200, `GET /oauth/authorize failed: ${authzRes.status}`);
-  const authz = (await authzRes.json()) as { transaction_id: string; wallet_uri: string };
+  const parsed = parseAuthorizePageHtml(authzRes, await authzRes.text());
+  assert.ok(parsed.txId && parsed.walletUri && parsed.cookie, 'Expected txId, walletUri, and consent cookie in HTML');
 
-  await approveWalletConnectRelay(authz.wallet_uri, options.harness, options.ownerDid);
+  await approveWalletConnectRelay(parsed.walletUri, options.harness, options.ownerDid);
 
-  const hasExplicitConsent = options.approvedScopes !== undefined || options.memoryScopes !== undefined;
   const effectiveMemoryScopes =
     options.memoryScopes !== undefined
       ? options.memoryScopes
       : options.approvedScopes?.some(scope => scope.startsWith('memory:'))
         ? (['fact', 'preference', 'decision', 'constraint'] as ConnectorMemoryScope[])
         : undefined;
-  const consentPayload: Record<string, unknown> = hasExplicitConsent
-    ? {
-        consent_submitted: true,
-        consent_edited: true,
-        ...(options.approvedScopes !== undefined
-          ? { approved_scopes: options.approvedScopes, scopes_edited: true }
-          : {}),
-        ...(effectiveMemoryScopes !== undefined
-          ? { allowed_memory_scopes: effectiveMemoryScopes, memory_scopes_edited: true }
-          : {}),
-      }
-    : {};
-  const verifyRes = await fetch(`${options.baseUrl}/oauth/authorize/${authz.transaction_id}/verify`, {
-    method: 'POST',
-    headers: { 'Content-Type': 'application/json', Accept: 'application/json' },
-    body: JSON.stringify(consentPayload),
-  });
-  assert.equal(verifyRes.status, 200, `POST /oauth/authorize/:tx/verify failed: ${await verifyRes.clone().text()}`);
-  let verified = (await verifyRes.json()) as {
-    code?: string;
-    entry_id?: string;
-    requires_consent_confirmation?: boolean;
-    confirm_token?: string;
+  const buildVerifyBody = (decision?: 'continue' | 'decline') => {
+    const form = new URLSearchParams();
+    if (parsed.consentCsrf) form.set('consent_csrf', parsed.consentCsrf);
+    if (decision) form.set('decision', decision);
+    if (options.approvedScopes !== undefined) {
+      form.set('consent_submitted', '1');
+      for (const s of options.approvedScopes) form.append('approved_scopes', s);
+    }
+    if (effectiveMemoryScopes !== undefined) {
+      if (effectiveMemoryScopes.length === 0) form.set('allowed_memory_scopes', '');
+      else for (const m of effectiveMemoryScopes) form.append('allowed_memory_scopes', m);
+    }
+    return form.toString();
   };
-  if (verified.requires_consent_confirmation && verified.confirm_token) {
-    const cookie = (verifyRes.headers.get('set-cookie') ?? '').split(';')[0] ?? '';
-    const confirmRes = await fetch(`${options.baseUrl}/oauth/authorize/${authz.transaction_id}/confirm`, {
+  const postVerify = (decision?: 'continue' | 'decline') =>
+    fetch(`${options.baseUrl}/oauth/authorize/${parsed.txId}/verify`, {
       method: 'POST',
       headers: {
-        'Content-Type': 'application/json',
-        Accept: 'application/json',
-        ...(cookie ? { Cookie: cookie } : {}),
+        'Content-Type': 'application/x-www-form-urlencoded',
+        Cookie: parsed.cookie,
+        Origin: new URL(options.baseUrl).origin,
       },
-      body: JSON.stringify({
-        confirm_token: verified.confirm_token,
-        decision: 'continue',
-        consent_submitted: true,
-        ...(options.approvedScopes !== undefined ? { approved_scopes: options.approvedScopes } : {}),
-        ...(options.memoryScopes !== undefined ? { allowed_memory_scopes: options.memoryScopes } : {}),
-      }),
+      body: buildVerifyBody(decision),
+      redirect: 'manual',
     });
-    assert.equal(confirmRes.status, 200, `POST /confirm failed: ${await confirmRes.clone().text()}`);
-    verified = (await confirmRes.json()) as { code: string; entry_id: string };
+
+  let verifyRes = await postVerify();
+  if (verifyRes.status === 200) {
+    verifyRes = await postVerify('continue');
   }
-  assert.ok(verified.code && verified.entry_id);
+  assert.equal(verifyRes.status, 303, `POST /oauth/authorize/:tx/verify failed: ${await verifyRes.clone().text()}`);
+  const loc = new URL(verifyRes.headers.get('location') ?? '');
+  const code = loc.searchParams.get('code') ?? '';
+  assert.ok(code, 'Expected authorization code in 303 Location header');
   if (options.skipTokenExchange) {
-    return { code: verified.code, codeVerifier, entryId: verified.entry_id };
+    return { code, codeVerifier, entryId: '' };
   }
 
   const tokRes = await fetch(`${options.baseUrl}/oauth/token`, {
@@ -451,7 +618,7 @@ export async function completeBrowserOAuthFlow(options: {
     headers: { 'Content-Type': 'application/json' },
     body: JSON.stringify({
       grant_type: 'authorization_code',
-      code: verified.code,
+      code,
       client_id: options.clientId,
       redirect_uri: options.redirectUri,
       code_verifier: codeVerifier,
@@ -465,7 +632,10 @@ export async function completeBrowserOAuthFlow(options: {
     expires_in: number;
     scope: string;
   };
-  return { code: verified.code, codeVerifier, entryId: verified.entry_id, ...tokens };
+  const payload = JSON.parse(Buffer.from(tokens.access_token.split('.')[1]!, 'base64url').toString('utf8')) as {
+    entry_id: string;
+  };
+  return { code, codeVerifier, entryId: payload.entry_id, ...tokens };
 }
 
 /** Registers a DCR client at `POST /oauth/register` and returns its `client_id`. */

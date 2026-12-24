@@ -105,7 +105,7 @@ test('renderOAuthUpgradeConfirmHtml renders zero scripts, clear what-is-changing
     displayName: 'Claude',
     verifiedOrigin: 'https://claude.ai',
     redirectUri: 'https://claude.ai/api/mcp/auth_callback',
-    confirmToken: 'tok-xyz',
+    consentCsrf: 'csrf-upg-1',
     existingScopes: ['memory:read', 'module:read'],
     requestedScopes: ['apps:publish'],
     existingMemoryScopes: ['fact', 'preference'],
@@ -117,13 +117,15 @@ test('renderOAuthUpgradeConfirmHtml renders zero scripts, clear what-is-changing
   assert.match(html, /Adding/);
   assert.match(html, /<span class="opt-tag">allowed<\/span>/);
   assert.match(html, /<span class="opt-tag">new · requested<\/span>/);
-  assert.match(html, /name="confirm_token" value="tok-xyz"/);
+  assert.match(html, /action="\/oauth\/authorize\/wtx_upg\/verify"/);
+  assert.match(html, /name="decision" value="continue"/);
+  assert.match(html, /name="decision" value="decline"/);
+  assert.match(html, /name="consent_csrf" value="csrf-upg-1"/);
   assert.doesNotMatch(html, /<details class="advanced-box" id="advanced-permissions" open>/);
 
   const errHtml = renderOAuthUpgradeConfirmHtml({
     transactionId: 'wtx_upg',
     displayName: 'Claude',
-    confirmToken: 'tok-xyz',
     existingScopes: ['memory:read'],
     requestedScopes: [],
     existingMemoryScopes: ['fact'],
@@ -142,7 +144,6 @@ test('renderOAuthUpgradeConfirmHtml renders zero scripts, clear what-is-changing
   const csrfUpgradeHtml = renderOAuthUpgradeConfirmHtml({
     transactionId: 'wtx_upg',
     displayName: 'Claude',
-    confirmToken: 'tok-xyz',
     consentCsrf: 'csrf-token-val-1234567890',
     existingScopes: ['memory:read'],
     requestedScopes: ['module:read'],
@@ -190,4 +191,65 @@ test('authorize script coalesces /status polls via pollInFlight and updates cons
   assert.equal(calls, 2);
   await new Promise(r => setTimeout(r, 15));
   assert.deepEqual([consentMode.value, scopes[1].checked, mems[1].checked], ['upgrade_prefilled', true, false]);
+});
+
+test('renderOAuthAuthorizeHtml emits split edit flags and renderOAuthUpgradeConfirmHtml summarizes added and removed scopes and memory categories', () => {
+  const uneditedHtml = renderOAuthAuthorizeHtml({ ...BASE_AUTHORIZE });
+  assert.match(uneditedHtml, /<input type="hidden" name="scopes_edited" value="0" \/>/);
+  assert.match(uneditedHtml, /<input type="hidden" name="memory_scopes_edited" value="0" \/>/);
+  assert.match(uneditedHtml, /var scopesEdited = false;/);
+  assert.match(uneditedHtml, /var memoryScopesEdited = false;/);
+
+  const editedRetryHtml = renderOAuthAuthorizeHtml({
+    ...BASE_AUTHORIZE,
+    scopesEdited: true,
+    memoryScopesEdited: true,
+  });
+  assert.match(editedRetryHtml, /<input type="hidden" name="scopes_edited" value="1" \/>/);
+  assert.match(editedRetryHtml, /<input type="hidden" name="memory_scopes_edited" value="1" \/>/);
+  assert.match(editedRetryHtml, /var scopesEdited = true;/);
+  assert.match(editedRetryHtml, /var memoryScopesEdited = true;/);
+
+  const removedOnlyHtml = renderOAuthUpgradeConfirmHtml({
+    transactionId: 'wtx_upg_rem',
+    displayName: 'Claude',
+    existingScopes: ['memory:read', 'module:read'],
+    requestedScopes: ['memory:read', 'memory:propose'],
+    selectedScopes: ['memory:read'],
+    existingMemoryScopes: ['fact', 'preference'],
+    selectedMemoryScopes: ['fact'],
+  });
+  assert.match(removedOnlyHtml, /Removing/);
+  assert.match(removedOnlyHtml, /- Read approved collections/);
+  assert.match(removedOnlyHtml, /- Memory: Preferences/);
+  assert.doesNotMatch(removedOnlyHtml, /No new permissions requested/);
+
+  const wildcardMemHtml = renderOAuthUpgradeConfirmHtml({
+    transactionId: 'wtx_upg_star',
+    displayName: 'Claude',
+    existingScopes: ['memory:read'],
+    requestedScopes: ['memory:read'],
+    selectedScopes: ['memory:read'],
+    existingMemoryScopes: ['*'],
+    selectedMemoryScopes: ['fact', 'preference'],
+  });
+  assert.match(wildcardMemHtml, /Removing/);
+  assert.match(wildcardMemHtml, /- Memory: Decisions/);
+  assert.match(wildcardMemHtml, /- Memory: Rules &amp; boundaries/);
+  assert.match(wildcardMemHtml, /- Memory: Chat &amp; session history/);
+  assert.doesNotMatch(wildcardMemHtml, /No new permissions requested/);
+
+  const addedMemHtml = renderOAuthUpgradeConfirmHtml({
+    transactionId: 'wtx_upg_addmem',
+    displayName: 'Claude',
+    existingScopes: ['memory:read'],
+    requestedScopes: ['memory:read'],
+    selectedScopes: ['memory:read'],
+    existingMemoryScopes: ['fact'],
+    selectedMemoryScopes: ['fact', 'decision'],
+  });
+  assert.match(addedMemHtml, /Adding/);
+  assert.match(addedMemHtml, /\+ Memory: Decisions/);
+  assert.doesNotMatch(addedMemHtml, /Removing/);
+  assert.doesNotMatch(addedMemHtml, /No new permissions requested/);
 });

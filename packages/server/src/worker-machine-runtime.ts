@@ -30,17 +30,16 @@ import { PROFILE_PROTOCOL_URI } from '@briand/shared/module-directory';
 import { canonicalJson } from '@briand/shared/record-schema';
 import {
   DelegatedDwnSessionPool,
-  queryMemoriesWithCoverageFromEnbox,
-  queryModuleRecordByIdFromEnbox,
-  queryModuleRecordsPageFromEnbox,
-  queryProfileFromEnbox,
   hasCurrentModuleGrants,
+  queryMemoriesWithCoverageFromEnbox,
+  queryProfileFromEnbox,
   queryPurgedDigestsWithCoverageFromEnbox,
   querySessionsPageFromEnbox,
   resolveCatalogBundleFromEnbox,
   type MachineDelegatedReadOperation,
   type MachineDelegatedReadResult,
 } from './mcp/stores/index.js';
+import { isPermissionError } from './mcp/session-reader.js';
 import { MemoryMcpError } from './mcp/server/index.js';
 import type { SealedDelegatedSessionPayload } from './wallet-oauth/workload-sealer.js';
 import { ensureDir0700, loadMachineCryptoKeys } from './worker-machine-keys.js';
@@ -223,24 +222,10 @@ export class WorkerMachineRuntime {
           keys.enclavePrivateKey,
         );
         if (canonicalJson(previous) === canonicalJson(unsealed)) {
-          const prevSet = new Set(JSON.parse(existing.allowed_protocols_json) as string[]);
+          const prevSorted = [...new Set(JSON.parse(existing.allowed_protocols_json) as string[])].sort();
           const incomingSorted = [...new Set(input.allowedProtocols)].sort();
-          const prevSorted = [...prevSet].sort();
           // Re-sealing identical credentials produces new ciphertext and is safe.
           if (canonicalJson(prevSorted) === canonicalJson(incomingSorted)) {
-            return { ok: true, contextId: input.contextId, grantGeneration: input.grantGeneration };
-          }
-          // Strict-subset narrowing of allowedProtocols for identical credentials at the same
-          // generation is safe (e.g. revoking one connector module without revoking the rest).
-          if (incomingSorted.every(uri => prevSet.has(uri))) {
-            await this.sessionPool.evictForConnector(this.ownerDid, input.contextId);
-            this.upsertDelegatedSessionStmt.run(
-              input.contextId,
-              input.grantGeneration,
-              JSON.stringify(input.allowedProtocols),
-              JSON.stringify(input.envelope),
-              this.now(),
-            );
             return { ok: true, contextId: input.contextId, grantGeneration: input.grantGeneration };
           }
         }
@@ -584,41 +569,6 @@ export class WorkerMachineRuntime {
           }),
         };
       }
-      if (op.operation === 'queryModuleRecordsPage') {
-        const allowDataCatalog = new Set([...(unsealedSession.scopeProtocols ?? []), ...allowedProtocols]).has(
-          BRIAND_PROTOCOL_URI,
-        );
-        return {
-          moduleRecordsPage: await queryModuleRecordsPageFromEnbox(handle.enbox, {
-            protocol: op.protocol,
-            path: op.path,
-            allowDataCatalog,
-            parentContextId: op.parentContextId,
-            query: op.query,
-            since: op.since,
-            until: op.until,
-            sort: op.sort,
-            limit: op.limit,
-            state: op.state,
-            maxScanRows: op.maxScanRows,
-          }),
-        };
-      }
-      if (op.operation === 'getModuleRecord') {
-        const allowDataCatalog = new Set([...(unsealedSession.scopeProtocols ?? []), ...allowedProtocols]).has(
-          BRIAND_PROTOCOL_URI,
-        );
-        return {
-          moduleRecord: await queryModuleRecordByIdFromEnbox(
-            handle.enbox,
-            op.protocol,
-            op.path,
-            op.recordId,
-            allowDataCatalog,
-            op.parentContextId,
-          ),
-        };
-      }
       if (op.operation === 'readProfile') {
         const allowed = new Set([...(unsealedSession.scopeProtocols ?? []), ...allowedProtocols]).has(
           PROFILE_PROTOCOL_URI,
@@ -628,9 +578,7 @@ export class WorkerMachineRuntime {
       }
       return {};
     } catch (err) {
-      const code = (err as { status?: { code?: number } })?.status?.code;
-      const msg = err instanceof Error ? err.message : String(err);
-      if (code === 401 || code === 403 || /unauthorized|forbidden|revoked|grant/i.test(msg)) {
+      if (isPermissionError(err)) {
         await this.sessionPool.evictForConnector(this.ownerDid, input.contextId);
         throw new MemoryMcpError('Remote DWN rejected delegated read grant (revoked or unauthorized).', 401, 'REVOKED');
       }

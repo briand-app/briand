@@ -17,8 +17,12 @@ import { FILES_PROTOCOL_URI } from '@briand/shared/files-protocol';
 import { fuseRecordRankings, summarizeRecordForEmbedding } from '@briand/shared/record-search-text';
 import { computeNextRoutineRunMs } from '@briand/shared/routines';
 import { hybridSearchRecords, MemorySemanticIndex } from './memory-embeddings.js';
-import { MemoryMcpServer, createDefaultLocalConnectorEntry } from './mcp/server/index.js';
+import { MemoryMcpServer } from './mcp/server/index.js';
 import { InMemoryMcpStore } from './test-support/in-memory-mcp-store.js';
+import {
+  createDefaultLocalConnectorEntry,
+  createInMemoryBackgroundWorkspace,
+} from './test-support/mcp-http-harness.js';
 import { buildVapidAuthorizationHeader, encryptWebPushPayload, resolveVapidKeys, WebPushService } from './web-push.js';
 import { BackgroundJobLedger } from './background-jobs.js';
 import { BackgroundJobRunner } from './background-job-runner.js';
@@ -207,6 +211,7 @@ test('#2: MCP record_search enforces temporal bounds over semantic hits and unif
     ownerDid,
     clientId: 'sem-mcp-client',
     allowedProtocols: [BRIAND_PROTOCOL_URI, EVENTS_URI, BOOKMARKS_URI, FILES_PROTOCOL_URI],
+    moduleAccess: { [EVENTS_URI]: 'read', [BOOKMARKS_URI]: 'read', [FILES_PROTOCOL_URI]: 'read' },
   });
   const store = new InMemoryMcpStore({
     moduleRecords: [
@@ -251,31 +256,41 @@ test('#2: MCP record_search enforces temporal bounds over semantic hits and unif
     minCosine: 0.4,
   });
 
+  const bg = createInMemoryBackgroundWorkspace(store, {
+    entry,
+    semanticIndex,
+    now: () => Date.parse('2026-12-21T16:00:00Z'),
+  });
   const mcp = new MemoryMcpServer({
     ownerDid,
     connectorEntry: entry,
     store,
+    background: bg.workspace,
     semanticIndex,
     now: () => Date.parse('2026-12-21T16:00:00Z'),
   });
 
-  // Semantic hit "Omakase night at Azabu" matches "Japanese dinner", while 2025 hit is strictly excluded by `since`!
-  const res = (await mcp.callTool('record_search', {
-    protocol: EVENTS_URI,
-    query: 'Japanese dinner',
-    since: '2026-01-01',
-    until: '2026-12-31',
-  })) as { records: Array<{ id: string }> };
-  assert.deepEqual(
-    res.records.map(r => r.id),
-    ['ev-new-sushi'],
-  );
+  try {
+    // Semantic hit "Omakase night at Azabu" matches "Japanese dinner", while 2025 hit is strictly excluded by `since`!
+    const res = (await mcp.callTool('record_search', {
+      protocol: EVENTS_URI,
+      query: 'Japanese dinner',
+      since: '2026-01-01',
+      until: '2026-12-31',
+    })) as { records: Array<{ id: string }> };
+    assert.deepEqual(
+      res.records.map(r => r.id),
+      ['ev-new-sushi'],
+    );
 
-  // Unified search discovers both semantic event and files/v1 metadata record
-  const unified = (await mcp.callTool('search', { query: 'espresso coverage' })) as {
-    results: Array<{ id: string; title: string }>;
-  };
-  assert.ok(unified.results.some(r => r.title.includes('coffee-machine-warranty.pdf')));
+    // Unified search discovers both semantic event and files/v1 metadata record
+    const unified = (await mcp.callTool('search', { query: 'espresso coverage' })) as {
+      results: Array<{ id: string; title: string }>;
+    };
+    assert.ok(unified.results.some(r => r.title.includes('coffee-machine-warranty.pdf')));
+  } finally {
+    bg.close();
+  }
 });
 
 test('#3: Web Push deterministic VAPID, RFC 8291 round-trip, ES256 signature, SSRF guard & 410 cleanup', async () => {

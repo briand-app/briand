@@ -1,8 +1,8 @@
 import type { AppArtifact, RuntimeModuleBundle } from '@briand/shared/app-artifacts';
 import { FILES_PROTOCOL_URI } from '@briand/shared/files-protocol';
 import { findModule } from '@briand/shared/module-directory';
-import type { PersonalApp, PersonalAppBinding, PersonalAppVersion } from '@briand/shared/personal-apps';
-import { protocolPaths, type ProtocolBundle } from '@briand/shared/record-schema';
+import type { PersonalApp, PersonalAppVersion } from '@briand/shared/personal-apps';
+import { protocolPaths } from '@briand/shared/record-schema';
 import { APPS_PROTOCOL_URI } from '@briand/shared/workspace-protocol';
 import { withKeyedLock } from '../async-lock.js';
 import { JobExecutionError, type JobExecutionContext, type JobOutcome } from '../background-job-runner.js';
@@ -10,20 +10,14 @@ import type { BackgroundWorkspace } from '../background-workspace.js';
 import { buildSourceZip } from '../microapp-artifacts.js';
 import { runAppBuild } from './build.js';
 import { runAppPublish } from './publish.js';
-import {
-  hash,
-  portableManifest,
-  type MicroAppServiceOptions,
-  type MicroAppStore,
-  type MutateAppRecordOptions,
-} from './types.js';
+import { hash, type MicroAppServiceOptions, type MutateAppRecordOptions } from './types.js';
 import { appIdPattern } from './validation.js';
 
 export class MicroAppService {
   private readonly appLocks = new Map<string, Promise<unknown>>();
   constructor(
-    private readonly workspace: BackgroundWorkspace,
-    private readonly options: MicroAppServiceOptions = {},
+    readonly workspace: BackgroundWorkspace,
+    readonly options: MicroAppServiceOptions = {},
   ) {}
 
   /** Serialize final PersonalApp metadata mutations per owner + appId so interleaved builds, publishes, and deletes never clobber newer state. */
@@ -31,7 +25,7 @@ export class MicroAppService {
     return withKeyedLock(this.appLocks, `${owner}\n${appId}`, fn);
   }
 
-  private async mutateAppRecordUnlocked<T extends Record<string, unknown>>(
+  async mutateAppRecordUnlocked<T extends Record<string, unknown>>(
     owner: string,
     appId: string,
     operationId: string,
@@ -84,7 +78,7 @@ export class MicroAppService {
     );
   }
 
-  private async mutateAppRecord<T extends Record<string, unknown>>(
+  async mutateAppRecord<T extends Record<string, unknown>>(
     owner: string,
     appId: string,
     operationId: string,
@@ -95,22 +89,6 @@ export class MicroAppService {
     return this.withAppLock(owner, appId, () =>
       this.mutateAppRecordUnlocked(owner, appId, operationId, context, merge, options),
     );
-  }
-
-  private asStore(): MicroAppStore {
-    return {
-      workspace: this.workspace,
-      options: this.options,
-      withAppLock: (owner, appId, fn) => this.withAppLock(owner, appId, fn),
-      mutateAppRecord: (owner, appId, operationId, context, merge, options) =>
-        this.mutateAppRecord(owner, appId, operationId, context, merge, options),
-      mutateAppRecordUnlocked: (owner, appId, operationId, context, merge, options) =>
-        this.mutateAppRecordUnlocked(owner, appId, operationId, context, merge, options),
-      getOwnerApp: (owner, appId, context) => this.getOwnerApp(owner, appId, context),
-      versions: (owner, appId) => this.versions(owner, appId),
-      artifact: (owner, appId, versionId) => this.artifact(owner, appId, versionId),
-      unpublish: (owner, appId, signal) => this.unpublish(owner, appId, signal),
-    };
   }
 
   /** Authoritatively reads a PersonalApp record directly from DWN (never from the 5-min in-memory listing cache). */
@@ -156,7 +134,7 @@ export class MicroAppService {
     return artifact;
   }
 
-  /** Assembles a downloadable standalone source ZIP on demand from the saved DWN appVersion. */
+  /** Assembles a downloadable standalone source ZIP on demand from the saved DWN appVersion and live module directory. */
   async exportAppSourceZip(
     ownerDid: string,
     appId: string,
@@ -167,25 +145,10 @@ export class MicroAppService {
     if (!version) return undefined;
     const directory = await this.workspace.capture.directory(ownerDid);
     const byUri = new Map(directory.map(item => [item.bundle.definition.module, item.bundle]));
-    const snapshotByUri = new Map<string, PersonalAppBinding['schemaSnapshot']>();
-    for (const binding of version.manifest.bindings) {
-      if (binding.schemaSnapshot) snapshotByUri.set(binding.module, binding.schemaSnapshot);
-    }
     const modules: RuntimeModuleBundle[] = [];
     const addModule = (uri: string) => {
       if (modules.some(bundle => bundle.definition.module === uri)) return;
-      const live = byUri.get(uri) ?? (uri === FILES_PROTOCOL_URI ? findModule('files')?.bundle : undefined);
-      const snapshot = snapshotByUri.get(uri);
-      const bundle: ProtocolBundle | undefined = snapshot
-        ? {
-            id: live?.id ?? uri.split('/').filter(Boolean).at(-2) ?? 'module',
-            label: live?.label ?? uri,
-            description: live?.description ?? '',
-            source: live?.source ?? 'catalog',
-            definition: snapshot.definition,
-            schemas: snapshot.schemas,
-          }
-        : live;
+      const bundle = byUri.get(uri) ?? (uri === FILES_PROTOCOL_URI ? findModule('files')?.bundle : undefined);
       if (!bundle) return;
       modules.push({ ...bundle, paths: protocolPaths(bundle) });
       for (const dependency of Object.values(bundle.definition.uses ?? {})) addModule(dependency);
@@ -193,11 +156,7 @@ export class MicroAppService {
     for (const binding of version.manifest.bindings) {
       addModule(binding.module);
     }
-    const zip = await buildSourceZip({
-      manifest: portableManifest(version.manifest),
-      modules,
-      source: version.source,
-    });
+    const zip = await buildSourceZip({ manifest: version.manifest, modules, source: version.source });
     return { filename: `${version.appId}-${version.versionId}.zip`, zip };
   }
 
@@ -211,10 +170,10 @@ export class MicroAppService {
     context: JobExecutionContext,
     eligibleWriteModules?: readonly string[],
   ): Promise<JobOutcome> {
-    return runAppBuild(this.asStore(), raw, context, eligibleWriteModules);
+    return runAppBuild(this, raw, context, eligibleWriteModules);
   }
 
   async publish(raw: unknown, context: JobExecutionContext): Promise<JobOutcome> {
-    return runAppPublish(this.asStore(), raw, context);
+    return runAppPublish(this, raw, context);
   }
 }

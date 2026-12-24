@@ -1,5 +1,6 @@
 import { createHmac } from 'node:crypto';
 import type { BackgroundJob, BackgroundJobKind, BackgroundJobStatus } from '@briand/shared/background-jobs';
+import type { MemoryDreamState } from '@briand/shared/memory';
 
 export class BackgroundJobError extends Error {
   constructor(
@@ -59,9 +60,12 @@ export interface StoredPushSubscription {
   lastError?: string;
 }
 
+export type DreamRunMeta = Pick<MemoryDreamState, 'lastDreamAt' | 'lastTraceId' | 'lastStatus' | 'lastSummary'>;
+
 export const MAX_INPUT_BYTES = 512 * 1024;
 export const MAX_CHECKPOINT_BYTES = 2 * 1024 * 1024;
 export const MAX_QUEUED_PER_OWNER = 100;
+export const ACTIVE_STATUS_SQL = "('queued','running','waiting_permission','waiting_review','waiting_configuration')";
 
 export const iso = (time: number): string => new Date(time).toISOString();
 

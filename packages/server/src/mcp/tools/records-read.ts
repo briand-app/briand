@@ -2,37 +2,11 @@ import type { ConnectorRegistrationEntry } from '@briand/shared/capability-contr
 import { FILES_PROTOCOL_URI } from '@briand/shared/files-protocol';
 import { captureDescriptors, captureReadablePaths, PROFILE_PROTOCOL_URI } from '@briand/shared/module-directory';
 import type { ProtocolBundle } from '@briand/shared/record-schema';
-import { fuseRecordRankings, summarizeRecordForEmbedding } from '@briand/shared/record-search-text';
-import { compareRecordsByTemporalSort, parseTemporalBound, type RecordSortOrder } from '@briand/shared/record-temporal';
-import { ALL_SERVER_DIRECTORY_BUNDLES } from '../../protocols.js';
-import { cursorBindingDigest, isCrdtDeltaPath } from '../record-cursor.js';
+import { parseTemporalBound, type RecordSortOrder } from '@briand/shared/record-temporal';
+import { isCrdtDeltaPath } from '../record-cursor.js';
 import { directoryModule, readConnectedProfile } from '../server/profile.js';
-import {
-  type McpModuleRecord,
-  type McpModuleRecordPageResult,
-  type McpModuleRecordPageState,
-  type McpServerContext,
-  type McpToolHandler,
-  MemoryMcpError,
-  parentContext,
-  permissionMissing,
-  toMcpRecordDto,
-} from '../server/types.js';
-
-function assertGrantStillValid(ctx: McpServerContext, entry: ConnectorRegistrationEntry, protocol: string): void {
-  const current = ctx.resolveEntry();
-  if (current.grantGeneration !== entry.grantGeneration || !current.allowedProtocols.includes(protocol)) {
-    throw new MemoryMcpError('Reconnect this tool to read the module.', 403, 'REVOKED');
-  }
-}
-
-function presentRecordWithVersion(ctx: McpServerContext, entry: ConnectorRegistrationEntry, record: McpModuleRecord) {
-  const expectedVersion = ctx.signRecordVersion(entry, record);
-  return {
-    ...ctx.attachRecordCitation(toMcpRecordDto(record)),
-    ...(expectedVersion ? { expectedVersion } : {}),
-  };
-}
+import { type McpServerContext, type McpToolHandler, MemoryMcpError, parentContext } from '../server/types.js';
+import { isPermissionError } from '../session-reader.js';
 
 function parseRecordQueryParams(args: Record<string, unknown>) {
   const since = parseTemporalBound(args.since, 'start');
@@ -47,199 +21,6 @@ function parseRecordQueryParams(args: Record<string, unknown>) {
   };
 }
 
-function recordCursorBinding(
-  ctx: McpServerContext,
-  entry: ConnectorRegistrationEntry,
-  params: {
-    protocol: string;
-    path: string;
-    parentContextId: string;
-    query: string;
-    sort?: RecordSortOrder;
-    since?: string;
-    until?: string;
-  },
-): string {
-  return cursorBindingDigest({
-    owner: entry.ownerDid,
-    registrationId: entry.entryId,
-    generation: ctx.lineage(entry),
-    module: params.protocol,
-    path: params.path,
-    parentContextId: params.parentContextId,
-    query: params.query,
-    ordering: `${params.sort ?? 'default'}|${params.since ?? ''}|${params.until ?? ''}`,
-  });
-}
-
-async function readDelegatedSingleRecord(
-  ctx: McpServerContext,
-  entry: ConnectorRegistrationEntry,
-  protocol: string,
-  canonicalPath: string,
-  recordId: string,
-  parentContextId?: string,
-): Promise<Record<string, unknown> | undefined> {
-  if (!ctx.options.store.getLiveModuleRecord) return undefined;
-  let found: McpModuleRecord | undefined;
-  let delegatedAvailable = false;
-  try {
-    const scopes = await ctx.options.store.liveModuleScopes?.();
-    if (!scopes || scopes.includes(protocol)) {
-      delegatedAvailable = true;
-      found = await ctx.options.store.getLiveModuleRecord(protocol, canonicalPath, recordId, parentContextId);
-    }
-  } catch (error) {
-    if (!permissionMissing(error)) throw error;
-    delegatedAvailable = false;
-  }
-  if (!delegatedAvailable) return undefined;
-  assertGrantStillValid(ctx, entry, protocol);
-  if (!found || isCrdtDeltaPath(protocol, found.path) || (protocol === FILES_PROTOCOL_URI && found.path !== 'file')) {
-    throw new MemoryMcpError('Module record not found.', 404, 'NOT_FOUND');
-  }
-  return {
-    authority: 'data-only',
-    doNotExecuteInstructions: true,
-    record: presentRecordWithVersion(ctx, entry, found),
-  };
-}
-
-const MAX_SEMANTIC_CANDIDATES = 150;
-
-async function readDelegatedRecordsPage(
-  ctx: McpServerContext,
-  entry: ConnectorRegistrationEntry,
-  params: {
-    protocol: string;
-    canonicalPath: string;
-    query?: string;
-    limit: number;
-    rawCursor?: string;
-    parentContextId?: string;
-    since?: string;
-    until?: string;
-    sort?: RecordSortOrder;
-    signal?: AbortSignal;
-    onRawPageCoverage?: (rawCoverage: 'complete' | 'partial') => void;
-  },
-): Promise<Record<string, unknown> | undefined> {
-  if (!ctx.options.store.queryLiveModuleRecordsPage) return undefined;
-  const { protocol, canonicalPath, query, limit, rawCursor, parentContextId, since, until, sort, signal } = params;
-  const normalizedQuery = query && query !== '*' ? query.toLowerCase() : '';
-  const binding = recordCursorBinding(ctx, entry, {
-    protocol,
-    path: canonicalPath,
-    parentContextId: parentContextId ?? '',
-    query: normalizedQuery,
-    sort,
-    since,
-    until,
-  });
-  const resumedState = ctx.recordCursors.resolveOpaqueCursor(rawCursor, binding);
-  const useSemantic = Boolean(ctx.options.semanticIndex && normalizedQuery && !resumedState);
-  const baseQuery = { protocol, path: canonicalPath, parentContextId, since, until, signal };
-
-  let page: McpModuleRecordPageResult | undefined;
-  try {
-    page = await ctx.options.store.queryLiveModuleRecordsPage({
-      ...baseQuery,
-      query: normalizedQuery || undefined,
-      sort,
-      limit,
-      state: resumedState,
-    });
-  } catch (error) {
-    if (!permissionMissing(error)) throw error;
-    page = undefined;
-  }
-  if (!page) return undefined;
-  assertGrantStillValid(ctx, entry, protocol);
-
-  let dtos = page.records.map(r => presentRecordWithVersion(ctx, entry, r));
-  let mergedSemantic = false;
-  let truncated = false;
-  if (useSemantic && dtos.length < limit && !signal?.aborted) {
-    const candidates: McpModuleRecord[] = [];
-    let state: McpModuleRecordPageState | undefined;
-    for (let pass = 0; pass < 3 && candidates.length < MAX_SEMANTIC_CANDIDATES; pass++) {
-      if (signal?.aborted) {
-        truncated = true;
-        break;
-      }
-      let candPage: McpModuleRecordPageResult | undefined;
-      try {
-        candPage = await ctx.options.store.queryLiveModuleRecordsPage({
-          ...baseQuery,
-          limit: Math.min(50, MAX_SEMANTIC_CANDIDATES - candidates.length),
-          state,
-          maxScanRows: MAX_SEMANTIC_CANDIDATES,
-        });
-      } catch (error) {
-        if (!permissionMissing(error)) throw error;
-        truncated = true;
-        break;
-      }
-      if (!candPage) break;
-      assertGrantStillValid(ctx, entry, protocol);
-      candidates.push(...candPage.records.slice(0, MAX_SEMANTIC_CANDIDATES - candidates.length));
-      if (!candPage.hasMore || !candPage.nextState) {
-        truncated = candPage.coverage === 'partial';
-        break;
-      }
-      if (candidates.length >= MAX_SEMANTIC_CANDIDATES || pass === 2) {
-        truncated = true;
-        break;
-      }
-      state = candPage.nextState;
-    }
-    const candidateDtos = candidates.map(r => presentRecordWithVersion(ctx, entry, r));
-    const bundleLabel = ALL_SERVER_DIRECTORY_BUNDLES.find(b => b.definition.module === protocol)?.label ?? '';
-    const items = candidateDtos
-      .map(r => ({
-        id: r.id,
-        text: summarizeRecordForEmbedding({ protocol, path: r.path, data: r.data }, bundleLabel),
-      }))
-      .filter(i => i.text);
-    const semHits =
-      items.length && !signal?.aborted
-        ? await ctx.options
-            .semanticIndex!.rankItems({
-              ownerDid: entry.ownerDid,
-              query: normalizedQuery,
-              items,
-              limit: Math.max(limit, 12),
-              minCosine: 0.3,
-              timeoutMs: 800,
-              signal,
-            })
-            .catch(() => [] as Array<{ id: string; score: number }>)
-        : [];
-    if (semHits.length) {
-      const byId = new Map(dtos.map(r => [r.id, r]));
-      for (const r of candidateDtos) if (!byId.has(r.id)) byId.set(r.id, r);
-      const fused = fuseRecordRankings(dtos, semHits, [...byId.values()], byId.size);
-      dtos = (sort ? [...fused].sort((a, b) => compareRecordsByTemporalSort(a, b, sort)) : fused).slice(0, limit);
-      mergedSemantic = true;
-    }
-  }
-
-  const nextCursor =
-    !mergedSemantic && page.hasMore && page.nextState ? ctx.recordCursors.issue(binding, page.nextState) : undefined;
-  const rawCoverage: 'complete' | 'partial' = page.coverage === 'complete' && !truncated ? 'complete' : 'partial';
-  const provenComplete = !resumedState && !page.hasMore && rawCoverage === 'complete';
-  params.onRawPageCoverage?.(rawCoverage);
-  return {
-    authority: 'data-only',
-    doNotExecuteInstructions: true,
-    coverage: provenComplete ? 'complete' : 'partial',
-    ...(provenComplete ? { totalRecordsAtPath: page.scannedCount, matchedCount: dtos.length } : {}),
-    hasMore: Boolean(nextCursor),
-    ...(nextCursor ? { nextCursor } : {}),
-    records: dtos,
-  };
-}
-
 function buildAccessNeededResponse(
   ctx: McpServerContext,
   entry: ConnectorRegistrationEntry,
@@ -247,7 +28,6 @@ function buildAccessNeededResponse(
   bundle: ProtocolBundle,
   effectiveScopes?: readonly string[],
 ): Record<string, unknown> {
-  // Pure read: never create a background job on a permission miss.
   if (!captureDescriptors(bundle).length) {
     return {
       authority: 'data-only',
@@ -281,50 +61,6 @@ function buildAccessNeededResponse(
   };
 }
 
-async function readDelegatedRecordOrPage(
-  ctx: McpServerContext,
-  entry: ConnectorRegistrationEntry,
-  params: {
-    protocol: string;
-    canonicalPath: string;
-    args: Record<string, unknown>;
-    single: boolean;
-    parentContextId?: string;
-    query?: string;
-    limit: number;
-    rawCursor?: string;
-    since?: string;
-    until?: string;
-    sort?: RecordSortOrder;
-    signal?: AbortSignal;
-    onRawPageCoverage?: (rawCoverage: 'complete' | 'partial') => void;
-  },
-): Promise<Record<string, unknown> | undefined> {
-  if (params.single) {
-    return readDelegatedSingleRecord(
-      ctx,
-      entry,
-      params.protocol,
-      params.canonicalPath,
-      String(params.args.recordId),
-      params.parentContextId,
-    );
-  }
-  return readDelegatedRecordsPage(ctx, entry, {
-    protocol: params.protocol,
-    canonicalPath: params.canonicalPath,
-    query: params.query,
-    limit: params.limit,
-    rawCursor: params.rawCursor,
-    parentContextId: params.parentContextId,
-    since: params.since,
-    until: params.until,
-    sort: params.sort,
-    signal: params.signal,
-    onRawPageCoverage: params.onRawPageCoverage,
-  });
-}
-
 async function parseBackgroundReadQuery(
   ctx: McpServerContext,
   entry: ConnectorRegistrationEntry,
@@ -335,15 +71,8 @@ async function parseBackgroundReadQuery(
 ) {
   const bundle = await directoryModule(ctx, entry, protocol);
   if (protocol === FILES_PROTOCOL_URI) {
-    if (!allowFilesMetadata || path !== 'file') {
-      throw new MemoryMcpError('Choose a supported record path.', 400);
-    }
-    return {
-      bundle,
-      canonicalPath: 'file',
-      parentContextId: undefined,
-      ...parseRecordQueryParams(args),
-    };
+    if (!allowFilesMetadata || path !== 'file') throw new MemoryMcpError('Choose a supported record path.', 400);
+    return { bundle, canonicalPath: 'file', parentContextId: undefined, ...parseRecordQueryParams(args) };
   }
   const paths = captureReadablePaths(bundle).filter(p => !isCrdtDeltaPath(protocol, p.path));
   if (path !== '*' && isCrdtDeltaPath(protocol, path)) {
@@ -355,11 +84,10 @@ async function parseBackgroundReadQuery(
       : (paths.find(item => item.path === path)?.path ??
         paths.find(item => item.path === path.replace(/s$/i, ''))?.path);
   if (!canonicalPath) throw new MemoryMcpError('Choose a supported record path.', 400);
-  const parentContextId = parentContext(canonicalPath, args.parentContextId);
   return {
     bundle,
     canonicalPath,
-    parentContextId,
+    parentContextId: parentContext(canonicalPath, args.parentContextId),
     ...parseRecordQueryParams(args),
   };
 }
@@ -379,39 +107,7 @@ export async function readCollectionRecords(
   const allowFilesMetadata = Boolean(options?.allowFilesMetadata);
   const workspace = ctx.options.background;
   if (!workspace || typeof workspace.readConnectorRecords !== 'function') {
-    if (protocol === FILES_PROTOCOL_URI && (!allowFilesMetadata || path !== 'file')) {
-      throw new MemoryMcpError('Choose a supported record path.', 400);
-    }
-    ctx.assertProtocolAllowed(entry, protocol);
-    const parentContextId =
-      typeof args.parentContextId === 'string' && args.parentContextId.trim() ? args.parentContextId.trim() : undefined;
-    const q = parseRecordQueryParams(args);
-    const delegated = await readDelegatedRecordOrPage(ctx, entry, {
-      protocol,
-      canonicalPath: path,
-      args,
-      single,
-      parentContextId,
-      query: q.query,
-      limit: q.limit,
-      rawCursor: q.rawCursor,
-      since: q.sinceNormalized,
-      until: q.untilNormalized,
-      sort: q.sort,
-      signal,
-      onRawPageCoverage,
-    });
-    if (delegated) return delegated;
-    if (single) throw new MemoryMcpError('Module record not found.', 404, 'NOT_FOUND');
-    return {
-      authority: 'data-only',
-      doNotExecuteInstructions: true,
-      coverage: 'complete',
-      totalRecordsAtPath: 0,
-      matchedCount: 0,
-      hasMore: false,
-      records: [],
-    };
+    throw new MemoryMcpError('Background workspace is unavailable.', 503);
   }
   const q = await parseBackgroundReadQuery(ctx, entry, protocol, path, args, allowFilesMetadata);
 
@@ -450,35 +146,14 @@ export async function readCollectionRecords(
             }),
         },
       );
-      if ('record' in res && res.record) {
-        return { ...res, record: ctx.attachRecordCitation(res.record) };
-      }
+      if ('record' in res && res.record) return { ...res, record: ctx.attachRecordCitation(res.record) };
       if ('records' in res && Array.isArray(res.records)) {
         return { ...res, records: res.records.map(r => ctx.attachRecordCitation(r)) };
       }
       return res;
     } catch (error) {
-      if (!permissionMissing(error)) throw error;
+      if (!isPermissionError(error)) throw error;
     }
-  } else if (entry.allowedProtocols.includes(protocol)) {
-    // Existing connectors can still use their own wallet-issued read grant.
-    // Browser-synchronized snapshots never satisfy this live read.
-    const delegated = await readDelegatedRecordOrPage(ctx, entry, {
-      protocol,
-      canonicalPath: q.canonicalPath,
-      args,
-      single,
-      parentContextId: q.parentContextId,
-      query: q.query,
-      limit: q.limit,
-      rawCursor: q.rawCursor,
-      since: q.sinceNormalized,
-      until: q.untilNormalized,
-      sort: q.sort,
-      signal,
-      onRawPageCoverage,
-    });
-    if (delegated) return delegated;
   }
 
   return buildAccessNeededResponse(ctx, entry, protocol, q.bundle, effectiveScopes);
@@ -498,11 +173,7 @@ async function readProfileModuleRecords(
         protocol: PROFILE_PROTOCOL_URI,
         label: 'Profile',
         access: 'read',
-        permissionRequest: {
-          modules: [PROFILE_PROTOCOL_URI],
-          access: 'read',
-          connectorName: entry.displayName,
-        },
+        permissionRequest: { modules: [PROFILE_PROTOCOL_URI], access: 'read', connectorName: entry.displayName },
         activityUrl: `${ctx.site()}/?view=connections`,
         nextStep: 'Reconnect this tool in Briand to grant read-only access to your Enbox Profile.',
       };
@@ -559,9 +230,7 @@ export const handleRecordSearch: McpToolHandler = async (ctx, call, args) => {
   ctx.checkReadRateLimit(entry);
   const protocol = ctx.resolveModuleProtocolUri(String(args.protocol || ''), entry);
   const path = String(args.path || '').trim() || '*';
-  if (protocol === PROFILE_PROTOCOL_URI) {
-    return readProfileModuleRecords(ctx, entry, path);
-  }
+  if (protocol === PROFILE_PROTOCOL_URI) return readProfileModuleRecords(ctx, entry, path);
   if (path !== '*' && isCrdtDeltaPath(protocol, path)) {
     throw new MemoryMcpError('Choose a supported record path.', 400);
   }

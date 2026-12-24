@@ -24,9 +24,7 @@ function checkExistingWalletEpk(existing: Jwk | undefined, normalizedWalletEpk: 
   if (!existing) return false;
   const existingBuf = Buffer.from(String(existing.x ?? ''), 'utf8');
   const actualBuf = Buffer.from(String(normalizedWalletEpk.x ?? ''), 'utf8');
-  if (existingBuf.length === actualBuf.length && timingSafeEqual(existingBuf, actualBuf)) {
-    return true;
-  }
+  if (existingBuf.length === actualBuf.length && timingSafeEqual(existingBuf, actualBuf)) return true;
   throw new WalletConnectError(
     'handshake-already-submitted',
     409,
@@ -34,11 +32,7 @@ function checkExistingWalletEpk(existing: Jwk | undefined, normalizedWalletEpk: 
   );
 }
 
-/**
- * Public pre-approval SAS handshake (`POST /wallet/connect/handshake`).
- * Stores the wallet's ephemeral X25519 public key (`walletEpk`) write-once
- * and derives the 3 verification symbols bound to the sealed request.
- */
+/** Public pre-approval SAS handshake (`POST /wallet/connect/handshake`). */
 export async function acceptWalletHandshake(
   txDb: WalletTransactionStore,
   input: { state: string; walletEpk: Jwk },
@@ -51,51 +45,30 @@ export async function acceptWalletHandshake(
   } catch {
     throw new WalletConnectError('invalid-input', 400, 'walletEpk must be a valid X25519 public JWK.');
   }
-  const normalizedWalletEpk: Jwk = {
-    kty: 'OKP',
-    crv: 'X25519',
-    x: String(input.walletEpk.x),
-  };
+  const normalizedWalletEpk: Jwk = { kty: 'OKP', crv: 'X25519', x: String(input.walletEpk.x) };
   const stateHash = txDb.blindIndex('callback-state', input.state);
 
   const lookup = txDb.runTransaction((decisionTime, markExpired) => {
-    const idx = txDb.db
-      .prepare(`SELECT transaction_id FROM wallet_transport_indexes WHERE callback_state_hash = ?`)
-      .get(stateHash) as { transaction_id: string } | undefined;
-    if (!idx) {
-      throw new WalletConnectError('request-not-found', 404, 'Unknown handshake state.');
-    }
-    const { row, status } = txDb.loadActiveTx(idx.transaction_id, decisionTime, markExpired, {
-      notFoundCode: 'request-not-found',
-      notFoundMessage: 'Unknown handshake state.',
-      expiredMessage: 'Connect request has expired.',
-    });
-    if (status !== 'awaiting_wallet') {
-      throw new WalletConnectError('request-unavailable', 410, 'Transaction is no longer awaiting wallet handshake.');
-    }
-
-    const payload = txDb.decryptPayload(idx.transaction_id, row.encrypted_payload as Uint8Array | null);
-    if (!payload.secrets) {
-      throw new WalletConnectError('integrity-failed', 500, 'Missing transport secrets.');
-    }
-    if (checkExistingWalletEpk(payload.secrets.walletEpk, normalizedWalletEpk)) {
+    const { transactionId, payload, secrets } = txDb.loadAwaitingPayload(
+      { column: 'callback_state_hash', hash: stateHash },
+      decisionTime,
+      markExpired,
+      { notFoundMessage: 'Unknown handshake state.' },
+    );
+    if (checkExistingWalletEpk(secrets.walletEpk, normalizedWalletEpk)) {
       return { alreadyStored: true as const };
     }
-
     return {
       alreadyStored: false as const,
-      transactionId: idx.transaction_id,
-      privateKey: payload.secrets.responsePrivateKey,
-      requestJwe: payload.secrets.requestJwe,
+      transactionId,
+      privateKey: secrets.responsePrivateKey,
+      requestJwe: secrets.requestJwe,
       state: payload.request.state,
       nonce: payload.request.nonce,
       responseKey: payload.request.responseKey,
     };
   });
-
-  if (lookup.alreadyStored) {
-    return { received: true, created: false };
-  }
+  if (lookup.alreadyStored) return { received: true, created: false };
 
   let symbols: readonly [ConnectVerificationSymbol, ConnectVerificationSymbol, ConnectVerificationSymbol];
   try {
@@ -112,30 +85,18 @@ export async function acceptWalletHandshake(
   }
 
   return txDb.runTransaction((decisionTime, markExpired) => {
-    const { row, status } = txDb.loadActiveTx(lookup.transactionId, decisionTime, markExpired, {
-      notFoundCode: 'request-not-found',
-      notFoundMessage: 'Unknown handshake state.',
-      expiredMessage: 'Connect request has expired.',
-    });
-    if (status !== 'awaiting_wallet') {
-      throw new WalletConnectError('request-unavailable', 410, 'Transaction is no longer awaiting wallet handshake.');
-    }
-
-    const payload = txDb.decryptPayload(lookup.transactionId, row.encrypted_payload as Uint8Array | null);
-    if (!payload.secrets) {
-      throw new WalletConnectError('integrity-failed', 500, 'Missing transport secrets.');
-    }
-    if (checkExistingWalletEpk(payload.secrets.walletEpk, normalizedWalletEpk)) {
+    const { payload, secrets } = txDb.loadAwaitingPayload(
+      { transactionId: lookup.transactionId },
+      decisionTime,
+      markExpired,
+      { notFoundCode: 'request-not-found', notFoundMessage: 'Unknown handshake state.' },
+    );
+    if (checkExistingWalletEpk(secrets.walletEpk, normalizedWalletEpk)) {
       return { received: true as const, created: false };
     }
-
     const nextPayload: EncryptedTransactionPayload = {
       ...payload,
-      secrets: {
-        ...payload.secrets,
-        walletEpk: normalizedWalletEpk,
-        verificationSymbols: [...symbols],
-      },
+      secrets: { ...secrets, walletEpk: normalizedWalletEpk, verificationSymbols: [...symbols] },
     };
     txDb.db
       .prepare(`UPDATE wallet_transactions SET encrypted_payload = ?, updated_at = ? WHERE transaction_id = ?`)
@@ -144,12 +105,7 @@ export async function acceptWalletHandshake(
   });
 }
 
-/**
- * Seals a fresh `post_message` connect request to the wallet popup's ephemeral X25519 key
- * so same-browser approval completes over `window.postMessage` without verification emojis.
- * Re-calling while `awaiting_wallet` (e.g. popup closed and reopened) safely replaces the
- * pending popup request while keeping the cross-device relay link intact.
- */
+/** Seals a fresh `post_message` connect request to the wallet popup's ephemeral X25519 key. */
 export async function issuePopupRequest(
   txDb: WalletTransactionStore,
   input: { transactionId: string; walletEpk: Jwk; walletOrigin: string },
@@ -167,14 +123,12 @@ export async function issuePopupRequest(
   }
 
   const snapshot = txDb.runTransaction((decisionTime, markExpired) => {
-    const { row, status } = txDb.loadActiveTx(input.transactionId, decisionTime, markExpired, {
-      expiredMessage: 'Connect request has expired.',
-    });
-    if (status !== 'awaiting_wallet') {
-      throw new WalletConnectError('request-unavailable', 410, 'Transaction is no longer awaiting wallet handshake.');
-    }
-    const payload = txDb.decryptPayload(input.transactionId, row.encrypted_payload as Uint8Array | null);
-    if (!payload.secrets?.responsePrivateKey || !payload.request) {
+    const { payload, secrets } = txDb.loadAwaitingPayload(
+      { transactionId: input.transactionId },
+      decisionTime,
+      markExpired,
+    );
+    if (!secrets.responsePrivateKey || !payload.request) {
       throw new WalletConnectError('integrity-failed', 500, 'Missing transport secrets.');
     }
     return payload;
@@ -194,31 +148,18 @@ export async function issuePopupRequest(
   const jwe = await sealRequest({
     request: popupRequest,
     signer: popupSigner,
-    encryption: {
-      mode: 'ecdh-es',
-      walletEpk: normalizedWalletEpk,
-      walletOrigin,
-    },
+    encryption: { mode: 'ecdh-es', walletEpk: normalizedWalletEpk, walletOrigin },
   });
 
   txDb.runTransaction((decisionTime, markExpired) => {
-    const { row, status } = txDb.loadActiveTx(input.transactionId, decisionTime, markExpired, {
-      expiredMessage: 'Connect request has expired.',
-    });
-    if (status !== 'awaiting_wallet') {
-      throw new WalletConnectError('request-unavailable', 410, 'Transaction is no longer awaiting wallet handshake.');
-    }
-    const latest = txDb.decryptPayload(input.transactionId, row.encrypted_payload as Uint8Array | null);
-    if (!latest.secrets) {
-      throw new WalletConnectError('integrity-failed', 500, 'Missing transport secrets.');
-    }
+    const { payload, secrets } = txDb.loadAwaitingPayload(
+      { transactionId: input.transactionId },
+      decisionTime,
+      markExpired,
+    );
     const nextPayload: EncryptedTransactionPayload = {
-      ...latest,
-      secrets: {
-        ...latest.secrets,
-        popupRequest,
-        popupRequestDigest,
-      },
+      ...payload,
+      secrets: { ...secrets, popupRequest, popupRequestDigest },
     };
     txDb.db
       .prepare(`UPDATE wallet_transactions SET encrypted_payload = ?, updated_at = ? WHERE transaction_id = ?`)
@@ -281,11 +222,7 @@ function recordWalletResponse(
     params.assertChannelPrerequisite(payload);
     const nextPayload: EncryptedTransactionPayload = {
       ...payload,
-      secrets: {
-        ...payload.secrets!,
-        responseChannel: params.channel,
-        responseJwe: params.idToken,
-      },
+      secrets: { ...payload.secrets!, responseChannel: params.channel, responseJwe: params.idToken },
     };
     txDb.db
       .prepare(
@@ -298,10 +235,6 @@ function recordWalletResponse(
   });
 }
 
-/**
- * Accepts a sealed `post_message` wallet response (or `DENIED`) forwarded by the
- * same-browser `/oauth/authorize` page. First-write-wins idempotency matches the relay callback.
- */
 export function acceptPopupResponse(
   txDb: WalletTransactionStore,
   input: { transactionId: string; payload: string },
@@ -328,11 +261,6 @@ export function acceptPopupResponse(
   });
 }
 
-/**
- * Public transport callback (`POST /wallet/connect/callback`).
- * First-write-wins idempotency: 201 on first or identical retry, 409 on conflicting submission,
- * 410 if expired/terminal, 404 if unknown.
- */
 export function acceptWalletCallback(
   txDb: WalletTransactionStore,
   input: { state: string; idToken: string },
@@ -348,13 +276,11 @@ export function acceptWalletCallback(
   const stateHash = txDb.blindIndex('callback-state', input.state);
   return recordWalletResponse(txDb, {
     resolveTransactionId: () => {
-      const idx = txDb.db
-        .prepare(`SELECT transaction_id FROM wallet_transport_indexes WHERE callback_state_hash = ?`)
+      const found = txDb.db
+        .prepare(`SELECT transaction_id FROM wallet_transactions WHERE callback_state_hash = ?`)
         .get(stateHash) as { transaction_id: string } | undefined;
-      if (!idx) {
-        throw new WalletConnectError('request-not-found', 404, 'Unknown callback state.');
-      }
-      return idx.transaction_id;
+      if (!found) throw new WalletConnectError('request-not-found', 404, 'Unknown callback state.');
+      return found.transaction_id;
     },
     idToken: input.idToken,
     channel: 'relay',
@@ -362,9 +288,7 @@ export function acceptWalletCallback(
     notFoundMessage: 'Unknown callback state.',
     conflictMessage: 'A conflicting callback response was already submitted for this state.',
     assertChannelPrerequisite: payload => {
-      if (!payload.secrets) {
-        throw new WalletConnectError('integrity-failed', 500, 'Missing transport secrets.');
-      }
+      if (!payload.secrets) throw new WalletConnectError('integrity-failed', 500, 'Missing transport secrets.');
       if (!payload.secrets.walletEpk) {
         throw new WalletConnectError(
           'handshake-required',

@@ -9,19 +9,16 @@ import {
   type JobExecutionContext,
   type JobOutcome,
 } from '../background-job-runner.js';
-import { errorOrigin } from '../error-origin.js';
 import { writeTraceBestEffort } from '../trace-writer.js';
-import { hash, type AppPublication, type CurrentAppDeployment, type MicroAppStore } from './types.js';
+import type { MicroAppService } from './service.js';
+import { hash, stripUndefined, traceError, type AppPublication, type CurrentAppDeployment } from './types.js';
 import { validateAppPublish } from './validation.js';
 
 type ValidatedPublish = ReturnType<typeof validateAppPublish>;
 
 function assertPublishableVersion(version: PersonalAppVersion): void {
-  // Unified release gate for manual & connector publication.
   const v = sanitizeAppVerificationSummary(version.verification);
-  if (v?.status === 'skipped' || hasCompleteAppVerification(v, { requireWalletUi: true })) {
-    return;
-  }
+  if (v?.status === 'skipped' || hasCompleteAppVerification(v, { requireWalletUi: true })) return;
   throw new JobExecutionError(
     'APP_NOT_PUBLISHABLE',
     v?.status === 'unavailable' || v?.status === 'failed'
@@ -32,7 +29,7 @@ function assertPublishableVersion(version: PersonalAppVersion): void {
 }
 
 async function cleanupDeletedAppOnPublish(
-  store: MicroAppStore,
+  service: MicroAppService,
   owner: string,
   appId: string,
   context: JobExecutionContext,
@@ -42,19 +39,17 @@ async function cleanupDeletedAppOnPublish(
   },
 ): Promise<never> {
   if (!options.alreadyDeletedAtPublisher) {
-    await store.unpublish(owner, appId).catch(() => undefined);
+    await service.unpublish(owner, appId).catch(() => undefined);
   }
-  await store.workspace.coordinator.deleteAppArtifact?.(owner, appId)?.catch(() => undefined);
+  await service.workspace.coordinator.deleteAppArtifact?.(owner, appId)?.catch(() => undefined);
   if (options.orphanVersion) {
     const { versionId, publishedVersionRecordId } = options.orphanVersion;
-    const orphanVersions = await store.workspace.capture
-      .records(owner, APPS_PROTOCOL_URI, 'appVersion', undefined, {
-        key: hash(`${appId}:${versionId}`),
-      })
+    const orphanVersions = await service.workspace.capture
+      .records(owner, APPS_PROTOCOL_URI, 'appVersion', undefined, { key: hash(`${appId}:${versionId}`) })
       .catch(() => []);
     for (const row of orphanVersions) {
       if (row.id !== publishedVersionRecordId && row.data?.appId !== appId) continue;
-      await store.workspace
+      await service.workspace
         .data(owner, {
           operation: 'delete',
           module: APPS_PROTOCOL_URI,
@@ -71,7 +66,7 @@ async function cleanupDeletedAppOnPublish(
 }
 
 async function commitPublishedAppRecord(
-  store: MicroAppStore,
+  service: MicroAppService,
   owner: string,
   app: PersonalApp,
   version: PersonalAppVersion,
@@ -81,22 +76,20 @@ async function commitPublishedAppRecord(
   liveDeployment: CurrentAppDeployment | undefined,
   context: JobExecutionContext,
 ): Promise<PersonalApp> {
-  return store.withAppLock(owner, app.appId, async () => {
+  return service.withAppLock(owner, app.appId, async () => {
     const deletedNow =
       liveDeployment?.deleted === true ||
-      store.options.publisher?.isDeleted?.(owner, app.appId, publication.generation) === true;
+      service.options.publisher?.isDeleted?.(owner, app.appId, publication.generation) === true;
     const liveAppRows = deletedNow
       ? []
-      : await store.workspace.capture.records(owner, APPS_PROTOCOL_URI, 'app', undefined, { key: hash(app.appId) });
+      : await service.workspace.capture.records(owner, APPS_PROTOCOL_URI, 'app', undefined, { key: hash(app.appId) });
     if (deletedNow || liveAppRows.length === 0) {
-      return cleanupDeletedAppOnPublish(store, owner, app.appId, context, {
+      return cleanupDeletedAppOnPublish(service, owner, app.appId, context, {
         alreadyDeletedAtPublisher: deletedNow,
         orphanVersion: { versionId: version.versionId, publishedVersionRecordId },
       });
     }
     context.assertActive();
-    // If a newer publication (e.g. v2) is already active at the host, do NOT regress the DWN's
-    // publishedVersion pointer back to this older resumed receipt.
     const supersededByLive = Boolean(
       liveDeployment &&
         !liveDeployment.deleted &&
@@ -105,10 +98,8 @@ async function commitPublishedAppRecord(
           liveDeployment.generation > publication.generation) ||
           (liveDeployment.deploymentId && liveDeployment.deploymentId !== publication.deploymentId)),
     );
-    if (supersededByLive) {
-      return liveAppRows[0]!.data as unknown as PersonalApp;
-    }
-    return store.mutateAppRecordUnlocked(
+    if (supersededByLive) return liveAppRows[0]!.data as unknown as PersonalApp;
+    return service.mutateAppRecordUnlocked(
       owner,
       app.appId,
       `${context.lease.job.id}:published-app`,
@@ -125,8 +116,7 @@ async function commitPublishedAppRecord(
             );
           }
         }
-        const latestCurrent = base.currentVersion;
-        const publishingCurrent = !latestCurrent || latestCurrent === version.versionId;
+        const publishingCurrent = !base.currentVersion || base.currentVersion === version.versionId;
         return {
           ...base,
           ...(publishingCurrent ? { manifest: version.manifest } : {}),
@@ -151,41 +141,41 @@ async function commitPublishedAppRecord(
 }
 
 async function resolvePublishTarget(
-  store: MicroAppStore,
+  service: MicroAppService,
   owner: string,
   validated: ValidatedPublish,
   context: JobExecutionContext,
 ): Promise<{ app: PersonalApp; version: PersonalAppVersion }> {
-  if (!store.options.publisher?.configured)
+  if (!service.options.publisher?.configured)
     throw new JobWaitError(
       'waiting_configuration',
       'APP_PUBLISHER_NOT_CONFIGURED',
       'The operator must configure the app hosting account before publication can continue.',
     );
-  const app = await store.getOwnerApp(owner, validated.appId, context);
+  const app = await service.getOwnerApp(owner, validated.appId, context);
   if (
     context.lease.job.origin?.channel === 'mcp' &&
-    (!app || !store.workspace.connectorOwnsApp(owner, context.lease.job.origin, app))
+    (!app || !service.workspace.connectorOwnsApp(owner, context.lease.job.origin, app))
   )
     throw new JobExecutionError('APP_NOT_FOUND', 'The app to publish was not found.', false);
-  const version = (await store.versions(owner, validated.appId)).find(item => item.versionId === validated.versionId);
+  const version = (await service.versions(owner, validated.appId)).find(item => item.versionId === validated.versionId);
   if (!app || !version) throw new JobExecutionError('APP_VERSION_NOT_FOUND', 'App version not found.', false);
-  if (validated.expectedPublishedVersion !== undefined) {
-    const currentPublished = app.publishedVersion ?? null;
-    if (currentPublished !== validated.expectedPublishedVersion) {
-      throw new JobExecutionError(
-        'STALE_PUBLISHED_VERSION',
-        'The live published version changed before this release ran. Refresh the app versions and confirm again.',
-        false,
-      );
-    }
+  if (
+    validated.expectedPublishedVersion !== undefined &&
+    (app.publishedVersion ?? null) !== validated.expectedPublishedVersion
+  ) {
+    throw new JobExecutionError(
+      'STALE_PUBLISHED_VERSION',
+      'The live published version changed before this release ran. Refresh the app versions and confirm again.',
+      false,
+    );
   }
   assertPublishableVersion(version);
   return { app, version };
 }
 
 export async function runAppPublish(
-  store: MicroAppStore,
+  service: MicroAppService,
   raw: unknown,
   context: JobExecutionContext,
 ): Promise<JobOutcome> {
@@ -193,27 +183,30 @@ export async function runAppPublish(
   const owner = context.lease.ownerDid;
   const pubStartedAt = new Date().toISOString();
   const pubStartMs = Date.now();
-  const writePubTrace = (status: AppPublishTrace['status'], extra: Partial<AppPublishTrace> = {}) => {
-    const trace: AppPublishTrace = {
-      schemaVersion: 1,
-      traceId: context.lease.job.id,
-      kind: 'apps.publish',
-      ...(validated.context?.conversationId ? { conversationId: validated.context.conversationId } : {}),
-      ...(validated.context?.messageId ? { messageId: validated.context.messageId } : {}),
-      ...(validated.context?.buildJobId ? { parentJobId: validated.context.buildJobId } : {}),
-      appId: validated.appId,
-      versionId: validated.versionId,
-      status,
-      durationMs: Math.max(0, Date.now() - pubStartMs),
-      createdAt: pubStartedAt,
-      updatedAt: new Date().toISOString(),
-      ...extra,
-    };
-    return writeTraceBestEffort(store.workspace, owner, trace, context);
-  };
+  const writePubTrace = (status: AppPublishTrace['status'], extra: Partial<AppPublishTrace> = {}) =>
+    writeTraceBestEffort(
+      service.workspace,
+      owner,
+      stripUndefined<AppPublishTrace>({
+        schemaVersion: 1,
+        traceId: context.lease.job.id,
+        kind: 'apps.publish',
+        conversationId: validated.context?.conversationId || undefined,
+        messageId: validated.context?.messageId || undefined,
+        parentJobId: validated.context?.buildJobId || undefined,
+        appId: validated.appId,
+        versionId: validated.versionId,
+        status,
+        durationMs: Math.max(0, Date.now() - pubStartMs),
+        createdAt: pubStartedAt,
+        updatedAt: new Date().toISOString(),
+        ...extra,
+      }),
+      context,
+    );
   try {
-    const { app, version } = await resolvePublishTarget(store, owner, validated, context);
-    const artifact = await store.artifact(owner, app.appId, version.versionId);
+    const { app, version } = await resolvePublishTarget(service, owner, validated, context);
+    const artifact = await service.artifact(owner, app.appId, version.versionId);
     const savedPublication =
       isRecord(context.lease.checkpoint) &&
       context.lease.checkpoint.appId === app.appId &&
@@ -224,23 +217,16 @@ export async function runAppPublish(
       typeof context.lease.checkpoint.publication.publishedAt === 'string'
         ? (context.lease.checkpoint.publication as unknown as AppPublication)
         : undefined;
-    let publication: AppPublication;
-    if (savedPublication) {
-      publication = savedPublication;
-    } else {
-      context.checkpoint('publishing', { appId: app.appId, versionId: version.versionId });
-      // Never unpublish on an ordinary abort/cancel or transient upload error: live v1 must
-      // stay online when a v2 upload is cancelled or times out. Explicit Delete handles unpublish
-      // authoritatively via generation fencing.
-      publication = await store.options.publisher!.publish(owner, artifact, context.lease.job.id, context.signal);
-    }
-    // Re-check app liveness after publish returns (never swallow transient DWN lookup errors as deletion).
-    const publisherDeleted = store.options.publisher?.isDeleted?.(owner, app.appId, publication.generation) === true;
+    const publication =
+      savedPublication ??
+      (context.checkpoint('publishing', { appId: app.appId, versionId: version.versionId }),
+      await service.options.publisher!.publish(owner, artifact, context.lease.job.id, context.signal));
+    const publisherDeleted = service.options.publisher?.isDeleted?.(owner, app.appId, publication.generation) === true;
     const liveBeforeVersion = publisherDeleted
       ? []
-      : await store.workspace.capture.records(owner, APPS_PROTOCOL_URI, 'app', undefined, { key: hash(app.appId) });
+      : await service.workspace.capture.records(owner, APPS_PROTOCOL_URI, 'app', undefined, { key: hash(app.appId) });
     if (publisherDeleted || liveBeforeVersion.length === 0) {
-      return cleanupDeletedAppOnPublish(store, owner, app.appId, context, {
+      return cleanupDeletedAppOnPublish(service, owner, app.appId, context, {
         alreadyDeletedAtPublisher: publisherDeleted,
       });
     }
@@ -248,9 +234,7 @@ export async function runAppPublish(
     if (!savedPublication) {
       context.checkpoint('published', { appId: app.appId, versionId: version.versionId, publication });
     }
-    // Commit deployment metadata on appVersion FIRST (preserving v1's historical receipt even if
-    // a newer publication v2 superseded it before this job resumed).
-    const publishedVersionRecordId = await store.workspace.capture.upsertModule(
+    const publishedVersionRecordId = await service.workspace.capture.upsertModule(
       owner,
       APPS_PROTOCOL_URI,
       'appVersion',
@@ -259,9 +243,9 @@ export async function runAppPublish(
       `${context.lease.job.id}:published-version`,
       context,
     );
-    const liveDeployment = await store.options.publisher?.currentDeployment?.(owner, app.appId, context.signal);
+    const liveDeployment = await service.options.publisher?.currentDeployment?.(owner, app.appId, context.signal);
     const next = await commitPublishedAppRecord(
-      store,
+      service,
       owner,
       app,
       version,
@@ -281,13 +265,7 @@ export async function runAppPublish(
         : context.signal.aborted
           ? 'cancelled'
           : 'failed';
-    await writePubTrace(status, {
-      error: {
-        ...(typeof (error as { code?: string }).code === 'string' ? { code: (error as { code?: string }).code } : {}),
-        message: error instanceof Error ? error.message.slice(0, 500) : 'App publication failed.',
-        ...(errorOrigin(error) ? { at: errorOrigin(error) } : {}),
-      },
-    });
+    await writePubTrace(status, { error: traceError(error, 'App publication failed.') });
     throw error;
   }
 }

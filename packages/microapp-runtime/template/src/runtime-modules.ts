@@ -1,5 +1,5 @@
 import { defineModule, type RecordCodec, type TypedModule } from '@enbox/browser';
-import { normalizeRecordForSchema, prepareForwardCompatiblePatch, validateBriandRefs } from './record-normalize';
+import { normalizeRecordForSchema } from './record-normalize';
 import type { AppBootData, AppModuleBundle } from './runtime-types';
 
 export type RecordValidatorFn = (
@@ -28,16 +28,7 @@ export function validateRecordData(moduleUri: string, path: string, data: unknow
   }
 }
 
-// Track the last decoded snapshot per recordId (bounded at 2,000) so forward-compatible `patch`
-// preserves untouched unknown fields added by newer additive in-place module upgrades.
-const decodedSnapshots = new Map<string, Record<string, unknown>>();
-const snapshotCacheKey = (moduleUri: string, path: string, recordId: string) => `${moduleUri}#${path}#${recordId}`;
-
-export function clearDecodedSnapshots(): void {
-  decodedSnapshots.clear();
-}
-
-export function buildTypedModulesMap(boot: AppBootData, getEnbox: () => any): Map<string, TypedModule<any, any>> {
+export function buildTypedModulesMap(boot: AppBootData): Map<string, TypedModule<any, any>> {
   const built = new Map<string, TypedModule<any, any>>();
 
   const buildOne = (bundle: AppModuleBundle, visiting = new Set<string>()): TypedModule<any, any> => {
@@ -72,20 +63,6 @@ export function buildTypedModulesMap(boot: AppBootData, getEnbox: () => any): Ma
             const schemaUri = context?.schema ?? descriptor?.schemaUri ?? typeDef?.schema;
             const schema = schemaUri ? bundle.schemas[schemaUri] : undefined;
 
-            let toValidate: Record<string, unknown>;
-            let toWrite: Record<string, unknown>;
-            if (context?.recordId) {
-              const prior = decodedSnapshots.get(snapshotCacheKey(uri, modulePath, context.recordId)) ?? {};
-              const prepared = prepareForwardCompatiblePatch(prior, rawObj, schema, bundle.schemas, {
-                mode: 'replace',
-              });
-              toValidate = prepared.toValidate;
-              toWrite = prepared.toWrite;
-            } else {
-              toValidate = normalizeRecordForSchema(rawObj, schema, bundle.schemas);
-              toWrite = toValidate;
-            }
-
             const hasSchemaBinding = boot.manifest.bindings.some(
               b => b.module === uri && b.paths.includes(modulePath) && b.permissions.includes('write'),
             );
@@ -95,57 +72,19 @@ export function buildTypedModulesMap(boot: AppBootData, getEnbox: () => any): Ma
             if (!schema) {
               throw new Error('This collection cannot be written because its schema is unavailable.');
             }
-            validateRecordData(uri, modulePath, toValidate);
 
-            if (schema) {
-              const enbox = getEnbox();
-              await validateBriandRefs(
-                toWrite,
-                schema,
-                async (targetType, targetField) => {
-                  const found = new Set<string>();
-                  if (!enbox) return found;
-                  let cursor: any;
-                  do {
-                    const page = await enbox.dwn.records.query({
-                      filter: { module: uri, modulePath: targetType },
-                      pagination: { limit: 100, ...(cursor ? { cursor } : {}) },
-                    });
-                    if (page.status.code !== 200) break;
-                    for (const rec of page.records) {
-                      const recData = await rec.data.json().catch(() => undefined);
-                      const v =
-                        recData && typeof recData === 'object'
-                          ? (recData as Record<string, unknown>)[targetField]
-                          : undefined;
-                      if (typeof v === 'string' && v.trim()) found.add(v);
-                    }
-                    cursor = page.cursor;
-                  } while (cursor);
-                  return found;
-                },
-                bundle.schemas,
-                modulePath,
-              );
-            }
+            const normalized = normalizeRecordForSchema(rawObj, schema, bundle.schemas);
+            validateRecordData(uri, modulePath, normalized);
 
             return {
-              data: new Blob([JSON.stringify(toWrite)], { type: 'application/json' }),
+              data: new Blob([JSON.stringify(normalized)], { type: 'application/json' }),
               dataFormat: 'application/json',
             };
           },
-          async decode(data, _dataFormat, context) {
+          async decode(data) {
             const parsed = await data.json();
-            const modulePath = context?.modulePath ?? typeName;
             if (!parsed || typeof parsed !== 'object' || Array.isArray(parsed)) {
               throw new Error('A saved record has an unsupported format.');
-            }
-            if (context?.recordId) {
-              const key = snapshotCacheKey(uri, modulePath, context.recordId);
-              if (!decodedSnapshots.has(key) && decodedSnapshots.size >= 2000) {
-                decodedSnapshots.delete(decodedSnapshots.keys().next().value!);
-              }
-              decodedSnapshots.set(key, structuredClone(parsed as Record<string, unknown>));
             }
             return parsed;
           },
