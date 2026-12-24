@@ -356,6 +356,63 @@ test('chat routine_save and routine_delete tools handle create, update, delete, 
   }
 });
 
+test('routine_delete honors mid-turn steering cancellations applied after tool construction', async () => {
+  const owner = 'did:dht:routine-steer-owner';
+  const ledger = new BackgroundJobLedger({ path: ':memory:', secret: SECRET });
+  const sig = new AbortController().signal;
+  try {
+    const ws = { coordinator: { jobs: ledger }, listingChanges: { emit() {} } } as unknown as BackgroundWorkspace;
+    const routines = new RoutineService(ws);
+    (ws as unknown as { routines: RoutineService }).routines = routines;
+    const events = routines.create(owner, {
+      name: 'Events',
+      kind: 'briefing',
+      prompt: 'List my events.',
+      cadence: 'daily',
+      hourLocal: 8,
+      timeZone: 'UTC',
+    });
+
+    const buildDeleteWithSteering = (note: string) => {
+      const state: ChatTurnContext['state'] = { appliedSteerings: [] };
+      const tool = buildRoutineTools({
+        owner,
+        input: { text: 'Delete my Events routine.', conversationKey: 'conv-rt-steer-0001' },
+        state,
+        persist() {},
+        context: { lease: { job: { origin: { channel: 'site' } } } },
+        workspace: ws,
+      } as unknown as ChatTurnContext).find(t => t.definition.function.name === 'routine_delete')!;
+      state.appliedSteerings!.push({
+        id: 'steer-1',
+        text: note,
+        createdAt: '2026-12-24T00:00:00Z',
+        appliedAt: '2026-12-24T00:00:01Z',
+      });
+      return tool;
+    };
+
+    const cancelled = await buildDeleteWithSteering("Don't delete my Events routine.").execute(
+      { routineId: events.id },
+      { signal: sig, callId: 'steer-cancel' },
+    );
+    assert.equal((cancelled.result as { status: string }).status, 'routine_confirmation_required');
+    assert.deepEqual(
+      routines.list(owner).routines.map(r => r.name),
+      ['Events'],
+    );
+
+    const allowed = await buildDeleteWithSteering('List the others too.').execute(
+      { routineId: events.id },
+      { signal: sig, callId: 'steer-allow' },
+    );
+    assert.equal((allowed.result as { status: string }).status, 'deleted');
+    assert.deepEqual(routines.list(owner).routines, []);
+  } finally {
+    ledger.close();
+  }
+});
+
 test('P2 regressions: custom modules + leak filtering and weekly schedule anchor stability across DST/late runs', async () => {
   const [owner, URI, j] = ['did:dht:routine-p2-owner', 'https://custom.example/modules/plants/v1', JSON.parse];
   const dir = mkdtempSync(join(tmpdir(), 'briand-routine-p2-'));

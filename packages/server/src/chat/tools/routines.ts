@@ -220,7 +220,8 @@ function buildRoutineDeleteTool(ctx: ChatTurnContext): InferenceTool {
       }
       const target = ctx.workspace.routines.list(ctx.owner).routines.find(r => r.id === routineId);
       if (!target) return { result: { status: 'not_found' } };
-      if (!requestsRoutineDelete(ctx.input.text, target.name)) {
+      const turnText = [ctx.input.text, ...(ctx.state.appliedSteerings ?? []).map(item => item.text)].join('\n');
+      if (!requestsRoutineDelete(turnText, target.name)) {
         return {
           result: {
             status: 'routine_confirmation_required',
