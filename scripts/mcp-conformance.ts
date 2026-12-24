@@ -4,6 +4,7 @@ import { resolve } from 'node:path';
 import { promisify } from 'node:util';
 import { createApp } from '../packages/server/src/app.js';
 import { InferenceAuth } from '../packages/server/src/inference-auth.js';
+import { issueTestAccessToken } from '../packages/server/src/test-support/mcp-http-harness.js';
 import { OAuthIssuer } from '../packages/server/src/wallet-oauth/oidc-issuer.js';
 
 const execFileAsync = promisify(execFile);
@@ -99,7 +100,7 @@ async function main(): Promise<void> {
     allowedMemoryScopes: ['*'],
     grantedScopes: ['memory:read', 'memory:propose', 'module:read', 'module:prepare', 'session:read'],
   });
-  const minted = await issuer.issueAccessToken({
+  const minted = await issueTestAccessToken(issuer, {
     entry,
     resource: proxyMcpUrl,
   });

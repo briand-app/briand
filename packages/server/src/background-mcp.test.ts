@@ -18,7 +18,15 @@ import { InferenceAuth } from './inference-auth.js';
 import { syntheticAccountProof } from '@briand/shared/synthetic-account';
 import { OAuthIssuer } from './wallet-oauth/oidc-issuer.js';
 import { MemoryMcpServer } from './mcp/server/index.js';
+import {
+  type MachineDelegatedReadOperation,
+  queryMemoriesWithCoverageFromEnbox,
+  queryProfileFromEnbox,
+  queryPurgedDigestsWithCoverageFromEnbox,
+  querySessionsPageFromEnbox,
+} from './mcp/stores/index.js';
 import { InMemoryMcpStore } from './test-support/in-memory-mcp-store.js';
+import { issueTestAccessToken } from './test-support/mcp-http-harness.js';
 import type { BackgroundDataOperation } from '@briand/shared/background-data';
 
 test('wallet-approved MCP saves and live reads share the site’s DWN, preserve connector scope and resume over HTTP', async () => {
@@ -39,10 +47,39 @@ test('wallet-approved MCP saves and live reads share the site’s DWN, preserve 
     secret: 'mcp-background-test-key-at-least-32-bytes',
   });
   const runner = new BackgroundJobRunner(ledger, { pollMs: 10 });
+  const enclaveKp = (await crypto.subtle.generateKey({ name: 'ECDH', namedCurve: 'P-256' }, true, [
+    'deriveBits',
+  ])) as CryptoKeyPair;
+  const enclavePublicKeyJwk = await crypto.subtle.exportKey('jwk', enclaveKp.publicKey);
   const coordinator = {
     jobs: ledger,
     jobRunner: runner,
     close: () => runner.close(),
+    resolveOwnerEnclaveKey: async () => ({ machineId: 'test-enclave-1', enclavePublicKeyJwk }),
+    storeMachineDelegatedSession: async () => undefined,
+    evictMachineDelegatedSession: async () => undefined,
+    executeDelegatedRead: async ({ request }: { request: MachineDelegatedReadOperation }) => {
+      const { enbox } = await f.acquire();
+      if (request.operation === 'listMemories') {
+        const res = await queryMemoriesWithCoverageFromEnbox(enbox);
+        return { memories: res.memories, complete: res.complete };
+      }
+      if (request.operation === 'listPurgedDigests') {
+        const res = await queryPurgedDigestsWithCoverageFromEnbox(enbox);
+        return { purgedDigests: [...res.digests], complete: res.complete };
+      }
+      if (request.operation === 'querySessionsPage') {
+        return {
+          sessionsPage: await querySessionsPageFromEnbox(enbox, {
+            conversationId: request.conversationId,
+            state: request.state,
+            maxConversations: request.maxConversations,
+          }),
+        };
+      }
+      if (request.operation === 'readProfile') return { profile: await queryProfileFromEnbox(enbox) };
+      return {};
+    },
     executeBackgroundData: async (
       account: string,
       op: BackgroundDataOperation,
@@ -89,6 +126,7 @@ test('wallet-approved MCP saves and live reads share the site’s DWN, preserve 
       displayName: clientId,
       allowedProtocols: [BRIAND_PROTOCOL_URI],
       allowedMemoryScopes: ['*'],
+      session: f.sessionPayload,
     });
   const entry = await enroll('mcp-background-test'),
     sibling = await enroll('other-connector');
@@ -143,7 +181,7 @@ test('wallet-approved MCP saves and live reads share the site’s DWN, preserve 
     const { setup: connection } = await bundleResponse.json();
     assert.equal(connection.mcpUrl, `${base}/mcp`, 'setup bundle returns credential-free public /mcp endpoint');
     assert.equal(connection.token, undefined, 'setup bundle embeds no bearer token');
-    const minted = await issuer.issueAccessToken({ entry, resource: `${base}/mcp` });
+    const minted = await issueTestAccessToken(issuer, { entry, resource: `${base}/mcp` });
     const mcpToken = minted.access_token;
     const rpcCall = async (name: string, args: Record<string, unknown>) => {
       const response = await jsonPost(

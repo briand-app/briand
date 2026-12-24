@@ -210,27 +210,9 @@ export function validateCaptureInput(value: unknown): CaptureInput {
   for (const candidate of value.candidates ?? []) {
     validateCandidate(candidate);
   }
-  let recentContext: CaptureInput['recentContext'];
-  if (value.recentContext !== undefined) {
-    if (
-      !Array.isArray(value.recentContext) ||
-      value.recentContext.length > 6 ||
-      value.recentContext.some(
-        item =>
-          !isRecord(item) || !['user', 'assistant'].includes(String(item.role)) || typeof item.content !== 'string',
-      )
-    ) {
-      throw new JobExecutionError('INVALID_CAPTURE', 'Provide bounded recent context for capture.', false);
-    }
-    recentContext = value.recentContext.slice(-4).map(item => ({
-      role: item.role as 'user' | 'assistant',
-      content: String(item.content).slice(0, 2000),
-    }));
-  }
   const timeZone = knownTimeZone(value.timeZone);
   return {
     ...(value as CaptureInput),
     ...(timeZone ? { timeZone } : { timeZone: undefined }),
-    ...(recentContext?.length ? { recentContext } : { recentContext: undefined }),
   };
 }

@@ -1,67 +1,51 @@
 import type { ConnectorMemoryScope } from '@briand/shared/capability-contract';
-import type { Router } from 'express';
+import type { Request, Response, Router } from 'express';
 import { EntitlementError } from '../../entitlement-ledger.js';
 import { OAuthEnrollmentError } from '../../wallet-oauth/connect-controller.js';
 import { WalletConnectError } from '../../wallet-oauth/wallet-transactions.js';
 import { renderOAuthUpgradeConfirmHtml } from '../consent/pages.js';
-import { buildUpgradePrefillScopes, formatRedirectHost } from '../consent/scopes.js';
+import { buildUpgradePrefillScopes } from '../consent/scopes.js';
 import {
   checkAuthorizePopupOrigin,
-  computeUpgradeSelections,
-  handleDeclineConfirmation,
   handleVerifyError,
   type OAuthBrowserAuthorizeDeps,
   parseAuthorizeQuery,
   sendAuthorizeHtmlPage,
-  sendAuthorizedCodeResponse,
+  sendAuthorizedCodeRedirect,
   setAuthorizeHtmlHeaders,
-  tryRenderConfirmInvalidScope,
+  tryRenderUpgradeInvalidScope,
 } from './oauth-browser-helpers.js';
 import {
   clearConsentSessionCookie,
-  clearUpgradeConfirmCookie,
   extractConsentScopeInputs,
   isAllLoopbackRedirects,
   isSecureCookieRequest,
   OAUTH_CONSENT_SESSION_COOKIE,
-  OAUTH_UPGRADE_CONFIRM_COOKIE,
   parseCookieHeader,
   sendOAuthHtmlError,
   setConsentSessionCookie,
-  setUpgradeConfirmCookie,
   walletConnectAppName,
 } from './shared.js';
+
+function consentCredentials(req: Request, body: Record<string, unknown>) {
+  return {
+    consentNonce: parseCookieHeader(req, OAUTH_CONSENT_SESSION_COOKIE) ?? '',
+    consentCsrf: String(req.get('x-briand-consent-csrf') ?? body.consent_csrf ?? body.consentCsrf ?? '').trim(),
+  };
+}
 
 function registerAuthorizeGetRoute(oauthRouter: Router, deps: OAuthBrowserAuthorizeDeps): void {
   const { auth, oauthIssuer, http } = deps;
 
-  // Standard OAuth 2.1 browser GET /oauth/authorize initiating @enbox/connect delegate-read ceremony
   oauthRouter.get('/authorize', async (req, res, next) => {
-    const wantsJson = http.browserWantsJson(req);
     try {
       http.checkMcpRateLimit(`authz-get:${req.ip || 'unknown'}`, 60);
-      if (oauthIssuer.production && wantsJson) {
-        return res.status(400).json({
-          error: 'invalid_request',
-          error_description: 'JSON authorize mode is disabled in production.',
-        });
-      }
       const parsed = await parseAuthorizeQuery(req, oauthIssuer);
-
-      const requestedProtocols =
-        typeof req.query.protocols === 'string' && req.query.protocols.trim()
-          ? req.query.protocols
-              .split(',')
-              .map(s => s.trim())
-              .filter(Boolean)
-          : [];
-
       const created = await oauthIssuer.walletTransactions.beginConnectTransaction({
         mode: 'delegate-read',
         appName: walletConnectAppName(parsed.client, parsed.redirectUri),
-        scopeProtocols: requestedProtocols,
         transportBaseUrl: parsed.baseUrl,
-        bindBrowserConsent: !wantsJson,
+        bindBrowserConsent: true,
         oauthBinding: {
           clientId: parsed.client.clientId,
           redirectUri: parsed.redirectUri,
@@ -73,28 +57,19 @@ function registerAuthorizeGetRoute(oauthRouter: Router, deps: OAuthBrowserAuthor
         },
       });
 
-      if (wantsJson) {
-        return res.status(200).json({
-          transaction_id: created.transactionId,
-          client_id: parsed.client.clientId,
-          display_name: parsed.client.displayName,
-          verified_origin: parsed.client.verifiedOrigin ?? null,
-          redirect_host: formatRedirectHost(parsed.redirectUri) ?? null,
-          wallet_uri: created.connectUri,
-          request_uri: created.authorizeUrl,
-          expires_at: new Date(created.expiresAt).toISOString(),
-        });
-      }
-
       const browserOwner = auth.account(req);
       const existingConn = browserOwner
         ? oauthIssuer.connectController.getConnectorByClient(browserOwner, parsed.client.clientId)
         : undefined;
       const activeExisting = existingConn && !existingConn.revokedAt ? existingConn : undefined;
 
-      const secureCookie = isSecureCookieRequest(req, oauthIssuer.production);
       if (created.browserConsent) {
-        setConsentSessionCookie(res, created.transactionId, created.browserConsent.browserNonce, secureCookie);
+        setConsentSessionCookie(
+          res,
+          created.transactionId,
+          created.browserConsent.browserNonce,
+          isSecureCookieRequest(req, oauthIssuer.production),
+        );
       }
 
       return sendAuthorizeHtmlPage(res, oauthIssuer, {
@@ -107,14 +82,8 @@ function registerAuthorizeGetRoute(oauthRouter: Router, deps: OAuthBrowserAuthor
         consentCsrf: created.browserConsent?.csrfToken,
       });
     } catch (err) {
-      if (
-        !wantsJson &&
-        (err instanceof OAuthEnrollmentError || err instanceof WalletConnectError || err instanceof EntitlementError)
-      ) {
-        return sendOAuthHtmlError(res, err.status, {
-          title: 'Could not start connection',
-          message: err.message,
-        });
+      if (err instanceof OAuthEnrollmentError || err instanceof WalletConnectError || err instanceof EntitlementError) {
+        return sendOAuthHtmlError(res, err.status, { title: 'Could not start connection', message: err.message });
       }
       next(err);
     }
@@ -138,8 +107,6 @@ function registerAuthorizeStatusRoute(oauthRouter: Router, deps: OAuthBrowserAut
             existing_memory_scopes: ConnectorMemoryScope[];
           }
         | undefined;
-      // Never disclose existing permissions or prefill unless a verified Briand browser
-      // session matches the verified callback owner. Verify the callback at most once.
       if (browserOwner && status.hasWalletResponse && status.oauthBinding) {
         let verifiedOwner: string | undefined;
         if (status.status === 'wallet_verified_pending_consent') {
@@ -196,136 +163,115 @@ function registerAuthorizeStatusRoute(oauthRouter: Router, deps: OAuthBrowserAut
 function registerAuthorizePopupRoutes(oauthRouter: Router, deps: OAuthBrowserAuthorizeDeps): void {
   const { oauthIssuer, http } = deps;
 
-  oauthRouter.post('/authorize/:transactionId/popup-request', async (req, res, next) => {
-    try {
-      http.checkMcpRateLimit(`authz-popup-req:${req.ip || 'unknown'}`, 60);
-      if (!checkAuthorizePopupOrigin(oauthIssuer, req, res)) return;
-      const txId = String(req.params.transactionId || '');
-      const body = (req.body || {}) as Record<string, unknown>;
-      const consentNonce = parseCookieHeader(req, OAUTH_CONSENT_SESSION_COOKIE) ?? '';
-      const consentCsrf = String(
-        req.get('x-briand-consent-csrf') ?? body.consent_csrf ?? body.consentCsrf ?? '',
-      ).trim();
-      oauthIssuer.walletTransactions.assertBrowserConsentSession({
-        transactionId: txId,
-        browserNonce: consentNonce,
-        csrfToken: consentCsrf,
-        required: oauthIssuer.production,
-      });
+  const handlePopup =
+    (
+      bucket: string,
+      limit: number,
+      run: (txId: string, body: Record<string, unknown>) => Promise<Record<string, unknown>> | Record<string, unknown>,
+    ) =>
+    async (req: Request, res: Response, next: (err?: unknown) => void) => {
+      try {
+        http.checkMcpRateLimit(`${bucket}:${req.ip || 'unknown'}`, limit);
+        if (!checkAuthorizePopupOrigin(oauthIssuer, req, res)) return;
+        const txId = String(req.params.transactionId || '');
+        const body = (req.body || {}) as Record<string, unknown>;
+        const { consentNonce, consentCsrf } = consentCredentials(req, body);
+        oauthIssuer.walletTransactions.assertBrowserConsentSession({
+          transactionId: txId,
+          browserNonce: consentNonce,
+          csrfToken: consentCsrf,
+          required: true,
+        });
+        const payload = await run(txId, body);
+        res.setHeader('Cache-Control', 'no-store');
+        res.status(200).json(payload);
+      } catch (err) {
+        if (err instanceof WalletConnectError) {
+          res.setHeader('Cache-Control', 'no-store');
+          res.status(err.status).json({ error: err.code, error_description: err.message });
+          return;
+        }
+        next(err);
+      }
+    };
+
+  oauthRouter.post(
+    '/authorize/:transactionId/popup-request',
+    handlePopup('authz-popup-req', 60, async (txId, body) => {
       const result = await oauthIssuer.walletTransactions.issuePopupRequest({
         transactionId: txId,
         walletEpk: body.walletEpk as never,
         walletOrigin: typeof body.walletOrigin === 'string' ? body.walletOrigin.trim() : '',
       });
-      res.setHeader('Cache-Control', 'no-store');
-      return res.status(200).json({ jwe: result.jwe, wallet_origin: result.walletOrigin });
-    } catch (err) {
-      if (err instanceof WalletConnectError) {
-        res.setHeader('Cache-Control', 'no-store');
-        return res.status(err.status).json({ error: err.code, error_description: err.message });
-      }
-      next(err);
-    }
-  });
+      return { jwe: result.jwe, wallet_origin: result.walletOrigin };
+    }),
+  );
 
-  oauthRouter.post('/authorize/:transactionId/popup-response', async (req, res, next) => {
-    try {
-      http.checkMcpRateLimit(`authz-popup-res:${req.ip || 'unknown'}`, 30);
-      if (!checkAuthorizePopupOrigin(oauthIssuer, req, res)) return;
-      const txId = String(req.params.transactionId || '');
-      const body = (req.body || {}) as Record<string, unknown>;
-      const consentNonce = parseCookieHeader(req, OAUTH_CONSENT_SESSION_COOKIE) ?? '';
-      const consentCsrf = String(
-        req.get('x-briand-consent-csrf') ?? body.consent_csrf ?? body.consentCsrf ?? '',
-      ).trim();
-      oauthIssuer.walletTransactions.assertBrowserConsentSession({
-        transactionId: txId,
-        browserNonce: consentNonce,
-        csrfToken: consentCsrf,
-        required: oauthIssuer.production,
-      });
+  oauthRouter.post(
+    '/authorize/:transactionId/popup-response',
+    handlePopup('authz-popup-res', 30, (txId, body) => {
       const result = oauthIssuer.walletTransactions.acceptPopupResponse({
         transactionId: txId,
         payload: typeof body.payload === 'string' ? body.payload : '',
       });
-      res.setHeader('Cache-Control', 'no-store');
-      return res.status(200).json({ received: true, denied: result.denied });
-    } catch (err) {
-      if (err instanceof WalletConnectError) {
-        res.setHeader('Cache-Control', 'no-store');
-        return res.status(err.status).json({ error: err.code, error_description: err.message });
-      }
-      next(err);
-    }
-  });
+      return { received: true, denied: result.denied };
+    }),
+  );
 }
 
 function registerAuthorizeVerifyRoute(oauthRouter: Router, deps: OAuthBrowserAuthorizeDeps): void {
   const { auth, oauthIssuer, http } = deps;
 
   oauthRouter.post('/authorize/:transactionId/verify', async (req, res, next) => {
-    const wantsJson = http.browserWantsJson(req);
-    const allowJson = !oauthIssuer.production && wantsJson;
     const txId = String(req.params.transactionId || '');
     const body = (req.body || {}) as Record<string, unknown>;
-    const consentNonce = parseCookieHeader(req, OAUTH_CONSENT_SESSION_COOKIE) ?? '';
-    const consentCsrf = String(body.consent_csrf ?? body.consentCsrf ?? '').trim();
+    const { consentNonce, consentCsrf } = consentCredentials(req, body);
     const secureCookie = isSecureCookieRequest(req, oauthIssuer.production);
+    const decision = String(body.decision ?? '')
+      .trim()
+      .toLowerCase();
+    const { rawApprovedScopes, rawMemoryScopes } = extractConsentScopeInputs(body);
+    let wasUpgradeConfirm = false;
     try {
       http.checkMcpRateLimit(`authz-verify:${req.ip || 'unknown'}`, 30);
-      if (oauthIssuer.production && req.query.format === 'json') {
-        return res.status(400).json({
-          error: 'invalid_request',
-          error_description: 'JSON consent mode is disabled in production.',
-        });
-      }
       http.assertBrowserOrigin(req);
       oauthIssuer.walletTransactions.assertBrowserConsentSession({
         transactionId: txId,
         browserNonce: consentNonce,
         csrfToken: consentCsrf,
-        required: oauthIssuer.production,
+        required: true,
       });
 
+      if (decision === 'decline' || decision === 'cancel') {
+        oauthIssuer.walletTransactions.declinePendingConfirmation({
+          transactionId: txId,
+          browserConsentNonce: consentNonce,
+          browserConsentCsrf: consentCsrf,
+          requireBrowserConsent: true,
+        });
+        clearConsentSessionCookie(res, txId, secureCookie);
+        return sendOAuthHtmlError(res, 200, {
+          title: 'Permission update declined',
+          message: 'Your existing permissions were kept unchanged. You can close this tab.',
+        });
+      }
+
       const consentMode = typeof body.consent_mode === 'string' ? body.consent_mode.trim() : '';
-      const { rawApprovedScopes, rawMemoryScopes } = extractConsentScopeInputs(body);
-
-      // Step 1: verify wallet callback once without mutating grants or issuing a code.
       const callbackVerified = await oauthIssuer.verifyWalletConnectCallback({ walletTransactionId: txId });
+      wasUpgradeConfirm = callbackVerified.pendingUpgradeConfirm;
       const browserOwner = auth.account(req);
-      const isConfirmedUpgradeFromMatchingBrowser =
-        consentMode === 'upgrade_prefilled' && Boolean(browserOwner) && browserOwner === callbackVerified.ownerDid;
+      const confirmedUpgrade =
+        (consentMode === 'upgrade_prefilled' && Boolean(browserOwner) && browserOwner === callbackVerified.ownerDid) ||
+        (decision === 'continue' && callbackVerified.pendingUpgradeConfirm);
 
-      if (callbackVerified.isUpgrade && !isConfirmedUpgradeFromMatchingBrowser) {
+      if (callbackVerified.isUpgrade && !confirmedUpgrade) {
         const existingScopes = callbackVerified.existingConnector?.grantedScopes ?? [];
         const existingMemoryScopes = callbackVerified.existingConnector?.allowedMemoryScopes ?? [];
         const prefillScopes = buildUpgradePrefillScopes(existingScopes, callbackVerified.binding.requestedScopes);
-        const { selectedScopes, selectedMemoryScopes } = computeUpgradeSelections(
-          body,
-          existingMemoryScopes,
-          prefillScopes,
-          rawApprovedScopes,
-          rawMemoryScopes,
-        );
-        const challenge = oauthIssuer.walletTransactions.issueUpgradeConfirmationChallenge({
+        oauthIssuer.walletTransactions.markUpgradeConfirmationPending({
           transactionId: txId,
           expectedOAuthBinding: callbackVerified.binding,
         });
-        setUpgradeConfirmCookie(res, txId, challenge.browserNonce, secureCookie);
-        if (allowJson) {
-          res.setHeader('Cache-Control', 'no-store');
-          return res.status(200).json({
-            status: 'wallet_verified_pending_consent',
-            requires_consent_confirmation: true,
-            transaction_id: txId,
-            confirm_token: challenge.confirmToken,
-            is_upgrade: true,
-            existing_scopes: existingScopes,
-            requested_scopes: callbackVerified.binding.requestedScopes,
-            prefill_scopes: selectedScopes,
-            existing_memory_scopes: selectedMemoryScopes,
-          });
-        }
         setAuthorizeHtmlHeaders(res, callbackVerified.binding.redirectUri);
         return res
           .status(200)
@@ -337,13 +283,12 @@ function registerAuthorizeVerifyRoute(oauthRouter: Router, deps: OAuthBrowserAut
               verifiedOrigin: callbackVerified.client.verifiedOrigin,
               redirectUri: callbackVerified.binding.redirectUri,
               allLoopbackRedirects: isAllLoopbackRedirects(callbackVerified.client.redirectUris),
-              confirmToken: challenge.confirmToken,
               ...(consentCsrf ? { consentCsrf } : {}),
               existingScopes,
               requestedScopes: callbackVerified.binding.requestedScopes,
-              selectedScopes,
+              selectedScopes: prefillScopes,
               existingMemoryScopes,
-              selectedMemoryScopes,
+              selectedMemoryScopes: existingMemoryScopes,
             }),
           );
       }
@@ -351,95 +296,27 @@ function registerAuthorizeVerifyRoute(oauthRouter: Router, deps: OAuthBrowserAut
       const verified = await oauthIssuer.finalizeVerifiedWalletConnectAndIssueCode({
         walletTransactionId: txId,
         expectedOAuthBinding: callbackVerified.binding,
-        requireConfirmation: false,
+        requireConfirmation: callbackVerified.pendingUpgradeConfirm,
         browserConsentNonce: consentNonce,
         browserConsentCsrf: consentCsrf,
-        requireBrowserConsent: oauthIssuer.production,
+        requireBrowserConsent: true,
         ...(rawApprovedScopes !== undefined ? { approvedScopes: rawApprovedScopes } : {}),
         ...(rawMemoryScopes !== undefined
           ? { allowedMemoryScopes: rawMemoryScopes as ConnectorMemoryScope[], explicitMemoryScopes: true }
           : { explicitMemoryScopes: false }),
       });
-      if (consentNonce) {
-        clearConsentSessionCookie(res, txId, secureCookie);
-      }
-      return sendAuthorizedCodeResponse(req, res, oauthIssuer, verified, allowJson);
-    } catch (err) {
-      return handleVerifyError(req, res, next, { auth, oauthIssuer }, txId, allowJson, err, consentCsrf || undefined);
-    }
-  });
-}
-
-function registerAuthorizeConfirmAndCancelRoutes(oauthRouter: Router, deps: OAuthBrowserAuthorizeDeps): void {
-  const { oauthIssuer, http } = deps;
-
-  oauthRouter.post('/authorize/:transactionId/confirm', async (req, res, next) => {
-    const wantsJson = http.browserWantsJson(req);
-    const allowJson = !oauthIssuer.production && wantsJson;
-    const txId = String(req.params.transactionId || '');
-    const secureCookie = isSecureCookieRequest(req, oauthIssuer.production);
-    const body = (req.body || {}) as Record<string, unknown>;
-    const confirmToken = String(body.confirm_token ?? body.confirmToken ?? '').trim();
-    const browserNonce = parseCookieHeader(req, OAUTH_UPGRADE_CONFIRM_COOKIE) ?? '';
-    const consentNonce = parseCookieHeader(req, OAUTH_CONSENT_SESSION_COOKIE) ?? '';
-    const consentCsrf = String(body.consent_csrf ?? body.consentCsrf ?? '').trim();
-    const decision = String(body.decision ?? 'continue')
-      .trim()
-      .toLowerCase();
-    const { rawApprovedScopes, rawMemoryScopes } = extractConsentScopeInputs(body);
-    try {
-      http.checkMcpRateLimit(`authz-confirm:${req.ip || 'unknown'}`, 30);
-      if (oauthIssuer.production && req.query.format === 'json') {
-        return res.status(400).json({
-          error: 'invalid_request',
-          error_description: 'JSON consent mode is disabled in production.',
-        });
-      }
-      http.assertBrowserOrigin(req);
-      if (decision === 'decline' || decision === 'cancel') {
-        return handleDeclineConfirmation(
-          oauthIssuer,
-          res,
-          next,
-          txId,
-          confirmToken,
-          browserNonce,
-          allowJson,
-          secureCookie,
-          { browserNonce: consentNonce, csrfToken: consentCsrf, required: oauthIssuer.production },
-        );
-      }
-
-      const verified = await oauthIssuer.finalizeVerifiedWalletConnectAndIssueCode({
-        walletTransactionId: txId,
-        confirmToken,
-        browserNonce,
-        requireConfirmation: true,
-        browserConsentNonce: consentNonce,
-        browserConsentCsrf: consentCsrf,
-        requireBrowserConsent: oauthIssuer.production,
-        ...(rawApprovedScopes !== undefined ? { approvedScopes: rawApprovedScopes } : {}),
-        ...(rawMemoryScopes !== undefined
-          ? { allowedMemoryScopes: rawMemoryScopes as ConnectorMemoryScope[], explicitMemoryScopes: true }
-          : { explicitMemoryScopes: false }),
-      });
-
-      clearUpgradeConfirmCookie(res, txId, secureCookie);
-      if (consentNonce) {
-        clearConsentSessionCookie(res, txId, secureCookie);
-      }
-      return sendAuthorizedCodeResponse(req, res, oauthIssuer, verified, allowJson, true);
+      clearConsentSessionCookie(res, txId, secureCookie);
+      return sendAuthorizedCodeRedirect(req, res, oauthIssuer, verified);
     } catch (err) {
       if (
-        !allowJson &&
+        wasUpgradeConfirm &&
         err instanceof OAuthEnrollmentError &&
         err.status === 400 &&
         err.code === 'invalid_scope' &&
-        tryRenderConfirmInvalidScope(
+        tryRenderUpgradeInvalidScope(
           res,
           oauthIssuer,
           txId,
-          confirmToken,
           rawApprovedScopes,
           rawMemoryScopes,
           err,
@@ -449,63 +326,14 @@ function registerAuthorizeConfirmAndCancelRoutes(oauthRouter: Router, deps: OAut
         return;
       }
       if (
-        !allowJson &&
-        (err instanceof WalletConnectError || err instanceof OAuthEnrollmentError || err instanceof EntitlementError)
+        (decision === 'decline' || decision === 'cancel' || wasUpgradeConfirm) &&
+        (err instanceof WalletConnectError || err instanceof OAuthEnrollmentError || err instanceof EntitlementError) &&
+        err.status !== 403
       ) {
-        if (err.status !== 403) {
-          clearUpgradeConfirmCookie(res, txId, secureCookie);
-          if (consentNonce) {
-            clearConsentSessionCookie(res, txId, secureCookie);
-          }
-        }
-        return sendOAuthHtmlError(res, err.status, {
-          title: 'Permission update could not be completed',
-          message: err.message,
-        });
+        clearConsentSessionCookie(res, txId, secureCookie);
       }
-      next(err);
+      return handleVerifyError(req, res, next, { auth, oauthIssuer }, txId, err, consentCsrf || undefined);
     }
-  });
-
-  oauthRouter.post('/authorize/:transactionId/cancel', (req, res, next) => {
-    const wantsJson = http.browserWantsJson(req);
-    const allowJson = !oauthIssuer.production && wantsJson;
-    const txId = String(req.params.transactionId || '');
-    const secureCookie = isSecureCookieRequest(req, oauthIssuer.production);
-    const body = (req.body || {}) as Record<string, unknown>;
-    const confirmToken = String(body.confirm_token ?? body.confirmToken ?? '').trim();
-    const browserNonce = parseCookieHeader(req, OAUTH_UPGRADE_CONFIRM_COOKIE) ?? '';
-    const consentNonce = parseCookieHeader(req, OAUTH_CONSENT_SESSION_COOKIE) ?? '';
-    const consentCsrf = String(body.consent_csrf ?? body.consentCsrf ?? '').trim();
-    try {
-      http.checkMcpRateLimit(`authz-cancel:${req.ip || 'unknown'}`, 30);
-      if (oauthIssuer.production && req.query.format === 'json') {
-        return res.status(400).json({
-          error: 'invalid_request',
-          error_description: 'JSON consent mode is disabled in production.',
-        });
-      }
-      http.assertBrowserOrigin(req);
-    } catch (err) {
-      if (!allowJson && err instanceof OAuthEnrollmentError) {
-        return sendOAuthHtmlError(res, err.status, {
-          title: 'Permission update could not be declined',
-          message: err.message,
-        });
-      }
-      return next(err);
-    }
-    return handleDeclineConfirmation(
-      oauthIssuer,
-      res,
-      next,
-      txId,
-      confirmToken,
-      browserNonce,
-      allowJson,
-      secureCookie,
-      { browserNonce: consentNonce, csrfToken: consentCsrf, required: oauthIssuer.production },
-    );
   });
 }
 
@@ -514,5 +342,4 @@ export function mountOAuthBrowserAuthorizeRoutes(oauthRouter: Router, deps: OAut
   registerAuthorizeStatusRoute(oauthRouter, deps);
   registerAuthorizePopupRoutes(oauthRouter, deps);
   registerAuthorizeVerifyRoute(oauthRouter, deps);
-  registerAuthorizeConfirmAndCancelRoutes(oauthRouter, deps);
 }

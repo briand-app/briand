@@ -20,18 +20,6 @@ export interface TraceToolRun {
   usage?: TraceUsage;
 }
 
-export interface TraceAgentRun {
-  id: string;
-  role: string;
-  task: string;
-  status: 'running' | 'completed' | 'failed';
-  content?: string;
-  reasoningDetails?: unknown[];
-  usage?: TraceUsage;
-  durationMs?: number;
-  generationId?: string;
-}
-
 export interface TracePolicyAudit {
   version: string;
   model: string;
@@ -53,7 +41,6 @@ export interface InferenceRoundTrace {
   assistantText?: string;
   toolCalls: Array<{ id: string; name: string; arguments: string }>;
   toolRuns: TraceToolRun[];
-  subagents?: TraceAgentRun[];
 }
 
 export interface TraceErrorInfo {
@@ -76,7 +63,6 @@ export interface TurnPassTrace {
   rounds?: InferenceRoundTrace[];
   reasoningDetails?: unknown[];
   toolRuns?: TraceToolRun[];
-  subagents?: TraceAgentRun[];
   policy?: TracePolicyAudit;
   partialContent?: string;
   error?: TraceErrorInfo;
@@ -137,7 +123,6 @@ export interface AssistantTurnTrace {
   steps?: JobProgressStep[];
   reasoningDetails?: Array<Record<string, unknown> & { text?: string; summary?: string }>;
   toolRuns?: TraceToolRun[];
-  subagents?: TraceAgentRun[];
   rounds?: InferenceRoundTrace[];
   passes?: TurnPassTrace[];
   policy?: TracePolicyAudit;
@@ -244,16 +229,8 @@ export interface CaptureTrace {
   source: string;
   sourceId: string;
   status: 'completed' | 'waiting_permission' | 'waiting_review' | 'failed' | 'cancelled';
-  model?: string;
-  usage?: TraceUsage;
   durationMs?: number;
-  generationId?: string;
-  finishReason?: string;
-  reasoningDetails?: unknown[];
-  policy?: TracePolicyAudit;
-  rawOutput?: string;
   extractedCount?: number;
-  rejectedCandidates?: Array<{ module?: string; path?: string; reason: string }>;
   reviewIds?: string[];
   receiptIds?: string[];
   outcomes?: unknown[];
@@ -316,19 +293,6 @@ export interface MemoryDreamTrace {
   updatedAt?: string;
 }
 
-export interface TraceChunkRecord {
-  schemaVersion: 1;
-  traceId: string;
-  kind: 'trace.chunk';
-  parentTraceId: string;
-  conversationId?: string;
-  appId?: string;
-  partIndex: number;
-  totalParts: number;
-  payload: string;
-  createdAt: string;
-}
-
 export type AnyTraceRecord = (
   | AssistantTurnTrace
   | AppBuildTrace
@@ -338,8 +302,6 @@ export type AnyTraceRecord = (
   | MemoryDreamTrace
 ) & {
   id?: string;
-  chunked?: boolean;
-  chunkIds?: string[];
   pendingSync?: boolean;
 };
 
@@ -441,73 +403,4 @@ export function formatReasoningDetails(details: unknown, options?: { fallbackJso
     .filter(Boolean)
     .join('\n');
   return text || undefined;
-}
-
-/** Stitches `kind: 'trace.chunk'` overflow records back into full traces while preserving DWN record IDs. */
-export function reassembleTraceChunks(rows: readonly Record<string, unknown>[]): AnyTraceRecord[] {
-  const chunksByParent = new Map<
-    string,
-    Array<{ id?: string; partIndex: number; totalParts?: number; payload: string }>
-  >();
-  const parents: Record<string, unknown>[] = [];
-  for (const row of rows) {
-    if (!row || typeof row !== 'object') continue;
-    if (row.kind === 'trace.chunk' && typeof row.parentTraceId === 'string') {
-      if (typeof row.partIndex !== 'number' || !Number.isInteger(row.partIndex) || row.partIndex < 0) continue;
-      const list = chunksByParent.get(row.parentTraceId) ?? [];
-      list.push({
-        ...(typeof row.id === 'string' ? { id: row.id } : {}),
-        partIndex: row.partIndex,
-        ...(typeof row.totalParts === 'number' && Number.isInteger(row.totalParts) && row.totalParts > 0
-          ? { totalParts: row.totalParts }
-          : {}),
-        payload: typeof row.payload === 'string' ? row.payload : '',
-      });
-      chunksByParent.set(row.parentTraceId, list);
-    } else {
-      parents.push(row);
-    }
-  }
-  const output: AnyTraceRecord[] = [];
-  for (const row of parents) {
-    const allChunks =
-      row.chunked === true && typeof row.traceId === 'string' ? chunksByParent.get(row.traceId) : undefined;
-    if (allChunks?.length) {
-      const expectedIds = Array.isArray(row.chunkIds)
-        ? row.chunkIds.filter((id): id is string => typeof id === 'string')
-        : [];
-      const matched = expectedIds.length
-        ? allChunks.some(c => c.id && expectedIds.includes(c.id))
-          ? allChunks.filter(c => c.id && expectedIds.includes(c.id))
-          : allChunks.some(c => typeof c.id === 'string')
-            ? []
-            : allChunks
-        : allChunks;
-      const totals = new Set(matched.map(c => c.totalParts).filter((n): n is number => n !== undefined));
-      const expectedTotal = expectedIds.length || (totals.size === 1 ? [...totals][0]! : 0);
-      const byIndex = new Map<number, string>();
-      for (const c of matched) {
-        if (c.partIndex < expectedTotal && !byIndex.has(c.partIndex)) byIndex.set(c.partIndex, c.payload);
-      }
-      if (expectedTotal > 0 && byIndex.size === expectedTotal) {
-        try {
-          const parsed = JSON.parse(
-            Array.from({ length: expectedTotal }, (_, i) => byIndex.get(i)!).join(''),
-          ) as Record<string, unknown>;
-          output.push({
-            ...parsed,
-            ...(typeof row.id === 'string' ? { id: row.id } : {}),
-            ...(row.pendingSync === true ? { pendingSync: true } : {}),
-          } as AnyTraceRecord);
-          continue;
-        } catch {}
-      }
-    }
-    output.push({ ...row, kind: typeof row.kind === 'string' ? row.kind : 'assistant.turn' } as AnyTraceRecord);
-  }
-  return output.sort(
-    (a, b) =>
-      String(a.createdAt ?? '').localeCompare(String(b.createdAt ?? '')) ||
-      String(a.id ?? a.traceId ?? '').localeCompare(String(b.id ?? b.traceId ?? '')),
-  );
 }

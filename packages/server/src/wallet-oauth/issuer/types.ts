@@ -48,7 +48,6 @@ export interface LoadedIssuerKeyPair {
 export interface OAuthIssuerOptions {
   db?: DatabaseSync;
   dbPath?: string;
-  path?: string;
   sealer?: WorkloadKeySealer;
   masterKey?: string;
   production?: boolean;
@@ -61,7 +60,6 @@ export interface OAuthIssuerOptions {
   /** Access-token lifetime in seconds, tuned independently of the underlying wallet grant (no 30-day floor). */
   accessTokenTtlSeconds?: number;
   fetchImpl?: typeof fetch;
-  fetchFn?: typeof fetch;
   lookupImpl?: DnsLookupFn;
   issuerKeyPair?: {
     privateKey: CryptoKey;

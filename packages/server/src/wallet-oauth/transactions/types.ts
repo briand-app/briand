@@ -9,7 +9,6 @@ import type {
 import type { Jwk } from '@enbox/crypto';
 import type { DidDhtNetworkConfig, PortableDid } from '@enbox/dids';
 import type { DataEncodedRecordsWriteMessage } from '@enbox/dwn-sdk-js';
-import { canonicalJson as sharedCanonicalJson } from '@briand/shared/record-schema';
 
 export const CONNECT_VERIFICATION_ATTEMPTS = 5;
 export const CIPHER_VERSION_PREFIX = Buffer.from([0x01]);
@@ -90,7 +89,6 @@ export interface EncryptedTransactionPayload {
   expectedOwnerDid?: string;
   oauthBinding?: CanonicalOAuthBinding;
   browserConsentHash?: string;
-  fetchedByWallet: boolean;
   secrets?: {
     requestKeyB64u: string;
     requestJwe: string;
@@ -107,37 +105,8 @@ export interface EncryptedTransactionPayload {
     ownerDid: string;
     proofExpiresAt: number;
     verifiedSession: VerifiedWalletSession;
-    confirmTokenHash?: string;
+    pendingUpgradeConfirm?: boolean;
   };
-}
-
-function assertCanonicalJsonSafe(value: unknown, depth = 0): void {
-  if (depth > 32) {
-    throw new WalletConnectError('invalid-input', 400, 'JSON nesting depth exceeded.');
-  }
-  if (value === null || typeof value === 'string' || typeof value === 'boolean') return;
-  if (typeof value === 'number') {
-    if (!Number.isFinite(value)) {
-      throw new WalletConnectError('invalid-input', 400, 'Non-finite number in canonical JSON.');
-    }
-    return;
-  }
-  if (Array.isArray(value)) {
-    for (const item of value) assertCanonicalJsonSafe(item, depth + 1);
-    return;
-  }
-  if (typeof value === 'object') {
-    for (const item of Object.values(value as Record<string, unknown>)) {
-      if (item !== undefined) assertCanonicalJsonSafe(item, depth + 1);
-    }
-    return;
-  }
-  throw new WalletConnectError('invalid-input', 400, 'Unsupported JSON value.');
-}
-
-export function canonicalJson(value: unknown): string {
-  assertCanonicalJsonSafe(value);
-  return sharedCanonicalJson(value);
 }
 
 export function normalizeOAuthBinding(input: CanonicalOAuthBinding): CanonicalOAuthBinding {
@@ -153,17 +122,6 @@ export function normalizeOAuthBinding(input: CanonicalOAuthBinding): CanonicalOA
   };
 }
 
-export function hashUpgradeConfirmToken(
-  transactionId: string,
-  ownerDid: string,
-  browserNonce: string,
-  confirmToken: string,
-): Buffer {
-  return createHash('sha256')
-    .update(`enbox:wallet-upgrade-confirm:v1\0${transactionId}\0${ownerDid}\0${browserNonce}\0${confirmToken}`, 'utf8')
-    .digest();
-}
-
 export function hashBrowserConsentToken(transactionId: string, browserNonce: string, csrfToken: string): Buffer {
   return createHash('sha256')
     .update(`enbox:wallet-browser-consent:v1\0${transactionId}\0${browserNonce}\0${csrfToken}`, 'utf8')
@@ -175,8 +133,6 @@ export function toHttpsAudience(issuerUrl: string): string {
   if (parsed.protocol === 'https:') {
     return parsed.href.endsWith('/') && parsed.pathname === '/' ? parsed.origin : parsed.href.replace(/\/+$/, '');
   }
-  // @enbox/connect v0.1.29 requires authentication.audience to use https://.
-  // When running local dev/tests on http://127.0.0.1 or http://localhost, map to canonical https://enbox.id unless overridden.
   return 'https://enbox.id';
 }
 

@@ -7,20 +7,10 @@ import { join } from 'node:path';
 import test from 'node:test';
 import { MICROAPP_TEMPLATE_DIR } from '@briand/microapp-runtime';
 import { createDemoApplication } from '@briand/microapp-runtime/demo-application';
-import { deletePreviewRecord, writePreviewRecord } from '@briand/microapp-runtime/preview-records';
-import {
-  normalizeRecordForSchema,
-  prepareForwardCompatiblePatch,
-  validateBriandRefs,
-} from '@briand/microapp-runtime/record-normalize';
+import { normalizeRecordForSchema } from '@briand/microapp-runtime/record-normalize';
 import { AppStore as RuntimeAppStore } from '@briand/microapp-runtime/runtime';
 import { createObservedCollection, createSingletonCollection } from '@briand/microapp-runtime/runtime-collections';
-import {
-  buildTypedModulesMap,
-  clearDecodedSnapshots,
-  setRecordValidator,
-  validateRecordData,
-} from '@briand/microapp-runtime/runtime-modules';
+import { buildTypedModulesMap, setRecordValidator, validateRecordData } from '@briand/microapp-runtime/runtime-modules';
 import { buildAppStoreDefinition } from '@briand/microapp-runtime/runtime-store';
 import type { AppBuildPackage } from '@briand/shared/app-artifacts';
 import {
@@ -998,14 +988,14 @@ test('MicroAppArtifactStore enforces affirmative complete verification on remote
   }
 });
 
-test('Step 7 (Topics 6B, 8, 9): CID fixtures, cross-module RecordReference joins, upgraded normalization, forward-compatible patch, and briand-ref integrity', async () => {
+test('Step 7: CID fixtures, explicit RecordReference CIDs, upgraded normalization, and demo CRUD mutations', async () => {
   const dir = await mkdtemp(join(tmpdir(), 'briand-step7-'));
   const store = new MicroAppArtifactStore({
     rootDir: join(dir, 'artifacts'),
     useBwrap: false,
   });
   try {
-    // 1. CID-format demo recordIds, hierarchical contextIds, dataCids, and cross-module RecordReference joins.
+    // 1. CID-format demo recordIds, hierarchical contextIds, dataCids, and explicit RecordReference CID patching.
     const goals = findModule('goals')!.bundle;
     const bookmarks = findModule('bookmarks')!.bundle;
     const input = sampleAppPackage();
@@ -1018,7 +1008,7 @@ test('Step 7 (Topics 6B, 8, 9): CID fixtures, cross-module RecordReference joins
         module: goals.definition.module,
         fingerprint: createHash('sha256').update(moduleFingerprintSource(goals)).digest('hex'),
         paths: ['goal', 'goal/progress'],
-        permissions: ['read', 'write'],
+        permissions: ['read', 'write', 'delete'],
       },
       {
         module: bookmarks.definition.module,
@@ -1034,7 +1024,6 @@ test('Step 7 (Topics 6B, 8, 9): CID fixtures, cross-module RecordReference joins
     );
     const goalRows = fixtures[`${goals.definition.module}#goal`];
     const progressRows = fixtures[`${goals.definition.module}#goal/progress`];
-    const bookmarkRows = fixtures[`${bookmarks.definition.module}#bookmark`];
     const folderEntryRows = fixtures[`${bookmarks.definition.module}#folder/entry`];
 
     assert.equal(goalRows.length, 3);
@@ -1045,20 +1034,7 @@ test('Step 7 (Topics 6B, 8, 9): CID fixtures, cross-module RecordReference joins
       assert.match(progressRows[i].id, SYNTHETIC_CID_RE);
       assert.equal(progressRows[i].parentContextId, goalRows[i].contextId);
       assert.equal(progressRows[i].contextId, `${goalRows[i].id}/${progressRows[i].id}`);
-      // Cross-module join: goals#goal.resources points to the exact emitted bookmark row CID + contextId.
-      assert.deepEqual(goalRows[i].data.resources, [
-        {
-          recordId: bookmarkRows[i].id,
-          moduleUri: bookmarks.definition.module,
-          modulePath: 'bookmark',
-          contextId: bookmarkRows[i].contextId,
-        },
-      ]);
-      // Intra-module join: bookmarks#folder/entry.bookmark replaces placeholder "example-record" with real bookmark CID.
-      assert.equal(folderEntryRows[i].data.bookmark.recordId, bookmarkRows[i].id);
-      assert.equal(folderEntryRows[i].data.bookmark.moduleUri, bookmarks.definition.module);
-      assert.equal(folderEntryRows[i].data.bookmark.modulePath, 'bookmark');
-      assert.equal(folderEntryRows[i].data.bookmark.contextId, bookmarkRows[i].contextId);
+      assert.match(folderEntryRows[i].data.bookmark.recordId, SYNTHETIC_CID_RE);
     }
 
     // 2. Upgraded normalizeRecordForSchema: $ref, empty optional {} and null pruning, and user-statement source default.
@@ -1122,89 +1098,34 @@ test('Step 7 (Topics 6B, 8, 9): CID fixtures, cross-module RecordReference joins
     );
     assert.deepEqual(normalizedWithBudget.budget, { amount: 450.5, currency: 'USD' });
 
-    // 3. Forward-compatible patch preserves untouched unknown fields added by additive in-place module upgrades.
-    const existingLive = {
-      title: 'Trip',
-      notes: 'Old note',
-      priority: 'high', // Added in a newer additive schema revision unknown to this app.
-      source: { kind: 'user-statement', observedAt: '2026-07-01T12:00:00.000Z' },
-    };
-    const patched = prepareForwardCompatiblePatch(existingLive, { notes: 'Updated note' }, schemaWithRefs, undefined, {
-      mode: 'merge',
-      nowIso: '2026-07-02T12:00:00.000Z',
+    // 3. Demo AppStore mutations generate valid base32lower CIDv1 IDs and delete target rows.
+    setRecordValidator(() => ({ valid: true, errors: [] }));
+    const demoApp = createDemoApplication({
+      manifest: input.manifest,
+      modules: input.modules as any,
+      fixtures: structuredClone(fixtures),
+      demo: true,
+      demoSplash: false,
     });
-    assert.equal('priority' in patched.toValidate, false);
-    assert.equal(patched.toWrite.priority, 'high');
-    assert.equal(patched.toWrite.notes, 'Updated note');
-    assert.equal(patched.toWrite.title, 'Trip');
-    // Brand-new hallucinated field stays in toValidate so strict schema validation rejects it.
-    const invalidPatch = prepareForwardCompatiblePatch(existingLive, { bogusField: 123 }, schemaWithRefs, undefined, {
-      mode: 'merge',
-    });
-    assert.equal(invalidPatch.toValidate.bogusField, 123);
-
-    // 4. Live/demo briand-ref integrity validation catches dangling foreign keys & self-references.
-    const refSchema = {
-      type: 'object',
-      properties: {
-        entryId: { type: 'string' },
-        categoryId: { type: 'string', $comment: 'briand-ref:category.categoryId' },
-        parentEntryId: { type: 'string', $comment: 'briand-ref:entry.entryId' },
-      },
-    };
-    const lookup = async (targetType: string, targetField: string) => {
-      if (targetType === 'category' && targetField === 'categoryId') return new Set(['cat-1', 'cat-2']);
-      if (targetType === 'entry' && targetField === 'entryId') return new Set(['ent-1']);
-      return new Set<string>();
-    };
-    await validateBriandRefs(
-      { entryId: 'ent-2', categoryId: 'cat-1', parentEntryId: 'ent-1' },
-      refSchema,
-      lookup,
-      undefined,
-      'entry',
-    );
-    await assert.rejects(
-      validateBriandRefs({ entryId: 'ent-2', categoryId: 'cat-missing' }, refSchema, lookup, undefined, 'entry'),
-      /category\.categoryId "cat-missing" was not found/,
-    );
-    await assert.rejects(
-      validateBriandRefs(
-        { entryId: 'ent-1', categoryId: 'cat-1', parentEntryId: 'ent-1' },
-        refSchema,
-        lookup,
-        undefined,
-        'entry',
-      ),
-      /cannot reference this record itself/,
-    );
-
-    // 5. Preview mutations generate valid base32lower CIDv1 IDs and delete target preview rows.
-    const demoStore: Record<string, any[]> = structuredClone(fixtures);
-    const created = writePreviewRecord(
-      demoStore,
-      'records.create',
-      { path: 'goal', immutable: false },
-      { module: goals.definition.module, path: 'goal', data: { name: 'Learn Rust', state: 'active' } },
-    );
-    assert.match(created.recordId, SYNTHETIC_CID_RE);
-    const createdChild = writePreviewRecord(
-      demoStore,
-      'records.create',
-      { path: 'goal/progress', parentPath: 'goal', immutable: false },
-      {
-        module: goals.definition.module,
-        path: 'goal/progress',
-        parentContextId: created.contextId,
-        data: { recordedAt: '2026-07-01T12:00:00Z' },
-      },
-    );
-    assert.match(createdChild.recordId, SYNTHETIC_CID_RE);
-    deletePreviewRecord(demoStore, goals.definition.module, { path: 'goal', immutable: false }, created.recordId);
-    assert.equal(
-      demoStore[`${goals.definition.module}#goal`].some(r => r.id === created.recordId),
-      false,
-    );
+    try {
+      const demoStore = demoApp.store(RuntimeAppStore);
+      const goalCol = demoStore.collection(goals.definition.module, 'goal');
+      const progressFam = demoStore.collection(goals.definition.module, 'goal/progress');
+      const created = await goalCol.create.run({ name: 'Learn Rust', state: 'active' });
+      assert.match(created.id, SYNTHETIC_CID_RE);
+      const createdChild = await progressFam.within(created.contextId).create.run({
+        recordedAt: '2026-07-01T12:00:00Z',
+      });
+      assert.match(createdChild.id, SYNTHETIC_CID_RE);
+      await goalCol.delete.run(created.id);
+      assert.equal(
+        goalCol.getSnapshot().records.some(r => r.record.id === created.id),
+        false,
+      );
+    } finally {
+      setRecordValidator(undefined);
+      await demoApp.dispose();
+    }
   } finally {
     await rm(dir, { recursive: true, force: true });
   }
@@ -1675,91 +1596,6 @@ test('build.mjs closes static external-host consent bypasses (XHR, sendBeacon, b
   }
 });
 
-test('prepareForwardCompatiblePatch strips deep-equal non-primitive and nested additive unknown fields under replace mode while keeping new typos', () => {
-  const schema = {
-    type: 'object',
-    required: ['title'],
-    additionalProperties: false,
-    properties: {
-      title: { type: 'string' },
-      location: {
-        type: 'object',
-        additionalProperties: false,
-        properties: {
-          name: { type: 'string' },
-        },
-      },
-    },
-  };
-
-  const prior = {
-    title: 'Original',
-    // Top-level non-primitive unknown fields added by a newer additive schema version
-    futureMeta: { version: 2, flags: ['vip', 'synced'], nested: { score: 9 } },
-    futureTags: [
-      { id: 't1', label: 'alpha' },
-      { id: 't2', label: 'beta' },
-    ],
-    // Known nested object containing nested unknown primitive + object/array fields
-    location: {
-      name: 'Hall A',
-      futureVenueId: 'venue-42',
-      futureCoords: { lat: 25.77, lng: -80.19, tags: ['indoor'] },
-    },
-  };
-
-  // Simulate live codec snapshot where `existing` is structuredClone(prior) and app spreads `...record.data`
-  const clonedPrior = structuredClone(prior);
-  const userReplacement = {
-    ...structuredClone(prior),
-    title: 'Updated Title',
-    location: {
-      ...structuredClone(prior.location),
-      name: 'Hall B',
-    },
-  };
-
-  const prepared = prepareForwardCompatiblePatch(clonedPrior, userReplacement, schema, undefined, { mode: 'replace' });
-  // toValidate must contain ONLY known fields at top-level and nested depths
-  assert.deepEqual(prepared.toValidate, {
-    title: 'Updated Title',
-    location: { name: 'Hall B' },
-  });
-  // toWrite must preserve ALL untouched additive unknown fields at every depth
-  assert.deepEqual(prepared.toWrite, {
-    title: 'Updated Title',
-    futureMeta: { version: 2, flags: ['vip', 'synced'], nested: { score: 9 } },
-    futureTags: [
-      { id: 't1', label: 'alpha' },
-      { id: 't2', label: 'beta' },
-    ],
-    location: {
-      name: 'Hall B',
-      futureVenueId: 'venue-42',
-      futureCoords: { lat: 25.77, lng: -80.19, tags: ['indoor'] },
-    },
-  });
-
-  // Brand-new hallucinated unknown fields (top-level or nested) or mutated unknown fields stay in toValidate for Ajv to reject
-  const mutatedReplacement = {
-    ...structuredClone(prior),
-    brandNewTypo: 'nope',
-    futureMeta: { version: 999, flags: ['changed'], nested: { score: 0 } },
-    location: {
-      ...structuredClone(prior.location),
-      hallucinatedNested: true,
-    },
-  };
-  const rejected = prepareForwardCompatiblePatch(clonedPrior, mutatedReplacement, schema, undefined, {
-    mode: 'replace',
-  });
-  assert.equal(rejected.toValidate.brandNewTypo, 'nope');
-  assert.deepEqual(rejected.toValidate.futureMeta, { version: 999, flags: ['changed'], nested: { score: 0 } });
-  assert.equal((rejected.toValidate.location as Record<string, unknown>).hallucinatedNested, true);
-  // Untouched nested unknown fields from prior are still stripped
-  assert.equal('futureVenueId' in (rejected.toValidate.location as Record<string, unknown>), false);
-});
-
 test('AppStore.module(uri) never exposes .native(), blocks unbound paths, and runtime-modules fails closed on missing write binding or schema', async () => {
   const bundle = WATCHLISTS_BUNDLE;
   const paths = protocolPaths(bundle);
@@ -1795,7 +1631,7 @@ test('AppStore.module(uri) never exposes .native(), blocks unbound paths, and ru
   };
 
   // 1. Live AppStore.module(uri): no .native(), blocks unbound module/path, enforces permissions on .collection().
-  const typedModules = buildTypedModulesMap(boot, () => undefined);
+  const typedModules = buildTypedModulesMap(boot);
   const storeDef = buildAppStoreDefinition(boot, typedModules);
   const factorySym = Object.getOwnPropertySymbols(storeDef).find(s => s.description === 'storeFactory');
   assert.ok(factorySym, 'defineStore must expose internal storeFactory symbol');
@@ -1854,7 +1690,7 @@ test('AppStore.module(uri) never exposes .native(), blocks unbound paths, and ru
     },
     modules: [{ ...boot.modules[0]!, schemas: {} }],
   };
-  const missingSchemaTyped = buildTypedModulesMap(missingSchemaBoot, () => undefined).get(WATCHLISTS_URI) as any;
+  const missingSchemaTyped = buildTypedModulesMap(missingSchemaBoot).get(WATCHLISTS_URI) as any;
   await assert.rejects(
     () => missingSchemaTyped.codecs.watchlist.encode({ name: 'Tech' }, { modulePath: 'watchlist' }),
     /schema is unavailable/,
@@ -1905,15 +1741,11 @@ test('PR #41 regressions: in-bundle validator, snapshot cap, lazy watch, singlet
     assert.equal(calls, 2);
     failNext = true;
     assert.throws(() => validateRecordData('https://example.test/m', 'item', { n: 3 }), /bad field/);
-    const c = (buildTypedModulesMap(boot, () => undefined).get(WATCHLISTS_URI) as any).codecs.watchlist;
-    const ctx = (recordId: string) => ({ modulePath: 'watchlist', recordId });
-    for (let i = 0; i < 2005; i++)
-      await c.decode({ json: async () => ({ name: `w${i}`, x: `k${i}` }) }, 'application/json', ctx(`r${i}`));
-    const enc = async (id: string) => JSON.parse(await (await c.encode({ name: id }, ctx(id))).data.text()).x;
-    assert.deepEqual(
-      [await enc('r0'), await enc('r2004'), (clearDecodedSnapshots(), await enc('r2004'))],
-      [undefined, 'k2004', undefined],
+    const c = (buildTypedModulesMap(boot).get(WATCHLISTS_URI) as any).codecs.watchlist;
+    const encoded = JSON.parse(
+      await (await c.encode({ name: 'Tech', description: '' }, { modulePath: 'watchlist' })).data.text(),
     );
+    assert.deepEqual(encoded, { name: 'Tech' });
   } finally {
     setRecordValidator(undefined);
   }

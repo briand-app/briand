@@ -1,4 +1,3 @@
-import { randomBytes } from 'node:crypto';
 import type { ConnectRequest } from '@enbox/connect';
 import type { Jwk } from '@enbox/crypto';
 import type { WalletTransactionStore } from '../wallet-transactions.js';
@@ -6,17 +5,12 @@ import { verifyConnectResponsePayload } from './grants.js';
 import {
   activeResponseBinding,
   CONNECT_VERIFICATION_ATTEMPTS,
-  hashUpgradeConfirmToken,
   WalletConnectError,
   type CanonicalOAuthBinding,
   type EncryptedTransactionPayload,
   type VerifiedWalletSession,
 } from './types.js';
 
-/**
- * Durably reserves 1 of 5 verification attempts in SQLite BEFORE async JWE decryption.
- * Does NOT consume an attempt when `status === 'awaiting_wallet'` (409 `connect-response-pending`).
- */
 function reserveConnectVerification(
   txDb: WalletTransactionStore,
   input: { transactionId: string; expectedOAuthBinding?: CanonicalOAuthBinding },
@@ -30,9 +24,10 @@ function reserveConnectVerification(
   walletEpk?: Jwk;
 } {
   return txDb.runTransaction((decisionTime, markExpired) => {
-    const { row, status } = txDb.loadActiveTx(input.transactionId, decisionTime, markExpired);
+    const { row, status } = txDb.loadActiveTx(input.transactionId, decisionTime, markExpired, {
+      expectedOAuthBinding: input.expectedOAuthBinding,
+    });
     const attemptCount = Number(row.attempt_count);
-
     if (status === 'failed' || attemptCount >= CONNECT_VERIFICATION_ATTEMPTS) {
       throw new WalletConnectError(
         'verification-attempts-exhausted',
@@ -40,7 +35,6 @@ function reserveConnectVerification(
         'Maximum verification attempts (5) exhausted.',
       );
     }
-
     if (status === 'awaiting_wallet') {
       throw new WalletConnectError(
         'connect-response-pending',
@@ -48,21 +42,16 @@ function reserveConnectVerification(
         'Wallet has not submitted a callback response yet.',
       );
     }
-
     if (status !== 'callback_received') {
       throw new WalletConnectError('transaction-not-active', 410, `Transaction is already ${status}.`);
     }
-
-    txDb.assertOAuthBinding(row, input.expectedOAuthBinding);
 
     const payload = txDb.decryptPayload(input.transactionId, row.encrypted_payload as Uint8Array | null);
     if (!payload.secrets?.responseJwe || !payload.secrets?.responsePrivateKey) {
       throw new WalletConnectError('integrity-failed', 500, 'Missing callback ciphertext.');
     }
     const binding = activeResponseBinding(payload);
-    if (!binding) {
-      throw new WalletConnectError('handshake-required', 409, 'Wallet handshake key is missing.');
-    }
+    if (!binding) throw new WalletConnectError('handshake-required', 409, 'Wallet handshake key is missing.');
 
     const nextAttempt = attemptCount + 1;
     txDb.db
@@ -79,35 +68,6 @@ function reserveConnectVerification(
       walletEpk: binding.handshakeKey,
     };
   });
-}
-
-/**
- * Returns the cached verified `ownerDid` for a transaction paused in
- * `wallet_verified_pending_consent`, without repeating callback decryption or DID resolution.
- */
-export function getCachedVerifiedOwnerDid(txDb: WalletTransactionStore, transactionId: string): string | undefined {
-  try {
-    return txDb.runTransaction((decisionTime, markExpired) => {
-      const row = txDb.db
-        .prepare(`SELECT status, expires_at, encrypted_payload FROM wallet_transactions WHERE transaction_id = ?`)
-        .get(transactionId) as { status: string; expires_at: number; encrypted_payload: Uint8Array | null } | undefined;
-      if (!row || row.status !== 'wallet_verified_pending_consent' || !row.encrypted_payload) {
-        return undefined;
-      }
-      if (Number(row.expires_at) <= decisionTime) {
-        markExpired(transactionId);
-        return undefined;
-      }
-      const payload = txDb.decryptPayload(transactionId, row.encrypted_payload);
-      if (!payload.verifiedCallback || payload.verifiedCallback.proofExpiresAt * 1000 <= decisionTime) {
-        markExpired(transactionId);
-        return undefined;
-      }
-      return payload.verifiedCallback.ownerDid;
-    });
-  } catch {
-    return undefined;
-  }
 }
 
 function readCachedVerifiedCallback(
@@ -130,7 +90,7 @@ function readCachedVerifiedCallback(
     session: payload.verifiedCallback.verifiedSession,
     ...(payload.oauthBinding ? { oauthBinding: payload.oauthBinding } : {}),
     alreadyVerified: true,
-    hasConfirmationChallenge: Boolean(payload.verifiedCallback.confirmTokenHash),
+    pendingUpgradeConfirm: Boolean(payload.verifiedCallback.pendingUpgradeConfirm),
   };
 }
 
@@ -138,12 +98,6 @@ type VerifiedWalletCallbackResult = ReturnType<typeof readCachedVerifiedCallback
 
 const inflightVerifications = new WeakMap<WalletTransactionStore, Map<string, Promise<VerifiedWalletCallbackResult>>>();
 
-/**
- * Verifies the wallet callback once, purges transport secrets, and transitions
- * `callback_received -> wallet_verified_pending_consent` without mutating grants
- * or issuing an OAuth code. Reuses cached verified state on subsequent calls and
- * coalesces concurrent in-flight verifications per transaction ID.
- */
 export async function verifyWalletCallbackOnce(
   txDb: WalletTransactionStore,
   input: { transactionId: string; expectedOAuthBinding?: CanonicalOAuthBinding },
@@ -236,7 +190,7 @@ export async function verifyWalletCallbackOnce(
         session: verifiedSession,
         ...(verifiedPayload.oauthBinding ? { oauthBinding: verifiedPayload.oauthBinding } : {}),
         alreadyVerified: false,
-        hasConfirmationChallenge: false,
+        pendingUpgradeConfirm: false,
       };
     });
   })().finally(() => {
@@ -246,47 +200,21 @@ export async function verifyWalletCallbackOnce(
   return pending;
 }
 
-/**
- * Issues a single-use confirmation token bound to the pending transaction, verified
- * owner DID, and initiating browser nonce (`HttpOnly; SameSite=Lax` cookie).
- * Persists only the SHA-256 hash while keeping status at `wallet_verified_pending_consent`.
- */
-export function issueUpgradeConfirmationChallenge(
+/** Marks a verified pending transaction as awaiting explicit step-2 upgrade confirmation. */
+export function markUpgradeConfirmationPending(
   txDb: WalletTransactionStore,
-  input: {
-    transactionId: string;
-    expectedOAuthBinding?: CanonicalOAuthBinding;
-  },
-): {
-  confirmToken: string;
-  browserNonce: string;
-  ownerDid: string;
-  session: VerifiedWalletSession;
-  oauthBinding?: CanonicalOAuthBinding;
-} {
-  return txDb.runTransaction((decisionTime, markExpired) => {
+  input: { transactionId: string; expectedOAuthBinding?: CanonicalOAuthBinding },
+): void {
+  txDb.runTransaction((decisionTime, markExpired) => {
     const { payload, verifiedCallback } = txDb.loadPendingVerifiedTx(input.transactionId, decisionTime, markExpired, {
       expectedOAuthBinding: input.expectedOAuthBinding,
-      statusMessage: 'Transaction cannot issue a confirmation challenge in its current state.',
+      statusMessage: 'Transaction cannot pause for upgrade confirmation in its current state.',
     });
-
-    const confirmToken = randomBytes(32).toString('base64url');
-    const browserNonce = randomBytes(32).toString('base64url');
-    const confirmTokenHash = hashUpgradeConfirmToken(
-      input.transactionId,
-      verifiedCallback.ownerDid,
-      browserNonce,
-      confirmToken,
-    ).toString('hex');
-
+    if (verifiedCallback.pendingUpgradeConfirm) return;
     const nextPayload: EncryptedTransactionPayload = {
       ...payload,
-      verifiedCallback: {
-        ...verifiedCallback,
-        confirmTokenHash,
-      },
+      verifiedCallback: { ...verifiedCallback, pendingUpgradeConfirm: true },
     };
-
     txDb.db
       .prepare(
         `UPDATE wallet_transactions
@@ -294,36 +222,13 @@ export function issueUpgradeConfirmationChallenge(
          WHERE transaction_id = ? AND status = 'wallet_verified_pending_consent'`,
       )
       .run(txDb.encryptPayload(input.transactionId, nextPayload), decisionTime, input.transactionId);
-
-    return {
-      confirmToken,
-      browserNonce,
-      ownerDid: verifiedCallback.ownerDid,
-      session: verifiedCallback.verifiedSession,
-      ...(payload.oauthBinding ? { oauthBinding: payload.oauthBinding } : {}),
-    };
   });
 }
 
-/**
- * Validates the browser consent session cookie + CSRF token for an active transaction
- * without mutating state. When `required` is true (production) or the transaction carries
- * a `browserConsentHash` (any HTML `/oauth/authorize` session), a valid cookie + CSRF token
- * is mandatory.
- */
 export function assertBrowserConsentSession(
   txDb: WalletTransactionStore,
-  input: {
-    transactionId: string;
-    browserNonce?: string;
-    csrfToken?: string;
-    required: boolean;
-  },
-): {
-  verified: boolean;
-  oauthBinding?: CanonicalOAuthBinding;
-  ownerDid?: string;
-} {
+  input: { transactionId: string; browserNonce?: string; csrfToken?: string; required: boolean },
+): { verified: boolean; oauthBinding?: CanonicalOAuthBinding; ownerDid?: string } {
   return txDb.runTransaction((decisionTime, markExpired) => {
     const { row, status } = txDb.loadActiveTx(input.transactionId, decisionTime, markExpired);
     if (
@@ -349,23 +254,20 @@ export function assertBrowserConsentSession(
   });
 }
 
-/**
- * Atomically validates confirmation binding (when required or when a challenge hash exists),
- * browser consent session binding (when required or present), transitions
- * `wallet_verified_pending_consent -> completed`, purges `encrypted_payload`,
- * and returns the verified session. Concurrent submissions can succeed at most once.
- */
 export function consumeVerifiedTransaction(
   txDb: WalletTransactionStore,
   input: {
     transactionId: string;
     expectedOAuthBinding?: CanonicalOAuthBinding;
-    confirmToken?: string;
-    browserNonce?: string;
     requireConfirmation: boolean;
     browserConsentNonce?: string;
     browserConsentCsrf?: string;
     requireBrowserConsent?: boolean;
+    beforeConsume?: (ctx: {
+      ownerDid: string;
+      oauthBinding?: CanonicalOAuthBinding;
+      interactiveConsentVerified: boolean;
+    }) => void;
   },
 ): {
   session: VerifiedWalletSession;
@@ -376,7 +278,6 @@ export function consumeVerifiedTransaction(
     const { payload, verifiedCallback } = txDb.loadPendingVerifiedTx(input.transactionId, decisionTime, markExpired, {
       expectedOAuthBinding: input.expectedOAuthBinding,
     });
-
     const interactiveConsentVerified = txDb.assertBrowserConsentBinding(
       input.transactionId,
       payload,
@@ -384,10 +285,17 @@ export function consumeVerifiedTransaction(
       input.browserConsentNonce,
       Boolean(input.requireBrowserConsent),
     );
-
-    if (input.requireConfirmation || Boolean(verifiedCallback.confirmTokenHash)) {
-      txDb.assertUpgradeConfirmBinding(input.transactionId, verifiedCallback, input.confirmToken, input.browserNonce);
+    if (input.requireConfirmation && !verifiedCallback.pendingUpgradeConfirm) {
+      throw new WalletConnectError('confirm-mismatch', 403, 'Upgrade confirmation is not pending for this session.');
     }
+    if (!input.requireConfirmation && verifiedCallback.pendingUpgradeConfirm) {
+      throw new WalletConnectError('confirm-mismatch', 403, 'Explicit upgrade confirmation is required.');
+    }
+    input.beforeConsume?.({
+      ownerDid: verifiedCallback.ownerDid,
+      oauthBinding: payload.oauthBinding,
+      interactiveConsentVerified,
+    });
 
     const updateResult = txDb.db
       .prepare(
@@ -408,24 +316,17 @@ export function consumeVerifiedTransaction(
   });
 }
 
-/**
- * Declines a pending verified confirmation after validating its single-use token,
- * browser nonce cookie, and browser consent session binding, purging confirmation
- * material and leaving prior grants intact.
- */
 export function declinePendingConfirmation(
   txDb: WalletTransactionStore,
   input: {
     transactionId: string;
-    confirmToken: string;
-    browserNonce: string;
     browserConsentNonce?: string;
     browserConsentCsrf?: string;
     requireBrowserConsent?: boolean;
   },
 ): void {
   txDb.runTransaction((decisionTime, markExpired) => {
-    const { payload, verifiedCallback } = txDb.loadPendingVerifiedTx(input.transactionId, decisionTime, markExpired, {
+    const { payload } = txDb.loadPendingVerifiedTx(input.transactionId, decisionTime, markExpired, {
       checkProofExpiry: false,
     });
     txDb.assertBrowserConsentBinding(
@@ -435,7 +336,6 @@ export function declinePendingConfirmation(
       input.browserConsentNonce,
       Boolean(input.requireBrowserConsent),
     );
-    txDb.assertUpgradeConfirmBinding(input.transactionId, verifiedCallback, input.confirmToken, input.browserNonce);
     txDb.db
       .prepare(
         `UPDATE wallet_transactions

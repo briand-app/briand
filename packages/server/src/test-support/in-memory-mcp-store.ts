@@ -1,20 +1,9 @@
 import { randomBytes } from 'node:crypto';
-import { type MemoryRecord, scrubSecretFields } from '@briand/shared/memory';
+import type { MemoryRecord } from '@briand/shared/memory';
 import type { McpConnectedProfile } from '@briand/shared/profile-identity';
-import {
-  compareRecordsByTemporalSort,
-  extractRecordTimestampMs,
-  matchesTemporalWindow,
-  parseTemporalBound,
-  type RecordSortOrder,
-} from '@briand/shared/record-temporal';
-import { matchesSearchQuery } from '@briand/shared/search-match';
-import { isCrdtDeltaPath } from '../mcp/record-cursor.js';
 import {
   computeSearchHandle,
   type McpModuleRecord,
-  type McpModuleRecordPageResult,
-  type McpModuleRecordPageState,
   type McpSessionRecord,
   type McpSessionsPageResult,
   type McpSessionsPageState,
@@ -127,74 +116,6 @@ export class InMemoryMcpStore implements MemoryMcpDataStore {
       coverage: hasMore ? 'partial' : 'complete',
       ...(hasMore ? { nextState: { providerCursor: nextOffset, overflow: [] } } : {}),
     };
-  }
-
-  async queryLiveModuleRecordsPage(input: {
-    protocol: string;
-    path: string;
-    parentContextId?: string;
-    query?: string;
-    since?: string;
-    until?: string;
-    sort?: RecordSortOrder;
-    limit: number;
-    state?: McpModuleRecordPageState;
-    maxScanRows?: number;
-    signal?: AbortSignal;
-  }): Promise<McpModuleRecordPageResult> {
-    const limit = Math.max(1, Math.min(50, Math.floor(input.limit || 25)));
-    const allAtPath = this.moduleRecords.filter(
-      r =>
-        r.protocol === input.protocol &&
-        !isCrdtDeltaPath(input.protocol, r.path) &&
-        (input.path === '*'
-          ? !r.path.includes('/')
-          : r.path === input.path || r.path === input.path.replace(/s$/i, '')) &&
-        (!input.parentContextId || r.parentContextId === input.parentContextId),
-    );
-    const sinceBound = parseTemporalBound(input.since, 'start');
-    const untilBound = parseTemporalBound(input.until, 'end');
-    const sinceMs = sinceBound.ok ? sinceBound.ms : undefined;
-    const untilMs = untilBound.ok ? untilBound.ms : undefined;
-    const normalizedQuery = input.query && input.query !== '*' ? input.query.trim().toLowerCase() : '';
-    const matched = allAtPath.filter(r => {
-      const scrubbed = scrubSecretFields(r.data);
-      if (normalizedQuery && !matchesSearchQuery(normalizedQuery, [r.path, JSON.stringify(scrubbed)])) {
-        return false;
-      }
-      return matchesTemporalWindow(extractRecordTimestampMs(scrubbed, r.updatedAt), sinceMs, untilMs);
-    });
-    if (input.sort === 'recent' || input.sort === 'oldest') {
-      matched.sort((a, b) => compareRecordsByTemporalSort(a, b, input.sort!));
-    }
-    const offset = typeof input.state?.providerCursor === 'number' ? input.state.providerCursor : 0;
-    const slice = matched.slice(offset, offset + limit);
-    const nextOffset = offset + slice.length;
-    const hasMore = nextOffset < matched.length;
-    return {
-      records: structuredClone(slice),
-      hasMore,
-      coverage: hasMore ? 'partial' : 'complete',
-      scannedCount: allAtPath.length,
-      ...(hasMore ? { nextState: { pathIndex: 0, providerCursor: nextOffset, overflow: [] } } : {}),
-    };
-  }
-
-  async getLiveModuleRecord(
-    protocol: string,
-    path: string,
-    recordId: string,
-    parentContextId?: string,
-  ): Promise<McpModuleRecord | undefined> {
-    const found = this.moduleRecords.find(
-      r =>
-        r.protocol === protocol &&
-        !isCrdtDeltaPath(protocol, r.path) &&
-        (path === '*' || r.path === path || r.path === path.replace(/s$/i, '')) &&
-        r.id === recordId &&
-        (!parentContextId || r.parentContextId === parentContextId),
-    );
-    return found ? structuredClone(found) : undefined;
   }
 
   putSearchHandle(input: { ownerDid: string; connectorEntryId: string; target: SearchRecordHandleTarget }): string {

@@ -10,6 +10,32 @@ export interface OpenSecureSqliteOptions {
   busyTimeoutMs?: number;
 }
 
+const activeSqliteTxDbs = new WeakSet<DatabaseSync>();
+
+export function runSqliteTx<T>(db: DatabaseSync, fn: () => T, dbPath?: string): T {
+  if (activeSqliteTxDbs.has(db)) return fn();
+  db.exec('BEGIN IMMEDIATE');
+  activeSqliteTxDbs.add(db);
+  try {
+    const value = fn();
+    if (value && typeof (value as { then?: unknown }).then === 'function') {
+      throw new Error('Async callback is forbidden inside synchronous SQLite transaction.');
+    }
+    if (dbPath) secureSqliteFiles(dbPath);
+    db.exec('COMMIT');
+    return value;
+  } catch (error) {
+    try {
+      db.exec('ROLLBACK');
+    } catch {
+      /* already rolled back */
+    }
+    throw error;
+  } finally {
+    activeSqliteTxDbs.delete(db);
+  }
+}
+
 export function secureSqliteFiles(dbPath: string): void {
   if (!dbPath || dbPath === ':memory:') return;
   for (const suffix of ['', '-wal', '-shm']) {

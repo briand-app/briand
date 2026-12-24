@@ -35,15 +35,15 @@ async function readStream(stream: ReadableStream<Uint8Array>): Promise<Buffer> {
   return Buffer.concat(out);
 }
 
-test('resolveTtsVoiceCatalog resolves model-specific open-weight catalogs and custom overrides', () => {
+test('resolveTtsVoiceCatalog resolves Voxtral catalog and custom overrides', () => {
   const voxtral = resolveTtsVoiceCatalog(DEFAULT_TTS_MODEL);
   assert.equal(voxtral.defaultVoice, DEFAULT_TTS_VOICE);
   assert.equal(voxtral.enforceCatalog, true);
   assert.ok(voxtral.voices.some(v => v.id === 'gb_jane_neutral'));
 
-  const kokoro = resolveTtsVoiceCatalog('hexgrad/kokoro-82m', 'bm_george');
-  assert.equal(kokoro.defaultVoice, 'bm_george');
-  assert.ok(kokoro.voices.some(v => v.id === 'af_heart'));
+  const voxtralCustom = resolveTtsVoiceCatalog(DEFAULT_TTS_MODEL, 'gb_jane_neutral');
+  assert.equal(voxtralCustom.defaultVoice, 'gb_jane_neutral');
+  assert.equal(voxtralCustom.enforceCatalog, true);
 
   const custom = resolveTtsVoiceCatalog('custom/self-hosted-tts', 'briand_warm');
   assert.equal(custom.defaultVoice, 'briand_warm');
@@ -94,7 +94,7 @@ test('validateSpeechSynthesisInput enforces exact fields, bounds, voice allowlis
   );
 });
 
-test('OpenRouterSpeechSynthesizer streams audio, omits unsupported speed for Voxtral, and forwards speed for Kokoro', async () => {
+test('OpenRouterSpeechSynthesizer streams audio, omits unsupported speed for Voxtral, and forwards speed for custom models', async () => {
   const seenBodies: Array<Record<string, unknown>> = [];
   const fakeMp3 = Buffer.from([0x49, 0x44, 0x33, 0x03, 0x00, 0x01, 0x02, 0x03]);
   const mockFetch: typeof fetch = async (_url, init) => {
@@ -117,18 +117,18 @@ test('OpenRouterSpeechSynthesizer streams audio, omits unsupported speed for Vox
   assert.deepEqual(await readStream(res1.audio), fakeMp3);
   assert.equal(seenBodies[0].speed, undefined);
 
-  const kokoro = new OpenRouterSpeechSynthesizer({
+  const custom = new OpenRouterSpeechSynthesizer({
     apiKey: 'test-key-12345678',
-    model: 'hexgrad/kokoro-82m',
+    model: 'custom/tts-model',
     fetch: mockFetch,
   });
-  const res2 = await kokoro.synthesize(
-    { text: 'Faster reply.', voice: 'af_heart', speed: 1.25 },
+  const res2 = await custom.synthesize(
+    { text: 'Faster reply.', voice: 'custom_voice', speed: 1.25 },
     { signal: new AbortController().signal },
   );
   assert.deepEqual(await readStream(res2.audio), fakeMp3);
   assert.equal(seenBodies[1].speed, 1.25);
-  assert.equal(seenBodies[1].voice, 'af_heart');
+  assert.equal(seenBodies[1].voice, 'custom_voice');
 });
 
 test('OpenRouterSpeechSynthesizer rejects non-audio responses, oversized bodies, and aborts cleanly', async () => {
@@ -264,11 +264,11 @@ test('UsageMeter streams binary audio/mpeg cleanly, reconciles OpenRouter api_ty
     assert.equal(rows[0].purpose, 'speech');
     assert.equal(rows[0].status, 'completed');
     assert.equal(rows[0].generationId, 'gen-1735000001-abc123');
-    assert.equal(rows[0].reconciliation, 'pending');
+    assert.equal(rows[0].costMicros, null);
 
     await meter.reconcileOnce();
     rows = ledger.list('did:example:tts').entries;
-    assert.equal(rows[0].reconciliation, 'reconciled');
+    assert.equal(rows[0].costMicros, 450);
     assert.equal(rows[0].reportedCostDecimal, '0.00045');
     assert.equal(ledger.accountSpentMicros('did:example:tts'), 450);
 

@@ -1,7 +1,8 @@
 import { AsyncLocalStorage } from 'node:async_hooks';
-import { isLosslessNumber, parse as parseLossless } from 'lossless-json';
-import { abortable } from './openrouter-http.js';
-import { projectUsageMetadata } from './usage-ledger.js';
+import { isRecord } from '@briand/shared/record-schema';
+import type { UsageUpdate } from '@briand/shared/usage';
+import { abortable, readBoundedJson } from './openrouter-http.js';
+import { usdToMicros } from './usage-ledger.js';
 
 export type UsagePurpose = 'answer' | 'specialist' | 'safety' | 'memory' | 'web-search' | 'media' | 'speech';
 export interface UsageScope {
@@ -9,26 +10,18 @@ export interface UsageScope {
   operationId: string;
   purpose: UsagePurpose;
 }
+
 const scopes = new AsyncLocalStorage<UsageScope>();
-export function currentUsageScope(): Readonly<UsageScope> | undefined {
-  return scopes.getStore();
-}
+export const currentUsageScope = (): Readonly<UsageScope> | undefined => scopes.getStore();
 export function withUsageScope<T>(scope: UsageScope, operation: () => T): T {
   if (!scope.accountId || !scope.operationId)
     throw new Error('An authenticated account and operation are required for usage tracking.');
   return scopes.run({ ...scope }, operation);
 }
+
 type Status = 'completed' | 'failed' | 'cancelled' | 'unknown';
-export interface UsageUpdate {
-  generationId?: string;
-  actualModel?: string;
-  provider?: string;
-  usage?: unknown;
-  providerStats?: unknown;
-  reportedCostDecimal?: string;
-  receivedAt?: string;
-  httpStatus?: number;
-}
+export type { UsageUpdate };
+
 export interface UsageLedgerSink {
   begin(input: {
     accountId: string;
@@ -40,20 +33,9 @@ export interface UsageLedgerSink {
   }): string;
   update(id: string, value: UsageUpdate): void;
   finish(id: string, value: UsageUpdate & { status: Status }): void;
-  listPendingReconciliation(
-    limit?: number,
-    now?: string,
-  ): {
-    id: string;
-    generationId: string;
-    startedAt: string;
-    reconcileAttempts: number;
-    accountId: string;
-    operationId: string;
-  }[];
-  markReconciled(id: string, update: UsageUpdate): void;
-  deferReconciliation(id: string, nextAttemptAt: string | null, errorCode: string): void;
+  listUnpricedGenerations?(limit?: number): { id: string; generationId: string }[];
 }
+
 export interface UsageMeterOptions {
   ledger: UsageLedgerSink;
   apiKey: string;
@@ -62,97 +44,51 @@ export interface UsageMeterOptions {
   reconcileIntervalMs?: number;
   reconcileTimeoutMs?: number;
   closeTimeoutMs?: number;
-  /** Static diagnostic codes only; never receives request or response content. */
   onDiagnostic?: (code: string) => void;
-  /** Optional pre-dispatch hook: enforce entitlements or supply a per-account OpenRouter sub-key. */
   beforeDispatch?: (
     scope: UsageScope,
   ) => { apiKey?: string; release?: () => void } | void | Promise<{ apiKey?: string; release?: () => void } | void>;
-  /** Called after an attempt settles in the ledger. */
   onAttemptSettled?: (scope: UsageScope) => void;
 }
-const purposes = new Set<UsagePurpose>(['answer', 'specialist', 'safety', 'memory', 'web-search', 'media', 'speech']);
+
+const PURPOSES = new Set<UsagePurpose>(['answer', 'specialist', 'safety', 'memory', 'web-search', 'media', 'speech']);
 const MAX_FRAME_BYTES = 262_144;
 const MAX_JSON_BYTES = 20 * 1024 * 1024;
-const numeric = (value: unknown): number | undefined => {
-  const number = isLosslessNumber(value) ? Number(value.value) : typeof value === 'number' ? value : NaN;
-  return Number.isFinite(number) ? number : undefined;
-};
-const record = (value: unknown): value is Record<string, unknown> =>
-  !!value && typeof value === 'object' && !Array.isArray(value) && !isLosslessNumber(value);
-const generation = (value: unknown) =>
-  typeof value === 'string' && value.length <= 256 && /^gen-[0-9A-Za-z_-]+$/.test(value) ? value : undefined;
-function decimal(value: unknown): string | undefined {
-  const text = isLosslessNumber(value) ? value.value : typeof value === 'string' ? value : undefined;
-  return text &&
-    text.length <= 128 &&
-    /^-?(?:0|[1-9]\d*)(?:\.\d+)?(?:[eE][+-]?\d{1,4})?$/.test(text) &&
-    Number.isFinite(Number(text))
-    ? text
-    : undefined;
-}
-function statsOf(value: Record<string, unknown>): Record<string, unknown> {
-  const result: Record<string, unknown> = Object.create(null);
-  for (const key of [
-    'id',
-    'model',
-    'provider_name',
-    'provider',
-    'created_at',
-    'api_type',
-    'finish_reason',
-    'native_finish_reason',
-    'web_search_engine',
-    'service_tier',
-    'data_region',
-    'request_id',
-    'upstream_id',
-  ]) {
-    if (typeof value[key] === 'string' && (value[key] as string).length <= 256) result[key] = value[key];
-  }
-  for (const [key, item] of Object.entries(value))
-    if (
-      /^(?:native_tokens_|tokens_|num_|latency$|generation_time$|moderation_latency$|created$|cancelled$|is_byok$|streamed$|cache_discount$|total_cost$|upstream_inference_cost$|usage$)/.test(
-        key,
-      )
-    ) {
-      if (item === null || typeof item === 'boolean') result[key] = item;
-      else if (/cost|discount|^usage$/.test(key) && decimal(item) !== undefined) result[key] = decimal(item);
-      else if (numeric(item) !== undefined) result[key] = numeric(item);
-    }
-  return result;
-}
-type AttemptState = { id: string; done: Promise<void>; stop: () => void };
+const generation = (v: unknown) =>
+  typeof v === 'string' && v.length <= 256 && /^gen-[0-9A-Za-z_-]+$/.test(v) ? v : undefined;
+const count = (v: unknown) => (typeof v === 'number' && Number.isSafeInteger(v) && v >= 0 ? v : undefined);
+const finiteNum = (v: unknown) => (typeof v === 'number' && Number.isFinite(v) ? v : undefined);
 
 /** One row per real HTTP dispatch. Provider calls remain usable with their
  * normal parsers; this bounded observer records only accounting metadata. */
 export class UsageMeter {
   private readonly baseFetch: typeof fetch;
   private readonly now: () => number;
-  private active = new Set<AttemptState>();
+  private readonly active = new Set<{ done: Promise<void>; stop: () => void }>();
+  private readonly costRetries = new Map<string, { attempts: number; nextAt: number }>();
   private timer?: ReturnType<typeof setInterval>;
-  private speechReconcileTimer?: ReturnType<typeof setTimeout>;
+  private speechCostTimer?: ReturnType<typeof setTimeout>;
   private reconciling?: Promise<void>;
   private reconcileAbort?: AbortController;
   private closed = false;
   private acceptingObservations = true;
+
   constructor(private readonly options: UsageMeterOptions) {
     this.baseFetch = options.fetch ?? fetch;
     this.now = options.now ?? Date.now;
   }
-  private diagnostic(code: string) {
-    try {
-      this.options.onDiagnostic?.(code);
-    } catch {}
-  }
+
   private write(operation: () => void) {
     if (!this.acceptingObservations) return;
     try {
       operation();
     } catch {
-      this.diagnostic('usage-ledger-write-failed');
+      try {
+        this.options.onDiagnostic?.('usage-ledger-write-failed');
+      } catch {}
     }
   }
+
   readonly fetch: typeof fetch = async (input, init) => {
     if (this.closed) throw new Error('Usage tracking is closed.');
     const scope = scopes.getStore() ?? {
@@ -161,36 +97,38 @@ export class UsageMeter {
       purpose: 'safety' as UsagePurpose,
     };
     const headers = new Headers(init?.headers ?? (input instanceof Request ? input.headers : undefined));
-    const suppliedPurpose = headers.get('x-enbox-usage-purpose') as UsagePurpose | null;
-    const purpose = suppliedPurpose && purposes.has(suppliedPurpose) ? suppliedPurpose : scope.purpose;
-    const stage = headers.get('x-enbox-usage-stage');
+    const supplied = headers.get('x-enbox-usage-purpose') as UsagePurpose | null;
+    const purpose = supplied && PURPOSES.has(supplied) ? supplied : scope.purpose;
     headers.delete('x-enbox-usage-purpose');
     headers.delete('x-enbox-usage-stage');
-    let requestedModel = 'unknown',
-      streaming = false;
-    if (typeof init?.body === 'string')
+
+    let requestedModel = 'unknown';
+    let streaming = false;
+    if (typeof init?.body === 'string') {
       try {
-        const request = JSON.parse(init.body);
-        if (typeof request.model === 'string') requestedModel = request.model.slice(0, 200);
-        streaming = request.stream === true;
+        const req = JSON.parse(init.body);
+        if (typeof req.model === 'string') requestedModel = req.model.slice(0, 200);
+        streaming = req.stream === true;
       } catch {}
+    }
+
     const userSignal = init?.signal ?? (input instanceof Request ? input.signal : undefined);
     userSignal?.throwIfAborted();
+
     let releaseDispatch: (() => void) | undefined;
     const releaseOnce = () => {
-      if (!releaseDispatch) return;
       const fn = releaseDispatch;
       releaseDispatch = undefined;
       try {
-        fn();
+        fn?.();
       } catch {}
     };
     if (this.options.beforeDispatch) {
-      const dispatchOverride = await this.options.beforeDispatch(scope);
-      if (dispatchOverride?.apiKey) headers.set('Authorization', `Bearer ${dispatchOverride.apiKey}`);
-      if (dispatchOverride?.release) releaseDispatch = dispatchOverride.release;
+      const override = await this.options.beforeDispatch(scope);
+      if (override?.apiKey) headers.set('Authorization', `Bearer ${override.apiKey}`);
+      if (override?.release) releaseDispatch = override.release;
     }
-    // Unlike subsequent observation writes, this must succeed before networking.
+
     let id: string;
     try {
       id = this.options.ledger.begin({
@@ -205,35 +143,28 @@ export class UsageMeter {
       releaseOnce();
       throw error;
     }
+
     const controller = new AbortController();
     const signal = userSignal ? AbortSignal.any([userSignal, controller.signal]) : controller.signal;
     let resolveDone!: () => void;
     const done = new Promise<void>(resolve => {
       resolveDone = resolve;
     });
-    let finished = false,
-      dispatchSettled = false,
-      sawUsage = false,
-      sawError = false,
-      sawTerminal = false,
-      binaryAudio = false,
-      httpStatus: number | undefined,
-      finalStatus: Status | undefined;
-    let firstGeneration: string | undefined,
-      generationConflict = false;
-    let flushObservation = () => {};
-    let bodyReader: ReadableStreamDefaultReader<Uint8Array> | undefined;
-    let bodyController: ReadableStreamDefaultController<Uint8Array> | undefined;
+
+    let finished = false;
+    let dispatchSettled = false;
+    let sawUsage = false;
+    let sawError = false;
+    let sawTerminal = false;
+    let binaryAudio = false;
+    let httpStatus: number | undefined;
+    let firstGeneration: string | undefined;
+    let generationConflict = false;
     let lastMetadata = '';
-    const state: AttemptState = {
-      id,
-      done,
-      stop: () => {
-        controller.abort();
-        void bodyReader?.cancel().catch(() => {});
-        finish('unknown');
-      },
-    };
+    let flush = () => {};
+    let reader: ReadableStreamDefaultReader<Uint8Array> | undefined;
+    let bodyCtrl: ReadableStreamDefaultController<Uint8Array> | undefined;
+
     const release = () => {
       if (finished && dispatchSettled) {
         this.active.delete(state);
@@ -241,30 +172,27 @@ export class UsageMeter {
       }
     };
     const finish = (status: Status) => {
-      if (finished) {
-        release();
-        return;
-      }
+      if (finished) return release();
       finished = true;
       signal.removeEventListener('abort', onAbort);
-      finalStatus =
+      const finalStatus: Status =
         generationConflict || (status === 'completed' && !sawUsage && !(binaryAudio && firstGeneration))
           ? 'unknown'
           : status;
       this.write(() =>
         this.options.ledger.finish(id, {
-          status: finalStatus!,
+          status: finalStatus,
           ...(httpStatus ? { httpStatus } : {}),
           receivedAt: new Date(this.now()).toISOString(),
         }),
       );
       releaseOnce();
-      if (this.timer && !this.closed && binaryAudio && firstGeneration && !this.speechReconcileTimer) {
-        this.speechReconcileTimer = setTimeout(() => {
-          this.speechReconcileTimer = undefined;
+      if (this.timer && !this.closed && binaryAudio && firstGeneration && !this.speechCostTimer) {
+        this.speechCostTimer = setTimeout(() => {
+          this.speechCostTimer = undefined;
           void this.reconcileOnce();
         }, 2_000);
-        this.speechReconcileTimer.unref();
+        this.speechCostTimer.unref();
       }
       try {
         this.options.onAttemptSettled?.(scope);
@@ -272,73 +200,64 @@ export class UsageMeter {
       release();
     };
     const onAbort = () => {
-      flushObservation();
+      flush();
       finish(userSignal?.aborted ? 'cancelled' : 'unknown');
-      void bodyReader?.cancel().catch(() => {});
+      void reader?.cancel().catch(() => {});
       try {
-        bodyController?.error(signal.reason);
+        bodyCtrl?.error(signal.reason);
       } catch {}
+    };
+    const state = {
+      done,
+      stop: () => {
+        controller.abort();
+        void reader?.cancel().catch(() => {});
+        finish('unknown');
+      },
     };
     this.active.add(state);
     signal.addEventListener('abort', onAbort, { once: true });
+
     const identify = (value: unknown) => {
       const next = generation(value);
       if (!next) return undefined;
       if (firstGeneration && firstGeneration !== next) {
         generationConflict = true;
-        this.write(() => this.options.ledger.update(id, { providerStats: { generation_id_conflict: true } }));
         return undefined;
       }
-      firstGeneration = next;
-      return next;
+      return (firstGeneration = next);
     };
-    if (stage && /^(?:input|context|tool|tool-result|output|memory)$/.test(stage))
-      this.write(() => this.options.ledger.update(id, { providerStats: { safety_stage: stage } }));
+
     const observe = (raw: string) => {
       let body: unknown;
       try {
-        body = parseLossless(raw);
+        body = JSON.parse(raw);
       } catch {
         return;
       }
-      if (!record(body)) return;
+      if (!isRecord(body)) return;
       if (body.error) sawError = true;
       const update: UsageUpdate = {};
       const observedId = identify(body.id);
       if (observedId) update.generationId = observedId;
       if (typeof body.model === 'string') update.actualModel = body.model.slice(0, 200);
-      if (record(body.usage)) {
+      if (isRecord(body.usage)) {
         sawUsage = true;
-        update.usage = projectUsageMetadata(body.usage) ?? undefined;
-        const exact = decimal(body.usage.cost);
-        if (exact !== undefined) update.reportedCostDecimal = exact;
+        const inputTokens = count(body.usage.prompt_tokens) ?? count(body.usage.input_tokens);
+        const outputTokens = count(body.usage.completion_tokens) ?? count(body.usage.output_tokens);
+        const costMicros = usdToMicros(body.usage.cost);
+        if (inputTokens !== undefined) update.inputTokens = inputTokens;
+        if (outputTokens !== undefined) update.outputTokens = outputTokens;
+        if (costMicros !== null) update.costMicros = costMicros;
       }
-      const stats: Record<string, unknown> = {};
-      const created = numeric(body.created);
-      if (created !== undefined) stats.created = created;
-      if (typeof body.provider === 'string') stats.provider_name = body.provider.slice(0, 200);
-      for (const key of [
-        'provider_name',
-        'system_fingerprint',
-        'service_tier',
-        'created_at',
-        'request_id',
-        'data_region',
-      ])
-        if (typeof body[key] === 'string') stats[key] = (body[key] as string).slice(0, 200);
-      const choice = Array.isArray(body.choices) && record(body.choices[0]) ? body.choices[0] : undefined;
-      if (choice && typeof choice.finish_reason === 'string') {
-        stats.finish_reason = choice.finish_reason.slice(0, 80);
-        if (choice.finish_reason === 'error' || choice.finish_reason === 'content_filter') sawError = true;
-      }
-      if (Object.keys(stats).length) update.providerStats = stats;
-      const fingerprint = JSON.stringify(update);
-      if (fingerprint === '{}' || fingerprint === lastMetadata) return;
-      lastMetadata = fingerprint;
+      const choice = Array.isArray(body.choices) && isRecord(body.choices[0]) ? body.choices[0] : undefined;
+      if (choice?.finish_reason === 'error' || choice?.finish_reason === 'content_filter') sawError = true;
+      const fp = JSON.stringify(update);
+      if (fp === '{}' || fp === lastMetadata) return;
+      lastMetadata = fp;
       this.write(() => this.options.ledger.update(id, { ...update, receivedAt: new Date(this.now()).toISOString() }));
-      if (finished && observedId)
-        this.write(() => this.options.ledger.finish(id, { status: finalStatus ?? 'unknown' }));
     };
+
     try {
       const response = await this.baseFetch(input, { ...init, headers, signal });
       httpStatus = response.status;
@@ -350,7 +269,6 @@ export class UsageMeter {
           ...(headerId ? { generationId: headerId } : {}),
         }),
       );
-      if (finished && headerId) this.write(() => this.options.ledger.finish(id, { status: finalStatus ?? 'unknown' }));
       dispatchSettled = true;
       release();
       if (!response.ok) sawError = true;
@@ -358,97 +276,88 @@ export class UsageMeter {
         finish(sawError ? 'failed' : 'unknown');
         return response;
       }
-      bodyReader = response.body.getReader();
+
+      reader = response.body.getReader();
       const decoder = new TextDecoder();
-      let pending = '',
-        discardingFrame = false,
-        jsonBytes = 0,
-        jsonOversized = false;
+      let pending = '';
+      let discarding = false;
+      let jsonBytes = 0;
+      let jsonOversized = false;
       const contentType = response.headers.get('content-type')?.toLowerCase() ?? '';
       binaryAudio = response.ok && contentType.startsWith('audio/');
       const sse =
         !binaryAudio &&
         (contentType.includes('text/event-stream') || (response.ok && !contentType.includes('json') && streaming));
+
       const consumeFrame = (frame: string) => {
         const data = frame
           .split('\n')
-          .filter(line => line.startsWith('data:'))
-          .map(line => line.slice(5).trimStart())
+          .filter(l => l.startsWith('data:'))
+          .map(l => l.slice(5).trimStart())
           .join('\n');
-        if (data === '[DONE]') {
-          sawTerminal = true;
-          return;
-        }
-        if (data) observe(data);
+        if (data === '[DONE]') sawTerminal = true;
+        else if (data) observe(data);
       };
       const feed = (bytes: Uint8Array | undefined, final = false) => {
         if (binaryAudio) return;
         const decoded = decoder.decode(bytes, { stream: !final });
         if (!sse) {
           jsonBytes += bytes?.byteLength ?? 0;
-          if (!jsonOversized && jsonBytes <= MAX_JSON_BYTES) {
-            pending += decoded;
-          } else if (!jsonOversized) {
-            jsonOversized = true;
-            pending = '';
-          }
+          if (!jsonOversized && jsonBytes <= MAX_JSON_BYTES) pending += decoded;
+          else if (!jsonOversized) (jsonOversized = true), (pending = '');
           if (final && !jsonOversized && pending.trim()) observe(pending);
           return;
         }
-        // Process small slices so one huge provider chunk cannot create an
-        // unbounded observation buffer. Oversized content frames are skipped.
         for (let offset = 0; offset < decoded.length; offset += 16_384) {
-          pending += decoded.slice(offset, offset + 16_384);
-          pending = pending.replace(/\r\n/g, '\n');
-          let separator: number;
-          while ((separator = pending.indexOf('\n\n')) >= 0) {
-            const frame = pending.slice(0, separator);
-            pending = pending.slice(separator + 2);
-            if (!discardingFrame && frame.length <= MAX_FRAME_BYTES) consumeFrame(frame);
-            discardingFrame = false;
+          pending = (pending + decoded.slice(offset, offset + 16_384)).replace(/\r\n/g, '\n');
+          let sep: number;
+          while ((sep = pending.indexOf('\n\n')) >= 0) {
+            const frame = pending.slice(0, sep);
+            pending = pending.slice(sep + 2);
+            if (!discarding && frame.length <= MAX_FRAME_BYTES) consumeFrame(frame);
+            discarding = false;
           }
-          if (pending.length > MAX_FRAME_BYTES) {
-            discardingFrame = true;
-            pending = pending.slice(-2);
-          }
+          if (pending.length > MAX_FRAME_BYTES) (discarding = true), (pending = pending.slice(-2));
         }
-        if (final && pending.trim() && !discardingFrame) consumeFrame(pending);
+        if (final && pending.trim() && !discarding) consumeFrame(pending);
         if (final) pending = '';
       };
-      flushObservation = () => feed(undefined, true);
+      flush = () => feed(undefined, true);
+      const unlock = () => {
+        try {
+          reader?.releaseLock();
+        } catch {}
+      };
+
       const observed = new ReadableStream<Uint8Array>({
-        start(value) {
-          bodyController = value;
+        start: ctrl => {
+          bodyCtrl = ctrl;
         },
-        pull: async value => {
+        pull: async ctrl => {
           try {
-            const part = await bodyReader!.read();
+            const part = await reader!.read();
             feed(part.value, part.done);
             if (part.done) {
               finish(sawError ? 'failed' : sse && !sawTerminal ? 'unknown' : 'completed');
-              value.close();
-              bodyReader?.releaseLock();
-            } else value.enqueue(part.value);
+              ctrl.close();
+              unlock();
+            } else ctrl.enqueue(part.value);
           } catch (error) {
-            flushObservation();
+            flush();
             finish(userSignal?.aborted ? 'cancelled' : 'failed');
             try {
-              value.error(error);
+              ctrl.error(error);
             } catch {}
-            try {
-              bodyReader?.releaseLock();
-            } catch {}
+            unlock();
           }
         },
         cancel: async reason => {
-          flushObservation();
+          flush();
           finish(
             userSignal?.aborted ? 'cancelled' : sawError ? 'failed' : sawTerminal && sawUsage ? 'completed' : 'unknown',
           );
-          await bodyReader?.cancel(reason).catch(() => {});
-          try {
-            bodyReader?.releaseLock();
-          } catch {}
+          await reader?.cancel(reason).catch(() => {});
+          unlock();
         },
       });
       if (signal.aborted) onAbort();
@@ -463,40 +372,40 @@ export class UsageMeter {
       throw error;
     }
   };
+
   start() {
     if (this.closed || this.timer) return;
-    this.timer = setInterval(() => {
-      void this.reconcileOnce();
-    }, this.options.reconcileIntervalMs ?? 30_000);
+    this.timer = setInterval(() => void this.reconcileOnce(), this.options.reconcileIntervalMs ?? 30_000);
     this.timer.unref();
     void this.reconcileOnce();
   }
+
+  /** Fetches OpenRouter generation cost for binary TTS / cancelled responses lacking inline cost. */
   reconcileOnce(): Promise<void> {
-    if (this.closed || !this.options.apiKey) return Promise.resolve();
+    if (this.closed || !this.options.apiKey || !this.options.ledger.listUnpricedGenerations) return Promise.resolve();
     if (this.reconciling) return this.reconciling;
     const run = (async () => {
-      let pending: ReturnType<UsageLedgerSink['listPendingReconciliation']>;
+      const nowMs = this.now();
+      let pending: { id: string; generationId: string }[];
       try {
-        pending = this.options.ledger.listPendingReconciliation(25, new Date(this.now()).toISOString());
+        pending = this.options.ledger.listUnpricedGenerations!(25);
       } catch {
-        this.diagnostic('usage-reconciliation-read-failed');
         return;
       }
       for (const item of pending) {
         if (this.closed) break;
-        const controller = new AbortController();
-        this.reconcileAbort = controller;
-        const signal = AbortSignal.any([
-          controller.signal,
-          AbortSignal.timeout(this.options.reconcileTimeoutMs ?? 10_000),
-        ]);
+        const retry = this.costRetries.get(item.id);
+        if (retry && (retry.attempts >= 10 || nowMs < retry.nextAt)) continue;
+        if (!generation(item.generationId)) {
+          this.costRetries.set(item.id, { attempts: 10, nextAt: Infinity });
+          continue;
+        }
+        const ctrl = new AbortController();
+        this.reconcileAbort = ctrl;
+        const signal = AbortSignal.any([ctrl.signal, AbortSignal.timeout(this.options.reconcileTimeoutMs ?? 10_000)]);
         try {
-          if (!generation(item.generationId)) {
-            this.options.ledger.deferReconciliation(item.id, null, 'invalid-generation-id');
-            continue;
-          }
           const response = await abortable(
-            this.baseFetch('https://openrouter.ai/api/v1/generation?id=' + encodeURIComponent(item.generationId), {
+            this.baseFetch(`https://openrouter.ai/api/v1/generation?id=${encodeURIComponent(item.generationId)}`, {
               method: 'GET',
               redirect: 'error',
               headers: { Authorization: `Bearer ${this.options.apiKey}` },
@@ -506,112 +415,65 @@ export class UsageMeter {
           );
           if (!response.ok) {
             await response.body?.cancel();
-            throw new Error('http-' + response.status);
+            throw new Error(`http-${response.status}`);
           }
-          if (!response.body) throw new Error('empty-body');
-          const reader = response.body.getReader();
-          const chunks: string[] = [];
-          const decoder = new TextDecoder();
-          let size = 0;
-          try {
-            while (true) {
-              const part = await abortable(reader.read(), signal);
-              size += part.value?.byteLength ?? 0;
-              if (size > MAX_FRAME_BYTES) throw new Error('metadata-too-large');
-              chunks.push(decoder.decode(part.value, { stream: !part.done }));
-              if (part.done) break;
-            }
-          } finally {
-            void reader.cancel().catch(() => {});
-            try {
-              reader.releaseLock();
-            } catch {}
-          }
-          const body = parseLossless(chunks.join(''));
-          if (!record(body) || !record(body.data) || body.data.id !== item.generationId)
-            throw new Error('invalid-metadata');
-          const data = body.data;
-          const cost = decimal(data.total_cost);
-          if (cost === undefined) throw new Error('cost-pending');
-          const terminalReason = [data.finish_reason, data.native_finish_reason].some(
-            reason => typeof reason === 'string' && !!reason.trim(),
+          const body = await readBoundedJson<unknown>(response, signal, { maxBytes: MAX_FRAME_BYTES });
+          const data = isRecord(body) && isRecord(body.data) ? body.data : undefined;
+          const costMicros = data?.id === item.generationId ? usdToMicros(data.total_cost) : null;
+          if (!data || costMicros === null) throw new Error('cost-pending');
+          const genTime = finiteNum(data.generation_time);
+          const latency = finiteNum(data.latency);
+          const hasReason = [data.finish_reason, data.native_finish_reason].some(
+            r => typeof r === 'string' && r.trim(),
           );
-          const generationTime = numeric(data.generation_time);
-          const latency = numeric(data.latency);
-          const cancelledSettled = data.cancelled === true && generationTime !== undefined && generationTime >= 0;
-          const isSpeechApi =
-            data.api_type === 'tts' ||
-            data.api_type === 'stt' ||
-            data.api_type === 'speech' ||
-            data.api_type === 'audio' ||
+          const isSpeech =
+            ['tts', 'stt', 'speech', 'audio'].includes(String(data.api_type)) ||
             item.generationId.startsWith('gen-tts-');
-          const speechSettled =
-            isSpeechApi &&
-            ((generationTime !== undefined && generationTime >= 0) ||
-              (latency !== undefined && latency >= 0 && Number(cost) > 0));
-          const standardSettled =
-            (terminalReason || cancelledSettled) && generationTime !== undefined && generationTime >= 0;
-          if (!standardSettled && !speechSettled) throw new Error('generation-pending');
-          const usage: Record<string, unknown> = {};
-          for (const [target, key] of [
-            ['prompt_tokens', 'native_tokens_prompt'],
-            ['completion_tokens', 'native_tokens_completion'],
-          ] as const) {
-            const amount = numeric(data[key]);
-            if (amount !== undefined) usage[target] = amount;
-          }
-          if (numeric(data.native_tokens_cached) !== undefined)
-            usage.prompt_tokens_details = { cached_tokens: numeric(data.native_tokens_cached) };
-          if (numeric(data.native_tokens_reasoning) !== undefined)
-            usage.completion_tokens_details = { reasoning_tokens: numeric(data.native_tokens_reasoning) };
-          this.options.ledger.markReconciled(item.id, {
-            generationId: item.generationId,
-            reportedCostDecimal: cost,
-            providerStats: statsOf(data),
-            ...(Object.keys(usage).length ? { usage } : {}),
-            ...(typeof data.model === 'string' ? { actualModel: data.model.slice(0, 200) } : {}),
-            provider: 'openrouter',
-            receivedAt: new Date(this.now()).toISOString(),
-          });
-        } catch (error) {
-          if (this.closed) break;
-          const code =
-            error instanceof Error &&
-            /^(?:http-\d{3}|empty-body|metadata-too-large|invalid-metadata|cost-pending|generation-pending)$/.test(
-              error.message,
-            )
-              ? error.message
-              : 'reconciliation-unavailable';
-          const attempts = item.reconcileAttempts + 1;
+          const settled =
+            (genTime !== undefined && genTime >= 0 && (hasReason || data.cancelled === true || isSpeech)) ||
+            (isSpeech && latency !== undefined && latency >= 0 && costMicros > 0);
+          if (!settled) throw new Error('generation-pending');
+          const inputTokens = count(data.native_tokens_prompt);
+          const outputTokens = count(data.native_tokens_completion);
           this.write(() =>
-            this.options.ledger.deferReconciliation(
-              item.id,
-              attempts >= 10
-                ? null
-                : new Date(this.now() + Math.min(3_600_000, 5000 * 2 ** Math.min(attempts, 10))).toISOString(),
-              code,
-            ),
+            this.options.ledger.update(item.id, {
+              generationId: item.generationId,
+              costMicros,
+              ...(inputTokens !== undefined ? { inputTokens } : {}),
+              ...(outputTokens !== undefined ? { outputTokens } : {}),
+              ...(typeof data.model === 'string' ? { actualModel: data.model.slice(0, 200) } : {}),
+              provider: 'openrouter',
+              receivedAt: new Date(this.now()).toISOString(),
+            }),
           );
+          this.costRetries.delete(item.id);
+        } catch {
+          if (this.closed) break;
+          const attempts = (retry?.attempts ?? 0) + 1;
+          this.costRetries.set(item.id, {
+            attempts,
+            nextAt: this.now() + Math.min(3_600_000, 5_000 * 2 ** Math.min(attempts, 10)),
+          });
         } finally {
-          if (this.reconcileAbort === controller) this.reconcileAbort = undefined;
+          if (this.reconcileAbort === ctrl) this.reconcileAbort = undefined;
         }
       }
     })();
-    this.reconciling = run.finally(() => {
+    return (this.reconciling = run.finally(() => {
       this.reconciling = undefined;
-    });
-    return this.reconciling;
+    }));
   }
+
   async drain() {
     await Promise.allSettled([...this.active].map(item => item.done));
     if (this.reconciling) await this.reconciling;
   }
+
   async close() {
     this.closed = true;
-    if (this.timer) clearInterval(this.timer);
-    this.timer = undefined;
-    if (this.speechReconcileTimer) clearTimeout(this.speechReconcileTimer);
-    this.speechReconcileTimer = undefined;
+    clearInterval(this.timer);
+    clearTimeout(this.speechCostTimer);
+    this.timer = this.speechCostTimer = undefined;
     this.reconcileAbort?.abort();
     for (const item of [...this.active]) item.stop();
     let timeout: ReturnType<typeof setTimeout> | undefined;
@@ -620,13 +482,15 @@ export class UsageMeter {
         this.drain(),
         new Promise<void>(resolve => {
           timeout = setTimeout(() => {
-            this.diagnostic('usage-drain-timeout');
+            try {
+              this.options.onDiagnostic?.('usage-drain-timeout');
+            } catch {}
             resolve();
           }, this.options.closeTimeoutMs ?? 1000);
         }),
       ]);
     } finally {
-      if (timeout) clearTimeout(timeout);
+      clearTimeout(timeout);
       this.acceptingObservations = false;
       this.active.clear();
     }

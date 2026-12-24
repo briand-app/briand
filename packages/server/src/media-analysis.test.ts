@@ -325,7 +325,8 @@ test('media inference accounting records token details while omitting filenames,
     assert.equal(rows.length, 1);
     assert.equal(rows[0].purpose, 'media');
     assert.equal(rows[0].inputTokens, 10);
-    assert.equal((rows[0].usage?.prompt_tokens_details as any).image_tokens, 4);
+    assert.equal(rows[0].outputTokens, 5);
+    assert.equal(rows[0].costMicros, 2_000);
     assert.equal(JSON.stringify(rows).includes('PRIVATE_'), false);
     assert.equal(JSON.stringify(rows).includes(input().data), false);
   } finally {

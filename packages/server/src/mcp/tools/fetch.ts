@@ -107,7 +107,7 @@ async function lookupFetchRecord(
   target: SearchRecordHandleTarget,
 ): Promise<FetchedRecordData | undefined> {
   const { entry, effectiveScopes, signal } = call;
-  const authorized = await connectorModuleScopes(ctx, entry);
+  const authorized = connectorModuleScopes(ctx, entry);
   if (!authorized.has(target.protocol)) throw notFoundError();
   try {
     const res = await readCollectionRecords(

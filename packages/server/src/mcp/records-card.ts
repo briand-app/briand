@@ -4,28 +4,13 @@
  * details, cursor-bound pagination (`Load more`), `access_needed` recovery, and `Open in Briand`.
  * Strictly self-contained (empty CSP) and textContent-only (zero innerHTML).
  */
-import { BRIAND_MARK_SVG } from './brand.js';
-import { MCP_APP_BASE_CSS, MCP_APP_HOST_BRIDGE_JS } from './mcp-app-shell.js';
+import { renderMcpAppCard } from './mcp-app-shell.js';
 
-export const RECORDS_CARD_HTML = `<!doctype html>
-<html lang="en">
-<head>
-<meta charset="utf-8">
-<meta name="viewport" content="width=device-width, initial-scale=1">
-<style>${MCP_APP_BASE_CSS}</style>
-</head>
-<body>
-<main class="card" aria-live="polite">
-  <header>
-    <span class="mark">${BRIAND_MARK_SVG}</span>
-    <div class="head-copy">
-      <p class="brand">Briand<span>.</span></p>
-      <h1 id="headline">Collection records</h1>
-      <div class="meta-row" id="meta-row" hidden></div>
-    </div>
-  </header>
-  <p class="status" id="status"><span class="dot"></span><span id="status-text">Searching records…</span></p>
-  <div class="callout" id="access-box" hidden>
+export const RECORDS_CARD_HTML = renderMcpAppCard({
+  title: 'Collection records',
+  statusText: 'Searching records…',
+  metaRow: true,
+  bodyHtml: `  <div class="callout" id="access-box" hidden>
     <strong id="access-title">Collection access needed</strong>
     <span id="access-text"></span>
     <div class="actions"><button class="primary" type="button" id="access-btn">Allow in Briand</button></div>
@@ -38,29 +23,11 @@ export const RECORDS_CARD_HTML = `<!doctype html>
   <div class="actions" id="footer-actions" hidden>
     <button type="button" id="load-more" hidden>Load more</button>
     <span class="status" id="page-error" data-tone="bad" hidden></span>
-  </div>
-</main>
-<script>
-(() => {
-  const $ = (id) => document.getElementById(id);
-  const HIDDEN_KEYS = new Set(['id', 'recordId', 'contextId', 'parentContextId', 'tenantDid', 'moduleUri', 'modulePath', 'schemaVersion', 'logicalId', 'source', 'labels', 'alerts', 'conversationId', 'messageId']);
+  </div>`,
+  scriptBody: `  const HIDDEN_KEYS = new Set(['id', 'recordId', 'contextId', 'parentContextId', 'tenantDid', 'moduleUri', 'modulePath', 'schemaVersion', 'logicalId', 'source', 'labels', 'alerts', 'conversationId', 'messageId']);
   const TITLE_KEYS = ['title', 'symbol', 'name', 'label', 'displayName', 'payee', 'service', 'merchant', 'category', 'headline', 'summary', 'description', 'content', 'text'];
 
-  let savedInput = {};
-  let records = [];
-  let expandedIds = new Set();
-  let filterText = '';
-  let protocol = '';
-  let collectionLabel = '';
-  let coverage = '';
-  let totalCount = null;
-  let hasMore = false;
-  let nextCursor = '';
-  let accessNeeded = null;
-  let errorText = '';
-  let pageError = '';
-  let loading = true;
-  let loadingMore = false;
+  let savedInput = {}, records = [], expandedIds = new Set(), filterText = '', protocol = '', collectionLabel = '', coverage = '', totalCount = null, hasMore = false, nextCursor = '', accessNeeded = null, errorText = '', pageError = '', loading = true, loadingMore = false;
 
   const humanize = (key) => {
     const text = String(key || '').replace(/([a-z0-9])([A-Z])/g, '$1 $2').replace(/[_-]+/g, ' ').trim().toLowerCase();
@@ -68,27 +35,15 @@ export const RECORDS_CARD_HTML = `<!doctype html>
   };
   const labelFromProtocol = (uri) => {
     if (!uri) return 'Collection records';
-    try {
-      const last = String(uri).split('/').filter(Boolean).pop() || uri;
-      return humanize(last.replace(/\\.v\\d+$/i, '').replace(/v\\d+$/i, ''));
-    } catch (_) {
-      return 'Collection records';
-    }
+    const last = String(uri).split('/').filter(Boolean).pop() || uri;
+    return humanize(last.replace(/\\.v\\d+$/i, '').replace(/v\\d+$/i, ''));
   };
   const formatVal = (value) => {
     if (value === undefined || value === null || value === '') return '';
     if (typeof value === 'boolean') return value ? 'Yes' : 'No';
     if (typeof value === 'number') return value.toLocaleString();
     if (typeof value === 'string') {
-      if (/^\\d{4}-\\d{2}-\\d{2}(?:$|T)/.test(value)) {
-        const day = /^(\\d{4})-(\\d{2})-(\\d{2})$/.exec(value);
-        const dt = day ? new Date(Number(day[1]), Number(day[2]) - 1, Number(day[3])) : new Date(value);
-        if (!Number.isNaN(dt.getTime())) {
-          return day
-            ? dt.toLocaleDateString(undefined, { month: 'short', day: 'numeric', year: 'numeric' })
-            : dt.toLocaleString(undefined, { month: 'short', day: 'numeric', year: 'numeric', hour: 'numeric', minute: '2-digit' });
-        }
-      }
+      if (/^\\d{4}-\\d{2}-\\d{2}(?:$|T)/.test(value)) return fmtDate(value, value.includes('T')) || value;
       return value;
     }
     if (Array.isArray(value)) return value.map(formatVal).filter(Boolean).join(', ');
@@ -99,11 +54,10 @@ export const RECORDS_CARD_HTML = `<!doctype html>
       }
       if (typeof value.frequency === 'string') return humanize(value.frequency);
       if (typeof value.recordId === 'string') return 'Linked record';
-      const parts = Object.entries(value).filter(([k]) => !HIDDEN_KEYS.has(k)).slice(0, 3).map(([k, v]) => {
+      return Object.entries(value).filter(([k]) => !HIDDEN_KEYS.has(k)).slice(0, 3).map(([k, v]) => {
         const s = formatVal(v);
         return s ? humanize(k) + ': ' + s : '';
-      }).filter(Boolean);
-      return parts.join(' · ');
+      }).filter(Boolean).join(' · ');
     }
     return '';
   };
@@ -112,8 +66,7 @@ export const RECORDS_CARD_HTML = `<!doctype html>
     for (const key of TITLE_KEYS) {
       if (typeof data[key] === 'string' && data[key].trim()) return data[key].trim().split('\\n')[0].slice(0, 90);
     }
-    if (rec && rec.path) return humanize(String(rec.path).split('/').pop());
-    return 'Record';
+    return rec && rec.path ? humanize(String(rec.path).split('/').pop()) : 'Record';
   };
   const factsOf = (rec, title) => {
     const data = rec && rec.data && typeof rec.data === 'object' ? rec.data : {};
@@ -121,43 +74,27 @@ export const RECORDS_CARD_HTML = `<!doctype html>
     for (const [k, v] of Object.entries(data)) {
       if (HIDDEN_KEYS.has(k)) continue;
       const text = formatVal(v);
-      if (!text || text === title) continue;
-      out.push({ key: k, label: humanize(k), text, raw: v });
+      if (text && text !== title) out.push({ key: k, label: humanize(k), text, raw: v });
     }
     return out;
   };
-  let bridge = null;
-  const resizeSafe = () => { if (bridge) bridge.resize(); };
-  const safeUrl = (u) => bridge ? bridge.safeUrl(u) : '';
-
   const recKey = (rec, idx) => String((rec && rec.id) || idx);
+
   function render() {
     $('headline').textContent = collectionLabel || labelFromProtocol(protocol);
     const meta = $('meta-row');
     meta.replaceChildren();
     if (!accessNeeded && !loading && !errorText) {
-      const countChip = document.createElement('span');
-      countChip.className = 'chip';
-      countChip.textContent = typeof totalCount === 'number' && totalCount > records.length
-        ? 'Showing ' + records.length + ' of ' + totalCount
-        : records.length + (records.length === 1 ? ' record' : ' records');
-      meta.append(countChip);
-      if (coverage === 'partial') {
-        const pChip = document.createElement('span');
-        pChip.className = 'chip warn';
-        pChip.textContent = 'Partial';
-        meta.append(pChip);
-      }
+      meta.append(chip(
+        typeof totalCount === 'number' && totalCount > records.length
+          ? 'Showing ' + records.length + ' of ' + totalCount
+          : records.length + (records.length === 1 ? ' record' : ' records'),
+      ));
+      if (coverage === 'partial') meta.append(chip('Partial', 'warn'));
     }
     meta.hidden = !meta.children.length;
 
-    const showStatus = loading || Boolean(errorText);
-    $('status').hidden = !showStatus;
-    if (showStatus) {
-      $('status').dataset.tone = errorText ? 'bad' : '';
-      $('status').dataset.busy = String(loading && !errorText);
-      $('status-text').textContent = errorText || 'Searching records…';
-    }
+    setStatus(loading || Boolean(errorText), errorText || 'Searching records…', errorText ? 'bad' : '', loading && !errorText);
 
     $('access-box').hidden = !accessNeeded;
     if (accessNeeded) {
@@ -171,8 +108,7 @@ export const RECORDS_CARD_HTML = `<!doctype html>
     const visible = records.filter((rec) => {
       if (!q) return true;
       const t = titleOf(rec);
-      const hay = (t + ' ' + factsOf(rec, t).map((f) => f.label + ' ' + f.text).join(' ')).toLowerCase();
-      return hay.includes(q);
+      return (t + ' ' + factsOf(rec, t).map((f) => f.label + ' ' + f.text).join(' ')).toLowerCase().includes(q);
     });
 
     const list = $('items');
@@ -182,83 +118,39 @@ export const RECORDS_CARD_HTML = `<!doctype html>
         const id = recKey(rec, idx);
         const title = titleOf(rec);
         const allFacts = factsOf(rec, title);
-        const summaryFacts = allFacts.filter((f) => f.text.length <= 48).slice(0, 4);
         const isOpen = expandedIds.has(id);
 
-        const li = document.createElement('li');
-        const head = document.createElement('div');
-        head.className = 'row-head';
-        const toggle = document.createElement('button');
+        const toggle = el('button', 'row-title-btn', title);
         toggle.type = 'button';
-        toggle.className = 'row-title-btn';
         toggle.setAttribute('aria-expanded', String(isOpen));
-        toggle.textContent = title;
-        toggle.addEventListener('click', () => {
-          if (expandedIds.has(id)) expandedIds.delete(id);
-          else expandedIds.add(id);
-          render();
-        });
-        head.append(toggle);
-        if (rec && rec.path && rec.path !== '*') {
-          const p = document.createElement('span');
-          p.className = 'chip';
-          p.textContent = humanize(String(rec.path).split('/').pop());
-          head.append(p);
-        }
-        li.append(head);
+        toggle.addEventListener('click', () => { isOpen ? expandedIds.delete(id) : expandedIds.add(id); render(); });
+        const head = el('div', 'row-head', undefined, toggle);
+        if (rec && rec.path && rec.path !== '*') head.append(chip(humanize(String(rec.path).split('/').pop())));
+        const li = el('li', '', undefined, head);
 
-        if (!isOpen && summaryFacts.length) {
-          const factsDiv = document.createElement('div');
-          factsDiv.className = 'row-facts';
-          for (const fact of summaryFacts) {
-            const chip = document.createElement('span');
-            chip.className = 'chip';
-            chip.textContent = fact.text;
-            chip.title = fact.label;
-            factsDiv.append(chip);
-          }
-          li.append(factsDiv);
-        }
-
-        if (isOpen && allFacts.length) {
-          const dl = document.createElement('dl');
-          dl.className = 'row-details';
+        if (!isOpen) {
+          const summaryFacts = allFacts.filter((f) => f.text.length <= 48).slice(0, 4);
+          if (summaryFacts.length) li.append(el('div', 'row-facts', undefined, ...summaryFacts.map((f) => chip(f.text, '', f.label))));
+        } else if (allFacts.length) {
+          const dl = el('dl', 'row-details');
           for (const fact of allFacts) {
-            const dt = document.createElement('dt');
-            dt.textContent = fact.label;
-            const dd = document.createElement('dd');
             const url = typeof fact.raw === 'string' ? safeUrl(fact.raw) : '';
+            const dd = el('dd');
             if (url) {
-              const a = document.createElement('a');
-              a.href = url;
-              a.textContent = fact.text;
-              a.target = '_blank';
-              a.rel = 'noopener noreferrer';
-              a.addEventListener('click', (ev) => {
-                ev.preventDefault();
-                void bridge.openHostLink(url);
-              });
+              const a = el('a', '', fact.text);
+              a.href = url; a.target = '_blank'; a.rel = 'noopener noreferrer';
+              a.addEventListener('click', (ev) => { ev.preventDefault(); void bridge.openHostLink(url); });
               dd.append(a);
             } else {
               dd.textContent = fact.text;
             }
-            dl.append(dt, dd);
+            dl.append(el('dt', '', fact.label), dd);
           }
           li.append(dl);
         }
 
         const citeUrl = rec ? safeUrl(rec.citationUrl) : '';
-        if (citeUrl) {
-          const actions = document.createElement('div');
-          actions.className = 'row-actions';
-          const openBtn = document.createElement('button');
-          openBtn.type = 'button';
-          openBtn.className = 'link-btn';
-          openBtn.textContent = 'Open in Briand';
-          openBtn.addEventListener('click', () => { void bridge.openHostLink(citeUrl); });
-          actions.append(openBtn);
-          li.append(actions);
-        }
+        if (citeUrl) li.append(el('div', 'row-actions', undefined, linkBtn('Open in Briand', () => { void bridge.openHostLink(citeUrl); })));
         list.append(li);
       }
     }
@@ -280,9 +172,7 @@ export const RECORDS_CARD_HTML = `<!doctype html>
     const next = records.slice();
     for (const [idx, item] of incoming.entries()) {
       const k = recKey(item, records.length + idx);
-      if (seen.has(k)) continue;
-      seen.add(k);
-      next.push(item);
+      if (!seen.has(k)) { seen.add(k); next.push(item); }
     }
     return next;
   }
@@ -292,7 +182,7 @@ export const RECORDS_CARD_HTML = `<!doctype html>
     loading = false;
     pageError = '';
     if (result.isError) {
-      errorText = (result.content && result.content[0] && result.content[0].text) || 'Could not load records.';
+      errorText = errText(result, 'Could not load records.');
       render();
       return;
     }
@@ -302,9 +192,7 @@ export const RECORDS_CARD_HTML = `<!doctype html>
       accessNeeded = data;
       protocol = data.protocol || protocol;
       collectionLabel = data.label || collectionLabel;
-      records = [];
-      hasMore = false;
-      nextCursor = '';
+      records = []; hasMore = false; nextCursor = '';
       render();
       return;
     }
@@ -313,11 +201,7 @@ export const RECORDS_CARD_HTML = `<!doctype html>
     if (data.label) collectionLabel = String(data.label);
     if (data.coverage) coverage = String(data.coverage);
     if (typeof data.totalRecordsAtPath === 'number') totalCount = data.totalRecordsAtPath;
-    const incoming = Array.isArray(data.records)
-      ? data.records
-      : data.record && typeof data.record === 'object'
-        ? [data.record]
-        : [];
+    const incoming = Array.isArray(data.records) ? data.records : data.record && typeof data.record === 'object' ? [data.record] : [];
     records = mergeRecords(incoming, append);
     if (!protocol && records[0] && records[0].protocol) protocol = String(records[0].protocol);
     hasMore = Boolean(data.hasMore && data.nextCursor);
@@ -325,38 +209,25 @@ export const RECORDS_CARD_HTML = `<!doctype html>
     render();
   }
 
-  $('filter-input').addEventListener('input', (ev) => {
-    filterText = ev.target.value || '';
-    render();
-  });
-  $('access-btn').addEventListener('click', () => {
-    if (accessNeeded && accessNeeded.activityUrl) void bridge.openHostLink(accessNeeded.activityUrl);
-  });
+  $('filter-input').addEventListener('input', (ev) => { filterText = ev.target.value || ''; render(); });
+  $('access-btn').addEventListener('click', () => { if (accessNeeded && accessNeeded.activityUrl) void bridge.openHostLink(accessNeeded.activityUrl); });
   $('load-more').addEventListener('click', async () => {
     if (loadingMore || !hasMore || !nextCursor) return;
-    loadingMore = true;
-    pageError = '';
-    render();
+    loadingMore = true; pageError = ''; render();
     try {
       const nextArgs = Object.assign({}, savedInput, { cursor: nextCursor });
       if (protocol && !nextArgs.protocol) nextArgs.protocol = protocol;
       const res = await bridge.callHostTool('record_search', nextArgs);
       if (bridge.isClosed()) return;
-      if (res && res.isError) {
-        pageError = (res.content && res.content[0] && res.content[0].text) || 'Could not load more records.';
-      } else {
-        applyResult(res, true);
-      }
+      if (res && res.isError) pageError = errText(res, 'Could not load more records.');
+      else applyResult(res, true);
     } catch (_) {
       pageError = 'Could not load more records. Try opening in Briand.';
     } finally {
-      loadingMore = false;
-      render();
+      loadingMore = false; render();
     }
-  });
-
-  ${MCP_APP_HOST_BRIDGE_JS}
-  bridge = createBriandBridge({
+  });`,
+  bridgeOpts: `{
     name: 'briand-records-card',
     version: '1.0.0',
     onToolInput(args) {
@@ -368,9 +239,5 @@ export const RECORDS_CARD_HTML = `<!doctype html>
     },
     onToolResult(res) { applyResult(res, false); },
     onRender: render,
-  });
-})();
-</script>
-</body>
-</html>
-`;
+  }`,
+});

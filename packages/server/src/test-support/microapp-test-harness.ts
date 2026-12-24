@@ -11,7 +11,6 @@ import type { BackgroundDwnStore } from '../background-dwn-store.js';
 import type { BackgroundJobLedger } from '../background-jobs.js';
 import type { BackgroundWorkspace } from '../background-workspace.js';
 import type { InferenceProvider, InferenceResult } from '../inference.js';
-import { createDefaultLocalConnectorEntry } from '../mcp/server/index.js';
 import { DelegatedDwnSessionPool } from '../mcp/stores/index.js';
 import { MicroAppArtifactStore } from '../microapp-artifacts.js';
 import { R2AppPublisher } from '../r2-app-publisher.js';
@@ -113,26 +112,18 @@ async function createDeleteEnabledAcquire(
         permissionRequests: normalizeModuleRequests(modules),
       },
     });
-    const upgradedEntry = await createDefaultLocalConnectorEntry({
-      ownerDid: owner,
-      clientId: BACKGROUND_CONTEXT_ID,
-      allowedProtocols: f.allowedModules,
-    });
-    upgradedEntry.entryId = BACKGROUND_CONTEXT_ID;
-    upgradedEntry.grantGeneration = 99;
-    const payload = {
-      ...f.sessionPayload,
-      entryId: BACKGROUND_CONTEXT_ID,
-      clientId: BACKGROUND_CONTEXT_ID,
-      grantGeneration: 99,
-      allowedProtocols: f.allowedModules,
-      allowedMemoryScopes: ['*'],
-      delegateGrants: [...f.sessionPayload.delegateGrants, ...next.delegateGrants!],
-      sessionRevocations: [...f.sessionPayload.sessionRevocations, ...(next.sessionRevocations ?? [])],
-      sealedAt: new Date().toISOString(),
-    };
     upgradedSession = upgradedPool
-      .acquireHandle(upgradedEntry, payload)
+      .acquireHandle({
+        ownerDid: owner,
+        contextId: BACKGROUND_CONTEXT_ID,
+        grantGeneration: 99,
+        allowedProtocols: f.allowedModules,
+        session: {
+          ...f.sessionPayload,
+          delegateGrants: [...f.sessionPayload.delegateGrants, ...next.delegateGrants!],
+          sessionRevocations: [...f.sessionPayload.sessionRevocations, ...(next.sessionRevocations ?? [])],
+        },
+      })
       .then(handle => ({ enbox: handle.enbox, allowedModules: f.allowedModules }));
   };
   if (options.grantImmediately) await grantDelete();

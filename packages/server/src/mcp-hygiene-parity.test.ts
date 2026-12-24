@@ -14,7 +14,6 @@ import {
   MEMORY_MCP_TOOLS,
   MemoryMcpServer,
   SAVE_CARD_URI,
-  createDefaultLocalConnectorEntry,
 } from './mcp/server/index.js';
 import { InMemoryMcpStore } from './test-support/in-memory-mcp-store.js';
 import { resultText } from './mcp/presentation.js';
@@ -26,8 +25,10 @@ import { createBackgroundDwnHarness } from './test-support/background-dwn-harnes
 import { until } from './test-support/background-workspace-harness.js';
 import { startHttpServer } from './test-support/http-test-harness.js';
 import {
+  createDefaultLocalConnectorEntry,
+  createInMemoryBackgroundWorkspace,
   createMcpBackgroundHarness,
-  createStubBackgroundWorkspace,
+  issueTestAccessToken,
   postMcpRpc,
   signInOwnerManagement,
 } from './test-support/mcp-http-harness.js';
@@ -190,6 +191,7 @@ test('MCP hygiene: compact protocol_list, history query filtering, bounded sessi
     ownerDid,
     clientId: 'hygiene-client',
     allowedProtocols: [BRIAND_PROTOCOL_URI, TASKS_URI],
+    moduleAccess: { [TASKS_URI]: 'read' },
   });
   const longMessage = `Alpha context ${'x'.repeat(2000)} target needle zebra ${'y'.repeat(2000)}`;
   const store = new InMemoryMcpStore({
@@ -245,7 +247,7 @@ test('MCP hygiene: compact protocol_list, history query filtering, bounded sessi
       updatedAt: `2026-03-0${idx + 1}T00:00:00Z`,
     })),
   });
-  const bg = createStubBackgroundWorkspace();
+  const bg = createInMemoryBackgroundWorkspace(store, { entry });
   const mcp = new MemoryMcpServer({ ownerDid, connectorEntry: entry, background: bg.workspace, store });
   try {
     // 1. protocol_list no-arg is category-grouped and compact (< 6 KB vs 12.7 KB)
@@ -625,7 +627,7 @@ test('OAuth & connector security: management auth on mutations, single-module re
       'write',
     );
 
-    const restrictedToken = await oauthIssuer.issueAccessToken({
+    const restrictedToken = await issueTestAccessToken(oauthIssuer, {
       entry,
       resource: `${baseUrl}/mcp`,
       scope: 'memory:read module:read',
@@ -724,7 +726,7 @@ test('OAuth & connector security: management auth on mutations, single-module re
       'OAuth discovery omits offline_access from scopes_supported',
     );
 
-    const fullToken = await oauthIssuer.issueAccessToken({ entry, resource: `${baseUrl}/mcp` });
+    const fullToken = await issueTestAccessToken(oauthIssuer, { entry, resource: `${baseUrl}/mcp` });
     const mcpPost = async (method: string, params: Record<string, unknown> = {}, bearer = fullToken.access_token) => {
       const res = await postMcpRpc(baseUrl, bearer, method, params);
       assert.equal(res.status, 200);
@@ -803,6 +805,7 @@ test('MCP self-review bug fixes: record_search(recordId) without path, inferred 
     ownerDid,
     clientId: 'bugfix-client',
     allowedProtocols: [BRIAND_PROTOCOL_URI, TASKS_URI],
+    moduleAccess: { [TASKS_URI]: 'read' },
   });
   const store = new InMemoryMcpStore({
     moduleRecords: [
@@ -815,7 +818,7 @@ test('MCP self-review bug fixes: record_search(recordId) without path, inferred 
       },
     ],
   });
-  const bg = createStubBackgroundWorkspace();
+  const bg = createInMemoryBackgroundWorkspace(store, { entry });
   const mcp = new MemoryMcpServer({
     ownerDid,
     connectorEntry: entry,

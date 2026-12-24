@@ -2,7 +2,9 @@ export { PersistentMcpStagingStore } from './staging-store.js';
 
 export {
   DelegatedDwnSessionPool,
+  type CachedDelegateHandle,
   type DelegatedDwnSessionPoolOptions,
+  type DirectDelegatedSessionInput,
 } from './session-pool.js';
 
 export {
@@ -14,8 +16,7 @@ export {
 
 export {
   hasCurrentModuleGrants,
-  queryModuleRecordByIdFromEnbox,
-  queryModuleRecordsPageFromEnbox,
+  paginateModuleRecords,
   resolveCatalogBundleFromEnbox,
 } from './enbox-module-queries.js';
 

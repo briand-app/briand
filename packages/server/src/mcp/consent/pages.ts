@@ -38,7 +38,6 @@ export function renderOAuthUpgradeConfirmHtml(params: {
   verifiedOrigin?: string;
   redirectUri?: string;
   allLoopbackRedirects?: boolean;
-  confirmToken: string;
   consentCsrf?: string;
   existingScopes: string[];
   requestedScopes: string[];
@@ -49,7 +48,6 @@ export function renderOAuthUpgradeConfirmHtml(params: {
 }): string {
   const safeName = escapeHtml(params.displayName);
   const safeTx = escapeHtml(params.transactionId);
-  const safeToken = escapeHtml(params.confirmToken);
   const safeConsentCsrf = params.consentCsrf ? escapeHtml(params.consentCsrf) : '';
   const safeOrigin = params.verifiedOrigin ? escapeHtml(params.verifiedOrigin) : '';
   const redirectHost = formatRedirectHost(params.redirectUri);
@@ -101,9 +99,8 @@ export function renderOAuthUpgradeConfirmHtml(params: {
         }</div>
       </div>
     </section>
-    <form id="confirm-upgrade-form" method="POST" action="/oauth/authorize/${safeTx}/confirm">
-      <input type="hidden" name="consent_submitted" value="1" />
-      <input type="hidden" name="confirm_token" value="${safeToken}" />${safeConsentCsrf ? `\n      <input type="hidden" name="consent_csrf" value="${safeConsentCsrf}" />` : ''}
+    <form id="confirm-upgrade-form" method="POST" action="/oauth/authorize/${safeTx}/verify">
+      <input type="hidden" name="consent_submitted" value="1" />${safeConsentCsrf ? `\n      <input type="hidden" name="consent_csrf" value="${safeConsentCsrf}" />` : ''}
       ${advancedHtml}
       <div class="btn-row">
         <button class="btn" type="submit" name="decision" value="continue">Continue to ${safeName}</button>
@@ -177,7 +174,7 @@ export function renderOAuthAuthorizeHtml(params: {
         : defaultConsentScopeSet.has(scope),
   );
   const checkedScopeSet = new Set<string>(initialApprovedScopes);
-  const { html: advancedHtml, initialMemoryScopes } = renderAdvancedPermissionsDetails({
+  const { html: advancedHtml } = renderAdvancedPermissionsDetails({
     summaryLabel: 'Customize permissions (Advanced)',
     open: Boolean(safeErr),
     checkedScopeSet,
@@ -216,11 +213,6 @@ export function renderOAuthAuthorizeHtml(params: {
 
     <form id="verify-form" method="POST" action="/oauth/authorize/${safeTx}/verify">
       <input type="hidden" name="consent_submitted" value="1" />${safeConsentCsrf ? `\n      <input type="hidden" name="consent_csrf" value="${safeConsentCsrf}" />` : ''}
-      <input type="hidden" id="consent-edited-input" name="consent_edited" value="0" />
-      <input type="hidden" id="scopes-edited-input" name="scopes_edited" value="0" />
-      <input type="hidden" id="memory-scopes-edited-input" name="memory_scopes_edited" value="0" />
-      <input type="hidden" name="initial_approved_scopes" value="${escapeHtml(initialApprovedScopes.join(' '))}" />
-      <input type="hidden" name="initial_memory_scopes" value="${escapeHtml(initialMemoryScopes.join(' '))}" />
       <input type="hidden" name="consent_mode" value="${isUpgrade ? 'upgrade_prefilled' : 'initial'}" />
 
       <section class="summary-card" aria-label="What ${safeName} can do">

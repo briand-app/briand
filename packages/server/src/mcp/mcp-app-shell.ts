@@ -4,6 +4,7 @@
  * strict JSON-RPC 2.0 `ui/initialize` handshake with ChatGPT `window.openai`
  * Skybridge fallback, and textContent-only rendering helpers.
  */
+import { BRIAND_MARK_SVG } from './brand.js';
 
 export const MCP_APP_MIME_TYPE = 'text/html;profile=mcp-app';
 
@@ -83,6 +84,8 @@ export const MCP_APP_BASE_CSS = `
   .row-details dt { color: var(--ink-2); font-weight: 550; }
   .row-details dd { margin: 0; overflow-wrap: anywhere; }
   .row-actions { display: flex; flex-wrap: wrap; align-items: center; gap: 8px; }
+  .row-date { margin-left: auto; font-size: 11.5px; color: var(--ink-2); }
+  .edit-err { font-size: 12px; color: var(--bad); }
   .callout { border: 1px solid var(--line); border-radius: var(--radius); background: var(--warn-bg); color: var(--warn); padding: 9px 12px; font-size: 13px; display: flex; flex-direction: column; gap: 6px; }
   .callout strong { font-weight: 650; }
   .callout ul { margin: 0; padding-left: 18px; color: var(--ink); }
@@ -106,6 +109,7 @@ export const MCP_APP_BASE_CSS = `
  * Provides safeUrl, callHostTool, openHostLink, sendHostFollowUp, updateModelContext, and resize.
  */
 export const MCP_APP_HOST_BRIDGE_JS = `
+  ${safeCardUrl.toString()}
   function createBriandBridge(opts) {
     const host = window.parent;
     let nextId = 1, mcpAppsReady = false, torndown = false;
@@ -138,15 +142,7 @@ export const MCP_APP_HOST_BRIDGE_JS = `
       }
       pending.clear();
     }
-    const safeUrl = (u) => {
-      if (typeof u !== 'string') return '';
-      try {
-        const parsed = new URL(u);
-        if (parsed.protocol === 'https:') return parsed.href;
-        if (parsed.protocol === 'http:' && (parsed.hostname === 'localhost' || parsed.hostname === '127.0.0.1')) return parsed.href;
-      } catch (_) {}
-      return '';
-    };
+    const safeUrl = safeCardUrl;
     const resize = () => {
       if (torndown) return;
       send({
@@ -275,3 +271,86 @@ export const MCP_APP_HOST_BRIDGE_JS = `
     return { safeUrl, resize, callHostTool, openHostLink, sendHostFollowUp, updateModelContext, isMcpAppsReady: () => mcpAppsReady, isClosed: () => torndown };
   }
 `;
+
+const MCP_APP_DOM_HELPERS_JS = `
+  const $ = (id) => document.getElementById(id);
+  const el = (tag, cls, text, ...kids) => {
+    const n = document.createElement(tag);
+    if (cls) n.className = cls;
+    if (text !== undefined && text !== null) n.textContent = text;
+    if (kids.length) n.append(...kids);
+    return n;
+  };
+  const chip = (text, cls, title) => {
+    const c = el('span', cls ? 'chip ' + cls : 'chip', text);
+    if (title) c.title = title;
+    return c;
+  };
+  const linkBtn = (text, onClick) => {
+    const b = el('button', 'link-btn', text);
+    b.type = 'button';
+    b.addEventListener('click', onClick);
+    return b;
+  };
+  const setStatus = (show, text, tone, busy) => {
+    $('status').hidden = !show;
+    if (!show) return;
+    $('status').dataset.tone = tone || '';
+    $('status').dataset.busy = String(Boolean(busy));
+    $('status-text').textContent = text;
+  };
+  const errText = (res, fallback) => (res && res.content && res.content[0] && res.content[0].text) || fallback;
+  const fmtDate = (iso, withTime) => {
+    if (!iso) return '';
+    const day = /^(\\d{4})-(\\d{2})-(\\d{2})$/.exec(iso);
+    const dt = day ? new Date(Number(day[1]), Number(day[2]) - 1, Number(day[3])) : new Date(iso);
+    if (Number.isNaN(dt.getTime())) return '';
+    return day || !withTime
+      ? dt.toLocaleDateString(undefined, { month: 'short', day: 'numeric', year: 'numeric' })
+      : dt.toLocaleString(undefined, { month: 'short', day: 'numeric', year: 'numeric', hour: 'numeric', minute: '2-digit' });
+  };
+  let bridge = null;
+  const safeUrl = (u) => (bridge ? bridge.safeUrl(u) : '');
+  const resizeSafe = () => { if (bridge) bridge.resize(); };
+`;
+
+export function renderMcpAppCard(opts: {
+  title: string;
+  statusText: string;
+  metaRow?: boolean;
+  extraCss?: string;
+  bodyHtml: string;
+  scriptBody: string;
+  bridgeOpts: string;
+}): string {
+  return `<!doctype html>
+<html lang="en">
+<head>
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width, initial-scale=1">
+<style>${MCP_APP_BASE_CSS}${opts.extraCss ?? ''}</style>
+</head>
+<body>
+<main class="card" aria-live="polite">
+  <header>
+    <span class="mark">${BRIAND_MARK_SVG}</span>
+    <div class="head-copy">
+      <p class="brand">Briand<span>.</span></p>
+      <h1 id="headline">${opts.title}</h1>${opts.metaRow ? '\n      <div class="meta-row" id="meta-row" hidden></div>' : ''}
+    </div>
+  </header>
+  <p class="status" id="status"><span class="dot"></span><span id="status-text">${opts.statusText}</span></p>
+${opts.bodyHtml}
+</main>
+<script>
+(() => {
+${MCP_APP_DOM_HELPERS_JS}
+${opts.scriptBody}
+${MCP_APP_HOST_BRIDGE_JS}
+  bridge = createBriandBridge(${opts.bridgeOpts});
+})();
+</script>
+</body>
+</html>
+`;
+}

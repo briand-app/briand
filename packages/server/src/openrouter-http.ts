@@ -1,6 +1,7 @@
 import type { TraceUsage } from '@briand/shared/traces';
 
 export type Usage = TraceUsage;
+export const OPENROUTER_CHAT_ENDPOINT = 'https://openrouter.ai/api/v1/chat/completions';
 
 export const finite = (value: unknown): number =>
   typeof value === 'number' && Number.isFinite(value) && value >= 0 ? value : 0;
@@ -52,6 +53,58 @@ export async function abortable<T>(operation: Promise<T>, signal?: AbortSignal, 
     signal.addEventListener('abort', abort, { once: true });
     operation.then(resolve, reject).finally(() => signal.removeEventListener('abort', abort));
   });
+}
+
+export function postOpenRouter(options: {
+  endpoint?: string;
+  apiKey: string;
+  title: string;
+  purpose: string;
+  body: unknown;
+  signal: AbortSignal;
+  fetch?: typeof fetch;
+}): Promise<Response> {
+  return abortable(
+    (options.fetch ?? fetch)(options.endpoint ?? OPENROUTER_CHAT_ENDPOINT, {
+      method: 'POST',
+      redirect: 'error',
+      signal: options.signal,
+      headers: {
+        'Content-Type': 'application/json',
+        Authorization: `Bearer ${options.apiKey}`,
+        'X-Title': options.title,
+        'x-enbox-usage-purpose': options.purpose,
+      },
+      body: JSON.stringify(options.body),
+    }),
+    options.signal,
+  );
+}
+
+/** Bounds a binary ReadableStream by byte count and AbortSignal, cancelling upstream on overflow or abort. */
+export function boundedStream(
+  source: ReadableStream<Uint8Array>,
+  signal: AbortSignal,
+  maxBytes: number,
+  mapError: (err: unknown) => Error,
+): ReadableStream<Uint8Array> {
+  let total = 0;
+  const out = new TransformStream<Uint8Array, Uint8Array>({
+    transform(chunk, controller) {
+      total += chunk.byteLength;
+      if (total > maxBytes) controller.error(mapError(new Error('Stream exceeded size limit.')));
+      else controller.enqueue(chunk);
+    },
+  });
+  const abortCtrl = new AbortController();
+  const onAbort = () => abortCtrl.abort(mapError(signal.reason));
+  if (signal.aborted) onAbort();
+  else signal.addEventListener('abort', onAbort, { once: true });
+  source
+    .pipeTo(out.writable, { signal: abortCtrl.signal, preventAbort: true })
+    .catch(err => out.writable.abort(mapError(err)).catch(() => {}))
+    .finally(() => signal.removeEventListener('abort', onAbort));
+  return out.readable;
 }
 
 export interface ReadBoundedBodyOptions {

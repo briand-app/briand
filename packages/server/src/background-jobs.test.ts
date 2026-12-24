@@ -359,12 +359,13 @@ test('forgetting a source redacts its jobs and descendants, fences running work,
   }
 });
 
-test('dependent work survives a full account queue without blocking parent completion', async () => {
+test('dependent work enqueues directly on parent completion bypassing the external account queue cap', async () => {
   const f = await fixture();
   try {
     const root = f.ledger.enqueue(request('parent'));
     const lease = f.ledger.claim(5000)!;
     for (let index = 0; index < 99; index++) f.ledger.enqueue(request(`full-${index}`));
+    assert.throws(() => f.ledger.enqueue(request('over-quota')), /Too much work/);
     f.ledger.complete(
       lease,
       { saved: true },
@@ -377,10 +378,6 @@ test('dependent work survives a full account queue without blocking parent compl
       })),
     );
     assert.equal(f.ledger.get(alice, root.id).status, 'succeeded');
-    assert.equal(f.ledger.enqueuePendingFollowups(), 0);
-    const next = f.ledger.claim(5000)!;
-    f.ledger.complete(next, {});
-    assert.equal(f.ledger.enqueuePendingFollowups(), 1);
     assert.equal(f.ledger.actorJobs(alice, 'connector-to-revoke').length, 2);
   } finally {
     await f.close();

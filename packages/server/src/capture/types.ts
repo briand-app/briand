@@ -7,7 +7,6 @@ import type {
 import type { PortableFileRef } from '@briand/shared/files-protocol';
 import type { DirectoryModule } from '@briand/shared/module-directory';
 import { canonicalJson, isRecord } from '@briand/shared/record-schema';
-import type { TracePolicyAudit, TraceUsage } from '@briand/shared/traces';
 import type {
   CaptureCandidate,
   CaptureEvidence,
@@ -19,7 +18,6 @@ import type {
   CaptureValidationIssue,
 } from '@briand/shared/workspace-protocol';
 import { JobWaitError, type JobExecutionContext } from '../background-job-runner.js';
-import type { InferenceProvider } from '../inference.js';
 import type { SafetyChecker } from '../safety-classifier.js';
 import type { validateImportedSchema } from '../schema-validation.js';
 import type { CaptureService } from './service.js';
@@ -55,7 +53,6 @@ export interface CaptureInput {
   conversationId?: string;
   messageId?: string;
   actorId?: string;
-  recentContext?: Array<{ role: 'user' | 'assistant'; content: string }>;
   mcpRequestDigest?: string;
   candidates?: Array<{
     operation?: 'save' | 'update' | 'delete';
@@ -89,7 +86,6 @@ export type BackgroundDataExecutor = (
 
 export interface CaptureServiceOptions {
   data: BackgroundDataExecutor;
-  inference?: InferenceProvider;
   safety?: SafetyChecker;
   requireSafety?: boolean;
   checkRequester?: (context: JobExecutionContext, module: string, access?: 'read' | 'write') => string | undefined;
@@ -118,24 +114,12 @@ export interface ResolvedCandidate {
   contextId?: string;
 }
 
-export interface CaptureCheckpointTrace {
-  model?: string;
-  usage?: TraceUsage;
-  generationId?: string;
-  finishReason?: string;
-  reasoningDetails?: unknown[];
-  policy?: TracePolicyAudit;
-  rawOutput?: string;
-  rejectedCandidates?: Array<{ module?: string; path?: string; reason: string }>;
-}
-
 export interface CaptureCheckpoint {
   candidates: CaptureCandidate[];
   results: CaptureResult[];
   resolved: Record<string, ResolvedCandidate>;
   /** Separately checkpointed portable files resolved/promoted before record commit (Plan 17). */
   promotedFiles?: Record<string, PortableFileRef>;
-  trace?: CaptureCheckpointTrace;
 }
 
 export interface ReviewWait {

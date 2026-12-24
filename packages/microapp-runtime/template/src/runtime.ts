@@ -7,7 +7,7 @@ import {
   type TypedModule,
 } from '@enbox/browser';
 import { useEnboxConnection, useFeature } from '@enbox/react';
-import { buildTypedModulesMap, clearDecodedSnapshots } from './runtime-modules';
+import { buildTypedModulesMap } from './runtime-modules';
 import { buildAppStoreDefinition } from './runtime-store';
 import {
   externalHostsOf,
@@ -23,8 +23,9 @@ import {
 
 export { parseCsv, parseRss } from './data-parsers';
 export { createObservedCollection } from './runtime-collections';
-export { clearDecodedSnapshots, setRecordValidator, validateRecordData } from './runtime-modules';
+export { setRecordValidator, validateRecordData } from './runtime-modules';
 export {
+  createParent,
   EMPTY_COLLECTION_STATE,
   externalHostsOf,
   FILES_PROTOCOL_URI,
@@ -35,10 +36,13 @@ export {
   type AcquiredFileMedia,
   type AppBootData,
   type AppCollectionOptions,
+  type AppPathDescriptor,
   type AppRecord,
   type AppStoreApi,
   type FileMediaRef,
   type ObservedCollectionStore,
+  type PreviewFixtures,
+  type PreviewRow,
 } from './runtime-types';
 
 const emptyManifest: AppManifest = {
@@ -96,14 +100,12 @@ export const appMeta = {
 
 // Initialized with the boot data loaded by bootstrap.ts before importing ./app.js.
 // Demo mode uses in-memory fixtures via createDemoApplication and never needs live TypedModule graphs.
-let liveTypedModules = activeBoot.demo
-  ? new Map<string, TypedModule<any, any>>()
-  : buildTypedModulesMap(activeBoot, () => activeEnboxGetter?.());
+let liveTypedModules = activeBoot.demo ? new Map<string, TypedModule<any, any>>() : buildTypedModulesMap(activeBoot);
 export let AppStore = buildAppStoreDefinition(activeBoot, liveTypedModules);
 
 export function createLiveApplication(boot: AppBootData): ApplicationRuntime {
   setBootData(boot);
-  liveTypedModules = buildTypedModulesMap(boot, () => activeEnboxGetter?.());
+  liveTypedModules = buildTypedModulesMap(boot);
   AppStore = buildAppStoreDefinition(boot, liveTypedModules);
 
   const key = `briand-app:${boot.manifest.appId}:password`;
@@ -143,11 +145,6 @@ export function createLiveApplication(boot: AppBootData): ApplicationRuntime {
   });
 
   setActiveEnboxGetter(() => application.connection.getSnapshot().enbox);
-  application.connection.subscribe(snapshot => {
-    if (snapshot.phase === 'disconnected') {
-      clearDecodedSnapshots();
-    }
-  });
   return application;
 }
 

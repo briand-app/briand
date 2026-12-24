@@ -6,7 +6,17 @@ import type {
   StoreCollectionState,
   TypedMaterializedRecord,
 } from '@enbox/browser';
-import type { PreviewFixtures } from './preview-records';
+
+export type PreviewRow = {
+  id: string;
+  data: Record<string, any>;
+  dataCid: string;
+  contextId?: string;
+  parentContextId?: string;
+  createdAt: string;
+  updatedAt: string;
+};
+export type PreviewFixtures = Record<string, PreviewRow[]>;
 
 export type AppPermission = 'read' | 'write' | 'delete';
 
@@ -218,6 +228,17 @@ export function resolveDeclaredBinding(
     throw new Error(`This app has not requested ${requiredPermission} permission for this collection.`);
   }
   return { binding, bundle, descriptor };
+}
+
+export function createParent(path: Pick<AppPathDescriptor, 'parentPath'>, value: unknown): string | undefined {
+  if (!path.parentPath) {
+    if (value !== undefined) throw new Error('This record does not have a parent.');
+    return undefined;
+  }
+  if (typeof value !== 'string' || !value || value.length > 600 || value.split('/').some(part => !part)) {
+    throw new Error('Choose a parent record for this item.');
+  }
+  return value;
 }
 
 export function isSingletonPath(bundle: AppModuleBundle, path: string): boolean {

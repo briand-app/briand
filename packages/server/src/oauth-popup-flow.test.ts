@@ -14,7 +14,11 @@ import { createApp } from './app.js';
 import { InferenceAuth } from './inference-auth.js';
 import { createInProcessDwnRpc } from './test-support/background-dwn-harness.js';
 import { pkceChallenge, startHttpServer } from './test-support/http-test-harness.js';
-import { approveWalletConnectRelay, createMcpFixtureInference } from './test-support/mcp-http-harness.js';
+import {
+  approveWalletConnectRelay,
+  createMcpFixtureInference,
+  parseAuthorizePageHtml,
+} from './test-support/mcp-http-harness.js';
 import { OAuthIssuer } from './wallet-oauth/oidc-issuer.js';
 
 const TEST_MASTER_KEY = 'oauth-popup-flow-master-key-32-bytes-ok!';
@@ -71,10 +75,23 @@ test('Same-browser dweb-connect popup flow completes without verification emojis
       const verifier = randomBytes(32).toString('base64url');
       const challenge = pkceChallenge(verifier);
       const r = await fetch(
-        `${baseUrl}/oauth/authorize?response_type=code&client_id=${encodeURIComponent(client.clientId)}&redirect_uri=${encodeURIComponent('http://127.0.0.1:9988/cb')}&code_challenge=${challenge}&code_challenge_method=S256&resource=${encodeURIComponent(`${baseUrl}/mcp`)}&scope=${encodeURIComponent('memory:read module:read offline_access')}&format=json`,
+        `${baseUrl}/oauth/authorize?response_type=code&client_id=${encodeURIComponent(client.clientId)}&redirect_uri=${encodeURIComponent('http://127.0.0.1:9988/cb')}&code_challenge=${challenge}&code_challenge_method=S256&resource=${encodeURIComponent(`${baseUrl}/mcp`)}&scope=${encodeURIComponent('memory:read module:read offline_access')}`,
       );
       assert.equal(r.status, 200);
-      return { verifier, ...((await r.json()) as { transaction_id: string; wallet_uri: string }) };
+      const parsed = parseAuthorizePageHtml(r, await r.text());
+      return {
+        verifier,
+        transaction_id: parsed.txId,
+        wallet_uri: parsed.walletUri,
+        cookie: parsed.cookie,
+        consentCsrf: parsed.consentCsrf,
+        popupHeaders: (origin = baseUrl) => ({
+          Origin: origin,
+          'Content-Type': 'application/json',
+          Cookie: parsed.cookie,
+          'X-Briand-Consent-Csrf': parsed.consentCsrf,
+        }),
+      };
     };
 
     // 1. HTML authorize page opens in clean stage="open" with popup button and NO upfront emojis
@@ -96,7 +113,7 @@ test('Same-browser dweb-connect popup flow completes without verification emojis
     // Foreign Origin rejected
     const badOriginRes = await fetch(`${baseUrl}/oauth/authorize/${tx.transaction_id}/popup-request`, {
       method: 'POST',
-      headers: { Origin: 'https://evil.example', 'Content-Type': 'application/json' },
+      headers: tx.popupHeaders('https://evil.example'),
       body: JSON.stringify({ walletEpk: pub1, walletOrigin: WALLET_ORIGIN }),
     });
     assert.equal(badOriginRes.status, 403);
@@ -104,7 +121,7 @@ test('Same-browser dweb-connect popup flow completes without verification emojis
     // Wrong walletOrigin rejected
     const badWalletOrigin = await fetch(`${baseUrl}/oauth/authorize/${tx.transaction_id}/popup-request`, {
       method: 'POST',
-      headers: { Origin: baseUrl, 'Content-Type': 'application/json' },
+      headers: tx.popupHeaders(),
       body: JSON.stringify({ walletEpk: pub1, walletOrigin: 'https://evil-wallet.example' }),
     });
     assert.equal(badWalletOrigin.status, 400);
@@ -112,7 +129,7 @@ test('Same-browser dweb-connect popup flow completes without verification emojis
     // Private X25519 JWK rejected
     const privKeyRes = await fetch(`${baseUrl}/oauth/authorize/${tx.transaction_id}/popup-request`, {
       method: 'POST',
-      headers: { Origin: baseUrl, 'Content-Type': 'application/json' },
+      headers: tx.popupHeaders(),
       body: JSON.stringify({ walletEpk: priv1, walletOrigin: WALLET_ORIGIN }),
     });
     assert.equal(privKeyRes.status, 400);
@@ -120,7 +137,7 @@ test('Same-browser dweb-connect popup flow completes without verification emojis
     // Response before popup-request rejected (409 handshake-required)
     const earlyResp = await fetch(`${baseUrl}/oauth/authorize/${tx.transaction_id}/popup-response`, {
       method: 'POST',
-      headers: { Origin: baseUrl, 'Content-Type': 'application/json' },
+      headers: tx.popupHeaders(),
       body: JSON.stringify({ payload: 'a.b.c.d.e' }),
     });
     assert.equal(earlyResp.status, 409);
@@ -128,7 +145,7 @@ test('Same-browser dweb-connect popup flow completes without verification emojis
     // 3. First popup request issued -> user closes popup -> second popup request rotates key cleanly
     const pop1Res = await fetch(`${baseUrl}/oauth/authorize/${tx.transaction_id}/popup-request`, {
       method: 'POST',
-      headers: { Origin: baseUrl, 'Content-Type': 'application/json' },
+      headers: tx.popupHeaders(),
       body: JSON.stringify({ walletEpk: pub1, walletOrigin: WALLET_ORIGIN }),
     });
     assert.equal(pop1Res.status, 200);
@@ -151,7 +168,7 @@ test('Same-browser dweb-connect popup flow completes without verification emojis
     const pub2 = await X25519.computePublicKey({ key: priv2 });
     const pop2Res = await fetch(`${baseUrl}/oauth/authorize/${tx.transaction_id}/popup-request`, {
       method: 'POST',
-      headers: { Origin: baseUrl, 'Content-Type': 'application/json' },
+      headers: tx.popupHeaders(),
       body: JSON.stringify({ walletEpk: pub2, walletOrigin: WALLET_ORIGIN }),
     });
     assert.equal(pop2Res.status, 200);
@@ -182,7 +199,7 @@ test('Same-browser dweb-connect popup flow completes without verification emojis
     // Submit response, verify duplicate is idempotent, conflicting payload returns 409
     const respOk = await fetch(`${baseUrl}/oauth/authorize/${tx.transaction_id}/popup-response`, {
       method: 'POST',
-      headers: { Origin: baseUrl, 'Content-Type': 'application/json' },
+      headers: tx.popupHeaders(),
       body: JSON.stringify({ payload: sealed2 }),
     });
     assert.equal(respOk.status, 200);
@@ -190,14 +207,14 @@ test('Same-browser dweb-connect popup flow completes without verification emojis
 
     const respDup = await fetch(`${baseUrl}/oauth/authorize/${tx.transaction_id}/popup-response`, {
       method: 'POST',
-      headers: { Origin: baseUrl, 'Content-Type': 'application/json' },
+      headers: tx.popupHeaders(),
       body: JSON.stringify({ payload: sealed2 }),
     });
     assert.equal(respDup.status, 200);
 
     const respConflict = await fetch(`${baseUrl}/oauth/authorize/${tx.transaction_id}/popup-response`, {
       method: 'POST',
-      headers: { Origin: baseUrl, 'Content-Type': 'application/json' },
+      headers: tx.popupHeaders(),
       body: JSON.stringify({ payload: 'x.y.z.w.v' }),
     });
     assert.equal(respConflict.status, 409);
@@ -205,8 +222,14 @@ test('Same-browser dweb-connect popup flow completes without verification emojis
     // Verify completes with 303 redirect containing code and exchanges at /oauth/token
     const verifyRes = await fetch(`${baseUrl}/oauth/authorize/${tx.transaction_id}/verify`, {
       method: 'POST',
-      headers: { 'Content-Type': 'application/x-www-form-urlencoded', Accept: 'text/html' },
+      headers: {
+        'Content-Type': 'application/x-www-form-urlencoded',
+        Accept: 'text/html',
+        Cookie: tx.cookie,
+        Origin: baseUrl,
+      },
       body: new URLSearchParams({
+        consent_csrf: tx.consentCsrf,
         consent_submitted: '1',
         consent_mode: 'initial',
         approved_scopes: 'memory:read module:read offline_access',
@@ -243,7 +266,7 @@ test('Same-browser dweb-connect popup flow completes without verification emojis
     const sPop1 = (await (
       await fetch(`${baseUrl}/oauth/authorize/${staleTx.transaction_id}/popup-request`, {
         method: 'POST',
-        headers: { Origin: baseUrl, 'Content-Type': 'application/json' },
+        headers: staleTx.popupHeaders(),
         body: JSON.stringify({ walletEpk: sPub1, walletOrigin: WALLET_ORIGIN }),
       })
     ).json()) as { jwe: string };
@@ -255,7 +278,7 @@ test('Same-browser dweb-connect popup flow completes without verification emojis
     const sPub2 = await X25519.computePublicKey({ key: sPriv2 });
     await fetch(`${baseUrl}/oauth/authorize/${staleTx.transaction_id}/popup-request`, {
       method: 'POST',
-      headers: { Origin: baseUrl, 'Content-Type': 'application/json' },
+      headers: staleTx.popupHeaders(),
       body: JSON.stringify({ walletEpk: sPub2, walletOrigin: WALLET_ORIGIN }),
     });
     const staleApproval = await executeConnectApproval({
@@ -274,13 +297,18 @@ test('Same-browser dweb-connect popup flow completes without verification emojis
     });
     await fetch(`${baseUrl}/oauth/authorize/${staleTx.transaction_id}/popup-response`, {
       method: 'POST',
-      headers: { Origin: baseUrl, 'Content-Type': 'application/json' },
+      headers: staleTx.popupHeaders(),
       body: JSON.stringify({ payload: staleSealed }),
     });
     const staleVerify = await fetch(`${baseUrl}/oauth/authorize/${staleTx.transaction_id}/verify`, {
       method: 'POST',
-      headers: { 'Content-Type': 'application/json', Accept: 'application/json' },
-      body: JSON.stringify({ consent_mode: 'initial' }),
+      headers: {
+        'Content-Type': 'application/x-www-form-urlencoded',
+        Cookie: staleTx.cookie,
+        Origin: baseUrl,
+      },
+      body: new URLSearchParams({ consent_csrf: staleTx.consentCsrf, consent_mode: 'initial' }).toString(),
+      redirect: 'manual',
     });
     assert.equal(staleVerify.status, 401);
 
@@ -288,7 +316,7 @@ test('Same-browser dweb-connect popup flow completes without verification emojis
     const denyTx = await startTx();
     const denyRes = await fetch(`${baseUrl}/oauth/authorize/${denyTx.transaction_id}/popup-response`, {
       method: 'POST',
-      headers: { Origin: baseUrl, 'Content-Type': 'application/json' },
+      headers: denyTx.popupHeaders(),
       body: JSON.stringify({ payload: 'DENIED' }),
     });
     assert.equal(denyRes.status, 200);
@@ -308,8 +336,13 @@ test('Same-browser dweb-connect popup flow completes without verification emojis
     assert.equal(relayStatus.verification_symbols.length, 3);
     const relayVerify = await fetch(`${baseUrl}/oauth/authorize/${relayTx.transaction_id}/verify`, {
       method: 'POST',
-      headers: { 'Content-Type': 'application/json', Accept: 'application/json' },
-      body: JSON.stringify({ consent_mode: 'initial' }),
+      headers: {
+        'Content-Type': 'application/x-www-form-urlencoded',
+        Cookie: relayTx.cookie,
+        Origin: baseUrl,
+      },
+      body: new URLSearchParams({ consent_csrf: relayTx.consentCsrf, consent_mode: 'initial' }).toString(),
+      redirect: 'manual',
     });
     assert.equal(relayVerify.status, 200);
   } finally {

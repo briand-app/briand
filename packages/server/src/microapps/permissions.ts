@@ -11,168 +11,80 @@ import {
 import { protocolPaths, type ProtocolBundle } from '@briand/shared/record-schema';
 import { JobExecutionError } from '../background-job-runner.js';
 
-interface BaseModuleAccess {
-  baseWriteModules: string[];
-  baseDeleteModules: string[];
-  allowParentExpansion: boolean;
-  protectPreviousNonWritableParents: boolean;
-  previousNonWritableModules: Set<string>;
-}
-
-// Preserve existing per-operation permissions independently across revisions:
-// - 'read-only' (or writeModules: []): no writes or deletes anywhere.
-// - 'keep' (or omitted revisionAccess + omitted writeModules on a revision): exact existing write & delete
-//   bindings only; newly added collections stay read-only and existing read-only parents never expand.
-// - 'allow-added': exact existing write & delete bindings preserved independently (an existing ['read', 'write']
-//   never gains 'delete', an existing ['read', 'delete'] never gains 'write', existing read-only never expands),
-//   while newly added collections become eligible for write and delete.
-// - 'automatic': reconsider write & delete across all selected collections based on app features.
-// - Legacy/API revisions omitting revisionAccess while passing non-empty writeModules: honor writeModules for
-//   writes, preserve exact prior delete permissions for existing bindings (never expanding ['read', 'write'] to
-//   include 'delete'), and allow write+delete on newly added or newly write-enabled collections.
-function computeBaseModuleAccess(input: AppBuildInput, previous: PersonalApp | undefined): BaseModuleAccess {
-  const previousBindingsByModule = new Map(
-    (previous?.manifest.bindings ?? []).map(binding => [binding.module, binding.permissions]),
-  );
-  const previousExistingWrites = previous
-    ? previous.manifest.bindings
-        .filter(binding => binding.permissions.includes('write') && input.modules.includes(binding.module))
-        .map(binding => binding.module)
-    : [];
-  const previousExistingDeletes = previous
-    ? previous.manifest.bindings
-        .filter(binding => binding.permissions.includes('delete') && input.modules.includes(binding.module))
-        .map(binding => binding.module)
-    : [];
-  const previousNonWritableModules = new Set(
-    previous
-      ? previous.manifest.bindings
-          .filter(binding => !binding.permissions.includes('write'))
-          .map(binding => binding.module)
-      : [],
-  );
-  const newlyAddedModules = previous ? input.modules.filter(uri => !previousBindingsByModule.has(uri)) : input.modules;
-
-  if (!previous) {
-    return {
-      baseWriteModules: input.writeModules ?? input.modules,
-      baseDeleteModules: input.writeModules ?? input.modules,
-      allowParentExpansion: true,
-      protectPreviousNonWritableParents: false,
-      previousNonWritableModules,
-    };
-  }
-
-  if (input.revisionAccess === 'read-only' || input.writeModules?.length === 0) {
-    return {
-      baseWriteModules: [],
-      baseDeleteModules: [],
-      allowParentExpansion: false,
-      protectPreviousNonWritableParents: false,
-      previousNonWritableModules,
-    };
-  }
-  if (input.revisionAccess === 'automatic') {
-    const scope = input.writeModules ?? input.modules;
-    return {
-      baseWriteModules: scope,
-      baseDeleteModules: scope,
-      allowParentExpansion: true,
-      protectPreviousNonWritableParents: false,
-      previousNonWritableModules,
-    };
-  }
-  if (input.revisionAccess === 'allow-added') {
-    return {
-      baseWriteModules: [...new Set([...previousExistingWrites, ...newlyAddedModules])],
-      baseDeleteModules: [...new Set([...previousExistingDeletes, ...newlyAddedModules])],
-      allowParentExpansion: true,
-      protectPreviousNonWritableParents: true,
-      previousNonWritableModules,
-    };
-  }
-  if (input.revisionAccess === 'keep' || input.writeModules === undefined) {
-    return {
-      baseWriteModules: previousExistingWrites,
-      baseDeleteModules: previousExistingDeletes,
-      allowParentExpansion: false,
-      protectPreviousNonWritableParents: true,
-      previousNonWritableModules,
-    };
-  }
-
-  // Explicit writeModules on a revision without revisionAccess: preserve existing delete permissions
-  // independently (existing ['read', 'write'] never expands to 'delete', existing ['read', 'delete'] stays
-  // delete-only unless explicitly listed), drop prior 'delete' on modules removed from writeModules that
-  // previously had 'write', and allow write+delete on newly added or newly write-enabled collections.
-  const explicitWriteSet = new Set(input.writeModules);
-  const retainedPreviousDeletes = previousExistingDeletes.filter(uri => {
-    if (explicitWriteSet.has(uri)) return true;
-    const prior = previousBindingsByModule.get(uri);
-    return prior ? !prior.includes('write') : false;
-  });
-  const newlyEnabledDeletes = input.writeModules.filter(uri => {
-    const prior = previousBindingsByModule.get(uri);
-    if (!prior) return true;
-    return !prior.includes('write') && !prior.includes('delete');
-  });
-  return {
-    baseWriteModules: input.writeModules,
-    baseDeleteModules: [...new Set([...retainedPreviousDeletes, ...newlyEnabledDeletes])],
-    allowParentExpansion: true,
-    protectPreviousNonWritableParents: true,
-    previousNonWritableModules,
-  };
-}
-
-// Topic 10: on new apps (or when adding new child+parent collections or reconsidering all permissions),
-// keep required cross-module parent modules eligible for write whenever a child module is writable so new
-// users can create a parent when empty. Never silently expand an existing non-writable parent unless the
-// owner explicitly selected revisionAccess: 'automatic'.
-function expandParentWriteModules(access: BaseModuleAccess, selectedBundles: readonly ProtocolBundle[]): Set<string> {
-  const expanded = new Set(access.baseWriteModules);
-  if (expanded.size === 0 || !access.allowParentExpansion) return expanded;
-
-  const selectedByUri = new Map(selectedBundles.map(b => [b.definition.module, b]));
-  let changed = true;
-  while (changed) {
-    changed = false;
-    for (const uri of [...expanded]) {
-      const childBundle = selectedByUri.get(uri);
-      if (!childBundle) continue;
-      for (const path of reachableAppPaths(childBundle, selectedBundles)) {
-        const parent = appPathParent(childBundle, path);
-        if (
-          parent &&
-          parent.module !== uri &&
-          selectedByUri.has(parent.module) &&
-          !expanded.has(parent.module) &&
-          (!access.protectPreviousNonWritableParents || !access.previousNonWritableModules.has(parent.module))
-        ) {
-          expanded.add(parent.module);
-          changed = true;
-        }
-      }
-    }
-  }
-  return expanded;
-}
-
 export function resolveBuildAccess(
   input: AppBuildInput,
   previous: PersonalApp | undefined,
   selectedBundles: readonly ProtocolBundle[],
   eligibleWriteModules?: readonly string[],
 ): { allowedWrites: Set<string>; allowedDeletes: Set<string> } {
-  const access = computeBaseModuleAccess(input, previous);
-  const expandedWriteModules = expandParentWriteModules(access, selectedBundles);
-  const allowedWrites = new Set(
-    [...expandedWriteModules].filter(uri => !eligibleWriteModules || eligibleWriteModules.includes(uri)),
-  );
-  const allowedDeletes = new Set(
-    [...access.baseDeleteModules].filter(uri => !eligibleWriteModules || eligibleWriteModules.includes(uri)),
-  );
-  return { allowedWrites, allowedDeletes };
+  const priorPerms = new Map((previous?.manifest.bindings ?? []).map(b => [b.module, b.permissions]));
+  const priorWith = (perm: 'write' | 'delete') =>
+    (previous?.manifest.bindings ?? [])
+      .filter(b => b.permissions.includes(perm) && input.modules.includes(b.module))
+      .map(b => b.module);
+
+  let baseWrites: string[];
+  let baseDeletes: string[];
+  let expandParents = false;
+
+  if (!previous) {
+    baseWrites = input.writeModules ?? input.modules;
+    baseDeletes = baseWrites;
+    expandParents = true;
+  } else if (input.revisionAccess === 'read-only' || input.writeModules?.length === 0) {
+    baseWrites = [];
+    baseDeletes = [];
+  } else if (input.revisionAccess === 'keep' || input.writeModules === undefined) {
+    baseWrites = priorWith('write');
+    baseDeletes = priorWith('delete');
+  } else {
+    const explicit = new Set(input.writeModules);
+    baseWrites = input.writeModules;
+    baseDeletes = [
+      ...new Set([
+        ...priorWith('delete').filter(uri => explicit.has(uri) || !priorPerms.get(uri)?.includes('write')),
+        ...input.writeModules.filter(uri => {
+          const perms = priorPerms.get(uri);
+          return !perms || (!perms.includes('write') && !perms.includes('delete'));
+        }),
+      ]),
+    ];
+    expandParents = true;
+  }
+
+  const writes = new Set(baseWrites);
+  if (expandParents && writes.size > 0) {
+    const byUri = new Map(selectedBundles.map(b => [b.definition.module, b]));
+    let changed = true;
+    while (changed) {
+      changed = false;
+      for (const uri of [...writes]) {
+        const bundle = byUri.get(uri);
+        if (!bundle) continue;
+        for (const path of reachableAppPaths(bundle, selectedBundles)) {
+          const parent = appPathParent(bundle, path);
+          const blockedPrior =
+            previous && priorPerms.has(parent?.module ?? '') && !priorPerms.get(parent!.module)?.includes('write');
+          if (
+            parent &&
+            parent.module !== uri &&
+            byUri.has(parent.module) &&
+            !writes.has(parent.module) &&
+            !blockedPrior
+          ) {
+            writes.add(parent.module);
+            changed = true;
+          }
+        }
+      }
+    }
+  }
+
+  const eligible = eligibleWriteModules ? new Set(eligibleWriteModules) : undefined;
+  return {
+    allowedWrites: new Set([...writes].filter(uri => !eligible || eligible.has(uri))),
+    allowedDeletes: new Set(baseDeletes.filter(uri => !eligible || eligible.has(uri))),
+  };
 }
 
 export function resolveRuntimeModules(

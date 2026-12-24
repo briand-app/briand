@@ -61,15 +61,6 @@ export interface LiveMachineInfo {
   createdAt?: string;
 }
 
-export interface LiveVolumeInfo {
-  id: string;
-  name?: string;
-  region: string;
-  sizeGb: number;
-  state: string;
-  attachedMachineId: string | null;
-}
-
 export interface MachineProvisioner {
   ensureMachine(input: EnsureMachineInput): Promise<ProvisionedMachine>;
   wakeMachine(machineId: string, options?: WakeMachineOptions): Promise<WakeMachineResult>;
@@ -78,11 +69,6 @@ export interface MachineProvisioner {
     options?: SuspendMachineOptions,
   ): Promise<{ machineId: string; state: 'suspended'; suspendedAt: string }>;
   listLiveMachines?(): Promise<LiveMachineInfo[]>;
-  listLiveVolumes?(): Promise<LiveVolumeInfo[]>;
-  destroyMachine?(
-    machineId: string,
-    options?: { deleteVolumeId?: string },
-  ): Promise<{ machineDestroyed: boolean; volumeDeleted: boolean }>;
-  deleteVolume?(volumeId: string): Promise<boolean>;
+  destroyMachine?(machineId: string): Promise<{ machineDestroyed: boolean; volumeDeleted: boolean }>;
   close?(): Promise<void>;
 }

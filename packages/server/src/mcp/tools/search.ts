@@ -6,6 +6,7 @@ import { recordTitle, typeLabel } from '@briand/shared/record-display';
 import { isReservedModule } from '@briand/shared/reserved-modules';
 import { matchesSearchQuery } from '@briand/shared/search-match';
 import { hybridRecallMemories } from '../../memory.js';
+import { abortable } from '../../openrouter-http.js';
 import { ALL_SERVER_DIRECTORY_BUNDLES } from '../../protocols.js';
 import { conversationCitationUrl, memoryCitationUrl, recordCitationUrl } from '../presentation.js';
 import { connectorModuleScopes, loadFilteredMemoriesWithCoverage, readConnectedProfile } from '../server/profile.js';
@@ -34,27 +35,7 @@ interface SearchResultItem {
 
 const IDENTITY_INTENT_RE =
   /\b(profile|who am i|my name|display name|bio|tagline|pronouns|website|location|identity|about me)\b/i;
-
-function raceWithAbort<T>(promise: Promise<T>, signal: AbortSignal): Promise<T> {
-  return new Promise<T>((resolvePromise, rejectPromise) => {
-    if (signal.aborted) {
-      rejectPromise(new Error('search_budget_exceeded'));
-      return;
-    }
-    const onAbort = () => rejectPromise(new Error('search_budget_exceeded'));
-    signal.addEventListener('abort', onAbort, { once: true });
-    promise.then(
-      value => {
-        signal.removeEventListener('abort', onAbort);
-        resolvePromise(value);
-      },
-      err => {
-        signal.removeEventListener('abort', onAbort);
-        rejectPromise(err);
-      },
-    );
-  });
-}
+const budgetExceeded = () => new Error('search_budget_exceeded');
 
 function toRecordSearchHit(
   ctx: McpServerContext,
@@ -82,7 +63,7 @@ async function searchProfileSource(
   pushResult: (item: SearchResultItem) => void,
 ): Promise<boolean> {
   try {
-    const profile = await raceWithAbort(readConnectedProfile(ctx, entry, { failOpen: true }), budgetSignal);
+    const profile = await abortable(readConnectedProfile(ctx, entry, { failOpen: true }), budgetSignal, budgetExceeded);
     if (!profile?.exists) return false;
     const fields = [
       profile.displayName,
@@ -121,10 +102,10 @@ async function searchMemorySource(
   let coverage: McpSearchCoverage = 'complete';
   try {
     const nowIso = new Date(ctx.now()).toISOString();
-    const memState = await raceWithAbort(loadFilteredMemoriesWithCoverage(ctx, entry), budgetSignal);
+    const memState = await abortable(loadFilteredMemoriesWithCoverage(ctx, entry), budgetSignal, budgetExceeded);
     if (!memState.complete) coverage = 'partial';
     const confirmed = memState.visible.filter(m => m.status === 'confirmed');
-    const { detailed: recalled } = await raceWithAbort(
+    const { detailed: recalled } = await abortable(
       hybridRecallMemories({
         ownerDid: entry.ownerDid,
         query,
@@ -138,6 +119,7 @@ async function searchMemorySource(
         signal: budgetSignal,
       }),
       budgetSignal,
+      budgetExceeded,
     );
     for (const m of recalled.memories) {
       pushResult({
@@ -150,31 +132,6 @@ async function searchMemorySource(
   } catch {
     return { coverage: 'partial', timedOut: budgetSignal.aborted || ctx.now() >= deadlineMs };
   }
-}
-
-async function readCollectionPage(
-  ctx: McpServerContext,
-  call: McpToolCallContext,
-  protocol: string,
-  path: string,
-  query: string,
-  cursor: string | undefined,
-  budgetSignal: AbortSignal,
-  onRawPageCoverage?: (rawCoverage: 'complete' | 'partial') => void,
-  allowFilesMetadata = false,
-): Promise<Record<string, unknown> | undefined> {
-  return readCollectionRecords(
-    ctx,
-    call.entry,
-    protocol,
-    path,
-    { query, limit: 8, ...(cursor ? { cursor } : {}) },
-    false,
-    call.effectiveScopes,
-    budgetSignal,
-    onRawPageCoverage,
-    { allowFilesMetadata },
-  );
 }
 
 interface CollectionScanTarget {
@@ -221,21 +178,23 @@ async function scanCollection(
     let rawPageCoverage: 'complete' | 'partial' | undefined;
     let res: Record<string, unknown> | undefined;
     try {
-      res = await raceWithAbort(
-        readCollectionPage(
+      res = await abortable(
+        readCollectionRecords(
           ctx,
-          call,
+          call.entry,
           protocol,
           path,
-          query,
-          cursor,
+          { query, limit: 8, ...(cursor ? { cursor } : {}) },
+          false,
+          call.effectiveScopes,
           budgetSignal,
           raw => {
             rawPageCoverage = raw;
           },
-          allowFilesMetadata,
+          { allowFilesMetadata },
         ),
         budgetSignal,
+        budgetExceeded,
       );
     } catch {
       timedOut = budgetSignal.aborted || ctx.now() >= deadlineMs;
@@ -254,8 +213,7 @@ async function scanCollection(
     }
     sawRecordsPage = true;
     pagesRead += 1;
-    const rows = res.records as FetchedRecordData[];
-    for (const row of rows) {
+    for (const row of res.records as FetchedRecordData[]) {
       if (kept >= 8) break;
       if (isFilesMetadata && row.path && row.path !== 'file') continue;
       const hitPath = isFilesMetadata ? 'file' : row.path;
@@ -298,37 +256,6 @@ async function scanCollection(
   };
 }
 
-function mergeRoundRobinHits(
-  perCollectionHits: SearchResultItem[][],
-  resultsCount: () => number,
-  pushResult: (item: SearchResultItem) => void,
-): void {
-  for (let round = 0; round < 8 && resultsCount() < 20; round += 1) {
-    for (const bucket of perCollectionHits) {
-      if (resultsCount() >= 20) break;
-      const hit = bucket[round];
-      if (hit) pushResult(hit);
-    }
-  }
-}
-
-async function scanSingleCollection(
-  ctx: McpServerContext,
-  call: McpToolCallContext,
-  target: CollectionScanTarget,
-  query: string,
-  budgetSignal: AbortSignal,
-  deadlineMs: number,
-): Promise<CollectionScanOutcome> {
-  const bundleLabel = ALL_SERVER_DIRECTORY_BUNDLES.find(b => b.definition.module === target.protocol)?.label ?? '';
-  try {
-    return await scanCollection(ctx, call, target, bundleLabel, query, budgetSignal, deadlineMs);
-  } catch {
-    const timedOut = budgetSignal.aborted || ctx.now() >= deadlineMs;
-    return { hits: [], scanned: false, partial: false, failed: !timedOut, timedOut };
-  }
-}
-
 async function searchCollectionsSource(
   ctx: McpServerContext,
   call: McpToolCallContext,
@@ -338,31 +265,19 @@ async function searchCollectionsSource(
   resultsCount: () => number,
   pushResult: (item: SearchResultItem) => void,
 ) {
-  let authorized: ReadonlySet<string> | undefined;
-  let moduleDiscoveryFailed = false;
+  const authorized = connectorModuleScopes(ctx, call.entry);
   let timedOut = false;
   let collectionsScanned = 0;
   let collectionsTimedOut = 0;
   let collectionsFailed = 0;
   let collectionsPartial = 0;
 
-  try {
-    authorized = await raceWithAbort(connectorModuleScopes(ctx, call.entry), budgetSignal);
-  } catch {
-    moduleDiscoveryFailed = true;
-    if (budgetSignal.aborted || ctx.now() >= deadlineMs) timedOut = true;
-  }
-
-  const protocols = authorized
-    ? [...authorized]
-        .filter(uri => !isPlatformModule(uri) && !isReservedModule(uri) && uri !== PROFILE_PROTOCOL_URI)
-        .sort((a, b) => (a < b ? -1 : a > b ? 1 : 0))
-    : [];
-  // Include authorized `files/v1` metadata (`file` path only, never raw `file/content` bytes)
-  // in the same bounded cursor scan and coverage/failure/timeout accounting as other collections.
+  const protocols = [...authorized]
+    .filter(uri => !isPlatformModule(uri) && !isReservedModule(uri) && uri !== PROFILE_PROTOCOL_URI)
+    .sort((a, b) => (a < b ? -1 : a > b ? 1 : 0));
   const scanTargets: CollectionScanTarget[] = [
     ...protocols.map(protocol => ({ protocol, path: '*', allowFilesMetadata: false })),
-    ...(authorized?.has(FILES_PROTOCOL_URI)
+    ...(authorized.has(FILES_PROTOCOL_URI)
       ? [{ protocol: FILES_PROTOCOL_URI, path: 'file', allowFilesMetadata: true }]
       : []),
   ];
@@ -378,7 +293,15 @@ async function searchCollectionsSource(
         return;
       }
       const idx = nextIndex++;
-      const outcome = await scanSingleCollection(ctx, call, scanTargets[idx], query, budgetSignal, deadlineMs);
+      const target = scanTargets[idx];
+      const bundleLabel = ALL_SERVER_DIRECTORY_BUNDLES.find(b => b.definition.module === target.protocol)?.label ?? '';
+      let outcome: CollectionScanOutcome;
+      try {
+        outcome = await scanCollection(ctx, call, target, bundleLabel, query, budgetSignal, deadlineMs);
+      } catch {
+        const isTimedOut = budgetSignal.aborted || ctx.now() >= deadlineMs;
+        outcome = { hits: [], scanned: false, partial: false, failed: !isTimedOut, timedOut: isTimedOut };
+      }
       perCollectionHits[idx].push(...outcome.hits);
       if (outcome.scanned) collectionsScanned += 1;
       if (outcome.timedOut) {
@@ -391,27 +314,20 @@ async function searchCollectionsSource(
   };
 
   await Promise.all(Array.from({ length: Math.min(4, scanTargets.length) }, () => runWorker()));
-  mergeRoundRobinHits(perCollectionHits, resultsCount, pushResult);
+  for (let round = 0; round < 8 && resultsCount() < 20; round += 1) {
+    for (const bucket of perCollectionHits) {
+      if (resultsCount() >= 20) break;
+      if (bucket[round]) pushResult(bucket[round]);
+    }
+  }
 
   return {
-    moduleDiscoveryFailed,
     timedOut,
     collectionsAuthorized: scanTargets.length,
     collectionsScanned,
     collectionsTimedOut,
     collectionsFailed,
     collectionsPartial,
-  };
-}
-
-function resolveSearchPermissions(call: McpToolCallContext) {
-  const { entry, effectiveScopes } = call;
-  return {
-    canReadMemory: effectiveScopes === undefined || effectiveScopes.includes('memory:read'),
-    canReadModule: effectiveScopes === undefined || effectiveScopes.includes('module:read'),
-    canReadSession:
-      (effectiveScopes === undefined || effectiveScopes.includes('session:read')) &&
-      (entry.allowedMemoryScopes.includes('*') || entry.allowedMemoryScopes.includes('session')),
   };
 }
 
@@ -424,9 +340,10 @@ async function searchSessionsSource(
   pushResult: (item: SearchResultItem) => void,
 ): Promise<{ coverage: McpSearchCoverage; timedOut: boolean }> {
   try {
-    const sessionRes = await raceWithAbort(
+    const sessionRes = await abortable(
       runSessionSearch(ctx, entry, { query, limit: 5 }, budgetSignal),
       budgetSignal,
+      budgetExceeded,
     );
     for (const s of sessionRes.sessions) {
       pushResult({
@@ -442,7 +359,7 @@ async function searchSessionsSource(
 }
 
 export const handleSearch: McpToolHandler = async (ctx, call, args) => {
-  const { entry, signal } = call;
+  const { entry, effectiveScopes, signal } = call;
   ctx.checkReadRateLimit(entry);
   const query = String(args.query || '').trim();
   const budgetMs = Math.max(50, ctx.options.searchBudgetMs ?? 4_500);
@@ -460,11 +377,15 @@ export const handleSearch: McpToolHandler = async (ctx, call, args) => {
     seenIds.add(item.id);
     results.push(item);
   };
-  const { canReadMemory, canReadModule, canReadSession } = resolveSearchPermissions(call);
+  const canReadMemory = effectiveScopes === undefined || effectiveScopes.includes('memory:read');
+  const canReadModule = effectiveScopes === undefined || effectiveScopes.includes('module:read');
+  const canReadSession =
+    (effectiveScopes === undefined || effectiveScopes.includes('session:read')) &&
+    (entry.allowedMemoryScopes.includes('*') || entry.allowedMemoryScopes.includes('session'));
+
   let memoryCoverage: McpSearchCoverage = 'complete';
   let sessionCoverage: McpSearchCoverage = 'complete';
   let collections = {
-    moduleDiscoveryFailed: false,
     timedOut: false,
     collectionsAuthorized: 0,
     collectionsScanned: 0,
@@ -513,7 +434,6 @@ export const handleSearch: McpToolHandler = async (ctx, call, args) => {
 
   const partial =
     timedOut ||
-    collections.moduleDiscoveryFailed ||
     collections.collectionsTimedOut > 0 ||
     collections.collectionsFailed > 0 ||
     collections.collectionsPartial > 0 ||

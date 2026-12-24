@@ -105,7 +105,7 @@ test('renderOAuthUpgradeConfirmHtml renders zero scripts, clear what-is-changing
     displayName: 'Claude',
     verifiedOrigin: 'https://claude.ai',
     redirectUri: 'https://claude.ai/api/mcp/auth_callback',
-    confirmToken: 'tok-xyz',
+    consentCsrf: 'csrf-upg-1',
     existingScopes: ['memory:read', 'module:read'],
     requestedScopes: ['apps:publish'],
     existingMemoryScopes: ['fact', 'preference'],
@@ -117,13 +117,15 @@ test('renderOAuthUpgradeConfirmHtml renders zero scripts, clear what-is-changing
   assert.match(html, /Adding/);
   assert.match(html, /<span class="opt-tag">allowed<\/span>/);
   assert.match(html, /<span class="opt-tag">new · requested<\/span>/);
-  assert.match(html, /name="confirm_token" value="tok-xyz"/);
+  assert.match(html, /action="\/oauth\/authorize\/wtx_upg\/verify"/);
+  assert.match(html, /name="decision" value="continue"/);
+  assert.match(html, /name="decision" value="decline"/);
+  assert.match(html, /name="consent_csrf" value="csrf-upg-1"/);
   assert.doesNotMatch(html, /<details class="advanced-box" id="advanced-permissions" open>/);
 
   const errHtml = renderOAuthUpgradeConfirmHtml({
     transactionId: 'wtx_upg',
     displayName: 'Claude',
-    confirmToken: 'tok-xyz',
     existingScopes: ['memory:read'],
     requestedScopes: [],
     existingMemoryScopes: ['fact'],
@@ -142,7 +144,6 @@ test('renderOAuthUpgradeConfirmHtml renders zero scripts, clear what-is-changing
   const csrfUpgradeHtml = renderOAuthUpgradeConfirmHtml({
     transactionId: 'wtx_upg',
     displayName: 'Claude',
-    confirmToken: 'tok-xyz',
     consentCsrf: 'csrf-token-val-1234567890',
     existingScopes: ['memory:read'],
     requestedScopes: ['module:read'],

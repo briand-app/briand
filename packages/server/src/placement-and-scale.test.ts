@@ -12,7 +12,8 @@ import { CaptureService } from './capture/index.js';
 import { buildExecutionLanes, orderParentCandidates } from './capture/lanes.js';
 import type { CaptureCheckpoint } from './capture/types.js';
 import { chatModuleDirectory } from './chat/index.js';
-import { MemoryMcpServer, createDefaultLocalConnectorEntry } from './mcp/server/index.js';
+import { MemoryMcpServer } from './mcp/server/index.js';
+import { createDefaultLocalConnectorEntry } from './test-support/mcp-http-harness.js';
 import { InMemoryMcpStore } from './test-support/in-memory-mcp-store.js';
 import {
   createStubInference,

@@ -1,57 +1,10 @@
-import { createHash } from 'node:crypto';
-import { MAX_BACKGROUND_FILE_BYTES, schemaAllowsFileReference } from '@briand/shared/files-protocol';
+import { schemaAllowsFileReference } from '@briand/shared/files-protocol';
 import { captureDescriptors } from '@briand/shared/module-directory';
 import type { CaptureFileLink, CaptureReceipt, CaptureReview } from '@briand/shared/workspace-protocol';
 import { JobExecutionError } from '../background-job-runner.js';
+import { verifyAndPromoteFileRef } from '../capture/files.js';
 import type { BackgroundWorkspace } from './service.js';
 import type { ReviewDecision, ReviewFileAttachmentChoice } from './types.js';
-
-/** Reads bounded file or attachment metadata (16 MiB cap + SHA-256) for review links. */
-async function readAttachedFileMetadata(
-  host: BackgroundWorkspace,
-  owner: string,
-  kind: 'file' | 'attachment',
-  recordId: string,
-): Promise<
-  | { ok: true; name?: string; mediaType?: string; byteLength: number; sha256?: string }
-  | { ok: false; reason: 'not_found' | 'too_large'; message: string }
-> {
-  if (kind === 'file') {
-    const read = await host.data(owner, {
-      operation: 'read-file',
-      recordId,
-      maxBytes: MAX_BACKGROUND_FILE_BYTES,
-    });
-    if (!read.file) {
-      return { ok: false, reason: 'not_found', message: 'Selected file was not found in your Files collection.' };
-    }
-    if (read.file.byteLength <= 0 || read.file.byteLength > MAX_BACKGROUND_FILE_BYTES) {
-      return { ok: false, reason: 'too_large', message: 'Selected file exceeds the 16 MiB limit.' };
-    }
-    return {
-      ok: true,
-      name: read.file.name,
-      mediaType: read.file.mediaType,
-      byteLength: read.file.byteLength,
-      sha256: read.file.sha256,
-    };
-  }
-  const read = await host.data(owner, { operation: 'attachment', recordId });
-  if (!read.attachment?.data) {
-    return { ok: false, reason: 'not_found', message: 'Selected attachment was not found.' };
-  }
-  const buf = Buffer.from(read.attachment.data, 'base64');
-  if (buf.byteLength <= 0 || buf.byteLength > MAX_BACKGROUND_FILE_BYTES) {
-    return { ok: false, reason: 'too_large', message: 'Selected attachment exceeds the 16 MiB limit.' };
-  }
-  return {
-    ok: true,
-    name: read.attachment.filename,
-    mediaType: read.attachment.mimeType,
-    byteLength: buf.byteLength,
-    sha256: createHash('sha256').update(buf).digest('hex'),
-  };
-}
 
 /** Records every decision first, then resumes each affected job once, so a request saves as a whole. */
 export async function decideReviews(
@@ -97,14 +50,11 @@ export async function decideReviews(
           false,
         );
       }
-      const fileMeta = await readAttachedFileMetadata(host, owner, choice.kind, choice.recordId);
-      if (!fileMeta.ok) {
-        throw new JobExecutionError(
-          fileMeta.reason === 'not_found' ? 'FILE_NOT_FOUND' : 'FILE_TOO_LARGE',
-          fileMeta.message,
-          false,
-        );
-      }
+      const fileMeta = await verifyAndPromoteFileRef((o, req) => host.data(o, req), owner, {
+        kind: choice.kind,
+        recordId: choice.recordId,
+        promote: false,
+      });
       resolved.push({
         field: choice.field,
         kind: choice.kind,

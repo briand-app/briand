@@ -681,45 +681,32 @@ test('P2 wallet-oauth: verify coalescing, /wallet/connect limits, retired /enrol
     const keyMgr = new OAuthKeyManager({ storage, sealer: flaky, now: () => nowMs });
     await assert.rejects(() => keyMgr.getIssuerKeys(), /transient/);
     assert.ok((await keyMgr.getIssuerKeys()).kid);
-    const storeCalls: string[][] = [];
-    const evictCalls: string[] = [];
-    let failNext = false;
-    const kp = (await crypto.subtle.generateKey({ name: 'ECDH', namedCurve: 'P-256' }, true, [
-      'deriveBits',
-    ])) as CryptoKeyPair;
-    const enclavePublicKeyJwk = await crypto.subtle.exportKey('jwk', kp.publicKey);
-    const storeMachineDelegatedSession = async (i: { allowedProtocols: string[] }) => {
-      if (failNext) {
-        failNext = false;
-        throw new Error('409');
-      }
-      storeCalls.push([...i.allowedProtocols]);
-    };
-    const resolveOwnerEnclaveKey = async () => ({ machineId: 'm-p2', enclavePublicKeyJwk });
-    const evictMachineDelegatedSession = async (_o: string, id: string) => void evictCalls.push(id);
-    const br = { resolveOwnerEnclaveKey, storeMachineDelegatedSession, evictMachineDelegatedSession };
-    ctx.oauthIssuer.sealer.setEnclaveSessionBridge?.(br);
     const ownerDid = 'did:dht:p2-revoke';
     const protos = [BRIAND_PROTOCOL_URI, tasksUri, 'https://example.org/extra'];
     const dDid = { uri: 'did:jwk:m', document: { id: 'did:jwk:m' } as never, metadata: {}, privateKeys: [] };
     const dGrants = [{ descriptor: { interface: 'Records', method: 'Write' } } as never];
-    const u1 = { ownerDid, clientId: 'c-p2', displayName: 'C', allowedProtocols: protos, scopeProtocols: protos };
-    const u2 = { allowedMemoryScopes: ['fact' as const], grantedScopes: ['memory:read', 'module:read'] };
-    const u3 = { delegatePortableDid: dDid, delegateGrants: dGrants, dwnEndpoints: ['https://dwn.test'] };
-    const entry = await cc.upsertConnectorEntry({ ...u1, ...u2, ...u3 });
-    const revMod = async (u: string) => {
-      const r = cc.revokeConnectorModule(ownerDid, entry.entryId, u);
-      await cc.flushDelegateProtocolSync(ownerDid, entry.entryId);
-      return r;
-    };
+    const entry = await cc.upsertConnectorEntry({
+      ownerDid,
+      clientId: 'c-p2',
+      displayName: 'C',
+      allowedProtocols: protos,
+      allowedMemoryScopes: ['fact' as const],
+      grantedScopes: ['memory:read', 'module:read'],
+      session: {
+        ownerDid,
+        providerDid: ownerDid,
+        delegatePortableDid: dDid,
+        delegateGrants: dGrants,
+        dwnEndpoints: ['https://dwn.test'],
+        scopeProtocols: [BRIAND_PROTOCOL_URI],
+        createdAt: new Date(nowMs).toISOString(),
+      },
+    });
     const remain = [BRIAND_PROTOCOL_URI, 'https://example.org/extra'];
-    const upd = await revMod(tasksUri);
-    const unsealed = await ctx.oauthIssuer.sealer.unsealDelegate(ownerDid, entry.entryId, entry.grantGeneration);
-    assert.deepEqual([upd?.allowedProtocols, unsealed?.allowedProtocols, storeCalls[1]], [remain, remain, remain]);
-    assert.deepEqual(evictCalls, []);
-    failNext = true;
-    await revMod('https://example.org/extra');
-    assert.deepEqual(evictCalls, [entry.entryId]);
+    const upd = cc.revokeConnectorModule(ownerDid, entry.entryId, tasksUri);
+    assert.deepEqual(upd?.allowedProtocols, remain);
+    const upd2 = cc.revokeConnectorModule(ownerDid, entry.entryId, 'https://example.org/extra');
+    assert.deepEqual(upd2?.allowedProtocols, [BRIAND_PROTOCOL_URI]);
   } finally {
     await ctx.close();
     await wallet.close();

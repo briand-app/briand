@@ -63,7 +63,6 @@ const templateFiles = [
   'src/demo-application.ts',
   'src/data-parsers.ts',
   'src/app-entry.tsx',
-  'src/preview-records.ts',
   'src/record-normalize.ts',
   'src/bootstrap.ts',
   'src/sw.ts',
@@ -85,15 +84,20 @@ function artifactTooLargeError(
   measuredBytes: number,
   oversizedFile?: { path: string; size: number },
 ): MicroAppBuildError {
-  const exceedsTotal = measuredBytes > MAX_ARTIFACT_TOTAL_BYTES;
-  const reason =
-    oversizedFile && exceedsTotal
-      ? `Built asset ${oversizedFile.path} is ${formatMiB(oversizedFile.size)} (${oversizedFile.size.toLocaleString('en-US')} bytes, max ${formatMiB(MAX_ARTIFACT_FILE_BYTES)} per file), and the built app artifact is ${formatMiB(measuredBytes)} (${measuredBytes.toLocaleString('en-US')} bytes), exceeding the 16 MiB hosting limit (${formatMiB(MAX_ARTIFACT_TOTAL_BYTES)} max before hosting headers)`
-      : oversizedFile
-        ? `Built asset ${oversizedFile.path} is ${formatMiB(oversizedFile.size)} (${oversizedFile.size.toLocaleString('en-US')} bytes, max ${formatMiB(MAX_ARTIFACT_FILE_BYTES)} per file; ${formatMiB(measuredBytes)} total)`
-        : `Built app artifact is ${formatMiB(measuredBytes)} (${measuredBytes.toLocaleString('en-US')} bytes), exceeding the 16 MiB hosting limit (${formatMiB(MAX_ARTIFACT_TOTAL_BYTES)} max before hosting headers)`;
+  const parts: string[] = [];
+  if (oversizedFile) {
+    parts.push(
+      `Built asset ${oversizedFile.path} is ${formatMiB(oversizedFile.size)} (${oversizedFile.size.toLocaleString('en-US')} bytes, max ${formatMiB(MAX_ARTIFACT_FILE_BYTES)} per file)`,
+    );
+  }
+  if (measuredBytes > MAX_ARTIFACT_TOTAL_BYTES) {
+    parts.push(
+      `built app artifact is ${formatMiB(measuredBytes)} (${measuredBytes.toLocaleString('en-US')} bytes), exceeding the 16 MiB hosting limit (${formatMiB(MAX_ARTIFACT_TOTAL_BYTES)} max before hosting headers)`,
+    );
+  }
+  const reason = parts.join(', and the ');
   return new MicroAppBuildError(
-    `${reason}. Reduce the number of writable modules or simplify the app and try again.`,
+    `${reason[0]!.toUpperCase()}${reason.slice(1)}. Reduce the number of writable modules or simplify the app and try again.`,
     'APP_ARTIFACT_TOO_LARGE',
   );
 }
@@ -546,7 +550,7 @@ export class MicroAppArtifactStore {
           blockingIssues: enforceRuntime ? blocking : undefined,
           sourceLabel: 'Headless app',
         });
-        previews = sanitizePreviewScreenshots(report.previews);
+        previews = report.previews;
       } else {
         verification = {
           status: 'skipped',
@@ -707,11 +711,6 @@ export class MicroAppArtifactStore {
       status: 500,
       label: 'Stored app artifact',
     });
-    if (artifact.previews !== undefined) {
-      const sanitizedPreviews = sanitizePreviewScreenshots(artifact.previews);
-      if (sanitizedPreviews.length) artifact.previews = sanitizedPreviews;
-      else delete artifact.previews;
-    }
     if (artifact.verification !== undefined) {
       const sanitizedVerification = sanitizeAppVerificationSummary(artifact.verification);
       if (sanitizedVerification) artifact.verification = sanitizedVerification;

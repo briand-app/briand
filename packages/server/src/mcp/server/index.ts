@@ -1,4 +1,4 @@
-export { createDefaultLocalConnectorEntry, MemoryMcpServer } from './service.js';
+export { MemoryMcpServer } from './service.js';
 export {
   ENBOX_MCP_SERVER_INSTRUCTIONS,
   JOB_STATUS_OUTPUT_SCHEMA,
@@ -12,7 +12,6 @@ export {
 } from './tool-definitions.js';
 export {
   MCP_RESULT_META,
-  type McpModuleRecordPageState,
   type McpSessionRecord,
   type MemoryMcpDataStore,
   MemoryMcpError,

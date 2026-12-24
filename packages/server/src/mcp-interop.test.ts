@@ -24,7 +24,13 @@ import {
 } from './mcp/tool-contracts.js';
 import { until } from './test-support/background-workspace-harness.js';
 import { startHttpServer } from './test-support/http-test-harness.js';
-import { createMcpBackgroundHarness, createMcpFixtureInference, postMcpRpc } from './test-support/mcp-http-harness.js';
+import {
+  createInMemoryBackgroundWorkspace,
+  createMcpBackgroundHarness,
+  createMcpFixtureInference,
+  issueTestAccessToken,
+  postMcpRpc,
+} from './test-support/mcp-http-harness.js';
 import { OAuthIssuer } from './wallet-oauth/oidc-issuer.js';
 
 const execFileAsync = promisify(execFile);
@@ -207,7 +213,7 @@ test('Item 0: OAuth scope upgrade preserves lineage (apps, jobs, collections, id
     );
 
     // Mint an old token at grantGeneration 1 before upgrade
-    const oldToken = await issuer.issueAccessToken({
+    const oldToken = await issueTestAccessToken(issuer, {
       entry: entry1,
       resource: `${baseUrl}/mcp`,
       scope: 'apps:manage module:read module:prepare memory:read',
@@ -499,7 +505,7 @@ test('Items 1, 2, 6, 9: permission discovery, ChatGPT mcp/www_authenticate, cons
       allowedMemoryScopes: ['*'],
       grantedScopes: ['memory:read'],
     });
-    const stdTok = await issuer.issueAccessToken({
+    const stdTok = await issueTestAccessToken(issuer, {
       entry: stdEntry,
       resource: `${baseUrl}/mcp`,
       scope: 'memory:read',
@@ -533,7 +539,7 @@ test('Items 1, 2, 6, 9: permission discovery, ChatGPT mcp/www_authenticate, cons
       grantedScopes: ['memory:read'],
     });
     assert.equal(chatgptEntry.verifiedOrigin, 'https://chatgpt.com');
-    const chatgptTok = await issuer.issueAccessToken({
+    const chatgptTok = await issueTestAccessToken(issuer, {
       entry: chatgptEntry,
       resource: `${baseUrl}/mcp`,
       scope: 'memory:read',
@@ -838,101 +844,106 @@ test('Item 5: search and fetch return absolute citation URLs, filter by read sco
     updatedAt: '2026-12-18T10:00:00.000Z',
   });
 
+  grants.approveConnectorModules(owner, entry.spiffeId, entry.grantGeneration, [BILLS_URI], 'read');
+  const bg = createInMemoryBackgroundWorkspace(store, { entry: () => grants.getConnectorById(entry.entryId) });
   const mcp = new MemoryMcpServer({
     ownerDid: owner,
     connectorEntry: () => grants.getConnectorById(entry.entryId),
+    background: bg.workspace,
     store,
     siteOrigin: 'https://briand.app',
   });
+  try {
+    // 1. memory:read-only scope sees ONLY memory results
+    const memOnly = (await mcp.callTool(
+      'search',
+      { query: 'Tokyo Haneda' },
+      {
+        expectedGrantGeneration: entry.grantGeneration,
+        grantedScopes: ['memory:read'],
+      },
+    )) as { results: Array<{ id: string; title: string; url: string }> };
+    assert.equal(memOnly.results.length, 1);
+    assert.ok(memOnly.results[0]!.id.startsWith('mem:'));
+    assert.match(memOnly.results[0]!.url, /^https:\/\/briand\.app\/\?view=memory&memory=/);
 
-  // 1. memory:read-only scope sees ONLY memory results
-  const memOnly = (await mcp.callTool(
-    'search',
-    { query: 'Tokyo Haneda' },
-    {
-      expectedGrantGeneration: entry.grantGeneration,
-      grantedScopes: ['memory:read'],
-    },
-  )) as { results: Array<{ id: string; title: string; url: string }> };
-  assert.equal(memOnly.results.length, 1);
-  assert.ok(memOnly.results[0]!.id.startsWith('mem:'));
-  assert.match(memOnly.results[0]!.url, /^https:\/\/briand\.app\/\?view=memory&memory=/);
+    // 2. Full read scopes return memory, record, and session with absolute citation URLs
+    const fullSearch = (await mcp.callTool(
+      'search',
+      { query: 'Tokyo Haneda' },
+      {
+        expectedGrantGeneration: entry.grantGeneration,
+        grantedScopes: ['memory:read', 'module:read', 'session:read'],
+      },
+    )) as { results: Array<{ id: string; title: string; url: string }> };
+    const memHit = fullSearch.results.find(r => r.id.startsWith('mem:'));
+    const recHit = fullSearch.results.find(r => r.id.startsWith('rec:'));
+    const sessHit = fullSearch.results.find(r => r.id.startsWith('sess:'));
+    assert.ok(memHit && recHit && sessHit, 'search returns memory, record, and session hits');
+    for (const hit of [memHit, recHit, sessHit]) {
+      assert.match(hit.url, /^https:\/\/briand\.app\//, 'every search result has an absolute citation URL');
+    }
 
-  // 2. Full read scopes return memory, record, and session with absolute citation URLs
-  const fullSearch = (await mcp.callTool(
-    'search',
-    { query: 'Tokyo Haneda' },
-    {
-      expectedGrantGeneration: entry.grantGeneration,
-      grantedScopes: ['memory:read', 'module:read', 'session:read'],
-    },
-  )) as { results: Array<{ id: string; title: string; url: string }> };
-  const memHit = fullSearch.results.find(r => r.id.startsWith('mem:'));
-  const recHit = fullSearch.results.find(r => r.id.startsWith('rec:'));
-  const sessHit = fullSearch.results.find(r => r.id.startsWith('sess:'));
-  assert.ok(memHit && recHit && sessHit, 'search returns memory, record, and session hits');
-  for (const hit of [memHit, recHit, sessHit]) {
-    assert.match(hit.url, /^https:\/\/briand\.app\//, 'every search result has an absolute citation URL');
+    // 3. Exact memory-by-id lookup succeeds for exact id and returns 404 (no query fallback) for nonexistent id
+    const fetchedMem = (await mcp.callTool(
+      'fetch',
+      { id: memHit.id },
+      {
+        expectedGrantGeneration: entry.grantGeneration,
+        grantedScopes: ['memory:read'],
+      },
+    )) as { id: string; title: string; text: string; url: string };
+    assert.equal(fetchedMem.id, memHit.id);
+    assert.match(fetchedMem.text, /Tokyo Haneda/);
+    assert.equal(fetchedMem.url, memHit.url);
+
+    await assert.rejects(
+      () =>
+        mcp.callTool(
+          'fetch',
+          { id: 'mem:Tokyo' },
+          {
+            expectedGrantGeneration: entry.grantGeneration,
+            grantedScopes: ['memory:read'],
+          },
+        ),
+      (err: unknown) =>
+        (err as { status?: number; code?: string }).status === 404 && (err as { code?: string }).code === 'NOT_FOUND',
+      'fetch never falls back to query search for unknown memory IDs',
+    );
+
+    // 4. Fetch record succeeds before revocation, and returns uniform 404 NOT_FOUND after revoking collection access
+    const fetchedRec = (await mcp.callTool(
+      'fetch',
+      { id: recHit.id },
+      {
+        expectedGrantGeneration: entry.grantGeneration,
+        grantedScopes: ['memory:read', 'module:read'],
+      },
+    )) as { id: string; text: string; url: string };
+    assert.match(fetchedRec.text, /Tokyo Haneda Hotel Deposit/);
+    assert.equal(fetchedRec.url, recHit.url);
+
+    // Revoke Bills collection access on the connector entry
+    grants.revokeConnectorModule(owner, entry.entryId, BILLS_URI);
+    await assert.rejects(
+      () =>
+        mcp.callTool(
+          'fetch',
+          { id: recHit.id },
+          {
+            expectedGrantGeneration: entry.grantGeneration,
+            grantedScopes: ['memory:read', 'module:read'],
+          },
+        ),
+      (err: unknown) =>
+        (err as { status?: number; code?: string }).status === 404 && (err as { code?: string }).code === 'NOT_FOUND',
+      'fetch returns uniform 404 NOT_FOUND after collection access is revoked',
+    );
+  } finally {
+    bg.close();
+    issuer.close();
   }
-
-  // 3. Exact memory-by-id lookup succeeds for exact id and returns 404 (no query fallback) for nonexistent id
-  const fetchedMem = (await mcp.callTool(
-    'fetch',
-    { id: memHit.id },
-    {
-      expectedGrantGeneration: entry.grantGeneration,
-      grantedScopes: ['memory:read'],
-    },
-  )) as { id: string; title: string; text: string; url: string };
-  assert.equal(fetchedMem.id, memHit.id);
-  assert.match(fetchedMem.text, /Tokyo Haneda/);
-  assert.equal(fetchedMem.url, memHit.url);
-
-  await assert.rejects(
-    () =>
-      mcp.callTool(
-        'fetch',
-        { id: 'mem:Tokyo' },
-        {
-          expectedGrantGeneration: entry.grantGeneration,
-          grantedScopes: ['memory:read'],
-        },
-      ),
-    (err: unknown) =>
-      (err as { status?: number; code?: string }).status === 404 && (err as { code?: string }).code === 'NOT_FOUND',
-    'fetch never falls back to query search for unknown memory IDs',
-  );
-
-  // 4. Fetch record succeeds before revocation, and returns uniform 404 NOT_FOUND after revoking collection access
-  const fetchedRec = (await mcp.callTool(
-    'fetch',
-    { id: recHit.id },
-    {
-      expectedGrantGeneration: entry.grantGeneration,
-      grantedScopes: ['memory:read', 'module:read'],
-    },
-  )) as { id: string; text: string; url: string };
-  assert.match(fetchedRec.text, /Tokyo Haneda Hotel Deposit/);
-  assert.equal(fetchedRec.url, recHit.url);
-
-  // Revoke Bills collection access on the connector entry
-  grants.revokeConnectorModule(owner, entry.entryId, BILLS_URI);
-  await assert.rejects(
-    () =>
-      mcp.callTool(
-        'fetch',
-        { id: recHit.id },
-        {
-          expectedGrantGeneration: entry.grantGeneration,
-          grantedScopes: ['memory:read', 'module:read'],
-        },
-      ),
-    (err: unknown) =>
-      (err as { status?: number; code?: string }).status === 404 && (err as { code?: string }).code === 'NOT_FOUND',
-    'fetch returns uniform 404 NOT_FOUND after collection access is revoked',
-  );
-
-  issuer.close();
 });
 
 test('Item 7: opt-in memory hooks, Claude Code plugin, incremental transcript_path, stop_hook_active, workspace cache isolation, and detached SessionEnd', async () => {
@@ -970,7 +981,7 @@ test('Item 7: opt-in memory hooks, Claude Code plugin, incremental transcript_pa
         allowedMemoryScopes: ['*'],
         grantedScopes: ['memory:read', 'memory:propose'],
       });
-      const tok = await issuer.issueAccessToken({
+      const tok = await issueTestAccessToken(issuer, {
         entry,
         resource: `${baseUrl}/mcp`,
         scope: 'memory:read memory:propose',

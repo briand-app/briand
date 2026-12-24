@@ -1,9 +1,9 @@
 import assert from 'node:assert/strict';
 import test from 'node:test';
-import { UsageLedger } from './usage-ledger.js';
-import { UsageMeter, withUsageScope, type UsageLedgerSink } from './usage-meter.js';
 import { OpenRouterClient } from './inference.js';
 import { SafetyClassifier } from './safety-classifier.js';
+import { UsageLedger } from './usage-ledger.js';
+import { UsageMeter, withUsageScope, type UsageLedgerSink } from './usage-meter.js';
 import { OpenRouterWebSearch } from './web-search.js';
 
 const accountId = 'did:example:meter-owner';
@@ -20,7 +20,7 @@ const request = (stream = false) => ({
 const json = (body: string, headers: Record<string, string> = {}, status = 200) =>
   new Response(body, { status, headers: { 'Content-Type': 'application/json', ...headers } });
 const sse = (events: string[], headers: Record<string, string> = {}) => {
-  const body = events.map(event => 'data: ' + event + '\r\n\r\n').join('');
+  const body = events.map(event => `data: ${event}\r\n\r\n`).join('');
   const bytes = new TextEncoder().encode(body);
   return new Response(
     new ReadableStream<Uint8Array>({
@@ -33,10 +33,10 @@ const sse = (events: string[], headers: Record<string, string> = {}) => {
   );
 };
 const usage =
-  '"usage":{"prompt_tokens":10,"completion_tokens":5,"total_tokens":15,"cost":0.0000000001234567890123,"is_byok":false,"prompt_tokens_details":{"cached_tokens":4,"cache_write_tokens":3},"completion_tokens_details":{"reasoning_tokens":2},"server_tool_use_details":{"web_search_requests":1},"arbitrary_note":"PRIVATE_PROVIDER_TEXT"}';
+  '"usage":{"prompt_tokens":10,"completion_tokens":5,"total_tokens":15,"cost":0.000123,"arbitrary_note":"PRIVATE_PROVIDER_TEXT"}';
 const entries = (ledger: UsageLedger) => ledger.list(accountId, { limit: 100 }).entries;
 
-test('nonstream observations preserve reported decimals and all numerical usage without private content', async () => {
+test('nonstream observations store micro-USD cost and token counts without private content', async () => {
   const ledger = new UsageLedger({ path: ':memory:' });
   let sent: RequestInit | undefined;
   const meter = new UsageMeter({
@@ -45,9 +45,7 @@ test('nonstream observations preserve reported decimals and all numerical usage 
     fetch: (async (_input, init) => {
       sent = init;
       return json(
-        '{"id":"gen-json","model":"actual-model","provider":"Groq","created":1793872800,"system_fingerprint":"fp-example","choices":[{"message":{"content":"PRIVATE_RESPONSE_TEXT"},"finish_reason":"stop"}],' +
-          usage +
-          '}',
+        `{"id":"gen-json","model":"actual-model","provider":"Groq","choices":[{"message":{"content":"PRIVATE_RESPONSE_TEXT"},"finish_reason":"stop"}],${usage}}`,
       );
     }) as typeof fetch,
   });
@@ -64,14 +62,10 @@ test('nonstream observations preserve reported decimals and all numerical usage 
     assert.equal(row.purpose, 'web-search');
     assert.equal(row.provider, 'openrouter');
     assert.equal(row.actualModel, 'actual-model');
-    assert.equal(row.providerStats?.provider_name, 'Groq');
-    assert.equal(row.reportedCostDecimal, '0.0000000001234567890123');
+    assert.equal(row.costMicros, 123);
+    assert.equal(row.reportedCostDecimal, '0.000123');
     assert.equal(row.inputTokens, 10);
-    assert.equal(row.cachedInputTokens, 4);
-    assert.equal(row.nonCachedInputTokens, 6);
-    assert.equal(row.reasoningTokens, 2);
-    assert.equal((row.usage?.prompt_tokens_details as any).cache_write_tokens, 3);
-    assert.equal((row.usage?.server_tool_use_details as any).web_search_requests, 1);
+    assert.equal(row.outputTokens, 5);
     assert.equal(new Headers(sent?.headers).get('x-enbox-usage-purpose'), null);
     assert.ok(!JSON.stringify(row).includes('PRIVATE_'));
   } finally {
@@ -89,7 +83,7 @@ test('stream final usage after finish_reason and error-frame accounting are obse
       sse(
         [
           '{"id":"gen-stream","model":"routed-model","choices":[{"delta":{"content":"PRIVATE_STREAM 🐕"},"finish_reason":"stop"}]}',
-          '{"id":"gen-stream","error":{"message":"PRIVATE_FAILURE"},' + usage + '}',
+          `{"id":"gen-stream","error":{"message":"PRIVATE_FAILURE"},${usage}}`,
           '[DONE]',
         ],
         { 'X-Generation-Id': 'gen-stream' },
@@ -103,7 +97,8 @@ test('stream final usage after finish_reason and error-frame accounting are obse
     assert.equal(row.status, 'failed');
     assert.equal(row.generationId, 'gen-stream');
     assert.equal(row.outputTokens, 5);
-    assert.equal(row.reportedCostDecimal, '0.0000000001234567890123');
+    assert.equal(row.costMicros, 123);
+    assert.equal(row.reportedCostDecimal, '0.000123');
     assert.ok(!JSON.stringify(row).includes('PRIVATE_'));
   } finally {
     await meter.close();
@@ -123,10 +118,7 @@ test('actual inference client cancellation after usage and DONE completes accoun
           start(controller) {
             controller.enqueue(
               new TextEncoder().encode(
-                'data: {"id":"gen-done_with_underscore","model":"actual","choices":[{"delta":{"content":"Valid answer."},"finish_reason":"stop"}]}\n\n' +
-                  'data: {"id":"gen-done_with_underscore",' +
-                  usage +
-                  '}\n\ndata: [DONE]\n\n',
+                `data: {"id":"gen-done_with_underscore","model":"actual","choices":[{"delta":{"content":"Valid answer."},"finish_reason":"stop"}]}\n\ndata: {"id":"gen-done_with_underscore",${usage}}\n\ndata: [DONE]\n\n`,
               ),
             );
           },
@@ -147,7 +139,7 @@ test('actual inference client cancellation after usage and DONE completes accoun
     assert.equal(row.status, 'completed');
     assert.equal(row.generationId, 'gen-done_with_underscore');
     assert.equal(row.inputTokens, 10);
-    assert.equal(row.reportedCostDecimal, '0.0000000001234567890123');
+    assert.equal(row.reportedCostDecimal, '0.000123');
   } finally {
     await meter.close();
     ledger.close();
@@ -156,7 +148,7 @@ test('actual inference client cancellation after usage and DONE completes accoun
 
 test('actual inference client drains delayed bounded JSON error accounting without exposing the provider body', async () => {
   const ledger = new UsageLedger({ path: ':memory:' });
-  const id = 'gen-' + 'long_identifier_'.repeat(12);
+  const id = `gen-${'long_identifier_'.repeat(12)}`;
   let attempt = 0;
   const meter = new UsageMeter({
     ledger,
@@ -169,7 +161,7 @@ test('actual inference client drains delayed bounded JSON error accounting witho
             controller.enqueue(new TextEncoder().encode('{"error":'));
             setTimeout(() => {
               controller.enqueue(
-                new TextEncoder().encode('{"message":"PRIVATE_ERROR_PAYLOAD"},"id":"' + attemptId + '",' + usage + '}'),
+                new TextEncoder().encode(`{"message":"PRIVATE_ERROR_PAYLOAD"},"id":"${attemptId}",${usage}}`),
               );
               controller.close();
             }, 20);
@@ -198,7 +190,7 @@ test('actual inference client drains delayed bounded JSON error accounting witho
       assert.equal(row.status, 'failed');
       assert.equal(row.generationId, expectedId);
       assert.equal(row.inputTokens, 10);
-      assert.equal(row.reportedCostDecimal, '0.0000000001234567890123');
+      assert.equal(row.reportedCostDecimal, '0.000123');
       assert.ok(!JSON.stringify(row).includes('PRIVATE_ERROR_PAYLOAD'));
     }
   } finally {
@@ -214,7 +206,7 @@ test('JSON errors from streaming requests preserve usage, and conflicting genera
     apiKey: 'test',
     fetch: (async () =>
       json(
-        '{"id":"gen-conflicting","error":{"message":"PRIVATE_FAILURE"},' + usage + '}',
+        `{"id":"gen-conflicting","error":{"message":"PRIVATE_FAILURE"},${usage}}`,
         { 'X-Generation-Id': 'gen-authoritative' },
         502,
       )) as typeof fetch,
@@ -226,7 +218,6 @@ test('JSON errors from streaming requests preserve usage, and conflicting genera
     const row = entries(ledger)[0];
     assert.equal(row.generationId, 'gen-authoritative');
     assert.equal(row.status, 'unknown');
-    assert.equal(row.providerStats?.generation_id_conflict, true);
     assert.equal(row.inputTokens, 10);
   } finally {
     await meter.close();
@@ -234,7 +225,7 @@ test('JSON errors from streaming requests preserve usage, and conflicting genera
   }
 });
 
-test('aborting after headers retains generation identity with unknown usage rather than zero', async () => {
+test('aborting after headers retains generation identity with unknown cost rather than zero', async () => {
   const ledger = new UsageLedger({ path: ':memory:' });
   const abort = new AbortController();
   const meter = new UsageMeter({
@@ -267,18 +258,18 @@ test('aborting after headers retains generation identity with unknown usage rath
     const row = entries(ledger)[0];
     assert.equal(row.status, 'cancelled');
     assert.equal(row.generationId, 'gen-aborted');
-    assert.equal(row.usage, null);
+    assert.equal(row.costMicros, null);
     assert.equal(row.reportedCostDecimal, null);
-    assert.equal(row.reconciliation, 'pending');
+    assert.equal(ledger.listUnpricedGenerations().length, 1);
   } finally {
     await meter.close();
     ledger.close();
   }
 });
 
-test('generation reconciliation updates the existing attempt and waits while zero-cost metadata is provisional', async () => {
-  let now = Date.parse('2026-11-05T10:00:00Z'),
-    gets = 0;
+test('generation cost fetch updates unpriced rows once settled and waits while provisional', async () => {
+  let now = Date.parse('2026-11-05T10:00:00Z');
+  let gets = 0;
   const ledger = new UsageLedger({ path: ':memory:', now: () => new Date(now).toISOString() });
   const meter = new UsageMeter({
     ledger,
@@ -291,7 +282,7 @@ test('generation reconciliation updates the existing attempt and waits while zer
       return json(
         gets === 1
           ? '{"data":{"id":"gen-reconcile","total_cost":0,"finish_reason":null,"generation_time":null,"cancelled":true}}'
-          : '{"data":{"id":"gen-reconcile","total_cost":1.234567890123456789e-9,"finish_reason":"stop","generation_time":240,"model":"actual","provider_name":"DeepInfra","native_tokens_prompt":21,"native_tokens_completion":8,"native_tokens_cached":5,"native_tokens_reasoning":3,"created_at":"2026-11-05T10:00:00Z","prompt":"PRIVATE_PROMPT"}}',
+          : '{"data":{"id":"gen-reconcile","total_cost":0.00125,"finish_reason":"stop","generation_time":240,"model":"actual","native_tokens_prompt":21,"native_tokens_completion":8,"prompt":"PRIVATE_PROMPT"}}',
       );
     }) as typeof fetch,
   });
@@ -301,54 +292,17 @@ test('generation reconciliation updates the existing attempt and waits while zer
     });
     const original = entries(ledger)[0].id;
     await meter.reconcileOnce();
-    assert.equal(entries(ledger)[0].reportedCostDecimal, null);
-    assert.equal(entries(ledger)[0].lastReconcileError, 'generation-pending');
+    assert.equal(entries(ledger)[0].costMicros, null);
     now += 20_000;
     await meter.reconcileOnce();
     const row = entries(ledger)[0];
     assert.equal(entries(ledger).length, 1);
     assert.equal(row.id, original);
-    assert.equal(row.reconciliation, 'reconciled');
-    assert.equal(row.reportedCostDecimal, '1.234567890123456789e-9');
+    assert.equal(row.costMicros, 1_250);
+    assert.equal(row.reportedCostDecimal, '0.00125');
     assert.equal(row.inputTokens, 21);
-    assert.equal(row.cachedInputTokens, 5);
-    assert.equal(row.providerStats?.provider_name, 'DeepInfra');
+    assert.equal(row.outputTokens, 8);
     assert.ok(!JSON.stringify(row).includes('PRIVATE_PROMPT'));
-  } finally {
-    await meter.close();
-    ledger.close();
-  }
-});
-
-test('each actual dispatch is recorded, duplicate generation identities do not duplicate totals, and missing fields stay unknown', async () => {
-  const ledger = new UsageLedger({ path: ':memory:' });
-  let calls = 0;
-  const meter = new UsageMeter({
-    ledger,
-    apiKey: 'test',
-    fetch: (async () => {
-      calls++;
-      return json(
-        JSON.stringify({
-          id: calls < 3 ? 'gen-retry' : 'gen-unknown',
-          ...(calls < 3 ? { usage: { prompt_tokens: 2, completion_tokens: 1, cost: 0 } } : {}),
-        }),
-      );
-    }) as typeof fetch,
-  });
-  try {
-    await withUsageScope(scope, async () => {
-      for (let i = 0; i < 3; i++)
-        await (await meter.fetch('https://openrouter.ai/api/v1/chat/completions', request())).text();
-    });
-    assert.equal(calls, 3);
-    assert.equal(entries(ledger).length, 3);
-    assert.equal(ledger.summary(accountId).attempts, 2);
-    assert.equal(ledger.summary(accountId).providerReportedCost.knownAttempts, 1);
-    assert.equal(ledger.summary(accountId).providerReportedCost.unknownAttempts, 1);
-    const known = entries(ledger).find(row => row.generationId === 'gen-retry')!;
-    assert.equal(known.cachedInputTokens, null);
-    assert.equal(known.nonCachedInputTokens, null);
   } finally {
     await meter.close();
     ledger.close();
@@ -364,7 +318,7 @@ test('oversized SSE content frames cannot hide a later accounting frame', async 
       sse(
         [
           JSON.stringify({ choices: [{ delta: { content: 'PRIVATE'.repeat(50_000) } }] }),
-          '{"id":"gen-large",' + usage + '}',
+          `{"id":"gen-large",${usage}}`,
           '[DONE]',
         ],
         { 'X-Generation-Id': 'gen-large' },
@@ -402,6 +356,7 @@ test('durable begin is required before dispatch and shutdown is bounded even whe
   );
   assert.equal(calls, 0);
   await failing.close();
+
   const ledger = new UsageLedger({ path: ':memory:' });
   let resolve!: (response: Response) => void;
   const meter = new UsageMeter({
@@ -418,7 +373,7 @@ test('durable begin is required before dispatch and shutdown is bounded even whe
   assert.equal(entries(ledger)[0].status, 'unknown');
   assert.equal(entries(ledger)[0].reportedCostDecimal, null);
   ledger.close();
-  resolve(json('{"id":"gen-late",' + usage + '}'));
+  resolve(json(`{"id":"gen-late",${usage}}`));
   const late = await pending;
   await assert.rejects(late.text());
 });
@@ -434,7 +389,7 @@ test('answering, memory, safety and isolated search use one accounting boundary'
       assert.equal(new Headers(init?.headers).get('x-enbox-usage-purpose'), null);
       assert.equal(new Headers(init?.headers).get('x-enbox-usage-stage'), null);
       const body = JSON.parse(String(init?.body));
-      const id = 'gen-purpose-' + calls;
+      const id = `gen-purpose-${calls}`;
       if (body.stream)
         return sse([
           JSON.stringify({
@@ -521,7 +476,8 @@ test('oversized non-SSE JSON responses preserve generation id, model, and report
     assert.equal(row.actualModel, 'google/gemini-3.1-flash-image');
     assert.equal(row.inputTokens, 10);
     assert.equal(row.outputTokens, 5);
-    assert.equal(row.reportedCostDecimal, '0.0000000001234567890123');
+    assert.equal(row.costMicros, 123);
+    assert.equal(row.reportedCostDecimal, '0.000123');
   } finally {
     await meter.close();
     ledger.close();

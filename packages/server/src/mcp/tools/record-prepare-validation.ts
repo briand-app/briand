@@ -1,10 +1,9 @@
 import type { ConnectorRegistrationEntry } from '@briand/shared/capability-contract';
 import { FILES_PROTOCOL_URI, schemaAllowsFileReference } from '@briand/shared/files-protocol';
 import type { captureDescriptors } from '@briand/shared/module-directory';
-import { NOTEBOOK_PROTOCOL_URI } from '@briand/shared/notebook-crdt';
 import type { CaptureFileRequest } from '@briand/shared/workspace-protocol';
-import { isCrdtDeltaPath } from '../record-cursor.js';
-import { type McpServerContext, MemoryMcpError, permissionMissing } from '../server/types.js';
+import { type McpServerContext, MemoryMcpError } from '../server/types.js';
+import { isPermissionError } from '../session-reader.js';
 import { verifyRecordVersionHandle } from '../version-handles.js';
 
 export type ParentInput = { protocol?: string; path: string; data: Record<string, unknown>; parentContextId?: string };
@@ -35,7 +34,6 @@ interface ExistingRecordLookup {
   permissionMissing?: boolean;
 }
 
-const FORBIDDEN_NOTEBOOK_FIELDS = ['body', 'text', 'content', 'markdown', 'deltas'] as const;
 const PROTO_POLLUTION_KEYS = new Set(['__proto__', 'constructor', 'prototype']);
 
 function parseItemsRow(
@@ -126,54 +124,11 @@ export function parseRecordRequestRows(
   return rows;
 }
 
-export function assertNotNotebookCollaborativeEdit(row: RecordRequestRow, targetPath: string): void {
-  if (row.protocol !== NOTEBOOK_PROTOCOL_URI) return;
-  if (isCrdtDeltaPath(row.protocol, targetPath)) {
-    throw new MemoryMcpError(
-      'Notebook collaborative deltas cannot be edited via record_prepare.',
-      400,
-      'SPECIALIZED_MODULE_REQUIRED',
-    );
-  }
-  if (
-    FORBIDDEN_NOTEBOOK_FIELDS.some(field => Object.hasOwn(row.data, field)) ||
-    (row.removeFields ?? []).some(f => (FORBIDDEN_NOTEBOOK_FIELDS as readonly string[]).includes(f))
-  ) {
-    throw new MemoryMcpError(
-      'Edit Notebook page text through the Notebook editor; structured metadata versions cannot authorize collaborative text replacement.',
-      400,
-      'SPECIALIZED_MODULE_REQUIRED',
-    );
-  }
-}
-
-function createValidationFileStubs(
-  validatedFileRequests?: Array<CaptureFileRequest & { isArray: boolean }>,
-): (base: Record<string, unknown>) => Record<string, unknown> {
-  return base => {
-    if (!validatedFileRequests?.length) return base;
-    const copy: Record<string, unknown> = { ...base };
-    for (const reqItem of validatedFileRequests) {
-      const stub = { recordId: 'pending-owner-file', moduleUri: FILES_PROTOCOL_URI, modulePath: 'file' };
-      if (reqItem.isArray) {
-        const prev = Array.isArray(copy[reqItem.field]) ? [...(copy[reqItem.field] as unknown[])] : [];
-        prev.push(stub);
-        copy[reqItem.field] = prev;
-      } else {
-        copy[reqItem.field] = stub;
-      }
-    }
-    return copy;
-  };
-}
-
 export function validateRowFileAttachments(
   prefix: string,
   targetSchema: CaptureDescriptor['schema'],
   row: RecordRequestRow,
 ): ValidatedFileAttachments {
-  // Validate requested owner-approved file attachment fields against the target schema
-  // (no file bytes pass through MCP; the owner picks/uploads in Briand at approvalUrl).
   let validatedFileRequests: Array<CaptureFileRequest & { isArray: boolean }> | undefined;
   if (row.fileRequests?.length) {
     const usedFields = new Set<string>();
@@ -198,21 +153,24 @@ export function validateRowFileAttachments(
       validatedFileRequests.push({ ...reqItem, isArray: fieldCheck.isArray });
     }
   }
-  const cleanFileRequests: CaptureFileRequest[] | undefined = validatedFileRequests?.map(
-    ({ isArray: _omit, ...rest }) => rest,
-  );
+  const cleanFileRequests = validatedFileRequests?.map(({ isArray: _omit, ...rest }) => rest);
   return {
     cleanFileRequests,
-    withValidationFileStubs: createValidationFileStubs(validatedFileRequests),
+    withValidationFileStubs: base => {
+      if (!validatedFileRequests?.length) return base;
+      const copy: Record<string, unknown> = { ...base };
+      for (const reqItem of validatedFileRequests) {
+        const stub = { recordId: 'pending-owner-file', moduleUri: FILES_PROTOCOL_URI, modulePath: 'file' };
+        copy[reqItem.field] = reqItem.isArray
+          ? [...(Array.isArray(copy[reqItem.field]) ? (copy[reqItem.field] as unknown[]) : []), stub]
+          : stub;
+      }
+      return copy;
+    },
   };
 }
 
-function isNotFoundError(error: unknown): boolean {
-  const err = error as { code?: string; status?: number };
-  return err.code === 'NOT_FOUND' || err.status === 404;
-}
-
-async function readExistingFromWorkspace(
+async function readExistingRecordForUpdate(
   ctx: McpServerContext,
   entry: ConnectorRegistrationEntry,
   protocol: string,
@@ -220,7 +178,10 @@ async function readExistingFromWorkspace(
   recordId: string,
   parentContextId?: string,
 ): Promise<ExistingRecordLookup> {
-  const workspace = ctx.options.background!;
+  const workspace = ctx.options.background;
+  if (!workspace || !entry.moduleAccess?.[protocol]) {
+    return { found: false, permissionMissing: true };
+  }
   try {
     const direct = await workspace.readOwnerData(entry.ownerDid, {
       operation: 'read-record',
@@ -240,69 +201,11 @@ async function readExistingFromWorkspace(
       },
     };
   } catch (error) {
-    if (isNotFoundError(error)) return { found: false };
-    if (permissionMissing(error)) return { found: false, permissionMissing: true };
-    // Fallback to connector read when mock coordinator only implements `query`.
-    try {
-      const res = await workspace.readConnectorRecords(entry.ownerDid, ctx.origin(entry), {
-        module: protocol,
-        path,
-        recordId,
-        ...(parentContextId ? { parentContextId } : {}),
-      });
-      const rec = res && 'record' in res ? res.record : undefined;
-      return rec
-        ? { found: true, record: { id: rec.id, data: rec.data, parentContextId: rec.parentContextId } }
-        : { found: false };
-    } catch (fallbackErr) {
-      if (isNotFoundError(fallbackErr)) return { found: false };
-      if (permissionMissing(fallbackErr)) return { found: false, permissionMissing: true };
-      throw fallbackErr;
-    }
-  }
-}
-
-async function readExistingFromStore(
-  ctx: McpServerContext,
-  protocol: string,
-  path: string,
-  recordId: string,
-  parentContextId?: string,
-): Promise<ExistingRecordLookup> {
-  try {
-    if (ctx.options.store.getLiveModuleRecord) {
-      const scopes = await ctx.options.store.liveModuleScopes?.();
-      if (scopes && !scopes.includes(protocol)) return { found: false, permissionMissing: true };
-      const found = await ctx.options.store.getLiveModuleRecord(protocol, path, recordId, parentContextId);
-      return found
-        ? {
-            found: true,
-            record: { id: found.id, data: found.data, dataCid: found.dataCid, parentContextId: found.parentContextId },
-          }
-        : { found: false };
-    }
-  } catch (error) {
-    if (permissionMissing(error)) return { found: false, permissionMissing: true };
+    const err = error as { code?: string; status?: number };
+    if (err.code === 'NOT_FOUND' || err.status === 404) return { found: false };
+    if (isPermissionError(error)) return { found: false, permissionMissing: true };
     throw error;
   }
-  return { found: false, permissionMissing: true };
-}
-
-async function readExistingRecordForUpdate(
-  ctx: McpServerContext,
-  entry: ConnectorRegistrationEntry,
-  protocol: string,
-  path: string,
-  recordId: string,
-  parentContextId?: string,
-): Promise<ExistingRecordLookup> {
-  if (ctx.options.background && entry.moduleAccess?.[protocol]) {
-    return readExistingFromWorkspace(ctx, entry, protocol, path, recordId, parentContextId);
-  }
-  if (entry.allowedProtocols.includes(protocol)) {
-    return readExistingFromStore(ctx, protocol, path, recordId, parentContextId);
-  }
-  return { found: false, permissionMissing: true };
 }
 
 export async function verifyExpectedRecordVersion(
@@ -318,7 +221,6 @@ export async function verifyExpectedRecordVersion(
   },
 ): Promise<{ existingLookup: ExistingRecordLookup; verifiedExpectedDataCid?: string }> {
   const { prefix, protocol, targetPath, recordId, parentContextId, expectedVersion } = params;
-  // Plan 15: Verify expectedVersion handle BEFORE merging fields, removeFields, duplicate shortcuts, or inferred updates.
   let verifiedExpectedDataCid: string | undefined;
   if (expectedVersion) {
     const verified = verifyRecordVersionHandle(ctx.versionSecret, expectedVersion, {

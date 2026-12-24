@@ -21,26 +21,26 @@ import {
   type JobExecutionContext,
   type JobOutcome,
 } from '../background-job-runner.js';
-import { errorOrigin } from '../error-origin.js';
 import { sumUsage } from '../openrouter-http.js';
 import { writeTraceBestEffort } from '../trace-writer.js';
 import { withUsageScope } from '../usage-meter.js';
 import { runCodegenAndVerifyPhase } from './codegen-phase.js';
 import { ensureFilesModuleBundle, resolveBuildAccess, resolveRuntimeModules } from './permissions.js';
 import { runPlanningPhase } from './planning-phase.js';
+import type { MicroAppService } from './service.js';
 import {
   hash,
-  manifestWithSchemaSnapshots,
   resetBuildCheckpointPlan,
+  stripUndefined,
+  traceError,
   type BuildCheckpoint,
   type BuildModels,
   type BuildRuntimeContext,
-  type MicroAppStore,
 } from './types.js';
 import { validateAppBuild } from './validation.js';
 
 function createBuildTraceWriter(
-  store: MicroAppStore,
+  service: MicroAppService,
   owner: string,
   input: AppBuildInput & { request: string },
   state: BuildCheckpoint,
@@ -53,44 +53,38 @@ function createBuildTraceWriter(
     traceWritten = true;
     const planningAttempts = state.planningAttempts ?? [];
     const codeAttempts = state.codeAttempts ?? [];
-    const totalUsage = sumUsage([...planningAttempts.map(a => a.usage), ...codeAttempts.map(a => a.usage)]);
-    const trace: AppBuildTrace = {
+    const trace = stripUndefined<AppBuildTrace>({
       schemaVersion: 1,
       traceId: context.lease.job.id,
       kind: 'apps.build',
-      ...(input.context?.conversationId ? { conversationId: input.context.conversationId } : {}),
-      ...(input.context?.messageId ? { messageId: input.context.messageId } : {}),
+      conversationId: input.context?.conversationId || undefined,
+      messageId: input.context?.messageId || undefined,
       appId: state.appId,
-      ...((extra.versionId ?? state.artifact?.versionId)
-        ? { versionId: extra.versionId ?? state.artifact?.versionId }
-        : {}),
+      versionId: extra.versionId ?? state.artifact?.versionId,
       status,
-      ...(input.request ? { request: input.request } : {}),
+      request: input.request || undefined,
       modules: input.modules,
       model: buildModels.appCode,
       buildModels,
       durationMs: Math.max(0, Date.now() - Date.parse(state.startedAt!)),
-      ...(totalUsage ? { usage: totalUsage } : {}),
+      usage: sumUsage([...planningAttempts.map(a => a.usage), ...codeAttempts.map(a => a.usage)]),
       planningAttempts,
       codeAttempts,
-      ...(extra.question ? { question: extra.question } : {}),
-      ...(extra.error ? { error: extra.error } : {}),
+      question: extra.question || undefined,
+      error: extra.error,
       createdAt: state.startedAt!,
       updatedAt: new Date().toISOString(),
-    };
-    await writeTraceBestEffort(store.workspace, owner, trace, traceContext);
+    });
+    await writeTraceBestEffort(service.workspace, owner, trace, traceContext);
   };
 }
 
 function applyCheckpointResets(state: BuildCheckpoint, input: AppBuildInput & { request: string }): void {
   state.fixtureDate ??= new Date().toISOString().slice(0, 10);
-  // The owner retried a build that ran out of fixes: reset the flawed plan
-  // and prior candidate so retry replans cleanly with context on what failed instead of looping.
   if (state.exhausted || (!state.manifest && (state.planningFailures ?? 0) >= 3)) {
     const priorIssue = (state.repairDiagnostics ?? state.planningDiagnostics)?.trim().slice(0, 800);
-    const todayIso = new Date().toISOString().slice(0, 10);
     resetBuildCheckpointPlan(state, {
-      fixtureDate: todayIso,
+      fixtureDate: new Date().toISOString().slice(0, 10),
       resetPlanningTruncations: true,
       resetStarted: true,
       clearExhausted: true,
@@ -100,8 +94,6 @@ function applyCheckpointResets(state: BuildCheckpoint, input: AppBuildInput & { 
     });
   }
   if ((input.clarifications?.length ?? 0) > (state.answersSeen ?? 0)) {
-    // Refresh the demo date when starting a genuinely new plan after a long clarification wait,
-    // then pin it through generation, remote compilation, and browser verification of this plan.
     resetBuildCheckpointPlan(state, {
       fixtureDate: new Date().toISOString().slice(0, 10),
       resetPlanningTruncations: true,
@@ -112,13 +104,13 @@ function applyCheckpointResets(state: BuildCheckpoint, input: AppBuildInput & { 
 }
 
 async function ensureAppStartedRecord(
-  store: MicroAppStore,
+  service: MicroAppService,
   ctx: BuildRuntimeContext,
   createdAt: string,
 ): Promise<PersonalApp> {
   const { state, context, owner, input } = ctx;
   const manifest = state.manifest!;
-  const initial: PersonalApp = {
+  const initial: PersonalApp = stripUndefined({
     ...state.previous,
     schemaVersion: 1,
     appId: state.appId,
@@ -128,29 +120,29 @@ async function ensureAppStartedRecord(
     manifest,
     createdAt: state.previous?.createdAt ?? createdAt,
     updatedAt: createdAt,
-    ...(state.previous?.createdByActor || context.lease.job.origin?.actorId
-      ? { createdByActor: state.previous?.createdByActor ?? context.lease.job.origin!.actorId }
-      : {}),
-    ...(!state.previous && context.lease.job.origin?.channel === 'mcp'
-      ? {
-          createdByGeneration: context.lease.job.origin.grantGeneration,
-          createdByLineage: context.lease.job.origin.lineageGeneration ?? context.lease.job.origin.grantGeneration,
-        }
-      : {}),
-  };
+    createdByActor: state.previous?.createdByActor ?? context.lease.job.origin?.actorId,
+    createdByGeneration:
+      !state.previous && context.lease.job.origin?.channel === 'mcp'
+        ? context.lease.job.origin.grantGeneration
+        : state.previous?.createdByGeneration,
+    createdByLineage:
+      !state.previous && context.lease.job.origin?.channel === 'mcp'
+        ? (context.lease.job.origin.lineageGeneration ?? context.lease.job.origin.grantGeneration)
+        : state.previous?.createdByLineage,
+  });
   if (!state.started) {
     const startedKey =
       context.lease.job.attempts > 1
         ? `${context.lease.job.id}:app-started:${context.lease.job.attempts}`
         : `${context.lease.job.id}:app-started`;
-    await store.mutateAppRecord(
+    await service.mutateAppRecord(
       owner,
       state.appId,
       startedKey,
       context,
       existing => {
         const retryingFailed = existing?.status === 'failed' && !existing.currentVersion && !existing.publishedVersion;
-        return {
+        return stripUndefined({
           ...(existing ?? initial),
           schemaVersion: 1,
           appId: state.appId,
@@ -160,21 +152,11 @@ async function ensureAppStartedRecord(
           manifest: retryingFailed ? initial.manifest : (existing?.manifest ?? initial.manifest),
           createdAt: existing?.createdAt ?? initial.createdAt,
           updatedAt: createdAt,
-          ...((existing?.createdByActor ?? initial.createdByActor)
-            ? { createdByActor: existing?.createdByActor ?? initial.createdByActor }
-            : {}),
-          ...(existing?.createdByGeneration !== undefined
-            ? { createdByGeneration: existing.createdByGeneration }
-            : initial.createdByGeneration !== undefined
-              ? { createdByGeneration: initial.createdByGeneration }
-              : {}),
-          ...(existing?.createdByLineage !== undefined
-            ? { createdByLineage: existing.createdByLineage }
-            : initial.createdByLineage !== undefined
-              ? { createdByLineage: initial.createdByLineage }
-              : {}),
+          createdByActor: existing?.createdByActor ?? initial.createdByActor,
+          createdByGeneration: existing?.createdByGeneration ?? initial.createdByGeneration,
+          createdByLineage: existing?.createdByLineage ?? initial.createdByLineage,
           buildJobId: context.lease.job.id,
-        };
+        });
       },
       {
         requireExisting: Boolean(input.appId),
@@ -189,15 +171,15 @@ async function ensureAppStartedRecord(
 }
 
 async function persistBuiltVersionAndApp(
-  store: MicroAppStore,
+  service: MicroAppService,
   ctx: BuildRuntimeContext,
   artifact: AppArtifact,
   initial: PersonalApp,
   finalVerification: AppVerificationSummary | undefined,
   createdAt: string,
 ): Promise<PersonalApp> {
-  const { owner, state, context, selectedBundles, buildModels } = ctx;
-  const persistedManifest = manifestWithSchemaSnapshots(state.manifest!, selectedBundles);
+  const { owner, state, context, buildModels } = ctx;
+  const persistedManifest = state.manifest!;
   const version: PersonalAppVersion = {
     schemaVersion: 1,
     appId: state.appId,
@@ -211,24 +193,22 @@ async function persistBuiltVersionAndApp(
     ...(finalVerification ? { verification: finalVerification } : {}),
   };
   const readyAt = state.readyAt!;
-  // Serialize version & app-ready admission under the per-app lock so a deleted app
-  // cannot be resurrected or receive late version rows after Delete succeeds.
-  const appWithBuild = await store.withAppLock(owner, state.appId, async () => {
+  const appWithBuild = await service.withAppLock(owner, state.appId, async () => {
     context.assertActive();
-    const liveAppRows = await store.workspace.capture.records(owner, APPS_PROTOCOL_URI, 'app', context, {
+    const liveAppRows = await service.workspace.capture.records(owner, APPS_PROTOCOL_URI, 'app', context, {
       key: hash(state.appId),
     });
     if (liveAppRows.length === 0) {
       throw new JobExecutionError('APP_DELETED', 'This app was deleted while it was building.', false);
     }
-    const existingVersion = (await store.versions(owner, state.appId)).find(
+    const existingVersion = (await service.versions(owner, state.appId)).find(
       existing => existing.versionId === version.versionId,
     );
     if (existingVersion && existingVersion.artifactDigest !== version.artifactDigest) {
       throw new JobExecutionError('APP_VERSION_CONFLICT', 'An existing app version has different artifacts.', false);
     }
     if (!existingVersion) {
-      await store.workspace.capture.upsertModule(
+      await service.workspace.capture.upsertModule(
         owner,
         APPS_PROTOCOL_URI,
         'appVersion',
@@ -238,7 +218,7 @@ async function persistBuiltVersionAndApp(
         context,
       );
     }
-    return store.mutateAppRecordUnlocked(
+    return service.mutateAppRecordUnlocked(
       owner,
       state.appId,
       `${context.lease.job.id}:app-ready`,
@@ -282,13 +262,10 @@ async function buildOutcomeWithReleaseGate(
   finalVerification: AppVerificationSummary | undefined,
 ): Promise<JobOutcome> {
   const { input, buildModels, context } = ctx;
-  // Unified affirmative release gate: automatic publication requires a complete verified
-  // report matching all mandatory views (or explicitly disabled preview capture in local environments).
-  const verificationComplete = hasCompleteAppVerification(finalVerification, {
-    requireWalletUi: true,
-  });
-  const explicitlySkipped = finalVerification?.status === 'skipped';
-  const canAutoPublish = input.publish === true && (verificationComplete || explicitlySkipped);
+  const canAutoPublish =
+    input.publish === true &&
+    (hasCompleteAppVerification(finalVerification, { requireWalletUi: true }) ||
+      finalVerification?.status === 'skipped');
   const publicationState: AppPublicationState = canAutoPublish ? 'pending' : 'not_requested';
   await ctx.writeBuildTrace('completed', { versionId: artifact.versionId });
   return {
@@ -320,7 +297,7 @@ async function buildOutcomeWithReleaseGate(
 }
 
 async function handleBuildCatchError(
-  store: MicroAppStore,
+  service: MicroAppService,
   owner: string,
   state: BuildCheckpoint,
   context: JobExecutionContext,
@@ -366,7 +343,7 @@ async function handleBuildCatchError(
     : context;
   if (isTerminalFailure && state.started && state.appId) {
     try {
-      await store.mutateAppRecord(
+      await service.mutateAppRecord(
         owner,
         state.appId,
         `${context.lease.job.id}:app-failed:${context.lease.job.attempts}`,
@@ -387,8 +364,6 @@ async function handleBuildCatchError(
             Boolean(!existing || existing.status !== 'building' || existing.buildJobId !== context.lease.job.id),
         },
       );
-      // Allow a later manual retry (e.g. after infra recovers) to flip `failed` back to `building`
-      // without discarding `state.source` or forcing unnecessary code regeneration.
       if (!state.exhausted) {
         state.started = false;
         const { planningAttempts: _p, codeAttempts: _c, ...durable } = state;
@@ -408,15 +383,7 @@ async function handleBuildCatchError(
       ...(waitErr && isRecord(waitErr.result) && typeof waitErr.result.question === 'string'
         ? { question: waitErr.result.question }
         : {}),
-      error: {
-        ...(typeof (error as { code?: string }).code === 'string'
-          ? { code: (error as { code?: string }).code }
-          : timedOutByDeadline
-            ? { code: 'JOB_TIMED_OUT' }
-            : {}),
-        message: error instanceof Error ? error.message.slice(0, 500) : 'App build failed.',
-        ...(errorOrigin(error) ? { at: errorOrigin(error) } : {}),
-      },
+      error: traceError(error, 'App build failed.', timedOutByDeadline ? 'JOB_TIMED_OUT' : undefined),
     },
     cleanupContext,
   );
@@ -432,8 +399,6 @@ function reconcileManifestAndBindings(
   allowedDeletes: ReadonlySet<string>,
   persistCheckpoint: (stage: string) => void,
 ): BuildRuntimeContext['bindings'] {
-  // A collection's definition changed mid-build (a catalog update): design the app again
-  // against the current one rather than asking the owner to start over.
   if (
     state.manifest?.bindings.some(binding => {
       const bundle =
@@ -475,7 +440,7 @@ function reconcileManifestAndBindings(
 }
 
 async function prepareBuildRuntimeContext(params: {
-  store: MicroAppStore;
+  service: MicroAppService;
   owner: string;
   input: AppBuildInput & { request: string };
   state: BuildCheckpoint;
@@ -488,9 +453,9 @@ async function prepareBuildRuntimeContext(params: {
   remainingLlmBudgetMs: (reserveMs: number) => number;
   writeBuildTrace: BuildRuntimeContext['writeBuildTrace'];
 }): Promise<BuildRuntimeContext> {
-  const { store, owner, input, state, context, eligibleWriteModules, persistCheckpoint } = params;
+  const { service, owner, input, state, context, eligibleWriteModules, persistCheckpoint } = params;
   applyCheckpointResets(state, input);
-  const directory = await store.workspace.capture.directory(owner, context);
+  const directory = await service.workspace.capture.directory(owner, context);
   const { selected, selectedBundles, modules } = resolveRuntimeModules(
     input.modules,
     directory,
@@ -498,11 +463,11 @@ async function prepareBuildRuntimeContext(params: {
   );
   state.moduleLabels = selectedBundles.map(bundle => moduleTitle(bundle).slice(0, 60)).slice(0, 12);
   if (input.appId) {
-    const existing = await store.getOwnerApp(owner, input.appId, context);
+    const existing = await service.getOwnerApp(owner, input.appId, context);
     if (
       !existing ||
       (context.lease.job.origin?.channel === 'mcp' &&
-        !store.workspace.connectorOwnsApp(owner, context.lease.job.origin, existing))
+        !service.workspace.connectorOwnsApp(owner, context.lease.job.origin, existing))
     ) {
       throw new JobExecutionError('APP_NOT_FOUND', 'The app to revise was not found.', false);
     }
@@ -514,7 +479,7 @@ async function prepareBuildRuntimeContext(params: {
     if (previousSourceLoaded) return cachedPreviousSource;
     previousSourceLoaded = true;
     if (!state.previous?.currentVersion) return undefined;
-    const matched = (await store.versions(owner, state.appId)).find(
+    const matched = (await service.versions(owner, state.appId)).find(
       version => version.versionId === state.previous!.currentVersion,
     )?.source;
     if (matched && typeof matched.tsx === 'string' && typeof matched.css === 'string') {
@@ -557,8 +522,8 @@ async function prepareBuildRuntimeContext(params: {
     input,
     state,
     context,
-    workspace: store.workspace,
-    options: store.options,
+    workspace: service.workspace,
+    options: service.options,
     buildModels: params.buildModels,
     directory,
     selected,
@@ -579,7 +544,7 @@ async function prepareBuildRuntimeContext(params: {
 }
 
 export async function runAppBuild(
-  store: MicroAppStore,
+  service: MicroAppService,
   raw: unknown,
   context: JobExecutionContext,
   eligibleWriteModules?: readonly string[],
@@ -587,15 +552,15 @@ export async function runAppBuild(
   const input = validateAppBuild(raw, true);
   const owner = context.lease.ownerDid;
   const createdAt = context.lease.job.createdAt;
-  if (!store.workspace.inference)
+  if (!service.workspace.inference)
     throw new JobWaitError(
       'waiting_configuration',
       'INFERENCE_UNAVAILABLE',
       'The operator must configure inference before app generation can continue.',
     );
   const buildModels: BuildModels = {
-    appPlanning: store.workspace.inference.models?.appPlanning ?? store.workspace.inference.model,
-    appCode: store.workspace.inference.models?.appCode ?? store.workspace.inference.model,
+    appPlanning: service.workspace.inference.models?.appPlanning ?? service.workspace.inference.model,
+    appCode: service.workspace.inference.models?.appCode ?? service.workspace.inference.model,
   };
   return withUsageScope({ accountId: owner, operationId: context.lease.job.id, purpose: 'answer' }, async () => {
     const state: BuildCheckpoint =
@@ -605,8 +570,7 @@ export async function runAppBuild(
     state.startedAt ??= createdAt;
     state.planningAttempts ??= [];
     state.codeAttempts ??= [];
-    const writeBuildTrace = createBuildTraceWriter(store, owner, input, state, buildModels, context);
-    // Strip bulky diagnostic trace payloads from durable SQLite checkpoints so multi-repair builds never trip JOB_INPUT_TOO_LARGE (413).
+    const writeBuildTrace = createBuildTraceWriter(service, owner, input, state, buildModels, context);
     const persistCheckpoint = (stage: string) => {
       const { planningAttempts: _p, codeAttempts: _c, ...durable } = state;
       context.checkpoint(stage, durable);
@@ -629,7 +593,7 @@ export async function runAppBuild(
 
     try {
       const ctx = await prepareBuildRuntimeContext({
-        store,
+        service,
         owner,
         input,
         state,
@@ -646,7 +610,7 @@ export async function runAppBuild(
       if (state.manifest!.bindings.some(binding => binding.module === FILES_PROTOCOL_URI)) {
         ensureFilesModuleBundle(ctx.modules, ctx.directory);
       }
-      const initial = await ensureAppStartedRecord(store, ctx, createdAt);
+      const initial = await ensureAppStartedRecord(service, ctx, createdAt);
       const artifact = await runCodegenAndVerifyPhase(ctx);
       const finalVerification = state.artifact?.verification ?? artifact.verification ?? state.verification;
       state.verification = finalVerification;
@@ -662,10 +626,10 @@ export async function runAppBuild(
         formatRepairs: state.formatRepairs ?? 0,
         verificationStatus: finalVerification?.status ?? 'legacy',
       });
-      const app = await persistBuiltVersionAndApp(store, ctx, artifact, initial, finalVerification, createdAt);
+      const app = await persistBuiltVersionAndApp(service, ctx, artifact, initial, finalVerification, createdAt);
       return buildOutcomeWithReleaseGate(ctx, app, artifact, finalVerification);
     } catch (error) {
-      return handleBuildCatchError(store, owner, state, context, persistCheckpoint, writeBuildTrace, error);
+      return handleBuildCatchError(service, owner, state, context, persistCheckpoint, writeBuildTrace, error);
     }
   });
 }

@@ -668,9 +668,9 @@ test('the built React app renders and responds to input under the production CSP
   const app = page.locator('#app');
   await expect(app.getByRole('heading', { name: 'My watchlist' })).toBeVisible();
   await expect(app.locator('li')).toHaveCount(3);
-  await app.getByRole('textbox', { name: 'Filter' }).fill('DEMO2');
+  await app.getByRole('textbox', { name: 'Filter' }).fill('Sample symbol 2');
   await expect(app.locator('li')).toHaveCount(1);
-  await expect(app.locator('li')).toHaveText('DEMO2');
+  await expect(app.locator('li')).toHaveText('Sample symbol 2');
   await expect(page.getByText('Sample data preview')).toBeVisible();
   expect(errors).toEqual([]);
   await page.screenshot({ path: '/tmp/briand-microapp-preview.png', fullPage: true });
@@ -768,10 +768,10 @@ test('one wallet popup requests edits only on the editable module and installs t
 test('nested sample rows follow the selected parent in the standalone app', async ({ page }) => {
   await page.goto(`${base}/nested/?demo=1`);
   const app = page.locator('#app');
-  await app.getByRole('button', { name: 'DEMO2' }).click();
-  await expect(app.locator('li')).toHaveText(['DEMO2 note']);
-  await app.getByRole('button', { name: 'DEMO1' }).click();
-  await expect(app.locator('li')).toHaveText(['DEMO1 note']);
+  await app.getByRole('button', { name: 'Sample symbol 2' }).click();
+  await expect(app.locator('li')).toHaveText(['Sample symbol 2 note']);
+  await app.getByRole('button', { name: 'Sample symbol 1' }).click();
+  await expect(app.locator('li')).toHaveText(['Sample symbol 1 note']);
 });
 
 test('a preview can create a parent and child, edit and delete the child, and reject invalid changes', async ({
@@ -788,7 +788,7 @@ test('a preview can create a parent and child, edit and delete the child, and re
   await expect(app.getByRole('status')).toContainText('The parent record is unavailable.');
   await app.getByRole('button', { name: 'Edit position' }).click();
   await expect(app.getByRole('status')).toContainText('This record cannot be edited.');
-  await app.getByRole('button', { name: 'DEMO1' }).click();
+  await app.getByRole('button', { name: 'Sample symbol 1' }).click();
   await app.getByRole('button', { name: 'TEST', exact: true }).click();
   await expect(app.getByText('Filings reviewed', { exact: true })).toBeVisible();
   await expect(app.locator('li')).toHaveCount(1);
@@ -993,7 +993,7 @@ test('the Enbox worker controls the first wallet page, handles DRLs and caches o
   );
   await context.setOffline(true);
   await page.goto(origin + '?demo=1', { waitUntil: 'domcontentloaded' });
-  await expect(page.locator('#app').getByText('DEMO1', { exact: true })).toBeVisible();
+  await expect(page.locator('#app').getByText('Sample symbol 1', { exact: true })).toBeVisible();
 });
 
 test('micro-app forms support native pickers, form button submit, blank optional fields and live hook sync', async ({
@@ -1099,7 +1099,7 @@ test('programmatic wallet.connect without a user click is blocked, while ?demo=1
   await page.goto(`${base}/splash/?demo=1`);
   const demoApp = page.locator('#app');
   await expect(demoApp.getByRole('heading', { name: 'Studio Workspace' })).toBeVisible();
-  await expect(demoApp.locator('li')).toHaveText(['DEMO1', 'DEMO2', 'DEMO3']);
+  await expect(demoApp.locator('li')).toHaveText(['Sample symbol 1', 'Sample symbol 2', 'Sample symbol 3']);
   await expect(page.locator('#runtime-dock')).toBeVisible();
   await expect(page.locator('#runtime-welcome')).toBeHidden();
 });

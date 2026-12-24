@@ -11,20 +11,29 @@ import { createApp } from './app.js';
 import { InferenceAuth } from './inference-auth.js';
 import { PersistentMcpStagingStore } from './mcp/stores/index.js';
 import { DelegatedDwnSessionPool, type CachedDelegateHandle } from './mcp/stores/session-pool.js';
-import { MemoryMcpError, MemoryMcpServer, createDefaultLocalConnectorEntry } from './mcp/server/index.js';
+import { MemoryMcpError, MemoryMcpServer } from './mcp/server/index.js';
 import { SAFETY_POLICY_VERSION } from './safety-classifier.js';
 import { mintBrowserToken, startHttpServer } from './test-support/http-test-harness.js';
 import { InMemoryMcpStore } from './test-support/in-memory-mcp-store.js';
-import { createStubBackgroundWorkspace, postMcpRpc, registerTestDcrClient } from './test-support/mcp-http-harness.js';
+import {
+  createDefaultLocalConnectorEntry,
+  createInMemoryBackgroundWorkspace,
+  createStubBackgroundWorkspace,
+  issueTestAccessToken,
+  postMcpRpc,
+  registerTestDcrClient,
+} from './test-support/mcp-http-harness.js';
 import { computeS256CodeChallenge, OAuthIssuer } from './wallet-oauth/oidc-issuer.js';
 
 test('MemoryMcpServer happy path (AE8): claude-code recalls confirmed memories & module records and stages unreviewed proposals with connector provenance', async () => {
   const ownerDid = 'did:jwk:mcp-owner-1';
+  const belongingsUri = PROTOCOL_CATALOG.find(item => item.id === 'belongings')!.definition.module;
   const entry = await createDefaultLocalConnectorEntry({
     ownerDid,
     clientId: 'claude-code',
     displayName: 'Claude Code',
-    allowedProtocols: ['https://briand.app/modules/briand/v1', 'https://enbox.id/protocols/home-inventory/v1'],
+    allowedProtocols: [BRIAND_PROTOCOL_URI, belongingsUri],
+    moduleAccess: { [belongingsUri]: 'read' },
   });
 
   const store = new InMemoryMcpStore({
@@ -62,10 +71,10 @@ test('MemoryMcpServer happy path (AE8): claude-code recalls confirmed memories &
     moduleRecords: [
       {
         id: 'rec-bosch-1',
-        protocol: 'https://enbox.id/protocols/home-inventory/v1',
-        path: 'appliance',
+        protocol: belongingsUri,
+        path: 'item',
         data: {
-          applianceName: 'Bosch 800 Dishwasher',
+          name: 'Bosch 800 Dishwasher',
           serialNumber: 'BSH-800-4421',
           wifiPassword: 'super-secret-password',
         },
@@ -74,7 +83,7 @@ test('MemoryMcpServer happy path (AE8): claude-code recalls confirmed memories &
     ],
   });
 
-  const bg = createStubBackgroundWorkspace();
+  const bg = createInMemoryBackgroundWorkspace(store, { entry });
   const server = new MemoryMcpServer({
     ownerDid,
     connectorEntry: entry,
@@ -97,8 +106,8 @@ test('MemoryMcpServer happy path (AE8): claude-code recalls confirmed memories &
     assert.equal((sessions.sessions as Array<{ id: string }>).length, 1);
 
     const records = await server.callTool('record_search', {
-      protocol: 'https://enbox.id/protocols/home-inventory/v1',
-      path: 'appliance',
+      protocol: belongingsUri,
+      path: 'item',
       query: 'Bosch',
     });
     const matchedRecords = records.records as Array<{
@@ -106,7 +115,7 @@ test('MemoryMcpServer happy path (AE8): claude-code recalls confirmed memories &
       data: Record<string, unknown>;
     }>;
     assert.equal(matchedRecords.length, 1);
-    assert.equal(matchedRecords[0].data.applianceName, 'Bosch 800 Dishwasher');
+    assert.equal(matchedRecords[0].data.name, 'Bosch 800 Dishwasher');
     assert.equal(matchedRecords[0].data.wifiPassword, undefined, 'secret fields must be scrubbed');
 
     const proposed = (await server.callTool('memory_propose', {
@@ -173,7 +182,7 @@ test('MemoryMcpServer enforces credential-leak blocking, hidden/purged exclusion
     ],
   });
 
-  const bg = createStubBackgroundWorkspace();
+  const bg = createInMemoryBackgroundWorkspace(store, { entry });
   const server = new MemoryMcpServer({
     ownerDid,
     connectorEntry: entry,
@@ -203,8 +212,11 @@ test('MemoryMcpServer enforces credential-leak blocking, hidden/purged exclusion
           protocol: 'https://enbox.id/protocols/unauthorized-medical/v1',
           path: 'record',
         }),
-      (err: unknown) => err instanceof MemoryMcpError && err.status === 403,
+      (err: unknown) => err instanceof MemoryMcpError && err.status === 400,
     );
+    const tasksUri = PROTOCOL_CATALOG.find(item => item.id === 'tasks')!.definition.module;
+    const denied = await server.callTool('record_search', { protocol: tasksUri, path: 'task' });
+    assert.equal(denied.status, 'access_needed');
   } finally {
     bg.close();
   }
@@ -417,7 +429,7 @@ test('Streamable HTTP JSON-RPC 2.0 /mcp supports initialize, notifications/initi
       allowedMemoryScopes: ['*'],
       grantedScopes: ['memory:read', 'memory:propose', 'module:read', 'module:prepare', 'offline_access'],
     });
-    const tokens = await oauthIssuer.issueAccessToken({ entry: streamEntry, resource: `${baseUrl}/mcp` });
+    const tokens = await issueTestAccessToken(oauthIssuer, { entry: streamEntry, resource: `${baseUrl}/mcp` });
 
     // initialize
     const init = await postMcpRpc<{ result: { protocolVersion: string } }>(baseUrl, tokens.access_token, 'initialize');
@@ -503,7 +515,7 @@ test('Streamable HTTP JSON-RPC 2.0 /mcp supports initialize, notifications/initi
     assert.equal(enrolled.connection.cursorDeepLink.includes('/mcp/c/'), false);
     assert.equal(enrolled.connection.vscodeDeepLink.includes('/mcp/c/'), false);
 
-    const enrolledToken = await oauthIssuer.issueAccessToken({
+    const enrolledToken = await issueTestAccessToken(oauthIssuer, {
       entry: enrolledEntry,
       resource: `${baseUrl}/mcp`,
     });
@@ -764,24 +776,41 @@ test('P2 MCP: session-pool verify coalescing, batch idempotency/TTL, conversatio
   let evicted = 0;
   const pAny = pool as unknown as Record<string, unknown>;
   pAny.destroyHandle = async () => void (evicted += 1);
-  pAny.createHandle = async (i: { cacheKey: string; verify: boolean; inflight: { retainedWaiters: number } }) => {
+  pAny.createHandle = async (i: {
+    cacheKey: string;
+    verify: boolean;
+    slot: { inUse: number; handle?: CachedDelegateHandle; expiresAt: number };
+  }) => {
     calls.push(i.verify);
     await gate;
     const getConnectionStatus = async (o: { checkRevoked?: boolean }) => (
       calls.push(Boolean(o?.checkRevoked)), { state: o?.checkRevoked ? 'revoked' : 'active' }
     );
     const m = { cacheKey: i.cacheKey, ownerDid, entryId: entry.entryId, grantGeneration: 1 };
-    const fl = { expiresAt: Date.now() + 6e4, inUse: i.inflight.retainedWaiters, evicted: false, revoked: false };
+    const expiresAt = Date.now() + 6e4;
+    const fl = { expiresAt, inUse: i.slot.inUse, evicted: false, revoked: false };
     const h = { ...m, ...fl, destroyed: false, auth: { getConnectionStatus } } as unknown as CachedDelegateHandle;
-    (pAny.inflight as Map<string, unknown>).delete(i.cacheKey);
-    (pAny.resolvedHandles as Map<string, CachedDelegateHandle>).set(i.cacheKey, h);
+    i.slot.handle = h;
+    i.slot.expiresAt = expiresAt;
     return h;
   };
-  const u1 = { ownerDid, entryId: entry.entryId, clientId: entry.clientId, grantGeneration: 1, sealedAt: '' };
-  const u2 = { allowedProtocols: [BRIAND_PROTOCOL_URI], allowedMemoryScopes: ['fact'] };
-  const unsealed = { ...u1, ...u2, delegatePortableDid: {} as never, delegateGrants: [{}] as never };
-  const pUnv = pool.acquireHandle(entry, unsealed, { verify: false, retain: true });
-  const pVer = pool.acquireHandle(entry, unsealed, { verify: true, retain: true });
+  const directInput = {
+    ownerDid,
+    contextId: entry.entryId,
+    grantGeneration: 1,
+    allowedProtocols: [BRIAND_PROTOCOL_URI],
+    session: {
+      ownerDid,
+      providerDid: ownerDid,
+      delegatePortableDid: {} as never,
+      delegateGrants: [{}] as never,
+      dwnEndpoints: [],
+      scopeProtocols: [BRIAND_PROTOCOL_URI],
+      createdAt: '',
+    },
+  };
+  const pUnv = pool.acquireHandle(directInput, { verify: false, retain: true });
+  const pVer = pool.acquireHandle(directInput, { verify: true, retain: true });
   releaseCreate();
   pool.releaseHandle(await pUnv);
   await assert.rejects(() => pVer, errIs('REVOKED', 401));

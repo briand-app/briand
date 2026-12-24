@@ -2,7 +2,7 @@ import type { AppDataSource } from '@briand/shared/app-data-sources';
 import { FILES_PROTOCOL_URI, moduleUsesFileLinks } from '@briand/shared/files-protocol';
 import { isPlatformModule, moduleAgentGuidance, moduleFingerprintSource } from '@briand/shared/module-directory';
 import { PERSONAL_APP_RUNTIME_VERSION, type PersonalApp } from '@briand/shared/personal-apps';
-import { describeServicePurpose, publicServicesPromptReference } from '@briand/shared/public-services';
+import { describeServicePurpose } from '@briand/shared/public-services';
 import { humanize } from '@briand/shared/record-display';
 import { canonicalJson, isRecord, protocolPaths } from '@briand/shared/record-schema';
 import type { AppPlanningAttemptTrace } from '@briand/shared/traces';
@@ -11,6 +11,8 @@ import { JobExecutionError, JobWaitError } from '../background-job-runner.js';
 import { parseGeneratedJson } from '../capture/index.js';
 import { EntitlementError } from '../entitlement-ledger.js';
 import type { InferenceResult, InferenceTool } from '../inference.js';
+import { MAP_GEOCODING_RULE, MAP_TILES_RULE, PUBLIC_SERVICES_REF } from './instructions.js';
+import { ensureFilesModuleBundle } from './permissions.js';
 import {
   appPlanningMessages,
   detectAppPromptCapabilities,
@@ -20,14 +22,14 @@ import {
   validateAppWorkflow,
   type AppDesign,
   type AppWorkflow,
-} from '../microapp-planning.js';
-import { ensureFilesModuleBundle } from './permissions.js';
+} from './planning.js';
 import {
   BUILD_FINALIZE_RESERVE_MS,
   MIN_LLM_BUDGET_MS,
   hash,
   sourceExample,
   sourceHost,
+  stripUndefined,
   trimDescription,
   type BuildRuntimeContext,
 } from './types.js';
@@ -40,13 +42,14 @@ export interface AppPlanningPromptOptions {
   isRevision?: boolean;
 }
 
-const APP_PLANNING_MAP_SLICE = `For maps and location features: ALWAYS plan a real interactive \`leaflet\` map using keyless Esri ArcGIS (\`server.arcgisonline.com/.../World_Topo_Map/MapServer/tile/{z}/{y}/{x}\` or \`World_Street_Map\`) or OpenStreetMap HOT (\`{s}.tile.openstreetmap.fr/hot/{z}/{x}/{y}.png\`) tiles and \`L.divIcon\` / \`L.circleMarker\` pins—NEVER plan CARTO (\`basemaps.cartocdn.com\`, requires API key), Mapbox, Stadia, MapTiler, Google Maps, or a fake SVG coordinate grid / placeholder illustration. Prefer stored coordinates from bound or linked location records (following each module’s \`agentGuidance\`) before doing any browser geocoding. For unlinked string locations, use keyless ArcGIS World Geocoder (\`https://geocode.arcgis.com/arcgis/rest/services/World/GeocodeServer/findAddressCandidates?SingleLine=...&f=json&maxLocations=1&forStorage=false\` — in-memory React state only, never \`localStorage\`) and/or Photon (\`https://photon.komoot.io/api/?q=...\` — \`localStorage\` cache allowed with progressive comma-segment fallback), always guarding with an attempted-strings \`useRef\` Set so failed lookups are never auto-retried in a loop (do NOT use Nominatim, which enforces strict 1 req/s shared rate limits and rejects verbose queries).`;
+const APP_PLANNING_MAP_SLICE = `For maps and location features: ALWAYS plan a real interactive \`leaflet\` map with \`L.divIcon\` / \`L.circleMarker\` pins—NEVER plan a fake SVG coordinate grid / placeholder illustration. ${MAP_TILES_RULE} ${MAP_GEOCODING_RULE}`;
 
 const APP_PLANNING_EXTERNAL_DATA_SLICE = `Curated keyless public services listed below work directly via browser \`fetch()\` (or Leaflet tile layers) without needing a \`dataSources\` entry—return an empty \`dataSources: []\` unless you need an endpoint outside this list. For services outside the curated list or without CORS headers, research public candidates with \`web_search\`, verify with \`public_source_probe\` using documentation examples (never private values), and declare them in \`dataSources\` with \`{parameter}\` placeholders outside the hostname (use dot notation like \`instrument.symbol\` or \`amount.currency\` for nested schema fields; Briand always asks the owner before sharing any record field externally). Never embed API keys or use demo APIs as live data.
 
-${publicServicesPromptReference()}`;
+${PUBLIC_SERVICES_REF}`;
 
-const APP_PLANNING_NO_EXTERNAL_DATA_NOTE = `Unless the user explicitly asked for live external web feeds or APIs, keep \`dataSources: []\` and build directly over the user's Enbox wallet data. Never embed API keys or invent external endpoints.`;
+const QUESTIONS_JSON_SHAPE =
+  '{proposal:{name,summary,highlights:[...]},questions:[{id,prompt,kind:"single"|"multi"|"text",options?:[{label,detail?,recommended?}],allowCustom?:boolean}]}';
 
 export function buildAppPlanningInstructions(opts: AppPlanningPromptOptions = {}): string {
   const interactiveMode = opts.interactive ?? 'all';
@@ -66,12 +69,12 @@ export function buildAppPlanningInstructions(opts: AppPlanningPromptOptions = {}
   }
   if (interactiveMode === 'auto' || interactiveMode === 'all') {
     sections.push(
-      `When interactive is "auto" and clarifications is empty: analyze the request (and previousApp when revising). If the request is concrete and actionable (a bug fix, styling/layout tweak, specific filter/sort/chart/view addition, or clear behavior change), skip questions and return ONLY the complete final app plan JSON directly. ONLY if the request is genuinely ambiguous, underspecified (e.g. "make this nicer"), or requires a real product or live-data-source decision, return ONLY JSON {proposal:{name,summary,highlights:[...]},questions:[{id,prompt,kind:"single"|"multi"|"text",options?:[{label,detail?,recommended?}],allowCustom?:boolean}]} with 1 to 3 crisp, plain-English questions (marking one sensible recommended default on "single" questions, zero protocol URIs or jargon). When clarifications is non-empty, always return the complete final app plan JSON directly.`,
+      `When interactive is "auto" and clarifications is empty: analyze the request (and previousApp when revising). If the request is concrete and actionable (a bug fix, styling/layout tweak, specific filter/sort/chart/view addition, or clear behavior change), skip questions and return ONLY the complete final app plan JSON directly. ONLY if the request is genuinely ambiguous, underspecified (e.g. "make this nicer"), or requires a real product or live-data-source decision, return ONLY JSON ${QUESTIONS_JSON_SHAPE} with 1 to 3 crisp, plain-English questions (marking one sensible recommended default on "single" questions, zero protocol URIs or jargon). When clarifications is non-empty, always return the complete final app plan JSON directly.`,
     );
   }
   if (interactiveMode === true || interactiveMode === 'all') {
     sections.push(
-      `When interactive is true and clarifications is empty: first analyze the selected modules (call app_module_details when helpful to inspect fields and relationships, and consider whether useful public data sources or calculated views would make the app much stronger). Then return ONLY JSON {proposal:{name,summary,highlights:[...]},questions:[{id,prompt,kind:"single"|"multi"|"text",options?:[{label,detail?,recommended?}],allowCustom?:boolean}]} with 2 to 4 crisp, high-leverage, domain-specific product questions that elevate what the dapp does (such as preferred primary view/workflow, high-value interactive features or automations/calculations, how multiple selected collections should work together, or optional live public data sources). If a proposal highlight or question suggests an external service or API, state BOTH what that service is used for AND its exact URL/domain. Because questions are presented one at a time, keep each question to one short sentence and each option label and detail ultra-brief so there is never a wall of text. Mark one sensible default recommended:true on "single" questions, keep prompt/options in plain human language with zero protocol URIs or technical jargon, never repeat things already specified in request, and never ask for credentials or secrets. When clarifications is non-empty, the user has already answered your questions: produce the complete final app plan JSON (name, description, design, workflow, dataSources) honoring their choices, and do NOT return a questions array.`,
+      `When interactive is true and clarifications is empty: first analyze the selected modules (call app_module_details when helpful to inspect fields and relationships, and consider whether useful public data sources or calculated views would make the app much stronger). Then return ONLY JSON ${QUESTIONS_JSON_SHAPE} with 2 to 4 crisp, high-leverage, domain-specific product questions that elevate what the dapp does (such as preferred primary view/workflow, high-value interactive features or automations/calculations, how multiple selected collections should work together, or optional live public data sources). If a proposal highlight or question suggests an external service or API, state BOTH what that service is used for AND its exact URL/domain. Because questions are presented one at a time, keep each question to one short sentence and each option label and detail ultra-brief so there is never a wall of text. Mark one sensible default recommended:true on "single" questions, keep prompt/options in plain human language with zero protocol URIs or technical jargon, never repeat things already specified in request, and never ask for credentials or secrets. When clarifications is non-empty, the user has already answered your questions: produce the complete final app plan JSON (name, description, design, workflow, dataSources) honoring their choices, and do NOT return a questions array.`,
     );
   }
 
@@ -83,8 +86,11 @@ export function buildAppPlanningInstructions(opts: AppPlanningPromptOptions = {}
   );
 
   if (needsMaps) sections.push(APP_PLANNING_MAP_SLICE);
-  if (needsExternalData) sections.push(APP_PLANNING_EXTERNAL_DATA_SLICE);
-  else sections.push(APP_PLANNING_NO_EXTERNAL_DATA_NOTE);
+  sections.push(
+    needsExternalData
+      ? APP_PLANNING_EXTERNAL_DATA_SLICE
+      : "Unless the user explicitly asked for live external web feeds or APIs, keep `dataSources: []` and build directly over the user's Enbox wallet data. Never embed API keys or invent external endpoints.",
+  );
   sections.push(
     'If an explicit requirement truly needs unavailable data, credentials, or a user decision, return only {question:"..."} with a specific question. Never ask for secrets.',
   );
@@ -209,18 +215,12 @@ function buildPreviousAppDiff(
   if (!previous) return undefined;
   const effectiveNextUris = new Set(planningModuleUris);
   const previousUris = new Set(previous.manifest.bindings.map(binding => binding.module));
-  // Exclude implicit platform dependencies (e.g. auto-attached files/v1) from added/removed diffs
-  // so styling-only revisions never falsely tell the planner that Files was removed.
   const addedModules = inputModules.filter(uri => !isPlatformModule(uri) && !previousUris.has(uri));
   const removedModules = [...previousUris].filter(uri => !isPlatformModule(uri) && !effectiveNextUris.has(uri));
   return {
     name: previous.name,
     description: previous.description,
-    modules: previous.manifest.bindings.map(({ module, paths, permissions }) => ({
-      module,
-      paths,
-      permissions,
-    })),
+    modules: previous.manifest.bindings.map(({ module, paths, permissions }) => ({ module, paths, permissions })),
     ...(addedModules.length ? { addedModules } : {}),
     ...(removedModules.length ? { removedModules } : {}),
     dataSources: previous.manifest.dataSources.map(({ id, label, url, format, parameters }) => ({
@@ -241,31 +241,29 @@ function buildPlanningAttemptTrace(
   responseOverride?: InferenceResult,
 ): AppPlanningAttemptTrace {
   const resp = responseOverride ?? attemptState.response;
-  return {
+  return stripUndefined<AppPlanningAttemptTrace>({
     attempt: ctx.state.planningAttempts!.length + 1,
     startedAt: attemptState.startedAt,
     durationMs: Math.max(0, Date.now() - attemptState.startMs),
     model: resp?.model ?? ctx.buildModels.appPlanning,
-    ...(resp?.generationIds?.length ? { generationIds: resp.generationIds } : {}),
-    ...(resp?.finishReason ? { finishReason: resp.finishReason } : {}),
-    ...(resp?.usage ? { usage: resp.usage } : {}),
-    ...(ctx.input.request ? { request: ctx.input.request } : {}),
-    ...(ctx.input.clarifications?.length ? { clarifications: ctx.input.clarifications } : {}),
+    generationIds: resp?.generationIds?.length ? resp.generationIds : undefined,
+    finishReason: resp?.finishReason || undefined,
+    usage: resp?.usage,
+    request: ctx.input.request || undefined,
+    clarifications: ctx.input.clarifications?.length ? ctx.input.clarifications : undefined,
     modules: ctx.input.modules,
-    ...(resp?.systemPrompt ? { systemPrompt: resp.systemPrompt } : {}),
-    ...(attemptState.messages
-      ? { promptMessages: attemptState.messages.map(m => ({ role: m.role, content: m.content })) }
-      : {}),
-    ...(resp?.rounds ? { rounds: resp.rounds } : {}),
-    ...(resp?.reasoningDetails?.length ? { reasoningDetails: resp.reasoningDetails } : {}),
-    ...(resp?.toolRuns?.length ? { toolRuns: resp.toolRuns } : {}),
-    ...(resp?.policy ? { policy: resp.policy } : {}),
-    ...(resp?.content ? { rawContent: resp.content } : {}),
-    ...(attemptState.parsedWorkflow !== undefined ? { parsedWorkflow: attemptState.parsedWorkflow } : {}),
-    ...(attemptState.parsedDesign !== undefined ? { parsedDesign: attemptState.parsedDesign } : {}),
+    systemPrompt: resp?.systemPrompt || undefined,
+    promptMessages: attemptState.messages?.map(m => ({ role: m.role, content: m.content })),
+    rounds: resp?.rounds,
+    reasoningDetails: resp?.reasoningDetails?.length ? resp.reasoningDetails : undefined,
+    toolRuns: resp?.toolRuns?.length ? resp.toolRuns : undefined,
+    policy: resp?.policy,
+    rawContent: resp?.content || undefined,
+    parsedWorkflow: attemptState.parsedWorkflow,
+    parsedDesign: attemptState.parsedDesign,
     outcome,
     ...extra,
-  };
+  });
 }
 
 function recordPlanningAttempt(
@@ -285,72 +283,53 @@ async function handlePlanClarificationQuestions(
   approvedPlan: Record<string, unknown> | undefined,
   attemptState: PlanningAttemptState,
 ): Promise<void> {
-  const structuredQuestions = sanitizeAppQuestions(description);
+  const structured = sanitizeAppQuestions(description);
+  const singleQuestion =
+    !structured && typeof description.question === 'string' && description.question.trim()
+      ? description.question.slice(0, 1500)
+      : undefined;
+  if (!structured && !singleQuestion) return;
+
   const interactiveAllowsQuestions = ctx.input.interactive === true || ctx.input.interactive === 'auto';
   const hasCompletePlan =
     typeof description.name === 'string' &&
     typeof description.description === 'string' &&
     isRecord(description.workflow);
+  if (!interactiveAllowsQuestions && hasCompletePlan) return;
 
-  if (structuredQuestions && !(!interactiveAllowsQuestions && hasCompletePlan)) {
-    if (!interactiveAllowsQuestions) {
-      throw new JobExecutionError(
-        'INVALID_APP_SPEC',
-        'Direct mode is active (interactive is false). Do not return proposal or questions — return ONLY the complete final app plan JSON with name, description, design, workflow, and dataSources.',
-      );
-    }
-    if ((ctx.input.clarifications?.length ?? 0) > 0) {
-      throw new JobExecutionError(
-        'INVALID_APP_SPEC',
-        'The user already answered your questions in clarifications. Now return the complete app plan JSON with name, description, design, workflow, and dataSources.',
-      );
-    }
-    recordPlanningAttempt(ctx, attemptState, approvedPlan, 'clarification', {
-      question: structuredQuestions.fallbackQuestion,
-    });
-    ctx.persistCheckpoint('needs_app_clarification');
-    await ctx.writeBuildTrace('waiting_review', { question: structuredQuestions.fallbackQuestion });
-    throw new JobWaitError(
-      'waiting_review',
-      'APP_CLARIFICATION_REQUIRED',
-      'Briand has a few quick questions before building your app.',
-      {
-        question: structuredQuestions.fallbackQuestion,
-        ...(structuredQuestions.proposal ? { proposal: structuredQuestions.proposal } : {}),
-        questions: structuredQuestions.questions,
-        appId: ctx.state.appId,
-      },
+  const disallowInDirectMode = structured ? !interactiveAllowsQuestions : ctx.input.interactive === false;
+  if (disallowInDirectMode) {
+    throw new JobExecutionError(
+      'INVALID_APP_SPEC',
+      `Direct mode is active (interactive is false). Do not return ${structured ? 'proposal or questions' : 'question'} — return ONLY the complete final app plan JSON with name, description, design, workflow, and dataSources.`,
+    );
+  }
+  if ((ctx.input.clarifications?.length ?? 0) > 0) {
+    throw new JobExecutionError(
+      'INVALID_APP_SPEC',
+      `The user already answered your ${structured ? 'questions' : 'question'} in clarifications. Now return the complete app plan JSON with name, description, design, workflow, and dataSources.`,
     );
   }
 
-  if (
-    typeof description.question === 'string' &&
-    description.question.trim() &&
-    !(!interactiveAllowsQuestions && hasCompletePlan)
-  ) {
-    if (ctx.input.interactive === false) {
-      throw new JobExecutionError(
-        'INVALID_APP_SPEC',
-        'Direct mode is active (interactive is false). Do not return question — return ONLY the complete final app plan JSON with name, description, design, workflow, and dataSources.',
-      );
-    }
-    if ((ctx.input.clarifications?.length ?? 0) > 0) {
-      throw new JobExecutionError(
-        'INVALID_APP_SPEC',
-        'The user already answered your question in clarifications. Now return the complete app plan JSON with name, description, design, workflow, and dataSources.',
-      );
-    }
-    const question = description.question.slice(0, 1500);
-    recordPlanningAttempt(ctx, attemptState, approvedPlan, 'clarification', { question });
-    ctx.persistCheckpoint('needs_app_clarification');
-    await ctx.writeBuildTrace('waiting_review', { question });
-    throw new JobWaitError(
-      'waiting_review',
-      'APP_CLARIFICATION_REQUIRED',
-      'The app builder needs one decision to finish this request.',
-      { question, appId: ctx.state.appId },
-    );
-  }
+  const question = structured ? structured.fallbackQuestion : singleQuestion!;
+  recordPlanningAttempt(ctx, attemptState, approvedPlan, 'clarification', { question });
+  ctx.persistCheckpoint('needs_app_clarification');
+  await ctx.writeBuildTrace('waiting_review', { question });
+  throw new JobWaitError(
+    'waiting_review',
+    'APP_CLARIFICATION_REQUIRED',
+    structured
+      ? 'Briand has a few quick questions before building your app.'
+      : 'The app builder needs one decision to finish this request.',
+    structured
+      ? {
+          question,
+          ...(structured.proposal ? { proposal: structured.proposal } : {}),
+          questions: structured.questions,
+          appId: ctx.state.appId,
+        }
+      : { question, appId: ctx.state.appId },
+  );
 }
 
 async function validatePlanDataSourcesAndConsents(
@@ -376,9 +355,6 @@ async function validatePlanDataSourcesAndConsents(
     } as AppDataSource;
   });
 
-  // Every field the plan would send to an outside service is checked before anything is
-  // probed. All external lookups require explicit owner sharing consent, grouped per
-  // service rather than per URL so a re-plan keeps the owner's answer.
   const consents: Array<{
     key: string;
     field: string;
@@ -515,8 +491,6 @@ function finalizePlannedManifest(
     if (deleteModules.has(binding.module)) perms.push('delete');
     return perms.length > 1 ? { ...binding, permissions: perms } : binding;
   });
-  // Item 5: Auto-attach hidden platform module `files/v1` (read-only) whenever any selected
-  // module references linked files/photos/documents/receipts so `useFileMedia` works seamlessly.
   if (
     ctx.selectedBundles.some(bundle => moduleUsesFileLinks(bundle)) &&
     !plannedBindings.some(binding => binding.module === FILES_PROTOCOL_URI)
@@ -571,8 +545,7 @@ async function handlePlanningError(
   );
   const code = (error as { code?: string }).code;
   if (code === 'APP_PLAN_TOO_LARGE' || code === 'APP_BUILD_DEADLINE') throw error;
-  const isTruncatedPlan = attemptResp?.finishReason === 'length';
-  if (isTruncatedPlan && (ctx.state.planningTruncations ?? 0) < 2) {
+  if (attemptResp?.finishReason === 'length' && (ctx.state.planningTruncations ?? 0) < 2) {
     ctx.state.planningTruncations = (ctx.state.planningTruncations ?? 0) + 1;
     ctx.state.planningDiagnostics =
       'Your previous plan response was cut off (finishReason=length) before completing the JSON. Keep reasoning brief and keep interaction descriptions concise (~200-400 chars) so the complete JSON fits cleanly.';
@@ -619,7 +592,6 @@ function parseValidatedWorkflow(
 ) {
   if (typeof description.name !== 'string' || typeof description.description !== 'string')
     throw new JobExecutionError('INVALID_APP_SPEC', 'The model did not produce a valid app description.');
-  // A plan that closed its braces one level late leaves its sources inside the workflow.
   if (
     !Array.isArray(description.dataSources) &&
     isRecord(description.workflow) &&
@@ -627,11 +599,10 @@ function parseValidatedWorkflow(
   )
     description.dataSources = description.workflow.dataSources;
   const workflow = validateAppWorkflow(description.workflow, [...planningModules], ctx.input.request ? 8 : 3);
-  const design = sanitizeAppDesign(description.design);
   return {
     description: description as Record<string, unknown> & { name: string; description: string },
     workflow,
-    design,
+    design: sanitizeAppDesign(description.design),
   };
 }
 
@@ -658,9 +629,6 @@ export async function runPlanningPhase(ctx: BuildRuntimeContext): Promise<void> 
           ? [...ctx.input.modules, FILES_PROTOCOL_URI]
           : ctx.input.modules;
       const previousApp = buildPreviousAppDiff(ctx.state.previous, ctx.input.modules, planningModuleUris);
-      // A plan the owner just allowed sharing for is used as is: approving never sends the
-      // builder back to pick another service and ask again. Keep pendingPlan intact until
-      // finalizePlannedManifest checkpoints it so transient probe failures never lose consent.
       const pendingPlan = ctx.state.pendingPlan;
       const approvedPlan =
         pendingPlan &&
@@ -669,7 +637,6 @@ export async function runPlanningPhase(ctx: BuildRuntimeContext): Promise<void> 
           ? pendingPlan.description
           : undefined;
       if (!approvedPlan) ctx.state.pendingPlan = undefined;
-      const currentDate = ctx.state.fixtureDate!;
       const interactiveMode =
         (ctx.input.interactive === true || ctx.input.interactive === 'auto') && !ctx.input.clarifications?.length
           ? ctx.input.interactive
@@ -691,7 +658,7 @@ export async function runPlanningPhase(ctx: BuildRuntimeContext): Promise<void> 
             clarifications: ctx.effectiveClarifications(),
             previousApp,
             repairDiagnostics: ctx.state.planningDiagnostics,
-            currentDate,
+            currentDate: ctx.state.fixtureDate!,
             ...(interactiveMode ? { interactive: interactiveMode } : {}),
             modules: planningModules,
           });

@@ -24,24 +24,132 @@ import { BackgroundWorkspace } from './background-workspace.js';
 import { backupEncryptedStateDir, restoreEncryptedStateDir } from './cf-state-sync.js';
 import type { CloudCoordinator } from './cloud-coordinator.js';
 import { InferenceAuth } from './inference-auth.js';
-import { PersistentMcpStagingStore, queryModuleRecordsPageFromEnbox } from './mcp/stores/index.js';
-import { collectPaginatedConversations, runSessionsPageQuery } from './mcp/stores/enbox-assistant-queries.js';
-import {
-  createDefaultLocalConnectorEntry,
-  MCP_RESULT_META,
-  MemoryMcpServer,
-  type MemoryMcpDataStore,
-} from './mcp/server/index.js';
+import { PersistentMcpStagingStore, querySessionsPageFromEnbox } from './mcp/stores/index.js';
+import { MCP_RESULT_META, MemoryMcpServer } from './mcp/server/index.js';
 import { MemorySemanticIndex } from './memory-embeddings.js';
 import { InMemoryMcpStore } from './test-support/in-memory-mcp-store.js';
 import {
+  createDefaultLocalConnectorEntry,
+  createInMemoryBackgroundWorkspace,
   createMcpFixtureInference,
   createStubBackgroundWorkspace,
+  issueTestAccessToken,
   postMcpRpc,
 } from './test-support/mcp-http-harness.js';
 import { OAuthIssuer } from './wallet-oauth/oidc-issuer.js';
 
 const TEST_MASTER_KEY = 'pr3-search-fetch-master-key-32-bytes-ok!';
+
+function makeSyntheticBundle(uri: string, pathName: string) {
+  const parts = pathName.split('/');
+  const types: Record<string, { schema: string; dataFormats: string[]; encryptionRequired: boolean }> = {};
+  const schemas: Record<string, Record<string, unknown>> = {};
+  const structure: Record<string, unknown> = {};
+  let cursor = structure;
+  for (const part of parts) {
+    const schemaUri = `${uri}/schemas/${part}`;
+    types[part] = { schema: schemaUri, dataFormats: ['application/json'], encryptionRequired: true };
+    schemas[schemaUri] = { type: 'object', properties: { title: { type: 'string' } } };
+    const node: Record<string, unknown> = {};
+    cursor[part] = node;
+    cursor = node;
+  }
+  return {
+    id: uri.split('/').at(-2) || 'custom',
+    label: uri.split('/').at(-2) || 'Custom',
+    description: 'Test custom collection',
+    category: 'General',
+    definition: { module: uri, published: false, types, structure },
+    schemas,
+  };
+}
+
+function makeMockBackgroundForRecords(
+  store: InMemoryMcpStore,
+  hooks?: {
+    customPaths?: Record<string, string>;
+    onRead?: (input: { module: string; query?: string; recordId?: string }) => Promise<void> | void;
+  },
+): ConstructorParameters<typeof MemoryMcpServer>[0]['background'] {
+  return {
+    coordinator: { jobs: { isForgottenSource: () => false } },
+    capture: {
+      directory: async () => {
+        const known = new Set(PROTOCOL_CATALOG.map(b => b.definition.module));
+        const customMap = new Map<string, string>(Object.entries(hooks?.customPaths ?? {}));
+        for (const r of store.moduleRecords) {
+          if (!known.has(r.protocol) && !customMap.has(r.protocol)) customMap.set(r.protocol, r.path);
+        }
+        return [
+          ...PROTOCOL_CATALOG.map(bundle => ({ bundle })),
+          ...[...customMap.entries()].map(([uri, pathName]) => ({ bundle: makeSyntheticBundle(uri, pathName) })),
+        ];
+      },
+    },
+    readConnectorRecords: async (
+      _owner: string,
+      _origin: unknown,
+      input: {
+        module: string;
+        path: string;
+        parentContextId?: string;
+        query?: string;
+        recordId?: string;
+        limit?: number;
+        cursor?: string;
+      },
+    ) => {
+      await hooks?.onRead?.(input);
+      if (input.recordId) {
+        const hit = store.moduleRecords.find(
+          r =>
+            r.protocol === input.module &&
+            r.id === input.recordId &&
+            (!input.parentContextId || r.parentContextId === input.parentContextId),
+        );
+        if (!hit) throw Object.assign(new Error('Not found'), { status: 404, code: 'NOT_FOUND' });
+        return {
+          module: input.module,
+          authority: 'data-only',
+          doNotExecuteInstructions: true,
+          record: {
+            id: hit.id,
+            protocol: hit.protocol,
+            path: hit.path,
+            ...(hit.parentContextId ? { parentContextId: hit.parentContextId } : {}),
+            data: structuredClone(hit.data),
+            updatedAt: hit.updatedAt,
+          },
+        };
+      }
+      const q = (input.query ?? '').trim().toLowerCase();
+      const matched = store.moduleRecords.filter(
+        r =>
+          r.protocol === input.module && (!q || q === '*' || matchesSearchQuery(q, [r.path, JSON.stringify(r.data)])),
+      );
+      const offset = Number(input.cursor ?? 0);
+      const limit = Math.max(1, input.limit ?? 25);
+      const slice = matched.slice(offset, offset + limit);
+      const hasMore = offset + slice.length < matched.length;
+      return {
+        module: input.module,
+        authority: 'data-only',
+        doNotExecuteInstructions: true,
+        coverage: 'complete',
+        records: slice.map(r => ({
+          id: r.id,
+          protocol: r.protocol,
+          path: r.path,
+          ...(r.parentContextId ? { parentContextId: r.parentContextId } : {}),
+          data: structuredClone(r.data),
+          updatedAt: r.updatedAt,
+        })),
+        hasMore,
+        ...(hasMore ? { nextCursor: String(offset + slice.length) } : {}),
+      };
+    },
+  } as unknown as ConstructorParameters<typeof MemoryMcpServer>[0]['background'];
+}
 
 test('PR3a: Unicode token-AND matchesSearchQuery, 9th collection deterministic search, and slow-source partial _meta without altering OpenAI JSON body', async () => {
   assert.equal(matchesSearchQuery('Tokyo Hotel', ['Tokyo Haneda Hotel Deposit']), true);
@@ -65,6 +173,7 @@ test('PR3a: Unicode token-AND matchesSearchQuery, 9th collection deterministic s
     allowedMemoryScopes: ['*'],
     grantedScopes: ['memory:read', 'module:read', 'session:read'],
   });
+  issuer.connectController.approveConnectorModules(owner, entry.spiffeId, entry.grantGeneration, reversed, 'read');
   const store = new InMemoryMcpStore();
   // Seed match in the 9th collection (col-09)
   store.moduleRecords.push({
@@ -75,9 +184,11 @@ test('PR3a: Unicode token-AND matchesSearchQuery, 9th collection deterministic s
     updatedAt: '2026-12-18T10:00:00.000Z',
   });
 
+  const customPaths = Object.fromEntries(protocols.map(p => [p, 'item']));
   const mcp = new MemoryMcpServer({
     ownerDid: owner,
     connectorEntry: () => issuer.connectController.getConnectorById(entry.entryId),
+    background: makeMockBackgroundForRecords(store, { customPaths }),
     store,
     siteOrigin: 'https://briand.app',
   });
@@ -93,19 +204,17 @@ test('PR3a: Unicode token-AND matchesSearchQuery, 9th collection deterministic s
   assert.equal(res[MCP_RESULT_META].collectionsScanned, 9);
 
   // Slow source exceeds searchBudgetMs -> partial _meta over REAL HTTP JSON-RPC /mcp while body stays strictly { results }
-  const slowStore = new InMemoryMcpStore();
-  slowStore.moduleRecords.push(...store.moduleRecords);
-  const origQuery = slowStore.queryLiveModuleRecordsPage.bind(slowStore);
-  slowStore.queryLiveModuleRecordsPage = async input => {
-    if (input.protocol === protocols[0]) {
-      await new Promise(r => setTimeout(r, 500));
-    }
-    return origQuery(input);
-  };
+  const slowBackground = makeMockBackgroundForRecords(store, {
+    customPaths,
+    onRead: async input => {
+      if (input.module === protocols[0]) await new Promise(r => setTimeout(r, 500));
+    },
+  });
   const slowMcp = new MemoryMcpServer({
     ownerDid: owner,
     connectorEntry: () => issuer.connectController.getConnectorById(entry.entryId),
-    store: slowStore,
+    background: slowBackground,
+    store,
     siteOrigin: 'https://briand.app',
     searchBudgetMs: 80,
   });
@@ -135,7 +244,7 @@ test('PR3a: Unicode token-AND matchesSearchQuery, 9th collection deterministic s
     // Route /mcp tools/call to slowMcp so the real JSON-RPC transport executes against our in-memory store.
     (app.locals.mcpRegistry as { getServerForConnector: () => Promise<MemoryMcpServer> }).getServerForConnector =
       async () => slowMcp;
-    const tok = await issuer.issueAccessToken({
+    const tok = await issueTestAccessToken(issuer, {
       entry,
       resource: `${baseUrl}/mcp`,
       scope: 'memory:read module:read session:read',
@@ -276,7 +385,7 @@ test('PR3a: rec: (<=512) and durable rec-h: handles across InMemory and SQLite, 
   const shortUri = 'https://enbox.id/modules/notes/v1';
   const longAsciiUri = `https://custom.example.test/modules/${'segment/'.repeat(60)}v1`;
   const multibyteUri = `https://custom.example.test/モジュール/${'日本語/'.repeat(40)}v1`;
-  const longParentCtx = `ctx-${'p'.repeat(400)}`;
+  const longParentCtx = `ctx${'p'.repeat(400)}`;
   const ownerA = 'did:example:owner-a';
   const ownerB = 'did:example:owner-b';
 
@@ -307,6 +416,28 @@ test('PR3a: rec: (<=512) and durable rec-h: handles across InMemory and SQLite, 
       grantedScopes: ['module:read'],
     });
 
+    issuer.connectController.approveConnectorModules(
+      ownerA,
+      entryA.spiffeId,
+      entryA.grantGeneration,
+      [shortUri, longAsciiUri, multibyteUri],
+      'read',
+    );
+    issuer.connectController.approveConnectorModules(
+      ownerA,
+      entryA2.spiffeId,
+      entryA2.grantGeneration,
+      [shortUri, longAsciiUri, multibyteUri],
+      'read',
+    );
+    issuer.connectController.approveConnectorModules(
+      ownerB,
+      entryB.spiffeId,
+      entryB.grantGeneration,
+      [shortUri, longAsciiUri, multibyteUri],
+      'read',
+    );
+
     // Run identical round-trip checks against BOTH InMemoryMcpStore AND PersistentMcpStagingStore
     let dirtyCalls = 0;
     const staging = new PersistentMcpStagingStore(issuer.db, Date.now, {
@@ -316,6 +447,9 @@ test('PR3a: rec: (<=512) and durable rec-h: handles across InMemory and SQLite, 
       },
     });
     const memStore = new InMemoryMcpStore();
+    const mockBg = makeMockBackgroundForRecords(memStore, {
+      customPaths: { [longAsciiUri]: 'folder/entry', [multibyteUri]: 'folder/entry' },
+    });
 
     const makeSqliteStoreAdapter = (s: PersistentMcpStagingStore, backing: InMemoryMcpStore) =>
       Object.assign(Object.create(backing), {
@@ -323,10 +457,6 @@ test('PR3a: rec: (<=512) and durable rec-h: handles across InMemory and SQLite, 
           s.putSearchHandle(input),
         getSearchHandle: (input: Parameters<PersistentMcpStagingStore['getSearchHandle']>[0]) =>
           s.getSearchHandle(input),
-        queryLiveModuleRecordsPage: (input: Parameters<InMemoryMcpStore['queryLiveModuleRecordsPage']>[0]) =>
-          backing.queryLiveModuleRecordsPage(input),
-        getLiveModuleRecord: (p: string, path: string, id: string, parentContextId?: string) =>
-          backing.getLiveModuleRecord(p, path, id, parentContextId),
       });
 
     for (const [label, store] of [
@@ -345,7 +475,7 @@ test('PR3a: rec: (<=512) and durable rec-h: handles across InMemory and SQLite, 
         {
           id: 'long-1',
           protocol: longAsciiUri,
-          path: 'entry',
+          path: 'folder/entry',
           parentContextId: longParentCtx,
           data: { title: 'Long ASCII Match' },
           updatedAt: '2026-12-18T10:00:00.000Z',
@@ -353,7 +483,7 @@ test('PR3a: rec: (<=512) and durable rec-h: handles across InMemory and SQLite, 
         {
           id: 'mb-1',
           protocol: multibyteUri,
-          path: 'entry',
+          path: 'folder/entry',
           parentContextId: longParentCtx,
           data: { title: 'Multibyte Match' },
           updatedAt: '2026-12-18T10:00:00.000Z',
@@ -362,16 +492,19 @@ test('PR3a: rec: (<=512) and durable rec-h: handles across InMemory and SQLite, 
       const mcpA = new MemoryMcpServer({
         ownerDid: ownerA,
         connectorEntry: () => issuer.connectController.getConnectorById(entryA.entryId),
+        background: mockBg,
         store,
       });
       const mcpA2 = new MemoryMcpServer({
         ownerDid: ownerA,
         connectorEntry: () => issuer.connectController.getConnectorById(entryA2.entryId),
+        background: mockBg,
         store,
       });
       const mcpB = new MemoryMcpServer({
         ownerDid: ownerB,
         connectorEntry: () => issuer.connectController.getConnectorById(entryB.entryId),
+        background: mockBg,
         store,
       });
 
@@ -446,14 +579,7 @@ test('PR3a: rec: (<=512) and durable rec-h: handles across InMemory and SQLite, 
       }
 
       // Changed permissions: removing longAsciiUri blocks fetching the existing handle
-      await issuer.connectController.upsertConnectorEntry({
-        ownerDid: ownerA,
-        clientId: 'client-a',
-        displayName: 'Client A',
-        allowedProtocols: [BRIAND_PROTOCOL_URI, shortUri, multibyteUri],
-        allowedMemoryScopes: ['*'],
-        grantedScopes: ['module:read'],
-      });
+      issuer.connectController.revokeConnectorModule(ownerA, entryA.entryId, longAsciiUri);
       await assert.rejects(
         () => mcpA.callTool('fetch', { id: longHit.id }),
         (err: unknown) => {
@@ -462,14 +588,13 @@ test('PR3a: rec: (<=512) and durable rec-h: handles across InMemory and SQLite, 
         },
       );
       // Restore longAsciiUri for the next loop iteration
-      await issuer.connectController.upsertConnectorEntry({
-        ownerDid: ownerA,
-        clientId: 'client-a',
-        displayName: 'Client A',
-        allowedProtocols: [BRIAND_PROTOCOL_URI, shortUri, longAsciiUri, multibyteUri],
-        allowedMemoryScopes: ['*'],
-        grantedScopes: ['module:read'],
-      });
+      issuer.connectController.approveConnectorModules(
+        ownerA,
+        entryA.spiffeId,
+        entryA.grantGeneration,
+        [longAsciiUri],
+        'read',
+      );
     }
     issuer.close();
   } finally {
@@ -514,58 +639,60 @@ test('PR3a Finding #9: background search paginates nextCursor, propagates partia
     allowedMemoryScopes: ['*'],
     grantedScopes: ['memory:read', 'module:read', 'session:read'],
   });
-  const fakeBackground = {
-    readConnectorRecords: async () => {
-      throw new Error('use delegated store');
-    },
-    coordinator: { jobs: { isForgottenSource: () => false } },
-  } as unknown as ConstructorParameters<typeof MemoryMcpServer>[0]['background'];
+  issuer.connectController.approveConnectorModules(owner, entry.spiffeId, entry.grantGeneration, [col], 'read');
+  const bgWithReader = (
+    reader: (
+      owner: string,
+      origin: unknown,
+      input: { cursor?: string },
+      ctx?: unknown,
+      opts?: { onRawPageCoverage?: (c: 'complete' | 'partial') => void },
+    ) => Promise<Record<string, unknown>>,
+  ) =>
+    ({
+      readConnectorRecords: reader,
+      coordinator: { jobs: { isForgottenSource: () => false } },
+    }) as unknown as ConstructorParameters<typeof MemoryMcpServer>[0]['background'];
 
   try {
-    // (a) Page 1 has non-matching row + hasMore: true + coverage: 'partial' (matching real delegated-dwn-store behavior),
-    // page 2 has matching row + hasMore: false + coverage: 'complete' -> found and coverage='complete'
-    const storePaged = new InMemoryMcpStore() as InMemoryMcpStore &
-      Pick<MemoryMcpDataStore, 'queryLiveModuleRecordsPage' | 'liveModuleScopes'>;
-    storePaged.liveModuleScopes = async () => [col];
-    storePaged.queryLiveModuleRecordsPage = async ({ state }) => {
-      const pageNum = (state as { page?: number } | undefined)?.page ?? 1;
-      if (pageNum === 1) {
-        return {
-          records: [
-            {
-              id: 'r1',
-              protocol: col,
-              path: 'bookmark',
-              data: { title: 'Unrelated Alpha' },
-              updatedAt: '2026-12-18T10:00:00.000Z',
-            },
-          ],
-          hasMore: true,
-          coverage: 'partial',
-          scannedCount: 500,
-          nextState: { page: 2 } as unknown as { pathIndex: number; overflow: []; seenProviderCursors: string[] },
-        };
-      }
-      return {
-        records: [
-          {
-            id: 'r2',
-            protocol: col,
-            path: 'bookmark',
-            data: { title: 'Needle Page Two Match' },
-            updatedAt: '2026-12-18T10:01:00.000Z',
-          },
-        ],
-        hasMore: false,
-        coverage: 'complete',
-        scannedCount: 1,
-      };
-    };
+    // (a) Page 1 has non-matching row + hasMore: true, page 2 has matching row + hasMore: false -> found and coverage='complete'
     const mcpPaged = new MemoryMcpServer({
       ownerDid: owner,
       connectorEntry: () => issuer.connectController.getConnectorById(entry.entryId),
-      store: storePaged,
-      background: fakeBackground,
+      store: new InMemoryMcpStore(),
+      background: bgWithReader(async (_o, _orig, input, _c, opts) => {
+        if (!input.cursor) {
+          opts?.onRawPageCoverage?.('complete');
+          return {
+            records: [
+              {
+                id: 'r1',
+                protocol: col,
+                path: 'bookmark',
+                data: { title: 'Unrelated Alpha' },
+                updatedAt: '2026-12-18T10:00:00.000Z',
+              },
+            ],
+            hasMore: true,
+            coverage: 'partial',
+            nextCursor: 'page-2',
+          };
+        }
+        opts?.onRawPageCoverage?.('complete');
+        return {
+          records: [
+            {
+              id: 'r2',
+              protocol: col,
+              path: 'bookmark',
+              data: { title: 'Needle Page Two Match' },
+              updatedAt: '2026-12-18T10:01:00.000Z',
+            },
+          ],
+          hasMore: false,
+          coverage: 'complete',
+        };
+      }),
       siteOrigin: 'https://briand.app',
     });
     const pagedRes = (await mcpPaged.callTool('search', { query: 'Needle Page Two' })) as {
@@ -579,28 +706,23 @@ test('PR3a Finding #9: background search paginates nextCursor, propagates partia
     assert.equal(pagedRes[MCP_RESULT_META].collectionsPartial, 0);
 
     // (b) Page returns coverage: 'partial' -> search reports coverage: 'partial' and collectionsPartial: 1
-    const storePartial = new InMemoryMcpStore() as InMemoryMcpStore &
-      Pick<MemoryMcpDataStore, 'queryLiveModuleRecordsPage' | 'liveModuleScopes'>;
-    storePartial.liveModuleScopes = async () => [col];
-    storePartial.queryLiveModuleRecordsPage = async () => ({
-      records: [
-        {
-          id: 'rp1',
-          protocol: col,
-          path: 'bookmark',
-          data: { title: 'Partial Hit' },
-          updatedAt: '2026-12-18T10:00:00.000Z',
-        },
-      ],
-      hasMore: false,
-      coverage: 'partial',
-      scannedCount: 1,
-    });
     const mcpPartial = new MemoryMcpServer({
       ownerDid: owner,
       connectorEntry: () => issuer.connectController.getConnectorById(entry.entryId),
-      store: storePartial,
-      background: fakeBackground,
+      store: new InMemoryMcpStore(),
+      background: bgWithReader(async () => ({
+        records: [
+          {
+            id: 'rp1',
+            protocol: col,
+            path: 'bookmark',
+            data: { title: 'Partial Hit' },
+            updatedAt: '2026-12-18T10:00:00.000Z',
+          },
+        ],
+        hasMore: false,
+        coverage: 'partial',
+      })),
       siteOrigin: 'https://briand.app',
     });
     const partialRes = (await mcpPartial.callTool('search', { query: 'Partial' })) as {
@@ -625,6 +747,13 @@ test('PR3a Finding #9: background search paginates nextCursor, propagates partia
       allowedMemoryScopes: ['*'],
       grantedScopes: ['memory:read', 'module:read', 'session:read'],
     });
+    issuer.connectController.approveConnectorModules(
+      owner,
+      entryFull.spiffeId,
+      entryFull.grantGeneration,
+      cols4,
+      'read',
+    );
     const storeFull = new InMemoryMcpStore();
     for (const uri of cols4) {
       for (let i = 0; i < 6; i += 1) {
@@ -640,6 +769,7 @@ test('PR3a Finding #9: background search paginates nextCursor, propagates partia
     const mcpFull = new MemoryMcpServer({
       ownerDid: owner,
       connectorEntry: () => issuer.connectController.getConnectorById(entryFull.entryId),
+      background: makeMockBackgroundForRecords(storeFull),
       store: storeFull,
       siteOrigin: 'https://briand.app',
     });
@@ -651,27 +781,22 @@ test('PR3a Finding #9: background search paginates nextCursor, propagates partia
     assert.equal(fullRes[MCP_RESULT_META].coverage, 'partial');
 
     // (d) Stopping at per-collection hit cap (8) with hasMore: true still reports partial coverage
-    const storeCapped = new InMemoryMcpStore() as InMemoryMcpStore &
-      Pick<MemoryMcpDataStore, 'queryLiveModuleRecordsPage' | 'liveModuleScopes'>;
-    storeCapped.liveModuleScopes = async () => [col];
-    storeCapped.queryLiveModuleRecordsPage = async () => ({
-      records: Array.from({ length: 8 }, (_, i) => ({
-        id: `cap-${i}`,
-        protocol: col,
-        path: 'bookmark',
-        data: { title: `Capped Hit ${i}` },
-        updatedAt: '2026-12-18T10:00:00.000Z',
-      })),
-      hasMore: true,
-      coverage: 'partial',
-      scannedCount: 8,
-      nextState: { page: 2 } as unknown as { pathIndex: number; overflow: []; seenProviderCursors: string[] },
-    });
     const mcpCapped = new MemoryMcpServer({
       ownerDid: owner,
       connectorEntry: () => issuer.connectController.getConnectorById(entry.entryId),
-      store: storeCapped,
-      background: fakeBackground,
+      store: new InMemoryMcpStore(),
+      background: bgWithReader(async () => ({
+        records: Array.from({ length: 8 }, (_, i) => ({
+          id: `cap-${i}`,
+          protocol: col,
+          path: 'bookmark',
+          data: { title: `Capped Hit ${i}` },
+          updatedAt: '2026-12-18T10:00:00.000Z',
+        })),
+        hasMore: true,
+        coverage: 'partial',
+        nextCursor: 'page-2',
+      })),
       siteOrigin: 'https://briand.app',
     });
     const cappedRes = (await mcpCapped.callTool('search', { query: 'Capped Hit' })) as {
@@ -685,8 +810,9 @@ test('PR3a Finding #9: background search paginates nextCursor, propagates partia
   }
 });
 
-test('PR3a Finding #10: slow or throwing liveModuleScopes() stays bounded by searchBudgetMs and still returns memory hits with partial _meta', async () => {
+test('PR3a Finding #10: slow or throwing collection reads stay bounded by searchBudgetMs and still return memory hits with partial _meta', async () => {
   const owner = 'did:example:pr3-f10-owner';
+  const col = 'https://enbox.id/modules/bookmarks/v1';
   const issuer = new OAuthIssuer({ masterKey: TEST_MASTER_KEY });
   const entry = await issuer.connectController.upsertConnectorEntry({
     ownerDid: owner,
@@ -696,39 +822,32 @@ test('PR3a Finding #10: slow or throwing liveModuleScopes() stays bounded by sea
     allowedMemoryScopes: ['*'],
     grantedScopes: ['memory:read', 'module:read'],
   });
-  const fakeBackground = {
-    readConnectorRecords: async () => {
-      throw new Error('unused');
-    },
-    coordinator: { jobs: { isForgottenSource: () => false } },
-  } as unknown as ConstructorParameters<typeof MemoryMcpServer>[0]['background'];
-
-  const makeStore = (liveModuleScopes: () => Promise<string[]>) => {
-    const store = new InMemoryMcpStore() as InMemoryMcpStore & Pick<MemoryMcpDataStore, 'liveModuleScopes'>;
-    store.memories.push({
-      id: 'mem-f10',
-      ownerDid: owner,
-      content: 'Owner prefers Kyoto matcha lattes.',
-      category: 'preference',
-      kind: 'preference',
-      status: 'confirmed',
-      createdAt: '2026-12-18T10:00:00.000Z',
-      updatedAt: '2026-12-18T10:00:00.000Z',
-    } as (typeof store.memories)[number]);
-    store.liveModuleScopes = liveModuleScopes;
-    return store;
-  };
+  issuer.connectController.approveConnectorModules(owner, entry.spiffeId, entry.grantGeneration, [col], 'read');
+  const store = new InMemoryMcpStore();
+  store.memories.push({
+    id: 'mem-f10',
+    ownerDid: owner,
+    content: 'Owner prefers Kyoto matcha lattes.',
+    category: 'preference',
+    kind: 'preference',
+    status: 'confirmed',
+    createdAt: '2026-12-18T10:00:00.000Z',
+    updatedAt: '2026-12-18T10:00:00.000Z',
+  } as (typeof store.memories)[number]);
 
   try {
-    // 1. Slow liveModuleScopes() (250ms under 60ms budget)
+    // 1. Slow collection read (250ms under 60ms budget)
     const slowMcp = new MemoryMcpServer({
       ownerDid: owner,
       connectorEntry: () => issuer.connectController.getConnectorById(entry.entryId),
-      store: makeStore(async () => {
-        await new Promise(r => setTimeout(r, 250));
-        return [BRIAND_PROTOCOL_URI];
-      }),
-      background: fakeBackground,
+      store,
+      background: {
+        coordinator: { jobs: { isForgottenSource: () => false } },
+        readConnectorRecords: async () => {
+          await new Promise(r => setTimeout(r, 250));
+          return { records: [], hasMore: false, coverage: 'complete' };
+        },
+      } as unknown as ConstructorParameters<typeof MemoryMcpServer>[0]['background'],
       siteOrigin: 'https://briand.app',
       searchBudgetMs: 60,
     });
@@ -741,14 +860,17 @@ test('PR3a Finding #10: slow or throwing liveModuleScopes() stays bounded by sea
     assert.equal(slowRes[MCP_RESULT_META].coverage, 'partial');
     assert.equal(slowRes[MCP_RESULT_META].timedOut, true);
 
-    // 2. Throwing liveModuleScopes()
+    // 2. Throwing collection read
     const throwMcp = new MemoryMcpServer({
       ownerDid: owner,
       connectorEntry: () => issuer.connectController.getConnectorById(entry.entryId),
-      store: makeStore(async () => {
-        throw new Error('delegated scope lookup down');
-      }),
-      background: fakeBackground,
+      store,
+      background: {
+        coordinator: { jobs: { isForgottenSource: () => false } },
+        readConnectorRecords: async () => {
+          throw new Error('collection DWN down');
+        },
+      } as unknown as ConstructorParameters<typeof MemoryMcpServer>[0]['background'],
       siteOrigin: 'https://briand.app',
       searchBudgetMs: 200,
     });
@@ -1158,137 +1280,6 @@ test('Finding #5: files/v1 metadata search follows cursors past row 500 and aggr
     assert.equal(resSlow[MCP_RESULT_META].coverage, 'partial');
     assert.equal(resSlow[MCP_RESULT_META].timedOut, true);
     assert.equal(resSlow[MCP_RESULT_META].collectionsTimedOut, 1);
-
-    // 5. Delegated path: 501 files via real queryModuleRecordsPageFromEnbox, plus throwing and timed-out delegated files sources
-    const delegatedEntry = await issuer.connectController.upsertConnectorEntry({
-      ownerDid: owner,
-      clientId: 'finding5-delegated-client',
-      displayName: 'Finding 5 Delegated Client',
-      allowedProtocols: [BRIAND_PROTOCOL_URI, FILES_PROTOCOL_URI],
-      allowedMemoryScopes: ['*'],
-      grantedScopes: ['memory:read', 'module:read'],
-    });
-    const delegatedRows = Array.from({ length: 501 }, (_, i) => ({
-      id: `del-file-${String(i + 1).padStart(4, '0')}`,
-      module: FILES_PROTOCOL_URI,
-      modulePath: 'file',
-      contextId: `del-file-${String(i + 1).padStart(4, '0')}`,
-      dataFormat: 'application/json',
-      dataCid: `del-cid-${i + 1}`,
-      timestamp: '2026-12-20T00:00:00.000Z',
-      dateCreated: '2026-12-20T00:00:00.000Z',
-      data: {
-        json: async () => ({
-          name: i === 500 ? 'espresso-delegated-501.pdf' : `delegated-filler-${i + 1}.pdf`,
-          mediaType: 'application/pdf',
-          description: i === 500 ? 'Delegated Linea Micra receipt' : `Filler ${i + 1}`,
-        }),
-        text: async () => '',
-      },
-    }));
-    const syntheticEnbox = {
-      connectedDid: owner,
-      delegateDid: undefined,
-      dwn: {
-        records: {
-          query: async (params: {
-            filter: { module?: string; modulePath?: string };
-            pagination?: { limit?: number; cursor?: { offset?: number } };
-          }) => {
-            assert.equal(params.filter.module, FILES_PROTOCOL_URI);
-            assert.equal(params.filter.modulePath, 'file');
-            const offset = Number(params.pagination?.cursor?.offset ?? 0);
-            const limit = params.pagination?.limit ?? 100;
-            const slice = delegatedRows.slice(offset, offset + limit);
-            const nextOffset = offset + slice.length;
-            return {
-              status: { code: 200, detail: 'OK' },
-              records: slice,
-              ...(nextOffset < delegatedRows.length ? { cursor: { offset: nextOffset } } : {}),
-            };
-          },
-        },
-      },
-    } as unknown as Enbox;
-
-    let delegatedMode: 'ok' | 'throw' | 'slow' = 'ok';
-    const delegatedStore = new InMemoryMcpStore({
-      memories: [
-        {
-          id: 'mem-espresso-pref',
-          ownerDid: owner,
-          content: 'Owner prefers espresso pulled at 9 bars.',
-          category: 'preference',
-          kind: 'preference',
-          status: 'confirmed',
-          createdAt: '2026-12-20T00:00:00.000Z',
-          updatedAt: '2026-12-20T00:00:00.000Z',
-        } as InMemoryMcpStore['memories'][number],
-      ],
-    });
-    delegatedStore.queryLiveModuleRecordsPage = async input => {
-      if (input.protocol === FILES_PROTOCOL_URI) {
-        if (delegatedMode === 'throw') throw new Error('delegated files DWN error');
-        if (delegatedMode === 'slow') {
-          await new Promise(resolve => setTimeout(resolve, 400));
-          return { records: [], hasMore: false, coverage: 'complete', scannedCount: 0 };
-        }
-        return queryModuleRecordsPageFromEnbox(syntheticEnbox, {
-          protocol: input.protocol,
-          path: input.path,
-          allowDataCatalog: false,
-          query: input.query,
-          limit: input.limit,
-          state: input.state,
-          signal: input.signal,
-        });
-      }
-      return { records: [], hasMore: false, coverage: 'complete', scannedCount: 0 };
-    };
-
-    const makeDelegatedMcp = (searchBudgetMs?: number) =>
-      new MemoryMcpServer({
-        ownerDid: owner,
-        connectorEntry: () => issuer.connectController.getConnectorById(delegatedEntry.entryId),
-        store: delegatedStore,
-        siteOrigin: 'https://briand.app',
-        ...(searchBudgetMs !== undefined ? { searchBudgetMs } : {}),
-      });
-
-    // 5a. Delegated 501 files late match
-    delegatedMode = 'ok';
-    const delOk = (await makeDelegatedMcp().callTool('search', { query: 'espresso' })) as {
-      results: Array<{ id: string; title: string }>;
-    } & Record<symbol, SearchMeta>;
-    assert.deepEqual(Object.keys(delOk), ['results']);
-    assert.ok(delOk.results.some(r => r.title === 'espresso-delegated-501.pdf'));
-    assert.ok(delOk.results.some(r => r.title.includes('Owner prefers espresso')));
-    assert.equal(delOk[MCP_RESULT_META].coverage, 'complete');
-    assert.equal(delOk[MCP_RESULT_META].timedOut, false);
-    assert.equal(delOk[MCP_RESULT_META].collectionsAuthorized, 1);
-    assert.equal(delOk[MCP_RESULT_META].collectionsScanned, 1);
-
-    // 5b. Delegated throwing files source
-    delegatedMode = 'throw';
-    const delThrow = (await makeDelegatedMcp().callTool('search', { query: 'espresso' })) as {
-      results: Array<{ id: string; title: string }>;
-    } & Record<symbol, SearchMeta>;
-    assert.deepEqual(Object.keys(delThrow), ['results']);
-    assert.ok(delThrow.results.some(r => r.title.includes('Owner prefers espresso')));
-    assert.equal(delThrow[MCP_RESULT_META].coverage, 'partial');
-    assert.equal(delThrow[MCP_RESULT_META].collectionsFailed, 1);
-    assert.equal(delThrow[MCP_RESULT_META].timedOut, false);
-
-    // 5c. Delegated timed-out files source
-    delegatedMode = 'slow';
-    const delSlow = (await makeDelegatedMcp(80).callTool('search', { query: 'espresso' })) as {
-      results: Array<{ id: string; title: string }>;
-    } & Record<symbol, SearchMeta>;
-    assert.deepEqual(Object.keys(delSlow), ['results']);
-    assert.ok(delSlow.results.some(r => r.title.includes('Owner prefers espresso')));
-    assert.equal(delSlow[MCP_RESULT_META].coverage, 'partial');
-    assert.equal(delSlow[MCP_RESULT_META].timedOut, true);
-    assert.equal(delSlow[MCP_RESULT_META].collectionsTimedOut, 1);
   } finally {
     await runner.close();
     ledger.close();
@@ -1297,11 +1288,15 @@ test('Finding #5: files/v1 metadata search follows cursors past row 500 and aggr
   }
 });
 
-test('readDelegatedRecordsPage scans past 50 lexically & 150 semantically without orphan hasMore; aborted sessions return partial/hasMore', async () => {
+test('BackgroundWorkspace.readConnectorRecords scans past 50 lexically & 150 semantically without orphan hasMore; aborted sessions return partial/hasMore', async () => {
   const ownerDid = 'did:dht:sem-del';
   const protocol = PROTOCOL_CATALOG.find(i => i.id === 'tasks')!.definition.module;
-  const allowedProtocols = [BRIAND_PROTOCOL_URI, protocol];
-  const entry = await createDefaultLocalConnectorEntry({ ownerDid, clientId: 's', allowedProtocols });
+  const entry = await createDefaultLocalConnectorEntry({
+    ownerDid,
+    clientId: 's',
+    allowedProtocols: [BRIAND_PROTOCOL_URI, protocol],
+    moduleAccess: { [protocol]: 'read' },
+  });
   const rows = Array.from({ length: 170 }, (_, i) => ({
     id: `task-${i}`,
     protocol,
@@ -1310,29 +1305,33 @@ test('readDelegatedRecordsPage scans past 50 lexically & 150 semantically withou
     updatedAt: `2026-01-${String((i % 28) + 1).padStart(2, '0')}T00:00:00.000Z`,
   }));
   const store = new InMemoryMcpStore({ moduleRecords: rows });
-  const origQuery = store.queryLiveModuleRecordsPage.bind(store);
-  store.queryLiveModuleRecordsPage = i => origQuery({ ...i, limit: Math.min(i.limit, 50) });
   const embed = async (ts: string[]) => ts.map(t => (/dentist|molar/i.test(t) ? [1, 0] : [0, 1]));
   const semanticIndex = new MemorySemanticIndex({ provider: { model: 'm', embed } });
-  const mcp = new MemoryMcpServer({ ownerDid, connectorEntry: entry, store, semanticIndex });
-  const res = (await mcp.callTool('record_search', { protocol, path: 'task', query: 'dentist', limit: 5 })) as {
-    records: Array<{ id: string }>;
-    hasMore: boolean;
-    nextCursor?: string;
-    coverage: string;
-  };
-  const ids = res.records.map(r => r.id);
-  assert.ok(ids.includes('task-165') && ids.includes('task-120'));
-  assert.deepEqual([res.nextCursor, res.hasMore, res.coverage], [undefined, false, 'partial']);
-  const ac = new AbortController();
-  ac.abort();
-  const noFetch = async () => {
-    throw new Error('no-fetch');
-  };
-  const c = await collectPaginatedConversations(undefined, 50, new Set(), noFetch, ac.signal);
-  const fetchConversations = (n: number, seen: Set<string>) =>
-    collectPaginatedConversations(undefined, n, seen, async () => ({ rows: [] }), ac.signal);
-  const fetchMessages = async () => ({ byConv: new Map(), metadataOnly: false, messagesTruncated: false });
-  const p = await runSessionsPageQuery({ signal: ac.signal }, { fetchConversations, fetchMessages });
-  assert.deepEqual([c.rawConvs.length, c.hasMoreConversations, p.hasMore, p.coverage], [0, true, true, 'partial']);
+  const bg = createInMemoryBackgroundWorkspace(store, { entry, semanticIndex });
+  const mcp = new MemoryMcpServer({ ownerDid, connectorEntry: entry, background: bg.workspace, store, semanticIndex });
+  try {
+    const res = (await mcp.callTool('record_search', { protocol, path: 'task', query: 'dentist', limit: 5 })) as {
+      records: Array<{ id: string }>;
+      hasMore: boolean;
+      nextCursor?: string;
+    };
+    const ids = res.records.map(r => r.id);
+    assert.ok(ids.includes('task-165') && ids.includes('task-120'));
+    assert.deepEqual([res.nextCursor, res.hasMore], [undefined, false]);
+    const ac = new AbortController();
+    ac.abort();
+    const fakeEnbox = {
+      dwn: {
+        records: {
+          query: async () => {
+            throw new Error('no-fetch');
+          },
+        },
+      },
+    } as unknown as Enbox;
+    const p = await querySessionsPageFromEnbox(fakeEnbox, { signal: ac.signal });
+    assert.deepEqual([p.sessions.length, p.hasMore, p.coverage], [0, true, 'partial']);
+  } finally {
+    bg.close();
+  }
 });

@@ -12,7 +12,7 @@ import { validateCaptureInput } from '../capture/index.js';
 import { EntitlementError } from '../entitlement-ledger.js';
 import { InferenceError } from '../inference.js';
 import { validateAppBuild } from '../microapps/index.js';
-import { isExplicitSaveRequest, isExplicitUpdateRequest } from '../record-requests.js';
+import { isExplicitSaveRequest, isExplicitUpdateRequest } from '../chat/intent.js';
 import type { BackgroundWorkspace } from './service.js';
 import { requestedModule } from './types.js';
 

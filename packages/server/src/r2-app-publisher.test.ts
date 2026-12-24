@@ -27,7 +27,7 @@ function makeArtifact(appId = 'app-test123456', versionNum = 1): AppArtifact {
   const swJs = Buffer.from(`self.addEventListener('fetch', () => {});`);
   const manifestJson = Buffer.from(JSON.stringify({ runtimeVersion: 1, appId }));
   const headers = Buffer.from(
-    "/*\n  Content-Security-Policy: default-src 'self'\n  Referrer-Policy: no-referrer\n\n/sw.js\n  Cache-Control: no-cache\n",
+    "/*\n  Content-Security-Policy: default-src 'self'\n  Referrer-Policy: strict-origin\n\n/sw.js\n  Cache-Control: no-cache\n",
   );
   const rawFiles = [
     { path: 'index.html', buf: indexHtml },
@@ -301,7 +301,7 @@ test('R2AppPublisher uploads branded SVG app icon with exact MIME type', async (
   }
 });
 
-test('R2AppPublisher preserves monotonic generations and last_slug across unpublish and restart so retries remain fenced and cleanups stay retryable', async () => {
+test('R2AppPublisher preserves monotonic generations and slug across unpublish and restart so retries remain fenced and cleanups stay retryable', async () => {
   const dir = await mkdtemp(join(tmpdir(), 'r2-pub-gen-'));
   const dbPath = join(dir, 'pub-gen.sqlite');
   const hostState = new Map<
@@ -378,7 +378,7 @@ test('R2AppPublisher preserves monotonic generations and last_slug across unpubl
 
   try {
     const v1 = makeArtifact('app-genfence123', 1);
-    // 1. Aborted PUT records generation=1 and last_slug before failing
+    // 1. Aborted PUT records generation=1 and slug before failing
     await assert.rejects(() => publisher.publish('did:dht:alice', v1, 'req-gen-1'), /Caller aborted/);
 
     // 2. Delete calls unpublish -> advances deleted_generation=2 and sends DELETE ?generation=2
@@ -387,7 +387,7 @@ test('R2AppPublisher preserves monotonic generations and last_slug across unpubl
     assert.match(deleteUrls[0]!, /\?generation=2$/);
     assert.equal(publisher.isDeleted('did:dht:alice', 'app-genfence123', 1), true);
 
-    // 3. Restart publisher from SQLite -> repeating unpublish STILL knows last_slug and sends DELETE ?generation=3!
+    // 3. Restart publisher from SQLite -> repeating unpublish STILL knows slug and sends DELETE ?generation=3!
     publisher.close();
     publisher = new R2AppPublisher({
       path: dbPath,

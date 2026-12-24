@@ -1,5 +1,6 @@
 import { randomBytes } from 'node:crypto';
 import type { DatabaseSync, StatementSync } from 'node:sqlite';
+import { runSqliteTx } from '../../sqlite.js';
 import { computeSearchHandle, normalizeSearchHandleTarget, type SearchRecordHandleTarget } from '../server/types.js';
 
 const SEARCH_HANDLE_TTL_MS = 30 * 86_400_000;
@@ -90,29 +91,13 @@ export class PersistentMcpStagingStore {
     this.stmts = prepareStagingStatements(this.db);
   }
 
-  private runTx<T>(fn: () => T): T {
-    this.db.exec('BEGIN IMMEDIATE');
-    try {
-      const value = fn();
-      this.db.exec('COMMIT');
-      return value;
-    } catch (error) {
-      try {
-        this.db.exec('ROLLBACK');
-      } catch {
-        /* ignore */
-      }
-      throw error;
-    }
-  }
-
   putSearchHandle(input: { ownerDid: string; connectorEntryId: string; target: SearchRecordHandleTarget }): string {
     const normalized = normalizeSearchHandleTarget(input.target);
     if (!normalized) throw new Error('Invalid search handle target.');
     const handle = computeSearchHandle(this.handleSecret, input.ownerDid, input.connectorEntryId, normalized);
     const nowMs = this.now();
     const nowIso = new Date(nowMs).toISOString();
-    this.runTx(() => {
+    runSqliteTx(this.db, () => {
       this.stmts.pruneStaleSearchHandles.run(new Date(nowMs - SEARCH_HANDLE_TTL_MS).toISOString());
       this.stmts.upsertSearchHandle.run(
         handle,
@@ -155,7 +140,7 @@ export class PersistentMcpStagingStore {
     reserve?: boolean;
     result?: Record<string, unknown>;
   }): { conflict: boolean; existingResult?: Record<string, unknown> } {
-    return this.runTx(() => {
+    return runSqliteTx(this.db, () => {
       const nowMs = this.now();
       this.stmts.pruneStaleBatchKeys.run(new Date(nowMs - IDEMPOTENCY_KEY_TTL_MS).toISOString());
       const key = [

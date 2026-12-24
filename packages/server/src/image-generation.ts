@@ -4,23 +4,21 @@ import {
   sniffImageMimeType,
   type SupportedImageMimeType,
 } from '@briand/shared/attachments';
+import { isRecord } from '@briand/shared/record-schema';
 import { EntitlementError } from './entitlement-ledger.js';
 import { addUsage, type Usage } from './inference.js';
-import { abortable, readBoundedJson, usageOf, zeroUsage } from './openrouter-http.js';
+import { abortable, postOpenRouter, readBoundedJson, usageOf, zeroUsage } from './openrouter-http.js';
+import { containsProtectedSecret, expandProtectedSecrets } from './policy.js';
 import { SafetyClassifierError, type SafetyChecker } from './safety-classifier.js';
 
 export const DEFAULT_IMAGE_MODEL = 'google/gemini-3.1-flash-image';
 export const IMAGE_ASPECT_RATIOS = ['1:1', '16:9', '9:16', '4:3', '3:4', '3:2', '2:3'] as const;
 export type ImageAspectRatio = (typeof IMAGE_ASPECT_RATIOS)[number];
 
-const ENDPOINT = 'https://openrouter.ai/api/v1/chat/completions';
 const MAX_PROMPT_CHARS = 4000;
 const MAX_IMAGE_RESPONSE_BYTES = 20 * 1024 * 1024;
-const DATA_IMAGE_URI_PATTERN = /^data:image\/(?:png|jpeg|jpg|webp|gif);base64,([A-Za-z0-9+/=\s]+)$/i;
-const INLINE_DATA_IMAGE_PATTERN = /data:image\/(?:png|jpeg|jpg|webp|gif);base64,([A-Za-z0-9+/=]+)/i;
-
-const isRecord = (value: unknown): value is Record<string, unknown> =>
-  Boolean(value) && typeof value === 'object' && !Array.isArray(value);
+const DATA_IMAGE_URI_RE = /^data:image\/(?:png|jpeg|jpg|webp|gif);base64,([A-Za-z0-9+/=\s]+)$/i;
+const INLINE_DATA_IMAGE_RE = /data:image\/(?:png|jpeg|jpg|webp|gif);base64,([A-Za-z0-9+/=]+)/i;
 
 export interface ImageGenerationRequest {
   prompt: string;
@@ -69,21 +67,14 @@ export interface OpenRouterImageGeneratorOptions {
   timeoutMs?: number;
 }
 
-async function readImageJson(response: Response, signal: AbortSignal): Promise<Record<string, unknown>> {
-  const parsed = await readBoundedJson(response, signal, {
-    maxBytes: MAX_IMAGE_RESPONSE_BYTES,
-    missingBodyError: () => new Error('Missing image generation response.'),
-    tooLargeError: () => new Error('Image generation response exceeded size limit.'),
-  });
-  if (!isRecord(parsed)) throw new Error('Invalid image generation response.');
-  return parsed;
-}
+const decodeDataImage = (value: string) => DATA_IMAGE_URI_RE.exec(value.trim())?.[1].replace(/\s+/g, '');
 
-function decodeBase64DataUrlOrRaw(value: string): string | undefined {
-  const clean = value.trim();
-  const match = DATA_IMAGE_URI_PATTERN.exec(clean);
-  if (match) return match[1].replace(/\s+/g, '');
-  return undefined;
+function imageUrlFromPart(part: Record<string, unknown>): string | undefined {
+  const raw =
+    (isRecord(part.image_url) && typeof part.image_url.url === 'string' && part.image_url.url) ||
+    (isRecord(part.imageUrl) && typeof part.imageUrl.url === 'string' && part.imageUrl.url) ||
+    (typeof part.url === 'string' ? part.url : undefined);
+  return raw ? decodeDataImage(raw) : undefined;
 }
 
 function extractGeneratedPayload(message: Record<string, unknown>): { base64?: string; caption?: string } {
@@ -92,24 +83,15 @@ function extractGeneratedPayload(message: Record<string, unknown>): { base64?: s
 
   if (Array.isArray(message.images)) {
     for (const item of message.images) {
-      if (typeof item === 'string') {
-        base64 = decodeBase64DataUrlOrRaw(item);
-        if (base64) break;
-        continue;
+      if (typeof item === 'string') base64 = decodeDataImage(item);
+      else if (isRecord(item)) {
+        base64 =
+          imageUrlFromPart(item) ??
+          (typeof item.b64_json === 'string' && /^[A-Za-z0-9+/=\s]+$/.test(item.b64_json)
+            ? item.b64_json.replace(/\s+/g, '')
+            : undefined);
       }
-      if (!isRecord(item)) continue;
-      const urlCandidate =
-        (isRecord(item.image_url) && typeof item.image_url.url === 'string' && item.image_url.url) ||
-        (isRecord(item.imageUrl) && typeof item.imageUrl.url === 'string' && item.imageUrl.url) ||
-        (typeof item.url === 'string' ? item.url : undefined);
-      if (urlCandidate) {
-        base64 = decodeBase64DataUrlOrRaw(urlCandidate);
-        if (base64) break;
-      }
-      if (typeof item.b64_json === 'string' && /^[A-Za-z0-9+/=\s]+$/.test(item.b64_json)) {
-        base64 = item.b64_json.replace(/\s+/g, '');
-        break;
-      }
+      if (base64) break;
     }
   }
 
@@ -125,13 +107,10 @@ function extractGeneratedPayload(message: Record<string, unknown>): { base64?: s
         continue;
       }
       if (!base64) {
-        const urlCandidate =
-          (isRecord(part.image_url) && typeof part.image_url.url === 'string' && part.image_url.url) ||
-          (isRecord(part.imageUrl) && typeof part.imageUrl.url === 'string' && part.imageUrl.url) ||
-          (typeof part.url === 'string' ? part.url : undefined);
-        if (urlCandidate) {
-          base64 = decodeBase64DataUrlOrRaw(urlCandidate);
-          if (base64) continue;
+        const fromUrl = imageUrlFromPart(part);
+        if (fromUrl) {
+          base64 = fromUrl;
+          continue;
         }
         const inline = isRecord(part.inline_data)
           ? part.inline_data
@@ -144,12 +123,9 @@ function extractGeneratedPayload(message: Record<string, unknown>): { base64?: s
       }
     }
   } else if (typeof message.content === 'string' && message.content.trim()) {
-    const inlineMatch = !base64 ? INLINE_DATA_IMAGE_PATTERN.exec(message.content) : null;
-    if (inlineMatch) {
-      base64 = inlineMatch[1];
-    } else {
-      captions.push(message.content.trim());
-    }
+    const inlineMatch = !base64 ? INLINE_DATA_IMAGE_RE.exec(message.content) : null;
+    if (inlineMatch) base64 = inlineMatch[1];
+    else captions.push(message.content.trim());
   }
 
   const caption = captions.join(' ').trim().slice(0, 500) || undefined;
@@ -166,10 +142,7 @@ export class OpenRouterImageGenerator implements ImageGenerator {
 
   constructor(private readonly options: OpenRouterImageGeneratorOptions) {
     this.model = options.model || DEFAULT_IMAGE_MODEL;
-    this.protectedValues =
-      options.apiKey.length >= 16
-        ? [options.apiKey, Buffer.from(options.apiKey).toString('base64'), Buffer.from(options.apiKey).toString('hex')]
-        : [];
+    this.protectedValues = expandProtectedSecrets([options.apiKey]);
   }
 
   async generate(
@@ -224,8 +197,7 @@ export class OpenRouterImageGenerator implements ImageGenerator {
       }
     }
 
-    const hasSecret = (text: string) => this.protectedValues.some(secret => text.includes(secret));
-    if (hasSecret(prompt)) {
+    if (containsProtectedSecret(prompt, this.protectedValues)) {
       throw new ImageGenerationError(
         'This image prompt was blocked by hosted safety checks.',
         'policy-blocked',
@@ -259,9 +231,7 @@ export class OpenRouterImageGenerator implements ImageGenerator {
           }
         } catch (error) {
           if (error instanceof ImageGenerationError || error instanceof EntitlementError) throw error;
-          if (error instanceof SafetyClassifierError) {
-            usage = addUsage(usage, error.usage);
-          }
+          if (error instanceof SafetyClassifierError) usage = addUsage(usage, error.usage);
           throw new ImageGenerationError(
             'Safety checks are unavailable right now. Please try again.',
             'unavailable',
@@ -286,27 +256,20 @@ export class OpenRouterImageGenerator implements ImageGenerator {
           ]
         : prompt;
 
-      const response = await abortable(
-        (this.options.fetch ?? fetch)(ENDPOINT, {
-          method: 'POST',
-          redirect: 'error',
-          signal,
-          headers: {
-            'Content-Type': 'application/json',
-            Authorization: `Bearer ${this.options.apiKey}`,
-            'X-Title': 'Briand image generation',
-            'x-enbox-usage-purpose': 'media',
-          },
-          body: JSON.stringify({
-            model: this.model,
-            modalities: ['image', 'text'],
-            stream: false,
-            ...(input.aspectRatio ? { image_config: { aspect_ratio: input.aspectRatio } } : {}),
-            messages: [{ role: 'user', content: messageContent }],
-          }),
-        }),
+      const response = await postOpenRouter({
+        apiKey: this.options.apiKey,
+        title: 'Briand image generation',
+        purpose: 'media',
         signal,
-      );
+        fetch: this.options.fetch,
+        body: {
+          model: this.model,
+          modalities: ['image', 'text'],
+          stream: false,
+          ...(input.aspectRatio ? { image_config: { aspect_ratio: input.aspectRatio } } : {}),
+          messages: [{ role: 'user', content: messageContent }],
+        },
+      });
 
       if (!response.ok) {
         await response.body?.cancel().catch(() => {});
@@ -326,7 +289,8 @@ export class OpenRouterImageGenerator implements ImageGenerator {
         );
       }
 
-      const body = await readImageJson(response, signal);
+      const body = await readBoundedJson<unknown>(response, signal, { maxBytes: MAX_IMAGE_RESPONSE_BYTES });
+      if (!isRecord(body)) throw new Error('Invalid image generation response.');
       usage = addUsage(usage, usageOf(body.usage));
       signal.throwIfAborted();
 
@@ -373,7 +337,10 @@ export class OpenRouterImageGenerator implements ImageGenerator {
         throw new ImageGenerationError('The provider returned invalid image bytes.', 'unavailable', 502, usage);
       }
 
-      const safeCaption = extracted.caption && !hasSecret(extracted.caption) ? extracted.caption : undefined;
+      const safeCaption =
+        extracted.caption && !containsProtectedSecret(extracted.caption, this.protectedValues)
+          ? extracted.caption
+          : undefined;
       return {
         bytes: new Uint8Array(decoded),
         mimeType: detectedMime,

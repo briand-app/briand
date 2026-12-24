@@ -1,89 +1,148 @@
 import {
   createBlobUrlPool,
   defineStore,
-  type BlobUrlPool,
   type ModuleStore,
   type StoreCollection,
   type StoreCollectionFamily,
   type TypedMaterializedRecord,
   type TypedModule,
 } from '@enbox/browser';
-import { createParent } from './preview-records';
 import {
+  assertParentRecordExists,
   createMultiParentCollection,
   createSingletonCollection,
   wrapCollectionWithPermissions,
 } from './runtime-collections';
-import { clearDecodedSnapshots } from './runtime-modules';
 import {
+  createParent,
   FILES_PROTOCOL_URI,
   isSafeInlineImageMime,
   isSingletonPath,
   resolveDeclaredBinding,
   type AcquiredFileMedia,
+  type AppBinding,
   type AppBootData,
   type AppCollectionOptions,
-  type AppManifest,
+  type AppModuleBundle,
+  type AppPathDescriptor,
   type AppStoreApi,
   type FileMediaRef,
   type ObservedCollectionStore,
 } from './runtime-types';
 
-function createSafeFilesApi(getEnbox: () => any, pool: BlobUrlPool, manifest: AppManifest): AppStoreApi['files'] {
-  const hasFilesPermission = manifest.bindings.some(b => b.module === FILES_PROTOCOL_URI);
-  return {
-    async acquire(ref: FileMediaRef): Promise<AcquiredFileMedia | undefined> {
-      if (!hasFilesPermission) {
-        throw new Error('This app has not requested files permission.');
-      }
-      if (!ref?.recordId) return undefined;
-      const enbox = getEnbox();
-      if (!enbox) throw new Error('Connect your wallet to load files.');
-      const fileRead = await enbox.dwn.records.read({
-        filter: { module: FILES_PROTOCOL_URI, modulePath: 'file', recordId: ref.recordId },
+export interface AppStoreAdapter {
+  demo: boolean;
+  hasModule?: (moduleUri: string) => boolean;
+  createCollectionFactory(args: {
+    moduleUri: string;
+    path: string;
+    binding: AppBinding;
+    bundle: AppModuleBundle;
+    descriptor: AppPathDescriptor;
+    options?: AppCollectionOptions;
+  }): (within?: string) => StoreCollection<any>;
+  assertParentExists?: (moduleUri: string, descriptor: AppPathDescriptor, within?: string) => void | Promise<void>;
+  createChildren(
+    moduleUri: string,
+    path: string,
+    descriptor: AppPathDescriptor,
+    parentContextIds: readonly string[],
+    onIdle: () => void,
+  ): ObservedCollectionStore<TypedMaterializedRecord<any>>;
+  loadFile(ref: FileMediaRef): Promise<{ blob: Blob; filename: string; mimeType: string } | undefined>;
+  onDispose?: (cleanup: () => void) => void;
+}
+
+export function createAppStoreApi(boot: AppBootData, adapter: AppStoreAdapter): AppStoreApi {
+  const blobUrlPool = createBlobUrlPool();
+  const collectionCache = new Map<string, any>();
+  const childrenCache = new Map<string, ObservedCollectionStore<TypedMaterializedRecord<any>>>();
+  const hasFilesPermission = boot.manifest.bindings.some(b => b.module === FILES_PROTOCOL_URI);
+
+  adapter.onDispose?.(() => {
+    blobUrlPool.dispose();
+    collectionCache.clear();
+    childrenCache.clear();
+  });
+
+  const api: AppStoreApi = {
+    manifest: boot.manifest,
+    demo: adapter.demo,
+    module(moduleUri) {
+      const allowed = adapter.hasModule
+        ? adapter.hasModule(moduleUri)
+        : boot.manifest.bindings.some(b => b.module === moduleUri);
+      if (!allowed) throw new Error('This app has not requested that data permission.');
+      return Object.freeze({
+        collection: (path: string, opts?: AppCollectionOptions) => api.collection(moduleUri, path, opts) as any,
       });
-      if (fileRead.status.code !== 200 || !fileRead.record) return undefined;
-      const meta = (await fileRead.record.data.json().catch(() => ({}))) as {
-        name?: string;
-        mediaType?: string;
-        currentContent?: { recordId?: string };
-      };
-      let contentRecord: any;
-      if (meta.currentContent?.recordId) {
-        const res = await enbox.dwn.records.read({
-          filter: { module: FILES_PROTOCOL_URI, modulePath: 'file/content', recordId: meta.currentContent.recordId },
+    },
+    collection(moduleUri, path, options): any {
+      const { binding, bundle, descriptor } = resolveDeclaredBinding(boot, moduleUri, path, 'read');
+      const cacheKey = JSON.stringify([moduleUri, path, options ?? {}]);
+      const existing = collectionCache.get(cacheKey);
+      if (existing) return existing;
+
+      const makeRaw = adapter.createCollectionFactory({ moduleUri, path, binding, bundle, descriptor, options });
+      const makeGuarded = (within?: string) =>
+        wrapCollectionWithPermissions(
+          makeRaw(within),
+          binding,
+          descriptor,
+          adapter.assertParentExists ? () => adapter.assertParentExists!(moduleUri, descriptor, within) : undefined,
+        );
+
+      if (descriptor.parentPath) {
+        const parents = new Map<string, StoreCollection<any>>();
+        const family: StoreCollectionFamily<any> = Object.freeze({
+          within(parentContextId: string) {
+            const valid = createParent(descriptor, parentContextId)!;
+            let col = parents.get(valid);
+            if (!col) parents.set(valid, (col = makeGuarded(valid)));
+            return col;
+          },
         });
-        if (res.status.code === 200 && res.record) contentRecord = res.record;
+        collectionCache.set(cacheKey, family);
+        return family;
       }
-      if (!contentRecord && fileRead.record.contextId) {
-        const q = await enbox.dwn.records.query({
-          filter: { module: FILES_PROTOCOL_URI, modulePath: 'file/content', contextId: fileRead.record.contextId },
-          pagination: { limit: 1 },
+
+      const col = makeGuarded();
+      collectionCache.set(cacheKey, col);
+      return col;
+    },
+    children<T = Record<string, any>>(moduleUri: string, path: string, parentContextIds: readonly string[]) {
+      const { descriptor } = resolveDeclaredBinding(boot, moduleUri, path, 'read');
+      if (!descriptor.parentPath) throw new Error('This record does not have a parent.');
+      const normalized = [
+        ...new Set(parentContextIds.filter((v): v is string => typeof v === 'string' && v.trim().length > 0)),
+      ].sort();
+      const key = JSON.stringify([moduleUri, path, normalized]);
+      let cached = childrenCache.get(key);
+      if (!cached) {
+        const entry = adapter.createChildren(moduleUri, path, descriptor, normalized, () => {
+          if (childrenCache.get(key) === entry) childrenCache.delete(key);
         });
-        if (q.status.code === 200 && q.records.length) contentRecord = q.records[0];
+        childrenCache.set(key, (cached = entry));
       }
-      if (!contentRecord) return undefined;
-      const rawBlob: Blob = await contentRecord.data.blob();
-      const mimeType = (meta.mediaType || rawBlob.type || 'application/octet-stream')
-        .split(';')[0]
-        .trim()
-        .toLowerCase();
-      const filename = meta.name?.trim() || `file-${ref.recordId.slice(0, 10)}`;
-      const isInlineImage = isSafeInlineImageMime(mimeType);
-      // Non-raster files (PDF, SVG, HTML, scripts, etc.) are forced to application/octet-stream so they can only be downloaded.
-      const safeBlob = isInlineImage
-        ? new Blob([rawBlob], { type: mimeType })
-        : new Blob([rawBlob], { type: 'application/octet-stream' });
-      const lease = pool.acquire(safeBlob);
-      return {
-        url: lease.url,
-        filename,
-        mimeType,
-        isInlineImage,
-        release: () => lease.release(),
-      };
+      return cached as ObservedCollectionStore<TypedMaterializedRecord<T>>;
+    },
+    files: {
+      async acquire(ref: FileMediaRef): Promise<AcquiredFileMedia | undefined> {
+        if (!hasFilesPermission) throw new Error('This app has not requested files permission.');
+        if (!ref?.recordId) return undefined;
+        const loaded = await adapter.loadFile(ref);
+        if (!loaded) return undefined;
+        const mimeType = (loaded.mimeType || 'application/octet-stream').split(';')[0].trim().toLowerCase();
+        const isInlineImage = isSafeInlineImageMime(mimeType);
+        // Non-raster files (PDF, SVG, HTML, scripts, etc.) are forced to application/octet-stream so they can only be downloaded.
+        const safeBlob = new Blob([loaded.blob], { type: isInlineImage ? mimeType : 'application/octet-stream' });
+        const lease = blobUrlPool.acquire(safeBlob);
+        return { url: lease.url, filename: loaded.filename, mimeType, isInlineImage, release: () => lease.release() };
+      },
     },
   };
+
+  return api;
 }
 
 export function buildAppStoreDefinition(boot: AppBootData, typedModules: Map<string, TypedModule<any, any>>) {
@@ -101,130 +160,76 @@ export function buildAppStoreDefinition(boot: AppBootData, typedModules: Map<str
   return defineStore({
     modules: storeModules,
     create(context): AppStoreApi {
-      const blobUrlPool = createBlobUrlPool();
-      const collectionCache = new Map<string, any>();
-      const childrenCache = new Map<string, ObservedCollectionStore<TypedMaterializedRecord<any>>>();
-      context.onClose(() => {
-        blobUrlPool.dispose();
-        clearDecodedSnapshots();
-        collectionCache.clear();
-        childrenCache.clear();
-      });
-
       const getModuleStore = (moduleUri: string): ModuleStore<any> => {
         const key = keyByUri.get(moduleUri);
         if (!key) throw new Error('This app has not requested that data permission.');
         return context.modules[key];
       };
 
-      const api: AppStoreApi = {
-        manifest: boot.manifest,
+      return createAppStoreApi(boot, {
         demo: false,
-        module(moduleUri: string) {
-          if (!keyByUri.has(moduleUri)) {
-            throw new Error('This app has not requested that data permission.');
-          }
-          return Object.freeze({
-            collection: (path: string, options?: AppCollectionOptions) =>
-              api.collection(moduleUri, path, options) as any,
-          });
-        },
-        collection(moduleUri: string, path: string, options?: AppCollectionOptions): any {
-          const { binding, bundle, descriptor } = resolveDeclaredBinding(boot, moduleUri, path, 'read');
+        hasModule: uri => keyByUri.has(uri),
+        onDispose: fn => context.onClose(fn),
+        createCollectionFactory({ moduleUri, path, binding, bundle, descriptor, options }) {
           const modStore = getModuleStore(moduleUri);
-          const cacheKey = JSON.stringify([moduleUri, path, options ?? {}]);
-          const existing = collectionCache.get(cacheKey);
-          if (existing) return existing;
-
           if (isSingletonPath(bundle, path)) {
-            if (descriptor.parentPath) {
-              const families = new Map<string, StoreCollection<any>>();
-              const family: StoreCollectionFamily<any> = Object.freeze({
-                within: (parentContextId: string) => {
-                  const valid = createParent(descriptor, parentContextId)!;
-                  let col = families.get(valid);
-                  if (!col) {
-                    col = createSingletonCollection(context, modStore, binding, path, descriptor, valid);
-                    families.set(valid, col);
-                  }
-                  return col;
-                },
-              });
-              collectionCache.set(cacheKey, family);
-              return family;
-            }
-            const col = createSingletonCollection(context, modStore, binding, path, descriptor);
-            collectionCache.set(cacheKey, col);
-            return col;
+            return within => createSingletonCollection(context, modStore, binding, path, descriptor, within);
           }
-
           const raw = (modStore as any).collection(path, options);
-          if (descriptor.parentPath) {
-            const familyRaw = raw as StoreCollectionFamily<any>;
-            const wrappedParents = new Map<string, StoreCollection<any>>();
-            const wrappedFamily: StoreCollectionFamily<any> = Object.freeze({
-              within: (parentContextId: string) => {
-                const valid = createParent(descriptor, parentContextId)!;
-                let col = wrappedParents.get(valid);
-                if (!col) {
-                  col = wrapCollectionWithPermissions(
-                    familyRaw.within(valid),
-                    binding,
-                    descriptor,
-                    () => context.enbox(),
-                    moduleUri,
-                    valid,
-                  );
-                  wrappedParents.set(valid, col);
-                }
-                return col;
+          return within =>
+            within ? (raw as StoreCollectionFamily<any>).within(within) : (raw as StoreCollection<any>);
+        },
+        assertParentExists: (moduleUri, descriptor, within) =>
+          assertParentRecordExists(descriptor, moduleUri, () => context.enbox(), within),
+        createChildren: (moduleUri, path, descriptor, parentContextIds, onIdle) =>
+          createMultiParentCollection(
+            context,
+            getModuleStore(moduleUri),
+            moduleUri,
+            path,
+            descriptor,
+            parentContextIds,
+            onIdle,
+          ),
+        async loadFile(ref) {
+          const enbox = context.enbox();
+          if (!enbox) throw new Error('Connect your wallet to load files.');
+          const fileRead = await enbox.dwn.records.read({
+            filter: { module: FILES_PROTOCOL_URI, modulePath: 'file', recordId: ref.recordId },
+          });
+          if (fileRead.status.code !== 200 || !fileRead.record) return undefined;
+          const meta = (await fileRead.record.data.json().catch(() => ({}))) as {
+            name?: string;
+            mediaType?: string;
+            currentContent?: { recordId?: string };
+          };
+          let contentRecord: any;
+          if (meta.currentContent?.recordId) {
+            const res = await enbox.dwn.records.read({
+              filter: {
+                module: FILES_PROTOCOL_URI,
+                modulePath: 'file/content',
+                recordId: meta.currentContent.recordId,
               },
             });
-            collectionCache.set(cacheKey, wrappedFamily);
-            return wrappedFamily;
+            if (res.status.code === 200 && res.record) contentRecord = res.record;
           }
-
-          const wrapped = wrapCollectionWithPermissions(
-            raw as StoreCollection<any>,
-            binding,
-            descriptor,
-            () => context.enbox(),
-            moduleUri,
-          );
-          collectionCache.set(cacheKey, wrapped);
-          return wrapped;
-        },
-        children<T = Record<string, any>>(
-          moduleUri: string,
-          path: string,
-          parentContextIds: readonly string[],
-        ): ObservedCollectionStore<TypedMaterializedRecord<T>> {
-          const { descriptor } = resolveDeclaredBinding(boot, moduleUri, path, 'read');
-          if (!descriptor.parentPath) throw new Error('This record does not have a parent.');
-          const normalizedIds = [
-            ...new Set(parentContextIds.filter((v): v is string => typeof v === 'string' && v.trim().length > 0)),
-          ].sort();
-          const key = JSON.stringify([moduleUri, path, normalizedIds]);
-          let cached = childrenCache.get(key);
-          if (!cached) {
-            const entry = createMultiParentCollection<T>(
-              context,
-              getModuleStore(moduleUri),
-              moduleUri,
-              path,
-              descriptor,
-              normalizedIds,
-              () => {
-                if (childrenCache.get(key) === entry) childrenCache.delete(key);
-              },
-            );
-            childrenCache.set(key, (cached = entry));
+          if (!contentRecord && fileRead.record.contextId) {
+            const q = await enbox.dwn.records.query({
+              filter: { module: FILES_PROTOCOL_URI, modulePath: 'file/content', contextId: fileRead.record.contextId },
+              pagination: { limit: 1 },
+            });
+            if (q.status.code === 200 && q.records.length) contentRecord = q.records[0];
           }
-          return cached as ObservedCollectionStore<TypedMaterializedRecord<T>>;
+          if (!contentRecord) return undefined;
+          const blob: Blob = await contentRecord.data.blob();
+          return {
+            blob,
+            filename: meta.name?.trim() || `file-${ref.recordId.slice(0, 10)}`,
+            mimeType: meta.mediaType || blob.type || 'application/octet-stream',
+          };
         },
-        files: createSafeFilesApi(() => context.enbox(), blobUrlPool, boot.manifest),
-      };
-      return api;
+      });
     },
   });
 }

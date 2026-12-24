@@ -37,7 +37,6 @@ import {
   type AccessLevel,
   type CandidateExecutionContext,
   type CaptureCheckpoint,
-  type CaptureCheckpointTrace,
   type CaptureInput,
   type CaptureRunOptions,
   type ReviewWait,
@@ -63,12 +62,11 @@ async function isSourceSuppressed(
 function prepareCheckpointCandidates(
   input: CaptureInput,
   context: JobExecutionContext,
-  state: { checkpoint: CaptureCheckpoint | undefined; traceMeta: CaptureCheckpointTrace },
+  state: CaptureRunState,
 ): CaptureCheckpoint {
   if (!state.checkpoint?.candidates) {
-    state.traceMeta = {};
     const candidates = buildCandidates(input);
-    const checkpoint: CaptureCheckpoint = { candidates, results: [], resolved: {}, trace: state.traceMeta };
+    const checkpoint: CaptureCheckpoint = { candidates, results: [], resolved: {} };
     state.checkpoint = checkpoint;
     context.checkpoint('extracted', checkpoint);
     return checkpoint;
@@ -346,7 +344,7 @@ function throwAggregatedWaits(
   }
 }
 
-type CaptureRunState = { checkpoint: CaptureCheckpoint | undefined; traceMeta: CaptureCheckpointTrace };
+type CaptureRunState = { checkpoint: CaptureCheckpoint | undefined };
 
 function createCaptureTracePersister(
   host: CaptureService,
@@ -373,16 +371,8 @@ function createCaptureTracePersister(
       source: input.source,
       sourceId: input.sourceId,
       status,
-      ...(state.traceMeta.model ? { model: state.traceMeta.model } : {}),
-      ...(state.traceMeta.usage ? { usage: state.traceMeta.usage } : {}),
       durationMs: Math.max(0, Date.now() - captureStartMs),
-      ...(state.traceMeta.generationId ? { generationId: state.traceMeta.generationId } : {}),
-      ...(state.traceMeta.finishReason ? { finishReason: state.traceMeta.finishReason } : {}),
-      ...(state.traceMeta.reasoningDetails?.length ? { reasoningDetails: state.traceMeta.reasoningDetails } : {}),
-      ...(state.traceMeta.policy ? { policy: state.traceMeta.policy } : {}),
-      ...(state.traceMeta.rawOutput ? { rawOutput: state.traceMeta.rawOutput } : {}),
       ...(state.checkpoint?.candidates ? { extractedCount: state.checkpoint.candidates.length } : {}),
-      ...(state.traceMeta.rejectedCandidates?.length ? { rejectedCandidates: state.traceMeta.rejectedCandidates } : {}),
       ...(extra.reviewIds?.length ? { reviewIds: extra.reviewIds } : {}),
       ...(receiptIds.length ? { receiptIds } : {}),
       ...(extra.outcomes?.length ? { outcomes: extra.outcomes } : {}),
@@ -451,10 +441,8 @@ export async function runCapture(
       context.lease.job.kind === 'capture.records'
         ? context.lease.job.id
         : `${context.lease.job.id}:capture:${hash(canonicalJson({ sourceId: input.sourceId, candidates: input.candidates ?? null })).slice(0, 12)}`;
-    const initialCheckpoint = context.lease.checkpoint as CaptureCheckpoint | undefined;
     const state: CaptureRunState = {
-      checkpoint: initialCheckpoint,
-      traceMeta: initialCheckpoint?.trace ?? {},
+      checkpoint: context.lease.checkpoint as CaptureCheckpoint | undefined,
     };
     const persistCaptureTrace = createCaptureTracePersister(
       host,

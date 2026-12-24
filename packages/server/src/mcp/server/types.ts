@@ -1,6 +1,5 @@
 import { createHmac } from 'node:crypto';
-import type { BackgroundJob } from '@briand/shared/background-jobs';
-import type { ActorProvenance, ConnectorRegistrationEntry } from '@briand/shared/capability-contract';
+import type { ConnectorRegistrationEntry } from '@briand/shared/capability-contract';
 import {
   normalizeMemoryRecord,
   scrubSecretFields,
@@ -11,11 +10,10 @@ import {
 import type { PersonalApp } from '@briand/shared/personal-apps';
 import type { McpConnectedProfile } from '@briand/shared/profile-identity';
 import { canonicalJson, validRecordParent } from '@briand/shared/record-schema';
-import type { RecordSortOrder } from '@briand/shared/record-temporal';
 import type { BackgroundWorkspace } from '../../background-workspace.js';
 import type { MemorySemanticIndex } from '../../memory-embeddings.js';
 import type { SafetyChecker } from '../../safety-classifier.js';
-import type { OpaqueCursorStore } from '../record-cursor.js';
+import type { MemoryMcpServer } from './service.js';
 
 export { scrubSecretFields } from '@briand/shared/memory';
 
@@ -52,21 +50,6 @@ export interface McpSessionRecord {
 }
 
 export type McpSearchCoverage = 'complete' | 'partial' | 'metadata_only';
-
-export interface McpModuleRecordPageState {
-  pathIndex: number;
-  providerCursor?: unknown;
-  overflow: McpModuleRecord[];
-  seenProviderCursors?: string[];
-}
-
-export interface McpModuleRecordPageResult {
-  records: McpModuleRecord[];
-  hasMore: boolean;
-  coverage: 'complete' | 'partial';
-  scannedCount: number;
-  nextState?: McpModuleRecordPageState;
-}
 
 export interface McpSessionsPageState {
   providerCursor?: unknown;
@@ -115,12 +98,7 @@ export function normalizeSearchHandleTarget(target: unknown): SearchRecordHandle
   ) {
     return undefined;
   }
-  return {
-    protocol,
-    path,
-    recordId,
-    ...(parentContextId ? { parentContextId } : {}),
-  };
+  return { protocol, path, recordId, ...(parentContextId ? { parentContextId } : {}) };
 }
 
 export function computeSearchHandle(
@@ -160,26 +138,6 @@ export interface MemoryMcpDataStore {
     maxConversations?: number;
     signal?: AbortSignal;
   }): Promise<McpSessionsPageResult>;
-  liveModuleScopes?(): Promise<readonly string[]>;
-  queryLiveModuleRecordsPage?(input: {
-    protocol: string;
-    path: string;
-    parentContextId?: string;
-    query?: string;
-    since?: string;
-    until?: string;
-    sort?: RecordSortOrder;
-    limit: number;
-    state?: McpModuleRecordPageState;
-    maxScanRows?: number;
-    signal?: AbortSignal;
-  }): Promise<McpModuleRecordPageResult | undefined>;
-  getLiveModuleRecord?(
-    protocol: string,
-    path: string,
-    recordId: string,
-    parentContextId?: string,
-  ): Promise<McpModuleRecord | undefined>;
   readProfile?(): Promise<McpConnectedProfile | undefined>;
   putSearchHandle?(input: { ownerDid: string; connectorEntryId: string; target: SearchRecordHandleTarget }): string;
   getSearchHandle?(input: {
@@ -284,16 +242,6 @@ export function parentContext(path: string, value: unknown): string | undefined 
   return typeof value === 'string' ? value : undefined;
 }
 
-export function permissionMissing(error: unknown): boolean {
-  const problem = error as { status?: unknown; code?: string };
-  return (
-    problem.status === 401 ||
-    problem.status === 403 ||
-    problem.status === 'waiting_permission' ||
-    ['REVOKED', 'NO_DELEGATED_SESSION', 'BACKGROUND_PERMISSION_REQUIRED'].includes(problem.code ?? '')
-  );
-}
-
 export interface McpToolCallOptions {
   expectedGrantGeneration?: number;
   grantedScopes?: readonly string[];
@@ -344,61 +292,7 @@ export interface McpAppLinks {
   publishedUrl?: string;
 }
 
-/**
- * Shared internal contract implemented by `MemoryMcpServer` (`mcp/server/`)
- * and consumed by all tool modules (`mcp/tools/`) and server helpers (`jobs.ts`, `resources.ts`, `profile.ts`).
- */
-export interface McpServerContext {
-  readonly options: MemoryMcpServerOptions;
-  readonly now: () => number;
-  readonly versionSecret: string;
-  readonly recordCursors: OpaqueCursorStore<McpModuleRecordPageState>;
-  readonly sessionCursors: OpaqueCursorStore<McpSessionsPageState>;
-  readonly batchIdempotency: Map<
-    string,
-    { payloadDigest: string; result?: Record<string, unknown>; pending?: Promise<Record<string, unknown>> }
-  >;
-  readonly profileHintCache: Map<string, { value: McpConnectedProfile | null; expiresAt: number }>;
-
-  site(): string;
-  lineage(entry: ConnectorRegistrationEntry): number;
-  originLineage(origin?: BackgroundJob['origin']): number | undefined;
-  origin(entry: ConnectorRegistrationEntry, effectiveScopes?: readonly string[]): McpConnectorOrigin;
-  backgroundKey(entry: ConnectorRegistrationEntry, key: string): string;
-  resolveEntry(): ConnectorRegistrationEntry;
-  resolveEffectiveScopes(
-    entry: ConnectorRegistrationEntry | undefined,
-    tokenScopes?: readonly string[],
-  ): readonly string[] | undefined;
-  attestCall(expectedGeneration?: number): Promise<ConnectorRegistrationEntry>;
-  checkReadRateLimit(entry: ConnectorRegistrationEntry): void;
-  checkWriteRateLimit(entry: ConnectorRegistrationEntry, cost?: number): void;
-  isMemoryScopeAllowed(entry: ConnectorRegistrationEntry, kind: MemoryKind): boolean;
-  resolveModuleProtocolUri(rawProtocol: string, entry: ConnectorRegistrationEntry): string;
-  assertProtocolAllowed(entry: ConnectorRegistrationEntry, protocol: string): void;
-
-  signRecordVersion(
-    entry: ConnectorRegistrationEntry,
-    record: { id: string; protocol: string; path: string; parentContextId?: string; dataCid?: string },
-  ): string | undefined;
-  signMemoryVersion(entry: ConnectorRegistrationEntry, memory: MemoryRecord, revisionFingerprint: string): string;
-  attachRecordCitation<T extends { id: string; protocol: string; path: string; parentContextId?: string }>(
-    dto: T,
-  ): T & { citationUrl: string };
-
-  buildConnectorProvenance(
-    entry: ConnectorRegistrationEntry,
-    offlineQuarantined: boolean,
-  ): ActorProvenance & { jevOfflineQuarantined?: boolean };
-  checkProposalTextSync(text: string): void;
-  screenProposalSafety(text: string): Promise<{ offlineQuarantined: boolean }>;
-
-  callTool(
-    name: string,
-    args?: Record<string, unknown>,
-    options?: McpToolCallOptions,
-  ): Promise<Record<string, unknown>>;
-}
+export type McpServerContext = MemoryMcpServer;
 
 export type McpToolHandler = (
   ctx: McpServerContext,

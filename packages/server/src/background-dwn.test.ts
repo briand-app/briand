@@ -26,7 +26,6 @@ import { BackgroundJobLedger } from './background-jobs.js';
 import { BackgroundSyncService } from './background-sync.js';
 import { authorizeWorkspaceJob, disableWorkspace } from './workspace/sessions.js';
 import { DelegatedDwnSessionPool } from './mcp/stores/index.js';
-import { createDefaultLocalConnectorEntry } from './mcp/server/index.js';
 import { WorkerMachineRuntime } from './worker-machine-runtime.js';
 import {
   CANONICAL_STOCKS_PROTOCOL_URI,
@@ -1110,12 +1109,6 @@ test('upgrade compatibility: wallets installed with main BriandProtocol definiti
         ]),
       },
     });
-    const entry = await createDefaultLocalConnectorEntry({
-      ownerDid: owner.did.uri,
-      clientId: BACKGROUND_CONTEXT_ID,
-      allowedProtocols: [BRIAND_PROTOCOL_URI],
-    });
-    entry.entryId = BACKGROUND_CONTEXT_ID;
     const pool = new DelegatedDwnSessionPool({
       didResolver: harness.agent.did,
       rpcClient: rpc,
@@ -1136,14 +1129,12 @@ test('upgrade compatibility: wallets installed with main BriandProtocol definiti
       ownerDid: owner.did.uri,
       path: join(dir, 'upgrade-outbox.sqlite'),
       acquire: async () => {
-        const handle = await pool.acquireHandle(entry, {
-          ...sessionPayload,
-          entryId: entry.entryId,
-          clientId: entry.clientId,
+        const handle = await pool.acquireHandle({
+          ownerDid: owner.did.uri,
+          contextId: BACKGROUND_CONTEXT_ID,
           grantGeneration: 1,
           allowedProtocols: [BRIAND_PROTOCOL_URI],
-          allowedMemoryScopes: entry.allowedMemoryScopes,
-          sealedAt: new Date().toISOString(),
+          session: sessionPayload,
         });
         return { enbox: handle.enbox, allowedModules: [BRIAND_PROTOCOL_URI] };
       },
@@ -1842,18 +1833,15 @@ test('WorkerMachineRuntime maps session-snapshots to SESSION_PROTOCOL_URI so rev
     const res = await runtime.executeBackgroundData({ operation: 'session-snapshots' }, Date.now() + 30_000);
     assert.deepEqual(res.sessionSnapshots, {});
 
-    // Strict-subset protocol narrowing at same generation succeeds; re-adding or expanding fails with 409.
+    // Identical re-seal at same generation is idempotent; any protocol change at same generation fails with 409.
     const [mA, mB, mC] = ['goals', 'tasks', 'notes'].map(m => `https://enbox.id/modules/${m}/v1`);
     const store = async (allowedProtocols: string[]) => {
       const envelope = await seal('conn-1', 1, standingPayload);
       return runtime.storeDelegatedReadSession({ contextId: 'conn-1', grantGeneration: 1, allowedProtocols, envelope });
     };
     await store([mA, mB]);
-    assert.deepEqual(await store([mA]), { ok: true, contextId: 'conn-1', grantGeneration: 1 });
-    for (const bad of [
-      [mA, mB],
-      [mA, mC],
-    ])
+    assert.deepEqual(await store([mB, mA]), { ok: true, contextId: 'conn-1', grantGeneration: 1 });
+    for (const bad of [[mA], [mA, mC]])
       await assert.rejects(store(bad), (e: any) => e.status === 409 && e.code === 'STALE_DELEGATION_GENERATION');
   } finally {
     await runtime.close();

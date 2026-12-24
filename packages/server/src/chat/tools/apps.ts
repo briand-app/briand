@@ -3,7 +3,7 @@ import type { DirectoryModule } from '@briand/shared/module-directory';
 import { appModuleSelectionIssue, MAX_APP_REQUEST_LENGTH } from '@briand/shared/personal-apps';
 import { canonicalJson, isRecord } from '@briand/shared/record-schema';
 import type { InferenceTool } from '../../inference.js';
-import { APP_UI_FEATURE_PAT, requestedAppChange, requestedPublication } from '../intent.js';
+import { requestedAppChange, requestedPublication, requiresSaveBeforeBuild } from '../intent.js';
 import {
   type ChatCheckpoint,
   type ChatSaveEntry,
@@ -13,117 +13,7 @@ import {
   defineChatTool,
 } from '../types.js';
 
-const SELF_ADVICE_RE =
-  /^\s*(?:(?:how|why|what|when|where|which|who)\s+(?:should|can|could|would|do|did|will)\s+i\b|(?:should|do|would)\s+i\b)/i;
-const NEGATED_CLAUSE_RE = /^(?:please\s+)?(?:do\s+not|don['’]t|never|avoid|skip|no\s+need\s+to)\b/i;
-const SAVE_PREFIX_RE =
-  /^(?:(?:please|also|now|first)\s+)*(?:(?:i(?:['’]d|\s+would)?\s+(?:like|love|want|need)(?:\s+(?:for\s+)?you)?\s+to|(?:can|could|would|will)\s+(?:you|we)(?:\s+please)?|let['’]s|we\s+should)\s+)?(?:(?:please|first)\s+)*(?:go\s+ahead\s+and\s+)?/i;
-const CLAUSE_SPLIT_RE =
-  /(?:[.!?;]+|\s*,\s*|\s+\b(?:and|then|but)\b\s+(?=(?:please\s+|first\s+)?(?:(?:i(?:['’]d|\s+would)?\s+(?:like|love|want|need)|(?:can|could|would|will)\s+(?:you|we)|let['’]s|we\s+should|go\s+ahead\s+and|do\s+not|don['’]t|never|avoid|skip|no\s+need\s+to|save|remember|record|log|store|add|track|watch|follow|keep\s+track|bookmark|catalog(?:ue)?|schedule|put|create|make|build|generate|design|turn|convert|craft|spin\s+up|update|edit|revise|redesign|improve|remove|change|fix|refresh|rebuild|modify|upgrade|extend|explain|tell|show|find|search|look\s+up|check|keep|use|switch|set|rename|mark|delete)\b)))/i;
-const UI_NOUN_PAT =
-  '(?:app|apps|dapp|dapps|micro-?apps?|micro-?dapps?|dashboard|dashboards|tracker|trackers|board|boards|website|websites|tool|tools|viewer|viewers|workspace|workspaces|explorer|explorers|visualizer|visualizers|portal|portals|ui|uis|interface|interfaces|views?|charts?|graphs?|plots?|progress\\s+bars?|bars?|grids?|filters?|breakdowns?|summaries|summary|toggles?|columns?|rows?|tabs?|editors?|lists?|tables?|forms?|widgets?|buttons?|timers?|counters?|modes?|themes?|cards?|badges?|banners?|headers?|footers?|sidebars?|drawers?|modals?|dialogs?|popups?|panels?|pages?|screens?|sections?|layouts?|toolbars?|tooltips?|menus?|dropdowns?|pickers?|selectors?|sliders?|inputs?|checkboxes?|switches?|icons?|maps?|calendars?|agendas?|planners?|galleries|gallery|showcases?|managers?|organizers?|sorting|sort|search|pagination|navigation|export|exports|import|imports|preview|previews)';
-const RECORD_NOUN_PAT =
-  '(?:event|events|task|tasks|todo|todos|to-do|to-dos|reminder|reminders|note|notes|bookmark|bookmarks|expense|expenses|receipt|receipts|recipe|recipes|contact|contacts|goal|goals|habit|habits|bill|bills|place|places|workout|workouts|run|runs|watchlist|watchlists|entry|entries|record|records|stock|stocks|ticker|tickers|holdings?|positions?|transactions?|payments?|appointments?|meetings?)';
-const UI_FEATURE_ADD_RE = new RegExp(
-  `^(?:add|put)\\s+(?:me\\s+|us\\s+)?(?:(?:a|an|the|some)\\s+)?(?:[\\w-]+\\s+){0,3}${APP_UI_FEATURE_PAT}(?=\\s*(?:$|[.!?,;]|(?:to|in|into|on|under|for|by|with|that|which|at|above|below|next|and)\\b))`,
-  'i',
-);
-const UI_STATE_REMEMBER_RE = new RegExp(
-  `^remember\\s+(?:(?:the|this|that|my|our)\\s+)?(?:(?:last|current|active|selected|previous|chosen|preferred|default|open|expanded|collapsed)\\s+){0,3}(?:${APP_UI_FEATURE_PAT}|state|selection|selections|sort\\s+order|scroll(?:\\s+position)?|zoom(?:\\s+level)?|layout|settings?)\\b`,
-  'i',
-);
-const EXPLICIT_SAVE_VERB_RE =
-  /^(?:save|remember|record|log|store|bookmark|catalog(?:ue)?|schedule)\b(?!\s+(?:the\s+|this\s+|that\s+|my\s+|our\s+)?(?:app|apps|dapp|dapps|micro-?apps?|micro-?dapps?|changes?|edits?|preview|version)\b)/i;
-const COLLECTION_TARGET_RE =
-  /\b(?:to|in|into|on|under)\s+(?:my|the|our)\s+(?:[\w-]+\s+){0,2}(?:watchlist|watchlists|calendar|events?|places?|bookmarks?|notes?|tasks?|todos?|to-dos?|reminders?|expenses?|receipts?|recipes?|contacts?|goals?|habits?|portfolio|holdings?|positions?|accounts?|collection|collections|wallet|dwn)\b(?!\s+(?:app|apps|dapp|dapps|micro-?apps?|micro-?dapps?|dashboard|tracker|viewer|website|workspace|interface|portal|preview|ui)\b)/i;
-const MODIFIER_WORD_PAT =
-  '(?:(?!(?:to|for|in|into|on|under|of|from|with|over|by|about|across|per|my|the|our|this|that)\\b)[\\w-]+\\s+)';
-const ADD_CONCRETE_RECORD_RE = new RegExp(
-  `^(?:add|put)\\s+(?:me\\s+|us\\s+)?(?:(?:a|an|some|the|my|our|new|\\d+)\\s+){0,3}${MODIFIER_WORD_PAT}{0,2}${RECORD_NOUN_PAT}\\b(?!\\s+${UI_NOUN_PAT}\\b)`,
-  'i',
-);
-const NON_TICKER_ACRONYMS = new Set([
-  'UI',
-  'UX',
-  'AI',
-  'ML',
-  'AR',
-  'VR',
-  'API',
-  'URL',
-  'URI',
-  'CSS',
-  'HTML',
-  'JSON',
-  'CSV',
-  'PDF',
-  'ICS',
-  'SVG',
-  'PNG',
-  'JPG',
-  'GIF',
-  'XML',
-  'YAML',
-  'SQL',
-  'KPI',
-  'FAQ',
-  'CTA',
-  'TOC',
-  'SEO',
-  'RSS',
-  'RTL',
-  'LTR',
-  'FAB',
-  'NAV',
-  'SSO',
-  'MFA',
-  'GPS',
-  'QR',
-  'ID',
-  'RGB',
-  'HEX',
-  'OK',
-  'AM',
-  'PM',
-  'UTC',
-]);
-const ADD_TICKERS_RE =
-  /^[Aa]dd\s+(?:these\s+|the\s+)?(\$?[A-Z]{2,5}(?:\.[A-Z])?(?:\s*(?:,|and)\s*\$?[A-Z]{2,5}(?:\.[A-Z])?)*)(?:\s*(?:$|[.!?,;])|\s+(?:to|in|into|on|under|at|for|with)\b)/;
-const TRACK_CONCRETE_RE =
-  /^(?:(?:track|watch|keep\s+track(?:\s+of)?)\s+(?:(?:these|those|them|this|that|the\s+(?:above|following|new|stocks?|tickers?|events?|tasks?|items?|expenses?|bills?|links?))\b|.*:)|follow\s+(?:this|that|these|those|them|the\s+(?:stock|ticker|company|companies))\b|(?:track|watch|keep\s+track(?:\s+of)?)\b.+\b(?:to|in|into|on|under)\s+(?:my|the|our)\s+)/i;
-const CREATE_RECORD_RE = new RegExp(
-  `^(?:create|make)\\s+(?:me\\s+|us\\s+)?(?:(?:a|an|some|the|my|new|\\d+)\\s+){0,2}${MODIFIER_WORD_PAT}{0,2}${RECORD_NOUN_PAT}\\b(?!\\s+${UI_NOUN_PAT}\\b)`,
-  'i',
-);
-
-function isAddTickersClause(action: string): boolean {
-  const match = ADD_TICKERS_RE.exec(action);
-  if (!match) return false;
-  const symbols = match[1]!.match(/[A-Z]{2,5}(?:\.[A-Z])?/g) ?? [];
-  return symbols.length > 0 && symbols.every(sym => !NON_TICKER_ACRONYMS.has(sym));
-}
-
-/**
- * Returns true only when an app build/revision turn also explicitly requested saving new records first,
- * ignoring UI feature clauses ("Add a pie chart.", "Build a task dashboard and add a progress bar.").
- */
-export function requiresSaveBeforeBuild(text: string, isRevision: boolean): boolean {
-  if (SELF_ADVICE_RE.test(text)) return false;
-  for (const rawClause of text.split(CLAUSE_SPLIT_RE)) {
-    const clause = rawClause.trim();
-    if (!clause || NEGATED_CLAUSE_RE.test(clause)) continue;
-    const action = clause.replace(SAVE_PREFIX_RE, '').trim();
-    if (!action) continue;
-    if (UI_STATE_REMEMBER_RE.test(action) || UI_FEATURE_ADD_RE.test(action)) continue;
-    if (EXPLICIT_SAVE_VERB_RE.test(action)) return true;
-    if (/^(?:add|put)\b/i.test(action) && COLLECTION_TARGET_RE.test(action)) return true;
-    if (ADD_CONCRETE_RECORD_RE.test(action) || isAddTickersClause(action)) return true;
-    if (requestedAppChange(clause, isRevision, false)) continue;
-    if (TRACK_CONCRETE_RE.test(action)) return true;
-    if (CREATE_RECORD_RE.test(action)) return true;
-  }
-  return false;
-}
+export { requiresSaveBeforeBuild };
 
 const nonEmptyUniqueStrings = (raw: unknown): string[] =>
   Array.isArray(raw) ? [...new Set(raw.filter((m): m is string => typeof m === 'string' && m.trim().length > 0))] : [];

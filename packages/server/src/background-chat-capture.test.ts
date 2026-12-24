@@ -5,7 +5,7 @@ import { findModule, moduleDirectory } from '@briand/shared/module-directory';
 import { JobWaitError } from './background-job-runner.js';
 import { combinedWait } from './chat/index.js';
 import { LocalCodeSandboxRunner } from './code-sandbox.js';
-import { isDirectRecordRequest } from './record-requests.js';
+import { isDirectRecordRequest } from './chat/intent.js';
 import { CANONICAL_STOCKS_PROTOCOL_URI } from './test-support/background-dwn-harness.js';
 
 const TINY_PNG = Buffer.from(

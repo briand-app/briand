@@ -30,7 +30,7 @@ const omitKeys = (obj: object, keys: string): Record<string, unknown> => {
 
 function compactRounds(rounds: readonly InferenceRoundTrace[] | undefined): InferenceRoundTrace[] | undefined {
   if (!rounds?.length) return undefined;
-  return rounds.map(({ assistantText: _a, toolCalls: _c, toolRuns, subagents: _s, ...keep }) => ({
+  return rounds.map(({ assistantText: _a, toolCalls: _c, toolRuns, ...keep }) => ({
     ...keep,
     toolCalls: [],
     toolRuns: (toolRuns ?? []).map(({ result: _r, ...tool }) => tool),
@@ -39,7 +39,7 @@ function compactRounds(rounds: readonly InferenceRoundTrace[] | undefined): Infe
 
 function normalizeTracePasses(passes: readonly TurnPassTrace[], stripSinglePassRounds = false): TurnPassTrace[] {
   return passes.map((pass, idx) => ({
-    ...(omitKeys(pass, 'toolRuns reasoningDetails subagents rounds') as unknown as TurnPassTrace),
+    ...(omitKeys(pass, 'toolRuns reasoningDetails rounds') as unknown as TurnPassTrace),
     ...(!(stripSinglePassRounds && passes.length === 1 && idx === 0) && pass.rounds?.length
       ? { rounds: pass.rounds }
       : {}),
@@ -180,22 +180,11 @@ export function buildPassAnswerFields(answer: InferenceResult, includePartialCon
  * Keeps canonical `rounds` (without bulky tool results or duplicate `toolCalls`/`assistantText`)
  * and strips DWN-only payloads (`systemPrompt`, `saves`, `attachments`, nested pass copies).
  */
-export function buildCompactRunRecord(fullTrace: AssistantTurnTrace, written: { id: string; chunked: boolean }) {
-  if (written.chunked) {
-    return {
-      ...pickKeys(
-        fullTrace,
-        'schemaVersion traceId kind logicalId conversationId userMessageId assistantMessageId status model usage durationMs finishReason generationIds createdAt updatedAt',
-      ),
-      sources: fullTrace.sources ?? [],
-      chunked: true,
-      id: written.id,
-    };
-  }
+export function buildCompactRunRecord(fullTrace: AssistantTurnTrace, written: { id: string }) {
   const rounds = compactRounds(fullTrace.rounds);
   const compactPasses = compactTracePasses(fullTrace.passes);
   return {
-    ...omitKeys(fullTrace, 'systemPrompt saves attachments subagents toolRuns reasoningDetails rounds passes'),
+    ...omitKeys(fullTrace, 'systemPrompt saves attachments toolRuns reasoningDetails rounds passes'),
     ...(rounds ? { rounds } : {}),
     ...(compactPasses ? { passes: compactPasses } : {}),
     id: written.id,

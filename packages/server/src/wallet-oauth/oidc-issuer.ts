@@ -71,7 +71,7 @@ export class OAuthIssuer {
       ownsDb = false;
       this.db.exec('PRAGMA busy_timeout = 5000; PRAGMA foreign_keys = ON;');
     } else {
-      dbPath = options.dbPath ?? options.path ?? ':memory:';
+      dbPath = options.dbPath ?? ':memory:';
       this.db = openSecureSqliteDatabase(dbPath);
       ownsDb = true;
     }
@@ -97,7 +97,6 @@ export class OAuthIssuer {
       sealer: this.sealer,
       now: this.now,
       fetchImpl: options.fetchImpl,
-      fetchFn: options.fetchFn,
       lookupImpl: options.lookupImpl,
     });
 
@@ -122,7 +121,6 @@ export class OAuthIssuer {
     });
   }
 
-  /** Derives a domain-separated durable HMAC secret keyed by the issuer master key. */
   deriveSecret(purpose: string): string {
     return createHmac('sha256', this.masterKeyBytes).update(purpose).digest('hex');
   }
@@ -144,10 +142,6 @@ export class OAuthIssuer {
     }
   }
 
-  /**
-   * Resolves the effective OAuth issuer URL. When `issuerUrl` was explicitly configured in
-   * `OAuthIssuerOptions`, it is strictly pinned and never overridden by request headers.
-   */
   resolvePublicBaseUrl(requestCandidate?: { protocol?: string; host?: string }): string {
     return resolveIssuerPublicBaseUrl(this.issuerUrl, this.hasPinnedIssuerUrl, requestCandidate);
   }
@@ -183,6 +177,7 @@ export class OAuthIssuer {
     isUpgrade: boolean;
     existingConnector?: ConnectorRegistrationEntry;
     alreadyVerified: boolean;
+    pendingUpgradeConfirm: boolean;
   }> {
     const verified = await this.walletTransactions.verifyWalletCallbackOnce({
       transactionId: input.walletTransactionId,
@@ -197,9 +192,7 @@ export class OAuthIssuer {
       );
     }
     const client = this.connectController.getClient(binding.clientId);
-    if (!client) {
-      throw new OAuthEnrollmentError('Unknown OAuth client_id.', 400, 'invalid_client');
-    }
+    if (!client) throw new OAuthEnrollmentError('Unknown OAuth client_id.', 400, 'invalid_client');
     const existingConnector = this.connectController.getConnectorByClient(verified.ownerDid, client.clientId);
     const isUpgrade = Boolean(existingConnector && !existingConnector.revokedAt);
     return {
@@ -210,18 +203,17 @@ export class OAuthIssuer {
       isUpgrade,
       ...(isUpgrade ? { existingConnector } : {}),
       alreadyVerified: verified.alreadyVerified,
+      pendingUpgradeConfirm: verified.pendingUpgradeConfirm,
     };
   }
 
   /**
-   * Step 2 of split wallet verification: validates scopes BEFORE consuming the pending
-   * transaction, atomically completes it, updates the connector grant, and issues an OAuth 2.1 code.
+   * Step 2 of split wallet verification: validates scopes once inside the atomic consume
+   * transaction, completes the transaction, updates the connector grant, and issues an OAuth code.
    */
   async finalizeVerifiedWalletConnectAndIssueCode(input: {
     walletTransactionId: string;
     expectedOAuthBinding?: CanonicalOAuthBinding;
-    confirmToken?: string;
-    browserNonce?: string;
     requireConfirmation: boolean;
     browserConsentNonce?: string;
     browserConsentCsrf?: string;
@@ -237,62 +229,50 @@ export class OAuthIssuer {
     connectorEntry: ConnectorRegistrationEntry;
     session: VerifiedWalletSession;
   }> {
-    const preConsent = this.walletTransactions.assertBrowserConsentSession({
-      transactionId: input.walletTransactionId,
-      browserNonce: input.browserConsentNonce,
-      csrfToken: input.browserConsentCsrf,
-      required: Boolean(input.requireBrowserConsent),
-    });
-    if (input.approvedScopes !== undefined) {
-      const preBinding = preConsent.oauthBinding ?? input.expectedOAuthBinding;
-      const preClient = preBinding ? this.connectController.getClient(preBinding.clientId) : undefined;
-      const preExisting =
-        preConsent.ownerDid && preClient
-          ? this.connectController.getConnectorByClient(preConsent.ownerDid, preClient.clientId)
-          : undefined;
-      const preIsUpgrade = Boolean(preExisting && !preExisting.revokedAt);
-      const preRequested = preBinding
-        ? preIsUpgrade && preExisting?.grantedScopes?.length
-          ? Array.from(new Set([...preExisting.grantedScopes, ...preBinding.requestedScopes]))
-          : preBinding.requestedScopes
-        : input.approvedScopes;
-      const preValidatedScopes = resolveOwnerApprovedOAuthScopes({
-        requestedScopes: preRequested,
-        ownerSelectedScopes: input.approvedScopes,
-        interactiveConsent: preConsent.verified,
-      });
-      if (input.explicitMemoryScopes === true) {
-        validateOwnerMemoryScopes(preValidatedScopes, input.allowedMemoryScopes ?? [], true);
-      }
-    }
+    const explicitMemoryScopes = input.explicitMemoryScopes ?? input.allowedMemoryScopes !== undefined;
+    let resolvedBinding!: CanonicalOAuthBinding;
+    let resolvedClient!: RegisteredOAuthClient;
+    let effectiveScopes!: string[];
 
     const completed = this.walletTransactions.consumeVerifiedTransaction({
       transactionId: input.walletTransactionId,
       expectedOAuthBinding: input.expectedOAuthBinding,
-      confirmToken: input.confirmToken,
-      browserNonce: input.browserNonce,
       requireConfirmation: input.requireConfirmation,
       browserConsentNonce: input.browserConsentNonce,
       browserConsentCsrf: input.browserConsentCsrf,
       requireBrowserConsent: input.requireBrowserConsent,
+      beforeConsume: ({ ownerDid, oauthBinding, interactiveConsentVerified }) => {
+        if (!oauthBinding) {
+          throw new OAuthEnrollmentError(
+            'Wallet transaction does not carry an OAuth authorization binding.',
+            400,
+            'invalid_request',
+          );
+        }
+        const client = this.connectController.getClient(oauthBinding.clientId);
+        if (!client) throw new OAuthEnrollmentError('Unknown OAuth client_id.', 400, 'invalid_client');
+        const existingConnector = this.connectController.getConnectorByClient(ownerDid, client.clientId);
+        const isUpgrade = Boolean(existingConnector && !existingConnector.revokedAt);
+        const mergedRequestedScopes =
+          isUpgrade && existingConnector?.grantedScopes?.length
+            ? Array.from(new Set([...existingConnector.grantedScopes, ...oauthBinding.requestedScopes]))
+            : oauthBinding.requestedScopes;
+        const approved = resolveOwnerApprovedOAuthScopes({
+          requestedScopes: mergedRequestedScopes,
+          ownerSelectedScopes: input.approvedScopes,
+          interactiveConsent: interactiveConsentVerified,
+        });
+        if (input.explicitMemoryScopes === true) {
+          validateOwnerMemoryScopes(approved, input.allowedMemoryScopes ?? [], true);
+        }
+        resolvedBinding = oauthBinding;
+        resolvedClient = client;
+        effectiveScopes = approved;
+      },
     });
 
-    const binding = completed.oauthBinding;
-    if (!binding) {
-      throw new OAuthEnrollmentError(
-        'Wallet transaction does not carry an OAuth authorization binding.',
-        400,
-        'invalid_request',
-      );
-    }
-    const client = this.connectController.getClient(binding.clientId);
-    if (!client) {
-      throw new OAuthEnrollmentError('Unknown OAuth client_id.', 400, 'invalid_client');
-    }
-
     const session = completed.session;
-    const nowMs = this.now();
-    const nowIso = new Date(nowMs).toISOString();
+    const nowIso = new Date(this.now()).toISOString();
     const delegatedSession: SealedDelegatedSessionPayload = {
       ownerDid: session.ownerDid,
       providerDid: session.providerDid,
@@ -304,27 +284,11 @@ export class OAuthIssuer {
       createdAt: nowIso,
     };
 
-    const existingConnector = this.connectController.getConnectorByClient(session.ownerDid, client.clientId);
-    const isUpgrade = Boolean(existingConnector && !existingConnector.revokedAt);
-    const mergedRequestedScopes =
-      isUpgrade && existingConnector?.grantedScopes?.length
-        ? Array.from(new Set([...existingConnector.grantedScopes, ...binding.requestedScopes]))
-        : binding.requestedScopes;
-    const effectiveScopes = resolveOwnerApprovedOAuthScopes({
-      requestedScopes: mergedRequestedScopes,
-      ownerSelectedScopes: input.approvedScopes,
-      interactiveConsent: completed.interactiveConsentVerified,
-    });
-    const explicitMemoryScopes = input.explicitMemoryScopes ?? input.allowedMemoryScopes !== undefined;
-    if (input.explicitMemoryScopes === true && input.approvedScopes === undefined) {
-      validateOwnerMemoryScopes(effectiveScopes, input.allowedMemoryScopes ?? [], true);
-    }
-
     const connectorEntry = await this.connectController.upsertConnectorEntry({
       ownerDid: session.ownerDid,
-      clientId: client.clientId,
-      displayName: client.displayName,
-      verifiedOrigin: client.verifiedOrigin,
+      clientId: resolvedClient.clientId,
+      displayName: resolvedClient.displayName,
+      verifiedOrigin: resolvedClient.verifiedOrigin,
       mode: 'upgrade',
       explicitMemoryScopes,
       allowedProtocols: session.scopeProtocols.length > 0 ? session.scopeProtocols : [BRIAND_PROTOCOL_URI],
@@ -333,14 +297,7 @@ export class OAuthIssuer {
           ? (input.allowedMemoryScopes ?? [])
           : (input.allowedMemoryScopes ?? [...DEFAULT_CONNECTOR_MEMORY_SCOPES]),
       grantedScopes: effectiveScopes,
-      delegatedGrant: { protocol: BRIAND_PROTOCOL_URI, scope: 'wallet-connect-delegated' },
-      providerDid: session.providerDid,
-      delegatePortableDid: session.delegatePortableDid,
-      delegateGrants: session.delegateGrants,
-      sessionRevocations: session.sessionRevocations,
-      dwnEndpoints: session.dwnEndpoints,
-      scopeProtocols: session.scopeProtocols,
-      delegatedSession,
+      session: delegatedSession,
     });
 
     const code = `ebc_${randomBytes(24).toString('base64url')}`;
@@ -355,9 +312,9 @@ export class OAuthIssuer {
         session.ownerDid,
         connectorEntry.entryId,
         connectorEntry.clientId,
-        binding.redirectUri,
-        binding.codeChallenge,
-        binding.resource,
+        resolvedBinding.redirectUri,
+        resolvedBinding.codeChallenge,
+        resolvedBinding.resource,
         effectiveScopes.join(' '),
         connectorEntry.grantGeneration,
         new Date(codeNowMs + 5 * 60_000).toISOString(),
@@ -367,16 +324,12 @@ export class OAuthIssuer {
 
     return {
       code,
-      redirectUri: binding.redirectUri,
-      ...(binding.state ? { state: binding.state } : {}),
+      redirectUri: resolvedBinding.redirectUri,
+      ...(resolvedBinding.state ? { state: resolvedBinding.state } : {}),
       ownerDid: session.ownerDid,
       connectorEntry,
       session,
     };
-  }
-
-  issueAccessToken(input: Parameters<typeof tokenGrants.issueAccessToken>[1]) {
-    return tokenGrants.issueAccessToken(this, input);
   }
 
   exchangeAuthorizationCode(input: Parameters<typeof tokenGrants.exchangeAuthorizationCode>[1]) {
@@ -431,16 +384,17 @@ export class OAuthIssuer {
     expectedResource?: string,
   ): Promise<{ claims: OAuthAccessTokenClaims; connectorEntry: ConnectorRegistrationEntry }> {
     const parts = String(accessToken || '').split('.');
-    if (parts.length !== 3) {
-      throw new OAuthEnrollmentError('Malformed Bearer access token.', 401, 'invalid_token');
-    }
+    if (parts.length !== 3) throw new OAuthEnrollmentError('Malformed Bearer access token.', 401, 'invalid_token');
     const [headerB64, payloadB64, sigB64] = parts;
     const sigCheck = await this.keys.verifyJwtSignature(headerB64, payloadB64, sigB64);
-    if (sigCheck === 'invalid_encoding') {
-      throw new OAuthEnrollmentError('Invalid access token signature.', 401, 'invalid_token');
-    }
-    if (sigCheck === 'invalid_signature') {
-      throw new OAuthEnrollmentError('Access token signature verification failed.', 401, 'invalid_token');
+    if (sigCheck !== 'ok') {
+      throw new OAuthEnrollmentError(
+        sigCheck === 'invalid_encoding'
+          ? 'Invalid access token signature.'
+          : 'Access token signature verification failed.',
+        401,
+        'invalid_token',
+      );
     }
 
     let claims: OAuthAccessTokenClaims;
@@ -457,16 +411,12 @@ export class OAuthIssuer {
     if (claims.iss !== this.issuerUrl) {
       throw new OAuthEnrollmentError('Access token issuer mismatch.', 401, 'invalid_token');
     }
-    if (expectedResource) {
-      const normExpected = normalizeResource(expectedResource);
-      const normAud = normalizeResource(String(claims.aud || ''));
-      if (normAud !== normExpected) {
-        throw new OAuthEnrollmentError(
-          'Access token resource audience does not match this endpoint.',
-          401,
-          'invalid_token',
-        );
-      }
+    if (expectedResource && normalizeResource(String(claims.aud || '')) !== normalizeResource(expectedResource)) {
+      throw new OAuthEnrollmentError(
+        'Access token resource audience does not match this endpoint.',
+        401,
+        'invalid_token',
+      );
     }
     if (claims.jti && this.storage.selectRevokedJtiStmt.get(claims.jti)) {
       throw new OAuthEnrollmentError('Access token has been revoked.', 401, 'invalid_token');
@@ -491,9 +441,7 @@ export class OAuthIssuer {
   revokeConnector(ownerDid: string, entryId: string): ConnectorRegistrationEntry | undefined {
     const updated = this.storage.runImmediate(() => {
       const revoked = this.connectController.revokeConnectorEntry(ownerDid, entryId);
-      if (revoked) {
-        this.storage.revokeEntryRefreshStmt.run(new Date(this.now()).toISOString(), entryId);
-      }
+      if (revoked) this.storage.revokeEntryRefreshStmt.run(new Date(this.now()).toISOString(), entryId);
       return revoked;
     });
     if (updated) this.notifyConnectorRevoked(ownerDid, entryId);

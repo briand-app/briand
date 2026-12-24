@@ -24,6 +24,7 @@ import type {
 import { DataStream, type GenericMessage, type ReplicationApplyResult } from '@enbox/dwn-sdk-js';
 import { createApp } from './app.js';
 import { InferenceAuth } from './inference-auth.js';
+import { parseAuthorizePageHtml } from './test-support/mcp-http-harness.js';
 import { OAuthIssuer, computeS256CodeChallenge } from './wallet-oauth/oidc-issuer.js';
 
 const TEST_MASTER_KEY = 'delegate-sealing-master-key-minimum-32-bytes!!';
@@ -134,13 +135,11 @@ test('the Gateway stores only an enclave-sealed envelope when a wallet approves 
     authzUrl.searchParams.set('code_challenge', codeChallenge);
     authzUrl.searchParams.set('code_challenge_method', 'S256');
     authzUrl.searchParams.set('resource', resourceUrl);
-    authzUrl.searchParams.set('format', 'json');
 
-    const authzJson = (await (await fetch(authzUrl)).json()) as {
-      transaction_id: string;
-      wallet_uri: string;
-    };
-    const parsedWalletUri = parseWalletConnectUri(authzJson.wallet_uri)!;
+    const authzRes = await fetch(authzUrl);
+    assert.equal(authzRes.status, 200);
+    const parsedAuthz = parseAuthorizePageHtml(authzRes, await authzRes.text());
+    const parsedWalletUri = parseWalletConnectUri(parsedAuthz.walletUri)!;
     const reqJwe = await (await fetch(parsedWalletUri.requestUri)).text();
     const openedReq = await ConnectProvider.openRequest({
       jwe: reqJwe,
@@ -179,24 +178,28 @@ test('the Gateway stores only an enclave-sealed envelope when a wallet approves 
       body: new URLSearchParams({ state: openedReq.state, id_token: sealedWalletResponse }).toString(),
     });
 
-    const verifyJson = (await (
-      await fetch(`${baseUrl}/oauth/authorize/${authzJson.transaction_id}/verify`, {
-        method: 'POST',
-        headers: { 'Content-Type': 'application/json', Accept: 'application/json' },
-        body: JSON.stringify({}),
-      })
-    ).json()) as { code: string; entry_id: string; grant_generation: number };
+    const verifyRes = await fetch(`${baseUrl}/oauth/authorize/${parsedAuthz.txId}/verify`, {
+      method: 'POST',
+      headers: {
+        'Content-Type': 'application/x-www-form-urlencoded',
+        Cookie: parsedAuthz.cookie,
+        Origin: baseUrl,
+      },
+      body: new URLSearchParams({ consent_csrf: parsedAuthz.consentCsrf }).toString(),
+      redirect: 'manual',
+    });
+    assert.equal(verifyRes.status, 303);
+    const createdEntry = oauthIssuer.connectController.getConnectorByClient(alice.did.uri, oauthClient.client_id);
+    assert.ok(createdEntry, 'Expected connector entry to be created');
 
-    // 2. Assert Gateway SQLite blindness: even with `ENBOX_OAUTH_MASTER_KEY`, unsealed Gateway payload has ZERO `delegatePortableDid`!
+    // 2. Assert Gateway SQLite blindness: even with `ENBOX_OAUTH_MASTER_KEY`, unsealed Gateway payload has ZERO `session`!
     const unsealedOnGateway = await oauthIssuer.sealer.unsealDelegate(
       alice.did.uri,
-      verifyJson.entry_id,
-      verifyJson.grant_generation,
+      createdEntry.entryId,
+      createdEntry.grantGeneration,
     );
     assert.ok(unsealedOnGateway, 'Expected Gateway sealer entry to exist');
-    assert.equal(unsealedOnGateway.delegatePortableDid, undefined);
-    assert.equal(unsealedOnGateway.delegateGrants, undefined);
-    assert.equal(unsealedOnGateway.delegatedSession, undefined);
+    assert.equal(unsealedOnGateway.session, undefined);
     assert.ok(unsealedOnGateway.enclaveDelegatedEnvelope?.ciphertext);
     const serializedUnsealed = JSON.stringify(unsealedOnGateway);
     const delegatePrivateX = connectApproval.delegatePortableDid.privateKeys?.[0]?.d;
@@ -209,7 +212,7 @@ test('the Gateway stores only an enclave-sealed envelope when a wallet approves 
 
     const txRows = oauthIssuer.db
       .prepare(`SELECT encrypted_payload FROM wallet_transactions WHERE transaction_id = ?`)
-      .all(authzJson.transaction_id) as Array<{ encrypted_payload: string | null }>;
+      .all(parsedAuthz.txId) as Array<{ encrypted_payload: string | null }>;
     assert.equal(txRows[0]?.encrypted_payload, null, 'Completed wallet transaction must purge encrypted_payload');
   } finally {
     await app.locals.mcpRegistry?.close();

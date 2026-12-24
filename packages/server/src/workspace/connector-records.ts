@@ -1,8 +1,6 @@
-import type { BackgroundDataRecord } from '@briand/shared/background-data';
 import { FILES_PROTOCOL_URI } from '@briand/shared/files-protocol';
 import { captureReadablePaths, findModule } from '@briand/shared/module-directory';
 import { isRecord, protocolPaths, validRecordParent } from '@briand/shared/record-schema';
-import { fuseRecordRankings, summarizeRecordForEmbedding } from '@briand/shared/record-search-text';
 import {
   extractRecordTimestampMs,
   matchesTemporalWindow,
@@ -12,9 +10,10 @@ import {
 import { matchesSearchQuery } from '@briand/shared/search-match';
 import { JobExecutionError, type JobExecutionContext } from '../background-job-runner.js';
 import { BackgroundJobError } from '../jobs/index.js';
-import { toMcpRecordDto } from '../mcp/server/index.js';
 import { cursorBindingDigest, isCrdtDeltaPath } from '../mcp/record-cursor.js';
+import { toMcpRecordDto } from '../mcp/server/index.js';
 import { paginateModuleRecords } from '../mcp/stores/enbox-module-queries.js';
+import { hybridSearchRecords } from '../memory-embeddings.js';
 import type { BackgroundWorkspace } from './service.js';
 import { requestedModule, type RecordCursorState, type WorkspaceOrigin } from './types.js';
 
@@ -24,6 +23,8 @@ export interface ReadConnectorRecordsOptions {
   onRawPageCoverage?: (rawCoverage: 'complete' | 'partial') => void;
   signVersion?: (row: { id: string; path: string; parentContextId?: string; dataCid?: string }) => string | undefined;
 }
+
+type VersionedRecordDto = ReturnType<typeof toMcpRecordDto> & { expectedVersion?: string };
 
 export async function readConnectorRecords(
   host: BackgroundWorkspace,
@@ -84,50 +85,15 @@ export async function readConnectorRecords(
   // Direct authoritative read path for exact recordId lookup (succeeds on >10,000-row collections).
   if (input.recordId) {
     host.requireConnectorAccess(owner, origin, module, 'read');
-    const recordId = String(input.recordId);
-    let foundRow: BackgroundDataRecord | undefined;
-    try {
-      const direct = await host.data(
-        owner,
-        {
-          operation: 'read-record',
-          module,
-          ...(input.path !== '*' ? { path: paths[0].path } : {}),
-          recordId,
-          ...(parentContextId ? { parentContextId } : {}),
-        },
-        context,
-      );
-      foundRow = direct.record;
-    } catch (error) {
-      const code = (error as { code?: string })?.code;
-      if (
-        code &&
-        [
-          'BACKGROUND_PERMISSION_REQUIRED',
-          'NO_DELEGATED_SESSION',
-          'REVOKED',
-          'DWN_UNAVAILABLE',
-          'JOB_LEASE_LOST',
-          'BACKGROUND_PATH_UNSUPPORTED',
-        ].includes(code)
-      ) {
-        throw error;
-      }
-      // Fallback to recordId-filtered query for mock data handlers.
-      for (const path of paths) {
-        const res = await host.data(
-          owner,
-          { operation: 'query', module, path: path.path, recordId, parentContextId, limit: 1 },
-          context,
-        );
-        const match = (res.records ?? []).find(r => r.id === recordId);
-        if (match) {
-          foundRow = match;
-          break;
-        }
-      }
-    }
+    const foundRow = await host.capture.readRecordById(
+      owner,
+      module,
+      input.path !== '*' ? paths[0].path : undefined,
+      String(input.recordId),
+      context,
+      parentContextId,
+      paths.map(p => p.path),
+    );
     host.requireConnectorAccess(owner, origin, module, 'read');
     if (
       !foundRow ||
@@ -178,10 +144,7 @@ export async function readConnectorRecords(
 
   const resumedFromCursor = Boolean(cursorState);
   const useSemantic = Boolean(query && !resumedFromCursor && host.semanticIndex);
-  const semanticCandidates: Array<{
-    record: ReturnType<typeof toMcpRecordDto> & { expectedVersion?: string };
-    text: string;
-  }> = [];
+  const semanticCandidates: VersionedRecordDto[] = [];
   const bundleLabel = findModule(module)?.bundle.label ?? '';
 
   const page = await paginateModuleRecords({
@@ -205,7 +168,7 @@ export async function readConnectorRecords(
         },
         context,
       );
-      const matches: Array<ReturnType<typeof toMcpRecordDto> & { expectedVersion?: string }> = [];
+      const matches: VersionedRecordDto[] = [];
       let scanned = 0;
       for (const row of res.records ?? []) {
         scanned++;
@@ -223,13 +186,8 @@ export async function readConnectorRecords(
                 dataCid: row.dataCid,
               })
             : undefined;
-        const record = { ...dto, ...(expectedVersion ? { expectedVersion } : {}) };
-        if (useSemantic && semanticCandidates.length < 150) {
-          semanticCandidates.push({
-            record,
-            text: summarizeRecordForEmbedding({ protocol: module, path: dto.path, data: dto.data }, bundleLabel),
-          });
-        }
+        const record: VersionedRecordDto = { ...dto, ...(expectedVersion ? { expectedVersion } : {}) };
+        if (useSemantic && semanticCandidates.length < 150) semanticCandidates.push(record);
         if (matchesQuery) matches.push(record);
       }
       return { matches, scanned, cursor: res.cursor };
@@ -250,28 +208,20 @@ export async function readConnectorRecords(
       ) {
         return;
       }
-      const embedItems = semanticCandidates
-        .filter(c => c.text.length > 0)
-        .map(c => ({ id: c.record.id, text: c.text }));
-      if (embedItems.length === 0) return;
-      const semHits = await host.semanticIndex.rankItems({
+      const existingLexical = sortCollectAll ? [...collectedForSort] : [...pageRecords, ...overflowQueue];
+      const byId = new Map(existingLexical.map(rec => [rec.id, rec]));
+      for (const rec of semanticCandidates) if (!byId.has(rec.id)) byId.set(rec.id, rec);
+      const fused = await hybridSearchRecords({
         ownerDid: owner,
+        rows: [...byId.values()],
+        protocol: module,
+        pathOf: rec => rec.path,
+        bundleLabel,
         query,
-        items: embedItems,
-        limit: Math.max(limit, 12),
-        minCosine: 0.3,
-        timeoutMs: 800,
+        limit,
+        semanticIndex: host.semanticIndex,
         signal: options?.signal,
       });
-      if (semHits.length === 0) return;
-      const existingLexical = sortCollectAll ? [...collectedForSort] : [...pageRecords, ...overflowQueue];
-      const allRecordsById = new Map<string, ReturnType<typeof toMcpRecordDto> & { expectedVersion?: string }>();
-      for (const rec of existingLexical) allRecordsById.set(rec.id, rec);
-      for (const cand of semanticCandidates) {
-        if (!allRecordsById.has(cand.record.id)) allRecordsById.set(cand.record.id, cand.record);
-      }
-      const allRecords = [...allRecordsById.values()];
-      const fused = fuseRecordRankings(existingLexical, semHits, allRecords, allRecords.length);
       if (sortCollectAll) {
         const seen = new Set(collectedForSort.map(r => r.id));
         for (const rec of fused) {
@@ -281,12 +231,8 @@ export async function readConnectorRecords(
           }
         }
       } else {
-        pageRecords.length = 0;
-        overflowQueue.length = 0;
-        for (const rec of fused) {
-          if (pageRecords.length < limit) pageRecords.push(rec);
-          else overflowQueue.push(rec);
-        }
+        pageRecords.splice(0, pageRecords.length, ...fused.slice(0, limit));
+        overflowQueue.splice(0, overflowQueue.length, ...fused.slice(limit));
       }
     },
   });

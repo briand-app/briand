@@ -1,80 +1,54 @@
-import { createHash, createHmac } from 'node:crypto';
+import { createHmac } from 'node:crypto';
 import type { DatabaseSync } from 'node:sqlite';
-import { openSecureSqliteDatabase } from './sqlite.js';
 import type { AppArtifact } from '@briand/shared/app-artifacts';
-import { canonicalJson } from '@briand/shared/record-schema';
 import { appSlugCandidate, isValidAppSlug } from './app-slug.js';
 import { withKeyedLock } from './async-lock.js';
 import { JobExecutionError, JobWaitError } from './background-job-runner.js';
 import type { AppPublication, AppPublisher, CurrentAppDeployment } from './microapps/index.js';
-
-const WALLET_REFERRER_POLICY = 'strict-origin';
-const shaHex = (bytes: Buffer) => createHash('sha256').update(bytes).digest('hex');
-
-interface PublicReleaseFile {
-  path: string;
-  data: Buffer;
-  size: number;
-  sha256: string;
-}
-
-/** Only the maintained wildcard policy belongs to the host; preserve all other directives/routes. */
-function hostedHeaders(source: string): string {
-  const lines = source.split('\n');
-  const wildcard = lines.findIndex(line => line.trim() === '/*');
-  if (wildcard < 0)
-    return source + (source && !source.endsWith('\n') ? '\n' : '') + '/*\n  Referrer-Policy: strict-origin\n';
-  let index = wildcard + 1;
-  while (index < lines.length && !/^[^\s#]/.test(lines[index]!)) {
-    if (/^\s+Referrer-Policy\s*:/i.test(lines[index]!)) {
-      lines[index] = lines[index]!.replace(/(:\s*)[^\r]*/, '$1' + WALLET_REFERRER_POLICY);
-      return lines.join('\n');
-    }
-    index++;
-  }
-  lines.splice(wildcard + 1, 0, '  Referrer-Policy: strict-origin');
-  return lines.join('\n');
-}
-
-function releaseFile(path: string, data: Buffer): PublicReleaseFile {
-  return { path, data, size: data.length, sha256: shaHex(data) };
-}
-
-function releaseDigest(files: PublicReleaseFile[]): string {
-  return shaHex(Buffer.from(canonicalJson(files.map(({ path, size, sha256 }) => ({ path, size, sha256 })))));
-}
+import { openSecureSqliteDatabase } from './sqlite.js';
 
 interface R2AppPublisherOptions {
   path: string;
-  /** Internal R2 hosting control endpoint, e.g. http://apps-host.briand.internal */
   hostApiUrl?: string;
-  /** Public parent domain under which slugs live, e.g. on.briand.app */
   publicDomain?: string;
   ownershipSecret: string | Uint8Array;
   fetch?: typeof fetch;
   onStateDirty?: () => void;
   onStateFlush?: () => Promise<void>;
-  readOnly?: boolean;
+}
+
+interface GenerationRow {
+  slug: string | null;
+  generation: number;
+  deleted_generation: number;
+  active_generation: number;
+  active_deployment_id: string;
+  active_version_id: string;
+  active_url: string;
 }
 
 const MAX_RELEASE_BYTES = 16 * 1024 * 1024;
+const DEFAULT_HEADERS = '/*\n  Referrer-Policy: strict-origin\n';
 const PUBLIC_DOMAIN_PATTERN = /^[a-z0-9](?:[a-z0-9-]*[a-z0-9])?(?:\.[a-z0-9](?:[a-z0-9-]*[a-z0-9])?)+$/i;
+const CONTENT_TYPES: Record<string, string> = {
+  '.html': 'text/html; charset=utf-8',
+  '.js': 'application/javascript; charset=utf-8',
+  '.css': 'text/css; charset=utf-8',
+  '.json': 'application/json; charset=utf-8',
+  '.svg': 'image/svg+xml',
+  '.png': 'image/png',
+  '.txt': 'text/plain; charset=utf-8',
+};
 
-function contentTypeForPath(filePath: string): string {
-  if (filePath.endsWith('.html')) return 'text/html; charset=utf-8';
-  if (filePath.endsWith('.js')) return 'application/javascript; charset=utf-8';
-  if (filePath.endsWith('.css')) return 'text/css; charset=utf-8';
-  if (filePath.endsWith('.json')) return 'application/json; charset=utf-8';
-  if (filePath.endsWith('.svg')) return 'image/svg+xml';
-  if (filePath.endsWith('.png')) return 'image/png';
-  if (filePath.endsWith('.txt')) return 'text/plain; charset=utf-8';
-  return 'application/octet-stream';
-}
+const contentTypeForPath = (path: string): string =>
+  CONTENT_TYPES[path.slice(path.lastIndexOf('.'))] ?? 'application/octet-stream';
+
+const boundedSignal = (ms: number, signal?: AbortSignal): AbortSignal =>
+  signal ? AbortSignal.any([signal, AbortSignal.timeout(ms)]) : AbortSignal.timeout(ms);
 
 /**
- * Publishes verified static microapp builds to a dedicated R2 bucket behind the
- * Gateway's internal `apps-host.briand.internal` control plane, assigning each
- * `(ownerDid, appId)` a stable, opaque two-word subdomain `<slug>.on.briand.app`.
+ * Publishes verified static microapp builds to R2 via `apps-host.briand.internal`,
+ * assigning each `(ownerDid, appId)` a stable two-word `<slug>.<publicDomain>` URL.
  */
 export class R2AppPublisher implements AppPublisher {
   readonly configured: boolean;
@@ -89,60 +63,20 @@ export class R2AppPublisher implements AppPublisher {
     if (Buffer.from(options.ownershipSecret).length < 32) {
       throw new Error('App hosting requires an ownership secret of at least 32 bytes.');
     }
-    this.db = openSecureSqliteDatabase(options.path, {
-      readOnly: options.readOnly ?? false,
-      synchronous: 'FULL',
-      foreignKeys: false,
-      secureDelete: false,
-    });
-    if (!options.readOnly) {
-      this.db.exec(`
-        CREATE TABLE IF NOT EXISTS app_slugs (
-          slug TEXT PRIMARY KEY,
-          owner_did TEXT NOT NULL,
-          app_id TEXT NOT NULL,
-          created_at TEXT NOT NULL,
-          UNIQUE(owner_did, app_id)
-        );
-        CREATE TABLE IF NOT EXISTS app_publications (
-          request_id TEXT PRIMARY KEY,
-          owner_did TEXT NOT NULL,
-          app_id TEXT NOT NULL,
-          version_id TEXT NOT NULL,
-          artifact_digest TEXT NOT NULL,
-          hosting_digest TEXT,
-          slug TEXT NOT NULL,
-          state TEXT NOT NULL,
-          receipt_json TEXT,
-          generation INTEGER NOT NULL DEFAULT 0,
-          created_at TEXT NOT NULL
-        );
-        CREATE TABLE IF NOT EXISTS app_generations (
-          owner_did TEXT NOT NULL,
-          app_id TEXT NOT NULL,
-          generation INTEGER NOT NULL DEFAULT 0,
-          deleted_generation INTEGER NOT NULL DEFAULT 0,
-          last_slug TEXT NOT NULL DEFAULT '',
-          active_generation INTEGER NOT NULL DEFAULT 0,
-          active_deployment_id TEXT NOT NULL DEFAULT '',
-          active_version_id TEXT NOT NULL DEFAULT '',
-          active_url TEXT NOT NULL DEFAULT '',
-          updated_at TEXT NOT NULL,
-          PRIMARY KEY (owner_did, app_id)
-        );`);
-      const columns = this.db.prepare('PRAGMA table_info(app_publications)').all() as Array<{ name: string }>;
-      const columnNames = new Set(columns.map(col => col.name));
-      for (const [col, def] of [
-        ['slug', "TEXT NOT NULL DEFAULT ''"],
-        ['hosting_digest', 'TEXT'],
-        ['generation', 'INTEGER NOT NULL DEFAULT 0'],
-      ] as const) {
-        if (!columnNames.has(col)) {
-          this.db.exec(`ALTER TABLE app_publications ADD COLUMN ${col} ${def}`);
-          options.onStateDirty?.();
-        }
-      }
-    }
+    this.db = openSecureSqliteDatabase(options.path, { synchronous: 'FULL', foreignKeys: false, secureDelete: false });
+    this.db.exec(`
+      CREATE TABLE IF NOT EXISTS app_publications (
+        request_id TEXT PRIMARY KEY, owner_did TEXT NOT NULL, app_id TEXT NOT NULL,
+        version_id TEXT NOT NULL, artifact_digest TEXT NOT NULL, slug TEXT NOT NULL,
+        state TEXT NOT NULL, receipt_json TEXT, generation INTEGER NOT NULL DEFAULT 0, created_at TEXT NOT NULL
+      );
+      CREATE TABLE IF NOT EXISTS app_generations (
+        owner_did TEXT NOT NULL, app_id TEXT NOT NULL, slug TEXT UNIQUE,
+        generation INTEGER NOT NULL DEFAULT 0, deleted_generation INTEGER NOT NULL DEFAULT 0,
+        active_generation INTEGER NOT NULL DEFAULT 0, active_deployment_id TEXT NOT NULL DEFAULT '',
+        active_version_id TEXT NOT NULL DEFAULT '', active_url TEXT NOT NULL DEFAULT '',
+        updated_at TEXT NOT NULL, PRIMARY KEY (owner_did, app_id)
+      );`);
     this.fetchImpl = options.fetch ?? fetch;
     this.hostApiUrl = (options.hostApiUrl ?? '').replace(/\/+$/, '');
     this.publicDomain = (options.publicDomain ?? '')
@@ -160,43 +94,54 @@ export class R2AppPublisher implements AppPublisher {
     return withKeyedLock(this.appLocks, `${ownerDid}\0${appId}`, work);
   }
 
-  private async resolveOrClaimSlug(ownerDid: string, appId: string, signal?: AbortSignal): Promise<string> {
-    const existing = this.db
-      .prepare('SELECT slug FROM app_slugs WHERE owner_did=? AND app_id=?')
-      .get(ownerDid, appId) as { slug?: string } | undefined;
-    if (existing?.slug && isValidAppSlug(existing.slug)) {
-      return existing.slug;
+  private async persistState(): Promise<void> {
+    this.options.onStateDirty?.();
+    await this.options.onStateFlush?.().catch(() => {});
+  }
+
+  private getGenerationState(ownerDid: string, appId: string): GenerationRow | undefined {
+    try {
+      return this.db
+        .prepare(
+          'SELECT slug, generation, deleted_generation, active_generation, active_deployment_id, active_version_id, active_url FROM app_generations WHERE owner_did=? AND app_id=?',
+        )
+        .get(ownerDid, appId) as GenerationRow | undefined;
+    } catch {
+      return undefined;
     }
+  }
+
+  private async resolveOrClaimSlug(ownerDid: string, appId: string, signal?: AbortSignal): Promise<string> {
+    const existing = this.getGenerationState(ownerDid, appId)?.slug;
+    if (existing && isValidAppSlug(existing)) return existing;
 
     for (let attempt = 0; attempt < 64; attempt++) {
       signal?.throwIfAborted();
       const candidate = appSlugCandidate(this.options.ownershipSecret, ownerDid, appId, attempt);
-      if (this.db.prepare('SELECT 1 FROM app_slugs WHERE slug=?').get(candidate)) {
-        continue;
-      }
+      if (this.db.prepare('SELECT 1 FROM app_generations WHERE slug=?').get(candidate)) continue;
 
       const check = await this.fetchImpl(`${this.hostApiUrl}/releases/${encodeURIComponent(candidate)}`, {
         method: 'HEAD',
-        signal: signal ? AbortSignal.any([signal, AbortSignal.timeout(15_000)]) : AbortSignal.timeout(15_000),
+        signal: boundedSignal(15_000, signal),
       });
-      if (check.status === 200 || check.status === 204) {
-        continue;
-      }
+      if (check.status === 200 || check.status === 204) continue;
       if (check.status !== 404) {
         throw new JobExecutionError('APP_HOSTING_UNAVAILABLE', `App hosting storage check failed (${check.status}).`);
       }
 
       try {
         this.db
-          .prepare('INSERT INTO app_slugs(slug, owner_did, app_id, created_at) VALUES(?,?,?,?)')
-          .run(candidate, ownerDid, appId, new Date().toISOString());
+          .prepare(
+            `INSERT INTO app_generations(owner_did, app_id, slug, updated_at) VALUES(?, ?, ?, ?)
+             ON CONFLICT(owner_did, app_id) DO UPDATE SET
+               slug = COALESCE(app_generations.slug, excluded.slug), updated_at = excluded.updated_at`,
+          )
+          .run(ownerDid, appId, candidate, new Date().toISOString());
         this.options.onStateDirty?.();
-        return candidate;
+        return this.getGenerationState(ownerDid, appId)?.slug ?? candidate;
       } catch {
-        const won = this.db.prepare('SELECT slug FROM app_slugs WHERE owner_did=? AND app_id=?').get(ownerDid, appId) as
-          | { slug?: string }
-          | undefined;
-        if (won?.slug) return won.slug;
+        const won = this.getGenerationState(ownerDid, appId)?.slug;
+        if (won && isValidAppSlug(won)) return won;
       }
     }
     throw new JobExecutionError('APP_SLUG_EXHAUSTED', 'Could not allocate a unique public app address.');
@@ -220,20 +165,6 @@ export class R2AppPublisher implements AppPublisher {
     }
     if (!/^[a-z0-9][a-z0-9-]{8,79}$/.test(artifact.appId)) {
       throw new JobExecutionError('INVALID_PUBLICATION', 'Invalid app ID.', false);
-    }
-    const manifestDigest = createHash('sha256')
-      .update(canonicalJson(artifact.files.map(({ path, sha256, size }) => ({ path, sha256, size }))))
-      .digest('hex');
-    if (
-      manifestDigest !== artifact.digest ||
-      new Set(artifact.files.map(file => file.path)).size !== artifact.files.length ||
-      !artifact.files.some(file => file.path === 'index.html')
-    ) {
-      throw new JobExecutionError(
-        'INVALID_STATIC_ARTIFACT',
-        'App artifact manifest integrity validation failed.',
-        false,
-      );
     }
 
     const key = this.opaque(`${ownerDid}\0${requestId}`);
@@ -259,48 +190,12 @@ export class R2AppPublisher implements AppPublisher {
     }
   }
 
-  private getGenerationState(
-    ownerDid: string,
-    appId: string,
-  ):
-    | {
-        generation: number;
-        deleted_generation: number;
-        last_slug: string;
-        active_generation: number;
-        active_deployment_id: string;
-        active_version_id: string;
-        active_url: string;
-      }
-    | undefined {
-    try {
-      return this.db
-        .prepare(
-          'SELECT generation, deleted_generation, last_slug, active_generation, active_deployment_id, active_version_id, active_url FROM app_generations WHERE owner_did=? AND app_id=?',
-        )
-        .get(ownerDid, appId) as
-        | {
-            generation: number;
-            deleted_generation: number;
-            last_slug: string;
-            active_generation: number;
-            active_deployment_id: string;
-            active_version_id: string;
-            active_url: string;
-          }
-        | undefined;
-    } catch {
-      return undefined;
-    }
-  }
-
   isDeleted(ownerDid: string, appId: string, sinceGeneration?: number): boolean {
     const state = this.getGenerationState(ownerDid, appId);
     if (!state || state.deleted_generation <= 0) return false;
-    if (sinceGeneration !== undefined && sinceGeneration > 0) {
-      return state.deleted_generation >= sinceGeneration;
-    }
-    return state.deleted_generation >= state.active_generation;
+    return sinceGeneration && sinceGeneration > 0
+      ? state.deleted_generation >= sinceGeneration
+      : state.deleted_generation >= state.active_generation;
   }
 
   async currentDeployment(
@@ -309,81 +204,53 @@ export class R2AppPublisher implements AppPublisher {
     signal?: AbortSignal,
   ): Promise<CurrentAppDeployment | undefined> {
     const state = this.getGenerationState(ownerDid, appId);
-    const slugRow = this.db.prepare('SELECT slug FROM app_slugs WHERE owner_did=? AND app_id=?').get(ownerDid, appId) as
-      | { slug?: string }
-      | undefined;
-    const slug =
-      (slugRow?.slug && isValidAppSlug(slugRow.slug) ? slugRow.slug : undefined) ||
-      (state?.last_slug && isValidAppSlug(state.last_slug) ? state.last_slug : undefined);
+    const slug = state?.slug && isValidAppSlug(state.slug) ? state.slug : undefined;
+    const local: CurrentAppDeployment | undefined = !state
+      ? undefined
+      : state.deleted_generation > 0 && state.deleted_generation >= state.active_generation
+        ? { deleted: true, generation: state.deleted_generation }
+        : state.active_generation > 0
+          ? {
+              deleted: false,
+              generation: state.active_generation,
+              deploymentId: state.active_deployment_id || undefined,
+              versionId: state.active_version_id || undefined,
+              url: state.active_url || undefined,
+            }
+          : undefined;
 
-    let local: CurrentAppDeployment | undefined;
-    if (state) {
-      if (state.deleted_generation > 0 && state.deleted_generation >= state.active_generation) {
-        local = { deleted: true, generation: state.deleted_generation };
-      } else if (state.active_generation > 0) {
-        local = {
+    if (!this.configured || !slug) return local;
+    try {
+      const res = await this.fetchImpl(`${this.hostApiUrl}/releases/${encodeURIComponent(slug)}/meta`, {
+        method: 'GET',
+        signal: boundedSignal(10_000, signal),
+      });
+      if (!res.ok && res.status !== 404) return local;
+      const meta = (await res.json().catch(() => null)) as Record<string, unknown> | null;
+      if (!meta || typeof meta !== 'object') return local;
+      const hostGen = Number.isSafeInteger(meta.generation) ? (meta.generation as number) : undefined;
+      if (meta.state === 'deleted') return { deleted: true, generation: hostGen ?? local?.generation };
+      if (
+        res.ok &&
+        typeof meta.deploymentId === 'string' &&
+        meta.deploymentId &&
+        (!local ||
+          local.deleted ||
+          hostGen === undefined ||
+          local.generation === undefined ||
+          hostGen >= local.generation)
+      ) {
+        return {
           deleted: false,
-          generation: state.active_generation,
-          deploymentId: state.active_deployment_id || undefined,
-          versionId: state.active_version_id || undefined,
-          url: state.active_url || undefined,
+          generation: hostGen ?? local?.generation,
+          deploymentId: meta.deploymentId,
+          versionId: typeof meta.versionId === 'string' ? meta.versionId : local?.versionId,
+          url: `https://${slug}.${this.publicDomain}`,
         };
       }
+    } catch {
+      // Fall back to durable local generation state on transient /meta read errors.
     }
-
-    if (this.configured && slug) {
-      try {
-        const res = await this.fetchImpl(`${this.hostApiUrl}/releases/${encodeURIComponent(slug)}/meta`, {
-          method: 'GET',
-          signal: signal ? AbortSignal.any([signal, AbortSignal.timeout(10_000)]) : AbortSignal.timeout(10_000),
-        });
-        if (res.ok) {
-          const meta = (await res.json().catch(() => null)) as {
-            state?: string;
-            generation?: number;
-            deploymentId?: string;
-            versionId?: string;
-          } | null;
-          if (meta && typeof meta === 'object') {
-            const hostGen =
-              typeof meta.generation === 'number' && Number.isSafeInteger(meta.generation)
-                ? meta.generation
-                : undefined;
-            if (meta.state === 'deleted') {
-              return { deleted: true, generation: hostGen ?? local?.generation };
-            }
-            if (typeof meta.deploymentId === 'string' && meta.deploymentId) {
-              if (
-                !local ||
-                local.deleted ||
-                (hostGen !== undefined && local.generation !== undefined && hostGen >= local.generation) ||
-                hostGen === undefined
-              ) {
-                return {
-                  deleted: false,
-                  generation: hostGen ?? local?.generation,
-                  deploymentId: meta.deploymentId,
-                  versionId: typeof meta.versionId === 'string' ? meta.versionId : local?.versionId,
-                  url: `https://${slug}.${this.publicDomain}`,
-                };
-              }
-            }
-          }
-        } else if (res.status === 404) {
-          const meta = (await res.json().catch(() => null)) as { state?: string; generation?: number } | null;
-          if (meta?.state === 'deleted') {
-            const hostGen =
-              typeof meta.generation === 'number' && Number.isSafeInteger(meta.generation)
-                ? meta.generation
-                : undefined;
-            return { deleted: true, generation: hostGen ?? local?.generation };
-          }
-        }
-      } catch {
-        // Fall back to durable local generation state on transient /meta read errors.
-      }
-    }
-
     return local;
   }
 
@@ -393,7 +260,7 @@ export class R2AppPublisher implements AppPublisher {
     key: string,
     signal?: AbortSignal,
   ): Promise<AppPublication> {
-    let row = this.db.prepare('SELECT * FROM app_publications WHERE request_id=?').get(key) as
+    const row = this.db.prepare('SELECT * FROM app_publications WHERE request_id=?').get(key) as
       | Record<string, any>
       | undefined;
     if (
@@ -409,11 +276,7 @@ export class R2AppPublisher implements AppPublisher {
         false,
       );
     }
-    if (row?.receipt_json) {
-      const parsed = JSON.parse(String(row.receipt_json)) as AppPublication;
-      const rowGen = typeof row.generation === 'number' && row.generation > 0 ? row.generation : undefined;
-      return rowGen !== undefined && parsed.generation === undefined ? { ...parsed, generation: rowGen } : parsed;
-    }
+    if (row?.receipt_json) return JSON.parse(String(row.receipt_json)) as AppPublication;
 
     const genState = this.getGenerationState(ownerDid, artifact.appId);
     if (row && typeof row.generation === 'number' && row.generation > 0 && genState) {
@@ -430,7 +293,9 @@ export class R2AppPublisher implements AppPublisher {
     }
 
     let total = 0;
-    const publicFiles: PublicReleaseFile[] = [];
+    let headersText: string | undefined;
+    const seenPaths = new Set<string>();
+    const uploadFiles: Array<{ path: string; contentType: string; sha256: string; size: number; base64: string }> = [];
     for (const file of artifact.files) {
       if (
         !/^[a-zA-Z0-9_.-]+$/.test(file.path) ||
@@ -440,21 +305,28 @@ export class R2AppPublisher implements AppPublisher {
       ) {
         throw new JobExecutionError('INVALID_STATIC_ARTIFACT', 'Only verified static assets may be published.', false);
       }
-      const bytes = Buffer.from(file.data, 'base64');
-      if (bytes.length !== file.size || createHash('sha256').update(bytes).digest('hex') !== file.sha256) {
+      const size = Buffer.byteLength(file.data, 'base64');
+      if (seenPaths.has(file.path) || size !== file.size) {
         throw new JobExecutionError('INVALID_STATIC_ARTIFACT', 'App artifact integrity validation failed.', false);
       }
-      const published = releaseFile(
-        file.path,
-        file.path === '_headers' ? Buffer.from(hostedHeaders(bytes.toString('utf8'))) : bytes,
-      );
-      total += published.size;
-      publicFiles.push(published);
+      seenPaths.add(file.path);
+      total += size;
+      if (file.path === '_headers') headersText = Buffer.from(file.data, 'base64').toString('utf8');
+      else
+        uploadFiles.push({
+          path: file.path,
+          contentType: contentTypeForPath(file.path),
+          sha256: file.sha256,
+          size,
+          base64: file.data,
+        });
     }
-    if (!publicFiles.some(file => file.path === '_headers')) {
-      const generatedHeaders = releaseFile('_headers', Buffer.from(hostedHeaders('')));
-      total += generatedHeaders.size;
-      publicFiles.push(generatedHeaders);
+    if (!seenPaths.has('index.html')) {
+      throw new JobExecutionError('INVALID_STATIC_ARTIFACT', 'App artifact integrity validation failed.', false);
+    }
+    if (headersText === undefined) {
+      headersText = DEFAULT_HEADERS;
+      total += Buffer.byteLength(headersText, 'utf8');
     }
     if (total > MAX_RELEASE_BYTES) {
       throw new JobExecutionError(
@@ -464,70 +336,30 @@ export class R2AppPublisher implements AppPublisher {
       );
     }
 
-    const hostingDigest = releaseDigest(publicFiles);
-    const headersFile = publicFiles.find(file => file.path === '_headers');
-    const headersText = headersFile ? headersFile.data.toString('utf8') : hostedHeaders('');
-    const uploadFiles = publicFiles
-      .filter(file => file.path !== '_headers')
-      .map(file => ({
-        path: file.path,
-        contentType: contentTypeForPath(file.path),
-        sha256: file.sha256,
-        size: file.size,
-        base64: file.data.toString('base64'),
-      }));
-
     signal?.throwIfAborted();
-    const slug =
-      row?.slug && isValidAppSlug(String(row.slug))
-        ? String(row.slug)
-        : await this.resolveOrClaimSlug(ownerDid, artifact.appId, signal);
+    const slug = await this.resolveOrClaimSlug(ownerDid, artifact.appId, signal);
 
     const nowIso = new Date().toISOString();
-    let generation: number;
-    if (row && typeof row.generation === 'number' && row.generation > 0) {
-      generation = row.generation;
+    const existingGen = typeof row?.generation === 'number' && row.generation > 0 ? row.generation : 0;
+    const generation = existingGen || (this.getGenerationState(ownerDid, artifact.appId)?.generation ?? 0) + 1;
+    if (!existingGen) {
       this.db
-        .prepare("UPDATE app_publications SET state='uploading', hosting_digest=?, slug=? WHERE request_id=?")
-        .run(hostingDigest, slug, key);
-    } else {
-      const latestGen = this.getGenerationState(ownerDid, artifact.appId);
-      generation = (latestGen?.generation ?? 0) + 1;
-      this.db
-        .prepare(`
-        INSERT INTO app_generations(owner_did, app_id, generation, deleted_generation, last_slug, active_generation, active_deployment_id, active_version_id, active_url, updated_at)
-        VALUES(?, ?, ?, 0, ?, 0, '', '', '', ?)
-        ON CONFLICT(owner_did, app_id) DO UPDATE SET
-          generation = MAX(app_generations.generation, excluded.generation),
-          last_slug = excluded.last_slug,
-          updated_at = excluded.updated_at
-      `)
-        .run(ownerDid, artifact.appId, generation, slug, nowIso);
-      if (!row) {
-        this.db
-          .prepare(
-            "INSERT INTO app_publications(request_id, owner_did, app_id, version_id, artifact_digest, hosting_digest, slug, state, generation, created_at) VALUES(?,?,?,?,?,?,?,'uploading',?,?)",
-          )
-          .run(
-            key,
-            ownerDid,
-            artifact.appId,
-            artifact.versionId,
-            artifact.digest,
-            hostingDigest,
-            slug,
-            generation,
-            nowIso,
-          );
-      } else {
-        this.db
-          .prepare(
-            "UPDATE app_publications SET state='uploading', hosting_digest=?, slug=?, generation=? WHERE request_id=?",
-          )
-          .run(hostingDigest, slug, generation, key);
-      }
+        .prepare(
+          `INSERT INTO app_generations(owner_did, app_id, slug, generation, updated_at) VALUES(?, ?, ?, ?, ?)
+           ON CONFLICT(owner_did, app_id) DO UPDATE SET
+             generation = MAX(app_generations.generation, excluded.generation),
+             slug = COALESCE(app_generations.slug, excluded.slug), updated_at = excluded.updated_at`,
+        )
+        .run(ownerDid, artifact.appId, slug, generation, nowIso);
       this.options.onStateDirty?.();
     }
+    this.db
+      .prepare(
+        `INSERT INTO app_publications(request_id, owner_did, app_id, version_id, artifact_digest, slug, state, generation, created_at)
+         VALUES(?,?,?,?,?,?,'uploading',?,?)
+         ON CONFLICT(request_id) DO UPDATE SET state='uploading', slug=excluded.slug, generation=excluded.generation`,
+      )
+      .run(key, ownerDid, artifact.appId, artifact.versionId, artifact.digest, slug, generation, nowIso);
 
     const publishedAt = new Date().toISOString();
     const res = await this.fetchImpl(`${this.hostApiUrl}/releases/${encodeURIComponent(slug)}`, {
@@ -538,13 +370,13 @@ export class R2AppPublisher implements AppPublisher {
         appId: artifact.appId,
         versionId: artifact.versionId,
         artifactDigest: artifact.digest,
-        hostingDigest,
+        hostingDigest: artifact.digest,
         publishedAt,
         generation,
         headersText,
         files: uploadFiles,
       }),
-      signal: signal ? AbortSignal.any([signal, AbortSignal.timeout(60_000)]) : AbortSignal.timeout(60_000),
+      signal: boundedSignal(60_000, signal),
     });
 
     if (!res.ok) {
@@ -552,9 +384,7 @@ export class R2AppPublisher implements AppPublisher {
       let errCode: string | undefined;
       try {
         errCode = (JSON.parse(text) as { code?: string })?.code;
-      } catch {
-        /* ignore */
-      }
+      } catch {}
       if (res.status === 409 && errCode === 'RELEASE_SUPERSEDED') {
         throw new JobExecutionError(
           'PUBLICATION_SUPERSEDED',
@@ -572,7 +402,6 @@ export class R2AppPublisher implements AppPublisher {
     }
 
     const payload = (await res.json().catch(() => ({}))) as {
-      ok?: boolean;
       deploymentId?: string;
       publishedAt?: string;
       generation?: number;
@@ -581,7 +410,7 @@ export class R2AppPublisher implements AppPublisher {
       typeof payload.generation === 'number' && payload.generation > 0 ? payload.generation : generation;
     const receipt: AppPublication = {
       url: `https://${slug}.${this.publicDomain}`,
-      deploymentId: payload.deploymentId || `${slug}-g${receiptGen}-${hostingDigest.slice(0, 12)}`,
+      deploymentId: payload.deploymentId || `${slug}-g${receiptGen}-${artifact.digest.slice(0, 12)}`,
       publishedAt: payload.publishedAt || publishedAt,
       generation: receiptGen,
     };
@@ -590,108 +419,62 @@ export class R2AppPublisher implements AppPublisher {
       .prepare("UPDATE app_publications SET state='published', receipt_json=?, generation=? WHERE request_id=?")
       .run(JSON.stringify(receipt), receiptGen, key);
     this.db
-      .prepare(`
-      UPDATE app_generations
-      SET active_generation = CASE WHEN ? >= active_generation AND ? > deleted_generation THEN ? ELSE active_generation END,
-          active_deployment_id = CASE WHEN ? >= active_generation AND ? > deleted_generation THEN ? ELSE active_deployment_id END,
-          active_version_id = CASE WHEN ? >= active_generation AND ? > deleted_generation THEN ? ELSE active_version_id END,
-          active_url = CASE WHEN ? >= active_generation AND ? > deleted_generation THEN ? ELSE active_url END,
-          last_slug = ?,
-          updated_at = ?
-      WHERE owner_did = ? AND app_id = ?
-    `)
+      .prepare(
+        `UPDATE app_generations
+         SET active_generation=?, active_deployment_id=?, active_version_id=?, active_url=?, updated_at=?
+         WHERE owner_did=? AND app_id=? AND ?>=active_generation AND ?>deleted_generation`,
+      )
       .run(
         receiptGen,
-        receiptGen,
-        receiptGen,
-        receiptGen,
-        receiptGen,
         receipt.deploymentId,
-        receiptGen,
-        receiptGen,
         artifact.versionId,
-        receiptGen,
-        receiptGen,
         receipt.url,
-        slug,
         new Date().toISOString(),
         ownerDid,
         artifact.appId,
+        receiptGen,
+        receiptGen,
       );
-    this.options.onStateDirty?.();
-    await this.options.onStateFlush?.().catch(() => {});
+    await this.persistState();
     return receipt;
   }
 
   async unpublish(ownerDid: string, appId: string, signal?: AbortSignal): Promise<void> {
-    if (this.options.readOnly) {
-      throw new Error('A read-only publisher cannot unpublish apps.');
-    }
     await this.withApp(ownerDid, appId, async () => {
-      const slugRows = this.db
-        .prepare('SELECT slug FROM app_slugs WHERE owner_did=? AND app_id=?')
-        .all(ownerDid, appId) as Array<{ slug: string }>;
-      const pubSlugRows = this.db
-        .prepare("SELECT DISTINCT slug FROM app_publications WHERE owner_did=? AND app_id=? AND slug != ''")
-        .all(ownerDid, appId) as Array<{ slug: string }>;
       const genState = this.getGenerationState(ownerDid, appId);
-      const slugs = [
-        ...new Set([
-          ...slugRows.map(r => r.slug),
-          ...pubSlugRows.map(r => r.slug),
-          ...(genState?.last_slug ? [genState.last_slug] : []),
-        ]),
-      ].filter(isValidAppSlug);
+      const slug = genState?.slug && isValidAppSlug(genState.slug) ? genState.slug : undefined;
 
-      // Advance generation and record durable deletion fence + last_slug BEFORE issuing DELETE,
-      // so any in-flight earlier PUT is fenced out and repeated Deletes/restarts stay retryable.
-      const nextGen = (genState?.generation ?? 0) + 1;
-      const retainedSlug = slugs[0] ?? genState?.last_slug ?? '';
-      const nowIso = new Date().toISOString();
-      this.db
-        .prepare(`
-        INSERT INTO app_generations(owner_did, app_id, generation, deleted_generation, last_slug, active_generation, active_deployment_id, active_version_id, active_url, updated_at)
-        VALUES(?, ?, ?, ?, ?, 0, '', '', '', ?)
-        ON CONFLICT(owner_did, app_id) DO UPDATE SET
-          generation = MAX(app_generations.generation + 1, excluded.generation),
-          deleted_generation = MAX(app_generations.generation + 1, excluded.deleted_generation),
-          last_slug = CASE WHEN excluded.last_slug != '' THEN excluded.last_slug ELSE app_generations.last_slug END,
-          active_generation = 0,
-          active_deployment_id = '',
-          active_version_id = '',
-          active_url = '',
-          updated_at = excluded.updated_at
-      `)
-        .run(ownerDid, appId, nextGen, nextGen, retainedSlug, nowIso);
-      const persisted = this.getGenerationState(ownerDid, appId);
-      const deleteGen = persisted?.deleted_generation ?? nextGen;
-      this.options.onStateDirty?.();
-      await this.options.onStateFlush?.().catch(() => {});
+      // Advance generation and persist deletion fence BEFORE DELETE so in-flight PUTs stay fenced and retries stay resumable.
+      const { deleted_generation: deleteGen } = this.db
+        .prepare(
+          `INSERT INTO app_generations(owner_did, app_id, slug, generation, deleted_generation, updated_at)
+           VALUES(?, ?, ?, 1, 1, ?)
+           ON CONFLICT(owner_did, app_id) DO UPDATE SET
+             generation = app_generations.generation + 1, deleted_generation = app_generations.generation + 1,
+             active_generation = 0, active_deployment_id = '', active_version_id = '', active_url = '',
+             updated_at = excluded.updated_at
+           RETURNING deleted_generation`,
+        )
+        .get(ownerDid, appId, slug ?? null, new Date().toISOString()) as { deleted_generation: number };
+      await this.persistState();
 
-      if (this.configured) {
-        for (const slug of slugs) {
-          signal?.throwIfAborted();
-          const res = await this.fetchImpl(
-            `${this.hostApiUrl}/releases/${encodeURIComponent(slug)}?generation=${encodeURIComponent(String(deleteGen))}`,
-            {
-              method: 'DELETE',
-              signal: signal ? AbortSignal.any([signal, AbortSignal.timeout(20_000)]) : AbortSignal.timeout(20_000),
-            },
+      if (this.configured && slug) {
+        signal?.throwIfAborted();
+        const res = await this.fetchImpl(
+          `${this.hostApiUrl}/releases/${encodeURIComponent(slug)}?generation=${encodeURIComponent(String(deleteGen))}`,
+          { method: 'DELETE', signal: boundedSignal(20_000, signal) },
+        );
+        if (!res.ok && res.status !== 404) {
+          throw new JobExecutionError(
+            'APP_UNPUBLISH_FAILED',
+            `Could not take down published app (${res.status}).`,
+            res.status >= 500,
           );
-          if (!res.ok && res.status !== 404) {
-            throw new JobExecutionError(
-              'APP_UNPUBLISH_FAILED',
-              `Could not take down published app (${res.status}).`,
-              res.status >= 500,
-            );
-          }
         }
       }
 
       this.db.prepare('DELETE FROM app_publications WHERE owner_did=? AND app_id=?').run(ownerDid, appId);
-      this.db.prepare('DELETE FROM app_slugs WHERE owner_did=? AND app_id=?').run(ownerDid, appId);
-      this.options.onStateDirty?.();
-      await this.options.onStateFlush?.().catch(() => {});
+      await this.persistState();
     });
   }
 

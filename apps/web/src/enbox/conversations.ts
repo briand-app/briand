@@ -1,7 +1,7 @@
 import type { Enbox } from '@enbox/browser';
 import { attachmentRecordIds } from '@briand/shared/attachments';
 import type { JsonData, RecordType } from '@briand/shared/briand-protocol';
-import { reassembleTraceChunks, type AnyTraceRecord, type FeedbackRecord } from '@briand/shared/traces';
+import type { AnyTraceRecord, FeedbackRecord } from '@briand/shared/traces';
 import type { Conversation, Message, Run } from '../api';
 import type { ConversationCrdtStore } from '../conversation-crdt';
 import { mapWithConcurrency } from '../dwn-client-pacing';
@@ -204,17 +204,22 @@ export async function deleteConversationMessages(
   }
 }
 
+const byTraceOrder = (a: Record<string, unknown>, b: Record<string, unknown>) =>
+  String(a.createdAt ?? '').localeCompare(String(b.createdAt ?? '')) ||
+  String(a.id ?? a.traceId ?? '').localeCompare(String(b.id ?? b.traceId ?? ''));
+
 export async function listConversationRuns(
   ctx: ConversationsContext,
   conversationId: string,
   owner?: string,
 ): Promise<Run[]> {
-  const rows = (await ctx.list('trace', owner)).filter(item => item.conversationId === conversationId);
-  return reassembleTraceChunks(rows) as unknown as Run[];
+  return (await ctx.list('trace', owner))
+    .filter(item => item.conversationId === conversationId)
+    .sort(byTraceOrder) as unknown as Run[];
 }
 
 export async function listAllTraces(ctx: ConversationsContext, owner?: string): Promise<AnyTraceRecord[]> {
-  return reassembleTraceChunks(await ctx.list('trace', owner));
+  return (await ctx.list('trace', owner)).sort(byTraceOrder) as unknown as AnyTraceRecord[];
 }
 
 export async function listConversationFeedbacks(

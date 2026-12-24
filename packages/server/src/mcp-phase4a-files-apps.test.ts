@@ -210,7 +210,6 @@ test('Plan 18 & Plan 20: single-query app_list (zero N+1), additive/breaking/unk
               .digest('hex'),
             paths: ['item'],
             permissions: ['read'],
-            schemaSnapshot: { definition: baseBundle.definition as any, schemas: baseBundle.schemas as any },
           },
         ],
         dataSources: [],
@@ -221,10 +220,6 @@ test('Plan 18 & Plan 20: single-query app_list (zero N+1), additive/breaking/unk
       createdByGeneration: entry.grantGeneration,
     };
 
-    const breakingPrevSchema = {
-      ...baseBundle.schemas[baseCustomSchemaUri],
-      properties: { title: { type: 'string' }, count: { type: 'string' } },
-    };
     const appBeta: PersonalApp = {
       schemaVersion: 1,
       appId: 'app-beta-1234567',
@@ -244,10 +239,6 @@ test('Plan 18 & Plan 20: single-query app_list (zero N+1), additive/breaking/unk
             fingerprint: 'older-breaking-fp',
             paths: ['item'],
             permissions: ['read'],
-            schemaSnapshot: {
-              definition: baseBundle.definition as any,
-              schemas: { [baseCustomSchemaUri]: breakingPrevSchema as any },
-            },
           },
         ],
         dataSources: [

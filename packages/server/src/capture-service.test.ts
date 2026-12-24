@@ -8,7 +8,7 @@ import { internalWorkspaceBundle, WORKSPACE_PROTOCOL_URI } from '@briand/shared/
 import { CaptureService, isExcerptSupported, parseGeneratedJson, type CaptureInput } from './capture/index.js';
 import { validateRecordReferences } from './capture/links.js';
 import { MemorySemanticIndex } from './memory-embeddings.js';
-import { isExplicitUpdateRequest } from './record-requests.js';
+import { isExplicitUpdateRequest } from './chat/intent.js';
 import type {
   BackgroundDataOperation,
   BackgroundDataRecord,

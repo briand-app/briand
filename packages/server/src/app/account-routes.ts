@@ -155,17 +155,15 @@ export function mountCoreApiRoutes(
           outputTokens: row.outputTokens,
         })),
       },
-      entries: page.entries
-        .filter(row => !row.duplicateOf)
-        .map(row => ({
-          id: row.id,
-          accountId: row.accountId,
-          startedAt: row.startedAt,
-          actualModel: row.actualModel,
-          requestedModel: row.requestedModel,
-          inputTokens: row.inputTokens,
-          outputTokens: row.outputTokens,
-        })),
+      entries: page.entries.map(row => ({
+        id: row.id,
+        accountId: row.accountId,
+        startedAt: row.startedAt,
+        actualModel: row.actualModel,
+        requestedModel: row.requestedModel,
+        inputTokens: row.inputTokens,
+        outputTokens: row.outputTokens,
+      })),
       nextCursor: page.nextCursor,
     });
   });

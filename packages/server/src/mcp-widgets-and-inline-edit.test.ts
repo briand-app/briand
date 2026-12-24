@@ -9,9 +9,9 @@ import {
   RECORDS_CARD_URI,
   SAVE_CARD_URI,
   UI_CARD_TOOLS,
-  createDefaultLocalConnectorEntry,
 } from './mcp/server/index.js';
 import { InMemoryMcpStore } from './test-support/in-memory-mcp-store.js';
+import { createDefaultLocalConnectorEntry } from './test-support/mcp-http-harness.js';
 import { extractWidgetScript, MCP_APP_MIME_TYPE } from './mcp/mcp-app-shell.js';
 import { resultText } from './mcp/presentation.js';
 import { MEMORY_CARD_HTML } from './mcp/memory-card.js';

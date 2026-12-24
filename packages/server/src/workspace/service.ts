@@ -97,7 +97,6 @@ export class BackgroundWorkspace {
       : undefined;
     this.capture = new CaptureService({
       ...options,
-      inference: this.inference,
       data: (owner, request, context) => this.data(owner, request, context),
       onListingChange: (owner, _module, path) =>
         this.listingChanges.emit(owner, path === 'app' ? 'apps' : path === 'review' ? 'reviews' : 'receipts'),

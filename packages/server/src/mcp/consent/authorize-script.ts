@@ -18,6 +18,7 @@ export function renderOAuthAuthorizeScript(params: {
 }): string {
   return `<script nonce="${params.safeNonce}">
     (function() {
+      var $ = function(id) { return document.getElementById(id); };
       var txId = ${safeInlineJson(params.transactionId)};
       var consentCsrf = ${safeInlineJson(params.consentCsrf ?? '')};
       var appName = ${safeInlineJson(params.displayName)};
@@ -30,44 +31,35 @@ export function renderOAuthAuthorizeScript(params: {
       var readOnlyScopes = ${safeInlineJson([...READ_ONLY_CONSENT_OAUTH_SCOPES])};
       var summaryConfig = ${safeInlineJson(ACCESS_SUMMARY_CONFIG)};
       var isUpgradePage = ${params.isUpgrade ? 'true' : 'false'};
-      var actionCard = document.getElementById('action-card');
-      var openBtn = document.getElementById('open-wallet-btn');
-      var reopenBtn = document.getElementById('reopen-wallet-btn');
-      var reopenPopupBtn = document.getElementById('reopen-popup-btn');
-      var symbolsPopupBtn = document.getElementById('symbols-popup-btn');
-      var copyBtn = document.getElementById('copy-wallet-btn');
-      var copyPopupFallbackBtn = document.getElementById('copy-popup-fallback-btn');
-      var copyFallbackBtn = document.getElementById('copy-wallet-fallback-btn');
-      var popupStatusEl = document.getElementById('popup-status');
-      var popupBlockedNote = document.getElementById('popup-blocked-note');
-      var popupClosedNote = document.getElementById('popup-closed-note');
-      var statusEl = document.getElementById('wallet-status');
-      var verifiedText = document.getElementById('verified-text');
-      var terminalPill = document.getElementById('terminal-pill');
-      var terminalText = document.getElementById('terminal-text');
-      var symbolsEl = document.getElementById('verify-symbols');
-      var formEl = document.getElementById('verify-form');
-      var submitBtn = document.getElementById('connect-submit-btn');
-      var advancedEl = document.getElementById('advanced-permissions');
-      var summaryListEl = document.getElementById('access-summary-list');
-      var optInHintEl = document.getElementById('requested-optin-hint');
-      var modeBadgeEl = document.getElementById('access-mode-badge');
+      var actionCard = $('action-card');
+      var openBtn = $('open-wallet-btn');
+      var reopenBtn = $('reopen-wallet-btn');
+      var reopenPopupBtn = $('reopen-popup-btn');
+      var symbolsPopupBtn = $('symbols-popup-btn');
+      var copyBtn = $('copy-wallet-btn');
+      var copyPopupFallbackBtn = $('copy-popup-fallback-btn');
+      var copyFallbackBtn = $('copy-wallet-fallback-btn');
+      var popupStatusEl = $('popup-status');
+      var popupBlockedNote = $('popup-blocked-note');
+      var popupClosedNote = $('popup-closed-note');
+      var statusEl = $('wallet-status');
+      var verifiedText = $('verified-text');
+      var terminalPill = $('terminal-pill');
+      var terminalText = $('terminal-text');
+      var symbolsEl = $('verify-symbols');
+      var formEl = $('verify-form');
+      var submitBtn = $('connect-submit-btn');
+      var advancedEl = $('advanced-permissions');
+      var summaryListEl = $('access-summary-list');
+      var optInHintEl = $('requested-optin-hint');
+      var modeBadgeEl = $('access-mode-badge');
       var presetBtns = document.querySelectorAll('.preset-btn');
-      var consentEditedInput = document.getElementById('consent-edited-input');
-      var scopesEditedInput = document.getElementById('scopes-edited-input');
-      var memoryEditedInput = document.getElementById('memory-scopes-edited-input');
       var ready = ${params.approved ? 'true' : 'false'};
       var upgradePrefilled = ${params.isUpgrade ? 'true' : 'false'};
       var consentEdited = false;
       var submitted = false;
-      var popupWin = null;
-      var popupHelloTimer = null;
-      var popupClosedTimer = null;
-      var popupGraceTimer = null;
-      var popupLoaded = false;
-      var popupSettled = false;
-      var popupMsgHandler = null;
-      var popupSessionId = 0;
+      var popupWin = null, popupHelloTimer = null, popupClosedTimer = null, popupGraceTimer = null;
+      var popupLoaded = false, popupSettled = false, popupMsgHandler = null, popupSessionId = 0;
 
       var DWEB_HELLO = 'enbox-connect-hello';
       var DWEB_LOADED = 'enbox-connect-loaded';
@@ -79,6 +71,21 @@ export function renderOAuthAuthorizeScript(params: {
         if (!actionCard) return;
         actionCard.dataset.stage = stage;
         if (statusEl && stage !== 'symbols' && stage !== 'open') statusEl.hidden = true;
+      }
+
+      function setPill(el, text, cls) {
+        if (!el) return;
+        el.hidden = false;
+        el.className = cls || 'status-pill';
+        el.textContent = text;
+      }
+
+      function openCenteredPopup(url, target, extra) {
+        var w = 500, h = 700;
+        var left = Math.max(0, Math.round((window.screenX || 0) + ((window.outerWidth || window.screen.width) - w) / 2));
+        var top = Math.max(0, Math.round((window.screenY || 0) + ((window.outerHeight || window.screen.height) - h) / 2));
+        var features = 'width=' + w + ',height=' + h + ',left=' + left + ',top=' + top + (extra ? ',' + extra : '');
+        try { return window.open(url, target, features); } catch (e) { return null; }
       }
 ${buildAuthorizeConsentScriptBlock()}
 ${buildAuthorizePopupScriptBlock()}
@@ -103,11 +110,7 @@ ${buildAuthorizePopupScriptBlock()}
           symbolsEl.appendChild(li);
         }
         setStage('symbols');
-        if (statusEl && !ready) {
-          statusEl.hidden = false;
-          statusEl.className = 'status-pill';
-          statusEl.textContent = 'Waiting for approval in Enbox Wallet…';
-        }
+        if (!ready) setPill(statusEl, 'Waiting for approval in Enbox Wallet…');
       }
 
       function showTerminal(title, message) {
@@ -131,30 +134,16 @@ ${buildAuthorizePopupScriptBlock()}
 
       function openRelayPopup(ev) {
         if (!walletUri) return;
-        if (statusEl && !ready) {
-          statusEl.hidden = false;
-          statusEl.className = 'status-pill';
-          statusEl.textContent = 'Waiting for Enbox Wallet…';
-        }
-        try {
-          var w = 500, h = 700;
-          var left = Math.max(0, Math.round((window.screenX || 0) + ((window.outerWidth || window.screen.width) - w) / 2));
-          var top = Math.max(0, Math.round((window.screenY || 0) + ((window.outerHeight || window.screen.height) - h) / 2));
-          var popup = window.open(walletUri, 'enbox_wallet_oauth', 'width=' + w + ',height=' + h + ',left=' + left + ',top=' + top);
-          if (popup) ev.preventDefault();
-        } catch (e) {}
+        if (!ready) setPill(statusEl, 'Waiting for Enbox Wallet…');
+        if (openCenteredPopup(walletUri, 'enbox_wallet_oauth')) ev.preventDefault();
       }
 
       function copyWalletLink(btn, idleText) {
         if (!walletUri || !btn) return;
+        var targetStatus = (actionCard && actionCard.dataset.stage === 'popup' && popupStatusEl) ? popupStatusEl : statusEl;
         function markCopied() {
           btn.textContent = 'Copied link';
-          var targetStatus = (actionCard && actionCard.dataset.stage === 'popup' && popupStatusEl) ? popupStatusEl : statusEl;
-          if (targetStatus && !ready) {
-            targetStatus.hidden = false;
-            targetStatus.className = 'status-pill';
-            targetStatus.textContent = 'Open the link in your wallet browser to continue…';
-          }
+          if (!ready) setPill(targetStatus, 'Open the link in your wallet browser to continue…');
           setTimeout(function() { btn.textContent = idleText; }, 2200);
         }
         function fallbackCopy() {
@@ -168,17 +157,9 @@ ${buildAuthorizePopupScriptBlock()}
             ta.select();
             var ok = document.execCommand && document.execCommand('copy');
             document.body.removeChild(ta);
-            if (ok) {
-              markCopied();
-              return;
-            }
+            if (ok) { markCopied(); return; }
           } catch (e) {}
-          var targetStatus = (actionCard && actionCard.dataset.stage === 'popup' && popupStatusEl) ? popupStatusEl : statusEl;
-          if (targetStatus && !ready) {
-            targetStatus.hidden = false;
-            targetStatus.className = 'status-pill is-denied';
-            targetStatus.textContent = 'Could not copy automatically — right-click the wallet link to copy it.';
-          }
+          if (!ready) setPill(targetStatus, 'Could not copy automatically — right-click the wallet link to copy it.', 'status-pill is-denied');
         }
         if (navigator.clipboard && navigator.clipboard.writeText) {
           navigator.clipboard.writeText(walletUri).then(markCopied).catch(fallbackCopy);
@@ -187,31 +168,26 @@ ${buildAuthorizePopupScriptBlock()}
         }
       }
 
-      if (openBtn) {
-        if (popupWalletUrl) openBtn.addEventListener('click', startSameBrowserPopup);
-        else openBtn.addEventListener('click', openRelayPopup);
-      }
+      if (openBtn) openBtn.addEventListener('click', popupWalletUrl ? startSameBrowserPopup : openRelayPopup);
       if (reopenPopupBtn) reopenPopupBtn.addEventListener('click', startSameBrowserPopup);
       if (symbolsPopupBtn) symbolsPopupBtn.addEventListener('click', startSameBrowserPopup);
       if (reopenBtn) reopenBtn.addEventListener('click', openRelayPopup);
-      if (copyBtn) copyBtn.addEventListener('click', function() { copyWalletLink(copyBtn, 'Copy wallet link'); });
-      if (copyPopupFallbackBtn) copyPopupFallbackBtn.addEventListener('click', function() { copyWalletLink(copyPopupFallbackBtn, 'Copy wallet link'); });
-      if (copyFallbackBtn) copyFallbackBtn.addEventListener('click', function() { copyWalletLink(copyFallbackBtn, 'Copy link'); });
+      var copyPairs = [[copyBtn, 'Copy wallet link'], [copyPopupFallbackBtn, 'Copy wallet link'], [copyFallbackBtn, 'Copy link']];
+      for (var ci = 0; ci < copyPairs.length; ci++) {
+        (function(b, lbl) { if (b) b.addEventListener('click', function() { copyWalletLink(b, lbl); }); })(copyPairs[ci][0], copyPairs[ci][1]);
+      }
 
       if (formEl) {
         formEl.addEventListener('submit', function() {
           submitted = true;
-          if (submitBtn) {
-            submitBtn.disabled = true;
-            submitBtn.textContent = 'Connecting…';
-          }
+          if (submitBtn) { submitBtn.disabled = true; submitBtn.textContent = 'Connecting…'; }
         });
       }
 
       window.addEventListener('pagehide', function() { cleanupPopup(false); });
 
-      var pollTimer = null;
-      var pollInFlight = false;
+      var pollTimer = null, pollInFlight = false;
+      function stopPoll() { if (pollTimer) { clearInterval(pollTimer); pollTimer = null; } }
       function pollStatusOnce() {
         if (ready || pollInFlight) return;
         pollInFlight = true;
@@ -224,44 +200,34 @@ ${buildAuthorizePopupScriptBlock()}
             }
             if (data.has_wallet_response && !ready) {
               ready = true;
-              if (pollTimer) { clearInterval(pollTimer); pollTimer = null; }
+              stopPoll();
               cleanupPopup(false);
               setStage('verified');
               if (data.is_upgrade && Array.isArray(data.prefill_scopes) && !upgradePrefilled && !consentEdited) {
-                var changed = applyUpgradePrefill(data.prefill_scopes, data.existing_memory_scopes);
-                if (changed) {
+                if (applyUpgradePrefill(data.prefill_scopes, data.existing_memory_scopes)) {
                   if (advancedEl) advancedEl.open = true;
-                  if (verifiedText) {
-                    verifiedText.textContent = 'Review the updated permissions above, then continue to ' + appName + '.';
-                  }
-                  if (submitBtn) {
-                    submitBtn.hidden = false;
-                    submitBtn.disabled = false;
-                  }
+                  if (verifiedText) verifiedText.textContent = 'Review the updated permissions above, then continue to ' + appName + '.';
+                  if (submitBtn) { submitBtn.hidden = false; submitBtn.disabled = false; }
                   return;
                 }
               }
-              if (verifiedText) {
-                verifiedText.textContent = 'Approved in Enbox Wallet — connecting to ' + appName + '…';
-              }
+              if (verifiedText) verifiedText.textContent = 'Approved in Enbox Wallet — connecting to ' + appName + '…';
               submitCompletion();
             } else if (data.status === 'cancelled' || data.status === 'failed') {
-              if (pollTimer) { clearInterval(pollTimer); pollTimer = null; }
+              stopPoll();
               showTerminal('Request cancelled', 'Cancelled in Enbox Wallet. Close this tab and try again from ' + appName + '.');
             } else if (data.status === 'expired' || data.status === 'exhausted') {
-              if (pollTimer) { clearInterval(pollTimer); pollTimer = null; }
+              stopPoll();
               showTerminal('Request expired', 'This sign-in link expired. Close this tab and start again from ' + appName + '.');
             } else if (data.status === 'completed') {
-              if (pollTimer) { clearInterval(pollTimer); pollTimer = null; }
+              stopPoll();
             }
           })
           .catch(function() {})
           .finally(function() { pollInFlight = false; });
       }
 
-      if (!ready) {
-        pollTimer = setInterval(pollStatusOnce, 1200);
-      }
+      if (!ready) pollTimer = setInterval(pollStatusOnce, 1200);
     })();
   </script>`;
 }

@@ -1,5 +1,6 @@
+import { isRecord } from '@briand/shared/record-schema';
 import { EntitlementError } from './entitlement-ledger.js';
-import { abortable } from './openrouter-http.js';
+import { boundedStream, postOpenRouter } from './openrouter-http.js';
 import { expandProtectedSecrets, redactProtectedSecrets } from './policy.js';
 
 export const DEFAULT_TTS_MODEL = 'mistralai/voxtral-mini-tts-3-0';
@@ -54,57 +55,21 @@ const VOXTRAL_VOICES: readonly SpeechVoiceOption[] = [
   { id: 'fr_marie_neutral', label: 'Marie', tone: 'Natural', accent: 'FR' },
 ];
 
-const KOKORO_VOICES: readonly SpeechVoiceOption[] = [
-  { id: 'af_heart', label: 'Heart', tone: 'Warm, expressive', accent: 'US' },
-  { id: 'af_bella', label: 'Bella', tone: 'Friendly', accent: 'US' },
-  { id: 'af_sky', label: 'Sky', tone: 'Light, clear', accent: 'US' },
-  { id: 'am_michael', label: 'Michael', tone: 'Calm, steady', accent: 'US' },
-  { id: 'bf_emma', label: 'Emma', tone: 'Crisp', accent: 'UK' },
-  { id: 'bm_george', label: 'George', tone: 'Measured', accent: 'UK' },
-];
-
-const ORPHEUS_VOICES: readonly SpeechVoiceOption[] = [
-  { id: 'tara', label: 'Tara', tone: 'Conversational', accent: 'US' },
-  { id: 'leo', label: 'Leo', tone: 'Warm', accent: 'US' },
-  { id: 'mia', label: 'Mia', tone: 'Bright', accent: 'US' },
-  { id: 'dan', label: 'Dan', tone: 'Steady', accent: 'US' },
-];
-
-const isObject = (value: unknown): value is Record<string, unknown> =>
-  !!value && typeof value === 'object' && !Array.isArray(value);
-
-export function modelSupportsSpeed(model: string): boolean {
-  const lower = model.toLowerCase();
-  return lower.includes('kokoro') || lower.includes('orpheus') || lower.includes('csm') || lower.includes('gpt-4o');
-}
-
 export function resolveTtsVoiceCatalog(
   model: string,
   configuredDefaultVoice?: string,
 ): { voices: readonly SpeechVoiceOption[]; defaultVoice: string; enforceCatalog: boolean } {
-  const lower = model.toLowerCase();
   const customDefault = configuredDefaultVoice?.trim();
-  const base: readonly SpeechVoiceOption[] | undefined = lower.includes('voxtral')
-    ? VOXTRAL_VOICES
-    : lower.includes('kokoro')
-      ? KOKORO_VOICES
-      : lower.includes('orpheus')
-        ? ORPHEUS_VOICES
-        : undefined;
-
-  if (base) {
-    if (customDefault && VOICE_ID_PATTERN.test(customDefault)) {
-      const hasPreset = base.some(v => v.id === customDefault);
-      return {
-        voices: hasPreset ? base : [{ id: customDefault, label: customDefault }, ...base],
-        defaultVoice: customDefault,
-        enforceCatalog: true,
-      };
-    }
-    return { voices: base, defaultVoice: base[0].id, enforceCatalog: true };
+  const validCustom = customDefault && VOICE_ID_PATTERN.test(customDefault) ? customDefault : undefined;
+  if (model.toLowerCase().includes('voxtral')) {
+    const defaultVoice = validCustom ?? VOXTRAL_VOICES[0].id;
+    const voices =
+      validCustom && !VOXTRAL_VOICES.some(v => v.id === validCustom)
+        ? [{ id: validCustom, label: validCustom }, ...VOXTRAL_VOICES]
+        : VOXTRAL_VOICES;
+    return { voices, defaultVoice, enforceCatalog: true };
   }
-
-  const fallbackVoice = customDefault && VOICE_ID_PATTERN.test(customDefault) ? customDefault : DEFAULT_TTS_VOICE;
+  const fallbackVoice = validCustom ?? DEFAULT_TTS_VOICE;
   return {
     voices: [{ id: fallbackVoice, label: fallbackVoice }],
     defaultVoice: fallbackVoice,
@@ -142,10 +107,11 @@ export function validateSpeechSynthesisInput(
   format: SpeechOutputFormat;
   speed?: number;
 } {
-  if (!isObject(input) || Object.keys(input).some(key => !['text', 'voice', 'format', 'speed'].includes(key))) {
-    throw new SpeechSynthesisError('invalid-input');
-  }
-  if (typeof input.text !== 'string') {
+  if (
+    !isRecord(input) ||
+    Object.keys(input).some(key => !['text', 'voice', 'format', 'speed'].includes(key)) ||
+    typeof input.text !== 'string'
+  ) {
     throw new SpeechSynthesisError('invalid-input');
   }
   const cleaned = input.text.replace(/[\u0000-\u0008\u000b\u000c\u000e-\u001f\u007f]/g, '').trim();
@@ -167,8 +133,7 @@ export function validateSpeechSynthesisInput(
     if (typeof input.voice !== 'string') throw new SpeechSynthesisError('unsupported-voice');
     const trimmed = input.voice.trim();
     if (trimmed) {
-      if (!VOICE_ID_PATTERN.test(trimmed)) throw new SpeechSynthesisError('unsupported-voice');
-      if (options.allowedVoices && !options.allowedVoices.has(trimmed)) {
+      if (!VOICE_ID_PATTERN.test(trimmed) || (options.allowedVoices && !options.allowedVoices.has(trimmed))) {
         throw new SpeechSynthesisError('unsupported-voice');
       }
       voice = trimmed;
@@ -184,74 +149,6 @@ export function validateSpeechSynthesisInput(
   }
 
   return { text: redacted, voice, format, ...(speed !== undefined ? { speed } : {}) };
-}
-
-function boundedAudioStream(
-  source: ReadableStream<Uint8Array>,
-  signal: AbortSignal,
-  userSignal: AbortSignal,
-  maxBytes: number,
-): ReadableStream<Uint8Array> {
-  const reader = source.getReader();
-  let totalBytes = 0;
-  let closed = false;
-  const toSpeechError = (error: unknown) =>
-    error instanceof SpeechSynthesisError
-      ? error
-      : new SpeechSynthesisError(userSignal.aborted ? 'cancelled' : 'unavailable');
-  const cleanup = () => {
-    if (closed) return;
-    closed = true;
-    signal.removeEventListener('abort', onAbort);
-    void reader.cancel().catch(() => {});
-    try {
-      reader.releaseLock();
-    } catch {}
-  };
-  let streamController: ReadableStreamDefaultController<Uint8Array> | undefined;
-  const onAbort = () => {
-    try {
-      streamController?.error(toSpeechError(signal.reason));
-    } catch {}
-    cleanup();
-  };
-  signal.addEventListener('abort', onAbort, { once: true });
-
-  return new ReadableStream<Uint8Array>({
-    start(controller) {
-      streamController = controller;
-      if (signal.aborted) onAbort();
-    },
-    async pull(controller) {
-      try {
-        const part = await abortable(reader.read(), signal);
-        if (closed) return;
-        if (part.done) {
-          controller.close();
-          cleanup();
-          return;
-        }
-        totalBytes += part.value.byteLength;
-        if (totalBytes > maxBytes) {
-          const err = new SpeechSynthesisError('unavailable');
-          controller.error(err);
-          cleanup();
-          return;
-        }
-        controller.enqueue(part.value);
-      } catch (error) {
-        if (!closed) {
-          try {
-            controller.error(toSpeechError(error));
-          } catch {}
-          cleanup();
-        }
-      }
-    },
-    cancel() {
-      cleanup();
-    },
-  });
 }
 
 export interface OpenRouterSpeechSynthesizerOptions {
@@ -300,29 +197,23 @@ export class OpenRouterSpeechSynthesizer implements SpeechSynthesisProvider {
       if (!this.options.apiKey) throw new Error('No speech synthesis provider configured');
       signal.throwIfAborted();
 
-      const payload: Record<string, unknown> = {
-        model: this.model,
-        input: validated.text,
-        voice: validated.voice,
-        response_format: validated.format,
-        ...(validated.speed !== undefined && modelSupportsSpeed(this.model) ? { speed: validated.speed } : {}),
-      };
-
-      const response = await abortable(
-        (this.options.fetch ?? fetch)(this.endpoint, {
-          method: 'POST',
-          redirect: 'error',
-          signal,
-          headers: {
-            'Content-Type': 'application/json',
-            Authorization: `Bearer ${this.options.apiKey}`,
-            'X-Title': 'Briand voice assistant',
-            'x-enbox-usage-purpose': 'speech',
-          },
-          body: JSON.stringify(payload),
-        }),
+      const response = await postOpenRouter({
+        endpoint: this.endpoint,
+        apiKey: this.options.apiKey,
+        title: 'Briand voice assistant',
+        purpose: 'speech',
         signal,
-      );
+        fetch: this.options.fetch,
+        body: {
+          model: this.model,
+          input: validated.text,
+          voice: validated.voice,
+          response_format: validated.format,
+          ...(validated.speed !== undefined && !this.model.toLowerCase().includes('voxtral')
+            ? { speed: validated.speed }
+            : {}),
+        },
+      });
 
       const contentType = response.headers.get('content-type')?.split(';')[0]?.trim().toLowerCase() ?? '';
       const declaredLength = Number(response.headers.get('content-length'));
@@ -343,8 +234,12 @@ export class OpenRouterSpeechSynthesizer implements SpeechSynthesisProvider {
           : validated.format === 'pcm'
             ? 'audio/pcm'
             : 'audio/mpeg';
+      const toSpeechError = (error: unknown) =>
+        error instanceof SpeechSynthesisError
+          ? error
+          : new SpeechSynthesisError(userSignal.aborted ? 'cancelled' : 'unavailable');
       return {
-        audio: boundedAudioStream(response.body, signal, userSignal, MAX_TTS_AUDIO_BYTES),
+        audio: boundedStream(response.body, signal, MAX_TTS_AUDIO_BYTES, toSpeechError),
         contentType: fullContentType,
         model: this.model,
         voice: validated.voice,

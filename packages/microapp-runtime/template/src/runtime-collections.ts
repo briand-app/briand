@@ -5,13 +5,15 @@ import type {
   StoreCommand,
   TypedMaterializedRecord,
 } from '@enbox/browser';
-import { createParent } from './preview-records';
 import {
+  createParent,
   EMPTY_COLLECTION_STATE,
   type AppBinding,
   type AppPathDescriptor,
   type ObservedCollectionStore,
 } from './runtime-types';
+
+const GUARDED_COLLECTIONS = new WeakSet<object>();
 
 function wrapCommandGuard<Input, Output>(
   command: StoreCommand<Input, Output>,
@@ -35,7 +37,7 @@ const parentOf = (ctx: unknown): string | undefined => {
   return i > 0 ? ctx.slice(0, i) : undefined;
 };
 
-async function assertParentRecordExists(
+export async function assertParentRecordExists(
   descriptor: AppPathDescriptor,
   moduleUri: string,
   enboxGetter: () => any,
@@ -97,28 +99,26 @@ export function wrapCollectionWithPermissions<T>(
   raw: StoreCollection<T>,
   binding: AppBinding,
   descriptor: AppPathDescriptor,
-  enboxGetter: () => any,
-  moduleUri: string,
-  within?: string,
+  beforeCreate?: () => void | Promise<void>,
 ): StoreCollection<T> {
+  if (GUARDED_COLLECTIONS.has(raw)) return raw;
   const canWrite = binding.permissions.includes('write');
   const canDelete = binding.permissions.includes('delete');
-  const guardedCreate = wrapCommandGuard(raw.create, async () => {
-    if (!canWrite) throw new Error('This app has not requested write permission for this collection.');
-    await assertParentRecordExists(descriptor, moduleUri, enboxGetter, within);
-  });
-  const guardedPatch = wrapCommandGuard(raw.patch, () => {
-    if (!canWrite) throw new Error('This app has not requested write permission for this collection.');
-    if (descriptor.immutable) throw new Error('This record cannot be edited.');
-  });
-  const guardedDelete = wrapCommandGuard(raw.delete, () => {
-    if (!canDelete) throw new Error('This app has not requested delete permission for this collection.');
-  });
-  return Object.assign(Object.create(Object.getPrototypeOf(raw)), raw, {
-    create: guardedCreate,
-    patch: guardedPatch,
-    delete: guardedDelete,
-  });
+  const wrapped = Object.assign(Object.create(Object.getPrototypeOf(raw)), raw, {
+    create: wrapCommandGuard(raw.create, async () => {
+      if (!canWrite) throw new Error('This app has not requested write permission for this collection.');
+      await beforeCreate?.();
+    }),
+    patch: wrapCommandGuard(raw.patch, () => {
+      if (!canWrite) throw new Error('This app has not requested write permission for this collection.');
+      if (descriptor.immutable) throw new Error('This record cannot be edited.');
+    }),
+    delete: wrapCommandGuard(raw.delete, () => {
+      if (!canDelete) throw new Error('This app has not requested delete permission for this collection.');
+    }),
+  }) as StoreCollection<T>;
+  GUARDED_COLLECTIONS.add(wrapped);
+  return wrapped;
 }
 
 const PARENT_BATCH_SIZE = 50;
@@ -340,13 +340,11 @@ export function createSingletonCollection<T>(
   descriptor: AppPathDescriptor,
   within?: string,
 ): StoreCollection<T> {
-  const requirePerm = (perm: 'write' | 'delete') => {
-    if (!binding.permissions.includes(perm)) {
-      throw new Error(`This app has not requested ${perm} permission for this collection.`);
-    }
-  };
   const records = () => moduleStore.native().records as any;
-  return createObservedCollection<TypedMaterializedRecord<T>, Pick<StoreCollection<T>, 'create' | 'patch' | 'delete'>>({
+  const raw = createObservedCollection<
+    TypedMaterializedRecord<T>,
+    Pick<StoreCollection<T>, 'create' | 'patch' | 'delete'>
+  >({
     async fetchRecords() {
       const page = await records().query(path, {
         ...(within ? { within } : {}),
@@ -359,20 +357,11 @@ export function createSingletonCollection<T>(
     onContextClose: fn => context.onClose(fn),
     commands: reload => ({
       create: context.command(async (data: T) => {
-        requirePerm('write');
-        await assertParentRecordExists(
-          descriptor,
-          binding.module,
-          () => (typeof context.enbox === 'function' ? context.enbox() : moduleStore.native()),
-          within,
-        );
         const record = await records().set(path, { data, ...(within ? { within } : {}) });
         await reload(true);
         return record;
       }),
       patch: context.command(async ({ id, patch: patchInput }: Readonly<{ id: string; patch: any }>) => {
-        requirePerm('write');
-        if (descriptor.immutable) throw new Error('This record cannot be edited.');
         if (within !== undefined) {
           const existing = await records().read(path, id);
           if (existing && parentOf(existing.contextId) !== within) {
@@ -384,10 +373,17 @@ export function createSingletonCollection<T>(
         return record;
       }),
       delete: context.command(async (id: string) => {
-        requirePerm('delete');
         await records().delete(path, { recordId: id, ...(within ? { within } : {}) });
         await reload(true);
       }),
     }),
   });
+  return wrapCollectionWithPermissions(raw, binding, descriptor, () =>
+    assertParentRecordExists(
+      descriptor,
+      binding.module,
+      () => (typeof context.enbox === 'function' ? context.enbox() : moduleStore.native()),
+      within,
+    ),
+  );
 }

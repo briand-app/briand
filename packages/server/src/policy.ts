@@ -10,12 +10,11 @@ import {
   type GenerationRequest,
   type GenerationResult,
   type ModelRouting,
-  type Usage,
 } from './inference.js';
 import { EntitlementError } from './entitlement-ledger.js';
+import { zeroUsage } from './openrouter-http.js';
 import { SAFETY_POLICY_VERSION, SafetyClassifierError, type SafetyClassifier } from './safety-classifier.js';
 
-const zero = (): Usage => ({ promptTokens: 0, completionTokens: 0, totalTokens: 0 });
 const PRECHECK_EXEMPT_CATALOG_TOOLS = new Set([
   // Zero-egress, zero-mutation first-party directory lookup; arguments still run deterministic secret screening.
   'module_directory',
@@ -92,7 +91,7 @@ export class GuardedInferenceProvider implements InferenceProvider {
     return containsProtectedSecret(value, this.protectedValues);
   }
   private session(signal?: AbortSignal) {
-    const audit: Audit = { version: SAFETY_POLICY_VERSION, model: '', decisions: [], usage: zero() };
+    const audit: Audit = { version: SAFETY_POLICY_VERSION, model: '', decisions: [], usage: zeroUsage() };
     let unavailable: unknown;
     const check = async (stage: Stage, content: unknown, intent?: string, checkSignal?: AbortSignal) => {
       const effectiveSignal = checkSignal ?? signal;
@@ -138,7 +137,7 @@ export class GuardedInferenceProvider implements InferenceProvider {
       toolRuns: [],
       sources: [],
       durationMs: Date.now() - started,
-      usage: addUsage(result?.usage ?? zero(), audit.usage),
+      usage: addUsage(result?.usage ?? zeroUsage(), audit.usage),
       generationIds: (result?.generationIds ?? []).filter(
         id => typeof id === 'string' && id.length <= 256 && !this.containsSecret(id),
       ),
@@ -176,7 +175,13 @@ export class GuardedInferenceProvider implements InferenceProvider {
     const progress = (stage: Stage, status: 'running' | 'completed' | 'blocked', message: string) =>
       emit({ type: 'policy', stage, status, message });
     let result: InferenceResult | undefined;
-    let unreturnedToolUsage = zero();
+    let unreturnedToolUsage = zeroUsage();
+    const blockInput = () => {
+      progress('input', 'blocked', 'This request is outside the hosted service’s safety policy');
+      const blocked = this.blocked(state.audit, started);
+      emit({ type: 'delta', content: blocked.content });
+      return blocked;
+    };
     try {
       progress('input', 'running', 'Checking your request');
       let safeResumeContext = input.resumeContext;
@@ -215,10 +220,7 @@ export class GuardedInferenceProvider implements InferenceProvider {
           categories: ['privacy-credentials'],
           durationMs: 0,
         });
-        progress('input', 'blocked', 'This request is outside the hosted service’s safety policy');
-        const blocked = this.blocked(state.audit, started);
-        emit({ type: 'delta', content: blocked.content });
-        return blocked;
+        return blockInput();
       }
       if (hasContext) {
         progress('context', 'running', 'Checking recalled context');
@@ -236,12 +238,7 @@ export class GuardedInferenceProvider implements InferenceProvider {
             intent,
           ),
         ]);
-        if (!inputAllowed) {
-          progress('input', 'blocked', 'This request is outside the hosted service’s safety policy');
-          const blocked = this.blocked(state.audit, started);
-          emit({ type: 'delta', content: blocked.content });
-          return blocked;
-        }
+        if (!inputAllowed) return blockInput();
         progress('input', 'completed', 'Request checked');
         if (!contextAllowed) {
           // Quarantine rather than rewriting potentially hostile source material (including unreviewed prior draft text or approved plans).
@@ -256,12 +253,7 @@ export class GuardedInferenceProvider implements InferenceProvider {
           progress('context', 'completed', 'Recalled context checked');
         }
       } else {
-        if (!(await state.check('input', { request: intent }, intent))) {
-          progress('input', 'blocked', 'This request is outside the hosted service’s safety policy');
-          const blocked = this.blocked(state.audit, started);
-          emit({ type: 'delta', content: blocked.content });
-          return blocked;
-        }
+        if (!(await state.check('input', { request: intent }, intent))) return blockInput();
         progress('input', 'completed', 'Request checked');
       }
       const blockedToolCallIds = new Set<string>();
@@ -445,7 +437,7 @@ export class GuardedInferenceProvider implements InferenceProvider {
         toolRuns: coarseToolRuns,
         sources: [],
         model: partial?.model ?? this.model,
-        usage: addUsage(addUsage(partial?.usage ?? zero(), unreturnedToolUsage), state.audit.usage),
+        usage: addUsage(addUsage(partial?.usage ?? zeroUsage(), unreturnedToolUsage), state.audit.usage),
         generationIds: (partial?.generationIds ?? []).filter(
           id => typeof id === 'string' && id.length <= 256 && !this.containsSecret(id),
         ),
@@ -523,7 +515,7 @@ export class GuardedInferenceProvider implements InferenceProvider {
         finishReason: '',
         ...(generated?.model ? { model: generated.model } : {}),
         policy: state.audit,
-        usage: addUsage(generated?.usage ?? zero(), state.audit.usage),
+        usage: addUsage(generated?.usage ?? zeroUsage(), state.audit.usage),
         generationId: generated?.generationId,
       };
       throw error;

@@ -14,11 +14,10 @@ import type { CaptureRunOptions } from '../capture/index.js';
 import { EntitlementError } from '../entitlement-ledger.js';
 import type { InferenceEvent, InferenceProvider, InferenceResult } from '../inference.js';
 import { isGuardedInference } from '../policy.js';
-import { isDirectRecordRequest, isExplicitSaveRequest, isExplicitUpdateRequest } from '../record-requests.js';
 import { writeTrace, writeTraceBestEffort } from '../trace-writer.js';
 import { draftTurnPlan, isCompoundMultiStepRequest, TURN_PLAN_WAIT_CODE } from '../turn-plan.js';
 import { withUsageScope } from '../usage-meter.js';
-import { analyzeTurnAttachments, buildAttachmentCatalog, withAttachmentNote } from './attachments.js';
+import { analyzeTurnAttachments, buildAttachmentCatalog } from './attachments.js';
 import {
   buildConversationMessages,
   ensureConversation,
@@ -29,7 +28,10 @@ import {
 } from './conversation.js';
 import { combinedWait, parentRecordRequiredResult } from './directory.js';
 import {
+  isDirectRecordRequest,
   isExplicitDeleteRequest,
+  isExplicitSaveRequest,
+  isExplicitUpdateRequest,
   isSimpleGeneralTurn,
   needsDeepReasoning,
   needsLiveWebLookup,
@@ -403,10 +405,6 @@ export class BackgroundChatService {
       )
       .sort((a, b) => String(a.data.createdAt).localeCompare(String(b.data.createdAt)) || a.id.localeCompare(b.id))
       .slice(-39);
-    state.recentContext = history.slice(-4).map(record => ({
-      role: record.data.role as 'user' | 'assistant',
-      content: withAttachmentNote(String(record.data.content || ''), record.data.attachments, 2000),
-    }));
 
     const { knownAttachments, conversationAttachments } = buildAttachmentCatalog({ history, state });
     const lastSave = history.findLast(

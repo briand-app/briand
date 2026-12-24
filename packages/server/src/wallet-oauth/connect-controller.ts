@@ -1,6 +1,5 @@
 import { createHash, randomBytes } from 'node:crypto';
-import { DatabaseSync, type StatementSync } from 'node:sqlite';
-import type { PortableDid } from '@enbox/dids';
+import type { DatabaseSync, StatementSync } from 'node:sqlite';
 import {
   assertValidConnectorClientId,
   buildConnectorSpiffeId,
@@ -10,12 +9,7 @@ import {
   type ConnectorRegistrationEntry,
 } from '@briand/shared/capability-contract';
 import { isReservedModule } from '@briand/shared/reserved-modules';
-import type {
-  EnboxConnectGrant,
-  SealedDelegatedSessionPayload,
-  SessionRevocationEntry,
-  WorkloadKeySealer,
-} from './workload-sealer.js';
+import type { SealedDelegatedSessionPayload, WorkloadKeySealer } from './workload-sealer.js';
 import { OwnerChangeListeners } from '../change-feed.js';
 import {
   defaultDnsLookupAll,
@@ -45,13 +39,8 @@ export const OAUTH_ADVERTISED_SCOPES = [
 ] as const;
 
 export const OAUTH_SUPPORTED_SCOPES = [...OAUTH_ADVERTISED_SCOPES, 'offline_access'] as const;
-
 export const DEFAULT_OAUTH_SCOPES = OAUTH_ADVERTISED_SCOPES;
-
-/** Minimal default consent profile for new connections: memory recall only until the owner opts in to more. */
 export const MINIMAL_INITIAL_OAUTH_SCOPES = ['memory:read'] as const;
-
-/** Sane opt-out defaults pre-checked on interactive consent screens (every write and collection access still requires explicit owner approval in Briand; public web publishing and chat history sync remain opt-in). */
 export const DEFAULT_CONSENT_OAUTH_SCOPES = [
   'memory:read',
   'memory:propose',
@@ -129,19 +118,13 @@ export function normalizeAndValidateOAuthScopes(
   if (!scopes || scopes.length === 0) return [...fallback];
   const unique = dedupeAndValidateOAuthScopes(scopes);
   if (unique.length === 0) return [...fallback];
-  if (unique.length === 1 && unique[0] === 'offline_access') {
-    return [...fallback, 'offline_access'];
-  }
+  if (unique.length === 1 && unique[0] === 'offline_access') return [...fallback, 'offline_access'];
   return unique;
 }
 
 const VALID_MEMORY_SCOPE_SET = new Set<string>(['*', 'fact', 'preference', 'decision', 'constraint', 'session']);
 const DATA_MEMORY_KIND_SET = new Set<string>(['*', 'fact', 'preference', 'decision', 'constraint']);
 
-/** Validates an explicit memory-kind selection under Option A:
- *  - unknown values are rejected;
- *  - granting `memory:read` or `memory:propose` requires at least one memory kind;
- *  - non-memory grants (e.g. `module:read`, `apps:manage`) may save `[]`. */
 export function validateOwnerMemoryScopes(
   approvedScopes: readonly string[],
   memoryScopes: readonly ConnectorMemoryScope[] | undefined,
@@ -164,33 +147,23 @@ export function validateOwnerMemoryScopes(
   }
 }
 
-/** Applies an owner's explicit scope selection, treating `offline_access` independently and requiring `apps:manage` for `apps:publish`.
- *  Unrequested scope expansion is only permitted inside a cryptographically bound interactive browser consent session (`interactiveConsent: true`). */
 export function resolveOwnerApprovedOAuthScopes(input: {
   requestedScopes: readonly string[];
   ownerSelectedScopes?: readonly string[];
   interactiveConsent?: boolean;
 }): string[] {
   const normalizedRequested = normalizeAndValidateOAuthScopes(input.requestedScopes);
-  if (input.ownerSelectedScopes === undefined) {
-    return normalizedRequested;
-  }
-  // Never fall back to defaults when the owner explicitly submitted a scope selection
-  // (including an empty HTML checkbox group or offline_access alone).
+  if (input.ownerSelectedScopes === undefined) return normalizedRequested;
   const selected = dedupeAndValidateOAuthScopes(input.ownerSelectedScopes);
   const set = new Set(selected);
-  if (set.has('apps:publish') && !set.has('apps:manage')) {
-    set.delete('apps:publish');
-  }
+  if (set.has('apps:publish') && !set.has('apps:manage')) set.delete('apps:publish');
   const dataScopes = [...set].filter(scope => scope !== 'offline_access');
   if (dataScopes.length === 0) {
     throw new OAuthEnrollmentError('Select at least one Briand permission before connecting.', 400, 'invalid_scope');
   }
   if (!input.interactiveConsent) {
     const allowedSet = new Set(normalizedRequested);
-    if (allowedSet.has('apps:publish')) {
-      allowedSet.add('apps:manage');
-    }
+    if (allowedSet.has('apps:publish')) allowedSet.add('apps:manage');
     const escalated = selected.filter(scope => !allowedSet.has(scope));
     if (escalated.length > 0) {
       throw new OAuthEnrollmentError(
@@ -245,22 +218,32 @@ function mapCimdUrlToClientIdSlug(metadataUrl: string): string {
   return assertValidConnectorClientId(`cimd-${hostSlug || 'client'}-${digest}`);
 }
 
-async function fetchPinnedHttpsJson(
+async function fetchCimdDocument(
   parsedUrl: URL,
   pinnedAddress: DnsResolvedAddress,
+  customFetch?: typeof fetch,
 ): Promise<{ status: number; bodyText: string }> {
+  const controller = customFetch ? new AbortController() : undefined;
+  const timer = controller ? setTimeout(() => controller.abort(), CIMD_FETCH_TIMEOUT_MS) : undefined;
+  timer?.unref?.();
   try {
-    const res = await pinnedHttpsRequest(parsedUrl, pinnedAddress, {
-      method: 'GET',
-      headers: {
-        Accept: 'application/json',
-        'Accept-Encoding': 'identity',
-        Host: parsedUrl.host,
-      },
-      timeoutMs: CIMD_FETCH_TIMEOUT_MS,
-      rejectRedirects: true,
-    });
-    const bodyText = await readBoundedBody(res, {
+    const res = customFetch
+      ? await customFetch(parsedUrl.href, {
+          method: 'GET',
+          redirect: 'manual',
+          signal: controller!.signal,
+          headers: { Accept: 'application/json', 'X-Enbox-Pinned-Ip': pinnedAddress.address },
+        })
+      : await pinnedHttpsRequest(parsedUrl, pinnedAddress, {
+          method: 'GET',
+          headers: { Accept: 'application/json', 'Accept-Encoding': 'identity', Host: parsedUrl.host },
+          timeoutMs: CIMD_FETCH_TIMEOUT_MS,
+          rejectRedirects: true,
+        });
+    if (res.status >= 300 && res.status < 400) {
+      throw new OAuthEnrollmentError('CIMD metadata fetch rejected redirect response.', 400, 'invalid_client_metadata');
+    }
+    const bodyText = await readBoundedBody(res, controller?.signal, {
       maxBytes: CIMD_MAX_RESPONSE_BYTES,
       tooLargeError: cimdTooLargeError,
     });
@@ -274,10 +257,12 @@ async function fetchPinnedHttpsJson(
       throw new OAuthEnrollmentError('CIMD metadata fetch timed out after 5,000 ms.', 400, 'invalid_client_metadata');
     }
     throw new OAuthEnrollmentError(
-      `CIMD metadata network error: ${err instanceof Error ? err.message : String(err)}`,
+      `CIMD metadata fetch failed: ${err instanceof Error ? err.message : String(err)}`,
       400,
       'invalid_client_metadata',
     );
+  } finally {
+    if (timer) clearTimeout(timer);
   }
 }
 
@@ -322,13 +307,11 @@ function parseValidatedRedirectUri(rawUrl: string, cimdOrigin?: string): string 
 }
 
 export class WalletConnectController {
-  /** Told which owner's connectors changed after an enrollment, scope change or revocation. */
   readonly changes = new OwnerChangeListeners();
   private readonly db: DatabaseSync;
   private readonly now: () => number;
   private readonly customFetch?: typeof fetch;
   private readonly lookupImpl: DnsLookupAllFn;
-  private readonly pendingProtocolSyncs = new Map<string, Promise<void>>();
   private readonly insertDcrClientStmt: StatementSync;
   private readonly pruneStaleDcrClientsStmt: StatementSync;
   private readonly upsertCimdClientStmt: StatementSync;
@@ -345,13 +328,12 @@ export class WalletConnectController {
       sealer: WorkloadKeySealer;
       now?: () => number;
       fetchImpl?: typeof fetch;
-      fetchFn?: typeof fetch;
       lookupImpl?: DnsLookupFn;
     },
   ) {
     this.db = options.db;
     this.now = options.now ?? Date.now;
-    this.customFetch = options.fetchImpl ?? options.fetchFn;
+    this.customFetch = options.fetchImpl;
     const customLookup = options.lookupImpl;
     this.lookupImpl = customLookup
       ? async hostname =>
@@ -409,9 +391,7 @@ export class WalletConnectController {
     verified_origin?: unknown;
     verifiedOrigin?: unknown;
   }): RegisteredOAuthClient {
-    // Explicitly ignore any caller-supplied verified_origin / verifiedOrigin on DCR.
-    const rawName = String(input.client_name ?? '').trim();
-    const displayName = rawName || 'MCP Client';
+    const displayName = String(input.client_name ?? '').trim() || 'MCP Client';
     if (displayName.length > 120) {
       throw new OAuthEnrollmentError('client_name must be 120 characters or fewer.', 400, 'invalid_client_metadata');
     }
@@ -419,22 +399,12 @@ export class WalletConnectController {
       throw new OAuthEnrollmentError('Provide at least one redirect_uri.', 400, 'invalid_redirect_uri');
     }
     const redirectUris = input.redirect_uris.map(u => parseValidatedRedirectUri(String(u)));
-
     const clientId = assertValidConnectorClientId(`dcr-${randomBytes(8).toString('hex')}`);
     const nowMs = this.now();
     const createdAt = new Date(nowMs).toISOString();
-    const staleCutoff = new Date(nowMs - 30 * 86_400_000).toISOString();
-    const record: RegisteredOAuthClient = {
-      clientId,
-      displayName,
-      redirectUris,
-      registrationKind: 'dcr',
-      createdAt,
-    };
-
-    this.pruneStaleDcrClientsStmt.run(staleCutoff);
+    const record: RegisteredOAuthClient = { clientId, displayName, redirectUris, registrationKind: 'dcr', createdAt };
+    this.pruneStaleDcrClientsStmt.run(new Date(nowMs - 30 * 86_400_000).toISOString());
     this.insertDcrClientStmt.run(clientId, displayName, JSON.stringify(redirectUris), createdAt);
-
     return record;
   }
 
@@ -470,51 +440,7 @@ export class WalletConnectController {
       throw err;
     }
 
-    let statusCode: number;
-    let bodyText: string;
-
-    if (this.customFetch) {
-      const controller = new AbortController();
-      const timer = setTimeout(() => controller.abort(), CIMD_FETCH_TIMEOUT_MS);
-      timer.unref?.();
-      try {
-        const res = await this.customFetch(parsed.href, {
-          method: 'GET',
-          redirect: 'manual',
-          signal: controller.signal,
-          headers: {
-            Accept: 'application/json',
-            'X-Enbox-Pinned-Ip': pinnedIp.address,
-          },
-        });
-        if (res.status >= 300 && res.status < 400) {
-          throw new OAuthEnrollmentError(
-            'CIMD metadata fetch rejected redirect response.',
-            400,
-            'invalid_client_metadata',
-          );
-        }
-        statusCode = res.status;
-        bodyText = await readBoundedBody(res, controller.signal, {
-          maxBytes: CIMD_MAX_RESPONSE_BYTES,
-          tooLargeError: cimdTooLargeError,
-        });
-      } catch (err) {
-        if (err instanceof OAuthEnrollmentError) throw err;
-        throw new OAuthEnrollmentError(
-          `CIMD metadata fetch failed: ${err instanceof Error ? err.message : String(err)}`,
-          400,
-          'invalid_client_metadata',
-        );
-      } finally {
-        clearTimeout(timer);
-      }
-    } else {
-      const pinned = await fetchPinnedHttpsJson(parsed, pinnedIp);
-      statusCode = pinned.status;
-      bodyText = pinned.bodyText;
-    }
-
+    const { status: statusCode, bodyText } = await fetchCimdDocument(parsed, pinnedIp, this.customFetch);
     if (statusCode !== 200) {
       throw new OAuthEnrollmentError(
         `CIMD metadata fetch failed with HTTP ${statusCode}.`,
@@ -549,7 +475,6 @@ export class WalletConnectController {
       throw new OAuthEnrollmentError('CIMD document must include redirect_uris.', 400, 'invalid_client_metadata');
     }
     const redirectUris = rawRedirects.map(u => parseValidatedRedirectUri(u, parsed.origin));
-
     const clientId = mapCimdUrlToClientIdSlug(parsed.href);
     const createdAt = new Date(this.now()).toISOString();
     const record: RegisteredOAuthClient = {
@@ -561,7 +486,6 @@ export class WalletConnectController {
       registrationKind: 'cimd',
       createdAt,
     };
-
     this.upsertCimdClientStmt.run(
       clientId,
       displayName,
@@ -570,7 +494,6 @@ export class WalletConnectController {
       JSON.stringify(redirectUris),
       createdAt,
     );
-
     return record;
   }
 
@@ -580,8 +503,7 @@ export class WalletConnectController {
     let row = this.selectClientStmt.get(raw) as Record<string, unknown> | undefined;
     if (!row && raw.startsWith('https://')) {
       try {
-        const slug = mapCimdUrlToClientIdSlug(raw);
-        row = this.selectClientStmt.get(slug) as Record<string, unknown> | undefined;
+        row = this.selectClientStmt.get(mapCimdUrlToClientIdSlug(raw)) as Record<string, unknown> | undefined;
       } catch {
         /* ignore invalid CIMD URL */
       }
@@ -615,25 +537,14 @@ export class WalletConnectController {
     clientId: string;
     displayName: string;
     verifiedOrigin?: string;
-    /** 'upgrade' preserves connection lineage and approved collections when an active non-revoked entry re-authorizes via OAuth; 'replace' rotates lineage. */
     mode?: 'upgrade' | 'replace';
-    /** True when the owner explicitly chose memory scopes during this consent step (otherwise upgrades keep existing allowedMemoryScopes). */
     explicitMemoryScopes?: boolean;
     allowedProtocols: string[];
     allowedMemoryScopes: ConnectorMemoryScope[];
     grantedScopes?: string[];
-    delegatedGrant?: Record<string, unknown>;
-    providerDid?: string;
-    delegatePortableDid?: PortableDid;
-    delegateGrants?: EnboxConnectGrant[];
-    sessionRevocations?: SessionRevocationEntry[];
-    dwnEndpoints?: string[];
-    scopeProtocols?: string[];
-    delegatedSession?: SealedDelegatedSessionPayload;
+    session?: SealedDelegatedSessionPayload;
   }): Promise<ConnectorRegistrationEntry> {
     const validClientId = assertValidConnectorClientId(input.clientId);
-    // Security rule: NEVER trust caller-supplied verifiedOrigin on DCR or ad-hoc client strings.
-    // Only populate verifiedOrigin when registered via HTTPS CIMD metadata fetch.
     const registeredClient = this.getClient(validClientId);
     const cimdVerifiedOrigin =
       registeredClient?.registrationKind === 'cimd' ? registeredClient.verifiedOrigin : undefined;
@@ -683,20 +594,12 @@ export class WalletConnectController {
       grantGeneration: entry.grantGeneration,
       allowedProtocols: entry.allowedProtocols,
       allowedMemoryScopes: entry.allowedMemoryScopes,
-      delegatedGrant: input.delegatedGrant ?? {},
-      ...(input.providerDid ? { providerDid: input.providerDid } : {}),
-      ...(input.delegatePortableDid ? { delegatePortableDid: input.delegatePortableDid } : {}),
-      ...(input.delegateGrants ? { delegateGrants: input.delegateGrants } : {}),
-      ...(input.sessionRevocations ? { sessionRevocations: input.sessionRevocations } : {}),
-      ...(input.dwnEndpoints ? { dwnEndpoints: input.dwnEndpoints } : {}),
-      ...(input.scopeProtocols ? { scopeProtocols: input.scopeProtocols } : {}),
-      ...(input.delegatedSession ? { delegatedSession: input.delegatedSession } : {}),
+      ...(input.session ? { session: input.session } : {}),
       sealedAt: nowIso,
     });
 
     this.upsertConnectorStmt.run(entry.entryId, input.ownerDid, validClientId, JSON.stringify(entry), nowIso);
     this.changes.emit(input.ownerDid);
-
     return entry;
   }
 
@@ -736,7 +639,6 @@ export class WalletConnectController {
     };
   }
 
-  /** Invoked only after the owner accepts the pending job and its DWN permission is verified. */
   approveConnectorModules(
     owner: string,
     actorId: string,
@@ -767,46 +669,21 @@ export class WalletConnectController {
     this.changes.emit(owner);
   }
 
-  /** Revokes a single per-module grant previously approved for this connector without disconnecting it. */
   revokeConnectorModule(ownerDid: string, entryId: string, moduleUri: string): ConnectorRegistrationEntry | undefined {
     const existing = this.getConnectorById(entryId);
     if (!existing || existing.ownerDid !== ownerDid || existing.revokedAt) return undefined;
     const nextModuleAccess = { ...(existing.moduleAccess ?? {}) };
     delete nextModuleAccess[moduleUri];
-    const nextAllowedProtocols = existing.allowedProtocols.filter(uri => uri !== moduleUri);
-    const protocolsNarrowed = nextAllowedProtocols.length !== existing.allowedProtocols.length;
     const nowIso = new Date(this.now()).toISOString();
     const updated: ConnectorRegistrationEntry = {
       ...existing,
-      allowedProtocols: nextAllowedProtocols,
+      allowedProtocols: existing.allowedProtocols.filter(uri => uri !== moduleUri),
       moduleAccess: Object.keys(nextModuleAccess).length ? nextModuleAccess : undefined,
       updatedAt: nowIso,
     };
     this.upsertConnectorStmt.run(existing.entryId, ownerDid, existing.clientId, JSON.stringify(updated), nowIso);
-    if (protocolsNarrowed && this.options.sealer.updateDelegateAllowedProtocols) {
-      const syncKey = `${ownerDid}\0${existing.entryId}`;
-      const nextSync = (this.pendingProtocolSyncs.get(syncKey) ?? Promise.resolve())
-        .then(() =>
-          this.options.sealer.updateDelegateAllowedProtocols!(
-            ownerDid,
-            existing.entryId,
-            existing.grantGeneration,
-            nextAllowedProtocols,
-          ),
-        )
-        .catch(() => {})
-        .finally(() => {
-          if (this.pendingProtocolSyncs.get(syncKey) === nextSync) this.pendingProtocolSyncs.delete(syncKey);
-        });
-      this.pendingProtocolSyncs.set(syncKey, nextSync);
-    }
     this.changes.emit(ownerDid);
     return updated;
-  }
-
-  /** Awaits any in-flight sealer / worker enclave `allowedProtocols` narrowing triggered by `revokeConnectorModule`. */
-  async flushDelegateProtocolSync(ownerDid: string, entryId: string): Promise<void> {
-    await this.pendingProtocolSyncs.get(`${ownerDid}\0${entryId}`);
   }
 
   revokeConnectorEntry(ownerDid: string, entryId: string): ConnectorRegistrationEntry | undefined {
