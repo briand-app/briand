@@ -638,6 +638,14 @@ test('app_build queues UI-feature revisions ("Add a pie chart.") and new-app fea
     'Add a task to buy milk.',
     'Update the due date on my task to Friday.',
     'Save my task and show me what is left.',
+    'Add milk to my grocery list.',
+    'Add a task to my to-do list.',
+    'Update my shopping list with eggs.',
+    'Save these tasks and show me the list.',
+    'Show me my completed tasks.',
+    'Add an item to this list.',
+    'Add a note to this task.',
+    'Save these tasks and show me a summary.',
   ]) {
     assert.equal(
       requestedAppChange(text, true, true),

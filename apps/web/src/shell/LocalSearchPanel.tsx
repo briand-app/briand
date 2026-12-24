@@ -42,7 +42,6 @@ export function LocalSearchPanel({
   loading = false,
   conversations,
   memories,
-  messages,
   onOpenConversation,
   onOpenMemory,
 }: {
@@ -50,7 +49,6 @@ export function LocalSearchPanel({
   loading?: boolean;
   conversations: Conversation[];
   memories: Memory[];
-  messages: Message[];
   onOpenConversation: (id: string, messageId?: string) => void;
   onOpenMemory: (id: string) => void;
 }) {
@@ -147,21 +145,12 @@ export function LocalSearchPanel({
       });
     }
 
-    const mergedMessages = new Map<string, Message>();
+    const seenMessages = new Set<string>();
     for (const msg of loadedMessages) {
       if (!hasSearchableText(msg) || !conversationTitles.has(msg.conversationId)) continue;
       const key = msg.logicalId || msg.id;
-      if (!mergedMessages.has(key)) mergedMessages.set(key, msg);
-    }
-    for (const msg of messages) {
-      if (!hasSearchableText(msg) || msg.id.startsWith('stream-') || !conversationTitles.has(msg.conversationId)) {
-        continue;
-      }
-      mergedMessages.set(msg.logicalId || msg.id, msg);
-    }
-
-    for (const msg of mergedMessages.values()) {
-      if (!hasSearchableText(msg)) continue;
+      if (seenMessages.has(key)) continue;
+      seenMessages.add(key);
       const convTitle = conversationTitles.get(msg.conversationId);
       items.push({
         id: `msg:${msg.id}`,
@@ -178,7 +167,7 @@ export function LocalSearchPanel({
 
     items.sort((a, b) => (b.updatedAt ?? '').localeCompare(a.updatedAt ?? ''));
     return items;
-  }, [conversations, loadedMessages, memories, messages]);
+  }, [conversations, loadedMessages, memories]);
 
   const hits = useMemo(() => {
     const trimmed = query.trim().toLowerCase();

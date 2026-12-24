@@ -4,7 +4,7 @@ import { ROUTINE_CADENCES, ROUTINE_KINDS, type RoutineCadence, type RoutineKind 
 import { JobExecutionError } from '../../background-job-runner.js';
 import type { InferenceTool } from '../../inference.js';
 import { knownTimeZone } from '../../record-repair.js';
-import { isExplicitDeleteRequest } from '../intent.js';
+import { EXPLICIT_DELETE_CLAUSE_RE, isExplicitDeleteRequest } from '../intent.js';
 import { type ChatTurnContext, defineChatTool } from '../types.js';
 
 function buildRoutinesListTool(ctx: ChatTurnContext): InferenceTool {
@@ -163,6 +163,29 @@ function buildRoutineSaveTool(ctx: ChatTurnContext): InferenceTool {
   );
 }
 
+const ROUTINE_TARGET_RE =
+  /\b(?:routine|routines|schedule|schedules|scheduled|briefing|briefings|watch|watches|reminder|reminders|alert|alerts|check-in|check-ins)\b/i;
+const ROUTINE_KEEP_RE =
+  /\b(?:keep|leave|except|(?:don['’]t|do\s+not|never|without)\s+(?:\w+\s+){0,2}(?:delet\w*|remov\w*|cancel\w*|drop\w*|clear\w*|eras\w*))\b/i;
+
+function requestsRoutineDelete(text: string, name: string): boolean {
+  if (!isExplicitDeleteRequest(text)) return false;
+  const trimmed = name.trim();
+  const nameRe =
+    trimmed.length >= 3
+      ? new RegExp(`(?<![a-z0-9])${trimmed.replace(/[.*+?^${}()|[\]\\]/g, '\\$&')}(?![a-z0-9])`, 'i')
+      : undefined;
+  const clauses = text
+    .split(/[.!?;,\n]+|\b(?:and\s+then|then|and|but)\b|(?=\b(?:without|except)\b)/i)
+    .map(c => c.trim())
+    .filter(Boolean);
+  const mentions = (c: string, byName: boolean) => (byName ? Boolean(nameRe?.test(c)) : ROUTINE_TARGET_RE.test(c));
+  const kept = (byName: boolean) => clauses.some(c => ROUTINE_KEEP_RE.test(c) && mentions(c, byName));
+  const deleted = (byName: boolean) =>
+    clauses.some(c => !ROUTINE_KEEP_RE.test(c) && EXPLICIT_DELETE_CLAUSE_RE.test(c) && mentions(c, byName));
+  return !kept(true) && (deleted(true) || (deleted(false) && !kept(false)));
+}
+
 function buildRoutineDeleteTool(ctx: ChatTurnContext): InferenceTool {
   return defineChatTool(
     'routine_delete',
@@ -180,14 +203,6 @@ function buildRoutineDeleteTool(ctx: ChatTurnContext): InferenceTool {
           },
         };
       }
-      if (!isExplicitDeleteRequest(ctx.input.text)) {
-        return {
-          result: {
-            status: 'routine_confirmation_required',
-            message: 'Ask the user to explicitly confirm deleting this routine before calling routine_delete.',
-          },
-        };
-      }
       const routineId = String(args.routineId).trim();
       const opHash = createHash('sha256')
         .update(canonicalJson({ action: 'delete', routineId }))
@@ -200,6 +215,16 @@ function buildRoutineDeleteTool(ctx: ChatTurnContext): InferenceTool {
             ...exactPrior.result,
             status: 'already_deleted',
             message: 'This routine was already deleted earlier in this turn.',
+          },
+        };
+      }
+      const target = ctx.workspace.routines.list(ctx.owner).routines.find(r => r.id === routineId);
+      if (!target) return { result: { status: 'not_found' } };
+      if (!requestsRoutineDelete(ctx.input.text, target.name)) {
+        return {
+          result: {
+            status: 'routine_confirmation_required',
+            message: 'Ask the user to explicitly confirm deleting this routine before calling routine_delete.',
           },
         };
       }

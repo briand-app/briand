@@ -174,7 +174,14 @@ test('chat routine_save and routine_delete tools handle create, update, delete, 
       context: { lease: { job: { origin: { channel: opts?.channel ?? 'chat' } } } },
       workspace: {
         routines: {
-          list: () => ({ routines: [], briefings: [], unreadCount: 0 }),
+          list: () => ({
+            routines: [
+              { id: 'rt-existing-1', name: 'Briefing' },
+              { id: 'rt-1', name: 'Briefing' },
+            ],
+            briefings: [],
+            unreadCount: 0,
+          }),
           create: (_owner: string, input: Record<string, unknown>) => {
             if (opts?.failCode) throw new JobExecutionError(opts.failCode, 'Limit reached.', false);
             createCount += 1;
@@ -262,7 +269,7 @@ test('chat routine_save and routine_delete tools handle create, update, delete, 
     context: { lease: { job: { origin: { channel: 'chat' } } } },
     workspace: {
       routines: {
-        list: () => ({ routines: [], briefings: [], unreadCount: 0 }),
+        list: () => ({ routines: [{ id: 'rt-shared-1', name: 'Old routine' }], briefings: [], unreadCount: 0 }),
         create: (_owner: string, input: Record<string, unknown>) => {
           sharedCreates += 1;
           return { id: `rt-shared-${sharedCreates}`, ...input };
@@ -334,6 +341,10 @@ test('chat routine_save and routine_delete tools handle create, update, delete, 
       'What happens if I delete my Events routine?',
       'Is it possible to delete my Events routine?',
       'Explain how to delete my Events routine.',
+      'Delete my task to buy milk.',
+      'Remove the pie chart from my app.',
+      'Cancel my dentist appointment.',
+      'Delete my task and keep my Events routine.',
     ]) {
       assert.equal((await runDelete(q)).status, 'routine_confirmation_required', q);
       assert.equal(ledger.listSchedules(owner).length, 1, `schedule must stay intact for: ${q}`);

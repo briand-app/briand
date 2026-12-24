@@ -107,8 +107,8 @@ const APP_INTERACTIVE_TARGET_PAT =
 const APP_TARGET_NOUN_RE = new RegExp(`\\b${APP_TARGET_NOUN_PAT}\\b`, 'i');
 const APP_INTERACTIVE_TARGET_RE = new RegExp(`\\b${APP_INTERACTIVE_TARGET_PAT}\\b`, 'i');
 export const APP_UI_FEATURE_PAT =
-  '(?:(?:pie|bar|line|area|donut|doughnut|scatter|sparkline)?\\s*charts?|graphs?|plots?|(?:search|filter|progress|nav|status|side)\\s+bars?|(?:calendar|data|card|photo)?\\s*grids?|(?:map|weekly|daily|monthly|agenda|timeline|kanban|board|grid|list|table|calendar|card|split|compact|detail)\\s+views?|views?|filters?|breakdowns?|summaries|summary|toggles?|columns?|rows?|tabs?|editors?|lists?|tables?|forms?|widgets?|cards?|(?:dark|light)\\s+mode|themes?|colors?|colours?|fonts?|layouts?|styles?|buttons?|(?:countdown\\s+)?timers?|counters?|headers?|footers?|sidebars?|drawers?|modals?|panels?|screens?|pages?|toolbars?|tooltips?|dropdowns?|sorting|sort|search|pagination|badges?|exports?|completed|darker|lighter)';
-export const APP_UI_FEATURE_RE = new RegExp(`\\b(?:${APP_UI_FEATURE_PAT}|maps?)\\b`, 'i');
+  '(?:(?:pie|bar|line|area|donut|doughnut|scatter|sparkline)?\\s*charts?|graphs?|plots?|(?:search|filter|progress|nav|status|side)\\s+bars?|(?:calendar|data|card|photo)?\\s*grids?|(?:map|weekly|daily|monthly|agenda|timeline|kanban|board|grid|list|table|calendar|card|split|compact|detail)\\s+views?|filters?|breakdowns?|toggles?|columns?|tabs?|widgets?|kanban|(?:dark|light)\\s+mode|themes?|color\\s+schemes?|colors?|colours?|fonts?|layouts?|styles?|buttons?|countdown\\s+timers?|headers?|footers?|sidebars?|drawers?|modals?|panels?|toolbars?|tooltips?|dropdowns?|sorting|sort\\s+by|pagination|badges?|darker|lighter)';
+export const APP_UI_FEATURE_RE = new RegExp(`\\b${APP_UI_FEATURE_PAT}\\b`, 'i');
 const NEGATED_APP_BUILD_RE = new RegExp(
   `\\b(?:do not|don['’]t|never|without|avoid)\\s+(?:\\w+\\s+){0,2}(?:build\\w*|creat\\w*|mak\\w*|generat\\w*|updat\\w*|revis\\w*|edit\\w*)\\s+(?:(?:me|us)\\s+)?(?:(?:a|an|the|any|another|new|my|our)\\s+)?(?:(?:[\\w-]+\\s+){0,2}${APP_TARGET_NOUN_PAT}|${APP_INTERACTIVE_TARGET_PAT}|(?:one|anything)(?=\\s*(?:$|[.!?,;]|for\\b|yet\\b|now\\b|please\\b))|it(?=\\s*(?:$|[.!?,;]|yet\\b|now\\b|please\\b)))\\b`,
   'i',
@@ -117,7 +117,7 @@ const APP_COMMAND_RE =
   /(?:^|[.!?;,]\s*|\b(?:and|then)\s+)(?:please\s+)?(?:(?:could|can|will|would)\s+(?:you|we)(?:\s+please)?\s+|I\s+(?:want|need|would\s+like)\s+(?:you\s+)?to\s+|(?:let['’]s|we\s+should)\s+)?(?:make|build|create|generate|design|turn|convert|craft|spin\s+up|put\s+together|give me|show me|I(?:['’]d like| want| need| would like))\b/gi;
 const APP_REVISION_RE =
   /(?:^|[.!?;,]\s*|\b(?:and|then)\s+)(?:(?:please|also|now)\s+)*(?:(?:can|could|would|will)\s+(?:you|we)(?:\s+please)?\s+|i(?:['’]d|\s+would)?\s+(?:like|want|need)(?:\s+(?:for\s+)?you)?\s+to\s+|(?:let['’]s|we\s+should)\s+)?(?:revise|update|edit|redesign|improve|add|remove|change|fix|switch|tweak|polish|adjust|move|rename|show|hide|style|make|enable|disable)\b/gi;
-const EXPLICIT_DELETE_CLAUSE_RE =
+export const EXPLICIT_DELETE_CLAUSE_RE =
   /(?:^|[.!?;,]\s*|\b(?:and|then)\s+)(?:(?:please|also|now)\s+)*(?:(?:i(?:['’]d|\s+would)?\s+(?:like|love|want|need)(?:\s+(?:for\s+)?you)?\s+to|(?:can|could|would|will)\s+(?:you|we)(?:\s+please)?|let['’]s|we\s+should)\s+)?(?:delete|remove|erase|drop|clear|unbookmark|unfollow|cancel)\b(?!\s+(?:the\s+|an?\s+|this\s+|that\s+|my\s+|our\s+)?(?:[\w-]+\s+){0,2}(?:app|apps|dapp|dapps|micro-?apps?|micro-?dapps?|dashboard|tracker|website|interface|ui|preview)\b)/i;
 
 /** True when any non-negated clause explicitly asks to delete or remove existing records. */
@@ -164,8 +164,7 @@ export function requestedAppChange(text: string, revising: boolean, hasAppContex
     const sentenceEnd = rawTail.search(/[.!?;\n]/);
     const target = sentenceEnd >= 0 ? rawTail.slice(0, sentenceEnd + 1) : rawTail;
     if (APP_TARGET_NOUN_RE.test(target)) return true;
-    if (revising && (APP_UI_FEATURE_RE.test(target) || /\b(?:to|on|in|for)\s+(?:it|that|this)\b/i.test(target)))
-      return true;
+    if (revising && APP_UI_FEATURE_RE.test(target)) return true;
   }
   return false;
 }

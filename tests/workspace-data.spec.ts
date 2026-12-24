@@ -483,3 +483,44 @@ test('Search keeps newest duplicate logicalId, tolerates non-string content, rec
   await searchInput.fill('gamma-live');
   await expect(page.locator('.search-results')).toContainText('Imported packing checklist gamma-live');
 });
+
+test('Search hides a tombstoned message after its thread was opened', async ({ page }) => {
+  const mock = await mockWorkspace(page);
+  const cid = 'conv-search-opened';
+  mock.records.conversation.push({ id: cid, title: 'Weekend bike route', createdAt: date, updatedAt: date });
+  mock.records.message.push({
+    id: 'msg-opened-1',
+    logicalId: 'logical-removed-prism',
+    conversationId: cid,
+    role: 'user',
+    content: 'Searchable removed-prism',
+    createdAt: date,
+  });
+  await page.goto('/');
+  await expect(page.getByRole('heading', { name: 'Hi, I’m Briand.' })).toBeVisible();
+  const openSearch = async () => {
+    await navigation(page);
+    await page.getByRole('button', { name: 'Search', exact: true }).click();
+  };
+  await openSearch();
+  const box = page.getByRole('searchbox', { name: 'Search', exact: true });
+  await box.fill('removed-prism');
+  await page.locator('.search-result').first().getByRole('button', { name: 'Open' }).click();
+  await expect(page.getByText('Searchable removed-prism')).toBeVisible();
+  await openSearch();
+  mock.records.message.push({
+    id: 'msg-surviving-1',
+    conversationId: cid,
+    role: 'user',
+    content: 'Searchable retained-orchid',
+    createdAt: date,
+  });
+  await page.evaluate(() => {
+    (window as any).__enboxCrdtViews = { 'conv-search-opened': { deletedMessageIds: ['logical-removed-prism'] } };
+    window.dispatchEvent(new CustomEvent('enbox:conversations-updated'));
+  });
+  await box.fill('retained-orchid');
+  await expect(page.locator('.search-results')).toContainText('Searchable retained-orchid');
+  await box.fill('removed-prism');
+  await expect(page.locator('.search-results')).not.toContainText('Searchable removed-prism');
+});
