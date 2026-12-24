@@ -495,7 +495,10 @@ test('BrowserProfileService observes and syncs wallet-created placeholder profil
       // RecordView wakes up automatically with the materialized placeholder + unpublished images.
       await delegateHarness.agent.sync.sync('pull', { did: ownerDid });
       const matched = await waitForState(
-        s => s.profile?.data.displayName === 'Mystic Ember' && Boolean(s.profile?.avatarBlob),
+        s =>
+          s.profile?.data.displayName === 'Mystic Ember' &&
+          Boolean(s.profile?.avatarBlob) &&
+          Boolean(s.profile?.heroBlob),
       );
       const loaded = matched.profile;
       assert.ok(loaded);
