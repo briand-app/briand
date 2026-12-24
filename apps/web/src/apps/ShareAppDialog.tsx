@@ -10,19 +10,11 @@ import './apps.css';
 
 export { buildShareAppUrls };
 
-const isShareable = (app?: PersonalApp): app is PersonalApp =>
+export const isShareableApp = (app?: PersonalApp): app is PersonalApp =>
   Boolean(app?.publishedVersion && app.publishedUrl && buildShareAppUrls(app.publishedUrl)?.ownWalletUrl);
 
-/** Refreshes apps state and resolves the currently shareable published release for `appId`, if any. */
-export async function resolveShareableApp(
-  ownerDid: string,
-  appId: string,
-): Promise<{ app?: PersonalApp; error?: string }> {
-  const fresh = await refreshSharedApps(ownerDid);
-  if (!fresh || fresh.error || fresh.accessRequired) return { error: fresh?.error };
-  const current = fresh.apps.find(item => item.appId === appId);
-  return isShareable(current) ? { app: current } : {};
-}
+export const hasUnpublishedDraft = (app?: Pick<PersonalApp, 'publishedVersion' | 'currentVersion'>): boolean =>
+  Boolean(app?.publishedVersion && app.currentVersion && app.publishedVersion !== app.currentVersion);
 
 /** Shared ShareAppDialog controller: verifies fresh published release on open and auto-closes on delete/unpublish/republish. */
 export function useShareAppDialog(ownerDid: string | undefined, apps: readonly PersonalApp[], appsConfirmed: boolean) {
@@ -33,17 +25,23 @@ export function useShareAppDialog(ownerDid: string | undefined, apps: readonly P
     if (!appsConfirmed) return;
     setSharingApp(cur => {
       const fresh = cur && apps.find(item => item.appId === cur.appId);
-      return isShareable(fresh) && fresh.publishedVersion === cur?.publishedVersion ? fresh : undefined;
+      return isShareableApp(fresh) && fresh.publishedVersion === cur?.publishedVersion ? fresh : undefined;
     });
   }, [apps, appsConfirmed]);
   const openShare = useCallback(
-    async (appId: string) => {
+    async (appId: string): Promise<{ app?: PersonalApp; error?: string }> => {
       if (!ownerDid || checkingRef.current) return {};
       checkingRef.current = true;
       try {
-        const res = await resolveShareableApp(ownerDid, appId);
-        setSharingApp(res.app);
-        return res;
+        const fresh = await refreshSharedApps(ownerDid);
+        if (!fresh || fresh.error || fresh.accessRequired) {
+          setSharingApp(undefined);
+          return { error: fresh?.error };
+        }
+        const current = fresh.apps.find(item => item.appId === appId);
+        const app = isShareableApp(current) ? current : undefined;
+        setSharingApp(app);
+        return { app };
       } finally {
         checkingRef.current = false;
       }
@@ -89,9 +87,7 @@ export interface ShareAppDialogProps {
 
 export default function ShareAppDialog({ ownerDid, app, onClose }: ShareAppDialogProps) {
   const appName = app.name;
-  const hasNewerDraft = Boolean(
-    app.publishedVersion && app.currentVersion && app.publishedVersion !== app.currentVersion,
-  );
+  const hasNewerDraft = hasUnpublishedDraft(app);
   const urls = useMemo(() => buildShareAppUrls(app.publishedUrl), [app.publishedUrl]);
   const [mode, setMode] = useState<ShareAppMode>('sample');
   const [copied, setCopied] = useState(false);
@@ -167,13 +163,13 @@ export default function ShareAppDialog({ ownerDid, app, onClose }: ShareAppDialo
         )}
 
         {urls.sampleDataUrl && (
-          <div className="share-app-modes" role="tablist" aria-label="Share mode">
+          <div className="segmented" role="tablist" aria-label="Share mode">
             <button
               id={`${tabIdPrefix}-sample`}
               type="button"
               role="tab"
               aria-selected={activeMode === 'sample'}
-              className={`share-mode-tab${activeMode === 'sample' ? ' is-active' : ''}`}
+              className={activeMode === 'sample' ? 'is-active' : undefined}
               onClick={() => setMode('sample')}
             >
               <Sparkles size={14} aria-hidden="true" />
@@ -184,7 +180,7 @@ export default function ShareAppDialog({ ownerDid, app, onClose }: ShareAppDialo
               type="button"
               role="tab"
               aria-selected={activeMode === 'wallet'}
-              className={`share-mode-tab${activeMode === 'wallet' ? ' is-active' : ''}`}
+              className={activeMode === 'wallet' ? 'is-active' : undefined}
               onClick={() => setMode('wallet')}
             >
               <Wallet size={14} aria-hidden="true" />

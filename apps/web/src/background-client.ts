@@ -1,9 +1,8 @@
 import { useSyncExternalStore } from 'react';
 import { browserData, browserProtocols } from './enbox';
-import { apiCredentials, apiUrl, authHeaders, clearInferenceSessionToken } from './api';
-import { gatewayApi } from './approval-service';
+import { gatewayApi, gatewayFetch } from './approval-service';
 import { errorCodeOf, isTransientWorkspaceConnectError } from './error-text';
-import { ensureGatewaySession, retrySignInNow } from './inference-auth';
+import { retrySignInNow } from './inference-auth';
 import { requestedAccess, type ModuleAccessRequest } from '@briand/shared/record-schema';
 import { internalWorkspaceBundle } from '@briand/shared/workspace-protocol';
 import type { BackgroundJob, BackgroundJobKind, JobSteeringNote, TurnPlanStep } from '@briand/shared/background-jobs';
@@ -22,17 +21,11 @@ export async function backgroundApi<T>(path: string, options?: RequestInit): Pro
 
 /** Opens the Gateway change stream (see `change-stream.ts`) with the same session checks as `backgroundApi`. */
 export async function openChangeStream(owner: string, signal: AbortSignal): Promise<Response> {
-  const enbox = await browserData.localAccess(owner);
-  await ensureGatewaySession(enbox);
-  if (browserData.getSnapshot().did !== owner) throw new Error('The connected wallet changed.');
-  const response = await fetch(apiUrl('/background/stream'), {
-    credentials: apiCredentials(),
-    cache: 'no-store',
-    signal,
-    headers: { ...authHeaders(), 'X-Enbox-Owner': owner, Accept: 'text/event-stream' },
-  });
-  if (response.status === 401) clearInferenceSessionToken();
-  return response;
+  return gatewayFetch(
+    '/background/stream',
+    { cache: 'no-store', signal, headers: { Accept: 'text/event-stream' } },
+    { expectedOwner: owner, requireConnectedPhase: false },
+  );
 }
 
 export type BackgroundSetupStage =

@@ -9,7 +9,6 @@ import {
   type McpProfileLink,
 } from '@briand/shared/profile-identity';
 import { canonicalJson, isRecord } from '@briand/shared/record-schema';
-import type { SessionSnapshot } from '@briand/shared/session-crdt';
 import { PROFILE_PROTOCOL_URI } from '@briand/shared/module-directory';
 import { iterateRecordPage } from '@briand/shared/typed-module';
 import { suppressedDigestsFromPurgeRows } from '../../memory.js';
@@ -21,7 +20,30 @@ import {
   type McpSessionsPageResult,
   type McpSessionsPageState,
 } from '../server/types.js';
-import { isPermissionError, projectConversationForSearch, readSessionSnapshotsFromEnbox } from '../session-reader.js';
+
+export function isPermissionError(error: unknown): boolean {
+  const err = error as
+    | { status?: { code?: number } | number | string; statusCode?: number; code?: string; name?: string }
+    | undefined;
+  if (err?.status === 'waiting_permission') return true;
+  const numericStatus =
+    typeof err?.status === 'number'
+      ? err.status
+      : typeof err?.status === 'object' && typeof err?.status?.code === 'number'
+        ? err.status.code
+        : typeof err?.statusCode === 'number'
+          ? err.statusCode
+          : undefined;
+  if (numericStatus === 401 || numericStatus === 403) return true;
+  if (err?.name === 'PermissionGrantNotFoundError') return true;
+  if (
+    ['REVOKED', 'NO_DELEGATED_SESSION', 'BACKGROUND_PERMISSION_REQUIRED', 'FORBIDDEN_SCOPE'].includes(err?.code ?? '')
+  ) {
+    return true;
+  }
+  const msg = error instanceof Error ? error.message : String(error ?? '');
+  return /\b(401|403|unauthorized|forbidden|permission\s*grant|revoked)\b/i.test(msg);
+}
 
 interface NativeSessionMessage {
   id: string;
@@ -375,25 +397,12 @@ export async function querySessionsPageFromEnbox(
     else throw new MemoryMcpError('The DWN could not confirm this message read.', 503, 'DWN_UNAVAILABLE');
   }
 
-  let snapshots: Record<string, SessionSnapshot> = {};
-  if (!metadataOnly) {
-    try {
-      snapshots = (await readSessionSnapshotsFromEnbox(enbox, [...targetIds])).snapshots;
-    } catch (error) {
-      if (!isPermissionError(error)) {
-        throw new MemoryMcpError('The DWN could not confirm session history.', 503, 'DWN_UNAVAILABLE');
-      }
-    }
-  }
-
   const sessions: McpSessionRecord[] = [];
   for (const conv of rawConvs) {
-    const snapshot = snapshots[conv.id];
     if (metadataOnly) {
-      if (snapshot?.deleted) continue;
       sessions.push({
         id: conv.id,
-        title: snapshot?.hasExplicitTitle && snapshot.title ? snapshot.title : conv.title,
+        title: conv.title,
         summary: conv.summary,
         updatedAt: conv.updatedAt,
         ...(conv.source ? { source: conv.source } : {}),
@@ -401,22 +410,22 @@ export async function querySessionsPageFromEnbox(
       });
       continue;
     }
-    const projected = projectConversationForSearch(conv, messagesByConv.get(conv.id) ?? [], snapshot);
-    if (projected.deleted) continue;
-    const msgs: McpSessionMessage[] = projected.messages.map(m => ({
-      id: m.id,
-      ...(m.logicalId ? { logicalId: m.logicalId } : {}),
-      role: m.role,
-      content: m.content,
-      createdAt: m.createdAt,
-      ...(m.replyTo ? { replyTo: m.replyTo } : {}),
-    }));
+    const msgs: McpSessionMessage[] = (messagesByConv.get(conv.id) ?? [])
+      .slice()
+      .sort((a, b) => (a.createdAt || '').localeCompare(b.createdAt || '') || a.id.localeCompare(b.id))
+      .map(m => ({
+        id: m.id,
+        ...(m.logicalId ? { logicalId: m.logicalId } : {}),
+        role: m.role,
+        content: m.content,
+        createdAt: m.createdAt,
+        ...(m.replyTo ? { replyTo: m.replyTo } : {}),
+      }));
     sessions.push({
       id: conv.id,
-      title: projected.title,
+      title: conv.title,
       summary: conv.summary,
       ...(msgs.length ? { messages: msgs } : {}),
-      ...(projected.crdtBacked ? { crdtBacked: true } : {}),
       ...(conv.source ? { source: conv.source } : {}),
       ...(conv.externalId ? { externalId: conv.externalId } : {}),
       updatedAt: conv.updatedAt,

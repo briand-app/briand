@@ -46,7 +46,6 @@ export interface McpSessionRecord {
   source?: 'claude' | 'chatgpt' | 'mcp' | 'enbox';
   externalId?: string;
   messages?: McpSessionMessage[];
-  crdtBacked?: boolean;
 }
 
 export type McpSearchCoverage = 'complete' | 'partial' | 'metadata_only';

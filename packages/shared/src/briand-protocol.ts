@@ -7,13 +7,6 @@ export type RecordType = 'conversation' | 'message' | 'memory' | 'trace' | 'feed
 export type JsonData = { [key: string]: unknown };
 export type StoredRecord<T = JsonData> = { id: string; data: T };
 
-export const MAX_SESSION_DELTA_BYTES = 2 * 1024 * 1024;
-export interface SessionAnchorData {
-  schemaVersion: 1;
-  conversationId: string;
-  createdAt: string;
-}
-
 export interface BrowserMetadata {
   key: string;
   value: unknown;
@@ -38,9 +31,9 @@ export const attachmentCodec = recordCodecs.fileEnvelope({
 /**
  * Unified private Briand DWN module: consolidates conversations, messages,
  * memories, full execution/thinking/app-build traces, feedback receipts,
- * encrypted file attachments, multi-device CRDT session logs, imported protocol
- * catalogs/receipts/purge tombstones, capture policies/reviews/receipts, and
- * personal app definitions & source versions under a single encrypted consent.
+ * encrypted file attachments, imported protocol catalogs/receipts/purge
+ * tombstones, capture policies/reviews/receipts, and personal app definitions
+ * & source versions under a single encrypted consent.
  */
 export const BriandProtocol = defineModule({
   definition: {
@@ -77,12 +70,6 @@ export const BriandProtocol = defineModule({
         dataFormats: ['application/octet-stream'],
         encryptionRequired: true,
       },
-      session: {
-        schema: 'https://briand.app/schemas/session-anchor/v1',
-        dataFormats: ['application/json'],
-        encryptionRequired: true,
-      },
-      delta: { dataFormats: ['application/octet-stream'], encryptionRequired: true },
       catalog: {
         schema: 'https://briand.app/schemas/catalog/v1',
         dataFormats: ['application/json'],
@@ -137,16 +124,6 @@ export const BriandProtocol = defineModule({
         $size: { max: attachmentCodec.maxEncodedBytesFor(MAX_ATTACHMENT_BYTES) },
         $tags: { $allowUndefinedTags: false, uploadId: { type: 'string', minLength: 16, maxLength: 128 } },
       },
-      session: {
-        $immutable: true,
-        $size: { max: 8192 },
-        $tags: {
-          $requiredTags: ['conversationKey'],
-          $allowUndefinedTags: false,
-          conversationKey: { type: 'string', minLength: 64, maxLength: 64 },
-        },
-        delta: { $immutable: true, $size: { max: MAX_SESSION_DELTA_BYTES } },
-      },
       catalog: {
         $size: { max: 262_144 },
         $tags: { $requiredTags: ['key'], $allowUndefinedTags: false, key: { type: 'string' } },
@@ -174,8 +151,6 @@ export const BriandProtocol = defineModule({
     trace: recordCodecs.json<JsonData>(),
     feedback: recordCodecs.json<JsonData>(),
     attachment: attachmentCodec,
-    session: recordCodecs.json<SessionAnchorData>(),
-    delta: recordCodecs.bytes(),
     catalog: recordCodecs.json<BrowserMetadata>(),
     opReceipt: recordCodecs.json<BrowserMetadata>(),
     purge: recordCodecs.json<PurgeTombstoneRecord>(),

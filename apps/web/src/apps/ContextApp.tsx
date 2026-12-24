@@ -1,19 +1,79 @@
 import { useEffect, useState } from 'react';
 import { AlertTriangle, Check, LoaderCircle, Pencil, Sparkles } from 'lucide-react';
 import type { BackgroundJob } from '@briand/shared/background-jobs';
-import { backgroundApi } from '../background-client';
+import { backgroundApi, steerJob } from '../background-client';
 import type { ActiveAppPane } from '../chat/ResponseDetails';
 import { browserData } from '../enbox';
 import { JobAccessCard, RenewAccessCard } from '../inbox/JobAccessCard';
 import { approveJobAccess, cancelJob, needsRenewal, renewJobAccess } from '../job-access';
-import { AppBuildModals, AppBuildSteerBox } from './AppBuildExtras';
+import { errorText } from '../shared/ui';
 import AppCreator, { type AppDraft } from './AppCreator';
 import { AppDecision } from './AppDecision';
 import { PublishedAppLinks } from './ShareAppDialog';
+import { AppActionModals, AppVerificationNote, isVerificationBlocked } from './useAppActions';
 import './apps.css';
 import { type JobViewProps, useAppBuildState } from './useAppBuildState';
 
 export { messageAppJobs } from './useAppBuildState';
+
+function AppBuildSteerBox({
+  jobId,
+  steerings,
+  onSteered,
+  onError,
+}: {
+  jobId: string;
+  steerings?: ReadonlyArray<{ id: string; text: string; status: string }>;
+  onSteered(): void;
+  onError(message: string): void;
+}) {
+  const [steerDraft, setSteerDraft] = useState('');
+  const [steeringBusy, setSteeringBusy] = useState(false);
+
+  return (
+    <div className="app-steer-box">
+      {steerings && steerings.length > 0 && (
+        <div className="steering-pills">
+          {steerings.map(note => (
+            <span key={note.id} className={`steering-pill is-${note.status}`}>
+              {note.status === 'applied' ? 'Applied' : 'Queued'}: {note.text}
+            </span>
+          ))}
+        </div>
+      )}
+      <form
+        className="app-steer-form"
+        onSubmit={event => {
+          event.preventDefault();
+          const trimmed = steerDraft.trim();
+          if (!trimmed || steeringBusy) return;
+          setSteeringBusy(true);
+          onError('');
+          void steerJob(jobId, trimmed)
+            .then(() => {
+              setSteerDraft('');
+              onSteered();
+            })
+            .catch(err => onError(errorText(err)))
+            .finally(() => setSteeringBusy(false));
+        }}
+      >
+        <input
+          type="text"
+          value={steerDraft}
+          maxLength={1500}
+          disabled={steeringBusy}
+          aria-label="Guide this app build"
+          placeholder="Guide this build mid-flight (e.g. make it mobile-first)…"
+          onChange={event => setSteerDraft(event.target.value)}
+        />
+        <button type="submit" className="button secondary small" disabled={steeringBusy || !steerDraft.trim()}>
+          {steeringBusy ? <LoaderCircle size={13} className="spin" /> : 'Steer'}
+        </button>
+      </form>
+    </div>
+  );
+}
 
 export function AppBuildCard({
   owner,
@@ -71,30 +131,9 @@ export function AppBuildCard({
       )}
       {s.buildMeta && <p className="app-build-meta">{s.buildMeta}</p>}
       {s.description && <p className="field-hint">{s.description}</p>}
-      {s.verificationBadge && !s.working && (
-        <div
-          className={`app-verification-note is-${s.verificationBadge.tone}`}
-          role={s.verificationBadge.tone === 'error' ? 'alert' : 'status'}
-        >
-          <span className="app-verification-pill">{s.verificationBadge.label}</span>
-          {s.verificationBadge.detail && <span>{s.verificationBadge.detail}</span>}
-        </div>
-      )}
-      {s.heroPreview && s.appId && s.version && !s.confirmedDeleted && (
-        <div className="app-card-preview-strip">
-          <button
-            type="button"
-            className="app-card-preview-thumb"
-            onClick={s.openPreview}
-            aria-label={`Preview ${s.name} (sample data)`}
-          >
-            <img src={`data:${s.heroPreview.mimeType};base64,${s.heroPreview.data}`} alt={s.heroPreview.caption} />
-            <span className="app-card-preview-badge">Sample data</span>
-          </button>
-        </div>
-      )}
+      {!s.working && <AppVerificationNote verification={s.verification} />}
       {s.error ? (
-        <p role="alert" className="background-error">
+        <p role="alert" className="inline-error">
           {s.error}
         </p>
       ) : null}
@@ -154,12 +193,12 @@ export function AppBuildCard({
           </button>
         )}
         {s.appId && s.version && !s.confirmedDeleted && (
-          <button className="button secondary" onClick={s.openPreview}>
+          <button type="button" className="button secondary" onClick={s.openPreview}>
             {onOpenInPane && s.url ? 'Open beside chat' : 'Preview app'}
           </button>
         )}
         {s.editableApp && s.version && !s.working && !s.confirmedDeleted && (
-          <button type="button" className="button secondary" disabled={s.busy} onClick={() => s.setEditing(true)}>
+          <button type="button" className="button secondary" disabled={s.busy} onClick={s.openEditDialog}>
             <Pencil size={14} /> Edit app
           </button>
         )}
@@ -169,9 +208,8 @@ export function AppBuildCard({
           !s.working &&
           !s.publishInProgress &&
           (!s.publication || s.publication.status === 'cancelled' || s.confirmedUnpublished) &&
-          s.verification?.status !== 'failed' &&
-          s.verification?.status !== 'unavailable' && (
-            <button className="button primary" disabled={s.busy} onClick={() => void s.publish()}>
+          !isVerificationBlocked(s.verification) && (
+            <button type="button" className="button primary" disabled={s.busy} onClick={() => void s.publish()}>
               {s.busy ? 'Publishing…' : 'Publish app'}
             </button>
           )}
@@ -187,12 +225,13 @@ export function AppBuildCard({
           </button>
         )}
         {restart && s.build?.status === 'cancelled' && (
-          <button className="button secondary" disabled={s.busy} onClick={restart}>
+          <button type="button" className="button secondary" disabled={s.busy} onClick={restart}>
             Create again
           </button>
         )}
         {s.active && ['failed', 'waiting_configuration'].includes(s.active.status) && (
           <button
+            type="button"
             className="button secondary"
             disabled={s.busy}
             onClick={() =>
@@ -203,22 +242,12 @@ export function AppBuildCard({
           </button>
         )}
       </div>
-      <AppBuildModals
-        owner={owner}
-        appId={s.appId}
-        version={s.version}
-        name={s.name}
-        url={s.url}
-        versionIsPublished={s.versionIsPublished}
-        preview={s.preview}
+      <AppActionModals
+        ownerDid={owner}
+        actions={s.actions}
+        preview={s.previewTarget}
         onClosePreview={() => s.setPreview(false)}
-        sharingApp={s.sharingApp}
-        onCloseShare={s.closeShare}
-        editing={s.editing}
-        editableApp={s.editableApp}
-        appContext={s.build?.appContext}
-        onCloseEdit={() => s.setEditing(false)}
-        onEditCreated={s.handleEditCreated}
+        onCreated={s.handleEditCreated}
       />
     </article>
   );

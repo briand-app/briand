@@ -1,10 +1,11 @@
 import { useCallback, useEffect, useRef, useState, useSyncExternalStore } from 'react';
 import type { AccountOverviewResponse } from '@briand/shared/account-overview';
-import { API_BASE, api, type RedeemEntitlementsResponse } from '../api';
+import { API_BASE, type RedeemEntitlementsResponse } from '../api';
+import { gatewayApi } from '../approval-service';
 import { browserBackground } from '../background-client';
 import { browserData } from '../enbox';
 import { errorText } from '../error-text';
-import { ensureInferenceSession, retrySignInNow } from '../inference-auth';
+import { retrySignInNow } from '../inference-auth';
 import {
   type BlindToken,
   createStarterStorageMessageListener,
@@ -16,8 +17,6 @@ import {
   hasUnboundOnboardingStorageSplit,
   hasUnresolvedOnboardingHandoff,
   type InvitePreview,
-  PendingCreditsAmbiguousError,
-  PendingCreditsExpiredError,
   planBriandAllocation,
   prepareOnboardingStorageHandoff,
   previewMintInvite,
@@ -35,13 +34,11 @@ export async function redeemBlindTokensOnGateway(
   ownerDid: string,
   blindTokens: readonly BlindToken[],
 ): Promise<RedeemEntitlementsResponse> {
-  const enbox = await browserData.localAccess(ownerDid);
-  retrySignInNow();
-  await ensureInferenceSession(enbox);
-  return api<RedeemEntitlementsResponse>('/entitlements/redeem', {
-    method: 'POST',
-    body: JSON.stringify({ blindTokens }),
-  });
+  return gatewayApi<RedeemEntitlementsResponse>(
+    '/entitlements/redeem',
+    { method: 'POST', body: JSON.stringify({ blindTokens }) },
+    { expectedOwner: ownerDid, requireConnectedPhase: false, retrySignIn: true },
+  );
 }
 
 export async function verifyMintInviteCode(
@@ -64,19 +61,6 @@ export function formatBriandPackSummary(vmDays: number, llmUsd: number, separato
   if (vmDays > 0) parts.push(`${vmDays}-day Workspace Pass`);
   if (llmUsd > 0) parts.push(`$${llmUsd.toFixed(2)} AI credits`);
   return parts.join(separator);
-}
-
-export function classifyPendingCreditsError(
-  err: unknown,
-  fallbackBatchId = '',
-): { reason?: 'ambiguous' | 'expired'; batchId?: string; message: string } {
-  if (err instanceof PendingCreditsAmbiguousError) {
-    return { reason: 'ambiguous', batchId: err.batchId || fallbackBatchId || undefined, message: err.message };
-  }
-  if (err instanceof PendingCreditsExpiredError) {
-    return { reason: 'expired', batchId: err.batchId || fallbackBatchId || undefined, message: err.message };
-  }
-  return { message: errorText(err) };
 }
 
 function readInitialPendingInviteCode(): string | null {
@@ -230,10 +214,11 @@ export function useOnboardingInvite() {
         let vmSeatActive = Boolean(retried?.status?.vmSeatActive);
         if (!retried) {
           try {
-            const enbox = await browserData.localAccess(ownerDid);
-            retrySignInNow();
-            await ensureInferenceSession(enbox);
-            const overview = await api<AccountOverviewResponse>('/account/overview');
+            const overview = await gatewayApi<AccountOverviewResponse>(
+              '/account/overview',
+              {},
+              { expectedOwner: ownerDid, requireConnectedPhase: false, retrySignIn: true },
+            );
             vmSeatActive = Boolean(overview.entitlements?.vmSeatActive);
           } catch {
             vmSeatActive = false;
@@ -278,7 +263,7 @@ export function useOnboardingInvite() {
         return true;
       } catch (err) {
         if (!isStale()) {
-          setInviteApplyError(classifyPendingCreditsError(err).message);
+          setInviteApplyError(errorText(err));
         }
         return false;
       } finally {

@@ -14,7 +14,6 @@ export const STARTER_STORAGE_BLOCKS_MAX = 10;
 
 export const MINT_CHANGE_PREFIX = 'briand:mint-change:v1:';
 export const PENDING_BRIAND_PREFIX = 'briand:pending-briand-tokens:v1:';
-export const PENDING_BRIAND_META_PREFIX = 'briand:pending-briand-meta:v1:';
 export const PENDING_INVITE_CODE_KEY = 'briand:pending-invite-code:v1';
 export const ONBOARDING_MINT_TOKENS_KEY = 'briand:onboarding-mint-tokens:v1';
 export const ONBOARDING_STORAGE_SPLIT_KEY = 'briand:onboarding-storage-split:v1';
@@ -131,17 +130,6 @@ export interface OnboardingStorageHandoff {
   boundOwnerDid?: string;
 }
 
-export interface PendingBriandBatchMeta {
-  batchId: string;
-  redeemBeforeByKid: Record<string, string>;
-}
-
-export interface ClearPendingBatchResult {
-  cleared: boolean;
-  currentBatchId: string;
-  remainingCount: number;
-}
-
 export interface StarterPackPlan {
   storageBlocksPerNode: number;
   storageCredits: number;
@@ -167,62 +155,4 @@ export interface ReclaimOnboardingSplitResult {
   unresolved: boolean;
   ownerMismatch?: boolean;
   restoredCredits: number;
-}
-
-export function isTokenAlreadySpentError(err: unknown): boolean {
-  if (!err || typeof err !== 'object') return false;
-  const code = (err as { code?: unknown }).code;
-  const status = (err as { status?: unknown }).status;
-  return (
-    code === 'TOKEN_ALREADY_SPENT' ||
-    (status === 409 && /already been redeemed/i.test(String((err as { message?: unknown }).message ?? '')))
-  );
-}
-
-export function isUnknownKeyError(err: unknown): boolean {
-  if (!err || typeof err !== 'object') return false;
-  const code = (err as { code?: unknown }).code;
-  const status = (err as { status?: unknown }).status;
-  return (
-    code === 'UNKNOWN_KEY_ID' ||
-    (status === 400 && /unknown.*key|signing key/i.test(String((err as { message?: unknown }).message ?? '')))
-  );
-}
-
-export function isTokenExpiredError(err: unknown): boolean {
-  if (!err || typeof err !== 'object') return false;
-  const code = (err as { code?: unknown }).code;
-  const status = (err as { status?: unknown }).status;
-  return (
-    code === 'TOKEN_EXPIRED' ||
-    (status === 400 && /token.*expired|expired.*token/i.test(String((err as { message?: unknown }).message ?? '')))
-  );
-}
-
-export class PendingCreditsAmbiguousError extends Error {
-  readonly code = 'PENDING_CREDITS_UNRESOLVED';
-  readonly status = 409;
-  readonly batchId: string;
-  constructor(
-    message = 'These pending credits were already marked spent on the server, so Briand could not confirm whether they applied to this account. Check Settings → Plan & Credits before dismissing or redeeming another invite.',
-    batchId = '',
-  ) {
-    super(message);
-    this.name = 'PendingCreditsAmbiguousError';
-    this.batchId = batchId;
-  }
-}
-
-export class PendingCreditsExpiredError extends Error {
-  readonly code = 'PENDING_CREDITS_EXPIRED';
-  readonly status = 400;
-  readonly batchId: string;
-  constructor(
-    message = 'These pending credits expired past their Mint redemption window and can no longer be applied. Dismiss this expired batch to redeem a new invite.',
-    batchId = '',
-  ) {
-    super(message);
-    this.name = 'PendingCreditsExpiredError';
-    this.batchId = batchId;
-  }
 }

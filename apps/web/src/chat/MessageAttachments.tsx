@@ -5,7 +5,7 @@ import { browserAttachments } from '../attachment-store';
 import { browserData } from '../enbox';
 import { isImageAttachment, sanitizeAttachmentRefs, type AttachmentRef } from '@briand/shared/attachments';
 import { fileSize } from './AttachmentComposer';
-import './attachments.css';
+import './chat-workspace.css';
 const video = (mime: string) => ['video/mp4', 'video/webm'].includes(mime);
 interface Request {
   owner: string;

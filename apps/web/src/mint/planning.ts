@@ -189,67 +189,36 @@ export function selectBatchTokens(
   indexed.sort((a, b) => b.credits - a.credits);
   const picked = indexed.slice(0, MAX_EXCHANGE_INPUTS);
   const pickedIndices = new Set(picked.map(p => p.idx));
-  const selected = picked.map(p => p.token);
-  const rest = allTokens.filter((_, idx) => !pickedIndices.has(idx));
   return {
-    selected,
-    rest,
+    selected: picked.map(p => p.token),
+    rest: allTokens.filter((_, idx) => !pickedIndices.has(idx)),
     credits: picked.reduce((sum, p) => sum + p.credits, 0),
   };
 }
 
+/** Greedy largest-first subset selection — always exact for powers-of-4 Mint denominations (c1, c4, c16). */
 export function selectExactTokenSubset(
   tokens: readonly BlindToken[],
   targetCredits: number,
   config: MintConfigDocument,
 ): { selected: BlindToken[]; remaining: BlindToken[] } | null {
-  if (targetCredits === 0) {
-    return { selected: [], remaining: [...tokens] };
-  }
-  const sums: Array<number[] | null> = new Array(targetCredits + 1).fill(null);
-  sums[0] = [];
-  for (let i = 0; i < tokens.length; i++) {
-    const value = tokenCreditValue(tokens[i]!, config);
-    if (value <= 0 || value > targetCredits) continue;
-    for (let s = targetCredits; s >= value; s--) {
-      const prev = sums[s - value];
-      if (prev !== null && sums[s] === null) {
-        sums[s] = [...prev, i];
-      }
+  if (targetCredits === 0) return { selected: [], remaining: [...tokens] };
+  const ranked = tokens
+    .map((token, idx) => ({ idx, credits: tokenCreditValue(token, config) }))
+    .filter(item => item.credits > 0 && item.credits <= targetCredits)
+    .sort((a, b) => b.credits - a.credits);
+  let remaining = targetCredits;
+  const chosen = new Set<number>();
+  for (const item of ranked) {
+    if (item.credits <= remaining) {
+      chosen.add(item.idx);
+      remaining -= item.credits;
+      if (remaining === 0) break;
     }
-    if (sums[targetCredits] !== null) break;
   }
-  const pickedIndices = sums[targetCredits];
-  if (!pickedIndices) return null;
-  const chosenSet = new Set(pickedIndices);
+  if (remaining !== 0) return null;
   return {
-    selected: tokens.filter((_, idx) => chosenSet.has(idx)),
-    remaining: tokens.filter((_, idx) => !chosenSet.has(idx)),
+    selected: tokens.filter((_, idx) => chosen.has(idx)),
+    remaining: tokens.filter((_, idx) => !chosen.has(idx)),
   };
-}
-
-function fnv1a64Hex(input: string, seed: bigint): string {
-  let hash = seed;
-  const prime = 0x100000001b3n;
-  const mask = 0xffffffffffffffffn;
-  for (let i = 0; i < input.length; i += 1) {
-    hash ^= BigInt(input.charCodeAt(i));
-    hash = (hash * prime) & mask;
-  }
-  return hash.toString(16).padStart(16, '0');
-}
-
-/**
- * Deterministic opaque local identifier for a pending Briand token batch.
- * Distinguishes even same-size batches without exposing raw blind tokens.
- */
-export function computePendingBriandBatchId(tokens: readonly BlindToken[]): string {
-  if (tokens.length === 0) return '';
-  const canonical = tokens
-    .map(t => `${t.kid}\u0000${t.msg}\u0000${t.sig}`)
-    .sort()
-    .join('\u0001');
-  const h1 = fnv1a64Hex(canonical, 0xcbf29ce484222325n);
-  const h2 = fnv1a64Hex(`${tokens.length}:${canonical}`, 0x84222325cbf29ce4n);
-  return `batch:v1:${tokens.length}:${h1}${h2}`;
 }

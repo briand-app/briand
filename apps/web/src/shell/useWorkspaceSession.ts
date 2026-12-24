@@ -125,7 +125,7 @@ export function useWorkspaceSession({ invite, data, nav, bridgeRef }: UseWorkspa
   const [connectNote, setConnectNote] = useState('');
   const [justConnected, setJustConnected] = useState(false);
   const [userProfile, setUserProfile] = useState<UserProfile | null>(null);
-  const [profileSyncCurrent, setProfileSyncCurrent] = useState(false);
+  const [profileLoaded, setProfileLoaded] = useState(false);
   const profileAvatarUrl = useBlobUrl(userProfile?.avatarBlob);
   const profileHeroUrl = useBlobUrl(userProfile?.heroBlob);
   const [profileWizardMode, setProfileWizardMode] = useState<ProfileWizardMode>(null);
@@ -163,14 +163,24 @@ export function useWorkspaceSession({ invite, data, nav, bridgeRef }: UseWorkspa
         setUserProfile(null);
         setProfileWizardMode(null);
       }
-      setProfileSyncCurrent(false);
+      setProfileLoaded(false);
       return;
     }
-    return browserProfile.observe(owner, ({ profile, current }) => {
-      if (browserData.getSnapshot().did !== owner) return;
-      setUserProfile(prev => profile ?? prev);
-      setProfileSyncCurrent(current);
+    let active = true;
+    const unsub = browserProfile.subscribe(owner, profile => {
+      if (!active || browserData.getSnapshot().did !== owner) return;
+      setUserProfile(profile);
+      setProfileLoaded(true);
     });
+    void browserProfile.load(owner).then(profile => {
+      if (!active || browserData.getSnapshot().did !== owner) return;
+      if (profile) setUserProfile(profile);
+      setProfileLoaded(profile !== null);
+    });
+    return () => {
+      active = false;
+      unsub();
+    };
   }, [browser.did, dataConnected, needsRenewal, tenantInactive, protocolRevision]);
 
   useEffect(() => {
@@ -181,7 +191,7 @@ export function useWorkspaceSession({ invite, data, nav, bridgeRef }: UseWorkspa
       needsRenewal ||
       definitionOutdated ||
       tenantInactive ||
-      !profileSyncCurrent ||
+      !profileLoaded ||
       !userProfile?.isNewlyCreated ||
       focusedJobId ||
       applyingInvite ||
@@ -207,7 +217,7 @@ export function useWorkspaceSession({ invite, data, nav, bridgeRef }: UseWorkspa
     needsRenewal,
     definitionOutdated,
     tenantInactive,
-    profileSyncCurrent,
+    profileLoaded,
     userProfile?.isNewlyCreated,
     focusedJobId,
     applyingInvite,

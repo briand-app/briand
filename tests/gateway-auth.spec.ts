@@ -7,8 +7,7 @@ test('failed gateway authentication prevents connector and enclave requests', as
     route.fulfill({
       contentType: 'application/javascript',
       body: `
-export const ensureGatewaySession=async()=>{throw new Error('Wallet permission check is unavailable.');};
-export const ensureInferenceSession=ensureGatewaySession;
+export const ensureInferenceSession=async()=>{throw new Error('Wallet permission check is unavailable.');};
 export const retrySignInNow=()=>{};
 `,
     }),

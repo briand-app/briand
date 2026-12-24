@@ -71,12 +71,12 @@ export default function ResponseDetails({
     >
       <div className="panel-heading">
         {activeApp ? (
-          <div className="panel-tabs" role="tablist" aria-label="Side panel view">
+          <div className="segmented" role="tablist" aria-label="Side panel view">
             <button
               type="button"
               role="tab"
               aria-selected={paneTab === 'app'}
-              className={`panel-tab${paneTab === 'app' ? ' is-active' : ''}`}
+              className={paneTab === 'app' ? 'is-active' : undefined}
               onClick={() => setPaneTab('app')}
             >
               <Sparkles size={14} aria-hidden="true" />
@@ -86,7 +86,7 @@ export default function ResponseDetails({
               type="button"
               role="tab"
               aria-selected={paneTab === 'details'}
-              className={`panel-tab${paneTab === 'details' ? ' is-active' : ''}`}
+              className={paneTab === 'details' ? 'is-active' : undefined}
               onClick={() => setPaneTab('details')}
             >
               <Zap size={14} aria-hidden="true" />

@@ -1,7 +1,7 @@
 import { mkdtempSync, rmSync } from 'node:fs';
 import { tmpdir } from 'node:os';
 import { join } from 'node:path';
-import { test, expect } from '@playwright/test';
+import { test, expect, type Page } from '@playwright/test';
 import { createBackgroundSseServer } from './background-api-mock';
 import { PROTOCOL_CATALOG } from '@briand/shared/protocol-catalog';
 import { isPlatformModule } from '@briand/shared/module-directory';
@@ -23,6 +23,44 @@ import {
   tasks,
   watchlist,
 } from './workspace-mock';
+
+const SAMPLE_APP_JS = 'export default function App() { return "Live preview"; }';
+
+/** Enables live draft preview by populating `app.js` in the mocked artifact and serving a minimal sandbox handshake on `preview.on.briand.app/sandbox`. */
+async function enableLiveDraftPreview(
+  page: Page,
+  artifact: { files: ReturnType<typeof artifactFile>[] },
+  manifest: unknown,
+) {
+  artifact.files = [
+    artifactFile('manifest.json', JSON.stringify(manifest)),
+    artifactFile('app.js', SAMPLE_APP_JS),
+    artifactFile('styles.css', 'body { font-family: sans-serif; }'),
+    artifactFile('modules.json', '[]'),
+    artifactFile('fixtures.json', '{}'),
+  ];
+  await page.route('https://preview.on.briand.app/sandbox', route =>
+    route.fulfill({
+      status: 200,
+      contentType: 'text/html; charset=utf-8',
+      body: `<!doctype html><html><body><main id="root">Booting…</main><script>
+        window.addEventListener('message', (event) => {
+          const data = event.data;
+          if (!data || data.type !== 'briand:preview-boot' || !event.ports || !event.ports[0]) return;
+          const port = event.ports[0];
+          const root = document.getElementById('root');
+          root.dataset.theme = data.theme || 'light';
+          root.textContent = 'Live preview: ' + ((data.manifest && data.manifest.name) || 'App');
+          port.onmessage = (e) => {
+            if (e.data && e.data.type === 'briand:preview-theme') root.dataset.theme = e.data.theme;
+          };
+          port.postMessage({ type: 'briand:preview-mounted' });
+        });
+        window.parent.postMessage({ type: 'briand:preview-ready' }, '*');
+      </script></body></html>`,
+    }),
+  );
+}
 
 test('a collection builds from two modules with a user requirement and an explicit read-only limit', async ({
   page,
@@ -154,6 +192,7 @@ test('a save to two modules preselects both, then builds, previews and publishes
   page,
 }) => {
   const mock = await mockWorkspace(page);
+  await enableLiveDraftPreview(page, mock.artifact, mock.app.manifest);
   mock.records.conversation.push({ id: 'thread-1', title: 'Stocks', createdAt: date, updatedAt: date });
   mock.records.message.push({
     id: 'saved-1',
@@ -181,9 +220,12 @@ test('a save to two modules preselects both, then builds, previews and publishes
   mock.jobs[0].result = { app: mock.app, versionId: mock.versionId };
   await page.reload();
   await build.getByRole('button', { name: 'Preview app' }).click();
-  await expect(page.getByText('Demo screenshots (sample data)')).toBeVisible();
-  await expect(page.locator('.app-screenshot-stage figcaption')).toHaveText('Desktop · Overview (sample data)');
-  await expect(page.locator('iframe')).toHaveCount(0);
+  await expect(page.getByText('Sample data (draft)')).toBeVisible();
+  const previewFrame = page.locator('iframe.app-live-iframe');
+  await expect(previewFrame).toHaveAttribute('sandbox', 'allow-scripts allow-forms');
+  await expect(previewFrame).toHaveAttribute('referrerpolicy', 'no-referrer');
+  await expect(page.frameLocator('iframe.app-live-iframe').getByText('Live preview: My watchlist')).toBeVisible();
+  expect(mock.requests.some(request => (request as { url?: string }).url?.includes('preview=1'))).toBe(false);
   await page.getByRole('button', { name: 'Close preview' }).click();
   await build.getByRole('button', { name: 'Publish app' }).click();
   await expect(build).toContainText('Publishing');
@@ -308,11 +350,11 @@ test('sharing a field with an outside service is one clear choice, with no typin
 
 test('a connector preview link opens the requested saved app version', async ({ page }) => {
   const mock = await mockWorkspace(page);
+  await enableLiveDraftPreview(page, mock.artifact, mock.app.manifest);
   await page.goto(`/?view=apps&app=${mock.app.appId}&version=${mock.versionId}`);
   await expect(page.getByRole('dialog', { name: 'My watchlist' })).toBeVisible();
-  await expect(page.getByText('Demo screenshots (sample data)')).toBeVisible();
-  await expect(page.locator('.app-screenshot-stage figcaption')).toHaveText('Desktop · Overview (sample data)');
-  await expect(page.locator('iframe')).toHaveCount(0);
+  await expect(page.getByText('Sample data (draft)')).toBeVisible();
+  await expect(page.frameLocator('iframe.app-live-iframe').getByText('Live preview: My watchlist')).toBeVisible();
 });
 
 for (const mode of ['keep', 'all-write', 'read-only'] as const) {
@@ -361,16 +403,18 @@ for (const mode of ['keep', 'all-write', 'read-only'] as const) {
   });
 }
 
-test('an app preview renders demo screenshots and keeps optional actions tucked away', async ({ page }, testInfo) => {
+test('an app preview renders live interactive preview and keeps optional actions tucked away', async ({
+  page,
+}, testInfo) => {
   const mock = await mockWorkspace(page);
+  await enableLiveDraftPreview(page, mock.artifact, mock.app.manifest);
   await page.goto('/?view=apps');
   const previewButton = page.getByRole('button', { name: 'Preview app' });
   await expect(previewButton).toBeVisible();
   await page.screenshot({ path: `/tmp/briand-app-library-${testInfo.project.name}.png`, fullPage: true });
   await previewButton.click();
-  await expect(page.getByText('Demo screenshots (sample data)')).toBeVisible();
-  await expect(page.locator('.app-screenshot-stage figcaption')).toHaveText('Desktop · Overview (sample data)');
-  await expect(page.locator('iframe')).toHaveCount(0);
+  await expect(page.getByText('Sample data (draft)')).toBeVisible();
+  await expect(page.frameLocator('iframe.app-live-iframe').getByText('Live preview: My watchlist')).toBeVisible();
   await expect(page.getByRole('button', { name: 'Export source' })).toBeHidden();
   await page.getByText('App options', { exact: true }).click();
   await expect(page.getByRole('button', { name: 'Export source' })).toBeVisible();
@@ -380,18 +424,17 @@ test('an app preview renders demo screenshots and keeps optional actions tucked 
   await expect(previewButton).toBeFocused();
 });
 
-test('an app version without captured screenshots shows a clear empty state with no iframe', async ({ page }) => {
-  const { app, artifact, versionId } = await mockWorkspace(page);
-  artifact.previews = [];
+test('an app version without an interactive bundle shows a clear error state with no iframe', async ({ page }) => {
+  const { app, versionId } = await mockWorkspace(page);
   await page.goto(`/?view=apps&app=${app.appId}&version=${versionId}`);
-  await expect(page.getByText('Preview screenshots aren’t available for this version yet.')).toBeVisible();
+  await expect(page.getByRole('alert')).toContainText('This version does not contain an interactive bundle.');
   await expect(page.locator('iframe')).toHaveCount(0);
 });
 
-test('an app preview renders desktop and mobile demo screenshots with viewport framing and external service disclosure', async ({
+test('an app preview renders live interactive preview with desktop/mobile viewport switching and external service disclosure', async ({
   page,
 }) => {
-  const { app, artifact, versionId, desktopPreviewJpeg, mobilePreviewJpeg } = await mockWorkspace(page);
+  const { app, artifact, versionId, requests } = await mockWorkspace(page);
   (app.manifest as { dataSources: unknown[] }).dataSources = [
     {
       id: 'esri-topo-tiles',
@@ -401,62 +444,43 @@ test('an app preview renders desktop and mobile demo screenshots with viewport f
       format: 'text',
     },
   ];
-  artifact.files = [artifactFile('manifest.json', JSON.stringify(app.manifest))];
-  artifact.previews = [
-    {
-      id: 'desktop-overview',
-      caption: 'Desktop · Overview (sample data)',
-      width: 1280,
-      height: 800,
-      viewport: 'desktop',
-      mimeType: 'image/jpeg',
-      data: desktopPreviewJpeg,
-    },
-    {
-      id: 'mobile-overview',
-      caption: 'Mobile · Overview (sample data)',
-      width: 390,
-      height: 844,
-      viewport: 'mobile',
-      mimeType: 'image/jpeg',
-      data: mobilePreviewJpeg,
-    },
-    {
-      id: 'desktop-map-view',
-      caption: 'Desktop · Map View (sample data)',
-      width: 1280,
-      height: 800,
-      viewport: 'desktop',
-      mimeType: 'image/jpeg',
-      data: desktopPreviewJpeg,
-    },
-  ];
+  await enableLiveDraftPreview(page, artifact, app.manifest);
 
   await page.goto(`/?view=apps&app=${app.appId}&version=${versionId}`);
 
-  await expect(page.getByText('Demo screenshots (sample data)')).toBeVisible();
-  await expect(page.locator('iframe')).toHaveCount(0);
-  await expect(page.getByText('1 / 3')).toBeVisible();
-  await expect(page.locator('.app-viewport-badge')).toHaveText('Desktop');
-  await expect(page.locator('.app-screenshot-stage')).toHaveClass(/is-desktop/);
-  await expect(page.locator('.app-screenshot-stage figcaption')).toHaveText('Desktop · Overview (sample data)');
-  await expect(page.getByText('External services used by this app')).toBeVisible();
-  await expect(
-    page.getByText('https://server.arcgisonline.com/ArcGIS/rest/services/World_Topo_Map/MapServer/tile/{z}/{y}/{x}'),
-  ).toBeVisible();
-  await expect(page.getByText('display interactive map tiles')).toBeVisible();
+  await expect(page.getByText('Sample data (draft)')).toBeVisible();
+  const stage = page.locator('.app-live-stage');
+  const frame = page.locator('iframe.app-live-iframe');
+  await expect(frame).toHaveAttribute('sandbox', 'allow-scripts allow-forms');
+  await expect(frame).toHaveAttribute('referrerpolicy', 'no-referrer');
+  await expect(page.frameLocator('iframe.app-live-iframe').getByText('Live preview: My watchlist')).toBeVisible();
 
-  await page.getByRole('button', { name: 'Next screenshot' }).click();
-  await expect(page.getByText('2 / 3')).toBeVisible();
-  await expect(page.locator('.app-viewport-badge')).toHaveText('Mobile');
-  await expect(page.locator('.app-screenshot-stage')).toHaveClass(/is-mobile/);
-  await expect(page.locator('.app-screenshot-stage figcaption')).toHaveText('Mobile · Overview (sample data)');
+  const desktopBtn = page.getByRole('button', { name: 'Desktop width' });
+  const mobileBtn = page.getByRole('button', { name: 'Mobile width' });
+  await expect(stage).toHaveClass(/is-desktop/);
+  await expect(desktopBtn).toHaveAttribute('aria-pressed', 'true');
+  await expect(mobileBtn).toHaveAttribute('aria-pressed', 'false');
 
-  await page.getByRole('button', { name: 'Previous screenshot' }).click();
-  await expect(page.locator('.app-screenshot-stage figcaption')).toHaveText('Desktop · Overview (sample data)');
+  await mobileBtn.click();
+  await expect(stage).toHaveClass(/is-mobile/);
+  await expect(mobileBtn).toHaveAttribute('aria-pressed', 'true');
+  await expect(desktopBtn).toHaveAttribute('aria-pressed', 'false');
 
-  await page.getByRole('button', { name: 'Desktop · Map View (sample data)' }).click();
-  await expect(page.getByText('3 / 3')).toBeVisible();
+  await desktopBtn.click();
+  await expect(stage).toHaveClass(/is-desktop/);
+  await expect(desktopBtn).toHaveAttribute('aria-pressed', 'true');
+
+  const servicesBtn = page.getByRole('button', { name: '1 service' });
+  await expect(servicesBtn).toHaveAttribute('aria-expanded', 'false');
+  await servicesBtn.click();
+  await expect(servicesBtn).toHaveAttribute('aria-expanded', 'true');
+  const servicesDrawer = page.getByRole('region', { name: 'External services' });
+  await expect(servicesDrawer).toContainText('Esri ArcGIS World Topo Tiles');
+  await expect(servicesDrawer).toContainText(
+    'https://server.arcgisonline.com/ArcGIS/rest/services/World_Topo_Map/MapServer/tile/{z}/{y}/{x}',
+  );
+  await expect(servicesDrawer).toContainText('display interactive map tiles');
+  expect(requests.some(request => (request as { url?: string }).url?.includes('preview=1'))).toBe(false);
 });
 
 test('a running app build says what it is doing in plain words', async ({ page }) => {
@@ -731,10 +755,11 @@ test('launched apps can be edited directly from Your apps library with added mod
   });
 });
 
-test('screenshot-only app preview works under strict production CSP with zero iframes or violations', async ({
+test('live interactive app preview works under strict production CSP with isolated sandbox iframe and zero violations', async ({
   page,
 }) => {
-  await mockWorkspace(page);
+  const mock = await mockWorkspace(page);
+  await enableLiveDraftPreview(page, mock.artifact, mock.app.manifest);
   await page.addInitScript(() => {
     (window as any).__cspViolations = [];
     window.addEventListener('securitypolicyviolation', e => {
@@ -753,7 +778,7 @@ test('screenshot-only app preview works under strict production CSP with zero if
         ...response.headers(),
         'x-frame-options': 'DENY',
         'content-security-policy':
-          "default-src 'self'; img-src 'self' data: blob:; media-src 'self' blob:; style-src 'self' 'unsafe-inline'; script-src 'self' 'unsafe-inline'; connect-src 'self' https: wss: ws:; worker-src 'self' blob:; font-src 'self'; frame-ancestors 'none'; base-uri 'self'; form-action 'self'",
+          "default-src 'self'; img-src 'self' data: blob:; media-src 'self' blob:; style-src 'self' 'unsafe-inline'; script-src 'self' 'unsafe-inline'; connect-src 'self' https: wss: ws:; worker-src 'self' blob:; font-src 'self'; frame-src 'self' https://*.on.briand.app; frame-ancestors 'none'; base-uri 'self'; form-action 'self'",
       };
       await route.fulfill({ response, headers });
     },
@@ -777,8 +802,11 @@ test('screenshot-only app preview works under strict production CSP with zero if
   });
   await page.goto('/?view=apps');
   await page.getByRole('button', { name: 'Preview app' }).click();
-  await expect(page.getByText('Demo screenshots (sample data)')).toBeVisible();
-  await expect(page.locator('iframe')).toHaveCount(0);
+  await expect(page.getByText('Sample data (draft)')).toBeVisible();
+  const frame = page.locator('iframe.app-live-iframe');
+  await expect(frame).toHaveAttribute('sandbox', 'allow-scripts allow-forms');
+  await expect(frame).toHaveAttribute('referrerpolicy', 'no-referrer');
+  await expect(page.frameLocator('iframe.app-live-iframe').getByText('Live preview: My watchlist')).toBeVisible();
   expect(requestedPreviewIframe).toBe(false);
   expect(await page.evaluate(() => (window as any).__cspViolations)).toEqual([]);
   expect(errors).toEqual([]);
@@ -899,7 +927,7 @@ test('instant editable app ideas open AppCreator prefilled once and suppress del
   await expect(page.getByRole('button', { name: 'Create app', exact: true })).toHaveCount(0);
 });
 
-test('truthful build progress, verified preview badge, and sample preview thumbnail stay consistent across Chat and Apps', async ({
+test('truthful build progress, verified preview badge, and live preview launch stay consistent across Chat and Apps', async ({
   page,
 }, testInfo) => {
   const mock = await mockWorkspace(page);
@@ -949,7 +977,7 @@ test('truthful build progress, verified preview badge, and sample preview thumbn
   await expect(card.locator('.app-build-steps')).not.toContainText('Publishing');
   await captureThemeScreenshots(page, 'build-repair', testInfo.project.name, card);
 
-  // 2. Build completes as verified -> shows Verified preview badge, Sample data thumbnail, and Publish app
+  // 2. Build completes as verified -> shows Verified preview badge, Preview app, and Publish app without eager ?preview=1 fetches
   const readyApp = {
     ...mock.app,
     appId: 'app-ready-1',
@@ -988,14 +1016,9 @@ test('truthful build progress, verified preview badge, and sample preview thumbn
 
   await page.reload();
   await expect(card).toContainText('Verified preview');
-  await expect(card.getByText('Sample data', { exact: true })).toBeVisible();
-  const thumbImg = card.locator('.app-card-preview-thumb img');
-  await expect(thumbImg).toBeVisible();
-  const dims = await thumbImg.evaluate((el: HTMLImageElement) => ({ w: el.naturalWidth, h: el.naturalHeight }));
-  expect(dims.w).toBeGreaterThanOrEqual(400);
-  expect(dims.h).toBeGreaterThanOrEqual(250);
   await expect(card.getByRole('button', { name: 'Preview app', exact: true })).toBeVisible();
   await expect(card.getByRole('button', { name: 'Publish app', exact: true })).toBeVisible();
+  expect(mock.requests.some(request => request.path.endsWith('/artifact'))).toBe(false);
 
   await page.goto('/?view=apps');
   await expect(page.getByText('Conference Itinerary')).toBeVisible();
@@ -1273,7 +1296,7 @@ test('unknown custom collections stay label-only even with event/task paths, and
   await expect(eventsCard.getByRole('button', { name: 'My itinerary', exact: true })).toBeVisible();
 });
 
-test('Apps page trailing 503 during Share refuses stale QR while preserving library list, and deleted chat draft hides Edit, Publish, and thumbnail across dialog close and reload', async ({
+test('Apps page trailing 503 during Share refuses stale QR while preserving library list, and deleted chat draft hides Preview, Edit, and Publish across dialog close and reload', async ({
   page,
 }) => {
   const mock = await mockWorkspace(page, {
@@ -1390,7 +1413,7 @@ test('Apps page trailing 503 during Share refuses stale QR while preserving libr
     await expect(page.getByText('Panel Share Guard App')).toBeVisible();
 
     // 2. Finding #7b: Chat draft card -> open Preview -> delete draft via SSE -> Preview closes AND
-    //    Edit, Publish, Preview, and sample thumbnail ALL stay hidden (including after reload)!
+    //    Preview, Edit, and Publish ALL stay hidden (including after reload)!
     await page.goto('/?conversation=conv-draft-del');
     const draftCard = page.getByRole('article', { name: 'App build' }).filter({ hasText: 'Chat Draft Delete App' });
     await expect(draftCard.getByRole('button', { name: 'Preview app', exact: true })).toBeVisible();
@@ -1407,7 +1430,6 @@ test('Apps page trailing 503 during Share refuses stale QR while preserving libr
     await expect(draftCard.getByRole('button', { name: 'Preview app', exact: true })).toHaveCount(0);
     await expect(draftCard.getByRole('button', { name: 'Edit app', exact: true })).toHaveCount(0);
     await expect(draftCard.getByRole('button', { name: 'Publish app', exact: true })).toHaveCount(0);
-    await expect(draftCard.getByRole('button', { name: /Preview Chat Draft Delete App/ })).toHaveCount(0);
     await expect(draftCard.getByRole('status').first()).toContainText('App deleted');
 
     await page.reload();
@@ -1611,7 +1633,7 @@ test('standalone apps.publish cards resolve version from app/publication and cha
   const pubCard = page.getByRole('article', { name: 'App build' });
   await expect(pubCard.getByRole('button', { name: 'Preview app', exact: true })).toBeVisible();
   await expect(pubCard.getByRole('button', { name: 'Edit app', exact: true })).toBeVisible();
-  await expect(pubCard.getByRole('button', { name: /Preview My watchlist \(sample data\)/ })).toBeVisible();
+  expect(mock.requests.some(request => request.path.endsWith('/artifact'))).toBe(false);
 
   // 2. Editing from historical v1 chat build card opens live v2 state (Tasks checked + publishedUrl notice).
   await page.goto('/?conversation=conv-live-edit');
@@ -1621,4 +1643,85 @@ test('standalone apps.publish cards resolve version from app/publication and cha
   await expect(dialog.getByRole('checkbox', { name: watchlist.label, exact: true })).toBeChecked();
   await expect(dialog.getByRole('checkbox', { name: tasks.label, exact: true })).toBeChecked();
   await expect(dialog.getByText(/live-v2\.on\.briand\.app.*stays unchanged/)).toBeVisible();
+});
+
+test('a newly built app never shows App deleted while the apps list refreshes, and confirms deletion on a later empty refresh', async ({
+  page,
+}) => {
+  const mock = await mockWorkspace(page);
+  const { clients, send, close: closeSse } = await createBackgroundSseServer(page);
+  const time = '2026-11-15T00:00:01Z';
+  let listState: 'empty-before' | 'holding-with-app' | 'deleted-after' = 'empty-before';
+  let fetches = 0;
+  let releaseHeld!: () => void;
+  const heldRefresh = new Promise<void>(resolve => {
+    releaseHeld = resolve;
+  });
+
+  await page.route('**/api/background/apps', async route => {
+    fetches += 1;
+    const mode = listState;
+    if (mode === 'holding-with-app') {
+      await heldRefresh;
+      return route.fulfill({ json: { apps: [mock.app], suggestions: [], accessRequired: false } });
+    }
+    return route.fulfill({ json: { apps: [], suggestions: [], accessRequired: false } });
+  });
+
+  try {
+    const runningJob = {
+      id: 'job-fresh-build',
+      kind: 'apps.build',
+      status: 'running',
+      title: 'Build your app',
+      stage: 'writing_app',
+      attempts: 1,
+      maxAttempts: 3,
+      createdAt: time,
+      updatedAt: time,
+      nextAttemptAt: time,
+    };
+    mock.jobs.push(runningJob);
+
+    await page.goto('/?view=apps&job=job-fresh-build');
+    const card = page.getByRole('article', { name: 'App build' });
+    await expect(card.getByRole('status')).toHaveText('Writing the app…');
+    await expect.poll(() => clients.size).toBe(1);
+    await expect.poll(() => fetches).toBeGreaterThan(0);
+
+    // Build succeeds over SSE while the next /api/background/apps read is held.
+    listState = 'holding-with-app';
+    const doneJob = {
+      ...runningJob,
+      status: 'succeeded',
+      stage: 'completed',
+      updatedAt: '2026-11-15T00:00:05Z',
+      completedAt: '2026-11-15T00:00:05Z',
+      result: { app: mock.app, versionId: mock.versionId },
+    };
+    mock.jobs[0] = doneJob;
+    send({ topic: 'jobs', jobs: [doneJob] });
+
+    await expect(card.getByRole('status')).toHaveText('Preview ready');
+    await expect(card).not.toContainText('App deleted');
+    await expect(card.getByRole('button', { name: 'Preview app', exact: true })).toBeVisible();
+
+    // Releasing the held refresh with [mock.app] keeps Preview ready and actions visible.
+    releaseHeld();
+    await expect(card.getByRole('status')).toHaveText('Preview ready');
+    await expect(card.getByRole('button', { name: 'Preview app', exact: true })).toBeVisible();
+    await expect(card.getByRole('button', { name: 'Edit app', exact: true })).toBeVisible();
+    await expect(card.getByRole('button', { name: 'Publish app', exact: true })).toBeVisible();
+
+    // A subsequent fresh refresh omitting the app confirms true deletion.
+    listState = 'deleted-after';
+    send({ topic: 'apps' });
+    await expect(card.getByRole('status')).toHaveText('App deleted');
+    await expect(card.getByRole('button', { name: 'Preview app', exact: true })).toHaveCount(0);
+    await expect(card.getByRole('button', { name: 'Edit app', exact: true })).toHaveCount(0);
+    await expect(card.getByRole('button', { name: 'Publish app', exact: true })).toHaveCount(0);
+  } finally {
+    releaseHeld();
+    closeSse();
+  }
 });

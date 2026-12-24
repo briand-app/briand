@@ -1,99 +1,59 @@
 import type { RedeemEntitlementsResponse } from '../api';
 import { withBrowserLock } from '../browser-lock';
-import {
-  computePendingBriandBatchId,
-  countMintTokenCredits,
-  planBriandAllocation,
-  selectBatchTokens,
-} from './planning';
+import { countMintTokenCredits, planBriandAllocation, selectBatchTokens } from './planning';
 import { claimMintInvite, exchangeMintTokens, fetchMintConfig } from './protocol';
 import {
-  clearPendingBriandMeta,
   getSavedMintChangeCredits,
-  hasRecordedExpiredPendingToken,
   mergeTokenLists,
   mergeTokensIntoOwnerChange,
   normalizeBaseUrl,
   readTokenList,
   resolveStorage,
-  writePendingBriandMeta,
+  sameTokenBatch,
   writeTokenList,
 } from './storage';
 import {
   DEFAULT_MINT_URL,
   MINT_CHANGE_PREFIX,
   PENDING_BRIAND_PREFIX,
-  PendingCreditsAmbiguousError,
-  PendingCreditsExpiredError,
-  isTokenAlreadySpentError,
-  isTokenExpiredError,
-  isUnknownKeyError,
   type BlindToken,
   type BriandAllocationMode,
-  type ClearPendingBatchResult,
   type RedeemInviteResult,
   type StorageLike,
 } from './types';
 
-/**
- * Clear an unresolved or expired pending Briand token batch ONLY if the currently stored
- * batch still matches `expectedBatchId` under the owner's serialization lock.
- */
-export async function clearUnresolvedPendingBriandTokens(
+/** Clear pending Briand tokens only if storage still holds the exact expected batch under the owner lock. */
+export async function clearPendingBriandTokens(
   ownerDid: string,
-  expectedBatchId: string,
+  expectedTokens: readonly BlindToken[],
   storage?: StorageLike,
-): Promise<ClearPendingBatchResult> {
-  if (!ownerDid) return { cleared: false, currentBatchId: '', remainingCount: 0 };
+): Promise<boolean> {
+  if (!ownerDid || expectedTokens.length === 0) return false;
   return withBrowserLock(`enbox-mint:${ownerDid}`, async () => {
     const resolved = resolveStorage(storage);
     const pendingKey = `${PENDING_BRIAND_PREFIX}${ownerDid}`;
-    const pending = readTokenList(pendingKey, resolved);
-    const currentBatchId = computePendingBriandBatchId(pending);
-    if (!expectedBatchId || !currentBatchId || currentBatchId !== expectedBatchId) {
-      return { cleared: false, currentBatchId, remainingCount: pending.length };
-    }
+    const current = readTokenList(pendingKey, resolved);
+    if (!sameTokenBatch(current, expectedTokens)) return false;
     writeTokenList(pendingKey, [], resolved);
-    clearPendingBriandMeta(ownerDid, resolved);
-    return { cleared: true, currentBatchId: '', remainingCount: 0 };
+    return true;
   });
 }
 
 async function redeemPendingBatchOnGateway(params: {
-  ownerDid: string;
   tokens: readonly BlindToken[];
-  batchId: string;
   pendingKey: string;
   storage: StorageLike;
-  nowMs: number;
   redeemOnGateway: (blindTokens: readonly BlindToken[]) => Promise<RedeemEntitlementsResponse>;
 }): Promise<RedeemEntitlementsResponse> {
-  try {
-    const result = await params.redeemOnGateway(params.tokens);
-    writeTokenList(params.pendingKey, [], params.storage);
-    clearPendingBriandMeta(params.ownerDid, params.storage);
-    return result;
-  } catch (err) {
-    if (isTokenAlreadySpentError(err)) {
-      // Retain pending tokens rather than silently discarding or pretending confirmation.
-      throw new PendingCreditsAmbiguousError(undefined, params.batchId);
-    }
-    if (
-      isTokenExpiredError(err) ||
-      (isUnknownKeyError(err) &&
-        hasRecordedExpiredPendingToken(params.ownerDid, params.tokens, params.batchId, params.storage, params.nowMs))
-    ) {
-      throw new PendingCreditsExpiredError(undefined, params.batchId);
-    }
-    throw err;
-  }
+  const result = await params.redeemOnGateway(params.tokens);
+  writeTokenList(params.pendingKey, [], params.storage);
+  return result;
 }
 
 export async function retryPendingBriandTokens(params: {
   ownerDid: string;
   redeemOnGateway: (blindTokens: readonly BlindToken[]) => Promise<RedeemEntitlementsResponse>;
   storage?: StorageLike;
-  now?: () => number;
 }): Promise<RedeemEntitlementsResponse | null> {
   return withBrowserLock(`enbox-mint:${params.ownerDid}`, async () => {
     const storage = resolveStorage(params.storage);
@@ -101,12 +61,9 @@ export async function retryPendingBriandTokens(params: {
     const pending = readTokenList(pendingKey, storage);
     if (pending.length === 0) return null;
     return redeemPendingBatchOnGateway({
-      ownerDid: params.ownerDid,
       tokens: pending,
-      batchId: computePendingBriandBatchId(pending),
       pendingKey,
       storage,
-      nowMs: (params.now ?? Date.now)(),
       redeemOnGateway: params.redeemOnGateway,
     });
   });
@@ -202,16 +159,11 @@ export async function redeemInviteForBriand(params: {
     const { merged: nextSavedChange } = mergeTokenLists(latestChange, exchanged.change);
     writeTokenList(changeKey, nextSavedChange, storage);
     writeTokenList(pendingKey, exchanged.tokens, storage);
-    const pendingBatchId = computePendingBriandBatchId(exchanged.tokens);
-    writePendingBriandMeta(params.ownerDid, pendingBatchId, exchanged.tokens, config, storage);
 
     const response = await redeemPendingBatchOnGateway({
-      ownerDid: params.ownerDid,
       tokens: exchanged.tokens,
-      batchId: pendingBatchId,
       pendingKey,
       storage,
-      nowMs: Date.now(),
       redeemOnGateway: params.redeemOnGateway,
     });
     return {

@@ -12,7 +12,7 @@ import { isReservedModule } from '@briand/shared/reserved-modules';
 import { filterActiveOwnerMemories } from '../../memory.js';
 import { abortable } from '../../openrouter-http.js';
 import { ALL_SERVER_DIRECTORY_BUNDLES } from '../../protocols.js';
-import { isPermissionError } from '../session-reader.js';
+import { isPermissionError } from '../stores/enbox-assistant-queries.js';
 import { ENBOX_MCP_SERVER_INSTRUCTIONS } from './tool-definitions.js';
 import {
   type FilteredMemoriesResult,

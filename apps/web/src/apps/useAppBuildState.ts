@@ -1,25 +1,15 @@
 import { useEffect, useRef, useState } from 'react';
-import type { AppArtifact, AppPreviewScreenshot } from '@briand/shared/app-artifacts';
 import type { BackgroundJob } from '@briand/shared/background-jobs';
 import type { PersonalApp } from '@briand/shared/personal-apps';
 import { isRecord } from '@briand/shared/record-schema';
-import { APPS_PROTOCOL_URI } from '@briand/shared/workspace-protocol';
-import { backgroundApi, browserBackground } from '../background-client';
 import type { ActiveAppPane } from '../chat/ResponseDetails';
-import { browserData } from '../enbox';
 import { jobPermission } from '../job-access';
-import {
-  appBuildSteps,
-  describeVerification,
-  extractJobVerification,
-  extractPublicationState,
-  jobStep,
-} from '../job-progress';
+import { appBuildSteps, extractJobVerification, extractPublicationState, jobStep } from '../job-progress';
 import { errorText } from '../shared/ui';
 import { useBackgroundJobs } from '../use-background-jobs';
-import { withApprovalReason } from '../wallet-approval';
-import { refreshSharedApps, useSharedApps } from '../workspace-stores';
-import { buildShareAppUrls, useShareAppDialog } from './ShareAppDialog';
+import { ensureFreshSharedApps, useSharedApps } from '../workspace-stores';
+import { hasUnpublishedDraft, isShareableApp } from './ShareAppDialog';
+import { assertOwnerDid, useAppActions } from './useAppActions';
 
 export type JobViewProps = { owner: string; jobs: BackgroundJob[]; reload: () => void };
 
@@ -107,11 +97,9 @@ export function useAppBuildState({
   const build = recent ?? lookup.jobs[0] ?? activeInitial;
   const [submitted, setSubmitted] = useState<BackgroundJob>();
   const [preview, setPreview] = useState(false);
-  const [editing, setEditing] = useState(false);
   const [busy, setBusy] = useState(false);
   const lock = useRef(false);
   const [error, setError] = useState('');
-  const [heroPreview, setHeroPreview] = useState<AppPreviewScreenshot | undefined>(undefined);
 
   const result = isRecord(build?.result) ? build.result : undefined;
   const app = isRecord(result?.app) ? result.app : undefined;
@@ -139,51 +127,41 @@ export function useAppBuildState({
       ? deployment.url
       : undefined;
 
-  // Observe the shared owner-scoped apps store whenever this card identifies an app (one shared
-  // GET + SSE watcher across all mounted cards) so deleted drafts and published apps stay closed
-  // across dialog closes, navigation, and reload.
+  // Observe SSE-backed owner-scoped apps store directly whenever this card identifies an app.
   const sharedApps = useSharedApps(owner, Boolean(appId));
-  const appKey = appId ? `${owner}:${appId}` : undefined;
-  const [deletedConfirmed, setDeletedConfirmed] = useState(false);
-  const [verifiedAppKey, setVerifiedAppKey] = useState<string | undefined>(undefined);
-  useEffect(() => {
-    setDeletedConfirmed(false);
-    setVerifiedAppKey(undefined);
-  }, [owner, appId]);
   const liveAppRecord = appId ? sharedApps.apps.find(item => item.appId === appId) : undefined;
+  const [verifiedFor, setVerifiedFor] = useState<{ appId: string; owner: string; minSeq: number } | null>(null);
+  const liveAppRecordRef = useRef(liveAppRecord);
+  liveAppRecordRef.current = liveAppRecord;
+  const completedSeqRef = useRef(sharedApps.completedSeq);
+  completedSeqRef.current = sharedApps.completedSeq;
+
+  useEffect(() => {
+    if (!appId || !owner) {
+      setVerifiedFor(null);
+      return;
+    }
+    if (liveAppRecordRef.current) {
+      setVerifiedFor({ appId, owner, minSeq: completedSeqRef.current });
+      return;
+    }
+    setVerifiedFor({ appId, owner, minSeq: ensureFreshSharedApps(owner) });
+  }, [owner, appId]);
+
   const editableApp =
     liveAppRecord ??
     (app && isRecord(app.manifest) && Array.isArray(app.manifest.bindings)
       ? (app as unknown as PersonalApp)
       : undefined);
   const appsStateConfirmed = sharedApps.loaded && !sharedApps.accessRequired && !sharedApps.error;
-  useEffect(() => {
-    if (!appId || !appKey || !appsStateConfirmed) return;
-    if (liveAppRecord) {
-      setVerifiedAppKey(appKey);
-      setDeletedConfirmed(false);
-      return;
-    }
-    if (verifiedAppKey === appKey) {
-      setDeletedConfirmed(true);
-      return;
-    }
-    // Never latch deletedConfirmed / call onAppDeleted from a pre-build apps cache snapshot:
-    // require a refreshSharedApps triggered AFTER this appId appeared to complete first.
-    let active = true;
-    void refreshSharedApps(owner, { markDirtyIfInFlight: true }).then(fresh => {
-      if (!active || !fresh || fresh.ownerDid !== owner) return;
-      if (fresh.accessRequired || fresh.error) return;
-      setVerifiedAppKey(appKey);
-      setDeletedConfirmed(!fresh.apps.some(item => item.appId === appId));
-    });
-    return () => {
-      active = false;
-    };
-  }, [owner, appId, appKey, appsStateConfirmed, liveAppRecord, verifiedAppKey]);
-  const confirmedDeleted = Boolean(
-    appKey && verifiedAppKey === appKey && ((appsStateConfirmed && !liveAppRecord) || deletedConfirmed),
+  const appsFreshForApp = Boolean(
+    appsStateConfirmed &&
+      verifiedFor &&
+      verifiedFor.appId === appId &&
+      verifiedFor.owner === owner &&
+      sharedApps.completedSeq >= verifiedFor.minSeq,
   );
+  const confirmedDeleted = Boolean(appId && appsFreshForApp && !liveAppRecord);
   const confirmedUnpublished = Boolean(
     appsStateConfirmed &&
       liveAppRecord &&
@@ -197,39 +175,37 @@ export function useAppBuildState({
     if (sharedApps.error) return undefined;
     return jobUrl;
   })();
-  const shareUrl = (() => {
-    if (!appsStateConfirmed || !liveAppRecord) return undefined;
-    if (!liveAppRecord.publishedVersion || !liveAppRecord.publishedUrl) return undefined;
-    return buildShareAppUrls(liveAppRecord.publishedUrl)?.ownWalletUrl ? liveAppRecord.publishedUrl : undefined;
-  })();
-  const { sharingApp, openShare, closeShare } = useShareAppDialog(owner, sharedApps.apps, appsStateConfirmed);
+  const shareUrl = appsStateConfirmed && isShareableApp(liveAppRecord) ? liveAppRecord.publishedUrl : undefined;
+  const actions = useAppActions({
+    ownerDid: owner,
+    apps: sharedApps.apps,
+    appsConfirmed: appsStateConfirmed,
+    onError: setError,
+  });
 
   const onAppDeletedRef = useRef(onAppDeleted);
   onAppDeletedRef.current = onAppDeleted;
   useEffect(() => {
     if (confirmedDeleted) {
       setPreview(false);
-      setEditing(false);
-      closeShare();
+      actions.closeAll();
       if (appId) onAppDeletedRef.current?.(appId);
     }
-  }, [confirmedDeleted, appId, closeShare]);
+  }, [confirmedDeleted, appId, actions.closeAll]);
 
   const openShareDialog = async () => {
     if (!appId) return;
     setError('');
-    const { error: shareError } = await openShare(appId);
-    if (shareError) setError(shareError);
+    await actions.openShare(appId);
   };
 
-  const shareHasNewerDraft = Boolean(
-    liveAppRecord?.publishedVersion &&
-      liveAppRecord.currentVersion &&
-      liveAppRecord.publishedVersion !== liveAppRecord.currentVersion,
-  );
+  const openEditDialog = () => {
+    if (editableApp) actions.openEdit(editableApp, build?.appContext);
+  };
+
+  const shareHasNewerDraft = hasUnpublishedDraft(liveAppRecord);
   const publicationState = extractPublicationState(build, publication);
   const verification = extractJobVerification(build);
-  const verificationBadge = describeVerification(verification);
   const active = publication ?? build;
   const permission = active && jobPermission(active);
   const waitingForPublish = build?.status === 'succeeded' && publicationState === 'pending' && !publication;
@@ -242,29 +218,6 @@ export function useAppBuildState({
   );
   const working = !active || ['queued', 'running'].includes(active.status) || waitingForPublish;
 
-  useEffect(() => {
-    if (!appId || !version) {
-      setHeroPreview(undefined);
-      return;
-    }
-    let activeFetch = true;
-    void backgroundApi<AppArtifact>(
-      `/apps/${encodeURIComponent(appId)}/versions/${encodeURIComponent(version)}/artifact?preview=1`,
-    )
-      .then(artifact => {
-        if (!activeFetch) return;
-        const shots = Array.isArray(artifact.previews) ? artifact.previews : [];
-        const preferred = shots.find(s => s.id === 'desktop-overview') ?? shots[0];
-        setHeroPreview(preferred);
-      })
-      .catch(() => {
-        if (activeFetch) setHeroPreview(undefined);
-      });
-    return () => {
-      activeFetch = false;
-    };
-  }, [appId, version]);
-
   const reloadAll = () => {
     reload();
     lookup.reload();
@@ -276,7 +229,7 @@ export function useAppBuildState({
     setBusy(true);
     setError('');
     try {
-      if (browserData.getSnapshot().did !== owner) throw new Error('The connected wallet changed.');
+      assertOwnerDid(owner);
       await work();
       reloadAll();
     } catch (problem) {
@@ -290,19 +243,13 @@ export function useAppBuildState({
   const publish = () =>
     action(async () => {
       if (!appId || !version) return;
-      await withApprovalReason({ purpose: `Publish “${name}” as a live personal app.` }, () =>
-        browserBackground.ensureReady([APPS_PROTOCOL_URI], 'write'),
-      );
-      if (browserData.getSnapshot().did !== owner) throw new Error('The connected wallet changed.');
-      const job = await browserBackground.submit(
-        'apps.publish',
-        {
-          appId,
-          versionId: version,
-          context: { buildJobId: activeJobId },
-        },
-        `publish-app:${activeJobId}:${version}${publication?.status === 'cancelled' ? ':' + publication.id : ''}`,
-      );
+      const job = await actions.publish({
+        appId,
+        versionId: version,
+        appName: name,
+        context: { buildJobId: activeJobId },
+        requestId: `publish-app:${activeJobId}:${version}${publication?.status === 'cancelled' ? ':' + publication.id : ''}`,
+      });
       setSubmitted(job);
     });
 
@@ -367,12 +314,17 @@ export function useAppBuildState({
   };
 
   const handleEditCreated = (nextJob: BackgroundJob) => {
-    setEditing(false);
+    actions.closeEdit();
     setActiveJobId(nextJob.id);
     setActiveInitial(nextJob);
     setSubmitted(undefined);
     reload();
   };
+
+  const previewTarget =
+    preview && appId && version
+      ? { appId, versionId: version, appName: name, publishedUrl: url, versionIsPublished }
+      : undefined;
 
   return {
     build,
@@ -383,31 +335,25 @@ export function useAppBuildState({
     name,
     description,
     editableApp,
-    liveAppRecord,
     confirmedDeleted,
     confirmedUnpublished,
     url,
     shareUrl,
     shareHasNewerDraft,
     verification,
-    verificationBadge,
     permission,
     publishInProgress,
     working,
-    heroPreview,
     status,
     buildMeta,
     question,
     decisionKey,
     showSteps,
     stepsList,
-    versionIsPublished,
-    preview,
+    previewTarget,
     setPreview,
-    editing,
-    setEditing,
-    sharingApp,
-    closeShare,
+    actions,
+    openEditDialog,
     busy,
     error: error || lookup.error,
     setError,

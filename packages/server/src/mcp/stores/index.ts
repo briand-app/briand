@@ -8,6 +8,7 @@ export {
 } from './session-pool.js';
 
 export {
+  isPermissionError,
   queryMemoriesWithCoverageFromEnbox,
   queryProfileFromEnbox,
   queryPurgedDigestsWithCoverageFromEnbox,

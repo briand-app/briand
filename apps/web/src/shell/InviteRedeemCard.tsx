@@ -3,17 +3,15 @@ import { Check, ExternalLink, LoaderCircle, Lock, Ticket, X } from 'lucide-react
 import type { AccountEntitlementOverview } from '../api';
 import {
   DEFAULT_MINT_URL,
-  clearUnresolvedPendingBriandTokens,
-  computePendingBriandBatchId,
-  getPendingBriandBatchId,
-  getPendingBriandStorageKey,
+  PENDING_BRIAND_PREFIX,
+  clearPendingBriandTokens,
   getPendingBriandTokens,
   getPendingInviteCode,
   getSavedMintChangeCredits,
-  getSavedMintChangeStorageKey,
   planBriandAllocation,
   redeemInviteForBriand,
   retryPendingBriandTokens,
+  sameTokenBatch,
   setPendingInviteCode,
   type BlindToken,
   type BriandAllocationMode,
@@ -22,12 +20,7 @@ import {
 } from '../mint';
 import { DEFAULT_WALLET_URL } from '../wallet-config';
 import { errorText } from '../shared/ui';
-import {
-  classifyPendingCreditsError,
-  formatBriandPackSummary,
-  redeemBlindTokensOnGateway,
-  verifyMintInviteCode,
-} from './useOnboardingInvite';
+import { formatBriandPackSummary, redeemBlindTokensOnGateway, verifyMintInviteCode } from './useOnboardingInvite';
 
 export interface InviteRedeemCardProps {
   ownerDid: string;
@@ -62,24 +55,23 @@ export function InviteRedeemCard({
   const [successNote, setSuccessNote] = useState('');
   const [mode, setMode] = useState<BriandAllocationMode>(() => (vmSeatActive ? 'llm_only' : 'starter'));
   const [savedChangeCredits, setSavedChangeCredits] = useState(() => getSavedMintChangeCredits(ownerDid));
-  const [pendingTokensCount, setPendingTokensCount] = useState(() => getPendingBriandTokens(ownerDid).length);
-  const [pendingBatchId, setPendingBatchId] = useState(() => getPendingBriandBatchId(ownerDid));
-  const [resolvableBatch, setResolvableBatch] = useState<{ batchId: string; reason: 'ambiguous' | 'expired' } | null>(
-    null,
-  );
+  const [pendingTokens, setPendingTokens] = useState<BlindToken[]>(() => getPendingBriandTokens(ownerDid));
+  const [clearableBatch, setClearableBatch] = useState<BlindToken[] | null>(null);
+  const pendingTokensCount = pendingTokens.length;
+  const canClearPending = Boolean(clearableBatch && sameTokenBatch(clearableBatch, pendingTokens));
   const inFlightRef = useRef(false);
   const checkSeqRef = useRef(0);
   const ownerDidRef = useRef(ownerDid);
   ownerDidRef.current = ownerDid;
+  const clearableBatchRef = useRef(clearableBatch);
+  clearableBatchRef.current = clearableBatch;
 
   const syncLocalTokenState = useCallback((did: string) => {
-    const pending = getPendingBriandTokens(did);
-    const nextBatchId = computePendingBriandBatchId(pending);
+    const nextPending = getPendingBriandTokens(did);
     setSavedChangeCredits(getSavedMintChangeCredits(did));
-    setPendingTokensCount(pending.length);
-    setPendingBatchId(nextBatchId);
-    setResolvableBatch(prev => (prev && prev.batchId === nextBatchId ? prev : null));
-    return { count: pending.length, batchId: nextBatchId };
+    setPendingTokens(nextPending);
+    setClearableBatch(current => (current && sameTokenBatch(current, nextPending) ? current : null));
+    return nextPending;
   }, []);
 
   useEffect(() => {
@@ -87,31 +79,26 @@ export function InviteRedeemCard({
   }, [vmSeatActive]);
 
   useEffect(() => {
-    const pending = getPendingBriandTokens(ownerDid);
-    setSavedChangeCredits(getSavedMintChangeCredits(ownerDid));
-    setPendingTokensCount(pending.length);
-    setPendingBatchId(computePendingBriandBatchId(pending));
-    setResolvableBatch(null);
+    syncLocalTokenState(ownerDid);
+    setClearableBatch(null);
     setError('');
     setSuccessNote('');
-  }, [ownerDid]);
+  }, [ownerDid, syncLocalTokenState]);
 
   useEffect(() => {
-    if (typeof window === 'undefined' || !ownerDid) return;
-    const pendingKey = getPendingBriandStorageKey(ownerDid);
-    const changeKey = getSavedMintChangeStorageKey(ownerDid);
+    if (!ownerDid || typeof window === 'undefined') return;
+    const pendingKey = `${PENDING_BRIAND_PREFIX}${ownerDid}`;
     const onStorage = (event: StorageEvent) => {
-      if (event.key && event.key !== pendingKey && event.key !== changeKey) return;
-      const beforeBatchId = pendingBatchId;
-      const next = syncLocalTokenState(ownerDid);
-      if (event.key === pendingKey || next.batchId !== beforeBatchId) {
+      if (event.key !== null && event.key !== pendingKey) return;
+      const nextPending = syncLocalTokenState(ownerDid);
+      if (clearableBatchRef.current && !sameTokenBatch(clearableBatchRef.current, nextPending)) {
+        setClearableBatch(null);
         setError('');
-        setSuccessNote('');
       }
     };
     window.addEventListener('storage', onStorage);
     return () => window.removeEventListener('storage', onStorage);
-  }, [ownerDid, pendingBatchId, syncLocalTokenState]);
+  }, [ownerDid, syncLocalTokenState]);
 
   const redeemOnGateway = useCallback(
     (blindTokens: readonly BlindToken[]) => redeemBlindTokensOnGateway(ownerDid, blindTokens),
@@ -164,24 +151,12 @@ export function InviteRedeemCard({
   const llmOnlyPlan = useMemo(() => planBriandAllocation(totalAvailableCredits, 'llm_only'), [totalAvailableCredits]);
   const activePlan = mode === 'llm_only' ? llmOnlyPlan : starterPlan;
 
-  const handlePendingCreditsFailure = useCallback(
-    (err: unknown, activeOwner: string) => {
-      const synced = syncLocalTokenState(activeOwner);
-      const classified = classifyPendingCreditsError(err, synced.batchId);
-      setResolvableBatch(
-        classified.reason && classified.batchId ? { batchId: classified.batchId, reason: classified.reason } : null,
-      );
-      setError(classified.message);
-    },
-    [syncLocalTokenState],
-  );
-
   async function applyInvite(event: FormEvent) {
     event.preventDefault();
     if (inFlightRef.current || applying) return;
-    const currentPending = getPendingBriandTokens(ownerDid).length;
-    if (currentPending > 0) {
-      setPendingTokensCount(currentPending);
+    const currentPending = getPendingBriandTokens(ownerDid);
+    if (currentPending.length > 0) {
+      setPendingTokens(currentPending);
       setError('Finish applying your pending credits above before redeeming another invite.');
       return;
     }
@@ -199,7 +174,7 @@ export function InviteRedeemCard({
     try {
       // If user typed a code without clicking "Check" first, preview it cleanly so
       // invalid/small codes surface clear feedback before exchanging.
-      let claimedCode = trimmed;
+      const claimedCode = trimmed;
       if (trimmed && (!preview || checkedCode !== trimmed)) {
         const checked = await verifyMintInviteCode(trimmed, { mintUrl: activeMintUrl });
         if (ownerDidRef.current !== activeOwner) return;
@@ -250,7 +225,8 @@ export function InviteRedeemCard({
       }
     } catch (err) {
       if (ownerDidRef.current !== activeOwner) return;
-      handlePendingCreditsFailure(err, activeOwner);
+      syncLocalTokenState(activeOwner);
+      setError(errorText(err));
     } finally {
       inFlightRef.current = false;
       setApplying(false);
@@ -260,15 +236,16 @@ export function InviteRedeemCard({
   async function finishPending() {
     if (inFlightRef.current || applying) return;
     const activeOwner = ownerDid;
+    const attemptedBatch = getPendingBriandTokens(activeOwner);
     inFlightRef.current = true;
     setApplying(true);
     setError('');
     setSuccessNote('');
-    setResolvableBatch(null);
     try {
       const response = await retryPendingBriandTokens({ ownerDid: activeOwner, redeemOnGateway });
       if (ownerDidRef.current !== activeOwner) return;
       syncLocalTokenState(activeOwner);
+      setClearableBatch(null);
       if (response) {
         const summary = formatBriandPackSummary(
           response.redeemed.addedVmDays,
@@ -280,34 +257,35 @@ export function InviteRedeemCard({
       }
     } catch (err) {
       if (ownerDidRef.current !== activeOwner) return;
-      handlePendingCreditsFailure(err, activeOwner);
+      const latestPending = syncLocalTokenState(activeOwner);
+      setClearableBatch(
+        latestPending.length > 0 && sameTokenBatch(attemptedBatch, latestPending) ? latestPending : null,
+      );
+      setError(errorText(err));
     } finally {
       inFlightRef.current = false;
       setApplying(false);
     }
   }
 
-  async function resolvePendingBatch(expectedBatchId: string, reason: 'ambiguous' | 'expired') {
-    if (inFlightRef.current || applying || !expectedBatchId) return;
+  async function clearPending() {
+    if (inFlightRef.current || applying) return;
     const activeOwner = ownerDid;
+    const expected = clearableBatch ?? pendingTokens;
     inFlightRef.current = true;
     setApplying(true);
     setError('');
     setSuccessNote('');
     try {
-      const outcome = await clearUnresolvedPendingBriandTokens(activeOwner, expectedBatchId);
+      const cleared = await clearPendingBriandTokens(activeOwner, expected);
       if (ownerDidRef.current !== activeOwner) return;
       syncLocalTokenState(activeOwner);
-      setResolvableBatch(null);
-      if (outcome.cleared) {
-        setSuccessNote(
-          reason === 'expired'
-            ? 'Dismissed expired pending batch. You can redeem another invite now.'
-            : 'Cleared pending batch after manual confirmation. You can redeem another invite now.',
-        );
-      } else if (outcome.remainingCount > 0) {
-        setError('A newer pending credit batch is waiting in storage. Finish applying that batch instead.');
+      setClearableBatch(null);
+      if (!cleared) {
+        setError('Pending credits changed in another tab. Review the current batch before clearing.');
+        return;
       }
+      setSuccessNote('Cleared pending batch. You can redeem another invite now.');
     } catch (err) {
       if (ownerDidRef.current !== activeOwner) return;
       syncLocalTokenState(activeOwner);
@@ -354,14 +332,14 @@ export function InviteRedeemCard({
           >
             {applying && <LoaderCircle size={13} className="spin" />} Finish applying
           </button>
-          {resolvableBatch && resolvableBatch.batchId === pendingBatchId && (
+          {canClearPending && (
             <button
               type="button"
               className="button secondary small"
               disabled={applying}
-              onClick={() => void resolvePendingBatch(resolvableBatch.batchId, resolvableBatch.reason)}
+              onClick={() => void clearPending()}
             >
-              {resolvableBatch.reason === 'expired' ? 'Dismiss expired batch' : 'Mark as resolved'}
+              Clear pending
             </button>
           )}
         </div>

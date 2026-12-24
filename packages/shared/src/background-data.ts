@@ -36,7 +36,6 @@ export type BackgroundDataOperation = (
       mode: 'create' | 'append' | 'replace';
       text: string;
     }
-  | { operation: 'session-snapshots'; conversationIds?: string[] }
   | { operation: 'read-record'; module: string; path?: string; recordId: string; parentContextId?: string }
   | {
       operation: 'query';
@@ -80,7 +79,7 @@ export type BackgroundDataOperationMeta = Readonly<{
 
 const OP_KINDS = {
   control: ['status', 'check-access'],
-  read: ['query', 'exists', 'read-record', 'attachment', 'read-file', 'notebook-read', 'session-snapshots'],
+  read: ['query', 'exists', 'read-record', 'attachment', 'read-file', 'notebook-read'],
   write: ['commit', 'write-attachment', 'write-file', 'promote-attachment-to-file', 'notebook-write'],
   delete: ['delete'],
 } as const satisfies Record<BackgroundDataOperationKind, readonly BackgroundDataOperationName[]>;
@@ -128,7 +127,6 @@ export interface BackgroundDataResult {
   records?: BackgroundDataRecord[];
   record?: BackgroundDataRecord;
   cursor?: unknown;
-  sessionSnapshots?: Record<string, import('./session-crdt.js').SessionSnapshot>;
   recordId?: string;
   dataCid?: string;
   committed?: true;

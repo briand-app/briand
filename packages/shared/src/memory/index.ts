@@ -18,7 +18,14 @@ export {
   type NormalizedMemoryRecord,
   type RecallMemoriesResult,
 } from './types.js';
-export { detectCredentialLeak, hasSecretFieldKey, isSecretFieldKey, scrubSecretFields } from './credentials.js';
+export {
+  detectCredentialLeak,
+  hasSecretFieldKey,
+  isSecretFieldKey,
+  redactSecrets,
+  redactSecretText,
+  scrubSecretFields,
+} from './credentials.js';
 export {
   confirmMemoryStatus,
   isActiveMemory,

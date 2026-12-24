@@ -108,6 +108,15 @@ export async function ensureInferenceSession(
   const delegateDid = enbox.delegateDid;
   const ownerDid = enbox.connectedDid;
   if (!delegateDid) throw new Error('Connect your Enbox wallet first.');
+  if (
+    cachedSession &&
+    cachedSession.principal === delegateDid &&
+    cachedSession.ownerDid === ownerDid &&
+    cachedSession.canManageWorkspace === true &&
+    Date.parse(cachedSession.expiresAt) > Date.now() + 30_000
+  ) {
+    return cachedSession;
+  }
   if (signing?.delegateDid === delegateDid && signing.ownerDid === ownerDid) {
     return signing.operation;
   }
@@ -154,21 +163,4 @@ export async function ensureInferenceSession(
   } finally {
     if (signing?.operation === operation) signing = undefined;
   }
-}
-
-export async function ensureGatewaySession(
-  enbox: Enbox,
-): Promise<Extract<InferenceSessionStatus, { authenticated: true }>> {
-  const delegateDid = enbox.delegateDid;
-  const ownerDid = enbox.connectedDid;
-  if (
-    cachedSession &&
-    cachedSession.principal === delegateDid &&
-    cachedSession.ownerDid === ownerDid &&
-    cachedSession.canManageWorkspace === true &&
-    Date.parse(cachedSession.expiresAt) > Date.now() + 30_000
-  ) {
-    return cachedSession;
-  }
-  return ensureInferenceSession(enbox);
 }

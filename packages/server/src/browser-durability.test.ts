@@ -12,8 +12,6 @@ import { sanitizeProfileJson } from '@briand/web/profile-service';
 import { executeCleanForget } from '@briand/web/purge-service';
 import { buildConversationBundle } from '@briand/web/trace-bundle';
 import { hydrateNotebookText, planNotebookEdit } from '@briand/shared/notebook-crdt';
-import { SessionDocument, projectSessionMessages } from '@briand/shared/session-crdt';
-import { deleteConversationMessages, listAllProjectedMessages } from '@briand/web/enbox/conversations';
 
 function fixture() {
   const owner = 'did:example:alice';
@@ -205,6 +203,84 @@ test('uncertain remote deletion retains local data until a successful retry conf
   await client.remove('message', saved.id, f.owner);
   assert.equal(f.local.size, 0);
   assert.equal(client.getSnapshot().pendingSync, 0);
+});
+
+test('deleteMessages propagates complete and partial remote deletion failures, emits only confirmed deletions, and confirms 404 absence', async () => {
+  const f = fixture();
+  const client = f.reopen();
+  const m1 = await client.createDurable<any>(
+    'message',
+    { conversationId: 'conv-1', role: 'user', content: 'Q' },
+    f.owner,
+  );
+  const m2 = await client.createDurable<any>(
+    'message',
+    { conversationId: 'conv-1', role: 'assistant', content: 'A' },
+    f.owner,
+  );
+  await client.flushPending(f.owner);
+  assert.equal(f.remote.size, 2);
+
+  const deletedEvents: string[] = [];
+  const unsub = client.subscribeRecords(event => {
+    if (event.deleted) deletedEvents.push(event.id);
+  });
+
+  try {
+    // 1. Complete offline failure -> rejects, 0 deletion events, both rows retained.
+    f.offline = true;
+    await assert.rejects(client.deleteMessages('conv-1', [{ id: m2.id }, { id: m1.id }], f.owner), /offline/);
+    assert.deepEqual(deletedEvents, []);
+    assert.equal(f.remote.size, 2);
+    assert.equal(f.local.size, 2);
+    f.offline = false;
+
+    // 2. Partial failure (newest m2 succeeds, older m1 fails) -> rejects, exactly 1 confirmed deletion event, m1 retained.
+    const api = (client as any).enbox;
+    const origUsing = api.using.bind(api);
+    let failId: string | null = m1.id;
+    let throw404ForId: string | null = null;
+    api.using = () => {
+      const inner = origUsing();
+      return {
+        records: {
+          ...inner.records,
+          delete: async (type: string, input: any) => {
+            if (input.from && input.recordId === failId) throw new Error('simulated remote delete error');
+            if (input.from && input.recordId === throw404ForId) {
+              throw Object.assign(new Error('Not Found'), { status: { code: 404, detail: 'Not Found' } });
+            }
+            return inner.records.delete(type, input);
+          },
+        },
+      };
+    };
+
+    await assert.rejects(
+      client.deleteMessages('conv-1', [{ id: m2.id }, { id: m1.id }], f.owner),
+      /simulated remote delete error/,
+    );
+    assert.deepEqual(deletedEvents, [m2.id]);
+    assert.equal(f.remote.has(m2.id), false);
+    assert.equal(f.remote.has(m1.id), true);
+    assert.equal(f.local.has(m1.id), true);
+
+    // 3. 404 from delete when row is STILL present remotely -> rejects with 0 extra deletion events.
+    failId = null;
+    throw404ForId = m1.id;
+    await assert.rejects(client.deleteMessages('conv-1', [{ id: m1.id }], f.owner), /Not Found/);
+    assert.deepEqual(deletedEvents, [m2.id]);
+    assert.equal(f.local.has(m1.id), true);
+
+    // 4. Already-absent remote row where delete throws 404 and remote read confirms absence -> succeeds once.
+    f.remote.delete(m1.id);
+    await client.deleteMessages('conv-1', [{ id: m1.id }], f.owner);
+    assert.deepEqual(deletedEvents, [m2.id, m1.id]);
+    assert.equal(f.local.size, 0);
+    assert.equal(f.remote.size, 0);
+  } finally {
+    unsub();
+  }
 });
 
 test('sanitizeProfileJson drops unsafe website schemes on read while keeping http/https URLs', () => {
@@ -708,69 +784,4 @@ test('buildConversationBundle redacts JSON-encoded tool arguments, URL credentia
     dq: '[redacted]',
     qi: '[redacted]',
   });
-});
-
-test('listAllProjectedMessages excludes SessionDocument tombstones even when physical DWN deletion fails and never falls back on projection error', async () => {
-  const conv = { id: 'conv-search-tombstone', title: 'Demo' };
-  const raw = [
-    {
-      id: 'msg-0',
-      logicalId: 'key-0',
-      role: 'user' as const,
-      content: 'removed-prism',
-      createdAt: '2026-12-01T01:02:03.000Z',
-      conversationId: conv.id,
-    },
-    {
-      id: 'msg-1',
-      logicalId: 'key-1',
-      role: 'user' as const,
-      content: 'retained-orchid',
-      createdAt: '2026-12-01T01:02:04.000Z',
-      conversationId: conv.id,
-    },
-    {
-      id: 'msg-2',
-      logicalId: 'key-2',
-      role: 'assistant' as const,
-      content: 'cross-device-deleted',
-      createdAt: '2026-12-01T01:02:05.000Z',
-      conversationId: conv.id,
-    },
-  ];
-  const doc = new SessionDocument(conv.id);
-  doc.seedLegacy(conv, raw);
-  let failProject = false;
-  const ctx: any = {
-    localAccess: async () => ({ connectedDid: 'did:example:alice' }),
-    sessionsAuthorized: async () => true,
-    list: async () => raw,
-    remove: async () => {
-      throw new Error('offline');
-    },
-    changed: () => {},
-    getConversationCrdt: () => ({
-      removeMessage: async (_o: string, _cid: string, key: string) => doc.removeMessage(key),
-      project: async (_o: string, _c: any, rows: any[]) => {
-        if (failProject) throw new Error('crdt unavailable');
-        const snap = doc.snapshot();
-        return { deleted: snap.deleted, messages: projectSessionMessages(snap, rows) };
-      },
-    }),
-  };
-
-  // Delayed physical removal: remove() throws offline, but SessionDocument tombstone persists.
-  await deleteConversationMessages(ctx, conv.id, [raw[0]], 'did:example:alice');
-  // Cross-device tombstone applied directly to the session document.
-  doc.removeMessage('key-2');
-
-  const projected = await listAllProjectedMessages(ctx, [conv], 'did:example:alice');
-  assert.deepEqual(
-    projected.map(m => m.content),
-    ['retained-orchid'],
-  );
-
-  // Projection errors must propagate instead of falling back to raw unprojected rows.
-  failProject = true;
-  await assert.rejects(listAllProjectedMessages(ctx, [conv], 'did:example:alice'), /crdt unavailable/);
 });

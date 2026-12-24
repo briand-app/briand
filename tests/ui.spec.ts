@@ -390,7 +390,7 @@ test('saves safe web sources with the reply and shows them after reloading from 
   await expect.poll(() => page.evaluate(() => document.documentElement.scrollWidth <= window.innerWidth)).toBe(true);
 });
 
-test('refreshes the current projected conversation on focus and honors remote deletion without inference', async ({
+test('refreshes the current conversation on focus and honors remote rename and deletion without inference', async ({
   page,
 }) => {
   const mock = await mockApi(page);
@@ -407,29 +407,19 @@ test('refreshes the current projected conversation on focus and honors remote de
     content: 'A note from another device.',
     createdAt: new Date().toISOString(),
   });
-  await page.evaluate(() => {
-    (window as any).__enboxCrdtViews = { 'conversation-1': { title: 'Renamed on another device' } };
-  });
-  await expect
-    .poll(async () => {
-      await page.evaluate(() => window.dispatchEvent(new Event('focus')));
-      return page.locator('.topbar-title').innerText();
-    })
-    .toBe('Renamed on another device');
+  await page.evaluate(() => window.dispatchEvent(new Event('focus')));
   await expect(page.locator('.message-user')).toContainText([
     'A synchronized conversation.',
     'A note from another device.',
   ]);
-  await page.evaluate(() => {
-    (window as any).__enboxCrdtViews['conversation-1'] = { deleted: true };
-    window.dispatchEvent(new Event('online'));
-  });
-  await expect
-    .poll(async () => {
-      await page.evaluate(() => window.dispatchEvent(new Event('online')));
-      return page.getByRole('heading', { name: 'Hi, I’m Briand.' }).isVisible();
-    })
-    .toBe(true);
+  const conv = mock.records.conversation.find(item => item.id === 'conversation-1');
+  if (conv) conv.title = 'Renamed on another device';
+  await page.evaluate(() => window.dispatchEvent(new CustomEvent('enbox:conversations-updated')));
+  await expect(page.locator('.topbar-title')).toHaveText('Renamed on another device');
+  mock.records.conversation = mock.records.conversation.filter(item => item.id !== 'conversation-1');
+  mock.records.message = mock.records.message.filter(item => item.conversationId !== 'conversation-1');
+  await page.evaluate(() => window.dispatchEvent(new CustomEvent('enbox:conversations-updated')));
+  await expect(page.getByRole('heading', { name: 'Hi, I’m Briand.' })).toBeVisible();
   await expect(page.locator('.message-user')).toHaveCount(0);
   expect(
     mock.requests.filter(request => request.path === '/api/background/jobs' && request.method === 'POST'),
@@ -500,6 +490,102 @@ test('edits and resubmits the last prompt and regenerates the last assistant rep
   await expect(page.locator('.message-assistant')).toHaveCount(1);
   await expect(page.locator('.message-assistant')).toContainText('Answer #3 for: Refined question');
   expect(mock.records.message.filter(m => m.role === 'user')).toHaveLength(1);
+});
+
+test('failed or partial message deletion on Edit and Regenerate surfaces errors, preserves the edit draft, and sends no replacement turn', async ({
+  page,
+}) => {
+  let turnCount = 0;
+  const mock = await mockApi(page, {
+    answer: (text: string) => `Answer #${++turnCount} for: ${text}`,
+  });
+  let failDeleteMode: 'none' | 'all' | 'user-only' = 'none';
+  await page.route('**/__dwn-test/records/message/*', async route => {
+    if (route.request().method() === 'DELETE') {
+      const id = decodeURIComponent(new URL(route.request().url()).pathname.split('/').pop() || '');
+      const msg = mock.records.message.find(m => m.id === id);
+      if (failDeleteMode === 'all' || (failDeleteMode === 'user-only' && msg?.role === 'user')) {
+        return route.fulfill({ status: 503, json: { error: 'Remote DWN delete failed' } });
+      }
+    }
+    await route.fallback();
+  });
+
+  await page.goto('/');
+  await page.getByRole('textbox', { name: 'Message Briand' }).fill('Original question');
+  await page.getByRole('button', { name: 'Send message' }).click();
+  await expect(page.locator('.message-assistant')).toContainText('Answer #1 for: Original question');
+  expect(turnCount).toBe(1);
+
+  // 1. Complete delete failure on Regenerate -> error shown, both messages retained, 0 new turns.
+  failDeleteMode = 'all';
+  await page.getByRole('button', { name: 'Regenerate', exact: true }).click();
+  await expect(page.getByRole('alert')).toContainText('Remote DWN delete failed');
+  await expect(page.locator('.message-user')).toContainText('Original question');
+  await expect(page.locator('.message-assistant')).toContainText('Answer #1 for: Original question');
+  expect(turnCount).toBe(1);
+
+  // 2. Complete delete failure on Edit -> error shown, draft preserved in editor, both messages retained, 0 new turns.
+  await page.getByRole('button', { name: 'Edit', exact: true }).click();
+  const editor = page.getByRole('textbox', { name: 'Edit message' });
+  await editor.fill('Preserved edited draft');
+  await page.getByRole('button', { name: 'Save & send', exact: true }).click();
+  await expect(page.getByRole('alert')).toContainText('Remote DWN delete failed');
+  await expect(editor).toBeVisible();
+  await expect(editor).toHaveValue('Preserved edited draft');
+  await expect(page.locator('.message-assistant')).toContainText('Answer #1 for: Original question');
+  expect(turnCount).toBe(1);
+
+  // 3. Partial delete failure on Edit (assistant reply deleted first in reverse order, user message fails) ->
+  //    assistant reply removed on reload, user message + edit draft preserved, 0 new turns.
+  failDeleteMode = 'user-only';
+  await page.getByRole('button', { name: 'Save & send', exact: true }).click();
+  await expect(page.getByRole('alert')).toContainText('Remote DWN delete failed');
+  await expect(page.locator('.message-assistant')).toHaveCount(0);
+  await expect(editor).toBeVisible();
+  await expect(editor).toHaveValue('Preserved edited draft');
+  expect(turnCount).toBe(1);
+
+  // 4. Retry once DWN recovers -> succeeds cleanly using the preserved edit draft!
+  failDeleteMode = 'none';
+  await page.getByRole('button', { name: 'Save & send', exact: true }).click();
+  await expect(page.locator('.message-user')).toHaveCount(1);
+  await expect(page.locator('.message-user')).toContainText('Preserved edited draft');
+  await expect(page.locator('.message-assistant')).toContainText('Answer #2 for: Preserved edited draft');
+  expect(turnCount).toBe(2);
+
+  // 5. Two-turn partial failure on Regenerate -> answer 2 deleted, question 2 remains,
+  //    answer 1 must NOT become regenerable while question 2 is the final unanswered message.
+  await page.getByRole('textbox', { name: 'Message Briand' }).fill('Follow-up question');
+  await page.getByRole('button', { name: 'Send message' }).click();
+  await expect(page.locator('.message-assistant')).toHaveCount(2);
+  await expect(page.locator('.message-assistant').last()).toContainText('Answer #3 for: Follow-up question');
+  expect(turnCount).toBe(3);
+
+  failDeleteMode = 'user-only';
+  const regenerate = page.getByRole('button', { name: 'Regenerate', exact: true });
+  await regenerate.click();
+  await expect(page.getByRole('alert')).toContainText('Remote DWN delete failed');
+  await expect(page.locator('.message-user')).toHaveCount(2);
+  await expect(page.locator('.message-assistant')).toHaveCount(1);
+  await expect(page.locator('.message-user').nth(1)).toContainText('Follow-up question');
+  await expect(regenerate).toHaveCount(0);
+  expect(turnCount).toBe(3);
+
+  // Recover the trailing unanswered question via Edit -> all 4 visible & stored messages stay intact.
+  failDeleteMode = 'none';
+  await page.getByRole('button', { name: 'Edit', exact: true }).click();
+  await page.getByRole('textbox', { name: 'Edit message' }).fill('Follow-up question');
+  await page.getByRole('button', { name: 'Save & send', exact: true }).click();
+  await expect(page.locator('.message-assistant')).toHaveCount(2);
+  await expect(page.locator('.message-assistant').last()).toContainText('Answer #4 for: Follow-up question');
+  expect(mock.records.message.map(m => m.content)).toEqual([
+    'Preserved edited draft',
+    'Answer #2 for: Preserved edited draft',
+    'Follow-up question',
+    'Answer #4 for: Follow-up question',
+  ]);
+  expect(turnCount).toBe(4);
 });
 
 test('shows failure details inline, preserves the failed prompt, and edits the failed prompt instead of the last successful one', async ({
@@ -1224,7 +1310,11 @@ test('preserves saved message attachments across Regenerate and Edit', async ({ 
   await page.locator('.message-user').getByRole('button', { name: 'Edit', exact: true }).click();
   await page.getByLabel('Edit message').fill('Save XYZ and BRK.B from this screenshot');
   await page.getByRole('button', { name: 'Save & send', exact: true }).click();
+  await expect(page.getByLabel('Edit message')).toHaveCount(0);
   await expect(page.locator('.message-user')).toContainText('Save XYZ and BRK.B');
+  await expect
+    .poll(() => mock.requests.filter(r => r.path === '/api/background/jobs' && r.method === 'POST').length)
+    .toBe(2);
 
   const editPost = mock.requests.filter(r => r.path === '/api/background/jobs' && r.method === 'POST').at(-1);
   expect(editPost?.body?.input?.text).toBe('Save XYZ and BRK.B from this screenshot');

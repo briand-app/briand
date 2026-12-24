@@ -1,21 +1,19 @@
-import { useEffect, useMemo, useRef, useState } from 'react';
+import { useMemo, useRef, useState } from 'react';
 import { Check, Globe, ImagePlus, Link2, LoaderCircle, Lock, Plus, Trash2, Upload, User } from 'lucide-react';
 import { browserData } from '../enbox';
 import { formatBytes } from '../format';
 import {
-  ALLOWED_PROFILE_IMAGE_TYPES,
   browserProfile,
   markProfileOnboardingSeen,
   MAX_AVATAR_BYTES,
   MAX_HERO_BYTES,
+  validateProfileImage,
   validateProfileInput,
   type ProfileLinkItem,
   type UserProfile,
 } from '../profile-service';
 import { Modal, errorText, useBlobUrl } from '../shared/ui';
 import './profile-wizard.css';
-
-type EditableField = 'displayName' | 'realName' | 'pronouns' | 'tagline' | 'bio' | 'location' | 'website' | 'links';
 
 export type ProfileWizardProps = {
   ownerDid: string;
@@ -49,7 +47,6 @@ export default function ProfileWizard({ ownerDid, mode, initialProfile, onSaved,
   const [error, setError] = useState('');
 
   const submitting = useRef(false);
-  const dirtyRef = useRef<Set<EditableField>>(new Set());
   const avatarInputRef = useRef<HTMLInputElement>(null);
   const heroInputRef = useRef<HTMLInputElement>(null);
 
@@ -58,26 +55,12 @@ export default function ProfileWizard({ ownerDid, mode, initialProfile, onSaved,
     Boolean(initialProfile?.isPlaceholderDisplayName) &&
     Boolean(initialProfile?.data.displayName?.trim());
 
-  useEffect(() => {
-    if (!initialProfile?.exists) return;
-    const dirty = dirtyRef.current;
-    if (!dirty.has('displayName') && initialProfile.data.displayName) setDisplayName(initialProfile.data.displayName);
-    if (!dirty.has('realName')) setRealName(initialProfile.realName ?? '');
-    if (!dirty.has('pronouns')) setPronouns(initialProfile.data.pronouns ?? '');
-    if (!dirty.has('tagline')) setTagline(initialProfile.data.tagline ?? '');
-    if (!dirty.has('bio')) setBio(initialProfile.data.bio ?? '');
-    if (!dirty.has('location')) setLocation(initialProfile.data.location ?? '');
-    if (!dirty.has('website')) setWebsite(initialProfile.data.website ?? '');
-    if (!dirty.has('links')) setLinks(initialProfile.links.map(item => ({ ...item })));
-  }, [initialProfile]);
-
   const avatarPreviewUrl = useBlobUrl(avatarFile ?? initialProfile?.avatarBlob);
   const heroPreviewUrl = useBlobUrl(heroFile ?? initialProfile?.heroBlob);
   const initials = useMemo(() => initialsForName(displayName), [displayName]);
   const canSave = displayName.trim().length > 0 && !busy;
 
-  function markDirty(field: EditableField) {
-    dirtyRef.current.add(field);
+  function clearError() {
     if (error) setError('');
   }
 
@@ -85,12 +68,10 @@ export default function ProfileWizard({ ownerDid, mode, initialProfile, onSaved,
     if (!file) return;
     const maxBytes = kind === 'avatar' ? MAX_AVATAR_BYTES : MAX_HERO_BYTES;
     const label = kind === 'avatar' ? 'Avatar image' : 'Hero image';
-    if (!(ALLOWED_PROFILE_IMAGE_TYPES as readonly string[]).includes(file.type)) {
-      setError(`${label} must be a PNG, JPEG, WebP, or GIF image.`);
-      return;
-    }
-    if (file.size > maxBytes) {
-      setError(`${label} must be smaller than ${Math.round(maxBytes / (1024 * 1024))} MB.`);
+    try {
+      validateProfileImage(file, maxBytes, label);
+    } catch (problem) {
+      setError(errorText(problem));
       return;
     }
     setError('');
@@ -184,11 +165,7 @@ export default function ProfileWizard({ ownerDid, mode, initialProfile, onSaved,
                     <span className="pill warn">Wallet default</span>
                   )}
                 </div>
-                <p>
-                  {initialProfile === null
-                    ? 'Loading your wallet profile…'
-                    : tagline.trim() || 'Add a short tagline or headline'}
-                </p>
+                <p>{tagline.trim() || 'Add a short tagline or headline'}</p>
               </div>
             </div>
           </div>
@@ -210,7 +187,7 @@ export default function ProfileWizard({ ownerDid, mode, initialProfile, onSaved,
               placeholder="How you appear across Enbox (e.g. Alex Rivera)"
               value={displayName}
               onChange={event => {
-                markDirty('displayName');
+                clearError();
                 setDisplayName(event.target.value);
               }}
             />
@@ -238,7 +215,7 @@ export default function ProfileWizard({ ownerDid, mode, initialProfile, onSaved,
               placeholder="Optional — only Briand sees this"
               value={realName}
               onChange={event => {
-                markDirty('realName');
+                clearError();
                 setRealName(event.target.value);
               }}
             />
@@ -257,7 +234,7 @@ export default function ProfileWizard({ ownerDid, mode, initialProfile, onSaved,
                 placeholder="e.g. she/her, they/them"
                 value={pronouns}
                 onChange={event => {
-                  markDirty('pronouns');
+                  clearError();
                   setPronouns(event.target.value);
                 }}
               />
@@ -274,7 +251,7 @@ export default function ProfileWizard({ ownerDid, mode, initialProfile, onSaved,
                 placeholder="Short one-liner about you"
                 value={tagline}
                 onChange={event => {
-                  markDirty('tagline');
+                  clearError();
                   setTagline(event.target.value);
                 }}
               />
@@ -365,7 +342,7 @@ export default function ProfileWizard({ ownerDid, mode, initialProfile, onSaved,
               placeholder="Share a little about what you do or are building…"
               value={bio}
               onChange={event => {
-                markDirty('bio');
+                clearError();
                 setBio(event.target.value);
               }}
             />
@@ -384,7 +361,7 @@ export default function ProfileWizard({ ownerDid, mode, initialProfile, onSaved,
                 placeholder="City, Country"
                 value={location}
                 onChange={event => {
-                  markDirty('location');
+                  clearError();
                   setLocation(event.target.value);
                 }}
               />
@@ -402,7 +379,7 @@ export default function ProfileWizard({ ownerDid, mode, initialProfile, onSaved,
                 placeholder="https://example.com"
                 value={website}
                 onChange={event => {
-                  markDirty('website');
+                  clearError();
                   setWebsite(event.target.value);
                 }}
               />
@@ -420,7 +397,7 @@ export default function ProfileWizard({ ownerDid, mode, initialProfile, onSaved,
                   className="text-button"
                   disabled={busy}
                   onClick={() => {
-                    markDirty('links');
+                    clearError();
                     setLinks(current => [...current, { title: '', url: '' }]);
                   }}
                 >
@@ -440,7 +417,7 @@ export default function ProfileWizard({ ownerDid, mode, initialProfile, onSaved,
                       placeholder="Label (e.g. GitHub)"
                       value={item.title}
                       onChange={event => {
-                        markDirty('links');
+                        clearError();
                         setLinks(current =>
                           current.map((row, i) => (i === idx ? { ...row, title: event.target.value } : row)),
                         );
@@ -455,7 +432,7 @@ export default function ProfileWizard({ ownerDid, mode, initialProfile, onSaved,
                       placeholder="https://github.com/username"
                       value={item.url}
                       onChange={event => {
-                        markDirty('links');
+                        clearError();
                         setLinks(current =>
                           current.map((row, i) => (i === idx ? { ...row, url: event.target.value } : row)),
                         );
@@ -467,7 +444,7 @@ export default function ProfileWizard({ ownerDid, mode, initialProfile, onSaved,
                       aria-label={`Remove link ${idx + 1}`}
                       disabled={busy}
                       onClick={() => {
-                        markDirty('links');
+                        clearError();
                         if (item.recordId) setRemovedLinkIds(prev => [...new Set([...prev, item.recordId!])]);
                         setLinks(current => current.filter((_, i) => i !== idx));
                       }}
@@ -483,7 +460,7 @@ export default function ProfileWizard({ ownerDid, mode, initialProfile, onSaved,
 
         <footer className="app-creator-footer-wrap">
           {error && (
-            <p className="background-error" role="alert">
+            <p className="inline-error" role="alert">
               {error}
             </p>
           )}

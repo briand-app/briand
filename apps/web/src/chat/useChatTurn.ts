@@ -201,7 +201,6 @@ export function useChatTurn({ session, data, nav, attachments, bridgeRef }: UseC
     owner: browser.did,
     selected,
     conversations,
-    setConversations,
     nav,
     busy,
     loadingChat,
@@ -228,7 +227,6 @@ export function useChatTurn({ session, data, nav, attachments, bridgeRef }: UseC
       setFailedTurn(null);
       clearEditingRef.current();
     },
-    onDeletedSelected: clearForNewAccount,
   });
 
   const { resetMutationState, ...mutations } = useChatMutations({

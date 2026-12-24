@@ -2,17 +2,10 @@ import type { Enbox } from '@enbox/browser';
 import { BriandProtocol, type JsonData, type RecordType } from '@briand/shared/briand-protocol';
 import { updateRemoteRecord } from '@briand/shared/remote-records';
 import { withBrowserLock } from '../browser-lock';
-import type { ConversationCrdtStore } from '../conversation-crdt';
 import { mapWithConcurrency } from '../dwn-client-pacing';
-import {
-  BrowserDataError,
-  corePending,
-  flatten,
-  type BrowserRecordEvent,
-  type BrowserSnapshot,
-  type DecodedRecordRow,
-  type PendingRecord,
-} from './types';
+import type { BrowserDataClient } from './client';
+import { setPendingRecord } from './session';
+import { BrowserDataError, corePending, flatten, type DecodedRecordRow, type PendingRecord } from './types';
 
 export class DecodedRecordCache {
   private readonly entries = new Map<string, unknown>();
@@ -125,27 +118,9 @@ export function dedupeInFlight<T>(
   });
 }
 
-export interface RecordsContext {
-  access: (expectedOwner?: string) => Promise<Enbox>;
-  localAccess: (expectedOwner?: string) => Promise<Enbox>;
-  getEnbox: () => Enbox | undefined;
-  getSnapshot: () => BrowserSnapshot;
-  readLocalState: <T>(owner: string, key: string) => Promise<T | undefined>;
-  changePending: (owner: string, change: (items: PendingRecord[]) => PendingRecord[]) => Promise<void>;
-  changed: (event: BrowserRecordEvent) => void;
-  setReadComplete: (owner: string, type: RecordType, complete: boolean) => void;
-  ensureDefaultConversationCrdt: () => Promise<void>;
-  getConversationCrdt: () => ConversationCrdtStore | undefined;
-  decodedCache: DecodedRecordCache;
-  listInFlight: Map<string, Promise<unknown>>;
-  briandPathInFlight: Map<string, Promise<unknown>>;
-}
-
-export async function flushPendingRecords(ctx: RecordsContext, owner: string): Promise<{ remaining: number }> {
-  await ctx.ensureDefaultConversationCrdt();
-  await ctx.getConversationCrdt()?.drainOwner(owner);
-  const api = await ctx.localAccess(owner);
-  const pending = (await ctx.readLocalState<PendingRecord[]>(owner, 'pending-records')) || [];
+export async function flushPendingRecords(client: BrowserDataClient, owner: string): Promise<{ remaining: number }> {
+  const api = await client.localAccess(owner);
+  const pending = (await client.readLocalState<PendingRecord[]>(owner, 'pending-records')) || [];
   if (!pending.length) return { remaining: 0 };
   await api.agent.sync.sync('push', { did: owner });
   const typed = api.using(BriandProtocol);
@@ -163,38 +138,44 @@ export async function flushPendingRecords(ctx: RecordsContext, owner: string): P
     )
       confirmed.set(item.id, item.version);
   }
-  await ctx.changePending(owner, items =>
+  await client.changePending(owner, items =>
     items.filter(item => !confirmed.has(item.id) || confirmed.get(item.id) !== item.version),
   );
-  return { remaining: ((await ctx.readLocalState<PendingRecord[]>(owner, 'pending-records')) || []).length };
+  return { remaining: ((await client.readLocalState<PendingRecord[]>(owner, 'pending-records')) || []).length };
 }
 
 export async function listCoreRecords<T extends JsonData = JsonData>(
-  ctx: RecordsContext,
+  client: BrowserDataClient,
   type: RecordType,
   expectedOwner?: string,
 ): Promise<({ id: string } & T)[]> {
-  const dedupOwner = expectedOwner ?? ctx.getSnapshot().did;
+  const dedupOwner = expectedOwner ?? client.snapshot.did;
   const inflightKey = dedupOwner ? `${dedupOwner}\0${type}` : undefined;
-  return dedupeInFlight(ctx.listInFlight, inflightKey, async () => {
-    const api = await ctx.localAccess(expectedOwner);
+  return dedupeInFlight(client.listInFlight, inflightKey, async () => {
+    const api = await client.localAccess(expectedOwner);
     const owner = api.connectedDid;
     const records = new Map<string, { id: string } & T>();
     const versions = new Map<string, { timestamp: string; dataCid: string | undefined }>();
-    const pending = ((await ctx.readLocalState<PendingRecord[]>(owner, 'pending-records')) || []).filter(
+    const pending = ((await client.readLocalState<PendingRecord[]>(owner, 'pending-records')) || []).filter(
       item => corePending(item) && item.type === type,
     );
     let remoteError: unknown;
     let localQuerySucceeded = false;
     try {
-      for (const item of await ctx.decodedCache.queryPaginatedRecords<T>(api, BriandProtocol, type, owner, true)) {
+      for (const item of await client.decodedCache.queryPaginatedRecords<T>(api, BriandProtocol, type, owner, true)) {
         records.set(item.id, { ...item.value, id: item.id });
         versions.set(item.id, { timestamp: item.timestamp, dataCid: item.dataCid });
       }
     } catch (error) {
       remoteError = error;
       try {
-        for (const item of await ctx.decodedCache.queryPaginatedRecords<T>(api, BriandProtocol, type, owner, false)) {
+        for (const item of await client.decodedCache.queryPaginatedRecords<T>(
+          api,
+          BriandProtocol,
+          type,
+          owner,
+          false,
+        )) {
           records.set(item.id, { ...item.value, id: item.id });
         }
         localQuerySucceeded = true;
@@ -219,24 +200,24 @@ export async function listCoreRecords<T extends JsonData = JsonData>(
       records.set(item.id, { ...((await local.value()) as T), id: local.id, pendingSync: true });
     }
     if (confirmed.size)
-      await ctx.changePending(owner, items =>
+      await client.changePending(owner, items =>
         items.filter(item => !confirmed.has(item.id) || confirmed.get(item.id) !== item.version),
       );
-    ctx.setReadComplete(owner, type, !remoteError);
+    client.readStatus.set(owner + ':' + type, !remoteError);
     if (remoteError && !records.size && !localQuerySucceeded) throw remoteError;
-    if (ctx.getEnbox() !== api) throw new BrowserDataError('The connected wallet changed while loading data.', 409);
+    if (client.enbox !== api) throw new BrowserDataError('The connected wallet changed while loading data.', 409);
     return [...records.values()];
   });
 }
 
 export async function updateCoreRecord<T>(
-  ctx: RecordsContext,
+  client: BrowserDataClient,
   type: RecordType,
   id: string,
   changes: JsonData,
   expectedOwner?: string,
 ): Promise<T> {
-  const api = await ctx.access(expectedOwner);
+  const api = await client.access(expectedOwner);
   const record = await api
     .using(BriandProtocol)
     .records.read(type, { from: api.connectedDid, filter: { recordId: id } });
@@ -251,50 +232,73 @@ export async function updateCoreRecord<T>(
     .records.read(type, { from: api.connectedDid, filter: { recordId: id } });
   if (!confirmed) throw new BrowserDataError('The remote update is not confirmed yet. Reload before retrying.');
   const result = flatten<JsonData & { id: string }>({ id: confirmed.id, data: await confirmed.value() });
-  ctx.changed({ owner: api.connectedDid, type, id: confirmed.id, record: result });
+  client.changed({ owner: api.connectedDid, type, id: confirmed.id, record: result });
   return result as T;
 }
 
+function isNotFoundError(err: unknown): boolean {
+  if (!err || typeof err !== 'object') return false;
+  const e = err as { status?: number | { code?: number }; statusCode?: number; code?: number };
+  return (
+    e.status === 404 ||
+    (typeof e.status === 'object' && e.status?.code === 404) ||
+    e.statusCode === 404 ||
+    e.code === 404
+  );
+}
+
 export async function removeCoreRecordWithApi(
-  ctx: RecordsContext,
+  client: BrowserDataClient,
   api: Enbox,
   owner: string,
   type: RecordType,
   id: string,
 ): Promise<void> {
   const guard = async () => {
-    await ctx.localAccess(owner);
-    if (ctx.getEnbox() !== api)
+    await client.localAccess(owner);
+    if (client.enbox !== api)
       throw new BrowserDataError('The connected wallet changed. This operation was stopped.', 409);
   };
   const erase = async () => {
     await guard();
-    await api.using(BriandProtocol).records.delete(type, { from: owner, recordId: id });
-    const remaining = await api.using(BriandProtocol).records.read(type, { from: owner, filter: { recordId: id } });
-    if (remaining) throw new BrowserDataError('The remote deletion is not confirmed yet. Reload before retrying.', 503);
+    let deleteError: unknown;
+    try {
+      await api.using(BriandProtocol).records.delete(type, { from: owner, recordId: id });
+    } catch (err) {
+      if (!isNotFoundError(err)) throw err;
+      deleteError = err;
+    }
+    let remaining: unknown;
+    try {
+      remaining = await api.using(BriandProtocol).records.read(type, { from: owner, filter: { recordId: id } });
+    } catch (readErr) {
+      throw deleteError ?? readErr;
+    }
+    if (remaining)
+      throw (
+        deleteError ?? new BrowserDataError('The remote deletion is not confirmed yet. Reload before retrying.', 503)
+      );
     // A pending local write must not reappear in list() after its remote
     // deletion, or remain forever in the synchronization journal.
     await guard();
     const local = await api.using(BriandProtocol).records.read(type, id);
     if (local) await api.using(BriandProtocol).records.delete(type, { recordId: id });
-    await ctx.changePending(owner, items =>
-      items.filter(item => !corePending(item) || item.type !== type || item.id !== id),
-    );
+    await setPendingRecord(client, owner, { protocol: 'core', type, id });
     await guard();
-    ctx.changed({ owner, type, id, deleted: true });
+    client.changed({ owner, type, id, deleted: true });
   };
   return type === 'memory' ? withBrowserLock('enbox-memory:' + owner + ':' + id, erase) : erase();
 }
 
 export async function listBriandPathRecords<T extends Record<string, unknown> = Record<string, unknown>>(
-  ctx: RecordsContext,
+  client: BrowserDataClient,
   path: 'review' | 'receipt' | 'app' | 'appVersion' | 'policy' | 'trace' | 'feedback',
   owner?: string,
 ): Promise<Array<{ id: string; contextId?: string; createdAt: string; updatedAt: string; data: T }>> {
-  const dedupOwner = owner ?? ctx.getSnapshot().did;
+  const dedupOwner = owner ?? client.snapshot.did;
   const inflightKey = dedupOwner ? `${dedupOwner}\0${path}` : undefined;
-  return dedupeInFlight(ctx.briandPathInFlight, inflightKey, async () => {
-    const api = await ctx.localAccess(owner);
+  return dedupeInFlight(client.briandPathInFlight, inflightKey, async () => {
+    const api = await client.localAccess(owner);
     const target = api.connectedDid;
     const toRow = (item: DecodedRecordRow<T>) => ({
       id: item.id,
@@ -304,10 +308,10 @@ export async function listBriandPathRecords<T extends Record<string, unknown> = 
       data: item.value,
     });
     try {
-      return (await ctx.decodedCache.queryPaginatedRecords<T>(api, BriandProtocol, path, target, true)).map(toRow);
+      return (await client.decodedCache.queryPaginatedRecords<T>(api, BriandProtocol, path, target, true)).map(toRow);
     } catch {
       return (
-        await ctx.decodedCache.queryPaginatedRecords<T>(api, BriandProtocol, path, target, false).catch(() => [])
+        await client.decodedCache.queryPaginatedRecords<T>(api, BriandProtocol, path, target, false).catch(() => [])
       ).map(toRow);
     }
   });

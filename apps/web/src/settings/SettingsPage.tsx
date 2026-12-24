@@ -1,9 +1,11 @@
 import { lazy, Suspense, useEffect, useState } from 'react';
 import { ArrowRight, ExternalLink, Fingerprint, Globe, Lock, Palette, User, Wallet } from 'lucide-react';
-import { api, ApiError, type AccountOverviewResponse, type ModelRouting, type SpeechVoiceOption } from '../api';
+import { safeWebSourceUrl } from '@briand/shared/web-sources';
+import { ApiError, type AccountOverviewResponse, type ModelRouting, type SpeechVoiceOption } from '../api';
+import { gatewayApi } from '../approval-service';
 import { browserBackground } from '../background-client';
 import { browserData } from '../enbox';
-import { ensureInferenceSession, retrySignInNow } from '../inference-auth';
+import { retrySignInNow } from '../inference-auth';
 import type { UserProfile } from '../profile-service';
 import { ThemeChoiceControl } from '../shared/ThemeToggle';
 import { CopyButton, PageHeader, PanelFallback, errorText } from '../shared/ui';
@@ -12,25 +14,9 @@ import { AssistantSettingsSection } from './AssistantSettingsSection';
 import { MemoryDreamingSection } from './MemoryDreamingSection';
 import { NotificationsSection } from './NotificationsSection';
 import { PlanAndCreditsSection } from './PlanAndCreditsSection';
-import './settings.css';
 import { NodeStorageSection, WorkspaceSection } from './WorkspaceAndStorageSections';
 
 const UsagePanel = lazy(() => import('./UsagePanel'));
-
-function safeHttpUrl(raw: string | undefined): string | undefined {
-  if (!raw || typeof raw !== 'string') return undefined;
-  const trimmed = raw.trim();
-  if (!trimmed) return undefined;
-  try {
-    const parsed = new URL(trimmed);
-    if (parsed.protocol === 'http:' || parsed.protocol === 'https:') {
-      return parsed.href;
-    }
-  } catch {
-    return undefined;
-  }
-  return undefined;
-}
 
 export default function SettingsPage({
   connected,
@@ -96,10 +82,11 @@ export default function SettingsPage({
     setOverviewError('');
     void (async () => {
       try {
-        const enbox = await browserData.localAccess(ownerDid);
-        await ensureInferenceSession(enbox);
-        if (!isCurrent()) return;
-        const res = await api<AccountOverviewResponse>('/account/overview');
+        const res = await gatewayApi<AccountOverviewResponse>(
+          '/account/overview',
+          {},
+          { expectedOwner: ownerDid, requireConnectedPhase: false },
+        );
         if (!res?.accountId) throw new ApiError('Overview unavailable.', 404);
         if (isCurrent()) {
           setOverview(res);
@@ -118,7 +105,7 @@ export default function SettingsPage({
 
   const entitlements = overview?.entitlements ?? null;
   const walletCreditsHref = overview?.walletCreditsUrl || `${DEFAULT_WALLET_URL}/settings/credits`;
-  const safeWebsite = safeHttpUrl(profile?.data.website);
+  const safeWebsite = safeWebSourceUrl(profile?.data.website?.trim());
 
   return (
     <section className="page narrow" aria-label="Settings">

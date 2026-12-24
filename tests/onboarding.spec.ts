@@ -496,139 +496,38 @@ test('opens the profile onboarding wizard pre-filled with wallet placeholder nam
   expect(fixture.profileSaves[0].data.displayName).toBe('Mystic Ember');
 });
 
-test('waits for initial profile sync currentness before opening the wizard pre-filled with the wallet profile', async ({
+test('updating profile in Settings immediately updates Settings card and Sidebar without reloading', async ({
   page,
 }) => {
-  await setupOnboardingFixture(page, {
-    connected: false,
-    profile: { exists: false },
-  });
-
-  let syncResponse: Record<string, unknown> = { profile: { exists: false }, current: false };
-  await page.route('**/__dwn-test/profile', async route => {
-    if (route.request().method() === 'GET') {
-      return route.fulfill({
-        status: 200,
-        contentType: 'application/json',
-        body: JSON.stringify(syncResponse),
-      });
-    }
-    return route.fallback();
-  });
-
-  await page.goto('/');
-  await page.getByRole('button', { name: 'Sign in with Enbox Wallet', exact: true }).click();
-  await expect(page.getByRole('textbox', { name: 'Message Briand' })).toBeVisible();
-
-  // While RecordView reports current: false, the onboarding wizard must not open empty.
-  const wizard = page.getByRole('dialog', { name: 'Set up your profile' });
-  await expect(wizard).toHaveCount(0);
-
-  // Live sync delivers the wallet-created placeholder name + avatar + hero and marks current: true.
-  syncResponse = {
-    current: true,
-    profile: {
-      exists: true,
-      data: { displayName: 'Mystic Ember' },
-      avatarB64: TINY_PNG.toString('base64'),
-      avatarFormat: 'image/png',
-      heroB64: TINY_PNG.toString('base64'),
-      heroFormat: 'image/png',
-    },
-  };
-  await page.evaluate(() => (window as unknown as { __emitProfileSync?: () => void }).__emitProfileSync?.());
-
-  await expect(wizard).toBeVisible();
-  await expect(wizard.getByLabel('Display name')).toHaveValue('Mystic Ember');
-  await expect(wizard.getByLabel('Profile preview')).toContainText('Mystic Ember');
-  await expect(wizard.getByRole('img', { name: 'Profile hero preview' })).toBeVisible();
-});
-
-test('never clobbers user edits when live profile sync arrives while the wizard is open', async ({ page }) => {
-  await setupOnboardingFixture(page, {
-    connected: true,
-    profile: { exists: false },
-  });
-
-  let currentProfile: Record<string, unknown> = { exists: false };
-  await page.route('**/__dwn-test/profile', async route => {
-    if (route.request().method() === 'GET') {
-      return route.fulfill({
-        status: 200,
-        contentType: 'application/json',
-        body: JSON.stringify({ profile: currentProfile }),
-      });
-    }
-    return route.fallback();
-  });
-
-  await page.goto('/');
-  const wizard = page.getByRole('dialog', { name: 'Set up your profile' });
-  await expect(wizard).toBeVisible();
-
-  // User edits Display name before the wallet's live sync delivery arrives.
-  await wizard.getByLabel('Display name').fill('Liran');
-
-  // Wallet pushes an update and Briand receives a live sync event.
-  currentProfile = {
-    exists: true,
-    data: { displayName: 'Mystic Ember', tagline: 'From wallet' },
-    avatarB64: TINY_PNG.toString('base64'),
-    avatarFormat: 'image/png',
-  };
-  await page.evaluate(() => (window as unknown as { __emitProfileSync?: () => void }).__emitProfileSync?.());
-
-  // Untouched tagline & avatar hydrate in real time; user's edited display name stays intact.
-  await expect(wizard.getByLabel(/Tagline/)).toHaveValue('From wallet');
-  await expect(wizard.getByLabel('Display name')).toHaveValue('Liran');
-});
-
-test('updates Sidebar and Settings profile in real time on live wallet sync without reloading', async ({ page }) => {
   await setupOnboardingFixture(page, {
     connected: true,
     profile: {
       exists: true,
       data: { displayName: 'Liran', tagline: 'Initial tagline' },
+      avatarB64: TINY_PNG.toString('base64'),
+      avatarFormat: 'image/png',
     },
-  });
-
-  let currentProfile: Record<string, unknown> = {
-    exists: true,
-    data: { displayName: 'Liran', tagline: 'Initial tagline' },
-  };
-  await page.route('**/__dwn-test/profile', async route => {
-    if (route.request().method() === 'GET') {
-      return route.fulfill({
-        status: 200,
-        contentType: 'application/json',
-        body: JSON.stringify({ profile: currentProfile }),
-      });
-    }
-    return route.fallback();
   });
 
   await page.goto('/?view=settings');
   await expect(page.locator('.settings-profile-card')).toContainText('Liran');
   await expect(page.locator('.settings-profile-card')).toContainText('Initial tagline');
 
-  // Simulate profile edited in Enbox Wallet and delivered via live sync WebSocket.
-  currentProfile = {
-    exists: true,
-    data: { displayName: 'Liran Cohen', tagline: 'Synced live from wallet' },
-    avatarB64: TINY_PNG.toString('base64'),
-    avatarFormat: 'image/png',
-  };
-  await page.evaluate(() => (window as unknown as { __emitProfileSync?: () => void }).__emitProfileSync?.());
+  await page.getByRole('button', { name: 'Edit profile', exact: true }).click();
+  const editWizard = page.getByRole('dialog', { name: 'Edit your profile' });
+  await expect(editWizard).toBeVisible();
+  await editWizard.getByLabel('Display name').fill('Liran Cohen');
+  await editWizard.getByLabel(/Tagline/).fill('Updated in Settings');
+  await editWizard.getByRole('button', { name: 'Save profile', exact: true }).click();
+  await expect(editWizard).toHaveCount(0);
 
-  // Settings and Sidebar reflect the new name, tagline, and avatar immediately with no reload.
   await expect(page.locator('.settings-profile-card')).toContainText('Liran Cohen');
-  await expect(page.locator('.settings-profile-card')).toContainText('Synced live from wallet');
+  await expect(page.locator('.settings-profile-card')).toContainText('Updated in Settings');
 
   const menu = page.getByRole('button', { name: 'Open navigation' });
   if (await menu.isVisible()) await menu.click();
   const accountButton = page.getByRole('button', { name: /Settings and identity/ });
   await expect(accountButton).toContainText('Liran Cohen');
-  await expect(accountButton.locator('img.account-avatar-img')).toBeVisible();
 });
 
 test('keeps invite draft separate from confirmed state, ignores out-of-order checks, and validates a deep link once', async ({
@@ -810,11 +709,11 @@ test('prioritizes pending Briand credit recovery in Settings, blocks competing i
   await expect(page.getByRole('textbox', { name: 'Invite code' })).toBeDisabled();
   await expect(page.getByRole('button', { name: 'Check', exact: true })).toBeDisabled();
 
-  // First click returns ambiguous 409 -> retains pending tokens and explains next action
+  // First click returns ambiguous 409 -> retains pending tokens and surfaces server error
   const planSection = page.locator('.settings-section', { hasText: 'Plan & Credits' });
   const callsBeforeClick = redeemCalls;
   await finishBtn.click();
-  await expect(planSection.getByRole('alert')).toContainText('could not confirm');
+  await expect(planSection.getByRole('alert')).toContainText('Token already spent.');
   await expect(finishBtn).toBeVisible();
   const stillPending = await page.evaluate(
     () => JSON.parse(localStorage.getItem('briand:pending-briand-tokens:v1:did:jwk:user') || '[]').length,
@@ -1085,12 +984,12 @@ test('gateway-only pending credit retry on reload makes zero Mint config calls a
   expect(mintCalls).toBe(0);
 });
 
-test('two-tab stale Mark as resolved never clears a newer same-size pending batch, and storage-only 2-credit Retry fires a second request without reload', async ({
+test('two-tab stale Clear pending preserves replacement pending credits, matching Clear pending clears only the owner, and 2-credit Retry fires without reload', async ({
   browser,
 }) => {
   const context = await browser.newContext();
   try {
-    // --- Part 1 (Finding A): Two tabs open Settings for the same wallet ---
+    // --- Part 1: Two-tab stale Clear pending protection + matching-batch control ---
     const tab1 = await context.newPage();
     const tab2 = await context.newPage();
     const batchA = [
@@ -1194,26 +1093,39 @@ test('two-tab stale Mark as resolved never clears a newer same-size pending batc
     await tab1.goto('/?view=settings');
     await tab1.evaluate(tokens => {
       localStorage.setItem('briand:pending-briand-tokens:v1:did:jwk:user', JSON.stringify(tokens));
+      localStorage.setItem('briand:pending-briand-tokens:v1:did:jwk:other', JSON.stringify(tokens));
     }, batchA);
     await tab1.reload();
     await tab2.goto('/?view=settings');
 
-    // Both tabs hit ambiguous 409 for batch A -> both show "Mark as resolved"
-    await tab1.getByRole('button', { name: 'Finish applying' }).click();
-    await expect(tab1.getByRole('button', { name: 'Mark as resolved' })).toBeVisible();
-    await tab2.getByRole('button', { name: 'Finish applying' }).click();
-    await expect(tab2.getByRole('button', { name: 'Mark as resolved' })).toBeVisible();
+    // Before clicking Finish applying, Clear pending is not shown.
+    await expect(tab1.getByRole('button', { name: 'Clear pending' })).toHaveCount(0);
+    await expect(tab2.getByRole('button', { name: 'Clear pending' })).toHaveCount(0);
 
-    // Tab 1 resolves batch A and replaces storage with a NEW same-size batch B (e.g. after 503 on a 24-credit invite)
-    await tab1.getByRole('button', { name: 'Mark as resolved' }).click();
+    // Both tabs hit ambiguous 409 for batch A -> both show Clear pending.
+    const planSection1 = tab1.locator('.settings-section', { hasText: 'Plan & Credits' });
+    await tab1.getByRole('button', { name: 'Finish applying' }).click();
+    await expect(planSection1.getByRole('alert')).toContainText('Token already spent.');
+    await expect(tab1.getByRole('button', { name: 'Clear pending' })).toBeVisible();
+    await tab2.getByRole('button', { name: 'Finish applying' }).click();
+    await expect(tab2.getByRole('button', { name: 'Clear pending' })).toBeVisible();
+
+    // Control: tab 1 clears matching batch A for did:jwk:user while leaving did:jwk:other intact.
+    await tab1.getByRole('button', { name: 'Clear pending' }).click();
     await expect(tab1.getByRole('button', { name: 'Finish applying' })).toHaveCount(0);
+    const otherOwnerStillStored = await tab1.evaluate(
+      () =>
+        JSON.parse(localStorage.getItem('briand:pending-briand-tokens:v1:did:jwk:other') || '[]') as Array<{
+          msg: string;
+        }>,
+    );
+    expect(otherOwnerStillStored.map(t => t.msg)).toEqual(['batch-a-1', 'batch-a-2']);
+
+    // Tab 1 stores a NEW same-count replacement batch B -> tab 2 drops its stale Clear pending via storage sync and preserves batch B.
     await tab1.evaluate(tokens => {
       localStorage.setItem('briand:pending-briand-tokens:v1:did:jwk:user', JSON.stringify(tokens));
     }, batchB);
-
-    // Tab 2 MUST automatically invalidate its stale "Mark as resolved" control via storage sync
-    // and keep batch B intact with 2 tokens ready to apply!
-    await expect(tab2.getByRole('button', { name: 'Mark as resolved' })).toHaveCount(0);
+    await expect(tab2.getByRole('button', { name: 'Clear pending' })).toHaveCount(0);
     await expect(tab2.getByRole('button', { name: 'Finish applying' })).toBeVisible();
     const storedAfterSync = await tab2.evaluate(
       () =>
@@ -1223,7 +1135,31 @@ test('two-tab stale Mark as resolved never clears a newer same-size pending batc
     );
     expect(storedAfterSync.map(t => t.msg)).toEqual(['batch-b-1', 'batch-b-2']);
 
-    // Now apply batch B cleanly exactly once
+    // Lock-guarded race control: even if storage changes before a storage event arrives in tab 2,
+    // clicking stale Clear pending refuses to wipe the replacement batch and refreshes card state.
+    await tab2.getByRole('button', { name: 'Finish applying' }).click();
+    await expect(tab2.getByRole('button', { name: 'Clear pending' })).toBeVisible();
+    await tab2.evaluate(tokens => {
+      // Same-tab write does not fire window's storage event in tab 2, leaving Clear pending visible with stale batch B snapshot.
+      localStorage.setItem('briand:pending-briand-tokens:v1:did:jwk:user', JSON.stringify(tokens));
+    }, batchA);
+    await tab2.getByRole('button', { name: 'Clear pending' }).click();
+    await expect(tab2.locator('.settings-section', { hasText: 'Plan & Credits' }).getByRole('alert')).toContainText(
+      'Pending credits changed in another tab.',
+    );
+    await expect(tab2.getByRole('button', { name: 'Clear pending' })).toHaveCount(0);
+    const preservedOnStaleClick = await tab2.evaluate(
+      () =>
+        JSON.parse(localStorage.getItem('briand:pending-briand-tokens:v1:did:jwk:user') || '[]') as Array<{
+          msg: string;
+        }>,
+    );
+    expect(preservedOnStaleClick.map(t => t.msg)).toEqual(['batch-a-1', 'batch-a-2']);
+
+    // Restore batch B and apply cleanly once gateway succeeds.
+    await tab1.evaluate(tokens => {
+      localStorage.setItem('briand:pending-briand-tokens:v1:did:jwk:user', JSON.stringify(tokens));
+    }, batchB);
     redeemBehavior = 'ok';
     await tab2.getByRole('button', { name: 'Finish applying' }).click();
     await expect(tab2.getByRole('button', { name: 'Finish applying' })).toHaveCount(0);

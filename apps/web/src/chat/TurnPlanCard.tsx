@@ -135,7 +135,7 @@ export default function TurnPlanCard({ job, onChanged }: { job: BackgroundJob; o
         />
       </label>
       {error && (
-        <p className="background-error" role="alert">
+        <p className="inline-error" role="alert">
           {error}
         </p>
       )}

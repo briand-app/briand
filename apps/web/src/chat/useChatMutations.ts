@@ -89,7 +89,7 @@ export function useChatMutations({
       if (persisted.length) {
         await browserData.deleteMessages(
           convId,
-          persisted.map(item => ({ id: item.id, logicalId: item.logicalId })),
+          [...persisted].reverse().map(item => ({ id: item.id, logicalId: item.logicalId })),
           owner,
         );
       }
@@ -138,6 +138,49 @@ export function useChatMutations({
     });
   }
 
+  async function rerunFromTail(
+    fromMessageId: string,
+    text: string,
+    attachments?: AttachmentRef[],
+    options?: {
+      label: string;
+      beforeDelete?: () => void;
+      afterDelete?: () => void;
+      sendOptions?: ChatSendOptions;
+    },
+  ) {
+    const owner = browserData.getSnapshot().did;
+    const convId = selected;
+    const generation = selectionGenerationRef.current;
+    const isStillCurrent = () =>
+      browserData.getSnapshot().did === owner &&
+      conversationViewRef.current.selected === convId &&
+      selectionGenerationRef.current === generation;
+    const token = Symbol(options?.label ?? 'rerun');
+    tailMutationRef.current = token;
+    setFailedTurn(null);
+    options?.beforeDelete?.();
+    try {
+      await deleteTailMessages(fromMessageId, owner, convId, generation);
+    } catch (e) {
+      if (owner && convId) {
+        try {
+          const fresh = await browserData.messages(convId, owner);
+          if (isStillCurrent()) setMessages(() => fresh);
+        } catch {
+          /* Keep currently displayed messages when reloading the remaining tail also fails. */
+        }
+      }
+      if (isStillCurrent()) setError(errorText(e));
+      return;
+    } finally {
+      if (tailMutationRef.current === token) tailMutationRef.current = null;
+    }
+    if (!isStillCurrent()) return;
+    options?.afterDelete?.();
+    void sendRef.current?.(undefined, text, attachments, undefined, options?.sendOptions);
+  }
+
   async function resubmitEdited(
     targetMsg: Message,
     rawNext: string,
@@ -154,64 +197,33 @@ export function useChatMutations({
       tailMutationRef.current
     )
       return;
-    const owner = browserData.getSnapshot().did;
-    const convId = selected;
-    const generation = selectionGenerationRef.current;
-    const isStillCurrent = () =>
-      browserData.getSnapshot().did === owner &&
-      conversationViewRef.current.selected === convId &&
-      selectionGenerationRef.current === generation;
-    const token = Symbol('resubmit');
-    tailMutationRef.current = token;
-    if (conversationFailed) {
-      setDismissedFailedJobIds(previous =>
-        previous.includes(conversationFailed.id) ? previous : [...previous, conversationFailed.id],
-      );
-    }
-    setEditingMessageId(null);
-    setEditingDraft('');
-    setFailedTurn(null);
-    clearAppError();
-    try {
-      await deleteTailMessages(targetMsg.id, owner, convId, generation);
-    } catch (e) {
-      if (isStillCurrent()) setError(errorText(e));
-      return;
-    } finally {
-      if (tailMutationRef.current === token) tailMutationRef.current = null;
-    }
-    if (!isStillCurrent()) return;
-    void sendRef.current?.(undefined, nextText, keptAttachments, undefined, sendOptions);
+    await rerunFromTail(targetMsg.id, nextText, keptAttachments, {
+      label: 'resubmit',
+      beforeDelete: () => {
+        clearAppError();
+      },
+      afterDelete: () => {
+        if (conversationFailed) {
+          setDismissedFailedJobIds(previous =>
+            previous.includes(conversationFailed.id) ? previous : [...previous, conversationFailed.id],
+          );
+        }
+        setEditingMessageId(null);
+        setEditingDraft('');
+      },
+      sendOptions,
+    });
   }
 
   async function regenerateLast() {
     if (busy || conversationWorkCount || conversationWaitsCount || tailMutationRef.current) return;
-    const lastAssistantIdx = shownMessages.findLastIndex(message => message.role === 'assistant');
-    if (lastAssistantIdx < 0) return;
+    const lastAssistantIdx = shownMessages.length - 1;
+    if (lastAssistantIdx < 0 || shownMessages[lastAssistantIdx]?.role !== 'assistant') return;
     const precedingUser = [...shownMessages.slice(0, lastAssistantIdx)]
       .reverse()
       .find(message => message.role === 'user');
     if (!precedingUser) return;
-    const owner = browserData.getSnapshot().did;
-    const convId = selected;
-    const generation = selectionGenerationRef.current;
-    const isStillCurrent = () =>
-      browserData.getSnapshot().did === owner &&
-      conversationViewRef.current.selected === convId &&
-      selectionGenerationRef.current === generation;
-    const token = Symbol('regenerate');
-    tailMutationRef.current = token;
-    setFailedTurn(null);
-    try {
-      await deleteTailMessages(precedingUser.id, owner, convId, generation);
-    } catch (e) {
-      if (isStillCurrent()) setError(errorText(e));
-      return;
-    } finally {
-      if (tailMutationRef.current === token) tailMutationRef.current = null;
-    }
-    if (!isStillCurrent()) return;
-    void sendRef.current?.(undefined, precedingUser.content, precedingUser.attachments);
+    await rerunFromTail(precedingUser.id, precedingUser.content, precedingUser.attachments, { label: 'regenerate' });
   }
 
   async function deleteConversation() {

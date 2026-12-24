@@ -387,11 +387,11 @@ export default function AppCreator({
             </label>
 
             {pending ? (
-              <p role="status" className="background-muted">
+              <p role="status" className="muted">
                 Loading modules…
               </p>
             ) : loadError ? (
-              <p role="alert" className="background-error">
+              <p role="alert" className="inline-error">
                 {loadError}{' '}
                 <button type="button" className="text-button" onClick={() => setAttempt(n => n + 1)}>
                   Retry
@@ -441,7 +441,7 @@ export default function AppCreator({
                 })}
               </div>
             ) : (
-              <p className="background-muted">
+              <p className="muted">
                 {term ? 'No matching modules.' : selectedOnly ? 'No collections selected.' : 'No modules available.'}
               </p>
             )}
@@ -496,7 +496,7 @@ export default function AppCreator({
             </div>
           )}
           {error && (
-            <p role="alert" className="background-error">
+            <p role="alert" className="inline-error">
               {error}
             </p>
           )}

@@ -12,12 +12,7 @@ import { processConnectedGrants } from '@enbox/auth';
 import { syntheticAccountGrant, syntheticAccountProof } from '@briand/shared/synthetic-account';
 import { InferenceAuth, INFERENCE_COOKIE, InferenceAuthenticationError } from './inference-auth.js';
 import { type InferenceChallenge, type InferenceProof } from '@briand/shared/auth-contract';
-import {
-  signInferenceChallenge,
-  ensureInferenceSession,
-  ensureGatewaySession,
-  retrySignInNow,
-} from '@briand/web/inference-auth';
+import { signInferenceChallenge, ensureInferenceSession, retrySignInNow } from '@briand/web/inference-auth';
 import {
   api as frontendApi,
   ApiError,
@@ -467,6 +462,12 @@ test('browser uses its managed delegate KMS and attaches Bearer tokens across VI
     paths.length = 0;
     seenAuth.length = 0;
     await ensureInferenceSession(enboxApi);
+    assert.equal(paths.length, 0, 'Warm cached session avoids redundant /api/status round-trips.');
+
+    // Within 30s of expiry, ensureInferenceSession re-verifies with Bearer token against /api/status.
+    const nearExpiry = t.mock.method(Date, 'now', () => Date.parse(result.expiresAt) - 10_000);
+    await ensureInferenceSession(enboxApi);
+    nearExpiry.mock.restore();
     assert.deepEqual(paths, ['https://api.briand.app/api/status']);
     assert.deepEqual(seenAuth, [`Bearer ${issuedToken}`]);
 
@@ -483,7 +484,7 @@ test('browser uses its managed delegate KMS and attaches Bearer tokens across VI
     // retrying. Recovery uses the same managed browser key without a new prompt.
     unavailable = true;
     paths.length = 0;
-    const attempts = await Promise.allSettled(Array.from({ length: 12 }, () => ensureGatewaySession(enboxApi!)));
+    const attempts = await Promise.allSettled(Array.from({ length: 12 }, () => ensureInferenceSession(enboxApi!)));
     assert.ok(attempts.every(item => item.status === 'rejected'));
     assert.ok(
       attempts[0]?.status === 'rejected' &&
@@ -491,12 +492,12 @@ test('browser uses its managed delegate KMS and attaches Bearer tokens across VI
         attempts[0].reason.code === 'WORKSPACE_DWN_UNAVAILABLE',
     );
     assert.equal(paths.filter(path => path.endsWith('/auth/session')).length, 1);
-    for (let i = 0; i < 6; i++) await assert.rejects(ensureGatewaySession(enboxApi), /DWN permission/);
+    for (let i = 0; i < 6; i++) await assert.rejects(ensureInferenceSession(enboxApi), /DWN permission/);
     assert.equal(paths.length, 3, 'No status, challenge or session retry during backoff.');
     const now = Date.now();
     const clock = t.mock.method(Date, 'now', () => now + 31_000);
     unavailable = false;
-    assert.equal((await ensureGatewaySession(enboxApi)).authenticated, true);
+    assert.equal((await ensureInferenceSession(enboxApi)).authenticated, true);
     assert.equal(paths.filter(path => path.endsWith('/auth/session')).length, 2);
     clock.mock.restore();
 
@@ -504,15 +505,15 @@ test('browser uses its managed delegate KMS and attaches Bearer tokens across VI
     unavailable = true;
     await frontendApi('/auth/logout', { method: 'POST', body: '{}' });
     await assert.rejects(
-      ensureGatewaySession(enboxApi),
+      ensureInferenceSession(enboxApi),
       error => error instanceof ApiError && error.code === 'WORKSPACE_DWN_UNAVAILABLE',
     );
     const duringBackoffCount = paths.length;
-    await assert.rejects(ensureGatewaySession(enboxApi), /DWN permission/);
+    await assert.rejects(ensureInferenceSession(enboxApi), /DWN permission/);
     assert.equal(paths.length, duringBackoffCount);
     unavailable = false;
     retrySignInNow();
-    assert.equal((await ensureGatewaySession(enboxApi)).authenticated, true);
+    assert.equal((await ensureInferenceSession(enboxApi)).authenticated, true);
     assert.ok(paths.length > duringBackoffCount);
 
     await assert.rejects(

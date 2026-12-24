@@ -224,7 +224,7 @@ export class BackgroundWorkspace {
   }
 
   async readOwnerData(owner: string, op: BackgroundDataOperation): Promise<BackgroundDataResult> {
-    if (!['query', 'read-record', 'session-snapshots', 'exists'].includes(op.operation)) {
+    if (!['query', 'read-record', 'exists'].includes(op.operation)) {
       throw new JobExecutionError('INVALID_READ', 'Unsupported read operation.', false);
     }
     return this.data(owner, op);

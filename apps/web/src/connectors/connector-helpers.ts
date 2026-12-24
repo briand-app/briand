@@ -2,6 +2,7 @@ import type { ConnectorRegistrationEntry } from '@briand/shared/capability-contr
 import { isPlatformModule } from '@briand/shared/module-directory';
 import { PROTOCOL_CATALOG } from '@briand/shared/protocol-catalog';
 import { copyTextToClipboard, formatHost, formatProtocolLabel } from '../format';
+import { downloadBlob } from '../shared/browser-utils';
 
 export { copyTextToClipboard, formatProtocolLabel };
 
@@ -125,14 +126,5 @@ export function verifiedDomainLabel(verifiedOrigin?: string): string | null {
 }
 
 export function downloadMarkdownFile(filename: string, content: string): void {
-  if (typeof document === 'undefined' || typeof URL === 'undefined') return;
-  const blob = new Blob([content], { type: 'text/markdown;charset=utf-8' });
-  const url = URL.createObjectURL(blob);
-  const link = document.createElement('a');
-  link.href = url;
-  link.download = filename;
-  document.body.appendChild(link);
-  link.click();
-  document.body.removeChild(link);
-  URL.revokeObjectURL(url);
+  downloadBlob(new Blob([content], { type: 'text/markdown;charset=utf-8' }), filename);
 }

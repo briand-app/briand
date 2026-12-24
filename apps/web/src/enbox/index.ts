@@ -1,6 +1,6 @@
 import { setApiOwnerProvider } from '../api';
 import { BrowserProtocolService } from '../browser-protocols';
-import { BrowserDataClient, registerDefaultBrowserData } from './client';
+import { BrowserDataClient } from './client';
 
 export {
   BrowserDataError,
@@ -13,7 +13,6 @@ export {
 export { BrowserDataClient } from './client';
 
 export const browserData = new BrowserDataClient();
-registerDefaultBrowserData(browserData);
 setApiOwnerProvider(() => browserData.getSnapshot().did);
 
 export const browserProtocols = new BrowserProtocolService({

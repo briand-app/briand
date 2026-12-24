@@ -19,6 +19,19 @@ const VIEW_LOCATORS: Record<WorkspaceView, readonly string[]> = {
 
 const ALL_URL_LOCATORS = [...new Set(Object.values(VIEW_LOCATORS).flat())];
 
+const LOCATOR_PARAMS: ReadonlyArray<readonly [Exclude<keyof UrlLocators, 'view'>, string]> = [
+  ['jobId', 'job'],
+  ['receiptId', 'receipt'],
+  ['memoryId', 'memory'],
+  ['reviewId', 'review'],
+  ['moduleUri', 'module'],
+  ['recordId', 'record'],
+  ['recordPath', 'path'],
+  ['recordParent', 'parent'],
+  ['conversationId', 'conversation'],
+  ['messageId', 'message'],
+];
+
 function clearUrlLocators(url: URL, keep: readonly string[] = []): void {
   const kept = new Set(keep);
   for (const key of ALL_URL_LOCATORS) {
@@ -29,94 +42,90 @@ function clearUrlLocators(url: URL, keep: readonly string[] = []): void {
 function parseUrlLocators(): UrlLocators {
   const params = new URLSearchParams(window.location.search);
   const view = initialView();
+  const allowed = new Set(VIEW_LOCATORS[view]);
+  const read = (param: string) => (allowed.has(param) ? params.get(param)?.trim() || undefined : undefined);
   return {
     view,
-    jobId: view === 'activity' ? params.get('job')?.trim() || undefined : undefined,
-    receiptId: view === 'activity' ? params.get('receipt')?.trim() || undefined : undefined,
-    memoryId: view === 'memory' ? params.get('memory')?.trim() || undefined : undefined,
-    reviewId: view === 'memory' ? params.get('review')?.trim() || undefined : undefined,
-    moduleUri: view === 'data' ? params.get('module')?.trim() || undefined : undefined,
-    recordId: view === 'data' ? params.get('record')?.trim() || undefined : undefined,
-    recordPath: view === 'data' ? params.get('path')?.trim() || undefined : undefined,
-    recordParent: view === 'data' ? params.get('parent')?.trim() || undefined : undefined,
-    conversationId: view === 'chat' ? params.get('conversation')?.trim() || undefined : undefined,
-    messageId: view === 'chat' ? params.get('message')?.trim() || undefined : undefined,
+    jobId: read('job'),
+    receiptId: read('receipt'),
+    memoryId: read('memory'),
+    reviewId: read('review'),
+    moduleUri: read('module'),
+    recordId: read('record'),
+    recordPath: read('path'),
+    recordParent: read('parent'),
+    conversationId: read('conversation'),
+    messageId: read('message'),
   };
 }
 
-function nextActiveAppPaneFromJobs(
-  activeAppPane: ActiveAppPane,
-  jobs: readonly BackgroundJob[],
-): ActiveAppPane | undefined {
-  const openedAt = activeAppPane.openedAt || '';
-  const latestBuild = jobs
-    .filter(job => {
-      if (job.kind !== 'apps.build' || job.status !== 'succeeded' || !isRecord(job.result)) return false;
-      const appObj = isRecord(job.result.app) ? job.result.app : undefined;
-      if (appObj?.appId !== activeAppPane.appId || typeof job.result.versionId !== 'string') return false;
-      const finishedAt = job.updatedAt || job.createdAt || '';
-      return Boolean(openedAt && finishedAt > openedAt);
-    })
-    .sort((a, b) => (b.updatedAt || b.createdAt).localeCompare(a.updatedAt || a.createdAt))[0];
+function keepViewLocators(prev: UrlLocators, view: WorkspaceView): UrlLocators {
+  const allowed = new Set(VIEW_LOCATORS[view]);
+  const next: UrlLocators = { view };
+  for (const [key, param] of LOCATOR_PARAMS) {
+    if (allowed.has(param) && prev[key] !== undefined) next[key] = prev[key];
+  }
+  return next;
+}
 
-  const latestPublish = jobs
-    .filter(job => {
-      if (job.kind !== 'apps.publish' || job.status !== 'succeeded' || !isRecord(job.result)) return false;
-      const appObj = isRecord(job.result.app) ? job.result.app : undefined;
-      const pub = isRecord(job.result.publication) ? job.result.publication : undefined;
-      const matchesApp = appObj?.appId === activeAppPane.appId || pub?.appId === activeAppPane.appId;
-      const url =
-        typeof appObj?.publishedUrl === 'string' ? appObj.publishedUrl : typeof pub?.url === 'string' ? pub.url : '';
-      return matchesApp && url.startsWith('https://');
-    })
-    .sort((a, b) => (b.updatedAt || b.createdAt).localeCompare(a.updatedAt || a.createdAt))[0];
+function syncActiveAppPane(pane: ActiveAppPane, jobs: readonly BackgroundJob[]): ActiveAppPane | undefined {
+  const latestOf = (
+    kind: 'apps.build' | 'apps.publish',
+    match: (res: Record<string, unknown>, job: BackgroundJob) => boolean,
+  ) =>
+    jobs
+      .filter(j => j.kind === kind && j.status === 'succeeded' && isRecord(j.result) && match(j.result, j))
+      .sort((a, b) => (b.updatedAt || b.createdAt).localeCompare(a.updatedAt || a.createdAt))[0];
+
+  const latestBuild = latestOf('apps.build', (res, job) => {
+    const app = isRecord(res.app) ? res.app : undefined;
+    return (
+      app?.appId === pane.appId &&
+      typeof res.versionId === 'string' &&
+      Boolean(pane.openedAt && (job.updatedAt || job.createdAt) > pane.openedAt)
+    );
+  });
+  const latestPublish = latestOf('apps.publish', res => {
+    const app = isRecord(res.app) ? res.app : undefined;
+    const pub = isRecord(res.publication) ? res.publication : undefined;
+    const url = typeof app?.publishedUrl === 'string' ? app.publishedUrl : typeof pub?.url === 'string' ? pub.url : '';
+    return (app?.appId === pane.appId || pub?.appId === pane.appId) && url.startsWith('https://');
+  });
 
   const buildRes = latestBuild && isRecord(latestBuild.result) ? latestBuild.result : undefined;
-  const nextVersionId = typeof buildRes?.versionId === 'string' ? buildRes.versionId : activeAppPane.versionId;
-  const buildApp =
-    buildRes && isRecord(buildRes.app) && isRecord(buildRes.app.manifest)
-      ? (buildRes.app as unknown as PersonalApp)
-      : activeAppPane.editableApp;
-  const pubApp =
-    latestPublish && isRecord(latestPublish.result) && isRecord(latestPublish.result.app)
-      ? latestPublish.result.app
-      : undefined;
-  const pubRes =
-    latestPublish && isRecord(latestPublish.result) && isRecord(latestPublish.result.publication)
-      ? latestPublish.result.publication
-      : undefined;
-  const nextPublishedUrl =
-    typeof pubApp?.publishedUrl === 'string'
-      ? pubApp.publishedUrl
-      : typeof pubRes?.url === 'string'
-        ? pubRes.url
-        : activeAppPane.publishedUrl;
-  const nextPublishedVersion =
-    typeof pubApp?.publishedVersion === 'string'
-      ? pubApp.publishedVersion
-      : typeof pubRes?.versionId === 'string'
-        ? pubRes.versionId
-        : activeAppPane.publishedVersion;
+  const pubRes = latestPublish && isRecord(latestPublish.result) ? latestPublish.result : undefined;
+  const pubApp = pubRes && isRecord(pubRes.app) ? pubRes.app : undefined;
+  const pubInfo = pubRes && isRecord(pubRes.publication) ? pubRes.publication : undefined;
+
+  const versionId = typeof buildRes?.versionId === 'string' ? buildRes.versionId : pane.versionId;
+  const publishedUrl =
+    (typeof pubApp?.publishedUrl === 'string' && pubApp.publishedUrl) ||
+    (typeof pubInfo?.url === 'string' && pubInfo.url) ||
+    pane.publishedUrl;
+  const publishedVersion =
+    (typeof pubApp?.publishedVersion === 'string' && pubApp.publishedVersion) ||
+    (typeof pubInfo?.versionId === 'string' && pubInfo.versionId) ||
+    pane.publishedVersion;
 
   if (
-    nextVersionId === activeAppPane.versionId &&
-    nextPublishedUrl === activeAppPane.publishedUrl &&
-    nextPublishedVersion === activeAppPane.publishedVersion
+    versionId === pane.versionId &&
+    publishedUrl === pane.publishedUrl &&
+    publishedVersion === pane.publishedVersion
   ) {
     return undefined;
   }
-
+  const editableApp =
+    buildRes && isRecord(buildRes.app) && isRecord(buildRes.app.manifest)
+      ? (buildRes.app as unknown as PersonalApp)
+      : pane.editableApp;
   return {
-    ...activeAppPane,
-    versionId: nextVersionId,
-    publishedUrl: nextPublishedUrl,
-    publishedVersion: nextPublishedVersion,
-    editableApp: buildApp ?? activeAppPane.editableApp,
+    ...pane,
+    versionId,
+    publishedUrl,
+    publishedVersion,
+    editableApp,
     ...(latestBuild
-      ? {
-          buildJobId: latestBuild.id,
-          openedAt: latestBuild.updatedAt || latestBuild.createdAt || activeAppPane.openedAt,
-        }
+      ? { buildJobId: latestBuild.id, openedAt: latestBuild.updatedAt || latestBuild.createdAt || pane.openedAt }
       : {}),
   };
 }
@@ -173,28 +182,32 @@ export function useWorkspaceNavigation({ jobs, bridgeRef }: UseWorkspaceNavigati
   const [focusedTraceId, setFocusedTraceId] = useState<string | undefined>(undefined);
   const [importing, setImporting] = useState(false);
 
-  const [workspaceView, setWorkspaceView] = useState<WorkspaceView>(initialView);
-  const dataOpen = workspaceView === 'data';
-  const appsOpen = workspaceView === 'apps';
-  const inboxOpen = workspaceView === 'activity';
-
-  const initialLocators = useRef(parseUrlLocators()).current;
-  const [focusedJobId, setFocusedJobId] = useState<string | undefined>(initialLocators.jobId);
-  const [focusedReceiptId, setFocusedReceiptId] = useState<string | undefined>(initialLocators.receiptId);
-  const [focusedMemoryId, setFocusedMemoryId] = useState<string | undefined>(initialLocators.memoryId);
-  const [focusedReviewId, setFocusedReviewId] = useState<string | undefined>(initialLocators.reviewId);
-  const [focusedModuleUri, setFocusedModuleUri] = useState<string | undefined>(initialLocators.moduleUri);
-  const [focusedRecordId, setFocusedRecordId] = useState<string | undefined>(initialLocators.recordId);
-  const [focusedRecordPath, setFocusedRecordPath] = useState<string | undefined>(initialLocators.recordPath);
-  const [focusedRecordParent, setFocusedRecordParent] = useState<string | undefined>(initialLocators.recordParent);
-  const [focusedMessageId, setFocusedMessageId] = useState<string | undefined>(initialLocators.messageId);
-  const [pendingConversationId, setPendingConversationId] = useState<string | undefined>(
-    initialLocators.conversationId,
-  );
-  const conversationLink = useRef<string | null>(initialLocators.conversationId ?? null);
+  const [locators, setLocators] = useState<UrlLocators>(parseUrlLocators);
+  const workspaceView = locators.view;
+  const conversationLink = useRef<string | null>(locators.conversationId ?? null);
   const suppressHistoryRef = useRef(false);
   const [popSeq, setPopSeq] = useState(0);
   const prevWorkspaceViewRef = useRef<WorkspaceView>(workspaceView);
+
+  const setWorkspaceView = useCallback((view: WorkspaceView) => {
+    setLocators(prev => (prev.view === view ? prev : keepViewLocators(prev, view)));
+  }, []);
+
+  const setLocator = useCallback(<K extends Exclude<keyof UrlLocators, 'view'>>(key: K, value: UrlLocators[K]) => {
+    setLocators(prev => (prev[key] === value ? prev : { ...prev, [key]: value }));
+  }, []);
+
+  const setFocusedMemoryId = useCallback((v: string | undefined) => setLocator('memoryId', v), [setLocator]);
+  const setFocusedReviewId = useCallback((v: string | undefined) => setLocator('reviewId', v), [setLocator]);
+  const setFocusedModuleUri = useCallback((v: string | undefined) => setLocator('moduleUri', v), [setLocator]);
+  const setFocusedRecordId = useCallback((v: string | undefined) => setLocator('recordId', v), [setLocator]);
+  const setFocusedRecordPath = useCallback((v: string | undefined) => setLocator('recordPath', v), [setLocator]);
+  const setFocusedRecordParent = useCallback((v: string | undefined) => setLocator('recordParent', v), [setLocator]);
+  const setFocusedMessageId = useCallback((v: string | undefined) => setLocator('messageId', v), [setLocator]);
+  const setPendingConversationId = useCallback(
+    (v: string | undefined) => setLocator('conversationId', v),
+    [setLocator],
+  );
 
   const pushOrReplaceUrl = useCallback((url: URL, mode: 'push' | 'replace' = 'push') => {
     if (url.href === window.location.href) return;
@@ -215,71 +228,47 @@ export function useWorkspaceNavigation({ jobs, bridgeRef }: UseWorkspaceNavigati
     const url = new URL(window.location.href);
     const target = url.searchParams.get('view');
     if (workspaceView === target || (!target && workspaceView === 'chat')) return;
-    // Clear incompatible selection locators when switching views (including ?tab=briefings when leaving Inbox).
     clearUrlLocators(url, workspaceView === 'apps' ? [] : VIEW_LOCATORS[workspaceView]);
-    if (workspaceView !== 'chat') {
-      setFocusedMessageId(undefined);
-      setPendingConversationId(undefined);
-    }
-    if (workspaceView !== 'activity') {
-      setFocusedJobId(undefined);
-      setFocusedReceiptId(undefined);
-    }
-    if (workspaceView !== 'memory') {
-      setFocusedMemoryId(undefined);
-      setFocusedReviewId(undefined);
-    }
-    if (workspaceView !== 'data') {
-      setFocusedModuleUri(undefined);
-      setFocusedRecordId(undefined);
-      setFocusedRecordPath(undefined);
-      setFocusedRecordParent(undefined);
-    }
     if (workspaceView === 'chat') url.searchParams.delete('view');
     else url.searchParams.set('view', workspaceView);
     pushOrReplaceUrl(url, prev !== workspaceView ? 'push' : 'replace');
   }, [workspaceView, popSeq, pushOrReplaceUrl]);
 
-  const openActivity = useCallback(
-    (jobId?: string) => {
-      bridgeRef.current?.onStopReadAloud();
+  const navigateTo = useCallback(
+    (
+      next: UrlLocators,
+      options?: { extraParams?: Record<string, string | undefined>; mode?: 'push' | 'replace'; clearAppPane?: boolean },
+    ) => {
+      if (next.view !== 'chat') bridgeRef.current?.onStopReadAloud();
       const url = new URL(window.location.href);
-      clearUrlLocators(url, jobId ? ['job'] : []);
-      url.searchParams.set('view', 'activity');
-      if (jobId) url.searchParams.set('job', jobId);
-      pushOrReplaceUrl(url, 'push');
-      setFocusedJobId(jobId);
-      setFocusedReceiptId(undefined);
-      setFocusedMemoryId(undefined);
-      setFocusedReviewId(undefined);
-      setFocusedModuleUri(undefined);
-      setFocusedRecordId(undefined);
-      setFocusedRecordPath(undefined);
-      setFocusedRecordParent(undefined);
-      setFocusedMessageId(undefined);
-      setPendingConversationId(undefined);
+      clearUrlLocators(url);
+      if (next.view === 'chat') url.searchParams.delete('view');
+      else url.searchParams.set('view', next.view);
+      for (const [key, param] of LOCATOR_PARAMS) {
+        if (next[key]) url.searchParams.set(param, next[key]!);
+      }
+      if (options?.extraParams) {
+        for (const [param, value] of Object.entries(options.extraParams)) {
+          if (value) url.searchParams.set(param, value);
+        }
+      }
+      pushOrReplaceUrl(url, options?.mode ?? 'push');
+      setLocators(next);
       setDetailsOpen(false);
-      setActiveAppPane(undefined);
-      setWorkspaceView('activity');
+      if (options?.clearAppPane !== false) setActiveAppPane(undefined);
       setSidebar(false);
     },
     [bridgeRef, pushOrReplaceUrl],
   );
 
+  const openActivity = useCallback(
+    (jobId?: string) => navigateTo({ view: 'activity', ...(jobId ? { jobId } : {}) }),
+    [navigateTo],
+  );
+
   const openApp = useCallback(
-    (appId: string) => {
-      bridgeRef.current?.onStopReadAloud();
-      const url = new URL(window.location.href);
-      clearUrlLocators(url);
-      url.searchParams.set('view', 'apps');
-      url.searchParams.set('app', appId);
-      pushOrReplaceUrl(url, 'push');
-      setDetailsOpen(false);
-      setActiveAppPane(undefined);
-      setSidebar(false);
-      setWorkspaceView('apps');
-    },
-    [bridgeRef, pushOrReplaceUrl],
+    (appId: string) => navigateTo({ view: 'apps' }, { extraParams: { app: appId } }),
+    [navigateTo],
   );
 
   const navigate = useCallback(
@@ -294,7 +283,7 @@ export function useWorkspaceNavigation({ jobs, bridgeRef }: UseWorkspaceNavigati
       setSidebar(false);
       setWorkspaceView(view);
     },
-    [bridgeRef, openActivity],
+    [bridgeRef, openActivity, setWorkspaceView],
   );
 
   // Cmd/Ctrl+K opens search from anywhere.
@@ -313,44 +302,23 @@ export function useWorkspaceNavigation({ jobs, bridgeRef }: UseWorkspaceNavigati
   }, []);
 
   const openSavedModule = useCallback(
-    (module: string) => {
-      bridgeRef.current?.onStopReadAloud();
-      const url = new URL(window.location.href);
-      clearUrlLocators(url);
-      url.searchParams.set('view', 'data');
-      url.searchParams.set('module', module);
-      pushOrReplaceUrl(url, 'push');
-      setFocusedModuleUri(module);
-      setFocusedRecordId(undefined);
-      setFocusedRecordPath(undefined);
-      setFocusedRecordParent(undefined);
-      setDetailsOpen(false);
-      setWorkspaceView('data');
-      setSidebar(false);
-    },
-    [bridgeRef, pushOrReplaceUrl],
+    (moduleUri: string) => navigateTo({ view: 'data', moduleUri }, { clearAppPane: false }),
+    [navigateTo],
   );
 
   const openModuleRecord = useCallback(
-    (target: { moduleUri: string; recordId: string; path?: string; parentContextId?: string }) => {
-      bridgeRef.current?.onStopReadAloud();
-      const url = new URL(window.location.href);
-      clearUrlLocators(url);
-      url.searchParams.set('view', 'data');
-      url.searchParams.set('module', target.moduleUri);
-      url.searchParams.set('record', target.recordId);
-      if (target.path) url.searchParams.set('path', target.path);
-      if (target.parentContextId) url.searchParams.set('parent', target.parentContextId);
-      pushOrReplaceUrl(url, 'push');
-      setFocusedModuleUri(target.moduleUri);
-      setFocusedRecordId(target.recordId);
-      setFocusedRecordPath(target.path);
-      setFocusedRecordParent(target.parentContextId);
-      setDetailsOpen(false);
-      setWorkspaceView('data');
-      setSidebar(false);
-    },
-    [bridgeRef, pushOrReplaceUrl],
+    (target: { moduleUri: string; recordId: string; path?: string; parentContextId?: string }) =>
+      navigateTo(
+        {
+          view: 'data',
+          moduleUri: target.moduleUri,
+          recordId: target.recordId,
+          ...(target.path ? { recordPath: target.path } : {}),
+          ...(target.parentContextId ? { recordParent: target.parentContextId } : {}),
+        },
+        { clearAppPane: false },
+      ),
+    [navigateTo],
   );
 
   const rememberConversation = useCallback(
@@ -376,18 +344,8 @@ export function useWorkspaceNavigation({ jobs, bridgeRef }: UseWorkspaceNavigati
     const onPopState = () => {
       const next = parseUrlLocators();
       suppressHistoryRef.current = true;
-      setWorkspaceView(next.view);
+      setLocators(next);
       setPopSeq(n => n + 1);
-      setFocusedJobId(next.jobId);
-      setFocusedReceiptId(next.receiptId);
-      setFocusedMemoryId(next.memoryId);
-      setFocusedReviewId(next.reviewId);
-      setFocusedModuleUri(next.moduleUri);
-      setFocusedRecordId(next.recordId);
-      setFocusedRecordPath(next.recordPath);
-      setFocusedRecordParent(next.recordParent);
-      setFocusedMessageId(next.messageId);
-      setPendingConversationId(next.conversationId);
       conversationLink.current = next.conversationId ?? null;
       if (next.view === 'chat') {
         const conversations = bridgeRef.current?.getConversations() ?? [];
@@ -408,22 +366,8 @@ export function useWorkspaceNavigation({ jobs, bridgeRef }: UseWorkspaceNavigati
   // Auto-refresh the open live app split pane when a newer rebuild or publish completes for that app.
   useEffect(() => {
     if (!activeAppPane) return;
-    const updated = nextActiveAppPaneFromJobs(activeAppPane, jobs);
-    if (!updated) return;
-    setActiveAppPane(prev =>
-      prev && prev.appId === activeAppPane.appId
-        ? {
-            ...prev,
-            versionId: updated.versionId,
-            publishedUrl: updated.publishedUrl,
-            publishedVersion: updated.publishedVersion,
-            editableApp: updated.editableApp ?? prev.editableApp,
-            ...(updated.buildJobId !== activeAppPane.buildJobId
-              ? { buildJobId: updated.buildJobId, openedAt: updated.openedAt ?? prev.openedAt }
-              : {}),
-          }
-        : prev,
-    );
+    const updated = syncActiveAppPane(activeAppPane, jobs);
+    if (updated) setActiveAppPane(prev => (prev && prev.appId === activeAppPane.appId ? updated : prev));
   }, [jobs, activeAppPane]);
 
   const resetForOwnerSwitch = useCallback((hadPreviousOwner: boolean) => {
@@ -436,21 +380,11 @@ export function useWorkspaceNavigation({ jobs, bridgeRef }: UseWorkspaceNavigati
     // Leave that destination in place. Clear it when leaving an actual owner.
     if (!hadPreviousOwner) return;
     conversationLink.current = null;
-    setPendingConversationId(undefined);
-    setFocusedMessageId(undefined);
-    setFocusedMemoryId(undefined);
-    setFocusedReviewId(undefined);
-    setFocusedModuleUri(undefined);
-    setFocusedRecordId(undefined);
-    setFocusedRecordPath(undefined);
-    setFocusedRecordParent(undefined);
-    setFocusedJobId(undefined);
-    setFocusedReceiptId(undefined);
+    setLocators({ view: 'chat' });
     const cleanUrl = new URL(window.location.href);
     cleanUrl.searchParams.delete('view');
     clearUrlLocators(cleanUrl);
     window.history.replaceState(null, '', cleanUrl);
-    setWorkspaceView('chat');
   }, []);
 
   const clearOnDisconnect = useCallback(() => {
@@ -476,29 +410,30 @@ export function useWorkspaceNavigation({ jobs, bridgeRef }: UseWorkspaceNavigati
     setImporting,
     workspaceView,
     setWorkspaceView,
-    dataOpen,
-    appsOpen,
-    inboxOpen,
-    focusedJobId,
-    focusedReceiptId,
-    focusedMemoryId,
+    dataOpen: workspaceView === 'data',
+    appsOpen: workspaceView === 'apps',
+    inboxOpen: workspaceView === 'activity',
+    focusedJobId: locators.jobId,
+    focusedReceiptId: locators.receiptId,
+    focusedMemoryId: locators.memoryId,
     setFocusedMemoryId,
-    focusedReviewId,
+    focusedReviewId: locators.reviewId,
     setFocusedReviewId,
-    focusedModuleUri,
+    focusedModuleUri: locators.moduleUri,
     setFocusedModuleUri,
-    focusedRecordId,
+    focusedRecordId: locators.recordId,
     setFocusedRecordId,
-    focusedRecordPath,
+    focusedRecordPath: locators.recordPath,
     setFocusedRecordPath,
-    focusedRecordParent,
+    focusedRecordParent: locators.recordParent,
     setFocusedRecordParent,
-    focusedMessageId,
+    focusedMessageId: locators.messageId,
     setFocusedMessageId,
-    pendingConversationId,
+    pendingConversationId: locators.conversationId,
     setPendingConversationId,
     conversationLink,
     pushOrReplaceUrl,
+    navigateTo,
     openActivity,
     openApp,
     navigate,

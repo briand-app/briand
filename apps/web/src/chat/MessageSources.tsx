@@ -1,7 +1,7 @@
 import { useState } from 'react';
 import { ChevronDown, ExternalLink, Globe } from 'lucide-react';
 import { sanitizeWebSources } from '@briand/shared/web-sources';
-import './message-sources.css';
+import './chat-workspace.css';
 
 /** Persisted DWN records are untrusted too; validate every rendered link. */
 export function MessageSources({ sources }: { sources: unknown }) {

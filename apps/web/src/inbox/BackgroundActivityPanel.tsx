@@ -2,6 +2,8 @@ import { useCallback, useEffect, useState } from 'react';
 import { ArrowLeft, Check, Clock, ExternalLink, Flag, LoaderCircle, RefreshCw, Square } from 'lucide-react';
 import type { CaptureReceipt } from '@briand/shared/workspace-protocol';
 import type { BackgroundJob, BackgroundJobStatus } from '@briand/shared/background-jobs';
+import { recordFacts, recordTitle } from '@briand/shared/record-display';
+import { isRecord } from '@briand/shared/record-schema';
 import { ApiError, type Memory } from '../api';
 import { backgroundApi } from '../background-client';
 import { watchChanges } from '../change-stream';
@@ -13,7 +15,7 @@ import { AppBuildCard } from '../apps/ContextApp';
 import { BriandMark } from '../shared/BriandMark';
 import { jobStep } from '../job-progress';
 import { RoutinesPanel } from './RoutinesPanel';
-import { deriveUndoStatus, submitTrackedUndo, useSharedReceipts, useTrackedUndo } from '../workspace-stores';
+import { deriveUndoStatus, submitTrackedUndo, useSharedReceipts, useUndoJobs } from '../workspace-stores';
 import { errorText, isEntitlementErrorCode } from '../shared/ui';
 import './activity.css';
 
@@ -29,38 +31,26 @@ interface ReceiptDetailResponse {
   };
 }
 
-const isObject = (value: unknown): value is Record<string, unknown> =>
-  Boolean(value) && typeof value === 'object' && !Array.isArray(value);
-
-function summarizeRecordFields(value: Record<string, unknown> | null | undefined): Array<[string, string]> {
-  if (!value || typeof value !== 'object') return [];
-  return Object.entries(value)
-    .filter(([, v]) => v !== undefined)
-    .slice(0, 14)
-    .map(([k, v]) => [k, typeof v === 'string' ? v : JSON.stringify(v)]);
-}
-
 function receiptSummary(receipt: CaptureReceipt) {
   const isDelete = receipt.operation === 'delete' || receipt.after === null;
-  const display = isObject(receipt.after) ? receipt.after : isObject(receipt.before) ? receipt.before : undefined;
+  const display = isRecord(receipt.after) ? receipt.after : isRecord(receipt.before) ? receipt.before : undefined;
   return {
     isDelete,
-    title: display
-      ? String(display.title ?? display.name ?? display.symbol ?? display.label ?? 'Saved item')
-      : 'Saved item',
+    title: recordTitle(display) ?? 'Saved item',
     statusLabel: receipt.undoneAt ? 'Undone' : isDelete ? 'Removed' : receipt.before ? 'Updated' : 'Saved',
   };
 }
 
 function ReceiptFieldSection({ heading, data, emptyText }: { heading: string; data: unknown; emptyText: string }) {
+  const facts = isRecord(data) ? recordFacts(data, undefined, { limit: 14 }) : [];
   return (
     <div>
       <strong>{heading}</strong>
-      {isObject(data) ? (
+      {facts.length > 0 ? (
         <ul>
-          {summarizeRecordFields(data).map(([k, v]) => (
-            <li key={k}>
-              <code>{k}</code>: {v}
+          {facts.map(fact => (
+            <li key={fact.key}>
+              <code>{fact.label}</code>: {fact.value}
             </li>
           ))}
         </ul>
@@ -117,7 +107,7 @@ export default function BackgroundActivityPanel({
 }) {
   const focusedWork = useBackgroundJobs(ownerDid, connected && Boolean(jobId), jobId);
   const { jobs, error: jobError, loading: loadingJobs, reload } = jobId ? focusedWork : backgroundWork;
-  const trackedUndo = useTrackedUndo(ownerDid, jobs);
+  const undoJobs = useUndoJobs(ownerDid, jobs);
   const {
     reviews: allReviews,
     error: reviewError,
@@ -211,11 +201,6 @@ export default function BackgroundActivityPanel({
       setBusy('');
     }
   };
-  const resolveUndoJob = (operationId: string): BackgroundJob | undefined => {
-    const tracked = trackedUndo.get(operationId);
-    if (!tracked) return undefined;
-    return jobs.find(j => j.id === tracked.jobId) ?? tracked.job;
-  };
   const submitReceiptUndo = async (receipt: CaptureReceipt) => {
     if (!ownerDid) throw new Error('The connected wallet changed.');
     const res = await submitTrackedUndo(
@@ -226,7 +211,7 @@ export default function BackgroundActivityPanel({
           module: receipt.module,
           path: receipt.path,
           receipt,
-          liveJob: resolveUndoJob(receipt.operationId),
+          liveJob: undoJobs.get(receipt.operationId),
         },
       ],
       { recentJobs: jobs },
@@ -267,7 +252,7 @@ export default function BackgroundActivityPanel({
       const cancelled = job.status === 'cancelled';
       const conversationId = job.progress?.conversation?.id;
       return (
-        <div className="background-empty" role="status" key={job.id}>
+        <div className="empty-box" role="status" key={job.id}>
           {complete ? (
             <Check size={24} />
           ) : cancelled ? (
@@ -371,8 +356,8 @@ export default function BackgroundActivityPanel({
 
   if (initializing && !connected)
     return (
-      <section className="background-page">
-        <div className="background-empty" role="status">
+      <section className="page">
+        <div className="empty-box" role="status">
           <BriandMark thinking size={72} />
           <h2>{receiptId ? 'Save receipt' : jobId ? 'Review this request' : 'Inbox'}</h2>
           <p>Checking your Enbox Wallet session…</p>
@@ -381,8 +366,8 @@ export default function BackgroundActivityPanel({
     );
   if (!connected)
     return (
-      <section className="background-page">
-        <div className="background-empty">
+      <section className="page">
+        <div className="empty-box">
           <BriandMark className="lively" size={84} />
           <h2>{receiptId ? 'Save receipt' : jobId ? 'Review this request' : 'Inbox'}</h2>
           <p>
@@ -404,8 +389,8 @@ export default function BackgroundActivityPanel({
     const live = detail?.live;
     const summary = rec ? receiptSummary(rec) : null;
     return (
-      <section className="background-page" aria-label="Save receipt">
-        <header className="background-heading">
+      <section className="page" aria-label="Save receipt">
+        <header className="page-head">
           <div>
             <button className="background-back" onClick={onBack}>
               <ArrowLeft size={15} /> All activity
@@ -415,18 +400,18 @@ export default function BackgroundActivityPanel({
           </div>
         </header>
         {error && (
-          <p className="background-error" role="alert">
+          <p className="inline-error" role="alert">
             {error}
           </p>
         )}
         {receiptLoading && !detail && !receiptMissing && (
-          <div className="background-empty" role="status">
+          <div className="empty-box" role="status">
             <BriandMark thinking size={72} />
             <p>Loading save receipt…</p>
           </div>
         )}
         {receiptMissing && (
-          <div className="background-empty" role="status" data-testid="receipt-unavailable">
+          <div className="empty-box" role="status" data-testid="receipt-unavailable">
             <BriandMark size={72} />
             <h2>Receipt unavailable</h2>
             <p>This save receipt could not be found for the connected wallet account.</p>
@@ -438,7 +423,7 @@ export default function BackgroundActivityPanel({
         {rec && live && summary && (
           <article className="capture-review-card" data-testid="receipt-detail">
             <div>
-              <span className="background-status">{summary.statusLabel}</span>
+              <span className="pill">{summary.statusLabel}</span>
               <h2>{summary.title}</h2>
               <p className="field-hint">
                 {new Date(rec.createdAt).toLocaleString()}
@@ -473,11 +458,7 @@ export default function BackgroundActivityPanel({
               </p>
             </div>
             {(() => {
-              const undo = deriveUndoStatus(
-                Boolean(rec.undoneAt),
-                trackedUndo.get(rec.operationId),
-                resolveUndoJob(rec.operationId),
-              );
+              const undo = deriveUndoStatus(Boolean(rec.undoneAt), undoJobs.get(rec.operationId));
               return (
                 <>
                   {undo.waitingJob && waitsForWallet(undo.waitingJob) && (
@@ -495,7 +476,7 @@ export default function BackgroundActivityPanel({
                     />
                   )}
                   {undo.failure && (
-                    <p className="background-error" role="alert">
+                    <p className="inline-error" role="alert">
                       {undo.failure}
                     </p>
                   )}
@@ -544,8 +525,8 @@ export default function BackgroundActivityPanel({
     !jobError &&
     (!!jobId || (!reviews.length && !memories.length));
   return (
-    <section className="background-page" aria-label="Background activity">
-      <header className="background-heading">
+    <section className="page" aria-label="Background activity">
+      <header className="page-head">
         <div>
           {jobId && (
             <button className="background-back" onClick={onBack}>
@@ -557,12 +538,12 @@ export default function BackgroundActivityPanel({
         </div>
       </header>
       {!jobId && (
-        <div className="inbox-mode-tabs" role="tablist" aria-label="Inbox sections">
+        <div className="segmented inbox-tabs" role="tablist" aria-label="Inbox sections">
           <button
             type="button"
             role="tab"
             aria-selected={inboxTab === 'activity'}
-            className={`inbox-mode-tab${inboxTab === 'activity' ? ' is-active' : ''}`}
+            className={inboxTab === 'activity' ? 'is-active' : undefined}
             onClick={() => switchInboxTab('activity')}
           >
             Activity
@@ -571,7 +552,7 @@ export default function BackgroundActivityPanel({
             type="button"
             role="tab"
             aria-selected={inboxTab === 'briefings'}
-            className={`inbox-mode-tab${inboxTab === 'briefings' ? ' is-active' : ''}`}
+            className={inboxTab === 'briefings' ? 'is-active' : undefined}
             onClick={() => switchInboxTab('briefings')}
           >
             Briefings &amp; Routines
@@ -595,12 +576,12 @@ export default function BackgroundActivityPanel({
             </div>
           )}
           {(error || receiptsError || jobError || reviewError) && (
-            <p className="background-error" role="alert">
+            <p className="inline-error" role="alert">
               {error || receiptsError || jobError || reviewError}
             </p>
           )}
           {isInitialLoading && (
-            <div className="background-empty" role="status">
+            <div className="empty-box" role="status">
               <BriandMark thinking size={72} />
               <p>{jobId ? 'Loading request…' : 'Loading your inbox…'}</p>
             </div>
@@ -615,7 +596,7 @@ export default function BackgroundActivityPanel({
                 memories.map(memory => (
                   <article className="capture-review-card" key={memory.id}>
                     <div>
-                      <span className="background-status">Suggested memory</span>
+                      <span className="pill">Suggested memory</span>
                       <p>{memory.content}</p>
                     </div>
                     <div className="review-actions">
@@ -655,7 +636,7 @@ export default function BackgroundActivityPanel({
           <section className="activity-grouping" hidden={!recentVisible.length && !showEmpty}>
             {!jobId && recentVisible.length > 0 && <h2>Recent activity</h2>}
             {showEmpty && (
-              <div className="background-empty">
+              <div className="empty-box">
                 {jobId ? <BriandMark thinking size={72} /> : <BriandMark mood="happy" size={84} />}
                 <p role="status">
                   {jobId
@@ -672,11 +653,7 @@ export default function BackgroundActivityPanel({
               <div className="background-job-list">
                 {receipts.slice(0, 30).map(receipt => {
                   const { isDelete, title, statusLabel } = receiptSummary(receipt);
-                  const undo = deriveUndoStatus(
-                    Boolean(receipt.undoneAt),
-                    trackedUndo.get(receipt.operationId),
-                    resolveUndoJob(receipt.operationId),
-                  );
+                  const undo = deriveUndoStatus(Boolean(receipt.undoneAt), undoJobs.get(receipt.operationId));
                   return (
                     <article className="background-job" key={receipt.operationId}>
                       <div className="job-description">

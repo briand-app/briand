@@ -1,140 +1,57 @@
-import type { AuthManager, Enbox } from '@enbox/browser';
+import type { Enbox } from '@enbox/browser';
 import { BriandProtocol, type JsonData, type RecordType } from '@briand/shared/briand-protocol';
 import type { ModuleAccess } from '@briand/shared/record-schema';
 import { ACCESS_PERMISSIONS as accessPermissions, hasDelegatedModuleGrants } from '../browser-protocols';
-import type { ConversationCrdtStore } from '../conversation-crdt';
 import { hasModulePermission } from './auth-helpers';
-import {
-  BrowserDataError,
-  corePending,
-  pendingVersion,
-  type BrowserRecordEvent,
-  type BrowserSnapshot,
-  type PendingRecord,
-} from './types';
+import type { BrowserDataClient } from './client';
+import { BrowserDataError, corePending, pendingVersion, type PendingRecord } from './types';
 
-export interface SessionAccessContext {
-  auth: () => Promise<AuthManager>;
-  initialize: () => Promise<BrowserSnapshot>;
-  localAccess: (expectedOwner?: string) => Promise<Enbox>;
-  getEnbox: () => Enbox | undefined;
-  setEnbox: (next: Enbox | undefined) => void;
-  getSnapshot: () => BrowserSnapshot;
-  publish: (next: BrowserSnapshot) => BrowserSnapshot;
-  approvalKey: (did: string) => Promise<string>;
-  readLocalState: <T>(owner: string, key: string) => Promise<T | undefined>;
-  readPendingRecordsCount: (
-    owner: string,
-    secrets?: { get(key: string): Promise<Uint8Array | undefined> },
-  ) => Promise<number>;
-  flushPending: (owner?: string) => Promise<{ remaining: number }>;
-  getConversationCrdt: () => ConversationCrdtStore | undefined;
-  getDirtySessionCount: (owner: string) => number;
-  clearDirtySessions: (owner: string) => void;
-  clearReadCaches: () => void;
-  resetRemoteGrantSyncCooldown: () => void;
-  changePending: (owner: string, change: (items: PendingRecord[]) => PendingRecord[]) => Promise<void>;
-  changed: (event: BrowserRecordEvent) => void;
-}
+type PendingMatch = { protocol: 'core' | 'attachments'; type?: PendingRecord['type']; id: string };
+
+const matchesPending = (item: PendingRecord, match: PendingMatch): boolean =>
+  item.id === match.id &&
+  (match.protocol === 'attachments'
+    ? item.protocol === 'attachments'
+    : corePending(item) && (!match.type || item.type === match.type));
 
 export async function countPendingRecords(
-  approvalKey: (did: string) => Promise<string>,
+  client: BrowserDataClient,
   owner: string,
   secrets?: { get(key: string): Promise<Uint8Array | undefined> },
 ): Promise<number> {
   if (!secrets) return 0;
-  const raw = await secrets.get('enbox:local-assistant:' + (await approvalKey(owner)) + ':pending-records');
+  const raw = await secrets.get('enbox:local-assistant:' + (await client.approvalKey(owner)) + ':pending-records');
   return raw ? (JSON.parse(new TextDecoder().decode(raw)) as unknown[]).length : 0;
 }
 
-export async function readLocalSecretsState<T>(
-  ctx: SessionAccessContext,
+export function setPendingRecord(
+  client: BrowserDataClient,
   owner: string,
-  key: string,
-): Promise<T | undefined> {
-  const api = await ctx.localAccess(owner);
-  const data = await api.agent.secrets.get('enbox:local-assistant:' + (await ctx.approvalKey(owner)) + ':' + key);
-  return data ? (JSON.parse(new TextDecoder().decode(data)) as T) : undefined;
-}
-
-export async function writeLocalSecretsState(
-  ctx: SessionAccessContext,
-  owner: string,
-  key: string,
-  value: unknown,
+  match: PendingMatch,
+  entry?: PendingRecord,
 ): Promise<void> {
-  const api = await ctx.localAccess(owner);
-  await api.agent.secrets.put(
-    'enbox:local-assistant:' + (await ctx.approvalKey(owner)) + ':' + key,
-    new TextEncoder().encode(JSON.stringify(value)),
-  );
+  return client.changePending(owner, items => {
+    const filtered = items.filter(item => !matchesPending(item, match));
+    return entry ? [...filtered, entry] : filtered;
+  });
 }
 
-export async function rememberPendingAttachmentRecord(
-  ctx: SessionAccessContext,
+export async function hasPendingRecord(
+  client: BrowserDataClient,
   owner: string,
-  record: { id: string; timestamp: string; dataCid?: string },
-): Promise<void> {
-  await ctx.changePending(owner, items => [
-    ...items.filter(item => item.protocol !== 'attachments' || item.id !== record.id),
-    { protocol: 'attachments', type: 'attachment', id: record.id, version: pendingVersion(record) },
-  ]);
-}
-
-export async function isAttachmentPendingRecord(
-  ctx: SessionAccessContext,
-  owner: string,
-  id: string,
+  match: PendingMatch,
 ): Promise<boolean> {
-  return ((await ctx.readLocalState<PendingRecord[]>(owner, 'pending-records')) ?? []).some(
-    item => item.protocol === 'attachments' && item.id === id,
+  return ((await client.readLocalState<PendingRecord[]>(owner, 'pending-records')) ?? []).some(item =>
+    matchesPending(item, match),
   );
-}
-
-export async function forgetPendingAttachmentRecord(
-  ctx: SessionAccessContext,
-  owner: string,
-  id: string,
-): Promise<void> {
-  await ctx.changePending(owner, items => items.filter(item => item.protocol !== 'attachments' || item.id !== id));
-}
-
-export async function isCoreRecordPendingRecord(
-  ctx: SessionAccessContext,
-  owner: string,
-  type: RecordType,
-  id: string,
-): Promise<boolean> {
-  return ((await ctx.readLocalState<PendingRecord[]>(owner, 'pending-records')) ?? []).some(
-    item => corePending(item) && item.type === type && item.id === id,
-  );
-}
-
-export async function rememberPendingSessionBatch(
-  ctx: SessionAccessContext,
-  owner: string,
-  records: readonly { type: 'session' | 'session/delta'; id: string; timestamp: string; dataCid?: string }[],
-): Promise<void> {
-  if (!records.length) return;
-  const added = new Map(
-    records.map(record => [
-      record.id,
-      { protocol: 'sessions' as const, type: record.type, id: record.id, version: pendingVersion(record) },
-    ]),
-  );
-  await ctx.changePending(owner, items => [
-    ...items.filter(item => item.protocol !== 'sessions' || !added.has(item.id)),
-    ...added.values(),
-  ]);
 }
 
 export async function checkIsAuthorized(
-  ctx: SessionAccessContext,
+  client: BrowserDataClient,
   protocolUri: string,
   access: ModuleAccess,
 ): Promise<boolean> {
-  const snapshot = ctx.getSnapshot();
-  const api = ctx.getEnbox();
+  const { snapshot, enbox: api } = client;
   if (
     snapshot.phase !== 'connected' ||
     !api ||
@@ -144,60 +61,59 @@ export async function checkIsAuthorized(
   for (const permission of accessPermissions[access]) {
     if (!(await hasModulePermission(api, protocolUri, permission, true))) return false;
   }
-  return ctx.getEnbox() === api;
+  return client.enbox === api;
 }
 
-export async function ensureAccess(ctx: SessionAccessContext, expectedOwner?: string): Promise<Enbox> {
-  await ctx.initialize();
-  const api = ctx.getEnbox();
-  if (!api || ctx.getSnapshot().phase !== 'connected')
+/** Ensures an active browser session. `'local'` uses the already-approved local
+ * encrypted DWN without network revocation checks so offline work stays durable. */
+export async function ensureAccess(
+  client: BrowserDataClient,
+  mode: 'remote' | 'local',
+  expectedOwner?: string,
+): Promise<Enbox> {
+  await client.initialize();
+  const api = client.enbox;
+  const remote = mode === 'remote';
+  if (remote && (!api || client.snapshot.phase !== 'connected'))
     throw new BrowserDataError('Connect this browser to your Enbox Wallet to access your data.', 401);
-  if (expectedOwner && api.connectedDid !== expectedOwner)
+  if (!api || (expectedOwner && api.connectedDid !== expectedOwner))
     throw new BrowserDataError('The connected wallet changed. This operation was stopped.', 409);
-  const auth = await ctx.auth();
-  const status = await auth.getConnectionStatus({ checkRevoked: true });
-  if (ctx.getEnbox() !== api || (expectedOwner && api.connectedDid !== expectedOwner))
+  const auth = await client.auth();
+  if (!remote && !auth.session)
     throw new BrowserDataError('The connected wallet changed. This operation was stopped.', 409);
-  if (!['active', 'expiring-soon'].includes(status.state)) {
-    ctx.publish({ ...ctx.getSnapshot(), connection: status.state, expiresAt: status.expiresAt });
-    throw new BrowserDataError('Renew this browser’s wallet access to read or save records.', 401);
-  }
-  return api;
-}
-
-/** Local persistence uses the already-approved browser session and its own
- * encrypted DWN. A network outage must not discard a completed model reply. */
-export async function ensureLocalAccess(ctx: SessionAccessContext, expectedOwner?: string): Promise<Enbox> {
-  await ctx.initialize();
-  const api = ctx.getEnbox();
-  const auth = await ctx.auth();
-  if (!api || !auth.session || (expectedOwner && api.connectedDid !== expectedOwner))
-    throw new BrowserDataError('The connected wallet changed. This operation was stopped.', 409);
-  const status = await auth.getConnectionStatus({ checkRevoked: false });
-  if (ctx.getEnbox() !== api || auth.session?.did !== api.connectedDid)
+  const status = await auth.getConnectionStatus({ checkRevoked: remote });
+  if (
+    client.enbox !== api ||
+    (remote ? Boolean(expectedOwner && api.connectedDid !== expectedOwner) : auth.session?.did !== api.connectedDid)
+  )
     throw new BrowserDataError('The connected wallet changed. This operation was stopped.', 409);
   if (!['active', 'expiring-soon'].includes(status.state)) {
-    ctx.publish({ ...ctx.getSnapshot(), connection: status.state, expiresAt: status.expiresAt });
-    throw new BrowserDataError('Renew the browser wallet before continuing.', 401);
+    client.publish({ ...client.snapshot, connection: status.state, expiresAt: status.expiresAt });
+    throw new BrowserDataError(
+      remote
+        ? 'Renew this browser’s wallet access to read or save records.'
+        : 'Renew the browser wallet before continuing.',
+      401,
+    );
   }
   return api;
 }
 
 export async function checkProtocolAuthorized(
-  ctx: SessionAccessContext,
+  client: BrowserDataClient,
   owner: string,
   protocol: string,
   requireDelete = false,
 ): Promise<boolean> {
   try {
-    const api = await ctx.localAccess(owner);
+    const api = await client.localAccess(owner);
     const ok = await hasDelegatedModuleGrants(
       api,
       protocol,
       requireDelete ? accessPermissions.delete : accessPermissions.write,
     );
     if (!ok) return false;
-    await ctx.localAccess(owner);
+    await client.localAccess(owner);
     return true;
   } catch {
     return false;
@@ -205,71 +121,57 @@ export async function checkProtocolAuthorized(
 }
 
 export async function createDurableRecord<T>(
-  ctx: SessionAccessContext,
+  client: BrowserDataClient,
   type: RecordType,
   data: JsonData,
   owner: string,
 ): Promise<T> {
-  const api = await ctx.localAccess(owner);
+  const api = await client.localAccess(owner);
   const record = await api.using(BriandProtocol).records.create(type, { data });
-  await ctx.changePending(owner, items => [
-    ...items.filter(item => !corePending(item) || item.type !== type || item.id !== record.id),
+  await setPendingRecord(
+    client,
+    owner,
+    { protocol: 'core', type, id: record.id },
     { type, id: record.id, version: pendingVersion(record) },
-  ]);
+  );
   const result = { ...(await record.value()), id: record.id, pendingSync: true };
-  ctx.changed({ owner, type, id: record.id, record: result });
+  client.changed({ owner, type, id: record.id, record: result });
   return result as T;
 }
 
 export async function updateDurableRecord<T>(
-  ctx: SessionAccessContext,
+  client: BrowserDataClient,
   type: RecordType,
   id: string,
   changes: JsonData,
   owner: string,
 ): Promise<T> {
-  const api = await ctx.localAccess(owner);
+  const api = await client.localAccess(owner);
   const record = await api.using(BriandProtocol).records.read(type, id);
   if (!record) throw new BrowserDataError('The local operation record is unavailable.', 404);
   await record.update({ data: { ...(await record.value()), ...changes } });
-  await ctx.changePending(owner, items => [
-    ...items.filter(item => !corePending(item) || item.type !== type || item.id !== id),
-    { type, id, version: pendingVersion(record) },
-  ]);
+  await setPendingRecord(client, owner, { protocol: 'core', type, id }, { type, id, version: pendingVersion(record) });
   const result = { ...(await record.value()), id, pendingSync: true };
-  ctx.changed({ owner, type, id, record: result });
+  client.changed({ owner, type, id, record: result });
   return result as T;
 }
 
-export async function disconnectSession(ctx: SessionAccessContext, options?: { force?: boolean }): Promise<void> {
-  const owner = ctx.getSnapshot().did;
+export async function disconnectSession(client: BrowserDataClient, options?: { force?: boolean }): Promise<void> {
+  const owner = client.snapshot.did;
   if (owner && !options?.force) {
-    const auth = await ctx.auth();
-    const secrets = auth.agent?.secrets ?? ctx.getEnbox()?.agent?.secrets;
-    const pendingCount = await ctx.readPendingRecordsCount(owner, secrets);
-    const hasDirtySessions = ctx.getDirtySessionCount(owner) > 0;
-    if (pendingCount || hasDirtySessions) {
-      await ctx.flushPending(owner);
-      const remainingCount = await ctx.readPendingRecordsCount(owner, secrets);
-      if (remainingCount || ctx.getDirtySessionCount(owner) > 0)
+    const auth = await client.auth();
+    const secrets = auth.agent?.secrets ?? client.enbox?.agent?.secrets;
+    if (await countPendingRecords(client, owner, secrets)) {
+      await client.flushPending(owner);
+      if (await countPendingRecords(client, owner, secrets))
         throw new BrowserDataError('Some changes are saved only on this device. Sync them before disconnecting.', 409);
     }
   }
-  if (owner)
-    await ctx
-      .getConversationCrdt()
-      ?.closeOwner(owner, { clearPersistence: true, force: options?.force })
-      .catch(err => {
-        if (!options?.force) throw err;
-      });
-  if (owner) {
-    ctx.clearDirtySessions(owner);
-  }
-  const auth = await ctx.auth();
+  const auth = await client.auth();
   await auth.disconnect({ clearStorage: true });
-  ctx.clearReadCaches();
-  ctx.resetRemoteGrantSyncCooldown();
-  ctx.getEnbox()?.close();
-  ctx.setEnbox(undefined);
-  ctx.publish({ phase: 'disconnected' });
+  client.clearReadCaches();
+  client.resetRemoteGrantSyncCooldown();
+  client.enbox?.close();
+  client.enbox = undefined;
+  client.publish({ phase: 'disconnected' });
 }

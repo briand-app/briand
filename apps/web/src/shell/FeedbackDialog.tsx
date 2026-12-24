@@ -12,10 +12,11 @@ import {
 import type { BackgroundJob } from '@briand/shared/background-jobs';
 import { sha256Hex } from '@briand/shared/capability-contract';
 import type { FeedbackFailureContext, FeedbackRating, FeedbackRecord } from '@briand/shared/traces';
-import { submitFeedback, type Conversation, type Message } from '../api';
+import type { Conversation, Message } from '../api';
+import { gatewayApi } from '../approval-service';
 import { browserData } from '../enbox';
 import { formatBytes } from '../format';
-import { ensureInferenceSession, retrySignInNow } from '../inference-auth';
+import { downloadBlob } from '../shared/browser-utils';
 import { buildConversationBundle, fetchConversationBundleData, type ConversationBundleSources } from '../trace-bundle';
 import { Modal, errorText } from '../shared/ui';
 
@@ -114,15 +115,8 @@ export default function FeedbackDialog({
 
   const downloadJson = () => {
     if (!assembled) return;
-    const url = URL.createObjectURL(new Blob([assembled.json], { type: 'application/json' }));
-    const link = document.createElement('a');
-    link.href = url;
     const slug = conversationKey.replace(/[^a-zA-Z0-9_-]/g, '').slice(0, 12) || 'bundle';
-    link.download = `briand-feedback-${slug}.json`;
-    document.body.appendChild(link);
-    link.click();
-    link.remove();
-    URL.revokeObjectURL(url);
+    downloadBlob(new Blob([assembled.json], { type: 'application/json' }), `briand-feedback-${slug}.json`);
   };
 
   const send = async () => {
@@ -130,10 +124,22 @@ export default function FeedbackDialog({
     setSending(true);
     setError('');
     try {
-      retrySignInNow();
-      await ensureInferenceSession(await browserData.localAccess(owner));
       const digest = await sha256Hex(assembled.json);
-      const response = await submitFeedback(assembled.bundle);
+      const response = await gatewayApi<{
+        submissionId: string;
+        feedbackId: string;
+        createdAt: string;
+        bytes: number;
+      }>(
+        '/feedback',
+        { method: 'POST', body: JSON.stringify(assembled.bundle) },
+        {
+          expectedOwner: owner,
+          requireConnectedPhase: false,
+          retrySignIn: true,
+          fallbackError: 'Unable to send feedback.',
+        },
+      );
       const record: FeedbackRecord = {
         schemaVersion: 1,
         feedbackId: response.feedbackId || assembled.bundle.feedbackId,

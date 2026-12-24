@@ -4,12 +4,33 @@ import { isRecord } from '@briand/shared/record-schema';
 import type { FeedbackRecord } from '@briand/shared/traces';
 import type { Conversation, ConversationDraftIds, Message, Run } from '../api';
 import { watchChanges } from '../change-stream';
-import { browserConversationCrdt } from '../conversation-crdt';
 import { browserData } from '../enbox';
 import { errorText } from '../error-text';
 import type { WorkspaceView } from '../shell/types';
 import type { WorkspaceNavigationController } from '../shell/useWorkspaceNavigation';
 import { collectConversationTraces } from '../trace-bundle';
+
+/** Loads messages, feedbacks, and linked trace runs for one conversation from `BriandProtocol`. */
+export async function loadConversation(
+  conversationId: string,
+  owner: string | undefined,
+  jobs: readonly BackgroundJob[],
+): Promise<{
+  messages: Message[];
+  runs: Run[];
+  feedbacks: Array<FeedbackRecord & { id?: string }>;
+}> {
+  const [messages, feedbacks] = await Promise.all([
+    browserData.messages(conversationId, owner),
+    typeof browserData.feedbacks === 'function'
+      ? browserData.feedbacks(conversationId, owner).catch(() => [])
+      : Promise.resolve([]),
+  ]);
+  const runs = owner
+    ? ((await collectConversationTraces(owner, conversationId, messages, jobs)) as unknown as Run[])
+    : [];
+  return { messages, runs, feedbacks };
+}
 
 export interface OutgoingDraftState {
   owner: string;
@@ -33,7 +54,6 @@ interface UseConversationSyncOptions {
   owner: string | undefined;
   selected: string | null;
   conversations: Conversation[];
-  setConversations: Dispatch<SetStateAction<Conversation[]>>;
   nav: Pick<
     WorkspaceNavigationController,
     | 'workspaceView'
@@ -66,14 +86,12 @@ interface UseConversationSyncOptions {
   setLoadingChat: Dispatch<SetStateAction<boolean>>;
   setError: (message: string) => void;
   onResetForSelection: () => void;
-  onDeletedSelected: () => void;
 }
 
 export function useConversationSync({
   owner,
   selected,
   conversations,
-  setConversations,
   nav,
   busy,
   loadingChat,
@@ -93,7 +111,6 @@ export function useConversationSync({
   setLoadingChat,
   setError,
   onResetForSelection,
-  onDeletedSelected,
 }: UseConversationSyncOptions) {
   const {
     workspaceView,
@@ -111,8 +128,6 @@ export function useConversationSync({
   const selectionGeneration = useRef(0);
   const refreshingConversation = useRef(false);
   const lastPassiveRefresh = useRef(0);
-  const onDeletedSelectedRef = useRef(onDeletedSelected);
-  onDeletedSelectedRef.current = onDeletedSelected;
 
   const scrolledCitationRef = useRef<string | null>(null);
   const matchedCitedMessageId =
@@ -168,38 +183,14 @@ export function useConversationSync({
     const refresh = async () => {
       if (!ready() || refreshingConversation.current) return;
       const generation = selectionGeneration.current;
-      const currentConversation = conversationViewRef.current.current;
-      if (!currentConversation) return;
+      if (!conversationViewRef.current.current) return;
       refreshingConversation.current = true;
       try {
-        const [loadedMessages, fbList] = await Promise.all([
-          browserData.messages(conversationId, owner),
-          typeof browserData.feedbacks === 'function'
-            ? browserData.feedbacks(conversationId, owner).catch(() => [])
-            : Promise.resolve([]),
-        ]);
+        const loaded = await loadConversation(conversationId, owner, jobsRef.current);
         if (!ready() || selectionGeneration.current !== generation) return;
-        const view = await browserConversationCrdt.project(owner, currentConversation, loadedMessages);
-        const loadedRuns = (await collectConversationTraces(
-          owner,
-          conversationId,
-          view.messages,
-          jobsRef.current,
-        )) as unknown as Run[];
-        if (!ready() || selectionGeneration.current !== generation) return;
-        if (view.deleted) {
-          selectionGeneration.current++;
-          outgoingDraftRef.current = undefined;
-          setConversations(previous => previous.filter(item => item.id !== conversationId));
-          onDeletedSelectedRef.current();
-        } else {
-          setMessages(view.messages);
-          setRuns(loadedRuns);
-          setFeedbacks(fbList);
-          setConversations(previous =>
-            previous.map(item => (item.id === conversationId ? { ...item, ...view.conversation } : item)),
-          );
-        }
+        setMessages(loaded.messages);
+        setRuns(loaded.runs);
+        setFeedbacks(loaded.feedbacks);
       } catch {
         /* Retain the current view when a background read cannot finish. */
       } finally {
@@ -242,18 +233,7 @@ export function useConversationSync({
       window.removeEventListener('online', update);
       document.removeEventListener('visibilitychange', onVisibility);
     };
-  }, [
-    owner,
-    selected,
-    setConversations,
-    setMessages,
-    setRuns,
-    setFeedbacks,
-    jobsRef,
-    conversationViewRef,
-    controllerRef,
-    outgoingDraftRef,
-  ]);
+  }, [owner, selected, setMessages, setRuns, setFeedbacks, jobsRef, conversationViewRef, controllerRef]);
 
   async function selectConversation(
     id: string | null,
@@ -295,19 +275,11 @@ export function useConversationSync({
     }
     setLoadingChat(true);
     try {
-      const [m, fbList] = await Promise.all([
-        browserData.messages(id, activeOwner),
-        typeof browserData.feedbacks === 'function'
-          ? browserData.feedbacks(id, activeOwner).catch(() => [])
-          : Promise.resolve([]),
-      ]);
-      const r = activeOwner
-        ? ((await collectConversationTraces(activeOwner, id, m, jobsRef.current)) as unknown as Run[])
-        : [];
+      const loaded = await loadConversation(id, activeOwner, jobsRef.current);
       if (selectionGeneration.current === generation && browserData.getSnapshot().did === activeOwner) {
-        setMessages(m);
-        setRuns(r);
-        setFeedbacks(fbList);
+        setMessages(loaded.messages);
+        setRuns(loaded.runs);
+        setFeedbacks(loaded.feedbacks);
       }
     } catch (e) {
       if (selectionGeneration.current === generation && browserData.getSnapshot().did === activeOwner) {

@@ -465,26 +465,16 @@ test('Search keeps newest duplicate logicalId, tolerates non-string content, rec
   await searchInput.fill('gamma-live');
   await expect(page.locator('.search-results')).toContainText('Imported packing checklist gamma-live');
 
-  // Tombstone-deleted message whose physical DWN row remains must not appear in Search while surviving messages do.
-  mock.records.message.push({
-    id: 'msg-tombstoned',
-    logicalId: 'logical-removed-prism',
-    conversationId: 'conv-dedup',
-    role: 'user',
-    content: 'Tombstoned secret delta-deleted',
-    createdAt: '2026-11-15T00:10:00Z',
-  });
-  await page.evaluate(() => {
-    (window as any).__enboxCrdtViews = { 'conv-dedup': { deletedMessageIds: ['logical-removed-prism'] } };
-    window.dispatchEvent(new CustomEvent('enbox:conversations-updated'));
-  });
-  await searchInput.fill('delta-deleted');
+  // Deleted message removed from BriandProtocol must disappear from Search while surviving messages remain.
+  mock.records.message = mock.records.message.filter(m => m.id !== 'msg-newer-copy' && m.id !== 'msg-older-copy');
+  await page.evaluate(() => window.dispatchEvent(new CustomEvent('enbox:conversations-updated')));
+  await searchInput.fill('beta-newest');
   await expect(page.locator('.search-results')).toContainText('No matches');
   await searchInput.fill('gamma-live');
   await expect(page.locator('.search-results')).toContainText('Imported packing checklist gamma-live');
 });
 
-test('Search hides a tombstoned message after its thread was opened', async ({ page }) => {
+test('Search hides a deleted message after its thread was opened', async ({ page }) => {
   const mock = await mockWorkspace(page);
   const cid = 'conv-search-opened';
   mock.records.conversation.push({ id: cid, title: 'Weekend bike route', createdAt: date, updatedAt: date });
@@ -508,6 +498,7 @@ test('Search hides a tombstoned message after its thread was opened', async ({ p
   await page.locator('.search-result').first().getByRole('button', { name: 'Open' }).click();
   await expect(page.getByText('Searchable removed-prism')).toBeVisible();
   await openSearch();
+  mock.records.message = mock.records.message.filter(m => m.id !== 'msg-opened-1');
   mock.records.message.push({
     id: 'msg-surviving-1',
     conversationId: cid,
@@ -515,10 +506,7 @@ test('Search hides a tombstoned message after its thread was opened', async ({ p
     content: 'Searchable retained-orchid',
     createdAt: date,
   });
-  await page.evaluate(() => {
-    (window as any).__enboxCrdtViews = { 'conv-search-opened': { deletedMessageIds: ['logical-removed-prism'] } };
-    window.dispatchEvent(new CustomEvent('enbox:conversations-updated'));
-  });
+  await page.evaluate(() => window.dispatchEvent(new CustomEvent('enbox:conversations-updated')));
   await box.fill('retained-orchid');
   await expect(page.locator('.search-results')).toContainText('Searchable retained-orchid');
   await box.fill('removed-prism');

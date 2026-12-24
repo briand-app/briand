@@ -5,7 +5,6 @@ import type { AppArtifact, AppBuildPackage } from '@briand/shared/app-artifacts'
 import type { BackgroundDataOperation } from '@briand/shared/background-data';
 import { BriandProtocol } from '@briand/shared/briand-protocol';
 import { findModule } from '@briand/shared/module-directory';
-import { SessionProtocol } from '@briand/shared/session-protocol';
 import { BACKGROUND_CONTEXT_ID, internalWorkspaceBundle } from '@briand/shared/workspace-protocol';
 import type { BackgroundDwnStore } from '../background-dwn-store.js';
 import type { BackgroundJobLedger } from '../background-jobs.js';
@@ -93,10 +92,7 @@ async function createDeleteEnabledAcquire(
     didResolver: f.harness.agent.did,
     rpcClient: f.rpc,
     backgroundWrites: true,
-    additionalModules: [
-      { module: BriandProtocol, permissions: ['read', 'write', 'delete'] },
-      { module: SessionProtocol, permissions: ['read', 'write'] },
-    ],
+    additionalModules: [{ module: BriandProtocol, permissions: ['read', 'write', 'delete'] }],
   });
   let upgradedSession: ReturnType<typeof f.acquire> | undefined;
   const grantDelete = async () => {

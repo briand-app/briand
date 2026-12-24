@@ -1,4 +1,4 @@
-/* Single-screen AppCreator create/edit modal styles (extends workspace-base.css shell). */
+/* Single-screen AppCreator create/edit modal styles (extends styles.css wizard modal shell). */
 
 .app-brief-label {
   display: flex;
@@ -131,6 +131,11 @@
   display: grid;
   grid-template-columns: repeat(2, minmax(0, 1fr));
   gap: 8px;
+  max-height: 200px;
+  overflow: auto;
+}
+.app-creator .muted {
+  margin: 0;
 }
 .app-creator .module-option-card {
   display: flex;

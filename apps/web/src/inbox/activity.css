@@ -29,29 +29,6 @@
   line-height: 1.6;
   margin: 6px 0 0;
 }
-.capture-review-card dl {
-  display: grid;
-  grid-template-columns: repeat(auto-fit, minmax(170px, 1fr));
-  gap: 12px;
-  margin: 16px 0;
-}
-.capture-review-card dt {
-  font-size: 12px;
-  color: var(--ink-3);
-}
-.capture-review-card dd {
-  font-size: 14px;
-  margin: 2px 0 0;
-  overflow-wrap: anywhere;
-}
-.capture-review-card blockquote {
-  border-left: 2px solid var(--line-strong);
-  padding: 0 0 0 12px;
-  font-size: 12px;
-  line-height: 1.6;
-  color: var(--ink-3);
-  margin: 14px 0 0;
-}
 
 .activity-grouping {
   margin: 20px 0;
@@ -63,33 +40,8 @@
 }
 
 /* Inbox tabs + Briefings & Routines (tokens only for light/dark parity) */
-.inbox-mode-tabs {
-  display: inline-flex;
-  gap: 6px;
-  padding: 4px;
+.inbox-tabs {
   margin-bottom: 18px;
-  border: 1px solid var(--line);
-  border-radius: 999px;
-  background: var(--surface-2);
-}
-.inbox-mode-tab {
-  display: inline-flex;
-  align-items: center;
-  gap: 7px;
-  padding: 7px 14px;
-  border: 0;
-  border-radius: 999px;
-  background: transparent;
-  color: var(--ink-2);
-  font: inherit;
-  font-size: 13.5px;
-  font-weight: 560;
-  cursor: pointer;
-}
-.inbox-mode-tab.is-active {
-  background: var(--surface);
-  color: var(--ink);
-  box-shadow: var(--shadow-sm);
 }
 .routines-workspace {
   display: flex;
@@ -166,7 +118,7 @@
   border-radius: 999px;
   background: var(--accent);
 }
-.background-status.is-watch {
+.pill.is-watch {
   background: var(--amber-soft);
   color: var(--amber-deep);
 }

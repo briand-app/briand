@@ -18,8 +18,7 @@
     "@enbox/crdt": "0.3.1",
     "@enbox/dids": "0.1.17",
     "@enbox/dwn-sdk-js": "0.5.1",
-    "@enbox/modules": "0.2.131",
-    "yjs": "13.6.31"
+    "@enbox/modules": "0.2.131"
   },
   "scripts": {
     "check": "tsc --noEmit"

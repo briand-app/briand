@@ -1,10 +1,4 @@
-import type { Enbox } from '@enbox/browser';
-import {
-  BriandProtocol,
-  type JsonData,
-  type PurgeTombstoneRecord,
-  type RecordType,
-} from '@briand/shared/briand-protocol';
+import { BriandProtocol, type JsonData, type PurgeTombstoneRecord } from '@briand/shared/briand-protocol';
 import { ownerDidHash, type ActorOriginClass, type ActorProvenance } from '@briand/shared/capability-contract';
 import {
   computeMemoryRevisionFingerprint,
@@ -13,23 +7,11 @@ import {
   resolveMemorySet,
 } from '@briand/shared/memory';
 import { filterPurgedMemories, purgeTargetDigest } from '@briand/shared/purge-plan';
-import type { ModuleAccess } from '@briand/shared/record-schema';
 import { iterateRecordPage } from '@briand/shared/typed-module';
 import type { Memory } from '../api';
 import { withBrowserLock } from '../browser-lock';
-import { BrowserDataError, nowIso, type BrowserRecordEvent } from './types';
-
-export interface MemoriesContext {
-  localAccess: (expectedOwner?: string) => Promise<Enbox>;
-  list: <T extends JsonData = JsonData>(type: RecordType, expectedOwner?: string) => Promise<({ id: string } & T)[]>;
-  update: <T>(type: RecordType, id: string, changes: JsonData, expectedOwner?: string) => Promise<T>;
-  createDurable: <T>(type: RecordType, data: JsonData, owner: string) => Promise<T>;
-  updateDurable: <T>(type: RecordType, id: string, changes: JsonData, owner: string) => Promise<T>;
-  readLocalState: <T>(owner: string, key: string) => Promise<T | undefined>;
-  writeLocalState: (owner: string, key: string, value: unknown) => Promise<void>;
-  isAuthorized: (protocolUri: string, access?: ModuleAccess) => Promise<boolean>;
-  changed: (event: BrowserRecordEvent) => void;
-}
+import type { BrowserDataClient } from './client';
+import { BrowserDataError, nowIso } from './types';
 
 export async function buildBrowserProvenanceRecord(
   owner: string,
@@ -44,15 +26,20 @@ export async function buildBrowserProvenanceRecord(
   };
 }
 
-async function patchMemoryRecord(ctx: MemoriesContext, id: string, changes: JsonData, owner: string): Promise<Memory> {
-  const api = await ctx.localAccess(owner);
+async function patchMemoryRecord(
+  client: BrowserDataClient,
+  id: string,
+  changes: JsonData,
+  owner: string,
+): Promise<Memory> {
+  const api = await client.localAccess(owner);
   const local = await api.using(BriandProtocol).records.read('memory', id);
-  if (local) return ctx.updateDurable<Memory>('memory', id, changes, owner);
-  return ctx.update<Memory>('memory', id, changes, owner);
+  if (local) return client.updateDurable<Memory>('memory', id, changes, owner);
+  return client.update<Memory>('memory', id, changes, owner);
 }
 
 async function markPredecessorSuperseded(
-  ctx: MemoriesContext,
+  client: BrowserDataClient,
   owner: string,
   predecessor: Memory,
   supersededById: string,
@@ -60,7 +47,7 @@ async function markPredecessorSuperseded(
 ): Promise<Memory> {
   try {
     return await patchMemoryRecord(
-      ctx,
+      client,
       predecessor.id,
       { status: 'superseded', supersededById, effectiveUntil: timestamp, updatedAt: timestamp },
       owner,
@@ -74,7 +61,7 @@ async function markPredecessorSuperseded(
       effectiveUntil: timestamp,
       updatedAt: timestamp,
     };
-    ctx.changed({
+    client.changed({
       owner,
       type: 'memory',
       id: predecessor.id,
@@ -84,11 +71,11 @@ async function markPredecessorSuperseded(
   }
 }
 
-export async function readPurgedTargetDigests(ctx: MemoriesContext, expectedOwner?: string): Promise<Set<string>> {
-  const api = await ctx.localAccess(expectedOwner);
+export async function readPurgedTargetDigests(client: BrowserDataClient, expectedOwner?: string): Promise<Set<string>> {
+  const api = await client.localAccess(expectedOwner);
   const owner = api.connectedDid;
   const digests = new Set<string>();
-  const localList = (await ctx.readLocalState<string[]>(owner, 'purge-tombstones')) || [];
+  const localList = (await client.readLocalState<string[]>(owner, 'purge-tombstones')) || [];
   for (const item of localList) if (typeof item === 'string' && item) digests.add(item);
   try {
     const page = await api.using(BriandProtocol).records.query('purge', { from: owner, pagination: { limit: 100 } });
@@ -105,7 +92,7 @@ export async function readPurgedTargetDigests(ctx: MemoriesContext, expectedOwne
 }
 
 export async function writePurgeTombstone(
-  ctx: MemoriesContext,
+  client: BrowserDataClient,
   input: {
     targetType: 'memory' | 'conversation';
     targetId: string;
@@ -114,7 +101,7 @@ export async function writePurgeTombstone(
     expectedOwner?: string;
   },
 ): Promise<PurgeTombstoneRecord> {
-  const api = await ctx.localAccess(input.expectedOwner);
+  const api = await client.localAccess(input.expectedOwner);
   const owner = api.connectedDid;
   const targetDigest = await purgeTargetDigest(input.targetType, input.targetId);
   const cascadedDigests = await Promise.all([
@@ -134,12 +121,12 @@ export async function writePurgeTombstone(
     actorSpiffeId: prov.actorId,
   };
   await withBrowserLock(`enbox-purge-tombstones:${owner}`, async () => {
-    const existingLocal = (await ctx.readLocalState<string[]>(owner, 'purge-tombstones')) || [];
+    const existingLocal = (await client.readLocalState<string[]>(owner, 'purge-tombstones')) || [];
     const merged = [...new Set([...existingLocal, targetDigest, ...tombstone.cascadedDigests])];
-    await ctx.writeLocalState(owner, 'purge-tombstones', merged);
+    await client.writeLocalState(owner, 'purge-tombstones', merged);
   });
   try {
-    if (await ctx.isAuthorized(BriandProtocol.definition.module)) {
+    if (await client.isAuthorized(BriandProtocol.definition.module)) {
       await api
         .using(BriandProtocol)
         .records.create('purge', { from: owner, tags: { key: targetDigest }, data: tombstone });
@@ -150,28 +137,31 @@ export async function writePurgeTombstone(
   return tombstone;
 }
 
-export async function listResolvedMemories(ctx: MemoriesContext, owner?: string): Promise<Memory[]> {
-  const api = await ctx.localAccess(owner);
+export async function listResolvedMemories(client: BrowserDataClient, owner?: string): Promise<Memory[]> {
+  const api = await client.localAccess(owner);
   const expected = api.connectedDid;
-  const [raw, suppressed] = await Promise.all([ctx.list('memory', expected), readPurgedTargetDigests(ctx, expected)]);
+  const [raw, suppressed] = await Promise.all([
+    client.list('memory', expected),
+    readPurgedTargetDigests(client, expected),
+  ]);
   const filtered = await filterPurgedMemories(raw as unknown as Memory[], suppressed);
   return resolveMemorySet(filtered);
 }
 
 export async function supersedeMemoryRecord(
-  ctx: MemoriesContext,
+  client: BrowserDataClient,
   predecessorId: string,
   nextData: JsonData,
   expectedOwner?: string,
 ): Promise<{ created: Memory; superseded?: Memory }> {
-  const api = await ctx.localAccess(expectedOwner);
+  const api = await client.localAccess(expectedOwner);
   const owner = api.connectedDid;
   return withBrowserLock('enbox-memory:' + owner + ':' + predecessorId, async () => {
-    const all = await listResolvedMemories(ctx, owner);
+    const all = await listResolvedMemories(client, owner);
     const predecessor = all.find(item => item.id === predecessorId);
     const timestamp = nowIso();
     const provenance = nextData.provenance ?? (await buildBrowserProvenanceRecord(owner, 'user'));
-    const created = await ctx.createDurable<Memory>(
+    const created = await client.createDurable<Memory>(
       'memory',
       {
         ...(predecessor
@@ -196,7 +186,7 @@ export async function supersedeMemoryRecord(
       owner,
     );
     const superseded = predecessor
-      ? await markPredecessorSuperseded(ctx, owner, predecessor, created.id, timestamp)
+      ? await markPredecessorSuperseded(client, owner, predecessor, created.id, timestamp)
       : undefined;
     return {
       created: normalizeMemoryRecord(created),
@@ -205,11 +195,15 @@ export async function supersedeMemoryRecord(
   });
 }
 
-export async function confirmMemoryRecord(ctx: MemoriesContext, id: string, expectedOwner?: string): Promise<Memory> {
-  const api = await ctx.localAccess(expectedOwner);
+export async function confirmMemoryRecord(
+  client: BrowserDataClient,
+  id: string,
+  expectedOwner?: string,
+): Promise<Memory> {
+  const api = await client.localAccess(expectedOwner);
   const owner = api.connectedDid;
   return withBrowserLock('enbox-memory:' + owner + ':' + id, async () => {
-    const all = await listResolvedMemories(ctx, owner);
+    const all = await listResolvedMemories(client, owner);
     const existing = all.find(item => item.id === id);
     if (!existing) throw new BrowserDataError('Memory not found in your data store.', 404);
     const predecessorId =
@@ -236,30 +230,30 @@ export async function confirmMemoryRecord(ctx: MemoriesContext, id: string, expe
     const confirmed = confirmMemoryStatus(existing, timestamp);
     const updated = normalizeMemoryRecord(
       await patchMemoryRecord(
-        ctx,
+        client,
         id,
         { status: 'confirmed', originClass: confirmed.originClass, updatedAt: confirmed.updatedAt },
         owner,
       ),
     );
     if (predecessor && predecessor.status !== 'hidden') {
-      await markPredecessorSuperseded(ctx, owner, predecessor, id, timestamp);
+      await markPredecessorSuperseded(client, owner, predecessor, id, timestamp);
     }
     return updated;
   });
 }
 
-export async function hideMemoryRecord(ctx: MemoriesContext, id: string, expectedOwner?: string): Promise<Memory> {
-  const api = await ctx.localAccess(expectedOwner);
+export async function hideMemoryRecord(client: BrowserDataClient, id: string, expectedOwner?: string): Promise<Memory> {
+  const api = await client.localAccess(expectedOwner);
   const owner = api.connectedDid;
   return withBrowserLock('enbox-memory:' + owner + ':' + id, async () => {
-    const all = await listResolvedMemories(ctx, owner);
+    const all = await listResolvedMemories(client, owner);
     const existing = all.find(item => item.id === id);
     if (!existing) throw new BrowserDataError('Memory not found in your data store.', 404);
     const normalized = normalizeMemoryRecord(existing);
     return normalizeMemoryRecord(
       await patchMemoryRecord(
-        ctx,
+        client,
         id,
         { status: 'hidden', originClass: normalized.originClass, updatedAt: nowIso() },
         owner,

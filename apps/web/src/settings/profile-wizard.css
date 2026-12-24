@@ -1,4 +1,4 @@
-/* Single-page profile modal (extends .modal.app-creator shell in workspace-base.css). */
+/* Single-page profile modal (extends .modal.app-creator shell in styles.css). */
 
 .modal.profile-wizard {
   width: min(620px, 100%);

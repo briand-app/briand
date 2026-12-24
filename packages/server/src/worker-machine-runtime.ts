@@ -20,7 +20,6 @@ import { MicroAppArtifactStore } from './microapp-artifacts.js';
 import { BACKGROUND_CONTEXT_ID, internalWorkspaceBundle } from '@briand/shared/workspace-protocol';
 import { FILES_PROTOCOL_URI } from '@briand/shared/files-protocol';
 import { NOTEBOOK_PROTOCOL_URI } from '@briand/shared/notebook-crdt';
-import { SESSION_PROTOCOL_URI } from '@briand/shared/session-protocol';
 import {
   unsealDelegatedSessionInMachine,
   type SealedMachineDelegatedSessionEnvelope,
@@ -31,6 +30,7 @@ import { canonicalJson } from '@briand/shared/record-schema';
 import {
   DelegatedDwnSessionPool,
   hasCurrentModuleGrants,
+  isPermissionError,
   queryMemoriesWithCoverageFromEnbox,
   queryProfileFromEnbox,
   queryPurgedDigestsWithCoverageFromEnbox,
@@ -39,7 +39,6 @@ import {
   type MachineDelegatedReadOperation,
   type MachineDelegatedReadResult,
 } from './mcp/stores/index.js';
-import { isPermissionError } from './mcp/session-reader.js';
 import { MemoryMcpError } from './mcp/server/index.js';
 import type { SealedDelegatedSessionPayload } from './wallet-oauth/workload-sealer.js';
 import { ensureDir0700, loadMachineCryptoKeys } from './worker-machine-keys.js';
@@ -395,17 +394,15 @@ export class WorkerMachineRuntime {
     const module =
       operation?.operation === 'attachment' || operation?.operation === 'write-attachment'
         ? BRIAND_PROTOCOL_URI
-        : operation?.operation === 'session-snapshots'
-          ? SESSION_PROTOCOL_URI
-          : operation?.operation === 'write-file' ||
-              operation?.operation === 'promote-attachment-to-file' ||
-              operation?.operation === 'read-file'
-            ? FILES_PROTOCOL_URI
-            : operation?.operation === 'notebook-read' || operation?.operation === 'notebook-write'
-              ? NOTEBOOK_PROTOCOL_URI
-              : operation && 'module' in operation
-                ? operation.module
-                : undefined;
+        : operation?.operation === 'write-file' ||
+            operation?.operation === 'promote-attachment-to-file' ||
+            operation?.operation === 'read-file'
+          ? FILES_PROTOCOL_URI
+          : operation?.operation === 'notebook-read' || operation?.operation === 'notebook-write'
+            ? NOTEBOOK_PROTOCOL_URI
+            : operation && 'module' in operation
+              ? operation.module
+              : undefined;
     const operationPath =
       operation && 'path' in operation && operation.path && operation.path !== '*' ? operation.path : undefined;
     const candidates = [

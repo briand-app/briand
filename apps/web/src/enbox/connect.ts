@@ -1,5 +1,4 @@
 import {
-  type AuthManager,
   Enbox,
   defineApplicationManifest,
   getApplicationModuleRequests,
@@ -24,39 +23,13 @@ import {
   mergeStoredSessionRevocations,
   readStoredSessionRevocations,
 } from './auth-helpers';
-import {
-  BrowserDataError,
-  type ApprovedBundle,
-  type BrowserSnapshot,
-  type CoreAccessStatus,
-  type EnboxRpcLike,
-} from './types';
+import type { BrowserDataClient } from './client';
+import { countPendingRecords } from './session';
+import { BrowserDataError, type ApprovedBundle, type BrowserSnapshot, type EnboxRpcLike } from './types';
 
-export interface ConnectContext {
-  auth: () => Promise<AuthManager>;
-  initialize: () => Promise<BrowserSnapshot>;
-  getEnbox: () => Enbox | undefined;
-  setEnbox: (next: Enbox | undefined) => void;
-  getSnapshot: () => BrowserSnapshot;
-  publish: (next: BrowserSnapshot) => BrowserSnapshot;
-  attachPacer: (rpc?: EnboxRpcLike) => void;
-  approvalKey: (did: string) => Promise<string>;
-  approvedBundles: () => Promise<ApprovedBundle[]>;
-  coreAccessStatus: (api: Enbox, bundles: ApprovedBundle[]) => Promise<CoreAccessStatus>;
-  syncRemoteGrants: (options?: { api?: Enbox; force?: boolean }) => Promise<{ addedModules: string[] }>;
-  flushPending: (owner?: string) => Promise<{ remaining: number }>;
-  readPendingRecordsCount: (
-    owner: string,
-    secrets?: { get(key: string): Promise<Uint8Array | undefined> },
-  ) => Promise<number>;
-  clearReadCaches: () => void;
-  clearInFlightQueries: () => void;
-  resetRemoteGrantSyncCooldown: () => void;
-}
-
-export async function initializeSession(ctx: ConnectContext): Promise<BrowserSnapshot> {
+export async function initializeSession(client: BrowserDataClient): Promise<BrowserSnapshot> {
   try {
-    const auth = await ctx.auth();
+    const auth = await client.auth();
     let session = await auth.restoreSession();
     const pendingRedirect = getPendingRedirectConnectType();
     let ensuredApp: ReturnType<typeof defineApplicationManifest> | undefined;
@@ -75,7 +48,7 @@ export async function initializeSession(ctx: ConnectContext): Promise<BrowserSna
         ensuredApp = fullApplication;
         saveBundles = bundles;
       } catch (error) {
-        return ctx.publish({
+        return client.publish({
           phase: 'disconnected',
           ...(isConnectCancelledError(error)
             ? {}
@@ -83,11 +56,11 @@ export async function initializeSession(ctx: ConnectContext): Promise<BrowserSna
         });
       }
     }
-    if (!session) return ctx.publish({ phase: 'disconnected' });
+    if (!session) return client.publish({ phase: 'disconnected' });
 
     if (pendingRedirect === 'refresh' && session.delegateDid) {
       try {
-        const bundles = await ctx.approvedBundles();
+        const bundles = await client.approvedBundles();
         const fullApplication = buildApplicationManifest(bundles);
         const refreshed = await auth.refresh({ modules: getApplicationModuleRequests(fullApplication) });
         if (refreshed.delegateDid) {
@@ -102,15 +75,15 @@ export async function initializeSession(ctx: ConnectContext): Promise<BrowserSna
     }
 
     const enbox = Enbox.fromSession(session);
-    ctx.setEnbox(enbox);
-    ctx.attachPacer((enbox.agent as unknown as { rpc?: EnboxRpcLike })?.rpc);
+    client.enbox = enbox;
+    client.attachPacer((enbox.agent as unknown as { rpc?: EnboxRpcLike })?.rpc);
 
     if (ensuredApp) {
       await enbox.modules.ensureReady({ application: ensuredApp });
     }
     if (saveBundles) {
       await auth.agent.secrets.put(
-        await ctx.approvalKey(session.did),
+        await client.approvalKey(session.did),
         new TextEncoder().encode(JSON.stringify(saveBundles)),
       );
     }
@@ -118,9 +91,9 @@ export async function initializeSession(ctx: ConnectContext): Promise<BrowserSna
     const status = await auth.getConnectionStatus({ checkRevoked: true });
     let connection: BrowserSnapshot['connection'] = status.state;
     if (['active', 'expiring-soon'].includes(status.state)) {
-      await ctx.syncRemoteGrants({ api: enbox, force: true }).catch(() => {});
-      const bundles = await ctx.approvedBundles();
-      const coreStatus = await ctx.coreAccessStatus(enbox, bundles);
+      await client.syncRemoteGrants({ api: enbox, force: true }).catch(() => {});
+      const bundles = await client.approvedBundles();
+      const coreStatus = await client.coreAccessStatus(enbox, bundles);
       if (coreStatus === 'tenant-inactive') {
         connection = 'tenant-inactive';
       } else if (coreStatus === 'expired') {
@@ -130,8 +103,8 @@ export async function initializeSession(ctx: ConnectContext): Promise<BrowserSna
       }
     }
 
-    const pendingSync = await ctx.readPendingRecordsCount(session.did, auth.agent.secrets);
-    return ctx.publish({
+    const pendingSync = await countPendingRecords(client, session.did, auth.agent.secrets);
+    return client.publish({
       phase: 'connected',
       did: session.did,
       delegateDid: session.delegateDid,
@@ -140,7 +113,7 @@ export async function initializeSession(ctx: ConnectContext): Promise<BrowserSna
       pendingSync,
     });
   } catch (error) {
-    return ctx.publish({
+    return client.publish({
       phase: 'error',
       error: error instanceof Error ? error.message : 'Couldn’t restore your wallet session.',
     });
@@ -148,27 +121,27 @@ export async function initializeSession(ctx: ConnectContext): Promise<BrowserSna
 }
 
 export async function connectWallet(
-  ctx: ConnectContext,
+  client: BrowserDataClient,
   additions: ProtocolBundle[],
   forceRenew: boolean,
   access: ModuleAccessRequest,
 ): Promise<BrowserSnapshot> {
-  await ctx.initialize();
-  const auth = await ctx.auth();
-  const currentEnbox = ctx.getEnbox();
+  await client.initialize();
+  const auth = await client.auth();
+  const currentEnbox = client.enbox;
   if (
     !forceRenew &&
     !additions.length &&
     currentEnbox &&
-    ['active', 'expiring-soon'].includes(ctx.getSnapshot().connection || '')
+    ['active', 'expiring-soon'].includes(client.snapshot.connection || '')
   ) {
-    return ctx.getSnapshot();
+    return client.snapshot;
   }
   if (auth.session && currentEnbox) {
     const before = await auth.getConnectionStatus({ checkRevoked: false });
     if (['active', 'expiring-soon'].includes(before.state)) {
       try {
-        const pending = await ctx.flushPending(auth.session.did);
+        const pending = await client.flushPending(auth.session.did);
         if (pending.remaining)
           throw new BrowserDataError('Finish syncing recent changes before updating wallet access.', 409);
       } catch (error) {
@@ -179,10 +152,10 @@ export async function connectWallet(
     }
   }
 
-  const previous = ctx.getSnapshot();
-  ctx.publish({ ...previous, phase: 'connecting', error: undefined });
+  const previous = client.snapshot;
+  client.publish({ ...previous, phase: 'connecting', error: undefined });
   try {
-    const union = new Map((await ctx.approvedBundles()).map(bundle => [bundle.definition.module, bundle]));
+    const union = new Map((await client.approvedBundles()).map(bundle => [bundle.definition.module, bundle]));
     for (const baseBundle of baseIdentityBundles()) {
       if (!union.has(baseBundle.definition.module)) union.set(baseBundle.definition.module, baseBundle);
     }
@@ -201,7 +174,7 @@ export async function connectWallet(
     const bundles = [...union.values()];
     const fullApplication = buildApplicationManifest(bundles);
     let targetApplication: ReturnType<typeof defineApplicationManifest> = fullApplication;
-    const activeEnbox = ctx.getEnbox();
+    const activeEnbox = client.enbox;
     const canIncrementalRefresh = Boolean(
       !forceRenew &&
         auth.session?.delegateDid &&
@@ -254,10 +227,10 @@ export async function connectWallet(
 
       if (missingEntries.length === 0) {
         await auth.agent.secrets.put(
-          await ctx.approvalKey(auth.session.did),
+          await client.approvalKey(auth.session.did),
           new TextEncoder().encode(JSON.stringify(bundles)),
         );
-        return ctx.publish({ ...previous, phase: 'connected', error: undefined });
+        return client.publish({ ...previous, phase: 'connected', error: undefined });
       }
       targetApplication = defineApplicationManifest({ modules: missingEntries });
     }
@@ -297,24 +270,27 @@ export async function connectWallet(
     const status = await auth.getConnectionStatus({ checkRevoked: true });
     if (!['active', 'expiring-soon'].includes(status.state))
       throw new BrowserDataError('Your wallet access isn’t active. Reconnect your Enbox wallet.', 401);
-    await auth.agent.secrets.put(await ctx.approvalKey(session.did), new TextEncoder().encode(JSON.stringify(bundles)));
+    await auth.agent.secrets.put(
+      await client.approvalKey(session.did),
+      new TextEncoder().encode(JSON.stringify(bundles)),
+    );
 
-    const prevEnbox = ctx.getEnbox();
+    const prevEnbox = client.enbox;
     const ownerChanged =
       (prevEnbox?.connectedDid && prevEnbox.connectedDid !== next.connectedDid) ||
       (previous.did && previous.did !== session.did);
     prevEnbox?.close();
-    ctx.setEnbox(next);
-    ctx.attachPacer((next.agent as unknown as { rpc?: EnboxRpcLike })?.rpc);
+    client.enbox = next;
+    client.attachPacer((next.agent as unknown as { rpc?: EnboxRpcLike })?.rpc);
     if (ownerChanged) {
-      ctx.clearReadCaches();
-      ctx.resetRemoteGrantSyncCooldown();
+      client.clearReadCaches();
+      client.resetRemoteGrantSyncCooldown();
     } else {
-      ctx.clearInFlightQueries();
+      client.clearInFlightQueries();
     }
-    await ctx.syncRemoteGrants({ api: next, force: true }).catch(() => {});
-    const pendingSync = await ctx.readPendingRecordsCount(session.did, auth.agent.secrets);
-    return ctx.publish({
+    await client.syncRemoteGrants({ api: next, force: true }).catch(() => {});
+    const pendingSync = await countPendingRecords(client, session.did, auth.agent.secrets);
+    return client.publish({
       phase: 'connected',
       did: session.did,
       delegateDid: session.delegateDid,
@@ -323,7 +299,7 @@ export async function connectWallet(
       pendingSync,
     });
   } catch (error) {
-    ctx.publish({
+    client.publish({
       ...previous,
       error: isConnectCancelledError(error)
         ? undefined
