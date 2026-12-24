@@ -492,6 +492,69 @@ test('edits and resubmits the last prompt and regenerates the last assistant rep
   expect(mock.records.message.filter(m => m.role === 'user')).toHaveLength(1);
 });
 
+test('failed or partial message deletion on Edit and Regenerate surfaces errors, preserves the edit draft, and sends no replacement turn', async ({
+  page,
+}) => {
+  let turnCount = 0;
+  const mock = await mockApi(page, {
+    answer: (text: string) => `Answer #${++turnCount} for: ${text}`,
+  });
+  let failDeleteMode: 'none' | 'all' | 'user-only' = 'none';
+  await page.route('**/__dwn-test/records/message/*', async route => {
+    if (route.request().method() === 'DELETE') {
+      const id = decodeURIComponent(new URL(route.request().url()).pathname.split('/').pop() || '');
+      const msg = mock.records.message.find(m => m.id === id);
+      if (failDeleteMode === 'all' || (failDeleteMode === 'user-only' && msg?.role === 'user')) {
+        return route.fulfill({ status: 503, json: { error: 'Remote DWN delete failed' } });
+      }
+    }
+    await route.fallback();
+  });
+
+  await page.goto('/');
+  await page.getByRole('textbox', { name: 'Message Briand' }).fill('Original question');
+  await page.getByRole('button', { name: 'Send message' }).click();
+  await expect(page.locator('.message-assistant')).toContainText('Answer #1 for: Original question');
+  expect(turnCount).toBe(1);
+
+  // 1. Complete delete failure on Regenerate -> error shown, both messages retained, 0 new turns.
+  failDeleteMode = 'all';
+  await page.getByRole('button', { name: 'Regenerate', exact: true }).click();
+  await expect(page.getByRole('alert')).toContainText('Remote DWN delete failed');
+  await expect(page.locator('.message-user')).toContainText('Original question');
+  await expect(page.locator('.message-assistant')).toContainText('Answer #1 for: Original question');
+  expect(turnCount).toBe(1);
+
+  // 2. Complete delete failure on Edit -> error shown, draft preserved in editor, both messages retained, 0 new turns.
+  await page.getByRole('button', { name: 'Edit', exact: true }).click();
+  const editor = page.getByRole('textbox', { name: 'Edit message' });
+  await editor.fill('Preserved edited draft');
+  await page.getByRole('button', { name: 'Save & send', exact: true }).click();
+  await expect(page.getByRole('alert')).toContainText('Remote DWN delete failed');
+  await expect(editor).toBeVisible();
+  await expect(editor).toHaveValue('Preserved edited draft');
+  await expect(page.locator('.message-assistant')).toContainText('Answer #1 for: Original question');
+  expect(turnCount).toBe(1);
+
+  // 3. Partial delete failure on Edit (assistant reply deleted first in reverse order, user message fails) ->
+  //    assistant reply removed on reload, user message + edit draft preserved, 0 new turns.
+  failDeleteMode = 'user-only';
+  await page.getByRole('button', { name: 'Save & send', exact: true }).click();
+  await expect(page.getByRole('alert')).toContainText('Remote DWN delete failed');
+  await expect(page.locator('.message-assistant')).toHaveCount(0);
+  await expect(editor).toBeVisible();
+  await expect(editor).toHaveValue('Preserved edited draft');
+  expect(turnCount).toBe(1);
+
+  // 4. Retry once DWN recovers -> succeeds cleanly using the preserved edit draft!
+  failDeleteMode = 'none';
+  await page.getByRole('button', { name: 'Save & send', exact: true }).click();
+  await expect(page.locator('.message-user')).toHaveCount(1);
+  await expect(page.locator('.message-user')).toContainText('Preserved edited draft');
+  await expect(page.locator('.message-assistant')).toContainText('Answer #2 for: Preserved edited draft');
+  expect(turnCount).toBe(2);
+});
+
 test('shows failure details inline, preserves the failed prompt, and edits the failed prompt instead of the last successful one', async ({
   page,
 }) => {
@@ -1214,7 +1277,11 @@ test('preserves saved message attachments across Regenerate and Edit', async ({ 
   await page.locator('.message-user').getByRole('button', { name: 'Edit', exact: true }).click();
   await page.getByLabel('Edit message').fill('Save XYZ and BRK.B from this screenshot');
   await page.getByRole('button', { name: 'Save & send', exact: true }).click();
+  await expect(page.getByLabel('Edit message')).toHaveCount(0);
   await expect(page.locator('.message-user')).toContainText('Save XYZ and BRK.B');
+  await expect
+    .poll(() => mock.requests.filter(r => r.path === '/api/background/jobs' && r.method === 'POST').length)
+    .toBe(2);
 
   const editPost = mock.requests.filter(r => r.path === '/api/background/jobs' && r.method === 'POST').at(-1);
   expect(editPost?.body?.input?.text).toBe('Save XYZ and BRK.B from this screenshot');

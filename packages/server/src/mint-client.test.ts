@@ -25,6 +25,7 @@ import {
   reconcileAndMigrateOnboardingTokens,
   redeemInviteForBriand,
   retryPendingBriandTokens,
+  sameTokenBatch,
   setPendingInviteCode,
   toBase64Url,
   type BlindToken,
@@ -1027,12 +1028,27 @@ describe('src/mint-client blind invite redemption & allocation', () => {
     );
     assert.equal(getPendingBriandTokens(ownerA, storage).length, 2);
 
-    // 2. Owner-scoped clear removes owner A's pending batch without affecting owner B.
-    await clearPendingBriandTokens(ownerA, storage);
-    assert.equal(getPendingBriandTokens(ownerA, storage).length, 0);
-    assert.equal(getPendingBriandTokens(ownerB, storage).length, 2);
+    // 2. Mismatched batch (including same-length replacement batch) is rejected without modifying storage.
+    assert.equal(sameTokenBatch(batchA, batchA), true);
+    assert.equal(sameTokenBatch(batchA, batchB), false);
+    assert.equal(await clearPendingBriandTokens(ownerA, batchB, storage), false);
+    assert.deepEqual(getPendingBriandTokens(ownerA, storage), batchA);
+    assert.equal(await clearPendingBriandTokens(ownerA, [], storage), false);
+    assert.deepEqual(getPendingBriandTokens(ownerA, storage), batchA);
 
-    // 3. Owner B hits TOKEN_EXPIRED -> server error propagates, tokens remain until explicitly cleared.
+    // 3. Exact matching batch clears only owner A without affecting owner B.
+    assert.equal(await clearPendingBriandTokens(ownerA, batchA, storage), true);
+    assert.equal(getPendingBriandTokens(ownerA, storage).length, 0);
+    assert.deepEqual(getPendingBriandTokens(ownerB, storage), batchB);
+
+    // 4. Stale clear against owner A after a same-length replacement batch B lands leaves batch B untouched.
+    storage.setItem(`briand:pending-briand-tokens:v1:${ownerA}`, JSON.stringify(batchB));
+    assert.equal(await clearPendingBriandTokens(ownerA, batchA, storage), false);
+    assert.deepEqual(getPendingBriandTokens(ownerA, storage), batchB);
+    assert.equal(await clearPendingBriandTokens(ownerA, batchB, storage), true);
+    assert.equal(getPendingBriandTokens(ownerA, storage).length, 0);
+
+    // 5. Owner B hits TOKEN_EXPIRED -> server error propagates, tokens remain until explicitly cleared.
     await assert.rejects(
       () =>
         retryPendingBriandTokens({
@@ -1046,7 +1062,7 @@ describe('src/mint-client blind invite redemption & allocation', () => {
     );
     assert.equal(getPendingBriandTokens(ownerB, storage).length, 2);
 
-    await clearPendingBriandTokens(ownerB, storage);
+    assert.equal(await clearPendingBriandTokens(ownerB, batchB, storage), true);
     assert.equal(getPendingBriandTokens(ownerB, storage).length, 0);
   });
 

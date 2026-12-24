@@ -89,7 +89,7 @@ export function useChatMutations({
       if (persisted.length) {
         await browserData.deleteMessages(
           convId,
-          persisted.map(item => ({ id: item.id, logicalId: item.logicalId })),
+          [...persisted].reverse().map(item => ({ id: item.id, logicalId: item.logicalId })),
           owner,
         );
       }
@@ -142,7 +142,12 @@ export function useChatMutations({
     fromMessageId: string,
     text: string,
     attachments?: AttachmentRef[],
-    options?: { label: string; beforeDelete?: () => void; sendOptions?: ChatSendOptions },
+    options?: {
+      label: string;
+      beforeDelete?: () => void;
+      afterDelete?: () => void;
+      sendOptions?: ChatSendOptions;
+    },
   ) {
     const owner = browserData.getSnapshot().did;
     const convId = selected;
@@ -158,12 +163,21 @@ export function useChatMutations({
     try {
       await deleteTailMessages(fromMessageId, owner, convId, generation);
     } catch (e) {
+      if (owner && convId) {
+        try {
+          const fresh = await browserData.messages(convId, owner);
+          if (isStillCurrent()) setMessages(() => fresh);
+        } catch {
+          /* Keep currently displayed messages when reloading the remaining tail also fails. */
+        }
+      }
       if (isStillCurrent()) setError(errorText(e));
       return;
     } finally {
       if (tailMutationRef.current === token) tailMutationRef.current = null;
     }
     if (!isStillCurrent()) return;
+    options?.afterDelete?.();
     void sendRef.current?.(undefined, text, attachments, undefined, options?.sendOptions);
   }
 
@@ -186,6 +200,9 @@ export function useChatMutations({
     await rerunFromTail(targetMsg.id, nextText, keptAttachments, {
       label: 'resubmit',
       beforeDelete: () => {
+        clearAppError();
+      },
+      afterDelete: () => {
         if (conversationFailed) {
           setDismissedFailedJobIds(previous =>
             previous.includes(conversationFailed.id) ? previous : [...previous, conversationFailed.id],
@@ -193,7 +210,6 @@ export function useChatMutations({
         }
         setEditingMessageId(null);
         setEditingDraft('');
-        clearAppError();
       },
       sendOptions,
     });

@@ -1,6 +1,7 @@
 export { fromBase64Url, toBase64Url } from '@briand/shared/capability-contract';
 export {
   DEFAULT_MINT_URL,
+  PENDING_BRIAND_PREFIX,
   type BlindIssuerJwk,
   type BlindToken,
   type BriandAllocationMode,
@@ -23,6 +24,7 @@ export {
   hasUnboundOnboardingStorageSplit,
   hasUnresolvedOnboardingHandoff,
   readOnboardingStorageHandoff,
+  sameTokenBatch,
   setPendingInviteCode,
 } from './storage';
 export {

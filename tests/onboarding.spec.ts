@@ -984,13 +984,14 @@ test('gateway-only pending credit retry on reload makes zero Mint config calls a
   expect(mintCalls).toBe(0);
 });
 
-test('owner-scoped Clear pending dismisses stuck pending credits cleanly, and storage-only 2-credit Retry fires a second request without reload', async ({
+test('two-tab stale Clear pending preserves replacement pending credits, matching Clear pending clears only the owner, and 2-credit Retry fires without reload', async ({
   browser,
 }) => {
   const context = await browser.newContext();
   try {
-    // --- Part 1: Direct owner-scoped clear-pending flow on Settings ---
+    // --- Part 1: Two-tab stale Clear pending protection + matching-batch control ---
     const tab1 = await context.newPage();
+    const tab2 = await context.newPage();
     const batchA = [
       { kid: 'briand:vm-seat-30d:2026-Q4', msg: 'batch-a-1', sig: 'sig-a-1' },
       { kid: 'briand:llm-usd5:2026-Q4', msg: 'batch-a-2', sig: 'sig-a-2' },
@@ -1000,107 +1001,116 @@ test('owner-scoped Clear pending dismisses stuck pending credits cleanly, and st
       { kid: 'briand:llm-usd5:2026-Q4', msg: 'batch-b-2', sig: 'sig-b-2' },
     ];
     let redeemBehavior: 'ambiguous409' | 'ok' = 'ambiguous409';
-    let ambiguousCalls = 0;
     let appliedBatches: string[][] = [];
 
-    await setupOnboardingFixture(tab1, { connected: true });
-    await tab1.route(
-      url => url.pathname === '/api/account/overview',
-      route =>
-        route.fulfill({
-          status: 200,
-          contentType: 'application/json',
-          body: JSON.stringify({
-            accountId: 'did:jwk:user',
-            mintUrl: 'https://mint.enbox.id',
-            walletCreditsUrl: 'https://wallet.enbox.id/settings/credits',
-            entitlements: {
-              accountId: 'did:jwk:user',
-              suspended: false,
-              vmSeatExpiresAt: null,
-              vmSeatActive: false,
-              llmGrantedMicros: 0,
-              llmSpentMicros: 0,
-              llmRemainingMicros: 0,
-              entitlementsEnforced: true,
-              grants: [],
-            },
-            llmUsage: {
-              totalSpentMicros: 0,
-              periodSpentMicros: 0,
-              periodInputTokens: 0,
-              periodOutputTokens: 0,
-              periodCalls: 0,
-              from: '2026-11-01T00:00:00.000Z',
-              to: '2026-12-16T00:00:00.000Z',
-              byPurpose: [],
-            },
-            workspace: {
-              provisioned: false,
-              provider: 'cloudflare',
-              status: 'none',
-              region: null,
-              tier: null,
-              vcpus: null,
-              memoryMb: null,
-              volumeGb: null,
-              activeComputeSeconds: 0,
-              activeHours: 0,
-              activeStartedAt: null,
-              updatedAt: null,
-            },
-            storage: { dwnNodes: [] },
-          }),
-        }),
-    );
-    await tab1.route(
-      url => url.pathname === '/api/entitlements/redeem',
-      route => {
-        const body = route.request().postDataJSON() as { blindTokens?: Array<{ msg: string }> };
-        if (redeemBehavior === 'ambiguous409') {
-          ambiguousCalls += 1;
-          return route.fulfill({
-            status: 409,
+    const setupSettingsTab = async (p: typeof tab1) => {
+      await setupOnboardingFixture(p, { connected: true });
+      await p.route(
+        url => url.pathname === '/api/account/overview',
+        route =>
+          route.fulfill({
+            status: 200,
             contentType: 'application/json',
-            body: JSON.stringify({ error: 'Token already spent.', code: 'TOKEN_ALREADY_SPENT' }),
-          });
-        }
-        appliedBatches.push((body.blindTokens ?? []).map(t => t.msg));
-        return route.fulfill({
-          status: 200,
-          contentType: 'application/json',
-          body: JSON.stringify({
-            redeemed: { redeemedCount: 2, addedVmDays: 30, addedLlmMicros: 5_000_000 },
-            status: {
+            body: JSON.stringify({
               accountId: 'did:jwk:user',
-              suspended: false,
-              vmSeatExpiresAt: '2027-01-16T23:59:59.000Z',
-              vmSeatActive: true,
-              llmGrantedMicros: 5_000_000,
-              llmSpentMicros: 0,
-              llmRemainingMicros: 5_000_000,
-              entitlementsEnforced: true,
-              grants: [],
-            },
+              mintUrl: 'https://mint.enbox.id',
+              walletCreditsUrl: 'https://wallet.enbox.id/settings/credits',
+              entitlements: {
+                accountId: 'did:jwk:user',
+                suspended: false,
+                vmSeatExpiresAt: null,
+                vmSeatActive: false,
+                llmGrantedMicros: 0,
+                llmSpentMicros: 0,
+                llmRemainingMicros: 0,
+                entitlementsEnforced: true,
+                grants: [],
+              },
+              llmUsage: {
+                totalSpentMicros: 0,
+                periodSpentMicros: 0,
+                periodInputTokens: 0,
+                periodOutputTokens: 0,
+                periodCalls: 0,
+                from: '2026-11-01T00:00:00.000Z',
+                to: '2026-12-16T00:00:00.000Z',
+                byPurpose: [],
+              },
+              workspace: {
+                provisioned: false,
+                provider: 'cloudflare',
+                status: 'none',
+                region: null,
+                tier: null,
+                vcpus: null,
+                memoryMb: null,
+                volumeGb: null,
+                activeComputeSeconds: 0,
+                activeHours: 0,
+                activeStartedAt: null,
+                updatedAt: null,
+              },
+              storage: { dwnNodes: [] },
+            }),
           }),
-        });
-      },
-    );
+      );
+      await p.route(
+        url => url.pathname === '/api/entitlements/redeem',
+        route => {
+          const body = route.request().postDataJSON() as { blindTokens?: Array<{ msg: string }> };
+          if (redeemBehavior === 'ambiguous409') {
+            return route.fulfill({
+              status: 409,
+              contentType: 'application/json',
+              body: JSON.stringify({ error: 'Token already spent.', code: 'TOKEN_ALREADY_SPENT' }),
+            });
+          }
+          appliedBatches.push((body.blindTokens ?? []).map(t => t.msg));
+          return route.fulfill({
+            status: 200,
+            contentType: 'application/json',
+            body: JSON.stringify({
+              redeemed: { redeemedCount: 2, addedVmDays: 30, addedLlmMicros: 5_000_000 },
+              status: {
+                accountId: 'did:jwk:user',
+                suspended: false,
+                vmSeatExpiresAt: '2027-01-16T23:59:59.000Z',
+                vmSeatActive: true,
+                llmGrantedMicros: 5_000_000,
+                llmSpentMicros: 0,
+                llmRemainingMicros: 5_000_000,
+                entitlementsEnforced: true,
+                grants: [],
+              },
+            }),
+          });
+        },
+      );
+    };
 
+    await setupSettingsTab(tab1);
+    await setupSettingsTab(tab2);
     await tab1.goto('/?view=settings');
     await tab1.evaluate(tokens => {
       localStorage.setItem('briand:pending-briand-tokens:v1:did:jwk:user', JSON.stringify(tokens));
       localStorage.setItem('briand:pending-briand-tokens:v1:did:jwk:other', JSON.stringify(tokens));
     }, batchA);
     await tab1.reload();
+    await tab2.goto('/?view=settings');
 
-    // Ambiguous 409 surfaces server error and preserves pending tokens until explicitly cleared.
-    const planSection = tab1.locator('.settings-section', { hasText: 'Plan & Credits' });
+    // Before clicking Finish applying, Clear pending is not shown.
+    await expect(tab1.getByRole('button', { name: 'Clear pending' })).toHaveCount(0);
+    await expect(tab2.getByRole('button', { name: 'Clear pending' })).toHaveCount(0);
+
+    // Both tabs hit ambiguous 409 for batch A -> both show Clear pending.
+    const planSection1 = tab1.locator('.settings-section', { hasText: 'Plan & Credits' });
     await tab1.getByRole('button', { name: 'Finish applying' }).click();
-    await expect(planSection.getByRole('alert')).toContainText('Token already spent.');
+    await expect(planSection1.getByRole('alert')).toContainText('Token already spent.');
     await expect(tab1.getByRole('button', { name: 'Clear pending' })).toBeVisible();
+    await tab2.getByRole('button', { name: 'Finish applying' }).click();
+    await expect(tab2.getByRole('button', { name: 'Clear pending' })).toBeVisible();
 
-    // Clicking Clear pending clears only the connected owner's pending batch.
+    // Control: tab 1 clears matching batch A for did:jwk:user while leaving did:jwk:other intact.
     await tab1.getByRole('button', { name: 'Clear pending' }).click();
     await expect(tab1.getByRole('button', { name: 'Finish applying' })).toHaveCount(0);
     const otherOwnerStillStored = await tab1.evaluate(
@@ -1111,17 +1121,48 @@ test('owner-scoped Clear pending dismisses stuck pending credits cleanly, and st
     );
     expect(otherOwnerStillStored.map(t => t.msg)).toEqual(['batch-a-1', 'batch-a-2']);
 
-    // A fresh pending batch applies cleanly on manual retry after a failed auto-apply on reload.
-    const callsBeforeReload = ambiguousCalls;
+    // Tab 1 stores a NEW same-count replacement batch B -> tab 2 drops its stale Clear pending via storage sync and preserves batch B.
     await tab1.evaluate(tokens => {
       localStorage.setItem('briand:pending-briand-tokens:v1:did:jwk:user', JSON.stringify(tokens));
     }, batchB);
-    await tab1.reload();
-    await expect.poll(() => ambiguousCalls).toBeGreaterThan(callsBeforeReload);
-    await expect(tab1.getByRole('button', { name: 'Finish applying' })).toBeVisible();
+    await expect(tab2.getByRole('button', { name: 'Clear pending' })).toHaveCount(0);
+    await expect(tab2.getByRole('button', { name: 'Finish applying' })).toBeVisible();
+    const storedAfterSync = await tab2.evaluate(
+      () =>
+        JSON.parse(localStorage.getItem('briand:pending-briand-tokens:v1:did:jwk:user') || '[]') as Array<{
+          msg: string;
+        }>,
+    );
+    expect(storedAfterSync.map(t => t.msg)).toEqual(['batch-b-1', 'batch-b-2']);
+
+    // Lock-guarded race control: even if storage changes before a storage event arrives in tab 2,
+    // clicking stale Clear pending refuses to wipe the replacement batch and refreshes card state.
+    await tab2.getByRole('button', { name: 'Finish applying' }).click();
+    await expect(tab2.getByRole('button', { name: 'Clear pending' })).toBeVisible();
+    await tab2.evaluate(tokens => {
+      // Same-tab write does not fire window's storage event in tab 2, leaving Clear pending visible with stale batch B snapshot.
+      localStorage.setItem('briand:pending-briand-tokens:v1:did:jwk:user', JSON.stringify(tokens));
+    }, batchA);
+    await tab2.getByRole('button', { name: 'Clear pending' }).click();
+    await expect(tab2.locator('.settings-section', { hasText: 'Plan & Credits' }).getByRole('alert')).toContainText(
+      'Pending credits changed in another tab.',
+    );
+    await expect(tab2.getByRole('button', { name: 'Clear pending' })).toHaveCount(0);
+    const preservedOnStaleClick = await tab2.evaluate(
+      () =>
+        JSON.parse(localStorage.getItem('briand:pending-briand-tokens:v1:did:jwk:user') || '[]') as Array<{
+          msg: string;
+        }>,
+    );
+    expect(preservedOnStaleClick.map(t => t.msg)).toEqual(['batch-a-1', 'batch-a-2']);
+
+    // Restore batch B and apply cleanly once gateway succeeds.
+    await tab1.evaluate(tokens => {
+      localStorage.setItem('briand:pending-briand-tokens:v1:did:jwk:user', JSON.stringify(tokens));
+    }, batchB);
     redeemBehavior = 'ok';
-    await tab1.getByRole('button', { name: 'Finish applying' }).click();
-    await expect(tab1.getByRole('button', { name: 'Finish applying' })).toHaveCount(0);
+    await tab2.getByRole('button', { name: 'Finish applying' }).click();
+    await expect(tab2.getByRole('button', { name: 'Finish applying' })).toHaveCount(0);
     expect(appliedBatches).toEqual([['batch-b-1', 'batch-b-2']]);
 
     // --- Part 2 (Finding G1): 2-credit storage-only starter Retry fires a new DELETE request without reload ---

@@ -142,7 +142,7 @@ export const browserData=window.__briandWalletFixture??={
  renameConversation:async(id,title)=>(await q('/conversations/'+id,{title},'PATCH')).conversation,deleteConversation:async id=>q('/conversations/'+id,undefined,'DELETE'),
  messages:async id=>(await q('/conversations/'+id+'/messages')).messages,
  listAllProjectedMessages:async(conversations,owner)=>{await localAccess(owner);const active=new Set(conversations.map(c=>c.id));if(!active.size)return[];return(await q('/records/message')).records.filter(m=>active.has(m.conversationId)).sort((a,b)=>String(a.createdAt||'').localeCompare(String(b.createdAt||''))||String(a.id).localeCompare(String(b.id)));},
- deleteMessages:async(conversationId,items,owner)=>{await localAccess(owner);for(const item of items){await q('/records/message/'+item.id,undefined,'DELETE').catch(()=>{});changed('message',{id:item.id},true);}},
+ deleteMessages:async(conversationId,items,owner)=>{await localAccess(owner);for(const item of items){try{await q('/records/message/'+item.id,undefined,'DELETE');}catch(e){if(e?.status!==404)throw e;}changed('message',{id:item.id},true);}},
  runs:async id=>(await q('/conversations/'+id+'/runs')).runs,
  allTraces:async owner=>{await localAccess(owner);try{return(await q('/records/trace')).records;}catch{return[];}},
  feedbacks:async(id,owner)=>{await localAccess(owner);try{return((await q('/records/feedback')).records||[]).filter(item=>item.conversationId===id);}catch{return[];}},

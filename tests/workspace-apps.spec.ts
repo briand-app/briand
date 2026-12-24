@@ -1644,3 +1644,84 @@ test('standalone apps.publish cards resolve version from app/publication and cha
   await expect(dialog.getByRole('checkbox', { name: tasks.label, exact: true })).toBeChecked();
   await expect(dialog.getByText(/live-v2\.on\.briand\.app.*stays unchanged/)).toBeVisible();
 });
+
+test('a newly built app never shows App deleted while the apps list refreshes, and confirms deletion on a later empty refresh', async ({
+  page,
+}) => {
+  const mock = await mockWorkspace(page);
+  const { clients, send, close: closeSse } = await createBackgroundSseServer(page);
+  const time = '2026-11-15T00:00:01Z';
+  let listState: 'empty-before' | 'holding-with-app' | 'deleted-after' = 'empty-before';
+  let fetches = 0;
+  let releaseHeld!: () => void;
+  const heldRefresh = new Promise<void>(resolve => {
+    releaseHeld = resolve;
+  });
+
+  await page.route('**/api/background/apps', async route => {
+    fetches += 1;
+    const mode = listState;
+    if (mode === 'holding-with-app') {
+      await heldRefresh;
+      return route.fulfill({ json: { apps: [mock.app], suggestions: [], accessRequired: false } });
+    }
+    return route.fulfill({ json: { apps: [], suggestions: [], accessRequired: false } });
+  });
+
+  try {
+    const runningJob = {
+      id: 'job-fresh-build',
+      kind: 'apps.build',
+      status: 'running',
+      title: 'Build your app',
+      stage: 'writing_app',
+      attempts: 1,
+      maxAttempts: 3,
+      createdAt: time,
+      updatedAt: time,
+      nextAttemptAt: time,
+    };
+    mock.jobs.push(runningJob);
+
+    await page.goto('/?view=apps&job=job-fresh-build');
+    const card = page.getByRole('article', { name: 'App build' });
+    await expect(card.getByRole('status')).toHaveText('Writing the app…');
+    await expect.poll(() => clients.size).toBe(1);
+    await expect.poll(() => fetches).toBeGreaterThan(0);
+
+    // Build succeeds over SSE while the next /api/background/apps read is held.
+    listState = 'holding-with-app';
+    const doneJob = {
+      ...runningJob,
+      status: 'succeeded',
+      stage: 'completed',
+      updatedAt: '2026-11-15T00:00:05Z',
+      completedAt: '2026-11-15T00:00:05Z',
+      result: { app: mock.app, versionId: mock.versionId },
+    };
+    mock.jobs[0] = doneJob;
+    send({ topic: 'jobs', jobs: [doneJob] });
+
+    await expect(card.getByRole('status')).toHaveText('Preview ready');
+    await expect(card).not.toContainText('App deleted');
+    await expect(card.getByRole('button', { name: 'Preview app', exact: true })).toBeVisible();
+
+    // Releasing the held refresh with [mock.app] keeps Preview ready and actions visible.
+    releaseHeld();
+    await expect(card.getByRole('status')).toHaveText('Preview ready');
+    await expect(card.getByRole('button', { name: 'Preview app', exact: true })).toBeVisible();
+    await expect(card.getByRole('button', { name: 'Edit app', exact: true })).toBeVisible();
+    await expect(card.getByRole('button', { name: 'Publish app', exact: true })).toBeVisible();
+
+    // A subsequent fresh refresh omitting the app confirms true deletion.
+    listState = 'deleted-after';
+    send({ topic: 'apps' });
+    await expect(card.getByRole('status')).toHaveText('App deleted');
+    await expect(card.getByRole('button', { name: 'Preview app', exact: true })).toHaveCount(0);
+    await expect(card.getByRole('button', { name: 'Edit app', exact: true })).toHaveCount(0);
+    await expect(card.getByRole('button', { name: 'Publish app', exact: true })).toHaveCount(0);
+  } finally {
+    releaseHeld();
+    closeSse();
+  }
+});

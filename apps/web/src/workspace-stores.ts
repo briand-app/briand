@@ -17,6 +17,7 @@ interface OwnerResourceState<T> {
   ownerDid: string;
   data: T;
   loaded: boolean;
+  completedSeq: number;
   error: string;
   errorCode?: string;
 }
@@ -37,6 +38,7 @@ function createOwnerResourceStore<T>(config: {
   let dirty = false;
   let needsRevalidate = false;
   let pushVersion = 0;
+  let startedSeq = 0;
   let stopWatch: (() => void) | undefined;
   const listeners = new Set<Listener>();
 
@@ -52,16 +54,17 @@ function createOwnerResourceStore<T>(config: {
     needsRevalidate = false;
     pushVersion++;
     cache = ownerDid
-      ? { ownerDid, data: config.initialData(), loaded: false, error: '', errorCode: undefined }
+      ? { ownerDid, data: config.initialData(), loaded: false, completedSeq: 0, error: '', errorCode: undefined }
       : undefined;
   };
 
   const applyPush = (ownerDid: string, data: T) => {
     if (!ownerDid || browserData.getSnapshot().did !== ownerDid || (cache && cache.ownerDid !== ownerDid)) return;
     pushVersion++;
+    const pushSeq = ++startedSeq;
     dirty = false;
     needsRevalidate = false;
-    cache = { ownerDid, data, loaded: true, error: '', errorCode: undefined };
+    cache = { ownerDid, data, loaded: true, completedSeq: pushSeq, error: '', errorCode: undefined };
     emit();
   };
 
@@ -87,6 +90,7 @@ function createOwnerResourceStore<T>(config: {
           dirty = false;
           needsRevalidate = false;
           const versionBeforeFetch = pushVersion;
+          const fetchSeq = ++startedSeq;
           try {
             const nextData = await config.fetch(activeOwner);
             if (browserData.getSnapshot().did !== activeOwner || cache?.ownerDid !== activeOwner) {
@@ -98,6 +102,7 @@ function createOwnerResourceStore<T>(config: {
               ownerDid: activeOwner,
               data: nextData,
               loaded: true,
+              completedSeq: fetchSeq,
               error: '',
               errorCode: undefined,
             };
@@ -112,6 +117,7 @@ function createOwnerResourceStore<T>(config: {
               ownerDid: activeOwner,
               data: cache?.data ?? config.initialData(),
               loaded: true,
+              completedSeq: cache?.completedSeq ?? 0,
               error: formatted.message,
               errorCode: formatted.code,
             };
@@ -127,6 +133,14 @@ function createOwnerResourceStore<T>(config: {
     })();
     inFlight = { ownerDid: activeOwner, promise };
     return promise;
+  };
+
+  const ensureFresh = (ownerDid: string): number => {
+    if (!ownerDid) return 0;
+    if (cache?.ownerDid !== ownerDid) reset(ownerDid);
+    const target = startedSeq + 1;
+    void refresh(ownerDid, { markDirtyIfInFlight: true });
+    return target;
   };
 
   const clear = (ownerDid?: string) => {
@@ -179,6 +193,7 @@ function createOwnerResourceStore<T>(config: {
       return {
         data: config.initialData(),
         loaded: false,
+        completedSeq: 0,
         error: '',
         errorCode: undefined as string | undefined,
         refresh: triggerRefresh,
@@ -187,13 +202,14 @@ function createOwnerResourceStore<T>(config: {
     return {
       data: cache.data,
       loaded: cache.loaded,
+      completedSeq: cache.completedSeq,
       error: cache.error,
       errorCode: cache.errorCode,
       refresh: triggerRefresh,
     };
   };
 
-  return { refresh, clear, useResource };
+  return { refresh, ensureFresh, clear, useResource };
 }
 
 const activeReviews = (reviews: readonly SharedPendingReview[]) =>
@@ -312,9 +328,13 @@ export async function refreshSharedApps(
   };
 }
 
+export function ensureFreshSharedApps(ownerDid: string): number {
+  return appsStore.ensureFresh(ownerDid);
+}
+
 export function useSharedApps(ownerDid: string | undefined, enabled = true) {
-  const { data, loaded, error, errorCode, refresh } = appsStore.useResource(ownerDid, enabled);
-  return { apps: data.apps, accessRequired: data.accessRequired, loaded, error, errorCode, refresh };
+  const { data, loaded, completedSeq, error, errorCode, refresh } = appsStore.useResource(ownerDid, enabled);
+  return { apps: data.apps, accessRequired: data.accessRequired, loaded, completedSeq, error, errorCode, refresh };
 }
 
 interface UndoTarget {

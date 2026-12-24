@@ -236,6 +236,17 @@ export async function updateCoreRecord<T>(
   return result as T;
 }
 
+function isNotFoundError(err: unknown): boolean {
+  if (!err || typeof err !== 'object') return false;
+  const e = err as { status?: number | { code?: number }; statusCode?: number; code?: number };
+  return (
+    e.status === 404 ||
+    (typeof e.status === 'object' && e.status?.code === 404) ||
+    e.statusCode === 404 ||
+    e.code === 404
+  );
+}
+
 export async function removeCoreRecordWithApi(
   client: BrowserDataClient,
   api: Enbox,
@@ -250,9 +261,23 @@ export async function removeCoreRecordWithApi(
   };
   const erase = async () => {
     await guard();
-    await api.using(BriandProtocol).records.delete(type, { from: owner, recordId: id });
-    const remaining = await api.using(BriandProtocol).records.read(type, { from: owner, filter: { recordId: id } });
-    if (remaining) throw new BrowserDataError('The remote deletion is not confirmed yet. Reload before retrying.', 503);
+    let deleteError: unknown;
+    try {
+      await api.using(BriandProtocol).records.delete(type, { from: owner, recordId: id });
+    } catch (err) {
+      if (!isNotFoundError(err)) throw err;
+      deleteError = err;
+    }
+    let remaining: unknown;
+    try {
+      remaining = await api.using(BriandProtocol).records.read(type, { from: owner, filter: { recordId: id } });
+    } catch (readErr) {
+      throw deleteError ?? readErr;
+    }
+    if (remaining)
+      throw (
+        deleteError ?? new BrowserDataError('The remote deletion is not confirmed yet. Reload before retrying.', 503)
+      );
     // A pending local write must not reappear in list() after its remote
     // deletion, or remain forever in the synchronization journal.
     await guard();

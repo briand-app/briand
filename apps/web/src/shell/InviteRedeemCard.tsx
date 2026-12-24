@@ -3,6 +3,7 @@ import { Check, ExternalLink, LoaderCircle, Lock, Ticket, X } from 'lucide-react
 import type { AccountEntitlementOverview } from '../api';
 import {
   DEFAULT_MINT_URL,
+  PENDING_BRIAND_PREFIX,
   clearPendingBriandTokens,
   getPendingBriandTokens,
   getPendingInviteCode,
@@ -10,6 +11,7 @@ import {
   planBriandAllocation,
   redeemInviteForBriand,
   retryPendingBriandTokens,
+  sameTokenBatch,
   setPendingInviteCode,
   type BlindToken,
   type BriandAllocationMode,
@@ -53,15 +55,23 @@ export function InviteRedeemCard({
   const [successNote, setSuccessNote] = useState('');
   const [mode, setMode] = useState<BriandAllocationMode>(() => (vmSeatActive ? 'llm_only' : 'starter'));
   const [savedChangeCredits, setSavedChangeCredits] = useState(() => getSavedMintChangeCredits(ownerDid));
-  const [pendingTokensCount, setPendingTokensCount] = useState(() => getPendingBriandTokens(ownerDid).length);
+  const [pendingTokens, setPendingTokens] = useState<BlindToken[]>(() => getPendingBriandTokens(ownerDid));
+  const [clearableBatch, setClearableBatch] = useState<BlindToken[] | null>(null);
+  const pendingTokensCount = pendingTokens.length;
+  const canClearPending = Boolean(clearableBatch && sameTokenBatch(clearableBatch, pendingTokens));
   const inFlightRef = useRef(false);
   const checkSeqRef = useRef(0);
   const ownerDidRef = useRef(ownerDid);
   ownerDidRef.current = ownerDid;
+  const clearableBatchRef = useRef(clearableBatch);
+  clearableBatchRef.current = clearableBatch;
 
   const syncLocalTokenState = useCallback((did: string) => {
+    const nextPending = getPendingBriandTokens(did);
     setSavedChangeCredits(getSavedMintChangeCredits(did));
-    setPendingTokensCount(getPendingBriandTokens(did).length);
+    setPendingTokens(nextPending);
+    setClearableBatch(current => (current && sameTokenBatch(current, nextPending) ? current : null));
+    return nextPending;
   }, []);
 
   useEffect(() => {
@@ -70,8 +80,24 @@ export function InviteRedeemCard({
 
   useEffect(() => {
     syncLocalTokenState(ownerDid);
+    setClearableBatch(null);
     setError('');
     setSuccessNote('');
+  }, [ownerDid, syncLocalTokenState]);
+
+  useEffect(() => {
+    if (!ownerDid || typeof window === 'undefined') return;
+    const pendingKey = `${PENDING_BRIAND_PREFIX}${ownerDid}`;
+    const onStorage = (event: StorageEvent) => {
+      if (event.key !== null && event.key !== pendingKey) return;
+      const nextPending = syncLocalTokenState(ownerDid);
+      if (clearableBatchRef.current && !sameTokenBatch(clearableBatchRef.current, nextPending)) {
+        setClearableBatch(null);
+        setError('');
+      }
+    };
+    window.addEventListener('storage', onStorage);
+    return () => window.removeEventListener('storage', onStorage);
   }, [ownerDid, syncLocalTokenState]);
 
   const redeemOnGateway = useCallback(
@@ -128,9 +154,9 @@ export function InviteRedeemCard({
   async function applyInvite(event: FormEvent) {
     event.preventDefault();
     if (inFlightRef.current || applying) return;
-    const currentPending = getPendingBriandTokens(ownerDid).length;
-    if (currentPending > 0) {
-      setPendingTokensCount(currentPending);
+    const currentPending = getPendingBriandTokens(ownerDid);
+    if (currentPending.length > 0) {
+      setPendingTokens(currentPending);
       setError('Finish applying your pending credits above before redeeming another invite.');
       return;
     }
@@ -210,6 +236,7 @@ export function InviteRedeemCard({
   async function finishPending() {
     if (inFlightRef.current || applying) return;
     const activeOwner = ownerDid;
+    const attemptedBatch = getPendingBriandTokens(activeOwner);
     inFlightRef.current = true;
     setApplying(true);
     setError('');
@@ -218,6 +245,7 @@ export function InviteRedeemCard({
       const response = await retryPendingBriandTokens({ ownerDid: activeOwner, redeemOnGateway });
       if (ownerDidRef.current !== activeOwner) return;
       syncLocalTokenState(activeOwner);
+      setClearableBatch(null);
       if (response) {
         const summary = formatBriandPackSummary(
           response.redeemed.addedVmDays,
@@ -229,7 +257,10 @@ export function InviteRedeemCard({
       }
     } catch (err) {
       if (ownerDidRef.current !== activeOwner) return;
-      syncLocalTokenState(activeOwner);
+      const latestPending = syncLocalTokenState(activeOwner);
+      setClearableBatch(
+        latestPending.length > 0 && sameTokenBatch(attemptedBatch, latestPending) ? latestPending : null,
+      );
       setError(errorText(err));
     } finally {
       inFlightRef.current = false;
@@ -240,14 +271,20 @@ export function InviteRedeemCard({
   async function clearPending() {
     if (inFlightRef.current || applying) return;
     const activeOwner = ownerDid;
+    const expected = clearableBatch ?? pendingTokens;
     inFlightRef.current = true;
     setApplying(true);
     setError('');
     setSuccessNote('');
     try {
-      await clearPendingBriandTokens(activeOwner);
+      const cleared = await clearPendingBriandTokens(activeOwner, expected);
       if (ownerDidRef.current !== activeOwner) return;
       syncLocalTokenState(activeOwner);
+      setClearableBatch(null);
+      if (!cleared) {
+        setError('Pending credits changed in another tab. Review the current batch before clearing.');
+        return;
+      }
       setSuccessNote('Cleared pending batch. You can redeem another invite now.');
     } catch (err) {
       if (ownerDidRef.current !== activeOwner) return;
@@ -295,14 +332,16 @@ export function InviteRedeemCard({
           >
             {applying && <LoaderCircle size={13} className="spin" />} Finish applying
           </button>
-          <button
-            type="button"
-            className="button secondary small"
-            disabled={applying}
-            onClick={() => void clearPending()}
-          >
-            Clear pending
-          </button>
+          {canClearPending && (
+            <button
+              type="button"
+              className="button secondary small"
+              disabled={applying}
+              onClick={() => void clearPending()}
+            >
+              Clear pending
+            </button>
+          )}
         </div>
       )}
 

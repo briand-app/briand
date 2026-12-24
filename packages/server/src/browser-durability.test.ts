@@ -205,6 +205,84 @@ test('uncertain remote deletion retains local data until a successful retry conf
   assert.equal(client.getSnapshot().pendingSync, 0);
 });
 
+test('deleteMessages propagates complete and partial remote deletion failures, emits only confirmed deletions, and confirms 404 absence', async () => {
+  const f = fixture();
+  const client = f.reopen();
+  const m1 = await client.createDurable<any>(
+    'message',
+    { conversationId: 'conv-1', role: 'user', content: 'Q' },
+    f.owner,
+  );
+  const m2 = await client.createDurable<any>(
+    'message',
+    { conversationId: 'conv-1', role: 'assistant', content: 'A' },
+    f.owner,
+  );
+  await client.flushPending(f.owner);
+  assert.equal(f.remote.size, 2);
+
+  const deletedEvents: string[] = [];
+  const unsub = client.subscribeRecords(event => {
+    if (event.deleted) deletedEvents.push(event.id);
+  });
+
+  try {
+    // 1. Complete offline failure -> rejects, 0 deletion events, both rows retained.
+    f.offline = true;
+    await assert.rejects(client.deleteMessages('conv-1', [{ id: m2.id }, { id: m1.id }], f.owner), /offline/);
+    assert.deepEqual(deletedEvents, []);
+    assert.equal(f.remote.size, 2);
+    assert.equal(f.local.size, 2);
+    f.offline = false;
+
+    // 2. Partial failure (newest m2 succeeds, older m1 fails) -> rejects, exactly 1 confirmed deletion event, m1 retained.
+    const api = (client as any).enbox;
+    const origUsing = api.using.bind(api);
+    let failId: string | null = m1.id;
+    let throw404ForId: string | null = null;
+    api.using = () => {
+      const inner = origUsing();
+      return {
+        records: {
+          ...inner.records,
+          delete: async (type: string, input: any) => {
+            if (input.from && input.recordId === failId) throw new Error('simulated remote delete error');
+            if (input.from && input.recordId === throw404ForId) {
+              throw Object.assign(new Error('Not Found'), { status: { code: 404, detail: 'Not Found' } });
+            }
+            return inner.records.delete(type, input);
+          },
+        },
+      };
+    };
+
+    await assert.rejects(
+      client.deleteMessages('conv-1', [{ id: m2.id }, { id: m1.id }], f.owner),
+      /simulated remote delete error/,
+    );
+    assert.deepEqual(deletedEvents, [m2.id]);
+    assert.equal(f.remote.has(m2.id), false);
+    assert.equal(f.remote.has(m1.id), true);
+    assert.equal(f.local.has(m1.id), true);
+
+    // 3. 404 from delete when row is STILL present remotely -> rejects with 0 extra deletion events.
+    failId = null;
+    throw404ForId = m1.id;
+    await assert.rejects(client.deleteMessages('conv-1', [{ id: m1.id }], f.owner), /Not Found/);
+    assert.deepEqual(deletedEvents, [m2.id]);
+    assert.equal(f.local.has(m1.id), true);
+
+    // 4. Already-absent remote row where delete throws 404 and remote read confirms absence -> succeeds once.
+    f.remote.delete(m1.id);
+    await client.deleteMessages('conv-1', [{ id: m1.id }], f.owner);
+    assert.deepEqual(deletedEvents, [m2.id, m1.id]);
+    assert.equal(f.local.size, 0);
+    assert.equal(f.remote.size, 0);
+  } finally {
+    unsub();
+  }
+});
+
 test('sanitizeProfileJson drops unsafe website schemes on read while keeping http/https URLs', () => {
   assert.equal(sanitizeProfileJson({ displayName: 'Alice', website: 'javascript:alert(1)' }).website, undefined);
   assert.equal(sanitizeProfileJson({ displayName: 'Alice', website: '  JAVASCRIPT:alert(1) ' }).website, undefined);

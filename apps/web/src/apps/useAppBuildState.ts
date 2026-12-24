@@ -7,7 +7,7 @@ import { jobPermission } from '../job-access';
 import { appBuildSteps, extractJobVerification, extractPublicationState, jobStep } from '../job-progress';
 import { errorText } from '../shared/ui';
 import { useBackgroundJobs } from '../use-background-jobs';
-import { useSharedApps } from '../workspace-stores';
+import { ensureFreshSharedApps, useSharedApps } from '../workspace-stores';
 import { hasUnpublishedDraft, isShareableApp } from './ShareAppDialog';
 import { assertOwnerDid, useAppActions } from './useAppActions';
 
@@ -130,13 +130,38 @@ export function useAppBuildState({
   // Observe SSE-backed owner-scoped apps store directly whenever this card identifies an app.
   const sharedApps = useSharedApps(owner, Boolean(appId));
   const liveAppRecord = appId ? sharedApps.apps.find(item => item.appId === appId) : undefined;
+  const [verifiedFor, setVerifiedFor] = useState<{ appId: string; owner: string; minSeq: number } | null>(null);
+  const liveAppRecordRef = useRef(liveAppRecord);
+  liveAppRecordRef.current = liveAppRecord;
+  const completedSeqRef = useRef(sharedApps.completedSeq);
+  completedSeqRef.current = sharedApps.completedSeq;
+
+  useEffect(() => {
+    if (!appId || !owner) {
+      setVerifiedFor(null);
+      return;
+    }
+    if (liveAppRecordRef.current) {
+      setVerifiedFor({ appId, owner, minSeq: completedSeqRef.current });
+      return;
+    }
+    setVerifiedFor({ appId, owner, minSeq: ensureFreshSharedApps(owner) });
+  }, [owner, appId]);
+
   const editableApp =
     liveAppRecord ??
     (app && isRecord(app.manifest) && Array.isArray(app.manifest.bindings)
       ? (app as unknown as PersonalApp)
       : undefined);
   const appsStateConfirmed = sharedApps.loaded && !sharedApps.accessRequired && !sharedApps.error;
-  const confirmedDeleted = Boolean(appId && appsStateConfirmed && !liveAppRecord);
+  const appsFreshForApp = Boolean(
+    appsStateConfirmed &&
+      verifiedFor &&
+      verifiedFor.appId === appId &&
+      verifiedFor.owner === owner &&
+      sharedApps.completedSeq >= verifiedFor.minSeq,
+  );
+  const confirmedDeleted = Boolean(appId && appsFreshForApp && !liveAppRecord);
   const confirmedUnpublished = Boolean(
     appsStateConfirmed &&
       liveAppRecord &&

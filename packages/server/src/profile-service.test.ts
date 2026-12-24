@@ -563,3 +563,220 @@ test('BrowserProfileService loads and saves wallet-created placeholder profiles 
     await rm(ownerDir, { recursive: true, force: true });
   }
 });
+
+async function withColdDelegateProfileFixture(
+  run: (ctx: {
+    ownerDid: string;
+    ownerTyped: ReturnType<Enbox['using']>;
+    delegateHarness: PlatformAgentTestHarness;
+    delegateEnbox: Enbox;
+    createdRoot: { id: string; contextId: string };
+    existingLink: { id: string };
+    profileService: BrowserProfileService;
+  }) => Promise<void>,
+) {
+  const ownerDir = await mkdtemp(join(tmpdir(), 'enbox-profile-cold-owner-'));
+  const delegateDir = await mkdtemp(join(tmpdir(), 'enbox-profile-cold-delegate-'));
+  const ownerHarness = await PlatformAgentTestHarness.setup({
+    agentClass: EnboxUserAgent,
+    agentStores: 'memory',
+    testDataLocation: ownerDir,
+  });
+  const delegateHarness = await PlatformAgentTestHarness.setup({
+    agentClass: EnboxUserAgent,
+    agentStores: 'memory',
+    testDataLocation: delegateDir,
+  });
+  const rpc = mock.method(
+    EnboxRpcClient.prototype,
+    'sendDwnRequest',
+    async (request: Parameters<EnboxRpcClient['sendDwnRequest']>[0]) =>
+      ownerHarness.dwn.processMessage(request.targetDid, request.message, {
+        dataStream: await toDataStream(request.data),
+      }),
+  );
+  const rpcApply = mock.method(
+    EnboxRpcClient.prototype,
+    'applyReplicatedMessage',
+    async (request: Parameters<EnboxRpcClient['applyReplicatedMessage']>[0]) =>
+      ownerHarness.dwn.applyReplicatedMessage(
+        request.targetDid,
+        request.message as Parameters<typeof ownerHarness.dwn.applyReplicatedMessage>[1],
+        {
+          dataStream: await toDataStream(request.data),
+          ...(request.ancestryOnly ? { ancestryOnly: true } : {}),
+        },
+      ),
+  );
+
+  try {
+    await ownerHarness.createAgentDid({ publish: false });
+    await delegateHarness.createAgentDid({ publish: false });
+    const identity = await ownerHarness.createIdentity({
+      name: 'Mystic Ember',
+      publish: false,
+      testDwnUrls: ['https://dwn.profile-cold.test'],
+    });
+    const ownerDid = identity.did.uri;
+    const origDelegateResolve = delegateHarness.agent.did.resolve.bind(delegateHarness.agent.did);
+    mock.method(delegateHarness.agent.did, 'resolve', async (didUri: string) =>
+      didUri === ownerDid ? ownerHarness.agent.did.resolve(didUri) : origDelegateResolve(didUri),
+    );
+    const owner = new Enbox({ agent: ownerHarness.agent, connectedDid: ownerDid });
+    const configured = await owner.dwn.modules.configure({ definition: ProfileDefinition });
+    assert.equal(configured.status.code, 202);
+
+    const ownerTyped = owner.using(ProfileModule);
+    const createdRoot = await ownerTyped.records.set('profile', {
+      data: { displayName: 'Mystic Ember' },
+      published: true,
+    });
+    const existingLink = await ownerTyped.records.create('profile/link', {
+      parentContextId: createdRoot.contextId,
+      data: { title: 'Blog', url: 'https://example.org/', sortOrder: 0 },
+      published: true,
+    });
+
+    const appManifest = defineApplicationManifest({
+      modules: [{ module: ProfileModule, permissions: ['read', 'write'] }],
+    });
+    const approval = await executeConnectApproval({
+      agent: ownerHarness.agent,
+      providerDid: ownerDid,
+      transport: 'postMessage',
+      verifiedRequesterOrigin: 'https://briand.app',
+      request: {
+        appName: 'Briand',
+        permissionRequests: normalizeModuleRequests(getApplicationModuleRequests(appManifest)),
+      },
+    });
+    await delegateHarness.agent.identity.import({
+      portableIdentity: {
+        portableDid: approval.delegatePortableDid!,
+        metadata: {
+          connectedDid: ownerDid,
+          name: 'Default',
+          uri: approval.delegatePortableDid!.uri,
+          tenant: delegateHarness.agent.agentDid.uri,
+        },
+      },
+    });
+    await processConnectedGrants({
+      agent: delegateHarness.agent as EnboxUserAgent,
+      connectedDid: ownerDid,
+      delegateDid: approval.delegateDid,
+      grants: approval.delegateGrants!,
+    });
+    await delegateHarness.agent.sync.setIdentityOptions({
+      did: ownerDid,
+      options: {
+        delegateDid: approval.delegateDid,
+        modules: [ProfileDefinition.module],
+      },
+    });
+
+    const delegateEnbox = new Enbox({
+      agent: delegateHarness.agent,
+      connectedDid: ownerDid,
+      delegateDid: approval.delegateDid,
+    });
+    await delegateEnbox.modules.ensureReady({ application: appManifest });
+
+    const profileService = new BrowserProfileService();
+    const mocks = [
+      mock.method(browserData, 'localAccess', async () => delegateEnbox),
+      mock.method(browserData, 'access', async () => delegateEnbox),
+      mock.method(browserData, 'memories', async () => []),
+      mock.method(browserData, 'flushPending', async () => ({ remaining: 0 })),
+    ];
+    try {
+      await run({
+        ownerDid,
+        ownerTyped: ownerTyped as unknown as ReturnType<Enbox['using']>,
+        delegateHarness,
+        delegateEnbox,
+        createdRoot: { id: createdRoot.id, contextId: createdRoot.contextId },
+        existingLink: { id: existingLink.id },
+        profileService,
+      });
+    } finally {
+      for (const m of mocks) m.mock.restore();
+    }
+  } finally {
+    rpcApply.mock.restore();
+    rpc.mock.restore();
+    await delegateHarness.closeStorage();
+    await ownerHarness.closeStorage();
+    await rm(delegateDir, { recursive: true, force: true });
+    await rm(ownerDir, { recursive: true, force: true });
+  }
+}
+
+test('BrowserProfileService pulls before saving a remotely loaded profile and retains singleton and link IDs', async () => {
+  await withColdDelegateProfileFixture(
+    async ({ ownerDid, ownerTyped, delegateHarness, createdRoot, existingLink, profileService }) => {
+      const notified: UserProfile[] = [];
+      const unsub = profileService.subscribe(ownerDid, profile => notified.push(profile));
+      try {
+        // Load via remote fallback WITHOUT any prior sync pull.
+        const loaded = await profileService.load(ownerDid);
+        assert.ok(loaded?.exists);
+        assert.equal(loaded.recordId, createdRoot.id);
+        assert.equal(loaded.links[0]?.recordId, existingLink.id);
+
+        const saved = await profileService.save(ownerDid, { displayName: 'Test user', links: loaded.links }, loaded);
+        assert.equal(saved.recordId, createdRoot.id);
+        assert.equal(saved.links[0]?.recordId, existingLink.id);
+        assert.equal(notified.length, 1);
+
+        await delegateHarness.agent.sync.sync('push', { did: ownerDid });
+        const roots = await (ownerTyped as any).records.query('profile', {
+          materialize: true,
+          pagination: { limit: 20 },
+        });
+        assert.equal(roots.records.length, 1);
+        assert.equal(roots.records[0].record.id, createdRoot.id);
+        assert.equal(roots.records[0].value.displayName, 'Test user');
+      } finally {
+        unsub();
+      }
+    },
+  );
+});
+
+test('BrowserProfileService rejects with a retryable syncing error when local profile records remain unavailable after pull', async () => {
+  await withColdDelegateProfileFixture(
+    async ({ ownerDid, ownerTyped, delegateHarness, delegateEnbox, createdRoot, profileService }) => {
+      const notified: UserProfile[] = [];
+      const unsub = profileService.subscribe(ownerDid, profile => notified.push(profile));
+      const pullFail = mock.method(delegateHarness.agent.sync, 'sync', async (direction: string) => {
+        if (direction === 'pull') throw new Error('Simulated offline pull');
+      });
+      try {
+        const loaded = await profileService.load(ownerDid);
+        assert.ok(loaded?.exists);
+        assert.equal(loaded.recordId, createdRoot.id);
+
+        await assert.rejects(
+          () => profileService.save(ownerDid, { displayName: 'Should not duplicate', links: loaded.links }, loaded),
+          /still syncing/i,
+        );
+        assert.equal(notified.length, 0);
+
+        const localRoots = await delegateEnbox
+          .using(ProfileModule)
+          .records.query('profile', { pagination: { limit: 10 } });
+        assert.equal(localRoots.records.length, 0, 'Must never create a duplicate local singleton root');
+        const ownerRoots = await (ownerTyped as any).records.query('profile', {
+          materialize: true,
+          pagination: { limit: 10 },
+        });
+        assert.equal(ownerRoots.records.length, 1);
+        assert.equal(ownerRoots.records[0].value.displayName, 'Mystic Ember');
+      } finally {
+        pullFail.mock.restore();
+        unsub();
+      }
+    },
+  );
+});

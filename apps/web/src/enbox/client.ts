@@ -380,8 +380,7 @@ export class BrowserDataClient {
     if (!items.length) return;
     const expected = (await this.localAccess(owner)).connectedDid;
     for (const item of items) {
-      await this.remove('message', item.id, expected).catch(() => {});
-      this.changed({ owner: expected, type: 'message', id: item.id, deleted: true });
+      await this.remove('message', item.id, expected);
     }
   }
   async runs(conversationId: string, owner?: string): Promise<Run[]> {

@@ -9,6 +9,7 @@ import {
   normalizeBaseUrl,
   readTokenList,
   resolveStorage,
+  sameTokenBatch,
   writeTokenList,
 } from './storage';
 import {
@@ -21,11 +22,20 @@ import {
   type StorageLike,
 } from './types';
 
-/** Clear any pending Briand token batch for this owner under the owner's serialization lock. */
-export async function clearPendingBriandTokens(ownerDid: string, storage?: StorageLike): Promise<void> {
-  if (!ownerDid) return;
-  await withBrowserLock(`enbox-mint:${ownerDid}`, async () => {
-    writeTokenList(`${PENDING_BRIAND_PREFIX}${ownerDid}`, [], resolveStorage(storage));
+/** Clear pending Briand tokens only if storage still holds the exact expected batch under the owner lock. */
+export async function clearPendingBriandTokens(
+  ownerDid: string,
+  expectedTokens: readonly BlindToken[],
+  storage?: StorageLike,
+): Promise<boolean> {
+  if (!ownerDid || expectedTokens.length === 0) return false;
+  return withBrowserLock(`enbox-mint:${ownerDid}`, async () => {
+    const resolved = resolveStorage(storage);
+    const pendingKey = `${PENDING_BRIAND_PREFIX}${ownerDid}`;
+    const current = readTokenList(pendingKey, resolved);
+    if (!sameTokenBatch(current, expectedTokens)) return false;
+    writeTokenList(pendingKey, [], resolved);
+    return true;
   });
 }
 

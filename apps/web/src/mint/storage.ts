@@ -121,6 +121,16 @@ export function getPendingBriandTokens(ownerDid: string, storage?: StorageLike):
   return ownerDid ? readTokenList(`${PENDING_BRIAND_PREFIX}${ownerDid}`, resolveStorage(storage)) : [];
 }
 
+export function sameTokenBatch(a: readonly BlindToken[], b: readonly BlindToken[]): boolean {
+  return (
+    a.length === b.length &&
+    a.every((token, index) => {
+      const other = b[index];
+      return token.kid === other.kid && token.msg === other.msg && token.sig === other.sig;
+    })
+  );
+}
+
 export function getPendingInviteCode(sessionStore?: StorageLike): string | null {
   try {
     return resolveStorage(sessionStore, 'sessionStorage').getItem(PENDING_INVITE_CODE_KEY)?.trim() || null;

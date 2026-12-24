@@ -15,6 +15,29 @@ export const REAL_NAME_SLOT_KEY = 'profile:real_name';
 
 const REAL_NAME_PREFIX = 'Real name: ';
 const ONBOARDING_SEEN_PREFIX = 'briand:profile-onboarding:';
+const PROFILE_PULL_TIMEOUT_MS = 10_000;
+
+async function pullProfileBounded(
+  api: Awaited<ReturnType<typeof browserData.access>>,
+  ownerDid: string,
+): Promise<void> {
+  const syncFn = api.agent?.sync?.sync;
+  if (typeof syncFn !== 'function') return;
+  let timer: ReturnType<typeof setTimeout> | undefined;
+  try {
+    const pullPromise = Promise.resolve()
+      .then(() => syncFn.call(api.agent.sync, 'pull', { did: ownerDid }))
+      .catch(() => undefined);
+    await Promise.race([
+      pullPromise,
+      new Promise<void>(resolve => {
+        timer = setTimeout(resolve, PROFILE_PULL_TIMEOUT_MS);
+      }),
+    ]);
+  } finally {
+    if (timer !== undefined) clearTimeout(timer);
+  }
+}
 
 export type ProfileLinkItem = {
   recordId?: string;
@@ -404,6 +427,42 @@ export class BrowserProfileService {
     }
 
     const typed = api.using(ProfileModule);
+
+    if (current?.exists && current.recordId) {
+      const expectedLinkIds =
+        input.links !== undefined
+          ? [
+              ...new Set([
+                ...links.map(link => link.recordId).filter((id): id is string => Boolean(id)),
+                ...(input.removedLinkIds ?? []).filter(Boolean),
+              ]),
+            ]
+          : [];
+      const verifyLocal = async (): Promise<boolean> => {
+        const localRoot = (await typed.records.query('profile', { pagination: { limit: 1 } })).records[0];
+        if (localRoot?.id !== current.recordId) return false;
+        if (!expectedLinkIds.length) return true;
+        const lookupContext = localRoot.contextId || current.contextId;
+        if (!lookupContext) return false;
+        const localLinks = (
+          await typed.records.query('profile/link', { within: lookupContext, pagination: { limit: 50 } })
+        ).records;
+        const localLinkIds = new Set(localLinks.map(rec => rec.id));
+        return expectedLinkIds.every(id => localLinkIds.has(id));
+      };
+
+      let localReady = await verifyLocal().catch(() => false);
+      if (!localReady) {
+        await pullProfileBounded(api, ownerDid);
+        if (api.connectedDid !== ownerDid) {
+          throw new Error('The connected wallet changed.');
+        }
+        localReady = await verifyLocal().catch(() => false);
+      }
+      if (!localReady) {
+        throw new Error('Your profile is still syncing from your Enbox wallet. Wait a moment and try saving again.');
+      }
+    }
 
     let savedRoot: DwnRecord;
     try {
