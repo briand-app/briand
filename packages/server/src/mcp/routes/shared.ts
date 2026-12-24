@@ -14,15 +14,11 @@ import { formatRedirectHost } from '../consent/scopes.js';
 import { MemoryMcpError } from '../server/index.js';
 import type { RemoteMcpRouterOptions } from './registry.js';
 
-/** Handshake versions we answer on initialize; 2026-07-28 clients instead send their version on every request. */
-export const HANDSHAKE_MCP_VERSIONS = ['2024-11-05', '2025-03-26', '2025-06-18', '2025-11-25'];
-export const STATELESS_MCP_VERSION = '2026-07-28';
-export const SUPPORTED_MCP_VERSIONS = [...HANDSHAKE_MCP_VERSIONS, STATELESS_MCP_VERSION];
+export const SUPPORTED_MCP_VERSIONS = ['2024-11-05', '2025-03-26', '2025-06-18', '2025-11-25'];
 export const MCP_APPS_EXTENSION = 'io.modelcontextprotocol/ui';
 
-export const HANDSHAKE_ALLOWED_RPC_METHODS = new Set([
+export const ALLOWED_MCP_RPC_METHODS = new Set([
   'initialize',
-  'server/discover',
   'ping',
   'tools/list',
   'tools/call',
@@ -31,21 +27,6 @@ export const HANDSHAKE_ALLOWED_RPC_METHODS = new Set([
   'resources/list',
   'resources/templates/list',
   'resources/read',
-  'skills/list',
-  'skills/get',
-]);
-
-export const STATELESS_ALLOWED_RPC_METHODS = new Set([
-  'server/discover',
-  'tools/list',
-  'tools/call',
-  'prompts/list',
-  'prompts/get',
-  'resources/list',
-  'resources/templates/list',
-  'resources/read',
-  'skills/list',
-  'skills/get',
 ]);
 
 const MCP_TRUSTED_BROWSER_ORIGINS = new Set([
@@ -68,44 +49,6 @@ export const OAUTH_UPGRADE_CONFIRM_COOKIE = 'briand_oauth_confirm';
 export const OAUTH_CONSENT_SESSION_COOKIE = 'briand_oauth_consent';
 const OAUTH_STATIC_HTML_CSP =
   "default-src 'none'; img-src 'self' data:; style-src 'unsafe-inline'; frame-ancestors 'none'";
-
-function decodeMcpNameHeader(headerValue: string, allowPercentDecode = false): string | undefined {
-  const trimmed = headerValue.trim();
-  if (!trimmed) return undefined;
-  const b64 = /^=\?base64\?([A-Za-z0-9+/=]+)\?=$/i.exec(trimmed);
-  if (b64) {
-    try {
-      const raw = b64[1]!;
-      const decoded = Buffer.from(raw, 'base64');
-      if (decoded.toString('base64').replace(/=+$/, '') !== raw.replace(/=+$/, '')) {
-        return undefined;
-      }
-      return decoded.toString('utf8');
-    } catch {
-      return undefined;
-    }
-  }
-  if (allowPercentDecode) {
-    try {
-      return decodeURIComponent(trimmed);
-    } catch {
-      return trimmed;
-    }
-  }
-  return trimmed;
-}
-
-export function matchesMcpNameHeader(headerValue: string, expected: string, stateless = false): boolean {
-  const trimmed = headerValue.trim();
-  if (!trimmed || !expected) return false;
-  if (trimmed === expected) return true;
-  const decoded = decodeMcpNameHeader(trimmed, false);
-  if (decoded === expected) return true;
-  if (!stateless) {
-    return decodeMcpNameHeader(trimmed, true) === expected;
-  }
-  return false;
-}
 
 export function parseScopeListInput(raw: unknown): string[] | undefined {
   if (Array.isArray(raw)) {
@@ -412,7 +355,7 @@ function createMcpCorsAndOriginChecker(
     res.setHeader('Access-Control-Allow-Methods', 'GET, POST, DELETE, OPTIONS');
     res.setHeader(
       'Access-Control-Allow-Headers',
-      'Content-Type, Authorization, Accept, Mcp-Session-Id, MCP-Protocol-Version, Mcp-Method, Mcp-Name',
+      'Content-Type, Authorization, Accept, Mcp-Session-Id, MCP-Protocol-Version',
     );
     res.setHeader(
       'Access-Control-Expose-Headers',

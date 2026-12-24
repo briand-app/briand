@@ -1,6 +1,5 @@
 import { createHash } from 'node:crypto';
 import { moduleFingerprintSource, moduleTitle } from '@briand/shared/module-directory';
-import { isStrictlyAdditiveUpgrade } from '@briand/shared/module-upgrade';
 import type { PersonalApp, PersonalAppSchemaUpdate } from '@briand/shared/personal-apps';
 import { isRecord } from '@briand/shared/record-schema';
 import { APPS_PROTOCOL_URI } from '@briand/shared/workspace-protocol';
@@ -34,34 +33,18 @@ export async function listOwnerApps(
           module: binding.module,
           label: binding.module,
           currentFingerprint: '',
-          compatibility: 'unknown',
-          reasons: ['Current module definition is unavailable.'],
+          summary: 'Current module definition is unavailable.',
         });
         continue;
       }
       const currentFingerprint = createHash('sha256').update(moduleFingerprintSource(liveBundle)).digest('hex');
       if (currentFingerprint !== binding.fingerprint) {
-        if (binding.schemaSnapshot?.definition && binding.schemaSnapshot?.schemas) {
-          const check = isStrictlyAdditiveUpgrade(
-            { definition: binding.schemaSnapshot.definition, schemas: binding.schemaSnapshot.schemas },
-            { definition: liveBundle.definition, schemas: liveBundle.schemas },
-          );
-          updates.push({
-            module: binding.module,
-            label: moduleTitle(liveBundle),
-            currentFingerprint,
-            compatibility: check.additive ? 'additive' : 'breaking',
-            ...(check.reasons.length ? { reasons: check.reasons.slice(0, 6) } : {}),
-          });
-        } else {
-          updates.push({
-            module: binding.module,
-            label: moduleTitle(liveBundle),
-            currentFingerprint,
-            compatibility: 'unknown',
-            reasons: ['Previous module schema snapshot is unavailable; inspect changes before rebuilding.'],
-          });
-        }
+        updates.push({
+          module: binding.module,
+          label: moduleTitle(liveBundle),
+          currentFingerprint,
+          summary: 'Schema changed — rebuild app',
+        });
       }
     }
     const cleanApp: PersonalApp = {

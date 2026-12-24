@@ -5,8 +5,7 @@ import { NOTEBOOK_PROTOCOL_URI } from '@briand/shared/notebook-crdt';
 import { canonicalJson } from '@briand/shared/record-schema';
 import { JobExecutionError, JobWaitError } from '../../background-job-runner.js';
 import type { InferenceTool } from '../../inference.js';
-import { requestedNotebookWrite } from '../intent.js';
-import { captureToolWait, type ChatTurnContext, defineChatTool, userTurnText } from '../types.js';
+import { captureToolWait, type ChatTurnContext, defineChatTool } from '../types.js';
 
 async function ensureNotebookAccess(
   ctx: ChatTurnContext,
@@ -16,6 +15,7 @@ async function ensureNotebookAccess(
 ): Promise<{ result: { status: 'waiting_permission'; message: string } } | undefined> {
   const accessNow = await ctx.getAccessStatus();
   if (accessNow.modules?.includes(NOTEBOOK_PROTOCOL_URI)) return undefined;
+  if (access === 'write') ctx.hasNonSaveMutationWait = true;
   ctx.waits.push(
     new JobWaitError('waiting_permission', 'CAPTURE_MODULE_ACCESS_REQUIRED', waitMessage, {
       permissionRequest: { modules: [NOTEBOOK_PROTOCOL_URI], access },
@@ -204,23 +204,8 @@ function buildNotebookWriteTool(ctx: ChatTurnContext): InferenceTool {
         };
       }
 
-      const turnText = userTurnText(ctx);
-      if (!requestedNotebookWrite(turnText, mode)) {
-        return {
-          result: {
-            status: mode === 'replace' ? 'confirmation_required' : 'no_notebook_write_requested',
-            message:
-              mode === 'replace'
-                ? 'Replacing an entire notebook page requires an explicit user request to overwrite or rewrite the page. Ask the user to confirm before replacing existing content.'
-                : 'Offer to save a note in Notebook if helpful, and wait for an explicit user request before writing.',
-          },
-        };
-      }
-
       const opHash = createHash('sha256').update(canonicalJson(args)).digest('hex').slice(0, 24);
-      const currentPass = (ctx.state.passes?.length ?? 0) + 1;
-      const recordedWrites = ctx.state.notebookWrites ?? {};
-      const exactPrior = recordedWrites[opHash];
+      const exactPrior = ctx.state.notebookWrites?.[opHash];
       if (exactPrior) {
         return {
           result: {
@@ -229,32 +214,6 @@ function buildNotebookWriteTool(ctx: ChatTurnContext): InferenceTool {
             message: 'This notebook update was already saved earlier in this turn.',
           },
         };
-      }
-      if (ctx.state.resumedFromWait) {
-        const pageContextIdArg = typeof args.pageContextId === 'string' ? args.pageContextId.trim() : '';
-        const normalizedTitle = (rawTitle || 'Untitled note').toLowerCase();
-        const priorFromEarlierPass = Object.values(recordedWrites).find(entry => {
-          if (entry.pass >= currentPass) return false;
-          if (mode === 'append' && entry.mode === 'append' && pageContextIdArg) {
-            return entry.pageContextId === pageContextIdArg;
-          }
-          if (mode === 'create' && entry.mode === 'create') {
-            return (entry.title ?? '').toLowerCase() === normalizedTitle;
-          }
-          if (mode === 'replace' && entry.mode === 'replace' && pageContextIdArg) {
-            return entry.pageContextId === pageContextIdArg;
-          }
-          return false;
-        });
-        if (priorFromEarlierPass) {
-          return {
-            result: {
-              ...priorFromEarlierPass.result,
-              status: 'already_saved',
-              message: 'This notebook update was already saved before the turn resumed; do not duplicate it.',
-            },
-          };
-        }
       }
 
       try {
@@ -353,7 +312,6 @@ function buildNotebookWriteTool(ctx: ChatTurnContext): InferenceTool {
             mode,
             pageContextId,
             title,
-            pass: currentPass,
             result: resultPayload,
           };
           ctx.persist('notebook_written');
@@ -388,18 +346,19 @@ function buildNotebookWriteTool(ctx: ChatTurnContext): InferenceTool {
         (ctx.state.notebookWrites ??= {})[opHash] = {
           mode,
           pageContextId,
-          pass: currentPass,
           result: resultPayload,
         };
         ctx.persist('notebook_written');
         return { result: resultPayload };
       } catch (error) {
-        return captureToolWait(ctx, error, 'Briand will save this note after wallet approval for Notebook.');
+        return captureToolWait(ctx, error, 'Briand will save this note after wallet approval for Notebook.', {
+          mutation: true,
+        });
       }
     },
   );
 }
 
-export function buildNotebookTools(ctx: ChatTurnContext): InferenceTool[] {
-  return [buildNotebookReadTool(ctx), buildNotebookWriteTool(ctx)];
+export function buildNotebookTools(ctx: ChatTurnContext, options?: { omitWrite?: boolean }): InferenceTool[] {
+  return options?.omitWrite ? [buildNotebookReadTool(ctx)] : [buildNotebookReadTool(ctx), buildNotebookWriteTool(ctx)];
 }

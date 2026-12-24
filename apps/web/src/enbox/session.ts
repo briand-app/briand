@@ -265,10 +265,6 @@ export async function disconnectSession(ctx: SessionAccessContext, options?: { f
   if (owner) {
     ctx.clearDirtySessions(owner);
   }
-  if (owner) {
-    const { clearBrowserIndex } = await import('../index-data');
-    await clearBrowserIndex(owner).catch(() => {});
-  }
   const auth = await ctx.auth();
   await auth.disconnect({ clearStorage: true });
   ctx.clearReadCaches();

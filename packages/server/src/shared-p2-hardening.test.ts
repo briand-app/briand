@@ -1,7 +1,6 @@
 import assert from 'node:assert/strict';
 import { EventEmitter } from 'node:events';
 import test from 'node:test';
-import { validateAppVerificationChecks as checkVerif } from '@briand/shared/app-artifacts';
 import * as bgData from '@briand/shared/background-data';
 import { FILES_PROTOCOL_URI, schemaAllowsFileReference } from '@briand/shared/files-protocol';
 import { resolveSchema, type JsonSchema } from '@briand/shared/json-schema';
@@ -26,7 +25,7 @@ const mkBundle = (id: string, uses?: Record<string, string>, keywords?: string[]
   return keywords ? { ...b, capture: { keywords } } : b;
 };
 
-test('shared hardening: registries, cycles/depth/prototypes, DST, embeddings, temporal, checks, HTTP helpers', async () => {
+test('shared hardening: registries, cycles/depth/prototypes, DST, embeddings, temporal, HTTP helpers', async () => {
   assert.equal(Object.keys(bgData.BACKGROUND_DATA_OPERATION_META).length, 15);
   const groups = [
     ['status check-access', true, 'control', false],
@@ -119,19 +118,6 @@ test('shared hardening: registries, cycles/depth/prototypes, DST, embeddings, te
   const ts = (startsAt: string) => extractRecordTimestampMs({ startsAt });
   assert.deepEqual([ts('2026-02-31T10:00:00Z'), ts('2026-06-01T24:30:00Z')], [undefined, undefined]);
   assert.equal(ts('2026-06-01T10:30:00Z'), Date.parse('2026-06-01T10:30:00Z'));
-  const longId = 'a'.repeat(48);
-  const noErr = { kind: 'no_alert_error' };
-  const chk = (id: string, expectedOperation: string, steps: unknown[], expect: unknown[]) =>
-    Object.assign({ id, description: id, expectedOperation, steps, expect });
-  const dedup = checkVerif(['1', '2', '3'].map(t => chk(longId, 'read', [], [{ kind: 'text_visible', text: t }])));
-  const ids = dedup.checks.map(c => c.id);
-  assert.deepEqual([dedup.issues, ids], [[], [longId, `${'a'.repeat(46)}-2`, `${'a'.repeat(46)}-3`]]);
-  const delStep = [{ action: 'click', target: 'Delete' }];
-  const weak = checkVerif([chk('d', 'delete', delStep, [{ kind: 'dom_changed' }, noErr])]);
-  assert.ok(weak.checks.length === 0 && /text_visible or text_absent/i.test(weak.issues[0] ?? ''));
-  const good = checkVerif([chk('d', 'delete', delStep, [{ kind: 'text_absent', text: 'Old' }, noErr])]);
-  assert.ok(good.issues.length === 0 && good.checks[0]?.expectedOperation === 'delete');
-  assert.match(checkVerif([chk('b', 'upsert', [], [noErr])]).issues[0] ?? '', /"delete"/);
   const ck = 'a=1; b=hello%20world; a=2; bad=%E0%A4%A; __proto__=evil; constructor=evil; prototype=evil';
   assert.deepEqual(parseCookieHeader(undefined), {});
   assert.deepEqual(parseCookieHeader(ck), { a: '1', b: 'hello world', bad: '%E0%A4%A' });

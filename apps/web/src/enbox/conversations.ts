@@ -137,6 +137,9 @@ export async function deleteConversationRecord(
   await ctx.writeLocalState(owner, cleanupKey, []);
 }
 
+const byMessageOrder = (a: Message, b: Message) =>
+  String(a.createdAt).localeCompare(String(b.createdAt)) || a.id.localeCompare(b.id);
+
 export async function listConversationMessages(
   ctx: ConversationsContext,
   conversationId: string,
@@ -146,12 +149,40 @@ export async function listConversationMessages(
   const rows = (await ctx.list('message', expected))
     .filter(item => item.conversationId === conversationId)
     .map(item => item as unknown as Message)
-    .sort((a, b) => String(a.createdAt).localeCompare(String(b.createdAt)) || a.id.localeCompare(b.id));
+    .sort(byMessageOrder);
   const crdt = ctx.getConversationCrdt();
   if (!crdt) return rows;
   const view = await crdt.project(expected, { id: conversationId, title: '' }, rows);
   await ctx.localAccess(expected);
   return view.messages;
+}
+
+export async function listAllProjectedMessages(
+  ctx: ConversationsContext,
+  conversations: ReadonlyArray<Pick<Conversation, 'id'>>,
+  owner?: string,
+): Promise<Message[]> {
+  const expected = (await ctx.localAccess(owner)).connectedDid;
+  const active = new Set(conversations.map(c => c.id));
+  if (!active.size) return [];
+  const grouped = new Map<string, Message[]>();
+  for (const row of await ctx.list('message', expected)) {
+    const msg = row as unknown as Message;
+    const cid = msg.conversationId;
+    if (!cid || !active.has(cid)) continue;
+    const list = grouped.get(cid);
+    if (list) list.push(msg);
+    else grouped.set(cid, [msg]);
+  }
+  const crdt = ctx.getConversationCrdt();
+  const batches = await mapWithConcurrency([...grouped.entries()], 4, async ([conversationId, group]) => {
+    group.sort(byMessageOrder);
+    if (!crdt) return group;
+    const view = await crdt.project(expected, { id: conversationId, title: '' }, group);
+    return view.deleted ? [] : view.messages;
+  });
+  await ctx.localAccess(expected);
+  return batches.flat();
 }
 
 export async function deleteConversationMessages(

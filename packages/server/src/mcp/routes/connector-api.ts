@@ -4,9 +4,26 @@ import express, { type Request, type Router } from 'express';
 import { TurnError } from '../../http-error.js';
 import type { InferenceAuth } from '../../inference-auth.js';
 import type { OAuthIssuer } from '../../wallet-oauth/oidc-issuer.js';
-import { buildPublicOAuthSetupBundle } from './bundles.js';
 import type { ConnectorConnectionBundle, ConnectorReplacementImpact, RemoteMcpRouterOptions } from './registry.js';
 import { resolveSafeBaseUrl } from './shared.js';
+
+function buildPublicOAuthSetupBundle(baseUrl: string): ConnectorConnectionBundle {
+  const cleanBase = baseUrl.replace(/\/+$/, '');
+  const mcpUrl = `${cleanBase}/mcp`;
+  const cursorConfigBase64 = Buffer.from(JSON.stringify({ url: mcpUrl }), 'utf8').toString('base64');
+  const vscodePayload = encodeURIComponent(JSON.stringify({ name: 'briand', type: 'http', url: mcpUrl }));
+  return {
+    mcpUrl,
+    baseMcpUrl: mcpUrl,
+    claudeCodeCommand: `claude mcp add --transport http briand ${mcpUrl}`,
+    codexCommand: `codex mcp add briand --url ${mcpUrl}`,
+    openCodeCommand: `opencode mcp add briand --url ${mcpUrl}`,
+    claudeWebSettingsUrl: 'https://claude.ai/settings/connectors',
+    chatGptWebSettingsUrl: 'https://chatgpt.com/#settings/Connectors',
+    cursorDeepLink: `cursor://anysphere.cursor-deeplink/mcp/install?name=Briand&config=${cursorConfigBase64}`,
+    vscodeDeepLink: `vscode:mcp/install?${vscodePayload}`,
+  };
+}
 
 interface ConnectorApiDeps {
   options: RemoteMcpRouterOptions;

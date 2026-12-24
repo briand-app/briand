@@ -11,12 +11,7 @@ import {
 } from 'lucide-react';
 import type { BackgroundJob } from '@briand/shared/background-jobs';
 import { sha256Hex } from '@briand/shared/capability-contract';
-import type {
-  FeedbackFailureContext,
-  FeedbackIncludedSections,
-  FeedbackRating,
-  FeedbackRecord,
-} from '@briand/shared/traces';
+import type { FeedbackFailureContext, FeedbackRating, FeedbackRecord } from '@briand/shared/traces';
 import { submitFeedback, type Conversation, type Message } from '../api';
 import { browserData } from '../enbox';
 import { formatBytes } from '../format';
@@ -25,6 +20,7 @@ import { buildConversationBundle, fetchConversationBundleData, type Conversation
 import { Modal, errorText } from '../shared/ui';
 
 const EMPTY_MESSAGES: Message[] = [];
+const MAX_UPLOAD_BYTES = 10 * 1024 * 1024;
 
 export interface FeedbackDialogProps {
   owner: string;
@@ -39,9 +35,6 @@ export interface FeedbackDialogProps {
   onSubmitted?: (record: FeedbackRecord & { id?: string }) => void;
   onClose: () => void;
 }
-
-const MAX_UPLOAD_BYTES = 10 * 1024 * 1024;
-const WARN_UPLOAD_BYTES = 9_500_000;
 
 export default function FeedbackDialog({
   owner,
@@ -58,15 +51,9 @@ export default function FeedbackDialog({
 }: FeedbackDialogProps) {
   const [rating, setRating] = useState<FeedbackRating>(initialRating);
   const [note, setNote] = useState('');
-  const [sections, setSections] = useState<FeedbackIncludedSections>({
-    messages: true,
-    traces: true,
-    apps: true,
-    memoriesAndReceipts: true,
-  });
+  const [attachDiagnostics, setAttachDiagnostics] = useState(true);
   const [sources, setSources] = useState<ConversationBundleSources | null>(null);
   const [loadingBundle, setLoadingBundle] = useState(true);
-  const [previewOpen, setPreviewOpen] = useState(false);
   const [sending, setSending] = useState(false);
   const [error, setError] = useState('');
   const [receipt, setReceipt] = useState<(FeedbackRecord & { id?: string }) | null>(null);
@@ -79,7 +66,6 @@ export default function FeedbackDialog({
   const fetchSnapshotRef = useRef({ conversation, messages, jobs, failure });
   fetchSnapshotRef.current = { conversation, messages, jobs, failure };
 
-  // Fetch DWN sources ONCE when the dialog opens (never on note keystrokes or checkbox toggles).
   useEffect(() => {
     let cancelled = false;
     setLoadingBundle(true);
@@ -118,23 +104,17 @@ export default function FeedbackDialog({
       targetMessageId,
       targetTraceId,
       failure,
-      includedSections: sections,
+      includeDiagnostics: attachDiagnostics,
       feedbackId: feedbackMeta.feedbackId,
       submittedAt: feedbackMeta.submittedAt,
     });
-  }, [sources, briandVersion, rating, note, targetMessageId, targetTraceId, failure, sections, feedbackMeta]);
-
-  const toggleSection = (key: keyof FeedbackIncludedSections) => {
-    setSections(prev => ({ ...prev, [key]: !prev[key] }));
-  };
+  }, [sources, briandVersion, rating, note, targetMessageId, targetTraceId, failure, attachDiagnostics, feedbackMeta]);
 
   const tooLarge = (assembled?.bytes ?? 0) > MAX_UPLOAD_BYTES;
-  const nearLimit = (assembled?.bytes ?? 0) > WARN_UPLOAD_BYTES;
 
   const downloadJson = () => {
     if (!assembled) return;
-    const blob = new Blob([assembled.json], { type: 'application/json' });
-    const url = URL.createObjectURL(blob);
+    const url = URL.createObjectURL(new Blob([assembled.json], { type: 'application/json' }));
     const link = document.createElement('a');
     link.href = url;
     const slug = conversationKey.replace(/[^a-zA-Z0-9_-]/g, '').slice(0, 12) || 'bundle';
@@ -163,7 +143,7 @@ export default function FeedbackDialog({
         ...(targetTraceId ? { targetTraceId } : {}),
         rating,
         ...(note.trim() ? { note: note.trim().slice(0, 4000) } : {}),
-        includedSections: sections,
+        includedSections: assembled.bundle.includedSections,
         summary: assembled.bundle.summary,
         bundleDigest: digest,
         bytes: response.bytes ?? assembled.bytes,
@@ -183,7 +163,7 @@ export default function FeedbackDialog({
     return (
       <Modal
         title="Feedback sent"
-        description="A receipt has been saved to your Enbox DWN and the selected debug bundle was shared with Briand."
+        description="A receipt has been saved to your Enbox DWN and your feedback was shared with Briand."
         onClose={onClose}
       >
         <div className="feedback-receipt" role="status">
@@ -216,8 +196,8 @@ export default function FeedbackDialog({
       title={failure ? 'Report an issue' : 'Share conversation & traces'}
       description={
         failure
-          ? 'Share this failure, its status, and execution traces with Briand, along with any optional notes.'
-          : 'Help improve Briand by sharing this conversation and its DWN execution traces, or download a local JSON copy.'
+          ? 'Share this failure and diagnostics with Briand, along with any optional notes.'
+          : 'Help improve Briand with a note and optional diagnostics, or download a local JSON copy.'
       }
       onClose={onClose}
     >
@@ -285,71 +265,29 @@ export default function FeedbackDialog({
         />
 
         <div className="feedback-sections">
-          <div className="feedback-sections-head">
-            <span>Included from your Enbox DWN</span>
-            <span className="feedback-size">{loadingBundle ? 'Measuring…' : formatBytes(assembled?.bytes ?? 0)}</span>
-          </div>
-
           <label className="feedback-check">
-            <input type="checkbox" checked={sections.messages} onChange={() => toggleSection('messages')} />
-            <span>Conversation &amp; messages</span>
-            <small>{summary ? `${summary.messageCount} messages` : '—'}</small>
-          </label>
-          <label className="feedback-check">
-            <input type="checkbox" checked={sections.traces} onChange={() => toggleSection('traces')} />
-            <span>Execution &amp; thinking traces</span>
-            <small>{summary ? `${summary.traceCount} traces · ${summary.jobCount} jobs` : '—'}</small>
-          </label>
-          <label className="feedback-check">
-            <input type="checkbox" checked={sections.apps} onChange={() => toggleSection('apps')} />
-            <span>Related personal apps &amp; source versions</span>
-            <small>{summary ? `${summary.appCount} apps · ${summary.appVersionCount} versions` : '—'}</small>
-          </label>
-          <label className="feedback-check">
-            <input
-              type="checkbox"
-              checked={sections.memoriesAndReceipts}
-              onChange={() => toggleSection('memoriesAndReceipts')}
-            />
-            <span>Recalled memories, reviews &amp; save receipts</span>
+            <input type="checkbox" checked={attachDiagnostics} onChange={e => setAttachDiagnostics(e.target.checked)} />
+            <span>Attach diagnostics</span>
             <small>
-              {summary
-                ? `${summary.memoryCount} memories · ${summary.reviewCount} reviews · ${summary.receiptCount} receipts`
-                : '—'}
+              {loadingBundle
+                ? 'Measuring…'
+                : attachDiagnostics && summary && assembled
+                  ? `${formatBytes(assembled.bytes)} · ${summary.messageCount} messages · ${summary.traceCount} traces`
+                  : 'Note only'}
             </small>
           </label>
         </div>
 
         <p className="feedback-privacy">
-          Selected sections leave your encrypted Enbox DWN and are stored encrypted on Briand for debugging. Raw
-          uploaded file binaries are never included.
+          When attached, conversation messages, execution traces, related apps, and receipts are sent encrypted to
+          Briand for debugging. Raw file binaries are never included.
         </p>
 
-        {nearLimit && (
+        {tooLarge && (
           <div className="feedback-warn" role="alert">
             <ShieldAlert size={16} />
-            <span>
-              {tooLarge
-                ? 'This bundle exceeds the 10 MB upload limit. Uncheck app source versions or download JSON locally.'
-                : 'This bundle is close to the 10 MB upload limit. You can uncheck app source versions to shrink it.'}
-            </span>
+            <span>This bundle exceeds the 10 MB upload limit. Turn off diagnostics or download JSON locally.</span>
           </div>
-        )}
-
-        {assembled && (
-          <details
-            className="settings-details feedback-preview"
-            open={previewOpen}
-            onToggle={e => setPreviewOpen((e.currentTarget as HTMLDetailsElement).open)}
-          >
-            <summary>Inspect JSON bundle ({formatBytes(assembled.bytes)})</summary>
-            <pre>
-              {assembled.json.slice(0, 64_000)}
-              {assembled.json.length > 64_000
-                ? '\n… (truncated in preview; full bundle included on Send/Download)'
-                : ''}
-            </pre>
-          </details>
         )}
 
         {error && (

@@ -6,10 +6,9 @@ import { join } from 'node:path';
 import test from 'node:test';
 import { findModule, moduleFingerprintSource } from '@briand/shared/module-directory';
 import { protocolPaths } from '@briand/shared/record-schema';
-import type { AppBuildPackage, AppRuntimeCheck } from '@briand/shared/app-artifacts';
+import type { AppBuildPackage } from '@briand/shared/app-artifacts';
 import { MicroAppArtifactStore, MicroAppBuildError } from './microapp-artifacts.js';
 import { appPathCapabilities, appPlanningMessages } from './microapp-planning.js';
-import { validateVerificationCheckDates } from './microapps/index.js';
 import { generateResult, inferenceResult, untilJob } from './test-support/background-workspace-harness.js';
 import { createMicroAppTestEnv } from './test-support/microapp-test-harness.js';
 
@@ -19,114 +18,7 @@ const EVENTS_URI = EVENTS_BUNDLE.definition.module;
 const PLACES_URI = PLACES_BUNDLE.definition.module;
 const fp = (bundle: typeof EVENTS_BUNDLE) => createHash('sha256').update(moduleFingerprintSource(bundle)).digest('hex');
 
-test('Finding 1: floating Sample data preview dock never blocks bottom-right Save buttons, and real app overlays report pointer interception diagnostics', async () => {
-  const dir = await mkdtemp(join(tmpdir(), 'briand-harden-f1-'));
-  try {
-    const store = new MicroAppArtifactStore({
-      rootDir: join(dir, 'artifacts'),
-      useBwrap: false,
-      capturePreviews: true,
-    });
-    const futureDate = new Date(Date.now() + 5 * 86_400_000).toISOString().slice(0, 10);
-    const check: AppRuntimeCheck = {
-      id: 'save-bottom-right',
-      description: 'Open drawer and click bottom-right Save event button.',
-      expectedOperation: 'create',
-      expectedModule: EVENTS_URI,
-      expectedPath: 'event',
-      steps: [
-        { action: 'click', target: 'Add event', role: 'button' },
-        { action: 'fill', target: 'Title', value: 'Roofline Summit' },
-        { action: 'fill', target: 'Date', value: futureDate },
-        { action: 'click', target: 'Save event', role: 'button' },
-      ],
-      expect: [{ kind: 'text_visible', text: 'Roofline Summit' }, { kind: 'no_alert_error' }],
-    };
-
-    const basePkg = (extraOverlayJsx: string): AppBuildPackage => ({
-      manifest: {
-        schemaVersion: 1,
-        appId: 'app-harden-dock-test',
-        name: 'Dock Test Agenda',
-        description: 'Tests bottom-right drawer button clearance.',
-        runtimeVersion: 1,
-        bindings: [
-          { module: EVENTS_URI, fingerprint: fp(EVENTS_BUNDLE), paths: ['event'], permissions: ['read', 'write'] },
-        ],
-        dataSources: [],
-      },
-      modules: [{ ...EVENTS_BUNDLE, paths: protocolPaths(EVENTS_BUNDLE) }],
-      requireWalletUi: true,
-      requiredWrites: [{ module: EVENTS_URI, path: 'event', operation: 'create' }],
-      verificationChecks: [check],
-      source: {
-        tsx: `
-          import React, { useState } from 'react';
-          import { useEnboxConnection, useFeature, useStore } from '@enbox/react';
-          import { AppStore } from './runtime';
-          export default function App() {
-            const conn = useEnboxConnection();
-            const app = useFeature(AppStore);
-            const eventsCol = app.collection('${EVENTS_URI}', 'event');
-            const { records } = useStore(eventsCol);
-            const [open, setOpen] = useState(false);
-            const [title, setTitle] = useState('');
-            const [date, setDate] = useState('');
-            if (!conn.isConnected) return <main><button onClick={() => void conn.connect()}>Connect</button></main>;
-            const submit = async (e: React.FormEvent) => {
-              e.preventDefault();
-              await eventsCol.create.run({ title, startsOn: date, state: 'confirmed' });
-              setOpen(false);
-            };
-            return (
-              <main>
-                <h1>Dock Test Agenda</h1>
-                <button type="button" onClick={() => setOpen(true)}>Add event</button>
-                <ul>{records.map(r => <li key={r.record.id}>{String(r.value.title)}</li>)}</ul>
-                {open ? (
-                  <div role="dialog" className="drawer">
-                    <form onSubmit={submit}>
-                      <label>Title<input value={title} onChange={e => setTitle(e.target.value)} required /></label>
-                      <label>Date<input type="date" value={date} onChange={e => setDate(e.target.value)} required /></label>
-                      <button type="submit" className="bottom-right-save">Save event</button>
-                    </form>
-                    ${extraOverlayJsx}
-                  </div>
-                ) : null}
-              </main>
-            );
-          }
-        `,
-        css: `
-          main { padding: 20px; font-family: system-ui; }
-          .drawer { position: fixed; inset: 0; background: #fff; z-index: 20; padding: 20px; }
-          .bottom-right-save { position: fixed; right: 14px; bottom: 14px; padding: 10px 16px; }
-          .broken-overlay { position: fixed; inset: 0; z-index: 99; background: rgba(0,0,0,0.05); }
-        `,
-      },
-    });
-
-    // 1a. Button placed directly at right:14px; bottom:14px passes cleanly because #runtime-dock dodges & stays clear.
-    const okArtifact = await store.build(basePkg(''));
-    assert.equal(okArtifact.verification?.status, 'verified');
-    assert.deepEqual(okArtifact.verification?.passedCheckIds, ['save-bottom-right']);
-
-    // 1b. When the app's OWN broken overlay intercepts clicks, diagnostics report the real obscuring element (not just generic Timeout).
-    await assert.rejects(
-      () => store.build(basePkg('<div className="broken-overlay" aria-hidden="true">Overlay</div>')),
-      (err: unknown) => {
-        assert.ok(err instanceof MicroAppBuildError);
-        assert.equal(err.code, 'APP_RUNTIME_INVALID');
-        assert.match(err.message, /intercepts pointer events|broken-overlay/i);
-        return true;
-      },
-    );
-  } finally {
-    await rm(dir, { recursive: true, force: true });
-  }
-});
-
-test('Finding 2: sample event fixtures are strictly upcoming and stale past dates in planner verificationChecks are rejected', async () => {
+test('Finding 2: sample event fixtures are strictly upcoming and planner messages include currentDate and demoDateWindow', async () => {
   const dir = await mkdtemp(join(tmpdir(), 'briand-harden-f2-'));
   try {
     const store = new MicroAppArtifactStore({
@@ -181,70 +73,6 @@ test('Finding 2: sample event fixtures are strictly upcoming and stale past date
     };
     assert.equal(lastPayload.currentDate, '2026-12-18');
     assert.deepEqual(lastPayload.demoDateWindow, { start: '2026-12-20', end: '2027-01-01' });
-
-    // Stale date guard rejects 2025-06-18 in an upcoming agenda check
-    const staleIssues = validateVerificationCheckDates(
-      [
-        {
-          id: 'create-event',
-          description: 'Add a new event from the agenda',
-          expectedOperation: 'create',
-          expectedModule: EVENTS_URI,
-          expectedPath: 'event',
-          steps: [{ action: 'fill', target: 'Date', value: '2025-06-18' }],
-          expect: [{ kind: 'no_alert_error' }],
-        },
-      ],
-      {
-        todayIso: '2026-12-18',
-        userText: 'Build an upcoming event agenda',
-        workflowText: 'Upcoming agenda showing future events',
-        modules: [EVENTS_URI],
-      },
-    );
-    assert.equal(staleIssues.length, 1);
-    assert.match(staleIssues[0]!, /2025-06-18.*2026-12-18/);
-
-    // Future date passes cleanly
-    const futureIssues = validateVerificationCheckDates(
-      [
-        {
-          id: 'create-event',
-          description: 'Add a new event from the agenda',
-          expectedOperation: 'create',
-          expectedModule: EVENTS_URI,
-          expectedPath: 'event',
-          steps: [{ action: 'fill', target: 'Date', value: '2026-12-23' }],
-          expect: [{ kind: 'no_alert_error' }],
-        },
-      ],
-      {
-        todayIso: '2026-12-18',
-        userText: 'Build an upcoming event agenda',
-        workflowText: 'Upcoming agenda showing future events',
-        modules: [EVENTS_URI],
-      },
-    );
-    assert.deepEqual(futureIssues, []);
-
-    // Explicit historical user request for 2025 is NOT falsely rejected
-    const explicitPastIssues = validateVerificationCheckDates(
-      [
-        {
-          id: 'log-2025',
-          description: 'Add a 2025 archive entry',
-          steps: [{ action: 'fill', target: 'Date', value: '2025-06-18' }],
-          expect: [{ kind: 'no_alert_error' }],
-        },
-      ],
-      {
-        todayIso: '2026-12-18',
-        userText: 'Import and review my 2025 travel log',
-        workflowText: 'Historical archive',
-        modules: [PLACES_URI],
-      },
-    );
-    assert.deepEqual(explicitPastIssues, []);
   } finally {
     await rm(dir, { recursive: true, force: true });
   }
@@ -535,37 +363,24 @@ test('Follow-up P1 #1: truncated planner responses do not exhaust semantic plann
   });
 
   const futureDate = new Date(Date.now() + 6 * 86_400_000).toISOString().slice(0, 10);
-  const makePlan = (eventDate: string) =>
+  const makePlan = (valid: boolean) =>
     JSON.stringify({
       name: 'Venue Agenda',
       description: 'Tracks upcoming venue events.',
       workflow: {
-        outcome: 'Browse upcoming events and add new ones',
-        interactions: [
-          {
-            description: 'Add a new upcoming event',
-            uses: [
-              { module: EVENTS_URI, path: 'event', operation: 'read' },
-              { module: EVENTS_URI, path: 'event', operation: 'create' },
-            ],
-          },
-        ],
+        outcome: valid ? 'Browse upcoming events and add new ones' : '',
+        interactions: valid
+          ? [
+              {
+                description: 'Add a new upcoming event',
+                uses: [
+                  { module: EVENTS_URI, path: 'event', operation: 'read' },
+                  { module: EVENTS_URI, path: 'event', operation: 'create' },
+                ],
+              },
+            ]
+          : [],
       },
-      verificationChecks: [
-        {
-          id: 'create-event',
-          description: 'Add a new upcoming event',
-          expectedOperation: 'create',
-          expectedModule: EVENTS_URI,
-          expectedPath: 'event',
-          steps: [
-            { action: 'fill', target: 'Title', value: 'Jazz Night' },
-            { action: 'fill', target: 'Date', value: eventDate },
-            { action: 'click', target: 'Save event', role: 'button' },
-          ],
-          expect: [{ kind: 'text_visible', text: 'Jazz Night' }, { kind: 'no_alert_error' }],
-        },
-      ],
       dataSources: [],
     });
 
@@ -586,7 +401,7 @@ test('Follow-up P1 #1: truncated planner responses do not exhaust semantic plann
     css: 'main { padding: 16px; }',
   });
 
-  // Scenario A: 2 truncated planner responses (finishReason='length') + 1 stale date ('2025-06-18') + 1 fixed date -> succeeds without exhausting!
+  // Scenario A: 2 truncated planner responses (finishReason='length') + 1 invalid workflow + 1 valid plan -> succeeds without exhausting!
   let mode: 'replay-truncated' | 'exhaust-then-retry' = 'replay-truncated';
   let planCall = 0;
   const inference: any = {
@@ -602,24 +417,24 @@ test('Follow-up P1 #1: truncated planner responses do not exhaust semantic plann
           });
         }
         if (planCall === 3) {
-          return inferenceResult(makePlan('2025-06-18'), {
+          return inferenceResult(makePlan(false), {
             model: 'p',
             usage: { promptTokens: 100, completionTokens: 500, totalTokens: 600 },
           });
         }
-        return inferenceResult(makePlan(futureDate), {
+        return inferenceResult(makePlan(true), {
           model: 'p',
           usage: { promptTokens: 100, completionTokens: 500, totalTokens: 600 },
         });
       }
-      // Scenario B: first 3 calls return stale date (exhausting planning); on retry, call 4 fails once and call 5 succeeds!
+      // Scenario B: first 3 calls return invalid workflow (exhausting planning); on retry, call 4 fails once and call 5 succeeds!
       if (planCall <= 4) {
-        return inferenceResult(makePlan('2025-06-18'), {
+        return inferenceResult(makePlan(false), {
           model: 'p',
           usage: { promptTokens: 100, completionTokens: 500, totalTokens: 600 },
         });
       }
-      return inferenceResult(makePlan(futureDate), {
+      return inferenceResult(makePlan(true), {
         model: 'p',
         usage: { promptTokens: 100, completionTokens: 500, totalTokens: 600 },
       });
@@ -671,21 +486,6 @@ test('Follow-up P1 #2: #runtime-dock renders a collapsible corner status pill on
       capturePreviews: true,
     });
     const futureDate = new Date(Date.now() + 5 * 86_400_000).toISOString().slice(0, 10);
-    const check: AppRuntimeCheck = {
-      id: 'crowded-drawer-save',
-      description: 'Open full-edge drawer and click bottom-right Save event cleanly.',
-      expectedOperation: 'create',
-      expectedModule: EVENTS_URI,
-      expectedPath: 'event',
-      steps: [
-        { action: 'click', target: 'Add event', role: 'button' },
-        { action: 'fill', target: 'Title', value: 'Dock Pill Summit' },
-        { action: 'fill', target: 'Date', value: futureDate },
-        { action: 'click', target: 'Save event', role: 'button' },
-      ],
-      expect: [{ kind: 'text_visible', text: 'Dock Pill Summit' }, { kind: 'no_alert_error' }],
-    };
-
     const pkg: AppBuildPackage = {
       manifest: {
         schemaVersion: 1,
@@ -701,7 +501,6 @@ test('Follow-up P1 #2: #runtime-dock renders a collapsible corner status pill on
       modules: [{ ...EVENTS_BUNDLE, paths: protocolPaths(EVENTS_BUNDLE) }],
       requireWalletUi: true,
       requiredWrites: [{ module: EVENTS_URI, path: 'event', operation: 'create' }],
-      verificationChecks: [check],
       source: {
         tsx: `
           import React, { useState } from 'react';
@@ -754,7 +553,6 @@ test('Follow-up P1 #2: #runtime-dock renders a collapsible corner status pill on
 
     const built = await store.build(pkg);
     assert.equal(built.verification?.status, 'verified');
-    assert.deepEqual(built.verification?.passedCheckIds, ['crowded-drawer-save']);
 
     const { chromium } = await import('playwright-core');
     const { createServer } = await import('node:http');
@@ -817,108 +615,6 @@ test('Follow-up P1 #2: #runtime-dock renders a collapsible corner status pill on
   } finally {
     await rm(dir, { recursive: true, force: true });
   }
-});
-
-test('Follow-up P2 #4: validateVerificationCheckDates allows past expense tracking and historical logs while still guarding upcoming views', () => {
-  const TX_URI = 'https://enbox.id/modules/transactions/v1';
-
-  // Past expense tracking without mentioning any year in the prompt MUST pass!
-  assert.deepEqual(
-    validateVerificationCheckDates(
-      [
-        {
-          id: 'log-grocery-expense',
-          description: 'Record a grocery expense from last month',
-          expectedOperation: 'create',
-          expectedModule: TX_URI,
-          expectedPath: 'transaction',
-          steps: [
-            { action: 'fill', target: 'Merchant', value: 'Fresh Market' },
-            { action: 'fill', target: 'Date', value: '2025-11-12' },
-          ],
-          expect: [{ kind: 'text_visible', text: 'Fresh Market' }],
-        },
-      ],
-      {
-        todayIso: '2026-12-18',
-        userText: 'Build a personal expense tracker',
-        workflowText: 'Track spending and categorize expenses by date',
-        modules: [TX_URI],
-      },
-    ),
-    [],
-  );
-
-  // Mixed dashboard (events + transactions): past transaction check allowed, stale upcoming event check rejected!
-  assert.deepEqual(
-    validateVerificationCheckDates(
-      [
-        {
-          id: 'add-transaction',
-          description: 'Add a lunch receipt',
-          expectedOperation: 'create',
-          expectedModule: TX_URI,
-          expectedPath: 'transaction',
-          steps: [{ action: 'fill', target: 'Date', value: '2025-10-05' }],
-          expect: [{ kind: 'text_visible', text: 'Lunch' }],
-        },
-      ],
-      {
-        todayIso: '2026-12-18',
-        userText: 'Build a personal life dashboard',
-        workflowText: 'Manage events and track spending',
-        modules: [EVENTS_URI, TX_URI],
-      },
-    ),
-    [],
-  );
-
-  // Historical concert archive on events/v1 MUST allow past dates!
-  assert.deepEqual(
-    validateVerificationCheckDates(
-      [
-        {
-          id: 'log-concert',
-          description: 'Log a concert I attended',
-          expectedOperation: 'create',
-          expectedModule: EVENTS_URI,
-          expectedPath: 'event',
-          steps: [{ action: 'fill', target: 'Date', value: '2024-08-10' }],
-          expect: [{ kind: 'text_visible', text: 'Red Rocks' }],
-        },
-      ],
-      {
-        todayIso: '2026-12-18',
-        userText: 'Keep a history of past concerts I attended',
-        workflowText: 'Past concert archive',
-        modules: [EVENTS_URI],
-      },
-    ),
-    [],
-  );
-
-  // Upcoming agenda with a stale 2025 date MUST still be rejected!
-  const upcomingIssues = validateVerificationCheckDates(
-    [
-      {
-        id: 'create-upcoming-event',
-        description: 'Add a venue event',
-        expectedOperation: 'create',
-        expectedModule: EVENTS_URI,
-        expectedPath: 'event',
-        steps: [{ action: 'fill', target: 'Date', value: '2025-06-18' }],
-        expect: [{ kind: 'text_visible', text: 'Jazz Night' }],
-      },
-    ],
-    {
-      todayIso: '2026-12-18',
-      userText: 'Build a venue agenda',
-      workflowText: 'Browse upcoming events by venue',
-      modules: [EVENTS_URI, PLACES_URI],
-    },
-  );
-  assert.equal(upcomingIssues.length, 1);
-  assert.match(upcomingIssues[0]!, /2025-06-18/);
 });
 
 test('Follow-up P2 #5: exhausted infrastructure retries mark persisted app failed (not building), and manual retry reuses state.source', async () => {
@@ -1039,10 +735,6 @@ test('Follow-up P2 #6: pinned fixtureDate keeps versionId and fixtures.json iden
                 { id: 'desktop-overview', completed: true },
                 { id: 'mobile-overview', completed: true },
               ],
-              requestedCheckIds: [],
-              executedCheckIds: [],
-              passedCheckIds: [],
-              failedChecks: [],
               timedOut: false,
             },
           },

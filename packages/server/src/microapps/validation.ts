@@ -1,4 +1,3 @@
-import type { AppRuntimeCheck } from '@briand/shared/app-artifacts';
 import type { AppJobContext } from '@briand/shared/background-jobs';
 import { detectCredentialLeak } from '@briand/shared/memory';
 import { type AppBuildInput, type AppRevisionAccess, MAX_APP_REQUEST_LENGTH } from '@briand/shared/personal-apps';
@@ -8,11 +7,6 @@ import { JobExecutionError } from '../background-job-runner.js';
 export const appIdPattern = /^[a-z0-9][a-z0-9-]{8,79}$/;
 const versionIdPattern = /^v-[a-f0-9]{40}$/;
 
-const UPCOMING_VIEW_RE =
-  /\b(?:upcoming|future|agenda|itinerary|countdown|due\s+soon|scheduled\s+ahead|this\s+week|this\s+month|next\s+\d+)\b/i;
-const UPCOMING_MODULE_RE = /\/(?:events|reminders|trips)\//i;
-const HISTORICAL_WORKFLOW_RE =
-  /\b(?:past|history|historical|archive|archived|retrospective|log|logged|expense|expenses|spending|receipt|receipts|transaction|transactions|journal|diary|audit|completed|paid)\b/i;
 const REVISION_ACCESS_MODES = new Set<AppRevisionAccess>(['keep', 'allow-added', 'automatic', 'read-only']);
 
 /** The source a generation returned: two fenced blocks (tsx, then css), or the JSON object
@@ -44,53 +38,6 @@ export function parseAppSource(content: string): { tsx: string; css: string } | 
   return source.tsx && source.tsx.length <= 128_000 && source.css.length <= 60_000 ? source : undefined;
 }
 
-/** Rejects stale past dates in planner verificationChecks ONLY for upcoming-oriented views/modules
- * where a created record is expected to appear visibly, never rejecting legitimate historical
- * workflows (such as past expense tracking, journals, or archives). */
-export function validateVerificationCheckDates(
-  checks: readonly AppRuntimeCheck[],
-  context: {
-    todayIso: string;
-    userText: string;
-    workflowText: string;
-    modules: readonly string[];
-  },
-): string[] {
-  const todayMs = Date.parse(`${context.todayIso}T00:00:00Z`);
-  if (!Number.isFinite(todayMs)) return [];
-  const suggestedDate = new Date(todayMs + 5 * 86_400_000).toISOString().slice(0, 10);
-  const workflowIsUpcoming = UPCOMING_VIEW_RE.test(context.workflowText);
-  const workflowIsHistorical =
-    HISTORICAL_WORKFLOW_RE.test(context.workflowText) || HISTORICAL_WORKFLOW_RE.test(context.userText);
-  const issues: string[] = [];
-  for (const check of checks) {
-    const checkIsHistorical = HISTORICAL_WORKFLOW_RE.test(check.description);
-    if (checkIsHistorical) continue;
-    const targetModuleIsUpcoming = check.expectedModule
-      ? UPCOMING_MODULE_RE.test(check.expectedModule)
-      : context.modules.length > 0 && context.modules.every(uri => UPCOMING_MODULE_RE.test(uri));
-    const checkIsUpcoming =
-      UPCOMING_VIEW_RE.test(check.description) ||
-      workflowIsUpcoming ||
-      (!workflowIsHistorical && targetModuleIsUpcoming);
-    if (!checkIsUpcoming) continue;
-    for (const step of check.steps) {
-      if (step.action !== 'fill') continue;
-      const m = /^(\d{4}-\d{2}-\d{2})(?:$|T|\s)/.exec(step.value.trim());
-      if (!m) continue;
-      const dateStr = m[1]!;
-      const yearStr = dateStr.slice(0, 4);
-      const valMs = Date.parse(`${dateStr}T00:00:00Z`);
-      if (!Number.isFinite(valMs) || valMs >= todayMs) continue;
-      if (context.userText.includes(dateStr) || context.userText.includes(yearStr)) continue;
-      issues.push(
-        `Verification check "${check.id}" fills past date "${step.value}" (today is ${context.todayIso}). Use a near-future date after ${context.todayIso} (for example "${suggestedDate}") so upcoming views display the created record.`,
-      );
-    }
-  }
-  return issues;
-}
-
 function appContext(value: unknown): AppJobContext | undefined {
   if (value === undefined) return;
   if (
@@ -120,10 +67,6 @@ export function validateAppPublish(value: unknown) {
   ) {
     throw new JobExecutionError('INVALID_PUBLICATION', 'Choose an app version to publish.', false);
   }
-  const ack = value.acknowledgeUnverifiedVersionId;
-  if (ack !== undefined && (typeof ack !== 'string' || !versionIdPattern.test(ack))) {
-    throw new JobExecutionError('INVALID_PUBLICATION', 'Invalid review confirmation version.', false);
-  }
   let expectedPublishedVersion: string | null | undefined;
   if (value.expectedPublishedVersion !== undefined) {
     if (value.expectedPublishedVersion === null || value.expectedPublishedVersion === '') {
@@ -140,7 +83,6 @@ export function validateAppPublish(value: unknown) {
   return {
     appId: value.appId,
     versionId: value.versionId,
-    ...(ack ? { acknowledgeUnverifiedVersionId: ack } : {}),
     ...(expectedPublishedVersion !== undefined ? { expectedPublishedVersion } : {}),
     ...(value.context ? { context: appContext(value.context) } : {}),
   };

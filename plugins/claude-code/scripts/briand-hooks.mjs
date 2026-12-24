@@ -49,7 +49,7 @@ export { stripInjectedMemoryContext };
 const DEFAULT_MCP_URL = 'https://api.briand.app/mcp';
 const DEFAULT_LOGIN_SCOPES = 'memory:read memory:propose offline_access';
 const EXPECTED_SCOPES = ['memory:read', 'memory:propose', 'offline_access'];
-const PROTOCOL_VERSION = '2026-07-28';
+const PROTOCOL_VERSION = '2025-11-25';
 const USER_AGENT = 'briand-hooks/1.0.0';
 const MAX_STDIN_BYTES = 65_536;
 const MAX_INJECTED_CONTEXT_CHARS = 9_500;
@@ -950,8 +950,6 @@ async function callRemoteMcpTool(auth, authPath, toolName, toolArgs, signal, sta
         Accept: 'application/json',
         'User-Agent': USER_AGENT,
         'MCP-Protocol-Version': PROTOCOL_VERSION,
-        'Mcp-Method': 'tools/call',
-        'Mcp-Name': toolName,
       },
       body: JSON.stringify({
         jsonrpc: '2.0',
@@ -960,11 +958,6 @@ async function callRemoteMcpTool(auth, authPath, toolName, toolArgs, signal, sta
         params: {
           name: toolName,
           arguments: toolArgs,
-          _meta: {
-            'io.modelcontextprotocol/protocolVersion': PROTOCOL_VERSION,
-            'io.modelcontextprotocol/clientCapabilities': {},
-            'io.modelcontextprotocol/clientInfo': { name: 'briand-hooks', version: '1.0.0' },
-          },
         },
       }),
     });

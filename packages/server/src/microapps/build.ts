@@ -53,11 +53,7 @@ function createBuildTraceWriter(
     traceWritten = true;
     const planningAttempts = state.planningAttempts ?? [];
     const codeAttempts = state.codeAttempts ?? [];
-    const totalUsage = sumUsage([
-      ...planningAttempts.map(a => a.usage),
-      ...codeAttempts.map(a => a.usage),
-      ...codeAttempts.map(a => a.visualQa?.usage),
-    ]);
+    const totalUsage = sumUsage([...planningAttempts.map(a => a.usage), ...codeAttempts.map(a => a.usage)]);
     const trace: AppBuildTrace = {
       schemaVersion: 1,
       traceId: context.lease.job.id,
@@ -88,7 +84,7 @@ function createBuildTraceWriter(
 
 function applyCheckpointResets(state: BuildCheckpoint, input: AppBuildInput & { request: string }): void {
   state.fixtureDate ??= new Date().toISOString().slice(0, 10);
-  // The owner retried a build that ran out of fixes: reset the flawed plan, verificationChecks,
+  // The owner retried a build that ran out of fixes: reset the flawed plan
   // and prior candidate so retry replans cleanly with context on what failed instead of looping.
   if (state.exhausted || (!state.manifest && (state.planningFailures ?? 0) >= 3)) {
     const priorIssue = (state.repairDiagnostics ?? state.planningDiagnostics)?.trim().slice(0, 800);
@@ -99,8 +95,8 @@ function applyCheckpointResets(state: BuildCheckpoint, input: AppBuildInput & { 
       resetStarted: true,
       clearExhausted: true,
       planningDiagnostics: priorIssue
-        ? `The previous build attempt exhausted repairs and failed. Produce a fresh, simpler, fully verifiable plan and verificationChecks (using near-future dates after ${todayIso} for upcoming views) that avoid this failure: ${priorIssue}`
-        : `The previous build attempt exhausted repairs and failed. Produce a fresh, simpler, fully verifiable plan and verificationChecks (using near-future dates after ${todayIso} for upcoming views).`,
+        ? `The previous build attempt exhausted repairs and failed. Produce a fresh, simpler, fully verifiable plan that avoids this failure: ${priorIssue}`
+        : 'The previous build attempt exhausted repairs and failed. Produce a fresh, simpler, fully verifiable plan.',
     });
   }
   if ((input.clarifications?.length ?? 0) > (state.answersSeen ?? 0)) {
@@ -284,20 +280,16 @@ async function buildOutcomeWithReleaseGate(
   app: PersonalApp,
   artifact: AppArtifact,
   finalVerification: AppVerificationSummary | undefined,
-  expectedCheckIds: readonly string[],
 ): Promise<JobOutcome> {
   const { input, buildModels, context } = ctx;
   // Unified affirmative release gate: automatic publication requires a complete verified
-  // report matching all mandatory views and expected check IDs (or explicitly disabled
-  // preview capture with zero planned checks in local non-preview environments).
-  const verificationComplete = hasCompleteAppVerification(finalVerification, expectedCheckIds, {
+  // report matching all mandatory views (or explicitly disabled preview capture in local environments).
+  const verificationComplete = hasCompleteAppVerification(finalVerification, {
     requireWalletUi: true,
   });
-  const explicitlySkippedNoChecks = finalVerification?.status === 'skipped' && expectedCheckIds.length === 0;
-  const publicationHeld = input.publish === true && finalVerification?.status === 'workflow_unverified';
-  const canAutoPublish =
-    input.publish === true && !publicationHeld && (verificationComplete || explicitlySkippedNoChecks);
-  const publicationState: AppPublicationState = publicationHeld ? 'held' : canAutoPublish ? 'pending' : 'not_requested';
+  const explicitlySkipped = finalVerification?.status === 'skipped';
+  const canAutoPublish = input.publish === true && (verificationComplete || explicitlySkipped);
+  const publicationState: AppPublicationState = canAutoPublish ? 'pending' : 'not_requested';
   await ctx.writeBuildTrace('completed', { versionId: artifact.versionId });
   return {
     result: {
@@ -655,26 +647,23 @@ export async function runAppBuild(
         ensureFilesModuleBundle(ctx.modules, ctx.directory);
       }
       const initial = await ensureAppStartedRecord(store, ctx, createdAt);
-      const expectedCheckIds = (state.verificationChecks ?? []).map(check => check.id);
-      const artifact = await runCodegenAndVerifyPhase(ctx, expectedCheckIds);
+      const artifact = await runCodegenAndVerifyPhase(ctx);
       const finalVerification = state.artifact?.verification ?? artifact.verification ?? state.verification;
       state.verification = finalVerification;
       state.artifact = {
         versionId: artifact.versionId,
         digest: artifact.digest,
-        requestedCheckIds: expectedCheckIds,
         ...(finalVerification ? { verification: finalVerification } : {}),
       };
       state.readyAt ??= new Date().toISOString();
       persistCheckpoint('saving_app');
       note('built', {
         repairs: state.sourceRepairs ?? 0,
-        visualRepairs: state.visualRepairs ?? 0,
         formatRepairs: state.formatRepairs ?? 0,
         verificationStatus: finalVerification?.status ?? 'legacy',
       });
       const app = await persistBuiltVersionAndApp(store, ctx, artifact, initial, finalVerification, createdAt);
-      return buildOutcomeWithReleaseGate(ctx, app, artifact, finalVerification, expectedCheckIds);
+      return buildOutcomeWithReleaseGate(ctx, app, artifact, finalVerification);
     } catch (error) {
       return handleBuildCatchError(store, owner, state, context, persistCheckpoint, writeBuildTrace, error);
     }

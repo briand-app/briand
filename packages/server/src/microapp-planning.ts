@@ -312,7 +312,7 @@ export function detectAppPromptCapabilities(input: {
     MAP_INTENT_RE.test(input.previousApp?.description ?? '');
   const mapDiagnostic = Boolean(
     input.repairDiagnostics &&
-      /\[(?:EMPTY_MAP|COLLAPSED_MAP|VISUAL_MAP)\]|leaflet|cartocdn|arcgis|photon|geocod/i.test(input.repairDiagnostics),
+      /\[(?:EMPTY_MAP|COLLAPSED_MAP)\]|leaflet|cartocdn|arcgis|photon|geocod/i.test(input.repairDiagnostics),
   );
   const needsMaps =
     MAP_INTENT_RE.test(textParts) ||

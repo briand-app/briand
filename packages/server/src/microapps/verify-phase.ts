@@ -1,5 +1,4 @@
 import {
-  sameCheckIdSet,
   sanitizeAppVerificationSummary,
   type AppArtifact,
   type AppVerificationSummary,
@@ -21,10 +20,7 @@ export interface VerifiedCandidate {
   source: { tsx: string; css: string };
 }
 
-export async function loadCheckpointedArtifact(
-  ctx: BuildRuntimeContext,
-  expectedCheckIds: readonly string[],
-): Promise<AppArtifact | undefined> {
+export async function loadCheckpointedArtifact(ctx: BuildRuntimeContext): Promise<AppArtifact | undefined> {
   if (!ctx.state.artifact) return undefined;
   const loaded = await ctx.workspace.coordinator.appArtifact(
     ctx.owner,
@@ -35,13 +31,7 @@ export async function loadCheckpointedArtifact(
     loaded.appId === ctx.state.appId &&
     loaded.versionId === ctx.state.artifact.versionId &&
     loaded.digest === ctx.state.artifact.digest;
-  const checkpointChecksMatch =
-    ctx.state.artifact.requestedCheckIds !== undefined
-      ? sameCheckIdSet(ctx.state.artifact.requestedCheckIds, expectedCheckIds)
-      : expectedCheckIds.length === 0;
-  if (!identityMatches || !checkpointChecksMatch) return undefined;
-  // Never allow a narrower structural-only disk artifact to overwrite a checkpointed
-  // workflow_unverified (or otherwise bound) verification verdict upon retry/restart!
+  if (!identityMatches) return undefined;
   const boundVerification = ctx.state.artifact.verification ?? ctx.state.verification ?? loaded.verification;
   return {
     ...loaded,
@@ -49,76 +39,21 @@ export async function loadCheckpointedArtifact(
   };
 }
 
-export async function fallbackToVerified(
+export function restorePreviousArtifact(
   ctx: BuildRuntimeContext,
-  lastVerified: VerifiedCandidate | undefined,
-  reason: string,
-): Promise<AppArtifact | undefined> {
-  if (lastVerified) {
-    ctx.state.source = lastVerified.source;
-    ctx.state.verification = lastVerified.artifact.verification ?? ctx.state.lastVerified?.verification;
-    ctx.state.repairSource = undefined;
-    ctx.state.repairDiagnostics = undefined;
-    ctx.note('visual_repair_fallback', { reason, source: 'memory' });
-    return lastVerified.artifact;
-  }
-  if (!ctx.state.lastVerified) return undefined;
-  const saved = ctx.state.lastVerified;
-  try {
-    const recovered = await ctx.workspace.coordinator.appArtifact(
-      ctx.owner,
-      { operation: 'read', appId: ctx.state.appId, versionId: saved.versionId },
-      ctx.context.signal,
-    );
-    if (recovered.digest === saved.digest) {
-      const restoredVerification = saved.verification ?? recovered.verification;
-      const restoredArtifact: AppArtifact = {
-        ...recovered,
-        ...(restoredVerification ? { verification: restoredVerification } : {}),
-      };
-      ctx.state.source = saved.source;
-      ctx.state.verification = restoredArtifact.verification;
-      ctx.state.repairSource = undefined;
-      ctx.state.repairDiagnostics = undefined;
-      ctx.note('visual_repair_fallback', { reason, source: 'checkpoint' });
-      return restoredArtifact;
-    }
-  } catch {
-    // Fall through if the ephemeral artifact directory was evicted before recovery.
-  }
-  try {
-    const requiredWritesForFallback = extractRequiredWrites(ctx.state.workflow);
-    const rebuilt = await ctx.workspace.coordinator.appArtifact(
-      ctx.owner,
-      {
-        operation: 'build',
-        package: {
-          manifest: portableManifest(ctx.state.manifest!),
-          modules: ctx.modules,
-          source: saved.source,
-          requireWalletUi: true,
-          fixtureDate: ctx.state.fixtureDate,
-          ...(requiredWritesForFallback?.length ? { requiredWrites: requiredWritesForFallback } : {}),
-          ...(ctx.state.verificationChecks?.length ? { verificationChecks: ctx.state.verificationChecks } : {}),
-        },
-      },
-      ctx.context.signal,
-    );
-    ctx.state.source = saved.source;
-    ctx.state.verification = rebuilt.verification ?? saved.verification;
-    ctx.state.repairSource = undefined;
-    ctx.state.repairDiagnostics = undefined;
-    ctx.note('visual_repair_fallback', { reason, source: 'rebuilt_checkpoint' });
-    return rebuilt;
-  } catch {
-    return undefined;
-  }
+  previousArtifact: VerifiedCandidate | undefined,
+): AppArtifact | undefined {
+  if (!previousArtifact) return undefined;
+  ctx.state.source = previousArtifact.source;
+  ctx.state.verification = previousArtifact.artifact.verification;
+  ctx.state.repairSource = undefined;
+  ctx.state.repairDiagnostics = undefined;
+  ctx.state.nextRepairKind = undefined;
+  ctx.state.lastCodeTruncated = false;
+  return previousArtifact.artifact;
 }
 
-export async function buildAndVerifyArtifact(
-  ctx: BuildRuntimeContext,
-  expectedCheckIds: readonly string[],
-): Promise<AppArtifact> {
+export async function buildAndVerifyArtifact(ctx: BuildRuntimeContext): Promise<AppArtifact> {
   ctx.step('checking_app');
   const requiredWrites = extractRequiredWrites(ctx.state.workflow);
   const buildPkg = {
@@ -128,7 +63,6 @@ export async function buildAndVerifyArtifact(
     requireWalletUi: true,
     fixtureDate: ctx.state.fixtureDate,
     ...(requiredWrites?.length ? { requiredWrites } : {}),
-    ...(ctx.state.verificationChecks?.length ? { verificationChecks: ctx.state.verificationChecks } : {}),
   };
   for (let verifyAttempt = 1; ; verifyAttempt++) {
     try {
@@ -157,10 +91,10 @@ export async function buildAndVerifyArtifact(
         }
         throw verifyErr;
       }
-      const builtVerification = assertArtifactVerification(built.verification, expectedCheckIds, {
+      const builtVerification = assertArtifactVerification(built.verification, {
         requireWalletUi: true,
         allowSkipped: true,
-        rejectFailedStatus: false,
+        rejectFailedStatus: true,
         sourceLabel: 'App',
       });
       return { ...built, verification: builtVerification };
@@ -193,7 +127,6 @@ export async function buildAndVerifyArtifact(
 function handleVerificationInfraFailure(
   ctx: BuildRuntimeContext,
   error: unknown,
-  expectedCheckIds: readonly string[],
   pendingCodeAttempt?: AppCodeAttemptTrace,
 ): never {
   const buildCode = (error as { code?: string }).code;
@@ -203,10 +136,6 @@ function handleVerificationInfraFailure(
     status: 'unavailable',
     structuralPassed: false,
     requiredViews: [],
-    requestedCheckIds: [...expectedCheckIds],
-    executedCheckIds: [],
-    passedCheckIds: [],
-    failedChecks: [],
     timedOut: infraCode === 'APP_VERIFICATION_TIMEOUT' || infraCode === 'WORKER_TIMEOUT',
     infrastructureError: {
       code: infraCode,
@@ -234,84 +163,29 @@ function handleVerificationInfraFailure(
   );
 }
 
-async function tryWorkflowUnverifiedFallback(
-  ctx: BuildRuntimeContext,
-  errorVerification: AppVerificationSummary,
-  expectedCheckIds: readonly string[],
-): Promise<AppArtifact | undefined> {
-  if (!ctx.state.source) return undefined;
-  const requiredWrites = extractRequiredWrites(ctx.state.workflow);
-  try {
-    const structuralArtifact = await ctx.workspace.coordinator.appArtifact(
-      ctx.owner,
-      {
-        operation: 'build',
-        package: {
-          manifest: portableManifest(ctx.state.manifest!),
-          modules: ctx.modules,
-          source: ctx.state.source,
-          requireWalletUi: true,
-          fixtureDate: ctx.state.fixtureDate,
-          ...(requiredWrites?.length ? { requiredWrites } : {}),
-        },
-      },
-      ctx.context.signal,
-    );
-    const structuralViews = structuralArtifact.verification?.requiredViews?.length
-      ? structuralArtifact.verification.requiredViews
-      : errorVerification.requiredViews;
-    const heldVerification: AppVerificationSummary = {
-      ...(structuralArtifact.verification ?? {
-        status: 'workflow_unverified',
-        structuralPassed: true,
-        requiredViews: structuralViews,
-        requestedCheckIds: [],
-        executedCheckIds: [],
-        passedCheckIds: [],
-        failedChecks: [],
-        timedOut: false,
-      }),
-      status: 'workflow_unverified',
-      structuralPassed: true,
-      requiredViews: structuralViews,
-      requestedCheckIds: errorVerification.requestedCheckIds,
-      executedCheckIds: errorVerification.executedCheckIds,
-      passedCheckIds: errorVerification.passedCheckIds,
-      failedChecks: errorVerification.failedChecks,
-      timedOut: false,
-    };
-    ctx.state.verification = heldVerification;
-    ctx.note('workflow_unverified_preview', {
-      repairs: ctx.state.sourceRepairs ?? 0,
-      unverifiedChecks: errorVerification.failedChecks.length,
-    });
-    return {
-      ...structuralArtifact,
-      verification: heldVerification,
-    };
-  } catch (fallbackError) {
-    // Preserve infrastructure/timeout failures during structural fallback instead of
-    // misclassifying them as source exhaustion or spending source repairs.
-    if (ctx.context.signal.aborted) throw fallbackError;
-    if (isInfraBuildFailure(fallbackError)) {
-      handleVerificationInfraFailure(ctx, fallbackError, expectedCheckIds);
-    }
-    // Fall through to standard build failure if structural verification itself fails.
-    return undefined;
-  }
-}
-
 export async function handleBuildCheckFailure(
   ctx: BuildRuntimeContext,
   error: unknown,
-  expectedCheckIds: readonly string[],
   pendingCodeAttempt: AppCodeAttemptTrace | undefined,
-  lastVerified: VerifiedCandidate | undefined,
+  previousArtifact: VerifiedCandidate | undefined,
 ): Promise<{ status: 'fallback'; artifact: AppArtifact } | { status: 'repair'; errors: string }> {
   const buildCode = (error as { code?: string }).code;
   const errorVerification = sanitizeAppVerificationSummary((error as { verification?: unknown }).verification);
   if (isInfraBuildFailure(error)) {
-    handleVerificationInfraFailure(ctx, error, expectedCheckIds, pendingCodeAttempt);
+    if (previousArtifact && !ctx.context.signal.aborted) {
+      const infraCode = typeof buildCode === 'string' && buildCode ? buildCode : 'APP_BUILDER_UNAVAILABLE';
+      if (pendingCodeAttempt) {
+        pendingCodeAttempt.buildCheck = {
+          ok: false,
+          code: infraCode,
+          diagnostics: error instanceof Error ? error.message.slice(0, 4000) : 'Verification interrupted.',
+        };
+        ctx.state.codeAttempts!.push(pendingCodeAttempt);
+      }
+      const restored = restorePreviousArtifact(ctx, previousArtifact);
+      if (restored) return { status: 'fallback', artifact: restored };
+    }
+    handleVerificationInfraFailure(ctx, error, pendingCodeAttempt);
   }
   if (buildCode !== 'APP_BUILD_INVALID' && buildCode !== 'APP_EXTERNAL_CSS' && buildCode !== 'APP_RUNTIME_INVALID') {
     if (pendingCodeAttempt) {
@@ -323,6 +197,10 @@ export async function handleBuildCheckFailure(
       ctx.state.codeAttempts!.push(pendingCodeAttempt);
     }
     if (buildCode === 'APP_ARTIFACT_TOO_LARGE') {
+      if (previousArtifact && !ctx.context.signal.aborted) {
+        const restored = restorePreviousArtifact(ctx, previousArtifact);
+        if (restored) return { status: 'fallback', artifact: restored };
+      }
       throw new JobExecutionError(
         'APP_ARTIFACT_TOO_LARGE',
         error instanceof Error && error.message ? error.message : 'App artifact exceeds the 16 MiB hosting limit.',
@@ -336,36 +214,16 @@ export async function handleBuildCheckFailure(
     pendingCodeAttempt.buildCheck = { ok: false, code: buildCode, diagnostics: errors };
     ctx.state.codeAttempts!.push(pendingCodeAttempt);
   }
-  // Which checks failed, never the source: enough to see patterns in the service log.
   const repairKind =
     buildCode === 'APP_EXTERNAL_CSS' ? 'styles' : buildCode === 'APP_RUNTIME_INVALID' ? 'runtime' : 'source';
   ctx.note('repair', {
     kind: repairKind,
     attempt: sourceRepairCount(ctx.state) + 1,
     problems: (errors.match(/App\.tsx line \d+:|^\d+\.\s+\[[A-Z_]+\]/gm) ?? []).length,
-    ...(errorVerification?.failedChecks?.length
-      ? { checkKinds: [...new Set(errorVerification.failedChecks.map(c => c.kind))] }
-      : {}),
   });
   if (sourceRepairCount(ctx.state) >= MAX_SOURCE_REPAIRS) {
-    const restored = await fallbackToVerified(ctx, lastVerified, buildCode);
+    const restored = restorePreviousArtifact(ctx, previousArtifact);
     if (restored) return { status: 'fallback', artifact: restored };
-    // Release rule row 2: ONLY when compilation + all required structural views passed
-    // AND every workflow check failure is strictly an unresolved planner target (`target_not_found`),
-    // keep a structural-only preview marked `workflow_unverified` and HOLD automatic publication.
-    // Concrete validation, runtime, schema, or assertion failures (e.g. broken Save) never qualify.
-    const isPlannerTargetOnly =
-      buildCode === 'APP_RUNTIME_INVALID' &&
-      Boolean(ctx.state.verificationChecks?.length) &&
-      errorVerification?.status === 'workflow_unverified' &&
-      errorVerification.structuralPassed === true &&
-      !errorVerification.timedOut &&
-      errorVerification.failedChecks.length > 0 &&
-      errorVerification.failedChecks.every(check => check.kind === 'target_not_found');
-    if (isPlannerTargetOnly && errorVerification) {
-      const heldArtifact = await tryWorkflowUnverifiedFallback(ctx, errorVerification, expectedCheckIds);
-      if (heldArtifact) return { status: 'fallback', artifact: heldArtifact };
-    }
     if (errorVerification) ctx.state.verification = errorVerification;
     ctx.state.exhausted = true;
     ctx.state.repairDiagnostics = errors;

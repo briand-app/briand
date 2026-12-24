@@ -44,8 +44,6 @@ function collectDisplayTokensFromObject(obj: Record<string, unknown>, out: Set<s
       if (DISPLAY_FIELD_KEYS.has(key) && isUsableDisplayToken(value)) {
         const clean = value.replace(/\s+/g, ' ').trim();
         out.add(clean);
-        // For comma-separated locations (e.g. "Downtown Arts District, 200 E Flagler St, Miami, FL"),
-        // also accept the leading venue/place name when displayed without the street suffix.
         const commaIdx = clean.indexOf(',');
         if (commaIdx >= 3) {
           const lead = clean.slice(0, commaIdx).trim();
@@ -77,23 +75,8 @@ export function extractFixtureDisplayTokens(fixturesObj: unknown): { tokens: str
   return { tokens: [...tokens], recordCount };
 }
 
-export interface DemoWriteLogEntry {
-  operation: 'create' | 'update' | 'delete';
-  module: string;
-  path: string;
-  recordId?: string;
-  data: Record<string, unknown>;
-}
-
 export interface WorkspaceSnapshot {
   text: string;
-  fingerprint: string;
-  visibleAlerts: string[];
-  invalidFormControls: string[];
-  capturedInvalidEvents: string[];
-  demoWriteCount: number;
-  demoWriteLog: DemoWriteLogEntry[];
-  visibleMaps: number;
   nonCollapsedMaps: number;
   collapsedMaps: Array<{ width: number; height: number }>;
   markerCount: number;
@@ -131,9 +114,6 @@ export async function collectWorkspaceSnapshot(
       const visibleRoot = app && !app.hidden ? app : allowWelcome && welcome && !welcome.hidden ? welcome : null;
 
       const textParts: string[] = [];
-      const stateParts: string[] = [];
-      const visibleAlerts: string[] = [];
-      const invalidFormControls: string[] = [];
       let blank = true;
       let hasVisibleButton = false;
 
@@ -155,78 +135,19 @@ export async function collectWorkspaceSnapshot(
           }
         }
 
-        for (const el of Array.from(
-          visibleRoot.querySelectorAll<HTMLElement>('[aria-label], [title], input, textarea, select'),
-        )) {
+        for (const el of Array.from(visibleRoot.querySelectorAll<HTMLElement>('[aria-label], [title]'))) {
           if (el.closest('#runtime-dock') || el.closest('[hidden]')) continue;
           const style = getComputedStyle(el);
           if (style.display === 'none' || style.visibility === 'hidden' || style.opacity === '0') continue;
           const rect = el.getBoundingClientRect();
           if (rect.width <= 0 || rect.height <= 0) continue;
-
           const aria = el.getAttribute('aria-label');
           if (aria) textParts.push(aria);
           const title = el.getAttribute('title');
           if (title) textParts.push(title);
-          if (el instanceof HTMLInputElement || el instanceof HTMLTextAreaElement || el instanceof HTMLSelectElement) {
-            if (el.validity && !el.validity.valid) {
-              const label = aria || el.name || el.getAttribute('placeholder') || el.tagName.toLowerCase();
-              const msg = el.validationMessage || 'invalid value';
-              if (invalidFormControls.length < 6) {
-                invalidFormControls.push(`${label}: ${msg.slice(0, 120)}`);
-              }
-            }
-          }
-          if (el instanceof HTMLInputElement || el instanceof HTMLTextAreaElement) {
-            if (el.value) stateParts.push(`val:${el.value.slice(0, 48)}`);
-            if (el instanceof HTMLInputElement && (el.type === 'checkbox' || el.type === 'radio')) {
-              stateParts.push(`${el.name || el.id || 'chk'}:${el.checked ? '1' : '0'}`);
-            }
-          } else if (el instanceof HTMLSelectElement) {
-            stateParts.push(`sel:${el.value}`);
-          }
-        }
-
-        for (const ctrl of Array.from(
-          visibleRoot.querySelectorAll<HTMLElement>(
-            '[aria-selected], [aria-pressed], [aria-checked], [aria-expanded], dialog[open], [role="dialog"], form',
-          ),
-        )) {
-          if (ctrl.closest('#runtime-dock') || ctrl.closest('[hidden]')) continue;
-          const style = getComputedStyle(ctrl);
-          if (style.display === 'none' || style.visibility === 'hidden' || style.opacity === '0') continue;
-          const rect = ctrl.getBoundingClientRect();
-          if (rect.width <= 0 || rect.height <= 0) continue;
-
-          const tag = ctrl.tagName.toLowerCase();
-          const role = ctrl.getAttribute('role') || tag;
-          const label = (ctrl.getAttribute('aria-label') || ctrl.textContent || '')
-            .replace(/\s+/g, ' ')
-            .trim()
-            .slice(0, 32);
-          const flags = [
-            ctrl.getAttribute('aria-selected'),
-            ctrl.getAttribute('aria-pressed'),
-            ctrl.getAttribute('aria-checked'),
-            ctrl.getAttribute('aria-expanded'),
-          ]
-            .filter(Boolean)
-            .join(',');
-          stateParts.push(`${role}:${label}:${flags}`);
-        }
-
-        for (const alertEl of Array.from(visibleRoot.querySelectorAll<HTMLElement>('[role="alert"]'))) {
-          if (alertEl.closest('#runtime-dock') || alertEl.closest('[hidden]')) continue;
-          const style = getComputedStyle(alertEl);
-          if (style.display === 'none' || style.visibility === 'hidden' || style.opacity === '0') continue;
-          const rect = alertEl.getBoundingClientRect();
-          if (rect.width <= 0 || rect.height <= 0) continue;
-          const msg = (alertEl.innerText || alertEl.textContent || '').replace(/\s+/g, ' ').trim().slice(0, 300);
-          if (msg) visibleAlerts.push(msg);
         }
       }
 
-      let visibleMaps = 0;
       let nonCollapsedMaps = 0;
       let markerCount = 0;
       const collapsedMaps: Array<{ width: number; height: number }> = [];
@@ -234,7 +155,6 @@ export async function collectWorkspaceSnapshot(
         if (mapEl.closest('[hidden]')) continue;
         const style = getComputedStyle(mapEl);
         if (style.display === 'none' || style.visibility === 'hidden') continue;
-        visibleMaps += 1;
         const rect = mapEl.getBoundingClientRect();
         if (rect.width >= 80 && rect.height >= 80) {
           nonCollapsedMaps += 1;
@@ -246,45 +166,11 @@ export async function collectWorkspaceSnapshot(
         }
       }
 
-      const demoWritesRaw = Number(document.documentElement.dataset.briandDemoWrites || '0');
-      const demoWriteCount = Number.isFinite(demoWritesRaw) ? demoWritesRaw : 0;
-      let demoWriteLog: DemoWriteLogEntry[] = [];
-      try {
-        const parsed = JSON.parse(document.documentElement.dataset.briandDemoWriteLog || '[]');
-        if (Array.isArray(parsed)) {
-          demoWriteLog = parsed.filter((item): item is DemoWriteLogEntry =>
-            Boolean(
-              item &&
-                typeof item === 'object' &&
-                (item.operation === 'create' || item.operation === 'update' || item.operation === 'delete') &&
-                typeof item.module === 'string' &&
-                typeof item.path === 'string' &&
-                item.data &&
-                typeof item.data === 'object',
-            ),
-          );
-        }
-      } catch {
-        demoWriteLog = [];
-      }
-      const rawInvalid = (window as unknown as { __briandInvalidEvents?: unknown }).__briandInvalidEvents;
-      const capturedInvalidEvents = Array.isArray(rawInvalid)
-        ? rawInvalid.filter((entry): entry is string => typeof entry === 'string').slice(0, 6)
-        : [];
       const scrollWidth = Math.round(document.documentElement.scrollWidth);
       const innerWidth = Math.round(window.innerWidth);
       const mobileOverflowPx = checkOverflow ? Math.max(0, scrollWidth - innerWidth) : 0;
-      const text = textParts.join(' ').replace(/\s+/g, ' ').trim();
-      const fingerprint = `${text} || states:${stateParts.join('|')} || maps:${nonCollapsedMaps}:${markerCount}`;
       return {
-        text,
-        fingerprint,
-        visibleAlerts,
-        invalidFormControls,
-        capturedInvalidEvents,
-        demoWriteCount,
-        demoWriteLog,
-        visibleMaps,
+        text: textParts.join(' ').replace(/\s+/g, ' ').trim(),
         nonCollapsedMaps,
         collapsedMaps,
         markerCount,
@@ -298,52 +184,6 @@ export async function collectWorkspaceSnapshot(
     },
     { checkOverflow: Boolean(options.checkMobileOverflow), allowWelcome: Boolean(options.allowWelcome) },
   );
-}
-
-export async function installFormInvalidTracker(page: Page): Promise<void> {
-  await page.evaluate(() => {
-    const win = window as unknown as {
-      __briandInvalidEvents?: string[];
-      __briandInvalidListenerInstalled?: boolean;
-    };
-    win.__briandInvalidEvents = [];
-    if (!win.__briandInvalidListenerInstalled) {
-      win.__briandInvalidListenerInstalled = true;
-      document.addEventListener(
-        'invalid',
-        event => {
-          const target = event.target;
-          if (
-            !(
-              target instanceof HTMLInputElement ||
-              target instanceof HTMLTextAreaElement ||
-              target instanceof HTMLSelectElement
-            )
-          ) {
-            return;
-          }
-          if (target.closest('#runtime-dock')) return;
-          const label =
-            target.getAttribute('aria-label') ||
-            target.name ||
-            target.getAttribute('placeholder') ||
-            target.tagName.toLowerCase();
-          const msg = target.validationMessage || 'invalid value';
-          const list = win.__briandInvalidEvents ?? (win.__briandInvalidEvents = []);
-          if (list.length < 6) list.push(`${label}: ${msg.slice(0, 120)}`);
-        },
-        true,
-      );
-    }
-  });
-}
-
-export async function clearCapturedInvalidEvents(page: Page): Promise<void> {
-  await page
-    .evaluate(() => {
-      (window as unknown as { __briandInvalidEvents?: string[] }).__briandInvalidEvents = [];
-    })
-    .catch(() => {});
 }
 
 export function isPlaywrightTimeoutError(error: unknown): boolean {

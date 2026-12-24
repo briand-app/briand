@@ -1,6 +1,5 @@
 import { test, expect } from '@playwright/test';
 import { APPS_PROTOCOL_URI } from '@briand/shared/workspace-protocol';
-import { mockEnclaveClientModule } from './background-api-mock';
 import {
   appModules,
   appRequirements,
@@ -8,7 +7,6 @@ import {
   date,
   mockWorkspace,
   navigation,
-  nextStep,
   STOCKS_PROTOCOL_URI,
   tasks,
   watchlist,
@@ -37,9 +35,7 @@ test('data, apps and background activity replace worker setup and preserve modul
   await creator(page).getByRole('checkbox', { name: watchlist.label, exact: true }).check();
   await expect(creator(page).getByRole('checkbox', { name: watchlist.label, exact: true })).toBeChecked();
   expect(mock.jobs).toHaveLength(0);
-  await nextStep(creator(page));
   await expect(creator(page).getByLabel(appRequirements)).toBeEmpty();
-  await nextStep(creator(page));
   await creator(page).getByRole('button', { name: 'Build app', exact: true }).click();
   await expect(page.getByRole('article', { name: 'App build' })).toContainText('Building your app');
   const submittedBuild = mock.requests.find(request => request.body?.kind === 'apps.build')!.body.input;
@@ -55,15 +51,13 @@ test('a child collection offers to add its parent before requesting wallet acces
   await page.getByRole('button', { name: 'Create app', exact: true }).click();
   const form = creator(page);
   await form.getByRole('checkbox', { name: 'Warranties', exact: true }).check();
-  await expect(form.getByRole('button', { name: 'Continue', exact: true })).toBeDisabled();
+  await expect(form.getByRole('button', { name: 'Build app', exact: true })).toBeDisabled();
   await expect(form.getByRole('checkbox', { name: 'Belongings', exact: true })).not.toBeChecked();
   expect(
     mock.requests.some(request => request.path === '/__dwn-test/wallet/connect' && request.body.modules.length),
   ).toBe(false);
   await form.getByRole('button', { name: 'Add Belongings', exact: true }).click();
   await expect(form.getByRole('checkbox', { name: 'Belongings', exact: true })).toBeChecked();
-  await nextStep(form);
-  await nextStep(form);
   await form.getByRole('button', { name: 'Build app', exact: true }).click();
   await expect(page.getByRole('article', { name: 'App build' })).toBeVisible();
   const expected = appModules
@@ -89,7 +83,6 @@ test('the initial wallet connection automatically supplies worker access without
   page,
 }) => {
   const mock = await mockWorkspace(page, { connected: false });
-  await mockEnclaveClientModule(page);
   let ready = false,
     transfers = 0;
   await page.route('**/api/background/session*', route => {
@@ -189,29 +182,6 @@ test('Data shows watchlists by name and loads each one’s stocks when it is ope
   }
 });
 
-test('the module structure is folded away, then explains each record type, its fields and sharing in plain words', async ({
-  page,
-}) => {
-  await mockWorkspace(page);
-  await page.goto('/?view=data&module=stock-watchlists');
-  const structure = page.getByRole('region', { name: 'How Stock Watchlists is organised' });
-  await expect(page.getByText('Module structure', { exact: true })).toBeVisible();
-  await expect(structure).toBeHidden();
-  await page.getByText('Module structure', { exact: true }).click();
-  await expect(structure.getByRole('button', { name: /^Watchlist 2 fields · holds stocks/ })).toBeVisible();
-  await structure.getByRole('button', { name: /^Stock/ }).click();
-  await expect(structure.getByText('Symbol', { exact: true })).toBeVisible();
-  await expect(structure.getByText('Target price', { exact: true })).toBeVisible();
-  await expect(structure.getByText('Amount and currency', { exact: true })).toBeVisible();
-  await expect(structure.getByText('Watching', { exact: true })).toBeVisible();
-  await expect(structure.getByText(/can also have notes, source, labels/)).toBeVisible();
-  await expect(structure.getByRole('button', { name: /^Note/ })).toBeVisible();
-  await expect(structure.getByText('Share a watchlist as')).toBeVisible();
-  await expect(structure.locator('.module-sharing-roles .pill')).toHaveText(['Editor', 'Viewer']);
-  await expect(structure.locator('pre')).toBeHidden();
-  await expect(page.getByText(/instrument/i)).toHaveCount(0);
-});
-
 test('Data reads a composed collection from its selected parent module', async ({ page }) => {
   await mockWorkspace(page);
   const reads: string[] = [];
@@ -284,10 +254,8 @@ test('collections are grouped by category, and platform modules are never offere
   await page.goto('/?view=apps');
   await page.getByRole('button', { name: 'Create app', exact: true }).click();
   const form = creator(page);
-  const food = form.getByRole('region', { name: 'Food and shopping' });
-  await food.getByRole('button', { name: 'Add all Food and shopping' }).click();
-  await expect(food.getByRole('checkbox', { name: 'Pantry', exact: true })).toBeChecked();
-  await expect(food.getByRole('checkbox', { name: 'Recipes', exact: true })).toBeChecked();
+  await form.getByRole('checkbox', { name: 'Pantry', exact: true }).check();
+  await form.getByRole('checkbox', { name: 'Recipes', exact: true }).check();
   await expect(form.getByRole('button', { name: 'Selected (2)' })).toBeVisible();
 });
 
@@ -356,10 +324,23 @@ test('Data tab shows installed and workspace-accessible collections in your Enbo
   expect(connectCalls[0].sort()).toEqual([bookmarks.protocol, contacts.protocol].sort());
 });
 
-test('lazy Local Search stays unindexed at login and automatically refreshes after insert, update, and delete while closed', async ({
+test('in-memory Search filters loaded memories and conversations without trace scans or IndexedDB', async ({
   page,
 }) => {
   const mock = await mockWorkspace(page);
+  mock.records.conversation.push({
+    id: 'conv-search-1',
+    title: 'Weekend bike route',
+    createdAt: date,
+    updatedAt: date,
+  });
+  mock.records.message.push({
+    id: 'msg-bike-detail',
+    conversationId: 'conv-search-1',
+    role: 'user',
+    content: 'Remember to pack the titanium tire levers for Marin headlands.',
+    createdAt: date,
+  });
   mock.records.memory.push(
     {
       id: 'mem-cobalt',
@@ -383,79 +364,163 @@ test('lazy Local Search stays unindexed at login and automatically refreshes aft
     },
   );
 
-  // 1. Login on Chat view stays lazy: Local Search does not scan trace/feedback records eagerly.
   await page.goto('/');
   await expect(page.getByRole('heading', { name: 'Hi, I’m Briand.' })).toBeVisible();
-  const countSearchScans = () =>
-    mock.requests.filter(request => request.method === 'GET' && request.path === '/__dwn-test/records/trace').length;
-  expect(countSearchScans()).toBe(0);
 
-  // 2. First visit to Search triggers the initial lazy scan and indexes both memories.
   await navigation(page);
   await page.getByRole('button', { name: 'Search', exact: true }).click();
   const searchInput = page.getByRole('searchbox', { name: 'Search', exact: true });
   await searchInput.fill('Cobalt');
   await expect(page.locator('.search-results')).toContainText('Cobalt bicycle');
-  await expect(page.locator('.search-results')).not.toContainText('Cobalt umbrella');
-  const scansAfterFirstOpen = countSearchScans();
-  expect(scansAfterFirstOpen).toBeGreaterThan(0);
+  await expect(page.locator('.search-results')).not.toContainText('Crimson kettle');
 
-  // 3. Unmount Search by navigating to Memory; edit, insert, and delete memories while Search is closed.
-  await page.route('**/__dwn-test/memories/*', route => {
-    if (route.request().method() === 'DELETE') {
-      const id = decodeURIComponent(new URL(route.request().url()).pathname.split('/').pop() ?? '');
-      const idx = mock.records.memory.findIndex(item => item.id === id);
-      if (idx >= 0) mock.records.memory.splice(idx, 1);
-      return route.fulfill({ json: { ok: true } });
-    }
-    return route.fallback();
-  });
-  await navigation(page);
-  await page.getByRole('button', { name: 'Memory', exact: true }).click();
-  await expect(page.getByText('Cobalt bicycle')).toBeVisible();
+  await searchInput.fill('Weekend bike');
+  await expect(page.locator('.search-results')).toContainText('Weekend bike route');
 
-  await page.evaluate(async () => {
-    const wallet = (window as any).__briandWalletFixture;
-    const owner = wallet.getSnapshot().did;
-    await wallet.updateDurable('memory', 'mem-cobalt', { content: 'Cobalt umbrella' }, owner);
-    await wallet.createDurable(
-      'memory',
-      {
-        content: 'Indigo lantern',
-        category: 'fact',
-        kind: 'fact',
-        status: 'confirmed',
-        originClass: 'user',
-        createdAt: '2026-11-15T00:00:00Z',
-        updatedAt: '2026-11-15T00:00:00Z',
-      },
-      owner,
-    );
-    await wallet.forgetMemory('mem-crimson');
-  });
+  await searchInput.fill('titanium tire levers');
+  await expect(page.locator('.search-results')).toContainText('Marin headlands');
 
-  // 4. Reopen Search without pressing Refresh index: dirty state triggers automatic refresh.
-  await navigation(page);
-  await page.getByRole('button', { name: 'Search', exact: true }).click();
-  const reopenedInput = page.getByRole('searchbox', { name: 'Search', exact: true });
-  await reopenedInput.fill('Cobalt');
-  await expect(page.locator('.search-results')).toContainText('Cobalt umbrella');
-  await expect(page.locator('.search-results')).not.toContainText('Cobalt bicycle');
-
-  await reopenedInput.fill('Indigo');
-  await expect(page.locator('.search-results')).toContainText('Indigo lantern');
-
-  await reopenedInput.fill('Crimson');
+  await searchInput.fill('nonexistent-xyz');
   await expect(page.locator('.search-results')).toContainText('No matches');
-  const scansAfterDirtyReopen = countSearchScans();
-  expect(scansAfterDirtyReopen).toBeGreaterThan(scansAfterFirstOpen);
 
-  // 5. Navigating away and back with no intervening edits does not rescan unnecessarily.
-  await navigation(page);
-  await page.getByRole('button', { name: 'Memory', exact: true }).click();
-  await navigation(page);
-  await page.getByRole('button', { name: 'Search', exact: true }).click();
-  await page.getByRole('searchbox', { name: 'Search', exact: true }).fill('Cobalt');
-  await expect(page.locator('.search-results')).toContainText('Cobalt umbrella');
-  expect(countSearchScans()).toBe(scansAfterDirtyReopen);
+  // Zero DWN trace scans ever occur for search
+  expect(
+    mock.requests.filter(request => request.method === 'GET' && request.path === '/__dwn-test/records/trace'),
+  ).toHaveLength(0);
+
+  // Clicking Open on a message hit opens the conversation and forwards messageId
+  await searchInput.fill('titanium tire levers');
+  await page.locator('.search-result').first().getByRole('button', { name: 'Open' }).click();
+  await expect(page).toHaveURL(/conversation=conv-search-1/);
+  await expect(page).toHaveURL(/message=msg-bike-detail/);
+  await expect(page.getByText('Remember to pack the titanium tire levers for Marin headlands.')).toBeVisible();
+});
+
+test('Search keeps newest duplicate logicalId, tolerates non-string content, recovers on Retry, and refreshes on conversations-updated', async ({
+  page,
+}) => {
+  const mock = await mockWorkspace(page);
+  mock.records.conversation.push({
+    id: 'conv-dedup',
+    title: 'Trip plan',
+    createdAt: date,
+    updatedAt: date,
+  });
+  mock.records.message.push(
+    {
+      id: 'msg-bad-content',
+      conversationId: 'conv-dedup',
+      role: 'user',
+      content: { unexpected: true },
+      createdAt: '2026-11-15T00:05:00Z',
+    },
+    {
+      id: 'msg-older-copy',
+      logicalId: 'logical-trip-note',
+      conversationId: 'conv-dedup',
+      role: 'user',
+      content: 'Outdated itinerary draft alpha-old',
+      createdAt: '2026-11-15T00:01:00Z',
+    },
+    {
+      id: 'msg-newer-copy',
+      logicalId: 'logical-trip-note',
+      conversationId: 'conv-dedup',
+      role: 'user',
+      content: 'Updated itinerary beta-newest',
+      createdAt: '2026-11-15T00:02:00Z',
+    },
+  );
+
+  let failMessageList = true;
+  await page.route('**/__dwn-test/records/message', async route => {
+    if (route.request().method() === 'GET' && failMessageList) {
+      return route.fulfill({ status: 500, json: { error: 'DWN temporarily unreachable' } });
+    }
+    await route.fallback();
+  });
+
+  await page.goto('/?view=search');
+  const alert = page.getByRole('alert');
+  await expect(alert).toContainText('Couldn’t load conversation messages');
+  failMessageList = false;
+  await alert.getByRole('button', { name: 'Retry', exact: true }).click();
+  await expect(alert).toHaveCount(0);
+
+  const searchInput = page.getByRole('searchbox', { name: 'Search', exact: true });
+  await searchInput.fill('beta-newest');
+  await expect(page.locator('.search-results')).toContainText('Updated itinerary beta-newest');
+  await searchInput.fill('alpha-old');
+  await expect(page.locator('.search-results')).toContainText('No matches');
+
+  // Re-fetch when enbox:conversations-updated fires while Search stays open.
+  mock.records.message.push({
+    id: 'msg-fresh-import',
+    conversationId: 'conv-dedup',
+    role: 'assistant',
+    content: 'Imported packing checklist gamma-live',
+    createdAt: '2026-11-15T00:09:00Z',
+  });
+  await page.evaluate(() => window.dispatchEvent(new CustomEvent('enbox:conversations-updated')));
+  await searchInput.fill('gamma-live');
+  await expect(page.locator('.search-results')).toContainText('Imported packing checklist gamma-live');
+
+  // Tombstone-deleted message whose physical DWN row remains must not appear in Search while surviving messages do.
+  mock.records.message.push({
+    id: 'msg-tombstoned',
+    logicalId: 'logical-removed-prism',
+    conversationId: 'conv-dedup',
+    role: 'user',
+    content: 'Tombstoned secret delta-deleted',
+    createdAt: '2026-11-15T00:10:00Z',
+  });
+  await page.evaluate(() => {
+    (window as any).__enboxCrdtViews = { 'conv-dedup': { deletedMessageIds: ['logical-removed-prism'] } };
+    window.dispatchEvent(new CustomEvent('enbox:conversations-updated'));
+  });
+  await searchInput.fill('delta-deleted');
+  await expect(page.locator('.search-results')).toContainText('No matches');
+  await searchInput.fill('gamma-live');
+  await expect(page.locator('.search-results')).toContainText('Imported packing checklist gamma-live');
+});
+
+test('Search hides a tombstoned message after its thread was opened', async ({ page }) => {
+  const mock = await mockWorkspace(page);
+  const cid = 'conv-search-opened';
+  mock.records.conversation.push({ id: cid, title: 'Weekend bike route', createdAt: date, updatedAt: date });
+  mock.records.message.push({
+    id: 'msg-opened-1',
+    logicalId: 'logical-removed-prism',
+    conversationId: cid,
+    role: 'user',
+    content: 'Searchable removed-prism',
+    createdAt: date,
+  });
+  await page.goto('/');
+  await expect(page.getByRole('heading', { name: 'Hi, I’m Briand.' })).toBeVisible();
+  const openSearch = async () => {
+    await navigation(page);
+    await page.getByRole('button', { name: 'Search', exact: true }).click();
+  };
+  await openSearch();
+  const box = page.getByRole('searchbox', { name: 'Search', exact: true });
+  await box.fill('removed-prism');
+  await page.locator('.search-result').first().getByRole('button', { name: 'Open' }).click();
+  await expect(page.getByText('Searchable removed-prism')).toBeVisible();
+  await openSearch();
+  mock.records.message.push({
+    id: 'msg-surviving-1',
+    conversationId: cid,
+    role: 'user',
+    content: 'Searchable retained-orchid',
+    createdAt: date,
+  });
+  await page.evaluate(() => {
+    (window as any).__enboxCrdtViews = { 'conv-search-opened': { deletedMessageIds: ['logical-removed-prism'] } };
+    window.dispatchEvent(new CustomEvent('enbox:conversations-updated'));
+  });
+  await box.fill('retained-orchid');
+  await expect(page.locator('.search-results')).toContainText('Searchable retained-orchid');
+  await box.fill('removed-prism');
+  await expect(page.locator('.search-results')).not.toContainText('Searchable removed-prism');
 });

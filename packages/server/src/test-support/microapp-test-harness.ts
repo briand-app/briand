@@ -59,7 +59,6 @@ export function testInferenceModels(
     webSearch: 'c',
     appPlanning: 'p',
     appCode: 'code',
-    appVisualQa: null,
     ...overrides,
   };
 }

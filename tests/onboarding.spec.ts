@@ -366,15 +366,12 @@ test('opens the profile onboarding wizard for a newly-created placeholder profil
   await expect(wizard.getByLabel('Profile preview')).toContainText('Keen Lynx');
   await expect(wizard.getByLabel('Profile preview')).toContainText('Wallet default');
 
-  // Step 1: Identity — edit the pre-filled placeholder name
+  // Fill identity, photos, and about fields on the single-screen modal
   await wizard.getByLabel('Display name').fill('Liran');
   await expect(wizard.getByLabel('Profile preview')).not.toContainText('Wallet default');
   await wizard.getByLabel(/Real name/).fill('Liran Cohen');
   await wizard.getByLabel(/Pronouns/).fill('he/him');
   await wizard.getByLabel(/Tagline/).fill('Building on Enbox');
-  await wizard.getByRole('button', { name: 'Continue', exact: true }).click();
-
-  // Step 2: Photos
   await wizard
     .getByLabel('Choose avatar image')
     .setInputFiles({ name: 'avatar.png', mimeType: 'image/png', buffer: TINY_PNG });
@@ -383,9 +380,6 @@ test('opens the profile onboarding wizard for a newly-created placeholder profil
     .setInputFiles({ name: 'hero.png', mimeType: 'image/png', buffer: TINY_PNG });
   await expect(wizard).toContainText('avatar.png');
   await expect(wizard).toContainText('hero.png');
-  await wizard.getByRole('button', { name: 'Continue', exact: true }).click();
-
-  // Step 3: About & Links
   await wizard.getByLabel(/Bio/).fill('Designing portable user-owned apps.');
   await wizard.getByLabel(/Location/).fill('Tel Aviv');
   await wizard.getByLabel(/Website/).fill('liran.example.test');
@@ -460,8 +454,6 @@ test('skipping profile onboarding remembers dismissal and allows editing later f
   const editWizard = page.getByRole('dialog', { name: 'Edit your profile' });
   await expect(editWizard).toBeVisible();
   await editWizard.getByLabel('Display name').fill('Morgan');
-  await editWizard.getByRole('button', { name: 'Continue', exact: true }).click();
-  await editWizard.getByRole('button', { name: 'Continue', exact: true }).click();
   await editWizard.getByRole('button', { name: 'Save profile', exact: true }).click();
   await expect(editWizard).toHaveCount(0);
   expect(fixture.profileSaves[0]?.data.displayName).toBe('Morgan');
@@ -492,17 +484,12 @@ test('opens the profile onboarding wizard pre-filled with wallet placeholder nam
   await expect(wizard).toContainText('Your wallet started with the default name “Mystic Ember”');
   await expect(wizard.getByLabel('Display name')).toHaveValue('Mystic Ember');
   await expect(wizard.getByLabel('Profile preview')).toContainText('Mystic Ember');
-  await expect(wizard.getByRole('button', { name: 'Continue', exact: true })).toBeEnabled();
-
-  // Step 2 shows the wallet-generated avatar & hero already loaded
-  await wizard.getByRole('button', { name: 'Continue', exact: true }).click();
   await expect(wizard).toContainText('Default avatar from your wallet');
   await expect(wizard).toContainText('Default banner from your wallet');
   await expect(wizard.getByRole('img', { name: 'Selected avatar preview' })).toBeVisible();
   await expect(wizard.getByRole('img', { name: 'Selected hero banner preview' })).toBeVisible();
 
   // Keeping the pre-filled placeholder name and saving finishes onboarding cleanly
-  await wizard.getByRole('button', { name: 'Continue', exact: true }).click();
   await wizard.getByRole('button', { name: 'Save profile', exact: true }).click();
   await expect(wizard).toHaveCount(0);
   expect(fixture.profileSaves).toHaveLength(1);

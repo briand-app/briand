@@ -7,7 +7,6 @@ import { serviceWorkerUpdates } from '../browser-startup';
 import { browserData } from '../enbox';
 import { errorCodeOf, errorText, isConnectCancelledError } from '../error-text';
 import { resetReviewStoreState } from '../inbox/review-store';
-import { resetBrowserIndexState, restrictBrowserIndex } from '../index-data';
 import { retrySignInNow } from '../inference-auth';
 import { hasUnresolvedOnboardingHandoff } from '../mint';
 import {
@@ -281,7 +280,6 @@ export function useWorkspaceSession({ invite, data, nav, bridgeRef }: UseWorkspa
         sessionFenceRef.current++;
       }
       connectionAttemptRef.current = null;
-      resetBrowserIndexState(previous);
       clearOwnerWorkspaceStores(previous);
       resetReviewStoreState();
     } else if (browser.did && disconnectingRef.current) {
@@ -311,7 +309,6 @@ export function useWorkspaceSession({ invite, data, nav, bridgeRef }: UseWorkspa
       browser.connection === 'tenant-inactive'
     ) {
       bridgeRef.current?.onRestrictIndex();
-      void restrictBrowserIndex(owner).catch(() => {});
       return;
     }
     if (browser.phase !== 'connected') return;

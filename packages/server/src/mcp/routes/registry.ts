@@ -35,13 +35,11 @@ export interface RemoteMcpRouterOptions {
 export interface ConnectorConnectionBundle {
   mcpUrl: string;
   baseMcpUrl: string;
-  openApiUrl: string;
   claudeCodeCommand: string;
   codexCommand: string;
   openCodeCommand: string;
   claudeWebSettingsUrl: string;
   chatGptWebSettingsUrl: string;
-  claudeDesktopBundleUrl: string;
   cursorDeepLink: string;
   vscodeDeepLink: string;
 }

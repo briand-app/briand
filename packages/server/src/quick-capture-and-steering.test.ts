@@ -552,8 +552,8 @@ test('#6: MicroAppService consumes mid-flight steering during build and falls ba
       ): Promise<AppArtifact> {
         if (op.operation === 'build') {
           buildCall += 1;
-          if (buildCall === 2) {
-            // Simulate a broken steered candidate so fallbackToVerified must recover v1.
+          if (buildCall >= 2) {
+            // Simulate a broken steered candidate so restorePreviousArtifact must recover v1.
             throw Object.assign(new Error('Broken steered candidate'), { code: 'APP_BUILD_INVALID' });
           }
           return {
@@ -569,10 +569,6 @@ test('#6: MicroAppService consumes mid-flight steering during build and falls ba
                 { id: 'mobile-overview', completed: true },
                 { id: 'connect-screen', completed: true },
               ],
-              requestedCheckIds: [],
-              executedCheckIds: [],
-              passedCheckIds: [],
-              failedChecks: [],
               timedOut: false,
             },
           };
@@ -661,9 +657,148 @@ test('#6: MicroAppService consumes mid-flight steering during build and falls ba
       `v-${'1'.repeat(40)}`,
       'Must fall back cleanly to lastVerified v1',
     );
+    const savedVersions = await service.versions(OWNER, (out.result as { app: { appId: string } }).app.appId);
+    assert.equal(savedVersions.length, 1);
+    assert.ok(
+      savedVersions[0]!.source.tsx.includes('verified v1'),
+      'Persisted appVersion must contain restored verified v1 source',
+    );
   } finally {
     await runner.close();
     ledger.close();
+  }
+});
+
+test('#6b: post-verify steering restores verified v1 on APP_ARTIFACT_TOO_LARGE and infra/timeout failures', async () => {
+  for (const failure of [
+    { code: 'APP_ARTIFACT_TOO_LARGE', status: 422, message: 'Steered artifact exceeded 16 MiB' },
+    { code: 'APP_VERIFICATION_TIMEOUT', status: 504, message: 'Steered candidate timed out during verification' },
+  ]) {
+    const mem = makeInMemoryData([BRIAND_PROTOCOL_URI, WORKSPACE_PROTOCOL_URI, APPS_PROTOCOL_URI, BOOKMARKS_URI]);
+    const ledger = new BackgroundJobLedger({ path: ':memory:', secret: SECRET });
+    const runner = new BackgroundJobRunner(ledger);
+    let buildCall = 0;
+    let steerDelivered = false;
+    let genCount = 0;
+    const checkpoints: Array<{ stage: string; value: Record<string, unknown> }> = [];
+
+    const workspace = new BackgroundWorkspace(
+      {
+        jobs: ledger,
+        jobRunner: runner,
+        executeBackgroundData: mem.exec,
+        async appArtifact(_owner: string, op: { operation: string }): Promise<AppArtifact> {
+          if (op.operation === 'build') {
+            buildCall += 1;
+            if (buildCall >= 2) {
+              throw Object.assign(new Error(failure.message), { code: failure.code, status: failure.status });
+            }
+            return {
+              appId: 'app-steer-fallback',
+              versionId: `v-${'2'.repeat(40)}`,
+              digest: 'e'.repeat(64),
+              files: [],
+              verification: {
+                status: 'verified',
+                structuralPassed: true,
+                requiredViews: [
+                  { id: 'desktop-overview', completed: true },
+                  { id: 'mobile-overview', completed: true },
+                  { id: 'connect-screen', completed: true },
+                ],
+                timedOut: false,
+              },
+            };
+          }
+          return {
+            appId: 'app-steer-fallback',
+            versionId: `v-${'2'.repeat(40)}`,
+            digest: 'e'.repeat(64),
+            files: [],
+          };
+        },
+      } as unknown as CloudCoordinator,
+      {
+        inference: makeFakeInference({
+          async run() {
+            return inferenceResult(
+              JSON.stringify({
+                name: 'Bookmark Shelf',
+                description: 'Read saved bookmarks.',
+                workflow: {
+                  outcome: 'Browse saved bookmarks.',
+                  interactions: [
+                    {
+                      description: 'View bookmarks.',
+                      uses: [{ module: BOOKMARKS_URI, path: 'bookmark', operation: 'read' }],
+                    },
+                  ],
+                },
+                dataSources: [],
+              }),
+              {
+                model: 'fixture-model',
+                usage: { promptTokens: 10, completionTokens: 10, totalTokens: 20 },
+                durationMs: 5,
+                generationIds: ['gen-plan'],
+                sources: [],
+              },
+            );
+          },
+          async generate() {
+            genCount += 1;
+            return generateResult(
+              JSON.stringify({
+                tsx:
+                  genCount >= 2
+                    ? 'export default function App() { return <div>steered broken</div>; }'
+                    : 'export default function App() { return <div>verified v1</div>; }',
+                css: 'div { padding: 12px; }',
+              }),
+              { usage: { promptTokens: 10, completionTokens: 10, totalTokens: 20 }, model: 'fixture-model' },
+            );
+          },
+        }),
+      },
+    );
+    const service = new MicroAppService(workspace);
+    try {
+      ledger.enqueue({
+        ownerDid: OWNER,
+        kind: 'apps.build',
+        title: 'Build Bookmark Shelf',
+        input: { modules: [BOOKMARKS_URI], request: 'Show my bookmarks.', interactive: false, publish: false },
+        idempotencyKey: `app-steer-${failure.code}`,
+      });
+      const lease = ledger.claim(30_000, ['apps.build'])!;
+      const out = await service.build(lease.input, {
+        lease,
+        signal: new AbortController().signal,
+        assertActive() {},
+        checkpoint(stage, value) {
+          checkpoints.push({ stage, value: structuredClone(value as Record<string, unknown>) });
+          ledger.checkpoint(lease, stage, value);
+        },
+        consumeSteerings() {
+          if (buildCall === 1 && !steerDelivered) {
+            steerDelivered = true;
+            return [{ id: `st-${failure.code}`, text: 'Add heavy chart', createdAt: new Date().toISOString() }];
+          }
+          return [];
+        },
+      });
+      assert.equal(buildCall, 2, `${failure.code}: should fall back directly after steered build failure`);
+      assert.equal((out.result as { versionId: string }).versionId, `v-${'2'.repeat(40)}`, failure.code);
+      const versions = await service.versions(OWNER, (out.result as { app: { appId: string } }).app.appId);
+      assert.equal(versions.length, 1);
+      assert.ok(versions[0]!.source.tsx.includes('verified v1'), `${failure.code}: must restore verified v1 source`);
+      const savingCheckpoint = checkpoints.find(c => c.stage === 'saving_app')?.value;
+      assert.equal(savingCheckpoint?.nextRepairKind, undefined, `${failure.code}: nextRepairKind cleared`);
+      assert.equal(savingCheckpoint?.lastCodeTruncated, false, `${failure.code}: lastCodeTruncated cleared`);
+    } finally {
+      await runner.close();
+      ledger.close();
+    }
   }
 });
 

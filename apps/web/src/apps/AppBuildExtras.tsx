@@ -1,6 +1,5 @@
 import { useState } from 'react';
 import { LoaderCircle } from 'lucide-react';
-import type { AppVerificationSummary } from '@briand/shared/app-artifacts';
 import type { AppJobContext, BackgroundJob } from '@briand/shared/background-jobs';
 import type { PersonalApp } from '@briand/shared/personal-apps';
 import { steerJob } from '../background-client';
@@ -77,11 +76,6 @@ export function AppBuildModals({
   versionIsPublished,
   preview,
   onClosePreview,
-  reviewingHeldVersion,
-  onCloseHeldReview,
-  verification,
-  busy,
-  onConfirmHeldPublish,
   sharingApp,
   onCloseShare,
   editing,
@@ -98,11 +92,6 @@ export function AppBuildModals({
   versionIsPublished: boolean;
   preview: boolean;
   onClosePreview(): void;
-  reviewingHeldVersion?: string;
-  onCloseHeldReview(): void;
-  verification?: AppVerificationSummary;
-  busy: boolean;
-  onConfirmHeldPublish(versionId: string): void;
   sharingApp?: PersonalApp;
   onCloseShare(): void;
   editing: boolean;
@@ -123,45 +112,6 @@ export function AppBuildModals({
             versionIsPublished={versionIsPublished}
             layout="modal"
           />
-        </Modal>
-      )}
-      {reviewingHeldVersion && appId && version === reviewingHeldVersion && (
-        <Modal
-          workspace
-          title={`Review ${name} before publishing`}
-          subtitle="Automated workflow verification could not match a control. Inspect the sample preview before publishing this version."
-          className="app-preview-modal"
-          closeLabel="Cancel publish review"
-          closeDisabled={busy}
-          onClose={onCloseHeldReview}
-        >
-          {verification?.failedChecks.length ? (
-            <div className="app-verification-note is-warn" role="status">
-              <span className="app-verification-pill">Workflow not verified</span>
-              <span>{verification.failedChecks[0]!.summary}</span>
-            </div>
-          ) : null}
-          <AppLiveFrame
-            appId={appId}
-            versionId={version}
-            appName={name}
-            publishedUrl={url}
-            versionIsPublished={versionIsPublished}
-            layout="modal"
-          />
-          <div className="app-card-actions" style={{ marginTop: 14 }}>
-            <button type="button" className="button secondary" disabled={busy} onClick={onCloseHeldReview}>
-              Cancel
-            </button>
-            <button
-              type="button"
-              className="button primary"
-              disabled={busy}
-              onClick={() => onConfirmHeldPublish(version)}
-            >
-              Confirm &amp; publish this version
-            </button>
-          </div>
         </Modal>
       )}
       {sharingApp?.publishedUrl && <ShareAppDialog ownerDid={owner} app={sharingApp} onClose={onCloseShare} />}

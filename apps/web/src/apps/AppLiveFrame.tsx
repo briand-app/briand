@@ -17,8 +17,6 @@ export interface AppLiveFrameProps {
   /** 'split' inside chat right pane, 'modal' inside Apps/Inbox dialog. */
   layout?: 'split' | 'modal';
   onEdit?: () => void;
-  /** Disables iframe pointer events while the parent split pane is being dragged. */
-  dragging?: boolean;
 }
 
 const SANDBOX_URL = import.meta.env.VITE_APP_PREVIEW_SANDBOX_URL || 'https://preview.on.briand.app/sandbox';
@@ -94,7 +92,6 @@ export default function AppLiveFrame({
   versionIsPublished = false,
   layout = 'split',
   onEdit,
-  dragging = false,
 }: AppLiveFrameProps) {
   const safeUrl = useMemo(
     () => (versionIsPublished ? safePublishedAppUrl(publishedUrl) : undefined),
@@ -319,7 +316,7 @@ export default function AppLiveFrame({
   const showModalViewport = layout === 'modal' && view === 'live';
 
   return (
-    <div className={`app-live-frame is-${layout}${dragging ? ' is-dragging' : ''}`}>
+    <div className={`app-live-frame is-${layout}`}>
       <div className="app-live-toolbar" role="toolbar" aria-label={`${appName} preview controls`}>
         <div className="app-live-group">
           {isPublishedLive ? (

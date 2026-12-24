@@ -66,7 +66,6 @@ describe('Split-plane per-user machine isolation, zero-key Gateway and suspend/w
       assert.equal(statSync(join(dataDir, 'worker-state.sqlite')).mode & 0o777, 0o600);
       const rawEnclaveEnvelope = readFileSync(sealedEnclaveFile, 'utf8');
       assert.equal(rawEnclaveEnvelope.includes('enclavePrivateKeyJwk'), false);
-      assert.equal(rawEnclaveEnvelope.includes('coordinatorPrivateKeyJwk'), false);
     } finally {
       await coordinator.close();
       fleetLedger.close();
@@ -98,7 +97,6 @@ describe('Split-plane per-user machine isolation, zero-key Gateway and suspend/w
       assert.notEqual(machineA.machineId, machineB.machineId);
       assert.notEqual(machineA.internalUrl, machineB.internalUrl);
       assert.notEqual(machineA.enclavePublicKeyJwk?.x, machineB.enclavePublicKeyJwk?.x);
-      assert.notEqual(machineA.coordinatorPublicKeyJwk?.x, machineB.coordinatorPublicKeyJwk?.x);
 
       const localProv = coordinator.provisioner as LocalWorkerMachineProvisioner;
       assert.notEqual(localProv.getMachineDataDir(machineA.machineId), localProv.getMachineDataDir(machineB.machineId));

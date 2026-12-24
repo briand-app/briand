@@ -116,7 +116,7 @@ test('generation and repair instructions expose normal web APIs, leaflet, lucide
   assert.match(repairInstructions, /basemaps\.cartocdn\.com/);
   assert.match(repairInstructions, /forStorage=false/);
   assert.match(repairInstructions, /headless browser runtime verification/i);
-  assert.match(repairInstructions, /\[VISUAL_CONTRAST\]/);
+  assert.match(repairInstructions, /\[MISSING_DEMO_DATA\]/);
   assert.match(repairInstructions, /\bfetch\(\)/);
   assert.match(repairInstructions, /<script>/);
 

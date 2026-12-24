@@ -16,17 +16,69 @@ import {
 import type { InferenceTool } from '../../inference.js';
 import { completeDateTimes } from '../../record-repair.js';
 import { type SchemaValidationResult, validateImportedSchema } from '../../schema-validation.js';
-import { enrichIdentityDocumentSources, IDENTITY_DOCUMENT_MODULE } from '../attachments.js';
 import { parentRecordRequiredResult } from '../directory.js';
 import { captureToolWait, type ChatTurnContext, defineChatTool } from '../types.js';
-import {
-  alreadySettledResult,
-  filterSettledSaveRecords,
-  type ParentSaveInput,
-  settledCandidates,
-} from './records-write-settled.js';
 
 type CaptureDescriptor = ReturnType<typeof captureDescriptors>[number];
+type ParentSaveInput = { module: string; path: string; data: Record<string, unknown>; parentContextId?: string };
+
+function settledCandidates(state: ChatTurnContext['state']): NonNullable<CaptureInput['candidates']> {
+  return Object.values(state.saves ?? {})
+    .filter(
+      save =>
+        save.outcome && (save.outcome.result as { status?: string } | undefined)?.status !== 'parent_setup_required',
+    )
+    .flatMap(save => save.input.candidates ?? []);
+}
+
+function alreadySettledResult(state: ChatTurnContext['state'], message: string) {
+  return {
+    result: {
+      status: 'already_settled',
+      message,
+      records: Object.values(state.saves ?? {})
+        .flatMap(save => (save.outcome?.result as { records?: unknown[] } | undefined)?.records ?? [])
+        .slice(0, 100),
+    },
+  };
+}
+
+function dedupeExactSettledRecords(
+  state: ChatTurnContext['state'],
+  moduleUri: string,
+  pathName: string,
+  parentContextId: string | undefined,
+  records: Record<string, unknown>[],
+  rawUncertainFields: unknown,
+) {
+  const settled = new Set(
+    settledCandidates(state)
+      .filter(
+        c =>
+          c.operation !== 'delete' &&
+          c.module === moduleUri &&
+          c.path === pathName &&
+          (c.parentContextId ?? undefined) === (parentContextId ?? undefined),
+      )
+      .map(c => canonicalJson(c.data)),
+  );
+  if (!settled.size) return { records, rawUncertainFields };
+  const kept: Array<{ data: Record<string, unknown>; origIdx: number }> = [];
+  records.forEach((data, origIdx) => {
+    if (!settled.has(canonicalJson(data))) kept.push({ data, origIdx });
+  });
+  const indexMap = new Map(kept.map((item, newIdx) => [item.origIdx, newIdx]));
+  const remappedUncertain = Array.isArray(rawUncertainFields)
+    ? rawUncertainFields.flatMap(entry => {
+        if (!isRecord(entry)) return [];
+        const origIdx =
+          typeof entry.recordIndex === 'number' && Number.isInteger(entry.recordIndex) ? entry.recordIndex : 0;
+        const mapped = indexMap.get(origIdx);
+        return mapped === undefined ? [] : [{ ...entry, recordIndex: mapped }];
+      })
+    : rawUncertainFields;
+  return { records: kept.map(item => item.data), rawUncertainFields: remappedUncertain };
+}
 
 function formatSchemaProblems(
   errors: SchemaValidationResult['errors'],
@@ -66,7 +118,7 @@ async function loadExistingRecordsById(
   try {
     await ctx.workspace.data(ctx.owner, { operation: 'check-access', module: moduleUri, access }, ctx.context);
   } catch (error) {
-    return { ok: false as const, response: captureToolWait(ctx, error, accessMsg) };
+    return { ok: false as const, response: captureToolWait(ctx, error, accessMsg, { mutation: true }) };
   }
   const uniqueIds = [...new Set(requiredIds)];
   let fetched: Array<BackgroundDataRecord | undefined>;
@@ -77,7 +129,7 @@ async function loadExistingRecordsById(
       ),
     );
   } catch (error) {
-    return { ok: false as const, response: captureToolWait(ctx, error, readMsg) };
+    return { ok: false as const, response: captureToolWait(ctx, error, readMsg, { mutation: true }) };
   }
   const byId = new Map<string, BackgroundDataRecord>();
   const missingRecordIds: string[] = [];
@@ -493,9 +545,6 @@ function buildRecordsSaveTool(ctx: ChatTurnContext): InferenceTool {
       // time are completed with their zone; whatever still does not fit goes back to the model, with the
       // collection's own complaints, to be corrected before anything is shown.
       let records = args.records as Record<string, unknown>[];
-      if (moduleUri === IDENTITY_DOCUMENT_MODULE && pathName === 'document' && ctx.state.derivedAttachments?.length) {
-        records = enrichIdentityDocumentSources(records, ctx.state.derivedAttachments);
-      }
       if (collection && descriptor?.schema) {
         records = records.map(record => completeDateTimes(record, descriptor.schema, ctx.input.timeZone));
       }
@@ -512,26 +561,26 @@ function buildRecordsSaveTool(ctx: ChatTurnContext): InferenceTool {
         if (!resolvedParent.ok) return resolvedParent.response;
         parentInput = resolvedParent.parent;
       }
-      // When a turn runs again after the owner's decision, the model sees the same request and tends to
-      // save the same records a second time, slightly reworded: the owner then got the card they had just
-      // answered. What this turn has already settled (saved, found already present, or dismissed by the
-      // owner) is not proposed again — scoped to non-delete operations with meaningful/identity overlap
-      // (never generic fields like `currency` or `status`), including parent+child saves.
-      const filtered = filterSettledSaveRecords({
-        state: ctx.state,
-        directoryList,
-        collection,
-        moduleUri,
-        pathName,
-        records,
-        rawUncertainFields: args.uncertainFields,
-        parentContextId: args.parentContextId as string | undefined,
-        parentInput,
-      });
-      if (filtered.settled) return filtered.response;
-      records = filtered.records;
-      const { remappedUncertainFields, effectiveParentContextId } = filtered;
-      parentInput = filtered.parentInput;
+      const effectiveParentContextId = args.parentContextId as string | undefined;
+      let remappedUncertainFields: unknown = args.uncertainFields;
+      if (!parentInput) {
+        const deduped = dedupeExactSettledRecords(
+          ctx.state,
+          moduleUri,
+          pathName,
+          effectiveParentContextId,
+          records,
+          args.uncertainFields,
+        );
+        if (!deduped.records.length) {
+          return alreadySettledResult(
+            ctx.state,
+            'These records were already settled earlier in this turn. Tell the user the outcome.',
+          );
+        }
+        records = deduped.records;
+        remappedUncertainFields = deduped.rawUncertainFields;
+      }
       if (collection && descriptor?.schema) {
         const validation = await validateRecordsForCorrection(
           ctx,
@@ -579,6 +628,7 @@ function buildRecordsSaveTool(ctx: ChatTurnContext): InferenceTool {
           ctx,
           error,
           wait => `${wait.message} Continue with any other requested saves; the user approves them together.`,
+          { fromSave: true },
         );
       }
     },
@@ -703,7 +753,9 @@ function buildRecordsUpdateTool(ctx: ChatTurnContext): InferenceTool {
             result: { status: 'invalid_records', code: 'CAPTURE_INVALID_REFERENCE', message: error.message },
           };
         }
-        return captureToolWait(ctx, error, wait => `${wait.message} Confirm the update review when prompted.`);
+        return captureToolWait(ctx, error, wait => `${wait.message} Confirm the update review when prompted.`, {
+          fromSave: true,
+        });
       }
     },
   );
@@ -788,7 +840,9 @@ function buildRecordsDeleteTool(ctx: ChatTurnContext): InferenceTool {
       try {
         return { result: (await ctx.saveRecords(key, candidates, { preVetted: ctx.inTurnPreVetted })).result };
       } catch (error) {
-        return captureToolWait(ctx, error, 'Briand is waiting for owner confirmation before deleting these records.');
+        return captureToolWait(ctx, error, 'Briand is waiting for owner confirmation before deleting these records.', {
+          fromSave: true,
+        });
       }
     },
   );

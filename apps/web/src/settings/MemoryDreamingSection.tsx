@@ -93,8 +93,8 @@ export function MemoryDreamingSection({
           <Moon size={17} /> Memory Dreaming
         </h2>
         <p>
-          Periodically reconciles conversations, memories, and authorized records to deduplicate, archive expired facts,
-          and sharpen recall — skipped automatically at zero cost when idle.
+          Periodically reconciles memories and authorized records to deduplicate, archive expired facts, and sharpen
+          recall — skipped automatically at zero cost when idle.
         </p>
       </div>
       <div className="settings-body">

@@ -7,7 +7,7 @@ import { PROTOCOL_CATALOG } from '@briand/shared/protocol-catalog';
 import { protocolPaths } from '@briand/shared/record-schema';
 import { APPS_PROTOCOL_URI } from '@briand/shared/workspace-protocol';
 import { mockBrowserData } from './browser-data-mock';
-import { mockEnclaveClientModule, mockStandardApiRoutes } from './background-api-mock';
+import { mockStandardApiRoutes } from './background-api-mock';
 
 export const date = '2026-11-15T00:00:00Z';
 export const appModules = [
@@ -95,9 +95,6 @@ export async function mockWorkspace(page: Page, options: { connected?: boolean; 
     ...(granted.has(module.protocol) && lastWrites[module.id] ? { lastWrite: lastWrites[module.id] } : {}),
   });
   const stockRecord = { id: 'watchlist-1', data: { name: 'EXAMPLE' }, updatedAt: date };
-  if (options.granted) {
-    await mockEnclaveClientModule(page);
-  }
   const records: Record<string, any[]> = {
     conversation: [],
     message: [],
@@ -188,6 +185,10 @@ export async function mockWorkspace(page: Page, options: { connected?: boolean; 
     onRoute: async ({ url, path, method, body, json }) => {
       if (path === '/api/background/session') {
         await json({ ready: true, modules: [...granted] });
+        return true;
+      }
+      if (path === '/api/background/machine/status' || path === '/api/background/machine/wake') {
+        await json({ machine: { machineId: 'test-machine', state: 'awake', enclavePublicKeyJwk: { kty: 'EC' } } });
         return true;
       }
       if (path === '/api/background/access') {
@@ -380,9 +381,6 @@ export async function navigation(page: Page) {
 
 export const creator = (page: Page) => page.getByRole('dialog', { name: 'Create a personal app' });
 export const appRequirements = 'What should this app do? (optional)';
-export const nextStep = async (form: ReturnType<Page['getByRole']>) => {
-  await form.getByRole('button', { name: 'Continue', exact: true }).click();
-};
 
 export async function decodeQrPng(pngPath: string): Promise<string> {
   const { data, info } = await sharp(pngPath).ensureAlpha().raw().toBuffer({ resolveWithObject: true });

@@ -8,13 +8,11 @@ export { copyTextToClipboard, formatProtocolLabel };
 export interface ConnectorConnectionBundle {
   mcpUrl: string;
   baseMcpUrl: string;
-  openApiUrl: string;
   claudeCodeCommand: string;
   codexCommand?: string;
   openCodeCommand?: string;
   claudeWebSettingsUrl?: string;
   chatGptWebSettingsUrl?: string;
-  claudeDesktopBundleUrl?: string;
   cursorDeepLink?: string;
   vscodeDeepLink?: string;
 }
@@ -46,7 +44,7 @@ export const QUICK_CONNECT_PRESETS: readonly QuickConnectPreset[] = [
   {
     clientId: 'chatgpt',
     displayName: 'ChatGPT',
-    tagline: 'ChatGPT apps, or a Custom GPT you can mention as @Briand.',
+    tagline: 'ChatGPT apps connected over OAuth.',
     badge: 'One-click setup',
     kind: 'chatgpt',
     webSettingsUrl: 'https://chatgpt.com/#settings/Connectors',

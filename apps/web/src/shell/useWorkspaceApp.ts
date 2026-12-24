@@ -24,9 +24,6 @@ export function useWorkspaceApp() {
 
   dataBridgeRef.current = {
     onError: session.setError,
-    onSetDetailsOpen: nav.setDetailsOpen,
-    onNavigate: nav.navigate,
-    onOpenIndexedRecord: nav.openModuleRecord,
     onSelectConversation: id => void chat.selectConversation(id),
     onSetMessages: chat.setMessages,
     getActiveChat: () => ({ selected: chat.selected, busy: chat.busy }),

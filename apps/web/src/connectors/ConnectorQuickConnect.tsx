@@ -1,8 +1,8 @@
 import type { ReactNode } from 'react';
 import type { ConnectorRegistrationEntry } from '@briand/shared/capability-contract';
-import { Check, Copy, Download, ExternalLink, Sparkles } from 'lucide-react';
+import { Check, Copy, ExternalLink, Sparkles } from 'lucide-react';
 import { type ConnectorConnectionBundle, QUICK_CONNECT_PRESETS, type QuickConnectPreset } from './connector-helpers';
-import { CopyField, CopyLabel, OAuthSnippetFields } from './ConnectorSetupCard';
+import { CopyField, OAuthSnippetFields } from './ConnectorSetupCard';
 
 type SetupTarget = Pick<ConnectorRegistrationEntry, 'clientId' | 'displayName'>;
 
@@ -24,12 +24,7 @@ function QuickConnectPresetCard({
   onOpenConnectionSetup,
 }: QuickConnectPresetCardProps) {
   const justCopied = copiedKey === `quick-${preset.clientId}`;
-  const dxtUrl = bundle?.claudeDesktopBundleUrl;
-  const hasExtraLinks =
-    Boolean(existing && bundle) &&
-    ((preset.kind === 'claude' && Boolean(dxtUrl)) ||
-      preset.kind === 'chatgpt' ||
-      (preset.kind === 'cursor' && Boolean(bundle?.vscodeDeepLink)));
+  const hasExtraLinks = Boolean(existing && bundle && preset.kind === 'cursor' && bundle.vscodeDeepLink);
 
   return (
     <div className={`tool-card ${existing ? 'connected' : ''}`} data-testid={`quick-connect-${preset.clientId}`}>
@@ -105,23 +100,11 @@ function QuickConnectPresetCard({
           </>
         )}
       </div>
-      {hasExtraLinks && bundle && (
+      {hasExtraLinks && bundle?.vscodeDeepLink && (
         <div className="tool-card-links">
-          {preset.kind === 'claude' && dxtUrl && (
-            <a href={dxtUrl} download="briand.mcpb" className="text-button">
-              <Download size={13} /> Claude Desktop extension
-            </a>
-          )}
-          {preset.kind === 'chatgpt' && (
-            <button type="button" className="text-button" onClick={() => onCopy('openapi-quick', bundle.openApiUrl)}>
-              <CopyLabel copiedKey={copiedKey} copyKey="openapi-quick" idle="Copy Custom GPT action URL" />
-            </button>
-          )}
-          {preset.kind === 'cursor' && bundle.vscodeDeepLink && (
-            <a href={bundle.vscodeDeepLink} className="text-button">
-              <ExternalLink size={13} /> Install in VS Code
-            </a>
-          )}
+          <a href={bundle.vscodeDeepLink} className="text-button">
+            <ExternalLink size={13} /> Install in VS Code
+          </a>
         </div>
       )}
     </div>
@@ -170,14 +153,8 @@ export function ConnectorQuickConnect({
             onCopy={onCopy}
           />
           <details style={{ marginTop: '0.5rem' }}>
-            <summary className="text-button">OpenAPI Actions, Claude Code &amp; Codex OAuth setup</summary>
-            <OAuthSnippetFields
-              connection={publicSetup}
-              keyPrefix="public"
-              includeOpenApi
-              copiedKey={copiedKey}
-              onCopy={onCopy}
-            />
+            <summary className="text-button">Claude Code &amp; Codex OAuth setup</summary>
+            <OAuthSnippetFields connection={publicSetup} keyPrefix="public" copiedKey={copiedKey} onCopy={onCopy} />
             <p className="field-hint">Remote OAuth connections sync with your Enbox wallet.</p>
           </details>
         </div>

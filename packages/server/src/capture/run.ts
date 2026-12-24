@@ -1,7 +1,6 @@
 import type { BackgroundDataRecord, BackgroundDataResult } from '@briand/shared/background-data';
 import { BRIAND_PROTOCOL_URI } from '@briand/shared/briand-protocol';
 import { captureDescriptors, type DirectoryModule } from '@briand/shared/module-directory';
-import { appPathParent } from '@briand/shared/personal-apps';
 import { purgeTargetDigest } from '@briand/shared/purge-plan';
 import { canonicalJson, isRecord } from '@briand/shared/record-schema';
 import type { CaptureTrace } from '@briand/shared/traces';
@@ -26,9 +25,8 @@ import { withUsageScope } from '../usage-meter.js';
 import { resolvePendingParentLink } from './candidate-access.js';
 import { processDeleteCandidate } from './candidate-delete.js';
 import { processSaveCandidate } from './candidate-save.js';
-import { extractCandidates } from './extract.js';
+import { buildCandidates } from './extract.js';
 import { buildExecutionLanes, orderParentCandidates, runLanesWithRetry } from './lanes.js';
-import { placeNested } from './placement.js';
 import { evaluateCandidateReviewPolicy } from './policy-helpers.js';
 import type { CaptureService } from './service.js';
 import {
@@ -62,36 +60,18 @@ async function isSourceSuppressed(
   );
 }
 
-async function prepareCheckpointCandidates(
-  host: CaptureService,
-  owner: string,
+function prepareCheckpointCandidates(
   input: CaptureInput,
-  options: CaptureRunOptions,
-  directory: DirectoryModule[],
   context: JobExecutionContext,
   state: { checkpoint: CaptureCheckpoint | undefined; traceMeta: CaptureCheckpointTrace },
-): Promise<CaptureCheckpoint> {
+): CaptureCheckpoint {
   if (!state.checkpoint?.candidates) {
     state.traceMeta = {};
-    const candidates = await extractCandidates(host, input, directory, context, state.traceMeta);
+    const candidates = buildCandidates(input);
     const checkpoint: CaptureCheckpoint = { candidates, results: [], resolved: {}, trace: state.traceMeta };
     state.checkpoint = checkpoint;
-    const hasUnplacedNested = checkpoint.candidates.some(candidate => {
-      if (candidate.parentContextId || candidate.parentCandidateId) return false;
-      const item = directory.find(entry => entry.bundle.definition.module === candidate.module);
-      return Boolean(item && appPathParent(item.bundle, candidate.path));
-    });
-    const interactivePlacement = options.directRequest === true || context.lease.job.origin?.channel === 'mcp';
-    if (!input.candidates || hasUnplacedNested) {
-      await placeNested(host, owner, input, checkpoint, directory, context, interactivePlacement);
-    }
     context.checkpoint('extracted', checkpoint);
     return checkpoint;
-  }
-  if (state.checkpoint.candidates.some(candidate => candidate.needsPlacement)) {
-    const interactivePlacement = options.directRequest === true || context.lease.job.origin?.channel === 'mcp';
-    await placeNested(host, owner, input, state.checkpoint, directory, context, interactivePlacement);
-    context.checkpoint('placed', state.checkpoint);
   }
   return state.checkpoint;
 }
@@ -493,15 +473,7 @@ export async function runCapture(
         return { result: { records: [], skipped: 'source-forgotten' } };
       }
       const directory = options.prefetched?.directory ?? (await host.directory(owner, context));
-      const activeCheckpoint = await prepareCheckpointCandidates(
-        host,
-        owner,
-        input,
-        options,
-        directory,
-        context,
-        state,
-      );
+      const activeCheckpoint = prepareCheckpointCandidates(input, context, state);
       const exec = createExecutionContext(host, owner, input, options, directory, context, activeCheckpoint);
       await precheckBatchSafety(exec);
 

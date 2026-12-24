@@ -1,28 +1,15 @@
 import type { Enbox, Record as DwnRecord } from '@enbox/api';
 import { DwnInterface } from '@enbox/agent';
 import { sha256Hex as browserHash } from '@briand/shared/capability-contract';
-import { updateRemoteRecord } from '@briand/shared/remote-records';
-import { authoredModuleDefinitionsEqual, DateSort, ModulesQuery, type ModuleDefinition } from '@enbox/dwn-sdk-js';
-import { BriandProtocol, type BrowserMetadata } from '@briand/shared/briand-protocol';
+import { DateSort, ModulesQuery } from '@enbox/dwn-sdk-js';
 import { PROTOCOL_CATALOG } from '@briand/shared/protocol-catalog';
-import {
-  MAX_DIRECTORY_MODULES,
-  moduleDescription,
-  moduleDirectory,
-  moduleTitle,
-  sanitizeModuleMetadata,
-  validateCaptureHints,
-  type ModuleCaptureHints,
-} from '@briand/shared/module-directory';
+import { moduleDescription, moduleDirectory, moduleTitle } from '@briand/shared/module-directory';
 import { appModuleParentOptions } from '@briand/shared/personal-apps';
-import { isStrictlyAdditiveUpgrade } from '@briand/shared/module-upgrade';
-import { createTypedProtocol, findDirectoryBundle, iterateRecordPage } from '@briand/shared/typed-module';
+import { createTypedProtocol, findDirectoryBundle } from '@briand/shared/typed-module';
 import {
   canonicalJson as browserCanonical,
-  isRecord as isObject,
   protocolPaths,
   type FieldIssue,
-  type JsonSchema,
   type ModuleAccess,
   type ProtocolBundle,
   type ProtocolDetail,
@@ -30,9 +17,7 @@ import {
   type ProtocolRecord,
   type ProtocolSummary,
 } from '@briand/shared/record-schema';
-import { validateBrowserSchema, type SchemaValidator } from './browser-schema-validation';
 import { isReservedModule } from '@briand/shared/reserved-modules';
-import { withBrowserLock } from './browser-lock';
 import { mapWithConcurrency } from './dwn-client-pacing';
 import { errorStatusOf } from './error-text';
 
@@ -48,21 +33,10 @@ export class BrowserProtocolError extends Error {
     super(message);
   }
 }
+
 const isAuthOrConflictError = (error: unknown): boolean =>
   [401, 403, 404, 409, 410].includes(errorStatusOf(error) ?? 0);
-const bytes = (value: string) => new TextEncoder().encode(value);
-const byteLength = (value: string) => bytes(value).byteLength;
-function bounded(value: unknown, label: string, max = 131072) {
-  const text = JSON.stringify(value);
-  if (text === undefined || byteLength(text) > max)
-    throw new BrowserProtocolError(`${label} exceeds its supported size.`);
-  let nodes = 0;
-  const inspect = (item: unknown, depth: number) => {
-    if (++nodes > 10000 || depth > 24) throw new BrowserProtocolError(`${label} is too deeply nested or complex.`);
-    if (item && typeof item === 'object') for (const child of Object.values(item)) inspect(child, depth + 1);
-  };
-  inspect(value, 0);
-}
+
 export const ACCESS_PERMISSIONS: Record<ModuleAccess, readonly ModuleAccess[]> = {
   read: ['read'],
   write: ['read', 'write'],
@@ -136,15 +110,15 @@ export function browserTypedProtocol(
     createError: message => new BrowserProtocolError(message),
   });
 }
+
 export interface BrowserProtocolOptions {
   getEnbox(): Promise<Enbox>;
   getLocalEnbox?(): Promise<Enbox>;
   approvedProtocols?(): Promise<string[]>;
   authorizeProtocol(bundle: ProtocolBundle, access?: ModuleAccess): Promise<void>;
   isAuthorized?(protocolUri: string, access?: ModuleAccess): Promise<boolean>;
-  /** Test seam; the normal browser uses a bounded disposable validation Worker. */
-  validateSchema?: SchemaValidator;
 }
+
 type RecordQuery = {
   path: string;
   limit?: number;
@@ -155,40 +129,21 @@ type RecordQuery = {
 };
 
 /** All record and library traffic goes directly from this browser to the user's
- * DWN. The assistant server has no role in these reads, saves or receipts. */
+ * DWN. Built-in catalog modules only; the assistant server has no role in these reads. */
 export class BrowserProtocolService {
-  private readonly validate: SchemaValidator;
   private readonly cursors = new Map<
     string,
     { owner: string; selection: string; cursor: unknown; expiresAt: number }
   >();
   private listInFlight?: { api: Enbox; promise: Promise<ProtocolSummary[]> };
-  constructor(private readonly options: BrowserProtocolOptions) {
-    this.validate = options.validateSchema ?? validateBrowserSchema;
-  }
 
-  private async errors(
-    schema: JsonSchema | undefined,
-    value: unknown,
-    schemas: Record<string, JsonSchema>,
-    prefix = '',
-  ): Promise<FieldIssue[]> {
-    if (schema === undefined) return [];
-    const result = await this.validate(schema, schemas, value);
-    return result.valid
-      ? []
-      : result.errors.map(issue => ({
-          path:
-            prefix +
-            (issue.instancePath || '') +
-            (issue.keyword === 'required' ? '/' + issue.params.missingProperty : ''),
-          message: issue.message || 'Invalid value.',
-        }));
-  }
+  constructor(private readonly options: BrowserProtocolOptions) {}
+
   private async authorized(api: Enbox, uri: string, access: ModuleAccess = 'read') {
     if (this.options.isAuthorized) return this.options.isAuthorized(uri, access);
     return hasDelegatedModuleGrants(api, uri, ACCESS_PERMISSIONS[access], { revocation: 'remote' });
   }
+
   private async access(uri?: string, expected?: Enbox, access: ModuleAccess = 'read') {
     const api = await this.options.getEnbox();
     if (expected && (api.connectedDid !== expected.connectedDid || api.delegateDid !== expected.delegateDid))
@@ -197,126 +152,17 @@ export class BrowserProtocolService {
       throw new BrowserProtocolError('Approve this browser’s access to the protocol in Enbox Wallet.', 403);
     return api;
   }
-  private sameCatalogContract(a: ProtocolBundle, b: ProtocolBundle): boolean {
-    return (
-      authoredModuleDefinitionsEqual(a.definition, b.definition) &&
-      browserCanonical(a.schemas) === browserCanonical(b.schemas) &&
-      (a.workflow ?? null) === (b.workflow ?? null) &&
-      browserCanonical(a.capture ?? null) === browserCanonical(b.capture ?? null)
-    );
+
+  private catalogBundles(): ProtocolBundle[] {
+    return moduleDirectory().map(item => item.bundle);
   }
-  private async readCatalogMetadata(key: string, expected?: Enbox) {
-    const api = await this.access(BriandProtocol.definition.module, expected);
-    const hashed = await browserHash(key);
-    const page = await api.using(BriandProtocol).records.query('catalog', {
-      from: api.connectedDid,
-      filter: { tags: { key: hashed } },
-      pagination: { limit: 20 },
-    });
-    if (page.records.length > 1) {
-      const loaded: Array<{ record: (typeof page.records)[number]; data: BrowserMetadata; bundle: ProtocolBundle }> =
-        [];
-      for (const rec of page.records) {
-        const data = await rec.value();
-        if (data.key !== hashed) throw new BrowserProtocolError('The stored operation metadata is inconsistent.');
-        const bundle = data.value as ProtocolBundle;
-        if (!bundle || !isObject(bundle.definition) || !isObject(bundle.schemas)) {
-          throw new BrowserProtocolError(
-            'This operation has conflicting metadata. Refresh and reconcile before continuing.',
-            409,
-          );
-        }
-        loaded.push({ record: rec, data, bundle });
-      }
-      const baseline = loaded[0]!.bundle;
-      if (!loaded.every(entry => this.sameCatalogContract(baseline, entry.bundle))) {
-        throw new BrowserProtocolError(
-          'This operation has conflicting metadata. Refresh and reconcile before continuing.',
-          409,
-        );
-      }
-      // Deterministic tie-break across concurrent tabs/importers: keep the canonical earliest record
-      // and prune identical-contract duplicates so only ONE physical catalog entry remains.
-      loaded.sort(
-        (a, b) =>
-          String((a.record as { dateCreated?: string }).dateCreated ?? '').localeCompare(
-            String((b.record as { dateCreated?: string }).dateCreated ?? ''),
-          ) || a.record.id.localeCompare(b.record.id),
-      );
-      const [winner, ...duplicates] = loaded;
-      for (const dup of duplicates) {
-        await api.dwn.records.delete({ from: api.connectedDid, recordId: dup.record.id }).catch(() => {});
-      }
-      return { record: winner!.record, value: winner!.data.value as ProtocolBundle };
-    }
-    const record = page.records[0];
-    if (!record) return undefined;
-    const data = await record.value();
-    if (data.key !== hashed) throw new BrowserProtocolError('The stored operation metadata is inconsistent.');
-    return { record, value: data.value as ProtocolBundle };
-  }
-  private async putCatalogMetadata(key: string, value: ProtocolBundle, expected?: Enbox) {
-    const api = await this.access(BriandProtocol.definition.module, expected);
-    const existing = await this.readCatalogMetadata(key, api);
-    const hashed = await browserHash(key);
-    const data: BrowserMetadata = { key: hashed, value, updatedAt: new Date().toISOString() };
-    bounded(data, 'Operation metadata', 262144);
-    if (existing)
-      await updateRemoteRecord(api, existing.record, new Blob([JSON.stringify(data)], { type: 'application/json' }));
-    else
-      await api
-        .using(BriandProtocol)
-        .records.create('catalog', { from: api.connectedDid, data, tags: { key: hashed } });
-    let confirmed = await this.readCatalogMetadata(key, api);
-    if (
-      confirmed &&
-      browserCanonical(confirmed.value) !== browserCanonical(value) &&
-      isObject(confirmed.value) &&
-      isObject(value) &&
-      this.sameCatalogContract(confirmed.value, value)
-    ) {
-      await updateRemoteRecord(api, confirmed.record, new Blob([JSON.stringify(data)], { type: 'application/json' }));
-      confirmed = await this.readCatalogMetadata(key, api);
-    }
-    if (!confirmed || browserCanonical(confirmed.value) !== browserCanonical(value))
-      throw new BrowserProtocolError('The DWN did not confirm operation metadata. Retry before saving.', 503);
-  }
-  private async imports(expected?: Enbox): Promise<ProtocolBundle[]> {
-    const api = await this.access(BriandProtocol.definition.module, expected);
-    const all: ProtocolBundle[] = [];
-    const page = await api
-      .using(BriandProtocol)
-      .records.query('catalog', { from: api.connectedDid, pagination: { limit: 50 } });
-    for await (const record of iterateRecordPage(page)) {
-      const stored = await record.value();
-      const bundle = stored.value as ProtocolBundle;
-      if (
-        !bundle ||
-        bundle.source !== 'imported' ||
-        typeof bundle.id !== 'string' ||
-        !isObject(bundle.definition) ||
-        !isObject(bundle.schemas)
-      )
-        throw new BrowserProtocolError('The stored protocol library is invalid.');
-      bounded(bundle, 'Stored protocol bundle');
-      if (isReservedModule(bundle.definition.module)) continue;
-      if (!all.some(item => item.id === bundle.id)) all.push(bundle);
-      if (all.length > MAX_DIRECTORY_MODULES)
-        throw new BrowserProtocolError(`This browser supports at most ${MAX_DIRECTORY_MODULES} imported modules.`);
-    }
-    return all;
-  }
-  private mergeDirectoryBundles(imported: readonly ProtocolBundle[] = []): ProtocolBundle[] {
-    return moduleDirectory(imported).map(item => item.bundle);
-  }
-  async bundle(id: string, expected?: Enbox): Promise<ProtocolBundle> {
+
+  async bundle(id: string): Promise<ProtocolBundle> {
     const fromCatalog = PROTOCOL_CATALOG.find(item => item.id === id || item.definition.module === id);
     if (fromCatalog && !isReservedModule(fromCatalog.definition.module)) return fromCatalog;
-    const imported = await this.imports(expected);
-    const fromImported = imported.find(item => item.id === id || item.definition.module === id);
-    if (fromImported) return fromImported;
     throw new BrowserProtocolError('Protocol not found.', 404);
   }
+
   private async publishedInstalledModules(api: Enbox): Promise<Set<string> | null> {
     try {
       const agent = (
@@ -364,6 +210,7 @@ export class BrowserProtocolService {
       return null;
     }
   }
+
   private async installation(
     api: Enbox,
     uri: string,
@@ -382,6 +229,7 @@ export class BrowserProtocolService {
       throw new BrowserProtocolError('Your data server could not check this module.', found.status.code);
     return found.modules?.some(module => module.definition.module === uri) ?? false;
   }
+
   /** Discover buildable collections without inspecting each collection's grants or rows. */
   async appModules(): Promise<
     Array<{
@@ -393,13 +241,12 @@ export class BrowserProtocolService {
       installed?: boolean;
     }>
   > {
-    let imported: ProtocolBundle[] = [];
     let publishedInstalled: Set<string> | null = null;
     try {
       const api = await this.options.getEnbox();
-      [imported, publishedInstalled] = await Promise.all([this.imports(api), this.publishedInstalledModules(api)]);
+      publishedInstalled = await this.publishedInstalledModules(api);
     } catch {
-      /* The packaged directory remains usable if offline, unauthenticated, or imported catalog read fails. */
+      /* The packaged directory remains usable if offline or unauthenticated. */
     }
     const approved = new Set<string>();
     if (this.options.approvedProtocols) {
@@ -409,7 +256,7 @@ export class BrowserProtocolService {
         /* Wallet prioritization is optional and non-fatal. */
       }
     }
-    const bundles = this.mergeDirectoryBundles(imported);
+    const bundles = this.catalogBundles();
     return bundles.flatMap(bundle => {
       const alternatives = appModuleParentOptions(bundle, bundles);
       if (!alternatives.length) return [];
@@ -428,11 +275,12 @@ export class BrowserProtocolService {
   }
 
   async list(): Promise<ProtocolSummary[]> {
+    const bundles = this.catalogBundles();
     let api: Enbox;
     try {
       api = await this.options.getEnbox();
     } catch {
-      return this.mergeDirectoryBundles().map(bundle => ({
+      return bundles.map(bundle => ({
         id: bundle.id,
         label: moduleTitle(bundle),
         description: moduleDescription(bundle),
@@ -446,11 +294,7 @@ export class BrowserProtocolService {
     }
     if (this.listInFlight?.api === api) return this.listInFlight.promise;
     const promise = (async () => {
-      const [imported, publishedInstalled] = await Promise.all([
-        this.imports(api),
-        this.publishedInstalledModules(api),
-      ]);
-      const bundles = this.mergeDirectoryBundles(imported);
+      const publishedInstalled = await this.publishedInstalledModules(api);
       return mapWithConcurrency(bundles, 4, async bundle => {
         const protocol = bundle.definition.module;
         const authorized = await this.authorized(api, protocol);
@@ -480,6 +324,7 @@ export class BrowserProtocolService {
       if (this.listInFlight === entry) this.listInFlight = undefined;
     }
   }
+
   /** When the module last received a write (its newest record), used to order the directory. */
   private async lastWrite(api: Enbox, module: string): Promise<string | undefined> {
     try {
@@ -494,9 +339,10 @@ export class BrowserProtocolService {
       return undefined;
     }
   }
+
   async describe(id: string): Promise<ProtocolDetail> {
     const api = await this.options.getEnbox();
-    const bundle = await this.bundle(id, api);
+    const bundle = await this.bundle(id);
     const protocol = bundle.definition.module;
     const authorized = await this.authorized(api, protocol);
     const publishedInstalled =
@@ -524,154 +370,19 @@ export class BrowserProtocolService {
       paths: protocolPaths(bundle),
     };
   }
+
   async authorize(id: string, access: ModuleAccess = 'write'): Promise<void> {
     await this.options.authorizeProtocol(await this.bundle(id), access);
   }
 
-  async import(input: {
-    definition: ModuleDefinition;
-    schemas?: Record<string, JsonSchema>;
-    label?: string;
-    description?: string;
-    capture?: ModuleCaptureHints;
-    workflow?: string;
-    /** Explicit owner-confirmed in-place upgrade; allowed only when strictly additive. */
-    allowAdditiveUpgrade?: boolean;
-  }): Promise<ProtocolDetail> {
-    if (!isObject(input) || !isObject(input.definition))
-      throw new BrowserProtocolError('Provide a protocol definition and its bundled JSON schemas.');
-    bounded(input, 'Protocol bundle');
-    if (isReservedModule(input.definition.module))
-      throw new BrowserProtocolError('This module is managed by the workspace and cannot be imported.');
-    const api = await this.access(BriandProtocol.definition.module);
-    const authored = structuredClone(input.definition);
-    const rejectTenantKeys = (node: unknown) => {
-      if (!node || typeof node !== 'object') return;
-      for (const [key, child] of Object.entries(node)) {
-        if (key === '$keyAgreement' || key === '$encryption')
-          throw new BrowserProtocolError('Import an authored definition without tenant-specific encryption keys.');
-        rejectTenantKeys(child);
-      }
-    };
-    rejectTenantKeys(authored);
-    // Agent preparation adds the encryption controls needed by SDK validation,
-    // but store:false does not install a protocol or request owner authority.
-    const configured = await api.agent.processDwnRequest({
-      author: api.agent.agentDid.uri,
-      target: api.agent.agentDid.uri,
-      messageType: DwnInterface.ModulesConfigure,
-      messageParams: { definition: authored },
-      store: false,
-    });
-    const definition = structuredClone((configured.message as any).descriptor.definition) as ModuleDefinition;
-    if (isReservedModule(definition.module))
-      throw new BrowserProtocolError('This module is managed by the workspace and cannot be imported.');
-    const stripTenantKeys = (node: any) => {
-      if (!node || typeof node !== 'object') return;
-      delete node.$keyAgreement;
-      delete node.$encryption;
-      Object.values(node).forEach(stripTenantKeys);
-    };
-    stripTenantKeys(definition);
-    if (Object.keys(definition.types).length > 64)
-      throw new BrowserProtocolError('A protocol can expose at most 64 record types.');
-    const schemas = input.schemas ?? {};
-    if (!isObject(schemas) || Object.keys(schemas).length > 64)
-      throw new BrowserProtocolError('Schemas must map their URIs to JSON schema documents.');
-    for (const [uri, schema] of Object.entries(schemas)) {
-      if (!/^https?:\/\//.test(uri) || (typeof schema !== 'boolean' && !isObject(schema)))
-        throw new BrowserProtocolError('Schema keys must be HTTP(S) identifiers.');
-      await this.validate(schema, schemas, undefined, true);
-    }
-    let workflow: string | undefined;
-    if (input.workflow !== undefined) {
-      if (typeof input.workflow !== 'string') throw new BrowserProtocolError('Workflow guidance must be text.');
-      const cleanedWorkflow = input.workflow
-        .replace(/[\u0000-\u001F\u007F\u2028\u2029]+/g, ' ')
-        .replace(/\s+/g, ' ')
-        .trim()
-        .slice(0, 500);
-      if (cleanedWorkflow) workflow = cleanedWorkflow;
-    }
-    const meta = sanitizeModuleMetadata(definition.metadata);
-    const explicitLabel = typeof input.label === 'string' ? input.label.trim().slice(0, 100) : '';
-    const explicitDescription = typeof input.description === 'string' ? input.description.trim().slice(0, 500) : '';
-    const validatedCapture = input.capture !== undefined ? validateCaptureHints(input.capture) : undefined;
-    const bundle: ProtocolBundle = {
-      id: 'custom_' + (await browserHash(definition.module)).slice(0, 20),
-      label: explicitLabel || meta?.title || definition.module,
-      description: explicitDescription || meta?.description || 'Imported protocol definition.',
-      definition,
-      schemas,
-      source: 'imported',
-      ...(workflow !== undefined ? { workflow } : {}),
-      ...(validatedCapture ? { capture: validatedCapture } : {}),
-    };
-    try {
-      browserTypedProtocol(bundle);
-    } catch {
-      throw new BrowserProtocolError('Cross-protocol attachment structures require a dedicated application.');
-    }
-    const lockName = `briand:catalog-import:${api.connectedDid}:${await browserHash(definition.module)}`;
-    return withBrowserLock(lockName, async () => {
-      await this.access(BriandProtocol.definition.module, api);
-      const all = [...PROTOCOL_CATALOG, ...(await this.imports(api))];
-      const existing = all.find(item => item.definition.module === definition.module);
-      if (existing) {
-        const contractSame = this.sameCatalogContract(existing, bundle);
-        if (!contractSame) {
-          if (existing.source === 'imported' && input.allowAdditiveUpgrade === true) {
-            const check = isStrictlyAdditiveUpgrade(existing, bundle);
-            if (!check.additive) {
-              throw new BrowserProtocolError(
-                `Breaking schema changes cannot upgrade in place (${check.reasons[0] ?? 'incompatible change'}). Use a versioned URI.`,
-                409,
-              );
-            }
-          } else {
-            throw new BrowserProtocolError(
-              'This URI already identifies a different definition. Use a versioned URI.',
-              409,
-            );
-          }
-        }
-        if (existing.source === 'imported') {
-          const updated: ProtocolBundle = {
-            ...existing,
-            definition,
-            schemas: contractSame ? existing.schemas : bundle.schemas,
-            label: bundle.label,
-            description: bundle.description,
-            ...(bundle.workflow !== undefined ? { workflow: bundle.workflow } : {}),
-            ...(bundle.capture ? { capture: bundle.capture } : {}),
-          };
-          if (bundle.workflow === undefined) delete updated.workflow;
-          if (!bundle.capture) delete updated.capture;
-          if (browserCanonical(existing) !== browserCanonical(updated))
-            await this.putCatalogMetadata('import:' + definition.module, updated, api);
-        }
-        return this.describe(existing.id);
-      }
-      if (all.filter(item => item.source === 'imported').length >= MAX_DIRECTORY_MODULES)
-        throw new BrowserProtocolError(`This workspace already contains ${MAX_DIRECTORY_MODULES} imported modules.`);
-      await this.putCatalogMetadata('import:' + definition.module, bundle, api);
-      return this.describe(bundle.id);
-    });
-  }
   private path(bundle: ProtocolBundle, path: string) {
     const descriptor = typeof path === 'string' ? protocolPaths(bundle).find(item => item.path === path) : undefined;
     if (!descriptor) throw new BrowserProtocolError('Choose a record path declared by the protocol.');
     return descriptor;
   }
-  private async dto(
-    bundle: ProtocolBundle,
-    path: ProtocolPathDescriptor,
-    record: DwnRecord<any>,
-  ): Promise<ProtocolRecord> {
+
+  private async dto(path: ProtocolPathDescriptor, record: DwnRecord<any>): Promise<ProtocolRecord> {
     const data = record.dataFormat === 'text/plain' ? await record.data.text() : await record.data.json();
-    const issues = await this.errors(path.schema, data, bundle.schemas);
-    if (issues.length)
-      throw new BrowserProtocolError('The stored record does not match its declared schema.', 400, issues);
     return {
       id: record.id,
       path: path.path,
@@ -690,9 +401,11 @@ export class BrowserProtocolService {
       immutable: path.immutable,
     };
   }
+
   private async localAuthorized(api: Enbox, uri: string): Promise<boolean> {
     return hasDelegatedModuleGrants(api, uri, ['read'], { revocation: 'local' });
   }
+
   async records(id: string, input: RecordQuery) {
     const bundle = await this.bundle(id);
     const path = this.path(bundle, input.path);
@@ -739,7 +452,7 @@ export class BrowserProtocolService {
           page.status.code,
         );
       const records: ProtocolRecord[] = [];
-      for (const record of page.records) records.push(await this.dto(bundle, path, record));
+      for (const record of page.records) records.push(await this.dto(path, record));
       let nextCursor: string | undefined;
       if (page.cursor) {
         for (const [key, value] of this.cursors) if (value.expiresAt < Date.now()) this.cursors.delete(key);
@@ -771,6 +484,7 @@ export class BrowserProtocolService {
       return buildPage(localApi, true);
     }
   }
+
   async getRecord(
     id: string,
     selection: { recordId: string; path: string; protocolRole?: string; parentContextId?: string },
@@ -785,7 +499,7 @@ export class BrowserProtocolService {
         within: selection.parentContextId,
       });
       if (!record) throw new BrowserProtocolError('Record not found.', 404);
-      return this.dto(bundle, path, record);
+      return this.dto(path, record);
     };
     try {
       const api = await this.access(bundle.definition.module);

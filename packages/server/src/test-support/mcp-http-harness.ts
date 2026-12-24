@@ -479,7 +479,7 @@ export async function registerTestDcrClient(baseUrl: string, clientName: string,
   return ((await res.json()) as { client_id: string }).client_id;
 }
 
-/** Sends a JSON-RPC 2.0 POST request to `/mcp`, optionally with stateless `2026-07-28` headers & `_meta`. */
+/** Sends a JSON-RPC 2.0 POST request to `/mcp`. */
 export async function postMcpRpc<
   T = {
     result?: Record<string, unknown>;
@@ -493,37 +493,22 @@ export async function postMcpRpc<
   params: Record<string, unknown> = {},
   options?: {
     id?: string | number | null;
-    stateless?: boolean;
-    mcpName?: string;
     headers?: Record<string, string>;
-    clientCapabilities?: Record<string, unknown>;
   },
 ): Promise<{ status: number; headers: Headers; body: T }> {
-  const stateless = Boolean(options?.stateless);
-  const rpcParams = stateless
-    ? {
-        ...params,
-        _meta: {
-          'io.modelcontextprotocol/protocolVersion': '2026-07-28',
-          'io.modelcontextprotocol/clientCapabilities': options?.clientCapabilities ?? {},
-        },
-      }
-    : params;
   const headers: Record<string, string> = {
     Authorization: `Bearer ${accessToken}`,
     'Content-Type': 'application/json',
-    ...(stateless ? { 'MCP-Protocol-Version': '2026-07-28', 'Mcp-Method': method } : {}),
-    ...(options?.mcpName ? { 'Mcp-Name': options.mcpName } : {}),
     ...(options?.headers ?? {}),
   };
   const payload =
     options?.id === null
-      ? { jsonrpc: '2.0', method, ...(Object.keys(rpcParams).length ? { params: rpcParams } : {}) }
+      ? { jsonrpc: '2.0', method, ...(Object.keys(params).length ? { params } : {}) }
       : {
           jsonrpc: '2.0',
           id: options?.id ?? 1,
           method,
-          ...(Object.keys(rpcParams).length ? { params: rpcParams } : {}),
+          ...(Object.keys(params).length ? { params } : {}),
         };
   const res = await fetch(`${baseUrl}/mcp`, {
     method: 'POST',

@@ -10,7 +10,10 @@ import {
 } from '@briand/web/conversation-importer';
 import { sanitizeProfileJson } from '@briand/web/profile-service';
 import { executeCleanForget } from '@briand/web/purge-service';
+import { buildConversationBundle } from '@briand/web/trace-bundle';
 import { hydrateNotebookText, planNotebookEdit } from '@briand/shared/notebook-crdt';
+import { SessionDocument, projectSessionMessages } from '@briand/shared/session-crdt';
+import { deleteConversationMessages, listAllProjectedMessages } from '@briand/web/enbox/conversations';
 
 function fixture() {
   const owner = 'did:example:alice';
@@ -439,4 +442,335 @@ test('hydrateNotebookText and planNotebookEdit throw on corrupt/non-envelope del
   } finally {
     created.destroy();
   }
+});
+
+test('buildConversationBundle redacts API keys, Bearer tokens, secret keys, and JWK private fields across messages, traces, and memories', () => {
+  const secretSk = 'sk-proj-abc1234567890SECRETKEYXYZ';
+  const secretGh = 'ghp_1234567890abcdefghijklmnop';
+  const secretAws = 'AKIAIOSFODNN7EXAMPLE';
+  const secretBearer = 'eyJhbGciOiJIUzI1NiIsInR5cCI6IkpXVCJ9.eyJzdWIiOiIxMjM0NTY3ODkwIn0.signatureSecret123';
+  const secretPassword = 'super-secret-password-99';
+  const secretToken = 'opaque-session-token-xyz';
+  const secretJwkD = 'private-jwk-d-material-1234567890';
+  const secretJwkK = 'symmetric-jwk-k-material-1234567890';
+
+  const result = buildConversationBundle(
+    {
+      owner: 'did:example:alice',
+      conversation: {
+        id: 'conv-1',
+        title: `Debug ${secretSk}`,
+        createdAt: '2026-12-20T00:00:00Z',
+        updatedAt: '2026-12-20T00:00:00Z',
+      },
+      safeMessages: [
+        {
+          id: 'm1',
+          role: 'user',
+          content: `Keys: ${secretSk}, ${secretGh}, ${secretAws}, Authorization: Bearer ${secretBearer}`,
+          createdAt: '2026-12-20T00:00:00Z',
+        },
+      ],
+      traces: [
+        {
+          schemaVersion: 1,
+          traceId: 'trace-1',
+          kind: 'assistant.turn',
+          conversationId: 'conv-1',
+          status: 'completed',
+          usage: { promptTokens: 120, completionTokens: 45, totalTokens: 165 },
+          createdAt: '2026-12-20T00:00:00Z',
+          extra: {
+            password: secretPassword,
+            token: secretToken,
+            oauthToken: secretToken,
+            jwk: { kty: 'OKP', crv: 'Ed25519', x: 'public-x-value', d: secretJwkD },
+            symKey: { kty: 'oct', k: secretJwkK },
+          },
+        } as any,
+      ],
+      linkedJobs: [],
+      linkedApps: [],
+      linkedAppVersions: [],
+      linkedMemories: [
+        {
+          id: 'mem-1',
+          category: 'fact',
+          content: `GitHub token ${secretGh} and Bearer ${secretBearer}`,
+          updatedAt: '2026-12-20T00:00:00Z',
+        },
+      ],
+      linkedReviews: [],
+      linkedReceipts: [],
+    },
+    {
+      rating: 'down',
+      note: `Failed with key ${secretAws}`,
+      includeDiagnostics: true,
+      feedbackId: 'fb-redact-test',
+      submittedAt: '2026-12-20T00:00:00Z',
+    },
+  );
+
+  for (const leak of [
+    secretSk,
+    secretGh,
+    secretAws,
+    secretBearer,
+    secretPassword,
+    secretToken,
+    secretJwkD,
+    secretJwkK,
+  ]) {
+    assert.equal(result.json.includes(leak), false, `serialized JSON must not leak ${leak}`);
+    assert.equal(JSON.stringify(result.bundle).includes(leak), false, `bundle object must not leak ${leak}`);
+  }
+
+  const trace = result.bundle.traces?.[0] as any;
+  assert.deepEqual(trace.usage, { promptTokens: 120, completionTokens: 45, totalTokens: 165 });
+  assert.equal(trace.extra.password, '[redacted]');
+  assert.equal(trace.extra.token, '[redacted]');
+  assert.equal(trace.extra.oauthToken, '[redacted]');
+  assert.equal(trace.extra.jwk.x, 'public-x-value');
+  assert.equal(trace.extra.jwk.d, '[redacted]');
+  assert.equal(trace.extra.symKey.k, '[redacted]');
+  assert.ok(String((result.bundle.messages?.[0] as any).content).includes('Bearer [redacted]'));
+});
+
+test('buildConversationBundle redacts JSON-encoded tool arguments, URL credentials/query secrets, Basic auth, stringified RSA JWKs, and preserves inline error context', () => {
+  const secrets = [
+    'custom_secret_987654321',
+    'hunter2secret',
+    'tok_999888777',
+    'opaque_tok_12345',
+    'my_secret_value_123',
+    'my_top_secret',
+    'secret_tok_123',
+    'my_key_999',
+    'abc123456',
+    'oauth_code_123',
+    'supersecretpass',
+    'YWxpY2U6cGFzcw==',
+    'dXNlcjpwYXNz',
+    'rsa-priv-d-secret',
+    'rsa-priv-p-secret',
+    'rsa-priv-q-secret',
+    'rsa-priv-dp-secret',
+    'rsa-priv-dq-secret',
+    'rsa-priv-qi-secret',
+    'mysecret123456',
+    'at_123456789',
+  ];
+
+  const rsaJwkJson = JSON.stringify({
+    kty: 'RSA',
+    n: 'rsa-pub-modulus',
+    e: 'AQAB',
+    d: 'rsa-priv-d-secret',
+    p: 'rsa-priv-p-secret',
+    q: 'rsa-priv-q-secret',
+    dp: 'rsa-priv-dp-secret',
+    dq: 'rsa-priv-dq-secret',
+    qi: 'rsa-priv-qi-secret',
+  });
+
+  const result = buildConversationBundle(
+    {
+      owner: 'did:example:alice',
+      conversation: {
+        id: 'conv-redact-2',
+        title: 'API debugging',
+        createdAt: '2026-12-20T00:00:00Z',
+        updatedAt: '2026-12-20T00:00:00Z',
+      },
+      safeMessages: [
+        {
+          id: 'm-url',
+          role: 'user',
+          content:
+            'GET https://api.example.com/v1/items?token=secret_tok_123&key=my_key_999&apikey=abc123456&code=oauth_code_123&page=2',
+          createdAt: '2026-12-20T00:00:00Z',
+        },
+        {
+          id: 'm-auth',
+          role: 'user',
+          content:
+            'Connect https://alice:supersecretpass@host/v1 with Authorization: Basic YWxpY2U6cGFzcw== or Basic dXNlcjpwYXNz (Basic authentication docs)',
+          createdAt: '2026-12-20T00:00:00Z',
+        },
+        {
+          id: 'm-assign',
+          role: 'assistant',
+          content: 'Error loading config: API_KEY=mysecret123456 on line 42',
+          createdAt: '2026-12-20T00:00:00Z',
+        },
+        {
+          id: 'm-query-assign',
+          role: 'assistant',
+          content: 'Failed GET https://api.example.com/v1?access_token=at_123456789&page=2',
+          createdAt: '2026-12-20T00:00:00Z',
+        },
+        {
+          id: 'm-embedded-rsa',
+          role: 'assistant',
+          content: `Truncated key dump: ${rsaJwkJson.slice(0, -1)}`,
+          createdAt: '2026-12-20T00:00:00Z',
+        },
+      ],
+      traces: [
+        {
+          schemaVersion: 1,
+          traceId: 'trace-redact-2',
+          kind: 'assistant.turn',
+          conversationId: 'conv-redact-2',
+          status: 'completed',
+          createdAt: '2026-12-20T00:00:00Z',
+          rounds: [
+            {
+              toolCalls: [
+                {
+                  name: 'call_api',
+                  arguments: JSON.stringify({
+                    apiKey: 'custom_secret_987654321',
+                    password: 'hunter2secret',
+                    access_token: 'tok_999888777',
+                    token: 'opaque_tok_12345',
+                    api_key: 'my_secret_value_123',
+                    secret: 'my_top_secret',
+                    endpoint: 'https://api.example.com/v1?token=secret_tok_123&page=2',
+                  }),
+                },
+              ],
+              rawOutput: rsaJwkJson,
+            },
+          ],
+        } as any,
+      ],
+      linkedJobs: [],
+      linkedApps: [],
+      linkedAppVersions: [],
+      linkedMemories: [],
+      linkedReviews: [],
+      linkedReceipts: [],
+    },
+    {
+      rating: 'down',
+      note: 'Embedded JSON: {"apiKey":"custom_secret_987654321","password":"hunter2secret"}',
+      includeDiagnostics: true,
+      feedbackId: 'fb-redact-test-2',
+      submittedAt: '2026-12-20T00:00:00Z',
+    },
+  );
+
+  for (const leak of secrets) {
+    assert.equal(result.json.includes(leak), false, `serialized JSON must not leak ${leak}`);
+  }
+
+  const msgs = result.bundle.messages as Array<{ id: string; content: string }>;
+  assert.equal(
+    msgs.find(m => m.id === 'm-url')?.content,
+    'GET https://api.example.com/v1/items?token=[redacted]&key=[redacted]&apikey=[redacted]&code=[redacted]&page=2',
+  );
+  assert.equal(
+    msgs.find(m => m.id === 'm-auth')?.content,
+    'Connect https://[redacted]@host/v1 with Authorization: Basic [redacted] or Basic [redacted] (Basic authentication docs)',
+  );
+  assert.equal(msgs.find(m => m.id === 'm-assign')?.content, 'Error loading config: API_KEY=[redacted] on line 42');
+  assert.equal(
+    msgs.find(m => m.id === 'm-query-assign')?.content,
+    'Failed GET https://api.example.com/v1?access_token=[redacted]&page=2',
+  );
+  const embeddedRsa = msgs.find(m => m.id === 'm-embedded-rsa')?.content ?? '';
+  assert.ok(embeddedRsa.includes('"n":"rsa-pub-modulus"'));
+  assert.ok(embeddedRsa.includes('"p":"[redacted]"'));
+  assert.ok(embeddedRsa.includes('"qi":"[redacted]"'));
+
+  const round = (result.bundle.traces?.[0] as any).rounds[0];
+  const parsedArgs = JSON.parse(round.toolCalls[0].arguments);
+  assert.deepEqual(parsedArgs, {
+    apiKey: '[redacted]',
+    password: '[redacted]',
+    access_token: '[redacted]',
+    token: '[redacted]',
+    api_key: '[redacted]',
+    secret: '[redacted]',
+    endpoint: 'https://api.example.com/v1?token=[redacted]&page=2',
+  });
+  const parsedRsa = JSON.parse(round.rawOutput);
+  assert.deepEqual(parsedRsa, {
+    kty: 'RSA',
+    n: 'rsa-pub-modulus',
+    e: 'AQAB',
+    d: '[redacted]',
+    p: '[redacted]',
+    q: '[redacted]',
+    dp: '[redacted]',
+    dq: '[redacted]',
+    qi: '[redacted]',
+  });
+});
+
+test('listAllProjectedMessages excludes SessionDocument tombstones even when physical DWN deletion fails and never falls back on projection error', async () => {
+  const conv = { id: 'conv-search-tombstone', title: 'Demo' };
+  const raw = [
+    {
+      id: 'msg-0',
+      logicalId: 'key-0',
+      role: 'user' as const,
+      content: 'removed-prism',
+      createdAt: '2026-12-01T01:02:03.000Z',
+      conversationId: conv.id,
+    },
+    {
+      id: 'msg-1',
+      logicalId: 'key-1',
+      role: 'user' as const,
+      content: 'retained-orchid',
+      createdAt: '2026-12-01T01:02:04.000Z',
+      conversationId: conv.id,
+    },
+    {
+      id: 'msg-2',
+      logicalId: 'key-2',
+      role: 'assistant' as const,
+      content: 'cross-device-deleted',
+      createdAt: '2026-12-01T01:02:05.000Z',
+      conversationId: conv.id,
+    },
+  ];
+  const doc = new SessionDocument(conv.id);
+  doc.seedLegacy(conv, raw);
+  let failProject = false;
+  const ctx: any = {
+    localAccess: async () => ({ connectedDid: 'did:example:alice' }),
+    sessionsAuthorized: async () => true,
+    list: async () => raw,
+    remove: async () => {
+      throw new Error('offline');
+    },
+    changed: () => {},
+    getConversationCrdt: () => ({
+      removeMessage: async (_o: string, _cid: string, key: string) => doc.removeMessage(key),
+      project: async (_o: string, _c: any, rows: any[]) => {
+        if (failProject) throw new Error('crdt unavailable');
+        const snap = doc.snapshot();
+        return { deleted: snap.deleted, messages: projectSessionMessages(snap, rows) };
+      },
+    }),
+  };
+
+  // Delayed physical removal: remove() throws offline, but SessionDocument tombstone persists.
+  await deleteConversationMessages(ctx, conv.id, [raw[0]], 'did:example:alice');
+  // Cross-device tombstone applied directly to the session document.
+  doc.removeMessage('key-2');
+
+  const projected = await listAllProjectedMessages(ctx, [conv], 'did:example:alice');
+  assert.deepEqual(
+    projected.map(m => m.content),
+    ['retained-orchid'],
+  );
+
+  // Projection errors must propagate instead of falling back to raw unprojected rows.
+  failProject = true;
+  await assert.rejects(listAllProjectedMessages(ctx, [conv], 'did:example:alice'), /crdt unavailable/);
 });

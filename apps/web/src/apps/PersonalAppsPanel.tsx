@@ -178,12 +178,7 @@ export default function PersonalAppsPanel({
     focusJob(job.id, job);
     void refresh();
   };
-  const [confirmUnverifiedVersion, setConfirmUnverifiedVersion] = useState<string | undefined>(undefined);
-  useEffect(() => {
-    setConfirmUnverifiedVersion(undefined);
-  }, [selected?.appId, previewVersion]);
-
-  const publish = (app: PersonalApp, versionId: string, acknowledgeUnverifiedVersionId?: string) =>
+  const publish = (app: PersonalApp, versionId: string) =>
     action('publish', async () => {
       await withApprovalReason({ purpose: `Publish “${app.name}” as a live personal app.` }, () =>
         browserBackground.ensureReady([APPS_PROTOCOL_URI], 'write'),
@@ -193,9 +188,7 @@ export default function PersonalAppsPanel({
         appId: app.appId,
         versionId,
         expectedPublishedVersion: app.publishedVersion ?? null,
-        ...(acknowledgeUnverifiedVersionId ? { acknowledgeUnverifiedVersionId } : {}),
       });
-      setConfirmUnverifiedVersion(undefined);
       closePreview();
       focusJob(job.id, job);
     });
@@ -233,8 +226,7 @@ export default function PersonalAppsPanel({
         browserBackground.ensureReady([APPS_PROTOCOL_URI], 'write'),
       );
       if (browserData.getSnapshot().did !== ownerDid) throw new Error('The connected wallet changed.');
-      const additiveUpdates = (app.schemaUpdates ?? []).filter(u => u.compatibility === 'additive');
-      const updatedNames = additiveUpdates.map(u => u.label).join(', ');
+      const updatedNames = (app.schemaUpdates ?? []).map(u => u.label).join(', ');
       // Keep each existing binding's exact permissions (including read-only and delete-only)
       // without passing writeModules, which would promote delete-only bindings to write.
       const job = await browserBackground.submit('apps.build', {
@@ -366,9 +358,7 @@ export default function PersonalAppsPanel({
                     ? job
                     : undefined;
                 const hasNewPreview = Boolean(app.publishedVersion && app.publishedVersion !== app.currentVersion);
-                const hasBreakingSchema = Boolean(app.schemaUpdates?.some(u => u.compatibility === 'breaking'));
-                const hasAdditiveSchema = Boolean(app.schemaUpdates?.some(u => u.compatibility === 'additive'));
-                const hasUnknownSchema = Boolean(app.schemaUpdates?.some(u => u.compatibility === 'unknown'));
+                const hasSchemaUpdates = Boolean(app.schemaUpdates?.length);
                 return (
                   <article className="personal-app-row" key={app.appId}>
                     <InitialTile label={app.name} hueKey={app.appId} size="lg" />
@@ -377,26 +367,13 @@ export default function PersonalAppsPanel({
                         <h2>{app.name}</h2>
                         <span className="background-status">{state}</span>
                         {host && <span className="app-published-host">{host}</span>}
-                        {hasBreakingSchema ? (
-                          <span className="pill" data-testid="schema-breaking-pill">
-                            Breaking schema change
-                          </span>
-                        ) : hasAdditiveSchema ? (
-                          <span className="pill" data-testid="schema-additive-pill">
+                        {hasSchemaUpdates && (
+                          <span className="pill" data-testid="schema-updated-pill">
                             Schema updated
                           </span>
-                        ) : hasUnknownSchema ? (
-                          <span className="pill" data-testid="schema-unknown-pill">
-                            Schema status unknown
-                          </span>
-                        ) : null}
+                        )}
                       </header>
                       {app.description && <p>{app.description}</p>}
-                      {hasBreakingSchema && (
-                        <p className="field-hint">
-                          A bound collection has incompatible schema changes; review versions before rebuilding.
-                        </p>
-                      )}
                       <div className="app-meta-line">
                         {names.length > 1 ? (
                           <details className="app-modules-used">
@@ -424,14 +401,14 @@ export default function PersonalAppsPanel({
                           {activeJob.status === 'waiting_review' ? 'Answer questions' : 'View build'}
                         </button>
                       )}
-                      {!activeJob && hasAdditiveSchema && !hasBreakingSchema && (
+                      {!activeJob && hasSchemaUpdates && (
                         <button
                           type="button"
                           className="button secondary"
                           disabled={!!busy}
                           onClick={() => void rebuildWithNewFields(app)}
                         >
-                          <RefreshCw size={14} aria-hidden="true" /> Rebuild with new fields
+                          <RefreshCw size={14} aria-hidden="true" /> Rebuild app
                         </button>
                       )}
                       <PublishedAppLinks
@@ -518,17 +495,16 @@ export default function PersonalAppsPanel({
             <button type="button" className="button secondary" disabled={!!busy} onClick={() => revise(selected)}>
               <Pencil size={14} /> Edit app
             </button>
-            {selected.schemaUpdates?.some(u => u.compatibility === 'additive') &&
-              !selected.schemaUpdates?.some(u => u.compatibility === 'breaking') && (
-                <button
-                  type="button"
-                  className="button secondary"
-                  disabled={!!busy}
-                  onClick={() => void rebuildWithNewFields(selected)}
-                >
-                  <RefreshCw size={14} aria-hidden="true" /> Rebuild with new fields
-                </button>
-              )}
+            {Boolean(selected.schemaUpdates?.length) && (
+              <button
+                type="button"
+                className="button secondary"
+                disabled={!!busy}
+                onClick={() => void rebuildWithNewFields(selected)}
+              >
+                <RefreshCw size={14} aria-hidden="true" /> Rebuild app
+              </button>
+            )}
             {(() => {
               const activeMeta = versions.find(item => item.versionId === previewVersion);
               const activeStatus = activeMeta?.verification?.status;
@@ -549,7 +525,6 @@ export default function PersonalAppsPanel({
                 );
               }
               const blocked = activeStatus === 'failed' || activeStatus === 'unavailable';
-              const needsReviewConfirm = activeStatus === 'workflow_unverified';
               const publishingSelected =
                 busy === 'publish' ||
                 jobs.some(
@@ -563,51 +538,21 @@ export default function PersonalAppsPanel({
                   className="button primary"
                   disabled={!previewVersion || !!busy || blocked || publishingSelected}
                   onClick={() => {
-                    if (!previewVersion) return;
-                    if (needsReviewConfirm) setConfirmUnverifiedVersion(previewVersion);
-                    else void publish(selected, previewVersion);
+                    if (previewVersion) void publish(selected, previewVersion);
                   }}
                 >
                   <UploadCloud size={14} />
                   {publishingSelected
                     ? 'Publishing…'
-                    : needsReviewConfirm
-                      ? 'Publish after review'
-                      : previewVersion && previewVersion !== selected.currentVersion
-                        ? 'Publish this earlier version'
-                        : selected.publishedVersion
-                          ? 'Publish update'
-                          : 'Publish'}
+                    : previewVersion && previewVersion !== selected.currentVersion
+                      ? 'Publish this earlier version'
+                      : selected.publishedVersion
+                        ? 'Publish update'
+                        : 'Publish'}
                 </button>
               );
             })()}
           </div>
-          {confirmUnverifiedVersion && previewVersion === confirmUnverifiedVersion && (
-            <div className="app-verification-note is-warn" role="status">
-              <span className="app-verification-pill">Confirm publish</span>
-              <span>
-                Automated workflow checks did not complete for this version. Confirm after inspecting the preview below.
-              </span>
-              <div className="app-card-actions" style={{ marginTop: 8 }}>
-                <button
-                  type="button"
-                  className="button secondary small"
-                  disabled={!!busy}
-                  onClick={() => setConfirmUnverifiedVersion(undefined)}
-                >
-                  Cancel
-                </button>
-                <button
-                  type="button"
-                  className="button primary small"
-                  disabled={!!busy}
-                  onClick={() => void publish(selected, confirmUnverifiedVersion, confirmUnverifiedVersion)}
-                >
-                  Confirm &amp; publish this version
-                </button>
-              </div>
-            </div>
-          )}
           {previewError && (
             <p className="background-error" role="alert">
               {previewError}

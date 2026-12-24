@@ -194,10 +194,6 @@ test('Plan 18 & Plan 20: single-query app_list (zero N+1), additive/breaking/unk
           { id: 'desktop', completed: true },
           { id: 'mobile', completed: true },
         ],
-        requestedCheckIds: ['boot'],
-        executedCheckIds: ['boot'],
-        passedCheckIds: ['boot'],
-        failedChecks: [],
         timedOut: false,
       },
       manifest: {
@@ -358,7 +354,7 @@ test('Plan 18 & Plan 20: single-query app_list (zero N+1), additive/breaking/unk
       versionHistoryStatus: string;
       apps: Array<{
         appId: string;
-        schemaUpdates?: Array<{ compatibility: string }>;
+        schemaUpdates?: Array<{ module: string; currentFingerprint: string; summary: string }>;
         verification?: { status: string };
         versionsUrl: string;
         rebuildUrl: string;
@@ -374,14 +370,16 @@ test('Plan 18 & Plan 20: single-query app_list (zero N+1), additive/breaking/unk
     const b = listed.apps.find(x => x.appId === appBeta.appId)!;
     const g = listed.apps.find(x => x.appId === appGamma.appId)!;
 
-    assert.equal(a.schemaUpdates?.[0]?.compatibility, 'additive');
+    assert.equal(a.schemaUpdates?.[0]?.summary, 'Schema changed — rebuild app');
+    assert.ok(a.schemaUpdates?.[0]?.currentFingerprint);
     assert.equal(a.verification?.status, 'verified');
     assert.equal(a.versions?.[0]?.versionId, v2, 'sorted newest first');
     assert.equal(a.versions?.[1]?.versionId, v1);
     assert.ok(a.versionsUrl.includes(appAlpha.appId));
     assert.ok(a.rebuildUrl.includes('action=rebuild'));
-    assert.equal(b.schemaUpdates?.[0]?.compatibility, 'breaking');
-    assert.equal(g.schemaUpdates?.[0]?.compatibility, 'unknown');
+    assert.equal(b.schemaUpdates?.[0]?.summary, 'Schema changed — rebuild app');
+    assert.equal(g.schemaUpdates?.[0]?.currentFingerprint, '');
+    assert.match(g.schemaUpdates?.[0]?.summary ?? '', /unavailable/i);
 
     // 2. Failed version history lookup is distinguished from empty history!
     failVersionQuery = true;

@@ -8,7 +8,6 @@ import {
   VoiceCaptureError,
   type CapturedVoiceAudio,
 } from './voice-capture';
-import { LiveSpeechTranscriber, STREAM_SAMPLE_RATE, type StreamTranscribeFn } from './voice-pcm-stream';
 
 export type VoiceMonitorMode = 'listening' | 'barge-in' | 'paused';
 
@@ -18,9 +17,6 @@ export interface VoiceMonitorOptions {
   onLevel?: (level: number) => void;
   onSpeechStart?: () => void;
   onSpeechDiscard?: () => void;
-  onPartialTranscript?: (text: string) => void;
-  onFinalizing?: () => void;
-  transcribeStream?: StreamTranscribeFn;
   onUtterance: (audio: CapturedVoiceAudio) => void;
   onBargeIn: () => void;
   onError?: (error: VoiceCaptureError) => void;
@@ -89,27 +85,6 @@ export async function startVoiceMonitor(options: VoiceMonitorOptions): Promise<V
   let bargeInEnteredAt = 0;
   let bargeInCandidateSince = 0;
 
-  // Keep 1.0 s of pre-speech audio so quiet opening words ("I'm going to...") are never clipped
-  const PRE_SPEECH_MAX_SAMPLES = Math.round(STREAM_SAMPLE_RATE * 1.0);
-  let preSpeechChunks: Float32Array[] = [];
-  let preSpeechSamples = 0;
-
-  const liveTranscriber = options.transcribeStream
-    ? new LiveSpeechTranscriber({
-        transcribe: options.transcribeStream,
-        onPartial: text => {
-          if (disposed || mode !== 'listening' || isCommitting()) return;
-          if (vad.speechDetected || !handsFree) options.onPartialTranscript?.(text);
-        },
-      })
-    : null;
-
-  const resetLiveBuffers = () => {
-    liveTranscriber?.reset();
-    preSpeechChunks = [];
-    preSpeechSamples = 0;
-  };
-
   let mic!: Awaited<ReturnType<typeof createMicMonitor>>;
 
   const stopRecorderSilently = (): Promise<void> => {
@@ -117,7 +92,6 @@ export async function startVoiceMonitor(options: VoiceMonitorOptions): Promise<V
     activeSegment = undefined;
     vad.resetSpeech();
     segmentPeakRms = 0;
-    resetLiveBuffers();
     if (!active) return stoppingRecorder ?? Promise.resolve();
     active.recorder.ondataavailable = null;
     if (active.recorder.state === 'inactive') return stoppingRecorder ?? Promise.resolve();
@@ -175,46 +149,12 @@ export async function startVoiceMonitor(options: VoiceMonitorOptions): Promise<V
     const elapsedMs = Date.now() - segmentStartedAt;
     const peak = segmentPeakRms;
     const hadFrames = mic.sawAnalyserFrames();
-    const useLiveStream = Boolean(
-      liveTranscriber &&
-        mic.hasLivePcm() &&
-        liveTranscriber.hasAudio &&
-        (liveTranscriber.hasSpeech || allowManualShort),
-    );
     activeSegment = undefined;
     vad.resetSpeech();
     segmentPeakRms = 0;
     mode = 'paused';
 
     try {
-      if (useLiveStream && liveTranscriber) {
-        active.ondataavailable = null;
-        try {
-          if (active.state !== 'inactive') active.stop();
-        } catch {}
-        options.onFinalizing?.();
-        const transcript = (await liveTranscriber.finalize(controller.signal)).trim();
-        if (disposed || genAtStart !== modeGen || controller.signal.aborted) return;
-        resetLiveBuffers();
-        if (!transcript) {
-          if (commitGen === genAtStart) commitGen = null;
-          if (commitAbort === controller) commitAbort = null;
-          if (!allowManualShort) {
-            if (!muted) {
-              mode = 'listening';
-              startRecorderSegment();
-              options.onSpeechDiscard?.();
-            }
-          } else {
-            options.onError?.(new VoiceCaptureError('empty-audio', 'No speech was detected. Try speaking again.'));
-          }
-          return;
-        }
-        options.onUtterance({ audio: '', format: 'wav', durationMs: elapsedMs, bytes: 0, transcript });
-        return;
-      }
-
-      resetLiveBuffers();
       const blob = await stopRecorderToBlob(
         active,
         segmentChunks,
@@ -256,25 +196,6 @@ export async function startVoiceMonitor(options: VoiceMonitorOptions): Promise<V
     onTrackEnded: () => {
       if (!disposed) options.onTrackEnded?.();
     },
-    ...(liveTranscriber
-      ? {
-          onPcm16k: (pcm16k: Float32Array) => {
-            if (disposed || muted || mode !== 'listening' || isCommitting()) return;
-            if (!handsFree) {
-              liveTranscriber.pushSamples(pcm16k, true);
-            } else if (!vad.speechDetected) {
-              preSpeechChunks.push(pcm16k);
-              preSpeechSamples += pcm16k.length;
-              while (preSpeechSamples > PRE_SPEECH_MAX_SAMPLES && preSpeechChunks.length > 1) {
-                const dropped = preSpeechChunks.shift()!;
-                preSpeechSamples -= dropped.length;
-              }
-            } else {
-              liveTranscriber.pushSamples(pcm16k, vad.speechFrame);
-            }
-          },
-        }
-      : {}),
     onFrame: ({ now, rms: effectiveRms, visualLevel, speechBandActive }) => {
       options.onLevel?.(visualLevel);
       if (muted) return;
@@ -290,15 +211,9 @@ export async function startVoiceMonitor(options: VoiceMonitorOptions): Promise<V
         if (event === 'idle' && handsFree && now - segmentStartedAt >= IDLE_RECORDER_ROTATE_MS) {
           startRecorderSegment();
         } else if (event === 'started') {
-          if (liveTranscriber && preSpeechChunks.length) {
-            for (const buffered of preSpeechChunks) liveTranscriber.pushSamples(buffered, true, now);
-            preSpeechChunks = [];
-            preSpeechSamples = 0;
-          }
           options.onSpeechStart?.();
-        } else if (event === 'speech' || event === 'commit') {
-          liveTranscriber?.tick(vad.speechFrame, now);
-          if (event === 'commit') void commitSegment(false);
+        } else if (event === 'commit') {
+          void commitSegment(false);
         }
       } else if (mode === 'barge-in' && handsFree) {
         if (now - bargeInEnteredAt >= BARGE_IN_GRACE_MS) {
@@ -390,7 +305,6 @@ export async function startVoiceMonitor(options: VoiceMonitorOptions): Promise<V
       if (typeof document !== 'undefined') {
         document.removeEventListener('visibilitychange', onVisibilityChange);
       }
-      liveTranscriber?.dispose();
       void stopRecorderSilently();
       mic.dispose();
     },

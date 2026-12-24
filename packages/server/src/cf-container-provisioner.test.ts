@@ -3,7 +3,6 @@ import assert from 'node:assert/strict';
 import { createHash } from 'node:crypto';
 import { CloudflareContainerProvisioner } from './cf-container-provisioner.js';
 import { generateEd25519KeyPair } from '@briand/shared/capability-contract';
-import { SoftwareEnclaveAttestationProvider } from '@briand/shared/enclave-attestation';
 import { verifySplitPlaneAssertion, type GatewayToMachineClaims } from '@briand/shared/split-plane-auth';
 
 describe('CloudflareContainerProvisioner', () => {
@@ -17,14 +16,6 @@ describe('CloudflareContainerProvisioner', () => {
       'deriveKey',
     ])) as CryptoKeyPair;
     const enclavePublicKeyJwk = await crypto.subtle.exportKey('jwk', ecdh.publicKey);
-    const attProv = new SoftwareEnclaveAttestationProvider({
-      machineId,
-      ownerDidHash: ownerHash,
-      enclavePublicKeyJwk,
-      coordinatorPublicKeyJwk: gatewayKeys.publicKeyJwk,
-      coordinatorPrivateKey: gatewayKeys.privateKey,
-      pcrs: { pcr0: '11', PCR_1: '22', PCR0: '33' },
-    });
     const calls: string[] = [];
     let state = 'suspended';
     let volumeExists = true;
@@ -71,18 +62,11 @@ describe('CloudflareContainerProvisioner', () => {
         });
         assert.equal(verified.valid, true);
         healthAttempts++;
-        const att = await attProv.issueAttestation({
-          nonce: healthMode === 'nonce' ? 'bad' : (url.searchParams.get('nonce') ?? ''),
-        });
-        att.pcrs = { PCR0: '33', pcr0: '11', PCR_1: '22' };
-        if (healthMode === 'sig') att.signatureOrQuote = 'A'.repeat(att.signatureOrQuote.length);
         return Response.json({
           ok: true,
           machineId: healthMode === 'machine' ? 'cf-wkr-x' : machineId,
           ownerDid: healthMode === 'owner' ? 'did:dht:x' : ownerDid,
           enclavePublicKeyJwk,
-          coordinatorPublicKeyJwk: gatewayKeys.publicKeyJwk,
-          enclaveAttestation: att,
         });
       }
       if (method === 'POST' && url.pathname === `/proxy/${ownerHash}/internal/worker/prepare-suspend`) {
@@ -149,12 +133,10 @@ describe('CloudflareContainerProvisioner', () => {
       gatewayPublicKeyJwk: gatewayKeys.publicKeyJwk,
     };
     const woke = await provisioner.wakeMachine(machineId, wakeOpts);
-    assert.ok(woke.state === 'awake' && woke.enclavePublicKeyJwk && woke.enclaveAttestation && healthAttempts === 1);
+    assert.ok(woke.state === 'awake' && woke.enclavePublicKeyJwk && healthAttempts === 1);
     for (const [m, re] of [
       ['machine', /machineId/],
       ['owner', /ownerDid/],
-      ['nonce', /nonce/],
-      ['sig', /attestation failed/],
     ] as const) {
       [healthMode, healthAttempts] = [m, 0];
       await assert.rejects(() => provisioner.wakeMachine(machineId, wakeOpts), re);

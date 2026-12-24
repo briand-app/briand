@@ -373,10 +373,8 @@ export class CloudCoordinator implements EnclaveDelegatedSessionBridge, EnclaveD
       region: provisioned.region,
       internalUrl: provisioned.internalUrl,
       enclavePublicKeyJwk: provisioned.enclavePublicKeyJwk,
-      coordinatorPublicKeyJwk: provisioned.coordinatorPublicKeyJwk,
-      enclaveAttestation: provisioned.enclaveAttestation,
     });
-    return ledgerMachineToProvisioned(row, this.now);
+    return ledgerMachineToProvisioned(row);
   }
 
   async wakeMachine(accountId: string): Promise<ProvisionedMachine> {
@@ -398,7 +396,7 @@ export class CloudCoordinator implements EnclaveDelegatedSessionBridge, EnclaveD
         this.fleetLedger.countMachineOps(accountId) === 0
       ) {
         this.scheduleIdleSuspendIfNeeded(accountId);
-        return ledgerMachineToProvisioned(row, this.now);
+        return ledgerMachineToProvisioned(row);
       }
     }
 
@@ -429,11 +427,9 @@ export class CloudCoordinator implements EnclaveDelegatedSessionBridge, EnclaveD
       const updated = this.fleetLedger.updateMachineMetadata(accountId, {
         internalUrl: woke.internalUrl ?? ensured.internalUrl ?? null,
         ...(woke.enclavePublicKeyJwk ? { enclavePublicKeyJwk: woke.enclavePublicKeyJwk } : {}),
-        ...(woke.coordinatorPublicKeyJwk ? { coordinatorPublicKeyJwk: woke.coordinatorPublicKeyJwk } : {}),
-        ...(woke.enclaveAttestation ? { enclaveAttestation: woke.enclaveAttestation } : {}),
       });
 
-      const provisionResult = ledgerMachineToProvisioned(updated, this.now);
+      const provisionResult = ledgerMachineToProvisioned(updated);
       const awake = Date.now();
 
       if (!this.syncedAwakeMachines.has(accountId) || this.fleetLedger.countMachineOps(accountId) > 0) {
@@ -484,10 +480,10 @@ export class CloudCoordinator implements EnclaveDelegatedSessionBridge, EnclaveD
     }
     await this.suspending.get(accountId);
     const row = this.fleetLedger.getMachine(accountId);
-    if (!row || row.status !== 'running') return row && ledgerMachineToProvisioned(row, this.now);
+    if (!row || row.status !== 'running') return row && ledgerMachineToProvisioned(row);
     // Work that began while this was waiting keeps the machine: idling out is never worth a lost request.
     if (options.onlyIfIdle && (this.inFlight.has(accountId) || this.wakeInFlight.has(accountId))) {
-      return ledgerMachineToProvisioned(row, this.now);
+      return ledgerMachineToProvisioned(row);
     }
     this.verifiedAwake.delete(accountId);
     // Registered in the same step as the check above, with nothing awaited between: from here a new request
@@ -500,7 +496,7 @@ export class CloudCoordinator implements EnclaveDelegatedSessionBridge, EnclaveD
         gatewayPrivateKey: keys.privateKey,
       });
       this.syncedAwakeMachines.delete(accountId);
-      return ledgerMachineToProvisioned(this.fleetLedger.markMachineSuspended(accountId), this.now);
+      return ledgerMachineToProvisioned(this.fleetLedger.markMachineSuspended(accountId));
     })();
     const settled = task.then(
       () => {},
@@ -556,21 +552,17 @@ export class CloudCoordinator implements EnclaveDelegatedSessionBridge, EnclaveD
   }
 
   /**
-   * Returns public machine metadata and enclave attestation for `accountId`,
-   * ensuring the machine record if missing or attestation is stale, without
-   * waking a suspended container.
+   * Returns public machine metadata for `accountId`, ensuring the machine
+   * record if missing, without waking a suspended container.
    */
   async getMachineStatus(accountId: string): Promise<MachineStatusView> {
     let ledgerMachine = this.fleetLedger.getMachine(accountId);
-    const nowMs = Date.parse(this.now()) || Date.now();
-    const attestationStale =
-      !ledgerMachine?.enclaveAttestation || Date.parse(ledgerMachine.enclaveAttestation.expiresAt) <= nowMs + 300_000;
     let machine: ProvisionedMachine;
-    if (!ledgerMachine || attestationStale) {
+    if (!ledgerMachine) {
       machine = await this.ensureMachine(accountId);
       ledgerMachine = this.fleetLedger.getMachine(accountId)!;
     } else {
-      machine = ledgerMachineToProvisioned(ledgerMachine, this.now);
+      machine = ledgerMachineToProvisioned(ledgerMachine);
     }
     return toPublicMachineStatus(machine, ledgerMachine);
   }

@@ -1,6 +1,5 @@
 import type { DatabaseSync, StatementSync } from 'node:sqlite';
 import { createHash, randomUUID } from 'node:crypto';
-import type { EnclaveAttestationDocument } from '@briand/shared/enclave-attestation';
 import { openSecureSqliteDatabase } from './sqlite.js';
 
 export type MachineStatus = 'running' | 'suspended';
@@ -17,15 +16,12 @@ export interface FleetMachineState {
   activeStartedAt: string | null;
   internalUrl?: string;
   enclavePublicKeyJwk?: JsonWebKey;
-  coordinatorPublicKeyJwk?: { kty: 'OKP'; crv: 'Ed25519'; x: string };
-  enclaveAttestation?: EnclaveAttestationDocument;
   updatedAt: string;
 }
 
 const FORBIDDEN_KEY_FIELDS = new Set([
   'workerPrivateKeyJwk',
   'enclavePrivateKeyJwk',
-  'coordinatorPrivateKeyJwk',
   'sealedVaultEnvelope',
   'privateKeys',
 ]);
@@ -78,8 +74,6 @@ export class FleetLedger {
         active_started_at TEXT,
         internal_url TEXT,
         enclave_public_key_jwk TEXT,
-        coordinator_public_key_jwk TEXT,
-        enclave_attestation_json TEXT,
         updated_at TEXT NOT NULL
       );
       CREATE TABLE IF NOT EXISTS fleet_gateway_keys (
@@ -104,8 +98,8 @@ export class FleetLedger {
     this.insertMachineStmt = this.db.prepare(`
       INSERT INTO fleet_machines (
         account_id, tier, machine_id, volume_id, region, status,
-        active_compute_seconds, active_started_at, internal_url, enclave_public_key_jwk, coordinator_public_key_jwk, enclave_attestation_json, updated_at
-      ) VALUES (?, ?, ?, ?, ?, 'suspended', 0, NULL, ?, ?, ?, ?, ?)
+        active_compute_seconds, active_started_at, internal_url, enclave_public_key_jwk, updated_at
+      ) VALUES (?, ?, ?, ?, ?, 'suspended', 0, NULL, ?, ?, ?)
     `);
     this.updateMachineMetaStmt = this.db.prepare(`
       UPDATE fleet_machines
@@ -114,8 +108,6 @@ export class FleetLedger {
           region = ?,
           internal_url = ?,
           enclave_public_key_jwk = ?,
-          coordinator_public_key_jwk = ?,
-          enclave_attestation_json = ?,
           updated_at = ?
       WHERE account_id = ?
     `);
@@ -146,24 +138,15 @@ export class FleetLedger {
       region?: string;
       internalUrl?: string;
       enclavePublicKeyJwk?: JsonWebKey;
-      coordinatorPublicKeyJwk?: { kty: 'OKP'; crv: 'Ed25519'; x: string };
-      enclaveAttestation?: EnclaveAttestationDocument;
     } = {},
   ): FleetMachineState {
     const existing = this.getMachine(accountId);
     if (existing) {
-      const attestationChanged =
-        defaults.enclaveAttestation &&
-        (!existing.enclaveAttestation ||
-          defaults.enclaveAttestation.expiresAt !== existing.enclaveAttestation.expiresAt ||
-          defaults.enclaveAttestation.signatureOrQuote !== existing.enclaveAttestation.signatureOrQuote);
       if (
         (defaults.machineId && defaults.machineId !== existing.machineId) ||
         (defaults.volumeId && defaults.volumeId !== existing.volumeId) ||
         (defaults.internalUrl !== undefined && defaults.internalUrl !== existing.internalUrl) ||
-        (defaults.enclavePublicKeyJwk && !existing.enclavePublicKeyJwk) ||
-        (defaults.coordinatorPublicKeyJwk && !existing.coordinatorPublicKeyJwk) ||
-        attestationChanged
+        (defaults.enclavePublicKeyJwk && !existing.enclavePublicKeyJwk)
       ) {
         return this.updateMachineMetadata(accountId, defaults);
       }
@@ -176,11 +159,6 @@ export class FleetLedger {
     const volumeId = defaults.volumeId ?? `vol_${shortHash}`;
     const region = defaults.region ?? 'iad';
     if (defaults.enclavePublicKeyJwk) assertKeyFreeValue(defaults.enclavePublicKeyJwk, 'enclavePublicKeyJwk');
-    if (defaults.coordinatorPublicKeyJwk)
-      assertKeyFreeValue(defaults.coordinatorPublicKeyJwk, 'coordinatorPublicKeyJwk');
-    if (defaults.enclaveAttestation) {
-      assertKeyFreeValue(defaults.enclaveAttestation.enclavePublicKeyJwk, 'enclaveAttestation.enclavePublicKeyJwk');
-    }
     this.insertMachineStmt.run(
       accountId,
       tier,
@@ -189,8 +167,6 @@ export class FleetLedger {
       region,
       defaults.internalUrl ?? null,
       defaults.enclavePublicKeyJwk ? JSON.stringify(defaults.enclavePublicKeyJwk) : null,
-      defaults.coordinatorPublicKeyJwk ? JSON.stringify(defaults.coordinatorPublicKeyJwk) : null,
-      defaults.enclaveAttestation ? JSON.stringify(defaults.enclaveAttestation) : null,
       nowIso,
     );
     return this.getMachine(accountId)!;
@@ -204,20 +180,12 @@ export class FleetLedger {
       region?: string;
       internalUrl?: string | null;
       enclavePublicKeyJwk?: JsonWebKey;
-      coordinatorPublicKeyJwk?: { kty: 'OKP'; crv: 'Ed25519'; x: string };
-      enclaveAttestation?: EnclaveAttestationDocument;
     },
   ): FleetMachineState {
     const current = this.ensureMachine(accountId);
     const replaced = updates.machineId !== undefined && updates.machineId !== current.machineId;
     const enclaveJwk = updates.enclavePublicKeyJwk ?? (replaced ? undefined : current.enclavePublicKeyJwk);
-    const coordJwk = updates.coordinatorPublicKeyJwk ?? (replaced ? undefined : current.coordinatorPublicKeyJwk);
-    const attestation = updates.enclaveAttestation ?? (replaced ? undefined : current.enclaveAttestation);
     if (enclaveJwk) assertKeyFreeValue(enclaveJwk, 'enclavePublicKeyJwk');
-    if (coordJwk) assertKeyFreeValue(coordJwk, 'coordinatorPublicKeyJwk');
-    if (attestation) {
-      assertKeyFreeValue(attestation.enclavePublicKeyJwk, 'enclaveAttestation.enclavePublicKeyJwk');
-    }
 
     const internalUrl =
       updates.internalUrl === null
@@ -232,8 +200,6 @@ export class FleetLedger {
       updates.region ?? current.region,
       internalUrl,
       enclaveJwk ? JSON.stringify(enclaveJwk) : null,
-      coordJwk ? JSON.stringify(coordJwk) : null,
-      attestation ? JSON.stringify(attestation) : null,
       this.isoNow(),
       accountId,
     );
@@ -263,18 +229,6 @@ export class FleetLedger {
       ...(row.internal_url ? { internalUrl: String(row.internal_url) } : {}),
       ...(row.enclave_public_key_jwk
         ? { enclavePublicKeyJwk: JSON.parse(String(row.enclave_public_key_jwk)) as JsonWebKey }
-        : {}),
-      ...(row.coordinator_public_key_jwk
-        ? {
-            coordinatorPublicKeyJwk: JSON.parse(String(row.coordinator_public_key_jwk)) as {
-              kty: 'OKP';
-              crv: 'Ed25519';
-              x: string;
-            },
-          }
-        : {}),
-      ...(row.enclave_attestation_json
-        ? { enclaveAttestation: JSON.parse(String(row.enclave_attestation_json)) as EnclaveAttestationDocument }
         : {}),
       updatedAt: String(row.updated_at),
     };

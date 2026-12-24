@@ -246,7 +246,6 @@ function backgroundResponse(ctx: McpServerContext, job: BackgroundJob) {
       ? effective.result.publication
       : undefined;
   const publicationRequested = job.kind === 'apps.build' && result.publicationRequested === true;
-  const publicationHeld = job.kind === 'apps.build' && result.publicationState === 'held';
   const verificationStatus =
     isRecord(result.verification) && typeof result.verification.status === 'string'
       ? result.verification.status
@@ -258,14 +257,6 @@ function backgroundResponse(ctx: McpServerContext, job: BackgroundJob) {
       : {}),
     ...(links?.previewUrl ? { previewUrl: links.previewUrl } : {}),
     ...(publicationRequested ? { publicationStatus: job.publicationJob?.status ?? 'queued' } : {}),
-    ...(publicationHeld
-      ? {
-          publicationHeld: true,
-          publicationStatus: 'held',
-          message:
-            'Preview is ready, but automatic publishing was held because automated workflow checks did not complete. Review the preview in Briand before publishing.',
-        }
-      : {}),
     ...(verificationStatus ? { verificationStatus } : {}),
     ...(publication?.url ? { publishedUrl: publication.url } : {}),
   };

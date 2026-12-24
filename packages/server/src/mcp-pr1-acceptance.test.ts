@@ -731,7 +731,7 @@ test('PR1: host-compatible memory_propose schema, key-only rejection across all 
       scope: 'memory:read memory:propose',
     });
 
-    // Key-only rejected across MCP JSON-RPC, compat dispatch, and REST/OpenAPI
+    // Key-only rejected over MCP JSON-RPC, and legacy non-RPC dispatch is retired
     const rpcRes = await postMcpRpc<{ result: { isError: boolean; structuredContent: { error: string } } }>(
       baseUrl,
       tok.access_token,
@@ -749,14 +749,6 @@ test('PR1: host-compatible memory_propose schema, key-only rejection across all 
     });
     assert.equal(compatRes.status, 400);
     assert.equal(((await compatRes.json()) as { error: string }).error, 'invalid_request');
-
-    const restRes = await fetch(`${baseUrl}/mcp/tools/memory_propose`, {
-      method: 'POST',
-      headers: { Authorization: `Bearer ${tok.access_token}`, 'Content-Type': 'application/json' },
-      body: JSON.stringify({ idempotencyKey: 'k-only' }),
-    });
-    assert.equal(restRes.status, 400);
-    assert.equal(((await restRes.json()) as { error: string }).error, 'INVALID_ARGUMENTS');
 
     // 2. Direct MemoryMcpServer test: 240-char caller key with 20 items & retry + per-item key regrouping & conflicts
     const bg = createStubBackgroundWorkspace();

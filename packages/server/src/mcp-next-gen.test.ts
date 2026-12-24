@@ -1,12 +1,10 @@
 import assert from 'node:assert/strict';
-import { createHash } from 'node:crypto';
 import { mkdtempSync, rmSync } from 'node:fs';
 import { tmpdir } from 'node:os';
 import { join, resolve } from 'node:path';
 import test from 'node:test';
 import { fileURLToPath } from 'node:url';
 import { BRIAND_PROTOCOL_URI } from '@briand/shared/briand-protocol';
-import { BRIAND_AGENT_SKILL_MD } from '@briand/shared/briand-skill';
 import {
   fuseRecallRankings,
   isTemporallyActive,
@@ -16,19 +14,12 @@ import {
 } from '@briand/shared/memory';
 import { PROTOCOL_CATALOG } from '@briand/shared/protocol-catalog';
 import { parseTemporalBound } from '@briand/shared/record-temporal';
-import { createApp } from './app.js';
-import { InferenceAuth } from './inference-auth.js';
-import { BRIAND_SKILL_URI, MCP_SKILLS_EXTENSION } from './mcp/mcp-skills.js';
 import { createDefaultLocalConnectorEntry, MemoryMcpServer } from './mcp/server/index.js';
 import { MemorySemanticIndex, OpenRouterEmbeddingProvider, type MemoryEmbeddingProvider } from './memory-embeddings.js';
-import { startHttpServer } from './test-support/http-test-harness.js';
 import { InMemoryMcpStore } from './test-support/in-memory-mcp-store.js';
-import { createMcpFixtureInference, DEFAULT_TEST_ORIGIN, postMcpRpc } from './test-support/mcp-http-harness.js';
-import { OAuthIssuer } from './wallet-oauth/oidc-issuer.js';
 
 const EVENTS_URI = PROTOCOL_CATALOG.find(b => b.id === 'events')!.definition.module;
 const TASKS_URI = PROTOCOL_CATALOG.find(b => b.id === 'tasks')!.definition.module;
-const MASTER_KEY = 'mcp-next-gen-test-master-key-32-bytes!!';
 
 test('Item 1: temporal validity, stemming recall, coreContext brief, and RRF conflict preservation', async () => {
   const nowIso = '2026-12-21T16:00:00Z';
@@ -372,89 +363,6 @@ test('Item 1: memory_recall returns coreContext & hybrid results; record_search 
     sortedPage2.records.map(r => r.id),
     ['ev-1', 'ev-nodate'],
   );
-});
-
-test('Item 2: SEP-2640 skills discovery/read with SHA-256 verification and retired SEP-2663 tasks rejected', async () => {
-  const dir = mkdtempSync(join(tmpdir(), 'briand-nextgen-ext-'));
-  const issuer = new OAuthIssuer({ dbPath: join(dir, 'oauth.sqlite'), masterKey: MASTER_KEY });
-  const owner = 'did:dht:tasks-owner';
-  const app = createApp({
-    origin: DEFAULT_TEST_ORIGIN,
-    auth: new InferenceAuth({
-      managementVerifier: async () => true,
-      audience: [DEFAULT_TEST_ORIGIN],
-      secure: false,
-    }),
-    oauthIssuer: issuer,
-    inference: createMcpFixtureInference(),
-  });
-  const { server, baseUrl, close: closeServer } = await startHttpServer(app);
-
-  try {
-    const connA = await issuer.connectController.upsertConnectorEntry({
-      ownerDid: owner,
-      clientId: 'ext-client-a',
-      displayName: 'Ext Client A',
-      allowedProtocols: [BRIAND_PROTOCOL_URI, EVENTS_URI],
-      allowedMemoryScopes: ['*'],
-      grantedScopes: ['memory:read', 'module:read', 'module:prepare', 'apps:manage'],
-    });
-    const tokA = (
-      await issuer.issueAccessToken({
-        entry: connA,
-        resource: `${baseUrl}/mcp`,
-        scope: 'memory:read module:read module:prepare apps:manage',
-      })
-    ).access_token;
-
-    const statelessPost = async (method: string, params: Record<string, unknown>, mcpName?: string) =>
-      (await postMcpRpc(baseUrl, tokA, method, params, { stateless: true, mcpName })).body;
-
-    // 1. Capabilities advertise SEP-2640 skills (and omit retired SEP-2663 tasks)
-    const discover = await statelessPost('server/discover', {});
-    const exts = (discover.result?.capabilities as { extensions?: Record<string, unknown> })?.extensions ?? {};
-    assert.ok(MCP_SKILLS_EXTENSION in exts, 'advertises io.modelcontextprotocol/skills');
-    assert.equal('io.modelcontextprotocol/tasks' in exts, false, 'retired tasks extension is not advertised');
-
-    // 2. skills/list, skills/get, unknown skill -32602, and skill:// resource read with matching SHA-256
-    const skillsList = await statelessPost('skills/list', {});
-    assert.equal(skillsList.result?.cacheScope, 'public');
-    const skillEntry = ((skillsList.result?.skills as Array<{
-      uri: string;
-      frontmatter: { name: string };
-      resources: Array<{ uri: string; digest: string; size: number }>;
-    }>) ?? [])[0]!;
-    assert.equal(skillEntry.uri, BRIAND_SKILL_URI);
-    assert.equal(skillEntry.frontmatter.name, 'briand');
-    const skillGet = await statelessPost('skills/get', { uri: BRIAND_SKILL_URI }, BRIAND_SKILL_URI);
-    assert.deepEqual(skillGet.result?.skill, skillEntry);
-    const badSkill = await statelessPost(
-      'skills/get',
-      { uri: 'skill://briand/missing.md' },
-      'skill://briand/missing.md',
-    );
-    assert.equal(badSkill.error?.code, -32602);
-    const skillRes = await statelessPost('resources/read', { uri: BRIAND_SKILL_URI }, BRIAND_SKILL_URI);
-    assert.equal(skillRes.result?.cacheScope, 'public');
-    const skillContent = ((skillRes.result?.contents as Array<{ mimeType: string; text: string }>) ?? [])[0]!;
-    assert.equal(skillContent.mimeType, 'text/markdown');
-    assert.equal(skillContent.text, BRIAND_AGENT_SKILL_MD);
-    assert.equal(
-      skillEntry.resources[0]?.digest,
-      `sha256:${createHash('sha256').update(skillContent.text, 'utf8').digest('hex')}`,
-    );
-    assert.equal(skillEntry.resources[0]?.size, Buffer.byteLength(skillContent.text, 'utf8'));
-
-    // 3. Retired tasks/* RPC methods return -32601 Method not found
-    const retiredTask = await postMcpRpc(baseUrl, tokA, 'tasks/get', { taskId: 'job-1' }, { stateless: true });
-    assert.equal(retiredTask.status, 404);
-    assert.equal(retiredTask.body.error?.code, -32601);
-  } finally {
-    server.closeAllConnections();
-    await closeServer();
-    issuer.close();
-    rmSync(dir, { recursive: true, force: true });
-  }
 });
 
 test('Hook SessionStart falls back to coreContext when query-matched memories are empty', async () => {

@@ -19,7 +19,6 @@ import {
   EVENTS_BUNDLE,
   EVENTS_PROTOCOL_URI,
   mockWorkspace,
-  nextStep,
   STOCKS_PROTOCOL_URI,
   tasks,
   watchlist,
@@ -35,12 +34,11 @@ test('a collection builds from two modules with a user requirement and an explic
   const form = creator(page);
   await expect(form.getByRole('checkbox', { name: watchlist.label, exact: true })).toBeChecked();
   await form.getByRole('checkbox', { name: tasks.label, exact: true }).check();
-  await nextStep(form);
   await expect(form.getByLabel(appRequirements)).toBeEmpty();
   const prompt = 'Help me decide which company to research next using my watchlist and open tasks.';
   await form.getByLabel(appRequirements).fill(prompt);
-  await nextStep(form);
-  await form.getByRole('radio', { name: /Read only/ }).check();
+  await form.getByRole('button', { name: `${watchlist.label} access: Read & write` }).click();
+  await form.getByRole('button', { name: `${tasks.label} access: Read & write` }).click();
   expect(mock.jobs).toHaveLength(0);
   await form.getByRole('button', { name: 'Build app', exact: true }).click();
   const build = page.getByRole('article', { name: 'App build' });
@@ -73,11 +71,11 @@ test('a fresh wallet can select the whole directory and grants only app storage 
   const open = page.getByRole('button', { name: 'Create app', exact: true });
   await open.click();
   const form = creator(page);
-  const next = form.getByRole('button', { name: 'Continue', exact: true });
+  const submit = form.getByRole('button', { name: 'Build app', exact: true });
   const option = (label: string) => form.getByRole('checkbox', { name: label, exact: true });
   const moduleApprovals = () =>
     mock.requests.filter(request => request.path === '/__dwn-test/wallet/connect' && request.body.modules.length);
-  await expect(next).toBeDisabled();
+  await expect(submit).toBeDisabled();
   for (const module of appModules.slice(0, 6)) await option(module.label).check();
   await form.getByRole('button', { name: 'Selected (6)' }).click();
   await expect(option('Learning Plans')).toHaveCount(0);
@@ -88,7 +86,7 @@ test('a fresh wallet can select the whole directory and grants only app storage 
   expect(mock.jobs).toHaveLength(0);
 
   await open.click();
-  await expect(next).toBeDisabled();
+  await expect(submit).toBeDisabled();
   await option(watchlist.label).check();
   const search = form.getByRole('searchbox', { name: 'Search modules' });
   await search.fill('Task');
@@ -101,10 +99,8 @@ test('a fresh wallet can select the whole directory and grants only app storage 
   await expect(form.getByRole('button', { name: `Selected (${choices.length})` })).toBeVisible();
   await expect(option('Goals')).toBeChecked();
   await page.screenshot({ path: `/tmp/briand-app-creator-${testInfo.project.name}.png`, fullPage: true });
-  await nextStep(form);
   await expect(form.getByLabel(appRequirements)).toBeEmpty();
-  await nextStep(form);
-  await form.getByRole('button', { name: 'Build app', exact: true }).click();
+  await submit.click();
   await expect(page.getByRole('article', { name: 'App build' })).toContainText('Building your app');
   const grants = moduleApprovals();
   expect(grants).toHaveLength(1);
@@ -133,18 +129,14 @@ test('a retry reuses the same build intent until the user changes its descriptio
   await page.goto('/?view=data&module=' + encodeURIComponent(watchlist.protocol));
   await page.getByRole('button', { name: 'Create an app' }).click();
   const form = creator(page);
-  await nextStep(form);
   await form.getByLabel(appRequirements).fill('Show my tickers.');
-  await nextStep(form);
   const submit = form.getByRole('button', { name: 'Build app', exact: true });
   await submit.click();
   await expect(page.getByText('Build request interrupted.', { exact: true })).toBeVisible();
   await submit.click();
   await expect.poll(() => attempts.length).toBe(2);
   await expect(submit).toBeEnabled();
-  await form.getByRole('button', { name: 'Back', exact: true }).click();
   await form.getByLabel(appRequirements).fill('Group tickers by exchange.');
-  await nextStep(form);
   await submit.click();
   await expect(page.getByRole('article', { name: 'App build' })).toContainText('Building your app');
   expect(attempts.map(attempt => attempt.input.request)).toEqual([
@@ -176,9 +168,7 @@ test('a save to two modules preselects both, then builds, previews and publishes
   const form = creator(page);
   await expect(form.getByRole('checkbox', { name: watchlist.label, exact: true })).toBeChecked();
   await expect(form.getByRole('checkbox', { name: tasks.label, exact: true })).toBeChecked();
-  await nextStep(form);
   await expect(form.getByLabel(appRequirements)).toBeEmpty();
-  await nextStep(form);
   await form.getByRole('button', { name: 'Build app', exact: true }).click();
   const build = page.getByRole('article', { name: 'App build' });
   await expect(build).toContainText('Building your app');
@@ -325,8 +315,8 @@ test('a connector preview link opens the requested saved app version', async ({ 
   await expect(page.locator('iframe')).toHaveCount(0);
 });
 
-for (const access of ['existing', 'automatic', 'read-only']) {
-  test(`revising an app with ${access} access submits the selected permission ceiling`, async ({ page }) => {
+for (const mode of ['keep', 'all-write', 'read-only'] as const) {
+  test(`revising an app with ${mode} access submits the selected per-module permissions`, async ({ page }) => {
     const mock = await mockWorkspace(page);
     mock.app.manifest.bindings.push({
       module: tasks.protocol,
@@ -338,17 +328,17 @@ for (const access of ['existing', 'automatic', 'read-only']) {
     await page.getByRole('button', { name: 'Edit app', exact: true }).click();
     const form = page.getByRole('dialog', { name: 'Request changes to My watchlist' });
     await expect(form.getByRole('button', { name: 'Update app' })).toBeDisabled();
-    await form.getByText('Collections & permissions', { exact: true }).click();
-    await form.getByRole('button', { name: '+ Collections' }).click();
     await expect(form.getByRole('checkbox', { name: watchlist.label, exact: true })).toBeChecked();
     await expect(form.getByRole('checkbox', { name: tasks.label, exact: true })).toBeChecked();
     await form.getByRole('checkbox', { name: 'Bookmarks', exact: true }).check();
-    await form.getByRole('button', { name: 'Done', exact: true }).click();
     await form.getByLabel('What should change or improve?').fill('Add a ticker filter and include Bookmarks.');
-    const keepCurrent = form.getByRole('radio', { name: /Keep current access/ });
-    await expect(keepCurrent).toBeChecked();
-    if (access === 'automatic') await form.getByRole('radio', { name: /Choose based on app features/ }).check();
-    if (access === 'read-only') await form.getByRole('radio', { name: /Read only/ }).check();
+    if (mode === 'all-write') {
+      await form.getByRole('button', { name: `${watchlist.label} access: Read only` }).click();
+      await form.getByRole('button', { name: 'Bookmarks access: Read only' }).click();
+    }
+    if (mode === 'read-only') {
+      await form.getByRole('button', { name: `${tasks.label} access: Read & write` }).click();
+    }
     await form.getByRole('button', { name: 'Update app', exact: true }).click();
     await expect(page.getByRole('article', { name: 'App build' })).toContainText('Building your app');
     const submitted = mock.requests.find(request => request.body?.kind === 'apps.build')!.body.input;
@@ -358,10 +348,16 @@ for (const access of ['existing', 'automatic', 'read-only']) {
       modules,
       interactive: 'auto',
       publish: false,
-      revisionAccess: access === 'existing' ? 'keep' : access,
     });
-    if (access === 'existing') expect(submitted.writeModules).toBeUndefined();
-    else expect(submitted.writeModules).toEqual(access === 'automatic' ? modules : []);
+    if (mode === 'keep') {
+      expect(submitted.revisionAccess).toBe('keep');
+      expect(submitted.writeModules).toBeUndefined();
+    } else if (mode === 'read-only') {
+      expect(submitted.revisionAccess).toBe('read-only');
+      expect(submitted.writeModules).toEqual([]);
+    } else {
+      expect(submitted.writeModules).toEqual(modules);
+    }
   });
 }
 
@@ -554,7 +550,7 @@ test('Your apps updates running build repair progress and failures live over job
   }
 });
 
-test('3-step AppCreator wizard walks through collections, dapp features & live data, and access summary cleanly', async ({
+test('single-screen AppCreator creates an app with prompt, per-module read/write toggles, and auto-publish cleanly', async ({
   page,
 }, testInfo) => {
   const mock = await mockWorkspace(page);
@@ -562,46 +558,14 @@ test('3-step AppCreator wizard walks through collections, dapp features & live d
   await page.getByRole('button', { name: 'Create app', exact: true }).click();
   const form = creator(page);
 
-  const stepsNav = form.getByRole('navigation', { name: 'App setup steps' });
-  await expect(stepsNav.getByRole('button', { name: /Your data/ })).toHaveAttribute('aria-current', 'step');
-  await expect(stepsNav.getByRole('button', { name: /What to build/ })).toBeDisabled();
-
-  const tray = form.getByRole('region', { name: 'Selected collections' });
-  await expect(tray.getByText('Pick one or more collections below.')).toBeVisible();
-
-  // Step 1: filter categories directly, select collections, and remove via pinned tray chip.
+  await form.getByLabel(appRequirements).fill('Show charts and exchange rates alongside my tasks.');
   await form.getByRole('checkbox', { name: watchlist.label, exact: true }).check();
   await form.getByRole('checkbox', { name: tasks.label, exact: true }).check();
-  await expect(tray.getByRole('button', { name: `Remove ${watchlist.label}` })).toBeVisible();
-  await expect(tray.getByRole('button', { name: `Remove ${tasks.label}` })).toBeVisible();
-  await tray.getByRole('button', { name: `Remove ${watchlist.label}` }).click();
-  await expect(form.getByRole('checkbox', { name: watchlist.label, exact: true })).not.toBeChecked();
-
-  await form.getByRole('group', { name: 'Filter by category' }).getByRole('button', { name: /Money/ }).click();
-  await expect(form.getByRole('checkbox', { name: watchlist.label, exact: true })).toBeVisible();
-  await expect(form.getByRole('checkbox', { name: tasks.label, exact: true })).toHaveCount(0);
-
-  await nextStep(form);
-  await expect(stepsNav.getByRole('button', { name: /What to build/ })).toHaveAttribute('aria-current', 'step');
-
-  // Step 2: choose popular dapp features, external live data preset/input, and guided questions.
-  await form.getByRole('button', { name: 'Charts & summaries' }).click();
-  await expect(form.getByRole('button', { name: 'Charts & summaries' })).toHaveAttribute('aria-pressed', 'true');
-  await form.getByLabel('External live data (optional)').fill('https://quotes.example.com/daily');
-  await form.getByRole('button', { name: 'Exchange rates' }).click();
+  await form.getByRole('button', { name: `${watchlist.label} access: Read & write` }).click();
+  await expect(form.getByRole('button', { name: `${watchlist.label} access: Read only` })).toBeVisible();
   await expect(form.getByRole('checkbox', { name: /Ask a few quick questions before building/ })).toBeChecked();
-  await page.screenshot({ path: `/tmp/briand-wizard-step2-${testInfo.project.name}.png`, fullPage: true });
-
-  await nextStep(form);
-  await expect(stepsNav.getByRole('button', { name: /Launch/ })).toHaveAttribute('aria-current', 'step');
-
-  // Step 3: inspect summary, radio wallet access cards, and auto-publish toggle before submitting.
-  const summary = form.getByRole('region', { name: 'App summary' });
-  await expect(summary).toContainText(tasks.label);
-  await expect(summary).toContainText('Charts & summaries');
-  await expect(form.getByRole('radio', { name: /Choose based on app features/ })).toBeChecked();
   await form.getByRole('checkbox', { name: /Publish automatically when the build passes/ }).check();
-  await page.screenshot({ path: `/tmp/briand-wizard-step3-${testInfo.project.name}.png`, fullPage: true });
+  await page.screenshot({ path: `/tmp/briand-app-creator-single-${testInfo.project.name}.png`, fullPage: true });
 
   await form.getByRole('button', { name: 'Build app', exact: true }).click();
   await expect(page.getByRole('article', { name: 'App build' })).toContainText('Building your app');
@@ -609,15 +573,13 @@ test('3-step AppCreator wizard walks through collections, dapp features & live d
   const submitted = mock.requests.find(request => request.body?.kind === 'apps.build')!.body.input;
   expect(submitted.interactive).toBe(true);
   expect(submitted.publish).toBe(true);
-  expect(submitted.modules).toEqual([tasks.protocol]);
-  expect(submitted.request).toContain('Include summary KPIs and interactive charts.');
-  expect(submitted.request).toContain(
-    'External live data to include: https://quotes.example.com/daily, ECB currency exchange rates',
-  );
+  expect(submitted.modules.sort()).toEqual([watchlist.protocol, tasks.protocol].sort());
+  expect(submitted.writeModules).toEqual([tasks.protocol]);
+  expect(submitted.request).toBe('Show charts and exchange rates alongside my tasks.');
   expect(await page.evaluate(() => document.documentElement.scrollWidth <= window.innerWidth)).toBe(true);
 });
 
-test('AppCreator prioritizes wallet collections, explains why Continue is disabled, and keeps parent fix visible in sticky footer', async ({
+test('AppCreator prioritizes wallet collections, explains why Build app is disabled, and keeps parent fix visible in sticky footer', async ({
   page,
 }) => {
   await mockWorkspace(page, { granted: [APPS_PROTOCOL_URI, watchlist.protocol] });
@@ -625,31 +587,25 @@ test('AppCreator prioritizes wallet collections, explains why Continue is disabl
   await page.getByRole('button', { name: 'Create app', exact: true }).click();
   const form = creator(page);
 
-  const continueBtn = form.getByRole('button', { name: 'Continue', exact: true });
-  await expect(continueBtn).toBeDisabled();
-  await expect(continueBtn).toBeInViewport();
+  const submitBtn = form.getByRole('button', { name: 'Build app', exact: true });
+  await expect(submitBtn).toBeDisabled();
+  await expect(submitBtn).toBeInViewport();
   await expect(form.getByText('Pick a collection to continue')).toBeVisible();
 
-  // Wallet-granted collections stay unique, carry the In wallet badge, filter via In wallet pill, and surface their category first.
   await expect(form.getByRole('checkbox', { name: watchlist.label, exact: true })).toHaveCount(1);
-  const watchlistCard = form.locator('.module-option-card', { hasText: watchlist.label });
-  await expect(watchlistCard.getByText('In wallet', { exact: true })).toBeVisible();
-  const firstSectionLabel = await form.locator('.module-option-group').first().getAttribute('aria-label');
-  expect(firstSectionLabel).toBe('Money');
-  await expect(
-    form.getByRole('group', { name: 'Filter by category' }).getByRole('button', { name: /In wallet/ }),
-  ).toBeVisible();
+  const firstCard = form.locator('.module-option-card').first();
+  await expect(firstCard).toContainText(watchlist.label);
+  await expect(firstCard.getByText('In wallet', { exact: true })).toBeVisible();
 
-  // Selecting a child collection keeps the required parent callout pinned in the sticky footer viewport.
   await form.getByRole('checkbox', { name: 'Warranties', exact: true }).check();
-  await expect(continueBtn).toBeDisabled();
+  await expect(submitBtn).toBeDisabled();
   await expect(form.getByText('Belongings required')).toBeInViewport();
   const addBelongings = form.getByRole('button', { name: 'Add Belongings', exact: true });
   await expect(addBelongings).toBeInViewport();
   await addBelongings.click();
 
   await expect(form.getByRole('checkbox', { name: 'Belongings', exact: true })).toBeChecked();
-  await expect(continueBtn).toBeEnabled();
+  await expect(submitBtn).toBeEnabled();
   expect(await page.evaluate(() => document.documentElement.scrollWidth <= window.innerWidth)).toBe(true);
 });
 
@@ -756,15 +712,10 @@ test('launched apps can be edited directly from Your apps library with added mod
   const dialog = page.getByRole('dialog', { name: `Request changes to ${mock.app.name}` });
   await expect(dialog.getByText(/calm-lynx.*stays unchanged/)).toBeVisible();
   await expect(dialog.getByText('Daily Quotes')).toBeVisible();
-  await dialog.getByText('Collections & permissions', { exact: true }).click();
-  await dialog.getByRole('button', { name: '+ Collections' }).click();
   await dialog.getByRole('checkbox', { name: tasks.label, exact: true }).check();
-  await expect(dialog.getByText(/1 added .*read-only until allowed/)).toBeVisible();
-  await dialog.getByRole('button', { name: 'Allow edits on added' }).click();
-  await expect(dialog.getByRole('button', { name: 'Keep added read-only' })).toBeVisible();
-  await dialog.getByRole('button', { name: 'Done', exact: true }).click();
+  await dialog.getByRole('button', { name: `${tasks.label} access: Read only` }).click();
+  await expect(dialog.getByRole('button', { name: `${tasks.label} access: Read & write` })).toBeVisible();
   await dialog.getByLabel('What should change or improve?').fill('Fix focus loss on modal inputs and integrate tasks.');
-  await expect(dialog.getByRole('radio', { name: /Keep current access/ })).toBeChecked();
   await expect(dialog.getByRole('checkbox', { name: /Update live app automatically/ })).not.toBeChecked();
   await dialog.getByRole('button', { name: 'Update app', exact: true }).click();
   await expect(page.getByRole('article', { name: 'App build' })).toContainText('Building your app');
@@ -774,11 +725,10 @@ test('launched apps can be edited directly from Your apps library with added mod
     appId: mock.app.appId,
     modules: [STOCKS_PROTOCOL_URI, tasks.protocol].sort(),
     request: 'Fix focus loss on modal inputs and integrate tasks.',
-    revisionAccess: 'allow-added',
+    writeModules: [tasks.protocol],
     interactive: 'auto',
     publish: false,
   });
-  expect(submitted.writeModules).toBeUndefined();
 });
 
 test('screenshot-only app preview works under strict production CSP with zero iframes or violations', async ({
@@ -912,13 +862,11 @@ test('instant editable app ideas open AppCreator prefilled once and suppress del
   await itineraryBtn.click();
   const form = creator(page);
   await expect(form.getByRole('checkbox', { name: 'Events', exact: true })).toBeChecked();
-  await nextStep(form);
   const reqBox = form.getByLabel(appRequirements);
   await expect(reqBox).toHaveValue(/itinerary/i);
   const prefilled = await reqBox.inputValue();
   expect(prefilled).not.toContain('Private Secret Keynote');
   await reqBox.fill('Build my conference itinerary grouped by day with venue tags.');
-  await nextStep(form);
   await form.getByRole('button', { name: 'Build app', exact: true }).click();
 
   await expect.poll(() => mock.requests.filter(r => r.body?.kind === 'apps.build').length).toBe(1);
@@ -951,22 +899,16 @@ test('instant editable app ideas open AppCreator prefilled once and suppress del
   await expect(page.getByRole('button', { name: 'Create app', exact: true })).toHaveCount(0);
 });
 
-test('truthful build progress, workflow_unverified held publication, and sample preview thumbnail stay consistent across Chat, Apps, and Inbox', async ({
+test('truthful build progress, verified preview badge, and sample preview thumbnail stay consistent across Chat and Apps', async ({
   page,
 }, testInfo) => {
   const mock = await mockWorkspace(page);
-  const heldVerification = {
-    status: 'workflow_unverified' as const,
+  const verifiedSummary = {
+    status: 'verified' as const,
     structuralPassed: true,
     requiredViews: [
       { id: 'desktop-overview', completed: true },
       { id: 'mobile-overview', completed: true },
-    ],
-    requestedCheckIds: ['create-event'],
-    executedCheckIds: ['create-event'],
-    passedCheckIds: [],
-    failedChecks: [
-      { id: 'create-event', kind: 'target_not_found' as const, summary: 'Could not find "Add event" button.' },
     ],
     timedOut: false,
   };
@@ -1004,17 +946,16 @@ test('truthful build progress, workflow_unverified held publication, and sample 
   await expect(card.locator('.app-build-steps li', { hasText: 'Testing your app' })).toHaveClass(/is-warn/);
   await expect(card.locator('.app-build-steps li', { hasText: 'Testing your app' })).not.toHaveClass(/is-done/);
   await expect(card.locator('.app-build-steps')).toContainText('Fixing (1)');
-  await expect(card.locator('.app-build-steps')).not.toContainText('Visual review');
   await expect(card.locator('.app-build-steps')).not.toContainText('Publishing');
   await captureThemeScreenshots(page, 'build-repair', testInfo.project.name, card);
 
-  // 2. Build completes as workflow_unverified with publicationState: 'held' -> shows badge, Sample data thumbnail, NO spinner, and Publish after review
-  const heldApp = {
+  // 2. Build completes as verified -> shows Verified preview badge, Sample data thumbnail, and Publish app
+  const readyApp = {
     ...mock.app,
-    appId: 'app-held-1',
+    appId: 'app-ready-1',
     name: 'Conference Itinerary',
     status: 'preview',
-    verification: heldVerification,
+    verification: verifiedSummary,
   };
   await page.route(
     url => url.pathname === '/api/background/apps',
@@ -1022,7 +963,7 @@ test('truthful build progress, workflow_unverified held publication, and sample 
       route.fulfill({
         status: 200,
         contentType: 'application/json',
-        body: JSON.stringify({ apps: [heldApp], suggestions: [] }),
+        body: JSON.stringify({ apps: [readyApp], suggestions: [] }),
       }),
   );
   Object.assign(repairingJob, {
@@ -1033,21 +974,20 @@ test('truthful build progress, workflow_unverified held publication, and sample 
       moduleLabels: ['Events'],
       repairs: 1,
       maxRepairs: 3,
-      verification: heldVerification,
-      publicationState: 'held',
+      verification: verifiedSummary,
+      publicationState: 'not_requested',
     },
     result: {
-      app: heldApp,
+      app: readyApp,
       versionId: mock.versionId,
-      verification: heldVerification,
+      verification: verifiedSummary,
       publicationRequested: false,
-      publicationState: 'held',
+      publicationState: 'not_requested',
     },
   });
 
   await page.reload();
-  await expect(card).toContainText('Workflow not verified');
-  await expect(card).toContainText('Automatic publishing was held so you can inspect the preview first.');
+  await expect(card).toContainText('Verified preview');
   await expect(card.getByText('Sample data', { exact: true })).toBeVisible();
   const thumbImg = card.locator('.app-card-preview-thumb img');
   await expect(thumbImg).toBeVisible();
@@ -1055,35 +995,20 @@ test('truthful build progress, workflow_unverified held publication, and sample 
   expect(dims.w).toBeGreaterThanOrEqual(400);
   expect(dims.h).toBeGreaterThanOrEqual(250);
   await expect(card.getByRole('button', { name: 'Preview app', exact: true })).toBeVisible();
-  const publishReviewBtn = card.getByRole('button', { name: 'Publish after review', exact: true });
-  await expect(publishReviewBtn).toBeVisible();
-  await expect(card).not.toContainText('Publishing your app');
-  await captureThemeScreenshots(page, 'build-held-verification', testInfo.project.name, card);
+  await expect(card.getByRole('button', { name: 'Publish app', exact: true })).toBeVisible();
 
-  // Apps panel and Inbox show consistent Workflow not verified status while held
   await page.goto('/?view=apps');
   await expect(page.getByText('Conference Itinerary')).toBeVisible();
-  await expect(page.getByText('Workflow not verified')).toBeVisible();
-  await page.goto('/?view=activity');
-  await expect(page.getByRole('article', { name: 'App build' })).toContainText('Workflow not verified');
+  await expect(page.getByText('Preview ready')).toBeVisible();
 
-  // Clicking "Publish after review" opens owner review confirmation tied to this exact versionId
-  // and MUST NOT submit apps.publish until the user explicitly confirms!
   await page.goto('/?conversation=conv-build');
   const beforePubReqs = mock.requests.filter(r => r.body?.kind === 'apps.publish').length;
-  await card.getByRole('button', { name: 'Publish after review', exact: true }).click();
-  const reviewDialog = page.getByRole('dialog', { name: 'Review Conference Itinerary before publishing' });
-  await expect(reviewDialog).toBeVisible();
-  await expect(reviewDialog).toContainText('Could not find "Add event" button.');
-  expect(mock.requests.filter(r => r.body?.kind === 'apps.publish').length).toBe(beforePubReqs);
-  await reviewDialog.getByRole('button', { name: 'Confirm & publish this version' }).click();
-  await expect(reviewDialog).toBeHidden();
+  await card.getByRole('button', { name: 'Publish app', exact: true }).click();
   await expect.poll(() => mock.requests.filter(r => r.body?.kind === 'apps.publish').length).toBe(beforePubReqs + 1);
   const pubSubmission = mock.requests.filter(r => r.body?.kind === 'apps.publish').at(-1)!.body;
   expect(pubSubmission.input).toMatchObject({
-    appId: heldApp.appId,
+    appId: readyApp.appId,
     versionId: mock.versionId,
-    acknowledgeUnverifiedVersionId: mock.versionId,
   });
 });
 
@@ -1495,4 +1420,205 @@ test('Apps page trailing 503 during Share refuses stale QR while preserving libr
   } finally {
     closeSse();
   }
+});
+
+test('editing an app from the chat split pane or an apps.publish card omits context.buildJobId, and clearing Selected filter restores catalog', async ({
+  page,
+}) => {
+  const mock = await mockWorkspace(page);
+  const splitApp = {
+    ...mock.app,
+    appId: 'app-split-edit-1',
+    name: 'Split Pane Watchlist',
+    status: 'preview',
+    currentVersion: mock.versionId,
+  };
+  await page.route(
+    url => url.pathname === '/api/background/apps',
+    route =>
+      route.fulfill({
+        status: 200,
+        contentType: 'application/json',
+        body: JSON.stringify({ apps: [splitApp], suggestions: [], accessRequired: false }),
+      }),
+  );
+
+  const buildJob = {
+    id: 'job-split-orig',
+    kind: 'apps.build',
+    status: 'succeeded',
+    stage: 'completed',
+    title: 'Build Split Pane Watchlist',
+    attempts: 1,
+    maxAttempts: 3,
+    createdAt: date,
+    updatedAt: date,
+    nextAttemptAt: date,
+    result: {
+      app: splitApp,
+      versionId: mock.versionId,
+      publicationRequested: false,
+      publicationState: 'not_requested',
+    },
+  };
+  const publishJob = {
+    id: 'job-pub-orig',
+    kind: 'apps.publish',
+    status: 'succeeded',
+    stage: 'published',
+    title: 'Publish Split Pane Watchlist',
+    attempts: 1,
+    maxAttempts: 3,
+    createdAt: date,
+    updatedAt: date,
+    nextAttemptAt: date,
+    appContext: { buildJobId: 'job-split-orig', conversationId: 'conv-split-edit' },
+    result: { app: splitApp, versionId: mock.versionId, publication: { url: 'https://split-edit.on.briand.app' } },
+  };
+  mock.jobs.push(buildJob, publishJob);
+  mock.records.conversation.push({ id: 'conv-split-edit', title: 'Split edit chat', createdAt: date, updatedAt: date });
+  mock.records.trace.push({
+    id: 'trace-split-edit',
+    schemaVersion: 1,
+    traceId: 'trace-split-edit',
+    kind: 'assistant.turn',
+    conversationId: 'conv-split-edit',
+    status: 'completed',
+    model: 'test-model',
+    createdAt: date,
+  });
+  mock.records.message.push({
+    id: 'msg-split-edit',
+    conversationId: 'conv-split-edit',
+    role: 'assistant',
+    content: 'Your split-pane app is ready.',
+    runId: 'trace-split-edit',
+    appBuildJobIds: ['job-split-orig'],
+    createdAt: date,
+  });
+
+  // 1. Open in chat split pane -> hide via topbar -> reopen via message "Response details" opens Details tab -> switch back to app -> Edit omits context.buildJobId.
+  await page.goto('/?conversation=conv-split-edit');
+  const buildCard = page.getByRole('article', { name: 'App build' });
+  await buildCard.getByRole('button', { name: 'Preview app', exact: true }).click();
+  const splitPane = page.getByRole('complementary', { name: 'Split Pane Watchlist preview' });
+  await expect(splitPane).toBeVisible();
+  await page.getByRole('button', { name: 'Hide response details', exact: true }).click();
+  await expect(splitPane).toBeHidden();
+  await page.getByRole('button', { name: 'Response details', exact: true }).click();
+  const detailsPane = page.getByRole('complementary', { name: 'Response details' });
+  await expect(detailsPane).toBeVisible();
+  await expect(detailsPane.getByRole('tab', { name: 'Details', exact: true })).toHaveAttribute('aria-selected', 'true');
+  await detailsPane.getByRole('tab', { name: 'Split Pane Watchlist', exact: true }).click();
+  await expect(splitPane).toBeVisible();
+  await splitPane.getByRole('button', { name: 'Edit', exact: true }).click();
+
+  const dialog = page.getByRole('dialog', { name: 'Request changes to Split Pane Watchlist' });
+  await expect(dialog).toBeVisible();
+  await dialog.getByRole('button', { name: 'Selected (1)' }).click();
+  await dialog.getByRole('checkbox', { name: watchlist.label, exact: true }).uncheck();
+  await expect(dialog.getByText('No modules available.')).toHaveCount(0);
+  await expect(dialog.getByRole('checkbox', { name: tasks.label, exact: true })).toBeVisible();
+  await dialog.getByRole('checkbox', { name: watchlist.label, exact: true }).check();
+
+  await dialog.getByLabel('What should change or improve?').fill('Add a compact sparkline column.');
+  await dialog.getByRole('button', { name: 'Update app', exact: true }).click();
+  await expect.poll(() => mock.requests.filter(r => r.body?.kind === 'apps.build').length).toBe(1);
+  const splitInput = mock.requests.find(r => r.body?.kind === 'apps.build')!.body.input;
+  expect(splitInput.appId).toBe(splitApp.appId);
+  expect(splitInput.context).toBeUndefined();
+
+  // 2. Editing from an apps.publish job card whose appContext has buildJobId strips buildJobId while keeping conversationId.
+  await page.goto('/?view=activity&job=job-pub-orig');
+  const pubCard = page.getByRole('article', { name: 'App build' });
+  await pubCard.getByRole('button', { name: 'Edit app', exact: true }).click();
+  const pubDialog = page.getByRole('dialog', { name: 'Request changes to Split Pane Watchlist' });
+  await pubDialog.getByLabel('What should change or improve?').fill('Improve dark mode contrast.');
+  await pubDialog.getByRole('button', { name: 'Update app', exact: true }).click();
+  await expect.poll(() => mock.requests.filter(r => r.body?.kind === 'apps.build').length).toBe(2);
+  const pubEditInput = mock.requests.filter(r => r.body?.kind === 'apps.build')[1]!.body.input;
+  expect(pubEditInput.context).toEqual({ conversationId: 'conv-split-edit' });
+  expect(pubEditInput.context).not.toHaveProperty('buildJobId');
+});
+
+test('standalone apps.publish cards resolve version from app/publication and chat Edit opens live app state', async ({
+  page,
+}) => {
+  const mock = await mockWorkspace(page);
+  const staleV1App = structuredClone(mock.app) as any;
+  staleV1App.currentVersion = 'v1';
+  staleV1App.status = 'draft';
+  staleV1App.publishedUrl = undefined;
+  staleV1App.publishedVersion = undefined;
+
+  // Live app on Apps has since been edited to v2 with Tasks added and published.
+  const liveV2App = mock.app as any;
+  liveV2App.currentVersion = 'v2';
+  liveV2App.status = 'published';
+  liveV2App.publishedVersion = 'v2';
+  liveV2App.publishedUrl = 'https://live-v2.on.briand.app';
+  liveV2App.manifest.bindings.push({
+    module: tasks.protocol,
+    fingerprint: 'example-tasks',
+    paths: ['task'],
+    permissions: ['read', 'write'],
+  });
+
+  // 1. Standalone apps.publish job without top-level result.versionId (matches server publish.ts).
+  mock.jobs.push(
+    {
+      id: 'job-pub-standalone',
+      kind: 'apps.publish',
+      status: 'succeeded',
+      stage: 'published',
+      title: 'Publish My watchlist',
+      attempts: 1,
+      maxAttempts: 3,
+      createdAt: date,
+      updatedAt: date,
+      nextAttemptAt: date,
+      result: {
+        app: liveV2App,
+        publication: { url: 'https://live-v2.on.briand.app', versionId: 'v2' },
+      },
+    },
+    {
+      id: 'job-build-v1-stale',
+      kind: 'apps.build',
+      status: 'succeeded',
+      stage: 'completed',
+      title: 'Build My watchlist',
+      attempts: 1,
+      maxAttempts: 3,
+      createdAt: date,
+      updatedAt: date,
+      nextAttemptAt: date,
+      appContext: { conversationId: 'conv-live-edit' },
+      result: { app: staleV1App, versionId: 'v1' },
+    },
+  );
+  mock.records.conversation.push({ id: 'conv-live-edit', title: 'Live edit chat', createdAt: date, updatedAt: date });
+  mock.records.message.push({
+    id: 'msg-live-edit',
+    conversationId: 'conv-live-edit',
+    role: 'assistant',
+    content: 'Here is your app.',
+    appBuildJobIds: ['job-build-v1-stale'],
+    createdAt: date,
+  });
+
+  await page.goto('/?view=activity&job=job-pub-standalone');
+  const pubCard = page.getByRole('article', { name: 'App build' });
+  await expect(pubCard.getByRole('button', { name: 'Preview app', exact: true })).toBeVisible();
+  await expect(pubCard.getByRole('button', { name: 'Edit app', exact: true })).toBeVisible();
+  await expect(pubCard.getByRole('button', { name: /Preview My watchlist \(sample data\)/ })).toBeVisible();
+
+  // 2. Editing from historical v1 chat build card opens live v2 state (Tasks checked + publishedUrl notice).
+  await page.goto('/?conversation=conv-live-edit');
+  const buildCard = page.getByRole('article', { name: 'App build' });
+  await buildCard.getByRole('button', { name: 'Edit app', exact: true }).click();
+  const dialog = page.getByRole('dialog', { name: `Request changes to ${mock.app.name}` });
+  await expect(dialog.getByRole('checkbox', { name: watchlist.label, exact: true })).toBeChecked();
+  await expect(dialog.getByRole('checkbox', { name: tasks.label, exact: true })).toBeChecked();
+  await expect(dialog.getByText(/live-v2\.on\.briand\.app.*stays unchanged/)).toBeVisible();
 });

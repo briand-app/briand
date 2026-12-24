@@ -1,9 +1,11 @@
+import { createHash } from 'node:crypto';
+import { canonicalJson } from '@briand/shared/record-schema';
 import { ROUTINE_CADENCES, ROUTINE_KINDS, type RoutineCadence, type RoutineKind } from '@briand/shared/routines';
 import { JobExecutionError } from '../../background-job-runner.js';
 import type { InferenceTool } from '../../inference.js';
 import { knownTimeZone } from '../../record-repair.js';
-import { requestedRoutineDelete, requestedRoutineSave } from '../intent.js';
-import { type ChatTurnContext, defineChatTool, userTurnText } from '../types.js';
+import { EXPLICIT_DELETE_CLAUSE_RE, isExplicitDeleteRequest } from '../intent.js';
+import { type ChatTurnContext, defineChatTool } from '../types.js';
 
 function buildRoutinesListTool(ctx: ChatTurnContext): InferenceTool {
   return defineChatTool(
@@ -89,16 +91,6 @@ function buildRoutineSaveTool(ctx: ChatTurnContext): InferenceTool {
         };
       }
       const routineId = typeof args.routineId === 'string' && args.routineId.trim() ? args.routineId.trim() : undefined;
-      if (!requestedRoutineSave(userTurnText(ctx), Boolean(routineId))) {
-        return {
-          result: {
-            status: 'no_routine_requested',
-            message: routineId
-              ? 'Only update, pause, or resume an existing routine when the user explicitly asks to change it; omit routineId to create a new routine, or answer directly if they only asked a question.'
-              : 'No new recurring routine was requested. Answer the user directly (or read existing briefings with routines_list) and ask for clarification before scheduling a routine.',
-          },
-        };
-      }
       const kind = (ROUTINE_KINDS as readonly string[]).includes(String(args.kind))
         ? (args.kind as RoutineKind)
         : 'briefing';
@@ -115,23 +107,52 @@ function buildRoutineSaveTool(ctx: ChatTurnContext): InferenceTool {
         ...(timeZone ? { timeZone } : {}),
         ...(Array.isArray(args.modules) ? { modules: args.modules as string[] } : {}),
       };
+      const updatePayload = routineId
+        ? {
+            ...baseFields,
+            ...(typeof args.allowWebSearch === 'boolean' ? { allowWebSearch: args.allowWebSearch } : {}),
+            ...(typeof args.stageReviews === 'boolean' ? { stageReviews: args.stageReviews } : {}),
+            ...(typeof args.notifyPush === 'boolean' ? { notifyPush: args.notifyPush } : {}),
+            ...(typeof args.enabled === 'boolean' ? { enabled: args.enabled } : {}),
+          }
+        : undefined;
+      const createPayload = routineId
+        ? undefined
+        : {
+            ...baseFields,
+            allowWebSearch: args.allowWebSearch === true,
+            stageReviews: args.stageReviews === true,
+            notifyPush: args.notifyPush !== false,
+            enabled: args.enabled !== false,
+          };
+      const opHash = createHash('sha256')
+        .update(
+          canonicalJson({ action: 'save', routineId: routineId ?? null, payload: updatePayload ?? createPayload }),
+        )
+        .digest('hex')
+        .slice(0, 24);
+      const exactPrior = ctx.state.routineWrites?.[opHash];
+      if (exactPrior) {
+        return {
+          result: {
+            ...exactPrior.result,
+            status: 'already_saved',
+            message: 'This routine update was already saved earlier in this turn.',
+          },
+        };
+      }
       try {
         const saved = routineId
-          ? ctx.workspace.routines.update(ctx.owner, routineId, {
-              ...baseFields,
-              ...(typeof args.allowWebSearch === 'boolean' ? { allowWebSearch: args.allowWebSearch } : {}),
-              ...(typeof args.stageReviews === 'boolean' ? { stageReviews: args.stageReviews } : {}),
-              ...(typeof args.notifyPush === 'boolean' ? { notifyPush: args.notifyPush } : {}),
-              ...(typeof args.enabled === 'boolean' ? { enabled: args.enabled } : {}),
-            })
-          : ctx.workspace.routines.create(ctx.owner, {
-              ...baseFields,
-              allowWebSearch: args.allowWebSearch === true,
-              stageReviews: args.stageReviews === true,
-              notifyPush: args.notifyPush !== false,
-              enabled: args.enabled !== false,
-            });
-        return { result: { status: routineId ? 'updated' : 'created', routine: saved } };
+          ? ctx.workspace.routines.update(ctx.owner, routineId, updatePayload!)
+          : ctx.workspace.routines.create(ctx.owner, createPayload!);
+        const resultPayload = { status: routineId ? 'updated' : 'created', routine: saved };
+        (ctx.state.routineWrites ??= {})[opHash] = {
+          action: 'save',
+          routineId: saved.id,
+          result: resultPayload,
+        };
+        ctx.persist?.('routine_written');
+        return { result: resultPayload };
       } catch (error) {
         if (error instanceof JobExecutionError) {
           return { result: { status: 'error', code: error.code, message: error.message } };
@@ -140,6 +161,29 @@ function buildRoutineSaveTool(ctx: ChatTurnContext): InferenceTool {
       }
     },
   );
+}
+
+const ROUTINE_TARGET_RE =
+  /\b(?:routine|routines|schedule|schedules|scheduled|briefing|briefings|watch|watches|reminder|reminders|alert|alerts|check-in|check-ins)\b/i;
+const ROUTINE_KEEP_RE =
+  /\b(?:keep|leave|except|(?:don['’]t|do\s+not|never|without)\s+(?:\w+\s+){0,2}(?:delet\w*|remov\w*|cancel\w*|drop\w*|clear\w*|eras\w*))\b/i;
+
+function requestsRoutineDelete(text: string, name: string): boolean {
+  if (!isExplicitDeleteRequest(text)) return false;
+  const trimmed = name.trim();
+  const nameRe =
+    trimmed.length >= 3
+      ? new RegExp(`(?<![a-z0-9])${trimmed.replace(/[.*+?^${}()|[\]\\]/g, '\\$&')}(?![a-z0-9])`, 'i')
+      : undefined;
+  const clauses = text
+    .split(/[.!?;,\n]+|\b(?:and\s+then|then|and|but)\b|(?=\b(?:without|except)\b)/i)
+    .map(c => c.trim())
+    .filter(Boolean);
+  const mentions = (c: string, byName: boolean) => (byName ? Boolean(nameRe?.test(c)) : ROUTINE_TARGET_RE.test(c));
+  const kept = (byName: boolean) => clauses.some(c => ROUTINE_KEEP_RE.test(c) && mentions(c, byName));
+  const deleted = (byName: boolean) =>
+    clauses.some(c => !ROUTINE_KEEP_RE.test(c) && EXPLICIT_DELETE_CLAUSE_RE.test(c) && mentions(c, byName));
+  return !kept(true) && (deleted(true) || (deleted(false) && !kept(false)));
 }
 
 function buildRoutineDeleteTool(ctx: ChatTurnContext): InferenceTool {
@@ -159,17 +203,44 @@ function buildRoutineDeleteTool(ctx: ChatTurnContext): InferenceTool {
           },
         };
       }
-      if (!requestedRoutineDelete(userTurnText(ctx))) {
+      const routineId = String(args.routineId).trim();
+      const opHash = createHash('sha256')
+        .update(canonicalJson({ action: 'delete', routineId }))
+        .digest('hex')
+        .slice(0, 24);
+      const exactPrior = ctx.state.routineWrites?.[opHash];
+      if (exactPrior) {
         return {
           result: {
-            status: 'no_routine_requested',
-            message: 'Only delete a routine when the user explicitly asks to remove or cancel it.',
+            ...exactPrior.result,
+            status: 'already_deleted',
+            message: 'This routine was already deleted earlier in this turn.',
+          },
+        };
+      }
+      const target = ctx.workspace.routines.list(ctx.owner).routines.find(r => r.id === routineId);
+      if (!target) return { result: { status: 'not_found' } };
+      const turnText = [ctx.input.text, ...(ctx.state.appliedSteerings ?? []).map(item => item.text)].join('\n');
+      if (!requestsRoutineDelete(turnText, target.name)) {
+        return {
+          result: {
+            status: 'routine_confirmation_required',
+            message: 'Ask the user to explicitly confirm deleting this routine before calling routine_delete.',
           },
         };
       }
       try {
-        const deleted = ctx.workspace.routines.delete(ctx.owner, String(args.routineId).trim());
-        return { result: { status: deleted ? 'deleted' : 'not_found' } };
+        const deleted = ctx.workspace.routines.delete(ctx.owner, routineId);
+        const resultPayload = { status: deleted ? 'deleted' : 'not_found' };
+        if (deleted) {
+          (ctx.state.routineWrites ??= {})[opHash] = {
+            action: 'delete',
+            routineId,
+            result: resultPayload,
+          };
+          ctx.persist?.('routine_written');
+        }
+        return { result: resultPayload };
       } catch (error) {
         if (error instanceof JobExecutionError) {
           return { result: { status: 'error', code: error.code, message: error.message } };

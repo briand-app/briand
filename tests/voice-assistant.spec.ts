@@ -2,12 +2,6 @@ import { test, expect, type Page } from '@playwright/test';
 import { mockBrowserData } from './browser-data-mock';
 import { mockBackgroundApi, mockStandardApiRoutes } from './background-api-mock';
 import { SpeechChunker, markdownToSpeechText, splitSpeechChunks } from '../apps/web/src/voice-speech';
-import {
-  AckPhrasePicker,
-  classifyStatusLabel,
-  classifyTranscriptIntent,
-  TurnAcknowledgementCoordinator,
-} from '../apps/web/src/voice-acknowledgement';
 
 /** Build a real short 0.1s 16kHz mono WAV payload so Web Audio decodeAudioData / playback works cleanly. */
 function makeSyntheticWavBytes(): Buffer {
@@ -530,53 +524,38 @@ test('hides Voice Mode trigger and Read Aloud when ttsReady is false', async ({ 
   await expect(page.getByRole('button', { name: 'Read aloud', exact: true })).toHaveCount(0);
 });
 
-test('Voice Mode plays gentle thinking sound cue only on slower turns and stops cleanly when speaking starts', async ({
-  page,
-}) => {
-  let releaseTurn!: () => void;
-  const turnGate = new Promise<void>(resolve => {
-    releaseTurn = resolve;
-  });
-
-  // Hold the POST /api/background/jobs response briefly so thinking phase exceeds the 550ms onset delay
-  await setupVoiceAssistantFixture(page, {
-    playbackMs: 180,
-    transcript: 'Check my schedule carefully',
-    transcriptDuration: 1.2,
-    answer: 'Your schedule looks clear tomorrow.',
-    holdTurnGate: turnGate,
-  });
-
-  await page.goto('/');
-  await page.getByRole('button', { name: 'Start voice mode', exact: true }).click();
-  const dialog = page.getByRole('dialog', { name: 'Briand voice mode' });
-  await expect(dialog.getByRole('heading', { name: 'Listening…' })).toBeVisible();
-
-  await page.waitForTimeout(250);
-  await dialog.getByRole('button', { name: 'Send spoken turn', exact: true }).click();
-  await expect(dialog.getByRole('heading', { name: 'Thinking…' })).toBeVisible();
-
-  // Wait past the 550ms onset delay and confirm gentle low-register thinking tones started
-  await expect
-    .poll(() => page.evaluate(() => (window as any).__voiceAssistantTest.thinkingOscillators.length), { timeout: 2500 })
-    .toBeGreaterThanOrEqual(2);
-
-  // Release the turn; once speaking finishes and returns to Listening…, all oscillators are stopped
-  releaseTurn();
-  await expect(dialog.locator('.voice-caption-assistant')).toContainText('schedule looks clear');
-  await expect(dialog.getByRole('heading', { name: 'Listening…' })).toBeVisible({ timeout: 5000 });
-  const allStopped = await page.evaluate(() =>
-    (window as any).__voiceAssistantTest.thinkingOscillators.every((o: { stopped: boolean }) => o.stopped),
-  );
-  expect(allStopped).toBe(true);
-});
-
-test('Voice Mode streams live user caption while speaking and hands off directly to thinking on pause', async ({
-  page,
-}) => {
+test('Voice Mode hands-free VAD transcribes once on pause and speaks the reply directly', async ({ page }) => {
   await page.addInitScript(() => {
     const state = { speaking: false };
-    (window as any).__voiceModeStream = state;
+    (window as any).__voiceModeVad = state;
+
+    function makeSyntheticWav(): Uint8Array {
+      const sampleRate = 16000;
+      const count = 6400;
+      const dataBytes = count * 2;
+      const buf = new ArrayBuffer(44 + dataBytes);
+      const view = new DataView(buf);
+      const write = (off: number, s: string) => {
+        for (let i = 0; i < s.length; i++) view.setUint8(off + i, s.charCodeAt(i));
+      };
+      write(0, 'RIFF');
+      view.setUint32(4, 36 + dataBytes, true);
+      write(8, 'WAVE');
+      write(12, 'fmt ');
+      view.setUint32(16, 16, true);
+      view.setUint16(20, 1, true);
+      view.setUint16(22, 1, true);
+      view.setUint32(24, sampleRate, true);
+      view.setUint32(28, sampleRate * 2, true);
+      view.setUint16(32, 2, true);
+      view.setUint16(34, 16, true);
+      write(36, 'data');
+      view.setUint32(40, dataBytes, true);
+      for (let i = 0; i < count; i++) {
+        view.setInt16(44 + i * 2, Math.round(Math.sin((2 * Math.PI * 440 * i) / sampleRate) * 0.35 * 0x7fff), true);
+      }
+      return new Uint8Array(buf);
+    }
 
     Object.defineProperty(navigator, 'mediaDevices', {
       configurable: true,
@@ -607,13 +586,16 @@ test('Voice Mode streams live user caption while speaking and hands off directly
         this.state = 'recording';
       }
       stop() {
+        if (this.state === 'inactive') return;
         this.state = 'inactive';
+        const wav = makeSyntheticWav();
+        this.ondataavailable?.({ data: new Blob([wav.buffer as ArrayBuffer], { type: 'audio/wav' }) });
         this.dispatchEvent(new Event('stop'));
       }
     }
     (window as any).MediaRecorder = MockMediaRecorder;
 
-    class StreamingVoiceModeAudioContext {
+    class VadVoiceModeAudioContext {
       state = 'running';
       sampleRate = 16000;
       currentTime = 1.0;
@@ -645,25 +627,6 @@ test('Voice Mode streams live user caption while speaking and hands off directly
         };
         return node;
       }
-      createGain() {
-        return {
-          gain: {
-            value: 0,
-            setValueAtTime() {},
-            linearRampToValueAtTime() {},
-            exponentialRampToValueAtTime() {},
-            cancelScheduledValues() {},
-          },
-          connect() {},
-          disconnect() {},
-        };
-      }
-      createBiquadFilter() {
-        return { type: 'lowpass', frequency: { setValueAtTime() {} }, connect() {} };
-      }
-      createOscillator() {
-        return { type: 'sine', onended: null, frequency: { setValueAtTime() {} }, connect() {}, start() {}, stop() {} };
-      }
       createMediaStreamSource() {
         return { connect() {}, disconnect() {} };
       }
@@ -686,156 +649,28 @@ test('Voice Mode streams live user caption while speaking and hands off directly
           },
         };
       }
-      createScriptProcessor(bufferSize: number) {
-        const proc: any = {
-          onaudioprocess: null as ((ev: any) => void) | null,
-          connect() {},
-          disconnect() {
-            clearInterval(timer);
-          },
-        };
-        const timer = setInterval(() => {
-          if (!proc.onaudioprocess) return;
-          const samples = new Float32Array(bufferSize);
-          if (state.speaking) {
-            for (let i = 0; i < samples.length; i++) {
-              samples[i] = Math.sin(i * 0.15) * 0.35;
-            }
-          }
-          proc.onaudioprocess({ inputBuffer: { getChannelData: () => samples } });
-        }, 120);
-        return proc;
-      }
-      decodeAudioData() {
+      decodeAudioData(buf: ArrayBuffer) {
+        const len = buf.byteLength > 4000 ? 6400 : 1600;
+        const samples = new Float32Array(len);
+        for (let i = 0; i < len; i++) samples[i] = Math.sin(i * 0.1) * 0.35;
         return Promise.resolve({
-          duration: 0.1,
-          length: 1600,
+          duration: len / 16000,
+          length: len,
           numberOfChannels: 1,
           sampleRate: 16000,
-          getChannelData: () => new Float32Array(1600),
+          getChannelData: () => samples,
         });
       }
     }
-    (window as any).AudioContext = StreamingVoiceModeAudioContext;
+    (window as any).AudioContext = VadVoiceModeAudioContext;
   });
 
+  const speakBodies: Array<{ text: string; voice: string }> = [];
   const { requests } = await setupVoiceAssistantFixture(page, {
     skipAudioInit: true,
     transcript: 'How warm is Miami right now?',
     transcriptDuration: 1.0,
     answer: 'Miami is around 80 degrees and sunny.',
-  });
-
-  await page.goto('/');
-  await page.getByRole('button', { name: 'Start voice mode', exact: true }).click();
-  const dialog = page.getByRole('dialog', { name: 'Briand voice mode' });
-  await expect(dialog.getByRole('heading', { name: 'Listening…' })).toBeVisible();
-
-  // Start speaking -> switches to Hearing you… and populates user caption LIVE before pausing!
-  await page.evaluate(() => {
-    (window as any).__voiceModeStream.speaking = true;
-  });
-  await expect(dialog.getByRole('heading', { name: 'Hearing you…' })).toBeVisible({ timeout: 3000 });
-  await expect(dialog.locator('.voice-caption-user')).toContainText('How warm is Miami right now?', { timeout: 4000 });
-
-  // Pause -> hands-free auto-submits straight into assistant.turn and speaks reply!
-  await page.evaluate(() => {
-    (window as any).__voiceModeStream.speaking = false;
-  });
-  await expect(dialog.locator('.voice-caption-assistant')).toContainText('80 degrees and sunny', { timeout: 6000 });
-  const jobSubmit = requests.find(r => r.path === '/api/background/jobs' && r.method === 'POST');
-  expect(jobSubmit!.body.input.text).toBe('How warm is Miami right now?');
-  expect(jobSubmit!.body.input.voiceMode).toBe(true);
-});
-
-test('VoiceAcknowledgementCoordinator skips fast turns, speaks varied context-aware cues, ignores plumbing, and caps follow-ups', async () => {
-  // Status classification ignores internal plumbing and extracts trusted collection labels
-  expect(classifyStatusLabel('Preparing request')).toBeNull();
-  expect(classifyStatusLabel('Running safety checks')).toBeNull();
-  expect(classifyStatusLabel('Thinking…')).toBeNull();
-  expect(classifyStatusLabel('Searching the web')).toEqual({ category: 'web' });
-  expect(classifyStatusLabel('Checking Calendar')).toEqual({ category: 'records', collection: 'Calendar' });
-  expect(classifyStatusLabel('Saving to Stock Watchlists')).toEqual({
-    category: 'saving',
-    collection: 'Stock Watchlists',
-  });
-  expect(classifyStatusLabel('Analyzing results')).toEqual({ category: 'wrapping_up' });
-
-  // Intent classification distinguishes live web, personal records, brainstorming, and quick trivia
-  expect(classifyTranscriptIntent("What's the weather in Miami?").category).toBe('web');
-  expect(classifyTranscriptIntent('What is on my calendar tomorrow?').category).toBe('records');
-  expect(
-    classifyTranscriptIntent("I'm going to Miami BitDevs tonight, what are some good topics I can think about?")
-      .category,
-  ).toBe('thinking');
-  expect(classifyTranscriptIntent('What is the capital of France?').delayMs).toBeGreaterThanOrEqual(2000);
-
-  // Picker never repeats the same phrase back-to-back
-  const picker = new AckPhrasePicker(0);
-  const firstWeb = picker.pick('web');
-  const secondWeb = picker.pick('web');
-  expect(firstWeb).not.toBe(secondWeb);
-  expect(picker.pick('records', 'Calendar')).toContain('Calendar');
-
-  // Coordinator stays completely silent when stopped before onset (fast turn)
-  const fastSpoken: string[] = [];
-  const fastCoord = new TurnAcknowledgementCoordinator({
-    picker: new AckPhrasePicker(0),
-    onSpeak: p => fastSpoken.push(p),
-  });
-  fastCoord.start("What's the weather in Miami?");
-  fastCoord.stop();
-  await new Promise(r => setTimeout(r, 900));
-  expect(fastSpoken).toEqual([]);
-
-  // Coordinator narrates live tool steps cleanly and enforces maxCuesPerTurn + spacing
-  const liveSpoken: string[] = [];
-  const liveCoord = new TurnAcknowledgementCoordinator({
-    picker: new AckPhrasePicker(0),
-    onSpeak: p => liveSpoken.push(p),
-    statusDebounceMs: 30,
-    followUpSpacingMs: 80,
-    maxCuesPerTurn: 2,
-  });
-  liveCoord.start('Check my schedule');
-  liveCoord.onStatus('Preparing request'); // ignored plumbing
-  liveCoord.onStatus('Checking Calendar');
-  await new Promise(r => setTimeout(r, 50));
-  expect(liveSpoken.length).toBe(1);
-  expect(liveSpoken[0]).toContain('Calendar');
-
-  // Too soon -> suppressed by spacing
-  liveCoord.onStatus('Analyzing results');
-  await new Promise(r => setTimeout(r, 40));
-  expect(liveSpoken.length).toBe(1);
-
-  // After spacing window -> one calm wrap-up cue, then hard-capped at 2
-  await new Promise(r => setTimeout(r, 60));
-  liveCoord.onStatus('Analyzing results');
-  await new Promise(r => setTimeout(r, 50));
-  expect(liveSpoken.length).toBe(2);
-
-  liveCoord.onStatus('Searching the web');
-  await new Promise(r => setTimeout(r, 50));
-  expect(liveSpoken.length).toBe(2);
-  liveCoord.stop();
-});
-
-test('Voice Mode speaks an ephemeral acknowledgement during slow thinking without polluting captions or saved chat', async ({
-  page,
-}) => {
-  const speakBodies: Array<{ text: string; voice: string }> = [];
-  let releaseTurn!: () => void;
-  const turnGate = new Promise<void>(resolve => {
-    releaseTurn = resolve;
-  });
-
-  await setupVoiceAssistantFixture(page, {
-    playbackMs: 120,
-    transcript: "I'm going to Miami BitDevs tonight, what are some good topics I can think about?",
-    transcriptDuration: 2.0,
-    answer: 'You could discuss silent payments, covenants, and Lightning liquidity.',
-    holdTurnGate: turnGate,
     onSpeak: body => speakBodies.push(body),
   });
 
@@ -844,27 +679,20 @@ test('Voice Mode speaks an ephemeral acknowledgement during slow thinking withou
   const dialog = page.getByRole('dialog', { name: 'Briand voice mode' });
   await expect(dialog.getByRole('heading', { name: 'Listening…' })).toBeVisible();
 
-  await page.waitForTimeout(250);
-  await dialog.getByRole('button', { name: 'Send spoken turn', exact: true }).click();
-  await expect(dialog.getByRole('heading', { name: 'Thinking…' })).toBeVisible();
-
-  // Wait for the spoken acknowledgement during thinking
-  await expect.poll(() => speakBodies.length, { timeout: 3000 }).toBeGreaterThanOrEqual(1);
-  const ackPhrase = speakBodies[0].text;
-  // Spoken acknowledgement stays in the muted detail line — NEVER in the assistant answer caption
-  await expect(dialog.locator('.voice-mode-detail')).toContainText(ackPhrase);
-  await expect(dialog.locator('.voice-caption-assistant')).toHaveCount(0);
-
-  // Release the real turn -> Briand speaks the actual answer cleanly and returns to Listening…
-  releaseTurn();
-  await expect(dialog.locator('.voice-caption-assistant')).toContainText('silent payments, covenants', {
-    timeout: 5000,
+  await page.evaluate(() => {
+    (window as any).__voiceModeVad.speaking = true;
   });
-  await expect(dialog.getByRole('heading', { name: 'Listening…' })).toBeVisible({ timeout: 5000 });
-  expect(speakBodies.some(b => b.text.includes('silent payments'))).toBe(true);
+  await expect(dialog.getByRole('heading', { name: 'Hearing you…' })).toBeVisible({ timeout: 3000 });
+  await page.waitForTimeout(450);
 
-  // Close Voice Mode and verify the saved chat message contains ONLY the real answer (never the ephemeral ack!)
-  await dialog.getByRole('button', { name: 'End voice session', exact: true }).click();
-  await expect(page.locator('.message-assistant')).toContainText('silent payments, covenants');
-  await expect(page.locator('.message-assistant')).not.toContainText(ackPhrase);
+  await page.evaluate(() => {
+    (window as any).__voiceModeVad.speaking = false;
+  });
+  await expect(dialog.locator('.voice-caption-assistant')).toContainText('80 degrees and sunny', { timeout: 6000 });
+  expect(requests.filter(r => r.path === '/api/inference/transcribe')).toHaveLength(1);
+  const jobSubmit = requests.find(r => r.path === '/api/background/jobs' && r.method === 'POST');
+  expect(jobSubmit!.body.input.text).toBe('How warm is Miami right now?');
+  expect(jobSubmit!.body.input.voiceMode).toBe(true);
+  // Only the real answer is synthesized (no filler acknowledgement TTS)
+  expect(speakBodies.every(b => b.text.includes('80 degrees'))).toBe(true);
 });

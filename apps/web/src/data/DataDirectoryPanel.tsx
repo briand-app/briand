@@ -1,5 +1,5 @@
 import { Fragment, useCallback, useEffect, useRef, useState, type ReactNode } from 'react';
-import { ArrowLeft, ChevronRight, LoaderCircle, Search, Upload, UserPen } from 'lucide-react';
+import { ArrowLeft, ChevronRight, LoaderCircle, Search, UserPen } from 'lucide-react';
 import type { ProtocolDetail, ProtocolSummary } from '@briand/shared/record-schema';
 import { appBindingPaths } from '@briand/shared/personal-apps';
 import {
@@ -16,7 +16,6 @@ import { backgroundApi, browserBackground, useBackgroundConnection } from '../ba
 import { watchChanges } from '../change-stream';
 import DataRecords from './DataRecords';
 import { BriandMark } from '../shared/BriandMark';
-import { ModuleStructure } from './ModuleStructure';
 import { InitialTile, errorText, timeAgo } from '../shared/ui';
 import { withApprovalReason } from '../wallet-approval';
 import './directory.css';
@@ -57,7 +56,6 @@ export default function DataDirectoryPanel({
   const [error, setError] = useState('');
   const [notice, setNotice] = useState('');
   const [busy, setBusy] = useState('');
-  const upload = useRef<HTMLInputElement>(null);
   const searchInput = useRef<HTMLInputElement>(null);
   const detailHeading = useRef<HTMLHeadingElement>(null);
   const selection = useRef(0);
@@ -218,24 +216,6 @@ export default function DataDirectoryPanel({
       );
     });
   };
-  const importFile = async (file: File) =>
-    act('import', async () => {
-      if (file.size > 5 * 1024 * 1024) throw new Error('Choose a module bundle smaller than 5 MiB.');
-      const parsed = JSON.parse(await file.text());
-      const bundles = Array.isArray(parsed) ? parsed : Array.isArray(parsed.modules) ? parsed.modules : [parsed];
-      if (!bundles.length || bundles.length > 100)
-        throw new Error('Import between one and 100 module definitions at a time.');
-      for (const bundle of bundles)
-        await browserProtocols.import(
-          ('definition' in bundle ? bundle : { definition: bundle, schemas: {} }) as Parameters<
-            typeof browserProtocols.import
-          >[0],
-        );
-      void backgroundApi('/directory/notify', { method: 'POST' }).catch(() => {});
-      await refresh();
-      onCatalogChanged?.();
-      setNotice('Imported ' + bundles.length + (bundles.length === 1 ? ' module.' : ' modules.'));
-    });
   if (!connected)
     return (
       <section className="background-page">
@@ -309,9 +289,7 @@ export default function DataDirectoryPanel({
               : '',
       policies.some(policy => policy.module === module.protocol && policy.mode === 'automatic')
         ? 'Automatic capture'
-        : module.source === 'imported'
-          ? 'Imported'
-          : '',
+        : '',
     ]
       .filter(Boolean)
       .join(' · ');
@@ -322,22 +300,6 @@ export default function DataDirectoryPanel({
         <div>
           <h1>Your data</h1>
           <p>Your personal collections — watchlists, tasks, contacts, and more.</p>
-        </div>
-        <div className="directory-tools">
-          <button className="text-button" disabled={!!busy} onClick={() => upload.current?.click()}>
-            <Upload size={15} /> Import definitions
-          </button>
-          <input
-            ref={upload}
-            hidden
-            type="file"
-            accept="application/json,.json"
-            onChange={event => {
-              const file = event.target.files?.[0];
-              if (file) void importFile(file);
-              event.target.value = '';
-            }}
-          />
         </div>
       </header>
       {error && (
@@ -534,7 +496,6 @@ export default function DataDirectoryPanel({
                   />
                 )}
               </section>
-              <ModuleStructure detail={selected} />
             </>
           ) : (
             <div className="background-empty directory-placeholder">

@@ -1,7 +1,4 @@
-import { captureDescriptors, moduleCategory, rankModules, type DirectoryModule } from '@briand/shared/module-directory';
 import { JobExecutionError } from '../background-job-runner.js';
-
-const MAX_STAGE1_CAPTURE_MODULES = 60;
 
 const normalizeEvidenceText = (value: string) =>
   value
@@ -72,49 +69,4 @@ export function parseGeneratedJson(text: string): unknown {
     /* Not recoverable. */
   }
   throw new JobExecutionError('INVALID_GENERATION', 'The model returned an invalid structured response.');
-}
-
-/** Filter to capture-eligible collections before ranking, preserving explicit URIs,
- * exact matches, and category neighbours when an owner imports a large directory. */
-export function selectStage1CaptureDirectory(
-  text: string,
-  directory: readonly DirectoryModule[],
-  limit = MAX_STAGE1_CAPTURE_MODULES,
-): DirectoryModule[] {
-  const eligible = directory.filter(item => captureDescriptors(item.bundle).length > 0);
-  if (eligible.length <= limit) return eligible;
-  const selected: DirectoryModule[] = [];
-  const seen = new Set<string>();
-  const add = (item: DirectoryModule) => {
-    const uri = item.bundle.definition.module;
-    if (seen.has(uri) || selected.length >= limit) return;
-    seen.add(uri);
-    selected.push(item);
-  };
-  const mentionedUris = new Set(
-    (text.match(/https:\/\/[^\s"'<>()]+/g) ?? []).map(uri => uri.replace(/[.,;:!?]+$/, '')),
-  );
-  if (mentionedUris.size) {
-    for (const item of eligible) {
-      if (mentionedUris.has(item.bundle.definition.module)) add(item);
-    }
-  }
-  const ranked = rankModules(text, eligible);
-  for (const item of ranked) add(item);
-  const topCategories = new Set(
-    ranked
-      .slice(0, 3)
-      .map(item => moduleCategory(item.bundle.definition.module))
-      .filter(Boolean),
-  );
-  if (topCategories.size) {
-    for (const item of eligible) {
-      if (topCategories.has(moduleCategory(item.bundle.definition.module))) add(item);
-    }
-  }
-  for (const item of eligible) {
-    if (selected.length >= limit) break;
-    add(item);
-  }
-  return selected;
 }

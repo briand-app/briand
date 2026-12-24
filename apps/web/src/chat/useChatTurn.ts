@@ -3,7 +3,7 @@ import { type AttachmentRef, sanitizeAttachmentRefs } from '@briand/shared/attac
 import type { JobProgressStep, JobSteeringNote } from '@briand/shared/background-jobs';
 import { isRecord } from '@briand/shared/record-schema';
 import type { FeedbackRecord } from '@briand/shared/traces';
-import type { Activity, Conversation, Message, Run } from '../api';
+import type { Conversation, Message, Run } from '../api';
 import { runBackgroundAssistant } from '../background-assistant';
 import { steerJob } from '../background-client';
 import { browserData } from '../enbox';
@@ -114,7 +114,6 @@ export function useChatTurn({ session, data, nav, attachments, bridgeRef }: UseC
   const [runs, setRuns] = useState<Run[]>([]);
   const [feedbacks, setFeedbacks] = useState<Array<FeedbackRecord & { id?: string }>>([]);
   const [feedbackModal, setFeedbackModal] = useState<FeedbackModalState | null>(null);
-  const [activities, setActivities] = useState<Activity[]>([]);
   const [draft, setDraft] = useState('');
   const [busy, setBusy] = useState(false);
   const [loadingChat, setLoadingChat] = useState(false);
@@ -141,6 +140,8 @@ export function useChatTurn({ session, data, nav, attachments, bridgeRef }: UseC
   draftRef.current = draft;
   const draftFromDictationRef = useRef(false);
   const userScrolledRef = useRef(false);
+  const focusedMessageIdRef = useRef(focusedMessageId);
+  focusedMessageIdRef.current = focusedMessageId;
   const jobsRef = useRef(backgroundWork.jobs);
   jobsRef.current = backgroundWork.jobs;
   const sendRef = useRef<ChatSendFn | null>(null);
@@ -191,7 +192,6 @@ export function useChatTurn({ session, data, nav, attachments, bridgeRef }: UseC
     setRuns([]);
     setFeedbacks([]);
     setFeedbackModal(null);
-    setActivities([]);
     setTurnSteps([]);
     setTurnSteerings([]);
     setTurnStatus('Thinking');
@@ -222,7 +222,6 @@ export function useChatTurn({ session, data, nav, attachments, bridgeRef }: UseC
     setError,
     onResetForSelection: () => {
       setFeedbackModal(null);
-      setActivities([]);
       setTurnSteps([]);
       setTurnSteerings([]);
       setTurnStatus('Thinking');
@@ -260,10 +259,10 @@ export function useChatTurn({ session, data, nav, attachments, bridgeRef }: UseC
 
   // Auto-scroll to bottom when messages or live turn activity grows unless the user scrolled away.
   useEffect(() => {
-    if (messages.length && !userScrolledRef.current) {
+    if (messages.length && !userScrolledRef.current && !focusedMessageIdRef.current) {
       messageEndRef.current?.scrollIntoView({ behavior: busy ? 'instant' : 'smooth' });
     }
-  }, [messages, activities, busy, conversationWork.length, finishedReplies.length]);
+  }, [messages, busy, conversationWork.length, finishedReplies.length]);
 
   useEffect(() => {
     const el = composerRef.current;
@@ -392,7 +391,6 @@ export function useChatTurn({ session, data, nav, attachments, bridgeRef }: UseC
       nav.setFocusedMessageId(undefined);
       if (id) rememberConversation(id, { mode: 'replace' });
     }
-    setActivities([]);
     setTurnStatus(sendingDrafts.length ? 'Uploading files…' : 'Connecting to workspace…');
     setTurnSteps([]);
     setTurnSteerings([]);
@@ -519,22 +517,11 @@ export function useChatTurn({ session, data, nav, attachments, bridgeRef }: UseC
           if (streamEvent.type === 'answer-ready' && sameView) {
             voiceHooks?.onAnswerReady?.(String(streamEvent.content || ''));
           }
-          if (streamEvent.type === 'activity' && sameView) {
-            const incoming = streamEvent.activity as Activity;
-            if (incoming.label === 'Wallet permission needed') {
-              voiceWaitInfo = { kind: 'permission', detail: incoming.detail };
-            } else if (incoming.label === 'Review needed') {
-              voiceWaitInfo = { kind: 'review', detail: incoming.detail };
-            } else if (incoming.label === 'Service setup needed') {
-              voiceWaitInfo = { kind: 'configuration', detail: incoming.detail };
-            }
-            setActivities(previous => {
-              if (incoming.id) {
-                const idx = previous.findIndex(item => item.id === incoming.id);
-                if (idx >= 0) return previous.map((item, i) => (i === idx ? incoming : item));
-              }
-              return [...previous, incoming];
-            });
+          if (streamEvent.type === 'waiting' && sameView) {
+            voiceWaitInfo = {
+              kind: streamEvent.kind as 'permission' | 'review' | 'configuration',
+              detail: typeof streamEvent.detail === 'string' ? streamEvent.detail : undefined,
+            };
           }
           if (streamEvent.type === 'done' && sameView) {
             const finalMessage = streamEvent.message as Message;
@@ -772,7 +759,6 @@ export function useChatTurn({ session, data, nav, attachments, bridgeRef }: UseC
     setFeedbacks,
     feedbackModal,
     setFeedbackModal,
-    activities,
     draft,
     setDraft,
     draftRef,

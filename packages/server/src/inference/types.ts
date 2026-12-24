@@ -119,11 +119,9 @@ export interface ToolCall {
   function: { name: string; arguments: string };
 }
 
-export type ProviderContentPart = { type: 'text'; text: string } | { type: 'image_url'; image_url: { url: string } };
-
 export interface ProviderMessage {
   role: 'system' | 'user' | 'assistant' | 'tool';
-  content: string | ProviderContentPart[] | null;
+  content: string | null;
   tool_calls?: ToolCall[];
   tool_call_id?: string;
   reasoning_details?: unknown[];
@@ -184,26 +182,17 @@ export interface InferenceRequest {
   onEvent?: (event: InferenceEvent) => void;
 }
 
-export const DEFAULT_APP_VISUAL_QA_MODEL = 'deepseek/deepseek-v4.1-flash-1214';
-
 export interface ModelRouting {
   chat: string;
   catalog: string;
   appPlanning: string;
   appCode: string;
-  appVisualQa?: string | null;
   webSearch: string;
-}
-
-export interface GenerationImageInput {
-  label?: string;
-  mimeType: 'image/jpeg' | 'image/png' | 'image/webp';
-  data: string;
 }
 
 export interface GenerationRequest {
   /** Trusted server-selected output category; never accepted from inference API callers. */
-  purpose?: 'memory' | 'capture' | 'app-code' | 'app-visual-qa';
+  purpose?: 'memory' | 'capture' | 'app-code';
   /** Server-only per-call model override; public inference APIs reject unexpected fields. */
   modelOverride?: string;
   /** Server-only reasoning effort hint. */
@@ -214,8 +203,6 @@ export interface GenerationRequest {
   system: string;
   /** Untrusted source material supplied as a user message, never a privileged role. */
   prompt: string;
-  /** Optional server-supplied multimodal images (e.g., synthetic demo-mode app screenshots). */
-  images?: readonly GenerationImageInput[];
   signal?: AbortSignal;
   maxTokens?: number;
 }

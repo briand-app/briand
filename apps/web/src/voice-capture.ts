@@ -1,5 +1,3 @@
-import { attachPcmTap, PcmResampler, type PcmTapHandle } from './voice-pcm-stream';
-
 export type SpeechAudioFormat = 'wav' | 'webm' | 'mp4' | 'm4a' | 'ogg' | 'mp3';
 
 export const MAX_VOICE_DURATION_MS = 120_000;
@@ -27,20 +25,15 @@ export interface CapturedVoiceAudio {
   format: SpeechAudioFormat;
   durationMs: number;
   bytes: number;
-  /** Present when live PCM streaming already transcribed this utterance before pause/commit. */
-  transcript?: string;
 }
 
 export interface VoiceCaptureSession {
   stop: () => Promise<CapturedVoiceAudio>;
   cancel: () => void;
-  hasLivePcm: () => boolean;
 }
 
 interface StartVoiceCaptureOptions {
   onLevel?: (level: number) => void;
-  onPcm16k?: (samples: Float32Array, isSpeech: boolean) => void;
-  onVadTick?: (isSpeech: boolean) => void;
   onSilencePause?: () => void;
   onAutoStop?: () => void;
   onTrackEnded?: () => void;
@@ -179,7 +172,19 @@ async function resampleTo16kMono(audioBuffer: AudioBuffer): Promise<Float32Array
       // Fall back to deterministic anti-aliased resampling below.
     }
   }
-  return new PcmResampler(audioBuffer.sampleRate, TARGET_SAMPLE_RATE).push(mixToMono(audioBuffer));
+  const mono = mixToMono(audioBuffer);
+  const ratio = audioBuffer.sampleRate / TARGET_SAMPLE_RATE;
+  const outLen = Math.max(1, Math.round(mono.length / ratio));
+  const out = new Float32Array(outLen);
+  for (let i = 0; i < outLen; i++) {
+    const pos = i * ratio;
+    const idx = Math.floor(pos);
+    const frac = pos - idx;
+    const a = mono[idx] ?? 0;
+    const b = mono[Math.min(idx + 1, mono.length - 1)] ?? a;
+    out[i] = a + (b - a) * frac;
+  }
+  return out;
 }
 
 export function getAudioContextConstructor(): typeof AudioContext | undefined {
@@ -280,18 +285,16 @@ interface MicMonitorFrame {
 
 interface MicMonitorHandle {
   readonly stream: MediaStream;
-  hasLivePcm: () => boolean;
   sawAnalyserFrames: () => boolean;
   resumeMeter: () => void;
   dispose: () => void;
 }
 
-/** Shared microphone capture + Web Audio RMS/speech-band analyser + live 16 kHz PCM tap
+/** Shared microphone capture + Web Audio RMS/speech-band analyser
  * used by both dictation (`startVoiceCapture`) and Voice Mode (`startVoiceMonitor`). */
 export async function createMicMonitor(options: {
   unsupportedMessage: string;
   onFrame: (frame: MicMonitorFrame) => void;
-  onPcm16k?: (samples: Float32Array) => void;
   onTrackEnded?: () => void;
   isMuted?: () => boolean;
 }): Promise<MicMonitorHandle> {
@@ -316,8 +319,6 @@ export async function createMicMonitor(options: {
   let disposed = false;
   let rafId: number | undefined;
   let meterCtx: AudioContext | undefined;
-  let pcmTap: PcmTapHandle | null = null;
-  let livePcmActive = false;
   let sawAnalyserFrames = false;
 
   for (const track of stream.getTracks()) {
@@ -349,21 +350,6 @@ export async function createMicMonitor(options: {
       const speechLowBin = hasFreq ? Math.max(1, Math.floor(120 / binHz)) : 0;
       const speechHighBin = hasFreq ? Math.min(analyser.frequencyBinCount - 1, Math.ceil(3400 / binHz)) : 0;
       const highCapBin = hasFreq ? Math.min(analyser.frequencyBinCount - 1, Math.ceil(8000 / binHz)) : 0;
-
-      if (options.onPcm16k) {
-        void attachPcmTap(ctx, source, pcm16k => {
-          if (!disposed) options.onPcm16k?.(pcm16k);
-        }).then(handle => {
-          if (disposed) {
-            handle?.dispose();
-            return;
-          }
-          if (handle) {
-            pcmTap = handle;
-            livePcmActive = true;
-          }
-        });
-      }
 
       const tick = () => {
         if (disposed) return;
@@ -407,7 +393,6 @@ export async function createMicMonitor(options: {
 
   return {
     stream,
-    hasLivePcm: () => livePcmActive,
     sawAnalyserFrames: () => sawAnalyserFrames,
     resumeMeter() {
       if (!disposed && meterCtx && (meterCtx.state as string) !== 'running') {
@@ -417,11 +402,6 @@ export async function createMicMonitor(options: {
     dispose() {
       if (disposed) return;
       disposed = true;
-      livePcmActive = false;
-      if (pcmTap) {
-        pcmTap.dispose();
-        pcmTap = null;
-      }
       if (rafId !== undefined) {
         cancelAnimationFrame(rafId);
         rafId = undefined;
@@ -551,25 +531,14 @@ export async function startVoiceCapture(options: StartVoiceCaptureOptions = {}):
     onTrackEnded: () => {
       if (!stopped && !cancelled) options.onTrackEnded?.();
     },
-    ...(options.onPcm16k
-      ? {
-          onPcm16k: (pcm16k: Float32Array) => {
-            if (!stopped && !cancelled) options.onPcm16k?.(pcm16k, vad.speechDetected && vad.speechFrame);
-          },
-        }
-      : {}),
     onFrame: ({ now, rms, visualLevel, speechBandActive }) => {
       if (rms > peakRms) peakRms = rms;
       options.onLevel?.(visualLevel);
       if (stopped || cancelled || pauseTriggered) return;
       const event = vad.update(now, rms, speechBandActive);
-      if (event === 'started') options.onVadTick?.(true);
-      else if (event === 'speech' || event === 'commit') {
-        options.onVadTick?.(vad.speechFrame);
-        if (event === 'commit' && options.onSilencePause) {
-          pauseTriggered = true;
-          options.onSilencePause();
-        }
+      if (event === 'commit' && options.onSilencePause) {
+        pauseTriggered = true;
+        options.onSilencePause();
       }
     },
   });
@@ -648,5 +617,5 @@ export async function startVoiceCapture(options: StartVoiceCaptureOptions = {}):
     cleanup();
   };
 
-  return { stop, cancel, hasLivePcm: mic.hasLivePcm };
+  return { stop, cancel };
 }

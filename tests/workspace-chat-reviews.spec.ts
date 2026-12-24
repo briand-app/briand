@@ -869,24 +869,25 @@ test('in-conversation feedback dialog sends traces to backend + saves local DWN 
   await page.goto('/?conversation=' + encodeURIComponent(convId));
   await expect(page.getByText('I built your calendar app.')).toBeVisible();
 
-  // 1. Open Response details and inspect multi-trace view + Share button.
+  // 1. Open Response details and inspect multi-trace metadata + collapsible raw JSON.
   await page.getByRole('button', { name: 'Used 1 memory', exact: true }).click();
   const panel = page.getByRole('complementary', { name: 'Response details' });
   await expect(panel.getByText('Assistant turn', { exact: true })).toBeVisible();
   await expect(panel.getByText('App build', { exact: true })).toBeVisible();
-  await panel.getByText('App build', { exact: true }).click();
-  await expect(panel.getByText('Planning attempts (1)')).toBeVisible();
-  await expect(panel.getByText('Code generation attempts (1)')).toBeVisible();
+  const buildCard = panel.locator('.run-card').filter({ has: page.locator('summary', { hasText: 'App build' }) });
+  await buildCard.locator('> summary').click();
+  await buildCard.getByText('Raw trace JSON', { exact: true }).click();
+  await expect(buildCard.locator('pre.trace-pre')).toContainText('planningAttempts');
+  await expect(buildCard.locator('pre.trace-pre')).toContainText('codeAttempts');
   await panel.getByRole('button', { name: 'Close panel' }).click();
 
-  // 2. Click thumbs-down on assistant message -> FeedbackDialog opens with "Something went wrong" active.
+  // 2. Click thumbs-down on assistant message -> FeedbackDialog opens with "Something went wrong" active + Attach diagnostics toggle.
   await page.getByRole('button', { name: 'Thumbs down', exact: true }).click();
   const dialog = page.getByRole('dialog', { name: 'Share conversation & traces' });
   await expect(dialog).toBeVisible();
   await expect(dialog.getByRole('button', { name: 'Something went wrong' })).toHaveAttribute('aria-pressed', 'true');
-  await expect(dialog.getByText('2 messages')).toBeVisible();
-  await expect(dialog.getByText('2 traces · 0 jobs')).toBeVisible();
-  await expect(dialog.getByText('1 apps · 1 versions')).toBeVisible();
+  await expect(dialog.getByRole('checkbox', { name: /Attach diagnostics/ })).toBeChecked();
+  await expect(dialog).toContainText('2 messages · 2 traces');
 
   await dialog.getByLabel('What happened or what did you expect?').fill('Clicking a field hid the form.');
   await dialog.getByRole('button', { name: 'Send to Briand' }).click();
@@ -1003,7 +1004,8 @@ test('failed chat turns and failed background jobs offer Report issue with failu
   await expect(dialog.getByText('EXECUTION_FAILED', { exact: true })).toBeVisible();
   await expect(dialog.getByText(/Attempt 3 of 3/)).toBeVisible();
   await expect(dialog.getByRole('button', { name: 'Something went wrong' })).toHaveAttribute('aria-pressed', 'true');
-  await expect(dialog.getByText('1 traces · 1 jobs')).toBeVisible();
+  await expect(dialog.getByRole('checkbox', { name: /Attach diagnostics/ })).toBeChecked();
+  await expect(dialog).toContainText('1 traces');
 
   await dialog
     .getByLabel('What happened or what did you expect?')
@@ -1031,7 +1033,7 @@ test('failed chat turns and failed background jobs offer Report issue with failu
   const standaloneDialog = page.getByRole('dialog', { name: 'Report an issue' });
   await expect(standaloneDialog).toBeVisible();
   await expect(standaloneDialog.getByText('BUILD_SANDBOX_FAILED', { exact: true })).toBeVisible();
-  await expect(standaloneDialog.getByText('1 traces · 1 jobs')).toBeVisible();
+  await expect(standaloneDialog).toContainText('1 traces');
   await standaloneDialog.getByLabel('What happened or what did you expect?').fill('App build failed cleanly.');
   await standaloneDialog.getByRole('button', { name: 'Send to Briand' }).click();
   await expect(page.getByRole('dialog', { name: 'Feedback sent' })).toBeVisible();

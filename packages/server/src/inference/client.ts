@@ -16,7 +16,6 @@ import {
 import {
   ACT_CALL_RESERVE,
   ACT_ROUNDS,
-  DEFAULT_APP_VISUAL_QA_MODEL,
   InferenceError,
   MAX_TOTAL_ROUNDS,
   RESEARCH_ROUNDS,
@@ -29,7 +28,6 @@ import {
   type InferenceResult,
   type ModelRouting,
   type OpenRouterOptions,
-  type ProviderContentPart,
 } from './types.js';
 
 /** Server-side only. The model and credentials are chosen by server configuration. */
@@ -47,7 +45,6 @@ export class OpenRouterClient implements InferenceProvider {
       catalog: options.models?.catalog || options.model,
       appPlanning: options.models?.appPlanning || options.model,
       appCode: options.models?.appCode || options.model,
-      appVisualQa: options.models?.appVisualQa !== undefined ? options.models.appVisualQa : DEFAULT_APP_VISUAL_QA_MODEL,
       webSearch: options.models?.webSearch || options.model,
     };
   }
@@ -330,61 +327,30 @@ export class OpenRouterClient implements InferenceProvider {
       input.modelOverride ||
       (input.purpose === 'app-code'
         ? this.models.appCode
-        : input.purpose === 'app-visual-qa'
-          ? this.models.appVisualQa || DEFAULT_APP_VISUAL_QA_MODEL
-          : input.purpose === 'capture'
-            ? this.models.catalog
-            : this.models.chat);
+        : input.purpose === 'capture'
+          ? this.models.catalog
+          : this.models.chat);
     const maxTokens =
       input.purpose === 'app-code'
         ? Math.min(input.maxTokens ?? 48000, 65536)
-        : input.purpose === 'app-visual-qa'
-          ? Math.min(input.maxTokens ?? 2500, 4000)
-          : input.purpose === 'capture'
-            ? Math.min(input.maxTokens ?? 4096, 8192)
-            : Math.min(input.maxTokens ?? 2048, 4096);
-    let userContent: string | ProviderContentPart[] = input.prompt;
-    if (input.images?.length) {
-      const parts: ProviderContentPart[] = [{ type: 'text', text: input.prompt }];
-      for (const img of input.images.slice(0, 6)) {
-        if (
-          !['image/jpeg', 'image/png', 'image/webp'].includes(img.mimeType) ||
-          typeof img.data !== 'string' ||
-          !img.data
-        ) {
-          continue;
-        }
-        if (typeof img.label === 'string' && img.label.trim()) {
-          parts.push({ type: 'text', text: img.label.trim().slice(0, 200) });
-        }
-        parts.push({ type: 'image_url', image_url: { url: `data:${img.mimeType};base64,${img.data}` } });
-      }
-      if (parts.length > 1) userContent = parts;
-    }
+        : input.purpose === 'capture'
+          ? Math.min(input.maxTokens ?? 4096, 8192)
+          : Math.min(input.maxTokens ?? 2048, 4096);
     const completion = await completeWithRetry(
       this.options,
       this.model,
       [
         { role: 'system', content: input.system + '\n' + CONTEXT_BOUNDARY },
-        { role: 'user', content: userContent },
+        { role: 'user', content: input.prompt },
       ],
       {
         signal: input.signal,
         maxTokens,
-        purpose: input.purpose === 'app-code' || input.purpose === 'app-visual-qa' ? 'answer' : 'memory',
-        jsonObject:
-          input.purpose === 'app-code' ||
-          input.purpose === 'app-visual-qa' ||
-          input.purpose === 'capture' ||
-          input.purpose === 'memory',
+        purpose: input.purpose === 'app-code' ? 'answer' : 'memory',
+        jsonObject: input.purpose === 'app-code' || input.purpose === 'capture' || input.purpose === 'memory',
         disableReasoning:
           !input.reasoningEffort &&
-          (input.purpose === 'app-code' ||
-            input.purpose === 'app-visual-qa' ||
-            input.purpose === 'capture' ||
-            input.purpose === 'memory'),
-        excludeReasoning: input.purpose === 'app-visual-qa',
-        ...(input.purpose === 'app-visual-qa' ? { temperature: 0 } : {}),
+          (input.purpose === 'app-code' || input.purpose === 'capture' || input.purpose === 'memory'),
         reasoningEffort: input.reasoningEffort,
         timeoutMs: input.timeoutMs,
         model,

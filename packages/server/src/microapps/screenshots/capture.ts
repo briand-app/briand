@@ -2,18 +2,8 @@ import { readFile } from 'node:fs/promises';
 import type { Server } from 'node:http';
 import { join } from 'node:path';
 import type { Browser, BrowserContext } from 'playwright-core';
-import {
-  sanitizeAppVerificationChecks,
-  type AppPreviewScreenshot,
-  type AppRuntimeCheck,
-  type AppRuntimeCheckResult,
-} from '@briand/shared/app-artifacts';
-import {
-  collectWorkspaceSnapshot,
-  extractFixtureDisplayTokens,
-  isPlaywrightTimeoutError,
-  runAppIntentChecks,
-} from '../intent-checks/index.js';
+import type { AppPreviewScreenshot } from '@briand/shared/app-artifacts';
+import { collectWorkspaceSnapshot, extractFixtureDisplayTokens, isPlaywrightTimeoutError } from './snapshot.js';
 import {
   closeDistServer,
   closeWithTimeout,
@@ -42,18 +32,15 @@ export async function captureAppPreviewsWithReport(
   distDir: string,
   options?: {
     requireWalletUi?: boolean;
-    verificationChecks?: readonly AppRuntimeCheck[];
     timeoutMs?: number;
     maxScreenshots?: number;
     skipScreenshots?: boolean;
     browser?: Browser;
   },
 ): Promise<AppPreviewCaptureReport> {
-  const verificationChecks = sanitizeAppVerificationChecks(options?.verificationChecks);
   const skipScreenshots = options?.skipScreenshots === true;
   const ownsBrowser = !options?.browser;
-  const defaultTimeout = verificationChecks.length > 0 ? 85_000 : DEFAULT_TIMEOUT_MS;
-  const timeoutMs = Math.max(100, options?.timeoutMs ?? defaultTimeout);
+  const timeoutMs = Math.max(100, options?.timeoutMs ?? DEFAULT_TIMEOUT_MS);
   const maxScreenshots = Math.max(
     1,
     Math.min(MAX_PREVIEW_SCREENSHOTS, options?.maxScreenshots ?? MAX_PREVIEW_SCREENSHOTS),
@@ -65,7 +52,6 @@ export async function captureAppPreviewsWithReport(
   let context: BrowserContext | undefined;
   const shots: AppPreviewScreenshot[] = [];
   const issues: AppRuntimeIssue[] = [];
-  let checkResults: AppRuntimeCheckResult[] = [];
   const seenIssueKeys = new Set<string>();
   const addIssue = (issue: AppRuntimeIssue) => {
     const key = `${issue.code}:${issue.message}`;
@@ -77,10 +63,7 @@ export async function captureAppPreviewsWithReport(
     countsByUrl: new Map(),
     totalNonTileApiRequests: 0,
   };
-  let uncaughtErrorCount = 0;
-  let latestUncaughtError: string | undefined;
 
-  const requestedCheckIds = verificationChecks.map(check => check.id);
   const requireMobileView = !skipScreenshots && maxScreenshots >= 2;
   const requireConnectView = options?.requireWalletUi === true;
   let desktopViewCompleted = false;
@@ -92,8 +75,6 @@ export async function captureAppPreviewsWithReport(
     buildCaptureReport({
       shots,
       issues,
-      checkResults,
-      requestedCheckIds,
       desktopViewCompleted,
       requireMobileView,
       mobileViewCompleted,
@@ -151,8 +132,6 @@ export async function captureAppPreviewsWithReport(
     page.on('pageerror', err => {
       const msg = (err?.message || String(err)).replace(/\s+/g, ' ').trim().slice(0, 400);
       if (msg) {
-        uncaughtErrorCount += 1;
-        latestUncaughtError = msg;
         addIssue({
           severity: 'error',
           code: 'PAGE_ERROR',
@@ -164,8 +143,6 @@ export async function captureAppPreviewsWithReport(
       if (msg.type() !== 'error') return;
       const text = msg.text().replace(/\s+/g, ' ').trim().slice(0, 400);
       if (!text || !FATAL_CONSOLE_ERROR_PATTERN.test(text)) return;
-      uncaughtErrorCount += 1;
-      latestUncaughtError = text;
       addIssue({
         severity: 'error',
         code: 'CONSOLE_ERROR',
@@ -403,27 +380,6 @@ export async function captureAppPreviewsWithReport(
             code: timedOut ? 'APP_VERIFICATION_TIMEOUT' : 'APP_VERIFIER_UNAVAILABLE',
             message: `Connect screen verification failed: ${msg.slice(0, 180)}`,
           };
-        }
-      }
-    }
-
-    // 6. App-specific declarative intent checks (run after clean preview screenshots so write checks stay isolated).
-    if (verificationChecks.length > 0 && !timedOut && !hasCrashOrBlank) {
-      await page.emulateMedia({ colorScheme: 'light' }).catch(() => {});
-      await page.setViewportSize(DESKTOP_VIEWPORT).catch(() => {});
-      checkResults = await runAppIntentChecks(page, started.baseUrl, verificationChecks, {
-        isTimedOut: () => timedOut,
-        waitForSettled: waitForAppSettled,
-        getUncaughtErrorCount: () => uncaughtErrorCount,
-        getLatestUncaughtError: () => latestUncaughtError,
-      });
-      for (const result of checkResults) {
-        if (!result.passed) {
-          addIssue({
-            severity: 'error',
-            code: 'INTENT_CHECK_FAILED',
-            message: `Intent check "${result.id}" (${result.description}) failed: ${result.detail ?? 'assertion failed'}`,
-          });
         }
       }
     }

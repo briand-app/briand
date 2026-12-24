@@ -1,46 +1,21 @@
-import { createServer, request as httpRequest } from 'node:http';
 import { execFile } from 'node:child_process';
+import { createServer, request as httpRequest } from 'node:http';
+import { resolve } from 'node:path';
 import { promisify } from 'node:util';
-import { mkdtempSync, readdirSync, readFileSync, rmSync } from 'node:fs';
-import { tmpdir } from 'node:os';
-import { join, resolve } from 'node:path';
 import { createApp } from '../packages/server/src/app.js';
 import { InferenceAuth } from '../packages/server/src/inference-auth.js';
 import { OAuthIssuer } from '../packages/server/src/wallet-oauth/oidc-issuer.js';
 
 const execFileAsync = promisify(execFile);
 
-const SERVER_2026_SCENARIOS = [
-  'server-stateless',
-  'http-header-validation',
-  'caching',
-  'dns-rebinding-protection',
-  'sep-2164-resource-not-found',
+const SERVER_2025_SCENARIOS = [
+  'server-initialize',
+  'ping',
   'tools-list',
   'resources-list',
   'prompts-list',
+  'dns-rebinding-protection',
 ];
-
-const SERVER_2025_SCENARIOS = ['server-initialize', 'ping'];
-
-// `server-stateless` includes 4 diagnostic-fixture probes that require synthetic tools
-// (`test_missing_capability`, `test_logging_tool`, `test_streaming_elicitation`) which a production
-// server does not expose. We still assert those checks report `details.untestable === true`
-// (never a real protocol failure).
-const FIXTURE_ONLY_UNTESTABLE_CHECKS = new Set([
-  'sep-2575-server-rejects-undeclared-capability',
-  'sep-2575-missing-capability-http-400',
-  'sep-2575-server-no-log-without-loglevel',
-  'sep-2575-http-server-no-independent-requests-on-stream',
-]);
-
-interface ConformanceCheck {
-  id: string;
-  name?: string;
-  status: string;
-  errorMessage?: string;
-  details?: Record<string, unknown>;
-}
 
 async function runConformance(args: string[]): Promise<{ ok: boolean; stdout: string; stderr: string }> {
   const bin = resolve(process.cwd(), 'node_modules/.bin/conformance');
@@ -84,7 +59,7 @@ async function main(): Promise<void> {
 
   let token = '';
   // Thin loopback proxy that injects Authorization for the conformance suite
-  // while preserving Host, Origin, Accept, MCP-Protocol-Version, Mcp-Method, Mcp-Name, etc.
+  // while preserving Host, Origin, Accept, MCP-Protocol-Version, etc.
   const proxy = createServer((req, res) => {
     const headers: Record<string, string | string[] | undefined> = { ...req.headers };
     if (!headers.authorization) {
@@ -130,57 +105,8 @@ async function main(): Promise<void> {
   });
   token = minted.access_token;
 
-  const outRoot = mkdtempSync(join(tmpdir(), 'briand-mcp-conformance-'));
   let failures = 0;
   try {
-    for (const scenario of SERVER_2026_SCENARIOS) {
-      const scenarioOut = join(outRoot, `2026-${scenario}`);
-      const result = await runConformance([
-        'server',
-        '--url',
-        proxyMcpUrl,
-        '--spec-version',
-        '2026-07-28',
-        '--scenario',
-        scenario,
-        '-o',
-        scenarioOut,
-      ]);
-
-      let effectiveOk = result.ok;
-      let unexpectedFailures: ConformanceCheck[] = [];
-      if (!result.ok && scenario === 'server-stateless') {
-        try {
-          const subdirs = readdirSync(scenarioOut);
-          const checksPath = subdirs.length
-            ? join(scenarioOut, subdirs[0]!, 'checks.json')
-            : join(scenarioOut, 'checks.json');
-          const checks = JSON.parse(readFileSync(checksPath, 'utf8')) as ConformanceCheck[];
-          const failedChecks = checks.filter(c => c.status === 'FAILURE');
-          unexpectedFailures = failedChecks.filter(
-            c => !(FIXTURE_ONLY_UNTESTABLE_CHECKS.has(c.id) && c.details?.untestable === true),
-          );
-          if (failedChecks.length > 0 && unexpectedFailures.length === 0) {
-            effectiveOk = true;
-          }
-        } catch {
-          effectiveOk = false;
-        }
-      }
-
-      const icon = effectiveOk ? 'PASS' : 'FAIL';
-      console.log(`[2026-07-28 ${scenario}] ${icon}`);
-      if (!effectiveOk || process.env.VERBOSE_CONFORMANCE === '1') {
-        if (unexpectedFailures.length > 0) {
-          console.error(JSON.stringify(unexpectedFailures, null, 2));
-        } else {
-          if (result.stdout.trim()) console.log(result.stdout.trim());
-          if (result.stderr.trim()) console.error(result.stderr.trim());
-        }
-      }
-      if (!effectiveOk) failures += 1;
-    }
-
     for (const scenario of SERVER_2025_SCENARIOS) {
       const result = await runConformance([
         'server',
@@ -205,18 +131,17 @@ async function main(): Promise<void> {
       '--url',
       appBaseUrl,
       '--spec-version',
-      '2026-07-28',
+      '2025-11-25',
       '--scenario',
       'authorization-server-metadata-endpoint',
     ]);
-    console.log(`[2026-07-28 authorization-server-metadata-endpoint] ${authResult.ok ? 'PASS' : 'FAIL'}`);
+    console.log(`[2025-11-25 authorization-server-metadata-endpoint] ${authResult.ok ? 'PASS' : 'FAIL'}`);
     if (!authResult.ok || process.env.VERBOSE_CONFORMANCE === '1') {
       if (authResult.stdout.trim()) console.log(authResult.stdout.trim());
       if (authResult.stderr.trim()) console.error(authResult.stderr.trim());
     }
     if (!authResult.ok) failures += 1;
   } finally {
-    rmSync(outRoot, { recursive: true, force: true });
     await new Promise<void>(resolveClose => proxy.close(() => resolveClose()));
     proxy.closeAllConnections();
     await new Promise<void>(resolveClose => server.close(() => resolveClose()));

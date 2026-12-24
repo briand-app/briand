@@ -168,7 +168,6 @@ export class BackgroundSyncService {
     const checkpoint: {
       conversationId?: string;
       mirrored?: string[];
-      captures?: Array<{ messageId: string; text: string }>;
     } = isRecord(context.lease.checkpoint) ? context.lease.checkpoint : {};
     if (!checkpoint.conversationId) {
       const allConversations = await this.workspace.capture.records(
@@ -246,7 +245,6 @@ export class BackgroundSyncService {
       const found = existing.find(record => record.data.logicalId === logicalId);
       if (found && suppressed.has(await purgeTargetDigest('message', found.id))) continue;
       const operationId = `external-message:${hash(`${key}\0${sourceMessageId}\0${found?.dataCid ?? ''}\0${contentHash}`)}`;
-      let messageId = found?.id;
       if (!found || found.data.content !== message.content || found.data.role !== message.role) {
         const timestamp =
           typeof message.createdAt === 'string' && Number.isFinite(Date.parse(message.createdAt))
@@ -274,18 +272,13 @@ export class BackgroundSyncService {
         );
         if (!saved.committed || !saved.recordId)
           throw new JobExecutionError('SYNC_WRITE_UNCONFIRMED', 'The DWN has not confirmed a synced message.');
-        messageId = saved.recordId;
         acceptedCount += 1;
       } else {
         duplicateCount += 1;
       }
       (checkpoint.mirrored ??= []).push(mirrorKey);
-      if (message.role === 'user' && messageId) (checkpoint.captures ??= []).push({ messageId, text: message.content });
       context.checkpoint('messages_saved', checkpoint);
     }
-    const origin = context.lease.job.origin;
-    const allowCaptureFollowups =
-      origin?.channel !== 'mcp' || this.workspace.connectorHasScope(owner, origin, 'module:prepare');
     return {
       result: {
         status: 'conversation-synced',
@@ -296,23 +289,6 @@ export class BackgroundSyncService {
         duplicateCount,
         omittedCount,
       },
-      ...(allowCaptureFollowups
-        ? {
-            followups: (checkpoint.captures ?? []).map(capture => ({
-              kind: 'capture.records' as const,
-              title: 'Organize connected conversation data',
-              idempotencyKey: `capture-sync:${hash(origin?.actorId ?? '').slice(0, 16)}:${capture.messageId}:${hash(capture.text).slice(0, 16)}`,
-              input: {
-                source: 'mcp',
-                sourceId: capture.messageId,
-                messageId: capture.messageId,
-                conversationId: checkpoint.conversationId,
-                actorId: origin?.actorId,
-                text: capture.text,
-              },
-            })),
-          }
-        : {}),
     };
   }
 }

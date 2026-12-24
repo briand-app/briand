@@ -489,9 +489,7 @@ test('Streamable HTTP JSON-RPC 2.0 /mcp supports initialize, notifications/initi
           setup: {
             token?: string;
             mcpUrl: string;
-            openApiUrl: string;
             claudeCodeCommand: string;
-            claudeDesktopBundleUrl: string;
             cursorDeepLink: string;
             vscodeDeepLink: string;
           };
@@ -504,8 +502,6 @@ test('Streamable HTTP JSON-RPC 2.0 /mcp supports initialize, notifications/initi
     assert.equal(enrolled.connection.claudeCodeCommand.includes('/mcp/c/'), false);
     assert.equal(enrolled.connection.cursorDeepLink.includes('/mcp/c/'), false);
     assert.equal(enrolled.connection.vscodeDeepLink.includes('/mcp/c/'), false);
-    assert.equal(enrolled.connection.claudeDesktopBundleUrl, `${baseUrl}/mcp/briand.mcpb`);
-    assert.ok(enrolled.connection.openApiUrl.endsWith('/openapi.json'));
 
     const enrolledToken = await oauthIssuer.issueAccessToken({
       entry: enrolledEntry,
@@ -601,13 +597,20 @@ test('Streamable HTTP JSON-RPC 2.0 /mcp supports initialize, notifications/initi
     assert.equal(stagedUninstalled.result.structuredContent.status, 'queued');
     assert.equal(stagedUninstalled.result.structuredContent.committed, false);
     assert.match(stagedUninstalled.result.structuredContent.jobId, /^job-/);
-    const queuedStatus = await fetch(`${baseUrl}/mcp/tools/job_status`, {
+    const queuedStatus = await fetch(`${baseUrl}/mcp`, {
       method: 'POST',
       headers: enrolledHeaders,
-      body: JSON.stringify({ jobId: stagedUninstalled.result.structuredContent.jobId }),
+      body: JSON.stringify({
+        jsonrpc: '2.0',
+        id: 120,
+        method: 'tools/call',
+        params: { name: 'job_status', arguments: { jobId: stagedUninstalled.result.structuredContent.jobId } },
+      }),
     });
     assert.equal(queuedStatus.status, 200);
-    const queuedJob = (await queuedStatus.json()) as { status: string; jobId: string; job?: unknown };
+    const queuedJob = (
+      (await queuedStatus.json()) as { result: { structuredContent: { status: string; jobId: string; job?: unknown } } }
+    ).result.structuredContent;
     assert.ok(['queued', 'running', 'waiting_permission'].includes(queuedJob.status));
     assert.equal(queuedJob.jobId, stagedUninstalled.result.structuredContent.jobId);
     assert.equal(queuedJob.job, undefined);
@@ -637,25 +640,6 @@ test('Streamable HTTP JSON-RPC 2.0 /mcp supports initialize, notifications/initi
     assert.equal(installedCustomMod.result.isError, true);
     assert.equal(installedCustomMod.result.structuredContent.error, 'DIRECTORY_MODULE_REQUIRED');
 
-    // Public OpenAPI 3.1.0 schema + direct Bearer REST tool execution
-    const openApiRes = await fetch(enrolled.connection.openApiUrl);
-    assert.equal(openApiRes.status, 200);
-    const openApiDoc = (await openApiRes.json()) as {
-      openapi: string;
-      paths: Record<string, unknown>;
-    };
-    assert.equal(openApiDoc.openapi, '3.1.0');
-    assert.ok('/tools/memory_recall' in openApiDoc.paths);
-    assert.ok('/tools/record_prepare' in openApiDoc.paths);
-
-    const restRecallRes = await fetch(`${baseUrl}/mcp/tools/memory_recall`, {
-      method: 'POST',
-      headers: enrolledHeaders,
-      body: JSON.stringify({ query: 'dark mode TypeScript' }),
-    });
-    assert.equal(restRecallRes.status, 403);
-    assert.equal((await restRecallRes.json()).error, 'NO_DELEGATED_SESSION');
-
     // The retired browser upload no longer exists, so no snapshot can stand in for live access.
     const syncRes = await fetch(`${baseUrl}/api/connectors/sync-context`, {
       method: 'POST',
@@ -671,36 +655,23 @@ test('Streamable HTTP JSON-RPC 2.0 /mcp supports initialize, notifications/initi
     const afterSync = oauthIssuer.connectController.getConnectorById(enrolled.connector.entryId)!;
     assert.equal(afterSync.allowedProtocols.includes('https://enbox.id/modules/watchlist'), false);
     assert.equal(afterSync.moduleAccess?.['https://enbox.id/modules/watchlist'], undefined);
-    const readRequest = await fetch(`${baseUrl}/mcp/tools/record_search`, {
+    const readRequest = await fetch(`${baseUrl}/mcp`, {
       method: 'POST',
       headers: enrolledHeaders,
-      body: JSON.stringify({ protocol: 'watchlist', path: 'watchlist' }),
+      body: JSON.stringify({
+        jsonrpc: '2.0',
+        id: 14,
+        method: 'tools/call',
+        params: { name: 'record_search', arguments: { protocol: 'watchlist', path: 'watchlist' } },
+      }),
     });
     assert.equal(readRequest.status, 200);
-    const pendingRead = await readRequest.json();
+    const pendingRead = ((await readRequest.json()) as { result: { structuredContent: Record<string, unknown> } })
+      .result.structuredContent;
     assert.equal(pendingRead.status, 'access_needed');
     assert.equal(pendingRead.jobId, undefined);
     assert.equal(pendingRead.nextTool, 'module_install');
     assert.equal(pendingRead.records, undefined);
-
-    // Verify public credential-free Claude Desktop .mcpb (manifest_version 0.3) download
-    const mcpbRes = await fetch(`${baseUrl}/mcp/briand.mcpb`);
-    assert.equal(mcpbRes.status, 200);
-    assert.match(mcpbRes.headers.get('content-disposition') ?? '', /briand\.mcpb/);
-    const mcpbBytes = Buffer.from(await mcpbRes.arrayBuffer());
-    assert.equal(mcpbBytes.subarray(0, 4).toString('binary'), 'PK\x03\x04');
-    const mcpbText = mcpbBytes.toString('utf8');
-    assert.ok(mcpbText.includes('"manifest_version": "0.3"'));
-    assert.ok(mcpbText.includes('icon.svg'));
-    assert.equal(mcpbText.includes('/mcp/c/'), false, 'MCPB archive never embeds personal bearer URLs');
-    assert.equal(mcpbText.includes(enrolledToken.access_token), false, 'MCPB archive never embeds personal tokens');
-    assert.ok(mcpbText.includes('oauth-authorization-server'), 'MCPB bridge uses OAuth 2.1 PKCE discovery');
-    assert.match(mcpbText, /rundll32/);
-    assert.match(mcpbText, /url\.dll,FileProtocolHandler/);
-    assert.equal(mcpbText.includes('["/c", "start"'), false);
-    assert.match(mcpbText, /OAUTH_LOGIN_TIMEOUT_MS = 5 \* 60 \* 1000/);
-    assert.match(mcpbText, /DCR_CLIENT_STALE_MS = 30 \* 24 \* 60 \* 60 \* 1000/);
-    assert.match(mcpbText, /invalid_client/);
 
     // Listing returns credential-free public OAuth setup + replacement impact metadata without minting bearer tokens.
     const plainList = (await (
@@ -732,7 +703,6 @@ test('Streamable HTTP JSON-RPC 2.0 /mcp supports initialize, notifications/initi
           token?: string;
           mcpUrl: string;
           claudeWebSettingsUrl: string;
-          claudeDesktopBundleUrl: string;
           cursorDeepLink: string;
         }
       >;
@@ -740,7 +710,6 @@ test('Streamable HTTP JSON-RPC 2.0 /mcp supports initialize, notifications/initi
     assert.equal(listConnJson.connections?.chatgpt?.mcpUrl, `${baseUrl}/mcp`);
     assert.equal(listConnJson.connections?.chatgpt?.token, undefined);
     assert.equal(listConnJson.connections?.chatgpt?.claudeWebSettingsUrl, 'https://claude.ai/settings/connectors');
-    assert.equal(listConnJson.connections?.chatgpt?.claudeDesktopBundleUrl, `${baseUrl}/mcp/briand.mcpb`);
     assert.ok(
       listConnJson.connections?.chatgpt?.cursorDeepLink.startsWith('cursor://anysphere.cursor-deeplink/mcp/install'),
     );
@@ -752,8 +721,7 @@ test('Streamable HTTP JSON-RPC 2.0 /mcp supports initialize, notifications/initi
     assert.equal(tables.includes('mcp_owner_context'), false);
     assert.equal(tables.includes('mcp_prepared_drafts'), false);
 
-    // Revoking the connector immediately invalidates the Bearer token,
-    // while the public credential-free /openapi.json stays reachable without any owner credential.
+    // Revoking the connector immediately invalidates the Bearer token.
     const revokeRes = await fetch(
       `${baseUrl}/api/connectors/${encodeURIComponent(enrolled.connector.entryId)}/revoke`,
       {
@@ -774,9 +742,6 @@ test('Streamable HTTP JSON-RPC 2.0 /mcp supports initialize, notifications/initi
       body: JSON.stringify({ jsonrpc: '2.0', id: 100, method: 'ping' }),
     });
     assert.equal(afterRevokeBearer.status, 401);
-
-    const publicOpenApi = await fetch(enrolled.connection.openApiUrl);
-    assert.equal(publicOpenApi.status, 200);
   } finally {
     server.closeAllConnections();
     await closeServer();

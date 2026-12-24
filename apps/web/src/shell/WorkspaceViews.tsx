@@ -147,7 +147,22 @@ export function WorkspaceViews({ app }: { app: WorkspaceAppState }) {
 
       {nav.workspaceView === 'search' &&
         (ownerDid && session.dataReady ? (
-          <LocalSearchPanel key={ownerDid} ownerDid={ownerDid} onOpenSource={hit => void data.openIndexedSource(hit)} />
+          <LocalSearchPanel
+            key={ownerDid}
+            ownerDid={ownerDid}
+            loading={data.loadingData}
+            conversations={data.conversations}
+            memories={data.memories}
+            onOpenConversation={(id, messageId) => {
+              void chat.selectConversation(id, false, messageId ? { messageId } : undefined);
+              nav.setDetailsOpen(false);
+            }}
+            onOpenMemory={memoryId => {
+              nav.setFocusedMemoryId(memoryId);
+              nav.setFocusedReviewId(undefined);
+              nav.navigate('memory');
+            }}
+          />
         ) : (
           <section className="page narrow" aria-label="Search your data">
             <EmptyState
@@ -167,7 +182,7 @@ export function WorkspaceViews({ app }: { app: WorkspaceAppState }) {
                 </button>
               }
             >
-              Search looks through your memories, chats and saved data on this device.
+              Search filters your loaded memories and conversations on this device.
             </EmptyState>
           </section>
         ))}

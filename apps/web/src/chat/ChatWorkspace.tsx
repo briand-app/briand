@@ -1,7 +1,6 @@
 import { sanitizeAttachmentRefs } from '@briand/shared/attachments';
 import { BriandMark } from '../shared/BriandMark';
 import type { WorkspaceAppState } from '../shell/useWorkspaceApp';
-import { submitTrackedUndo } from '../workspace-stores';
 import { ChatComposer } from './ChatComposer';
 import { ChatMessageItem } from './ChatMessageItem';
 import { ChatTurnExtras } from './ChatTurnExtras';
@@ -11,7 +10,7 @@ import './chat-workspace.css';
 
 /** Main chat pane: welcome/message stream, composer, and optional right-hand ResponseDetails split pane. */
 export function ChatWorkspace({ app }: { app: WorkspaceAppState }) {
-  const { data, nav, session, chat } = app;
+  const { nav, session, chat } = app;
   const hasMessageAttachments = chat.messages.some(message => sanitizeAttachmentRefs(message.attachments).length > 0);
 
   return (
@@ -51,33 +50,10 @@ export function ChatWorkspace({ app }: { app: WorkspaceAppState }) {
       {nav.detailsOpen && (
         <ResponseDetails
           runs={chat.runs}
-          activities={chat.activities}
           focusedTraceId={nav.focusedTraceId}
-          memories={data.memories}
           activeApp={nav.activeAppPane}
           onClearApp={() => nav.setActiveAppPane(undefined)}
           onEditApp={(appItem, buildJobId) => nav.setEditingAppPane({ app: appItem, buildJobId })}
-          onCorrectMemory={data.correctMemory}
-          onForgetMemory={memory => void data.forgetMemory(memory)}
-          onOpenConversation={conversationId => void chat.selectConversation(conversationId)}
-          onOpenModule={nav.openSavedModule}
-          onUndoReceipt={async (operationId, context) => {
-            const ownerDid = session.browser.did;
-            if (!ownerDid) throw new Error('Connect your wallet before undoing a save.');
-            const status =
-              context?.action === 'deleted'
-                ? 'deleted'
-                : context?.action === 'updated'
-                  ? 'updated'
-                  : context?.action === 'saved'
-                    ? 'saved'
-                    : undefined;
-            const res = await submitTrackedUndo(ownerDid, [{ operationId, module: context?.module, status }], {
-              recentJobs: data.backgroundWork.jobs,
-              onReloadJobs: data.backgroundWork.reload,
-            });
-            if (res.errors.length) throw new Error(res.errors[0]);
-          }}
           onShareFeedback={
             chat.current && session.browser.did ? () => chat.setFeedbackModal({ rating: 'note' }) : undefined
           }

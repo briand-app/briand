@@ -12,6 +12,7 @@ export interface DraftAttachment extends PendingAttachment {
 /** Draft passed from a receipt app-idea chip into `CollectionApp` / `AppCreator`. */
 export interface AppDraft {
   modules: readonly string[];
+  writeModules?: readonly string[];
   appId?: string;
   initialRequest?: string;
   appName?: string;

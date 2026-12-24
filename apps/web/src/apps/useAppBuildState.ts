@@ -43,8 +43,6 @@ function stageText(
   publishing: boolean,
   url?: string,
   options?: {
-    publicationHeld?: boolean;
-    verificationStatus?: string;
     confirmedDeleted?: boolean;
     confirmedUnpublished?: boolean;
   },
@@ -57,8 +55,6 @@ function stageText(
   }
   if (job.status === 'cancelled') return publishing ? 'Publication cancelled' : 'Build cancelled';
   if (job.status === 'succeeded') {
-    if (options?.publicationHeld) return 'Preview ready · publish held';
-    if (options?.verificationStatus === 'workflow_unverified') return 'Preview ready · workflow not verified';
     if (options?.confirmedUnpublished) return 'Preview ready';
     return publishing ? 'Waiting for the publication link…' : 'Preview ready';
   }
@@ -111,7 +107,6 @@ export function useAppBuildState({
   const build = recent ?? lookup.jobs[0] ?? activeInitial;
   const [submitted, setSubmitted] = useState<BackgroundJob>();
   const [preview, setPreview] = useState(false);
-  const [reviewingHeldVersion, setReviewingHeldVersion] = useState<string | undefined>(undefined);
   const [editing, setEditing] = useState(false);
   const [busy, setBusy] = useState(false);
   const lock = useRef(false);
@@ -121,12 +116,6 @@ export function useAppBuildState({
   const result = isRecord(build?.result) ? build.result : undefined;
   const app = isRecord(result?.app) ? result.app : undefined;
   const appId = typeof app?.appId === 'string' ? app.appId : undefined;
-  const version = typeof result?.versionId === 'string' ? result.versionId : undefined;
-  const name = typeof app?.name === 'string' ? app.name : build?.progress?.appName || 'Your app';
-  const moduleLabels = build?.progress?.moduleLabels;
-  const description = typeof app?.description === 'string' ? app.description.trim() : '';
-  const editableApp =
-    app && isRecord(app.manifest) && Array.isArray(app.manifest.bindings) ? (app as unknown as PersonalApp) : undefined;
   const publication =
     build?.kind === 'apps.publish'
       ? build
@@ -135,6 +124,16 @@ export function useAppBuildState({
         submitted);
   const publicationResult = isRecord(publication?.result) ? publication.result : undefined;
   const deployment = isRecord(publicationResult?.publication) ? publicationResult.publication : undefined;
+  const str = (record: Record<string, unknown> | undefined, key: string) =>
+    typeof record?.[key] === 'string' && record[key] ? (record[key] as string) : undefined;
+  const version =
+    str(result, 'versionId') ??
+    str(deployment, 'versionId') ??
+    str(app, 'publishedVersion') ??
+    str(app, 'currentVersion');
+  const name = typeof app?.name === 'string' ? app.name : build?.progress?.appName || 'Your app';
+  const moduleLabels = build?.progress?.moduleLabels;
+  const description = typeof app?.description === 'string' ? app.description.trim() : '';
   const jobUrl =
     publication?.status === 'succeeded' && typeof deployment?.url === 'string' && deployment.url.startsWith('https://')
       ? deployment.url
@@ -152,6 +151,11 @@ export function useAppBuildState({
     setVerifiedAppKey(undefined);
   }, [owner, appId]);
   const liveAppRecord = appId ? sharedApps.apps.find(item => item.appId === appId) : undefined;
+  const editableApp =
+    liveAppRecord ??
+    (app && isRecord(app.manifest) && Array.isArray(app.manifest.bindings)
+      ? (app as unknown as PersonalApp)
+      : undefined);
   const appsStateConfirmed = sharedApps.loaded && !sharedApps.accessRequired && !sharedApps.error;
   useEffect(() => {
     if (!appId || !appKey || !appsStateConfirmed) return;
@@ -205,21 +209,11 @@ export function useAppBuildState({
   useEffect(() => {
     if (confirmedDeleted) {
       setPreview(false);
-      setReviewingHeldVersion(undefined);
       setEditing(false);
       closeShare();
       if (appId) onAppDeletedRef.current?.(appId);
-      return;
     }
-    if (
-      reviewingHeldVersion &&
-      appsStateConfirmed &&
-      liveAppRecord?.currentVersion &&
-      liveAppRecord.currentVersion !== reviewingHeldVersion
-    ) {
-      setReviewingHeldVersion(undefined);
-    }
-  }, [confirmedDeleted, appId, appsStateConfirmed, liveAppRecord?.currentVersion, reviewingHeldVersion, closeShare]);
+  }, [confirmedDeleted, appId, closeShare]);
 
   const openShareDialog = async () => {
     if (!appId) return;
@@ -234,7 +228,6 @@ export function useAppBuildState({
       liveAppRecord.publishedVersion !== liveAppRecord.currentVersion,
   );
   const publicationState = extractPublicationState(build, publication);
-  const publicationHeld = publicationState === 'held' && !publication;
   const verification = extractJobVerification(build);
   const verificationBadge = describeVerification(verification);
   const active = publication ?? build;
@@ -294,17 +287,9 @@ export function useAppBuildState({
     }
   };
 
-  useEffect(() => {
-    setReviewingHeldVersion(undefined);
-  }, [appId, version]);
-
-  const publish = (acknowledgeUnverifiedVersionId?: string) =>
+  const publish = () =>
     action(async () => {
       if (!appId || !version) return;
-      if (verification?.status === 'workflow_unverified' && acknowledgeUnverifiedVersionId !== version) {
-        setReviewingHeldVersion(version);
-        return;
-      }
       await withApprovalReason({ purpose: `Publish “${name}” as a live personal app.` }, () =>
         browserBackground.ensureReady([APPS_PROTOCOL_URI], 'write'),
       );
@@ -314,18 +299,14 @@ export function useAppBuildState({
         {
           appId,
           versionId: version,
-          ...(acknowledgeUnverifiedVersionId ? { acknowledgeUnverifiedVersionId } : {}),
           context: { buildJobId: activeJobId },
         },
         `publish-app:${activeJobId}:${version}${publication?.status === 'cancelled' ? ':' + publication.id : ''}`,
       );
-      setReviewingHeldVersion(undefined);
       setSubmitted(job);
     });
 
   const status = stageText(active, !!publication || waitingForPublish, url, {
-    publicationHeld,
-    verificationStatus: verification?.status,
     confirmedDeleted,
     confirmedUnpublished,
   });
@@ -408,7 +389,6 @@ export function useAppBuildState({
     url,
     shareUrl,
     shareHasNewerDraft,
-    publicationHeld,
     verification,
     verificationBadge,
     permission,
@@ -424,8 +404,6 @@ export function useAppBuildState({
     versionIsPublished,
     preview,
     setPreview,
-    reviewingHeldVersion,
-    setReviewingHeldVersion,
     editing,
     setEditing,
     sharingApp,

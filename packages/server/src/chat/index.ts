@@ -2,12 +2,10 @@ export { chatModuleDirectory, combinedWait } from './directory.js';
 export {
   describeAppBuildStatusForResume,
   isSimpleGeneralTurn,
-  matchesPriorQueuedBuildIntent,
   needsDeepReasoning,
   needsLiveWebLookup,
   requestedAppChange,
   requestedPublication,
-  requiresFreshRecordSaveForBuild,
   validateBackgroundChat,
 } from './intent.js';
 export { hasPersonalMemorySignal } from './memories.js';

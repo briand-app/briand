@@ -69,7 +69,6 @@ describe('Cloud Coordinator, Cloudflare container provisioner and /api/backgroun
           machineId,
           ownerDid,
           enclavePublicKeyJwk: { kty: 'EC', crv: 'P-256', x: 'pubX', y: 'pubY' },
-          coordinatorPublicKeyJwk: { kty: 'OKP', crv: 'Ed25519', x: 'coordPub' },
         });
       }
       if (url.endsWith('/internal/worker/prepare-suspend') && method === 'POST') {
@@ -113,7 +112,7 @@ describe('Cloud Coordinator, Cloudflare container provisioner and /api/backgroun
 
     const woke = await provisioner.wakeMachine(machine.machineId, { ownerDid });
     assert.equal(woke.state, 'awake');
-    assert.equal(woke.coordinatorPublicKeyJwk?.x, 'coordPub');
+    assert.equal(woke.enclavePublicKeyJwk?.x, 'pubX');
     const suspended = await provisioner.suspendMachine(machine.machineId, { ownerDid });
     assert.equal(suspended.state, 'suspended');
   });

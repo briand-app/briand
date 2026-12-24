@@ -1,5 +1,4 @@
 import { dirname, resolve } from 'node:path';
-import { DEFAULT_APP_VISUAL_QA_MODEL } from './inference.js';
 
 /**
  * Pure Gateway configuration loader. Kept free of side effects (no dotenv) so tests and
@@ -15,8 +14,6 @@ export function loadGatewayConfig(env: NodeJS.ProcessEnv = process.env) {
     catalog: env.OPENROUTER_CATALOG_MODEL || defaultModel,
     appPlanning: env.OPENROUTER_APP_PLANNING_MODEL || appPlanningFallback,
     appCode: env.OPENROUTER_APP_CODE_MODEL || appCodeFallback,
-    appVisualQa:
-      env.ENBOX_APP_VISUAL_QA === 'off' ? null : env.OPENROUTER_APP_VISUAL_QA_MODEL || DEFAULT_APP_VISUAL_QA_MODEL,
     webSearch: env.OPENROUTER_SEARCH_MODEL || defaultModel,
   };
   const usageDatabase = env.ENBOX_USAGE_DB || resolve('.data/usage.sqlite');
@@ -34,8 +31,6 @@ export function loadGatewayConfig(env: NodeJS.ProcessEnv = process.env) {
     origin: env.APP_ORIGIN,
     production: env.NODE_ENV === 'production',
     apiKey: env.OPEN_ROUTER || env.OPENROUTER_API_KEY || '',
-    openRouterProvisioningKey: env.OPENROUTER_PROVISIONING_KEY || '',
-    openRouterBuckets: Number(env.ENBOX_OPENROUTER_BUCKETS || 16),
     model: defaultModel,
     models,
     safetyModel: env.ENBOX_SAFETY_MODEL || 'openai/gpt-oss-safeguard-20b',

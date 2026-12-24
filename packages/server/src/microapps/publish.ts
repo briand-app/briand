@@ -1,4 +1,4 @@
-import { hasCompleteAppVerification } from '@briand/shared/app-artifacts';
+import { hasCompleteAppVerification, sanitizeAppVerificationSummary } from '@briand/shared/app-artifacts';
 import type { PersonalApp, PersonalAppVersion } from '@briand/shared/personal-apps';
 import { isRecord } from '@briand/shared/record-schema';
 import type { AppPublishTrace } from '@briand/shared/traces';
@@ -16,51 +16,19 @@ import { validateAppPublish } from './validation.js';
 
 type ValidatedPublish = ReturnType<typeof validateAppPublish>;
 
-function assertPublishableVersion(
-  version: PersonalAppVersion,
-  validated: ValidatedPublish,
-  originChannel: string | undefined,
-): void {
-  // Unified release gate for manual & connector publication (historical versions without verification remain publishable).
-  if (!version.verification) return;
-  const v = version.verification;
-  if (v.status === 'unavailable' || v.status === 'failed') {
-    throw new JobExecutionError(
-      'APP_NOT_PUBLISHABLE',
-      'This app version did not complete verification and cannot be published yet.',
-      false,
-    );
+function assertPublishableVersion(version: PersonalAppVersion): void {
+  // Unified release gate for manual & connector publication.
+  const v = sanitizeAppVerificationSummary(version.verification);
+  if (v?.status === 'skipped' || hasCompleteAppVerification(v, { requireWalletUi: true })) {
+    return;
   }
-  if (v.status === 'skipped' && v.requestedCheckIds.length > 0) {
-    throw new JobExecutionError(
-      'APP_NOT_PUBLISHABLE',
-      'Required workflow checks were skipped for this version; run verification before publishing.',
-      false,
-    );
-  }
-  if (v.status === 'verified' && !hasCompleteAppVerification(v, v.requestedCheckIds, { requireWalletUi: true })) {
-    throw new JobExecutionError(
-      'APP_NOT_PUBLISHABLE',
-      'This app version does not have complete verification evidence and cannot be published.',
-      false,
-    );
-  }
-  if (v.status === 'workflow_unverified') {
-    if (originChannel === 'mcp') {
-      throw new JobExecutionError(
-        'APP_VERIFICATION_HELD',
-        'This app version passed structural checks, but automated workflow checks did not complete. Open Briand to review the sample preview before publishing.',
-        false,
-      );
-    }
-    if (validated.acknowledgeUnverifiedVersionId !== version.versionId) {
-      throw new JobExecutionError(
-        'APP_VERIFICATION_REVIEW_REQUIRED',
-        'Review the sample preview for this version and confirm before publishing.',
-        false,
-      );
-    }
-  }
+  throw new JobExecutionError(
+    'APP_NOT_PUBLISHABLE',
+    v?.status === 'unavailable' || v?.status === 'failed'
+      ? 'This app version did not complete verification and cannot be published yet.'
+      : 'This app version does not have complete verification evidence and cannot be published.',
+    false,
+  );
 }
 
 async function cleanupDeletedAppOnPublish(
@@ -212,7 +180,7 @@ async function resolvePublishTarget(
       );
     }
   }
-  assertPublishableVersion(version, validated, context.lease.job.origin?.channel);
+  assertPublishableVersion(version);
   return { app, version };
 }
 

@@ -14,8 +14,7 @@ import { BrowserDataClient } from '@briand/web/enbox-client';
 import { BRIAND_PROTOCOL_URI, BriandProtocol } from '@briand/shared/briand-protocol';
 import { APPS_PROTOCOL_URI, internalWorkspaceBundle } from '@briand/shared/workspace-protocol';
 import type { ModuleAccess, ProtocolBundle } from '@briand/shared/record-schema';
-import { validateImportedSchema } from './schema-validation.js';
-import { captureDescriptors, captureReadablePaths, moduleDirectory } from '@briand/shared/module-directory';
+import { captureDescriptors, moduleDirectory } from '@briand/shared/module-directory';
 import { PROTOCOL_CATALOG } from '@briand/shared/protocol-catalog';
 import { RESERVED_MODULE_URIS } from '@briand/shared/reserved-modules';
 import { toDataStream } from './test-support/background-dwn-harness.js';
@@ -93,7 +92,6 @@ async function harness() {
     getEnbox: async () => api,
     authorizeProtocol: authorize,
     isAuthorized: async (uri: string) => allowed.has(uri),
-    validateSchema: validateImportedSchema,
   };
   return {
     options,
@@ -112,98 +110,43 @@ async function harness() {
   };
 }
 
-test('internal control modules cannot enter capture, generated-app bindings or the generic record editor', async () => {
+test('internal control modules never appear in the browser directory or bundle lookup', async () => {
   const h = await harness();
   try {
-    const bundles: ProtocolBundle[] = RESERVED_MODULE_URIS.flatMap((uri, i) =>
-      [uri, uri + '/?imported=true#alias'].map((module, j) => ({
-        id: `custom_control_${i}_${j}`,
-        label: 'Imported data',
-        description: '',
-        source: 'imported' as const,
-        definition: {
-          module,
-          published: false,
-          types: { record: { dataFormats: ['application/json'] } },
-          structure: { record: {} },
-        },
-        schemas: {},
-      })),
-    );
+    const listed = await h.service.list();
+    for (const uri of RESERVED_MODULE_URIS) {
+      assert.equal(
+        listed.some(item => item.protocol === uri),
+        false,
+      );
+      await assert.rejects(h.service.bundle(uri), /not found/);
+    }
+    const fakeBundles: ProtocolBundle[] = RESERVED_MODULE_URIS.map((module, i) => ({
+      id: `custom_control_${i}`,
+      label: 'Control',
+      description: '',
+      source: 'imported' as const,
+      definition: {
+        module,
+        published: false,
+        types: { record: { dataFormats: ['application/json'] } },
+        structure: { record: {} },
+      },
+      schemas: {},
+    }));
     assert.deepEqual(
-      moduleDirectory(bundles).map(item => item.bundle.id),
+      moduleDirectory(fakeBundles).map(item => item.bundle.id),
       moduleDirectory().map(item => item.bundle.id),
-    );
-    for (const bundle of bundles) await assert.rejects(h.service.import(bundle), /managed by the workspace/);
-    assert.equal(
-      (await h.api.using(BriandProtocol).records.query('catalog', { from: h.api.connectedDid })).records.length,
-      0,
-    );
-    // Also ignore an old or externally inserted import, while retaining its DWN record.
-    const legacy = bundles[0];
-    await h.api.using(BriandProtocol).records.create('catalog', {
-      from: h.api.connectedDid,
-      tags: { key: 'legacy-control' },
-      data: { key: 'legacy-control', value: legacy, updatedAt: new Date().toISOString() },
-    });
-    assert.equal(
-      (await h.recreate().list()).some(item => item.id === legacy.id),
-      false,
-    );
-    await assert.rejects(h.recreate().bundle(legacy.id), /not found/);
-    assert.equal(
-      (await h.api.using(BriandProtocol).records.query('catalog', { from: h.api.connectedDid })).records.length,
-      1,
     );
   } finally {
     await h.close();
   }
 });
 
-test('browser imports and generic nested edits are remote and usable without any server data API', async () => {
+test('catalog modules support nested encrypted reads and appModules exposes parent requirements', async () => {
   const h = await harness();
   try {
-    const detail = await h.service.import({
-      label: 'Browser notebook',
-      definition: {
-        module: 'https://example.test/browser/notebook/v1',
-        published: false,
-        types: {
-          notebook: {
-            schema: 'https://example.test/browser/notebook/schema',
-            dataFormats: ['application/json'],
-            encryptionRequired: true,
-          },
-          note: {
-            schema: 'https://example.test/browser/note/schema',
-            dataFormats: ['application/json'],
-            encryptionRequired: true,
-          },
-        },
-        structure: {
-          notebook: {
-            note: { $immutable: true, $tags: { $requiredTags: ['kind'], kind: { type: 'string', enum: ['note'] } } },
-          },
-        },
-      },
-      schemas: {
-        'https://example.test/browser/notebook/schema': {
-          type: 'object',
-          properties: { title: { type: 'string', minLength: 1 } },
-          required: ['title'],
-          additionalProperties: false,
-        },
-        'https://example.test/browser/note/schema': {
-          type: 'object',
-          properties: { body: { type: 'string', minLength: 1 } },
-          required: ['body'],
-          additionalProperties: false,
-        },
-      },
-    });
-    const reopened = h.recreate();
-    assert.equal((await reopened.describe(detail.id)).label, 'Browser notebook');
-    const choices = await reopened.appModules();
+    const choices = await h.service.appModules();
     const belongings = choices.find(choice => choice.protocol.endsWith('/belongings/v1'))!;
     assert.deepEqual(choices.find(choice => choice.protocol.endsWith('/warranties/v1'))?.parentOptions, [
       [belongings.protocol],
@@ -214,35 +157,30 @@ test('browser imports and generic nested edits are remote and usable without any
       'Root tasks can be used without collaboration spaces.',
     );
     assert.ok(
-      choices.some(choice => choice.protocol === detail.protocol && choice.label === 'Browser notebook'),
-      'An imported encrypted collection can be selected before granting access to its data.',
-    );
-    assert.ok(
       !choices.some(choice => choice.protocol === ProfileDefinition.module),
       'The app bridge cannot read public-only Profile paths.',
     );
-    const catalog = await h.api.using(BriandProtocol).records.query('catalog', { from: h.api.connectedDid });
-    assert.equal(catalog.records.length, 1);
-    assert.ok(catalog.records[0].encryption);
-    await reopened.authorize(detail.id);
-    const storedBundle = await reopened.bundle(detail.id);
+    await h.service.authorize('stock-watchlists');
+    const storedBundle = await h.service.bundle('stock-watchlists');
     const typed = h.api.using(browserTypedProtocol(storedBundle));
-    const parent = await (typed.records.create as any)('notebook', {
+    const parent = await (typed.records.create as any)('watchlist', {
       from: h.api.connectedDid,
-      data: { title: 'Initial' },
+      data: { name: 'Core' },
     });
-    const child = await (typed.records.create as any)('notebook/note', {
+    const child = await (typed.records.create as any)('watchlist/stock', {
       from: h.api.connectedDid,
       parentContextId: parent.contextId,
-      tags: { kind: 'note' },
-      data: { body: 'Encrypted child' },
+      data: { symbol: 'AAPL', state: 'watching' },
     });
-    const loadedChild = await h.recreate().getRecord(detail.id, { path: 'notebook/note', recordId: child.id });
+    const loadedChild = await h.recreate().getRecord('stock-watchlists', {
+      path: 'watchlist/stock',
+      recordId: child.id,
+    });
     assert.equal(loadedChild.parentContextId, parent.contextId);
     assert.equal(loadedChild.encrypted, true);
-    assert.deepEqual(loadedChild.data, { body: 'Encrypted child' });
-    const listedChildren = await h.recreate().records(detail.id, {
-      path: 'notebook/note',
+    assert.deepEqual(loadedChild.data, { symbol: 'AAPL', state: 'watching' });
+    const listedChildren = await h.recreate().records('stock-watchlists', {
+      path: 'watchlist/stock',
       parentContextId: parent.contextId,
     });
     assert.equal(listedChildren.records.length, 1);
@@ -626,206 +564,29 @@ test('BrowserDataClient classifies inactive DWN tenants, missing/unauthorized gr
   }
 });
 
-test('importing a bare ModuleDefinition uses definition.metadata defaults and accepts metadata-only re-imports without 409', async () => {
-  const h = await harness();
-  try {
-    const uri = 'https://example.org/modules/book-club/v1';
-    const schemaUri = 'https://example.org/modules/book-club/v1/schemas/pick';
-    const schemas = {
-      [schemaUri]: {
-        type: 'object',
-        properties: { title: { type: 'string' } },
-        required: ['title'],
-        additionalProperties: false,
-      },
-    };
-    const definitionV1 = {
-      module: uri,
+test('capture eligibility requires application/json while preserving default JSON paths', () => {
+  const legacyUri = 'https://example.org/modules/legacy-default-json/v1';
+  const legacySchemaUri = `${legacyUri}/schemas/item`;
+  const legacyBundle: ProtocolBundle = {
+    id: 'custom_legacy_default',
+    label: 'Legacy Default JSON',
+    description: 'Omitted dataFormats and capturePaths.',
+    source: 'catalog',
+    definition: {
+      module: legacyUri,
       published: false,
-      metadata: {
-        title: 'Book Club',
-        description: 'Monthly club picks and meeting notes.',
-        agentGuidance: 'Store one pick record per meeting.',
-      },
-      types: { pick: { schema: schemaUri, dataFormats: ['application/json'], encryptionRequired: true } },
-      structure: { pick: {} },
-    };
-    const first = await h.service.import({ definition: definitionV1, schemas });
-    assert.equal(first.label, 'Book Club');
-    assert.equal(first.description, 'Monthly club picks and meeting notes.');
-    assert.equal(first.definition.metadata?.agentGuidance, 'Store one pick record per meeting.');
-
-    // Re-importing the exact same policy with updated metadata updates in place instead of throwing 409.
-    const definitionV2 = {
-      ...definitionV1,
-      metadata: {
-        title: 'Reading Club',
-        description: 'Updated club reading list.',
-        agentGuidance: 'Store one pick record per monthly session.',
-      },
-    };
-    const updated = await h.service.import({ definition: definitionV2, schemas });
-    assert.equal(updated.id, first.id);
-    assert.equal(updated.label, 'Reading Club');
-    assert.equal(updated.description, 'Updated club reading list.');
-    assert.equal(updated.definition.metadata?.agentGuidance, 'Store one pick record per monthly session.');
-  } finally {
-    await h.close();
-  }
-});
-
-test('Finding #14a: chat capture eligibility requires application/json explicitly while preserving manual text/plain reads and legacy omitted-list JSON imports', async () => {
-  const h = await harness();
-  try {
-    const uri = 'https://example.org/modules/plain-and-json/v1';
-    const noteSchemaUri = `${uri}/schemas/note`;
-    const entrySchemaUri = `${uri}/schemas/entry`;
-    const schemas = {
-      [noteSchemaUri]: { type: 'string', minLength: 1, maxLength: 500 },
-      [entrySchemaUri]: {
-        type: 'object',
-        properties: { title: { type: 'string' } },
-        required: ['title'],
-        additionalProperties: false,
-      },
-    };
-    const definition = {
-      module: uri,
-      published: false,
-      metadata: { title: 'Plain and JSON', description: 'Mixed plain-text notes and JSON entries.' },
       types: {
-        note: { schema: noteSchemaUri, dataFormats: ['text/plain'], encryptionRequired: true },
-        entry: { schema: entrySchemaUri, dataFormats: ['application/json'], encryptionRequired: true },
+        item: { schema: legacySchemaUri, encryptionRequired: true },
+        note: { dataFormats: ['text/plain'], encryptionRequired: true },
       },
-      structure: { note: {}, entry: {} },
-    };
-
-    // 1. Import succeeds so manual text/plain reads/writes stay intact,
-    //    while derived JSON chat capture excludes `note` and exposes ONLY `entry`!
-    const imported = await h.service.import({ definition, schemas });
-    const stored = await h.service.bundle(imported.id);
-    assert.deepEqual(
-      captureDescriptors(stored).map(p => p.path),
-      ['entry'],
-    );
-    assert.deepEqual(
-      captureReadablePaths(stored).map(p => p.path),
-      ['entry'],
-    );
-
-    // Manual read of the encrypted text/plain `note` path still works cleanly!
-    await h.service.authorize(imported.id);
-    const saved = await (
-      h.api.using(browserTypedProtocol(stored, { path: 'note', dataFormat: 'text/plain' })).records.create as any
-    )('note', {
-      from: h.api.connectedDid,
-      data: 'Plain text manual note',
-    });
-    const loaded = await h.service.getRecord(imported.id, { path: 'note', recordId: saved.id });
-    assert.equal(loaded.data, 'Plain text manual note');
-
-    // 3. Legacy omitted capturePaths AND omitted dataFormats (defaults to application/json) remains eligible!
-    const legacyUri = 'https://example.org/modules/legacy-default-json/v1';
-    const legacySchemaUri = `${legacyUri}/schemas/item`;
-    const legacyBundle: ProtocolBundle = {
-      id: 'custom_legacy_default',
-      label: 'Legacy Default JSON',
-      description: 'Omitted dataFormats and capturePaths.',
-      source: 'imported',
-      definition: {
-        module: legacyUri,
-        published: false,
-        types: { item: { schema: legacySchemaUri, encryptionRequired: true } },
-        structure: { item: {} },
-      },
-      schemas: {
-        [legacySchemaUri]: { type: 'object', properties: { title: { type: 'string' } }, required: ['title'] },
-      },
-    };
-    assert.deepEqual(
-      captureDescriptors(legacyBundle).map(p => p.path),
-      ['item'],
-    );
-  } finally {
-    await h.close();
-  }
-});
-
-test('Recheck #2 & #S4: concurrent browser importers collapse identical catalog writes to one entry, allow later metadata edits, and abort on mid-import wallet switch', async () => {
-  const h = await harness();
-  try {
-    const uri = 'https://briand.app/modules/private/mconcurrent0000000000001/v1';
-    const schemaUri = `${uri}/schemas/entry`;
-    const schemas = {
-      [schemaUri]: {
-        type: 'object',
-        properties: { id: { type: 'string' } },
-        required: ['id'],
-        additionalProperties: false,
-      },
-    };
-    const definition = {
-      module: uri,
-      published: false,
-      metadata: { title: 'Concurrent Catalog', description: 'Initial description.' },
-      types: { entry: { schema: schemaUri, dataFormats: ['application/json'], encryptionRequired: true } },
-      structure: { entry: {} },
-    };
-
-    // Simulate two separate tabs / BrowserProtocolService instances racing against the same DWN.
-    const tabA = new BrowserProtocolService(h.options);
-    const tabB = new BrowserProtocolService(h.options);
-    const [resA, resB] = await Promise.all([
-      tabA.import({ definition, schemas }),
-      tabB.import({ definition, schemas }),
-    ]);
-    assert.equal(resA.id, resB.id);
-    assert.equal(resA.label, 'Concurrent Catalog');
-
-    // Verify only ONE physical catalog record remains in the DWN for this URI!
-    const hashed = await (await import('@briand/shared/capability-contract')).sha256Hex('import:' + uri);
-    const physical = await h.api.using(BriandProtocol).records.query('catalog', {
-      from: h.api.connectedDid,
-      filter: { tags: { key: hashed } },
-      pagination: { limit: 10 },
-    });
-    assert.equal(
-      physical.records.length,
-      1,
-      'concurrent identical imports must leave exactly one physical catalog entry',
-    );
-
-    // A subsequent metadata-only edit succeeds cleanly without 409 conflict!
-    const edited = await tabB.import({
-      definition: {
-        ...definition,
-        metadata: { title: 'Concurrent Catalog Renamed', description: 'Updated description.' },
-      },
-      schemas,
-    });
-    assert.equal(edited.label, 'Concurrent Catalog Renamed');
-
-    // Mid-import wallet switch MUST abort with 409 before writing to the new wallet!
-    let switched = false;
-    const otherWallet = { connectedDid: 'did:jwk:switched-owner', delegateDid: 'did:jwk:switched-delegate' } as Enbox;
-    const switchService = new BrowserProtocolService({
-      ...h.options,
-      getEnbox: async () => (switched ? otherWallet : h.api),
-      validateSchema: async (...args) => {
-        const out = await validateImportedSchema(...args);
-        switched = true;
-        return out;
-      },
-    });
-    await assert.rejects(
-      () =>
-        switchService.import({
-          definition: { ...definition, module: 'https://briand.app/modules/private/mswitched000000000000001/v1' },
-          schemas,
-        }),
-      /connected wallet changed/,
-    );
-  } finally {
-    await h.close();
-  }
+      structure: { item: {}, note: {} },
+    },
+    schemas: {
+      [legacySchemaUri]: { type: 'object', properties: { title: { type: 'string' } }, required: ['title'] },
+    },
+  };
+  assert.deepEqual(
+    captureDescriptors(legacyBundle).map(p => p.path),
+    ['item'],
+  );
 });

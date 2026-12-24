@@ -77,8 +77,7 @@ export function AppBuildCard({
           role={s.verificationBadge.tone === 'error' ? 'alert' : 'status'}
         >
           <span className="app-verification-pill">{s.verificationBadge.label}</span>
-          {s.publicationHeld && <span>Automatic publishing was held so you can inspect the preview first.</span>}
-          {!s.publicationHeld && s.verificationBadge.detail && <span>{s.verificationBadge.detail}</span>}
+          {s.verificationBadge.detail && <span>{s.verificationBadge.detail}</span>}
         </div>
       )}
       {s.heroPreview && s.appId && s.version && !s.confirmedDeleted && (
@@ -155,7 +154,7 @@ export function AppBuildCard({
           </button>
         )}
         {s.appId && s.version && !s.confirmedDeleted && (
-          <button className={s.publicationHeld ? 'button primary' : 'button secondary'} onClick={s.openPreview}>
+          <button className="button secondary" onClick={s.openPreview}>
             {onOpenInPane && s.url ? 'Open beside chat' : 'Preview app'}
           </button>
         )}
@@ -172,23 +171,8 @@ export function AppBuildCard({
           (!s.publication || s.publication.status === 'cancelled' || s.confirmedUnpublished) &&
           s.verification?.status !== 'failed' &&
           s.verification?.status !== 'unavailable' && (
-            <button
-              className={
-                s.publicationHeld || s.verification?.status === 'workflow_unverified'
-                  ? 'button secondary'
-                  : 'button primary'
-              }
-              disabled={s.busy}
-              onClick={() => {
-                if (s.verification?.status === 'workflow_unverified') s.setReviewingHeldVersion(s.version);
-                else void s.publish();
-              }}
-            >
-              {s.busy
-                ? 'Publishing…'
-                : s.publicationHeld || s.verification?.status === 'workflow_unverified'
-                  ? 'Publish after review'
-                  : 'Publish app'}
+            <button className="button primary" disabled={s.busy} onClick={() => void s.publish()}>
+              {s.busy ? 'Publishing…' : 'Publish app'}
             </button>
           )}
         <PublishedAppLinks
@@ -228,11 +212,6 @@ export function AppBuildCard({
         versionIsPublished={s.versionIsPublished}
         preview={s.preview}
         onClosePreview={() => s.setPreview(false)}
-        reviewingHeldVersion={s.reviewingHeldVersion}
-        onCloseHeldReview={() => s.setReviewingHeldVersion(undefined)}
-        verification={s.verification}
-        busy={s.busy}
-        onConfirmHeldPublish={versionId => void s.publish(versionId)}
         sharingApp={s.sharingApp}
         onCloseShare={s.closeShare}
         editing={s.editing}

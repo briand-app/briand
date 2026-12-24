@@ -17,7 +17,6 @@ export function projectPublicJob(ctx: BackgroundJobLedger, row: JobRow): Backgro
           | {
               sourceRepairs?: unknown;
               formatRepairs?: unknown;
-              visualRepairs?: unknown;
               moduleLabels?: unknown;
               manifest?: { name?: unknown };
               verification?: unknown;
@@ -31,10 +30,6 @@ export function projectPublicJob(ctx: BackgroundJobLedger, row: JobRow): Backgro
   const appFormatRepairs =
     typeof appCheckpoint?.formatRepairs === 'number' && appCheckpoint.formatRepairs > 0
       ? Math.floor(appCheckpoint.formatRepairs)
-      : undefined;
-  const appVisualRepairs =
-    typeof appCheckpoint?.visualRepairs === 'number' && appCheckpoint.visualRepairs > 0
-      ? Math.floor(appCheckpoint.visualRepairs)
       : undefined;
   const appName =
     typeof appCheckpoint?.manifest?.name === 'string' && appCheckpoint.manifest.name.trim()
@@ -80,9 +75,8 @@ export function projectPublicJob(ctx: BackgroundJobLedger, row: JobRow): Backgro
         "SELECT * FROM background_jobs WHERE owner_did=? AND parent_job_id=? AND kind='apps.publish' ORDER BY created_at DESC,rowid DESC LIMIT 1",
       )
       .get(row.owner_did, row.id) as JobRow | undefined;
-    if (publication) publicationJob = projectPublicJob(ctx, publication as JobRow);
-    const held = result.publicationState === 'held' && !publication;
     if (publication) {
+      publicationJob = projectPublicJob(ctx, publication);
       publicationState =
         publicationJob!.status === 'succeeded'
           ? 'published'
@@ -94,10 +88,6 @@ export function projectPublicJob(ctx: BackgroundJobLedger, row: JobRow): Backgro
       result.publicationRequested = publicationJob!.status !== 'cancelled';
       result.publicationJobId = publication.id;
       result.publicationState = publicationState;
-    } else if (held) {
-      publicationState = 'held';
-      result.publicationRequested = false;
-      result.publicationState = 'held';
     } else if (
       payload.input?.publish &&
       result.publicationRequested !== false &&
@@ -145,7 +135,6 @@ export function projectPublicJob(ctx: BackgroundJobLedger, row: JobRow): Backgro
     (moduleLabels && moduleLabels.length > 0) ||
     appRepairs !== undefined ||
     appFormatRepairs !== undefined ||
-    appVisualRepairs !== undefined ||
     verification ||
     publicationState ||
     steerings.length > 0 ||
@@ -167,7 +156,6 @@ export function projectPublicJob(ctx: BackgroundJobLedger, row: JobRow): Backgro
           ...(moduleLabels?.length ? { moduleLabels } : {}),
           ...(appRepairs !== undefined ? { repairs: appRepairs, maxRepairs: 3 } : {}),
           ...(appFormatRepairs !== undefined ? { formatRepairs: appFormatRepairs, maxFormatRepairs: 2 } : {}),
-          ...(appVisualRepairs !== undefined ? { visualRepairs: appVisualRepairs, maxVisualRepairs: 1 } : {}),
           ...(verification ? { verification } : {}),
           ...(publicationState ? { publicationState } : {}),
         }

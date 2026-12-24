@@ -1,20 +1,22 @@
 import assert from 'node:assert/strict';
 import test from 'node:test';
-import type { BackgroundDataOperation } from '@briand/shared/background-data';
+import type { BackgroundDataOperation, BackgroundDataResult } from '@briand/shared/background-data';
 import { BRIAND_PROTOCOL_URI } from '@briand/shared/briand-protocol';
-import { moduleDirectory } from '@briand/shared/module-directory';
+import { FILES_PROTOCOL_URI } from '@briand/shared/files-protocol';
+import { findModule, moduleDirectory } from '@briand/shared/module-directory';
+import { NOTEBOOK_PROTOCOL_URI } from '@briand/shared/notebook-crdt';
 import { JobWaitError } from './background-job-runner.js';
 import {
   combinedWait,
   describeAppBuildStatusForResume,
   isSimpleGeneralTurn,
-  matchesPriorQueuedBuildIntent,
   needsDeepReasoning,
   needsLiveWebLookup,
   requestedAppChange,
   requestedPublication,
-  requiresFreshRecordSaveForBuild,
 } from './chat/index.js';
+import { buildMediaTools } from './chat/tools/media.js';
+import type { ChatTurnContext } from './chat/types.js';
 import { InferenceError } from './inference.js';
 import { isDirectRecordRequest, isExplicitSaveRequest } from './record-requests.js';
 import {
@@ -152,45 +154,6 @@ test('isExplicitSaveRequest and requestedAppChange distinguish explicit save com
   assert.equal(isExplicitSaveRequest('Create an interactive calendar from my saved events.'), false);
   assert.equal(isExplicitSaveRequest('Create a calendar from my saved events.'), false);
 
-  assert.equal(requiresFreshRecordSaveForBuild('Add a dark mode toggle to my Events app.', true), false);
-  assert.equal(requiresFreshRecordSaveForBuild('Add a dark mode toggle to my Events app.', false), false);
-  assert.equal(requiresFreshRecordSaveForBuild('Add a dark mode toggle to my calendar app.', true), false);
-  assert.equal(requiresFreshRecordSaveForBuild('Add a dark mode toggle.', true), false);
-  assert.equal(requiresFreshRecordSaveForBuild('Create an interactive calendar from my saved events.', false), false);
-  assert.equal(requiresFreshRecordSaveForBuild('Create a calendar from my saved events.', false), false);
-  assert.equal(
-    requiresFreshRecordSaveForBuild(
-      'Build two separate apps for my events: an upcoming agenda and a venue breakdown.',
-      false,
-    ),
-    false,
-  );
-  assert.equal(
-    requiresFreshRecordSaveForBuild('Save these 3 events and build an interactive calendar app.', false),
-    true,
-  );
-  assert.equal(requiresFreshRecordSaveForBuild('Save these 3 events into an interactive calendar app.', false), true);
-  assert.equal(
-    requiresFreshRecordSaveForBuild('Add AAPL and NVDA to my watchlist and build a stock tracker.', false),
-    true,
-  );
-  assert.equal(requiresFreshRecordSaveForBuild('Add AAPL to my watchlist and update my stock app.', true), true);
-  assert.equal(
-    requiresFreshRecordSaveForBuild('Add the new conference to my calendar and update my Events app to show it.', true),
-    true,
-  );
-  assert.equal(
-    requiresFreshRecordSaveForBuild('Schedule a dentist appointment tomorrow and update my Events app.', true),
-    true,
-  );
-  assert.equal(
-    requiresFreshRecordSaveForBuild(
-      'Add a dark mode toggle to my Events app and save my dentist appointment tomorrow at 2pm.',
-      true,
-    ),
-    true,
-  );
-
   assert.equal(requestedAppChange('Build an app from my watchlist', false, false), true);
   assert.equal(requestedAppChange('Build an interactive map app', false, false), true);
   assert.equal(requestedAppChange('Build me an interactive calendar for my events', false, false), true);
@@ -227,7 +190,6 @@ test('feature additions in a new app request do not require new records', () => 
     'Build a calendar app from my saved events and add a weekly view.',
   ]) {
     assert.equal(isExplicitSaveRequest(text), false, text);
-    assert.equal(requiresFreshRecordSaveForBuild(text, false), false, text);
   }
   for (const text of [
     'Add a conference to my calendar and build a dashboard.',
@@ -235,117 +197,7 @@ test('feature additions in a new app request do not require new records', () => 
     'Build a dashboard and add a map to my bookmarks.',
   ]) {
     assert.equal(isExplicitSaveRequest(text), true, text);
-    assert.equal(requiresFreshRecordSaveForBuild(text, false), true, text);
   }
-});
-
-test('matchesPriorQueuedBuildIntent distinguishes distinct apps over identical collections while collapsing reworded duplicates', () => {
-  const EVENTS = 'https://enbox.id/modules/events/v1';
-  const PLACES = 'https://enbox.id/modules/places/v1';
-  const priorCalendar = {
-    explicitModules: [EVENTS],
-    resolvedModules: [EVENTS],
-    request: 'Build a Miami events calendar.',
-  };
-
-  // Reworded duplicates of the same calendar collapse:
-  assert.equal(
-    matchesPriorQueuedBuildIntent(priorCalendar, {
-      explicitModules: [EVENTS],
-      request: 'Build a Miami events calendar again.',
-    }),
-    true,
-  );
-  assert.equal(
-    matchesPriorQueuedBuildIntent(priorCalendar, {
-      explicitModules: [EVENTS],
-      request: 'Create an interactive schedule for my events.',
-    }),
-    true,
-  );
-  assert.equal(matchesPriorQueuedBuildIntent(priorCalendar, { explicitModules: [EVENTS] }), true);
-  assert.equal(matchesPriorQueuedBuildIntent(priorCalendar, {}), true);
-
-  // Distinct apps over the exact same collection do NOT collapse:
-  assert.equal(
-    matchesPriorQueuedBuildIntent(priorCalendar, { explicitModules: [EVENTS], request: 'Build a Miami venue map.' }),
-    false,
-  );
-  assert.equal(
-    matchesPriorQueuedBuildIntent(priorCalendar, {
-      explicitModules: [EVENTS],
-      request: 'Build a venue analytics breakdown chart.',
-    }),
-    false,
-  );
-  // Distinct apps of the SAME type over the same collection compare meaningful subjects first:
-  assert.equal(
-    matchesPriorQueuedBuildIntent(
-      { explicitModules: [EVENTS], resolvedModules: [EVENTS], request: 'Work calendar' },
-      { explicitModules: [EVENTS], request: 'Family calendar' },
-    ),
-    false,
-  );
-  assert.equal(
-    matchesPriorQueuedBuildIntent(
-      { explicitModules: [EVENTS], resolvedModules: [EVENTS], request: 'Work calendar' },
-      { explicitModules: [EVENTS], request: 'Personal calendar' },
-    ),
-    false,
-  );
-  assert.equal(
-    matchesPriorQueuedBuildIntent(
-      { explicitModules: [EVENTS], resolvedModules: [EVENTS], request: 'Build a work calendar for upcoming events.' },
-      { explicitModules: [EVENTS], request: 'Build a family calendar for upcoming events.' },
-    ),
-    false,
-  );
-  assert.equal(
-    matchesPriorQueuedBuildIntent(
-      { explicitModules: [EVENTS], resolvedModules: [EVENTS], request: 'Art Basel talks calendar.' },
-      { explicitModules: [EVENTS], request: 'Art Basel parties calendar.' },
-    ),
-    false,
-  );
-  assert.equal(
-    matchesPriorQueuedBuildIntent(
-      { explicitModules: [EVENTS], resolvedModules: [EVENTS], request: 'Events calendar' },
-      { explicitModules: [EVENTS], request: 'Family calendar' },
-      'Build two separate calendars: one for work and one for family.',
-    ),
-    false,
-  );
-  // Same-subject reworded duplicate still collapses:
-  assert.equal(
-    matchesPriorQueuedBuildIntent(
-      { explicitModules: [EVENTS], resolvedModules: [EVENTS], request: 'Work calendar' },
-      { explicitModules: [EVENTS], request: 'Create an interactive work calendar for my saved events.' },
-    ),
-    true,
-  );
-  assert.equal(
-    matchesPriorQueuedBuildIntent(
-      { explicitModules: [EVENTS], resolvedModules: [EVENTS], request: 'Calendar of Art Basel talks.' },
-      { explicitModules: [EVENTS], request: 'Calendar of family birthdays.' },
-    ),
-    false,
-  );
-  // Different modules or different appId never collapse:
-  assert.equal(
-    matchesPriorQueuedBuildIntent(priorCalendar, {
-      explicitModules: [EVENTS, PLACES],
-      request: 'Build a Miami events calendar.',
-    }),
-    false,
-  );
-  assert.equal(
-    matchesPriorQueuedBuildIntent(priorCalendar, {
-      appId: 'app-existing123',
-      explicitModules: [EVENTS],
-      request: 'Build a Miami events calendar.',
-    }),
-    false,
-  );
 });
 
 test('describeAppBuildStatusForResume maps every BackgroundJobStatus exhaustively without misreporting waiting_configuration as building', () => {
@@ -641,4 +493,288 @@ test('P2 regressions: turn-plan boundaries & unique IDs and combinedWait bare re
   const modW = new JobWaitError('waiting_permission', 'CAPTURE_MODULE_ACCESS_REQUIRED', 'Bills', req);
   const renew = new JobWaitError('waiting_permission', 'BACKGROUND_PERMISSION_REQUIRED', 'Reconnect.');
   assert.equal(combinedWait([modW, renew], dir), renew);
+});
+
+test('Pass-1 committed save + Pass-1 notebook_write permission wait keeps notebook_write available on Pass 2 after permission is granted', async () => {
+  const EVENTS = findModule('events')!.bundle.definition.module;
+  const NOTEBOOK_BUNDLE = findModule(NOTEBOOK_PROTOCOL_URI)!.bundle;
+  let notebookAllowed = false;
+  let pass = 0;
+  let pass2ToolNames: string[] = [];
+  let pass2Research: boolean | undefined;
+  let pass2NotebookResult: Record<string, unknown> | undefined;
+  let notebookWriteCalls = 0;
+
+  const env = await createWorkspaceTestEnv({
+    prefix: 'pending-tool-wait',
+    approveModules: ['events'],
+    executeBackgroundData: async (_owner, op: BackgroundDataOperation, opts, fallback) => {
+      if (op.operation === 'notebook-write') {
+        notebookWriteCalls++;
+        return {
+          notebookPage: {
+            pageContextId: op.pageContextId,
+            text: op.text,
+            deltaCount: notebookWriteCalls,
+            deltaRecordId: `delta-${notebookWriteCalls}`,
+          },
+        };
+      }
+      const res = (await fallback(op, opts)) as BackgroundDataResult;
+      if (op.operation === 'status') {
+        return {
+          ...res,
+          modules: res.modules?.filter(uri => notebookAllowed || uri !== NOTEBOOK_PROTOCOL_URI),
+        };
+      }
+      return res;
+    },
+    inference: createStubInference({
+      model: 'pending-tool-wait-model',
+      run: async input => {
+        pass++;
+        const toolNames = (input.tools ?? []).map(t => t.definition.function.name);
+        if (pass === 1) {
+          const saveTool = input.tools!.find(t => t.definition.function.name === 'records_save')!;
+          const nbWriteTool = input.tools!.find(t => t.definition.function.name === 'notebook_write')!;
+          const saveRes = await saveTool.execute(
+            {
+              module: EVENTS,
+              path: 'event',
+              records: [{ title: 'Dentist appointment', startsAt: '2027-05-10T14:00:00-04:00' }],
+            },
+            { signal: input.signal!, callId: 'save-ev-1' },
+          );
+          assert.equal((saveRes.result as { records?: Array<{ status: string }> }).records?.[0]?.status, 'saved');
+          const nbRes = await nbWriteTool.execute(
+            { mode: 'create', title: 'Dentist prep', text: '- Bring insurance card' },
+            { signal: input.signal!, callId: 'nb-write-1' },
+          );
+          assert.equal((nbRes.result as { status: string }).status, 'waiting_permission');
+          return inferenceResult('Saved your dentist appointment; allow Notebook access to save the checklist.', {
+            model: 'pending-tool-wait-model',
+            durationMs: 2,
+          });
+        }
+        pass2ToolNames = toolNames;
+        pass2Research = input.research;
+        const nbWriteTool = input.tools!.find(t => t.definition.function.name === 'notebook_write');
+        assert.ok(nbWriteTool, 'notebook_write must remain available on Pass 2 after permission grant');
+        const nbRes = await nbWriteTool.execute(
+          { mode: 'create', title: 'Dentist prep', text: '- Bring insurance card' },
+          { signal: input.signal!, callId: 'nb-write-2' },
+        );
+        pass2NotebookResult = nbRes.result as Record<string, unknown>;
+        return inferenceResult('Saved both your dentist appointment and your Notebook prep checklist.', {
+          model: 'pending-tool-wait-model',
+          durationMs: 2,
+        });
+      },
+    }),
+  });
+
+  try {
+    await env.f.approveModule(NOTEBOOK_BUNDLE);
+    env.workspace.start();
+    const job = env.workspace.submit(
+      env.owner,
+      'assistant.turn',
+      {
+        text: 'Save my dentist appointment tomorrow at 2pm to Events and write a prep checklist in my Notebook.',
+        conversationKey: 'pending-tool-wait-conv',
+      },
+      'pending-tool-wait-1',
+    );
+    const waiting = await env.untilJob(job.id, 'waiting_permission', 20_000);
+    assert.deepEqual((waiting.result as { permissionRequest?: unknown }).permissionRequest, {
+      modules: [NOTEBOOK_PROTOCOL_URI],
+      access: 'write',
+    });
+
+    notebookAllowed = true;
+    await env.workspace.authorizeJob(env.owner, job.id, [NOTEBOOK_PROTOCOL_URI], 'write');
+    await env.untilJob(job.id, 'succeeded', 20_000);
+
+    assert.equal(pass, 2);
+    assert.notEqual(pass2Research, false, 'Pass 2 after non-save tool wait must not be forced into finishing mode');
+    assert.equal(pass2ToolNames.includes('notebook_write'), true);
+    assert.equal(pass2ToolNames.includes('records_save'), true);
+    assert.equal(pass2NotebookResult?.status, 'saved');
+    assert.equal(notebookWriteCalls, 1);
+    const events = (await env.dwn!.execute({ operation: 'query', module: EVENTS, path: 'event' })).records ?? [];
+    assert.equal(events.length, 1);
+    assert.equal(events[0].data.title, 'Dentist appointment');
+  } finally {
+    await env.cleanup();
+  }
+});
+
+test('media mutation waits set hasNonSaveMutationWait and suppressed module_records wait on explicit update/delete keeps mutation tools on Pass 2', async () => {
+  // 1) files_save_attachment (access pre-check + catch) and generate_image (write-attachment catch) mark hasNonSaveMutationWait.
+  const makeMediaCtx = (overrides?: Partial<ChatTurnContext>) => {
+    const knownAttachments = new Map([
+      [
+        'att-1',
+        {
+          recordId: 'att-1',
+          filename: 'receipt.png',
+          mimeType: 'image/png',
+          size: 16,
+          sha256: 'abc',
+        },
+      ],
+    ]);
+    return {
+      owner: 'did:dht:media-wait-owner',
+      input: { text: 'Save this receipt to Files.', conversationKey: 'media-wait-conv-01' },
+      state: {},
+      context: { lease: { job: { id: 'job-media-1' } } },
+      knownAttachments,
+      waits: [],
+      saveWaits: new WeakSet(),
+      hasNonSaveMutationWait: false,
+      noteStep() {},
+      getAccessStatus: async () => ({ modules: [] }),
+      options: {
+        imageGenerator: {
+          model: 'stub-img',
+          generate: async () => ({
+            bytes: new Uint8Array([1, 2, 3]),
+            mimeType: 'image/png',
+            model: 'stub-img',
+          }),
+        },
+      },
+      workspace: {
+        data: async () => {
+          throw new JobWaitError('waiting_permission', 'BACKGROUND_PERMISSION_REQUIRED', 'Reconnect wallet.');
+        },
+      },
+      ...overrides,
+    } as unknown as ChatTurnContext;
+  };
+
+  const ctxFilesPre = makeMediaCtx();
+  const filesToolPre = buildMediaTools(ctxFilesPre).find(t => t.definition.function.name === 'files_save_attachment')!;
+  const resFilesPre = await filesToolPre.execute(
+    { recordId: 'att-1' },
+    { signal: new AbortController().signal, callId: 'f1' },
+  );
+  assert.equal((resFilesPre.result as { status: string }).status, 'waiting_permission');
+  assert.equal(ctxFilesPre.hasNonSaveMutationWait, true);
+
+  const ctxFilesCatch = makeMediaCtx({ getAccessStatus: async () => ({ modules: [FILES_PROTOCOL_URI] }) });
+  const filesToolCatch = buildMediaTools(ctxFilesCatch).find(
+    t => t.definition.function.name === 'files_save_attachment',
+  )!;
+  await filesToolCatch.execute({ recordId: 'att-1' }, { signal: new AbortController().signal, callId: 'f2' });
+  assert.equal(ctxFilesCatch.hasNonSaveMutationWait, true);
+
+  const ctxImgCatch = makeMediaCtx();
+  const imgTool = buildMediaTools(ctxImgCatch).find(t => t.definition.function.name === 'generate_image')!;
+  await imgTool.execute({ prompt: 'A golden dog' }, { signal: new AbortController().signal, callId: 'img1' });
+  assert.equal(ctxImgCatch.hasNonSaveMutationWait, true);
+
+  // 2) Suppressed module_records wait + records_save review on unauthorized Tasks preserves pendingToolWait on explicit update turn.
+  const TASKS = findModule('tasks')!.bundle.definition.module;
+  let tasksAllowed = false;
+  let pass = 0;
+  let pass2Tools: string[] = [];
+  let pass2Updated = false;
+  let existingTaskId = '';
+
+  const env = await createWorkspaceTestEnv({
+    prefix: 'suppressed-update-wait',
+    approveModules: ['tasks'],
+    executeBackgroundData: async (_owner, op: BackgroundDataOperation, opts, fallback) => {
+      const mod = 'module' in op ? op.module : undefined;
+      if (mod === TASKS && !tasksAllowed) {
+        throw new JobWaitError('waiting_permission', 'CAPTURE_MODULE_ACCESS_REQUIRED', 'Allow Tasks.', {
+          permissionRequest: { modules: [TASKS], access: 'read' },
+        });
+      }
+      const res = (await fallback(op, opts)) as BackgroundDataResult;
+      return op.operation === 'status'
+        ? { ...res, modules: res.modules?.filter(uri => tasksAllowed || uri !== TASKS) }
+        : res;
+    },
+    inference: createStubInference({
+      model: 'suppressed-update-model',
+      run: async input => {
+        pass++;
+        const toolNames = (input.tools ?? []).map(t => t.definition.function.name);
+        if (pass === 1) {
+          const readTool = input.tools!.find(t => t.definition.function.name === 'module_records')!;
+          const saveTool = input.tools!.find(t => t.definition.function.name === 'records_save')!;
+          const readRes = await readTool.execute(
+            { module: TASKS, path: 'task' },
+            { signal: input.signal!, callId: 'r-tasks' },
+          );
+          assert.equal((readRes.result as { status: string }).status, 'waiting_permission');
+          await saveTool.execute(
+            { module: TASKS, path: 'task', records: [{ title: 'Buy milk', state: 'todo' }] },
+            { signal: input.signal!, callId: 's-tasks' },
+          );
+          return inferenceResult('Review the new task; I will also mark Pay rent done once Tasks is unlocked.', {
+            model: 'suppressed-update-model',
+            durationMs: 2,
+          });
+        }
+        pass2Tools = toolNames;
+        const updateTool = input.tools!.find(t => t.definition.function.name === 'records_update');
+        assert.ok(
+          updateTool,
+          'records_update must stay available on Pass 2 when module_records wait was suppressed on an update turn',
+        );
+        const updRes = await updateTool.execute(
+          { module: TASKS, path: 'task', updates: [{ recordId: existingTaskId, data: { state: 'done' } }] },
+          { signal: input.signal!, callId: 'u-tasks' },
+        );
+        pass2Updated = (updRes.result as { records?: Array<{ status: string }> }).records?.[0]?.status === 'saved';
+        return inferenceResult('Saved Buy milk and marked Pay rent done.', {
+          model: 'suppressed-update-model',
+          durationMs: 2,
+        });
+      },
+    }),
+  });
+
+  try {
+    const seeded = await env.dwn!.execute({
+      operation: 'commit',
+      module: TASKS,
+      path: 'task',
+      operationId: 'seed-pay-rent',
+      data: { title: 'Pay rent', state: 'todo' },
+    });
+    existingTaskId = seeded.recordId!;
+    env.workspace.start();
+    const job = env.workspace.submit(
+      env.owner,
+      'assistant.turn',
+      {
+        text: "Save a new task 'Buy milk' and mark my existing task 'Pay rent' done",
+        conversationKey: 'suppressed-update-conv-01',
+      },
+      'suppressed-update-1',
+    );
+    await env.untilJob(job.id, 'waiting_review', 20_000);
+    const reviews = (await env.workspace.reviews(env.owner)).filter(r => r.jobId === job.id);
+    assert.equal(reviews.length, 1);
+    tasksAllowed = true;
+    await env.workspace.decideReviews(
+      env.owner,
+      reviews.map(r => ({ reviewId: r.reviewId, verdict: 'approved' as const, data: r.candidate.data })),
+      'suppressed-update-dec',
+    );
+    await env.untilJob(job.id, 'succeeded', 20_000);
+    assert.equal(pass, 2);
+    assert.equal(pass2Tools.includes('records_update'), true);
+    assert.equal(pass2Updated, true);
+    const allTasks = (await env.dwn!.execute({ operation: 'query', module: TASKS, path: 'task' })).records ?? [];
+    assert.equal(allTasks.find(t => t.id === existingTaskId)?.data.state, 'done');
+    assert.ok(allTasks.some(t => t.data.title === 'Buy milk'));
+  } finally {
+    await env.cleanup();
+  }
 });

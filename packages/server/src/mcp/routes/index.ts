@@ -6,8 +6,6 @@ import { mountOAuthRoutes } from './oauth-routes.js';
 import { RemoteMcpBridgeRegistry, type RemoteMcpRouterOptions } from './registry.js';
 import { createMcpHttpContext } from './shared.js';
 
-export { buildPublicOpenApiSpec } from './openapi.js';
-
 export function mountRemoteMcpAndOAuthRoutes(
   app: express.Express,
   options: RemoteMcpRouterOptions,
@@ -30,7 +28,7 @@ export function mountRemoteMcpAndOAuthRoutes(
   mountOAuthRoutes(app, options, http);
 
   const dispatchMcpRequest = createMcpRequestDispatcher({ oauthIssuer, registry, http });
-  mountMcpEndpoints(app, { options, oauthIssuer, registry, http, dispatchMcpRequest });
+  mountMcpEndpoints(app, { oauthIssuer, http, dispatchMcpRequest });
   mountConnectorApiRoutes(app, { options, auth, oauthIssuer });
 
   return registry;

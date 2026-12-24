@@ -252,11 +252,11 @@ export default function BackgroundActivityPanel({
   const activityLogJobs = jobId ? [] : recentAll.filter(isPlumbingJob);
 
   function renderJob(job: BackgroundJob) {
-    // An app waiting on you, held for review, or viewed directly gets the same card as in chat and Apps.
+    // An app waiting on you or viewed directly gets the same card as in chat and Apps.
     if (
       ownerDid &&
       (job.kind === 'apps.build' || job.kind === 'apps.publish') &&
-      (jobId || job.status.startsWith('waiting_') || job.progress?.publicationState === 'held')
+      (jobId || job.status.startsWith('waiting_'))
     ) {
       return <AppBuildCard key={job.id} owner={ownerDid} jobId={job.id} jobs={jobs} reload={reload} />;
     }

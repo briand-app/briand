@@ -1121,10 +1121,6 @@ test('lost acknowledgment AFTER real DWN commit at :app-ready and :published-app
               { id: 'mobile-overview', completed: true },
               { id: 'connect-screen', completed: true },
             ],
-            requestedCheckIds: [],
-            executedCheckIds: [],
-            passedCheckIds: [],
-            failedChecks: [],
             timedOut: false,
           },
         };
@@ -1133,7 +1129,7 @@ test('lost acknowledgment AFTER real DWN commit at :app-ready and :published-app
     },
   });
 
-  // Finding E1: exact set equality on requested/executed/passed checks
+  // Finding E1: mandatory required views check when requireWalletUi is enabled
   assert.equal(
     hasCompleteAppVerification(
       {
@@ -1142,19 +1138,13 @@ test('lost acknowledgment AFTER real DWN commit at :app-ready and :published-app
         requiredViews: [
           { id: 'desktop-overview', completed: true },
           { id: 'mobile-overview', completed: true },
-          { id: 'connect-screen', completed: true },
         ],
-        requestedCheckIds: ['calendar'],
-        executedCheckIds: ['calendar', 'save'],
-        passedCheckIds: ['calendar'],
-        failedChecks: [],
         timedOut: false,
       },
-      ['calendar'],
       { requireWalletUi: true },
     ),
     false,
-    'Extra unpassed executed check ID must fail exact-set verification gate',
+    'Missing connect-screen view must fail verification gate when requireWalletUi is true',
   );
 
   // Finding E2a: succeeded build that explicitly set publicationRequested: false / publicationState: not_requested must NOT reconstruct pending

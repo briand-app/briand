@@ -4,7 +4,7 @@ export {
   type CaptureInput,
   type CaptureRunOptions,
 } from './types.js';
-export { isExcerptSupported, parseGeneratedJson, selectStage1CaptureDirectory } from './parsing.js';
+export { isExcerptSupported, parseGeneratedJson } from './parsing.js';
 export { readAuthorizedCollectionSnapshots } from './snapshots.js';
 export { validateRecordReferences } from './links.js';
 export {

@@ -8,16 +8,12 @@ import {
   type DirectoryModule,
 } from '@briand/shared/module-directory';
 import type { ProtocolBundle } from '@briand/shared/record-schema';
-import { BrowserProtocolService } from '@briand/web/browser-protocols';
-import { CaptureService, selectStage1CaptureDirectory } from './capture/index.js';
+import { CaptureService } from './capture/index.js';
 import { buildExecutionLanes, orderParentCandidates } from './capture/lanes.js';
-import { placeNested } from './capture/placement.js';
 import type { CaptureCheckpoint } from './capture/types.js';
 import { chatModuleDirectory } from './chat/index.js';
 import { MemoryMcpServer, createDefaultLocalConnectorEntry } from './mcp/server/index.js';
 import { InMemoryMcpStore } from './test-support/in-memory-mcp-store.js';
-import { validateImportedSchema } from './schema-validation.js';
-import { createBackgroundDwnHarness } from './test-support/background-dwn-harness.js';
 import {
   createStubInference,
   createWorkspaceTestEnv,
@@ -99,115 +95,10 @@ function makeSyntheticImport(
   };
 }
 
-test('BrowserProtocolService.import derives capture paths from DWN definition, persists workflow, and rejects contract drift', async () => {
-  const f = await createBackgroundDwnHarness({ startWithoutStock: true });
-  try {
-    const browser = new BrowserProtocolService({
-      getEnbox: async () => (await f.acquire()).enbox,
-      authorizeProtocol: bundle => f.approveModule(bundle),
-      validateSchema: validateImportedSchema,
-    });
-    const uri = 'https://example.test/modules/scoped-notes/v1';
-    const schemaA = `${uri}/schemas/note`;
-    const schemaB = `${uri}/schemas/internal`;
-    const baseDef = {
-      module: uri,
-      published: false,
-      metadata: { title: 'Scoped Notes', description: 'Private notes.' },
-      types: {
-        note: { schema: schemaA, dataFormats: ['application/json'], encryptionRequired: true },
-        internal: { schema: schemaB, dataFormats: ['application/json'], encryptionRequired: true },
-      },
-      structure: { note: {}, internal: {} },
-    };
-    const schemas = {
-      [schemaA]: {
-        type: 'object',
-        additionalProperties: false,
-        properties: { body: { type: 'string' } },
-        required: ['body'],
-      },
-      [schemaB]: {
-        type: 'object',
-        additionalProperties: false,
-        properties: { flag: { type: 'boolean' } },
-        required: ['flag'],
-      },
-    };
-
-    // Derived captureDescriptors expose all encrypted JSON paths automatically.
-    const detail = await browser.import({
-      definition: baseDef,
-      schemas,
-    });
-    const stored = await browser.bundle(detail.id);
-    assert.deepEqual(
-      captureDescriptors(stored)
-        .map(p => p.path)
-        .sort(),
-      ['internal', 'note'],
-    );
-
-    // Same-URI different schema is a contract conflict (409).
-    await assert.rejects(
-      () =>
-        browser.import({
-          definition: baseDef,
-          schemas: {
-            ...schemas,
-            [schemaA]: {
-              type: 'object',
-              additionalProperties: false,
-              properties: { body: { type: 'string' }, tag: { type: 'string' } },
-              required: ['body'],
-            },
-          },
-        }),
-      /versioned URI/,
-    );
-    // Same-URI metadata-only update still succeeds without 409.
-    const updatedMeta = await browser.import({
-      definition: { ...baseDef, metadata: { title: 'Scoped Notes Revised', description: 'Updated text.' } },
-      schemas,
-    });
-    assert.equal(updatedMeta.label, 'Scoped Notes Revised');
-
-    // Dedicated-workflow import honors read-only / non-generic capture semantics.
-    const emptyUri = 'https://example.test/modules/dedicated-only/v1';
-    const emptyDetail = await browser.import({
-      definition: {
-        module: emptyUri,
-        published: false,
-        metadata: { title: 'Dedicated Only', description: 'Managed only in its own app.' },
-        types: {
-          item: { schema: `${emptyUri}/schemas/item`, dataFormats: ['application/json'], encryptionRequired: true },
-        },
-        structure: { item: {} },
-      },
-      schemas: {
-        [`${emptyUri}/schemas/item`]: {
-          type: 'object',
-          additionalProperties: false,
-          properties: { title: { type: 'string' } },
-          required: ['title'],
-        },
-      },
-      workflow: 'Open the dedicated app to edit items.',
-    });
-    assert.equal(emptyDetail.workflow, 'Open the dedicated app to edit items.');
-    const emptyBundle = await browser.bundle(emptyDetail.id);
-    assert.deepEqual(captureDescriptors(emptyBundle), []);
-  } finally {
-    await f.close();
-  }
-});
-
-test('directory scale: filters eligibility before ranking at 53, 60, 61, and 120 collections, paginates chat listing, and batch-describes paths', () => {
+test('directory scale: paginates chat listing and batch-describes paths', () => {
   const baseEligible = moduleDirectory().filter(item => captureDescriptors(item.bundle).length > 0);
-  const baseCount = baseEligible.length;
-  assert.equal(baseCount, 53);
+  assert.equal(baseEligible.length, 53);
 
-  // At 53, 60, 61, and 120 eligible collections (plus ineligible imports), eligibility filtering precedes ranking.
   const ineligible = Array.from({ length: 10 }, (_, idx) =>
     makeSyntheticImport(900 + idx, {
       workflow: 'Managed in dedicated astronomy app.',
@@ -226,28 +117,6 @@ test('directory scale: filters eligibility before ranking at 53, 60, 61, and 120
     );
     return moduleDirectory([...ineligible, ...extras, ...(extraEligibleCount > 0 ? [target] : [])]);
   };
-
-  for (const totalEligible of [baseCount, 60, 61, 120]) {
-    const dir = makeDir(totalEligible - baseCount);
-    const chosen = selectStage1CaptureDirectory('Log my telescope astronomy observation', dir, 60);
-    assert.ok(chosen.length <= 60);
-    assert.equal(chosen.length, Math.min(totalEligible, 60));
-    assert.ok(
-      chosen.every(item => captureDescriptors(item.bundle).length > 0),
-      'every stage-1 candidate is capture-eligible',
-    );
-    if (totalEligible > baseCount) {
-      assert.ok(
-        chosen.some(item => item.bundle.definition.module === target.definition.module),
-        `target collection must be retained at ${totalEligible} eligible collections`,
-      );
-    }
-    // Explicit URI mention is always retained even in a 120-module directory with no keyword overlap.
-    if (totalEligible >= 61) {
-      const byUri = selectStage1CaptureDirectory(`Save into ${target.definition.module}`, dir, 60);
-      assert.equal(byUri[0]?.bundle.definition.module, target.definition.module);
-    }
-  }
 
   // Chat listing paginates cleanly when directory grows past 80 modules.
   const largeDir = makeDir(65);
@@ -334,6 +203,9 @@ test('cross-module placement handles permissions, 0/1/2 parents, ambiguity selec
       sourceId: string,
       text: string,
       candidates: Array<{
+        key?: string;
+        parentKey?: string;
+        parentContextId?: string;
         module: string;
         path: string;
         data: Record<string, unknown>;
@@ -458,10 +330,11 @@ test('cross-module placement handles permissions, 0/1/2 parents, ambiguity selec
       false,
     );
     assert.equal(autoZero.job.status, 'succeeded');
-    assert.deepEqual((autoZero.outcome?.result as { records?: unknown[] })?.records, []);
+    const autoZeroRecords = (autoZero.outcome?.result as { records?: Array<{ status?: string }> })?.records ?? [];
+    assert.ok(autoZeroRecords.every(r => r.status === 'disabled'));
     assert.equal((await capture.records(owner, belongingsUri, 'item')).length, 0);
 
-    // 2. Same-batch cross-module parent + child with distinct child-specific excerpt links across modules and writes parent first!
+    // 2. Same-batch cross-module parent + child linked via key/parentKey writes parent first and attaches child!
     const batchRes = await runCapture(
       'cross-batch-1',
       'Save my ThinkPad X1 laptop running Ubuntu 24.04.',
@@ -469,11 +342,13 @@ test('cross-module placement handles permissions, 0/1/2 parents, ambiguity selec
         {
           module: deviceUri,
           path: 'item/device',
+          parentKey: 'thinkpad-item',
           data: { kind: 'computer', operatingSystem: 'Ubuntu 24.04', operatingState: 'active' },
           excerpt: 'ThinkPad X1 laptop running Ubuntu 24.04',
           confidence: 0.99,
         },
         {
+          key: 'thinkpad-item',
           module: belongingsUri,
           path: 'item',
           data: { name: 'ThinkPad X1', state: 'owned', category: 'electronics' },
@@ -658,7 +533,7 @@ test('cross-module placement handles permissions, 0/1/2 parents, ambiguity selec
     const doneA = await resumeCapture(orderA.job.id, true);
     assert.equal(doneA.job.status, 'succeeded');
 
-    // Order B (unrelated new parent first, child second) with child-specific excerpt -> attaches directly to Mac Studio!
+    // Order B (unrelated new parent first, child targeting existing Mac Studio) -> attaches directly to Mac Studio!
     const textOrderB = 'Save my Mac Studio running macOS 16.1 and add a separate Desk lamp to Belongings.';
     const orderB = await runCapture(
       'unrelated-order-b',
@@ -674,6 +549,7 @@ test('cross-module placement handles permissions, 0/1/2 parents, ambiguity selec
         {
           module: deviceUri,
           path: 'item/device',
+          parentContextId: macStudioCtx,
           data: { kind: 'computer', operatingSystem: 'macOS 16.1', operatingState: 'active' },
           excerpt: 'Mac Studio running macOS 16.1',
           confidence: 0.99,
@@ -1601,7 +1477,7 @@ test('Recheck #3, #5 & #S1: empty-wallet shared-text MCP batch never attaches de
       owner,
       'capture.records',
       {
-        source: 'site',
+        source: 'mcp',
         sourceId: 'config-for-51st',
         text: 'Save DNS configuration for my Mac Studio Ultra.',
         candidates: [
@@ -1619,22 +1495,23 @@ test('Recheck #3, #5 & #S1: empty-wallet shared-text MCP batch never attaches de
         ],
       },
       'cfg-51st-1',
+      mcpOrigin,
     );
     await until(
       () => ['waiting_review', 'succeeded', 'failed'].includes(ledger.get(owner, cfgJob.id).status),
       '51st config',
     );
-    if (ledger.get(owner, cfgJob.id).status === 'waiting_review') {
-      const revs = (await workspace.reviews(owner)).filter(r => r.jobId === cfgJob.id && r.status === 'pending');
-      assert.equal(revs.length, 1);
-      assert.equal(revs[0].candidate.parentContextId, dev51Ctx, 'configuration must target 51st belonging device');
-      await workspace.decideReviews(
-        owner,
-        [{ reviewId: revs[0].reviewId, verdict: 'approved', data: revs[0].candidate.data }],
-        'approve-cfg-51',
-      );
-      await until(() => ['succeeded', 'failed'].includes(ledger.get(owner, cfgJob.id).status), '51st config committed');
-    }
+    assert.equal(ledger.get(owner, cfgJob.id).status, 'waiting_review');
+    const revs = (await workspace.reviews(owner)).filter(r => r.jobId === cfgJob.id && r.status === 'pending');
+    assert.equal(revs.length, 1);
+    const choice51 = revs[0].parentChoices?.find(c => c.contextId === dev51Ctx);
+    assert.ok(choice51 && choice51.label.includes('Mac Studio Ultra'), '51st belonging device must be offered');
+    await workspace.decideReviews(
+      owner,
+      [{ reviewId: revs[0].reviewId, verdict: 'approved', data: revs[0].candidate.data, parentContextId: dev51Ctx }],
+      'approve-cfg-51',
+    );
+    await until(() => ['succeeded', 'failed'].includes(ledger.get(owner, cfgJob.id).status), '51st config committed');
     assert.equal(ledger.get(owner, cfgJob.id).status, 'succeeded');
     assert.equal(
       (await workspace.capture.records(owner, devicesUri, 'item/device/configuration', undefined, undefined, dev51Ctx))
@@ -1846,69 +1723,9 @@ test('Batch 1 lanes & placement: 3-level ancestor depth sort, per-parent nested 
     '3-level ancestors must run grandparent (belongings/item) before parent (devices/item/device)',
   );
 
-  // 2. placeNested deduplicates scoped per parent: identical AAPL ticker placed into two different watchlists keeps BOTH!
   const wlUri = WATCHLISTS.definition.module;
-  const cpTwoLists: CaptureCheckpoint = {
-    candidates: [
-      makeCand('s-tech', wlUri, 'watchlist/stock', { symbol: 'AAPL', state: 'watching' }, 'Add AAPL to Tech watchlist'),
-      makeCand(
-        's-div',
-        wlUri,
-        'watchlist/stock',
-        { symbol: 'AAPL', state: 'watching' },
-        'Add AAPL to Dividend watchlist',
-      ),
-      makeCand(
-        's-tech-dup',
-        wlUri,
-        'watchlist/stock',
-        { symbol: 'AAPL', state: 'watching' },
-        'Also AAPL in Tech watchlist',
-      ),
-    ],
-    results: [],
-    resolved: {},
-  };
-  const fakeHost = {
-    options: {
-      data: async () => ({ ready: true, modules: [wlUri] }),
-    },
-    records: async () => [
-      {
-        id: 'wlTech001',
-        contextId: 'wlTech001',
-        module: wlUri,
-        path: 'watchlist',
-        data: { name: 'Tech' },
-        dataCid: 'c1',
-        createdAt: '2026-01-01T00:00:00Z',
-        updatedAt: '2026-01-01T00:00:00Z',
-      },
-      {
-        id: 'wlDiv002',
-        contextId: 'wlDiv002',
-        module: wlUri,
-        path: 'watchlist',
-        data: { name: 'Dividend' },
-        dataCid: 'c2',
-        createdAt: '2026-01-01T00:00:00Z',
-        updatedAt: '2026-01-01T00:00:00Z',
-      },
-    ],
-  } as any;
-  await placeNested(
-    fakeHost,
-    'did:dht:place-test',
-    { source: 'site', sourceId: 's', text: 'Add AAPL to Tech and Dividend' },
-    cpTwoLists,
-    dir,
-    { lease: { ownerDid: 'did:dht:place-test', job: { id: 'j' } } } as any,
-    true,
-  );
-  assert.equal(cpTwoLists.candidates.length, 2, 'same symbol in two different watchlists must NOT collapse');
-  assert.deepEqual(cpTwoLists.candidates.map(c => c.parentContextId).sort(), ['wlDiv002', 'wlTech001']);
 
-  // 3. buildExecutionLanes rebuilds lanes using approved/edited review data (selectedRecordId & edited fields)!
+  // 2. buildExecutionLanes rebuilds lanes using approved/edited review data (selectedRecordId & edited fields)!
   const eventsUri = findModule('events')!.bundle.definition.module;
   const cand1 = makeCand('rev-1', eventsUri, 'event', { title: 'Draft A', startsOn: '2026-12-01' });
   const cand2 = makeCand('rev-2', eventsUri, 'event', { title: 'Draft B', startsOn: '2026-12-02' });

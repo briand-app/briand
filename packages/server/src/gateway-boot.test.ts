@@ -269,7 +269,7 @@ describe('Production Gateway boot path (index.ts wiring)', () => {
 
     const woke = await first.coordinator.wakeMachine(OWNER);
     assert.equal(woke.state, 'awake');
-    assert.ok(woke.coordinatorPublicKeyJwk, 'signed health check must succeed against the real worker');
+    assert.ok(woke.enclavePublicKeyJwk, 'signed health check must succeed against the real worker');
     assert.equal(cfControl.containers.size, 1);
     const container = [...cfControl.containers.values()][0];
     assert.deepEqual(container.gatewayPublicKeyJwk, firstKey);
@@ -312,7 +312,7 @@ describe('Production Gateway boot path (index.ts wiring)', () => {
     const woke = await gateway.coordinator.wakeMachine(OWNER);
     assert.equal(cfControl.containers.size, 1, 'the existing container is reused, not duplicated');
     assert.equal(woke.machineId, [...cfControl.containers.values()][0].id);
-    assert.ok(woke.coordinatorPublicKeyJwk, 'reconfigured container answers signed health check');
+    assert.ok(woke.enclavePublicKeyJwk, 'reconfigured container answers signed health check');
     const update = cfControl.configUpdates.at(-1);
     assert.ok(update, 'drifted key must be pushed to the container');
     assert.deepEqual(update.gatewayPublicKeyJwk, newKey);
@@ -352,7 +352,6 @@ describe('Production Gateway boot path (index.ts wiring)', () => {
       catalog: 'base-model',
       appPlanning: 'base-model',
       appCode: 'thinkingmachines/inkling-2-small',
-      appVisualQa: 'deepseek/deepseek-v4.1-flash-1214',
       webSearch: 'base-model',
     });
 
@@ -372,7 +371,6 @@ describe('Production Gateway boot path (index.ts wiring)', () => {
       OPENROUTER_CATALOG_MODEL: 'cat-m',
       OPENROUTER_APP_PLANNING_MODEL: 'plan-m',
       OPENROUTER_APP_CODE_MODEL: 'code-m',
-      OPENROUTER_APP_VISUAL_QA_MODEL: 'vqa-m',
       OPENROUTER_SEARCH_MODEL: 'search-m',
     });
     assert.deepEqual(custom.models, {
@@ -380,18 +378,7 @@ describe('Production Gateway boot path (index.ts wiring)', () => {
       catalog: 'cat-m',
       appPlanning: 'plan-m',
       appCode: 'code-m',
-      appVisualQa: 'vqa-m',
       webSearch: 'search-m',
     });
-
-    assert.equal(
-      loadGatewayConfig({ OPENROUTER_MODEL: 'base-model', ENBOX_ATTACHMENT_MODEL: 'attachment-only' }).models
-        .appVisualQa,
-      'deepseek/deepseek-v4.1-flash-1214',
-    );
-    assert.equal(
-      loadGatewayConfig({ OPENROUTER_MODEL: 'base-model', ENBOX_APP_VISUAL_QA: 'off' }).models.appVisualQa,
-      null,
-    );
   });
 });

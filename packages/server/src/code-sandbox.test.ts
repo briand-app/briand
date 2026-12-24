@@ -4,14 +4,13 @@ import type { AddressInfo } from 'node:net';
 import { tmpdir } from 'node:os';
 import { join } from 'node:path';
 import test from 'node:test';
-import { sniffImageMimeType } from '@briand/shared/attachments';
-import {
-  executeCodeLocally,
-  rasterizeSvgToPng,
-  RemoteCodeSandboxRunner,
-  sanitizeSvgForRaster,
-} from './code-sandbox.js';
+import { JobWaitError } from './background-job-runner.js';
+import { buildCodeSandboxTools } from './chat/tools/code-sandbox.js';
+import type { ChatTurnContext } from './chat/types.js';
+import { executeCodeLocally, RemoteCodeSandboxRunner } from './code-sandbox.js';
 import { startBuilderServer } from './builder-machine-main.js';
+import { buildRunSystemPrompt } from './inference/prompts.js';
+import { SAFETY_RULES } from './safety-classifier.js';
 import { executeSandboxedCommand, WorkerSandboxSecurityError } from './worker-sandbox.js';
 
 test('executeCodeLocally computes exact portfolio math, stats helpers, and stdout cleanly', async () => {
@@ -69,7 +68,7 @@ test('executeCodeLocally computes exact portfolio math, stats helpers, and stdou
   }
 });
 
-test('executeCodeLocally parses RFC-4180 CSV attachments with quoted commas/newlines and exports CSV + PNG charts', async () => {
+test('executeCodeLocally parses RFC-4180 CSV attachments with quoted commas/newlines and exports CSV/JSON/MD/ICS', async () => {
   const csvContent = [
     'Date,"Merchant, Note",Category,Amount',
     '2026-11-01,"Whole Foods\nAustin, TX",Groceries,142.55',
@@ -89,11 +88,10 @@ test('executeCodeLocally parses RFC-4180 CSV attachments with quoted commas/newl
         }
         const labels = [...byCategory.keys()];
         const values = labels.map(k => stats.round(byCategory.get(k), 2));
-        writeChart('spending-pie.svg', charts.pie({ title: 'Spending by Category', labels, values, valuePrefix: '$' }));
-        writeChart('spending-bars.svg', charts.bar({ title: 'Spending Bars', labels, values, horizontal: true, valuePrefix: '$' }));
-        writeChart('spending-line.svg', charts.line({ title: 'Daily Trend', labels: rows.map(r => r.Date), values: rows.map(r => Number(r.Amount)), valuePrefix: '$' }));
         const summaryRows = labels.map((category, idx) => ({ category, total: values[idx] }));
         writeFile('summary.csv', csv.stringify(summaryRows));
+        writeFile('summary.json', { labels, values });
+        writeFile('summary.md', '# Spending\\n- Groceries: ' + values[0]);
         return { rowCount: rows.length, groceries: byCategory.get('Groceries'), note: rows[0]['Merchant, Note'] };
       `,
     },
@@ -106,62 +104,17 @@ test('executeCodeLocally parses RFC-4180 CSV attachments with quoted commas/newl
     groceries: 230,
     note: 'Whole Foods\nAustin, TX',
   });
-  assert.equal(out.files.length, 4);
+  assert.equal(out.files.length, 3);
 
-  const pie = out.files.find(f => f.filename === 'spending-pie.png');
-  const bars = out.files.find(f => f.filename === 'spending-bars.png');
-  const line = out.files.find(f => f.filename === 'spending-line.png');
   const csvOut = out.files.find(f => f.filename === 'summary.csv');
-  assert.ok(pie && bars && line && csvOut);
-  assert.equal(pie.mimeType, 'image/png');
-  assert.equal(sniffImageMimeType(Buffer.from(pie.data, 'base64')), 'image/png');
-  assert.equal(sniffImageMimeType(Buffer.from(bars.data, 'base64')), 'image/png');
-  assert.equal(sniffImageMimeType(Buffer.from(line.data, 'base64')), 'image/png');
+  const jsonOut = out.files.find(f => f.filename === 'summary.json');
+  const mdOut = out.files.find(f => f.filename === 'summary.md');
+  assert.ok(csvOut && jsonOut && mdOut);
   assert.equal(csvOut.mimeType, 'text/csv');
+  assert.equal(jsonOut.mimeType, 'application/json');
+  assert.equal(mdOut.mimeType, 'text/markdown');
   const csvDecoded = Buffer.from(csvOut.data, 'base64').toString('utf8');
   assert.match(csvDecoded, /category,total\nGroceries,230\nSoftware,49/);
-});
-
-test('executeCodeLocally chart helpers escape XML special characters via shared escapeHtml', async () => {
-  const out = await executeCodeLocally(
-    {
-      code: `
-        const svg = charts.bar({
-          title: 'R&D <Q4> "Net" & Joe\\'s',
-          labels: ['A & B', 'C < D'],
-          values: [12, 34],
-          valuePrefix: '$',
-        });
-        writeChart('escaped.svg', svg);
-        return { hasEscapedAmp: svg.includes('&amp;'), hasEscapedLt: svg.includes('&lt;') };
-      `,
-    },
-    { useBwrap: 'auto' },
-  );
-  assert.equal(out.ok, true, out.error);
-  assert.deepEqual(out.result, { hasEscapedAmp: true, hasEscapedLt: true });
-  assert.equal(out.files.length, 1);
-  assert.equal(out.files[0]?.mimeType, 'image/png');
-  assert.equal(sniffImageMimeType(Buffer.from(out.files[0]!.data, 'base64')), 'image/png');
-});
-
-test('sanitizeSvgForRaster rejects unsafe SVG constructs and rasterizeSvgToPng produces valid PNG', async () => {
-  for (const evil of [
-    '<svg xmlns="http://www.w3.org/2000/svg"><script>alert(1)</script></svg>',
-    '<!DOCTYPE svg [<!ENTITY xxe SYSTEM "file:///etc/passwd">]><svg>&xxe;</svg>',
-    '<svg xmlns="http://www.w3.org/2000/svg"><foreignObject><div>hi</div></foreignObject></svg>',
-    '<svg xmlns="http://www.w3.org/2000/svg" onload="fetch(1)"></svg>',
-    '<svg xmlns="http://www.w3.org/2000/svg"><a xlink:href="https://evil.example"><rect width="10" height="10"/></a></svg>',
-    '<svg xmlns="http://www.w3.org/2000/svg"><image href="file:///etc/passwd"/></svg>',
-  ]) {
-    assert.throws(() => sanitizeSvgForRaster(evil));
-  }
-
-  const valid =
-    '<svg xmlns="http://www.w3.org/2000/svg" width="320" height="160"><rect width="320" height="160" fill="#fbf8f2"/><rect x="20" y="40" width="60" height="80" fill="#2c4f7c"/></svg>';
-  const png = await rasterizeSvgToPng(valid);
-  assert.equal(sniffImageMimeType(png.bytes), 'image/png');
-  assert.ok(png.width >= 320 && png.height >= 160);
 });
 
 test('executeCodeLocally terminates infinite loops via timeout', async () => {
@@ -257,9 +210,9 @@ test('executeCodeLocally blocks host-realm vm escapes, out-of-workdir fs reads, 
         `,
       },
       {
-        label: 'global built-in constructor escape (Object / Promise / URLSearchParams)',
+        label: 'global built-in constructor escape (Object / Promise / stats)',
         code: `
-          for (const Ctor of [Object, Promise, URLSearchParams, stats.sum, charts.bar]) {
+          for (const Ctor of [Object, Promise, stats.sum]) {
             try {
               const p = Ctor.constructor('return process')();
               if (p) return 'ESCAPED';
@@ -292,7 +245,7 @@ test('executeCodeLocally blocks host-realm vm escapes, out-of-workdir fs reads, 
       assert.ok(!combined.includes('TOP_SECRET_SIBLING_SENTINEL'), `Must never leak sibling secret (${label})`);
     }
 
-    // Verify legitimate readTextFile / readJson / URLSearchParams / stats / charts still work cleanly without bwrap.
+    // Verify legitimate readTextFile / readJson / stats / writeFile still work cleanly without bwrap.
     const legit = await executeCodeLocally(
       {
         files: [
@@ -300,10 +253,9 @@ test('executeCodeLocally blocks host-realm vm escapes, out-of-workdir fs reads, 
           { name: 'meta.json', content: '{"k":"v"}' },
         ],
         code: `
-          const qs = new URLSearchParams({ a: '1', b: 'hello world' });
-          qs.append('c', '3');
-          writeFile('out.txt', readTextFile('note.txt') + ':' + qs.toString());
-          return { text: readTextFile('note.txt'), meta: readJson('meta.json'), q: qs.get('b'), qs: qs.toString() };
+          const total = stats.sum([1, 2, 3]);
+          writeFile('out.txt', readTextFile('note.txt') + ':' + total);
+          return { text: readTextFile('note.txt'), meta: readJson('meta.json'), total };
         `,
       },
       { useBwrap: false },
@@ -312,11 +264,10 @@ test('executeCodeLocally blocks host-realm vm escapes, out-of-workdir fs reads, 
     assert.deepEqual(legit.result, {
       text: 'hello world',
       meta: { k: 'v' },
-      q: 'hello world',
-      qs: 'a=1&b=hello+world&c=3',
+      total: 6,
     });
     assert.equal(legit.files.length, 1);
-    assert.equal(Buffer.from(legit.files[0]!.data, 'base64').toString('utf8'), 'hello world:a=1&b=hello+world&c=3');
+    assert.equal(Buffer.from(legit.files[0]!.data, 'base64').toString('utf8'), 'hello world:6');
   } finally {
     await rm(siblingDir, { recursive: true, force: true });
   }
@@ -434,4 +385,80 @@ test('executeSandboxedCommand kills entire POSIX process group on timeout and ex
   } finally {
     await rm(baseDir, { recursive: true, force: true });
   }
+});
+
+test('run_code system prompt and safety rules never reference deleted charts/writeChart APIs', () => {
+  const prompt = buildRunSystemPrompt(
+    {
+      execution: 'background',
+      messages: [{ role: 'user', content: 'Analyze my CSV.' }],
+      voiceMode: true,
+    },
+    new Set(['run_code', 'generate_image']),
+  );
+  assert.doesNotMatch(prompt, /charts\.bar|writeChart|generated charts/i);
+  assert.match(prompt, /writeFile/);
+  assert.doesNotMatch(SAFETY_RULES, /SVG data charts/i);
+});
+
+test('run_code forwards JobWaitError from attachment read and write-attachment via captureToolWait', async () => {
+  const makeCtx = (failOp: 'attachment' | 'write-attachment') => {
+    const knownAttachments = new Map([
+      ['att-csv', { recordId: 'att-csv', filename: 'data.csv', mimeType: 'text/csv', size: 12, sha256: 'abc' }],
+    ]);
+    return {
+      owner: 'did:dht:sandbox-wait-owner',
+      input: { text: 'Analyze data.csv', conversationKey: 'sandbox-wait-conv-01' },
+      state: {},
+      context: { lease: { job: { id: 'job-sb-1' } } },
+      knownAttachments,
+      waits: [] as JobWaitError[],
+      saveWaits: new WeakSet(),
+      hasNonSaveMutationWait: false,
+      noteStep() {},
+      persist() {},
+      options: {
+        codeSandbox: {
+          run: async () => ({
+            ok: true,
+            stdout: '',
+            stderr: '',
+            result: 42,
+            files: [
+              { filename: 'out.json', mimeType: 'application/json', data: Buffer.from('{"x":42}').toString('base64') },
+            ],
+            durationMs: 1,
+          }),
+        },
+      },
+      workspace: {
+        data: async (_owner: string, op: { operation: string }) => {
+          if (op.operation === failOp) {
+            throw new JobWaitError('waiting_permission', 'BACKGROUND_PERMISSION_REQUIRED', 'Renew wallet access.');
+          }
+          return { attachment: { filename: 'data.csv', mimeType: 'text/csv', text: 'a,b\n1,2\n' } };
+        },
+      },
+    } as unknown as ChatTurnContext;
+  };
+
+  const readCtx = makeCtx('attachment');
+  const readTool = buildCodeSandboxTools(readCtx)[0]!;
+  const readRes = await readTool.execute(
+    { code: 'return 1;', attachmentIds: ['att-csv'] },
+    { signal: new AbortController().signal, callId: 'sb-read-wait' },
+  );
+  assert.equal((readRes.result as { status: string }).status, 'waiting_permission');
+  assert.equal(readCtx.waits.length, 1);
+  assert.equal(readCtx.hasNonSaveMutationWait, false);
+
+  const writeCtx = makeCtx('write-attachment');
+  const writeTool = buildCodeSandboxTools(writeCtx)[0]!;
+  const writeRes = await writeTool.execute(
+    { code: 'writeFile("out.json", { x: 42 }); return 42;', attachmentIds: ['att-csv'] },
+    { signal: new AbortController().signal, callId: 'sb-write-wait' },
+  );
+  assert.equal((writeRes.result as { status: string }).status, 'waiting_permission');
+  assert.equal(writeCtx.waits.length, 1);
+  assert.equal(writeCtx.hasNonSaveMutationWait, true);
 });

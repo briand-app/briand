@@ -201,17 +201,6 @@ export function toValidationIssues(
   return issues;
 }
 
-export function mergeCaptureUsage(total: TraceUsage | undefined, part: TraceUsage | undefined): TraceUsage | undefined {
-  if (!part) return total;
-  if (!total) return { ...part };
-  return {
-    promptTokens: total.promptTokens + part.promptTokens,
-    completionTokens: total.completionTokens + part.completionTokens,
-    totalTokens: total.totalTokens + part.totalTokens,
-    ...(total.cost !== undefined || part.cost !== undefined ? { cost: (total.cost ?? 0) + (part.cost ?? 0) } : {}),
-  };
-}
-
 export function extractPermissionRequest(error: unknown): Record<string, unknown> | undefined {
   return error instanceof JobWaitError &&
     error.status === 'waiting_permission' &&

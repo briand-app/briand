@@ -1,5 +1,3 @@
-import type { EnclaveAttestationDocument } from '@briand/shared/enclave-attestation';
-
 export const WORKER_MACHINE_SPEC = {
   cpus: 2,
   memoryMb: 2048,
@@ -16,8 +14,6 @@ export interface ProvisionedMachine {
   volumeGb: number;
   internalUrl?: string;
   enclavePublicKeyJwk?: JsonWebKey;
-  coordinatorPublicKeyJwk?: { kty: 'OKP'; crv: 'Ed25519'; x: string };
-  enclaveAttestation?: EnclaveAttestationDocument;
 }
 
 export interface EnsureMachineInput {
@@ -51,8 +47,6 @@ export interface WakeMachineResult {
   wakeLatencyMs: number;
   internalUrl?: string;
   enclavePublicKeyJwk?: JsonWebKey;
-  coordinatorPublicKeyJwk?: { kty: 'OKP'; crv: 'Ed25519'; x: string };
-  enclaveAttestation?: EnclaveAttestationDocument;
 }
 
 export interface LiveMachineInfo {

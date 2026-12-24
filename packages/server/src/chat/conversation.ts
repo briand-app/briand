@@ -149,10 +149,7 @@ function collectAssistantReplyMetadata(state: ChatCheckpoint) {
     ),
   ];
   const publications = queued.filter(j => j.kind === 'apps.publish' && !j.buildJobId).map(j => j.jobId);
-  const assistantAttachments = sanitizeAssistantAttachmentRefs([
-    ...(state.derivedAttachments ?? []).map(item => item.ref),
-    ...(state.generatedAttachments ?? []),
-  ]);
+  const assistantAttachments = sanitizeAssistantAttachmentRefs(state.generatedAttachments);
   return { savedModules, savedReceipts, builds, publications, assistantAttachments };
 }
 

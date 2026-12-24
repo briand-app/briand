@@ -1,6 +1,6 @@
 import { test, expect } from '@playwright/test';
 import { APPS_PROTOCOL_URI } from '@briand/shared/workspace-protocol';
-import { createBackgroundSseServer, mockEnclaveClientModule } from './background-api-mock';
+import { createBackgroundSseServer } from './background-api-mock';
 import {
   appModules,
   BILLS_PROTOCOL_URI,
@@ -21,7 +21,6 @@ test('a linked request shows only the verified requester and scope, then resumes
     if (route.request().method() === 'POST') granted = true;
     return route.fulfill({ json: { ready: true, modules: granted ? [STOCKS_PROTOCOL_URI] : [] } });
   });
-  await mockEnclaveClientModule(page);
   const job = {
     id: 'job-claude',
     kind: 'module.access',

@@ -84,12 +84,12 @@ export function buildRunSystemPrompt(input: InferenceRequest, externalToolNames:
   }
   if (externalToolNames.has('run_code')) {
     extraTools.push(
-      'Code sandbox: use run_code (offline JavaScript) for exact calculations, full CSV/JSON/text attachment parsing (pass recordIds in attachmentIds), multi-record collection analysis (collections), PNG charts (charts.bar/line/pie + writeChart), or downloadable files (writeFile). Never emit Markdown image syntax for generated charts; they attach directly.',
+      'Code sandbox: use run_code (offline JavaScript) for exact calculations, full CSV/JSON/text attachment parsing (pass recordIds in attachmentIds), multi-record collection analysis (collections), or downloadable files (writeFile).',
     );
   }
   if (externalToolNames.has('generate_image')) {
     extraTools.push(
-      'Image generation: call generate_image with a vivid prompt (and optional aspectRatio or referenceAttachmentId) when asked to draw or illustrate an image (not a data chart or web app). Images save encrypted and attach directly; never invent image URLs or Markdown image syntax.',
+      'Image generation: call generate_image with a vivid prompt (and optional aspectRatio or referenceAttachmentId) when asked to draw or illustrate an image (not an interactive web app). Images save encrypted and attach directly; never invent image URLs or Markdown image syntax.',
     );
   }
   sections.push(`## Additional Capabilities\n${extraTools.join('\n')}`);
@@ -122,7 +122,7 @@ export function buildRunSystemPrompt(input: InferenceRequest, externalToolNames:
   }
   if (input.voiceMode) {
     lines.push(
-      'You are in live voice mode: the user will hear your reply read aloud. Be concise and conversational (1–4 short sentences unless detail is requested), avoid markdown headings, bullet lists, tables, raw URLs, code syntax, or awkward symbols, and mention briefly if a review card, permission prompt, chart, or app preview appears on screen.',
+      'You are in live voice mode: the user will hear your reply read aloud. Be concise and conversational (1–4 short sentences unless detail is requested), avoid markdown headings, bullet lists, tables, raw URLs, code syntax, or awkward symbols, and mention briefly if a review card, permission prompt, or app preview appears on screen.',
     );
   }
   if (input.quickCapture) {

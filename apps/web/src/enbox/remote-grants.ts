@@ -2,10 +2,8 @@ import { DwnInterface, ensureDelegateX25519PrivateKey } from '@enbox/agent';
 import { type AuthManager, type Enbox, defineApplicationManifest } from '@enbox/browser';
 import { Convert } from '@enbox/common';
 import { DataStream, PermissionsModule } from '@enbox/dwn-sdk-js';
-import { BriandProtocol } from '@briand/shared/briand-protocol';
 import { sealDelegatedSessionForMachine } from '@briand/shared/capability-contract';
-import type { ModuleAccess, ProtocolBundle } from '@briand/shared/record-schema';
-import { iterateRecordPage } from '@briand/shared/typed-module';
+import type { ModuleAccess } from '@briand/shared/record-schema';
 import { BACKGROUND_CONTEXT_ID, internalWorkspaceBundle } from '@briand/shared/workspace-protocol';
 import {
   ACCESS_PERMISSIONS as accessPermissions,
@@ -167,26 +165,6 @@ export async function syncRemoteGrantsForClient(
     }
   }
 
-  let importedCatalog: ProtocolBundle[] | undefined;
-  const resolveCustomBundle = async (uri: string): Promise<ProtocolBundle | undefined> => {
-    if (importedCatalog === undefined) {
-      try {
-        const all: ProtocolBundle[] = [];
-        const page = await api
-          .using(BriandProtocol)
-          .records.query('catalog', { from: ownerDid, pagination: { limit: 50 } });
-        for await (const record of iterateRecordPage(page)) {
-          const stored = (await record.value()) as { value?: ProtocolBundle };
-          if (stored?.value?.definition?.module) all.push(stored.value);
-        }
-        importedCatalog = all;
-      } catch {
-        importedCatalog = [];
-      }
-    }
-    return importedCatalog.find(item => item.definition.module === uri);
-  };
-
   let bundlesChanged = false;
   const addedModules = new Set<string>();
   const bundlesToPrepare: ApprovedBundle[] = [];
@@ -194,11 +172,7 @@ export async function syncRemoteGrantsForClient(
   for (const [moduleUri, remoteAccess] of remoteModuleAccess) {
     const prevSaved = beforeByModule.get(moduleUri);
     const existing = nextByModule.get(moduleUri);
-    const resolved =
-      existing ??
-      internalWorkspaceBundle(moduleUri) ??
-      findDirectoryBundle(moduleUri, existingSaved) ??
-      (await resolveCustomBundle(moduleUri));
+    const resolved = existing ?? internalWorkspaceBundle(moduleUri) ?? findDirectoryBundle(moduleUri, existingSaved);
     if (!resolved) continue;
 
     const prevAccess = existing?.walletAccess;

@@ -34,12 +34,7 @@ test.beforeAll(async () => {
       const url = new URL(request.url || '/', 'http://local.test');
       response.setHeader('Cache-Control', 'no-store');
       response.setHeader('X-Content-Type-Options', 'nosniff');
-      response.setHeader(
-        'Content-Security-Policy',
-        /^\/assets\/schema-validation\.worker-/.test(url.pathname)
-          ? "default-src 'none'; script-src 'self' 'unsafe-eval'; connect-src 'none'"
-          : pageCsp,
-      );
+      response.setHeader('Content-Security-Policy', pageCsp);
       if (url.pathname.startsWith('/api/')) {
         apiRequests++;
         response.setHeader('Content-Type', 'application/json');

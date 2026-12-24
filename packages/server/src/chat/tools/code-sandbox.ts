@@ -130,15 +130,23 @@ async function loadSandboxAttachments(
         },
       };
     }
-    const loaded = await ctx.workspace.data(
-      ctx.owner,
-      {
-        operation: 'attachment',
-        recordId: ref.recordId,
-        rawTextMaxBytes: MAX_CODE_TEXT_ATTACHMENT_BYTES,
-      },
-      ctx.context,
-    );
+    let loaded;
+    try {
+      loaded = await ctx.workspace.data(
+        ctx.owner,
+        {
+          operation: 'attachment',
+          recordId: ref.recordId,
+          rawTextMaxBytes: MAX_CODE_TEXT_ATTACHMENT_BYTES,
+        },
+        ctx.context,
+      );
+    } catch (error) {
+      return {
+        ok: false,
+        result: captureToolWait(ctx, error, 'Briand needs wallet access to read the attached file.').result,
+      };
+    }
     if (loaded.attachment?.text === undefined) {
       return {
         ok: false,
@@ -169,21 +177,36 @@ async function saveSandboxOutputFiles(
   ctx: ChatTurnContext,
   files: ReadonlyArray<{ filename: string; mimeType: string; data: string }>,
   runIdx: number,
-): Promise<Array<{ recordId: string; filename: string; mimeType: string; size: number }>> {
+): Promise<
+  | { ok: true; files: Array<{ recordId: string; filename: string; mimeType: string; size: number }> }
+  | { ok: false; result: Record<string, unknown> }
+> {
   const savedFiles: Array<{ recordId: string; filename: string; mimeType: string; size: number }> = [];
   const generatedList = (ctx.state.generatedAttachments ??= []);
   for (const [fileIdx, file] of files.entries()) {
-    const written = await ctx.workspace.data(
-      ctx.owner,
-      {
-        operation: 'write-attachment',
-        operationId: `code-output:${ctx.context.lease.job.id}:${runIdx}:${fileIdx}`,
-        filename: file.filename,
-        mimeType: file.mimeType,
-        data: file.data,
-      },
-      ctx.context,
-    );
+    let written;
+    try {
+      written = await ctx.workspace.data(
+        ctx.owner,
+        {
+          operation: 'write-attachment',
+          operationId: `code-output:${ctx.context.lease.job.id}:${runIdx}:${fileIdx}`,
+          filename: file.filename,
+          mimeType: file.mimeType,
+          data: file.data,
+        },
+        ctx.context,
+      );
+    } catch (error) {
+      if (savedFiles.length) ctx.persist('answering');
+      ctx.noteStep(`code-${runIdx}`, 'Waiting for wallet access', 'failed', 'answering');
+      return {
+        ok: false,
+        result: captureToolWait(ctx, error, 'Briand needs wallet access to save the generated file.', {
+          mutation: true,
+        }).result,
+      };
+    }
     if (!written.attachmentRef) {
       ctx.noteStep(`code-${runIdx}`, 'Calculation output save failed', 'failed', 'answering');
       throw new JobExecutionError(
@@ -213,7 +236,7 @@ async function saveSandboxOutputFiles(
     });
   }
   ctx.persist('answering');
-  return savedFiles;
+  return { ok: true, files: savedFiles };
 }
 
 /** Builds the isolated code-sandbox tool (`run_code`) when `ctx.options.codeSandbox` is configured. */
@@ -223,14 +246,14 @@ export function buildCodeSandboxTools(ctx: ChatTurnContext): InferenceTool[] {
   return [
     defineChatTool(
       'run_code',
-      'Execute isolated JavaScript (no network access) for exact calculations, statistics, full parsing of uploaded CSV/JSON/Markdown/ICS/text attachments (pass recordIds in attachmentIds), multi-record collection analysis (pass collections to load up to 500 records per key as input.collections[key]), rendering PNG charts via charts.bar/line/pie + writeChart(filename, svg), and exporting CSV/JSON/Markdown/ICS files via writeFile(filename, content). Output files save encrypted to the user’s wallet and attach directly to your reply.',
+      'Execute isolated JavaScript (no network access) for exact calculations, statistics, full parsing of uploaded CSV/JSON/Markdown/ICS/text attachments (pass recordIds in attachmentIds), multi-record collection analysis (pass collections to load up to 500 records per key as input.collections[key]), and exporting CSV/JSON/Markdown/ICS files via writeFile(filename, content). Output files save encrypted to the user’s wallet and attach directly to your reply.',
       {
         code: {
           type: 'string',
           minLength: 1,
           maxLength: 24_000,
           description:
-            'JavaScript body returning a summary value (use input.collections, input.params, readCsv/readJson/readTextFile, csv.parse/stringify, stats, charts, writeChart, writeFile).',
+            'JavaScript body returning a summary value (use input.collections, input.params, readCsv/readJson/readTextFile, csv.parse/stringify, stats, writeFile).',
         },
         purpose: { type: 'string', maxLength: 120, description: 'Short label shown while running.' },
         collections: {
@@ -303,10 +326,12 @@ export function buildCodeSandboxTools(ctx: ChatTurnContext): InferenceTool[] {
           throw error;
         }
 
-        const savedFiles =
-          sandboxOutput.ok && sandboxOutput.files.length
-            ? await saveSandboxOutputFiles(ctx, sandboxOutput.files, runIdx)
-            : [];
+        let savedFiles: Array<{ recordId: string; filename: string; mimeType: string; size: number }> = [];
+        if (sandboxOutput.ok && sandboxOutput.files.length) {
+          const savedRes = await saveSandboxOutputFiles(ctx, sandboxOutput.files, runIdx);
+          if (!savedRes.ok) return { result: savedRes.result };
+          savedFiles = savedRes.files;
+        }
 
         ctx.noteStep(
           `code-${runIdx}`,

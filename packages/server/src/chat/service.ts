@@ -28,10 +28,16 @@ import {
   writeUserMessage,
 } from './conversation.js';
 import { combinedWait, parentRecordRequiredResult } from './directory.js';
-import { isSimpleGeneralTurn, needsDeepReasoning, needsLiveWebLookup, validateBackgroundChat } from './intent.js';
+import {
+  isExplicitDeleteRequest,
+  isSimpleGeneralTurn,
+  needsDeepReasoning,
+  needsLiveWebLookup,
+  validateBackgroundChat,
+} from './intent.js';
 import { captureTurnMemories, recallTurnMemories } from './memories.js';
-import { reconcilePendingAppBuilds } from './pending-builds.js';
 import { buildResumeContext } from './resume.js';
+import { submitSettledAppBuilds } from './tools/apps.js';
 import { buildChatTools, chatToolLabel } from './tools/index.js';
 import {
   buildCompactRunRecord,
@@ -175,14 +181,12 @@ export class BackgroundChatService {
     if (input.attachments?.length) {
       noteStep('attachments', 'Reviewing attached files', 'running', 'attachments_analyzed');
     }
-    const outcome = await analyzeTurnAttachments({
+    state.attachments = await analyzeTurnAttachments({
       workspace: this.workspace,
       attachmentAnalyzer: this.options.attachmentAnalyzer,
       input,
       context,
     });
-    state.attachments = outcome.attachments;
-    if (outcome.derivedAttachments.length) state.derivedAttachments = outcome.derivedAttachments;
     if (input.attachments?.length) {
       noteStep('attachments', 'Reviewed attached files', 'completed', 'attachments_analyzed');
     } else {
@@ -279,7 +283,8 @@ export class BackgroundChatService {
           : undefined;
       try {
         task.outcome = await this.workspace.capture.run(task.input, captureContext, {
-          directRequest: runOpts?.directRequest ?? (isExplicitSaveRequest(input.text) || explicitUpdate),
+          directRequest:
+            runOpts?.directRequest ?? (session.isQuickCapture || isExplicitSaveRequest(input.text) || explicitUpdate),
           ...(runOpts?.requireReview ? { requireReview: true } : {}),
           ...(prefetchedOpt ? { prefetched: prefetchedOpt } : {}),
           ...(runOpts?.preVetted ? { preVetted: true } : {}),
@@ -507,8 +512,9 @@ export class BackgroundChatService {
       hasHistoryAppBuilds: loaded.hasHistoryAppBuilds,
       knownAttachments: loaded.knownAttachments,
       waits: [],
+      saveWaits: new WeakSet(),
+      hasNonSaveMutationWait: false,
       correctionsAsked: 0,
-      priorQueuedAppBuildIds: new Set<string>(),
       persist,
       noteStep,
       saveRecords,
@@ -529,18 +535,14 @@ export class BackgroundChatService {
     const { owner, input, isQuickCapture, context, state, prefetched, persist, noteStep, trace } = session;
     const loaded = await this.loadInferenceContext(session, isNewConversation);
     const { turnCtx, getResolvedDirectory } = this.createTurnContext(session, inference, saveRecords, loaded);
-    const tools = buildChatTools(turnCtx);
 
     state.partialText = '';
     state.activity = 'Thinking';
     persist('answering');
 
-    // Reconcile deferred app builds whose saves settled before Pass 2, then snapshot queued IDs
-    // so duplicate suppression blocks reworded Pass-2 echoes without blocking distinct new apps.
-    await reconcilePendingAppBuilds(turnCtx, { endOfPass: false });
-    turnCtx.priorQueuedAppBuildIds = new Set(
-      (state.pendingAppBuilds ?? []).filter(item => item.status === 'queued' && item.jobId).map(item => item.id),
-    );
+    // Submit any deferred app builds whose saves settled before Pass 2, then compute `finishing`
+    // BEFORE building tools so Pass-2 finishing passes omit mutation tools cleanly.
+    await submitSettledAppBuilds(turnCtx, { endOfPass: false });
 
     const freshSaved = Object.values(state.saves ?? {}).flatMap(
       save => (save.outcome?.result as { records?: unknown[] })?.records ?? [],
@@ -551,7 +553,11 @@ export class BackgroundChatService {
       input,
       state,
       freshSaved,
+      hasAppContext: loaded.hasHistoryAppBuilds,
     });
+    const hasSettledOrQueuedBuild =
+      (state.queuedApps ?? []).some(item => item.kind !== 'apps.publish') || Boolean(state.appBuildOutcomes?.length);
+    const tools = buildChatTools(turnCtx, { finishing, omitAppBuild: finishing && hasSettledOrQueuedBuild });
     const disableReasoning =
       finishing ||
       (!state.attachments!.length &&
@@ -559,6 +565,12 @@ export class BackgroundChatService {
         loaded.skipMemoryScan &&
         !needsLiveWebLookup(input.text) &&
         !needsDeepReasoning(input.text));
+
+    const hasExplicitMutatingLookup = isExplicitUpdateRequest(input.text) || isExplicitDeleteRequest(input.text);
+    const hasPendingToolWait = (wait: JobWaitError) =>
+      turnCtx.hasNonSaveMutationWait ||
+      (turnCtx.waits.some(w => !turnCtx.saveWaits.has(w)) &&
+        (wait.status !== 'waiting_review' || hasExplicitMutatingLookup));
 
     const answer = await inference
       .run({
@@ -593,10 +605,11 @@ export class BackgroundChatService {
         // Never mask a hard turn timeout as a blank wallet permission prompt when no
         // proposed records or draft findings were staged for the user to inspect.
         if (turnCtx.waits.length && (!isTimeout || hasReviewWait)) {
-          await reconcilePendingAppBuilds(turnCtx, { endOfPass: false, attachOnly: true });
+          const wait = combinedWait(turnCtx.waits, await turnCtx.getDirectory());
           state.resumedFromWait = true;
+          state.pendingToolWait = hasPendingToolWait(wait) ? true : undefined;
           persist('answering');
-          throw combinedWait(turnCtx.waits, await turnCtx.getDirectory());
+          throw wait;
         }
         throw error;
       });
@@ -604,7 +617,6 @@ export class BackgroundChatService {
     trace.setLastPassAnswer(answer);
     if (answer.systemPrompt) state.systemPrompt = answer.systemPrompt;
     if (turnCtx.waits.length) {
-      await reconcilePendingAppBuilds(turnCtx, { endOfPass: false, attachOnly: true });
       state.draft = {
         content: answer.content.slice(0, 24_000),
         ...(answer.sources?.length ? { sources: answer.sources } : {}),
@@ -612,6 +624,7 @@ export class BackgroundChatService {
       state.resumedFromWait = true;
       state.partialText = undefined;
       const wait = combinedWait(turnCtx.waits, await turnCtx.getDirectory());
+      state.pendingToolWait = hasPendingToolWait(wait) ? true : undefined;
       const waitStatus = wait.status === 'waiting_permission' ? 'waiting_permission' : 'waiting_review';
       trace.recordPass(waitStatus, { waitCode: wait.code, ...buildPassAnswerFields(answer, true) });
       persist('answering');
@@ -619,7 +632,8 @@ export class BackgroundChatService {
       throw wait;
     }
 
-    await reconcilePendingAppBuilds(turnCtx, { endOfPass: true });
+    delete state.pendingToolWait;
+    await submitSettledAppBuilds(turnCtx, { endOfPass: true });
     if (finishing && !answer.sources?.length && state.draft?.sources?.length) {
       answer.sources = state.draft.sources;
     }
@@ -665,14 +679,6 @@ export class BackgroundChatService {
 
     const fullTrace = trace.makeTrace('completed');
     const written = await writeTrace(this.workspace, owner, fullTrace, context);
-    const attachmentText = state
-      .attachments!.filter(ref => ref.analysis?.status === 'ready')
-      .map(ref => ref.analysis?.text ?? '')
-      .join('\n');
-    const shouldRunPassiveCapture =
-      !Object.keys(state.saves ?? {}).length &&
-      !input.quickCapture &&
-      (Boolean(attachmentText) || !isSimpleGeneralTurn(input.text));
 
     return {
       result: {
@@ -682,31 +688,7 @@ export class BackgroundChatService {
         run: buildCompactRunRecord(fullTrace, written),
         appJobs: state.queuedApps ?? [],
       },
-      followups: [
-        ...Object.values(state.saves ?? {}).flatMap(save => save.outcome?.followups ?? []),
-        // Skip passive extraction on chitchat / general-knowledge turns and on turns that already saved records.
-        ...(shouldRunPassiveCapture
-          ? [
-              {
-                kind: 'capture.records' as const,
-                title: 'Organize conversation data',
-                idempotencyKey: `capture:${state.userMessage!.id}`,
-                input: {
-                  source: attachmentText ? 'attachment' : 'site',
-                  sourceId: state.userMessage!.id,
-                  conversationId: state.conversation!.id,
-                  messageId: state.userMessage!.id,
-                  ...(input.timeZone ? { timeZone: input.timeZone } : {}),
-                  ...(state.recentContext?.length ? { recentContext: state.recentContext } : {}),
-                  text: `${input.text}${attachmentText ? `\n\nUser-owned uploaded document observations:\n${attachmentText}` : ''}`.slice(
-                    0,
-                    64_000,
-                  ),
-                },
-              },
-            ]
-          : []),
-      ],
+      followups: Object.values(state.saves ?? {}).flatMap(save => save.outcome?.followups ?? []),
     };
   }
 

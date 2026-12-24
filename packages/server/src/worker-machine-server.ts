@@ -157,19 +157,12 @@ export class WorkerMachineServer {
     try {
       // GET /internal/worker/healthz
       if (method === 'GET' && reqPath === '/internal/worker/healthz') {
-        const parsedQuery = new URL(rawUrl, 'http://127.0.0.1');
-        const nonce = parsedQuery.searchParams.get('nonce') ?? undefined;
-        const [pubKeys, enclaveAttestation] = await Promise.all([
-          this.runtime.getPublicKeys(),
-          this.runtime.getEnclaveAttestation({ nonce }),
-        ]);
+        const pubKeys = await this.runtime.getPublicKeys();
         sendJsonResponse(res, 200, {
           ok: true,
           machineId: this.machineId,
           ownerDid: this.ownerDid,
           enclavePublicKeyJwk: pubKeys.enclavePublicKeyJwk,
-          coordinatorPublicKeyJwk: pubKeys.coordinatorPublicKeyJwk,
-          enclaveAttestation,
         });
         return;
       }
