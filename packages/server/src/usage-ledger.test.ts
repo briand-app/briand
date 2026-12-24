@@ -219,14 +219,31 @@ test('each retry is a diagnostic row, but duplicate provider generations count o
     // Subsequent duplicate omitting cost/tokens/model must not clobber canonical values
     const lateDup2 = begin(ledger, 'owner-a', 'op-3', 'answer');
     ledger.finish(lateDup2, { status: 'completed', generationId: 'gen-late' });
+    // Later failed duplicate keeps its own diagnostic status without downgrading canonical completion
+    const lateDupFail = begin(ledger, 'owner-a', 'op-3', 'answer');
+    ledger.finish(lateDupFail, { status: 'failed', generationId: 'gen-late' });
 
     const canonEntry = ledger.list('owner-a').entries.find(e => e.id === lateCanon)!;
+    assert.equal(canonEntry.status, 'completed');
     assert.equal(canonEntry.costMicros, 750);
     assert.equal(canonEntry.inputTokens, 15);
     assert.equal(canonEntry.outputTokens, 4);
     assert.equal(canonEntry.actualModel, 'model/late');
     assert.equal(canonEntry.httpStatus, 200);
+    assert.equal(ledger.list('owner-a').entries.find(e => e.id === lateDupFail)!.status, 'failed');
     assert.equal(ledger.listUnpricedGenerations().length, 0);
+
+    // Failed canonical row is promoted to completed when a duplicate completes
+    const failCanon = begin(ledger, 'owner-a', 'op-fail', 'answer');
+    ledger.finish(failCanon, { status: 'failed', generationId: 'gen-fail-recover' });
+    const failRecoverDup = begin(ledger, 'owner-a', 'op-fail', 'answer');
+    ledger.finish(failRecoverDup, {
+      status: 'completed',
+      generationId: 'gen-fail-recover',
+      costMicros: 300,
+      inputTokens: 10,
+    });
+    assert.equal(ledger.list('owner-a').entries.find(e => e.id === failCanon)!.status, 'completed');
 
     // Rescue pre-generationId metadata from a duplicate row when the canonical row lacked it
     const rescueCanon = begin(ledger, 'owner-a', 'op-4', 'answer');
@@ -235,11 +252,15 @@ test('each retry is a diagnostic row, but duplicate provider generations count o
     ledger.update(rescueDup, { actualModel: 'model/rescued', costMicros: 500, inputTokens: 12, outputTokens: 3 });
     ledger.finish(rescueDup, { status: 'completed', generationId: 'gen-rescue' });
     const rescuedEntry = ledger.list('owner-a').entries.find(e => e.id === rescueCanon)!;
+    assert.equal(rescuedEntry.status, 'completed');
     assert.equal(rescuedEntry.costMicros, 500);
     assert.equal(rescuedEntry.inputTokens, 12);
     assert.equal(rescuedEntry.outputTokens, 3);
     assert.equal(rescuedEntry.actualModel, 'model/rescued');
-    assert.equal(ledger.accountSpentMicros('owner-a'), 2_500 + 750 + 500);
+    assert.equal(ledger.accountSpentMicros('owner-a'), 2_500 + 750 + 300 + 500);
+    assert.equal(ledger.summary('owner-a').statuses.completed, 5);
+    assert.equal(ledger.summary('owner-a').statuses.failed, 0);
+    assert.equal(ledger.summary('owner-a').statuses.unknown, 0);
 
     // Cross-account duplicate generation still throws and preserves isolation
     const other = begin(ledger, 'owner-b', 'op-other', 'answer');

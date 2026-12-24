@@ -194,7 +194,7 @@ export class UsageLedger {
     return id;
   }
 
-  private apply(id: string, update: LedgerUsageUpdate): void {
+  private apply(id: string, update: LedgerUsageUpdate): string | undefined {
     const row = this.db.prepare('SELECT * FROM usage_attempts WHERE id=?').get(id) as DbRow | undefined;
     if (!row) throw new Error('Usage attempt not found.');
     if (update.provider !== undefined && update.provider !== 'openrouter') {
@@ -248,7 +248,7 @@ export class UsageLedger {
           `UPDATE usage_attempts SET generation_id=?,duplicate_of=?,actual_model=?,cost_micros=NULL,received_at=?,input_tokens=NULL,output_tokens=NULL,http_status=? WHERE id=?`,
         )
         .run(generation, existingOwner.id, incomingModel ?? row.actual_model, receivedAt, http, row.id);
-      return;
+      return existingOwner.id as string;
     }
 
     const inputTokens = update.inputTokens !== undefined ? incomingInput : (incomingInput ?? row.input_tokens);
@@ -277,12 +277,18 @@ export class UsageLedger {
   finish(id: string, update: LedgerUsageUpdate & { status: Exclude<UsageStatus, 'pending'> }): void {
     if (!VALID_STATUSES.has(update.status)) throw new Error('Invalid usage completion status.');
     this.tx(() => {
-      this.apply(id, update);
+      const duplicateOf = this.apply(id, update);
+      const finishedAt = timestamp(this.now());
       this.db
         .prepare(
           `UPDATE usage_attempts SET status=CASE WHEN status='completed' THEN status ELSE ? END,finished_at=? WHERE id=?`,
         )
-        .run(update.status, timestamp(this.now()), id);
+        .run(update.status, finishedAt, id);
+      if (duplicateOf && update.status === 'completed') {
+        this.db
+          .prepare(`UPDATE usage_attempts SET status='completed',finished_at=COALESCE(finished_at,?) WHERE id=?`)
+          .run(finishedAt, duplicateOf);
+      }
     });
   }
 
