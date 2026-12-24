@@ -175,18 +175,85 @@ const GROUNDING_STOPWORDS = new Set([
   'description',
 ]);
 
-const groundingTokens = (text: string): string[] => [
+const CJK_RUN_RE = /[\p{Script=Han}\p{Script=Hiragana}\p{Script=Katakana}\p{Script=Hangul}]{2,}/gu;
+const SHORT_UPPER_CODE_RE = /(?<![A-Za-z0-9])[A-Z]{2}(?![A-Za-z0-9])/g;
+const SHORT_UPPER_STOPWORDS = new Set([
+  'AM',
+  'AN',
+  'AS',
+  'AT',
+  'BE',
+  'BY',
+  'DO',
+  'HE',
+  'IF',
+  'IN',
+  'IS',
+  'IT',
+  'ME',
+  'MY',
+  'NO',
+  'OF',
+  'OK',
+  'ON',
+  'OR',
+  'PM',
+  'SO',
+  'TO',
+  'UP',
+  'WE',
+]);
+
+const extractShortUpperCodes = (text: string): string[] => [
   ...new Set(
-    normalizeText(text)
-      .split(/\s+/)
-      .filter(t => t && (/\d/.test(t) || (t.length >= 3 && !GROUNDING_STOPWORDS.has(t)))),
+    (text.match(SHORT_UPPER_CODE_RE) ?? [])
+      .filter(code => !SHORT_UPPER_STOPWORDS.has(code))
+      .map(code => code.toLowerCase()),
   ),
 ];
 
-const hasTokenOverlap = (a: readonly string[], b: readonly string[]): boolean =>
-  a.some(x => b.some(y => x === y || (x.length >= 5 && y.length >= 5 && x.slice(0, 5) === y.slice(0, 5))));
+const extractCjkRuns = (text: string): string[] => [...new Set(text.match(CJK_RUN_RE) ?? [])];
 
-function isGroundedInRecord(
+const groundingTokens = (text: string): string[] => [
+  ...new Set([
+    ...normalizeText(text)
+      .split(/\s+/)
+      .filter(t => t && (/\d/.test(t) || (t.length >= 3 && !GROUNDING_STOPWORDS.has(t)))),
+    ...extractShortUpperCodes(text),
+  ]),
+];
+
+const tokensMatch = (x: string, y: string): boolean => {
+  if (x === y) return true;
+  if (x.length >= 5 && y.length >= 5 && x.slice(0, 5) === y.slice(0, 5)) return true;
+  const [short, long] = x.length <= y.length ? [x, y] : [y, x];
+  return short.length >= 4 && long.startsWith(short) && /^(?:s|es|ed|d|ing|er|ers)$/.test(long.slice(short.length));
+};
+
+const hasTokenOverlap = (a: readonly string[], b: readonly string[]): boolean =>
+  a.some(x => b.some(y => tokensMatch(x, y)));
+
+function collectPrimitiveValues(value: unknown, out: string[], depth = 0): void {
+  if (depth > 8 || out.length >= 128 || value === null || value === undefined) return;
+  if (typeof value === 'string') {
+    const trimmed = value.trim();
+    if (trimmed) out.push(trimmed);
+    return;
+  }
+  if (typeof value === 'number' && Number.isFinite(value)) {
+    out.push(String(value));
+    return;
+  }
+  if (Array.isArray(value)) {
+    for (const item of value) collectPrimitiveValues(item, out, depth + 1);
+    return;
+  }
+  if (isRecord(value)) {
+    for (const v of Object.values(value)) collectPrimitiveValues(v, out, depth + 1);
+  }
+}
+
+export function isGroundedInRecord(
   target: Pick<MemoryRecord, 'content' | 'slotKey' | 'keywords' | 'evidence'>,
   newContent: string,
   record: StructuredSummary,
@@ -197,17 +264,33 @@ function isGroundedInRecord(
     const trimmed = rawProtocol.trim();
     if (trimmed && trimmed !== record.module) return false;
   }
-  const recordTokens = groundingTokens(
-    [
-      record.title,
-      ...Object.entries(record.summary).flatMap(([k, v]) => [k, typeof v === 'string' ? v : JSON.stringify(v)]),
-    ].join(' '),
-  );
-  if (!recordTokens.length || !hasTokenOverlap(groundingTokens(newContent), recordTokens)) return false;
+  const leafValues: string[] = [];
+  collectPrimitiveValues(record.title, leafValues);
+  collectPrimitiveValues(record.summary, leafValues);
+  const recordText = leafValues.join(' ');
+  const recordTokens = groundingTokens(recordText);
+  const recordCjkRuns = extractCjkRuns(recordText);
+  if (!recordTokens.length && !recordCjkRuns.length) return false;
+
+  const targetMetaText = [target.content, target.slotKey ?? '', ...(target.keywords ?? [])].join(' ');
+  const targetTokens = groundingTokens(target.content);
+  const newTokens = groundingTokens(newContent);
+  const novelNewTokens = newTokens.filter(tok => !targetTokens.some(old => tokensMatch(tok, old)));
+  const normNew = normalizeText(newContent);
+  const normTarget = normalizeText(target.content);
+  const hasNovelCjk = recordCjkRuns.some(run => normNew.includes(run) && !normTarget.includes(run));
+  const hasAnyCjkInNew = recordCjkRuns.some(run => normNew.includes(run));
+  const hasNovelOverlap =
+    novelNewTokens.length > 0
+      ? hasTokenOverlap(novelNewTokens, recordTokens) || hasNovelCjk
+      : hasTokenOverlap(newTokens, recordTokens) || hasAnyCjkInNew;
+  if (!hasNovelOverlap) return false;
+
   if (target.evidence?.some(e => e.recordId === record.recordId)) return true;
-  return hasTokenOverlap(
-    groundingTokens([target.content, target.slotKey ?? '', ...(target.keywords ?? [])].join(' ')),
-    recordTokens,
+  const normTargetMeta = normalizeText(targetMetaText);
+  return (
+    hasTokenOverlap(groundingTokens(targetMetaText), recordTokens) ||
+    recordCjkRuns.some(run => normTargetMeta.includes(run))
   );
 }
 
@@ -334,15 +417,21 @@ async function applyReconciliations(
     if (!target) continue;
     const newContent = rec.newContent.trim();
     const normNew = normalizeText(newContent);
-    if (newContent.length < 5 || newContent.length > 1500 || normNew === normalizeText(target.content)) {
+    if (
+      Buffer.byteLength(newContent, 'utf8') < 5 ||
+      newContent.length > 1500 ||
+      normNew === normalizeText(target.content)
+    ) {
       continue;
     }
     if (!(await ledger.screenText(newContent))) continue;
 
     const backingRecord = typeof rec.recordId === 'string' ? recordSummaryMap.get(rec.recordId) : undefined;
-    const validBacking = Boolean(
-      backingRecord && isGroundedInRecord(target, newContent, backingRecord, rec.protocol ?? rec.module),
-    );
+    const rawProtocol =
+      rec.protocol === undefined || rec.protocol === null || (typeof rec.protocol === 'string' && !rec.protocol.trim())
+        ? rec.module
+        : rec.protocol;
+    const validBacking = Boolean(backingRecord && isGroundedInRecord(target, newContent, backingRecord, rawProtocol));
     const confidence = clampConfidence(rec.confidence, 0.7);
     const isProtectedRule =
       target.originClass === 'user' &&

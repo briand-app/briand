@@ -1540,3 +1540,85 @@ test('editing an app from the chat split pane or an apps.publish card omits cont
   expect(pubEditInput.context).toEqual({ conversationId: 'conv-split-edit' });
   expect(pubEditInput.context).not.toHaveProperty('buildJobId');
 });
+
+test('standalone apps.publish cards resolve version from app/publication and chat Edit opens live app state', async ({
+  page,
+}) => {
+  const mock = await mockWorkspace(page);
+  const staleV1App = structuredClone(mock.app) as any;
+  staleV1App.currentVersion = 'v1';
+  staleV1App.status = 'draft';
+  staleV1App.publishedUrl = undefined;
+  staleV1App.publishedVersion = undefined;
+
+  // Live app on Apps has since been edited to v2 with Tasks added and published.
+  const liveV2App = mock.app as any;
+  liveV2App.currentVersion = 'v2';
+  liveV2App.status = 'published';
+  liveV2App.publishedVersion = 'v2';
+  liveV2App.publishedUrl = 'https://live-v2.on.briand.app';
+  liveV2App.manifest.bindings.push({
+    module: tasks.protocol,
+    fingerprint: 'example-tasks',
+    paths: ['task'],
+    permissions: ['read', 'write'],
+  });
+
+  // 1. Standalone apps.publish job without top-level result.versionId (matches server publish.ts).
+  mock.jobs.push(
+    {
+      id: 'job-pub-standalone',
+      kind: 'apps.publish',
+      status: 'succeeded',
+      stage: 'published',
+      title: 'Publish My watchlist',
+      attempts: 1,
+      maxAttempts: 3,
+      createdAt: date,
+      updatedAt: date,
+      nextAttemptAt: date,
+      result: {
+        app: liveV2App,
+        publication: { url: 'https://live-v2.on.briand.app', versionId: 'v2' },
+      },
+    },
+    {
+      id: 'job-build-v1-stale',
+      kind: 'apps.build',
+      status: 'succeeded',
+      stage: 'completed',
+      title: 'Build My watchlist',
+      attempts: 1,
+      maxAttempts: 3,
+      createdAt: date,
+      updatedAt: date,
+      nextAttemptAt: date,
+      appContext: { conversationId: 'conv-live-edit' },
+      result: { app: staleV1App, versionId: 'v1' },
+    },
+  );
+  mock.records.conversation.push({ id: 'conv-live-edit', title: 'Live edit chat', createdAt: date, updatedAt: date });
+  mock.records.message.push({
+    id: 'msg-live-edit',
+    conversationId: 'conv-live-edit',
+    role: 'assistant',
+    content: 'Here is your app.',
+    appBuildJobIds: ['job-build-v1-stale'],
+    createdAt: date,
+  });
+
+  await page.goto('/?view=activity&job=job-pub-standalone');
+  const pubCard = page.getByRole('article', { name: 'App build' });
+  await expect(pubCard.getByRole('button', { name: 'Preview app', exact: true })).toBeVisible();
+  await expect(pubCard.getByRole('button', { name: 'Edit app', exact: true })).toBeVisible();
+  await expect(pubCard.getByRole('button', { name: /Preview My watchlist \(sample data\)/ })).toBeVisible();
+
+  // 2. Editing from historical v1 chat build card opens live v2 state (Tasks checked + publishedUrl notice).
+  await page.goto('/?conversation=conv-live-edit');
+  const buildCard = page.getByRole('article', { name: 'App build' });
+  await buildCard.getByRole('button', { name: 'Edit app', exact: true }).click();
+  const dialog = page.getByRole('dialog', { name: `Request changes to ${mock.app.name}` });
+  await expect(dialog.getByRole('checkbox', { name: watchlist.label, exact: true })).toBeChecked();
+  await expect(dialog.getByRole('checkbox', { name: tasks.label, exact: true })).toBeChecked();
+  await expect(dialog.getByText(/live-v2\.on\.briand\.app.*stays unchanged/)).toBeVisible();
+});

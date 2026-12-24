@@ -4,7 +4,7 @@ import { isActiveMemory, resolveMemorySet } from '@briand/shared/memory';
 import type { Conversation, Memory, Message } from '../api';
 import { browserData } from '../enbox';
 import { BriandMark } from '../shared/BriandMark';
-import { PageHeader, PanelFallback } from '../shared/ui';
+import { errorText, PageHeader, PanelFallback } from '../shared/ui';
 
 type SearchKind = '' | 'memory' | 'conversation';
 
@@ -30,6 +30,12 @@ const KINDS: ReadonlyArray<[SearchKind, string]> = [
 const MAX_RESULTS = 50;
 const MAX_INDEXED_MESSAGES = 5_000;
 
+function hasSearchableText(
+  msg: Message | undefined | null,
+): msg is Message & { conversationId: string; content: string } {
+  return Boolean(msg?.id && msg.conversationId && typeof msg.content === 'string' && msg.content.trim());
+}
+
 /** Lightweight in-memory filter over memories, conversations, and on-demand conversation messages. */
 export function LocalSearchPanel({
   ownerDid,
@@ -52,6 +58,9 @@ export function LocalSearchPanel({
   const [kind, setKind] = useState<SearchKind>('');
   const [loadedMessages, setLoadedMessages] = useState<Message[]>([]);
   const [loadingMessages, setLoadingMessages] = useState(true);
+  const [messagesError, setMessagesError] = useState('');
+  const [reloadNonce, setReloadNonce] = useState(0);
+  const loadedForOwnerRef = useRef(ownerDid);
   const inputRef = useRef<HTMLInputElement>(null);
 
   useEffect(() => {
@@ -59,20 +68,36 @@ export function LocalSearchPanel({
   }, []);
 
   useEffect(() => {
+    const onConversationsUpdated = () => setReloadNonce(n => n + 1);
+    window.addEventListener('enbox:conversations-updated', onConversationsUpdated);
+    return () => window.removeEventListener('enbox:conversations-updated', onConversationsUpdated);
+  }, []);
+
+  useEffect(() => {
     let active = true;
+    if (loadedForOwnerRef.current !== ownerDid) {
+      loadedForOwnerRef.current = ownerDid;
+      setLoadedMessages([]);
+    }
     setLoadingMessages(true);
+    setMessagesError('');
     void browserData
       .list('message', ownerDid)
       .then(rows => {
         if (!active || browserData.getSnapshot().did !== ownerDid) return;
-        const list = (rows as unknown as Message[])
-          .filter(msg => Boolean(msg?.id && msg.conversationId && msg.content?.trim()))
+        const list = (Array.isArray(rows) ? (rows as unknown as Message[]) : [])
+          .filter(hasSearchableText)
           .sort((a, b) => String(b.createdAt ?? '').localeCompare(String(a.createdAt ?? '')))
           .slice(0, MAX_INDEXED_MESSAGES);
         setLoadedMessages(list);
+        setMessagesError('');
       })
-      .catch(() => {
-        if (active) setLoadedMessages([]);
+      .catch(err => {
+        if (!active || browserData.getSnapshot().did !== ownerDid) return;
+        const detail = errorText(err);
+        setMessagesError(
+          detail ? `Couldn’t load conversation messages: ${detail}` : 'Couldn’t load conversation messages.',
+        );
       })
       .finally(() => {
         if (active) setLoadingMessages(false);
@@ -80,7 +105,7 @@ export function LocalSearchPanel({
     return () => {
       active = false;
     };
-  }, [ownerDid]);
+  }, [ownerDid, reloadNonce]);
 
   const entries = useMemo<SearchEntry[]>(() => {
     const activeMemories = resolveMemorySet(memories).filter(isActiveMemory);
@@ -117,16 +142,19 @@ export function LocalSearchPanel({
 
     const mergedMessages = new Map<string, Message>();
     for (const msg of loadedMessages) {
-      if (!msg.conversationId || !conversationTitles.has(msg.conversationId)) continue;
-      mergedMessages.set(msg.logicalId || msg.id, msg);
+      if (!hasSearchableText(msg) || !conversationTitles.has(msg.conversationId)) continue;
+      const key = msg.logicalId || msg.id;
+      if (!mergedMessages.has(key)) mergedMessages.set(key, msg);
     }
     for (const msg of messages) {
-      if (!msg.content?.trim() || !msg.conversationId) continue;
+      if (!hasSearchableText(msg) || msg.id.startsWith('stream-') || !conversationTitles.has(msg.conversationId)) {
+        continue;
+      }
       mergedMessages.set(msg.logicalId || msg.id, msg);
     }
 
     for (const msg of mergedMessages.values()) {
-      if (!msg.content?.trim() || !msg.conversationId) continue;
+      if (!hasSearchableText(msg)) continue;
       const convTitle = conversationTitles.get(msg.conversationId);
       items.push({
         id: `msg:${msg.id}`,
@@ -198,6 +226,17 @@ export function LocalSearchPanel({
           ))}
         </div>
       </div>
+
+      {messagesError && (
+        <div className="error-banner" role="alert" style={{ marginBottom: 12 }}>
+          <span>{messagesError}</span>
+          <div>
+            <button type="button" disabled={loadingMessages} onClick={() => setReloadNonce(n => n + 1)}>
+              Retry
+            </button>
+          </div>
+        </div>
+      )}
 
       <div className="search-meta">
         <span>

@@ -241,6 +241,60 @@ test('chat routine_save and routine_delete tools handle create, update, delete, 
     { failCode: 'ROUTINE_DELETE_FAILED', toolName: 'routine_delete' },
   );
   assert.deepEqual(delErr.result, { status: 'error', code: 'ROUTINE_DELETE_FAILED', message: 'Cannot delete.' });
+
+  // Turn-level opHash dedupe via state.routineWrites prevents duplicate creates/deletes across passes while allowing distinct routines.
+  let sharedCreates = 0;
+  let sharedDeletes = 0;
+  let persistedStages: string[] = [];
+  const sharedState: ChatTurnContext['state'] = { appliedSteerings: [] };
+  const sharedCtx = {
+    owner,
+    input: { text: 'Create a daily briefing.', conversationKey: 'conv-rt-dedupe-0001', timeZone: 'UTC' },
+    state: sharedState,
+    persist(stage: string) {
+      persistedStages.push(stage);
+    },
+    context: { lease: { job: { origin: { channel: 'chat' } } } },
+    workspace: {
+      routines: {
+        list: () => ({ routines: [], briefings: [], unreadCount: 0 }),
+        create: (_owner: string, input: Record<string, unknown>) => {
+          sharedCreates += 1;
+          return { id: `rt-shared-${sharedCreates}`, ...input };
+        },
+        update: (_owner: string, routineId: string, input: Record<string, unknown>) => ({ id: routineId, ...input }),
+        delete: () => {
+          sharedDeletes += 1;
+          return true;
+        },
+      },
+    },
+  } as unknown as ChatTurnContext;
+  const tools = buildRoutineTools(sharedCtx);
+  const saveTool = tools.find(t => t.definition.function.name === 'routine_save')!;
+  const delTool = tools.find(t => t.definition.function.name === 'routine_delete')!;
+  const sig = new AbortController().signal;
+
+  const firstCreate = await saveTool.execute(baseArgs, { signal: sig, callId: 'c1' });
+  const dupCreate = await saveTool.execute(
+    { ...baseArgs, enabled: true, notifyPush: true },
+    { signal: sig, callId: 'c2' },
+  );
+  const distinctCreate = await saveTool.execute(
+    { ...baseArgs, name: 'Evening Brief', hourLocal: 19 },
+    { signal: sig, callId: 'c3' },
+  );
+  assert.equal((firstCreate.result as { status: string }).status, 'created');
+  assert.equal((dupCreate.result as { status: string }).status, 'already_saved');
+  assert.equal((distinctCreate.result as { status: string }).status, 'created');
+  assert.equal(sharedCreates, 2, 'exact opHash dedupe prevents duplicate routine creation across re-runs');
+
+  const firstDel = await delTool.execute({ routineId: 'rt-shared-1' }, { signal: sig, callId: 'd1' });
+  const dupDel = await delTool.execute({ routineId: 'rt-shared-1' }, { signal: sig, callId: 'd2' });
+  assert.equal((firstDel.result as { status: string }).status, 'deleted');
+  assert.equal((dupDel.result as { status: string }).status, 'already_deleted');
+  assert.equal(sharedDeletes, 1, 'exact opHash dedupe prevents duplicate routine deletion');
+  assert.equal(persistedStages.filter(s => s === 'routine_written').length, 3);
 });
 
 test('P2 regressions: custom modules + leak filtering and weekly schedule anchor stability across DST/late runs', async () => {

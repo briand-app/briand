@@ -107,11 +107,27 @@ const APP_INTERACTIVE_TARGET_PAT =
 const APP_TARGET_NOUN_RE = new RegExp(`\\b${APP_TARGET_NOUN_PAT}\\b`, 'i');
 const APP_INTERACTIVE_TARGET_RE = new RegExp(`\\b${APP_INTERACTIVE_TARGET_PAT}\\b`, 'i');
 const NEGATED_APP_BUILD_RE = new RegExp(
-  `\\b(?:do not|don['’]t|never|without|avoid)\\s+(?:\\w+\\s+){0,2}(?:build\\w*|creat\\w*|mak\\w*|generat\\w*)\\s+(?:(?:me|us)\\s+)?(?:(?:a|an|the|any|another|new|my|our)\\s+)?(?:(?:[\\w-]+\\s+){0,2}${APP_TARGET_NOUN_PAT}|${APP_INTERACTIVE_TARGET_PAT}|(?:one|anything)(?=\\s*(?:$|[.!?,;]|for\\b|yet\\b|now\\b|please\\b))|it(?=\\s*(?:$|[.!?,;]|yet\\b|now\\b|please\\b)))\\b`,
+  `\\b(?:do not|don['’]t|never|without|avoid)\\s+(?:\\w+\\s+){0,2}(?:build\\w*|creat\\w*|mak\\w*|generat\\w*|updat\\w*|revis\\w*|edit\\w*)\\s+(?:(?:me|us)\\s+)?(?:(?:a|an|the|any|another|new|my|our)\\s+)?(?:(?:[\\w-]+\\s+){0,2}${APP_TARGET_NOUN_PAT}|${APP_INTERACTIVE_TARGET_PAT}|(?:one|anything)(?=\\s*(?:$|[.!?,;]|for\\b|yet\\b|now\\b|please\\b))|it(?=\\s*(?:$|[.!?,;]|yet\\b|now\\b|please\\b)))\\b`,
   'i',
 );
 const APP_COMMAND_RE =
   /(?:^|[.!?;,]\s*|\b(?:and|then)\s+)(?:please\s+)?(?:(?:could|can|will|would)\s+(?:you|we)(?:\s+please)?\s+|I\s+(?:want|need|would\s+like)\s+(?:you\s+)?to\s+|(?:let['’]s|we\s+should)\s+)?(?:make|build|create|generate|design|turn|convert|craft|spin\s+up|put\s+together|give me|show me|I(?:['’]d like| want| need| would like))\b/gi;
+const APP_REVISION_RE =
+  /(?:^|[.!?;,]\s*|\b(?:and|then)\s+)(?:(?:please|also|now)\s+)*(?:(?:can|could|would|will)\s+(?:you|we)(?:\s+please)?\s+|i(?:['’]d|\s+would)?\s+(?:like|want|need)(?:\s+(?:for\s+)?you)?\s+to\s+|(?:let['’]s|we\s+should)\s+)?(?:revise|update|edit|redesign|improve|add|remove|change|fix|switch|tweak|polish|adjust|move|rename|show|hide|style|make|enable|disable)\b/gi;
+const EXPLICIT_DELETE_CLAUSE_RE =
+  /(?:^|[.!?;,]\s*|\b(?:and|then)\s+)(?:(?:please|also|now)\s+)*(?:(?:i(?:['’]d|\s+would)?\s+(?:like|love|want|need)(?:\s+(?:for\s+)?you)?\s+to|(?:can|could|would|will)\s+(?:you|we)(?:\s+please)?|let['’]s|we\s+should)\s+)?(?:delete|remove|erase|drop|clear|unbookmark|unfollow|cancel)\b(?!\s+(?:the\s+|an?\s+|this\s+|that\s+|my\s+|our\s+)?(?:[\w-]+\s+){0,2}(?:app|apps|dapp|dapps|micro-?apps?|micro-?dapps?|dashboard|tracker|website|interface|ui|preview)\b)/i;
+
+/** True when any non-negated clause explicitly asks to delete or remove existing records. */
+export function isExplicitDeleteRequest(text: string): boolean {
+  if (
+    /^\s*(?:(?:how|why|what|when|where|which|who)\s+(?:should|can|could|would|do|did|will)\s+i\b|(?:should|do|would)\s+i\b)/i.test(
+      text,
+    )
+  ) {
+    return false;
+  }
+  return EXPLICIT_DELETE_CLAUSE_RE.test(text);
+}
 
 export function requestedAppChange(text: string, revising: boolean, hasAppContext: boolean): boolean {
   const request = text.trim().replace(/^(?:yes|sure|okay|ok)[,!.]?\s+/i, '');
@@ -136,12 +152,18 @@ export function requestedAppChange(text: string, revising: boolean, hasAppContex
     )
       return true;
   }
-  return (
-    revising &&
-    /^(?:please\s+)?(?:(?:can|could|would|will)\s+(?:you|we)(?:\s+please)?\s+|i(?:['’]d|\s+would)?\s+(?:like|want|need)(?:\s+(?:for\s+)?you)?\s+to\s+|(?:let['’]s|we\s+should)\s+)?(?:revise|update|edit|redesign|improve|add|remove|change|fix|switch|tweak|polish|adjust|move|rename|hide|enable|disable)\b/i.test(
-      request,
-    )
-  );
+  const revMatches = [...request.matchAll(APP_REVISION_RE)];
+  for (let i = 0; i < revMatches.length; i++) {
+    if (revising) return true;
+    const match = revMatches[i]!;
+    const start = (match.index ?? 0) + match[0].length;
+    const nextStart = revMatches[i + 1]?.index ?? request.length;
+    const rawTail = request.slice(start, nextStart);
+    const sentenceEnd = rawTail.search(/[.!?;\n]/);
+    const target = sentenceEnd >= 0 ? rawTail.slice(0, sentenceEnd + 1) : rawTail;
+    if (APP_TARGET_NOUN_RE.test(target)) return true;
+  }
+  return false;
 }
 
 /** Exhaustive status phrasing for resumed turn settlement summaries. */

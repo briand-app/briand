@@ -534,3 +534,176 @@ test('buildConversationBundle redacts API keys, Bearer tokens, secret keys, and 
   assert.equal(trace.extra.symKey.k, '[redacted]');
   assert.ok(String((result.bundle.messages?.[0] as any).content).includes('Bearer [redacted]'));
 });
+
+test('buildConversationBundle redacts JSON-encoded tool arguments, URL credentials/query secrets, Basic auth, stringified RSA JWKs, and preserves inline error context', () => {
+  const secrets = [
+    'custom_secret_987654321',
+    'hunter2secret',
+    'tok_999888777',
+    'opaque_tok_12345',
+    'my_secret_value_123',
+    'my_top_secret',
+    'secret_tok_123',
+    'my_key_999',
+    'abc123456',
+    'oauth_code_123',
+    'supersecretpass',
+    'YWxpY2U6cGFzcw==',
+    'dXNlcjpwYXNz',
+    'rsa-priv-d-secret',
+    'rsa-priv-p-secret',
+    'rsa-priv-q-secret',
+    'rsa-priv-dp-secret',
+    'rsa-priv-dq-secret',
+    'rsa-priv-qi-secret',
+    'mysecret123456',
+    'at_123456789',
+  ];
+
+  const rsaJwkJson = JSON.stringify({
+    kty: 'RSA',
+    n: 'rsa-pub-modulus',
+    e: 'AQAB',
+    d: 'rsa-priv-d-secret',
+    p: 'rsa-priv-p-secret',
+    q: 'rsa-priv-q-secret',
+    dp: 'rsa-priv-dp-secret',
+    dq: 'rsa-priv-dq-secret',
+    qi: 'rsa-priv-qi-secret',
+  });
+
+  const result = buildConversationBundle(
+    {
+      owner: 'did:example:alice',
+      conversation: {
+        id: 'conv-redact-2',
+        title: 'API debugging',
+        createdAt: '2026-12-20T00:00:00Z',
+        updatedAt: '2026-12-20T00:00:00Z',
+      },
+      safeMessages: [
+        {
+          id: 'm-url',
+          role: 'user',
+          content:
+            'GET https://api.example.com/v1/items?token=secret_tok_123&key=my_key_999&apikey=abc123456&code=oauth_code_123&page=2',
+          createdAt: '2026-12-20T00:00:00Z',
+        },
+        {
+          id: 'm-auth',
+          role: 'user',
+          content:
+            'Connect https://alice:supersecretpass@host/v1 with Authorization: Basic YWxpY2U6cGFzcw== or Basic dXNlcjpwYXNz (Basic authentication docs)',
+          createdAt: '2026-12-20T00:00:00Z',
+        },
+        {
+          id: 'm-assign',
+          role: 'assistant',
+          content: 'Error loading config: API_KEY=mysecret123456 on line 42',
+          createdAt: '2026-12-20T00:00:00Z',
+        },
+        {
+          id: 'm-query-assign',
+          role: 'assistant',
+          content: 'Failed GET https://api.example.com/v1?access_token=at_123456789&page=2',
+          createdAt: '2026-12-20T00:00:00Z',
+        },
+        {
+          id: 'm-embedded-rsa',
+          role: 'assistant',
+          content: `Truncated key dump: ${rsaJwkJson.slice(0, -1)}`,
+          createdAt: '2026-12-20T00:00:00Z',
+        },
+      ],
+      traces: [
+        {
+          schemaVersion: 1,
+          traceId: 'trace-redact-2',
+          kind: 'assistant.turn',
+          conversationId: 'conv-redact-2',
+          status: 'completed',
+          createdAt: '2026-12-20T00:00:00Z',
+          rounds: [
+            {
+              toolCalls: [
+                {
+                  name: 'call_api',
+                  arguments: JSON.stringify({
+                    apiKey: 'custom_secret_987654321',
+                    password: 'hunter2secret',
+                    access_token: 'tok_999888777',
+                    token: 'opaque_tok_12345',
+                    api_key: 'my_secret_value_123',
+                    secret: 'my_top_secret',
+                    endpoint: 'https://api.example.com/v1?token=secret_tok_123&page=2',
+                  }),
+                },
+              ],
+              rawOutput: rsaJwkJson,
+            },
+          ],
+        } as any,
+      ],
+      linkedJobs: [],
+      linkedApps: [],
+      linkedAppVersions: [],
+      linkedMemories: [],
+      linkedReviews: [],
+      linkedReceipts: [],
+    },
+    {
+      rating: 'down',
+      note: 'Embedded JSON: {"apiKey":"custom_secret_987654321","password":"hunter2secret"}',
+      includeDiagnostics: true,
+      feedbackId: 'fb-redact-test-2',
+      submittedAt: '2026-12-20T00:00:00Z',
+    },
+  );
+
+  for (const leak of secrets) {
+    assert.equal(result.json.includes(leak), false, `serialized JSON must not leak ${leak}`);
+  }
+
+  const msgs = result.bundle.messages as Array<{ id: string; content: string }>;
+  assert.equal(
+    msgs.find(m => m.id === 'm-url')?.content,
+    'GET https://api.example.com/v1/items?token=[redacted]&key=[redacted]&apikey=[redacted]&code=[redacted]&page=2',
+  );
+  assert.equal(
+    msgs.find(m => m.id === 'm-auth')?.content,
+    'Connect https://[redacted]@host/v1 with Authorization: Basic [redacted] or Basic [redacted] (Basic authentication docs)',
+  );
+  assert.equal(msgs.find(m => m.id === 'm-assign')?.content, 'Error loading config: API_KEY=[redacted] on line 42');
+  assert.equal(
+    msgs.find(m => m.id === 'm-query-assign')?.content,
+    'Failed GET https://api.example.com/v1?access_token=[redacted]&page=2',
+  );
+  const embeddedRsa = msgs.find(m => m.id === 'm-embedded-rsa')?.content ?? '';
+  assert.ok(embeddedRsa.includes('"n":"rsa-pub-modulus"'));
+  assert.ok(embeddedRsa.includes('"p":"[redacted]"'));
+  assert.ok(embeddedRsa.includes('"qi":"[redacted]"'));
+
+  const round = (result.bundle.traces?.[0] as any).rounds[0];
+  const parsedArgs = JSON.parse(round.toolCalls[0].arguments);
+  assert.deepEqual(parsedArgs, {
+    apiKey: '[redacted]',
+    password: '[redacted]',
+    access_token: '[redacted]',
+    token: '[redacted]',
+    api_key: '[redacted]',
+    secret: '[redacted]',
+    endpoint: 'https://api.example.com/v1?token=[redacted]&page=2',
+  });
+  const parsedRsa = JSON.parse(round.rawOutput);
+  assert.deepEqual(parsedRsa, {
+    kty: 'RSA',
+    n: 'rsa-pub-modulus',
+    e: 'AQAB',
+    d: '[redacted]',
+    p: '[redacted]',
+    q: '[redacted]',
+    dp: '[redacted]',
+    dq: '[redacted]',
+    qi: '[redacted]',
+  });
+});

@@ -10,8 +10,9 @@ export function buildResumeContext(params: {
   input: BackgroundChatInput;
   state: ChatCheckpoint;
   freshSaved: unknown[];
+  hasAppContext?: boolean;
 }): { finishing: boolean; resumeContext?: { draft?: string; settlementSummary: string } } {
-  const { workspace, owner, input, state, freshSaved } = params;
+  const { workspace, owner, input, state, freshSaved, hasAppContext } = params;
   const parentSetupNeeded = Object.values(state.saves ?? {})
     .map(save => save.outcome?.result)
     .filter(
@@ -63,9 +64,9 @@ export function buildResumeContext(params: {
         );
       }
     }
-    if (anyCommitted && !hasSettledBuilds && requestedAppChange(input.text, false, true)) {
+    if (anyCommitted && !hasSettledBuilds && requestedAppChange(input.text, Boolean(hasAppContext), true)) {
       parts.push(
-        'The user’s original request also asked to build an app. Call app_build now over the newly saved collection(s) before writing your final reply.',
+        'The user’s original request also asked to build or update an app. Call app_build now over the newly saved collection(s) before writing your final reply.',
       );
     }
     return {

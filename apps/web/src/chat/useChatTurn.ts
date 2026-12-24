@@ -140,6 +140,8 @@ export function useChatTurn({ session, data, nav, attachments, bridgeRef }: UseC
   draftRef.current = draft;
   const draftFromDictationRef = useRef(false);
   const userScrolledRef = useRef(false);
+  const focusedMessageIdRef = useRef(focusedMessageId);
+  focusedMessageIdRef.current = focusedMessageId;
   const jobsRef = useRef(backgroundWork.jobs);
   jobsRef.current = backgroundWork.jobs;
   const sendRef = useRef<ChatSendFn | null>(null);
@@ -257,7 +259,7 @@ export function useChatTurn({ session, data, nav, attachments, bridgeRef }: UseC
 
   // Auto-scroll to bottom when messages or live turn activity grows unless the user scrolled away.
   useEffect(() => {
-    if (messages.length && !userScrolledRef.current) {
+    if (messages.length && !userScrolledRef.current && !focusedMessageIdRef.current) {
       messageEndRef.current?.scrollIntoView({ behavior: busy ? 'instant' : 'smooth' });
     }
   }, [messages, busy, conversationWork.length, finishedReplies.length]);

@@ -299,12 +299,20 @@ const INLINE_SECRET_TOKEN_RE =
   /\b(?:sk-(?:proj-|or-v1-|or-|ant-)?[\w-]{12,}|gh[pousr]_[A-Za-z0-9_]{20,}|github_pat_[A-Za-z0-9_]{20,}|AKIA[0-9A-Z]{16}|AIza[0-9A-Za-z_-]{32,}|xox[baprs]-[0-9A-Za-z-]{16,})\b/g;
 const INLINE_BEARER_RE =
   /\bBearer\s+(?:(?=[A-Za-z0-9._~+/=-]*[0-9._~+/=-])[A-Za-z0-9._~+/=-]{8,}|[A-Za-z0-9._~+/=-]{16,})/gi;
+const INLINE_AUTH_BASIC_RE = /((?:proxy-)?authorization\s*[:=]\s*["']?Basic\s+)(?!\[redacted\])[A-Za-z0-9+/=_-]{4,}/gi;
+const INLINE_BASIC_RE = /\b(Basic\s+)(?=[A-Za-z0-9+/=]*[0-9+/=]|(?:[A-Za-z0-9+/=]+[A-Z]){2})[A-Za-z0-9+/=]{8,}/g;
+const INLINE_URL_AUTH_RE = /\b([a-z][a-z0-9+.-]{1,15}:\/\/)([^/\s:@"'<>]+):([^/\s@"'<>]*)@/gi;
+const INLINE_URL_QUERY_RE =
+  /([?&#](?:token|access_token|refresh_token|id_token|auth_token|session_token|api[_-]?key|apikey|key|code|secret|password|sig|signature)=)(?!\[redacted\](?=$|[&#\s"'<>)}\]]))[^&#\s"'<>)}\]]+/gi;
 const INLINE_JWT_RE = /\beyJ[A-Za-z0-9_-]{8,}\.eyJ[A-Za-z0-9_-]{8,}\.[A-Za-z0-9_-]{8,}\b/g;
 const INLINE_PEM_RE = /-----BEGIN [A-Z0-9 ]*PRIVATE KEY-----[\s\S]*?-----END [A-Z0-9 ]*PRIVATE KEY-----/g;
+const INLINE_QUOTED_SECRET_RE = /"([A-Za-z0-9_.-]{2,64})"\s*:\s*"(?:\\.|[^"\\])+(?:"|$)/g;
 const INLINE_ASSIGN_RE =
-  /\b([A-Z0-9_]*(?:API_KEY|SECRET_KEY|SECRET|ACCESS_TOKEN|REFRESH_TOKEN|PASSWORD|PASSPHRASE))\s*([:=])\s*\S+/gi;
+  /\b([A-Z0-9_]*(?:API_KEY|SECRET_KEY|SECRET|ACCESS_TOKEN|REFRESH_TOKEN|PASSWORD|PASSPHRASE))(\s*[:=]\s*)(?!\[redacted\](?=$|[\s"'&;,}\]]))[^\s"'&;,}\]]+/gi;
 const INLINE_JWK_KTY_RE = /"kty"\s*:\s*"(?:OKP|EC|RSA|oct)"/;
-const INLINE_JWK_PRIV_RE = /"([dk])"\s*:\s*"[^"]+"/g;
+const INLINE_JWK_RSA_KTY_RE = /"kty"\s*:\s*"RSA"/;
+const INLINE_JWK_PRIV_RE = /"([dk])"\s*:\s*"(?:\\.|[^"\\])+(?:"|$)/g;
+const INLINE_JWK_RSA_PRIV_RE = /"(p|q|dp|dq|qi)"\s*:\s*"(?:\\.|[^"\\])+(?:"|$)/g;
 const SINGULAR_TOKEN_KEY_RE = /^(?:.*[_-])?token$/i;
 const CAMEL_TOKEN_KEY_RE = /[a-z0-9]Token$/;
 
@@ -312,23 +320,42 @@ function isRedactedKey(key: string): boolean {
   return isSecretFieldKey(key) || SINGULAR_TOKEN_KEY_RE.test(key) || CAMEL_TOKEN_KEY_RE.test(key);
 }
 
-function redactString(text: string): string {
+function redactString(text: string, depth = 0, seen = new WeakSet<object>()): string {
   if (!text) return text;
+  const trimmed = text.trim();
+  if (depth < 30 && (trimmed.startsWith('{') || trimmed.startsWith('['))) {
+    try {
+      const parsed: unknown = JSON.parse(trimmed);
+      if (parsed !== null && typeof parsed === 'object') {
+        return JSON.stringify(redactBundleValue(parsed, depth + 1, seen));
+      }
+    } catch {
+      /* Not standalone valid JSON; fall through to inline redaction. */
+    }
+  }
   let next = text
     .replace(INLINE_PEM_RE, REDACTED)
     .replace(INLINE_SECRET_TOKEN_RE, REDACTED)
     .replace(INLINE_BEARER_RE, `Bearer ${REDACTED}`)
+    .replace(INLINE_AUTH_BASIC_RE, `$1${REDACTED}`)
+    .replace(INLINE_BASIC_RE, `$1${REDACTED}`)
+    .replace(INLINE_URL_AUTH_RE, `$1${REDACTED}@`)
+    .replace(INLINE_URL_QUERY_RE, `$1${REDACTED}`)
     .replace(INLINE_JWT_RE, REDACTED)
+    .replace(INLINE_QUOTED_SECRET_RE, (match, key: string) => (isRedactedKey(key) ? `"${key}":"${REDACTED}"` : match))
     .replace(INLINE_ASSIGN_RE, `$1$2${REDACTED}`);
   if (INLINE_JWK_KTY_RE.test(next)) {
     next = next.replace(INLINE_JWK_PRIV_RE, `"$1":"${REDACTED}"`);
+    if (INLINE_JWK_RSA_KTY_RE.test(next)) {
+      next = next.replace(INLINE_JWK_RSA_PRIV_RE, `"$1":"${REDACTED}"`);
+    }
   }
-  return detectCredentialLeak(next).leaked ? REDACTED : next;
+  return detectCredentialLeak(next.replaceAll(REDACTED, 'x ')).leaked ? REDACTED : next;
 }
 
 function redactBundleValue(value: unknown, depth = 0, seen = new WeakSet<object>()): unknown {
   if (value === null || value === undefined) return value;
-  if (typeof value === 'string') return redactString(value);
+  if (typeof value === 'string') return redactString(value, depth, seen);
   if (typeof value === 'number' || typeof value === 'boolean') return value;
   if (depth > 30 || typeof value !== 'object' || seen.has(value)) return undefined;
   seen.add(value);

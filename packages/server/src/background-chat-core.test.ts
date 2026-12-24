@@ -2,6 +2,7 @@ import assert from 'node:assert/strict';
 import test from 'node:test';
 import type { BackgroundDataOperation, BackgroundDataResult } from '@briand/shared/background-data';
 import { BRIAND_PROTOCOL_URI } from '@briand/shared/briand-protocol';
+import { FILES_PROTOCOL_URI } from '@briand/shared/files-protocol';
 import { findModule, moduleDirectory } from '@briand/shared/module-directory';
 import { NOTEBOOK_PROTOCOL_URI } from '@briand/shared/notebook-crdt';
 import { JobWaitError } from './background-job-runner.js';
@@ -14,6 +15,8 @@ import {
   requestedAppChange,
   requestedPublication,
 } from './chat/index.js';
+import { buildMediaTools } from './chat/tools/media.js';
+import type { ChatTurnContext } from './chat/types.js';
 import { InferenceError } from './inference.js';
 import { isDirectRecordRequest, isExplicitSaveRequest } from './record-requests.js';
 import {
@@ -601,6 +604,176 @@ test('Pass-1 committed save + Pass-1 notebook_write permission wait keeps notebo
     const events = (await env.dwn!.execute({ operation: 'query', module: EVENTS, path: 'event' })).records ?? [];
     assert.equal(events.length, 1);
     assert.equal(events[0].data.title, 'Dentist appointment');
+  } finally {
+    await env.cleanup();
+  }
+});
+
+test('media mutation waits set hasNonSaveMutationWait and suppressed module_records wait on explicit update/delete keeps mutation tools on Pass 2', async () => {
+  // 1) files_save_attachment (access pre-check + catch) and generate_image (write-attachment catch) mark hasNonSaveMutationWait.
+  const makeMediaCtx = (overrides?: Partial<ChatTurnContext>) => {
+    const knownAttachments = new Map([
+      [
+        'att-1',
+        {
+          recordId: 'att-1',
+          filename: 'receipt.png',
+          mimeType: 'image/png',
+          size: 16,
+          sha256: 'abc',
+        },
+      ],
+    ]);
+    return {
+      owner: 'did:dht:media-wait-owner',
+      input: { text: 'Save this receipt to Files.', conversationKey: 'media-wait-conv-01' },
+      state: {},
+      context: { lease: { job: { id: 'job-media-1' } } },
+      knownAttachments,
+      waits: [],
+      saveWaits: new WeakSet(),
+      hasNonSaveMutationWait: false,
+      noteStep() {},
+      getAccessStatus: async () => ({ modules: [] }),
+      options: {
+        imageGenerator: {
+          model: 'stub-img',
+          generate: async () => ({
+            bytes: new Uint8Array([1, 2, 3]),
+            mimeType: 'image/png',
+            model: 'stub-img',
+          }),
+        },
+      },
+      workspace: {
+        data: async () => {
+          throw new JobWaitError('waiting_permission', 'BACKGROUND_PERMISSION_REQUIRED', 'Reconnect wallet.');
+        },
+      },
+      ...overrides,
+    } as unknown as ChatTurnContext;
+  };
+
+  const ctxFilesPre = makeMediaCtx();
+  const filesToolPre = buildMediaTools(ctxFilesPre).find(t => t.definition.function.name === 'files_save_attachment')!;
+  const resFilesPre = await filesToolPre.execute(
+    { recordId: 'att-1' },
+    { signal: new AbortController().signal, callId: 'f1' },
+  );
+  assert.equal((resFilesPre.result as { status: string }).status, 'waiting_permission');
+  assert.equal(ctxFilesPre.hasNonSaveMutationWait, true);
+
+  const ctxFilesCatch = makeMediaCtx({ getAccessStatus: async () => ({ modules: [FILES_PROTOCOL_URI] }) });
+  const filesToolCatch = buildMediaTools(ctxFilesCatch).find(
+    t => t.definition.function.name === 'files_save_attachment',
+  )!;
+  await filesToolCatch.execute({ recordId: 'att-1' }, { signal: new AbortController().signal, callId: 'f2' });
+  assert.equal(ctxFilesCatch.hasNonSaveMutationWait, true);
+
+  const ctxImgCatch = makeMediaCtx();
+  const imgTool = buildMediaTools(ctxImgCatch).find(t => t.definition.function.name === 'generate_image')!;
+  await imgTool.execute({ prompt: 'A golden dog' }, { signal: new AbortController().signal, callId: 'img1' });
+  assert.equal(ctxImgCatch.hasNonSaveMutationWait, true);
+
+  // 2) Suppressed module_records wait + records_save review on unauthorized Tasks preserves pendingToolWait on explicit update turn.
+  const TASKS = findModule('tasks')!.bundle.definition.module;
+  let tasksAllowed = false;
+  let pass = 0;
+  let pass2Tools: string[] = [];
+  let pass2Updated = false;
+  let existingTaskId = '';
+
+  const env = await createWorkspaceTestEnv({
+    prefix: 'suppressed-update-wait',
+    approveModules: ['tasks'],
+    executeBackgroundData: async (_owner, op: BackgroundDataOperation, opts, fallback) => {
+      const mod = 'module' in op ? op.module : undefined;
+      if (mod === TASKS && !tasksAllowed) {
+        throw new JobWaitError('waiting_permission', 'CAPTURE_MODULE_ACCESS_REQUIRED', 'Allow Tasks.', {
+          permissionRequest: { modules: [TASKS], access: 'read' },
+        });
+      }
+      const res = (await fallback(op, opts)) as BackgroundDataResult;
+      return op.operation === 'status'
+        ? { ...res, modules: res.modules?.filter(uri => tasksAllowed || uri !== TASKS) }
+        : res;
+    },
+    inference: createStubInference({
+      model: 'suppressed-update-model',
+      run: async input => {
+        pass++;
+        const toolNames = (input.tools ?? []).map(t => t.definition.function.name);
+        if (pass === 1) {
+          const readTool = input.tools!.find(t => t.definition.function.name === 'module_records')!;
+          const saveTool = input.tools!.find(t => t.definition.function.name === 'records_save')!;
+          const readRes = await readTool.execute(
+            { module: TASKS, path: 'task' },
+            { signal: input.signal!, callId: 'r-tasks' },
+          );
+          assert.equal((readRes.result as { status: string }).status, 'waiting_permission');
+          await saveTool.execute(
+            { module: TASKS, path: 'task', records: [{ title: 'Buy milk', state: 'todo' }] },
+            { signal: input.signal!, callId: 's-tasks' },
+          );
+          return inferenceResult('Review the new task; I will also mark Pay rent done once Tasks is unlocked.', {
+            model: 'suppressed-update-model',
+            durationMs: 2,
+          });
+        }
+        pass2Tools = toolNames;
+        const updateTool = input.tools!.find(t => t.definition.function.name === 'records_update');
+        assert.ok(
+          updateTool,
+          'records_update must stay available on Pass 2 when module_records wait was suppressed on an update turn',
+        );
+        const updRes = await updateTool.execute(
+          { module: TASKS, path: 'task', updates: [{ recordId: existingTaskId, data: { state: 'done' } }] },
+          { signal: input.signal!, callId: 'u-tasks' },
+        );
+        pass2Updated = (updRes.result as { records?: Array<{ status: string }> }).records?.[0]?.status === 'saved';
+        return inferenceResult('Saved Buy milk and marked Pay rent done.', {
+          model: 'suppressed-update-model',
+          durationMs: 2,
+        });
+      },
+    }),
+  });
+
+  try {
+    const seeded = await env.dwn!.execute({
+      operation: 'commit',
+      module: TASKS,
+      path: 'task',
+      operationId: 'seed-pay-rent',
+      data: { title: 'Pay rent', state: 'todo' },
+    });
+    existingTaskId = seeded.recordId!;
+    env.workspace.start();
+    const job = env.workspace.submit(
+      env.owner,
+      'assistant.turn',
+      {
+        text: "Save a new task 'Buy milk' and mark my existing task 'Pay rent' done",
+        conversationKey: 'suppressed-update-conv-01',
+      },
+      'suppressed-update-1',
+    );
+    await env.untilJob(job.id, 'waiting_review', 20_000);
+    const reviews = (await env.workspace.reviews(env.owner)).filter(r => r.jobId === job.id);
+    assert.equal(reviews.length, 1);
+    tasksAllowed = true;
+    await env.workspace.decideReviews(
+      env.owner,
+      reviews.map(r => ({ reviewId: r.reviewId, verdict: 'approved' as const, data: r.candidate.data })),
+      'suppressed-update-dec',
+    );
+    await env.untilJob(job.id, 'succeeded', 20_000);
+    assert.equal(pass, 2);
+    assert.equal(pass2Tools.includes('records_update'), true);
+    assert.equal(pass2Updated, true);
+    const allTasks = (await env.dwn!.execute({ operation: 'query', module: TASKS, path: 'task' })).records ?? [];
+    assert.equal(allTasks.find(t => t.id === existingTaskId)?.data.state, 'done');
+    assert.ok(allTasks.some(t => t.data.title === 'Buy milk'));
   } finally {
     await env.cleanup();
   }

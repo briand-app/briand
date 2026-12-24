@@ -4,6 +4,9 @@ import type { AddressInfo } from 'node:net';
 import { tmpdir } from 'node:os';
 import { join } from 'node:path';
 import test from 'node:test';
+import { JobWaitError } from './background-job-runner.js';
+import { buildCodeSandboxTools } from './chat/tools/code-sandbox.js';
+import type { ChatTurnContext } from './chat/types.js';
 import { executeCodeLocally, RemoteCodeSandboxRunner } from './code-sandbox.js';
 import { startBuilderServer } from './builder-machine-main.js';
 import { buildRunSystemPrompt } from './inference/prompts.js';
@@ -396,4 +399,66 @@ test('run_code system prompt and safety rules never reference deleted charts/wri
   assert.doesNotMatch(prompt, /charts\.bar|writeChart|generated charts/i);
   assert.match(prompt, /writeFile/);
   assert.doesNotMatch(SAFETY_RULES, /SVG data charts/i);
+});
+
+test('run_code forwards JobWaitError from attachment read and write-attachment via captureToolWait', async () => {
+  const makeCtx = (failOp: 'attachment' | 'write-attachment') => {
+    const knownAttachments = new Map([
+      ['att-csv', { recordId: 'att-csv', filename: 'data.csv', mimeType: 'text/csv', size: 12, sha256: 'abc' }],
+    ]);
+    return {
+      owner: 'did:dht:sandbox-wait-owner',
+      input: { text: 'Analyze data.csv', conversationKey: 'sandbox-wait-conv-01' },
+      state: {},
+      context: { lease: { job: { id: 'job-sb-1' } } },
+      knownAttachments,
+      waits: [] as JobWaitError[],
+      saveWaits: new WeakSet(),
+      hasNonSaveMutationWait: false,
+      noteStep() {},
+      persist() {},
+      options: {
+        codeSandbox: {
+          run: async () => ({
+            ok: true,
+            stdout: '',
+            stderr: '',
+            result: 42,
+            files: [
+              { filename: 'out.json', mimeType: 'application/json', data: Buffer.from('{"x":42}').toString('base64') },
+            ],
+            durationMs: 1,
+          }),
+        },
+      },
+      workspace: {
+        data: async (_owner: string, op: { operation: string }) => {
+          if (op.operation === failOp) {
+            throw new JobWaitError('waiting_permission', 'BACKGROUND_PERMISSION_REQUIRED', 'Renew wallet access.');
+          }
+          return { attachment: { filename: 'data.csv', mimeType: 'text/csv', text: 'a,b\n1,2\n' } };
+        },
+      },
+    } as unknown as ChatTurnContext;
+  };
+
+  const readCtx = makeCtx('attachment');
+  const readTool = buildCodeSandboxTools(readCtx)[0]!;
+  const readRes = await readTool.execute(
+    { code: 'return 1;', attachmentIds: ['att-csv'] },
+    { signal: new AbortController().signal, callId: 'sb-read-wait' },
+  );
+  assert.equal((readRes.result as { status: string }).status, 'waiting_permission');
+  assert.equal(readCtx.waits.length, 1);
+  assert.equal(readCtx.hasNonSaveMutationWait, false);
+
+  const writeCtx = makeCtx('write-attachment');
+  const writeTool = buildCodeSandboxTools(writeCtx)[0]!;
+  const writeRes = await writeTool.execute(
+    { code: 'writeFile("out.json", { x: 42 }); return 42;', attachmentIds: ['att-csv'] },
+    { signal: new AbortController().signal, callId: 'sb-write-wait' },
+  );
+  assert.equal((writeRes.result as { status: string }).status, 'waiting_permission');
+  assert.equal(writeCtx.waits.length, 1);
+  assert.equal(writeCtx.hasNonSaveMutationWait, true);
 });

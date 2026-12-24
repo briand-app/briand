@@ -74,6 +74,12 @@ export interface ChatNotebookWriteEntry {
   result: Record<string, unknown>;
 }
 
+export interface ChatRoutineWriteEntry {
+  action: 'save' | 'delete';
+  routineId?: string;
+  result: Record<string, unknown>;
+}
+
 export interface ChatCheckpoint {
   conversation?: StoredChatRecord;
   userMessage?: StoredChatRecord;
@@ -103,6 +109,8 @@ export interface ChatCheckpoint {
   saves?: Record<string, ChatSaveEntry>;
   /** Completed notebook writes in this turn (exact opHash dedupe). */
   notebookWrites?: Record<string, ChatNotebookWriteEntry>;
+  /** Completed routine writes/deletes in this turn (exact opHash dedupe). */
+  routineWrites?: Record<string, ChatRoutineWriteEntry>;
   postTurnMemoryDone?: boolean;
   recentContext?: Array<{ role: 'user' | 'assistant'; content: string }>;
   passes?: TurnPassTrace[];

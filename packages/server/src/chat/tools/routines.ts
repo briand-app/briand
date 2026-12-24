@@ -1,3 +1,5 @@
+import { createHash } from 'node:crypto';
+import { canonicalJson } from '@briand/shared/record-schema';
 import { ROUTINE_CADENCES, ROUTINE_KINDS, type RoutineCadence, type RoutineKind } from '@briand/shared/routines';
 import { JobExecutionError } from '../../background-job-runner.js';
 import type { InferenceTool } from '../../inference.js';
@@ -104,23 +106,52 @@ function buildRoutineSaveTool(ctx: ChatTurnContext): InferenceTool {
         ...(timeZone ? { timeZone } : {}),
         ...(Array.isArray(args.modules) ? { modules: args.modules as string[] } : {}),
       };
+      const updatePayload = routineId
+        ? {
+            ...baseFields,
+            ...(typeof args.allowWebSearch === 'boolean' ? { allowWebSearch: args.allowWebSearch } : {}),
+            ...(typeof args.stageReviews === 'boolean' ? { stageReviews: args.stageReviews } : {}),
+            ...(typeof args.notifyPush === 'boolean' ? { notifyPush: args.notifyPush } : {}),
+            ...(typeof args.enabled === 'boolean' ? { enabled: args.enabled } : {}),
+          }
+        : undefined;
+      const createPayload = routineId
+        ? undefined
+        : {
+            ...baseFields,
+            allowWebSearch: args.allowWebSearch === true,
+            stageReviews: args.stageReviews === true,
+            notifyPush: args.notifyPush !== false,
+            enabled: args.enabled !== false,
+          };
+      const opHash = createHash('sha256')
+        .update(
+          canonicalJson({ action: 'save', routineId: routineId ?? null, payload: updatePayload ?? createPayload }),
+        )
+        .digest('hex')
+        .slice(0, 24);
+      const exactPrior = ctx.state.routineWrites?.[opHash];
+      if (exactPrior) {
+        return {
+          result: {
+            ...exactPrior.result,
+            status: 'already_saved',
+            message: 'This routine update was already saved earlier in this turn.',
+          },
+        };
+      }
       try {
         const saved = routineId
-          ? ctx.workspace.routines.update(ctx.owner, routineId, {
-              ...baseFields,
-              ...(typeof args.allowWebSearch === 'boolean' ? { allowWebSearch: args.allowWebSearch } : {}),
-              ...(typeof args.stageReviews === 'boolean' ? { stageReviews: args.stageReviews } : {}),
-              ...(typeof args.notifyPush === 'boolean' ? { notifyPush: args.notifyPush } : {}),
-              ...(typeof args.enabled === 'boolean' ? { enabled: args.enabled } : {}),
-            })
-          : ctx.workspace.routines.create(ctx.owner, {
-              ...baseFields,
-              allowWebSearch: args.allowWebSearch === true,
-              stageReviews: args.stageReviews === true,
-              notifyPush: args.notifyPush !== false,
-              enabled: args.enabled !== false,
-            });
-        return { result: { status: routineId ? 'updated' : 'created', routine: saved } };
+          ? ctx.workspace.routines.update(ctx.owner, routineId, updatePayload!)
+          : ctx.workspace.routines.create(ctx.owner, createPayload!);
+        const resultPayload = { status: routineId ? 'updated' : 'created', routine: saved };
+        (ctx.state.routineWrites ??= {})[opHash] = {
+          action: 'save',
+          routineId: saved.id,
+          result: resultPayload,
+        };
+        ctx.persist?.('routine_written');
+        return { result: resultPayload };
       } catch (error) {
         if (error instanceof JobExecutionError) {
           return { result: { status: 'error', code: error.code, message: error.message } };
@@ -148,9 +179,33 @@ function buildRoutineDeleteTool(ctx: ChatTurnContext): InferenceTool {
           },
         };
       }
+      const routineId = String(args.routineId).trim();
+      const opHash = createHash('sha256')
+        .update(canonicalJson({ action: 'delete', routineId }))
+        .digest('hex')
+        .slice(0, 24);
+      const exactPrior = ctx.state.routineWrites?.[opHash];
+      if (exactPrior) {
+        return {
+          result: {
+            ...exactPrior.result,
+            status: 'already_deleted',
+            message: 'This routine was already deleted earlier in this turn.',
+          },
+        };
+      }
       try {
-        const deleted = ctx.workspace.routines.delete(ctx.owner, String(args.routineId).trim());
-        return { result: { status: deleted ? 'deleted' : 'not_found' } };
+        const deleted = ctx.workspace.routines.delete(ctx.owner, routineId);
+        const resultPayload = { status: deleted ? 'deleted' : 'not_found' };
+        if (deleted) {
+          (ctx.state.routineWrites ??= {})[opHash] = {
+            action: 'delete',
+            routineId,
+            result: resultPayload,
+          };
+          ctx.persist?.('routine_written');
+        }
+        return { result: resultPayload };
       } catch (error) {
         if (error instanceof JobExecutionError) {
           return { result: { status: 'error', code: error.code, message: error.message } };

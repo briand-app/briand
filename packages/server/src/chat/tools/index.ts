@@ -19,7 +19,7 @@ export function buildChatTools(
     ...buildRecordReadTools(ctx),
     ...(finishing ? [] : buildRecordWriteTools(ctx)),
     ...buildNotebookTools(ctx, { omitWrite: finishing }),
-    ...buildRoutineTools(ctx).filter(tool => !finishing || tool.definition.function.name === 'routines_list'),
+    ...buildRoutineTools(ctx),
     ...buildAppTools(ctx, { omitAppBuild: options?.omitAppBuild }),
     ...buildCodeSandboxTools(ctx),
     ...buildMediaTools(ctx),

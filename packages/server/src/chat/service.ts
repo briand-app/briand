@@ -28,7 +28,13 @@ import {
   writeUserMessage,
 } from './conversation.js';
 import { combinedWait, parentRecordRequiredResult } from './directory.js';
-import { isSimpleGeneralTurn, needsDeepReasoning, needsLiveWebLookup, validateBackgroundChat } from './intent.js';
+import {
+  isExplicitDeleteRequest,
+  isSimpleGeneralTurn,
+  needsDeepReasoning,
+  needsLiveWebLookup,
+  validateBackgroundChat,
+} from './intent.js';
 import { captureTurnMemories, recallTurnMemories } from './memories.js';
 import { buildResumeContext } from './resume.js';
 import { submitSettledAppBuilds } from './tools/apps.js';
@@ -547,6 +553,7 @@ export class BackgroundChatService {
       input,
       state,
       freshSaved,
+      hasAppContext: loaded.hasHistoryAppBuilds,
     });
     const hasSettledOrQueuedBuild =
       (state.queuedApps ?? []).some(item => item.kind !== 'apps.publish') || Boolean(state.appBuildOutcomes?.length);
@@ -559,9 +566,11 @@ export class BackgroundChatService {
         !needsLiveWebLookup(input.text) &&
         !needsDeepReasoning(input.text));
 
+    const hasExplicitMutatingLookup = isExplicitUpdateRequest(input.text) || isExplicitDeleteRequest(input.text);
     const hasPendingToolWait = (wait: JobWaitError) =>
-      (turnCtx.waits.some(w => !turnCtx.saveWaits.has(w)) && wait.status !== 'waiting_review') ||
-      turnCtx.hasNonSaveMutationWait;
+      turnCtx.hasNonSaveMutationWait ||
+      (turnCtx.waits.some(w => !turnCtx.saveWaits.has(w)) &&
+        (wait.status !== 'waiting_review' || hasExplicitMutatingLookup));
 
     const answer = await inference
       .run({

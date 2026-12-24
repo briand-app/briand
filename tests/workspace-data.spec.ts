@@ -395,3 +395,73 @@ test('in-memory Search filters loaded memories and conversations without trace s
   await expect(page).toHaveURL(/message=msg-bike-detail/);
   await expect(page.getByText('Remember to pack the titanium tire levers for Marin headlands.')).toBeVisible();
 });
+
+test('Search keeps newest duplicate logicalId, tolerates non-string content, recovers on Retry, and refreshes on conversations-updated', async ({
+  page,
+}) => {
+  const mock = await mockWorkspace(page);
+  mock.records.conversation.push({
+    id: 'conv-dedup',
+    title: 'Trip plan',
+    createdAt: date,
+    updatedAt: date,
+  });
+  mock.records.message.push(
+    {
+      id: 'msg-bad-content',
+      conversationId: 'conv-dedup',
+      role: 'user',
+      content: { unexpected: true },
+      createdAt: '2026-11-15T00:05:00Z',
+    },
+    {
+      id: 'msg-older-copy',
+      logicalId: 'logical-trip-note',
+      conversationId: 'conv-dedup',
+      role: 'user',
+      content: 'Outdated itinerary draft alpha-old',
+      createdAt: '2026-11-15T00:01:00Z',
+    },
+    {
+      id: 'msg-newer-copy',
+      logicalId: 'logical-trip-note',
+      conversationId: 'conv-dedup',
+      role: 'user',
+      content: 'Updated itinerary beta-newest',
+      createdAt: '2026-11-15T00:02:00Z',
+    },
+  );
+
+  let failMessageList = true;
+  await page.route('**/__dwn-test/records/message', async route => {
+    if (route.request().method() === 'GET' && failMessageList) {
+      return route.fulfill({ status: 500, json: { error: 'DWN temporarily unreachable' } });
+    }
+    await route.fallback();
+  });
+
+  await page.goto('/?view=search');
+  const alert = page.getByRole('alert');
+  await expect(alert).toContainText('Couldn’t load conversation messages');
+  failMessageList = false;
+  await alert.getByRole('button', { name: 'Retry', exact: true }).click();
+  await expect(alert).toHaveCount(0);
+
+  const searchInput = page.getByRole('searchbox', { name: 'Search', exact: true });
+  await searchInput.fill('beta-newest');
+  await expect(page.locator('.search-results')).toContainText('Updated itinerary beta-newest');
+  await searchInput.fill('alpha-old');
+  await expect(page.locator('.search-results')).toContainText('No matches');
+
+  // Re-fetch when enbox:conversations-updated fires while Search stays open.
+  mock.records.message.push({
+    id: 'msg-fresh-import',
+    conversationId: 'conv-dedup',
+    role: 'assistant',
+    content: 'Imported packing checklist gamma-live',
+    createdAt: '2026-11-15T00:09:00Z',
+  });
+  await page.evaluate(() => window.dispatchEvent(new CustomEvent('enbox:conversations-updated')));
+  await searchInput.fill('gamma-live');
+  await expect(page.locator('.search-results')).toContainText('Imported packing checklist gamma-live');
+});

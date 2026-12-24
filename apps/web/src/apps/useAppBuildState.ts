@@ -116,12 +116,6 @@ export function useAppBuildState({
   const result = isRecord(build?.result) ? build.result : undefined;
   const app = isRecord(result?.app) ? result.app : undefined;
   const appId = typeof app?.appId === 'string' ? app.appId : undefined;
-  const version = typeof result?.versionId === 'string' ? result.versionId : undefined;
-  const name = typeof app?.name === 'string' ? app.name : build?.progress?.appName || 'Your app';
-  const moduleLabels = build?.progress?.moduleLabels;
-  const description = typeof app?.description === 'string' ? app.description.trim() : '';
-  const editableApp =
-    app && isRecord(app.manifest) && Array.isArray(app.manifest.bindings) ? (app as unknown as PersonalApp) : undefined;
   const publication =
     build?.kind === 'apps.publish'
       ? build
@@ -130,6 +124,16 @@ export function useAppBuildState({
         submitted);
   const publicationResult = isRecord(publication?.result) ? publication.result : undefined;
   const deployment = isRecord(publicationResult?.publication) ? publicationResult.publication : undefined;
+  const str = (record: Record<string, unknown> | undefined, key: string) =>
+    typeof record?.[key] === 'string' && record[key] ? (record[key] as string) : undefined;
+  const version =
+    str(result, 'versionId') ??
+    str(deployment, 'versionId') ??
+    str(app, 'publishedVersion') ??
+    str(app, 'currentVersion');
+  const name = typeof app?.name === 'string' ? app.name : build?.progress?.appName || 'Your app';
+  const moduleLabels = build?.progress?.moduleLabels;
+  const description = typeof app?.description === 'string' ? app.description.trim() : '';
   const jobUrl =
     publication?.status === 'succeeded' && typeof deployment?.url === 'string' && deployment.url.startsWith('https://')
       ? deployment.url
@@ -147,6 +151,11 @@ export function useAppBuildState({
     setVerifiedAppKey(undefined);
   }, [owner, appId]);
   const liveAppRecord = appId ? sharedApps.apps.find(item => item.appId === appId) : undefined;
+  const editableApp =
+    liveAppRecord ??
+    (app && isRecord(app.manifest) && Array.isArray(app.manifest.bindings)
+      ? (app as unknown as PersonalApp)
+      : undefined);
   const appsStateConfirmed = sharedApps.loaded && !sharedApps.accessRequired && !sharedApps.error;
   useEffect(() => {
     if (!appId || !appKey || !appsStateConfirmed) return;

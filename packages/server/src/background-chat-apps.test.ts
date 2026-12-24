@@ -4,6 +4,8 @@ import type { BackgroundDataOperation } from '@briand/shared/background-data';
 import { findModule } from '@briand/shared/module-directory';
 import { BRIAND_PROTOCOL_URI } from '@briand/shared/briand-protocol';
 import { JobWaitError } from './background-job-runner.js';
+import { requestedAppChange } from './chat/index.js';
+import { buildResumeContext } from './chat/resume.js';
 import { requiresSaveBeforeBuild } from './chat/tools/apps.js';
 import { InferenceError } from './inference.js';
 import { CANONICAL_STOCKS_PROTOCOL_URI } from './test-support/background-dwn-harness.js';
@@ -408,13 +410,13 @@ test('Phase 1 save-to-build handoff: survives approval, duplicates, timeout-with
     );
     assert.equal(
       observedResumes[0].toolNames.includes('routine_save'),
-      false,
-      'Pass 2 finishing pass omits routine_save',
+      true,
+      'Pass 2 finishing pass keeps routine_save (deduped via state.routineWrites)',
     );
     assert.equal(
       observedResumes[0].toolNames.includes('routine_delete'),
-      false,
-      'Pass 2 finishing pass omits routine_delete',
+      true,
+      'Pass 2 finishing pass keeps routine_delete (deduped via state.routineWrites)',
     );
     assert.equal(
       observedResumes[0].toolNames.includes('routines_list'),
@@ -568,6 +570,14 @@ test('app_build queues UI-feature revisions ("Add a pie chart.") and new-app fea
     'Add sorting by date.',
     'Add a countdown timer.',
     'Add a dark mode toggle to my Events app.',
+    'Add a pie chart to my expenses',
+    'Add a search bar to my bookmarks',
+    'Add a calendar grid to my events',
+    'Add a map view to my places',
+    'Add a weekly view to my calendar',
+    'Update my budget app and create an expense breakdown',
+    'Create a task filter for my app',
+    'Update my budget app and remember my last selected filter',
   ]) {
     assert.equal(requiresSaveBeforeBuild(text, true), false, `revision should not require save: ${text}`);
   }
@@ -576,13 +586,59 @@ test('app_build queues UI-feature revisions ("Add a pie chart.") and new-app fea
     'Save these events and add a pie chart.',
     'Log $40 for lunch and add a pie chart.',
     'Bookmark https://example.com and update the app.',
+    'Save my lunch $15 expense and update my budget app',
+    'Log my 5k run and update my running dashboard',
+    'Add a new expense for lunch $15 and update my budget app',
+    'Add AAPL and NVDA and update the stock tracker',
+    'First save this lasagna recipe and update my recipe app',
+    "Let's save this lasagna recipe and update my recipe app",
   ]) {
     assert.equal(requiresSaveBeforeBuild(text, true), true, `revision with data save should require save: ${text}`);
+    assert.equal(
+      requestedAppChange(text, true, true),
+      true,
+      `compound revision should match requestedAppChange: ${text}`,
+    );
+  }
+  for (const text of [
+    'Save my lunch $15 expense and update my budget app',
+    'Log my 5k run and update my running dashboard',
+    'Bookmark https://example.com and update the app.',
+    'Add a new expense for lunch $15 and update my budget app',
+    'Add AAPL to my watchlist and update the dashboard.',
+  ]) {
+    assert.equal(
+      requestedAppChange(text, false, false),
+      true,
+      `explicit app target noun with revision verb should match requestedAppChange even with revising=false: ${text}`,
+    );
+  }
+  for (const text of [
+    'Save these events and add a pie chart.',
+    'Log $40 for lunch and add a pie chart.',
+    'Save my lunch $15 expense and update my budget app',
+    'Save these events and show a summary chart',
+    'Style the header blue',
+  ]) {
+    assert.equal(requestedAppChange(text, true, false), true, `revising=true per-clause match: ${text}`);
+  }
+  for (const text of [
+    'Save these events without updating the app.',
+    'Save my lunch $15 expense.',
+    'Log my 5k run and update my calendar.',
+  ]) {
+    assert.equal(
+      requestedAppChange(text, false, true),
+      false,
+      `non-app turn should not match requestedAppChange: ${text}`,
+    );
   }
   for (const text of [
     'Build a task dashboard and add a progress bar.',
     'Create a budget tracker and track spending by category.',
     'Build a dashboard for my existing events and add a map.',
+    'Add a pie chart to my expenses',
+    'Create a task filter for my app',
   ]) {
     assert.equal(requiresSaveBeforeBuild(text, false), false, `new app UI clause should not require save: ${text}`);
   }
@@ -591,9 +647,52 @@ test('app_build queues UI-feature revisions ("Add a pie chart.") and new-app fea
     'Add a conference to my calendar and build a dashboard.',
     'Build a dashboard and add a map to my bookmarks.',
     'Track these stocks: AAPL, GOOG and build a watchlist app.',
+    'Add a new expense for lunch $15 and build a budget tracker',
+    'Add AAPL and NVDA and build a stock tracker',
+    'First save this lasagna recipe and build a recipe app',
+    "Let's save this lasagna recipe and build a recipe app",
+    'We should save this lasagna recipe and build a recipe app',
   ]) {
     assert.equal(requiresSaveBeforeBuild(text, false), true, `new app with explicit save should require save: ${text}`);
   }
+
+  // Verify buildResumeContext passes hasAppContext revision detection so Pass 2 reminds the model to revise.
+  const resumeWithAppCtx = buildResumeContext({
+    workspace: { coordinator: { jobs: { get: () => undefined } } } as never,
+    owner: 'did:dht:test',
+    input: { text: 'Save these events and add a pie chart.', conversationKey: 'resume-rev-ctx-01' },
+    state: {
+      resumedFromWait: true,
+      saves: {
+        k1: {
+          input: { source: 'site', sourceId: 's1', text: '' },
+          outcome: { result: { records: [{ status: 'saved' }] } },
+        },
+      },
+    },
+    freshSaved: [{ status: 'saved' }],
+    hasAppContext: true,
+  });
+  assert.equal(resumeWithAppCtx.finishing, true);
+  assert.match(resumeWithAppCtx.resumeContext?.settlementSummary ?? '', /Call app_build now/i);
+
+  const resumeExplicitTarget = buildResumeContext({
+    workspace: { coordinator: { jobs: { get: () => undefined } } } as never,
+    owner: 'did:dht:test',
+    input: { text: 'Save my lunch $15 expense and update my budget app', conversationKey: 'resume-rev-ctx-02' },
+    state: {
+      resumedFromWait: true,
+      saves: {
+        k1: {
+          input: { source: 'site', sourceId: 's1', text: '' },
+          outcome: { result: { records: [{ status: 'saved' }] } },
+        },
+      },
+    },
+    freshSaved: [{ status: 'saved' }],
+    hasAppContext: false,
+  });
+  assert.match(resumeExplicitTarget.resumeContext?.settlementSummary ?? '', /Call app_build now/i);
 
   const EVENTS = findModule('events')!.bundle.definition.module;
   const TASKS = findModule('tasks')!.bundle.definition.module;

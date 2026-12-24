@@ -161,7 +161,9 @@ function buildGenerateImageTool(ctx: ChatTurnContext): InferenceTool {
         );
       } catch (error) {
         ctx.noteStep(`image-${genIndex}`, 'Waiting for wallet access', 'failed', 'answering');
-        return captureToolWait(ctx, error, 'Briand needs wallet access to save the generated image.');
+        return captureToolWait(ctx, error, 'Briand needs wallet access to save the generated image.', {
+          mutation: true,
+        });
       }
       if (!written.attachmentRef) {
         ctx.noteStep(`image-${genIndex}`, 'Image save unconfirmed', 'failed', 'answering');
@@ -386,6 +388,7 @@ function buildFilesSaveAttachmentTool(ctx: ChatTurnContext): InferenceTool {
       try {
         const accessNow = await ctx.getAccessStatus();
         if (!accessNow.modules?.includes(FILES_PROTOCOL_URI)) {
+          ctx.hasNonSaveMutationWait = true;
           const wait = new JobWaitError(
             'waiting_permission',
             'CAPTURE_MODULE_ACCESS_REQUIRED',
@@ -431,7 +434,9 @@ function buildFilesSaveAttachmentTool(ctx: ChatTurnContext): InferenceTool {
           },
         };
       } catch (error) {
-        return captureToolWait(ctx, error, 'Briand will save this file after wallet approval for Files.');
+        return captureToolWait(ctx, error, 'Briand will save this file after wallet approval for Files.', {
+          mutation: true,
+        });
       }
     },
   );
