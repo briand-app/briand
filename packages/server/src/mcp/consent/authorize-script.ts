@@ -14,6 +14,8 @@ export function renderOAuthAuthorizeScript(params: {
   requestedScopes: readonly string[];
   isUpgrade: boolean;
   approved: boolean;
+  scopesEdited?: boolean;
+  memoryScopesEdited?: boolean;
   consentCsrf?: string;
 }): string {
   return `<script nonce="${params.safeNonce}">
@@ -56,7 +58,8 @@ export function renderOAuthAuthorizeScript(params: {
       var presetBtns = document.querySelectorAll('.preset-btn');
       var ready = ${params.approved ? 'true' : 'false'};
       var upgradePrefilled = ${params.isUpgrade ? 'true' : 'false'};
-      var consentEdited = false;
+      var scopesEdited = ${params.scopesEdited ? 'true' : 'false'};
+      var memoryScopesEdited = ${params.memoryScopesEdited ? 'true' : 'false'};
       var submitted = false;
       var popupWin = null, popupHelloTimer = null, popupClosedTimer = null, popupGraceTimer = null;
       var popupLoaded = false, popupSettled = false, popupMsgHandler = null, popupSessionId = 0;
@@ -203,7 +206,7 @@ ${buildAuthorizePopupScriptBlock()}
               stopPoll();
               cleanupPopup(false);
               setStage('verified');
-              if (data.is_upgrade && Array.isArray(data.prefill_scopes) && !upgradePrefilled && !consentEdited) {
+              if (data.is_upgrade && Array.isArray(data.prefill_scopes) && !upgradePrefilled && !scopesEdited && !memoryScopesEdited) {
                 if (applyUpgradePrefill(data.prefill_scopes, data.existing_memory_scopes)) {
                   if (advancedEl) advancedEl.open = true;
                   if (verifiedText) verifiedText.textContent = 'Review the updated permissions above, then continue to ' + appName + '.';

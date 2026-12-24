@@ -268,6 +268,13 @@ function registerAuthorizeVerifyRoute(oauthRouter: Router, deps: OAuthBrowserAut
         const existingScopes = callbackVerified.existingConnector?.grantedScopes ?? [];
         const existingMemoryScopes = callbackVerified.existingConnector?.allowedMemoryScopes ?? [];
         const prefillScopes = buildUpgradePrefillScopes(existingScopes, callbackVerified.binding.requestedScopes);
+        const scopesEdited = body.scopes_edited === '1' || body.scopes_edited === true;
+        const memoryScopesEdited = body.memory_scopes_edited === '1' || body.memory_scopes_edited === true;
+        const selectedScopes = scopesEdited && rawApprovedScopes !== undefined ? rawApprovedScopes : prefillScopes;
+        const selectedMemoryScopes =
+          memoryScopesEdited && rawMemoryScopes !== undefined
+            ? (rawMemoryScopes as ConnectorMemoryScope[])
+            : existingMemoryScopes;
         oauthIssuer.walletTransactions.markUpgradeConfirmationPending({
           transactionId: txId,
           expectedOAuthBinding: callbackVerified.binding,
@@ -286,9 +293,9 @@ function registerAuthorizeVerifyRoute(oauthRouter: Router, deps: OAuthBrowserAut
               ...(consentCsrf ? { consentCsrf } : {}),
               existingScopes,
               requestedScopes: callbackVerified.binding.requestedScopes,
-              selectedScopes: prefillScopes,
+              selectedScopes,
               existingMemoryScopes,
-              selectedMemoryScopes: existingMemoryScopes,
+              selectedMemoryScopes,
             }),
           );
       }

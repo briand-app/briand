@@ -1012,3 +1012,280 @@ test('Batch 1 Fix 1: production OAuth blocks format=json, cross-origin/missing-c
     rmSync(dir, { recursive: true, force: true });
   }
 });
+
+test('two-step OAuth upgrade preserves explicit scope-only, memory-category-only, and combined edits separately', async () => {
+  const dir = mkdtempSync(join(tmpdir(), 'briand-oauth-edit-upgrade-'));
+  const dbPath = join(dir, 'oauth.sqlite');
+  const h = await PlatformAgentTestHarness.setup({
+    agentClass: EnboxUserAgent,
+    agentStores: 'memory',
+    testDataLocation: join(dir, 'agent'),
+  });
+  await h.createAgentDid({ publish: false });
+  h.agent.rpc = createInProcessDwnRpc(h);
+  const alice = await h.createIdentity({ name: 'Alice', publish: false, testDwnUrls: ['https://dwn.example.test'] });
+  const aliceEnbox = new Enbox({ agent: h.agent, connectedDid: alice.did.uri });
+  await aliceEnbox.using(BriandProtocol).configure();
+  const oauthIssuer = new OAuthIssuer({
+    dbPath,
+    masterKey: TEST_MASTER_KEY,
+    didResolver: { resolve: (did, opts) => h.agent.did.resolve(did, opts as never) },
+    defaultDwnEndpoints: ['https://dwn.example.test'],
+  });
+  const app = createApp({
+    origin: 'http://127.0.0.1:5173',
+    auth: new InferenceAuth({
+      managementVerifier: async () => true,
+      audience: ['http://127.0.0.1:5173'],
+      secure: false,
+    }),
+    oauthIssuer,
+    inference: createMcpFixtureInference(),
+  });
+  const started = await startHttpServer(app);
+  const { baseUrl } = started;
+
+  try {
+    const client = oauthIssuer.connectController.registerDcrClient({
+      client_name: 'Edited Upgrade Client',
+      redirect_uris: ['http://127.0.0.1:9999/callback'],
+    });
+    const challenge = computeS256CodeChallenge(randomBytes(32).toString('base64url'));
+
+    const seedConnector = (grantedScopes: string[], allowedMemoryScopes: ('fact' | 'preference' | 'decision')[]) =>
+      oauthIssuer.connectController.upsertConnectorEntry({
+        ownerDid: alice.did.uri,
+        clientId: client.clientId,
+        displayName: client.displayName,
+        mode: 'upgrade',
+        explicitMemoryScopes: true,
+        allowedProtocols: [BRIAND_PROTOCOL_URI],
+        allowedMemoryScopes,
+        grantedScopes,
+      });
+
+    const startUpgrade = async (scope: string) => {
+      const r = await fetch(
+        `${baseUrl}/oauth/authorize?response_type=code&client_id=${encodeURIComponent(client.clientId)}&redirect_uri=${encodeURIComponent('http://127.0.0.1:9999/callback')}&code_challenge=${challenge}&code_challenge_method=S256&resource=${encodeURIComponent(`${baseUrl}/mcp`)}&scope=${encodeURIComponent(scope)}`,
+        { headers: { Accept: 'text/html' } },
+      );
+      assert.equal(r.status, 200);
+      const html = await r.text();
+      return { ...parseAuthorizePageHtml(r, html), html };
+    };
+
+    const postVerify = (
+      tx: { txId: string; cookie: string; consentCsrf: string },
+      fields: Record<string, string | string[]>,
+    ) => {
+      const form = new URLSearchParams();
+      form.set('consent_csrf', tx.consentCsrf);
+      for (const [k, v] of Object.entries(fields)) {
+        if (Array.isArray(v)) for (const item of v) form.append(k, item);
+        else form.set(k, v);
+      }
+      return fetch(`${baseUrl}/oauth/authorize/${tx.txId}/verify`, {
+        method: 'POST',
+        headers: {
+          'Content-Type': 'application/x-www-form-urlencoded',
+          Accept: 'text/html',
+          Cookie: tx.cookie,
+          Origin: baseUrl,
+        },
+        body: form.toString(),
+        redirect: 'manual',
+      });
+    };
+
+    const checkedValues = (html: string, name: string) =>
+      [...html.matchAll(new RegExp(`name="${name}" value="([^"]+)"\\s+checked`, 'g'))].map(m => m[1]).sort();
+
+    // (a) Scope-only edit: scopes_edited=1, memory_scopes_edited=0 keeps existing memory categories and applies scope edit
+    const seededA = await seedConnector(['memory:read', 'module:read'], ['fact', 'preference']);
+    const txA = await startUpgrade('memory:read memory:propose apps:manage');
+    // Retry before wallet approval preserves scopes_edited=1 / memory_scopes_edited=0
+    const retryA = await postVerify(txA, {
+      consent_submitted: '1',
+      consent_mode: 'initial',
+      scopes_edited: '1',
+      memory_scopes_edited: '0',
+      approved_scopes: ['memory:read'],
+      allowed_memory_scopes: ['fact', 'preference', 'decision', 'constraint'],
+    });
+    assert.equal(retryA.status, 409);
+    const retryAHtml = await retryA.text();
+    assert.match(retryAHtml, /name="scopes_edited" value="1"/);
+    assert.match(retryAHtml, /name="memory_scopes_edited" value="0"/);
+
+    await approveWalletConnectRelay(txA.walletUri, h, alice.did.uri);
+    const step2A = await postVerify(txA, {
+      consent_submitted: '1',
+      consent_mode: 'initial',
+      scopes_edited: '1',
+      memory_scopes_edited: '0',
+      approved_scopes: ['memory:read'],
+      allowed_memory_scopes: ['fact', 'preference', 'decision', 'constraint'],
+    });
+    assert.equal(step2A.status, 200);
+    const step2AHtml = await step2A.text();
+    assert.deepEqual(checkedValues(step2AHtml, 'approved_scopes'), ['memory:read']);
+    assert.deepEqual(checkedValues(step2AHtml, 'allowed_memory_scopes'), ['fact', 'preference']);
+    assert.match(step2AHtml, /Removing/);
+    assert.match(step2AHtml, /- Read approved collections/);
+    assert.doesNotMatch(step2AHtml, /- Memory:/);
+    assert.doesNotMatch(step2AHtml, /No new permissions requested/);
+    const declineA = await postVerify(txA, { decision: 'decline' });
+    assert.equal(declineA.status, 200);
+    const afterDeclineA = oauthIssuer.connectController.getConnectorByClient(alice.did.uri, client.clientId)!;
+    assert.equal(afterDeclineA.grantGeneration, seededA.grantGeneration);
+    assert.deepEqual(afterDeclineA.grantedScopes?.sort(), ['memory:read', 'module:read']);
+    assert.deepEqual(afterDeclineA.allowedMemoryScopes, ['fact', 'preference']);
+
+    const txA2 = await startUpgrade('memory:read memory:propose apps:manage');
+    await approveWalletConnectRelay(txA2.walletUri, h, alice.did.uri);
+    const step2A2 = await postVerify(txA2, {
+      consent_submitted: '1',
+      consent_mode: 'initial',
+      scopes_edited: '1',
+      memory_scopes_edited: '0',
+      approved_scopes: ['memory:read'],
+      allowed_memory_scopes: ['fact', 'preference', 'decision', 'constraint'],
+    });
+    assert.equal(step2A2.status, 200);
+    const step2A2Html = await step2A2.text();
+    const contA2 = await postVerify(txA2, {
+      consent_submitted: '1',
+      decision: 'continue',
+      approved_scopes: checkedValues(step2A2Html, 'approved_scopes'),
+      allowed_memory_scopes: checkedValues(step2A2Html, 'allowed_memory_scopes'),
+    });
+    assert.equal(contA2.status, 303);
+    const afterContA2 = oauthIssuer.connectController.getConnectorByClient(alice.did.uri, client.clientId)!;
+    assert.deepEqual(afterContA2.grantedScopes, ['memory:read']);
+    assert.deepEqual(afterContA2.allowedMemoryScopes, ['fact', 'preference']);
+
+    // (b1) Memory-category-only edit (keeping one): scopes_edited=0, memory_scopes_edited=1 keeps upgrade prefill scopes and narrows memory categories
+    await seedConnector(['memory:read', 'module:read'], ['fact', 'preference']);
+    const txB1 = await startUpgrade('memory:read memory:propose');
+    await approveWalletConnectRelay(txB1.walletUri, h, alice.did.uri);
+    const step2B1 = await postVerify(txB1, {
+      consent_submitted: '1',
+      consent_mode: 'initial',
+      scopes_edited: '0',
+      memory_scopes_edited: '1',
+      approved_scopes: [
+        'memory:read',
+        'memory:propose',
+        'module:read',
+        'module:prepare',
+        'apps:manage',
+        'offline_access',
+      ],
+      allowed_memory_scopes: ['fact'],
+    });
+    assert.equal(step2B1.status, 200);
+    const step2B1Html = await step2B1.text();
+    assert.deepEqual(checkedValues(step2B1Html, 'approved_scopes'), ['memory:propose', 'memory:read', 'module:read']);
+    assert.deepEqual(checkedValues(step2B1Html, 'allowed_memory_scopes'), ['fact']);
+    assert.match(step2B1Html, /Adding/);
+    assert.match(step2B1Html, /\+ Suggest new memories for review/);
+    assert.match(step2B1Html, /Removing/);
+    assert.match(step2B1Html, /- Memory: Preferences/);
+    const contB1 = await postVerify(txB1, {
+      consent_submitted: '1',
+      decision: 'continue',
+      approved_scopes: checkedValues(step2B1Html, 'approved_scopes'),
+      allowed_memory_scopes: checkedValues(step2B1Html, 'allowed_memory_scopes'),
+    });
+    assert.equal(contB1.status, 303);
+    const afterB1 = oauthIssuer.connectController.getConnectorByClient(alice.did.uri, client.clientId)!;
+    assert.deepEqual(afterB1.grantedScopes?.sort(), ['memory:propose', 'memory:read', 'module:read']);
+    assert.deepEqual(afterB1.allowedMemoryScopes, ['fact']);
+
+    // (b2) Memory-category-only edit unchecking ALL memory categories on non-memory scopes
+    await seedConnector(['module:read'], ['fact', 'preference']);
+    const txB2 = await startUpgrade('module:prepare');
+    await approveWalletConnectRelay(txB2.walletUri, h, alice.did.uri);
+    const step2B2 = await postVerify(txB2, {
+      consent_submitted: '1',
+      consent_mode: 'initial',
+      scopes_edited: '0',
+      memory_scopes_edited: '1',
+      approved_scopes: ['memory:read', 'module:read'],
+    });
+    assert.equal(step2B2.status, 200);
+    const step2B2Html = await step2B2.text();
+    assert.deepEqual(checkedValues(step2B2Html, 'approved_scopes'), ['module:prepare', 'module:read']);
+    assert.deepEqual(checkedValues(step2B2Html, 'allowed_memory_scopes'), []);
+    assert.match(step2B2Html, /Removing/);
+    assert.match(step2B2Html, /- Memory: Facts &amp; profile/);
+    assert.match(step2B2Html, /- Memory: Preferences/);
+    const contB2 = await postVerify(txB2, {
+      consent_submitted: '1',
+      decision: 'continue',
+      approved_scopes: checkedValues(step2B2Html, 'approved_scopes'),
+    });
+    assert.equal(contB2.status, 303);
+    const afterB2 = oauthIssuer.connectController.getConnectorByClient(alice.did.uri, client.clientId)!;
+    assert.deepEqual(afterB2.grantedScopes?.sort(), ['module:prepare', 'module:read']);
+    assert.deepEqual(afterB2.allowedMemoryScopes, []);
+
+    // (c) Combined scope + memory-category edit (review's memory:read + fact scenario)
+    const seededC = await seedConnector(['memory:read', 'module:read'], ['fact', 'preference']);
+    const txCDecline = await startUpgrade('memory:read memory:propose apps:manage');
+    await approveWalletConnectRelay(txCDecline.walletUri, h, alice.did.uri);
+    const step2CD = await postVerify(txCDecline, {
+      consent_submitted: '1',
+      consent_mode: 'initial',
+      scopes_edited: '1',
+      memory_scopes_edited: '1',
+      approved_scopes: ['memory:read'],
+      allowed_memory_scopes: ['fact'],
+    });
+    assert.equal(step2CD.status, 200);
+    const step2CDHtml = await step2CD.text();
+    assert.deepEqual(checkedValues(step2CDHtml, 'approved_scopes'), ['memory:read']);
+    assert.deepEqual(checkedValues(step2CDHtml, 'allowed_memory_scopes'), ['fact']);
+    assert.match(step2CDHtml, /Removing/);
+    assert.match(step2CDHtml, /- Read approved collections/);
+    assert.match(step2CDHtml, /- Memory: Preferences/);
+    assert.doesNotMatch(step2CDHtml, /No new permissions requested/);
+    const declineC = await postVerify(txCDecline, { decision: 'decline' });
+    assert.equal(declineC.status, 200);
+    const afterDeclineC = oauthIssuer.connectController.getConnectorByClient(alice.did.uri, client.clientId)!;
+    assert.equal(afterDeclineC.grantGeneration, seededC.grantGeneration);
+    assert.deepEqual(afterDeclineC.grantedScopes?.sort(), ['memory:read', 'module:read']);
+    assert.deepEqual(afterDeclineC.allowedMemoryScopes, ['fact', 'preference']);
+
+    const txCContinue = await startUpgrade('memory:read memory:propose apps:manage');
+    await approveWalletConnectRelay(txCContinue.walletUri, h, alice.did.uri);
+    const step2CC = await postVerify(txCContinue, {
+      consent_submitted: '1',
+      consent_mode: 'initial',
+      scopes_edited: '1',
+      memory_scopes_edited: '1',
+      approved_scopes: ['memory:read'],
+      allowed_memory_scopes: ['fact'],
+    });
+    assert.equal(step2CC.status, 200);
+    const step2CCHtml = await step2CC.text();
+    const contC = await postVerify(txCContinue, {
+      consent_submitted: '1',
+      decision: 'continue',
+      approved_scopes: checkedValues(step2CCHtml, 'approved_scopes'),
+      allowed_memory_scopes: checkedValues(step2CCHtml, 'allowed_memory_scopes'),
+    });
+    assert.equal(contC.status, 303);
+    const afterContC = oauthIssuer.connectController.getConnectorByClient(alice.did.uri, client.clientId)!;
+    assert.deepEqual(afterContC.grantedScopes, ['memory:read']);
+    assert.deepEqual(afterContC.allowedMemoryScopes, ['fact']);
+  } finally {
+    started.server.closeAllConnections();
+    await started.close();
+    oauthIssuer.close();
+    aliceEnbox.close();
+    await (h.agent as EnboxUserAgent).shutdown({ syncStopTimeoutMs: 250 });
+    await h.closeStorage();
+    rmSync(dir, { recursive: true, force: true });
+  }
+});

@@ -128,11 +128,12 @@ export class UsageLedger {
         provider TEXT NOT NULL DEFAULT 'openrouter', streaming INTEGER NOT NULL, started_at TEXT NOT NULL,
         received_at TEXT, finished_at TEXT,
         status TEXT NOT NULL CHECK(status IN('pending','completed','failed','cancelled','unknown')),
-        generation_id TEXT, cost_micros INTEGER, input_tokens INTEGER, output_tokens INTEGER, http_status INTEGER
+        generation_id TEXT, duplicate_of TEXT, cost_micros INTEGER, input_tokens INTEGER, output_tokens INTEGER,
+        http_status INTEGER, reconcile_attempts INTEGER NOT NULL DEFAULT 0, reconcile_next_at INTEGER NOT NULL DEFAULT 0
       ) STRICT;
       CREATE INDEX IF NOT EXISTS usage_generation ON usage_attempts(provider, generation_id) WHERE generation_id IS NOT NULL;
       CREATE INDEX IF NOT EXISTS usage_account_date ON usage_attempts(account_id, started_at, seq);
-      CREATE INDEX IF NOT EXISTS usage_cost_pending ON usage_attempts(status, cost_micros) WHERE generation_id IS NOT NULL AND cost_micros IS NULL;
+      CREATE INDEX IF NOT EXISTS usage_cost_pending ON usage_attempts(reconcile_attempts, reconcile_next_at, seq) WHERE generation_id IS NOT NULL AND cost_micros IS NULL AND duplicate_of IS NULL;
       PRAGMA user_version=2;
     `);
     this.db.prepare(`UPDATE usage_attempts SET status='unknown' WHERE status='pending'`).run();
@@ -201,38 +202,67 @@ export class UsageLedger {
     }
     const generation =
       update.generationId === undefined ? row.generation_id : bounded(update.generationId, 'generation', 256);
-    if (
-      generation &&
-      this.db
-        .prepare(
-          `SELECT 1 FROM usage_attempts WHERE provider='openrouter' AND generation_id=? AND account_id<>? LIMIT 1`,
-        )
-        .get(generation, row.account_id)
-    ) {
+    const existingOwner = generation
+      ? (this.db
+          .prepare(
+            `SELECT * FROM usage_attempts WHERE provider='openrouter' AND generation_id=? AND id<>? AND duplicate_of IS NULL ORDER BY seq ASC LIMIT 1`,
+          )
+          .get(generation, row.id) as DbRow | undefined)
+      : undefined;
+    if (existingOwner && existingOwner.account_id !== row.account_id) {
       throw new Error('Provider generation attribution conflicts with another account.');
     }
     const rawUsage = update.usage && typeof update.usage === 'object' ? update.usage : undefined;
-    const inputTokens =
+    const incomingModel = update.actualModel === undefined ? null : bounded(update.actualModel, 'actual model');
+    const incomingInput =
       update.inputTokens !== undefined
         ? count(update.inputTokens)
-        : (count(rawUsage?.prompt_tokens) ?? count(rawUsage?.input_tokens) ?? row.input_tokens);
-    const outputTokens =
+        : (count(rawUsage?.prompt_tokens) ?? count(rawUsage?.input_tokens));
+    const incomingOutput =
       update.outputTokens !== undefined
         ? count(update.outputTokens)
-        : (count(rawUsage?.completion_tokens) ?? count(rawUsage?.output_tokens) ?? row.output_tokens);
-    const costMicros = resolveCostMicros(update, rawUsage?.cost, row.cost_micros);
+        : (count(rawUsage?.completion_tokens) ?? count(rawUsage?.output_tokens));
+    const incomingCost = resolveCostMicros(update, rawUsage?.cost, null);
     const http = update.httpStatus === undefined ? row.http_status : update.httpStatus;
     if (http !== null && (!Number.isInteger(http) || http < 100 || http > 599))
       throw new Error('Invalid usage HTTP status.');
+    const receivedAt = timestamp(update.receivedAt ?? this.now());
+
+    if (existingOwner) {
+      const incomingHttp = update.httpStatus === undefined ? null : update.httpStatus;
+      this.db
+        .prepare(
+          `UPDATE usage_attempts SET actual_model=?,cost_micros=?,received_at=?,input_tokens=?,output_tokens=?,http_status=? WHERE id=?`,
+        )
+        .run(
+          incomingModel ?? existingOwner.actual_model ?? row.actual_model,
+          incomingCost ?? existingOwner.cost_micros ?? row.cost_micros,
+          receivedAt,
+          incomingInput ?? existingOwner.input_tokens ?? row.input_tokens,
+          incomingOutput ?? existingOwner.output_tokens ?? row.output_tokens,
+          incomingHttp ?? existingOwner.http_status ?? row.http_status,
+          existingOwner.id,
+        );
+      this.db
+        .prepare(
+          `UPDATE usage_attempts SET generation_id=?,duplicate_of=?,actual_model=?,cost_micros=NULL,received_at=?,input_tokens=NULL,output_tokens=NULL,http_status=? WHERE id=?`,
+        )
+        .run(generation, existingOwner.id, incomingModel ?? row.actual_model, receivedAt, http, row.id);
+      return;
+    }
+
+    const inputTokens = update.inputTokens !== undefined ? incomingInput : (incomingInput ?? row.input_tokens);
+    const outputTokens = update.outputTokens !== undefined ? incomingOutput : (incomingOutput ?? row.output_tokens);
+    const costMicros = resolveCostMicros(update, rawUsage?.cost, row.cost_micros);
     this.db
       .prepare(
-        `UPDATE usage_attempts SET generation_id=?,actual_model=?,cost_micros=?,received_at=?,input_tokens=?,output_tokens=?,http_status=? WHERE id=?`,
+        `UPDATE usage_attempts SET generation_id=?,duplicate_of=NULL,actual_model=?,cost_micros=?,received_at=?,input_tokens=?,output_tokens=?,http_status=? WHERE id=?`,
       )
       .run(
         generation,
-        update.actualModel === undefined ? row.actual_model : bounded(update.actualModel, 'actual model'),
+        incomingModel ?? row.actual_model,
         costMicros,
-        timestamp(update.receivedAt ?? this.now()),
+        receivedAt,
         inputTokens,
         outputTokens,
         http,
@@ -256,14 +286,40 @@ export class UsageLedger {
     });
   }
 
-  listUnpricedGenerations(limit = 25): { id: string; generationId: string }[] {
+  listUnpricedGenerations(
+    limit = 25,
+    nowMs = Date.now(),
+    maxAttempts = 10,
+  ): { id: string; generationId: string; reconcileAttempts: number }[] {
+    const safeLimit = Math.max(1, Math.min(100, Math.floor(limit)));
+    const safeNow = Number.isFinite(nowMs) ? Math.floor(nowMs) : Date.now();
+    const safeMax = Math.max(1, Math.floor(maxAttempts));
     return (
       this.db
         .prepare(
-          `SELECT id, generation_id FROM usage_attempts WHERE generation_id IS NOT NULL AND cost_micros IS NULL AND status<>'pending' ORDER BY seq DESC LIMIT ?`,
+          `SELECT id, generation_id, reconcile_attempts
+           FROM usage_attempts
+           WHERE generation_id IS NOT NULL AND cost_micros IS NULL AND duplicate_of IS NULL
+             AND status <> 'pending' AND reconcile_attempts < ? AND reconcile_next_at <= ?
+           ORDER BY reconcile_next_at ASC, seq ASC
+           LIMIT ?`,
         )
-        .all(Math.max(1, Math.min(100, Math.floor(limit)))) as DbRow[]
-    ).map(row => ({ id: row.id as string, generationId: row.generation_id as string }));
+        .all(safeMax, safeNow, safeLimit) as DbRow[]
+    ).map(row => ({
+      id: row.id as string,
+      generationId: row.generation_id as string,
+      reconcileAttempts: Number(row.reconcile_attempts ?? 0),
+    }));
+  }
+
+  recordReconcileFailure(id: string, nextAtMs: number, attempts?: number): void {
+    const safeNextAt = Number.isFinite(nextAtMs) ? Math.max(0, Math.floor(nextAtMs)) : 0;
+    const safeAttempts = attempts === undefined ? null : Math.max(0, Math.floor(attempts));
+    this.db
+      .prepare(
+        `UPDATE usage_attempts SET reconcile_attempts = COALESCE(?, reconcile_attempts + 1), reconcile_next_at = ? WHERE id = ? AND cost_micros IS NULL`,
+      )
+      .run(safeAttempts, safeNextAt, id);
   }
 
   private where(filter: UsageRange & { accountId?: string; purpose?: string }) {
@@ -297,15 +353,18 @@ export class UsageLedger {
 
   private summarize(filter: UsageRange & { accountId?: string; purpose?: string }): UsageSummary {
     const { sql, args } = this.where(filter);
-    const overall = this.db.prepare(`SELECT ${TOTALS_SQL} FROM usage_attempts WHERE ${sql}`).get(...args) as DbRow;
+    const canonicalSql = `${sql} AND duplicate_of IS NULL`;
+    const overall = this.db
+      .prepare(`SELECT ${TOTALS_SQL} FROM usage_attempts WHERE ${canonicalSql}`)
+      .get(...args) as DbRow;
     const byModel = this.db
       .prepare(
-        `SELECT actual_model, ${TOTALS_SQL} FROM usage_attempts WHERE ${sql} GROUP BY actual_model ORDER BY MIN(seq)`,
+        `SELECT actual_model, ${TOTALS_SQL} FROM usage_attempts WHERE ${canonicalSql} GROUP BY actual_model ORDER BY MIN(seq)`,
       )
       .all(...args) as DbRow[];
     const byDay = this.db
       .prepare(
-        `SELECT substr(started_at, 1, 10) AS date, ${TOTALS_SQL} FROM usage_attempts WHERE ${sql} GROUP BY date ORDER BY MIN(seq)`,
+        `SELECT substr(started_at, 1, 10) AS date, ${TOTALS_SQL} FROM usage_attempts WHERE ${canonicalSql} GROUP BY date ORDER BY MIN(seq)`,
       )
       .all(...args) as DbRow[];
     return {
@@ -327,7 +386,9 @@ export class UsageLedger {
 
   accountSpentMicros(accountId: string): number {
     const row = this.db
-      .prepare(`SELECT COALESCE(SUM(cost_micros), 0) AS total FROM usage_attempts WHERE account_id=? AND cost_micros>0`)
+      .prepare(
+        `SELECT COALESCE(SUM(cost_micros), 0) AS total FROM usage_attempts WHERE account_id=? AND cost_micros>0 AND duplicate_of IS NULL`,
+      )
       .get(bounded(accountId, 'account', 2048)) as { total: number };
     return Number(row.total);
   }
@@ -336,7 +397,7 @@ export class UsageLedger {
     const { sql, args } = this.where({ ...range, accountId });
     const rows = this.db
       .prepare(
-        `SELECT purpose, COUNT(*) AS calls, COALESCE(SUM(input_tokens), 0) AS inp, COALESCE(SUM(output_tokens), 0) AS out, COALESCE(SUM(CASE WHEN cost_micros>0 THEN cost_micros ELSE 0 END), 0) AS spent FROM usage_attempts WHERE ${sql} GROUP BY purpose ORDER BY spent DESC, calls DESC`,
+        `SELECT purpose, COUNT(*) AS calls, COALESCE(SUM(input_tokens), 0) AS inp, COALESCE(SUM(output_tokens), 0) AS out, COALESCE(SUM(CASE WHEN cost_micros>0 THEN cost_micros ELSE 0 END), 0) AS spent FROM usage_attempts WHERE ${sql} AND duplicate_of IS NULL GROUP BY purpose ORDER BY spent DESC, calls DESC`,
       )
       .all(...args) as DbRow[];
     const byPurpose = rows.map(r => ({
@@ -361,7 +422,7 @@ export class UsageLedger {
   listAccountTotals() {
     const rows = this.db
       .prepare(
-        `SELECT account_id, COUNT(*) AS attempts, COALESCE(SUM(input_tokens), 0) AS inp, COALESCE(SUM(output_tokens), 0) AS out, SUM(cost_micros) AS c_s, COUNT(cost_micros) AS c_k FROM usage_attempts GROUP BY account_id ORDER BY account_id`,
+        `SELECT account_id, COUNT(*) AS attempts, COALESCE(SUM(input_tokens), 0) AS inp, COALESCE(SUM(output_tokens), 0) AS out, SUM(cost_micros) AS c_s, COUNT(cost_micros) AS c_k FROM usage_attempts WHERE duplicate_of IS NULL GROUP BY account_id ORDER BY account_id`,
       )
       .all() as DbRow[];
     const spentMap = new Map<string, number>();

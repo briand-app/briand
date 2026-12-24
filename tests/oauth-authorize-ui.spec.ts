@@ -319,3 +319,28 @@ test('OAuth authorize screen renders cleanly in dark mode and upgrade confirmati
   );
   expect(overflowUpg).toBeLessThanOrEqual(0);
 });
+
+test('OAuth authorize screen tracks scopes_edited and memory_scopes_edited independently', async ({ page }) => {
+  await page.goto(`${baseUrl}/oauth/authorize`);
+  await expect(page.locator('input[name="scopes_edited"]')).toHaveValue('0');
+  await expect(page.locator('input[name="memory_scopes_edited"]')).toHaveValue('0');
+
+  // Preset edit flips scopes_edited only
+  await page.locator('[data-preset="readonly"]').click();
+  await expect(page.locator('input[name="scopes_edited"]')).toHaveValue('1');
+  await expect(page.locator('input[name="memory_scopes_edited"]')).toHaveValue('0');
+
+  // Scope checkbox edit flips scopes_edited only
+  await page.goto(`${baseUrl}/oauth/authorize`);
+  await page.locator('#advanced-permissions > summary').click();
+  await page.locator('input[name="approved_scopes"][value="apps:publish"]').check();
+  await expect(page.locator('input[name="scopes_edited"]')).toHaveValue('1');
+  await expect(page.locator('input[name="memory_scopes_edited"]')).toHaveValue('0');
+
+  // Memory-category edit flips memory_scopes_edited only
+  await page.goto(`${baseUrl}/oauth/authorize`);
+  await page.locator('#advanced-permissions > summary').click();
+  await page.locator('input[name="allowed_memory_scopes"][value="preference"]').uncheck();
+  await expect(page.locator('input[name="scopes_edited"]')).toHaveValue('0');
+  await expect(page.locator('input[name="memory_scopes_edited"]')).toHaveValue('1');
+});

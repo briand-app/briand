@@ -140,6 +140,8 @@ export function sendAuthorizeHtmlPage(
     activeExisting?: ConnectorRegistrationEntry;
     selectedScopes?: string[];
     selectedMemoryScopes?: ConnectorMemoryScope[];
+    scopesEdited?: boolean;
+    memoryScopesEdited?: boolean;
     consentCsrf?: string;
     errorMessage?: string;
   },
@@ -170,6 +172,8 @@ export function sendAuthorizeHtmlPage(
           : {}),
         ...(input.selectedScopes !== undefined ? { selectedScopes: input.selectedScopes } : {}),
         ...(input.selectedMemoryScopes !== undefined ? { selectedMemoryScopes: input.selectedMemoryScopes } : {}),
+        ...(input.scopesEdited ? { scopesEdited: true } : {}),
+        ...(input.memoryScopesEdited ? { memoryScopesEdited: true } : {}),
         cspNonce,
         ...(input.consentCsrf ? { consentCsrf: input.consentCsrf } : {}),
         ...(input.errorMessage ? { errorMessage: input.errorMessage } : {}),
@@ -196,7 +200,10 @@ function tryRenderVerifyRetryPage(
       ? oauthIssuer.connectController.getConnectorByClient(matchedOwner, client.clientId)
       : undefined;
   const activeExisting = existingConn && !existingConn.revokedAt ? existingConn : undefined;
-  const { rawApprovedScopes, rawMemoryScopes } = extractConsentScopeInputs((req.body || {}) as Record<string, unknown>);
+  const body = (req.body || {}) as Record<string, unknown>;
+  const { rawApprovedScopes, rawMemoryScopes } = extractConsentScopeInputs(body);
+  const scopesEdited = body.scopes_edited === '1' || body.scopes_edited === true;
+  const memoryScopesEdited = body.memory_scopes_edited === '1' || body.memory_scopes_edited === true;
   sendAuthorizeHtmlPage(res, oauthIssuer, {
     status: options.status,
     transactionId: txStatus.transactionId,
@@ -210,6 +217,8 @@ function tryRenderVerifyRetryPage(
     selectedScopes:
       rawApprovedScopes !== undefined ? rawApprovedScopes : options.defaultEmptyScopesOnMissing ? [] : undefined,
     selectedMemoryScopes: rawMemoryScopes !== undefined ? (rawMemoryScopes as ConnectorMemoryScope[]) : undefined,
+    scopesEdited,
+    memoryScopesEdited,
     consentCsrf: options.consentCsrf,
     errorMessage: options.errorMessage,
   });

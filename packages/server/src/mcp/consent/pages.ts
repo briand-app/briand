@@ -17,8 +17,18 @@ import {
   detectAccessMode,
   formatOAuthScopeLabel,
   formatRedirectHost,
+  OAUTH_MEMORY_KIND_LABELS,
   READ_ONLY_CONSENT_OAUTH_SCOPES,
 } from './scopes.js';
+
+const ALL_CONCRETE_MEMORY_KINDS = OAUTH_MEMORY_KIND_LABELS.map(item => item.kind);
+const MEMORY_KIND_LABEL_MAP = new Map<string, string>(OAUTH_MEMORY_KIND_LABELS.map(item => [item.kind, item.label]));
+
+function expandConcreteMemoryKinds(scopes: readonly ConnectorMemoryScope[]): ConnectorMemoryScope[] {
+  const set = new Set<string>(scopes);
+  if (set.has('*')) return [...ALL_CONCRETE_MEMORY_KINDS];
+  return ALL_CONCRETE_MEMORY_KINDS.filter(kind => set.has(kind));
+}
 
 export function renderOAuthErrorHtml(params: { title: string; message: string }): string {
   const safeTitle = escapeHtml(params.title);
@@ -58,7 +68,24 @@ export function renderOAuthUpgradeConfirmHtml(params: {
   const checkedScopeSet = new Set(
     params.selectedScopes ?? buildUpgradePrefillScopes(params.existingScopes, params.requestedScopes),
   );
+  const effectiveMemoryScopes = params.selectedMemoryScopes ?? params.existingMemoryScopes;
+  const existingMemoryKinds = expandConcreteMemoryKinds(params.existingMemoryScopes);
+  const selectedMemoryKinds = expandConcreteMemoryKinds(effectiveMemoryScopes);
+  const existingMemorySet = new Set(existingMemoryKinds);
+  const selectedMemorySet = new Set(selectedMemoryKinds);
   const addedScopes = [...checkedScopeSet].filter(scope => !existingScopeSet.has(scope));
+  const removedScopes = [...existingScopeSet].filter(scope => !checkedScopeSet.has(scope));
+  const addedMemoryKinds = selectedMemoryKinds.filter(kind => !existingMemorySet.has(kind));
+  const removedMemoryKinds = existingMemoryKinds.filter(kind => !selectedMemorySet.has(kind));
+  const addedPills = [
+    ...addedScopes.map(scope => `+ ${formatOAuthScopeLabel(scope)}`),
+    ...addedMemoryKinds.map(kind => `+ Memory: ${MEMORY_KIND_LABEL_MAP.get(kind) ?? kind}`),
+  ];
+  const removedPills = [
+    ...removedScopes.map(scope => `- ${formatOAuthScopeLabel(scope)}`),
+    ...removedMemoryKinds.map(kind => `- Memory: ${MEMORY_KIND_LABEL_MAP.get(kind) ?? kind}`),
+  ];
+  const hasChanges = addedPills.length > 0 || removedPills.length > 0;
   const { html: advancedHtml } = renderAdvancedPermissionsDetails({
     summaryLabel: 'Review &amp; customize permissions (Advanced)',
     open: Boolean(safeErr),
@@ -66,8 +93,28 @@ export function renderOAuthUpgradeConfirmHtml(params: {
     requestedScopeSet,
     existingScopeSet,
     isUpgrade: true,
-    memoryScopes: params.selectedMemoryScopes ?? params.existingMemoryScopes,
+    memoryScopes: effectiveMemoryScopes,
   });
+
+  const addingRowHtml =
+    addedPills.length || !hasChanges
+      ? `<div class="change-row">
+        <div class="change-label">Adding</div>
+        <div class="pill-group">${
+          addedPills.length
+            ? addedPills.map(label => `<span class="change-pill is-new">${escapeHtml(label)}</span>`).join('')
+            : `<span class="consent-hint">No new permissions requested — keeping your current access.</span>`
+        }</div>
+      </div>`
+      : '';
+  const removingRowHtml = removedPills.length
+    ? `<div class="change-row">
+        <div class="change-label">Removing</div>
+        <div class="pill-group">${removedPills
+          .map(label => `<span class="change-pill is-removed">${escapeHtml(label)}</span>`)
+          .join('')}</div>
+      </div>`
+    : '';
 
   return renderOAuthPageShell({
     title: `Confirm updated access for ${safeName}`,
@@ -88,16 +135,7 @@ export function renderOAuthUpgradeConfirmHtml(params: {
             : `<span class="consent-hint">None saved yet</span>`
         }</div>
       </div>
-      <div class="change-row">
-        <div class="change-label">Adding</div>
-        <div class="pill-group">${
-          addedScopes.length
-            ? addedScopes
-                .map(scope => `<span class="change-pill is-new">+ ${escapeHtml(formatOAuthScopeLabel(scope))}</span>`)
-                .join('')
-            : `<span class="consent-hint">No new permissions requested — keeping your current access.</span>`
-        }</div>
-      </div>
+      ${addingRowHtml}${removingRowHtml ? `\n      ${removingRowHtml}` : ''}
     </section>
     <form id="confirm-upgrade-form" method="POST" action="/oauth/authorize/${safeTx}/verify">
       <input type="hidden" name="consent_submitted" value="1" />${safeConsentCsrf ? `\n      <input type="hidden" name="consent_csrf" value="${safeConsentCsrf}" />` : ''}
@@ -126,6 +164,8 @@ export function renderOAuthAuthorizeHtml(params: {
   existingMemoryScopes?: ConnectorMemoryScope[];
   selectedScopes?: string[];
   selectedMemoryScopes?: ConnectorMemoryScope[];
+  scopesEdited?: boolean;
+  memoryScopesEdited?: boolean;
   isUpgrade?: boolean;
   cspNonce: string;
   consentCsrf?: string;
@@ -214,6 +254,8 @@ export function renderOAuthAuthorizeHtml(params: {
     <form id="verify-form" method="POST" action="/oauth/authorize/${safeTx}/verify">
       <input type="hidden" name="consent_submitted" value="1" />${safeConsentCsrf ? `\n      <input type="hidden" name="consent_csrf" value="${safeConsentCsrf}" />` : ''}
       <input type="hidden" name="consent_mode" value="${isUpgrade ? 'upgrade_prefilled' : 'initial'}" />
+      <input type="hidden" name="scopes_edited" value="${params.scopesEdited ? '1' : '0'}" />
+      <input type="hidden" name="memory_scopes_edited" value="${params.memoryScopesEdited ? '1' : '0'}" />
 
       <section class="summary-card" aria-label="What ${safeName} can do">
         <div class="summary-head">
@@ -294,6 +336,8 @@ export function renderOAuthAuthorizeHtml(params: {
     requestedScopes: params.requestedScopes,
     isUpgrade,
     approved,
+    scopesEdited: Boolean(params.scopesEdited),
+    memoryScopesEdited: Boolean(params.memoryScopesEdited),
     consentCsrf: params.consentCsrf,
   });
 

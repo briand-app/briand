@@ -137,3 +137,118 @@ test('own-account reads and pagination cannot expose or move another account gen
     ledger.close();
   }
 });
+
+test('each retry is a diagnostic row, but duplicate provider generations count once and merge late metadata', () => {
+  const ledger = new UsageLedger({ path: ':memory:', now: () => date });
+  try {
+    const first = begin(ledger, 'owner-a', 'op-1', 'answer');
+    ledger.finish(first, {
+      status: 'completed',
+      generationId: 'gen-1',
+      actualModel: 'model/a',
+      costMicros: 1_250,
+      inputTokens: 20,
+      outputTokens: 5,
+      httpStatus: 200,
+    });
+    const duplicate = begin(ledger, 'owner-a', 'op-1', 'answer');
+    ledger.finish(duplicate, {
+      status: 'completed',
+      generationId: 'gen-1',
+      actualModel: 'model/a',
+      costMicros: 1_250,
+      inputTokens: 20,
+      outputTokens: 5,
+      httpStatus: 200,
+    });
+    const second = begin(ledger, 'owner-a', 'op-2', 'answer');
+    ledger.finish(second, {
+      status: 'completed',
+      generationId: 'gen-2',
+      actualModel: 'model/a',
+      costMicros: 1_250,
+      inputTokens: 20,
+      outputTokens: 5,
+      httpStatus: 200,
+    });
+
+    assert.equal(ledger.list('owner-a').entries.length, 3);
+    assert.equal(ledger.listRecent({ accountId: 'owner-a' }).length, 3);
+    const dupEntry = ledger.list('owner-a').entries.find(e => e.id === duplicate)!;
+    assert.equal(dupEntry.generationId, 'gen-1');
+    assert.equal(dupEntry.costMicros, null);
+    assert.equal(dupEntry.inputTokens, null);
+    assert.equal(dupEntry.outputTokens, null);
+
+    const summary = ledger.summary('owner-a');
+    assert.equal(summary.attempts, 2);
+    assert.equal(summary.costMicros, 2_500);
+    assert.equal(summary.inputTokens.total, '40');
+    assert.equal(summary.outputTokens.total, '10');
+    assert.equal(ledger.globalSummary({ accountId: 'owner-a' }).attempts, 2);
+    assert.equal(ledger.globalSummary({ accountId: 'owner-a' }).costMicros, 2_500);
+    assert.equal(ledger.accountSpentMicros('owner-a'), 2_500);
+
+    const purpose = ledger.accountPurposeSummary('owner-a');
+    assert.equal(purpose.totalSpentMicros, 2_500);
+    assert.equal(purpose.periodSpentMicros, 2_500);
+    assert.equal(purpose.periodCalls, 2);
+    assert.equal(purpose.periodInputTokens, 40);
+
+    const totals = ledger.listAccountTotals();
+    assert.equal(totals.spentMap.get('owner-a'), 2_500);
+    assert.equal(totals.accounts[0].attempts, 2);
+
+    // Late metadata on a duplicate merges into the canonical row without clobbering known fields when omitted
+    const lateCanon = begin(ledger, 'owner-a', 'op-3', 'answer');
+    ledger.finish(lateCanon, { status: 'unknown', generationId: 'gen-late', httpStatus: 200 });
+    assert.equal(
+      ledger.listUnpricedGenerations().some(r => r.id === lateCanon),
+      true,
+    );
+
+    const lateDup = begin(ledger, 'owner-a', 'op-3', 'answer');
+    ledger.finish(lateDup, {
+      status: 'completed',
+      generationId: 'gen-late',
+      actualModel: 'model/late',
+      costMicros: 750,
+      inputTokens: 15,
+      outputTokens: 4,
+    });
+    // Subsequent duplicate omitting cost/tokens/model must not clobber canonical values
+    const lateDup2 = begin(ledger, 'owner-a', 'op-3', 'answer');
+    ledger.finish(lateDup2, { status: 'completed', generationId: 'gen-late' });
+
+    const canonEntry = ledger.list('owner-a').entries.find(e => e.id === lateCanon)!;
+    assert.equal(canonEntry.costMicros, 750);
+    assert.equal(canonEntry.inputTokens, 15);
+    assert.equal(canonEntry.outputTokens, 4);
+    assert.equal(canonEntry.actualModel, 'model/late');
+    assert.equal(canonEntry.httpStatus, 200);
+    assert.equal(ledger.listUnpricedGenerations().length, 0);
+
+    // Rescue pre-generationId metadata from a duplicate row when the canonical row lacked it
+    const rescueCanon = begin(ledger, 'owner-a', 'op-4', 'answer');
+    ledger.finish(rescueCanon, { status: 'unknown', generationId: 'gen-rescue' });
+    const rescueDup = begin(ledger, 'owner-a', 'op-4', 'answer');
+    ledger.update(rescueDup, { actualModel: 'model/rescued', costMicros: 500, inputTokens: 12, outputTokens: 3 });
+    ledger.finish(rescueDup, { status: 'completed', generationId: 'gen-rescue' });
+    const rescuedEntry = ledger.list('owner-a').entries.find(e => e.id === rescueCanon)!;
+    assert.equal(rescuedEntry.costMicros, 500);
+    assert.equal(rescuedEntry.inputTokens, 12);
+    assert.equal(rescuedEntry.outputTokens, 3);
+    assert.equal(rescuedEntry.actualModel, 'model/rescued');
+    assert.equal(ledger.accountSpentMicros('owner-a'), 2_500 + 750 + 500);
+
+    // Cross-account duplicate generation still throws and preserves isolation
+    const other = begin(ledger, 'owner-b', 'op-other', 'answer');
+    assert.throws(
+      () => ledger.finish(other, { status: 'completed', generationId: 'gen-1', costMicros: 1_250, inputTokens: 20 }),
+      /conflicts/,
+    );
+    assert.equal(ledger.accountSpentMicros('owner-b'), 0);
+  } finally {
+    ledger.close();
+  }
+});

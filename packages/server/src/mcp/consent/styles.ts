@@ -116,6 +116,7 @@ export const SHARED_STYLES = `
     padding: .2rem .6rem; border-radius: 999px; background: var(--badge-u-bg); color: var(--ink-2);
   }
   .change-pill.is-new { background: var(--indigo-soft); color: var(--badge-v-ink); }
+  .change-pill.is-removed { background: var(--err-bg); color: var(--err-ink); }
   .advanced-box {
     border: 1px solid var(--line); border-radius: 13px; background: var(--card);
     margin: .75rem 0 0; overflow: hidden;

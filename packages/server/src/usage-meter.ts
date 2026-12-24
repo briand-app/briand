@@ -33,7 +33,12 @@ export interface UsageLedgerSink {
   }): string;
   update(id: string, value: UsageUpdate): void;
   finish(id: string, value: UsageUpdate & { status: Status }): void;
-  listUnpricedGenerations?(limit?: number): { id: string; generationId: string }[];
+  listUnpricedGenerations?(
+    limit?: number,
+    nowMs?: number,
+    maxAttempts?: number,
+  ): { id: string; generationId: string; reconcileAttempts?: number }[];
+  recordReconcileFailure?(id: string, nextAtMs: number, attempts?: number): void;
 }
 
 export interface UsageMeterOptions {
@@ -65,7 +70,6 @@ export class UsageMeter {
   private readonly baseFetch: typeof fetch;
   private readonly now: () => number;
   private readonly active = new Set<{ done: Promise<void>; stop: () => void }>();
-  private readonly costRetries = new Map<string, { attempts: number; nextAt: number }>();
   private timer?: ReturnType<typeof setInterval>;
   private speechCostTimer?: ReturnType<typeof setTimeout>;
   private reconciling?: Promise<void>;
@@ -386,18 +390,16 @@ export class UsageMeter {
     if (this.reconciling) return this.reconciling;
     const run = (async () => {
       const nowMs = this.now();
-      let pending: { id: string; generationId: string }[];
+      let pending: { id: string; generationId: string; reconcileAttempts?: number }[];
       try {
-        pending = this.options.ledger.listUnpricedGenerations!(25);
+        pending = this.options.ledger.listUnpricedGenerations!(25, nowMs, 10);
       } catch {
         return;
       }
       for (const item of pending) {
         if (this.closed) break;
-        const retry = this.costRetries.get(item.id);
-        if (retry && (retry.attempts >= 10 || nowMs < retry.nextAt)) continue;
         if (!generation(item.generationId)) {
-          this.costRetries.set(item.id, { attempts: 10, nextAt: Infinity });
+          this.write(() => this.options.ledger.recordReconcileFailure?.(item.id, 0, 10));
           continue;
         }
         const ctrl = new AbortController();
@@ -446,14 +448,11 @@ export class UsageMeter {
               receivedAt: new Date(this.now()).toISOString(),
             }),
           );
-          this.costRetries.delete(item.id);
         } catch {
           if (this.closed) break;
-          const attempts = (retry?.attempts ?? 0) + 1;
-          this.costRetries.set(item.id, {
-            attempts,
-            nextAt: this.now() + Math.min(3_600_000, 5_000 * 2 ** Math.min(attempts, 10)),
-          });
+          const attempts = (item.reconcileAttempts ?? 0) + 1;
+          const nextAt = this.now() + Math.min(3_600_000, 5_000 * 2 ** Math.min(attempts, 10));
+          this.write(() => this.options.ledger.recordReconcileFailure?.(item.id, nextAt, attempts));
         } finally {
           if (this.reconcileAbort === ctrl) this.reconcileAbort = undefined;
         }

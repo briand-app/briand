@@ -1,4 +1,7 @@
 import assert from 'node:assert/strict';
+import { mkdtempSync, rmSync } from 'node:fs';
+import { tmpdir } from 'node:os';
+import { join } from 'node:path';
 import test from 'node:test';
 import { OpenRouterClient } from './inference.js';
 import { SafetyClassifier } from './safety-classifier.js';
@@ -481,5 +484,164 @@ test('oversized non-SSE JSON responses preserve generation id, model, and report
   } finally {
     await meter.close();
     ledger.close();
+  }
+});
+
+test('25 exhausted failing rows from account A cannot starve an older valid generation from account B', async () => {
+  let now = Date.parse('2026-11-05T10:00:00Z');
+  const lookups: string[] = [];
+  const ledger = new UsageLedger({ path: ':memory:', now: () => new Date(now).toISOString() });
+  const meter = new UsageMeter({
+    ledger,
+    apiKey: 'test',
+    now: () => now,
+    fetch: (async input => {
+      const id = new URL(String(input)).searchParams.get('id') ?? '';
+      lookups.push(id);
+      if (id === 'gen-owner-b-valid') {
+        return json(
+          JSON.stringify({
+            data: { id, total_cost: 0.00125, finish_reason: 'stop', generation_time: 240 },
+          }),
+        );
+      }
+      return new Response('', { status: 404 });
+    }) as typeof fetch,
+  });
+  try {
+    const validId = ledger.begin({
+      accountId: 'owner-b',
+      operationId: 'op-b',
+      purpose: 'answer',
+      requestedModel: 'requested-model',
+      streaming: false,
+    });
+    ledger.finish(validId, { status: 'completed', generationId: 'gen-owner-b-valid' });
+
+    for (let i = 0; i < 25; i++) {
+      const errId = ledger.begin({
+        accountId: 'owner-a',
+        operationId: `op-a-${i}`,
+        purpose: 'answer',
+        requestedModel: 'requested-model',
+        streaming: false,
+      });
+      ledger.finish(errId, { status: 'cancelled', generationId: `gen-owner-a-err-${i}` });
+    }
+
+    for (let pass = 0; pass < 12; pass++) {
+      await meter.reconcileOnce();
+      now += 3_600_001;
+    }
+
+    assert.equal(ledger.accountSpentMicros('owner-b'), 1_250);
+    assert.equal(ledger.accountSpentMicros('owner-a'), 0);
+    const ownerAEntries = ledger.list('owner-a', { limit: 100 }).entries;
+    assert.equal(ownerAEntries.length, 25);
+    assert.ok(ownerAEntries.every(row => row.costMicros === null && row.reportedCostDecimal === null));
+    assert.equal(lookups.length, 251);
+
+    // Exhausted rows are retired and cause zero further lookups
+    await meter.reconcileOnce();
+    assert.equal(lookups.length, 251);
+  } finally {
+    await meter.close();
+    ledger.close();
+  }
+});
+
+test('reconciliation backoff and exhaustion persist across SQLite restart and never block newer valid rows', async () => {
+  const dir = mkdtempSync(join(tmpdir(), 'enbox-meter-reconcile-'));
+  const dbPath = join(dir, 'usage.sqlite');
+  let now = Date.parse('2026-11-05T10:00:00Z');
+  const lookups: string[] = [];
+  const makeFetch = (): typeof fetch =>
+    (async input => {
+      const id = new URL(String(input)).searchParams.get('id') ?? '';
+      lookups.push(id);
+      if (id.startsWith('gen-owner-b-')) {
+        return json(
+          JSON.stringify({
+            data: { id, total_cost: 0.00125, finish_reason: 'stop', generation_time: 240 },
+          }),
+        );
+      }
+      return new Response('', { status: 404 });
+    }) as typeof fetch;
+
+  let ledger = new UsageLedger({ path: dbPath, now: () => new Date(now).toISOString() });
+  let meter = new UsageMeter({ ledger, apiKey: 'test', now: () => now, fetch: makeFetch() });
+  try {
+    // 25 OLDER failing rows from account A fill the first batch completely
+    for (let i = 0; i < 25; i++) {
+      const errId = ledger.begin({
+        accountId: 'owner-a',
+        operationId: `op-a-${i}`,
+        purpose: 'answer',
+        requestedModel: 'requested-model',
+        streaming: false,
+      });
+      ledger.finish(errId, { status: 'cancelled', generationId: `gen-owner-a-err-${i}` });
+    }
+    // 26th row: valid unpriced generation from account B
+    const validId = ledger.begin({
+      accountId: 'owner-b',
+      operationId: 'op-b-1',
+      purpose: 'answer',
+      requestedModel: 'requested-model',
+      streaming: false,
+    });
+    ledger.finish(validId, { status: 'completed', generationId: 'gen-owner-b-1' });
+
+    // Pass 1 puts all 25 account-A rows into active backoff (attempts=1, nextAt=now+10s)
+    await meter.reconcileOnce();
+    assert.equal(lookups.length, 25);
+    assert.equal(ledger.accountSpentMicros('owner-b'), 0);
+
+    // Restart SQLite ledger + UsageMeter mid-backoff (only +1s elapsed)
+    await meter.close();
+    ledger.close();
+    now += 1_000;
+    ledger = new UsageLedger({ path: dbPath, now: () => new Date(now).toISOString() });
+    meter = new UsageMeter({ ledger, apiKey: 'test', now: () => now, fetch: makeFetch() });
+
+    // Backed-off rows are skipped before LIMIT; account B's row is immediately priced
+    await meter.reconcileOnce();
+    assert.equal(lookups.length, 26);
+    assert.equal(lookups[25], 'gen-owner-b-1');
+    assert.equal(ledger.accountSpentMicros('owner-b'), 1_250);
+
+    // Exhaust the 25 failing rows over the remaining 9 passes
+    for (let pass = 0; pass < 9; pass++) {
+      now += 3_600_001;
+      await meter.reconcileOnce();
+    }
+    assert.equal(lookups.length, 251);
+
+    // Restart again after exhaustion and verify retirement persists across restart
+    await meter.close();
+    ledger.close();
+    now += 7_200_000;
+    ledger = new UsageLedger({ path: dbPath, now: () => new Date(now).toISOString() });
+    meter = new UsageMeter({ ledger, apiKey: 'test', now: () => now, fetch: makeFetch() });
+
+    const validId2 = ledger.begin({
+      accountId: 'owner-b',
+      operationId: 'op-b-2',
+      purpose: 'answer',
+      requestedModel: 'requested-model',
+      streaming: false,
+    });
+    ledger.finish(validId2, { status: 'completed', generationId: 'gen-owner-b-2' });
+
+    await meter.reconcileOnce();
+    assert.equal(lookups.length, 252);
+    assert.equal(lookups[251], 'gen-owner-b-2');
+    assert.equal(ledger.accountSpentMicros('owner-b'), 2_500);
+    assert.equal(ledger.listUnpricedGenerations(25, now, 10).length, 0);
+  } finally {
+    await meter.close();
+    ledger.close();
+    rmSync(dir, { recursive: true, force: true });
   }
 });

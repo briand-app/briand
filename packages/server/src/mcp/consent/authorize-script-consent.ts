@@ -56,6 +56,12 @@ export function buildAuthorizeConsentScriptBlock(): string {
         }
       }
 
+      function markEdited(name) {
+        if (!formEl) return;
+        var input = formEl.querySelector('input[name="' + name + '"]');
+        if (input) input.value = '1';
+      }
+
       for (var b = 0; b < presetBtns.length; b++) {
         presetBtns[b].addEventListener('click', function() {
           if (!formEl) return;
@@ -64,7 +70,8 @@ export function buildAuthorizeConsentScriptBlock(): string {
           for (var i = 0; i < targetScopes.length; i++) map[targetScopes[i]] = true;
           var boxes = formEl.querySelectorAll('input[name="approved_scopes"]');
           for (var j = 0; j < boxes.length; j++) boxes[j].checked = Boolean(map[boxes[j].value]);
-          consentEdited = true;
+          scopesEdited = true;
+          markEdited('scopes_edited');
           refreshSummary();
         });
       }
@@ -73,8 +80,9 @@ export function buildAuthorizeConsentScriptBlock(): string {
         formEl.addEventListener('change', function(e) {
           var target = e && e.target;
           if (!target || (target.name !== 'approved_scopes' && target.name !== 'allowed_memory_scopes')) return;
-          consentEdited = true;
           if (target.name === 'approved_scopes') {
+            scopesEdited = true;
+            markEdited('scopes_edited');
             if (target.value === 'apps:publish' && target.checked) {
               var manageBox = formEl.querySelector('input[name="approved_scopes"][value="apps:manage"]');
               if (manageBox) manageBox.checked = true;
@@ -83,6 +91,9 @@ export function buildAuthorizeConsentScriptBlock(): string {
               if (publishBox) publishBox.checked = false;
             }
             refreshSummary();
+          } else if (target.name === 'allowed_memory_scopes') {
+            memoryScopesEdited = true;
+            markEdited('memory_scopes_edited');
           }
         });
       }
