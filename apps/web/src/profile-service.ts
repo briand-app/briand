@@ -2,6 +2,7 @@ import type { MaterializedRecord, Record as DwnRecord } from '@enbox/api';
 import { ProfileModule, type ProfileData } from '@enbox/modules';
 import { ownerDidHash } from '@briand/shared/capability-contract';
 import { isPlaceholderDisplayName } from '@briand/shared/profile-identity';
+import { safeWebSourceUrl } from '@briand/shared/web-sources';
 import { browserData } from './enbox';
 import type { Memory } from './api';
 
@@ -79,24 +80,30 @@ export function isNewlyCreatedProfile(input: {
   return isPlaceholderDisplayName(data.displayName);
 }
 
+function boundedText(raw: string | undefined, max: number, label: string): string {
+  const value = (raw ?? '').trim();
+  if (value.length > max) {
+    throw new Error(`${label} must be ${max.toLocaleString('en-US')} characters or fewer.`);
+  }
+  return value;
+}
+
+function sanitizeProfileUrl(raw: unknown): string | undefined {
+  if (typeof raw !== 'string') return undefined;
+  const trimmed = raw.trim();
+  if (!trimmed || trimmed.length > 500) return undefined;
+  return safeWebSourceUrl(trimmed) ? trimmed : undefined;
+}
+
 function normalizeHttpUrl(raw: string, fieldLabel: string): string {
   const trimmed = raw.trim();
   if (!trimmed) return '';
   const candidate = /^[a-zA-Z][a-zA-Z0-9+.-]*:/.test(trimmed) ? trimmed : `https://${trimmed}`;
-  let parsed: URL;
-  try {
-    parsed = new URL(candidate);
-  } catch {
-    throw new Error(`${fieldLabel} must be a valid URL.`);
-  }
-  if (parsed.protocol !== 'http:' && parsed.protocol !== 'https:') {
-    throw new Error(`${fieldLabel} must start with https:// or http://.`);
-  }
-  if (!parsed.hostname) {
-    throw new Error(`${fieldLabel} must include a valid host.`);
-  }
   if (candidate.length > 500) {
     throw new Error(`${fieldLabel} must be 500 characters or fewer.`);
+  }
+  if (!safeWebSourceUrl(candidate)) {
+    throw new Error(`${fieldLabel} must be a valid https:// or http:// URL.`);
   }
   return candidate;
 }
@@ -113,39 +120,13 @@ export function validateProfileInput(input: ProfileSaveInput):
       error: string;
     } {
   try {
-    const displayName = (input.displayName ?? '').trim();
-    if (!displayName) {
-      return { valid: false, error: 'Enter a display name.' };
-    }
-    if (displayName.length > 120) {
-      return { valid: false, error: 'Display name must be 120 characters or fewer.' };
-    }
-
-    const realName = (input.realName ?? '').trim();
-    if (realName.length > 120) {
-      return { valid: false, error: 'Real name must be 120 characters or fewer.' };
-    }
-
-    const tagline = (input.tagline ?? '').trim();
-    if (tagline.length > 240) {
-      return { valid: false, error: 'Tagline must be 240 characters or fewer.' };
-    }
-
-    const bio = (input.bio ?? '').trim();
-    if (bio.length > 1000) {
-      return { valid: false, error: 'Bio must be 1,000 characters or fewer.' };
-    }
-
-    const location = (input.location ?? '').trim();
-    if (location.length > 160) {
-      return { valid: false, error: 'Location must be 160 characters or fewer.' };
-    }
-
-    const pronouns = (input.pronouns ?? '').trim();
-    if (pronouns.length > 80) {
-      return { valid: false, error: 'Pronouns must be 80 characters or fewer.' };
-    }
-
+    const displayName = boundedText(input.displayName, 120, 'Display name');
+    if (!displayName) return { valid: false, error: 'Enter a display name.' };
+    const realName = boundedText(input.realName, 120, 'Real name');
+    const tagline = boundedText(input.tagline, 240, 'Tagline');
+    const bio = boundedText(input.bio, 1000, 'Bio');
+    const location = boundedText(input.location, 160, 'Location');
+    const pronouns = boundedText(input.pronouns, 80, 'Pronouns');
     const website = input.website ? normalizeHttpUrl(input.website, 'Website') : '';
 
     // Never add non-schema keys such as realName; ProfileDefinition enforces additionalProperties: false.
@@ -158,22 +139,13 @@ export function validateProfileInput(input: ProfileSaveInput):
       ...(pronouns ? { pronouns } : {}),
     };
 
-    const rawLinks = input.links ?? [];
     const links: ProfileLinkItem[] = [];
-    for (let i = 0; i < rawLinks.length; i++) {
-      const row = rawLinks[i];
-      const title = (row.title ?? '').trim();
+    for (const [i, row] of (input.links ?? []).entries()) {
+      const title = boundedText(row.title, 120, `Link #${i + 1} title`);
       const urlRaw = (row.url ?? '').trim();
       if (!title && !urlRaw) continue;
-      if (!title) {
-        return { valid: false, error: `Link #${i + 1} needs a title.` };
-      }
-      if (title.length > 120) {
-        return { valid: false, error: `Link #${i + 1} title must be 120 characters or fewer.` };
-      }
-      if (!urlRaw) {
-        return { valid: false, error: `Link "${title}" needs a URL.` };
-      }
+      if (!title) return { valid: false, error: `Link #${i + 1} needs a title.` };
+      if (!urlRaw) return { valid: false, error: `Link "${title}" needs a URL.` };
       const url = normalizeHttpUrl(urlRaw, `Link "${title}"`);
       const icon = typeof row.icon === 'string' && row.icon.trim() ? row.icon.trim().slice(0, 64) : undefined;
       links.push({
@@ -191,6 +163,19 @@ export function validateProfileInput(input: ProfileSaveInput):
   }
 }
 
+export function validateProfileImage(file: Blob, maxBytes: number, label = 'Image'): Blob {
+  if (!(ALLOWED_PROFILE_IMAGE_TYPES as readonly string[]).includes(file.type)) {
+    throw new Error(`${label} must be a PNG, JPEG, WebP, or GIF image.`);
+  }
+  if (file.size === 0) {
+    throw new Error(`${label} is empty.`);
+  }
+  if (file.size > maxBytes) {
+    throw new Error(`${label} must be smaller than ${Math.round(maxBytes / (1024 * 1024))} MB.`);
+  }
+  return file;
+}
+
 export function extractRealNameFromMemory(content: string | undefined): string {
   if (!content) return '';
   const trimmed = content.trim();
@@ -200,93 +185,10 @@ export function extractRealNameFromMemory(content: string | undefined): string {
   return trimmed;
 }
 
-export async function prepareImageBlob(
-  file: Blob,
-  options: { maxDimension: number; maxBytes: number; targetMime?: string },
-): Promise<Blob> {
-  const mime = file.type;
-  const isAllowedInput = (ALLOWED_PROFILE_IMAGE_TYPES as readonly string[]).includes(mime);
-  if (!isAllowedInput && !options.targetMime) {
-    throw new Error('Choose a PNG, JPEG, WebP, or GIF image.');
-  }
-  const desiredMime = options.targetMime ?? mime;
-  if (desiredMime === 'image/gif' && mime !== 'image/gif') {
-    throw new Error('The existing image is a GIF. Choose another GIF file to replace it.');
-  }
-  if (!(ALLOWED_PROFILE_IMAGE_TYPES as readonly string[]).includes(desiredMime)) {
-    throw new Error('Choose a PNG, JPEG, WebP, or GIF image.');
-  }
-
-  const canCanvasConvert =
-    typeof document !== 'undefined' && typeof createImageBitmap === 'function' && desiredMime !== 'image/gif';
-
-  if (!canCanvasConvert) {
-    if (!isAllowedInput) {
-      throw new Error('Choose a PNG, JPEG, WebP, or GIF image.');
-    }
-    if (file.size > options.maxBytes) {
-      throw new Error(`Image must be smaller than ${Math.round(options.maxBytes / (1024 * 1024))} MB.`);
-    }
-    return file;
-  }
-
-  const needsReencode = mime !== desiredMime || file.size > Math.min(options.maxBytes, 2 * 1024 * 1024);
-  if (!needsReencode && isAllowedInput) {
-    try {
-      const bitmap = await createImageBitmap(file);
-      const largest = Math.max(bitmap.width, bitmap.height);
-      bitmap.close();
-      if (largest <= options.maxDimension) {
-        return file;
-      }
-    } catch {
-      /* Fall back to decode/resize below. */
-    }
-  }
-
-  let bitmap: ImageBitmap;
-  try {
-    bitmap = await createImageBitmap(file);
-  } catch {
-    throw new Error('Could not read that image file. Try another PNG, JPEG, or WebP.');
-  }
-
-  try {
-    const scale = Math.min(1, options.maxDimension / Math.max(bitmap.width, bitmap.height, 1));
-    const width = Math.max(1, Math.round(bitmap.width * scale));
-    const height = Math.max(1, Math.round(bitmap.height * scale));
-    const canvas = document.createElement('canvas');
-    canvas.width = width;
-    canvas.height = height;
-    const ctx = canvas.getContext('2d');
-    if (!ctx) {
-      if (file.size > options.maxBytes) {
-        throw new Error(`Image must be smaller than ${Math.round(options.maxBytes / (1024 * 1024))} MB.`);
-      }
-      return file;
-    }
-    ctx.drawImage(bitmap, 0, 0, width, height);
-    const quality = desiredMime === 'image/png' ? undefined : 0.88;
-    const encoded = await new Promise<Blob | null>(resolve =>
-      canvas.toBlob(result => resolve(result), desiredMime, quality),
-    );
-    if (!encoded) {
-      throw new Error('Could not process that image file.');
-    }
-    if (encoded.size > options.maxBytes) {
-      throw new Error(`Processed image exceeds ${Math.round(options.maxBytes / (1024 * 1024))} MB.`);
-    }
-    return encoded;
-  } finally {
-    bitmap.close();
-  }
-}
-
 export async function hasSeenProfileOnboarding(ownerDid: string): Promise<boolean> {
   if (!ownerDid || typeof window === 'undefined' || typeof localStorage === 'undefined') return true;
   try {
-    const hash = await ownerDidHash(ownerDid);
-    return localStorage.getItem(ONBOARDING_SEEN_PREFIX + hash) === '1';
+    return localStorage.getItem(ONBOARDING_SEEN_PREFIX + (await ownerDidHash(ownerDid))) === '1';
   } catch {
     return false;
   }
@@ -295,17 +197,11 @@ export async function hasSeenProfileOnboarding(ownerDid: string): Promise<boolea
 export async function markProfileOnboardingSeen(ownerDid: string): Promise<void> {
   if (!ownerDid || typeof window === 'undefined' || typeof localStorage === 'undefined') return;
   try {
-    const hash = await ownerDidHash(ownerDid);
-    localStorage.setItem(ONBOARDING_SEEN_PREFIX + hash, '1');
+    localStorage.setItem(ONBOARDING_SEEN_PREFIX + (await ownerDidHash(ownerDid)), '1');
   } catch {
     /* Ignore private browsing / storage quota failures. */
   }
 }
-
-export type ProfileViewState = {
-  profile: UserProfile | null;
-  current: boolean;
-};
 
 const PROFILE_MATERIALIZATION = {
   children: ['profile/avatar', 'profile/hero'],
@@ -343,21 +239,6 @@ function extractMaterializedImage(
   return { blob, recordId: entry.record.id, format };
 }
 
-function sanitizeHttpUrl(raw: unknown): string | undefined {
-  if (typeof raw !== 'string') return undefined;
-  const trimmed = raw.trim();
-  if (!trimmed || trimmed.length > 500) return undefined;
-  try {
-    const parsed = new URL(trimmed);
-    if ((parsed.protocol !== 'http:' && parsed.protocol !== 'https:') || !parsed.hostname) {
-      return undefined;
-    }
-    return trimmed;
-  } catch {
-    return undefined;
-  }
-}
-
 export function sanitizeProfileJson(raw: unknown): ProfileData {
   if (!raw || typeof raw !== 'object' || Array.isArray(raw)) {
     return { displayName: '' };
@@ -365,7 +246,7 @@ export function sanitizeProfileJson(raw: unknown): ProfileData {
   const obj = raw as Record<string, unknown>;
   const str = (key: string): string | undefined =>
     typeof obj[key] === 'string' && (obj[key] as string).trim() ? (obj[key] as string).trim() : undefined;
-  const website = sanitizeHttpUrl(obj.website);
+  const website = sanitizeProfileUrl(obj.website);
   return {
     displayName: typeof obj.displayName === 'string' ? obj.displayName.trim() : '',
     ...(str('bio') ? { bio: str('bio') } : {}),
@@ -401,7 +282,7 @@ function buildUserProfile(
   for (const item of linkEntries) {
     if (contextId && item.record.contextId && !item.record.contextId.startsWith(contextId)) continue;
     const val = item.value;
-    const safeUrl = sanitizeHttpUrl(val?.url);
+    const safeUrl = sanitizeProfileUrl(val?.url);
     if (safeUrl && typeof val?.title === 'string') {
       links.push({
         recordId: item.record.id,
@@ -443,6 +324,22 @@ function buildUserProfile(
 }
 
 export class BrowserProfileService {
+  private readonly listeners = new Set<(ownerDid: string, profile: UserProfile) => void>();
+
+  subscribe(ownerDid: string, onProfile: (profile: UserProfile) => void): () => void {
+    const listener = (did: string, profile: UserProfile) => {
+      if (did === ownerDid) onProfile(profile);
+    };
+    this.listeners.add(listener);
+    return () => {
+      this.listeners.delete(listener);
+    };
+  }
+
+  private notify(ownerDid: string, profile: UserProfile): void {
+    for (const listener of this.listeners) listener(ownerDid, profile);
+  }
+
   private async readRealName(ownerDid: string): Promise<string> {
     try {
       const memories = await browserData.memories(ownerDid);
@@ -452,138 +349,47 @@ export class BrowserProfileService {
     }
   }
 
-  /**
-   * Observe the synced local profile via the SDK's native `RecordView`
-   * (`records.observe()`), which handles wake subscriptions, live sync updates,
-   * and replication currentness (`current`) automatically.
-   */
-  observe(ownerDid: string, onState: (state: ProfileViewState) => void): () => void {
-    if (!ownerDid) return () => {};
-    const controller = new AbortController();
-    const closers: Array<() => void | Promise<void>> = [];
-    let emitSeq = 0;
-
-    void browserData
-      .localAccess(ownerDid)
-      .then(async api => {
-        if (controller.signal.aborted || !api || api.connectedDid !== ownerDid) return;
-        const typed = api.using(ProfileModule);
-        if (typeof typed.records?.observe !== 'function') {
-          onState({ profile: null, current: false });
-          return;
-        }
-
-        const profileView = await typed.records.observe('profile', {
+  async load(ownerDid: string): Promise<UserProfile | null> {
+    if (!ownerDid) return null;
+    try {
+      const api = await browserData.localAccess(ownerDid);
+      if (!api || api.connectedDid !== ownerDid) return null;
+      const typed = api.using(ProfileModule);
+      const [localPage, realName] = await Promise.all([
+        typed.records.query('profile', {
           materialize: PROFILE_MATERIALIZATION,
           pagination: { limit: 1 },
-          signal: controller.signal,
+        }),
+        this.readRealName(ownerDid),
+      ]);
+      let root = localPage.records[0] as unknown as MaterializedProfileEntry | undefined;
+      let fromRemote = false;
+      if (!root) {
+        const remotePage = await typed.records.query('profile', {
+          from: ownerDid,
+          materialize: PROFILE_MATERIALIZATION,
+          pagination: { limit: 1 },
         });
-
-        if (controller.signal.aborted) {
-          await profileView.close();
-          return;
-        }
-
-        let linksContextId: string | undefined;
-        let linksView: Awaited<ReturnType<typeof typed.records.observe<'profile/link', true>>> | undefined;
-        let linksUnsub: (() => void) | undefined;
-        let openingLinksFor: string | undefined;
-        let openingLinksPromise: Promise<void> | undefined;
-
-        const closeLinksView = () => {
-          linksUnsub?.();
-          linksUnsub = undefined;
-          const prev = linksView;
-          linksView = undefined;
-          linksContextId = undefined;
-          openingLinksFor = undefined;
-          openingLinksPromise = undefined;
-          if (prev) void prev.close().catch(() => {});
-        };
-
-        const ensureLinksView = async (contextId: string | undefined) => {
-          if (!contextId) {
-            closeLinksView();
-            return;
-          }
-          if (linksContextId === contextId) return;
-          if (openingLinksFor === contextId && openingLinksPromise) {
-            await openingLinksPromise;
-            return;
-          }
-          closeLinksView();
-          openingLinksFor = contextId;
-          let opening!: Promise<void>;
-          opening = (async () => {
-            try {
-              const nextView = await typed.records.observe('profile/link', {
+        root = remotePage.records[0] as unknown as MaterializedProfileEntry | undefined;
+        fromRemote = Boolean(root);
+      }
+      const contextId = root?.record.contextId;
+      const linkEntries = contextId
+        ? ((
+            await typed.records
+              .query('profile/link', {
+                ...(fromRemote ? { from: ownerDid } : {}),
                 within: contextId,
                 materialize: true,
                 pagination: { limit: 50 },
-                signal: controller.signal,
-              });
-              if (controller.signal.aborted || openingLinksFor !== contextId) {
-                await nextView.close().catch(() => {});
-                return;
-              }
-              linksContextId = contextId;
-              linksView = nextView;
-              linksUnsub = nextView.subscribe(() => {
-                void publish();
-              });
-              await nextView.ready({ signal: controller.signal }).catch(() => {});
-            } catch {
-              if (openingLinksFor === contextId) openingLinksFor = undefined;
-            } finally {
-              if (openingLinksPromise === opening) openingLinksPromise = undefined;
-            }
-          })();
-          openingLinksPromise = opening;
-          await opening;
-        };
-
-        const publish = async () => {
-          const seq = ++emitSeq;
-          const profileSnap = profileView.getSnapshot();
-          if (profileSnap.status === 'loading') return;
-          if (profileSnap.status === 'error' && profileSnap.records.length === 0) {
-            onState({ profile: null, current: false });
-            return;
-          }
-          const root = profileSnap.records[0] as unknown as MaterializedProfileEntry | undefined;
-          await ensureLinksView(root?.record.contextId);
-          const linksSnap = linksView?.getSnapshot();
-          const realName = await this.readRealName(ownerDid);
-          if (controller.signal.aborted || seq !== emitSeq) return;
-          const profile = buildUserProfile(
-            root,
-            (linksSnap?.status === 'ready' ? linksSnap.records : []) as unknown as MaterializedLinkEntry[],
-            realName,
-          );
-          onState({ profile, current: profileSnap.status === 'ready' && profileSnap.current });
-        };
-
-        closers.push(
-          profileView.subscribe(() => {
-            void publish();
-          }),
-          () => closeLinksView(),
-          () => profileView.close(),
-        );
-        await publish();
-      })
-      .catch(() => {
-        if (!controller.signal.aborted) {
-          onState({ profile: null, current: false });
-        }
-      });
-
-    return () => {
-      controller.abort();
-      for (const close of closers.splice(0)) {
-        void Promise.resolve(close()).catch(() => {});
-      }
-    };
+              })
+              .catch(() => ({ records: [] }))
+          ).records as unknown as MaterializedLinkEntry[])
+        : [];
+      return buildUserProfile(root, linkEntries, realName);
+    } catch {
+      return null;
+    }
   }
 
   async save(ownerDid: string, input: ProfileSaveInput, current?: UserProfile | null): Promise<UserProfile> {
@@ -623,38 +429,29 @@ export class BrowserProfileService {
       path: 'profile/avatar' | 'profile/hero',
       file: Blob | File | null | undefined,
       existing: { blob?: Blob; recordId?: string; format?: string },
-      maxDimension: number,
       maxBytes: number,
+      label: string,
     ) => {
       if (!file) return existing;
-      const existingFormat =
-        existing.format ??
-        (
-          await typed.records
-            .query(path, { within: contextId, pagination: { limit: 1 } })
-            .catch(() => ({ records: [] }))
-        ).records[0]?.dataFormat;
-      const prepared = await prepareImageBlob(file, { maxDimension, maxBytes, targetMime: existingFormat });
-      const saved = await typed.records.set(path, { within: contextId, data: prepared, published: true });
-      return { blob: prepared, recordId: saved.id, format: prepared.type };
+      const image = validateProfileImage(file, maxBytes, label);
+      const saved = await typed.records.set(path, { within: contextId, data: image, published: true });
+      return { blob: image, recordId: saved.id, format: image.type };
     };
 
     const nextAvatar = await saveImage(
       'profile/avatar',
       input.avatarFile,
       { blob: current?.avatarBlob, recordId: current?.avatarRecordId, format: current?.avatarFormat },
-      1024,
       MAX_AVATAR_BYTES,
+      'Avatar image',
     );
     const nextHero = await saveImage(
       'profile/hero',
       input.heroFile,
       { blob: current?.heroBlob, recordId: current?.heroRecordId, format: current?.heroFormat },
-      2400,
       MAX_HERO_BYTES,
+      'Hero image',
     );
-    const { blob: nextAvatarBlob, recordId: nextAvatarRecordId, format: nextAvatarFormat } = nextAvatar;
-    const { blob: nextHeroBlob, recordId: nextHeroRecordId, format: nextHeroFormat } = nextHero;
 
     let finalLinks = current?.links ?? [];
     if (input.links !== undefined) {
@@ -762,23 +559,24 @@ export class BrowserProfileService {
     await markProfileOnboardingSeen(ownerDid);
     void api.agent?.sync?.sync('push', { did: ownerDid }).catch(() => {});
 
-    const placeholder = isPlaceholderDisplayName(profileData.displayName);
-    return {
+    const savedProfile: UserProfile = {
       exists: true,
       recordId: savedRoot.id,
       contextId,
       data: profileData,
-      ...(nextAvatarBlob ? { avatarBlob: nextAvatarBlob } : {}),
-      ...(nextAvatarRecordId ? { avatarRecordId: nextAvatarRecordId } : {}),
-      ...(nextAvatarFormat ? { avatarFormat: nextAvatarFormat } : {}),
-      ...(nextHeroBlob ? { heroBlob: nextHeroBlob } : {}),
-      ...(nextHeroRecordId ? { heroRecordId: nextHeroRecordId } : {}),
-      ...(nextHeroFormat ? { heroFormat: nextHeroFormat } : {}),
+      ...(nextAvatar.blob ? { avatarBlob: nextAvatar.blob } : {}),
+      ...(nextAvatar.recordId ? { avatarRecordId: nextAvatar.recordId } : {}),
+      ...(nextAvatar.format ? { avatarFormat: nextAvatar.format } : {}),
+      ...(nextHero.blob ? { heroBlob: nextHero.blob } : {}),
+      ...(nextHero.recordId ? { heroRecordId: nextHero.recordId } : {}),
+      ...(nextHero.format ? { heroFormat: nextHero.format } : {}),
       links: finalLinks,
       realName: savedRealName,
       isNewlyCreated: false,
-      isPlaceholderDisplayName: placeholder,
+      isPlaceholderDisplayName: isPlaceholderDisplayName(profileData.displayName),
     };
+    this.notify(ownerDid, savedProfile);
+    return savedProfile;
   }
 }
 

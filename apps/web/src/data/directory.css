@@ -137,19 +137,10 @@
   background: var(--surface-2);
   color: var(--ink-2);
 }
-.capture-policy > div {
-  flex: 1;
-}
 .capture-policy strong {
   font-size: 14px;
   font-weight: 600;
   color: var(--ink);
-}
-.capture-policy p {
-  font-size: 12px;
-  line-height: 1.6;
-  margin: 5px 0 0;
-  color: var(--ink-3);
 }
 .capture-policy select {
   max-width: 240px;
@@ -221,8 +212,6 @@
     padding: 12px 14px;
   }
   .capture-policy select {
-    max-width: 100%;
-    width: 100%;
     font-size: 16px;
   }
   .directory-return {

@@ -5,18 +5,14 @@ import { RSABSSA } from '@cloudflare/blindrsa-ts';
 import { BriandBlindTokenVerifier, type BlindIssuerJwk } from './blind-token-verifier.js';
 import { EntitlementLedger } from './entitlement-ledger.js';
 import {
-  PendingCreditsAmbiguousError,
-  PendingCreditsExpiredError,
   claimInviteAndSplitForWallet,
   clearMintConfigCache,
-  clearUnresolvedPendingBriandTokens,
-  computePendingBriandBatchId,
+  clearPendingBriandTokens,
   countMintTokenCredits,
   createMemoryStorage,
   createStarterStorageMessageListener,
   fromBase64Url,
   getOnboardingMintTokens,
-  getPendingBriandBatchId,
   getPendingBriandTokens,
   getSavedMintChangeCredits,
   hasUnresolvedOnboardingHandoff,
@@ -719,7 +715,7 @@ describe('src/mint-client blind invite redemption & allocation', () => {
       assert.equal(second.changeCredits, 2);
       assert.equal(second.status?.llmGrantedMicros, 7_000_000);
 
-      // 6. Ambiguous generic TOKEN_ALREADY_SPENT retains unresolved pending tokens instead of erasing them.
+      // 6. Ambiguous generic TOKEN_ALREADY_SPENT surfaces server error and retains pending tokens instead of erasing them.
       const otherDid = 'did:dht:ambiguous';
       await assert.rejects(
         () =>
@@ -738,7 +734,7 @@ describe('src/mint-client blind invite redemption & allocation', () => {
               throw err;
             },
           }),
-        err => err instanceof PendingCreditsAmbiguousError,
+        err => (err as { code?: string })?.code === 'TOKEN_ALREADY_SPENT',
       );
       assert.ok(getPendingBriandTokens(otherDid, storage).length >= 2, 'Ambiguous 409 must retain pending batch');
     } finally {
@@ -1000,11 +996,11 @@ describe('src/mint-client blind invite redemption & allocation', () => {
     assert.equal(mintConfigCalls, 0);
   });
 
-  it('pins pending-batch resolution to an opaque batch identity so stale Mark as resolved never clears a newer same-size batch and supports TOKEN_EXPIRED dismissal', async () => {
+  it('retains pending batches on TOKEN_ALREADY_SPENT and TOKEN_EXPIRED and clears only the target owner via clearPendingBriandTokens', async () => {
     clearMintConfigCache();
     const storage = createMemoryStorage();
-    const ownerDid = 'did:dht:batch-pin-owner';
-    const pendingKey = `briand:pending-briand-tokens:v1:${ownerDid}`;
+    const ownerA = 'did:dht:pending-clear-owner-a';
+    const ownerB = 'did:dht:pending-clear-owner-b';
 
     const batchA: BlindToken[] = [
       { kid: 'briand:vm-seat-30d:2026-Q4', msg: 'msg-a-1', sig: 'sig-a-1' },
@@ -1014,69 +1010,44 @@ describe('src/mint-client blind invite redemption & allocation', () => {
       { kid: 'briand:vm-seat-30d:2026-Q4', msg: 'msg-b-1', sig: 'sig-b-1' },
       { kid: 'briand:llm-usd5:2026-Q4', msg: 'msg-b-2', sig: 'sig-b-2' },
     ];
-    const batchAId = computePendingBriandBatchId(batchA);
-    const batchBId = computePendingBriandBatchId(batchB);
-    assert.notEqual(batchAId, batchBId, 'Same-size batches must have distinct opaque batch IDs');
+    storage.setItem(`briand:pending-briand-tokens:v1:${ownerA}`, JSON.stringify(batchA));
+    storage.setItem(`briand:pending-briand-tokens:v1:${ownerB}`, JSON.stringify(batchB));
 
-    // 1. Batch A hits ambiguous 409 -> error binds exact batchAId
-    storage.setItem(pendingKey, JSON.stringify(batchA));
-    let capturedBatchId = '';
+    // 1. Owner A hits TOKEN_ALREADY_SPENT -> server error propagates and tokens stay intact until explicitly cleared.
     await assert.rejects(
       () =>
         retryPendingBriandTokens({
-          ownerDid,
+          ownerDid: ownerA,
           storage,
           redeemOnGateway: async () => {
             throw Object.assign(new Error('already redeemed'), { code: 'TOKEN_ALREADY_SPENT', status: 409 });
           },
         }),
-      (err: unknown) => {
-        assert.ok(err instanceof PendingCreditsAmbiguousError);
-        capturedBatchId = err.batchId;
-        return true;
-      },
+      (err: unknown) => (err as { code?: string })?.code === 'TOKEN_ALREADY_SPENT',
     );
-    assert.equal(capturedBatchId, batchAId);
+    assert.equal(getPendingBriandTokens(ownerA, storage).length, 2);
 
-    // 2. Tab 1 resolves batch A and replaces it with same-size batch B (which failed with 503)
-    const clearedA = await clearUnresolvedPendingBriandTokens(ownerDid, batchAId, storage);
-    assert.equal(clearedA.cleared, true);
-    assert.equal(getPendingBriandTokens(ownerDid, storage).length, 0);
+    // 2. Owner-scoped clear removes owner A's pending batch without affecting owner B.
+    await clearPendingBriandTokens(ownerA, storage);
+    assert.equal(getPendingBriandTokens(ownerA, storage).length, 0);
+    assert.equal(getPendingBriandTokens(ownerB, storage).length, 2);
 
-    storage.setItem(pendingKey, JSON.stringify(batchB));
-    assert.equal(getPendingBriandBatchId(ownerDid, storage), batchBId);
-
-    // 3. Stale Tab 2 clicks Mark as resolved with batchAId -> MUST leave batch B intact!
-    const staleClear = await clearUnresolvedPendingBriandTokens(ownerDid, batchAId, storage);
-    assert.equal(staleClear.cleared, false);
-    assert.equal(staleClear.currentBatchId, batchBId);
-    assert.equal(staleClear.remainingCount, 2);
-    assert.equal(getPendingBriandTokens(ownerDid, storage).length, 2);
-    assert.equal(getPendingBriandBatchId(ownerDid, storage), batchBId);
-
-    // 4. Batch B hits TOKEN_EXPIRED -> surfaces PendingCreditsExpiredError with batchBId, preserves tokens until confirmed dismissal
-    let expiredBatchId = '';
+    // 3. Owner B hits TOKEN_EXPIRED -> server error propagates, tokens remain until explicitly cleared.
     await assert.rejects(
       () =>
         retryPendingBriandTokens({
-          ownerDid,
+          ownerDid: ownerB,
           storage,
           redeemOnGateway: async () => {
             throw Object.assign(new Error('Token key expired'), { code: 'TOKEN_EXPIRED', status: 400 });
           },
         }),
-      (err: unknown) => {
-        assert.ok(err instanceof PendingCreditsExpiredError);
-        expiredBatchId = err.batchId;
-        return true;
-      },
+      (err: unknown) => (err as { code?: string })?.code === 'TOKEN_EXPIRED',
     );
-    assert.equal(expiredBatchId, batchBId);
-    assert.equal(getPendingBriandTokens(ownerDid, storage).length, 2);
+    assert.equal(getPendingBriandTokens(ownerB, storage).length, 2);
 
-    const clearedExpired = await clearUnresolvedPendingBriandTokens(ownerDid, expiredBatchId, storage);
-    assert.equal(clearedExpired.cleared, true);
-    assert.equal(getPendingBriandTokens(ownerDid, storage).length, 0);
+    await clearPendingBriandTokens(ownerB, storage);
+    assert.equal(getPendingBriandTokens(ownerB, storage).length, 0);
   });
 
   it('serializes overlapping owner exchange and onboarding split reconciliation so recovered storage credits are never erased', async () => {
@@ -1221,7 +1192,7 @@ describe('src/mint-client blind invite redemption & allocation', () => {
     await runScenario('claimed-split');
   });
 
-  it('acquires owner lock before remote DELETE and recovers from a lost reclaim reply (#4), and classifies retired-key UNKNOWN_KEY_ID past redeemBefore as PendingCreditsExpiredError (#6)', async () => {
+  it('acquires owner lock before remote DELETE and recovers from a lost reclaim reply (#4)', async () => {
     clearMintConfigCache();
     const mint = await createTestMint();
     const store = new OnboardingStorageHandoffStore();
@@ -1318,67 +1289,6 @@ describe('src/mint-client blind invite redemption & allocation', () => {
       assert.equal(recRecovered.reclaim.reclaimed, true);
       assert.equal(recRecovered.reclaim.restoredCredits, 20);
       assert.equal(getSavedMintChangeCredits(ownerDid, mint.config, storage), 20);
-
-      // #6: Exchange 20cr -> lose gateway reply -> verifier returns UNKNOWN_KEY_ID after Mint drops retired key:
-      //   - BEFORE redeemBefore (temporary issuer fault): MUST NOT throw PendingCreditsExpiredError, preserves tokens
-      //   - AFTER redeemBefore (real key retirement): MUST throw PendingCreditsExpiredError carrying exact batchId
-      let gatewayError: Error = new Error('temporary 503');
-      await assert.rejects(
-        () =>
-          redeemInviteForBriand({
-            ownerDid,
-            mode: 'llm_only',
-            mintUrl: 'https://mint.example.test',
-            storage,
-            fetchFn: routedFetch,
-            redeemOnGateway: async () => {
-              throw gatewayError;
-            },
-          }),
-        /temporary 503/,
-      );
-      const pendingBatchId = getPendingBriandBatchId(ownerDid, storage);
-      assert.ok(pendingBatchId);
-
-      // Temporary UNKNOWN_KEY_ID while key is NOT past recorded redeemBefore -> preserves pending tokens (not expired)
-      const unknownKeyErr = Object.assign(new Error('Unknown signing key'), { code: 'UNKNOWN_KEY_ID', status: 400 });
-      await assert.rejects(
-        () =>
-          retryPendingBriandTokens({
-            ownerDid,
-            storage,
-            now: () => Date.now(),
-            redeemOnGateway: async () => {
-              throw unknownKeyErr;
-            },
-          }),
-        (err: unknown) =>
-          !(err instanceof PendingCreditsExpiredError) && (err as { code?: string })?.code === 'UNKNOWN_KEY_ID',
-      );
-      assert.equal(getPendingBriandTokens(ownerDid, storage).length > 0, true);
-
-      // Advance clock 45 days past fixture's 30-day redeemBefore -> UNKNOWN_KEY_ID maps to PendingCreditsExpiredError!
-      let expiredBatchId = '';
-      await assert.rejects(
-        () =>
-          retryPendingBriandTokens({
-            ownerDid,
-            storage,
-            now: () => Date.now() + 45 * 86_400_000,
-            redeemOnGateway: async () => {
-              throw unknownKeyErr;
-            },
-          }),
-        (err: unknown) => {
-          assert.ok(err instanceof PendingCreditsExpiredError);
-          expiredBatchId = err.batchId;
-          return true;
-        },
-      );
-      assert.equal(expiredBatchId, pendingBatchId);
-      const cleared = await clearUnresolvedPendingBriandTokens(ownerDid, expiredBatchId, storage);
-      assert.equal(cleared.cleared, true);
-      assert.equal(getPendingBriandTokens(ownerDid, storage).length, 0);
     } finally {
       ledger.close();
     }

@@ -6,7 +6,6 @@ import './theme';
 import '@fontsource-variable/dm-sans';
 import '@fontsource-variable/fraunces/full.css';
 import './styles.css';
-import './shared/workspace-base.css';
 
 window.addEventListener('vite:preloadError', event => {
   event.preventDefault();

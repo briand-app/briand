@@ -1,10 +1,10 @@
 import { useEffect, useRef, useState, type FormEvent } from 'react';
 import { ArrowDownToLine, LoaderCircle, RefreshCw } from 'lucide-react';
-import { api, type UsageMetric, type UsageResponse } from '../api';
+import type { UsageMetric, UsageResponse } from '../api';
+import { gatewayApi } from '../approval-service';
 import { browserData } from '../enbox';
-import { ensureInferenceSession } from '../inference-auth';
+import { downloadBlob } from '../shared/browser-utils';
 import { errorText } from '../shared/ui';
-import './usage.css';
 const day = 86400000;
 const integer = (value: string | null) => {
   if (value === null) return 'Not reported';
@@ -53,15 +53,16 @@ export default function UsagePanel({ ownerDid }: { ownerDid: string }) {
           throw new Error('Choose a date range of up to 366 days.');
         range = { from: new Date(start).toISOString(), to: new Date(end).toISOString() };
       }
-      const enbox = await browserData.localAccess(ownerDid);
-      await ensureInferenceSession(enbox);
-      if (!current()) return;
       const query = new URLSearchParams({
         ...range,
         limit: '50',
         ...(append && data?.nextCursor ? { cursor: data.nextCursor } : {}),
       });
-      const response = await api<UsageResponse>('/usage?' + query, { signal: abort.signal });
+      const response = await gatewayApi<UsageResponse>(
+        '/usage?' + query,
+        { signal: abort.signal },
+        { expectedOwner: ownerDid, requireConnectedPhase: false },
+      );
       if (!current()) return;
       if (
         response.accountId !== ownerDid ||
@@ -98,15 +99,12 @@ export default function UsagePanel({ ownerDid }: { ownerDid: string }) {
   }
   function download() {
     if (!data || ownerDid !== data.accountId) return;
-    const blob = new Blob([JSON.stringify({ ...data, exportScope: 'Loaded entries only' }, null, 2)], {
-      type: 'application/json',
-    });
-    const url = URL.createObjectURL(blob);
-    const anchor = document.createElement('a');
-    anchor.href = url;
-    anchor.download = 'briand-usage-' + today + '.json';
-    anchor.click();
-    setTimeout(() => URL.revokeObjectURL(url), 0);
+    downloadBlob(
+      new Blob([JSON.stringify({ ...data, exportScope: 'Loaded entries only' }, null, 2)], {
+        type: 'application/json',
+      }),
+      'briand-usage-' + today + '.json',
+    );
   }
   const summary = data?.summary;
   return (

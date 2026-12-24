@@ -12,6 +12,8 @@ import {
   parseMemoryCandidates,
   recallMemories,
   recallMemoriesDetailed,
+  redactSecrets,
+  redactSecretText,
   resolveMemorySet,
   scrubSecretFields,
   type MemoryRecord,
@@ -596,4 +598,107 @@ test('computeMemoryRevisionFingerprint indexes mergedFromIds and JSONL scanner p
   assert.equal(scan({ type: 'human', content: 'Tea.' }).userText, 'Tea.');
   assert.equal(scan({ type: 'message', role: 'user', content: 'Dark.' }).userText, 'Dark.');
   assert.equal(scan({ type: 'message', content: 'Ambiguous.' }).userText, undefined);
+});
+
+test('redactSecretText and redactSecrets redact inline tokens, URLs, Auth headers, PEMs, JWKs, JSON strings, secret keys, and circular/deep values', () => {
+  const jwt = 'eyJhbGciOiJIUzI1NiIsInR5cCI6IkpXVCJ9.eyJzdWIiOiIxMjM0NTY3ODkwIn0.signatureSecret123';
+  const pem =
+    '-----BEGIN PRIVATE KEY-----\nMIIEvQIBADANBgkqhkiG9w0BAQEFAASCBKcwggSjAgEAAoIBAQC\n-----END PRIVATE KEY-----';
+  const rsaJwk = {
+    kty: 'RSA',
+    n: 'rsa-pub-modulus',
+    e: 'AQAB',
+    d: 'rsa-priv-d-secret',
+    p: 'rsa-priv-p-secret',
+    q: 'rsa-priv-q-secret',
+    dp: 'rsa-priv-dp-secret',
+    dq: 'rsa-priv-dq-secret',
+    qi: 'rsa-priv-qi-secret',
+  };
+
+  const syntheticKeys = [
+    ['sk-proj-', 'abc1234567890XYZ'].join(''),
+    ['sk-or-v1-', '1234567890abcdef'].join(''),
+    ['ghp_', '1234567890abcdefghijklmnop'].join(''),
+    ['github_pat_', '1234567890abcdefghijklmnop'].join(''),
+    ['AKIA', 'IOSFODNN7EXAMPLE'].join(''),
+    ['AIza', 'SyD1234567890abcdefghijklmnopqrs'].join(''),
+    ['xoxb', '1234567890', 'abcdef1234567890'].join('-'),
+  ].join(', ');
+  assert.equal(
+    redactSecretText(`Keys: ${syntheticKeys}`),
+    'Keys: [redacted], [redacted], [redacted], [redacted], [redacted], [redacted], [redacted]',
+  );
+  assert.equal(redactSecretText(`Authorization: Bearer ${jwt}`), 'Authorization: Bearer [redacted]');
+  assert.equal(
+    redactSecretText(
+      'Connect https://alice:supersecretpass@host/v1 with Authorization: Basic YWxpY2U6cGFzcw== or Basic dXNlcjpwYXNz (Basic authentication docs)',
+    ),
+    'Connect https://[redacted]@host/v1 with Authorization: Basic [redacted] or Basic [redacted] (Basic authentication docs)',
+  );
+  assert.equal(
+    redactSecretText('GET https://api.example.com/v1?token=secret_tok_123&key=my_key_999&page=2'),
+    'GET https://api.example.com/v1?token=[redacted]&key=[redacted]&page=2',
+  );
+  assert.equal(redactSecretText(`Error: API_KEY=mysecret123456 on line 42`), 'Error: API_KEY=[redacted] on line 42');
+  assert.equal(redactSecretText(`Cert:\n${pem}\ndone`), 'Cert:\n[redacted]\ndone');
+  assert.equal(
+    redactSecretText('seed phrase: alpha bravo charlie delta echo foxtrot golf hotel india juliet kilo lima'),
+    '[redacted]',
+  );
+
+  // Embedded/truncated JSON JWK redacts private fields while preserving public fields
+  const truncatedRsa = redactSecretText(`Dump: ${JSON.stringify(rsaJwk).slice(0, -1)}`);
+  assert.ok(truncatedRsa.includes('"n":"rsa-pub-modulus"'));
+  assert.equal(truncatedRsa.includes('rsa-priv-'), false);
+
+  // Recursive object redaction: preserves token counts, redacts secret fields, JSON strings, JWKs, cycles, depth, proto keys
+  const cyclic: Record<string, unknown> = {
+    usage: { promptTokens: 120, completionTokens: 45, totalTokens: 165 },
+    password: 'hunter2secret',
+    token: 'opaque-tok-1',
+    oauthToken: 'opaque-tok-2',
+    nested: { 'auth.token': 'opaque-tok-3', safe: 'ok' },
+    okpJwk: { kty: 'OKP', crv: 'Ed25519', x: 'pub-x', d: 'priv-d-secret' },
+    octJwk: { kty: 'oct', k: 'sym-k-secret' },
+    rsaJwk,
+    jsonArgs: JSON.stringify({ apiKey: 'custom_secret_987', endpoint: 'https://x.test?access_token=at_123&p=1' }),
+    jwt,
+  };
+  cyclic.self = cyclic;
+  Object.defineProperty(cyclic, '__proto__', { value: { evil: true }, enumerable: true, configurable: true });
+  Object.defineProperty(cyclic, 'constructor', { value: { evil: true }, enumerable: true, configurable: true });
+
+  const redacted = redactSecrets(cyclic);
+  assert.deepEqual(redacted.usage, { promptTokens: 120, completionTokens: 45, totalTokens: 165 });
+  assert.equal(redacted.password, '[redacted]');
+  assert.equal(redacted.token, '[redacted]');
+  assert.equal(redacted.oauthToken, '[redacted]');
+  assert.deepEqual(redacted.nested, { 'auth.token': '[redacted]', safe: 'ok' });
+  assert.deepEqual(redacted.okpJwk, { kty: 'OKP', crv: 'Ed25519', x: 'pub-x', d: '[redacted]' });
+  assert.deepEqual(redacted.octJwk, { kty: 'oct', k: '[redacted]' });
+  assert.deepEqual(redacted.rsaJwk, {
+    kty: 'RSA',
+    n: 'rsa-pub-modulus',
+    e: 'AQAB',
+    d: '[redacted]',
+    p: '[redacted]',
+    q: '[redacted]',
+    dp: '[redacted]',
+    dq: '[redacted]',
+    qi: '[redacted]',
+  });
+  assert.deepEqual(JSON.parse(redacted.jsonArgs as string), {
+    apiKey: '[redacted]',
+    endpoint: 'https://x.test?access_token=[redacted]&p=1',
+  });
+  assert.equal(redacted.jwt, '[redacted]');
+  assert.equal(redacted.self, undefined);
+  assert.equal(Object.hasOwn(redacted, '__proto__'), false);
+  assert.equal(Object.hasOwn(redacted, 'constructor'), false);
+
+  // Depth bound (> 30) stops recursion cleanly
+  let deep: Record<string, unknown> = { leaf: 'ok' };
+  for (let i = 0; i < 35; i++) deep = { next: deep };
+  assert.doesNotThrow(() => redactSecrets(deep));
 });

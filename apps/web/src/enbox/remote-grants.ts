@@ -1,5 +1,5 @@
 import { DwnInterface, ensureDelegateX25519PrivateKey } from '@enbox/agent';
-import { type AuthManager, type Enbox, defineApplicationManifest } from '@enbox/browser';
+import { type Enbox, defineApplicationManifest } from '@enbox/browser';
 import { Convert } from '@enbox/common';
 import { DataStream, PermissionsModule } from '@enbox/dwn-sdk-js';
 import { sealDelegatedSessionForMachine } from '@briand/shared/capability-contract';
@@ -11,32 +11,22 @@ import {
   findDirectoryBundle,
 } from '../browser-protocols';
 import { baseIdentityBundles, buildApplicationManifest, mergeStoredSessionRevocations } from './auth-helpers';
-import { ACCESS_RANK, BrowserDataError, type ApprovedBundle, type BrowserSnapshot } from './types';
-
-export interface RemoteGrantsContext {
-  auth: () => Promise<AuthManager>;
-  access: (expectedOwner?: string) => Promise<Enbox>;
-  getEnbox: () => Enbox | undefined;
-  getSnapshot: () => BrowserSnapshot;
-  approvalKey: (did: string) => Promise<string>;
-  approvedBundles: () => Promise<ApprovedBundle[]>;
-  clearInFlightQueries: () => void;
-  grantsChanged: (addedModules: string[]) => void;
-}
+import type { BrowserDataClient } from './client';
+import { ACCESS_RANK, BrowserDataError, type ApprovedBundle } from './types';
 
 /** Discovers active grants minted on the owner's remote DWN for this browser's
  * delegate (for example via wallet cross-device inheritance or sibling fan-out)
  * and imports them locally without opening another wallet prompt. */
 export async function syncRemoteGrantsForClient(
-  ctx: RemoteGrantsContext,
+  client: BrowserDataClient,
   api: Enbox,
   ownerDid: string,
   delegateDid: string,
 ): Promise<{ addedModules: string[] }> {
   const isCurrentSession = async (): Promise<boolean> => {
-    if (ctx.getEnbox() !== api || api.connectedDid !== ownerDid) return false;
-    const auth = await ctx.auth();
-    return ctx.getEnbox() === api && auth.session?.did === ownerDid;
+    if (client.enbox !== api || api.connectedDid !== ownerDid) return false;
+    const auth = await client.auth();
+    return client.enbox === api && auth.session?.did === ownerDid;
   };
 
   if (!(await isCurrentSession())) return { addedModules: [] };
@@ -155,7 +145,7 @@ export async function syncRemoteGrantsForClient(
   }
 
   if (!(await isCurrentSession())) return { addedModules: [] };
-  const existingSaved = await ctx.approvedBundles();
+  const existingSaved = await client.approvedBundles();
   if (!(await isCurrentSession())) return { addedModules: [] };
   const beforeByModule = new Map(existingSaved.map(bundle => [bundle.definition.module, bundle]));
   const nextByModule = new Map<string, ApprovedBundle>(existingSaved.map(bundle => [bundle.definition.module, bundle]));
@@ -195,10 +185,10 @@ export async function syncRemoteGrantsForClient(
 
   if (bundlesChanged) {
     if (!(await isCurrentSession())) return { addedModules: [] };
-    const auth = await ctx.auth();
-    if (ctx.getEnbox() !== api || auth.session?.did !== ownerDid) return { addedModules: [] };
+    const auth = await client.auth();
+    if (client.enbox !== api || auth.session?.did !== ownerDid) return { addedModules: [] };
     await auth.agent.secrets.put(
-      await ctx.approvalKey(ownerDid),
+      await client.approvalKey(ownerDid),
       new TextEncoder().encode(JSON.stringify([...nextByModule.values()])),
     );
   }
@@ -249,8 +239,8 @@ export async function syncRemoteGrantsForClient(
   if (!(await isCurrentSession())) return { addedModules: [] };
   const resultModules = [...addedModules];
   if (importedCount > 0 || resultModules.length > 0) {
-    ctx.clearInFlightQueries();
-    ctx.grantsChanged(resultModules);
+    client.clearInFlightQueries();
+    client.grantsChanged(resultModules);
   }
   return { addedModules: resultModules };
 }
@@ -258,12 +248,12 @@ export async function syncRemoteGrantsForClient(
 /** Reuse the wallet approval already given to Briand. Credentials exist only
  * inside this call until sealed to the worker's verified public key. */
 export async function sealWorkspaceSessionForClient(
-  ctx: RemoteGrantsContext,
+  client: BrowserDataClient,
   machineId: string,
   machinePublicKeyJwk: JsonWebKey,
   grantGeneration: number,
 ) {
-  const api = await ctx.access();
+  const api = await client.access();
   const ownerDid = api.connectedDid;
   const delegateDid = api.delegateDid;
   if (!delegateDid || delegateDid === ownerDid) throw new BrowserDataError('Reconnect your wallet to continue.', 401);
@@ -288,7 +278,7 @@ export async function sealWorkspaceSessionForClient(
       ),
     ),
   ];
-  const bundles = await ctx.approvedBundles();
+  const bundles = await client.approvedBundles();
   for (const module of allowedProtocols) {
     const bundle = internalWorkspaceBundle(module) ?? findDirectoryBundle(module, bundles);
     if (bundle && !bundles.some(item => item.definition.module === module)) bundles.push(bundle);
@@ -333,7 +323,7 @@ export async function sealWorkspaceSessionForClient(
   const { portableDid: delegatePortableDid } = await ensureDelegateX25519PrivateKey(
     await api.agent.did.export({ didUri: delegateDid }),
   );
-  if (ctx.getSnapshot().did !== ownerDid || ctx.getEnbox() !== api)
+  if (client.snapshot.did !== ownerDid || client.enbox !== api)
     throw new BrowserDataError('The connected wallet changed.', 409);
   const envelope = await sealDelegatedSessionForMachine({
     ownerDid,

@@ -304,7 +304,6 @@ describe('Wave 4 consumer hardening', () => {
       ],
     ]);
     let offline = true;
-    let crdtClosed = false;
     let authDisconnected = false;
 
     const api: any = {
@@ -361,12 +360,6 @@ describe('Wave 4 consumer hardening', () => {
     internal.enbox = api;
     internal.snapshot = { phase: 'connected', did: owner, delegateDid: 'did:jwk:wave4', connection: 'active' };
     internal.initialized = Promise.resolve(internal.snapshot);
-    client.registerConversationCrdt({
-      drainOwner: async () => {},
-      closeOwner: async () => {
-        crdtClosed = true;
-      },
-    } as any);
 
     // Offline list() falls back to locally synced DWN records and marks completeness false.
     const listed = await client.list<any>('memory', owner);
@@ -374,15 +367,13 @@ describe('Wave 4 consumer hardening', () => {
     assert.equal(listed[0].content, 'Offline synced memory');
     assert.equal(client.readCompleteness('memory', owner), false);
 
-    // Pending record blocks normal disconnect BEFORE closing conversationCrdt.
+    // Pending record blocks normal disconnect while offline.
     await client.createDurable('memory', { content: 'Unsynced note', category: 'fact' }, owner);
     await assert.rejects(client.disconnect(), /offline/);
-    assert.equal(crdtClosed, false);
     assert.equal(authDisconnected, false);
 
     // Force disconnect clears local state even when offline.
     await client.disconnect({ force: true });
-    assert.equal(crdtClosed, true);
     assert.equal(authDisconnected, true);
     assert.equal(client.getSnapshot().phase, 'disconnected');
   });

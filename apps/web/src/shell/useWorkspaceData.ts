@@ -68,6 +68,25 @@ export function useWorkspaceData(bridgeRef: RefObject<WorkspaceDataBridge | null
     dataGeneration.current++;
   }, []);
 
+  const syncActiveMessages = useCallback(
+    (owner: string, knownConversations?: readonly Conversation[]) => {
+      const active = bridgeRef.current?.getActiveChat();
+      const targetId = active?.selected ?? null;
+      if (!targetId || active?.busy) return;
+      if (knownConversations && !knownConversations.some(c => c.id === targetId)) {
+        bridgeRef.current?.onSelectConversation(null);
+        return;
+      }
+      return browserData.messages(targetId, owner).then(msgs => {
+        const latest = bridgeRef.current?.getActiveChat();
+        if (browserData.getSnapshot().did !== owner) return;
+        if (!latest || latest.selected !== targetId || latest.busy) return;
+        bridgeRef.current?.onSetMessages(msgs);
+      });
+    },
+    [bridgeRef],
+  );
+
   useEffect(() => {
     const onConversationsUpdated = () => {
       const snap = browserData.getSnapshot();
@@ -78,26 +97,13 @@ export function useWorkspaceData(bridgeRef: RefObject<WorkspaceDataBridge | null
         .then(list => {
           if (browserData.getSnapshot().did !== owner) return;
           setConversations(list);
-          const active = bridgeRef.current?.getActiveChat();
-          const targetId = active?.selected ?? null;
-          if (targetId && !active?.busy) {
-            if (!list.some(c => c.id === targetId)) {
-              bridgeRef.current?.onSelectConversation(null);
-              return;
-            }
-            return browserData.messages(targetId, owner).then(msgs => {
-              const latest = bridgeRef.current?.getActiveChat();
-              if (browserData.getSnapshot().did !== owner) return;
-              if (!latest || latest.selected !== targetId || latest.busy) return;
-              bridgeRef.current?.onSetMessages(msgs);
-            });
-          }
+          return syncActiveMessages(owner, list);
         })
         .catch(() => {});
     };
     window.addEventListener('enbox:conversations-updated', onConversationsUpdated);
     return () => window.removeEventListener('enbox:conversations-updated', onConversationsUpdated);
-  }, [bridgeRef]);
+  }, [syncActiveMessages]);
 
   /** Suggested memories awaiting a decision. */
   const memoriesToReview = useMemo(
@@ -141,21 +147,8 @@ export function useWorkspaceData(bridgeRef: RefObject<WorkspaceDataBridge | null
     lastCompletedJobs.current = signature;
     if (!browser.did || !backgroundWork.jobs.some(job => job.status === 'succeeded')) return;
     void refreshData().catch(() => {});
-    const owner = browser.did;
-    const active = bridgeRef.current?.getActiveChat();
-    const targetId = active?.selected ?? null;
-    if (targetId && !active?.busy) {
-      void browserData
-        .messages(targetId, owner)
-        .then(records => {
-          const latest = bridgeRef.current?.getActiveChat();
-          if (browserData.getSnapshot().did !== owner) return;
-          if (!latest || latest.selected !== targetId || latest.busy) return;
-          bridgeRef.current?.onSetMessages(records);
-        })
-        .catch(() => {});
-    }
-  }, [backgroundWork.jobs, browser.did, refreshData, bridgeRef]);
+    void syncActiveMessages(browser.did)?.catch(() => {});
+  }, [backgroundWork.jobs, browser.did, refreshData, syncActiveMessages]);
 
   const saveMemory = useCallback(
     async (e: FormEvent) => {

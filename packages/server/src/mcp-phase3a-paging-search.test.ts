@@ -5,8 +5,6 @@ import type { Enbox } from '@enbox/api';
 import { BRIAND_PROTOCOL_URI as ASSISTANT_PROTOCOL_URI } from '@briand/shared/briand-protocol';
 import { PROTOCOL_CATALOG } from '@briand/shared/protocol-catalog';
 import { NOTEBOOK_PROTOCOL_URI } from '@briand/shared/notebook-crdt';
-import { SESSION_PROTOCOL_URI, SessionProtocol, sessionConversationKey } from '@briand/shared/session-protocol';
-import { SessionDocument, projectSessionMessages } from '@briand/shared/session-crdt';
 import { purgeTargetDigest } from '@briand/shared/purge-plan';
 import type {
   BackgroundDataOperation,
@@ -46,7 +44,7 @@ function makeEntry(overrides: Partial<import('@briand/shared/capability-contract
   } as import('@briand/shared/capability-contract').ConnectorRegistrationEntry;
 }
 
-/** Synthetic paged Enbox mock with configurable records, conversations, messages, and CRDT deltas. */
+/** Synthetic paged Enbox mock with configurable records, conversations, and messages. */
 function createSyntheticEnbox(fixture: {
   moduleRecords?: Array<{
     id: string;
@@ -67,8 +65,6 @@ function createSyntheticEnbox(fixture: {
     createdAt: string;
     replyTo?: string;
   }>;
-  sessionAnchors?: Array<{ id: string; contextId: string; conversationId: string; conversationKey: string }>;
-  sessionDeltas?: Array<{ id: string; parentId: string; contextId: string; bytes: Uint8Array; timestamp?: string }>;
   messageQueryStatus?: number;
   stallCursor?: boolean;
 }) {
@@ -206,44 +202,9 @@ function createSyntheticEnbox(fixture: {
         },
       },
     },
-    using: (proto: unknown) => ({
+    using: () => ({
       records: {
-        query: async (path: string, opts?: { filter?: { tags?: { conversationKey?: string } }; within?: string }) => {
-          if (proto === SessionProtocol && path === 'session') {
-            const key = opts?.filter?.tags?.conversationKey;
-            const anchors = (fixture.sessionAnchors ?? []).filter(a => !key || a.conversationKey === key);
-            return makeAsyncPage(
-              anchors.map(a => ({
-                id: a.id,
-                module: SESSION_PROTOCOL_URI,
-                modulePath: 'session',
-                contextId: a.contextId,
-                tags: { conversationKey: a.conversationKey },
-                value: async () => ({
-                  schemaVersion: 1,
-                  conversationId: a.conversationId,
-                  createdAt: '2026-12-18T00:00:00.000Z',
-                }),
-              })),
-            );
-          }
-          if (proto === SessionProtocol && path === 'session/delta') {
-            const deltas = (fixture.sessionDeltas ?? []).filter(d => !opts?.within || d.contextId === opts.within);
-            return makeAsyncPage(
-              deltas.map(d => ({
-                id: d.id,
-                module: SESSION_PROTOCOL_URI,
-                modulePath: 'session/delta',
-                parentId: d.parentId,
-                contextId: d.contextId,
-                timestamp: d.timestamp ?? '2026-12-18T00:00:00.000Z',
-                squash: false,
-                value: async () => d.bytes,
-              })),
-            );
-          }
-          return makeAsyncPage([]);
-        },
+        query: async () => makeAsyncPage([]),
       },
     }),
   };
@@ -578,11 +539,11 @@ test('Plan 10: background collection exceeding 10,000 rows pages past scan budge
   }
 });
 
-test('Plan 09: delegated & background session_search find markers after char 600, in msg 13, and past conv 200; enforces metadata-only, CRDT parity, tombstones, foreign refs & pure reads', async () => {
+test('Plan 09: delegated & background session_search find markers after char 600, in msg 13, and past conv 200; enforces metadata-only, deterministic ordering, isolation & pure reads', async () => {
   const longMessage = `${'lorem ipsum '.repeat(60)}MARKER_AFTER_600 trailing detail.`;
   assert.ok(longMessage.indexOf('MARKER_AFTER_600') > 600);
 
-  // Build 205 conversations; conv-001 has 15 messages (marker in msg 13 + marker after char 600 + secret leak + deleted msg + foreign ref); conv-205 has marker past 200.
+  // Build 205 conversations; conv-001 has 14 messages (marker in msg 13 + marker after char 600 + secret leak in msg 14); conv-205 has marker past 200.
   const conversations = Array.from({ length: 205 }, (_, i) => ({
     id: `conv-${String(i + 1).padStart(3, '0')}`,
     title: i === 204 ? 'Deep Conversation 205' : `Thread ${i + 1}`,
@@ -598,7 +559,7 @@ test('Plan 09: delegated & background session_search find markers after char 600
     content: string;
     createdAt: string;
   }> = [];
-  for (let m = 1; m <= 15; m++) {
+  for (let m = 1; m <= 14; m++) {
     nativeMessages.push({
       id: `c1-msg-${String(m).padStart(2, '0')}`,
       logicalId: `c1-msg-${String(m).padStart(2, '0')}`,
@@ -611,13 +572,11 @@ test('Plan 09: delegated & background session_search find markers after char 600
             ? 'This is message 13 containing MARKER_MSG_13 for testing.'
             : m === 14
               ? 'Leaked key sk-ant-api03-1234567890abcdef1234567890abcdef1234567890abcdef should never appear.'
-              : m === 15
-                ? 'TOMBSTONED_MESSAGE_SECRET should stay hidden.'
-                : `Ordinary message ${m} in conv-001.`,
-      createdAt: '2026-12-18T01:00:00.000Z', // Deliberately equal timestamp to verify deterministic CRDT ordering!
+              : `Ordinary message ${m} in conv-001.`,
+      createdAt: '2026-12-18T01:00:00.000Z', // Deliberately equal timestamp to verify deterministic ID tie-break ordering!
     });
   }
-  // Foreign message in conv-002 that a crafted CRDT reference tries to import into conv-001
+  // Foreign message in conv-002 must never leak into conv-001
   nativeMessages.push({
     id: 'foreign-msg-99',
     logicalId: 'foreign-msg-99',
@@ -636,53 +595,19 @@ test('Plan 09: delegated & background session_search find markers after char 600
     createdAt: '2026-12-18T02:00:00.000Z',
   });
 
-  // Build real SessionDocument CRDT frame for conv-001:
-  // - Renames title to "CRDT Renamed Thread"
-  // - Tombstones c1-msg-15
-  // - Injects a foreign reference to foreign-msg-99 (must be rejected by projectSessionMessages!)
-  // - Links c1-msg-03 after c1-msg-01 (causal order despite equal timestamps)
-  const crdtDoc = new SessionDocument('conv-001');
-  crdtDoc.seedLegacy(
-    { id: 'conv-001', title: 'Thread 1' },
-    nativeMessages.filter(m => m.conversationId === 'conv-001'),
-  );
-  crdtDoc.rename('CRDT Renamed Thread');
-  crdtDoc.removeMessage('c1-msg-15');
-  crdtDoc.upsertMessage({
-    logicalId: 'foreign-msg-99',
-    recordId: 'foreign-msg-99',
-    role: 'user',
-    createdAt: '2026-12-18T01:00:00.000Z',
-  });
-  const crdtFrame = crdtDoc.exportFrame();
-  const browserExpected = projectSessionMessages(crdtDoc.snapshot(), nativeMessages);
-  assert.equal(
-    browserExpected.some(m => m.id === 'c1-msg-15'),
-    false,
-    'browser projection omits tombstoned message',
-  );
-  assert.equal(
-    browserExpected.some(m => m.id === 'foreign-msg-99'),
-    false,
-    'browser projection omits foreign message',
-  );
-
-  const conv1Key = await sessionConversationKey(OWNER_DID, 'conv-001');
   const enbox = createSyntheticEnbox({
     conversations,
     messages: nativeMessages,
-    sessionAnchors: [{ id: 'anchor-1', contextId: 'anchor-1', conversationId: 'conv-001', conversationKey: conv1Key }],
-    sessionDeltas: [{ id: 'delta-1', parentId: 'anchor-1', contextId: 'anchor-1', bytes: crdtFrame }],
   });
 
-  // 1. Delegated Enbox reader: CRDT parity, markers after 600 & in msg 13 & past conv 200
+  // 1. Delegated Enbox reader: deterministic native BriandProtocol ordering, markers after 600 & in msg 13 & past conv 200
   const page1 = await querySessionsPageFromEnbox(enbox, { maxConversations: 100 });
   const conv1 = page1.sessions.find(s => s.id === 'conv-001')!;
-  assert.equal(conv1.title, 'CRDT Renamed Thread', 'CRDT rename applied');
+  assert.equal(conv1.title, 'Thread 1');
   assert.deepEqual(
     conv1.messages?.map(m => m.id),
-    browserExpected.map(m => m.id),
-    'MCP reader and browser agree identically on CRDT order, tombstones, and foreign ref rejection',
+    nativeMessages.filter(m => m.conversationId === 'conv-001').map(m => m.id),
+    'MCP reader orders native BriandProtocol messages deterministically and isolates foreign conversations',
   );
 
   // Wrap delegated reader in MemoryMcpServer to test session_search end-to-end
@@ -714,7 +639,7 @@ test('Plan 09: delegated & background session_search find markers after char 600
   assert.equal(hit600.sessions[0].matchedMessageId, 'c1-msg-02');
   assert.match(hit600.sessions[0].matchSnippet ?? '', /MARKER_AFTER_600/);
   assert.equal(hit600.sessions[0].citationUrl, 'https://briand.app/?conversation=conv-001&message=c1-msg-02');
-  // Credential-bearing message c1-msg-14 AND tombstoned c1-msg-15 excluded from messageCount (15 - 2 = 13)
+  // Credential-bearing message c1-msg-14 excluded from messageCount (14 - 1 = 13)
   assert.equal(hit600.sessions[0].messageCount, 13);
 
   // Marker in message 13 (beyond old 12-message buffer!)
@@ -725,11 +650,11 @@ test('Plan 09: delegated & background session_search find markers after char 600
   assert.equal(hit13.sessions[0].matchedMessageId, 'c1-msg-13');
   assert.equal(hit13.sessions[0].citationUrl, 'https://briand.app/?conversation=conv-001&message=c1-msg-13');
 
-  // Tombstoned & credential-leaked messages never match
-  const hitTombstone = (await mcp.callTool('session_search', { query: 'TOMBSTONED_MESSAGE_SECRET' })) as {
+  // Credential-leaked and foreign messages never match
+  const hitLeak = (await mcp.callTool('session_search', { query: 'sk-ant-api03' })) as {
     sessions: unknown[];
   };
-  assert.equal(hitTombstone.sessions.length, 0);
+  assert.equal(hitLeak.sessions.length, 0);
   const hitForeign = (await mcp.callTool('session_search', {
     conversationId: 'conv-001',
     messageId: 'foreign-msg-99',

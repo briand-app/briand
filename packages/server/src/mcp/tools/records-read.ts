@@ -6,7 +6,7 @@ import { parseTemporalBound, type RecordSortOrder } from '@briand/shared/record-
 import { isCrdtDeltaPath } from '../record-cursor.js';
 import { directoryModule, readConnectedProfile } from '../server/profile.js';
 import { type McpServerContext, type McpToolHandler, MemoryMcpError, parentContext } from '../server/types.js';
-import { isPermissionError } from '../session-reader.js';
+import { isPermissionError } from '../stores/enbox-assistant-queries.js';
 
 function parseRecordQueryParams(args: Record<string, unknown>) {
   const since = parseTemporalBound(args.since, 'start');

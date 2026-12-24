@@ -1,21 +1,17 @@
 import { createHash, randomBytes } from 'node:crypto';
 import { NOTEBOOK_PROTOCOL_URI } from '@briand/shared/notebook-crdt';
-import { SESSION_PROTOCOL_URI } from '@briand/shared/session-protocol';
 import { canonicalJson } from '@briand/shared/record-schema';
 import { MemoryMcpError } from './server/types.js';
 
 /**
- * Returns true for collaborative CRDT delta paths (Notebook `notebook/page/delta`
- * and Session `session/delta`) that must never appear in generic record search results.
+ * Returns true for collaborative CRDT delta paths (Notebook `notebook/page/delta`)
+ * that must never appear in generic record search results.
  */
 export function isCrdtDeltaPath(moduleUri: string, path: string): boolean {
   const cleanPath = path.trim().replace(/^\/+|\/+$/g, '');
   if (!cleanPath) return false;
   if (moduleUri === NOTEBOOK_PROTOCOL_URI) {
     return cleanPath === 'delta' || cleanPath.endsWith('/delta');
-  }
-  if (moduleUri === SESSION_PROTOCOL_URI) {
-    return cleanPath === 'session/delta' || cleanPath === 'delta';
   }
   return false;
 }

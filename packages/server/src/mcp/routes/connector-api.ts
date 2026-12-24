@@ -1,6 +1,6 @@
 import { type ConnectorRegistrationEntry, connectorLineageGeneration } from '@briand/shared/capability-contract';
 import { isReservedModule } from '@briand/shared/reserved-modules';
-import { isPermissionError } from '../session-reader.js';
+import { isPermissionError } from '../stores/enbox-assistant-queries.js';
 import express, { type Request, type Router } from 'express';
 import { TurnError } from '../../http-error.js';
 import type { InferenceAuth } from '../../inference-auth.js';

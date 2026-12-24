@@ -225,7 +225,7 @@ function Collection({
   }
   if (!hasAccess || denied)
     return (
-      <div className="background-empty data-access">
+      <div className="empty-box data-access">
         <h3>{foreignParent ? `Start with ${detail.label} first` : `Allow access to ${detail.label}`}</h3>
         <p>
           {foreignParent
@@ -245,7 +245,7 @@ function Collection({
           </button>
         </div>
         {error && (
-          <p className="background-error" role="alert">
+          <p className="inline-error" role="alert">
             {error}
           </p>
         )}
@@ -253,7 +253,7 @@ function Collection({
     );
   if (error)
     return (
-      <p className="background-error" role="alert">
+      <p className="inline-error" role="alert">
         {error}{' '}
         <button className="text-button" onClick={() => setAttempt(value => value + 1)}>
           Retry
@@ -270,7 +270,7 @@ function Collection({
     return parentContextId ? (
       <p className="record-note">No {plural(label).toLowerCase()} yet.</p>
     ) : (
-      <div className="background-empty data-access">
+      <div className="empty-box data-access">
         <h3>No {plural(label).toLowerCase()} yet</h3>
         <p>
           {foreignParent
@@ -607,7 +607,7 @@ export default function DataRecords({
   }, []);
   if (error)
     return (
-      <p className="background-error" role="alert">
+      <p className="inline-error" role="alert">
         {error}
       </p>
     );
@@ -617,7 +617,7 @@ export default function DataRecords({
         <LoaderCircle className="spin" size={14} /> Loading records…
       </p>
     );
-  if (!roots.length) return <p className="background-muted">These records are managed by their dedicated view.</p>;
+  if (!roots.length) return <p className="muted">These records are managed by their dedicated view.</p>;
   return (
     <div className="record-tree">
       {focusedRecordId && citationState === 'missing' && (
@@ -628,7 +628,7 @@ export default function DataRecords({
           </p>
         </div>
       )}
-      {!parentSetup.hasOwnRoot && parentSetup.summary && <p className="background-muted">{parentSetup.summary}</p>}
+      {!parentSetup.hasOwnRoot && parentSetup.summary && <p className="muted">{parentSetup.summary}</p>}
       {roots.map(root => {
         const foreign = root.detail.protocol !== detail.protocol;
         const heading = foreign

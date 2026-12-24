@@ -1,11 +1,10 @@
 import { useCallback, useEffect, useMemo, useRef, useState } from 'react';
-import { ApiError, clearInferenceSessionToken, synthesizeSpeech, transcribeSpeech } from '../api';
+import { ApiError, type SpeechTranscriptionResponse } from '../api';
+import { gatewayApi, gatewayFetch } from '../approval-service';
 import { browserBackground } from '../background-client';
 import type { ChatSendFn } from '../chat/types';
 import type { ChatTurnController } from '../chat/useChatTurn';
-import { browserData } from '../enbox';
 import { errorText } from '../error-text';
-import { ensureInferenceSession, retrySignInNow } from '../inference-auth';
 import type { WorkspaceSessionController } from '../shell/useWorkspaceSession';
 import type { CapturedVoiceAudio } from '../voice-capture';
 import { useVoiceDictation } from './VoiceDictation';
@@ -35,31 +34,6 @@ function composeDictatedDraft(saved: SavedSelection | null, fallbackDraft: strin
   const combined = `${before}${leadingSpace}${spokenText}${trailingSpace}${after}`.slice(0, 24_000);
   const caret = Math.min(combined.length, before.length + leadingSpace.length + spokenText.length);
   return { combined, caret };
-}
-
-async function runAuthenticatedVoiceRequest<T>(
-  missingWalletMessage: string,
-  signal: AbortSignal,
-  request: () => Promise<T>,
-): Promise<T> {
-  const owner = browserData.getSnapshot().did;
-  if (!owner) throw new Error(missingWalletMessage);
-  const enbox = await browserData.localAccess(owner);
-  retrySignInNow();
-  await ensureInferenceSession(enbox);
-  if (browserData.getSnapshot().did !== owner) throw new Error('The connected wallet changed.');
-  try {
-    return await request();
-  } catch (err) {
-    if (err instanceof ApiError && err.status === 401 && !signal.aborted) {
-      clearInferenceSessionToken();
-      retrySignInNow();
-      await ensureInferenceSession(enbox);
-      if (browserData.getSnapshot().did !== owner) throw new Error('The connected wallet changed.');
-      return await request();
-    }
-    throw err;
-  }
 }
 
 export interface UseChatVoiceOptions {
@@ -130,14 +104,19 @@ export function useChatVoice({ session, chat, hasDraftAttachments }: UseChatVoic
     }
   }, [composerRef, draftRef]);
 
-  const handleVoiceTranscribe = useCallback(
-    (audio: CapturedVoiceAudio, signal: AbortSignal) =>
-      runAuthenticatedVoiceRequest('Connect your wallet before using voice dictation.', signal, async () => {
-        const result = await transcribeSpeech({ audio: audio.audio, format: audio.format }, signal);
-        return result.text;
-      }),
-    [],
-  );
+  const handleVoiceTranscribe = useCallback(async (audio: CapturedVoiceAudio, signal: AbortSignal) => {
+    const result = await gatewayApi<SpeechTranscriptionResponse>(
+      '/inference/transcribe',
+      { method: 'POST', body: JSON.stringify({ audio: audio.audio, format: audio.format }), signal },
+      {
+        requireConnectedPhase: false,
+        retrySignIn: true,
+        timeoutMs: 35_000,
+        missingWalletMessage: 'Connect your wallet before using voice dictation.',
+      },
+    );
+    return result.text;
+  }, []);
 
   const handleVoiceCancelTranscript = useCallback(() => {
     const saved = composerSelectionRef.current;
@@ -190,13 +169,36 @@ export function useChatVoice({ session, chat, hasDraftAttachments }: UseChatVoic
   const voiceCancelRef = useRef(voice.cancel);
   voiceCancelRef.current = voice.cancel;
 
-  const handleVoiceSynthesize = useCallback(
-    (spokenText: string, voiceId: string, signal: AbortSignal) =>
-      runAuthenticatedVoiceRequest('Connect your wallet before using voice playback.', signal, () =>
-        synthesizeSpeech({ text: spokenText, ...(voiceId ? { voice: voiceId } : {}) }, signal),
-      ),
-    [],
-  );
+  const handleVoiceSynthesize = useCallback(async (spokenText: string, voiceId: string, signal: AbortSignal) => {
+    const response = await gatewayFetch(
+      '/inference/speak',
+      {
+        method: 'POST',
+        headers: { 'Content-Type': 'application/json' },
+        body: JSON.stringify({ text: spokenText, ...(voiceId ? { voice: voiceId } : {}) }),
+        signal,
+      },
+      {
+        requireConnectedPhase: false,
+        retrySignIn: true,
+        timeoutMs: 35_000,
+        missingWalletMessage: 'Connect your wallet before using voice playback.',
+      },
+    );
+    if (!response.ok) {
+      const data = await response.json().catch(() => ({}));
+      throw new ApiError(
+        typeof data.error === 'string' ? data.error : `Voice playback failed (${response.status}).`,
+        response.status,
+        [],
+        typeof data.code === 'string' ? data.code : undefined,
+      );
+    }
+    return {
+      audio: await response.arrayBuffer(),
+      contentType: response.headers.get('content-type') || 'audio/mpeg',
+    };
+  }, []);
 
   useEffect(() => {
     return () => {

@@ -1,5 +1,4 @@
 import type { Conversation, Message } from './api';
-import { browserConversationCrdt } from './conversation-crdt';
 import { browserData } from './enbox';
 
 export interface ExternalConversationMessage {
@@ -69,7 +68,6 @@ type ImportBatch = {
   importMap: Record<string, ImportedConversationMapEntry>;
   convs: Array<Conversation & { id: string }>;
   msgs: Map<string, Message[]>;
-  crdt?: boolean;
   dirty?: boolean;
 };
 
@@ -185,24 +183,10 @@ export async function upsertExternalConversationToDwn(
   }
 
   if (!isImportActive(owner, options?.signal)) return null;
-  if (addedMessages > 0 || created) {
-    if (!created && addedMessages > 0) {
-      await browserData
-        .updateDurable<Conversation>('conversation', targetConv.id, { updatedAt: convUpdatedAt }, owner)
-        .catch(() => undefined);
-    }
-    if (!isImportActive(owner, options?.signal)) return null;
-    try {
-      const canCrdt = batch
-        ? (batch.crdt ??= await browserConversationCrdt.authorized(owner).catch(() => false))
-        : await browserConversationCrdt.authorized(owner);
-      if (canCrdt) {
-        if (!isImportActive(owner, options?.signal)) return null;
-        await browserConversationCrdt.adopt(owner, targetConv, convMessages);
-      }
-    } catch {
-      /* CRDT adoption is best-effort if session protocol is not yet refreshed */
-    }
+  if (!created && addedMessages > 0) {
+    await browserData
+      .updateDurable<Conversation>('conversation', targetConv.id, { updatedAt: convUpdatedAt }, owner)
+      .catch(() => undefined);
   }
 
   if (!isImportActive(owner, options?.signal)) return null;

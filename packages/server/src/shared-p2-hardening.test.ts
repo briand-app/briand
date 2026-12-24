@@ -26,10 +26,10 @@ const mkBundle = (id: string, uses?: Record<string, string>, keywords?: string[]
 };
 
 test('shared hardening: registries, cycles/depth/prototypes, DST, embeddings, temporal, HTTP helpers', async () => {
-  assert.equal(Object.keys(bgData.BACKGROUND_DATA_OPERATION_META).length, 15);
+  assert.equal(Object.keys(bgData.BACKGROUND_DATA_OPERATION_META).length, 14);
   const groups = [
     ['status check-access', true, 'control', false],
-    ['query exists read-record attachment read-file notebook-read session-snapshots', true, 'read', true],
+    ['query exists read-record attachment read-file notebook-read', true, 'read', true],
     ['commit write-attachment write-file promote-attachment-to-file notebook-write', false, 'write', false],
     ['delete', false, 'delete', false],
   ] as const;

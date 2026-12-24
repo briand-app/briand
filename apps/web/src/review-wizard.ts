@@ -1,6 +1,7 @@
 import type { CaptureReview, CaptureUncertainField, CaptureValidationIssue } from '@briand/shared/workspace-protocol';
 import { resolveSchema, type JsonSchema } from '@briand/shared/json-schema';
 import { displayValue, fieldShape, humanize, isTechnicalField } from '@briand/shared/record-display';
+import { safeWebSourceUrl } from '@briand/shared/web-sources';
 
 export interface ReviewDraftState {
   selected: boolean;
@@ -280,13 +281,8 @@ export function draftClientIssues(data: Record<string, unknown>, schema: JsonSch
     } else if (shape.kind === 'Email address' && typeof val === 'string' && !BASIC_EMAIL_RE.test(val.trim())) {
       issues.push({ path: key, message: 'enter a valid email address' });
     } else if (shape.kind === 'Web address' && typeof val === 'string') {
-      try {
-        const parsed = new URL(val.trim());
-        if (parsed.protocol !== 'https:' && parsed.protocol !== 'http:') {
-          issues.push({ path: key, message: 'use an http:// or https:// web address' });
-        }
-      } catch {
-        issues.push({ path: key, message: 'enter a valid web address' });
+      if (!safeWebSourceUrl(val.trim())) {
+        issues.push({ path: key, message: 'use a valid http:// or https:// web address' });
       }
     }
   }

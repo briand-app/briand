@@ -1,52 +1,52 @@
-import { api, ApiError, clearInferenceSessionToken } from './api';
+import { api, ApiError, apiCredentials, apiUrl, authHeaders, clearInferenceSessionToken } from './api';
 import { browserData } from './enbox';
-import { ensureGatewaySession } from './inference-auth';
+import { ensureInferenceSession, retrySignInNow } from './inference-auth';
 
 export interface GatewayApiOptions {
   expectedOwner?: string;
   timeoutMs?: number;
+  fallbackError?: string;
   friendlyNetworkError?: boolean;
   requireConnectedPhase?: boolean;
+  retrySignIn?: boolean;
+  missingWalletMessage?: string;
   browserData?: {
     getSnapshot(): { phase: string; did?: string };
     localAccess?(expectedOwner?: string): Promise<any>;
   };
 }
 
-export async function gatewayApi<T>(
-  path: string,
-  init: RequestInit = {},
-  expectedOwnerOrOptions?: string | GatewayApiOptions,
+function normalizeOptions(expectedOwnerOrOptions?: string | GatewayApiOptions): GatewayApiOptions {
+  return typeof expectedOwnerOrOptions === 'string'
+    ? { expectedOwner: expectedOwnerOrOptions }
+    : (expectedOwnerOrOptions ?? {});
+}
+
+async function withGatewaySession<T>(
+  opts: GatewayApiOptions,
+  signal: AbortSignal | null | undefined,
+  send: (owner: string) => Promise<T>,
+  isUnauthorized: (value: T) => boolean = () => false,
 ): Promise<T> {
-  const opts: GatewayApiOptions =
-    typeof expectedOwnerOrOptions === 'string'
-      ? { expectedOwner: expectedOwnerOrOptions }
-      : (expectedOwnerOrOptions ?? {});
   const dataClient = opts.browserData ?? browserData;
   const snap = dataClient.getSnapshot();
   const owner = opts.expectedOwner ?? snap.did;
   if (opts.requireConnectedPhase !== false) {
     if (snap.phase !== 'connected' || !snap.did || !dataClient.localAccess) {
-      throw new Error('Connect your wallet before using workspace controls.');
+      throw new Error(opts.missingWalletMessage ?? 'Connect your wallet before using workspace controls.');
     }
   } else if (!owner || !dataClient.localAccess) {
-    throw new Error('Connect your wallet first.');
+    throw new Error(opts.missingWalletMessage ?? 'Connect your wallet first.');
   }
   if (!owner || snap.did !== owner) throw new Error('The connected wallet changed.');
   const enbox = await dataClient.localAccess(owner);
-  await ensureGatewaySession(enbox);
+  if (opts.retrySignIn) retrySignInNow();
+  await ensureInferenceSession(enbox);
   if (dataClient.getSnapshot().did !== owner) throw new Error('The connected wallet changed.');
-  const request: RequestInit & { timeoutMs?: number } = {
-    ...init,
-    ...(opts.timeoutMs ? { timeoutMs: opts.timeoutMs } : {}),
-    headers: {
-      ...Object.fromEntries(new Headers(init.headers).entries()),
-      'X-Enbox-Owner': owner,
-    },
-  };
-  const send = async () => {
+
+  const execute = async () => {
     try {
-      return await api<T>(path, request);
+      return await send(owner);
     } catch (error) {
       // The browser's own words for a dropped connection ("Failed to fetch") say nothing to the person waiting.
       if (opts.friendlyNetworkError && error instanceof TypeError) {
@@ -55,15 +55,81 @@ export async function gatewayApi<T>(
       throw error;
     }
   };
+
+  const retry = async () => {
+    clearInferenceSessionToken();
+    if (opts.retrySignIn) retrySignInNow();
+    await ensureInferenceSession(enbox);
+    if (dataClient.getSnapshot().did !== owner) throw new Error('The connected wallet changed.');
+    return execute();
+  };
+
   try {
-    return await send();
+    const result = await execute();
+    if (isUnauthorized(result) && !signal?.aborted) return retry();
+    return result;
   } catch (err) {
-    if (err instanceof ApiError && err.status === 401) {
-      clearInferenceSessionToken();
-      await ensureGatewaySession(enbox);
-      if (dataClient.getSnapshot().did !== owner) throw new Error('The connected wallet changed.');
-      return send();
-    }
+    if (err instanceof ApiError && err.status === 401 && !signal?.aborted) return retry();
     throw err;
   }
+}
+
+export async function gatewayFetch(
+  path: string,
+  init: RequestInit = {},
+  expectedOwnerOrOptions?: string | GatewayApiOptions,
+): Promise<Response> {
+  const opts = normalizeOptions(expectedOwnerOrOptions);
+  return withGatewaySession(
+    opts,
+    init.signal,
+    async owner => {
+      const deadline = opts.timeoutMs ? AbortSignal.timeout(opts.timeoutMs) : undefined;
+      const signal = deadline && init.signal ? AbortSignal.any([init.signal, deadline]) : (deadline ?? init.signal);
+      const headers = new Headers(init.headers);
+      for (const [key, value] of Object.entries(authHeaders())) {
+        if (!headers.has(key)) headers.set(key, value);
+      }
+      headers.set('X-Enbox-Owner', owner);
+      try {
+        const response = await fetch(apiUrl(path), {
+          credentials: apiCredentials(),
+          ...init,
+          ...(signal ? { signal } : {}),
+          headers,
+        });
+        if (response.status === 401) clearInferenceSessionToken();
+        return response;
+      } catch (error) {
+        if (deadline?.aborted && !init.signal?.aborted) {
+          throw new ApiError('Briand did not answer in time. Try again.', 504);
+        }
+        throw error;
+      }
+    },
+    res => {
+      if (res.status !== 401) return false;
+      void res.body?.cancel().catch(() => {});
+      return true;
+    },
+  );
+}
+
+export async function gatewayApi<T>(
+  path: string,
+  init: RequestInit = {},
+  expectedOwnerOrOptions?: string | GatewayApiOptions,
+): Promise<T> {
+  const opts = normalizeOptions(expectedOwnerOrOptions);
+  return withGatewaySession(opts, init.signal, owner =>
+    api<T>(path, {
+      ...init,
+      ...(opts.timeoutMs ? { timeoutMs: opts.timeoutMs } : {}),
+      ...(opts.fallbackError ? { fallbackError: opts.fallbackError } : {}),
+      headers: {
+        ...Object.fromEntries(new Headers(init.headers).entries()),
+        'X-Enbox-Owner': owner,
+      },
+    }),
+  );
 }

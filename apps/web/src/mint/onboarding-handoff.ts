@@ -1,16 +1,19 @@
+import { toBase64Url } from '@briand/shared/capability-contract';
 import { withBrowserLock } from '../browser-lock';
 import { claimInviteAndSplitForWalletUnlocked } from './onboarding-split';
 import { countMintTokenCredits } from './planning';
 import { fetchMintConfig } from './protocol';
 import {
+  bindOnboardingOwner,
   getOnboardingMintTokens,
+  isOnboardingBoundToOther,
   mergeTokenLists,
   mergeTokensIntoOwnerChange,
   normalizeBaseUrl,
-  readOnboardingStorageHandoff,
-  readOnboardingStorageSplit,
+  readOnboardingState,
   readTokenList,
   resolveStorage,
+  writeJson,
   writeTokenList,
 } from './storage';
 import {
@@ -21,49 +24,29 @@ import {
   ONBOARDING_MINT_TOKENS_KEY,
   ONBOARDING_STORAGE_SPLIT_KEY,
   type OnboardingStorageHandoff,
-  type OnboardingStorageSplit,
   type ReclaimOnboardingSplitResult,
   type StorageLike,
 } from './types';
 
 function encodeStarterHandoffToken(handoffId: string, apiBase: string): string {
-  const normalized = apiBase.trim().replace(/\/+$/, '');
+  const normalized = normalizeBaseUrl(apiBase);
   if (!normalized || normalized === DEFAULT_PUBLIC_API_ORIGIN) return handoffId;
-  const bytes = new TextEncoder().encode(normalized);
-  let binary = '';
-  for (const byte of bytes) binary += String.fromCharCode(byte);
-  const encoded = btoa(binary).replace(/\+/g, '-').replace(/\//g, '_').replace(/=+$/, '');
-  return `${handoffId}.${encoded}`;
+  return `${handoffId}.${toBase64Url(new TextEncoder().encode(normalized))}`;
 }
 
 export function migrateOnboardingTokensToOwner(ownerDid: string, storage?: StorageLike): number {
   if (!ownerDid) return 0;
   const resolved = resolveStorage(storage);
-  const handoff = readOnboardingStorageHandoff(resolved);
-  const split = readOnboardingStorageSplit(resolved);
+  const state = readOnboardingState(resolved);
 
   // Never transfer an unresolved onboarding attempt bound to a different wallet.
-  if (
-    (handoff?.boundOwnerDid && handoff.boundOwnerDid !== ownerDid) ||
-    (split?.boundOwnerDid && split.boundOwnerDid !== ownerDid)
-  ) {
-    return 0;
-  }
+  if (isOnboardingBoundToOther(state, ownerDid)) return 0;
 
   // Only clear split state when popup explicitly confirmed claiming and no unresolved handoff remains.
-  if (!handoff && split?.openerClaimed) {
+  if (!state.handoff && state.split?.openerClaimed) {
     resolved.removeItem(ONBOARDING_STORAGE_SPLIT_KEY);
-  } else if (handoff && !handoff.boundOwnerDid) {
-    resolved.setItem(
-      ONBOARDING_HANDOFF_KEY,
-      JSON.stringify({ ...handoff, boundOwnerDid: ownerDid } satisfies OnboardingStorageHandoff),
-    );
-    if (split && !split.boundOwnerDid) {
-      resolved.setItem(
-        ONBOARDING_STORAGE_SPLIT_KEY,
-        JSON.stringify({ ...split, boundOwnerDid: ownerDid } satisfies OnboardingStorageSplit),
-      );
-    }
+  } else if (state.handoff && !state.handoff.boundOwnerDid) {
+    bindOnboardingOwner(resolved, state, ownerDid);
   }
 
   const onboarding = readTokenList(ONBOARDING_MINT_TOKENS_KEY, resolved);
@@ -83,37 +66,29 @@ export async function prepareOnboardingStorageHandoff(params: {
   storage?: StorageLike;
   fetchFn?: typeof fetch;
 }): Promise<OnboardingStorageHandoff | null> {
-  const apiBase = params.apiBase.trim().replace(/\/+$/, '');
+  const apiBase = normalizeBaseUrl(params.apiBase);
   if (!apiBase) return null;
 
   return withBrowserLock('enbox-mint:onboarding', async () => {
     const storage = resolveStorage(params.storage);
-    const existingSplit = readOnboardingStorageSplit(storage);
-    const existingHandoff = readOnboardingStorageHandoff(storage);
+    const state = readOnboardingState(storage);
     // Never reuse or hand out a storage split/handoff bound to a prior wallet.
-    if (existingSplit?.boundOwnerDid || existingHandoff?.boundOwnerDid) {
-      return null;
-    }
-    const hasPool = getOnboardingMintTokens(storage).length > 0;
+    if (isOnboardingBoundToOther(state)) return null;
+
     const code = params.inviteCode?.trim() || '';
-    if (!existingSplit && !hasPool && !code) {
-      return null;
-    }
+    if (!state.split && getOnboardingMintTokens(storage).length === 0 && !code) return null;
 
     const blindNodes = Math.max(1, Math.floor(params.blindTokenEndpoints ?? 2));
     const mintUrl = normalizeBaseUrl(params.mintUrl || DEFAULT_MINT_URL);
-    const splitMatchesExisting = Boolean(
-      existingSplit && existingSplit.mintUrl === mintUrl && existingSplit.blindNodes === blindNodes,
-    );
-    const existingExpiryMs = existingHandoff ? Date.parse(existingHandoff.expiresAt) : NaN;
+    const expiryMs = state.handoff ? Date.parse(state.handoff.expiresAt) : NaN;
     if (
-      splitMatchesExisting &&
-      existingHandoff &&
-      existingHandoff.apiBase === apiBase &&
-      Number.isFinite(existingExpiryMs) &&
-      existingExpiryMs - Date.now() > 120_000
+      state.split?.mintUrl === mintUrl &&
+      state.split.blindNodes === blindNodes &&
+      state.handoff?.apiBase === apiBase &&
+      Number.isFinite(expiryMs) &&
+      expiryMs - Date.now() > 120_000
     ) {
-      return existingHandoff;
+      return state.handoff;
     }
 
     const split = await claimInviteAndSplitForWalletUnlocked({
@@ -123,18 +98,6 @@ export async function prepareOnboardingStorageHandoff(params: {
       storage,
       fetchFn: params.fetchFn,
     });
-
-    const currentHandoff = readOnboardingStorageHandoff(storage);
-    const expiryMs = currentHandoff ? Date.parse(currentHandoff.expiresAt) : NaN;
-    if (
-      splitMatchesExisting &&
-      currentHandoff &&
-      currentHandoff.apiBase === apiBase &&
-      Number.isFinite(expiryMs) &&
-      expiryMs - Date.now() > 120_000
-    ) {
-      return currentHandoff;
-    }
 
     const fetchFn = params.fetchFn ?? fetch;
     const response = await fetchFn(`${apiBase}/api/onboarding/storage-handoff`, {
@@ -160,7 +123,7 @@ export async function prepareOnboardingStorageHandoff(params: {
       expiresAt: created.expiresAt,
       token: encodeStarterHandoffToken(created.handoffId, apiBase),
     };
-    storage.setItem(ONBOARDING_HANDOFF_KEY, JSON.stringify(record));
+    writeJson(ONBOARDING_HANDOFF_KEY, record, storage);
     return record;
   });
 }
@@ -172,14 +135,13 @@ async function reclaimUnusedOnboardingStorageSplitUnlocked(params: {
 }): Promise<ReclaimOnboardingSplitResult> {
   const storage = resolveStorage(params.storage);
   const fetchFn = params.fetchFn ?? fetch;
-  const ownerDid = params.ownerDid;
-  const handoff = readOnboardingStorageHandoff(storage);
-  const split = readOnboardingStorageSplit(storage);
+  const { ownerDid } = params;
+  const state = readOnboardingState(storage);
+  const { handoff, split } = state;
 
   // Enforce binding across BOTH handoff and split before any transition:
   // a bound split/handoff can only be reconciled by its bound owner (never anonymously or by another DID).
-  const boundOwner = handoff?.boundOwnerDid ?? split?.boundOwnerDid;
-  if (boundOwner && boundOwner !== ownerDid) {
+  if (isOnboardingBoundToOther(state, ownerDid)) {
     return {
       found: false,
       reclaimed: false,
@@ -198,21 +160,6 @@ async function reclaimUnusedOnboardingStorageSplitUnlocked(params: {
     return { found: false, reclaimed: false, claimed: false, unresolved: Boolean(split), restoredCredits: 0 };
   }
 
-  const bindUnresolvedOwner = () => {
-    if (!handoff.boundOwnerDid) {
-      storage.setItem(
-        ONBOARDING_HANDOFF_KEY,
-        JSON.stringify({ ...handoff, boundOwnerDid: ownerDid } satisfies OnboardingStorageHandoff),
-      );
-    }
-    if (split && !split.boundOwnerDid) {
-      storage.setItem(
-        ONBOARDING_STORAGE_SPLIT_KEY,
-        JSON.stringify({ ...split, boundOwnerDid: ownerDid } satisfies OnboardingStorageSplit),
-      );
-    }
-  };
-
   let found = false;
   let reclaimed = false;
   let claimed = Boolean(split?.openerClaimed);
@@ -226,8 +173,7 @@ async function reclaimUnusedOnboardingStorageSplitUnlocked(params: {
       },
     );
     if (!response.ok) {
-      // Transient/HTTP failure cannot settle whether the wallet claimed the handoff; preserve both keys.
-      bindUnresolvedOwner();
+      bindOnboardingOwner(storage, state, ownerDid);
       return { found: false, reclaimed: false, claimed, unresolved: true, restoredCredits: 0 };
     }
     const result = (await response.json()) as { found?: boolean; reclaimed?: boolean; claimed?: boolean };
@@ -235,12 +181,11 @@ async function reclaimUnusedOnboardingStorageSplitUnlocked(params: {
     claimed = claimed || Boolean(result.claimed);
     found = result.found !== undefined ? Boolean(result.found) : reclaimed || claimed;
   } catch {
-    // Network failure cannot settle whether the wallet claimed the handoff; preserve both keys.
-    bindUnresolvedOwner();
+    bindOnboardingOwner(storage, state, ownerDid);
     return { found: false, reclaimed: false, claimed, unresolved: true, restoredCredits: 0 };
   }
 
-  if (claimed || split?.openerClaimed) {
+  if (claimed) {
     storage.removeItem(ONBOARDING_HANDOFF_KEY);
     storage.removeItem(ONBOARDING_STORAGE_SPLIT_KEY);
     return { found, reclaimed: false, claimed: true, unresolved: false, restoredCredits: 0 };
@@ -267,7 +212,7 @@ async function reclaimUnusedOnboardingStorageSplitUnlocked(params: {
   }
 
   // A missing gateway entry alone (found === false, e.g. gateway restart or expiry) cannot settle a claim.
-  bindUnresolvedOwner();
+  bindOnboardingOwner(storage, state, ownerDid);
   return { found: false, reclaimed: false, claimed: false, unresolved: true, restoredCredits: 0 };
 }
 

@@ -1,4 +1,4 @@
-import { useCallback, useEffect, useState } from 'react';
+import { useCallback, useEffect, useMemo, useState } from 'react';
 import { isTerminalJob, type BackgroundJob } from '@briand/shared/background-jobs';
 import type { PersonalApp } from '@briand/shared/personal-apps';
 import { isRecord } from '@briand/shared/record-schema';
@@ -317,18 +317,6 @@ export function useSharedApps(ownerDid: string | undefined, enabled = true) {
   return { apps: data.apps, accessRequired: data.accessRequired, loaded, error, errorCode, refresh };
 }
 
-// Persistent owner-scoped undo job tracker:
-// - Tracks each admitted job immediately (even when a sibling in the same batch returns 503).
-// - Retains last known & terminal job snapshots so jobs evicted past the recent 50-job window
-//   never revert to an infinite "Undoing…" spinner.
-// - Follows exact non-terminal jobs via GET /jobs/:id whenever they are missing from the recent list.
-interface TrackedUndoOp {
-  operationId: string;
-  jobId: string;
-  attempt: number;
-  job?: BackgroundJob;
-}
-
 interface UndoTarget {
   operationId: string;
   module?: string;
@@ -339,70 +327,41 @@ interface UndoTarget {
   liveJob?: BackgroundJob;
 }
 
-const EMPTY_TRACKED_UNDO: ReadonlyMap<string, TrackedUndoOp> = new Map();
-const trackedUndoByOwner = new Map<string, ReadonlyMap<string, TrackedUndoOp>>();
-const undoJobLookups = new Map<string, Promise<void>>();
+const EMPTY_UNDO_JOBS: ReadonlyMap<string, BackgroundJob> = new Map();
+let undoOwner: string | undefined;
+let undoOps = new Map<string, { job: BackgroundJob; attempt: number }>();
+const undoLookups = new Set<string>();
 const undoListeners = new Set<Listener>();
 
-function emitUndo() {
+const emitUndo = () => {
   for (const listener of undoListeners) listener();
-}
+};
 
-function shouldAdoptUndoJob(current: BackgroundJob | undefined, incoming: BackgroundJob): boolean {
-  if (!current || current.id !== incoming.id) return true;
-  // Never regress a known terminal snapshot back to a non-terminal status from a late older response.
-  if (isTerminalJob(current.status) && !isTerminalJob(incoming.status)) return false;
-  if (current.updatedAt && incoming.updatedAt && incoming.updatedAt < current.updatedAt) return false;
-  return (
-    current.status !== incoming.status ||
-    current.stage !== incoming.stage ||
-    current.updatedAt !== incoming.updatedAt ||
-    current.error?.message !== incoming.error?.message
-  );
-}
-
-export function trackUndoJob(
-  ownerDid: string,
-  operationId: string,
-  jobOrId: BackgroundJob | string,
-  attempt?: number,
-): void {
-  const prevMap = trackedUndoByOwner.get(ownerDid);
-  const nextMap = new Map(prevMap);
-  const prev = nextMap.get(operationId);
-  const job = typeof jobOrId === 'string' ? undefined : jobOrId;
-  const jobId = typeof jobOrId === 'string' ? jobOrId : jobOrId.id;
-  const nextJob = job
-    ? prev?.jobId === jobId && !shouldAdoptUndoJob(prev.job, job)
-      ? prev.job
-      : job
-    : prev?.jobId === jobId
-      ? prev.job
-      : undefined;
-  nextMap.set(operationId, {
-    operationId,
-    jobId,
-    attempt: attempt ?? prev?.attempt ?? 0,
-    job: nextJob,
-  });
-  trackedUndoByOwner.set(ownerDid, nextMap);
-  emitUndo();
+function newerJob(current: BackgroundJob, incoming?: BackgroundJob): BackgroundJob {
+  if (!incoming || incoming.id !== current.id) return current;
+  if (isTerminalJob(current.status) && !isTerminalJob(incoming.status)) return current;
+  if (current.updatedAt && incoming.updatedAt && incoming.updatedAt < current.updatedAt) return current;
+  if (
+    current.status === incoming.status &&
+    current.stage === incoming.stage &&
+    current.updatedAt === incoming.updatedAt &&
+    current.error?.message === incoming.error?.message
+  ) {
+    return current;
+  }
+  return incoming;
 }
 
 export function clearOwnerWorkspaceStores(ownerDid?: string): void {
   reviewsStore.clear(ownerDid);
   receiptsStore.clear(ownerDid);
   appsStore.clear(ownerDid);
-  if (!ownerDid) {
-    trackedUndoByOwner.clear();
-    undoJobLookups.clear();
-  } else {
-    trackedUndoByOwner.delete(ownerDid);
-    for (const key of undoJobLookups.keys()) {
-      if (key.startsWith(`${ownerDid}\n`)) undoJobLookups.delete(key);
-    }
+  if (!ownerDid || undoOwner === ownerDid) {
+    undoOwner = undefined;
+    undoOps = new Map();
+    undoLookups.clear();
+    emitUndo();
   }
-  emitUndo();
 }
 
 /** Authorizes minimal wallet access (`write` for deletes/edits, `delete` for creates) and submits `capture.undo`. */
@@ -471,21 +430,25 @@ export async function submitTrackedUndo(
   }
 
   const recentById = new Map((options?.recentJobs ?? []).map(j => [j.id, j]));
-  const ownerTracked = trackedUndoByOwner.get(ownerDid);
   const admitted: Array<{ operationId: string; job: BackgroundJob }> = [];
   const errors: string[] = [];
   await Promise.all(
     resolved.map(async t => {
       try {
-        const tracked = ownerTracked?.get(t.operationId);
-        const prev = t.liveJob ?? (tracked ? (recentById.get(tracked.jobId) ?? tracked.job) : undefined);
+        const entry = undoOwner === ownerDid ? undoOps.get(t.operationId) : undefined;
+        const prev = t.liveJob ?? (entry ? newerJob(entry.job, recentById.get(entry.job.id)) : undefined);
         const attempt =
-          tracked && (prev?.status === 'failed' || prev?.status === 'cancelled')
-            ? tracked.attempt + 1
-            : (tracked?.attempt ?? 0);
+          entry && (prev?.status === 'failed' || prev?.status === 'cancelled')
+            ? entry.attempt + 1
+            : (entry?.attempt ?? 0);
         const key = attempt === 0 ? `undo:${t.operationId}` : `undo:${t.operationId}:retry:${attempt}`;
         const job = await browserBackground.submit('capture.undo', { operationId: t.operationId }, key);
-        trackUndoJob(ownerDid, t.operationId, job, attempt);
+        if (undoOwner !== ownerDid) {
+          undoOwner = ownerDid;
+          undoOps = new Map();
+          undoLookups.clear();
+        }
+        undoOps.set(t.operationId, { job, attempt });
         admitted.push({ operationId: t.operationId, job });
       } catch (err) {
         errors.push(errorText(err));
@@ -493,77 +456,14 @@ export async function submitTrackedUndo(
     }),
   );
   if (admitted.length) {
+    emitUndo();
     options?.onReloadJobs?.();
     void refreshSharedReceipts(ownerDid);
   }
   return { admitted, errors };
 }
 
-function lookupTrackedUndoJob(ownerDid: string, operationId: string, jobId: string): void {
-  const key = `${ownerDid}\n${jobId}`;
-  if (undoJobLookups.has(key)) return;
-  let promise!: Promise<void>;
-  promise = (async () => {
-    try {
-      const data = await backgroundApi<{ job: BackgroundJob }>(`/jobs/${encodeURIComponent(jobId)}`);
-      if (browserData.getSnapshot().did !== ownerDid) return;
-      const prevMap = trackedUndoByOwner.get(ownerDid);
-      const current = prevMap?.get(operationId);
-      if (!current || current.jobId !== jobId) return;
-      if (data?.job && data.job.id === jobId && shouldAdoptUndoJob(current.job, data.job)) {
-        const nextMap = new Map(prevMap);
-        nextMap.set(operationId, { ...current, job: data.job });
-        trackedUndoByOwner.set(ownerDid, nextMap);
-        emitUndo();
-      }
-    } catch (error) {
-      if (browserData.getSnapshot().did !== ownerDid) return;
-      const status = (error as { status?: number })?.status;
-      if (status === 404) {
-        const prevMap = trackedUndoByOwner.get(ownerDid);
-        const current = prevMap?.get(operationId);
-        if (current && current.jobId === jobId) {
-          const nextMap = new Map(prevMap);
-          nextMap.delete(operationId);
-          trackedUndoByOwner.set(ownerDid, nextMap);
-          emitUndo();
-        }
-      }
-    } finally {
-      if (undoJobLookups.get(key) === promise) undoJobLookups.delete(key);
-    }
-  })();
-  undoJobLookups.set(key, promise);
-}
-
-function reconcileTrackedUndoJobs(
-  ownerDid: string,
-  incomingJobs: readonly BackgroundJob[],
-  lookupMissing: boolean,
-): void {
-  const prevMap = trackedUndoByOwner.get(ownerDid);
-  if (!prevMap?.size) return;
-  const byId = new Map(incomingJobs.map(job => [job.id, job]));
-  let nextMap: Map<string, TrackedUndoOp> | undefined;
-  for (const [opId, tracked] of prevMap.entries()) {
-    const live = byId.get(tracked.jobId);
-    if (live) {
-      if (shouldAdoptUndoJob(tracked.job, live)) {
-        nextMap ??= new Map(prevMap);
-        nextMap.set(opId, { ...tracked, job: live });
-      }
-    } else if (lookupMissing && (!tracked.job || !isTerminalJob(tracked.job.status))) {
-      lookupTrackedUndoJob(ownerDid, opId, tracked.jobId);
-    }
-  }
-  if (nextMap) {
-    trackedUndoByOwner.set(ownerDid, nextMap);
-    emitUndo();
-  }
-}
-
-export function deriveUndoStatus(undone: boolean, tracked: TrackedUndoOp | undefined, liveJob?: BackgroundJob) {
-  const job = liveJob ?? tracked?.job;
+export function deriveUndoStatus(undone: boolean, job: BackgroundJob | undefined) {
   const done = undone || job?.status === 'succeeded';
   const waitingJob =
     !done &&
@@ -578,15 +478,16 @@ export function deriveUndoStatus(undone: boolean, tracked: TrackedUndoOp | undef
     !waitingJob &&
     !cancelled &&
     !failure &&
-    Boolean((job && (job.status === 'queued' || job.status === 'running')) || (tracked && !job));
+    Boolean(job && (job.status === 'queued' || job.status === 'running'));
   return { job, done, waitingJob, cancelled, failure, running };
 }
 
-export function useTrackedUndo(
+/** Derives undo jobs directly from SSE-backed `backgroundWork.jobs`, retaining terminal snapshots and looking up evicted active jobs. */
+export function useUndoJobs(
   ownerDid: string | undefined,
   recentJobs: readonly BackgroundJob[] = [],
-): ReadonlyMap<string, TrackedUndoOp> {
-  const [, bump] = useState(0);
+): ReadonlyMap<string, BackgroundJob> {
+  const [version, bump] = useState(0);
   useEffect(() => {
     const listener = () => bump(n => n + 1);
     undoListeners.add(listener);
@@ -596,21 +497,58 @@ export function useTrackedUndo(
   }, []);
 
   useEffect(() => {
-    if (ownerDid) reconcileTrackedUndoJobs(ownerDid, recentJobs, true);
+    if (!ownerDid || undoOwner !== ownerDid || !undoOps.size) return;
+    const byId = new Map(recentJobs.map(j => [j.id, j]));
+    let changed = false;
+    for (const [opId, entry] of undoOps) {
+      const live = byId.get(entry.job.id);
+      if (live) {
+        const next = newerJob(entry.job, live);
+        if (next !== entry.job) {
+          entry.job = next;
+          changed = true;
+        }
+      } else if (!isTerminalJob(entry.job.status) && !undoLookups.has(entry.job.id)) {
+        const jobId = entry.job.id;
+        undoLookups.add(jobId);
+        void backgroundApi<{ job: BackgroundJob }>(`/jobs/${encodeURIComponent(jobId)}`)
+          .then(
+            data => {
+              if (undoOwner !== ownerDid || browserData.getSnapshot().did !== ownerDid) return;
+              const cur = undoOps.get(opId);
+              if (!cur || cur.job.id !== jobId || !data?.job) return;
+              const next = newerJob(cur.job, data.job);
+              if (next !== cur.job) {
+                cur.job = next;
+                emitUndo();
+              }
+            },
+            err => {
+              if (
+                undoOwner === ownerDid &&
+                browserData.getSnapshot().did === ownerDid &&
+                (err as { status?: number })?.status === 404 &&
+                undoOps.get(opId)?.job.id === jobId
+              ) {
+                undoOps.delete(opId);
+                emitUndo();
+              }
+            },
+          )
+          .finally(() => {
+            undoLookups.delete(jobId);
+          });
+      }
+    }
+    if (changed) emitUndo();
   }, [ownerDid, recentJobs]);
 
-  useEffect(() => {
-    if (!ownerDid) return;
-    return watchChanges(ownerDid, 'jobs', detail => {
-      const tracked = trackedUndoByOwner.get(ownerDid);
-      if (!tracked?.size) return;
-      if (!detail?.jobs) return reconcileTrackedUndoJobs(ownerDid, [], true);
-      const ids = new Set([...tracked.values()].map(op => op.jobId));
-      const relevant = detail.jobs.filter(job => ids.has(job.id));
-      if (relevant.length) reconcileTrackedUndoJobs(ownerDid, relevant, false);
-    });
-  }, [ownerDid]);
-
-  if (!ownerDid) return EMPTY_TRACKED_UNDO;
-  return trackedUndoByOwner.get(ownerDid) ?? EMPTY_TRACKED_UNDO;
+  return useMemo(() => {
+    void version;
+    if (!ownerDid || undoOwner !== ownerDid || !undoOps.size) return EMPTY_UNDO_JOBS;
+    const byId = new Map(recentJobs.map(j => [j.id, j]));
+    const out = new Map<string, BackgroundJob>();
+    for (const [opId, entry] of undoOps) out.set(opId, newerJob(entry.job, byId.get(entry.job.id)));
+    return out;
+  }, [ownerDid, recentJobs, version]);
 }

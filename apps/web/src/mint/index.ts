@@ -1,8 +1,6 @@
 export { fromBase64Url, toBase64Url } from '@briand/shared/capability-contract';
 export {
   DEFAULT_MINT_URL,
-  PendingCreditsAmbiguousError,
-  PendingCreditsExpiredError,
   type BlindIssuerJwk,
   type BlindToken,
   type BriandAllocationMode,
@@ -11,7 +9,6 @@ export {
   type RedeemInviteResult,
 } from './types';
 export {
-  computePendingBriandBatchId,
   countMintTokenCredits,
   planBriandAllocation,
   planStarterPack,
@@ -20,12 +17,9 @@ export {
   createMemoryStorage,
   getOnboardingMintCredits,
   getOnboardingMintTokens,
-  getPendingBriandBatchId,
-  getPendingBriandStorageKey,
   getPendingBriandTokens,
   getPendingInviteCode,
   getSavedMintChangeCredits,
-  getSavedMintChangeStorageKey,
   hasUnboundOnboardingStorageSplit,
   hasUnresolvedOnboardingHandoff,
   readOnboardingStorageHandoff,
@@ -36,7 +30,7 @@ export {
   previewMintInvite,
 } from './protocol';
 export {
-  clearUnresolvedPendingBriandTokens,
+  clearPendingBriandTokens,
   redeemInviteForBriand,
   retryPendingBriandTokens,
 } from './redemption';

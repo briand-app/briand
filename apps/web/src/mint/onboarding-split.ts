@@ -5,15 +5,18 @@ import { claimMintInvite, fetchMintConfig, previewMintInvite, splitMintTokensFor
 import {
   getOnboardingMintCredits,
   getOnboardingMintTokens,
+  isOnboardingBoundToOther,
   mergeTokenLists,
   normalizeBaseUrl,
-  readOnboardingStorageHandoff,
+  readOnboardingState,
   readOnboardingStorageSplit,
   resolveStorage,
-  setOnboardingMintTokens,
+  writeJson,
+  writeTokenList,
 } from './storage';
 import {
   DEFAULT_MINT_URL,
+  ONBOARDING_MINT_TOKENS_KEY,
   ONBOARDING_STORAGE_SPLIT_KEY,
   type BlindToken,
   type OnboardingStorageSplit,
@@ -44,9 +47,7 @@ export function isAllowedWalletOrigin(origin: string, extraAllowed: readonly str
     }
   }
   if (!isProductionEnv() && parsed.protocol === 'http:') {
-    if (parsed.hostname === 'localhost' || parsed.hostname === '127.0.0.1' || parsed.hostname === '[::1]') {
-      return true;
-    }
+    return parsed.hostname === 'localhost' || parsed.hostname === '127.0.0.1' || parsed.hostname === '[::1]';
   }
   return false;
 }
@@ -70,32 +71,21 @@ export async function claimInviteAndSplitForWalletUnlocked(params: {
   const config = await fetchMintConfig(mintUrl, fetchFn);
   const blindNodes = Math.max(1, Math.floor(params.blindTokenEndpoints || 2));
 
-  const existingSplit = readOnboardingStorageSplit(storage);
-  const existingHandoff = readOnboardingStorageHandoff(storage);
-  if (existingSplit?.boundOwnerDid || existingHandoff?.boundOwnerDid) {
+  const state = readOnboardingState(storage);
+  if (isOnboardingBoundToOther(state)) {
     throw new Error(
       'A previous wallet’s cloud storage credit handoff is waiting to be reconciled. Sign back into that wallet to finish recovery first.',
     );
   }
+  const { split: existingSplit } = state;
   if (existingSplit) {
-    if (existingSplit.mintUrl === mintUrl && existingSplit.blindNodes === blindNodes) {
-      const remaining = getOnboardingMintTokens(storage);
+    if (existingSplit.openerClaimed || (existingSplit.mintUrl === mintUrl && existingSplit.blindNodes === blindNodes)) {
       return {
         mintUrl: existingSplit.mintUrl,
         tokens: existingSplit.tokens,
         blocksPerEndpoint: existingSplit.blocksPerEndpoint,
         storageMbPerNode: existingSplit.storageMbPerNode,
-        remainingCredits: countMintTokenCredits(remaining, config),
-      };
-    }
-    if (existingSplit.openerClaimed) {
-      const remaining = getOnboardingMintTokens(storage);
-      return {
-        mintUrl: existingSplit.mintUrl,
-        tokens: existingSplit.tokens,
-        blocksPerEndpoint: existingSplit.blocksPerEndpoint,
-        storageMbPerNode: existingSplit.storageMbPerNode,
-        remainingCredits: countMintTokenCredits(remaining, config),
+        remainingCredits: countMintTokenCredits(getOnboardingMintTokens(storage), config),
       };
     }
     if (existingSplit.mintUrl !== mintUrl) {
@@ -106,7 +96,7 @@ export async function claimInviteAndSplitForWalletUnlocked(params: {
   }
 
   let pool = getOnboardingMintTokens(storage);
-  if (existingSplit && existingSplit.mintUrl === mintUrl && existingSplit.blindNodes !== blindNodes) {
+  if (existingSplit) {
     // Re-splitting for a different blindNodes count must merge previously split bearer tokens
     // back into the pool instead of overwriting ONBOARDING_STORAGE_SPLIT_KEY and losing them.
     pool = mergeTokenLists(pool, existingSplit.tokens).merged;
@@ -118,7 +108,7 @@ export async function claimInviteAndSplitForWalletUnlocked(params: {
     }
     const claimed = await claimMintInvite({ inviteCode: code, mintUrl, config, fetchFn });
     pool = claimed.tokens;
-    setOnboardingMintTokens(pool, storage);
+    writeTokenList(ONBOARDING_MINT_TOKENS_KEY, pool, storage);
   }
 
   const totalCredits = countMintTokenCredits(pool, config);
@@ -136,17 +126,18 @@ export async function claimInviteAndSplitForWalletUnlocked(params: {
     mintUrl,
     fetchFn,
   });
-  storage.setItem(
+  writeJson(
     ONBOARDING_STORAGE_SPLIT_KEY,
-    JSON.stringify({
+    {
       mintUrl,
       blindNodes,
       tokens: selected,
       blocksPerEndpoint: plan.storageBlocksPerNode,
       storageMbPerNode: plan.storageMbPerNode,
-    } satisfies OnboardingStorageSplit),
+    } satisfies OnboardingStorageSplit,
+    storage,
   );
-  setOnboardingMintTokens(remaining, storage);
+  writeTokenList(ONBOARDING_MINT_TOKENS_KEY, remaining, storage);
 
   return {
     mintUrl,
@@ -174,17 +165,14 @@ export async function claimInviteAndSplitForWallet(params: {
 }
 
 export function createStarterStorageMessageListener(options: StarterStorageMessageListenerOptions): () => void {
-  if (typeof window === 'undefined') {
-    return () => {};
-  }
+  if (typeof window === 'undefined') return () => {};
 
   const handler = (event: MessageEvent) => {
     if (!isAllowedWalletOrigin(event.origin, options.allowedOrigins)) return;
     if (!event.source || typeof (event.source as Window).postMessage !== 'function') return;
     const data = event.data as Record<string, unknown> | null;
-    if (!data || typeof data !== 'object') return;
-    const requestId = typeof data.requestId === 'string' ? data.requestId : '';
-    if (!requestId) return;
+    const requestId = data && typeof data === 'object' && typeof data.requestId === 'string' ? data.requestId : '';
+    if (!data || !requestId) return;
     const target = event.source as Window;
     const targetOrigin = event.origin;
     const blindNodes = Math.max(1, Number(data.blindTokenEndpoints) || 2);
@@ -193,38 +181,27 @@ export function createStarterStorageMessageListener(options: StarterStorageMessa
       void (async () => {
         try {
           const storage = resolveStorage(options.storage);
-          const existingSplit = readOnboardingStorageSplit(storage);
-          const existingHandoff = readOnboardingStorageHandoff(storage);
-          if (existingSplit?.boundOwnerDid || existingHandoff?.boundOwnerDid) {
-            return;
-          }
-          if (existingSplit) {
+          const state = readOnboardingState(storage);
+          if (isOnboardingBoundToOther(state)) return;
+          if (state.split) {
             target.postMessage(
               {
                 type: 'enbox:starter-storage-credits-available',
                 requestId,
-                credits: existingSplit.blocksPerEndpoint * existingSplit.blindNodes,
-                blocksPerEndpoint: existingSplit.blocksPerEndpoint,
-                storageMbPerNode: existingSplit.storageMbPerNode,
+                credits: state.split.blocksPerEndpoint * state.split.blindNodes,
+                blocksPerEndpoint: state.split.blocksPerEndpoint,
+                storageMbPerNode: state.split.storageMbPerNode,
               },
               targetOrigin,
             );
             return;
           }
-          let credits = getOnboardingMintCredits(undefined, storage);
-          if (credits <= 0) {
-            credits = options.getInviteCredits() ?? 0;
-          }
+          let credits = getOnboardingMintCredits(undefined, storage) || (options.getInviteCredits() ?? 0);
           if (credits <= 0) {
             const code = options.getInviteCode()?.trim();
             if (code) {
-              const preview = await previewMintInvite(code, {
-                mintUrl: options.mintUrl,
-                fetchFn: options.fetchFn,
-              });
-              if (preview.valid && preview.remainingUses > 0) {
-                credits = preview.credits;
-              }
+              const preview = await previewMintInvite(code, { mintUrl: options.mintUrl, fetchFn: options.fetchFn });
+              if (preview.valid && preview.remainingUses > 0) credits = preview.credits;
             }
           }
           if (credits <= 0) return;
@@ -259,9 +236,10 @@ export function createStarterStorageMessageListener(options: StarterStorageMessa
         const resolved = resolveStorage(options.storage);
         const currentSplit = readOnboardingStorageSplit(resolved);
         if (currentSplit) {
-          resolved.setItem(
+          writeJson(
             ONBOARDING_STORAGE_SPLIT_KEY,
-            JSON.stringify({ ...currentSplit, openerClaimed: true } satisfies OnboardingStorageSplit),
+            { ...currentSplit, openerClaimed: true } satisfies OnboardingStorageSplit,
+            resolved,
           );
         }
         return res;

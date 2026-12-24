@@ -10,13 +10,12 @@ export async function mockBrowserData(
   page: Page,
   options: { connected?: boolean; did?: string; grant?: string; bitemporal?: boolean; profile?: boolean } = {},
 ) {
-  if (options.profile) {
-    await page.route('**/src/profile-service.ts*', route =>
-      route.fulfill({
-        contentType: 'application/javascript',
-        body: `
+  await page.route('**/src/profile-service.ts*', route =>
+    route.fulfill({
+      contentType: 'application/javascript',
+      body: options.profile
+        ? `
 import {browserData} from '/src/enbox/index.ts';
-export const PROFILE_PROTOCOL_URI='https://identity.foundation/modules/profile';
 export const ALLOWED_PROFILE_IMAGE_TYPES=['image/png','image/jpeg','image/gif','image/webp'];
 export const MAX_AVATAR_BYTES=12*1024*1024;
 export const MAX_HERO_BYTES=24*1024*1024;
@@ -26,31 +25,18 @@ export const isPlaceholderDisplayName=n=>PLACEHOLDER_RE.test((n||'').trim());
 export const isNewlyCreatedProfile=p=>!p.exists||(!p.data?.tagline&&!p.data?.bio&&!p.data?.location&&!p.data?.website&&!p.data?.pronouns&&!p.linkCount&&!p.realName&&isPlaceholderDisplayName(p.data?.displayName));
 const normUrl=(raw,label)=>{const t=(raw||'').trim();if(!t)return'';const c=/^[a-zA-Z][a-zA-Z0-9+.-]*:/.test(t)?t:'https://'+t;const u=new URL(c);if(u.protocol!=='http:'&&u.protocol!=='https:')throw new Error(label+' must start with https:// or http://.');if(!u.hostname)throw new Error(label+' must include a valid host.');return c;};
 export const validateProfileInput=input=>{try{const displayName=(input.displayName||'').trim();if(!displayName)return{valid:false,error:'Enter a display name.'};const realName=(input.realName||'').trim();const website=input.website?normUrl(input.website,'Website'):'';const profileData={displayName,...(input.bio?.trim()?{bio:input.bio.trim()}:{}),...(input.tagline?.trim()?{tagline:input.tagline.trim()}:{}),...(input.location?.trim()?{location:input.location.trim()}:{}),...(website?{website}:{}),...(input.pronouns?.trim()?{pronouns:input.pronouns.trim()}:{})};const links=[];for(let i=0;i<(input.links||[]).length;i++){const row=input.links[i],title=(row.title||'').trim(),urlRaw=(row.url||'').trim();if(!title&&!urlRaw)continue;if(!title)return{valid:false,error:'Link #'+(i+1)+' needs a title.'};if(!urlRaw)return{valid:false,error:'Link "'+title+'" needs a URL.'};links.push({...(row.recordId?{recordId:row.recordId}:{}),title,url:normUrl(urlRaw,'Link "'+title+'"'),sortOrder:links.length});}return{valid:true,profileData,links,realName};}catch(e){return{valid:false,error:e instanceof Error?e.message:'Check your profile details.'};}};
+export const validateProfileImage=(file,maxBytes,label='Image')=>{if(!ALLOWED_PROFILE_IMAGE_TYPES.includes(file.type))throw new Error(label+' must be a PNG, JPEG, WebP, or GIF image.');if(file.size===0)throw new Error(label+' is empty.');if(file.size>maxBytes)throw new Error(label+' must be smaller than '+Math.round(maxBytes/(1024*1024))+' MB.');return file;};
 const seenKey=did=>'briand:profile-onboarding:'+did;
 export const hasSeenProfileOnboarding=async did=>!did?true:localStorage.getItem(seenKey(did))==='1';
 export const markProfileOnboardingSeen=async did=>{if(did)localStorage.setItem(seenKey(did),'1');};
 const b64ToBlob=(b64,mime)=>{if(!b64)return undefined;const bin=atob(b64);const bytes=new Uint8Array(bin.length);for(let i=0;i<bin.length;i++)bytes[i]=bin.charCodeAt(i);return new Blob([bytes],{type:mime||'image/png'});};
 const blobToB64=async blob=>{const buf=new Uint8Array(await blob.arrayBuffer());let s='';for(let i=0;i<buf.length;i++)s+=String.fromCharCode(buf[i]);return btoa(s);};
 async function q(path,body){const res=await fetch('/__dwn-test'+path,{method:body===undefined?'GET':'POST',headers:{'content-type':'application/json'},...(body===undefined?{}:{body:JSON.stringify(body)})});const data=await res.json();if(!res.ok)throw new Error(data.error||'Profile request failed.');return data;}
-const profileObservers=new Set();
-window.__emitProfileSync=(opts={})=>{for(const fn of profileObservers)fn(opts);};
+const profileListeners=new Set();
 export const browserProfile={
- observe:(owner,onState)=>{
-  let cancelled=false;
-  const emit=async(opts={})=>{
-   const res=await q('/profile').catch(()=>null);
-   if(cancelled)return;
-   const profile=await browserProfile.load(owner,res);
-   if(cancelled)return;
-   const current=opts.current!==undefined?opts.current:(res?.current!==undefined?res.current:profile!==null);
-   onState({profile,current});
-  };
-  profileObservers.add(emit);
-  void emit();
-  return()=>{cancelled=true;profileObservers.delete(emit);};
- },
- load:async(owner,preloaded)=>{
-  const [res,mems]=await Promise.all([preloaded!==undefined?Promise.resolve(preloaded):q('/profile'),browserData.memories(owner).catch(()=>[])]);
+ subscribe:(owner,onProfile)=>{const fn=(did,profile)=>{if(did===owner)onProfile(profile);};profileListeners.add(fn);return()=>profileListeners.delete(fn);},
+ load:async(owner)=>{
+  const [res,mems]=await Promise.all([q('/profile').catch(()=>null),browserData.memories(owner).catch(()=>[])]);
   if(!res||res.profile===null)return null;
   const p=res.profile;
   const rnMem=mems.find(m=>m.slotKey===REAL_NAME_SLOT_KEY);
@@ -84,20 +70,25 @@ export const browserProfile={
   await markProfileOnboardingSeen(owner);
   const avatarBlob=input.avatarFile||current?.avatarBlob;
   const heroBlob=input.heroFile||current?.heroBlob;
-  return{exists:true,recordId:'profile-1',contextId:'profile-1',data:profileData,avatarBlob,heroBlob,links,realName,isNewlyCreated:false,isPlaceholderDisplayName:isPlaceholderDisplayName(displayName)};
+  const saved={exists:true,recordId:'profile-1',contextId:'profile-1',data:profileData,avatarBlob,heroBlob,links,realName,isNewlyCreated:false,isPlaceholderDisplayName:isPlaceholderDisplayName(displayName)};
+  for(const fn of profileListeners)fn(owner,saved);
+  return saved;
  }
 };
-    `,
-      }),
-    );
-  }
-  await page.route('**/src/conversation-crdt.ts*', route =>
-    route.fulfill({
-      contentType: 'application/javascript',
-      body: `
-import {browserData} from '/src/enbox/index.ts';
-const calls=window.__enboxCrdtCalls??=[];
-export const browserConversationCrdt={authorized:async()=>true,adopt:async(owner,conversation,messages)=>{await browserData.localAccess(owner);calls.push({type:'adopt',conversationId:conversation.id,count:messages.length});},project:async(owner,conversation,messages)=>{await browserData.localAccess(owner);const view=window.__enboxCrdtViews?.[conversation.id]||{};const removed=new Set(view.deletedMessageIds||[]);return{conversation:{...conversation,...(view.title?{title:view.title}:{})},messages:view.deleted?[]:[...new Map(messages.filter(message=>message.conversationId===conversation.id&&!removed.has(message.logicalId||message.id)&&!removed.has(message.id)).map(message=>[message.logicalId||message.id,message])).values()],crdtEnabled:true,deleted:view.deleted===true,deletedMessageIds:view.deletedMessageIds||[]};},drainOwner:async()=>{},closeOwner:async()=>{}};
+    `
+        : `
+export const ALLOWED_PROFILE_IMAGE_TYPES=['image/png','image/jpeg','image/gif','image/webp'];
+export const MAX_AVATAR_BYTES=12*1024*1024;
+export const MAX_HERO_BYTES=24*1024*1024;
+export const REAL_NAME_SLOT_KEY='profile:real_name';
+export const isPlaceholderDisplayName=()=>false;
+export const isNewlyCreatedProfile=()=>false;
+export const validateProfileInput=input=>({valid:true,profileData:{displayName:(input.displayName||'').trim()},links:[],realName:''});
+export const validateProfileImage=file=>file;
+export const hasSeenProfileOnboarding=async()=>true;
+export const markProfileOnboardingSeen=async()=>{};
+export const sanitizeProfileJson=raw=>({displayName:typeof raw?.displayName==='string'?raw.displayName.trim():''});
+export const browserProfile={subscribe:()=>()=>{},load:async()=>null,save:async()=>{throw new Error('Profile disabled in test fixture.');}};
 `,
     }),
   );
@@ -111,8 +102,7 @@ export const browserConversationCrdt={authorized:async()=>true,adopt:async(owner
     route.fulfill({
       contentType: 'application/javascript',
       body: `
-export const ensureGatewaySession=async enbox=>({authenticated:true,principal:enbox.delegateDid,ownerDid:enbox.connectedDid,canManageWorkspace:true,expiresAt:'2099-01-01T00:00:00Z'});
-export const ensureInferenceSession=ensureGatewaySession;
+export const ensureInferenceSession=async enbox=>({authenticated:true,principal:enbox.delegateDid,ownerDid:enbox.connectedDid,canManageWorkspace:true,expiresAt:'2099-01-01T00:00:00Z'});
 export const retrySignInNow=()=>{};
 `,
     }),
@@ -151,7 +141,7 @@ export const browserData=window.__briandWalletFixture??={
  conversations:async()=>(await q('/conversations')).conversations,
  renameConversation:async(id,title)=>(await q('/conversations/'+id,{title},'PATCH')).conversation,deleteConversation:async id=>q('/conversations/'+id,undefined,'DELETE'),
  messages:async id=>(await q('/conversations/'+id+'/messages')).messages,
- listAllProjectedMessages:async(conversations,owner)=>{await localAccess(owner);const active=new Set(conversations.map(c=>c.id));if(!active.size)return[];const rows=(await q('/records/message')).records;const grouped=new Map();for(const m of rows){if(!active.has(m.conversationId))continue;(grouped.get(m.conversationId)??grouped.set(m.conversationId,[]).get(m.conversationId)).push(m);}const out=[];for(const[id,group]of grouped){group.sort((a,b)=>String(a.createdAt||'').localeCompare(String(b.createdAt||''))||String(a.id).localeCompare(String(b.id)));const view=window.__enboxCrdtViews?.[id]||{};if(view.deleted)continue;const removed=new Set(view.deletedMessageIds||[]);const dedup=new Map();for(const m of group){if(removed.has(m.logicalId||m.id)||removed.has(m.id))continue;dedup.set(m.logicalId||m.id,m);}out.push(...dedup.values());}return out;},
+ listAllProjectedMessages:async(conversations,owner)=>{await localAccess(owner);const active=new Set(conversations.map(c=>c.id));if(!active.size)return[];return(await q('/records/message')).records.filter(m=>active.has(m.conversationId)).sort((a,b)=>String(a.createdAt||'').localeCompare(String(b.createdAt||''))||String(a.id).localeCompare(String(b.id)));},
  deleteMessages:async(conversationId,items,owner)=>{await localAccess(owner);for(const item of items){await q('/records/message/'+item.id,undefined,'DELETE').catch(()=>{});changed('message',{id:item.id},true);}},
  runs:async id=>(await q('/conversations/'+id+'/runs')).runs,
  allTraces:async owner=>{await localAccess(owner);try{return(await q('/records/trace')).records;}catch{return[];}},

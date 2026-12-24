@@ -6,6 +6,7 @@ import { backgroundApi } from '../background-client';
 import { watchChanges } from '../change-stream';
 import { browserData } from '../enbox';
 import { fetchPushConfig, getPushPermissionState, isWebPushSupported, subscribeToWebPush } from '../push-client';
+import { browserTimeZone } from '../shared/browser-utils';
 import { MarkdownContent } from '../shared/markdown';
 import { errorText } from '../shared/ui';
 import './activity.css';
@@ -28,13 +29,7 @@ function formatCadence(routine: RoutineDefinition): string {
   return `${base} at ${hour}:00${tz}`;
 }
 
-function browserTimeZone(): string {
-  try {
-    return Intl.DateTimeFormat().resolvedOptions().timeZone || 'UTC';
-  } catch {
-    return 'UTC';
-  }
-}
+const localTimeZone = () => browserTimeZone() ?? 'UTC';
 
 export function RoutinesPanel({
   ownerDid,
@@ -159,7 +154,7 @@ export function RoutinesPanel({
           prompt: prompt.trim(),
           cadence,
           ...(cadence === 'daily' || cadence === 'weekdays' || cadence === 'weekly'
-            ? { hourLocal, timeZone: browserTimeZone() }
+            ? { hourLocal, timeZone: localTimeZone() }
             : {}),
           allowWebSearch,
           stageReviews,
@@ -177,12 +172,12 @@ export function RoutinesPanel({
   return (
     <div className="routines-workspace">
       {error && (
-        <p className="background-error" role="alert">
+        <p className="inline-error" role="alert">
           {error}
         </p>
       )}
       {pushNotice && (
-        <p className="background-notice" role="status">
+        <p className="inline-notice" role="status">
           {pushNotice}
         </p>
       )}
@@ -210,9 +205,9 @@ export function RoutinesPanel({
       <section className="review-section">
         <h2>Briefings &amp; alerts</h2>
         {loading && !briefings.length ? (
-          <p className="background-muted">Loading briefings…</p>
+          <p className="muted">Loading briefings…</p>
         ) : briefings.length === 0 ? (
-          <p className="background-muted">
+          <p className="muted">
             No briefings yet. Create a routine below or ask Briand in chat (for example: &ldquo;Every weekday at 8am,
             review my Events and Tasks&rdquo;).
           </p>
@@ -227,7 +222,7 @@ export function RoutinesPanel({
                 <article className={`routine-briefing-card${brief.readAt ? '' : ' is-unread'}`} key={brief.id}>
                   <header className="routine-briefing-header">
                     <div>
-                      <span className={`background-status${brief.kind === 'watch' ? ' is-watch' : ''}`}>
+                      <span className={`pill${brief.kind === 'watch' ? ' is-watch' : ''}`}>
                         {brief.kind === 'watch' ? 'Watch alert' : 'Briefing'}
                       </span>
                       {!brief.readAt && <span className="routine-unread-dot" aria-label="Unread" />}
@@ -328,7 +323,7 @@ export function RoutinesPanel({
               </label>
               {(cadence === 'daily' || cadence === 'weekdays' || cadence === 'weekly') && (
                 <label>
-                  Hour ({browserTimeZone()})
+                  Hour ({localTimeZone()})
                   <input
                     type="number"
                     min={0}
@@ -377,7 +372,7 @@ export function RoutinesPanel({
         )}
 
         {routines.length === 0 && !loading ? (
-          <p className="background-muted">
+          <p className="muted">
             No routines configured yet. Routines only read your authorized data, optionally check the web, and never
             auto-save records without your approval.
           </p>
@@ -390,13 +385,13 @@ export function RoutinesPanel({
                 </div>
                 <div className="job-description">
                   <h3>
-                    {rt.name} <span className="background-status">{rt.kind === 'watch' ? 'Watch' : 'Briefing'}</span>
+                    {rt.name} <span className="pill">{rt.kind === 'watch' ? 'Watch' : 'Briefing'}</span>
                   </h3>
                   <p>
                     <span>{rt.enabled ? 'Active' : 'Paused'}</span> · {formatCadence(rt)}
                     {rt.nextRunAt && rt.enabled ? ` · Next: ${new Date(rt.nextRunAt).toLocaleString()}` : ''}
                   </p>
-                  <p className="background-muted">{rt.prompt}</p>
+                  <p className="muted">{rt.prompt}</p>
                   {rt.lastSummary && (
                     <small>
                       Last run{rt.lastRunAt ? ` (${new Date(rt.lastRunAt).toLocaleString()})` : ''}: {rt.lastSummary}

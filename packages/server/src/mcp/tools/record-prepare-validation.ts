@@ -3,7 +3,7 @@ import { FILES_PROTOCOL_URI, schemaAllowsFileReference } from '@briand/shared/fi
 import type { captureDescriptors } from '@briand/shared/module-directory';
 import type { CaptureFileRequest } from '@briand/shared/workspace-protocol';
 import { type McpServerContext, MemoryMcpError } from '../server/types.js';
-import { isPermissionError } from '../session-reader.js';
+import { isPermissionError } from '../stores/enbox-assistant-queries.js';
 import { verifyRecordVersionHandle } from '../version-handles.js';
 
 export type ParentInput = { protocol?: string; path: string; data: Record<string, unknown>; parentContextId?: string };

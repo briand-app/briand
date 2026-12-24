@@ -5,7 +5,7 @@ import { isImageAttachment } from '@briand/shared/attachments';
 import { inspectAttachmentMimeType } from '../attachment-store';
 import { formatBytes } from '../format';
 import type { DraftAttachment } from './types';
-import './attachments.css';
+import './chat-workspace.css';
 
 export type { DraftAttachment };
 export const fileSize = formatBytes;

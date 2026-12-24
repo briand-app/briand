@@ -9,12 +9,7 @@ import { PlatformAgentTestHarness } from '@enbox/agent/test';
 import { defineModule, DwnResponseError } from '@enbox/api';
 import { normalizeModuleRequests } from '@enbox/auth';
 import { MAX_ATTACHMENT_BYTES } from '@briand/shared/attachments';
-import {
-  attachmentCodec,
-  BriandProtocol,
-  BRIAND_PROTOCOL_URI,
-  MAX_SESSION_DELTA_BYTES,
-} from '@briand/shared/briand-protocol';
+import { attachmentCodec, BriandProtocol, BRIAND_PROTOCOL_URI } from '@briand/shared/briand-protocol';
 import { canonicalJson } from '@briand/shared/record-schema';
 import { BACKGROUND_CONTEXT_ID, internalWorkspaceBundle } from '@briand/shared/workspace-protocol';
 import { NOTEBOOK_PROTOCOL_URI, planNotebookEdit } from '@briand/shared/notebook-crdt';
@@ -953,9 +948,8 @@ test('Step 6 (Topic 6A): native @enbox/crdt/yjs1 Notebook read/create/append/rep
   }
 });
 
-test('upgrade compatibility: wallets installed with main BriandProtocol definition pass write checks and write/read conversations and app versions without reconnecting', async () => {
-  // Exact BriandProtocol.definition from main (d02fbf1), including retired appSuggestion path.
-  const mainBriandDefinition = {
+test('exact definition check: wallets installed with current BriandProtocol definition pass write checks and write/read conversations and app versions, while mismatched definitions throw BACKGROUND_MODULE_OUTDATED', async () => {
+  const expectedBriandDefinition = {
     module: BRIAND_PROTOCOL_URI,
     published: false,
     types: {
@@ -989,12 +983,6 @@ test('upgrade compatibility: wallets installed with main BriandProtocol definiti
         dataFormats: ['application/octet-stream'],
         encryptionRequired: true,
       },
-      session: {
-        schema: 'https://briand.app/schemas/session-anchor/v1',
-        dataFormats: ['application/json'],
-        encryptionRequired: true,
-      },
-      delta: { dataFormats: ['application/octet-stream'], encryptionRequired: true },
       catalog: {
         schema: 'https://briand.app/schemas/catalog/v1',
         dataFormats: ['application/json'],
@@ -1048,16 +1036,6 @@ test('upgrade compatibility: wallets installed with main BriandProtocol definiti
         $size: { max: attachmentCodec.maxEncodedBytesFor(MAX_ATTACHMENT_BYTES) },
         $tags: { $allowUndefinedTags: false, uploadId: { type: 'string' as const, minLength: 16, maxLength: 128 } },
       },
-      session: {
-        $immutable: true,
-        $size: { max: 8192 },
-        $tags: {
-          $requiredTags: ['conversationKey'],
-          $allowUndefinedTags: false,
-          conversationKey: { type: 'string' as const, minLength: 64, maxLength: 64 },
-        },
-        delta: { $immutable: true, $size: { max: MAX_SESSION_DELTA_BYTES } },
-      },
       catalog: {
         $size: { max: 262_144 },
         $tags: { $requiredTags: ['key'], $allowUndefinedTags: false, key: { type: 'string' as const } },
@@ -1081,8 +1059,8 @@ test('upgrade compatibility: wallets installed with main BriandProtocol definiti
 
   assert.equal(
     canonicalJson(BriandProtocol.definition),
-    canonicalJson(mainBriandDefinition),
-    'BriandProtocol.definition must remain byte-identical to main (d02fbf1)',
+    canonicalJson(expectedBriandDefinition),
+    'BriandProtocol.definition must match the clean-start Briand schema (without Session CRDT paths)',
   );
 
   const runForInstalledDefinition = async (installedModule: ReturnType<typeof defineModule>) => {
@@ -1151,9 +1129,9 @@ test('upgrade compatibility: wallets installed with main BriandProtocol definiti
     };
   };
 
-  // 1. Existing wallet installed from main passes write access check and writes/reads conversation + appVersion.
+  // 1. Wallet installed with matching BriandProtocol passes write access check and writes/reads conversation + appVersion.
   const mainModule = defineModule({
-    definition: mainBriandDefinition,
+    definition: expectedBriandDefinition,
     codecs: BriandProtocol.codecs,
   });
   const upgraded = await runForInstalledDefinition(mainModule);
@@ -1201,11 +1179,11 @@ test('upgrade compatibility: wallets installed with main BriandProtocol definiti
   }
 
   // 2. Exact-definition check is preserved: a genuinely mismatched wallet definition still throws BACKGROUND_MODULE_OUTDATED.
-  const { appSuggestion: _omittedType, ...reducedTypes } = mainBriandDefinition.types;
-  const { appSuggestion: _omittedStruct, ...reducedStructure } = mainBriandDefinition.structure;
+  const { appSuggestion: _omittedType, ...reducedTypes } = expectedBriandDefinition.types;
+  const { appSuggestion: _omittedStruct, ...reducedStructure } = expectedBriandDefinition.structure;
   const { appSuggestion: _omittedCodec, ...reducedCodecs } = BriandProtocol.codecs;
   const mismatchedModule = defineModule({
-    definition: { ...mainBriandDefinition, types: reducedTypes, structure: reducedStructure },
+    definition: { ...expectedBriandDefinition, types: reducedTypes, structure: reducedStructure },
     codecs: reducedCodecs,
   });
   const mismatched = await runForInstalledDefinition(mismatchedModule);
@@ -1540,7 +1518,7 @@ test('committed outbox writes zero encrypted_data and message_json while retaini
   }
 });
 
-test('revocation & error mapping: read-file status separation, DwnResponseError mapping, read-record & session-snapshots failover, and pre-send unsent', async () => {
+test('revocation & error mapping: read-file status separation, DwnResponseError mapping, read-record failover, and pre-send unsent', async () => {
   const { FILES_PROTOCOL_URI } = await import('@briand/shared/files-protocol');
   const { findModule } = await import('@briand/shared/module-directory');
   const { internalWorkspaceBundle } = await import('@briand/shared/workspace-protocol');
@@ -1565,7 +1543,6 @@ test('revocation & error mapping: read-file status separation, DwnResponseError 
     | 'content-403'
     | 'attachment-dwn-error-403'
     | 'read-record-401'
-    | 'session-snapshots-403'
     | 'modules-query-403';
 
   let fault: FaultMode = 'none';
@@ -1590,10 +1567,7 @@ test('revocation & error mapping: read-file status separation, DwnResponseError 
       if (fault === 'none') return session;
       const activeFault = fault;
       const enbox = through(session.enbox, (key, value) => {
-        if (
-          key === 'using' &&
-          (activeFault === 'attachment-dwn-error-403' || activeFault === 'session-snapshots-403')
-        ) {
+        if (key === 'using' && activeFault === 'attachment-dwn-error-403') {
           return (protocol: any) => {
             const typed = (value as (p: any) => any)(protocol);
             return through(typed, (tKey, tVal) => {
@@ -1602,11 +1576,6 @@ test('revocation & error mapping: read-file status separation, DwnResponseError 
                 if (activeFault === 'attachment-dwn-error-403' && rKey === 'read') {
                   return async () => {
                     throw new DwnResponseError('TypedEnbox.records.read', { code: 403, detail: 'grant revoked' });
-                  };
-                }
-                if (activeFault === 'session-snapshots-403' && rKey === 'query') {
-                  return async () => {
-                    throw new DwnResponseError('TypedEnbox.records.query', { code: 403, detail: 'grant revoked' });
                   };
                 }
                 return rVal;
@@ -1746,21 +1715,7 @@ test('revocation & error mapping: read-file status separation, DwnResponseError 
     assert.equal(recoveredRecord.record?.data.name, 'STOCK-1');
     assert.deepEqual(asked, [false, true]);
 
-    // 6. session-snapshots throws 403 when !crdtAuthorized and retries on backup session.
-    fault = 'session-snapshots-403';
-    backupStanding = false;
-    await assert.rejects(
-      store.execute({ operation: 'session-snapshots' }),
-      (err: Error & { code?: string; status?: number }) =>
-        err.code === 'BACKGROUND_PERMISSION_REQUIRED' && err.status === 403,
-    );
-    backupStanding = true;
-    asked.length = 0;
-    const recoveredSnaps = await store.execute({ operation: 'session-snapshots' });
-    assert.deepEqual(recoveredSnaps.sessionSnapshots, {});
-    assert.deepEqual(asked, [false, true]);
-
-    // 7. Pre-send 403 in importOwnerDefinitions sets { unsent: true } so commit fails over to standing backup session.
+    // 6. Pre-send 403 in importOwnerDefinitions sets { unsent: true } so commit fails over to standing backup session.
     fault = 'modules-query-403';
     asked.length = 0;
     const failoverCommit = await store.execute({
@@ -1778,12 +1733,12 @@ test('revocation & error mapping: read-file status separation, DwnResponseError 
   }
 });
 
-test('WorkerMachineRuntime maps session-snapshots to SESSION_PROTOCOL_URI so revoked primary delegate fails over to standing archived delegate', async () => {
+test('WorkerMachineRuntime fails over from revoked primary delegate to standing archived delegate on BriandProtocol query', async () => {
   const f = await createBackgroundDwnHarness();
   const runtime = new WorkerMachineRuntime({
     ownerDid: f.owner.did.uri,
-    machineId: 'session-snapshots-failover',
-    dataDir: join(f.dir, 'session-snapshots-worker'),
+    machineId: 'briand-query-failover',
+    dataDir: join(f.dir, 'briand-query-worker'),
     useBwrap: false,
     dwnSessionPoolOptions: { didResolver: f.harness.agent.did, rpcClient: f.rpc },
   });
@@ -1816,7 +1771,7 @@ test('WorkerMachineRuntime maps session-snapshots to SESSION_PROTOCOL_URI so rev
       envelope: await seal(BACKGROUND_CONTEXT_ID, 2, newerPayload),
     });
 
-    // Revoke BriandProtocol/SessionProtocol read grants on the NEWER (primary) delegate ONLY.
+    // Revoke BriandProtocol read grants on the NEWER (primary) delegate ONLY.
     for (const grant of newerPayload.delegateGrants
       .map(message => DwnPermissionGrant.parse(message))
       .filter(
@@ -1828,10 +1783,13 @@ test('WorkerMachineRuntime maps session-snapshots to SESSION_PROTOCOL_URI so rev
       await f.harness.agent.permissions.createRevocation({ author: f.owner.did.uri, grant, store: true });
     }
 
-    // session-snapshots must detect the 403 refusal on the primary delegate, verify candidates for
-    // SESSION_PROTOCOL_URI, mark primary refused, and succeed via the standing archived delegate!
-    const res = await runtime.executeBackgroundData({ operation: 'session-snapshots' }, Date.now() + 30_000);
-    assert.deepEqual(res.sessionSnapshots, {});
+    // query must detect the 403 refusal on the primary delegate, verify candidates for
+    // BRIAND_PROTOCOL_URI, mark primary refused, and succeed via the standing archived delegate!
+    const res = await runtime.executeBackgroundData(
+      { operation: 'query', module: BRIAND_PROTOCOL_URI, path: 'conversation' },
+      Date.now() + 30_000,
+    );
+    assert.deepEqual(res.records, []);
 
     // Identical re-seal at same generation is idempotent; any protocol change at same generation fails with 409.
     const [mA, mB, mC] = ['goals', 'tasks', 'notes'].map(m => `https://enbox.id/modules/${m}/v1`);

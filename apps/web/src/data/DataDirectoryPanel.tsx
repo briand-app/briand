@@ -218,8 +218,8 @@ export default function DataDirectoryPanel({
   };
   if (!connected)
     return (
-      <section className="background-page">
-        <div className="background-empty">
+      <section className="page">
+        <div className="empty-box">
           <BriandMark className="lively" size={84} />
           <h2>Your data</h2>
           <p>Connect your wallet to view your modules and saved records.</p>
@@ -295,20 +295,20 @@ export default function DataDirectoryPanel({
       .join(' · ');
   const selectedWrite = modules.find(module => module.id === selected?.id)?.lastWrite;
   return (
-    <section className="background-page directory-page" aria-label="Data and module directory">
-      <header className="background-heading">
+    <section className="page directory-page" aria-label="Data and module directory">
+      <header className="page-head">
         <div>
           <h1>Your data</h1>
           <p>Your personal collections — watchlists, tasks, contacts, and more.</p>
         </div>
       </header>
       {error && (
-        <p className="background-error" role="alert">
+        <p className="inline-error" role="alert">
           {error}
         </p>
       )}
       {notice && (
-        <p className="background-notice" role="status">
+        <p className="inline-notice" role="status">
           {notice}
         </p>
       )}
@@ -498,7 +498,7 @@ export default function DataDirectoryPanel({
               </section>
             </>
           ) : (
-            <div className="background-empty directory-placeholder">
+            <div className="empty-box directory-placeholder">
               <BriandMark className="lively" size={84} />
               <h2>Choose a collection</h2>
               <p>Open a collection to browse records and choose how Briand saves to it.</p>

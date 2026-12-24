@@ -390,7 +390,7 @@ test('saves safe web sources with the reply and shows them after reloading from 
   await expect.poll(() => page.evaluate(() => document.documentElement.scrollWidth <= window.innerWidth)).toBe(true);
 });
 
-test('refreshes the current projected conversation on focus and honors remote deletion without inference', async ({
+test('refreshes the current conversation on focus and honors remote rename and deletion without inference', async ({
   page,
 }) => {
   const mock = await mockApi(page);
@@ -407,29 +407,19 @@ test('refreshes the current projected conversation on focus and honors remote de
     content: 'A note from another device.',
     createdAt: new Date().toISOString(),
   });
-  await page.evaluate(() => {
-    (window as any).__enboxCrdtViews = { 'conversation-1': { title: 'Renamed on another device' } };
-  });
-  await expect
-    .poll(async () => {
-      await page.evaluate(() => window.dispatchEvent(new Event('focus')));
-      return page.locator('.topbar-title').innerText();
-    })
-    .toBe('Renamed on another device');
+  await page.evaluate(() => window.dispatchEvent(new Event('focus')));
   await expect(page.locator('.message-user')).toContainText([
     'A synchronized conversation.',
     'A note from another device.',
   ]);
-  await page.evaluate(() => {
-    (window as any).__enboxCrdtViews['conversation-1'] = { deleted: true };
-    window.dispatchEvent(new Event('online'));
-  });
-  await expect
-    .poll(async () => {
-      await page.evaluate(() => window.dispatchEvent(new Event('online')));
-      return page.getByRole('heading', { name: 'Hi, I’m Briand.' }).isVisible();
-    })
-    .toBe(true);
+  const conv = mock.records.conversation.find(item => item.id === 'conversation-1');
+  if (conv) conv.title = 'Renamed on another device';
+  await page.evaluate(() => window.dispatchEvent(new CustomEvent('enbox:conversations-updated')));
+  await expect(page.locator('.topbar-title')).toHaveText('Renamed on another device');
+  mock.records.conversation = mock.records.conversation.filter(item => item.id !== 'conversation-1');
+  mock.records.message = mock.records.message.filter(item => item.conversationId !== 'conversation-1');
+  await page.evaluate(() => window.dispatchEvent(new CustomEvent('enbox:conversations-updated')));
+  await expect(page.getByRole('heading', { name: 'Hi, I’m Briand.' })).toBeVisible();
   await expect(page.locator('.message-user')).toHaveCount(0);
   expect(
     mock.requests.filter(request => request.path === '/api/background/jobs' && request.method === 'POST'),

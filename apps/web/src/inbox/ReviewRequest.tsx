@@ -388,7 +388,7 @@ export function ReviewRequest({
         )}
 
       {error && (
-        <p className="background-error" role="alert">
+        <p className="inline-error" role="alert">
           {error}
         </p>
       )}

@@ -39,8 +39,8 @@ export interface BrowserRecordEvent {
 export type ApprovedBundle = ProtocolBundle & { walletAccess?: ModuleAccess };
 
 export interface PendingRecord {
-  protocol?: 'core' | 'attachments' | 'sessions';
-  type: RecordType | 'attachment' | 'session' | 'session/delta';
+  protocol?: 'core' | 'attachments';
+  type: RecordType | 'attachment';
   id: string;
   version?: string;
 }

@@ -5,8 +5,6 @@ import {
   type BackgroundDataOperation,
   type BackgroundDataResult,
 } from '@briand/shared/background-data';
-import { SESSION_PROTOCOL_URI } from '@briand/shared/session-protocol';
-import { readSessionSnapshotsFromEnbox } from '../mcp/session-reader.js';
 import { openSecureSqliteDatabase } from '../sqlite.js';
 import {
   handleWriteAttachment,
@@ -113,20 +111,6 @@ export class BackgroundDwnStore {
         return readNotebookPage(enbox, op, allowedModules);
       case 'notebook-write':
         return handleWriteNotebook(this.ctx, enbox, op, assertActive, allowedModules);
-      case 'session-snapshots': {
-        if (!allowedModules.includes(SESSION_PROTOCOL_URI)) {
-          throw new BackgroundDwnError(
-            'Authorize session access in your wallet to read conversation history.',
-            'BACKGROUND_PERMISSION_REQUIRED',
-            403,
-          );
-        }
-        const { snapshots, crdtAuthorized } = await readSessionSnapshotsFromEnbox(enbox, op.conversationIds);
-        if (!crdtAuthorized) {
-          throw remoteError(403);
-        }
-        return { sessionSnapshots: snapshots };
-      }
       default:
         return handleModuleOperation(this.ctx, enbox, op, assertActive, allowedModules);
     }

@@ -12,8 +12,6 @@ import { sanitizeProfileJson } from '@briand/web/profile-service';
 import { executeCleanForget } from '@briand/web/purge-service';
 import { buildConversationBundle } from '@briand/web/trace-bundle';
 import { hydrateNotebookText, planNotebookEdit } from '@briand/shared/notebook-crdt';
-import { SessionDocument, projectSessionMessages } from '@briand/shared/session-crdt';
-import { deleteConversationMessages, listAllProjectedMessages } from '@briand/web/enbox/conversations';
 
 function fixture() {
   const owner = 'did:example:alice';
@@ -708,69 +706,4 @@ test('buildConversationBundle redacts JSON-encoded tool arguments, URL credentia
     dq: '[redacted]',
     qi: '[redacted]',
   });
-});
-
-test('listAllProjectedMessages excludes SessionDocument tombstones even when physical DWN deletion fails and never falls back on projection error', async () => {
-  const conv = { id: 'conv-search-tombstone', title: 'Demo' };
-  const raw = [
-    {
-      id: 'msg-0',
-      logicalId: 'key-0',
-      role: 'user' as const,
-      content: 'removed-prism',
-      createdAt: '2026-12-01T01:02:03.000Z',
-      conversationId: conv.id,
-    },
-    {
-      id: 'msg-1',
-      logicalId: 'key-1',
-      role: 'user' as const,
-      content: 'retained-orchid',
-      createdAt: '2026-12-01T01:02:04.000Z',
-      conversationId: conv.id,
-    },
-    {
-      id: 'msg-2',
-      logicalId: 'key-2',
-      role: 'assistant' as const,
-      content: 'cross-device-deleted',
-      createdAt: '2026-12-01T01:02:05.000Z',
-      conversationId: conv.id,
-    },
-  ];
-  const doc = new SessionDocument(conv.id);
-  doc.seedLegacy(conv, raw);
-  let failProject = false;
-  const ctx: any = {
-    localAccess: async () => ({ connectedDid: 'did:example:alice' }),
-    sessionsAuthorized: async () => true,
-    list: async () => raw,
-    remove: async () => {
-      throw new Error('offline');
-    },
-    changed: () => {},
-    getConversationCrdt: () => ({
-      removeMessage: async (_o: string, _cid: string, key: string) => doc.removeMessage(key),
-      project: async (_o: string, _c: any, rows: any[]) => {
-        if (failProject) throw new Error('crdt unavailable');
-        const snap = doc.snapshot();
-        return { deleted: snap.deleted, messages: projectSessionMessages(snap, rows) };
-      },
-    }),
-  };
-
-  // Delayed physical removal: remove() throws offline, but SessionDocument tombstone persists.
-  await deleteConversationMessages(ctx, conv.id, [raw[0]], 'did:example:alice');
-  // Cross-device tombstone applied directly to the session document.
-  doc.removeMessage('key-2');
-
-  const projected = await listAllProjectedMessages(ctx, [conv], 'did:example:alice');
-  assert.deepEqual(
-    projected.map(m => m.content),
-    ['retained-orchid'],
-  );
-
-  // Projection errors must propagate instead of falling back to raw unprojected rows.
-  failProject = true;
-  await assert.rejects(listAllProjectedMessages(ctx, [conv], 'did:example:alice'), /crdt unavailable/);
 });

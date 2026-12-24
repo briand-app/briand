@@ -8,13 +8,13 @@ import {
   ExternalLink,
   LoaderCircle,
   Lock,
-  MapPin,
   RotateCcw,
   Sparkles,
 } from 'lucide-react';
 import { findModule, hasSensitiveFields, moduleTitle } from '@briand/shared/module-directory';
 import type { BackgroundJob } from '@briand/shared/background-jobs';
 import type { PersonalApp } from '@briand/shared/personal-apps';
+import { recordFacts, recordTitle } from '@briand/shared/record-display';
 import { isRecord, protocolPaths } from '@briand/shared/record-schema';
 import type { CaptureReceipt } from '@briand/shared/workspace-protocol';
 import type { SavedReceiptSummary } from '../api';
@@ -33,7 +33,7 @@ import {
   submitTrackedUndo,
   useSharedApps,
   useSharedReceipts,
-  useTrackedUndo,
+  useUndoJobs,
 } from '../workspace-stores';
 import { errorText } from '../shared/ui';
 import './chat-workspace.css';
@@ -41,45 +41,16 @@ import './chat-workspace.css';
 const RECEIPT_SUMMARY_CAP = 50;
 const MAX_PREVIEW_ROWS = 3;
 
-function collectionLabel(uri: string): string {
+const collectionLabel = (uri: string) => {
   const bundle = findDirectoryBundle(uri);
   return (bundle ? moduleTitle(bundle) : undefined) ?? uri.split('/').slice(-2, -1)[0] ?? 'Collection';
-}
-
-function formatLocalDateTime(raw: unknown, dateOnly = false): string | undefined {
-  if (typeof raw !== 'string' || !raw.trim()) return undefined;
-  const trimmed = raw.trim();
-  if (dateOnly || /^\d{4}-\d{2}-\d{2}$/.test(trimmed)) {
-    const match = /^(\d{4})-(\d{2})-(\d{2})/.exec(trimmed);
-    if (!match) return undefined;
-    const dt = new Date(Number(match[1]), Number(match[2]) - 1, Number(match[3]));
-    if (Number.isNaN(dt.getTime())) return undefined;
-    return dt.toLocaleDateString(undefined, { month: 'short', day: 'numeric' });
-  }
-  const parsed = Date.parse(trimmed);
-  if (Number.isNaN(parsed)) return undefined;
-  return new Date(parsed).toLocaleString(undefined, {
-    month: 'short',
-    day: 'numeric',
-    hour: 'numeric',
-    minute: '2-digit',
-  });
-}
-
-function cleanText(raw: unknown, maxLen = 88): string | undefined {
-  if (typeof raw !== 'string') return undefined;
-  const cleaned = raw.replace(/\s+/g, ' ').trim();
-  if (!cleaned) return undefined;
-  return cleaned.length > maxLen ? `${cleaned.slice(0, maxLen - 1)}…` : cleaned;
-}
+};
 
 interface PreviewRow {
   operationId: string;
   kind: 'event' | 'task' | 'sensitive' | 'deleted' | 'generic';
   title: string;
-  when?: string;
-  venue?: string;
-  meta?: string;
+  facts?: readonly string[];
   undone: boolean;
 }
 
@@ -90,112 +61,49 @@ function buildAtSaveRow(
 ): PreviewRow {
   const label = collectionLabel(summary.module);
   if (summary.status === 'deleted' || receipt?.operation === 'delete' || receipt?.after === null) {
-    return {
-      operationId: summary.operationId,
-      kind: 'deleted',
-      title: `Removed item from ${label}`,
-      undone,
-    };
+    return { operationId: summary.operationId, kind: 'deleted', title: `Removed item from ${label}`, undone };
   }
   // Strict allowlist: ONLY recognized catalog modules + declared paths may format record fields.
-  // Unknown/custom collections, mismatched receipts, or unrecognized paths stay label-only.
   const mod = findModule(summary.module);
-  if (!mod) {
-    return {
-      operationId: summary.operationId,
-      kind: 'generic',
-      title: `Saved item in ${label}`,
-      undone,
-    };
-  }
+  if (!mod) return { operationId: summary.operationId, kind: 'generic', title: `Saved item in ${label}`, undone };
   if (mod.capture.sensitive) {
     return {
       operationId: summary.operationId,
       kind: 'sensitive',
       title: `Sensitive ${label.toLowerCase()} record`,
-      meta: 'Details hidden in chat',
+      facts: ['Details hidden in chat'],
       undone,
     };
   }
+  const targetPath = summary.path ?? receipt?.path;
+  const pathDesc = targetPath ? protocolPaths(mod.bundle).find(p => p.path === targetPath) : undefined;
   if (
     !receipt ||
+    !pathDesc ||
     !isRecord(receipt.after) ||
     receipt.module !== summary.module ||
     (summary.path && receipt.path !== summary.path)
   ) {
-    return {
-      operationId: summary.operationId,
-      kind: 'generic',
-      title: `Saved item in ${label}`,
-      undone,
-    };
-  }
-  const targetPath = summary.path ?? receipt.path;
-  const recognizedPath = Boolean(targetPath && protocolPaths(mod.bundle).some(p => p.path === targetPath));
-  if (!recognizedPath) {
-    return {
-      operationId: summary.operationId,
-      kind: 'generic',
-      title: `Saved item in ${label}`,
-      undone,
-    };
+    return { operationId: summary.operationId, kind: 'generic', title: `Saved item in ${label}`, undone };
   }
   if (hasSensitiveFields(receipt.after, mod.capture)) {
     return {
       operationId: summary.operationId,
       kind: 'sensitive',
       title: `Sensitive ${label.toLowerCase()} record`,
-      meta: 'Details hidden in chat',
+      facts: ['Details hidden in chat'],
       undone,
     };
   }
-
-  const after = receipt.after;
-  if (summary.module === EVENTS_MODULE_URI && targetPath === 'event') {
-    const title = cleanText(after.title) ?? 'Untitled event';
-    const when = formatLocalDateTime(after.startsAt, false) ?? formatLocalDateTime(after.startsOn, true);
-    const venue = cleanText(after.location, 72);
-    return {
-      operationId: summary.operationId,
-      kind: 'event',
-      title,
-      ...(when ? { when } : {}),
-      ...(venue ? { venue } : {}),
-      undone,
-    };
-  }
-
-  if ((summary.module === TASKS_MODULE_URI || summary.module === LEGACY_TASKS_MODULE_URI) && targetPath === 'task') {
-    const title = cleanText(after.title) ?? 'Untitled task';
-    const when = formatLocalDateTime(after.dueAt, false) ?? formatLocalDateTime(after.dueOn, true);
-    return {
-      operationId: summary.operationId,
-      kind: 'task',
-      title,
-      ...(when ? { when: `Due ${when}` } : {}),
-      undone,
-    };
-  }
-
-  const title =
-    cleanText(after.title) ??
-    cleanText(after.name) ??
-    cleanText(after.symbol, 24) ??
-    cleanText(after.headline) ??
-    cleanText(after.label) ??
-    `Saved item in ${label}`;
-  const secondary =
-    cleanText(after.location, 56) ??
-    cleanText(after.category, 40) ??
-    cleanText(after.status, 32) ??
-    cleanText(after.state, 32);
-  return {
-    operationId: summary.operationId,
-    kind: 'generic',
-    title,
-    ...(secondary && secondary.toLowerCase() !== title.toLowerCase() ? { meta: secondary } : {}),
-    undone,
-  };
+  const kind: PreviewRow['kind'] =
+    summary.module === EVENTS_MODULE_URI
+      ? 'event'
+      : summary.module === TASKS_MODULE_URI || summary.module === LEGACY_TASKS_MODULE_URI
+        ? 'task'
+        : 'generic';
+  const title = recordTitle(receipt.after) ?? `Saved item in ${label}`;
+  const facts = recordFacts(receipt.after, pathDesc.schema, { summary: true, limit: 3 }).map(f => f.value);
+  return { operationId: summary.operationId, kind, title, ...(facts.length ? { facts } : {}), undone };
 }
 
 export interface InlineSaveReceiptProps {
@@ -260,7 +168,7 @@ export function InlineSaveReceipt({
 
   const hasSummaries = summaries.length > 0;
   const { receipts: allReceipts } = useSharedReceipts(ownerDid, hasSummaries);
-  const trackedUndo = useTrackedUndo(ownerDid, jobs);
+  const undoJobs = useUndoJobs(ownerDid, jobs);
 
   const receiptByOpId = useMemo(() => {
     const map = new Map<string, CaptureReceipt>();
@@ -270,16 +178,6 @@ export function InlineSaveReceipt({
     return map;
   }, [allReceipts]);
 
-  const undoJobByOpId = useMemo(() => {
-    const byId = new Map(jobs.map(job => [job.id, job]));
-    const map = new Map<string, BackgroundJob>();
-    for (const [opId, tracked] of trackedUndo.entries()) {
-      const found = byId.get(tracked.jobId) ?? tracked.job;
-      if (found) map.set(opId, found);
-    }
-    return map;
-  }, [jobs, trackedUndo]);
-
   const matchedSummaries = useMemo(
     () =>
       summaries.map(summary => {
@@ -288,11 +186,7 @@ export function InlineSaveReceipt({
           candidate && candidate.module === summary.module && (!summary.path || candidate.path === summary.path)
             ? candidate
             : undefined;
-        const undo = deriveUndoStatus(
-          Boolean(verifiedReceipt?.undoneAt),
-          trackedUndo.get(summary.operationId),
-          undoJobByOpId.get(summary.operationId),
-        );
+        const undo = deriveUndoStatus(Boolean(verifiedReceipt?.undoneAt), undoJobs.get(summary.operationId));
         return {
           summary,
           receipt: verifiedReceipt,
@@ -304,7 +198,7 @@ export function InlineSaveReceipt({
           undoFailure: undo.failure,
         };
       }),
-    [summaries, receiptByOpId, undoJobByOpId, trackedUndo],
+    [summaries, receiptByOpId, undoJobs],
   );
 
   const undoable = matchedSummaries.filter(
@@ -468,16 +362,11 @@ export function InlineSaveReceipt({
                 )}
               </span>
               <span className="inline-save-row-title">{row.title}</span>
-              {(row.when || row.venue || row.meta) && (
+              {row.facts && row.facts.length > 0 && (
                 <span className="inline-save-row-meta">
-                  {row.when && <span>{row.when}</span>}
-                  {row.venue && (
-                    <span className="inline-save-row-venue">
-                      <MapPin size={11} aria-hidden="true" />
-                      {row.venue}
-                    </span>
-                  )}
-                  {row.meta && <span>{row.meta}</span>}
+                  {row.facts.map((fact, idx) => (
+                    <span key={idx}>{fact}</span>
+                  ))}
                 </span>
               )}
               {row.undone && <span className="inline-save-row-tag">Undone</span>}
