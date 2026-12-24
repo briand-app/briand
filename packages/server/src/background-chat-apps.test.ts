@@ -633,6 +633,51 @@ test('app_build queues UI-feature revisions ("Add a pie chart.") and new-app fea
       `non-app turn should not match requestedAppChange: ${text}`,
     );
   }
+  // Record-only turns must NOT trigger app rebuild even when prior conversation history has app builds (revising=true).
+  for (const text of [
+    'Add a task to buy milk.',
+    'Update the due date on my task to Friday.',
+    'Save my task and show me what is left.',
+  ]) {
+    assert.equal(
+      requestedAppChange(text, true, true),
+      false,
+      `record-only turn with app history must not request app change: ${text}`,
+    );
+    const resume = buildResumeContext({
+      workspace: { coordinator: { jobs: { get: () => undefined } } } as never,
+      owner: 'did:dht:test',
+      input: { text, conversationKey: 'resume-no-app-01' },
+      state: {
+        resumedFromWait: true,
+        saves: {
+          k1: {
+            input: { source: 'site', sourceId: 's1', text: '' },
+            outcome: { result: { records: [{ status: 'saved' }] } },
+          },
+        },
+      },
+      freshSaved: [{ status: 'saved' }],
+      hasAppContext: true,
+    });
+    assert.doesNotMatch(
+      resume.resumeContext?.settlementSummary ?? '',
+      /Call app_build now/i,
+      `record-only turn must not get app_build resume instruction: ${text}`,
+    );
+  }
+  for (const text of [
+    'Add a pie chart.',
+    'Add a map view to it.',
+    'Save these events and add a pie chart.',
+    'Update my budget app.',
+  ]) {
+    assert.equal(
+      requestedAppChange(text, true, true),
+      true,
+      `UI/app revision with app history must still request app change: ${text}`,
+    );
+  }
   for (const text of [
     'Build a task dashboard and add a progress bar.',
     'Create a budget tracker and track spending by category.',

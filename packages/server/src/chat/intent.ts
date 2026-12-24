@@ -106,6 +106,9 @@ const APP_INTERACTIVE_TARGET_PAT =
   '(?:(?:interactive|live|personal|custom|standalone|web)\\s+(?:[\\w-]+\\s+){0,2}(?:maps?|calendars?|agendas?|planners?|explorers?|visualizers?|managers?|gallery|galleries|organizers?|showcases?|schedules?|itinerary|itineraries)|explorers?|visualizers?|gallery|galleries|showcases?)';
 const APP_TARGET_NOUN_RE = new RegExp(`\\b${APP_TARGET_NOUN_PAT}\\b`, 'i');
 const APP_INTERACTIVE_TARGET_RE = new RegExp(`\\b${APP_INTERACTIVE_TARGET_PAT}\\b`, 'i');
+export const APP_UI_FEATURE_PAT =
+  '(?:(?:pie|bar|line|area|donut|doughnut|scatter|sparkline)?\\s*charts?|graphs?|plots?|(?:search|filter|progress|nav|status|side)\\s+bars?|(?:calendar|data|card|photo)?\\s*grids?|(?:map|weekly|daily|monthly|agenda|timeline|kanban|board|grid|list|table|calendar|card|split|compact|detail)\\s+views?|views?|filters?|breakdowns?|summaries|summary|toggles?|columns?|rows?|tabs?|editors?|lists?|tables?|forms?|widgets?|cards?|(?:dark|light)\\s+mode|themes?|colors?|colours?|fonts?|layouts?|styles?|buttons?|(?:countdown\\s+)?timers?|counters?|headers?|footers?|sidebars?|drawers?|modals?|panels?|screens?|pages?|toolbars?|tooltips?|dropdowns?|sorting|sort|search|pagination|badges?|exports?|completed|darker|lighter)';
+export const APP_UI_FEATURE_RE = new RegExp(`\\b(?:${APP_UI_FEATURE_PAT}|maps?)\\b`, 'i');
 const NEGATED_APP_BUILD_RE = new RegExp(
   `\\b(?:do not|don['’]t|never|without|avoid)\\s+(?:\\w+\\s+){0,2}(?:build\\w*|creat\\w*|mak\\w*|generat\\w*|updat\\w*|revis\\w*|edit\\w*)\\s+(?:(?:me|us)\\s+)?(?:(?:a|an|the|any|another|new|my|our)\\s+)?(?:(?:[\\w-]+\\s+){0,2}${APP_TARGET_NOUN_PAT}|${APP_INTERACTIVE_TARGET_PAT}|(?:one|anything)(?=\\s*(?:$|[.!?,;]|for\\b|yet\\b|now\\b|please\\b))|it(?=\\s*(?:$|[.!?,;]|yet\\b|now\\b|please\\b)))\\b`,
   'i',
@@ -120,7 +123,7 @@ const EXPLICIT_DELETE_CLAUSE_RE =
 /** True when any non-negated clause explicitly asks to delete or remove existing records. */
 export function isExplicitDeleteRequest(text: string): boolean {
   if (
-    /^\s*(?:(?:how|why|what|when|where|which|who)\s+(?:should|can|could|would|do|did|will)\s+i\b|(?:should|do|would)\s+i\b)/i.test(
+    /^\s*(?:(?:how|why|what|when|where|which|who)\s+(?:should|can|could|would|do|did|will)\s+i\b|(?:should|do|would|can|could)\s+i\b|what\s+happens\s+if\b|is\s+it\s+possible\s+to\b|explain\b)/i.test(
       text,
     )
   ) {
@@ -154,7 +157,6 @@ export function requestedAppChange(text: string, revising: boolean, hasAppContex
   }
   const revMatches = [...request.matchAll(APP_REVISION_RE)];
   for (let i = 0; i < revMatches.length; i++) {
-    if (revising) return true;
     const match = revMatches[i]!;
     const start = (match.index ?? 0) + match[0].length;
     const nextStart = revMatches[i + 1]?.index ?? request.length;
@@ -162,6 +164,8 @@ export function requestedAppChange(text: string, revising: boolean, hasAppContex
     const sentenceEnd = rawTail.search(/[.!?;\n]/);
     const target = sentenceEnd >= 0 ? rawTail.slice(0, sentenceEnd + 1) : rawTail;
     if (APP_TARGET_NOUN_RE.test(target)) return true;
+    if (revising && (APP_UI_FEATURE_RE.test(target) || /\b(?:to|on|in|for)\s+(?:it|that|this)\b/i.test(target)))
+      return true;
   }
   return false;
 }

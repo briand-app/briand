@@ -19,6 +19,7 @@ import { connectWallet, initializeSession } from './connect';
 import {
   deleteConversationMessages,
   deleteConversationRecord,
+  listAllProjectedMessages,
   listAllTraces,
   listConversationFeedbacks,
   listConversationMessages,
@@ -440,6 +441,9 @@ export class BrowserDataClient {
   }
   messages(conversationId: string, owner?: string): Promise<Message[]> {
     return listConversationMessages(this.host, conversationId, owner);
+  }
+  listAllProjectedMessages(conversations: ReadonlyArray<Pick<Conversation, 'id'>>, owner?: string): Promise<Message[]> {
+    return listAllProjectedMessages(this.host, conversations, owner);
   }
   deleteMessages(conversationId: string, items: Array<{ id: string; logicalId?: string }>, owner?: string) {
     return deleteConversationMessages(this.host, conversationId, items, owner);

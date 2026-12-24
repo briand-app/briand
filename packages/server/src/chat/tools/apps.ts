@@ -3,7 +3,7 @@ import type { DirectoryModule } from '@briand/shared/module-directory';
 import { appModuleSelectionIssue, MAX_APP_REQUEST_LENGTH } from '@briand/shared/personal-apps';
 import { canonicalJson, isRecord } from '@briand/shared/record-schema';
 import type { InferenceTool } from '../../inference.js';
-import { requestedAppChange, requestedPublication } from '../intent.js';
+import { APP_UI_FEATURE_PAT, requestedAppChange, requestedPublication } from '../intent.js';
 import {
   type ChatCheckpoint,
   type ChatSaveEntry,
@@ -20,18 +20,16 @@ const SAVE_PREFIX_RE =
   /^(?:(?:please|also|now|first)\s+)*(?:(?:i(?:['’]d|\s+would)?\s+(?:like|love|want|need)(?:\s+(?:for\s+)?you)?\s+to|(?:can|could|would|will)\s+(?:you|we)(?:\s+please)?|let['’]s|we\s+should)\s+)?(?:(?:please|first)\s+)*(?:go\s+ahead\s+and\s+)?/i;
 const CLAUSE_SPLIT_RE =
   /(?:[.!?;]+|\s*,\s*|\s+\b(?:and|then|but)\b\s+(?=(?:please\s+|first\s+)?(?:(?:i(?:['’]d|\s+would)?\s+(?:like|love|want|need)|(?:can|could|would|will)\s+(?:you|we)|let['’]s|we\s+should|go\s+ahead\s+and|do\s+not|don['’]t|never|avoid|skip|no\s+need\s+to|save|remember|record|log|store|add|track|watch|follow|keep\s+track|bookmark|catalog(?:ue)?|schedule|put|create|make|build|generate|design|turn|convert|craft|spin\s+up|update|edit|revise|redesign|improve|remove|change|fix|refresh|rebuild|modify|upgrade|extend|explain|tell|show|find|search|look\s+up|check|keep|use|switch|set|rename|mark|delete)\b)))/i;
-const UI_FEATURE_OBJECT_PAT =
-  '(?:(?:pie|bar|line|area|donut|doughnut|scatter|sparkline)?\\s*charts?|graphs?|plots?|(?:search|filter|progress|nav|status|side)\\s+bars?|(?:calendar|data|card|photo)?\\s*grids?|(?:map|weekly|daily|monthly|agenda|timeline|kanban|board|grid|list|table|calendar|card|split|compact|detail)\\s+views?|views?|filters?|breakdowns?|summaries|summary|toggles?|columns?|tabs?|editors?|lists?|tables?|forms?|widgets?|cards?|(?:dark|light)\\s+mode|themes?|buttons?|(?:countdown\\s+)?timers?|counters?|sidebars?|drawers?|modals?|panels?|toolbars?|tooltips?|dropdowns?|sorting|sort|search|pagination|badges?|exports?)';
 const UI_NOUN_PAT =
   '(?:app|apps|dapp|dapps|micro-?apps?|micro-?dapps?|dashboard|dashboards|tracker|trackers|board|boards|website|websites|tool|tools|viewer|viewers|workspace|workspaces|explorer|explorers|visualizer|visualizers|portal|portals|ui|uis|interface|interfaces|views?|charts?|graphs?|plots?|progress\\s+bars?|bars?|grids?|filters?|breakdowns?|summaries|summary|toggles?|columns?|rows?|tabs?|editors?|lists?|tables?|forms?|widgets?|buttons?|timers?|counters?|modes?|themes?|cards?|badges?|banners?|headers?|footers?|sidebars?|drawers?|modals?|dialogs?|popups?|panels?|pages?|screens?|sections?|layouts?|toolbars?|tooltips?|menus?|dropdowns?|pickers?|selectors?|sliders?|inputs?|checkboxes?|switches?|icons?|maps?|calendars?|agendas?|planners?|galleries|gallery|showcases?|managers?|organizers?|sorting|sort|search|pagination|navigation|export|exports|import|imports|preview|previews)';
 const RECORD_NOUN_PAT =
   '(?:event|events|task|tasks|todo|todos|to-do|to-dos|reminder|reminders|note|notes|bookmark|bookmarks|expense|expenses|receipt|receipts|recipe|recipes|contact|contacts|goal|goals|habit|habits|bill|bills|place|places|workout|workouts|run|runs|watchlist|watchlists|entry|entries|record|records|stock|stocks|ticker|tickers|holdings?|positions?|transactions?|payments?|appointments?|meetings?)';
 const UI_FEATURE_ADD_RE = new RegExp(
-  `^(?:add|put)\\s+(?:me\\s+|us\\s+)?(?:(?:a|an|the|some)\\s+)?(?:[\\w-]+\\s+){0,3}${UI_FEATURE_OBJECT_PAT}(?=\\s*(?:$|[.!?,;]|(?:to|in|into|on|under|for|by|with|that|which|at|above|below|next|and)\\b))`,
+  `^(?:add|put)\\s+(?:me\\s+|us\\s+)?(?:(?:a|an|the|some)\\s+)?(?:[\\w-]+\\s+){0,3}${APP_UI_FEATURE_PAT}(?=\\s*(?:$|[.!?,;]|(?:to|in|into|on|under|for|by|with|that|which|at|above|below|next|and)\\b))`,
   'i',
 );
 const UI_STATE_REMEMBER_RE = new RegExp(
-  `^remember\\s+(?:(?:the|this|that|my|our)\\s+)?(?:(?:last|current|active|selected|previous|chosen|preferred|default|open|expanded|collapsed)\\s+){0,3}(?:${UI_FEATURE_OBJECT_PAT}|state|selection|selections|sort\\s+order|scroll(?:\\s+position)?|zoom(?:\\s+level)?|layout|settings?)\\b`,
+  `^remember\\s+(?:(?:the|this|that|my|our)\\s+)?(?:(?:last|current|active|selected|previous|chosen|preferred|default|open|expanded|collapsed)\\s+){0,3}(?:${APP_UI_FEATURE_PAT}|state|selection|selections|sort\\s+order|scroll(?:\\s+position)?|zoom(?:\\s+level)?|layout|settings?)\\b`,
   'i',
 );
 const EXPLICIT_SAVE_VERB_RE =

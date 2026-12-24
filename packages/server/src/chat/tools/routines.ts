@@ -4,6 +4,7 @@ import { ROUTINE_CADENCES, ROUTINE_KINDS, type RoutineCadence, type RoutineKind 
 import { JobExecutionError } from '../../background-job-runner.js';
 import type { InferenceTool } from '../../inference.js';
 import { knownTimeZone } from '../../record-repair.js';
+import { isExplicitDeleteRequest } from '../intent.js';
 import { type ChatTurnContext, defineChatTool } from '../types.js';
 
 function buildRoutinesListTool(ctx: ChatTurnContext): InferenceTool {
@@ -176,6 +177,14 @@ function buildRoutineDeleteTool(ctx: ChatTurnContext): InferenceTool {
           result: {
             status: 'routine_forbidden',
             message: 'Connected tools cannot delete scheduled routines.',
+          },
+        };
+      }
+      if (!isExplicitDeleteRequest(ctx.input.text)) {
+        return {
+          result: {
+            status: 'routine_confirmation_required',
+            message: 'Ask the user to explicitly confirm deleting this routine before calling routine_delete.',
           },
         };
       }

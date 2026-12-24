@@ -153,6 +153,7 @@ test('chat routine_save and routine_delete tools handle create, update, delete, 
   const invokeRoutineTool = async (
     args: Record<string, unknown>,
     opts?: {
+      text?: string;
       channel?: 'chat' | 'mcp';
       timeZone?: string;
       failCode?: string;
@@ -165,7 +166,7 @@ test('chat routine_save and routine_delete tools handle create, update, delete, 
     const mockCtx = {
       owner,
       input: {
-        text: 'Manage my routines.',
+        text: opts?.text ?? (opts?.toolName === 'routine_delete' ? 'Delete my routine.' : 'Manage my routines.'),
         conversationKey: 'conv-rt-finding4-0001',
         timeZone: opts?.timeZone ?? 'UTC',
       },
@@ -249,7 +250,11 @@ test('chat routine_save and routine_delete tools handle create, update, delete, 
   const sharedState: ChatTurnContext['state'] = { appliedSteerings: [] };
   const sharedCtx = {
     owner,
-    input: { text: 'Create a daily briefing.', conversationKey: 'conv-rt-dedupe-0001', timeZone: 'UTC' },
+    input: {
+      text: 'Create a daily briefing and delete my old routine.',
+      conversationKey: 'conv-rt-dedupe-0001',
+      timeZone: 'UTC',
+    },
     state: sharedState,
     persist(stage: string) {
       persistedStages.push(stage);
@@ -295,6 +300,49 @@ test('chat routine_save and routine_delete tools handle create, update, delete, 
   assert.equal((dupDel.result as { status: string }).status, 'already_deleted');
   assert.equal(sharedDeletes, 1, 'exact opHash dedupe prevents duplicate routine deletion');
   assert.equal(persistedStages.filter(s => s === 'routine_written').length, 3);
+
+  // Advice-only questions must not delete a routine; explicit delete requests succeed.
+  const ledger = new BackgroundJobLedger({ path: ':memory:', secret: SECRET });
+  try {
+    const ws = { coordinator: { jobs: ledger }, listingChanges: { emit() {} } } as unknown as BackgroundWorkspace;
+    const routines = new RoutineService(ws);
+    (ws as unknown as { routines: RoutineService }).routines = routines;
+    const sample = routines.create(owner, {
+      name: 'Events',
+      kind: 'briefing',
+      prompt: 'List my events.',
+      cadence: 'daily',
+      hourLocal: 8,
+      timeZone: 'UTC',
+    });
+    const runDelete = async (text: string) => {
+      const tool = buildRoutineTools({
+        owner,
+        input: { text, conversationKey: 'conv-rt-confirm-0001' },
+        state: { appliedSteerings: [] },
+        persist() {},
+        context: { lease: { job: { origin: { channel: 'site' } } } },
+        workspace: ws,
+      } as unknown as ChatTurnContext).find(t => t.definition.function.name === 'routine_delete')!;
+      return (await tool.execute({ routineId: sample.id }, { signal: sig, callId: 'del-check' })).result as {
+        status: string;
+      };
+    };
+    for (const q of [
+      'How do I delete my Events routine?',
+      'Can I delete my Events routine?',
+      'What happens if I delete my Events routine?',
+      'Is it possible to delete my Events routine?',
+      'Explain how to delete my Events routine.',
+    ]) {
+      assert.equal((await runDelete(q)).status, 'routine_confirmation_required', q);
+      assert.equal(ledger.listSchedules(owner).length, 1, `schedule must stay intact for: ${q}`);
+    }
+    assert.equal((await runDelete('Delete my Events routine.')).status, 'deleted');
+    assert.equal(ledger.listSchedules(owner).length, 0);
+  } finally {
+    ledger.close();
+  }
 });
 
 test('P2 regressions: custom modules + leak filtering and weekly schedule anchor stability across DST/late runs', async () => {

@@ -73,19 +73,25 @@ export function LocalSearchPanel({
     return () => window.removeEventListener('enbox:conversations-updated', onConversationsUpdated);
   }, []);
 
+  const conversationIdsKey = useMemo(
+    () => [...new Set(conversations.map(c => c.id))].sort().join('\0'),
+    [conversations],
+  );
+
   useEffect(() => {
     let active = true;
     if (loadedForOwnerRef.current !== ownerDid) {
       loadedForOwnerRef.current = ownerDid;
       setLoadedMessages([]);
     }
+    const activeConversations = conversationIdsKey ? conversationIdsKey.split('\0').map(id => ({ id })) : [];
     setLoadingMessages(true);
     setMessagesError('');
     void browserData
-      .list('message', ownerDid)
+      .listAllProjectedMessages(activeConversations, ownerDid)
       .then(rows => {
         if (!active || browserData.getSnapshot().did !== ownerDid) return;
-        const list = (Array.isArray(rows) ? (rows as unknown as Message[]) : [])
+        const list = (Array.isArray(rows) ? rows : [])
           .filter(hasSearchableText)
           .sort((a, b) => String(b.createdAt ?? '').localeCompare(String(a.createdAt ?? '')))
           .slice(0, MAX_INDEXED_MESSAGES);
@@ -94,6 +100,7 @@ export function LocalSearchPanel({
       })
       .catch(err => {
         if (!active || browserData.getSnapshot().did !== ownerDid) return;
+        setLoadedMessages([]);
         const detail = errorText(err);
         setMessagesError(
           detail ? `Couldn’t load conversation messages: ${detail}` : 'Couldn’t load conversation messages.',
@@ -105,7 +112,7 @@ export function LocalSearchPanel({
     return () => {
       active = false;
     };
-  }, [ownerDid, reloadNonce]);
+  }, [ownerDid, conversationIdsKey, reloadNonce]);
 
   const entries = useMemo<SearchEntry[]>(() => {
     const activeMemories = resolveMemorySet(memories).filter(isActiveMemory);
