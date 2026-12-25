@@ -438,10 +438,20 @@ test('failed or partial message deletion on Edit and Regenerate surfaces errors,
   await expect(page.locator('.message-assistant')).toContainText('Answer #1 for: Original question');
   expect(turnCount).toBe(1);
 
-  // 1. Complete delete failure on Regenerate -> error shown, both messages retained, 0 new turns.
+  // 1. Complete delete failure on Regenerate -> error shown, both messages retained, nothing persisted as deleted, 0 new turns.
   failDeleteMode = 'all';
   await page.getByRole('button', { name: 'Regenerate', exact: true }).click();
   await expect(page.getByRole('alert')).toContainText('Remote DWN delete failed');
+  await expect(page.locator('.message-user')).toContainText('Original question');
+  await expect(page.locator('.message-assistant')).toContainText('Answer #1 for: Original question');
+  expect(await page.evaluate(() => localStorage.getItem('briand:deleted-replies:v1:did:jwk:user'))).toBeNull();
+  const jobsAfterFullFail = page.waitForResponse(
+    r => new URL(r.url()).pathname === '/api/background/jobs' && r.request().method() === 'GET',
+  );
+  await page.reload();
+  await jobsAfterFullFail;
+  await openNavigation(page);
+  await page.getByRole('button', { name: 'Original question', exact: true }).click();
   await expect(page.locator('.message-user')).toContainText('Original question');
   await expect(page.locator('.message-assistant')).toContainText('Answer #1 for: Original question');
   expect(turnCount).toBe(1);
@@ -483,6 +493,9 @@ test('failed or partial message deletion on Edit and Regenerate surfaces errors,
   await expect(page.locator('.message-assistant').last()).toContainText('Answer #3 for: Follow-up question');
   expect(turnCount).toBe(3);
 
+  const deletedReply = mock.records.message.find(m => m.content === 'Answer #3 for: Follow-up question');
+  expect(deletedReply).toBeTruthy();
+
   failDeleteMode = 'user-only';
   const regenerate = page.getByRole('button', { name: 'Regenerate', exact: true });
   await regenerate.click();
@@ -491,6 +504,30 @@ test('failed or partial message deletion on Edit and Regenerate surfaces errors,
   await expect(page.locator('.message-assistant')).toHaveCount(1);
   await expect(page.locator('.message-user').nth(1)).toContainText('Follow-up question');
   await expect(regenerate).toHaveCount(0);
+  expect(turnCount).toBe(3);
+
+  // Confirm deleted reply IDs are persisted without message text and stay suppressed after reload & reopen.
+  const persistedDeletedRaw = await page.evaluate(() => localStorage.getItem('briand:deleted-replies:v1:did:jwk:user'));
+  expect(persistedDeletedRaw).toBeTruthy();
+  expect(persistedDeletedRaw).toContain(deletedReply.id);
+  expect(persistedDeletedRaw).toContain(deletedReply.logicalId);
+  expect(persistedDeletedRaw).not.toContain('Answer #3');
+  expect(persistedDeletedRaw).not.toContain('Follow-up question');
+  expect(persistedDeletedRaw).not.toContain('Original question');
+
+  const jobsAfterPartialFail = page.waitForResponse(
+    r => new URL(r.url()).pathname === '/api/background/jobs' && r.request().method() === 'GET',
+  );
+  await page.reload();
+  await jobsAfterPartialFail;
+  await openNavigation(page);
+  await page.getByRole('button', { name: 'Original question', exact: true }).click();
+  await expect(page.locator('.message-user')).toHaveCount(2);
+  await expect(page.locator('.message-assistant')).toHaveCount(1);
+  await expect(page.locator('.message-assistant')).toContainText('Answer #2 for: Preserved edited draft');
+  await expect(page.locator('.message-assistant')).not.toContainText('Answer #3 for: Follow-up question');
+  await expect(page.locator('.message-user').nth(1)).toContainText('Follow-up question');
+  await expect(page.getByRole('button', { name: 'Regenerate', exact: true })).toHaveCount(0);
   expect(turnCount).toBe(3);
 
   // Recover the trailing unanswered question via Edit -> all 4 visible & stored messages stay intact.

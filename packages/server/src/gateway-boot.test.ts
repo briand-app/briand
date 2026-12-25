@@ -7,6 +7,7 @@ import { tmpdir } from 'node:os';
 import { join } from 'node:path';
 import { DatabaseSync } from 'node:sqlite';
 import { after, describe, it } from 'node:test';
+import { generateEd25519KeyPair } from '@briand/shared/capability-contract';
 import { loadGatewayConfig } from './gateway-config.js';
 import {
   startGateway,
@@ -14,7 +15,7 @@ import {
   resolveGatewayShutdownTimeouts,
   type StartedGateway,
 } from './gateway-main.js';
-import { startWorkerMachineFromEnv } from './worker-machine-main.js';
+import { assertProductionWorkerConfig, startWorkerMachineFromEnv } from './worker-machine-main.js';
 
 const CF_WORKERS_URL = 'http://workers.briand.internal';
 const OWNER = 'did:example:gateway-boot-owner';
@@ -248,15 +249,62 @@ describe('Production Gateway boot path (index.ts wiring)', () => {
     rmSync(dir, { recursive: true, force: true });
   });
 
-  it('refuses production in-process workers and requires BRIAND_CF_WORKERS_URL', () => {
-    const env = gatewayEnv(dir, {
-      NODE_ENV: 'production',
-      APP_ORIGIN: 'https://briand.app',
-      BRIAND_CF_WORKERS_URL: '',
+  it('refuses production local fallbacks and requires worker, code sandbox, and remote builder URLs', async () => {
+    const prodEnv = (overrides: NodeJS.ProcessEnv = {}) =>
+      gatewayEnv(dir, {
+        NODE_ENV: 'production',
+        APP_ORIGIN: 'https://briand.app',
+        BRIAND_CF_WORKERS_URL: CF_WORKERS_URL,
+        BRIAND_CODE_SANDBOX_URL: 'http://builder.briand.internal/run-code',
+        ...overrides,
+      });
+
+    for (const badWorkersUrl of ['', '   ']) {
+      const env = prodEnv({ BRIAND_CF_WORKERS_URL: badWorkersUrl });
+      assert.throws(() => assertProductionGatewayConfig(loadGatewayConfig(env), env), /requires BRIAND_CF_WORKERS_URL/);
+    }
+    for (const badSandboxUrl of [undefined, '', '   ']) {
+      const env = prodEnv({ BRIAND_CODE_SANDBOX_URL: badSandboxUrl });
+      assert.throws(
+        () => assertProductionGatewayConfig(loadGatewayConfig(env), env),
+        /requires BRIAND_CODE_SANDBOX_URL/,
+      );
+    }
+
+    const validGatewayEnv = prodEnv({
+      ENBOX_USAGE_DB: join(dir, 'prod-usage.sqlite'),
+      ENBOX_FLEET_DB: join(dir, 'prod-fleet.sqlite'),
+      ENBOX_OAUTH_DB: join(dir, 'prod-oauth.sqlite'),
+      ENBOX_INTERNAL_BROKER_PORT: String(await reserveFreePort()),
     });
-    assert.throws(() => assertProductionGatewayConfig(loadGatewayConfig(env), env), /requires BRIAND_CF_WORKERS_URL/);
-    env.BRIAND_CF_WORKERS_URL = CF_WORKERS_URL;
-    assert.doesNotThrow(() => assertProductionGatewayConfig(loadGatewayConfig(env), env));
+    assert.doesNotThrow(() => assertProductionGatewayConfig(loadGatewayConfig(validGatewayEnv), validGatewayEnv));
+    const gateway = await boot(validGatewayEnv);
+    await stop(gateway);
+
+    const gwJwk = JSON.stringify((await generateEd25519KeyPair()).publicKeyJwk);
+    const workerEnv = (overrides: NodeJS.ProcessEnv = {}) => ({
+      ENBOX_OWNER_DID: OWNER,
+      ENBOX_MACHINE_ID: 'cf-wkr-prod-check',
+      ENBOX_GATEWAY_PUBLIC_KEY_JWK: gwJwk,
+      ENBOX_WORKER_DATA_DIR: join(dir, 'worker-prod-check'),
+      ENBOX_WORKER_HOST: '127.0.0.1',
+      ENBOX_WORKER_PORT: '0',
+      ...overrides,
+    });
+
+    for (const badBuilderUrl of [undefined, '', '   ']) {
+      const env = workerEnv({ NODE_ENV: 'production', BRIAND_REMOTE_BUILDER_URL: badBuilderUrl });
+      assert.throws(() => assertProductionWorkerConfig(env), /requires BRIAND_REMOTE_BUILDER_URL/);
+      await assert.rejects(() => startWorkerMachineFromEnv(env), /requires BRIAND_REMOTE_BUILDER_URL/);
+    }
+
+    const prodWorker = await startWorkerMachineFromEnv(
+      workerEnv({ NODE_ENV: 'production', BRIAND_REMOTE_BUILDER_URL: 'http://builder.briand.internal/build' }),
+    );
+    await prodWorker.server.close();
+
+    const devWorker = await startWorkerMachineFromEnv(workerEnv({ NODE_ENV: 'development' }));
+    await devWorker.server.close();
   });
 
   it('keeps worker containers reachable across a Gateway restart and reconciles running containers', async () => {

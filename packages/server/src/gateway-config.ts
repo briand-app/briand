@@ -53,7 +53,7 @@ export function loadGatewayConfig(env: NodeJS.ProcessEnv = process.env) {
     fleetDbPath,
     feedbackDatabase,
     oauthDbPath: env.ENBOX_OAUTH_DB || resolve('.data/oauth.sqlite'),
-    cfWorkersControlUrl: (env.BRIAND_CF_WORKERS_URL || '').replace(/\/+$/, ''),
+    cfWorkersControlUrl: (env.BRIAND_CF_WORKERS_URL || '').trim().replace(/\/+$/, ''),
     stateSyncUrl: (env.BRIAND_STATE_URL || '').trim(),
     oauthMasterKey: env.ENBOX_OAUTH_MASTER_KEY || '',
     walletConnectUrl: env.ENBOX_WALLET_CONNECT_URL || 'https://wallet.enbox.id/connect/app',

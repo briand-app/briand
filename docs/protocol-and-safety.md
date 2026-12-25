@@ -10,7 +10,7 @@ The built-in [module directory](../packages/shared/src/module-directory.ts) mirr
 
 Core application protocols use the `briand.app` namespace (defined in [`packages/shared/src/briand-protocol.ts`](../packages/shared/src/briand-protocol.ts)):
 
-- `https://briand.app/modules/briand/v1` (`BriandProtocol`) — unified private encrypted module consolidating conversations, messages, memories (with SPIFFE provenance and Clean Forget evidence), traces, feedback, encrypted file attachments, `@enbox/crdt` Yjs `session`/`delta` frames, imported module catalogs, idempotent `opReceipt` and Clean Forget `purge` tombstones, background capture `policy`/`review`/`receipt` records, and personal micro-dapp `app`/`appVersion` records under a single consent.
+- `https://briand.app/modules/briand/v1` (`BriandProtocol`) — unified private encrypted module consolidating conversations, messages, memories (with SPIFFE provenance and Clean Forget evidence), traces, feedback, encrypted file attachments, imported module catalogs, Clean Forget `purge` tombstones, background capture `policy`/`review`/`receipt` records, and personal micro-dapp `app`/`appVersion` records under a single consent.
 
 Personal data collections (such as Profile, Files, Events, Tasks, Watchlists, Notes, and Bookmarks) live under their canonical `@enbox/modules` URIs in [`packages/modules`](../packages/modules/README.md).
 
@@ -18,7 +18,7 @@ Personal data collections (such as Profile, Files, Events, Tasks, Watchlists, No
 
 ## Record, Background Capture, and MCP Confirmation Workflows
 
-1. **Background Capture & Review Workflow:** Explicit record saves and workspace jobs validate payloads against each module's JSON Schema before requesting owner approval. Personal-app builds on the Worker Machine run under `bubblewrap + seccomp` (required by default and always in production via `ENBOX_USE_BWRAP=required`; it never silently falls back to an unsandboxed process).
+1. **Background Capture & Review Workflow:** Explicit record saves and workspace jobs validate payloads against each module's JSON Schema before requesting owner approval. In production, micro-app builds and code execution run inside dedicated air-gapped builder containers (`BRIAND_REMOTE_BUILDER_URL` and `BRIAND_CODE_SANDBOX_URL` are required in production; production entrypoints fail closed rather than falling back to local execution).
 2. **Wallet OAuth 2.1 & MCP Bridge Workflow:**
    - External MCP connectors authenticate via `@enbox/connect` (`/wallet/connect/*`) with encrypted transaction state, browser wallet approval, and permanent challenge replay tombstones.
    - Authorized connectors read encrypted DWN modules through delegated grants hydrated in `DelegatedConnectorMcpStore` (`packages/server/src/mcp/stores/connector-store.ts`, via `DelegatedDwnSessionPool` with `localDwnStrategy: 'off'`, `sync: 'off'`). Connector memory proposals (`memory_propose`) write unreviewed memory records directly into the owner's encrypted DWN via the background workspace until confirmed or dismissed by the user in the browser (Inbox or Memory).

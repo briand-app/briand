@@ -130,9 +130,14 @@ export function assertProductionGatewayConfig(cfg: GatewayConfig, env: NodeJS.Pr
   if (Buffer.byteLength(cfg.oauthMasterKey, 'utf8') < 32) {
     throw new Error('Production requires ENBOX_OAUTH_MASTER_KEY of at least 32 bytes.');
   }
-  if (!cfg.cfWorkersControlUrl) {
+  if (!cfg.cfWorkersControlUrl.trim()) {
     throw new Error(
       'Production requires BRIAND_CF_WORKERS_URL for isolated worker containers. In-process workers are supported only in local development.',
+    );
+  }
+  if (!cfg.codeSandboxUrl.trim()) {
+    throw new Error(
+      'Production requires BRIAND_CODE_SANDBOX_URL for isolated code execution. Local code execution is supported only in local development.',
     );
   }
 }

@@ -1,4 +1,4 @@
-import { useCallback, useEffect, useRef, useState, type FormEvent, type RefObject, type UIEvent } from 'react';
+import { useCallback, useEffect, useMemo, useRef, useState, type FormEvent, type RefObject, type UIEvent } from 'react';
 import { type AttachmentRef, sanitizeAttachmentRefs } from '@briand/shared/attachments';
 import type { JobProgressStep, JobSteeringNote } from '@briand/shared/background-jobs';
 import { isRecord } from '@briand/shared/record-schema';
@@ -16,6 +16,7 @@ import type { WorkspaceNavigationController } from '../shell/useWorkspaceNavigat
 import type { WorkspaceSessionController } from '../shell/useWorkspaceSession';
 import { applyAttachmentProgress } from './AttachmentComposer';
 import { deriveChatTurnState } from './chat-turn-selectors';
+import { deletedRepliesStorageKey, pruneDeletedReplyIdsForJobs, readDeletedReplyIds } from './deleted-messages';
 import type { ChatSendFn, ChatSendOptions, FailedTurnState, PendingAppIdea } from './types';
 import type { ChatAttachmentsController } from './useChatAttachments';
 import { useChatMutations } from './useChatMutations';
@@ -124,7 +125,12 @@ export function useChatTurn({ session, data, nav, attachments, bridgeRef }: UseC
   const [turnStartedAt, setTurnStartedAt] = useState<number | null>(null);
   const [elapsedSec, setElapsedSec] = useState(0);
   const [dismissedFailedJobIds, setDismissedFailedJobIds] = useState<string[]>([]);
-  const [deletedMessageIds, setDeletedMessageIds] = useState<string[]>([]);
+  const [deletedRevision, setDeletedRevision] = useState(0);
+  const bumpDeletedRevision = useCallback(() => setDeletedRevision(n => n + 1), []);
+  const deletedMessageIds = useMemo(() => {
+    void deletedRevision;
+    return browser.did && selected ? readDeletedReplyIds(browser.did, selected) : [];
+  }, [browser.did, selected, deletedRevision]);
   const [failedTurn, setFailedTurn] = useState<FailedTurnState | null>(null);
   const [pendingAppIdea, setPendingAppIdea] = useState<PendingAppIdea | null>(null);
   const [showScroll, setShowScroll] = useState(false);
@@ -196,8 +202,30 @@ export function useChatTurn({ session, data, nav, attachments, bridgeRef }: UseC
     setTurnSteps([]);
     setTurnSteerings([]);
     setTurnStatus('Thinking');
-    setDeletedMessageIds([]);
   }, []);
+
+  useEffect(() => {
+    const owner = browser.did;
+    if (!owner) return;
+    const key = deletedRepliesStorageKey(owner);
+    const onStorage = (event: StorageEvent) => {
+      if (event.key === null || event.key === key) bumpDeletedRevision();
+    };
+    window.addEventListener('storage', onStorage);
+    return () => window.removeEventListener('storage', onStorage);
+  }, [browser.did, bumpDeletedRevision]);
+
+  useEffect(() => {
+    if (!browser.did || backgroundWork.loading || backgroundWork.error || backgroundWork.owner !== browser.did) return;
+    if (pruneDeletedReplyIdsForJobs(browser.did, backgroundWork.jobs)) bumpDeletedRevision();
+  }, [
+    browser.did,
+    backgroundWork.loading,
+    backgroundWork.error,
+    backgroundWork.owner,
+    backgroundWork.jobs,
+    bumpDeletedRevision,
+  ]);
 
   const sync = useConversationSync({
     owner: browser.did,
@@ -240,7 +268,7 @@ export function useChatTurn({ session, data, nav, attachments, bridgeRef }: UseC
     setMessages,
     setFeedbackModal,
     setDismissedFailedJobIds,
-    setDeletedMessageIds,
+    onDeletedRepliesChanged: bumpDeletedRevision,
     setFailedTurn,
     busy,
     conversationWorkCount: conversationWork.length,

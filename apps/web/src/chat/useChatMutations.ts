@@ -14,6 +14,7 @@ import { browserData } from '../enbox';
 import { errorText } from '../error-text';
 import type { FeedbackModalState } from '../shell/types';
 import { buildJobFailureContext, jobConversationId } from '../trace-bundle';
+import { clearConversationDeletedReplyIds, recordDeletedReplyIds } from './deleted-messages';
 import type { ChatSendFn, ChatSendOptions, FailedTurnState } from './types';
 import type { ConversationViewSnapshot } from './useConversationSync';
 
@@ -26,7 +27,7 @@ interface UseChatMutationsOptions {
   setMessages: Dispatch<SetStateAction<Message[]>>;
   setFeedbackModal: Dispatch<SetStateAction<FeedbackModalState | null>>;
   setDismissedFailedJobIds: Dispatch<SetStateAction<string[]>>;
-  setDeletedMessageIds: Dispatch<SetStateAction<string[]>>;
+  onDeletedRepliesChanged: () => void;
   setFailedTurn: Dispatch<SetStateAction<FailedTurnState | null>>;
   busy: boolean;
   conversationWorkCount: number;
@@ -49,7 +50,7 @@ export function useChatMutations({
   setMessages,
   setFeedbackModal,
   setDismissedFailedJobIds,
-  setDeletedMessageIds,
+  onDeletedRepliesChanged,
   setFailedTurn,
   busy,
   conversationWorkCount,
@@ -84,10 +85,10 @@ export function useChatMutations({
     return { tail, persisted };
   }
 
-  function recordDeletedIds(items: Message[]) {
-    const ids = items.flatMap(item => (item.logicalId ? [item.id, item.logicalId] : [item.id]));
-    if (ids.length) {
-      setDeletedMessageIds(previous => [...new Set([...previous, ...ids])]);
+  function recordDeletedIds(owner: string | undefined, convId: string | null, items: Message[]) {
+    if (!owner || !convId) return;
+    if (recordDeletedReplyIds(owner, convId, items) && browserData.getSnapshot().did === owner) {
+      onDeletedRepliesChanged();
     }
   }
 
@@ -105,13 +106,13 @@ export function useChatMutations({
         [...persisted].reverse().map(item => ({ id: item.id, logicalId: item.logicalId })),
         owner,
       );
+      recordDeletedIds(owner, convId, persisted);
     }
     if (
       browserData.getSnapshot().did === owner &&
       conversationViewRef.current.selected === convId &&
       selectionGenerationRef.current === generation
     ) {
-      recordDeletedIds(persisted);
       setMessages(previous => previous.filter(item => !removeIds.has(item.id)));
     }
   }
@@ -167,15 +168,15 @@ export function useChatMutations({
       if (owner && convId) {
         try {
           const fresh = await browserData.messages(convId, owner);
+          const remainingIds = new Set(fresh.flatMap(item => (item.logicalId ? [item.id, item.logicalId] : [item.id])));
+          recordDeletedIds(
+            owner,
+            convId,
+            persisted.filter(
+              item => !remainingIds.has(item.id) && (!item.logicalId || !remainingIds.has(item.logicalId)),
+            ),
+          );
           if (isStillCurrent()) {
-            const remainingIds = new Set(
-              fresh.flatMap(item => (item.logicalId ? [item.id, item.logicalId] : [item.id])),
-            );
-            recordDeletedIds(
-              persisted.filter(
-                item => !remainingIds.has(item.id) && (!item.logicalId || !remainingIds.has(item.logicalId)),
-              ),
-            );
             setMessages(() => fresh);
           }
         } catch {
@@ -246,10 +247,12 @@ export function useChatMutations({
     setDeletingError('');
     try {
       await browserData.deleteConversation(target.id, owner);
+      clearConversationDeletedReplyIds(owner, target.id);
       if (browserData.getSnapshot().did !== owner) {
         setDeleting(null);
         return;
       }
+      onDeletedRepliesChanged();
       setConversations(prev => prev.filter(c => c.id !== target.id));
       if (conversationViewRef.current.selected === target.id) void selectConversation(null);
       setDeleting(null);
