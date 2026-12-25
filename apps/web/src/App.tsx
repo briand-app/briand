@@ -26,7 +26,6 @@ export default function App() {
         pending={data.totalPendingInbox}
         onNavigate={nav.navigate}
         busy={chat.busy}
-        canSearch={session.dataReady}
         onNewChat={() => void chat.selectConversation(null)}
         conversations={data.conversations}
         selectedId={chat.selected}

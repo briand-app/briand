@@ -12,7 +12,7 @@ import {
   Moon,
   Pencil,
   RotateCcw,
-  Search,
+  ListFilter,
   ShieldAlert,
   ShieldCheck,
   Sparkles,
@@ -458,11 +458,11 @@ export default function MemoryPanel({
           {activeMemories.length > 0 && (
             <div className="memory-toolbar">
               <label className="memory-search">
-                <Search size={16} aria-hidden="true" />
+                <ListFilter size={16} aria-hidden="true" />
                 <input
                   type="search"
-                  aria-label="Search memories"
-                  placeholder="Search memories"
+                  aria-label="Filter memories"
+                  placeholder="Filter memories"
                   value={query}
                   onChange={event => setQuery(event.target.value)}
                 />

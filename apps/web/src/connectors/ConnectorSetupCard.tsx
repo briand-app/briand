@@ -1,5 +1,5 @@
 import { useEffect, useRef } from 'react';
-import type { ConnectorRegistrationEntry } from '@briand/shared/capability-contract';
+import { ToolIcon, type SetupTarget } from './ToolIcon';
 import { Check, Copy, ExternalLink } from 'lucide-react';
 import { type ConnectorConnectionBundle, QUICK_CONNECT_PRESETS } from './connector-helpers';
 
@@ -207,7 +207,7 @@ function SetupInstructions({
 }
 
 interface ConnectorSetupCardProps {
-  connector: Pick<ConnectorRegistrationEntry, 'clientId' | 'displayName'>;
+  connector: SetupTarget;
   connection: ConnectorConnectionBundle;
   setupCopied: boolean;
   copiedKey: string | null;
@@ -253,7 +253,7 @@ export function ConnectorSetupCard({
     >
       <div className="setup-card-header">
         <strong>
-          <Check size={16} />{' '}
+          <ToolIcon tool={connector} />
           {urlCopied
             ? `${connector.displayName} is ready — Briand server URL copied`
             : `${connector.displayName} is ready for setup`}

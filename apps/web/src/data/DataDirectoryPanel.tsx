@@ -3,7 +3,7 @@ import {
   ArrowLeft,
   ChevronRight,
   LoaderCircle,
-  Search,
+  ListFilter,
   UserPen,
   BookOpen,
   Bookmark,
@@ -374,11 +374,11 @@ export default function DataDirectoryPanel({
       <div className={'directory-layout' + (selected ? ' detail-open' : '')}>
         <aside className="module-directory" aria-label="Collections">
           <label className="module-search">
-            <Search size={16} />
+            <ListFilter size={16} />
             <input
               ref={searchInput}
-              aria-label="Search collections"
-              placeholder="Find a collection…"
+              aria-label="Filter collections"
+              placeholder="Filter collections…"
               value={search}
               onChange={event => setSearch(event.target.value)}
             />

@@ -1014,6 +1014,7 @@ test('small phones show both sign-in paths and let people jump directly to prefe
   await expect(page.getByRole('textbox', { name: 'Message Briand' })).toBeVisible();
   await page.getByRole('button', { name: 'Search chats and memories' }).click();
   await expect(page.getByRole('searchbox', { name: 'Search' })).toBeFocused();
+  await page.getByRole('button', { name: 'Close search' }).click();
   await openNavigation(page);
   await page.getByRole('button', { name: 'Settings and identity' }).click();
   const links = page.getByRole('navigation', { name: 'Settings sections' });

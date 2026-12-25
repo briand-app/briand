@@ -14,6 +14,7 @@ import { EmptyState, PageHeader, errorText } from '../shared/ui';
 import { withApprovalReason } from '../wallet-approval';
 import { ConnectorCard } from './ConnectorCard';
 import { ConnectorQuickConnect } from './ConnectorQuickConnect';
+import type { SetupTarget } from './ToolIcon';
 import { ConnectorSetupCard, CopyLabel } from './ConnectorSetupCard';
 import {
   type ConnectorConnectionBundle,
@@ -113,7 +114,7 @@ export function ConnectorPanel({
   const [publicSetup, setPublicSetup] = useState<ConnectorConnectionBundle | null>(null);
   const setupTrigger = useRef<HTMLElement | null>(null);
   const [activeConnection, setActiveConnection] = useState<{
-    connector: Pick<ConnectorRegistrationEntry, 'clientId' | 'displayName'>;
+    connector: SetupTarget;
     connection: ConnectorConnectionBundle;
   } | null>(null);
   const [setupCopied, setSetupCopied] = useState(false);
@@ -126,10 +127,7 @@ export function ConnectorPanel({
     return copied;
   }, []);
 
-  async function handleOpenConnectionSetup(
-    target: Pick<ConnectorRegistrationEntry, 'clientId' | 'displayName'>,
-    options?: { openUrl?: string },
-  ) {
+  async function handleOpenConnectionSetup(target: SetupTarget, options?: { openUrl?: string }) {
     if (!publicSetup) {
       setError('Connection setup details are not available yet. Try refreshing.');
       return;

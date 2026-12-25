@@ -1,11 +1,9 @@
-import { InitialTile } from '../shared/ui';
+import { ToolIcon, type SetupTarget } from './ToolIcon';
 import type { ReactNode } from 'react';
 import type { ConnectorRegistrationEntry } from '@briand/shared/capability-contract';
-import { Check, ChevronDown, Copy, ExternalLink, Plug } from 'lucide-react';
+import { ArrowRight, Check, ChevronDown, Copy, ExternalLink } from 'lucide-react';
 import { type ConnectorConnectionBundle, QUICK_CONNECT_PRESETS, type QuickConnectPreset } from './connector-helpers';
 import { CopyField, OAuthSnippetFields } from './ConnectorSetupCard';
-
-type SetupTarget = Pick<ConnectorRegistrationEntry, 'clientId' | 'displayName'>;
 
 interface QuickConnectPresetCardProps {
   preset: QuickConnectPreset;
@@ -30,24 +28,21 @@ function QuickConnectPresetCard({
   return (
     <div className={`tool-card ${existing ? 'connected' : ''}`} data-testid={`quick-connect-${preset.clientId}`}>
       <div className="tool-card-header">
-        <strong>
-          <InitialTile label={preset.displayName} hueKey={preset.clientId} /> {preset.displayName}
-        </strong>
-        <span className={`pill ${existing ? 'success' : 'muted'}`}>
-          {existing ? (
-            <>
-              <Check size={12} /> Connected
-            </>
-          ) : (
-            preset.badge
-          )}
-        </span>
+        <ToolIcon tool={preset} />
+        <strong>{preset.displayName}</strong>
+        {existing ? (
+          <span className="pill success">
+            <Check size={12} /> Connected
+          </span>
+        ) : (
+          <small>{preset.badge}</small>
+        )}
       </div>
       <p>{preset.tagline}</p>
       <div className="card-actions">
         {!existing ? (
           <button type="button" className="button secondary" onClick={() => onOpenConnectionSetup(preset)}>
-            <Plug size={15} /> Connect {preset.displayName}
+            Connect {preset.displayName} <ArrowRight size={15} />
           </button>
         ) : preset.kind === 'cursor' && bundle?.cursorDeepLink ? (
           <>

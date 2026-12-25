@@ -160,7 +160,7 @@ test('Data shows watchlists by name and loads each one’s stocks when it is ope
     },
   );
   await page.goto('/?view=data');
-  await page.getByLabel('Search collections').fill('Stock');
+  await page.getByLabel('Filter collections').fill('Stock');
   await page.getByRole('button', { name: /Stock Watchlist/ }).click();
   const research = page.getByRole('button', { name: /^Research/ });
   await expect(research).toBeVisible();
@@ -176,8 +176,8 @@ test('Data shows watchlists by name and loads each one’s stocks when it is ope
   await page.screenshot({ path: '/tmp/briand-directory-' + testInfo.project.name + '.png', fullPage: true });
   if (testInfo.project.name === 'mobile') {
     await page.getByRole('button', { name: 'All collections' }).click();
-    await expect(page.getByLabel('Search collections')).toBeFocused();
-    await expect(page.getByLabel('Search collections')).toHaveValue('Stock');
+    await expect(page.getByLabel('Filter collections')).toBeFocused();
+    await expect(page.getByLabel('Filter collections')).toHaveValue('Stock');
   }
 });
 
@@ -360,8 +360,7 @@ test('in-memory Search filters loaded memories and conversations without trace s
   await page.goto('/');
   await expect(page.getByRole('heading', { name: 'Hi, I’m Briand.' })).toBeVisible();
 
-  await navigation(page);
-  await page.getByRole('button', { name: 'Search', exact: true }).click();
+  await page.getByRole('button', { name: 'Search chats and memories' }).click();
   const searchInput = page.getByRole('searchbox', { name: 'Search', exact: true });
   await searchInput.fill('Cobalt');
   await expect(page.locator('.search-results')).toContainText('Cobalt bicycle');
@@ -383,7 +382,7 @@ test('in-memory Search filters loaded memories and conversations without trace s
 
   // Clicking Open on a message hit opens the conversation and forwards messageId
   await searchInput.fill('titanium tire levers');
-  await page.locator('.search-result').first().getByRole('button', { name: 'Open' }).click();
+  await page.locator('.search-results').getByRole('button', { name: /^Open/ }).first().click();
   await expect(page).toHaveURL(/conversation=conv-search-1/);
   await expect(page).toHaveURL(/message=msg-bike-detail/);
   await expect(page.getByText('Remember to pack the titanium tire levers for Marin headlands.')).toBeVisible();
@@ -467,13 +466,12 @@ test('Search hides a deleted message after its thread was opened', async ({ page
   await page.goto('/');
   await expect(page.getByRole('heading', { name: 'Hi, I’m Briand.' })).toBeVisible();
   const openSearch = async () => {
-    await navigation(page);
-    await page.getByRole('button', { name: 'Search', exact: true }).click();
+    await page.getByRole('button', { name: 'Search chats and memories' }).click();
   };
   await openSearch();
   const box = page.getByRole('searchbox', { name: 'Search', exact: true });
   await box.fill('removed-prism');
-  await page.locator('.search-result').first().getByRole('button', { name: 'Open' }).click();
+  await page.locator('.search-results').getByRole('button', { name: /^Open/ }).first().click();
   await expect(page.getByText('Searchable removed-prism')).toBeVisible();
   await openSearch();
   mock.records.message = mock.records.message.filter(m => m.id !== 'msg-opened-1');
@@ -502,10 +500,91 @@ test('search previews highlight literal matches deep in a long reply', async ({ 
   ]);
   await page.goto('/?view=search');
   await page.getByRole('searchbox', { name: 'Search' }).fill('[volume 2]');
-  const preview = page.locator('.search-result p');
+  const preview = page.locator('.search-result .result-excerpt');
   await expect(preview).toContainText('Look for [Volume 2] in the archive.');
   await expect(preview.locator('mark')).toHaveText(['[Volume', '2]']);
   expect((await preview.innerText()).length).toBeLessThan(300);
-  await page.getByRole('button', { name: 'Open', exact: true }).click();
+  await page.locator('.search-results').getByRole('button', { name: /^Open/ }).click();
   await expect(page).toHaveURL(/message=long-message/);
+});
+
+test('top search keeps the current screen and draft, filters recent items and supports keyboard navigation', async ({
+  page,
+}) => {
+  const mock = await mockWorkspace(page);
+  seedConversation(mock.records, { id: 'coast', title: 'Coastal walks' }, [
+    { id: 'notes', role: 'user', content: 'Pack a sandwich.' },
+    { id: 'route', role: 'assistant', content: 'Meet at the lighthouse.' },
+  ]);
+  mock.records.memory.push({
+    id: 'm-lighthouse',
+    content: 'My favorite lighthouse is in Maine.',
+    status: 'confirmed',
+    originClass: 'user',
+    category: 'preference',
+    createdAt: date,
+    updatedAt: date,
+  });
+  await page.goto('/');
+  const composer = page.getByRole('textbox', { name: 'Message Briand' });
+  const trigger = page.getByRole('button', { name: 'Search chats and memories' });
+  const dialog = page.getByRole('dialog', { name: 'Search chats and memories' });
+  const field = dialog.getByRole('searchbox');
+  const hits = dialog.locator('.search-result');
+  await composer.fill('Keep this draft.');
+  const previous = page.url();
+  await composer.press('Control+k');
+  await expect(field).toBeFocused();
+  await expect(hits).toHaveCount(2);
+  await expect(dialog).not.toContainText('Pack a sandwich');
+  await field.fill('Coastal walks');
+  await expect(hits).toHaveCount(1);
+  await expect(hits.first()).toContainText('Coastal walks');
+  await dialog.getByRole('button', { name: 'Clear search' }).click();
+  await expect(field).toHaveValue('');
+  await field.fill('lighthouse');
+  await expect(hits).toHaveCount(2);
+  await dialog.getByRole('button', { name: 'Memories', exact: true }).click();
+  await expect(hits).toHaveCount(1);
+  await expect(hits.first()).toContainText('Maine');
+  await field.press('ArrowDown');
+  await expect(hits.first()).toBeFocused();
+  await page.keyboard.press('ArrowUp');
+  await expect(field).toBeFocused();
+  await field.press('Escape');
+  await expect(dialog).toHaveCount(0);
+  await expect(composer).toHaveValue('Keep this draft.');
+  await expect(composer).toBeFocused();
+  expect(page.url()).toBe(previous);
+  await trigger.click();
+  await expect(field).toHaveValue('');
+  await field.fill('walks lighthouse');
+  await expect(hits).toHaveCount(1);
+  await expect(hits.first()).toContainText('Meet at the lighthouse.');
+  await field.press('Enter');
+  await expect(page).toHaveURL(/message=route/);
+  await expect(dialog).toHaveCount(0);
+  await trigger.click();
+  await field.fill('Maine');
+  await field.press('ArrowDown');
+  await page.keyboard.press('Enter');
+  await expect(page).toHaveURL(/view=memory&memory=m-lighthouse/);
+  await expect(page.locator('[data-memory-id="m-lighthouse"]')).toHaveAttribute('data-cited', 'true');
+});
+
+test('dismissing global search preserves collection filters and an open collection', async ({ page }) => {
+  await mockWorkspace(page);
+  await page.goto('/?view=data');
+  await page.getByLabel('Filter collections').fill('Stock');
+  await page.getByRole('button', { name: /Stock Watchlists/ }).click();
+  await expect(page.getByText('EXAMPLE', { exact: true })).toBeVisible();
+  const collection = page.url();
+  await page.getByRole('button', { name: 'Search chats and memories' }).click();
+  await page.getByRole('dialog').getByRole('searchbox').fill('Nothing to find');
+  await expect(page.getByRole('heading', { name: 'No matches' })).toBeVisible();
+  await page.mouse.click(5, (page.viewportSize()?.height || 640) - 4);
+  await expect(page.getByRole('dialog')).toHaveCount(0);
+  expect(page.url()).toBe(collection);
+  await expect(page.getByText('EXAMPLE', { exact: true })).toBeVisible();
+  await expect(page.getByLabel('Filter collections')).toHaveValue('Stock');
 });

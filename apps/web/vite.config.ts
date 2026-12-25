@@ -20,7 +20,13 @@ export default defineConfig({
         // The browser Enbox SDK intentionally makes the application chunk larger
         // than Workbox's default 2 MiB limit. It must be part of the offline shell.
         maximumFileSizeToCacheInBytes: 5 * 1024 * 1024,
-        globPatterns: ['index.html', 'theme.js', 'assets/**/*.{js,css,woff2}', 'favicon.svg', 'manifest.webmanifest'],
+        globPatterns: [
+          'index.html',
+          'theme.js',
+          'assets/**/*.{js,css,woff2,svg}',
+          'favicon.svg',
+          'manifest.webmanifest',
+        ],
         globIgnores: [
           '**/_worker.js',
           '**/_routes.json',

@@ -125,6 +125,9 @@ test('offline reload restores the cached shell while network-dependent operation
   const cached = (await cacheKeys(page)).flatMap(cache => cache.urls);
   expect(cached.some(url => new URL(url).pathname === '/index.html')).toBe(true);
   expect(cached.some(url => /\/assets\/main-.*\.js$/.test(new URL(url).pathname))).toBe(true);
+  for (const icon of ['claude-color', 'openai', 'gemini-color', 'grok', 'cursor', 'vscode', 'opencode']) {
+    expect(cached.some(url => new URL(url).pathname.startsWith(`/assets/${icon}-`) && url.endsWith('.svg'))).toBe(true);
+  }
   await context.setOffline(true);
   await page.reload({ waitUntil: 'domcontentloaded' });
   await expect(page.getByRole('heading', { name: 'Hi, I’m Briand.' })).toBeVisible();

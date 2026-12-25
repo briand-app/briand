@@ -286,21 +286,6 @@ export function useWorkspaceNavigation({ jobs, bridgeRef }: UseWorkspaceNavigati
     [bridgeRef, openActivity, setWorkspaceView],
   );
 
-  // Cmd/Ctrl+K opens search from anywhere.
-  const navigateRef = useRef(navigate);
-  navigateRef.current = navigate;
-  useEffect(() => {
-    function shortcut(event: KeyboardEvent) {
-      if ((event.metaKey || event.ctrlKey) && event.key.toLowerCase() === 'k') {
-        if (document.querySelector('[aria-modal="true"], dialog[open]')) return;
-        event.preventDefault();
-        navigateRef.current('search');
-      }
-    }
-    window.addEventListener('keydown', shortcut);
-    return () => window.removeEventListener('keydown', shortcut);
-  }, []);
-
   const openSavedModule = useCallback(
     (moduleUri: string) => navigateTo({ view: 'data', moduleUri }, { clearAppPane: false }),
     [navigateTo],

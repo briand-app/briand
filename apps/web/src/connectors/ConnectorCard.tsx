@@ -1,4 +1,5 @@
 import { useState } from 'react';
+import { ToolIcon } from './ToolIcon';
 import type { ConnectorRegistrationEntry } from '@briand/shared/capability-contract';
 import { PROTOCOL_CATALOG } from '@briand/shared/protocol-catalog';
 import { Check, Copy, LoaderCircle, Plus, ShieldAlert, ShieldCheck, ShieldOff, X } from 'lucide-react';
@@ -219,7 +220,7 @@ export function ConnectorCard({
     >
       <div>
         <h3>
-          {conn.displayName}
+          <ToolIcon tool={conn} /> {conn.displayName}
           {revoked ? (
             <span className="pill muted">
               <ShieldOff size={12} /> Access revoked
