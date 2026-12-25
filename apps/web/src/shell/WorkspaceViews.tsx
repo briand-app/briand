@@ -25,10 +25,19 @@ export function WorkspaceViews({ app }: { app: WorkspaceAppState }) {
   return (
     <div className="view-container">
       {nav.dataOpen && (
-        <Suspense fallback={<PanelFallback label="Loading your data…" />}>
+        <Suspense fallback={<PanelFallback label="Loading your library…" />}>
           <DataDirectoryPanel
             key={ownerDid}
-            connected={session.dataConnected}
+            connected={session.dataReady}
+            onAsk={
+              !chat.busy && !chat.draft && !app.attachments.draftAttachments.length && voice.voice.phase === 'idle'
+                ? prompt => {
+                    void chat.selectConversation(null);
+                    chat.setDraft(prompt);
+                    requestAnimationFrame(() => chat.composerRef.current?.focus());
+                  }
+                : undefined
+            }
             ownerDid={ownerDid}
             focusedModuleUri={nav.focusedModuleUri}
             focusedRecordId={nav.focusedRecordId}

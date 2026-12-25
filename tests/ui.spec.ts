@@ -686,7 +686,7 @@ test('keeps sources chips aligned, topbar roomy, and workspace overflow-free on 
     await expectNoHorizontalOverflow(page);
 
     const mobileNav = page.locator('.mobile-workspace-nav');
-    for (const label of ['Inbox', 'Memory', 'Data', 'Apps']) {
+    for (const label of ['Inbox', 'Memory', 'Library', 'Apps']) {
       await mobileNav.getByRole('button', { name: label, exact: true }).click();
       await expectNoHorizontalOverflow(page);
     }
@@ -700,7 +700,7 @@ test('keeps sources chips aligned, topbar roomy, and workspace overflow-free on 
   }
 });
 
-test('auto-previews assistant image attachments inline and shows linked DWN images in Data records', async ({
+test('auto-previews assistant image attachments inline and shows linked DWN images in Library records', async ({
   page,
 }) => {
   await mockAttachmentStore(page, {
@@ -759,7 +759,7 @@ test('auto-previews assistant image attachments inline and shows linked DWN imag
   await expectNoHorizontalOverflow(page);
 
   await openNavigation(page);
-  await page.getByRole('button', { name: 'Data', exact: true }).first().click();
+  await page.getByRole('button', { name: 'Library', exact: true }).first().click();
   await page.getByRole('button', { name: /Identity Documents/i }).click();
   await page.getByRole('button', { name: /Driver License/i }).click();
   await expect(page.locator('.record-linked-media img[alt="license-portrait.jpg"]')).toBeVisible();

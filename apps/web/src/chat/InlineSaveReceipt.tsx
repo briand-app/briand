@@ -4,7 +4,7 @@ import {
   Calendar,
   Check,
   CheckSquare,
-  Database,
+  Library,
   ExternalLink,
   LoaderCircle,
   Lock,
@@ -92,7 +92,12 @@ function buildAtSaveRow(
   const kind: PreviewRow['kind'] =
     summary.module === EVENTS_MODULE_URI ? 'event' : summary.module === TASKS_MODULE_URI ? 'task' : 'generic';
   const title = recordTitle(receipt.after) ?? `Saved item in ${label}`;
-  const facts = recordFacts(receipt.after, pathDesc.schema, { summary: true, limit: 3 }).map(f => f.value);
+  const facts = recordFacts(receipt.after, pathDesc.schema, { summary: true, limit: 3 }).map(f => {
+    if (f.key === 'servings') return `Serves ${f.value}`;
+    if (f.key === 'prepMinutes') return `${f.value} min prep`;
+    if (f.key === 'cookMinutes') return `${f.value} min cooking`;
+    return f.value;
+  });
   return { operationId: summary.operationId, kind, title, ...(facts.length ? { facts } : {}), undone };
 }
 
@@ -329,7 +334,7 @@ export function InlineSaveReceipt({
         <span className="inline-save-receipt-pills">
           {modules.map(uri => (
             <button key={uri} type="button" className="inline-save-pill" onClick={() => onOpenModule(uri)}>
-              <Database size={12} aria-hidden="true" />
+              <Library size={12} aria-hidden="true" />
               <span>{collectionLabel(uri)}</span>
             </button>
           ))}
@@ -348,7 +353,7 @@ export function InlineSaveReceipt({
                 ) : row.kind === 'sensitive' ? (
                   <Lock size={13} />
                 ) : (
-                  <Database size={13} />
+                  <Library size={13} />
                 )}
               </span>
               <span className="inline-save-row-title">{row.title}</span>
@@ -411,7 +416,7 @@ export function InlineSaveReceipt({
 
       <div className="inline-save-actions">
         <button type="button" className="text-button inline-save-view" onClick={() => onOpenModule(modules[0]!)}>
-          <Database size={12} aria-hidden="true" /> View saved records
+          <Library size={12} aria-hidden="true" /> Open in Library
         </button>
 
         {unresolvedUndoable.length > 0 && (retryableTargets.length > 0 || anyUndoing) && (

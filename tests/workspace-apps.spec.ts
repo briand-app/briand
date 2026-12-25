@@ -99,7 +99,7 @@ test('a collection builds from two modules with a user requirement and an explic
   expect(submitted.body.input.modules.sort()).toEqual([STOCKS_PROTOCOL_URI, tasks.protocol].sort());
   await page.reload();
   await expect(build).toContainText('Building your app');
-  await expect(page.getByRole('heading', { name: 'Your data', exact: true })).toBeVisible();
+  await expect(page.getByRole('heading', { name: 'Stock Watchlists', exact: true })).toBeVisible();
   expect(mock.requests.filter(request => request.body?.kind === 'apps.build')).toHaveLength(1);
 });
 
@@ -284,7 +284,7 @@ test('natural chat restores an older build by its message reference and follows 
   );
 });
 
-test('an app build question is answered in its collection without leaving Data', async ({ page }) => {
+test('an app build question is answered in its collection without leaving the Library', async ({ page }) => {
   const mock = await mockWorkspace(page);
   const job = makeJob({
     id: 'job-question',
@@ -307,7 +307,7 @@ test('an app build question is answered in its collection without leaving Data',
   await card.getByRole('button', { name: 'Continue build' }).click();
   await expect(card).toContainText('Building your app');
   expect(answer).toEqual({ answer: 'A list of saved symbols.', approveSharing: false });
-  await expect(page.getByRole('heading', { name: 'Your data', exact: true })).toBeVisible();
+  await expect(page.getByRole('heading', { name: 'Stock Watchlists', exact: true })).toBeVisible();
 });
 
 test('sharing a field with an outside service is one clear choice, with no typing', async ({ page }) => {

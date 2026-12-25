@@ -3,7 +3,17 @@ import {
   ArrowLeft,
   ChevronRight,
   LoaderCircle,
-  ListFilter,
+  Search,
+  LayoutGrid,
+  List,
+  MessageCircle,
+  LockKeyhole,
+  MapPinned,
+  Library,
+  NotebookPen,
+  Landmark,
+  Files,
+  X,
   UserPen,
   BookOpen,
   Bookmark,
@@ -40,7 +50,7 @@ import { backgroundApi, browserBackground, useBackgroundConnection } from '../ba
 import { watchChanges } from '../change-stream';
 import DataRecords from './DataRecords';
 import { BriandMark } from '../shared/BriandMark';
-import { InitialTile, PageHeader, errorText, timeAgo } from '../shared/ui';
+import { InitialTile, hueClass, PageHeader, errorText, timeAgo } from '../shared/ui';
 import { withApprovalReason } from '../wallet-approval';
 import './directory.css';
 
@@ -56,6 +66,13 @@ const collectionIcons = new Map<string, LucideIcon>([
   ['warranties', Receipt],
   ['contacts', Contact],
   ['belongings', House],
+  ['places', MapPinned],
+  ['media-library', Library],
+  ['notebook', NotebookPen],
+  ['expenses', Wallet],
+  ['bills', Receipt],
+  ['financial-accounts', Landmark],
+  ['files', Files],
   ['Money', Wallet],
   ['Home', House],
   ['Health', HeartPulse],
@@ -66,6 +83,32 @@ const collectionIcons = new Map<string, LucideIcon>([
   ['Travel', MapPin],
   ['People and identity', Users],
 ]);
+
+const guides = new Map<string, [string, string]>([
+  ['tasks', ['See what’s due and what you’ve finished.', 'Which of my saved tasks should I tackle first?']],
+  ['events', ['Your plans and appointments in date order.', 'What’s on my calendar this week?']],
+  [
+    'recipes',
+    [
+      'Find a dish by ingredient or cuisine, then follow the steps as you cook.',
+      'Help me pick something to cook from my Recipes collection.',
+    ],
+  ],
+  [
+    'expenses',
+    [
+      'See how your spending adds up by category and currency.',
+      'Summarize my saved expenses this month by category and currency.',
+    ],
+  ],
+  ['places', ['Keep favorite spots and places to visit together.', 'Help me plan a day out from my saved places.']],
+  ['media-library', ['Browse your books, movies, music and games.', 'Help me pick something from my Media Library.']],
+  ['notebook', ['Open a notebook to browse its pages.', 'Help me find a page in my notebooks.']],
+]);
+
+function guideFor(item: Pick<ProtocolSummary, 'id' | 'protocol'>) {
+  return item.protocol === `https://enbox.id/modules/${item.id}/v1` ? guides.get(item.id) : undefined;
+}
 
 function CollectionTile({
   item,
@@ -95,6 +138,7 @@ export default function DataDirectoryPanel({
   onSelectModuleUri,
   onCatalogChanged,
   onEditProfile,
+  onAsk,
 }: {
   connected: boolean;
   ownerDid?: string;
@@ -108,6 +152,7 @@ export default function DataDirectoryPanel({
   onSelectModuleUri?(moduleUri?: string): void;
   onCatalogChanged?(): void;
   onEditProfile?(): void;
+  onAsk?(prompt: string): void;
 }) {
   const backgroundConnection = useBackgroundConnection();
   const [modules, setModules] = useState<ProtocolSummary[]>([]);
@@ -118,8 +163,10 @@ export default function DataDirectoryPanel({
   const [error, setError] = useState('');
   const [notice, setNotice] = useState('');
   const [busy, setBusy] = useState('');
+  const [compact, setCompact] = useState(false);
   const searchInput = useRef<HTMLInputElement>(null);
   const detailHeading = useRef<HTMLHeadingElement>(null);
+  const focusDetail = useRef(false);
   const selection = useRef(0);
   const [loadingDirectory, setLoadingDirectory] = useState(true);
   const workspaceModules = new Set(
@@ -133,7 +180,10 @@ export default function DataDirectoryPanel({
     [],
   );
   useEffect(() => {
-    if (selected && window.matchMedia('(max-width: 1000px)').matches) detailHeading.current?.focus();
+    if (!selected) return;
+    detailHeading.current?.closest('.view-container')?.scrollTo(0, 0);
+    if (focusDetail.current) detailHeading.current?.focus({ preventScroll: true });
+    focusDetail.current = false;
   }, [selected?.id]);
   const refresh = useCallback(async () => {
     if (!connected) return;
@@ -193,6 +243,7 @@ export default function DataDirectoryPanel({
           url.searchParams.delete('parent');
           if (url.href !== window.location.href) window.history.pushState(null, '', url);
         }
+        focusDetail.current = !options?.fromDeepLink;
         setSelected(detail);
       } catch (problem) {
         if (generation === selection.current) setError(errorText(problem));
@@ -283,7 +334,7 @@ export default function DataDirectoryPanel({
       <section className="page">
         <div className="empty-box">
           <BriandMark className="lively" size={84} />
-          <h2>Your data</h2>
+          <h2>Your library</h2>
           <p>Connect your wallet to see your collections and saved items.</p>
           <button className="button primary" onClick={onConnect}>
             Connect wallet
@@ -323,7 +374,7 @@ export default function DataDirectoryPanel({
         () => browserBackground.authorize(uris, true, 'read'),
       );
       await refreshSelection(selected);
-      setNotice(`Enabled browser reading for ${uris.length} ${uris.length === 1 ? 'collection' : 'collections'}.`);
+      setNotice(`You can now browse ${uris.length} ${uris.length === 1 ? 'collection' : 'collections'}.`);
     });
   // Browsing everything, what can be added reads by category; a search or a chosen category is one list.
   const sections =
@@ -333,7 +384,7 @@ export default function DataDirectoryPanel({
           .map(name => ({ title: name, items: available.filter(module => moduleCategory(module.protocol) === name) }))
           .filter(section => section.items.length);
   const groups = [
-    { title: 'In your Enbox Node', sections: [{ title: '', items: shown.filter(inNode) }] },
+    { title: 'My collections', sections: [{ title: '', items: shown.filter(inNode) }] },
     { title: 'Available to add', sections },
   ]
     .map(group => ({ ...group, count: group.sections.reduce((total, section) => total + section.items.length, 0) }))
@@ -345,22 +396,25 @@ export default function DataDirectoryPanel({
         : module.authorized
           ? 'No records yet'
           : workspaceModules.has(module.protocol)
-            ? 'Accessible via workspace'
+            ? 'Ready to browse'
             : module.installed === true
-              ? 'On Enbox Node · allow access to view'
+              ? 'Allow access to view'
               : '',
       policies.some(policy => policy.module === module.protocol && policy.mode === 'automatic') ? 'Auto-save on' : '',
     ]
       .filter(Boolean)
       .join(' · ');
   const selectedWrite = modules.find(module => module.id === selected?.id)?.lastWrite;
+  const guide = selected && guideFor(selected);
   return (
-    <section className="page directory-page" aria-label="Data and collections">
-      <PageHeader
-        section="data"
-        title="Your data"
-        description="Browse saved items and choose what Briand can save from chat."
-      />
+    <section className="page directory-page" aria-label="Library">
+      {!selected && (
+        <PageHeader
+          section="data"
+          title="Your library"
+          description="Find what you’ve saved or explore a new collection."
+        />
+      )}
       {error && (
         <p className="inline-error" role="alert">
           {error}
@@ -372,49 +426,94 @@ export default function DataDirectoryPanel({
         </p>
       )}
       <div className={'directory-layout' + (selected ? ' detail-open' : '')}>
-        <aside className="module-directory" aria-label="Collections">
-          <label className="module-search">
-            <ListFilter size={16} />
-            <input
-              ref={searchInput}
-              aria-label="Filter collections"
-              placeholder="Filter collections…"
-              value={search}
-              onChange={event => setSearch(event.target.value)}
-            />
-          </label>
-          <select aria-label="Filter by category" value={category} onChange={event => setCategory(event.target.value)}>
-            <option value="">All categories</option>
-            {categories.map(name => (
-              <option key={name} value={name}>
-                {name}
-              </option>
-            ))}
-          </select>
+        <div className="module-directory" hidden={!!selected} data-layout={compact ? 'list' : 'grid'}>
+          <div className="library-toolbar">
+            <label className="module-search">
+              <Search size={18} />
+              <input
+                ref={searchInput}
+                aria-label="Filter collections"
+                placeholder="Find a collection…"
+                value={search}
+                onChange={event => setSearch(event.target.value)}
+              />
+              {search && (
+                <button
+                  className="icon-button"
+                  aria-label="Clear search"
+                  onClick={() => {
+                    setSearch('');
+                    searchInput.current?.focus();
+                  }}
+                >
+                  <X size={16} />
+                </button>
+              )}
+            </label>
+            <select
+              aria-label="Filter by category"
+              value={category}
+              onChange={event => setCategory(event.target.value)}
+            >
+              <option value="">All categories</option>
+              {categories.map(name => (
+                <option key={name} value={name}>
+                  {name}
+                </option>
+              ))}
+            </select>
+            <div className="segmented is-icons" role="group" aria-label="Collection layout">
+              <button
+                aria-label="Grid view"
+                title="Grid view"
+                aria-pressed={!compact}
+                onClick={() => setCompact(false)}
+              >
+                <LayoutGrid size={17} />
+              </button>
+              <button aria-label="List view" title="List view" aria-pressed={compact} onClick={() => setCompact(true)}>
+                <List size={18} />
+              </button>
+            </div>
+          </div>
           {loadingDirectory && (
             <p className="directory-message" role="status">
               Loading collections…
             </p>
           )}
           {!loadingDirectory && !shown.length && (
-            <p className="directory-message" role="status">
-              {term || category ? 'No matching collections.' : 'No collections available.'}
-            </p>
+            <div className="empty-box" role="status">
+              <BriandMark size={68} />
+              <h2>{term || category ? 'No matching collections' : 'No collections available'}</h2>
+              {(term || category) && (
+                <button
+                  className="text-button"
+                  onClick={() => {
+                    setCategory('');
+                    setSearch('');
+                    searchInput.current?.focus();
+                  }}
+                >
+                  Clear filters
+                </button>
+              )}
+            </div>
           )}
           {groups.map(group => (
             <div key={group.title} className="directory-group" role="group" aria-label={group.title}>
-              <h3>
+              <h2>
                 {group.title} <span>{group.count}</span>
-              </h3>
-              {group.title === 'In your Enbox Node' && lockedInstalled.length > 0 && (
+              </h2>
+              {group.title === 'My collections' && lockedInstalled.length > 0 && (
                 <div
                   className="directory-unlock-banner"
                   role="region"
                   aria-label="Installed collections needing access"
                 >
+                  <LockKeyhole size={18} />
                   <span>
-                    {lockedInstalled.length} {lockedInstalled.length === 1 ? 'collection is' : 'collections are'} on
-                    your Enbox Node without access in this browser.
+                    {lockedInstalled.length} {lockedInstalled.length === 1 ? 'collection needs' : 'collections need'}{' '}
+                    permission to show saved items.
                   </span>
                   <button
                     type="button"
@@ -434,129 +533,130 @@ export default function DataDirectoryPanel({
               )}
               {group.sections.map(section => (
                 <Fragment key={section.title || 'all'}>
-                  {section.title && <h4 className="directory-category">{section.title}</h4>}
-                  {section.items.map(module => {
-                    const accessible = hasAccess(module);
-                    const nodePresent = inNode(module);
-                    return (
-                      <button
-                        key={module.id}
-                        className={
-                          'directory-module' +
-                          (selected?.id === module.id ? ' selected' : '') +
-                          (nodePresent ? '' : ' available')
-                        }
-                        aria-current={selected?.id === module.id ? 'true' : undefined}
-                        onClick={() => void select(module)}
-                      >
-                        <CollectionTile item={module} />
-                        <span className="directory-module-text">
-                          <strong>
-                            {module.label}
-                            {nodePresent && (
-                              <em className={`installed-badge${accessible ? '' : ' is-locked'}`}>Installed</em>
+                  {section.title && <h3 className="directory-category">{section.title}</h3>}
+                  <div className="library-shelf">
+                    {section.items.map(module => {
+                      const accessible = hasAccess(module);
+                      const nodePresent = inNode(module);
+                      return (
+                        <button
+                          key={module.id}
+                          className={`directory-module ${hueClass(module.protocol)} ${nodePresent ? 'owned' : 'available'}`}
+                          onClick={() => void select(module)}
+                        >
+                          <CollectionTile item={module} />
+                          <span className="directory-module-text">
+                            <strong>
+                              {module.label}
+                              {nodePresent && (
+                                <em className={`installed-badge${accessible ? '' : ' is-locked'}`}>Installed</em>
+                              )}
+                            </strong>
+                            {moduleNote(module) ? (
+                              <small>{moduleNote(module)}</small>
+                            ) : (
+                              <small className="clamp">{guideFor(module)?.[0] ?? module.description}</small>
                             )}
-                          </strong>
-                          {moduleNote(module) ? (
-                            <small>{moduleNote(module)}</small>
+                          </span>
+                          {busy === module.id ? (
+                            <LoaderCircle className="spin" size={15} />
                           ) : (
-                            <small className="clamp">{module.description}</small>
+                            <ChevronRight size={15} />
                           )}
-                        </span>
-                        {busy === module.id ? <LoaderCircle className="spin" size={15} /> : <ChevronRight size={15} />}
-                      </button>
-                    );
-                  })}
+                        </button>
+                      );
+                    })}
+                  </div>
                 </Fragment>
               ))}
             </div>
           ))}
-        </aside>
-        <div className="module-detail">
-          {selected ? (
-            <>
-              <button className="directory-return background-back" onClick={showDirectory}>
-                <ArrowLeft size={15} /> All collections
-              </button>
-              <div className="module-detail-heading">
-                <CollectionTile item={selected} large />
-                <div>
-                  <h2 ref={detailHeading} tabIndex={-1}>
-                    {selected.label}
-                  </h2>
-                  <p className="module-detail-meta">
-                    <span className="pill muted">{moduleCategory(selected.protocol)}</span>
-                    {hasAccess(selected) ? (
-                      <em className="installed-badge">Installed</em>
-                    ) : selected.installed === true ? (
-                      <em className="installed-badge is-locked">Installed on Enbox Node</em>
-                    ) : (
-                      <span className="pill muted">Not enabled yet</span>
-                    )}
-                    {selectedWrite && <span>Updated {timeAgo(selectedWrite)}</span>}
-                  </p>
-                  <p>{selected.description}</p>
-                  {selected.protocol === PROFILE_PROTOCOL_URI && onEditProfile && (
-                    <div className="module-detail-actions">
-                      <button type="button" className="button secondary small" onClick={onEditProfile}>
-                        <UserPen size={14} /> Edit profile
-                      </button>
-                    </div>
-                  )}
-                </div>
-              </div>
-              {captureDescriptors(selected).length === 0 ? (
-                <p>{selected.workflow || 'This collection is managed by its dedicated view.'}</p>
-              ) : (
-                <label className="capture-policy">
-                  <strong>Saving from conversations</strong>
-                  <select
-                    aria-label="Capture policy"
-                    disabled={!!busy}
-                    value={policies.find(policy => policy.module === selected.protocol)?.mode ?? 'requested'}
-                    onChange={event => void policy(event.target.value as CapturePolicy['mode'])}
-                  >
-                    <option value="requested">Save when I ask</option>
-                    <option value="review">Review every save</option>
-                    <option value="automatic">Save routine data automatically</option>
-                    <option value="disabled">Don’t save from chat</option>
-                  </select>
-                </label>
-              )}
-              {appBindingPaths(selected).length > 0 && renderApp(selected.protocol)}
-              <section className="module-records">
-                <h3>Your records</h3>
-                {ownerDid && (
-                  <DataRecords
-                    key={selected.protocol}
-                    detail={selected}
-                    owner={ownerDid}
-                    focusedRecordId={
-                      selected.protocol === focusedModuleUri || !focusedModuleUri ? focusedRecordId : undefined
-                    }
-                    focusedRecordPath={
-                      selected.protocol === focusedModuleUri || !focusedModuleUri ? focusedRecordPath : undefined
-                    }
-                    focusedRecordParent={
-                      selected.protocol === focusedModuleUri || !focusedModuleUri ? focusedRecordParent : undefined
-                    }
-                    onAuthorized={() => void refreshSelection(selected)}
-                    onOpenModule={protocol => {
-                      const target = modules.find(item => item.protocol === protocol);
-                      if (target) void select(target);
-                    }}
-                  />
-                )}
-              </section>
-            </>
-          ) : (
-            <div className="empty-box directory-placeholder">
-              <BriandMark className="lively" size={84} />
-              <h2>Choose a collection</h2>
-              <p>Select a collection on the left to see what’s inside.</p>
-            </div>
-          )}
         </div>
+        {selected && (
+          <div className="module-detail">
+            <button className="directory-return background-back" onClick={showDirectory}>
+              <ArrowLeft size={15} /> All collections
+            </button>
+            <div className="module-detail-heading">
+              <CollectionTile item={selected} large />
+              <div>
+                <h1 ref={detailHeading} tabIndex={-1}>
+                  {selected.label}
+                </h1>
+                <p className="module-detail-meta">
+                  <span className="pill muted">{moduleCategory(selected.protocol)}</span>
+                  {hasAccess(selected) ? (
+                    <em className="installed-badge">Installed</em>
+                  ) : selected.installed === true ? (
+                    <em className="installed-badge is-locked">Access needed</em>
+                  ) : (
+                    <span className="pill muted">Available to add</span>
+                  )}
+                  {selectedWrite && <span>Updated {timeAgo(selectedWrite)}</span>}
+                </p>
+                <p>{guide?.[0] ?? selected.description}</p>
+                {selected.protocol === PROFILE_PROTOCOL_URI && onEditProfile && (
+                  <div className="module-detail-actions">
+                    <button type="button" className="button secondary small" onClick={onEditProfile}>
+                      <UserPen size={14} /> Edit profile
+                    </button>
+                  </div>
+                )}
+              </div>
+            </div>
+            <div className="library-actions">
+              <button
+                type="button"
+                className="button primary"
+                disabled={!onAsk}
+                onClick={() => onAsk?.(guide?.[1] ?? `Help me with my ${selected.label} collection. `)}
+              >
+                <MessageCircle size={16} /> Ask Briand
+              </button>
+              {!onAsk && <span className="field-hint">Finish your current chat draft first.</span>}
+              {appBindingPaths(selected).length > 0 && renderApp(selected.protocol)}
+            </div>
+            <section className="module-records">
+              {ownerDid && (
+                <DataRecords
+                  key={selected.protocol}
+                  detail={selected}
+                  owner={ownerDid}
+                  focusedRecordId={
+                    selected.protocol === focusedModuleUri || !focusedModuleUri ? focusedRecordId : undefined
+                  }
+                  focusedRecordPath={
+                    selected.protocol === focusedModuleUri || !focusedModuleUri ? focusedRecordPath : undefined
+                  }
+                  focusedRecordParent={
+                    selected.protocol === focusedModuleUri || !focusedModuleUri ? focusedRecordParent : undefined
+                  }
+                  onAuthorized={() => void refreshSelection(selected)}
+                  onOpenModule={protocol => {
+                    const target = modules.find(item => item.protocol === protocol);
+                    if (target) void select(target);
+                  }}
+                />
+              )}
+            </section>
+            {captureDescriptors(selected).length > 0 && (
+              <label className="capture-policy">
+                <strong>Saving from conversations</strong>
+                <select
+                  aria-label="Capture policy"
+                  disabled={!!busy}
+                  value={policies.find(policy => policy.module === selected.protocol)?.mode ?? 'requested'}
+                  onChange={event => void policy(event.target.value as CapturePolicy['mode'])}
+                >
+                  <option value="requested">Save when I ask</option>
+                  <option value="review">Review every save</option>
+                  <option value="automatic">Save routine data automatically</option>
+                  <option value="disabled">Don’t save from chat</option>
+                </select>
+              </label>
+            )}
+          </div>
+        )}
       </div>
     </section>
   );
