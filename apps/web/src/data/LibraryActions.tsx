@@ -1,13 +1,13 @@
-import { useEffect, useState } from 'react';
+import { useEffect, useState, useRef } from 'react';
 import { Check, Pencil, RotateCcw, CalendarDays, LoaderCircle } from 'lucide-react';
-import ReactMarkdown from 'react-markdown';
 import { sha256Hex } from '@briand/shared/capability-contract';
 import { TASKS_MODULE_URI } from '../app-ideas';
-import { gatewayApi } from '../approval-service';
-import { browserBackground } from '../background-client';
+import { retrySignInNow } from '../inference-auth';
+import { isConnectCancelledError } from '../error-text';
+import { browserBackground, backgroundApi } from '../background-client';
 import { browserData, browserProtocols } from '../enbox';
 import { withApprovalReason } from '../wallet-approval';
-import { MARKDOWN_COMPONENTS, MARKDOWN_PLUGINS } from '../shared/markdown';
+import { MarkdownContent } from '../shared/markdown';
 import { errorText } from '../shared/ui';
 import type { LibraryRow } from './LibraryViews';
 import { observeRecords } from './library-reader';
@@ -15,16 +15,17 @@ import { observeRecords } from './library-reader';
 const notebook = 'https://enbox.id/modules/notebook/v1';
 async function save(owner: string, task: boolean, body: object) {
   if (browserData.getSnapshot().did !== owner) throw new Error('Wallet changed.');
+  retrySignInNow();
   await withApprovalReason({ purpose: task ? 'Update this saved task.' : 'Save changes to this notebook page.' }, () =>
     browserBackground.authorize([task ? TASKS_MODULE_URI : notebook], true, 'write'),
   );
-  const result = await gatewayApi<{ saved: boolean }>(
-    '/background/library/' + (task ? 'task' : 'notebook'),
+  const result = await backgroundApi<{ saved: boolean }>(
+    '/library/' + (task ? 'task' : 'notebook'),
     {
       method: task ? 'PATCH' : 'PUT',
       body: JSON.stringify({ ...body, requestId: crypto.randomUUID() }),
     },
-    { expectedOwner: owner },
+    { expectedOwner: owner, retrySignIn: true },
   );
   if (!result.saved) throw new Error('Couldn’t confirm your changes.');
 }
@@ -74,7 +75,7 @@ export function TaskControls({
       onReload();
     } catch (problem) {
       setError(errorText(problem));
-      onReload();
+      if (!isConnectCancelledError(problem)) onReload();
     } finally {
       setBusy(false);
     }
@@ -90,7 +91,9 @@ export function TaskControls({
             const form = new FormData(e.currentTarget);
             const changes: Record<string, unknown> = {};
             for (const key of ['title', 'description', 'state', 'priority'] as const) {
-              const value = asText(form.get(key)).trim();
+              const raw = asText(form.get(key));
+              if (raw === initial[key].replace(/\r\n?/g, '\n')) continue;
+              const value = key === 'description' && raw.trim() ? raw : raw.trim();
               if (value !== initial[key]) changes[key] = value || null;
             }
             const day = asText(form.get('day')),
@@ -102,13 +105,22 @@ export function TaskControls({
               }
               if (time) {
                 const instant = new Date(day + 'T' + time);
-                if (!Number.isFinite(instant.getTime()) || instant.getHours() !== Number(time.split(':')[0])) {
+                if (
+                  !Number.isFinite(instant.getTime()) ||
+                  new Date(instant.getTime() - instant.getTimezoneOffset() * 60000).toISOString().slice(0, 16) !==
+                    day + 'T' + time
+                ) {
                   setError('That local time does not exist. Choose another time.');
                   return;
                 }
               }
               changes.dueOn = day && !time ? day : null;
               changes.dueAt = day && time ? new Date(day + 'T' + time).toISOString() : null;
+            }
+            if (!Object.keys(changes).length) {
+              setEdit(undefined);
+              setError('');
+              return;
             }
             void update(changes);
           }}
@@ -246,6 +258,7 @@ export function NotebookBody({ owner, page, local }: { owner: string; page: stri
   const [error, setError] = useState('');
   const [busy, setBusy] = useState(false);
   const [attempt, reload] = useState(0);
+  const afterSave = useRef<() => void>(undefined);
   const [denied, setDenied] = useState(false);
   useEffect(() => {
     let controller: AbortController | undefined;
@@ -256,8 +269,8 @@ export function NotebookBody({ owner, page, local }: { owner: string; page: stri
       try {
         const result = local
           ? await browserProtocols.notebookPage(owner, page, signal)
-          : await gatewayApi<{ text: string }>(
-              '/background/library/notebook?' + new URLSearchParams({ page }),
+          : await backgroundApi<{ text: string }>(
+              '/library/notebook?' + new URLSearchParams({ page }),
               { signal, cache: 'no-store' },
               { expectedOwner: owner },
             );
@@ -278,10 +291,12 @@ export function NotebookBody({ owner, page, local }: { owner: string; page: stri
       }
     }
     void read();
-    const stop = observeRecords(owner, read);
+    const observer = observeRecords(owner, read);
+    afterSave.current = observer.afterSave;
     return () => {
       controller?.abort();
-      stop();
+      afterSave.current = undefined;
+      observer.stop();
     };
   }, [owner, page, attempt, local]);
   async function submit() {
@@ -294,7 +309,7 @@ export function NotebookBody({ owner, page, local }: { owner: string; page: stri
       setText(draft);
       setDraft(undefined);
       setError('');
-      reload(n => n + 1);
+      afterSave.current?.();
     } catch (problem) {
       setError(errorText(problem));
     } finally {
@@ -317,18 +332,7 @@ export function NotebookBody({ owner, page, local }: { owner: string; page: stri
         (draft === undefined ? (
           <>
             <div className="markdown">
-              {text ? (
-                <ReactMarkdown
-                  skipHtml
-                  disallowedElements={['img']}
-                  components={MARKDOWN_COMPONENTS}
-                  remarkPlugins={MARKDOWN_PLUGINS}
-                >
-                  {text}
-                </ReactMarkdown>
-              ) : (
-                <p>This page is empty.</p>
-              )}
+              {text ? <MarkdownContent notebook>{text}</MarkdownContent> : <p>This page is empty.</p>}
             </div>
             <button
               type="button"

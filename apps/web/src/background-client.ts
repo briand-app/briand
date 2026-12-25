@@ -1,18 +1,23 @@
 import { useSyncExternalStore } from 'react';
 import { browserData, browserProtocols } from './enbox';
-import { gatewayApi, gatewayFetch } from './approval-service';
+import { gatewayApi, gatewayFetch, type GatewayApiOptions } from './approval-service';
 import { errorCodeOf, isTransientWorkspaceConnectError } from './error-text';
 import { retrySignInNow } from './inference-auth';
 import { requestedAccess, type ModuleAccessRequest } from '@briand/shared/record-schema';
 import { internalWorkspaceBundle } from '@briand/shared/workspace-protocol';
 import type { BackgroundJob, BackgroundJobKind, JobSteeringNote, TurnPlanStep } from '@briand/shared/background-jobs';
 
-export async function backgroundApi<T>(path: string, options?: RequestInit): Promise<T> {
+export async function backgroundApi<T>(
+  path: string,
+  options?: RequestInit,
+  auth?: Pick<GatewayApiOptions, 'expectedOwner' | 'retrySignIn'>,
+): Promise<T> {
   // Every one of these answers or fails on the gateway inside these limits (a check gives up on a silent worker
   // after 45 seconds and asks once more). The limit is for a connection that has silently gone: whatever is
   // waiting on the answer, a locked form included, is always released.
   const reading = !options?.method || options.method === 'GET';
   return gatewayApi<T>(`/background${path}`, options, {
+    ...auth,
     timeoutMs: reading ? 150_000 : 240_000,
     friendlyNetworkError: true,
     requireConnectedPhase: false,

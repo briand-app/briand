@@ -22,6 +22,7 @@ export function cursorBindingDigest(binding: Record<string, unknown>): string {
 
 interface StoredCursor<TState> {
   bindingDigest: string;
+  owner?: string;
   state: TState;
   expiresAt: number;
 }
@@ -30,6 +31,7 @@ export interface OpaqueCursorStoreOptions {
   prefix: 'rc_' | 'sc_';
   ttlMs?: number;
   maxEntries?: number;
+  maxPerOwner?: number;
   now?: () => number;
 }
 
@@ -43,12 +45,14 @@ export class OpaqueCursorStore<TState> {
   private readonly prefix: 'rc_' | 'sc_';
   private readonly ttlMs: number;
   private readonly maxEntries: number;
+  private readonly maxPerOwner?: number;
   private readonly now: () => number;
 
   constructor(options: OpaqueCursorStoreOptions) {
     this.prefix = options.prefix;
     this.ttlMs = options.ttlMs ?? 15 * 60_000;
     this.maxEntries = options.maxEntries ?? 2_048;
+    this.maxPerOwner = options.maxPerOwner;
     this.now = options.now ?? (() => Date.now());
   }
 
@@ -57,8 +61,8 @@ export class OpaqueCursorStore<TState> {
     return trimmed.startsWith(this.prefix) && trimmed.length <= 64;
   }
 
-  issue(bindingDigest: string, state: TState): string {
-    this.pruneExpired();
+  issue(bindingDigest: string, state: TState, owner?: string): string {
+    this.pruneExpired(owner);
     if (this.entries.size >= this.maxEntries) {
       const oldest = this.entries.keys().next().value;
       if (oldest) this.entries.delete(oldest);
@@ -66,6 +70,7 @@ export class OpaqueCursorStore<TState> {
     const token = `${this.prefix}${randomBytes(24).toString('base64url')}`;
     this.entries.set(token, {
       bindingDigest,
+      owner,
       state,
       expiresAt: this.now() + this.ttlMs,
     });
@@ -98,10 +103,21 @@ export class OpaqueCursorStore<TState> {
     return state;
   }
 
-  private pruneExpired(): void {
+  discard(cursor: string): void {
+    this.entries.delete(cursor);
+  }
+
+  private pruneExpired(owner?: string): void {
     const now = this.now();
+    let count = 0,
+      oldest: string | undefined;
     for (const [key, entry] of this.entries) {
       if (now > entry.expiresAt) this.entries.delete(key);
+      else if (owner && entry.owner === owner) {
+        oldest ??= key;
+        count++;
+      }
     }
+    if (oldest && this.maxPerOwner && count >= this.maxPerOwner) this.entries.delete(oldest);
   }
 }

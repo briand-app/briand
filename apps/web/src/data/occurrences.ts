@@ -40,6 +40,8 @@ export function occurrences(event: Fields, exceptions: Fields[], from: Date, unt
   const first = timed ? instant(timed) : midnight(str(event.startsOn));
   const origin = timed ? wallTime(first, zone) : new Date(str(event.startsOn) + 'T00:00:00Z');
   const duration = timed && event.endsAt ? Math.max(0, instant(str(event.endsAt)).getTime() - first.getTime()) : 0;
+  // Date-only end fields include the last calendar day. Internally, use the
+  // exclusive midnight after it so DST never shortens or extends that date.
   const span = !timed && event.endsOn ? Temporal.PlainDate.from(str(event.startsOn)).until(str(event.endsOn)).days : 0;
   const weekdays = Array.isArray(rule.weekdays) ? rule.weekdays.map(day => days.indexOf(day)).filter(i => i >= 0) : [];
   const schedule = new RRule({
@@ -66,11 +68,11 @@ export function occurrences(event: Fields, exceptions: Fields[], from: Date, unt
     const end = edit?.newEndsAt
       ? instant(str(edit.newEndsAt))
       : edit?.newEndsOn
-        ? midnight(str(edit.newEndsOn))
+        ? midnight(Temporal.PlainDate.from(str(edit.newEndsOn)).add({ days: 1 }).toString())
         : allDay
           ? midnight(
               Temporal.PlainDate.from(date)
-                .add({ days: Math.max(1, span) })
+                .add({ days: Math.max(0, span) + 1 })
                 .toString(),
             )
           : duration

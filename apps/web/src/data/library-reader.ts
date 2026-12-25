@@ -9,18 +9,43 @@ import type { LibraryRow } from './LibraryViews';
 type Page = { records: LibraryRow[]; nextCursor?: string };
 
 export function observeRecords(owner: string, reload: () => void) {
-  const unwatch = [watchChanges(owner, 'receipts', reload), watchChanges(owner, 'records', reload)];
+  let timer: number | undefined;
+  let lastRefresh = -Infinity;
+  let due = Infinity;
+  // A local save normally gets its own change event. Give the stream a chance
+  // to satisfy the refresh, while still refreshing on a disconnected stream.
+  function schedule(delay: number) {
+    const next = performance.now() + delay;
+    if (next >= due) return;
+    due = next;
+    window.clearTimeout(timer);
+    timer = window.setTimeout(() => {
+      timer = undefined;
+      due = Infinity;
+      lastRefresh = performance.now();
+      reload();
+    }, delay);
+  }
+  const pushed = () => schedule(30);
+  const unwatch = [watchChanges(owner, 'receipts', pushed), watchChanges(owner, 'records', pushed)];
   const onReturn = () => {
-    if (!document.hidden) reload();
+    if (document.hidden) return;
+    // Keep a trailing check so a second tab switch cannot hide a revocation.
+    schedule(Math.max(150, lastRefresh + 2000 - performance.now()));
   };
+  const online = () => schedule(150);
   window.addEventListener('focus', onReturn);
-  window.addEventListener('online', onReturn);
+  window.addEventListener('online', online);
   document.addEventListener('visibilitychange', onReturn);
-  return () => {
-    unwatch.forEach(stop => stop());
-    window.removeEventListener('focus', onReturn);
-    window.removeEventListener('online', onReturn);
-    document.removeEventListener('visibilitychange', onReturn);
+  return {
+    afterSave: () => schedule(350),
+    stop() {
+      window.clearTimeout(timer);
+      unwatch.forEach(stop => stop());
+      window.removeEventListener('focus', onReturn);
+      window.removeEventListener('online', online);
+      document.removeEventListener('visibilitychange', onReturn);
+    },
   };
 }
 
@@ -65,13 +90,24 @@ export async function readCollection(
   const rows = await readAll(path, parentContextId);
   const events = module === EVENTS_MODULE_URI && path === 'event';
   if (!events && !(module === TASKS_MODULE_URI && path === 'task' && horizon === 7)) return rows;
-  const recurring = rows.filter(row => isRecord(row.data) && row.data.recurrence);
+  const recurring = rows.filter(
+    ({ data }) =>
+      isRecord(data) &&
+      data.recurrence &&
+      (events || (!data.completedAt && (data.state === 'todo' || data.state === 'in-progress'))),
+  );
   if (!recurring.length) return rows;
   const { occurrences } = await import('./occurrences');
   const from = new Date(),
     until = new Date(from);
   until.setHours(0, 0, 0, 0);
   until.setDate(until.getDate() + horizon);
+  // Include overdue task instances from the previous week, even after a refresh
+  // just past the due time. Events retain the normal upcoming/ongoing window.
+  if (!events) {
+    from.setHours(0, 0, 0, 0);
+    from.setDate(from.getDate() - 7);
+  }
   await mapWithConcurrency(recurring, 3, async row => {
     const data = row.data as Record<string, unknown>;
     const edits = events ? await readAll('event/exception', row.contextId || row.id) : [];

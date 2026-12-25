@@ -54,6 +54,7 @@ function preview(kind: Collection, row: LibraryRow): Entry[] {
   const start = readDate(timed ?? (task ? data.dueOn : data.startsOn), allDay);
   if (!start) return [];
   const end = task ? undefined : readDate(allDay ? data.endsOn : data.endsAt, allDay);
+  if (allDay && end) end.setDate(end.getDate() + 1);
   return [{ id: row.id, title: data.title.trim(), start, end, allDay, kind }];
 }
 
@@ -66,7 +67,7 @@ function useCollection(owner: string | undefined, kind: Collection, revision: nu
     let controller: AbortController | undefined;
     async function load() {
       controller?.abort();
-      if (!owner || document.hidden || browserData.getSnapshot().did !== owner) {
+      if (!owner || browserData.getSnapshot().did !== owner) {
         setResult(undefined);
         return;
       }
@@ -91,16 +92,11 @@ function useCollection(owner: string | undefined, kind: Collection, revision: nu
       }
     }
     const first = window.setTimeout(load, 0);
-    const stop = observeRecords(owner, load);
-    const clearHidden = () => {
-      if (document.hidden) void load();
-    };
-    document.addEventListener('visibilitychange', clearHidden);
+    const { stop } = observeRecords(owner, load);
     return () => {
       clearTimeout(first);
       controller?.abort();
       stop();
-      document.removeEventListener('visibilitychange', clearHidden);
     };
   }, [owner, kind, revision, today]);
   return owner && result?.owner === owner ? result : undefined;

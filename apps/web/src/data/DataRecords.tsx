@@ -19,6 +19,7 @@ import {
   collectionKind,
   type LibraryRow as Row,
 } from './LibraryViews';
+import { errorStatusOf } from '../error-text';
 import { errorText, timeAgo } from '../shared/ui';
 import { withApprovalReason } from '../wallet-approval';
 import { readCollection, observeRecords } from './library-reader';
@@ -108,6 +109,7 @@ function Collection({
 
   const [approving, setApproving] = useState(false);
   const [attempt, setAttempt] = useState(0);
+  const afterSave = useRef<() => void>(undefined);
   const label = typeLabel(path);
   const foreignParent = Boolean(targetDetail && targetDetail.protocol !== detail.protocol);
   const matchesTargetPath = !focusedRecordPath || focusedRecordPath === path;
@@ -152,17 +154,27 @@ function Collection({
         setError('');
       } catch (problem) {
         if (signal.aborted) return;
-        setPage(undefined);
-        if ([401, 403].includes(Number((problem as { status?: number }).status))) setDenied(true);
-        else setError(errorText(problem));
+        const status = errorStatusOf(problem);
+        if (status === 401 || status === 403) {
+          setPage(undefined);
+          setError('');
+          setDenied(true);
+        } else {
+          // Keep the existing cards mounted across transient refresh failures.
+          // Their editors own the user's unsaved changes.
+          if (status === 404) setPage(undefined);
+          setError(errorText(problem));
+        }
       }
     }
     const first = window.setTimeout(load, 0);
-    const stop = observeRecords(owner, load);
+    const observer = observeRecords(owner, load);
+    afterSave.current = observer.afterSave;
     return () => {
       clearTimeout(first);
       controller?.abort();
-      stop();
+      afterSave.current = undefined;
+      observer.stop();
     };
   }, [local, hasAccess, detail.id, detail.protocol, path, parentContextId, attempt, owner]);
 
@@ -217,7 +229,7 @@ function Collection({
         )}
       </div>
     );
-  if (error)
+  if (error && !page?.records.length)
     return (
       <p className="inline-error" role="alert">
         {error}{' '}
@@ -259,7 +271,7 @@ function Collection({
       row={row}
       owner={owner}
       defaultOpen={openGroups}
-      onReload={() => setAttempt(n => n + 1)}
+      onReload={() => afterSave.current?.()}
       focusedRecordId={focusedRecordId}
       focusedRecordPath={focusedRecordPath}
       focusedRecordParent={focusedRecordParent}
@@ -270,6 +282,14 @@ function Collection({
   );
   return (
     <div className="record-list">
+      {error && (
+        <p role="alert" className="inline-error">
+          Showing the last loaded items. {error}{' '}
+          <button type="button" className="text-button" onClick={() => setAttempt(n => n + 1)}>
+            Retry
+          </button>
+        </p>
+      )}
       {parentContextId || foreignParent || path === 'state' ? (
         page.records.map(card)
       ) : (

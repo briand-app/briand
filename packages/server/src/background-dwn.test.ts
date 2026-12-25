@@ -6,7 +6,7 @@ import { DwnInterface, DwnPermissionGrant } from '@enbox/agent';
 import { DwnResponseError } from '@enbox/api';
 import { createYjs1Doc } from '@enbox/crdt/yjs1';
 import { BriandProtocol, BRIAND_PROTOCOL_URI } from '@briand/shared/briand-protocol';
-import { sealDelegatedSessionForMachine } from '@briand/shared/capability-contract';
+import { sealDelegatedSessionForMachine, sha256Hex } from '@briand/shared/capability-contract';
 import { FILES_PROTOCOL_URI, isSafeInlineImageMime, moduleUsesFileLinks } from '@briand/shared/files-protocol';
 import { findModule } from '@briand/shared/module-directory';
 import { NOTEBOOK_PROTOCOL_URI, planNotebookEdit } from '@briand/shared/notebook-crdt';
@@ -894,6 +894,7 @@ test('notebook-write retries cleanly without 409 conflict and republishes after 
   const notebookBundle = findModule(NOTEBOOK_PROTOCOL_URI)!.bundle;
   let failBeforeAdmissionOnce = false;
   let forceBackstopOnce = false;
+  let concurrentWrite: (() => Promise<unknown>) | undefined;
   let capturedRepublishTimestamp: string | undefined;
   const backstopFloor = '2030-01-01T00:00:00.000000Z';
 
@@ -915,6 +916,7 @@ test('notebook-write retries cleanly without 409 conflict and republishes after 
               }
               if (forceBackstopOnce) {
                 forceBackstopOnce = false;
+                await concurrentWrite?.();
                 return {
                   reply: {
                     status: {
@@ -1022,6 +1024,32 @@ test('notebook-write retries cleanly without 409 conflict and republishes after 
 
     const readAfter = await store.execute({ operation: 'notebook-read', pageContextId });
     assert.equal(readAfter.notebookPage?.text, 'Entry one\n\nEntry two\n\nAfter squash');
+
+    // A prepared outbox replay skips buildBytes. Both retry paths must verify the new base.
+    for (const replay of [false, true]) {
+      const before = await store.execute({ operation: 'notebook-read', pageContextId });
+      const change = {
+        ...firstWriteOp,
+        operationId: 'guarded-' + replay,
+        mode: 'replace' as const,
+        text: 'Stale replacement',
+        expectedTextHash: await sha256Hex(before.notebookPage!.text),
+      };
+      if (replay) {
+        failBeforeAdmissionOnce = true;
+        await assert.rejects(store.execute(change), /before remote admission/);
+      }
+      concurrentWrite = () =>
+        store.execute({ ...appendOp, operationId: 'other-device-' + replay, text: 'Keep this edit ' + replay });
+      forceBackstopOnce = true;
+      await assert.rejects(
+        store.execute(change),
+        (err: Error & { status?: number; code?: string }) =>
+          err.status === 409 && err.code === 'BACKGROUND_RECORD_CONFLICT',
+      );
+      const after = await store.execute({ operation: 'notebook-read', pageContextId });
+      assert.equal(after.notebookPage?.text, before.notebookPage!.text + '\n\nKeep this edit ' + replay);
+    }
   } finally {
     store.close();
     await f.close();

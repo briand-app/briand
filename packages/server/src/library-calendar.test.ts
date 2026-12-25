@@ -61,5 +61,16 @@ test('ongoing events are retained, cancelled series are empty and recurrences mo
   const dates = occurrences(event, [{ originalDate: '2026-06-21', newStartsOn: '2026-06-22' }], from, until);
   assert.equal(dates.length, 1);
   assert.equal(dates[0].start.getDate(), 14);
-  assert.equal(dates[0].end?.getDate(), 16);
+  assert.equal(dates[0].end?.getDate(), 17);
+});
+
+test('base and rescheduled all-day dates stay visible for the whole final day', () => {
+  const event = { startsOn: '2026-06-14', endsOn: '2026-06-15', recurrence: { frequency: 'weekly', count: 2 } };
+  const moved = [{ originalDate: '2026-06-21', newStartsOn: '2026-06-18', newEndsOn: '2026-06-18' }];
+  const read = (day: number, hour: number) =>
+    occurrences(event, moved, new Date(2026, 5, day, hour), new Date(2026, 5, 22));
+  assert.equal(read(15, 23).length, 2);
+  assert.equal(read(16, 0).length, 1);
+  assert.equal(read(18, 23).length, 1);
+  assert.equal(read(19, 0).length, 0);
 });

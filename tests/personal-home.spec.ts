@@ -146,3 +146,33 @@ test('pending reviews show only a count, and minimal home stays private on retur
   await expect(page.getByLabel(/Minimal home/)).toBeChecked();
   expect(reads).toBe(before);
 });
+
+test('a refresh after a recurring deadline keeps it overdue, and all-day events include the last day', async ({
+  page,
+}) => {
+  await mockWorkspace(page, { granted: [tasks.protocol, EVENTS_PROTOCOL_URI] });
+  await page.route('**/api/background/records?*', route => {
+    const records =
+      new URL(route.request().url()).searchParams.get('path') === 'task'
+        ? ['todo', 'done', 'cancelled'].map(state => ({
+            id: state,
+            data: {
+              title: 'Recurring ' + state,
+              state,
+              dueAt: '2026-06-15T14:59:00Z',
+              recurrence: { frequency: 'daily', count: 1 },
+            },
+          }))
+        : [
+            { id: 'trip', data: { title: 'Last day', startsOn: '2026-06-14', endsOn: '2026-06-15' } },
+            { id: 'one', data: { title: 'One day', startsOn: '2026-06-15', endsOn: '2026-06-15' } },
+          ];
+    return route.fulfill({ json: { records } });
+  });
+  await page.goto('/');
+  const agenda = page.getByRole('region', { name: 'Your week' });
+  await expect(agenda.getByRole('button', { name: /Recurring todo.*Overdue/ })).toBeVisible();
+  await expect(agenda.getByText('Last day')).toBeVisible();
+  await expect(agenda.getByText('One day')).toBeVisible();
+  await expect(agenda.getByText(/Recurring done|Recurring cancelled/)).toHaveCount(0);
+});

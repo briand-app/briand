@@ -59,7 +59,6 @@ test('Library continuation survives a page boundary and is scoped to owner, coll
     const page = await (await api.request(base)).json();
     assert.ok(page.nextCursor && !JSON.stringify(page).includes('internal'));
     const next = base + '&cursor=' + page.nextCursor;
-    assert.deepEqual(await (await api.request(next)).json(), { records: [] });
     for (const url of [
       next.replace('/tasks', '/other'),
       next.replace('path=task', 'path=other'),
@@ -69,6 +68,15 @@ test('Library continuation survives a page boundary and is scoped to owner, coll
     }
     owner = 'two';
     assert.equal((await api.request(next)).status, 410);
+    const sibling = await (await api.request(base)).json();
+    owner = 'one';
+    assert.deepEqual(await (await api.request(next)).json(), { records: [] });
+    assert.equal((await api.request(next)).status, 410);
+    const first = await (await api.request(base)).json();
+    for (let i = 0; i < 128; i++) await (await api.request(base)).json();
+    assert.equal((await api.request(base + '&cursor=' + first.nextCursor)).status, 410);
+    owner = 'two';
+    assert.equal((await api.request(base + '&cursor=' + sibling.nextCursor)).status, 200);
   } finally {
     api.close();
   }
@@ -132,11 +140,12 @@ test('Library reads the seven encrypted Enbox modules and persists versioned tas
           recordId: row.id,
           expectedDataCid: row.dataCid,
           requestId: crypto.randomUUID(),
-          changes: { title: 'Pack bags', state: 'done' },
+          changes: { title: 'Pack bags', state: 'done', description: '  keep indentation  ' },
         };
         assert.equal((await api.request('/library/task', patch)).status, 200);
         const [updated] = (await browser.records(id, { path })).records;
         assert.ok(updated.dataCid !== row.dataCid);
+        assert.equal((updated.data as Record<string, unknown>).description, '  keep indentation  ');
         assert.ok((updated.data as Record<string, unknown>).completedAt);
         assert.equal((updated.data as Record<string, unknown>).priority, 'high');
         assert.equal((updated.data as Record<string, unknown>).title, 'Pack bags');

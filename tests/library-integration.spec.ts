@@ -158,3 +158,138 @@ test('recurring events respect cancelled and rescheduled dates on home and in Li
   await expect(page.locator('.series-dates')).toContainText('Park');
   await expectNoHorizontalOverflow(page);
 });
+
+test('a focus burst refreshes once and a temporary failure keeps the task draft mounted', async ({ page }) => {
+  await workspace(page, 'tasks');
+  let reads = 0;
+  await page.route('**/api/background/records?*', r => {
+    if (new URL(r.request().url()).searchParams.get('path') !== 'task') return r.fulfill({ json: { records: [] } });
+    reads++;
+    if (reads === 2) return r.fulfill({ status: 503, json: { error: 'Try again later.' } });
+    return r.fulfill({
+      json: { records: [{ id: 't', dataCid: 'v1', data: { title: 'Plan dinner', state: 'todo' } }] },
+    });
+  });
+  await page.goto('/?view=data&module=tasks');
+  await page.getByText('Plan dinner', { exact: true }).click();
+  await page.getByRole('button', { name: 'Edit task' }).click();
+  const title = page.getByRole('textbox', { name: 'Task', exact: true });
+  await title.fill('Keep my unsaved edits');
+  await page.evaluate(() => {
+    document.dispatchEvent(new Event('visibilitychange'));
+    window.dispatchEvent(new Event('focus'));
+    window.dispatchEvent(new Event('online'));
+  });
+  await expect(page.getByText(/Showing the last loaded items/)).toBeVisible();
+  expect(reads).toBe(2);
+  await expect(title).toHaveValue('Keep my unsaved edits');
+  await page.getByRole('button', { name: 'Retry', exact: true }).click();
+  await expect(page.getByText(/Showing the last loaded items/)).toHaveCount(0);
+  await expect(title).toHaveValue('Keep my unsaved edits');
+});
+
+test('the notebook can copy a table and retain draft text across a parent rate limit', async ({ page, context }) => {
+  await context.grantPermissions(['clipboard-read', 'clipboard-write']);
+  await workspace(page, 'notebook');
+  const table = '| Stop | Day |\n| --- | --- |\n| Lisbon | Friday |';
+  let fail = false;
+  await page.route('**/api/background/library/notebook*', r =>
+    r.fulfill({
+      json: { text: '# Trip\n\n' + table + '\n\n![photo](https://example.org/photo.png)\n\n<img src="/track">  ' },
+    }),
+  );
+  await page.route('**/api/background/records?*', r => {
+    const root = new URL(r.request().url()).searchParams.get('path') === 'notebook';
+    if (root && fail) return r.fulfill({ status: 429, json: { error: 'Slow down.' } });
+    const row = root
+      ? { id: 'abc', contextId: 'abc', data: { name: 'Travel' } }
+      : { id: 'page', contextId: 'abc/page', data: { title: 'Trip notes' } };
+    return r.fulfill({ json: { records: [row] } });
+  });
+  await page.goto('/?view=data&module=notebook');
+  await page.getByText('Travel', { exact: true }).click();
+  await page.getByText('Trip notes', { exact: true }).click();
+  await page.getByRole('button', { name: 'Copy table' }).click();
+  await expect.poll(() => page.evaluate(() => navigator.clipboard.readText())).toBe(table);
+  await expect(page.locator('.notebook-reader img')).toHaveCount(0);
+  await page.getByRole('button', { name: 'Edit page' }).click();
+  await page.getByLabel('Page text').fill('Keep this draft');
+  fail = true;
+  await page.evaluate(() => window.dispatchEvent(new Event('online')));
+  await expect(page.getByText(/Showing the last loaded items/)).toBeVisible();
+  await expect(page.getByLabel('Page text')).toHaveValue('Keep this draft');
+});
+
+test.describe('half-hour change to daylight saving', () => {
+  test.use({ timezoneId: 'Australia/Lord_Howe' });
+  test('task changes skip untouched fields and reject a nonexistent local minute', async ({ page }) => {
+    const mock = await workspace(page, 'tasks');
+    const data = { title: 'Pack', description: '   Keep indentation  ', state: 'todo' };
+    const patches: any[] = [];
+    await page.route('**/api/background/records?*', r =>
+      r.fulfill({
+        json: {
+          records:
+            new URL(r.request().url()).searchParams.get('path') === 'task' ? [{ id: 'one', dataCid: 'v1', data }] : [],
+        },
+      }),
+    );
+    await page.route('**/api/background/library/task', r => {
+      patches.push(r.request().postDataJSON().changes);
+      return r.fulfill({ json: { saved: true } });
+    });
+    await page.goto('/?view=data&module=tasks');
+    await page.getByText('Pack', { exact: true }).click();
+    const edits = page.getByRole('button', { name: 'Edit task' });
+    const save = page.getByRole('button', { name: 'Save task' });
+    await edits.click();
+    const requests = () =>
+      mock.requests.filter(r => r.path.endsWith('/access') || r.path.endsWith('/wallet/connect')).length;
+    const baseline = requests();
+    await save.click();
+    await expect(edits).toBeVisible();
+    expect(patches).toEqual([]);
+    expect(requests()).toBe(baseline);
+    await edits.click();
+    await page.getByLabel('Due date').fill('2026-10-04');
+    await page.getByLabel('Local time').fill('02:15');
+    await save.click();
+    await expect(page.getByText(/local time does not exist/)).toBeVisible();
+    expect(patches).toEqual([]);
+    await page.getByLabel('Local time').fill('02:45');
+    await save.click();
+    await expect.poll(() => patches).toEqual([{ dueAt: '2026-10-03T15:45:00.000Z', dueOn: null }]);
+  });
+});
+
+test('cancelling task write access leaves the editor open without a write or a second read', async ({ page }) => {
+  await page.clock.install();
+  await workspace(page, 'tasks');
+  let reads = 0,
+    writes = 0;
+  await page.route('**/api/background/records?*', r => {
+    if (new URL(r.request().url()).searchParams.get('path') !== 'task') return r.fulfill({ json: { records: [] } });
+    reads++;
+    return r.fulfill({
+      json: { records: [{ id: 't', dataCid: 'v1', data: { title: 'Plan dinner', state: 'todo' } }] },
+    });
+  });
+  await page.route('**/api/background/access?*', r => r.fulfill({ json: { ready: false } }));
+  await page.route('**/__dwn-test/wallet/connect', r => r.fulfill({ status: 403, json: { error: 'User cancelled' } }));
+  await page.route('**/api/background/library/task', r => {
+    writes++;
+    return r.fulfill({ json: { saved: true } });
+  });
+  await page.goto('/?view=data&module=tasks');
+  await page.getByText('Plan dinner', { exact: true }).click();
+  await page.getByRole('button', { name: 'Edit task' }).click();
+  const title = page.getByRole('textbox', { name: 'Task', exact: true });
+  await title.fill('Dinner with Sam');
+  const before = reads;
+  await page.getByRole('button', { name: 'Save task' }).click();
+  await expect(page.locator('.library-edit [role=alert]')).toBeVisible();
+  await page.clock.runFor(1000);
+  await expect(title).toHaveValue('Dinner with Sam');
+  expect(writes).toBe(0);
+  expect(reads).toBe(before);
+});

@@ -26,7 +26,7 @@ export function registerLibraryRoutes(
   owner: (req: Request) => string,
   changes?: ChangeFeed,
 ) {
-  const cursors = new OpaqueCursorStore<unknown>({ prefix: 'rc_' });
+  const cursors = new OpaqueCursorStore<unknown>({ prefix: 'rc_', maxPerOwner: 128 });
   router.get('/records', async (req, res) => {
     const id = owner(req);
     const module = field(req.query.module, 'module URI', 2048);
@@ -47,9 +47,10 @@ export function registerLibraryRoutes(
     });
     if (result.cursor && cursor && canonicalJson(result.cursor) === canonicalJson(cursor))
       throw new TurnError(502, 'Loading stopped before the last page. Please retry.');
+    if (token) cursors.discard(token);
     res.json({
       records: result.records ?? [],
-      ...(result.cursor ? { nextCursor: cursors.issue(binding, result.cursor) } : {}),
+      ...(result.cursor ? { nextCursor: cursors.issue(binding, result.cursor, id) } : {}),
     });
   });
 
@@ -69,7 +70,10 @@ export function registerLibraryRoutes(
     const data = { ...record.data };
     for (const [key, value] of Object.entries(patch)) {
       if (value === null && ['priority', 'dueAt', 'dueOn', 'description'].includes(key)) delete data[key];
-      else data[key] = field(value, key, key === 'description' ? 32768 : 256);
+      else if (key === 'description') {
+        field(value, key, 32768);
+        data.description = value;
+      } else data[key] = field(value, key);
     }
     if (data.state !== record.data.state) {
       if (data.state === 'done') data.completedAt = new Date().toISOString();

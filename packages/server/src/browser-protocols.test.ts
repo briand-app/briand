@@ -586,3 +586,75 @@ test('capture eligibility requires application/json while preserving default JSO
     ['item'],
   );
 });
+
+test('Notebook reads use the same owner’s local DWN during an outage, never after denial', async () => {
+  const { planNotebookEdit } = await import('@briand/shared/notebook-crdt');
+  const { BrowserProtocolError } = await import('@briand/web/browser-protocols');
+  const plan = planNotebookEdit([], { mode: 'create', text: 'Local notes' });
+  let queries = 0;
+  let failure = 503;
+  const local = {
+    connectedDid: 'alice',
+    dwn: {
+      records: {
+        query: async (input: any) => {
+          assert.equal(input.from, undefined);
+          queries++;
+          return {
+            status: { code: 200 },
+            cursor: 'more',
+            records:
+              queries === 1
+                ? [
+                    {
+                      id: 'd',
+                      rawMessage: { descriptor: {} },
+                      data: { blob: async () => new Blob([new Uint8Array(plan.delta!)]) },
+                    },
+                  ]
+                : [],
+          };
+        },
+      },
+    },
+  } as unknown as Enbox;
+  const service = new BrowserProtocolService({
+    getEnbox: async () => {
+      throw new BrowserProtocolError('Unavailable', failure);
+    },
+    getLocalEnbox: async () => local,
+  });
+  const read = (owner = 'alice') => service.notebookPage(owner, 'journal/page', new AbortController().signal);
+  try {
+    assert.equal((await read()).text, 'Local notes');
+    assert.equal(queries, 2);
+    await assert.rejects(read('bob'), /wallet changed/i);
+    failure = 403;
+    await assert.rejects(read(), /Unavailable/);
+    assert.equal(queries, 2);
+  } finally {
+    plan.destroy();
+  }
+});
+
+test('long reads retire used browser continuations and leave concurrent reads intact', async () => {
+  const local = {
+    connectedDid: 'alice',
+    dwn: {
+      records: {
+        query: async (input: any) => ({
+          status: { code: 200 },
+          records: [],
+          cursor: (input.pagination.cursor ?? 0) + 1,
+        }),
+      },
+    },
+  } as unknown as Enbox;
+  const service = new BrowserProtocolService({ getEnbox: async () => local });
+  const read = (cursor?: string) => service.records('tasks', { path: 'task', cursor });
+  const first = await read();
+  let current = await read();
+  for (let i = 0; i < 110; i++) current = await read(current.nextCursor);
+  assert.ok((await read(first.nextCursor)).nextCursor);
+  await assert.rejects(read(first.nextCursor), /expired/);
+});
