@@ -120,6 +120,13 @@ export function buildRunSystemPrompt(input: InferenceRequest, externalToolNames:
         : 'Already-authorized collections in this session: none yet (do not probe unauthorized collections with module_records just for deduplication; call records_save directly).',
     );
   }
+  if (!input.voiceMode && !input.quickCapture) {
+    lines.push(
+      'Written replies: lead with the answer in warm, plain language. Keep simple answers short. Skip filler, decorative emoji and repetitive summaries. ' +
+        'Respect the requested format. When it helps readers scan on a phone, use GitHub Flavored Markdown with short headings for longer answers, numbered steps for sequences, task lists (- [ ]) for checklists and narrow tables for side-by-side comparisons. ' +
+        'Bold key details sparingly. For code blocks, use triple backticks and include the language when known.',
+    );
+  }
   if (input.voiceMode) {
     lines.push(
       'You are in live voice mode: the user will hear your reply read aloud. Be concise and conversational (1–4 short sentences unless detail is requested), avoid markdown headings, bullet lists, tables, raw URLs, code syntax, or awkward symbols, and mention briefly if a review card, permission prompt, or app preview appears on screen.',

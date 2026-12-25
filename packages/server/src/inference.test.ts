@@ -10,6 +10,7 @@ import {
   type InferenceEvent,
   type InferenceTool,
 } from './inference.js';
+import { buildRunSystemPrompt } from './inference/prompts.js';
 import { buildAppPlanningInstructions } from './microapps/index.js';
 import {
   builtInChatCollectionEntries,
@@ -1369,6 +1370,24 @@ test('OpenRouterClient.run runs parallel read-only tools concurrently in order w
       ['web-4', 'https://example.com/4'],
     ],
   );
+});
+
+test('written chat formatting stays out of spoken replies, quick capture and structured output', () => {
+  const chat = { messages: [{ role: 'user' as const, content: 'Compare these plans.' }] };
+  const tools = new Set<string>();
+  const written = buildRunSystemPrompt(chat, tools);
+  assert.match(written, /GitHub Flavored Markdown/);
+  assert.match(written, /narrow tables/);
+  assert.match(written, /triple backticks.*language/);
+
+  for (const mode of [
+    { voiceMode: true },
+    { quickCapture: true },
+    { execution: 'app-planning' as const, appPlanningPrompt: 'Return a JSON plan.' },
+    { systemPrompt: 'Return a JSON briefing.' },
+  ]) {
+    assert.doesNotMatch(buildRunSystemPrompt({ ...chat, ...mode }, tools), /GitHub Flavored Markdown/);
+  }
 });
 
 test('Phase 3 Hermes 3-tier prompt keeps Tier 1 byte-stable across runtime state and derives Built-in Collections Index from moduleDirectory()', async () => {
