@@ -7,13 +7,7 @@ import {
   validateBackgroundTextAttachment,
 } from '@briand/shared/attachments';
 import { SANDBOX_RUNNER_SCRIPT } from './code-sandbox/vm-bootstrap.js';
-import {
-  detectBubblewrapAvailable,
-  executeSandboxedCommand,
-  normalizeUseBwrapOption,
-  type UseBwrapMode,
-  WorkerSandboxSecurityError,
-} from './worker-sandbox.js';
+import { executeSandboxedCommand, WorkerSandboxSecurityError } from './worker-sandbox.js';
 
 const MAX_CODE_CHARS = 24_000;
 const MAX_INPUT_DATA_BYTES = 4 * 1024 * 1024;
@@ -72,7 +66,7 @@ function validateSandboxFilename(name: unknown): string {
 
 export async function executeCodeLocally(
   input: CodeSandboxInput,
-  options: { useBwrap?: UseBwrapMode; bwrapBinary?: string; signal?: AbortSignal } = {},
+  options: { signal?: AbortSignal } = {},
 ): Promise<CodeSandboxOutput> {
   const started = Date.now();
   if (!input || typeof input.code !== 'string' || !input.code.trim() || input.code.length > MAX_CODE_CHARS) {
@@ -124,11 +118,6 @@ export async function executeCodeLocally(
       await writeFile(join(workDir, 'inputs', validateSandboxFilename(file.name)), file.content, 'utf8');
     }
 
-    const bwrapMode = normalizeUseBwrapOption(options.useBwrap);
-    const willUseBwrap =
-      bwrapMode === 'required' || (bwrapMode === 'auto' && (await detectBubblewrapAvailable(options.bwrapBinary)));
-    const sandboxWorkDir = willUseBwrap ? '/workspace' : workDir;
-
     let execResult;
     try {
       execResult = await executeSandboxedCommand(
@@ -136,8 +125,8 @@ export async function executeCodeLocally(
         [
           process.execPath,
           '--permission',
-          `--allow-fs-read=${sandboxWorkDir}`,
-          `--allow-fs-write=${sandboxWorkDir}`,
+          `--allow-fs-read=${workDir}`,
+          `--allow-fs-write=${workDir}`,
           '--disallow-code-generation-from-strings',
           '--max-old-space-size=256',
           '--no-addons',
@@ -146,8 +135,6 @@ export async function executeCodeLocally(
         {
           timeoutMs,
           maxOutputBytes: 65_536,
-          useBwrap: options.useBwrap,
-          bwrapBinary: options.bwrapBinary,
           signal: options.signal,
         },
       );
@@ -225,9 +212,8 @@ export async function executeCodeLocally(
 }
 
 export class LocalCodeSandboxRunner implements CodeSandboxRunner {
-  constructor(private readonly options: { useBwrap?: UseBwrapMode; bwrapBinary?: string } = {}) {}
   run(input: CodeSandboxInput, signal?: AbortSignal): Promise<CodeSandboxOutput> {
-    return executeCodeLocally(input, { ...this.options, signal });
+    return executeCodeLocally(input, { signal });
   }
 }
 

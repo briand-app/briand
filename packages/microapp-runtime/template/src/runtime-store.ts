@@ -32,7 +32,6 @@ import {
 
 export interface AppStoreAdapter {
   demo: boolean;
-  hasModule?: (moduleUri: string) => boolean;
   createCollectionFactory(args: {
     moduleUri: string;
     path: string;
@@ -68,15 +67,6 @@ export function createAppStoreApi(boot: AppBootData, adapter: AppStoreAdapter): 
   const api: AppStoreApi = {
     manifest: boot.manifest,
     demo: adapter.demo,
-    module(moduleUri) {
-      const allowed = adapter.hasModule
-        ? adapter.hasModule(moduleUri)
-        : boot.manifest.bindings.some(b => b.module === moduleUri);
-      if (!allowed) throw new Error('This app has not requested that data permission.');
-      return Object.freeze({
-        collection: (path: string, opts?: AppCollectionOptions) => api.collection(moduleUri, path, opts) as any,
-      });
-    },
     collection(moduleUri, path, options): any {
       const { binding, bundle, descriptor } = resolveDeclaredBinding(boot, moduleUri, path, 'read');
       const cacheKey = JSON.stringify([moduleUri, path, options ?? {}]);
@@ -168,7 +158,6 @@ export function buildAppStoreDefinition(boot: AppBootData, typedModules: Map<str
 
       return createAppStoreApi(boot, {
         demo: false,
-        hasModule: uri => keyByUri.has(uri),
         onDispose: fn => context.onClose(fn),
         createCollectionFactory({ moduleUri, path, binding, bundle, descriptor, options }) {
           const modStore = getModuleStore(moduleUri);

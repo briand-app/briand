@@ -32,7 +32,6 @@ export const ALLOWED_MCP_RPC_METHODS = new Set([
 const MCP_TRUSTED_BROWSER_ORIGINS = new Set([
   'https://briand.app',
   'https://www.briand.app',
-  'https://briand.pages.dev',
   'https://api.briand.app',
   'https://claude.ai',
   'https://chatgpt.com',
@@ -42,7 +41,6 @@ const MCP_TRUSTED_BROWSER_ORIGINS = new Set([
   'https://x.ai',
   'https://inspector.modelcontextprotocol.io',
   'https://wallet.enbox.id',
-  'https://orange-enbox-wallet.pages.dev',
 ]);
 
 export const OAUTH_CONSENT_SESSION_COOKIE = 'briand_oauth_consent';

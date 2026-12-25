@@ -19,7 +19,6 @@ import {
   appModules,
   appRequirements,
   artifactFile,
-  captureThemeScreenshots,
   creator,
   date,
   decodeQrPng,
@@ -384,14 +383,13 @@ for (const mode of ['keep', 'all-write', 'read-only'] as const) {
       publish: false,
     });
     if (mode === 'keep') {
-      expect(submitted.revisionAccess).toBe('keep');
       expect(submitted.writeModules).toBeUndefined();
     } else if (mode === 'read-only') {
-      expect(submitted.revisionAccess).toBe('read-only');
       expect(submitted.writeModules).toEqual([]);
     } else {
       expect(submitted.writeModules).toEqual(modules);
     }
+    expect(submitted).not.toHaveProperty('revisionAccess');
   });
 }
 
@@ -880,7 +878,7 @@ test('instant editable app ideas open AppCreator prefilled once and suppress del
 
 test('truthful build progress, verified preview badge, and live preview launch stay consistent across Chat and Apps', async ({
   page,
-}, testInfo) => {
+}) => {
   const mock = await mockWorkspace(page);
   const verifiedSummary = {
     status: 'verified' as const,
@@ -919,7 +917,6 @@ test('truthful build progress, verified preview badge, and live preview launch s
   await expect(card.locator('.app-build-steps li', { hasText: 'Testing your app' })).not.toHaveClass(/is-done/);
   await expect(card.locator('.app-build-steps')).toContainText('Fixing (1)');
   await expect(card.locator('.app-build-steps')).not.toContainText('Publishing');
-  await captureThemeScreenshots(page, 'build-repair', testInfo.project.name, card);
 
   // 2. Build completes as verified -> shows Verified preview badge, Preview app, and Publish app without eager ?preview=1 fetches
   const readyApp = {
@@ -973,7 +970,7 @@ test('truthful build progress, verified preview badge, and live preview launch s
 
 test('Share app QR dialog defaults to sample data (?demo=1), switches to own wallet, decodes identically, and enforces draft/unpublished guards', async ({
   page,
-}, testInfo) => {
+}) => {
   const mock = await mockWorkspace(page);
   const publishedUrl = 'https://events-demo.on.briand.app';
   const liveApp = makePublishedApp(mock.app, { appId: 'app-share-1', name: 'Conference Itinerary', publishedUrl });
@@ -1027,7 +1024,6 @@ test('Share app QR dialog defaults to sample data (?demo=1), switches to own wal
     const sampleQrPng = join(qrTmp, 'sample.png');
     await qrSurface.screenshot({ path: sampleQrPng });
     expect(await decodeQrPng(sampleQrPng)).toBe('https://events-demo.on.briand.app/?demo=1');
-    await captureThemeScreenshots(page, 'share-dialog', testInfo.project.name, dialog);
 
     // Switch to Use your own wallet -> both URL input and rendered QR update to clean URL!
     await walletTab.click();

@@ -70,8 +70,8 @@ export type BackgroundDataOperation = (
 ) & { sourceJobId?: string };
 
 export type BackgroundDataOperationName = BackgroundDataOperation['operation'];
-export type BackgroundDataOperationKind = 'read' | 'write' | 'delete' | 'control';
-export type BackgroundDataOperationMeta = Readonly<{
+type BackgroundDataOperationKind = 'read' | 'write' | 'delete' | 'control';
+type BackgroundDataOperationMeta = Readonly<{
   readOnly: boolean;
   kind: BackgroundDataOperationKind;
   retryWithBackupSession: boolean;
@@ -105,9 +105,6 @@ export const BACKGROUND_DATA_OPERATION_META = Object.fromEntries(
 export const getBackgroundDataOperationMeta = (
   op: BackgroundDataOperation | BackgroundDataOperationName,
 ): BackgroundDataOperationMeta => BACKGROUND_DATA_OPERATION_META[typeof op === 'string' ? op : op.operation];
-
-export const isReadOnlyBackgroundOperation = (op: BackgroundDataOperation | BackgroundDataOperationName): boolean =>
-  getBackgroundDataOperationMeta(op).readOnly;
 
 export interface BackgroundDataRecord {
   id: string;

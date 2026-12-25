@@ -41,16 +41,6 @@ export interface FailedTurnState {
   hasDraftAttachments?: boolean;
 }
 
-/** Callbacks wired from Voice Mode into the chat turn runner. */
-export interface VoiceTurnCallbacks {
-  onStatus: (status: string) => void;
-  onDelta: (text: string) => void;
-  onAnswerReady?: (fullText: string) => void;
-  onDone: (fullText: string) => void;
-  onWaiting: (kind: 'permission' | 'review' | 'configuration', detail?: string) => void;
-  onError: (message: string) => void;
-}
-
 /** Extra flags accepted by the chat turn `send` function. */
 export interface ChatSendOptions {
   fromDictation?: boolean;
@@ -58,11 +48,10 @@ export interface ChatSendOptions {
   retryDraftAttachments?: boolean;
 }
 
-/** Signature of the chat turn sender shared by composer, voice dictation, and voice mode. */
+/** Signature of the chat turn sender shared by composer and voice dictation. */
 export type ChatSendFn = (
   event?: FormEvent,
   customMessage?: string,
   preservedAttachments?: AttachmentRef[],
-  voiceHooks?: VoiceTurnCallbacks & { voiceMode?: boolean },
   options?: ChatSendOptions,
 ) => Promise<void>;

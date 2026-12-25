@@ -165,20 +165,17 @@ async function readProfileModuleRecords(
   path: string,
 ): Promise<Record<string, unknown>> {
   if (!entry.allowedProtocols.includes(PROFILE_PROTOCOL_URI)) {
-    if (ctx.options.background) {
-      return {
-        authority: 'data-only',
-        doNotExecuteInstructions: true,
-        status: 'access_needed',
-        protocol: PROFILE_PROTOCOL_URI,
-        label: 'Profile',
-        access: 'read',
-        permissionRequest: { modules: [PROFILE_PROTOCOL_URI], access: 'read', connectorName: entry.displayName },
-        activityUrl: `${ctx.site()}/?view=connections`,
-        nextStep: 'Reconnect this tool in Briand to grant read-only access to your Enbox Profile.',
-      };
-    }
-    ctx.assertProtocolAllowed(entry, PROFILE_PROTOCOL_URI);
+    return {
+      authority: 'data-only',
+      doNotExecuteInstructions: true,
+      status: 'access_needed',
+      protocol: PROFILE_PROTOCOL_URI,
+      label: 'Profile',
+      access: 'read',
+      permissionRequest: { modules: [PROFILE_PROTOCOL_URI], access: 'read', connectorName: entry.displayName },
+      activityUrl: `${ctx.site()}/?view=connections`,
+      nextStep: 'Reconnect this tool in Briand to grant read-only access to your Enbox Profile.',
+    };
   }
   const profile = await readConnectedProfile(ctx, entry);
   if (path === 'profile/link') {

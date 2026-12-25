@@ -58,22 +58,24 @@ export async function abortable<T>(operation: Promise<T>, signal?: AbortSignal, 
 export function postOpenRouter(options: {
   endpoint?: string;
   apiKey: string;
-  title: string;
+  title?: string;
   purpose: string;
+  headers?: Record<string, string>;
   body: unknown;
-  signal: AbortSignal;
+  signal?: AbortSignal;
   fetch?: typeof fetch;
 }): Promise<Response> {
   return abortable(
     (options.fetch ?? fetch)(options.endpoint ?? OPENROUTER_CHAT_ENDPOINT, {
       method: 'POST',
       redirect: 'error',
-      signal: options.signal,
+      ...(options.signal ? { signal: options.signal } : {}),
       headers: {
         'Content-Type': 'application/json',
         Authorization: `Bearer ${options.apiKey}`,
-        'X-Title': options.title,
+        ...(options.title ? { 'X-Title': options.title } : {}),
         'x-enbox-usage-purpose': options.purpose,
+        ...options.headers,
       },
       body: JSON.stringify(options.body),
     }),

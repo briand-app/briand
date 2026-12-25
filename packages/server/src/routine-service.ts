@@ -189,8 +189,14 @@ export class RoutineService {
     }
     const name = cleanText(input.name, 'routine name', 80);
     const prompt = cleanText(input.prompt, 'routine instructions', 2_000, 5);
-    const kind: RoutineKind = ROUTINE_KINDS.includes(input.kind) ? input.kind : 'briefing';
-    const cadence: RoutineCadence = ROUTINE_CADENCES.includes(input.cadence) ? input.cadence : 'daily';
+    if (!ROUTINE_KINDS.includes(input.kind)) {
+      throw new JobExecutionError('INVALID_ROUTINE', 'Choose "briefing" or "watch".', false);
+    }
+    if (!ROUTINE_CADENCES.includes(input.cadence)) {
+      throw new JobExecutionError('INVALID_ROUTINE', 'Choose a valid cadence.', false);
+    }
+    const kind: RoutineKind = input.kind;
+    const cadence: RoutineCadence = input.cadence;
     const hourLocal =
       cleanHourLocal(input.hourLocal) ?? (['daily', 'weekdays', 'weekly'].includes(cadence) ? 8 : undefined);
     const timeZone = input.timeZone ? normalizeTimeZone(input.timeZone) : undefined;

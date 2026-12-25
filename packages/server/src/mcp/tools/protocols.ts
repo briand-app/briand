@@ -200,7 +200,7 @@ export const handleProtocolList: McpToolHandler = async (ctx, call, args) => {
   const { entry, effectiveScopes } = call;
   ctx.checkReadRateLimit(entry);
   const bundles = (await directoryBundles(ctx, entry)).filter(bundle => !isPlatformModule(bundle.definition.module));
-  const authorized = connectorModuleScopes(ctx, entry);
+  const authorized = connectorModuleScopes(entry);
   const hasModuleRead = effectiveScopes === undefined || effectiveScopes.includes('module:read');
 
   if (typeof args.module === 'string' && args.module.trim()) {

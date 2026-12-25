@@ -3,14 +3,35 @@ import { createHash, randomUUID } from 'node:crypto';
 import { mkdtempSync, readdirSync, readFileSync, rmSync, statSync } from 'node:fs';
 import { tmpdir } from 'node:os';
 import { join } from 'node:path';
+import { DatabaseSync } from 'node:sqlite';
 import { describe, it } from 'node:test';
 import { generateEd25519KeyPair } from '@briand/shared/capability-contract';
 import { sha256BodyHex, signSplitPlaneAssertion, type GatewayToMachineClaims } from '@briand/shared/split-plane-auth';
 import { CloudCoordinator } from './cloud-coordinator.js';
 import { FleetLedger } from './fleet-ledger.js';
 import { CloudflareContainerProvisioner } from './cf-container-provisioner.js';
-import { LocalWorkerMachineProvisioner } from './local-worker-provisioner.js';
 import { WorkerMachineRuntime, ensureSealedMachinePublicKeys } from './worker-machine-runtime.js';
+
+function localDataDir(rootDir: string, ownerDid: string): string {
+  const hash16 = createHash('sha256').update(ownerDid).digest('hex').slice(0, 16);
+  return join(rootDir, 'machines', hash16, 'data');
+}
+
+function dumpFleetSqlite(dbPath: string): string {
+  const ro = new DatabaseSync(dbPath, { readOnly: true });
+  try {
+    return JSON.stringify(
+      Object.fromEntries(
+        ['fleet_machines', 'fleet_gateway_keys', 'fleet_pending_machine_ops'].map(t => [
+          t,
+          ro.prepare(`SELECT * FROM ${t}`).all(),
+        ]),
+      ),
+    );
+  } finally {
+    ro.close();
+  }
+}
 
 function listAllFilesRecursive(dir: string): string[] {
   const results: string[] = [];
@@ -28,7 +49,8 @@ function listAllFilesRecursive(dir: string): string[] {
 describe('Split-plane per-user machine isolation, zero-key Gateway and suspend/wake', () => {
   it('keeps the Gateway ledger key-free and machine secrets sealed at rest', async () => {
     const rootDir = mkdtempSync(join(tmpdir(), 'enbox-split-zero-key-'));
-    const fleetLedger = new FleetLedger({ path: ':memory:' });
+    const fleetPath = join(rootDir, 'fleet.sqlite');
+    const fleetLedger = new FleetLedger({ path: fleetPath });
     const coordinator = new CloudCoordinator({
       fleetLedger,
       lotsRootDir: rootDir,
@@ -41,7 +63,7 @@ describe('Split-plane per-user machine isolation, zero-key Gateway and suspend/w
       assert.ok(machine.enclavePublicKeyJwk?.x);
 
       // The Gateway ledger holds no private key material, and refuses to store any.
-      const gatewayDump = fleetLedger.dumpAllSerializedContent();
+      const gatewayDump = dumpFleetSqlite(fleetPath);
       assert.equal(gatewayDump.includes('privateKeys'), false);
       assert.equal(gatewayDump.includes('PrivateKeyJwk'), false);
       const leakedKey = (await generateEd25519KeyPair()).publicKeyJwk;
@@ -54,9 +76,7 @@ describe('Split-plane per-user machine isolation, zero-key Gateway and suspend/w
       );
 
       // The machine keeps its keys sealed, with owner-only file permissions.
-      const localProv = coordinator.provisioner as LocalWorkerMachineProvisioner;
-      const dataDir = localProv.getMachineDataDir(machine.machineId);
-      assert.ok(dataDir);
+      const dataDir = localDataDir(rootDir, ownerDid);
       assert.equal(
         listAllFilesRecursive(rootDir).some(f => f.endsWith('identity.json')),
         false,
@@ -98,9 +118,7 @@ describe('Split-plane per-user machine isolation, zero-key Gateway and suspend/w
       assert.notEqual(machineA.machineId, machineB.machineId);
       assert.notEqual(machineA.internalUrl, machineB.internalUrl);
       assert.notEqual(machineA.enclavePublicKeyJwk?.x, machineB.enclavePublicKeyJwk?.x);
-
-      const localProv = coordinator.provisioner as LocalWorkerMachineProvisioner;
-      assert.notEqual(localProv.getMachineDataDir(machineA.machineId), localProv.getMachineDataDir(machineB.machineId));
+      assert.notEqual(localDataDir(rootDir, ownerA), localDataDir(rootDir, ownerB));
 
       const nowSec = Math.floor(Date.now() / 1000);
       const emptyHash = await sha256BodyHex('');
@@ -112,7 +130,6 @@ describe('Split-plane per-user machine isolation, zero-key Gateway and suspend/w
         aud: machineB.machineId,
         ownerDid: ownerB,
         ownerDidHash: 'hash-b',
-        tier: 'starter',
         method: 'GET',
         path: '/internal/worker/healthz',
         bodySha256: emptyHash,
@@ -199,17 +216,13 @@ describe('Split-plane per-user machine isolation, zero-key Gateway and suspend/w
     try {
       const ownerDid = 'did:dht:bob-suspend-wake';
       const machine = await coordinator.wakeMachine(ownerDid);
-      const localProv = coordinator.provisioner as LocalWorkerMachineProvisioner;
-
-      const serverBeforeSuspend = localProv.getActiveMachineServer(machine.machineId);
-      assert.ok(serverBeforeSuspend);
-      assert.equal(serverBeforeSuspend.isListening(), true);
-      const urlBeforeSuspend = serverBeforeSuspend.getBaseUrl()!;
+      const urlBeforeSuspend = machine.internalUrl!;
+      assert.ok(urlBeforeSuspend);
+      assert.equal((await fetch(`${urlBeforeSuspend}/internal/worker/healthz`)).status, 403);
 
       const suspended = await coordinator.suspendMachine(ownerDid);
       assert.equal(suspended?.state, 'suspended');
-      assert.equal(serverBeforeSuspend.isListening(), false);
-      assert.equal(localProv.getActiveMachineServer(machine.machineId), undefined);
+      assert.equal(suspended?.internalUrl, undefined);
       await assert.rejects(() => fetch(`${urlBeforeSuspend}/internal/worker/healthz`));
 
       // Machine status answers from the Gateway ledger without waking the machine.
@@ -217,9 +230,8 @@ describe('Split-plane per-user machine isolation, zero-key Gateway and suspend/w
       assert.equal(statusWhileSuspended.state, 'suspended');
       assert.equal(statusWhileSuspended.status, 'suspended');
       assert.deepEqual(statusWhileSuspended.enclavePublicKeyJwk, machine.enclavePublicKeyJwk);
-      assert.equal(
-        localProv.getActiveMachineServer(machine.machineId),
-        undefined,
+      await assert.rejects(
+        () => fetch(`${urlBeforeSuspend}/internal/worker/healthz`),
         'status reads must not wake the machine',
       );
 
@@ -227,7 +239,8 @@ describe('Split-plane per-user machine isolation, zero-key Gateway and suspend/w
       const woke = await coordinator.wakeMachine(ownerDid);
       assert.equal(woke.state, 'awake');
       assert.deepEqual(woke.enclavePublicKeyJwk, machine.enclavePublicKeyJwk);
-      assert.ok(localProv.getActiveMachineServer(machine.machineId)?.isListening());
+      assert.ok(woke.internalUrl);
+      assert.equal((await fetch(`${woke.internalUrl}/internal/worker/healthz`)).status, 403);
     } finally {
       await coordinator.close();
       fleetLedger.close();
@@ -250,7 +263,6 @@ describe('Split-plane per-user machine isolation, zero-key Gateway and suspend/w
         volumeId: string;
         ownerDid: string;
         ownerDidHash: string;
-        tier: string;
         gatewayPublicKeyJwk?: unknown;
         lastEnsureBody: Record<string, unknown>;
       }
@@ -273,13 +285,11 @@ describe('Split-plane per-user machine isolation, zero-key Gateway and suspend/w
             volumeId: `cf-r2-${ownerDidHash.slice(0, 16)}`,
             ownerDid,
             ownerDidHash,
-            tier: String(body.tier ?? 'starter'),
             gatewayPublicKeyJwk: body.gatewayPublicKeyJwk,
             lastEnsureBody: structuredClone(body),
           };
           containersByHash.set(ownerDidHash, record);
         } else {
-          record.tier = String(body.tier ?? record.tier);
           if (body.gatewayPublicKeyJwk) record.gatewayPublicKeyJwk = body.gatewayPublicKeyJwk;
           record.lastEnsureBody = structuredClone(body);
         }
@@ -288,9 +298,9 @@ describe('Split-plane per-user machine isolation, zero-key Gateway and suspend/w
           volumeId: record.volumeId,
           region: 'cloudflare',
           state: 'suspended',
-          vcpus: record.tier === 'pro' ? 4 : 2,
-          memoryMb: record.tier === 'pro' ? 4096 : 2048,
-          volumeGb: record.tier === 'pro' ? 30 : 2,
+          vcpus: 2,
+          memoryMb: 2048,
+          volumeGb: 2,
           internalUrl: `http://workers.briand.internal/proxy/${ownerDidHash}`,
         });
       }
@@ -310,7 +320,6 @@ describe('Split-plane per-user machine isolation, zero-key Gateway and suspend/w
       // 1. Initial provision creates exactly 1 container record with zero Gateway secrets
       const first = await provisioner.ensureMachine({
         ownerDid,
-        tier: 'starter',
         gatewayPublicKeyJwk: gatewayKeys.publicKeyJwk,
       });
       assert.equal(ensureCreates, 1);
@@ -325,7 +334,6 @@ describe('Split-plane per-user machine isolation, zero-key Gateway and suspend/w
       // 2. Repeated ensureMachine WITH knownMachineId reuses existing container & snapshot
       const second = await provisioner.ensureMachine({
         ownerDid,
-        tier: 'starter',
         knownMachineId: first.machineId,
         knownVolumeId: first.volumeId,
         gatewayPublicKeyJwk: gatewayKeys.publicKeyJwk,
@@ -337,7 +345,6 @@ describe('Split-plane per-user machine isolation, zero-key Gateway and suspend/w
       // 3. Repeated ensureMachine WITHOUT knownMachineId discovers container by ownerDidHash
       const third = await provisioner.ensureMachine({
         ownerDid,
-        tier: 'starter',
         gatewayPublicKeyJwk: gatewayKeys.publicKeyJwk,
       });
       assert.equal(third.machineId, first.machineId);
@@ -359,15 +366,14 @@ describe('Split-plane per-user machine isolation, zero-key Gateway and suspend/w
     let runtime2: WorkerMachineRuntime | undefined;
     let wrongOwner: WorkerMachineRuntime | undefined;
     try {
-      const keys1 = await ensureSealedMachinePublicKeys(dataDir, ownerDid, 'mach-1');
-      runtime2 = new WorkerMachineRuntime({ ownerDid, machineId: 'mach-2', dataDir, useBwrap: false });
+      const keys1 = await ensureSealedMachinePublicKeys(dataDir, ownerDid);
+      runtime2 = new WorkerMachineRuntime({ ownerDid, machineId: 'mach-2', dataDir });
       assert.deepEqual((await runtime2.getPublicKeys()).enclavePublicKeyJwk, keys1.enclavePublicKeyJwk);
 
       wrongOwner = new WorkerMachineRuntime({
         ownerDid: 'did:example:different-owner',
         machineId: 'mach-2',
         dataDir,
-        useBwrap: false,
       });
       await assert.rejects(wrongOwner.getPublicKeys());
     } finally {

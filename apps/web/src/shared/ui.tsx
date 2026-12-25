@@ -107,28 +107,6 @@ export function useFocusTrap(
   }, [active, autoFocus, containerRef, preventEscapeDefault, restoreFocus, stopEscapePropagation]);
 }
 
-export interface VerificationSymbolItem {
-  id: number | string;
-  emoji: string;
-  label: string;
-}
-
-/** Shared 3-symbol wallet verification grid styled with theme tokens. */
-export function VerificationSymbols({ symbols }: { symbols: readonly VerificationSymbolItem[] }) {
-  return (
-    <ul className="verify-symbols" aria-label="Verification symbols">
-      {symbols.map(symbol => (
-        <li key={symbol.id} className="verify-symbol">
-          <span className="verify-emoji" aria-hidden="true">
-            {symbol.emoji}
-          </span>
-          <span className="verify-label">{symbol.label}</span>
-        </li>
-      ))}
-    </ul>
-  );
-}
-
 /** A stable colour (`hue-0`…`hue-7` in styles.css) for a module or app, so it is recognisable across pages. */
 function hueClass(key: string): string {
   let hash = 0;

@@ -123,52 +123,6 @@ export interface DirectoryModule {
   bundle: ProtocolBundle;
   capture: ModuleCaptureHints;
 }
-export const MAX_DIRECTORY_MODULES = 500;
-export function validateCaptureHints(value: unknown): ModuleCaptureHints | undefined {
-  if (value === undefined) return undefined;
-  if (!value || typeof value !== 'object' || Array.isArray(value)) throw new Error('Capture hints must be an object.');
-  const hints = value as Record<string, unknown>;
-  if (
-    Object.keys(hints).some(
-      key => !['keywords', 'identityFields', 'sensitive', 'sensitiveFields', 'appViews'].includes(key),
-    )
-  )
-    throw new Error('Unsupported capture hint fields.');
-  for (const key of ['keywords', 'sensitiveFields', 'appViews'])
-    if (
-      hints[key] !== undefined &&
-      (!Array.isArray(hints[key]) ||
-        hints[key].length > 60 ||
-        hints[key].some(value => typeof value !== 'string' || !value || value.length > 100))
-    )
-      throw new Error(`Invalid ${key} capture hints.`);
-  if (hints.sensitive !== undefined && typeof hints.sensitive !== 'boolean')
-    throw new Error('The sensitive hint must be a boolean.');
-  if (
-    hints.appViews &&
-    (hints.appViews as string[]).some(view => !['table', 'board', 'timeline', 'chart', 'cards'].includes(view))
-  )
-    throw new Error('Unsupported app view hint.');
-  if (hints.identityFields !== undefined) {
-    if (
-      !hints.identityFields ||
-      typeof hints.identityFields !== 'object' ||
-      Array.isArray(hints.identityFields) ||
-      Object.keys(hints.identityFields).length > 64
-    )
-      throw new Error('Identity fields must map record paths to field names.');
-    for (const [path, fields] of Object.entries(hints.identityFields))
-      if (
-        path.length > 256 ||
-        !Array.isArray(fields) ||
-        !fields.length ||
-        fields.length > 8 ||
-        fields.some(field => typeof field !== 'string' || !/^[a-zA-Z][a-zA-Z0-9_]{0,79}$/.test(field))
-      )
-        throw new Error('Invalid identity field hints.');
-  }
-  return structuredClone(hints) as ModuleCaptureHints;
-}
 
 const catalogByUri = new Map(PROTOCOL_CATALOG.map(bundle => [bundle.definition.module, bundle]));
 
@@ -510,7 +464,7 @@ export function hasSensitiveFields(data: unknown, hints: ModuleCaptureHints): bo
   return visit(data, 0);
 }
 
-export interface ModuleParentRequirement {
+interface ModuleParentRequirement {
   childPath: string;
   parentModule: string;
   parentLabel: string;
@@ -521,7 +475,7 @@ export interface ModuleParentRequirement {
   explanation: string;
 }
 
-export interface ModuleParentSetup {
+interface ModuleParentSetup {
   hasOwnRoot: boolean;
   requirements: ModuleParentRequirement[];
   summary?: string;
@@ -595,7 +549,7 @@ export function moduleParentSetup(
   return { hasOwnRoot, requirements, ...(summary ? { summary } : {}) };
 }
 
-export interface BuiltInChatCollectionEntry {
+interface BuiltInChatCollectionEntry {
   uri: string;
   label: string;
   category: string;

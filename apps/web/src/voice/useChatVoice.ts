@@ -1,21 +1,19 @@
 import { useCallback, useEffect, useMemo, useRef, useState } from 'react';
 import { ApiError, type SpeechTranscriptionResponse } from '../api';
 import { gatewayApi, gatewayFetch } from '../approval-service';
-import { browserBackground } from '../background-client';
 import type { ChatSendFn } from '../chat/types';
 import type { ChatTurnController } from '../chat/useChatTurn';
 import { errorText } from '../error-text';
 import type { WorkspaceSessionController } from '../shell/useWorkspaceSession';
 import type { CapturedVoiceAudio } from '../voice-capture';
-import { useVoiceDictation } from './VoiceDictation';
 import {
-  primeSpeechAudio,
   setStoredVoiceId,
   SpeechPlayer,
   type SpeechPlayerState,
   splitSpeechChunks,
   useStoredVoiceId,
 } from '../voice-speech';
+import { useVoiceDictation } from './VoiceDictation';
 
 interface SavedSelection {
   start: number;
@@ -70,9 +68,6 @@ export function useChatVoice({ session, chat, hasDraftAttachments }: UseChatVoic
   const activeTtsVoiceRef = useRef(activeTtsVoice);
   activeTtsVoiceRef.current = activeTtsVoice;
 
-  const [voiceModeOpen, setVoiceModeOpen] = useState(false);
-  const voiceModeOpenRef = useRef(voiceModeOpen);
-  voiceModeOpenRef.current = voiceModeOpen;
   const [readingMessageId, setReadingMessageId] = useState<string | null>(null);
   const [readingState, setReadingState] = useState<SpeechPlayerState>('idle');
   const readAloudPlayerRef = useRef<SpeechPlayer | null>(null);
@@ -151,7 +146,7 @@ export function useChatVoice({ session, chat, hasDraftAttachments }: UseChatVoic
       const { combined } = composeDictatedDraft(saved, draftRef.current, spokenText);
       setDraft(combined);
       if (combined.trim()) {
-        void sendRef.current(undefined, combined, undefined, undefined, { fromDictation: true });
+        void sendRef.current(undefined, combined, undefined, { fromDictation: true });
       }
     },
     [draftRef, setDraft],
@@ -212,7 +207,7 @@ export function useChatVoice({ session, chat, hasDraftAttachments }: UseChatVoic
     if (readingState === 'idle') return;
     const onKeyDown = (event: KeyboardEvent) => {
       if (event.key !== 'Escape') return;
-      if (voiceModeOpenRef.current || voice.phase !== 'idle' || editingMessageId) return;
+      if (voice.phase !== 'idle' || editingMessageId) return;
       if (document.querySelector('[aria-modal="true"], dialog[open]')) return;
       event.preventDefault();
       stopReadAloudRef.current();
@@ -254,15 +249,6 @@ export function useChatVoice({ session, chat, hasDraftAttachments }: UseChatVoic
     [handleVoiceSynthesize, readingMessageId, readingState, setError, stopReadAloud],
   );
 
-  const openVoiceMode = useCallback(() => {
-    if (voice.phase !== 'idle') voice.cancel();
-    stopReadAloud();
-    primeSpeechAudio();
-    // Pre-warm workspace readiness while the user speaks their first turn
-    void browserBackground.ensureReady().catch(() => {});
-    setVoiceModeOpen(true);
-  }, [stopReadAloud, voice]);
-
   const previewTtsVoice = useCallback(
     (voiceId: string, signal: AbortSignal) => {
       stopReadAloudRef.current();
@@ -274,22 +260,16 @@ export function useChatVoice({ session, chat, hasDraftAttachments }: UseChatVoic
   const resetVoice = useCallback(() => {
     voiceCancelRef.current();
     stopReadAloudRef.current();
-    setVoiceModeOpen(false);
   }, []);
 
   return {
     voice,
     activeTtsVoice,
     selectTtsVoice: setStoredVoiceId,
-    voiceModeOpen,
-    setVoiceModeOpen,
     readingMessageId,
     readingState,
-    handleVoiceTranscribe,
-    handleVoiceSynthesize,
     stopReadAloud,
     toggleReadAloud,
-    openVoiceMode,
     previewTtsVoice,
     resetVoice,
   };

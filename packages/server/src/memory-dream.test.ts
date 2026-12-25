@@ -371,9 +371,6 @@ test('Memory dreaming: purge non-resurrection, MINJA provenance guard, record re
     const overview = await workspace.memoryDream.getOverview(owner);
     assert.equal(overview.journals.length, 1);
     assert.ok(overview.state?.lastTraceId === job.id);
-    const opReceipts =
-      (await dwn.execute({ operation: 'query', module: BRIAND_PROTOCOL_URI, path: 'opReceipt' })).records ?? [];
-    assert.equal(opReceipts.length, 0, 'dream config/state is stored in Gateway SQLite, never DWN opReceipt');
   } finally {
     await env.cleanup();
   }

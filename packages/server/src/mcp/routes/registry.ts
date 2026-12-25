@@ -1,6 +1,3 @@
-import type { ConnectAuthenticationResolver } from '@enbox/connect';
-import type { DidDhtNetworkConfig } from '@enbox/dids';
-import type { EnboxRpc } from '@enbox/dwn-clients';
 import type { BackgroundWorkspace } from '../../background-workspace.js';
 import type { InferenceAuth } from '../../inference-auth.js';
 import type { MemorySemanticIndex } from '../../memory-embeddings.js';
@@ -21,10 +18,6 @@ export interface RemoteMcpRouterOptions {
   safety?: Pick<SafetyChecker, 'check'>;
   semanticIndex?: MemorySemanticIndex;
   walletOrigins?: readonly string[];
-  defaultDwnEndpoints?: readonly string[];
-  didResolver?: ConnectAuthenticationResolver;
-  didDhtNetwork?: DidDhtNetworkConfig;
-  dwnRpcClient?: EnboxRpc;
   enclaveReadExecutor?: EnclaveDelegatedReadExecutor;
   isAllowedOrigin?: (origin: string) => boolean;
   onStateDirty?: () => void;
@@ -33,7 +26,6 @@ export interface RemoteMcpRouterOptions {
 
 export interface ConnectorConnectionBundle {
   mcpUrl: string;
-  baseMcpUrl: string;
   claudeCodeCommand: string;
   codexCommand: string;
   openCodeCommand: string;
@@ -67,10 +59,6 @@ export class RemoteMcpBridgeRegistry {
     private readonly safety?: Pick<SafetyChecker, 'check'>,
     poolOptions?: {
       siteOrigin?: string;
-      defaultDwnEndpoints?: readonly string[];
-      didResolver?: ConnectAuthenticationResolver;
-      didDhtNetwork?: DidDhtNetworkConfig;
-      dwnRpcClient?: EnboxRpc;
       enclaveReadExecutor?: EnclaveDelegatedReadExecutor;
       background?: BackgroundWorkspace;
       semanticIndex?: MemorySemanticIndex;
@@ -106,7 +94,7 @@ export class RemoteMcpBridgeRegistry {
     });
   }
 
-  getStoreForConnector(ownerDid: string, entryId: string): DelegatedConnectorMcpStore {
+  private getStoreForConnector(ownerDid: string, entryId: string): DelegatedConnectorMcpStore {
     let store = this.connectorStores.get(entryId);
     if (!store) {
       store = new DelegatedConnectorMcpStore({

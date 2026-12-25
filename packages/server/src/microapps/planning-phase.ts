@@ -52,7 +52,7 @@ const QUESTIONS_JSON_SHAPE =
   '{proposal:{name,summary,highlights:[...]},questions:[{id,prompt,kind:"single"|"multi"|"text",options?:[{label,detail?,recommended?}],allowCustom?:boolean}]}';
 
 export function buildAppPlanningInstructions(opts: AppPlanningPromptOptions = {}): string {
-  const interactiveMode = opts.interactive ?? 'all';
+  const interactiveMode = opts.interactive ?? false;
   const needsMaps = opts.needsMaps !== false;
   const needsFiles = opts.needsFiles !== false;
   const needsExternalData = opts.needsExternalData !== false;
@@ -60,23 +60,12 @@ export function buildAppPlanningInstructions(opts: AppPlanningPromptOptions = {}
 
   const sections: string[] = [
     `Design a standalone, full-viewport personal web app around a concrete task the user can accomplish with the selected modules. If request is empty, infer the clearest, highest-value task from the module purposes, field shapes, record hierarchy and supported operations, and make a decisive product choice without asking for design preferences. When request is supplied, treat its specific features, constraints and preferences as requirements. Use clarifications to refine them.${isRevision ? ' On revisions (when previousApp is provided), preserve working features and existing dataSources unless asked to remove or replace them, meaningfully integrate any addedModules, drop references to removedModules, and directly resolve any bugs or UX changes described in request.' : ''}`,
+    interactiveMode === true
+      ? `When interactive is true and clarifications is empty: first analyze the selected modules (call app_module_details when helpful to inspect fields and relationships, and consider whether useful public data sources or calculated views would make the app much stronger). Then return ONLY JSON ${QUESTIONS_JSON_SHAPE} with 2 to 4 crisp, high-leverage, domain-specific product questions that elevate what the dapp does (such as preferred primary view/workflow, high-value interactive features or automations/calculations, how multiple selected collections should work together, or optional live public data sources). If a proposal highlight or question suggests an external service or API, state BOTH what that service is used for AND its exact URL/domain. Because questions are presented one at a time, keep each question to one short sentence and each option label and detail ultra-brief so there is never a wall of text. Mark one sensible default recommended:true on "single" questions, keep prompt/options in plain human language with zero protocol URIs or technical jargon, never repeat things already specified in request, and never ask for credentials or secrets. When clarifications is non-empty, the user has already answered your questions: produce the complete final app plan JSON (name, description, design, workflow, dataSources) honoring their choices, and do NOT return a questions array.`
+      : interactiveMode === 'auto'
+        ? `When interactive is "auto" and clarifications is empty: analyze the request (and previousApp when revising). If the request is concrete and actionable (a bug fix, styling/layout tweak, specific filter/sort/chart/view addition, or clear behavior change), skip questions and return ONLY the complete final app plan JSON directly. ONLY if the request is genuinely ambiguous, underspecified (e.g. "make this nicer"), or requires a real product or live-data-source decision, return ONLY JSON ${QUESTIONS_JSON_SHAPE} with 1 to 3 crisp, plain-English questions (marking one sensible recommended default on "single" questions, zero protocol URIs or jargon). When clarifications is non-empty, always return the complete final app plan JSON directly.`
+        : `When interactive is false (not true and not "auto"), NEVER return a questions array or proposal-only object — ALWAYS return the complete final app plan JSON (name, description, design, workflow, dataSources) directly.`,
   ];
-
-  if (interactiveMode === false || interactiveMode === 'all') {
-    sections.push(
-      `When interactive is false (not true and not "auto"), NEVER return a questions array or proposal-only object — ALWAYS return the complete final app plan JSON (name, description, design, workflow, dataSources) directly.`,
-    );
-  }
-  if (interactiveMode === 'auto' || interactiveMode === 'all') {
-    sections.push(
-      `When interactive is "auto" and clarifications is empty: analyze the request (and previousApp when revising). If the request is concrete and actionable (a bug fix, styling/layout tweak, specific filter/sort/chart/view addition, or clear behavior change), skip questions and return ONLY the complete final app plan JSON directly. ONLY if the request is genuinely ambiguous, underspecified (e.g. "make this nicer"), or requires a real product or live-data-source decision, return ONLY JSON ${QUESTIONS_JSON_SHAPE} with 1 to 3 crisp, plain-English questions (marking one sensible recommended default on "single" questions, zero protocol URIs or jargon). When clarifications is non-empty, always return the complete final app plan JSON directly.`,
-    );
-  }
-  if (interactiveMode === true || interactiveMode === 'all') {
-    sections.push(
-      `When interactive is true and clarifications is empty: first analyze the selected modules (call app_module_details when helpful to inspect fields and relationships, and consider whether useful public data sources or calculated views would make the app much stronger). Then return ONLY JSON ${QUESTIONS_JSON_SHAPE} with 2 to 4 crisp, high-leverage, domain-specific product questions that elevate what the dapp does (such as preferred primary view/workflow, high-value interactive features or automations/calculations, how multiple selected collections should work together, or optional live public data sources). If a proposal highlight or question suggests an external service or API, state BOTH what that service is used for AND its exact URL/domain. Because questions are presented one at a time, keep each question to one short sentence and each option label and detail ultra-brief so there is never a wall of text. Mark one sensible default recommended:true on "single" questions, keep prompt/options in plain human language with zero protocol URIs or technical jargon, never repeat things already specified in request, and never ask for credentials or secrets. When clarifications is non-empty, the user has already answered your questions: produce the complete final app plan JSON (name, description, design, workflow, dataSources) honoring their choices, and do NOT return a questions array.`,
-    );
-  }
 
   sections.push(
     `UX & workspace rules: design following user best practices for UX and UI—clarity, scannability, low cognitive load, and strong visual hierarchy with generous whitespace and domain-matched surfaces. Surface the primary task immediately, keep secondary actions and create/edit forms behind progressive disclosure (drawers/modals/panels), handle empty, loading, error, and validation states cleanly, and never leak protocol URIs, schema paths, DIDs, or technical jargon into user-facing copy. Work smoothly both on an empty account (clear onboarding CTA to create a first record when writable) and on populated data (clear primary view plus client-side filtering, grouping, sorting, or calculations). Standalone apps present an app-themed disconnected splash/connect screen before opening the live workspace. Choose one primary task and the fewest interactions needed (at most 3 when request is empty; at most 8 when requested features need them).`,
@@ -131,7 +120,7 @@ function buildPlanningTools(ctx: BuildRuntimeContext, planningModules: readonly 
             },
           },
           execute: async args => {
-            ctx.step('checking_sources');
+            ctx.persistCheckpoint('checking_sources');
             try {
               const result = await ctx.options.dataSources!.probe(
                 String(args.url),
@@ -199,7 +188,7 @@ function buildPlanningTools(ctx: BuildRuntimeContext, planningModules: readonly 
   const wrappedSearchTools = (ctx.options.searchTools?.() ?? []).map(tool => ({
     ...tool,
     execute: (async (...args) => {
-      ctx.step('researching_sources');
+      ctx.persistCheckpoint('researching_sources');
       return tool.execute(...args);
     }) as InferenceTool['execute'],
   }));
@@ -446,7 +435,7 @@ async function probePlannedSources(
 ): Promise<AppDataSource[]> {
   const sources: AppDataSource[] = [];
   for (const source of planned) {
-    ctx.step('checking_sources');
+    ctx.persistCheckpoint('checking_sources');
     const params = Object.fromEntries(
       Object.entries(source.parameters ?? {}).map(([key, binding]) => [key, binding.sample]),
     );
@@ -614,7 +603,7 @@ export async function runPlanningPhase(ctx: BuildRuntimeContext): Promise<void> 
       startMs: Date.now(),
     };
     try {
-      ctx.step(ctx.state.planningFailures ? 'repairing_app_plan' : 'planning_app');
+      ctx.persistCheckpoint(ctx.state.planningFailures ? 'repairing_app_plan' : 'planning_app');
       const planningModules = ctx.selected.map((item, index) =>
         planningModule(
           item,

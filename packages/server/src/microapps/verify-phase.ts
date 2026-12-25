@@ -54,7 +54,7 @@ export function restorePreviousArtifact(
 }
 
 export async function buildAndVerifyArtifact(ctx: BuildRuntimeContext): Promise<AppArtifact> {
-  ctx.step('checking_app');
+  ctx.persistCheckpoint('checking_app');
   const requiredWrites = extractRequiredWrites(ctx.state.workflow);
   const buildPkg = {
     manifest: ctx.state.manifest!,

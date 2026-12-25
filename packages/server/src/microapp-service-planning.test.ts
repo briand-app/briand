@@ -88,7 +88,7 @@ test('generation and repair instructions teach standalone craft, expose normal w
     /progressive disclosure/i,
     /focus-visible/,
     /390×844/,
-    /preview screenshots/i,
+    /headless browser verification/i,
     /\bleaflet\b/,
     /\blucide-react\b/,
     /\bfetch\b/,
@@ -716,26 +716,12 @@ test('interactive planning pauses with structured questions, prevents post-answe
 test('Phase 2 interactive modes ("auto", false, omitted) guard singular questions, prevent loops, and refresh stale fixtureDate', async () => {
   const EVENTS = findModule('events')!.bundle.definition.module;
 
-  // validateAppBuild preserves true, false, 'auto', omitted undefined, revisionAccess modes, and rejects invalid values.
+  // validateAppBuild preserves true, false, 'auto', omitted undefined, and rejects invalid values.
   assert.equal(validateAppBuild({ modules: [EVENTS], interactive: 'auto', request: 'Add filter' }).interactive, 'auto');
   assert.equal(validateAppBuild({ modules: [EVENTS], interactive: true, request: 'Build' }).interactive, true);
   assert.equal(validateAppBuild({ modules: [EVENTS], interactive: false, request: 'Build' }).interactive, false);
   assert.equal(validateAppBuild({ modules: [EVENTS], request: 'Build' }).interactive, undefined);
   assert.throws(() => validateAppBuild({ modules: [EVENTS], interactive: 'sometimes' }), /Invalid app build options/);
-  assert.equal(
-    validateAppBuild({ modules: [EVENTS], appId: 'app-existing123', revisionAccess: 'keep' }).revisionAccess,
-    'keep',
-  );
-  assert.equal(
-    validateAppBuild({ modules: [EVENTS], appId: 'app-existing123', revisionAccess: 'read-only' }).revisionAccess,
-    'read-only',
-  );
-  for (const invalid of ['allow-added', 'automatic', 'full']) {
-    assert.throws(
-      () => validateAppBuild({ modules: [EVENTS], appId: 'app-existing123', revisionAccess: invalid }),
-      /Invalid app revision access option/,
-    );
-  }
 
   const env = await createMicroAppTestEnv({
     prefix: 'phase2-auto',
@@ -1264,7 +1250,14 @@ test('revisions preserve delete-only, read-only parent, and write-only bindings 
     [false, false, true, false, false, true, true, true],
   );
 
-  // 2) End-to-end revision checks across delete-only Keep Current Access, revisionAccess:'keep', and legacy writeModules.
+  const { allowedWrites: roW, allowedDeletes: roD } = resolveBuildAccess(
+    { appId: unitMeta.appId, modules: [uAcc, uHold, uEv], writeModules: [] },
+    unitPrev,
+    unitBundles,
+  );
+  assert.deepEqual([roW.size, roD.size], [0, 0]);
+
+  // 2) End-to-end revision checks across delete-only Keep Current Access (writeModules omitted) and explicit writeModules.
   const EVENTS = findModule('events')!.bundle.definition.module;
   const ACCOUNTS = findModule('financial-accounts')!.bundle.definition.module;
   const HOLDINGS = findModule('investment-holdings')!.bundle.definition.module;
@@ -1401,7 +1394,6 @@ test('revisions preserve delete-only, read-only parent, and write-only bindings 
       {
         appId: seededAppId,
         modules: [ACCOUNTS, HOLDINGS, EVENTS],
-        revisionAccess: 'keep',
         request: 'Refresh typography.',
         interactive: 'auto',
         publish: false,
@@ -1419,7 +1411,7 @@ test('revisions preserve delete-only, read-only parent, and write-only bindings 
     assert.equal(findMod(keepMods, EVENTS)?.mayRequestWrite, false);
     assert.equal(effectiveDelete(findMod(keepMods, EVENTS)), true);
 
-    // (c) Legacy caller omitting revisionAccess with writeModules: [HOLDINGS, PLACES] preserves HOLDINGS write-only and allows write+delete on PLACES.
+    // (c) Explicit writeModules: [HOLDINGS, PLACES] preserves HOLDINGS write-only and allows write+delete on PLACES.
     await seed('reseed-perm-legacy');
     const legacyJob = workspace.submit(
       env.owner,

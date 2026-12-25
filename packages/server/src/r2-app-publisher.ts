@@ -5,6 +5,7 @@ import { appSlugCandidate, isValidAppSlug } from './app-slug.js';
 import { withKeyedLock } from './async-lock.js';
 import { JobExecutionError, JobWaitError } from './background-job-runner.js';
 import type { AppPublication, AppPublisher, CurrentAppDeployment } from './microapps/index.js';
+import { appIdPattern } from './microapps/validation.js';
 import { openSecureSqliteDatabase } from './sqlite.js';
 
 interface R2AppPublisherOptions {
@@ -163,7 +164,7 @@ export class R2AppPublisher implements AppPublisher {
     if (!ownerDid.startsWith('did:') || !requestId || requestId.length > 240) {
       throw new JobExecutionError('INVALID_PUBLICATION', 'Invalid publication request.', false);
     }
-    if (!/^[a-z0-9][a-z0-9-]{8,79}$/.test(artifact.appId)) {
+    if (!appIdPattern.test(artifact.appId)) {
       throw new JobExecutionError('INVALID_PUBLICATION', 'Invalid app ID.', false);
     }
 
@@ -370,7 +371,6 @@ export class R2AppPublisher implements AppPublisher {
         appId: artifact.appId,
         versionId: artifact.versionId,
         artifactDigest: artifact.digest,
-        hostingDigest: artifact.digest,
         publishedAt,
         generation,
         headersText,

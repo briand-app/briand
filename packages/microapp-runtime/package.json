@@ -8,23 +8,12 @@
   "exports": {
     ".": "./src/index.ts",
     "./runtime": "./template/src/runtime.ts",
-    "./runtime.js": "./template/src/runtime.ts",
     "./data-parsers": "./template/src/data-parsers.ts",
-    "./data-parsers.js": "./template/src/data-parsers.ts",
     "./record-normalize": "./template/src/record-normalize.ts",
-    "./record-normalize.js": "./template/src/record-normalize.ts",
     "./runtime-store": "./template/src/runtime-store.ts",
-    "./runtime-store.js": "./template/src/runtime-store.ts",
     "./runtime-modules": "./template/src/runtime-modules.ts",
-    "./runtime-modules.js": "./template/src/runtime-modules.ts",
     "./runtime-collections": "./template/src/runtime-collections.ts",
-    "./runtime-collections.js": "./template/src/runtime-collections.ts",
-    "./app-branding": {
-      "types": "./template/app-branding.d.mts",
-      "default": "./template/app-branding.mjs"
-    },
-    "./demo-application": "./template/src/demo-application.ts",
-    "./demo-application.js": "./template/src/demo-application.ts"
+    "./demo-application": "./template/src/demo-application.ts"
   },
   "dependencies": {
     "@enbox/api": "0.6.103",

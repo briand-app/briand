@@ -6,11 +6,11 @@ import type { RecordsDeleteMessage, RecordsWriteMessage } from '@enbox/dwn-sdk-j
 import type { BackgroundDataOperation } from '@briand/shared/background-data';
 import { classifyNotebookWriteResult } from '@briand/shared/notebook-crdt';
 import { canonicalJson, type ProtocolBundle } from '@briand/shared/record-schema';
+import { runSqliteTx } from '../sqlite.js';
 import { currentWriteGrant, importOwnerDefinitions, readVersion } from './dwn-helpers.js';
 import {
   BackgroundDwnError,
   digest,
-  preparedMessageDelegateDid,
   remoteError,
   type OutboxContext,
   type PreparedWrite,
@@ -45,8 +45,7 @@ export function assertNotForgotten(db: DatabaseSync, op: BackgroundDataOperation
 }
 
 export function forgetOutboxSources(db: DatabaseSync, recordIds: readonly string[], jobIds: readonly string[]): void {
-  db.exec('BEGIN IMMEDIATE');
-  try {
+  runSqliteTx(db, () => {
     for (const id of recordIds) {
       db.prepare('INSERT OR IGNORE INTO background_dwn_forgotten_records(record_id) VALUES(?)').run(id);
     }
@@ -56,11 +55,7 @@ export function forgetOutboxSources(db: DatabaseSync, recordIds: readonly string
     db.exec(
       "UPDATE background_dwn_outbox SET message_json='',encrypted_data=x'',state='forgotten' WHERE record_id IN (SELECT record_id FROM background_dwn_forgotten_records) OR operation_id IN (SELECT operation_id FROM background_dwn_job_operations WHERE job_id IN (SELECT job_id FROM background_dwn_forgotten_jobs));",
     );
-    db.exec('COMMIT');
-  } catch (error) {
-    db.exec('ROLLBACK');
-    throw error;
-  }
+  });
 }
 
 function markOutboxCommitted(db: DatabaseSync, operationId: string): void {
@@ -131,7 +126,7 @@ export async function executeOutboxWrite(
   if (prepared?.state === 'forgotten') {
     throw new BackgroundDwnError('This source was forgotten.', 'SOURCE_FORGOTTEN', 410);
   }
-  if (prepared && (prepared.digest !== hash || (prepared.kind ?? 'write') !== kind)) {
+  if (prepared && (prepared.digest !== hash || prepared.kind !== kind)) {
     throw new BackgroundDwnError(
       (options.kind !== 'delete' && options.conflictMessage) ||
         'This operation key was already used for different data.',
@@ -149,7 +144,7 @@ export async function executeOutboxWrite(
   if (prepared?.state === 'committed') {
     return { recordId: prepared.record_id, dataCid: prepared.data_cid };
   }
-  const preparedDelegate = prepared ? preparedMessageDelegateDid(prepared) : undefined;
+  const preparedDelegate = prepared?.delegate_did || undefined;
   if (
     prepared &&
     prepared.state === 'prepared' &&
@@ -336,13 +331,11 @@ export async function writeBinaryRecord(
     module: string;
     path: string;
     operationId: string;
-    bytes: Buffer;
     dataFormat: string;
     parentContextId?: string;
     messageTimestamp?: string;
     sourceJobId?: string;
-    digest?: string;
-  },
+  } & ({ bytes: Uint8Array; digest?: string } | { buildBytes: () => Promise<Uint8Array> | Uint8Array; digest: string }),
   assertActive: () => void,
 ): Promise<{ recordId: string; dataCid: string }> {
   const hash =
@@ -353,7 +346,9 @@ export async function writeBinaryRecord(
         path: input.path,
         parentContextId: input.parentContextId ?? null,
         dataFormat: input.dataFormat,
-        sha256: createHash('sha256').update(input.bytes).digest('hex'),
+        sha256: createHash('sha256')
+          .update('bytes' in input ? input.bytes : '')
+          .digest('hex'),
       }),
     );
   return executeOutboxWrite(ctx, {
@@ -369,6 +364,7 @@ export async function writeBinaryRecord(
     encryptionErrorMessage: 'The delegate could not prepare an encrypted binary write.',
     assertActive,
     prepare: async delegatedGrant => {
+      const rawBytes = 'buildBytes' in input ? await input.buildBytes() : input.bytes;
       assertActive();
       const draft = await enbox.agent.processDwnRequest({
         author: enbox.connectedDid,
@@ -386,7 +382,7 @@ export async function writeBinaryRecord(
             ? { messageTimestamp: input.messageTimestamp, dateCreated: input.messageTimestamp }
             : {}),
         },
-        dataStream: new Blob([new Uint8Array(input.bytes)], { type: input.dataFormat }),
+        dataStream: new Blob([new Uint8Array(rawBytes)], { type: input.dataFormat }),
       });
       return { draft };
     },

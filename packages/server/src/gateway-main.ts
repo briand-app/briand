@@ -99,7 +99,7 @@ export function resolveGatewayShutdownTimeouts(
   cfg: Pick<GatewayConfig, 'cfWorkersControlUrl' | 'stateSyncUrl'>,
   env: NodeJS.ProcessEnv = process.env,
 ): { drainTimeoutMs: number; idleTimeoutMs: number } {
-  const hasStateSync = Boolean(cfg.stateSyncUrl || env.ENBOX_STATE_SYNC_URL);
+  const hasStateSync = Boolean(cfg.stateSyncUrl);
   const isCloudflareRuntime = Boolean(cfg.cfWorkersControlUrl || hasStateSync);
   const defaultDrainMs = hasStateSync ? 8_000 : 25_000;
   const hasExplicitDrain = typeof env.ENBOX_SHUTDOWN_DRAIN_MS === 'string' && env.ENBOX_SHUTDOWN_DRAIN_MS.trim() !== '';
@@ -237,7 +237,7 @@ export async function startGateway(
   const webFetchTool = () => createWebFetchTool();
   const codeSandbox = cfg.codeSandboxUrl
     ? new RemoteCodeSandboxRunner({ remoteUrl: cfg.codeSandboxUrl, ...(deps.fetch ? { fetch: deps.fetch } : {}) })
-    : new LocalCodeSandboxRunner({ useBwrap: cfg.production ? 'required' : 'auto' });
+    : new LocalCodeSandboxRunner();
   const attachmentAnalyzer = cfg.apiKey
     ? new AttachmentAnalyzer({
         apiKey: cfg.apiKey,
@@ -313,9 +313,11 @@ export async function startGateway(
     beforeMachineWake: accountId => {
       entitlementLedger.assertVmSeatAllowed(accountId);
     },
-    lotsRootDir: cfg.lotsRootDir,
+    ...(!machineProvisioner && cfg.fleetDbPath !== ':memory:'
+      ? { lotsRootDir: resolve(dirname(cfg.fleetDbPath), 'lots') }
+      : {}),
     oauthMasterKey: cfg.oauthMasterKey || undefined,
-    ...(cfg.workerIdleTimeoutSeconds ? { idleTimeoutSeconds: cfg.workerIdleTimeoutSeconds } : {}),
+    ...(cfg.workerIdleTimeoutSeconds ? { idleTimeoutMs: cfg.workerIdleTimeoutSeconds * 1000 } : {}),
     ...(deps.fetch ? { fetchImpl: deps.fetch } : {}),
   });
   const feedbackStore = new FeedbackStore({

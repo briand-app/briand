@@ -169,7 +169,7 @@ describe('EntitlementLedger', () => {
     }
   });
 
-  it('POST /api/entitlements/redeem awaits onStateFlush before responding and GET /api/entitlements omits notes', async () => {
+  it('POST /api/entitlements/redeem awaits onStateFlush before responding and omits operator notes', async () => {
     const pair = await crypto.subtle.generateKey(
       { name: 'RSA-PSS', modulusLength: 2048, publicExponent: new Uint8Array([1, 0, 1]), hash: 'SHA-384' },
       true,
@@ -208,7 +208,7 @@ describe('EntitlementLedger', () => {
     let flushCompleted = false;
     const entitlementLedger = new EntitlementLedger({ path: ':memory:', defaultEnforced: true });
     const started = await createTestAppServer({
-      origin: 'https://briand.pages.dev',
+      origin: 'https://briand.app',
       entitlementLedger,
       blindTokenVerifier: new BriandBlindTokenVerifier({ staticKeys: [jwk] }),
       onStateFlush: async () => {
@@ -221,19 +221,22 @@ describe('EntitlementLedger', () => {
       const browser = started.browser({ mode: 'bearer' });
       await browser.login();
       const { ownerDid } = await browser.getAccount();
+      entitlementLedger.adminAdjustAccount(ownerDid, { llmUsdCents: 100, notes: 'OPERATOR_ONLY_NOTE' });
 
       const redeemRes = await browser.request('/api/entitlements/redeem', { blindTokens: [signedToken] });
       assert.equal(redeemRes.status, 200);
       assert.equal(flushStarted, true);
       assert.equal(flushCompleted, true, 'onStateFlush must finish before /api/entitlements/redeem responds');
-      const redeemBody = (await redeemRes.json()) as { redeemed: { addedLlmMicros: number } };
+      const redeemBody = (await redeemRes.json()) as {
+        redeemed: { addedLlmMicros: number };
+        status: Record<string, unknown>;
+      };
       assert.equal(redeemBody.redeemed.addedLlmMicros, 1_000_000);
+      assert.equal('notes' in redeemBody.status, false);
 
-      // GET /api/entitlements must omit internal operator notes
-      entitlementLedger.adminAdjustAccount(ownerDid, { llmUsdCents: 100, notes: 'OPERATOR_ONLY_NOTE' });
+      // Retired GET /api/entitlements endpoint is removed (clients use /api/account/overview)
       const entRes = await browser.request('/api/entitlements');
-      assert.equal(entRes.status, 200);
-      assert.equal('notes' in ((await entRes.json()) as Record<string, unknown>), false);
+      assert.equal(entRes.status, 404);
     } finally {
       await started.close();
       entitlementLedger.close();

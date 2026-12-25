@@ -14,11 +14,9 @@ export const CONNECT_VERIFICATION_ATTEMPTS = 5;
 export const CIPHER_VERSION_PREFIX = Buffer.from([0x01]);
 export const DEFAULT_TTL_MS = 10 * 60 * 1000;
 export const MAX_TTL_MS = 30 * 60 * 1000;
-export const MAX_COMPACT_RESPONSE_CHARS = 65_536;
+const MAX_COMPACT_RESPONSE_CHARS = 65_536;
 export const CONNECT_TOKEN_RE = /^[A-Za-z0-9_-]{22,128}$/u;
 export const SUPPORTED_DID_METHODS = ['did:dht', 'did:jwk'] as const;
-
-export type WalletConnectMode = 'delegate-read';
 
 export type WalletTransactionStatus =
   | 'awaiting_wallet'
@@ -51,7 +49,6 @@ export interface CanonicalOAuthBinding {
 }
 
 export interface VerifiedWalletSession {
-  mode: WalletConnectMode;
   ownerDid: string;
   providerDid: string;
   authenticatedAt: number;
@@ -78,7 +75,6 @@ export interface WalletTransactionStoreOptions {
 
 export interface EncryptedTransactionPayload {
   transactionId: string;
-  mode: WalletConnectMode;
   audience: string;
   challenge: string;
   authorizeHandle: string;
@@ -86,7 +82,6 @@ export interface EncryptedTransactionPayload {
   requestDigest: string;
   request: ConnectRequest;
   scopeProtocols: string[];
-  expectedOwnerDid?: string;
   oauthBinding?: CanonicalOAuthBinding;
   browserConsentHash?: string;
   secrets?: {

@@ -75,7 +75,6 @@ async function setupConnectorsMock(page: Page) {
       connectors,
       setup: {
         mcpUrl: 'https://api.briand.app/mcp',
-        baseMcpUrl: 'https://api.briand.app/mcp',
         claudeCodeCommand: 'claude mcp add --transport http briand https://api.briand.app/mcp',
         codexCommand: 'codex mcp add briand --url https://api.briand.app/mcp',
         openCodeCommand: 'opencode mcp add briand --url https://api.briand.app/mcp',

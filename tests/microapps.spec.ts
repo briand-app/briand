@@ -105,7 +105,6 @@ test.beforeAll(async () => {
   dir = await mkdtemp(join(tmpdir(), 'briand-microapp-browser-'));
   store = new MicroAppArtifactStore({
     rootDir: join(dir, 'artifacts'),
-    useBwrap: false,
   });
   const nested = pkg(`import React,{useState} from 'react';
     import {useFeature,useStore} from '@enbox/react';

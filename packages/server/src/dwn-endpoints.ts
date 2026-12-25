@@ -1,4 +1,17 @@
 import type { ConnectAuthenticationResolver } from '@enbox/connect';
+import { createDidDhtMethod, DidDht, DidJwk, UniversalResolver, type DidDhtNetworkConfig } from '@enbox/dids';
+
+export function createServerDidResolver(options?: {
+  didResolver?: ConnectAuthenticationResolver;
+  didDhtNetwork?: DidDhtNetworkConfig;
+}): ConnectAuthenticationResolver {
+  return (
+    options?.didResolver ??
+    new UniversalResolver({
+      didResolvers: [options?.didDhtNetwork ? createDidDhtMethod(options.didDhtNetwork) : DidDht, DidJwk],
+    })
+  );
+}
 
 /** Compatibility discovery fallback matching the wallet SDK for identities
  * without service metadata. This is not a provider allowlist. */

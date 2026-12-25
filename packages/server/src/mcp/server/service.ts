@@ -297,16 +297,6 @@ export class MemoryMcpServer {
     return byTail ?? trimmed;
   }
 
-  assertProtocolAllowed(entry: ConnectorRegistrationEntry, protocol: string): void {
-    if (!entry.allowedProtocols.includes(protocol)) {
-      throw new MemoryMcpError(
-        `Connector "${entry.clientId}" is not authorized for protocol "${protocol}".`,
-        403,
-        'FORBIDDEN_PROTOCOL',
-      );
-    }
-  }
-
   buildConnectorProvenance(
     entry: ConnectorRegistrationEntry,
     offlineQuarantined: boolean,

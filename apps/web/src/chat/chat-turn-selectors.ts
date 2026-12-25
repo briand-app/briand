@@ -13,6 +13,7 @@ function projectShownMessages(
   messages: Message[],
   conversationTurns: BackgroundJob[],
   dismissedFailedJobIds: readonly string[],
+  deletedMessageIds: readonly string[],
   selected: string | null,
   busy: boolean,
   failedTurn: FailedTurnState | null,
@@ -25,7 +26,9 @@ function projectShownMessages(
       !reply ||
       typeof reply.id !== 'string' ||
       typeof reply.content !== 'string' ||
-      hasMessage(messages, reply.id, reply.logicalId)
+      hasMessage(messages, reply.id, reply.logicalId) ||
+      deletedMessageIds.includes(reply.id) ||
+      (typeof reply.logicalId === 'string' && deletedMessageIds.includes(reply.logicalId))
     ) {
       return [];
     }
@@ -96,6 +99,7 @@ interface DeriveChatTurnInput {
   pendingConversationId: string | undefined;
   focusedMessageId: string | undefined;
   dismissedFailedJobIds: readonly string[];
+  deletedMessageIds: readonly string[];
   failedTurn: FailedTurnState | null;
 }
 
@@ -112,6 +116,7 @@ export function deriveChatTurnState({
   pendingConversationId,
   focusedMessageId,
   dismissedFailedJobIds,
+  deletedMessageIds,
   failedTurn,
 }: DeriveChatTurnInput) {
   const conversationTurns = jobs.filter(
@@ -137,6 +142,7 @@ export function deriveChatTurnState({
     messages,
     conversationTurns,
     dismissedFailedJobIds,
+    deletedMessageIds,
     selected,
     busy,
     failedTurn,

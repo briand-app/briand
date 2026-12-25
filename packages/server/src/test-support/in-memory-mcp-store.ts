@@ -42,8 +42,8 @@ export class InMemoryMcpStore implements MemoryMcpDataStore {
     return this.profile ? structuredClone(this.profile) : undefined;
   }
 
-  async listMemories(): Promise<MemoryRecord[]> {
-    return structuredClone(this.memories);
+  async listMemoriesWithCoverage(): Promise<{ memories: MemoryRecord[]; complete: boolean }> {
+    return { memories: structuredClone(this.memories), complete: true };
   }
 
   checkIdempotencyBatch(input: {
@@ -66,8 +66,12 @@ export class InMemoryMcpStore implements MemoryMcpDataStore {
     return { conflict: false };
   }
 
-  async listPurgedDigests(): Promise<ReadonlySet<string>> {
-    return new Set(this.purgedDigests);
+  async listPurgedDigestsWithCoverage(): Promise<{
+    digests: ReadonlySet<string>;
+    complete: boolean;
+    dataAuthorized: boolean;
+  }> {
+    return { digests: new Set(this.purgedDigests), complete: true, dataAuthorized: true };
   }
 
   async querySessionsPage(

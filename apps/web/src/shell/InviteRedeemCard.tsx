@@ -15,12 +15,11 @@ import {
   setPendingInviteCode,
   type BlindToken,
   type BriandAllocationMode,
-  type InvitePreview,
   type RedeemInviteResult,
 } from '../mint';
 import { DEFAULT_WALLET_URL } from '../wallet-config';
 import { errorText } from '../shared/ui';
-import { formatBriandPackSummary, redeemBlindTokensOnGateway, verifyMintInviteCode } from './useOnboardingInvite';
+import { formatBriandPackSummary, redeemBlindTokensOnGateway, useInviteCodePreview } from './useOnboardingInvite';
 
 export interface InviteRedeemCardProps {
   ownerDid: string;
@@ -46,12 +45,7 @@ export function InviteRedeemCard({
   onDismissPending,
 }: InviteRedeemCardProps) {
   const activeMintUrl = (mintUrl || DEFAULT_MINT_URL).trim().replace(/\/+$/, '');
-  const [code, setCode] = useState(() => (initialInviteCode ?? getPendingInviteCode() ?? '').trim());
-  const [preview, setPreview] = useState<InvitePreview | null>(null);
-  const [checkedCode, setCheckedCode] = useState('');
-  const [checking, setChecking] = useState(false);
   const [applying, setApplying] = useState(false);
-  const [error, setError] = useState('');
   const [successNote, setSuccessNote] = useState('');
   const [mode, setMode] = useState<BriandAllocationMode>(() => (vmSeatActive ? 'llm_only' : 'starter'));
   const [savedChangeCredits, setSavedChangeCredits] = useState(() => getSavedMintChangeCredits(ownerDid));
@@ -60,11 +54,17 @@ export function InviteRedeemCard({
   const pendingTokensCount = pendingTokens.length;
   const canClearPending = Boolean(clearableBatch && sameTokenBatch(clearableBatch, pendingTokens));
   const inFlightRef = useRef(false);
-  const checkSeqRef = useRef(0);
   const ownerDidRef = useRef(ownerDid);
   ownerDidRef.current = ownerDid;
   const clearableBatchRef = useRef(clearableBatch);
   clearableBatchRef.current = clearableBatch;
+
+  const invite = useInviteCodePreview({
+    initialDraft: (initialInviteCode ?? getPendingInviteCode() ?? '').trim(),
+    mintUrl: activeMintUrl,
+    onDraftChange: () => setSuccessNote(''),
+  });
+  const { setError } = invite;
 
   const syncLocalTokenState = useCallback((did: string) => {
     const nextPending = getPendingBriandTokens(did);
@@ -83,7 +83,7 @@ export function InviteRedeemCard({
     setClearableBatch(null);
     setError('');
     setSuccessNote('');
-  }, [ownerDid, syncLocalTokenState]);
+  }, [ownerDid, syncLocalTokenState, setError]);
 
   useEffect(() => {
     if (!ownerDid || typeof window === 'undefined') return;
@@ -98,50 +98,22 @@ export function InviteRedeemCard({
     };
     window.addEventListener('storage', onStorage);
     return () => window.removeEventListener('storage', onStorage);
-  }, [ownerDid, syncLocalTokenState]);
+  }, [ownerDid, syncLocalTokenState, setError]);
 
   const redeemOnGateway = useCallback(
     (blindTokens: readonly BlindToken[]) => redeemBlindTokensOnGateway(ownerDid, blindTokens),
     [ownerDid],
   );
 
-  const checkCode = useCallback(
-    async (candidate: string) => {
-      const trimmed = candidate.trim();
-      if (!trimmed) {
-        setError('Enter an invite code first.');
-        return;
-      }
-      const seq = ++checkSeqRef.current;
-      setChecking(true);
-      setError('');
-      setSuccessNote('');
-      try {
-        const res = await verifyMintInviteCode(trimmed, { mintUrl: activeMintUrl });
-        if (seq !== checkSeqRef.current) return;
-        if (!res.ok) {
-          setPreview(null);
-          setCheckedCode('');
-          setError(res.error);
-          return;
-        }
-        setPreview(res.preview);
-        setCheckedCode(res.code);
-      } finally {
-        if (seq === checkSeqRef.current) setChecking(false);
-      }
-    },
-    [activeMintUrl],
-  );
-
   useEffect(() => {
     const prefilled = (initialInviteCode ?? getPendingInviteCode() ?? '').trim();
     if (!prefilled) return;
-    setCode(prefilled);
-    void checkCode(prefilled);
-  }, [initialInviteCode, checkCode]);
+    invite.syncDraft(prefilled);
+    setSuccessNote('');
+    void invite.check(prefilled);
+  }, [initialInviteCode, invite.check, invite.syncDraft]);
 
-  const effectivePreviewCredits = preview && preview.valid && checkedCode === code.trim() ? preview.credits : 0;
+  const effectivePreviewCredits = invite.preview?.valid ? invite.preview.credits : 0;
   const totalAvailableCredits = effectivePreviewCredits + savedChangeCredits;
 
   const starterPlan = useMemo(
@@ -160,7 +132,7 @@ export function InviteRedeemCard({
       setError('Finish applying your pending credits above before redeeming another invite.');
       return;
     }
-    const trimmed = code.trim();
+    const trimmed = invite.trimmed;
     if (!trimmed && savedChangeCredits < 4) {
       setError('Enter an invite code first.');
       return;
@@ -175,15 +147,9 @@ export function InviteRedeemCard({
       // If user typed a code without clicking "Check" first, preview it cleanly so
       // invalid/small codes surface clear feedback before exchanging.
       const claimedCode = trimmed;
-      if (trimmed && (!preview || checkedCode !== trimmed)) {
-        const checked = await verifyMintInviteCode(trimmed, { mintUrl: activeMintUrl });
-        if (ownerDidRef.current !== activeOwner) return;
-        if (!checked.ok) {
-          setError(checked.error);
-          return;
-        }
-        setPreview(checked.preview);
-        setCheckedCode(checked.code);
+      if (trimmed && !invite.preview) {
+        const checked = await invite.check(trimmed);
+        if (ownerDidRef.current !== activeOwner || !checked) return;
       }
 
       const selectedMode: BriandAllocationMode =
@@ -207,9 +173,7 @@ export function InviteRedeemCard({
       }
 
       if (claimedCode) {
-        setCode('');
-        setPreview(null);
-        setCheckedCode('');
+        invite.reset('');
         setPendingInviteCode(null);
       }
 
@@ -350,15 +314,9 @@ export function InviteRedeemCard({
           <input
             aria-label="Invite code"
             type="text"
-            value={code}
+            value={invite.draft}
             disabled={applying || pendingTokensCount > 0}
-            onChange={e => {
-              const next = e.target.value;
-              setCode(next);
-              setError('');
-              setSuccessNote('');
-              if (next.trim() !== checkedCode) setPreview(null);
-            }}
+            onChange={e => invite.setDraft(e.target.value)}
             placeholder="ENBOX-XXXX-XXXX"
             autoComplete="off"
             spellCheck={false}
@@ -366,10 +324,13 @@ export function InviteRedeemCard({
           <button
             type="button"
             className="button secondary small"
-            disabled={checking || applying || pendingTokensCount > 0 || !code.trim()}
-            onClick={() => void checkCode(code)}
+            disabled={invite.checking || applying || pendingTokensCount > 0 || !invite.trimmed}
+            onClick={() => {
+              setSuccessNote('');
+              void invite.check();
+            }}
           >
-            {checking ? <LoaderCircle size={13} className="spin" /> : 'Check'}
+            {invite.checking ? <LoaderCircle size={13} className="spin" /> : 'Check'}
           </button>
         </div>
 
@@ -437,10 +398,12 @@ export function InviteRedeemCard({
           <button
             type="submit"
             className="button primary small"
-            disabled={applying || checking || pendingTokensCount > 0 || (!code.trim() && savedChangeCredits < 4)}
+            disabled={
+              applying || invite.checking || pendingTokensCount > 0 || (!invite.trimmed && savedChangeCredits < 4)
+            }
           >
             {applying && <LoaderCircle size={13} className="spin" />}
-            {!code.trim() && savedChangeCredits >= 4
+            {!invite.trimmed && savedChangeCredits >= 4
               ? `Apply saved credits ($${(activePlan.creditsUsed * 0.25).toFixed(2)})`
               : totalAvailableCredits > 0 && totalAvailableCredits < 4
                 ? 'Save credits'
@@ -458,9 +421,9 @@ export function InviteRedeemCard({
           <Check size={14} aria-hidden="true" /> {successNote}
         </p>
       )}
-      {error && (
+      {invite.error && (
         <p className="inline-error" role="alert">
-          {error}
+          {invite.error}
         </p>
       )}
     </div>

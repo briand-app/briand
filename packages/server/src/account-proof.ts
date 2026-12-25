@@ -8,16 +8,15 @@ import {
   type DataEncodedRecordsWriteMessage,
 } from '@enbox/dwn-sdk-js';
 import { serializeAccountGrant } from '@briand/shared/auth-contract';
+import { isRecord as object } from '@briand/shared/record-schema';
 import { WORKSPACE_PROTOCOL_URI } from '@briand/shared/workspace-protocol';
+import { hasOnlyKeys as exact } from './app/types.js';
 
 export class AccountProofError extends Error {
   constructor() {
     super('The signed browser account association could not be verified.');
   }
 }
-const object = (value: unknown): value is Record<string, any> =>
-  !!value && typeof value === 'object' && !Array.isArray(value);
-const exact = (value: Record<string, unknown>, keys: string[]) => Object.keys(value).every(key => keys.includes(key));
 function decode(value: unknown, max: number): Buffer {
   if (typeof value !== 'string' || value.length > max || !/^[A-Za-z0-9_-]+$/.test(value)) throw new AccountProofError();
   const bytes = Buffer.from(value, 'base64url');

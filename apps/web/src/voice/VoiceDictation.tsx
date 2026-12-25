@@ -30,103 +30,44 @@ function formatClock(ms: number): string {
   return `${mins}:${secs.toString().padStart(2, '0')}`;
 }
 
-/** ChatGPT-style scrolling vertical bar/dot live waveform rendered on canvas. */
+const WAVE_BAR_COUNT = 24;
+
+/** Live scrolling bar waveform driven by CSS transforms (adapts automatically to theme tokens). */
 function VoiceWaveform({ levelRef, active }: { levelRef: React.MutableRefObject<number>; active: boolean }) {
-  const canvasRef = useRef<HTMLCanvasElement>(null);
+  const containerRef = useRef<HTMLDivElement>(null);
 
   useEffect(() => {
-    const canvas = canvasRef.current;
-    if (!canvas) return;
-    const ctx = canvas.getContext('2d');
-    if (!ctx) return;
-
-    const reducedMotion =
-      typeof window !== 'undefined' &&
-      typeof window.matchMedia === 'function' &&
-      window.matchMedia('(prefers-reduced-motion: reduce)').matches;
-
-    const readColors = () => {
-      const style = getComputedStyle(canvas);
-      return { barColor: style.color, dotColor: style.getPropertyValue('--voice-dot-color').trim() || style.color };
-    };
-    let colors = readColors();
-    const themeObserver =
-      typeof MutationObserver !== 'undefined'
-        ? new MutationObserver(() => {
-            colors = readColors();
-          })
-        : null;
-    themeObserver?.observe(document.documentElement, { attributes: true, attributeFilter: ['data-theme'] });
-
-    const history: number[] = [];
+    const container = containerRef.current;
+    if (!container) return;
+    const bars = Array.from(container.children) as HTMLElement[];
+    const reducedMotion = window.matchMedia?.('(prefers-reduced-motion: reduce)').matches ?? false;
+    const history = new Array<number>(bars.length).fill(0);
     let rafId = 0;
     let lastSampleAt = 0;
 
-    const draw = (now: number) => {
-      const rect = canvas.getBoundingClientRect();
-      const width = Math.max(60, Math.floor(rect.width));
-      const height = Math.max(24, Math.floor(rect.height));
-      const dpr = Math.min(2, window.devicePixelRatio || 1);
-      if (canvas.width !== Math.floor(width * dpr) || canvas.height !== Math.floor(height * dpr)) {
-        canvas.width = Math.floor(width * dpr);
-        canvas.height = Math.floor(height * dpr);
-      }
-
-      const stepPx = 4;
-      const barWidth = 2;
-      const slots = Math.max(8, Math.floor(width / stepPx));
-
+    const tick = (now: number) => {
       if (active && (lastSampleAt === 0 || now - lastSampleAt >= 55)) {
         lastSampleAt = now;
-        const level = reducedMotion ? 0.25 : levelRef.current;
-        history.push(level);
-        if (history.length > slots) history.splice(0, history.length - slots);
-      }
-
-      ctx.save();
-      ctx.scale(dpr, dpr);
-      ctx.clearRect(0, 0, width, height);
-
-      const { barColor, dotColor } = colors;
-      const midY = height / 2;
-      const maxBarH = height - 6;
-
-      for (let i = 0; i < slots; i++) {
-        const x = i * stepPx + 1;
-        const historyIndex = i - (slots - history.length);
-        if (historyIndex < 0) {
-          // ChatGPT signature faint dotted baseline ahead of the live trace.
-          ctx.fillStyle = dotColor;
-          ctx.beginPath();
-          ctx.arc(x + barWidth / 2, midY, 1, 0, Math.PI * 2);
-          ctx.fill();
-        } else {
-          const sample = history[historyIndex];
-          const barH = Math.max(3, Math.round(3 + sample * (maxBarH - 3)));
-          const y = midY - barH / 2;
-          ctx.fillStyle = barColor;
-          ctx.beginPath();
-          if (typeof ctx.roundRect === 'function') {
-            ctx.roundRect(x, y, barWidth, barH, 1);
-          } else {
-            ctx.rect(x, y, barWidth, barH);
-          }
-          ctx.fill();
+        history.shift();
+        history.push(reducedMotion ? 0.25 : levelRef.current);
+        for (let i = 0; i < bars.length; i++) {
+          bars[i].style.transform = `scaleY(${(0.14 + history[i] * 0.86).toFixed(3)})`;
         }
       }
-
-      ctx.restore();
-      if (active) rafId = requestAnimationFrame(draw);
+      if (active) rafId = requestAnimationFrame(tick);
     };
 
-    rafId = requestAnimationFrame(draw);
-    return () => {
-      cancelAnimationFrame(rafId);
-      themeObserver?.disconnect();
-    };
+    rafId = requestAnimationFrame(tick);
+    return () => cancelAnimationFrame(rafId);
   }, [active, levelRef]);
 
-  return <canvas ref={canvasRef} className="voice-waveform" aria-hidden="true" />;
+  return (
+    <div ref={containerRef} className="voice-waveform" aria-hidden="true">
+      {Array.from({ length: WAVE_BAR_COUNT }, (_, i) => (
+        <span key={i} className="voice-wave-bar" />
+      ))}
+    </div>
+  );
 }
 
 export function useVoiceDictation({

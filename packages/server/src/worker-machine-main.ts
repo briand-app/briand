@@ -2,7 +2,6 @@ import { pathToFileURL } from 'node:url';
 import { restoreEncryptedStateDir, StateSyncScheduler, StateSyncSupersededError } from './cf-state-sync.js';
 import { WorkerMachineRuntime } from './worker-machine-runtime.js';
 import { WorkerMachineServer } from './worker-machine-server.js';
-import type { UseBwrapMode } from './worker-sandbox.js';
 
 function parseGatewayPublicKeyJwk(raw: string | undefined): { kty: 'OKP'; crv: 'Ed25519'; x: string } {
   if (!raw || !raw.trim()) {
@@ -13,15 +12,6 @@ function parseGatewayPublicKeyJwk(raw: string | undefined): { kty: 'OKP'; crv: '
     throw new Error('ENBOX_GATEWAY_PUBLIC_KEY_JWK must be a valid Ed25519 OKP JWK.');
   }
   return { kty: 'OKP', crv: 'Ed25519', x: parsed.x };
-}
-
-function parseUseBwrapEnv(raw: string | undefined): UseBwrapMode | undefined {
-  if (!raw) return undefined;
-  const trimmed = raw.trim().toLowerCase();
-  if (trimmed === 'required') return 'required';
-  if (trimmed === 'auto' || trimmed === 'true') return 'auto';
-  if (trimmed === 'false' || trimmed === '0') return false;
-  return undefined;
 }
 
 export async function startWorkerMachineFromEnv(env: NodeJS.ProcessEnv = process.env): Promise<{
@@ -75,7 +65,6 @@ export async function startWorkerMachineFromEnv(env: NodeJS.ProcessEnv = process
     machineId,
     ownerDid,
     dataDir,
-    useBwrap: parseUseBwrapEnv(env.ENBOX_USE_BWRAP),
     remoteBuilderUrl,
     onPrepareSuspend: async () => {
       if (stateSync) {

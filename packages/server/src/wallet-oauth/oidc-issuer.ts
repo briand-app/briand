@@ -288,7 +288,6 @@ export class OAuthIssuer {
       ownerDid: session.ownerDid,
       clientId: resolvedClient.clientId,
       displayName: resolvedClient.displayName,
-      verifiedOrigin: resolvedClient.verifiedOrigin,
       mode: 'upgrade',
       explicitMemoryScopes,
       allowedProtocols: session.scopeProtocols.length > 0 ? session.scopeProtocols : [BRIAND_PROTOCOL_URI],
@@ -449,7 +448,6 @@ export class OAuthIssuer {
   }
 
   close(): void {
-    this.connectController.close();
     this.walletTransactions.close();
     this.sealer.close();
     this.storage.close();

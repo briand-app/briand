@@ -52,7 +52,7 @@ export class CloudflareContainerProvisioner implements MachineProvisioner {
     method: string,
     path: string,
     bodyStr: string,
-    options?: { ownerDid?: string; tier?: string; gatewayPrivateKey?: CryptoKey },
+    options?: { ownerDid?: string; gatewayPrivateKey?: CryptoKey },
   ): Promise<Record<string, string>> {
     const privKey = options?.gatewayPrivateKey;
     const ownerDid = options?.ownerDid;
@@ -62,7 +62,6 @@ export class CloudflareContainerProvisioner implements MachineProvisioner {
     return signGatewayToMachineHeaders({
       machineId,
       ownerDid,
-      tier: options?.tier,
       method,
       path,
       body: bodyStr,
@@ -72,7 +71,7 @@ export class CloudflareContainerProvisioner implements MachineProvisioner {
   }
 
   async ensureMachine(input: EnsureMachineInput): Promise<ProvisionedMachine> {
-    const ownerDid = (input.ownerDid ?? input.accountId ?? '').trim();
+    const ownerDid = input.ownerDid.trim();
     if (!ownerDid) {
       throw new Error('ensureMachine requires ownerDid.');
     }
@@ -84,7 +83,6 @@ export class CloudflareContainerProvisioner implements MachineProvisioner {
       body: JSON.stringify({
         ownerDid,
         ownerDidHash: ownerHash,
-        tier: input.tier ?? 'standard',
         ...(input.knownMachineId ? { knownMachineId: input.knownMachineId } : {}),
         ...(input.knownVolumeId ? { knownVolumeId: input.knownVolumeId } : {}),
         ...(input.gatewayPublicKeyJwk ? { gatewayPublicKeyJwk: input.gatewayPublicKeyJwk } : {}),
@@ -123,7 +121,6 @@ export class CloudflareContainerProvisioner implements MachineProvisioner {
       body: JSON.stringify({
         ...(options?.ownerDid ? { ownerDid: options.ownerDid } : {}),
         ...(ownerHash ? { ownerDidHash: ownerHash } : {}),
-        ...(options?.tier ? { tier: options.tier } : {}),
         ...(options?.gatewayPublicKeyJwk ? { gatewayPublicKeyJwk: options.gatewayPublicKeyJwk } : {}),
       }),
       signal: AbortSignal.timeout(Math.min(60_000, this.wakeTimeoutMs)),

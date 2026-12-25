@@ -182,7 +182,7 @@ describe('account overview & Any-DWN storage inspection', () => {
     try {
       const browser = started.browser();
       const { ownerDid } = await browser.getAccount();
-      fleetLedger.ensureMachine(ownerDid, { machineId: 'vm-1', volumeId: 'vol-1', region: 'wnam', tier: 'starter' });
+      fleetLedger.ensureMachine(ownerDid, { machineId: 'vm-1', volumeId: 'vol-1', region: 'wnam' });
 
       assert.equal((await browser.request('/api/account/overview')).status, 401);
       await browser.login();

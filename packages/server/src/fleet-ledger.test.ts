@@ -4,6 +4,7 @@ import { createHash } from 'node:crypto';
 import { mkdtempSync, rmSync } from 'node:fs';
 import { tmpdir } from 'node:os';
 import { join } from 'node:path';
+import { DatabaseSync } from 'node:sqlite';
 import { DidDht } from '@enbox/dids';
 import { WORKSPACE_PROTOCOL_URI } from '@briand/shared/workspace-protocol';
 import { syntheticAccountGrant } from '@briand/shared/synthetic-account';
@@ -35,7 +36,6 @@ describe('Workload Account Proofs and Machine Ledger', () => {
     const accountId = 'did:dht:owner-fleet-1';
 
     const machine = ledger.ensureMachine(accountId);
-    assert.equal(machine.tier, 'standard');
     assert.equal(machine.status, 'suspended');
 
     ledger.markMachineAwake(accountId);
@@ -112,7 +112,13 @@ describe('Workload Account Proofs and Machine Ledger', () => {
         const created = await loadOrCreateGatewaySigningKey(ledger, master);
         const reloaded = await loadOrCreateGatewaySigningKey(ledger, master);
         assert.deepEqual(reloaded.publicKeyJwk, created.publicKeyJwk);
-        assert.ok(!ledger.dumpAllSerializedContent().includes('"d":'), 'no plaintext private key at rest');
+        const ro = new DatabaseSync(keysPath, { readOnly: true });
+        try {
+          const dumped = JSON.stringify(ro.prepare('SELECT * FROM fleet_gateway_keys').all());
+          assert.ok(!dumped.includes('"d":'), 'no plaintext private key at rest');
+        } finally {
+          ro.close();
+        }
         await assert.rejects(() =>
           loadOrCreateGatewaySigningKey(ledger, Buffer.from('wrong-master-key-0123456789abcdef')),
         );

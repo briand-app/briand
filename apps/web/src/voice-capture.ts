@@ -2,7 +2,6 @@ export type SpeechAudioFormat = 'wav' | 'webm' | 'mp4' | 'm4a' | 'ogg' | 'mp3';
 
 export const MAX_VOICE_DURATION_MS = 120_000;
 const MAX_VOICE_BYTES = 6 * 1024 * 1024;
-const TARGET_SAMPLE_RATE = 16_000;
 const MIN_DURATION_MS = 250;
 const SILENCE_PEAK_THRESHOLD = 0.0025;
 const STOP_RECORDER_TIMEOUT_MS = 2_500;
@@ -50,7 +49,7 @@ export function isVoiceCaptureSupported(): boolean {
   return typeof navigator.mediaDevices?.getUserMedia === 'function' && typeof MediaRecorder !== 'undefined';
 }
 
-export function bytesToBase64(bytes: Uint8Array): string {
+function bytesToBase64(bytes: Uint8Array): string {
   const chunks: string[] = [];
   const step = 0x8000;
   for (let offset = 0; offset < bytes.length; offset += step) {
@@ -58,37 +57,6 @@ export function bytesToBase64(bytes: Uint8Array): string {
     chunks.push(String.fromCharCode(...slice));
   }
   return btoa(chunks.join(''));
-}
-
-export function encodeMonoWav16k(samples: Float32Array, sampleRate = TARGET_SAMPLE_RATE): Uint8Array {
-  const dataBytes = samples.length * 2;
-  const buffer = new ArrayBuffer(44 + dataBytes);
-  const view = new DataView(buffer);
-  const writeAscii = (offset: number, text: string) => {
-    for (let i = 0; i < text.length; i++) view.setUint8(offset + i, text.charCodeAt(i));
-  };
-
-  writeAscii(0, 'RIFF');
-  view.setUint32(4, 36 + dataBytes, true);
-  writeAscii(8, 'WAVE');
-  writeAscii(12, 'fmt ');
-  view.setUint32(16, 16, true); // PCM chunk size
-  view.setUint16(20, 1, true); // PCM format
-  view.setUint16(22, 1, true); // mono
-  view.setUint32(24, sampleRate, true);
-  view.setUint32(28, sampleRate * 2, true); // byte rate
-  view.setUint16(32, 2, true); // block align
-  view.setUint16(34, 16, true); // bits per sample
-  writeAscii(36, 'data');
-  view.setUint32(40, dataBytes, true);
-
-  let offset = 44;
-  for (let i = 0; i < samples.length; i++) {
-    const clamped = Math.max(-1, Math.min(1, samples[i]));
-    view.setInt16(offset, clamped < 0 ? Math.round(clamped * 0x8000) : Math.round(clamped * 0x7fff), true);
-    offset += 2;
-  }
-  return new Uint8Array(buffer);
 }
 
 function detectFormatFromBytes(bytes: Uint8Array, fallback: SpeechAudioFormat): SpeechAudioFormat {
@@ -106,7 +74,7 @@ function detectFormatFromBytes(bytes: Uint8Array, fallback: SpeechAudioFormat): 
   return fallback;
 }
 
-export function formatFromMimeType(mimeType: string): SpeechAudioFormat {
+function formatFromMimeType(mimeType: string): SpeechAudioFormat {
   const lower = mimeType.toLowerCase();
   if (lower.includes('wav')) return 'wav';
   if (lower.includes('mp4') || lower.includes('m4a') || lower.includes('aac')) return 'mp4';
@@ -115,7 +83,7 @@ export function formatFromMimeType(mimeType: string): SpeechAudioFormat {
   return 'webm';
 }
 
-export function chooseRecorderMimeType(): string | undefined {
+function chooseRecorderMimeType(): string | undefined {
   if (typeof MediaRecorder === 'undefined' || typeof MediaRecorder.isTypeSupported !== 'function') {
     return undefined;
   }
@@ -129,113 +97,22 @@ export function chooseRecorderMimeType(): string | undefined {
   });
 }
 
-function mixToMono(audioBuffer: AudioBuffer): Float32Array {
-  const channels = audioBuffer.numberOfChannels;
-  const length = audioBuffer.length;
-  if (channels <= 1) return audioBuffer.getChannelData(0);
-  const mixed = new Float32Array(length);
-  for (let ch = 0; ch < channels; ch++) {
-    const data = audioBuffer.getChannelData(ch);
-    for (let i = 0; i < length; i++) mixed[i] += data[i] / channels;
-  }
-  return mixed;
-}
-
-function peakAmplitude(samples: Float32Array): number {
-  let peak = 0;
-  for (let i = 0; i < samples.length; i++) {
-    const abs = Math.abs(samples[i]);
-    if (abs > peak) peak = abs;
-  }
-  return peak;
-}
-
-async function resampleTo16kMono(audioBuffer: AudioBuffer): Promise<Float32Array> {
-  if (audioBuffer.sampleRate === TARGET_SAMPLE_RATE && audioBuffer.numberOfChannels === 1) {
-    return audioBuffer.getChannelData(0);
-  }
-  const OfflineCtor =
-    typeof OfflineAudioContext !== 'undefined'
-      ? OfflineAudioContext
-      : (window as unknown as { webkitOfflineAudioContext?: typeof OfflineAudioContext }).webkitOfflineAudioContext;
-  if (OfflineCtor) {
-    try {
-      const targetFrames = Math.max(1, Math.ceil(audioBuffer.duration * TARGET_SAMPLE_RATE));
-      const offline = new OfflineCtor(1, targetFrames, TARGET_SAMPLE_RATE);
-      const source = offline.createBufferSource();
-      source.buffer = audioBuffer;
-      source.connect(offline.destination);
-      source.start(0);
-      const rendered = await offline.startRendering();
-      return rendered.getChannelData(0);
-    } catch {
-      // Fall back to deterministic anti-aliased resampling below.
-    }
-  }
-  const mono = mixToMono(audioBuffer);
-  const ratio = audioBuffer.sampleRate / TARGET_SAMPLE_RATE;
-  const outLen = Math.max(1, Math.round(mono.length / ratio));
-  const out = new Float32Array(outLen);
-  for (let i = 0; i < outLen; i++) {
-    const pos = i * ratio;
-    const idx = Math.floor(pos);
-    const frac = pos - idx;
-    const a = mono[idx] ?? 0;
-    const b = mono[Math.min(idx + 1, mono.length - 1)] ?? a;
-    out[i] = a + (b - a) * frac;
-  }
-  return out;
-}
-
 export function getAudioContextConstructor(): typeof AudioContext | undefined {
   if (typeof window === 'undefined') return undefined;
   return window.AudioContext ?? (window as unknown as { webkitAudioContext?: typeof AudioContext }).webkitAudioContext;
 }
 
-export async function normalizeAudioBlob(
+async function encodeCapturedBlob(
   blob: Blob,
   fallbackFormat: SpeechAudioFormat,
   elapsedMs: number,
   analyserPeak: number,
   sawAnalyserFrames: boolean,
 ): Promise<CapturedVoiceAudio> {
-  const rawBuffer = await blob.arrayBuffer();
-  const rawBytes = new Uint8Array(rawBuffer);
+  const rawBytes = new Uint8Array(await blob.arrayBuffer());
   if (!rawBytes.byteLength) {
     throw new VoiceCaptureError('empty-audio', 'No speech was detected. Try speaking again.');
   }
-
-  const AudioCtx = getAudioContextConstructor();
-  if (AudioCtx) {
-    const decodeCtx = new AudioCtx();
-    try {
-      const decoded = await decodeCtx.decodeAudioData(rawBuffer.slice(0));
-      const durationMs = Math.max(elapsedMs, Math.round(decoded.duration * 1000));
-      if (durationMs < MIN_DURATION_MS) {
-        throw new VoiceCaptureError('empty-audio', 'Recording was too short. Hold or speak a little longer.');
-      }
-      const mono = await resampleTo16kMono(decoded);
-      const decodedPeak = peakAmplitude(mono);
-      if (decodedPeak < SILENCE_PEAK_THRESHOLD && (!sawAnalyserFrames || analyserPeak < SILENCE_PEAK_THRESHOLD)) {
-        throw new VoiceCaptureError('empty-audio', 'No speech was detected. Check your microphone and try again.');
-      }
-      const wavBytes = encodeMonoWav16k(mono, TARGET_SAMPLE_RATE);
-      if (wavBytes.byteLength <= MAX_VOICE_BYTES) {
-        return {
-          audio: bytesToBase64(wavBytes),
-          format: 'wav',
-          durationMs,
-          bytes: wavBytes.byteLength,
-        };
-      }
-    } catch (error) {
-      if (error instanceof VoiceCaptureError) throw error;
-      // Fall through to raw encoded container if browser could not decode its own blob.
-    } finally {
-      void decodeCtx.close().catch(() => {});
-    }
-  }
-
   if (elapsedMs < MIN_DURATION_MS && rawBytes.byteLength < 512) {
     throw new VoiceCaptureError('empty-audio', 'Recording was too short. Try speaking again.');
   }
@@ -245,10 +122,9 @@ export async function normalizeAudioBlob(
   if (rawBytes.byteLength > MAX_VOICE_BYTES) {
     throw new VoiceCaptureError('too-large', 'That recording is too long. Keep dictations under 2 minutes.');
   }
-  const detected = detectFormatFromBytes(rawBytes, fallbackFormat);
   return {
     audio: bytesToBase64(rawBytes),
-    format: detected,
+    format: detectFormatFromBytes(rawBytes, fallbackFormat),
     durationMs: Math.max(elapsedMs, MIN_DURATION_MS),
     bytes: rawBytes.byteLength,
   };
@@ -280,23 +156,19 @@ interface MicMonitorFrame {
   rms: number;
   visualLevel: number;
   speechBandActive: boolean;
-  ctxRunning: boolean;
 }
 
 interface MicMonitorHandle {
   readonly stream: MediaStream;
   sawAnalyserFrames: () => boolean;
-  resumeMeter: () => void;
   dispose: () => void;
 }
 
-/** Shared microphone capture + Web Audio RMS/speech-band analyser
- * used by both dictation (`startVoiceCapture`) and Voice Mode (`startVoiceMonitor`). */
-export async function createMicMonitor(options: {
+/** Microphone capture + Web Audio RMS/speech-band analyser for voice dictation. */
+async function createMicMonitor(options: {
   unsupportedMessage: string;
   onFrame: (frame: MicMonitorFrame) => void;
   onTrackEnded?: () => void;
-  isMuted?: () => boolean;
 }): Promise<MicMonitorHandle> {
   if (!isVoiceCaptureSupported()) {
     throw new VoiceCaptureError('unsupported', options.unsupportedMessage);
@@ -380,9 +252,8 @@ export async function createMicMonitor(options: {
           }
         }
 
-        const effectiveRms = options.isMuted?.() ? 0 : rms;
-        const visualLevel = Math.min(1, Math.pow(Math.min(1, effectiveRms * 4.5), 0.72));
-        options.onFrame({ now, rms: effectiveRms, visualLevel, speechBandActive, ctxRunning });
+        const visualLevel = Math.min(1, Math.pow(Math.min(1, rms * 4.5), 0.72));
+        options.onFrame({ now, rms, visualLevel, speechBandActive });
         rafId = requestAnimationFrame(tick);
       };
       rafId = requestAnimationFrame(tick);
@@ -394,11 +265,6 @@ export async function createMicMonitor(options: {
   return {
     stream,
     sawAnalyserFrames: () => sawAnalyserFrames,
-    resumeMeter() {
-      if (!disposed && meterCtx && (meterCtx.state as string) !== 'running') {
-        void meterCtx.resume?.().catch(() => {});
-      }
-    },
     dispose() {
       if (disposed) return;
       disposed = true;
@@ -421,8 +287,8 @@ export async function createMicMonitor(options: {
   };
 }
 
-/** Stops an active MediaRecorder and resolves its concatenated Blob, with optional timeout safety. */
-export function stopRecorderToBlob(
+/** Stops an active MediaRecorder and resolves its concatenated Blob, with timeout safety. */
+function stopRecorderToBlob(
   recorder: MediaRecorder,
   chunks: Blob[],
   fallbackMime: string | undefined,
@@ -458,11 +324,10 @@ export function stopRecorderToBlob(
   });
 }
 
-/** Shared adaptive dual-threshold hysteresis VAD tracker for dictation and Voice Mode. */
-export class HysteresisVad {
-  noiseFloor = 0.005;
-  speechDetected = false;
-  speechFrame = false;
+/** Adaptive dual-threshold hysteresis VAD tracker for dictation silence auto-submit. */
+class HysteresisVad {
+  private noiseFloor = 0.005;
+  private speechDetected = false;
   private candidateSince = 0;
   private startedAt = 0;
   private lastVoiceAt = 0;
@@ -471,29 +336,17 @@ export class HysteresisVad {
     private readonly onsetHoldMs: number,
     private readonly minSpeechMs: number,
     private readonly silenceHangoverMs: number,
-    private readonly maxTurnMs?: number,
   ) {}
 
-  resetSpeech() {
-    this.candidateSince = this.startedAt = this.lastVoiceAt = 0;
-    this.speechDetected = this.speechFrame = false;
-  }
-
-  clearCandidate() {
-    this.candidateSince = 0;
-  }
-
-  update(now: number, rms: number, speechBandActive: boolean, detectSpeech = true) {
+  update(now: number, rms: number, speechBandActive: boolean) {
     const onset = rms >= Math.max(0.012, this.noiseFloor * 2.5) && speechBandActive;
     const sustain = rms >= Math.max(0.007, this.noiseFloor * 1.7);
-    this.speechFrame = this.speechDetected ? sustain : onset;
     if (!this.speechDetected) {
       if (!onset) {
         this.noiseFloor = this.noiseFloor * 0.97 + Math.min(0.025, rms) * 0.03;
         this.candidateSince = 0;
         return 'idle' as const;
       }
-      if (!detectSpeech) return 'none' as const;
       if (!this.candidateSince) this.candidateSince = now;
       else if (now - this.candidateSince >= this.onsetHoldMs) {
         this.speechDetected = true;
@@ -503,13 +356,8 @@ export class HysteresisVad {
       }
       return 'none' as const;
     }
-    if (!detectSpeech) return 'none' as const;
     if (sustain) this.lastVoiceAt = now;
-    const spoken = now - this.startedAt;
-    if (
-      (spoken >= this.minSpeechMs && now - this.lastVoiceAt >= this.silenceHangoverMs) ||
-      (this.maxTurnMs !== undefined && spoken >= this.maxTurnMs)
-    ) {
+    if (now - this.startedAt >= this.minSpeechMs && now - this.lastVoiceAt >= this.silenceHangoverMs) {
       return 'commit' as const;
     }
     return 'speech' as const;
@@ -535,8 +383,7 @@ export async function startVoiceCapture(options: StartVoiceCaptureOptions = {}):
       if (rms > peakRms) peakRms = rms;
       options.onLevel?.(visualLevel);
       if (stopped || cancelled || pauseTriggered) return;
-      const event = vad.update(now, rms, speechBandActive);
-      if (event === 'commit' && options.onSilencePause) {
+      if (vad.update(now, rms, speechBandActive) === 'commit' && options.onSilencePause) {
         pauseTriggered = true;
         options.onSilencePause();
       }
@@ -597,7 +444,7 @@ export async function startVoiceCapture(options: StartVoiceCaptureOptions = {}):
         const hadFrames = mic.sawAnalyserFrames();
         cleanup();
         const fallbackFormat = formatFromMimeType(blob.type || recorder.mimeType || chosenMime || '');
-        return normalizeAudioBlob(blob, fallbackFormat, elapsedMs, peakRms, hadFrames);
+        return encodeCapturedBlob(blob, fallbackFormat, elapsedMs, peakRms, hadFrames);
       },
       err => {
         cleanup();

@@ -13,10 +13,6 @@ export function mountRemoteMcpAndOAuthRoutes(
   const { auth, oauthIssuer, safety } = options;
   const registry = new RemoteMcpBridgeRegistry(oauthIssuer, safety, {
     siteOrigin: options.siteOrigin,
-    defaultDwnEndpoints: options.defaultDwnEndpoints,
-    didResolver: options.didResolver,
-    didDhtNetwork: options.didDhtNetwork,
-    dwnRpcClient: options.dwnRpcClient,
     enclaveReadExecutor: options.enclaveReadExecutor,
     background: options.background,
     semanticIndex: options.semanticIndex,

@@ -547,7 +547,7 @@ test('P2 wallet-oauth: verify coalescing, /wallet/connect limits, retired /enrol
   try {
     // 1. Concurrent verify coalescing
     const wt = srv.issuer.walletTransactions;
-    const tx = await wt.beginConnectTransaction({ mode: 'delegate-read', transportBaseUrl: srv.baseUrl });
+    const tx = await wt.beginConnectTransaction({ transportBaseUrl: srv.baseUrl });
     await approveWalletConnectRelay(tx.connectUri, wallet.harness, wallet.ownerDid);
     const runVerify = () => wt.verifyWalletCallbackOnce({ transactionId: tx.transactionId });
     const p1 = runVerify();
@@ -700,7 +700,6 @@ test('P2 wallet-oauth: verify coalescing, /wallet/connect limits, retired /enrol
       /No active seat/,
     );
     assert.equal(atomicCtrl.getConnectorByClient('did:jwk:atomic-owner', 'claude-code'), undefined);
-    atomicCtrl.close();
     atomicDb.close();
   } finally {
     await srv.close();

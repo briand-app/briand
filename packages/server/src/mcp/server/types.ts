@@ -15,8 +15,6 @@ import type { MemorySemanticIndex } from '../../memory-embeddings.js';
 import type { SafetyChecker } from '../../safety-classifier.js';
 import type { MemoryMcpServer } from './service.js';
 
-export { scrubSecretFields } from '@briand/shared/memory';
-
 export interface McpModuleRecord {
   id: string;
   protocol: string;
@@ -43,7 +41,7 @@ export interface McpSessionRecord {
   title: string;
   summary: string;
   updatedAt: string;
-  source?: 'claude' | 'chatgpt' | 'mcp' | 'enbox';
+  source?: 'claude' | 'chatgpt' | 'mcp';
   externalId?: string;
   messages?: McpSessionMessage[];
 }
@@ -114,8 +112,7 @@ export function computeSearchHandle(
 }
 
 export interface MemoryMcpDataStore {
-  listMemories(): Promise<MemoryRecord[]>;
-  listMemoriesWithCoverage?(): Promise<{ memories: MemoryRecord[]; complete: boolean }>;
+  listMemoriesWithCoverage(): Promise<{ memories: MemoryRecord[]; complete: boolean }>;
   checkIdempotencyBatch?(input: {
     actorSpiffeId: string;
     grantGeneration: number;
@@ -125,7 +122,6 @@ export interface MemoryMcpDataStore {
     reserve?: boolean;
     result?: Record<string, unknown>;
   }): { conflict: boolean; existingResult?: Record<string, unknown> };
-  listPurgedDigests?(): Promise<ReadonlySet<string>>;
   listPurgedDigestsWithCoverage?(): Promise<{
     digests: ReadonlySet<string>;
     complete: boolean;

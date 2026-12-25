@@ -242,27 +242,9 @@ export function mountAccountAndOnboardingRoutes(
     onStateFlush,
   } = deps;
 
-  // Explicit transition responses: no compatibility handler may resurrect DWN
-  // access or accept another server delegation after the inference-only release.
-  app.get('/api/entitlements', (req, res) => {
-    const accountId = auth.account(req);
-    if (!accountId) throw new TurnError(401, 'Wallet sign-in is required.');
-    if (!entitlementLedger) throw new TurnError(503, 'Entitlements are not configured on this server.');
-    const spent = usageLedger?.accountSpentMicros(accountId) ?? 0;
-    const { notes: _notes, ...publicStatus } = entitlementLedger.getAccountStatus(accountId, spent, true);
-    res.json(publicStatus);
-  });
-
   app.get('/api/account/overview', async (req, res) => {
     const accountId = auth.account(req);
     if (!accountId) throw new TurnError(401, 'Wallet sign-in is required.');
-    const walletOrigin = (() => {
-      try {
-        return walletConnectUrl ? new URL(walletConnectUrl).origin : 'https://wallet.enbox.id';
-      } catch {
-        return 'https://wallet.enbox.id';
-      }
-    })();
     const overview = await buildAccountOverview({
       accountId,
       entitlementLedger,
@@ -270,7 +252,7 @@ export function mountAccountAndOnboardingRoutes(
       coordinator,
       provider,
       mintUrl: mintUrl ?? blindTokenVerifier?.mintUrl ?? 'https://mint.enbox.id',
-      walletUrl: walletOrigin,
+      walletUrl: walletConnectUrl,
       dwnEastUrl,
       dwnWestUrl,
       dwnEastAdminToken,

@@ -129,18 +129,9 @@ export type ObservedCollectionStore<Item> = ObservedStore<RecordViewState<Item>>
   loadMore(): Promise<void>;
 };
 
-export interface GuardedModuleStore {
-  collection<Path extends string, T = Record<string, any>>(
-    path: Path,
-    options?: AppCollectionOptions,
-  ): Path extends `${string}/${string}` ? StoreCollectionFamily<T> : StoreCollection<T>;
-}
-
 export interface AppStoreApi {
   readonly manifest: AppManifest;
   readonly demo: boolean;
-  /** Resolve a permission-guarded module handle exposing `.collection(path)` for a declared module URI. */
-  module(moduleUri: string): GuardedModuleStore;
   /**
    * Resolve a reactive StoreCollection (for root paths) or StoreCollectionFamily (for nested paths;
    * call `.within(parentContextId)` to get a StoreCollection). Pass the resulting collection to
@@ -189,15 +180,17 @@ export const EMPTY_COLLECTION_STATE: StoreCollectionState<never> = Object.freeze
   isLoadingMore: false as const,
 });
 
-/** Extract direct parentContextId from any materialized record handle. */
+/** Extract direct parentContextId from a contextId string or materialized record handle. */
 export function recordParentContextId(
-  item: { record?: { contextId?: string; parentId?: string }; contextId?: string; parentId?: string } | undefined,
+  item:
+    | string
+    | { record?: { contextId?: string; parentId?: string }; contextId?: string; parentId?: string }
+    | undefined,
 ): string | undefined {
-  if (!item) return undefined;
-  const rec = item.record ?? item;
-  if (!rec.parentId || !rec.contextId) return undefined;
-  const idx = rec.contextId.lastIndexOf('/');
-  return idx > 0 ? rec.contextId.slice(0, idx) : undefined;
+  const ctx = typeof item === 'string' ? item : (item?.record?.contextId ?? item?.contextId);
+  if (typeof ctx !== 'string') return undefined;
+  const idx = ctx.lastIndexOf('/');
+  return idx > 0 ? ctx.slice(0, idx) : undefined;
 }
 
 export function externalHostsOf(manifest: AppManifest): string[] {

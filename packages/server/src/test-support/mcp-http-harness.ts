@@ -17,10 +17,7 @@ import {
 } from '@briand/shared/capability-contract';
 import type { MemoryRecord } from '@briand/shared/memory';
 import type { McpConnectedProfile } from '@briand/shared/profile-identity';
-import { PROTOCOL_CATALOG } from '@briand/shared/protocol-catalog';
-import { syntheticAccountProof } from '@briand/shared/synthetic-account';
-import { internalWorkspaceBundle, WORKSPACE_PROTOCOL_URI } from '@briand/shared/workspace-protocol';
-import { DwnPermissionGrant, EnboxUserAgent, executeConnectApproval } from '@enbox/agent';
+import { EnboxUserAgent, executeConnectApproval } from '@enbox/agent';
 import { PlatformAgentTestHarness } from '@enbox/agent/test';
 import { Enbox } from '@enbox/api';
 import {
@@ -34,7 +31,7 @@ import { X25519 } from '@enbox/crypto';
 import { ProfileModule } from '@enbox/modules';
 import type { Express } from 'express';
 import { createApp, type AppOptions } from '../app.js';
-import { BackgroundDwnStore } from '../background-dwn-store.js';
+import type { BackgroundDwnStore } from '../background-dwn-store.js';
 import { BackgroundJobRunner } from '../background-job-runner.js';
 import { BackgroundJobLedger } from '../background-jobs.js';
 import { BackgroundWorkspace, type BackgroundWorkspaceOptions } from '../background-workspace.js';
@@ -51,17 +48,20 @@ import {
 } from '../mcp/stores/index.js';
 import type { MemorySemanticIndex } from '../memory-embeddings.js';
 import { SAFETY_POLICY_VERSION, type SafetyChecker } from '../safety-classifier.js';
-import { DEFAULT_OAUTH_SCOPES } from '../wallet-oauth/connect-controller.js';
+import { OAUTH_ADVERTISED_SCOPES } from '../wallet-oauth/connect-controller.js';
 import { mintTokenPair } from '../wallet-oauth/issuer/token-grants.js';
 import type { OAuthIssuerOptions, TokenResponse } from '../wallet-oauth/issuer/types.js';
 import type { OAuthIssuer } from '../wallet-oauth/oidc-issuer.js';
 import { OAuthIssuer as OAuthIssuerClass } from '../wallet-oauth/oidc-issuer.js';
-import { createBackgroundDwnHarness, createInProcessDwnRpc } from './background-dwn-harness.js';
-import { createStubInference, generateResult } from './background-workspace-harness.js';
-import { pkceChallenge, startHttpServer } from './http-test-harness.js';
+import { createInProcessDwnRpc } from './background-dwn-harness.js';
+import {
+  type BackgroundDwnHarness,
+  createStubInference,
+  createWorkspaceTestEnv,
+  generateResult,
+} from './background-workspace-harness.js';
+import { mintBrowserToken, pkceChallenge, startHttpServer } from './http-test-harness.js';
 import { InMemoryMcpStore } from './in-memory-mcp-store.js';
-
-type BackgroundDwnHarness = Awaited<ReturnType<typeof createBackgroundDwnHarness>>;
 
 export const DEFAULT_TEST_ORIGIN = 'http://127.0.0.1:5173';
 export const DEFAULT_TEST_MASTER_KEY = 'mcp-test-harness-master-key-32-bytes-ok!';
@@ -99,7 +99,7 @@ export async function issueTestAccessToken(
   input: { entry: ConnectorRegistrationEntry; resource: string; scope?: string },
 ): Promise<TokenResponse> {
   const scope =
-    input.scope ?? (input.entry.grantedScopes?.length ? input.entry.grantedScopes : DEFAULT_OAUTH_SCOPES).join(' ');
+    input.scope ?? (input.entry.grantedScopes?.length ? input.entry.grantedScopes : OAUTH_ADVERTISED_SCOPES).join(' ');
   return mintTokenPair(issuer, {
     ownerDid: input.entry.ownerDid,
     entry: input.entry,
@@ -109,7 +109,7 @@ export async function issueTestAccessToken(
   });
 }
 
-export function extractConsentCookie(res: Response): string {
+function extractConsentCookie(res: Response): string {
   const setCookies =
     typeof res.headers.getSetCookie === 'function'
       ? res.headers.getSetCookie()
@@ -138,7 +138,7 @@ export function parseAuthorizePageHtml(
   return { txId, walletUri, consentCsrf, cookie };
 }
 
-export function createMcpFixtureInference() {
+function createMcpFixtureInference() {
   return createStubInference({
     model: 'fixture',
     generate: async () => generateResult('{}'),
@@ -434,21 +434,6 @@ export async function createInMemoryMcpTestContext(options?: {
   };
 }
 
-export interface McpBackgroundHarness {
-  f: BackgroundDwnHarness;
-  owner: string;
-  dwn: BackgroundDwnStore;
-  ledger: BackgroundJobLedger;
-  runner: BackgroundJobRunner;
-  coordinator: CloudCoordinator;
-  issuer: OAuthIssuer;
-  workspace: BackgroundWorkspace;
-  entry: ConnectorRegistrationEntry;
-  mcp: MemoryMcpServer;
-  versionSecret: string;
-  close: () => Promise<void>;
-}
-
 async function createBackgroundDwnCoordinator(options?: {
   prefix?: string;
   startWithoutStock?: boolean;
@@ -460,21 +445,6 @@ async function createBackgroundDwnCoordinator(options?: {
     next: () => Promise<Awaited<ReturnType<BackgroundDwnStore['execute']>>>,
   ) => Promise<Awaited<ReturnType<BackgroundDwnStore['execute']>>>;
 }) {
-  const prefix = options?.prefix ?? 'mcp-bg';
-  const f = await createBackgroundDwnHarness({ startWithoutStock: options?.startWithoutStock });
-  const owner = f.owner.did.uri;
-  const dwn = new BackgroundDwnStore({
-    ownerDid: owner,
-    path: join(f.dir, `${prefix}-outbox.sqlite`),
-    acquire: f.acquire,
-    resolveBundle: async uri => internalWorkspaceBundle(uri) ?? PROTOCOL_CATALOG.find(b => b.definition.module === uri),
-  });
-  const ledger = new BackgroundJobLedger({
-    path: join(f.dir, `${prefix}-jobs.sqlite`),
-    secret: `${prefix}-ledger-secret-32-bytes-long-abc`,
-    now: options?.now,
-  });
-  const runner = new BackgroundJobRunner(ledger, { pollMs: options?.pollMs ?? 10 });
   const enclavePublicKeyJwk = options?.withDelegatedRead
     ? await crypto.subtle.exportKey(
         'jwk',
@@ -485,50 +455,59 @@ async function createBackgroundDwnCoordinator(options?: {
         ).publicKey,
       )
     : undefined;
-  const coordinator = {
-    jobs: ledger,
-    jobRunner: runner,
-    close: () => runner.close(),
-    evictMachineDelegatedSession: async () => undefined,
-    resolveOwnerEnclaveKey: async () =>
-      enclavePublicKeyJwk ? { machineId: 'test-enclave-1', enclavePublicKeyJwk } : undefined,
-    ...(options?.withDelegatedRead
-      ? {
-          storeMachineDelegatedSession: async () => undefined,
-          executeDelegatedRead: async ({ request }: { request: MachineDelegatedReadOperation }) => {
-            const { enbox } = await f.acquire();
-            if (request.operation === 'listMemories') {
-              const res = await queryMemoriesWithCoverageFromEnbox(enbox);
-              return { memories: res.memories, complete: res.complete };
-            }
-            if (request.operation === 'listPurgedDigests') {
-              const res = await queryPurgedDigestsWithCoverageFromEnbox(enbox);
-              return { purgedDigests: [...res.digests], complete: res.complete };
-            }
-            if (request.operation === 'querySessionsPage') {
-              return {
-                sessionsPage: await querySessionsPageFromEnbox(enbox, {
-                  conversationId: request.conversationId,
-                  state: request.state,
-                  maxConversations: request.maxConversations,
-                }),
-              };
-            }
-            return request.operation === 'readProfile' ? { profile: await queryProfileFromEnbox(enbox) } : {};
-          },
-        }
-      : {}),
-    executeBackgroundData: async (
-      account: string,
-      req: BackgroundDataOperation,
-      opts?: { assertActive?: () => void },
-    ) => {
-      assert.equal(account, owner);
-      const exec = () => dwn.execute(req, opts?.assertActive);
+  let env!: Awaited<ReturnType<typeof createWorkspaceTestEnv>>;
+  env = await createWorkspaceTestEnv({
+    prefix: options?.prefix ?? 'mcp-bg',
+    startWithoutStock: options?.startWithoutStock,
+    pollMs: options?.pollMs,
+    now: options?.now,
+    executeBackgroundData: async (account, req, opts, fallback) => {
+      assert.equal(account, env.owner);
+      const exec = () => fallback(req, opts) as Promise<Awaited<ReturnType<BackgroundDwnStore['execute']>>>;
       return options?.executeBackgroundDataWrapper ? options.executeBackgroundDataWrapper(req, exec) : exec();
     },
-  } as unknown as CloudCoordinator;
-  return { f, owner, dwn, ledger, runner, coordinator };
+    coordinatorOverrides: {
+      close: () => env.runner.close(),
+      evictMachineDelegatedSession: async () => undefined,
+      resolveOwnerEnclaveKey: async () =>
+        enclavePublicKeyJwk ? { machineId: 'test-enclave-1', enclavePublicKeyJwk } : undefined,
+      ...(options?.withDelegatedRead
+        ? {
+            storeMachineDelegatedSession: async () => undefined,
+            executeDelegatedRead: async ({ request }: { request: MachineDelegatedReadOperation }) => {
+              const { enbox } = await env.f.acquire();
+              if (request.operation === 'listMemories') {
+                const res = await queryMemoriesWithCoverageFromEnbox(enbox);
+                return { memories: res.memories, complete: res.complete };
+              }
+              if (request.operation === 'listPurgedDigests') {
+                const res = await queryPurgedDigestsWithCoverageFromEnbox(enbox);
+                return { purgedDigests: [...res.digests], complete: res.complete };
+              }
+              if (request.operation === 'querySessionsPage') {
+                return {
+                  sessionsPage: await querySessionsPageFromEnbox(enbox, {
+                    conversationId: request.conversationId,
+                    state: request.state,
+                    maxConversations: request.maxConversations,
+                  }),
+                };
+              }
+              return request.operation === 'readProfile' ? { profile: await queryProfileFromEnbox(enbox) } : {};
+            },
+          }
+        : {}),
+    },
+  });
+  return {
+    f: env.f,
+    owner: env.owner,
+    dwn: env.dwn!,
+    ledger: env.ledger,
+    runner: env.runner,
+    coordinator: env.coordinator,
+    cleanup: env.cleanup,
+  };
 }
 
 /**
@@ -553,9 +532,9 @@ export async function createMcpBackgroundHarness(options?: {
   ) => Promise<Awaited<ReturnType<BackgroundDwnStore['execute']>>>;
   store?: MemoryMcpDataStore;
   startWorkspace?: boolean;
-}): Promise<McpBackgroundHarness> {
+}) {
   const prefix = options?.prefix ?? 'mcp-bg';
-  const { f, owner, dwn, ledger, runner, coordinator } = await createBackgroundDwnCoordinator({
+  const { f, owner, dwn, ledger, runner, coordinator, cleanup } = await createBackgroundDwnCoordinator({
     prefix,
     startWithoutStock: options?.startWithoutStock,
     pollMs: options?.pollMs,
@@ -602,49 +581,18 @@ export async function createMcpBackgroundHarness(options?: {
     async close() {
       await runner.close();
       issuer.close();
-      ledger.close();
-      dwn.close();
-      await f.close();
+      await cleanup();
     },
   };
 }
 
-/** Signs in a browser owner using their real Workspace Write grant against `/api/auth/{challenge,session}`. */
+/** Signs in a browser owner using their Workspace Write grant against `/api/auth/{challenge,session}`. */
 export async function signInOwnerManagement(
   baseUrl: string,
   f: BackgroundDwnHarness,
   origin = DEFAULT_TEST_ORIGIN,
 ): Promise<string> {
-  const owner = f.owner.did.uri;
-  const delegate = (await f.acquire()).enbox;
-  const signer = await (await delegate.agent.did.get({ didUri: delegate.delegateDid! }))!.getSigner();
-  const management = f.sessionPayload.delegateGrants.find(message => {
-    const grant = DwnPermissionGrant.parse(message);
-    return (
-      grant.scope.interface === 'Records' &&
-      'module' in grant.scope &&
-      grant.scope.method === 'Write' &&
-      grant.scope.module === WORKSPACE_PROTOCOL_URI
-    );
-  })!;
-  const chal = await (
-    await fetch(`${baseUrl}/api/auth/challenge`, {
-      method: 'POST',
-      headers: { Origin: origin, 'Content-Type': 'application/json' },
-      body: '{}',
-    })
-  ).json();
-  const proof = await syntheticAccountProof(chal, delegate.delegateDid!, { ownerDid: owner, grant: management }, data =>
-    signer.sign({ data }),
-  );
-  const res = await fetch(`${baseUrl}/api/auth/session`, {
-    method: 'POST',
-    headers: { Origin: origin, 'Content-Type': 'application/json' },
-    body: JSON.stringify(proof),
-  });
-  assert.equal(res.status, 200);
-  const { token } = (await res.json()) as { token: string };
-  return token;
+  return (await mintBrowserToken(baseUrl, { origin, owner: f.owner.did, management: true })).token;
 }
 
 /** Minimal standalone Enbox wallet identity for browser OAuth `@enbox/connect` relay and popup tests. */
@@ -902,7 +850,7 @@ export async function exchangeOAuthToken<T = Record<string, unknown>>(
  * -> `@enbox/connect` relay approval -> `POST /oauth/authorize/:txId/verify` (with second confirm
  * POST on upgrade using the same `briand_oauth_consent` cookie + `consent_csrf`) -> `POST /oauth/token`).
  */
-export async function completeBrowserOAuthFlow(options: {
+async function completeBrowserOAuthFlow(options: {
   baseUrl: string;
   harness: PlatformAgentTestHarness;
   ownerDid: string;
@@ -1031,7 +979,7 @@ export async function postMcpRpc<
   return { status: res.status, headers: res.headers, body };
 }
 
-export interface StartMcpHttpTestServerOptions {
+interface StartMcpHttpTestServerOptions {
   origin?: string;
   audience?: string | readonly string[];
   production?: boolean;
@@ -1286,9 +1234,7 @@ export async function startMcpHttpTestServer(options: StartMcpHttpTestServerOpti
       if (!bgOpts) await app.locals.coordinator?.close();
       if (runner) await runner.close();
       if (ownsIssuer) issuer.close();
-      ledger?.close();
-      dwn?.close();
-      if (f) await f.close();
+      await bgBundle?.cleanup();
     },
   };
   return ctx;

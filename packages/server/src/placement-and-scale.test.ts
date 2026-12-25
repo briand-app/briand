@@ -1019,6 +1019,7 @@ test('Finding #14b: chat module_directory and MCP protocol_list enforce byte bud
       ownerDid: mcpOwner,
       clientId,
       allowedProtocols: [allowedUri],
+      moduleAccess: { [allowedUri]: 'read' },
     });
     const store = Object.assign(new InMemoryMcpStore(), { liveModuleScopes: async () => [allowedUri] });
     return new MemoryMcpServer({

@@ -57,7 +57,6 @@ function resolveVolumeSecretBytes(dataDir: string): Buffer {
 export async function ensureSealedMachinePublicKeys(
   dataDir: string,
   ownerDid: string,
-  _machineId: string,
 ): Promise<{ enclavePublicKeyJwk: JsonWebKey }> {
   ensureDir0700(dataDir);
   const sealedPath = join(dataDir, 'enclave-keys.sealed.json');
@@ -114,12 +113,11 @@ export async function ensureSealedMachinePublicKeys(
 export async function loadMachineCryptoKeys(
   dataDir: string,
   ownerDid: string,
-  machineId: string,
 ): Promise<{
   enclavePrivateKey: CryptoKey;
   enclavePublicKeyJwk: JsonWebKey;
 }> {
-  await ensureSealedMachinePublicKeys(dataDir, ownerDid, machineId);
+  await ensureSealedMachinePublicKeys(dataDir, ownerDid);
   const sealedPath = join(dataDir, 'enclave-keys.sealed.json');
   const envelope = JSON.parse(readFileSync(sealedPath, 'utf8')) as SealedEnclaveKeysEnvelope;
   const secret = resolveVolumeSecretBytes(dataDir);

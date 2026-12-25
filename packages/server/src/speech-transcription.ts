@@ -1,6 +1,8 @@
+import { isRecord } from '@briand/shared/record-schema';
+import { hasOnlyKeys } from './app/types.js';
 import type { Usage } from './inference.js';
 import { EntitlementError } from './entitlement-ledger.js';
-import { abortable, readBoundedJson, usageOf, zeroUsage } from './openrouter-http.js';
+import { postOpenRouter, readBoundedJson, usageOf, zeroUsage } from './openrouter-http.js';
 import { expandProtectedSecrets, redactProtectedSecrets } from './policy.js';
 
 export const DEFAULT_SPEECH_MODEL = 'mistralai/voxtral-mini-transcribe-3-0';
@@ -34,9 +36,6 @@ export interface SpeechTranscriptionProvider {
   transcribe(input: SpeechTranscriptionInput, options: { signal: AbortSignal }): Promise<SpeechTranscriptionResult>;
 }
 
-const isObject = (value: unknown): value is Record<string, unknown> =>
-  !!value && typeof value === 'object' && !Array.isArray(value);
-
 export class SpeechTranscriptionError extends Error {
   constructor(
     public code: 'invalid-input' | 'unsupported-media' | 'unavailable' | 'cancelled',
@@ -60,7 +59,7 @@ export function validateSpeechInput(input: SpeechTranscriptionInput): {
   format: SpeechAudioFormat;
   language?: string;
 } {
-  if (!isObject(input) || Object.keys(input).some(key => !['audio', 'format', 'language'].includes(key))) {
+  if (!isRecord(input) || !hasOnlyKeys(input, ['audio', 'format', 'language'])) {
     throw new SpeechTranscriptionError('invalid-input');
   }
   if (typeof input.format !== 'string' || !FORMATS.has(input.format as SpeechAudioFormat)) {
@@ -169,21 +168,15 @@ export class OpenRouterSpeechTranscriber implements SpeechTranscriptionProvider 
         ...(validated.language ? { language: validated.language.split('-')[0] } : {}),
       };
 
-      const response = await abortable(
-        (this.options.fetch ?? fetch)(this.endpoint, {
-          method: 'POST',
-          redirect: 'error',
-          signal,
-          headers: {
-            'Content-Type': 'application/json',
-            Authorization: `Bearer ${this.options.apiKey}`,
-            'X-Title': 'Briand speech dictation',
-            'x-enbox-usage-purpose': 'speech',
-          },
-          body: JSON.stringify(payload),
-        }),
+      const response = await postOpenRouter({
+        endpoint: this.endpoint,
+        apiKey: this.options.apiKey,
+        title: 'Briand speech dictation',
+        purpose: 'speech',
+        body: payload,
         signal,
-      );
+        fetch: this.options.fetch,
+      });
 
       const body = await readBoundedJson(response, signal, {
         maxBytes: MAX_RESPONSE_BYTES,
@@ -192,14 +185,14 @@ export class OpenRouterSpeechTranscriber implements SpeechTranscriptionProvider 
       });
       signal.throwIfAborted();
 
-      if (!isObject(body)) throw new Error('Invalid transcription response');
+      if (!isRecord(body)) throw new Error('Invalid transcription response');
       usage = usageOf(body.usage);
       if (!response.ok || body.error || typeof body.text !== 'string') {
         throw new Error('Transcription provider failed');
       }
 
       const text = sanitizeTranscript(body.text, this.expandedSecrets);
-      const secondsRaw = isObject(body.usage) ? body.usage.seconds : undefined;
+      const secondsRaw = isRecord(body.usage) ? body.usage.seconds : undefined;
       const durationSeconds =
         typeof secondsRaw === 'number' && Number.isFinite(secondsRaw) && secondsRaw >= 0 ? secondsRaw : undefined;
       const actualModel =

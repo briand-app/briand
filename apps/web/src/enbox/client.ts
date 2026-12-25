@@ -20,7 +20,6 @@ import {
   confirmMemoryRecord,
   hideMemoryRecord,
   listResolvedMemories,
-  readPurgedTargetDigests,
   supersedeMemoryRecord,
   writePurgeTombstone,
 } from './memories';
@@ -269,9 +268,6 @@ export class BrowserDataClient {
   sealWorkspaceSession(machineId: string, machinePublicKeyJwk: JsonWebKey, grantGeneration: number) {
     return sealWorkspaceSessionForClient(this, machineId, machinePublicKeyJwk, grantGeneration);
   }
-  async authorizeProtocol(bundle: ProtocolBundle, access: ModuleAccess = 'write') {
-    await this.connect([bundle], false, access);
-  }
   isAuthorized(protocolUri: string, access: ModuleAccess = 'read') {
     return checkIsAuthorized(this, protocolUri, access);
   }
@@ -413,9 +409,6 @@ export class BrowserDataClient {
     coordinatorId = 'browser-workspace',
   ): Promise<ActorProvenance> {
     return buildBrowserProvenanceRecord(owner, originClass, coordinatorId);
-  }
-  purgedTargetDigests(expectedOwner?: string): Promise<Set<string>> {
-    return readPurgedTargetDigests(this, expectedOwner);
   }
   recordPurgeTombstone(input: {
     targetType: 'memory' | 'conversation';

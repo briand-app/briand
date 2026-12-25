@@ -643,7 +643,7 @@ test('chat turn uses web_fetch provenance and run_code over full >25KB CSV attac
       },
     }),
     workspace: {
-      codeSandbox: new LocalCodeSandboxRunner({ useBwrap: 'auto' }),
+      codeSandbox: new LocalCodeSandboxRunner(),
       webFetchTool: () => webFetchTool,
     },
   });

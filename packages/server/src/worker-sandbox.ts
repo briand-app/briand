@@ -1,8 +1,7 @@
 import { spawn, type ChildProcess } from 'node:child_process';
-import { closeSync, existsSync, openSync, realpathSync, writeFileSync } from 'node:fs';
 import { mkdir } from 'node:fs/promises';
 import { tmpdir } from 'node:os';
-import { dirname, join, resolve } from 'node:path';
+import { dirname, resolve } from 'node:path';
 
 export class WorkerSandboxSecurityError extends Error {
   constructor(
@@ -14,229 +13,6 @@ export class WorkerSandboxSecurityError extends Error {
   }
 }
 
-export type UseBwrapMode = 'required' | 'auto' | boolean;
-
-export const BLOCKED_SECCOMP_SYSCALLS: readonly string[] = [
-  'ptrace',
-  'mount',
-  'umount2',
-  'pivot_root',
-  'bpf',
-  'perf_event_open',
-  'keyctl',
-  'add_key',
-  'request_key',
-  'userfaultfd',
-  'kexec_load',
-  'kexec_file_load',
-  'init_module',
-  'finit_module',
-  'delete_module',
-  'reboot',
-  'swapon',
-  'swapoff',
-];
-
-const AUDIT_ARCH_X86_64 = 0xc000003e;
-const AUDIT_ARCH_AARCH64 = 0xc00000b7;
-const X32_SYSCALL_BIT = 0x40000000;
-const SECCOMP_RET_KILL_PROCESS = 0x80000000;
-const SECCOMP_RET_ERRNO_EPERM = 0x00050001;
-const SECCOMP_RET_ALLOW = 0x7fff0000;
-
-const SYSCALL_NUMBERS_BY_ARCH: Readonly<Record<'x64' | 'arm64', Readonly<Record<string, number>>>> = {
-  x64: {
-    ptrace: 101,
-    pivot_root: 155,
-    mount: 165,
-    umount2: 166,
-    swapon: 167,
-    swapoff: 168,
-    reboot: 169,
-    init_module: 175,
-    delete_module: 176,
-    kexec_load: 246,
-    add_key: 248,
-    request_key: 249,
-    keyctl: 250,
-    perf_event_open: 298,
-    finit_module: 313,
-    kexec_file_load: 320,
-    bpf: 321,
-    userfaultfd: 323,
-  },
-  arm64: {
-    umount2: 39,
-    mount: 40,
-    pivot_root: 41,
-    kexec_load: 104,
-    init_module: 105,
-    delete_module: 106,
-    ptrace: 117,
-    reboot: 142,
-    add_key: 217,
-    request_key: 218,
-    keyctl: 219,
-    swapon: 224,
-    swapoff: 225,
-    perf_event_open: 241,
-    finit_module: 273,
-    bpf: 280,
-    userfaultfd: 282,
-    kexec_file_load: 294,
-  },
-};
-
-function encodeSockFilterInsn(code: number, jt: number, jf: number, k: number): Buffer {
-  const buf = Buffer.alloc(8);
-  buf.writeUInt16LE(code & 0xffff, 0);
-  buf.writeUInt8(jt & 0xff, 2);
-  buf.writeUInt8(jf & 0xff, 3);
-  buf.writeUInt32LE(k >>> 0, 4);
-  return buf;
-}
-
-/**
- * Compiles `BLOCKED_SECCOMP_SYSCALLS` into raw Linux `struct sock_filter` cBPF
- * bytecode suitable for `bwrap --seccomp <fd>` on `x64` and `arm64`.
- * Kills cross-architecture syscall confusion (`SECCOMP_RET_KILL_PROCESS`), blocks
- * x32-ABI syscalls, and returns `EPERM` (`SECCOMP_RET_ERRNO | 1`) for blocked syscalls.
- */
-export function compileWorkerSeccompBpf(arch: string = process.arch): Buffer | null {
-  if (arch !== 'x64' && arch !== 'arm64') {
-    return null;
-  }
-  const auditArch = arch === 'x64' ? AUDIT_ARCH_X86_64 : AUDIT_ARCH_AARCH64;
-  const archTable = SYSCALL_NUMBERS_BY_ARCH[arch];
-  const blockedNrs: number[] = [];
-  for (const name of BLOCKED_SECCOMP_SYSCALLS) {
-    const nr = archTable[name];
-    if (typeof nr === 'number') {
-      blockedNrs.push(nr);
-    }
-  }
-  const n = blockedNrs.length;
-  const insns: Buffer[] = [
-    // 0: A = seccomp_data.arch (offset 4)
-    encodeSockFilterInsn(0x20, 0, 0, 4),
-    // 1: if (A == auditArch) goto 3; else goto 2 (KILL)
-    encodeSockFilterInsn(0x15, 1, 0, auditArch),
-    // 2: return SECCOMP_RET_KILL_PROCESS
-    encodeSockFilterInsn(0x06, 0, 0, SECCOMP_RET_KILL_PROCESS),
-    // 3: A = seccomp_data.nr (offset 0)
-    encodeSockFilterInsn(0x20, 0, 0, 0),
-    // 4: if (A >= X32_SYSCALL_BIT) goto 5 (KILL); else goto 6
-    encodeSockFilterInsn(0x35, 0, 1, X32_SYSCALL_BIT),
-    // 5: return SECCOMP_RET_KILL_PROCESS
-    encodeSockFilterInsn(0x06, 0, 0, SECCOMP_RET_KILL_PROCESS),
-  ];
-  for (let i = 0; i < n; i++) {
-    // 6 + i: if (A == blockedNrs[i]) goto DENY_EPERM (index 6 + n + 1)
-    insns.push(encodeSockFilterInsn(0x15, n - i, 0, blockedNrs[i]));
-  }
-  // 6 + n: return SECCOMP_RET_ALLOW
-  insns.push(encodeSockFilterInsn(0x06, 0, 0, SECCOMP_RET_ALLOW));
-  // 6 + n + 1: return SECCOMP_RET_ERRNO | EPERM
-  insns.push(encodeSockFilterInsn(0x06, 0, 0, SECCOMP_RET_ERRNO_EPERM));
-  return Buffer.concat(insns);
-}
-
-function openPreparedSeccompFd(workDir: string): number | undefined {
-  if (process.platform !== 'linux') return undefined;
-  const bpf = compileWorkerSeccompBpf(process.arch);
-  if (!bpf) return undefined;
-  const filterPath = join(dirname(workDir), `.seccomp-${process.arch}-v1.bpf`);
-  writeFileSync(filterPath, bpf, { mode: 0o600 });
-  return openSync(filterPath, 'r');
-}
-
-/** Builds the hardened Bubblewrap (bwrap) command arguments for an air-gapped build or code workspace. */
-export function buildWorkerBwrapArgs(
-  workDir: string,
-  command: readonly string[],
-  options: { extraReadOnlyPaths?: readonly string[]; seccompFd?: number } = {},
-): string[] {
-  if (!command.length || command.some(arg => typeof arg !== 'string' || arg.includes('\u0000'))) {
-    throw new WorkerSandboxSecurityError('Invalid sandbox command arguments.', 'INVALID_COMMAND', 400);
-  }
-
-  const args: string[] = [
-    '--unshare-all',
-    '--unshare-user',
-    '--unshare-pid',
-    '--unshare-ipc',
-    '--unshare-uts',
-    '--unshare-net',
-    '--die-with-parent',
-    '--new-session',
-  ];
-  if (options.seccompFd !== undefined) {
-    args.push('--seccomp', String(options.seccompFd));
-  }
-  args.push('--ro-bind', '/usr', '/usr');
-
-  for (const sysPath of ['/lib', '/lib64', '/bin', '/etc/alternatives', '/etc/Alternatives']) {
-    if (existsSync(sysPath)) {
-      args.push('--ro-bind', sysPath, sysPath);
-    }
-  }
-
-  const execPath = process.execPath;
-  let realExecPath = execPath;
-  try {
-    realExecPath = realpathSync(execPath);
-  } catch {
-    /* keep process.execPath */
-  }
-  const underSystemMount = (p: string) =>
-    p.startsWith('/usr/') || p.startsWith('/bin/') || p.startsWith('/lib/') || p.startsWith('/lib64/');
-  if (!underSystemMount(execPath)) {
-    args.push('--ro-bind', realExecPath, execPath);
-  }
-  if (realExecPath !== execPath && !underSystemMount(realExecPath)) {
-    args.push('--ro-bind', realExecPath, realExecPath);
-  }
-
-  for (const extraRo of options.extraReadOnlyPaths ?? []) {
-    const resolvedRo = resolve(extraRo);
-    if (existsSync(resolvedRo)) {
-      args.push('--ro-bind', resolvedRo, resolvedRo);
-    }
-  }
-
-  const execDir = dirname(execPath);
-  const pathEnv = underSystemMount(execPath)
-    ? '/usr/local/bin:/usr/bin:/bin'
-    : `/usr/local/bin:/usr/bin:/bin:${execDir}`;
-
-  args.push(
-    '--proc',
-    '/proc',
-    '--dev',
-    '/dev',
-    '--tmpfs',
-    '/tmp',
-    '--bind',
-    resolve(workDir),
-    '/workspace',
-    '--chdir',
-    '/workspace',
-    '--clearenv',
-    '--setenv',
-    'HOME',
-    '/workspace',
-    '--setenv',
-    'TMPDIR',
-    '/tmp',
-    '--setenv',
-    'PATH',
-    pathEnv,
-  );
-
-  args.push('--', ...command);
-  return args;
-}
-
 export interface SandboxExecutionResult {
   command: string[];
   cwd: string;
@@ -244,7 +20,7 @@ export interface SandboxExecutionResult {
   stdout: string;
   stderr: string;
   durationMs: number;
-  isolationMode: 'bwrap-5-layer' | 'process-sandbox';
+  isolationMode: 'process-sandbox';
 }
 
 function clampOutput(buffer: Buffer, maxBytes: number): string {
@@ -252,70 +28,11 @@ function clampOutput(buffer: Buffer, maxBytes: number): string {
   return buffer.subarray(0, maxBytes).toString('utf8') + '\n...[truncated]';
 }
 
-let cachedDefaultBwrapSupport: Promise<boolean> | undefined;
-
-function probeBubblewrapBinary(bwrapBin: string): Promise<boolean> {
-  return new Promise<boolean>(resolveAvailable => {
-    let child: ChildProcess;
-    try {
-      child = spawn(bwrapBin, ['--unshare-all', '--unshare-net', '--ro-bind', '/', '/', '--', 'true'], {
-        stdio: 'ignore',
-      });
-    } catch {
-      resolveAvailable(false);
-      return;
-    }
-    const timer = setTimeout(() => {
-      child.kill('SIGKILL');
-      resolveAvailable(false);
-    }, 1500);
-    child.on('error', () => {
-      clearTimeout(timer);
-      resolveAvailable(false);
-    });
-    child.on('close', code => {
-      clearTimeout(timer);
-      resolveAvailable(code === 0);
-    });
-  });
-}
-
-/** Detects whether `bwrap` (Bubblewrap) is installed and can create an unprivileged
- * user + network namespace on the current Linux host. */
-export function detectBubblewrapAvailable(bwrapBinary?: string): Promise<boolean> {
-  const configured = bwrapBinary ?? process.env.ENBOX_BWRAP_BIN;
-  if (configured && configured !== 'bwrap') {
-    return probeBubblewrapBinary(configured);
-  }
-  return (cachedDefaultBwrapSupport ??= probeBubblewrapBinary('bwrap'));
-}
-
-/**
- * Resolves the effective sandbox mode. Model-written code runs through this path, so
- * isolation fails closed: production always requires bubblewrap, and elsewhere the
- * default is also `required` unless the operator explicitly opts out (an explicit
- * `false`/`'auto'` option, or `ENBOX_UNSAFE_NO_SANDBOX=1` for local development on
- * hosts without bubblewrap).
- */
-export function normalizeUseBwrapOption(useBwrap?: UseBwrapMode): 'required' | 'auto' | false {
-  if (process.env.NODE_ENV === 'production') {
-    if (useBwrap === false && process.env.ENBOX_RUNTIME_ROLE === 'app-builder') return false;
-    return 'required';
-  }
-  if (useBwrap === 'required') return 'required';
-  if (useBwrap === 'auto' || useBwrap === true) return 'auto';
-  if (useBwrap === false) return false;
-  return process.env.ENBOX_UNSAFE_NO_SANDBOX === '1' ? 'auto' : 'required';
-}
-
 export interface SandboxExecutionOptions {
   timeoutMs?: number;
   maxOutputBytes?: number;
   strictMaxOutput?: boolean;
-  useBwrap?: UseBwrapMode;
-  bwrapBinary?: string;
   stdin?: string | Buffer;
-  extraReadOnlyPaths?: readonly string[];
   activeChildrenSink?: Set<ChildProcess>;
   signal?: AbortSignal;
 }
@@ -337,7 +54,7 @@ export function killProcessTree(child: ChildProcess): void {
 
 /** Executes a command inside an isolated workspace directory.
  * Enforces sanitized environment (zero secrets), working directory isolation,
- * bounded stdout/stderr, wall-clock timeout, and fail-closed bwrap isolation when required. */
+ * bounded stdout/stderr, process-group cleanup, and wall-clock timeout. */
 export async function executeSandboxedCommand(
   workDir: string,
   command: readonly string[],
@@ -352,32 +69,8 @@ export async function executeSandboxedCommand(
   const timeoutMs = Math.max(100, Math.min(60_000, options.timeoutMs ?? 10_000));
   const maxOutputBytes = options.maxOutputBytes ?? 32_768;
   const started = Date.now();
-
-  const mode = normalizeUseBwrapOption(options.useBwrap);
-  const bwrapBin = options.bwrapBinary ?? process.env.ENBOX_BWRAP_BIN ?? 'bwrap';
-  let useBwrap = false;
-  if (mode === 'required') {
-    const available = await detectBubblewrapAvailable(options.bwrapBinary);
-    if (!available) {
-      throw new WorkerSandboxSecurityError(
-        'Bubblewrap namespace isolation is required but unavailable on this host. Install bubblewrap, or set ENBOX_UNSAFE_NO_SANDBOX=1 for local development only.',
-        'BWRAP_REQUIRED_UNAVAILABLE',
-        503,
-      );
-    }
-    useBwrap = true;
-  } else if (mode === 'auto') {
-    useBwrap = await detectBubblewrapAvailable(options.bwrapBinary);
-  }
-
-  const seccompHostFd = useBwrap ? openPreparedSeccompFd(resolvedWorkDir) : undefined;
-  const executable = useBwrap ? bwrapBin : command[0];
-  const args = useBwrap
-    ? buildWorkerBwrapArgs(resolvedWorkDir, command, {
-        extraReadOnlyPaths: options.extraReadOnlyPaths,
-        seccompFd: seccompHostFd !== undefined ? 3 : undefined,
-      })
-    : command.slice(1);
+  const executable = command[0];
+  const args = command.slice(1);
 
   const env: NodeJS.ProcessEnv = {
     HOME: resolvedWorkDir,
@@ -392,26 +85,12 @@ export async function executeSandboxedCommand(
     }
     const hasStdin = options.stdin !== undefined;
     const isPosix = process.platform !== 'win32';
-    let child: ChildProcess;
-    try {
-      child = spawn(executable, args, {
-        cwd: resolvedWorkDir,
-        env,
-        detached: isPosix,
-        stdio:
-          seccompHostFd !== undefined
-            ? [hasStdin ? 'pipe' : 'ignore', 'pipe', 'pipe', seccompHostFd]
-            : [hasStdin ? 'pipe' : 'ignore', 'pipe', 'pipe'],
-      });
-    } finally {
-      if (seccompHostFd !== undefined) {
-        try {
-          closeSync(seccompHostFd);
-        } catch {
-          /* ignore close error */
-        }
-      }
-    }
+    const child = spawn(executable, args, {
+      cwd: resolvedWorkDir,
+      env,
+      detached: isPosix,
+      stdio: [hasStdin ? 'pipe' : 'ignore', 'pipe', 'pipe'],
+    });
     options.activeChildrenSink?.add(child);
 
     let timedOut = false;
@@ -503,7 +182,7 @@ export async function executeSandboxedCommand(
         stdout: clampOutput(Buffer.concat(outChunks), maxOutputBytes),
         stderr: clampOutput(Buffer.concat(errChunks), maxOutputBytes),
         durationMs: Math.max(1, Date.now() - started),
-        isolationMode: useBwrap ? 'bwrap-5-layer' : 'process-sandbox',
+        isolationMode: 'process-sandbox',
       });
     });
   });

@@ -106,8 +106,6 @@
 .stage-divider::before, .stage-divider::after { content: ''; flex: 1; height: 1px; background: var(--line, #ece5d8); }
 
 .wallet-approval-foot { display: flex; justify-content: center; padding: 10px var(--wa-pad) 16px; }
-.wallet-approval .button.ghost { background: transparent; color: var(--ink-2, #474a60); }
-.wallet-approval .button.ghost:hover { background: var(--surface-2, #f6f1e7); color: var(--ink, #17182b); }
 .wallet-approval-stage + * { margin-top: 0; }
 
 /* Phones: a bottom sheet. */

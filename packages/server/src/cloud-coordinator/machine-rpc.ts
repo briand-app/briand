@@ -24,14 +24,12 @@ export async function sendSignedMachineRequest<T>(
     throw new Error(`Worker Machine ${machine.machineId} does not expose an internalUrl while ${machine.state}.`);
   }
   const keys = await ctx.gatewayKeysPromise;
-  const ledgerMachine = ctx.fleetLedger.getMachine(accountId);
   const hasBody = method === 'POST' || method === 'DELETE';
   const bodyStr = hasBody ? JSON.stringify(body ?? {}) : '';
   const headers = await signGatewayToMachineHeaders({
     machineId: machine.machineId,
     ownerDid: accountId,
     ownerDidHash: fullOwnerHash(accountId),
-    tier: ledgerMachine?.tier ?? 'starter',
     method,
     path,
     body: bodyStr,

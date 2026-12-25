@@ -5,7 +5,7 @@ import { createServer, type Server } from 'node:http';
 import type { AddressInfo } from 'node:net';
 import { extname, resolve, sep } from 'node:path';
 import { chromium, type Browser, type BrowserContext, type Page, type Route } from 'playwright-core';
-import { SAMPLE_DEMO_GEO_POINTS, utcDateString } from '../../microapp-fixtures.js';
+import { utcDateString } from '../../microapp-fixtures.js';
 
 const CHROMIUM_ARGS = [
   '--no-sandbox',
@@ -37,6 +37,16 @@ const MAP_TILE_HOST_RE =
 const MAP_TILE_PATH_RE = /\/MapServer\/tile\/\d+\/\d+\/\d+$|\/\d+\/\d+\/\d+(?:@\d+x)?\.(?:png|jpe?g|webp)$/i;
 const isMapTileRequest = (parsed: URL): boolean =>
   MAP_TILE_HOST_RE.test(parsed.hostname) || MAP_TILE_PATH_RE.test(parsed.pathname);
+
+const SAMPLE_DEMO_GEO_POINTS = (
+  [
+    [-80.1918, 25.7743, 'Downtown Arts District', 'Miami'],
+    [-80.1335, 25.7955, 'Waterfront Pavilion', 'Miami Beach'],
+    [-80.1993, 25.8011, 'Wynwood Walls Plaza', 'Miami'],
+    [-80.1929, 25.8132, 'Design District Gallery', 'Miami'],
+    [-80.2374, 25.7271, 'Bayfront Terrace', 'Coconut Grove'],
+  ] as const
+).map(([lon, lat, name, city]) => ({ lon, lat, name, city, state: 'Florida', country: 'United States' }));
 
 function pickDemoGeoPoints(query: string) {
   const hash = createHash('sha256')

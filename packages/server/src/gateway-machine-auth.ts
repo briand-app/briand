@@ -5,7 +5,6 @@ export interface SignGatewayToMachineHeadersInput {
   machineId: string;
   ownerDid: string;
   ownerDidHash?: string;
-  tier?: string;
   method: string;
   path: string;
   body?: string;
@@ -25,7 +24,6 @@ export async function signGatewayToMachineHeaders(
     aud: input.machineId,
     ownerDid: input.ownerDid,
     ownerDidHash: input.ownerDidHash ?? createHash('sha256').update(input.ownerDid).digest('hex'),
-    tier: input.tier ?? 'starter',
     method: input.method,
     path: input.path,
     bodySha256: await sha256BodyHex(bodyStr),

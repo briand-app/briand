@@ -1,4 +1,4 @@
-export interface AccountEntitlementGrant {
+interface AccountEntitlementGrant {
   grantId: string;
   accountId: string;
   kind: 'vm-seat' | 'llm-credit' | 'admin-adjustment';
@@ -22,7 +22,7 @@ export interface AccountEntitlementOverview {
   grants?: AccountEntitlementGrant[];
 }
 
-export interface AccountLlmPurposeUsage {
+interface AccountLlmPurposeUsage {
   purpose: string;
   calls: number;
   inputTokens: number;
@@ -30,7 +30,7 @@ export interface AccountLlmPurposeUsage {
   spentMicros: number;
 }
 
-export interface AccountLlmUsageSummary {
+interface AccountLlmUsageSummary {
   totalSpentMicros: number;
   periodSpentMicros: number;
   periodInputTokens: number;
@@ -46,7 +46,7 @@ export interface AccountWorkspaceSummary {
   provider: 'cloudflare' | 'local';
   status: 'running' | 'suspended' | 'not_provisioned';
   region: string | null;
-  tier: string | null;
+  tier?: string | null;
   vcpus: number | null;
   memoryMb: number | null;
   volumeGb: number | null;

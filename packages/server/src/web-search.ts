@@ -1,9 +1,8 @@
 import { InferenceToolError, type InferenceTool, type FunctionToolDefinition, type Usage } from './inference.js';
 import { EntitlementError } from './entitlement-ledger.js';
-import { abortable, readBoundedJson, usageOf } from './openrouter-http.js';
+import { postOpenRouter, readBoundedJson, usageOf } from './openrouter-http.js';
 import { sanitizeWebSources } from '@briand/shared/web-sources';
 
-const ENDPOINT = 'https://openrouter.ai/api/v1/chat/completions';
 const MAX_RESPONSE_BYTES = 1_048_576;
 export const MAX_SEARCHES = 10;
 const DEFAULT_RESULTS = 5;
@@ -244,21 +243,14 @@ export class OpenRouterWebSearch {
             : outerSignal;
         let httpStatus: number | undefined;
         try {
-          const response = await abortable(
-            (this.options.fetch ?? fetch)(ENDPOINT, {
-              method: 'POST',
-              redirect: 'error',
-              signal: attemptSignal,
-              headers: {
-                'Content-Type': 'application/json',
-                Authorization: `Bearer ${this.options.apiKey}`,
-                'X-Title': 'Enbox public web search',
-                'x-enbox-usage-purpose': 'web-search',
-              },
-              body: JSON.stringify(plan.payload),
-            }),
-            attemptSignal,
-          );
+          const response = await postOpenRouter({
+            apiKey: this.options.apiKey,
+            title: 'Enbox public web search',
+            purpose: 'web-search',
+            body: plan.payload,
+            signal: attemptSignal,
+            fetch: this.options.fetch,
+          });
           httpStatus = response.status;
           const body = await readBoundedJson<any>(response, attemptSignal, {
             maxBytes: MAX_RESPONSE_BYTES,

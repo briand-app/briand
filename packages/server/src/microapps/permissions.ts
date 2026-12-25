@@ -31,10 +31,10 @@ export function resolveBuildAccess(
     baseWrites = input.writeModules ?? input.modules;
     baseDeletes = baseWrites;
     expandParents = true;
-  } else if (input.revisionAccess === 'read-only' || input.writeModules?.length === 0) {
+  } else if (input.writeModules?.length === 0) {
     baseWrites = [];
     baseDeletes = [];
-  } else if (input.revisionAccess === 'keep' || input.writeModules === undefined) {
+  } else if (input.writeModules === undefined) {
     baseWrites = priorWith('write');
     baseDeletes = priorWith('delete');
   } else {
@@ -87,6 +87,36 @@ export function resolveBuildAccess(
   };
 }
 
+export function collectRuntimeModuleBundles(
+  uris: readonly string[],
+  directory: readonly DirectoryModule[],
+  options: { strictDependencies?: boolean; fallbackFiles?: boolean } = {},
+): RuntimeModuleBundle[] {
+  const byUri = new Map(directory.map(item => [item.bundle.definition.module, item.bundle]));
+  const modules: RuntimeModuleBundle[] = [];
+  const seen = new Set<string>();
+  const addModule = (uri: string) => {
+    if (seen.has(uri)) return;
+    const bundle =
+      byUri.get(uri) ?? (options.fallbackFiles && uri === FILES_PROTOCOL_URI ? findModule('files')?.bundle : undefined);
+    if (!bundle) {
+      if (options.strictDependencies) {
+        throw new JobExecutionError(
+          'APP_MODULE_DEPENDENCY',
+          'A required module dependency is missing from the directory.',
+          false,
+        );
+      }
+      return;
+    }
+    seen.add(uri);
+    modules.push({ ...bundle, paths: protocolPaths(bundle) });
+    for (const dependency of Object.values(bundle.definition.uses ?? {})) addModule(dependency);
+  };
+  uris.forEach(addModule);
+  return modules;
+}
+
 export function resolveRuntimeModules(
   inputModules: readonly string[],
   directory: readonly DirectoryModule[],
@@ -109,22 +139,11 @@ export function resolveRuntimeModules(
     );
     if (selectionIssue) throw new JobExecutionError('APP_MODULE_UNSUPPORTED', selectionIssue, false);
   }
-  const modules: RuntimeModuleBundle[] = [];
-  const addModule = (uri: string) => {
-    if (modules.some(bundle => bundle.definition.module === uri)) return;
-    const item = directory.find(entry => entry.bundle.definition.module === uri);
-    if (!item) {
-      throw new JobExecutionError(
-        'APP_MODULE_DEPENDENCY',
-        'A required module dependency is missing from the directory.',
-        false,
-      );
-    }
-    modules.push({ ...item.bundle, paths: protocolPaths(item.bundle) });
-    for (const dependency of Object.values(item.bundle.definition.uses ?? {})) addModule(dependency);
+  return {
+    selected,
+    selectedBundles,
+    modules: collectRuntimeModuleBundles(inputModules, directory, { strictDependencies: true }),
   };
-  inputModules.forEach(addModule);
-  return { selected, selectedBundles, modules };
 }
 
 /** Ensures the platform `files/v1` runtime bundle is loaded into `modules` and returns its directory entry. */

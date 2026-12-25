@@ -263,7 +263,6 @@ test('the approved browser delegate is sealed to the worker without another wall
     ownerDid: f.owner.did.uri,
     machineId: 'one-approval-machine',
     dataDir: join(f.dir, 'one-approval-worker'),
-    useBwrap: false,
     dwnSessionPoolOptions: { didResolver: f.harness.agent.did, rpcClient: f.rpc },
   });
   const { enbox } = await f.acquire();
@@ -376,7 +375,6 @@ test('a new browser connection keeps earlier module grants and stopping work cle
     ownerDid: f.owner.did.uri,
     machineId: 'shared-briand-connection',
     dataDir: join(f.dir, 'shared-connection'),
-    useBwrap: false as const,
     dwnSessionPoolOptions: { didResolver: f.harness.agent.did, rpcClient: f.rpc },
   };
   let runtime = new WorkerMachineRuntime(options);
@@ -483,7 +481,6 @@ test('an account worker restores its sealed background delegate after restart wi
     ownerDid: f.owner.did.uri,
     machineId: 'background-machine',
     dataDir: join(f.dir, 'machine'),
-    useBwrap: false as const,
     dwnSessionPoolOptions: { didResolver: f.harness.agent.did, rpcClient: f.rpc },
   };
   let runtime = new WorkerMachineRuntime(options);
@@ -1447,7 +1444,6 @@ test('WorkerMachineRuntime fails over from revoked primary delegate to standing 
     ownerDid: f.owner.did.uri,
     machineId: 'briand-query-failover',
     dataDir: join(f.dir, 'briand-query-worker'),
-    useBwrap: false,
     dwnSessionPoolOptions: { didResolver: f.harness.agent.did, rpcClient: f.rpc },
   });
   try {

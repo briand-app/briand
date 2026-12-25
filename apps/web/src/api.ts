@@ -7,7 +7,6 @@ import type {
   AppCodeAttemptTrace,
   AppPlanningAttemptTrace,
   InferenceRoundTrace,
-  SharedFeedbackBundle,
   TraceErrorInfo,
   TracePolicyAudit,
   TraceToolRun,
@@ -22,13 +21,13 @@ export interface ConversationDraftIds {
 const rawApiOrigin = import.meta.env
   ? import.meta.env.VITE_API_ORIGIN || import.meta.env.VITE_PUBLIC_API_ORIGIN
   : undefined;
-const defaultPagesOrigin =
+const defaultApiOrigin =
   typeof window !== 'undefined' &&
   typeof window.location?.hostname === 'string' &&
-  /(?:^|\.)briand\.(?:app|pages\.dev)$/i.test(window.location.hostname)
+  /(?:^|\.)briand\.app$/i.test(window.location.hostname)
     ? 'https://api.briand.app'
     : '';
-export const API_BASE = (rawApiOrigin || defaultPagesOrigin || '').trim().replace(/\/+$/, '');
+export const API_BASE = (rawApiOrigin || defaultApiOrigin || '').trim().replace(/\/+$/, '');
 let activeApiBase = API_BASE;
 let sessionToken: string | undefined;
 let expectedOwner: (() => string | undefined) | undefined;
@@ -302,65 +301,4 @@ export interface SpeechTranscriptionResponse {
   model: string;
   durationSeconds?: number;
   usage?: { promptTokens?: number; completionTokens?: number; totalTokens?: number; cost?: number };
-}
-
-export async function transcribeSpeech(
-  body: { audio: string; format: 'wav' | 'webm' | 'mp4' | 'm4a' | 'ogg' | 'mp3'; language?: string },
-  signal?: AbortSignal,
-): Promise<SpeechTranscriptionResponse> {
-  return api<SpeechTranscriptionResponse>('/inference/transcribe', {
-    method: 'POST',
-    body: JSON.stringify(body),
-    signal,
-    timeoutMs: 35_000,
-  });
-}
-
-export async function synthesizeSpeech(
-  body: { text: string; voice?: string; format?: 'mp3' | 'pcm'; speed?: number },
-  signal?: AbortSignal,
-): Promise<{ audio: ArrayBuffer; contentType: string }> {
-  const deadline = AbortSignal.timeout(35_000);
-  const combinedSignal = signal ? AbortSignal.any([signal, deadline]) : deadline;
-  try {
-    const response = await fetch(apiUrl('/inference/speak'), {
-      method: 'POST',
-      credentials: apiCredentials(),
-      headers: mergeHeaders(),
-      body: JSON.stringify(body),
-      signal: combinedSignal,
-    });
-    if (response.status === 401) clearInferenceSessionToken();
-    if (!response.ok) {
-      const data = await response.json().catch(() => ({}));
-      throw new ApiError(
-        typeof data.error === 'string' ? data.error : `Voice playback failed (${response.status}).`,
-        response.status,
-        [],
-        typeof data.code === 'string' ? data.code : undefined,
-      );
-    }
-    const contentType = response.headers.get('content-type') || 'audio/mpeg';
-    const audio = await response.arrayBuffer();
-    return { audio, contentType };
-  } catch (error) {
-    if (error instanceof ApiError) throw error;
-    if (deadline.aborted && !signal?.aborted) {
-      throw new ApiError('Voice playback timed out. Try again.', 504);
-    }
-    throw error;
-  }
-}
-
-export async function submitFeedback(bundle: SharedFeedbackBundle): Promise<{
-  submissionId: string;
-  feedbackId: string;
-  createdAt: string;
-  bytes: number;
-}> {
-  return api('/feedback', {
-    method: 'POST',
-    body: JSON.stringify(bundle),
-    fallbackError: 'Unable to send feedback.',
-  });
 }

@@ -135,7 +135,7 @@ export function AssistantSettingsSection({
               {activeVoiceOption?.tone
                 ? `${activeVoiceOption.tone}${activeVoiceOption.accent ? ` (${activeVoiceOption.accent})` : ''} · `
                 : ''}
-              Used for Read Aloud and Voice Mode. Saved in this browser.
+              Used for Read Aloud. Saved in this browser.
             </p>
             {previewError && <p className="inline-error">{previewError}</p>}
           </div>

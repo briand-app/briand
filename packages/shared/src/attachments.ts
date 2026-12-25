@@ -15,7 +15,7 @@ export const ALLOWED_BACKGROUND_TEXT_MIMES = [
   'application/json',
 ] as const;
 export type SupportedImageMimeType = 'image/png' | 'image/jpeg' | 'image/webp' | 'image/gif';
-export interface AttachmentAnalysis {
+interface AttachmentAnalysis {
   status: 'ready' | 'blocked' | 'unsupported' | 'failed';
   text?: string;
   coverage?: string;

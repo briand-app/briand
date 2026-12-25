@@ -226,7 +226,6 @@ export default function PersonalAppsPanel({
       const job = await browserBackground.submit('apps.build', {
         appId: app.appId,
         modules: app.manifest.bindings.map(b => b.module),
-        revisionAccess: 'keep',
         request: `Rebuild to support the updated collection schema and newly added fields in ${updatedNames || 'bound collections'} while keeping the existing design and workflow.`,
       });
       closePreview();

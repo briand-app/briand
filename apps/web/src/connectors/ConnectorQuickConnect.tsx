@@ -114,7 +114,6 @@ function QuickConnectPresetCard({
 interface ConnectorQuickConnectProps {
   publicSetup: ConnectorConnectionBundle | null;
   activeConnectors: ConnectorRegistrationEntry[];
-  connectionBundlesByClient: Record<string, ConnectorConnectionBundle>;
   copiedKey: string | null;
   onCopy: (key: string, text: string) => void;
   onOpenConnectionSetup: (target: SetupTarget, options?: { openUrl?: string }) => void;
@@ -124,7 +123,6 @@ interface ConnectorQuickConnectProps {
 export function ConnectorQuickConnect({
   publicSetup,
   activeConnectors,
-  connectionBundlesByClient,
   copiedKey,
   onCopy,
   onOpenConnectionSetup,
@@ -145,7 +143,7 @@ export function ConnectorQuickConnect({
         <div className="card" style={{ marginBottom: '1rem' }} data-testid="public-oauth-setup-bar">
           <CopyField
             label="Briand MCP server URL (OAuth 2.1)"
-            value={publicSetup.baseMcpUrl}
+            value={publicSetup.mcpUrl}
             copyKey="public-mcp-url"
             buttonLabel="Copy URL"
             ariaLabel="Public OAuth MCP Server URL"
@@ -165,7 +163,7 @@ export function ConnectorQuickConnect({
             key={preset.clientId}
             preset={preset}
             existing={activeConnectors.find(c => c.clientId === preset.clientId)}
-            bundle={connectionBundlesByClient[preset.clientId] ?? publicSetup ?? undefined}
+            bundle={publicSetup ?? undefined}
             copiedKey={copiedKey}
             onCopy={onCopy}
             onOpenConnectionSetup={onOpenConnectionSetup}

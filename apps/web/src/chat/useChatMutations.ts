@@ -13,7 +13,7 @@ import { ApiError, type Conversation, type Message } from '../api';
 import { browserData } from '../enbox';
 import { errorText } from '../error-text';
 import type { FeedbackModalState } from '../shell/types';
-import { jobConversationId } from '../trace-bundle';
+import { buildJobFailureContext, jobConversationId } from '../trace-bundle';
 import type { ChatSendFn, ChatSendOptions, FailedTurnState } from './types';
 import type { ConversationViewSnapshot } from './useConversationSync';
 
@@ -26,6 +26,7 @@ interface UseChatMutationsOptions {
   setMessages: Dispatch<SetStateAction<Message[]>>;
   setFeedbackModal: Dispatch<SetStateAction<FeedbackModalState | null>>;
   setDismissedFailedJobIds: Dispatch<SetStateAction<string[]>>;
+  setDeletedMessageIds: Dispatch<SetStateAction<string[]>>;
   setFailedTurn: Dispatch<SetStateAction<FailedTurnState | null>>;
   busy: boolean;
   conversationWorkCount: number;
@@ -48,6 +49,7 @@ export function useChatMutations({
   setMessages,
   setFeedbackModal,
   setDismissedFailedJobIds,
+  setDeletedMessageIds,
   setFailedTurn,
   busy,
   conversationWorkCount,
@@ -69,36 +71,47 @@ export function useChatMutations({
   const [newTitle, setNewTitle] = useState('');
   const tailMutationRef = useRef<symbol | null>(null);
 
+  function persistedTailMessages(fromMessageId: string): { tail: Message[]; persisted: Message[] } {
+    const idx = shownMessages.findIndex(item => item.id === fromMessageId);
+    const tail = idx >= 0 ? shownMessages.slice(idx) : [];
+    const persisted = tail.filter(
+      item =>
+        !item.id.startsWith('optimistic-') &&
+        !item.id.startsWith('stream-') &&
+        !item.id.startsWith('pending-') &&
+        !item.id.startsWith('failed-'),
+    );
+    return { tail, persisted };
+  }
+
+  function recordDeletedIds(items: Message[]) {
+    const ids = items.flatMap(item => (item.logicalId ? [item.id, item.logicalId] : [item.id]));
+    if (ids.length) {
+      setDeletedMessageIds(previous => [...new Set([...previous, ...ids])]);
+    }
+  }
+
   async function deleteTailMessages(
-    fromMessageId: string,
+    tail: Message[],
+    persisted: Message[],
     owner: string | undefined,
     convId: string | null,
     generation: number,
   ) {
-    const idx = shownMessages.findIndex(item => item.id === fromMessageId);
-    const tail = idx >= 0 ? shownMessages.slice(idx) : [];
     const removeIds = new Set(tail.map(item => item.id));
-    if (owner && convId) {
-      const persisted = tail.filter(
-        item =>
-          !item.id.startsWith('optimistic-') &&
-          !item.id.startsWith('stream-') &&
-          !item.id.startsWith('pending-') &&
-          !item.id.startsWith('failed-'),
+    if (owner && convId && persisted.length) {
+      await browserData.deleteMessages(
+        convId,
+        [...persisted].reverse().map(item => ({ id: item.id, logicalId: item.logicalId })),
+        owner,
       );
-      if (persisted.length) {
-        await browserData.deleteMessages(
-          convId,
-          [...persisted].reverse().map(item => ({ id: item.id, logicalId: item.logicalId })),
-          owner,
-        );
-      }
     }
     if (
       browserData.getSnapshot().did === owner &&
       conversationViewRef.current.selected === convId &&
       selectionGenerationRef.current === generation
     ) {
+      recordDeletedIds(persisted);
       setMessages(previous => previous.filter(item => !removeIds.has(item.id)));
     }
   }
@@ -121,20 +134,7 @@ export function useChatMutations({
       rating: 'down',
       targetTraceId: job.id,
       ...(linkedConv ? { conversation: linkedConv, messages: linkedMessages } : {}),
-      failure: {
-        source: 'background-job',
-        title: job.title,
-        jobId: job.id,
-        jobKind: job.kind,
-        jobStatus: job.status,
-        jobStage: job.stage,
-        attempts: job.attempts,
-        maxAttempts: job.maxAttempts,
-        ...(job.error?.code ? { errorCode: job.error.code } : {}),
-        errorMessage,
-        ...(job.progress?.steps?.length ? { steps: job.progress.steps } : {}),
-        occurredAt: job.completedAt || job.updatedAt,
-      },
+      failure: buildJobFailureContext(job, { source: 'background-job', errorMessage }),
     });
   }
 
@@ -160,13 +160,24 @@ export function useChatMutations({
     tailMutationRef.current = token;
     setFailedTurn(null);
     options?.beforeDelete?.();
+    const { tail, persisted } = persistedTailMessages(fromMessageId);
     try {
-      await deleteTailMessages(fromMessageId, owner, convId, generation);
+      await deleteTailMessages(tail, persisted, owner, convId, generation);
     } catch (e) {
       if (owner && convId) {
         try {
           const fresh = await browserData.messages(convId, owner);
-          if (isStillCurrent()) setMessages(() => fresh);
+          if (isStillCurrent()) {
+            const remainingIds = new Set(
+              fresh.flatMap(item => (item.logicalId ? [item.id, item.logicalId] : [item.id])),
+            );
+            recordDeletedIds(
+              persisted.filter(
+                item => !remainingIds.has(item.id) && (!item.logicalId || !remainingIds.has(item.logicalId)),
+              ),
+            );
+            setMessages(() => fresh);
+          }
         } catch {
           /* Keep currently displayed messages when reloading the remaining tail also fails. */
         }
@@ -178,7 +189,7 @@ export function useChatMutations({
     }
     if (!isStillCurrent()) return;
     options?.afterDelete?.();
-    void sendRef.current?.(undefined, text, attachments, undefined, options?.sendOptions);
+    void sendRef.current?.(undefined, text, attachments, options?.sendOptions);
   }
 
   async function resubmitEdited(

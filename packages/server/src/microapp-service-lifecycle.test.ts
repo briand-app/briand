@@ -12,11 +12,11 @@ import type { InferenceProvider } from './inference.js';
 import type { InferenceAuth } from './inference-auth.js';
 import { MemoryMcpServer } from './mcp/server/index.js';
 import { validateAppBuild } from './microapps/index.js';
+import { R2AppPublisher } from './r2-app-publisher.js';
 import { InMemoryMcpStore } from './test-support/in-memory-mcp-store.js';
 import {
   createDeferred,
   createMicroAppTestEnv,
-  createMockR2Publisher,
   makeStubPublisher,
   makeVerifiedSummary,
   minimalAppSource,
@@ -29,6 +29,103 @@ import {
   waitUntil,
 } from './test-support/microapp-test-harness.js';
 import { OAuthIssuer } from './wallet-oauth/oidc-issuer.js';
+
+interface MockR2Release {
+  state: 'active' | 'deleted';
+  generation: number;
+  versionId: string;
+  deploymentId: string;
+  html: string;
+  body?: unknown;
+}
+
+function createMockR2Publisher(options: {
+  path: string;
+  ownershipSecret?: string;
+  tombstoneOnDelete?: boolean;
+  onBeforePut?: (slug: string, signal?: AbortSignal | null) => Promise<void>;
+}) {
+  const releases = new Map<string, MockR2Release>();
+  let deleteCalls = 0;
+  const publisher = new R2AppPublisher({
+    path: options.path,
+    hostApiUrl: 'http://apps-host.briand.internal',
+    publicDomain: 'on.briand.app',
+    ownershipSecret: options.ownershipSecret ?? 'mock-r2-pub-secret-minimum-32-bytes-ok',
+    fetch: async (input, init) => {
+      const url = new URL(typeof input === 'string' ? input : input instanceof URL ? input.toString() : input.url);
+      const method = (init?.method ?? 'GET').toUpperCase();
+      const metaMatch = /^\/releases\/([^/]+)\/meta$/.exec(url.pathname);
+      if (metaMatch && method === 'GET') {
+        const slug = decodeURIComponent(metaMatch[1]!);
+        const cur = releases.get(slug);
+        if (!cur) return new Response('Not found', { status: 404 });
+        if (cur.state === 'deleted')
+          return Response.json({ error: 'Deleted', state: 'deleted', generation: cur.generation }, { status: 404 });
+        return Response.json({ slug, ...cur }, { status: 200 });
+      }
+      const match = /^\/releases\/([^/]+)$/.exec(url.pathname);
+      if (!match) return new Response('Not found', { status: 404 });
+      const slug = decodeURIComponent(match[1]!);
+      if (method === 'HEAD') return new Response(null, { status: releases.has(slug) ? 200 : 404 });
+      if (method === 'DELETE') {
+        deleteCalls += 1;
+        if (options.tombstoneOnDelete) {
+          const gen = Number(url.searchParams.get('generation') || '1');
+          releases.set(slug, { state: 'deleted', generation: gen, versionId: '', deploymentId: '', html: '' });
+          return Response.json({ ok: true, slug, deleted: 1, generation: gen });
+        }
+        const existed = releases.delete(slug);
+        return Response.json({ ok: true, slug, deleted: existed ? 1 : 0 }, { status: existed ? 200 : 404 });
+      }
+      if (method === 'PUT') {
+        await options.onBeforePut?.(slug, init?.signal);
+        const body = JSON.parse(String(init?.body ?? '{}'));
+        const cur = releases.get(slug);
+        if (
+          cur &&
+          (cur.generation > body.generation || (cur.state === 'deleted' && cur.generation >= body.generation))
+        ) {
+          return Response.json(
+            { ok: false, code: 'RELEASE_SUPERSEDED', currentGeneration: cur.generation, state: cur.state },
+            { status: 409 },
+          );
+        }
+        const gen = Number(body.generation ?? 1);
+        const deploymentId = body.artifactDigest
+          ? `${slug}-g${gen}-${String(body.artifactDigest).slice(0, 8)}`
+          : `${slug}-dep1`;
+        const htmlFile = (body.files as Array<{ path: string; base64: string }> | undefined)?.find(
+          file => file.path === 'index.html',
+        );
+        releases.set(slug, {
+          state: 'active',
+          generation: gen,
+          versionId: String(body.versionId ?? ''),
+          deploymentId,
+          html: htmlFile ? Buffer.from(htmlFile.base64, 'base64').toString('utf8') : '',
+          body,
+        });
+        return Response.json({
+          ok: true,
+          slug,
+          deploymentId,
+          publishedAt: body.publishedAt,
+          generation: body.generation,
+        });
+      }
+      return new Response('Method Not Allowed', { status: 405 });
+    },
+  });
+  return {
+    publisher,
+    releases,
+    get deleteCalls() {
+      return deleteCalls;
+    },
+    close: () => publisher.close(),
+  };
+}
 
 test('the agent builds and publishes from schemas, keeps private values out of artifacts, and resumes a necessary app question', async () => {
   const env = await createMicroAppTestEnv({

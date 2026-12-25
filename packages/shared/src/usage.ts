@@ -62,7 +62,7 @@ export interface UsageSummary extends UsageTotals {
   byDay: ({ date: string } & UsageTotals)[];
 }
 
-export interface UserUsageEntry {
+interface UserUsageEntry {
   id: string;
   accountId: string;
   startedAt: string;

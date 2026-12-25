@@ -1,4 +1,5 @@
 import type express from 'express';
+import { isRecord } from '@briand/shared/record-schema';
 import type { ConnectAuthenticationResolver } from '@enbox/connect';
 import type { DidDhtNetworkConfig } from '@enbox/dids';
 import type { EnboxRpc } from '@enbox/dwn-clients';
@@ -75,6 +76,10 @@ export interface AppOptions {
   onStateFlush?: () => Promise<void>;
 }
 
+export function hasOnlyKeys(value: object, keys: readonly string[]): boolean {
+  return Object.keys(value).every(key => keys.includes(key));
+}
+
 export function requireText(value: unknown, label: string, max = 32000): string {
   if (typeof value !== 'string' || !value.trim() || value.length > max) {
     throw new TurnError(400, `${label} must contain 1–${max} characters.`);
@@ -82,8 +87,8 @@ export function requireText(value: unknown, label: string, max = 32000): string 
   return value;
 }
 
-export function requireExactFields(value: Record<string, unknown>, keys: string[]): void {
-  if (Object.keys(value).some(key => !keys.includes(key))) {
+export function requireExactFields(value: unknown, keys: readonly string[]): asserts value is Record<string, any> {
+  if (!isRecord(value) || !hasOnlyKeys(value, keys)) {
     throw new TurnError(400, 'Unsupported request fields.');
   }
 }

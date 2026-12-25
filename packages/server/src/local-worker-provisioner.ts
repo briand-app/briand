@@ -17,15 +17,12 @@ import {
 import { ensureDir0700 } from './worker-machine-keys.js';
 import { WorkerMachineRuntime, ensureSealedMachinePublicKeys } from './worker-machine-runtime.js';
 import { WorkerMachineServer } from './worker-machine-server.js';
-import type { UseBwrapMode } from './worker-sandbox.js';
 
 export interface LocalWorkerMachineProvisionerOptions {
   rootDir?: string;
   region?: string;
   gatewayPublicKeyJwk?: { kty: 'OKP'; crv: 'Ed25519'; x: string };
   defaultDwnEndpoints?: string[];
-  useBwrap?: UseBwrapMode;
-  bwrapBinary?: string;
   dwnSessionPoolOptions?: {
     production?: boolean;
     didResolver?: ConnectAuthenticationResolver;
@@ -38,7 +35,6 @@ export interface LocalWorkerMachineProvisionerOptions {
 interface LocalMachineEntry {
   ownerDid: string;
   ownerDidHash: string;
-  tier: string;
   dataDir: string;
   machine: ProvisionedMachine;
   gatewayPublicKeyJwk?: { kty: 'OKP'; crv: 'Ed25519'; x: string };
@@ -61,8 +57,6 @@ export class LocalWorkerMachineProvisioner implements MachineProvisioner {
   private readonly region: string;
   private defaultGatewayPublicKeyJwk?: { kty: 'OKP'; crv: 'Ed25519'; x: string };
   private readonly defaultDwnEndpoints?: string[];
-  private readonly useBwrap?: UseBwrapMode;
-  private readonly bwrapBinary?: string;
   private readonly dwnSessionPoolOptions?: LocalWorkerMachineProvisionerOptions['dwnSessionPoolOptions'];
   private readonly now: () => string;
 
@@ -76,8 +70,6 @@ export class LocalWorkerMachineProvisioner implements MachineProvisioner {
     this.region = options.region ?? 'iad';
     this.defaultGatewayPublicKeyJwk = options.gatewayPublicKeyJwk;
     this.defaultDwnEndpoints = options.defaultDwnEndpoints;
-    this.useBwrap = options.useBwrap;
-    this.bwrapBinary = options.bwrapBinary;
     this.dwnSessionPoolOptions = options.dwnSessionPoolOptions;
     this.now = options.now ?? (() => new Date().toISOString());
   }
@@ -88,28 +80,18 @@ export class LocalWorkerMachineProvisioner implements MachineProvisioner {
     }
   }
 
-  getActiveMachineServer(machineId: string): WorkerMachineServer | undefined {
-    return this.byMachineId.get(machineId)?.activeServer;
-  }
-
-  getMachineDataDir(machineId: string): string | undefined {
-    return this.byMachineId.get(machineId)?.dataDir;
-  }
-
   async ensureMachine(input: EnsureMachineInput): Promise<ProvisionedMachine> {
-    const ownerDid = (input.ownerDid ?? input.accountId ?? '').trim();
+    const ownerDid = input.ownerDid.trim();
     if (!ownerDid) {
-      throw new Error('LocalWorkerMachineProvisioner.ensureMachine requires ownerDid (or accountId).');
+      throw new Error('LocalWorkerMachineProvisioner.ensureMachine requires ownerDid.');
     }
     const pendingEnsure = this.ensureInFlight.get(ownerDid);
     if (pendingEnsure) {
       await pendingEnsure;
     }
-    const tier = input.tier ?? 'standard';
     const existingMachineId = this.byOwnerDid.get(ownerDid);
     if (existingMachineId && this.byMachineId.has(existingMachineId)) {
       const existing = this.byMachineId.get(existingMachineId)!;
-      existing.tier = tier;
       existing.machine.vcpus = WORKER_MACHINE_SPEC.cpus;
       existing.machine.memoryMb = WORKER_MACHINE_SPEC.memoryMb;
       existing.machine.volumeGb = WORKER_MACHINE_SPEC.volumeGb;
@@ -127,7 +109,7 @@ export class LocalWorkerMachineProvisioner implements MachineProvisioner {
       ensureDir0700(machineDir);
       ensureDir0700(dataDir);
 
-      const publicKeys = await ensureSealedMachinePublicKeys(dataDir, ownerDid, machineId);
+      const publicKeys = await ensureSealedMachinePublicKeys(dataDir, ownerDid);
       const machine: ProvisionedMachine = {
         machineId,
         volumeId,
@@ -142,7 +124,6 @@ export class LocalWorkerMachineProvisioner implements MachineProvisioner {
       const entry: LocalMachineEntry = {
         ownerDid,
         ownerDidHash,
-        tier,
         dataDir,
         machine,
         gatewayPublicKeyJwk: input.gatewayPublicKeyJwk ?? this.defaultGatewayPublicKeyJwk,
@@ -168,7 +149,6 @@ export class LocalWorkerMachineProvisioner implements MachineProvisioner {
       throw new Error(`Machine ${machineId} is not provisioned.`);
     }
     if (options?.gatewayPublicKeyJwk) entry.gatewayPublicKeyJwk = options.gatewayPublicKeyJwk;
-    if (options?.tier) entry.tier = options.tier;
 
     if (entry.wakeInFlight) {
       return entry.wakeInFlight;
@@ -204,8 +184,6 @@ export class LocalWorkerMachineProvisioner implements MachineProvisioner {
         ownerDid: entry.ownerDid,
         dataDir: entry.dataDir,
         defaultDwnEndpoints: this.defaultDwnEndpoints,
-        useBwrap: this.useBwrap,
-        bwrapBinary: this.bwrapBinary,
         dwnSessionPoolOptions: this.dwnSessionPoolOptions,
         now: this.now,
       });
@@ -265,7 +243,6 @@ export class LocalWorkerMachineProvisioner implements MachineProvisioner {
             machineId,
             ownerDid: entry.ownerDid,
             ownerDidHash: entry.ownerDidHash,
-            tier: options.tier ?? entry.tier,
             method: 'POST',
             path: preparePath,
             body: bodyStr,

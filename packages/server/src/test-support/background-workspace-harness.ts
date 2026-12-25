@@ -223,7 +223,6 @@ export async function createWorkspaceTestEnv(options: WorkspaceTestEnvOptions = 
           ownerDid: owner,
           machineId: `${prefix}-machine`,
           dataDir: join(f.dir, `${prefix}-worker`),
-          useBwrap: false,
           dwnSessionPoolOptions: { didResolver: f.harness.agent.did, rpcClient: f.rpc },
         })
       : undefined;

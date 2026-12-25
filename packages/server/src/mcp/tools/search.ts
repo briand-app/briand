@@ -265,7 +265,7 @@ async function searchCollectionsSource(
   resultsCount: () => number,
   pushResult: (item: SearchResultItem) => void,
 ) {
-  const authorized = connectorModuleScopes(ctx, call.entry);
+  const authorized = connectorModuleScopes(call.entry);
   let timedOut = false;
   let collectionsScanned = 0;
   let collectionsTimedOut = 0;

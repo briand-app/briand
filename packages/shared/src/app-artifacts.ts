@@ -5,7 +5,7 @@ export type RuntimeModuleBundle = ProtocolBundle & { paths: Array<ProtocolPathDe
 /** Byte budget for a signed build request, including custom module schemas and generated source. */
 export const MAX_APP_BUILD_BYTES = 4 * 1024 * 1024;
 
-export type AppVerificationStatus = 'verified' | 'failed' | 'unavailable' | 'skipped';
+type AppVerificationStatus = 'verified' | 'failed' | 'unavailable' | 'skipped';
 
 export interface AppVerificationSummary {
   status: AppVerificationStatus;
@@ -98,23 +98,11 @@ export interface AppBuildPackage {
   fixtureDate?: string;
 }
 
-export interface AppPreviewScreenshot {
-  id: string;
-  caption: string;
-  width: number;
-  height: number;
-  viewport?: 'desktop' | 'mobile';
-  mimeType: 'image/jpeg';
-  data: string;
-}
-
 export interface AppArtifact {
   appId: string;
   versionId: string;
   digest: string;
   files: Array<{ path: string; sha256: string; size: number; data: string }>;
-  /** Captured demo-mode screenshots kept outside `files` and `digest` so versions stay deterministic. */
-  previews?: AppPreviewScreenshot[];
   /** Explicit verification summary kept outside `files` and `digest`. */
   verification?: AppVerificationSummary;
 }

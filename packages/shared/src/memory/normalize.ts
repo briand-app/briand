@@ -76,7 +76,7 @@ export function normalizeSlotKey(value: unknown): string | undefined {
 }
 
 /** DWN content remains untrusted even when a record is owned by this wallet. */
-export function isMemoryRecord(value: unknown): value is MemoryRecord {
+function isMemoryRecord(value: unknown): value is MemoryRecord {
   if (!value || typeof value !== 'object' || Array.isArray(value)) return false;
   const record = value as Record<string, unknown>;
   return (

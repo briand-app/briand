@@ -31,8 +31,8 @@ export const attachmentCodec = recordCodecs.fileEnvelope({
 /**
  * Unified private Briand DWN module: consolidates conversations, messages,
  * memories, full execution/thinking/app-build traces, feedback receipts,
- * encrypted file attachments, imported protocol catalogs/receipts/purge
- * tombstones, capture policies/reviews/receipts, and personal app definitions
+ * encrypted file attachments, imported protocol catalogs/purge tombstones,
+ * capture policies/reviews/receipts, and personal app definitions
  * & source versions under a single encrypted consent.
  */
 export const BriandProtocol = defineModule({
@@ -75,11 +75,6 @@ export const BriandProtocol = defineModule({
         dataFormats: ['application/json'],
         encryptionRequired: true,
       },
-      opReceipt: {
-        schema: 'https://briand.app/schemas/op-receipt/v1',
-        dataFormats: ['application/json'],
-        encryptionRequired: true,
-      },
       purge: {
         schema: 'https://briand.app/schemas/purge/v1',
         dataFormats: ['application/json'],
@@ -106,12 +101,6 @@ export const BriandProtocol = defineModule({
         dataFormats: ['application/json'],
         encryptionRequired: true,
       },
-      /** Retired path retained in the v1 definition so existing wallets match exact-definition checks. */
-      appSuggestion: {
-        schema: 'https://briand.app/schemas/app-suggestion/v1',
-        dataFormats: ['application/json'],
-        encryptionRequired: true,
-      },
     },
     structure: {
       conversation: { $size: { max: 65_536 } },
@@ -128,10 +117,6 @@ export const BriandProtocol = defineModule({
         $size: { max: 262_144 },
         $tags: { $requiredTags: ['key'], $allowUndefinedTags: false, key: { type: 'string' } },
       },
-      opReceipt: {
-        $size: { max: 65_536 },
-        $tags: { $requiredTags: ['key'], $allowUndefinedTags: false, key: { type: 'string' } },
-      },
       purge: {
         $size: { max: 65_536 },
         $tags: { $requiredTags: ['key'], $allowUndefinedTags: false, key: { type: 'string' } },
@@ -141,7 +126,6 @@ export const BriandProtocol = defineModule({
       receipt: { $size: { max: 524_288 }, $tags: { $allowUndefinedTags: true } },
       app: { $size: { max: 524_288 }, $tags: { $allowUndefinedTags: true } },
       appVersion: { $size: { max: 524_288 }, $tags: { $allowUndefinedTags: true } },
-      appSuggestion: { $size: { max: 524_288 }, $tags: { $allowUndefinedTags: true } },
     },
   } as const,
   codecs: {
@@ -152,14 +136,12 @@ export const BriandProtocol = defineModule({
     feedback: recordCodecs.json<JsonData>(),
     attachment: attachmentCodec,
     catalog: recordCodecs.json<BrowserMetadata>(),
-    opReceipt: recordCodecs.json<BrowserMetadata>(),
     purge: recordCodecs.json<PurgeTombstoneRecord>(),
     policy: recordCodecs.json<Record<string, unknown>>(),
     review: recordCodecs.json<Record<string, unknown>>(),
     receipt: recordCodecs.json<Record<string, unknown>>(),
     app: recordCodecs.json<Record<string, unknown>>(),
     appVersion: recordCodecs.json<Record<string, unknown>>(),
-    appSuggestion: recordCodecs.json<Record<string, unknown>>(),
   },
 });
 

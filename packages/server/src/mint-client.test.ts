@@ -5,11 +5,9 @@ import { RSABSSA } from '@cloudflare/blindrsa-ts';
 import { BriandBlindTokenVerifier, type BlindIssuerJwk } from './blind-token-verifier.js';
 import { EntitlementLedger } from './entitlement-ledger.js';
 import {
-  claimInviteAndSplitForWallet,
   clearMintConfigCache,
   clearPendingBriandTokens,
   countMintTokenCredits,
-  createMemoryStorage,
   createStarterStorageMessageListener,
   fromBase64Url,
   getOnboardingMintTokens,
@@ -17,11 +15,9 @@ import {
   getSavedMintChangeCredits,
   hasUnresolvedOnboardingHandoff,
   isAllowedWalletOrigin,
-  migrateOnboardingTokensToOwner,
   planBriandAllocation,
   planStarterPack,
   prepareOnboardingStorageHandoff,
-  readOnboardingStorageHandoff,
   reconcileAndMigrateOnboardingTokens,
   redeemInviteForBriand,
   retryPendingBriandTokens,
@@ -36,6 +32,7 @@ import { OnboardingStorageHandoffStore } from './onboarding-handoff.js';
 const MINT_URL = 'https://mint.example.test';
 const API_BASE = 'https://api.briand.app';
 const SPLIT_KEY = 'briand:onboarding-storage-split:v1';
+const HANDOFF_KEY = 'briand:onboarding-handoff:v1';
 
 interface TestIssuerKey {
   jwk: BlindIssuerJwk;
@@ -44,7 +41,27 @@ interface TestIssuerKey {
   publicKey: CryptoKey;
 }
 
+function createMemoryStorage() {
+  const map = new Map<string, string>();
+  return {
+    getItem: (key: string) => map.get(key) ?? null,
+    setItem: (key: string, value: string) => {
+      map.set(key, value);
+    },
+    removeItem: (key: string) => {
+      map.delete(key);
+    },
+  };
+}
+
+const readStoredSplit = (storage: { getItem(key: string): string | null }) =>
+  JSON.parse(storage.getItem(SPLIT_KEY) ?? 'null') as {
+    tokens: BlindToken[];
+    blocksPerEndpoint: number;
+    storageMbPerNode: number;
+  } | null;
 const hasStoredSplit = (storage: { getItem(key: string): string | null }) => storage.getItem(SPLIT_KEY) !== null;
+const hasStoredHandoff = (storage: { getItem(key: string): string | null }) => storage.getItem(HANDOFF_KEY) !== null;
 
 let cachedTestIssuerKeys: Promise<Map<string, TestIssuerKey>> | undefined;
 
@@ -395,44 +412,47 @@ describe('src/mint-client blind invite redemption & allocation', () => {
     const ledger = new EntitlementLedger({ path: ':memory:', defaultEnforced: true });
     const storage = createMemoryStorage();
     const ownerDid = 'did:dht:starter104';
+    const { store, fetchFn } = createHandoffFetch(mint, { production: true });
 
     try {
-      const split = await claimInviteAndSplitForWallet({
+      const handoff = await prepareOnboardingStorageHandoff({
         inviteCode: 'ENBOX-STARTER104',
+        apiBase: API_BASE,
         blindTokenEndpoints: 2,
         mintUrl: MINT_URL,
         storage,
-        fetchFn: mint.fetchFn,
+        fetchFn,
       });
+      assert.ok(handoff);
+      const split = readStoredSplit(storage)!;
 
       // Exact subset [c16, c4] avoids extra /v1/exchange call (1 call for /v1/invites/redeem only).
       assert.equal(mint.getMintCalls(), 1);
       assert.equal(split.blocksPerEndpoint, 10);
       assert.equal(split.storageMbPerNode, 500);
       assert.equal(countMintTokenCredits(split.tokens, mint.config), 20);
-      assert.equal(split.remainingCredits, 84);
       assert.equal(countMintTokenCredits(getOnboardingMintTokens(storage), mint.config), 84);
       assert.equal(hasStoredSplit(storage), true);
 
-      // Repeating claimInviteAndSplitForWallet must return the exact split batch without hitting Mint or re-peeling.
-      const splitRepeat = await claimInviteAndSplitForWallet({
+      // Repeating prepareOnboardingStorageHandoff must reuse the stored handoff without hitting Mint or re-peeling.
+      const handoffRepeat = await prepareOnboardingStorageHandoff({
         inviteCode: 'ENBOX-STARTER104',
+        apiBase: API_BASE,
         blindTokenEndpoints: 2,
         mintUrl: MINT_URL,
         storage,
-        fetchFn: mint.fetchFn,
+        fetchFn,
       });
       assert.equal(mint.getMintCalls(), 1);
-      assert.deepEqual(splitRepeat, split);
+      assert.equal(handoffRepeat?.handoffId, handoff.handoffId);
 
-      assert.ok(migrateOnboardingTokensToOwner(ownerDid, storage) > 0);
+      // Wallet claims the 20cr storage split remotely; reconciliation clears split & migrates 84cr to Briand.
+      assert.ok((store.claim(handoff.handoffId)?.tokens.length ?? 0) >= 2);
+      const reconciled = await reconcileAndMigrateOnboardingTokens({ ownerDid, storage, fetchFn });
+      assert.ok(reconciled.migratedCount > 0);
+      assert.equal(reconciled.reclaim.claimed, true);
       assert.equal(getOnboardingMintTokens(storage).length, 0);
       assert.equal(getSavedMintChangeCredits(ownerDid, mint.config, storage), 84);
-      // Unclaimed popup split stays preserved until openerClaimed: true.
-      assert.equal(hasStoredSplit(storage), true);
-      const rawSplit = JSON.parse(storage.getItem(SPLIT_KEY) ?? '{}') as Record<string, unknown>;
-      storage.setItem(SPLIT_KEY, JSON.stringify({ ...rawSplit, openerClaimed: true }));
-      migrateOnboardingTokensToOwner(ownerDid, storage);
       assert.equal(hasStoredSplit(storage), false);
 
       const applied = await redeemInviteForBriand({
@@ -455,22 +475,26 @@ describe('src/mint-client blind invite redemption & allocation', () => {
   it('splits non-subset-aligned onboarding credits via /v1/exchange and checks wallet origin allowlist', async () => {
     const mint = await createTestMint();
     const storage = createMemoryStorage();
+    const { fetchFn } = createHandoffFetch(mint, { production: true });
 
     // 36 cr decomposes into [c16, c16, c4]. Plan calls for 4 blocks/node = 8 cr (needs /v1/exchange).
-    const split = await claimInviteAndSplitForWallet({
+    const handoff = await prepareOnboardingStorageHandoff({
       inviteCode: 'ENBOX-36CR',
+      apiBase: API_BASE,
       blindTokenEndpoints: 2,
       mintUrl: MINT_URL,
       storage,
-      fetchFn: mint.fetchFn,
+      fetchFn,
     });
+    assert.ok(handoff);
+    const split = readStoredSplit(storage)!;
     assert.equal(split.blocksPerEndpoint, 4);
     assert.equal(countMintTokenCredits(split.tokens, mint.config), 8);
-    assert.equal(split.remainingCredits, 28);
+    assert.equal(countMintTokenCredits(getOnboardingMintTokens(storage), mint.config), 28);
     assert.equal(mint.getMintCalls(), 2);
 
     assert.equal(isAllowedWalletOrigin('https://wallet.enbox.id'), true);
-    assert.equal(isAllowedWalletOrigin('https://orange-enbox-wallet.pages.dev'), true);
+    assert.equal(isAllowedWalletOrigin('https://orange-enbox-wallet.pages.dev'), false);
     assert.equal(isAllowedWalletOrigin('https://evil.example'), false);
     assert.equal(isAllowedWalletOrigin(''), false);
   });
@@ -506,7 +530,7 @@ describe('src/mint-client blind invite redemption & allocation', () => {
     const ownerDid = 'did:dht:reclaim-starter';
     const { reclaim } = await reconcileAndMigrateOnboardingTokens({ ownerDid, storage, fetchFn });
     assert.deepEqual([reclaim.reclaimed, reclaim.claimed, reclaim.restoredCredits], [true, false, 20]);
-    assert.equal(readOnboardingStorageHandoff(storage), null);
+    assert.equal(hasStoredHandoff(storage), false);
     assert.equal(hasStoredSplit(storage), false);
     assert.equal(getSavedMintChangeCredits(ownerDid, mint.config, storage), 104);
   });
@@ -1050,24 +1074,35 @@ describe('src/mint-client blind invite redemption & allocation', () => {
   it('merges existingSplit.tokens back into pool when re-splitting for a different blindTokenEndpoints count (conserving 100% of credits)', async () => {
     const mint = await createTestMint();
     const storage = createMemoryStorage();
+    const { fetchFn } = createHandoffFetch(mint, { production: true });
 
-    const split2 = await claimInviteAndSplitForWallet({
+    const h2 = await prepareOnboardingStorageHandoff({
       inviteCode: 'ENBOX-STARTER104',
+      apiBase: API_BASE,
       blindTokenEndpoints: 2,
       mintUrl: MINT_URL,
       storage,
-      fetchFn: mint.fetchFn,
+      fetchFn,
     });
-    assert.deepEqual([countMintTokenCredits(split2.tokens, mint.config), split2.remainingCredits], [20, 84]);
+    assert.ok(h2);
+    assert.deepEqual(
+      [
+        countMintTokenCredits(readStoredSplit(storage)!.tokens, mint.config),
+        countMintTokenCredits(getOnboardingMintTokens(storage), mint.config),
+      ],
+      [20, 84],
+    );
 
     const expectedPlan3 = planStarterPack(104, 3, mint.config);
-    const split3 = await claimInviteAndSplitForWallet({
+    const h3 = await prepareOnboardingStorageHandoff({
+      apiBase: API_BASE,
       blindTokenEndpoints: 3,
       mintUrl: MINT_URL,
       storage,
-      fetchFn: mint.fetchFn,
+      fetchFn,
     });
-    const split3Credits = countMintTokenCredits(split3.tokens, mint.config);
+    assert.ok(h3);
+    const split3Credits = countMintTokenCredits(readStoredSplit(storage)!.tokens, mint.config);
     const pool3Credits = countMintTokenCredits(getOnboardingMintTokens(storage), mint.config);
     assert.equal(split3Credits, expectedPlan3.storageCredits);
     assert.equal(pool3Credits, 104 - expectedPlan3.storageCredits);
@@ -1075,24 +1110,28 @@ describe('src/mint-client blind invite redemption & allocation', () => {
 
     // 2cr zero-remainder invite re-split for 1 node merges the 2cr split back instead of throwing
     const storage2 = createMemoryStorage();
-    const split2cr = await claimInviteAndSplitForWallet({
+    const h2cr = await prepareOnboardingStorageHandoff({
       inviteCode: 'ENBOX-2CR',
+      apiBase: API_BASE,
       blindTokenEndpoints: 2,
       mintUrl: MINT_URL,
       storage: storage2,
-      fetchFn: mint.fetchFn,
+      fetchFn,
     });
-    assert.equal(countMintTokenCredits(split2cr.tokens, mint.config), 2);
+    assert.ok(h2cr);
+    assert.equal(countMintTokenCredits(readStoredSplit(storage2)!.tokens, mint.config), 2);
     assert.equal(getOnboardingMintTokens(storage2).length, 0);
 
-    const split1Node = await claimInviteAndSplitForWallet({
+    const h1Node = await prepareOnboardingStorageHandoff({
+      apiBase: API_BASE,
       blindTokenEndpoints: 1,
       mintUrl: MINT_URL,
       storage: storage2,
-      fetchFn: mint.fetchFn,
+      fetchFn,
     });
+    assert.ok(h1Node);
     assert.equal(
-      countMintTokenCredits(split1Node.tokens, mint.config) +
+      countMintTokenCredits(readStoredSplit(storage2)!.tokens, mint.config) +
         countMintTokenCredits(getOnboardingMintTokens(storage2), mint.config),
       2,
       'Zero-remainder split must conserve all 2 credits on re-split',

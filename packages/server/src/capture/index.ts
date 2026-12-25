@@ -4,13 +4,14 @@ export {
   type CaptureInput,
   type CaptureRunOptions,
 } from './types.js';
-export { isExcerptSupported, parseGeneratedJson } from './parsing.js';
 export { readAuthorizedCollectionSnapshots } from './snapshots.js';
 export { validateRecordReferences } from './links.js';
 export {
   assertNoSecretData,
   findDeletableDescriptor,
   findWritableDescriptor,
+  isExcerptSupported,
+  parseGeneratedJson,
   validateCaptureInput,
 } from './validation.js';
 export { CaptureService } from './service.js';

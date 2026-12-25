@@ -153,7 +153,7 @@ export function protocolPaths(bundle: Pick<ProtocolBundle, 'definition' | 'schem
 const BASE32_LOWER_ALPHABET = 'abcdefghijklmnopqrstuvwxyz234567';
 
 /** RFC 4648 base32lower encoding without padding (matches multibase `b` CIDv1 encoding). */
-export function encodeBase32Lower(bytes: Uint8Array): string {
+function encodeBase32Lower(bytes: Uint8Array): string {
   let bits = 0;
   let value = 0;
   let out = '';

@@ -26,7 +26,6 @@ interface FakeContainer {
   region: string;
   ownerDid: string;
   ownerDidHash: string;
-  tier: string;
   state: 'started' | 'suspended';
   gatewayPublicKeyJwk?: { kty: 'OKP'; crv: 'Ed25519'; x: string };
   worker?: Awaited<ReturnType<typeof startWorkerMachineFromEnv>>;
@@ -106,13 +105,11 @@ class FakeCfWorkersControl {
           region: 'cloudflare',
           ownerDid,
           ownerDidHash,
-          tier: String(body.tier ?? 'starter'),
           state: 'suspended',
           gatewayPublicKeyJwk: body.gatewayPublicKeyJwk,
         };
         this.containers.set(ownerDidHash, container);
       } else {
-        if (body.tier) container.tier = String(body.tier);
         if (
           body.gatewayPublicKeyJwk &&
           JSON.stringify(body.gatewayPublicKeyJwk) !== JSON.stringify(container.gatewayPublicKeyJwk)
@@ -191,7 +188,6 @@ class FakeCfWorkersControl {
       region: container.region,
       volumeId: container.volumeId,
       ownerDidHash: container.ownerDidHash,
-      tier: container.tier,
     };
   }
 }
@@ -206,7 +202,6 @@ function gatewayEnv(dir: string, overrides: Record<string, string> = {}): NodeJS
     ENBOX_USAGE_DB: join(dir, 'usage.sqlite'),
     ENBOX_FLEET_DB: join(dir, 'fleet.sqlite'),
     ENBOX_OAUTH_DB: join(dir, 'oauth.sqlite'),
-    ENBOX_LOTS_ROOT_DIR: join(dir, 'lots'),
     ENBOX_OAUTH_MASTER_KEY: MASTER_KEY,
     BRIAND_CF_WORKERS_URL: CF_WORKERS_URL,
     ...overrides,
@@ -348,7 +343,7 @@ describe('Production Gateway boot path (index.ts wiring)', () => {
     }
   });
 
-  it('resolves per-workload OpenRouter models with OPENROUTER_MODEL and OPENROUTER_APP_MODEL fallbacks', () => {
+  it('resolves per-workload OpenRouter models with OPENROUTER_MODEL fallback', () => {
     const base = loadGatewayConfig({ OPENROUTER_MODEL: 'base-model' });
     assert.equal(base.model, 'base-model');
     assert.equal(base.safetyFallbackModel, 'base-model');
@@ -360,24 +355,16 @@ describe('Production Gateway boot path (index.ts wiring)', () => {
       webSearch: 'base-model',
     });
 
-    const appShared = loadGatewayConfig({
-      OPENROUTER_MODEL: 'base-model',
-      OPENROUTER_APP_MODEL: 'app-model',
-      ENBOX_SAFETY_FALLBACK_MODEL: 'fallback-m',
-    });
-    assert.equal(appShared.models.appPlanning, 'app-model');
-    assert.equal(appShared.models.appCode, 'app-model');
-    assert.equal(appShared.safetyFallbackModel, 'fallback-m');
-
     const custom = loadGatewayConfig({
       OPENROUTER_MODEL: 'base-model',
-      OPENROUTER_APP_MODEL: 'app-model',
+      ENBOX_SAFETY_FALLBACK_MODEL: 'fallback-m',
       OPENROUTER_CHAT_MODEL: 'chat-m',
       OPENROUTER_CATALOG_MODEL: 'cat-m',
       OPENROUTER_APP_PLANNING_MODEL: 'plan-m',
       OPENROUTER_APP_CODE_MODEL: 'code-m',
       OPENROUTER_SEARCH_MODEL: 'search-m',
     });
+    assert.equal(custom.safetyFallbackModel, 'fallback-m');
     assert.deepEqual(custom.models, {
       chat: 'chat-m',
       catalog: 'cat-m',
@@ -392,13 +379,6 @@ describe('Production Gateway boot path (index.ts wiring)', () => {
       resolveGatewayShutdownTimeouts(
         { cfWorkersControlUrl: 'http://workers.briand.internal', stateSyncUrl: 'http://state.briand.internal' },
         {},
-      ),
-      { drainTimeoutMs: 8_000, idleTimeoutMs: 5_000 },
-    );
-    assert.deepEqual(
-      resolveGatewayShutdownTimeouts(
-        { cfWorkersControlUrl: '', stateSyncUrl: '' },
-        { ENBOX_STATE_SYNC_URL: 'http://state.briand.internal' },
       ),
       { drainTimeoutMs: 8_000, idleTimeoutMs: 5_000 },
     );

@@ -137,7 +137,7 @@ export function createApp({
   activeOAuthIssuer.sealer.setEnclaveSessionBridge?.(coordinator);
   app.locals.coordinator = coordinator;
 
-  const activeCodeSandbox = codeSandbox ?? new LocalCodeSandboxRunner({ useBwrap: production ? 'required' : 'auto' });
+  const activeCodeSandbox = codeSandbox ?? new LocalCodeSandboxRunner();
   const activeWebFetchTool = webFetchTool ?? (() => createWebFetchTool());
   const createCreditGate = (minMicros: number) =>
     entitlementLedger
@@ -274,10 +274,6 @@ export function createApp({
     semanticIndex,
     siteOrigin,
     walletOrigins,
-    defaultDwnEndpoints,
-    didResolver,
-    didDhtNetwork,
-    dwnRpcClient,
     enclaveReadExecutor: coordinator,
     background: backgroundWorkspace,
     isAllowedOrigin,

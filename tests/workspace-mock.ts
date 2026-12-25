@@ -1,8 +1,7 @@
-import { mkdirSync } from 'node:fs';
-import { join } from 'node:path';
+import { readFileSync } from 'node:fs';
+import { inflateSync } from 'node:zlib';
 import type { Page } from '@playwright/test';
 import jsQR from 'jsqr';
-import sharp from 'sharp';
 import { PROTOCOL_CATALOG } from '@briand/shared/protocol-catalog';
 import { protocolPaths } from '@briand/shared/record-schema';
 import { APPS_PROTOCOL_URI } from '@briand/shared/workspace-protocol';
@@ -28,8 +27,7 @@ export const [watchlist, tasks] = appModules;
 export const STOCKS_PROTOCOL_URI = watchlist.protocol;
 export const EVENTS_BUNDLE = PROTOCOL_CATALOG.find(entry => entry.id === 'events')!;
 export const EVENTS_PROTOCOL_URI = EVENTS_BUNDLE.definition.module;
-export const BILLS_BUNDLE = PROTOCOL_CATALOG.find(entry => entry.id === 'bills')!;
-export const BILLS_PROTOCOL_URI = BILLS_BUNDLE.definition.module;
+export const BILLS_PROTOCOL_URI = PROTOCOL_CATALOG.find(entry => entry.id === 'bills')!.definition.module;
 
 export const artifactFile = (path: string, text: string) => ({
   path,
@@ -38,51 +36,7 @@ export const artifactFile = (path: string, text: string) => ({
   sha256: 'test',
 });
 
-function buildPreviewSvg(width: number, height: number, title: string): string {
-  const pad = width >= 800 ? 48 : 24;
-  const cardW = width - pad * 2;
-  return `<svg xmlns="http://www.w3.org/2000/svg" width="${width}" height="${height}" viewBox="0 0 ${width} ${height}">
-    <rect width="${width}" height="${height}" fill="#f4f7f3"/>
-    <rect width="${width}" height="68" fill="#ffffff"/>
-    <line x1="0" y1="68" x2="${width}" y2="68" stroke="#d9e4dc" stroke-width="2"/>
-    <text x="${pad}" y="42" font-family="sans-serif" font-size="22" font-weight="700" fill="#1b2c22">${title}</text>
-    <rect x="${width - pad - 110}" y="20" width="110" height="28" rx="14" fill="#e3f3e8"/>
-    <text x="${width - pad - 55}" y="39" text-anchor="middle" font-family="sans-serif" font-size="13" font-weight="600" fill="#175933">Sample data</text>
-    <rect x="${pad}" y="96" width="${cardW}" height="108" rx="14" fill="#ffffff" stroke="#d9e4dc" stroke-width="1.5"/>
-    <text x="${pad + 20}" y="136" font-family="sans-serif" font-size="18" font-weight="700" fill="#1b2c22">Opening Keynote · Decentralized Identity</text>
-    <text x="${pad + 20}" y="170" font-family="sans-serif" font-size="14" fill="#4b6355">Dec 17 · 10:00 AM · Main Auditorium</text>
-    <rect x="${pad}" y="224" width="${cardW}" height="108" rx="14" fill="#ffffff" stroke="#d9e4dc" stroke-width="1.5"/>
-    <text x="${pad + 20}" y="264" font-family="sans-serif" font-size="18" font-weight="700" fill="#1b2c22">Workshop · Personal Micro-Apps</text>
-    <text x="${pad + 20}" y="298" font-family="sans-serif" font-size="14" fill="#4b6355">Dec 17 · 1:30 PM · Studio B</text>
-    <rect x="${pad}" y="352" width="${cardW}" height="108" rx="14" fill="#ffffff" stroke="#d9e4dc" stroke-width="1.5"/>
-    <text x="${pad + 20}" y="392" font-family="sans-serif" font-size="18" font-weight="700" fill="#1b2c22">Speaker Dinner</text>
-    <text x="${pad + 20}" y="426" font-family="sans-serif" font-size="14" fill="#4b6355">Dec 17 · 7:00 PM · Harbor Bistro</text>
-  </svg>`;
-}
-
-let cachedPreviews: Promise<{ desktopPreviewJpeg: string; mobilePreviewJpeg: string }> | undefined;
-
-/**
- * Generates genuine nontrivial 1280x800 desktop and 390x844 mobile preview JPEGs via sharp (~5ms,
- * cached per worker) instead of launching Chromium in a file-level `test.beforeAll`, keeping
- * Playwright free to shard tests individually across CI runners.
- */
-export function getPreviewJpegs(): Promise<{ desktopPreviewJpeg: string; mobilePreviewJpeg: string }> {
-  cachedPreviews ??= Promise.all([
-    sharp(Buffer.from(buildPreviewSvg(1280, 800, 'Conference Itinerary')))
-      .jpeg({ quality: 82 })
-      .toBuffer()
-      .then(buf => buf.toString('base64')),
-    sharp(Buffer.from(buildPreviewSvg(390, 844, 'Conference Itinerary')))
-      .jpeg({ quality: 82 })
-      .toBuffer()
-      .then(buf => buf.toString('base64')),
-  ]).then(([desktopPreviewJpeg, mobilePreviewJpeg]) => ({ desktopPreviewJpeg, mobilePreviewJpeg }));
-  return cachedPreviews;
-}
-
 export async function mockWorkspace(page: Page, options: { connected?: boolean; granted?: string[] } = {}) {
-  const { desktopPreviewJpeg, mobilePreviewJpeg } = await getPreviewJpegs();
   await mockBrowserData(page, options);
   const granted = new Set(options.granted ?? [APPS_PROTOCOL_URI, ...appModules.map(module => module.protocol)]);
   const lastWrites: Record<string, string> = {
@@ -146,40 +100,11 @@ export async function mockWorkspace(page: Page, options: { connected?: boolean; 
     versionId: string;
     digest: string;
     files: ReturnType<typeof artifactFile>[];
-    previews?: Array<{
-      id: string;
-      caption: string;
-      width: number;
-      height: number;
-      viewport?: 'desktop' | 'mobile';
-      mimeType: 'image/jpeg';
-      data: string;
-    }>;
   } = {
     appId: app.appId,
     versionId,
     digest: 'test',
     files: [artifactFile('manifest.json', JSON.stringify(app.manifest))],
-    previews: [
-      {
-        id: 'desktop-overview',
-        caption: 'Desktop · Overview (sample data)',
-        width: 1280,
-        height: 800,
-        viewport: 'desktop',
-        mimeType: 'image/jpeg',
-        data: desktopPreviewJpeg,
-      },
-      {
-        id: 'mobile-overview',
-        caption: 'Mobile · Overview (sample data)',
-        width: 390,
-        height: 844,
-        viewport: 'mobile',
-        mimeType: 'image/jpeg',
-        data: mobilePreviewJpeg,
-      },
-    ],
   };
   await mockStandardApiRoutes(page, records, {
     requests,
@@ -329,19 +254,7 @@ export async function mockWorkspace(page: Page, options: { connected?: boolean; 
       await json({ error: `Unmocked ${path}` }, 404);
     },
   });
-  return {
-    requests,
-    records,
-    jobs,
-    reviews,
-    receipts,
-    apps,
-    app,
-    versionId,
-    artifact,
-    desktopPreviewJpeg,
-    mobilePreviewJpeg,
-  };
+  return { requests, records, jobs, reviews, receipts, apps, app, versionId, artifact };
 }
 
 export function makePublishedApp(
@@ -393,31 +306,85 @@ export function makePublishedAppJob(
 export const creator = (page: Page) => page.getByRole('dialog', { name: 'Create a personal app' });
 export const appRequirements = 'What should this app do? (optional)';
 
-export async function decodeQrPng(pngPath: string): Promise<string> {
-  const { data, info } = await sharp(pngPath).ensureAlpha().raw().toBuffer({ resolveWithObject: true });
-  const decoded = jsQR(new Uint8ClampedArray(data.buffer, data.byteOffset, data.byteLength), info.width, info.height);
-  return decoded?.data.trim() ?? '';
+function paethPredictor(a: number, b: number, c: number): number {
+  const p = a + b - c;
+  const pa = Math.abs(p - a);
+  const pb = Math.abs(p - b);
+  const pc = Math.abs(p - c);
+  return pa <= pb && pa <= pc ? a : pb <= pc ? b : c;
 }
 
-export async function captureThemeScreenshots(
-  page: Page,
-  name: string,
-  projectName: string,
-  target?: ReturnType<Page['locator']>,
-) {
-  const dir = process.env.BRIAND_CAPTURE_SCREENSHOTS;
-  if (!dir) return;
-  mkdirSync(dir, { recursive: true });
-  for (const theme of ['light', 'dark'] as const) {
-    await page.evaluate(t => {
-      document.documentElement.dataset.theme = t;
-    }, theme);
-    await page.waitForTimeout(120);
-    const outPath = join(dir, `${name}-${projectName}-${theme}.png`);
-    if (target) await target.screenshot({ path: outPath });
-    else await page.screenshot({ path: outPath });
+function decodePngToRgba(buf: Buffer): { data: Uint8ClampedArray; width: number; height: number } {
+  if (buf.length < 33 || buf.subarray(0, 8).toString('hex') !== '89504e470d0a1a0a') {
+    throw new Error('Invalid PNG signature');
   }
-  await page.evaluate(() => {
-    document.documentElement.dataset.theme = 'light';
-  });
+  let width = 0;
+  let height = 0;
+  let colorType = 6;
+  let palette: Buffer | undefined;
+  const idat: Buffer[] = [];
+  for (let off = 8; off + 12 <= buf.length; ) {
+    const len = buf.readUInt32BE(off);
+    const type = buf.subarray(off + 4, off + 8).toString('ascii');
+    const chunk = buf.subarray(off + 8, off + 8 + len);
+    off += 12 + len;
+    if (type === 'IHDR') {
+      width = chunk.readUInt32BE(0);
+      height = chunk.readUInt32BE(4);
+      colorType = chunk[9]!;
+    } else if (type === 'PLTE') palette = chunk;
+    else if (type === 'IDAT') idat.push(chunk);
+    else if (type === 'IEND') break;
+  }
+  const bpp = colorType === 6 ? 4 : colorType === 2 ? 3 : colorType === 4 ? 2 : 1;
+  const stride = width * bpp;
+  const raw = inflateSync(Buffer.concat(idat));
+  const recon = new Uint8Array(height * stride);
+  for (let y = 0; y < height; y++) {
+    const filter = raw[y * (stride + 1)]!;
+    const rowStart = y * stride;
+    const srcStart = y * (stride + 1) + 1;
+    for (let i = 0; i < stride; i++) {
+      const x = raw[srcStart + i]!;
+      const a = i >= bpp ? recon[rowStart + i - bpp]! : 0;
+      const b = y > 0 ? recon[rowStart - stride + i]! : 0;
+      const c = y > 0 && i >= bpp ? recon[rowStart - stride + i - bpp]! : 0;
+      recon[rowStart + i] =
+        (filter === 0
+          ? x
+          : filter === 1
+            ? x + a
+            : filter === 2
+              ? x + b
+              : filter === 3
+                ? x + ((a + b) >> 1)
+                : x + paethPredictor(a, b, c)) & 0xff;
+    }
+  }
+  const rgba = new Uint8ClampedArray(width * height * 4);
+  for (let p = 0; p < width * height; p++) {
+    const o = p * 4;
+    if (colorType === 6) rgba.set(recon.subarray(o, o + 4), o);
+    else if (colorType === 2) {
+      rgba[o] = recon[p * 3]!;
+      rgba[o + 1] = recon[p * 3 + 1]!;
+      rgba[o + 2] = recon[p * 3 + 2]!;
+      rgba[o + 3] = 255;
+    } else if (colorType === 3 && palette) {
+      const idx = recon[p]! * 3;
+      rgba[o] = palette[idx]!;
+      rgba[o + 1] = palette[idx + 1]!;
+      rgba[o + 2] = palette[idx + 2]!;
+      rgba[o + 3] = 255;
+    } else {
+      rgba[o] = rgba[o + 1] = rgba[o + 2] = recon[p * bpp]!;
+      rgba[o + 3] = colorType === 4 ? recon[p * 2 + 1]! : 255;
+    }
+  }
+  return { data: rgba, width, height };
+}
+
+export async function decodeQrPng(pngPath: string): Promise<string> {
+  const { data, width, height } = decodePngToRgba(readFileSync(pngPath));
+  return jsQR(data, width, height)?.data.trim() ?? '';
 }

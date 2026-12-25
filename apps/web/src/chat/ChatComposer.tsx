@@ -4,9 +4,7 @@ import { browserData } from '../enbox';
 import { errorText } from '../error-text';
 import { isEntitlementErrorCode, isRenewalRequiredError, isTenantInactiveError } from '../shared/ui';
 import type { WorkspaceAppState } from '../shell/useWorkspaceApp';
-import { isVoiceCaptureSupported } from '../voice-capture';
 import { VoiceDictationBar, VoiceDictationButton, VoiceDictationNotice } from '../voice/VoiceDictation';
-import { VoiceModeButton } from '../voice/VoiceModeOverlay';
 import AttachmentComposer, { AttachmentPicker } from './AttachmentComposer';
 
 export function ChatComposer({
@@ -145,7 +143,7 @@ export function ChatComposer({
             attachments.attachmentsAllowed &&
             attachments.draftAttachments.length > 0 &&
             !chat.busy
-              ? () => void chat.send(undefined, undefined, undefined, undefined, { quickCapture: true })
+              ? () => void chat.send(undefined, undefined, undefined, { quickCapture: true })
               : undefined
           }
         />
@@ -238,17 +236,6 @@ export function ChatComposer({
                       <Square size={14} fill="currentColor" />
                     </button>
                   </div>
-                ) : session.dataConnected &&
-                  !session.needsRenewal &&
-                  status.speechReady &&
-                  status.ttsReady &&
-                  isVoiceCaptureSupported() &&
-                  !chat.draft.trim() &&
-                  !attachments.draftAttachments.length ? (
-                  <VoiceModeButton
-                    disabled={chat.loadingChat || attachments.enablingAttachments || !!attachments.removingAttachment}
-                    onStart={chatVoice.openVoiceMode}
-                  />
                 ) : (
                   <button
                     className="send-button"

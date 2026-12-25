@@ -5,7 +5,6 @@ import { findDirectoryBundle } from './browser-protocols';
 
 export const EVENTS_MODULE_URI = 'https://enbox.id/modules/events/v1';
 export const TASKS_MODULE_URI = 'https://enbox.id/modules/tasks/v1';
-export const LEGACY_TASKS_MODULE_URI = 'https://enbox.id/protocols/tasks/v1';
 
 export interface ReceiptAppIdea {
   id: string;
@@ -87,13 +86,12 @@ export function deriveReceiptAppIdeas(input: { modules: readonly string[]; apps:
     }
   }
 
-  const tasksUri = uniqueModules.find(uri => uri === TASKS_MODULE_URI || uri === LEGACY_TASKS_MODULE_URI);
-  if (tasksUri && ideas.length < 2) {
+  if (uniqueModules.includes(TASKS_MODULE_URI) && ideas.length < 2) {
     ideas.push({
       id: 'tasks-today-upcoming',
       label: 'Today and upcoming',
       description: 'Focused checklist grouped by due date and priority.',
-      modules: [tasksUri],
+      modules: [TASKS_MODULE_URI],
       initialRequest:
         'Build a focused Today and Upcoming task board grouped by due date and priority, with quick completion toggles, filtering, and a clean form to add or edit tasks.',
     });

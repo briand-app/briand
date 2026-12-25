@@ -90,7 +90,6 @@ async function harness() {
   });
   const options = {
     getEnbox: async () => api,
-    authorizeProtocol: authorize,
     isAuthorized: async (uri: string) => allowed.has(uri),
   };
   return {
@@ -99,6 +98,7 @@ async function harness() {
     identity,
     dwn: harness.dwn,
     approveMethods,
+    authorize,
     service: new BrowserProtocolService(options),
     recreate: () => new BrowserProtocolService(options),
     api,
@@ -160,8 +160,8 @@ test('catalog modules support nested encrypted reads and appModules exposes pare
       !choices.some(choice => choice.protocol === ProfileDefinition.module),
       'The app bridge cannot read public-only Profile paths.',
     );
-    await h.service.authorize('stock-watchlists');
     const storedBundle = await h.service.bundle('stock-watchlists');
+    await h.authorize(storedBundle);
     const typed = h.api.using(browserTypedProtocol(storedBundle));
     const parent = await (typed.records.create as any)('watchlist', {
       from: h.api.connectedDid,
@@ -172,19 +172,16 @@ test('catalog modules support nested encrypted reads and appModules exposes pare
       parentContextId: parent.contextId,
       data: { symbol: 'AAPL', state: 'watching' },
     });
-    const loadedChild = await h.recreate().getRecord('stock-watchlists', {
-      path: 'watchlist/stock',
-      recordId: child.id,
-    });
-    assert.equal(loadedChild.parentContextId, parent.contextId);
-    assert.equal(loadedChild.encrypted, true);
-    assert.deepEqual(loadedChild.data, { symbol: 'AAPL', state: 'watching' });
     const listedChildren = await h.recreate().records('stock-watchlists', {
       path: 'watchlist/stock',
       parentContextId: parent.contextId,
     });
     assert.equal(listedChildren.records.length, 1);
-    assert.equal(listedChildren.records[0]!.id, child.id);
+    const loadedChild = listedChildren.records[0]!;
+    assert.equal(loadedChild.id, child.id);
+    assert.equal(loadedChild.parentContextId, parent.contextId);
+    assert.equal(loadedChild.encrypted, true);
+    assert.deepEqual(loadedChild.data, { symbol: 'AAPL', state: 'watching' });
   } finally {
     await h.close();
   }
@@ -351,9 +348,9 @@ test('the directory reports when each readable module was last written, for orde
     const entry = async () => (await h.recreate().list()).find(item => item.id === 'bookmarks');
     assert.ok(await entry());
     assert.equal((await entry())?.lastWrite, undefined, 'unreadable modules carry no timestamp');
-    await h.service.authorize('bookmarks');
-    assert.equal((await entry())?.lastWrite, undefined, 'an empty module has no writes yet');
     const bookmarksBundle = await h.service.bundle('bookmarks');
+    await h.authorize(bookmarksBundle);
+    assert.equal((await entry())?.lastWrite, undefined, 'an empty module has no writes yet');
     const saved = await (h.api.using(browserTypedProtocol(bookmarksBundle)).records.create as any)('bookmark', {
       from: h.api.connectedDid,
       data: { title: 'Directory order', url: 'https://example.com/directory' },
@@ -371,7 +368,6 @@ test('appModules keeps packaged collections available if imports fail and marks 
     getEnbox: async () => {
       throw new Error('Network temporarily unavailable');
     },
-    authorizeProtocol: async () => {},
     approvedProtocols: async () => ['https://enbox.id/modules/stock-watchlists/v1'],
   });
   const choices = await service.appModules();

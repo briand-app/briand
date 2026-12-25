@@ -1,7 +1,6 @@
 import { useEffect, useMemo, useState } from 'react';
 import {
   BookOpen,
-  Check,
   ChevronDown,
   Clock,
   EyeOff,
@@ -31,6 +30,7 @@ import { backgroundApi } from '../background-client';
 import { watchChanges } from '../change-stream';
 import { browserData } from '../enbox';
 import { EmptyState, PageHeader, PanelFallback, errorText, timeAgo } from '../shared/ui';
+import { MemorySuggestionCard, memoryProvenanceBadge } from './MemorySuggestionCard';
 
 export type MemoryFilterTab = 'all' | 'decisions' | 'preferences' | 'review';
 
@@ -107,25 +107,6 @@ function kindLabel(kind?: string, category?: string): string {
   if (category === 'profile') return 'About you';
   if (category === 'project') return 'Project';
   return category ? category[0].toUpperCase() + category.slice(1) : 'Note';
-}
-
-function connectorBadge(memory: Memory): { label: string; verified: boolean } | null {
-  const prov = memory.provenance;
-  const isExternal = memory.originClass === 'agent' || memory.originClass === 'external';
-  if (!isExternal) return null;
-
-  if (prov?.verifiedOrigin) {
-    try {
-      const host = new URL(prov.verifiedOrigin).hostname;
-      return { label: `Suggested from ${host} (verified)`, verified: true };
-    } catch {
-      // Fall through to unverified label
-    }
-  }
-  if (prov?.displayName && prov.displayName.trim()) {
-    return { label: `Suggested from ${prov.displayName.trim()} (unverified tool)`, verified: false };
-  }
-  return { label: 'Suggested from connected tool', verified: false };
 }
 
 /** Full-page view of what Briand remembers about the user across chats and connected tools. */
@@ -527,69 +508,84 @@ export default function MemoryPanel({
                 const sourceTitle = sourceConvId
                   ? conversationTitles.get(sourceConvId) || 'Original conversation'
                   : undefined;
-                const extBadge = connectorBadge(memory);
+                const extBadge = memoryProvenanceBadge(memory);
                 const hasConflict = !!memory.slotKey && conflictSlots.has(memory.slotKey);
                 const unreviewed = memory.status === 'unreviewed';
                 const cited = memory.id === targetMemoryId;
+                const header = (
+                  <div className="memory-meta">
+                    <span className="memory-kind-pill">{kindLabel(memory.kind, memory.category)}</span>
+                    <span className={`memory-status-badge ${unreviewed ? 'needs-review' : 'confirmed'}`}>
+                      {unreviewed ? 'Needs quick check' : 'Confirmed'}
+                    </span>
+                    {extBadge && (
+                      <span className={`memory-provenance-badge ${extBadge.verified ? 'verified' : 'unverified'}`}>
+                        {extBadge.verified ? <ShieldCheck size={13} /> : <ShieldAlert size={13} />}
+                        {extBadge.label}
+                      </span>
+                    )}
+                    <time>{niceDate(memory.updatedAt)}</time>
+                  </div>
+                );
+                const conflictNote = hasConflict ? (
+                  <div className="memory-conflict-note" role="status">
+                    Two active notes cover this topic — confirm the one to keep or hide the other.
+                  </div>
+                ) : null;
+                const sourceLink =
+                  sourceConvId && sourceTitle ? (
+                    <button
+                      type="button"
+                      className="memory-source-link"
+                      onClick={() => onOpenConversation(sourceConvId)}
+                    >
+                      <MessageCircle size={13} />
+                      <span>From: {sourceTitle}</span>
+                    </button>
+                  ) : null;
+                const standardActions = (
+                  <>
+                    <button type="button" onClick={() => onEdit(memory)} disabled={disabled}>
+                      <Pencil size={14} /> Edit
+                    </button>
+                    <button type="button" onClick={() => onHide(memory)} disabled={disabled}>
+                      <EyeOff size={14} /> Hide
+                    </button>
+                    <button type="button" onClick={() => onForget(memory)} disabled={disabled}>
+                      <Trash2 size={14} /> Forget
+                    </button>
+                  </>
+                );
+                if (unreviewed) {
+                  return (
+                    <MemorySuggestionCard
+                      key={memory.id}
+                      memory={memory}
+                      variant="memory"
+                      disabled={disabled}
+                      cited={cited}
+                      header={header}
+                      beforeContent={conflictNote}
+                      footerStart={sourceLink}
+                      extraActions={standardActions}
+                      onConfirm={target => void handleConfirm(target)}
+                    />
+                  );
+                }
                 return (
                   <article
-                    className={`memory-card ${unreviewed ? 'needs-review' : ''}${cited ? ' is-cited' : ''}`}
+                    className={`memory-card${cited ? ' is-cited' : ''}`}
                     key={memory.id}
                     data-memory-id={memory.id}
                     data-cited={cited ? 'true' : undefined}
                     tabIndex={cited ? -1 : undefined}
                   >
-                    <div className="memory-meta">
-                      <span className="memory-kind-pill">{kindLabel(memory.kind, memory.category)}</span>
-                      <span className={`memory-status-badge ${unreviewed ? 'needs-review' : 'confirmed'}`}>
-                        {unreviewed ? 'Needs quick check' : 'Confirmed'}
-                      </span>
-                      {extBadge && (
-                        <span className={`memory-provenance-badge ${extBadge.verified ? 'verified' : 'unverified'}`}>
-                          {extBadge.verified ? <ShieldCheck size={13} /> : <ShieldAlert size={13} />}
-                          {extBadge.label}
-                        </span>
-                      )}
-                      <time>{niceDate(memory.updatedAt)}</time>
-                    </div>
-                    {hasConflict && (
-                      <div className="memory-conflict-note" role="status">
-                        Two active notes cover this topic — confirm the one to keep or hide the other.
-                      </div>
-                    )}
+                    {header}
+                    {conflictNote}
                     <p>{memory.content}</p>
                     <div className="memory-footer">
-                      {sourceConvId && sourceTitle && (
-                        <button
-                          type="button"
-                          className="memory-source-link"
-                          onClick={() => onOpenConversation(sourceConvId)}
-                        >
-                          <MessageCircle size={13} />
-                          <span>From: {sourceTitle}</span>
-                        </button>
-                      )}
-                      <div className="memory-actions">
-                        {unreviewed && (
-                          <button
-                            type="button"
-                            className="memory-confirm-btn"
-                            onClick={() => void handleConfirm(memory)}
-                            disabled={disabled}
-                          >
-                            <Check size={14} /> Confirm
-                          </button>
-                        )}
-                        <button type="button" onClick={() => onEdit(memory)} disabled={disabled}>
-                          <Pencil size={14} /> Edit
-                        </button>
-                        <button type="button" onClick={() => onHide(memory)} disabled={disabled}>
-                          <EyeOff size={14} /> Hide
-                        </button>
-                        <button type="button" onClick={() => onForget(memory)} disabled={disabled}>
-                          <Trash2 size={14} /> Forget
-                        </button>
-                      </div>
+                      {sourceLink}
+                      <div className="memory-actions">{standardActions}</div>
                     </div>
                   </article>
                 );

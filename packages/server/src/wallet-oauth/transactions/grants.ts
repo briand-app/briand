@@ -24,7 +24,7 @@ import { BRIAND_PROTOCOL_URI, BriandProtocol } from '@briand/shared/briand-proto
 import { resolveOwnerDwnEndpoints } from '../../dwn-endpoints.js';
 import type { EncryptedTransactionPayload, VerifiedWalletSession } from './types.js';
 
-export const CORE_DELEGATED_PROTOCOLS = [BRIAND_PROTOCOL_URI, PROFILE_PROTOCOL_URI] as const;
+const CORE_DELEGATED_PROTOCOLS = [BRIAND_PROTOCOL_URI, PROFILE_PROTOCOL_URI] as const;
 
 export function buildReadOnlyPermissionRequest(definition: ModuleDefinition): ConnectPermissionRequest {
   return {
@@ -144,7 +144,6 @@ export async function verifyConnectResponsePayload(params: {
       nonce: activeRequest.nonce,
       state: activeRequest.state,
       ...(walletEpk ? { handshakeKey: walletEpk } : {}),
-      ...(payload.expectedOwnerDid ? { providerDid: payload.expectedOwnerDid } : {}),
     },
   });
   if (!connectRes.authenticationProof) {
@@ -178,7 +177,6 @@ export async function verifyConnectResponsePayload(params: {
   return {
     verifiedProof,
     verifiedSession: {
-      mode: 'delegate-read',
       ownerDid: verifiedProof.subject,
       providerDid: connectRes.providerDid,
       authenticatedAt: verifiedProof.issuedAt,

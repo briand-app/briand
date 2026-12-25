@@ -19,11 +19,11 @@ import { generateAppFixtures, resolveFixtureDateAnchor } from './microapp-fixtur
 import {
   captureAppPreviewsWithReport,
   formatRuntimeIssuesForRepair,
-  sanitizePreviewScreenshots,
   type AppRuntimeIssue,
 } from './microapps/screenshots/index.js';
+import { appIdPattern, versionIdPattern } from './microapps/validation.js';
 import { coalesceAbortable, type CoalescedEntry } from './app-data-sources.js';
-import { executeSandboxedCommand, type UseBwrapMode } from './worker-sandbox.js';
+import { executeSandboxedCommand } from './worker-sandbox.js';
 import { buildStoredZip } from './zip-archive.js';
 
 export class MicroAppBuildError extends Error {
@@ -69,7 +69,6 @@ const templateFiles = [
 ];
 
 const sha = (value: string | Uint8Array) => createHash('sha256').update(value).digest('hex');
-const identifier = (value: string) => /^[a-z0-9][a-z0-9-]{8,79}$/.test(value);
 const appVersionId = (input: AppBuildPackage, runtimeFingerprint: string, fixtureDigest: string) =>
   `v-${sha(canonicalJson({ input, runtimeFingerprint, fixtureDigest })).slice(0, 40)}`;
 
@@ -372,8 +371,6 @@ export class MicroAppArtifactStore {
   constructor(
     private readonly options: {
       rootDir: string;
-      useBwrap?: UseBwrapMode;
-      bwrapBinary?: string;
       activeChildrenSink?: Set<ChildProcess>;
       templateDir?: string;
       dependencyDir?: string;
@@ -382,22 +379,12 @@ export class MicroAppArtifactStore {
       /** Total outer deadline for remote builder attempts (defaults to 210s so retries stay under the 240s coordinator timeout). */
       remoteBuilderTimeoutMs?: number;
       capturePreviews?: boolean;
-      /** When capturePreviews is enabled, reject builds that fail headless runtime checks (default: true). */
-      verifyRuntime?: boolean;
       /** Optional clock override for deterministic fixtureDate tests. */
       now?: () => number;
       /** When true (used by the stateless remote builder), do not retain completed artifact copies on disk. */
       ephemeralArtifacts?: boolean;
     },
   ) {}
-
-  buildSourceFiles(input: SourceExportInput): Promise<Record<string, string>> {
-    return buildSourceFiles(input, { templateDir: this.options.templateDir, now: this.options.now });
-  }
-
-  buildSourceZip(input: SourceExportInput): Promise<Buffer> {
-    return buildSourceZip(input, { templateDir: this.options.templateDir, now: this.options.now });
-  }
 
   async build(
     input: AppBuildPackage,
@@ -407,7 +394,7 @@ export class MicroAppArtifactStore {
     if (
       !isRecord(input) ||
       !isRecord(input.manifest) ||
-      !identifier(input.manifest.appId) ||
+      !appIdPattern.test(input.manifest.appId) ||
       input.manifest.runtimeVersion !== 1 ||
       !Array.isArray(input.modules) ||
       !input.modules.length ||
@@ -505,9 +492,6 @@ export class MicroAppArtifactStore {
         timeoutMs: 60_000,
         maxOutputBytes: 32_000,
         strictMaxOutput: true,
-        extraReadOnlyPaths: [dependencyDir],
-        useBwrap: this.options.useBwrap,
-        bwrapBinary: this.options.bwrapBinary,
         activeChildrenSink: this.options.activeChildrenSink,
         signal: buildOptions?.signal,
       });
@@ -534,23 +518,20 @@ export class MicroAppArtifactStore {
         data: bytes.toString('base64'),
       }));
       const digest = sha(canonicalJson(files.map(({ path, sha256, size }) => ({ path, sha256, size }))));
-      let previews: AppArtifact['previews'] = [];
       let verification: AppVerificationSummary;
       if (this.options.capturePreviews) {
         const report = await captureAppPreviewsWithReport(join(workDir, 'dist'), {
           requireWalletUi: input.requireWalletUi,
         });
         const blocking = report.issues.filter(issue => issue.severity === 'error');
-        const enforceRuntime = this.options.verifyRuntime !== false;
         verification = assertArtifactVerification(report.verification, {
           requireWalletUi: input.requireWalletUi,
           allowSkipped: false,
-          rejectFailedStatus: enforceRuntime,
-          checkCompleteness: enforceRuntime,
-          blockingIssues: enforceRuntime ? blocking : undefined,
+          rejectFailedStatus: true,
+          checkCompleteness: true,
+          blockingIssues: blocking,
           sourceLabel: 'Headless app',
         });
-        previews = report.previews;
       } else {
         verification = {
           status: 'skipped',
@@ -564,7 +545,6 @@ export class MicroAppArtifactStore {
         versionId,
         digest,
         files,
-        ...(previews.length ? { previews } : {}),
         verification,
       };
       if (!ephemeral) {
@@ -675,7 +655,6 @@ export class MicroAppArtifactStore {
       label: 'Remote builder artifact',
       checkSizeLimits: true,
     });
-    const sanitizedPreviews = sanitizePreviewScreenshots(artifact.previews);
     const artifactVerification = assertArtifactVerification(artifact.verification, {
       requireWalletUi: input.requireWalletUi,
       allowSkipped: false,
@@ -687,7 +666,6 @@ export class MicroAppArtifactStore {
       versionId: artifact.versionId,
       digest: artifact.digest,
       files: artifact.files,
-      ...(sanitizedPreviews.length ? { previews: sanitizedPreviews } : {}),
       verification: artifactVerification,
     };
     await writeArtifactAtomically(root, validatedArtifact);
@@ -695,7 +673,7 @@ export class MicroAppArtifactStore {
   }
 
   async read(appId: string, versionId: string): Promise<AppArtifact> {
-    if (!identifier(appId) || !/^v-[a-f0-9]{40}$/.test(versionId))
+    if (!appIdPattern.test(appId) || !versionIdPattern.test(versionId))
       throw new MicroAppBuildError('App artifact not found.', 'APP_ARTIFACT_NOT_FOUND', 404);
     let raw: unknown;
     try {
@@ -720,7 +698,7 @@ export class MicroAppArtifactStore {
   }
 
   async deleteApp(appId: string): Promise<void> {
-    if (!identifier(appId)) throw new MicroAppBuildError('Invalid app ID.', 'INVALID_APP_ID', 400);
+    if (!appIdPattern.test(appId)) throw new MicroAppBuildError('Invalid app ID.', 'INVALID_APP_ID', 400);
     await rm(join(this.options.rootDir, appId), { recursive: true, force: true });
   }
 }

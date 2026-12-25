@@ -1,5 +1,4 @@
 import { hkdfSync } from 'node:crypto';
-import { mkdirSync } from 'node:fs';
 import type { AppArtifact, AppBuildPackage } from '@briand/shared/app-artifacts';
 import {
   getBackgroundDataOperationMeta,
@@ -63,7 +62,6 @@ export class CloudCoordinator implements EnclaveDelegatedSessionBridge, EnclaveD
   readonly fleetLedger: FleetLedger;
   readonly provisioner: MachineProvisioner;
   private readonly ownsProvisioner: boolean;
-  private readonly lotsRootDir: string;
   private readonly defaultDwnEndpoints: string[];
   private readonly idleTimeoutMs: number;
   /** @internal */ fetchImpl: typeof fetch;
@@ -90,7 +88,6 @@ export class CloudCoordinator implements EnclaveDelegatedSessionBridge, EnclaveD
 
   constructor(options: CloudCoordinatorOptions) {
     this.fleetLedger = options.fleetLedger;
-    this.lotsRootDir = options.lotsRootDir ?? resolveDefaultLotsRootDir(options.fleetLedger);
     this.triggerMasterSecret = resolveDefaultTriggerMasterSecret(options.fleetLedger, options.oauthMasterKey);
     this.jobs = new BackgroundJobLedger({
       path:
@@ -103,11 +100,8 @@ export class CloudCoordinator implements EnclaveDelegatedSessionBridge, EnclaveD
       this.jobs,
       options.onJobDiagnostic ? { onDiagnostic: options.onJobDiagnostic } : undefined,
     );
-    mkdirSync(this.lotsRootDir, { recursive: true, mode: 0o700 });
     this.defaultDwnEndpoints = options.defaultDwnEndpoints ?? [...DEFAULT_DWN_ENDPOINTS];
-    this.idleTimeoutMs =
-      options.idleTimeoutMs ??
-      (typeof options.idleTimeoutSeconds === 'number' ? options.idleTimeoutSeconds * 1000 : 60_000);
+    this.idleTimeoutMs = options.idleTimeoutMs ?? 60_000;
     this.fetchImpl = options.fetchImpl ?? fetch;
     // Checks normally answer in seconds, but a machine fresh from a cold start has been seen to take most of a
     // minute, and a slow answer is better than a false alarm. Reads and writes reach the owner's DWN and can take
@@ -131,10 +125,8 @@ export class CloudCoordinator implements EnclaveDelegatedSessionBridge, EnclaveD
       this.ownsProvisioner = false;
     } else {
       provisioner = new LocalWorkerMachineProvisioner({
-        rootDir: this.lotsRootDir,
+        rootDir: options.lotsRootDir ?? resolveDefaultLotsRootDir(options.fleetLedger),
         defaultDwnEndpoints: this.defaultDwnEndpoints,
-        useBwrap: options.useBwrap,
-        bwrapBinary: options.bwrapBinary,
         dwnSessionPoolOptions: options.dwnSessionPoolOptions,
         now: this.now,
       });
@@ -339,16 +331,13 @@ export class CloudCoordinator implements EnclaveDelegatedSessionBridge, EnclaveD
     return accounts;
   }
 
-  async ensureMachine(accountId: string, tier?: string): Promise<ProvisionedMachine> {
+  async ensureMachine(accountId: string): Promise<ProvisionedMachine> {
     await this.beforeMachineWake?.(accountId);
     const existing = this.fleetLedger.getMachine(accountId);
-    const targetTier = tier ?? existing?.tier ?? 'standard';
     const keys = await this.gatewayKeysPromise;
     const provisioned = await this.provisioner.ensureMachine({
       ownerDid: accountId,
-      accountId,
       ownerDidHash: fullOwnerHash(accountId),
-      tier: targetTier,
       knownMachineId: existing?.machineId,
       knownVolumeId: existing?.volumeId,
       gatewayPublicKeyJwk: keys.publicKeyJwk,
@@ -367,7 +356,6 @@ export class CloudCoordinator implements EnclaveDelegatedSessionBridge, EnclaveD
       this.syncedAwakeMachines.delete(accountId);
     }
     const row = this.fleetLedger.ensureMachine(accountId, {
-      tier: targetTier,
       machineId: provisioned.machineId,
       volumeId: provisioned.volumeId,
       region: provisioned.region,
@@ -407,13 +395,11 @@ export class CloudCoordinator implements EnclaveDelegatedSessionBridge, EnclaveD
       const waited = Date.now();
       const ensured = await this.ensureMachine(accountId);
       const found = Date.now();
-      const preCheck = this.fleetLedger.getMachine(accountId)!;
 
       const keys = await this.gatewayKeysPromise;
       const woke = await this.provisioner
         .wakeMachine(ensured.machineId, {
           ownerDid: accountId,
-          tier: preCheck.tier,
           gatewayPrivateKey: keys.privateKey,
           gatewayPublicKeyJwk: keys.publicKeyJwk,
         })
@@ -492,7 +478,6 @@ export class CloudCoordinator implements EnclaveDelegatedSessionBridge, EnclaveD
       const keys = await this.gatewayKeysPromise;
       await this.provisioner.suspendMachine(row.machineId, {
         ownerDid: accountId,
-        tier: row.tier,
         gatewayPrivateKey: keys.privateKey,
       });
       this.syncedAwakeMachines.delete(accountId);
@@ -613,7 +598,6 @@ export class CloudCoordinator implements EnclaveDelegatedSessionBridge, EnclaveD
       volumeId: string;
       accountId: string | null;
       region: string;
-      tier: string;
       ledgerStatus: string;
       liveState: string | null;
       activeComputeSeconds: number;
@@ -631,7 +615,6 @@ export class CloudCoordinator implements EnclaveDelegatedSessionBridge, EnclaveD
         volumeId: row.volumeId,
         accountId: row.accountId,
         region: live?.region ?? row.region,
-        tier: row.tier,
         ledgerStatus: row.status,
         liveState: live?.state ?? null,
         activeComputeSeconds: row.activeComputeSeconds,
@@ -649,7 +632,6 @@ export class CloudCoordinator implements EnclaveDelegatedSessionBridge, EnclaveD
         volumeId: live.volumeId ?? '',
         accountId: null,
         region: live.region,
-        tier: live.tier ?? 'standard',
         ledgerStatus: 'orphaned',
         liveState: live.state,
         activeComputeSeconds: 0,
@@ -668,7 +650,7 @@ export class CloudCoordinator implements EnclaveDelegatedSessionBridge, EnclaveD
     };
   }
 
-  async adminDestroyMachine(machineIdOrAccountId: string, _options?: { deleteVolume?: boolean }) {
+  async adminDestroyMachine(machineIdOrAccountId: string) {
     const match = this.fleetLedger
       .listAllMachines()
       .find(m => m.machineId === machineIdOrAccountId || m.accountId === machineIdOrAccountId);
@@ -688,7 +670,7 @@ export class CloudCoordinator implements EnclaveDelegatedSessionBridge, EnclaveD
     return { machineId: machineIdOrAccountId, accountId: null, ...result };
   }
 
-  async adminDestroyAllMachines(_options?: { deleteVolumes?: boolean }) {
+  async adminDestroyAllMachines() {
     const ledgerRows = this.fleetLedger.listAllMachines();
     await this.drainLifecycle();
 

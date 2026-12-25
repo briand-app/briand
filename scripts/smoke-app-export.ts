@@ -4,7 +4,7 @@ import { mkdir, mkdtemp, rm, stat, writeFile } from 'node:fs/promises';
 import { tmpdir } from 'node:os';
 import { dirname, join, resolve } from 'node:path';
 import { promisify } from 'node:util';
-import { MicroAppArtifactStore } from '@briand/server/microapp-artifacts';
+import { buildSourceFiles, buildSourceZip } from '@briand/server/microapp-artifacts';
 import { findModule, moduleFingerprintSource } from '@briand/shared/module-directory';
 import { protocolPaths } from '@briand/shared/record-schema';
 
@@ -13,10 +13,6 @@ const root = await mkdtemp(join(tmpdir(), 'briand-export-smoke-'));
 try {
   const bundle = findModule('stock-watchlists')!.bundle;
   const watchlistUri = bundle.definition.module;
-  const store = new MicroAppArtifactStore({
-    rootDir: join(root, 'artifacts'),
-    useBwrap: false,
-  });
   const sourceInput = {
     manifest: {
       schemaVersion: 1 as const,
@@ -40,9 +36,9 @@ try {
       css: 'body{font-family:system-ui;margin:0}main{padding:24px}',
     },
   };
-  const zip = await store.buildSourceZip(sourceInput);
+  const zip = await buildSourceZip(sourceInput);
   if (zip.readUInt32LE(0) !== 0x04034b50) throw new Error('Expected valid ZIP archive header.');
-  const files = await store.buildSourceFiles(sourceInput);
+  const files = await buildSourceFiles(sourceInput);
   const exported = join(root, 'exported');
   await mkdir(exported);
   for (const [name, data] of Object.entries(files)) {

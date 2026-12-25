@@ -38,6 +38,19 @@
   font-size: 16px;
   font-weight: 650;
 }
+.activity-archive {
+  margin-top: 28px;
+  border: 1px solid var(--line);
+  border-radius: var(--radius-lg);
+  background: var(--surface);
+  padding: 14px 18px;
+}
+.activity-archive > summary {
+  font-size: 14px;
+  font-weight: 600;
+  color: var(--ink-2);
+  cursor: pointer;
+}
 
 /* Inbox tabs + Briefings & Routines (tokens only for light/dark parity) */
 .inbox-tabs {
@@ -213,5 +226,8 @@
   }
   .capture-review-card .review-actions .button {
     flex: 1 1 auto;
+  }
+  .activity-archive {
+    padding: 12px 14px;
   }
 }

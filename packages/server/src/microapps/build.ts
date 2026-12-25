@@ -107,74 +107,58 @@ async function ensureAppStartedRecord(
   service: MicroAppService,
   ctx: BuildRuntimeContext,
   createdAt: string,
-): Promise<PersonalApp> {
+): Promise<void> {
   const { state, context, owner, input } = ctx;
+  if (state.started) return;
   const manifest = state.manifest!;
-  const initial: PersonalApp = stripUndefined({
-    ...state.previous,
-    schemaVersion: 1,
-    appId: state.appId,
-    name: manifest.name,
-    description: manifest.description,
-    status: 'building',
-    manifest,
-    createdAt: state.previous?.createdAt ?? createdAt,
-    updatedAt: createdAt,
-    createdByActor: state.previous?.createdByActor ?? context.lease.job.origin?.actorId,
-    createdByGeneration:
-      !state.previous && context.lease.job.origin?.channel === 'mcp'
-        ? context.lease.job.origin.grantGeneration
-        : state.previous?.createdByGeneration,
-    createdByLineage:
-      !state.previous && context.lease.job.origin?.channel === 'mcp'
-        ? (context.lease.job.origin.lineageGeneration ?? context.lease.job.origin.grantGeneration)
-        : state.previous?.createdByLineage,
-  });
-  if (!state.started) {
-    const startedKey =
-      context.lease.job.attempts > 1
-        ? `${context.lease.job.id}:app-started:${context.lease.job.attempts}`
-        : `${context.lease.job.id}:app-started`;
-    await service.mutateAppRecord(
-      owner,
-      state.appId,
-      startedKey,
-      context,
-      existing => {
-        const retryingFailed = existing?.status === 'failed' && !existing.currentVersion && !existing.publishedVersion;
-        return stripUndefined({
-          ...(existing ?? initial),
-          schemaVersion: 1,
-          appId: state.appId,
-          name: retryingFailed ? initial.name : (existing?.name ?? initial.name),
-          description: retryingFailed ? initial.description : (existing?.description ?? initial.description),
-          status: existing?.publishedVersion ? 'published' : existing?.currentVersion ? 'preview' : 'building',
-          manifest: retryingFailed ? initial.manifest : (existing?.manifest ?? initial.manifest),
-          createdAt: existing?.createdAt ?? initial.createdAt,
-          updatedAt: createdAt,
-          createdByActor: existing?.createdByActor ?? initial.createdByActor,
-          createdByGeneration: existing?.createdByGeneration ?? initial.createdByGeneration,
-          createdByLineage: existing?.createdByLineage ?? initial.createdByLineage,
-          buildJobId: context.lease.job.id,
-        });
-      },
-      {
-        requireExisting: Boolean(input.appId),
-        isApplied: existing =>
-          Boolean(existing && existing.buildJobId === context.lease.job.id && existing.status !== 'failed'),
-      },
-    );
-    state.started = true;
-    ctx.persistCheckpoint('app_started');
-  }
-  return initial;
+  const mcpOrigin =
+    !state.previous && context.lease.job.origin?.channel === 'mcp' ? context.lease.job.origin : undefined;
+  const startedKey =
+    context.lease.job.attempts > 1
+      ? `${context.lease.job.id}:app-started:${context.lease.job.attempts}`
+      : `${context.lease.job.id}:app-started`;
+  await service.mutateAppRecord(
+    owner,
+    state.appId,
+    startedKey,
+    context,
+    existing => {
+      const retryingFailed = existing?.status === 'failed' && !existing.currentVersion && !existing.publishedVersion;
+      return stripUndefined({
+        ...(existing ?? state.previous),
+        schemaVersion: 1,
+        appId: state.appId,
+        name: retryingFailed ? manifest.name : (existing?.name ?? manifest.name),
+        description: retryingFailed ? manifest.description : (existing?.description ?? manifest.description),
+        status: existing?.publishedVersion ? 'published' : existing?.currentVersion ? 'preview' : 'building',
+        manifest: retryingFailed ? manifest : (existing?.manifest ?? manifest),
+        createdAt: existing?.createdAt ?? state.previous?.createdAt ?? createdAt,
+        updatedAt: createdAt,
+        createdByActor: existing?.createdByActor ?? state.previous?.createdByActor ?? context.lease.job.origin?.actorId,
+        createdByGeneration:
+          existing?.createdByGeneration ?? state.previous?.createdByGeneration ?? mcpOrigin?.grantGeneration,
+        createdByLineage:
+          existing?.createdByLineage ??
+          state.previous?.createdByLineage ??
+          mcpOrigin?.lineageGeneration ??
+          mcpOrigin?.grantGeneration,
+        buildJobId: context.lease.job.id,
+      });
+    },
+    {
+      requireExisting: Boolean(input.appId),
+      isApplied: existing =>
+        Boolean(existing && existing.buildJobId === context.lease.job.id && existing.status !== 'failed'),
+    },
+  );
+  state.started = true;
+  ctx.persistCheckpoint('app_started');
 }
 
 async function persistBuiltVersionAndApp(
   service: MicroAppService,
   ctx: BuildRuntimeContext,
   artifact: AppArtifact,
-  initial: PersonalApp,
   finalVerification: AppVerificationSummary | undefined,
   createdAt: string,
 ): Promise<PersonalApp> {
@@ -228,10 +212,10 @@ async function persistBuiltVersionAndApp(
           ...existing!,
           schemaVersion: 1,
           appId: state.appId,
-          name: initial.name,
-          description: initial.description,
+          name: persistedManifest.name,
+          description: persistedManifest.description,
           manifest: persistedManifest,
-          createdAt: existing?.createdAt ?? initial.createdAt,
+          createdAt: existing?.createdAt ?? state.previous?.createdAt ?? createdAt,
           updatedAt: readyAt,
           status: existing?.publishedVersion ? 'published' : 'preview',
           currentVersion: artifact.versionId,
@@ -448,7 +432,6 @@ async function prepareBuildRuntimeContext(params: {
   buildModels: BuildModels;
   eligibleWriteModules?: readonly string[];
   persistCheckpoint: (stage: string) => void;
-  step: (stage: string) => void;
   note: (outcome: string, detail?: Record<string, unknown>) => void;
   remainingLlmBudgetMs: (reserveMs: number) => number;
   writeBuildTrace: BuildRuntimeContext['writeBuildTrace'];
@@ -534,7 +517,6 @@ async function prepareBuildRuntimeContext(params: {
     allowedDeletes,
     loadPreviousSource,
     persistCheckpoint,
-    step: params.step,
     note: params.note,
     remainingLlmBudgetMs: params.remainingLlmBudgetMs,
     drainSteerings,
@@ -575,7 +557,6 @@ export async function runAppBuild(
       const { planningAttempts: _p, codeAttempts: _c, ...durable } = state;
       context.checkpoint(stage, durable);
     };
-    const step = (stage: string) => persistCheckpoint(stage);
     const note = (outcome: string, detail: Record<string, unknown> = {}) =>
       console.info(
         JSON.stringify({
@@ -601,7 +582,6 @@ export async function runAppBuild(
         buildModels,
         eligibleWriteModules,
         persistCheckpoint,
-        step,
         note,
         remainingLlmBudgetMs,
         writeBuildTrace,
@@ -610,7 +590,7 @@ export async function runAppBuild(
       if (state.manifest!.bindings.some(binding => binding.module === FILES_PROTOCOL_URI)) {
         ensureFilesModuleBundle(ctx.modules, ctx.directory);
       }
-      const initial = await ensureAppStartedRecord(service, ctx, createdAt);
+      await ensureAppStartedRecord(service, ctx, createdAt);
       const artifact = await runCodegenAndVerifyPhase(ctx);
       const finalVerification = state.artifact?.verification ?? artifact.verification ?? state.verification;
       state.verification = finalVerification;
@@ -626,7 +606,7 @@ export async function runAppBuild(
         formatRepairs: state.formatRepairs ?? 0,
         verificationStatus: finalVerification?.status ?? 'legacy',
       });
-      const app = await persistBuiltVersionAndApp(service, ctx, artifact, initial, finalVerification, createdAt);
+      const app = await persistBuiltVersionAndApp(service, ctx, artifact, finalVerification, createdAt);
       return buildOutcomeWithReleaseGate(ctx, app, artifact, finalVerification);
     } catch (error) {
       return handleBuildCatchError(service, owner, state, context, persistCheckpoint, writeBuildTrace, error);

@@ -5,7 +5,7 @@ import type {
   BackgroundDataResult,
 } from '@briand/shared/background-data';
 import type { PortableFileRef } from '@briand/shared/files-protocol';
-import type { DirectoryModule } from '@briand/shared/module-directory';
+import { moduleTitle, type DirectoryModule } from '@briand/shared/module-directory';
 import { canonicalJson, isRecord } from '@briand/shared/record-schema';
 import type {
   CaptureCandidate,
@@ -197,4 +197,60 @@ export function extractPermissionRequest(error: unknown): Record<string, unknown
 export function mergeAccessLevel(target: Record<string, AccessLevel>, module: string, level: AccessLevel): void {
   const previous = target[module];
   if (!previous || ACCESS_RANK[level] > ACCESS_RANK[previous]) target[module] = level;
+}
+
+export const normalizeModuleAccess = (value: unknown): AccessLevel =>
+  value === 'delete' ? 'delete' : value === 'read' ? 'read' : 'write';
+
+export function mergeModuleAccessMap(map: Map<string, AccessLevel>, uri: string, level: AccessLevel): void {
+  const prev = map.get(uri);
+  if (!prev || ACCESS_RANK[level] > ACCESS_RANK[prev]) map.set(uri, level);
+}
+
+/** Builds a consolidated `waiting_permission` error preserving mixed per-module access and optional connector name. */
+export function buildPermissionWaitError(
+  perModule: ReadonlyMap<string, AccessLevel>,
+  directory: readonly DirectoryModule[],
+  connectorName?: string,
+): JobWaitError {
+  const modules = [...perModule.keys()];
+  const labels = modules.map(uri => {
+    const match = directory.find(item => item.bundle.definition.module === uri);
+    return match ? moduleTitle(match.bundle) : uri;
+  });
+  const values = [...perModule.values()];
+  const access: AccessLevel = values.includes('delete') ? 'delete' : values.includes('write') ? 'write' : 'read';
+  const moduleAccess = new Set(values).size > 1 ? Object.fromEntries(perModule) : undefined;
+  const verb = access === 'delete' ? 'remove' : access === 'read' ? 'read' : 'save';
+  const message = moduleAccess
+    ? `Allow access to ${labels.join(' and ')} to complete the requested changes.`
+    : `Allow ${labels.join(' and ')} access to ${verb} the requested records.`;
+  return new JobWaitError('waiting_permission', 'CAPTURE_MODULE_ACCESS_REQUIRED', message, {
+    permissionRequest: {
+      modules,
+      access,
+      ...(moduleAccess ? { moduleAccess } : {}),
+      ...(connectorName ? { connectorName } : {}),
+    },
+  });
+}
+
+/** Builds a consolidated `waiting_review` error merging review IDs and required access levels. */
+export function buildReviewWaitError(reviewWaits: readonly ReviewWait[]): JobWaitError {
+  const [first] = reviewWaits;
+  const requiredAccess: Record<string, AccessLevel> = {};
+  for (const wait of reviewWaits) {
+    for (const [mod, level] of Object.entries(wait.requiredAccess ?? {})) mergeAccessLevel(requiredAccess, mod, level);
+  }
+  return new JobWaitError(
+    'waiting_review',
+    first.code,
+    reviewWaits.length === 1 ? first.message : `${reviewWaits.length} records are waiting for your review.`,
+    {
+      reviewId: first.reviewId,
+      reviewIds: reviewWaits.map(wait => wait.reviewId),
+      ...(first.issues ? { issues: first.issues } : {}),
+      ...(Object.keys(requiredAccess).length ? { requiredAccess } : {}),
+    },
+  );
 }

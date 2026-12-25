@@ -175,6 +175,40 @@ async function loadParentChainRows(
   }
 }
 
+export function checkAncestorPermissions(
+  host: Pick<CaptureService, 'options'>,
+  bundle: ProtocolBundle,
+  childPath: string,
+  directory: DirectoryModule[],
+  accessModules: readonly string[] | undefined,
+  context: JobExecutionContext,
+): { chain: Array<{ module: string; path: string }>; missingModules: string[]; connectorName?: string } {
+  const chain = ancestorChain(bundle, childPath, directory);
+  if (!chain.length) return { chain, missingModules: [] };
+  const uniqueMods = [...new Set(chain.map(step => step.module))];
+  const missingWorkerModules = uniqueMods.filter(mod => !accessModules?.includes(mod));
+  const missingConnectorModules: string[] = [];
+  let connectorName: string | undefined;
+  if (host.options.checkRequester) {
+    for (const mod of uniqueMods) {
+      try {
+        const name = host.options.checkRequester(context, mod, mod === bundle.definition.module ? 'write' : 'read');
+        if (name) connectorName = name;
+      } catch (error) {
+        if (!(error instanceof JobWaitError && error.status === 'waiting_permission')) throw error;
+        missingConnectorModules.push(mod);
+        const req = extractPermissionRequest(error);
+        if (typeof req?.connectorName === 'string') connectorName = req.connectorName;
+      }
+    }
+  }
+  return {
+    chain,
+    missingModules: [...new Set([...missingWorkerModules, ...missingConnectorModules])],
+    connectorName,
+  };
+}
+
 /**
  * Resolves all live parent records for a nested path (including multi-level ancestor chains
  * such as `belongings/item` -> `devices/item/device` -> `devices/item/device/configuration`).
@@ -196,26 +230,15 @@ export async function resolveParentChain(
   rows: Array<{ record: BackgroundDataRecord; trail: string[] }> | undefined;
   truncated: boolean;
 }> {
-  const chain = ancestorChain(bundle, childPath, directory);
+  const { chain, missingModules, connectorName } = checkAncestorPermissions(
+    host,
+    bundle,
+    childPath,
+    directory,
+    accessModules,
+    context,
+  );
   if (!chain.length) return { missingModules: [], rows: [], truncated: false };
-  const uniqueMods = [...new Set(chain.map(step => step.module))];
-  const missingWorkerModules = uniqueMods.filter(mod => !accessModules?.includes(mod));
-  const missingConnectorModules: string[] = [];
-  let connectorName: string | undefined;
-  if (host.options.checkRequester) {
-    for (const mod of uniqueMods) {
-      try {
-        const name = host.options.checkRequester(context, mod, mod === bundle.definition.module ? 'write' : 'read');
-        if (name) connectorName = name;
-      } catch (error) {
-        const req = extractPermissionRequest(error);
-        if (!req) throw error;
-        missingConnectorModules.push(mod);
-        if (typeof req.connectorName === 'string') connectorName = req.connectorName;
-      }
-    }
-  }
-  const missingModules = [...new Set([...missingWorkerModules, ...missingConnectorModules])];
   if (missingModules.length) {
     return { missingModules, connectorName, rows: undefined, truncated: false };
   }

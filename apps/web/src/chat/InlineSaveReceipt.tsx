@@ -18,13 +18,7 @@ import { recordFacts, recordTitle } from '@briand/shared/record-display';
 import { isRecord, protocolPaths } from '@briand/shared/record-schema';
 import type { CaptureReceipt } from '@briand/shared/workspace-protocol';
 import type { SavedReceiptSummary } from '../api';
-import {
-  deriveReceiptAppIdeas,
-  EVENTS_MODULE_URI,
-  LEGACY_TASKS_MODULE_URI,
-  TASKS_MODULE_URI,
-  type ReceiptAppIdea,
-} from '../app-ideas';
+import { deriveReceiptAppIdeas, EVENTS_MODULE_URI, TASKS_MODULE_URI, type ReceiptAppIdea } from '../app-ideas';
 import { findDirectoryBundle } from '../browser-protocols';
 import { JobAccessPrompt, waitsForWallet } from '../inbox/JobAccessCard';
 import {
@@ -96,11 +90,7 @@ function buildAtSaveRow(
     };
   }
   const kind: PreviewRow['kind'] =
-    summary.module === EVENTS_MODULE_URI
-      ? 'event'
-      : summary.module === TASKS_MODULE_URI || summary.module === LEGACY_TASKS_MODULE_URI
-        ? 'task'
-        : 'generic';
+    summary.module === EVENTS_MODULE_URI ? 'event' : summary.module === TASKS_MODULE_URI ? 'task' : 'generic';
   const title = recordTitle(receipt.after) ?? `Saved item in ${label}`;
   const facts = recordFacts(receipt.after, pathDesc.schema, { summary: true, limit: 3 }).map(f => f.value);
   return { operationId: summary.operationId, kind, title, ...(facts.length ? { facts } : {}), undone };

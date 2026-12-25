@@ -22,6 +22,8 @@ import { canonicalJson, protocolPaths, type ProtocolBundle } from '@briand/share
 import { AppDataSources } from './app-data-sources.js';
 import { startBuilderServer } from './builder-machine-main.js';
 import {
+  buildSourceFiles,
+  buildSourceZip,
   MAX_ARTIFACT_FILE_BYTES,
   MAX_ARTIFACT_TOTAL_BYTES,
   MicroAppArtifactStore,
@@ -61,7 +63,7 @@ export default function App(){ const app=useFeature(AppStore); const col=app.col
 }
 
 const makeStore = (rootDir: string, extra?: Partial<ConstructorParameters<typeof MicroAppArtifactStore>[0]>) =>
-  new MicroAppArtifactStore({ rootDir, useBwrap: false, ...extra });
+  new MicroAppArtifactStore({ rootDir, ...extra });
 
 test('all buildable catalog modules fit a real portable app and its encrypted version record', async () => {
   await withTempDir('briand-app-whole-directory-', async dir => {
@@ -102,7 +104,7 @@ test('all buildable catalog modules fit a real portable app and its encrypted ve
         }
       }
     }
-    const zip = await store.buildSourceZip(input);
+    const zip = await buildSourceZip(input);
     assert.equal(zip.readUInt32LE(0), 0x04034b50);
     // buildStoredZip accepts both UTF-8 strings and Uint8Array entries while rejecting traversal paths.
     const mixedZip = buildStoredZip({ 'manifest.json': '{"ok":true}', 'bin/data.bin': new Uint8Array([1, 2, 3, 4]) });
@@ -222,7 +224,7 @@ test('micro-app builds are real static bundles with portable source and immutabl
     assert.equal((await store.build(input)).digest, artifact.digest);
     assert.equal((await store.read(input.manifest.appId, artifact.versionId)).versionId, artifact.versionId);
 
-    const source = await store.buildSourceFiles(input);
+    const source = await buildSourceFiles(input);
     assert.equal(source['src/App.tsx'], input.source.tsx);
     assert.ok(source['package-lock.json']);
     for (const path of ['build-host.mjs', 'src/bootstrap.ts', 'src/sw.ts']) assert.ok(source[path], path);
@@ -250,7 +252,7 @@ test('micro-app builds are real static bundles with portable source and immutabl
     const builtModules = readArtifactJson(await store.build(withGuidanceInput), 'modules.json');
     assert.deepEqual(builtModules[0].definition.metadata, { title: 'Watchlist', description: 'Track holdings.' });
     if (builtModules[1]) assert.equal(builtModules[1].definition.metadata, undefined);
-    const archivedModules = JSON.parse((await store.buildSourceFiles(withGuidanceInput))['modules.json']!);
+    const archivedModules = JSON.parse((await buildSourceFiles(withGuidanceInput))['modules.json']!);
     assert.deepEqual(archivedModules[0].definition.metadata, { title: 'Watchlist', description: 'Track holdings.' });
     assert.equal('agentGuidance' in (archivedModules[0].definition.metadata ?? {}), false);
     await assert.rejects(store.read('../escape', artifact.versionId), /not found/);
@@ -1310,11 +1312,11 @@ test('build.mjs closes static external-host consent bypasses (XHR, sendBeacon, b
   });
 });
 
-test('AppStore.module(uri) never exposes .native(), blocks unbound paths, and runtime-modules fails closed on missing write binding or schema', async () => {
+test('AppStore never exposes .module() or .native(), enforces collection permissions, and runtime-modules fails closed on missing write binding or schema', async () => {
   const pkg = sampleAppPackage();
   const boot = { manifest: pkg.manifest, modules: pkg.modules as any, fixtures: {}, demo: false, demoSplash: false };
 
-  // 1. Live AppStore.module(uri): no .native(), blocks unbound module/path, enforces permissions on .collection().
+  // 1. Live AppStore: no .module() or .native(), blocks unbound module/path, enforces permissions on .collection().
   const typedModules = buildTypedModulesMap(boot);
   const storeDef = buildAppStoreDefinition(boot, typedModules);
   const factorySym = Object.getOwnPropertySymbols(storeDef).find(s => s.description === 'storeFactory');
@@ -1324,21 +1326,30 @@ test('AppStore.module(uri) never exposes .native(), blocks unbound paths, and ru
     { signal: ac.signal, getEnbox: () => undefined, subscribeConnection: () => () => {}, onClose: () => () => {} },
     {},
   );
-  const guardedLiveMod = liveStore.module(WATCHLISTS_URI);
-  assert.equal('native' in guardedLiveMod, false);
-  assert.equal((guardedLiveMod as any).native, undefined);
-  assert.throws(() => liveStore.module('https://enbox.id/modules/notes/v1'), /has not requested that data permission/);
-  assert.throws(() => guardedLiveMod.collection('watchlist/stock'), /has not requested that data permission/);
-  const guardedLiveCol = guardedLiveMod.collection('watchlist');
+  assert.equal('module' in liveStore, false);
+  assert.equal('native' in liveStore, false);
+  assert.throws(
+    () => liveStore.collection('https://enbox.id/modules/notes/v1', 'note'),
+    /has not requested that data permission/,
+  );
+  assert.throws(
+    () => liveStore.collection(WATCHLISTS_URI, 'watchlist/stock'),
+    /has not requested that data permission/,
+  );
+  const guardedLiveCol = liveStore.collection(WATCHLISTS_URI, 'watchlist');
   await assert.rejects(() => guardedLiveCol.create.run({ name: 'Should fail' }), /not requested write permission/);
   await assert.rejects(() => guardedLiveCol.delete.run('id-1'), /not requested delete permission/);
   ac.abort();
 
-  // 2. Demo AppStore.module(uri): parity with live mode.
+  // 2. Demo AppStore: parity with live mode.
   const demoApp = createDemoApplication({ ...boot, demo: true });
-  const guardedDemoMod = demoApp.store(RuntimeAppStore).module(WATCHLISTS_URI);
-  assert.equal('native' in guardedDemoMod, false);
-  assert.throws(() => guardedDemoMod.collection('watchlist/stock'), /has not requested that data permission/);
+  const demoStore = demoApp.store(RuntimeAppStore);
+  assert.equal('module' in demoStore, false);
+  assert.equal('native' in demoStore, false);
+  assert.throws(
+    () => demoStore.collection(WATCHLISTS_URI, 'watchlist/stock'),
+    /has not requested that data permission/,
+  );
   await demoApp.dispose();
 
   // 3. runtime-modules codec encode() fails closed when path lacks write binding or schema.
@@ -1361,13 +1372,13 @@ test('AppStore.module(uri) never exposes .native(), blocks unbound paths, and ru
     /schema is unavailable/,
   );
 
-  // 4. build.mjs rejects app.module(uri).native() at compile time too.
-  await withTempDir('briand-module-native-build-', async dir => {
+  // 4. build.mjs rejects removed app.module(uri) at compile time too.
+  await withTempDir('briand-module-removed-build-', async dir => {
     const store = makeStore(join(dir, 'artifacts'), { capturePreviews: false });
-    const nativePkg = sampleAppPackage();
-    nativePkg.source.tsx = `import React from 'react'; import { useFeature } from '@enbox/react'; import { AppStore } from './runtime';
-      export default function App() { const app = useFeature(AppStore); return <main>{String(Boolean((app.module('${WATCHLISTS_URI}') as any).native))}{String(Boolean(app.module('${WATCHLISTS_URI}').native()))}</main>; }`;
-    await assert.rejects(() => store.build(nativePkg), /Property 'native' does not exist|APP_BUILD_INVALID/i);
+    const modulePkg = sampleAppPackage();
+    modulePkg.source.tsx = `import React from 'react'; import { useFeature } from '@enbox/react'; import { AppStore } from './runtime';
+      export default function App() { const app = useFeature(AppStore); return <main>{String(Boolean(app.module('${WATCHLISTS_URI}')))}</main>; }`;
+    await assert.rejects(() => store.build(modulePkg), /Property 'module' does not exist|APP_BUILD_INVALID/i);
   });
 });
 

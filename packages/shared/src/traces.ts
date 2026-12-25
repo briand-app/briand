@@ -78,7 +78,7 @@ export interface TraceReferencedRecord {
   operationId?: string;
 }
 
-export interface TraceRecalledMemorySource {
+interface TraceRecalledMemorySource {
   conversationId?: string;
   sourceMessageId?: string;
   sourceType?: string;
@@ -381,26 +381,4 @@ export interface FeedbackRecord {
   bundleDigest: string;
   bytes: number;
   createdAt: string;
-}
-
-/** Formats OpenRouter/model `reasoningDetails` entries into plain display text. */
-export function formatReasoningDetails(details: unknown, options?: { fallbackJson?: boolean }): string | undefined {
-  if (!Array.isArray(details) || !details.length) return undefined;
-  const text = details
-    .map(item => {
-      if (typeof item === 'string') return item;
-      if (!item || typeof item !== 'object') return '';
-      const rec = item as Record<string, unknown>;
-      if (typeof rec.text === 'string') return rec.text;
-      if (typeof rec.summary === 'string') return rec.summary;
-      if (!options?.fallbackJson) return '';
-      try {
-        return JSON.stringify(rec);
-      } catch {
-        return '';
-      }
-    })
-    .filter(Boolean)
-    .join('\n');
-  return text || undefined;
 }

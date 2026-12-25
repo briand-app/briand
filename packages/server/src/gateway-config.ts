@@ -7,13 +7,11 @@ import { dirname, resolve } from 'node:path';
 export function loadGatewayConfig(env: NodeJS.ProcessEnv = process.env) {
   const defaultModel = env.OPENROUTER_MODEL || 'deepseek/deepseek-v4.1-flash-1214';
   const defaultAppCodeModel = 'thinkingmachines/inkling-2-small';
-  const appPlanningFallback = env.OPENROUTER_APP_MODEL || defaultModel;
-  const appCodeFallback = env.OPENROUTER_APP_MODEL || defaultAppCodeModel;
   const models = {
     chat: env.OPENROUTER_CHAT_MODEL || defaultModel,
     catalog: env.OPENROUTER_CATALOG_MODEL || defaultModel,
-    appPlanning: env.OPENROUTER_APP_PLANNING_MODEL || appPlanningFallback,
-    appCode: env.OPENROUTER_APP_CODE_MODEL || appCodeFallback,
+    appPlanning: env.OPENROUTER_APP_PLANNING_MODEL || defaultModel,
+    appCode: env.OPENROUTER_APP_CODE_MODEL || defaultAppCodeModel,
     webSearch: env.OPENROUTER_SEARCH_MODEL || defaultModel,
   };
   const usageDatabase = env.ENBOX_USAGE_DB || resolve('.data/usage.sqlite');
@@ -25,7 +23,6 @@ export function loadGatewayConfig(env: NodeJS.ProcessEnv = process.env) {
     env.ENBOX_FEEDBACK_DB ||
     (fleetDbPath === ':memory:' ? ':memory:' : resolve(dirname(fleetDbPath), 'enbox-feedback.sqlite'));
   return {
-    runtimeRole: (env.ENBOX_RUNTIME_ROLE || 'gateway') as 'gateway' | 'worker-machine' | 'app-builder',
     port: Number(env.PORT || 3001),
     host: env.HOST || '127.0.0.1',
     origin: env.APP_ORIGIN,
@@ -56,12 +53,11 @@ export function loadGatewayConfig(env: NodeJS.ProcessEnv = process.env) {
     fleetDbPath,
     feedbackDatabase,
     oauthDbPath: env.ENBOX_OAUTH_DB || resolve('.data/oauth.sqlite'),
-    lotsRootDir: env.ENBOX_LOTS_ROOT_DIR || resolve('.data/lots'),
     cfWorkersControlUrl: (env.BRIAND_CF_WORKERS_URL || '').replace(/\/+$/, ''),
     stateSyncUrl: (env.BRIAND_STATE_URL || '').trim(),
     oauthMasterKey: env.ENBOX_OAUTH_MASTER_KEY || '',
     walletConnectUrl: env.ENBOX_WALLET_CONNECT_URL || 'https://wallet.enbox.id/connect/app',
-    walletOrigins: env.ENBOX_WALLET_ORIGINS || 'https://wallet.enbox.id,https://orange-enbox-wallet.pages.dev',
+    walletOrigins: env.ENBOX_WALLET_ORIGINS || 'https://wallet.enbox.id',
     publicIssuerUrl: env.ENBOX_PUBLIC_ISSUER_URL || '',
     appHostingUrl: (env.BRIAND_APPS_HOST_URL || '').replace(/\/+$/, ''),
     appHostingPublicDomain: (env.ENBOX_APPS_PUBLIC_DOMAIN || '').trim().toLowerCase(),

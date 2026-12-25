@@ -1,8 +1,13 @@
 import type { EnboxRpc } from '@enbox/dwn-clients';
-import { createDidDhtMethod, DidDht, DidJwk, UniversalResolver, type DidDhtNetworkConfig } from '@enbox/dids';
+import type { DidDhtNetworkConfig } from '@enbox/dids';
 import type { ConnectAuthenticationResolver } from '@enbox/connect';
 import { PermissionsModule, RecordsRead } from '@enbox/dwn-sdk-js';
-import { DEFAULT_DWN_ENDPOINTS, DwnEndpointError, resolveOwnerDwnEndpoints } from './dwn-endpoints.js';
+import {
+  createServerDidResolver,
+  DEFAULT_DWN_ENDPOINTS,
+  DwnEndpointError,
+  resolveOwnerDwnEndpoints,
+} from './dwn-endpoints.js';
 import { PublicDwnRpcClient } from './dwn-rpc-client.js';
 
 export class WorkspacePermissionCheckError extends Error {
@@ -41,11 +46,7 @@ export class WorkspaceManagementVerifier {
         allowLoopback: !(options.production ?? process.env.NODE_ENV === 'production'),
         maxResponseBytes: 1024 * 1024,
       });
-    this.resolver =
-      options.didResolver ??
-      new UniversalResolver({
-        didResolvers: [options.didDhtNetwork ? createDidDhtMethod(options.didDhtNetwork) : DidDht, DidJwk],
-      });
+    this.resolver = createServerDidResolver(options);
     this.endpoints = [...(options.defaultDwnEndpoints ?? DEFAULT_DWN_ENDPOINTS)];
     this.retryDelaysMs = options.retryDelaysMs ?? [400, 1000];
   }

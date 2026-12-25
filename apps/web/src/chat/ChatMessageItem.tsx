@@ -12,13 +12,13 @@ import {
 } from 'lucide-react';
 import { sanitizeAttachmentRefs } from '@briand/shared/attachments';
 import type { AnyTraceRecord, AssistantTurnTrace } from '@briand/shared/traces';
-import { stripDsmlMarkup } from '@briand/shared/dsml';
 import type { Message } from '../api';
 import { AppBuildCard, CollectionApp, messageAppJobs } from '../apps/ContextApp';
 import { BriandMark } from '../shared/BriandMark';
 import { MarkdownContent } from '../shared/markdown';
 import { CopyButton } from '../shared/ui';
 import type { WorkspaceAppState } from '../shell/useWorkspaceApp';
+import '../voice/voice-mode.css';
 import { ChatThinking } from './ChatThinking';
 import { InlineSaveReceipt } from './InlineSaveReceipt';
 import { MessageSources } from './MessageSources';
@@ -158,13 +158,11 @@ function AssistantMessageTools({
   );
 }
 
-export function ChatMessageItem({ app, message: raw }: { app: WorkspaceAppState; message: Message }) {
+export function ChatMessageItem({ app, message: m }: { app: WorkspaceAppState; message: Message }) {
   const { data, nav, session, attachments, chat, voice } = app;
   const ownerDid = session.browser.did;
   const jobs = data.backgroundWork.jobs;
-  const isAssistant = raw.role === 'assistant';
-  // Older replies may contain DeepSeek tool-call markup saved before the server filtered it.
-  const m = isAssistant && /DSML/i.test(raw.content) ? { ...raw, content: stripDsmlMarkup(raw.content) } : raw;
+  const isAssistant = m.role === 'assistant';
   const time = new Date(m.createdAt).toLocaleTimeString([], { hour: '2-digit', minute: '2-digit' });
   const hasAttachments = sanitizeAttachmentRefs(m.attachments).length > 0;
   const isEditingThis = !isAssistant && chat.editingMessageId === m.id;

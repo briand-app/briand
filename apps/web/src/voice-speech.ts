@@ -16,36 +16,6 @@ const subscribeVoicePref = (fn: () => void) => {
   voicePrefListeners.add(fn);
   return () => void voicePrefListeners.delete(fn);
 };
-let primedAudioContext: AudioContext | undefined;
-
-/** Call synchronously inside a user tap/click before opening Voice Mode so iOS
- * Safari and mobile Chrome unlock Web Audio within the real user gesture. */
-export function primeSpeechAudio(): void {
-  const AudioCtx = getAudioContextConstructor();
-  if (!AudioCtx) return;
-  try {
-    if (!primedAudioContext || primedAudioContext.state === 'closed') {
-      primedAudioContext = new AudioCtx();
-    }
-    if ((primedAudioContext.state as string) !== 'running') {
-      void primedAudioContext.resume().catch(() => {});
-    }
-    const silent = primedAudioContext.createBuffer(1, 1, 22050);
-    const src = primedAudioContext.createBufferSource();
-    src.buffer = silent;
-    src.connect(primedAudioContext.destination);
-    src.start(0);
-  } catch {
-    primedAudioContext = undefined;
-  }
-}
-
-function takePrimedAudioContext(): AudioContext | undefined {
-  const ctx = primedAudioContext;
-  primedAudioContext = undefined;
-  if (!ctx || ctx.state === 'closed') return undefined;
-  return ctx;
-}
 
 export function useStoredVoiceId(): string {
   return useSyncExternalStore(subscribeVoicePref, () => voicePrefSnapshot);
@@ -164,107 +134,6 @@ export function splitSpeechChunks(rawMarkdown: string, maxChunkChars = 420): str
   return chunks;
 }
 
-function isInsideMarkdownLink(text: string): boolean {
-  const openBracket = text.lastIndexOf('[');
-  if (openBracket < 0) return false;
-  const tail = text.slice(openBracket);
-  return !/^\[[^\]]*\]\([^)]*\)/.test(tail);
-}
-
-/** Incremental streaming chunker fed token deltas from Briand's response so TTS
- * begins speaking on the first natural sentence boundary while generation continues. */
-export class SpeechChunker {
-  private buffer = '';
-  private emittedCount = 0;
-  private sawCodeBlock = false;
-
-  push(delta: string): string[] {
-    if (!delta) return [];
-    this.buffer += delta;
-    // Strip closed fenced code blocks immediately so boundaries never slice inside code
-    if (/```[\s\S]*?```/.test(this.buffer)) {
-      this.sawCodeBlock = true;
-      this.buffer = this.buffer.replace(/```[\s\S]*?```/g, ' ');
-    }
-    const out: string[] = [];
-
-    // Wait if inside an unclosed fenced code block or incomplete markdown link
-    if (this.buffer.includes('```')) return out;
-    if (/\[[^\]]*\]\([^)]*$/.test(this.buffer)) return out;
-
-    while (true) {
-      const minSentenceChars = this.emittedCount === 0 ? 28 : 90;
-      const clauseThreshold = this.emittedCount === 0 ? 110 : 260;
-      const hardLimit = this.emittedCount === 0 ? 240 : 420;
-      if (this.buffer.length < minSentenceChars) break;
-
-      // Bound all boundary scanning strictly to `hardLimit` so chunks never exceed TTS caps
-      const window = this.buffer.slice(0, hardLimit);
-      let cut = -1;
-      const sentenceRe = /(?:[.!?](?=\s)|\n{2,})/g;
-      let match: RegExpExecArray | null;
-      while ((match = sentenceRe.exec(window)) !== null) {
-        const end = match.index + match[0].length;
-        if (end < minSentenceChars) continue;
-        const candidate = window.slice(0, end);
-        // Never slice right after a numbered list prefix like "1." or inside an unclosed markdown link
-        if (match[0] === '.' && /(?:^|\n)\s*\d+\.$/.test(candidate)) continue;
-        if (isInsideMarkdownLink(candidate)) continue;
-        cut = end;
-        if (this.emittedCount === 0 || end >= 140) break;
-      }
-
-      if (cut < 0 && this.buffer.length >= clauseThreshold) {
-        const clauseRe = /[,;:—–](?=\s)/g;
-        while ((match = clauseRe.exec(window)) !== null) {
-          const end = match.index + match[0].length;
-          if (end < clauseThreshold) continue;
-          if (isInsideMarkdownLink(window.slice(0, end))) continue;
-          cut = end;
-          break;
-        }
-      }
-
-      if (cut < 0 && this.buffer.length >= hardLimit) {
-        const space = window.lastIndexOf(' ');
-        cut = space >= 40 ? space : hardLimit;
-      }
-
-      if (cut < 0) break;
-      const rawPiece = this.buffer.slice(0, cut);
-      this.buffer = this.buffer.slice(cut);
-      const clean = markdownToSpeechText(rawPiece, { fallbackForCodeOnly: false });
-      if (clean) {
-        const bounded = clean.length > 420 ? splitSpeechChunks(clean, 420) : [clean];
-        for (const piece of bounded) {
-          out.push(piece);
-          this.emittedCount++;
-        }
-      }
-    }
-
-    return out;
-  }
-
-  flush(): string[] {
-    const rest = this.buffer;
-    this.buffer = '';
-    const pieces = rest.trim() ? splitSpeechChunks(rest, 420) : [];
-    if (!pieces.length && this.emittedCount === 0 && this.sawCodeBlock) {
-      this.emittedCount++;
-      return ['I put the code in the chat for you.'];
-    }
-    this.emittedCount += pieces.length;
-    return pieces;
-  }
-
-  reset(): void {
-    this.buffer = '';
-    this.emittedCount = 0;
-    this.sawCodeBlock = false;
-  }
-}
-
 export type SpeechPlayerState = 'idle' | 'buffering' | 'speaking';
 
 export interface SpeechPlayerOptions {
@@ -281,12 +150,9 @@ interface QueuedChunk {
   promise?: Promise<{ audio: ArrayBuffer; contentType: string }>;
 }
 
-/** Ordered, 1-ahead-prefetched streaming audio queue with iOS/mobile AudioContext
- * unlock, live output level metering, and instant barge-in cancellation. */
+/** Ordered, 1-ahead-prefetched streaming audio queue with iOS/mobile AudioContext unlock. */
 export class SpeechPlayer {
   private ctx?: AudioContext;
-  private analyser?: AnalyserNode;
-  private analyserData?: Uint8Array<ArrayBuffer>;
   private activeSource?: { node: AudioBufferSourceNode; abort: () => void };
   private activeHtmlAudio?: { audio: HTMLAudioElement; url: string; abort: () => void };
   private queue: QueuedChunk[] = [];
@@ -314,14 +180,7 @@ export class SpeechPlayer {
     if (!AudioCtx) return;
     try {
       if (!this.ctx || this.ctx.state === 'closed') {
-        const ctx = takePrimedAudioContext() ?? new AudioCtx();
-        this.ctx = ctx;
-        const analyser = ctx.createAnalyser();
-        analyser.fftSize = 256;
-        analyser.smoothingTimeConstant = 0.65;
-        analyser.connect(ctx.destination);
-        this.analyser = analyser;
-        this.analyserData = new Uint8Array(new ArrayBuffer(analyser.fftSize));
+        this.ctx = new AudioCtx();
       }
       if ((this.ctx.state as string) !== 'running') {
         void this.ctx.resume().catch(() => {});
@@ -334,23 +193,6 @@ export class SpeechPlayer {
       src.start(0);
     } catch {
       // Fall back cleanly to HTMLAudioElement if Web Audio is restricted.
-    }
-  }
-
-  /** Returns normalized [0..1] live speech output level for animating the orb. */
-  getOutputLevel(): number {
-    if (this.state !== 'speaking' || !this.analyser || !this.analyserData) return 0;
-    try {
-      this.analyser.getByteTimeDomainData(this.analyserData);
-      let sumSq = 0;
-      for (let i = 0; i < this.analyserData.length; i++) {
-        const sample = (this.analyserData[i] - 128) / 128;
-        sumSq += sample * sample;
-      }
-      const rms = Math.sqrt(sumSq / this.analyserData.length);
-      return Math.min(1, Math.pow(Math.min(1, rms * 4.8), 0.72));
-    } catch {
-      return 0;
     }
   }
 
@@ -421,7 +263,7 @@ export class SpeechPlayer {
           };
           const source = ctx.createBufferSource();
           source.buffer = decoded;
-          source.connect(this.analyser ?? ctx.destination);
+          source.connect(ctx.destination);
           this.activeSource = {
             node: source,
             abort: () => {
@@ -576,8 +418,6 @@ export class SpeechPlayer {
     if (this.ctx) {
       const ctx = this.ctx;
       this.ctx = undefined;
-      this.analyser = undefined;
-      this.analyserData = undefined;
       void ctx.close().catch(() => {});
     }
   }

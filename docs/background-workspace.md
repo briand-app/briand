@@ -141,9 +141,7 @@ The generated host serves `Referrer-Policy: strict-origin`. The desktop web
 wallet uses the opener's origin to verify its signed connection request.
 Direct visits to a published app on `<slug>.on.briand.app` are supported, and
 older versions republished through the normal rollback path receive the
-maintained browser shell. Verify the web-wallet popup end-to-end against a
-published URL with `scripts/smoke-published-wallet.ts <stable-app-url> --popup-origin`
-(from `briand-internal`).
+maintained browser shell.
 
 The builder sees module schemas and the user's app request. It plans an outcome
 and records which paths each interaction needs. Code generation and repairs
@@ -176,11 +174,11 @@ user's wallet approval.
 
 Builds run with fixed dependencies in an isolated account worker or air-gapped
 builder container (`BriandBuilderDO`). Import checks, typechecking, bundling,
-and headless screenshot/visual QA run before a version is saved; the agent can
-repair compiler/source-plan failures. This does not prove every generated
-business rule is correct. Preview uses labelled synthetic examples. Public
-hosting receives static files, never the owner's DWN records or publishing
-credentials.
+and headless Chromium DOM/runtime verification run before a version is saved;
+the agent can repair compiler/source-plan failures. This does not prove every
+generated business rule is correct. Preview uses labelled synthetic examples.
+Public hosting receives static files, never the owner's DWN records or
+publishing credentials.
 
 App metadata and versioned sources (`tsx`/`css`) live in the unified
 `BriandProtocol` (`app` and `appVersion` paths); standalone source ZIP exports
@@ -209,7 +207,7 @@ The previous production config allowed workers inside the gateway process. That
 fallback is now restricted to development. A local machine reference migrates to
 a fresh isolated machine and fresh sealed wallet authorization; its credentials
 are not transplanted. Machine replacements do not inherit the old machine's
-public-key pin (`apps/web/src/enclave-client.ts`).
+public-key pin.
 
 ## Production configuration and release
 
@@ -217,9 +215,8 @@ Required gateway settings include durable `ENBOX_USAGE_DB`, `ENBOX_FLEET_DB`,
 `ENBOX_OAUTH_DB`, a stable `ENBOX_OAUTH_MASTER_KEY`, HTTPS `APP_ORIGIN`,
 inference configuration, `BRIAND_CF_WORKERS_URL`, and `BRIAND_STATE_URL` (with
 R2 `briand-state` encryption). Do not expose a public service on worker
-containers. Container images require `bubblewrap` (`ENBOX_USE_BWRAP=required`)
-and the maintained `packages/microapp-runtime/` and `packages/modules/`
-directories.
+containers. Container images ship the maintained `packages/microapp-runtime/`
+and `packages/modules/` directories.
 
 The management grant is application administration authority; a grant limited to
 one record path/context cannot be used for control APIs.
@@ -258,16 +255,9 @@ wallet's isolation, and revocation on synthetic test data. Fixture tests are not
 a substitute for these deployed checks.
 
 Cloudflare Containers (`BriandWorkerDO` and air-gapped `BriandBuilderDO`) run
-single-tenant per-owner containers with encrypted R2 state sync (`briand-state`)
-and required bubblewrap isolation, while R2 hosting (`briand-apps` on
-`*.on.briand.app`) serves published apps and the zero-network preview sandbox
-(`preview.on.briand.app/sandbox`).
-
-From `briand-internal`, `scripts/smoke-published-wallet.ts <published-app-url>`
-verifies a published app with disposable wallets and real encrypted DWN records
-(wallet isolation, live refresh without rebuilding, session restoration, and
-public grant revocation). The deployed negative authorization smoke is
-`node --import tsx scripts/smoke-control-auth.ts`.
+single-tenant per-owner containers with encrypted R2 state sync (`briand-state`),
+while R2 hosting (`briand-apps` on `*.on.briand.app`) serves published apps and
+the zero-network preview sandbox (`preview.on.briand.app/sandbox`).
 
 The 2026-11-16 authentication regression exposed a difference between supported
 identity methods: DHT identities advertise their DWN, while JWK identities use
@@ -289,8 +279,7 @@ Storage providers are selected in the wallet, not configured in Briand.
 `packages/server/src/dwn-endpoints.ts` discovers and normalizes wallet-selected
 endpoints, including custom HTTPS ports and paths.
 `packages/server/src/dwn-rpc-client.ts` uses the public DWN RPC framing (with
-per-account pacing via `packages/shared/src/dwn-pacing.ts` and dataless
-WebSocket transport via `packages/server/src/dwn-socket.ts`), DNS pinned to
+per-account pacing via `packages/shared/src/dwn-pacing.ts`), DNS pinned to
 validated public addresses for each request, no redirect following, bounded
 uploads/responses, and endpoint-scoped bearer tokens. These safeguards prevent
 cloud requests to private/metadata services; they do not register or approve
@@ -307,14 +296,12 @@ readiness are checked on `CloudflareContainerProvisioner` (`/machines/ensure`,
 `/machines/:id/wake`), which only reports success after authenticated health on
 `/proxy/:ownerDidHash/internal/worker/healthz` returns the container enclave
 keys. Account containers explicitly receive `ENBOX_WORKER_HOST=::`,
-`ENBOX_WORKER_PORT=8080`, `BRIAND_STATE_URL`, `ENBOX_MACHINE_VOLUME_SECRET`, and
-`ENBOX_USE_BWRAP=required`, persisting encrypted `/data` state to R2
-`briand-state`.
+`ENBOX_WORKER_PORT=8080`, `BRIAND_STATE_URL`, and `ENBOX_MACHINE_VOLUME_SECRET`,
+persisting encrypted `/data` state to R2 `briand-state`.
 
 Live production smokes (`smoke-hosted-background-chat.ts`,
-`smoke-save-review.ts`, `smoke-workspace-auth.ts`, `smoke-dwn-transport.ts`, and
-`smoke-published-wallet.ts` in `briand-internal/scripts/`) target
-`https://briand.app`, `https://api.briand.app`, and
-`https://cf-east.dwn.enbox.id`, cleaning up synthetic sessions with
-`DELETE /api/background/session` and optional container teardown via
-`DELETE /api/admin/machines/:ownerDid?deleteVolume=1`.
+`smoke-save-review.ts`, and `smoke-workspace-auth.ts` in
+`briand-internal/scripts/`) target `https://briand.app`,
+`https://api.briand.app`, and `https://cf-east.dwn.enbox.id`, cleaning up
+synthetic sessions with `DELETE /api/background/session` and optional container
+teardown via `DELETE /api/admin/machines/:ownerDid?deleteVolume=1`.

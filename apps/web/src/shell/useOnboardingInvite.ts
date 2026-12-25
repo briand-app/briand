@@ -56,6 +56,124 @@ export async function verifyMintInviteCode(
   }
 }
 
+export interface UseInviteCodePreviewOptions {
+  initialDraft?: string;
+  initialConfirmedCode?: string;
+  initialPreview?: InvitePreview | null;
+  mintUrl?: string;
+  onDraftChange?: (next: string) => void;
+  onInvalidate?: () => void;
+  onVerified?: (code: string, preview: InvitePreview) => void;
+  onCheckError?: (error: string) => void;
+}
+
+/** Shared race-guarded invite-code verification state for onboarding and Settings redemption. */
+export function useInviteCodePreview({
+  initialDraft = '',
+  initialConfirmedCode = '',
+  initialPreview = null,
+  mintUrl,
+  onDraftChange,
+  onInvalidate,
+  onVerified,
+  onCheckError,
+}: UseInviteCodePreviewOptions = {}) {
+  const [draft, setDraftState] = useState(initialDraft);
+  const [confirmedCode, setConfirmedCode] = useState(initialConfirmedCode);
+  const [localPreview, setLocalPreview] = useState<InvitePreview | null>(initialPreview);
+  const [checking, setChecking] = useState(false);
+  const [error, setError] = useState('');
+
+  const draftRef = useRef(draft);
+  draftRef.current = draft;
+  const checkSeqRef = useRef(0);
+  const callbacksRef = useRef({ onDraftChange, onInvalidate, onVerified, onCheckError });
+  callbacksRef.current = { onDraftChange, onInvalidate, onVerified, onCheckError };
+
+  const trimmed = draft.trim();
+  const matchesConfirmed = Boolean(trimmed) && trimmed === confirmedCode;
+  const preview = matchesConfirmed ? localPreview : null;
+
+  const setDraft = useCallback(
+    (next: string) => {
+      setDraftState(next);
+      draftRef.current = next;
+      setError('');
+      callbacksRef.current.onDraftChange?.(next);
+      if (next.trim() !== confirmedCode) {
+        checkSeqRef.current += 1;
+        setChecking(false);
+        setLocalPreview(null);
+        setConfirmedCode('');
+        callbacksRef.current.onInvalidate?.();
+      }
+    },
+    [confirmedCode],
+  );
+
+  const syncDraft = useCallback((next: string) => {
+    setDraftState(next);
+    draftRef.current = next;
+  }, []);
+
+  const reset = useCallback((nextDraft = '') => {
+    checkSeqRef.current += 1;
+    setChecking(false);
+    setDraftState(nextDraft);
+    draftRef.current = nextDraft;
+    setConfirmedCode('');
+    setLocalPreview(null);
+    setError('');
+  }, []);
+
+  const check = useCallback(
+    async (overrideCode?: string): Promise<{ code: string; preview: InvitePreview } | null> => {
+      const candidate = (overrideCode ?? draftRef.current).trim();
+      if (!candidate) {
+        setError('Enter an invite code first.');
+        return null;
+      }
+      const seq = ++checkSeqRef.current;
+      setChecking(true);
+      setError('');
+      try {
+        const result = await verifyMintInviteCode(candidate, mintUrl ? { mintUrl } : undefined);
+        if (seq !== checkSeqRef.current || draftRef.current.trim() !== candidate) return null;
+        if (!result.ok) {
+          setLocalPreview(null);
+          setConfirmedCode('');
+          setError(result.error);
+          callbacksRef.current.onCheckError?.(result.error);
+          return null;
+        }
+        setLocalPreview(result.preview);
+        setConfirmedCode(result.code);
+        callbacksRef.current.onVerified?.(result.code, result.preview);
+        return { code: result.code, preview: result.preview };
+      } finally {
+        if (seq === checkSeqRef.current) setChecking(false);
+      }
+    },
+    [mintUrl],
+  );
+
+  return {
+    draft,
+    draftRef,
+    trimmed,
+    confirmedCode,
+    matchesConfirmed,
+    preview,
+    checking,
+    error,
+    setError,
+    setDraft,
+    syncDraft,
+    reset,
+    check,
+  };
+}
+
 export function formatBriandPackSummary(vmDays: number, llmUsd: number, separator = ' + '): string {
   const parts: string[] = [];
   if (vmDays > 0) parts.push(`${vmDays}-day Workspace Pass`);

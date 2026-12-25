@@ -69,9 +69,19 @@
   flex: 1;
   min-width: 60px;
   height: 28px;
-  display: block;
-  color: var(--ink);
-  --voice-dot-color: var(--line-strong);
+  display: flex;
+  align-items: center;
+  gap: 3px;
+}
+
+.voice-wave-bar {
+  flex: 1;
+  max-width: 3px;
+  height: 22px;
+  border-radius: 2px;
+  background: var(--ink);
+  transform: scaleY(0.14);
+  transition: transform 60ms linear;
 }
 
 .voice-timer {

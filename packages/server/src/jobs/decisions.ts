@@ -1,12 +1,82 @@
 import { randomUUID } from 'node:crypto';
 import type { BackgroundJob, JobSteeringNote, TurnPlanPreview, TurnPlanStep } from '@briand/shared/background-jobs';
 import { detectCredentialLeak } from '@briand/shared/memory';
+import { isRecord } from '@briand/shared/record-schema';
 import { BackgroundJobQueue } from './queue.js';
 import { BackgroundJobError, boundedText, iso, type JobLease } from './types.js';
 
-const badPlan = (message: string): never => {
+function badPlan(message: string): never {
   throw new BackgroundJobError(message, 'INVALID_PLAN', 400);
-};
+}
+
+export function validateSteeringText(rawText: unknown): string {
+  if (typeof rawText !== 'string') {
+    throw new BackgroundJobError('Provide a short steering note.', 'INVALID_STEERING', 400);
+  }
+  const text = rawText.trim();
+  if (!text || text.length > 1500) {
+    throw new BackgroundJobError('Steering notes must be between 1 and 1,500 characters.', 'INVALID_STEERING', 400);
+  }
+  if (detectCredentialLeak(text).leaked) {
+    throw new BackgroundJobError(
+      'Do not put passwords, API keys, or secrets in a steering note.',
+      'INVALID_STEERING',
+      400,
+    );
+  }
+  return text;
+}
+
+export function validateTurnPlanSteps(rawSteps: unknown): TurnPlanStep[] {
+  if (!Array.isArray(rawSteps) || rawSteps.length < 1 || rawSteps.length > 8) {
+    badPlan('Provide between 1 and 8 plan steps.');
+  }
+  const seenIds = new Set<string>();
+  const cleanSteps: TurnPlanStep[] = rawSteps.map((item, idx) => {
+    if (!isRecord(item)) badPlan('Invalid plan step.');
+    const stepId =
+      typeof item.id === 'string' && item.id.trim() && item.id.length <= 64 ? item.id.trim() : `step-${idx + 1}`;
+    if (seenIds.has(stepId)) badPlan('Duplicate plan step ID.');
+    seenIds.add(stepId);
+    const title = typeof item.title === 'string' ? item.title.trim() : '';
+    if (!title || title.length > 160) badPlan('Each plan step needs a short title (1–160 characters).');
+    if (item.detail !== undefined && typeof item.detail !== 'string') badPlan('Invalid plan step.');
+    const detail = typeof item.detail === 'string' && item.detail.trim() ? item.detail.trim().slice(0, 240) : undefined;
+    if (typeof item.enabled !== 'boolean') badPlan('Each plan step must specify whether it is enabled.');
+    if (detectCredentialLeak(title).leaked || (detail && detectCredentialLeak(detail).leaked)) {
+      badPlan('Do not put passwords, API keys, or secrets in plan steps.');
+    }
+    return { id: stepId, title, ...(detail ? { detail } : {}), enabled: item.enabled };
+  });
+  if (!cleanSteps.some(step => step.enabled)) badPlan('Keep at least one step enabled before running the plan.');
+  return cleanSteps;
+}
+
+export function validateTurnPlanDecision(decision: unknown): {
+  action: 'approve' | 'skip';
+  steps?: TurnPlanStep[];
+  userNote?: string;
+} {
+  if (!isRecord(decision) || (decision.action !== 'approve' && decision.action !== 'skip')) {
+    badPlan('Choose whether to approve or skip this plan.');
+  }
+  if (decision.action === 'skip') return { action: 'skip' };
+  const steps = decision.steps !== undefined ? validateTurnPlanSteps(decision.steps) : undefined;
+  let userNote: string | undefined;
+  if (decision.userNote !== undefined) {
+    if (typeof decision.userNote !== 'string' || decision.userNote.length > 800) {
+      badPlan('Plan note must be 800 characters or fewer.');
+    }
+    const trimmedNote = decision.userNote.trim();
+    if (trimmedNote) {
+      if (detectCredentialLeak(trimmedNote).leaked) {
+        badPlan('Do not put passwords, API keys, or secrets in plan notes.');
+      }
+      userNote = trimmedNote;
+    }
+  }
+  return { action: 'approve', ...(steps ? { steps } : {}), ...(userNote ? { userNote } : {}) };
+}
 
 export class BackgroundJobDecisions extends BackgroundJobQueue {
   private requeue(
@@ -169,20 +239,7 @@ export class BackgroundJobDecisions extends BackgroundJobQueue {
   }
 
   addSteering(owner: string, id: string, rawText: string): { job: BackgroundJob; steering: JobSteeringNote } {
-    if (typeof rawText !== 'string') {
-      throw new BackgroundJobError('Provide a short steering note.', 'INVALID_STEERING', 400);
-    }
-    const text = rawText.trim();
-    if (!text || text.length > 1500) {
-      throw new BackgroundJobError('Steering notes must be between 1 and 1,500 characters.', 'INVALID_STEERING', 400);
-    }
-    if (detectCredentialLeak(text).leaked) {
-      throw new BackgroundJobError(
-        'Do not put passwords, API keys, or secrets in a steering note.',
-        'INVALID_STEERING',
-        400,
-      );
-    }
+    const text = validateSteeringText(rawText);
     return this.tx(() => {
       const row = this.row(owner, id);
       if (
@@ -271,52 +328,16 @@ export class BackgroundJobDecisions extends BackgroundJobQueue {
       if (!currentPlan || currentPlan.status !== 'pending') {
         throw new BackgroundJobError('This plan was already decided.', 'STALE_TURN_PLAN', 409);
       }
-      let nextPlan: TurnPlanPreview;
-      if (decision.action === 'skip') {
-        nextPlan = { ...currentPlan, status: 'skipped' };
-      } else {
-        const rawSteps = decision.steps ?? currentPlan.steps;
-        if (!Array.isArray(rawSteps) || rawSteps.length < 1 || rawSteps.length > 8) {
-          badPlan('Provide between 1 and 8 plan steps.');
-        }
-        const seenIds = new Set<string>();
-        const cleanSteps: TurnPlanStep[] = rawSteps.map((item, idx) => {
-          if (!item || typeof item !== 'object' || Array.isArray(item)) badPlan('Invalid plan step.');
-          const stepId =
-            typeof item.id === 'string' && item.id.trim() && item.id.length <= 64 ? item.id.trim() : `step-${idx + 1}`;
-          if (seenIds.has(stepId)) badPlan('Duplicate plan step ID.');
-          seenIds.add(stepId);
-          const title = typeof item.title === 'string' ? item.title.trim() : '';
-          if (!title || title.length > 160) badPlan('Each plan step needs a short title (1–160 characters).');
-          const detail =
-            typeof item.detail === 'string' && item.detail.trim() ? item.detail.trim().slice(0, 240) : undefined;
-          if (typeof item.enabled !== 'boolean') badPlan('Each plan step must specify whether it is enabled.');
-          if (detectCredentialLeak(title).leaked || (detail && detectCredentialLeak(detail).leaked)) {
-            badPlan('Do not put passwords, API keys, or secrets in plan steps.');
-          }
-          return { id: stepId, title, ...(detail ? { detail } : {}), enabled: item.enabled };
-        });
-        if (!cleanSteps.some(step => step.enabled)) badPlan('Keep at least one step enabled before running the plan.');
-        let userNote: string | undefined;
-        if (decision.userNote !== undefined) {
-          if (typeof decision.userNote !== 'string' || decision.userNote.length > 800) {
-            badPlan('Plan note must be 800 characters or fewer.');
-          }
-          const trimmedNote = decision.userNote.trim();
-          if (trimmedNote) {
-            if (detectCredentialLeak(trimmedNote).leaked) {
-              badPlan('Do not put passwords, API keys, or secrets in plan notes.');
-            }
-            userNote = trimmedNote;
-          }
-        }
-        nextPlan = {
-          summary: currentPlan.summary,
-          steps: cleanSteps,
-          status: 'approved',
-          ...(userNote ? { userNote } : {}),
-        };
-      }
+      const validated = validateTurnPlanDecision(decision);
+      const nextPlan: TurnPlanPreview =
+        validated.action === 'skip'
+          ? { ...currentPlan, status: 'skipped' }
+          : {
+              summary: currentPlan.summary,
+              steps: validated.steps ?? validateTurnPlanSteps(currentPlan.steps),
+              status: 'approved',
+              ...(validated.userNote ? { userNote: validated.userNote } : {}),
+            };
       return this.requeue(owner, id, 'plan_approved', {
         column: 'checkpoint',
         value: { ...checkpoint, plan: nextPlan },

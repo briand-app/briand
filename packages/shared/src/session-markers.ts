@@ -2,9 +2,9 @@ import { detectCredentialLeak, type MemoryCategory, type MemoryKind } from './me
 import { sha256Hex } from './capability-contract';
 import { extractHookMemoryMarkers } from './memory-extraction-rules.mjs';
 
-export type SessionMarkerType = 'decision' | 'preference' | 'constraint' | 'correction';
+type SessionMarkerType = 'decision' | 'preference' | 'constraint' | 'correction';
 
-export interface ExtractedSessionMarker {
+interface ExtractedSessionMarker {
   markerType: SessionMarkerType;
   content: string;
   category: MemoryCategory;
@@ -14,7 +14,7 @@ export interface ExtractedSessionMarker {
   idempotencyKey: string;
 }
 
-export interface SessionMarkerExtractionResult {
+interface SessionMarkerExtractionResult {
   markers: ExtractedSessionMarker[];
   droppedCredentials: number;
 }

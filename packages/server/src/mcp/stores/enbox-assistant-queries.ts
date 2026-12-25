@@ -219,7 +219,7 @@ function toRawConversationRow(
     title: String(data?.title || 'Conversation'),
     summary: String(data?.summary || ''),
     updatedAt: String(data?.updatedAt || fallbackUpdatedAt),
-    ...(typeof data?.source === 'string' && ['claude', 'chatgpt', 'mcp', 'enbox'].includes(data.source)
+    ...(typeof data?.source === 'string' && ['claude', 'chatgpt', 'mcp'].includes(data.source)
       ? { source: data.source as McpSessionRecord['source'] }
       : {}),
     ...(typeof data?.externalId === 'string' && data.externalId ? { externalId: data.externalId } : {}),

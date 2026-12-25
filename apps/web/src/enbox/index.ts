@@ -19,6 +19,5 @@ export const browserProtocols = new BrowserProtocolService({
   getEnbox: () => browserData.access(),
   getLocalEnbox: () => browserData.localAccess(),
   approvedProtocols: async () => (await browserData.approvedBundles()).map(bundle => bundle.definition.module),
-  authorizeProtocol: (bundle, access) => browserData.authorizeProtocol(bundle, access),
   isAuthorized: (protocol, access) => browserData.isAuthorized(protocol, access),
 });
