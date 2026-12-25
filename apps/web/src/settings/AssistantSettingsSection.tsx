@@ -91,7 +91,7 @@ export function AssistantSettingsSection({
         <p>Voice, replies, and saving from chat.</p>
       </div>
       <div className="settings-body">
-        <p>Choose how to save items in Data. Briand always asks before making sensitive changes.</p>
+        <p>Choose how to save items in your Library. Briand always asks before making sensitive changes.</p>
         {connected && ttsReady && ttsVoices && ttsVoices.length > 0 && onSelectTtsVoice && (
           <div className="field" style={{ marginTop: 14 }}>
             <label htmlFor="settings-briand-voice">Briand voice</label>

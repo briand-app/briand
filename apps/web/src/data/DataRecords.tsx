@@ -11,6 +11,14 @@ import { browserProtocols } from '../enbox';
 import { backgroundApi, browserBackground, useBackgroundConnection } from '../background-client';
 import { plural, recordFacts, recordTitle, typeLabel } from '@briand/shared/record-display';
 import './records.css';
+import {
+  ItemBrowser,
+  ItemPreview,
+  MapLink,
+  RecipeInstructions,
+  collectionKind,
+  type LibraryRow as Row,
+} from './LibraryViews';
 import { errorText, timeAgo } from '../shared/ui';
 import { withApprovalReason } from '../wallet-approval';
 import { watchChanges } from '../change-stream';
@@ -21,7 +29,6 @@ interface Level {
   path: string;
   children: Level[];
 }
-type Row = { id: string; contextId?: string; updatedAt?: string; createdAt?: string; data: unknown };
 type Page = { records: Row[]; nextCursor?: string };
 
 const browsable = (detail: ProtocolDetail) =>
@@ -68,6 +75,7 @@ function Collection({
   owner,
   parentContextId,
   openGroups = false,
+  secondary = false,
   targetDetail,
   focusedRecordId,
   focusedRecordPath,
@@ -80,6 +88,7 @@ function Collection({
   owner: string;
   parentContextId?: string;
   openGroups?: boolean;
+  secondary?: boolean;
   targetDetail?: ProtocolDetail;
   focusedRecordId?: string;
   focusedRecordPath?: string;
@@ -210,7 +219,7 @@ function Collection({
     setError('');
     try {
       const uris = collectLevelProtocols(level);
-      await withApprovalReason({ purpose: `Show your ${detail.label} records here in Data.` }, () =>
+      await withApprovalReason({ purpose: `Show your ${detail.label} items in your Library.` }, () =>
         browserBackground.authorize(uris, true, 'read'),
       );
       setLocal((await browserProtocols.describe(detail.id)).authorized);
@@ -223,6 +232,7 @@ function Collection({
       setApproving(false);
     }
   }
+  if (secondary && !focusedRecordId && (!hasAccess || denied || (page && !page.records.length && !error))) return null;
   if (!hasAccess || denied)
     return (
       <div className="empty-box data-access">
@@ -286,23 +296,30 @@ function Collection({
         )}
       </div>
     );
+  const card = (row: Row) => (
+    <RecordCard
+      key={row.id}
+      level={level}
+      row={row}
+      owner={owner}
+      defaultOpen={openGroups}
+      focusedRecordId={focusedRecordId}
+      focusedRecordPath={focusedRecordPath}
+      focusedRecordParent={focusedRecordParent}
+      onFocusedRecordResolved={onFocusedRecordResolved}
+      onAuthorized={onAuthorized}
+      onOpenModule={onOpenModule}
+    />
+  );
   return (
     <div className="record-list">
-      {page.records.map(row => (
-        <RecordCard
-          key={row.id}
-          level={level}
-          row={row}
-          owner={owner}
-          defaultOpen={openGroups}
-          focusedRecordId={focusedRecordId}
-          focusedRecordPath={focusedRecordPath}
-          focusedRecordParent={focusedRecordParent}
-          onFocusedRecordResolved={onFocusedRecordResolved}
-          onAuthorized={onAuthorized}
-          onOpenModule={onOpenModule}
-        />
-      ))}
+      {parentContextId || foreignParent || path === 'state' ? (
+        page.records.map(card)
+      ) : (
+        <ItemBrowser key={focusedRecordId} detail={detail} path={path} records={page.records} more={!!page.nextCursor}>
+          {card}
+        </ItemBrowser>
+      )}
       {page.nextCursor && (
         <button className="text-button" onClick={() => setPages(count => count + 1)}>
           Show more
@@ -492,9 +509,21 @@ function RecordCard({
   const when = row.updatedAt ?? row.createdAt;
   const title =
     recordTitle(row.data) ?? `${typeLabel(level.path)}${when ? ' from ' + new Date(when).toLocaleDateString() : ''}`;
-  const facts = recordFacts(row.data, schema, { summary: true, limit: 4 });
+  const kind = collectionKind(level.detail, level.path);
+  const item = isRecord(row.data) ? row.data : {};
+  const facts = kind ? [] : recordFacts(row.data, schema, { summary: true, limit: 4 });
   // The card's title already names the record, so its field isn't repeated below it.
-  const fields = open ? recordFacts(row.data, schema).filter(fact => fact.value !== title) : [];
+  const fields = open
+    ? recordFacts(row.data, schema).filter(
+        fact =>
+          fact.value !== title &&
+          !(
+            kind === 'recipes' &&
+            (fact.key === 'ingredients' || fact.key === 'steps') &&
+            Array.isArray(item[fact.key])
+          ),
+      )
+    : [];
   const linkedRefs = open ? linkedFileRefs(row.data) : [];
   return (
     <article
@@ -504,25 +533,31 @@ function RecordCard({
       tabIndex={isCited ? -1 : undefined}
     >
       <button type="button" className="record-card-head" aria-expanded={open} onClick={() => setOpen(value => !value)}>
-        <span className="record-card-title">
-          <strong>{title}</strong>
-          {facts.length > 0 && (
-            <span className="review-facts">
-              {facts.map(fact => (
-                <span key={fact.key} title={fact.label}>
-                  {fact.value}
-                </span>
-              ))}
-            </span>
-          )}
-        </span>
+        {kind ? (
+          <ItemPreview kind={kind} item={item} title={title} />
+        ) : (
+          <span className="record-card-title">
+            <strong>{title}</strong>
+            {facts.length > 0 && (
+              <span className="review-facts">
+                {facts.map(fact => (
+                  <span key={fact.key} title={fact.label}>
+                    {fact.value}
+                  </span>
+                ))}
+              </span>
+            )}
+          </span>
+        )}
         <span className="record-card-meta">
-          {when && timeAgo(when)}
+          {!kind && when && timeAgo(when)}
           <ChevronRight size={15} />
         </span>
       </button>
       {open && (
         <div className="record-card-body">
+          {kind === 'recipes' && <RecipeInstructions item={item} />}
+          {kind === 'places' && <MapLink item={item} />}
           {linkedRefs.length > 0 && <LinkedAttachmentGallery owner={owner} refs={linkedRefs} />}
           {fields.length > 0 && (
             <dl className="record-fields">
@@ -629,12 +664,14 @@ export default function DataRecords({
         </div>
       )}
       {!parentSetup.hasOwnRoot && parentSetup.summary && <p className="muted">{parentSetup.summary}</p>}
-      {roots.map(root => {
+      {roots.map((root, index) => {
         const foreign = root.detail.protocol !== detail.protocol;
         const heading = foreign
           ? `${detail.label} is organised by ${typeLabel(root.path).toLowerCase()} in ${root.detail.label}`
-          : roots.length > 1
-            ? plural(typeLabel(root.path))
+          : roots.length > 1 && !collectionKind(detail, root.path)
+            ? root.path === 'state'
+              ? 'Preferences'
+              : plural(typeLabel(root.path))
             : '';
         return (
           <section key={root.detail.protocol + root.path} className="record-root">
@@ -642,6 +679,7 @@ export default function DataRecords({
             <Collection
               level={root}
               owner={owner}
+              secondary={!foreign && index > 0 && roots[0].detail.protocol === root.detail.protocol}
               openGroups={foreign}
               targetDetail={detail}
               focusedRecordId={focusedRecordId}

@@ -21,8 +21,8 @@ test('data, apps and background activity replace worker setup and preserve modul
   await expect(page.getByRole('heading', { name: 'Hi, I’m Briand.' })).toBeVisible();
   await expect(page.getByText('Think together', { exact: true })).toHaveCount(0);
   await navigation(page);
-  await page.getByRole('button', { name: 'Data', exact: true }).click();
-  await expect(page.getByRole('heading', { name: 'Your data', exact: true })).toBeVisible();
+  await page.getByRole('button', { name: 'Library', exact: true }).click();
+  await expect(page.getByRole('heading', { name: 'Your library', exact: true })).toBeVisible();
   await page.getByRole('button', { name: /Stock Watchlist/ }).click();
   await expect(page.getByText('EXAMPLE', { exact: true })).toBeVisible();
   await page.getByLabel('Capture policy').selectOption('automatic');
@@ -120,7 +120,7 @@ test('a confirmed save in chat opens its collection with the saved records alrea
   await expect(page.getByRole('textbox', { name: 'Message Briand' })).toBeVisible();
   await navigation(page);
   await page.getByRole('button', { name: 'My watchlist', exact: true }).click();
-  await page.getByRole('button', { name: 'View saved records' }).click();
+  await page.getByRole('button', { name: 'Open in Library' }).click();
   await expect(page.getByRole('heading', { name: /Stock Watchlist/ })).toBeVisible();
   await expect(page.getByText('EXAMPLE', { exact: true })).toBeVisible();
   expect(mock.requests.some(request => request.path === '/__dwn-test/wallet/connect')).toBe(false);
@@ -137,7 +137,7 @@ test('a collection link stays on its records when the wallet becomes available a
   expect(new URL(page.url()).searchParams.get('module')).toBe(STOCKS_PROTOCOL_URI);
 });
 
-test('Data shows watchlists by name and loads each one’s stocks when it is opened', async ({ page }, testInfo) => {
+test('Library shows watchlists by name and loads each one’s stocks when it is opened', async ({ page }, testInfo) => {
   await mockWorkspace(page);
   const requests: Array<string | null> = [];
   await page.route(
@@ -181,7 +181,7 @@ test('Data shows watchlists by name and loads each one’s stocks when it is ope
   }
 });
 
-test('Data reads a composed collection from its selected parent module', async ({ page }) => {
+test('Library reads a composed collection from its selected parent module', async ({ page }) => {
   await mockWorkspace(page);
   const reads: string[] = [];
   await page.route(
@@ -207,14 +207,14 @@ test('Data reads a composed collection from its selected parent module', async (
   ]);
 });
 
-test('Data lists installed collections first, most recently written on top, each with an Installed badge', async ({
+test('Library lists installed collections first, most recently written on top, each with an Installed badge', async ({
   page,
 }) => {
   await mockWorkspace(page, {
     granted: [APPS_PROTOCOL_URI, watchlist.protocol, tasks.protocol, appModules[7].protocol],
   });
   await page.goto('/?view=data');
-  const wallet = page.getByRole('group', { name: 'In your Enbox Node' }).getByRole('button');
+  const wallet = page.getByRole('group', { name: 'My collections' }).getByRole('button');
   await expect(wallet).toHaveCount(3);
   const installed = await wallet.allInnerTexts();
   expect(installed.map(text => text.match(/Tasks|Stock Watchlists|Belongings/)?.[0])).toEqual([
@@ -244,10 +244,10 @@ test('collections are grouped by category, and platform modules are never offere
       .map(text => text.match(/Pantry|Recipes|\w+/g)?.find(word => word.length > 1))
       .sort(),
   ).toEqual(['Pantry', 'Recipes']);
-  await expect(page.getByRole('group', { name: 'In your Enbox Node' })).toHaveCount(0);
+  await expect(page.getByRole('group', { name: 'My collections' })).toHaveCount(0);
   await category.selectOption({ label: 'All categories' });
   await expect(
-    page.getByRole('group', { name: 'In your Enbox Node' }).getByRole('button', { name: /Stock Watchlists/ }),
+    page.getByRole('group', { name: 'My collections' }).getByRole('button', { name: /Stock Watchlists/ }),
   ).toBeVisible();
 
   await page.goto('/?view=apps');
@@ -258,7 +258,7 @@ test('collections are grouped by category, and platform modules are never offere
   await expect(form.getByRole('button', { name: 'Selected (2)' })).toBeVisible();
 });
 
-test('Data tab shows installed and workspace-accessible collections in your Enbox Node with one-click access unlock', async ({
+test('Library shows installed and workspace-accessible collections in your Enbox Node with one-click access unlock', async ({
   page,
 }) => {
   const contacts = appModules.find(module => module.id === 'contacts')!;
@@ -301,24 +301,24 @@ test('Data tab shows installed and workspace-accessible collections in your Enbo
   );
 
   await page.goto('/?view=data');
-  const inNodeGroup = page.getByRole('group', { name: 'In your Enbox Node' });
+  const inNodeGroup = page.getByRole('group', { name: 'My collections' });
   const availableGroup = page.getByRole('group', { name: 'Available to add' });
 
   await expect(inNodeGroup).toContainText('Stock Watchlists');
   await expect(inNodeGroup).toContainText('Tasks');
-  await expect(inNodeGroup).toContainText('Accessible via workspace');
+  await expect(inNodeGroup).toContainText('Ready to browse');
   await expect(inNodeGroup).toContainText('Bookmarks');
   await expect(inNodeGroup).toContainText('Contacts');
-  await expect(inNodeGroup).toContainText('On Enbox Node · allow access to view');
+  await expect(inNodeGroup).toContainText('Allow access to view');
   await expect(availableGroup).toContainText('Belongings');
   await expect(availableGroup).not.toContainText('Bookmarks');
 
   const unlockBanner = inNodeGroup.getByRole('region', { name: 'Installed collections needing access' });
-  await expect(unlockBanner).toContainText('2 collections are on your Enbox Node without access in this browser.');
+  await expect(unlockBanner).toContainText('2 collections need permission to show saved items.');
   await unlockBanner.getByRole('button', { name: 'Allow access' }).click();
 
   await expect(unlockBanner).toHaveCount(0);
-  await expect(page.getByRole('status')).toContainText('Enabled browser reading for 2 collections.');
+  await expect(page.getByRole('status')).toContainText('You can now browse 2 collections.');
   expect(connectCalls).toHaveLength(1);
   expect(connectCalls[0].sort()).toEqual([bookmarks.protocol, contacts.protocol].sort());
 });

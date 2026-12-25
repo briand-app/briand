@@ -109,7 +109,7 @@ export function useFocusTrap(
 }
 
 /** A stable colour (`hue-0`…`hue-7` in styles.css) for a module or app, so it is recognisable across pages. */
-function hueClass(key: string): string {
+export function hueClass(key: string): string {
   let hash = 0;
   for (const char of key) hash = (hash * 31 + char.charCodeAt(0)) >>> 0;
   return `hue-${hash % 8}`;

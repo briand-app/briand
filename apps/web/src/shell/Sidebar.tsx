@@ -5,7 +5,7 @@ import { useFocusTrap } from '../shared/ui';
 import {
   BookOpen,
   ChevronRight,
-  Database,
+  Library,
   Inbox,
   LayoutGrid,
   LoaderCircle,
@@ -28,7 +28,7 @@ const destinations = [
   { view: 'chat', label: 'Chat', icon: MessageCircle, mobile: true },
   { view: 'activity', label: 'Inbox', icon: Inbox, mobile: true },
   { view: 'memory', label: 'Memory', icon: BookOpen, mobile: true },
-  { view: 'data', label: 'Data', icon: Database, mobile: true },
+  { view: 'data', label: 'Library', icon: Library, mobile: true },
   { view: 'apps', label: 'Apps', icon: LayoutGrid, mobile: true },
   { view: 'connections', label: 'Connected tools', icon: Plug, mobile: false },
 ] as const;
