@@ -1,7 +1,7 @@
 import { Sparkles } from 'lucide-react';
 import { ChatWorkspace } from './chat/ChatWorkspace';
 import { AppModals } from './shell/AppModals';
-import { Sidebar } from './shell/Sidebar';
+import { Sidebar, WorkspaceNavigation } from './shell/Sidebar';
 import { useWorkspaceApp } from './shell/useWorkspaceApp';
 import { WorkspaceTopbar } from './shell/WorkspaceTopbar';
 import { WorkspaceViews } from './shell/WorkspaceViews';
@@ -78,6 +78,15 @@ export default function App() {
         <WorkspaceTopbar app={app} signingIn={signingIn} />
         {nav.workspaceView !== 'chat' && <WorkspaceViews app={app} />}
         <ChatWorkspace app={app} />
+        {!signingIn && (
+          <WorkspaceNavigation
+            mobile
+            inert={nav.sidebar}
+            active={nav.workspaceView}
+            onNavigate={nav.navigate}
+            pending={data.totalPendingInbox}
+          />
+        )}
       </main>
 
       <AppModals app={app} />

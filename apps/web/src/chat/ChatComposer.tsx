@@ -32,7 +32,7 @@ export function ChatComposer({
 
   return (
     <div className="composer-area">
-      {chat.showScroll && (
+      {chat.showScroll && hasShownMessages && (
         <button
           className="scroll-bottom icon-button"
           title="Jump to latest"

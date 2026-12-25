@@ -1,4 +1,18 @@
-import { LayoutGrid, ListChecks, TrendingUp, X } from 'lucide-react';
+import { useState } from 'react';
+import {
+  ArrowUpRight,
+  BookOpen,
+  CalendarDays,
+  LayoutGrid,
+  ListChecks,
+  Map,
+  RefreshCw,
+  ShoppingBasket,
+  Sun,
+  TrendingUp,
+  Utensils,
+  X,
+} from 'lucide-react';
 import { browserBackground } from '../background-client';
 import { browserData } from '../enbox';
 import { retrySignInNow } from '../inference-auth';
@@ -6,26 +20,112 @@ import { WelcomeIllustration } from './WelcomeIllustration';
 import { OnboardingFlow } from '../shell/OnboardingFlow';
 import type { WorkspaceAppState } from '../shell/useWorkspaceApp';
 
-const prompts = [
-  {
-    icon: TrendingUp,
-    title: 'Save a watchlist',
-    hint: 'Keep an eye on your stocks',
-    text: 'Keep track of these stocks for me: ',
-  },
-  {
-    icon: ListChecks,
-    title: 'Find a saved task',
-    hint: 'See what’s still on your list',
-    text: 'Which tasks have I saved that still need my attention?',
-  },
-  {
-    icon: LayoutGrid,
-    title: 'Build a personal app',
-    hint: 'Make a daily task planner',
-    text: 'Build me an app that uses my saved tasks to help me decide what to work on today.',
-  },
+const suggestions = [
+  [
+    {
+      icon: TrendingUp,
+      title: 'Save a watchlist',
+      hint: 'Keep an eye on your stocks',
+      text: 'Keep track of these stocks for me: ',
+    },
+    {
+      icon: ListChecks,
+      title: 'Find a saved task',
+      hint: 'See what’s still on your list',
+      text: 'Which tasks have I saved that still need my attention?',
+    },
+    {
+      icon: LayoutGrid,
+      title: 'Build a personal app',
+      hint: 'Make a daily task planner',
+      text: 'Build me an app that uses my saved tasks to help me decide what to work on today.',
+    },
+  ],
+  [
+    {
+      icon: Sun,
+      title: 'Plan my day',
+      hint: 'Make room for what matters',
+      text: 'Help me plan my day around my priorities. Ask me what I need to get done first.',
+    },
+    {
+      icon: Utensils,
+      title: 'Find dinner ideas',
+      hint: 'Use what’s already at home',
+      text: 'Suggest three simple dinners with ingredients I already have. Ask me what’s in my kitchen.',
+    },
+    {
+      icon: Map,
+      title: 'Plan a getaway',
+      hint: 'Build a weekend itinerary',
+      text: 'Help me plan a weekend getaway. Ask where I’m starting from and what I enjoy.',
+    },
+  ],
+  [
+    {
+      icon: BookOpen,
+      title: 'Start a reading list',
+      hint: 'Keep books for later',
+      text: 'Help me start a reading list. Ask which books I want to add first.',
+    },
+    {
+      icon: ShoppingBasket,
+      title: 'Make a shopping list',
+      hint: 'Organize items by aisle',
+      text: 'Help me turn my meal ideas into a shopping list, grouped by supermarket aisle.',
+    },
+    {
+      icon: CalendarDays,
+      title: 'Review my week',
+      hint: 'Look ahead to upcoming plans',
+      text: 'What’s on my calendar this week, and what should I prepare ahead of time?',
+    },
+  ],
 ];
+
+export function ChatStarters({ app }: { app: WorkspaceAppState }) {
+  const { chat, session, invite } = app;
+  const [group, setGroup] = useState(0);
+  const phase = session.backgroundConnection.phase;
+  if (
+    chat.draft.trim() ||
+    chat.busy ||
+    invite.applyingInvite ||
+    invite.inviteApplyError ||
+    phase === 'connecting' ||
+    phase === 'error'
+  )
+    return null;
+  return (
+    <section className="chat-starters" aria-label="Chat suggestions">
+      <div className="starter-heading">
+        <span>Try asking</span>
+        <button type="button" className="text-button" onClick={() => setGroup(i => (i + 1) % suggestions.length)}>
+          <RefreshCw size={14} /> More ideas
+        </button>
+      </div>
+      <div className="starter-list" aria-live="polite">
+        {suggestions[group].map(({ icon: Icon, title, hint, text }) => (
+          <button
+            key={title}
+            type="button"
+            onClick={() => {
+              chat.setDraft(text);
+              chat.composerRef.current?.focus();
+            }}
+          >
+            <Icon size={19} className="starter-icon" />
+            <span>
+              {title}
+              <small>{hint}</small>
+            </span>
+            <ArrowUpRight className="starter-arrow" size={16} />
+          </button>
+        ))}
+      </div>
+    </section>
+  );
+}
 
 export function ChatWelcome({ app }: { app: WorkspaceAppState }) {
   const { invite, data, nav, session, chat } = app;
@@ -127,30 +227,6 @@ export function ChatWelcome({ app }: { app: WorkspaceAppState }) {
             <p className="field-hint">It may have been deleted, forgotten, or belongs to a different wallet account.</p>
           </div>
         )}
-        {connected &&
-          !invite.applyingInvite &&
-          !invite.inviteApplyError &&
-          workspacePhase !== 'connecting' &&
-          workspacePhase !== 'error' && (
-            <div className="chat-starters">
-              {prompts.map(({ icon: Icon, title, hint, text }) => (
-                <button
-                  key={title}
-                  type="button"
-                  onClick={() => {
-                    chat.setDraft(text);
-                    chat.composerRef.current?.focus();
-                  }}
-                >
-                  <Icon size={18} />
-                  <span>
-                    {title}
-                    <small>{hint}</small>
-                  </span>
-                </button>
-              ))}
-            </div>
-          )}
       </div>
     </section>
   );

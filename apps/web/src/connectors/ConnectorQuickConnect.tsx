@@ -1,3 +1,4 @@
+import { InitialTile } from '../shared/ui';
 import type { ReactNode } from 'react';
 import type { ConnectorRegistrationEntry } from '@briand/shared/capability-contract';
 import { Check, ChevronDown, Copy, ExternalLink, Plug } from 'lucide-react';
@@ -29,7 +30,9 @@ function QuickConnectPresetCard({
   return (
     <div className={`tool-card ${existing ? 'connected' : ''}`} data-testid={`quick-connect-${preset.clientId}`}>
       <div className="tool-card-header">
-        <strong>{preset.displayName}</strong>
+        <strong>
+          <InitialTile label={preset.displayName} hueKey={preset.clientId} /> {preset.displayName}
+        </strong>
         <span className={`pill ${existing ? 'success' : 'muted'}`}>
           {existing ? (
             <>

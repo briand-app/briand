@@ -13,14 +13,14 @@ import { BriandMark, BriandWordmark } from '../shared/BriandMark';
 import { ThemeToggle } from '../shared/ThemeToggle';
 import { isEntitlementErrorCode, isRenewalRequiredError, isTenantInactiveError } from '../shared/ui';
 import { DEFAULT_WALLET_URL } from '../wallet-config';
-import { WorkspaceNavigation } from './Sidebar';
 import type { WorkspaceAppState } from './useWorkspaceApp';
 
 export function WorkspaceTopbar({ app, signingIn }: { app: WorkspaceAppState; signingIn: boolean }) {
-  const { data, nav, session, chat, updateBlocked } = app;
+  const { nav, session, chat, updateBlocked } = app;
   const connected = !!session.status?.connected;
   const ownerDid = session.browser.did;
   const hasDetails = chat.runs.length > 0;
+  const showThread = nav.workspaceView === 'chat' && (chat.selected || hasDetails);
 
   return (
     <>
@@ -30,101 +30,91 @@ export function WorkspaceTopbar({ app, signingIn }: { app: WorkspaceAppState; si
           <ThemeToggle />
         </header>
       ) : (
-        <>
-          <header className={`topbar ${nav.workspaceView === 'chat' ? '' : 'page-topbar'}`}>
-            <div className="topbar-left">
+        <header className={showThread ? 'topbar' : 'topbar page-topbar'}>
+          <div className="topbar-left">
+            <button
+              ref={nav.menuButton}
+              aria-expanded={nav.sidebar}
+              aria-controls="workspace-sidebar"
+              className="icon-button mobile-menu"
+              aria-label="Open navigation"
+              onClick={() => nav.setSidebar(true)}
+            >
+              <Menu size={20} />
+            </button>
+            {/* Pages carry their own large title, so the mobile bar shows the wordmark instead of repeating it. */}
+            {showThread ? (
+              <span className="topbar-title">{chat.current?.title || 'New chat'}</span>
+            ) : (
+              <span className="topbar-brand" aria-hidden="true">
+                <BriandMark />
+                <BriandWordmark />
+              </span>
+            )}
+            {chat.current && nav.workspaceView === 'chat' && (
               <button
-                ref={nav.menuButton}
-                aria-expanded={nav.sidebar}
-                aria-controls="workspace-sidebar"
-                className="icon-button mobile-menu"
-                aria-label="Open navigation"
-                onClick={() => nav.setSidebar(true)}
+                className="icon-button subtle"
+                aria-label="Rename conversation"
+                disabled={chat.busy}
+                onClick={() => {
+                  chat.setNewTitle(chat.current!.title);
+                  chat.setRenaming(true);
+                }}
               >
-                <Menu size={20} />
+                <Pencil size={14} />
               </button>
-              {/* Pages carry their own large title, so the mobile bar shows the wordmark instead of repeating it. */}
-              {nav.workspaceView === 'chat' ? (
-                <span className="topbar-title">{chat.current?.title || 'New chat'}</span>
-              ) : (
-                <span className="topbar-brand" aria-hidden="true">
-                  <BriandMark />
-                  <BriandWordmark />
-                </span>
-              )}
-              {chat.current && nav.workspaceView === 'chat' && (
+            )}
+          </div>
+          <div className="topbar-actions">
+            {session.dataReady &&
+              !nav.sidebar &&
+              nav.workspaceView !== 'search' &&
+              (nav.workspaceView !== 'chat' || !chat.selected) && (
                 <button
-                  className="icon-button subtle"
-                  aria-label="Rename conversation"
-                  disabled={chat.busy}
-                  onClick={() => {
-                    chat.setNewTitle(chat.current!.title);
-                    chat.setRenaming(true);
-                  }}
-                >
-                  <Pencil size={14} />
-                </button>
-              )}
-            </div>
-            <div className="topbar-actions">
-              {session.dataReady &&
-                !nav.sidebar &&
-                nav.workspaceView !== 'search' &&
-                (nav.workspaceView !== 'chat' || !chat.selected) && (
-                  <button
-                    className="icon-button mobile-action"
-                    type="button"
-                    aria-label="Search chats and memories"
-                    onClick={() => nav.navigate('search')}
-                  >
-                    <Search size={18} />
-                  </button>
-                )}
-              {nav.workspaceView === 'chat' && chat.selected && chat.current && ownerDid && (
-                <button
-                  type="button"
-                  className="text-button topbar-feedback-btn"
-                  aria-label="Share feedback and traces"
-                  title="Share feedback"
-                  onClick={() => chat.setFeedbackModal({ rating: 'note' })}
-                >
-                  <MessageSquare size={15} /> <span className="topbar-action-label">Share feedback</span>
-                </button>
-              )}
-              {nav.workspaceView === 'chat' && hasDetails && (
-                <button
-                  type="button"
-                  className={`icon-button ${nav.detailsOpen ? 'is-active' : ''}`}
-                  aria-pressed={nav.detailsOpen}
-                  aria-label={nav.detailsOpen ? 'Hide response details' : 'Show response details'}
-                  title="Response details"
-                  onClick={() => nav.setDetailsOpen(open => !open)}
-                >
-                  {nav.detailsOpen ? <PanelRightClose size={18} /> : <PanelRightOpen size={18} />}
-                </button>
-              )}
-              {nav.workspaceView === 'chat' && chat.selected && (
-                <button
-                  type="button"
                   className="icon-button mobile-action"
-                  aria-label="New chat"
-                  disabled={chat.busy}
-                  onClick={() => void chat.selectConversation(null)}
+                  type="button"
+                  aria-label="Search chats and memories"
+                  onClick={() => nav.navigate('search')}
                 >
-                  <Plus size={18} />
+                  <Search size={18} />
                 </button>
               )}
-            </div>
-          </header>
-
-          <WorkspaceNavigation
-            mobile
-            inert={nav.sidebar}
-            active={nav.workspaceView}
-            onNavigate={nav.navigate}
-            pending={data.totalPendingInbox}
-          />
-        </>
+            {nav.workspaceView === 'chat' && chat.selected && chat.current && ownerDid && (
+              <button
+                type="button"
+                className="text-button topbar-feedback-btn"
+                aria-label="Share feedback and traces"
+                title="Share feedback"
+                onClick={() => chat.setFeedbackModal({ rating: 'note' })}
+              >
+                <MessageSquare size={15} /> <span className="topbar-action-label">Share feedback</span>
+              </button>
+            )}
+            {nav.workspaceView === 'chat' && hasDetails && (
+              <button
+                type="button"
+                className={`icon-button ${nav.detailsOpen ? 'is-active' : ''}`}
+                aria-pressed={nav.detailsOpen}
+                aria-label={nav.detailsOpen ? 'Hide response details' : 'Show response details'}
+                title="Response details"
+                onClick={() => nav.setDetailsOpen(open => !open)}
+              >
+                {nav.detailsOpen ? <PanelRightClose size={18} /> : <PanelRightOpen size={18} />}
+              </button>
+            )}
+            {nav.workspaceView === 'chat' && chat.selected && (
+              <button
+                type="button"
+                className="icon-button mobile-action"
+                aria-label="New chat"
+                disabled={chat.busy}
+                onClick={() => void chat.selectConversation(null)}
+              >
+                <Plus size={18} />
+              </button>
+            )}
+          </div>
+        </header>
       )}
       {session.offline && (
         <div className="offline-banner" role="status">

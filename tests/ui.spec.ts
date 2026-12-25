@@ -1024,3 +1024,44 @@ test('small phones show both sign-in paths and let people jump directly to prefe
   await expect(page.getByRole('heading', { name: 'Plan & Credits' })).toBeInViewport({ ratio: 1 });
   await expectNoHorizontalOverflow(page);
 });
+
+test('chat ideas rotate without sending or replacing a draft', async ({ page }) => {
+  const mock = await mockApi(page);
+  await page.goto('/');
+  const composer = page.getByRole('textbox', { name: 'Message Briand' });
+  const more = page.getByRole('button', { name: 'More ideas' });
+  await more.click();
+  await page.getByRole('button', { name: /Plan my day/ }).click();
+  await expect(composer).toBeFocused();
+  await expect(composer).toHaveValue(/Help me plan my day/);
+  await expect(more).toBeHidden();
+  expect(mock.records.message).toHaveLength(0);
+  await composer.fill('');
+  await more.click();
+  await expect(page.getByRole('button', { name: /Start a reading list/ })).toBeVisible();
+  await more.click();
+  await expect(page.getByRole('button', { name: /Save a watchlist/ })).toBeVisible();
+});
+
+test('compact navigation remembers the desktop choice and keeps a full mobile drawer', async ({ page }) => {
+  const mock = await mockApi(page);
+  seedConversation(mock.records, { id: 'weekend', title: 'Weekend route' }, []);
+  await page.setViewportSize({ width: 1280, height: 720 });
+  await page.goto('/');
+  const recent = page.getByRole('button', { name: 'Weekend route', exact: true });
+  await expect(recent).toBeVisible();
+  await page.getByRole('button', { name: 'Collapse sidebar' }).click();
+  await expect(recent).toBeHidden();
+  await page.reload();
+  await expect(page.getByRole('button', { name: 'Expand sidebar' })).toBeVisible();
+  await page.getByRole('button', { name: 'Memory', exact: true }).click();
+  await expect(page.getByRole('heading', { name: 'Your memory' })).toBeVisible();
+  await page.setViewportSize({ width: 390, height: 844 });
+  await openNavigation(page);
+  await expect(recent).toBeVisible();
+  await expect(page.getByRole('button', { name: 'Expand sidebar' })).toBeHidden();
+  await page.getByRole('button', { name: 'Close menu' }).click();
+  await page.setViewportSize({ width: 1280, height: 720 });
+  await page.getByRole('button', { name: 'Expand sidebar' }).click();
+  await expect(recent).toBeVisible();
+});

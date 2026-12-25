@@ -61,7 +61,7 @@ export function AttachmentPicker({ onFiles, disabled }: { onFiles: (files: File[
         disabled={disabled}
         onClick={() => input.current?.click()}
       >
-        <Paperclip size={17} />
+        <Paperclip size={17} /> <span>Attach</span>
       </button>
     </>
   );

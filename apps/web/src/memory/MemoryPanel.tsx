@@ -1,6 +1,9 @@
 import { useEffect, useMemo, useState } from 'react';
 import {
   BookOpen,
+  CircleCheck,
+  Heart,
+  Bookmark,
   ChevronDown,
   Clock,
   EyeOff,
@@ -306,6 +309,7 @@ export default function MemoryPanel({
   return (
     <section className="page narrow" aria-label="Your memory">
       <PageHeader
+        section="memory"
         title="Your memory"
         description="Review, edit, or forget what Briand remembers across chats and connected tools."
       />
@@ -516,11 +520,21 @@ export default function MemoryPanel({
                 const hasConflict = !!memory.slotKey && conflictSlots.has(memory.slotKey);
                 const unreviewed = memory.status === 'unreviewed';
                 const cited = memory.id === targetMemoryId;
+                const preference = memory.kind === 'preference' || memory.category === 'preference';
                 const header = (
                   <div className="memory-meta">
-                    <span className="memory-kind-pill">{kindLabel(memory.kind, memory.category)}</span>
+                    <span className={preference ? 'memory-kind-pill hue-7' : 'memory-kind-pill'}>
+                      {preference ? <Heart size={13} /> : <Bookmark size={13} />}{' '}
+                      {kindLabel(memory.kind, memory.category)}
+                    </span>
                     <span className={`memory-status-badge ${unreviewed ? 'needs-review' : 'confirmed'}`}>
-                      {unreviewed ? 'Needs quick check' : 'Confirmed'}
+                      {unreviewed ? (
+                        'Needs quick check'
+                      ) : (
+                        <>
+                          <CircleCheck size={13} /> Confirmed
+                        </>
+                      )}
                     </span>
                     {extBadge && (
                       <span className={`memory-provenance-badge ${extBadge.verified ? 'verified' : 'unverified'}`}>

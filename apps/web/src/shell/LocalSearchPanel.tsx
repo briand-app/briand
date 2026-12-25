@@ -1,5 +1,5 @@
 import { useEffect, useMemo, useRef, useState } from 'react';
-import { ArrowRight, Search } from 'lucide-react';
+import { ArrowRight, BookOpen, MessageSquare, Search } from 'lucide-react';
 import { isActiveMemory, resolveMemorySet } from '@briand/shared/memory';
 import type { Conversation, Memory, Message } from '../api';
 import { browserData } from '../enbox';
@@ -34,6 +34,24 @@ function hasSearchableText(
   msg: Message | undefined | null,
 ): msg is Message & { conversationId: string; content: string } {
   return Boolean(msg?.id && msg.conversationId && typeof msg.content === 'string' && msg.content.trim());
+}
+
+/** Show the matching passage even when it's far down a long message.
+ * Search remains literal and React escapes every piece of the original text. */
+function excerpt(text: string, pattern: RegExp) {
+  const match = pattern.exec(text);
+  const start = Math.max(0, (match?.index ?? 0) - 80);
+  const end = start + Math.max(280, (match?.[0].length ?? 0) + 160);
+  return (
+    <>
+      {start > 0 && '…'}
+      {text
+        .slice(start, end)
+        .split(pattern)
+        .map((piece, i) => (i % 2 ? <mark key={i}>{piece}</mark> : piece))}
+      {end < text.length && '…'}
+    </>
+  );
 }
 
 /** Lightweight in-memory filter over memories, conversations, and on-demand conversation messages. */
@@ -169,9 +187,9 @@ export function LocalSearchPanel({
     return items;
   }, [conversations, loadedMessages, memories]);
 
-  const hits = useMemo(() => {
+  const { hits, pattern } = useMemo(() => {
     const trimmed = query.trim().toLowerCase();
-    if (!trimmed) return [];
+    if (!trimmed) return { hits: [] };
     const tokens = trimmed.split(/\s+/).filter(Boolean);
     const matched: SearchEntry[] = [];
     for (const entry of entries) {
@@ -181,7 +199,10 @@ export function LocalSearchPanel({
         if (matched.length >= MAX_RESULTS) break;
       }
     }
-    return matched;
+    const literals = [...new Set(tokens)]
+      .sort((a, b) => b.length - a.length)
+      .map(token => token.replace(/[.*+?^${}()|[\]\\]/g, '\\$&'));
+    return { hits: matched, pattern: new RegExp('(' + literals.join('|') + ')', 'iu') };
   }, [entries, kind, query]);
 
   const isLoading = Boolean(loading || loadingMessages);
@@ -193,7 +214,11 @@ export function LocalSearchPanel({
 
   return (
     <section className="page narrow" aria-label="Search your data">
-      <PageHeader title="Search" description="Find a chat or memory. Your search stays on this device." />
+      <PageHeader
+        section="search"
+        title="Search"
+        description="Find a chat or memory. Your search stays on this device."
+      />
       <label className="search-box">
         <Search size={19} aria-hidden="true" />
         <input
@@ -252,16 +277,16 @@ export function LocalSearchPanel({
         {hits.map(hit => (
           <article className="card search-result" key={hit.id}>
             <div className="memory-meta">
-              <span className="memory-kind-pill">{hit.label}</span>
-              {hit.badge && <span className="pill muted">{hit.badge}</span>}
+              <span className={hit.kind === 'memory' ? 'memory-kind-pill hue-3' : 'memory-kind-pill'}>
+                {hit.kind === 'memory' ? <BookOpen size={13} /> : <MessageSquare size={13} />} {hit.label}
+              </span>
+              {hit.badge && <span className="pill muted">{pattern ? excerpt(hit.badge, pattern) : hit.badge}</span>}
               {hit.updatedAt && <time dateTime={hit.updatedAt}>{new Date(hit.updatedAt).toLocaleDateString()}</time>}
-            </div>
-            <p>{hit.text}</p>
-            <div className="search-result-footer">
-              <button type="button" className="button secondary small" onClick={() => openEntry(hit)}>
+              <button type="button" className="text-button" onClick={() => openEntry(hit)}>
                 Open <ArrowRight size={14} />
               </button>
             </div>
+            <p>{pattern ? excerpt(hit.text, pattern) : hit.text}</p>
           </article>
         ))}
         {!hits.length &&

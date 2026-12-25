@@ -2,6 +2,7 @@ import { useEffect, useId, useRef, useState, type ReactNode, type RefObject } fr
 import { createPortal } from 'react-dom';
 import { Check, Copy, X } from 'lucide-react';
 import { copyTextToClipboard } from '../format';
+import { SectionIllustration, type IllustratedSection } from './SectionIllustration';
 import { BriandMark, type BriandMood } from './BriandMark';
 export {
   errorCodeOf,
@@ -132,20 +133,44 @@ export function timeAgo(iso: string, now = Date.now()): string {
 }
 
 /** A coloured tile with the item's initial, used for modules and apps. */
-export function InitialTile({ label, hueKey, size = 'md' }: { label: string; hueKey: string; size?: 'md' | 'lg' }) {
+export function InitialTile({
+  label,
+  hueKey,
+  size = 'md',
+  children,
+}: {
+  label: string;
+  hueKey: string;
+  size?: 'md' | 'lg';
+  children?: ReactNode;
+}) {
   return (
     <span className={`initial-tile ${size} ${hueClass(hueKey)}`} aria-hidden="true">
-      {label.trim().charAt(0).toUpperCase() || '·'}
+      {children ?? (label.trim().charAt(0).toUpperCase() || '·')}
     </span>
   );
 }
 
 /** Standard header for full-width workspace pages. */
-export function PageHeader({ title, description }: { title: string; description?: ReactNode }) {
+export function PageHeader({
+  section,
+  title,
+  description,
+  action,
+}: {
+  section: IllustratedSection;
+  title: string;
+  description?: ReactNode;
+  action?: ReactNode;
+}) {
   return (
     <header className="page-header">
-      <h1>{title}</h1>
-      {description && <p>{description}</p>}
+      <SectionIllustration section={section} />
+      <div>
+        <h1>{title}</h1>
+        {description && <p>{description}</p>}
+      </div>
+      {action}
     </header>
   );
 }
