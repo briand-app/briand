@@ -379,6 +379,7 @@ export class BrowserProtocolService {
     const data = record.dataFormat === 'text/plain' ? await record.data.text() : await record.data.json();
     return {
       id: record.id,
+      dataCid: record.dataCid,
       path: path.path,
       data,
       createdAt: record.dateCreated,
@@ -398,6 +399,30 @@ export class BrowserProtocolService {
 
   private async localAuthorized(api: Enbox, uri: string): Promise<boolean> {
     return hasDelegatedModuleGrants(api, uri, ['read'], { revocation: 'local' });
+  }
+
+  async notebookPage(owner: string, page: string, signal: AbortSignal) {
+    const { readLocalNotebook } = await import('./data/read-notebook');
+    const uri = 'https://enbox.id/modules/notebook/v1';
+    const check = (api: Enbox) => {
+      signal.throwIfAborted();
+      if (api.connectedDid !== owner) throw new BrowserProtocolError('The connected wallet changed.', 409);
+    };
+    try {
+      const api = await this.access(uri);
+      check(api);
+      const result = await readLocalNotebook(api, page, signal);
+      check(await this.options.getEnbox());
+      return result;
+    } catch (problem) {
+      if (signal.aborted || isAuthOrConflictError(problem) || !this.options.getLocalEnbox) throw problem;
+      const local = await this.options.getLocalEnbox();
+      check(local);
+      if (!(await this.localAuthorized(local, uri))) throw problem;
+      const result = await readLocalNotebook(local, page, signal, true);
+      check(await this.options.getLocalEnbox());
+      return result;
+    }
   }
 
   async records(id: string, input: RecordQuery) {
@@ -445,10 +470,14 @@ export class BrowserProtocolService {
         );
       const records: ProtocolRecord[] = [];
       for (const record of page.records) records.push(await this.dto(path, record));
+      if (input.cursor) this.cursors.delete(input.cursor);
       let nextCursor: string | undefined;
       if (page.cursor) {
         for (const [key, value] of this.cursors) if (value.expiresAt < Date.now()) this.cursors.delete(key);
-        if (this.cursors.size > 100) this.cursors.clear();
+        if (this.cursors.size >= 100) {
+          const oldest = this.cursors.keys().next().value;
+          if (oldest) this.cursors.delete(oldest);
+        }
         nextCursor = crypto.randomUUID();
         this.cursors.set(nextCursor, {
           owner: targetApi.connectedDid,

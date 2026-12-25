@@ -135,9 +135,26 @@ async function writeNotebookDelta(
   op: Extract<BackgroundDataOperation, { operation: 'notebook-write' }>,
   assertActive: () => void,
 ): Promise<BackgroundDataResult> {
-  const semanticHash = digest(canonicalJson({ pageContextId: op.pageContextId, mode: op.mode, text: op.text }));
+  const semanticHash = digest(
+    canonicalJson({
+      pageContextId: op.pageContextId,
+      mode: op.mode,
+      text: op.text,
+      ...(op.expectedTextHash ? { expectedTextHash: op.expectedTextHash } : {}),
+    }),
+  );
   let planned: ReturnType<typeof planNotebookEdit> | undefined;
   let initialDeltaCount = 0;
+  async function readEditBase() {
+    const deltas = await readNotebookDeltas(enbox, op.pageContextId, { unsentOnRefusal: true });
+    if (op.expectedTextHash !== undefined && digest(hydrateNotebookText(deltas)) !== op.expectedTextHash)
+      throw new BackgroundDwnError(
+        'This page changed on another device. Reload before saving.',
+        'BACKGROUND_RECORD_CONFLICT',
+        409,
+      );
+    return deltas;
+  }
 
   try {
     try {
@@ -154,7 +171,7 @@ async function writeNotebookDelta(
           digest: semanticHash,
           ...(op.sourceJobId ? { sourceJobId: op.sourceJobId } : {}),
           buildBytes: async () => {
-            const deltas = await readNotebookDeltas(enbox, op.pageContextId, { unsentOnRefusal: true });
+            const deltas = await readEditBase();
             initialDeltaCount = deltas.length;
             planned = planNotebookEdit(deltas, { mode: op.mode, text: op.text });
             if (!planned.delta || !planned.delta.byteLength) {
@@ -213,8 +230,12 @@ async function writeNotebookDelta(
           errorCode: dwnReply.errorCode,
           info: dwnReply.info,
         });
-        if (!planned) {
-          const existingDeltas = await readNotebookDeltas(enbox, op.pageContextId, { unsentOnRefusal: true });
+        // A squash can change both the page text and the underlying CRDT IDs.
+        // Check the latest base even when the first attempt already built a delta.
+        if (!planned || op.expectedTextHash !== undefined) {
+          const existingDeltas = await readEditBase();
+          planned?.destroy();
+          planned = undefined;
           initialDeltaCount = existingDeltas.length;
           planned = planNotebookEdit(existingDeltas, { mode: op.mode, text: op.text });
         }

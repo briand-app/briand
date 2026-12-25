@@ -3,7 +3,8 @@ import { isRecord } from '@briand/shared/record-schema';
 import { APPS_PROTOCOL_URI } from '@briand/shared/workspace-protocol';
 import { EVENTS_MODULE_URI, TASKS_MODULE_URI } from '../app-ideas';
 import { backgroundApi } from '../background-client';
-import { watchChanges } from '../change-stream';
+import { observeRecords, readCollection } from '../data/library-reader';
+import type { LibraryRow } from '../data/LibraryViews';
 import { browserData } from '../enbox';
 import type { WorkspaceAppState } from '../shell/useWorkspaceApp';
 import { useSharedApps } from '../workspace-stores';
@@ -35,10 +36,10 @@ function readDate(value: unknown, allDay: boolean) {
   if (Number.isFinite(date.getTime())) return date;
 }
 
-function preview(kind: Collection, row: unknown): Entry[] {
+function preview(kind: Collection, row: LibraryRow): Entry[] {
   if (!isRecord(row) || typeof row.id !== 'string' || !isRecord(row.data)) return [];
   const data = row.data;
-  if (typeof data.title !== 'string' || !data.title.trim() || data.recurrence || data.completedAt) return [];
+  if (typeof data.title !== 'string' || !data.title.trim() || data.completedAt) return [];
   const task = kind === 'tasks';
   if (
     task
@@ -46,15 +47,18 @@ function preview(kind: Collection, row: unknown): Entry[] {
       : data.state && !['planned', 'confirmed'].includes(String(data.state))
   )
     return [];
+  if (data.recurrence)
+    return (row.occurrences ?? []).map(event => ({ ...event, title: data.title as string, id: row.id, kind }));
   const timed = task ? data.dueAt : data.startsAt;
   const allDay = !timed;
   const start = readDate(timed ?? (task ? data.dueOn : data.startsOn), allDay);
   if (!start) return [];
   const end = task ? undefined : readDate(allDay ? data.endsOn : data.endsAt, allDay);
+  if (allDay && end) end.setDate(end.getDate() + 1);
   return [{ id: row.id, title: data.title.trim(), start, end, allDay, kind }];
 }
 
-function useCollection(owner: string | undefined, kind: Collection, revision: number) {
+function useCollection(owner: string | undefined, kind: Collection, revision: number, today: number) {
   const [result, setResult] = useState<{ owner: string; entries: Entry[]; denied: boolean }>();
   useEffect(() => {
     setResult(undefined);
@@ -63,7 +67,7 @@ function useCollection(owner: string | undefined, kind: Collection, revision: nu
     let controller: AbortController | undefined;
     async function load() {
       controller?.abort();
-      if (!owner || document.hidden || browserData.getSnapshot().did !== owner) {
+      if (!owner || browserData.getSnapshot().did !== owner) {
         setResult(undefined);
         return;
       }
@@ -79,27 +83,22 @@ function useCollection(owner: string | undefined, kind: Collection, revision: nu
           setResult({ owner, entries: [], denied: true });
           return;
         }
-        const query = new URLSearchParams({ module, path });
-        const page = await backgroundApi<{ records: unknown[] }>(`/records?${query}`, { signal });
+        const records = await readCollection(owner, module, path, signal, undefined, undefined, 7);
         if (signal.aborted || browserData.getSnapshot().did !== owner) return;
-        setResult({ owner, entries: page.records.flatMap(row => preview(kind, row)), denied: false });
+        setResult({ owner, entries: records.flatMap(row => preview(kind, row)), denied: false });
       } catch (error) {
         if (!signal.aborted)
           setResult({ owner, entries: [], denied: [401, 403].includes(Number((error as { status?: number }).status)) });
       }
     }
     const first = window.setTimeout(load, 0);
-    const stop = watchChanges(owner, 'receipts', load);
-    document.addEventListener('visibilitychange', load);
-    window.addEventListener('focus', load);
+    const { stop } = observeRecords(owner, load);
     return () => {
       clearTimeout(first);
       controller?.abort();
       stop();
-      document.removeEventListener('visibilitychange', load);
-      window.removeEventListener('focus', load);
     };
-  }, [owner, kind, revision]);
+  }, [owner, kind, revision, today]);
   return owner && result?.owner === owner ? result : undefined;
 }
 
@@ -177,8 +176,8 @@ export function useHome(app: WorkspaceAppState, active: boolean) {
   const enabled = options && !options.minimal && data.dataSyncedForOwner;
   const source = (key: Collection) =>
     enabled && options[key] && modules.includes(collections[key].module) ? owner : undefined;
-  const tasks = useCollection(source('tasks'), 'tasks', data.protocolRevision);
-  const events = useCollection(source('events'), 'events', data.protocolRevision);
+  const tasks = useCollection(source('tasks'), 'tasks', data.protocolRevision, dayNumber(now));
+  const events = useCollection(source('events'), 'events', data.protocolRevision, dayNumber(now));
   const entries = upcoming([...(tasks?.entries ?? []), ...(events?.entries ?? [])], now);
   const library = useSharedApps(owner, !!(enabled && options.apps && modules.includes(APPS_PROTOCOL_URI)));
   const apps =

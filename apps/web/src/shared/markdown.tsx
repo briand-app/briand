@@ -87,10 +87,21 @@ export const MARKDOWN_COMPONENTS: Components = {
 };
 
 /** Completed replies should not reparse while the user types or records voice. */
-export const MarkdownContent = memo(function MarkdownContent({ children }: { children: string }) {
+export const MarkdownContent = memo(function MarkdownContent({
+  children,
+  notebook = false,
+}: {
+  children: string;
+  notebook?: boolean;
+}) {
   return (
     <Source.Provider value={children}>
-      <ReactMarkdown remarkPlugins={MARKDOWN_PLUGINS} components={MARKDOWN_COMPONENTS}>
+      <ReactMarkdown
+        remarkPlugins={MARKDOWN_PLUGINS}
+        components={MARKDOWN_COMPONENTS}
+        skipHtml={notebook}
+        disallowedElements={notebook ? ['img'] : undefined}
+      >
         {children}
       </ReactMarkdown>
     </Source.Provider>

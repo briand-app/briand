@@ -55,6 +55,7 @@ export interface ProtocolDetail extends Omit<ProtocolSummary, 'paths'> {
   paths: ProtocolPathDescriptor[];
 }
 export interface ProtocolRecord {
+  dataCid?: string;
   id: string;
   path: string;
   data: unknown;

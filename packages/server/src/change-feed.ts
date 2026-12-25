@@ -1,7 +1,8 @@
 import type { Response } from 'express';
 
 /** What changed for an account: jobs, the connector queue, reviews, save receipts, apps, imported directory or routines. */
-export type ChangeTopic = 'jobs' | 'connectors' | 'reviews' | 'receipts' | 'apps' | 'directory' | 'routines';
+export type ChangeTopic =
+  'jobs' | 'connectors' | 'reviews' | 'receipts' | 'records' | 'apps' | 'directory' | 'routines';
 
 /** Owner-scoped change listeners a store calls after it writes, naming what changed when it can (a job ID). */
 export class OwnerChangeListeners {
