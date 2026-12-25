@@ -17,6 +17,7 @@ import { browserBackground } from '../background-client';
 import { browserData } from '../enbox';
 import { retrySignInNow } from '../inference-auth';
 import { WelcomeIllustration } from './WelcomeIllustration';
+import type { HomeState } from './useHome';
 import { OnboardingFlow } from '../shell/OnboardingFlow';
 import type { WorkspaceAppState } from '../shell/useWorkspaceApp';
 
@@ -129,7 +130,7 @@ export function ChatStarters({ app }: { app: WorkspaceAppState }) {
   );
 }
 
-export function ChatWelcome({ app }: { app: WorkspaceAppState }) {
+export function ChatWelcome({ app, home }: { app: WorkspaceAppState; home: HomeState }) {
   const { invite, data, nav, session, chat } = app;
   const connected = !!session.status?.connected;
   const workspacePhase = session.backgroundConnection.phase;
@@ -139,11 +140,21 @@ export function ChatWelcome({ app }: { app: WorkspaceAppState }) {
       <div className="welcome-intro">
         <WelcomeIllustration happy={session.justConnected} />
         <h1>
-          Hi, I’m <em>Briand</em>.
+          {home.name ? (
+            <>
+              {home.greeting}, <em>{home.name}</em>.
+            </>
+          ) : (
+            <>
+              Hi, I’m <em>Briand</em>.
+            </>
+          )}
         </h1>
         <p>
           {connected
-            ? 'What can I help you with today?'
+            ? home.greeting && !home.name
+              ? `${home.greeting}. What’s on your mind?`
+              : 'What can I help you with today?'
             : 'Your personal AI sidekick. I can remember the little things, organize your day, and build tools just for you.'}
         </p>
       </div>

@@ -1,3 +1,4 @@
+import { writeFile } from 'node:fs/promises';
 import { test, expect, type Page } from '@playwright/test';
 import { mockBrowserData } from './browser-data-mock';
 import {
@@ -12,7 +13,10 @@ import {
 } from './background-api-mock';
 import { BRIAND_PROTOCOL_URI } from '@briand/shared/briand-protocol';
 const png = TINY_PNG_BASE64;
-async function fixture(page: Page, options: { loseFirstUpload?: boolean; connected?: boolean } = {}) {
+async function fixture(
+  page: Page,
+  options: { loseFirstUpload?: boolean; connected?: boolean; metadataOnly?: boolean } = {},
+) {
   await mockBrowserData(page, { connected: options.connected });
   let allowed = false,
     lost = false;
@@ -31,7 +35,22 @@ async function q(path,body,method){const response=await fetch('/__attachment-tes
 export const browserAttachments={
  authorized:async owner=>{await browserData.localAccess(owner);return(await q('/access')).allowed;},
  ensureAccess:async owner=>{await browserData.localAccess(owner);await q('/enable',{});},
- saveDraft:async(owner,uploadId,file,options={})=>{await browserData.localAccess(owner);options.signal?.throwIfAborted();options.onProgress?.({stage:'saving'});const mimeType=await inspectAttachmentMimeType(file,file.name);const bytes=new Uint8Array(await file.arrayBuffer());let text='';for(let offset=0;offset<bytes.length;offset+=8192)text+=String.fromCharCode(...bytes.slice(offset,offset+8192));const value=await q('/files',{uploadId,filename:file.name,mimeType,size:file.size,data:btoa(text)});options.onProgress?.({stage:'saved'});return value.ref;},
+ saveDraft:async(owner,uploadId,file,options={})=>{
+  await browserData.localAccess(owner);
+  options.signal?.throwIfAborted();
+  options.onProgress?.({stage:'saving'});
+  const mimeType=await inspectAttachmentMimeType(file,file.name);
+  const draft={uploadId,filename:file.name,mimeType,size:file.size};
+  if(${!options.metadataOnly}){
+   const bytes=new Uint8Array(await file.arrayBuffer());
+   let text='';
+   for(let offset=0;offset<bytes.length;offset+=8192)text+=String.fromCharCode(...bytes.slice(offset,offset+8192));
+   draft.data=btoa(text);
+  }
+  const value=await q('/files',draft);
+  options.onProgress?.({stage:'saved'});
+  return value.ref;
+ },
  read:async(owner,recordId,signal)=>{await browserData.localAccess(owner);const value=await q('/files/'+recordId);signal?.throwIfAborted();await browserData.localAccess(owner);const bytes=Uint8Array.from(atob(value.data),c=>c.charCodeAt(0));const blob=new Blob([bytes],{type:value.ref.mimeType});const mimeType=await inspectAttachmentMimeType(blob,value.ref.filename);return{filename:value.ref.filename,mimeType,blob:blob.slice(0,blob.size,mimeType)};},
  removeDraft:async(owner,uploadId)=>{await browserData.localAccess(owner);await q('/drafts/'+uploadId,undefined,'DELETE');},remove:async()=>{},
 };`,
@@ -73,7 +92,7 @@ export const browserAttachments={
           lost = true;
           return json({ error: 'The upload reply was lost. Retry the same file.' }, 503);
         }
-        return json(file);
+        return json({ ref: file.ref });
       }
       if (path.startsWith('/__attachment-test/files/')) {
         const file = [...files.values()].find(file => file.ref.recordId === path.split('/').pop());
@@ -302,8 +321,15 @@ test('hides attachment picker until connected, then preserves selected files whe
 
 test('ReviewRequest validates 0-byte and 16 MiB file limits before wallet access or draft upload and handles clear, replace, approve, and dismiss', async ({
   page,
-}) => {
-  const mock = await fixture(page);
+}, testInfo) => {
+  // Review only consumes the draft reference. Keep real boundary files local to
+  // Chromium instead of sending them as base64 through Playwright and its trace.
+  const mock = await fixture(page, { metadataOnly: true });
+  const limit = 16 * 1024 * 1024;
+  const exact = testInfo.outputPath('exact-16m.bin');
+  const oversized = testInfo.outputPath('too-big.bin');
+  await writeFile(exact, Buffer.alloc(limit, 1));
+  await writeFile(oversized, Buffer.alloc(limit + 1, 1));
   const billUri = 'https://enbox.id/modules/bills/v1';
   const filesUri = 'https://enbox.id/modules/files/v1';
   const nowIso = '2026-12-18T12:00:00.000Z';
@@ -394,6 +420,7 @@ test('ReviewRequest validates 0-byte and 16 MiB file limits before wallet access
   );
   await page.route('**/api/background/access?*', route => route.fulfill({ json: { ready: true } }));
   await page.goto('/?view=activity');
+  await page.getByRole('heading', { name: 'Inbox', exact: true }).waitFor();
   const solarCard = page.locator('.review-request').filter({ hasText: 'Solar Co' }).first();
   const waterCard = page.locator('.review-request').filter({ hasText: 'Water Co' }).first();
   await expect(solarCard).toBeVisible();
@@ -427,22 +454,17 @@ test('ReviewRequest validates 0-byte and 16 MiB file limits before wallet access
   expect(mock.requests.filter(r => r.path === '/__attachment-test/files')).toHaveLength(0);
 
   // 16 MiB + 1 byte rejected before wallet access or draft upload
-  await fileInput.setInputFiles({
-    name: 'too-big.bin',
-    mimeType: 'application/octet-stream',
-    buffer: Buffer.alloc(16 * 1024 * 1024 + 1, 1),
-  });
+  await fileInput.setInputFiles(oversized);
   await expect(solarCard.getByRole('alert')).toContainText('maximum 16 MiB');
   expect(mock.requests.filter(r => r.path === '/__attachment-test/enable')).toHaveLength(0);
   expect(mock.requests.filter(r => r.path === '/__attachment-test/files')).toHaveLength(0);
 
   // Exactly 16 MiB accepted
-  await fileInput.setInputFiles({
-    name: 'exact-16m.bin',
-    mimeType: 'application/octet-stream',
-    buffer: Buffer.alloc(16 * 1024 * 1024, 1),
-  });
+  await fileInput.setInputFiles(exact);
   await expect(solarCard.getByText('Attached: exact-16m.bin')).toBeVisible();
+  const uploads = mock.requests.filter(r => r.path === '/__attachment-test/files' && r.method === 'POST');
+  expect(uploads).toHaveLength(1);
+  expect(uploads[0].body).toMatchObject({ filename: 'exact-16m.bin', size: limit });
   await expect(saveBtn).toBeEnabled();
 
   // Replace uploaded file
