@@ -83,6 +83,7 @@ function fixture() {
           return remote.get(input.filter.recordId);
         },
         query: async (_type: string, input: any) => {
+          if (!input.from) return { records: [...local.values()], next: async () => undefined };
           assert.equal(input.from, owner);
           if (offline) throw new Error('offline');
           return { records: [...remote.values()], next: async () => undefined };
@@ -155,6 +156,22 @@ test('accepted DWN publication with a lost reply reopens the same durable record
   assert.equal(f.creates, 1);
   assert.equal((await restored.flushPending(f.owner)).remaining, 0);
   assert.equal(restored.getSnapshot().pendingSync, 0);
+});
+
+test('offline read returns an already synchronized record with no pending writes', async () => {
+  const f = fixture();
+  const client = f.reopen();
+  const saved = await client.createDurable<any>('memory', { content: 'Already synced', category: 'fact' }, f.owner);
+  assert.equal((await client.flushPending(f.owner)).remaining, 0);
+  assert.equal(f.remote.has(saved.id), true);
+  f.offline = true;
+  const reopened = f.reopen();
+  const rows = await reopened.list<any>('memory', f.owner);
+  assert.deepEqual(
+    rows.map(r => [r.id, r.content]),
+    [[saved.id, 'Already synced']],
+  );
+  assert.equal(reopened.readCompleteness('memory', f.owner), false);
 });
 test('offline local replies survive reopen and block destructive disconnect until sync confirms', async () => {
   const f = fixture();

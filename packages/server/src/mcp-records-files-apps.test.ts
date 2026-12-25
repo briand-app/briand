@@ -411,11 +411,16 @@ test('Plan 13: transactional job_respond retry (single budget, replay rejection 
       siteOrigin: 'https://briand.example',
     });
 
+    let releaseSuccess!: () => void;
+    const successGate = new Promise<void>(resolve => {
+      releaseSuccess = resolve;
+    });
     let failCount = 0;
     let mode: 'retryable_fail' | 'permanent_fail' | 'wait_owner' | 'succeed' = 'retryable_fail';
     runner.register('capture.records', async (_input, context) => {
       failCount += 1;
       context.checkpoint('step', { preservedCheckpoints: failCount });
+      if (mode === 'succeed') await successGate;
       if (mode === 'retryable_fail')
         throw new JobExecutionError('TRANSIENT_UPSTREAM', 'Temporary upstream outage.', true);
       if (mode === 'permanent_fail') throw new JobExecutionError('BAD_INPUT', 'Permanent invalid request.', false);
@@ -494,7 +499,9 @@ test('Plan 13: transactional job_respond retry (single budget, replay rejection 
     mode = 'succeed';
     const startWait = Date.now();
     await retry(job.id, 2, 'rk-2');
-    const done = (await mcpA.callTool('job_status', { jobId: job.id, waitSeconds: 10 })) as {
+    const waiting = mcpA.callTool('job_status', { jobId: job.id, waitSeconds: 10 });
+    setTimeout(releaseSuccess, 120);
+    const done = (await waiting) as {
       status: string;
       committed: boolean;
     };
@@ -534,6 +541,7 @@ test('Plan 13: transactional job_respond retry (single budget, replay rejection 
       ).status,
       'waiting_review',
     );
+    assert.equal(ac.signal.aborted, true, 'wait must not return the waiting state before abort');
   } finally {
     await h.close();
   }
