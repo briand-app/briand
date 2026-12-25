@@ -54,10 +54,15 @@ export async function copyTextToClipboard(text: string, options?: { fallbackExec
       ta.style.top = '-9999px';
       ta.style.left = '-9999px';
       document.body.appendChild(ta);
-      ta.focus();
-      ta.select();
-      copied = document.execCommand('copy');
-      document.body.removeChild(ta);
+      const previous = document.activeElement;
+      try {
+        ta.focus({ preventScroll: true });
+        ta.select();
+        copied = document.execCommand('copy');
+      } finally {
+        ta.remove();
+        if (previous instanceof HTMLElement) previous.focus({ preventScroll: true });
+      }
     } catch {
       /* Ignore in non-DOM test environments */
     }

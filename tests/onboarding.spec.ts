@@ -150,8 +150,8 @@ test('shows invite-first onboarding card with starter preview and avoids horizon
   await expect(onboarding.getByRole('button', { name: 'Create or connect Enbox Wallet' })).toBeEnabled();
   await expect(onboarding.getByRole('button', { name: 'Sign in with Enbox Wallet' })).toBeEnabled();
 
-  await page.getByText('What happens when I click connect?').click();
-  await expect(onboarding).toContainText('Choose how to connect:');
+  await page.getByText('How does sign-in work?').click();
+  await expect(onboarding).toContainText('match the 3 symbols shown in Briand');
   await expect(onboarding).toContainText('Create wallet');
   await expect(onboarding).toContainText(
     'Briand’s private workspace and connected AI tools can read and update only collections you approve',
@@ -193,6 +193,19 @@ test('walks through live wallet opening and workspace setup progress before show
   await expect(page.getByRole('button', { name: 'Save a watchlist' })).toBeVisible();
   await page.getByRole('button', { name: 'Dismiss welcome note' }).click();
   await expect(page.getByText('Wallet connected.')).toHaveCount(0);
+});
+
+test('wallet setup network failures offer a retry without exposing internal identifiers', async ({ page }) => {
+  await setupOnboardingFixture(page, {
+    connected: false,
+    walletConnectError: 'internalError: Failed to put Pkarr record for identifier test-id: Failed to fetch',
+  });
+  await page.goto('/');
+  const signIn = page.getByRole('button', { name: 'Sign in with Enbox Wallet', exact: true });
+  await signIn.click();
+  await expect(page.getByRole('alert')).toContainText('Check your connection and try again');
+  await expect(page.getByRole('alert')).not.toContainText('test-id');
+  await expect(signIn).toBeEnabled();
 });
 
 test('treats cancelled wallet approval calmly without an error alert', async ({ page }) => {

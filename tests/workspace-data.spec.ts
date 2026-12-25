@@ -160,7 +160,7 @@ test('Data shows watchlists by name and loads each one’s stocks when it is ope
     },
   );
   await page.goto('/?view=data');
-  await page.getByLabel('Search module directory').fill('Stock');
+  await page.getByLabel('Search collections').fill('Stock');
   await page.getByRole('button', { name: /Stock Watchlist/ }).click();
   const research = page.getByRole('button', { name: /^Research/ });
   await expect(research).toBeVisible();
@@ -175,9 +175,9 @@ test('Data shows watchlists by name and loads each one’s stocks when it is ope
   await expect(page.locator('.record-tree').getByText(/list0|contextId|record ID/i)).toHaveCount(0);
   await page.screenshot({ path: '/tmp/briand-directory-' + testInfo.project.name + '.png', fullPage: true });
   if (testInfo.project.name === 'mobile') {
-    await page.getByRole('button', { name: 'All modules' }).click();
-    await expect(page.getByLabel('Search module directory')).toBeFocused();
-    await expect(page.getByLabel('Search module directory')).toHaveValue('Stock');
+    await page.getByRole('button', { name: 'All collections' }).click();
+    await expect(page.getByLabel('Search collections')).toBeFocused();
+    await expect(page.getByLabel('Search collections')).toHaveValue('Stock');
   }
 });
 
@@ -236,16 +236,16 @@ test('collections are grouped by category, and platform modules are never offere
   const available = page.getByRole('group', { name: 'Available to add' });
   await expect(available.getByRole('heading', { name: 'Food and shopping' })).toBeVisible();
   await expect(available.getByRole('heading', { name: 'Plans and tasks' })).toBeVisible();
-  const chips = page.getByRole('group', { name: 'Filter by category' });
-  await chips.getByRole('button', { name: 'Food and shopping' }).click();
-  await expect(chips.getByRole('button', { name: 'Food and shopping' })).toHaveAttribute('aria-pressed', 'true');
+  const category = page.getByRole('combobox', { name: 'Filter by category' });
+  await category.selectOption({ label: 'Food and shopping' });
+  await expect(category).toHaveValue('Food and shopping');
   expect(
     (await available.getByRole('button').allInnerTexts())
       .map(text => text.match(/Pantry|Recipes|\w+/g)?.find(word => word.length > 1))
       .sort(),
   ).toEqual(['Pantry', 'Recipes']);
   await expect(page.getByRole('group', { name: 'In your Enbox Node' })).toHaveCount(0);
-  await chips.getByRole('button', { name: 'All' }).click();
+  await category.selectOption({ label: 'All categories' });
   await expect(
     page.getByRole('group', { name: 'In your Enbox Node' }).getByRole('button', { name: /Stock Watchlists/ }),
   ).toBeVisible();

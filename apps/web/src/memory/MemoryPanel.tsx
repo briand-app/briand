@@ -55,6 +55,7 @@ export interface MemoryPanelProps {
   focusedReviewId?: string;
   onSelectMemory?(memoryId?: string): void;
   onConnect: () => void;
+  onChat: () => void;
   onConfirm: (memory: Memory) => void | Promise<void>;
   onEdit: (memory: Memory) => void;
   onHide: (memory: Memory) => void;
@@ -122,6 +123,7 @@ export default function MemoryPanel({
   focusedReviewId,
   onSelectMemory,
   onConnect,
+  onChat,
   onConfirm,
   onEdit,
   onHide,
@@ -305,7 +307,7 @@ export default function MemoryPanel({
     <section className="page narrow" aria-label="Your memory">
       <PageHeader
         title="Your memory"
-        description="Preferences, decisions, and facts Briand remembers across your chats and tools — stored in your Enbox Node."
+        description="Review, edit, or forget what Briand remembers across chats and connected tools."
       />
 
       {!connected && !activeMemories.length ? (
@@ -322,7 +324,7 @@ export default function MemoryPanel({
         </EmptyState>
       ) : loading && !activeMemories.length && !supersededMemories.length ? (
         <PanelFallback label="Loading your memories…" />
-      ) : activeMemories.length > 0 || supersededMemories.length > 0 || Boolean(dream) ? (
+      ) : (
         <>
           {connected &&
             dream &&
@@ -336,7 +338,7 @@ export default function MemoryPanel({
                     <div className="dream-strip-copy">
                       <span className="dream-strip-title">
                         <Moon size={14} aria-hidden="true" />
-                        <strong>Memory consolidation</strong>
+                        <strong>Memory cleanup</strong>
                         {running && (
                           <span className="pill muted">
                             <LoaderCircle size={11} className="spin" /> Running
@@ -345,7 +347,7 @@ export default function MemoryPanel({
                         {!running && !dream.config.enabled && <span className="pill muted">Paused</span>}
                       </span>
                       <span className="dream-strip-meta">
-                        {lastRun ? `Last consolidated ${timeAgo(lastRun)}` : `Every ${dream.config.intervalHours}h`}
+                        {lastRun ? `Last cleaned up ${timeAgo(lastRun)}` : `Every ${dream.config.intervalHours}h`}
                         {nextRun ? ` · Next ${formatUpcomingTime(nextRun)}` : ''}
                         {dream.state?.lastSummary ? ` · ${dream.state.lastSummary}` : ''}
                       </span>
@@ -358,7 +360,7 @@ export default function MemoryPanel({
                           aria-expanded={showJournal}
                           onClick={() => setShowJournal(prev => !prev)}
                         >
-                          <Sparkles size={13} /> Dream journal ({dream.journals.length})
+                          <Sparkles size={13} /> Cleanup history ({dream.journals.length})
                           <ChevronDown size={13} className={showJournal ? 'rotated' : ''} />
                         </button>
                       )}
@@ -369,7 +371,7 @@ export default function MemoryPanel({
                         onClick={() => void handleRunDreamNow()}
                       >
                         {dreamBusy || running ? <LoaderCircle size={13} className="spin" /> : <Moon size={13} />}
-                        {running ? 'Consolidating…' : 'Run now'}
+                        {running ? 'Cleaning up…' : 'Run now'}
                       </button>
                     </div>
                   </div>
@@ -379,7 +381,7 @@ export default function MemoryPanel({
                     </p>
                   )}
                   {showJournal && dream.journals.length > 0 && (
-                    <div className="dream-journal" aria-label="Dream journal">
+                    <div className="dream-journal" aria-label="Cleanup history">
                       {dream.journals.slice(0, 6).map(entry => (
                         <article className="dream-entry" key={entry.traceId}>
                           <div className="dream-entry-head">
@@ -449,32 +451,34 @@ export default function MemoryPanel({
               );
             })()}
 
-          <div className="memory-toolbar">
-            <label className="memory-search">
-              <Search size={16} aria-hidden="true" />
-              <input
-                type="search"
-                aria-label="Search memories"
-                placeholder="Search memories"
-                value={query}
-                onChange={event => setQuery(event.target.value)}
-              />
-            </label>
-            <div className="chip-row" role="tablist" aria-label="Filter memories">
-              {filters.map(([id, label]) => (
-                <button
-                  key={id}
-                  type="button"
-                  role="tab"
-                  aria-selected={filter === id}
-                  className="chip"
-                  onClick={() => setFilter(id)}
-                >
-                  {label}
-                </button>
-              ))}
+          {activeMemories.length > 0 && (
+            <div className="memory-toolbar">
+              <label className="memory-search">
+                <Search size={16} aria-hidden="true" />
+                <input
+                  type="search"
+                  aria-label="Search memories"
+                  placeholder="Search memories"
+                  value={query}
+                  onChange={event => setQuery(event.target.value)}
+                />
+              </label>
+              <div className="chip-row" role="tablist" aria-label="Filter memories">
+                {filters.map(([id, label]) => (
+                  <button
+                    key={id}
+                    type="button"
+                    role="tab"
+                    aria-selected={filter === id}
+                    className="chip"
+                    onClick={() => setFilter(id)}
+                  >
+                    {label}
+                  </button>
+                ))}
+              </div>
             </div>
-          </div>
+          )}
 
           {confirmError && (
             <p className="inline-error" role="alert" data-testid="memory-confirm-error">
@@ -591,6 +595,18 @@ export default function MemoryPanel({
                 );
               })}
             </div>
+          ) : !activeMemories.length ? (
+            <EmptyState
+              icon={<BookOpen size={24} />}
+              title="No saved memories yet."
+              action={
+                <button className="button primary" onClick={onChat}>
+                  <MessageCircle size={16} /> Go to chat
+                </button>
+              }
+            >
+              Try telling Briand “I prefer short answers” in a chat. You can review and change saved preferences here.
+            </EmptyState>
           ) : (
             <EmptyState
               title={term ? 'No memories match your search' : 'Nothing in this filter right now'}
@@ -678,20 +694,6 @@ export default function MemoryPanel({
             </div>
           )}
         </>
-      ) : (
-        <EmptyState
-          icon={<BookOpen size={24} />}
-          title="No saved memories yet."
-          action={
-            !connected ? (
-              <button className="button primary" onClick={onConnect}>
-                Connect wallet
-              </button>
-            ) : undefined
-          }
-        >
-          Share a preference, decision, or fact in chat and it will appear here to confirm, edit, or forget.
-        </EmptyState>
       )}
     </section>
   );

@@ -105,7 +105,8 @@ export default function ConversationImport({ ownerDid }: { ownerDid?: string }) 
         </li>
       </ol>
       <p className="field-hint">
-        Parsed locally in your browser and saved to your Enbox Node. You can search and continue any chat here.
+        Briand reads the file in this browser and saves the chats to your Enbox Node. You can search or continue them
+        here.
       </p>
       <div className="card-actions">
         <label className={`button secondary file-button ${busy ? 'disabled' : ''}`}>

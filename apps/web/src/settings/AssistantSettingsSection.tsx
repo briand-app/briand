@@ -88,10 +88,10 @@ export function AssistantSettingsSection({
         <h2>
           <Sparkles size={17} /> Assistant
         </h2>
-        <p>How replies are produced and what needs your approval.</p>
+        <p>Voice, replies, and saving from chat.</p>
       </div>
       <div className="settings-body">
-        <p>Routine saves follow each collection’s preference; sensitive changes always ask first.</p>
+        <p>Choose how to save items in Data. Briand always asks before making sensitive changes.</p>
         {connected && ttsReady && ttsVoices && ttsVoices.length > 0 && onSelectTtsVoice && (
           <div className="field" style={{ marginTop: 14 }}>
             <label htmlFor="settings-briand-voice">Briand voice</label>

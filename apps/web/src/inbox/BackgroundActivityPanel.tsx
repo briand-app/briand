@@ -535,7 +535,7 @@ export default function BackgroundActivityPanel({
             </button>
           )}
           <h1>{jobId ? 'Your request' : 'Inbox'}</h1>
-          {!jobId && <p>Approvals, proactive briefings, routines, and active background work.</p>}
+          {!jobId && <p>Review requests, check progress, and see what Briand saved.</p>}
         </div>
       </header>
       {!jobId && (

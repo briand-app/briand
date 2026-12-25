@@ -67,7 +67,7 @@ export function PlanAndCreditsSection({
         <h2>
           <Coins size={17} /> Plan &amp; Credits
         </h2>
-        <p>Briand AI credits, Workspace Pass, and invite code redemption.</p>
+        <p>Check your balance or redeem an invite code.</p>
       </div>
       <div className="settings-body">
         {loadingOverview && !entitlements && !overviewError && (

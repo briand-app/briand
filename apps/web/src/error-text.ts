@@ -125,6 +125,9 @@ export function errorText(error: unknown): string {
   }
 
   if (isConnectCancelledError(error)) return 'Wallet approval was cancelled. Nothing was shared.';
+  if (/failed to put pkarr record/i.test(message)) {
+    return 'Enbox couldn’t finish setting up this device. Check your connection and try again.';
+  }
   if (error instanceof TypeError && /failed to fetch|load failed|networkerror/i.test(error.message)) {
     return 'Couldn’t reach Briand. Check your connection and try again.';
   }

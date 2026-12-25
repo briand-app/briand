@@ -1,5 +1,5 @@
 import { useCallback, useEffect, useState, type FormEvent } from 'react';
-import { Bell, Check, Clock, ExternalLink, LoaderCircle, Play, Plus, Trash2 } from 'lucide-react';
+import { Bell, Check, Clock, ExternalLink, LoaderCircle, Play, Plus, Trash2, X } from 'lucide-react';
 import type { RoutineBriefing, RoutineCadence, RoutineDefinition, RoutineKind } from '@briand/shared/routines';
 import { safeWebSourceUrl } from '@briand/shared/web-sources';
 import { backgroundApi } from '../background-client';
@@ -19,14 +19,18 @@ const CADENCE_LABELS: Record<RoutineCadence, string> = {
   weekly: 'Weekly',
 };
 
+// These are clock hours in the selected zone. Format without converting to this device’s zone.
+const hourFormat = new Intl.DateTimeFormat(undefined, { hour: 'numeric', minute: '2-digit', timeZone: 'UTC' });
+const hourLabels = Array.from({ length: 24 }, (_, hour) => hourFormat.format(hour * 3_600_000));
+
 function formatCadence(routine: RoutineDefinition): string {
   const base = CADENCE_LABELS[routine.cadence] ?? routine.cadence;
   if (routine.hourLocal === undefined || routine.cadence === 'hourly' || routine.cadence === 'every_6h') {
     return base;
   }
-  const hour = String(routine.hourLocal).padStart(2, '0');
+  const hour = hourLabels[routine.hourLocal];
   const tz = routine.timeZone ? ` ${routine.timeZone}` : '';
-  return `${base} at ${hour}:00${tz}`;
+  return `${base} at ${hour}${tz}`;
 }
 
 const localTimeZone = () => browserTimeZone() ?? 'UTC';
@@ -208,8 +212,8 @@ export function RoutinesPanel({
           <p className="muted">Loading briefings…</p>
         ) : briefings.length === 0 ? (
           <p className="muted">
-            No briefings yet. Create a routine below or ask Briand in chat (for example: &ldquo;Every weekday at 8am,
-            review my Events and Tasks&rdquo;).
+            To get started, create a routine or ask Briand in chat, “Every weekday at 8 am, show me my events and
+            tasks.”
           </p>
         ) : (
           <div className="background-job-list">
@@ -286,7 +290,7 @@ export function RoutinesPanel({
         <div className="routines-section-head">
           <h2>Routines</h2>
           <button type="button" className="button secondary small" onClick={() => setCreating(prev => !prev)}>
-            <Plus size={14} /> {creating ? 'Close' : 'New routine'}
+            {creating ? <X size={14} /> : <Plus size={14} />} {creating ? 'Close' : 'New routine'}
           </button>
         </div>
 
@@ -308,11 +312,11 @@ export function RoutinesPanel({
                 Type
                 <select value={kind} onChange={e => setKind(e.target.value as RoutineKind)}>
                   <option value="briefing">Scheduled briefing</option>
-                  <option value="watch">Condition watch</option>
+                  <option value="watch">Alert me when something changes</option>
                 </select>
               </label>
               <label>
-                Cadence
+                How often
                 <select value={cadence} onChange={e => setCadence(e.target.value as RoutineCadence)}>
                   <option value="hourly">Every hour</option>
                   <option value="every_6h">Every 6 hours</option>
@@ -323,14 +327,14 @@ export function RoutinesPanel({
               </label>
               {(cadence === 'daily' || cadence === 'weekdays' || cadence === 'weekly') && (
                 <label>
-                  Hour ({localTimeZone()})
-                  <input
-                    type="number"
-                    min={0}
-                    max={23}
-                    value={hourLocal}
-                    onChange={e => setHourLocal(Math.max(0, Math.min(23, Number(e.target.value) || 0)))}
-                  />
+                  Time ({localTimeZone().replaceAll('_', ' ')})
+                  <select value={hourLocal} onChange={e => setHourLocal(Number(e.target.value))}>
+                    {hourLabels.map((label, hour) => (
+                      <option key={hour} value={hour}>
+                        {label}
+                      </option>
+                    ))}
+                  </select>
                 </label>
               )}
             </div>
@@ -340,7 +344,11 @@ export function RoutinesPanel({
                 required
                 rows={3}
                 maxLength={2000}
-                placeholder="Check my upcoming events and due tasks and write a concise 5-bullet plan."
+                placeholder={
+                  kind === 'watch'
+                    ? 'Let me know when a task is overdue.'
+                    : 'Check my events and tasks and write a short plan for the day.'
+                }
                 value={prompt}
                 onChange={e => setPrompt(e.target.value)}
               />
@@ -348,15 +356,15 @@ export function RoutinesPanel({
             <div className="routine-form-checks">
               <label className="background-check">
                 <input type="checkbox" checked={allowWebSearch} onChange={e => setAllowWebSearch(e.target.checked)} />
-                <span>Allow read-only web checks</span>
+                <span>Let Briand search the web</span>
               </label>
               <label className="background-check">
                 <input type="checkbox" checked={stageReviews} onChange={e => setStageReviews(e.target.checked)} />
-                <span>Allow staging Inbox review cards (never auto-writes)</span>
+                <span>Suggest changes in my Inbox for me to approve</span>
               </label>
               <label className="background-check">
                 <input type="checkbox" checked={notifyPush} onChange={e => setNotifyPush(e.target.checked)} />
-                <span>Send push notification</span>
+                <span>Notify me on my device</span>
               </label>
             </div>
             <div className="routine-form-actions">
@@ -373,8 +381,7 @@ export function RoutinesPanel({
 
         {routines.length === 0 && !loading ? (
           <p className="muted">
-            No routines configured yet. Routines only read your authorized data, optionally check the web, and never
-            auto-save records without your approval.
+            Routines check the information you allow on a schedule. You review any changes before they’re saved.
           </p>
         ) : (
           <div className="background-job-list">

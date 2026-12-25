@@ -145,6 +145,11 @@
   cursor: default;
 }
 
+.app-access-hint {
+  margin: 0;
+  font-size: 13px;
+  color: var(--ink-2);
+}
 .app-module-search {
   display: flex;
   gap: 8px;
@@ -352,6 +357,9 @@
     justify-content: flex-end;
     flex-wrap: wrap;
     margin-left: 0;
+  }
+  .app-module-search input[type=search], .app-brief-label textarea {
+    font-size: 16px;
   }
   .app-creator .module-options {
     grid-template-columns: 1fr;

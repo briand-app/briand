@@ -1,5 +1,5 @@
 import { useEffect, useRef, useState } from 'react';
-import { Check, ChevronDown, LoaderCircle, Lock, Ticket, Wallet, X } from 'lucide-react';
+import { ArrowRight, Check, ChevronDown, LoaderCircle, Lock, Ticket, Wallet, X } from 'lucide-react';
 import { ApiError } from '../api';
 import { describeBackgroundStage, type BackgroundSetupStage } from '../background-client';
 import { InviteRedeemCard } from './InviteRedeemCard';
@@ -185,76 +185,50 @@ export function OnboardingFlow({
 
   if (!connected) {
     const starterPlan = invitePreview?.valid ? planStarterPack(invitePreview.credits, 2) : null;
-    const hasStarterReady = onboardingCreditsReady > 0 || storageAlreadySplit || Boolean(invite.trimmed);
+    const creditsPrepared = onboardingCreditsReady > 0 || storageAlreadySplit;
+    const showPrepared = creditsPrepared && !pendingInviteCode;
+    const hasStarterReady = creditsPrepared || Boolean(invite.trimmed);
 
     return (
-      <section className="onboarding-card" aria-label="Get started with Briand">
-        <ol className="onboarding-steps">
-          <li className={`onboarding-step${!preConnectBusy ? ' is-active' : ''}`}>
-            <span className="onboarding-step-num" aria-hidden="true">
-              1
-            </span>
-            <div>
-              <strong>Enter invite code</strong>
-              <p>Funds your cloud Enbox Node storage, Briand Workspace, and AI credits.</p>
-            </div>
-          </li>
-          <li className={`onboarding-step${preConnectBusy ? ' is-active' : ''}`}>
-            <span className="onboarding-step-num" aria-hidden="true">
-              {preConnectBusy ? <LoaderCircle size={14} className="spin" /> : '2'}
-            </span>
-            <div>
-              <strong>Create or connect wallet</strong>
-              <p>Opens Enbox Wallet in a window or on your phone. Setup takes under a minute.</p>
-            </div>
-          </li>
-          <li className="onboarding-step">
-            <span className="onboarding-step-num" aria-hidden="true">
-              3
-            </span>
-            <div>
-              <strong>Start chatting</strong>
-              <p>Briand asks before saving anything new. Change access anytime.</p>
-            </div>
-          </li>
-        </ol>
-
+      <section className="onboarding-card onboarding-start" aria-label="Get started with Briand">
         <div className="onboarding-invite-hero">
-          <div className="onboarding-invite-heading">
-            <Ticket size={15} aria-hidden="true" />
-            <span>Start with your invite code</span>
-          </div>
-          <p className="onboarding-invite-sub">
-            One code covers your encrypted Enbox Node storage, 30-day Workspace Pass, and AI credits.
-          </p>
-
-          {(onboardingCreditsReady > 0 || storageAlreadySplit) && !pendingInviteCode ? (
+          <h2 className="onboarding-invite-heading">
+            {showPrepared ? 'Finish setting up your wallet' : 'Start with your invite code'}
+          </h2>
+          {showPrepared ? (
             <p className="inline-notice" role="status">
-              <Check size={14} aria-hidden="true" /> Cloud storage credits prepared for your wallet — connect below to
-              finish setting up your Briand account.
+              <Check size={14} aria-hidden="true" /> Your storage credits are ready. Connect your wallet to finish
+              setup.
             </p>
           ) : (
             <>
+              <p className="onboarding-invite-sub">
+                Check your code to see what’s included. Enbox Wallet lets you sign in and control access to your data.
+              </p>
               <div className="invite-input-row">
-                <input
-                  aria-label="Invite code"
-                  type="text"
-                  value={invite.draft}
-                  disabled={preConnectBusy}
-                  onChange={e => invite.setDraft(e.target.value)}
-                  onKeyDown={e => {
-                    if (e.key === 'Enter' && invite.trimmed && !invite.checking && !preConnectBusy) {
-                      e.preventDefault();
-                      void invite.check();
-                    }
-                  }}
-                  placeholder="ENBOX-XXXX-XXXX"
-                  autoComplete="off"
-                  spellCheck={false}
-                />
+                <label className="invite-code">
+                  <Ticket size={19} aria-hidden="true" />
+                  <input
+                    aria-label="Invite code"
+                    type="text"
+                    value={invite.draft}
+                    disabled={preConnectBusy}
+                    onChange={e => invite.setDraft(e.target.value)}
+                    onKeyDown={e => {
+                      if (e.key === 'Enter' && invite.trimmed && !invite.checking && !preConnectBusy) {
+                        e.preventDefault();
+                        void invite.check();
+                      }
+                    }}
+                    placeholder="ENBOX-XXXX-XXXX"
+                    autoComplete="off"
+                    spellCheck={false}
+                  />
+                </label>
                 <button
                   type="button"
                   className="button secondary small"
+                  aria-label="Check"
                   disabled={invite.checking || preConnectBusy || !invite.trimmed}
                   onClick={() => void invite.check()}
                 >
@@ -338,14 +312,10 @@ export function OnboardingFlow({
                 </>
               ) : (
                 <>
-                  <Wallet size={16} /> Create or connect Enbox Wallet
+                  Create or connect Enbox Wallet <ArrowRight size={17} />
                 </>
               )}
             </button>
-            <p className="onboarding-assurance">
-              <Lock size={13} aria-hidden="true" /> Stored in your Enbox Node — you own it, can move it anytime, and can
-              revoke Briand&apos;s access.
-            </p>
           </div>
         </div>
 
@@ -353,7 +323,7 @@ export function OnboardingFlow({
           <span>Already have an Enbox Wallet?</span>
           <button
             type="button"
-            className="button secondary small"
+            className={hasStarterReady ? 'button secondary' : 'button primary'}
             disabled={preConnectBusy}
             onClick={() => {
               invite.reset();
@@ -361,34 +331,35 @@ export function OnboardingFlow({
               else onConnect();
             }}
           >
-            Sign in with Enbox Wallet
+            <Wallet size={17} /> Sign in with Enbox Wallet
           </button>
         </div>
 
         <details className="onboarding-details">
           <summary>
-            What happens when I click connect? <ChevronDown size={14} className="chevron" aria-hidden="true" />
+            How does sign-in work? <ChevronDown size={14} className="chevron" aria-hidden="true" />
           </summary>
-          <ul>
+          <ol>
             <li>
-              <strong>Choose how to connect:</strong> Use Enbox Wallet in this browser (popup window) or scan a QR code
-              on your phone and enter a 4-digit code.
+              <strong>Enter invite code.</strong> Check your code to see the storage, workspace time, and AI credits it
+              covers. Already have a wallet? You can sign in without a code.
             </li>
             <li>
-              <strong>New to Enbox?</strong> Choose <em>Create wallet</em> in the browser popup or scan the QR code on
-              your phone — your invite automatically funds cloud storage so setup finishes in one step.
+              <strong>Create or connect wallet.</strong> Open Enbox Wallet in this browser or scan the QR code with your
+              phone. Choose <em>Create wallet</em> if you’re new. If prompted, match the 3 symbols shown in Briand.
             </li>
             <li>
-              <strong>Scoped permissions:</strong> Briand asks only for its own workspace in your Enbox Node (chats,
-              memories, apps, and profile). Briand’s private workspace and connected AI tools can read and update only
-              collections you approve — and you can revoke access anytime.
+              <strong>Start chatting.</strong> Briand’s private workspace and connected AI tools can read and update
+              only collections you approve. You can remove access in your wallet at any time.
             </li>
-            <li>
-              <strong>Need more capacity later?</strong> Add top-ups anytime in <em>Settings → Plan &amp; Credits</em>{' '}
-              or your Enbox Wallet.
-            </li>
-          </ul>
+          </ol>
+          <p>
+            Need more credits? Visit <em>Settings → Plan &amp; Credits</em> or open Enbox Wallet.
+          </p>
         </details>
+        <p className="onboarding-assurance">
+          <Lock size={14} aria-hidden="true" /> Everything you save lives in your own Enbox Node.
+        </p>
       </section>
     );
   }

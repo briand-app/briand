@@ -193,7 +193,7 @@ export function LocalSearchPanel({
 
   return (
     <section className="page narrow" aria-label="Search your data">
-      <PageHeader title="Search" description="Filter your memories and conversations privately on this device." />
+      <PageHeader title="Search" description="Find a chat or memory. Your search stays on this device." />
       <label className="search-box">
         <Search size={19} aria-hidden="true" />
         <input
@@ -234,7 +234,7 @@ export function LocalSearchPanel({
         </div>
       )}
 
-      <div className="search-meta">
+      <div className="search-meta" role="status">
         <span>
           {query.trim()
             ? isLoading && !hits.length
@@ -244,7 +244,7 @@ export function LocalSearchPanel({
               ? entries.length > 0
                 ? `${entries.length} ${entries.length === 1 ? 'item' : 'items'} loaded · Loading messages…`
                 : 'Loading your memories and conversations…'
-              : `${entries.length} ${entries.length === 1 ? 'item' : 'items'} loaded`}
+              : ''}
         </span>
       </div>
 
@@ -278,7 +278,7 @@ export function LocalSearchPanel({
               <p>
                 {query.trim()
                   ? 'Try another phrase or switch the filter above.'
-                  : 'Matches across your memories and conversations appear as you type.'}
+                  : 'Try a name, a project, or a phrase you remember.'}
               </p>
             </div>
           ))}

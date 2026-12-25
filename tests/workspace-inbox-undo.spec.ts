@@ -902,3 +902,29 @@ test('evicted running Undo shows Retry immediately without SSE, Share rejects 50
     closeSse();
   }
 });
+
+test('a routine uses the selected local hour and only asks for a time on daily or weekly schedules', async ({
+  page,
+}) => {
+  await mockWorkspace(page);
+  let saved: unknown;
+  await page.route('**/api/background/routines', route => {
+    if (route.request().method() === 'POST') saved = route.request().postDataJSON();
+    return route.fulfill({ json: { routines: [], briefings: [], unreadCount: 0 } });
+  });
+  await page.goto('/?view=activity');
+  await page.getByRole('tab', { name: 'Briefings & Routines' }).click();
+  await page.getByRole('button', { name: 'New routine' }).click();
+  const frequency = page.getByRole('combobox', { name: 'How often' });
+  const time = page.getByRole('combobox', { name: /^Time / });
+  await expect(time).toHaveValue('8');
+  await frequency.selectOption('hourly');
+  await expect(time).toHaveCount(0);
+  await frequency.selectOption('daily');
+  await time.selectOption('17');
+  await page.getByRole('textbox', { name: 'Name' }).fill('Evening');
+  await page.getByRole('textbox', { name: 'Instructions' }).fill('Review my tasks.');
+  await page.getByRole('button', { name: 'Save routine' }).click();
+  await expect(page.getByRole('button', { name: 'Save routine' })).toHaveCount(0);
+  expect(saved).toMatchObject({ cadence: 'daily', hourLocal: 17, allowWebSearch: false, stageReviews: false });
+});

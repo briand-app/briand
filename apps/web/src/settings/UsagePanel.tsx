@@ -112,7 +112,7 @@ export default function UsagePanel({ ownerDid }: { ownerDid: string }) {
       <div className="usage-heading">
         <div>
           <h2>AI activity</h2>
-          <p>Usage for your connected account. Conversations and messages stay in your Enbox Node.</p>
+          <p>See how much text Briand reads and writes. Usage is measured in small pieces of text called tokens.</p>
         </div>
       </div>
       <form className="usage-filters" onSubmit={submit}>
@@ -145,7 +145,7 @@ export default function UsagePanel({ ownerDid }: { ownerDid: string }) {
             <Metric label="Output tokens" value={summary.outputTokens} />
           </dl>
           <p className="usage-note">
-            Includes conversation context and any follow-up rounds. Calls without a provider report are shown as
+            Input includes your messages and conversation history. Output includes replies. Missing usage is shown as
             unknown.
           </p>
           <div className="usage-table-wrap">

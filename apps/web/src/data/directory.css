@@ -21,7 +21,7 @@
   display: flex;
   gap: 8px;
   align-items: center;
-  padding: 9px 12px;
+  padding: 0 12px;
   background: var(--surface);
   border: 1px solid var(--line);
   border-radius: 11px;
@@ -29,7 +29,8 @@
   color: var(--ink-3);
   box-shadow: var(--shadow-sm);
 }
-.module-search input {
+.page .module-search input {
+  padding: 10px 0;
   width: 100%;
   min-width: 0;
   border: 0;
@@ -79,7 +80,8 @@
 .directory-module strong {
   display: flex;
   align-items: center;
-  gap: 8px;
+  flex-wrap: wrap;
+  gap: 4px 8px;
   font-size: 14px;
   color: var(--ink);
   font-weight: 600;
@@ -152,19 +154,6 @@
   font-size: 13.5px;
 }
 
-@media (max-width: 1000px) {
-  .directory-layout {
-    grid-template-columns: 230px 1fr;
-  }
-  .capture-policy {
-    flex-wrap: wrap;
-  }
-  .capture-policy select {
-    max-width: 100%;
-    width: 100%;
-  }
-}
-
 .directory-return {
   display: none;
 }
@@ -182,7 +171,7 @@
   padding: 22px 14px;
 }
 
-@media (max-width: 760px) {
+@media (max-width: 1000px) {
   .directory-layout {
     display: block;
     min-height: 0;
@@ -225,10 +214,8 @@
   .module-directory .directory-module {
     min-height: 48px;
   }
-  .category-chips button {
-    min-height: 34px;
-    padding: 5px 12px;
-    font-size: 13px;
+  .page .module-search input {
+    font-size: 16px;
   }
 }
 
@@ -296,36 +283,11 @@
   margin: 0 0 18px;
 }
 
-/* Directory categories: filter chips and section labels. */
-.category-chips {
-  display: flex;
-  gap: 6px;
-  overflow-x: auto;
-  padding: 0 0 8px;
-  scrollbar-width: none;
+.module-directory > select {
+  margin-bottom: 10px;
 }
-.category-chips::-webkit-scrollbar {
-  display: none;
-}
-.category-chips button {
-  flex-shrink: 0;
-  padding: 4px 11px;
-  border-radius: 99px;
-  border: 1px solid var(--line-strong);
-  background: var(--surface);
-  color: var(--ink-2);
-  font: inherit;
-  font-size: 12.5px;
-  white-space: nowrap;
-  cursor: pointer;
-}
-.category-chips button:hover {
-  border-color: var(--accent-bright);
-}
-.category-chips button[aria-pressed="true"] {
-  background: var(--accent);
-  border-color: var(--accent);
-  color: var(--on-accent);
+.module-detail .directory-placeholder {
+  height: 100%;
 }
 .directory-category {
   margin: 12px 10px 4px;

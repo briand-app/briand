@@ -194,6 +194,8 @@ test('renews the shared wallet authorization and identifies the Briand signer', 
   await expect(page.getByText('Your wallet authorization needs renewing before we can continue.')).toBeVisible();
   await openNavigation(page);
   await page.getByRole('button', { name: 'Settings and identity' }).click();
+  await expect(page.getByText('did:jwk:user', { exact: true })).toBeHidden();
+  await page.getByText('Identity details', { exact: true }).click();
   await expect(page.getByText('did:jwk:user', { exact: true })).toBeVisible();
   await expect(page.getByText('did:jwk:browser-delegate', { exact: true })).toBeVisible();
   await expect(page.getByText('Briand signer', { exact: true })).toBeVisible();
@@ -999,4 +1001,26 @@ test('preserves saved message attachments across Regenerate and Edit', async ({ 
     recordId: 'att_saved_shot_1',
     filename: 'shot1.png',
   });
+});
+
+test('small phones show both sign-in paths and let people jump directly to preferences', async ({ page }) => {
+  await mockApi(page, { connected: false });
+  await page.setViewportSize({ width: 320, height: 640 });
+  await page.goto('/');
+  await expect(page.getByRole('textbox', { name: 'Invite code' })).toBeInViewport({ ratio: 1 });
+  const signIn = page.getByRole('button', { name: 'Sign in with Enbox Wallet', exact: true });
+  await expect(signIn).toBeInViewport({ ratio: 1 });
+  await signIn.click();
+  await expect(page.getByRole('textbox', { name: 'Message Briand' })).toBeVisible();
+  await page.getByRole('button', { name: 'Search chats and memories' }).click();
+  await expect(page.getByRole('searchbox', { name: 'Search' })).toBeFocused();
+  await openNavigation(page);
+  await page.getByRole('button', { name: 'Settings and identity' }).click();
+  const links = page.getByRole('navigation', { name: 'Settings sections' });
+  await links.getByRole('button', { name: 'Preferences' }).click();
+  await expect(page.getByRole('group', { name: 'Preferences', exact: true })).toBeFocused();
+  await expect(page.getByRole('radio', { name: 'Match device' })).toBeInViewport({ ratio: 1 });
+  await links.getByRole('button', { name: 'Plan & storage' }).click();
+  await expect(page.getByRole('heading', { name: 'Plan & Credits' })).toBeInViewport({ ratio: 1 });
+  await expectNoHorizontalOverflow(page);
 });

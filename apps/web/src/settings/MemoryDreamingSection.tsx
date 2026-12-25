@@ -57,8 +57,8 @@ export function MemoryDreamingSection({
       setDreamSchedule(res.schedule);
       setDreamNotice(
         res.config.enabled
-          ? `Memory consolidation scheduled every ${res.config.intervalHours}h.`
-          : 'Automatic memory consolidation paused.',
+          ? `Memory cleanup scheduled every ${res.config.intervalHours}h.`
+          : 'Automatic memory cleanup paused.',
       );
     } catch (error) {
       if (browserData.getSnapshot().did === ownerDid) setDreamError(errorText(error));
@@ -78,7 +78,7 @@ export function MemoryDreamingSection({
         body: JSON.stringify({ requestId: `settings-${Date.now()}`, mode: dreamConfig.mode }),
       });
       if (browserData.getSnapshot().did !== ownerDid) return;
-      setDreamNotice('Memory consolidation started. Check Your memory → Dream journal for the summary.');
+      setDreamNotice('Memory cleanup started. See Cleanup history in Memory for the results.');
     } catch (error) {
       if (browserData.getSnapshot().did === ownerDid) setDreamError(errorText(error));
     } finally {
@@ -90,11 +90,11 @@ export function MemoryDreamingSection({
     <div className="settings-section settings-section-grid" data-testid="settings-memory-dreaming">
       <div className="settings-section-label">
         <h2>
-          <Moon size={17} /> Memory Dreaming
+          <Moon size={17} /> Memory cleanup
         </h2>
         <p>
-          Periodically reconciles memories and authorized records to deduplicate, archive expired facts, and sharpen
-          recall — skipped automatically at zero cost when idle.
+          Briand checks memories against records you approve, combines duplicates, and archives outdated facts. Idle
+          checks are free.
         </p>
       </div>
       <div className="settings-body">
@@ -105,11 +105,11 @@ export function MemoryDreamingSection({
             disabled={dreamSaving}
             onChange={event => void saveDreamSettings({ ...dreamConfig, enabled: event.target.checked })}
           />
-          <span>Enable periodic memory consolidation</span>
+          <span>Clean up memories automatically</span>
         </label>
         <div className="dream-settings-grid">
           <label className="field">
-            <span>Cadence</span>
+            <span>How often</span>
             <select
               value={String(dreamConfig.intervalHours)}
               disabled={dreamSaving || !dreamConfig.enabled}
@@ -122,7 +122,7 @@ export function MemoryDreamingSection({
             </select>
           </label>
           <label className="field">
-            <span>Update policy</span>
+            <span>How to handle changes</span>
             <select
               value={dreamConfig.mode}
               disabled={dreamSaving}
@@ -130,7 +130,7 @@ export function MemoryDreamingSection({
                 void saveDreamSettings({ ...dreamConfig, mode: event.target.value as MemoryDreamMode })
               }
             >
-              <option value="auto">Auto-apply safe updates (with Undo)</option>
+              <option value="auto">Apply safe changes automatically (can undo)</option>
               <option value="review">Review everything first</option>
             </select>
           </label>
@@ -145,7 +145,7 @@ export function MemoryDreamingSection({
             disabled={dreamRunning || dreamSaving}
             onClick={() => void runDreamNow()}
           >
-            {dreamRunning ? <LoaderCircle size={14} className="spin" /> : <Moon size={14} />} Run consolidation now
+            {dreamRunning ? <LoaderCircle size={14} className="spin" /> : <Moon size={14} />} Clean up now
           </button>
         </div>
         {dreamNotice && (

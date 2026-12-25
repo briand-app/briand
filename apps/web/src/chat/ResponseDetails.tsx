@@ -101,8 +101,14 @@ export default function ResponseDetails({
         )}
         <div className="panel-heading-actions">
           {!showAppTab && onShareFeedback && runs.length > 0 && (
-            <button type="button" className="text-button" onClick={onShareFeedback}>
-              <Share2 size={14} /> Share traces
+            <button
+              type="button"
+              className="icon-button"
+              aria-label="Share traces"
+              title="Share feedback and diagnostics"
+              onClick={onShareFeedback}
+            >
+              <Share2 size={16} />
             </button>
           )}
           <button
@@ -217,7 +223,7 @@ export default function ResponseDetails({
             </details>
           );
         })}
-        {!runs.length && <p className="field-hint">Send a message to inspect model details and raw traces.</p>}
+        {!runs.length && <p className="field-hint">Details about how Briand answered will appear here.</p>}
       </div>
     </aside>
   );

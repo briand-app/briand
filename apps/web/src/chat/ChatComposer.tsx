@@ -159,10 +159,10 @@ export function ChatComposer({
                 : voice.phase === 'transcribing'
                   ? 'Transcribing…'
                   : isRunning
-                    ? 'Send guidance mid-flight (or press Stop)…'
+                    ? 'Add instructions while Briand works…'
                     : chat.selected
                       ? 'Reply to Briand…'
-                      : 'Ask Briand anything, or share something worth remembering…'
+                      : 'Ask Briand anything…'
           }
           value={chat.draft}
           readOnly={voice.phase !== 'idle'}
