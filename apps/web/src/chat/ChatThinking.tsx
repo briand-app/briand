@@ -10,6 +10,7 @@ export interface ChatThinkingProps {
 }
 
 export function ChatThinking({ label, steps, showElapsed = false, elapsedSec = 0, steerings = [] }: ChatThinkingProps) {
+  const complete = steps.filter(step => step.status === 'completed').length;
   return (
     <div className="thinking-box">
       <div className="thinking">
@@ -21,7 +22,7 @@ export function ChatThinking({ label, steps, showElapsed = false, elapsedSec = 0
         </span>
         {showElapsed && elapsedSec >= 2 && (
           <span className="thinking-elapsed" aria-hidden="true">
-            · {elapsedSec}s
+            {elapsedSec < 60 ? `${elapsedSec}s` : `${Math.floor(elapsedSec / 60)}m ${elapsedSec % 60}s`}
           </span>
         )}
       </div>
@@ -40,7 +41,12 @@ export function ChatThinking({ label, steps, showElapsed = false, elapsedSec = 0
       {steps.length > 0 && (
         <details className="thinking-steps">
           <summary>
-            <ChevronRight size={13} /> Steps ({steps.filter(step => step.status === 'completed').length}/{steps.length})
+            <ChevronRight size={14} /> Steps ({complete}/{steps.length})
+            <span className="step-track" aria-hidden="true">
+              {steps.map(step => (
+                <i key={step.id} className={`is-${step.status}`} />
+              ))}
+            </span>
           </summary>
           <ul>
             {steps.map(step => (

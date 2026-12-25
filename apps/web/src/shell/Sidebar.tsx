@@ -1,4 +1,4 @@
-import { useEffect, useRef, useState, type RefObject } from 'react';
+import { useRef, useState, type RefObject } from 'react';
 import { BriandMark, BriandWordmark } from '../shared/BriandMark';
 import { ThemeToggle } from '../shared/ThemeToggle';
 import { useFocusTrap } from '../shared/ui';
@@ -13,15 +13,12 @@ import {
   PanelLeftClose,
   PanelLeftOpen,
   Settings,
-  MessageSquare,
-  Import,
   Plug,
   Plus,
-  Search,
-  Trash2,
   Wallet,
   X,
 } from 'lucide-react';
+import { ChatHistory } from './ChatHistory';
 import type { Conversation } from '../api';
 import type { WorkspaceView } from './types';
 
@@ -97,8 +94,6 @@ function readCompactPreference() {
   }
 }
 
-const importedTitle = /^\[(Claude|ChatGPT)\]\s*/;
-
 export function Sidebar({
   open,
   closeButton,
@@ -108,6 +103,7 @@ export function Sidebar({
   onNavigate,
   busy,
   onNewChat,
+  owner,
   conversations,
   selectedId,
   chatVisible,
@@ -127,6 +123,7 @@ export function Sidebar({
   onNavigate(view: WorkspaceView): void;
   busy: boolean;
   onNewChat(): void;
+  owner?: string;
   conversations: Conversation[];
   selectedId: string | null;
   /** Highlight the selected chat only while the chat view is showing. */
@@ -146,7 +143,6 @@ export function Sidebar({
   };
   onWallet(): void;
 }) {
-  const [filter, setFilter] = useState('');
   const [compact, setCompact] = useState(readCompactPreference);
   const toggleLabel = compact ? 'Expand sidebar' : 'Collapse sidebar';
   function toggleCompact() {
@@ -158,9 +154,6 @@ export function Sidebar({
     }
   }
   const sidebarRef = useRef<HTMLElement>(null);
-  useEffect(() => {
-    if (conversations.length === 0 && filter) setFilter('');
-  }, [conversations.length, filter]);
   useFocusTrap(sidebarRef, {
     active: open,
     onEscape: onClose,
@@ -168,8 +161,6 @@ export function Sidebar({
     restoreFocus: false,
     stopEscapePropagation: false,
   });
-  const shown = conversations.filter(c => c.title.toLowerCase().includes(filter.trim().toLowerCase()));
-
   return (
     <aside
       ref={sidebarRef}
@@ -220,62 +211,17 @@ export function Sidebar({
         </button>
       </div>
       <WorkspaceNavigation active={active} onNavigate={onNavigate} pending={pending} />
-      <div className="sidebar-section-heading">
-        <span>Recent chats</span>
-        {onImport && (
-          <button type="button" className="text-button" onClick={onImport}>
-            <Import size={14} /> Import
-          </button>
-        )}
-      </div>
-      {(conversations.length > 6 || filter.length > 0) && (
-        <label className="sidebar-filter">
-          <Search size={14} />
-          <input
-            aria-label="Search conversations"
-            placeholder="Filter chats"
-            value={filter}
-            onChange={event => setFilter(event.target.value)}
-          />
-        </label>
-      )}
-      <div className="conversation-list">
-        {loading && !conversations.length ? (
-          <div className="sidebar-empty">
-            <LoaderCircle className="spin" size={15} /> Loading chats…
-          </div>
-        ) : shown.length ? (
-          shown.map(conversation => {
-            const source = importedTitle.exec(conversation.title);
-            return (
-              <div
-                key={conversation.id}
-                className={`conversation-row ${chatVisible && selectedId === conversation.id ? 'selected' : ''}`}
-              >
-                <button
-                  disabled={busy && selectedId !== conversation.id}
-                  onClick={() => onSelect(conversation.id)}
-                  title={conversation.title}
-                >
-                  <MessageSquare size={15} aria-hidden="true" />
-                  <span>{source ? conversation.title.slice(source[0].length) : conversation.title}</span>
-                  {source && <span className="conversation-source">{source[1]}</span>}
-                </button>
-                <button
-                  className="conversation-delete"
-                  disabled={busy}
-                  aria-label={`Delete ${conversation.title}`}
-                  onClick={() => onDelete(conversation)}
-                >
-                  <Trash2 size={14} />
-                </button>
-              </div>
-            );
-          })
-        ) : (
-          <div className="sidebar-empty">{filter ? 'No chats match.' : 'Your chats will appear here.'}</div>
-        )}
-      </div>
+      <ChatHistory
+        key={owner}
+        owner={owner}
+        conversations={conversations}
+        selectedId={chatVisible ? selectedId : null}
+        busy={busy}
+        loading={loading}
+        onDelete={onDelete}
+        onSelect={onSelect}
+        onImport={onImport}
+      />
       <button
         type="button"
         className={`sidebar-account ${active === 'settings' ? 'active' : ''}`}

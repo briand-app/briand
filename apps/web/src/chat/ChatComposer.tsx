@@ -1,11 +1,19 @@
-import { ArrowDown, ArrowUp, LoaderCircle, ShieldCheck, Square, X } from 'lucide-react';
+import { useLayoutEffect, useState } from 'react';
+import { ArrowDown, ArrowUp, LoaderCircle, Maximize2, Minimize2, ShieldCheck, Sparkles, Square, X } from 'lucide-react';
 import { describeBackgroundStage } from '../background-client';
 import { browserData } from '../enbox';
 import { errorText } from '../error-text';
 import { isEntitlementErrorCode, isRenewalRequiredError, isTenantInactiveError } from '../shared/ui';
 import type { WorkspaceAppState } from '../shell/useWorkspaceApp';
 import { VoiceDictationBar, VoiceDictationButton, VoiceDictationNotice } from '../voice/VoiceDictation';
+import { ChatOutline } from './ChatOutline';
 import AttachmentComposer, { AttachmentPicker } from './AttachmentComposer';
+
+const followUps = [
+  ['Summarize', 'Summarize this conversation in a few bullets.'],
+  ['Next steps', 'What should I do next? Give me a short, prioritized checklist.'],
+  ['Explain simply', 'Explain your last answer in simpler terms, with an example.'],
+];
 
 export function ChatComposer({
   app,
@@ -23,6 +31,66 @@ export function ChatComposer({
   const canSteer = Boolean(chat.activeJobIdRef.current || chat.conversationWork[0]?.id);
   const canEditLastUser = Boolean(chat.canManageChatTurns && chat.lastUserMessageId);
 
+  const [expanded, setExpanded] = useState(false);
+  const [offerIdeas, setOfferIdeas] = useState(false);
+  const hasText = !!chat.draft.trim();
+  const hasFiles = attachments.draftAttachments.length > 0;
+  const canSuggest =
+    hasShownMessages &&
+    !hasText &&
+    !hasFiles &&
+    !isRunning &&
+    chat.canManageChatTurns &&
+    !!chat.lastAssistantMessageId &&
+    voice.phase === 'idle';
+  const writing = expanded && !!chat.draft && voice.phase === 'idle' && !isRunning;
+  const singleRow =
+    hasShownMessages &&
+    !writing &&
+    !isRunning &&
+    voice.phase === 'idle' &&
+    !hasFiles &&
+    chat.draft.length < 62 &&
+    !chat.draft.includes('\n');
+
+  // The composer stays mounted across views. Re-measure after returning to
+  // chat, opening the detail pane, or resizing the window.
+  const { composerRef, draft, selected } = chat;
+  useLayoutEffect(() => {
+    if (!draft) setExpanded(false);
+    if (!canSuggest) setOfferIdeas(false);
+    const field = composerRef.current;
+    if (!field || nav.workspaceView !== 'chat') return;
+    let width = -1;
+    const fit = () => {
+      if (field.clientWidth === width) return;
+      width = field.clientWidth;
+      if (writing) {
+        field.style.height = '';
+        return;
+      }
+      const scrollTop = field.scrollTop;
+      field.style.height = 'auto';
+      field.style.height = field.scrollHeight + 'px';
+      field.scrollTop = scrollTop;
+    };
+    fit();
+    const observer = new ResizeObserver(fit);
+    observer.observe(field);
+    return () => observer.disconnect();
+  }, [composerRef, draft, canSuggest, nav.workspaceView, writing]);
+
+  useLayoutEffect(() => {
+    setExpanded(false);
+    setOfferIdeas(false);
+  }, [selected, ownerDid]);
+
+  const suggest = (text: string) => {
+    if (chat.draft.trim()) return;
+    chat.setDraft(text);
+    composerRef.current?.focus();
+  };
+
   const editLastUser = () => {
     const lastUser = chat.shownMessages.find(message => message.id === chat.lastUserMessageId);
     if (!lastUser) return;
@@ -34,12 +102,12 @@ export function ChatComposer({
     <div className="composer-area">
       {chat.showScroll && hasShownMessages && (
         <button
-          className="scroll-bottom icon-button"
+          className="scroll-bottom"
           title="Jump to latest"
           aria-label="Jump to latest"
           onClick={chat.scrollToBottom}
         >
-          <ArrowDown size={18} />
+          <ArrowDown size={15} /> Latest
         </button>
       )}
       {session.error && !(chat.failedTurn?.reason === 'failed' && hasShownMessages) && (
@@ -116,7 +184,7 @@ export function ChatComposer({
         </div>
       )}
       <form
-        className={`composer ${attachments.draggingFiles ? 'attachment-dragging' : ''} ${voice.phase !== 'idle' ? 'voice-active' : ''}`}
+        className={`composer${singleRow ? ' single-row' : ''}${writing ? ' writing' : ''} ${attachments.draggingFiles ? 'attachment-dragging' : ''} ${voice.phase !== 'idle' ? 'voice-active' : ''}`}
         onSubmit={e => {
           if (voice.phase !== 'idle') {
             e.preventDefault();
@@ -138,6 +206,7 @@ export function ChatComposer({
           enabling={attachments.enablingAttachments}
           onEnable={() => void attachments.enableAttachments()}
           connected={session.dataConnected}
+          onSuggest={!hasText && !isRunning && voice.phase === 'idle' ? suggest : undefined}
           onQuickCapture={
             session.dataConnected &&
             attachments.attachmentsAllowed &&
@@ -148,6 +217,15 @@ export function ChatComposer({
           }
         />
         <VoiceDictationNotice message={voice.notice} onDismiss={voice.dismissNotice} />
+        {canSuggest && offerIdeas && (
+          <div className="follow-ups" role="group" aria-label="Follow-up ideas">
+            {followUps.map(([label, text]) => (
+              <button className="chip" type="button" key={label} onClick={() => suggest(text)}>
+                {label}
+              </button>
+            ))}
+          </div>
+        )}
         <textarea
           ref={chat.composerRef}
           aria-label="Message Briand"
@@ -160,9 +238,11 @@ export function ChatComposer({
                   ? 'Transcribing…'
                   : isRunning
                     ? 'Add instructions while Briand works…'
-                    : chat.selected
-                      ? 'Reply to Briand…'
-                      : 'Ask Briand anything…'
+                    : hasFiles
+                      ? 'Ask about your files…'
+                      : chat.selected
+                        ? 'Reply to Briand…'
+                        : 'Ask Briand anything…'
           }
           value={chat.draft}
           readOnly={voice.phase !== 'idle'}
@@ -176,7 +256,14 @@ export function ChatComposer({
               }
               return;
             }
-            if (e.key === 'Enter' && !e.shiftKey && !e.nativeEvent.isComposing) {
+            if (e.nativeEvent.isComposing) return;
+            if (e.key === 'Escape' && (writing || offerIdeas)) {
+              e.preventDefault();
+              setExpanded(false);
+              setOfferIdeas(false);
+              return;
+            }
+            if (e.key === 'Enter' && !e.shiftKey && (!writing || e.ctrlKey || e.metaKey)) {
               e.preventDefault();
               if (isRunning) void chat.sendSteering();
               else void chat.send();
@@ -189,6 +276,16 @@ export function ChatComposer({
           maxLength={24000}
           disabled={chat.loadingChat || (chat.busy && !!attachments.draftAttachments.length)}
         />
+        {voice.phase === 'recording' && (
+          <label className="voice-pause-option">
+            <input
+              type="checkbox"
+              checked={voice.sendOnPause}
+              onChange={event => voice.chooseSendOnPause(event.target.checked)}
+            />
+            Send on pause
+          </label>
+        )}
         <div className="composer-bottom">
           {voice.phase !== 'idle' ? (
             <VoiceDictationBar
@@ -205,8 +302,36 @@ export function ChatComposer({
                   onFiles={attachments.addFiles}
                   disabled={chat.busy || !!attachments.removingAttachment || attachments.enablingAttachments}
                 />
+                {hasShownMessages && <ChatOutline key={selected} messages={chat.shownMessages} />}
               </div>
               <div className="composer-right-actions">
+                {canSuggest && (
+                  <button
+                    type="button"
+                    className="icon-button composer-ideas"
+                    aria-label="Follow-up ideas"
+                    aria-expanded={offerIdeas}
+                    title="Follow-up ideas"
+                    onClick={() => setOfferIdeas(open => !open)}
+                  >
+                    <Sparkles size={17} /> <span>Ideas</span>
+                  </button>
+                )}
+                {hasText && !isRunning && (
+                  <button
+                    type="button"
+                    className="icon-button composer-expand"
+                    aria-label={writing ? 'Collapse editor' : 'Expand editor'}
+                    title={writing ? 'Collapse editor (Esc)' : 'Expand editor'}
+                    aria-expanded={writing}
+                    onClick={() => {
+                      setExpanded(!writing);
+                      composerRef.current?.focus();
+                    }}
+                  >
+                    {writing ? <Minimize2 size={17} /> : <Maximize2 size={17} />}
+                  </button>
+                )}
                 {voice.available && !isRunning && (
                   <VoiceDictationButton
                     disabled={chat.loadingChat || attachments.enablingAttachments || !!attachments.removingAttachment}
@@ -219,10 +344,11 @@ export function ChatComposer({
                       <button
                         type="button"
                         className="button secondary small composer-steer-btn"
+                        title="Add instructions to this request"
                         disabled={chat.steerBusy}
                         onClick={() => void chat.sendSteering()}
                       >
-                        {chat.steerBusy ? <LoaderCircle size={13} className="spin" /> : 'Steer'}
+                        {chat.steerBusy ? <LoaderCircle size={13} className="spin" /> : 'Guide'}
                       </button>
                     )}
                     <button
@@ -277,7 +403,15 @@ export function ChatComposer({
             </button>
           </>
         ) : (
-          <span>Enter to send · Shift + Enter for a new line</span>
+          <span>
+            {writing
+              ? 'Enter for a new line · Ctrl or ⌘ + Enter to send'
+              : voice.phase === 'recording'
+                ? 'Review to edit before sending · Esc to cancel'
+                : isRunning
+                  ? 'Add instructions while Briand works'
+                  : 'Enter to send · Shift + Enter for a new line'}
+          </span>
         )}
       </p>
     </div>

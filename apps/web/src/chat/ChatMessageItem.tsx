@@ -8,7 +8,7 @@ import {
   ThumbsDown,
   ThumbsUp,
   Volume2,
-  Zap,
+  Info,
 } from 'lucide-react';
 import { sanitizeAttachmentRefs } from '@briand/shared/attachments';
 import type { AnyTraceRecord, AssistantTurnTrace } from '@briand/shared/traces';
@@ -85,12 +85,12 @@ function AssistantMessageTools({
       : 'Response details';
 
   return (
-    <div className="message-tools">
-      <CopyButton text={m.content} label="Copy response" />
+    <div className="message-tools" role="group" aria-label="Reply actions">
+      <CopyButton text={m.content} label="Copy response" compact />
       {session.dataConnected && session.status?.ttsReady && !m.id.startsWith('stream-') && (
         <button
           type="button"
-          className={`text-button voice-read-button${isThisReading ? ' is-active' : ''}`}
+          className={`text-button voice-read-button${isThisReading ? ' is-active' : ' message-action'}`}
           aria-label={isThisReading ? 'Stop reading aloud' : 'Read aloud'}
           aria-pressed={isThisReading}
           title={isThisReading ? 'Stop reading (Esc)' : 'Read aloud'}
@@ -121,6 +121,7 @@ function AssistantMessageTools({
             type="button"
             className={`text-button ${upActive ? 'is-active' : ''}`}
             aria-label="Thumbs up"
+            title="Thumbs up"
             aria-pressed={upActive}
             onClick={() => chat.setFeedbackModal({ rating: 'up', targetMessageId: m.id, targetTraceId: m.runId })}
           >
@@ -130,6 +131,7 @@ function AssistantMessageTools({
             type="button"
             className={`text-button ${downActive ? 'is-active' : ''}`}
             aria-label="Thumbs down"
+            title="Thumbs down"
             aria-pressed={downActive}
             onClick={() => chat.setFeedbackModal({ rating: 'down', targetMessageId: m.id, targetTraceId: m.runId })}
           >
@@ -138,20 +140,26 @@ function AssistantMessageTools({
         </>
       )}
       {isLastAssistant && chat.canManageChatTurns && chat.lastUserMessageId && (
-        <button type="button" className="text-button" onClick={() => void chat.regenerateLast()}>
-          <RotateCcw size={14} /> Regenerate
+        <button
+          type="button"
+          className="text-button message-action regenerate"
+          title="Regenerate"
+          onClick={() => void chat.regenerateLast()}
+        >
+          <RotateCcw size={14} /> <span>Regenerate</span>
         </button>
       )}
       {chat.runs.length > 0 && (
         <button
           type="button"
-          className="text-button"
+          className={memCount || recCount ? 'text-button reply-context' : 'text-button message-action'}
+          title={provLabel}
           onClick={() => {
             nav.setFocusedTraceId(matchedTrace?.traceId ?? m.runId);
             nav.setDetailsOpen(true);
           }}
         >
-          <Zap size={14} /> {provLabel}
+          <Info size={14} /> <span>{provLabel}</span>
         </button>
       )}
     </div>
@@ -183,7 +191,7 @@ export function ChatMessageItem({ app, message: m }: { app: WorkspaceAppState; m
       data-message-id={m.id}
       data-logical-id={m.logicalId}
       data-cited={isCitedMessage ? 'true' : undefined}
-      tabIndex={isCitedMessage ? -1 : undefined}
+      tabIndex={isCitedMessage || !isAssistant ? -1 : undefined}
       className={`message message-${m.role}${isThisReading ? ' is-reading' : ''}${isThisSpeaking ? ' is-speaking' : ''}${isCitedMessage ? ' is-cited' : ''}`}
     >
       {isAssistant && (
@@ -198,7 +206,7 @@ export function ChatMessageItem({ app, message: m }: { app: WorkspaceAppState; m
       <div className="message-body">
         {isAssistant && (
           <div className="message-author">
-            Briand <span>{time}</span>
+            Briand <time dateTime={m.createdAt}>{time}</time>
           </div>
         )}
         {m.reasoning && (
@@ -331,7 +339,7 @@ export function ChatMessageItem({ app, message: m }: { app: WorkspaceAppState; m
             onExternalDraftHandled={() => chat.setPendingAppIdea(cur => (cur?.messageId === m.id ? null : cur))}
           />
         )}
-        {isAssistant && m.content && (
+        {isAssistant && m.content && !m.id.startsWith('stream-') && (
           <AssistantMessageTools
             app={app}
             message={m}
@@ -342,21 +350,24 @@ export function ChatMessageItem({ app, message: m }: { app: WorkspaceAppState; m
           />
         )}
         {!isAssistant && !isEditingThis && (
-          <div className="user-message-tools">
-            {m.content && <CopyButton text={m.content} label="Copy message" />}
+          <div className="user-message-tools" role="group" aria-label="Message actions">
+            {m.content && <CopyButton text={m.content} label="Copy message" compact />}
             {isLastUser && chat.canManageChatTurns && (
               <button
                 type="button"
-                className="text-button"
+                className="text-button message-action"
+                title="Edit"
                 onClick={() => {
                   chat.setEditingMessageId(m.id);
                   chat.setEditingDraft(m.content);
                 }}
               >
-                <Pencil size={13} /> Edit
+                <Pencil size={13} /> <span>Edit</span>
               </button>
             )}
-            <span className="message-time">{time}</span>
+            <time dateTime={m.createdAt} className="message-time">
+              {time}
+            </time>
           </div>
         )}
       </div>

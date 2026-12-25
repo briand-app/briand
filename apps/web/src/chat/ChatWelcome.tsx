@@ -89,6 +89,8 @@ export function ChatStarters({ app }: { app: WorkspaceAppState }) {
   const phase = session.backgroundConnection.phase;
   if (
     chat.draft.trim() ||
+    app.attachments.draftAttachments.length ||
+    app.voice.voice.phase !== 'idle' ||
     chat.busy ||
     invite.applyingInvite ||
     invite.inviteApplyError ||

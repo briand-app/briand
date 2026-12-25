@@ -74,6 +74,7 @@ export default function AttachmentComposer({
   enabling,
   onEnable,
   connected,
+  onSuggest,
   onQuickCapture,
 }: {
   files: DraftAttachment[];
@@ -83,11 +84,18 @@ export default function AttachmentComposer({
   enabling: boolean;
   onEnable: () => void;
   connected: boolean;
+  onSuggest?: (prompt: string) => void;
   onQuickCapture?: () => void;
 }) {
   if (!files.length) return null;
   return (
     <div className="attachment-composer">
+      <div className="attachment-summary">
+        <strong>{files.length} of 4 files</strong>
+        <small className="attachment-limits">
+          {fileSize(files.reduce((total, item) => total + item.file.size, 0))} of 30 MiB · 25 MiB per file
+        </small>
+      </div>
       <ul aria-label="Selected attachments">
         {files.map(file => (
           <li className="attachment-draft" key={file.uploadId}>
@@ -95,7 +103,7 @@ export default function AttachmentComposer({
               <DraftPreview file={file.file} />
             </span>
             <span className="attachment-draft-info">
-              <strong>{file.file.name}</strong>
+              <strong title={file.file.name}>{file.file.name}</strong>
               <small>
                 {fileSize(file.file.size)}
                 {file.status === 'saving'
@@ -132,20 +140,45 @@ export default function AttachmentComposer({
           </button>
         </div>
       )}
-      {authorized && onQuickCapture && (
-        <div className="attachment-quick-capture">
+      {authorized && onSuggest && (
+        <div className="attachment-quick-capture" role="group" aria-label="File suggestions">
           <button
             type="button"
-            className="button secondary small"
-            disabled={disabled || enabling}
-            onClick={onQuickCapture}
+            className="chip"
+            disabled={disabled}
+            onClick={() =>
+              onSuggest(
+                'Summarize the attached ' +
+                  (files.length > 1 ? 'files' : 'file') +
+                  ' and highlight the most important details.',
+              )
+            }
           >
-            <Sparkles size={13} /> Quick capture
+            Summarize
           </button>
-          <small>Auto-detect collection &amp; stage a Save card</small>
+          {files.length > 1 && (
+            <button
+              type="button"
+              className="chip"
+              disabled={disabled}
+              onClick={() => onSuggest('Compare these files and explain the key differences.')}
+            >
+              Compare files
+            </button>
+          )}
+          {onQuickCapture && (
+            <button
+              type="button"
+              className="button secondary small"
+              disabled={disabled || enabling}
+              onClick={onQuickCapture}
+            >
+              <Sparkles size={13} /> Quick capture
+            </button>
+          )}
+          {onQuickCapture && <small>Quick capture prepares a save for review.</small>}
         </div>
       )}
-      <small className="attachment-limits">Up to 4 files (25 MiB each, 30 MiB total).</small>
     </div>
   );
 }

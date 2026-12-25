@@ -188,3 +188,28 @@ test('markdownToSpeechText and splitSpeechChunks clean markdown and bound chunk 
   const split = splitSpeechChunks('First sentence here. Second sentence follows. Third sentence ends it.', 45);
   expect(split.every(c => c.length <= 45)).toBe(true);
 });
+
+test('turning off Send on pause during recording inserts a draft without submitting it', async ({ page }) => {
+  const { requests } = await setupDictation(page, {
+    vad: true,
+    speaking: true,
+    transcript: 'Please check my plans.',
+  });
+  await page.goto('/');
+  await page.getByRole('button', { name: 'Dictate message' }).click();
+  const setting = page.getByRole('checkbox', { name: 'Send on pause' });
+  await expect(setting).toBeChecked();
+  await setting.uncheck();
+  await page.waitForTimeout(550);
+  await page.evaluate(() => {
+    (window as any).__voiceMock.speaking = false;
+  });
+  await expect(page.getByRole('textbox', { name: 'Message Briand' })).toHaveValue('Please check my plans.', {
+    timeout: 7000,
+  });
+  expect(requests.some(request => request.path === '/api/background/jobs' && request.method === 'POST')).toBe(false);
+  await page.reload();
+  await page.getByRole('button', { name: 'Dictate message' }).click();
+  await expect(setting).not.toBeChecked();
+  await page.getByRole('button', { name: 'Cancel dictation' }).click();
+});

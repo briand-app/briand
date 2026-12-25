@@ -31,6 +31,15 @@ function formatClock(ms: number): string {
 }
 
 const WAVE_BAR_COUNT = 24;
+const PAUSE_KEY = 'briand:send-on-pause';
+
+function readSendOnPause() {
+  try {
+    return localStorage.getItem(PAUSE_KEY) !== 'false';
+  } catch {
+    return true;
+  }
+}
 
 /** Live scrolling bar waveform driven by CSS transforms (adapts automatically to theme tokens). */
 function VoiceWaveform({ levelRef, active }: { levelRef: React.MutableRefObject<number>; active: boolean }) {
@@ -81,6 +90,18 @@ export function useVoiceDictation({
 }: VoiceDictationProps) {
   const [phase, setPhase] = useState<VoiceDictationPhase>('idle');
   const [elapsedMs, setElapsedMs] = useState(0);
+  const [sendOnPause, setSendOnPause] = useState(readSendOnPause);
+  const sendOnPauseRef = useRef(sendOnPause);
+  function chooseSendOnPause(enabled: boolean) {
+    // Silence detection holds the callback from the start of recording.
+    sendOnPauseRef.current = enabled;
+    setSendOnPause(enabled);
+    try {
+      localStorage.setItem(PAUSE_KEY, String(enabled));
+    } catch {
+      // Still applies to the active recording and subsequent recordings in this tab.
+    }
+  }
   const [notice, setNotice] = useState('');
   const supported = isVoiceCaptureSupported();
 
@@ -188,7 +209,7 @@ export function useVoiceDictation({
         },
         onSilencePause: () => {
           if (mountedRef.current && startSeqRef.current === seq && currentPhase() === 'recording') {
-            void finish({ autoSubmit: true });
+            void finish({ autoSubmit: sendOnPauseRef.current });
           }
         },
         onAutoStop: () => {
@@ -268,6 +289,8 @@ export function useVoiceDictation({
 
   return {
     available: enabled && supported,
+    sendOnPause,
+    chooseSendOnPause,
     phase,
     elapsedMs,
     notice,
@@ -345,10 +368,10 @@ export function VoiceDictationBar({
             type="button"
             className="voice-action-confirm"
             aria-label="Finish dictation"
-            title="Transcribe"
+            title="Transcribe into the editor"
             onClick={onFinish}
           >
-            <Check size={18} />
+            <Check size={16} /> Review
           </button>
         ) : (
           <button

@@ -271,7 +271,15 @@ export function Modal({
   );
 }
 
-export function CopyButton({ text, label = 'Copy' }: { text: string; label?: string }) {
+export function CopyButton({
+  text,
+  label = 'Copy',
+  compact = false,
+}: {
+  text: string;
+  label?: string;
+  compact?: boolean;
+}) {
   const [copied, setCopied] = useState(false);
   const [failed, setFailed] = useState(false);
   const timerRef = useRef<ReturnType<typeof setTimeout> | null>(null);
@@ -295,7 +303,8 @@ export function CopyButton({ text, label = 'Copy' }: { text: string; label?: str
   return (
     <button
       type="button"
-      className="text-button"
+      className={compact && !failed ? 'text-button message-action' : 'text-button'}
+      aria-live="polite"
       onClick={() => void copy()}
       title={failed ? 'Clipboard unavailable; select and copy the text.' : label}
     >
