@@ -148,22 +148,9 @@ export function WorkspaceViews({ app }: { app: WorkspaceAppState }) {
 
       {nav.workspaceView === 'search' &&
         (ownerDid && session.dataReady ? (
-          <LocalSearchPanel
-            key={ownerDid}
-            ownerDid={ownerDid}
-            loading={data.loadingData}
-            conversations={data.conversations}
-            memories={data.memories}
-            onOpenConversation={(id, messageId) => {
-              void chat.selectConversation(id, false, messageId ? { messageId } : undefined);
-              nav.setDetailsOpen(false);
-            }}
-            onOpenMemory={memoryId => {
-              nav.setFocusedMemoryId(memoryId);
-              nav.setFocusedReviewId(undefined);
-              nav.navigate('memory');
-            }}
-          />
+          <div className="search-page">
+            <LocalSearchPanel app={app} key={ownerDid} ownerDid={ownerDid} onClose={() => nav.navigate('chat')} />
+          </div>
         ) : (
           <section className="page narrow" aria-label="Search your data">
             <EmptyState

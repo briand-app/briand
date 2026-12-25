@@ -129,6 +129,7 @@ test('Connected tools panel distinguishes verified CIMD domains from unverified 
 
   // Verified CIMD client renders verified domain badge
   const verifiedCard = panel.getByTestId('connector-card-cimd-claude.ai-11223344');
+  await expect(verifiedCard.locator('.tool-icon img')).toBeVisible();
   await expect(verifiedCard).toContainText('Claude');
   await expect(verifiedCard).toContainText('Verified domain: claude.ai');
   await expect(verifiedCard).toContainText('Decisions, Preferences, Session summaries');
@@ -136,6 +137,8 @@ test('Connected tools panel distinguishes verified CIMD domains from unverified 
 
   // Unverified DCR client claiming "Claude Code" renders explicit unverified badge
   const unverifiedCard = panel.getByTestId('connector-card-dcr-9988776655443322');
+  await expect(unverifiedCard.locator('.tool-icon img')).toHaveCount(0);
+  await expect(unverifiedCard.locator('.tool-icon svg')).toBeVisible();
   await expect(unverifiedCard).toContainText('Claude Code');
   await expect(unverifiedCard).toContainText('Unverified tool name (self-registered)');
 
@@ -161,6 +164,22 @@ test('Connected tools panel renders credential-free OAuth setup and SKILL.md cop
 
   const panel = page.getByRole('region', { name: 'Connected tools' });
   await expect(panel).toBeVisible();
+
+  const icons = panel.locator('.tool-card .tool-icon img');
+  await expect(icons).toHaveCount(7);
+  await expect
+    .poll(() =>
+      icons.evaluateAll(images =>
+        images.every(
+          image =>
+            image instanceof HTMLImageElement &&
+            image.naturalWidth > 0 &&
+            (image.src.startsWith('data:') || new URL(image.src).origin === location.origin),
+        ),
+      ),
+    )
+    .toBe(true);
+  await expect(panel.getByTestId('quick-connect-cursor').locator('.tool-icon img')).toHaveCount(2);
 
   // Public OAuth setup bar surfaces credential-free public /mcp endpoint without personal bearer tokens
   const setupBar = panel.getByTestId('public-oauth-setup-bar');

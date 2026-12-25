@@ -97,7 +97,6 @@ function readCompactPreference() {
   }
 }
 
-const shortcut = /Mac|iPhone|iPad/.test(navigator.userAgent) ? '⌘K' : 'Ctrl K';
 const importedTitle = /^\[(Claude|ChatGPT)\]\s*/;
 
 export function Sidebar({
@@ -108,7 +107,6 @@ export function Sidebar({
   pending,
   onNavigate,
   busy,
-  canSearch,
   onNewChat,
   conversations,
   selectedId,
@@ -128,7 +126,6 @@ export function Sidebar({
   pending: number;
   onNavigate(view: WorkspaceView): void;
   busy: boolean;
-  canSearch: boolean;
   onNewChat(): void;
   conversations: Conversation[];
   selectedId: string | null;
@@ -220,16 +217,6 @@ export function Sidebar({
       <div className="sidebar-actions">
         <button type="button" className="new-chat-button" title="New chat" disabled={busy} onClick={onNewChat}>
           <Plus size={18} /> <span>New chat</span>
-        </button>
-        <button
-          type="button"
-          className={`search-trigger ${active === 'search' ? 'active' : ''}`}
-          title="Search"
-          disabled={!canSearch}
-          aria-current={active === 'search' ? 'page' : undefined}
-          onClick={() => onNavigate('search')}
-        >
-          <Search size={17} /> <span>Search</span> <kbd aria-hidden="true">{shortcut}</kbd>
         </button>
       </div>
       <WorkspaceNavigation active={active} onNavigate={onNavigate} pending={pending} />

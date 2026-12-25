@@ -1,18 +1,9 @@
-import {
-  ArrowRight,
-  Menu,
-  MessageSquare,
-  PanelRightClose,
-  PanelRightOpen,
-  Pencil,
-  Plus,
-  Search,
-  X,
-} from 'lucide-react';
+import { ArrowRight, Menu, MessageSquare, PanelRightClose, PanelRightOpen, Pencil, Plus, X } from 'lucide-react';
 import { BriandMark, BriandWordmark } from '../shared/BriandMark';
 import { ThemeToggle } from '../shared/ThemeToggle';
 import { isEntitlementErrorCode, isRenewalRequiredError, isTenantInactiveError } from '../shared/ui';
 import { DEFAULT_WALLET_URL } from '../wallet-config';
+import { WorkspaceSearch } from './LocalSearchPanel';
 import type { WorkspaceAppState } from './useWorkspaceApp';
 
 export function WorkspaceTopbar({ app, signingIn }: { app: WorkspaceAppState; signingIn: boolean }) {
@@ -20,7 +11,9 @@ export function WorkspaceTopbar({ app, signingIn }: { app: WorkspaceAppState; si
   const connected = !!session.status?.connected;
   const ownerDid = session.browser.did;
   const hasDetails = chat.runs.length > 0;
-  const showThread = nav.workspaceView === 'chat' && (chat.selected || hasDetails);
+  const showThread = nav.workspaceView === 'chat' && (!!chat.selected || hasDetails);
+  const searchable = ownerDid && session.dataReady && nav.workspaceView !== 'search';
+  const overCoast = searchable && nav.workspaceView === 'chat' && !showThread;
 
   return (
     <>
@@ -30,7 +23,9 @@ export function WorkspaceTopbar({ app, signingIn }: { app: WorkspaceAppState; si
           <ThemeToggle />
         </header>
       ) : (
-        <header className={showThread ? 'topbar' : 'topbar page-topbar'}>
+        <header
+          className={`topbar ${showThread ? 'thread-topbar' : 'page-topbar'}${overCoast ? ' coast-topbar' : ''}${searchable ? ' with-search' : ''}`}
+        >
           <div className="topbar-left">
             <button
               ref={nav.menuButton}
@@ -42,43 +37,38 @@ export function WorkspaceTopbar({ app, signingIn }: { app: WorkspaceAppState; si
             >
               <Menu size={20} />
             </button>
-            {/* Pages carry their own large title, so the mobile bar shows the wordmark instead of repeating it. */}
-            {showThread ? (
-              <span className="topbar-title">{chat.current?.title || 'New chat'}</span>
-            ) : (
-              <span className="topbar-brand" aria-hidden="true">
-                <BriandMark />
-                <BriandWordmark />
-              </span>
-            )}
-            {chat.current && nav.workspaceView === 'chat' && (
+
+            {showThread && chat.current ? (
               <button
-                className="icon-button subtle"
+                type="button"
+                className="topbar-rename"
                 aria-label="Rename conversation"
+                aria-describedby="topbar-conversation-name"
+                title={chat.current.title}
                 disabled={chat.busy}
                 onClick={() => {
                   chat.setNewTitle(chat.current!.title);
                   chat.setRenaming(true);
                 }}
               >
+                <span id="topbar-conversation-name" className="topbar-title">
+                  {chat.current.title || 'New chat'}
+                </span>
                 <Pencil size={14} />
               </button>
+            ) : showThread ? (
+              <span className="topbar-title">New chat</span>
+            ) : (
+              !searchable && (
+                <span className="topbar-brand" aria-hidden="true">
+                  <BriandMark />
+                  <BriandWordmark />
+                </span>
+              )
             )}
           </div>
+          {searchable && <WorkspaceSearch key={ownerDid} ownerDid={ownerDid} app={app} />}
           <div className="topbar-actions">
-            {session.dataReady &&
-              !nav.sidebar &&
-              nav.workspaceView !== 'search' &&
-              (nav.workspaceView !== 'chat' || !chat.selected) && (
-                <button
-                  className="icon-button mobile-action"
-                  type="button"
-                  aria-label="Search chats and memories"
-                  onClick={() => nav.navigate('search')}
-                >
-                  <Search size={18} />
-                </button>
-              )}
             {nav.workspaceView === 'chat' && chat.selected && chat.current && ownerDid && (
               <button
                 type="button"

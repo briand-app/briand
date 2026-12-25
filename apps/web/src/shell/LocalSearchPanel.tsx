@@ -1,10 +1,23 @@
-import { useEffect, useMemo, useRef, useState } from 'react';
-import { ArrowRight, BookOpen, MessageSquare, Search } from 'lucide-react';
+import { useEffect, useLayoutEffect, useMemo, useRef, useState, type KeyboardEvent as ReactKeyboardEvent } from 'react';
+import {
+  ArrowUpRight,
+  BookOpen,
+  CornerDownLeft,
+  History,
+  Layers,
+  LockKeyhole,
+  MessageSquare,
+  MessagesSquare,
+  Search,
+  X,
+} from 'lucide-react';
 import { isActiveMemory, resolveMemorySet } from '@briand/shared/memory';
-import type { Conversation, Memory, Message } from '../api';
+import type { Message } from '../api';
 import { browserData } from '../enbox';
-import { BriandMark } from '../shared/BriandMark';
-import { errorText, PageHeader, PanelFallback } from '../shared/ui';
+import { errorText, timeAgo } from '../shared/ui';
+import { SectionIllustration } from '../shared/SectionIllustration';
+import type { WorkspaceAppState } from './useWorkspaceApp';
+import './search.css';
 
 type SearchKind = '' | 'memory' | 'conversation';
 
@@ -21,12 +34,13 @@ interface SearchEntry {
   memoryId?: string;
 }
 
-const KINDS: ReadonlyArray<[SearchKind, string]> = [
-  ['', 'Everything'],
-  ['memory', 'Memories'],
-  ['conversation', 'Conversations'],
-];
-
+const KINDS = [
+  ['', 'All', Layers],
+  ['conversation', 'Chats', MessageSquare],
+  ['memory', 'Memories', BookOpen],
+] as const;
+const shortcut = /Mac|iPhone|iPad/.test(navigator.userAgent) ? '⌘ K' : 'Ctrl K';
+const MAX_RECENT = 6;
 const MAX_RESULTS = 50;
 const MAX_INDEXED_MESSAGES = 5_000;
 
@@ -54,29 +68,98 @@ function excerpt(text: string, pattern: RegExp) {
   );
 }
 
-/** Lightweight in-memory filter over memories, conversations, and on-demand conversation messages. */
-export function LocalSearchPanel({
-  ownerDid,
-  loading = false,
-  conversations,
-  memories,
-  onOpenConversation,
-  onOpenMemory,
-}: {
-  ownerDid: string;
-  loading?: boolean;
-  conversations: Conversation[];
-  memories: Memory[];
-  onOpenConversation: (id: string, messageId?: string) => void;
-  onOpenMemory: (id: string) => void;
-}) {
+type SearchProps = { app: WorkspaceAppState; ownerDid: string };
+
+/** Opening search leaves the current pane, draft and scroll position intact. */
+export function WorkspaceSearch({ app, ownerDid }: SearchProps) {
+  const [open, setOpen] = useState(false);
+  const dialog = useRef<HTMLDialogElement>(null);
+
+  function close() {
+    // Close before React unmounts the dialog so the browser restores the
+    // original control (including the insertion point in an unsent draft).
+    dialog.current?.close();
+    setOpen(false);
+  }
+
+  useEffect(() => {
+    function onShortcut(event: KeyboardEvent) {
+      if (!(event.metaKey || event.ctrlKey) || event.key.toLowerCase() !== 'k') return;
+      if (document.querySelector('[aria-modal="true"], dialog[open]')) return;
+      event.preventDefault();
+      setOpen(true);
+    }
+    window.addEventListener('keydown', onShortcut);
+    window.addEventListener('popstate', close);
+    return () => {
+      window.removeEventListener('keydown', onShortcut);
+      window.removeEventListener('popstate', close);
+    };
+  }, []);
+
+  useLayoutEffect(() => {
+    const node = dialog.current;
+    if (!open || !node) return;
+    node.showModal();
+    // A mobile keyboard can shrink the visual viewport without resizing the page.
+    const viewport = window.visualViewport;
+    const resize = () => node.style.setProperty('--visible-height', (viewport?.height ?? window.innerHeight) + 'px');
+    resize();
+    viewport?.addEventListener('resize', resize);
+    return () => {
+      viewport?.removeEventListener('resize', resize);
+      node.close();
+    };
+  }, [open]);
+
+  return (
+    <>
+      <button
+        type="button"
+        className="workspace-search"
+        aria-haspopup="dialog"
+        aria-label="Search chats and memories"
+        aria-keyshortcuts="Control+k Meta+k"
+        title={`Search chats and memories (${shortcut})`}
+        onClick={() => setOpen(true)}
+      >
+        <Search size={18} aria-hidden="true" />
+        <span>
+          Search<span className="search-scope"> chats and memories</span>
+        </span>
+        <kbd aria-hidden="true">{shortcut}</kbd>
+      </button>
+      {open && (
+        <dialog
+          ref={dialog}
+          aria-label="Search chats and memories"
+          className="search-dialog"
+          onCancel={close}
+          onClick={event => {
+            if (event.target === event.currentTarget) close();
+          }}
+        >
+          <LocalSearchPanel app={app} ownerDid={ownerDid} onClose={close} />
+        </dialog>
+      )}
+    </>
+  );
+}
+
+/** The dialog and existing ?view=search links share one local search surface. */
+export function LocalSearchPanel({ app, ownerDid, onClose }: SearchProps & { onClose(): void }) {
+  const {
+    chat,
+    nav,
+    data: { conversations, memories, loadingData: loading },
+  } = app;
+  const resultsRef = useRef<HTMLDivElement>(null);
   const [query, setQuery] = useState('');
   const [kind, setKind] = useState<SearchKind>('');
   const [loadedMessages, setLoadedMessages] = useState<Message[]>([]);
   const [loadingMessages, setLoadingMessages] = useState(true);
   const [messagesError, setMessagesError] = useState('');
   const [reloadNonce, setReloadNonce] = useState(0);
-  const loadedForOwnerRef = useRef(ownerDid);
   const inputRef = useRef<HTMLInputElement>(null);
 
   useEffect(() => {
@@ -96,10 +179,6 @@ export function LocalSearchPanel({
 
   useEffect(() => {
     let active = true;
-    if (loadedForOwnerRef.current !== ownerDid) {
-      loadedForOwnerRef.current = ownerDid;
-      setLoadedMessages([]);
-    }
     const activeConversations = conversationIdsKey ? conversationIdsKey.split('\0').map(id => ({ id })) : [];
     setLoadingMessages(true);
     setMessagesError('');
@@ -173,7 +252,7 @@ export function LocalSearchPanel({
       items.push({
         id: `msg:${msg.id}`,
         kind: 'conversation',
-        label: msg.role === 'assistant' ? 'Assistant reply' : 'Your message',
+        label: msg.role === 'assistant' ? 'Briand’s reply' : 'Your message',
         badge: convTitle,
         text: msg.content,
         haystack: `${msg.content} ${convTitle ?? ''}`.toLowerCase(),
@@ -187,127 +266,214 @@ export function LocalSearchPanel({
     return items;
   }, [conversations, loadedMessages, memories]);
 
-  const { hits, pattern } = useMemo(() => {
-    const trimmed = query.trim().toLowerCase();
-    if (!trimmed) return { hits: [] };
-    const tokens = trimmed.split(/\s+/).filter(Boolean);
-    const matched: SearchEntry[] = [];
-    for (const entry of entries) {
-      if (kind && entry.kind !== kind) continue;
-      if (tokens.every(token => entry.haystack.includes(token))) {
-        matched.push(entry);
-        if (matched.length >= MAX_RESULTS) break;
-      }
+  const term = query.trim().toLowerCase();
+  const { hits, pattern, hasMore } = useMemo(() => {
+    const scoped = kind ? entries.filter(entry => entry.kind === kind) : entries;
+    if (!term) {
+      // Show recent destinations, not individual messages or a saved query history.
+      const recent = scoped.filter(entry => !entry.messageId).slice(0, MAX_RECENT);
+      return { hits: recent, pattern: null, hasMore: false };
     }
-    const literals = [...new Set(tokens)]
+    const tokens = [...new Set(term.split(/\s+/))];
+    const matches = (text: string) => tokens.every(token => text.includes(token));
+    const matched: SearchEntry[] = [];
+    for (const entry of scoped) {
+      if (!matches(entry.haystack)) continue;
+      // A title hit already has its own row. Keep replies only if their body
+      // contributes to the match, including combined title + message queries.
+      if (entry.messageId && entry.badge && matches(entry.badge.toLowerCase()) && !matches(entry.text.toLowerCase()))
+        continue;
+      matched.push(entry);
+      if (matched.length > MAX_RESULTS) break;
+    }
+    const literals = tokens
       .sort((a, b) => b.length - a.length)
       .map(token => token.replace(/[.*+?^${}()|[\]\\]/g, '\\$&'));
-    return { hits: matched, pattern: new RegExp('(' + literals.join('|') + ')', 'iu') };
-  }, [entries, kind, query]);
+    return {
+      hits: matched.slice(0, MAX_RESULTS),
+      pattern: new RegExp('(' + literals.join('|') + ')', 'iu'),
+      hasMore: matched.length > MAX_RESULTS,
+    };
+  }, [entries, kind, term]);
 
-  const isLoading = Boolean(loading || loadingMessages);
+  useEffect(() => {
+    if (resultsRef.current) resultsRef.current.scrollTop = 0;
+  }, [term, kind]);
 
-  const openEntry = (entry: SearchEntry) => {
-    if (entry.conversationId) onOpenConversation(entry.conversationId, entry.messageId);
-    else if (entry.memoryId) onOpenMemory(entry.memoryId);
-  };
+  const pending = loading || loadingMessages;
+  function openEntry(entry: SearchEntry) {
+    onClose();
+    if (entry.conversationId) {
+      void chat.selectConversation(
+        entry.conversationId,
+        false,
+        entry.messageId ? { messageId: entry.messageId } : undefined,
+      );
+      nav.setDetailsOpen(false);
+    } else if (entry.memoryId) {
+      nav.navigateTo({ view: 'memory', memoryId: entry.memoryId });
+    }
+  }
+
+  function onKeyDown(event: ReactKeyboardEvent<HTMLElement>) {
+    if (event.nativeEvent.isComposing) return;
+    if (event.key === 'Escape') {
+      event.preventDefault();
+      event.stopPropagation();
+      onClose();
+      return;
+    }
+    if ((event.metaKey || event.ctrlKey) && event.key.toLowerCase() === 'k') {
+      event.preventDefault();
+      event.stopPropagation();
+      inputRef.current?.select();
+      return;
+    }
+    const fromInput = event.target === inputRef.current;
+    if (fromInput && event.key === 'Enter' && hits[0]) {
+      event.preventDefault();
+      openEntry(hits[0]);
+      return;
+    }
+    if (event.key !== 'ArrowDown' && event.key !== 'ArrowUp') return;
+    const rows = Array.from(resultsRef.current?.querySelectorAll<HTMLButtonElement>('.search-result') ?? []);
+    const index = rows.findIndex(row => row === event.target);
+    if ((!fromInput && index < 0) || !rows.length) return;
+    event.preventDefault();
+    const next = event.key === 'ArrowDown' ? index + 1 : fromInput ? rows.length - 1 : index - 1;
+    if (next < 0) inputRef.current?.focus();
+    else rows[next]?.focus();
+  }
 
   return (
-    <section className="page narrow" aria-label="Search your data">
-      <PageHeader
-        section="search"
-        title="Search"
-        description="Find a chat or memory. Your search stays on this device."
-      />
-      <label className="search-box">
-        <Search size={19} aria-hidden="true" />
+    <section className="search-panel" aria-label="Search your data" onKeyDown={onKeyDown}>
+      <div className="search-field">
+        <Search size={21} aria-hidden="true" />
         <input
           ref={inputRef}
           type="search"
           aria-label="Search"
+          autoComplete="off"
+          spellCheck={false}
           value={query}
-          onChange={event => setQuery(event.target.value)}
-          placeholder="A person, project, place or phrase…"
+          onChange={e => setQuery(e.target.value)}
+          placeholder="Search chats and memories"
           maxLength={1000}
         />
-      </label>
-      <div className="search-controls">
-        <div className="chip-row" role="tablist" aria-label="Sources">
-          {KINDS.map(([value, label]) => (
-            <button
-              key={label}
-              type="button"
-              role="tab"
-              className="chip"
-              aria-selected={kind === value}
-              onClick={() => setKind(value)}
-            >
-              {label}
-            </button>
-          ))}
-        </div>
+        {query && (
+          <button
+            type="button"
+            className="icon-button"
+            aria-label="Clear search"
+            onClick={() => {
+              setQuery('');
+              inputRef.current?.focus();
+            }}
+          >
+            <X size={17} />
+          </button>
+        )}
+        <button type="button" className="search-close" aria-label="Close search" onClick={onClose}>
+          Close
+        </button>
       </div>
-
+      <div className="search-filters" role="group" aria-label="Search in">
+        {KINDS.map(([value, label, Icon]) => (
+          <button
+            key={label}
+            type="button"
+            aria-pressed={kind === value}
+            onClick={() => {
+              setKind(value);
+              inputRef.current?.focus();
+            }}
+          >
+            <Icon size={15} aria-hidden="true" />
+            {label}
+          </button>
+        ))}
+      </div>
       {messagesError && (
-        <div className="error-banner" role="alert" style={{ marginBottom: 12 }}>
+        <div className="error-banner" role="alert">
           <span>{messagesError}</span>
-          <div>
-            <button type="button" disabled={loadingMessages} onClick={() => setReloadNonce(n => n + 1)}>
-              Retry
-            </button>
-          </div>
+          <button type="button" disabled={loadingMessages} onClick={() => setReloadNonce(n => n + 1)}>
+            Retry
+          </button>
         </div>
       )}
-
-      <div className="search-meta" role="status">
-        <span>
-          {query.trim()
-            ? isLoading && !hits.length
-              ? 'Searching…'
-              : `${hits.length} ${hits.length === 1 ? 'result' : 'results'}${isLoading ? ' · Loading messages…' : ''}`
-            : isLoading
-              ? entries.length > 0
-                ? `${entries.length} ${entries.length === 1 ? 'item' : 'items'} loaded · Loading messages…`
-                : 'Loading your memories and conversations…'
-              : ''}
-        </span>
-      </div>
-
-      <div className="search-results" aria-live="polite">
-        {hits.map(hit => (
-          <article className="card search-result" key={hit.id}>
-            <div className="memory-meta">
-              <span className={hit.kind === 'memory' ? 'memory-kind-pill hue-3' : 'memory-kind-pill'}>
-                {hit.kind === 'memory' ? <BookOpen size={13} /> : <MessageSquare size={13} />} {hit.label}
+      <div className={term ? 'search-results' : 'search-results is-recent'} ref={resultsRef}>
+        <div className="search-meta" role="status">
+          {!term && hits.length > 0 && (
+            <>
+              <History size={14} />{' '}
+              {kind === 'conversation' ? 'Recent chats' : kind === 'memory' ? 'Recent memories' : 'Recent'}
+            </>
+          )}
+          {term &&
+            hits.length > 0 &&
+            (hasMore ? `First ${MAX_RESULTS} matches` : `${hits.length} ${hits.length === 1 ? 'match' : 'matches'}`)}
+          {pending && <span>{term ? 'Searching…' : 'Loading…'}</span>}
+          {!pending && !hits.length && <span className="sr-only">{term ? 'No matches' : 'No recent items'}</span>}
+        </div>
+        {hits.map(hit => {
+          const isMemory = hit.kind === 'memory';
+          const title = hit.messageId ? hit.label : isMemory ? 'Memory' : hit.text;
+          const Icon = isMemory ? BookOpen : hit.messageId ? MessagesSquare : MessageSquare;
+          return (
+            <button type="button" className="search-result" key={hit.id} onClick={() => openEntry(hit)}>
+              <span className="sr-only">Open </span>
+              <span
+                className={
+                  isMemory ? 'result-icon is-memory' : hit.messageId ? 'result-icon is-message' : 'result-icon'
+                }
+              >
+                <Icon size={18} aria-hidden="true" />
               </span>
-              {hit.badge && <span className="pill muted">{pattern ? excerpt(hit.badge, pattern) : hit.badge}</span>}
-              {hit.updatedAt && <time dateTime={hit.updatedAt}>{new Date(hit.updatedAt).toLocaleDateString()}</time>}
-              <button type="button" className="text-button" onClick={() => openEntry(hit)}>
-                Open <ArrowRight size={14} />
-              </button>
-            </div>
-            <p>{pattern ? excerpt(hit.text, pattern) : hit.text}</p>
-          </article>
-        ))}
-        {!hits.length &&
-          (isLoading && (query.trim() || !entries.length) ? (
-            <PanelFallback
-              label={query.trim() ? 'Searching your conversations…' : 'Loading your memories and conversations…'}
-            />
-          ) : (
-            <div className="empty-state">
-              <div className="empty-briand">
-                <BriandMark className="lively" follow />
-              </div>
-              <h3>{query.trim() ? 'No matches' : 'Start typing to search'}</h3>
-              <p>
-                {query.trim()
-                  ? 'Try another phrase or switch the filter above.'
-                  : 'Try a name, a project, or a phrase you remember.'}
-              </p>
-            </div>
-          ))}
+              <span className="result-body">
+                <span className="result-title">
+                  <strong>{pattern && !isMemory && !hit.messageId ? excerpt(title, pattern) : title}</strong>
+                  {hit.badge && <small>{pattern ? excerpt(hit.badge, pattern) : hit.badge}</small>}
+                  {hit.updatedAt && <time dateTime={hit.updatedAt}>{timeAgo(hit.updatedAt)}</time>}
+                </span>
+                {(hit.messageId || isMemory) && (
+                  <span className="result-excerpt">{pattern ? excerpt(hit.text, pattern) : hit.text}</span>
+                )}
+              </span>
+              <ArrowUpRight className="result-arrow" size={16} aria-hidden="true" />
+            </button>
+          );
+        })}
+        {!pending && !hits.length && (
+          <div className="search-empty">
+            <SectionIllustration section="search" />
+            <h2>
+              {term
+                ? 'No matches'
+                : kind === 'memory'
+                  ? 'No saved memories yet'
+                  : kind === 'conversation'
+                    ? 'No chats yet'
+                    : 'Nothing to search yet'}
+            </h2>
+            <p>
+              {term ? 'Try a shorter phrase or a different filter.' : 'Your chats and saved memories will appear here.'}
+            </p>
+          </div>
+        )}
       </div>
+      <footer className="search-footer">
+        <span>
+          <LockKeyhole size={13} /> Search stays on this device
+        </span>
+        <span className="search-keys" aria-hidden="true">
+          <kbd>↑</kbd>
+          <kbd>↓</kbd> Navigate{' '}
+          <kbd>
+            <CornerDownLeft size={12} />
+          </kbd>{' '}
+          Open <kbd>Esc</kbd> Close
+        </span>
+      </footer>
     </section>
   );
 }
