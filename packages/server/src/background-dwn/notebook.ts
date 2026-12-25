@@ -135,7 +135,14 @@ async function writeNotebookDelta(
   op: Extract<BackgroundDataOperation, { operation: 'notebook-write' }>,
   assertActive: () => void,
 ): Promise<BackgroundDataResult> {
-  const semanticHash = digest(canonicalJson({ pageContextId: op.pageContextId, mode: op.mode, text: op.text }));
+  const semanticHash = digest(
+    canonicalJson({
+      pageContextId: op.pageContextId,
+      mode: op.mode,
+      text: op.text,
+      ...(op.expectedTextHash ? { expectedTextHash: op.expectedTextHash } : {}),
+    }),
+  );
   let planned: ReturnType<typeof planNotebookEdit> | undefined;
   let initialDeltaCount = 0;
 
@@ -155,6 +162,12 @@ async function writeNotebookDelta(
           ...(op.sourceJobId ? { sourceJobId: op.sourceJobId } : {}),
           buildBytes: async () => {
             const deltas = await readNotebookDeltas(enbox, op.pageContextId, { unsentOnRefusal: true });
+            if (op.expectedTextHash !== undefined && digest(hydrateNotebookText(deltas)) !== op.expectedTextHash)
+              throw new BackgroundDwnError(
+                'This page changed on another device. Reload before saving.',
+                'BACKGROUND_RECORD_CONFLICT',
+                409,
+              );
             initialDeltaCount = deltas.length;
             planned = planNotebookEdit(deltas, { mode: op.mode, text: op.text });
             if (!planned.delta || !planned.delta.byteLength) {

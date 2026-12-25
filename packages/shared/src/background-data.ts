@@ -34,6 +34,7 @@ export type BackgroundDataOperation = (
       operationId: string;
       pageContextId: string;
       mode: 'create' | 'append' | 'replace';
+      expectedTextHash?: string;
       text: string;
     }
   | { operation: 'read-record'; module: string; path?: string; recordId: string; parentContextId?: string }

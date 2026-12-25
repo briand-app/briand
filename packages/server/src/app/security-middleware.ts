@@ -207,8 +207,11 @@ export function createApiRateLimitMiddleware(): express.RequestHandler {
 
 export function createJsonBodyMiddleware(): express.RequestHandler {
   const parser = express.json({ limit: '256kb' });
+  // A page may contain up to 1 MiB of UTF-8 text, plus JSON escaping and metadata.
+  const notebook = express.json({ limit: '2mb' });
   return (req, res, next) => {
     const p = req.path.toLowerCase();
+    if (req.method === 'PUT' && p === '/api/background/library/notebook') return notebook(req, res, next);
     return p.startsWith('/wallet/connect/') || p.startsWith('/oauth/') || p === '/mcp' || p.startsWith('/mcp/')
       ? next()
       : parser(req, res, next);

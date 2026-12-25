@@ -22,7 +22,16 @@ import { isRecord, type ProtocolDetail } from '@briand/shared/record-schema';
 import { hueClass } from '../shared/ui';
 import './library-views.css';
 
-export type LibraryRow = { id: string; contextId?: string; updatedAt?: string; createdAt?: string; data: unknown };
+export type LibraryRow = {
+  occurrences?: import('./occurrences').Occurrence[];
+  scheduleUnavailable?: boolean;
+  dataCid?: string;
+  id: string;
+  contextId?: string;
+  updatedAt?: string;
+  createdAt?: string;
+  data: unknown;
+};
 type Fields = Record<string, unknown>;
 
 const paths = {
@@ -82,15 +91,16 @@ export function ItemBrowser({
   detail,
   path,
   records,
-  more,
+  focusedId,
   children,
 }: {
   detail: ProtocolDetail;
   path: string;
   records: LibraryRow[];
-  more: boolean;
+  focusedId?: string;
   children(row: LibraryRow): ReactNode;
 }) {
+  const [limit, setLimit] = useState(100);
   const [search, setSearch] = useState('');
   const [filter, setFilter] = useState('');
   const kind = collectionKind(detail, path);
@@ -111,12 +121,15 @@ export function ItemBrowser({
       const left = fields(a),
         right = fields(b);
       if (kind === 'tasks' && taskGroup(left) !== taskGroup(right)) return taskGroup(left) === 'Open' ? -1 : 1;
-      const x = dateFor(left, kind),
-        y = dateFor(right, kind);
+      const sortDate = (row: LibraryRow, item: Fields) =>
+        row.occurrences ? row.occurrences[0]?.start : dateFor(item, kind);
+      const x = sortDate(a, left),
+        y = sortDate(b, right);
       if (!x || !y) return Number(!!y) - Number(!!x);
       return (x.getTime() - y.getTime()) * (kind === 'expenses' ? -1 : 1);
     });
   }
+  const count = Math.max(limit, focusedId ? visible.findIndex(row => row.id === focusedId) + 1 : 0);
   return (
     <>
       <div className="item-tools">
@@ -125,7 +138,7 @@ export function ItemBrowser({
           <input
             type="search"
             aria-label={`Search ${detail.label} items`}
-            placeholder={more ? 'Search loaded items…' : 'Search saved items…'}
+            placeholder="Search saved items…"
             value={search}
             onChange={e => setSearch(e.target.value)}
           />
@@ -148,7 +161,7 @@ export function ItemBrowser({
         )}
         <span aria-live="polite">
           {visible.length === records.length ? records.length : `${visible.length} of ${records.length}`}{' '}
-          {more ? 'loaded' : records.length === 1 ? 'item' : 'items'}
+          {records.length === 1 ? 'item' : 'items'}
         </span>
       </div>
       {kind === 'expenses' && <SpendingSummary rows={visible} />}
@@ -168,8 +181,13 @@ export function ItemBrowser({
         </div>
       )}
       <div className="record-list library-items" data-kind={kind}>
-        {visible.map(children)}
+        {visible.slice(0, count).map(children)}
       </div>
+      {visible.length > count && (
+        <button type="button" className="text-button" onClick={() => setLimit(count + 100)}>
+          Show more
+        </button>
+      )}
     </>
   );
 }
@@ -207,7 +225,7 @@ function SpendingSummary({ rows }: { rows: LibraryRow[] }) {
         return (
           <section className="library-spending" key={currency} aria-label={`Spending in ${currency}`}>
             <div>
-              <span>Visible expenses</span>
+              <span>Matching expenses</span>
               <strong>
                 {currency} {format(sum)}
               </strong>
@@ -232,7 +250,7 @@ function SpendingSummary({ rows }: { rows: LibraryRow[] }) {
   );
 }
 
-export function ItemPreview({ kind, item, title }: { kind: Kind; item: Fields; title: string }) {
+export function ItemPreview({ kind, item, title, row }: { row: LibraryRow; kind: Kind; item: Fields; title: string }) {
   const className = 'library-symbol ' + hueClass(title);
   switch (kind) {
     case 'tasks': {
@@ -263,7 +281,8 @@ export function ItemPreview({ kind, item, title }: { kind: Kind; item: Fields; t
       );
     }
     case 'events': {
-      const date = dateFor(item, kind);
+      const next = row.occurrences?.[0];
+      const date = next?.start ?? dateFor(item, kind);
       return (
         <>
           <span className="calendar-leaf" aria-hidden="true">
@@ -280,7 +299,12 @@ export function ItemPreview({ kind, item, title }: { kind: Kind; item: Fields; t
             <strong>{title}</strong>
             <span className="item-caption">
               {[
-                displayValue(item.startsAt ?? item.startsOn),
+                next
+                  ? 'Next ' +
+                    (next.allDay
+                      ? next.start.toLocaleDateString()
+                      : next.start.toLocaleString(undefined, { dateStyle: 'medium', timeStyle: 'short' }))
+                  : displayValue(item.startsAt ?? item.startsOn),
                 humanize(text(item.state)),
                 item.recurrence ? 'Repeats' : '',
               ]

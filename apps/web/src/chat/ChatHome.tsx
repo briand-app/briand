@@ -171,7 +171,7 @@ function Agenda({ app, home }: { app: WorkspaceAppState; home: HomeState }) {
           <button
             type="button"
             className="home-row"
-            key={item.kind + item.id}
+            key={item.kind + item.id + item.start.getTime()}
             title={item.title}
             onClick={() =>
               app.nav.openModuleRecord({ moduleUri: collection.module, path: collection.path, recordId: item.id })

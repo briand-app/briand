@@ -103,3 +103,24 @@
   .library-items[data-kind="recipes"] > .record-card:not(.is-open) .record-card-meta { position: static; }
 }
 .record-root:not(:has(> :not(h4))) { display: none; }
+
+.library-edit-buttons, .series-dates h4, .series-dates > div { display: flex; flex-wrap: wrap; align-items: center; gap: 10px; }
+.library-edit-buttons [role=status] { color: var(--mint-ink); font-size: 14px; }
+.library-edit fieldset, .series-dates, .notebook-reader {
+  padding: 16px; border-radius: 14px; border: 1px solid var(--line); background: var(--bg); min-width: 0;
+}
+.library-edit fieldset { display: grid; grid-template-columns: repeat(2, minmax(0, 1fr)); margin: 0; gap: 12px; }
+.library-edit .wide { grid-column: 1 / -1; }
+.library-edit label, .notebook-reader label { display: grid; gap: 6px; font-size: 14px; font-weight: 600; color: var(--ink-2); }
+.library-edit input, .library-edit textarea, .library-edit select, .notebook-reader textarea { font-weight: 400; min-width: 0; }
+.notebook-reader textarea { font: 15px/1.55 var(--mono); resize: vertical; }
+.notebook-reader > .button, .notebook-reader .library-edit-buttons { margin-top: 16px; }
+.series-dates h4 { margin: 0 0 8px; font: 550 18px var(--font-display); }
+.series-dates h4 svg { color: var(--accent-ink); }
+.series-dates > div { border-top: 1px solid var(--line); padding: 10px 0; font-size: 14px; color: var(--ink-2); overflow-wrap: anywhere; }
+.series-dates time { font-weight: 600; color: var(--ink); }
+@media(max-width: 560px) {
+  .library-edit fieldset { grid-template-columns: minmax(0,1fr); }
+  .library-edit-buttons .button { padding-inline: 10px; }
+  .notebook-reader, .series-dates { padding: 12px; }
+}

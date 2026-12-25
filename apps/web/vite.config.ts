@@ -41,8 +41,17 @@ export default defineConfig({
       devOptions: { enabled: false },
     }),
   ],
-  // The wallet approval dialog loads on demand; pre-bundle what it uses so dev never reloads mid-approval.
-  optimizeDeps: { include: ['@enbox/connect'] },
+  // Discover lazy wallet, recurrence and page-reader dependencies before a user starts editing.
+  // Otherwise Vite can reload every open tab on first use.
+  optimizeDeps: {
+    include: [
+      '@enbox/connect',
+      '@js-temporal/polyfill',
+      'rrule/dist/esm/index.js',
+      '@enbox/crdt/yjs1',
+      '@enbox/crdt/enbox',
+    ],
+  },
   server: {
     port: 5173,
     proxy: { '/api': 'http://127.0.0.1:3001' },

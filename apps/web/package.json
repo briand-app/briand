@@ -27,12 +27,14 @@
     "@enbox/modules": "0.2.131",
     "@fontsource-variable/dm-sans": "^5.3.0",
     "@fontsource-variable/fraunces": "^5.3.0",
+    "@js-temporal/polyfill": "0.5.1",
     "lucide-react": "^0.468.0",
     "qrcode.react": "^4.2.0",
     "react": "19.3.1",
     "react-dom": "19.3.1",
     "react-markdown": "^10.1.0",
-    "remark-gfm": "^4.0.1"
+    "remark-gfm": "^4.0.1",
+    "rrule": "2.8.1"
   },
   "devDependencies": {
     "@types/react": "^19.2.2",

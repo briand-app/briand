@@ -8,8 +8,8 @@ import { moduleParentSetup } from '@briand/shared/module-directory';
 import { isRecord, type ProtocolDetail } from '@briand/shared/record-schema';
 import { browserAttachments } from '../attachment-store';
 import { browserProtocols } from '../enbox';
-import { backgroundApi, browserBackground, useBackgroundConnection } from '../background-client';
-import { plural, recordFacts, recordTitle, typeLabel } from '@briand/shared/record-display';
+import { browserBackground, useBackgroundConnection } from '../background-client';
+import { displayValue, plural, recordFacts, recordTitle, typeLabel } from '@briand/shared/record-display';
 import './records.css';
 import {
   ItemBrowser,
@@ -21,7 +21,8 @@ import {
 } from './LibraryViews';
 import { errorText, timeAgo } from '../shared/ui';
 import { withApprovalReason } from '../wallet-approval';
-import { watchChanges } from '../change-stream';
+import { readCollection, observeRecords } from './library-reader';
+import { TaskControls, NotebookBody, SeriesDates } from './LibraryActions';
 
 /** A record type, and the types stored beneath each of its records. */
 interface Level {
@@ -29,7 +30,7 @@ interface Level {
   path: string;
   children: Level[];
 }
-type Page = { records: Row[]; nextCursor?: string };
+type Page = { records: Row[] };
 
 const browsable = (detail: ProtocolDetail) =>
   new Set(detail.paths.filter(path => path.supported && !path.role).map(path => path.path));
@@ -104,7 +105,7 @@ function Collection({
   const [denied, setDenied] = useState(false);
   const [error, setError] = useState('');
   const [page, setPage] = useState<Page>();
-  const [pages, setPages] = useState(1);
+
   const [approving, setApproving] = useState(false);
   const [attempt, setAttempt] = useState(0);
   const label = typeLabel(path);
@@ -113,17 +114,12 @@ function Collection({
   const targetRecordMatch =
     focusedRecordId && matchesTargetPath ? page?.records.find(row => row.id === focusedRecordId) : undefined;
 
-  // Auto-advance pages (bounded to 10 pages) when a deep-linked record isn't on page 1 yet.
   useEffect(() => {
     if (!focusedRecordId || !page || targetRecordMatch) return;
-    if (page.nextCursor && pages < 10) {
-      setPages(count => count + 1);
-      return;
-    }
     if (!level.children.length) {
       onFocusedRecordResolved?.(false);
     }
-  }, [focusedRecordId, page, targetRecordMatch, pages, level.children.length, onFocusedRecordResolved]);
+  }, [focusedRecordId, page, targetRecordMatch, level.children.length, onFocusedRecordResolved]);
 
   useEffect(() => {
     if (targetRecordMatch) {
@@ -132,83 +128,43 @@ function Collection({
   }, [targetRecordMatch, onFocusedRecordResolved]);
 
   useEffect(() => {
-    if (!hasAccess || denied) return;
-    let active = true;
-    let loadSeq = 0;
-    const load = async () => {
-      const seq = ++loadSeq;
+    if (!hasAccess) {
+      setPage(undefined);
+      return;
+    }
+    let controller: AbortController | undefined;
+    async function load() {
+      controller?.abort();
+      controller = new AbortController();
+      const { signal } = controller;
       try {
-        const records: Row[] = [];
-        let cursor: string | undefined;
-        const seenCursors = new Set<string>();
-        for (let i = 0; i < pages; i++) {
-          const next = local
-            ? await browserProtocols.records(detail.id, {
-                path,
-                limit: 100,
-                ...(parentContextId ? { parentContextId } : {}),
-                ...(cursor ? { cursor } : {}),
-              })
-            : await backgroundApi<Page>(
-                `/records?${new URLSearchParams({
-                  module: detail.protocol,
-                  path,
-                  ...(parentContextId ? { parentContextId } : {}),
-                  ...(cursor ? { cursor } : {}),
-                })}`,
-              );
-          if (!active || seq !== loadSeq) return;
-          records.push(...next.records);
-          cursor = next.nextCursor;
-          if (!cursor || seenCursors.has(cursor)) {
-            cursor = undefined;
-            break;
-          }
-          seenCursors.add(cursor);
-        }
-        const seenIds = new Set<string>();
-        const result: Page = {
-          records: local
-            ? records
-            : records.filter(row => (seenIds.has(row.id) ? false : Boolean(seenIds.add(row.id)))),
-          nextCursor: cursor,
-        };
-        if (active && seq === loadSeq) {
-          setPage(result);
-          setError('');
-        }
+        const records = await readCollection(
+          owner,
+          detail.protocol,
+          path,
+          signal,
+          local ? detail.id : undefined,
+          parentContextId,
+        );
+        if (signal.aborted) return;
+        setPage({ records });
+        setDenied(false);
+        setError('');
       } catch (problem) {
-        if (!active || seq !== loadSeq) return;
+        if (signal.aborted) return;
         setPage(undefined);
-        if ([401, 403].includes(Number((problem as { status?: number })?.status))) {
-          setDenied(true);
-          return;
-        }
-        setError(errorText(problem));
+        if ([401, 403].includes(Number((problem as { status?: number }).status))) setDenied(true);
+        else setError(errorText(problem));
       }
-    };
-    // Deferred one tick, so a mount that is immediately undone (React's development checks) reads nothing.
-    const first = setTimeout(() => void load(), 0);
-    // No timer: Briand's saves write a receipt, so read again when one is announced, or when
-    // the user comes back to the tab (another app may have changed the collection).
-    let hiddenAt = 0;
-    const visible = () => {
-      if (document.hidden) {
-        hiddenAt = Date.now();
-        return;
-      }
-      if (hiddenAt && Date.now() - hiddenAt > 30_000) void load();
-      hiddenAt = 0;
-    };
-    const unwatch = watchChanges(owner, 'receipts', () => void load());
-    document.addEventListener('visibilitychange', visible);
+    }
+    const first = window.setTimeout(load, 0);
+    const stop = observeRecords(owner, load);
     return () => {
-      active = false;
       clearTimeout(first);
-      unwatch();
-      document.removeEventListener('visibilitychange', visible);
+      controller?.abort();
+      stop();
     };
-  }, [local, hasAccess, denied, detail.id, detail.protocol, path, parentContextId, pages, attempt, owner]);
+  }, [local, hasAccess, detail.id, detail.protocol, path, parentContextId, attempt, owner]);
 
   useEffect(() => {
     setLocal(detail.authorized);
@@ -303,6 +259,7 @@ function Collection({
       row={row}
       owner={owner}
       defaultOpen={openGroups}
+      onReload={() => setAttempt(n => n + 1)}
       focusedRecordId={focusedRecordId}
       focusedRecordPath={focusedRecordPath}
       focusedRecordParent={focusedRecordParent}
@@ -316,14 +273,15 @@ function Collection({
       {parentContextId || foreignParent || path === 'state' ? (
         page.records.map(card)
       ) : (
-        <ItemBrowser key={focusedRecordId} detail={detail} path={path} records={page.records} more={!!page.nextCursor}>
+        <ItemBrowser
+          key={focusedRecordId}
+          detail={detail}
+          path={path}
+          records={page.records}
+          focusedId={focusedRecordId}
+        >
           {card}
         </ItemBrowser>
-      )}
-      {page.nextCursor && (
-        <button className="text-button" onClick={() => setPages(count => count + 1)}>
-          Show more
-        </button>
       )}
     </div>
   );
@@ -462,6 +420,7 @@ function RecordCard({
   row,
   owner,
   defaultOpen,
+  onReload,
   focusedRecordId,
   focusedRecordPath,
   focusedRecordParent,
@@ -473,6 +432,7 @@ function RecordCard({
   row: Row;
   owner: string;
   defaultOpen: boolean;
+  onReload(): void;
   focusedRecordId?: string;
   focusedRecordPath?: string;
   focusedRecordParent?: string;
@@ -507,11 +467,20 @@ function RecordCard({
   }, [isCited, row.id]);
   const schema = level.detail.paths.find(path => path.path === level.path)?.schema;
   const when = row.updatedAt ?? row.createdAt;
-  const title =
-    recordTitle(row.data) ?? `${typeLabel(level.path)}${when ? ' from ' + new Date(when).toLocaleDateString() : ''}`;
   const kind = collectionKind(level.detail, level.path);
   const item = isRecord(row.data) ? row.data : {};
-  const facts = kind ? [] : recordFacts(row.data, schema, { summary: true, limit: 4 });
+  const exception = level.path === 'event/exception' && collectionKind(level.detail, 'event') === 'events';
+  const original = exception && displayValue(item.originalStart ?? item.originalDate);
+  const moved = exception && displayValue(item.newStartsAt ?? item.newStartsOn);
+  const title = original
+    ? item.cancelled
+      ? `Cancelled · ${original}`
+      : moved
+        ? `${original} → ${moved}`
+        : `Changed · ${original}`
+    : (recordTitle(row.data) ??
+      `${typeLabel(level.path)}${when ? ' from ' + new Date(when).toLocaleDateString() : ''}`);
+  const facts = kind || exception ? [] : recordFacts(row.data, schema, { summary: true, limit: 4 });
   // The card's title already names the record, so its field isn't repeated below it.
   const fields = open
     ? recordFacts(row.data, schema).filter(
@@ -534,7 +503,7 @@ function RecordCard({
     >
       <button type="button" className="record-card-head" aria-expanded={open} onClick={() => setOpen(value => !value)}>
         {kind ? (
-          <ItemPreview kind={kind} item={item} title={title} />
+          <ItemPreview kind={kind} item={item} title={title} row={row} />
         ) : (
           <span className="record-card-title">
             <strong>{title}</strong>
@@ -550,12 +519,18 @@ function RecordCard({
           </span>
         )}
         <span className="record-card-meta">
-          {!kind && when && timeAgo(when)}
+          {!kind && !exception && when && timeAgo(when)}
           <ChevronRight size={15} />
         </span>
       </button>
       {open && (
         <div className="record-card-body">
+          {kind === 'tasks' && <TaskControls owner={owner} row={row} item={item} onReload={onReload} />}
+          {kind === 'events' && !!item.recurrence && <SeriesDates row={row} />}
+          {level.detail.protocol === 'https://enbox.id/modules/notebook/v1' &&
+            level.path === 'notebook/page' &&
+            row.contextId &&
+            !item.trashedAt && <NotebookBody owner={owner} page={row.contextId} local={level.detail.authorized} />}
           {kind === 'recipes' && <RecipeInstructions item={item} />}
           {kind === 'places' && <MapLink item={item} />}
           {linkedRefs.length > 0 && <LinkedAttachmentGallery owner={owner} refs={linkedRefs} />}
@@ -573,9 +548,11 @@ function RecordCard({
             level.children.map(child => (
               <section key={child.detail.protocol + child.path} className="record-children">
                 <h4>
-                  {child.detail.protocol === level.detail.protocol
-                    ? plural(typeLabel(child.path))
-                    : `${plural(typeLabel(child.path))} in ${child.detail.label}`}
+                  {kind === 'events' && child.path === 'event/exception'
+                    ? 'Schedule changes'
+                    : child.detail.protocol === level.detail.protocol
+                      ? plural(typeLabel(child.path))
+                      : `${plural(typeLabel(child.path))} in ${child.detail.label}`}
                 </h4>
                 <Collection
                   level={child}

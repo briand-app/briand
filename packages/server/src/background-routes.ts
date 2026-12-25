@@ -1,3 +1,4 @@
+import { registerLibraryRoutes } from './library-routes.js';
 import { Router, type Request } from 'express';
 import { BACKGROUND_JOB_KINDS, type BackgroundJobKind } from '@briand/shared/background-jobs';
 import { moduleDirectory, moduleFingerprintSource } from '@briand/shared/module-directory';
@@ -176,6 +177,7 @@ export function createBackgroundRouter(options: {
     const id = owner(req);
     const result = await workspace.registerSession(id, req.body as any);
     options.changes?.notify(id, 'reviews');
+    options.changes?.notify(id, 'records');
     res.json(result);
   });
   router.get('/session', async (req, res) => {
@@ -204,6 +206,7 @@ export function createBackgroundRouter(options: {
   });
   router.delete('/session', async (req, res) => {
     await workspace.disable(owner(req));
+    options.changes?.notify(owner(req), 'records');
     res.json({ stopped: true });
   });
   router.get('/access', async (req, res) => {
@@ -245,13 +248,7 @@ export function createBackgroundRouter(options: {
     });
   });
   router.get('/policies', async (req, res) => res.json({ policies: await workspace.capture.policies(owner(req)) }));
-  router.get('/records', async (req, res) => {
-    const module = string(req.query.module, 'module URI', 2048),
-      path = string(req.query.path, 'record path', 256);
-    const parentContextId =
-      req.query.parentContextId === undefined ? undefined : string(req.query.parentContextId, 'parent context', 600);
-    res.json(await workspace.data(owner(req), { operation: 'query', module, path, parentContextId, limit: 100 }));
-  });
+  registerLibraryRoutes(router, workspace, owner, options.changes);
   router.post('/policies', async (req, res) => {
     exact(req.body, ['module', 'mode', 'requestId']);
     res.json({

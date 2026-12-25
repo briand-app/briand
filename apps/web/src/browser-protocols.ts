@@ -379,6 +379,7 @@ export class BrowserProtocolService {
     const data = record.dataFormat === 'text/plain' ? await record.data.text() : await record.data.json();
     return {
       id: record.id,
+      dataCid: record.dataCid,
       path: path.path,
       data,
       createdAt: record.dateCreated,
@@ -398,6 +399,16 @@ export class BrowserProtocolService {
 
   private async localAuthorized(api: Enbox, uri: string): Promise<boolean> {
     return hasDelegatedModuleGrants(api, uri, ['read'], { revocation: 'local' });
+  }
+
+  async notebookPage(owner: string, page: string, signal: AbortSignal) {
+    const { readLocalNotebook } = await import('./data/read-notebook');
+    const api = await this.access('https://enbox.id/modules/notebook/v1');
+    if (api.connectedDid !== owner) throw new BrowserProtocolError('The connected wallet changed.', 409);
+    const result = await readLocalNotebook(api, page, signal);
+    if ((await this.options.getEnbox()).connectedDid !== owner)
+      throw new BrowserProtocolError('The connected wallet changed.', 409);
+    return result;
   }
 
   async records(id: string, input: RecordQuery) {
