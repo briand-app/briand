@@ -49,19 +49,26 @@
 
 /* Rich inline save receipt + instant app ideas */
 .inline-save-receipt-card {
-  margin: 12px 0 8px;
-  padding: 12px 14px;
-  border: 1px solid var(--line-strong);
-  border-radius: var(--radius);
-  background: var(--surface);
+  margin: 16px 0 8px;
+  padding: 14px 16px;
+  border: 1px solid color-mix(in srgb, var(--success) 28%, var(--line));
+  border-radius: var(--radius-lg);
+  box-shadow: var(--shadow-sm);
+  background: linear-gradient(160deg, color-mix(in srgb, var(--success-soft) 48%, var(--surface)), var(--surface) 60%);
   display: flex;
   flex-direction: column;
   gap: 10px;
 }
 .inline-save-receipt-card.is-undone {
-  opacity: 0.85;
-  border-style: dashed;
+  background: var(--surface-2);
+  border: 1px dashed var(--line-strong);
 }
+.is-undone .inline-save-receipt-label svg {
+  background: var(--surface);
+  color: var(--ink-2);
+}
+.inline-save-actions .text-button, .inline-save-idea-chip { min-height: 34px; }
+.inline-save-pill { min-height: 30px; }
 .inline-save-receipt-top {
   display: flex;
   flex-wrap: wrap;
@@ -83,10 +90,11 @@
   flex-wrap: wrap;
   align-items: center;
   gap: 6px 10px;
-  padding: 7px 10px;
+  padding: 9px 11px;
   border-radius: var(--radius-sm);
-  background: var(--surface-2);
-  font-size: 13px;
+  border: 1px solid var(--line);
+  background: var(--surface);
+  font-size: 14px;
   color: var(--ink);
 }
 .inline-save-row.is-undone {
@@ -253,6 +261,25 @@
   color: var(--success);
 }
 
+/* Pending decisions are warm, completed saves green and active builds blue. */
+.messages :is(.review-request, .access-request, .turn-plan-card) {
+  border: 1px solid var(--warn-line);
+  border-radius: var(--radius-lg);
+  box-shadow: var(--shadow-sm);
+}
+.messages .review-request-head, .messages .access-request {
+  background: linear-gradient(125deg, var(--warn-soft), var(--surface));
+}
+.messages .access-request .job-state-icon { background: var(--amber-soft); color: var(--amber-deep); }
+.messages .review-request-actions { background: var(--surface); }
+.messages .context-app-card {
+  border-color: var(--accent-line);
+  background: linear-gradient(145deg, var(--accent-softer), var(--surface) 70%);
+}
+.messages .context-app-card > header > svg { color: var(--accent); }
+.messages .context-app-card > header strong { font-size: 16px; }
+.messages .context-app-card > header > span { color: var(--ink-2); }
+
 /* Turn plan card */
 .turn-plan-card {
   margin: 12px 0;
@@ -349,19 +376,29 @@
 @media (max-width: 370px) { .attachment-picker span { display: none; } }
 .attachment-picker:hover { background: var(--surface-3); color: var(--ink); }
 .composer-left-actions { display: flex; align-items: center; gap: 10px; }
-.attachment-composer { padding-bottom: 12px; margin-bottom: 12px; border-bottom: 1px solid var(--line); }
+.attachment-composer { padding-bottom: 10px; margin-bottom: 8px; border-bottom: 1px solid var(--line); }
 .attachment-composer ul, .message-attachments { list-style: none; padding: 0; margin: 0; display: grid; gap: 8px; }
+.attachment-summary { display: flex; align-items: baseline; flex-wrap: wrap; gap: 3px 10px; margin: 0 2px 8px; font-size: 13px; }
+.attachment-composer ul {
+  grid-template-columns: repeat(auto-fit, minmax(min(100%, 245px), 1fr));
+  max-height: min(165px, 23dvh); overflow: auto; overscroll-behavior: contain;
+  scrollbar-width: thin; padding: 2px; gap: 6px;
+}
+.attachment-composer .attachment-draft { gap: 8px; border-radius: 12px; padding: 6px 8px; }
+.attachment-draft .attachment-thumbnail { width: 34px; height: 34px; }
+.attachment-draft .attachment-draft-info { gap: 1px; }
+.attachment-draft .attachment-draft-info strong { white-space: nowrap; overflow: hidden; text-overflow: ellipsis; }
 .attachment-draft { display: flex; align-items: center; gap: 10px; padding: 9px; border: 1px solid var(--line); border-radius: 8px; background: var(--surface-2); min-width: 0; }
 .attachment-thumbnail { display: flex; align-items: center; justify-content: center; flex-shrink: 0; width: 40px; height: 40px; overflow: hidden; border-radius: 6px; background: var(--accent-softer); color: var(--accent); }
 .attachment-thumbnail img { width: 100%; height: 100%; object-fit: cover; }
 .attachment-draft-info { display: flex; flex: 1; min-width: 0; flex-direction: column; gap: 4px; }
 .attachment-draft-info strong { font-weight: 550; font-size: 13px; overflow-wrap: anywhere; }
 .attachment-draft-info small, .attachment-limits { font-size: 12px; line-height: 1.6; color: var(--ink-3); overflow-wrap: anywhere; }
-.attachment-limits { display: block; margin-top: 8px; }
+.attachment-limits { margin-left: auto; }
 .attachment-error { font-size: 12.5px; line-height: 1.6; color: var(--danger-ink); overflow-wrap: anywhere; }
 .attachment-permission { display: flex; align-items: center; justify-content: space-between; gap: 10px; margin-top: 10px; font-size: 13px; color: var(--ink-3); }
 .attachment-permission .button { font-size: 12.5px; min-height: 30px; padding: 5px 10px; }
-.attachment-quick-capture { display: flex; align-items: center; gap: 10px; margin-top: 10px; flex-wrap: wrap; }
+.attachment-quick-capture { display: flex; align-items: center; gap: 6px; margin-top: 8px; flex-wrap: wrap; }
 .attachment-quick-capture small { font-size: 12px; color: var(--ink-3); }
 .composer.attachment-dragging { outline: 2px dashed var(--focus); outline-offset: 4px; background: var(--accent-softer); }
 .message-attachments { margin: 13px 0; }
@@ -379,10 +416,10 @@
 .attachment-analysis-blocked, .attachment-analysis-failed { color: var(--danger-ink); }
 
 /* Web sources */
-.message-sources { margin-top: 14px; padding-top: 10px; border-top: 1px solid var(--line); }
+.message-sources { margin-top: 16px; }
 .sources-toggle-chip {
   display: inline-grid; grid-template-columns: auto minmax(0, 1fr) auto; align-items: center; gap: 8px 10px;
-  max-width: 100%; min-height: 36px; padding: 6px 12px; border: 1px solid var(--line); border-radius: var(--radius);
+  max-width: 100%; min-height: 44px; padding: 8px 12px; border: 1px solid var(--line); border-radius: var(--radius);
   background: var(--surface-2); color: var(--ink-2); font: inherit; font-size: 12.5px; font-weight: 600;
   text-align: left; cursor: pointer; transition: background .15s, border-color .15s, color .15s;
 }
@@ -414,6 +451,8 @@
 .message-sources-list a > svg { flex-shrink: 0; }
 
 @media (max-width: 760px) {
+  .inline-save-receipt-card { padding: 12px; }
+  .inline-save-actions .text-button, .inline-save-idea-chip { min-height: 38px; }
   .inline-save-row { align-items: center; gap: 4px 8px; }
   .inline-save-row-meta { flex-basis: 100%; margin-left: 0; padding-left: 21px; }
   .attachment-draft-info strong, .attachment-error { font-size: 13px; }

@@ -1,3 +1,5 @@
+import { Fragment } from 'react';
+import { chatDayLabel, dayNumber } from './chat-dates';
 import { sanitizeAttachmentRefs } from '@briand/shared/attachments';
 import { BriandMark } from '../shared/BriandMark';
 import type { WorkspaceAppState } from '../shell/useWorkspaceApp';
@@ -11,6 +13,7 @@ import './chat-workspace.css';
 /** Main chat pane: welcome/message stream, composer, and optional right-hand ResponseDetails split pane. */
 export function ChatWorkspace({ app }: { app: WorkspaceAppState }) {
   const { nav, session, chat } = app;
+  const today = dayNumber(new Date());
   const starting = session.status?.connected && !chat.loadingChat && !chat.shownMessages.length;
   const hasMessageAttachments = chat.messages.some(message => sanitizeAttachmentRefs(message.attachments).length > 0);
 
@@ -36,9 +39,22 @@ export function ChatWorkspace({ app }: { app: WorkspaceAppState }) {
                   <p className="field-hint">It may have been deleted, forgotten, or belongs to another conversation.</p>
                 </div>
               )}
-              {chat.shownMessages.map(message => (
-                <ChatMessageItem key={message.id} app={app} message={message} />
-              ))}
+              {chat.shownMessages.map((message, index, messages) => {
+                const date = new Date(message.createdAt);
+                const previous = messages[index - 1];
+                const newDay = !previous || dayNumber(date) !== dayNumber(new Date(previous.createdAt));
+                const label = newDay && chatDayLabel(date, today);
+                return (
+                  <Fragment key={message.id}>
+                    {label && (
+                      <div className="chat-day">
+                        <time dateTime={message.createdAt}>{label}</time>
+                      </div>
+                    )}
+                    <ChatMessageItem app={app} message={message} />
+                  </Fragment>
+                );
+              })}
               <ChatTurnExtras app={app} />
             </div>
           )}

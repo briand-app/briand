@@ -323,7 +323,7 @@ export function InlineSaveReceipt({
     <section className={`inline-save-receipt-card${allUndone ? ' is-undone' : ''}`} aria-label="Save receipt">
       <div className="inline-save-receipt-top" role="status">
         <span className="inline-save-receipt-label">
-          <Check size={13} aria-hidden="true" />
+          {allUndone ? <RotateCcw size={16} aria-hidden="true" /> : <Check size={16} aria-hidden="true" />}
           <span>{summaryHeading}</span>
         </span>
         <span className="inline-save-receipt-pills">

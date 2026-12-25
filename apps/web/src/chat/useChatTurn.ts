@@ -1,4 +1,14 @@
-import { useCallback, useEffect, useMemo, useRef, useState, type FormEvent, type RefObject, type UIEvent } from 'react';
+import {
+  useCallback,
+  useEffect,
+  useLayoutEffect,
+  useMemo,
+  useRef,
+  useState,
+  type FormEvent,
+  type RefObject,
+  type UIEvent,
+} from 'react';
 import { type AttachmentRef, sanitizeAttachmentRefs } from '@briand/shared/attachments';
 import type { JobProgressStep, JobSteeringNote } from '@briand/shared/background-jobs';
 import { isRecord } from '@briand/shared/record-schema';
@@ -146,6 +156,8 @@ export function useChatTurn({ session, data, nav, attachments, bridgeRef }: UseC
   draftRef.current = draft;
   const draftFromDictationRef = useRef(false);
   const userScrolledRef = useRef(false);
+  // An explicit jump should stay at the newest text, even on later refreshes.
+  const followEnd = useRef(false);
   const focusedMessageIdRef = useRef(focusedMessageId);
   focusedMessageIdRef.current = focusedMessageId;
   const jobsRef = useRef(backgroundWork.jobs);
@@ -250,6 +262,8 @@ export function useChatTurn({ session, data, nav, attachments, bridgeRef }: UseC
     setLoadingChat,
     setError,
     onResetForSelection: () => {
+      followEnd.current = false;
+      setShowScroll(false);
       setFeedbackModal(null);
       setTurnSteps([]);
       setTurnSteerings([]);
@@ -286,20 +300,20 @@ export function useChatTurn({ session, data, nav, attachments, bridgeRef }: UseC
     mutations.setEditingDraft('');
   };
 
-  // Auto-scroll to bottom when messages or live turn activity grows unless the user scrolled away.
-  useEffect(() => {
-    if (messages.length && !userScrolledRef.current && !focusedMessageIdRef.current) {
-      messageEndRef.current?.scrollIntoView({ behavior: busy ? 'instant' : 'smooth' });
-    }
-  }, [messages, busy, conversationWork.length, finishedReplies.length]);
-
-  useEffect(() => {
-    const el = composerRef.current;
-    if (el) {
-      el.style.height = 'auto';
-      el.style.height = `${Math.min(el.scrollHeight, 180)}px`;
-    }
-  }, [draft]);
+  // Follow a new turn until the start of its reply reaches the top. Once
+  // the reader scrolls up, only an explicit jump or a new send resumes it.
+  useLayoutEffect(() => {
+    const viewport = messageEndRef.current?.parentElement;
+    if (!viewport?.clientHeight || !messages.length || userScrolledRef.current || focusedMessageIdRef.current) return;
+    const reply = viewport.querySelector<HTMLElement>('.messages > .message-assistant:last-child');
+    const bottom = viewport.scrollHeight - viewport.clientHeight;
+    const start =
+      reply && !followEnd.current
+        ? viewport.scrollTop + reply.getBoundingClientRect().top - viewport.getBoundingClientRect().top - 16
+        : bottom;
+    viewport.scrollTop = Math.min(start, bottom);
+    setShowScroll(bottom - viewport.scrollTop > 60);
+  }, [messages, busy, conversationWork.length, finishedReplies.length, workspaceView]);
 
   useEffect(() => () => controller.current?.abort(), []);
 
@@ -418,6 +432,7 @@ export function useChatTurn({ session, data, nav, attachments, bridgeRef }: UseC
     setTurnSteerings([]);
     setTurnStartedAt(Date.now());
     userScrolledRef.current = false;
+    followEnd.current = false;
     setMessages(previous => [
       ...previous.filter(
         message =>
@@ -604,8 +619,13 @@ export function useChatTurn({ session, data, nav, attachments, bridgeRef }: UseC
       void refreshData().catch(err => {
         if (browserData.getSnapshot().did === turnOwner) setAppError(err);
       });
-      if (isCurrentTurn() && conversationView.current.workspaceView === 'chat') {
-        composerRef.current?.focus();
+      if (
+        isCurrentTurn() &&
+        conversationView.current.workspaceView === 'chat' &&
+        document.activeElement === document.body &&
+        window.matchMedia('(pointer: fine)').matches
+      ) {
+        composerRef.current?.focus({ preventScroll: true });
       }
     }
   };
@@ -687,14 +707,20 @@ export function useChatTurn({ session, data, nav, attachments, bridgeRef }: UseC
 
   const handleChatScroll = useCallback((event: UIEvent<HTMLDivElement>) => {
     const el = event.currentTarget;
-    const away = el.scrollHeight - el.scrollTop - el.clientHeight > 120;
+    const away = el.scrollHeight - el.scrollTop - el.clientHeight > 60;
     userScrolledRef.current = away;
     setShowScroll(away);
   }, []);
 
   const scrollToBottom = useCallback(() => {
+    const viewport = messageEndRef.current?.parentElement;
+    if (!viewport) return;
     userScrolledRef.current = false;
-    messageEndRef.current?.scrollIntoView({ behavior: 'smooth' });
+    followEnd.current = true;
+    viewport.scrollTo({
+      top: viewport.scrollHeight,
+      behavior: window.matchMedia('(prefers-reduced-motion: reduce)').matches ? 'instant' : 'smooth',
+    });
   }, []);
 
   const appendSharedDraft = useCallback((text: string) => {

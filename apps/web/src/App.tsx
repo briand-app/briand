@@ -27,6 +27,7 @@ export default function App() {
         onNavigate={nav.navigate}
         busy={chat.busy}
         onNewChat={() => void chat.selectConversation(null)}
+        owner={session.dataReady ? session.browser.did : undefined}
         conversations={data.conversations}
         selectedId={chat.selected}
         chatVisible={nav.workspaceView === 'chat'}

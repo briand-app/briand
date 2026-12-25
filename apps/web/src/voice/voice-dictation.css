@@ -42,13 +42,15 @@
 }
 
 .voice-bar-track {
+  border-radius: 20px;
+  background: var(--accent-softer);
   display: flex;
   align-items: center;
   gap: 10px;
   flex: 1;
   min-width: 0;
   height: 36px;
-  padding: 0 4px;
+  padding: 0 12px;
 }
 
 .voice-rec-dot {
@@ -79,11 +81,12 @@
   max-width: 3px;
   height: 22px;
   border-radius: 2px;
-  background: var(--ink);
+  background: var(--accent);
   transform: scaleY(0.14);
   transition: transform 60ms linear;
 }
 
+.voice-bar-track .voice-timer { color: var(--accent-ink); }
 .voice-timer {
   flex-shrink: 0;
   font-family: var(--mono);
@@ -198,3 +201,14 @@
     height: 40px;
   }
 }
+
+.voice-pause-option {
+  display: inline-flex; gap: 8px; align-items: center; min-height: 36px; margin-inline: 5px;
+  font-size: 13px; font-weight: 550; color: var(--ink-2); cursor: pointer;
+}
+.voice-pause-option input { margin: 0; width: 17px; height: 17px; accent-color: var(--accent); }
+.voice-bar-recording .voice-action-confirm {
+  width: auto; gap: 5px; padding-inline: 12px; border-radius: 20px; font-size: 13px; font-weight: 650;
+}
+.voice-bar .voice-bar-track { min-width: 0; }
+.voice-waveform { overflow: hidden; }
