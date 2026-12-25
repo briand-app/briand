@@ -91,7 +91,7 @@ export function TaskControls({
             const form = new FormData(e.currentTarget);
             const changes: Record<string, unknown> = {};
             for (const key of ['title', 'description', 'state', 'priority'] as const) {
-              const raw = asText(form.get(key));
+              const raw = asText(form.get(key)).replace(/\r\n?/g, '\n');
               if (raw === initial[key].replace(/\r\n?/g, '\n')) continue;
               const value = key === 'description' && raw.trim() ? raw : raw.trim();
               if (value !== initial[key]) changes[key] = value || null;

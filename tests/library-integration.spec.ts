@@ -224,7 +224,7 @@ test.describe('half-hour change to daylight saving', () => {
   test.use({ timezoneId: 'Australia/Lord_Howe' });
   test('task changes skip untouched fields and reject a nonexistent local minute', async ({ page }) => {
     const mock = await workspace(page, 'tasks');
-    const data = { title: 'Pack', description: '   Keep indentation  ', state: 'todo' };
+    const data = { title: 'Pack', description: 'Line 1\n   Keep indentation  ', state: 'todo' };
     const patches: any[] = [];
     await page.route('**/api/background/records?*', r =>
       r.fulfill({
@@ -243,6 +243,13 @@ test.describe('half-hour change to daylight saving', () => {
     const edits = page.getByRole('button', { name: 'Edit task' });
     const save = page.getByRole('button', { name: 'Save task' });
     await edits.click();
+    // Exercise CRLF even on browsers that return LF from FormData.get().
+    await page.evaluate(() => {
+      document.addEventListener('formdata', event => {
+        const value = event.formData.get('description');
+        if (typeof value === 'string') event.formData.set('description', value.replace(/\r?\n/g, '\r\n'));
+      });
+    });
     const requests = () =>
       mock.requests.filter(r => r.path.endsWith('/access') || r.path.endsWith('/wallet/connect')).length;
     const baseline = requests();
@@ -257,8 +264,11 @@ test.describe('half-hour change to daylight saving', () => {
     await expect(page.getByText(/local time does not exist/)).toBeVisible();
     expect(patches).toEqual([]);
     await page.getByLabel('Local time').fill('02:45');
+    await page.getByLabel('Description').fill('Line 1\n   Edited line 2  ');
     await save.click();
-    await expect.poll(() => patches).toEqual([{ dueAt: '2026-10-03T15:45:00.000Z', dueOn: null }]);
+    await expect
+      .poll(() => patches)
+      .toEqual([{ dueAt: '2026-10-03T15:45:00.000Z', dueOn: null, description: 'Line 1\n   Edited line 2  ' }]);
   });
 });
 
