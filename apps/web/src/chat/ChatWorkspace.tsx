@@ -4,6 +4,8 @@ import { sanitizeAttachmentRefs } from '@briand/shared/attachments';
 import { BriandMark } from '../shared/BriandMark';
 import type { WorkspaceAppState } from '../shell/useWorkspaceApp';
 import { ChatComposer } from './ChatComposer';
+import { ChatHome } from './ChatHome';
+import { useHome } from './useHome';
 import { ChatMessageItem } from './ChatMessageItem';
 import { ChatTurnExtras } from './ChatTurnExtras';
 import { ChatStarters, ChatWelcome } from './ChatWelcome';
@@ -15,11 +17,25 @@ export function ChatWorkspace({ app }: { app: WorkspaceAppState }) {
   const { nav, session, chat } = app;
   const today = dayNumber(new Date());
   const starting = session.status?.connected && !chat.loadingChat && !chat.shownMessages.length;
+  const home = useHome(
+    app,
+    !!starting && nav.workspaceView === 'chat' && !chat.selected && !chat.citedConversationMissing,
+  );
+  const showHome =
+    home.owner &&
+    !chat.draft &&
+    !chat.busy &&
+    !app.attachments.draftAttachments.length &&
+    app.voice.voice.phase === 'idle';
   const hasMessageAttachments = chat.messages.some(message => sanitizeAttachmentRefs(message.attachments).length > 0);
 
   return (
     <div className="workspace" hidden={nav.workspaceView !== 'chat'}>
-      <div className={starting ? 'chat-column starting-chat' : 'chat-column'} onClick={chat.focusComposerFromPane}>
+      <div
+        className={starting ? 'chat-column starting-chat' : 'chat-column'}
+        data-personal={home.populated || undefined}
+        onClick={chat.focusComposerFromPane}
+      >
         <div
           className={`chat-scroll ${!chat.shownMessages.length ? 'chat-scroll-empty' : ''}`}
           onScroll={chat.handleChatScroll}
@@ -30,7 +46,7 @@ export function ChatWorkspace({ app }: { app: WorkspaceAppState }) {
               <p>Fetching your conversation…</p>
             </div>
           ) : !chat.shownMessages.length ? (
-            <ChatWelcome app={app} />
+            <ChatWelcome app={app} home={home} />
           ) : (
             <div className="messages">
               {chat.citedMessageMissing && (
@@ -62,7 +78,8 @@ export function ChatWorkspace({ app }: { app: WorkspaceAppState }) {
         </div>
 
         {session.status?.connected && <ChatComposer app={app} hasMessageAttachments={hasMessageAttachments} />}
-        {starting && <ChatStarters app={app} />}
+        {showHome && <ChatHome key={home.owner} app={app} home={home} />}
+        {starting && !home.options?.minimal && <ChatStarters app={app} />}
       </div>
 
       {nav.detailsOpen && (

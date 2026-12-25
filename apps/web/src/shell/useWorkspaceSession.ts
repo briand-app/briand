@@ -286,6 +286,7 @@ export function useWorkspaceSession({ invite, data, nav, bridgeRef }: UseWorkspa
     activeOwner.current = browser.did;
     if (previous === browser.did) return;
     if (previous) {
+      setUserProfile(null);
       if (!disconnectingRef.current || Boolean(browser.did)) {
         sessionFenceRef.current++;
       }
