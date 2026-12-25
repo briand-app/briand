@@ -1,12 +1,20 @@
 import { test, expect } from '@playwright/test';
 import { APPS_PROTOCOL_URI } from '@briand/shared/workspace-protocol';
-import { createBackgroundSseServer } from './background-api-mock';
+import {
+  createBackgroundSseServer,
+  deferred,
+  makeJob,
+  makeReceipt,
+  makeReview,
+  seedConversation,
+} from './background-api-mock';
 import {
   appModules,
   BILLS_PROTOCOL_URI,
   captureThemeScreenshots,
-  date,
   EVENTS_PROTOCOL_URI,
+  makePublishedApp,
+  makePublishedAppJob,
   mockWorkspace,
   navigation,
   STOCKS_PROTOCOL_URI,
@@ -21,15 +29,14 @@ test('a linked request shows only the verified requester and scope, then resumes
     if (route.request().method() === 'POST') granted = true;
     return route.fulfill({ json: { ready: true, modules: granted ? [STOCKS_PROTOCOL_URI] : [] } });
   });
-  const job = {
+  const job = makeJob({
     id: 'job-claude',
     kind: 'module.access',
     title: 'Read saved records',
     status: 'queued',
-    createdAt: date,
     origin: { channel: 'mcp', actorId: 'actor-claude' },
     result: { permissionRequest: { modules: [STOCKS_PROTOCOL_URI], access: 'read', connectorName: 'Claude' } },
-  };
+  });
   mock.jobs.push(job, { ...job, id: 'job-other', title: 'Unrelated request', status: 'waiting_permission' });
   await page.goto('/?view=activity&job=job-claude&module=ignored&connectorName=Untrusted');
   await expect(page.getByText('Working on your request…')).toBeVisible();
@@ -53,15 +60,16 @@ test('a linked request shows only the verified requester and scope, then resumes
 
 test('declining a linked write request cancels only that request without opening a wallet', async ({ page }) => {
   const mock = await mockWorkspace(page);
-  mock.jobs.push({
-    id: 'job-decline',
-    kind: 'capture.records',
-    title: 'Save records',
-    status: 'waiting_permission',
-    createdAt: date,
-    origin: { channel: 'mcp', actorId: 'actor-cursor' },
-    result: { permissionRequest: { modules: [STOCKS_PROTOCOL_URI], access: 'write', connectorName: 'Cursor' } },
-  });
+  mock.jobs.push(
+    makeJob({
+      id: 'job-decline',
+      kind: 'capture.records',
+      title: 'Save records',
+      status: 'waiting_permission',
+      origin: { channel: 'mcp', actorId: 'actor-cursor' },
+      result: { permissionRequest: { modules: [STOCKS_PROTOCOL_URI], access: 'write', connectorName: 'Cursor' } },
+    }),
+  );
   await page.goto('/?view=activity&job=job-decline');
   await expect(page.getByText('Cursor needs wallet permission to read and save Stock Watchlists.')).toBeVisible();
   await page.getByRole('button', { name: 'Cancel', exact: true }).click();
@@ -79,69 +87,46 @@ test('the Inbox asks only what you can answer there, once each, and its badge co
     granted: [APPS_PROTOCOL_URI, ...appModules.map(module => module.protocol)],
   });
   mock.jobs.push(
-    {
+    makeJob({
       id: 'job-share',
       kind: 'apps.build',
       status: 'waiting_review',
-      title: 'Build your app',
-      stage: 'waiting_review',
-      createdAt: date,
-      updatedAt: date,
       result: {
         question: 'To work, this app would share symbol from Stock Watchlists with quotes.example.com.',
         sharingApprovals: ['key-1'],
         sharing: [{ field: 'symbol', collection: 'Stock Watchlists', host: 'quotes.example.com' }],
       },
-    },
-    {
+    }),
+    makeJob({
       id: 'job-lapsed',
       kind: 'assistant.turn',
       status: 'waiting_permission',
-      title: 'Continue conversation',
-      stage: 'waiting_permission',
-      createdAt: date,
-      updatedAt: date,
       error: { code: 'NO_DELEGATED_SESSION', message: 'Renew your wallet access to continue this job.' },
-    },
-    {
+    }),
+    makeJob({
       id: 'job-saving',
       kind: 'assistant.turn',
       status: 'waiting_review',
-      title: 'Continue conversation',
-      stage: 'waiting_review',
-      createdAt: date,
-      updatedAt: date,
       error: { code: 'CAPTURE_REVIEW_REQUIRED', message: '1 records are waiting for your review.' },
       result: { reviewId: 'task-1', reviewIds: ['task-1'] },
-    },
-    {
+    }),
+    makeJob({
       id: 'job-broken',
       kind: 'assistant.turn',
       status: 'failed',
-      title: 'Continue conversation',
-      stage: 'failed',
-      createdAt: date,
-      updatedAt: date,
       error: { code: 'EXECUTION_FAILED', message: 'The model was unavailable.' },
-    },
+    }),
   );
-  mock.reviews.push({
-    schemaVersion: 1,
-    reviewId: 'task-1',
-    jobId: 'job-saving',
-    reason: 'Automatic saving is not enabled for this module version.',
-    status: 'pending',
-    createdAt: date,
-    updatedAt: date,
-    candidate: {
-      id: 'task-1',
+  mock.reviews.push(
+    makeReview({
+      reviewId: 'task-1',
+      jobId: 'job-saving',
       module: tasks.protocol,
       path: 'task',
       data: { title: 'Renew passport' },
-      confidence: 0.99,
       evidence: { source: 'site', sourceId: 'm1', excerpt: 'Remind me to renew my passport.' },
-    },
-  });
+    }),
+  );
   await page.goto('/?view=activity');
   await navigation(page);
   // Three things wait on you; the failure shows in Recent activity but cannot be cleared, so it is not counted.
@@ -188,23 +173,14 @@ test('primary navigation preserves the chat draft and shows decisions before com
 }, testInfo) => {
   const mock = await mockWorkspace(page);
   mock.jobs.push(
-    {
-      id: 'old',
-      kind: 'assistant.turn',
-      status: 'succeeded',
-      title: 'Weekend plan',
-      stage: 'completed',
-      createdAt: date,
-    },
-    {
+    makeJob({ id: 'old', kind: 'assistant.turn', title: 'Weekend plan' }),
+    makeJob({
       id: 'pending',
       kind: 'apps.build',
       status: 'waiting_review',
       title: 'Choose a calendar',
-      stage: 'waiting_review',
-      createdAt: date,
       result: { question: 'Which calendar should the app use?' },
-    },
+    }),
   );
   await page.goto('/');
   const message = page.getByRole('textbox', { name: 'Message Briand' });
@@ -234,50 +210,37 @@ test('upgraded inline save receipt coalesces reads, masks sensitive rows, suppor
   const { clients, send, close: closeSse } = await createBackgroundSseServer(page);
 
   const receiptsList: any[] = [
-    {
-      schemaVersion: 1,
+    makeReceipt({
       operationId: 'op-ev-1',
       jobId: 'turn-2',
       module: EVENTS_PROTOCOL_URI,
       path: 'event',
       recordId: 'rec-ev-1',
-      operation: 'create',
       after: { title: 'Opening Keynote', startsAt: '2026-12-17T10:00:00Z', location: 'Main Auditorium' },
-      createdAt: date,
-    },
-    {
-      schemaVersion: 1,
+    }),
+    makeReceipt({
       operationId: 'op-ev-2',
       jobId: 'turn-2',
       module: EVENTS_PROTOCOL_URI,
       path: 'event',
       recordId: 'rec-ev-2',
-      operation: 'create',
       after: { title: 'Speaker Dinner', startsAt: '2026-12-17T19:00:00Z', location: 'Harbor Bistro' },
-      createdAt: date,
-    },
-    {
-      schemaVersion: 1,
+    }),
+    makeReceipt({
       operationId: 'op-bill-1',
       jobId: 'turn-2',
       module: BILLS_PROTOCOL_URI,
       path: 'bill',
       recordId: 'rec-bill-1',
-      operation: 'create',
       after: { payee: 'SECRET-BANK-9999', amount: { amount: '9876', currency: 'USD' }, state: 'due' },
-      createdAt: date,
-    },
+    }),
   ];
   let receiptsFetches = 0;
   await page.route(
     url => url.pathname === '/api/background/receipts',
     route => {
       receiptsFetches += 1;
-      return route.fulfill({
-        status: 200,
-        contentType: 'application/json',
-        body: JSON.stringify({ receipts: receiptsList }),
-      });
+      return route.fulfill({ json: { receipts: receiptsList } });
     },
   );
 
@@ -296,36 +259,25 @@ test('upgraded inline save receipt coalesces reads, masks sensitive rows, suppor
         if (body?.kind === 'capture.undo') {
           const jobId = `job-undo-${undoSubmissions.length + 1}`;
           undoSubmissions.push({ operationId: body.input?.operationId, idempotencyKey: body.idempotencyKey, jobId });
-          const undoJob = {
+          const undoJob = makeJob({
             id: jobId,
             kind: 'capture.undo',
             status: 'running',
             title: 'Undo saved record',
             stage: 'undoing',
-            attempts: 1,
-            maxAttempts: 3,
-            createdAt: date,
-            updatedAt: date,
-            nextAttemptAt: date,
-          };
-          mock.jobs.unshift(undoJob);
-          return route.fulfill({
-            status: 202,
-            contentType: 'application/json',
-            body: JSON.stringify({ job: undoJob }),
           });
+          mock.jobs.unshift(undoJob);
+          return route.fulfill({ status: 202, json: { job: undoJob } });
         }
       }
       return route.fallback();
     },
   );
 
-  mock.records.conversation.push({ id: 'conv-receipts', title: 'Demo day schedule', createdAt: date, updatedAt: date });
-  mock.records.message.push(
+  seedConversation(mock.records, { id: 'conv-receipts', title: 'Demo day schedule' }, [
     // 1. Mixed Events + sensitive Bills + duplicate opId (must dedupe!) + duplicate status (must not inflate saved count!)
     {
       id: 'msg-mixed',
-      conversationId: 'conv-receipts',
       role: 'assistant',
       content: 'I saved your conference events and bill reminder.',
       savedModules: [EVENTS_PROTOCOL_URI, BILLS_PROTOCOL_URI],
@@ -341,14 +293,13 @@ test('upgraded inline save receipt coalesces reads, masks sensitive rows, suppor
     // 3. Latest Events save whose receipt arrives delayed over SSE
     {
       id: 'msg-latest',
-      conversationId: 'conv-receipts',
       role: 'assistant',
       content: 'Added the afterparty to your schedule.',
       savedModules: [EVENTS_PROTOCOL_URI],
       savedReceipts: [{ operationId: 'op-ev-3', module: EVENTS_PROTOCOL_URI, path: 'event', status: 'saved' }],
       createdAt: '2026-11-15T00:02:00Z',
     },
-  );
+  ]);
 
   try {
     await page.goto('/?conversation=conv-receipts');
@@ -375,17 +326,16 @@ test('upgraded inline save receipt coalesces reads, masks sensitive rows, suppor
     // Delayed receipt arrives over SSE receipts topic -> hydrates latest card live without interval polling!
     const latestCard = receiptCards.nth(1);
     await expect(latestCard).toContainText('Saved item in Events');
-    receiptsList.push({
-      schemaVersion: 1,
-      operationId: 'op-ev-3',
-      jobId: 'turn-3',
-      module: EVENTS_PROTOCOL_URI,
-      path: 'event',
-      recordId: 'rec-ev-3',
-      operation: 'create',
-      after: { title: 'Demo Afterparty', startsAt: '2026-12-17T21:30:00Z', location: 'Sky Lounge' },
-      createdAt: date,
-    });
+    receiptsList.push(
+      makeReceipt({
+        operationId: 'op-ev-3',
+        jobId: 'turn-3',
+        module: EVENTS_PROTOCOL_URI,
+        path: 'event',
+        recordId: 'rec-ev-3',
+        after: { title: 'Demo Afterparty', startsAt: '2026-12-17T21:30:00Z', location: 'Sky Lounge' },
+      }),
+    );
     send({ topic: 'receipts' });
     await expect(latestCard).toContainText('Demo Afterparty');
     await expect(latestCard).toContainText('Sky Lounge');
@@ -451,14 +401,10 @@ test('Undo preserves partial 202/503 admissions, awaits delayed update receipts 
   const { clients, send, close: closeSse } = await createBackgroundSseServer(page);
 
   // Delayed update receipt on initial load: clicking Undo must refresh/wait and request 'write' (NEVER 'delete').
-  let releaseInitialReceipts!: () => void;
-  const initialReceiptsHeld = new Promise<void>(resolve => {
-    releaseInitialReceipts = resolve;
-  });
+  const initialReceiptsHeld = deferred();
   let receiptsCall = 0;
   const receiptsPayload = [
-    {
-      schemaVersion: 1,
+    makeReceipt({
       operationId: 'op-upd-1',
       jobId: 'turn-u1',
       module: tasks.protocol,
@@ -467,10 +413,8 @@ test('Undo preserves partial 202/503 admissions, awaits delayed update receipts 
       operation: 'update',
       before: { title: 'Old Task', state: 'todo' },
       after: { title: 'Updated Task', state: 'in-progress' },
-      createdAt: date,
-    },
-    {
-      schemaVersion: 1,
+    }),
+    makeReceipt({
       operationId: 'op-upd-2',
       jobId: 'turn-u1',
       module: tasks.protocol,
@@ -479,19 +423,14 @@ test('Undo preserves partial 202/503 admissions, awaits delayed update receipts 
       operation: 'update',
       before: { title: 'Old Checklist', state: 'todo' },
       after: { title: 'Updated Checklist', state: 'done' },
-      createdAt: date,
-    },
+    }),
   ];
   await page.route(
     url => url.pathname === '/api/background/receipts',
     async route => {
       receiptsCall += 1;
-      if (receiptsCall === 1) await initialReceiptsHeld;
-      return route.fulfill({
-        status: 200,
-        contentType: 'application/json',
-        body: JSON.stringify({ receipts: receiptsPayload }),
-      });
+      if (receiptsCall === 1) await initialReceiptsHeld.promise;
+      return route.fulfill({ json: { receipts: receiptsPayload } });
     },
   );
 
@@ -515,35 +454,22 @@ test('Undo preserves partial 202/503 admissions, awaits delayed update receipts 
           undoReqs.push({ op, key: body.requestId });
           if (op === 'op-upd-2' && failSecondUndoOnce) {
             failSecondUndoOnce = false;
-            return route.fulfill({
-              status: 503,
-              contentType: 'application/json',
-              body: JSON.stringify({ error: 'Temporary 503' }),
-            });
+            return route.fulfill({ status: 503, json: { error: 'Temporary 503' } });
           }
-          const job = {
+          const job = makeJob({
             id: `job-undo-${undoReqs.length}`,
             kind: 'capture.undo',
             status: 'running',
             title: 'Undo saved record',
             stage: 'undoing',
-            attempts: 1,
-            maxAttempts: 3,
-            createdAt: date,
-            updatedAt: date,
-            nextAttemptAt: date,
-          };
+          });
           jobsById.set(job.id, job);
           mock.jobs.unshift(job);
-          return route.fulfill({ status: 202, contentType: 'application/json', body: JSON.stringify({ job }) });
+          return route.fulfill({ status: 202, json: { job } });
         }
       }
       if (route.request().method() === 'GET') {
-        return route.fulfill({
-          status: 200,
-          contentType: 'application/json',
-          body: JSON.stringify({ jobs: mock.jobs.slice(0, 50) }),
-        });
+        return route.fulfill({ json: { jobs: mock.jobs.slice(0, 50) } });
       }
       return route.fallback();
     },
@@ -553,24 +479,22 @@ test('Undo preserves partial 202/503 admissions, awaits delayed update receipts 
     route => {
       const id = new URL(route.request().url()).pathname.split('/').pop()!;
       const job = jobsById.get(id);
-      if (!job) return route.fulfill({ status: 404, json: { error: 'Not found' } });
-      return route.fulfill({ status: 200, contentType: 'application/json', body: JSON.stringify({ job }) });
+      return job ? route.fulfill({ json: { job } }) : route.fulfill({ status: 404, json: { error: 'Not found' } });
     },
   );
 
-  mock.records.conversation.push({ id: 'conv-undo-edge', title: 'Update schedule', createdAt: date, updatedAt: date });
-  mock.records.message.push({
-    id: 'msg-upd',
-    conversationId: 'conv-undo-edge',
-    role: 'assistant',
-    content: 'Updated two tasks.',
-    savedModules: [tasks.protocol],
-    savedReceipts: [
-      { operationId: 'op-upd-1', module: tasks.protocol, path: 'task', status: 'saved' },
-      { operationId: 'op-upd-2', module: tasks.protocol, path: 'task', status: 'saved' },
-    ],
-    createdAt: date,
-  });
+  seedConversation(mock.records, { id: 'conv-undo-edge', title: 'Update schedule' }, [
+    {
+      id: 'msg-upd',
+      role: 'assistant',
+      content: 'Updated two tasks.',
+      savedModules: [tasks.protocol],
+      savedReceipts: [
+        { operationId: 'op-upd-1', module: tasks.protocol, path: 'task', status: 'saved' },
+        { operationId: 'op-upd-2', module: tasks.protocol, path: 'task', status: 'saved' },
+      ],
+    },
+  ]);
 
   try {
     await page.goto('/?conversation=conv-undo-edge');
@@ -582,7 +506,7 @@ test('Undo preserves partial 202/503 admissions, awaits delayed update receipts 
     const undoClick = card.getByRole('button', { name: 'Undo', exact: true }).click();
     await page.waitForTimeout(80);
     expect(walletConnects).toHaveLength(0);
-    releaseInitialReceipts();
+    initialReceiptsHeld.resolve();
     await undoClick;
 
     await expect.poll(() => undoReqs.length).toBe(2);
@@ -626,18 +550,7 @@ test('Undo preserves partial 202/503 admissions, awaits delayed update receipts 
 
     // Push 55 unrelated jobs so /api/background/jobs (capped at 50) no longer includes job1 or job3!
     for (let i = 0; i < 55; i++) {
-      mock.jobs.unshift({
-        id: `job-noise-${i}`,
-        kind: 'assistant.turn',
-        status: 'succeeded',
-        title: `Turn ${i}`,
-        stage: 'completed',
-        attempts: 1,
-        maxAttempts: 3,
-        createdAt: date,
-        updatedAt: date,
-        nextAttemptAt: date,
-      });
+      mock.jobs.unshift(makeJob({ id: `job-noise-${i}`, kind: 'assistant.turn', title: `Turn ${i}` }));
     }
     send({ topic: 'jobs' });
     await page.waitForTimeout(150);
@@ -669,88 +582,52 @@ test('overlapping SSE receipt invalidation queues one trailing refresh, and dele
   const { clients, send, close: closeSse } = await createBackgroundSseServer(page);
 
   // Part A: Delay initial receipts read; emit SSE change mid-flight -> stale first response MUST trigger ONE trailing refresh!
-  let releaseFirstReceiptRead!: () => void;
-  const firstReceiptHeld = new Promise<void>(resolve => {
-    releaseFirstReceiptRead = resolve;
-  });
+  const firstReceiptHeld = deferred();
   let receiptsCalls = 0;
   let receiptsData: any[] = [];
   await page.route(
     url => url.pathname === '/api/background/receipts',
     async route => {
       receiptsCalls += 1;
-      const callNo = receiptsCalls;
-      if (callNo === 1) {
-        await firstReceiptHeld;
-        return route.fulfill({ status: 200, contentType: 'application/json', body: JSON.stringify({ receipts: [] }) });
+      if (receiptsCalls === 1) {
+        await firstReceiptHeld.promise;
+        return route.fulfill({ json: { receipts: [] } });
       }
-      return route.fulfill({
-        status: 200,
-        contentType: 'application/json',
-        body: JSON.stringify({ receipts: receiptsData }),
-      });
+      return route.fulfill({ json: { receipts: receiptsData } });
     },
   );
 
   // Part B: Published app in chat; leave chat -> delete app -> return to chat -> Share hidden; also test live SSE close while open!
   const publishedUrl = 'https://live-recheck.on.briand.app';
-  const liveApp: any = {
-    ...mock.app,
-    appId: 'app-recheck-1',
-    name: 'Live Recheck App',
-    status: 'published',
-    currentVersion: mock.versionId,
-    publishedVersion: mock.versionId,
-    publishedUrl,
-  };
+  const liveApp = makePublishedApp(mock.app, { appId: 'app-recheck-1', name: 'Live Recheck App', publishedUrl });
   let appsState: any[] = [liveApp];
   let appsCalls = 0;
   await page.route(
     url => url.pathname === '/api/background/apps',
     route => {
       appsCalls += 1;
-      return route.fulfill({
-        status: 200,
-        contentType: 'application/json',
-        body: JSON.stringify({ apps: appsState, suggestions: [] }),
-      });
+      return route.fulfill({ json: { apps: appsState, suggestions: [] } });
     },
   );
 
-  mock.jobs.push({
-    id: 'job-recheck-build',
-    kind: 'apps.build',
-    status: 'succeeded',
-    title: 'Build your app',
-    stage: 'completed',
-    attempts: 1,
-    maxAttempts: 3,
-    createdAt: date,
-    updatedAt: date,
-    nextAttemptAt: date,
-    result: { app: liveApp, versionId: mock.versionId, publicationRequested: true, publicationState: 'published' },
-    publicationJob: {
-      id: 'job-recheck-pub',
-      kind: 'apps.publish',
-      status: 'succeeded',
-      stage: 'published',
-      result: { app: liveApp, publication: { url: publishedUrl } },
-    },
-  });
-  mock.records.conversation.push(
-    { id: 'conv-stale-a', title: 'Stale test A', createdAt: date, updatedAt: date },
-    { id: 'conv-stale-b', title: 'Empty chat B', createdAt: date, updatedAt: date },
+  mock.jobs.push(
+    makePublishedAppJob(liveApp, {
+      buildId: 'job-recheck-build',
+      publishId: 'job-recheck-pub',
+      publishedUrl,
+    }),
   );
-  mock.records.message.push({
-    id: 'msg-stale-a',
-    conversationId: 'conv-stale-a',
-    role: 'assistant',
-    content: 'Saved your event and published the app.',
-    savedModules: [EVENTS_PROTOCOL_URI],
-    savedReceipts: [{ operationId: 'op-trail-1', module: EVENTS_PROTOCOL_URI, path: 'event', status: 'saved' }],
-    appBuildJobIds: ['job-recheck-build'],
-    createdAt: date,
-  });
+  seedConversation(mock.records, { id: 'conv-stale-a', title: 'Stale test A' }, [
+    {
+      id: 'msg-stale-a',
+      role: 'assistant',
+      content: 'Saved your event and published the app.',
+      savedModules: [EVENTS_PROTOCOL_URI],
+      savedReceipts: [{ operationId: 'op-trail-1', module: EVENTS_PROTOCOL_URI, path: 'event', status: 'saved' }],
+      appBuildJobIds: ['job-recheck-build'],
+    },
+  ]);
+  seedConversation(mock.records, { id: 'conv-stale-b', title: 'Empty chat B' }, []);
 
   try {
     await page.goto('/?conversation=conv-stale-a');
@@ -759,21 +636,18 @@ test('overlapping SSE receipt invalidation queues one trailing refresh, and dele
 
     // Emit SSE 'receipts' invalidation WHILE the first /receipts read is still in flight!
     receiptsData = [
-      {
-        schemaVersion: 1,
+      makeReceipt({
         operationId: 'op-trail-1',
         jobId: 'turn-trail',
         module: EVENTS_PROTOCOL_URI,
         path: 'event',
         recordId: 'rec-trail-1',
-        operation: 'create',
         after: { title: 'Trailing Refresh Event', startsAt: '2026-12-18T14:00:00Z', location: 'Room 204' },
-        createdAt: date,
-      },
+      }),
     ];
     send({ topic: 'receipts' });
     await page.waitForTimeout(60);
-    releaseFirstReceiptRead();
+    firstReceiptHeld.resolve();
 
     // Without ANY second SSE event, the single trailing refresh MUST hydrate the card automatically!
     await expect(page.locator('.inline-save-receipt-card')).toContainText('Trailing Refresh Event');
@@ -821,136 +695,102 @@ test('evicted running Undo shows Retry immediately without SSE, Share rejects 50
   // --- Part 1 (Finding H): Evict running undo with 55 newer jobs -> exact-ID fetch fails -> Retry appears with ZERO subsequent SSE ---
   let undoStatus: 'running' | 'failed' = 'running';
   let holdExactLookup = true;
-  let releaseExactLookup!: () => void;
-  const exactLookupGate = new Promise<void>(resolve => {
-    releaseExactLookup = resolve;
-  });
-  let undoJobId = 'job-undo-evict-h';
+  const exactLookupGate = deferred();
+  const undoJobId = 'job-undo-evict-h';
   let recentJobs: any[] = [];
 
   await page.route(
     url => url.pathname === '/api/background/jobs',
     route => {
       if (route.request().method() === 'POST') {
-        const undoJob = {
+        const undoJob = makeJob({
           id: undoJobId,
           kind: 'workspace.undo',
           status: 'running',
-          stage: 'running',
           title: 'Undo saved item',
-          attempts: 1,
-          maxAttempts: 3,
           createdAt: '2026-12-16T00:01:00Z',
           updatedAt: '2026-12-16T00:01:00Z',
           nextAttemptAt: '2026-12-16T00:01:00Z',
-        };
+        });
         // Evict undoJob immediately behind 55 newer jobs on the next list read
-        recentJobs = Array.from({ length: 55 }, (_, i) => ({
-          id: `job-newer-${i}`,
-          kind: 'assistant.turn',
-          status: 'succeeded',
-          stage: 'completed',
-          title: `Newer ${i}`,
-          attempts: 1,
-          maxAttempts: 3,
-          createdAt: '2026-12-16T00:02:00Z',
-          updatedAt: '2026-12-16T00:02:00Z',
-          nextAttemptAt: '2026-12-16T00:02:00Z',
-        }));
-        return route.fulfill({ status: 202, contentType: 'application/json', body: JSON.stringify({ job: undoJob }) });
+        recentJobs = Array.from({ length: 55 }, (_, i) =>
+          makeJob({
+            id: `job-newer-${i}`,
+            kind: 'assistant.turn',
+            title: `Newer ${i}`,
+            createdAt: '2026-12-16T00:02:00Z',
+            updatedAt: '2026-12-16T00:02:00Z',
+            nextAttemptAt: '2026-12-16T00:02:00Z',
+          }),
+        );
+        return route.fulfill({ status: 202, json: { job: undoJob } });
       }
-      return route.fulfill({
-        status: 200,
-        contentType: 'application/json',
-        body: JSON.stringify({ jobs: recentJobs }),
-      });
+      return route.fulfill({ json: { jobs: recentJobs } });
     },
   );
   await page.route(`**/api/background/jobs/${undoJobId}`, async route => {
     if (holdExactLookup) {
       holdExactLookup = false;
-      await exactLookupGate;
+      await exactLookupGate.promise;
     }
     return route.fulfill({
-      status: 200,
-      contentType: 'application/json',
-      body: JSON.stringify({
-        job: {
+      json: {
+        job: makeJob({
           id: undoJobId,
           kind: 'workspace.undo',
           status: undoStatus,
-          stage: undoStatus === 'failed' ? 'failed' : 'running',
           title: 'Undo saved item',
-          attempts: 1,
-          maxAttempts: 3,
           createdAt: '2026-12-16T00:01:00Z',
           updatedAt: '2026-12-16T00:05:00Z',
           nextAttemptAt: '2026-12-16T00:01:00Z',
           ...(undoStatus === 'failed'
             ? { error: { code: 'UNDO_FAILED', message: 'DWN temporarily rejected undo.' } }
             : {}),
-        },
-      }),
+        }),
+      },
     });
   });
 
   // --- Part 2 (Findings I1, I2, J): Receipts resubscription gap + 503 Share + unpublished Open app + appContext running build ---
   let receiptsCalls = 0;
   let holdFirstReceipts = true;
-  let releaseFirstReceipts!: () => void;
-  const firstReceiptsGate = new Promise<void>(resolve => {
-    releaseFirstReceipts = resolve;
-  });
-  let receiptsPayload: any[] = [
-    {
+  const firstReceiptsGate = deferred();
+  const receiptsPayload: any[] = [
+    makeReceipt({
       id: 'rec-h-1',
       operationId: 'op-h-undo',
       jobId: 'turn-h',
       module: EVENTS_PROTOCOL_URI,
       path: 'event',
       recordId: 'r-h-1',
-      operation: 'create',
       after: { title: 'Initial Title', startsAt: '2026-12-19T09:00:00Z' },
-      createdAt: date,
-    },
+    }),
   ];
   await page.route(
     url => url.pathname === '/api/background/receipts',
     async route => {
       receiptsCalls += 1;
-      const callNum = receiptsCalls;
-      if (callNum === 1 && holdFirstReceipts) {
+      if (receiptsCalls === 1 && holdFirstReceipts) {
         holdFirstReceipts = false;
-        await firstReceiptsGate;
-        return route.fulfill({ status: 200, contentType: 'application/json', body: JSON.stringify({ receipts: [] }) });
+        await firstReceiptsGate.promise;
+        return route.fulfill({ json: { receipts: [] } });
       }
-      return route.fulfill({
-        status: 200,
-        contentType: 'application/json',
-        body: JSON.stringify({ receipts: receiptsPayload }),
-      });
+      return route.fulfill({ json: { receipts: receiptsPayload } });
     },
   );
 
-  const livePublishedApp = {
-    ...mock.app,
+  const livePublishedApp = makePublishedApp(mock.app, {
     appId: 'app-recheck-share',
     name: 'Recheck Share App',
-    status: 'published',
-    currentVersion: 'v-recheck-1',
-    publishedVersion: 'v-recheck-1',
+    versionId: 'v-recheck-1',
     publishedUrl: 'https://recheck-share.on.briand.app',
-  };
+  });
   let appsRouteMode: 'published' | '503' | 'unpublished' | 'deleted' = 'published';
   await page.route(
     url => url.pathname === '/api/background/apps',
     route => {
       if (appsRouteMode === '503') {
-        return route.fulfill({
-          status: 503,
-          contentType: 'application/json',
-          body: JSON.stringify({ error: 'Apps backend temporarily unavailable' }),
-        });
+        return route.fulfill({ status: 503, json: { error: 'Apps backend temporarily unavailable' } });
       }
       const apps =
         appsRouteMode === 'published'
@@ -958,72 +798,31 @@ test('evicted running Undo shows Retry immediately without SSE, Share rejects 50
           : appsRouteMode === 'unpublished'
             ? [{ ...livePublishedApp, status: 'preview', publishedVersion: undefined, publishedUrl: undefined }]
             : [];
-      return route.fulfill({
-        status: 200,
-        contentType: 'application/json',
-        body: JSON.stringify({ apps, suggestions: [], accessRequired: false }),
-      });
+      return route.fulfill({ json: { apps, suggestions: [], accessRequired: false } });
     },
   );
 
-  const publishedJob = {
-    id: 'job-build-recheck-share',
-    kind: 'apps.build',
-    status: 'succeeded',
-    stage: 'completed',
-    title: 'Build Recheck Share App',
-    attempts: 1,
-    maxAttempts: 3,
-    createdAt: date,
-    updatedAt: date,
-    nextAttemptAt: date,
-    result: {
-      app: livePublishedApp,
-      versionId: 'v-recheck-1',
-      publicationRequested: true,
-      publicationState: 'published',
-    },
-    publicationJob: {
-      id: 'job-pub-recheck-share',
-      kind: 'apps.publish',
-      status: 'succeeded',
-      stage: 'completed',
-      title: 'Publish Recheck Share App',
-      attempts: 1,
-      maxAttempts: 3,
-      createdAt: date,
-      updatedAt: date,
-      nextAttemptAt: date,
-      appContext: { buildJobId: 'job-build-recheck-share' },
-      result: {
-        app: livePublishedApp,
-        publication: { url: 'https://recheck-share.on.briand.app', deploymentId: 'dep-1', publishedAt: date },
-      },
-    },
-  };
-  const activeContextBuild = {
+  const publishedJob = makePublishedAppJob(livePublishedApp, {
+    buildId: 'job-build-recheck-share',
+    publishId: 'job-pub-recheck-share',
+    versionId: 'v-recheck-1',
+    publishedUrl: 'https://recheck-share.on.briand.app',
+    buildTitle: 'Build Recheck Share App',
+    publishTitle: 'Publish Recheck Share App',
+  });
+  const activeContextBuild = makeJob({
     id: 'job-build-appctx-running',
     kind: 'apps.build',
     status: 'running',
     stage: 'writing_app',
     title: 'Build From Message Context',
-    attempts: 1,
-    maxAttempts: 3,
-    createdAt: date,
-    updatedAt: date,
-    nextAttemptAt: date,
     appContext: { messageId: 'msg-recheck-main', conversationId: 'conv-recheck-a' },
-  };
+  });
   recentJobs = [publishedJob, activeContextBuild];
 
-  mock.records.conversation.push(
-    { id: 'conv-recheck-a', title: 'Recheck Chat A', createdAt: date, updatedAt: date },
-    { id: 'conv-recheck-b', title: 'Recheck Chat B', createdAt: date, updatedAt: date },
-  );
-  mock.records.message.push(
+  seedConversation(mock.records, { id: 'conv-recheck-a', title: 'Recheck Chat A' }, [
     {
       id: 'msg-recheck-main',
-      conversationId: 'conv-recheck-a',
       role: 'assistant',
       content: 'Saved event with running context build.',
       savedModules: [EVENTS_PROTOCOL_URI],
@@ -1032,20 +831,20 @@ test('evicted running Undo shows Retry immediately without SSE, Share rejects 50
     },
     {
       id: 'msg-recheck-share',
-      conversationId: 'conv-recheck-a',
       role: 'assistant',
       content: 'Published app card.',
       appBuildJobIds: ['job-build-recheck-share'],
       createdAt: '2026-11-16T00:02:00Z',
     },
+  ]);
+  seedConversation(mock.records, { id: 'conv-recheck-b', title: 'Recheck Chat B' }, [
     {
       id: 'msg-recheck-b',
-      conversationId: 'conv-recheck-b',
       role: 'assistant',
       content: 'Quiet chat B.',
       createdAt: '2026-11-16T00:03:00Z',
     },
-  );
+  ]);
 
   try {
     // 1. Finding I2: Hold initial /receipts read, leave chat A -> update receipt -> return BEFORE first read finishes -> must issue 2nd GET and hydrate!
@@ -1058,7 +857,7 @@ test('evicted running Undo shows Retry immediately without SSE, Share rejects 50
     await navigation(page);
     await page.getByRole('button', { name: 'Recheck Chat A', exact: true }).click();
     await expect(page.getByText('Saved event with running context build.')).toBeVisible();
-    releaseFirstReceipts();
+    firstReceiptsGate.resolve();
 
     await expect.poll(() => receiptsCalls).toBe(2);
     const receiptCard = page.locator('.inline-save-receipt-card');
@@ -1100,7 +899,7 @@ test('evicted running Undo shows Retry immediately without SSE, Share rejects 50
     await receiptCard.getByRole('button', { name: 'Undo', exact: true }).click();
     await expect(receiptCard).toContainText('Undoing…');
     undoStatus = 'failed';
-    releaseExactLookup();
+    exactLookupGate.resolve();
     await expect(receiptCard.getByRole('button', { name: 'Retry remaining undo', exact: true })).toBeVisible();
     await expect(receiptCard).toContainText('DWN temporarily rejected undo.');
   } finally {

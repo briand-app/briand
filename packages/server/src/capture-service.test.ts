@@ -15,10 +15,43 @@ import type {
   BackgroundDataResult,
 } from '@briand/shared/background-data';
 import { CANONICAL_STOCKS_PROTOCOL_URI } from './test-support/background-dwn-harness.js';
-import { createWorkspaceTestEnv, until } from './test-support/background-workspace-harness.js';
+import {
+  allowAllSafety,
+  createWorkspaceTestEnv,
+  until,
+  type WorkspaceTestEnvOptions,
+} from './test-support/background-workspace-harness.js';
 
 const PRIVATE_HOLDINGS_URI = 'https://private.example/modules/holdings/v1';
 const PRIVATE_HOLDING_SCHEMA_URI = `${PRIVATE_HOLDINGS_URI}/schemas/holding`;
+
+async function createPrivateHoldingsEnv(
+  prefix: string,
+  capture?: ModuleCaptureHints,
+  extraOptions: Omit<WorkspaceTestEnvOptions, 'prefix' | 'resolveBundle'> = {},
+) {
+  const imported = createPrivateHoldingsBundle(capture);
+  const env = await createWorkspaceTestEnv({
+    prefix,
+    ...extraOptions,
+    resolveBundle: async (module, f) =>
+      module === PRIVATE_HOLDINGS_URI
+        ? imported
+        : (internalWorkspaceBundle(module) ??
+          (module === f.stockBundle.definition.module ? f.stockBundle : undefined) ??
+          findModule(module)?.bundle),
+  });
+  await env.f.approveModule(imported, 'delete');
+  await env.workspace.capture.upsertModule(
+    env.owner,
+    BRIAND_PROTOCOL_URI,
+    'catalog',
+    'private-stock-fixture',
+    { key: 'private-stock-fixture', value: imported, updatedAt: new Date().toISOString() },
+    `import-${prefix}`,
+  );
+  return { env, imported };
+}
 
 function createPrivateHoldingsBundle(capture?: ModuleCaptureHints): ProtocolBundle {
   return {
@@ -70,20 +103,11 @@ test('structured model output is read despite words after it or a dropped final 
   }
 });
 test('routine capture saves under consent, deduplicates across channels, and requires review for sensitive changes and edited drafts', async () => {
-  const imported = createPrivateHoldingsBundle({
-    identityFields: { holding: ['symbol'] },
-    sensitiveFields: ['shares', 'averageCost'],
-  });
-  const env = await createWorkspaceTestEnv({
-    prefix: 'capture',
-    secret: 'test-capture-encryption-key-at-least-32-bytes',
-    resolveBundle: async (module, f) =>
-      module === PRIVATE_HOLDINGS_URI
-        ? imported
-        : (internalWorkspaceBundle(module) ??
-          (module === f.stockBundle.definition.module ? f.stockBundle : undefined) ??
-          findModule(module)?.bundle),
-  });
+  const { env, imported } = await createPrivateHoldingsEnv(
+    'capture',
+    { identityFields: { holding: ['symbol'] }, sensitiveFields: ['shares', 'averageCost'] },
+    { secret: 'test-capture-encryption-key-at-least-32-bytes' },
+  );
   const { f, ledger, runner, workspace } = env;
   const dwn = env.dwn!;
   const capture = workspace.capture;
@@ -106,19 +130,6 @@ test('routine capture saves under consent, deduplicates across channels, and req
   };
   try {
     // Exercise the private import path, including issuer-defined matching and review hints.
-    await f.approveModule(imported, 'delete');
-    await capture.upsertModule(
-      f.owner.did.uri,
-      BRIAND_PROTOCOL_URI,
-      'catalog',
-      'private-stock-fixture',
-      {
-        key: 'private-stock-fixture',
-        value: imported,
-        updatedAt: new Date().toISOString(),
-      },
-      'import-private-stocks',
-    );
     assert.equal(
       (await capture.directory(f.owner.did.uri)).find(
         module => module.bundle.definition.module === PRIVATE_HOLDINGS_URI,
@@ -366,32 +377,10 @@ test('a newly recognized module opens review and can opt into routine saving whi
 });
 
 test('a request with several records waits once, so the owner can review them together', async () => {
-  const imported = createPrivateHoldingsBundle({ sensitiveFields: ['shares'] });
-  const env = await createWorkspaceTestEnv({
-    prefix: 'batch',
-    resolveBundle: async (module, f) =>
-      module === PRIVATE_HOLDINGS_URI
-        ? imported
-        : (internalWorkspaceBundle(module) ??
-          (module === f.stockBundle.definition.module ? f.stockBundle : undefined) ??
-          findModule(module)?.bundle),
-  });
-  const { f, owner, ledger, runner, workspace } = env;
+  const { env } = await createPrivateHoldingsEnv('batch', { sensitiveFields: ['shares'] });
+  const { owner, ledger, runner, workspace } = env;
   const capture = workspace.capture;
   try {
-    await f.approveModule(imported, 'delete');
-    await capture.upsertModule(
-      owner,
-      BRIAND_PROTOCOL_URI,
-      'catalog',
-      'private-stock-fixture',
-      {
-        key: 'private-stock-fixture',
-        value: imported,
-        updatedAt: new Date().toISOString(),
-      },
-      'import-private-stocks',
-    );
     runner.start();
     const text = 'I own 3 shares of EXA, 5 of EXB and 7 of EXC.';
     const holdings = [
@@ -457,35 +446,31 @@ test('saving a request’s records survives one decision failing, and a request 
     writing = 0,
     mostAtOnce = 0,
     reads = 0;
-  const imported = createPrivateHoldingsBundle({ sensitiveFields: ['shares'] });
-  const env = await createWorkspaceTestEnv({
-    prefix: 'decide',
-    workspace: { decidedGraceMs: 0 },
-    resolveBundle: async (module, f) =>
-      module === PRIVATE_HOLDINGS_URI
-        ? imported
-        : (internalWorkspaceBundle(module) ??
-          (module === f.stockBundle.definition.module ? f.stockBundle : undefined) ??
-          findModule(module)?.bundle),
-    executeBackgroundData: async (_owner, op, options, fallback) => {
-      const review = 'path' in op && op.path === 'review';
-      if (review && op.operation === 'query') reads++;
-      if (!review || op.operation !== 'commit') return fallback(op, options);
-      if (failReviewWrites-- > 0)
-        throw Object.assign(new Error('Briand’s worker for your account did not answer in time. Try again.'), {
-          status: 504,
-          code: 'WORKER_TIMEOUT',
-        });
-      mostAtOnce = Math.max(mostAtOnce, ++writing);
-      try {
-        await new Promise(resolve => setTimeout(resolve, 25));
-        return await fallback(op, options);
-      } finally {
-        writing--;
-      }
+  const { env } = await createPrivateHoldingsEnv(
+    'decide',
+    { sensitiveFields: ['shares'] },
+    {
+      workspace: { decidedGraceMs: 0 },
+      executeBackgroundData: async (_owner, op, options, fallback) => {
+        const review = 'path' in op && op.path === 'review';
+        if (review && op.operation === 'query') reads++;
+        if (!review || op.operation !== 'commit') return fallback(op, options);
+        if (failReviewWrites-- > 0)
+          throw Object.assign(new Error('Briand’s worker for your account did not answer in time. Try again.'), {
+            status: 504,
+            code: 'WORKER_TIMEOUT',
+          });
+        mostAtOnce = Math.max(mostAtOnce, ++writing);
+        try {
+          await new Promise(resolve => setTimeout(resolve, 25));
+          return await fallback(op, options);
+        } finally {
+          writing--;
+        }
+      },
     },
-  });
-  const { f, owner, ledger, workspace } = env;
+  );
+  const { owner, ledger, workspace } = env;
   const capture = workspace.capture;
   const holdings = (prefix: string) =>
     ['A', 'B', 'C', 'D', 'E'].map((letter, index) => ({
@@ -500,19 +485,6 @@ test('saving a request’s records survives one decision failing, and a request 
   const saved = async () =>
     (await capture.records(owner, PRIVATE_HOLDINGS_URI, 'holding')).map(record => String(record.data.symbol)).sort();
   try {
-    await f.approveModule(imported, 'delete');
-    await capture.upsertModule(
-      owner,
-      BRIAND_PROTOCOL_URI,
-      'catalog',
-      'private-stock-fixture',
-      {
-        key: 'private-stock-fixture',
-        value: imported,
-        updatedAt: new Date().toISOString(),
-      },
-      'import-private-stocks',
-    );
     workspace.start();
     const job = workspace.submit(
       owner,
@@ -935,160 +907,92 @@ test('isExplicitUpdateRequest recognizes explicit record update intents and igno
 });
 
 test('CaptureService batches multi-record safety checks into 1 call, honors preVetted, and persists before diffs and validationIssues on reviews', async () => {
-  const imported = createPrivateHoldingsBundle({
+  const { env } = await createPrivateHoldingsEnv('batch-safety', {
     identityFields: { holding: ['symbol'] },
     sensitiveFields: ['shares'],
   });
-  const env = await createWorkspaceTestEnv({
-    prefix: 'batch-safety',
-    resolveBundle: async (module, f) =>
-      module === PRIVATE_HOLDINGS_URI
-        ? imported
-        : (internalWorkspaceBundle(module) ??
-          (module === f.stockBundle.definition.module ? f.stockBundle : undefined) ??
-          findModule(module)?.bundle),
-  });
-  const { f, owner, ledger, runner } = env;
+  const { owner, ledger, runner } = env;
   const dwn = env.dwn!;
   const safetyCalls: Array<{ stage: string; content: unknown }> = [];
-  const safety = {
-    check: async (req: { stage: string; content: unknown }) => {
-      safetyCalls.push({ stage: req.stage, content: req.content });
-      return {
-        allowed: true,
-        categories: [],
-        usage: { promptTokens: 1, completionTokens: 1, totalTokens: 2 },
-        model: 'guard',
-        version: 'test',
-        durationMs: 1,
-      };
-    },
-  };
   const capture = new CaptureService({
     data: async (_owner, op, context) => dwn.execute(op, context?.assertActive),
-    safety: safety as never,
+    safety: allowAllSafety(check => safetyCalls.push(check)) as never,
   });
   let preVettedFlag = false;
   runner.register('capture.records', (input, context) =>
     capture.run(input, context, { directRequest: true, preVetted: preVettedFlag }),
   );
-  try {
-    await f.approveModule(imported, 'delete');
-    await capture.upsertModule(
-      owner,
-      BRIAND_PROTOCOL_URI,
-      'catalog',
-      'private-stock-fixture',
-      {
-        key: 'private-stock-fixture',
-        value: imported,
-        updatedAt: new Date().toISOString(),
-      },
-      'import-batch-safety',
-    );
-    runner.start();
-
-    // 1. Five routine records save in one pass using ONE batched safety check (not 5).
-    const fiveJob = ledger.enqueue({
+  const enqueueAndWait = async (
+    key: string,
+    text: string,
+    candidates: Record<string, unknown>[],
+    targetStatus: 'succeeded' | 'waiting_review' = 'succeeded',
+  ) => {
+    const job = ledger.enqueue({
       ownerDid: owner,
       kind: 'capture.records',
-      title: 'Batch 5 stocks',
-      idempotencyKey: 'batch-five-stocks',
+      title: key,
+      idempotencyKey: key,
       input: {
         source: 'site',
-        sourceId: 'batch-five',
-        text: 'Watch AAA, BBB, CCC, DDD, EEE.',
-        candidates: ['AAA', 'BBB', 'CCC', 'DDD', 'EEE'].map(symbol => ({
-          module: PRIVATE_HOLDINGS_URI,
-          path: 'holding',
-          data: { symbol, status: 'watching' },
-          excerpt: 'Watch AAA, BBB, CCC, DDD, EEE.',
-          confidence: 0.99,
-        })),
+        sourceId: key,
+        text,
+        candidates: candidates.map(c => ({ excerpt: text, confidence: 0.99, ...c })),
       },
     });
     runner.tick();
-    await until(() => ['succeeded', 'failed'].includes(ledger.get(owner, fiveJob.id).status));
-    assert.equal(ledger.get(owner, fiveJob.id).status, 'succeeded', ledger.get(owner, fiveJob.id).error?.message);
+    await until(() => [targetStatus, 'failed'].includes(ledger.get(owner, job.id).status));
+    assert.equal(ledger.get(owner, job.id).status, targetStatus, ledger.get(owner, job.id).error?.message);
+    return job;
+  };
+  try {
+    runner.start();
+
+    // 1. Five routine records save in one pass using ONE batched safety check (not 5).
+    await enqueueAndWait(
+      'batch-five-stocks',
+      'Watch AAA, BBB, CCC, DDD, EEE.',
+      ['AAA', 'BBB', 'CCC', 'DDD', 'EEE'].map(symbol => ({
+        module: PRIVATE_HOLDINGS_URI,
+        path: 'holding',
+        data: { symbol, status: 'watching' },
+      })),
+    );
     assert.equal(safetyCalls.length, 1, '5 records should share 1 batched safety check');
 
     // 2. preVetted: true skips duplicate safety checks.
     safetyCalls.length = 0;
     preVettedFlag = true;
-    const preJob = ledger.enqueue({
-      ownerDid: owner,
-      kind: 'capture.records',
-      title: 'Pre-vetted stocks',
-      idempotencyKey: 'prevetted-stocks',
-      input: {
-        source: 'site',
-        sourceId: 'prevetted-1',
-        text: 'Watch FFF, GGG.',
-        candidates: ['FFF', 'GGG'].map(symbol => ({
-          module: PRIVATE_HOLDINGS_URI,
-          path: 'holding',
-          data: { symbol, status: 'watching' },
-          excerpt: 'Watch FFF, GGG.',
-          confidence: 0.99,
-        })),
-      },
-    });
-    runner.tick();
-    await until(() => ['succeeded', 'failed'].includes(ledger.get(owner, preJob.id).status));
-    assert.equal(ledger.get(owner, preJob.id).status, 'succeeded');
+    await enqueueAndWait(
+      'prevetted-stocks',
+      'Watch FFF, GGG.',
+      ['FFF', 'GGG'].map(symbol => ({
+        module: PRIVATE_HOLDINGS_URI,
+        path: 'holding',
+        data: { symbol, status: 'watching' },
+      })),
+    );
     assert.equal(safetyCalls.length, 0, 'preVetted tool call skips duplicate safety check');
 
     // 3. Sensitive update review persists `before` so the UI can show a before → after diff.
     preVettedFlag = false;
-    const updJob = ledger.enqueue({
-      ownerDid: owner,
-      kind: 'capture.records',
-      title: 'Sensitive holding update',
-      idempotencyKey: 'sensitive-upd-before',
-      input: {
-        source: 'site',
-        sourceId: 'sensitive-upd-1',
-        text: 'I now own 10 shares of AAA.',
-        candidates: [
-          {
-            module: PRIVATE_HOLDINGS_URI,
-            path: 'holding',
-            data: { symbol: 'AAA', status: 'holding', shares: 10 },
-            excerpt: 'I now own 10 shares of AAA.',
-            confidence: 0.99,
-          },
-        ],
-      },
-    });
-    runner.tick();
-    await until(() => ledger.get(owner, updJob.id).status === 'waiting_review');
+    const updJob = await enqueueAndWait(
+      'sensitive-upd-before',
+      'I now own 10 shares of AAA.',
+      [{ module: PRIVATE_HOLDINGS_URI, path: 'holding', data: { symbol: 'AAA', status: 'holding', shares: 10 } }],
+      'waiting_review',
+    );
     const updReview = (await capture.reviews(owner)).find(r => r.jobId === updJob.id)!;
     assert.deepEqual(updReview.before, { symbol: 'AAA', status: 'watching' });
     assert.equal(updReview.candidate.data.shares, 10);
 
     // 4. Schema-invalid candidate persists structured validationIssues on CaptureReview.
-    const invalidJob = ledger.enqueue({
-      ownerDid: owner,
-      kind: 'capture.records',
-      title: 'Invalid holding',
-      idempotencyKey: 'invalid-holding-issues',
-      input: {
-        source: 'site',
-        sourceId: 'invalid-1',
-        text: 'Save bad holding.',
-        candidates: [
-          {
-            module: PRIVATE_HOLDINGS_URI,
-            path: 'holding',
-            data: { symbol: 'ZZZ', status: 'invalid-enum-value' },
-            excerpt: 'Save bad holding.',
-            confidence: 0.99,
-          },
-        ],
-      },
-    });
-    runner.tick();
-    await until(() => ledger.get(owner, invalidJob.id).status === 'waiting_review');
+    const invalidJob = await enqueueAndWait(
+      'invalid-holding-issues',
+      'Save bad holding.',
+      [{ module: PRIVATE_HOLDINGS_URI, path: 'holding', data: { symbol: 'ZZZ', status: 'invalid-enum-value' } }],
+      'waiting_review',
+    );
     const badReview = (await capture.reviews(owner)).find(r => r.jobId === invalidJob.id)!;
     assert.ok(
       Array.isArray(badReview.validationIssues) && badReview.validationIssues.length >= 1,
@@ -1097,44 +1001,42 @@ test('CaptureService batches multi-record safety checks into 1 call, honors preV
 
     // 5. precheckBatchSafety skips review-required/uncertain candidates, and pending child reviews preserve requireReview.
     safetyCalls.length = 0;
-    const enqueueWait = async (key: string, text: string, cands: Record<string, unknown>[]) => {
-      const input = {
-        source: 'site',
-        sourceId: key,
-        text,
-        candidates: cands.map(x => ({ excerpt: text, confidence: 0.99, ...x })),
-      };
-      const j = ledger.enqueue({ ownerDid: owner, kind: 'capture.records', title: key, idempotencyKey: key, input });
-      runner.tick();
-      await until(() => ledger.get(owner, j.id).status === 'waiting_review');
-      return j;
-    };
-    await enqueueWait('p2-skip', 'Save blurry holdings.', [
-      {
-        module: PRIVATE_HOLDINGS_URI,
-        path: 'holding',
-        data: { symbol: 'B1', status: 'watching' },
-        requireReview: true,
-      },
-      {
-        module: PRIVATE_HOLDINGS_URI,
-        path: 'holding',
-        data: { symbol: 'B2', status: 'watching' },
-        uncertainFields: [{ field: 'symbol', reason: 'blurry' }],
-      },
-    ]);
+    await enqueueAndWait(
+      'p2-skip',
+      'Save blurry holdings.',
+      [
+        {
+          module: PRIVATE_HOLDINGS_URI,
+          path: 'holding',
+          data: { symbol: 'B1', status: 'watching' },
+          requireReview: true,
+        },
+        {
+          module: PRIVATE_HOLDINGS_URI,
+          path: 'holding',
+          data: { symbol: 'B2', status: 'watching' },
+          uncertainFields: [{ field: 'symbol', reason: 'blurry' }],
+        },
+      ],
+      'waiting_review',
+    );
     assert.equal(safetyCalls.length, 0);
     const W = CANONICAL_STOCKS_PROTOCOL_URI;
-    const jChild = await enqueueWait('p2-child', 'Create Growth watchlist with NVDA.', [
-      { key: 'wl', module: W, path: 'watchlist', data: { name: 'Growth' }, requireReview: true },
-      {
-        parentKey: 'wl',
-        module: W,
-        path: 'watchlist/stock',
-        data: { symbol: 'NVDA', state: 'watching' },
-        requireReview: true,
-      },
-    ]);
+    const jChild = await enqueueAndWait(
+      'p2-child',
+      'Create Growth watchlist with NVDA.',
+      [
+        { key: 'wl', module: W, path: 'watchlist', data: { name: 'Growth' }, requireReview: true },
+        {
+          parentKey: 'wl',
+          module: W,
+          path: 'watchlist/stock',
+          data: { symbol: 'NVDA', state: 'watching' },
+          requireReview: true,
+        },
+      ],
+      'waiting_review',
+    );
     const childRev = (await capture.reviews(owner)).find(
       r => r.jobId === jChild.id && r.candidate.path === 'watchlist/stock',
     );
@@ -1275,6 +1177,22 @@ test('Batch 1 listings: retains newest reviews/receipts past 2,000 AND generatio
     false,
     'oldest committed review #0 is evicted before newest rows',
   );
+
+  // 1b. Single-response 2000-record truncation caches and re-fetches after owner-wide 1-arg invalidateListing(owner).
+  let truncQueryCalls = 0;
+  const capTrunc = new CaptureService({
+    data: async (_owner, request) => {
+      assert.equal(request.operation, 'query');
+      truncQueryCalls++;
+      return { records: rows.slice(0, 2_000), truncated: true };
+    },
+  });
+  assert.equal((await capTrunc.listed('did:dht:trunc', WORKSPACE_PROTOCOL_URI, 'review')).length, 2_000);
+  assert.equal((await capTrunc.listed('did:dht:trunc', WORKSPACE_PROTOCOL_URI, 'review')).length, 2_000);
+  assert.equal(truncQueryCalls, 1);
+  capTrunc.invalidateListing('did:dht:trunc');
+  assert.equal((await capTrunc.listed('did:dht:trunc', WORKSPACE_PROTOCOL_URI, 'review')).length, 2_000);
+  assert.equal(truncQueryCalls, 2);
 
   // 2. Generation counter prevents stale in-flight loadListing from overwriting post-invalidation cache!
   let fetchCount = 0;

@@ -1,10 +1,10 @@
 import assert from 'node:assert/strict';
 import test from 'node:test';
 import type { BackgroundDataOperation, BackgroundDataResult } from '@briand/shared/background-data';
+import { BRIAND_PROTOCOL_URI } from '@briand/shared/briand-protocol';
 import { FILES_PROTOCOL_URI } from '@briand/shared/files-protocol';
 import { findModule } from '@briand/shared/module-directory';
 import { NOTEBOOK_PROTOCOL_URI } from '@briand/shared/notebook-crdt';
-import { BRIAND_PROTOCOL_URI } from '@briand/shared/briand-protocol';
 import { JobExecutionError, JobWaitError } from './background-job-runner.js';
 import { buildAppTools } from './chat/tools/apps.js';
 import { buildCompactRunRecord, buildTurnTrace, createTurnTraceTracker, handleTurnError } from './chat/trace.js';
@@ -16,14 +16,19 @@ import { AttachmentAnalysisError } from './media-analysis.js';
 import { MemorySemanticIndex } from './memory-embeddings.js';
 import { GuardedInferenceProvider } from './policy.js';
 import { CANONICAL_STOCKS_PROTOCOL_URI } from './test-support/background-dwn-harness.js';
-
-const WATCHLIST_MODULE = CANONICAL_STOCKS_PROTOCOL_URI;
 import {
+  allowAllSafety,
   createStubInference,
   createWorkspaceTestEnv,
+  execTool,
   generateResult,
   inferenceResult,
+  moduleAccessGate,
+  TINY_PNG,
+  TINY_PNG_BASE64,
 } from './test-support/background-workspace-harness.js';
+
+const WATCHLIST_MODULE = CANONICAL_STOCKS_PROTOCOL_URI;
 
 test('PR #23 regressions: partial-approval reworded bypass, missing save prerequisite, and multi-app dedup over same collection', async () => {
   const EVENTS = findModule('events')!.bundle.definition.module;
@@ -41,7 +46,7 @@ test('PR #23 regressions: partial-approval reworded bypass, missing save prerequ
     | 'ordinary_interactive_calendar'
     | 'record_dependent_revision' = 'partial_reword_bypass';
   let eventsAllowed = false;
-  let placesAllowed = false;
+  const placesAllowed = false;
   let pass2HadAppBuild = false;
   const observedResumes: string[] = [];
 
@@ -58,176 +63,96 @@ test('PR #23 regressions: partial-approval reworded bypass, missing save prerequ
     inference: createStubInference({
       model: 'pr23-test',
       run: async input => {
-        const saveTool = input.tools!.find(t => t.definition.function.name === 'records_save')!;
-        const appTool = input.tools!.find(t => t.definition.function.name === 'app_build')!;
-        const signal = input.signal ?? new AbortController().signal;
+        const saveEvent = (title: string, startsAt: string, location: string, id: string) =>
+          execTool(
+            input,
+            'records_save',
+            { module: EVENTS, path: 'event', records: [{ title, startsAt, location }] },
+            id,
+          );
+        const buildApp = (args: Record<string, unknown>, id: string) => execTool(input, 'app_build', args, id);
 
         if (mode === 'partial_reword_bypass') {
           if (input.research === false) {
             pass2HadAppBuild = (input.tools ?? []).some(t => t.definition.function.name === 'app_build');
             return reply('Places was dismissed; how would you like to proceed?');
           }
-          await saveTool.execute(
-            {
-              module: EVENTS,
-              path: 'event',
-              records: [{ title: 'Art Talk', startsAt: '2027-09-01T10:00:00-04:00', location: 'Miami' }],
-            },
-            { signal, callId: 's-ev' },
-          );
-          await saveTool.execute(
+          await saveEvent('Art Talk', '2027-09-01T10:00:00-04:00', 'Miami', 's-ev');
+          await execTool(
+            input,
+            'records_save',
             { module: PLACES, path: 'place', records: [{ name: 'Bass Museum', category: 'museum' }] },
-            { signal, callId: 's-pl' },
+            's-pl',
           );
-          await appTool.execute(
-            { modules: [EVENTS, PLACES], request: 'Original Miami map app.' },
-            { signal, callId: 'a-orig' },
-          );
+          await buildApp({ modules: [EVENTS, PLACES], request: 'Original Miami map app.' }, 'a-orig');
           return reply('Proposed event and place.');
         }
-
         if (mode === 'missing_save_prereq') {
-          // Explicit save + build turn where the model calls app_build and NEVER performs records_save!
-          await appTool.execute({ modules: [EVENTS], request: 'Events calendar app.' }, { signal, callId: 'a-nosave' });
+          await buildApp({ modules: [EVENTS], request: 'Events calendar app.' }, 'a-nosave');
           return reply('Tried to start app without saving.');
         }
-
         if (mode === 'turn1_save_only') {
-          await saveTool.execute(
-            {
-              module: EVENTS,
-              path: 'event',
-              records: [{ title: 'Turn 1 Saved Talk', startsAt: '2027-09-15T10:00:00-04:00', location: 'Boston' }],
-            },
-            { signal, callId: 's-t1' },
-          );
+          await saveEvent('Turn 1 Saved Talk', '2027-09-15T10:00:00-04:00', 'Boston', 's-t1');
           return reply('Saved Turn 1 talk.');
         }
-
         if (mode === 'multiturn_prior_save_dismiss') {
-          if (input.research === false) {
-            return reply('Dismissed new save; no app started.');
-          }
-          // Call app_build BEFORE records_save in Turn 2 of a conversation that already saved Events in Turn 1!
-          await appTool.execute({ modules: [EVENTS], request: 'Turn 2 Events app.' }, { signal, callId: 'a-t2' });
-          await saveTool.execute(
-            {
-              module: EVENTS,
-              path: 'event',
-              records: [{ title: 'Turn 2 Event', startsAt: '2027-10-01T10:00:00-04:00', location: 'NYC' }],
-            },
-            { signal, callId: 's-t2' },
-          );
+          if (input.research === false) return reply('Dismissed new save; no app started.');
+          await buildApp({ modules: [EVENTS], request: 'Turn 2 Events app.' }, 'a-t2');
+          await saveEvent('Turn 2 Event', '2027-10-01T10:00:00-04:00', 'NYC', 's-t2');
           return reply('Proposed Turn 2 event.');
         }
-
         if (mode === 'resumed_two_apps') {
           if (input.research === false) {
-            // Pass 1 saved only; Pass 2 creates TWO distinct apps over Events.
-            await appTool.execute({ modules: [EVENTS], request: 'Resumed agenda app.' }, { signal, callId: 'a-r1' });
-            await appTool.execute({ modules: [EVENTS], request: 'Resumed stats app.' }, { signal, callId: 'a-r2' });
+            await buildApp({ modules: [EVENTS], request: 'Resumed agenda app.' }, 'a-r1');
+            await buildApp({ modules: [EVENTS], request: 'Resumed stats app.' }, 'a-r2');
             return reply('Queued both apps after approval.');
           }
-          await saveTool.execute(
-            {
-              module: EVENTS,
-              path: 'event',
-              records: [{ title: 'Resumed Dual Event', startsAt: '2027-11-01T10:00:00-04:00', location: 'LA' }],
-            },
-            { signal, callId: 's-rdual' },
-          );
+          await saveEvent('Resumed Dual Event', '2027-11-01T10:00:00-04:00', 'LA', 's-rdual');
           return reply('Proposed event.');
         }
-
         if (mode === 'failed_build_status') {
           if (input.research === false) {
             observedResumes.push(input.resumeContext?.settlementSummary ?? '');
             return reply('Saved event; app build failed.');
           }
-          await saveTool.execute(
-            {
-              module: EVENTS,
-              path: 'event',
-              records: [{ title: 'Failed Build Event', startsAt: '2027-12-01T10:00:00-04:00', location: 'SF' }],
-            },
-            { signal, callId: 's-fb' },
-          );
-          await appTool.execute({ modules: [EVENTS], request: 'Failing app.' }, { signal, callId: 'a-fb' });
+          await saveEvent('Failed Build Event', '2027-12-01T10:00:00-04:00', 'SF', 's-fb');
+          await buildApp({ modules: [EVENTS], request: 'Failing app.' }, 'a-fb');
           return reply('Proposed event and app.');
         }
-
         if (mode === 'ordinary_revision_dark_mode') {
-          await appTool.execute(
+          await buildApp(
             { appId: 'app-existing-events123', modules: [EVENTS], request: 'Add a dark mode toggle.' },
-            { signal, callId: 'a-darkmode' },
+            'a-darkmode',
           );
           return reply('Started revising your Events app with dark mode.');
         }
-
         if (mode === 'ordinary_interactive_calendar') {
-          await appTool.execute(
-            { modules: [EVENTS], request: 'Create an interactive calendar from saved events.' },
-            { signal, callId: 'a-cal' },
-          );
+          await buildApp({ modules: [EVENTS], request: 'Create an interactive calendar from saved events.' }, 'a-cal');
           return reply('Started building your interactive calendar.');
         }
-
         if (mode === 'record_dependent_revision') {
-          if (input.research === false) {
-            return reply('Finished handling conference save and Events app update.');
-          }
-          // Call app_build (revision with appId) BEFORE records_save on "Add the new conference to my calendar and update my Events app to show it."
-          await appTool.execute(
+          if (input.research === false) return reply('Finished handling conference save and Events app update.');
+          await buildApp(
             {
               appId: 'app-existing-events123',
               modules: [EVENTS],
               request: 'Show the new conference in the Events app.',
             },
-            { signal, callId: 'a-rev-dep' },
+            'a-rev-dep',
           );
-          await saveTool.execute(
-            {
-              module: EVENTS,
-              path: 'event',
-              records: [{ title: 'Cloud Conference', startsAt: '2027-12-10T09:00:00-05:00', location: 'Miami' }],
-            },
-            { signal, callId: 's-rev-dep' },
-          );
+          await saveEvent('Cloud Conference', '2027-12-10T09:00:00-05:00', 'Miami', 's-rev-dep');
           return reply('Proposed conference event and Events app revision.');
         }
-
-        // mode === 'two_distinct_apps': fresh pass requests two distinct apps over the same Events collection.
-        await appTool.execute(
-          { modules: [EVENTS], request: 'Upcoming agenda timeline.' },
-          { signal, callId: 'a-agenda' },
-        );
-        await appTool.execute(
-          { modules: [EVENTS], request: 'Venue category breakdown.' },
-          { signal, callId: 'a-venues' },
-        );
+        // mode === 'two_distinct_apps'
+        await buildApp({ modules: [EVENTS], request: 'Upcoming agenda timeline.' }, 'a-agenda');
+        await buildApp({ modules: [EVENTS], request: 'Venue category breakdown.' }, 'a-venues');
         return reply('Queued both apps.');
       },
     }),
-    executeBackgroundData: async (_owner, op: BackgroundDataOperation, options, fallback) => {
-      const mod = 'module' in op ? op.module : undefined;
-      if (mod === EVENTS && !eventsAllowed) {
-        throw new JobWaitError('waiting_permission', 'CAPTURE_MODULE_ACCESS_REQUIRED', 'Allow Events.', {
-          permissionRequest: { modules: [EVENTS], access: 'write' },
-        });
-      }
-      if (mod === PLACES && !placesAllowed) {
-        throw new JobWaitError('waiting_permission', 'CAPTURE_MODULE_ACCESS_REQUIRED', 'Allow Places.', {
-          permissionRequest: { modules: [PLACES], access: 'write' },
-        });
-      }
-      const res = (await fallback(op, options)) as { modules?: string[] };
-      return op.operation === 'status'
-        ? {
-            ...res,
-            modules: res.modules?.filter(uri => (uri !== EVENTS || eventsAllowed) && (uri !== PLACES || placesAllowed)),
-          }
-        : res;
-    },
+    executeBackgroundData: moduleAccessGate({
+      [EVENTS]: { allowed: () => eventsAllowed, access: 'write', label: 'Events' },
+      [PLACES]: { allowed: () => placesAllowed, access: 'write', label: 'Places' },
+    }),
   });
 
   const childBuilds = (parentId: string) =>
@@ -235,50 +160,51 @@ test('PR #23 regressions: partial-approval reworded bypass, missing save prerequ
       .prepare("SELECT id FROM background_jobs WHERE owner_did = ? AND parent_job_id = ? AND kind = 'apps.build'")
       .all(env.owner, parentId) as Array<{ id: string }>;
 
+  const runReviewed = async (
+    nextMode: typeof mode,
+    text: string,
+    key: string,
+    verdict: Parameters<typeof env.decideJobReviews>[1],
+    conversationKey = `${key}-conv`,
+    beforeDecide?: () => void,
+  ) => {
+    mode = nextMode;
+    const waiting = await env.runTurn({ text, conversationKey }, key, 'waiting_review');
+    assert.equal(childBuilds(waiting.id).length, 0, `${key}: 0 builds before review decision`);
+    beforeDecide?.();
+    await env.decideJobReviews(waiting.id, verdict, `${key}-dec`);
+    return env.untilJob(waiting.id, 'succeeded', 20_000);
+  };
+
   try {
     env.workspace.start();
     env.runner.register('apps.build', async () => ({ result: { ok: true } }));
 
     // 1) P1: Partial approval bypass blocked even when Pass 2 rewords request or drops missing module.
-    mode = 'partial_reword_bypass';
-    const j1 = env.workspace.submit(
-      env.owner,
-      'assistant.turn',
-      {
-        text: 'Save this event and place and build a map app.',
-        conversationKey: 'pr23-partial-bypass-conv',
-      },
+    const j1 = await runReviewed(
+      'partial_reword_bypass',
+      'Save this event and place and build a map app.',
       'pr23-partial-bypass',
-    );
-    await env.untilJob(j1.id, 'waiting_review', 20_000);
-    const reviews = (await env.workspace.reviews(env.owner)).filter(r => r.jobId === j1.id);
-    eventsAllowed = true;
-    await env.workspace.decideReviews(
-      env.owner,
-      reviews.map(r => ({
+      r => ({
         reviewId: r.reviewId,
         verdict: r.candidate.module === EVENTS ? ('approved' as const) : ('dismissed' as const),
         ...(r.candidate.module === EVENTS ? { data: r.candidate.data } : {}),
-      })),
-      'pr23-partial-dec',
+      }),
+      undefined,
+      () => {
+        eventsAllowed = true;
+      },
     );
-    await env.untilJob(j1.id, 'succeeded', 20_000);
     assert.equal(childBuilds(j1.id).length, 0, 'partial-approval block must prevent queueing a build');
     assert.equal(pass2HadAppBuild, false, 'Pass-2 finishing pass omits app_build after partial-approval block');
 
     // 2) P1: Missing save prerequisite blocks deferred build if model never saves.
-    mode = 'missing_save_prereq';
     eventsAllowed = true;
-    const j2 = env.workspace.submit(
-      env.owner,
-      'assistant.turn',
-      {
-        text: 'Save these 3 events and build an interactive calendar app.',
-        conversationKey: 'pr23-missing-save-conv',
-      },
+    mode = 'missing_save_prereq';
+    const j2 = await env.runTurn(
+      { text: 'Save these 3 events and build an interactive calendar app.', conversationKey: 'pr23-missing-save-conv' },
       'pr23-missing-save',
     );
-    await env.untilJob(j2.id, 'succeeded', 20_000);
     assert.equal(
       childBuilds(j2.id).length,
       0,
@@ -287,81 +213,37 @@ test('PR #23 regressions: partial-approval reworded bypass, missing save prerequ
 
     // 3) P2: Two distinct apps over the same Events collection in a fresh pass queue both builds.
     mode = 'two_distinct_apps';
-    const j3 = env.workspace.submit(
-      env.owner,
-      'assistant.turn',
+    const j3 = await env.runTurn(
       {
         text: 'Build two separate apps for my events: an upcoming agenda and a venue breakdown.',
         conversationKey: 'pr23-two-apps-conv',
       },
       'pr23-two-apps',
     );
-    await env.untilJob(j3.id, 'succeeded', 20_000);
     assert.equal(childBuilds(j3.id).length, 2, 'two distinct apps over Events in a fresh pass must both queue');
 
-    // 4) P1 follow-up: A previous save in the SAME conversation does NOT let a new explicit save+build turn
-    //    start its build before the current save is approved (or when the current save is dismissed!).
+    // 4) P1 follow-up: A previous save in the SAME conversation does NOT let a new explicit save+build turn start early.
     const multiConvId = 'pr23-multiturn-prior-save-conv';
-    // Turn 1: Save an Event in multiConvId so recentMods includes EVENTS.
     await env.workspace.setPolicy(env.owner, EVENTS, 'automatic', 'pr23-auto-ev');
-    eventsAllowed = true;
     mode = 'turn1_save_only';
-    const t1 = env.workspace.submit(
-      env.owner,
-      'assistant.turn',
-      {
-        text: 'Save my Talk on 2027-09-15.',
-        conversationKey: multiConvId,
-      },
-      'pr23-mt-t1',
-    );
-    await env.untilJob(t1.id, 'succeeded', 20_000);
-    // Turn 2: Switch Events to review policy so Turn 2's save waits for owner approval, and call app_build BEFORE records_save.
+    await env.runTurn({ text: 'Save my Talk on 2027-09-15.', conversationKey: multiConvId }, 'pr23-mt-t1');
     await env.workspace.setPolicy(env.owner, EVENTS, 'review', 'pr23-rev-ev');
-    mode = 'multiturn_prior_save_dismiss';
-    const t2 = env.workspace.submit(
-      env.owner,
-      'assistant.turn',
-      {
-        text: 'Save this new conference event and build an interactive calendar app.',
-        conversationKey: multiConvId,
-      },
+    const t2 = await runReviewed(
+      'multiturn_prior_save_dismiss',
+      'Save this new conference event and build an interactive calendar app.',
       'pr23-mt-t2',
+      'dismissed',
+      multiConvId,
     );
-    await env.untilJob(t2.id, 'waiting_review', 20_000);
-    assert.equal(
-      childBuilds(t2.id).length,
-      0,
-      'build must NOT start before Turn 2 save is approved even though Turn 1 saved Events',
-    );
-    const t2Reviews = (await env.workspace.reviews(env.owner)).filter(r => r.jobId === t2.id);
-    await env.workspace.decideReviews(
-      env.owner,
-      t2Reviews.map(r => ({ reviewId: r.reviewId, verdict: 'dismissed' as const })),
-      'pr23-mt-t2-dismiss',
-    );
-    await env.untilJob(t2.id, 'succeeded', 20_000);
     assert.equal(childBuilds(t2.id).length, 0, 'dismissing Turn 2 save must prevent the deferred build from starting');
 
     // 5) Resumed pass (when Pass 1 did not queue builds) can queue two distinct apps over the same collection.
-    mode = 'resumed_two_apps';
-    const j5 = env.workspace.submit(
-      env.owner,
-      'assistant.turn',
-      {
-        text: 'Save this event and build two separate apps: an agenda and a stats view.',
-        conversationKey: 'pr23-resumed-two-apps-conv',
-      },
+    const j5 = await runReviewed(
+      'resumed_two_apps',
+      'Save this event and build two separate apps: an agenda and a stats view.',
       'pr23-resumed-two',
+      'approved',
     );
-    await env.untilJob(j5.id, 'waiting_review', 20_000);
-    const r5 = (await env.workspace.reviews(env.owner)).filter(r => r.jobId === j5.id);
-    await env.workspace.decideReviews(
-      env.owner,
-      r5.map(r => ({ reviewId: r.reviewId, verdict: 'approved' as const, data: r.candidate.data })),
-      'pr23-resumed-two-approve',
-    );
-    await env.untilJob(j5.id, 'succeeded', 20_000);
     assert.equal(
       childBuilds(j5.id).length,
       2,
@@ -369,29 +251,15 @@ test('PR #23 regressions: partial-approval reworded bypass, missing save prerequ
     );
 
     // 6) Failed child build status is reported truthfully as failed (never "building").
-    mode = 'failed_build_status';
     env.runner.register('apps.build', async () => {
       throw new Error('Build check failed.');
     });
-    const j6 = env.workspace.submit(
-      env.owner,
-      'assistant.turn',
-      {
-        text: 'Save this event and build an events app.',
-        conversationKey: 'pr23-failed-build-report-conv',
-      },
+    const j6 = await runReviewed(
+      'failed_build_status',
+      'Save this event and build an events app.',
       'pr23-failed-report',
+      'approved',
     );
-    await env.untilJob(j6.id, 'waiting_review', 20_000);
-    const r6 = (await env.workspace.reviews(env.owner)).filter(r => r.jobId === j6.id);
-    await env.workspace.decideReviews(
-      env.owner,
-      r6.map(r => ({ reviewId: r.reviewId, verdict: 'approved' as const, data: r.candidate.data })),
-      'pr23-failed-report-approve',
-    );
-    await env.untilJob(j6.id, 'succeeded', 20_000);
-    // Note: if the child build ran before Pass 2 checked liveStatus, settlementSummary reports 'failed';
-    // verify it NEVER misreports a failed job as 'building'.
     const fbChild = childBuilds(j6.id)[0];
     assert.ok(fbChild);
     await env.untilJob(fbChild.id, 'failed', 20_000);
@@ -402,81 +270,24 @@ test('PR #23 regressions: partial-approval reworded bypass, missing save prerequ
 
     // 7) P1 #1a & #1b: Ordinary app revisions and app creations over saved records must NOT require a fresh record save.
     env.runner.register('apps.build', async () => ({ result: { ok: true } }));
-    mode = 'ordinary_revision_dark_mode';
-    const j7 = env.workspace.submit(
-      env.owner,
-      'assistant.turn',
-      {
-        text: 'Add a dark mode toggle to my Events app.',
-        conversationKey: 'pr23-ordinary-darkmode-conv',
-      },
-      'pr23-ordinary-darkmode',
-    );
-    await env.untilJob(j7.id, 'succeeded', 20_000);
-    assert.equal(
-      childBuilds(j7.id).length,
-      1,
-      'ordinary app revision ("Add a dark mode toggle to my Events app.") must queue a build without requiring records_save',
-    );
+    for (const [nextMode, text, key] of [
+      ['ordinary_revision_dark_mode', 'Add a dark mode toggle to my Events app.', 'pr23-ordinary-darkmode'],
+      [
+        'ordinary_interactive_calendar',
+        'Create an interactive calendar from my saved events.',
+        'pr23-ordinary-calendar',
+      ],
+    ] as const) {
+      mode = nextMode;
+      const done = await env.runTurn({ text, conversationKey: `${key}-conv` }, key);
+      assert.equal(childBuilds(done.id).length, 1, `${key} must queue a build without requiring records_save`);
+    }
 
-    mode = 'ordinary_interactive_calendar';
-    const j8 = env.workspace.submit(
-      env.owner,
-      'assistant.turn',
-      {
-        text: 'Create an interactive calendar from my saved events.',
-        conversationKey: 'pr23-ordinary-calendar-conv',
-      },
-      'pr23-ordinary-calendar',
-    );
-    await env.untilJob(j8.id, 'succeeded', 20_000);
-    assert.equal(
-      childBuilds(j8.id).length,
-      1,
-      'ordinary app creation ("Create an interactive calendar from my saved events.") must queue a build without requiring records_save',
-    );
-
-    // 8) P1: Record-dependent app revision ("Add the new conference to my calendar and update my Events app to show it.")
-    //    must wait for save approval and MUST NOT build if the save is dismissed, while building once approved.
-    mode = 'record_dependent_revision';
-    const j10 = env.workspace.submit(
-      env.owner,
-      'assistant.turn',
-      {
-        text: 'Add the new conference to my calendar and update my Events app to show it.',
-        conversationKey: 'pr23-rec-dep-rev-dismiss-conv',
-      },
-      'pr23-rec-dep-rev-dismiss',
-    );
-    await env.untilJob(j10.id, 'waiting_review', 20_000);
-    assert.equal(childBuilds(j10.id).length, 0, 'record-dependent revision must produce 0 builds before save approval');
-    const r10 = (await env.workspace.reviews(env.owner)).filter(r => r.jobId === j10.id);
-    await env.workspace.decideReviews(
-      env.owner,
-      r10.map(r => ({ reviewId: r.reviewId, verdict: 'dismissed' as const })),
-      'pr23-rec-dep-rev-dismiss-dec',
-    );
-    await env.untilJob(j10.id, 'succeeded', 20_000);
+    // 8) P1: Record-dependent app revision waits for save approval: 0 builds on dismiss, 1 build on approve.
+    const recDepPrompt = 'Add the new conference to my calendar and update my Events app to show it.';
+    const j10 = await runReviewed('record_dependent_revision', recDepPrompt, 'pr23-rec-dep-rev-dismiss', 'dismissed');
     assert.equal(childBuilds(j10.id).length, 0, 'record-dependent revision must produce 0 builds after save dismissal');
-
-    const j10b = env.workspace.submit(
-      env.owner,
-      'assistant.turn',
-      {
-        text: 'Add the new conference to my calendar and update my Events app to show it.',
-        conversationKey: 'pr23-rec-dep-rev-approve-conv',
-      },
-      'pr23-rec-dep-rev-approve',
-    );
-    await env.untilJob(j10b.id, 'waiting_review', 20_000);
-    assert.equal(childBuilds(j10b.id).length, 0, 'record-dependent revision waits before approval');
-    const r10b = (await env.workspace.reviews(env.owner)).filter(r => r.jobId === j10b.id);
-    await env.workspace.decideReviews(
-      env.owner,
-      r10b.map(r => ({ reviewId: r.reviewId, verdict: 'approved' as const, data: r.candidate.data })),
-      'pr23-rec-dep-rev-approve-dec',
-    );
-    await env.untilJob(j10b.id, 'succeeded', 20_000);
+    const j10b = await runReviewed('record_dependent_revision', recDepPrompt, 'pr23-rec-dep-rev-approve', 'approved');
     assert.equal(
       childBuilds(j10b.id).length,
       1,
@@ -522,34 +333,28 @@ test('chat module_records/run_code scrub secrets, quickCapture skips passive cap
     run: async input => {
       const text = input.messages.at(-1)?.content ?? '';
       if (text.includes('Inspect my watchlist secrets')) {
-        const readTool = input.tools!.find(t => t.definition.function.name === 'module_records')!;
-        const codeTool = input.tools!.find(t => t.definition.function.name === 'run_code')!;
         moduleRecordsOut = (
-          await readTool.execute(
-            { module: WATCHLIST_MODULE, path: 'watchlist' },
-            { signal: input.signal!, callId: 'mr-1' },
-          )
+          await execTool(input, 'module_records', { module: WATCHLIST_MODULE, path: 'watchlist' }, 'mr-1')
         ).result;
         sandboxOut = (
-          await codeTool.execute(
+          await execTool(
+            input,
+            'run_code',
             {
               purpose: 'Inspect scrubbed collection fields',
               collections: [{ key: 'wl', module: WATCHLIST_MODULE, path: 'watchlist' }],
               code: 'return Object.keys(input.collections.wl[0].data).sort();',
             },
-            { signal: input.signal!, callId: 'rc-1' },
+            'rc-1',
           )
         ).result;
       }
       if (text.includes('Save this receipt')) {
-        const saveTool = input.tools!.find(t => t.definition.function.name === 'records_save')!;
-        await saveTool.execute(
-          {
-            module: WATCHLIST_MODULE,
-            path: 'watchlist',
-            records: [{ name: 'Saved receipt list' }],
-          },
-          { signal: input.signal!, callId: 'rs-1' },
+        await execTool(
+          input,
+          'records_save',
+          { module: WATCHLIST_MODULE, path: 'watchlist', records: [{ name: 'Saved receipt list' }] },
+          'rs-1',
         );
       }
       return inferenceResult('Done.', {
@@ -558,23 +363,11 @@ test('chat module_records/run_code scrub secrets, quickCapture skips passive cap
       });
     },
   });
-  const guarded = new GuardedInferenceProvider(rawProvider, {
-    async check() {
-      return {
-        allowed: true,
-        categories: [],
-        usage: { promptTokens: 1, completionTokens: 1, totalTokens: 2 },
-        model: 'guard',
-        version: 'test',
-        durationMs: 1,
-      };
-    },
-  });
 
   const env = await createWorkspaceTestEnv({
     prefix: 'stage1',
     leaseMs: 3000,
-    inference: guarded,
+    inference: new GuardedInferenceProvider(rawProvider, allowAllSafety()),
     executeBackgroundData: async (_owner, operation: BackgroundDataOperation, options, fallback) => {
       if (operation.operation === 'query' && operation.module === WATCHLIST_MODULE && operation.path === 'watchlist') {
         return {
@@ -607,19 +400,7 @@ test('chat module_records/run_code scrub secrets, quickCapture skips passive cap
     workspace: {
       semanticIndex,
       codeSandbox: new LocalCodeSandboxRunner(),
-      safety: {
-        async check(input) {
-          optionSafetyChecks.push({ stage: input.stage, content: input.content });
-          return {
-            allowed: true,
-            categories: [],
-            usage: { promptTokens: 1, completionTokens: 1, totalTokens: 2 },
-            model: 'opt-guard',
-            version: 'test',
-            durationMs: 1,
-          };
-        },
-      },
+      safety: allowAllSafety(check => optionSafetyChecks.push(check), 'opt-guard'),
     },
   });
 
@@ -634,64 +415,40 @@ test('chat module_records/run_code scrub secrets, quickCapture skips passive cap
 
     // Seed one superseded memory, its successor, and one forgotten memory directly in the DWN.
     env.ledger.forgetSources(env.owner, ['conv-forgotten-chat']);
-    const oldMem = await env.dwn!.execute({
-      operation: 'commit',
-      module: BRIAND_PROTOCOL_URI,
-      path: 'memory',
-      operationId: 'stage1-mem-old',
-      data: {
-        content: 'Old drink preference matcha',
-        category: 'preference',
-        kind: 'preference',
-        status: 'confirmed',
-        originClass: 'user',
-        updatedAt: '2026-01-01T00:00:00Z',
-      },
+    const seedMem = (operationId: string, data: Record<string, unknown>) =>
+      env.dwn!.execute({
+        operation: 'commit',
+        module: BRIAND_PROTOCOL_URI,
+        path: 'memory',
+        operationId,
+        data: { status: 'confirmed', originClass: 'user', updatedAt: '2026-12-01T00:00:00Z', ...data },
+      });
+    const oldMem = await seedMem('stage1-mem-old', {
+      content: 'Old drink preference matcha',
+      category: 'preference',
+      kind: 'preference',
+      updatedAt: '2026-01-01T00:00:00Z',
     });
-    await env.dwn!.execute({
-      operation: 'commit',
-      module: BRIAND_PROTOCOL_URI,
-      path: 'memory',
-      operationId: 'stage1-mem-new',
-      data: {
-        content: 'Current drink preference espresso',
-        category: 'preference',
-        kind: 'preference',
-        status: 'confirmed',
-        originClass: 'user',
-        supersedesId: oldMem.recordId,
-        updatedAt: '2026-12-01T00:00:00Z',
-      },
+    await seedMem('stage1-mem-new', {
+      content: 'Current drink preference espresso',
+      category: 'preference',
+      kind: 'preference',
+      supersedesId: oldMem.recordId,
     });
-    await env.dwn!.execute({
-      operation: 'commit',
-      module: BRIAND_PROTOCOL_URI,
-      path: 'memory',
-      operationId: 'stage1-mem-forgotten',
-      data: {
-        content: 'Forgotten chat memory note',
-        category: 'fact',
-        kind: 'fact',
-        status: 'confirmed',
-        originClass: 'user',
-        sourceConversationId: 'conv-forgotten-chat',
-        updatedAt: '2026-12-01T00:00:00Z',
-      },
+    await seedMem('stage1-mem-forgotten', {
+      content: 'Forgotten chat memory note',
+      category: 'fact',
+      kind: 'fact',
+      sourceConversationId: 'conv-forgotten-chat',
     });
 
     env.workspace.start();
 
     // 1) module_records + run_code scrub secrets, preserve benign fields, AND recall excludes superseded/forgotten before embeddings.
-    const j1 = env.workspace.submit(
-      env.owner,
-      'assistant.turn',
-      {
-        text: 'Inspect my watchlist secrets and drink preferences.',
-        conversationKey: 'stage1-regression-conv-0001',
-      },
+    await env.runTurn(
+      { text: 'Inspect my watchlist secrets and drink preferences.', conversationKey: 'stage1-regression-conv-0001' },
       'stage1-j1',
     );
-    await env.untilJob(j1.id, 'succeeded', 20_000);
     const mrRow = (moduleRecordsOut as { records: Array<{ data: Record<string, unknown> }> }).records[0]!.data;
     assert.deepEqual(mrRow, { name: 'Main', pinned: true, documentNumber: 'D123456' });
     assert.deepEqual((sandboxOut as { result: string[] }).result, ['documentNumber', 'name', 'pinned']);
@@ -701,34 +458,25 @@ test('chat module_records/run_code scrub secrets, quickCapture skips passive cap
       env.ledger.list(env.owner, { kind: 'capture.records' }).filter(j => j.title === 'Organize conversation data')
         .length;
     const beforeQuickCapture = passiveCount();
+    const att = [{ recordId: uploaded.recordId!, filename: 'receipt.txt', mimeType: 'text/plain', size: 21 }];
 
     // 2) Quick Capture with attachment skips redundant passive capture.records followup.
-    const j2 = env.workspace.submit(
-      env.owner,
-      'assistant.turn',
+    await env.runTurn(
       {
         text: 'Capture this receipt.',
         conversationKey: 'stage1-regression-conv-0002',
         quickCapture: true,
-        attachments: [{ recordId: uploaded.recordId!, filename: 'receipt.txt', mimeType: 'text/plain', size: 21 }],
+        attachments: att,
       },
       'stage1-j2',
     );
-    await env.untilJob(j2.id, 'succeeded', 20_000);
     assert.equal(passiveCount(), beforeQuickCapture, 'quickCapture must skip passive capture.records');
 
     // 3) Attachment turn that already saved via records_save skips redundant passive capture.records followup.
-    const j3 = env.workspace.submit(
-      env.owner,
-      'assistant.turn',
-      {
-        text: 'Save this receipt to my watchlist.',
-        conversationKey: 'stage1-regression-conv-0003',
-        attachments: [{ recordId: uploaded.recordId!, filename: 'receipt.txt', mimeType: 'text/plain', size: 21 }],
-      },
+    await env.runTurn(
+      { text: 'Save this receipt to my watchlist.', conversationKey: 'stage1-regression-conv-0003', attachments: att },
       'stage1-j3',
     );
-    await env.untilJob(j3.id, 'succeeded', 20_000);
     assert.equal(
       passiveCount(),
       beforeQuickCapture,
@@ -737,16 +485,13 @@ test('chat module_records/run_code scrub secrets, quickCapture skips passive cap
 
     // 4) Guarded captureTurnMemories screens explicit regex marker via options.safety, skips duplicate check for LLM-extracted candidate.
     optionSafetyChecks.length = 0;
-    const j4 = env.workspace.submit(
-      env.owner,
-      'assistant.turn',
+    await env.runTurn(
       {
         text: 'Preference: I live in Seattle.\nRemember that I love going to live jazz on Fridays.',
         conversationKey: 'stage1-regression-conv-0004',
       },
       'stage1-j4',
     );
-    await env.untilJob(j4.id, 'succeeded', 20_000);
     const memoryChecks = optionSafetyChecks.filter(c => c.stage === 'memory');
     assert.equal(memoryChecks.length, 1, 'only the unscreened regex marker should call options.safety.check(memory)');
     assert.match(JSON.stringify(memoryChecks[0]!.content), /Seattle/);
@@ -760,8 +505,6 @@ test('Batch 1 chat correctness: authorizedModules prefetched, zombie state.saves
   const EVENTS = findModule('events')!.bundle.definition.module;
   const TASKS = findModule('tasks')!.bundle.definition.module;
   const [PLACES, BILLS] = ['places', 'bills'].map(m => findModule(m)!.bundle.definition.module);
-  const pngB64 = 'iVBORw0KGgoAAAANSUhEUgAAAAEAAAABCAQAAAC1HAwCAAAAC0lEQVR42mP8/x8AAwMCAO+a3WQAAAAASUVORK5CYII=';
-  const png = Buffer.from(pngB64, 'base64');
   let seenAuthorizedModules: readonly string[] | undefined;
   let mode = 'zombie';
   let eventsAuthorized = false;
@@ -769,8 +512,12 @@ test('Batch 1 chat correctness: authorizedModules prefetched, zombie state.saves
   let [seedEventId, updateRefOut, imgs]: [string, unknown, string[]] = ['', undefined, []];
   let [failStatusLeft, statusCalls, memoryCalls, failTraceOnce, failSandbox] = [0, 0, 0, false, false];
   const realSb = new LocalCodeSandboxRunner({ useBwrap: 'auto' });
-  const u1 = { promptTokens: 1, completionTokens: 1, totalTokens: 2 };
-  const imgRes = { bytes: new Uint8Array(png), mimeType: 'image/png' as const, model: 'i', usage: u1 };
+  const imgRes = {
+    bytes: new Uint8Array(TINY_PNG),
+    mimeType: 'image/png' as const,
+    model: 'i',
+    usage: { promptTokens: 1, completionTokens: 1, totalTokens: 2 },
+  };
   const memJson = '{"memories":[{"content":"Prefers window seats","category":"preference","kind":"preference"}]}';
 
   const env = await createWorkspaceTestEnv({
@@ -787,13 +534,9 @@ test('Batch 1 chat correctness: authorizedModules prefetched, zombie state.saves
       if (failTraceOnce && op.operation === 'commit' && op.path === 'trace' && op.data?.kind === 'assistant.turn')
         return ((failTraceOnce = false), Promise.reject(new Error('Transient trace failure')));
       const res = (await fallback(op, opts)) as BackgroundDataResult;
-      if (op.operation === 'status') {
-        return {
-          ...res,
-          modules: (res.modules ?? []).filter(m => eventsAuthorized || m !== EVENTS),
-        };
-      }
-      return res;
+      return op.operation === 'status'
+        ? { ...res, modules: (res.modules ?? []).filter(m => eventsAuthorized || m !== EVENTS) }
+        : res;
     },
     workspace: {
       codeSandbox: { run: (i, s) => (failSandbox ? Promise.reject(new Error('sandbox exploded')) : realSb.run(i, s)) },
@@ -807,42 +550,27 @@ test('Batch 1 chat correctness: authorizedModules prefetched, zombie state.saves
       run: async input => {
         pass++;
         if (pass === 1) seenAuthorizedModules = input.authorizedModules;
-        const tool = (n: string) => input.tools!.find(t => t.definition.function.name === n)!;
         const exec = async (n: string, a: Record<string, unknown>, id = n) =>
-          (await tool(n).execute(a, { signal: input.signal!, callId: id })).result as Record<string, unknown>;
-        const saveTool = tool('records_save');
-        const ctx = { signal: new AbortController().signal, callId: `c-${pass}` };
+          (await execTool(input, n, a, id)).result as Record<string, unknown>;
         if (mode === 'zombie') {
-          // Call records_save on a nested path with no parent (throws PARENT_RECORD_REQUIRED non-JobWaitError!)
-          const res = await saveTool.execute(
-            {
-              module: WATCHLIST_MODULE,
-              path: 'watchlist/stock',
-              records: [{ symbol: 'AAPL', state: 'watching' }],
-            },
-            ctx,
+          const res = await exec(
+            'records_save',
+            { module: WATCHLIST_MODULE, path: 'watchlist/stock', records: [{ symbol: 'AAPL', state: 'watching' }] },
+            `c-${pass}`,
           );
-          assert.equal((res.result as { status: string }).status, 'parent_setup_required');
+          assert.equal(res.status, 'parent_setup_required');
           return inferenceResult('Need a watchlist first.', { model: 'chat-b1-model' });
         }
         if (mode === 'multi_wait' && pass === 1) {
-          // Save to Events (not yet authorized -> waits) AND Tasks (review policy -> waits)
-          await saveTool.execute(
-            {
-              module: EVENTS,
-              path: 'event',
-              records: [{ title: 'Miami Talk', startsOn: '2026-12-10' }],
-            },
-            { signal: new AbortController().signal, callId: 'c-ev' },
+          await exec(
+            'records_save',
+            { module: EVENTS, path: 'event', records: [{ title: 'Miami Talk', startsOn: '2026-12-10' }] },
+            'c-ev',
           );
-          await saveTool.execute(
-            {
-              module: TASKS,
-              path: 'task',
-              records: [{ title: 'Pack badge', state: 'todo' }],
-              requireReview: true,
-            },
-            { signal: new AbortController().signal, callId: 'c-tk' },
+          await exec(
+            'records_save',
+            { module: TASKS, path: 'task', records: [{ title: 'Pack badge', state: 'todo' }], requireReview: true },
+            'c-tk',
           );
           return inferenceResult('Staged both for review.', { model: 'chat-b1-model' });
         }
@@ -859,8 +587,11 @@ test('Batch 1 chat correctness: authorizedModules prefetched, zombie state.saves
         } else if (mode === 'bad_ref') {
           await assert.rejects(() => exec('run_code', { code: 'return 1;', purpose: 'Crash' }), /sandbox exploded/);
           const p = { recordId: `bafyreifake${'0'.repeat(48)}`, moduleUri: PLACES, modulePath: 'place' };
-          const updates = [{ recordId: seedEventId, data: { place: p } }];
-          updateRefOut = await exec('records_update', { module: EVENTS, path: 'event', updates });
+          updateRefOut = await exec('records_update', {
+            module: EVENTS,
+            path: 'event',
+            updates: [{ recordId: seedEventId, data: { place: p } }],
+          });
         } else if (mode === 'entitlement') {
           assert.equal((await exec('module_records', { module: BILLS, path: 'bill' })).status, 'waiting_permission');
           throw new EntitlementError('Daily credit limit reached.', 402, 'QUOTA_EXCEEDED');
@@ -877,49 +608,44 @@ test('Batch 1 chat correctness: authorizedModules prefetched, zombie state.saves
     env.workspace.start();
 
     // 1. First pass receives prefetched authorizedModules AND non-JobWaitError cleans up state.saves[key] (no zombie!)
-    const j1 = env.workspace.submit(
-      env.owner,
-      'assistant.turn',
+    const j1 = await env.runTurn(
       { text: 'Track AAPL in my watchlist.', conversationKey: 'conv-b1-zombie-0001' },
       'b1-zombie-1',
+      'succeeded',
+      15_000,
     );
-    await env.untilJob(j1.id, 'succeeded', 15_000);
     assert.ok(
       Array.isArray(seenAuthorizedModules),
       'loadInferenceContext must prefetch status so authorizedModules is populated',
     );
     assert.ok(seenAuthorizedModules!.includes(TASKS));
-    const trace1 = (env.ledger.get(env.owner, j1.id).result as { run: { saves?: Record<string, unknown> } }).run;
+    const trace1 = (j1.result as { run: { saves?: Record<string, unknown> } }).run;
     assert.equal(trace1.saves, undefined, 'failed in-turn save must be deleted from state.saves (no zombie entry)');
 
     // 2. resumePendingSaves catches JobWaitError per entry: approving ONLY Tasks commits Tasks while Events still waits!
     mode = 'multi_wait';
     pass = 0;
-    const j2 = env.workspace.submit(
-      env.owner,
-      'assistant.turn',
+    const j2 = await env.runTurn(
       { text: 'Save Miami Talk to Events and Pack badge to Tasks.', conversationKey: 'conv-b1-multi-0002' },
       'b1-multi-1',
+      'waiting_review',
+      15_000,
     );
-    await env.untilJob(j2.id, 'waiting_review', 15_000);
-    const reviews2 = (await env.workspace.reviews(env.owner)).filter(r => r.jobId === j2.id);
-    const taskReview = reviews2.find(r => r.candidate.module === TASKS)!;
+    const taskReview = (await env.workspace.reviews(env.owner)).find(
+      r => r.jobId === j2.id && r.candidate.module === TASKS,
+    )!;
     assert.ok(taskReview);
-    // Approve ONLY the Tasks review (Events review remains pending AND unauthorized)
     await env.workspace.decideReviews(
       env.owner,
       [{ reviewId: taskReview.reviewId, verdict: 'approved' }],
       'approve-only-task',
     );
     await env.untilJob(j2.id, 'waiting_review', 15_000);
-    // Tasks record MUST already be committed even though Events threw JobWaitError!
     const committedTasks = await env.workspace.capture.records(env.owner, TASKS, 'task');
     assert.ok(
       committedTasks.some(r => r.data.title === 'Pack badge'),
       'resumePendingSaves must commit approved saves even when an earlier save entry throws JobWaitError',
     );
-
-    // Now authorize Events & approve Events review -> turn finishes cleanly!
     eventsAuthorized = true;
     const evReview = (await env.workspace.reviews(env.owner)).find(
       r => r.jobId === j2.id && r.candidate.module === EVENTS,
@@ -931,20 +657,20 @@ test('Batch 1 chat correctness: authorizedModules prefetched, zombie state.saves
     const dwn = (raw: string) => env.dwn!.execute(JSON.parse(raw));
     type St = 'succeeded' | 'failed' | 'waiting_permission';
     const turn = (k: string, i: Record<string, unknown>, w: St = 'succeeded') =>
-      env.untilJob(
-        env.workspace.submit(env.owner, 'assistant.turn', { conversationKey: `conv-p2-chat-000${k}`, ...i }, k).id,
-        w,
-        20_000,
-      );
+      env.runTurn({ conversationKey: `conv-p2-chat-000${k}`, ...i }, k, w);
     mode = 'nb_read';
     const wNb = await turn('0', { text: 'Read my notebook.' }, 'waiting_permission');
-    const nbPerm = (wNb.result as Record<string, unknown>).permissionRequest;
-    assert.deepEqual(nbPerm, { modules: [NOTEBOOK_PROTOCOL_URI], access: 'read' });
+    assert.deepEqual((wNb.result as Record<string, unknown>).permissionRequest, {
+      modules: [NOTEBOOK_PROTOCOL_URI],
+      access: 'read',
+    });
     mode = 'charts';
     const d1 = await turn('1', { text: 'Chart my numbers and draw two golden dogs.' });
     assert.deepEqual(imgs, ['ok', 'ok', 'limit_reached']);
-    const atts = (d1.result as { assistantMessage: { attachments?: unknown[] } }).assistantMessage.attachments ?? [];
-    assert.equal(atts.length, 6);
+    assert.equal(
+      ((d1.result as { assistantMessage: { attachments?: unknown[] } }).assistantMessage.attachments ?? []).length,
+      6,
+    );
     const ev = `{"operation":"commit","module":"${EVENTS}","path":"event","operationId":"p2-ev","data":{"title":"Sync","startsAt":"2026-12-22T10:00:00Z"}}`;
     seedEventId = (await dwn(ev)).recordId!;
     [mode, failSandbox] = ['bad_ref', true];
@@ -952,10 +678,10 @@ test('Batch 1 chat correctness: authorizedModules prefetched, zombie state.saves
     assert.equal((d2.progress?.steps ?? []).find(s => s.id === 'code-1')?.status, 'failed');
     assert.equal((updateRefOut as { status: string }).status, 'invalid_records');
     assert.match(JSON.stringify(updateRefOut), /place|does not exist/i);
-    const attJ = `{"operation":"write-attachment","operationId":"p2-att","filename":"c.png","mimeType":"image/png","data":"${pngB64}"}`;
+    const attJ = `{"operation":"write-attachment","operationId":"p2-att","filename":"c.png","mimeType":"image/png","data":"${TINY_PNG_BASE64}"}`;
     const att = await dwn(attJ);
     mode = 'bad_att';
-    const aRef = { recordId: att.recordId!, filename: 'c.png', mimeType: 'image/png', size: png.byteLength };
+    const aRef = { recordId: att.recordId!, filename: 'c.png', mimeType: 'image/png', size: TINY_PNG.byteLength };
     assert.equal((await turn('3', { text: 'What is this?', attachments: [aRef] })).attempts, 1);
     mode = 'entitlement';
     assert.equal((await turn('4', { text: 'Check my watchlist.' }, 'failed')).error?.code, 'QUOTA_EXCEEDED');
@@ -1016,38 +742,50 @@ test('Batch 1 notebook & media tools: credential block, policy enforcement, fini
       model: 'nb-b1-model',
       run: async input => {
         passNum++;
-        const nbWrite = input.tools!.find(t => t.definition.function.name === 'notebook_write')!;
-        const nbRead = input.tools!.find(t => t.definition.function.name === 'notebook_read')!;
-        const saveTool = input.tools!.find(t => t.definition.function.name === 'records_save')!;
-        const fileSaveTool = input.tools!.find(t => t.definition.function.name === 'files_save_attachment');
-        const ctx = { signal: new AbortController().signal, callId: `nb-${scenario}-${passNum}` };
-
+        const callId = `nb-${scenario}-${passNum}`;
         if (scenario === 'cred_block') {
           await assert.rejects(
             () =>
-              nbWrite.execute(
+              execTool(
+                input,
+                'notebook_write',
                 { mode: 'create', title: 'Keys', text: 'My token is sk-proj-1234567890abcdefghijklmnop' },
-                ctx,
+                callId,
               ),
             (err: unknown) => err instanceof JobExecutionError && err.code === 'CREDENTIAL_BLOCKED',
           );
           return inferenceResult('Blocked secret.', { model: 'nb-b1-model' });
         }
         if (scenario === 'policy_disabled') {
-          const out = await nbWrite.execute({ mode: 'append', pageContextId: 'nb1/page1', text: 'Extra line' }, ctx);
-          toolResults.push(out.result);
+          toolResults.push(
+            (
+              await execTool(
+                input,
+                'notebook_write',
+                { mode: 'append', pageContextId: 'nb1/page1', text: 'Extra line' },
+                callId,
+              )
+            ).result,
+          );
           return inferenceResult('Disabled.', { model: 'nb-b1-model' });
         }
         if (scenario === 'pass2_omitted') {
           if (passNum === 1) {
-            const out = await nbWrite.execute(
-              { mode: 'append', pageContextId: 'nb1/page1', text: 'First append line' },
-              ctx,
+            toolResults.push(
+              (
+                await execTool(
+                  input,
+                  'notebook_write',
+                  { mode: 'append', pageContextId: 'nb1/page1', text: 'First append line' },
+                  callId,
+                )
+              ).result,
             );
-            toolResults.push(out.result);
-            await saveTool.execute(
+            await execTool(
+              input,
+              'records_save',
               { module: TASKS, path: 'task', records: [{ title: 'Follow up', state: 'todo' }], requireReview: true },
-              ctx,
+              callId,
             );
           } else {
             pass2HadNotebookWrite = (input.tools ?? []).some(t => t.definition.function.name === 'notebook_write');
@@ -1055,14 +793,23 @@ test('Batch 1 notebook & media tools: credential block, policy enforcement, fini
           return inferenceResult('Appended.', { model: 'nb-b1-model' });
         }
         if (scenario === 'notebook_wait') {
-          const out = await nbRead.execute({ pageContextId: 'nb1/page1' }, ctx);
-          toolResults.push(out.result);
+          toolResults.push((await execTool(input, 'notebook_read', { pageContextId: 'nb1/page1' }, callId)).result);
           return inferenceResult('Need notebook permission.', { model: 'nb-b1-model' });
         }
-        if (scenario === 'media_wait' && fileSaveTool) {
-          const attId = input.attachments?.[0]?.recordId ?? '';
-          const out = await fileSaveTool.execute({ recordId: attId }, ctx);
-          toolResults.push(out.result);
+        if (
+          scenario === 'media_wait' &&
+          input.tools?.some(t => t.definition.function.name === 'files_save_attachment')
+        ) {
+          toolResults.push(
+            (
+              await execTool(
+                input,
+                'files_save_attachment',
+                { recordId: input.attachments?.[0]?.recordId ?? '' },
+                callId,
+              )
+            ).result,
+          );
           return inferenceResult('Need files permission.', { model: 'nb-b1-model' });
         }
         return inferenceResult('Done.', { model: 'nb-b1-model' });
@@ -1077,25 +824,23 @@ test('Batch 1 notebook & media tools: credential block, policy enforcement, fini
 
     // 1. Credential leak blocked before DWN write
     scenario = 'cred_block';
-    const j1 = env.workspace.submit(
-      env.owner,
-      'assistant.turn',
+    await env.runTurn(
       { text: 'Create a note with my key.', conversationKey: 'conv-nb-b1-00001' },
       'nb-1',
+      'succeeded',
+      15_000,
     );
-    await env.untilJob(j1.id, 'succeeded', 15_000);
     assert.equal(notebookWritesCount, 0);
 
     // 2. NOTEBOOK_PROTOCOL_URI capture policy disabled blocks write
     await env.workspace.setPolicy(env.owner, NOTEBOOK_PROTOCOL_URI, 'disabled', 'disable-nb');
     scenario = 'policy_disabled';
-    const j4 = env.workspace.submit(
-      env.owner,
-      'assistant.turn',
+    await env.runTurn(
       { text: 'Append this line to my notes page.', conversationKey: 'conv-nb-b1-00004' },
       'nb-4',
+      'succeeded',
+      15_000,
     );
-    await env.untilJob(j4.id, 'succeeded', 15_000);
     assert.equal((toolResults.at(-1) as { status: string }).status, 'disabled');
     assert.equal(notebookWritesCount, 0);
     await env.workspace.setPolicy(env.owner, NOTEBOOK_PROTOCOL_URI, 'requested', 'reenable-nb');
@@ -1103,33 +848,30 @@ test('Batch 1 notebook & media tools: credential block, policy enforcement, fini
     // 3. Finishing Pass-2 omits notebook_write so resumed turns cannot duplicate notebook appends!
     scenario = 'pass2_omitted';
     passNum = 0;
-    const j5 = env.workspace.submit(
-      env.owner,
-      'assistant.turn',
+    const j5 = await env.runTurn(
       { text: 'Append this line to my notes page and save a follow-up task.', conversationKey: 'conv-nb-b1-00005' },
       'nb-5',
+      'waiting_review',
+      15_000,
     );
-    await env.untilJob(j5.id, 'waiting_review', 15_000);
     assert.equal(notebookWritesCount, 1);
-    const rev5 = (await env.workspace.reviews(env.owner)).find(r => r.jobId === j5.id)!;
-    await env.workspace.decideReviews(env.owner, [{ reviewId: rev5.reviewId, verdict: 'approved' }], 'approve-nb-task');
+    await env.decideJobReviews(j5.id, 'approved', 'approve-nb-task');
     await env.untilJob(j5.id, 'succeeded', 15_000);
     assert.equal(notebookWritesCount, 1, 'Pass-2 resumed turn must NOT duplicate notebook append');
     assert.equal(pass2HadNotebookWrite, false, 'finishing pass must omit notebook_write');
 
-    // 6. JobWaitError on notebook_read DWN call is recorded into ctx.waits -> job transitions to waiting_permission!
+    // 4. JobWaitError on notebook_read DWN call -> job transitions to waiting_permission!
     scenario = 'notebook_wait';
     throwWaitOnNotebookRead = true;
-    const j6 = env.workspace.submit(
-      env.owner,
-      'assistant.turn',
+    await env.runTurn(
       { text: 'Read my notes page.', conversationKey: 'conv-nb-b1-00006' },
       'nb-6',
+      'waiting_permission',
+      15_000,
     );
-    await env.untilJob(j6.id, 'waiting_permission', 15_000);
     assert.equal((toolResults.at(-1) as { status: string }).status, 'waiting_permission');
 
-    // 7. JobWaitError on files_save_attachment DWN call is recorded into ctx.waits -> job transitions to waiting_permission!
+    // 5. JobWaitError on files_save_attachment DWN call -> job transitions to waiting_permission!
     const att = await env.dwn!.execute({
       operation: 'write-attachment',
       operationId: 'media-wait-att',
@@ -1139,17 +881,16 @@ test('Batch 1 notebook & media tools: credential block, policy enforcement, fini
     });
     scenario = 'media_wait';
     throwWaitOnFilePromote = true;
-    const j7 = env.workspace.submit(
-      env.owner,
-      'assistant.turn',
+    await env.runTurn(
       {
         text: 'Save this scan to my Files.',
         conversationKey: 'conv-nb-b1-00007',
         attachments: [{ recordId: att.recordId!, filename: 'scan.txt', mimeType: 'text/plain', size: 17 }],
       },
       'nb-7',
+      'waiting_permission',
+      15_000,
     );
-    await env.untilJob(j7.id, 'waiting_permission', 15_000);
     assert.equal((toolResults.at(-1) as { status: string }).status, 'waiting_permission');
   } finally {
     await env.cleanup();
@@ -1158,7 +899,6 @@ test('Batch 1 notebook & media tools: credential block, policy enforcement, fini
 
 test('Batch 1 records_save dedupe & finishing omission: ignores distinct records, omits write tools on finishing Pass 2, and remaps uncertainFields.recordIndex', async () => {
   const TASKS = findModule('tasks')!.bundle.definition.module;
-  const WATCHLISTS = WATCHLIST_MODULE;
   let stage: 'generic_fields' | 'parent_child' | 'uncertain_remap' = 'generic_fields';
   let pass = 0;
   let pass2WriteTools: string[] = [];
@@ -1171,49 +911,36 @@ test('Batch 1 records_save dedupe & finishing omission: ignores distinct records
       model: 'settled-b1-model',
       run: async input => {
         pass++;
-        const saveTool = input.tools!.find(t => t.definition.function.name === 'records_save');
-        const ctx = { signal: new AbortController().signal, callId: `as-${stage}-${pass}` };
+        const callId = `as-${stage}-${pass}`;
         if (stage === 'generic_fields') {
-          const r1 = await saveTool!.execute(
-            {
-              module: TASKS,
-              path: 'task',
-              records: [{ title: 'Pay water bill', state: 'todo', priority: 'normal' }],
-            },
-            ctx,
-          );
-          outputs.push({ tag: 't1', result: r1.result as Record<string, unknown> });
-          const r2 = await saveTool!.execute(
-            {
-              module: TASKS,
-              path: 'task',
-              records: [{ notes: 'Call electric company', title: 'Call electric', state: 'todo', priority: 'normal' }],
-            },
-            ctx,
-          );
-          outputs.push({ tag: 't2', result: r2.result as Record<string, unknown> });
-          const r3 = await saveTool!.execute(
-            {
-              module: TASKS,
-              path: 'task',
-              records: [{ title: 'Check gas meter', state: 'todo', priority: 'normal' }],
-            },
-            ctx,
-          );
-          outputs.push({ tag: 't3', result: r3.result as Record<string, unknown> });
+          for (const [tag, rec] of [
+            ['t1', { title: 'Pay water bill', state: 'todo', priority: 'normal' }],
+            ['t2', { notes: 'Call electric company', title: 'Call electric', state: 'todo', priority: 'normal' }],
+            ['t3', { title: 'Check gas meter', state: 'todo', priority: 'normal' }],
+          ] as const) {
+            const res = await execTool(
+              input,
+              'records_save',
+              { module: TASKS, path: 'task', records: [rec] },
+              `${callId}-${tag}`,
+            );
+            outputs.push({ tag, result: res.result as Record<string, unknown> });
+          }
           return inferenceResult('Saved tasks.', { model: 'settled-b1-model' });
         }
         if (stage === 'parent_child') {
           if (pass === 1) {
-            await saveTool!.execute(
+            await execTool(
+              input,
+              'records_save',
               {
-                module: WATCHLISTS,
+                module: WATCHLIST_MODULE,
                 path: 'watchlist/stock',
                 parent: { path: 'watchlist', data: { name: 'AI Leaders' } },
                 records: [{ symbol: 'NVDA', state: 'watching' }],
                 requireReview: true,
               },
-              ctx,
+              callId,
             );
           } else {
             pass2WriteTools = (input.tools ?? [])
@@ -1222,33 +949,31 @@ test('Batch 1 records_save dedupe & finishing omission: ignores distinct records
           }
           return inferenceResult('Saved watchlist.', { model: 'settled-b1-model' });
         }
-        if (stage === 'uncertain_remap') {
-          if (pass === 1) {
-            await saveTool!.execute(
-              {
-                module: TASKS,
-                path: 'task',
-                records: [{ title: 'Pay Fiber ISP', state: 'todo' }],
-              },
-              ctx,
-            );
-            // Second call includes already-settled index 0 + new index 1 with uncertainFields on index 1!
-            await saveTool!.execute(
-              {
-                module: TASKS,
-                path: 'task',
-                records: [
-                  { title: 'Pay Fiber ISP', state: 'todo' },
-                  { title: 'Pay Trash Co', state: 'todo', notes: 'Check amount' },
-                ],
-                uncertainFields: [
-                  { recordIndex: 0, field: 'title', reason: 'Should drop with settled index 0' },
-                  { recordIndex: 1, field: 'notes', reason: 'Blurry note on Trash Co' },
-                ],
-              },
-              ctx,
-            );
-          }
+        if (stage === 'uncertain_remap' && pass === 1) {
+          await execTool(
+            input,
+            'records_save',
+            { module: TASKS, path: 'task', records: [{ title: 'Pay Fiber ISP', state: 'todo' }] },
+            `${callId}-1`,
+          );
+          // Second call includes already-settled index 0 + new index 1 with uncertainFields on index 1!
+          await execTool(
+            input,
+            'records_save',
+            {
+              module: TASKS,
+              path: 'task',
+              records: [
+                { title: 'Pay Fiber ISP', state: 'todo' },
+                { title: 'Pay Trash Co', state: 'todo', notes: 'Check amount' },
+              ],
+              uncertainFields: [
+                { recordIndex: 0, field: 'title', reason: 'Should drop with settled index 0' },
+                { recordIndex: 1, field: 'notes', reason: 'Blurry note on Trash Co' },
+              ],
+            },
+            `${callId}-2`,
+          );
           return inferenceResult('Staged Trash Co.', { model: 'settled-b1-model' });
         }
         return inferenceResult('Done.', { model: 'settled-b1-model' });
@@ -1263,13 +988,12 @@ test('Batch 1 records_save dedupe & finishing omission: ignores distinct records
     // 1. Generic shared fields (state/priority) never falsely trigger already_settled
     stage = 'generic_fields';
     pass = 0;
-    const j1 = env.workspace.submit(
-      env.owner,
-      'assistant.turn',
+    await env.runTurn(
       { text: 'Save my water, electric, and gas tasks.', conversationKey: 'conv-as-b1-00001' },
       'as-1',
+      'succeeded',
+      15_000,
     );
-    await env.untilJob(j1.id, 'succeeded', 15_000);
     assert.equal(
       outputs.some(o => o.result.status === 'already_settled'),
       false,
@@ -1279,32 +1003,25 @@ test('Batch 1 records_save dedupe & finishing omission: ignores distinct records
     // 2. Finishing Pass 2 omits mutation tools so parent+child saves cannot be re-proposed!
     stage = 'parent_child';
     pass = 0;
-    const j2 = env.workspace.submit(
-      env.owner,
-      'assistant.turn',
+    const j2 = await env.runTurn(
       { text: 'Create AI Leaders watchlist and track NVDA.', conversationKey: 'conv-as-b1-00002' },
       'as-2',
+      'waiting_review',
+      15_000,
     );
-    await env.untilJob(j2.id, 'waiting_review', 15_000);
-    const pcReviews = (await env.workspace.reviews(env.owner)).filter(r => r.jobId === j2.id);
-    await env.workspace.decideReviews(
-      env.owner,
-      pcReviews.map(r => ({ reviewId: r.reviewId, verdict: 'approved' as const, data: r.candidate.data })),
-      'approve-pc',
-    );
+    await env.decideJobReviews(j2.id, 'approved', 'approve-pc');
     await env.untilJob(j2.id, 'succeeded', 15_000);
     assert.deepEqual(pass2WriteTools, [], 'finishing Pass 2 omits records_{save,update,delete} and notebook_write');
 
     // 3. uncertainFields[].recordIndex remapped cleanly after filtering exact-matched index 0 out!
     stage = 'uncertain_remap';
     pass = 0;
-    const j3 = env.workspace.submit(
-      env.owner,
-      'assistant.turn',
+    const j3 = await env.runTurn(
       { text: 'Save my Fiber ISP and Trash Co tasks.', conversationKey: 'conv-as-b1-00003' },
       'as-3',
+      'waiting_review',
+      15_000,
     );
-    await env.untilJob(j3.id, 'waiting_review', 15_000);
     const remapReviews = (await env.workspace.reviews(env.owner)).filter(r => r.jobId === j3.id);
     assert.equal(remapReviews.length, 1);
     assert.equal(remapReviews[0]!.candidate.data.title, 'Pay Trash Co');

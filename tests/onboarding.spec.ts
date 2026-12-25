@@ -1,6 +1,37 @@
 import { test, expect, type Page } from '@playwright/test';
 import { mockBrowserData } from './browser-data-mock';
-import { mockBackgroundApi, mockStandardApiRoutes } from './background-api-mock';
+import {
+  TINY_PNG_BASE64,
+  deferred,
+  expectNoHorizontalOverflow,
+  makeAccountOverview,
+  mockBackgroundApi,
+  mockStandardApiRoutes,
+  openNavigation,
+} from './background-api-mock';
+
+const makeEntitlements = (overrides: Record<string, unknown> = {}) => ({
+  accountId: 'did:jwk:user',
+  suspended: false,
+  vmSeatExpiresAt: null,
+  vmSeatActive: false,
+  llmGrantedMicros: 0,
+  llmSpentMicros: 0,
+  llmRemainingMicros: 0,
+  entitlementsEnforced: true,
+  grants: [],
+  ...overrides,
+});
+
+const makeRedeemSuccess = (vmSeatExpiresAt = '2027-01-16T23:59:59.000Z') => ({
+  redeemed: { redeemedCount: 2, addedVmDays: 30, addedLlmMicros: 5_000_000 },
+  status: makeEntitlements({
+    vmSeatExpiresAt,
+    vmSeatActive: true,
+    llmGrantedMicros: 5_000_000,
+    llmRemainingMicros: 5_000_000,
+  }),
+});
 
 async function setupOnboardingFixture(
   page: Page,
@@ -18,7 +49,7 @@ async function setupOnboardingFixture(
     onWalletConnect?: () => Promise<void>;
     walletConnectError?: string;
     onBackgroundSession?: () => Promise<void>;
-    overview?: unknown;
+    overview?: unknown | (() => unknown);
     inferError?: { status: number; body: unknown };
   } = {},
 ) {
@@ -34,12 +65,9 @@ async function setupOnboardingFixture(
 
   await mockStandardApiRoutes(page, records, {
     status: { model: 'test/provider-model' },
+    overview: options.overview ?? null,
     onRoute: async ({ path, method, body, json }) => {
-      if (path === '/api/account/overview') {
-        await (options.overview ? json(options.overview) : json({ error: 'Not found' }, 404));
-        return true;
-      }
-      if (path === '/__dwn-test/wallet/connect') {
+      if (path === '/__dwn-test/wallet/connect' && (options.onWalletConnect || options.walletConnectError)) {
         if (options.onWalletConnect) await options.onWalletConnect();
         if (options.walletConnectError) {
           await json({ error: options.walletConnectError }, 400);
@@ -74,18 +102,10 @@ async function setupOnboardingFixture(
       const method = route.request().method();
       if (path === '/api/background/session' && options.onBackgroundSession) {
         await options.onBackgroundSession();
-        return route.fulfill({
-          status: 200,
-          contentType: 'application/json',
-          body: JSON.stringify({ ready: true, modules: [] }),
-        });
+        return route.fulfill({ json: { ready: true, modules: [] } });
       }
       if (path === '/api/background/jobs' && method === 'POST' && options.inferError) {
-        return route.fulfill({
-          status: options.inferError.status,
-          contentType: 'application/json',
-          body: JSON.stringify(options.inferError.body),
-        });
+        return route.fulfill({ status: options.inferError.status, json: options.inferError.body });
       }
       return route.fallback();
     });
@@ -119,11 +139,7 @@ test('shows invite-first onboarding card with starter preview and avoids horizon
   await expect(inviteInput).toBeVisible();
 
   await page.route('https://mint.enbox.id/v1/invites/info', route =>
-    route.fulfill({
-      status: 200,
-      contentType: 'application/json',
-      body: JSON.stringify({ valid: true, credits: 104, remainingUses: 1, expiresAt: null }),
-    }),
+    route.fulfill({ json: { valid: true, credits: 104, remainingUses: 1, expiresAt: null } }),
   );
   await inviteInput.fill('ENBOX-STARTER-104');
   await onboarding.getByRole('button', { name: 'Check', exact: true }).click();
@@ -142,28 +158,22 @@ test('shows invite-first onboarding card with starter preview and avoids horizon
   );
   await expect(onboarding).toContainText('Settings → Plan & Credits');
 
-  await expect.poll(() => page.evaluate(() => document.documentElement.scrollWidth <= window.innerWidth)).toBe(true);
+  await expectNoHorizontalOverflow(page);
 
   await page.setViewportSize({ width: 390, height: 844 });
-  await expect.poll(() => page.evaluate(() => document.documentElement.scrollWidth <= window.innerWidth)).toBe(true);
+  await expectNoHorizontalOverflow(page);
 });
 
 test('walks through live wallet opening and workspace setup progress before showing the connected banner', async ({
   page,
 }) => {
-  let releaseWallet!: () => void;
-  const walletGate = new Promise<void>(resolve => {
-    releaseWallet = resolve;
-  });
-  let releaseWorkspace!: () => void;
-  const workspaceGate = new Promise<void>(resolve => {
-    releaseWorkspace = resolve;
-  });
+  const walletGate = deferred();
+  const workspaceGate = deferred();
 
   await setupOnboardingFixture(page, {
     connected: false,
-    onWalletConnect: () => walletGate,
-    onBackgroundSession: () => workspaceGate,
+    onWalletConnect: () => walletGate.promise,
+    onBackgroundSession: () => workspaceGate.promise,
   });
 
   await page.goto('/');
@@ -173,11 +183,11 @@ test('walks through live wallet opening and workspace setup progress before show
   await expect(page.getByText('Waiting for Enbox Wallet…')).toBeVisible();
   await expect(page.getByRole('button', { name: /Opening Enbox Wallet/ })).toBeDisabled();
 
-  releaseWallet();
+  walletGate.resolve();
   await expect(page.getByText('Enbox Wallet connected')).toBeVisible();
   await expect(page.getByText('Checking your Briand workspace…')).toBeVisible();
 
-  releaseWorkspace();
+  workspaceGate.resolve();
   await expect(page.getByText('Wallet connected.')).toBeVisible();
   await expect(page.getByRole('textbox', { name: 'Message Briand' })).toBeVisible();
   await expect(page.getByRole('button', { name: 'Save a watchlist' })).toBeVisible();
@@ -208,19 +218,13 @@ test('shows friendly AI credits message on 402 and renders Plan & Credits, Works
       status: 402,
       body: { error: 'Insufficient Briand LLM credits.', code: 'LLM_CREDITS_REQUIRED' },
     },
-    overview: {
-      accountId: 'did:jwk:user',
-      mintUrl: 'https://mint.enbox.id',
-      walletCreditsUrl: 'https://wallet.enbox.id/settings/credits',
-      entitlements: {
-        accountId: 'did:jwk:user',
-        suspended: false,
+    overview: makeAccountOverview({
+      entitlements: makeEntitlements({
         vmSeatExpiresAt: '2026-12-30T00:00:00.000Z',
         vmSeatActive: true,
         llmGrantedMicros: 5_000_000,
         llmSpentMicros: 1_500_000,
         llmRemainingMicros: 3_500_000,
-        entitlementsEnforced: true,
         grants: [
           {
             grantId: 'g-1',
@@ -232,7 +236,7 @@ test('shows friendly AI credits message on 402 and renders Plan & Credits, Works
             createdAt: '2026-11-20T00:00:00.000Z',
           },
         ],
-      },
+      }),
       llmUsage: {
         totalSpentMicros: 1_500_000,
         periodSpentMicros: 1_500_000,
@@ -245,7 +249,6 @@ test('shows friendly AI credits message on 402 and renders Plan & Credits, Works
       },
       workspace: {
         provisioned: true,
-        provider: 'cloudflare',
         status: 'running',
         region: 'wnam',
         tier: 'starter',
@@ -280,7 +283,7 @@ test('shows friendly AI credits message on 402 and renders Plan & Credits, Works
           },
         ],
       },
-    },
+    }),
   });
 
   await page.goto('/');
@@ -320,7 +323,7 @@ test('shows friendly AI credits message on 402 and renders Plan & Credits, Works
   await expect(page.getByText('Default reply model:')).toBeVisible();
 
   await page.setViewportSize({ width: 390, height: 844 });
-  await expect.poll(() => page.evaluate(() => document.documentElement.scrollWidth <= window.innerWidth)).toBe(true);
+  await expectNoHorizontalOverflow(page);
 });
 
 test('shows friendly waking message on 503 SERVICE_WAKING and offline banner', async ({ page, context }) => {
@@ -345,10 +348,7 @@ test('shows friendly waking message on 503 SERVICE_WAKING and offline banner', a
   await expect(page.getByText('You’re offline.')).toHaveCount(0);
 });
 
-const TINY_PNG = Buffer.from(
-  'iVBORw0KGgoAAAANSUhEUgAAAAEAAAABCAYAAAAfFcSJAAAADUlEQVR42mP8z8BQDwAEhQGAhKmMIQAAAABJRU5ErkJggg==',
-  'base64',
-);
+const TINY_PNG = Buffer.from(TINY_PNG_BASE64, 'base64');
 
 test('opens the profile onboarding wizard for a newly-created placeholder profile, saves public and private fields, and never repeats after reload', async ({
   page,
@@ -403,20 +403,14 @@ test('opens the profile onboarding wizard for a newly-created placeholder profil
     fixture.records.memory.some(mem => mem.slotKey === 'profile:real_name' && mem.content === 'Real name: Liran Cohen'),
   ).toBe(true);
 
-  const openNavIfMobile = async () => {
-    await page.locator('.app-shell').waitFor({ state: 'visible' });
-    const menu = page.getByRole('button', { name: 'Open navigation' });
-    if (await menu.isVisible()) await menu.click();
-  };
-
-  await openNavIfMobile();
+  await openNavigation(page);
   const accountButton = page.getByRole('button', { name: /Settings and identity/ });
   await expect(accountButton).toContainText('Liran');
   await expect(accountButton.locator('img.account-avatar-img')).toBeVisible();
 
   await page.reload();
   await expect(page.getByRole('dialog', { name: 'Set up your profile' })).toHaveCount(0);
-  await openNavIfMobile();
+  await openNavigation(page);
   await expect(page.getByRole('button', { name: /Settings and identity/ })).toContainText('Liran');
 });
 
@@ -433,7 +427,7 @@ test('skipping profile onboarding remembers dismissal and allows editing later f
 
   const wizard = page.getByRole('dialog', { name: 'Set up your profile' });
   await expect(wizard).toBeVisible();
-  await expect.poll(() => page.evaluate(() => document.documentElement.scrollWidth <= window.innerWidth)).toBe(true);
+  await expectNoHorizontalOverflow(page);
 
   await wizard.getByRole('button', { name: 'Skip for now', exact: true }).click();
   await expect(wizard).toHaveCount(0);
@@ -444,8 +438,7 @@ test('skipping profile onboarding remembers dismissal and allows editing later f
   await expect(page.getByRole('textbox', { name: 'Message Briand' })).toBeVisible();
   await expect(page.getByRole('dialog', { name: 'Set up your profile' })).toHaveCount(0);
 
-  const menu = page.getByRole('button', { name: 'Open navigation' });
-  if (await menu.isVisible()) await menu.click();
+  await openNavigation(page);
   await page.getByRole('button', { name: /Settings and identity/ }).click();
 
   await expect(page.getByRole('heading', { name: 'Your profile' })).toBeVisible();
@@ -460,7 +453,7 @@ test('skipping profile onboarding remembers dismissal and allows editing later f
 
   await expect(page.locator('.settings-profile-card')).toContainText('Morgan');
   await page.setViewportSize({ width: 390, height: 844 });
-  await expect.poll(() => page.evaluate(() => document.documentElement.scrollWidth <= window.innerWidth)).toBe(true);
+  await expectNoHorizontalOverflow(page);
 });
 
 test('opens the profile onboarding wizard pre-filled with wallet placeholder name, avatar, and hero, and allows keeping them', async ({
@@ -524,8 +517,7 @@ test('updating profile in Settings immediately updates Settings card and Sidebar
   await expect(page.locator('.settings-profile-card')).toContainText('Liran Cohen');
   await expect(page.locator('.settings-profile-card')).toContainText('Updated in Settings');
 
-  const menu = page.getByRole('button', { name: 'Open navigation' });
-  if (await menu.isVisible()) await menu.click();
+  await openNavigation(page);
   const accountButton = page.getByRole('button', { name: /Settings and identity/ });
   await expect(accountButton).toContainText('Liran Cohen');
 });
@@ -535,28 +527,17 @@ test('keeps invite draft separate from confirmed state, ignores out-of-order che
 }) => {
   await setupOnboardingFixture(page, { connected: false });
   const checkedCodes: string[] = [];
-  let releaseFirstCheck!: () => void;
-  const firstCheckGate = new Promise<void>(resolve => {
-    releaseFirstCheck = resolve;
-  });
+  const firstCheckGate = deferred();
 
   await page.route('https://mint.enbox.id/v1/invites/info', async route => {
     const body = route.request().postDataJSON() as { inviteCode?: string };
     const code = body?.inviteCode ?? '';
     checkedCodes.push(code);
     if (code === 'ENBOX-SLOW-2CR') {
-      await firstCheckGate;
-      return route.fulfill({
-        status: 200,
-        contentType: 'application/json',
-        body: JSON.stringify({ valid: true, credits: 2, remainingUses: 1, expiresAt: null }),
-      });
+      await firstCheckGate.promise;
+      return route.fulfill({ json: { valid: true, credits: 2, remainingUses: 1, expiresAt: null } });
     }
-    return route.fulfill({
-      status: 200,
-      contentType: 'application/json',
-      body: JSON.stringify({ valid: true, credits: 104, remainingUses: 1, expiresAt: null }),
-    });
+    return route.fulfill({ json: { valid: true, credits: 104, remainingUses: 1, expiresAt: null } });
   });
 
   // Deep link validates once automatically
@@ -575,7 +556,7 @@ test('keeps invite draft separate from confirmed state, ignores out-of-order che
   await onboarding.getByRole('button', { name: 'Check', exact: true }).click();
   await expect.poll(() => checkedCodes.length).toBe(2);
   await inviteInput.fill('ENBOX-NEW-DRAFT');
-  releaseFirstCheck();
+  firstCheckGate.resolve();
   await page.waitForTimeout(50);
   await expect(onboarding).not.toContainText('2 credits');
 
@@ -617,90 +598,33 @@ test('prioritizes pending Briand credit recovery in Settings, blocks competing i
     );
   });
 
-  await page.route('https://mint.enbox.id/**', async route => {
-    mintCalls += 1;
-    return route.fulfill({
-      status: 500,
-      contentType: 'application/json',
-      body: JSON.stringify({ error: 'Mint should not be called' }),
-    });
-  });
+  await page.route(
+    'https://mint.enbox.id/**',
+    route => ((mintCalls += 1), route.fulfill({ status: 500, json: { error: 'Mint should not be called' } })),
+  );
 
-  const records: Record<string, any[]> = { conversation: [], message: [], run: [], memory: [] };
-  await mockStandardApiRoutes(page, records, {
-    onRoute: async ({ path, method, json }) => {
-      if (path === '/api/account/overview') {
-        overviewCalls += 1;
-        await json({
-          accountId: 'did:jwk:user',
-          mintUrl: 'https://mint.enbox.id',
-          walletCreditsUrl: 'https://wallet.enbox.id/settings/credits',
-          entitlements: {
-            accountId: 'did:jwk:user',
-            suspended: false,
-            vmSeatExpiresAt: llmRemainingMicros > 0 ? '2027-01-15T00:00:00.000Z' : null,
-            vmSeatActive: llmRemainingMicros > 0,
-            llmGrantedMicros: llmRemainingMicros,
-            llmSpentMicros: 0,
-            llmRemainingMicros,
-            entitlementsEnforced: true,
-            grants: [],
-          },
-          llmUsage: {
-            totalSpentMicros: 0,
-            periodSpentMicros: 0,
-            periodInputTokens: 0,
-            periodOutputTokens: 0,
-            periodCalls: 0,
-            from: '2026-11-01T00:00:00.000Z',
-            to: '2026-12-16T00:00:00.000Z',
-            byPurpose: [],
-          },
-          workspace: {
-            provisioned: false,
-            provider: 'cloudflare',
-            status: 'none',
-            region: null,
-            tier: null,
-            vcpus: null,
-            memoryMb: null,
-            volumeGb: null,
-            activeComputeSeconds: 0,
-            activeHours: 0,
-            activeStartedAt: null,
-            updatedAt: null,
-          },
-          storage: { dwnNodes: [] },
-        });
-        return true;
-      }
-      if (path === '/api/entitlements/redeem' && method === 'POST') {
-        redeemCalls += 1;
-        if (redeemMode === 'ambiguous409') {
-          await json({ error: 'Token already spent.', code: 'TOKEN_ALREADY_SPENT' }, 409);
-          return true;
-        }
-        llmRemainingMicros = 5_000_000;
-        await json({
-          redeemed: { redeemedCount: 2, addedVmDays: 30, addedLlmMicros: 5_000_000 },
-          status: {
-            accountId: 'did:jwk:user',
-            suspended: false,
-            vmSeatExpiresAt: '2027-01-15T00:00:00.000Z',
-            vmSeatActive: true,
-            llmGrantedMicros: 5_000_000,
-            llmSpentMicros: 0,
-            llmRemainingMicros: 5_000_000,
-            entitlementsEnforced: true,
-            grants: [],
-          },
-        });
-        return true;
-      }
-      return false;
+  await setupOnboardingFixture(page, {
+    connected: true,
+    overview: () => {
+      overviewCalls += 1;
+      return makeAccountOverview({
+        entitlements: makeEntitlements({
+          vmSeatExpiresAt: llmRemainingMicros > 0 ? '2027-01-15T00:00:00.000Z' : null,
+          vmSeatActive: llmRemainingMicros > 0,
+          llmGrantedMicros: llmRemainingMicros,
+          llmRemainingMicros,
+        }),
+      });
     },
   });
-  await mockBackgroundApi(page, records);
+  await page.route('**/api/entitlements/redeem', route => {
+    redeemCalls += 1;
+    if (redeemMode === 'ambiguous409') {
+      return route.fulfill({ status: 409, json: { error: 'Token already spent.', code: 'TOKEN_ALREADY_SPENT' } });
+    }
+    llmRemainingMicros = 5_000_000;
+    return route.fulfill({ json: makeRedeemSuccess('2027-01-15T00:00:00.000Z') });
+  });
 
   await page.goto('/?view=settings');
   const finishBtn = page.getByRole('button', { name: 'Finish applying' });
@@ -751,20 +675,13 @@ test('recovers from temporary workspace setup failure, releases busy controls, a
   // Override /api/background/session to fail until user clicks Retry connection
   await page.route(
     url => url.pathname === '/api/background/session',
-    async route => {
-      if (failSession) {
-        return route.fulfill({
-          status: 500,
-          contentType: 'application/json',
-          body: JSON.stringify({ error: 'Workspace temporarily unavailable', code: 'WORKSPACE_UNAVAILABLE' }),
-        });
-      }
-      return route.fulfill({
-        status: 200,
-        contentType: 'application/json',
-        body: JSON.stringify({ ready: true, modules: [] }),
-      });
-    },
+    route =>
+      failSession
+        ? route.fulfill({
+            status: 500,
+            json: { error: 'Workspace temporarily unavailable', code: 'WORKSPACE_UNAVAILABLE' },
+          })
+        : route.fulfill({ json: { ready: true, modules: [] } }),
   );
 
   await page.goto('/');
@@ -843,9 +760,7 @@ test('editing a prefilled invite and clicking Continue directly claims only the 
 
   await page.route('https://mint.enbox.id/.well-known/mint-config.json', route =>
     route.fulfill({
-      status: 200,
-      contentType: 'application/json',
-      body: JSON.stringify({
+      json: {
         version: 1,
         issuer: 'https://mint.enbox.id',
         suite: 'RSABSSA-SHA384-PSS-Randomized',
@@ -862,33 +777,25 @@ test('editing a prefilled invite and clicking Continue directly claims only the 
         currentEpoch: '2026-Q4',
         keys,
         issuedAt: '2026-12-01T00:00:00Z',
-      }),
+      },
     }),
   );
   await page.route('https://mint.enbox.id/v1/invites/info', async route => {
     const body = route.request().postDataJSON() as { inviteCode: string };
     previewCodes.push(body.inviteCode);
     events.push(`preview:${body.inviteCode}`);
-    return route.fulfill({
-      status: 200,
-      contentType: 'application/json',
-      body: JSON.stringify({ valid: true, credits: 104, remainingUses: 1, expiresAt: null }),
-    });
+    return route.fulfill({ json: { valid: true, credits: 104, remainingUses: 1, expiresAt: null } });
   });
   await page.route('https://mint.enbox.id/v1/invites/redeem', async route => {
     const body = route.request().postDataJSON() as { inviteCode: string };
     claimedCodes.push(body.inviteCode);
     events.push(`redeem:${body.inviteCode}`);
     // Stop cleanly here after proving exact inviteCode reached /v1/invites/redeem before wallet launch
-    return route.fulfill({
-      status: 400,
-      contentType: 'application/json',
-      body: JSON.stringify({ error: 'INTERCEPTED_CLAIM_FOR_TEST' }),
-    });
+    return route.fulfill({ status: 400, json: { error: 'INTERCEPTED_CLAIM_FOR_TEST' } });
   });
   await page.route('**/__dwn-test/wallet/connect', async route => {
     events.push('wallet:connect');
-    return route.fulfill({ status: 200, contentType: 'application/json', body: JSON.stringify({ ok: true }) });
+    return route.fulfill({ json: { ok: true } });
   });
 
   // Case 1: Deep-linked FIRST -> preview settles -> replace with SECOND -> click Continue directly
@@ -948,18 +855,12 @@ test('gateway-only pending credit retry on reload makes zero Mint config calls a
   await setupOnboardingFixture(page, { connected: true });
   await page.route('https://mint.enbox.id/**', route => {
     mintCalls += 1;
-    return route.fulfill({
-      status: 503,
-      contentType: 'application/json',
-      body: JSON.stringify({ error: 'Mint unreachable' }),
-    });
+    return route.fulfill({ status: 503, json: { error: 'Mint unreachable' } });
   });
   await page.route('**/api/entitlements/redeem', route => {
     redeemCalls += 1;
     return route.fulfill({
-      status: 200,
-      contentType: 'application/json',
-      body: JSON.stringify({
+      json: {
         redeemed: {
           addedVmDays: 30,
           addedLlmMicros: 0,
@@ -974,7 +875,7 @@ test('gateway-only pending credit retry on reload makes zero Mint config calls a
           llmUsedMicros: 0,
           enforced: true,
         },
-      }),
+      },
     });
   });
 
@@ -1004,86 +905,19 @@ test('two-tab stale Clear pending preserves replacement pending credits, matchin
     let appliedBatches: string[][] = [];
 
     const setupSettingsTab = async (p: typeof tab1) => {
-      await setupOnboardingFixture(p, { connected: true });
-      await p.route(
-        url => url.pathname === '/api/account/overview',
-        route =>
-          route.fulfill({
-            status: 200,
-            contentType: 'application/json',
-            body: JSON.stringify({
-              accountId: 'did:jwk:user',
-              mintUrl: 'https://mint.enbox.id',
-              walletCreditsUrl: 'https://wallet.enbox.id/settings/credits',
-              entitlements: {
-                accountId: 'did:jwk:user',
-                suspended: false,
-                vmSeatExpiresAt: null,
-                vmSeatActive: false,
-                llmGrantedMicros: 0,
-                llmSpentMicros: 0,
-                llmRemainingMicros: 0,
-                entitlementsEnforced: true,
-                grants: [],
-              },
-              llmUsage: {
-                totalSpentMicros: 0,
-                periodSpentMicros: 0,
-                periodInputTokens: 0,
-                periodOutputTokens: 0,
-                periodCalls: 0,
-                from: '2026-11-01T00:00:00.000Z',
-                to: '2026-12-16T00:00:00.000Z',
-                byPurpose: [],
-              },
-              workspace: {
-                provisioned: false,
-                provider: 'cloudflare',
-                status: 'none',
-                region: null,
-                tier: null,
-                vcpus: null,
-                memoryMb: null,
-                volumeGb: null,
-                activeComputeSeconds: 0,
-                activeHours: 0,
-                activeStartedAt: null,
-                updatedAt: null,
-              },
-              storage: { dwnNodes: [] },
-            }),
-          }),
-      );
+      await setupOnboardingFixture(p, {
+        connected: true,
+        overview: makeAccountOverview({ entitlements: makeEntitlements() }),
+      });
       await p.route(
         url => url.pathname === '/api/entitlements/redeem',
         route => {
           const body = route.request().postDataJSON() as { blindTokens?: Array<{ msg: string }> };
           if (redeemBehavior === 'ambiguous409') {
-            return route.fulfill({
-              status: 409,
-              contentType: 'application/json',
-              body: JSON.stringify({ error: 'Token already spent.', code: 'TOKEN_ALREADY_SPENT' }),
-            });
+            return route.fulfill({ status: 409, json: { error: 'Token already spent.', code: 'TOKEN_ALREADY_SPENT' } });
           }
           appliedBatches.push((body.blindTokens ?? []).map(t => t.msg));
-          return route.fulfill({
-            status: 200,
-            contentType: 'application/json',
-            body: JSON.stringify({
-              redeemed: { redeemedCount: 2, addedVmDays: 30, addedLlmMicros: 5_000_000 },
-              status: {
-                accountId: 'did:jwk:user',
-                suspended: false,
-                vmSeatExpiresAt: '2027-01-16T23:59:59.000Z',
-                vmSeatActive: true,
-                llmGrantedMicros: 5_000_000,
-                llmSpentMicros: 0,
-                llmRemainingMicros: 5_000_000,
-                entitlementsEnforced: true,
-                grants: [],
-              },
-            }),
-          });
+          return route.fulfill({ json: makeRedeemSuccess() });
         },
       );
     };
@@ -1196,18 +1030,9 @@ test('two-tab stale Clear pending preserves replacement pending credits, matchin
     });
     await tab3.route('**/api/onboarding/storage-handoff/handoff-2cr-only', route => {
       deleteCalls += 1;
-      if (deleteCalls === 1) {
-        return route.fulfill({
-          status: 503,
-          contentType: 'application/json',
-          body: JSON.stringify({ error: 'Temporary gateway outage' }),
-        });
-      }
-      return route.fulfill({
-        status: 200,
-        contentType: 'application/json',
-        body: JSON.stringify({ found: true, reclaimed: false, claimed: true }),
-      });
+      return deleteCalls === 1
+        ? route.fulfill({ status: 503, json: { error: 'Temporary gateway outage' } })
+        : route.fulfill({ json: { found: true, reclaimed: false, claimed: true } });
     });
 
     await tab3.goto('/');

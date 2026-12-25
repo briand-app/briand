@@ -10,6 +10,7 @@ import { CloudCoordinator } from './cloud-coordinator.js';
 import { FleetLedger } from './fleet-ledger.js';
 import { CloudflareContainerProvisioner } from './cf-container-provisioner.js';
 import { LocalWorkerMachineProvisioner } from './local-worker-provisioner.js';
+import { WorkerMachineRuntime, ensureSealedMachinePublicKeys } from './worker-machine-runtime.js';
 
 function listAllFilesRecursive(dir: string): string[] {
   const results: string[] = [];
@@ -346,6 +347,34 @@ describe('Split-plane per-user machine isolation, zero-key Gateway and suspend/w
         if (v === undefined) delete process.env[k];
         else process.env[k] = v;
       }
+    }
+  });
+
+  it('WorkerMachineRuntime v2 sealed enclave keys survive machine replacement and bind to ownerDid', async () => {
+    const rootDir = mkdtempSync(join(tmpdir(), 'enbox-enclave-replace-'));
+    const dataDir = join(rootDir, 'worker-volume');
+    const prevSecret = process.env.ENBOX_MACHINE_VOLUME_SECRET;
+    delete process.env.ENBOX_MACHINE_VOLUME_SECRET;
+    const ownerDid = 'did:example:enclave-replace-owner';
+    let runtime2: WorkerMachineRuntime | undefined;
+    let wrongOwner: WorkerMachineRuntime | undefined;
+    try {
+      const keys1 = await ensureSealedMachinePublicKeys(dataDir, ownerDid, 'mach-1');
+      runtime2 = new WorkerMachineRuntime({ ownerDid, machineId: 'mach-2', dataDir, useBwrap: false });
+      assert.deepEqual((await runtime2.getPublicKeys()).enclavePublicKeyJwk, keys1.enclavePublicKeyJwk);
+
+      wrongOwner = new WorkerMachineRuntime({
+        ownerDid: 'did:example:different-owner',
+        machineId: 'mach-2',
+        dataDir,
+        useBwrap: false,
+      });
+      await assert.rejects(wrongOwner.getPublicKeys());
+    } finally {
+      await runtime2?.close();
+      await wrongOwner?.close();
+      if (prevSecret !== undefined) process.env.ENBOX_MACHINE_VOLUME_SECRET = prevSecret;
+      rmSync(rootDir, { recursive: true, force: true });
     }
   });
 });

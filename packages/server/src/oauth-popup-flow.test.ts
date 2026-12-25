@@ -1,356 +1,138 @@
 import assert from 'node:assert/strict';
-import { randomBytes } from 'node:crypto';
-import { mkdtempSync, rmSync } from 'node:fs';
-import { tmpdir } from 'node:os';
 import { join } from 'node:path';
 import test from 'node:test';
-import { EnboxUserAgent, executeConnectApproval } from '@enbox/agent';
-import { PlatformAgentTestHarness } from '@enbox/agent/test';
-import { ConnectProvider } from '@enbox/connect';
 import { X25519 } from '@enbox/crypto';
-import { Enbox } from '@enbox/api';
-import { BriandProtocol } from '@briand/shared/briand-protocol';
-import { createApp } from './app.js';
-import { InferenceAuth } from './inference-auth.js';
-import { createInProcessDwnRpc } from './test-support/background-dwn-harness.js';
-import { pkceChallenge, startHttpServer } from './test-support/http-test-harness.js';
 import {
   approveWalletConnectRelay,
-  createMcpFixtureInference,
-  parseAuthorizePageHtml,
+  completePopupWalletApproval,
+  createWalletIdentityHarness,
+  exchangeOAuthToken,
+  startAuthorizeTx,
+  startMcpHttpTestServer,
 } from './test-support/mcp-http-harness.js';
-import { OAuthIssuer } from './wallet-oauth/oidc-issuer.js';
 
-const TEST_MASTER_KEY = 'oauth-popup-flow-master-key-32-bytes-ok!';
 const WALLET_ORIGIN = 'https://wallet.enbox.id';
 
-function makeServer(oauthIssuer: OAuthIssuer) {
-  return createApp({
-    origin: 'http://127.0.0.1:5173',
-    auth: new InferenceAuth({
-      managementVerifier: async () => true,
-      audience: ['http://127.0.0.1:5173'],
-      secure: false,
-    }),
-    oauthIssuer,
-    inference: createMcpFixtureInference(),
-  });
-}
-
 test('Same-browser dweb-connect popup flow completes without verification emojis, rotates keys on retry, enforces origin/JWK checks, and preserves relay flow', async () => {
-  const dir = mkdtempSync(join(tmpdir(), 'briand-popup-flow-'));
-  const h = await PlatformAgentTestHarness.setup({
-    agentClass: EnboxUserAgent,
-    agentStores: 'memory',
-    testDataLocation: join(dir, 'agent'),
-  });
-  await h.createAgentDid({ publish: false });
-  h.agent.rpc = createInProcessDwnRpc(h);
-  const alice = await h.createIdentity({
-    name: 'Alice Popup',
-    publish: false,
-    testDwnUrls: ['https://dwn.example.test'],
-  });
-  const aliceEnbox = new Enbox({ agent: h.agent, connectedDid: alice.did.uri });
-  await aliceEnbox.using(BriandProtocol).configure();
-  const resolver = {
-    resolve: async (did: string) => h.agent.did.resolve(did),
-  };
-  const oauthIssuer = new OAuthIssuer({
-    dbPath: join(dir, 'oauth.sqlite'),
-    masterKey: TEST_MASTER_KEY,
+  const wallet = await createWalletIdentityHarness({ name: 'Alice Popup', configureBriand: true });
+  const srv = await startMcpHttpTestServer({
+    dbPath: join(wallet.dir, 'oauth.sqlite'),
     walletConnectUrl: `${WALLET_ORIGIN}/connect/app`,
-    didResolver: resolver as never,
+    didResolver: { resolve: async (did: string) => wallet.harness.agent.did.resolve(did) } as never,
     defaultDwnEndpoints: ['https://dwn.example.test'],
   });
-  const app = makeServer(oauthIssuer);
-  const { server, baseUrl, close: closeServer } = await startHttpServer(app);
 
   try {
-    const client = oauthIssuer.connectController.registerDcrClient({
-      client_name: 'Popup Test App',
-      redirect_uris: ['http://127.0.0.1:9988/cb'],
-    });
-    const startTx = async () => {
-      const verifier = randomBytes(32).toString('base64url');
-      const challenge = pkceChallenge(verifier);
-      const r = await fetch(
-        `${baseUrl}/oauth/authorize?response_type=code&client_id=${encodeURIComponent(client.clientId)}&redirect_uri=${encodeURIComponent('http://127.0.0.1:9988/cb')}&code_challenge=${challenge}&code_challenge_method=S256&resource=${encodeURIComponent(`${baseUrl}/mcp`)}&scope=${encodeURIComponent('memory:read module:read offline_access')}`,
-      );
-      assert.equal(r.status, 200);
-      const parsed = parseAuthorizePageHtml(r, await r.text());
-      return {
-        verifier,
-        transaction_id: parsed.txId,
-        wallet_uri: parsed.walletUri,
-        cookie: parsed.cookie,
-        consentCsrf: parsed.consentCsrf,
-        popupHeaders: (origin = baseUrl) => ({
-          Origin: origin,
-          'Content-Type': 'application/json',
-          Cookie: parsed.cookie,
-          'X-Briand-Consent-Csrf': parsed.consentCsrf,
-        }),
-      };
-    };
+    const redirectUri = 'http://127.0.0.1:9988/cb';
+    const client = srv.grants.registerDcrClient({ client_name: 'Popup Test App', redirect_uris: [redirectUri] });
+    const startTx = (scope = 'memory:read module:read offline_access') =>
+      startAuthorizeTx(srv.baseUrl, { clientId: client.clientId, redirectUri, scope });
+    const postPopup = (
+      t: Awaited<ReturnType<typeof startTx>>,
+      endpoint: 'popup-request' | 'popup-response',
+      body: unknown,
+      origin?: string,
+    ) =>
+      fetch(`${srv.baseUrl}/oauth/authorize/${t.txId}/${endpoint}`, {
+        method: 'POST',
+        headers: t.popupHeaders(origin),
+        body: JSON.stringify(body),
+      });
+    const getStatus = (t: Awaited<ReturnType<typeof startTx>>) =>
+      fetch(`${srv.baseUrl}/oauth/authorize/${t.txId}/status`).then(r => r.json()) as Promise<Record<string, unknown>>;
 
-    // 1. HTML authorize page opens in clean stage="open" with popup button and NO upfront emojis
-    const htmlRes = await fetch(
-      `${baseUrl}/oauth/authorize?response_type=code&client_id=${encodeURIComponent(client.clientId)}&redirect_uri=${encodeURIComponent('http://127.0.0.1:9988/cb')}&code_challenge=${pkceChallenge(randomBytes(32).toString('base64url'))}&code_challenge_method=S256&resource=${encodeURIComponent(`${baseUrl}/mcp`)}&scope=${encodeURIComponent('memory:read')}`,
-      { headers: { Accept: 'text/html' } },
+    // 1. HTML authorize page opens in stage="open" with popup button and NO upfront emojis
+    const htmlTx = await startTx('memory:read');
+    assert.match(htmlTx.html, /data-stage="open"/);
+    assert.match(
+      htmlTx.html,
+      /<button class="btn btn-full" id="open-wallet-btn" type="button">Open Enbox Wallet<\/button>/,
     );
-    assert.equal(htmlRes.status, 200);
-    const html = await htmlRes.text();
-    assert.match(html, /data-stage="open"/);
-    assert.match(html, /<button class="btn btn-full" id="open-wallet-btn" type="button">Open Enbox Wallet<\/button>/);
-    assert.doesNotMatch(html, /Match 3 symbols/);
+    assert.doesNotMatch(htmlTx.html, /Match 3 symbols/);
 
-    // 2. Security checks on popup-request & popup-response
+    // 2. Security checks on popup-request & popup-response (foreign Origin 403, wrong walletOrigin 400, private JWK 400, early response 409)
     const tx = await startTx();
     const priv1 = await X25519.generateKey();
     const pub1 = await X25519.computePublicKey({ key: priv1 });
+    assert.equal(
+      (await postPopup(tx, 'popup-request', { walletEpk: pub1, walletOrigin: WALLET_ORIGIN }, 'https://evil.example'))
+        .status,
+      403,
+    );
+    assert.equal(
+      (await postPopup(tx, 'popup-request', { walletEpk: pub1, walletOrigin: 'https://evil-wallet.example' })).status,
+      400,
+    );
+    assert.equal((await postPopup(tx, 'popup-request', { walletEpk: priv1, walletOrigin: WALLET_ORIGIN })).status, 400);
+    assert.equal((await postPopup(tx, 'popup-response', { payload: 'a.b.c.d.e' })).status, 409);
 
-    // Foreign Origin rejected
-    const badOriginRes = await fetch(`${baseUrl}/oauth/authorize/${tx.transaction_id}/popup-request`, {
-      method: 'POST',
-      headers: tx.popupHeaders('https://evil.example'),
-      body: JSON.stringify({ walletEpk: pub1, walletOrigin: WALLET_ORIGIN }),
+    // 3. First popup request -> reopen rotates key cleanly with no verification_symbols -> idempotent/conflict popup-response -> token exchange
+    const pop1 = await completePopupWalletApproval(srv.baseUrl, tx, wallet.harness, wallet.ownerDid, {
+      walletOrigin: WALLET_ORIGIN,
+      skipSubmit: true,
     });
-    assert.equal(badOriginRes.status, 403);
+    assert.deepEqual([pop1.pop.wallet_origin, pop1.request.reply.mode], [WALLET_ORIGIN, 'post_message']);
+    assert.equal((await getStatus(tx)).verification_symbols, null);
 
-    // Wrong walletOrigin rejected
-    const badWalletOrigin = await fetch(`${baseUrl}/oauth/authorize/${tx.transaction_id}/popup-request`, {
-      method: 'POST',
-      headers: tx.popupHeaders(),
-      body: JSON.stringify({ walletEpk: pub1, walletOrigin: 'https://evil-wallet.example' }),
+    const pop2 = await completePopupWalletApproval(srv.baseUrl, tx, wallet.harness, wallet.ownerDid, {
+      walletOrigin: WALLET_ORIGIN,
     });
-    assert.equal(badWalletOrigin.status, 400);
+    assert.equal(pop2.request.reply.mode, 'post_message');
+    assert.notEqual(pop2.request.nonce, pop1.request.nonce);
 
-    // Private X25519 JWK rejected
-    const privKeyRes = await fetch(`${baseUrl}/oauth/authorize/${tx.transaction_id}/popup-request`, {
-      method: 'POST',
-      headers: tx.popupHeaders(),
-      body: JSON.stringify({ walletEpk: priv1, walletOrigin: WALLET_ORIGIN }),
-    });
-    assert.equal(privKeyRes.status, 400);
+    // Duplicate popup-response is idempotent (200), conflicting payload returns 409
+    assert.equal((await postPopup(tx, 'popup-response', { payload: pop2.sealed })).status, 200);
+    assert.equal((await postPopup(tx, 'popup-response', { payload: 'x.y.z.w.v' })).status, 409);
 
-    // Response before popup-request rejected (409 handshake-required)
-    const earlyResp = await fetch(`${baseUrl}/oauth/authorize/${tx.transaction_id}/popup-response`, {
-      method: 'POST',
-      headers: tx.popupHeaders(),
-      body: JSON.stringify({ payload: 'a.b.c.d.e' }),
-    });
-    assert.equal(earlyResp.status, 409);
-
-    // 3. First popup request issued -> user closes popup -> second popup request rotates key cleanly
-    const pop1Res = await fetch(`${baseUrl}/oauth/authorize/${tx.transaction_id}/popup-request`, {
-      method: 'POST',
-      headers: tx.popupHeaders(),
-      body: JSON.stringify({ walletEpk: pub1, walletOrigin: WALLET_ORIGIN }),
-    });
-    assert.equal(pop1Res.status, 200);
-    const pop1 = (await pop1Res.json()) as { jwe: string; wallet_origin: string };
-    assert.equal(pop1.wallet_origin, WALLET_ORIGIN);
-    const req1 = await ConnectProvider.openRequest({
-      jwe: pop1.jwe,
-      decryption: { mode: 'ecdh-es', recipientPrivateKey: priv1, walletOrigin: WALLET_ORIGIN },
-    });
-    assert.equal(req1.reply.mode, 'post_message');
-
-    // Status poll must NOT show any verification_symbols during same-browser popup flow
-    const statusMid = (await (await fetch(`${baseUrl}/oauth/authorize/${tx.transaction_id}/status`)).json()) as {
-      verification_symbols: unknown;
-    };
-    assert.equal(statusMid.verification_symbols, null);
-
-    // Reopen popup with fresh key pair
-    const priv2 = await X25519.generateKey();
-    const pub2 = await X25519.computePublicKey({ key: priv2 });
-    const pop2Res = await fetch(`${baseUrl}/oauth/authorize/${tx.transaction_id}/popup-request`, {
-      method: 'POST',
-      headers: tx.popupHeaders(),
-      body: JSON.stringify({ walletEpk: pub2, walletOrigin: WALLET_ORIGIN }),
-    });
-    assert.equal(pop2Res.status, 200);
-    const pop2 = (await pop2Res.json()) as { jwe: string };
-    const req2 = await ConnectProvider.openRequest({
-      jwe: pop2.jwe,
-      decryption: { mode: 'ecdh-es', recipientPrivateKey: priv2, walletOrigin: WALLET_ORIGIN },
-    });
-    assert.equal(req2.reply.mode, 'post_message');
-    assert.notEqual(req2.nonce, req1.nonce);
-
-    // Wallet seals approved response WITHOUT handshakeKey (forbidden on post_message)
-    const approvalResult = await executeConnectApproval({
-      agent: h.agent,
-      providerDid: alice.did.uri,
-      request: req2,
-      transport: 'postMessage',
-      verifiedRequesterOrigin: 'https://enbox.id',
-    });
-    const { responseSigner, ...connectApproval } = approvalResult;
-    const sealed2 = await ConnectProvider.sealApprovedResponse({
-      request: req2,
-      providerDid: alice.did.uri,
-      approval: connectApproval,
-      signer: responseSigner,
-    });
-
-    // Submit response, verify duplicate is idempotent, conflicting payload returns 409
-    const respOk = await fetch(`${baseUrl}/oauth/authorize/${tx.transaction_id}/popup-response`, {
-      method: 'POST',
-      headers: tx.popupHeaders(),
-      body: JSON.stringify({ payload: sealed2 }),
-    });
-    assert.equal(respOk.status, 200);
-    assert.deepEqual(await respOk.json(), { received: true, denied: false });
-
-    const respDup = await fetch(`${baseUrl}/oauth/authorize/${tx.transaction_id}/popup-response`, {
-      method: 'POST',
-      headers: tx.popupHeaders(),
-      body: JSON.stringify({ payload: sealed2 }),
-    });
-    assert.equal(respDup.status, 200);
-
-    const respConflict = await fetch(`${baseUrl}/oauth/authorize/${tx.transaction_id}/popup-response`, {
-      method: 'POST',
-      headers: tx.popupHeaders(),
-      body: JSON.stringify({ payload: 'x.y.z.w.v' }),
-    });
-    assert.equal(respConflict.status, 409);
-
-    // Verify completes with 303 redirect containing code and exchanges at /oauth/token
-    const verifyRes = await fetch(`${baseUrl}/oauth/authorize/${tx.transaction_id}/verify`, {
-      method: 'POST',
-      headers: {
-        'Content-Type': 'application/x-www-form-urlencoded',
-        Accept: 'text/html',
-        Cookie: tx.cookie,
-        Origin: baseUrl,
-      },
-      body: new URLSearchParams({
-        consent_csrf: tx.consentCsrf,
-        consent_submitted: '1',
-        consent_mode: 'initial',
-        approved_scopes: 'memory:read module:read offline_access',
-        allowed_memory_scopes: 'fact preference',
-      }).toString(),
-      redirect: 'manual',
+    const verifyRes = await tx.postVerify({
+      consent_submitted: '1',
+      consent_mode: 'initial',
+      approved_scopes: 'memory:read module:read offline_access',
+      allowed_memory_scopes: 'fact preference',
     });
     assert.equal(verifyRes.status, 303);
-    const location = new URL(verifyRes.headers.get('location')!);
-    const code = location.searchParams.get('code');
-    assert.ok(code);
-
-    const tokRes = await fetch(`${baseUrl}/oauth/token`, {
-      method: 'POST',
-      headers: { 'Content-Type': 'application/json' },
-      body: JSON.stringify({
-        grant_type: 'authorization_code',
-        code,
-        client_id: client.clientId,
-        redirect_uri: 'http://127.0.0.1:9988/cb',
-        code_verifier: tx.verifier,
-        resource: `${baseUrl}/mcp`,
-      }),
+    const code = new URL(verifyRes.headers.get('location')!).searchParams.get('code')!;
+    const tok = await exchangeOAuthToken<{ access_token: string; scope: string }>(srv.baseUrl, {
+      grant_type: 'authorization_code',
+      code,
+      client_id: client.clientId,
+      redirect_uri: redirectUri,
+      code_verifier: tx.codeVerifier,
+      resource: `${srv.baseUrl}/mcp`,
     });
-    assert.equal(tokRes.status, 200);
-    const tok = (await tokRes.json()) as { access_token: string; scope: string };
-    assert.ok(tok.access_token);
-    assert.equal(tok.scope, 'memory:read module:read offline_access');
+    assert.deepEqual(
+      [tok.status, Boolean(tok.body.access_token), tok.body.scope],
+      [200, true, 'memory:read module:read offline_access'],
+    );
 
-    // 4. Stale response from superseded popup key fails verification
+    // 4. Stale response sealed for superseded popup key fails verification (401)
     const staleTx = await startTx();
-    const sPriv1 = await X25519.generateKey();
-    const sPub1 = await X25519.computePublicKey({ key: sPriv1 });
-    const sPop1 = (await (
-      await fetch(`${baseUrl}/oauth/authorize/${staleTx.transaction_id}/popup-request`, {
-        method: 'POST',
-        headers: staleTx.popupHeaders(),
-        body: JSON.stringify({ walletEpk: sPub1, walletOrigin: WALLET_ORIGIN }),
-      })
-    ).json()) as { jwe: string };
-    const sReq1 = await ConnectProvider.openRequest({
-      jwe: sPop1.jwe,
-      decryption: { mode: 'ecdh-es', recipientPrivateKey: sPriv1, walletOrigin: WALLET_ORIGIN },
+    const stalePop1 = await completePopupWalletApproval(srv.baseUrl, staleTx, wallet.harness, wallet.ownerDid, {
+      walletOrigin: WALLET_ORIGIN,
+      skipSubmit: true,
     });
-    const sPriv2 = await X25519.generateKey();
-    const sPub2 = await X25519.computePublicKey({ key: sPriv2 });
-    await fetch(`${baseUrl}/oauth/authorize/${staleTx.transaction_id}/popup-request`, {
-      method: 'POST',
-      headers: staleTx.popupHeaders(),
-      body: JSON.stringify({ walletEpk: sPub2, walletOrigin: WALLET_ORIGIN }),
+    await completePopupWalletApproval(srv.baseUrl, staleTx, wallet.harness, wallet.ownerDid, {
+      walletOrigin: WALLET_ORIGIN,
+      skipSubmit: true,
     });
-    const staleApproval = await executeConnectApproval({
-      agent: h.agent,
-      providerDid: alice.did.uri,
-      request: sReq1,
-      transport: 'postMessage',
-      verifiedRequesterOrigin: 'https://enbox.id',
-    });
-    const { responseSigner: staleSigner, ...staleRest } = staleApproval;
-    const staleSealed = await ConnectProvider.sealApprovedResponse({
-      request: sReq1,
-      providerDid: alice.did.uri,
-      approval: staleRest,
-      signer: staleSigner,
-    });
-    await fetch(`${baseUrl}/oauth/authorize/${staleTx.transaction_id}/popup-response`, {
-      method: 'POST',
-      headers: staleTx.popupHeaders(),
-      body: JSON.stringify({ payload: staleSealed }),
-    });
-    const staleVerify = await fetch(`${baseUrl}/oauth/authorize/${staleTx.transaction_id}/verify`, {
-      method: 'POST',
-      headers: {
-        'Content-Type': 'application/x-www-form-urlencoded',
-        Cookie: staleTx.cookie,
-        Origin: baseUrl,
-      },
-      body: new URLSearchParams({ consent_csrf: staleTx.consentCsrf, consent_mode: 'initial' }).toString(),
-      redirect: 'manual',
-    });
-    assert.equal(staleVerify.status, 401);
+    await postPopup(staleTx, 'popup-response', { payload: stalePop1.sealed });
+    assert.equal((await staleTx.postVerify({ consent_mode: 'initial' })).status, 401);
 
     // 5. DENIED popup response marks transaction cancelled
     const denyTx = await startTx();
-    const denyRes = await fetch(`${baseUrl}/oauth/authorize/${denyTx.transaction_id}/popup-response`, {
-      method: 'POST',
-      headers: denyTx.popupHeaders(),
-      body: JSON.stringify({ payload: 'DENIED' }),
-    });
+    const denyRes = await postPopup(denyTx, 'popup-response', { payload: 'DENIED' });
     assert.equal(denyRes.status, 200);
     assert.deepEqual(await denyRes.json(), { received: true, denied: true });
-    const denyStatus = (await (await fetch(`${baseUrl}/oauth/authorize/${denyTx.transaction_id}/status`)).json()) as {
-      status: string;
-    };
-    assert.equal(denyStatus.status, 'cancelled');
+    assert.equal((await getStatus(denyTx)).status, 'cancelled');
 
     // 6. Relay direct_post flow with 3 verification symbols still works alongside popup support
     const relayTx = await startTx();
-    const { symbols } = await approveWalletConnectRelay(relayTx.wallet_uri, h, alice.did.uri);
+    const { symbols } = await approveWalletConnectRelay(relayTx.walletUri, wallet.harness, wallet.ownerDid);
     assert.equal(symbols.length, 3);
-    const relayStatus = (await (await fetch(`${baseUrl}/oauth/authorize/${relayTx.transaction_id}/status`)).json()) as {
-      verification_symbols: unknown[];
-    };
-    assert.equal(relayStatus.verification_symbols.length, 3);
-    const relayVerify = await fetch(`${baseUrl}/oauth/authorize/${relayTx.transaction_id}/verify`, {
-      method: 'POST',
-      headers: {
-        'Content-Type': 'application/x-www-form-urlencoded',
-        Cookie: relayTx.cookie,
-        Origin: baseUrl,
-      },
-      body: new URLSearchParams({ consent_csrf: relayTx.consentCsrf, consent_mode: 'initial' }).toString(),
-      redirect: 'manual',
-    });
-    assert.equal(relayVerify.status, 200);
+    assert.equal(((await getStatus(relayTx)).verification_symbols as unknown[]).length, 3);
+    assert.equal((await relayTx.postVerify({ consent_mode: 'initial' })).status, 200);
   } finally {
-    server.closeAllConnections();
-    await closeServer();
-    oauthIssuer.close();
-    aliceEnbox.close();
-    await (h.agent as EnboxUserAgent).shutdown({ syncStopTimeoutMs: 250 });
-    rmSync(dir, { recursive: true, force: true });
+    await srv.close();
+    await wallet.close();
   }
 });

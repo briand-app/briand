@@ -1,8 +1,215 @@
 import { createServer, type ServerResponse } from 'node:http';
 import type { AddressInfo } from 'node:net';
-import type { Page, Route } from '@playwright/test';
+import { expect, type Page, type Route } from '@playwright/test';
 import { sanitizeAttachmentRefs } from '@briand/shared/attachments';
+import { PROTOCOL_CATALOG } from '@briand/shared/protocol-catalog';
+import { protocolPaths } from '@briand/shared/record-schema';
 import { sanitizeWebSources } from '@briand/shared/web-sources';
+
+export const DEFAULT_TEST_DATE = '2026-11-15T00:00:00Z';
+export const TINY_PNG_BASE64 =
+  'iVBORw0KGgoAAAANSUhEUgAAAAEAAAABCAQAAAC1HAwCAAAAC0lEQVR42mP8/x8AAwMCAO+jRZkAAAAASUVORK5CYII=';
+
+export function deferred<T = void>() {
+  let resolve!: (value: T | PromiseLike<T>) => void;
+  const promise = new Promise<T>(r => {
+    resolve = r;
+  });
+  return { promise, resolve };
+}
+
+export async function openNavigation(page: Page) {
+  await page.locator('.app-shell').waitFor({ state: 'visible' });
+  const menu = page.getByRole('button', { name: 'Open navigation' });
+  if (await menu.isVisible()) await menu.click();
+}
+
+export async function expectNoHorizontalOverflow(page: Page) {
+  await expect.poll(() => page.evaluate(() => document.documentElement.scrollWidth <= window.innerWidth)).toBe(true);
+}
+
+export function makeProtocolFixture(id: string, overrides: Record<string, unknown> & { onlyPaths?: string[] } = {}) {
+  const bundle = PROTOCOL_CATALOG.find(entry => entry.id === id);
+  if (!bundle) throw new Error(`Unknown catalog protocol fixture: ${id}`);
+  const { onlyPaths, ...rest } = overrides;
+  const allPaths = protocolPaths(bundle);
+  return {
+    ...bundle,
+    protocol: bundle.definition.module,
+    authorized: true,
+    writable: true,
+    installed: true,
+    paths: onlyPaths ? allPaths.filter(p => onlyPaths.includes(p.path)) : allPaths,
+    ...rest,
+  };
+}
+
+export function makeAccountOverview(
+  overrides: {
+    accountId?: string;
+    entitlements?: Record<string, unknown> | null;
+    llmUsage?: Record<string, unknown>;
+    workspace?: Record<string, unknown>;
+    storage?: Record<string, unknown>;
+  } = {},
+) {
+  return {
+    accountId: overrides.accountId ?? 'did:jwk:user',
+    mintUrl: 'https://mint.enbox.id',
+    walletCreditsUrl: 'https://wallet.enbox.id/settings/credits',
+    entitlements: overrides.entitlements === undefined ? null : overrides.entitlements,
+    llmUsage: {
+      totalSpentMicros: 0,
+      periodSpentMicros: 0,
+      periodInputTokens: 0,
+      periodOutputTokens: 0,
+      periodCalls: 0,
+      from: '2026-11-01T00:00:00.000Z',
+      to: '2026-12-16T00:00:00.000Z',
+      byPurpose: [],
+      ...overrides.llmUsage,
+    },
+    workspace: {
+      provisioned: false,
+      provider: 'cloudflare',
+      status: 'none',
+      region: null,
+      tier: null,
+      vcpus: null,
+      memoryMb: null,
+      volumeGb: null,
+      activeComputeSeconds: 0,
+      activeHours: 0,
+      activeStartedAt: null,
+      updatedAt: null,
+      ...overrides.workspace,
+    },
+    storage: { dwnNodes: [], ...overrides.storage },
+  };
+}
+
+export async function mockAttachmentStore(
+  page: Page,
+  files: Record<string, { filename: string; mimeType: string; base64?: string; text?: string }>,
+) {
+  const entries = Object.entries(files).map(([id, f]) => ({
+    id,
+    filename: f.filename,
+    mimeType: f.mimeType,
+    base64: f.base64 ?? Buffer.from(f.text ?? '', 'utf8').toString('base64'),
+  }));
+  const fallbackId = entries[0]?.id ?? '';
+  await page.route('**/src/attachment-store.ts*', route =>
+    route.fulfill({
+      contentType: 'application/javascript',
+      body: `
+const files = Object.fromEntries(${JSON.stringify(entries)}.map(f => {
+  const bytes = Uint8Array.from(atob(f.base64), c => c.charCodeAt(0));
+  return [f.id, { filename: f.filename, mimeType: f.mimeType, blob: new Blob([bytes], { type: f.mimeType }), size: bytes.byteLength }];
+}));
+export const inspectAttachmentMimeType = async (blob) => (blob && blob.type) || 'application/octet-stream';
+export const browserAttachments = {
+  authorized: async () => true,
+  ensureAccess: async () => {},
+  saveDraft: async () => { const f = files[${JSON.stringify(fallbackId)}]; return { recordId: ${JSON.stringify(fallbackId)}, filename: f.filename, mimeType: f.mimeType, size: f.size }; },
+  read: async (_owner, id) => files[id] || files[${JSON.stringify(fallbackId)}],
+  removeDraft: async () => {},
+  remove: async () => {},
+};
+`,
+    }),
+  );
+}
+
+export function makeJob(overrides: Record<string, any> & { id: string; kind: string }): Record<string, any> {
+  const status = overrides.status ?? 'succeeded';
+  return {
+    title: overrides.kind === 'assistant.turn' ? 'Continue conversation' : 'Build your app',
+    status,
+    stage: status === 'succeeded' ? 'completed' : status,
+    attempts: 1,
+    maxAttempts: 3,
+    createdAt: DEFAULT_TEST_DATE,
+    updatedAt: DEFAULT_TEST_DATE,
+    nextAttemptAt: DEFAULT_TEST_DATE,
+    ...overrides,
+  };
+}
+
+export function makeReview(
+  overrides: Record<string, any> & {
+    reviewId: string;
+    jobId: string;
+    module: string;
+    path: string;
+    data: Record<string, unknown>;
+  },
+): Record<string, any> {
+  const {
+    reviewId,
+    jobId,
+    module,
+    path,
+    data,
+    candidateId,
+    operation,
+    recordId,
+    confidence,
+    ambiguous,
+    fileRequests,
+    evidence,
+    ...rest
+  } = overrides;
+  const ts = rest.createdAt ?? DEFAULT_TEST_DATE;
+  return {
+    schemaVersion: 1,
+    reviewId,
+    jobId,
+    status: 'pending',
+    reason: 'Automatic saving is not enabled for this module version.',
+    createdAt: ts,
+    updatedAt: ts,
+    ...rest,
+    candidate: {
+      id: candidateId ?? reviewId,
+      module,
+      path,
+      data,
+      confidence: confidence ?? 0.99,
+      evidence: evidence ?? { source: 'site', sourceId: 'm1', excerpt: '' },
+      ...(operation ? { operation } : {}),
+      ...(recordId ? { recordId } : {}),
+      ...(fileRequests ? { fileRequests } : {}),
+      ...(ambiguous !== undefined ? { ambiguous } : {}),
+    },
+  };
+}
+
+export function makeReceipt(
+  overrides: Record<string, any> & { operationId: string; module: string; path: string },
+): Record<string, any> {
+  return {
+    schemaVersion: 1,
+    recordId: `rec-${overrides.operationId}`,
+    operation: 'create',
+    createdAt: DEFAULT_TEST_DATE,
+    ...overrides,
+  };
+}
+
+export function seedConversation(
+  records: Record<string, any[]>,
+  conv: { id: string; title: string; [key: string]: any },
+  messages: Array<Record<string, any>>,
+  defaultDate = DEFAULT_TEST_DATE,
+) {
+  const conversation = { createdAt: defaultDate, updatedAt: defaultDate, ...conv };
+  records.conversation.push(conversation);
+  for (const msg of messages) {
+    records.message.push({ conversationId: conv.id, createdAt: defaultDate, ...msg });
+  }
+  return conversation;
+}
 
 export interface MockRouteContext {
   route: Route;
@@ -11,6 +218,18 @@ export interface MockRouteContext {
   method: string;
   body: any;
   json: (value: unknown, status?: number) => Promise<void>;
+}
+
+export interface MockBackgroundDefaults {
+  modules?: string[];
+  accessReady?: boolean;
+  jobs?: any[];
+  reviews?: any[];
+  receipts?: any[];
+  policies?: any[];
+  apps?: any[];
+  dream?: Record<string, unknown>;
+  onForget?: (body: any) => void;
 }
 
 /**
@@ -24,6 +243,11 @@ export async function mockStandardApiRoutes(
   options: {
     status?: Record<string, unknown>;
     connectors?: Record<string, unknown>;
+    overview?: unknown | (() => unknown);
+    pendingSync?: number;
+    protocols?: any[];
+    protocolRecords?: Record<string, any[]>;
+    background?: MockBackgroundDefaults;
     requests?: Array<{ path: string; method: string; body: any; url?: string }>;
     onRoute?: (ctx: MockRouteContext) => Promise<boolean | void>;
     onUnmatched?: (ctx: MockRouteContext) => Promise<void>;
@@ -63,10 +287,103 @@ export async function mockStandardApiRoutes(
           ...options.connectors,
         });
       }
-      if (path === '/__dwn-test/sync') return json({ remaining: 0 });
+      if (path === '/api/account/overview' && options.overview !== undefined) {
+        const value = typeof options.overview === 'function' ? options.overview() : options.overview;
+        return value ? json(value) : json({ error: 'Not found' }, 404);
+      }
+      if (path === '/api/auth/logout' || path === '/__dwn-test/wallet/connect' || path === '/__dwn-test/wallet/renew') {
+        return json({ ok: true });
+      }
+      if (options.background) {
+        const bg = options.background;
+        if (path === '/api/auth/session') {
+          return json({
+            authenticated: true,
+            ownerDid: 'did:jwk:user',
+            expiresAt: '2099-01-01T00:00:00.000Z',
+            management: true,
+          });
+        }
+        if (path === '/api/background/session') return json({ ready: true, modules: bg.modules ?? [] });
+        if (path === '/api/background/access') return json({ ready: bg.accessReady ?? true });
+        if (path === '/api/background/stream') {
+          return route.fulfill({ status: 200, contentType: 'text/event-stream', body: ': keepalive\n\n' });
+        }
+        if (path === '/api/background/jobs' && method === 'GET') return json({ jobs: bg.jobs ?? [] });
+        if (path === '/api/background/reviews' && method === 'GET') return json({ reviews: bg.reviews ?? [] });
+        if (path === '/api/background/policies') return json({ policies: bg.policies ?? [] });
+        if (path === '/api/background/receipts') return json({ receipts: bg.receipts ?? [] });
+        if (path === '/api/background/apps') return json({ apps: bg.apps ?? [], suggestions: [] });
+        if (path === '/api/background/events') return json({ events: [], cursor: 0 });
+        if (path === '/api/background/briefings') return json({ briefings: [], unreadCount: 0 });
+        if (path === '/api/background/memory/dream' || path === '/api/background/dream') {
+          return json({
+            schedule: null,
+            config: { enabled: false },
+            state: null,
+            activeJob: null,
+            journals: [],
+            backgroundConnected: false,
+            ...bg.dream,
+          });
+        }
+        if (path === '/api/background/forget' && method === 'POST') {
+          bg.onForget?.(body);
+          return json({
+            ok: true,
+            forgottenCount: Array.isArray(body?.recordIds) ? body.recordIds.length : 0,
+            forgottenJobIds: [],
+          });
+        }
+      }
+      if (path === '/__dwn-test/sync') return json({ remaining: options.pendingSync ?? 0 });
       if (path === '/__dwn-test/conversations') return json({ conversations: records.conversation ?? [] });
       if (path === '/__dwn-test/memories') return json({ memories: records.memory ?? [] });
-      if (path === '/__dwn-test/protocols') return json({ protocols: [] });
+      if (path === '/__dwn-test/protocols') return json({ protocols: options.protocols ?? [] });
+      if (options.protocols && path.startsWith('/__dwn-test/protocols/')) {
+        const rest = path.slice('/__dwn-test/protocols/'.length);
+        const isRecords = rest.endsWith('/records');
+        const key = decodeURIComponent(isRecords ? rest.slice(0, -'/records'.length) : rest);
+        const match = options.protocols.find(p => p.id === key || p.protocol === key);
+        if (match) {
+          if (isRecords) {
+            return json({
+              records: options.protocolRecords?.[match.id] ?? options.protocolRecords?.[match.protocol] ?? [],
+            });
+          }
+          return json({ protocol: match });
+        }
+      }
+
+      const convMatch = /^\/__dwn-test\/conversations\/([^/]+)$/.exec(path);
+      if (convMatch) {
+        const id = decodeURIComponent(convMatch[1]!);
+        if (method === 'PATCH') {
+          const conversation = (records.conversation ?? []).find(item => item.id === id);
+          if (conversation) conversation.title = body.title;
+          return json({ conversation });
+        }
+        if (method === 'DELETE') {
+          records.conversation = (records.conversation ?? []).filter(item => item.id !== id);
+          records.message = (records.message ?? []).filter(item => item.conversationId !== id);
+          records.run = (records.run ?? []).filter(item => item.conversationId !== id);
+          return json({ ok: true });
+        }
+      }
+
+      const memMatch = /^\/__dwn-test\/memories\/([^/]+)$/.exec(path);
+      if (memMatch) {
+        const id = decodeURIComponent(memMatch[1]!);
+        if (method === 'PATCH') {
+          const memory = (records.memory ?? []).find(item => item.id === id);
+          if (memory) memory.content = body.content;
+          return json({ memory });
+        }
+        if (method === 'DELETE') {
+          records.memory = (records.memory ?? []).filter(item => item.id !== id);
+          return json({ ok: true });
+        }
+      }
 
       const history = /^\/__dwn-test\/conversations\/([^/]+)\/(messages|runs)$/.exec(path);
       if (history) {
@@ -162,6 +479,7 @@ export async function mockBackgroundApi(
       const json = (value: unknown, status = 200) =>
         route.fulfill({ status, contentType: 'application/json', body: JSON.stringify(value) });
       if (path.endsWith('/session')) return json({ ready: true, modules: [] });
+      if (path.endsWith('/access')) return json({ ready: true });
       if (path.endsWith('/machine/status'))
         return json({ machine: { machineId: 'test-machine', state: 'awake', enclavePublicKeyJwk: { kty: 'EC' } } });
       if (path.endsWith('/machine/wake'))
@@ -235,14 +553,11 @@ export async function mockBackgroundApi(
           ...(options.actions ? { actions: options.actions } : {}),
         };
         if (options.holdJob) {
-          const job = {
+          const job = makeJob({
             id,
             kind: body.kind,
-            title: 'Continue conversation',
             status: 'running',
             stage: 'answering',
-            attempts: 1,
-            maxAttempts: 3,
             createdAt: date,
             updatedAt: date,
             nextAttemptAt: date,
@@ -252,20 +567,16 @@ export async function mockBackgroundApi(
               activity: 'Searching the web',
               steps: options.steps ?? [{ id: 'search-1', label: 'Searching the web', status: 'running' }],
             },
-          };
+          });
           jobs.unshift(job);
           return json({ job }, 202);
         }
         records.run.push(run);
         if (!errMessage) records.message.push(assistantMessage);
-        const job = {
+        const job = makeJob({
           id,
           kind: body.kind,
-          title: 'Continue conversation',
           status: errMessage ? 'failed' : 'succeeded',
-          stage: errMessage ? 'failed' : 'completed',
-          attempts: 1,
-          maxAttempts: 3,
           createdAt: date,
           updatedAt: date,
           nextAttemptAt: date,
@@ -273,7 +584,7 @@ export async function mockBackgroundApi(
           ...(errMessage
             ? { error: { code: 'EXECUTION_FAILED', message: errMessage } }
             : { result: { conversation, userMessage, assistantMessage, run } }),
-        };
+        });
         jobs.unshift(job);
         return json({ job }, 202);
       }

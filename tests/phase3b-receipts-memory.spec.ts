@@ -1,6 +1,6 @@
 import { test, expect, type Page } from '@playwright/test';
 import { mockBrowserData } from './browser-data-mock';
-import { mockStandardApiRoutes } from './background-api-mock';
+import { makeJob, makeReceipt, mockStandardApiRoutes } from './background-api-mock';
 
 const TASKS_URI = 'https://enbox.id/modules/tasks/v1';
 
@@ -12,17 +12,18 @@ async function setupPhase3bMock(page: Page, options: { connected: boolean }) {
   let undoSubmittedCount = 0;
 
   // Seed 35 receipts in the list endpoint while keeping op-old-45 outside the latest 30!
-  const recentReceipts = Array.from({ length: 35 }, (_, i) => ({
-    id: `rec-id-${i}`,
-    operationId: `op-recent-${i}`,
-    operation: 'create',
-    module: TASKS_URI,
-    path: 'task',
-    recordId: `task-recent-${i}`,
-    after: { title: `Recent task ${i}`, state: 'todo' },
-    evidence: { source: 'mcp', sourceId: `src-${i}`, excerpt: '' },
-    createdAt: new Date(Date.UTC(2026, 11, 18, 10, 0, i)).toISOString(),
-  }));
+  const recentReceipts = Array.from({ length: 35 }, (_, i) =>
+    makeReceipt({
+      id: `rec-id-${i}`,
+      operationId: `op-recent-${i}`,
+      module: TASKS_URI,
+      path: 'task',
+      recordId: `task-recent-${i}`,
+      after: { title: `Recent task ${i}`, state: 'todo' },
+      evidence: { source: 'mcp', sourceId: `src-${i}`, excerpt: '' },
+      createdAt: new Date(Date.UTC(2026, 11, 18, 10, 0, i)).toISOString(),
+    }),
+  );
 
   const memories = [
     {
@@ -53,28 +54,8 @@ async function setupPhase3bMock(page: Page, options: { connected: boolean }) {
     page,
     { conversation: [], message: [], memory: memories, run: [], trace: [], feedback: [], purge: [] },
     {
-      onRoute: async ({ route, path, method, body, json }) => {
-        if (path === '/api/auth/session') {
-          await json({
-            authenticated: true,
-            ownerDid: 'did:jwk:user',
-            expiresAt: '2027-01-01T00:00:00.000Z',
-            management: true,
-          });
-          return true;
-        }
-        if (path === '/api/background/session') {
-          await json({ ready: true, modules: [TASKS_URI] });
-          return true;
-        }
-        if (path === '/api/background/stream') {
-          await route.fulfill({ status: 200, contentType: 'text/event-stream', body: ': keepalive\n\n' });
-          return true;
-        }
-        if (path === '/api/background/jobs' && method === 'GET') {
-          await json({ jobs: [] });
-          return true;
-        }
+      background: { modules: [TASKS_URI], receipts: recentReceipts },
+      onRoute: async ({ path, method, body, json }) => {
         if (path === '/api/background/jobs' && method === 'POST') {
           const payload = body as {
             kind?: string;
@@ -86,53 +67,15 @@ async function setupPhase3bMock(page: Page, options: { connected: boolean }) {
             undoSubmittedKey = payload.requestId ?? payload.idempotencyKey;
             undoSubmittedCount += 1;
             undone = true;
-            await json({
-              job: {
-                id: 'job-undo-45',
-                kind: 'capture.undo',
-                title: 'Undo captured save',
-                status: 'succeeded',
-                stage: 'completed',
-                attempts: 1,
-                maxAttempts: 3,
-                createdAt: '2026-12-18T12:00:00.000Z',
-                updatedAt: '2026-12-18T12:00:01.000Z',
-                nextAttemptAt: '2026-12-18T12:00:00.000Z',
-              },
-            });
+            await json({ job: makeJob({ id: 'job-undo-45', kind: 'capture.undo', title: 'Undo captured save' }) });
             return true;
           }
-          await json({
-            job: {
-              id: 'job-generic',
-              kind: payload.kind ?? 'capture.undo',
-              title: 'Job',
-              status: 'succeeded',
-              stage: 'completed',
-              attempts: 1,
-              maxAttempts: 3,
-              createdAt: '2026-12-18T12:00:00.000Z',
-              updatedAt: '2026-12-18T12:00:00.000Z',
-              nextAttemptAt: '2026-12-18T12:00:00.000Z',
-            },
-          });
-          return true;
-        }
-        if (path === '/api/background/reviews') {
-          await json({ reviews: [] });
-          return true;
-        }
-        if (path === '/api/background/policies') {
-          await json({ policies: [] });
-          return true;
-        }
-        if (path === '/api/background/receipts') {
-          await json({ receipts: recentReceipts });
+          await json({ job: makeJob({ id: 'job-generic', kind: payload.kind ?? 'capture.undo', title: 'Job' }) });
           return true;
         }
         if (path === '/api/background/receipts/op-old-45') {
           await json({
-            receipt: {
+            receipt: makeReceipt({
               id: 'receipt-old-45',
               operationId: 'op-old-45',
               operation: 'update',
@@ -144,7 +87,7 @@ async function setupPhase3bMock(page: Page, options: { connected: boolean }) {
               evidence: { source: 'mcp', sourceId: 'src-45', excerpt: '' },
               createdAt: '2026-11-01T09:00:00.000Z',
               ...(undone ? { undoneAt: '2026-12-18T12:00:01.000Z' } : {}),
-            },
+            }),
             live: {
               existsNow: true,
               currentData: undone
@@ -158,7 +101,7 @@ async function setupPhase3bMock(page: Page, options: { connected: boolean }) {
         }
         if (path === '/api/background/receipts/op-changed') {
           await json({
-            receipt: {
+            receipt: makeReceipt({
               id: 'receipt-changed',
               operationId: 'op-changed',
               operation: 'update',
@@ -169,7 +112,7 @@ async function setupPhase3bMock(page: Page, options: { connected: boolean }) {
               after: { title: 'Submit taxes', state: 'in_progress' },
               evidence: { source: 'mcp', sourceId: 'src-ch', excerpt: '' },
               createdAt: '2026-12-10T09:00:00.000Z',
-            },
+            }),
             live: {
               existsNow: true,
               currentData: { title: 'Submit taxes', state: 'done' },
@@ -182,25 +125,6 @@ async function setupPhase3bMock(page: Page, options: { connected: boolean }) {
         }
         if (path.startsWith('/api/background/receipts/')) {
           await json({ error: 'Receipt not found.' }, 404);
-          return true;
-        }
-        if (path === '/api/background/memory/dream') {
-          await json({
-            schedule: null,
-            config: { enabled: false },
-            state: null,
-            activeJob: null,
-            journals: [],
-            backgroundConnected: false,
-          });
-          return true;
-        }
-        if (path === '/api/background/access') {
-          await json({ ready: true });
-          return true;
-        }
-        if (path === '/__dwn-test/wallet/connect') {
-          await json({ ok: true });
           return true;
         }
         return false;

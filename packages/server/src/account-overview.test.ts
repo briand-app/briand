@@ -1,16 +1,12 @@
 import { describe, it } from 'node:test';
 import assert from 'node:assert/strict';
-import { generateKeyPairSync, sign } from 'node:crypto';
-import type { AddressInfo } from 'node:net';
 import type { ConnectAuthenticationResolver } from '@enbox/connect';
-import { createApp } from './app.js';
 import { buildAccountOverview } from './account-overview.js';
 import { EntitlementLedger } from './entitlement-ledger.js';
 import { FleetLedger } from './fleet-ledger.js';
 import { CloudCoordinator } from './cloud-coordinator.js';
-import { InferenceAuth } from './inference-auth.js';
 import { UsageLedger } from './usage-ledger.js';
-import { syntheticAccountGrant, syntheticAccountProof } from '@briand/shared/synthetic-account';
+import { createTestAppServer } from './test-support/http-test-harness.js';
 
 describe('account overview & Any-DWN storage inspection', () => {
   it('inspects hosted CF-DWN storage metrics with scoped token, handles external DWN without leaking tokens, and blocks private external IPs', async () => {
@@ -20,7 +16,7 @@ describe('account overview & Any-DWN storage inspection', () => {
     const coordinator = new CloudCoordinator({ fleetLedger });
 
     const ownerDid = 'did:dht:alice-storage-test';
-    entitlementLedger.adminAdjustAccount(ownerDid, { llmUsdCents: 500, vmSeatDays: 30 });
+    entitlementLedger.adminAdjustAccount(ownerDid, { llmUsdCents: 500, vmSeatDays: 30, notes: 'OPERATOR_ONLY_NOTE' });
     const attemptId = usageLedger.begin({
       accountId: ownerDid,
       operationId: 'op-1',
@@ -122,6 +118,7 @@ describe('account overview & Any-DWN storage inspection', () => {
 
       assert.equal(overview.walletCreditsUrl, 'https://wallet.enbox.id/settings/credits');
       assert.equal(overview.entitlements?.llmRemainingMicros, 4_550_000);
+      assert.equal(overview.entitlements && 'notes' in overview.entitlements, false);
       assert.equal(overview.llmUsage.periodCalls, 1);
       assert.equal(overview.llmUsage.periodInputTokens, 500);
       assert.equal(overview.llmUsage.periodOutputTokens, 120);
@@ -162,19 +159,6 @@ describe('account overview & Any-DWN storage inspection', () => {
     const entitlementLedger = new EntitlementLedger({ path: ':memory:', defaultEnforced: false });
     const usageLedger = new UsageLedger({ path: ':memory:' });
     const fleetLedger = new FleetLedger({ path: ':memory:' });
-    const auth = new InferenceAuth({
-      audience: 'https://briand.app',
-      secure: false,
-      managementVerifier: async () => true,
-    });
-
-    const keys = generateKeyPairSync('ed25519');
-    const publicJwk = keys.publicKey.export({ format: 'jwk' });
-    const delegateDid = 'did:jwk:' + Buffer.from(JSON.stringify(publicJwk)).toString('base64url');
-    const association = await syntheticAccountGrant(delegateDid, { management: true });
-    const ownerDid = association.ownerDid;
-    fleetLedger.ensureMachine(ownerDid, { machineId: 'vm-1', volumeId: 'vol-1', region: 'wnam', tier: 'starter' });
-
     const didResolver: ConnectAuthenticationResolver = {
       resolve: async id => ({
         didResolutionMetadata: {},
@@ -182,9 +166,7 @@ describe('account overview & Any-DWN storage inspection', () => {
         didDocument: { id },
       }),
     };
-
-    const app = createApp({
-      auth,
+    const started = await createTestAppServer({
       origin: 'https://briand.app',
       usageLedger,
       entitlementLedger,
@@ -197,33 +179,15 @@ describe('account overview & Any-DWN storage inspection', () => {
       dwnWestUrl: 'https://cf-west.dwn.enbox.id',
     });
 
-    const server = app.listen(0, '127.0.0.1');
-    await new Promise<void>(resolve => server.once('listening', resolve));
-    const url = `http://127.0.0.1:${(server.address() as AddressInfo).port}`;
-
     try {
-      const unauth = await fetch(`${url}/api/account/overview`, { headers: { origin: 'https://briand.app' } });
-      assert.equal(unauth.status, 401);
+      const browser = started.browser();
+      const { ownerDid } = await browser.getAccount();
+      fleetLedger.ensureMachine(ownerDid, { machineId: 'vm-1', volumeId: 'vol-1', region: 'wnam', tier: 'starter' });
 
-      let cookie = '';
-      const req = async (path: string, body?: unknown) => {
-        const res = await fetch(`${url}${path}`, {
-          method: body === undefined ? 'GET' : 'POST',
-          headers: { origin: 'https://briand.app', 'content-type': 'application/json', ...(cookie ? { cookie } : {}) },
-          ...(body === undefined ? {} : { body: JSON.stringify(body) }),
-        });
-        const set = res.headers.getSetCookie().find(v => v.startsWith('enbox_inference_v2='));
-        if (set) cookie = set.split(';')[0]!;
-        return res;
-      };
+      assert.equal((await browser.request('/api/account/overview')).status, 401);
+      await browser.login();
 
-      const challenge = await (await req('/api/auth/challenge', {})).json();
-      const proof = await syntheticAccountProof(challenge, delegateDid, association, async data =>
-        sign(null, data, keys.privateKey),
-      );
-      assert.equal((await req('/api/auth/session', proof)).status, 200);
-
-      const ovRes = await req('/api/account/overview?accountId=did:dht:attacker');
+      const ovRes = await browser.request('/api/account/overview?accountId=did:dht:attacker');
       assert.equal(ovRes.status, 200);
       const ov = (await ovRes.json()) as {
         accountId: string;
@@ -237,8 +201,7 @@ describe('account overview & Any-DWN storage inspection', () => {
       assert.equal(ov.workspace.region, 'wnam');
       assert.equal(ov.workspace.status, 'suspended');
     } finally {
-      app.locals.closeInference();
-      await new Promise<void>((resolve, reject) => server.close(err => (err ? reject(err) : resolve())));
+      await started.close();
       fleetLedger.close();
       usageLedger.close();
       entitlementLedger.close();

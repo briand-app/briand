@@ -1,6 +1,19 @@
 import { test, expect, type Page } from '@playwright/test';
 import { mockBrowserData } from './browser-data-mock';
-import { mockBackgroundApi, mockStandardApiRoutes } from './background-api-mock';
+import {
+  TINY_PNG_BASE64,
+  deferred,
+  expectNoHorizontalOverflow,
+  makeJob,
+  makeProtocolFixture,
+  makeReceipt,
+  makeReview,
+  mockAttachmentStore,
+  mockBackgroundApi,
+  mockStandardApiRoutes,
+  openNavigation,
+  seedConversation,
+} from './background-api-mock';
 
 const date = '2026-11-05T10:00:00.000Z';
 
@@ -36,101 +49,14 @@ async function mockApi(
   await mockStandardApiRoutes(page, records, {
     requests,
     status: { model: 'test/provider-model', serverDwnAccess: false },
-    onRoute: async ({ route, path, method, body, json }) => {
+    pendingSync: options.pendingSync ? 1 : 0,
+    onRoute: async ({ path, json }) => {
       if (options.serverOffline && path.startsWith('/api/')) {
         await json({ error: 'Inference is offline.' }, 503);
         return true;
       }
       if (/^\/api\/(conversations|memories|protocols|chat|auth\/connect)/.test(path)) {
         await json({ error: 'Wallet and data access belong in this browser.' }, 500);
-        return true;
-      }
-      if (path === '/api/auth/logout' || path === '/__dwn-test/wallet/connect' || path === '/__dwn-test/wallet/renew') {
-        await json({ ok: true });
-        return true;
-      }
-      if (path === '/__dwn-test/sync') {
-        await json({ remaining: options.pendingSync ? 1 : 0 });
-        return true;
-      }
-      if (/^\/__dwn-test\/conversations\/[^/]+$/.test(path) && method === 'PATCH') {
-        const conversation = records.conversation.find(item => item.id === path.split('/').pop());
-        conversation.title = body.title;
-        await json({ conversation });
-        return true;
-      }
-      if (/^\/__dwn-test\/conversations\/[^/]+$/.test(path) && method === 'DELETE') {
-        const id = path.split('/').pop();
-        records.conversation = records.conversation.filter(item => item.id !== id);
-        records.message = records.message.filter(item => item.conversationId !== id);
-        records.run = records.run.filter(item => item.conversationId !== id);
-        await json({ ok: true });
-        return true;
-      }
-      if (path === '/__dwn-test/memories/memory-1' && method === 'PATCH') {
-        records.memory[0].content = body.content;
-        await json({ memory: records.memory[0] });
-        return true;
-      }
-      if (path === '/__dwn-test/memories/memory-1' && method === 'DELETE') {
-        records.memory = [];
-        await json({ ok: true });
-        return true;
-      }
-      if (path === '/api/inference/memory') {
-        await json({ content: '{"memories":[]}', usage: { promptTokens: 0, completionTokens: 0, totalTokens: 0 } });
-        return true;
-      }
-      if (path === '/api/inference') {
-        if (options.chatError) {
-          await json({ error: 'The inference service is temporarily unavailable.' }, 503);
-          return true;
-        }
-        const content = 'Let’s make a **clear plan**.\n\n1. Start with your goal.\n2. Choose one next step.';
-        const reasoning = 'A short provider reasoning trace.';
-        const subagents = body.coordinate
-          ? [
-              {
-                id: 'planner',
-                role: 'Planner',
-                task: 'Explore a plan',
-                status: 'completed',
-                content: 'Start with a clear goal.',
-              },
-            ]
-          : [];
-        const result = {
-          content,
-          model: 'test/provider-model',
-          durationMs: 1250,
-          usage: { promptTokens: 100, completionTokens: 40, totalTokens: 140, cost: 0.0002 },
-          reasoningDetails: [{ text: reasoning }],
-          subagents,
-          toolRuns: [],
-          actions: [],
-          generationIds: ['generation-1'],
-          finishReason: 'stop',
-          ...(options.sources === undefined ? {} : { sources: options.sources }),
-        };
-        const searchEvents =
-          options.sources === undefined
-            ? []
-            : [
-                { type: 'tool', tool: { id: 'search-1', name: 'web_search', status: 'running', arguments: {} } },
-                { type: 'tool', tool: { id: 'search-1', name: 'web_search', status: 'completed', arguments: {} } },
-              ];
-        const events = [
-          ...searchEvents,
-          ...subagents.map(agent => ({ type: 'agent', agent })),
-          { type: 'reasoning', content: reasoning },
-          { type: 'delta', content: content.slice(0, 25) },
-          { type: 'delta', content: content.slice(25) },
-          { type: 'done', result },
-        ];
-        await route.fulfill({
-          contentType: 'application/x-ndjson',
-          body: events.map(event => JSON.stringify(event)).join('\n') + '\n',
-        });
         return true;
       }
       return false;
@@ -149,11 +75,6 @@ async function mockApi(
     });
   return { requests, records };
 }
-async function openNavigation(page: Page) {
-  await page.locator('.app-shell').waitFor({ state: 'visible' });
-  const menu = page.getByRole('button', { name: 'Open navigation' });
-  if (await menu.isVisible()) await menu.click();
-}
 
 test('welcomes the user and submits chat after browser and background access are ready', async ({ page }, testInfo) => {
   const mock = await mockApi(page, { connected: false });
@@ -164,7 +85,7 @@ test('welcomes the user and submits chat after browser and background access are
   await expect(page.getByRole('button', { name: 'Save a watchlist' })).toHaveCount(0);
   await expect(page.getByRole('button', { name: 'Find a saved task' })).toHaveCount(0);
   await expect(page.getByRole('button', { name: 'Build a personal app' })).toHaveCount(0);
-  await expect.poll(() => page.evaluate(() => document.documentElement.scrollWidth <= window.innerWidth)).toBe(true);
+  await expectNoHorizontalOverflow(page);
   await page.screenshot({ path: `/tmp/enbox-welcome-${testInfo.project.name}.png`, fullPage: true });
   await page.getByRole('button', { name: 'Sign in with Enbox Wallet', exact: true }).click();
   await expect(page.getByRole('textbox', { name: 'Message Briand' })).toBeVisible();
@@ -387,7 +308,7 @@ test('saves safe web sources with the reply and shows them after reloading from 
   expect(
     mock.requests.filter(request => request.path === '/api/background/jobs' && request.method === 'POST'),
   ).toHaveLength(1);
-  await expect.poll(() => page.evaluate(() => document.documentElement.scrollWidth <= window.innerWidth)).toBe(true);
+  await expectNoHorizontalOverflow(page);
 });
 
 test('refreshes the current conversation on focus and honors remote rename and deletion without inference', async ({
@@ -707,7 +628,7 @@ test('keeps sources chips aligned, topbar roomy, and workspace overflow-free on 
   await toggle.click();
   const firstSourceLinkBox = await assistant.locator('.message-sources-list a').first().boundingBox();
   expect(firstSourceLinkBox?.height ?? 0).toBeGreaterThanOrEqual(44);
-  await expect.poll(() => page.evaluate(() => document.documentElement.scrollWidth <= window.innerWidth)).toBe(true);
+  await expectNoHorizontalOverflow(page);
 
   if (testInfo.project.name === 'mobile') {
     await page.waitForTimeout(200);
@@ -723,21 +644,19 @@ test('keeps sources chips aligned, topbar roomy, and workspace overflow-free on 
 
     await page.getByRole('button', { name: 'Settings and identity' }).click();
     await expect(page.getByRole('heading', { name: 'Settings' })).toBeVisible();
-    await expect.poll(() => page.evaluate(() => document.documentElement.scrollWidth <= window.innerWidth)).toBe(true);
+    await expectNoHorizontalOverflow(page);
 
     const mobileNav = page.locator('.mobile-workspace-nav');
     for (const label of ['Inbox', 'Memory', 'Data', 'Apps']) {
       await mobileNav.getByRole('button', { name: label, exact: true }).click();
-      await expect
-        .poll(() => page.evaluate(() => document.documentElement.scrollWidth <= window.innerWidth))
-        .toBe(true);
+      await expectNoHorizontalOverflow(page);
     }
 
     await openNavigation(page);
     await page.getByRole('button', { name: 'Switch to dark mode' }).click();
     await page.locator('.drawer-close').click();
     await mobileNav.getByRole('button', { name: 'Chat', exact: true }).click();
-    await expect.poll(() => page.evaluate(() => document.documentElement.scrollWidth <= window.innerWidth)).toBe(true);
+    await expectNoHorizontalOverflow(page);
     await page.screenshot({ path: `/tmp/enbox-mobile-dark-${testInfo.project.name}.png`, fullPage: true });
   }
 });
@@ -745,105 +664,37 @@ test('keeps sources chips aligned, topbar roomy, and workspace overflow-free on 
 test('auto-previews assistant image attachments inline and shows linked DWN images in Data records', async ({
   page,
 }) => {
-  const samplePngBase64 =
-    'iVBORw0KGgoAAAANSUhEUgAAAAEAAAABCAQAAAC1HAwCAAAAC0lEQVR42mP8/x8AAwMCAO+a3WQAAAAASUVORK5CYII=';
-  await page.route('**/src/attachment-store.ts*', route =>
-    route.fulfill({
-      contentType: 'application/javascript',
-      body: `
-const pngBytes = Uint8Array.from(atob('${samplePngBase64}'), c => c.charCodeAt(0));
-const files = {
-  'gen-img-1': { filename: 'golden-dog.png', mimeType: 'image/png', blob: new Blob([pngBytes], { type: 'image/png' }) },
-  'id-portrait-1': { filename: 'license-portrait.jpg', mimeType: 'image/png', blob: new Blob([pngBytes], { type: 'image/png' }) },
-};
-export const inspectAttachmentMimeType = async (blob) => (blob && blob.type) || 'image/png';
-export const browserAttachments = {
-  authorized: async () => true,
-  ensureAccess: async () => {},
-  saveDraft: async () => ({ recordId: 'gen-img-1', filename: 'golden-dog.png', mimeType: 'image/png', size: pngBytes.byteLength }),
-  read: async (_owner, id) => files[id] || files['gen-img-1'],
-  removeDraft: async () => {},
-  remove: async () => {},
-};
-`,
-    }),
-  );
+  await mockAttachmentStore(page, {
+    'gen-img-1': { filename: 'golden-dog.png', mimeType: 'image/png', base64: TINY_PNG_BASE64 },
+    'id-portrait-1': { filename: 'license-portrait.jpg', mimeType: 'image/png', base64: TINY_PNG_BASE64 },
+  });
 
   await mockBrowserData(page, { connected: true });
   const records: Record<string, any[]> = { conversation: [], message: [], run: [], memory: [] };
   const requests: { path: string; method: string; body: any }[] = [];
-  const idDetail = {
-    id: 'identity-documents',
-    label: 'Identity Documents',
-    description: 'Government IDs and linked portraits.',
-    protocol: 'https://enbox.id/modules/identity-documents/v1',
-    source: 'catalog',
-    authorized: true,
-    writable: true,
-    installed: true,
-    paths: [
-      {
-        path: 'document',
-        type: 'document',
-        dataFormats: ['application/json'],
-        encrypted: true,
-        immutable: false,
-        role: false,
-        roles: [],
-        rules: {},
-        supported: true,
-        schema: {
-          type: 'object',
-          properties: {
-            label: { type: 'string', title: 'Label' },
-            documentType: { type: 'string', title: 'Document type' },
-          },
-        },
-      },
-    ],
-    definition: {
-      module: 'https://enbox.id/modules/identity-documents/v1',
-      types: { document: { dataFormats: ['application/json'], encryptionRequired: true } },
-      structure: { document: {} },
-    },
-    schemas: {},
-  };
 
   await mockStandardApiRoutes(page, records, {
     status: { model: 'test/provider-model', serverDwnAccess: false },
-    onRoute: async ({ path, json }) => {
-      if (path === '/__dwn-test/protocols') {
-        await json({ protocols: [idDetail] });
-        return true;
-      }
-      if (path === '/__dwn-test/protocols/identity-documents') {
-        await json({ protocol: idDetail });
-        return true;
-      }
-      if (path === '/__dwn-test/protocols/identity-documents/records') {
-        await json({
-          records: [
-            {
-              id: 'doc-rec-1',
-              path: 'document',
-              updatedAt: date,
-              data: {
-                label: 'Driver License',
-                documentType: 'drivers-licence',
-                sources: [
-                  {
-                    recordId: 'id-portrait-1',
-                    moduleUri: 'https://briand.app/modules/briand/v1',
-                    modulePath: 'attachment',
-                  },
-                ],
+    protocols: [makeProtocolFixture('identity-documents', { onlyPaths: ['document'] })],
+    protocolRecords: {
+      'identity-documents': [
+        {
+          id: 'doc-rec-1',
+          path: 'document',
+          updatedAt: date,
+          data: {
+            label: 'Driver License',
+            documentType: 'drivers-licence',
+            sources: [
+              {
+                recordId: 'id-portrait-1',
+                moduleUri: 'https://briand.app/modules/briand/v1',
+                modulePath: 'attachment',
               },
-            },
-          ],
-        });
-        return true;
-      }
-      return false;
+            ],
+          },
+        },
+      ],
     },
     onUnmatched: async ({ route }) => {
       await route.fallback();
@@ -866,164 +717,69 @@ export const browserAttachments = {
   await expect(inlineImg).toBeVisible();
   await expect(assistant.getByRole('button', { name: 'Download golden-dog.png' })).toBeVisible();
   await expect(assistant.getByRole('button', { name: /Preview/ })).toHaveCount(0);
-  await expect.poll(() => page.evaluate(() => document.documentElement.scrollWidth <= window.innerWidth)).toBe(true);
+  await expectNoHorizontalOverflow(page);
 
   await openNavigation(page);
   await page.getByRole('button', { name: 'Data', exact: true }).first().click();
   await page.getByRole('button', { name: /Identity Documents/i }).click();
   await page.getByRole('button', { name: /Driver License/i }).click();
   await expect(page.locator('.record-linked-media img[alt="license-portrait.jpg"]')).toBeVisible();
-  await expect.poll(() => page.evaluate(() => document.documentElement.scrollWidth <= window.innerWidth)).toBe(true);
+  await expectNoHorizontalOverflow(page);
 });
+
+const TASKS_MODULE_URI = 'https://enbox.id/modules/tasks/v1';
+const deleteReviewFixture = () =>
+  makeReview({
+    id: 'rev-del-rec-1',
+    reviewId: 'capture-del-1',
+    jobId: 'job-del-1',
+    candidateId: 'del-1',
+    operation: 'delete',
+    module: TASKS_MODULE_URI,
+    path: 'task',
+    recordId: 'task-9',
+    reason: 'Confirm before removing this record from your Enbox Node.',
+    createdAt: date,
+    data: { title: 'Cancel duplicate gym membership', state: 'open' },
+    confidence: 1,
+    evidence: { source: 'site', sourceId: 'm1', excerpt: 'Delete the gym task' },
+  });
+const deleteReceiptFixture = () =>
+  makeReceipt({
+    operationId: 'op-del-receipt-1',
+    operation: 'delete',
+    module: TASKS_MODULE_URI,
+    path: 'task',
+    recordId: 'task-8',
+    before: { title: 'Old dentist appointment', state: 'open' },
+    after: null,
+    evidence: { source: 'site', sourceId: 'm0', excerpt: 'Remove old dentist item' },
+    createdAt: date,
+  });
 
 test('renders delete confirmation review card, delete undo receipt, and inline run_code chart plus CSV download', async ({
   page,
 }) => {
-  const samplePngBase64 =
-    'iVBORw0KGgoAAAANSUhEUgAAAAEAAAABCAQAAAC1HAwCAAAAC0lEQVR42mP8/x8AAwMCAO+a3WQAAAAASUVORK5CYII=';
-  await page.route('**/src/attachment-store.ts*', route =>
-    route.fulfill({
-      contentType: 'application/javascript',
-      body: `
-const pngBytes = Uint8Array.from(atob('${samplePngBase64}'), c => c.charCodeAt(0));
-const csvBytes = new TextEncoder().encode('category,total\\nFood,120\\n');
-const files = {
-  'chart-png-1': { filename: 'spend-chart.png', mimeType: 'image/png', blob: new Blob([pngBytes], { type: 'image/png' }) },
-  'export-csv-1': { filename: 'spend-summary.csv', mimeType: 'text/csv', blob: new Blob([csvBytes], { type: 'text/csv' }) },
-};
-export const inspectAttachmentMimeType = async (blob) => (blob && blob.type) || 'application/octet-stream';
-export const browserAttachments = {
-  authorized: async () => true,
-  ensureAccess: async () => {},
-  saveDraft: async () => ({ recordId: 'export-csv-1', filename: 'spend-summary.csv', mimeType: 'text/csv', size: csvBytes.byteLength }),
-  read: async (_owner, id) => files[id] || files['chart-png-1'],
-  removeDraft: async () => {},
-  remove: async () => {},
-};
-`,
-    }),
-  );
+  await mockAttachmentStore(page, {
+    'chart-png-1': { filename: 'spend-chart.png', mimeType: 'image/png', base64: TINY_PNG_BASE64 },
+    'export-csv-1': { filename: 'spend-summary.csv', mimeType: 'text/csv', text: 'category,total\nFood,120\n' },
+  });
 
   await mockBrowserData(page, { connected: true });
   const records: Record<string, any[]> = { conversation: [], message: [], run: [], memory: [] };
-  const requests: { path: string; method: string; body: any }[] = [];
-  const tasksModule = 'https://enbox.id/modules/tasks/v1';
-  const taskDetail = {
-    id: 'tasks',
-    label: 'Tasks',
-    description: 'Tasks and to-dos.',
-    protocol: tasksModule,
-    source: 'catalog',
-    authorized: true,
-    writable: true,
-    installed: true,
-    paths: [
-      {
-        path: 'task',
-        type: 'task',
-        dataFormats: ['application/json'],
-        encrypted: true,
-        immutable: false,
-        role: false,
-        roles: [],
-        rules: {},
-        supported: true,
-        schema: {
-          type: 'object',
-          properties: { title: { type: 'string', title: 'Title' }, state: { type: 'string', title: 'Status' } },
-        },
-      },
-    ],
-    definition: {
-      module: tasksModule,
-      types: { task: { dataFormats: ['application/json'], encryptionRequired: true } },
-      structure: { task: {} },
-    },
-    schemas: {},
-  };
 
   await mockStandardApiRoutes(page, records, {
     status: { model: 'test/provider-model', serverDwnAccess: false },
-    onRoute: async ({ path, json }) => {
-      if (path === '/__dwn-test/wallet/connect') {
-        await json({ ok: true });
-        return true;
-      }
-      if (path === '/__dwn-test/protocols') {
-        await json({ protocols: [taskDetail] });
-        return true;
-      }
-      if (path === '/__dwn-test/protocols/tasks') {
-        await json({ protocol: taskDetail });
-        return true;
-      }
-      return false;
+    protocols: [makeProtocolFixture('tasks', { onlyPaths: ['task'] })],
+    background: {
+      modules: [TASKS_MODULE_URI],
+      reviews: [deleteReviewFixture()],
+      receipts: [deleteReceiptFixture()],
     },
     onUnmatched: async ({ route }) => {
       await route.fallback();
     },
   });
-
-  await page.route(
-    url => url.pathname.startsWith('/api/background/'),
-    async route => {
-      const request = route.request(),
-        path = new URL(request.url()).pathname,
-        method = request.method(),
-        body = request.postDataJSON();
-      requests.push({ path, method, body });
-      const json = (data: unknown, status = 200) =>
-        route.fulfill({ status, contentType: 'application/json', body: JSON.stringify(data) });
-      if (path.endsWith('/session')) return json({ ready: true, modules: [tasksModule] });
-      if (path.endsWith('/policies') || path.endsWith('/apps'))
-        return json(path.endsWith('/apps') ? { apps: [], suggestions: [] } : { policies: [] });
-      if (path.endsWith('/reviews') && method === 'GET') {
-        return json({
-          reviews: [
-            {
-              id: 'rev-del-rec-1',
-              reviewId: 'capture-del-1',
-              jobId: 'job-del-1',
-              status: 'pending',
-              reason: 'Confirm before removing this record from your Enbox Node.',
-              createdAt: date,
-              updatedAt: date,
-              candidate: {
-                id: 'del-1',
-                operation: 'delete',
-                module: tasksModule,
-                path: 'task',
-                recordId: 'task-9',
-                data: { title: 'Cancel duplicate gym membership', state: 'open' },
-                confidence: 1,
-                evidence: { source: 'site', sourceId: 'm1', excerpt: 'Delete the gym task' },
-              },
-            },
-          ],
-        });
-      }
-      if (path.endsWith('/receipts')) {
-        return json({
-          receipts: [
-            {
-              schemaVersion: 1,
-              operationId: 'op-del-receipt-1',
-              operation: 'delete',
-              module: tasksModule,
-              path: 'task',
-              recordId: 'task-8',
-              before: { title: 'Old dentist appointment', state: 'open' },
-              after: null,
-              evidence: { source: 'site', sourceId: 'm0', excerpt: 'Remove old dentist item' },
-              createdAt: date,
-            },
-          ],
-        });
-      }
-      if (path.endsWith('/jobs') && method === 'GET') return json({ jobs: [] });
-      return route.fallback();
-    },
-  );
 
   await mockBackgroundApi(page, records, {
     answer: 'Here is your spending breakdown chart and exported CSV.',
@@ -1041,136 +797,31 @@ export const browserAttachments = {
   await expect(assistant.locator('.message-attachment-image-inline')).toBeVisible();
   await expect(assistant.getByRole('button', { name: 'Download spend-chart.png' })).toBeVisible();
   await expect(assistant.getByRole('button', { name: 'Download spend-summary.csv' })).toBeVisible();
-  await expect.poll(() => page.evaluate(() => document.documentElement.scrollWidth <= window.innerWidth)).toBe(true);
+  await expectNoHorizontalOverflow(page);
 });
 
 test('shows Delete review card without Edit and Deleted receipt with Restore record in Inbox', async ({ page }) => {
   await mockBrowserData(page, { connected: true });
   const records: Record<string, any[]> = { conversation: [], message: [], run: [], memory: [] };
-  const tasksModule = 'https://enbox.id/modules/tasks/v1';
-  const taskDetail = {
-    id: 'tasks',
-    label: 'Tasks',
-    description: 'Tasks and to-dos.',
-    protocol: tasksModule,
-    source: 'catalog',
-    authorized: true,
-    writable: true,
-    installed: true,
-    paths: [
-      {
-        path: 'task',
-        type: 'task',
-        dataFormats: ['application/json'],
-        encrypted: true,
-        immutable: false,
-        role: false,
-        roles: [],
-        rules: {},
-        supported: true,
-        schema: {
-          type: 'object',
-          properties: { title: { type: 'string', title: 'Title' }, state: { type: 'string', title: 'Status' } },
-        },
-      },
-    ],
-    definition: {
-      module: tasksModule,
-      types: { task: { dataFormats: ['application/json'], encryptionRequired: true } },
-      structure: { task: {} },
-    },
-    schemas: {},
-  };
 
   await mockStandardApiRoutes(page, records, {
     status: { model: 'test/provider-model', serverDwnAccess: false },
-    onRoute: async ({ path, method, json }) => {
-      if (path === '/__dwn-test/protocols') {
-        await json({ protocols: [taskDetail] });
-        return true;
-      }
-      if (path === '/__dwn-test/protocols/tasks') {
-        await json({ protocol: taskDetail });
-        return true;
-      }
-      if (path === '/api/background/session') {
-        await json({ ready: true, modules: [tasksModule] });
-        return true;
-      }
-      if (path === '/api/background/jobs' && method === 'GET') {
-        await json({
-          jobs: [
-            {
-              id: 'job-del-1',
-              kind: 'assistant.turn',
-              title: 'Continue conversation',
-              status: 'waiting_review',
-              stage: 'waiting_review',
-              attempts: 1,
-              maxAttempts: 3,
-              createdAt: date,
-              updatedAt: date,
-              nextAttemptAt: date,
-              result: { reviewId: 'capture-del-1', reviewIds: ['capture-del-1'] },
-            },
-          ],
-        });
-        return true;
-      }
-      if (path === '/api/background/reviews' && method === 'GET') {
-        await json({
-          reviews: [
-            {
-              id: 'rev-del-rec-1',
-              reviewId: 'capture-del-1',
-              jobId: 'job-del-1',
-              status: 'pending',
-              reason: 'Confirm before removing this record from your Enbox Node.',
-              createdAt: date,
-              updatedAt: date,
-              candidate: {
-                id: 'del-1',
-                operation: 'delete',
-                module: tasksModule,
-                path: 'task',
-                recordId: 'task-9',
-                data: { title: 'Cancel duplicate gym membership', state: 'open' },
-                confidence: 1,
-                evidence: { source: 'site', sourceId: 'm1', excerpt: 'Delete the gym task' },
-              },
-            },
-          ],
-        });
-        return true;
-      }
-      if (path === '/api/background/receipts') {
-        await json({
-          receipts: [
-            {
-              schemaVersion: 1,
-              operationId: 'op-del-receipt-1',
-              operation: 'delete',
-              module: tasksModule,
-              path: 'task',
-              recordId: 'task-8',
-              before: { title: 'Old dentist appointment', state: 'open' },
-              after: null,
-              evidence: { source: 'site', sourceId: 'm0', excerpt: 'Remove old dentist item' },
-              createdAt: date,
-            },
-          ],
-        });
-        return true;
-      }
-      if (path === '/api/background/apps') {
-        await json({ apps: [] });
-        return true;
-      }
-      if (path === '/api/background/events') {
-        await json({ events: [], cursor: 0 });
-        return true;
-      }
-      return false;
+    protocols: [makeProtocolFixture('tasks', { onlyPaths: ['task'] })],
+    background: {
+      modules: [TASKS_MODULE_URI],
+      jobs: [
+        makeJob({
+          id: 'job-del-1',
+          kind: 'assistant.turn',
+          status: 'waiting_review',
+          createdAt: date,
+          updatedAt: date,
+          nextAttemptAt: date,
+          result: { reviewId: 'capture-del-1', reviewIds: ['capture-del-1'] },
+        }),
+      ],
+      reviews: [deleteReviewFixture()],
+      receipts: [deleteReceiptFixture()],
     },
     onUnmatched: async ({ method, path, json }) => {
       await json({ error: `Unmocked ${method} ${path}` }, 404);
@@ -1189,7 +840,7 @@ test('shows Delete review card without Edit and Deleted receipt with Restore rec
   await expect(page.getByText('Old dentist appointment')).toBeVisible();
   await expect(page.getByText(/Removed/)).toBeVisible();
   await expect(page.getByRole('button', { name: 'Restore', exact: true })).toBeVisible();
-  await expect.poll(() => page.evaluate(() => document.documentElement.scrollWidth <= window.innerWidth)).toBe(true);
+  await expectNoHorizontalOverflow(page);
 });
 
 test('delete conversation modal shows busy state, surfaces failure cleanly, and closes + resets chat on completion', async ({
@@ -1197,10 +848,7 @@ test('delete conversation modal shows busy state, surfaces failure cleanly, and 
 }) => {
   await mockApi(page);
   let deleteAttempt = 0;
-  let releaseSecondDelete!: () => void;
-  const holdSecondDelete = new Promise<void>(resolve => {
-    releaseSecondDelete = resolve;
-  });
+  const secondDelete = deferred();
 
   await page.route('**/__dwn-test/conversations/*', async route => {
     if (route.request().method() !== 'DELETE') {
@@ -1209,14 +857,10 @@ test('delete conversation modal shows busy state, surfaces failure cleanly, and 
     }
     deleteAttempt += 1;
     if (deleteAttempt === 1) {
-      await route.fulfill({
-        status: 503,
-        contentType: 'application/json',
-        body: JSON.stringify({ error: 'Remote DWN delete timed out.' }),
-      });
+      await route.fulfill({ status: 503, json: { error: 'Remote DWN delete timed out.' } });
       return;
     }
-    await holdSecondDelete;
+    await secondDelete.promise;
     await route.fallback();
   });
 
@@ -1247,7 +891,7 @@ test('delete conversation modal shows busy state, surfaces failure cleanly, and 
   await expect(dialog).toBeVisible();
 
   // Resolve completion: modal closes, conversation is removed from sidebar, and active chat resets cleanly.
-  releaseSecondDelete();
+  secondDelete.resolve();
   await expect(dialog).toHaveCount(0);
   await expect(page.getByRole('heading', { name: 'Hi, I’m Briand.' })).toBeVisible();
   await expect(page.locator('.conversation-row')).toHaveCount(0);
@@ -1264,31 +908,26 @@ test('preserves saved message attachments across Regenerate and Edit', async ({ 
     sha256: 'a'.repeat(64),
     analysis: { status: 'ready', text: 'XYZ qty=210; BRK.B qty=50' },
   };
-  mock.records.conversation.push({
-    id: convId,
-    logicalId: 'conv-regen-attach-key-1',
-    title: 'Portfolio screenshots',
-    createdAt: date,
-    updatedAt: date,
-  });
-  mock.records.message.push(
-    {
-      id: 'msg-user-attach-1',
-      logicalId: 'log-user-attach-1',
-      conversationId: convId,
-      role: 'user',
-      content: 'Save all holdings from this screenshot',
-      attachments: [savedAttachment],
-      createdAt: date,
-    },
-    {
-      id: 'msg-assistant-attach-1',
-      logicalId: 'log-assistant-attach-1',
-      conversationId: convId,
-      role: 'assistant',
-      content: 'Initial response.',
-      createdAt: '2026-11-05T10:01:00.000Z',
-    },
+  seedConversation(
+    mock.records,
+    { id: convId, logicalId: 'conv-regen-attach-key-1', title: 'Portfolio screenshots' },
+    [
+      {
+        id: 'msg-user-attach-1',
+        logicalId: 'log-user-attach-1',
+        role: 'user',
+        content: 'Save all holdings from this screenshot',
+        attachments: [savedAttachment],
+      },
+      {
+        id: 'msg-assistant-attach-1',
+        logicalId: 'log-assistant-attach-1',
+        role: 'assistant',
+        content: 'Initial response.',
+        createdAt: '2026-11-05T10:01:00.000Z',
+      },
+    ],
+    date,
   );
 
   await page.goto(`/?conversation=${convId}`);

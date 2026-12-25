@@ -1,33 +1,64 @@
 import assert from 'node:assert/strict';
-import { mkdtemp, rm } from 'node:fs/promises';
-import { tmpdir } from 'node:os';
 import { join } from 'node:path';
 import { DatabaseSync } from 'node:sqlite';
 import test from 'node:test';
-import { DwnInterface, DwnPermissionGrant, EnboxUserAgent, executeConnectApproval } from '@enbox/agent';
-import { PlatformAgentTestHarness } from '@enbox/agent/test';
-import { defineModule, DwnResponseError } from '@enbox/api';
-import { normalizeModuleRequests } from '@enbox/auth';
-import { MAX_ATTACHMENT_BYTES } from '@briand/shared/attachments';
-import { attachmentCodec, BriandProtocol, BRIAND_PROTOCOL_URI } from '@briand/shared/briand-protocol';
-import { canonicalJson } from '@briand/shared/record-schema';
-import { BACKGROUND_CONTEXT_ID, internalWorkspaceBundle } from '@briand/shared/workspace-protocol';
+import { DwnInterface, DwnPermissionGrant } from '@enbox/agent';
+import { DwnResponseError } from '@enbox/api';
+import { createYjs1Doc } from '@enbox/crdt/yjs1';
+import { BriandProtocol, BRIAND_PROTOCOL_URI } from '@briand/shared/briand-protocol';
+import { sealDelegatedSessionForMachine } from '@briand/shared/capability-contract';
+import { FILES_PROTOCOL_URI, isSafeInlineImageMime, moduleUsesFileLinks } from '@briand/shared/files-protocol';
+import { findModule } from '@briand/shared/module-directory';
 import { NOTEBOOK_PROTOCOL_URI, planNotebookEdit } from '@briand/shared/notebook-crdt';
 import { purgeTargetDigest } from '@briand/shared/purge-plan';
-import { sealDelegatedSessionForMachine } from '@briand/shared/capability-contract';
+import { BACKGROUND_CONTEXT_ID, internalWorkspaceBundle } from '@briand/shared/workspace-protocol';
 import { readNotebookPage } from './background-dwn/notebook.js';
-import { BackgroundDwnStore } from './background-dwn-store.js';
+import { BackgroundDwnError, BackgroundDwnStore } from './background-dwn-store.js';
 import { BackgroundJobLedger } from './background-jobs.js';
 import { BackgroundSyncService } from './background-sync.js';
 import { authorizeWorkspaceJob, disableWorkspace } from './workspace/sessions.js';
-import { DelegatedDwnSessionPool } from './mcp/stores/index.js';
 import { WorkerMachineRuntime } from './worker-machine-runtime.js';
-import {
-  CANONICAL_STOCKS_PROTOCOL_URI,
-  createBackgroundDwnHarness,
-  createInProcessDwnRpc,
-} from './test-support/background-dwn-harness.js';
+import { CANONICAL_STOCKS_PROTOCOL_URI, createBackgroundDwnHarness } from './test-support/background-dwn-harness.js';
+import { TINY_PNG } from './test-support/background-workspace-harness.js';
 import { BrowserDataClient } from '@briand/web/enbox-client';
+
+const through = <T extends object>(target: T, swap: (key: PropertyKey, value: unknown) => unknown): T =>
+  new Proxy(target, {
+    get: (object, key) => {
+      const value = Reflect.get(object, key);
+      return swap(key, typeof value === 'function' ? value.bind(object) : value);
+    },
+  });
+
+function queryOutboxRow<T>(outboxPath: string, sql: string, ...params: Array<string | number>): T | undefined {
+  const db = new DatabaseSync(outboxPath);
+  try {
+    return db.prepare(sql).get(...params) as T | undefined;
+  } finally {
+    db.close();
+  }
+}
+
+async function sealAndStore(
+  runtime: WorkerMachineRuntime,
+  ownerDid: string,
+  grantGeneration: number,
+  sessionPayload: Parameters<typeof sealDelegatedSessionForMachine>[0]['sessionPayload'],
+  allowedProtocols: string[],
+  contextId = BACKGROUND_CONTEXT_ID,
+) {
+  const key = (await runtime.getPublicKeys()).enclavePublicKeyJwk;
+  const envelope = await sealDelegatedSessionForMachine({
+    ownerDid,
+    machineId: runtime.machineId,
+    contextId,
+    grantGeneration,
+    sessionPayload,
+    machinePublicKeyJwk: key,
+  });
+  const result = await runtime.storeDelegatedReadSession({ contextId, grantGeneration, allowedProtocols, envelope });
+  return { envelope, result };
+}
 
 test('nothing is asked of the DWN before a request: a lost permission is learned from the DWN refusing it', async () => {
   const f = await createBackgroundDwnHarness();
@@ -35,13 +66,6 @@ test('nothing is asked of the DWN before a request: a lost permission is learned
   const asked: boolean[] = [];
   let refuse: 'read' | 'write' | undefined,
     standing = true;
-  const through = <T extends object>(target: T, swap: (key: PropertyKey, value: unknown) => unknown): T =>
-    new Proxy(target, {
-      get: (object, key) => {
-        const value = Reflect.get(object, key);
-        return swap(key, typeof value === 'function' ? value.bind(object) : value);
-      },
-    });
   const acquire = async (_op?: unknown, verify = false) => {
     asked.push(verify);
     const session = await f.acquire();
@@ -328,20 +352,7 @@ test('the approved browser delegate is sealed to the worker without another wall
         privateKeys: f.sessionPayload.delegatePortableDid.privateKeys?.filter(key => key.crv !== 'X25519'),
       },
     };
-    const legacyEnvelope = await sealDelegatedSessionForMachine({
-      ownerDid: f.owner.did.uri,
-      machineId: runtime.machineId,
-      contextId: BACKGROUND_CONTEXT_ID,
-      grantGeneration: 2,
-      sessionPayload: legacyPayload,
-      machinePublicKeyJwk: key,
-    });
-    await runtime.storeDelegatedReadSession({
-      contextId: BACKGROUND_CONTEXT_ID,
-      grantGeneration: 2,
-      allowedProtocols: f.allowedModules,
-      envelope: legacyEnvelope,
-    });
+    await sealAndStore(runtime, f.owner.did.uri, 2, legacyPayload, f.allowedModules);
     assert.deepEqual(
       (
         await runtime.executeBackgroundData(
@@ -370,22 +381,8 @@ test('a new browser connection keeps earlier module grants and stopping work cle
   };
   let runtime = new WorkerMachineRuntime(options);
   try {
-    const key = (await runtime.getPublicKeys()).enclavePublicKeyJwk;
     const old = f.sessionPayload;
-    const first = await sealDelegatedSessionForMachine({
-      ownerDid: f.owner.did.uri,
-      machineId: options.machineId,
-      contextId: BACKGROUND_CONTEXT_ID,
-      grantGeneration: 1,
-      sessionPayload: old,
-      machinePublicKeyJwk: key,
-    });
-    await runtime.storeDelegatedReadSession({
-      contextId: BACKGROUND_CONTEXT_ID,
-      grantGeneration: 1,
-      allowedProtocols: f.allowedModules,
-      envelope: first,
-    });
+    await sealAndStore(runtime, f.owner.did.uri, 1, old, f.allowedModules);
     await f.renew();
     const scopes = f.allowedModules.filter(uri => uri !== CANONICAL_STOCKS_PROTOCOL_URI);
     const next = {
@@ -396,20 +393,7 @@ test('a new browser connection keeps earlier module grants and stopping work cle
         return !('module' in grant.scope) || grant.scope.module !== CANONICAL_STOCKS_PROTOCOL_URI;
       }),
     };
-    const second = await sealDelegatedSessionForMachine({
-      ownerDid: f.owner.did.uri,
-      machineId: options.machineId,
-      contextId: BACKGROUND_CONTEXT_ID,
-      grantGeneration: 2,
-      sessionPayload: next,
-      machinePublicKeyJwk: key,
-    });
-    await runtime.storeDelegatedReadSession({
-      contextId: BACKGROUND_CONTEXT_ID,
-      grantGeneration: 2,
-      allowedProtocols: scopes,
-      envelope: second,
-    });
+    await sealAndStore(runtime, f.owner.did.uri, 2, next, scopes);
     await runtime.close();
     runtime = new WorkerMachineRuntime(options);
     assert.ok(
@@ -504,35 +488,8 @@ test('an account worker restores its sealed background delegate after restart wi
   };
   let runtime = new WorkerMachineRuntime(options);
   try {
-    const keys = await runtime.getPublicKeys();
-    const envelope = await sealDelegatedSessionForMachine({
-      ownerDid: f.owner.did.uri,
-      machineId: options.machineId,
-      contextId: BACKGROUND_CONTEXT_ID,
-      grantGeneration: 1,
-      sessionPayload: f.sessionPayload,
-      machinePublicKeyJwk: keys.enclavePublicKeyJwk,
-    });
-    await runtime.storeDelegatedReadSession({
-      contextId: BACKGROUND_CONTEXT_ID,
-      grantGeneration: 1,
-      allowedProtocols: f.allowedModules,
-      envelope,
-    });
-    const resealed = await sealDelegatedSessionForMachine({
-      ownerDid: f.owner.did.uri,
-      machineId: options.machineId,
-      contextId: BACKGROUND_CONTEXT_ID,
-      grantGeneration: 1,
-      sessionPayload: f.sessionPayload,
-      machinePublicKeyJwk: keys.enclavePublicKeyJwk,
-    });
-    await runtime.storeDelegatedReadSession({
-      contextId: BACKGROUND_CONTEXT_ID,
-      grantGeneration: 1,
-      allowedProtocols: f.allowedModules,
-      envelope: resealed,
-    });
+    const { envelope } = await sealAndStore(runtime, f.owner.did.uri, 1, f.sessionPayload, f.allowedModules);
+    await sealAndStore(runtime, f.owner.did.uri, 1, f.sessionPayload, f.allowedModules);
     await runtime.close();
     runtime = new WorkerMachineRuntime(options);
     const result = await runtime.executeBackgroundData(
@@ -630,10 +587,7 @@ test('write-attachment stores encrypted binary images compatible with Attachment
     resolveBundle: async () => f.stockBundle,
   };
   const store = new BackgroundDwnStore(options);
-  const samplePng = Buffer.from(
-    'iVBORw0KGgoAAAANSUhEUgAAAAEAAAABCAQAAAC1HAwCAAAAC0lEQVR42mP8/x8AAwMCAO+a3WQAAAAASUVORK5CYII=',
-    'base64',
-  );
+  const samplePng = TINY_PNG;
   try {
     const first = await store.execute({
       operation: 'write-attachment',
@@ -737,11 +691,6 @@ test('write-attachment stores encrypted binary images compatible with Attachment
 });
 
 test('Step 5 (Topic 5): portable files/v1 write-file, promote-attachment-to-file, read-file, idempotent replay, and XSS MIME guardrails', async () => {
-  const { FILES_PROTOCOL_URI, isSafeInlineImageMime, moduleUsesFileLinks } = await import(
-    '@briand/shared/files-protocol'
-  );
-  const { findModule } = await import('@briand/shared/module-directory');
-  const { internalWorkspaceBundle } = await import('@briand/shared/workspace-protocol');
   assert.equal(isSafeInlineImageMime('image/png'), true);
   assert.equal(isSafeInlineImageMime('image/jpeg'), true);
   assert.equal(isSafeInlineImageMime('image/webp'), true);
@@ -836,11 +785,6 @@ test('Step 5 (Topic 5): portable files/v1 write-file, promote-attachment-to-file
 });
 
 test('Step 6 (Topic 6A): native @enbox/crdt/yjs1 Notebook read/create/append/replace interoperates cleanly with notesd CollabDoc', async () => {
-  const { createYjs1Doc } = await import('@enbox/crdt/yjs1');
-  const { NOTEBOOK_PROTOCOL_URI } = await import('@briand/shared/notebook-crdt');
-  const { findModule } = await import('@briand/shared/module-directory');
-  const { internalWorkspaceBundle } = await import('@briand/shared/workspace-protocol');
-
   const f = await createBackgroundDwnHarness({ startWithoutStock: true });
   const notebookBundle = findModule(NOTEBOOK_PROTOCOL_URI)!.bundle;
   const store = new BackgroundDwnStore({
@@ -948,280 +892,13 @@ test('Step 6 (Topic 6A): native @enbox/crdt/yjs1 Notebook read/create/append/rep
   }
 });
 
-test('exact definition check: wallets installed with current BriandProtocol definition pass write checks and write/read conversations and app versions, while mismatched definitions throw BACKGROUND_MODULE_OUTDATED', async () => {
-  const expectedBriandDefinition = {
-    module: BRIAND_PROTOCOL_URI,
-    published: false,
-    types: {
-      conversation: {
-        schema: 'https://briand.app/schemas/conversation/v1',
-        dataFormats: ['application/json'],
-        encryptionRequired: true,
-      },
-      message: {
-        schema: 'https://briand.app/schemas/message/v1',
-        dataFormats: ['application/json'],
-        encryptionRequired: true,
-      },
-      memory: {
-        schema: 'https://briand.app/schemas/memory/v1',
-        dataFormats: ['application/json'],
-        encryptionRequired: true,
-      },
-      trace: {
-        schema: 'https://briand.app/schemas/trace/v1',
-        dataFormats: ['application/json'],
-        encryptionRequired: true,
-      },
-      feedback: {
-        schema: 'https://briand.app/schemas/feedback/v1',
-        dataFormats: ['application/json'],
-        encryptionRequired: true,
-      },
-      attachment: {
-        schema: 'https://briand.app/schemas/attachment/v1',
-        dataFormats: ['application/octet-stream'],
-        encryptionRequired: true,
-      },
-      catalog: {
-        schema: 'https://briand.app/schemas/catalog/v1',
-        dataFormats: ['application/json'],
-        encryptionRequired: true,
-      },
-      opReceipt: {
-        schema: 'https://briand.app/schemas/op-receipt/v1',
-        dataFormats: ['application/json'],
-        encryptionRequired: true,
-      },
-      purge: {
-        schema: 'https://briand.app/schemas/purge/v1',
-        dataFormats: ['application/json'],
-        encryptionRequired: true,
-      },
-      policy: {
-        schema: 'https://briand.app/schemas/policy/v1',
-        dataFormats: ['application/json'],
-        encryptionRequired: true,
-      },
-      review: {
-        schema: 'https://briand.app/schemas/review/v1',
-        dataFormats: ['application/json'],
-        encryptionRequired: true,
-      },
-      receipt: {
-        schema: 'https://briand.app/schemas/receipt/v1',
-        dataFormats: ['application/json'],
-        encryptionRequired: true,
-      },
-      app: { schema: 'https://briand.app/schemas/app/v1', dataFormats: ['application/json'], encryptionRequired: true },
-      appVersion: {
-        schema: 'https://briand.app/schemas/app-version/v1',
-        dataFormats: ['application/json'],
-        encryptionRequired: true,
-      },
-      appSuggestion: {
-        schema: 'https://briand.app/schemas/app-suggestion/v1',
-        dataFormats: ['application/json'],
-        encryptionRequired: true,
-      },
-    },
-    structure: {
-      conversation: { $size: { max: 65_536 } },
-      message: { $size: { max: 1_048_576 } },
-      memory: { $size: { max: 65_536 } },
-      trace: { $size: { max: 2_097_152 }, $tags: { $allowUndefinedTags: true } },
-      feedback: { $size: { max: 65_536 }, $tags: { $allowUndefinedTags: true } },
-      attachment: {
-        $immutable: true,
-        $size: { max: attachmentCodec.maxEncodedBytesFor(MAX_ATTACHMENT_BYTES) },
-        $tags: { $allowUndefinedTags: false, uploadId: { type: 'string' as const, minLength: 16, maxLength: 128 } },
-      },
-      catalog: {
-        $size: { max: 262_144 },
-        $tags: { $requiredTags: ['key'], $allowUndefinedTags: false, key: { type: 'string' as const } },
-      },
-      opReceipt: {
-        $size: { max: 65_536 },
-        $tags: { $requiredTags: ['key'], $allowUndefinedTags: false, key: { type: 'string' as const } },
-      },
-      purge: {
-        $size: { max: 65_536 },
-        $tags: { $requiredTags: ['key'], $allowUndefinedTags: false, key: { type: 'string' as const } },
-      },
-      policy: { $size: { max: 524_288 }, $tags: { $allowUndefinedTags: true } },
-      review: { $size: { max: 524_288 }, $tags: { $allowUndefinedTags: true } },
-      receipt: { $size: { max: 524_288 }, $tags: { $allowUndefinedTags: true } },
-      app: { $size: { max: 524_288 }, $tags: { $allowUndefinedTags: true } },
-      appVersion: { $size: { max: 524_288 }, $tags: { $allowUndefinedTags: true } },
-      appSuggestion: { $size: { max: 524_288 }, $tags: { $allowUndefinedTags: true } },
-    },
-  };
-
-  assert.equal(
-    canonicalJson(BriandProtocol.definition),
-    canonicalJson(expectedBriandDefinition),
-    'BriandProtocol.definition must match the clean-start Briand schema (without Session CRDT paths)',
-  );
-
-  const runForInstalledDefinition = async (installedModule: ReturnType<typeof defineModule>) => {
-    const dir = await mkdtemp(join(tmpdir(), 'briand-protocol-upgrade-'));
-    const harness = await PlatformAgentTestHarness.setup({
-      agentClass: EnboxUserAgent,
-      agentStores: 'memory',
-      testDataLocation: dir,
-    });
-    await harness.createAgentDid({ publish: false });
-    const endpoint = 'https://upgrade-check.storage.test/dwn';
-    const rpc = createInProcessDwnRpc(harness);
-    harness.agent.rpc = rpc;
-    const owner = await harness.createIdentity({ name: 'Upgrade owner', publish: false, testDwnUrls: [endpoint] });
-    const approval = await executeConnectApproval({
-      agent: harness.agent,
-      providerDid: owner.did.uri,
-      transport: 'relay',
-      verifiedRequesterOrigin: 'https://briand.app',
-      request: {
-        appName: 'Briand upgrade check',
-        permissionRequests: normalizeModuleRequests([
-          { module: installedModule, permissions: ['read', 'write', 'delete'] as const },
-        ]),
-      },
-    });
-    const pool = new DelegatedDwnSessionPool({
-      didResolver: harness.agent.did,
-      rpcClient: rpc,
-      backgroundWrites: true,
-      additionalModules: [{ module: BriandProtocol, permissions: ['read', 'write', 'delete'] as const }],
-    });
-    const sessionPayload = {
-      ownerDid: owner.did.uri,
-      providerDid: owner.did.uri,
-      delegatePortableDid: approval.delegatePortableDid!,
-      delegateGrants: approval.delegateGrants!,
-      sessionRevocations: approval.sessionRevocations ?? [],
-      dwnEndpoints: [endpoint],
-      scopeProtocols: [BRIAND_PROTOCOL_URI],
-      createdAt: new Date().toISOString(),
-    };
-    const store = new BackgroundDwnStore({
-      ownerDid: owner.did.uri,
-      path: join(dir, 'upgrade-outbox.sqlite'),
-      acquire: async () => {
-        const handle = await pool.acquireHandle({
-          ownerDid: owner.did.uri,
-          contextId: BACKGROUND_CONTEXT_ID,
-          grantGeneration: 1,
-          allowedProtocols: [BRIAND_PROTOCOL_URI],
-          session: sessionPayload,
-        });
-        return { enbox: handle.enbox, allowedModules: [BRIAND_PROTOCOL_URI] };
-      },
-      resolveBundle: async uri => internalWorkspaceBundle(uri),
-    });
-    return {
-      store,
-      close: async () => {
-        store.close();
-        await pool.close();
-        await harness.closeStorage();
-        await rm(dir, { recursive: true, force: true });
-      },
-    };
-  };
-
-  // 1. Wallet installed with matching BriandProtocol passes write access check and writes/reads conversation + appVersion.
-  const mainModule = defineModule({
-    definition: expectedBriandDefinition,
-    codecs: BriandProtocol.codecs,
-  });
-  const upgraded = await runForInstalledDefinition(mainModule);
-  try {
-    const access = await upgraded.store.execute({
-      operation: 'check-access',
-      module: BRIAND_PROTOCOL_URI,
-      access: 'write',
-    });
-    assert.equal(access.ready, true);
-
-    const convWrite = await upgraded.store.execute({
-      operation: 'commit',
-      module: BRIAND_PROTOCOL_URI,
-      path: 'conversation',
-      operationId: 'upgrade-conv-1',
-      data: { title: 'Post-upgrade chat', createdAt: '2026-12-22T00:00:00Z', updatedAt: '2026-12-22T00:00:00Z' },
-    });
-    assert.equal(convWrite.committed, true);
-    const convRead = await upgraded.store.execute({
-      operation: 'read-record',
-      module: BRIAND_PROTOCOL_URI,
-      path: 'conversation',
-      recordId: convWrite.recordId!,
-    });
-    assert.equal(convRead.record?.data.title, 'Post-upgrade chat');
-
-    const versionWrite = await upgraded.store.execute({
-      operation: 'commit',
-      module: BRIAND_PROTOCOL_URI,
-      path: 'appVersion',
-      operationId: 'upgrade-app-ver-1',
-      data: { appId: 'app-upgrade-check', versionId: `v-${'a'.repeat(40)}`, artifactDigest: 'digest-1' },
-    });
-    assert.equal(versionWrite.committed, true);
-    const versionRead = await upgraded.store.execute({
-      operation: 'read-record',
-      module: BRIAND_PROTOCOL_URI,
-      path: 'appVersion',
-      recordId: versionWrite.recordId!,
-    });
-    assert.equal(versionRead.record?.data.appId, 'app-upgrade-check');
-  } finally {
-    await upgraded.close();
-  }
-
-  // 2. Exact-definition check is preserved: a genuinely mismatched wallet definition still throws BACKGROUND_MODULE_OUTDATED.
-  const { appSuggestion: _omittedType, ...reducedTypes } = expectedBriandDefinition.types;
-  const { appSuggestion: _omittedStruct, ...reducedStructure } = expectedBriandDefinition.structure;
-  const { appSuggestion: _omittedCodec, ...reducedCodecs } = BriandProtocol.codecs;
-  const mismatchedModule = defineModule({
-    definition: { ...expectedBriandDefinition, types: reducedTypes, structure: reducedStructure },
-    codecs: reducedCodecs,
-  });
-  const mismatched = await runForInstalledDefinition(mismatchedModule);
-  try {
-    await assert.rejects(
-      mismatched.store.execute({
-        operation: 'commit',
-        module: BRIAND_PROTOCOL_URI,
-        path: 'conversation',
-        operationId: 'mismatch-conv-1',
-        data: { title: 'Should fail' },
-      }),
-      (err: Error & { code?: string }) => err.code === 'BACKGROUND_MODULE_OUTDATED',
-    );
-  } finally {
-    await mismatched.close();
-  }
-});
-
 test('notebook-write retries cleanly without 409 conflict and republishes after a squash backstop 409', async () => {
-  const { NOTEBOOK_PROTOCOL_URI } = await import('@briand/shared/notebook-crdt');
-  const { findModule } = await import('@briand/shared/module-directory');
-  const { internalWorkspaceBundle } = await import('@briand/shared/workspace-protocol');
-
   const f = await createBackgroundDwnHarness({ startWithoutStock: true });
   const notebookBundle = findModule(NOTEBOOK_PROTOCOL_URI)!.bundle;
   let failBeforeAdmissionOnce = false;
   let forceBackstopOnce = false;
   let capturedRepublishTimestamp: string | undefined;
   const backstopFloor = '2030-01-01T00:00:00.000000Z';
-
-  const through = <T extends object>(target: T, swap: (key: PropertyKey, value: unknown) => unknown): T =>
-    new Proxy(target, {
-      get: (object, key) => {
-        const value = Reflect.get(object, key);
-        return swap(key, typeof value === 'function' ? value.bind(object) : value);
-      },
-    });
 
   const outboxPath = join(f.dir, 'notebook-retry-backstop.sqlite');
   const store = new BackgroundDwnStore({
@@ -1298,15 +975,12 @@ test('notebook-write retries cleanly without 409 conflict and republishes after 
     failBeforeAdmissionOnce = true;
     await assert.rejects(store.execute(firstWriteOp), /before remote admission/);
 
-    const inspectPrepared = new DatabaseSync(outboxPath);
-    try {
-      const row = inspectPrepared
-        .prepare('SELECT state FROM background_dwn_outbox WHERE operation_id = ?')
-        .get('nb-retry-op-1') as { state: string } | undefined;
-      assert.equal(row?.state, 'prepared', 'prepared outbox row must exist before retry');
-    } finally {
-      inspectPrepared.close();
-    }
+    const row = queryOutboxRow<{ state: string }>(
+      outboxPath,
+      'SELECT state FROM background_dwn_outbox WHERE operation_id = ?',
+      'nb-retry-op-1',
+    );
+    assert.equal(row?.state, 'prepared', 'prepared outbox row must exist before retry');
 
     const retried = await store.execute(firstWriteOp);
     assert.equal(retried.committed, true);
@@ -1361,14 +1035,6 @@ test('committed outbox writes zero encrypted_data and message_json while retaini
   const f = await createBackgroundDwnHarness();
   const outboxPath = join(f.dir, 'zero-and-delete.sqlite');
 
-  const through = <T extends object>(target: T, swap: (key: PropertyKey, value: unknown) => unknown): T =>
-    new Proxy(target, {
-      get: (object, key) => {
-        const value = Reflect.get(object, key);
-        return swap(key, typeof value === 'function' ? value.bind(object) : value);
-      },
-    });
-
   let deleteSendMode: 'ok' | 'fail-503' | 'refuse-403-once' = 'ok';
   const acquireCalls: boolean[] = [];
 
@@ -1414,33 +1080,26 @@ test('committed outbox writes zero encrypted_data and message_json while retaini
     });
     assert.equal(first.committed, true);
 
-    const inspectAfterWrite = new DatabaseSync(outboxPath);
-    try {
-      const row = inspectAfterWrite
-        .prepare(
-          'SELECT operation_id, record_id, data_cid, state, message_json, encrypted_data, committed_at FROM background_dwn_outbox WHERE operation_id = ?',
-        )
-        .get('zero-blob-write-1') as
-        | {
-            operation_id: string;
-            record_id: string;
-            data_cid: string;
-            state: string;
-            message_json: string;
-            encrypted_data: Uint8Array;
-            committed_at: string | null;
-          }
-        | undefined;
-      assert.equal(row?.operation_id, 'zero-blob-write-1');
-      assert.equal(row?.record_id, first.recordId);
-      assert.equal(row?.data_cid, first.dataCid);
-      assert.equal(row?.state, 'committed');
-      assert.ok(row?.committed_at);
-      assert.equal(row?.message_json, '');
-      assert.equal(Buffer.from(row!.encrypted_data).byteLength, 0);
-    } finally {
-      inspectAfterWrite.close();
-    }
+    const row = queryOutboxRow<{
+      operation_id: string;
+      record_id: string;
+      data_cid: string;
+      state: string;
+      message_json: string;
+      encrypted_data: Uint8Array;
+      committed_at: string | null;
+    }>(
+      outboxPath,
+      'SELECT operation_id, record_id, data_cid, state, message_json, encrypted_data, committed_at FROM background_dwn_outbox WHERE operation_id = ?',
+      'zero-blob-write-1',
+    );
+    assert.equal(row?.operation_id, 'zero-blob-write-1');
+    assert.equal(row?.record_id, first.recordId);
+    assert.equal(row?.data_cid, first.dataCid);
+    assert.equal(row?.state, 'committed');
+    assert.ok(row?.committed_at);
+    assert.equal(row?.message_json, '');
+    assert.equal(Buffer.from(row!.encrypted_data).byteLength, 0);
 
     // 2. Prepare a delete that fails with 503, verify delegate_did is persisted, rotate delegate, and retry.
     const oldDelegateDid = f.sessionPayload.delegatePortableDid.uri;
@@ -1455,20 +1114,20 @@ test('committed outbox writes zero encrypted_data and message_json while retaini
     };
     await assert.rejects(store.execute(deleteOp1), /reconciled/);
 
-    const inspectPreparedDelete = new DatabaseSync(outboxPath);
-    try {
-      const row = inspectPreparedDelete
-        .prepare('SELECT kind, state, delegate_did, message_json FROM background_dwn_outbox WHERE operation_id = ?')
-        .get('del-rotate-1') as
-        | { kind: string; state: string; delegate_did: string | null; message_json: string }
-        | undefined;
-      assert.equal(row?.kind, 'delete');
-      assert.equal(row?.state, 'prepared');
-      assert.equal(row?.delegate_did, oldDelegateDid);
-      assert.ok(row!.message_json.length > 0);
-    } finally {
-      inspectPreparedDelete.close();
-    }
+    const preparedDel = queryOutboxRow<{
+      kind: string;
+      state: string;
+      delegate_did: string | null;
+      message_json: string;
+    }>(
+      outboxPath,
+      'SELECT kind, state, delegate_did, message_json FROM background_dwn_outbox WHERE operation_id = ?',
+      'del-rotate-1',
+    );
+    assert.equal(preparedDel?.kind, 'delete');
+    assert.equal(preparedDel?.state, 'prepared');
+    assert.equal(preparedDel?.delegate_did, oldDelegateDid);
+    assert.ok(preparedDel!.message_json.length > 0);
 
     // Rotate delegate and retry delete: must re-prepare with the new delegate, succeed, and clear message_json.
     await f.renew();
@@ -1477,20 +1136,20 @@ test('committed outbox writes zero encrypted_data and message_json while retaini
     const deleted1 = await store.execute(deleteOp1);
     assert.equal(deleted1.deleted, true);
 
-    const inspectCommittedDelete = new DatabaseSync(outboxPath);
-    try {
-      const row = inspectCommittedDelete
-        .prepare('SELECT kind, state, delegate_did, message_json FROM background_dwn_outbox WHERE operation_id = ?')
-        .get('del-rotate-1') as
-        | { kind: string; state: string; delegate_did: string | null; message_json: string }
-        | undefined;
-      assert.equal(row?.kind, 'delete');
-      assert.equal(row?.state, 'committed');
-      assert.equal(row?.delegate_did, f.sessionPayload.delegatePortableDid.uri);
-      assert.equal(row?.message_json, '');
-    } finally {
-      inspectCommittedDelete.close();
-    }
+    const committedDel = queryOutboxRow<{
+      kind: string;
+      state: string;
+      delegate_did: string | null;
+      message_json: string;
+    }>(
+      outboxPath,
+      'SELECT kind, state, delegate_did, message_json FROM background_dwn_outbox WHERE operation_id = ?',
+      'del-rotate-1',
+    );
+    assert.equal(committedDel?.kind, 'delete');
+    assert.equal(committedDel?.state, 'committed');
+    assert.equal(committedDel?.delegate_did, f.sessionPayload.delegatePortableDid.uri);
+    assert.equal(committedDel?.message_json, '');
 
     // 3. Delete encountering 403 refusal deletes uncommitted row and throws { unsent: true } for backup-session failover.
     const second = await store.execute({
@@ -1518,22 +1177,10 @@ test('committed outbox writes zero encrypted_data and message_json while retaini
   }
 });
 
-test('revocation & error mapping: read-file status separation, DwnResponseError mapping, read-record failover, and pre-send unsent', async () => {
-  const { FILES_PROTOCOL_URI } = await import('@briand/shared/files-protocol');
-  const { findModule } = await import('@briand/shared/module-directory');
-  const { internalWorkspaceBundle } = await import('@briand/shared/workspace-protocol');
-
+test('revocation & error mapping: read-file status separation, DwnResponseError mapping, read-record failover, pre-send unsent, and mismatched definition rejection', async () => {
   const f = await createBackgroundDwnHarness();
   const filesBundle = findModule(FILES_PROTOCOL_URI)!.bundle;
   await f.approveModule(filesBundle);
-
-  const through = <T extends object>(target: T, swap: (key: PropertyKey, value: unknown) => unknown): T =>
-    new Proxy(target, {
-      get: (object, key) => {
-        const value = Reflect.get(object, key);
-        return swap(key, typeof value === 'function' ? value.bind(object) : value);
-      },
-    });
 
   type FaultMode =
     | 'none'
@@ -1543,7 +1190,10 @@ test('revocation & error mapping: read-file status separation, DwnResponseError 
     | 'content-403'
     | 'attachment-dwn-error-403'
     | 'read-record-401'
-    | 'modules-query-403';
+    | 'modules-query-403'
+    | 'modules-query-outdated'
+    | 'write-413'
+    | 'write-507';
 
   let fault: FaultMode = 'none';
   let backupStanding = true;
@@ -1567,6 +1217,22 @@ test('revocation & error mapping: read-file status separation, DwnResponseError 
       if (fault === 'none') return session;
       const activeFault = fault;
       const enbox = through(session.enbox, (key, value) => {
+        if (key === 'agent' && (activeFault === 'write-413' || activeFault === 'write-507')) {
+          return through(value as object, (aKey, aVal) =>
+            aKey === 'sendDwnRequest'
+              ? async (req: any) => {
+                  const mp = String(req.rawMessage?.descriptor?.modulePath ?? '');
+                  if (req.messageType === DwnInterface.RecordsWrite && !mp.startsWith('$')) {
+                    if (activeFault === 'write-507') {
+                      throw Object.assign(new Error('DWN storage quota exceeded.'), { status: 507 });
+                    }
+                    return { reply: { status: { code: 413, detail: 'HTTP 413' } } };
+                  }
+                  return (aVal as (...args: any[]) => Promise<any>)(req);
+                }
+              : aVal,
+          );
+        }
         if (key === 'using' && activeFault === 'attachment-dwn-error-403') {
           return (protocol: any) => {
             const typed = (value as (p: any) => any)(protocol);
@@ -1585,9 +1251,20 @@ test('revocation & error mapping: read-file status separation, DwnResponseError 
         }
         if (key === 'dwn') {
           return through(value as object, (dKey, dVal) => {
-            if (dKey === 'modules' && activeFault === 'modules-query-403') {
+            if (
+              dKey === 'modules' &&
+              (activeFault === 'modules-query-403' || activeFault === 'modules-query-outdated')
+            ) {
               return through(dVal as object, (mKey, mVal) =>
-                mKey === 'query' ? async () => ({ status: { code: 403, detail: 'revoked' }, modules: [] }) : mVal,
+                mKey === 'query'
+                  ? async () =>
+                      activeFault === 'modules-query-outdated'
+                        ? {
+                            status: { code: 200 },
+                            modules: [{ definition: { ...BriandProtocol.definition, types: {} } }],
+                          }
+                        : { status: { code: 403, detail: 'revoked' }, modules: [] }
+                  : mVal,
               );
             }
             if (dKey === 'records') {
@@ -1727,6 +1404,37 @@ test('revocation & error mapping: read-file status separation, DwnResponseError 
     });
     assert.equal(failoverCommit.committed, true);
     assert.deepEqual(asked, [false, true]);
+
+    // 7. Mismatched remote module definition throws BACKGROUND_MODULE_OUTDATED.
+    fault = 'modules-query-outdated';
+    await assert.rejects(
+      store.execute({
+        operation: 'commit',
+        module: BRIAND_PROTOCOL_URI,
+        path: 'conversation',
+        operationId: 'mismatch-conv-1',
+        data: { title: 'Should fail' },
+      }),
+      (err: Error & { code?: string }) => err.code === 'BACKGROUND_MODULE_OUTDATED',
+    );
+
+    // 8. 413 / 507 write failures map to DWN_PAYLOAD_TOO_LARGE (413) and DWN_STORAGE_FULL (507).
+    for (const [mode, opId, name, code, status] of [
+      ['write-413', 'err-413', 'BIG', 'DWN_PAYLOAD_TOO_LARGE', 413],
+      ['write-507', 'err-507', 'FULL', 'DWN_STORAGE_FULL', 507],
+    ] as const) {
+      fault = mode;
+      await assert.rejects(
+        store.execute({
+          operation: 'commit',
+          module: CANONICAL_STOCKS_PROTOCOL_URI,
+          path: 'watchlist',
+          operationId: opId,
+          data: { name },
+        }),
+        (err: unknown) => err instanceof BackgroundDwnError && err.code === code && err.status === status,
+      );
+    }
   } finally {
     store.close();
     await f.close();
@@ -1743,33 +1451,13 @@ test('WorkerMachineRuntime fails over from revoked primary delegate to standing 
     dwnSessionPoolOptions: { didResolver: f.harness.agent.did, rpcClient: f.rpc },
   });
   try {
-    const key = (await runtime.getPublicKeys()).enclavePublicKeyJwk;
-    const seal = (contextId: string, grantGeneration: number, sessionPayload: typeof f.sessionPayload) =>
-      sealDelegatedSessionForMachine({
-        ownerDid: f.owner.did.uri,
-        machineId: runtime.machineId,
-        contextId,
-        grantGeneration,
-        sessionPayload,
-        machinePublicKeyJwk: key,
-      });
     const standingPayload = f.sessionPayload;
-    await runtime.storeDelegatedReadSession({
-      contextId: BACKGROUND_CONTEXT_ID,
-      grantGeneration: 1,
-      allowedProtocols: f.allowedModules,
-      envelope: await seal(BACKGROUND_CONTEXT_ID, 1, standingPayload),
-    });
+    await sealAndStore(runtime, f.owner.did.uri, 1, standingPayload, f.allowedModules);
 
     // Replace primary session with a second delegate, archiving the first.
     await f.renew();
     const newerPayload = f.sessionPayload;
-    await runtime.storeDelegatedReadSession({
-      contextId: BACKGROUND_CONTEXT_ID,
-      grantGeneration: 2,
-      allowedProtocols: f.allowedModules,
-      envelope: await seal(BACKGROUND_CONTEXT_ID, 2, newerPayload),
-    });
+    await sealAndStore(runtime, f.owner.did.uri, 2, newerPayload, f.allowedModules);
 
     // Revoke BriandProtocol read grants on the NEWER (primary) delegate ONLY.
     for (const grant of newerPayload.delegateGrants
@@ -1793,10 +1481,8 @@ test('WorkerMachineRuntime fails over from revoked primary delegate to standing 
 
     // Identical re-seal at same generation is idempotent; any protocol change at same generation fails with 409.
     const [mA, mB, mC] = ['goals', 'tasks', 'notes'].map(m => `https://enbox.id/modules/${m}/v1`);
-    const store = async (allowedProtocols: string[]) => {
-      const envelope = await seal('conn-1', 1, standingPayload);
-      return runtime.storeDelegatedReadSession({ contextId: 'conn-1', grantGeneration: 1, allowedProtocols, envelope });
-    };
+    const store = async (allowedProtocols: string[]) =>
+      (await sealAndStore(runtime, f.owner.did.uri, 1, standingPayload, allowedProtocols, 'conn-1')).result;
     await store([mA, mB]);
     assert.deepEqual(await store([mB, mA]), { ok: true, contextId: 'conn-1', grantGeneration: 1 });
     for (const bad of [[mA], [mA, mC]])

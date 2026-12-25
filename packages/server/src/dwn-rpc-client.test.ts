@@ -350,3 +350,64 @@ test('HTTP JSON-RPC TooManyRequests honors retryAfterSec and unconsumed bodies c
     await rpc.close();
   }
 });
+
+test('PublicDwnRpcClient buffers replayable ReadableStream payloads <= 4 MiB across 429/503 retries and fails fast on 507', async () => {
+  let attempts = 0;
+  const rpc = new PublicDwnRpcClient({
+    allowLoopback: true,
+    dnsLookup: async () => [publicAddress],
+    transport: async (_url, _address, init) => {
+      attempts++;
+      const parsed = await envelope(init);
+      const bodyText = parsed.dataStream ? await new Response(parsed.dataStream).text() : '';
+      assert.equal(bodyText, 'stream-chunk-one-stream-chunk-two');
+      if (attempts === 1) return new Response('rate limit', { status: 429, headers: { 'retry-after': '0' } });
+      if (attempts === 2) return new Response('unavailable', { status: 503 });
+      return Response.json({
+        id: parsed.jsonRpcRequest.id,
+        result: { reply: { status: { code: 202, detail: 'Accepted' } } },
+      });
+    },
+  });
+
+  let storageFullAttempts = 0;
+  const fullRpc = new PublicDwnRpcClient({
+    allowLoopback: true,
+    dnsLookup: async () => [publicAddress],
+    transport: async () => {
+      storageFullAttempts++;
+      return new Response('Insufficient Storage', { status: 507 });
+    },
+  });
+
+  try {
+    const stream = new ReadableStream<Uint8Array>({
+      start(controller) {
+        controller.enqueue(new TextEncoder().encode('stream-chunk-one-'));
+        controller.enqueue(new TextEncoder().encode('stream-chunk-two'));
+        controller.close();
+      },
+    });
+    const reply = await rpc.sendDwnRequest({
+      dwnUrl: 'https://dwn-retry.example/dwn',
+      targetDid: 'did:example:owner',
+      message: { descriptor: { interface: 'Records', method: 'Write' } },
+      data: stream,
+    });
+    assert.equal(attempts, 3);
+    assert.equal(reply.status.code, 202);
+
+    await assert.rejects(
+      fullRpc.sendDwnRequest({
+        dwnUrl: 'https://dwn-full.example/dwn',
+        targetDid: 'did:example:owner',
+        message: { descriptor: { interface: 'Records', method: 'Write' } },
+      }),
+      (err: unknown) => typeof err === 'object' && err !== null && (err as { status?: number }).status === 507,
+    );
+    assert.equal(storageFullAttempts, 1);
+  } finally {
+    await rpc.close();
+    await fullRpc.close();
+  }
+});

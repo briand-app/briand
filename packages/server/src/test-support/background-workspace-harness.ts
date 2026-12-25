@@ -1,6 +1,6 @@
 import assert from 'node:assert/strict';
 import { join } from 'node:path';
-import type { BackgroundDataOperation } from '@briand/shared/background-data';
+import type { BackgroundDataOperation, BackgroundDataResult } from '@briand/shared/background-data';
 import type { BackgroundJob } from '@briand/shared/background-jobs';
 import { sealDelegatedSessionForMachine } from '@briand/shared/capability-contract';
 import { findModule } from '@briand/shared/module-directory';
@@ -9,11 +9,11 @@ import { PROTOCOL_CATALOG } from '@briand/shared/protocol-catalog';
 import type { ProtocolBundle } from '@briand/shared/record-schema';
 import { BACKGROUND_CONTEXT_ID, internalWorkspaceBundle } from '@briand/shared/workspace-protocol';
 import { BackgroundDwnStore } from '../background-dwn-store.js';
-import { BackgroundJobRunner } from '../background-job-runner.js';
+import { BackgroundJobRunner, JobWaitError } from '../background-job-runner.js';
 import { BackgroundJobLedger } from '../background-jobs.js';
 import { BackgroundWorkspace } from '../background-workspace.js';
 import type { CloudCoordinator } from '../cloud-coordinator.js';
-import type { InferenceProvider, InferenceResult } from '../inference.js';
+import type { InferenceProvider, InferenceRequest, InferenceResult } from '../inference.js';
 import { WorkerMachineRuntime } from '../worker-machine-runtime.js';
 import { createBackgroundDwnHarness } from './background-dwn-harness.js';
 
@@ -21,6 +21,61 @@ export type BackgroundDwnHarness = Awaited<ReturnType<typeof createBackgroundDwn
 type InferenceGenerateResult = Awaited<ReturnType<InferenceProvider['generate']>>;
 
 const DEFAULT_USAGE = { promptTokens: 1, completionTokens: 1, totalTokens: 2 } as const;
+
+export const TINY_PNG_BASE64 =
+  'iVBORw0KGgoAAAANSUhEUgAAAAEAAAABCAQAAAC1HAwCAAAAC0lEQVR42mP8/x8AAwMCAO+a3WQAAAAASUVORK5CYII=';
+export const TINY_PNG = Buffer.from(TINY_PNG_BASE64, 'base64');
+
+export function execTool(
+  input: Pick<InferenceRequest, 'tools' | 'signal'>,
+  name: string,
+  args: Record<string, unknown> = {},
+  callId = name,
+) {
+  const tool = input.tools?.find(t => t.definition.function.name === name);
+  assert.ok(tool, `expected tool ${name}`);
+  return tool.execute(args, { signal: input.signal ?? new AbortController().signal, callId });
+}
+
+export function allowAllSafety(
+  onCheck?: (input: { stage: string; content: unknown }) => void,
+  model = 'guard',
+): NonNullable<WorkspaceOptions['safety']> {
+  return {
+    async check(input) {
+      onCheck?.({ stage: input.stage, content: input.content });
+      return {
+        allowed: true,
+        categories: [],
+        usage: { ...DEFAULT_USAGE },
+        model,
+        version: 'test',
+        durationMs: 1,
+      };
+    },
+  };
+}
+
+export function moduleAccessGate(
+  gates: Record<string, { allowed: () => boolean; access?: 'read' | 'write' | 'delete'; label?: string }>,
+): NonNullable<WorkspaceTestEnvOptions['executeBackgroundData']> {
+  const entries = Object.entries(gates);
+  return async (_owner, op, opts, fallback) => {
+    const mod = 'module' in op ? op.module : undefined;
+    if (mod && gates[mod] && !gates[mod].allowed()) {
+      const gate = gates[mod];
+      throw new JobWaitError('waiting_permission', 'CAPTURE_MODULE_ACCESS_REQUIRED', `Allow ${gate.label ?? mod}.`, {
+        permissionRequest: { modules: [mod], access: gate.access ?? 'write' },
+      });
+    }
+    const res = (await fallback(op, opts)) as BackgroundDataResult;
+    if (op.operation !== 'status') return res;
+    return {
+      ...res,
+      modules: res.modules?.filter(uri => entries.every(([m, g]) => uri !== m || g.allowed())),
+    };
+  };
+}
 
 export function inferenceResult(content: string, overrides: Partial<InferenceResult> = {}): InferenceResult {
   return {
@@ -282,6 +337,38 @@ export async function createWorkspaceTestEnv(options: WorkspaceTestEnvOptions = 
       status: string,
       opts?: number | { timeoutMs?: number; failOnUnexpectedWaiting?: boolean; pollMs?: number },
     ) => untilJob(ledger, owner, jobId, status, opts),
+    decideJobReviews: async (
+      jobId: string,
+      verdictOrMapper:
+        | 'approved'
+        | 'dismissed'
+        | ((
+            review: Awaited<ReturnType<BackgroundWorkspace['reviews']>>[number],
+          ) => Parameters<BackgroundWorkspace['decideReviews']>[1][number]),
+      requestId: string,
+    ) => {
+      const reviews = (await workspace.reviews(owner)).filter(r => r.jobId === jobId);
+      const items = reviews.map(r =>
+        typeof verdictOrMapper === 'function'
+          ? verdictOrMapper(r)
+          : {
+              reviewId: r.reviewId,
+              verdict: verdictOrMapper,
+              ...(verdictOrMapper === 'approved' ? { data: r.candidate.data } : {}),
+            },
+      );
+      await workspace.decideReviews(owner, items, requestId);
+      return reviews;
+    },
+    runTurn: async (
+      input: Record<string, unknown>,
+      requestId: string,
+      targetStatus = 'succeeded',
+      opts: number | { timeoutMs?: number; failOnUnexpectedWaiting?: boolean; pollMs?: number } = 20_000,
+    ) => {
+      const job = workspace.submit(owner, 'assistant.turn', input, requestId);
+      return untilJob(ledger, owner, job.id, targetStatus, opts);
+    },
     cleanup: async () => {
       await runner.close();
       ledger.close();

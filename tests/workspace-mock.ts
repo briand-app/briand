@@ -7,9 +7,10 @@ import { PROTOCOL_CATALOG } from '@briand/shared/protocol-catalog';
 import { protocolPaths } from '@briand/shared/record-schema';
 import { APPS_PROTOCOL_URI } from '@briand/shared/workspace-protocol';
 import { mockBrowserData } from './browser-data-mock';
-import { mockStandardApiRoutes } from './background-api-mock';
+import { DEFAULT_TEST_DATE, makeJob, mockStandardApiRoutes, openNavigation } from './background-api-mock';
 
-export const date = '2026-11-15T00:00:00Z';
+export const date = DEFAULT_TEST_DATE;
+export const navigation = openNavigation;
 export const appModules = [
   'stock-watchlists',
   'tasks',
@@ -110,6 +111,7 @@ export async function mockWorkspace(page: Page, options: { connected?: boolean; 
   const jobs: any[] = [];
   const policies: any[] = [];
   const reviews: any[] = [];
+  const receipts: any[] = [];
   const requests: Array<{ path: string; method: string; body: any }> = [];
   const versionId = `v-${'a'.repeat(40)}`;
   const app = {
@@ -138,6 +140,7 @@ export async function mockWorkspace(page: Page, options: { connected?: boolean; 
       dataSources: [],
     },
   };
+  const apps: any[] = [app];
   const artifact: {
     appId: string;
     versionId: string;
@@ -183,18 +186,15 @@ export async function mockWorkspace(page: Page, options: { connected?: boolean; 
     status: { model: 'test' },
     connectors: { backgroundSync: true },
     onRoute: async ({ url, path, method, body, json }) => {
-      if (path === '/api/background/session') {
-        await json({ ready: true, modules: [...granted] });
+      const reply = async (value: unknown, status?: number) => {
+        await json(value, status);
         return true;
-      }
+      };
+      if (path === '/api/background/session') return reply({ ready: true, modules: [...granted] });
       if (path === '/api/background/machine/status' || path === '/api/background/machine/wake') {
-        await json({ machine: { machineId: 'test-machine', state: 'awake', enclavePublicKeyJwk: { kty: 'EC' } } });
-        return true;
+        return reply({ machine: { machineId: 'test-machine', state: 'awake', enclavePublicKeyJwk: { kty: 'EC' } } });
       }
-      if (path === '/api/background/access') {
-        await json({ ready: granted.has(url.searchParams.get('module') || '') });
-        return true;
-      }
+      if (path === '/api/background/access') return reply({ ready: granted.has(url.searchParams.get('module') || '') });
       if (path === '/api/background/policies') {
         if (method === 'POST') {
           policies.splice(0, policies.length, {
@@ -203,20 +203,12 @@ export async function mockWorkspace(page: Page, options: { connected?: boolean; 
             moduleFingerprint: 'test',
             updatedAt: date,
           });
-          await json({ policy: policies[0] });
-          return true;
+          return reply({ policy: policies[0] });
         }
-        await json({ policies });
-        return true;
+        return reply({ policies });
       }
-      if (path === '/api/background/records') {
-        await json({ records: [stockRecord] });
-        return true;
-      }
-      if (path === '/api/background/receipts') {
-        await json({ receipts: [] });
-        return true;
-      }
+      if (path === '/api/background/records') return reply({ records: [stockRecord] });
+      if (path === '/api/background/receipts') return reply({ receipts });
       if (path === '/api/background/reviews' && method === 'POST') {
         const decided = body.decisions.map((decision: any) =>
           Object.assign(
@@ -224,25 +216,17 @@ export async function mockWorkspace(page: Page, options: { connected?: boolean; 
             { status: decision.verdict === 'approved' ? 'committed' : 'dismissed' },
           ),
         );
-        await json({ reviews: decided });
-        return true;
+        return reply({ reviews: decided });
       }
-      if (path === '/api/background/reviews') {
-        await json({ reviews });
-        return true;
-      }
+      if (path === '/api/background/reviews') return reply({ reviews });
       if (path.startsWith('/api/background/reviews/') && method === 'POST') {
         const review = reviews.find(item => path.endsWith(item.reviewId));
         Object.assign(review, { status: 'committed' });
-        await json({ review });
-        return true;
+        return reply({ review });
       }
-      if (path === '/api/background/apps') {
-        await json({ apps: [app] });
-        return true;
-      }
+      if (path === '/api/background/apps') return reply({ apps, suggestions: [], accessRequired: false });
       if (path.endsWith('/versions')) {
-        await json({
+        return reply({
           versions: [
             {
               schemaVersion: 1,
@@ -254,30 +238,17 @@ export async function mockWorkspace(page: Page, options: { connected?: boolean; 
             },
           ],
         });
-        return true;
       }
-      if (path.endsWith('/artifact')) {
-        await json(artifact);
-        return true;
-      }
-      if (path === '/api/background/jobs' && method === 'GET') {
-        await json({ jobs, inferenceReady: true });
-        return true;
-      }
+      if (path.endsWith('/artifact')) return reply(artifact);
+      if (path === '/api/background/jobs' && method === 'GET') return reply({ jobs, inferenceReady: true });
       if (path === '/api/background/jobs' && method === 'POST') {
-        const job: any = {
+        const job = makeJob({
           id: `job-${jobs.length + 1}`,
           kind: body.kind,
           appContext: body.input.context,
           status: 'queued',
-          title: body.kind === 'assistant.turn' ? 'Continue conversation' : 'Build your app',
-          stage: 'queued',
           attempts: 0,
-          maxAttempts: 3,
-          createdAt: date,
-          updatedAt: date,
-          nextAttemptAt: date,
-        };
+        });
         jobs.unshift(job);
         if (body.kind === 'assistant.turn')
           setTimeout(() => {
@@ -312,31 +283,25 @@ export async function mockWorkspace(page: Page, options: { connected?: boolean; 
               result: { conversation, userMessage, assistantMessage },
             });
           }, 700);
-        await json({ job }, 202);
-        return true;
+        return reply({ job }, 202);
       }
       if (path.startsWith('/api/background/jobs/')) {
         const [, id, action] =
           path.match(/^\/api\/background\/jobs\/([^/]+)(?:\/(authorize|cancel|retry|answer))?$/) || [];
         const job = jobs.find(job => job.id === id);
-        if (!job) {
-          await json({ error: 'Request unavailable.' }, 404);
-          return true;
-        }
+        if (!job) return reply({ error: 'Request unavailable.' }, 404);
         if (action && method === 'POST')
           job.status = action === 'cancel' ? 'cancelled' : action === 'authorize' ? 'succeeded' : 'queued';
-        await json({ job });
-        return true;
+        return reply({ job });
       }
       if (path === '/api/feedback' && method === 'POST') {
-        await json(
+        return reply(
           { submissionId: 'fb-srv-1', feedbackId: body?.feedbackId || 'fb-1', createdAt: date, bytes: 1024 },
           201,
         );
-        return true;
       }
       if (path === '/__dwn-test/protocols') {
-        await json({
+        return reply({
           protocols: appModules.map(module => ({
             ...state(module),
             paths: module.paths.map(path => path.path),
@@ -345,38 +310,84 @@ export async function mockWorkspace(page: Page, options: { connected?: boolean; 
               : {}),
           })),
         });
-        return true;
       }
       if (path.startsWith('/__dwn-test/protocols/')) {
         const key = decodeURIComponent(path.slice('/__dwn-test/protocols/'.length)).replace(/\/records$/, '');
         const module = appModules.find(module => module.id === key || module.protocol === key);
-        await (module
-          ? json({ protocol: state(module), records: module.id === watchlist.id ? [stockRecord] : [] })
-          : json({ error: 'Unknown module' }, 404));
-        return true;
+        return module
+          ? reply({ protocol: state(module), records: module.id === watchlist.id ? [stockRecord] : [] })
+          : reply({ error: 'Unknown module' }, 404);
       }
       if (path === '/__dwn-test/wallet/connect') {
         for (const uri of body.modules ?? []) granted.add(uri);
-        await json({ ok: true });
-        return true;
+        return reply({ ok: true });
       }
-      if (path.startsWith('/__dwn-test/wallet/')) {
-        await json({ ok: true, remaining: 0 });
-        return true;
-      }
+      if (path.startsWith('/__dwn-test/wallet/')) return reply({ ok: true, remaining: 0 });
       return false;
     },
     onUnmatched: async ({ path, json }) => {
       await json({ error: `Unmocked ${path}` }, 404);
     },
   });
-  return { requests, records, jobs, reviews, app, versionId, artifact, desktopPreviewJpeg, mobilePreviewJpeg };
+  return {
+    requests,
+    records,
+    jobs,
+    reviews,
+    receipts,
+    apps,
+    app,
+    versionId,
+    artifact,
+    desktopPreviewJpeg,
+    mobilePreviewJpeg,
+  };
 }
 
-export async function navigation(page: Page) {
-  await page.locator('.app-shell').waitFor({ state: 'visible' });
-  const button = page.getByRole('button', { name: 'Open navigation' });
-  if (await button.isVisible()) await button.click();
+export function makePublishedApp(
+  base: Record<string, any>,
+  overrides: { appId: string; name: string; publishedUrl: string; versionId?: string },
+) {
+  const version = overrides.versionId ?? base.currentVersion;
+  return {
+    ...base,
+    appId: overrides.appId,
+    name: overrides.name,
+    status: 'published',
+    currentVersion: version,
+    publishedVersion: version,
+    publishedUrl: overrides.publishedUrl,
+  };
+}
+
+export function makePublishedAppJob(
+  app: Record<string, any>,
+  options: {
+    buildId: string;
+    publishId: string;
+    versionId?: string;
+    publishedUrl: string;
+    buildTitle?: string;
+    publishTitle?: string;
+    appContext?: Record<string, unknown>;
+  },
+) {
+  const versionId = options.versionId ?? app.currentVersion;
+  return makeJob({
+    id: options.buildId,
+    kind: 'apps.build',
+    title: options.buildTitle ?? 'Build your app',
+    ...(options.appContext ? { appContext: options.appContext } : {}),
+    result: { app, versionId, publicationRequested: true, publicationState: 'published' },
+    publicationJob: makeJob({
+      id: options.publishId,
+      kind: 'apps.publish',
+      stage: 'published',
+      title: options.publishTitle ?? 'Publish app',
+      appContext: { buildJobId: options.buildId },
+      result: { app, publication: { url: options.publishedUrl, deploymentId: 'dep-1', publishedAt: date } },
+    }),
+  });
 }
 
 export const creator = (page: Page) => page.getByRole('dialog', { name: 'Create a personal app' });

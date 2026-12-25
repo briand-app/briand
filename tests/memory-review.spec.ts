@@ -1,6 +1,6 @@
 import { test, expect, type Page } from '@playwright/test';
 import { mockBrowserData } from './browser-data-mock';
-import { mockStandardApiRoutes } from './background-api-mock';
+import { mockStandardApiRoutes, openNavigation } from './background-api-mock';
 
 const initialDate = '2026-11-09T10:00:00.000Z';
 
@@ -84,27 +84,12 @@ async function setupMemoryReviewMock(page: Page) {
   await mockStandardApiRoutes(page, records, {
     requests,
     status: { model: 'test/provider-model', serverDwnAccess: false },
-    onRoute: async ({ path, method, json }) => {
-      if (/^\/__dwn-test\/memories\/[^/]+$/.test(path) && method === 'DELETE') {
-        const id = path.split('/').pop();
-        records.memory = records.memory.filter(entry => entry.id !== id);
-        await json({ ok: true });
-        return true;
-      }
-      return false;
-    },
     onUnmatched: async ({ method, path, json }) => {
       await json({ error: `Unmocked endpoint: ${method} ${path}` }, 404);
     },
   });
 
   return { records, requests };
-}
-
-async function openNavigation(page: Page) {
-  await page.locator('.app-shell').waitFor({ state: 'visible' });
-  const menu = page.getByRole('button', { name: 'Open navigation' });
-  if (await menu.isVisible()) await menu.click();
 }
 
 test('reviews unreviewed memories, distinguishes verified vs unverified tools, preserves correction history, and jumps to source conversation', async ({

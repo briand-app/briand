@@ -1,11 +1,15 @@
 import { describe, it } from 'node:test';
 import assert from 'node:assert/strict';
 import { createHash } from 'node:crypto';
+import { mkdtempSync, rmSync } from 'node:fs';
+import { tmpdir } from 'node:os';
+import { join } from 'node:path';
 import { DidDht } from '@enbox/dids';
 import { WORKSPACE_PROTOCOL_URI } from '@briand/shared/workspace-protocol';
 import { syntheticAccountGrant } from '@briand/shared/synthetic-account';
 import { verifyWorkloadGrantProof } from './account-proof.js';
 import { FleetLedger } from './fleet-ledger.js';
+import { loadOrCreateGatewaySigningKey } from './gateway-signing-key.js';
 
 describe('Workload Account Proofs and Machine Ledger', () => {
   it('verifies owner-signed workspace write grants', async () => {
@@ -67,6 +71,66 @@ describe('Workload Account Proofs and Machine Ledger', () => {
       assert.equal(b.volumeId, `vol_${expectedB}`);
     } finally {
       ledger.close();
+    }
+  });
+
+  it('persists queued machine operations with dedupe-key replacement and seals the Gateway signing key under master secret', async () => {
+    const dir = mkdtempSync(join(tmpdir(), 'enbox-fleet-durable-'));
+    try {
+      const opsPath = join(dir, 'ops.sqlite');
+      const first = new FleetLedger({ path: opsPath });
+      first.enqueueMachineOp({ accountId: 'did:example:a', kind: 'purge', payload: { recordIds: ['r1'] } });
+      first.enqueueMachineOp({ accountId: 'did:example:a', kind: 'purge', payload: { recordIds: ['r2'] } });
+      first.enqueueMachineOp({ accountId: 'did:example:a', kind: 'session', dedupeKey: 'ctx', payload: { v: 1 } });
+      first.enqueueMachineOp({ accountId: 'did:example:a', kind: 'session', dedupeKey: 'ctx', payload: { v: 2 } });
+      first.close();
+
+      const reopened = new FleetLedger({ path: opsPath });
+      try {
+        const purges = reopened.listMachineOps<{ recordIds: string[] }>('did:example:a', 'purge');
+        assert.deepEqual(
+          purges.map(op => op.payload.recordIds[0]),
+          ['r1', 'r2'],
+        );
+        const sessions = reopened.listMachineOps<{ v: number }>('did:example:a', 'session');
+        assert.equal(sessions.length, 1);
+        assert.equal(sessions[0].payload.v, 2);
+        assert.equal(reopened.countMachineOps('did:example:a'), 3);
+
+        reopened.deleteMachineOp(purges[0].opId);
+        reopened.deleteMachineOp(sessions[0].opId);
+        assert.equal(reopened.countMachineOps('did:example:a'), 1);
+        assert.equal(reopened.countMachineOps('did:example:b'), 0);
+      } finally {
+        reopened.close();
+      }
+
+      const keysPath = join(dir, 'keys.sqlite');
+      const master = Buffer.from('hardening-master-key-0123456789abcdef', 'utf8');
+      const ledger = new FleetLedger({ path: keysPath });
+      try {
+        const created = await loadOrCreateGatewaySigningKey(ledger, master);
+        const reloaded = await loadOrCreateGatewaySigningKey(ledger, master);
+        assert.deepEqual(reloaded.publicKeyJwk, created.publicKeyJwk);
+        assert.ok(!ledger.dumpAllSerializedContent().includes('"d":'), 'no plaintext private key at rest');
+        await assert.rejects(() =>
+          loadOrCreateGatewaySigningKey(ledger, Buffer.from('wrong-master-key-0123456789abcdef')),
+        );
+      } finally {
+        ledger.close();
+      }
+
+      const ephemeral = new FleetLedger({ path: ':memory:' });
+      try {
+        const a = await loadOrCreateGatewaySigningKey(ephemeral, undefined);
+        const b = await loadOrCreateGatewaySigningKey(ephemeral, undefined);
+        assert.notDeepEqual(a.publicKeyJwk, b.publicKeyJwk, 'without a master secret nothing is persisted');
+        assert.equal(ephemeral.getGatewaySigningKey(), undefined);
+      } finally {
+        ephemeral.close();
+      }
+    } finally {
+      rmSync(dir, { recursive: true, force: true });
     }
   });
 });

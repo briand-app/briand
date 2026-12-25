@@ -22,8 +22,10 @@ import { isDirectRecordRequest, isExplicitSaveRequest } from './chat/intent.js';
 import {
   createStubInference,
   createWorkspaceTestEnv,
+  execTool,
   generateResult,
   inferenceResult,
+  moduleAccessGate,
   until,
 } from './test-support/background-workspace-harness.js';
 import { draftTurnPlan, isCompoundMultiStepRequest } from './turn-plan.js';
@@ -136,51 +138,49 @@ test('a durable chat retries an elapsed worker deadline without review and reuse
 });
 
 test('isExplicitSaveRequest and requestedAppChange distinguish explicit save commands, questions, and app requests', () => {
-  assert.equal(isExplicitSaveRequest('Track these stocks and explain the risk: GOOG'), true);
-  assert.equal(isExplicitSaveRequest('Add those to my watchlist'), true);
-  assert.equal(isExplicitSaveRequest('Find the top 3 links and bookmark them.'), true);
-  assert.equal(
-    isExplicitSaveRequest('Find the Art Basel events in Miami and make me an event calendar from it.'),
-    true,
-  );
-  assert.equal(isExplicitSaveRequest('How should I track these stocks?'), false);
-  assert.equal(isExplicitSaveRequest('How should I find and track these stocks?'), false);
-  assert.equal(isExplicitSaveRequest('I paid $40 for lunch today.'), false);
-  assert.equal(isExplicitSaveRequest("Find them, don't save them."), false);
-
+  for (const [text, expected] of [
+    ['Track these stocks and explain the risk: GOOG', true],
+    ['Add those to my watchlist', true],
+    ['Find the top 3 links and bookmark them.', true],
+    ['Find the Art Basel events in Miami and make me an event calendar from it.', true],
+    ['How should I track these stocks?', false],
+    ['How should I find and track these stocks?', false],
+    ['I paid $40 for lunch today.', false],
+    ["Find them, don't save them.", false],
+    ['Add a dark mode toggle to my Events app.', false],
+    ['Add a search bar and dark mode toggle to my Events app.', false],
+    ['Create an interactive calendar from my saved events.', false],
+    ['Create a calendar from my saved events.', false],
+  ] as const) {
+    assert.equal(isExplicitSaveRequest(text), expected, text);
+  }
   assert.equal(isDirectRecordRequest('Add a dark mode toggle to my Events app.'), false);
-  assert.equal(isExplicitSaveRequest('Add a dark mode toggle to my Events app.'), false);
-  assert.equal(isExplicitSaveRequest('Add a search bar and dark mode toggle to my Events app.'), false);
-  assert.equal(isExplicitSaveRequest('Create an interactive calendar from my saved events.'), false);
-  assert.equal(isExplicitSaveRequest('Create a calendar from my saved events.'), false);
 
-  assert.equal(requestedAppChange('Build an app from my watchlist', false, false), true);
-  assert.equal(requestedAppChange('Build an interactive map app', false, false), true);
-  assert.equal(requestedAppChange('Build me an interactive calendar for my events', false, false), true);
-  assert.equal(requestedAppChange('Create an interactive calendar from my saved events.', false, false), true);
-  assert.equal(requestedAppChange('Add a dark mode toggle to my Events app.', true, false), true);
-  assert.equal(requestedAppChange('Would you add a dark mode toggle to my Events app?', true, false), true);
-  assert.equal(requestedAppChange('Create a venue explorer for my saved places', false, false), true);
-  assert.equal(requestedAppChange('Make one from my bookmarks', false, true), true);
-  assert.equal(requestedAppChange('Turn these into an interactive workspace', false, true), true);
-  assert.equal(
-    requestedAppChange('Find the Art Basel events in Miami and make me an event calendar from it.', false, true),
-    false,
-  );
-  assert.equal(requestedAppChange('Show me a map', false, true), false);
-  assert.equal(requestedAppChange('Make a schedule for dinner', false, true), false);
-  assert.equal(requestedAppChange("Don't build an interactive map", false, true), false);
-  assert.equal(requestedAppChange('Show me it', false, true), false);
-  assert.equal(requestedAppChange('Revise the filters', true, true), true);
-  assert.equal(
-    requestedAppChange('Build an expense tracker app without making duplicate entries.', false, false),
-    true,
-  );
-  assert.equal(requestedAppChange("Create a budget app, don't make it cluttered.", false, false), true);
-  assert.equal(requestedAppChange('Show me my events and then build me an interactive calendar.', false, false), true);
-  assert.equal(requestedAppChange('Give me a quick overview and create a budget tracker.', false, false), true);
-  assert.equal(requestedAppChange('Save these without building an app.', false, false), false);
-  assert.equal(requestedAppChange("Don't create an app yet.", false, false), false);
+  for (const [text, revising, hasRecent, expected] of [
+    ['Build an app from my watchlist', false, false, true],
+    ['Build an interactive map app', false, false, true],
+    ['Build me an interactive calendar for my events', false, false, true],
+    ['Create an interactive calendar from my saved events.', false, false, true],
+    ['Add a dark mode toggle to my Events app.', true, false, true],
+    ['Would you add a dark mode toggle to my Events app?', true, false, true],
+    ['Create a venue explorer for my saved places', false, false, true],
+    ['Make one from my bookmarks', false, true, true],
+    ['Turn these into an interactive workspace', false, true, true],
+    ['Find the Art Basel events in Miami and make me an event calendar from it.', false, true, false],
+    ['Show me a map', false, true, false],
+    ['Make a schedule for dinner', false, true, false],
+    ["Don't build an interactive map", false, true, false],
+    ['Show me it', false, true, false],
+    ['Revise the filters', true, true, true],
+    ['Build an expense tracker app without making duplicate entries.', false, false, true],
+    ["Create a budget app, don't make it cluttered.", false, false, true],
+    ['Show me my events and then build me an interactive calendar.', false, false, true],
+    ['Give me a quick overview and create a budget tracker.', false, false, true],
+    ['Save these without building an app.', false, false, false],
+    ["Don't create an app yet.", false, false, false],
+  ] as const) {
+    assert.equal(requestedAppChange(text, revising, hasRecent), expected, text);
+  }
 });
 
 test('feature additions in a new app request do not require new records', () => {
@@ -535,20 +535,22 @@ test('Pass-1 committed save + Pass-1 notebook_write permission wait keeps notebo
         pass++;
         const toolNames = (input.tools ?? []).map(t => t.definition.function.name);
         if (pass === 1) {
-          const saveTool = input.tools!.find(t => t.definition.function.name === 'records_save')!;
-          const nbWriteTool = input.tools!.find(t => t.definition.function.name === 'notebook_write')!;
-          const saveRes = await saveTool.execute(
+          const saveRes = await execTool(
+            input,
+            'records_save',
             {
               module: EVENTS,
               path: 'event',
               records: [{ title: 'Dentist appointment', startsAt: '2027-05-10T14:00:00-04:00' }],
             },
-            { signal: input.signal!, callId: 'save-ev-1' },
+            'save-ev-1',
           );
           assert.equal((saveRes.result as { records?: Array<{ status: string }> }).records?.[0]?.status, 'saved');
-          const nbRes = await nbWriteTool.execute(
+          const nbRes = await execTool(
+            input,
+            'notebook_write',
             { mode: 'create', title: 'Dentist prep', text: '- Bring insurance card' },
-            { signal: input.signal!, callId: 'nb-write-1' },
+            'nb-write-1',
           );
           assert.equal((nbRes.result as { status: string }).status, 'waiting_permission');
           return inferenceResult('Saved your dentist appointment; allow Notebook access to save the checklist.', {
@@ -558,11 +560,11 @@ test('Pass-1 committed save + Pass-1 notebook_write permission wait keeps notebo
         }
         pass2ToolNames = toolNames;
         pass2Research = input.research;
-        const nbWriteTool = input.tools!.find(t => t.definition.function.name === 'notebook_write');
-        assert.ok(nbWriteTool, 'notebook_write must remain available on Pass 2 after permission grant');
-        const nbRes = await nbWriteTool.execute(
+        const nbRes = await execTool(
+          input,
+          'notebook_write',
           { mode: 'create', title: 'Dentist prep', text: '- Bring insurance card' },
-          { signal: input.signal!, callId: 'nb-write-2' },
+          'nb-write-2',
         );
         pass2NotebookResult = nbRes.result as Record<string, unknown>;
         return inferenceResult('Saved both your dentist appointment and your Notebook prep checklist.', {
@@ -686,34 +688,22 @@ test('media mutation waits set hasNonSaveMutationWait and suppressed module_reco
   const env = await createWorkspaceTestEnv({
     prefix: 'suppressed-update-wait',
     approveModules: ['tasks'],
-    executeBackgroundData: async (_owner, op: BackgroundDataOperation, opts, fallback) => {
-      const mod = 'module' in op ? op.module : undefined;
-      if (mod === TASKS && !tasksAllowed) {
-        throw new JobWaitError('waiting_permission', 'CAPTURE_MODULE_ACCESS_REQUIRED', 'Allow Tasks.', {
-          permissionRequest: { modules: [TASKS], access: 'read' },
-        });
-      }
-      const res = (await fallback(op, opts)) as BackgroundDataResult;
-      return op.operation === 'status'
-        ? { ...res, modules: res.modules?.filter(uri => tasksAllowed || uri !== TASKS) }
-        : res;
-    },
+    executeBackgroundData: moduleAccessGate({
+      [TASKS]: { allowed: () => tasksAllowed, access: 'read', label: 'Tasks' },
+    }),
     inference: createStubInference({
       model: 'suppressed-update-model',
       run: async input => {
         pass++;
         const toolNames = (input.tools ?? []).map(t => t.definition.function.name);
         if (pass === 1) {
-          const readTool = input.tools!.find(t => t.definition.function.name === 'module_records')!;
-          const saveTool = input.tools!.find(t => t.definition.function.name === 'records_save')!;
-          const readRes = await readTool.execute(
-            { module: TASKS, path: 'task' },
-            { signal: input.signal!, callId: 'r-tasks' },
-          );
+          const readRes = await execTool(input, 'module_records', { module: TASKS, path: 'task' }, 'r-tasks');
           assert.equal((readRes.result as { status: string }).status, 'waiting_permission');
-          await saveTool.execute(
+          await execTool(
+            input,
+            'records_save',
             { module: TASKS, path: 'task', records: [{ title: 'Buy milk', state: 'todo' }] },
-            { signal: input.signal!, callId: 's-tasks' },
+            's-tasks',
           );
           return inferenceResult('Review the new task; I will also mark Pay rent done once Tasks is unlocked.', {
             model: 'suppressed-update-model',
@@ -721,14 +711,11 @@ test('media mutation waits set hasNonSaveMutationWait and suppressed module_reco
           });
         }
         pass2Tools = toolNames;
-        const updateTool = input.tools!.find(t => t.definition.function.name === 'records_update');
-        assert.ok(
-          updateTool,
-          'records_update must stay available on Pass 2 when module_records wait was suppressed on an update turn',
-        );
-        const updRes = await updateTool.execute(
+        const updRes = await execTool(
+          input,
+          'records_update',
           { module: TASKS, path: 'task', updates: [{ recordId: existingTaskId, data: { state: 'done' } }] },
-          { signal: input.signal!, callId: 'u-tasks' },
+          'u-tasks',
         );
         pass2Updated = (updRes.result as { records?: Array<{ status: string }> }).records?.[0]?.status === 'saved';
         return inferenceResult('Saved Buy milk and marked Pay rent done.', {
@@ -749,25 +736,18 @@ test('media mutation waits set hasNonSaveMutationWait and suppressed module_reco
     });
     existingTaskId = seeded.recordId!;
     env.workspace.start();
-    const job = env.workspace.submit(
-      env.owner,
-      'assistant.turn',
+    const waiting = await env.runTurn(
       {
         text: "Save a new task 'Buy milk' and mark my existing task 'Pay rent' done",
         conversationKey: 'suppressed-update-conv-01',
       },
       'suppressed-update-1',
+      'waiting_review',
     );
-    await env.untilJob(job.id, 'waiting_review', 20_000);
-    const reviews = (await env.workspace.reviews(env.owner)).filter(r => r.jobId === job.id);
-    assert.equal(reviews.length, 1);
     tasksAllowed = true;
-    await env.workspace.decideReviews(
-      env.owner,
-      reviews.map(r => ({ reviewId: r.reviewId, verdict: 'approved' as const, data: r.candidate.data })),
-      'suppressed-update-dec',
-    );
-    await env.untilJob(job.id, 'succeeded', 20_000);
+    const reviews = await env.decideJobReviews(waiting.id, 'approved', 'suppressed-update-dec');
+    assert.equal(reviews.length, 1);
+    await env.untilJob(waiting.id, 'succeeded', 20_000);
     assert.equal(pass, 2);
     assert.equal(pass2Tools.includes('records_update'), true);
     assert.equal(pass2Updated, true);

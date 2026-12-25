@@ -1,5 +1,6 @@
 import test from 'node:test';
 import assert from 'node:assert/strict';
+import { EntitlementError } from './entitlement-ledger.js';
 import { GuardedInferenceProvider } from './policy.js';
 import {
   addUsage,
@@ -1065,5 +1066,25 @@ test('Batch 1 security: approvedPlan stays out of system prompt and is screened/
     ctxHarness.received[0]?.approvedPlan,
     undefined,
     'quarantined approvedPlan stripped before provider.run',
+  );
+});
+
+test('GuardedInferenceProvider rethrows EntitlementError intact from both run() and generate()', async () => {
+  const h = setup(
+    async () => verdict(true),
+    async () => {
+      throw new EntitlementError('Out of credits', 402, 'LLM_CREDITS_REQUIRED');
+    },
+  );
+  h.provider.generate = async () => {
+    throw new EntitlementError('Out of credits', 402, 'LLM_CREDITS_REQUIRED');
+  };
+  await assert.rejects(
+    () => h.guarded.run(h.request),
+    (err: unknown) => err instanceof EntitlementError && err.status === 402 && err.code === 'LLM_CREDITS_REQUIRED',
+  );
+  await assert.rejects(
+    () => h.guarded.generate({ purpose: 'memory', system: 'sys', prompt: 'hi' }),
+    (err: unknown) => err instanceof EntitlementError && err.status === 402 && err.code === 'LLM_CREDITS_REQUIRED',
   );
 });

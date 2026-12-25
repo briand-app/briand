@@ -2,6 +2,7 @@ import assert from 'node:assert/strict';
 import { mkdtemp, readFile, rm } from 'node:fs/promises';
 import { tmpdir } from 'node:os';
 import { join } from 'node:path';
+import { DatabaseSync } from 'node:sqlite';
 import test from 'node:test';
 import { BackgroundJobLedger, JobLeaseLostError, type EnqueueJob } from './background-jobs.js';
 import { BackgroundJobRunner, JobWaitError } from './background-job-runner.js';
@@ -505,6 +506,73 @@ test('runner persists a valid outcome even if the execution deadline fires right
     assert.deepEqual(f.ledger.get(alice, job.id).result, { completedRightAtDeadline: true });
   } finally {
     await runner.close();
+    await f.close();
+  }
+});
+
+test('poison schedules are isolated/disabled and runner shutdown requeues interrupted jobs without burning attempts', async () => {
+  let now = 100_000;
+  const f = await fixture(() => now);
+  const rawDb = new DatabaseSync(f.path);
+  const runner = new BackgroundJobRunner(f.ledger, { pollMs: 5000 });
+  try {
+    f.ledger.upsertSchedule({
+      ownerDid: 'did:dht:poison',
+      id: 'poison-sched',
+      kind: 'routine.run',
+      title: 'Poison',
+      input: {},
+      intervalMs: 60_000,
+      enabled: true,
+    });
+    f.ledger.upsertSchedule({
+      ownerDid: 'did:dht:healthy',
+      id: 'good-sched',
+      kind: 'routine.run',
+      title: 'Good',
+      input: {},
+      intervalMs: 60_000,
+      enabled: true,
+    });
+    rawDb.prepare(`UPDATE background_schedules SET payload = 'corrupt-ciphertext' WHERE id = 'poison-sched'`).run();
+    now += 60_000;
+    assert.equal(f.ledger.enqueueDueSchedules(), 1);
+    assert.equal(f.ledger.list('did:dht:healthy').length, 1);
+    const poisonRow = rawDb.prepare(`SELECT enabled FROM background_schedules WHERE id = 'poison-sched'`).get() as {
+      enabled: number;
+    };
+    assert.equal(poisonRow.enabled, 0);
+    const healthyLease = f.ledger.claim(5000)!;
+    assert.equal(healthyLease.ownerDid, 'did:dht:healthy');
+    f.ledger.complete(healthyLease, {});
+
+    const job = f.ledger.enqueue({
+      ownerDid: 'did:dht:requeue',
+      kind: 'memory.propose',
+      title: 'Interrupted job',
+      input: {},
+      idempotencyKey: 'req-1',
+      maxAttempts: 1,
+    });
+    let startedResolve!: () => void;
+    const started = new Promise<void>(r => {
+      startedResolve = r;
+    });
+    runner.register('memory.propose', async (_input, ctx) => {
+      startedResolve();
+      await new Promise<void>((_, reject) =>
+        ctx.signal.addEventListener('abort', () => reject(new Error('aborted')), { once: true }),
+      );
+      return { result: {} };
+    });
+    runner.tick();
+    await started;
+    await runner.close();
+    const afterClose = f.ledger.get('did:dht:requeue', job.id);
+    assert.equal(afterClose.status, 'queued');
+    assert.equal(afterClose.attempts, 0);
+  } finally {
+    rawDb.close();
     await f.close();
   }
 });

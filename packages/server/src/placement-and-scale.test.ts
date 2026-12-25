@@ -18,10 +18,26 @@ import { InMemoryMcpStore } from './test-support/in-memory-mcp-store.js';
 import {
   createStubInference,
   createWorkspaceTestEnv,
+  execTool,
   generateResult,
   inferenceResult,
   until,
 } from './test-support/background-workspace-harness.js';
+import type { BackgroundJobLedger } from './background-jobs.js';
+
+const recordsUnder = (capture: CaptureService, owner: string, module: string, path: string, parentContextId?: string) =>
+  capture.records(owner, module, path, undefined, undefined, parentContextId);
+
+async function waitStatuses(
+  ledger: BackgroundJobLedger,
+  owner: string,
+  jobId: string,
+  statuses: readonly string[],
+  explain: string,
+) {
+  await until(() => statuses.includes(ledger.get(owner, jobId).status), explain);
+  return ledger.get(owner, jobId);
+}
 
 const OPEN_WEIGHT_URI = 'https://briand.app/modules/examples/open-weight-models/v1';
 const openWeightPaths = ['release', 'artifact', 'benchmark', 'runtime', 'ranking'] as const;
@@ -200,57 +216,7 @@ test('cross-module placement handles permissions, 0/1/2 parents, ambiguity selec
       data: (_owner, op, context) => runtime.executeBackgroundData(op, context?.lease.expiresAt ?? Date.now() + 30_000),
     });
 
-    const runCapture = async (
-      sourceId: string,
-      text: string,
-      candidates: Array<{
-        key?: string;
-        parentKey?: string;
-        parentContextId?: string;
-        module: string;
-        path: string;
-        data: Record<string, unknown>;
-        excerpt?: string;
-        confidence?: number;
-      }>,
-      directRequest: boolean,
-    ) => {
-      const input = { source: 'site' as const, sourceId, text, candidates };
-      const job = ledger.enqueue({
-        ownerDid: owner,
-        title: text,
-        kind: 'capture.records',
-        input,
-        idempotencyKey: sourceId,
-      });
-      const lease = ledger.claim(60_000, ['capture.records']);
-      assert.ok(lease);
-      try {
-        const outcome = await capture.run(
-          input,
-          {
-            lease,
-            signal: AbortSignal.timeout(60_000),
-            assertActive: () => ledger.assertLease(lease),
-            checkpoint: (stage, value) => ledger.checkpoint(lease, stage, value),
-          },
-          { directRequest },
-        );
-        ledger.complete(lease, outcome.result);
-        return { job: ledger.get(owner, job.id), outcome };
-      } catch (error) {
-        const err = error as { status?: string; code?: string; message?: string; result?: unknown };
-        if (err.status === 'waiting_permission' || err.status === 'waiting_review') {
-          ledger.wait(lease, err.status, { code: err.code ?? 'WAIT', message: err.message ?? 'Waiting' }, err.result);
-          return { job: ledger.get(owner, job.id), wait: err };
-        }
-        ledger.fail(lease, { code: err.code ?? 'ERR', message: err.message ?? String(error) }, { retryable: false });
-        return { job: ledger.get(owner, job.id), error: err };
-      }
-    };
-
-    const resumeCapture = async (jobId: string, directRequest: boolean) => {
-      ledger.resume(owner, jobId);
+    const executeCapture = async (jobId: string, directRequest: boolean) => {
       const lease = ledger.claim(60_000, ['capture.records']);
       assert.ok(lease);
       try {
@@ -275,6 +241,36 @@ test('cross-module placement handles permissions, 0/1/2 parents, ambiguity selec
         ledger.fail(lease, { code: err.code ?? 'ERR', message: err.message ?? String(error) }, { retryable: false });
         return { job: ledger.get(owner, jobId), error: err };
       }
+    };
+
+    const runCapture = (
+      sourceId: string,
+      text: string,
+      candidates: Array<{
+        key?: string;
+        parentKey?: string;
+        parentContextId?: string;
+        module: string;
+        path: string;
+        data: Record<string, unknown>;
+        excerpt?: string;
+        confidence?: number;
+      }>,
+      directRequest: boolean,
+    ) => {
+      const job = ledger.enqueue({
+        ownerDid: owner,
+        title: text,
+        kind: 'capture.records',
+        input: { source: 'site' as const, sourceId, text, candidates },
+        idempotencyKey: sourceId,
+      });
+      return executeCapture(job.id, directRequest);
+    };
+
+    const resumeCapture = (jobId: string, directRequest: boolean) => {
+      ledger.resume(owner, jobId);
+      return executeCapture(jobId, directRequest);
     };
 
     // 1. Before permissions are granted, direct nested Devices save stages a review carrying Belongings (read) + Devices (write) in ONE wait.
@@ -363,14 +359,7 @@ test('cross-module placement handles permissions, 0/1/2 parents, ambiguity selec
     const itemsAfterBatch = await capture.records(owner, belongingsUri, 'item');
     assert.equal(itemsAfterBatch.length, 1);
     const thinkpadCtx = itemsAfterBatch[0].contextId!;
-    const devicesUnderThinkpad = await capture.records(
-      owner,
-      deviceUri,
-      'item/device',
-      undefined,
-      undefined,
-      thinkpadCtx,
-    );
+    const devicesUnderThinkpad = await recordsUnder(capture, owner, deviceUri, 'item/device', thinkpadCtx);
     assert.equal(devicesUnderThinkpad.length, 1);
     assert.equal(devicesUnderThinkpad[0].data.operatingSystem, 'Ubuntu 24.04');
 
@@ -390,7 +379,7 @@ test('cross-module placement handles permissions, 0/1/2 parents, ambiguity selec
       true,
     );
     assert.equal(singleParentRes.job.status, 'succeeded');
-    assert.equal((await capture.records(owner, deviceUri, 'item/device', undefined, undefined, thinkpadCtx)).length, 2);
+    assert.equal((await recordsUnder(capture, owner, deviceUri, 'item/device', thinkpadCtx)).length, 2);
 
     // 4. Add a second Belongings parent -> now 2 parents exist!
     const secondItemRes = await runCapture(
@@ -428,10 +417,7 @@ test('cross-module placement handles permissions, 0/1/2 parents, ambiguity selec
       false,
     );
     assert.equal(autoAmbig.job.status, 'succeeded');
-    assert.equal(
-      (await capture.records(owner, deviceUri, 'item/device', undefined, undefined, macStudioCtx)).length,
-      0,
-    );
+    assert.equal((await recordsUnder(capture, owner, deviceUri, 'item/device', macStudioCtx)).length, 0);
 
     // 4b. Direct request with 2 ambiguous parents asks the owner to pick the parent via parentChoices!
     const ambigDirect = await runCapture(
@@ -483,7 +469,7 @@ test('cross-module placement handles permissions, 0/1/2 parents, ambiguity selec
       'succeeded',
       `${resumedDirect.job.status}: ${resumedDirect.job.error?.message}`,
     );
-    const macDevices = await capture.records(owner, deviceUri, 'item/device', undefined, undefined, macStudioCtx);
+    const macDevices = await recordsUnder(capture, owner, deviceUri, 'item/device', macStudioCtx);
     assert.equal(macDevices.length, 1);
     assert.equal(macDevices[0].data.operatingSystem, 'macOS 15.4');
 
@@ -516,7 +502,7 @@ test('cross-module placement handles permissions, 0/1/2 parents, ambiguity selec
     const allItemsAfterA = await capture.records(owner, belongingsUri, 'item');
     const keyboardCtx = allItemsAfterA.find(item => item.data.name === 'New keyboard')!.contextId!;
     assert.equal(
-      (await capture.records(owner, deviceUri, 'item/device', undefined, undefined, keyboardCtx)).length,
+      (await recordsUnder(capture, owner, deviceUri, 'item/device', keyboardCtx)).length,
       0,
       'New keyboard never receives macOS 16',
     );
@@ -531,8 +517,7 @@ test('cross-module placement handles permissions, 0/1/2 parents, ambiguity selec
       undefined,
       macStudioCtx,
     );
-    const doneA = await resumeCapture(orderA.job.id, true);
-    assert.equal(doneA.job.status, 'succeeded');
+    assert.equal((await resumeCapture(orderA.job.id, true)).job.status, 'succeeded');
 
     // Order B (unrelated new parent first, child targeting existing Mac Studio) -> attaches directly to Mac Studio!
     const textOrderB = 'Save my Mac Studio running macOS 16.1 and add a separate Desk lamp to Belongings.';
@@ -563,12 +548,12 @@ test('cross-module placement handles permissions, 0/1/2 parents, ambiguity selec
       item => item.data.name === 'Desk lamp',
     )!.contextId!;
     assert.equal(
-      (await capture.records(owner, deviceUri, 'item/device', undefined, undefined, deskLampCtx)).length,
+      (await recordsUnder(capture, owner, deviceUri, 'item/device', deskLampCtx)).length,
       0,
       'Desk lamp never receives macOS 16.1',
     );
     assert.ok(
-      (await capture.records(owner, deviceUri, 'item/device', undefined, undefined, macStudioCtx)).some(
+      (await recordsUnder(capture, owner, deviceUri, 'item/device', macStudioCtx)).some(
         d => d.data.operatingSystem === 'macOS 16.1',
       ),
     );
@@ -625,7 +610,7 @@ test('cross-module placement handles permissions, 0/1/2 parents, ambiguity selec
     assert.equal(doneRejectParent.job.status, 'succeeded');
     assert.ok(!(await capture.records(owner, belongingsUri, 'item')).some(i => i.data.name === 'Studio monitor'));
     assert.ok(
-      (await capture.records(owner, deviceUri, 'item/device', undefined, undefined, thinkpadCtx)).some(
+      (await recordsUnder(capture, owner, deviceUri, 'item/device', thinkpadCtx)).some(
         d => d.data.operatingSystem === 'Linux 6.14',
       ),
     );
@@ -675,14 +660,7 @@ test('cross-module placement handles permissions, 0/1/2 parents, ambiguity selec
     );
     const doneConfig = await resumeCapture(configDirect.job.id, true);
     assert.equal(doneConfig.job.status, 'succeeded', `${doneConfig.job.status}: ${doneConfig.job.error?.message}`);
-    const savedConfigs = await capture.records(
-      owner,
-      deviceUri,
-      'item/device/configuration',
-      undefined,
-      undefined,
-      chosenDeviceCtx,
-    );
+    const savedConfigs = await recordsUnder(capture, owner, deviceUri, 'item/device/configuration', chosenDeviceCtx);
     assert.equal(savedConfigs.length, 1);
     assert.equal(savedConfigs[0].data.name, 'SSH Hardening');
   } finally {
@@ -789,31 +767,28 @@ test('Wave 1 regressions (#4 & #5): known-parent review approval/replay, public 
       },
       'passive-no-grant-1',
     );
-    await until(
-      () =>
-        ['succeeded', 'failed', 'waiting_review', 'waiting_permission'].includes(
-          ledger.get(owner, passiveNoGrant.id).status,
-        ),
+    const passiveSettled = await waitStatuses(
+      ledger,
+      owner,
+      passiveNoGrant.id,
+      ['succeeded', 'failed', 'waiting_review', 'waiting_permission'],
       'passive no-grant',
     );
     assert.equal(
-      ledger.get(owner, passiveNoGrant.id).status,
+      passiveSettled.status,
       'succeeded',
       'passive capture abstains instead of staging an incomplete access review',
     );
     assert.equal((await workspace.reviews(owner)).filter(r => r.jobId === passiveNoGrant.id).length, 0);
 
     // B. Finding #5a: Real chat records_save without parentContextId with 0 accounts returns structured parent_setup_required!
-    const zeroTurn = workspace.submit(
-      owner,
-      'assistant.turn',
+    await env.runTurn(
       {
         text: 'ZERO_ACCOUNTS_HOLDING I hold 10 NVDA shares, please record them in my investment holdings',
         conversationKey: 'wave1-zero-conv-0001',
       },
       'wave1-zero-1',
     );
-    await until(() => ledger.get(owner, zeroTurn.id).status === 'succeeded', 'zero accounts turn');
     assert.equal(zeroParentToolResult?.status, 'parent_setup_required');
     assert.equal(zeroParentToolResult?.code, 'PARENT_RECORD_REQUIRED');
 
@@ -844,44 +819,28 @@ test('Wave 1 regressions (#4 & #5): known-parent review approval/replay, public 
       },
       'seed-two-accts',
     );
-    await until(
-      () => ['waiting_review', 'succeeded', 'failed'].includes(ledger.get(owner, acctJob.id).status),
-      'seed accounts',
-    );
-    if (ledger.get(owner, acctJob.id).status === 'waiting_review') {
-      const revs = (await workspace.reviews(owner)).filter(r => r.jobId === acctJob.id);
-      await workspace.decideReviews(
-        owner,
-        revs.map(r => ({ reviewId: r.reviewId, verdict: 'approved' as const, data: r.candidate.data })),
-        'approve-accts',
-      );
+    if (
+      (await waitStatuses(ledger, owner, acctJob.id, ['waiting_review', 'succeeded', 'failed'], 'seed accounts'))
+        .status === 'waiting_review'
+    ) {
+      await env.decideJobReviews(acctJob.id, 'approved', 'approve-accts');
     }
-    await until(() => ledger.get(owner, acctJob.id).status === 'succeeded', 'seed accounts done');
+    await env.untilJob(acctJob.id, 'succeeded');
     const accounts = await workspace.capture.records(owner, accountsUri, 'account');
     assert.equal(accounts.length, 2);
     const fidelityCtx = accounts.find(a => a.data.name === 'Fidelity Brokerage')!.contextId!;
     const vanguardCtx = accounts.find(a => a.data.name === 'Vanguard IRA')!.contextId!;
 
     // C. Finding #4: Known-parent sensitive review (no parentChoices!) approves cleanly on omitted parentContextId AND on unchanged replay, while rejecting substitution!
-    const knownTurn = workspace.submit(
-      owner,
-      'assistant.turn',
-      {
-        text: `KNOWN_PARENT_HOLDING:${fidelityCtx}`,
-        conversationKey: 'wave1-known-conv-0002',
-      },
+    const knownTurn = await env.runTurn(
+      { text: `KNOWN_PARENT_HOLDING:${fidelityCtx}`, conversationKey: 'wave1-known-conv-0002' },
       'wave1-known-1',
+      'waiting_review',
     );
-    await until(
-      () => ['waiting_review', 'succeeded', 'failed'].includes(ledger.get(owner, knownTurn.id).status),
-      'known parent review',
-    );
-    assert.equal(ledger.get(owner, knownTurn.id).status, 'waiting_review');
     const knownReview = (await workspace.reviews(owner)).find(r => r.jobId === knownTurn.id)!;
     assert.equal(knownReview.candidate.parentContextId, fidelityCtx);
     assert.equal(knownReview.parentChoices, undefined);
 
-    // Substituting the OTHER account must be rejected!
     await assert.rejects(
       () =>
         workspace.capture.decideReview(
@@ -895,7 +854,6 @@ test('Wave 1 regressions (#4 & #5): known-parent review approval/replay, public 
         ),
       /fixed parent record/,
     );
-    // Replaying the unchanged bound parentContextId succeeds cleanly (no INVALID_REVIEW_PARENT)!
     await workspace.decideReviews(
       owner,
       [
@@ -908,39 +866,28 @@ test('Wave 1 regressions (#4 & #5): known-parent review approval/replay, public 
       ],
       'approve-known-parent-replay',
     );
-    await until(() => ['succeeded', 'failed'].includes(ledger.get(owner, knownTurn.id).status), 'known parent done');
-    assert.equal(
-      ledger.get(owner, knownTurn.id).status,
-      'succeeded',
-      `${ledger.get(owner, knownTurn.id).error?.message}`,
-    );
-    const fidelityPositions = await workspace.capture.records(
+    const knownDone = await waitStatuses(ledger, owner, knownTurn.id, ['succeeded', 'failed'], 'known parent done');
+    assert.equal(knownDone.status, 'succeeded', `${knownDone.error?.message}`);
+    const fidelityPositions = await recordsUnder(
+      workspace.capture,
       owner,
       holdingsUri,
       'account/position',
-      undefined,
-      undefined,
       fidelityCtx,
     );
     assert.equal(fidelityPositions.length, 1);
     assert.equal((fidelityPositions[0].data.instrument as { symbol: string }).symbol, 'MSFT');
 
     // D. Finding #5a: Real chat records_save WITHOUT parentContextId when 2 accounts exist stages CAPTURE_PARENT_REQUIRED!
-    const ambigTurn = workspace.submit(
-      owner,
-      'assistant.turn',
+    const ambigTurn = await env.runTurn(
       {
         text: 'AMBIGUOUS_ACCOUNTS_HOLDING I hold 5 AAPL shares, please record them in my investment holdings',
         conversationKey: 'wave1-ambig-conv-0003',
       },
       'wave1-ambig-1',
+      'waiting_review',
     );
-    await until(
-      () => ['waiting_review', 'succeeded', 'failed'].includes(ledger.get(owner, ambigTurn.id).status),
-      'ambig accounts review',
-    );
-    assert.equal(ledger.get(owner, ambigTurn.id).status, 'waiting_review');
-    assert.equal(ledger.get(owner, ambigTurn.id).error?.code, 'CAPTURE_PARENT_REQUIRED');
+    assert.equal(ambigTurn.error?.code, 'CAPTURE_PARENT_REQUIRED');
     const ambigReview = (await workspace.reviews(owner)).find(r => r.jobId === ambigTurn.id)!;
     assert.equal(ambigReview.parentChoices?.length, 2);
     await workspace.decideReviews(
@@ -955,11 +902,17 @@ test('Wave 1 regressions (#4 & #5): known-parent review approval/replay, public 
       ],
       'approve-ambig-vanguard',
     );
-    await until(
-      () => ['succeeded', 'failed', 'waiting_review'].includes(ledger.get(owner, ambigTurn.id).status),
-      'ambig turn progress',
-    );
-    if (ledger.get(owner, ambigTurn.id).status === 'waiting_review') {
+    if (
+      (
+        await waitStatuses(
+          ledger,
+          owner,
+          ambigTurn.id,
+          ['succeeded', 'failed', 'waiting_review'],
+          'ambig turn progress',
+        )
+      ).status === 'waiting_review'
+    ) {
       const nextRevs = (await workspace.reviews(owner)).filter(r => r.jobId === ambigTurn.id && r.status === 'pending');
       if (nextRevs.length) {
         await workspace.decideReviews(
@@ -969,25 +922,19 @@ test('Wave 1 regressions (#4 & #5): known-parent review approval/replay, public 
         );
       }
     }
-    await until(() => ['succeeded', 'failed'].includes(ledger.get(owner, ambigTurn.id).status), 'ambig turn finish');
-    assert.equal(
-      ledger.get(owner, ambigTurn.id).status,
-      'succeeded',
-      `${ledger.get(owner, ambigTurn.id).error?.message}`,
-    );
-    const vanguardPositions = await workspace.capture.records(
+    const ambigDone = await waitStatuses(ledger, owner, ambigTurn.id, ['succeeded', 'failed'], 'ambig turn finish');
+    assert.equal(ambigDone.status, 'succeeded', `${ambigDone.error?.message}`);
+    const vanguardPositions = await recordsUnder(
+      workspace.capture,
       owner,
       holdingsUri,
       'account/position',
-      undefined,
-      undefined,
       vanguardCtx,
     );
     assert.equal(vanguardPositions.length, 1);
     assert.equal((vanguardPositions[0].data.instrument as { symbol: string }).symbol, 'AAPL');
     assert.equal(
-      (await workspace.capture.records(owner, holdingsUri, 'account/position', undefined, undefined, fidelityCtx))
-        .length,
+      (await recordsUnder(workspace.capture, owner, holdingsUri, 'account/position', fidelityCtx)).length,
       1,
       'Fidelity untouched',
     );
@@ -1067,18 +1014,21 @@ test('Finding #14b: chat module_directory and MCP protocol_list enforce byte bud
 
   // 2. MCP protocol_list: oversized FIRST path in paths[] AND single path request stay <= 24,000 bytes!
   const mcpOwner = 'did:jwk:budget-owner';
-  const entry = await createDefaultLocalConnectorEntry({
-    ownerDid: mcpOwner,
-    clientId: 'mcp-budget-client',
-    allowedProtocols: [uri],
-  });
-  const mcpStore = Object.assign(new InMemoryMcpStore(), { liveModuleScopes: async () => [uri] });
-  const mcp = new MemoryMcpServer({
-    ownerDid: mcpOwner,
-    connectorEntry: entry,
-    store: mcpStore,
-    background: { capture: { directory: async () => dir } } as any,
-  });
+  const makeMcp = async (clientId: string, allowedUri: string, directory: DirectoryModule[]) => {
+    const entry = await createDefaultLocalConnectorEntry({
+      ownerDid: mcpOwner,
+      clientId,
+      allowedProtocols: [allowedUri],
+    });
+    const store = Object.assign(new InMemoryMcpStore(), { liveModuleScopes: async () => [allowedUri] });
+    return new MemoryMcpServer({
+      ownerDid: mcpOwner,
+      connectorEntry: entry,
+      store,
+      background: { capture: { directory: async () => directory } } as any,
+    });
+  };
+  const mcp = await makeMcp('mcp-budget-client', uri, dir);
 
   const mcpBatch = (await mcp.callTool('protocol_list', { module: uri, paths: ['huge', 'small'] })) as Record<
     string,
@@ -1158,18 +1108,7 @@ test('Finding #14b: chat module_directory and MCP protocol_list enforce byte bud
     '61-child chat default response must stay <= 32KB',
   );
 
-  const multiEntry = await createDefaultLocalConnectorEntry({
-    ownerDid: mcpOwner,
-    clientId: 'mcp-61-client',
-    allowedProtocols: [multiUri],
-  });
-  const multiStore = Object.assign(new InMemoryMcpStore(), { liveModuleScopes: async () => [multiUri] });
-  const multiMcp = new MemoryMcpServer({
-    ownerDid: mcpOwner,
-    connectorEntry: multiEntry,
-    store: multiStore,
-    background: { capture: { directory: async () => multiDir } } as any,
-  });
+  const multiMcp = await makeMcp('mcp-61-client', multiUri, multiDir);
   const mcp61One = (await multiMcp.callTool('protocol_list', { module: multiUri, path: 'root/child0' })) as Record<
     string,
     any
@@ -1247,55 +1186,40 @@ test('Recheck #3, #5 & #S1: empty-wallet shared-text MCP batch never attaches de
 
     // 1. Recheck #5: Fresh wallet with 0 Financial Accounts + missing permissions -> stages review with requiredAccess;
     //    after owner approves + grants, replay at background-chat.ts catches PARENT_RECORD_REQUIRED cleanly instead of failing!
-    const freshTurn = workspace.submit(
-      owner,
-      'assistant.turn',
-      {
-        text: 'Save my 10 NVDA shares in investment holdings',
-        conversationKey: 'recheck5-fresh-wallet-01',
-      },
+    const freshTurn = await env.runTurn(
+      { text: 'Save my 10 NVDA shares in investment holdings', conversationKey: 'recheck5-fresh-wallet-01' },
       'recheck5-fresh-1',
+      'waiting_review',
     );
-    await until(
-      () =>
-        ['waiting_review', 'waiting_permission', 'failed', 'succeeded'].includes(
-          ledger.get(owner, freshTurn.id).status,
-        ),
-      'fresh wallet review wait',
-    );
-    assert.equal(ledger.get(owner, freshTurn.id).status, 'waiting_review');
-    assert.deepEqual(
-      (ledger.get(owner, freshTurn.id).result as { requiredAccess?: Record<string, string> })?.requiredAccess,
-      {
-        [accountsUri]: 'read',
-        [holdingsUri]: 'write',
-      },
-    );
-    const freshReviews = (await workspace.reviews(owner)).filter(r => r.jobId === freshTurn.id);
-    assert.equal(freshReviews.length, 1);
+    assert.deepEqual((freshTurn.result as { requiredAccess?: Record<string, string> })?.requiredAccess, {
+      [accountsUri]: 'read',
+      [holdingsUri]: 'write',
+    });
     await f.approveModule(ACCOUNTS);
     await f.approveModule(HOLDINGS);
     await sealSession([ACCOUNTS, HOLDINGS]);
-    await workspace.decideReviews(
+    assert.equal((await env.decideJobReviews(freshTurn.id, 'approved', 'approve-recheck5-fresh-1')).length, 1);
+    const freshDone = await waitStatuses(
+      ledger,
       owner,
-      freshReviews.map(r => ({ reviewId: r.reviewId, verdict: 'approved' as const, data: r.candidate.data })),
-      'approve-recheck5-fresh-1',
-    );
-    await until(
-      () => ['succeeded', 'failed'].includes(ledger.get(owner, freshTurn.id).status),
+      freshTurn.id,
+      ['succeeded', 'failed'],
       'fresh wallet replay finishes',
     );
-    assert.equal(
-      ledger.get(owner, freshTurn.id).status,
-      'succeeded',
-      `${ledger.get(owner, freshTurn.id).error?.message}`,
-    );
+    assert.equal(freshDone.status, 'succeeded', `${freshDone.error?.message}`);
     assert.equal(replayToolResult?.status, 'parent_setup_required');
     assert.equal(replayToolResult?.code, 'PARENT_RECORD_REQUIRED');
 
     // 2. Recheck #5 & #S1: MCP Devices save WITHOUT Belongings scope asks for BOTH Belongings (read) + Devices (write),
     //    and a connector granted ONLY Devices (not Belongings) is blocked from reading Belongings!
     const mcpOrigin = { channel: 'mcp' as const, actorId: 'spiffe://test/mcp-client', grantGeneration: 1 };
+    const mcpDeviceCandidate = {
+      module: devicesUri,
+      path: 'item/device',
+      data: { kind: 'computer', operatingSystem: 'macOS 16', operatingState: 'active' },
+      excerpt: 'Save my Mac Studio running macOS 16.',
+      confidence: 0.99,
+    };
     const mcpNoPerms = workspace.submit(
       owner,
       'capture.records',
@@ -1303,29 +1227,20 @@ test('Recheck #3, #5 & #S1: empty-wallet shared-text MCP batch never attaches de
         source: 'mcp',
         sourceId: 'mcp-devices-no-perms',
         text: 'Save my Mac Studio running macOS 16.',
-        candidates: [
-          {
-            module: devicesUri,
-            path: 'item/device',
-            data: { kind: 'computer', operatingSystem: 'macOS 16', operatingState: 'active' },
-            excerpt: 'Save my Mac Studio running macOS 16.',
-            confidence: 0.99,
-          },
-        ],
+        candidates: [mcpDeviceCandidate],
       },
       'mcp-no-perms-1',
       mcpOrigin,
     );
-    await until(
-      () => ['waiting_permission', 'failed', 'succeeded'].includes(ledger.get(owner, mcpNoPerms.id).status),
+    const mcpNoPermsWait = await waitStatuses(
+      ledger,
+      owner,
+      mcpNoPerms.id,
+      ['waiting_permission', 'failed', 'succeeded'],
       'mcp combined permission wait',
     );
-    assert.equal(ledger.get(owner, mcpNoPerms.id).status, 'waiting_permission');
-    const permReq = (
-      ledger.get(owner, mcpNoPerms.id).result as {
-        permissionRequest?: { modules?: string[]; moduleAccess?: Record<string, string> };
-      }
-    )?.permissionRequest;
+    assert.equal(mcpNoPermsWait.status, 'waiting_permission');
+    const permReq = (mcpNoPermsWait.result as { permissionRequest?: { modules?: string[] } })?.permissionRequest;
     assert.ok(
       permReq?.modules?.includes(belongingsUri),
       `MCP Devices wait must request Belongings too: ${JSON.stringify(permReq)}`,
@@ -1347,26 +1262,20 @@ test('Recheck #3, #5 & #S1: empty-wallet shared-text MCP batch never attaches de
         source: 'mcp',
         sourceId: 'mcp-devices-child-only',
         text: 'Save my Mac Studio running macOS 16.',
-        candidates: [
-          {
-            module: devicesUri,
-            path: 'item/device',
-            data: { kind: 'computer', operatingSystem: 'macOS 16', operatingState: 'active' },
-            excerpt: 'Save my Mac Studio running macOS 16.',
-            confidence: 0.99,
-          },
-        ],
+        candidates: [mcpDeviceCandidate],
       },
       'mcp-child-only-1',
       mcpOrigin,
     );
-    await until(
-      () => ['waiting_permission', 'failed', 'succeeded'].includes(ledger.get(owner, mcpChildOnly.id).status),
+    const mcpChildWait = await waitStatuses(
+      ledger,
+      owner,
+      mcpChildOnly.id,
+      ['waiting_permission', 'failed', 'succeeded'],
       'mcp missing ancestor connector scope',
     );
-    assert.equal(ledger.get(owner, mcpChildOnly.id).status, 'waiting_permission');
-    const ancPerm = (ledger.get(owner, mcpChildOnly.id).result as { permissionRequest?: { modules?: string[] } })
-      ?.permissionRequest;
+    assert.equal(mcpChildWait.status, 'waiting_permission');
+    const ancPerm = (mcpChildWait.result as { permissionRequest?: { modules?: string[] } })?.permissionRequest;
     assert.ok(ancPerm?.modules?.includes(belongingsUri), 'connector lacking Belongings scope must not read Belongings');
 
     // 3. Recheck #3a: Empty wallet + MCP submitting TWO unlinked candidates with shared request text ->
@@ -1388,23 +1297,19 @@ test('Recheck #3, #5 & #S1: empty-wallet shared-text MCP batch never attaches de
             excerpt: sharedText,
             confidence: 0.99,
           },
-          {
-            module: devicesUri,
-            path: 'item/device',
-            data: { kind: 'computer', operatingSystem: 'macOS 16', operatingState: 'active' },
-            excerpt: sharedText,
-            confidence: 0.99,
-          },
+          { ...mcpDeviceCandidate, excerpt: sharedText },
         ],
       },
       'mcp-empty-shared-1',
       mcpOrigin,
     );
-    await until(
-      () => ['waiting_review', 'succeeded', 'failed'].includes(ledger.get(owner, emptyBatch.id).status),
+    await waitStatuses(
+      ledger,
+      owner,
+      emptyBatch.id,
+      ['waiting_review', 'succeeded', 'failed'],
       'empty shared-text review',
     );
-    // Approve the keyboard belonging if waiting on review; device MUST NOT auto-save under keyboard!
     let guard = 0;
     while (ledger.get(owner, emptyBatch.id).status === 'waiting_review' && guard++ < 4) {
       const revs = (await workspace.reviews(owner)).filter(r => r.jobId === emptyBatch.id && r.status === 'pending');
@@ -1415,12 +1320,7 @@ test('Recheck #3, #5 & #S1: empty-wallet shared-text MCP batch never attaches de
           [{ reviewId: kbRev.reviewId, verdict: 'approved', data: kbRev.candidate.data }],
           `approve-kb-${guard}`,
         );
-        await until(
-          () =>
-            ledger.get(owner, emptyBatch.id).status !== 'running' &&
-            ledger.get(owner, emptyBatch.id).status !== 'queued',
-          'after kb',
-        );
+        await until(() => !['running', 'queued'].includes(ledger.get(owner, emptyBatch.id).status), 'after kb');
       } else {
         break;
       }
@@ -1434,8 +1334,7 @@ test('Recheck #3, #5 & #S1: empty-wallet shared-text MCP batch never attaches de
     const kbRecords = await workspace.capture.records(owner, belongingsUri, 'item');
     assert.equal(kbRecords.length, 1);
     assert.equal(
-      (await workspace.capture.records(owner, devicesUri, 'item/device', undefined, undefined, kbRecords[0].contextId))
-        .length,
+      (await recordsUnder(workspace.capture, owner, devicesUri, 'item/device', kbRecords[0].contextId)).length,
       0,
       'OS must NOT be stored under keyboard!',
     );
@@ -1498,11 +1397,10 @@ test('Recheck #3, #5 & #S1: empty-wallet shared-text MCP batch never attaches de
       'cfg-51st-1',
       mcpOrigin,
     );
-    await until(
-      () => ['waiting_review', 'succeeded', 'failed'].includes(ledger.get(owner, cfgJob.id).status),
-      '51st config',
+    assert.equal(
+      (await waitStatuses(ledger, owner, cfgJob.id, ['waiting_review', 'succeeded', 'failed'], '51st config')).status,
+      'waiting_review',
     );
-    assert.equal(ledger.get(owner, cfgJob.id).status, 'waiting_review');
     const revs = (await workspace.reviews(owner)).filter(r => r.jobId === cfgJob.id && r.status === 'pending');
     assert.equal(revs.length, 1);
     const choice51 = revs[0].parentChoices?.find(c => c.contextId === dev51Ctx);
@@ -1512,17 +1410,17 @@ test('Recheck #3, #5 & #S1: empty-wallet shared-text MCP batch never attaches de
       [{ reviewId: revs[0].reviewId, verdict: 'approved', data: revs[0].candidate.data, parentContextId: dev51Ctx }],
       'approve-cfg-51',
     );
-    await until(() => ['succeeded', 'failed'].includes(ledger.get(owner, cfgJob.id).status), '51st config committed');
-    assert.equal(ledger.get(owner, cfgJob.id).status, 'succeeded');
     assert.equal(
-      (await workspace.capture.records(owner, devicesUri, 'item/device/configuration', undefined, undefined, dev51Ctx))
-        .length,
+      (await waitStatuses(ledger, owner, cfgJob.id, ['succeeded', 'failed'], '51st config committed')).status,
+      'succeeded',
+    );
+    assert.equal(
+      (await recordsUnder(workspace.capture, owner, devicesUri, 'item/device/configuration', dev51Ctx)).length,
       1,
       'config landed under #51',
     );
     assert.equal(
-      (await workspace.capture.records(owner, devicesUri, 'item/device/configuration', undefined, undefined, dev1Ctx))
-        .length,
+      (await recordsUnder(workspace.capture, owner, devicesUri, 'item/device/configuration', dev1Ctx)).length,
       0,
       'config must NOT land under #1',
     );
@@ -1542,10 +1440,11 @@ test('Step 3 (Topic 2): records_save creates a nested parent (item/device) under
     model: 'test-nested-parent',
     run: async input => {
       turnIdx += 1;
-      const saveTool = input.tools!.find(t => t.definition.function.name === 'records_save')!;
       if (turnIdx === 1) {
         // Auto-resolved grandparent (parent.parentContextId omitted; single belonging exists).
-        const res = await saveTool.execute(
+        const res = await execTool(
+          input,
+          'records_save',
           {
             module: devicesUri,
             path: 'item/device/configuration',
@@ -1557,20 +1456,17 @@ test('Step 3 (Topic 2): records_save creates a nested parent (item/device) under
               { name: 'Auto-Resolved VPN', recordedAt: '2026-12-01T10:00:00Z', description: 'WireGuard profile' },
             ],
           },
-          { signal: AbortSignal.timeout(30_000), callId: 'nested-1' },
+          'nested-1',
         );
         assert.notEqual((res.result as any).status, 'invalid_records', JSON.stringify(res.result));
         return inferenceResult('Saved device and VPN config.', { model: 'test', sources: [] });
       }
       // Explicit grandparent parentContextId passed inside parent.
-      const readTool = input.tools!.find(t => t.definition.function.name === 'module_records')!;
-      const items = (
-        await readTool.execute(
-          { module: belongingsUri, path: 'item' },
-          { signal: AbortSignal.timeout(30_000), callId: 'nested-read' },
-        )
-      ).result as { records: Array<{ contextId: string }> };
-      const res = await saveTool.execute(
+      const items = (await execTool(input, 'module_records', { module: belongingsUri, path: 'item' }, 'nested-read'))
+        .result as { records: Array<{ contextId: string }> };
+      const res = await execTool(
+        input,
+        'records_save',
         {
           module: devicesUri,
           path: 'item/device/configuration',
@@ -1581,7 +1477,7 @@ test('Step 3 (Topic 2): records_save creates a nested parent (item/device) under
           },
           records: [{ name: 'Explicit Parent APN', recordedAt: '2026-12-02T10:00:00Z', description: 'Carrier APN' }],
         },
-        { signal: AbortSignal.timeout(30_000), callId: 'nested-2' },
+        'nested-2',
       );
       assert.notEqual((res.result as any).status, 'invalid_records', JSON.stringify(res.result));
       return inferenceResult('Saved phone and APN config.', { model: 'test', sources: [] });
@@ -1596,7 +1492,7 @@ test('Step 3 (Topic 2): records_save creates a nested parent (item/device) under
     autoSeal: false,
     inference,
   });
-  const { f, owner, ledger, workspace, sealSession } = env;
+  const { f, owner, workspace, sealSession } = env;
 
   try {
     await f.approveModule(BELONGINGS);
@@ -1614,74 +1510,39 @@ test('Step 3 (Topic 2): records_save creates a nested parent (item/device) under
     const belongingCtx = belonging.recordId!;
 
     // 1. Nested parent with auto-resolved grandparent.
-    const j1 = workspace.submit(
-      owner,
-      'assistant.turn',
+    await env.runTurn(
       {
         conversationKey: 'conv-nested-parent',
         text: 'Save my MacBook Pro device and its Auto-Resolved VPN configuration.',
       },
       'nested-turn-1',
     );
-    await until(
-      () => ['succeeded', 'failed', 'waiting_review'].includes(ledger.get(owner, j1.id).status),
-      'nested turn 1',
-    );
-    assert.equal(ledger.get(owner, j1.id).status, 'succeeded', JSON.stringify(ledger.get(owner, j1.id).error));
-
-    const devicesAfter1 = await workspace.capture.records(
-      owner,
-      devicesUri,
-      'item/device',
-      undefined,
-      undefined,
-      belongingCtx,
-    );
+    const devicesAfter1 = await recordsUnder(workspace.capture, owner, devicesUri, 'item/device', belongingCtx);
     assert.equal(devicesAfter1.length, 1);
-    const configs1 = await workspace.capture.records(
+    const configs1 = await recordsUnder(
+      workspace.capture,
       owner,
       devicesUri,
       'item/device/configuration',
-      undefined,
-      undefined,
       devicesAfter1[0].contextId,
     );
     assert.equal(configs1.length, 1);
     assert.equal(configs1[0].data.name, 'Auto-Resolved VPN');
 
     // 2. Nested parent with explicit parent.parentContextId.
-    const j2 = workspace.submit(
-      owner,
-      'assistant.turn',
-      {
-        conversationKey: 'conv-nested-parent',
-        text: 'Save my phone device and Explicit Parent APN configuration.',
-      },
+    await env.runTurn(
+      { conversationKey: 'conv-nested-parent', text: 'Save my phone device and Explicit Parent APN configuration.' },
       'nested-turn-2',
     );
-    await until(
-      () => ['succeeded', 'failed', 'waiting_review'].includes(ledger.get(owner, j2.id).status),
-      'nested turn 2',
-    );
-    assert.equal(ledger.get(owner, j2.id).status, 'succeeded', JSON.stringify(ledger.get(owner, j2.id).error));
-
-    const devicesAfter2 = await workspace.capture.records(
-      owner,
-      devicesUri,
-      'item/device',
-      undefined,
-      undefined,
-      belongingCtx,
-    );
+    const devicesAfter2 = await recordsUnder(workspace.capture, owner, devicesUri, 'item/device', belongingCtx);
     assert.equal(devicesAfter2.length, 2);
     const phoneDevice = devicesAfter2.find(d => d.data.kind === 'phone')!;
     assert.ok(phoneDevice?.contextId);
-    const configs2 = await workspace.capture.records(
+    const configs2 = await recordsUnder(
+      workspace.capture,
       owner,
       devicesUri,
       'item/device/configuration',
-      undefined,
-      undefined,
       phoneDevice.contextId,
     );
     assert.equal(configs2.length, 1);

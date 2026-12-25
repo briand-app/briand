@@ -1,5 +1,6 @@
 import assert from 'node:assert/strict';
 import test from 'node:test';
+import { EntitlementError } from './entitlement-ledger.js';
 import {
   DEFAULT_SAFETY_MODEL,
   SAFETY_POLICY_VERSION,
@@ -479,4 +480,17 @@ test('fails over immediately to fallbackModel on primary 429 without Retry-After
     'deepseek/deepseek-v4.1-flash-1017',
   ]);
   assert.deepEqual(delays, [2000]);
+});
+
+test('rethrows EntitlementError untouched without wrapping as unavailable', async () => {
+  const classifier = new SafetyClassifier({
+    apiKey: 'k',
+    fetch: async () => {
+      throw new EntitlementError('Out of credits', 402, 'LLM_CREDITS_REQUIRED');
+    },
+  });
+  await assert.rejects(
+    () => classifier.check({ stage: 'input', content: 'hello' }),
+    (err: unknown) => err instanceof EntitlementError && err.status === 402 && err.code === 'LLM_CREDITS_REQUIRED',
+  );
 });

@@ -1,14 +1,8 @@
-import { test, expect, type Page } from '@playwright/test';
+import { test, expect } from '@playwright/test';
 import { mockBrowserData } from './browser-data-mock';
-import { mockStandardApiRoutes } from './background-api-mock';
+import { mockStandardApiRoutes, openNavigation } from './background-api-mock';
 
 const ts = '2026-11-11T12:00:00.000Z';
-
-async function openNavigation(page: Page) {
-  await page.locator('.app-shell').waitFor({ state: 'visible' });
-  const menu = page.getByRole('button', { name: 'Open navigation' });
-  if (await menu.isVisible()) await menu.click();
-}
 
 test('Inbox surfaces browser-synced unreviewed memories in Needs your review and clears them on confirm/dismiss', async ({
   page,
@@ -58,29 +52,7 @@ test('Inbox surfaces browser-synced unreviewed memories in Needs your review and
   };
 
   await mockStandardApiRoutes(page, records, {
-    onRoute: async ({ path, json }) => {
-      if (path === '/api/background/session') {
-        await json({ ready: true, modules: [] });
-        return true;
-      }
-      if (path === '/api/background/jobs') {
-        await json({ jobs: [] });
-        return true;
-      }
-      if (path === '/api/background/reviews') {
-        await json({ reviews: [] });
-        return true;
-      }
-      if (path === '/api/background/receipts') {
-        await json({ receipts: [] });
-        return true;
-      }
-      if (path === '/api/background/briefings') {
-        await json({ briefings: [], unreadCount: 0 });
-        return true;
-      }
-      return false;
-    },
+    background: {},
     onUnmatched: async ({ method, path, json }) => {
       await json({ error: `Unmocked: ${method} ${path}` }, 404);
     },

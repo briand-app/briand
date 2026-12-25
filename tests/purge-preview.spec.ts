@@ -1,6 +1,6 @@
 import { test, expect, type Page } from '@playwright/test';
 import { mockBrowserData } from './browser-data-mock';
-import { mockStandardApiRoutes } from './background-api-mock';
+import { mockStandardApiRoutes, openNavigation } from './background-api-mock';
 
 const ts = '2026-11-09T12:00:00.000Z';
 
@@ -50,46 +50,9 @@ async function setupPurgeMock(page: Page) {
   const forgetCalls: any[] = [];
 
   await mockStandardApiRoutes(page, records, {
-    onRoute: async ({ path, method, body, json }) => {
-      if (path === '/api/background/session') {
-        await json({ ready: true, modules: [] });
-        return true;
-      }
-      if (path === '/api/background/jobs') {
-        await json({ jobs: [] });
-        return true;
-      }
-      if (path === '/api/background/reviews') {
-        await json({ reviews: [] });
-        return true;
-      }
-      if (path === '/api/background/dream') {
-        await json({
-          schedule: null,
-          config: { mode: 'off' },
-          state: null,
-          activeJob: null,
-          journals: [],
-          backgroundConnected: true,
-        });
-        return true;
-      }
-      if (path === '/api/background/forget' && method === 'POST') {
-        forgetCalls.push(body);
-        await json({
-          ok: true,
-          forgottenCount: Array.isArray(body?.recordIds) ? body.recordIds.length : 0,
-          forgottenJobIds: [],
-        });
-        return true;
-      }
-      if (/^\/__dwn-test\/memories\/[^/]+$/.test(path) && method === 'DELETE') {
-        const id = path.split('/').pop();
-        records.memory = records.memory.filter(item => item.id !== id);
-        await json({ ok: true });
-        return true;
-      }
-      return false;
+    background: {
+      dream: { config: { mode: 'off' }, backgroundConnected: true },
+      onForget: body => forgetCalls.push(body),
     },
     onUnmatched: async ({ method, path, json }) => {
       await json({ error: `Unmocked: ${method} ${path}` }, 404);
@@ -97,12 +60,6 @@ async function setupPurgeMock(page: Page) {
   });
 
   return { records, forgetCalls };
-}
-
-async function openNavigation(page: Page) {
-  await page.locator('.app-shell').waitFor({ state: 'visible' });
-  const menu = page.getByRole('button', { name: 'Open navigation' });
-  if (await menu.isVisible()) await menu.click();
 }
 
 test('shows Clean Forget cascading impact preview, scrubs derived memories + background state, preserves superseding corrections, and blocks stale replica resurrection (AE6)', async ({

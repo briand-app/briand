@@ -1,5 +1,6 @@
 import { test, expect } from '@playwright/test';
 import { APPS_PROTOCOL_URI } from '@briand/shared/workspace-protocol';
+import { seedConversation } from './background-api-mock';
 import {
   appModules,
   appRequirements,
@@ -104,19 +105,17 @@ test('the initial wallet connection automatically supplies worker access without
 
 test('a confirmed save in chat opens its collection with the saved records already visible', async ({ page }) => {
   const mock = await mockWorkspace(page);
-  const conversation = { id: 'conversation-1', title: 'My watchlist', createdAt: date, updatedAt: date };
-  mock.records.conversation.push(conversation);
-  mock.records.message.push({
-    id: 'message-1',
-    role: 'assistant',
-    content: 'Saved EXAMPLE to your watchlist.',
-    conversationId: conversation.id,
-    savedModules: [STOCKS_PROTOCOL_URI],
-    savedReceipts: [
-      { operationId: 'op-1', module: STOCKS_PROTOCOL_URI, path: 'watchlist', operation: 'create', status: 'saved' },
-    ],
-    createdAt: date,
-  });
+  seedConversation(mock.records, { id: 'conversation-1', title: 'My watchlist' }, [
+    {
+      id: 'message-1',
+      role: 'assistant',
+      content: 'Saved EXAMPLE to your watchlist.',
+      savedModules: [STOCKS_PROTOCOL_URI],
+      savedReceipts: [
+        { operationId: 'op-1', module: STOCKS_PROTOCOL_URI, path: 'watchlist', operation: 'create', status: 'saved' },
+      ],
+    },
+  ]);
   await page.goto('/');
   await expect(page.getByRole('textbox', { name: 'Message Briand' })).toBeVisible();
   await navigation(page);
@@ -328,19 +327,13 @@ test('in-memory Search filters loaded memories and conversations without trace s
   page,
 }) => {
   const mock = await mockWorkspace(page);
-  mock.records.conversation.push({
-    id: 'conv-search-1',
-    title: 'Weekend bike route',
-    createdAt: date,
-    updatedAt: date,
-  });
-  mock.records.message.push({
-    id: 'msg-bike-detail',
-    conversationId: 'conv-search-1',
-    role: 'user',
-    content: 'Remember to pack the titanium tire levers for Marin headlands.',
-    createdAt: date,
-  });
+  seedConversation(mock.records, { id: 'conv-search-1', title: 'Weekend bike route' }, [
+    {
+      id: 'msg-bike-detail',
+      role: 'user',
+      content: 'Remember to pack the titanium tire levers for Marin headlands.',
+    },
+  ]);
   mock.records.memory.push(
     {
       id: 'mem-cobalt',
@@ -400,16 +393,9 @@ test('Search keeps newest duplicate logicalId, tolerates non-string content, rec
   page,
 }) => {
   const mock = await mockWorkspace(page);
-  mock.records.conversation.push({
-    id: 'conv-dedup',
-    title: 'Trip plan',
-    createdAt: date,
-    updatedAt: date,
-  });
-  mock.records.message.push(
+  seedConversation(mock.records, { id: 'conv-dedup', title: 'Trip plan' }, [
     {
       id: 'msg-bad-content',
-      conversationId: 'conv-dedup',
       role: 'user',
       content: { unexpected: true },
       createdAt: '2026-11-15T00:05:00Z',
@@ -417,7 +403,6 @@ test('Search keeps newest duplicate logicalId, tolerates non-string content, rec
     {
       id: 'msg-older-copy',
       logicalId: 'logical-trip-note',
-      conversationId: 'conv-dedup',
       role: 'user',
       content: 'Outdated itinerary draft alpha-old',
       createdAt: '2026-11-15T00:01:00Z',
@@ -425,12 +410,11 @@ test('Search keeps newest duplicate logicalId, tolerates non-string content, rec
     {
       id: 'msg-newer-copy',
       logicalId: 'logical-trip-note',
-      conversationId: 'conv-dedup',
       role: 'user',
       content: 'Updated itinerary beta-newest',
       createdAt: '2026-11-15T00:02:00Z',
     },
-  );
+  ]);
 
   let failMessageList = true;
   await page.route('**/__dwn-test/records/message', async route => {
@@ -477,15 +461,9 @@ test('Search keeps newest duplicate logicalId, tolerates non-string content, rec
 test('Search hides a deleted message after its thread was opened', async ({ page }) => {
   const mock = await mockWorkspace(page);
   const cid = 'conv-search-opened';
-  mock.records.conversation.push({ id: cid, title: 'Weekend bike route', createdAt: date, updatedAt: date });
-  mock.records.message.push({
-    id: 'msg-opened-1',
-    logicalId: 'logical-removed-prism',
-    conversationId: cid,
-    role: 'user',
-    content: 'Searchable removed-prism',
-    createdAt: date,
-  });
+  seedConversation(mock.records, { id: cid, title: 'Weekend bike route' }, [
+    { id: 'msg-opened-1', logicalId: 'logical-removed-prism', role: 'user', content: 'Searchable removed-prism' },
+  ]);
   await page.goto('/');
   await expect(page.getByRole('heading', { name: 'Hi, I’m Briand.' })).toBeVisible();
   const openSearch = async () => {

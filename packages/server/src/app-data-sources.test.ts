@@ -2,6 +2,7 @@ import assert from 'node:assert/strict';
 import test from 'node:test';
 import { AppDataSources, expandAppSource } from './app-data-sources.js';
 import type { AppDataSource } from '@briand/shared/app-data-sources';
+import { PUBLIC_KEYLESS_SERVICES } from '@briand/shared/public-services';
 import { parseCsv, parseRss } from '@briand/microapp-runtime/data-parsers';
 
 const source: AppDataSource = {
@@ -124,4 +125,8 @@ test('probe reports corsDirect', async () => {
   assert.equal(open.corsDirect, true);
   const closed = await service.probe('https://no-cors.example.com/v1/quote', 'json');
   assert.equal(closed.corsDirect, false);
+  assert.equal(
+    PUBLIC_KEYLESS_SERVICES.find(s => s.id === 'sunrise-sunset')?.probeUrl,
+    'https://api.sunrise-sunset.org/json?lat=28.5383&lng=-81.3792&formatted=0',
+  );
 });

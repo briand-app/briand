@@ -702,3 +702,70 @@ test('redactSecretText and redactSecrets redact inline tokens, URLs, Auth header
   for (let i = 0; i < 35; i++) deep = { next: deep };
   assert.doesNotThrow(() => redactSecrets(deep));
 });
+
+test('unified secret field detection catches auth secrets and nested tokens while preserving benign / ID document fields', () => {
+  for (const key of [
+    'pin',
+    'pinCode',
+    'pin_code',
+    'passcode',
+    'secret',
+    'clientSecret',
+    'api-key',
+    'apiKey',
+    'privateKeyJwk',
+    'authorization',
+    'recovery_phrase',
+    'seedPhrase',
+    'nested.refresh_token',
+  ]) {
+    assert.equal(isSecretFieldKey(key), true, `expected secret key match for ${key}`);
+  }
+  for (const key of [
+    'documentNumber',
+    'licenseNumber',
+    'passportNumber',
+    'pinned',
+    'pinLocation',
+    'mapPin',
+    'opinion',
+    'shipping',
+    'secretary',
+    'recordId',
+    'contextId',
+  ]) {
+    assert.equal(isSecretFieldKey(key), false, `expected benign key for ${key}`);
+  }
+  assert.equal(hasSecretFieldKey({ auth: { 'api-key': 'val' } }), true);
+  assert.equal(hasSecretFieldKey({ documentNumber: 'D123456', pinned: true, mapPin: { lat: 1 } }), false);
+  assert.deepEqual(
+    scrubSecretFields({
+      pin: '1234',
+      clientSecret: 'abc',
+      'api-key': 'xyz',
+      privateKeyJwk: { kty: 'OKP' },
+      authorization: 'Basic foo',
+      recovery_phrase: 'word list',
+      documentNumber: 'D123456',
+      pinned: true,
+      secretary: 'Ada',
+      nested: {
+        access_token: 'secret-token',
+        list: [
+          {
+            refreshToken: 'secret-refresh',
+            token: 'sk-ant-123456789012345678901234567890',
+            name: 'safe',
+            label: 'kept',
+          },
+        ],
+      },
+    }),
+    {
+      documentNumber: 'D123456',
+      pinned: true,
+      secretary: 'Ada',
+      nested: { list: [{ name: 'safe', label: 'kept' }] },
+    },
+  );
+});

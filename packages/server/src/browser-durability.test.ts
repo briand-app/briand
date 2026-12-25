@@ -1,7 +1,16 @@
 import test from 'node:test';
 import assert from 'node:assert/strict';
 import { deflateRawSync } from 'node:zlib';
+import { ApiError } from '@briand/web/api';
 import { BrowserDataClient, browserData } from '@briand/web/enbox-client';
+import {
+  errorCodeOf,
+  errorText,
+  isEntitlementErrorCode,
+  isRenewalRequiredError,
+  isTenantInactiveError,
+  isTransientWorkspaceConnectError,
+} from '@briand/web/error-text';
 import { ChangeStream } from '@briand/web/change-stream';
 import {
   importExternalConversationsBatch,
@@ -22,6 +31,7 @@ function fixture() {
     loss = false,
     deleteLoss = false,
     offline = false,
+    authDisconnected = false,
     clock = 0;
   const make = (id: string, data: any) => ({
     id,
@@ -38,6 +48,7 @@ function fixture() {
   const api: any = {
     connectedDid: owner,
     delegateDid: 'did:jwk:alice',
+    close: () => {},
     agent: {
       secrets: {
         get: async (key: string) => secrets.get(key),
@@ -72,6 +83,7 @@ function fixture() {
           return remote.get(input.filter.recordId);
         },
         query: async (_type: string, input: any) => {
+          if (!input.from) return { records: [...local.values()], next: async () => undefined };
           assert.equal(input.from, owner);
           if (offline) throw new Error('offline');
           return { records: [...remote.values()], next: async () => undefined };
@@ -98,7 +110,11 @@ function fixture() {
     internal.initialized = Promise.resolve(internal.snapshot);
     internal.manager = Promise.resolve({
       session: { did: owner },
+      agent: api.agent,
       getConnectionStatus: async () => ({ state: 'active' }),
+      disconnect: async () => {
+        authDisconnected = true;
+      },
     });
     return client;
   };
@@ -109,6 +125,9 @@ function fixture() {
     remote,
     get creates() {
       return creates;
+    },
+    get authDisconnected() {
+      return authDisconnected;
     },
     set loss(value: boolean) {
       loss = value;
@@ -138,6 +157,22 @@ test('accepted DWN publication with a lost reply reopens the same durable record
   assert.equal((await restored.flushPending(f.owner)).remaining, 0);
   assert.equal(restored.getSnapshot().pendingSync, 0);
 });
+
+test('offline read returns an already synchronized record with no pending writes', async () => {
+  const f = fixture();
+  const client = f.reopen();
+  const saved = await client.createDurable<any>('memory', { content: 'Already synced', category: 'fact' }, f.owner);
+  assert.equal((await client.flushPending(f.owner)).remaining, 0);
+  assert.equal(f.remote.has(saved.id), true);
+  f.offline = true;
+  const reopened = f.reopen();
+  const rows = await reopened.list<any>('memory', f.owner);
+  assert.deepEqual(
+    rows.map(r => [r.id, r.content]),
+    [[saved.id, 'Already synced']],
+  );
+  assert.equal(reopened.readCompleteness('memory', f.owner), false);
+});
 test('offline local replies survive reopen and block destructive disconnect until sync confirms', async () => {
   const f = fixture();
   f.offline = true;
@@ -147,11 +182,21 @@ test('offline local replies survive reopen and block destructive disconnect unti
   assert.equal((await restored.list('message', f.owner))[0].id, saved.id);
   assert.equal(restored.readCompleteness('message', f.owner), false);
   await assert.rejects(restored.disconnect(), /offline/);
+  assert.equal(f.authDisconnected, false);
   assert.equal(f.local.size, 1);
   assert.equal(f.creates, 1);
   f.offline = false;
   assert.equal((await restored.flushPending(f.owner)).remaining, 0);
   assert.equal(f.remote.size, 1);
+
+  // Force disconnect succeeds even with pending local records while offline.
+  f.offline = true;
+  await restored.createDurable<any>('memory', { content: 'Unsynced note', category: 'fact' }, f.owner);
+  await assert.rejects(restored.disconnect(), /offline/);
+  assert.equal(f.authDisconnected, false);
+  await restored.disconnect({ force: true });
+  assert.equal(f.authDisconnected, true);
+  assert.equal(restored.getSnapshot().phase, 'disconnected');
 });
 test('owner changes prevent old-turn records from entering the new wallet', async () => {
   const f = fixture();
@@ -784,4 +829,75 @@ test('buildConversationBundle redacts JSON-encoded tool arguments, URL credentia
     dq: '[redacted]',
     qi: '[redacted]',
   });
+});
+
+test('error-text classifies ApiError, entitlement, transient connect, tenant-inactive, and renewal errors cleanly', () => {
+  const llmApiErr = new ApiError('No credits', 402, [], 'LLM_CREDITS_REQUIRED');
+  assert.equal(errorCodeOf(llmApiErr), 'LLM_CREDITS_REQUIRED');
+  assert.equal(isEntitlementErrorCode(errorCodeOf(llmApiErr)), true);
+  assert.match(errorText(llmApiErr), /AI credits/i);
+
+  const vmPlainErr = Object.assign(new Error('Pass missing'), { code: 'VM_SEAT_REQUIRED' });
+  assert.equal(errorCodeOf(vmPlainErr), 'VM_SEAT_REQUIRED');
+  assert.equal(isEntitlementErrorCode(errorCodeOf(vmPlainErr)), true);
+  assert.match(errorText(vmPlainErr), /Workspace Pass/i);
+
+  assert.match(errorText(Object.assign(new Error('Quota'), { status: 507 })), /storage is full/i);
+  assert.match(errorText(Object.assign(new Error('Too big'), { code: 'DWN_PAYLOAD_TOO_LARGE' })), /too large/i);
+  assert.match(errorText(new ApiError('Container starting', 503, [], 'SERVICE_WAKING')), /waking up/i);
+  assert.match(errorText(new ApiError('Too many requests', 429)), /wait a moment/i);
+  assert.match(
+    errorText(new Error('Could not redeem invite (400): Invite exhausted or invalid')),
+    /invalid, already used, or expired/i,
+  );
+
+  for (const transient of [
+    new ApiError('Bad gateway', 502),
+    new ApiError('Service waking', 503, [], 'SERVICE_WAKING'),
+    new ApiError('Gateway timeout', 504),
+    new ApiError('Identity propagating', 503, [], 'WORKSPACE_IDENTITY_UNAVAILABLE'),
+    new ApiError('DWN propagating', 503, [], 'WORKSPACE_DWN_UNAVAILABLE'),
+    new ApiError('Auth unavailable', 503, [], 'WORKSPACE_AUTH_UNAVAILABLE'),
+    new ApiError('Auth busy', 503, [], 'WORKSPACE_AUTH_BUSY'),
+    new TypeError('Failed to fetch'),
+    new Error('Briand could not be reached.', { cause: new TypeError('Failed to fetch') }),
+    new Error('Worker container cf-wkr-1 failed internal health check after start.'),
+    new Error('Container still starting'),
+  ]) {
+    assert.equal(isTransientWorkspaceConnectError(transient), true, String(transient));
+  }
+
+  const cancelled = Object.assign(new Error('User cancelled connect'), { name: 'ConnectDeniedError' });
+  for (const permanent of [
+    new ApiError('Pass missing', 402, [], 'VM_SEAT_REQUIRED'),
+    new ApiError('Credits missing', 402, [], 'LLM_CREDITS_REQUIRED'),
+    new ApiError('Unauthorized', 401),
+    new ApiError('Forbidden', 403),
+    new ApiError('Conflict', 409),
+    new ApiError('Suspended', 403, [], 'ACCOUNT_SUSPENDED'),
+    new ApiError('Inactive node', 403, [], 'WORKSPACE_TENANT_INACTIVE'),
+    new Error('DID did:dht:abc is not an active tenant.'),
+    new ApiError('Revoked', 401, [], 'WORKSPACE_MANAGEMENT_REVOKED'),
+    cancelled,
+  ]) {
+    assert.equal(isTransientWorkspaceConnectError(permanent), false, String(permanent));
+  }
+
+  const inactiveErr = new Error('DID did:dht:abc is not an active tenant.');
+  const suspendedErr = new Error('Tenant did:dht:abc is suspended.');
+  const inactiveApiErr = new ApiError('Enbox Node inactive', 403, [], 'WORKSPACE_TENANT_INACTIVE');
+  assert.equal(isTenantInactiveError(inactiveErr), true);
+  assert.equal(isTenantInactiveError(suspendedErr), true);
+  assert.equal(isTenantInactiveError(inactiveApiErr), true);
+  assert.equal(isRenewalRequiredError(inactiveErr), false);
+  assert.equal(isRenewalRequiredError(inactiveApiErr), false);
+  assert.match(errorText(inactiveErr), /Enbox Node isn’t active.*Credits & Storage/i);
+  assert.match(errorText(suspendedErr), /Enbox Node isn’t active/i);
+
+  const renewErr = new Error('Renew your wallet access to enable workspace controls.');
+  const revokedApiErr = new ApiError('Revoked', 401, [], 'WORKSPACE_MANAGEMENT_REVOKED');
+  assert.equal(isRenewalRequiredError(renewErr), true);
+  assert.equal(isRenewalRequiredError(revokedApiErr), true);
+  assert.equal(isTenantInactiveError(renewErr), false);
+  assert.match(errorText(revokedApiErr), /Renew wallet access/i);
 });
