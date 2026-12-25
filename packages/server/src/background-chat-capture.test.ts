@@ -4,25 +4,46 @@ import type { BackgroundDataOperation } from '@briand/shared/background-data';
 import { findModule, moduleDirectory } from '@briand/shared/module-directory';
 import { JobWaitError } from './background-job-runner.js';
 import { combinedWait } from './chat/index.js';
-import { LocalCodeSandboxRunner } from './code-sandbox.js';
 import { isDirectRecordRequest } from './chat/intent.js';
+import { LocalCodeSandboxRunner } from './code-sandbox.js';
 import { CANONICAL_STOCKS_PROTOCOL_URI } from './test-support/background-dwn-harness.js';
-
-const TINY_PNG = Buffer.from(
-  'iVBORw0KGgoAAAANSUhEUgAAAAEAAAABCAQAAAC1HAwCAAAAC0lEQVR42mP8/x8AAwMCAO+a3WQAAAAASUVORK5CYII=',
-  'base64',
-);
-
-const WATCHLIST_MODULE = CANONICAL_STOCKS_PROTOCOL_URI;
-const WATCHLIST_STOCK_PATH = 'watchlist/stock';
 import {
   createStubInference,
   createWorkspaceTestEnv,
+  execTool,
   generateResult,
   inferenceResult,
+  moduleAccessGate,
+  TINY_PNG,
   until,
 } from './test-support/background-workspace-harness.js';
 import { createWebFetchTool } from './web-fetch.js';
+
+const WATCHLIST_MODULE = CANONICAL_STOCKS_PROTOCOL_URI;
+const WATCHLIST_STOCK_PATH = 'watchlist/stock';
+
+async function seedAttachment(
+  env: Awaited<ReturnType<typeof createWorkspaceTestEnv>>,
+  operationId: string,
+  filename: string,
+  mimeType: string,
+  buf: Buffer,
+) {
+  const uploaded = await env.dwn!.execute({
+    operation: 'write-attachment',
+    operationId,
+    filename,
+    mimeType,
+    data: buf.toString('base64'),
+  });
+  return {
+    recordId: uploaded.recordId!,
+    filename,
+    mimeType,
+    size: uploaded.attachmentRef!.size,
+    sha256: uploaded.attachmentRef!.sha256,
+  };
+}
 
 test('the requested six-symbol watchlist saves through records_save + parent, requests only missing access and reuses the selected watchlist and existing interests', async () => {
   const text = 'I want you to keep track of these stocks for me: XYZ, GOOG, KDP, TGT, NFLX and NVDA';
@@ -510,10 +531,6 @@ test('anaphoric direct requests bypass pre-LLM shortcut and turns without record
 });
 
 test('generate_image tool saves generated image encrypted to DWN, attaches to reply, and enforces turn limit', async () => {
-  const png = Buffer.from(
-    'iVBORw0KGgoAAAANSUhEUgAAAAEAAAABCAQAAAC1HAwCAAAAC0lEQVR42mP8/x8AAwMCAO+a3WQAAAAASUVORK5CYII=',
-    'base64',
-  );
   let thirdResult: unknown;
 
   const env = await createWorkspaceTestEnv({
@@ -521,20 +538,14 @@ test('generate_image tool saves generated image encrypted to DWN, attaches to re
     inference: createStubInference({
       model: 'gen-img-test',
       run: async input => {
-        const genTool = input.tools!.find(t => t.definition.function.name === 'generate_image')!;
-        assert.ok(genTool, 'generate_image tool exposed');
-        const r1 = await genTool.execute(
+        const r1 = await execTool(
+          input,
+          'generate_image',
           { prompt: 'Golden dog in ink-blue glasses', aspectRatio: '1:1', filename: 'briand-mascot.png' },
-          { signal: input.signal!, callId: 'img-1' },
+          'img-1',
         );
-        const r2 = await genTool.execute(
-          { prompt: 'Same dog reading a book' },
-          { signal: input.signal!, callId: 'img-2' },
-        );
-        const r3 = await genTool.execute(
-          { prompt: 'Third image should hit cap' },
-          { signal: input.signal!, callId: 'img-3' },
-        );
+        const r2 = await execTool(input, 'generate_image', { prompt: 'Same dog reading a book' }, 'img-2');
+        const r3 = await execTool(input, 'generate_image', { prompt: 'Third image should hit cap' }, 'img-3');
         thirdResult = r3.result;
         assert.equal((r1.result as { status: string }).status, 'ok');
         assert.equal((r2.result as { status: string }).status, 'ok');
@@ -549,7 +560,7 @@ test('generate_image tool saves generated image encrypted to DWN, attaches to re
       imageGenerator: {
         model: 'google/gemini-3.1-flash-image',
         generate: async () => ({
-          bytes: new Uint8Array(png),
+          bytes: new Uint8Array(TINY_PNG),
           mimeType: 'image/png',
           model: 'google/gemini-3.1-flash-image',
           usage: { promptTokens: 5, completionTokens: 50, totalTokens: 55, cost: 0.01 },
@@ -559,13 +570,10 @@ test('generate_image tool saves generated image encrypted to DWN, attaches to re
   });
   try {
     env.workspace.start();
-    const job = env.workspace.submit(
-      env.owner,
-      'assistant.turn',
+    const completed = await env.runTurn(
       { text: 'Draw a golden dog wearing ink-blue glasses.', conversationKey: 'gen-img-conversation-01' },
       'gen-img-turn-1',
     );
-    const completed = await env.untilJob(job.id, 'succeeded', 20_000);
     assert.equal((thirdResult as { status: string }).status, 'limit_reached');
     const done = completed.result as {
       assistantMessage: { attachments?: Array<{ recordId: string; filename: string; mimeType: string }> };
@@ -576,7 +584,7 @@ test('generate_image tool saves generated image encrypted to DWN, attaches to re
       operation: 'attachment',
       recordId: done.assistantMessage.attachments![0].recordId,
     });
-    assert.deepEqual(Buffer.from(fetched.attachment!.data!, 'base64'), png);
+    assert.deepEqual(Buffer.from(fetched.attachment!.data!, 'base64'), TINY_PNG);
   } finally {
     await env.cleanup();
   }
@@ -644,36 +652,26 @@ test('chat turn uses web_fetch provenance and run_code over full >25KB CSV attac
     // Upload a >25 KB CSV attachment (larger than MAX_ATTACHMENT_TEXT_CHARS=20,000) so run_code proves full reads.
     const rows = Array.from({ length: 1200 }, (_, i) => `row-${i + 1},${i < 600 ? 'Food' : 'Travel'},${(i % 10) + 1}`);
     const bigCsv = 'id,category,amount\n' + rows.join('\n') + '\n';
-    const uploaded = await env.dwn!.execute({
-      operation: 'write-attachment',
-      operationId: 'seed-big-csv-1',
-      filename: 'expenses-2026.csv',
-      mimeType: 'text/csv',
-      data: Buffer.from(bigCsv, 'utf8').toString('base64'),
-    });
-    uploadedId = uploaded.recordId!;
+    const csvAttachment = await seedAttachment(
+      env,
+      'seed-big-csv-1',
+      'expenses-2026.csv',
+      'text/csv',
+      Buffer.from(bigCsv, 'utf8'),
+    );
+    uploadedId = csvAttachment.recordId;
 
     env.workspace.start();
-    const job = env.workspace.submit(
-      env.owner,
-      'assistant.turn',
+    const completed = await env.runTurn(
       {
         text: 'Summarize https://irs-guide.example.test/expenses and chart my attached CSV.',
         conversationKey: 'tools-runcode-conv-0001',
-        attachments: [
-          {
-            recordId: uploadedId,
-            filename: 'expenses-2026.csv',
-            mimeType: 'text/csv',
-            size: uploaded.attachmentRef!.size,
-            sha256: uploaded.attachmentRef!.sha256,
-          },
-        ],
+        attachments: [csvAttachment],
       },
       'tools-turn-1',
+      'succeeded',
+      25_000,
     );
-
-    const completed = await env.untilJob(job.id, 'succeeded', 25_000);
     assert.equal(codeToolOutcome.result.status, 'ok');
     assert.deepEqual(codeToolOutcome.result.result, { rows: 1200, totals: { Food: 3300, Travel: 3300 } });
     const done = completed.result as {
@@ -810,61 +808,27 @@ test('multi-turn conversation preserves earlier attachments, full analysis (>150
   });
 
   try {
-    const shot1 = await env.dwn!.execute({
-      operation: 'write-attachment',
-      operationId: 'mt-shot-1',
-      filename: 'shot1.png',
-      mimeType: 'image/png',
-      data: shot1Buf.toString('base64'),
-    });
-    const shot2 = await env.dwn!.execute({
-      operation: 'write-attachment',
-      operationId: 'mt-shot-2',
-      filename: 'shot2.png',
-      mimeType: 'image/png',
-      data: shot2Buf.toString('base64'),
-    });
-    shot1Id = shot1.recordId!;
-    shot2Id = shot2.recordId!;
+    const shot1 = await seedAttachment(env, 'mt-shot-1', 'shot1.png', 'image/png', shot1Buf);
+    const shot2 = await seedAttachment(env, 'mt-shot-2', 'shot2.png', 'image/png', shot2Buf);
+    shot1Id = shot1.recordId;
+    shot2Id = shot2.recordId;
 
     env.workspace.start();
-    const job1 = env.workspace.submit(
-      env.owner,
-      'assistant.turn',
+    await env.runTurn(
       {
         text: 'Please keep track of my stock portfolio.',
         conversationKey: 'multi-turn-attach-conv-1',
-        attachments: [
-          {
-            recordId: shot1Id,
-            filename: 'shot1.png',
-            mimeType: 'image/png',
-            size: shot1.attachmentRef!.size,
-            sha256: shot1.attachmentRef!.sha256,
-          },
-          {
-            recordId: shot2Id,
-            filename: 'shot2.png',
-            mimeType: 'image/png',
-            size: shot2.attachmentRef!.size,
-            sha256: shot2.attachmentRef!.sha256,
-          },
-        ],
+        attachments: [shot1, shot2],
       },
       'mt-turn-1',
     );
-    await env.untilJob(job1.id, 'succeeded', 20_000);
-
-    const job2 = env.workspace.submit(
-      env.owner,
-      'assistant.turn',
+    const done2 = await env.runTurn(
       {
         text: 'Also add XYZ and BRK.B from the first screenshot, check the footnote in the second screenshot, and style the first screenshot.',
         conversationKey: 'multi-turn-attach-conv-1',
       },
       'mt-turn-2',
     );
-    const done2 = await env.untilJob(job2.id, 'succeeded', 20_000);
 
     assert.equal(turn2AttachmentsSeen.length, 2);
     const seen1 = turn2AttachmentsSeen.find(a => a.recordId === shot1Id);
@@ -934,10 +898,10 @@ test('unauthorized collection saves show draft findings and proposed records fir
         }
         // Even if the model speculatively calls module_records on unauthorized Events before records_save,
         // the turn should still show the draft results and proposed records in waiting_review (not bare waiting_permission).
-        const readTool = input.tools!.find(item => item.definition.function.name === 'module_records')!;
-        await readTool.execute({ module: EVENTS, path: 'event' }, { signal: input.signal!, callId: 'spec-read' });
-        const saveTool = input.tools!.find(item => item.definition.function.name === 'records_save')!;
-        await saveTool.execute(
+        await execTool(input, 'module_records', { module: EVENTS, path: 'event' }, 'spec-read');
+        await execTool(
+          input,
+          'records_save',
           {
             module: EVENTS,
             path: 'event',
@@ -950,7 +914,7 @@ test('unauthorized collection saves show draft findings and proposed records fir
               { title: 'Open Source AI Summit', startsAt: '2027-05-12T09:00:00-04:00', location: 'Boston, MA' },
             ],
           },
-          { signal: input.signal!, callId: 'save-events' },
+          'save-events',
         );
         return inferenceResult(
           'Here are two self-sovereign AI & Identity conferences:\n1. Internet Identity Workshop 42\n2. Open Source AI Summit',
@@ -972,21 +936,12 @@ test('unauthorized collection saves show draft findings and proposed records fir
         );
       },
     }),
-    executeBackgroundData: async (_owner, op: BackgroundDataOperation, options, fallback) => {
-      if ('module' in op && op.module === EVENTS && !eventsAllowed) {
-        throw new JobWaitError('waiting_permission', 'CAPTURE_MODULE_ACCESS_REQUIRED', 'Allow Events access.', {
-          permissionRequest: { modules: [EVENTS], access: 'write' },
-        });
-      }
-      const res = (await fallback(op, options)) as { modules?: string[] };
-      return op.operation === 'status'
-        ? { ...res, modules: res.modules?.filter(uri => eventsAllowed || uri !== EVENTS) }
-        : res;
-    },
+    executeBackgroundData: moduleAccessGate({
+      [EVENTS]: { allowed: () => eventsAllowed, access: 'write', label: 'Events' },
+    }),
   });
   try {
-    // Seed an existing IIW event in the owner's DWN (simulating a record written by another Enbox app)
-    // while eventsAllowed stays false so Briand cannot see it until the owner approves saving.
+    // Seed an existing IIW event in the owner's DWN while eventsAllowed stays false so Briand cannot see it until approval.
     await env.dwn!.execute({
       operation: 'commit',
       module: EVENTS,
@@ -1001,26 +956,18 @@ test('unauthorized collection saves show draft findings and proposed records fir
     env.workspace.start();
 
     // 1) Dismissing proposed records finishes without ever granting Events access or re-searching.
-    const dismissedJob = env.workspace.submit(
-      env.owner,
-      'assistant.turn',
+    const waitingDismiss = await env.runTurn(
       { text: 'Find AI and Identity conferences and save them.', conversationKey: 'review-first-dismiss' },
       'review-first-dismiss-1',
+      'waiting_review',
     );
-    const waitingDismiss = await env.untilJob(dismissedJob.id, 'waiting_review', 20_000);
     assert.match(waitingDismiss.progress?.draftText ?? '', /Internet Identity Workshop 42/);
     assert.equal(waitingDismiss.progress?.draftSources?.[0]?.url, 'https://iiw.idcommons.net/');
     assert.deepEqual((waitingDismiss.result as { requiredAccess?: Record<string, string> }).requiredAccess, {
       [EVENTS]: 'write',
     });
-    const dismissReviews = (await env.workspace.reviews(env.owner)).filter(r => r.jobId === dismissedJob.id);
-    assert.equal(dismissReviews.length, 2);
-    await env.workspace.decideReviews(
-      env.owner,
-      dismissReviews.map(r => ({ reviewId: r.reviewId, verdict: 'dismissed' as const })),
-      'dismiss-all-events',
-    );
-    const dismissedDone = await env.untilJob(dismissedJob.id, 'succeeded', 20_000);
+    assert.equal((await env.decideJobReviews(waitingDismiss.id, 'dismissed', 'dismiss-all-events')).length, 2);
+    const dismissedDone = await env.untilJob(waitingDismiss.id, 'succeeded', 20_000);
     assert.equal(eventsAllowed, false, 'dismissing must never require wallet authorization');
     assert.equal(finishingSawNoResearch, true, 'dismissing finishes cleanly without re-searching');
     assert.match(
@@ -1030,23 +977,15 @@ test('unauthorized collection saves show draft findings and proposed records fir
 
     // 2) Approving proposed records grants Events access, then deduplicates against the pre-existing IIW record before writing.
     finishingSawNoResearch = false;
-    const approvedJob = env.workspace.submit(
-      env.owner,
-      'assistant.turn',
+    const waitingApprove = await env.runTurn(
       { text: 'Find AI and Identity conferences and save them.', conversationKey: 'review-first-approve' },
       'review-first-approve-1',
+      'waiting_review',
     );
-    const waitingApprove = await env.untilJob(approvedJob.id, 'waiting_review', 20_000);
     assert.match(waitingApprove.progress?.draftText ?? '', /Open Source AI Summit/);
-    const approveReviews = (await env.workspace.reviews(env.owner)).filter(r => r.jobId === approvedJob.id);
-    assert.equal(approveReviews.length, 2);
     eventsAllowed = true;
-    await env.workspace.decideReviews(
-      env.owner,
-      approveReviews.map(r => ({ reviewId: r.reviewId, verdict: 'approved' as const, data: r.candidate.data })),
-      'approve-all-events',
-    );
-    await env.untilJob(approvedJob.id, 'succeeded', 20_000);
+    assert.equal((await env.decideJobReviews(waitingApprove.id, 'approved', 'approve-all-events')).length, 2);
+    await env.untilJob(waitingApprove.id, 'succeeded', 20_000);
     assert.equal(finishingSawNoResearch, true);
     const storedEvents = (await env.dwn!.execute({ operation: 'query', module: EVENTS, path: 'event' })).records ?? [];
     assert.deepEqual(
@@ -1063,59 +1002,39 @@ test('Quick Capture on nested modules stages parent-selection (2+ parents) and m
   const BELONGINGS = findModule('belongings')!.bundle.definition.module;
   const DEVICES = findModule('devices')!.bundle.definition.module;
   let scenario: 'two_parents' | 'missing_ancestor' = 'two_parents';
-  let belongingsAllowed = false;
-  let devicesAllowed = false;
-  let photoId = '';
+  const belongingsAllowed = false;
+  const devicesAllowed = false;
 
   const env = await createWorkspaceTestEnv({
     prefix: 'qc-nested',
     approveModules: ['belongings', 'devices'],
-    executeBackgroundData: async (_owner, op: BackgroundDataOperation, opts, fallback) => {
-      const mod = 'module' in op ? op.module : undefined;
-      if (mod === BELONGINGS && !belongingsAllowed) {
-        throw new JobWaitError('waiting_permission', 'CAPTURE_MODULE_ACCESS_REQUIRED', 'Allow Belongings.', {
-          permissionRequest: { modules: [BELONGINGS], access: 'read' },
-        });
-      }
-      if (mod === DEVICES && !devicesAllowed) {
-        throw new JobWaitError('waiting_permission', 'CAPTURE_MODULE_ACCESS_REQUIRED', 'Allow Devices.', {
-          permissionRequest: { modules: [DEVICES], access: 'write' },
-        });
-      }
-      const res = (await fallback(op, opts)) as { modules?: string[] };
-      return op.operation === 'status'
-        ? {
-            ...res,
-            modules: res.modules?.filter(
-              uri => (uri !== BELONGINGS || belongingsAllowed) && (uri !== DEVICES || devicesAllowed),
-            ),
-          }
-        : res;
-    },
+    executeBackgroundData: moduleAccessGate({
+      [BELONGINGS]: { allowed: () => belongingsAllowed, access: 'read', label: 'Belongings' },
+      [DEVICES]: { allowed: () => devicesAllowed, access: 'write', label: 'Devices' },
+    }),
     inference: createStubInference({
       model: 'qc-nested-model',
       run: async input => {
         if (input.research === false) {
           return inferenceResult('Saved your Quick Capture item.', { model: 'qc-nested-model', durationMs: 2 });
         }
-        const saveTool = input.tools!.find(t => t.definition.function.name === 'records_save')!;
         if (scenario === 'two_parents') {
-          await saveTool.execute(
-            {
-              module: WATCHLIST_MODULE,
-              path: WATCHLIST_STOCK_PATH,
-              records: [{ symbol: 'MSFT', state: 'watching' }],
-            },
-            { signal: input.signal!, callId: 'qc-stock-1' },
+          await execTool(
+            input,
+            'records_save',
+            { module: WATCHLIST_MODULE, path: WATCHLIST_STOCK_PATH, records: [{ symbol: 'MSFT', state: 'watching' }] },
+            'qc-stock-1',
           );
         } else {
-          await saveTool.execute(
+          await execTool(
+            input,
+            'records_save',
             {
               module: DEVICES,
               path: 'item/device',
               records: [{ kind: 'computer', operatingSystem: 'macOS 15', operatingState: 'active' }],
             },
-            { signal: input.signal!, callId: 'qc-device-1' },
+            'qc-device-1',
           );
         }
         return inferenceResult('Staged Quick Capture for review.', { model: 'qc-nested-model', durationMs: 2 });
@@ -1135,21 +1054,7 @@ test('Quick Capture on nested modules stages parent-selection (2+ parents) and m
   });
 
   try {
-    const uploaded = await env.dwn!.execute({
-      operation: 'write-attachment',
-      operationId: 'qc-photo-1',
-      filename: 'capture.png',
-      mimeType: 'image/png',
-      data: TINY_PNG.toString('base64'),
-    });
-    photoId = uploaded.recordId!;
-    const attachment = {
-      recordId: photoId,
-      filename: 'capture.png',
-      mimeType: 'image/png',
-      size: uploaded.attachmentRef!.size,
-      sha256: uploaded.attachmentRef!.sha256,
-    };
+    const attachment = await seedAttachment(env, 'qc-photo-1', 'capture.png', 'image/png', TINY_PNG);
 
     // Seed 2 existing watchlists so Watchlists has 2+ parent choices.
     const techList = await env.dwn!.execute({
@@ -1171,30 +1076,20 @@ test('Quick Capture on nested modules stages parent-selection (2+ parents) and m
 
     // (a) Photo-only Quick Capture (empty text) with 2+ parents stages parent-selection review (never silently disabled).
     scenario = 'two_parents';
-    const j1 = env.workspace.submit(
-      env.owner,
-      'assistant.turn',
+    const w1 = await env.runTurn(
       { text: '', quickCapture: true, attachments: [attachment], conversationKey: 'qc-nested-parents-conv' },
       'qc-nested-1',
+      'waiting_review',
     );
-    await env.untilJob(j1.id, 'waiting_review', 20_000);
-    const reviews1 = (await env.workspace.reviews(env.owner)).filter(r => r.jobId === j1.id);
+    const reviews1 = await env.decideJobReviews(
+      w1.id,
+      r => ({ reviewId: r.reviewId, verdict: 'approved', data: r.candidate.data, parentContextId: techList.recordId! }),
+      'qc-nested-approve-1',
+    );
     assert.equal(reviews1.length, 1);
     assert.equal(reviews1[0].candidate.requireReview, true, 'Quick Capture preserves requireReview');
     assert.equal(reviews1[0].parentChoices?.length, 2, 'stages both existing watchlists for parent choice');
-    await env.workspace.decideReviews(
-      env.owner,
-      [
-        {
-          reviewId: reviews1[0].reviewId,
-          verdict: 'approved',
-          data: reviews1[0].candidate.data,
-          parentContextId: techList.recordId!,
-        },
-      ],
-      'qc-nested-approve-1',
-    );
-    await env.untilJob(j1.id, 'succeeded', 20_000);
+    await env.untilJob(w1.id, 'succeeded', 20_000);
     const savedStocks = (
       await env.dwn!.execute({
         operation: 'query',
@@ -1210,18 +1105,16 @@ test('Quick Capture on nested modules stages parent-selection (2+ parents) and m
 
     // (b) Quick Capture on nested Devices with missing ancestor (Belongings) access stages review with requiredAccess.
     scenario = 'missing_ancestor';
-    const j2 = env.workspace.submit(
-      env.owner,
-      'assistant.turn',
+    const waiting2 = await env.runTurn(
       { text: '', quickCapture: true, attachments: [attachment], conversationKey: 'qc-nested-access-conv' },
       'qc-nested-2',
+      'waiting_review',
     );
-    const waiting2 = await env.untilJob(j2.id, 'waiting_review', 20_000);
     assert.deepEqual((waiting2.result as { requiredAccess?: Record<string, string> }).requiredAccess, {
       [BELONGINGS]: 'read',
       [DEVICES]: 'write',
     });
-    const reviews2 = (await env.workspace.reviews(env.owner)).filter(r => r.jobId === j2.id);
+    const reviews2 = (await env.workspace.reviews(env.owner)).filter(r => r.jobId === waiting2.id);
     assert.equal(reviews2.length, 1);
     assert.deepEqual(reviews2[0].requiredAccess, { [BELONGINGS]: 'read', [DEVICES]: 'write' });
   } finally {

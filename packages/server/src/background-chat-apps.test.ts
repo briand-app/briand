@@ -1,23 +1,23 @@
 import assert from 'node:assert/strict';
 import test from 'node:test';
-import type { BackgroundDataOperation } from '@briand/shared/background-data';
-import { findModule } from '@briand/shared/module-directory';
 import { BRIAND_PROTOCOL_URI } from '@briand/shared/briand-protocol';
-import { JobWaitError } from './background-job-runner.js';
+import { findModule } from '@briand/shared/module-directory';
 import { requestedAppChange } from './chat/index.js';
 import { buildResumeContext } from './chat/resume.js';
 import { requiresSaveBeforeBuild } from './chat/tools/apps.js';
 import { InferenceError } from './inference.js';
 import { CANONICAL_STOCKS_PROTOCOL_URI } from './test-support/background-dwn-harness.js';
-
-const WATCHLIST_MODULE = CANONICAL_STOCKS_PROTOCOL_URI;
-const WATCHLIST_STOCK_PATH = 'watchlist/stock';
 import {
   createStubInference,
   createWorkspaceTestEnv,
+  execTool,
   generateResult,
   inferenceResult,
+  moduleAccessGate,
 } from './test-support/background-workspace-harness.js';
+
+const WATCHLIST_MODULE = CANONICAL_STOCKS_PROTOCOL_URI;
+const WATCHLIST_STOCK_PATH = 'watchlist/stock';
 
 test('explicit non-prefix saves pass directRequest and app_build falls back to confirmed conversation receipts', async () => {
   const BOOKMARKS_URI = 'https://enbox.id/modules/bookmarks/v1';
@@ -36,16 +36,16 @@ test('explicit non-prefix saves pass directRequest and app_build falls back to c
       run: async input => {
         turn++;
         if (turn === 1) {
-          const saveTool = input.tools!.find(t => t.definition.function.name === 'records_save')!;
-          const controller = new AbortController();
-          const res = await saveTool.execute(
+          const res = await execTool(
+            input,
+            'records_save',
             {
               module: WATCHLIST_MODULE,
               path: WATCHLIST_STOCK_PATH,
               parent: { path: 'watchlist', data: { name: 'Tech' } },
               records: [{ symbol: 'AAPL', state: 'watching' }],
             },
-            { signal: controller.signal, callId: 'save-1' },
+            'save-1',
           );
           return inferenceResult(`Save status: ${JSON.stringify(res.result)}`, {
             model: 'handoff-test',
@@ -53,19 +53,11 @@ test('explicit non-prefix saves pass directRequest and app_build falls back to c
           });
         }
         if (turn === 2) {
-          return inferenceResult('Noted for your bookmarks.', {
-            model: 'handoff-test',
-            durationMs: 2,
-          });
+          return inferenceResult('Noted for your bookmarks.', { model: 'handoff-test', durationMs: 2 });
         }
-        const appTool = input.tools!.find(t => t.definition.function.name === 'app_build')!;
-        const controller = new AbortController();
-        const res = await appTool.execute({}, { signal: controller.signal, callId: 'app-1' });
+        const res = await execTool(input, 'app_build', {}, 'app-1');
         appBuildResults.push(res.result as Record<string, unknown>);
-        return inferenceResult('Building an app from your bookmarks.', {
-          model: 'handoff-test',
-          durationMs: 2,
-        });
+        return inferenceResult('Building an app from your bookmarks.', { model: 'handoff-test', durationMs: 2 });
       },
     }),
   });
@@ -100,33 +92,30 @@ test('explicit non-prefix saves pass directRequest and app_build falls back to c
   };
   try {
     env.workspace.start();
-    const first = env.workspace.submit(
-      env.owner,
-      'assistant.turn',
+    await env.runTurn(
       { text: 'Find AI leaders and add those to my watchlist.', conversationKey: 'handoff-conv-direct' },
       'handoff-1',
+      'succeeded',
+      10_000,
     );
-    await env.untilJob(first.id, 'succeeded', 10_000);
     assert.deepEqual(directFlags, [true]);
 
-    const passiveTurn = env.workspace.submit(
-      env.owner,
-      'assistant.turn',
+    const passiveDone = await env.runTurn(
       { text: 'Great docs at https://example.com', conversationKey: 'handoff-conv-passive' },
       'handoff-2',
+      'succeeded',
+      10_000,
     );
-    const passiveDone = await env.untilJob(passiveTurn.id, 'succeeded', 10_000);
     passiveConversationId =
       typeof passiveDone.progress?.conversation?.id === 'string' ? passiveDone.progress.conversation.id : '';
     assert.ok(passiveConversationId);
 
-    const buildTurn = env.workspace.submit(
-      env.owner,
-      'assistant.turn',
+    const buildTurn = await env.runTurn(
       { text: 'Make one for this', conversationKey: 'handoff-conv-passive' },
       'handoff-3',
+      'succeeded',
+      10_000,
     );
-    await env.untilJob(buildTurn.id, 'succeeded', 10_000);
     assert.equal(appBuildResults.length, 1);
     assert.ok(
       typeof appBuildResults[0].jobId === 'string',
@@ -169,23 +158,19 @@ test('Phase 1 save-to-build handoff: survives approval, duplicates, timeout-with
     [];
   const observedUnrelatedBuild: Array<unknown> = [];
 
+  const reply = (content: string) =>
+    inferenceResult(content, {
+      model: 'phase1-handoff-model',
+      usage: { promptTokens: 5, completionTokens: 5, totalTokens: 10 },
+      durationMs: 2,
+    });
+
   const env = await createWorkspaceTestEnv({
     prefix: 'phase1-handoff',
     approveModules: ['events', 'places', 'bookmarks'],
     inference: createStubInference({
       model: 'phase1-handoff-model',
       run: async input => {
-        const saveTool = input.tools!.find(t => t.definition.function.name === 'records_save')!;
-        const appTool = input.tools!.find(t => t.definition.function.name === 'app_build')!;
-        const readTool = input.tools!.find(t => t.definition.function.name === 'module_records')!;
-        const signal = new AbortController().signal;
-        const reply = (content: string) =>
-          inferenceResult(content, {
-            model: 'phase1-handoff-model',
-            usage: { promptTokens: 5, completionTokens: 5, totalTokens: 10 },
-            durationMs: 2,
-          });
-
         if (input.resumeContext) {
           observedResumes.push({
             research: input.research,
@@ -197,7 +182,9 @@ test('Phase 1 save-to-build handoff: survives approval, duplicates, timeout-with
         }
 
         if (scenario === 'approve' || scenario === 'timeout_no_draft') {
-          await saveTool.execute(
+          await execTool(
+            input,
+            'records_save',
             {
               module: EVENTS,
               path: 'event',
@@ -206,15 +193,13 @@ test('Phase 1 save-to-build handoff: survives approval, duplicates, timeout-with
                 { title: 'New Conf', startsAt: '2027-05-02T10:00:00-07:00', location: 'SF, CA' },
               ],
             },
-            { signal, callId: 's1' },
+            's1',
           );
-          const buildRes = await appTool.execute(
-            {
-              modules: [EVENTS],
-              request: 'Build an interactive event app.',
-              publish: true, // User did NOT request publish; must stay preview-only!
-            },
-            { signal, callId: 'a1' },
+          const buildRes = await execTool(
+            input,
+            'app_build',
+            { modules: [EVENTS], request: 'Build an interactive event app.', publish: true },
+            'a1',
           );
           assert.equal((buildRes.result as { status: string }).status, 'deferred_until_saved');
           if (scenario === 'timeout_no_draft') {
@@ -224,107 +209,88 @@ test('Phase 1 save-to-build handoff: survives approval, duplicates, timeout-with
         }
 
         if (scenario === 'app_before_save') {
-          const buildRes = await appTool.execute(
-            { modules: [EVENTS], request: 'Events app.' },
-            { signal, callId: 'a-first' },
-          );
+          const buildRes = await execTool(input, 'app_build', { modules: [EVENTS], request: 'Events app.' }, 'a-first');
           assert.equal((buildRes.result as { status: string }).status, 'deferred_until_saved');
-          await saveTool.execute(
+          await execTool(
+            input,
+            'records_save',
             {
               module: EVENTS,
               path: 'event',
               records: [{ title: 'Ordered Conf', startsAt: '2027-06-01T09:00:00-07:00', location: 'NYC' }],
             },
-            { signal, callId: 's-second' },
+            's-second',
           );
           return reply('Found Ordered Conf.');
         }
 
         if (scenario === 'dismiss_with_other_saved') {
-          await saveTool.execute(
+          await execTool(
+            input,
+            'records_save',
             {
               module: BOOKMARKS,
               path: 'bookmark',
               records: [{ title: 'Conference Guide', url: 'https://conf.example.com' }],
             },
-            { signal, callId: 's-bm' },
+            's-bm',
           );
-          await saveTool.execute(
+          await execTool(
+            input,
+            'records_save',
             {
               module: EVENTS,
               path: 'event',
               records: [{ title: 'Dismissed Conf', startsAt: '2027-07-01T09:00:00-07:00', location: 'Austin' }],
             },
-            { signal, callId: 's-ev' },
+            's-ev',
           );
-          await appTool.execute({ modules: [EVENTS], request: 'Events app.' }, { signal, callId: 'a-ev' });
+          await execTool(input, 'app_build', { modules: [EVENTS], request: 'Events app.' }, 'a-ev');
           return reply('Proposed bookmark and event.');
         }
 
         if (scenario === 'partial_missing') {
-          await saveTool.execute(
+          await execTool(
+            input,
+            'records_save',
             {
               module: EVENTS,
               path: 'event',
               records: [{ title: 'Partial Conf', startsAt: '2027-08-01T09:00:00-07:00', location: 'Miami' }],
             },
-            { signal, callId: 's-ev2' },
+            's-ev2',
           );
-          await saveTool.execute(
-            {
-              module: PLACES,
-              path: 'place',
-              records: [{ name: 'Miami Venue', category: 'venue' }],
-            },
-            { signal, callId: 's-pl2' },
+          await execTool(
+            input,
+            'records_save',
+            { module: PLACES, path: 'place', records: [{ name: 'Miami Venue', category: 'venue' }] },
+            's-pl2',
           );
-          await appTool.execute(
+          await execTool(
+            input,
+            'app_build',
             { modules: [EVENTS, PLACES], request: 'Events + Places map app.' },
-            { signal, callId: 'a-both' },
+            'a-both',
           );
           return reply('Proposed event and venue.');
         }
 
-        // scenario === 'unrelated_read_wait'
-        await readTool.execute({ module: BOOKMARKS, path: 'bookmark' }, { signal, callId: 'r-unauth' });
-        const buildRes = await appTool.execute(
+        await execTool(input, 'module_records', { module: BOOKMARKS, path: 'bookmark' }, 'r-unauth');
+        const buildRes = await execTool(
+          input,
+          'app_build',
           { modules: [EVENTS], request: 'Events dashboard app.' },
-          { signal, callId: 'a-direct' },
+          'a-direct',
         );
         observedUnrelatedBuild.push(buildRes.result);
         return reply('Started Events app; allow Bookmarks access to read bookmarks.');
       },
     }),
-    executeBackgroundData: async (_owner, op: BackgroundDataOperation, options, fallback) => {
-      const mod = 'module' in op ? op.module : undefined;
-      if (mod === EVENTS && !eventsAllowed) {
-        throw new JobWaitError('waiting_permission', 'CAPTURE_MODULE_ACCESS_REQUIRED', 'Allow Events.', {
-          permissionRequest: { modules: [EVENTS], access: 'write' },
-        });
-      }
-      if (mod === PLACES && !placesAllowed) {
-        throw new JobWaitError('waiting_permission', 'CAPTURE_MODULE_ACCESS_REQUIRED', 'Allow Places.', {
-          permissionRequest: { modules: [PLACES], access: 'write' },
-        });
-      }
-      if (mod === BOOKMARKS && !bookmarksAllowed) {
-        throw new JobWaitError('waiting_permission', 'CAPTURE_MODULE_ACCESS_REQUIRED', 'Allow Bookmarks.', {
-          permissionRequest: { modules: [BOOKMARKS], access: 'read' },
-        });
-      }
-      const res = (await fallback(op, options)) as { modules?: string[] };
-      return op.operation === 'status'
-        ? {
-            ...res,
-            modules: res.modules?.filter(
-              uri =>
-                (uri !== EVENTS || eventsAllowed) &&
-                (uri !== PLACES || placesAllowed) &&
-                (uri !== BOOKMARKS || bookmarksAllowed),
-            ),
-          }
-        : res;
-    },
+    executeBackgroundData: moduleAccessGate({
+      [EVENTS]: { allowed: () => eventsAllowed, access: 'write', label: 'Events' },
+      [PLACES]: { allowed: () => placesAllowed, access: 'write', label: 'Places' },
+      [BOOKMARKS]: { allowed: () => bookmarksAllowed, access: 'read', label: 'Bookmarks' },
+    }),
   });
 
   const capturedBuildInputs = new Map<string, Record<string, unknown>>();
@@ -332,14 +298,9 @@ test('Phase 1 save-to-build handoff: survives approval, duplicates, timeout-with
     (
       (env.ledger as unknown as { db: { prepare: (sql: string) => { all: (...params: unknown[]) => unknown[] } } }).db
         .prepare(
-          "SELECT id, kind, idempotency_key, parent_job_id FROM background_jobs WHERE owner_did = ? AND parent_job_id = ? AND kind IN ('apps.build', 'apps.publish')",
+          "SELECT id, kind, idempotency_key FROM background_jobs WHERE owner_did = ? AND parent_job_id = ? AND kind IN ('apps.build', 'apps.publish')",
         )
-        .all(env.owner, parentJobId) as Array<{
-        id: string;
-        kind: string;
-        idempotency_key: string | null;
-        parent_job_id: string | null;
-      }>
+        .all(env.owner, parentJobId) as Array<{ id: string; kind: string; idempotency_key: string | null }>
     ).map(row => ({
       id: row.id,
       kind: row.kind,
@@ -347,6 +308,22 @@ test('Phase 1 save-to-build handoff: survives approval, duplicates, timeout-with
       input: capturedBuildInputs.get(row.id) ?? {},
       job: env.ledger.get(env.owner, row.id),
     }));
+
+  const submitAndDecide = async (
+    nextScenario: Scenario,
+    text: string,
+    key: string,
+    beforeDecide: () => void,
+    verdict: Parameters<typeof env.decideJobReviews>[1] = 'approved',
+  ) => {
+    scenario = nextScenario;
+    const waiting = await env.runTurn({ text, conversationKey: `phase1-${key}-conv` }, key, 'waiting_review');
+    assert.equal(appJobsForParent(waiting.id).length, 0, `${key}: no build before review decision`);
+    beforeDecide();
+    const reviews = await env.decideJobReviews(waiting.id, verdict, `${key}-dec`);
+    const done = await env.untilJob(waiting.id, 'succeeded', 20_000);
+    return { done, reviews };
+  };
 
   try {
     // Seed 1 pre-existing event so approval yields 1 saved + 1 duplicate.
@@ -363,27 +340,13 @@ test('Phase 1 save-to-build handoff: survives approval, duplicates, timeout-with
       return { result: { ok: true } };
     });
 
-    // 1) Approved (1 saved + 1 duplicate): exactly 1 build, 0 publish, duplicate Pass-2 call suppressed, original intent preserved!
-    scenario = 'approve';
+    // 1) Approved (1 saved + 1 duplicate): 1 build, 0 publish, finishing Pass-2 tools verified, original intent preserved!
     const userPrompt = 'Find conferences, save them, and build an interactive event app.';
-    const j1 = env.workspace.submit(
-      env.owner,
-      'assistant.turn',
-      { text: userPrompt, conversationKey: 'phase1-approve-conv' },
-      'p1-approve',
-    );
-    await env.untilJob(j1.id, 'waiting_review', 20_000);
-    assert.equal(appJobsForParent(j1.id).length, 0, 'no app build before user approves save');
-    const r1 = (await env.workspace.reviews(env.owner)).filter(r => r.jobId === j1.id);
+    const { done: done1, reviews: r1 } = await submitAndDecide('approve', userPrompt, 'p1-approve', () => {
+      eventsAllowed = true;
+    });
     assert.equal(r1.length, 2);
-    eventsAllowed = true;
-    await env.workspace.decideReviews(
-      env.owner,
-      r1.map(r => ({ reviewId: r.reviewId, verdict: 'approved' as const, data: r.candidate.data })),
-      'p1-approve-dec',
-    );
-    const done1 = await env.untilJob(j1.id, 'succeeded', 20_000);
-    const children1 = appJobsForParent(j1.id);
+    const children1 = appJobsForParent(done1.id);
     assert.equal(children1.filter(c => c.kind === 'apps.build').length, 1, 'exactly 1 build queued on save approval');
     assert.equal(
       children1.filter(c => c.kind === 'apps.publish').length,
@@ -393,36 +356,12 @@ test('Phase 1 save-to-build handoff: survives approval, duplicates, timeout-with
     await env.untilJob(children1[0].id, 'succeeded', 20_000);
     assert.equal((capturedBuildInputs.get(children1[0].id) as { publish?: boolean } | undefined)?.publish, false);
     assert.equal(observedResumes[0].research, false);
-    assert.equal(
-      observedResumes[0].lastUserMsg,
-      userPrompt,
-      'original user prompt preserved as last message (policy intent)',
-    );
-    assert.equal(
-      observedResumes[0].toolNames.includes('app_build'),
-      false,
-      'Pass 2 finishing pass omits app_build when build is already queued',
-    );
-    assert.equal(
-      observedResumes[0].toolNames.includes('records_save'),
-      false,
-      'Pass 2 finishing pass omits records_save',
-    );
-    assert.equal(
-      observedResumes[0].toolNames.includes('routine_save'),
-      true,
-      'Pass 2 finishing pass keeps routine_save (deduped via state.routineWrites)',
-    );
-    assert.equal(
-      observedResumes[0].toolNames.includes('routine_delete'),
-      true,
-      'Pass 2 finishing pass keeps routine_delete (deduped via state.routineWrites)',
-    );
-    assert.equal(
-      observedResumes[0].toolNames.includes('routines_list'),
-      true,
-      'Pass 2 finishing pass keeps routines_list',
-    );
+    assert.equal(observedResumes[0].lastUserMsg, userPrompt, 'original user prompt preserved as last message');
+    assert.equal(observedResumes[0].toolNames.includes('app_build'), false, 'Pass 2 omits app_build when build queued');
+    assert.equal(observedResumes[0].toolNames.includes('records_save'), false, 'Pass 2 omits records_save');
+    assert.equal(observedResumes[0].toolNames.includes('routine_save'), true, 'Pass 2 keeps routine_save');
+    assert.equal(observedResumes[0].toolNames.includes('routine_delete'), true, 'Pass 2 keeps routine_delete');
+    assert.equal(observedResumes[0].toolNames.includes('routines_list'), true, 'Pass 2 keeps routines_list');
     assert.equal(
       (done1.result as { assistantMessage: { appBuildJobIds?: string[] } }).assistantMessage.appBuildJobIds?.length,
       1,
@@ -430,128 +369,85 @@ test('Phase 1 save-to-build handoff: survives approval, duplicates, timeout-with
 
     // 2) Crash after submission, then retry: same idempotencyKey returns exact same jobId!
     const existingBuild = children1[0];
-    const existingRequestId = existingBuild.idempotencyKey!.replace(/^apps\.build:/, '');
     const retried = env.workspace.submit(
       env.owner,
       'apps.build',
       capturedBuildInputs.get(existingBuild.id)!,
-      existingRequestId,
+      existingBuild.idempotencyKey!.replace(/^apps\.build:/, ''),
       undefined,
-      j1.id,
+      done1.id,
     );
     assert.equal(retried.id, existingBuild.id, 'crash-retry with deterministic idempotencyKey returns same job ID');
-    assert.equal(appJobsForParent(j1.id).filter(c => c.kind === 'apps.build').length, 1);
+    assert.equal(appJobsForParent(done1.id).filter(c => c.kind === 'apps.build').length, 1);
 
     // 3) Timeout after tool calls (empty draft): still resumes with research:false and queues 1 build!
-    scenario = 'timeout_no_draft';
     eventsAllowed = false;
     observedResumes.length = 0;
-    const j2 = env.workspace.submit(
-      env.owner,
-      'assistant.turn',
-      { text: userPrompt, conversationKey: 'phase1-timeout-conv' },
-      'p1-timeout',
-    );
-    await env.untilJob(j2.id, 'waiting_review', 20_000);
-    const r2 = (await env.workspace.reviews(env.owner)).filter(r => r.jobId === j2.id);
-    eventsAllowed = true;
-    await env.workspace.decideReviews(
-      env.owner,
-      r2.map(r => ({ reviewId: r.reviewId, verdict: 'approved' as const, data: r.candidate.data })),
-      'p1-timeout-dec',
-    );
-    await env.untilJob(j2.id, 'succeeded', 20_000);
+    const { done: done2 } = await submitAndDecide('timeout_no_draft', userPrompt, 'p1-timeout', () => {
+      eventsAllowed = true;
+    });
     assert.equal(observedResumes[0].research, false, 'empty-draft timeout resume still disables research');
-    assert.equal(appJobsForParent(j2.id).filter(c => c.kind === 'apps.build').length, 1);
+    assert.equal(appJobsForParent(done2.id).filter(c => c.kind === 'apps.build').length, 1);
 
     // 4) app_build called BEFORE records_save: deferred until approval, then queued once!
-    scenario = 'app_before_save';
     eventsAllowed = false;
-    const j3 = env.workspace.submit(
-      env.owner,
-      'assistant.turn',
-      { text: 'Find Ordered Conf, save it, and build an app.', conversationKey: 'phase1-order-conv' },
+    const { done: done3 } = await submitAndDecide(
+      'app_before_save',
+      'Find Ordered Conf, save it, and build an app.',
       'p1-order',
+      () => {
+        eventsAllowed = true;
+      },
     );
-    await env.untilJob(j3.id, 'waiting_review', 20_000);
-    assert.equal(appJobsForParent(j3.id).length, 0);
-    const r3 = (await env.workspace.reviews(env.owner)).filter(r => r.jobId === j3.id);
-    eventsAllowed = true;
-    await env.workspace.decideReviews(
-      env.owner,
-      r3.map(r => ({ reviewId: r.reviewId, verdict: 'approved' as const, data: r.candidate.data })),
-      'p1-order-dec',
-    );
-    await env.untilJob(j3.id, 'succeeded', 20_000);
-    assert.equal(appJobsForParent(j3.id).filter(c => c.kind === 'apps.build').length, 1);
+    assert.equal(appJobsForParent(done3.id).filter(c => c.kind === 'apps.build').length, 1);
 
     // 5) Relevant save dismissed even though another collection (Bookmarks) was saved: 0 builds!
-    scenario = 'dismiss_with_other_saved';
     eventsAllowed = false;
     bookmarksAllowed = false;
-    const j4 = env.workspace.submit(
-      env.owner,
-      'assistant.turn',
-      { text: 'Save this bookmark and event, and build an Events app.', conversationKey: 'phase1-dismiss-conv' },
+    const { done: done4 } = await submitAndDecide(
+      'dismiss_with_other_saved',
+      'Save this bookmark and event, and build an Events app.',
       'p1-dismiss',
-    );
-    await env.untilJob(j4.id, 'waiting_review', 20_000);
-    const r4 = (await env.workspace.reviews(env.owner)).filter(r => r.jobId === j4.id);
-    bookmarksAllowed = true;
-    await env.workspace.decideReviews(
-      env.owner,
-      r4.map(r => ({
+      () => {
+        bookmarksAllowed = true;
+      },
+      r => ({
         reviewId: r.reviewId,
         verdict: r.candidate.module === BOOKMARKS ? ('approved' as const) : ('dismissed' as const),
         ...(r.candidate.module === BOOKMARKS ? { data: r.candidate.data } : {}),
-      })),
-      'p1-dismiss-dec',
+      }),
     );
-    await env.untilJob(j4.id, 'succeeded', 20_000);
-    assert.equal(
-      appJobsForParent(j4.id).length,
-      0,
-      'no build when relevant collection (Events) was dismissed even though Bookmarks saved',
-    );
+    assert.equal(appJobsForParent(done4.id).length, 0, 'no build when relevant collection (Events) was dismissed');
 
     // 6) Partial approval (Events approved, Places dismissed when app needs [Events, Places]): 0 builds + explains gap!
-    scenario = 'partial_missing';
     eventsAllowed = false;
     placesAllowed = false;
     observedResumes.length = 0;
-    const j5 = env.workspace.submit(
-      env.owner,
-      'assistant.turn',
-      { text: 'Save the event and venue and build a map app.', conversationKey: 'phase1-partial-conv' },
+    const { done: done5 } = await submitAndDecide(
+      'partial_missing',
+      'Save the event and venue and build a map app.',
       'p1-partial',
-    );
-    await env.untilJob(j5.id, 'waiting_review', 20_000);
-    const r5 = (await env.workspace.reviews(env.owner)).filter(r => r.jobId === j5.id);
-    eventsAllowed = true;
-    await env.workspace.decideReviews(
-      env.owner,
-      r5.map(r => ({
+      () => {
+        eventsAllowed = true;
+      },
+      r => ({
         reviewId: r.reviewId,
         verdict: r.candidate.module === EVENTS ? ('approved' as const) : ('dismissed' as const),
         ...(r.candidate.module === EVENTS ? { data: r.candidate.data } : {}),
-      })),
-      'p1-partial-dec',
+      }),
     );
-    await env.untilJob(j5.id, 'succeeded', 20_000);
-    assert.equal(appJobsForParent(j5.id).length, 0, 'no build when required Places collection was dismissed');
+    assert.equal(appJobsForParent(done5.id).length, 0, 'no build when required Places collection was dismissed');
     assert.match(observedResumes[0].settlement ?? '', /Places/i, 'settlement explains missing collection');
 
     // 7) Unrelated read permission pending does NOT falsely block app_build as "waiting for save"!
     scenario = 'unrelated_read_wait';
     bookmarksAllowed = false;
     eventsAllowed = true;
-    const j6 = env.workspace.submit(
-      env.owner,
-      'assistant.turn',
+    await env.runTurn(
       { text: 'Check my bookmarks and build an Events dashboard app.', conversationKey: 'phase1-readwait-conv' },
       'p1-readwait',
+      'waiting_permission',
     );
-    await env.untilJob(j6.id, 'waiting_permission', 20_000);
     assert.ok(
       typeof (observedUnrelatedBuild[0] as { jobId?: string })?.jobId === 'string',
       'app_build submits cleanly despite unrelated read wait',
@@ -562,6 +458,24 @@ test('Phase 1 save-to-build handoff: survives approval, duplicates, timeout-with
 });
 
 test('app_build queues UI-feature revisions ("Add a pie chart.") and new-app feature requests ("Build a task dashboard and add a progress bar.") immediately without waiting for records_save', async () => {
+  const makeResume = (text: string, hasAppContext: boolean, conversationKey: string) =>
+    buildResumeContext({
+      workspace: { coordinator: { jobs: { get: () => undefined } } } as never,
+      owner: 'did:dht:test',
+      input: { text, conversationKey },
+      state: {
+        resumedFromWait: true,
+        saves: {
+          k1: {
+            input: { source: 'site', sourceId: 's1', text: '' },
+            outcome: { result: { records: [{ status: 'saved' }] } },
+          },
+        },
+      },
+      freshSaved: [{ status: 'saved' }],
+      hasAppContext,
+    });
+
   for (const text of [
     'Add a pie chart.',
     'Add a map view.',
@@ -607,11 +521,7 @@ test('app_build queues UI-feature revisions ("Add a pie chart.") and new-app fea
     'Add a new expense for lunch $15 and update my budget app',
     'Add AAPL to my watchlist and update the dashboard.',
   ]) {
-    assert.equal(
-      requestedAppChange(text, false, false),
-      true,
-      `explicit app target noun with revision verb should match requestedAppChange even with revising=false: ${text}`,
-    );
+    assert.equal(requestedAppChange(text, false, false), true, `explicit app target with revising=false: ${text}`);
   }
   for (const text of [
     'Save these events and add a pie chart.',
@@ -627,11 +537,7 @@ test('app_build queues UI-feature revisions ("Add a pie chart.") and new-app fea
     'Save my lunch $15 expense.',
     'Log my 5k run and update my calendar.',
   ]) {
-    assert.equal(
-      requestedAppChange(text, false, true),
-      false,
-      `non-app turn should not match requestedAppChange: ${text}`,
-    );
+    assert.equal(requestedAppChange(text, false, true), false, `non-app turn should not match: ${text}`);
   }
   // Record-only turns must NOT trigger app rebuild even when prior conversation history has app builds (revising=true).
   for (const text of [
@@ -647,29 +553,9 @@ test('app_build queues UI-feature revisions ("Add a pie chart.") and new-app fea
     'Add a note to this task.',
     'Save these tasks and show me a summary.',
   ]) {
-    assert.equal(
-      requestedAppChange(text, true, true),
-      false,
-      `record-only turn with app history must not request app change: ${text}`,
-    );
-    const resume = buildResumeContext({
-      workspace: { coordinator: { jobs: { get: () => undefined } } } as never,
-      owner: 'did:dht:test',
-      input: { text, conversationKey: 'resume-no-app-01' },
-      state: {
-        resumedFromWait: true,
-        saves: {
-          k1: {
-            input: { source: 'site', sourceId: 's1', text: '' },
-            outcome: { result: { records: [{ status: 'saved' }] } },
-          },
-        },
-      },
-      freshSaved: [{ status: 'saved' }],
-      hasAppContext: true,
-    });
+    assert.equal(requestedAppChange(text, true, true), false, `record-only turn must not request app change: ${text}`);
     assert.doesNotMatch(
-      resume.resumeContext?.settlementSummary ?? '',
+      makeResume(text, true, 'resume-no-app-01').resumeContext?.settlementSummary ?? '',
       /Call app_build now/i,
       `record-only turn must not get app_build resume instruction: ${text}`,
     );
@@ -680,11 +566,7 @@ test('app_build queues UI-feature revisions ("Add a pie chart.") and new-app fea
     'Save these events and add a pie chart.',
     'Update my budget app.',
   ]) {
-    assert.equal(
-      requestedAppChange(text, true, true),
-      true,
-      `UI/app revision with app history must still request app change: ${text}`,
-    );
+    assert.equal(requestedAppChange(text, true, true), true, `UI/app revision must request app change: ${text}`);
   }
   for (const text of [
     'Build a task dashboard and add a progress bar.',
@@ -710,42 +592,14 @@ test('app_build queues UI-feature revisions ("Add a pie chart.") and new-app fea
   }
 
   // Verify buildResumeContext passes hasAppContext revision detection so Pass 2 reminds the model to revise.
-  const resumeWithAppCtx = buildResumeContext({
-    workspace: { coordinator: { jobs: { get: () => undefined } } } as never,
-    owner: 'did:dht:test',
-    input: { text: 'Save these events and add a pie chart.', conversationKey: 'resume-rev-ctx-01' },
-    state: {
-      resumedFromWait: true,
-      saves: {
-        k1: {
-          input: { source: 'site', sourceId: 's1', text: '' },
-          outcome: { result: { records: [{ status: 'saved' }] } },
-        },
-      },
-    },
-    freshSaved: [{ status: 'saved' }],
-    hasAppContext: true,
-  });
+  const resumeWithAppCtx = makeResume('Save these events and add a pie chart.', true, 'resume-rev-ctx-01');
   assert.equal(resumeWithAppCtx.finishing, true);
   assert.match(resumeWithAppCtx.resumeContext?.settlementSummary ?? '', /Call app_build now/i);
-
-  const resumeExplicitTarget = buildResumeContext({
-    workspace: { coordinator: { jobs: { get: () => undefined } } } as never,
-    owner: 'did:dht:test',
-    input: { text: 'Save my lunch $15 expense and update my budget app', conversationKey: 'resume-rev-ctx-02' },
-    state: {
-      resumedFromWait: true,
-      saves: {
-        k1: {
-          input: { source: 'site', sourceId: 's1', text: '' },
-          outcome: { result: { records: [{ status: 'saved' }] } },
-        },
-      },
-    },
-    freshSaved: [{ status: 'saved' }],
-    hasAppContext: false,
-  });
-  assert.match(resumeExplicitTarget.resumeContext?.settlementSummary ?? '', /Call app_build now/i);
+  assert.match(
+    makeResume('Save my lunch $15 expense and update my budget app', false, 'resume-rev-ctx-02').resumeContext
+      ?.settlementSummary ?? '',
+    /Call app_build now/i,
+  );
 
   const EVENTS = findModule('events')!.bundle.definition.module;
   const TASKS = findModule('tasks')!.bundle.definition.module;
@@ -757,12 +611,11 @@ test('app_build queues UI-feature revisions ("Add a pie chart.") and new-app fea
     inference: createStubInference({
       model: 'app-feature-add-model',
       run: async input => {
-        const appTool = input.tools!.find(t => t.definition.function.name === 'app_build')!;
         const args =
           mode === 'revise'
             ? { appId: 'app-existing-1', modules: [EVENTS], request: 'Add a pie chart.' }
             : { modules: [TASKS], request: 'Build a task dashboard with a progress bar.' };
-        const res = await appTool.execute(args, { signal: input.signal!, callId: `build-${mode}` });
+        const res = await execTool(input, 'app_build', args, `build-${mode}`);
         buildResults.push(res.result as Record<string, unknown>);
         return inferenceResult('Queued the app build.', { model: 'app-feature-add-model', durationMs: 2 });
       },
@@ -773,13 +626,12 @@ test('app_build queues UI-feature revisions ("Add a pie chart.") and new-app fea
     env.runner.register('apps.build', async () => ({ result: { ok: true } }));
 
     mode = 'revise';
-    const revTurn = env.workspace.submit(
-      env.owner,
-      'assistant.turn',
+    await env.runTurn(
       { text: 'Add a pie chart.', conversationKey: 'app-feature-rev-conv' },
       'app-feat-rev',
+      'succeeded',
+      15_000,
     );
-    await env.untilJob(revTurn.id, 'succeeded', 15_000);
     assert.equal(
       buildResults[0]?.status,
       'queued',
@@ -787,13 +639,12 @@ test('app_build queues UI-feature revisions ("Add a pie chart.") and new-app fea
     );
 
     mode = 'new_app';
-    const newTurn = env.workspace.submit(
-      env.owner,
-      'assistant.turn',
+    await env.runTurn(
       { text: 'Build a task dashboard and add a progress bar.', conversationKey: 'app-feature-new-conv' },
       'app-feat-new',
+      'succeeded',
+      15_000,
     );
-    await env.untilJob(newTurn.id, 'succeeded', 15_000);
     assert.equal(
       buildResults[1]?.status,
       'queued',

@@ -1,8 +1,17 @@
 import { test, expect, type Page } from '@playwright/test';
 import { mockBrowserData } from './browser-data-mock';
-import { mockBackgroundApi, mockStandardApiRoutes } from './background-api-mock';
+import {
+  TINY_PNG_BASE64,
+  expectNoHorizontalOverflow,
+  makeJob,
+  makeProtocolFixture,
+  makeReview,
+  mockBackgroundApi,
+  mockStandardApiRoutes,
+  openNavigation,
+} from './background-api-mock';
 import { BRIAND_PROTOCOL_URI } from '@briand/shared/briand-protocol';
-const png = 'iVBORw0KGgoAAAANSUhEUgAAAAEAAAABCAQAAAC1HAwCAAAAC0lEQVR42mP8/x8AAwMCAO+jRZkAAAAASUVORK5CYII=';
+const png = TINY_PNG_BASE64;
 async function fixture(page: Page, options: { loseFirstUpload?: boolean; connected?: boolean } = {}) {
   await mockBrowserData(page, { connected: options.connected });
   let allowed = false,
@@ -79,47 +88,10 @@ export const browserAttachments={
   );
   await mockStandardApiRoutes(page, records, {
     requests,
-    onRoute: async ({ route, path, body, json }) => {
+    onRoute: async ({ path, body, json }) => {
       if (path === '/__dwn-test/wallet/connect') {
         allowed ||= body.modules.includes(BRIAND_PROTOCOL_URI);
         await json({ ok: true });
-        return true;
-      }
-      if (path === '/api/inference/memory') {
-        await json({ content: '{"memories":[]}', usage: { promptTokens: 0, completionTokens: 0, totalTokens: 0 } });
-        return true;
-      }
-      if (path === '/api/inference/attachment') {
-        await json({
-          status: 'ready',
-          text: 'The image contains a small shape.',
-          coverage: 'One image was inspected; fine details may be omitted.',
-          model: 'test/media',
-          usage: { promptTokens: 2, completionTokens: 3, totalTokens: 5 },
-        });
-        return true;
-      }
-      if (path === '/api/inference') {
-        const result = {
-          content: 'I reviewed the available attachment context.',
-          model: 'test/model',
-          usage: { promptTokens: 2, completionTokens: 3, totalTokens: 5 },
-          reasoningDetails: [],
-          subagents: [],
-          toolRuns: [],
-          actions: [],
-          generationIds: [],
-          durationMs: 1,
-          finishReason: 'stop',
-        };
-        await route.fulfill({
-          contentType: 'application/x-ndjson',
-          body:
-            JSON.stringify({ type: 'delta', content: result.content }) +
-            '\n' +
-            JSON.stringify({ type: 'done', result }) +
-            '\n',
-        });
         return true;
       }
       return false;
@@ -154,11 +126,6 @@ export const browserAttachments={
 async function enable(page: Page) {
   await page.getByRole('button', { name: 'Enable attachments', exact: true }).click();
   await expect(page.getByRole('button', { name: 'Send message', exact: true })).toBeEnabled();
-}
-async function openNavigation(page: Page) {
-  await page.locator('.app-shell').waitFor();
-  const menu = page.getByRole('button', { name: 'Open navigation', exact: true });
-  if (await menu.isVisible()) await menu.click();
 }
 
 test('sends a file-only message after explicit access and keeps bounded untrusted text with durable refs', async ({
@@ -249,7 +216,7 @@ test('accepts pasted images and dropped files without executing HTML, and submit
   expect(await page.evaluate(() => (window as any).ATTACHMENT_EXECUTED)).toBeUndefined();
   await page.getByRole('button', { name: 'Preview pasted.png', exact: true }).click();
   await expect(page.getByRole('img', { name: 'pasted.png', exact: true })).toBeVisible();
-  await expect.poll(() => page.evaluate(() => document.documentElement.scrollWidth <= window.innerWidth)).toBe(true);
+  await expectNoHorizontalOverflow(page);
   expect(mock.requests.some(item => item.path === '/api/inference/memory')).toBe(false);
   await page.evaluate(() => {
     const original = URL.revokeObjectURL.bind(URL);
@@ -340,21 +307,18 @@ test('ReviewRequest validates 0-byte and 16 MiB file limits before wallet access
   const billUri = 'https://enbox.id/modules/bills/v1';
   const filesUri = 'https://enbox.id/modules/files/v1';
   const nowIso = '2026-12-18T12:00:00.000Z';
-  const makeReview = (id: string, jobId: string, payee: string) => ({
-    id,
-    schemaVersion: 1,
-    reviewId: id,
-    jobId,
-    status: 'pending',
-    reason: 'Attach your bill receipt.',
-    requiredAccess: { [billUri]: 'write' },
-    createdAt: nowIso,
-    updatedAt: nowIso,
-    candidate: {
-      id: `cand-${id}`,
+  const makeBillReview = (id: string, jobId: string, payee: string) =>
+    makeReview({
+      id,
+      reviewId: id,
+      jobId,
       module: billUri,
       path: 'bill',
       operation: 'create',
+      candidateId: `cand-${id}`,
+      reason: 'Attach your bill receipt.',
+      requiredAccess: { [billUri]: 'write' },
+      createdAt: nowIso,
       data: { payee, state: 'due', amount: { amount: '95', currency: 'USD' } },
       fileRequests: [
         { field: 'receipt', label: `${payee} receipt`, accept: ['application/pdf', 'image/png', 'text/plain'] },
@@ -366,37 +330,30 @@ test('ReviewRequest validates 0-byte and 16 MiB file limits before wallet access
         excerpt: 'Attach your bill receipt.',
       },
       confidence: 0.95,
-    },
-  });
+    });
   const reviewList: any[] = [
-    makeReview('rev-file-1', 'job-file-1', 'Solar Co'),
-    makeReview('rev-file-2', 'job-file-2', 'Water Co'),
+    makeBillReview('rev-file-1', 'job-file-1', 'Solar Co'),
+    makeBillReview('rev-file-2', 'job-file-2', 'Water Co'),
   ];
   const reviewJobs = [
-    {
+    makeJob({
       id: 'job-file-1',
       kind: 'capture.records',
       title: 'Save Solar Co bill',
       status: 'waiting_review',
-      stage: 'waiting_review',
-      attempts: 1,
-      maxAttempts: 3,
       createdAt: nowIso,
       updatedAt: nowIso,
       result: { reviewId: 'rev-file-1', reviewIds: ['rev-file-1'], requiredAccess: { [billUri]: 'write' } },
-    },
-    {
+    }),
+    makeJob({
       id: 'job-file-2',
       kind: 'capture.records',
       title: 'Save Water Co bill',
       status: 'waiting_review',
-      stage: 'waiting_review',
-      attempts: 1,
-      maxAttempts: 3,
       createdAt: nowIso,
       updatedAt: nowIso,
       result: { reviewId: 'rev-file-2', reviewIds: ['rev-file-2'], requiredAccess: { [billUri]: 'write' } },
-    },
+    }),
   ];
   const reviewPosts: any[] = [];
   await page.route('**/api/background/jobs*', route => {
@@ -424,33 +381,13 @@ test('ReviewRequest validates 0-byte and 16 MiB file limits before wallet access
     }
     return route.fulfill({ json: { records: [] } });
   });
+  const filesProto = makeProtocolFixture('files', { configured: true, access: 'read' });
+  const billsProto = makeProtocolFixture('bills', { configured: true, access: 'write' });
   await page.route('**/__dwn-test/protocols/**', route => {
     const key = decodeURIComponent(
       new URL(route.request().url()).pathname.slice('/__dwn-test/protocols/'.length),
     ).replace(/\/records$/, '');
-    const mod =
-      key === filesUri
-        ? {
-            id: 'files',
-            protocol: filesUri,
-            definition: { module: filesUri },
-            label: 'Files',
-            installed: true,
-            configured: true,
-            access: 'read',
-            paths: [{ path: 'file', schema: { type: 'object', additionalProperties: true } }],
-          }
-        : {
-            id: 'bills',
-            protocol: billUri,
-            definition: { module: billUri },
-            label: 'Bills',
-            installed: true,
-            configured: true,
-            access: 'write',
-            paths: [{ path: 'bill', schema: { type: 'object', additionalProperties: true } }],
-          };
-    return route.fulfill({ json: { protocol: mod, records: [] } });
+    return route.fulfill({ json: { protocol: key === filesUri ? filesProto : billsProto, records: [] } });
   });
   await page.route('**/api/background/session*', route =>
     route.fulfill({ json: { ready: true, modules: [billUri, filesUri, BRIAND_PROTOCOL_URI] } }),

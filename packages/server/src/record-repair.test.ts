@@ -1,6 +1,7 @@
 import assert from 'node:assert/strict';
 import test from 'node:test';
 import { captureDescriptors, findModule } from '@briand/shared/module-directory';
+import { extractRecordTimestampMs, localOffsetIso, parseTemporalBound } from '@briand/shared/record-temporal';
 import { completeDateTimes, knownTimeZone, wallClockInZone } from './record-repair.js';
 import { validateImportedSchema } from './schema-validation.js';
 
@@ -81,4 +82,30 @@ test('completeDateTimes recurses into anyOf, nested arrays, and local $ref defin
     assert.ok(JSON.stringify(out).includes(want), `${modId}:${path}`);
     assert.equal((await validateImportedSchema(desc.schema!, mod.bundle.schemas, out)).valid, true, `${modId}:${path}`);
   }
+});
+
+test('record-temporal rejects invalid dates, hours, minutes, and offsets in localOffsetIso, parseTemporalBound, and extractRecordTimestampMs', () => {
+  for (const bad of ['2026-02-31T10:00:00', '2026-02-15T25:00:00', '2026-02-15T10:61:00']) {
+    assert.equal(localOffsetIso(bad), bad);
+  }
+  assert.match(localOffsetIso('2026-02-15T10:30:00'), /^2026-02-15T10:30:00[+-]\d{2}:\d{2}$/);
+  for (const x of [
+    '2026-06-01T10:00:00',
+    '2026-02-31T10:00:00Z',
+    '2026-06-01T25:00:00Z',
+    '2026-06-01T10:00:00+25:00',
+  ]) {
+    assert.equal(parseTemporalBound(x, 'start').ok, false, x);
+  }
+  for (const g of ['2026-06-01T10:00:00Z', '2026-06-01T10:00:00-05:00', '2026-06-01']) {
+    assert.equal(parseTemporalBound(g, 'end').ok, true, g);
+  }
+  assert.deepEqual(
+    [
+      extractRecordTimestampMs({ startsAt: '2026-02-31T10:00:00Z' }),
+      extractRecordTimestampMs({ startsAt: '2026-06-01T24:30:00Z' }),
+    ],
+    [undefined, undefined],
+  );
+  assert.equal(extractRecordTimestampMs({ startsAt: '2026-06-01T10:30:00Z' }), Date.parse('2026-06-01T10:30:00Z'));
 });

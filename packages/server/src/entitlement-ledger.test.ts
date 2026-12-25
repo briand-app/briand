@@ -1,7 +1,12 @@
 import { describe, it } from 'node:test';
 import assert from 'node:assert/strict';
+import { randomBytes } from 'node:crypto';
+import { BackgroundWorkspace } from './background-workspace.js';
+import { BriandBlindTokenVerifier, type BlindIssuerJwk, type VerifiedBriandToken } from './blind-token-verifier.js';
+import { CloudCoordinator } from './cloud-coordinator.js';
 import { EntitlementError, EntitlementLedger } from './entitlement-ledger.js';
-import type { VerifiedBriandToken } from './blind-token-verifier.js';
+import { FleetLedger } from './fleet-ledger.js';
+import { createTestAppServer } from './test-support/http-test-harness.js';
 
 function tok(unit: VerifiedBriandToken['unit'], nullifier: string): VerifiedBriandToken {
   return {
@@ -110,6 +115,128 @@ describe('EntitlementLedger', () => {
       ledger.assertLlmAllowed('system:unscoped', 999_999_999);
     } finally {
       ledger.close();
+    }
+  });
+
+  it('reserveLlm admits dust balances (1 micro) once and blocks concurrent overspend', () => {
+    const ledger = new EntitlementLedger({ path: ':memory:', defaultEnforced: true });
+    try {
+      const alice = 'did:dht:dust-alice';
+      ledger.adminAdjustAccount(alice, { llmUsdCents: 3 }); // 30,000 micros
+      const dust = ledger.reserveLlm(alice, 29_999, 25_000);
+      assert.equal(dust.reservedMicros, 1);
+      assert.equal(ledger.reservedLlmMicros(alice), 1);
+      assert.throws(
+        () => ledger.reserveLlm(alice, 29_999, 25_000),
+        (err: unknown) => err instanceof EntitlementError && err.status === 402 && err.code === 'LLM_CREDITS_REQUIRED',
+      );
+      dust.release();
+      assert.equal(ledger.reservedLlmMicros(alice), 0);
+    } finally {
+      ledger.close();
+    }
+  });
+
+  it('BackgroundWorkspace converts EntitlementError in jobs to non-retryable failure and rethrows in data()/apps()', async () => {
+    const fleetLedger = new FleetLedger({ path: ':memory:' });
+    const coordinator = new CloudCoordinator({ fleetLedger, beforeMachineWake: () => {} });
+    const workspace = new BackgroundWorkspace(coordinator);
+    try {
+      workspace.register('memory.propose', async () => {
+        throw new EntitlementError('Quota empty', 402, 'LLM_CREDITS_REQUIRED');
+      });
+      const submitted = workspace.submit('did:dht:alice', 'memory.propose', { test: true }, 'req-ent-1');
+      coordinator.jobRunner.tick();
+      await new Promise(r => setTimeout(r, 40));
+      const failedJob = coordinator.jobs.get('did:dht:alice', submitted.id);
+      assert.equal(failedJob.status, 'failed');
+      assert.equal(failedJob.error?.code, 'LLM_CREDITS_REQUIRED');
+
+      coordinator.executeBackgroundData = async () => {
+        throw new EntitlementError('Account suspended', 403, 'ACCOUNT_SUSPENDED');
+      };
+      await assert.rejects(
+        () => workspace.apps('did:dht:alice'),
+        (err: unknown) => err instanceof EntitlementError && err.status === 403 && err.code === 'ACCOUNT_SUSPENDED',
+      );
+      await assert.rejects(
+        () => workspace.data('did:dht:alice', { operation: 'status' }),
+        (err: unknown) => err instanceof EntitlementError && err.status === 403 && err.code === 'ACCOUNT_SUSPENDED',
+      );
+    } finally {
+      await coordinator.close();
+      fleetLedger.close();
+    }
+  });
+
+  it('POST /api/entitlements/redeem awaits onStateFlush before responding and GET /api/entitlements omits notes', async () => {
+    const pair = await crypto.subtle.generateKey(
+      { name: 'RSA-PSS', modulusLength: 2048, publicExponent: new Uint8Array([1, 0, 1]), hash: 'SHA-384' },
+      true,
+      ['sign', 'verify'],
+    );
+    const pubJwk = (await crypto.subtle.exportKey('jwk', pair.publicKey)) as { n: string; e: string };
+    const kid = 'briand:llm-usd1:2026-Q4';
+    const redeemBefore = new Date(Date.now() + 86_400_000).toISOString();
+    const jwk: BlindIssuerJwk = {
+      kty: 'RSA',
+      n: pubJwk.n,
+      e: pubJwk.e,
+      alg: 'PS384',
+      use: 'sig',
+      kid,
+      aud: 'briand',
+      unit: 'llm-usd1',
+      epoch: '2026-Q4',
+      notAfter: redeemBefore,
+      redeemBefore,
+      active: true,
+    };
+    const msgBytes = randomBytes(64);
+    const sigBuf = await crypto.subtle.sign(
+      { name: 'RSA-PSS', saltLength: 48 },
+      pair.privateKey,
+      new Uint8Array(msgBytes).buffer,
+    );
+    const signedToken = {
+      kid,
+      msg: msgBytes.toString('base64url'),
+      sig: Buffer.from(sigBuf).toString('base64url'),
+    };
+
+    let flushStarted = false;
+    let flushCompleted = false;
+    const entitlementLedger = new EntitlementLedger({ path: ':memory:', defaultEnforced: true });
+    const started = await createTestAppServer({
+      origin: 'https://briand.pages.dev',
+      entitlementLedger,
+      blindTokenVerifier: new BriandBlindTokenVerifier({ staticKeys: [jwk] }),
+      onStateFlush: async () => {
+        flushStarted = true;
+        await new Promise(resolve => setTimeout(resolve, 35));
+        flushCompleted = true;
+      },
+    });
+    try {
+      const browser = started.browser({ mode: 'bearer' });
+      await browser.login();
+      const { ownerDid } = await browser.getAccount();
+
+      const redeemRes = await browser.request('/api/entitlements/redeem', { blindTokens: [signedToken] });
+      assert.equal(redeemRes.status, 200);
+      assert.equal(flushStarted, true);
+      assert.equal(flushCompleted, true, 'onStateFlush must finish before /api/entitlements/redeem responds');
+      const redeemBody = (await redeemRes.json()) as { redeemed: { addedLlmMicros: number } };
+      assert.equal(redeemBody.redeemed.addedLlmMicros, 1_000_000);
+
+      // GET /api/entitlements must omit internal operator notes
+      entitlementLedger.adminAdjustAccount(ownerDid, { llmUsdCents: 100, notes: 'OPERATOR_ONLY_NOTE' });
+      const entRes = await browser.request('/api/entitlements');
+      assert.equal(entRes.status, 200);
+      assert.equal('notes' in ((await entRes.json()) as Record<string, unknown>), false);
+    } finally {
+      await started.close();
+      entitlementLedger.close();
     }
   });
 });

@@ -14,13 +14,19 @@ import { MemoryMcpServer } from './mcp/server/index.js';
 import { validateAppBuild } from './microapps/index.js';
 import { InMemoryMcpStore } from './test-support/in-memory-mcp-store.js';
 import {
+  createDeferred,
   createMicroAppTestEnv,
   createMockR2Publisher,
+  makeStubPublisher,
+  makeVerifiedSummary,
   minimalAppSource,
   parsePlanningPayload,
   reply,
+  sha256Hex,
+  simplePlanJson,
   testInferenceModels,
   until,
+  waitUntil,
 } from './test-support/microapp-test-harness.js';
 import { OAuthIssuer } from './wallet-oauth/oidc-issuer.js';
 
@@ -33,9 +39,9 @@ test('the agent builds and publishes from schemas, keeps private values out of a
       return fallback(op, opts?.assertActive);
     },
   });
-  const STOCKS_PROTOCOL_URI = env.f.stockBundle.definition.module;
-  const TASKS_PROTOCOL_URI = findModule('tasks')!.bundle.definition.module;
-  const combinedModules = [TASKS_PROTOCOL_URI, STOCKS_PROTOCOL_URI];
+  const STOCKS = env.f.stockBundle.definition.module;
+  const TASKS = findModule('tasks')!.bundle.definition.module;
+  const combinedModules = [TASKS, STOCKS];
   const reviewRequest = 'I want to review tasks alongside the stocks I follow. Ask which task view to use.';
   const taskWorkflow = (edit: boolean) => ({
     outcome: 'Prioritize tasks for a research session and review watchlisted stocks.',
@@ -44,109 +50,91 @@ test('the agent builds and publishes from schemas, keeps private values out of a
         description: edit
           ? 'Order tasks by priority and mark the next task done.'
           : 'Order tasks by priority and focus on open work.',
-        uses: [{ module: TASKS_PROTOCOL_URI, path: 'task', operation: edit ? 'update' : 'read' }],
+        uses: [{ module: TASKS, path: 'task', operation: edit ? 'update' : 'read' }],
       },
       {
         description: 'Choose a watchlist and review its stocks for this session.',
         uses: [
-          { module: STOCKS_PROTOCOL_URI, path: 'watchlist', operation: 'read' },
-          { module: STOCKS_PROTOCOL_URI, path: 'watchlist/stock', operation: 'read' },
+          { module: STOCKS, path: 'watchlist', operation: 'read' },
+          { module: STOCKS, path: 'watchlist/stock', operation: 'read' },
         ],
       },
     ],
   });
 
-  let published = 0,
-    probes = 0,
-    omittedWriteRepairs = 0;
+  let [probes, omittedWriteRepairs] = [0, 0];
   const sources = new AppDataSources({
     secret: 'app-source-service-test-key-minimum-32-bytes',
     dnsLookup: async () => [{ address: '93.184.216.34', family: 4 }],
-    transport: async () => {
-      probes++;
-      return { body: '{"items":[{"title":"Public release"}]}', contentType: 'application/json' };
-    },
+    transport: async () => (
+      (probes += 1), { body: '{"items":[{"title":"Public release"}]}', contentType: 'application/json' }
+    ),
   });
   const inference: InferenceProvider = {
     model: 'test-app-builder',
     run: async input => {
       assert.equal(input.execution, 'app-planning');
-      assert.ok(
-        input.messages.length >= 2,
-        'Module specifications must be separated from the final user intent message.',
-      );
-      assert.equal(
-        JSON.parse(input.messages.at(-1)!.content).modules,
-        undefined,
-        'Final intent message must not embed module definitions.',
-      );
+      assert.ok(input.messages.length >= 2);
+      assert.equal(JSON.parse(input.messages.at(-1)!.content).modules, undefined);
       const payload = parsePlanningPayload(input.messages);
       assert.equal(JSON.stringify(payload).includes('PRIVATE_RECORD_CANARY'), false);
       if (payload.modules.length === 2) {
         assert.deepEqual(
-          payload.modules.map((item: { module: string }) => item.module),
+          payload.modules.map((m: { module: string }) => m.module),
           combinedModules,
         );
-        assert.ok(
-          input.messages[0].content.length <= 32_000,
-          'The real app planner must accept multiple canonical schemas together.',
-        );
-        assert.ok(
-          payload.modules.every((item: { agentGuidance?: string }) => Boolean(item.agentGuidance)),
-          'Selected catalog modules include bounded agentGuidance.',
-        );
+        assert.ok(input.messages[0].content.length <= 32_000);
+        assert.ok(payload.modules.every((m: { agentGuidance?: string }) => Boolean(m.agentGuidance)));
         assert.ok(
           payload.request === reviewRequest ||
             payload.request === '' ||
             payload.request === validateAppBuild({ modules: combinedModules, appId: 'app-existing123' }).request,
         );
       }
-      if (payload.request === reviewRequest && !payload.clarifications.length)
+      if (payload.request === reviewRequest && !payload.clarifications.length) {
         return reply(JSON.stringify({ question: 'Should this task app use a board or a chronological list?' }));
-      if (payload.modules[0].module === STOCKS_PROTOCOL_URI) {
-        assert.equal(
-          payload.modules[0].mayRequestWrite,
-          false,
-          'The read-only connector can only plan read interactions.',
-        );
+      }
+      if (payload.modules[0].module === STOCKS) {
+        assert.equal(payload.modules[0].mayRequestWrite, false);
         const probe = input.tools?.find(tool => tool.definition.function.name === 'public_source_probe');
         assert.ok(probe);
-        const result = await probe.execute(
+        const res = await probe.execute(
           { url: 'https://data.example.com/releases', format: 'json' },
           { signal: input.signal!, callId: 'probe' },
         );
-        assert.equal((result.result as any).ok, true);
+        assert.equal((res.result as any).ok, true);
       }
-      if (payload.previousApp || payload.request === reviewRequest)
+      if (payload.previousApp || payload.request === reviewRequest) {
         assert.deepEqual(
-          payload.modules.map((item: { mayRequestWrite: boolean }) => item.mayRequestWrite),
+          payload.modules.map((m: { mayRequestWrite: boolean }) => m.mayRequestWrite),
           [false, false],
-          'Explicit read-only requests and later revisions constrain writes.',
         );
-      if (payload.request === '' && !payload.previousApp)
+      }
+      if (payload.request === '' && !payload.previousApp) {
         assert.deepEqual(
-          payload.modules.map((item: { mayRequestWrite: boolean }) => item.mayRequestWrite),
+          payload.modules.map((m: { mayRequestWrite: boolean }) => m.mayRequestWrite),
           [true, true],
         );
+      }
       const workflow =
-        payload.modules[0].module === TASKS_PROTOCOL_URI
+        payload.modules[0].module === TASKS
           ? taskWorkflow(!payload.request && payload.modules[0].mayRequestWrite)
           : {
               outcome: 'Pick a stock for further research.',
               interactions: [
                 {
                   description: 'Review the stocks in each watchlist alongside a verified release feed.',
-                  uses: [{ module: STOCKS_PROTOCOL_URI, path: 'watchlist/stock', operation: 'read' }],
+                  uses: [{ module: STOCKS, path: 'watchlist/stock', operation: 'read' }],
                 },
               ],
             };
       return reply(
         JSON.stringify({
-          name: payload.modules[0].module === TASKS_PROTOCOL_URI ? 'Task board' : 'Watchlist',
+          name: payload.modules[0].module === TASKS ? 'Task board' : 'Watchlist',
           description: 'A personal research workspace.',
           workflow,
           dataSources:
-            payload.modules[0].module === STOCKS_PROTOCOL_URI
+            payload.modules[0].module === STOCKS
               ? [{ id: 'releases', label: 'Public releases', url: 'https://data.example.com/releases', format: 'json' }]
               : [],
         }),
@@ -156,13 +144,13 @@ test('the agent builds and publishes from schemas, keeps private values out of a
       assert.equal(input.purpose, 'app-code');
       assert.equal(input.prompt.includes('PRIVATE_RECORD_CANARY'), false);
       const payload = JSON.parse(input.prompt);
-      assert.equal(payload.manifest.services, undefined, 'Source capability tokens are not sent to the model');
+      assert.equal(payload.manifest.services, undefined);
       const combined = payload.manifest.bindings.length === 2;
       if (!combined) assert.deepEqual(payload.manifest.bindings[0].permissions, ['read']);
       if (combined) {
-        assert.match(input.system, /beautiful/i, 'Design guidance belongs in the root generation prompt.');
+        assert.match(input.system, /beautiful/i);
         assert.deepEqual(
-          payload.modules.map((item: { uri: string }) => item.uri),
+          payload.modules.map((m: { uri: string }) => m.uri),
           combinedModules,
         );
         assert.ok(
@@ -171,28 +159,19 @@ test('the agent builds and publishes from schemas, keeps private values out of a
             payload.request === validateAppBuild({ modules: combinedModules, appId: 'app-existing123' }).request,
         );
         const edit = !payload.request;
+        assert.deepEqual(payload.workflow, taskWorkflow(edit));
         assert.deepEqual(
-          payload.workflow,
-          taskWorkflow(edit),
-          'Every repair and generation receives the validated interactions.',
-        );
-        assert.deepEqual(
-          payload.manifest.bindings.map((binding: { permissions: string[] }) => binding.permissions),
+          payload.manifest.bindings.map((b: { permissions: string[] }) => b.permissions),
           [edit ? ['read', 'write'] : ['read'], ['read']],
         );
+        assert.equal(payload.manifest.workflow, undefined);
         assert.equal(
-          payload.manifest.workflow,
-          undefined,
-          'The private workflow does not enter the portable manifest.',
-        );
-        assert.equal(
-          payload.manifest.bindings.some((binding: Record<string, unknown>) => 'schemaSnapshot' in binding),
+          payload.manifest.bindings.some((b: Record<string, unknown>) => 'schemaSnapshot' in b),
           false,
-          'Internal schema snapshots must never bloat generation prompts.',
         );
       }
-      const module = payload.manifest.bindings[0].module;
-      const path = module === TASKS_PROTOCOL_URI ? 'task' : 'watchlist';
+      const mod = payload.manifest.bindings[0].module;
+      const path = mod === TASKS ? 'task' : 'watchlist';
       const hasFeed = payload.manifest.dataSources.length > 0;
       const canComplete = payload.manifest.bindings[0].permissions.includes('write');
       if (canComplete && payload.repairDiagnostics) {
@@ -203,33 +182,27 @@ test('the agent builds and publishes from schemas, keeps private values out of a
         assert.equal(payload.previousSource, undefined);
         omittedWriteRepairs++;
       }
-      // The first mock generation forgets the action entirely. Its repair uses
-      // a component that receives its binding via props.
       const completeAction =
-        canComplete && payload.repairDiagnostics ? `<Complete moduleUri={'${module}'} path={'task'} item={r}/>` : '';
+        canComplete && payload.repairDiagnostics ? `<Complete moduleUri={'${mod}'} path={'task'} item={r}/>` : '';
       const completeComponent = completeAction
         ? `function Complete({moduleUri,path,item}:{moduleUri:string,path:string,item:AppRecord}){const app=useFeature(AppStore);return <button onClick={()=>void app.collection(moduleUri,path).patch.run({id:item.record.id,patch:{state:'done'}})}>Mark done</button>}`
         : '';
       const view =
-        module === TASKS_PROTOCOL_URI
+        mod === TASKS
           ? `<div style={{display:'grid',gridTemplateColumns:'repeat(4,1fr)',gap:12}}>{['todo','in-progress','done','cancelled'].map(status=><section key={status}><h2>{status}</h2>{records.filter(r=>r.value.state===status).map(r=><article key={r.record.id}>{String(r.value.title)}${completeAction}</article>)}</section>)}</div>`
           : `<div>{records.map(r=><section key={r.record.id}><h2>{String(r.value.name)}</h2><Stocks context={r.record.contextId}/></section>)}</div>`;
       const listItems =
-        module === STOCKS_PROTOCOL_URI
-          ? `function Stocks({context}:{context:string}){const app=useFeature(AppStore);const{records}=useStore(app.collection('${module}','watchlist/stock').within(context));return <ul>{records.map(r=><li key={r.record.id}>{String(r.value.symbol)}</li>)}</ul>}`
+        mod === STOCKS
+          ? `function Stocks({context}:{context:string}){const app=useFeature(AppStore);const{records}=useStore(app.collection('${mod}','watchlist/stock').within(context));return <ul>{records.map(r=><li key={r.record.id}>{String(r.value.symbol)}</li>)}</ul>}`
           : '';
       const watchlists = combined
-        ? `function SavedWatchlists(){const app=useFeature(AppStore);const {records}=useStore(app.collection('${STOCKS_PROTOCOL_URI}','watchlist'));return <aside><h2>Watchlists</h2>{records.map(r=><p key={r.record.id}>{String(r.value.name)}</p>)}</aside>}`
+        ? `function SavedWatchlists(){const app=useFeature(AppStore);const {records}=useStore(app.collection('${STOCKS}','watchlist'));return <aside><h2>Watchlists</h2>{records.map(r=><p key={r.record.id}>{String(r.value.name)}</p>)}</aside>}`
         : '';
-      const tsx = `import React from 'react';import{useEnboxConnection,useFeature,useStore}from'@enbox/react';import{AppStore${canComplete ? ',type AppRecord' : ''}${hasFeed ? ',useDataSource' : ''}}from'./runtime';${completeComponent}${listItems}${watchlists}export default function App(){const conn=useEnboxConnection();const app=useFeature(AppStore);const{records,status,error}=useStore(app.collection('${module}','${path}'));${hasFeed ? "const feed=useDataSource<{items:Array<{title:string}>}>('releases');" : ''}return <main><h1>${module === TASKS_PROTOCOL_URI ? 'Task board' : 'Watchlist'}</h1>{!conn.isConnected?<button onClick={()=>void conn.connect()}>Connect</button>:null}{status==='loading'?<p>Loading</p>:null}{error?<p>{error.message}</p>:null}${view}${combined ? '<SavedWatchlists/>' : ''}${hasFeed ? '<aside><h2>Public releases</h2>{feed.error?<p>{feed.error}</p>:null}{feed.data?.items.map((item,i)=><p key={i}>{item.title}</p>)}</aside>' : ''}</main>}`;
-      return {
-        content: JSON.stringify({ tsx, css: 'body{font-family:system-ui}main{padding:24px}' }),
-        reasoningDetails: [],
-        usage: { promptTokens: 5, completionTokens: 5, totalTokens: 10 },
-        finishReason: 'stop',
-      };
+      const tsx = `import React from 'react';import{useEnboxConnection,useFeature,useStore}from'@enbox/react';import{AppStore${canComplete ? ',type AppRecord' : ''}${hasFeed ? ',useDataSource' : ''}}from'./runtime';${completeComponent}${listItems}${watchlists}export default function App(){const conn=useEnboxConnection();const app=useFeature(AppStore);const{records,status,error}=useStore(app.collection('${mod}','${path}'));${hasFeed ? "const feed=useDataSource<{items:Array<{title:string}>}>('releases');" : ''}return <main><h1>${mod === TASKS ? 'Task board' : 'Watchlist'}</h1>{!conn.isConnected?<button onClick={()=>void conn.connect()}>Connect</button>:null}{status==='loading'?<p>Loading</p>:null}{error?<p>{error.message}</p>:null}${view}${combined ? '<SavedWatchlists/>' : ''}${hasFeed ? '<aside><h2>Public releases</h2>{feed.error?<p>{feed.error}</p>:null}{feed.data?.items.map((item,i)=><p key={i}>{item.title}</p>)}</aside>' : ''}</main>}`;
+      return reply(JSON.stringify({ tsx, css: 'body{font-family:system-ui}main{padding:24px}' }));
     },
   };
+
   const issuer = new OAuthIssuer({ masterKey: 'test-app-connector-account-key-at-least-32-bytes' });
   const grants = issuer.connectController;
   const owner = env.owner;
@@ -242,29 +215,21 @@ test('the agent builds and publishes from schemas, keeps private values out of a
       allowedMemoryScopes: ['*'],
       grantedScopes: ['memory:read', 'memory:propose', 'module:read', 'module:prepare', 'apps:manage', 'apps:publish'],
     });
-  const creator = await enroll('app-creator'),
-    sibling = await enroll('another-client');
-  let publishNow!: () => void;
-  const firstPublication = new Promise<void>(resolve => {
-    publishNow = resolve;
+  const [creator, sibling] = [await enroll('app-creator'), await enroll('another-client')];
+  const firstPublication = createDeferred();
+  const publisher = makeStubPublisher({
+    url: a => `https://${a.appId}.apps.example`,
+    deploymentId: (_a, n) => `deployment-${n}`,
+    onPublish: async () => {
+      await firstPublication.promise;
+    },
   });
   const workspace = env.createWorkspace({
     connectorAccess: grants,
     inference,
     dataSources: sources,
     dataSourceUrl: 'https://api.example.com/api/app-data',
-    publisher: {
-      configured: true,
-      publish: async (_owner, artifact) => {
-        await firstPublication;
-        published++;
-        return {
-          url: `https://${artifact.appId}.apps.example`,
-          deploymentId: `deployment-${published}`,
-          publishedAt: new Date().toISOString(),
-        };
-      },
-    },
+    publisher,
   });
   await issuer.getIssuerKeys();
   const connector = (entry: typeof creator) =>
@@ -275,12 +240,12 @@ test('the agent builds and publishes from schemas, keeps private values out of a
       store: new InMemoryMcpStore(),
       siteOrigin: 'https://briand.example',
     });
-  const mcp = connector(creator),
-    other = connector(sibling);
+  const [mcp, other] = [connector(creator), connector(sibling)];
+
   try {
     const list = await env.dwn.execute({
       operation: 'commit',
-      module: STOCKS_PROTOCOL_URI,
+      module: STOCKS,
       path: 'watchlist',
       operationId: 'private-list',
       data: { name: 'My research' },
@@ -288,7 +253,7 @@ test('the agent builds and publishes from schemas, keeps private values out of a
     assert.ok(list.recordId);
     await env.dwn.execute({
       operation: 'commit',
-      module: STOCKS_PROTOCOL_URI,
+      module: STOCKS,
       path: 'watchlist/stock',
       parentContextId: list.recordId,
       operationId: 'private-input',
@@ -297,29 +262,25 @@ test('the agent builds and publishes from schemas, keeps private values out of a
     workspace.start();
     const request = {
       request: 'Create and publish a table of my watchlist and a public release feed.',
-      modules: [STOCKS_PROTOCOL_URI],
+      modules: [STOCKS],
       publish: true,
       idempotencyKey: 'build-watchlist',
     };
     await assert.rejects(
       () =>
-        mcp.callTool('app_build', {
-          ...request,
-          context: { module: STOCKS_PROTOCOL_URI, messageId: 'other-conversation-message' },
-        }),
+        mcp.callTool('app_build', { ...request, context: { module: STOCKS, messageId: 'other-conversation-message' } }),
       (err: unknown) => (err as { code?: string }).code === 'INVALID_ARGUMENTS',
-      'A connector cannot inject a private site conversation context into app_build.',
     );
     const submitted = await mcp.callTool('app_build', request);
     const build = env.ledger.get(owner, String(submitted.jobId));
-    assert.equal(build.appContext, undefined, 'A connector cannot attach its work to a private site conversation.');
+    assert.equal(build.appContext, undefined);
     await until(env.ledger, owner, build.id, 'waiting_permission');
     assert.deepEqual((env.ledger.get(owner, build.id).result as any).permissionRequest, {
-      modules: [STOCKS_PROTOCOL_URI],
+      modules: [STOCKS],
       access: 'read',
       connectorName: creator.displayName,
     });
-    await workspace.authorizeJob(owner, build.id, [STOCKS_PROTOCOL_URI], 'read');
+    await workspace.authorizeJob(owner, build.id, [STOCKS], 'read');
     await until(env.ledger, owner, build.id, 'succeeded');
     const app = (env.ledger.get(owner, build.id).result as any).app;
     const publication = env.ledger.list(owner).find(job => job.kind === 'apps.publish')!;
@@ -329,7 +290,8 @@ test('the agent builds and publishes from schemas, keeps private values out of a
     assert.ok(['queued', 'running'].includes(String(queued.status)));
     assert.equal(new URL(String(queued.previewUrl)).searchParams.get('app'), app.appId);
     assert.equal(queued.publishedUrl, undefined);
-    publishNow();
+
+    firstPublication.resolve();
     await until(env.ledger, owner, publication.id, 'succeeded');
     const originResult = env.ledger.get(owner, build.id);
     assert.equal(originResult.publicationJob?.id, publication.id);
@@ -339,40 +301,38 @@ test('the agent builds and publishes from schemas, keeps private values out of a
       (originResult.publicationJob?.result as { publication: { url: string } }).publication.url,
       `https://${app.appId}.apps.example`,
     );
-    assert.equal(published, 1);
+    assert.equal(publisher.calls, 1);
     assert.ok(probes >= 1);
+
     const publishedStatus = await mcp.callTool('job_status', { jobId: build.id });
     assert.equal(publishedStatus.status, 'succeeded');
     assert.equal(publishedStatus.publishedUrl, `https://${app.appId}.apps.example`);
     assert.equal(JSON.stringify(publishedStatus).includes('sourceToken'), false);
-    const pubTraces = await workspace.capture.records(owner, APPS_PROTOCOL_URI, 'trace');
-    const pubTrace = pubTraces.find(row => row.data.traceId === publication.id)?.data;
-    assert.equal(pubTrace?.kind, 'apps.publish');
-    assert.equal(pubTrace?.status, 'completed');
-    assert.equal(pubTrace?.url, `https://${app.appId}.apps.example`);
-    assert.equal(pubTrace?.appId, app.appId);
+    const pubTrace = (await workspace.capture.records(owner, APPS_PROTOCOL_URI, 'trace')).find(
+      r => r.data.traceId === publication.id,
+    )?.data;
+    assert.deepEqual(
+      [pubTrace?.kind, pubTrace?.status, pubTrace?.url, pubTrace?.appId],
+      ['apps.publish', 'completed', `https://${app.appId}.apps.example`, app.appId],
+    );
     assert.equal((await mcp.callTool('app_build', request)).jobId, build.id);
     assert.equal((await mcp.callTool('app_list', {})).apps instanceof Array, true);
     assert.deepEqual((await other.callTool('app_list', {})).apps, []);
-    await assert.rejects(other.callTool('job_status', { jobId: build.id }), /not found|not authorized/);
-    await assert.rejects(
-      other.callTool('app_publish', {
-        appId: app.appId,
-        versionId: app.currentVersion,
-        idempotencyKey: 'sibling-publish',
-      }),
-      /not found|not authorized/,
-    );
-    await assert.rejects(
-      other.callTool('app_build', { ...request, appId: app.appId, idempotencyKey: 'sibling-revise' }),
-      /not found|not authorized/,
-    );
+    for (const call of [
+      () => other.callTool('job_status', { jobId: build.id }),
+      () =>
+        other.callTool('app_publish', {
+          appId: app.appId,
+          versionId: app.currentVersion,
+          idempotencyKey: 'sibling-publish',
+        }),
+      () => other.callTool('app_build', { ...request, appId: app.appId, idempotencyKey: 'sibling-revise' }),
+    ]) {
+      await assert.rejects(call, /not found|not authorized/);
+    }
     await enroll(creator.clientId);
-    assert.deepEqual(
-      (await mcp.callTool('app_list', {})).apps,
-      [],
-      'A new registration cannot take over apps created by an earlier generation.',
-    );
+    assert.deepEqual((await mcp.callTool('app_list', {})).apps, []);
+
     const artifact = await env.artifacts!.read(app.appId, app.currentVersion);
     assert.equal(
       artifact.files.some(file => Buffer.from(file.data, 'base64').includes(Buffer.from('PRIVATE_RECORD_CANARY'))),
@@ -381,12 +341,12 @@ test('the agent builds and publishes from schemas, keeps private values out of a
     const versions = await workspace.microapps.versions(owner, app.appId);
     assert.equal(versions.length, 1);
     const exported = await workspace.microapps.exportAppSourceZip(owner, app.appId, versions[0]!.versionId);
-    assert.ok(exported);
-    assert.equal(exported.filename, `${app.appId}-${versions[0]!.versionId}.zip`);
-    assert.equal(exported.zip.readUInt32LE(0), 0x04034b50);
+    assert.equal(exported?.filename, `${app.appId}-${versions[0]!.versionId}.zip`);
+    assert.equal(exported?.zip.readUInt32LE(0), 0x04034b50);
     assert.equal(await workspace.microapps.exportAppSourceZip(owner, app.appId, `v-${'0'.repeat(40)}`), undefined);
     assert.equal((await workspace.apps(owner)).apps[0].status, 'published');
-    const context = { module: TASKS_PROTOCOL_URI, messageId: 'saved-task-message' };
+
+    const context = { module: TASKS, messageId: 'saved-task-message' };
     const tasks = workspace.submit(
       owner,
       'apps.build',
@@ -420,6 +380,7 @@ test('the agent builds and publishes from schemas, keeps private values out of a
     await until(env.ledger, owner, manual.id, 'succeeded');
     assert.equal(env.ledger.get(owner, tasks.id).publicationJob?.id, manual.id);
     assert.equal((await workspace.apps(owner)).apps.length, 2);
+
     const revision = workspace.submit(
       owner,
       'apps.build',
@@ -433,17 +394,13 @@ test('the agent builds and publishes from schemas, keeps private values out of a
       app: { status: string; manifest: { bindings: Array<{ module: string }> } };
     };
     assert.equal(preview.app.status, 'preview');
-    assert.equal(
-      omittedWriteRepairs,
-      1,
-      'A board that omitted the planned mutation was repaired before receiving a write binding.',
-    );
+    assert.equal(omittedWriteRepairs, 1);
     assert.deepEqual(
-      preview.app.manifest.bindings.map(binding => binding.module),
+      preview.app.manifest.bindings.map(b => b.module),
       combinedModules,
     );
   } finally {
-    publishNow();
+    firstPublication.resolve();
     issuer.close();
     await env.cleanup();
   }
@@ -462,8 +419,8 @@ test('an app asks once before sharing any record field with an external service 
     dnsLookup: async () => [{ address: '93.184.216.34', family: 4 }],
     transport: async () => ({ body: '{"price":"1.00"}', contentType: 'application/json' }),
   });
-  let plans = 0,
-    withReason = true;
+  let plans = 0;
+  let withReason = true;
   const quote = {
     id: 'quotes',
     label: 'Quotes',
@@ -478,40 +435,29 @@ test('an app asks once before sharing any record field with an external service 
     format: 'json',
     parameters: { reason: { module: STOCKS, path: 'watchlist/stock', field: 'reason', sample: 'Earnings' } },
   };
-  const inference: InferenceProvider = {
-    model: 'test-app-builder',
-    run: async () => {
-      plans++;
-      return reply(
-        JSON.stringify({
-          name: 'Watchlist prices',
-          description: 'Prices for the stocks I follow.',
-          dataSources: withReason ? [quote, notes] : [quote],
-          workflow: {
-            outcome: 'See the price of each stock I follow.',
-            interactions: [
-              {
-                description: 'List each stock with its latest quote.',
-                uses: [{ module: STOCKS, path: 'watchlist/stock', operation: 'read' }],
-              },
-            ],
-          },
-        }),
-      );
-    },
-    generate: async () => {
-      throw Object.assign(new Error('Generation is outside this test.'), { code: 'TEST_STOP' });
-    },
-  };
   const workspace = env.createWorkspace({
-    inference,
+    inference: {
+      model: 'test-app-builder',
+      run: async () => {
+        plans++;
+        return reply(
+          simplePlanJson({
+            name: 'Watchlist prices',
+            dataSources: withReason ? [quote, notes] : [quote],
+            uses: [{ module: STOCKS, path: 'watchlist/stock', operation: 'read' }],
+          }),
+        );
+      },
+      generate: async () => {
+        throw Object.assign(new Error('Generation is outside this test.'), { code: 'TEST_STOP' });
+      },
+    },
     dataSources: sources,
     dataSourceUrl: 'https://api.example.com/api/app-data',
   });
-  const stages = (id: string) => env.ledger.events(owner, 0, id).map(event => event.stage);
+  const stages = (id: string) => env.ledger.events(owner, 0, id).map(e => e.stage);
   try {
     workspace.start();
-    // Every record field sent to an external host (both symbol and reason) requires explicit sharing consent.
     const build = workspace.submit(
       owner,
       'apps.build',
@@ -525,22 +471,21 @@ test('an app asks once before sharing any record field with an external service 
       sharingApprovals: string[];
       question: string;
     };
-    assert.equal(asked.sharing.length, 2);
-    assert.deepEqual(asked.sharing.map(item => item.field).sort(), ['reason', 'symbol']);
-    const researchItem = asked.sharing.find(item => item.host === 'research.example.com')!;
+    assert.deepEqual(asked.sharing.map(i => i.field).sort(), ['reason', 'symbol']);
+    const researchItem = asked.sharing.find(i => i.host === 'research.example.com')!;
     assert.equal(researchItem.collection, 'Stock Watchlists');
-    assert.ok(researchItem.url?.includes('research.example.com'));
-    assert.ok((researchItem.purpose ?? '').length > 0);
+    assert.ok(researchItem.url?.includes('research.example.com') && (researchItem.purpose ?? '').length > 0);
     assert.ok(asked.question.includes('used for'));
     assert.equal(asked.sharingApprovals.length, 2);
     assert.match(asked.question, /share symbol from Stock Watchlists with quotes\.example\.com/);
     assert.match(asked.question, /reason from Stock Watchlists with research\.example\.com/);
     assert.equal(plans, 1);
-    // Allowing it continues with the same plan rather than planning (and asking) again.
+
     env.ledger.answer(owner, build.id, 'Allow sharing.', true);
     await until(env.ledger, owner, build.id, 'failed');
-    assert.equal(plans, 1, 'The approved plan is reused.');
+    assert.equal(plans, 1);
     assert.ok(stages(build.id).includes('app_specified'));
+
     // Ticker symbols alone also ask explicit 1-click consent (no publicLookupFields bypass).
     withReason = false;
     const prices = workspace.submit(
@@ -553,11 +498,11 @@ test('an app asks once before sharing any record field with an external service 
     await until(env.ledger, owner, prices.id, 'waiting_review');
     const askedPrices = env.ledger.get(owner, prices.id).result as {
       sharing: Array<{ field?: string; host?: string }>;
-      sharingApprovals: string[];
     };
-    assert.equal(askedPrices.sharing.length, 1);
-    assert.equal(askedPrices.sharing[0].field, 'symbol');
-    assert.equal(askedPrices.sharing[0].host, 'quotes.example.com');
+    assert.deepEqual(
+      [askedPrices.sharing.length, askedPrices.sharing[0].field, askedPrices.sharing[0].host],
+      [1, 'symbol', 'quotes.example.com'],
+    );
     env.ledger.answer(owner, prices.id, 'Allow sharing.', true);
     await until(env.ledger, owner, prices.id, 'failed');
     assert.ok(stages(prices.id).includes('app_specified'));
@@ -584,26 +529,20 @@ test('deleteApp requires wallet delete access, unpublishes the app, cancels acti
     ownershipSecret: 'app-delete-pub-secret-minimum-32-bytes-ok',
   });
 
-  const inference: InferenceProvider = {
-    model: 'test-app-builder',
-    run: async () =>
-      reply(
-        JSON.stringify({
-          name: 'Stock Board',
-          description: 'View tracked stocks.',
-          dataSources: [],
-          workflow: {
-            outcome: 'View tracked stocks.',
-            interactions: [
-              { description: 'List stocks.', uses: [{ module: STOCKS, path: 'watchlist/stock', operation: 'read' }] },
-            ],
-          },
-        }),
-      ),
-    generate: async () => reply(JSON.stringify(minimalAppSource(STOCKS, 'watchlist'))),
-  };
-
-  const workspace = env.createWorkspace({ inference, publisher: mockR2.publisher });
+  const workspace = env.createWorkspace({
+    inference: {
+      model: 'test-app-builder',
+      run: async () =>
+        reply(
+          simplePlanJson({
+            name: 'Stock Board',
+            uses: [{ module: STOCKS, path: 'watchlist/stock', operation: 'read' }],
+          }),
+        ),
+      generate: async () => reply(JSON.stringify(minimalAppSource(STOCKS, 'watchlist'))),
+    },
+    publisher: mockR2.publisher,
+  });
   let appEvents = 0;
   const stopListen = workspace.listingChanges.add((evtOwner, topic) => {
     if (evtOwner === owner && topic === 'apps') appEvents++;
@@ -653,7 +592,6 @@ test('deleteApp requires wallet delete access, unpublishes the app, cancels acti
     const slug = new URL(app.publishedUrl!).hostname.replace(/\.on\.briand\.app$/, '');
     assert.equal(mockR2.releases.has(slug), true);
 
-    // Seed an active future publish job tied to this appId.
     const pendingPublish = env.ledger.enqueue({
       ownerDid: owner,
       kind: 'apps.publish',
@@ -663,14 +601,13 @@ test('deleteApp requires wallet delete access, unpublishes the app, cancels acti
       availableAt: Date.now() + 3_600_000,
     });
 
-    // 1) Without RecordsDelete on APPS_PROTOCOL_URI, deletion stops BEFORE unpublishing.
+    // Without RecordsDelete on APPS_PROTOCOL_URI, deletion stops BEFORE unpublishing.
     await assert.rejects(workspace.deleteApp(owner, app.appId), err => (err as { status?: number }).status === 403);
-    assert.equal(mockR2.releases.has(slug), true, 'Hosted release stays live if delete permission is missing');
+    assert.equal(mockR2.releases.has(slug), true);
     assert.equal((await workspace.apps(owner)).apps.length, 1);
 
-    // 2) Grant delete permission on BriandProtocol and delete via HTTP DELETE endpoint.
+    // Grant delete permission and delete via HTTP DELETE endpoint.
     await env.grantDelete();
-
     const beforeEvents = appEvents;
     const delRes = await fetch(`http://127.0.0.1:${port}/background/apps/${encodeURIComponent(app.appId)}`, {
       method: 'DELETE',
@@ -678,18 +615,14 @@ test('deleteApp requires wallet delete access, unpublishes the app, cancels acti
     assert.equal(delRes.status, 200);
     assert.deepEqual(await delRes.json(), { deleted: true, appId: app.appId });
 
-    // Verify all layers cleaned up cleanly.
-    assert.equal(mockR2.releases.has(slug), false, 'Published R2 release was removed');
-    assert.equal(env.ledger.get(owner, pendingPublish.id).status, 'cancelled', 'Active app jobs cancelled');
+    assert.equal(mockR2.releases.has(slug), false);
+    assert.equal(env.ledger.get(owner, pendingPublish.id).status, 'cancelled');
     assert.equal(deletedArtifactAppId, app.appId);
     await assert.rejects(env.artifacts!.read(app.appId, app.currentVersion!), /not found/i);
-    assert.equal((await workspace.apps(owner)).apps.length, 0, 'App removed from DWN listing');
-    assert.equal((await workspace.microapps.versions(owner, app.appId)).length, 0, 'Versions removed from DWN');
-    assert.ok(appEvents > beforeEvents, 'Listing change listener notified');
-
-    // Underlying Enbox data (stocks watchlist) remains completely untouched!
-    const watchlistsAfter = await env.dwn.execute({ operation: 'query', module: STOCKS, path: 'watchlist' });
-    assert.equal(watchlistsAfter.records?.length, 1);
+    assert.equal((await workspace.apps(owner)).apps.length, 0);
+    assert.equal((await workspace.microapps.versions(owner, app.appId)).length, 0);
+    assert.ok(appEvents > beforeEvents);
+    assert.equal((await env.dwn.execute({ operation: 'query', module: STOCKS, path: 'watchlist' })).records?.length, 1);
   } finally {
     stopListen();
     server.close();
@@ -700,14 +633,8 @@ test('deleteApp requires wallet delete access, unpublishes the app, cancels acti
 
 test('MicroAppService serializes final PersonalApp metadata mutations and retries CID conflicts when v1 deployment metadata write interleaves with v2 build', async () => {
   const EVENTS = findModule('events')!.bundle.definition.module;
-  let v1PublishedVersionWriteStarted!: () => void;
-  const v1PublishedVersionWriteStartedPromise = new Promise<void>(resolve => {
-    v1PublishedVersionWriteStarted = resolve;
-  });
-  let releaseV1PublishedVersionWrite!: () => void;
-  const releaseV1PublishedVersionWritePromise = new Promise<void>(resolve => {
-    releaseV1PublishedVersionWrite = resolve;
-  });
+  const v1WriteStarted = createDeferred();
+  const releaseV1Write = createDeferred();
   let injectConflictOnce = true;
 
   const env = await createMicroAppTestEnv({
@@ -716,18 +643,15 @@ test('MicroAppService serializes final PersonalApp metadata mutations and retrie
     capturePreviews: false,
     secret: 'metadata-race-secret-min-32-bytes!',
     executeBackgroundData: async (_owner, op, opts, fallback) => {
-      // Interleave point: pause v1 publish right DURING its appVersion deployment-metadata write
-      // (after publisher.publish() already returned and before published-app writes PersonalApp).
       if (
         op.operation === 'commit' &&
         op.module === APPS_PROTOCOL_URI &&
         op.path === 'appVersion' &&
         op.operationId?.endsWith(':published-version')
       ) {
-        v1PublishedVersionWriteStarted();
-        await releaseV1PublishedVersionWritePromise;
+        v1WriteStarted.resolve();
+        await releaseV1Write.promise;
       }
-      // Also exercise the CID-conflict retry path once on published-app!
       if (
         op.operation === 'commit' &&
         op.module === APPS_PROTOCOL_URI &&
@@ -736,110 +660,81 @@ test('MicroAppService serializes final PersonalApp metadata mutations and retrie
         injectConflictOnce
       ) {
         injectConflictOnce = false;
-        const err = new Error('Simulated concurrent CID conflict') as Error & { code?: string; status?: number };
-        err.code = 'BACKGROUND_RECORD_CONFLICT';
-        err.status = 409;
-        throw err;
+        throw Object.assign(new Error('Simulated concurrent CID conflict'), {
+          code: 'BACKGROUND_RECORD_CONFLICT',
+          status: 409,
+        });
       }
       return fallback(op, opts?.assertActive);
     },
   });
 
   let buildNum = 0;
-  const inference: InferenceProvider = {
-    model: 'test-race',
-    models: testInferenceModels(),
-    run: async () => {
-      buildNum += 1;
-      return reply(
-        JSON.stringify({
-          name: buildNum === 1 ? 'Events V1' : 'Events V2',
-          description: buildNum === 1 ? 'First draft' : 'Second draft',
-          dataSources: [],
-          workflow: {
-            outcome: 'View events.',
-            interactions: [
-              { description: 'List events.', uses: [{ module: EVENTS, path: 'event', operation: 'read' }] },
-            ],
-          },
-        }),
-      );
-    },
-    generate: async () =>
-      reply(
-        JSON.stringify(
-          minimalAppSource(EVENTS, 'event', {
-            heading: `V${buildNum}`,
-            css: `main{padding:${buildNum === 1 ? 16 : 24}px}`,
-          }),
+  const workspace = env.createWorkspace({
+    inference: {
+      model: 'test-race',
+      models: testInferenceModels(),
+      run: async () => {
+        buildNum += 1;
+        return reply(
+          simplePlanJson({ name: `Events V${buildNum}`, uses: [{ module: EVENTS, path: 'event', operation: 'read' }] }),
+        );
+      },
+      generate: async () =>
+        reply(
+          JSON.stringify(
+            minimalAppSource(EVENTS, 'event', {
+              heading: `V${buildNum}`,
+              css: `main{padding:${buildNum === 1 ? 16 : 24}px}`,
+            }),
+          ),
         ),
-      ),
-  };
-
-  const publisher = {
-    configured: true,
-    publish: async (_owner: string, artifact: any) => ({
-      url: `https://${artifact.appId}.on.briand.app`,
-      deploymentId: `dep-${artifact.versionId.slice(0, 8)}`,
-      publishedAt: new Date().toISOString(),
-    }),
-  };
-
-  const workspace = env.createWorkspace({ inference, publisher });
+    },
+    publisher: makeStubPublisher(),
+  });
   try {
     workspace.start();
-
-    // 1. Build v1
     const buildV1 = workspace.submit(
       env.owner,
       'apps.build',
       { modules: [EVENTS], writeModules: [], publish: false },
       'race-build-v1',
     );
-    await until(env.ledger, env.owner, buildV1.id, 'succeeded');
-    const v1Res = env.ledger.get(env.owner, buildV1.id).result as any;
-    const appId = v1Res.app.appId as string;
-    const v1VersionId = v1Res.versionId as string;
+    const v1Res = (await until(env.ledger, env.owner, buildV1.id, 'succeeded')).result as any;
+    const [appId, v1VersionId] = [v1Res.app.appId as string, v1Res.versionId as string];
 
-    // 2. Start publishing v1 and wait until it pauses inside the appVersion deployment-metadata write
     const pubV1 = workspace.submit(env.owner, 'apps.publish', { appId, versionId: v1VersionId }, 'race-pub-v1');
-    await v1PublishedVersionWriteStartedPromise;
+    await v1WriteStarted.promise;
 
-    // 3. While v1's deployment-metadata write is paused, build v2 to completion!
     const buildV2 = workspace.submit(
       env.owner,
       'apps.build',
       { appId, modules: [EVENTS], writeModules: [], publish: false, request: 'Upgrade to V2' },
       'race-build-v2',
     );
-    await until(env.ledger, env.owner, buildV2.id, 'succeeded');
-    const v2Res = env.ledger.get(env.owner, buildV2.id).result as any;
-    const v2VersionId = v2Res.versionId as string;
+    const v2VersionId = ((await until(env.ledger, env.owner, buildV2.id, 'succeeded')).result as any)
+      .versionId as string;
     assert.notEqual(v2VersionId, v1VersionId);
 
-    // 4. Release v1's deployment-metadata write (which also hits one simulated CID conflict and retries cleanly!)
-    releaseV1PublishedVersionWrite();
+    releaseV1Write.resolve();
     await until(env.ledger, env.owner, pubV1.id, 'succeeded');
-    assert.equal(injectConflictOnce, false, 'CID conflict retry path must have executed');
+    assert.equal(injectConflictOnce, false);
 
-    // 5. Query and decrypt PersonalApp + versions directly from the DWN!
-    const appRows = await workspace.capture.records(env.owner, APPS_PROTOCOL_URI, 'app');
-    const decryptedApp = appRows.find(row => row.data?.appId === appId)?.data as any;
-    assert.ok(decryptedApp, 'Decrypted PersonalApp record must exist');
-    assert.equal(
-      decryptedApp.currentVersion,
-      v2VersionId,
-      'Delayed v1 metadata write MUST NOT move currentVersion back from v2 to v1',
+    const decryptedApp = (await workspace.capture.records(env.owner, APPS_PROTOCOL_URI, 'app')).find(
+      r => r.data?.appId === appId,
+    )?.data as any;
+    assert.deepEqual(
+      [
+        decryptedApp.currentVersion,
+        decryptedApp.manifest?.name,
+        decryptedApp.publishedVersion,
+        decryptedApp.publishedUrl,
+      ],
+      [v2VersionId, 'Events V2', v1VersionId, `https://${appId}.on.briand.app`],
     );
-    assert.equal(decryptedApp.manifest?.name, 'Events V2', 'v2 manifest MUST stay intact');
-    assert.equal(decryptedApp.publishedVersion, v1VersionId, 'v1 publication pointer must still be recorded');
-    assert.equal(decryptedApp.publishedUrl, `https://${appId}.on.briand.app`, 'v1 publishedUrl must still be recorded');
-
     const versionRows = await workspace.capture.records(env.owner, APPS_PROTOCOL_URI, 'appVersion');
-    const v1Row = versionRows.find(row => row.data?.versionId === v1VersionId)?.data as any;
-    const v2Row = versionRows.find(row => row.data?.versionId === v2VersionId)?.data as any;
-    assert.ok(v1Row?.deployment?.url, 'v1 version record retains deployment metadata');
-    assert.ok(v2Row, 'v2 version record survives intact');
+    assert.ok((versionRows.find(r => r.data?.versionId === v1VersionId)?.data as any)?.deployment?.url);
+    assert.ok(versionRows.find(r => r.data?.versionId === v2VersionId));
   } finally {
     await env.cleanup();
   }
@@ -854,101 +749,79 @@ test('deleteApp cancels in-progress initial build, revision build, and in-flight
   });
   const owner = env.owner;
   const STOCKS = env.f.stockBundle.definition.module;
-  let releaseGenerate = () => {};
-  let releasePublish = () => {};
+  let genEntered = createDeferred();
+  let releaseGen = createDeferred();
+  const pubEntered = createDeferred();
+  const releasePub = createDeferred();
+
   try {
-    // Seed one real user watchlist record so we prove user data stays intact after deleting apps.
-    const seedRecord = await env.dwn.execute({
-      operation: 'commit',
-      module: STOCKS,
-      path: 'watchlist',
-      operationId: 'seed-user-watchlist-1',
-      data: { name: 'Keep My Watchlist' },
-    });
-    assert.ok(seedRecord.committed);
-
-    let holdGenerate = false;
-    let generateEntered!: () => void;
-    let generateEnteredPromise = new Promise<void>(resolve => {
-      generateEntered = resolve;
-    });
-    let releaseGeneratePromise = new Promise<void>(resolve => {
-      releaseGenerate = resolve;
-    });
-    let buildCounter = 0;
-
-    const inference: InferenceProvider = {
-      model: 'test-delete-race',
-      models: testInferenceModels(),
-      run: async () => {
-        buildCounter += 1;
-        return reply(
-          JSON.stringify({
-            name: `Delete Test App ${buildCounter}`,
-            description: 'Testing deletion mid-flight.',
-            dataSources: [],
-            workflow: {
-              outcome: 'View watchlist.',
-              interactions: [
-                { description: 'List watchlist.', uses: [{ module: STOCKS, path: 'watchlist', operation: 'read' }] },
-              ],
-            },
-          }),
-        );
-      },
-      generate: async () => {
-        if (holdGenerate) {
-          holdGenerate = false;
-          generateEntered();
-          await releaseGeneratePromise;
-        }
-        return reply(
-          JSON.stringify(
-            minimalAppSource(STOCKS, 'watchlist', {
-              heading: `App ${buildCounter}`,
-              css: `main{padding:${12 + buildCounter}px}`,
-            }),
-          ),
-        );
-      },
-    };
-
+    assert.ok(
+      (
+        await env.dwn.execute({
+          operation: 'commit',
+          module: STOCKS,
+          path: 'watchlist',
+          operationId: 'seed-user-watchlist-1',
+          data: { name: 'Keep My Watchlist' },
+        })
+      ).committed,
+    );
+    let [holdGenerate, holdPublish, buildCounter] = [false, false, 0];
     const activeReleases = new Map<string, { url: string; versionId: string }>();
-    let holdPublish = false;
-    let publishEntered!: () => void;
-    const publishEnteredPromise = new Promise<void>(resolve => {
-      publishEntered = resolve;
-    });
-    const releasePublishPromise = new Promise<void>(resolve => {
-      releasePublish = resolve;
-    });
 
-    const publisher = {
-      configured: true,
-      publish: async (_owner: string, artifact: any) => {
-        if (holdPublish) {
-          holdPublish = false;
-          publishEntered();
-          await releasePublishPromise;
-        }
-        // Deliberately simulate a host upload that completed even if AbortSignal fired mid-flight
-        const pub = {
-          url: `https://${artifact.appId}.on.briand.app`,
-          deploymentId: `dep-${artifact.versionId.slice(0, 8)}`,
-          publishedAt: new Date().toISOString(),
-        };
-        activeReleases.set(artifact.appId, { url: pub.url, versionId: artifact.versionId });
-        return pub;
+    const workspace = env.createWorkspace({
+      inference: {
+        model: 'test-delete-race',
+        models: testInferenceModels(),
+        run: async () => {
+          buildCounter += 1;
+          return reply(
+            simplePlanJson({
+              name: `Delete Test App ${buildCounter}`,
+              uses: [{ module: STOCKS, path: 'watchlist', operation: 'read' }],
+            }),
+          );
+        },
+        generate: async () => {
+          if (holdGenerate) {
+            holdGenerate = false;
+            genEntered.resolve();
+            await releaseGen.promise;
+          }
+          return reply(
+            JSON.stringify(
+              minimalAppSource(STOCKS, 'watchlist', {
+                heading: `App ${buildCounter}`,
+                css: `main{padding:${12 + buildCounter}px}`,
+              }),
+            ),
+          );
+        },
       },
-      unpublish: async (_owner: string, appId: string) => {
-        activeReleases.delete(appId);
-      },
-    };
-
-    const workspace = env.createWorkspace({ inference, publisher });
+      publisher: makeStubPublisher({
+        onPublish: async (_o, artifact) => {
+          if (holdPublish) {
+            holdPublish = false;
+            pubEntered.resolve();
+            await releasePub.promise;
+          }
+          activeReleases.set(artifact.appId, {
+            url: `https://${artifact.appId}.on.briand.app`,
+            versionId: artifact.versionId,
+          });
+        },
+        onUnpublish: async (_o, appId) => {
+          activeReleases.delete(appId);
+        },
+      }),
+    });
     workspace.start();
 
-    // 1. Initial build (NO input.appId, publish: true) paused during code generation after building row appears
+    const versionsFor = async (appId: string) =>
+      (await workspace.capture.records(owner, APPS_PROTOCOL_URI, 'appVersion')).filter(r => r.data?.appId === appId)
+        .length;
+
+    // 1. Initial build paused during codegen after building row appears.
     holdGenerate = true;
     const initJob = workspace.submit(
       owner,
@@ -956,51 +829,34 @@ test('deleteApp cancels in-progress initial build, revision build, and in-flight
       { modules: [STOCKS], writeModules: [], publish: true },
       'del-init-build',
     );
-    await generateEnteredPromise;
-
-    const listedBuilding = (await workspace.apps(owner)).apps;
-    assert.equal(listedBuilding.length, 1);
-    const initAppId = listedBuilding[0]!.appId;
+    await genEntered.promise;
+    const initAppId = (await workspace.apps(owner)).apps[0]!.appId;
     await workspace.deleteApp(owner, initAppId);
     assert.equal((await workspace.apps(owner)).apps.length, 0);
-
-    const waitUntil = async (predicate: () => boolean, timeoutMs = 2_000) => {
-      const deadline = performance.now() + timeoutMs;
-      while (!predicate() && performance.now() < deadline) {
-        await new Promise(resolve => setTimeout(resolve, 15));
-      }
-    };
-
-    // Release delayed generation -> cancelled build must NOT recreate app, write version, enqueue publish, or publish host release
-    releaseGenerate();
-    await waitUntil(() => env.ledger.get(owner, initJob.id).status === 'cancelled');
-    await new Promise(resolve => setTimeout(resolve, 50));
-    assert.equal(env.ledger.get(owner, initJob.id).status, 'cancelled');
-    assert.equal((await workspace.apps(owner)).apps.length, 0);
-    assert.equal(
-      (await workspace.capture.records(owner, APPS_PROTOCOL_URI, 'appVersion')).filter(r => r.data?.appId === initAppId)
-        .length,
-      0,
+    releaseGen.resolve();
+    await waitUntil(() => env.ledger.get(owner, initJob.id).status === 'cancelled', 'init build cancelled', 2_000);
+    await new Promise(r => setTimeout(r, 50));
+    assert.deepEqual(
+      [
+        env.ledger.get(owner, initJob.id).status,
+        (await workspace.apps(owner)).apps.length,
+        await versionsFor(initAppId),
+        env.ledger.list(owner, { kind: 'apps.publish' }).length,
+        activeReleases.size,
+      ],
+      ['cancelled', 0, 0, 0, 0],
     );
-    assert.equal(env.ledger.list(owner, { kind: 'apps.publish' }).length, 0);
-    assert.equal(activeReleases.size, 0);
 
-    // 2. Revision build paused during generation -> deleteApp cancels revision and removes app + versions cleanly
+    // 2. Revision build paused during codegen.
     const baseJob = workspace.submit(
       owner,
       'apps.build',
       { modules: [STOCKS], writeModules: [], publish: false },
       'del-rev-base',
     );
-    await until(env.ledger, owner, baseJob.id, 'succeeded');
-    const revAppId = (env.ledger.get(owner, baseJob.id).result as any).app.appId as string;
-
-    generateEnteredPromise = new Promise<void>(resolve => {
-      generateEntered = resolve;
-    });
-    releaseGeneratePromise = new Promise<void>(resolve => {
-      releaseGenerate = resolve;
-    });
+    const revAppId = ((await until(env.ledger, owner, baseJob.id, 'succeeded')).result as any).app.appId as string;
+    genEntered = createDeferred();
+    releaseGen = createDeferred();
     holdGenerate = true;
     const revJob = workspace.submit(
       owner,
@@ -1008,32 +864,30 @@ test('deleteApp cancels in-progress initial build, revision build, and in-flight
       { appId: revAppId, modules: [STOCKS], writeModules: [], publish: true, request: 'Rev 2' },
       'del-rev-build',
     );
-    await generateEnteredPromise;
+    await genEntered.promise;
     await workspace.deleteApp(owner, revAppId);
-    releaseGenerate();
-    await waitUntil(() => env.ledger.get(owner, revJob.id).status === 'cancelled');
-    await new Promise(resolve => setTimeout(resolve, 50));
-    assert.equal(env.ledger.get(owner, revJob.id).status, 'cancelled');
-    assert.equal((await workspace.apps(owner)).apps.filter(a => a.appId === revAppId).length, 0);
-    assert.equal(
-      (await workspace.capture.records(owner, APPS_PROTOCOL_URI, 'appVersion')).filter(r => r.data?.appId === revAppId)
-        .length,
-      0,
+    releaseGen.resolve();
+    await waitUntil(() => env.ledger.get(owner, revJob.id).status === 'cancelled', 'rev build cancelled', 2_000);
+    await new Promise(r => setTimeout(r, 50));
+    assert.deepEqual(
+      [
+        env.ledger.get(owner, revJob.id).status,
+        (await workspace.apps(owner)).apps.filter(a => a.appId === revAppId).length,
+        await versionsFor(revAppId),
+        activeReleases.size,
+      ],
+      ['cancelled', 0, 0, 0],
     );
-    assert.equal(activeReleases.size, 0);
 
-    // 3. In-flight publication paused inside publisher.publish -> deleteApp cancels publish, and late host upload is reconciled via unpublish()
+    // 3. In-flight publish paused inside publisher.publish; late host upload is reconciled via unpublish().
     const pubBaseJob = workspace.submit(
       owner,
       'apps.build',
       { modules: [STOCKS], writeModules: [], publish: false },
       'del-pub-base',
     );
-    await until(env.ledger, owner, pubBaseJob.id, 'succeeded');
-    const pubBaseRes = env.ledger.get(owner, pubBaseJob.id).result as any;
-    const pubAppId = pubBaseRes.app.appId as string;
-    const pubVersionId = pubBaseRes.versionId as string;
-
+    const pubBaseRes = (await until(env.ledger, owner, pubBaseJob.id, 'succeeded')).result as any;
+    const [pubAppId, pubVersionId] = [pubBaseRes.app.appId as string, pubBaseRes.versionId as string];
     holdPublish = true;
     const pubJob = workspace.submit(
       owner,
@@ -1041,42 +895,41 @@ test('deleteApp cancels in-progress initial build, revision build, and in-flight
       { appId: pubAppId, versionId: pubVersionId },
       'del-pub-flight',
     );
-    await publishEnteredPromise;
+    await pubEntered.promise;
     await workspace.deleteApp(owner, pubAppId);
-    releasePublish();
-    await waitUntil(() => env.ledger.get(owner, pubJob.id).status === 'cancelled' && activeReleases.size === 0);
-    await new Promise(resolve => setTimeout(resolve, 50));
-    assert.equal(env.ledger.get(owner, pubJob.id).status, 'cancelled');
-    assert.equal((await workspace.apps(owner)).apps.filter(a => a.appId === pubAppId).length, 0);
-    assert.equal(
-      (await workspace.capture.records(owner, APPS_PROTOCOL_URI, 'appVersion')).filter(r => r.data?.appId === pubAppId)
-        .length,
-      0,
+    releasePub.resolve();
+    await waitUntil(
+      () => env.ledger.get(owner, pubJob.id).status === 'cancelled' && activeReleases.size === 0,
+      'pub cancelled',
+      2_000,
     );
-    assert.equal(activeReleases.size, 0, 'Late in-flight host release must be unpublished immediately after Delete');
+    await new Promise(r => setTimeout(r, 50));
+    assert.deepEqual(
+      [
+        env.ledger.get(owner, pubJob.id).status,
+        (await workspace.apps(owner)).apps.filter(a => a.appId === pubAppId).length,
+        await versionsFor(pubAppId),
+        activeReleases.size,
+      ],
+      ['cancelled', 0, 0, 0],
+    );
 
-    // Underlying user data remains completely intact
+    // Underlying user data remains intact, and ledger reopen preserves cancelled state.
     const userWatchlists = await workspace.capture.records(owner, STOCKS, 'watchlist');
     assert.equal(userWatchlists.length, 1);
     assert.equal(userWatchlists[0]!.data?.name, 'Keep My Watchlist');
-
-    // Reopen job ledger from SQLite and verify all deleted-app jobs stay cancelled
     await env.reopenLedger();
-    assert.equal(env.ledger.get(owner, initJob.id).status, 'cancelled');
-    assert.equal(env.ledger.get(owner, revJob.id).status, 'cancelled');
-    assert.equal(env.ledger.get(owner, pubJob.id).status, 'cancelled');
+    for (const id of [initJob.id, revJob.id, pubJob.id]) assert.equal(env.ledger.get(owner, id).status, 'cancelled');
   } finally {
-    releaseGenerate();
-    releasePublish();
+    releaseGen.resolve();
+    releasePub.resolve();
     await env.cleanup();
   }
 });
 
-test('lost acknowledgment AFTER real DWN commit at :app-ready and :published-app recovers cleanly without BACKGROUND_OPERATION_CONFLICT and enforces exact check sets & truthful publicationState', async () => {
+test('lost acknowledgment AFTER real DWN commit at :app-ready and :published-app recovers cleanly and enforces check sets & truthful publicationState', async () => {
   const EVENTS = findModule('events')!.bundle.definition.module;
-  let loseAppReadyAckOnce = true;
-  let losePublishedAppAckOnce = true;
-  let publisherCalls = 0;
+  let [loseAppReadyAckOnce, losePublishedAppAckOnce] = [true, true];
 
   const env = await createMicroAppTestEnv({
     prefix: 'lost-ack',
@@ -1084,123 +937,74 @@ test('lost acknowledgment AFTER real DWN commit at :app-ready and :published-app
     capturePreviews: false,
     secret: 'lost-ack-secret-min-32-bytes!!!!',
     executeBackgroundData: async (_owner, op, opts, fallback) => {
-      // Execute the REAL DWN commit FIRST, then simulate a lost reply before returning to coordinator!
       const result = await fallback(op, opts?.assertActive);
-      if (
-        op.operation === 'commit' &&
-        op.module === APPS_PROTOCOL_URI &&
-        op.path === 'app' &&
-        op.operationId?.endsWith(':app-ready') &&
-        loseAppReadyAckOnce
-      ) {
-        loseAppReadyAckOnce = false;
-        throw new Error('Simulated lost reply after :app-ready commit');
-      }
-      if (
-        op.operation === 'commit' &&
-        op.module === APPS_PROTOCOL_URI &&
-        op.path === 'app' &&
-        op.operationId?.endsWith(':published-app') &&
-        losePublishedAppAckOnce
-      ) {
-        losePublishedAppAckOnce = false;
-        throw new Error('Simulated lost reply after :published-app commit');
+      if (op.operation === 'commit' && op.module === APPS_PROTOCOL_URI && op.path === 'app') {
+        if (op.operationId?.endsWith(':app-ready') && loseAppReadyAckOnce) {
+          loseAppReadyAckOnce = false;
+          throw new Error('Simulated lost reply after :app-ready commit');
+        }
+        if (op.operationId?.endsWith(':published-app') && losePublishedAppAckOnce) {
+          losePublishedAppAckOnce = false;
+          throw new Error('Simulated lost reply after :published-app commit');
+        }
       }
       return result;
     },
     appArtifact: async (_owner, req, _signal, fallback) => {
       if (req.operation === 'build') {
-        const built = await fallback(req);
         return {
-          ...built,
-          verification: {
-            status: 'verified' as const,
-            structuralPassed: true,
-            requiredViews: [
-              { id: 'desktop-overview', completed: true },
-              { id: 'mobile-overview', completed: true },
-              { id: 'connect-screen', completed: true },
-            ],
-            timedOut: false,
-          },
+          ...(await fallback(req)),
+          verification: makeVerifiedSummary(['desktop-overview', 'mobile-overview', 'connect-screen']),
         };
       }
       return fallback(req);
     },
   });
 
-  // Finding E1: mandatory required views check when requireWalletUi is enabled
-  assert.equal(
-    hasCompleteAppVerification(
-      {
-        status: 'verified',
-        structuralPassed: true,
-        requiredViews: [
-          { id: 'desktop-overview', completed: true },
-          { id: 'mobile-overview', completed: true },
-        ],
-        timedOut: false,
-      },
-      { requireWalletUi: true },
-    ),
-    false,
-    'Missing connect-screen view must fail verification gate when requireWalletUi is true',
-  );
+  // Missing connect-screen view fails verification gate when requireWalletUi is true.
+  assert.equal(hasCompleteAppVerification(makeVerifiedSummary(), { requireWalletUi: true }), false);
 
-  // Finding E2a: succeeded build that explicitly set publicationRequested: false / publicationState: not_requested must NOT reconstruct pending
+  // Succeeded build with publicationState: not_requested does NOT reconstruct pending.
   const skippedJob = env.ledger.enqueue({
     ownerDid: env.owner,
     kind: 'apps.build',
-    title: 'Skipped local check',
+    title: 'Skipped',
     input: { modules: [EVENTS], publish: true },
     idempotencyKey: 'e2a-not-requested',
   });
-  const skippedLease = env.ledger.claim(30_000, ['apps.build']);
-  assert.ok(skippedLease);
-  env.ledger.complete(skippedLease!, {
+  const skippedLease = env.ledger.claim(30_000, ['apps.build'])!;
+  env.ledger.complete(skippedLease, {
     app: { appId: 'app-e2a-1', name: 'Test' },
     versionId: 'v-e2a-1',
     publicationRequested: false,
     publicationState: 'not_requested',
   });
   const loadedSkipped = env.ledger.get(env.owner, skippedJob.id);
-  assert.equal((loadedSkipped.result as any).publicationState, 'not_requested');
-  assert.equal((loadedSkipped.result as any).publicationRequested, false);
-  assert.equal(loadedSkipped.progress?.publicationState, 'not_requested');
+  assert.deepEqual(
+    [
+      (loadedSkipped.result as any).publicationState,
+      (loadedSkipped.result as any).publicationRequested,
+      loadedSkipped.progress?.publicationState,
+    ],
+    ['not_requested', false, 'not_requested'],
+  );
 
-  const inference: InferenceProvider = {
-    model: 'test-lost-ack',
-    models: testInferenceModels(),
-    run: async () =>
-      reply(
-        JSON.stringify({
-          name: 'Lost Ack Events',
-          description: 'Tests post-commit lost ack recovery.',
-          dataSources: [],
-          workflow: {
-            outcome: 'View events.',
-            interactions: [
-              { description: 'List events.', uses: [{ module: EVENTS, path: 'event', operation: 'read' }] },
-            ],
-          },
-        }),
-      ),
-    generate: async () => reply(JSON.stringify(minimalAppSource(EVENTS, 'event', { heading: 'Lost Ack' }))),
-  };
-
-  const publisher = {
-    configured: true,
-    publish: async (_owner: string, artifact: any) => {
-      publisherCalls += 1;
-      return {
-        url: `https://${artifact.appId}.on.briand.app`,
-        deploymentId: `dep-${publisherCalls}`,
-        publishedAt: '2026-12-16T21:00:00.000Z',
-      };
+  const publisher = makeStubPublisher({
+    deploymentId: (_a, n) => `dep-${n}`,
+    publishedAt: () => '2026-12-16T21:00:00.000Z',
+  });
+  const workspace = env.createWorkspace({
+    inference: {
+      model: 'test-lost-ack',
+      models: testInferenceModels(),
+      run: async () =>
+        reply(
+          simplePlanJson({ name: 'Lost Ack Events', uses: [{ module: EVENTS, path: 'event', operation: 'read' }] }),
+        ),
+      generate: async () => reply(JSON.stringify(minimalAppSource(EVENTS, 'event', { heading: 'Lost Ack' }))),
     },
-  };
-
-  const workspace = env.createWorkspace({ inference, publisher });
+    publisher,
+  });
   try {
     workspace.start();
     const buildJob = workspace.submit(
@@ -1209,23 +1013,15 @@ test('lost acknowledgment AFTER real DWN commit at :app-ready and :published-app
       { modules: [EVENTS], writeModules: [], publish: true },
       'lost-ack-build-1',
     );
-    await until(env.ledger, env.owner, buildJob.id, 'succeeded');
-    assert.equal(loseAppReadyAckOnce, false, 'Lost ack after :app-ready commit must have been injected');
-    const doneBuild = env.ledger.get(env.owner, buildJob.id);
-    assert.equal(doneBuild.status, 'succeeded');
+    const doneBuild = await until(env.ledger, env.owner, buildJob.id, 'succeeded');
+    assert.equal(loseAppReadyAckOnce, false);
     assert.equal((doneBuild.result as any).verification?.status, 'verified');
 
     const pubJobs = env.ledger.list(env.owner, { kind: 'apps.publish' });
     assert.equal(pubJobs.length, 1);
-    await until(env.ledger, env.owner, pubJobs[0]!.id, 'succeeded');
-    assert.equal(losePublishedAppAckOnce, false, 'Lost ack after :published-app commit must have been injected');
-    assert.equal(
-      publisherCalls,
-      1,
-      'Retry after :published-app lost ack must reuse checkpointed publication and publish exactly once',
-    );
-    const donePub = env.ledger.get(env.owner, pubJobs[0]!.id);
-    assert.equal(donePub.status, 'succeeded');
+    const donePub = await until(env.ledger, env.owner, pubJobs[0]!.id, 'succeeded');
+    assert.equal(losePublishedAppAckOnce, false);
+    assert.equal(publisher.calls, 1);
     assert.equal((donePub.result as any).app?.publishedVersion, (doneBuild.result as any).versionId);
   } finally {
     await env.cleanup();
@@ -1259,13 +1055,8 @@ test('cancelling v2 publish with transient DWN read failure keeps live v1 online
   });
   const owner = env.owner;
   const STOCKS = env.f.stockBundle.definition.module;
-
   let holdPutOnce = false;
-  let putEntered!: () => void;
-  const putEnteredPromise = new Promise<void>(resolve => {
-    putEntered = resolve;
-  });
-
+  const putEntered = createDeferred();
   const mockR2 = createMockR2Publisher({
     path: join(env.f.dir, 'pub-lifecycle-r2.sqlite'),
     ownershipSecret: 'pub-lifecycle-r2-secret-min-32-ok',
@@ -1273,99 +1064,86 @@ test('cancelling v2 publish with transient DWN read failure keeps live v1 online
     onBeforePut: async (_slug, sig) => {
       if (!holdPutOnce) return;
       holdPutOnce = false;
-      putEntered();
+      putEntered.resolve();
       await new Promise<void>((_resolve, reject) => {
-        if (sig?.aborted) {
-          reject(sig.reason ?? new Error('Aborted'));
-          return;
-        }
+        if (sig?.aborted) return reject(sig.reason ?? new Error('Aborted'));
         sig?.addEventListener('abort', () => reject(sig.reason ?? new Error('Aborted')), { once: true });
       });
     },
   });
 
   let buildNum = 0;
-  const inference: InferenceProvider = {
-    model: 'test-pub-lifecycle',
-    models: testInferenceModels(),
-    run: async () => {
-      buildNum += 1;
-      return reply(
-        JSON.stringify({
-          name: `Lifecycle App V${buildNum}`,
-          description: `Version ${buildNum}`,
-          dataSources: [],
-          workflow: {
-            outcome: 'View watchlist.',
-            interactions: [
-              { description: 'List watchlist.', uses: [{ module: STOCKS, path: 'watchlist', operation: 'read' }] },
-            ],
-          },
-        }),
-      );
-    },
-    generate: async () =>
-      reply(
-        JSON.stringify(
-          minimalAppSource(STOCKS, 'watchlist', {
-            heading: `Release V${buildNum}`,
-            css: `main{padding:${10 + buildNum}px}`,
+  const workspace = env.createWorkspace({
+    inference: {
+      model: 'test-pub-lifecycle',
+      models: testInferenceModels(),
+      run: async () => (
+        (buildNum += 1),
+        reply(
+          simplePlanJson({
+            name: `Lifecycle App V${buildNum}`,
+            uses: [{ module: STOCKS, path: 'watchlist', operation: 'read' }],
           }),
-        ),
+        )
       ),
-  };
+      generate: async () =>
+        reply(
+          JSON.stringify(
+            minimalAppSource(STOCKS, 'watchlist', {
+              heading: `Release V${buildNum}`,
+              css: `main{padding:${10 + buildNum}px}`,
+            }),
+          ),
+        ),
+    },
+    publisher: mockR2.publisher,
+  });
+  const readApp = async (appId: string) =>
+    (await workspace.capture.records(owner, APPS_PROTOCOL_URI, 'app')).find(r => r.data?.appId === appId)?.data as any;
 
-  const workspace = env.createWorkspace({ inference, publisher: mockR2.publisher });
   try {
     workspace.start();
-
-    // 1. Build & publish v1 cleanly
     const b1 = workspace.submit(
       owner,
       'apps.build',
       { modules: [STOCKS], writeModules: [], publish: false },
       'life-b1',
     );
-    await until(env.ledger, owner, b1.id, 'succeeded');
-    const appId = (env.ledger.get(owner, b1.id).result as any).app.appId as string;
-    const v1Id = (env.ledger.get(owner, b1.id).result as any).versionId as string;
+    const b1Res = (await until(env.ledger, owner, b1.id, 'succeeded')).result as any;
+    const [appId, v1Id] = [b1Res.app.appId as string, b1Res.versionId as string];
 
     const p1 = workspace.submit(owner, 'apps.publish', { appId, versionId: v1Id }, 'life-p1');
-    await until(env.ledger, owner, p1.id, 'succeeded');
-    const p1Pub = (env.ledger.get(owner, p1.id).result as any).publication as { url: string; deploymentId: string };
+    const p1Pub = ((await until(env.ledger, owner, p1.id, 'succeeded')).result as any).publication as {
+      url: string;
+      deploymentId: string;
+    };
     const slug = new URL(p1Pub.url).hostname.split('.')[0]!;
     assert.equal(mockR2.releases.get(slug)?.versionId, v1Id);
 
-    // 2. Build v2, pause v2 publish before host admission, click Cancel + inject transient DWN query error (#2):
-    //    MUST produce ZERO host DELETEs and leave live v1 completely intact!
     const b2 = workspace.submit(
       owner,
       'apps.build',
       { appId, modules: [STOCKS], writeModules: [], publish: false, request: 'V2' },
       'life-b2',
     );
-    await until(env.ledger, owner, b2.id, 'succeeded');
-    const v2Id = (env.ledger.get(owner, b2.id).result as any).versionId as string;
+    const v2Id = ((await until(env.ledger, owner, b2.id, 'succeeded')).result as any).versionId as string;
 
+    // Ordinary cancellation with transient DWN read error must NOT trigger host DELETE.
     holdPutOnce = true;
     const p2Cancel = workspace.submit(owner, 'apps.publish', { appId, versionId: v2Id }, 'life-p2-cancel');
-    await putEnteredPromise;
+    await putEntered.promise;
     failAppQueryOnce = true;
     env.runner.cancel(owner, p2Cancel.id);
-    await new Promise(resolve => setTimeout(resolve, 100));
+    await new Promise(r => setTimeout(r, 100));
     assert.equal(env.ledger.get(owner, p2Cancel.id).status, 'cancelled');
-    assert.equal(
-      mockR2.deleteCalls,
-      0,
-      'Ordinary cancellation with transient DWN error MUST NEVER trigger host DELETE',
+    assert.equal(mockR2.deleteCalls, 0);
+    assert.deepEqual(
+      [mockR2.releases.get(slug)?.state, mockR2.releases.get(slug)?.versionId, mockR2.releases.get(slug)?.deploymentId],
+      ['active', v1Id, p1Pub.deploymentId],
     );
-    assert.equal(mockR2.releases.get(slug)?.state, 'active');
-    assert.equal(mockR2.releases.get(slug)?.versionId, v1Id);
-    assert.equal(mockR2.releases.get(slug)?.deploymentId, p1Pub.deploymentId);
     failAppQueryOnce = false;
 
-    // 3. Finding #3: Start a v1 republish that uploads to host then fails BEFORE DWN metadata write;
-    //    then publish v2 to completion; then resume the old failed v1 job -> DWN MUST stay on v2 (matching host)!
+    // Resuming superseded v1 publish after v2 went live must NOT regress DWN publishedVersion back to v1.
     const oldV1Job = env.ledger.enqueue({
       ownerDid: owner,
       kind: 'apps.publish',
@@ -1380,34 +1158,17 @@ test('cancelling v2 publish with transient DWN read failure keeps live v1 online
 
     const p2 = workspace.submit(owner, 'apps.publish', { appId, versionId: v2Id }, 'life-p2-live');
     await until(env.ledger, owner, p2.id, 'succeeded');
-    assert.equal(mockR2.releases.get(slug)?.versionId, v2Id);
-    const appAfterV2 = (await workspace.capture.records(owner, APPS_PROTOCOL_URI, 'app')).find(
-      r => r.data?.appId === appId,
-    )?.data as any;
-    assert.equal(appAfterV2.publishedVersion, v2Id);
+    assert.deepEqual([mockR2.releases.get(slug)?.versionId, (await readApp(appId)).publishedVersion], [v2Id, v2Id]);
 
-    // Resume old failed v1 job -> succeeds, preserves v1 historical version receipt, does NOT move DWN back to v1!
     env.ledger.resume(owner, oldV1Job.id);
     env.runner.tick();
     await until(env.ledger, owner, oldV1Job.id, 'succeeded');
-    const appAfterOldResume = (await workspace.capture.records(owner, APPS_PROTOCOL_URI, 'app')).find(
-      r => r.data?.appId === appId,
-    )?.data as any;
-    assert.equal(mockR2.releases.get(slug)?.versionId, v2Id, 'Host stays on v2');
-    assert.equal(
-      appAfterOldResume.publishedVersion,
-      v2Id,
-      'Resuming superseded v1 publish MUST NOT regress DWN publishedVersion back to v1',
-    );
+    assert.deepEqual([mockR2.releases.get(slug)?.versionId, (await readApp(appId)).publishedVersion], [v2Id, v2Id]);
 
-    // 4. Deliberate rollback as a NEW publish job for v1 -> BOTH host and DWN move cleanly to v1!
+    // Deliberate rollback as a NEW publish job moves both host and DWN to v1.
     const rollbackJob = workspace.submit(owner, 'apps.publish', { appId, versionId: v1Id }, 'life-p1-rollback');
     await until(env.ledger, owner, rollbackJob.id, 'succeeded');
-    const appAfterRollback = (await workspace.capture.records(owner, APPS_PROTOCOL_URI, 'app')).find(
-      r => r.data?.appId === appId,
-    )?.data as any;
-    assert.equal(mockR2.releases.get(slug)?.versionId, v1Id, 'Deliberate rollback updates host to v1');
-    assert.equal(appAfterRollback.publishedVersion, v1Id, 'Deliberate rollback updates DWN publishedVersion to v1');
+    assert.deepEqual([mockR2.releases.get(slug)?.versionId, (await readApp(appId)).publishedVersion], [v1Id, v1Id]);
   } finally {
     mockR2.close();
     await env.cleanup();
@@ -1435,123 +1196,218 @@ test('Step 8 (Topics 7, 10, 14, Items 4 & 5): auto-attaches files/v1, grants del
   });
 
   let plannerMayWriteBelongings = false;
-  const inference: InferenceProvider = {
-    model: 'test-step8',
-    models: testInferenceModels(),
-    run: async input => {
-      const parsedModules = input.messages
-        .map(m => {
-          try {
-            return JSON.parse(m.content);
-          } catch {
-            return {};
-          }
-        })
-        .flatMap(obj => (Array.isArray(obj.modules) ? obj.modules : []));
-      const belongingsSpec = parsedModules.find((m: any) => m.module === BELONGINGS);
-      plannerMayWriteBelongings = Boolean(belongingsSpec?.mayRequestWrite);
-      return reply(
-        JSON.stringify({
-          name: 'Device Inventory',
-          description: 'Manage belongings and devices.',
-          dataSources: [
-            {
-              id: 'specs',
-              label: 'Specs',
-              purpose: 'Look up public hardware specs',
-              url: 'https://specs.example.org/v1/list',
-              format: 'json',
-            },
-          ],
-          workflow: {
-            outcome: 'Track devices under belongings and remove retired ones.',
-            interactions: [
+  const workspace = env.createWorkspace({
+    inference: {
+      model: 'test-step8',
+      models: testInferenceModels(),
+      run: async input => {
+        const parsed = parsePlanningPayload(input.messages);
+        plannerMayWriteBelongings = Boolean(parsed.modules.find((m: any) => m.module === BELONGINGS)?.mayRequestWrite);
+        return reply(
+          simplePlanJson({
+            name: 'Device Inventory',
+            dataSources: [
               {
-                description: 'Create and list belongings items.',
-                uses: [
-                  { module: BELONGINGS, path: 'item', operation: 'read' },
-                  { module: BELONGINGS, path: 'item', operation: 'create' },
-                ],
-              },
-              {
-                description: 'List and delete device details under each belonging.',
-                uses: [
-                  { module: DEVICES, path: 'item/device', operation: 'read' },
-                  { module: DEVICES, path: 'item/device', operation: 'delete' },
-                ],
+                id: 'specs',
+                label: 'Specs',
+                purpose: 'Look up public hardware specs',
+                url: 'https://specs.example.org/v1/list',
+                format: 'json',
               },
             ],
-          },
-        }),
-      );
+            uses: [
+              { module: BELONGINGS, path: 'item', operation: 'read' },
+              { module: BELONGINGS, path: 'item', operation: 'create' },
+              { module: DEVICES, path: 'item/device', operation: 'read' },
+              { module: DEVICES, path: 'item/device', operation: 'delete' },
+            ],
+          }),
+        );
+      },
+      generate: async () =>
+        reply(
+          JSON.stringify({
+            tsx: `import React from 'react'; import { useEnboxConnection, useFeature, useStore } from '@enbox/react'; import { AppStore, useDataSource, useFileMedia } from './runtime';
+            export default function App() {
+              const conn = useEnboxConnection(); const app = useFeature(AppStore);
+              const itemsCol = app.collection('${BELONGINGS}', 'item'); const items = useStore(itemsCol);
+              const firstCtx = items.records[0]?.record.contextId;
+              const devCol = firstCtx ? app.collection('${DEVICES}', 'item/device').within(firstCtx) : null;
+              const devs = useStore(devCol, { fallback: { status: 'idle', records: [], hasMore: false, current: false, isLoadingMore: false } });
+              const photo = useFileMedia(items.records[0]?.value.photos?.[0]); const specs = useDataSource('specs');
+              if (!conn.isConnected) return <main><button onClick={() => void conn.connect()}>Connect</button></main>;
+              return <main><button onClick={() => void itemsCol.create.run({ name: 'Laptop', state: 'owned' })}>Add item</button>{devs.records.map(d => <button key={d.record.id} onClick={() => void devCol?.delete.run(d.record.id)}>Remove</button>)}{photo.url && photo.isInlineImage ? <img src={photo.url} alt={photo.filename} /> : null}<span>{String(Boolean(specs.data))}</span></main>;
+            }`,
+            css: 'main{padding:16px}',
+          }),
+        ),
     },
-    generate: async () =>
-      reply(
-        JSON.stringify({
-          tsx: `import React from 'react';
-        import { useEnboxConnection, useFeature, useStore } from '@enbox/react';
-        import { AppStore, useDataSource, useFileMedia } from './runtime';
-        export default function App() {
-          const conn = useEnboxConnection();
-          const app = useFeature(AppStore);
-          const itemsCol = app.collection('${BELONGINGS}', 'item');
-          const items = useStore(itemsCol);
-          const firstCtx = items.records[0]?.record.contextId;
-          const devCol = firstCtx ? app.collection('${DEVICES}', 'item/device').within(firstCtx) : null;
-          const devs = useStore(devCol, { fallback: { status: 'idle', records: [], hasMore: false, current: false, isLoadingMore: false } });
-          const photo = useFileMedia(items.records[0]?.value.photos?.[0]);
-          const specs = useDataSource('specs');
-          if (!conn.isConnected) return <main><button onClick={() => void conn.connect()}>Connect</button></main>;
-          return <main>
-            <button onClick={() => void itemsCol.create.run({ name: 'Laptop', state: 'owned' })}>Add item</button>
-            {devs.records.map(d => <button key={d.record.id} onClick={() => void devCol?.delete.run(d.record.id)}>Remove</button>)}
-            {photo.url && photo.isInlineImage ? <img src={photo.url} alt={photo.filename} /> : null}
-            <span>{String(Boolean(specs.data))}</span>
-          </main>;
-        }`,
-          css: 'main{padding:16px}',
-        }),
-      ),
-  };
-
-  const workspace = env.createWorkspace({
-    inference,
     dataSources: corsSources,
     dataSourceUrl: 'https://api.example.com/api/app-data',
   });
   try {
     workspace.start();
-    // Pass writeModules: [DEVICES] (child only) — Topic 10 automatically keeps required parent BELONGINGS writable too!
     const job = workspace.submit(
       env.owner,
       'apps.build',
       { modules: [BELONGINGS, DEVICES], writeModules: [DEVICES], publish: false },
       'step8-features-1',
     );
-    await until(env.ledger, env.owner, job.id, 'succeeded');
-    assert.equal(
-      plannerMayWriteBelongings,
-      true,
-      'Required cross-module parent must stay write-eligible when child is writable',
-    );
-
-    const result = env.ledger.get(env.owner, job.id).result as { app: PersonalApp; versionId: string };
-    const manifest = result.app.manifest;
-    const belongingsBinding = manifest.bindings.find(b => b.module === BELONGINGS);
-    const devicesBinding = manifest.bindings.find(b => b.module === DEVICES);
+    const manifest = ((await until(env.ledger, env.owner, job.id, 'succeeded')).result as { app: PersonalApp }).app
+      .manifest;
+    assert.equal(plannerMayWriteBelongings, true);
+    assert.deepEqual(manifest.bindings.find(b => b.module === BELONGINGS)?.permissions, ['read', 'write']);
+    assert.deepEqual(manifest.bindings.find(b => b.module === DEVICES)?.permissions, ['read', 'delete']);
     const filesBinding = manifest.bindings.find(b => b.module === FILES_URI);
-
-    assert.deepEqual(belongingsBinding?.permissions, ['read', 'write']);
-    assert.deepEqual(devicesBinding?.permissions, ['read', 'delete']);
-    assert.ok(filesBinding, 'files/v1 must auto-attach when selected module links files/photos/manuals');
-    assert.deepEqual(filesBinding?.permissions, ['read']);
-    assert.deepEqual(filesBinding?.paths, ['file', 'file/content']);
+    assert.deepEqual([filesBinding?.permissions, filesBinding?.paths], [['read'], ['file', 'file/content']]);
     assert.equal(manifest.dataSources[0]?.corsDirect, true);
-    assert.equal(
-      manifest.services,
-      undefined,
-      'CORS-direct sources must omit Briand proxy services for zero server dependency',
+    assert.equal(manifest.services, undefined);
+  } finally {
+    await env.cleanup();
+  }
+});
+
+test('MicroAppService reads authoritative DWN app record (not 5-min listed cache) for publish expectedPublishedVersion CAS and revision builds', async () => {
+  const STOCKS = findModule('stock-watchlists')!.bundle.definition.module;
+  const env = await createMicroAppTestEnv({
+    prefix: 'auth-app-cas',
+    capturePreviews: false,
+    secret: 'auth-app-cas-regression-secret-32-bytes!',
+  });
+  let r2PutCalls = 0;
+  const mockR2 = createMockR2Publisher({
+    path: join(env.f.dir, 'auth-app-cas-r2.sqlite'),
+    ownershipSecret: 'auth-app-cas-r2-secret-min-32-bytes!',
+    onBeforePut: async () => {
+      r2PutCalls += 1;
+    },
+  });
+
+  let buildNum = 0;
+  let observedRevPrevDesc: string | undefined;
+  const workspace = env.createWorkspace({
+    inference: {
+      model: 'test-auth-cas',
+      models: testInferenceModels(),
+      run: async input => {
+        buildNum += 1;
+        const p = parsePlanningPayload(input.messages);
+        if (p.previousApp) observedRevPrevDesc = p.previousApp.description;
+        return reply(
+          simplePlanJson({
+            name: `Auth CAS App V${buildNum}`,
+            description: `Description V${buildNum}`,
+            uses: [{ module: STOCKS, path: 'watchlist', operation: 'read' }],
+          }),
+        );
+      },
+      generate: async () =>
+        reply(JSON.stringify(minimalAppSource(STOCKS, 'watchlist', { heading: `CAS V${buildNum}` }))),
+    },
+    publisher: mockR2.publisher,
+  });
+  try {
+    workspace.start();
+    const b1 = workspace.submit(
+      env.owner,
+      'apps.build',
+      { modules: [STOCKS], writeModules: [], publish: false },
+      'cas-b1',
     );
+    const b1Res = (await until(env.ledger, env.owner, b1.id, 'succeeded')).result as any;
+    const [appId, v1Id] = [b1Res.app.appId as string, b1Res.versionId as string];
+
+    const p1 = workspace.submit(env.owner, 'apps.publish', { appId, versionId: v1Id }, 'cas-p1');
+    await until(env.ledger, env.owner, p1.id, 'succeeded');
+    assert.equal(r2PutCalls, 1);
+
+    // Warm 5-min listed cache, then update DWN out-of-band without invalidating cache.
+    assert.equal((await workspace.apps(env.owner)).apps.find(a => a.appId === appId)?.publishedVersion, v1Id);
+    const liveRow = (await workspace.capture.records(env.owner, APPS_PROTOCOL_URI, 'app')).find(
+      r => r.data?.appId === appId,
+    )!;
+    const commitRes = await workspace.data(env.owner, {
+      operation: 'commit',
+      module: APPS_PROTOCOL_URI,
+      path: 'app',
+      operationId: 'out-of-band-dwn-update',
+      recordId: liveRow.id,
+      expectedDataCid: liveRow.dataCid,
+      data: {
+        ...liveRow.data,
+        publishedVersion: 'v-external-device-v2',
+        description: 'Authoritative Out-Of-Band Description',
+        updatedAt: new Date(Date.now() + 10_000).toISOString(),
+      },
+      tags: { key: sha256Hex(appId) },
+    });
+    assert.ok(commitRes && 'recordId' in commitRes && commitRes.recordId);
+    assert.equal((await workspace.apps(env.owner)).apps.find(a => a.appId === appId)?.publishedVersion, v1Id);
+
+    // Stale CAS rejects with STALE_PUBLISHED_VERSION before any R2 upload.
+    const staleJob = workspace.submit(
+      env.owner,
+      'apps.publish',
+      { appId, versionId: v1Id, expectedPublishedVersion: v1Id },
+      'cas-stale-publish',
+    );
+    assert.equal((await until(env.ledger, env.owner, staleJob.id, 'failed')).error?.code, 'STALE_PUBLISHED_VERSION');
+    assert.equal(r2PutCalls, 1);
+
+    // Revision build reads authoritative DWN description rather than stale listed cache.
+    const revJob = workspace.submit(
+      env.owner,
+      'apps.build',
+      { appId, modules: [STOCKS], writeModules: [], publish: false, request: 'Polish colors.' },
+      'cas-revise-authoritative',
+    );
+    await until(env.ledger, env.owner, revJob.id, 'succeeded');
+    assert.equal(observedRevPrevDesc, 'Authoritative Out-Of-Band Description');
+  } finally {
+    mockR2.close();
+    await env.cleanup();
+  }
+});
+
+test('exportAppSourceZip resolves child and parent dependencies from the live module directory', async () => {
+  const env = await createMicroAppTestEnv({
+    prefix: 'zip-live',
+    approveModules: ['warranties', 'belongings'],
+    secret: 'z'.repeat(32),
+  });
+  const workspace = env.createWorkspace({});
+  try {
+    const wUri = findModule('warranties')!.bundle.definition.module;
+    const bUri = findModule('belongings')!.bundle.definition.module;
+    const [appId, versionId] = ['app-zip-parent-live', `v-${'a'.repeat(40)}`];
+    await workspace.capture.upsertModule(
+      env.owner,
+      APPS_PROTOCOL_URI,
+      'appVersion',
+      `${appId}:${versionId}`,
+      {
+        schemaVersion: 1,
+        appId,
+        versionId,
+        artifactDigest: 'd'.repeat(64),
+        createdAt: '2026-01-01T00:00:00Z',
+        source: { tsx: 'export default function App(){return null;}', css: '' },
+        manifest: {
+          schemaVersion: 1,
+          appId,
+          name: 'Warranties',
+          description: 'Warranties',
+          runtimeVersion: 1,
+          dataSources: [],
+          bindings: [{ module: wUri, fingerprint: 'fw', paths: ['item/warranty'], permissions: ['read'] }],
+        },
+      },
+      'seed-zip',
+    );
+    const content =
+      (await workspace.microapps.exportAppSourceZip(env.owner, appId, versionId))?.zip.toString('utf8') ?? '';
+    assert.ok(content.includes(wUri), 'exported ZIP includes bound child module');
+    assert.ok(content.includes(bUri), 'exported ZIP transitively includes live parent module dependency');
   } finally {
     await env.cleanup();
   }

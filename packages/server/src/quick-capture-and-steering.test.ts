@@ -1,38 +1,43 @@
 import assert from 'node:assert/strict';
 import test from 'node:test';
 import express from 'express';
-import { findFileReferenceFields, FILES_PROTOCOL_URI } from '@briand/shared/files-protocol';
-import { BRIAND_PROTOCOL_URI } from '@briand/shared/briand-protocol';
-import { WORKSPACE_PROTOCOL_URI } from '@briand/shared/workspace-protocol';
-import { PROTOCOL_CATALOG } from '@briand/shared/protocol-catalog';
+import type { AppArtifact } from '@briand/shared/app-artifacts';
 import type {
   BackgroundDataOperation,
   BackgroundDataRecord,
   BackgroundDataResult,
 } from '@briand/shared/background-data';
+import { BRIAND_PROTOCOL_URI } from '@briand/shared/briand-protocol';
+import { findFileReferenceFields, FILES_PROTOCOL_URI } from '@briand/shared/files-protocol';
+import { PROTOCOL_CATALOG } from '@briand/shared/protocol-catalog';
+import { APPS_PROTOCOL_URI, WORKSPACE_PROTOCOL_URI } from '@briand/shared/workspace-protocol';
 import { BackgroundJobLedger } from './background-jobs.js';
 import { BackgroundJobRunner } from './background-job-runner.js';
+import { createBackgroundRouter } from './background-routes.js';
+import { BackgroundWorkspace } from './background-workspace.js';
 import { CaptureService } from './capture/index.js';
 import { BackgroundChatService } from './chat/index.js';
-import { BackgroundWorkspace } from './background-workspace.js';
-import { MicroAppService } from './microapps/index.js';
-import { createBackgroundRouter } from './background-routes.js';
-import { InferenceAuth } from './inference-auth.js';
 import type { CloudCoordinator } from './cloud-coordinator.js';
-import type { AppArtifact } from '@briand/shared/app-artifacts';
-import { APPS_PROTOCOL_URI } from '@briand/shared/workspace-protocol';
-import { isCompoundMultiStepRequest, TURN_PLAN_WAIT_CODE } from './turn-plan.js';
 import type { InferenceProvider, InferenceRequest, InferenceResult } from './inference.js';
 import { OpenRouterClient } from './inference.js';
-import { createStubInference, generateResult, inferenceResult } from './test-support/background-workspace-harness.js';
+import { InferenceAuth } from './inference-auth.js';
+import { MicroAppService } from './microapps/index.js';
+import {
+  allowAllSafety,
+  createStubInference,
+  execTool,
+  generateResult,
+  inferenceResult,
+} from './test-support/background-workspace-harness.js';
+import { isCompoundMultiStepRequest, TURN_PLAN_WAIT_CODE } from './turn-plan.js';
 
 const SECRET = Buffer.from('briand-quick-capture-steering-test-secret-32b!');
 const OWNER = 'did:dht:quick-capture-owner';
-const BOOKMARKS_URI = PROTOCOL_CATALOG.find(b => b.id === 'bookmarks')!.definition.module;
+const BOOKMARKS_BUNDLE = PROTOCOL_CATALOG.find(b => b.id === 'bookmarks')!;
+const BOOKMARKS_URI = BOOKMARKS_BUNDLE.definition.module;
 const BILLS_BUNDLE = PROTOCOL_CATALOG.find(b => b.id === 'bills')!;
 const BILLS_URI = BILLS_BUNDLE.definition.module;
 const BUDGETS_BUNDLE = PROTOCOL_CATALOG.find(b => b.id === 'budgets')!;
-const BOOKMARKS_BUNDLE = PROTOCOL_CATALOG.find(b => b.id === 'bookmarks')!;
 const EXPENSES_URI = PROTOCOL_CATALOG.find(b => b.id === 'expenses')?.definition.module ?? BOOKMARKS_URI;
 
 function makeRecord(
@@ -83,6 +88,38 @@ function makeFakeInference(handlers: {
           { usage: { promptTokens: 10, completionTokens: 5, totalTokens: 15 }, model: 'fixture-model' },
         )),
   });
+}
+
+function makeRunCtx(
+  ledger: BackgroundJobLedger,
+  lease: NonNullable<ReturnType<BackgroundJobLedger['claim']>>,
+  extra: Record<string, unknown> = {},
+) {
+  return {
+    lease,
+    signal: new AbortController().signal,
+    assertActive() {},
+    checkpoint(stage: string, value: unknown) {
+      ledger.checkpoint(lease, stage, value);
+    },
+    ...extra,
+  };
+}
+
+function stagePendingPlan(
+  ledger: BackgroundJobLedger,
+  kind: 'assistant.turn',
+  title: string,
+  input: Record<string, unknown>,
+  idempotencyKey: string,
+  steps = [{ id: 's1', title: 'Step 1', enabled: true }],
+  summary = 'Test plan',
+) {
+  const job = ledger.enqueue({ ownerDid: OWNER, kind, title, input, idempotencyKey });
+  const lease = ledger.claim(10_000, [kind])!;
+  ledger.checkpoint(lease, 'plan_preview', { plan: { summary, steps, status: 'pending' } });
+  ledger.wait(lease, 'waiting_review', { code: TURN_PLAN_WAIT_CODE, message: 'Review plan' });
+  return job;
 }
 
 function makeInMemoryData(initialModules: string[] = [BRIAND_PROTOCOL_URI, WORKSPACE_PROTOCOL_URI]) {
@@ -251,26 +288,18 @@ test('#6: BackgroundJobLedger steering validation, secret rejection, limit, cons
 test('#6: BackgroundJobLedger decidePlan validates approve/skip/secrets/state transitions', () => {
   const ledger = new BackgroundJobLedger({ path: ':memory:', secret: SECRET });
   try {
-    const job = ledger.enqueue({
-      ownerDid: OWNER,
-      kind: 'assistant.turn',
-      title: 'Compound',
-      input: { text: 'Find events and build an app' },
-      idempotencyKey: 'plan-1',
-    });
-    const lease = ledger.claim(10_000, ['assistant.turn'])!;
-    ledger.checkpoint(lease, 'plan_preview', {
-      plan: {
-        summary: 'Two steps.',
-        steps: [
-          { id: 's1', title: 'Find events', enabled: true },
-          { id: 's2', title: 'Build app', enabled: true },
-        ],
-        status: 'pending',
-      },
-    });
-    ledger.wait(lease, 'waiting_review', { code: TURN_PLAN_WAIT_CODE, message: 'Review plan' });
-
+    const job = stagePendingPlan(
+      ledger,
+      'assistant.turn',
+      'Compound',
+      { text: 'Find events and build an app' },
+      'plan-1',
+      [
+        { id: 's1', title: 'Find events', enabled: true },
+        { id: 's2', title: 'Build app', enabled: true },
+      ],
+      'Two steps.',
+    );
     assert.throws(
       () =>
         ledger.decidePlan(OWNER, job.id, {
@@ -305,17 +334,18 @@ test('#6: BackgroundJobLedger decidePlan validates approve/skip/secrets/state tr
 });
 
 test('#6: isCompoundMultiStepRequest stays silent on simple turns and pauses only on compound work', () => {
-  assert.equal(isCompoundMultiStepRequest('What is the weather in Miami?'), false);
-  assert.equal(isCompoundMultiStepRequest('Save AAPL to my watchlist.'), false);
-  assert.equal(
-    isCompoundMultiStepRequest('Find Art Basel events and save them to my calendar and add venues to Places.'),
-    true,
-  );
-  assert.equal(isCompoundMultiStepRequest('Find top 5 coffee shops and build an interactive map app.'), true);
-  assert.equal(isCompoundMultiStepRequest('Make me a plan to organize my summer trip and tasks.'), true);
-  assert.equal(isCompoundMultiStepRequest('Find coffee shops and build an app', { quickCapture: true }), false);
-  assert.equal(isCompoundMultiStepRequest('Find coffee shops and build an app', { voiceMode: true }), false);
-  assert.equal(isCompoundMultiStepRequest('Find coffee shops and build an app', { voiceDump: true }), false);
+  for (const [text, opts, expected] of [
+    ['What is the weather in Miami?', undefined, false],
+    ['Save AAPL to my watchlist.', undefined, false],
+    ['Find Art Basel events and save them to my calendar and add venues to Places.', undefined, true],
+    ['Find top 5 coffee shops and build an interactive map app.', undefined, true],
+    ['Make me a plan to organize my summer trip and tasks.', undefined, true],
+    ['Find coffee shops and build an app', { quickCapture: true }, false],
+    ['Find coffee shops and build an app', { voiceMode: true }, false],
+    ['Find coffee shops and build an app', { voiceDump: true }, false],
+  ] as const) {
+    assert.equal(isCompoundMultiStepRequest(text, opts), expected, text);
+  }
 });
 
 test('#6: OpenRouterClient injects mid-flight steering between rounds and emits steering events', async () => {
@@ -391,56 +421,44 @@ test('#6: OpenRouterClient injects mid-flight steering between rounds and emits 
   );
 });
 
-test('#7: CaptureService gates uncertainFields for review and promotes standalone keepOriginalFiles after approval', async () => {
-  const mem = makeInMemoryData([BRIAND_PROTOCOL_URI, WORKSPACE_PROTOCOL_URI, BOOKMARKS_URI, FILES_PROTOCOL_URI]);
-  const capture = new CaptureService({ data: mem.exec });
-  const ledger = new BackgroundJobLedger({ path: ':memory:', secret: SECRET });
-  try {
-    ledger.enqueue({
-      ownerDid: OWNER,
-      kind: 'capture.records',
-      title: 'Quick capture',
-      input: { source: 'site', sourceId: 'qc-1', text: 'Receipt scan' },
-      idempotencyKey: 'qc-job-1',
-    });
+test('#7: CaptureService gates uncertainFields/keepOriginalFiles and auto-links bills.bill.document without pre-approval promotion', async () => {
+  const setupCapture = (modules: string[], title: string, input: Record<string, unknown>, key: string) => {
+    const mem = makeInMemoryData([BRIAND_PROTOCOL_URI, WORKSPACE_PROTOCOL_URI, FILES_PROTOCOL_URI, ...modules]);
+    const capture = new CaptureService({ data: mem.exec });
+    const ledger = new BackgroundJobLedger({ path: ':memory:', secret: SECRET });
+    ledger.enqueue({ ownerDid: OWNER, kind: 'capture.records', title, input, idempotencyKey: key });
     const lease = ledger.claim(10_000, ['capture.records'])!;
-    const ctx = {
-      lease,
-      signal: new AbortController().signal,
-      assertActive() {},
-      checkpoint(stage: string, value: unknown) {
-        ledger.checkpoint(lease, stage, value);
+    return { mem, capture, ledger, lease, ctx: makeRunCtx(ledger, lease) };
+  };
+
+  // 1) uncertainFields gates review and promotes standalone keepOriginalFiles after approval
+  const bookmarkInput = {
+    source: 'site' as const,
+    sourceId: 'qc-1',
+    text: 'https://example.com/receipt Receipt scan',
+    candidates: [
+      {
+        module: BOOKMARKS_URI,
+        path: 'bookmark',
+        data: { title: 'Receipt page', url: 'https://example.com/receipt' },
+        excerpt: 'Receipt scan',
+        confidence: 0.99,
+        uncertainFields: [{ field: 'title', reason: 'Blurry top corner' }],
+        sourceAttachments: [{ recordId: 'att-99', filename: 'receipt.jpg', mimeType: 'image/jpeg' }],
       },
-    };
-
-    const candidateInput = {
-      source: 'site' as const,
-      sourceId: 'qc-1',
-      text: 'https://example.com/receipt Receipt scan',
-      candidates: [
-        {
-          module: BOOKMARKS_URI,
-          path: 'bookmark',
-          data: { title: 'Receipt page', url: 'https://example.com/receipt' },
-          excerpt: 'Receipt scan',
-          confidence: 0.99,
-          uncertainFields: [{ field: 'title', reason: 'Blurry top corner' }],
-          sourceAttachments: [{ recordId: 'att-99', filename: 'receipt.jpg', mimeType: 'image/jpeg' }],
-        },
-      ],
-    };
-
-    await assert.rejects(capture.run(candidateInput, ctx, { directRequest: true }), (err: unknown) => {
+    ],
+  };
+  const s1 = setupCapture([BOOKMARKS_URI], 'Quick capture', bookmarkInput, 'qc-job-1');
+  try {
+    await assert.rejects(s1.capture.run(bookmarkInput, s1.ctx, { directRequest: true }), (err: unknown) => {
       const w = err as { status?: string; message?: string };
       return w.status === 'waiting_review' && /low confidence/i.test(w.message ?? '');
     });
-
-    const reviews = await capture.reviews(OWNER);
+    const reviews = await s1.capture.reviews(OWNER);
     assert.equal(reviews.length, 1);
     assert.equal(reviews[0]!.candidate.uncertainFields?.[0]?.field, 'title');
 
-    // Approve with keepOriginalFiles = true (bookmark has no native file reference field)
-    await capture.decideReview(
+    await s1.capture.decideReview(
       OWNER,
       reviews[0]!.reviewId,
       'approved',
@@ -451,76 +469,56 @@ test('#7: CaptureService gates uncertainFields for review and promotes standalon
       undefined,
       true,
     );
-    const completed = await capture.run(
-      candidateInput,
-      { ...ctx, lease: { ...lease, checkpoint: undefined } },
+    const completed = await s1.capture.run(
+      bookmarkInput,
+      { ...s1.ctx, lease: { ...s1.lease, checkpoint: undefined } },
       { directRequest: true },
     );
     assert.equal((completed.result as { records: Array<{ status: string }> }).records[0]?.status, 'saved');
-    assert.ok(mem.promotedOps.some(id => id.startsWith('file-keep:') && id.endsWith(':att-99')));
+    assert.ok(s1.mem.promotedOps.some(id => id.startsWith('file-keep:') && id.endsWith(':att-99')));
   } finally {
-    ledger.close();
+    s1.ledger.close();
   }
-});
 
-test('#7: CaptureService auto-links bills.bill.document without pre-approval promotion, then promotes on approval', async () => {
-  const mem = makeInMemoryData([BRIAND_PROTOCOL_URI, WORKSPACE_PROTOCOL_URI, BILLS_URI, FILES_PROTOCOL_URI]);
-  const capture = new CaptureService({ data: mem.exec });
-  const ledger = new BackgroundJobLedger({ path: ':memory:', secret: SECRET });
-  try {
-    ledger.enqueue({
-      ownerDid: OWNER,
-      kind: 'capture.records',
-      title: 'Bill scan',
-      input: { source: 'site', sourceId: 'bill-qc-1', text: 'Electric utility bill due 2026-01-15' },
-      idempotencyKey: 'bill-qc-job-1',
-    });
-    const lease = ledger.claim(10_000, ['capture.records'])!;
-    const ctx = {
-      lease,
-      signal: new AbortController().signal,
-      assertActive() {},
-      checkpoint(stage: string, value: unknown) {
-        ledger.checkpoint(lease, stage, value);
+  // 2) bills.bill.document auto-links without pre-approval promotion, then promotes on approval
+  const billInput = {
+    source: 'site' as const,
+    sourceId: 'bill-qc-1',
+    text: 'Electric utility bill due 2026-01-15',
+    candidates: [
+      {
+        module: BILLS_URI,
+        path: 'bill',
+        data: { payee: 'Electric utility', state: 'due', dueOn: '2026-01-15' },
+        excerpt: 'Electric utility bill',
+        confidence: 0.99,
+        requireReview: true,
+        sourceAttachments: [{ recordId: 'att-bill-42', filename: 'electric-bill.pdf', mimeType: 'application/pdf' }],
       },
-    };
-    const billInput = {
-      source: 'site' as const,
-      sourceId: 'bill-qc-1',
-      text: 'Electric utility bill due 2026-01-15',
-      candidates: [
-        {
-          module: BILLS_URI,
-          path: 'bill',
-          data: { payee: 'Electric utility', state: 'due', dueOn: '2026-01-15' },
-          excerpt: 'Electric utility bill',
-          confidence: 0.99,
-          requireReview: true,
-          sourceAttachments: [{ recordId: 'att-bill-42', filename: 'electric-bill.pdf', mimeType: 'application/pdf' }],
-        },
-      ],
-    };
-
+    ],
+  };
+  const s2 = setupCapture([BILLS_URI], 'Bill scan', billInput, 'bill-qc-job-1');
+  try {
     await assert.rejects(
-      capture.run(billInput, ctx, { directRequest: true, requireReview: true }),
+      s2.capture.run(billInput, s2.ctx, { directRequest: true, requireReview: true }),
       (err: unknown) => (err as { status?: string }).status === 'waiting_review',
     );
-    assert.equal(mem.promotedOps.length, 0, 'Must never promote attachments before owner approves review card');
-    const reviews = await capture.reviews(OWNER);
+    assert.equal(s2.mem.promotedOps.length, 0, 'Must never promote attachments before owner approves review card');
+    const reviews = await s2.capture.reviews(OWNER);
     assert.equal(reviews.length, 1);
     assert.equal(reviews[0]!.candidate.fileLinks?.[0]?.field, 'document');
     assert.equal(reviews[0]!.candidate.fileLinks?.[0]?.targetRecordId, 'att-bill-42');
 
-    await capture.decideReview(OWNER, reviews[0]!.reviewId, 'approved', 'req-bill-approve');
-    const completed = await capture.run(
+    await s2.capture.decideReview(OWNER, reviews[0]!.reviewId, 'approved', 'req-bill-approve');
+    const completed = await s2.capture.run(
       billInput,
-      { ...ctx, lease: { ...lease, checkpoint: undefined } },
+      { ...s2.ctx, lease: { ...s2.lease, checkpoint: undefined } },
       { directRequest: true, requireReview: true },
     );
     assert.equal((completed.result as { records: Array<{ status: string }> }).records[0]?.status, 'saved');
-    assert.equal(mem.promotedOps.length, 1);
-    assert.ok(mem.promotedOps[0]!.startsWith('file-promote:'));
-    const savedBill = [...mem.store.values()].find(r => r.module === BILLS_URI && r.path === 'bill');
+    assert.equal(s2.mem.promotedOps.length, 1);
+    assert.ok(s2.mem.promotedOps[0]!.startsWith('file-promote:'));
+    const savedBill = [...s2.mem.store.values()].find(r => r.module === BILLS_URI && r.path === 'bill');
     assert.ok(savedBill);
     assert.deepEqual(savedBill!.data.document, {
       recordId: 'file-att-bill-42',
@@ -529,157 +527,57 @@ test('#7: CaptureService auto-links bills.bill.document without pre-approval pro
       contextId: 'file-att-bill-42',
     });
   } finally {
-    ledger.close();
+    s2.ledger.close();
   }
 });
 
-test('#6: MicroAppService consumes mid-flight steering during build and falls back safely to lastVerified if steered rebuild fails', async () => {
-  const mem = makeInMemoryData([BRIAND_PROTOCOL_URI, WORKSPACE_PROTOCOL_URI, APPS_PROTOCOL_URI, BOOKMARKS_URI]);
-  const ledger = new BackgroundJobLedger({ path: ':memory:', secret: SECRET });
-  const runner = new BackgroundJobRunner(ledger);
-  let buildCall = 0;
-  let steerDelivered = false;
-  const seenClarifications: string[] = [];
-
-  const workspace = new BackgroundWorkspace(
+test('#6 & #6b: MicroAppService consumes post-verify steering and restores verified v1 on build/size/timeout failures', async () => {
+  const cases = [
     {
-      jobs: ledger,
-      jobRunner: runner,
-      executeBackgroundData: mem.exec,
-      async appArtifact(
-        _owner: string,
-        op: { operation: string; package?: { source: { tsx: string; css: string } } },
-      ): Promise<AppArtifact> {
-        if (op.operation === 'build') {
-          buildCall += 1;
-          if (buildCall >= 2) {
-            // Simulate a broken steered candidate so restorePreviousArtifact must recover v1.
-            throw Object.assign(new Error('Broken steered candidate'), { code: 'APP_BUILD_INVALID' });
-          }
-          return {
-            appId: 'app-steer-test',
-            versionId: `v-${'1'.repeat(40)}`,
-            digest: 'd'.repeat(64),
-            files: [],
-            verification: {
-              status: 'verified',
-              structuralPassed: true,
-              requiredViews: [
-                { id: 'desktop-overview', completed: true },
-                { id: 'mobile-overview', completed: true },
-                { id: 'connect-screen', completed: true },
-              ],
-              timedOut: false,
-            },
-          };
-        }
-        return {
-          appId: 'app-steer-test',
-          versionId: `v-${'1'.repeat(40)}`,
-          digest: 'd'.repeat(64),
-          files: [],
-        };
-      },
-    } as unknown as CloudCoordinator,
-    {
-      inference: makeFakeInference({
-        async run() {
-          return inferenceResult(
-            JSON.stringify({
-              name: 'Bookmark Shelf',
-              description: 'Read saved bookmarks.',
-              workflow: {
-                outcome: 'Browse saved bookmarks.',
-                interactions: [
-                  {
-                    description: 'View bookmarks.',
-                    uses: [{ module: BOOKMARKS_URI, path: 'bookmark', operation: 'read' }],
-                  },
-                ],
-              },
-              dataSources: [],
-            }),
-            {
-              model: 'fixture-model',
-              usage: { promptTokens: 10, completionTokens: 10, totalTokens: 20 },
-              durationMs: 5,
-              generationIds: ['gen-plan'],
-              sources: [],
-            },
-          );
-        },
-        async generate(req) {
-          seenClarifications.push(req.prompt);
-          const broken = seenClarifications.length >= 2;
-          return generateResult(
-            JSON.stringify({
-              tsx: broken
-                ? 'export default function App() { return <div>steered broken</div>; }'
-                : 'export default function App() { return <div>verified v1</div>; }',
-              css: 'div { padding: 12px; }',
-            }),
-            { usage: { promptTokens: 10, completionTokens: 10, totalTokens: 20 }, model: 'fixture-model' },
-          );
-        },
-      }),
+      code: 'APP_BUILD_INVALID',
+      status: undefined,
+      message: 'Broken steered candidate',
+      note: 'Use compact cards layout',
+      versionId: `v-${'1'.repeat(40)}`,
+      expectSingleRebuild: false,
     },
-  );
-  const service = new MicroAppService(workspace);
-  try {
-    ledger.enqueue({
-      ownerDid: OWNER,
-      kind: 'apps.build',
-      title: 'Build Bookmark Shelf',
-      input: { modules: [BOOKMARKS_URI], request: 'Show my bookmarks.', interactive: false, publish: false },
-      idempotencyKey: 'app-steer-1',
-    });
-    const lease = ledger.claim(30_000, ['apps.build'])!;
-    const out = await service.build(lease.input, {
-      lease,
-      signal: new AbortController().signal,
-      assertActive() {},
-      checkpoint(stage, value) {
-        ledger.checkpoint(lease, stage, value);
-      },
-      consumeSteerings() {
-        if (buildCall === 1 && !steerDelivered) {
-          steerDelivered = true;
-          return [{ id: 'st-build-1', text: 'Use compact cards layout', createdAt: new Date().toISOString() }];
-        }
-        return [];
-      },
-    });
-    assert.ok(steerDelivered, 'Post-verify steering should be consumed');
-    assert.ok(seenClarifications.length >= 2, 'Steering should trigger a rebuild pass');
-    assert.ok(seenClarifications[1]!.includes('Use compact cards layout'));
-    assert.equal(
-      (out.result as { versionId: string }).versionId,
-      `v-${'1'.repeat(40)}`,
-      'Must fall back cleanly to lastVerified v1',
-    );
-    const savedVersions = await service.versions(OWNER, (out.result as { app: { appId: string } }).app.appId);
-    assert.equal(savedVersions.length, 1);
-    assert.ok(
-      savedVersions[0]!.source.tsx.includes('verified v1'),
-      'Persisted appVersion must contain restored verified v1 source',
-    );
-  } finally {
-    await runner.close();
-    ledger.close();
-  }
-});
+    {
+      code: 'APP_ARTIFACT_TOO_LARGE',
+      status: 422,
+      message: 'Steered artifact exceeded 16 MiB',
+      note: 'Add heavy chart',
+      versionId: `v-${'2'.repeat(40)}`,
+      expectSingleRebuild: true,
+    },
+    {
+      code: 'APP_VERIFICATION_TIMEOUT',
+      status: 504,
+      message: 'Steered candidate timed out during verification',
+      note: 'Add heavy chart',
+      versionId: `v-${'2'.repeat(40)}`,
+      expectSingleRebuild: true,
+    },
+  ] as const;
 
-test('#6b: post-verify steering restores verified v1 on APP_ARTIFACT_TOO_LARGE and infra/timeout failures', async () => {
-  for (const failure of [
-    { code: 'APP_ARTIFACT_TOO_LARGE', status: 422, message: 'Steered artifact exceeded 16 MiB' },
-    { code: 'APP_VERIFICATION_TIMEOUT', status: 504, message: 'Steered candidate timed out during verification' },
-  ]) {
+  const planJson = JSON.stringify({
+    name: 'Bookmark Shelf',
+    description: 'Read saved bookmarks.',
+    workflow: {
+      outcome: 'Browse saved bookmarks.',
+      interactions: [
+        { description: 'View bookmarks.', uses: [{ module: BOOKMARKS_URI, path: 'bookmark', operation: 'read' }] },
+      ],
+    },
+    dataSources: [],
+  });
+
+  for (const c of cases) {
     const mem = makeInMemoryData([BRIAND_PROTOCOL_URI, WORKSPACE_PROTOCOL_URI, APPS_PROTOCOL_URI, BOOKMARKS_URI]);
     const ledger = new BackgroundJobLedger({ path: ':memory:', secret: SECRET });
     const runner = new BackgroundJobRunner(ledger);
     let buildCall = 0;
     let steerDelivered = false;
-    let genCount = 0;
+    const seenClarifications: string[] = [];
     const checkpoints: Array<{ stage: string; value: Record<string, unknown> }> = [];
 
     const workspace = new BackgroundWorkspace(
@@ -691,12 +589,15 @@ test('#6b: post-verify steering restores verified v1 on APP_ARTIFACT_TOO_LARGE a
           if (op.operation === 'build') {
             buildCall += 1;
             if (buildCall >= 2) {
-              throw Object.assign(new Error(failure.message), { code: failure.code, status: failure.status });
+              throw Object.assign(new Error(c.message), {
+                code: c.code,
+                ...(c.status !== undefined ? { status: c.status } : {}),
+              });
             }
             return {
-              appId: 'app-steer-fallback',
-              versionId: `v-${'2'.repeat(40)}`,
-              digest: 'e'.repeat(64),
+              appId: 'app-steer-test',
+              versionId: c.versionId,
+              digest: 'd'.repeat(64),
               files: [],
               verification: {
                 status: 'verified',
@@ -710,47 +611,25 @@ test('#6b: post-verify steering restores verified v1 on APP_ARTIFACT_TOO_LARGE a
               },
             };
           }
-          return {
-            appId: 'app-steer-fallback',
-            versionId: `v-${'2'.repeat(40)}`,
-            digest: 'e'.repeat(64),
-            files: [],
-          };
+          return { appId: 'app-steer-test', versionId: c.versionId, digest: 'd'.repeat(64), files: [] };
         },
       } as unknown as CloudCoordinator,
       {
         inference: makeFakeInference({
-          async run() {
-            return inferenceResult(
-              JSON.stringify({
-                name: 'Bookmark Shelf',
-                description: 'Read saved bookmarks.',
-                workflow: {
-                  outcome: 'Browse saved bookmarks.',
-                  interactions: [
-                    {
-                      description: 'View bookmarks.',
-                      uses: [{ module: BOOKMARKS_URI, path: 'bookmark', operation: 'read' }],
-                    },
-                  ],
-                },
-                dataSources: [],
-              }),
-              {
-                model: 'fixture-model',
-                usage: { promptTokens: 10, completionTokens: 10, totalTokens: 20 },
-                durationMs: 5,
-                generationIds: ['gen-plan'],
-                sources: [],
-              },
-            );
-          },
-          async generate() {
-            genCount += 1;
+          run: async () =>
+            inferenceResult(planJson, {
+              model: 'fixture-model',
+              usage: { promptTokens: 10, completionTokens: 10, totalTokens: 20 },
+              durationMs: 5,
+              generationIds: ['gen-plan'],
+              sources: [],
+            }),
+          generate: async req => {
+            seenClarifications.push(req.prompt);
             return generateResult(
               JSON.stringify({
                 tsx:
-                  genCount >= 2
+                  seenClarifications.length >= 2
                     ? 'export default function App() { return <div>steered broken</div>; }'
                     : 'export default function App() { return <div>verified v1</div>; }',
                 css: 'div { padding: 12px; }',
@@ -768,33 +647,36 @@ test('#6b: post-verify steering restores verified v1 on APP_ARTIFACT_TOO_LARGE a
         kind: 'apps.build',
         title: 'Build Bookmark Shelf',
         input: { modules: [BOOKMARKS_URI], request: 'Show my bookmarks.', interactive: false, publish: false },
-        idempotencyKey: `app-steer-${failure.code}`,
+        idempotencyKey: `app-steer-${c.code}`,
       });
       const lease = ledger.claim(30_000, ['apps.build'])!;
-      const out = await service.build(lease.input, {
-        lease,
-        signal: new AbortController().signal,
-        assertActive() {},
-        checkpoint(stage, value) {
-          checkpoints.push({ stage, value: structuredClone(value as Record<string, unknown>) });
-          ledger.checkpoint(lease, stage, value);
-        },
-        consumeSteerings() {
-          if (buildCall === 1 && !steerDelivered) {
-            steerDelivered = true;
-            return [{ id: `st-${failure.code}`, text: 'Add heavy chart', createdAt: new Date().toISOString() }];
-          }
-          return [];
-        },
-      });
-      assert.equal(buildCall, 2, `${failure.code}: should fall back directly after steered build failure`);
-      assert.equal((out.result as { versionId: string }).versionId, `v-${'2'.repeat(40)}`, failure.code);
-      const versions = await service.versions(OWNER, (out.result as { app: { appId: string } }).app.appId);
-      assert.equal(versions.length, 1);
-      assert.ok(versions[0]!.source.tsx.includes('verified v1'), `${failure.code}: must restore verified v1 source`);
-      const savingCheckpoint = checkpoints.find(c => c.stage === 'saving_app')?.value;
-      assert.equal(savingCheckpoint?.nextRepairKind, undefined, `${failure.code}: nextRepairKind cleared`);
-      assert.equal(savingCheckpoint?.lastCodeTruncated, false, `${failure.code}: lastCodeTruncated cleared`);
+      const out = await service.build(
+        lease.input,
+        makeRunCtx(ledger, lease, {
+          checkpoint(stage: string, value: unknown) {
+            checkpoints.push({ stage, value: structuredClone(value as Record<string, unknown>) });
+            ledger.checkpoint(lease, stage, value);
+          },
+          consumeSteerings() {
+            if (buildCall === 1 && !steerDelivered) {
+              steerDelivered = true;
+              return [{ id: `st-${c.code}`, text: c.note, createdAt: new Date().toISOString() }];
+            }
+            return [];
+          },
+        }),
+      );
+      assert.ok(steerDelivered, `${c.code}: post-verify steering should be consumed`);
+      assert.ok(seenClarifications.length >= 2 && seenClarifications[1]!.includes(c.note), c.code);
+      if (c.expectSingleRebuild)
+        assert.equal(buildCall, 2, `${c.code}: falls back directly after steered build failure`);
+      assert.equal((out.result as { versionId: string }).versionId, c.versionId, c.code);
+      const savedVersions = await service.versions(OWNER, (out.result as { app: { appId: string } }).app.appId);
+      assert.equal(savedVersions.length, 1);
+      assert.ok(savedVersions[0]!.source.tsx.includes('verified v1'), `${c.code}: restores verified v1 source`);
+      const savingCheckpoint = checkpoints.find(cp => cp.stage === 'saving_app')?.value;
+      assert.equal(savingCheckpoint?.nextRepairKind, undefined, `${c.code}: nextRepairKind cleared`);
+      assert.equal(savingCheckpoint?.lastCodeTruncated, false, `${c.code}: lastCodeTruncated cleared`);
     } finally {
       await runner.close();
       ledger.close();
@@ -808,11 +690,7 @@ test('#6 & #7: BackgroundChatService plan preview wait/resume + trace provenance
   const runner = new BackgroundJobRunner(ledger);
   let lastInferenceReq: InferenceRequest | undefined;
   const workspace = new BackgroundWorkspace(
-    {
-      jobs: ledger,
-      jobRunner: runner,
-      executeBackgroundData: mem.exec,
-    } as unknown as CloudCoordinator,
+    { jobs: ledger, jobRunner: runner, executeBackgroundData: mem.exec } as unknown as CloudCoordinator,
     {
       inference: makeFakeInference({
         async run(req) {
@@ -844,14 +722,7 @@ test('#6 & #7: BackgroundChatService plan preview wait/resume + trace provenance
     });
     const lease = ledger.claim(10_000, ['assistant.turn'])!;
     await assert.rejects(
-      chat.run(lease.input, {
-        lease,
-        signal: new AbortController().signal,
-        assertActive() {},
-        checkpoint(stage, value) {
-          ledger.checkpoint(lease, stage, value);
-        },
-      }),
+      chat.run(lease.input, makeRunCtx(ledger, lease)),
       (err: unknown) => (err as { code?: string }).code === TURN_PLAN_WAIT_CODE,
     );
     ledger.wait(lease, 'waiting_review', { code: TURN_PLAN_WAIT_CODE, message: 'Review plan' });
@@ -859,15 +730,12 @@ test('#6 & #7: BackgroundChatService plan preview wait/resume + trace provenance
     assert.equal(decided.status, 'queued');
 
     const lease2 = ledger.claim(10_000, ['assistant.turn'])!;
-    const out = await chat.run(lease2.input, {
-      lease: lease2,
-      signal: new AbortController().signal,
-      assertActive() {},
-      checkpoint(stage, value) {
-        ledger.checkpoint(lease2, stage, value);
-      },
-      consumeSteerings: () => [{ id: 'st-1', text: 'Keep reply short', createdAt: new Date().toISOString() }],
-    });
+    const out = await chat.run(
+      lease2.input,
+      makeRunCtx(ledger, lease2, {
+        consumeSteerings: () => [{ id: 'st-1', text: 'Keep reply short', createdAt: new Date().toISOString() }],
+      }),
+    );
     assert.equal(lastInferenceReq?.approvedPlan?.userNote, 'Prefer free events');
     const runTrace = (out.result as { run: { plan?: { status: string }; steerings?: Array<{ text: string }> } }).run;
     assert.equal(runTrace.plan?.status, 'approved');
@@ -949,35 +817,24 @@ test('Batch 1 regressions: decideTurnPlan rejects malformed non-object steps wit
   const workspace = new BackgroundWorkspace(
     { jobs: ledger, jobRunner: fakeRunner, executeBackgroundData: mem.exec } as unknown as CloudCoordinator,
     {
-      safety: {
-        async check() {
-          return {
-            allowed: true,
-            categories: [],
-            durationMs: 1,
-            model: 'guard',
-            version: 'v1',
-            usage: { promptTokens: 1, completionTokens: 1, totalTokens: 2 },
-          };
-        },
-      },
+      safety: allowAllSafety(),
       inference: makeFakeInference({
         run: async req => {
           seenRequests.push(req);
           passCount++;
           if (passCount === 1) {
-            // Consume mid-flight steering during Pass 1, then pause via a tool wait!
             const notes = req.pollSteering?.() ?? [];
             assert.deepEqual(notes, ['Use concise bullet points and exclude paid events.']);
-            const saveTool = req.tools!.find(t => t.definition.function.name === 'records_save')!;
-            await saveTool.execute(
+            await execTool(
+              req,
+              'records_save',
               {
                 module: BOOKMARKS_URI,
                 path: 'bookmark',
                 records: [{ url: 'https://miami.example/free', title: 'Free Miami Conf' }],
                 requireReview: true,
               },
-              { signal: new AbortController().signal, callId: 'save-steer-1' },
+              'save-steer-1',
             );
             return inferenceResult('Staged Free Miami Conf for review.', { model: 'fake' });
           }
@@ -990,23 +847,19 @@ test('Batch 1 regressions: decideTurnPlan rejects malformed non-object steps wit
 
   try {
     // 1. decideTurnPlan rejects non-object steps ([null], ["bad"]) and non-string userNote with 400 instead of 500 TypeError
-    const planJob = ledger.enqueue({
-      ownerDid: OWNER,
-      kind: 'assistant.turn',
-      title: 'Malformed plan test',
-      input: {
+    const planJob = stagePendingPlan(
+      ledger,
+      'assistant.turn',
+      'Malformed plan test',
+      {
         text: 'Find 3 conferences in Miami, save them, and build a calendar app.',
         conversationKey: 'conv-bad-plan-0001',
         planPreview: 'always',
       },
-      idempotencyKey: 'bad-plan-1',
-    });
-    const planLease = ledger.claim(10_000, ['assistant.turn'])!;
-    ledger.checkpoint(planLease, 'plan_preview', {
-      plan: { summary: 'Plan', steps: [{ id: 's1', title: 'Step 1', enabled: true }], status: 'pending' },
-    });
-    ledger.wait(planLease, 'waiting_review', { code: TURN_PLAN_WAIT_CODE, message: 'Review plan' });
-
+      'bad-plan-1',
+      [{ id: 's1', title: 'Step 1', enabled: true }],
+      'Plan',
+    );
     for (const badPayload of [
       { action: 'approve', steps: [null] },
       { action: 'approve', steps: ['not-an-object'] },
@@ -1030,21 +883,18 @@ test('Batch 1 regressions: decideTurnPlan rejects malformed non-object steps wit
     const leasePass1 = ledger.claim(10_000, ['assistant.turn'])!;
     await assert.rejects(
       () =>
-        chat.run(leasePass1.input, {
-          lease: leasePass1,
-          signal: new AbortController().signal,
-          assertActive() {},
-          checkpoint(stage, value) {
-            ledger.checkpoint(leasePass1, stage, value);
-          },
-          consumeSteerings: () => [
-            {
-              id: 'st-pass1',
-              text: 'Use concise bullet points and exclude paid events.',
-              createdAt: new Date().toISOString(),
-            },
-          ],
-        }),
+        chat.run(
+          leasePass1.input,
+          makeRunCtx(ledger, leasePass1, {
+            consumeSteerings: () => [
+              {
+                id: 'st-pass1',
+                text: 'Use concise bullet points and exclude paid events.',
+                createdAt: new Date().toISOString(),
+              },
+            ],
+          }),
+        ),
       (err: unknown) => (err as { status?: string }).status === 'waiting_review',
     );
     ledger.wait(leasePass1, 'waiting_review', { code: 'CAPTURE_REVIEW_REQUIRED', message: 'Review' });
@@ -1066,15 +916,7 @@ test('Batch 1 regressions: decideTurnPlan rejects malformed non-object steps wit
     ledger.resume(OWNER, planJob.id);
 
     const leasePass2 = ledger.claim(10_000, ['assistant.turn'])!;
-    await chat.run(leasePass2.input, {
-      lease: leasePass2,
-      signal: new AbortController().signal,
-      assertActive() {},
-      checkpoint(stage, value) {
-        ledger.checkpoint(leasePass2, stage, value);
-      },
-      consumeSteerings: () => [],
-    });
+    await chat.run(leasePass2.input, makeRunCtx(ledger, leasePass2, { consumeSteerings: () => [] }));
     assert.equal(seenRequests.length, 2);
     const pass2LastUser = seenRequests[1]!.messages.at(-1)?.content ?? '';
     assert.match(

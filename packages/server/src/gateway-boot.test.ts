@@ -8,7 +8,12 @@ import { join } from 'node:path';
 import { DatabaseSync } from 'node:sqlite';
 import { after, describe, it } from 'node:test';
 import { loadGatewayConfig } from './gateway-config.js';
-import { startGateway, assertProductionGatewayConfig, type StartedGateway } from './gateway-main.js';
+import {
+  startGateway,
+  assertProductionGatewayConfig,
+  resolveGatewayShutdownTimeouts,
+  type StartedGateway,
+} from './gateway-main.js';
 import { startWorkerMachineFromEnv } from './worker-machine-main.js';
 
 const CF_WORKERS_URL = 'http://workers.briand.internal';
@@ -379,6 +384,38 @@ describe('Production Gateway boot path (index.ts wiring)', () => {
       appPlanning: 'plan-m',
       appCode: 'code-m',
       webSearch: 'search-m',
+    });
+  });
+
+  it('defaults shutdown drain to 8s when state sync is enabled and honors env overrides', () => {
+    assert.deepEqual(
+      resolveGatewayShutdownTimeouts(
+        { cfWorkersControlUrl: 'http://workers.briand.internal', stateSyncUrl: 'http://state.briand.internal' },
+        {},
+      ),
+      { drainTimeoutMs: 8_000, idleTimeoutMs: 5_000 },
+    );
+    assert.deepEqual(
+      resolveGatewayShutdownTimeouts(
+        { cfWorkersControlUrl: '', stateSyncUrl: '' },
+        { ENBOX_STATE_SYNC_URL: 'http://state.briand.internal' },
+      ),
+      { drainTimeoutMs: 8_000, idleTimeoutMs: 5_000 },
+    );
+    assert.deepEqual(
+      resolveGatewayShutdownTimeouts(
+        { cfWorkersControlUrl: 'http://workers.briand.internal', stateSyncUrl: 'http://state.briand.internal' },
+        { ENBOX_SHUTDOWN_DRAIN_MS: '14000' },
+      ),
+      { drainTimeoutMs: 14_000, idleTimeoutMs: 5_000 },
+    );
+    assert.deepEqual(
+      resolveGatewayShutdownTimeouts({ cfWorkersControlUrl: 'http://workers.briand.internal', stateSyncUrl: '' }, {}),
+      { drainTimeoutMs: 25_000, idleTimeoutMs: 5_000 },
+    );
+    assert.deepEqual(resolveGatewayShutdownTimeouts({ cfWorkersControlUrl: '', stateSyncUrl: '' }, {}), {
+      drainTimeoutMs: 200_000,
+      idleTimeoutMs: 10_000,
     });
   });
 });

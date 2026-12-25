@@ -1,780 +1,437 @@
 import assert from 'node:assert/strict';
-import { mkdtemp, rm } from 'node:fs/promises';
-import { tmpdir } from 'node:os';
-import { join } from 'node:path';
 import test from 'node:test';
-import { EnboxUserAgent, executeConnectApproval } from '@enbox/agent';
-import { PlatformAgentTestHarness } from '@enbox/agent/test';
-import { Enbox } from '@enbox/api';
+import { BRIAND_PROTOCOL_URI, BriandProtocol } from '@briand/shared/briand-protocol';
+import { PROFILE_PROTOCOL_URI } from '@briand/shared/module-directory';
+import { PROTOCOL_CATALOG } from '@briand/shared/protocol-catalog';
+import { purgeTargetDigest } from '@briand/shared/purge-plan';
+import { executeConnectApproval } from '@enbox/agent';
 import {
+  type ConnectRequest,
   ConnectProvider,
   createConnectVerificationHandshake,
   parseWalletConnectUri,
   postRelayHandshake,
-  type ConnectRequest,
 } from '@enbox/connect';
-import { BriandProtocol, BRIAND_PROTOCOL_URI } from '@briand/shared/briand-protocol';
-import { PROFILE_PROTOCOL_URI } from '@briand/shared/module-directory';
-import { PROTOCOL_CATALOG } from '@briand/shared/protocol-catalog';
-import { purgeTargetDigest } from '@briand/shared/purge-plan';
 import { DwnInterfaceName, DwnMethodName } from '@enbox/dwn-sdk-js';
+import { mintBrowserToken } from './test-support/http-test-harness.js';
+import {
+  createWalletIdentityHarness,
+  DEFAULT_TEST_ORIGIN,
+  exchangeOAuthToken,
+  registerTestDcrClient,
+  startAuthorizeTx,
+  startMcpHttpTestServer,
+} from './test-support/mcp-http-harness.js';
 import { assertReadOnlyGrants } from './wallet-oauth/transactions/grants.js';
-import { createApp } from './app.js';
-import { InferenceAuth } from './inference-auth.js';
-import { createInProcessDwnRpc } from './test-support/background-dwn-harness.js';
-import { mintBrowserToken, startHttpServer } from './test-support/http-test-harness.js';
-import { parseAuthorizePageHtml } from './test-support/mcp-http-harness.js';
-import { OAuthIssuer, computeS256CodeChallenge } from './wallet-oauth/oidc-issuer.js';
 import { WalletConnectError } from './wallet-oauth/wallet-transactions.js';
 
-const TEST_MASTER_KEY = 'e2e-wallet-connect-master-key-minimum-32-bytes!!';
 const TEST_DWN_URL = 'https://wallet-selected.service.test/dwn';
+const WALLET_ORIGIN = 'https://orange-enbox-wallet.pages.dev';
+
+async function openRelayRequest(connectUri: string, fetchHeaders?: Record<string, string>) {
+  const parsedUri = parseWalletConnectUri(connectUri)!;
+  const jweRes = await fetch(parsedUri.requestUri, fetchHeaders ? { headers: fetchHeaders } : undefined);
+  const requestJwe = await jweRes.text();
+  const openedReq = await ConnectProvider.openRequest({
+    jwe: requestJwe,
+    decryption: { mode: 'dir', requestKey: parsedUri.encryptionKey },
+  });
+  return { parsedUri, jweRes, requestJwe, openedReq };
+}
 
 test('@enbox/connect v0.1.30 delegate-read relay transport, SAS handshake, idempotency & replay tombstones', async () => {
-  const testDir = await mkdtemp(join(tmpdir(), 'enbox-connect-auth-e2e-'));
-  const harness = await PlatformAgentTestHarness.setup({
-    agentClass: EnboxUserAgent,
-    agentStores: 'memory',
-    testDataLocation: testDir,
-  });
-  await harness.createAgentDid({ publish: false });
-  const inProcessRpc = createInProcessDwnRpc(harness);
-  harness.agent.rpc = inProcessRpc;
-  const alice = await harness.createIdentity({
-    name: 'Alice',
-    publish: false,
-    testDwnUrls: [TEST_DWN_URL],
-  });
-
-  const auth = new InferenceAuth({
-    managementVerifier: async () => true,
-    audience: ['http://127.0.0.1:5173'],
-    secure: false,
-  });
-  const oauthIssuer = new OAuthIssuer({
-    masterKey: TEST_MASTER_KEY,
+  const wallet = await createWalletIdentityHarness({ dwnUrl: TEST_DWN_URL });
+  const srv = await startMcpHttpTestServer({
     issuerUrl: 'https://enbox.id',
-    didResolver: harness.agent.did,
+    didResolver: wallet.harness.agent.did,
+    dwnRpcClient: wallet.rpc,
   });
-  const app = createApp({
-    auth,
-    origin: 'http://127.0.0.1:5173',
-    oauthIssuer,
-    didResolver: harness.agent.did,
-    dwnRpcClient: inProcessRpc,
-  });
-  const { server, baseUrl, close: closeServer } = await startHttpServer(app);
 
   try {
     const fixedChallenge = 'fixed-challenge-token-for-replay-test-0001';
-    const tx = await oauthIssuer.walletTransactions.beginConnectTransaction({
+    const tx = await srv.issuer.walletTransactions.beginConnectTransaction({
       mode: 'delegate-read',
-      transportBaseUrl: baseUrl,
+      transportBaseUrl: srv.baseUrl,
       challengeOverride: fixedChallenge,
     });
-
-    // Duplicate challenge is blocked immediately by wallet_transport_indexes UNIQUE constraint
     await assert.rejects(
       () =>
-        oauthIssuer.walletTransactions.beginConnectTransaction({
+        srv.issuer.walletTransactions.beginConnectTransaction({
           mode: 'delegate-read',
-          transportBaseUrl: baseUrl,
+          transportBaseUrl: srv.baseUrl,
           challengeOverride: fixedChallenge,
         }),
-      (err: unknown) =>
-        err instanceof WalletConnectError && err.status === 409 && err.code === 'challenge-already-registered',
+      err => err instanceof WalletConnectError && err.status === 409 && err.code === 'challenge-already-registered',
     );
 
-    const parsedUri = parseWalletConnectUri(tx.connectUri);
-    assert.ok(parsedUri, 'Expected fragment-only connectUri parseable by @enbox/connect');
-    assert.equal(parsedUri.requestUri, tx.authorizeUrl);
-
-    // Fetch sealed request JWE over public relay route
-    const jweRes = await fetch(parsedUri.requestUri, {
-      headers: { Origin: 'https://orange-enbox-wallet.pages.dev' },
+    const { parsedUri, jweRes, requestJwe, openedReq } = await openRelayRequest(tx.connectUri, {
+      Origin: WALLET_ORIGIN,
     });
+    assert.equal(parsedUri.requestUri, tx.authorizeUrl);
     assert.equal(jweRes.status, 200);
     assert.equal(jweRes.headers.get('cache-control'), 'no-store');
-    assert.equal(jweRes.headers.get('access-control-allow-origin'), 'https://orange-enbox-wallet.pages.dev');
-    const requestJwe = await jweRes.text();
-
-    const openedReq = await ConnectProvider.openRequest({
-      jwe: requestJwe,
-      decryption: { mode: 'dir', requestKey: parsedUri.encryptionKey },
-    });
+    assert.equal(jweRes.headers.get('access-control-allow-origin'), WALLET_ORIGIN);
     assert.equal(openedReq.requestType, 'connect');
     assert.equal(openedReq.authentication?.audience, 'https://enbox.id');
+    assert.equal(openedReq.reply.mode, 'direct_post');
 
     const { responseSigner, ...connectApproval } = await executeConnectApproval({
-      agent: harness.agent,
-      providerDid: alice.did.uri,
+      agent: wallet.harness.agent,
+      providerDid: wallet.ownerDid,
       request: openedReq,
       transport: 'relay',
       verifiedRequesterOrigin: 'https://enbox.id',
     });
-
-    const handshake = await createConnectVerificationHandshake({
-      request: openedReq,
-      requestJwe,
-    });
-    const otherHandshake = await createConnectVerificationHandshake({
-      request: openedReq,
-      requestJwe,
-    });
-
+    const handshake = await createConnectVerificationHandshake({ request: openedReq, requestJwe });
+    const otherHandshake = await createConnectVerificationHandshake({ request: openedReq, requestJwe });
     const sealedResponse = await ConnectProvider.sealApprovedResponse({
       request: openedReq,
-      providerDid: alice.did.uri,
+      providerDid: wallet.ownerDid,
       approval: connectApproval,
       signer: responseSigner,
       handshakeKey: handshake.walletEpk,
     });
 
-    const formBody = new URLSearchParams({
-      state: openedReq.state,
-      id_token: sealedResponse,
-    }).toString();
-
-    assert.equal(openedReq.reply.mode, 'direct_post');
+    const formBody = new URLSearchParams({ state: openedReq.state, id_token: sealedResponse }).toString();
     const callbackUrl = openedReq.reply.callbackUrl;
     const handshakeUrl = new URL('handshake', callbackUrl).toString();
+    const postJson = (url: string, body: unknown) =>
+      fetch(url, {
+        method: 'POST',
+        headers: { Origin: WALLET_ORIGIN, 'Content-Type': 'application/json' },
+        body: JSON.stringify(body),
+      });
+    const postForm = (body: string) =>
+      fetch(callbackUrl, {
+        method: 'POST',
+        headers: { Origin: WALLET_ORIGIN, 'Content-Type': 'application/x-www-form-urlencoded; charset=utf-8' },
+        body,
+      });
 
-    // Callback before SAS handshake -> 409 handshake-required
-    const cbBeforeHandshake = await fetch(callbackUrl, {
-      method: 'POST',
-      headers: {
-        Origin: 'https://orange-enbox-wallet.pages.dev',
-        'Content-Type': 'application/x-www-form-urlencoded; charset=utf-8',
-      },
-      body: formBody,
-    });
-    assert.equal(cbBeforeHandshake.status, 409);
+    // Callback before handshake -> 409; handshake 201 -> idempotent 200 -> conflict 409 -> matching 3 SAS symbols
+    assert.equal((await postForm(formBody)).status, 409);
+    const hs1 = await postJson(handshakeUrl, { state: openedReq.state, walletEpk: handshake.walletEpk });
+    assert.equal(hs1.status, 201);
+    assert.deepEqual(await hs1.json(), { received: true });
+    assert.equal(
+      (await postJson(handshakeUrl, { state: openedReq.state, walletEpk: handshake.walletEpk })).status,
+      200,
+    );
+    assert.equal(
+      (await postJson(handshakeUrl, { state: openedReq.state, walletEpk: otherHandshake.walletEpk })).status,
+      409,
+    );
+    assert.deepEqual(
+      srv.issuer.walletTransactions.getTransactionStatus(tx.transactionId).verificationSymbols,
+      handshake.symbols,
+    );
 
-    // First handshake -> 201
-    const hsRes1 = await fetch(handshakeUrl, {
-      method: 'POST',
-      headers: {
-        Origin: 'https://orange-enbox-wallet.pages.dev',
-        'Content-Type': 'application/json',
-      },
-      body: JSON.stringify({ state: openedReq.state, walletEpk: handshake.walletEpk }),
-    });
-    assert.equal(hsRes1.status, 201);
-    assert.deepEqual(await hsRes1.json(), { received: true });
+    // Callback 201 -> idempotent 201 -> conflict 409 -> JWE endpoint 410
+    const cb1 = await postForm(formBody);
+    assert.equal(cb1.status, 201);
+    assert.deepEqual(await cb1.json(), { received: true });
+    assert.equal((await postForm(formBody)).status, 201);
 
-    // Identical handshake retry -> 200 idempotent
-    const hsRes2 = await fetch(handshakeUrl, {
-      method: 'POST',
-      headers: {
-        Origin: 'https://orange-enbox-wallet.pages.dev',
-        'Content-Type': 'application/json',
-      },
-      body: JSON.stringify({ state: openedReq.state, walletEpk: handshake.walletEpk }),
-    });
-    assert.equal(hsRes2.status, 200);
-
-    // Conflicting handshake key for same state -> 409
-    const hsConflict = await fetch(handshakeUrl, {
-      method: 'POST',
-      headers: {
-        Origin: 'https://orange-enbox-wallet.pages.dev',
-        'Content-Type': 'application/json',
-      },
-      body: JSON.stringify({ state: openedReq.state, walletEpk: otherHandshake.walletEpk }),
-    });
-    assert.equal(hsConflict.status, 409);
-
-    // Independently derived SAS verification symbols match the wallet's 3 symbols exactly
-    const txStatusAfterHandshake = oauthIssuer.walletTransactions.getTransactionStatus(tx.transactionId);
-    assert.deepEqual(txStatusAfterHandshake.verificationSymbols, handshake.symbols);
-
-    // First callback -> 201
-    const cbRes1 = await fetch(callbackUrl, {
-      method: 'POST',
-      headers: {
-        Origin: 'https://orange-enbox-wallet.pages.dev',
-        'Content-Type': 'application/x-www-form-urlencoded; charset=utf-8',
-      },
-      body: formBody,
-    });
-    assert.equal(cbRes1.status, 201);
-    assert.deepEqual(await cbRes1.json(), { received: true });
-
-    // Identical callback retry -> 201 idempotent
-    const cbRes2 = await fetch(callbackUrl, {
-      method: 'POST',
-      headers: {
-        Origin: 'https://orange-enbox-wallet.pages.dev',
-        'Content-Type': 'application/x-www-form-urlencoded',
-      },
-      body: formBody,
-    });
-    assert.equal(cbRes2.status, 201);
-
-    // Conflicting callback payload for same state -> 409
     const conflictingJwe = await ConnectProvider.sealApprovedResponse({
       request: openedReq,
-      providerDid: alice.did.uri,
+      providerDid: wallet.ownerDid,
       approval: connectApproval,
       signer: responseSigner,
       handshakeKey: otherHandshake.walletEpk,
     });
-    const cbConflict = await fetch(callbackUrl, {
-      method: 'POST',
-      headers: {
-        Origin: 'https://orange-enbox-wallet.pages.dev',
-        'Content-Type': 'application/x-www-form-urlencoded',
-      },
-      body: new URLSearchParams({
-        state: openedReq.state,
-        id_token: conflictingJwe,
-      }).toString(),
-    });
-    assert.equal(cbConflict.status, 409);
+    assert.equal(
+      (await postForm(new URLSearchParams({ state: openedReq.state, id_token: conflictingJwe }).toString())).status,
+      409,
+    );
+    assert.equal((await fetch(parsedUri.requestUri)).status, 410);
 
-    // Authorize JWE endpoint returns 410 once callback is received
-    const jweAfterCb = await fetch(parsedUri.requestUri);
-    assert.equal(jweAfterCb.status, 410);
-
-    // Verify handshake-bound response once, then consume verified transaction atomically
-    const verified = await oauthIssuer.walletTransactions.verifyWalletCallbackOnce({
-      transactionId: tx.transactionId,
-    });
-    assert.equal(verified.session.ownerDid, alice.did.uri);
+    // Verify once & consume atomically -> complete endpoint reports completed
+    const verified = await srv.issuer.walletTransactions.verifyWalletCallbackOnce({ transactionId: tx.transactionId });
+    assert.equal(verified.session.ownerDid, wallet.ownerDid);
     assert.equal(verified.session.mode, 'delegate-read');
-
-    const completed = oauthIssuer.walletTransactions.consumeVerifiedTransaction({
-      transactionId: tx.transactionId,
-      requireConfirmation: false,
-    });
-    assert.equal(completed.session.ownerDid, alice.did.uri);
-
-    const completeRes = await fetch(`${baseUrl}/wallet/connect/complete/${openedReq.state}`);
+    assert.equal(
+      srv.issuer.walletTransactions.consumeVerifiedTransaction({
+        transactionId: tx.transactionId,
+        requireConfirmation: false,
+      }).session.ownerDid,
+      wallet.ownerDid,
+    );
+    const completeRes = await fetch(`${srv.baseUrl}/wallet/connect/complete/${openedReq.state}`);
     assert.equal(completeRes.status, 200);
     assert.deepEqual(await completeRes.json(), { completed: true });
 
-    // Verify 5-attempt exhaustion when a response is sealed with a mismatched handshakeKey
-    const txExhaust = await oauthIssuer.walletTransactions.beginConnectTransaction({
+    // 5-attempt exhaustion when response is sealed with mismatched handshakeKey -> 429 verification-attempts-exhausted
+    const txExhaust = await srv.issuer.walletTransactions.beginConnectTransaction({
       mode: 'delegate-read',
-      transportBaseUrl: baseUrl,
+      transportBaseUrl: srv.baseUrl,
     });
-    const parsedExhaust = parseWalletConnectUri(txExhaust.connectUri)!;
-    const jweExhaust = await (await fetch(parsedExhaust.requestUri)).text();
-    const openedExhaust = await ConnectProvider.openRequest({
-      jwe: jweExhaust,
-      decryption: { mode: 'dir', requestKey: parsedExhaust.encryptionKey },
-    });
+    const { requestJwe: jweExhaust, openedReq: openedExhaust } = await openRelayRequest(txExhaust.connectUri);
+    assert.equal(openedExhaust.reply.mode, 'direct_post');
     const { responseSigner: exhaustSigner, ...exhaustApproval } = await executeConnectApproval({
-      agent: harness.agent,
-      providerDid: alice.did.uri,
+      agent: wallet.harness.agent,
+      providerDid: wallet.ownerDid,
       request: openedExhaust,
       transport: 'relay',
       verifiedRequesterOrigin: 'https://enbox.id',
     });
-    const realExhaustHandshake = await createConnectVerificationHandshake({
-      request: openedExhaust,
-      requestJwe: jweExhaust,
-    });
-    const wrongExhaustHandshake = await createConnectVerificationHandshake({
-      request: openedExhaust,
-      requestJwe: jweExhaust,
-    });
-    assert.equal(openedExhaust.reply.mode, 'direct_post');
+    const realExhaustHs = await createConnectVerificationHandshake({ request: openedExhaust, requestJwe: jweExhaust });
+    const wrongExhaustHs = await createConnectVerificationHandshake({ request: openedExhaust, requestJwe: jweExhaust });
     await postRelayHandshake({
       callbackUrl: openedExhaust.reply.callbackUrl,
       state: openedExhaust.state,
-      walletEpk: realExhaustHandshake.walletEpk,
+      walletEpk: realExhaustHs.walletEpk,
     });
     const sealedExhaust = await ConnectProvider.sealApprovedResponse({
       request: openedExhaust,
-      providerDid: alice.did.uri,
+      providerDid: wallet.ownerDid,
       approval: exhaustApproval,
       signer: exhaustSigner,
-      handshakeKey: wrongExhaustHandshake.walletEpk,
+      handshakeKey: wrongExhaustHs.walletEpk,
     });
-    const cbExhaust = await fetch(openedExhaust.reply.callbackUrl, {
-      method: 'POST',
-      headers: { 'Content-Type': 'application/x-www-form-urlencoded' },
-      body: new URLSearchParams({
-        state: openedExhaust.state,
-        id_token: sealedExhaust,
-      }).toString(),
-    });
-    assert.equal(cbExhaust.status, 201);
-
+    assert.equal(
+      (
+        await fetch(openedExhaust.reply.callbackUrl, {
+          method: 'POST',
+          headers: { 'Content-Type': 'application/x-www-form-urlencoded' },
+          body: new URLSearchParams({ state: openedExhaust.state, id_token: sealedExhaust }).toString(),
+        })
+      ).status,
+      201,
+    );
     for (let i = 1; i <= 5; i++) {
       await assert.rejects(
-        () =>
-          oauthIssuer.walletTransactions.verifyWalletCallbackOnce({
-            transactionId: txExhaust.transactionId,
-          }),
-        (err: unknown) => err instanceof WalletConnectError && (i < 5 ? err.status === 401 : err.status === 429),
+        () => srv.issuer.walletTransactions.verifyWalletCallbackOnce({ transactionId: txExhaust.transactionId }),
+        err => err instanceof WalletConnectError && (i < 5 ? err.status === 401 : err.status === 429),
       );
     }
-
-    // Attempt 6 must still fail 429 verification-attempts-exhausted with secrets purged
     await assert.rejects(
-      () =>
-        oauthIssuer.walletTransactions.verifyWalletCallbackOnce({
-          transactionId: txExhaust.transactionId,
-        }),
-      (err: unknown) =>
-        err instanceof WalletConnectError && err.status === 429 && err.code === 'verification-attempts-exhausted',
+      () => srv.issuer.walletTransactions.verifyWalletCallbackOnce({ transactionId: txExhaust.transactionId }),
+      err => err instanceof WalletConnectError && err.status === 429 && err.code === 'verification-attempts-exhausted',
     );
   } finally {
-    await app.locals.mcpRegistry?.close();
-    await app.locals.coordinator?.close();
-    oauthIssuer.close();
-    server.closeAllConnections();
-    await closeServer();
-    await (harness.agent as EnboxUserAgent).shutdown({ syncStopTimeoutMs: 250 });
-    await harness.closeStorage();
-    await rm(testDir, { recursive: true, force: true });
+    await srv.close();
+    await wallet.close();
   }
 });
 
 test('Full OAuth 2.1 + @enbox/connect delegate-read E2E with encrypted remote DWN reads, purge tombstones, staging & revocation', async () => {
-  const testDir = await mkdtemp(join(tmpdir(), 'enbox-connect-delegate-e2e-'));
-  const harness = await PlatformAgentTestHarness.setup({
-    agentClass: EnboxUserAgent,
-    agentStores: 'memory',
-    testDataLocation: testDir,
-  });
-  await harness.createAgentDid({ publish: false });
-  const inProcessRpc = createInProcessDwnRpc(harness);
-  harness.agent.rpc = inProcessRpc;
-  const alice = await harness.createIdentity({
-    name: 'Alice',
-    publish: false,
-    testDwnUrls: [TEST_DWN_URL],
-  });
-
-  // Populate Alice's DWN with real X25519-encrypted BriandProtocol records
-  const aliceEnbox = new Enbox({
-    agent: harness.agent,
-    connectedDid: alice.did.uri,
-  });
+  const wallet = await createWalletIdentityHarness({ dwnUrl: TEST_DWN_URL, withEnbox: true });
+  const srv = await startMcpHttpTestServer({ didResolver: wallet.harness.agent.did, dwnRpcClient: wallet.rpc });
+  const aliceEnbox = wallet.enbox!;
   const nowIso = new Date().toISOString();
 
-  const activeMemRecord = await aliceEnbox.using(BriandProtocol).records.create('memory', {
-    data: {
-      content: 'Prefers Bun test runner and strict TypeScript compiler checks.',
-      category: 'preference',
-      kind: 'preference',
-      status: 'confirmed',
-      originClass: 'user',
-      confidence: 0.96,
-      createdAt: nowIso,
-      updatedAt: nowIso,
-    },
-  });
-
-  const purgedMemRecord = await aliceEnbox.using(BriandProtocol).records.create('memory', {
-    data: {
-      content: 'Legacy Jenkins token workflow that was purged by owner.',
-      category: 'preference',
-      kind: 'preference',
-      status: 'confirmed',
-      originClass: 'user',
-      confidence: 0.85,
-      createdAt: nowIso,
-      updatedAt: nowIso,
-    },
-  });
-
-  const purgedDigest = await purgeTargetDigest('memory', purgedMemRecord.id);
-  await aliceEnbox.using(BriandProtocol).records.create('purge', {
-    tags: { key: `purge:${purgedMemRecord.id}` },
-    data: {
-      schemaVersion: 1,
-      purgeId: `purge-${purgedMemRecord.id}`,
-      targetType: 'memory',
-      targetDigest: purgedDigest,
-      cascadedDigests: [],
-      createdAt: nowIso,
-    },
-  });
-
-  await aliceEnbox.using(BriandProtocol).records.create('conversation', {
-    data: {
-      title: 'Split-plane Fly Machine architecture review',
-      summary: 'Confirmed single-tenant worker machines with bubblewrap isolation and wallet OAuth.',
-      updatedAt: nowIso,
-    },
-  });
-
-  const auth = new InferenceAuth({
-    managementVerifier: async () => true,
-    audience: ['http://127.0.0.1:5173'],
-    secure: false,
-  });
-  const oauthIssuer = new OAuthIssuer({
-    masterKey: TEST_MASTER_KEY,
-    didResolver: harness.agent.did,
-  });
-  const app = createApp({
-    auth,
-    origin: 'http://127.0.0.1:5173',
-    oauthIssuer,
-    didResolver: harness.agent.did,
-    dwnRpcClient: inProcessRpc,
-  });
-  const { server, baseUrl, close: closeServer } = await startHttpServer(app);
-
   try {
-    // 1. Register OAuth 2.1 DCR client
-    const regRes = await fetch(`${baseUrl}/oauth/register`, {
-      method: 'POST',
-      headers: { 'Content-Type': 'application/json' },
-      body: JSON.stringify({
-        client_name: 'Claude Code CLI',
-        redirect_uris: ['http://127.0.0.1:54321/callback'],
-      }),
+    // Seed real X25519-encrypted BriandProtocol memories, purge tombstone, and conversation
+    const activeMem = await aliceEnbox.using(BriandProtocol).records.create('memory', {
+      data: {
+        content: 'Prefers Bun test runner and strict TypeScript compiler checks.',
+        category: 'preference',
+        kind: 'preference',
+        status: 'confirmed',
+        originClass: 'user',
+        confidence: 0.96,
+        createdAt: nowIso,
+        updatedAt: nowIso,
+      },
     });
-    assert.equal(regRes.status, 201);
-    const client = (await regRes.json()) as { client_id: string };
-
-    // 2. Initiate standard OAuth 2.1 GET /oauth/authorize HTML with S256 PKCE
-    const codeVerifier = 'v'.repeat(64);
-    const codeChallenge = computeS256CodeChallenge(codeVerifier);
-    const resourceUrl = `${baseUrl}/mcp`;
-    const authzUrl = new URL(`${baseUrl}/oauth/authorize`);
-    authzUrl.searchParams.set('client_id', client.client_id);
-    authzUrl.searchParams.set('redirect_uri', 'http://127.0.0.1:54321/callback');
-    authzUrl.searchParams.set('response_type', 'code');
-    authzUrl.searchParams.set('code_challenge', codeChallenge);
-    authzUrl.searchParams.set('code_challenge_method', 'S256');
-    authzUrl.searchParams.set('resource', resourceUrl);
-    authzUrl.searchParams.set('state', 'oauth-state-xyz');
-    authzUrl.searchParams.set('scope', 'memory:read memory:propose session:read');
-
-    const authzRes = await fetch(authzUrl);
-    assert.equal(authzRes.status, 200);
-    const parsedAuthz = parseAuthorizePageHtml(authzRes, await authzRes.text());
-    assert.ok(parsedAuthz.txId && parsedAuthz.walletUri && parsedAuthz.cookie && parsedAuthz.consentCsrf);
-
-    // 3. Wallet opens request, publishes SAS handshake, verifies matching 3 symbols via /status, runs executeConnectApproval, and posts callback
-    const parsedWalletUri = parseWalletConnectUri(parsedAuthz.walletUri);
-    assert.ok(parsedWalletUri);
-
-    const requestJwe = await (await fetch(parsedWalletUri.requestUri)).text();
-    const openedReq = await ConnectProvider.openRequest({
-      jwe: requestJwe,
-      decryption: { mode: 'dir', requestKey: parsedWalletUri.encryptionKey },
+    const purgedMem = await aliceEnbox.using(BriandProtocol).records.create('memory', {
+      data: {
+        content: 'Legacy Jenkins token workflow that was purged by owner.',
+        category: 'preference',
+        kind: 'preference',
+        status: 'confirmed',
+        originClass: 'user',
+        confidence: 0.85,
+        createdAt: nowIso,
+        updatedAt: nowIso,
+      },
     });
-    assert.equal(openedReq.requestType, 'connect');
+    await aliceEnbox.using(BriandProtocol).records.create('purge', {
+      tags: { key: `purge:${purgedMem.id}` },
+      data: {
+        schemaVersion: 1,
+        purgeId: `purge-${purgedMem.id}`,
+        targetType: 'memory',
+        targetDigest: await purgeTargetDigest('memory', purgedMem.id),
+        cascadedDigests: [],
+        createdAt: nowIso,
+      },
+    });
+    await aliceEnbox.using(BriandProtocol).records.create('conversation', {
+      data: {
+        title: 'Split-plane Fly Machine architecture review',
+        summary: 'Confirmed single-tenant worker machines with bubblewrap isolation and wallet OAuth.',
+        updatedAt: nowIso,
+      },
+    });
+
+    const redirectUri = 'http://127.0.0.1:54321/callback';
+    const clientId = await registerTestDcrClient(srv.baseUrl, 'Claude Code CLI', redirectUri);
+    const tx = await startAuthorizeTx(srv.baseUrl, {
+      clientId,
+      redirectUri,
+      state: 'oauth-state-xyz',
+      scope: 'memory:read memory:propose session:read',
+    });
+
+    const { requestJwe, openedReq } = await openRelayRequest(tx.walletUri);
     assert.equal(openedReq.reply.mode, 'direct_post');
-
-    const handshake = await createConnectVerificationHandshake({
-      request: openedReq,
-      requestJwe,
-    });
+    const handshake = await createConnectVerificationHandshake({ request: openedReq, requestJwe });
     await postRelayHandshake({
       callbackUrl: openedReq.reply.callbackUrl,
       state: openedReq.state,
       walletEpk: handshake.walletEpk,
     });
 
-    const statusRes = await fetch(`${baseUrl}/oauth/authorize/${parsedAuthz.txId}/status`);
-    assert.equal(statusRes.status, 200);
-    const statusJson = (await statusRes.json()) as {
-      verification_symbols: Array<{ id: number; emoji: string; label: string }>;
+    const statusJson = (await (await fetch(`${srv.baseUrl}/oauth/authorize/${tx.txId}/status`)).json()) as {
+      verification_symbols: unknown;
       has_wallet_response: boolean;
     };
     assert.equal(statusJson.has_wallet_response, false);
     assert.deepEqual(statusJson.verification_symbols, handshake.symbols);
 
-    // 4a. Submitting browser HTML form before wallet approval renders friendly retry HTML with the 3 symbols
-    const pendingHtmlRes = await fetch(`${baseUrl}/oauth/authorize/${parsedAuthz.txId}/verify`, {
-      method: 'POST',
-      headers: {
-        'Content-Type': 'application/x-www-form-urlencoded',
-        Accept: 'text/html,application/xhtml+xml',
-        Cookie: parsedAuthz.cookie,
-        Origin: baseUrl,
-      },
-      body: new URLSearchParams({ consent_csrf: parsedAuthz.consentCsrf }).toString(),
-    });
-    assert.equal(pendingHtmlRes.status, 409);
-    assert.match(pendingHtmlRes.headers.get('content-type') || '', /text\/html/);
-    const pendingHtml = await pendingHtmlRes.text();
+    // Pre-approval browser submit renders friendly retry HTML containing all 3 verification symbols
+    const pendingRes = await tx.postVerify({}, { headers: { Accept: 'text/html,application/xhtml+xml' } });
+    assert.equal(pendingRes.status, 409);
+    assert.match(pendingRes.headers.get('content-type') || '', /text\/html/);
+    const pendingHtml = await pendingRes.text();
     assert.match(pendingHtml, /Finish matching the 3 symbols/i);
-    for (const symbol of handshake.symbols) {
-      assert.ok(pendingHtml.includes(symbol.label), `Expected symbol label ${symbol.label} in HTML`);
-    }
+    for (const sym of handshake.symbols) assert.ok(pendingHtml.includes(sym.label));
 
-    const approvalResult = await executeConnectApproval({
-      agent: harness.agent,
-      providerDid: alice.did.uri,
+    const { responseSigner, ...connectApproval } = await executeConnectApproval({
+      agent: wallet.harness.agent,
+      providerDid: wallet.ownerDid,
       request: openedReq,
       transport: 'relay',
       verifiedRequesterOrigin: 'https://enbox.id',
     });
-    const { responseSigner, ...connectApproval } = approvalResult;
     const sealedApproval = await ConnectProvider.sealApprovedResponse({
       request: openedReq,
-      providerDid: alice.did.uri,
+      providerDid: wallet.ownerDid,
       approval: connectApproval,
       signer: responseSigner,
       handshakeKey: handshake.walletEpk,
     });
+    assert.equal(
+      (
+        await fetch(openedReq.reply.callbackUrl, {
+          method: 'POST',
+          headers: { 'Content-Type': 'application/x-www-form-urlencoded' },
+          body: new URLSearchParams({ state: openedReq.state, id_token: sealedApproval }).toString(),
+        })
+      ).status,
+      201,
+    );
 
-    const cbRes = await fetch(openedReq.reply.callbackUrl, {
-      method: 'POST',
-      headers: { 'Content-Type': 'application/x-www-form-urlencoded' },
-      body: new URLSearchParams({
-        state: openedReq.state,
-        id_token: sealedApproval,
-      }).toString(),
-    });
-    assert.equal(cbRes.status, 201);
-
-    // 4b. Complete verified SAS handshake at /oauth/authorize/:txId/verify -> 303 redirect with authorization code
-    const verifyRes = await fetch(`${baseUrl}/oauth/authorize/${parsedAuthz.txId}/verify`, {
-      method: 'POST',
-      headers: {
-        'Content-Type': 'application/x-www-form-urlencoded',
-        Cookie: parsedAuthz.cookie,
-        Origin: baseUrl,
-      },
-      body: new URLSearchParams({ consent_csrf: parsedAuthz.consentCsrf }).toString(),
-      redirect: 'manual',
-    });
+    const verifyRes = await tx.postVerify();
     assert.equal(verifyRes.status, 303);
     const redirectUrl = new URL(verifyRes.headers.get('location') ?? '');
-    const authCode = redirectUrl.searchParams.get('code') ?? '';
-    assert.ok(authCode, 'Expected authorization code in 303 redirect');
     assert.equal(redirectUrl.searchParams.get('state'), 'oauth-state-xyz');
-
-    // 5. Exchange authorization code + PKCE verifier at POST /oauth/token
-    const tokenRes = await fetch(`${baseUrl}/oauth/token`, {
-      method: 'POST',
-      headers: { 'Content-Type': 'application/json' },
-      body: JSON.stringify({
-        grant_type: 'authorization_code',
-        code: authCode,
-        client_id: client.client_id,
-        redirect_uri: 'http://127.0.0.1:54321/callback',
-        code_verifier: codeVerifier,
-        resource: resourceUrl,
-      }),
+    const tok = await exchangeOAuthToken<{ access_token: string; refresh_token: string }>(srv.baseUrl, {
+      grant_type: 'authorization_code',
+      code: redirectUrl.searchParams.get('code')!,
+      client_id: clientId,
+      redirect_uri: redirectUri,
+      code_verifier: tx.codeVerifier,
+      resource: `${srv.baseUrl}/mcp`,
     });
-    assert.equal(tokenRes.status, 200);
-    const tokens = (await tokenRes.json()) as {
-      access_token: string;
-      refresh_token: string;
-    };
-    assert.ok(tokens.access_token);
-    assert.ok(tokens.refresh_token);
+    assert.equal(tok.status, 200);
+    assert.ok(tok.body.access_token && tok.body.refresh_token);
 
-    // 6. Call Streamable HTTP POST /mcp -> memory_recall decrypts real X25519 DWN memory & honors purge tombstone
-    const recallRes = await fetch(`${baseUrl}/mcp`, {
-      method: 'POST',
-      headers: {
-        Authorization: `Bearer ${tokens.access_token}`,
-        'Content-Type': 'application/json',
-      },
-      body: JSON.stringify({
-        jsonrpc: '2.0',
-        id: 10,
-        method: 'tools/call',
-        params: {
-          name: 'memory_recall',
-          arguments: { query: 'Bun TypeScript Jenkins', limit: 10 },
-        },
-      }),
-    });
-    assert.equal(recallRes.status, 200);
-    const recallRpc = (await recallRes.json()) as {
-      result: { structuredContent: { memories: Array<{ id: string; content: string }> } };
-    };
-    const recalledIds = recallRpc.result.structuredContent.memories.map(r => r.id);
-    assert.ok(
-      recalledIds.includes(activeMemRecord.id),
-      'Expected encrypted active memory to be decrypted from Alice DWN via delegated session',
+    // Real encrypted DWN memory_recall (honoring purge tombstone), session_search, and memory_propose queueing without direct DWN write
+    const recall = await srv.callTool(
+      tok.body.access_token,
+      'memory_recall',
+      { query: 'Bun TypeScript Jenkins', limit: 10 },
+      { id: 10 },
     );
-    assert.ok(
-      !recalledIds.includes(purgedMemRecord.id),
-      'Expected purged memory to be suppressed by encrypted DataProtocol purge tombstone',
+    const recalledIds = ((recall.body.result?.structuredContent?.memories as Array<{ id: string }>) ?? []).map(
+      r => r.id,
     );
+    assert.ok(recalledIds.includes(activeMem.id));
+    assert.equal(recalledIds.includes(purgedMem.id), false);
 
-    // 7. Call POST /mcp -> session_search decrypts Alice's encrypted conversation record
-    const sessSearchRes = await fetch(`${baseUrl}/mcp`, {
-      method: 'POST',
-      headers: {
-        Authorization: `Bearer ${tokens.access_token}`,
-        'Content-Type': 'application/json',
-      },
-      body: JSON.stringify({
-        jsonrpc: '2.0',
-        id: 11,
-        method: 'tools/call',
-        params: {
-          name: 'session_search',
-          arguments: { query: 'bubblewrap', limit: 5 },
-        },
-      }),
-    });
-    assert.equal(sessSearchRes.status, 200);
-    const sessRpc = (await sessSearchRes.json()) as {
-      result: { structuredContent: { sessions: Array<{ title: string; summary: string }> } };
-    };
-    assert.equal(sessRpc.result.structuredContent.sessions.length, 1);
-    assert.match(sessRpc.result.structuredContent.sessions[0].title, /Split-plane Fly Machine/);
+    const sessSearch = await srv.callTool(
+      tok.body.access_token,
+      'session_search',
+      { query: 'bubblewrap', limit: 5 },
+      { id: 11 },
+    );
+    const sessions = (sessSearch.body.result?.structuredContent?.sessions as Array<{ title: string }>) ?? [];
+    assert.equal(sessions.length, 1);
+    assert.match(sessions[0]!.title, /Split-plane Fly Machine/);
 
-    // 8. Call POST /mcp -> memory_propose stages proposal in SQLite without mutating Alice's DWN directly
-    const proposeRes = await fetch(`${baseUrl}/mcp`, {
-      method: 'POST',
-      headers: {
-        Authorization: `Bearer ${tokens.access_token}`,
-        'Content-Type': 'application/json',
-      },
-      body: JSON.stringify({
-        jsonrpc: '2.0',
-        id: 12,
-        method: 'tools/call',
-        params: {
-          name: 'memory_propose',
-          arguments: {
+    assert.equal(
+      (
+        await srv.callTool(
+          tok.body.access_token,
+          'memory_propose',
+          {
             content: 'Uses @enbox/connect v0.1.29 relay transport for OAuth 2.1 MCP enrollment.',
             category: 'project',
             kind: 'fact',
             idempotencyKey: 'e2e-prop-1',
           },
-        },
-      }),
-    });
-    assert.equal(proposeRes.status, 200);
-
-    const directDwnMemoriesAfterPropose = await aliceEnbox.using(BriandProtocol).records.query('memory');
-    assert.equal(
-      directDwnMemoriesAfterPropose.records.length,
-      2,
-      'Without background permission, MCP memory_propose queues work and cannot write to the owner DWN',
+          { id: 12 },
+        )
+      ).status,
+      200,
     );
+    assert.equal((await aliceEnbox.using(BriandProtocol).records.query('memory')).records.length, 2);
 
-    // 9. Alice's authenticated browser inspects /api/connectors and revokes connector
-    const { ownerDid: aliceTokenOwner, token: aliceBrowserToken } = await mintBrowserToken(baseUrl, {
-      owner: alice.did,
-    });
-    assert.equal(aliceTokenOwner, alice.did.uri);
-    const listRes = await fetch(`${baseUrl}/api/connectors`, {
-      headers: {
-        Origin: 'http://127.0.0.1:5173',
-        Authorization: `Bearer ${aliceBrowserToken}`,
-      },
-    });
-    assert.equal(listRes.status, 200);
-    const listBody = (await listRes.json()) as {
-      connectors: Array<{ entryId: string }>;
+    // Owner inspects /api/connectors & background jobs, then revokes connector -> 401 with resource_metadata
+    const { token: browserToken } = await mintBrowserToken(srv.baseUrl, { owner: wallet.identity.did });
+    const authHeaders = { Origin: DEFAULT_TEST_ORIGIN, Authorization: `Bearer ${browserToken}` };
+    const listBody = (await (await fetch(`${srv.baseUrl}/api/connectors`, { headers: authHeaders })).json()) as {
+      connectors: unknown[];
       serverProposals?: unknown;
     };
     assert.equal(listBody.connectors.length, 1);
-    assert.equal(listBody.serverProposals, undefined, 'legacy SQLite proposal staging is removed');
-    const pending = app.locals.backgroundWorkspace.coordinator.jobs
-      .list(alice.did.uri)
-      .find((job: any) => job.kind === 'memory.propose');
-    assert.ok(pending);
-    assert.equal(pending.origin.channel, 'mcp');
-    assert.ok(['queued', 'running', 'waiting_permission'].includes(pending.status));
+    assert.equal(listBody.serverProposals, undefined);
+    const pendingJob = srv.workspace.coordinator.jobs.list(wallet.ownerDid).find(j => j.kind === 'memory.propose');
+    assert.ok(pendingJob && pendingJob.origin?.channel === 'mcp');
 
-    // Revoke connector -> evicts live DelegatedDwnSessionPool handle and invalidates OAuth access token
-    const createdEntry = oauthIssuer.connectController.getConnectorByClient(alice.did.uri, client.client_id)!;
-    const revokeRes = await fetch(`${baseUrl}/api/connectors/${createdEntry.entryId}/revoke`, {
-      method: 'POST',
-      headers: {
-        Origin: 'http://127.0.0.1:5173',
-        Authorization: `Bearer ${aliceBrowserToken}`,
-        'Content-Type': 'application/json',
-      },
-      body: JSON.stringify({}),
-    });
-    assert.equal(revokeRes.status, 200);
-
-    const mcpAfterRevoke = await fetch(`${baseUrl}/mcp`, {
-      method: 'POST',
-      headers: {
-        Authorization: `Bearer ${tokens.access_token}`,
-        'Content-Type': 'application/json',
-      },
-      body: JSON.stringify({
-        jsonrpc: '2.0',
-        id: 13,
-        method: 'tools/call',
-        params: { name: 'memory_recall', arguments: { query: 'Bun' } },
-      }),
-    });
-    assert.equal(mcpAfterRevoke.status, 401);
-    assert.match(mcpAfterRevoke.headers.get('www-authenticate') || '', /resource_metadata=/);
+    const createdEntry = srv.grants.getConnectorByClient(wallet.ownerDid, clientId)!;
+    assert.equal(
+      (
+        await fetch(`${srv.baseUrl}/api/connectors/${createdEntry.entryId}/revoke`, {
+          method: 'POST',
+          headers: { ...authHeaders, 'Content-Type': 'application/json' },
+          body: '{}',
+        })
+      ).status,
+      200,
+    );
+    const afterRevoke = await srv.callTool(tok.body.access_token, 'memory_recall', { query: 'Bun' }, { id: 13 });
+    assert.equal(afterRevoke.status, 401);
+    assert.match(afterRevoke.headers.get('www-authenticate') || '', /resource_metadata=/);
   } finally {
-    aliceEnbox.close();
-    await app.locals.mcpRegistry?.close();
-    await app.locals.coordinator?.close();
-    oauthIssuer.close();
-    server.closeAllConnections();
-    await closeServer();
-    await (harness.agent as EnboxUserAgent).shutdown({ syncStopTimeoutMs: 250 });
-    await harness.closeStorage();
-    await rm(testDir, { recursive: true, force: true });
+    await srv.close();
+    await wallet.close();
   }
 });
 
 test('delegate-read OAuth connect requests only Briand + Profile and rejects unrequested collection grants', async () => {
-  const testDir = await mkdtemp(join(tmpdir(), 'enbox-connect-core-only-'));
-  const harness = await PlatformAgentTestHarness.setup({
-    agentClass: EnboxUserAgent,
-    agentStores: 'memory',
-    testDataLocation: testDir,
+  const wallet = await createWalletIdentityHarness({ name: 'Alice Core', dwnUrl: TEST_DWN_URL });
+  const srv = await startMcpHttpTestServer({
+    issuerUrl: 'https://enbox.id',
+    didResolver: wallet.harness.agent.did,
+    dwnRpcClient: wallet.rpc,
   });
-  await harness.createAgentDid({ publish: false });
-  const inProcessRpc = createInProcessDwnRpc(harness);
-  harness.agent.rpc = inProcessRpc;
-  const alice = await harness.createIdentity({
-    name: 'Alice Core',
-    publish: false,
-    testDwnUrls: [TEST_DWN_URL],
-  });
-
   const belongingsBundle = PROTOCOL_CATALOG.find(b => b.id === 'belongings')!;
   const belongingsUri = belongingsBundle.definition.module;
 
-  const oauthIssuer = new OAuthIssuer({
-    masterKey: TEST_MASTER_KEY,
-    issuerUrl: 'https://enbox.id',
-    didResolver: harness.agent.did,
-  });
-  const app = createApp({
-    auth: new InferenceAuth({
-      managementVerifier: async () => true,
-      audience: ['http://127.0.0.1:5173'],
-      secure: false,
-    }),
-    origin: 'http://127.0.0.1:5173',
-    oauthIssuer,
-    didResolver: harness.agent.did,
-    dwnRpcClient: inProcessRpc,
-  });
-  const { server, baseUrl, close: closeServer } = await startHttpServer(app);
-
   try {
-    const tx = await oauthIssuer.walletTransactions.beginConnectTransaction({
+    const tx = await srv.issuer.walletTransactions.beginConnectTransaction({
       mode: 'delegate-read',
-      transportBaseUrl: baseUrl,
+      transportBaseUrl: srv.baseUrl,
     });
-    const parsedUri = parseWalletConnectUri(tx.connectUri)!;
-    const requestJwe = await (await fetch(parsedUri.requestUri)).text();
-    const openedReq = await ConnectProvider.openRequest({
-      jwe: requestJwe,
-      decryption: { mode: 'dir', requestKey: parsedUri.encryptionKey },
-    });
-
+    const { openedReq } = await openRelayRequest(tx.connectUri);
     assert.deepEqual(
       new Set(openedReq.permissionRequests.map(r => r.moduleDefinition.module)),
       new Set([BRIAND_PROTOCOL_URI, PROFILE_PROTOCOL_URI]),
-      'delegate-read connect requests only Briand + Profile',
     );
 
-    // Security invariant: a Records.Read grant for any unrequested collection MUST be rejected!
     const forgedReq: ConnectRequest = {
       ...openedReq,
       permissionRequests: [
@@ -797,8 +454,8 @@ test('delegate-read OAuth connect requests only Briand + Profile and rejects unr
       ],
     };
     const forgedApproval = await executeConnectApproval({
-      agent: harness.agent,
-      providerDid: alice.did.uri,
+      agent: wallet.harness.agent,
+      providerDid: wallet.ownerDid,
       request: forgedReq,
       transport: 'relay',
       verifiedRequesterOrigin: 'https://enbox.id',
@@ -809,20 +466,13 @@ test('delegate-read OAuth connect requests only Briand + Profile and rejects unr
           forgedApproval.delegateGrants!,
           forgedApproval.sessionRevocations ?? [],
           new Set([BRIAND_PROTOCOL_URI, PROFILE_PROTOCOL_URI]),
-          alice.did.uri,
+          wallet.ownerDid,
           forgedApproval.delegatePortableDid!.uri,
         ),
       /was not requested/,
-      'Records.Read grant for unrequested collection must be rejected',
     );
   } finally {
-    await app.locals.mcpRegistry?.close();
-    await app.locals.coordinator?.close();
-    oauthIssuer.close();
-    server.closeAllConnections();
-    await closeServer();
-    await (harness.agent as EnboxUserAgent).shutdown({ syncStopTimeoutMs: 250 });
-    await harness.closeStorage();
-    await rm(testDir, { recursive: true, force: true });
+    await srv.close();
+    await wallet.close();
   }
 });

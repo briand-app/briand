@@ -1,6 +1,6 @@
 import { test, expect, type Page } from '@playwright/test';
 import { mockBrowserData } from './browser-data-mock';
-import { mockStandardApiRoutes } from './background-api-mock';
+import { makeProtocolFixture, mockStandardApiRoutes, openNavigation } from './background-api-mock';
 
 const TASKS_URI = 'https://enbox.id/modules/tasks/v1';
 
@@ -72,95 +72,13 @@ async function setupCitationMock(page: Page, options: { connected: boolean }) {
     },
   ];
 
-  const tasksProtocol = {
-    id: 'tasks',
-    protocol: TASKS_URI,
-    label: 'Tasks',
-    description: 'Personal tasks and to-dos.',
-    authorized: true,
-    installed: true,
-    source: 'catalog',
-    definition: {
-      module: TASKS_URI,
-      published: false,
-      types: {
-        task: {
-          schema: 'https://enbox.id/schemas/task/v1',
-          dataFormats: ['application/json'],
-          encryptionRequired: true,
-        },
-      },
-      structure: { task: {} },
-    },
-    schemas: {
-      'https://enbox.id/schemas/task/v1': {
-        type: 'object',
-        properties: { title: { type: 'string' }, state: { type: 'string' } },
-        required: ['title'],
-      },
-    },
-    paths: [
-      {
-        path: 'task',
-        supported: true,
-        encrypted: true,
-        dataFormats: ['application/json'],
-        schemaUri: 'https://enbox.id/schemas/task/v1',
-        schema: {
-          type: 'object',
-          properties: { title: { type: 'string' }, state: { type: 'string' } },
-          required: ['title'],
-        },
-      },
-    ],
-  };
-
   await mockStandardApiRoutes(
     page,
     { conversation: conversations, message: messages, memory: memories, run: [], trace: [], feedback: [], purge: [] },
     {
-      onRoute: async ({ path, json }) => {
-        if (path === '/api/background/jobs') {
-          await json({ jobs: [] });
-          return true;
-        }
-        if (path === '/api/background/reviews') {
-          await json({ reviews: [] });
-          return true;
-        }
-        if (path === '/api/background/policies') {
-          await json({ policies: [] });
-          return true;
-        }
-        if (path === '/api/background/memory/dream') {
-          await json({
-            schedule: null,
-            config: { enabled: false },
-            state: null,
-            activeJob: null,
-            journals: [],
-            backgroundConnected: false,
-          });
-          return true;
-        }
-        if (path === '/__dwn-test/wallet/connect') {
-          await json({ ok: true });
-          return true;
-        }
-        if (path === '/__dwn-test/protocols') {
-          await json({ protocols: [tasksProtocol] });
-          return true;
-        }
-        if (path === '/__dwn-test/protocols/tasks') {
-          await json({ protocol: tasksProtocol });
-          return true;
-        }
-        if (path === '/__dwn-test/protocols/tasks/records') {
-          await json({ records: taskRecords });
-          return true;
-        }
-        return false;
-      },
+      protocols: [makeProtocolFixture('tasks', { onlyPaths: ['task'] })],
+      protocolRecords: { tasks: taskRecords },
+      background: {},
     },
   );
 }
@@ -217,8 +135,7 @@ test('Plan 11: signed-out message citation opens thread and focuses exact passag
   await expect(citedMsg).toBeFocused();
 
   // Navigate to Memory view, then Back -> restores conv-1 + msg-2 selection
-  const menu = page.getByRole('button', { name: 'Open navigation' });
-  if (await menu.isVisible()) await menu.click();
+  await openNavigation(page);
   await page.getByRole('button', { name: 'Memory' }).click();
   await expect(page.getByRole('heading', { name: /Memory/i }).first()).toBeVisible();
 

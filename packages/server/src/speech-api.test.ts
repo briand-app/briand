@@ -343,8 +343,10 @@ test('speak endpoint enforces auth, exact fields, entitlements, exposes tts stat
       401,
     );
 
-    // No credits yet -> 402
-    assert.equal((await browser.request('/api/inference/speak', { text: 'Hello' })).status, 402);
+    // No credits yet -> 402 LLM_CREDITS_REQUIRED
+    const speakBlocked = await browser.request('/api/inference/speak', { text: 'Hello' });
+    assert.equal(speakBlocked.status, 402);
+    assert.equal((await speakBlocked.json()).code, 'LLM_CREDITS_REQUIRED');
 
     entitlementLedger.adminAdjustAccount(browser.owner, { llmUsdCents: 50, notes: 'test' });
     for (const bad of [

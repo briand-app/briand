@@ -88,6 +88,14 @@ test('#2: summarizeRecordForEmbedding, fuseRecordRankings, rankItems, and entity
   assert.match(fileSummary, /La Marzocco/);
   assert.doesNotMatch(fileSummary, /should-never-appear/);
   assert.doesNotMatch(fileSummary, /rec-internal-123/);
+  assert.equal(fileSummary.match(/mediaType: application\/pdf/g)?.length, 1);
+  assert.equal(fileSummary.match(/description: La Marzocco/g)?.length, 1);
+
+  const nestedSecret = summarizeRecordForEmbedding({
+    path: 'a',
+    data: { secretVault: { title: 'LEAK1' }, password: { name: 'LEAK2' }, category: 'banking' },
+  });
+  assert.ok(!/LEAK1|LEAK2/.test(nestedSecret) && /banking/.test(nestedSecret));
 
   const leakedSummary = summarizeRecordForEmbedding({
     path: 'note',

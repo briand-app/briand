@@ -2,7 +2,14 @@ import { mkdtempSync, rmSync } from 'node:fs';
 import { tmpdir } from 'node:os';
 import { join } from 'node:path';
 import { test, expect, type Page } from '@playwright/test';
-import { createBackgroundSseServer } from './background-api-mock';
+import {
+  createBackgroundSseServer,
+  deferred,
+  expectNoHorizontalOverflow,
+  makeJob,
+  makeReceipt,
+  seedConversation,
+} from './background-api-mock';
 import { PROTOCOL_CATALOG } from '@briand/shared/protocol-catalog';
 import { isPlatformModule } from '@briand/shared/module-directory';
 import { protocolPaths } from '@briand/shared/record-schema';
@@ -18,6 +25,8 @@ import {
   decodeQrPng,
   EVENTS_BUNDLE,
   EVENTS_PROTOCOL_URI,
+  makePublishedApp,
+  makePublishedAppJob,
   mockWorkspace,
   STOCKS_PROTOCOL_URI,
   tasks,
@@ -193,15 +202,14 @@ test('a save to two modules preselects both, then builds, previews and publishes
 }) => {
   const mock = await mockWorkspace(page);
   await enableLiveDraftPreview(page, mock.artifact, mock.app.manifest);
-  mock.records.conversation.push({ id: 'thread-1', title: 'Stocks', createdAt: date, updatedAt: date });
-  mock.records.message.push({
-    id: 'saved-1',
-    role: 'assistant',
-    content: 'Watchlist and task saved.',
-    conversationId: 'thread-1',
-    savedModules: [STOCKS_PROTOCOL_URI, tasks.protocol],
-    createdAt: date,
-  });
+  seedConversation(mock.records, { id: 'thread-1', title: 'Stocks' }, [
+    {
+      id: 'saved-1',
+      role: 'assistant',
+      content: 'Watchlist and task saved.',
+      savedModules: [STOCKS_PROTOCOL_URI, tasks.protocol],
+    },
+  ]);
   await page.goto('/?conversation=thread-1');
   await page.getByRole('button', { name: 'Create app', exact: true }).click();
   const form = creator(page);
@@ -248,26 +256,16 @@ test('natural chat restores an older build by its message reference and follows 
   page,
 }) => {
   const mock = await mockWorkspace(page);
-  mock.records.conversation.push({ id: 'chat-app', title: 'An app for my list', createdAt: date, updatedAt: date });
-  mock.records.message.push({
-    id: 'builder-reply',
-    conversationId: 'chat-app',
-    role: 'assistant',
-    content: 'Your app is building.',
-    appBuildJobIds: ['job-earlier'],
-    createdAt: date,
-  });
-  const build = {
+  seedConversation(mock.records, { id: 'chat-app', title: 'An app for my list' }, [
+    { id: 'builder-reply', role: 'assistant', content: 'Your app is building.', appBuildJobIds: ['job-earlier'] },
+  ]);
+  const build = makeJob({
     id: 'job-earlier',
     kind: 'apps.build',
-    status: 'succeeded',
     title: 'Make an app',
-    stage: 'completed',
-    createdAt: date,
-    updatedAt: date,
     result: { app: mock.app, versionId: mock.versionId, publicationRequested: true },
     publicationJob: { id: 'job-publish-earlier', kind: 'apps.publish', status: 'queued', result: undefined as unknown },
-  };
+  });
   mock.jobs.push(build);
   await page.route('**/api/background/jobs', route => route.fulfill({ json: { jobs: [] } }));
   await page.goto('/?conversation=chat-app');
@@ -289,16 +287,13 @@ test('natural chat restores an older build by its message reference and follows 
 
 test('an app build question is answered in its collection without leaving Data', async ({ page }) => {
   const mock = await mockWorkspace(page);
-  const job = {
+  const job = makeJob({
     id: 'job-question',
     kind: 'apps.build',
     status: 'waiting_review',
-    title: 'Build your app',
-    stage: 'waiting_review',
-    createdAt: date,
     appContext: { module: STOCKS_PROTOCOL_URI },
     result: { question: 'Which summary should the app show?' },
-  };
+  });
   mock.jobs.push(job);
   let answer: unknown;
   await page.route('**/api/background/jobs/job-question/answer', route => {
@@ -318,20 +313,17 @@ test('an app build question is answered in its collection without leaving Data',
 
 test('sharing a field with an outside service is one clear choice, with no typing', async ({ page }) => {
   const mock = await mockWorkspace(page);
-  const job = {
+  const job = makeJob({
     id: 'job-sharing',
     kind: 'apps.build',
     status: 'waiting_review',
-    title: 'Build your app',
-    stage: 'waiting_review',
-    createdAt: date,
     appContext: { module: STOCKS_PROTOCOL_URI },
     result: {
       question: 'To work, this app would share reason from Stock Watchlists with research.example.com.',
       sharingApprovals: ['key-1'],
       sharing: [{ field: 'reason', collection: 'Stock Watchlists', host: 'research.example.com' }],
     },
-  };
+  });
   mock.jobs.push(job);
   let answer: unknown;
   await page.route('**/api/background/jobs/job-sharing/answer', route => {
@@ -485,18 +477,7 @@ test('an app preview renders live interactive preview with desktop/mobile viewpo
 
 test('a running app build says what it is doing in plain words', async ({ page }) => {
   const mock = await mockWorkspace(page);
-  mock.jobs.push({
-    id: 'job-build-1',
-    kind: 'apps.build',
-    status: 'running',
-    title: 'Build your app',
-    stage: 'writing_app',
-    attempts: 1,
-    maxAttempts: 3,
-    createdAt: date,
-    updatedAt: date,
-    nextAttemptAt: date,
-  });
+  mock.jobs.push(makeJob({ id: 'job-build-1', kind: 'apps.build', status: 'running', stage: 'writing_app' }));
   await page.goto('/?view=activity');
   await expect(page.locator('.background-job')).toContainText('Working · Writing the app');
   // The app's own card carries the same line.
@@ -514,19 +495,14 @@ test('Your apps updates running build repair progress and failures live over job
   const mock = await mockWorkspace(page);
   const { clients, send, close: closeSse } = await createBackgroundSseServer(page);
   try {
-    const baseJob = {
+    const baseJob = makeJob({
       id: 'job-live-build',
       kind: 'apps.build',
       status: 'running',
-      title: 'Build your app',
       stage: 'repairing_source',
-      attempts: 1,
-      maxAttempts: 3,
-      createdAt: date,
       updatedAt: '2026-11-15T00:00:01Z',
-      nextAttemptAt: date,
       progress: { repairs: 2, maxRepairs: 3 },
-    };
+    });
     mock.jobs.push(baseJob);
     await page.goto('/?view=apps&job=job-live-build');
     const card = page.getByRole('article', { name: 'App build' });
@@ -600,7 +576,7 @@ test('single-screen AppCreator creates an app with prompt, per-module read/write
   expect(submitted.modules.sort()).toEqual([watchlist.protocol, tasks.protocol].sort());
   expect(submitted.writeModules).toEqual([tasks.protocol]);
   expect(submitted.request).toBe('Show charts and exchange rates alongside my tasks.');
-  expect(await page.evaluate(() => document.documentElement.scrollWidth <= window.innerWidth)).toBe(true);
+  await expectNoHorizontalOverflow(page);
 });
 
 test('AppCreator prioritizes wallet collections, explains why Build app is disabled, and keeps parent fix visible in sticky footer', async ({
@@ -630,18 +606,16 @@ test('AppCreator prioritizes wallet collections, explains why Build app is disab
 
   await expect(form.getByRole('checkbox', { name: 'Belongings', exact: true })).toBeChecked();
   await expect(submitBtn).toBeEnabled();
-  expect(await page.evaluate(() => document.documentElement.scrollWidth <= window.innerWidth)).toBe(true);
+  await expectNoHorizontalOverflow(page);
 });
 
 test('AppBuildCard presents structured post-analysis questions one at a time cleanly', async ({ page }) => {
   const mock = await mockWorkspace(page);
-  const job = {
+  const job = makeJob({
     id: 'job-structured-q',
     kind: 'apps.build',
     status: 'waiting_review',
     stage: 'needs_app_clarification',
-    title: 'Build your app',
-    createdAt: date,
     appContext: { module: STOCKS_PROTOCOL_URI },
     result: {
       question: '1. Choose a primary layout\n2. Which extras?',
@@ -671,7 +645,7 @@ test('AppBuildCard presents structured post-analysis questions one at a time cle
         },
       ],
     },
-  };
+  });
   mock.jobs.push(job);
   const answers: unknown[] = [];
   await page.route('**/api/background/jobs/job-structured-q/answer', route => {
@@ -818,37 +792,16 @@ test('instant editable app ideas open AppCreator prefilled once and suppress del
   const mock = await mockWorkspace(page, {
     granted: [APPS_PROTOCOL_URI, ...appModules.map(m => m.protocol), EVENTS_PROTOCOL_URI],
   });
-  await page.route(
-    url => url.pathname === '/api/background/apps',
-    route =>
-      route.fulfill({
-        status: 200,
-        contentType: 'application/json',
-        body: JSON.stringify({ apps: [], suggestions: [] }),
-      }),
-  );
-  await page.route(
-    url => url.pathname === '/api/background/receipts',
-    route =>
-      route.fulfill({
-        status: 200,
-        contentType: 'application/json',
-        body: JSON.stringify({
-          receipts: [
-            {
-              schemaVersion: 1,
-              operationId: 'op-ev-idea-1',
-              jobId: 'turn-ev-1',
-              module: EVENTS_PROTOCOL_URI,
-              path: 'event',
-              recordId: 'rec-ev-1',
-              operation: 'create',
-              after: { title: 'Private Secret Keynote', startsAt: '2026-12-17T10:00:00Z', location: 'Hall A' },
-              createdAt: date,
-            },
-          ],
-        }),
-      }),
+  mock.apps.length = 0;
+  mock.receipts.push(
+    makeReceipt({
+      operationId: 'op-ev-idea-1',
+      jobId: 'turn-ev-1',
+      module: EVENTS_PROTOCOL_URI,
+      path: 'event',
+      recordId: 'rec-ev-1',
+      after: { title: 'Private Secret Keynote', startsAt: '2026-12-17T10:00:00Z', location: 'Hall A' },
+    }),
   );
   await page.route('**/__dwn-test/protocols', route =>
     route.fulfill({
@@ -867,16 +820,15 @@ test('instant editable app ideas open AppCreator prefilled once and suppress del
     }),
   );
 
-  mock.records.conversation.push({ id: 'conv-ideas', title: 'Conference week', createdAt: date, updatedAt: date });
-  mock.records.message.push({
-    id: 'msg-ideas-save',
-    conversationId: 'conv-ideas',
-    role: 'assistant',
-    content: 'Saved your keynote.',
-    savedModules: [EVENTS_PROTOCOL_URI],
-    savedReceipts: [{ operationId: 'op-ev-idea-1', module: EVENTS_PROTOCOL_URI, path: 'event', status: 'saved' }],
-    createdAt: date,
-  });
+  seedConversation(mock.records, { id: 'conv-ideas', title: 'Conference week' }, [
+    {
+      id: 'msg-ideas-save',
+      role: 'assistant',
+      content: 'Saved your keynote.',
+      savedModules: [EVENTS_PROTOCOL_URI],
+      savedReceipts: [{ operationId: 'op-ev-idea-1', module: EVENTS_PROTOCOL_URI, path: 'event', status: 'saved' }],
+    },
+  ]);
 
   await page.goto('/?conversation=conv-ideas');
   const card = page.locator('.inline-save-receipt-card');
@@ -909,16 +861,15 @@ test('instant editable app ideas open AppCreator prefilled once and suppress del
   });
 
   // Delete-only receipt suppresses automatic ideas AND Create app
-  mock.records.conversation.push({ id: 'conv-del', title: 'Cleanup', createdAt: date, updatedAt: date });
-  mock.records.message.push({
-    id: 'msg-del-only',
-    conversationId: 'conv-del',
-    role: 'assistant',
-    content: 'Removed the cancelled session.',
-    savedModules: [EVENTS_PROTOCOL_URI],
-    savedReceipts: [{ operationId: 'op-del-1', module: EVENTS_PROTOCOL_URI, path: 'event', status: 'deleted' }],
-    createdAt: date,
-  });
+  seedConversation(mock.records, { id: 'conv-del', title: 'Cleanup' }, [
+    {
+      id: 'msg-del-only',
+      role: 'assistant',
+      content: 'Removed the cancelled session.',
+      savedModules: [EVENTS_PROTOCOL_URI],
+      savedReceipts: [{ operationId: 'op-del-1', module: EVENTS_PROTOCOL_URI, path: 'event', status: 'deleted' }],
+    },
+  ]);
   await page.goto('/?conversation=conv-del');
   const delCard = page.locator('.inline-save-receipt-card');
   await expect(delCard).toContainText('Removed 1 item in');
@@ -942,29 +893,22 @@ test('truthful build progress, verified preview badge, and live preview launch s
   };
 
   // 1. Repair in progress shows truthful steps (no unrun optional steps) + repair attempt counter
-  const repairingJob: any = {
+  const repairingJob = makeJob({
     id: 'job-repair-progress',
     kind: 'apps.build',
     status: 'running',
-    title: 'Build your app',
     stage: 'repairing_source',
-    attempts: 1,
-    maxAttempts: 3,
-    createdAt: date,
-    updatedAt: date,
-    nextAttemptAt: date,
     progress: { appName: 'Conference Itinerary', moduleLabels: ['Events'], repairs: 1, maxRepairs: 3 },
-  };
-  mock.jobs.push(repairingJob);
-  mock.records.conversation.push({ id: 'conv-build', title: 'Build itinerary', createdAt: date, updatedAt: date });
-  mock.records.message.push({
-    id: 'msg-build',
-    conversationId: 'conv-build',
-    role: 'assistant',
-    content: 'Building your conference itinerary app.',
-    appBuildJobIds: ['job-repair-progress'],
-    createdAt: date,
   });
+  mock.jobs.push(repairingJob);
+  seedConversation(mock.records, { id: 'conv-build', title: 'Build itinerary' }, [
+    {
+      id: 'msg-build',
+      role: 'assistant',
+      content: 'Building your conference itinerary app.',
+      appBuildJobIds: ['job-repair-progress'],
+    },
+  ]);
 
   await page.goto('/?conversation=conv-build');
   const card = page.getByRole('article', { name: 'App build' });
@@ -985,15 +929,7 @@ test('truthful build progress, verified preview badge, and live preview launch s
     status: 'preview',
     verification: verifiedSummary,
   };
-  await page.route(
-    url => url.pathname === '/api/background/apps',
-    route =>
-      route.fulfill({
-        status: 200,
-        contentType: 'application/json',
-        body: JSON.stringify({ apps: [readyApp], suggestions: [] }),
-      }),
-  );
+  mock.apps.splice(0, mock.apps.length, readyApp);
   Object.assign(repairingJob, {
     status: 'succeeded',
     stage: 'completed',
@@ -1040,25 +976,8 @@ test('Share app QR dialog defaults to sample data (?demo=1), switches to own wal
 }, testInfo) => {
   const mock = await mockWorkspace(page);
   const publishedUrl = 'https://events-demo.on.briand.app';
-  const liveApp: any = {
-    ...mock.app,
-    appId: 'app-share-1',
-    name: 'Conference Itinerary',
-    status: 'published',
-    currentVersion: mock.versionId,
-    publishedVersion: mock.versionId,
-    publishedUrl,
-  };
-  let appsState: any[] = [liveApp];
-  await page.route(
-    url => url.pathname === '/api/background/apps',
-    route =>
-      route.fulfill({
-        status: 200,
-        contentType: 'application/json',
-        body: JSON.stringify({ apps: appsState, suggestions: [] }),
-      }),
-  );
+  const liveApp = makePublishedApp(mock.app, { appId: 'app-share-1', name: 'Conference Itinerary', publishedUrl });
+  mock.apps.splice(0, mock.apps.length, liveApp);
 
   // Force clipboard writeText failure to verify manual copy fallback
   await page.addInitScript(() => {
@@ -1073,35 +992,16 @@ test('Share app QR dialog defaults to sample data (?demo=1), switches to own wal
   });
 
   // 1. Open Share app from AppBuildCard in Chat
-  mock.jobs.push({
-    id: 'job-share-build',
-    kind: 'apps.build',
-    status: 'succeeded',
-    title: 'Build your app',
-    stage: 'completed',
-    attempts: 1,
-    maxAttempts: 3,
-    createdAt: date,
-    updatedAt: date,
-    nextAttemptAt: date,
-    result: { app: liveApp, versionId: mock.versionId, publicationRequested: true, publicationState: 'published' },
-    publicationJob: {
-      id: 'job-share-pub',
-      kind: 'apps.publish',
-      status: 'succeeded',
-      stage: 'published',
-      result: { app: liveApp, publication: { url: publishedUrl } },
-    },
-  });
-  mock.records.conversation.push({ id: 'conv-share', title: 'Share itinerary', createdAt: date, updatedAt: date });
-  mock.records.message.push({
-    id: 'msg-share',
-    conversationId: 'conv-share',
-    role: 'assistant',
-    content: 'Your app is live!',
-    appBuildJobIds: ['job-share-build'],
-    createdAt: date,
-  });
+  mock.jobs.push(
+    makePublishedAppJob(liveApp, {
+      buildId: 'job-share-build',
+      publishId: 'job-share-pub',
+      publishedUrl,
+    }),
+  );
+  seedConversation(mock.records, { id: 'conv-share', title: 'Share itinerary' }, [
+    { id: 'msg-share', role: 'assistant', content: 'Your app is live!', appBuildJobIds: ['job-share-build'] },
+  ]);
 
   await page.goto('/?conversation=conv-share');
   const buildCard = page.getByRole('article', { name: 'App build' });
@@ -1160,7 +1060,7 @@ test('Share app QR dialog defaults to sample data (?demo=1), switches to own wal
   await expect(shareTrigger).toBeFocused();
 
   // 2. Newer unpublished draft -> labels "Share published version" and shows live-release note in PersonalAppsPanel
-  appsState = [{ ...liveApp, currentVersion: 'v-newer-draft-2' }];
+  mock.apps[0] = { ...liveApp, currentVersion: 'v-newer-draft-2' };
   await page.goto('/?view=apps');
   const sharePubBtn = page.getByRole('button', { name: 'Share published version', exact: true });
   await expect(sharePubBtn).toBeVisible();
@@ -1171,7 +1071,7 @@ test('Share app QR dialog defaults to sample data (?demo=1), switches to own wal
   await expect(draftDialog).toBeHidden();
 
   // 3. Unpublished / deleted app hides Share app completely
-  appsState = [{ ...liveApp, status: 'preview', publishedVersion: undefined, publishedUrl: undefined }];
+  mock.apps[0] = { ...liveApp, status: 'preview', publishedVersion: undefined, publishedUrl: undefined };
   await page.goto('/?conversation=conv-share');
   await expect(buildCard.getByRole('button', { name: /Share app|Share published version/ })).toHaveCount(0);
 });
@@ -1184,68 +1084,38 @@ test('unknown custom collections stay label-only even with event/task paths, and
     granted: [APPS_PROTOCOL_URI, ...appModules.map(m => m.protocol), EVENTS_PROTOCOL_URI, CUSTOM_URI],
   });
 
-  await page.route(
-    url => url.pathname === '/api/background/receipts',
-    route =>
-      route.fulfill({
-        status: 200,
-        contentType: 'application/json',
-        body: JSON.stringify({
-          receipts: [
-            {
-              schemaVersion: 1,
-              operationId: 'op-custom-ev',
-              jobId: 'turn-c',
-              module: CUSTOM_URI,
-              path: 'event',
-              recordId: 'rec-c1',
-              operation: 'create',
-              after: { title: 'SECRET-CUSTOM-EVENT', startsAt: '2026-12-17T10:00:00Z', location: 'PRIVATE-CLINIC' },
-              createdAt: date,
-            },
-            {
-              schemaVersion: 1,
-              operationId: 'op-custom-task',
-              jobId: 'turn-c',
-              module: CUSTOM_URI,
-              path: 'task',
-              recordId: 'rec-c2',
-              operation: 'create',
-              after: { title: 'SECRET-CUSTOM-TASK', dueOn: '2026-12-20' },
-              createdAt: date,
-            },
-            {
-              schemaVersion: 1,
-              operationId: 'op-ev-real',
-              jobId: 'turn-e',
-              module: EVENTS_PROTOCOL_URI,
-              path: 'event',
-              recordId: 'rec-e1',
-              operation: 'create',
-              after: { title: 'Public Meetup', startsAt: '2026-12-19T17:00:00Z', location: 'Civic Hall' },
-              createdAt: date,
-            },
-          ],
-        }),
-      }),
+  mock.apps.length = 0;
+  mock.receipts.push(
+    makeReceipt({
+      operationId: 'op-custom-ev',
+      jobId: 'turn-c',
+      module: CUSTOM_URI,
+      path: 'event',
+      recordId: 'rec-c1',
+      after: { title: 'SECRET-CUSTOM-EVENT', startsAt: '2026-12-17T10:00:00Z', location: 'PRIVATE-CLINIC' },
+    }),
+    makeReceipt({
+      operationId: 'op-custom-task',
+      jobId: 'turn-c',
+      module: CUSTOM_URI,
+      path: 'task',
+      recordId: 'rec-c2',
+      after: { title: 'SECRET-CUSTOM-TASK', dueOn: '2026-12-20' },
+    }),
+    makeReceipt({
+      operationId: 'op-ev-real',
+      jobId: 'turn-e',
+      module: EVENTS_PROTOCOL_URI,
+      path: 'event',
+      recordId: 'rec-e1',
+      after: { title: 'Public Meetup', startsAt: '2026-12-19T17:00:00Z', location: 'Civic Hall' },
+    }),
   );
 
-  await page.route(
-    url => url.pathname === '/api/background/apps',
-    route =>
-      route.fulfill({
-        status: 200,
-        contentType: 'application/json',
-        body: JSON.stringify({ apps: [], accessRequired: false }),
-      }),
-  );
-
-  mock.records.conversation.push({ id: 'conv-mask-ideas', title: 'Custom + Events', createdAt: date, updatedAt: date });
-  mock.records.message.push(
+  seedConversation(mock.records, { id: 'conv-mask-ideas', title: 'Custom + Events' }, [
     // 1. Unknown custom collection with paths named 'event' and 'task' -> MUST stay strictly label-only!
     {
       id: 'msg-custom',
-      conversationId: 'conv-mask-ideas',
       role: 'assistant',
       content: 'Saved custom collection items.',
       savedModules: [CUSTOM_URI],
@@ -1258,7 +1128,6 @@ test('unknown custom collections stay label-only even with event/task paths, and
     // 2. Real Events save (eligible for app ideas)
     {
       id: 'msg-real-ev',
-      conversationId: 'conv-mask-ideas',
       role: 'assistant',
       content: 'Saved your meetup.',
       savedModules: [EVENTS_PROTOCOL_URI],
@@ -1268,14 +1137,13 @@ test('unknown custom collections stay label-only even with event/task paths, and
     // 3. Later deletion carrying savedModules -> MUST NOT displace msg-real-ev's app ideas!
     {
       id: 'msg-later-del',
-      conversationId: 'conv-mask-ideas',
       role: 'assistant',
       content: 'Removed an old event.',
       savedModules: [EVENTS_PROTOCOL_URI],
       savedReceipts: [{ operationId: 'op-ev-del', module: EVENTS_PROTOCOL_URI, path: 'event', status: 'deleted' }],
       createdAt: '2026-11-15T00:03:00Z',
     },
-  );
+  ]);
 
   await page.goto('/?conversation=conv-mask-ideas');
   const cards = page.locator('.inline-save-receipt-card');
@@ -1304,15 +1172,12 @@ test('Apps page trailing 503 during Share refuses stale QR while preserving libr
   });
   const { clients, send, close: closeSse } = await createBackgroundSseServer(page);
 
-  const livePublished = {
-    ...mock.app,
+  const livePublished = makePublishedApp(mock.app, {
     appId: 'app-panel-share-503',
     name: 'Panel Share Guard App',
-    status: 'published',
-    currentVersion: 'v-panel-1',
-    publishedVersion: 'v-panel-1',
+    versionId: 'v-panel-1',
     publishedUrl: 'https://panel-share.on.briand.app',
-  };
+  });
   const liveDraft = {
     ...mock.app,
     appId: 'app-chat-draft-del',
@@ -1326,10 +1191,7 @@ test('Apps page trailing 503 during Share refuses stale QR while preserving libr
   let appsFetchCount = 0;
   let holdAtFetch = -1;
   let fail503AtFetch = -1;
-  let releaseHeldAppsRead!: () => void;
-  const heldAppsGate = new Promise<void>(resolve => {
-    releaseHeldAppsRead = resolve;
-  });
+  const heldAppsGate = deferred();
   let draftDeleted = false;
 
   await page.route(
@@ -1339,53 +1201,38 @@ test('Apps page trailing 503 during Share refuses stale QR while preserving libr
       const n = appsFetchCount;
       if (n === holdAtFetch) {
         holdAtFetch = -1;
-        await heldAppsGate;
+        await heldAppsGate.promise;
       }
       if (n === fail503AtFetch) {
         fail503AtFetch = -1;
-        return route.fulfill({
-          status: 503,
-          contentType: 'application/json',
-          body: JSON.stringify({ error: 'Apps backend temporarily unavailable' }),
-        });
+        return route.fulfill({ status: 503, json: { error: 'Apps backend temporarily unavailable' } });
       }
       const apps = draftDeleted ? [livePublished] : [livePublished, liveDraft];
-      return route.fulfill({
-        status: 200,
-        contentType: 'application/json',
-        body: JSON.stringify({ apps, suggestions: [], accessRequired: false }),
-      });
+      return route.fulfill({ json: { apps, suggestions: [], accessRequired: false } });
     },
   );
 
-  const draftBuildJob = {
-    id: 'job-draft-del-1',
-    kind: 'apps.build',
-    status: 'succeeded',
-    stage: 'completed',
-    title: 'Build Chat Draft Delete App',
-    attempts: 1,
-    maxAttempts: 3,
-    createdAt: date,
-    updatedAt: date,
-    nextAttemptAt: date,
-    result: { app: liveDraft, versionId: 'v-draft-1', publicationRequested: false, publicationState: 'not_requested' },
-  };
-  mock.jobs.push(draftBuildJob);
-  mock.records.conversation.push({
-    id: 'conv-draft-del',
-    title: 'Draft delete test',
-    createdAt: date,
-    updatedAt: date,
-  });
-  mock.records.message.push({
-    id: 'msg-draft-del',
-    conversationId: 'conv-draft-del',
-    role: 'assistant',
-    content: 'Your draft preview is ready.',
-    appBuildJobIds: ['job-draft-del-1'],
-    createdAt: date,
-  });
+  mock.jobs.push(
+    makeJob({
+      id: 'job-draft-del-1',
+      kind: 'apps.build',
+      title: 'Build Chat Draft Delete App',
+      result: {
+        app: liveDraft,
+        versionId: 'v-draft-1',
+        publicationRequested: false,
+        publicationState: 'not_requested',
+      },
+    }),
+  );
+  seedConversation(mock.records, { id: 'conv-draft-del', title: 'Draft delete test' }, [
+    {
+      id: 'msg-draft-del',
+      role: 'assistant',
+      content: 'Your draft preview is ready.',
+      appBuildJobIds: ['job-draft-del-1'],
+    },
+  ]);
 
   try {
     // 1. Finding #7a: On Apps page, SSE refresh is in flight (#2 succeeds), user clicks Share (queues #3 which returns 503)
@@ -1405,7 +1252,7 @@ test('Apps page trailing 503 during Share refuses stale QR while preserving libr
       .filter({ hasText: 'Panel Share Guard App' })
       .getByRole('button', { name: 'Share app', exact: true })
       .click();
-    releaseHeldAppsRead();
+    heldAppsGate.resolve();
     await expect.poll(() => appsFetchCount).toBe(baselineCount + 2);
 
     await expect(page.getByRole('dialog', { name: /Share/ })).toHaveCount(0);
@@ -1455,50 +1302,38 @@ test('editing an app from the chat split pane or an apps.publish card omits cont
     status: 'preview',
     currentVersion: mock.versionId,
   };
-  await page.route(
-    url => url.pathname === '/api/background/apps',
-    route =>
-      route.fulfill({
-        status: 200,
-        contentType: 'application/json',
-        body: JSON.stringify({ apps: [splitApp], suggestions: [], accessRequired: false }),
-      }),
-  );
+  mock.apps.splice(0, mock.apps.length, splitApp);
 
-  const buildJob = {
-    id: 'job-split-orig',
-    kind: 'apps.build',
-    status: 'succeeded',
-    stage: 'completed',
-    title: 'Build Split Pane Watchlist',
-    attempts: 1,
-    maxAttempts: 3,
-    createdAt: date,
-    updatedAt: date,
-    nextAttemptAt: date,
-    result: {
-      app: splitApp,
-      versionId: mock.versionId,
-      publicationRequested: false,
-      publicationState: 'not_requested',
+  mock.jobs.push(
+    makeJob({
+      id: 'job-split-orig',
+      kind: 'apps.build',
+      title: 'Build Split Pane Watchlist',
+      result: {
+        app: splitApp,
+        versionId: mock.versionId,
+        publicationRequested: false,
+        publicationState: 'not_requested',
+      },
+    }),
+    makeJob({
+      id: 'job-pub-orig',
+      kind: 'apps.publish',
+      stage: 'published',
+      title: 'Publish Split Pane Watchlist',
+      appContext: { buildJobId: 'job-split-orig', conversationId: 'conv-split-edit' },
+      result: { app: splitApp, versionId: mock.versionId, publication: { url: 'https://split-edit.on.briand.app' } },
+    }),
+  );
+  seedConversation(mock.records, { id: 'conv-split-edit', title: 'Split edit chat' }, [
+    {
+      id: 'msg-split-edit',
+      role: 'assistant',
+      content: 'Your split-pane app is ready.',
+      runId: 'trace-split-edit',
+      appBuildJobIds: ['job-split-orig'],
     },
-  };
-  const publishJob = {
-    id: 'job-pub-orig',
-    kind: 'apps.publish',
-    status: 'succeeded',
-    stage: 'published',
-    title: 'Publish Split Pane Watchlist',
-    attempts: 1,
-    maxAttempts: 3,
-    createdAt: date,
-    updatedAt: date,
-    nextAttemptAt: date,
-    appContext: { buildJobId: 'job-split-orig', conversationId: 'conv-split-edit' },
-    result: { app: splitApp, versionId: mock.versionId, publication: { url: 'https://split-edit.on.briand.app' } },
-  };
-  mock.jobs.push(buildJob, publishJob);
-  mock.records.conversation.push({ id: 'conv-split-edit', title: 'Split edit chat', createdAt: date, updatedAt: date });
+  ]);
   mock.records.trace.push({
     id: 'trace-split-edit',
     schemaVersion: 1,
@@ -1507,15 +1342,6 @@ test('editing an app from the chat split pane or an apps.publish card omits cont
     conversationId: 'conv-split-edit',
     status: 'completed',
     model: 'test-model',
-    createdAt: date,
-  });
-  mock.records.message.push({
-    id: 'msg-split-edit',
-    conversationId: 'conv-split-edit',
-    role: 'assistant',
-    content: 'Your split-pane app is ready.',
-    runId: 'trace-split-edit',
-    appBuildJobIds: ['job-split-orig'],
     createdAt: date,
   });
 
@@ -1588,46 +1414,24 @@ test('standalone apps.publish cards resolve version from app/publication and cha
 
   // 1. Standalone apps.publish job without top-level result.versionId (matches server publish.ts).
   mock.jobs.push(
-    {
+    makeJob({
       id: 'job-pub-standalone',
       kind: 'apps.publish',
-      status: 'succeeded',
       stage: 'published',
       title: 'Publish My watchlist',
-      attempts: 1,
-      maxAttempts: 3,
-      createdAt: date,
-      updatedAt: date,
-      nextAttemptAt: date,
-      result: {
-        app: liveV2App,
-        publication: { url: 'https://live-v2.on.briand.app', versionId: 'v2' },
-      },
-    },
-    {
+      result: { app: liveV2App, publication: { url: 'https://live-v2.on.briand.app', versionId: 'v2' } },
+    }),
+    makeJob({
       id: 'job-build-v1-stale',
       kind: 'apps.build',
-      status: 'succeeded',
-      stage: 'completed',
       title: 'Build My watchlist',
-      attempts: 1,
-      maxAttempts: 3,
-      createdAt: date,
-      updatedAt: date,
-      nextAttemptAt: date,
       appContext: { conversationId: 'conv-live-edit' },
       result: { app: staleV1App, versionId: 'v1' },
-    },
+    }),
   );
-  mock.records.conversation.push({ id: 'conv-live-edit', title: 'Live edit chat', createdAt: date, updatedAt: date });
-  mock.records.message.push({
-    id: 'msg-live-edit',
-    conversationId: 'conv-live-edit',
-    role: 'assistant',
-    content: 'Here is your app.',
-    appBuildJobIds: ['job-build-v1-stale'],
-    createdAt: date,
-  });
+  seedConversation(mock.records, { id: 'conv-live-edit', title: 'Live edit chat' }, [
+    { id: 'msg-live-edit', role: 'assistant', content: 'Here is your app.', appBuildJobIds: ['job-build-v1-stale'] },
+  ]);
 
   await page.goto('/?view=activity&job=job-pub-standalone');
   const pubCard = page.getByRole('article', { name: 'App build' });
@@ -1653,34 +1457,28 @@ test('a newly built app never shows App deleted while the apps list refreshes, a
   const time = '2026-11-15T00:00:01Z';
   let listState: 'empty-before' | 'holding-with-app' | 'deleted-after' = 'empty-before';
   let fetches = 0;
-  let releaseHeld!: () => void;
-  const heldRefresh = new Promise<void>(resolve => {
-    releaseHeld = resolve;
-  });
+  const heldRefresh = deferred();
 
   await page.route('**/api/background/apps', async route => {
     fetches += 1;
     const mode = listState;
     if (mode === 'holding-with-app') {
-      await heldRefresh;
+      await heldRefresh.promise;
       return route.fulfill({ json: { apps: [mock.app], suggestions: [], accessRequired: false } });
     }
     return route.fulfill({ json: { apps: [], suggestions: [], accessRequired: false } });
   });
 
   try {
-    const runningJob = {
+    const runningJob = makeJob({
       id: 'job-fresh-build',
       kind: 'apps.build',
       status: 'running',
-      title: 'Build your app',
       stage: 'writing_app',
-      attempts: 1,
-      maxAttempts: 3,
       createdAt: time,
       updatedAt: time,
       nextAttemptAt: time,
-    };
+    });
     mock.jobs.push(runningJob);
 
     await page.goto('/?view=apps&job=job-fresh-build');
@@ -1707,7 +1505,7 @@ test('a newly built app never shows App deleted while the apps list refreshes, a
     await expect(card.getByRole('button', { name: 'Preview app', exact: true })).toBeVisible();
 
     // Releasing the held refresh with [mock.app] keeps Preview ready and actions visible.
-    releaseHeld();
+    heldRefresh.resolve();
     await expect(card.getByRole('status')).toHaveText('Preview ready');
     await expect(card.getByRole('button', { name: 'Preview app', exact: true })).toBeVisible();
     await expect(card.getByRole('button', { name: 'Edit app', exact: true })).toBeVisible();
@@ -1721,7 +1519,7 @@ test('a newly built app never shows App deleted while the apps list refreshes, a
     await expect(card.getByRole('button', { name: 'Edit app', exact: true })).toHaveCount(0);
     await expect(card.getByRole('button', { name: 'Publish app', exact: true })).toHaveCount(0);
   } finally {
-    releaseHeld();
+    heldRefresh.resolve();
     closeSse();
   }
 });

@@ -1,366 +1,22 @@
 import { test, expect, type Page } from '@playwright/test';
-import { mockBrowserData } from './browser-data-mock';
-import { mockBackgroundApi, mockStandardApiRoutes } from './background-api-mock';
+import { openNavigation } from './background-api-mock';
+import { setupVoiceFixture } from './voice-mock';
 import { SpeechChunker, markdownToSpeechText, splitSpeechChunks } from '../apps/web/src/voice-speech';
 
-/** Build a real short 0.1s 16kHz mono WAV payload so Web Audio decodeAudioData / playback works cleanly. */
-function makeSyntheticWavBytes(): Buffer {
-  const sampleRate = 16000;
-  const count = 1600;
-  const dataBytes = count * 2;
-  const buf = Buffer.alloc(44 + dataBytes);
-  buf.write('RIFF', 0, 'ascii');
-  buf.writeUInt32LE(36 + dataBytes, 4);
-  buf.write('WAVE', 8, 'ascii');
-  buf.write('fmt ', 12, 'ascii');
-  buf.writeUInt32LE(16, 16);
-  buf.writeUInt16LE(1, 20);
-  buf.writeUInt16LE(1, 22);
-  buf.writeUInt32LE(sampleRate, 24);
-  buf.writeUInt32LE(sampleRate * 2, 28);
-  buf.writeUInt16LE(2, 32);
-  buf.writeUInt16LE(16, 34);
-  buf.write('data', 36, 'ascii');
-  buf.writeUInt32LE(dataBytes, 40);
-  for (let i = 0; i < count; i++) {
-    const sample = Math.sin((2 * Math.PI * 440 * i) / sampleRate) * 0.25;
-    buf.writeInt16LE(Math.round(sample * 0x7fff), 44 + i * 2);
-  }
-  return buf;
-}
-
-async function installMockAudioAndMic(page: Page, options: { playbackMs?: number } = {}) {
-  const { playbackMs = 150 } = options;
-  await page.addInitScript(
-    ({ playDelayMs }) => {
-      const stoppedTracks: string[] = [];
-      const playedSources: number[] = [];
-      const thinkingOscillators: Array<{ freq: number; stopped: boolean }> = [];
-      let stoppedPlaybackCount = 0;
-      (window as any).__voiceAssistantTest = {
-        stoppedTracks,
-        playedSources,
-        thinkingOscillators,
-        get stoppedPlaybackCount() {
-          return stoppedPlaybackCount;
-        },
-      };
-
-      function makeSyntheticWav(): Uint8Array {
-        const sampleRate = 16000;
-        const count = 6400;
-        const dataBytes = count * 2;
-        const buf = new ArrayBuffer(44 + dataBytes);
-        const view = new DataView(buf);
-        const write = (off: number, s: string) => {
-          for (let i = 0; i < s.length; i++) view.setUint8(off + i, s.charCodeAt(i));
-        };
-        write(0, 'RIFF');
-        view.setUint32(4, 36 + dataBytes, true);
-        write(8, 'WAVE');
-        write(12, 'fmt ');
-        view.setUint32(16, 16, true);
-        view.setUint16(20, 1, true);
-        view.setUint16(22, 1, true);
-        view.setUint32(24, sampleRate, true);
-        view.setUint32(28, sampleRate * 2, true);
-        view.setUint16(32, 2, true);
-        view.setUint16(34, 16, true);
-        write(36, 'data');
-        view.setUint32(40, dataBytes, true);
-        for (let i = 0; i < count; i++) {
-          const sample = Math.sin((2 * Math.PI * 440 * i) / sampleRate) * 0.35;
-          view.setInt16(44 + i * 2, Math.round(sample * 0x7fff), true);
-        }
-        return new Uint8Array(buf);
-      }
-
-      Object.defineProperty(navigator, 'mediaDevices', {
-        configurable: true,
-        value: {
-          getUserMedia: async () => {
-            const track = {
-              kind: 'audio',
-              enabled: true,
-              readyState: 'live',
-              onended: null as (() => void) | null,
-              stop() {
-                if (this.readyState !== 'ended') {
-                  this.readyState = 'ended';
-                  stoppedTracks.push('stopped');
-                }
-              },
-            };
-            return {
-              getTracks: () => [track],
-              getAudioTracks: () => [track],
-            };
-          },
-        },
-      });
-
-      class MockMediaRecorder extends EventTarget {
-        static isTypeSupported(mime: string) {
-          return mime.includes('webm') || mime.includes('wav');
-        }
-        state: 'inactive' | 'recording' = 'inactive';
-        mimeType = 'audio/wav';
-        ondataavailable: ((ev: { data: Blob }) => void) | null = null;
-        start() {
-          this.state = 'recording';
-        }
-        stop() {
-          if (this.state === 'inactive') return;
-          this.state = 'inactive';
-          const wav = makeSyntheticWav();
-          const blob = new Blob([wav.buffer as ArrayBuffer], { type: 'audio/wav' });
-          this.ondataavailable?.({ data: blob });
-          this.dispatchEvent(new Event('stop'));
-        }
-      }
-      (window as any).MediaRecorder = MockMediaRecorder;
-
-      class MockAudioContext {
-        state = 'running';
-        sampleRate = 16000;
-        currentTime = 1.0;
-        destination = {};
-        resume() {
-          return Promise.resolve();
-        }
-        close() {
-          return Promise.resolve();
-        }
-        createGain() {
-          return {
-            gain: {
-              value: 0.02,
-              setValueAtTime() {},
-              linearRampToValueAtTime() {},
-              exponentialRampToValueAtTime() {},
-              cancelScheduledValues() {},
-            },
-            connect() {},
-          };
-        }
-        createBiquadFilter() {
-          return {
-            type: 'lowpass',
-            frequency: { setValueAtTime() {} },
-            connect() {},
-          };
-        }
-        createOscillator() {
-          const entry = { freq: 0, stopped: false };
-          const osc = {
-            type: 'sine',
-            onended: null as (() => void) | null,
-            frequency: {
-              setValueAtTime(f: number) {
-                entry.freq = f;
-              },
-            },
-            connect() {},
-            start() {
-              thinkingOscillators.push(entry);
-            },
-            stop() {
-              entry.stopped = true;
-            },
-          };
-          return osc;
-        }
-        createBuffer(_ch: number, len: number, sr: number) {
-          return {
-            duration: len / sr,
-            length: len,
-            numberOfChannels: 1,
-            sampleRate: sr,
-            getChannelData: () => new Float32Array(len),
-          };
-        }
-        createBufferSource() {
-          let timer: ReturnType<typeof setTimeout> | undefined;
-          const node = {
-            buffer: null as any,
-            onended: null as (() => void) | null,
-            connect() {},
-            start() {
-              const dur = node.buffer?.length <= 1 ? 1 : playDelayMs;
-              if (dur > 1) playedSources.push(Date.now());
-              timer = setTimeout(() => {
-                node.onended?.();
-              }, dur);
-            },
-            stop() {
-              if (timer) clearTimeout(timer);
-              stoppedPlaybackCount++;
-            },
-          };
-          return node;
-        }
-        createMediaStreamSource() {
-          return { connect() {} };
-        }
-        createAnalyser() {
-          return {
-            fftSize: 256,
-            frequencyBinCount: 128,
-            smoothingTimeConstant: 0.6,
-            connect() {},
-            getByteTimeDomainData(arr: Uint8Array) {
-              // Quiet baseline so hands-free VAD does not auto-fire unexpectedly during deterministic tests
-              arr.fill(128);
-            },
-            getByteFrequencyData(arr: Uint8Array) {
-              arr.fill(0);
-            },
-          };
-        }
-        decodeAudioData(buf: ArrayBuffer) {
-          // Return decoded buffer for TTS playback (audio/mpeg or audio/wav);
-          // also provide non-silent samples for captured mic WAV (> 2000 bytes).
-          const isCaptured = buf.byteLength > 4000;
-          const len = isCaptured ? 6400 : 1600;
-          const samples = new Float32Array(len);
-          for (let i = 0; i < len; i++) samples[i] = Math.sin(i * 0.1) * 0.35;
-          return Promise.resolve({
-            duration: len / 16000,
-            length: len,
-            numberOfChannels: 1,
-            sampleRate: 16000,
-            getChannelData: () => samples,
-          });
-        }
-      }
-      (window as any).AudioContext = MockAudioContext;
-    },
-    { playDelayMs: playbackMs },
-  );
-}
-
-const VOICES = [
-  { id: 'en_paul_neutral', label: 'Paul', tone: 'Warm, natural', accent: 'US' },
-  { id: 'gb_jane_neutral', label: 'Jane', tone: 'Clear, warm', accent: 'UK' },
-];
-
-async function setupVoiceAssistantFixture(
-  page: Page,
-  options: {
-    speechReady?: boolean;
-    ttsReady?: boolean;
-    transcript?: string;
-    transcriptDuration?: number;
-    answer?: string;
-    playbackMs?: number;
-    skipAudioInit?: boolean;
-    holdTurnGate?: Promise<void>;
-    onSpeak?: (body: { text: string; voice: string }) => void;
-  } = {},
-) {
-  const {
-    speechReady = true,
-    ttsReady = true,
-    transcript = 'What is on my schedule tomorrow?',
-    transcriptDuration = 1.4,
-    answer = 'You have a **design sync** at 10 AM and [lunch notes](https://example.com/lunch).',
-    playbackMs = 150,
-  } = options;
-
-  if (!options.skipAudioInit) await installMockAudioAndMic(page, { playbackMs });
-  await mockBrowserData(page, { connected: true });
-
-  const records: Record<string, any[]> = { conversation: [], message: [], memory: [], run: [] };
-  const requests: Array<{ path: string; method: string; body: any }> = [];
-  const wavPayload = makeSyntheticWavBytes();
-
-  await mockStandardApiRoutes(page, records, {
-    requests,
-    status: {
-      speechReady,
-      ttsReady,
-      ...(ttsReady ? { ttsDefaultVoice: 'en_paul_neutral', ttsVoices: VOICES } : {}),
-    },
-    onRoute: async ({ route, path, body, json }) => {
-      if (path === '/api/account/overview') {
-        await json({
-          accountId: 'did:jwk:user',
-          mintUrl: 'https://mint.enbox.id',
-          walletCreditsUrl: 'https://wallet.enbox.id/settings/credits',
-          entitlements: null,
-          llmUsage: {
-            totalSpentMicros: 0,
-            periodSpentMicros: 0,
-            periodInputTokens: 0,
-            periodOutputTokens: 0,
-            periodCalls: 0,
-            from: null,
-            to: null,
-            byPurpose: [],
-          },
-          workspace: {
-            provisioned: true,
-            provider: 'local',
-            status: 'running',
-            region: 'local',
-            tier: null,
-            vcpus: null,
-            memoryMb: null,
-            volumeGb: null,
-            activeComputeSeconds: 0,
-            activeHours: 0,
-            activeStartedAt: null,
-            updatedAt: null,
-          },
-          storage: { dwnNodes: [] },
-        });
-        return true;
-      }
-      if (path === '/api/inference/transcribe') {
-        await json({
-          text: transcript,
-          model: 'mistralai/voxtral-mini-transcribe-3-0',
-          durationSeconds: transcriptDuration,
-          usage: { promptTokens: 0, completionTokens: 0, totalTokens: 20, cost: 0.0001 },
-        });
-        return true;
-      }
-      if (path === '/api/inference/speak') {
-        options.onSpeak?.({ text: body.text, voice: body.voice });
-        await route.fulfill({
-          status: 200,
-          contentType: 'audio/mpeg',
-          body: wavPayload,
-        });
-        return true;
-      }
-      return false;
-    },
-    onUnmatched: async ({ path, json }) => {
-      await json({ error: `Unexpected endpoint ${path}` }, 500);
-    },
+function setupAssistant(page: Page, options: Parameters<typeof setupVoiceFixture>[1] = {}) {
+  return setupVoiceFixture(page, {
+    ttsReady: true,
+    transcript: 'What is on my schedule tomorrow?',
+    transcriptDuration: 1.4,
+    answer: 'You have a **design sync** at 10 AM and [lunch notes](https://example.com/lunch).',
+    ...options,
   });
-
-  await mockBackgroundApi(page, records, { requests, answer });
-  if (options.holdTurnGate) {
-    const gate = options.holdTurnGate;
-    await page.route('**/api/background/jobs', async route => {
-      if (route.request().method() === 'POST') {
-        await gate;
-      }
-      await route.fallback();
-    });
-  }
-  await page.route('**/api/background/session*', route => route.fulfill({ json: { ready: true, modules: [] } }));
-  await page.route('**/api/background/access?*', route => route.fulfill({ json: { ready: true } }));
-
-  return { records, requests };
 }
 
 test('Read Aloud cleans markdown, streams TTS via /api/inference/speak, and respects Settings voice choice', async ({
   page,
 }) => {
-  const mock = await setupVoiceAssistantFixture(page, { playbackMs: 600 });
+  const mock = await setupAssistant(page, { playbackMs: 600 });
   await page.goto('/');
 
   // Send a normal chat message first
@@ -388,13 +44,10 @@ test('Read Aloud cleans markdown, streams TTS via /api/inference/speak, and resp
 
   await stopBtn.click();
   await expect(page.getByRole('button', { name: 'Read aloud', exact: true })).toBeVisible();
-  expect(await page.evaluate(() => (window as any).__voiceAssistantTest.stoppedPlaybackCount)).toBeGreaterThanOrEqual(
-    1,
-  );
+  expect(await page.evaluate(() => (window as any).__voiceMock.stoppedPlaybackCount)).toBeGreaterThanOrEqual(1);
 
   // Open Settings, switch voice to Jane, preview it, then return to Chat and confirm Read Aloud uses Jane
-  const openMenu = page.getByRole('button', { name: 'Open navigation' });
-  if (await openMenu.isVisible()) await openMenu.click();
+  await openNavigation(page);
   await page.getByRole('button', { name: 'Settings and identity' }).click();
   const voiceSelect = page.getByLabel('Briand voice');
   await expect(voiceSelect).toBeVisible();
@@ -406,7 +59,7 @@ test('Read Aloud cleans markdown, streams TTS via /api/inference/speak, and resp
   const previewReq = mock.requests.filter(r => r.path === '/api/inference/speak').at(-1);
   expect(previewReq!.body.voice).toBe('gb_jane_neutral');
 
-  if (await openMenu.isVisible()) await openMenu.click();
+  await openNavigation(page);
   await page
     .getByRole('button', { name: /Check my schedule/ })
     .first()
@@ -422,7 +75,7 @@ test('Read Aloud cleans markdown, streams TTS via /api/inference/speak, and resp
 test('Conversational Voice Mode records, submits voiceMode=true turn, speaks reply, switches voices, keeps dialog focus, and releases mic on close', async ({
   page,
 }) => {
-  const mock = await setupVoiceAssistantFixture(page, { playbackMs: 300 });
+  const mock = await setupAssistant(page, { playbackMs: 300 });
   await page.goto('/');
 
   // Empty draft swaps disabled Send arrow for primary Voice Mode trigger; typing swaps back to Send
@@ -473,9 +126,7 @@ test('Conversational Voice Mode records, submits voiceMode=true turn, speaks rep
   // Closing releases mic tracks and leaves the persisted spoken turn visible in chat
   await dialog.getByRole('button', { name: 'End voice session', exact: true }).click();
   await expect(dialog).toHaveCount(0);
-  expect(await page.evaluate(() => (window as any).__voiceAssistantTest.stoppedTracks.length)).toBeGreaterThanOrEqual(
-    1,
-  );
+  expect(await page.evaluate(() => (window as any).__voiceMock.stoppedTracks.length)).toBeGreaterThanOrEqual(1);
   await expect(page.locator('.message-assistant')).toContainText('design sync');
 });
 
@@ -512,7 +163,7 @@ test('SpeechChunker and markdownToSpeechText bound chunk sizes and strip code bl
 });
 
 test('hides Voice Mode trigger and Read Aloud when ttsReady is false', async ({ page }) => {
-  await setupVoiceAssistantFixture(page, { speechReady: true, ttsReady: false });
+  await setupAssistant(page, { speechReady: true, ttsReady: false });
   await page.goto('/');
 
   await expect(page.getByRole('button', { name: 'Dictate message', exact: true })).toBeVisible();
@@ -525,149 +176,11 @@ test('hides Voice Mode trigger and Read Aloud when ttsReady is false', async ({ 
 });
 
 test('Voice Mode hands-free VAD transcribes once on pause and speaks the reply directly', async ({ page }) => {
-  await page.addInitScript(() => {
-    const state = { speaking: false };
-    (window as any).__voiceModeVad = state;
-
-    function makeSyntheticWav(): Uint8Array {
-      const sampleRate = 16000;
-      const count = 6400;
-      const dataBytes = count * 2;
-      const buf = new ArrayBuffer(44 + dataBytes);
-      const view = new DataView(buf);
-      const write = (off: number, s: string) => {
-        for (let i = 0; i < s.length; i++) view.setUint8(off + i, s.charCodeAt(i));
-      };
-      write(0, 'RIFF');
-      view.setUint32(4, 36 + dataBytes, true);
-      write(8, 'WAVE');
-      write(12, 'fmt ');
-      view.setUint32(16, 16, true);
-      view.setUint16(20, 1, true);
-      view.setUint16(22, 1, true);
-      view.setUint32(24, sampleRate, true);
-      view.setUint32(28, sampleRate * 2, true);
-      view.setUint16(32, 2, true);
-      view.setUint16(34, 16, true);
-      write(36, 'data');
-      view.setUint32(40, dataBytes, true);
-      for (let i = 0; i < count; i++) {
-        view.setInt16(44 + i * 2, Math.round(Math.sin((2 * Math.PI * 440 * i) / sampleRate) * 0.35 * 0x7fff), true);
-      }
-      return new Uint8Array(buf);
-    }
-
-    Object.defineProperty(navigator, 'mediaDevices', {
-      configurable: true,
-      value: {
-        getUserMedia: async () => {
-          const track = {
-            kind: 'audio',
-            enabled: true,
-            readyState: 'live',
-            onended: null as (() => void) | null,
-            stop() {
-              this.readyState = 'ended';
-            },
-          };
-          return { getTracks: () => [track], getAudioTracks: () => [track] };
-        },
-      },
-    });
-
-    class MockMediaRecorder extends EventTarget {
-      static isTypeSupported(mime: string) {
-        return mime.includes('webm') || mime.includes('wav');
-      }
-      state: 'inactive' | 'recording' = 'inactive';
-      mimeType = 'audio/wav';
-      ondataavailable: ((ev: { data: Blob }) => void) | null = null;
-      start() {
-        this.state = 'recording';
-      }
-      stop() {
-        if (this.state === 'inactive') return;
-        this.state = 'inactive';
-        const wav = makeSyntheticWav();
-        this.ondataavailable?.({ data: new Blob([wav.buffer as ArrayBuffer], { type: 'audio/wav' }) });
-        this.dispatchEvent(new Event('stop'));
-      }
-    }
-    (window as any).MediaRecorder = MockMediaRecorder;
-
-    class VadVoiceModeAudioContext {
-      state = 'running';
-      sampleRate = 16000;
-      currentTime = 1.0;
-      destination = {};
-      resume() {
-        return Promise.resolve();
-      }
-      close() {
-        return Promise.resolve();
-      }
-      createBuffer(_ch: number, len: number, sr: number) {
-        return {
-          duration: len / sr,
-          length: len,
-          numberOfChannels: 1,
-          sampleRate: sr,
-          getChannelData: () => new Float32Array(len),
-        };
-      }
-      createBufferSource() {
-        const node = {
-          buffer: null as any,
-          onended: null as (() => void) | null,
-          connect() {},
-          start() {
-            setTimeout(() => node.onended?.(), 80);
-          },
-          stop() {},
-        };
-        return node;
-      }
-      createMediaStreamSource() {
-        return { connect() {}, disconnect() {} };
-      }
-      createAnalyser() {
-        return {
-          fftSize: 512,
-          frequencyBinCount: 256,
-          smoothingTimeConstant: 0.5,
-          connect() {},
-          getByteTimeDomainData(arr: Uint8Array) {
-            for (let i = 0; i < arr.length; i++) {
-              arr[i] = state.speaking ? Math.round(128 + Math.sin(i * 0.35) * 60) : 128;
-            }
-          },
-          getByteFrequencyData(arr: Uint8Array) {
-            arr.fill(0);
-            if (state.speaking) {
-              for (let i = 4; i < 60; i++) arr[i] = 180;
-            }
-          },
-        };
-      }
-      decodeAudioData(buf: ArrayBuffer) {
-        const len = buf.byteLength > 4000 ? 6400 : 1600;
-        const samples = new Float32Array(len);
-        for (let i = 0; i < len; i++) samples[i] = Math.sin(i * 0.1) * 0.35;
-        return Promise.resolve({
-          duration: len / 16000,
-          length: len,
-          numberOfChannels: 1,
-          sampleRate: 16000,
-          getChannelData: () => samples,
-        });
-      }
-    }
-    (window as any).AudioContext = VadVoiceModeAudioContext;
-  });
-
   const speakBodies: Array<{ text: string; voice: string }> = [];
-  const { requests } = await setupVoiceAssistantFixture(page, {
-    skipAudioInit: true,
+  const { requests } = await setupAssistant(page, {
+    vad: true,
+    speaking: false,
+    playbackMs: 80,
     transcript: 'How warm is Miami right now?',
     transcriptDuration: 1.0,
     answer: 'Miami is around 80 degrees and sunny.',
@@ -680,13 +193,13 @@ test('Voice Mode hands-free VAD transcribes once on pause and speaks the reply d
   await expect(dialog.getByRole('heading', { name: 'Listening…' })).toBeVisible();
 
   await page.evaluate(() => {
-    (window as any).__voiceModeVad.speaking = true;
+    (window as any).__voiceMock.speaking = true;
   });
   await expect(dialog.getByRole('heading', { name: 'Hearing you…' })).toBeVisible({ timeout: 3000 });
   await page.waitForTimeout(450);
 
   await page.evaluate(() => {
-    (window as any).__voiceModeVad.speaking = false;
+    (window as any).__voiceMock.speaking = false;
   });
   await expect(dialog.locator('.voice-caption-assistant')).toContainText('80 degrees and sunny', { timeout: 6000 });
   expect(requests.filter(r => r.path === '/api/inference/transcribe')).toHaveLength(1);

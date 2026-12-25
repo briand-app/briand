@@ -29,6 +29,10 @@ describe('cf-state-sync encrypted R2 snapshots', () => {
         return new Response(new Uint8Array(snapshot), { status: 200, headers: { ETag: `"v${putCount}"` } });
       }
       if (method === 'PUT') {
+        const ifMatch = new Headers(init?.headers).get('if-match');
+        if (snapshot && ifMatch && ifMatch !== `"v${putCount}"`) {
+          return new Response('Precondition Failed', { status: 412 });
+        }
         putCount += 1;
         snapshot = new Uint8Array(init?.body as Uint8Array);
         return new Response(JSON.stringify({ ok: true }), { status: 200, headers: { ETag: `"v${putCount}"` } });
@@ -99,6 +103,20 @@ describe('cf-state-sync encrypted R2 snapshots', () => {
       assert.equal(row?.val, 'hello-wal');
       assert.equal(JSON.parse(readFileSync(join(dstDir, 'enclave-keys.sealed.json'), 'utf8')).key, 'sealed');
       assert.equal(existsSync(join(dstDir, 'lots', 'scratch.txt')), false);
+
+      // Direct backup with a stale expectedEtag rejects with StateSyncSupersededError (412)
+      await assert.rejects(
+        backupEncryptedStateDir({
+          dir: srcDir,
+          url,
+          secretKey,
+          context,
+          expectedEtag: '"stale-etag"',
+          fetchImpl: mockFetch,
+        }),
+        (err: unknown) =>
+          err instanceof StateSyncSupersededError && err.status === 412 && err.code === 'STATE_SYNC_SUPERSEDED',
+      );
 
       // feedback-blobs writes are ignored by dirFingerprint, and skipIfUnchanged skips redundant flushes.
       const sOpts = { dir: dstDir, url, secretKey, context, initialEtag: restored.etag, fetchImpl: mockFetch };

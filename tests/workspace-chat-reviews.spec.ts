@@ -1,19 +1,46 @@
 import { test, expect } from '@playwright/test';
 import { APPS_PROTOCOL_URI } from '@briand/shared/workspace-protocol';
-import { createBackgroundSseServer } from './background-api-mock';
+import { createBackgroundSseServer, deferred, makeJob, makeReview, seedConversation } from './background-api-mock';
 import { appModules, date, mockWorkspace, navigation, STOCKS_PROTOCOL_URI, tasks, watchlist } from './workspace-mock';
+
+function seedPlanMyWeekReviews(mock: Awaited<ReturnType<typeof mockWorkspace>>) {
+  const asked = {
+    id: 'm-ask',
+    role: 'user',
+    content: 'Remind me to call the dentist and renew my passport.',
+    createdAt: date,
+  };
+  const conversation = seedConversation(mock.records, { id: 'c-tasks', title: 'Plan my week' }, [asked], date);
+  const userMessage = mock.records.message.at(-1);
+  const turn = makeJob({
+    id: 'job-turn',
+    kind: 'assistant.turn',
+    status: 'waiting_review',
+    progress: { conversation, userMessage },
+  });
+  mock.jobs.push(turn);
+  const task = (id: string, title: string) =>
+    makeReview({
+      reviewId: id,
+      jobId: turn.id,
+      module: tasks.protocol,
+      path: 'task',
+      data: { title, state: 'todo' },
+      evidence: { source: 'site', sourceId: asked.id, excerpt: asked.content },
+    });
+  mock.reviews.push(task('dentist', 'Call the dentist'), task('passport', 'Renew my passport'));
+  return { conversation, asked: userMessage, turn };
+}
 
 test('inline wallet access requests show Briand explanation first, open wallet only on click, and pause recoverably if closed', async ({
   page,
 }) => {
   const mock = await mockWorkspace(page);
   const convId = 'conv-inline-access';
-  const job = {
+  const job = makeJob({
     id: 'job-native',
     kind: 'assistant.turn',
-    title: 'Continue conversation',
     status: 'waiting_permission',
-    createdAt: date,
     origin: { channel: 'site', actorId: 'actor-site' },
     progress: {
       conversation: { id: convId, title: 'Check my watchlist', createdAt: date, updatedAt: date },
@@ -28,7 +55,7 @@ test('inline wallet access requests show Briand explanation first, open wallet o
       draftText: 'I need access to your **Stock Watchlists** collection to read the symbols you saved.',
     },
     result: { permissionRequest: { modules: [STOCKS_PROTOCOL_URI], access: 'write' } },
-  };
+  });
   mock.jobs.push(job);
   await page.route('**/api/background/jobs', route =>
     route.fulfill({
@@ -73,12 +100,10 @@ test('inline review displays research findings above proposed records and opens 
 }) => {
   const mock = await mockWorkspace(page);
   const convId = 'conv-inline-review';
-  const job = {
+  const job = makeJob({
     id: 'job-events-review',
     kind: 'assistant.turn',
-    title: 'Continue conversation',
     status: 'waiting_review',
-    createdAt: date,
     origin: { channel: 'site', actorId: 'actor-site' },
     progress: {
       conversation: { id: convId, title: 'AI & Identity conferences', createdAt: date, updatedAt: date },
@@ -94,31 +119,26 @@ test('inline review displays research findings above proposed records and opens 
         'Here is a great self-sovereign identity conference:\n\n- **Internet Identity Workshop 42** in Mountain View, CA',
     },
     result: { reviewId: 'rev-iiw', reviewIds: ['rev-iiw'], requiredAccess: { [STOCKS_PROTOCOL_URI]: 'write' } },
-  };
+  });
   mock.jobs.push(job);
-  mock.reviews.push({
-    schemaVersion: 1,
-    reviewId: 'rev-iiw',
-    jobId: 'job-events-review',
-    reason: 'Review these fields and enable wallet access to Stock Watchlists before saving.',
-    requiredAccess: { [STOCKS_PROTOCOL_URI]: 'write' },
-    status: 'pending',
-    createdAt: date,
-    updatedAt: date,
-    candidate: {
-      id: 'cand-iiw',
+  mock.reviews.push(
+    makeReview({
+      reviewId: 'rev-iiw',
+      jobId: 'job-events-review',
+      candidateId: 'cand-iiw',
       module: STOCKS_PROTOCOL_URI,
       path: 'watchlist',
       data: { name: 'AI & Identity' },
-      confidence: 0.99,
+      reason: 'Review these fields and enable wallet access to Stock Watchlists before saving.',
+      requiredAccess: { [STOCKS_PROTOCOL_URI]: 'write' },
       evidence: {
         source: 'site',
         sourceId: 'msg-ev-user',
         conversationId: convId,
         excerpt: 'Find AI and Identity conferences',
       },
-    },
-  });
+    }),
+  );
   await page.route('**/api/background/jobs', route =>
     route.fulfill({
       status: route.request().method() === 'POST' ? 202 : 200,
@@ -165,23 +185,18 @@ test('a reload detaches the observer without cancelling accepted chat work', asy
 
 test('capture review makes routine saving an explicit per-module choice', async ({ page }) => {
   const mock = await mockWorkspace(page);
-  mock.reviews.push({
-    schemaVersion: 1,
-    reviewId: 'first-module-review',
-    jobId: 'capture-job',
-    reason: 'Review these fields before saving.',
-    status: 'pending',
-    createdAt: date,
-    updatedAt: date,
-    candidate: {
-      id: 'candidate-1',
+  mock.reviews.push(
+    makeReview({
+      reviewId: 'first-module-review',
+      jobId: 'capture-job',
+      candidateId: 'candidate-1',
       module: STOCKS_PROTOCOL_URI,
       path: 'watchlist',
       data: { name: 'EXAMPLE' },
-      confidence: 0.99,
+      reason: 'Review these fields before saving.',
       evidence: { source: 'site', sourceId: 'message-1', excerpt: 'Watch EXAMPLE.' },
-    },
-  });
+    }),
+  );
   await page.goto('/?view=activity');
   const card = page.getByRole('article', { name: 'Save this watchlist to Stock Watchlists' });
   await expect(card.getByText('EXAMPLE', { exact: true })).toBeVisible();
@@ -209,27 +224,20 @@ test('one request saves its records together, skipping the ones left unticked', 
   const mock = await mockWorkspace(page, {
     granted: [APPS_PROTOCOL_URI, ...appModules.map(module => module.protocol), bills],
   });
-  const bill = (id: string, payee: string, amount: string) => ({
-    schemaVersion: 1,
-    reviewId: id,
-    jobId: 'bills-job',
-    reason: 'Automatic saving is not enabled for this module version. This change contains sensitive data.',
-    status: 'pending',
-    createdAt: date,
-    updatedAt: date,
-    candidate: {
-      id,
+  const bill = (id: string, payee: string, amount: string) =>
+    makeReview({
+      reviewId: id,
+      jobId: 'bills-job',
       module: bills,
       path: 'bill',
       data: { payee, amount: { amount, currency: 'USD' }, state: 'due', recurrence: { frequency: 'monthly' } },
-      confidence: 0.99,
+      reason: 'Automatic saving is not enabled for this module version. This change contains sensitive data.',
       evidence: {
         source: 'site',
         sourceId: 'm1',
         excerpt: 'Track rent at $3,350 a month and electricity at $125 a month.',
       },
-    },
-  });
+    });
   mock.reviews.push(bill('rent', 'Rent', '3350'), bill('power', 'Electricity', '125'), bill('extra', 'Parking', '80'));
   await page.goto('/?view=activity');
   const card = page.getByRole('article', { name: 'Save 3 bills to Bills' });
@@ -283,7 +291,7 @@ test('a live change stream replaces polling: pushed jobs and reviews apply direc
     await expect.poll(() => clients.size).toBe(1);
     await page.waitForTimeout(500);
     const settled = reads();
-    const job = {
+    const job = makeJob({
       id: 'job-pushed',
       kind: 'capture.records',
       status: 'running',
@@ -291,26 +299,23 @@ test('a live change stream replaces polling: pushed jobs and reviews apply direc
       title: 'Organize conversation data',
       createdAt: '2026-11-19T09:00:00Z',
       updatedAt: '2026-11-19T09:00:01Z',
-    };
+    });
     send({ jobs: [job], topic: 'jobs' });
     await expect(page.getByText('Organize conversation data')).toBeVisible();
-    const review = {
+    const review = makeReview({
       id: 'r1',
       reviewId: 'pushed-review',
       jobId: 'job-pushed',
-      status: 'pending',
+      candidateId: 'c1',
+      module: watchlist.protocol,
+      path: 'watchlist',
+      data: { name: 'Pushed list' },
       reason: 'Review these fields.',
+      confidence: 0.9,
+      ambiguous: false,
       createdAt: '2026-11-19T09:00:02Z',
-      candidate: {
-        id: 'c1',
-        module: watchlist.protocol,
-        path: 'watchlist',
-        data: { name: 'Pushed list' },
-        confidence: 0.9,
-        ambiguous: false,
-        evidence: { source: 'site', sourceId: 's', excerpt: 'Make a list called Pushed list' },
-      },
-    };
+      evidence: { source: 'site', sourceId: 's', excerpt: 'Make a list called Pushed list' },
+    });
     send({ reviews: [review], topic: 'reviews' });
     await expect(page.getByText('Pushed list').first()).toBeVisible();
     expect(reads()).toBe(settled);
@@ -323,14 +328,9 @@ test('replies render GitHub-style tables, and a click in the chat pane focuses t
   page,
 }, testInfo) => {
   const mock = await mockWorkspace(page);
-  mock.records.conversation.push({ id: 'budget', title: 'Budget', createdAt: date, updatedAt: date });
-  mock.records.message.push({
-    id: 'budget-reply',
-    conversationId: 'budget',
-    role: 'assistant',
-    content: '| Expense | Monthly |\n|---|---|\n| Rent | $3,350 |',
-    createdAt: date,
-  });
+  seedConversation(mock.records, { id: 'budget', title: 'Budget' }, [
+    { id: 'budget-reply', role: 'assistant', content: '| Expense | Monthly |\n|---|---|\n| Rent | $3,350 |' },
+  ]);
   await page.goto('/?conversation=budget');
   await expect(page.getByRole('cell', { name: '$3,350' })).toBeVisible();
   const composer = page.getByRole('textbox', { name: 'Message Briand' });
@@ -347,23 +347,16 @@ test('a turn that saves to two collections is approved as one request', async ({
   const mock = await mockWorkspace(page, {
     granted: [APPS_PROTOCOL_URI, ...appModules.map(module => module.protocol), bills, budgets],
   });
-  const review = (id: string, module: string, path: string, data: object) => ({
-    schemaVersion: 1,
-    reviewId: id,
-    jobId: 'turn',
-    reason: 'This change contains sensitive data.',
-    status: 'pending',
-    createdAt: date,
-    updatedAt: date,
-    candidate: {
-      id,
+  const review = (id: string, module: string, path: string, data: Record<string, unknown>) =>
+    makeReview({
+      reviewId: id,
+      jobId: 'turn',
       module,
       path,
       data,
-      confidence: 0.99,
+      reason: 'This change contains sensitive data.',
       evidence: { source: 'site', sourceId: 'm1', excerpt: 'Keep track of my expenses.' },
-    },
-  });
+    });
   mock.reviews.push(
     review('rent', bills, 'bill', {
       payee: 'Rent',
@@ -556,48 +549,7 @@ test('a secondary wallet approval explains itself and works in this browser and 
 
 test('a save that fails says why and unlocks, and pressing Save again sends it again', async ({ page }) => {
   const mock = await mockWorkspace(page);
-  const conversation = { id: 'c-retry', title: 'Plan my week', createdAt: date, updatedAt: date };
-  const asked = {
-    id: 'm-ask',
-    conversationId: conversation.id,
-    role: 'user',
-    content: 'Remind me to call the dentist and renew my passport.',
-    createdAt: date,
-  };
-  mock.records.conversation.push(conversation);
-  mock.records.message.push(asked);
-  const turn: any = {
-    id: 'job-turn',
-    kind: 'assistant.turn',
-    status: 'waiting_review',
-    stage: 'waiting_review',
-    title: 'Continue conversation',
-    attempts: 1,
-    maxAttempts: 3,
-    createdAt: date,
-    updatedAt: date,
-    nextAttemptAt: date,
-    progress: { conversation, userMessage: asked },
-  };
-  mock.jobs.push(turn);
-  const task = (id: string, title: string) => ({
-    schemaVersion: 1,
-    reviewId: id,
-    jobId: turn.id,
-    reason: 'Automatic saving is not enabled for this module version.',
-    status: 'pending',
-    createdAt: date,
-    updatedAt: date,
-    candidate: {
-      id,
-      module: tasks.protocol,
-      path: 'task',
-      data: { title, state: 'todo' },
-      confidence: 0.99,
-      evidence: { source: 'site', sourceId: asked.id, excerpt: asked.content },
-    },
-  });
-  mock.reviews.push(task('dentist', 'Call the dentist'), task('passport', 'Renew my passport'));
+  const { turn } = seedPlanMyWeekReviews(mock);
   // The first save meets a worker that does not answer, then a connection that drops. The third goes through.
   const failures: Array<'timeout' | 'dropped'> = ['timeout', 'dropped'];
   let sent = 0;
@@ -666,57 +618,13 @@ test('a save request locks while it is being saved, and the chat shows the turn 
   const mock = await mockWorkspace(page, {
     granted: [APPS_PROTOCOL_URI, ...appModules.filter(module => module !== tasks).map(module => module.protocol)],
   });
-  const conversation = { id: 'c-tasks', title: 'Plan my week', createdAt: date, updatedAt: date };
-  const asked = {
-    id: 'm-ask',
-    conversationId: conversation.id,
-    role: 'user',
-    content: 'Remind me to call the dentist and renew my passport.',
-    createdAt: date,
-  };
-  mock.records.conversation.push(conversation);
-  mock.records.message.push(asked);
-  const turn: any = {
-    id: 'job-turn',
-    kind: 'assistant.turn',
-    status: 'waiting_review',
-    stage: 'waiting_review',
-    title: 'Continue conversation',
-    attempts: 1,
-    maxAttempts: 3,
-    createdAt: date,
-    updatedAt: date,
-    nextAttemptAt: date,
-    progress: { conversation, userMessage: asked },
-  };
-  mock.jobs.push(turn);
-  const task = (id: string, title: string) => ({
-    schemaVersion: 1,
-    reviewId: id,
-    jobId: turn.id,
-    reason: 'Automatic saving is not enabled for this module version.',
-    status: 'pending',
-    createdAt: date,
-    updatedAt: date,
-    candidate: {
-      id,
-      module: tasks.protocol,
-      path: 'task',
-      data: { title, state: 'todo' },
-      confidence: 0.99,
-      evidence: { source: 'site', sourceId: asked.id, excerpt: asked.content },
-    },
-  });
-  mock.reviews.push(task('dentist', 'Call the dentist'), task('passport', 'Renew my passport'));
+  const { conversation, asked, turn } = seedPlanMyWeekReviews(mock);
   // Hold the save open, as a real one is while each record is written to the wallet.
-  let release!: () => void;
-  const held = new Promise<void>(resolve => {
-    release = resolve;
-  });
+  const held = deferred();
   await page.route(
     url => url.pathname === '/api/background/reviews',
     async route => {
-      if (route.request().method() === 'POST') await held;
+      if (route.request().method() === 'POST') await held.promise;
       return route.fallback();
     },
   );
@@ -745,7 +653,7 @@ test('a save request locks while it is being saved, and the chat shows the turn 
 
   // Approved: the turn runs again. The card goes, and Briand is visibly at work in its place.
   Object.assign(turn, { status: 'running', stage: 'saving_requested_records' });
-  release();
+  held.resolve();
   await expect(card).toHaveCount(0);
   const working = page.getByRole('article', { name: 'Briand is working' });
   await expect(working.getByRole('status')).toHaveText('Saving to Enbox');
@@ -781,19 +689,16 @@ test('in-conversation feedback dialog sends traces to backend + saves local DWN 
   const mock = await mockWorkspace(page);
   const convId = 'conv-fb-1';
   const buildJobId = 'job-app-fb-1';
-  mock.records.conversation.push({ id: convId, title: 'Calendar Event Feedback', createdAt: date, updatedAt: date });
-  mock.records.message.push(
-    { id: 'msg-u1', conversationId: convId, role: 'user', content: 'Build a calendar app', createdAt: date },
+  seedConversation(mock.records, { id: convId, title: 'Calendar Event Feedback' }, [
+    { id: 'msg-u1', role: 'user', content: 'Build a calendar app' },
     {
       id: 'msg-a1',
-      conversationId: convId,
       role: 'assistant',
       content: 'I built your calendar app.',
       runId: 'turn-fb-1',
       appBuildJobIds: [buildJobId],
-      createdAt: date,
     },
-  );
+  ]);
   mock.records.trace.push(
     {
       id: 'trace-turn-1',
@@ -912,15 +817,14 @@ test('failed chat turns and failed background jobs offer Report issue with failu
   const convId = 'conv-fail-report-1';
   const failedTurnJobId = 'job-turn-fail-1';
   const standaloneJobId = 'job-standalone-fail-1';
-  mock.records.conversation.push({ id: convId, title: 'Orlando Trip Itinerary', createdAt: date, updatedAt: date });
-  mock.records.message.push({
-    id: 'msg-u-fail',
-    logicalId: `${failedTurnJobId}-user`,
-    conversationId: convId,
-    role: 'user',
-    content: 'Save these itinerary items for Orlando.',
-    createdAt: date,
-  });
+  seedConversation(mock.records, { id: convId, title: 'Orlando Trip Itinerary' }, [
+    {
+      id: 'msg-u-fail',
+      logicalId: `${failedTurnJobId}-user`,
+      role: 'user',
+      content: 'Save these itinerary items for Orlando.',
+    },
+  ]);
   mock.records.trace.push(
     {
       id: 'trace-fail-turn-1',
@@ -954,14 +858,13 @@ test('failed chat turns and failed background jobs offer Report issue with failu
     },
   );
   mock.jobs.push(
-    {
+    makeJob({
       id: failedTurnJobId,
       kind: 'assistant.turn',
       status: 'failed',
       title: 'Reply in Orlando Trip Itinerary',
       stage: 'answering',
       attempts: 3,
-      maxAttempts: 3,
       createdAt: '2026-11-25T15:00:00Z',
       updatedAt: '2026-11-25T15:01:00Z',
       nextAttemptAt: '2026-11-25T15:01:00Z',
@@ -975,8 +878,8 @@ test('failed chat turns and failed background jobs offer Report issue with failu
         userMessage: { id: 'msg-u-fail' },
         steps: [{ id: 'tool-1', label: 'Saving to Trips', status: 'failed' }],
       },
-    },
-    {
+    }),
+    makeJob({
       id: standaloneJobId,
       kind: 'apps.build',
       status: 'failed',
@@ -989,7 +892,7 @@ test('failed chat turns and failed background jobs offer Report issue with failu
       nextAttemptAt: '2026-11-25T14:56:00Z',
       completedAt: '2026-11-25T14:56:00Z',
       error: { code: 'BUILD_SANDBOX_FAILED', message: 'App build failed after repairs.' },
-    },
+    }),
   );
 
   // 1. Failed chat job shows both Retry and Report issue.

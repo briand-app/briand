@@ -3,6 +3,7 @@ import { mkdtempSync, rmSync } from 'node:fs';
 import { tmpdir } from 'node:os';
 import { join } from 'node:path';
 import test from 'node:test';
+import { EntitlementError, EntitlementLedger } from './entitlement-ledger.js';
 import { OpenRouterClient } from './inference.js';
 import { SafetyClassifier } from './safety-classifier.js';
 import { UsageLedger } from './usage-ledger.js';
@@ -643,5 +644,93 @@ test('reconciliation backoff and exhaustion persist across SQLite restart and ne
     await meter.close();
     ledger.close();
     rmSync(dir, { recursive: true, force: true });
+  }
+});
+
+test('beforeDispatch reserveLlm prevents concurrent overspend and reconcileOnce settles charged cancellations', async () => {
+  const entLedger = new EntitlementLedger({ path: ':memory:', defaultEnforced: true });
+  const ledger = new UsageLedger({ path: ':memory:' });
+  const alice = 'did:dht:concurrent-alice';
+  entLedger.adminAdjustAccount(alice, { llmUsdCents: 3 }); // 30,000 micros
+
+  let releaseFirst!: () => void;
+  const firstHold = new Promise<void>(r => {
+    releaseFirst = r;
+  });
+
+  const meter = new UsageMeter({
+    ledger,
+    apiKey: 'master',
+    beforeDispatch: async sc => {
+      if (!sc.accountId || sc.accountId.startsWith('system:')) return;
+      const resv = entLedger.reserveLlm(sc.accountId, ledger.accountSpentMicros(sc.accountId), 25_000);
+      return { release: resv.release };
+    },
+    fetch: async input => {
+      if (String(input).includes('/generation')) {
+        return json(
+          JSON.stringify({
+            data: {
+              id: 'gen-cancelled-cost',
+              total_cost: 0.0025,
+              finish_reason: null,
+              generation_time: 120,
+              cancelled: true,
+            },
+          }),
+        );
+      }
+      return new Response(
+        new ReadableStream({
+          async start(controller) {
+            await firstHold;
+            controller.enqueue(
+              new TextEncoder().encode(
+                'data: {"id":"gen-1","usage":{"prompt_tokens":10,"completion_tokens":5,"cost":0.025}}\n\ndata: [DONE]\n\n',
+              ),
+            );
+            controller.close();
+          },
+        }),
+        { status: 200, headers: { 'content-type': 'text/event-stream' } },
+      );
+    },
+  });
+
+  try {
+    const send = (operationId: string) =>
+      withUsageScope({ accountId: alice, operationId, purpose: 'answer' }, () =>
+        meter.fetch('https://openrouter.ai/api/v1/chat/completions', request(true)),
+      );
+    const [r1, r2] = await Promise.all([send('op-1'), send('op-2')]);
+    assert.equal(entLedger.reservedLlmMicros(alice), 30_000);
+
+    await assert.rejects(
+      () => send('op-3'),
+      (err: unknown) => err instanceof EntitlementError && err.status === 402 && err.code === 'LLM_CREDITS_REQUIRED',
+    );
+
+    releaseFirst();
+    await Promise.all([r1.text(), r2.text()]);
+    await meter.drain();
+    assert.equal(entLedger.reservedLlmMicros(alice), 0);
+
+    // Cancelled generation with positive generation_time & total_cost reconciles instead of staying pending forever
+    const cancelAttempt = ledger.begin({
+      accountId: alice,
+      operationId: 'op-cancel',
+      purpose: 'answer',
+      requestedModel: 'm',
+      streaming: true,
+    });
+    ledger.finish(cancelAttempt, { status: 'cancelled', generationId: 'gen-cancelled-cost' });
+    await meter.reconcileOnce();
+    const settled = ledger.list(alice).entries.find(e => e.id === cancelAttempt);
+    assert.equal(settled?.costMicros, 2500);
+    assert.equal(settled?.reportedCostDecimal, '0.0025');
+  } finally {
+    await meter.close();
+    ledger.close();
+    entLedger.close();
   }
 });

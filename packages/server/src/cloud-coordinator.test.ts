@@ -2,6 +2,13 @@ import assert from 'node:assert/strict';
 import { createHash, generateKeyPairSync, sign } from 'node:crypto';
 import { describe, it } from 'node:test';
 import express, { type Request, type Response, type NextFunction } from 'express';
+import {
+  BACKGROUND_DATA_OPERATION_META,
+  getBackgroundDataOperationMeta,
+  isReadOnlyBackgroundOperation,
+  type BackgroundDataOperationName,
+} from '@briand/shared/background-data';
+import { sealDelegatedSessionForMachine } from '@briand/shared/capability-contract';
 import { syntheticAccountGrant, syntheticAccountProof } from '@briand/shared/synthetic-account';
 import { createBackgroundRouter } from './background-routes.js';
 import { BackgroundWorkspace } from './background-workspace.js';
@@ -875,5 +882,113 @@ describe('Cloud Coordinator, Cloudflare container provisioner and /api/backgroun
       await coord.close();
       fleetLedger.close();
     }
+  });
+
+  it('retries wake after a failed wake and drops terminal 409 pending machine ops on next wake', async () => {
+    const owner = 'did:dht:coord-retry-409';
+    const fleetLedger = new FleetLedger({ path: ':memory:' });
+    fleetLedger.ensureMachine(owner, { machineId: 'm-1', volumeId: 'v-1', region: 'iad', tier: 'starter' });
+    let failWake = true;
+    let wakeAttempts = 0;
+    const provisioner = {
+      ensureMachine: async () => ({
+        machineId: 'm-1',
+        volumeId: 'v-1',
+        region: 'iad',
+        state: 'suspended' as const,
+        vcpus: 1,
+        memoryMb: 256,
+        volumeGb: 1,
+      }),
+      wakeMachine: async () => {
+        wakeAttempts++;
+        if (failWake) throw new Error('Fly API timeout');
+        return {
+          machineId: 'm-1',
+          state: 'awake' as const,
+          wokeAt: new Date().toISOString(),
+          wakeLatencyMs: 5,
+          internalUrl: 'http://127.0.0.1:9999',
+        };
+      },
+      suspendMachine: async () => ({
+        machineId: 'm-1',
+        state: 'suspended' as const,
+        suspendedAt: new Date().toISOString(),
+      }),
+    };
+
+    let calls = 0;
+    const coordinator = new CloudCoordinator({
+      fleetLedger,
+      provisioner,
+      fetchImpl: async (_url, init) => {
+        calls++;
+        const parsed = JSON.parse(String(init?.body ?? '{}')) as { contextId?: string };
+        if (parsed.contextId === 'stale-409') {
+          return Response.json({ code: 'CONFLICT', error: 'stale context' }, { status: 409 });
+        }
+        return Response.json({ ok: true });
+      },
+    });
+
+    try {
+      await coordinator.ready();
+      await assert.rejects(() => coordinator.wakeMachine(owner), /Fly API timeout/);
+      assert.equal(wakeAttempts, 1);
+
+      const keyPair = (await crypto.subtle.generateKey({ name: 'ECDH', namedCurve: 'P-256' }, true, [
+        'deriveBits',
+        'deriveKey',
+      ])) as CryptoKeyPair;
+      const pubJwk = await crypto.subtle.exportKey('jwk', keyPair.publicKey);
+      for (const [contextId, grantGeneration] of [
+        ['stale-409', 1],
+        ['healthy-op', 2],
+      ] as const) {
+        const envelope = await sealDelegatedSessionForMachine({
+          ownerDid: owner,
+          contextId,
+          grantGeneration,
+          sessionPayload: { dummy: grantGeneration },
+          machinePublicKeyJwk: pubJwk,
+        });
+        await coordinator.storeMachineDelegatedSession({
+          ownerDid: owner,
+          contextId,
+          grantGeneration,
+          allowedProtocols: [],
+          envelope,
+        });
+      }
+      assert.equal(fleetLedger.countMachineOps(owner), 2);
+
+      failWake = false;
+      const woke = await coordinator.wakeMachine(owner);
+      assert.equal(wakeAttempts, 2);
+      assert.equal(woke.state, 'awake');
+      assert.equal(fleetLedger.countMachineOps(owner), 0);
+      assert.equal(calls, 2);
+    } finally {
+      await coordinator.close();
+      fleetLedger.close();
+    }
+  });
+
+  it('classifies all 14 background data operations in BACKGROUND_DATA_OPERATION_META', () => {
+    assert.equal(Object.keys(BACKGROUND_DATA_OPERATION_META).length, 14);
+    const groups = [
+      ['status check-access', true, 'control', false],
+      ['query exists read-record attachment read-file notebook-read', true, 'read', true],
+      ['commit write-attachment write-file promote-attachment-to-file notebook-write', false, 'write', false],
+      ['delete', false, 'delete', false],
+    ] as const;
+    for (const [list, readOnly, kind, retryWithBackupSession] of groups) {
+      for (const op of list.split(' ') as BackgroundDataOperationName[]) {
+        assert.equal(isReadOnlyBackgroundOperation(op), readOnly, op);
+        assert.deepEqual(getBackgroundDataOperationMeta(op), { readOnly, kind, retryWithBackupSession });
+      }
+    }
+    assert.equal(isReadOnlyBackgroundOperation({ operation: 'read-record', module: 'm', recordId: 'r' }), true);
   });
 });

@@ -1,7 +1,7 @@
 import { test, expect, type Page } from '@playwright/test';
 import { PROTOCOL_CATALOG } from '@briand/shared/protocol-catalog';
 import { mockBrowserData } from './browser-data-mock';
-import { mockStandardApiRoutes } from './background-api-mock';
+import { mockStandardApiRoutes, openNavigation } from './background-api-mock';
 
 const EVENTS_URI = PROTOCOL_CATALOG.find(b => b.id === 'events')!.definition.module;
 
@@ -70,58 +70,40 @@ async function setupConnectorsMock(page: Page) {
   const grantedCalls: Array<{ entryId: string; module: string; access: string }> = [];
 
   await mockStandardApiRoutes(page, records, {
+    background: { modules: [EVENTS_URI] },
+    connectors: {
+      connectors,
+      setup: {
+        mcpUrl: 'https://api.briand.app/mcp',
+        baseMcpUrl: 'https://api.briand.app/mcp',
+        claudeCodeCommand: 'claude mcp add --transport http briand https://api.briand.app/mcp',
+        codexCommand: 'codex mcp add briand --url https://api.briand.app/mcp',
+        openCodeCommand: 'opencode mcp add briand --url https://api.briand.app/mcp',
+        cursorDeepLink: 'cursor://anysphere.cursor-deeplink/mcp/install?name=briand&config=e30=',
+        vscodeDeepLink: 'vscode:mcp/install?%7B%7D',
+        claudeWebSettingsUrl: 'https://claude.ai/settings/connectors',
+        chatGptWebSettingsUrl: 'https://chatgpt.com/#settings/Connectors',
+      },
+    },
     onRoute: async ({ path, method, body, json }) => {
-      if (path === '/api/connectors' && method === 'GET') {
-        await json({
-          connectors,
-          setup: {
-            mcpUrl: 'https://api.briand.app/mcp',
-            baseMcpUrl: 'https://api.briand.app/mcp',
-            claudeCodeCommand: 'claude mcp add --transport http briand https://api.briand.app/mcp',
-            codexCommand: 'codex mcp add briand --url https://api.briand.app/mcp',
-            openCodeCommand: 'opencode mcp add briand --url https://api.briand.app/mcp',
-            cursorDeepLink: 'cursor://anysphere.cursor-deeplink/mcp/install?name=briand&config=e30=',
-            vscodeDeepLink: 'vscode:mcp/install?%7B%7D',
-            claudeWebSettingsUrl: 'https://claude.ai/settings/connectors',
-            chatGptWebSettingsUrl: 'https://chatgpt.com/#settings/Connectors',
-          },
-        });
-        return true;
-      }
-      if (path === '/api/background/session' && method === 'GET') {
-        await json({ ready: true, modules: [EVENTS_URI] });
-        return true;
-      }
-      if (path === '/api/background/access' && method === 'GET') {
-        await json({ ready: true });
-        return true;
-      }
-      const grantMatch = /^\/api\/connectors\/([^/]+)\/modules\/grant$/.exec(path);
-      if (grantMatch && method === 'POST') {
-        const entryId = decodeURIComponent(grantMatch[1]);
+      const actionMatch = /^\/api\/connectors\/([^/]+)\/(modules\/grant|revoke)$/.exec(path);
+      if (actionMatch && method === 'POST') {
+        const entryId = decodeURIComponent(actionMatch[1]);
         const target = connectors.find(c => c.entryId === entryId);
         if (!target) {
           await json({ error: 'Not found' }, 404);
           return true;
         }
-        const modUri = String(body?.module || '');
-        const access = String(body?.access || 'read');
-        target.moduleAccess = { ...(target.moduleAccess ?? {}), [modUri]: access };
-        grantedCalls.push({ entryId, module: modUri, access });
-        await json({ connector: target });
-        return true;
-      }
-      const revokeMatch = /^\/api\/connectors\/([^/]+)\/revoke$/.exec(path);
-      if (revokeMatch && method === 'POST') {
-        const entryId = decodeURIComponent(revokeMatch[1]);
-        const target = connectors.find(c => c.entryId === entryId);
-        if (!target) {
-          await json({ error: 'Not found' }, 404);
-          return true;
+        if (actionMatch[2] === 'modules/grant') {
+          const modUri = String(body?.module || '');
+          const access = String(body?.access || 'read');
+          target.moduleAccess = { ...(target.moduleAccess ?? {}), [modUri]: access };
+          grantedCalls.push({ entryId, module: modUri, access });
+        } else {
+          target.grantGeneration += 1;
+          target.revokedAt = new Date().toISOString();
+          revokedEntryIds.push(entryId);
         }
-        target.grantGeneration += 1;
-        target.revokedAt = new Date().toISOString();
-        revokedEntryIds.push(entryId);
         await json({ connector: target });
         return true;
       }
@@ -133,12 +115,6 @@ async function setupConnectorsMock(page: Page) {
   });
 
   return { connectors, revokedEntryIds, grantedCalls, records };
-}
-
-async function openNavigation(page: Page) {
-  await page.locator('.app-shell').waitFor({ state: 'visible' });
-  const menu = page.getByRole('button', { name: 'Open navigation' });
-  if (await menu.isVisible()) await menu.click();
 }
 
 test('Connected tools panel distinguishes verified CIMD domains from unverified DCR names, displays unreviewed suggestions, and revokes access in one click (AE8)', async ({

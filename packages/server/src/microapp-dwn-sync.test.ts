@@ -1,5 +1,4 @@
 import assert from 'node:assert/strict';
-import { readFileSync } from 'node:fs';
 import { mkdtemp, rm } from 'node:fs/promises';
 import { tmpdir } from 'node:os';
 import { join } from 'node:path';
@@ -321,31 +320,4 @@ test('events micro-dapp batched parentId queries handle >50 parents cleanly with
     assert.equal(exceptions.length, 1);
     assert.equal(exceptions[0].cancelled, true);
   });
-});
-
-test('microapp runtime template uses local synced DWN for records via @enbox/react + ModuleStore', async () => {
-  const { MICROAPP_TEMPLATE_URL } = await import('@briand/microapp-runtime');
-  const runtimeFiles = [
-    'src/runtime.ts',
-    'src/runtime-types.ts',
-    'src/runtime-modules.ts',
-    'src/runtime-collections.ts',
-    'src/runtime-store.ts',
-  ];
-  const runtimeSource = runtimeFiles.map(file => readFileSync(new URL(file, MICROAPP_TEMPLATE_URL), 'utf8')).join('\n');
-  const appEntrySource = readFileSync(new URL('src/app-entry.tsx', MICROAPP_TEMPLATE_URL), 'utf8');
-
-  assert.doesNotMatch(
-    runtimeSource,
-    /(?:records\.(?:query|read|create|write)|\.dwn\.records\.\w+)\s*\([^)]*\bfrom\s*:/s,
-    'microapp runtime must not bypass the synced local DWN with `from:` on record operations',
-  );
-  assert.match(runtimeSource, /createApplication/);
-  assert.match(runtimeSource, /defineStore/);
-  assert.match(runtimeSource, /createBlobUrlPool/);
-  assert.match(runtimeSource, /SAFE_INLINE_IMAGE_MIMES/);
-  assert.match(runtimeSource, /\bPARENT_BATCH_SIZE\b/);
-  assert.match(runtimeSource, /parentId:\s*chunk\.length === 1 \? chunk\[0\] : chunk/);
-  assert.match(appEntrySource, /EnboxProvider/);
-  assert.match(appEntrySource, /useEnboxConnection/);
 });

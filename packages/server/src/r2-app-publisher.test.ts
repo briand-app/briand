@@ -17,38 +17,136 @@ import {
 } from './app-slug.js';
 import { R2AppPublisher } from './r2-app-publisher.js';
 
+const TEST_SECRET = 'secret-key-at-least-32-bytes-long-ok';
 const sha = (buf: Buffer | string) => createHash('sha256').update(buf).digest('hex');
 
-function makeArtifact(appId = 'app-test123456', versionNum = 1): AppArtifact {
-  const indexHtml = Buffer.from(
-    `<!doctype html><html><script src="./host.js" defer></script><body>v${versionNum}</body></html>`,
-  );
-  const hostJs = Buffer.from(`console.log("host v${versionNum}");`);
-  const swJs = Buffer.from(`self.addEventListener('fetch', () => {});`);
-  const manifestJson = Buffer.from(JSON.stringify({ runtimeVersion: 1, appId }));
-  const headers = Buffer.from(
-    "/*\n  Content-Security-Policy: default-src 'self'\n  Referrer-Policy: strict-origin\n\n/sw.js\n  Cache-Control: no-cache\n",
-  );
-  const rawFiles = [
-    { path: 'index.html', buf: indexHtml },
-    { path: 'host.js', buf: hostJs },
-    { path: 'sw.js', buf: swJs },
-    { path: 'manifest.json', buf: manifestJson },
-    { path: '_headers', buf: headers },
-  ];
+function packArtifact(appId: string, versionId: string, rawFiles: Array<{ path: string; buf: Buffer }>): AppArtifact {
   const files = rawFiles.map(({ path, buf }) => ({
     path,
     sha256: sha(buf),
     size: buf.length,
     data: buf.toString('base64'),
   }));
-  const digest = sha(canonicalJson(files.map(({ path, sha256, size }) => ({ path, sha256, size }))));
   return {
     appId,
-    versionId: `v-${'a'.repeat(39)}${versionNum}`,
-    digest,
+    versionId,
+    digest: sha(canonicalJson(files.map(({ path, sha256, size }) => ({ path, sha256, size })))),
     files,
   };
+}
+
+function makeArtifact(appId = 'app-test123456', versionNum = 1, extra: Array<{ path: string; buf: Buffer }> = []) {
+  return packArtifact(appId, `v-${'a'.repeat(39)}${versionNum}`, [
+    {
+      path: 'index.html',
+      buf: Buffer.from(
+        `<!doctype html><html><script src="./host.js" defer></script><body>v${versionNum}</body></html>`,
+      ),
+    },
+    { path: 'host.js', buf: Buffer.from(`console.log("host v${versionNum}");`) },
+    { path: 'sw.js', buf: Buffer.from(`self.addEventListener('fetch', () => {});`) },
+    { path: 'manifest.json', buf: Buffer.from(JSON.stringify({ runtimeVersion: 1, appId })) },
+    {
+      path: '_headers',
+      buf: Buffer.from(
+        "/*\n  Content-Security-Policy: default-src 'self'\n  Referrer-Policy: strict-origin\n\n/sw.js\n  Cache-Control: no-cache\n",
+      ),
+    },
+    ...extra,
+  ]);
+}
+
+function createFakeR2Host(
+  options: { tombstoneOnDelete?: boolean; onBeforePut?: (slug: string, body: any) => void } = {},
+) {
+  const releases = new Map<string, any>();
+  const deleteUrls: string[] = [];
+  let putCalls = 0;
+
+  const fetchMock: typeof fetch = async (input, init) => {
+    const url = new URL(typeof input === 'string' ? input : input instanceof URL ? input.toString() : input.url);
+    const method = (init?.method ?? 'GET').toUpperCase();
+    const metaMatch = /^\/releases\/([^/]+)\/meta$/.exec(url.pathname);
+    if (metaMatch && method === 'GET') {
+      const entry = releases.get(decodeURIComponent(metaMatch[1]!));
+      if (!entry) return new Response('Not found', { status: 404 });
+      if (entry.state === 'deleted')
+        return Response.json({ error: 'Deleted', state: 'deleted', generation: entry.generation }, { status: 404 });
+      return Response.json(entry, { status: 200 });
+    }
+    const match = /^\/releases\/([^/]+)$/.exec(url.pathname);
+    if (!match) return new Response('Not found', { status: 404 });
+    const slug = decodeURIComponent(match[1]!);
+
+    if (method === 'HEAD') return new Response(null, { status: releases.has(slug) ? 200 : 404 });
+    if (method === 'DELETE') {
+      deleteUrls.push(url.pathname + url.search);
+      if (options.tombstoneOnDelete) {
+        const gen = Number(url.searchParams.get('generation') || '1');
+        const cur = releases.get(slug);
+        releases.set(slug, { state: 'deleted', generation: Math.max(gen, cur?.generation ?? 0) });
+        return Response.json({ ok: true, slug, deleted: 1, generation: gen });
+      }
+      const existed = releases.delete(slug);
+      return Response.json({ ok: true, slug, deleted: existed ? 1 : 0 }, { status: existed ? 200 : 404 });
+    }
+    if (method === 'PUT') {
+      const body = JSON.parse(String(init?.body ?? '{}'));
+      options.onBeforePut?.(slug, body);
+      putCalls += 1;
+      const cur = releases.get(slug);
+      if (
+        cur?.generation !== undefined &&
+        (cur.generation > body.generation || (cur.state === 'deleted' && cur.generation >= body.generation))
+      ) {
+        return Response.json(
+          { ok: false, code: 'RELEASE_SUPERSEDED', currentGeneration: cur.generation, state: cur.state },
+          { status: 409 },
+        );
+      }
+      const deploymentId = body.hostingDigest
+        ? `${slug}-g${body.generation}-${String(body.hostingDigest).slice(0, 8)}`
+        : `${slug}-dep1`;
+      releases.set(slug, {
+        ...body,
+        state: 'active',
+        generation: body.generation,
+        deploymentId,
+      });
+      return Response.json({
+        ok: true,
+        slug,
+        deploymentId,
+        publishedAt: body.publishedAt,
+        generation: body.generation,
+      });
+    }
+    return new Response('Method Not Allowed', { status: 405 });
+  };
+
+  return {
+    releases,
+    deleteUrls,
+    fetchMock,
+    get putCalls() {
+      return putCalls;
+    },
+  };
+}
+
+function makePublisher(
+  path: string,
+  fetchMock: typeof fetch,
+  extra: Partial<ConstructorParameters<typeof R2AppPublisher>[0]> = {},
+) {
+  return new R2AppPublisher({
+    path,
+    hostApiUrl: 'http://apps-host.briand.internal',
+    publicDomain: 'on.briand.app',
+    ownershipSecret: TEST_SECRET,
+    fetch: fetchMock,
+    ...extra,
+  });
 }
 
 test('app slug wordlists contain 256 unique safe lowercase words and generate valid deterministic candidates', () => {
@@ -64,63 +162,28 @@ test('app slug wordlists contain 256 unique safe lowercase words and generate va
 
   const secret = '0123456789abcdef0123456789abcdef';
   const c0 = appSlugCandidate(secret, 'did:dht:alice', 'app-abc123456', 0);
-  const c0Again = appSlugCandidate(secret, 'did:dht:alice', 'app-abc123456', 0);
   const c1 = appSlugCandidate(secret, 'did:dht:alice', 'app-abc123456', 1);
   const c35 = appSlugCandidate(secret, 'did:dht:alice', 'app-abc123456', 35);
 
-  assert.equal(c0, c0Again);
+  assert.equal(c0, appSlugCandidate(secret, 'did:dht:alice', 'app-abc123456', 0));
   assert.notEqual(c0, c1);
   assert.match(c0, APP_SLUG_PATTERN);
   assert.match(c35, /^[a-z]+-[a-z]+-[a-f0-9]{4}$/);
   assert.equal(isValidAppSlug(c0), true);
   assert.equal(isValidAppSlug('api'), false);
-  for (const reserved of RESERVED_APP_SLUGS) {
-    assert.equal(isValidAppSlug(reserved), false);
-  }
+  for (const reserved of RESERVED_APP_SLUGS) assert.equal(isValidAppSlug(reserved), false);
 });
 
-test('R2AppPublisher claims a stable <word-word>.on.briand.app URL, avoids collisions, enforces headers, and unpublishes cleanly', async () => {
+test('R2AppPublisher claims a stable <word-word>.on.briand.app URL, avoids collisions, enforces headers, uploads SVG MIME, and unpublishes cleanly', async () => {
   const dir = await mkdtemp(join(tmpdir(), 'r2-pub-'));
-  const remoteReleases = new Map<string, any>();
-  const firstCandidate = appSlugCandidate(
-    'secret-key-at-least-32-bytes-long-ok',
-    'did:dht:alice',
-    'app-alpha123456',
-    0,
-  );
+  const host = createFakeR2Host();
+  const firstCandidate = appSlugCandidate(TEST_SECRET, 'did:dht:alice', 'app-alpha123456', 0);
   // Pre-occupy the very first candidate remotely to verify collision skipping.
-  remoteReleases.set(firstCandidate, { slug: firstCandidate });
+  host.releases.set(firstCandidate, { slug: firstCandidate });
 
   let dirtyCount = 0;
   let flushCount = 0;
-  const mockFetch: typeof fetch = async (input, init) => {
-    const url = new URL(typeof input === 'string' ? input : input instanceof URL ? input.toString() : input.url);
-    const method = (init?.method ?? 'GET').toUpperCase();
-    const match = /^\/releases\/([^/]+)$/.exec(url.pathname);
-    if (!match) return new Response('Not found', { status: 404 });
-    const slug = decodeURIComponent(match[1]!);
-
-    if (method === 'HEAD') {
-      return new Response(null, { status: remoteReleases.has(slug) ? 200 : 404 });
-    }
-    if (method === 'PUT') {
-      const payload = JSON.parse(String(init?.body ?? '{}'));
-      remoteReleases.set(slug, payload);
-      return Response.json({ ok: true, slug, deploymentId: `${slug}-dep1`, publishedAt: payload.publishedAt });
-    }
-    if (method === 'DELETE') {
-      const existed = remoteReleases.delete(slug);
-      return Response.json({ ok: true, slug, deleted: existed ? 1 : 0 }, { status: existed ? 200 : 404 });
-    }
-    return new Response('Method Not Allowed', { status: 405 });
-  };
-
-  const publisher = new R2AppPublisher({
-    path: join(dir, 'pubs.sqlite'),
-    hostApiUrl: 'http://apps-host.briand.internal',
-    publicDomain: 'on.briand.app',
-    ownershipSecret: 'secret-key-at-least-32-bytes-long-ok',
-    fetch: mockFetch,
+  const publisher = makePublisher(join(dir, 'pubs.sqlite'), host.fetchMock, {
     onStateDirty: () => {
       dirtyCount++;
     },
@@ -131,46 +194,45 @@ test('R2AppPublisher claims a stable <word-word>.on.briand.app URL, avoids colli
 
   try {
     assert.equal(publisher.configured, true);
-    const v1 = makeArtifact('app-alpha123456', 1);
+    const v1 = makeArtifact('app-alpha123456', 1, [
+      { path: 'icon.svg', buf: Buffer.from('<svg xmlns="http://www.w3.org/2000/svg"></svg>') },
+    ]);
     const pub1 = await publisher.publish('did:dht:alice', v1, 'req-1');
 
     assert.match(pub1.url, /^https:\/\/[a-z]+-[a-z]+\.on\.briand\.app$/);
     const slug = new URL(pub1.url).hostname.replace(/\.on\.briand\.app$/, '');
     assert.notEqual(slug, firstCandidate, 'Collision in R2 is skipped');
 
-    const uploaded = remoteReleases.get(slug);
+    const uploaded = host.releases.get(slug);
     assert.ok(uploaded);
     assert.equal(
       uploaded.files.some((f: { path: string }) => f.path === '_headers'),
       false,
       '_headers is never exposed as a static asset',
     );
+    assert.equal(uploaded.files.find((f: { path: string }) => f.path === 'icon.svg')?.contentType, 'image/svg+xml');
     assert.match(uploaded.headersText, /Referrer-Policy:\s*strict-origin/);
     assert.ok(dirtyCount >= 1);
     assert.equal(flushCount, 1);
 
-    // Idempotent replay with same requestId returns exact receipt without extra upload.
-    const replay = await publisher.publish('did:dht:alice', v1, 'req-1');
-    assert.deepEqual(replay, pub1);
+    // Idempotent replay returns exact receipt without extra upload; different artifact with same requestId rejects.
+    assert.deepEqual(await publisher.publish('did:dht:alice', v1, 'req-1'), pub1);
     assert.equal(flushCount, 1);
 
-    // Different artifact with same requestId rejects with conflict.
     const v2 = makeArtifact('app-alpha123456', 2);
     await assert.rejects(
       publisher.publish('did:dht:alice', v2, 'req-1'),
       (err: unknown) => err instanceof Error && /different artifacts/i.test(err.message),
     );
 
-    // Republishing v2 with a new requestId reuses the exact same two-word slug!
+    // Republishing v2 with a new requestId reuses the exact same two-word slug.
     const pub2 = await publisher.publish('did:dht:alice', v2, 'req-2');
     assert.equal(pub2.url, pub1.url);
     assert.equal(flushCount, 2);
 
-    // Unpublish takes the release offline and deletes local slug assignment.
-    // Flushes twice: once when persisting the durable deleted_generation fence before DELETE,
-    // and once after deleting local publication/slug rows.
+    // Unpublish persists deleted_generation fence before DELETE and deletes local slug assignment (2 flushes).
     await publisher.unpublish('did:dht:alice', 'app-alpha123456');
-    assert.equal(remoteReleases.has(slug), false);
+    assert.equal(host.releases.has(slug), false);
     assert.equal(flushCount, 4);
 
     // Unpublishing again is a clean no-op.
@@ -181,227 +243,87 @@ test('R2AppPublisher claims a stable <word-word>.on.briand.app URL, avoids colli
   }
 });
 
-test('R2AppPublisher rejects tampered artifact digests and unconfigured publishers', async () => {
-  const unconfigured = new R2AppPublisher({
-    path: ':memory:',
-    ownershipSecret: 'secret-key-at-least-32-bytes-long-ok',
-  });
+test('R2AppPublisher rejects unconfigured publishers, tampered digests, and releases over the 16 MiB ceiling', async () => {
+  const unconfigured = new R2AppPublisher({ path: ':memory:', ownershipSecret: TEST_SECRET });
   assert.equal(unconfigured.configured, false);
   await assert.rejects(unconfigured.publish('did:dht:alice', makeArtifact(), 'req-1'), /configure/i);
   unconfigured.close();
 
-  const configured = new R2AppPublisher({
-    path: ':memory:',
-    hostApiUrl: 'http://apps-host.briand.internal',
-    publicDomain: 'on.briand.app',
-    ownershipSecret: 'secret-key-at-least-32-bytes-long-ok',
-    fetch: async () => new Response(null, { status: 404 }),
-  });
-  const tampered = makeArtifact();
-  tampered.files[0]!.size += 10;
-  await assert.rejects(configured.publish('did:dht:alice', tampered, 'req-bad'), /integrity/i);
-
-  // Generated _headers bytes count toward the 16 MiB MAX_RELEASE_BYTES limit (exact byte parity with apps-host).
-  const maxRelease = 16 * 1024 * 1024;
-  const generatedHeadersBytes = Buffer.byteLength('/*\n  Referrer-Policy: strict-origin\n', 'utf8');
-  const buildNoHeadersArtifact = (appId: string, totalAssetBytes: number): AppArtifact => {
-    const indexHtml = Buffer.from('<!doctype html><html></html>');
-    const pad = Buffer.alloc(totalAssetBytes - indexHtml.length, 0x20);
-    const files = [
-      { path: 'index.html', buf: indexHtml },
-      { path: 'app.js', buf: pad },
-    ].map(({ path, buf }) => ({ path, sha256: sha(buf), size: buf.length, data: buf.toString('base64') }));
-    return {
-      appId,
-      versionId: `v-${'c'.repeat(40)}`,
-      digest: sha(canonicalJson(files.map(({ path, sha256, size }) => ({ path, sha256, size })))),
-      files,
-    };
-  };
-  let putCalls = 0;
-  const sizedPublisher = new R2AppPublisher({
-    path: ':memory:',
-    hostApiUrl: 'http://apps-host.briand.internal',
-    publicDomain: 'on.briand.app',
-    ownershipSecret: 'secret-key-at-least-32-bytes-long-ok',
-    fetch: async (_input, init) => {
-      if ((init?.method ?? 'GET') === 'HEAD') return new Response(null, { status: 404 });
-      putCalls++;
-      return Response.json({ ok: true, deploymentId: 'dep-max', publishedAt: new Date().toISOString() });
-    },
-  });
-  await assert.rejects(
-    sizedPublisher.publish(
-      'did:dht:alice',
-      buildNoHeadersArtifact('app-sizeover123', maxRelease - generatedHeadersBytes + 1),
-      'req-over',
-    ),
-    (err: unknown) => err instanceof Error && (err as { code?: string }).code === 'APP_ARTIFACT_TOO_LARGE',
-  );
-  assert.equal(putCalls, 0);
-  await sizedPublisher.publish(
-    'did:dht:alice',
-    buildNoHeadersArtifact('app-sizeexact12', maxRelease - generatedHeadersBytes),
-    'req-exact',
-  );
-  assert.equal(putCalls, 1);
-  sizedPublisher.close();
-  configured.close();
-});
-
-test('R2AppPublisher uploads branded SVG app icon with exact MIME type', async () => {
-  const dir = await mkdtemp(join(tmpdir(), 'r2-pub-icons-'));
-  let uploadedBody: any;
-  const mockFetch: typeof fetch = async (input, init) => {
-    const method = (init?.method ?? 'GET').toUpperCase();
-    if (method === 'HEAD') return new Response(null, { status: 404 });
-    if (method === 'PUT') {
-      uploadedBody = JSON.parse(String(init?.body ?? '{}'));
-      return Response.json({ ok: true, deploymentId: 'dep-icons-1', publishedAt: uploadedBody.publishedAt });
-    }
-    return new Response(null, { status: 404 });
-  };
-  const publisher = new R2AppPublisher({
-    path: join(dir, 'pub.sqlite'),
-    hostApiUrl: 'http://apps-host.briand.internal',
-    publicDomain: 'on.briand.app',
-    ownershipSecret: 'secret-key-at-least-32-bytes-long-ok',
-    fetch: mockFetch,
-  });
+  const host = createFakeR2Host();
+  const publisher = makePublisher(':memory:', host.fetchMock);
   try {
-    const rawFiles = [
-      {
-        path: 'index.html',
-        buf: Buffer.from('<!doctype html><html><link rel="icon" type="image/svg+xml" href="./icon.svg"></html>'),
-      },
-      { path: 'host.js', buf: Buffer.from('console.log("host");') },
-      { path: 'sw.js', buf: Buffer.from('self.addEventListener("fetch", () => {});') },
-      { path: 'manifest.json', buf: Buffer.from(JSON.stringify({ runtimeVersion: 1, appId: 'app-icons-mime1' })) },
-      { path: 'icon.svg', buf: Buffer.from('<svg xmlns="http://www.w3.org/2000/svg"></svg>') },
-      { path: '_headers', buf: Buffer.from("/*\n  Content-Security-Policy: default-src 'self'\n") },
-    ];
-    const files = rawFiles.map(({ path, buf }) => ({
-      path,
-      sha256: sha(buf),
-      size: buf.length,
-      data: buf.toString('base64'),
-    }));
-    const artifact: AppArtifact = {
-      appId: 'app-icons-mime1',
-      versionId: `v-${'b'.repeat(40)}`,
-      digest: sha(canonicalJson(files.map(({ path, sha256, size }) => ({ path, sha256, size })))),
-      files,
+    const tampered = makeArtifact();
+    tampered.files[0]!.size += 10;
+    await assert.rejects(publisher.publish('did:dht:alice', tampered, 'req-bad'), /integrity/i);
+
+    // Generated _headers bytes count toward the 16 MiB MAX_RELEASE_BYTES limit (exact byte parity with apps-host).
+    const maxRelease = 16 * 1024 * 1024;
+    const generatedHeadersBytes = Buffer.byteLength('/*\n  Referrer-Policy: strict-origin\n', 'utf8');
+    const buildNoHeaders = (appId: string, totalAssetBytes: number): AppArtifact => {
+      const indexHtml = Buffer.from('<!doctype html><html></html>');
+      return packArtifact(appId, `v-${'c'.repeat(40)}`, [
+        { path: 'index.html', buf: indexHtml },
+        { path: 'app.js', buf: Buffer.alloc(totalAssetBytes - indexHtml.length, 0x20) },
+      ]);
     };
-    await publisher.publish('did:dht:alice', artifact, 'req-icons-mime');
-    const contentTypes = new Map(uploadedBody.files.map((f: any) => [f.path, f.contentType]));
-    assert.equal(contentTypes.get('icon.svg'), 'image/svg+xml');
+
+    await assert.rejects(
+      publisher.publish(
+        'did:dht:alice',
+        buildNoHeaders('app-sizeover123', maxRelease - generatedHeadersBytes + 1),
+        'req-over',
+      ),
+      (err: unknown) => err instanceof Error && (err as { code?: string }).code === 'APP_ARTIFACT_TOO_LARGE',
+    );
+    assert.equal(host.putCalls, 0);
+
+    await publisher.publish(
+      'did:dht:alice',
+      buildNoHeaders('app-sizeexact12', maxRelease - generatedHeadersBytes),
+      'req-exact',
+    );
+    assert.equal(host.putCalls, 1);
   } finally {
     publisher.close();
-    await rm(dir, { recursive: true, force: true });
   }
 });
 
 test('R2AppPublisher preserves monotonic generations and slug across unpublish and restart so retries remain fenced and cleanups stay retryable', async () => {
   const dir = await mkdtemp(join(tmpdir(), 'r2-pub-gen-'));
   const dbPath = join(dir, 'pub-gen.sqlite');
-  const hostState = new Map<
-    string,
-    { state: 'active' | 'deleted'; generation: number; deploymentId?: string; versionId?: string }
-  >();
-  const deleteUrls: string[] = [];
-
   let abortFirstPut = true;
-  const mockFetch: typeof fetch = async (input, init) => {
-    const url = new URL(typeof input === 'string' ? input : input instanceof URL ? input.toString() : input.url);
-    const method = (init?.method ?? 'GET').toUpperCase();
-    const metaMatch = /^\/releases\/([^/]+)\/meta$/.exec(url.pathname);
-    if (metaMatch && method === 'GET') {
-      const slug = decodeURIComponent(metaMatch[1]!);
-      const entry = hostState.get(slug);
-      if (!entry) return new Response('Not found', { status: 404 });
-      if (entry.state === 'deleted')
-        return Response.json({ error: 'Deleted', state: 'deleted', generation: entry.generation }, { status: 404 });
-      return Response.json(entry, { status: 200 });
-    }
-    const match = /^\/releases\/([^/]+)$/.exec(url.pathname);
-    if (!match) return new Response('Not found', { status: 404 });
-    const slug = decodeURIComponent(match[1]!);
-
-    if (method === 'HEAD') {
-      return new Response(null, { status: hostState.has(slug) ? 200 : 404 });
-    }
-    if (method === 'PUT') {
-      const body = JSON.parse(String(init?.body ?? '{}')) as {
-        generation: number;
-        versionId: string;
-        publishedAt: string;
-        hostingDigest: string;
-      };
+  const host = createFakeR2Host({
+    tombstoneOnDelete: true,
+    onBeforePut: () => {
       if (abortFirstPut) {
         abortFirstPut = false;
         throw new Error('Caller aborted mid-upload');
       }
-      const cur = hostState.get(slug);
-      if (cur && (cur.generation > body.generation || (cur.state === 'deleted' && cur.generation >= body.generation))) {
-        return Response.json(
-          { ok: false, code: 'RELEASE_SUPERSEDED', currentGeneration: cur.generation, state: cur.state },
-          { status: 409 },
-        );
-      }
-      const deploymentId = `${slug}-g${body.generation}-${body.hostingDigest.slice(0, 8)}`;
-      hostState.set(slug, { state: 'active', generation: body.generation, deploymentId, versionId: body.versionId });
-      return Response.json({
-        ok: true,
-        slug,
-        deploymentId,
-        publishedAt: body.publishedAt,
-        generation: body.generation,
-      });
-    }
-    if (method === 'DELETE') {
-      deleteUrls.push(url.pathname + url.search);
-      const gen = Number(url.searchParams.get('generation') || '1');
-      const cur = hostState.get(slug);
-      hostState.set(slug, { state: 'deleted', generation: Math.max(gen, cur?.generation ?? 0) });
-      return Response.json({ ok: true, slug, deleted: 1, generation: gen });
-    }
-    return new Response('Method Not Allowed', { status: 405 });
-  };
-
-  let publisher = new R2AppPublisher({
-    path: dbPath,
-    hostApiUrl: 'http://apps-host.briand.internal',
-    publicDomain: 'on.briand.app',
-    ownershipSecret: 'secret-key-at-least-32-bytes-long-ok',
-    fetch: mockFetch,
+    },
   });
 
+  let publisher = makePublisher(dbPath, host.fetchMock);
   try {
-    const v1 = makeArtifact('app-genfence123', 1);
-    // 1. Aborted PUT records generation=1 and slug before failing
-    await assert.rejects(() => publisher.publish('did:dht:alice', v1, 'req-gen-1'), /Caller aborted/);
+    // 1. Aborted PUT records generation=1 and slug before failing.
+    await assert.rejects(
+      () => publisher.publish('did:dht:alice', makeArtifact('app-genfence123', 1), 'req-gen-1'),
+      /Caller aborted/,
+    );
 
-    // 2. Delete calls unpublish -> advances deleted_generation=2 and sends DELETE ?generation=2
+    // 2. Unpublish advances deleted_generation=2 and sends DELETE ?generation=2.
     await publisher.unpublish('did:dht:alice', 'app-genfence123');
-    assert.equal(deleteUrls.length, 1);
-    assert.match(deleteUrls[0]!, /\?generation=2$/);
+    assert.equal(host.deleteUrls.length, 1);
+    assert.match(host.deleteUrls[0]!, /\?generation=2$/);
     assert.equal(publisher.isDeleted('did:dht:alice', 'app-genfence123', 1), true);
 
-    // 3. Restart publisher from SQLite -> repeating unpublish STILL knows slug and sends DELETE ?generation=3!
+    // 3. Restart from SQLite: repeating unpublish still knows slug and sends DELETE ?generation=3.
     publisher.close();
-    publisher = new R2AppPublisher({
-      path: dbPath,
-      hostApiUrl: 'http://apps-host.briand.internal',
-      publicDomain: 'on.briand.app',
-      ownershipSecret: 'secret-key-at-least-32-bytes-long-ok',
-      fetch: mockFetch,
-    });
+    publisher = makePublisher(dbPath, host.fetchMock);
     assert.equal(publisher.isDeleted('did:dht:alice', 'app-genfence123', 1), true);
     await publisher.unpublish('did:dht:alice', 'app-genfence123');
-    assert.equal(deleteUrls.length, 2);
-    assert.match(deleteUrls[1]!, /\?generation=3$/);
-    const live = await publisher.currentDeployment('did:dht:alice', 'app-genfence123');
-    assert.equal(live?.deleted, true);
+    assert.equal(host.deleteUrls.length, 2);
+    assert.match(host.deleteUrls[1]!, /\?generation=3$/);
+    assert.equal((await publisher.currentDeployment('did:dht:alice', 'app-genfence123'))?.deleted, true);
   } finally {
     publisher.close();
     await rm(dir, { recursive: true, force: true });

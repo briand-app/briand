@@ -1,6 +1,9 @@
 import assert from 'node:assert/strict';
 import test from 'node:test';
 import modulesIndex from '@briand/modules/index.json' with { type: 'json' };
+import { schemaAllowsFileReference } from '@briand/shared/files-protocol';
+import { resolveSchema, type JsonSchema } from '@briand/shared/json-schema';
+import { displayValue, recordTitle } from '@briand/shared/record-display';
 import { validateImportedSchema } from './schema-validation.js';
 
 test('imported schema validation enforces constraints and rejects unresolved or async schemas', async () => {
@@ -100,4 +103,41 @@ test('synchronous DataCloneError on a queued task never swallows the prior task 
 
   assert.equal(r3.status, 'fulfilled', 'task 3 must succeed without the worker slot wedging');
   if (r3.status === 'fulfilled') assert.equal(r3.value.valid, true);
+});
+
+test('resolveSchema, schemaAllowsFileReference, and record-display guard against cycles, prototype refs, and deep nesting', () => {
+  const $defs: Record<string, JsonSchema> = {
+    A: { $ref: '#/$defs/B', title: 'Mid', description: 'MidDesc' },
+    B: { type: 'string', minLength: 3, title: 'Inner' },
+    C1: { $ref: '#/$defs/C2', title: 'C1' },
+    C2: { $ref: '#/$defs/C1', type: 'number' },
+    Self: { $ref: '#/$defs/Self', type: 'boolean' },
+  };
+  const root: JsonSchema = { $defs };
+  assert.deepEqual(resolveSchema({ $ref: '#/$defs/A', description: 'Out' }, root), {
+    type: 'string',
+    minLength: 3,
+    title: 'Mid',
+    description: 'Out',
+    $ref: undefined,
+  });
+  assert.deepEqual(resolveSchema({ $ref: '#/$defs/C1' }, root), { type: 'number', title: 'C1', $ref: undefined });
+  assert.deepEqual(resolveSchema({ $ref: '#/$defs/Self' }, root), { type: 'boolean', $ref: undefined });
+  for (const $ref of ['#/__proto__/toString', '#/constructor/prototype', '#/prototype/valueOf']) {
+    const input: JsonSchema = { $ref };
+    assert.strictEqual(resolveSchema(input, root), input);
+  }
+
+  const [cycS, cycA, cycO]: [any, any[], any] = [{ anyOf: [] }, [], {}];
+  [cycS.anyOf[0], cycA[0], cycO.self] = [cycS, cycA, cycO];
+  let [deepA, deepO]: [any, any] = ['leaf', { title: 'TooDeep' }];
+  for (let i = 0; i < 15; i++) [deepA, deepO] = [[deepA], { child: deepO }];
+  assert.deepEqual(schemaAllowsFileReference({ properties: { file: cycS } }, 'file'), {
+    allowed: false,
+    isArray: false,
+  });
+  assert.deepEqual(
+    [displayValue(cycA), displayValue(deepA), recordTitle(cycO), recordTitle(deepO)],
+    [undefined, undefined, undefined, undefined],
+  );
 });

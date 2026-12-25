@@ -1,7 +1,12 @@
 import assert from 'node:assert/strict';
 import test from 'node:test';
 import { findModule, moduleDirectory } from '@briand/shared/module-directory';
-import { appBindingPaths, appModuleParentOptions, reachableAppPaths } from '@briand/shared/personal-apps';
+import {
+  appBindingPaths,
+  appModuleParentOptions,
+  type PersonalApp,
+  reachableAppPaths,
+} from '@briand/shared/personal-apps';
 import { describeServicePurpose, PUBLIC_KEYLESS_SERVICES } from '@briand/shared/public-services';
 import { protocolPaths } from '@briand/shared/record-schema';
 import { APPS_PROTOCOL_URI } from '@briand/shared/workspace-protocol';
@@ -9,6 +14,15 @@ import { AppDataSources } from './app-data-sources.js';
 import type { JobExecutionContext } from './background-job-runner.js';
 import type { BackgroundWorkspace } from './background-workspace.js';
 import type { InferenceProvider } from './inference.js';
+import {
+  buildAppGenerationInstructions,
+  buildAppPlanningInstructions,
+  buildAppRepairInstructions,
+  MicroAppService,
+  parseAppSource,
+  validateAppBuild,
+} from './microapps/index.js';
+import { resolveBuildAccess } from './microapps/permissions.js';
 import {
   appGenerationPrompt,
   appPathCapabilities,
@@ -19,18 +33,12 @@ import {
   validateAppWorkflow,
 } from './microapps/planning.js';
 import {
-  buildAppGenerationInstructions,
-  buildAppPlanningInstructions,
-  buildAppRepairInstructions,
-  MicroAppService,
-  parseAppSource,
-  validateAppBuild,
-} from './microapps/index.js';
-import {
   createMicroAppTestEnv,
   minimalAppSource,
+  minimalAppTsx,
   parsePlanningPayload,
   reply,
+  simplePlanJson,
   testInferenceModels,
   until,
 } from './test-support/microapp-test-harness.js';
@@ -38,132 +46,134 @@ import {
 test('a generated source package is read from fenced blocks or JSON, with stray fences removed', () => {
   const tsx = "import { useState } from 'react';\nexport default function App() { return <p>{`a ${1}`}</p>; }";
   const css = '.a { color: red; }';
-  // The JSON object the builder asks for, alone or in a json fence.
   assert.deepEqual(parseAppSource(JSON.stringify({ tsx, css })), { tsx, css });
-  // Two fenced blocks are read as well, with words around them ignored.
-  assert.deepEqual(parseAppSource('Here it is.\n```tsx\n' + tsx + '\n```\n\n```css\n' + css + '\n```\nDone.'), {
+  assert.deepEqual(parseAppSource(`Here it is.\n\`\`\`tsx\n${tsx}\n\`\`\`\n\n\`\`\`css\n${css}\n\`\`\`\nDone.`), {
     tsx,
     css,
   });
-  assert.deepEqual(parseAppSource('```json\n' + JSON.stringify({ tsx, css }) + '\n```'), { tsx, css });
-  // A model sometimes fences the code inside the JSON strings; left in, the fence breaks every template literal.
+  assert.deepEqual(parseAppSource(`\`\`\`json\n${JSON.stringify({ tsx, css })}\n\`\`\``), { tsx, css });
   assert.deepEqual(
-    parseAppSource(JSON.stringify({ tsx: '```tsx\n' + tsx + '\n```', css: '```css\n' + css + '\n```' })),
+    parseAppSource(JSON.stringify({ tsx: `\`\`\`tsx\n${tsx}\n\`\`\``, css: `\`\`\`css\n${css}\n\`\`\`` })),
     { tsx, css },
   );
-  // Incomplete or empty packages are not source.
-  assert.equal(parseAppSource('```tsx\n' + tsx), undefined);
-  assert.equal(parseAppSource('```tsx\n' + tsx + '\n```'), undefined);
-  assert.equal(parseAppSource('{"tsx": "   ", "css": ""}'), undefined);
-  assert.equal(parseAppSource('I could not build this app.'), undefined);
-  // The specification echoed back has no source in it.
-  assert.equal(
-    parseAppSource('{"request":"","clarifications":[],"workflow":{"outcome":"x","interactions":[]}}'),
-    undefined,
-  );
-  assert.equal(parseAppSource('```tsx\n' + 'x'.repeat(128_001) + '\n```\n```css\n\n```'), undefined);
+  for (const invalid of [
+    `\`\`\`tsx\n${tsx}`,
+    `\`\`\`tsx\n${tsx}\n\`\`\``,
+    '{"tsx": "   ", "css": ""}',
+    'I could not build this app.',
+    '{"request":"","clarifications":[],"workflow":{"outcome":"x","interactions":[]}}',
+    `\`\`\`tsx\n${'x'.repeat(128_001)}\n\`\`\`\n\`\`\`css\n\n\`\`\``,
+  ]) {
+    assert.equal(parseAppSource(invalid), undefined);
+  }
 });
 
-test('generation instructions teach full-viewport standalone dapp craft without naming specific demo apps', () => {
-  const generationInstructions = buildAppGenerationInstructions();
-  const repairInstructions = buildAppRepairInstructions();
-  assert.doesNotMatch(generationInstructions, /\b(?:notesd|dnoted)\b/i);
-  assert.doesNotMatch(generationInstructions, /runtime header already spans/i);
-  assert.doesNotMatch(generationInstructions, /openSourceLink/);
-  assert.match(generationInstructions, /100dvh/);
-  assert.match(generationInstructions, /data-theme="dark"/);
-  assert.match(generationInstructions, /\boneOf\b/);
-  assert.match(generationInstructions, /\buseEnboxConnection\b/);
-  assert.match(generationInstructions, /React DOM/i);
-  assert.match(generationInstructions, /@enbox\/react/);
-  assert.match(generationInstructions, /\.\/runtime/);
-  assert.match(generationInstructions, /\brecharts\b/);
-  assert.match(generationInstructions, /\{"tsx":/);
-  assert.match(generationInstructions, /user best practices for UX and UI/i);
-  assert.match(generationInstructions, /progressive disclosure/i);
-  assert.match(generationInstructions, /focus-visible/);
-  assert.match(generationInstructions, /390×844/);
-  assert.match(generationInstructions, /preview screenshots/i);
-  assert.match(repairInstructions, /user best practices for UX and UI/i);
-});
-
-test('generation and repair instructions expose normal web APIs, leaflet, lucide-react, and curated keyless services while banning script execution primitives and API-key map tiles', () => {
-  const generationInstructions = buildAppGenerationInstructions();
-  const repairInstructions = buildAppRepairInstructions();
-  assert.match(generationInstructions, /\bleaflet\b/);
-  assert.match(generationInstructions, /\blucide-react\b/);
-  assert.match(generationInstructions, /\bfetch\b/);
-  assert.match(generationInstructions, /\blocalStorage\b/);
-  assert.match(generationInstructions, /server\.arcgisonline\.com/);
-  assert.match(generationInstructions, /tile\.openstreetmap\.fr\/hot/);
-  assert.match(generationInstructions, /NEVER use CARTO/i);
-  assert.match(generationInstructions, /geocode\.arcgis\.com/);
-  assert.match(generationInstructions, /forStorage=false/);
-  assert.match(generationInstructions, /attemptedRef/);
-  assert.match(generationInstructions, /Stored coordinates FIRST[\s\S]*agentGuidance/);
-  assert.match(generationInstructions, /module metadata\/agentGuidance/);
+test('generation and repair instructions teach standalone craft, expose normal web APIs + curated keyless services, and ban unsafe primitives/paid tiles', () => {
+  const gen = buildAppGenerationInstructions();
+  const repair = buildAppRepairInstructions();
+  for (const forbidden of [/\b(?:notesd|dnoted)\b/i, /runtime header already spans/i, /openSourceLink/]) {
+    assert.doesNotMatch(gen, forbidden);
+  }
+  for (const re of [
+    /100dvh/,
+    /data-theme="dark"/,
+    /\boneOf\b/,
+    /\buseEnboxConnection\b/,
+    /React DOM/i,
+    /@enbox\/react/,
+    /\.\/runtime/,
+    /\brecharts\b/,
+    /\{"tsx":/,
+    /user best practices for UX and UI/i,
+    /progressive disclosure/i,
+    /focus-visible/,
+    /390×844/,
+    /preview screenshots/i,
+    /\bleaflet\b/,
+    /\blucide-react\b/,
+    /\bfetch\b/,
+    /\blocalStorage\b/,
+    /server\.arcgisonline\.com/,
+    /tile\.openstreetmap\.fr\/hot/,
+    /NEVER use CARTO/i,
+    /geocode\.arcgis\.com/,
+    /forStorage=false/,
+    /attemptedRef/,
+    /Stored coordinates FIRST[\s\S]*agentGuidance/,
+    /module metadata\/agentGuidance/,
+    /photon\.komoot\.io/,
+    /api\.open-meteo\.com/,
+    /\bdangerouslySetInnerHTML\b/,
+    /<script>/,
+  ]) {
+    assert.match(gen, re);
+  }
+  for (const re of [
+    /user best practices for UX and UI/i,
+    /\bleaflet\b/,
+    /basemaps\.cartocdn\.com/,
+    /forStorage=false/,
+    /headless browser runtime verification/i,
+    /\[MISSING_DEMO_DATA\]/,
+    /\bfetch\(\)/,
+    /<script>/,
+  ]) {
+    assert.match(repair, re);
+  }
   for (const id of ['places', 'events', 'trips']) {
     assert.match(
       findModule(id)!.bundle.definition.metadata?.agentGuidance ?? '',
       /https:\/\/enbox\.id\/modules\/places\/v1/,
     );
   }
-  assert.match(generationInstructions, /photon\.komoot\.io/);
-  assert.match(generationInstructions, /api\.open-meteo\.com/);
-  assert.match(generationInstructions, /\bdangerouslySetInnerHTML\b/);
-  assert.match(generationInstructions, /<script>/);
-  assert.match(repairInstructions, /\bleaflet\b/);
-  assert.match(repairInstructions, /basemaps\.cartocdn\.com/);
-  assert.match(repairInstructions, /forStorage=false/);
-  assert.match(repairInstructions, /headless browser runtime verification/i);
-  assert.match(repairInstructions, /\[MISSING_DEMO_DATA\]/);
-  assert.match(repairInstructions, /\bfetch\(\)/);
-  assert.match(repairInstructions, /<script>/);
 
-  const mapServices = PUBLIC_KEYLESS_SERVICES.filter(entry => entry.category === 'maps');
-  assert.ok(mapServices.some(entry => entry.id === 'esri-topo-tiles' && entry.url.includes('{z}/{y}/{x}')));
-  assert.ok(mapServices.some(entry => entry.id === 'osm-hot-tiles' && entry.url.includes('tile.openstreetmap.fr/hot')));
-  const geocodeServices = PUBLIC_KEYLESS_SERVICES.filter(entry => entry.category === 'geocoding');
-  assert.ok(geocodeServices.some(entry => entry.id === 'arcgis-geocode' && entry.url.includes('forStorage=false')));
-  assert.ok(geocodeServices.some(entry => entry.id === 'photon-geocode'));
-  assert.ok(!PUBLIC_KEYLESS_SERVICES.some(entry => entry.url.includes('basemaps.cartocdn.com')));
-  assert.ok(!PUBLIC_KEYLESS_SERVICES.some(entry => entry.url.includes('tile.openstreetmap.org')));
-  assert.match(
-    describeServicePurpose(
+  const mapServices = PUBLIC_KEYLESS_SERVICES.filter(e => e.category === 'maps');
+  assert.ok(mapServices.some(e => e.id === 'esri-topo-tiles' && e.url.includes('{z}/{y}/{x}')));
+  assert.ok(mapServices.some(e => e.id === 'osm-hot-tiles' && e.url.includes('tile.openstreetmap.fr/hot')));
+  const geocodeServices = PUBLIC_KEYLESS_SERVICES.filter(e => e.category === 'geocoding');
+  assert.ok(geocodeServices.some(e => e.id === 'arcgis-geocode' && e.url.includes('forStorage=false')));
+  assert.ok(geocodeServices.some(e => e.id === 'photon-geocode'));
+  assert.ok(
+    !PUBLIC_KEYLESS_SERVICES.some(
+      e => e.url.includes('basemaps.cartocdn.com') || e.url.includes('tile.openstreetmap.org'),
+    ),
+  );
+  for (const [url, expected] of [
+    [
       'https://server.arcgisonline.com/ArcGIS/rest/services/World_Topo_Map/MapServer/tile/{z}/{y}/{x}',
-    ),
-    /basemap tiles/i,
-  );
-  assert.match(describeServicePurpose('https://a.tile.openstreetmap.fr/hot/10/280/425.png'), /basemap tiles/i);
-  assert.match(describeServicePurpose('https://covers.openlibrary.org/b/id/42-M.jpg'), /cover art/i);
-  assert.match(describeServicePurpose('https://fr.wikipedia.org/api/rest_v1/page/summary/Paris'), /wikipedia/i);
-  assert.equal(describeServicePurpose('https://tile.openstreetmap.org/10/280/425.png'), 'Fetch external public data');
-  assert.match(
-    describeServicePurpose(
+      /basemap tiles/i,
+    ],
+    ['https://a.tile.openstreetmap.fr/hot/10/280/425.png', /basemap tiles/i],
+    ['https://covers.openlibrary.org/b/id/42-M.jpg', /cover art/i],
+    ['https://fr.wikipedia.org/api/rest_v1/page/summary/Paris', /wikipedia/i],
+    [
       'https://geocode.arcgis.com/arcgis/rest/services/World/GeocodeServer/findAddressCandidates?SingleLine=Miami&f=json&forStorage=false',
-    ),
-    /map coordinates/i,
-  );
+      /map coordinates/i,
+    ],
+  ] as const) {
+    assert.match(describeServicePurpose(url), expected);
+  }
+  assert.equal(describeServicePurpose('https://tile.openstreetmap.org/10/280/425.png'), 'Fetch external public data');
 });
 
 test('a module selection is sufficient to build an app and a blank revision preserves its purpose', () => {
   const module = findModule('tasks')!.bundle.definition.module;
   const input = { modules: [module] };
   const create = validateAppBuild(input);
-  assert.equal(create.request, '', 'Module-only creation leaves the product decision to the planner.');
+  assert.equal(create.request, '');
   assert.deepEqual(validateAppBuild({ ...input, request: '  ' }), create);
   assert.equal(create.writeModules, undefined);
   assert.deepEqual(validateAppBuild({ ...input, writeModules: [] }).writeModules, []);
   assert.equal(create.publish, false);
   assert.match(validateAppBuild({ ...input, appId: 'app-existing123' }).request, /preserve its existing features/i);
   assert.throws(() => validateAppBuild({ modules: [] }), /at least one/);
-  const many = Array.from({ length: 100 }, (_, i) => 'https://modules.example/' + i);
+  const many = Array.from({ length: 100 }, (_, i) => `https://modules.example/${i}`);
   assert.deepEqual(validateAppBuild({ modules: [...many, many[0]], writeModules: many }).modules, many);
   assert.throws(() => validateAppBuild({ ...input, request: 1 }), /description/);
   assert.throws(() => validateAppBuild({ ...input, request: 'a'.repeat(4001) }), /4,000/);
 });
 
-test('workflow verification accepts useful read interactions and confines planned actions to supported paths and permissions', () => {
+test('workflow verification, delete-only bindings, and path capabilities confine planned actions to supported paths and permissions', () => {
   const projections = ['tasks', 'stock-watchlists'].map((id, i) => {
     const item = findModule(id)!;
     return planningModule(
@@ -183,6 +193,7 @@ test('workflow verification accepts useful read interactions and confines planne
   const stock = stocks.paths.find(item => item.path === 'watchlist/stock')!;
   assert.equal(stock.parentPath, 'watchlist');
   assert.match(stock.fields.symbol, /string/);
+
   const focus = { module: tasks.module, path: 'task', operation: 'update' };
   const watch = { module: stocks.module, path: stock.path, operation: 'read' };
   const plan = (uses: Array<typeof focus>) => ({
@@ -210,11 +221,57 @@ test('workflow verification accepts useful read interactions and confines planne
   const overloaded = plan([focus, watch]);
   overloaded.interactions = Array(4).fill(overloaded.interactions[0]);
   assert.throws(() => validateAppWorkflow(overloaded, projections, 3), /at most 3/);
-  const frozen = projections.map(module => ({
-    ...module,
-    paths: module.paths.map(path => ({ ...path, immutable: true })),
-  }));
+  const frozen = projections.map(m => ({ ...m, paths: m.paths.map(p => ({ ...p, immutable: true })) }));
   assert.throws(() => validateAppWorkflow(plan([focus, watch]), frozen), /immutable/);
+
+  // Delete-only bindings enforce read+delete without promoting to write, and appPathCapabilities respects delete flag.
+  const eventsEntry = findModule('events')!;
+  const eventsUri = eventsEntry.bundle.definition.module;
+  const eventPath = protocolPaths(eventsEntry.bundle).find(p => p.path === 'event')!;
+  assert.deepEqual(appPathCapabilities(eventsEntry.bundle, eventPath, true, false).operations, [
+    'read',
+    'create',
+    'update',
+  ]);
+  assert.deepEqual(appPathCapabilities(eventsEntry.bundle, eventPath, true, true).operations, [
+    'read',
+    'create',
+    'update',
+    'delete',
+  ]);
+
+  const deleteOnlyPlanMod = planningModule(
+    eventsEntry,
+    { module: eventsUri, fingerprint: 'fp', paths: ['event'], permissions: ['read', 'delete'] },
+    false,
+    true,
+  );
+  assert.equal(deleteOnlyPlanMod.mayRequestWrite, false);
+  assert.equal(deleteOnlyPlanMod.mayRequestDelete, true);
+  assert.deepEqual(deleteOnlyPlanMod.paths[0].operations, ['read', 'delete']);
+  assert.throws(
+    () =>
+      validateAppWorkflow(
+        {
+          outcome: 'Create events.',
+          interactions: [
+            { description: 'Add event.', uses: [{ module: eventsUri, path: 'event', operation: 'create' }] },
+          ],
+        },
+        [deleteOnlyPlanMod],
+      ),
+    /Write operations are not available/,
+  );
+  const validDeleteWorkflow = validateAppWorkflow(
+    {
+      outcome: 'Clean up old events.',
+      interactions: [
+        { description: 'Delete stale event.', uses: [{ module: eventsUri, path: 'event', operation: 'delete' }] },
+      ],
+    },
+    [deleteOnlyPlanMod],
+  );
+  assert.equal(validDeleteWorkflow.interactions[0].uses[0].operation, 'delete');
 });
 
 test('a build requires selected, readable parent modules and exposes their actual paths to planning and generation', async () => {
@@ -230,45 +287,35 @@ test('a build requires selected, readable parent modules and exposes their actua
     [[belongingsUri]],
   );
   assert.deepEqual(reachableAppPaths(tasks.bundle, [tasks.bundle]), ['task', 'task/checklistItem', 'state']);
-  let planned = 0,
-    generated = 0;
+  let [planned, generated] = [0, 0];
   const inference: InferenceProvider = {
     model: 'parent-test',
     async run(input) {
       planned++;
-      const payload = JSON.parse(input.messages[0].content);
-      const paths = payload.modules.find((item: { module: string }) => item.module === warrantiesUri).paths;
-      assert.equal(paths[0].parentModule, belongingsUri);
-      assert.equal(paths[0].parentPath, 'item');
-      assert.equal(paths[1].parentModule, warrantiesUri);
-      assert.equal(paths[1].parentPath, 'item/warranty');
+      const paths = JSON.parse(input.messages[0].content).modules.find(
+        (m: { module: string }) => m.module === warrantiesUri,
+      ).paths;
+      assert.deepEqual(
+        [paths[0].parentModule, paths[0].parentPath, paths[1].parentModule, paths[1].parentPath],
+        [belongingsUri, 'item', warrantiesUri, 'item/warranty'],
+      );
       return reply(
-        JSON.stringify({
+        simplePlanJson({
           name: 'Warranty Tracker',
-          description: 'Choose an item and review its warranty coverage.',
-          dataSources: [],
-          workflow: {
-            outcome: 'Check warranty coverage on owned belongings.',
-            interactions: [
-              {
-                description: 'Choose an item and review its warranty.',
-                uses: [
-                  { module: belongingsUri, path: 'item', operation: 'read' },
-                  { module: warrantiesUri, path: 'item/warranty', operation: 'read' },
-                ],
-              },
-            ],
-          },
+          uses: [
+            { module: belongingsUri, path: 'item', operation: 'read' },
+            { module: warrantiesUri, path: 'item/warranty', operation: 'read' },
+          ],
         }),
       );
     },
     async generate(input) {
       generated++;
-      const payload = JSON.parse(input.prompt);
-      const warranty = payload.modules.find((item: { uri: string }) => item.uri === warrantiesUri).paths[0];
-      assert.equal(warranty.parentModule, belongingsUri);
-      assert.equal(warranty.parentPath, 'item');
-      assert.deepEqual(warranty.operations, ['read']);
+      const warranty = JSON.parse(input.prompt).modules.find((m: { uri: string }) => m.uri === warrantiesUri).paths[0];
+      assert.deepEqual(
+        [warranty.parentModule, warranty.parentPath, warranty.operations],
+        [belongingsUri, 'item', ['read']],
+      );
       throw new Error('Reached source generation');
     },
   };
@@ -288,8 +335,7 @@ test('a build requires selected, readable parent modules and exposes their actua
     service.build({ modules: [warrantiesUri, belongingsUri] }, context),
     /Reached source generation/,
   );
-  assert.equal(planned, 1);
-  assert.equal(generated, 1);
+  assert.deepEqual([planned, generated], [1, 1]);
 });
 
 test('a path with required DWN tags can update existing records but cannot plan an unsupported create', () => {
@@ -329,15 +375,19 @@ test('the whole directory reaches planning and generation within their text budg
     messages.flatMap(message => JSON.parse(message.content).modules ?? []).map(spec => spec.module),
     specs.map(spec => spec.module),
   );
-  const uses = specs.map(spec => ({
-    module: spec.module,
-    path: spec.paths[0].path,
-    operation: spec.label === 'Goals' ? 'update' : 'read',
-  }));
   const workflow = validateAppWorkflow(
     {
       outcome: 'Organize saved work.',
-      interactions: [{ description: 'Review each collection and update a goal.', uses }],
+      interactions: [
+        {
+          description: 'Review each collection and update a goal.',
+          uses: specs.map(spec => ({
+            module: spec.module,
+            path: spec.paths[0].path,
+            operation: spec.label === 'Goals' ? 'update' : 'read',
+          })),
+        },
+      ],
     },
     specs,
   );
@@ -348,28 +398,25 @@ test('the whole directory reaches planning and generation within their text budg
       label: spec.label,
       paths: protocolPaths(bundle)
         .filter(path => spec.paths.some(record => record.path === path.path))
-        .map(path => ({
-          ...appPathCapabilities(bundle, path, true),
-          schema: path.schema,
-        })),
+        .map(path => ({ ...appPathCapabilities(bundle, path, true), schema: path.schema })),
     };
   });
   const prompt = appGenerationPrompt({ workflow, modules: columns });
   assert.ok(Buffer.byteLength(JSON.stringify({ currentUserIntent: null, contentToClassify: prompt })) <= 262_144);
   const generated = JSON.parse(prompt);
   assert.deepEqual(
-    generated.modules.map((spec: { uri: string }) => spec.uri),
-    specs.map(spec => spec.module),
+    generated.modules.map((s: { uri: string }) => s.uri),
+    specs.map(s => s.module),
   );
   assert.deepEqual(
-    generated.modules.find((spec: { label: string }) => spec.label === 'Goals').paths[0].schema,
-    columns.find(spec => spec.label === 'Goals')!.paths[0].schema,
+    generated.modules.find((s: { label: string }) => s.label === 'Goals').paths[0].schema,
+    columns.find(s => s.label === 'Goals')!.paths[0].schema,
   );
-  const stocks = generated.modules.find((spec: { label: string }) => spec.label === 'Stock Watchlists');
-  assert.ok(stocks.paths.find((path: { path: string }) => path.path === 'watchlist/stock').exampleRecord.data.symbol);
+  const stocks = generated.modules.find((s: { label: string }) => s.label === 'Stock Watchlists');
+  assert.ok(stocks.paths.find((p: { path: string }) => p.path === 'watchlist/stock').exampleRecord.data.symbol);
 });
 
-test('five module schemas and long clarification history reach planning without dropping the request', () => {
+test('five module schemas, long clarification history, and currentDate/demoDateWindow reach planning without dropping the request', () => {
   const modules = ['media-library', 'tasks', 'income', 'contacts', 'credentials'].map(id => {
     const item = findModule(id)!;
     return planningModule(
@@ -387,21 +434,34 @@ test('five module schemas and long clarification history reach planning without 
   const request = 'Make the next task actionable. '.repeat(100);
   const messages = appPlanningMessages({ modules, request, clarifications });
   assert.ok(messages.length > 1);
-  assert.ok(messages.every(message => message.content.length <= 32_000));
+  assert.ok(messages.every(m => m.content.length <= 32_000));
   assert.deepEqual(
-    messages.map(message => JSON.parse(message.content)).flatMap(part => part.modules ?? []),
-    modules.map(module => JSON.parse(JSON.stringify(module))),
+    messages.map(m => JSON.parse(m.content)).flatMap(part => part.modules ?? []),
+    modules.map(m => JSON.parse(JSON.stringify(m))),
   );
   assert.deepEqual(
-    messages.map(message => JSON.parse(message.content)).flatMap(part => part.clarification ?? []),
+    messages.map(m => JSON.parse(m.content)).flatMap(part => part.clarification ?? []),
     clarifications,
   );
   assert.equal(JSON.parse(messages.at(-1)!.content).request, request);
+
+  // Planner messages include currentDate and demoDateWindow when currentDate is supplied.
+  const datedMessages = appPlanningMessages({
+    request: 'Show my upcoming events',
+    clarifications: [],
+    modules: [],
+    currentDate: '2026-12-18',
+  });
+  const datedLast = JSON.parse(datedMessages.at(-1)!.content) as {
+    currentDate?: string;
+    demoDateWindow?: { start: string; end: string };
+  };
+  assert.equal(datedLast.currentDate, '2026-12-18');
+  assert.deepEqual(datedLast.demoDateWindow, { start: '2026-12-20', end: '2027-01-01' });
 });
 
 test('planning exposes required/oneOf constraints, app_module_details returns full schemas, and repairs use buildAppRepairInstructions with medium effort', async () => {
-  const eventsBundle = findModule('events')!.bundle;
-  const EVENTS = eventsBundle.definition.module;
+  const EVENTS = findModule('events')!.bundle.definition.module;
   const eventsPlan = planningModule(
     findModule('events')!,
     { module: EVENTS, paths: ['event'], fingerprint: '', permissions: ['read'] },
@@ -410,10 +470,7 @@ test('planning exposes required/oneOf constraints, app_module_details returns fu
   assert.ok(eventsPlan.paths[0].required?.includes('title'));
   assert.ok(eventsPlan.paths[0].oneOf && eventsPlan.paths[0].oneOf.length >= 2);
 
-  const env = await createMicroAppTestEnv({
-    prefix: 'repair',
-    secret: 'app-repair-test-secret-minimum-32-bytes',
-  });
+  const env = await createMicroAppTestEnv({ prefix: 'repair', secret: 'app-repair-test-secret-minimum-32-bytes' });
   const calls: Array<{ kind: string; system?: string; reasoningEffort?: string; prompt?: any }> = [];
   let genCount = 0;
   const inference: InferenceProvider = {
@@ -426,28 +483,20 @@ test('planning exposes required/oneOf constraints, app_module_details returns fu
       ).result as any;
       assert.ok(fullPathResult.paths[0].schema?.oneOf, 'app_module_details(module, path) returns full schema');
       return reply(
-        JSON.stringify({
+        simplePlanJson({
           name: 'Event Planner',
-          description: 'Plan events cleanly.',
           design: { layout: 'top-bar', primaryView: 'timeline', accentHint: 'indigo' },
-          dataSources: [],
-          workflow: {
-            outcome: 'View upcoming events.',
-            interactions: [
-              { description: 'List events.', uses: [{ module: EVENTS, path: 'event', operation: 'read' }] },
-            ],
-          },
+          uses: [{ module: EVENTS, path: 'event', operation: 'read' }],
         }),
       );
     },
     generate: async input => {
       genCount++;
-      const payload = JSON.parse(input.prompt);
       calls.push({
         kind: genCount === 1 ? 'code-initial' : 'code-repair',
         system: input.system,
         reasoningEffort: input.reasoningEffort,
-        prompt: payload,
+        prompt: JSON.parse(input.prompt),
       });
       if (genCount === 1) {
         return reply(
@@ -483,17 +532,19 @@ test('planning exposes required/oneOf constraints, app_module_details returns fu
     const traces = await workspace.capture.records(env.owner, APPS_PROTOCOL_URI, 'trace');
     const buildTrace = traces.find(row => row.data.traceId === job.id)?.data as any;
     assert.ok(buildTrace, 'AppBuildTrace persisted to Briand DWN trace store');
-    assert.equal(buildTrace.kind, 'apps.build');
-    assert.equal(buildTrace.status, 'completed');
-    assert.equal(buildTrace.planningAttempts?.length, 1);
-    assert.equal(buildTrace.planningAttempts[0].outcome, 'planned');
+    assert.deepEqual(
+      [buildTrace.kind, buildTrace.status, buildTrace.planningAttempts?.length, buildTrace.planningAttempts[0].outcome],
+      ['apps.build', 'completed', 1, 'planned'],
+    );
     assert.ok(buildTrace.planningAttempts[0].parsedWorkflow);
     assert.equal(buildTrace.codeAttempts?.length, 2);
-    assert.equal(buildTrace.codeAttempts[0].kind, 'initial');
-    assert.equal(buildTrace.codeAttempts[0].buildCheck?.ok, false);
-    assert.equal(buildTrace.codeAttempts[0].buildCheck?.code, 'APP_BUILD_INVALID');
-    assert.equal(buildTrace.codeAttempts[1].kind, 'source_repair');
-    assert.equal(buildTrace.codeAttempts[1].buildCheck?.ok, true);
+    assert.deepEqual(
+      buildTrace.codeAttempts.map((a: any) => [a.kind, a.buildCheck?.ok, a.buildCheck?.code]),
+      [
+        ['initial', false, 'APP_BUILD_INVALID'],
+        ['source_repair', true, undefined],
+      ],
+    );
   } finally {
     await env.cleanup();
   }
@@ -506,7 +557,7 @@ test('sanitizeAppQuestions and validateAppBuild handle structured proposals, opt
   const parsed = sanitizeAppQuestions({
     proposal: {
       name: 'Morning Focus Desk',
-      summary: 'Combines tasks and watchlists into a daily check-in workspace.',
+      summary: 'Combines tasks and watchlists.',
       highlights: ['Priority queue', 'Watchlist notes', ''],
     },
     questions: [
@@ -537,25 +588,16 @@ test('sanitizeAppQuestions and validateAppBuild handle structured proposals, opt
   assert.equal(parsed.questions.length, 4);
   assert.equal(parsed.questions[0].options?.length, 2);
   assert.equal(parsed.questions[0].options?.[0].recommended, true);
-  assert.equal(parsed.questions[1].kind, 'text', 'Questions with fewer than 2 valid options coerce to text');
+  assert.equal(parsed.questions[1].kind, 'text');
   assert.equal(parsed.questions[1].options, undefined);
   assert.match(parsed.fallbackQuestion, /1\. Which main workspace layout fits best\?/);
 
-  const nonInteractive = validateAppBuild({ modules: ['https://example.com/m'] });
-  assert.equal('interactive' in nonInteractive, false);
-  assert.equal(validateAppBuild({ modules: ['https://example.com/m'], interactive: true }).interactive, true);
-  assert.throws(
-    () => validateAppBuild({ modules: ['https://example.com/m'], interactive: 'yes' }),
-    /Invalid app build options/,
-  );
-  assert.equal(
-    validateAppBuild({ modules: ['https://example.com/m'], clarifications: ['x'.repeat(4000)] }).clarifications?.length,
-    1,
-  );
-  assert.throws(
-    () => validateAppBuild({ modules: ['https://example.com/m'], clarifications: ['x'.repeat(4001)] }),
-    /short text answers/,
-  );
+  const mod = ['https://example.com/m'];
+  assert.equal('interactive' in validateAppBuild({ modules: mod }), false);
+  assert.equal(validateAppBuild({ modules: mod, interactive: true }).interactive, true);
+  assert.throws(() => validateAppBuild({ modules: mod, interactive: 'yes' }), /Invalid app build options/);
+  assert.equal(validateAppBuild({ modules: mod, clarifications: ['x'.repeat(4000)] }).clarifications?.length, 1);
+  assert.throws(() => validateAppBuild({ modules: mod, clarifications: ['x'.repeat(4001)] }), /short text answers/);
 });
 
 test('interactive planning pauses with structured questions, prevents post-answer loops, and passes diffed context on revisions', async () => {
@@ -566,7 +608,6 @@ test('interactive planning pauses with structured questions, prevents post-answe
   });
   const STOCKS = env.f.stockBundle.definition.module;
   const TASKS = findModule('tasks')!.bundle.definition.module;
-
   const planPayloads: any[] = [];
   const genPayloads: any[] = [];
   let planCall = 0;
@@ -577,8 +618,6 @@ test('interactive planning pauses with structured questions, prevents post-answe
       const payload = parsePlanningPayload(input.messages);
       planPayloads.push(payload);
       planCall++;
-      // Call 1 (interactive build): emit proposal + structured questions.
-      // Call 2 (immediately after user answers): mistakenly emit questions again to verify repair prevents looping.
       if (planCall === 1 || planCall === 2) {
         return reply(
           JSON.stringify({
@@ -601,22 +640,15 @@ test('interactive planning pauses with structured questions, prevents post-answe
           }),
         );
       }
-      // Call 3 (repaired post-answer plan) and Call 4 (revision): return final plan.
-      const modulesUsed = payload.previousApp
-        ? [
-            { module: TASKS, path: 'task', operation: 'read' as const },
-            { module: STOCKS, path: 'watchlist', operation: 'read' as const },
-          ]
-        : [{ module: TASKS, path: 'task', operation: 'update' as const }];
       return reply(
-        JSON.stringify({
+        simplePlanJson({
           name: payload.previousApp ? 'Task & Watchlist Hub' : 'Task Pulse',
-          description: 'Daily task focus workspace.',
-          workflow: {
-            outcome: 'Review and prioritize items.',
-            interactions: [{ description: 'Review items in one place.', uses: modulesUsed }],
-          },
-          dataSources: [],
+          uses: payload.previousApp
+            ? [
+                { module: TASKS, path: 'task', operation: 'read' },
+                { module: STOCKS, path: 'watchlist', operation: 'read' },
+              ]
+            : [{ module: TASKS, path: 'task', operation: 'update' }],
         }),
       );
     },
@@ -626,8 +658,13 @@ test('interactive planning pauses with structured questions, prevents post-answe
       const isRevision = Boolean(payload.previousSource);
       const hasUpdate = payload.manifest.bindings[0].permissions.includes('write');
       const tsx = isRevision
-        ? `import React from 'react';import{useEnboxConnection,useFeature,useStore}from'@enbox/react';import{AppStore}from'./runtime';export default function App(){const c=useEnboxConnection();const app=useFeature(AppStore);const t=useStore(app.collection('${TASKS}','task'));const s=useStore(app.collection('${STOCKS}','watchlist'));return <main>{!c.isConnected?<button onClick={()=>void c.connect()}>Connect</button>:null}{t.records.length + s.records.length}</main>}`
-        : `import React from 'react';import{useEnboxConnection,useFeature,useStore}from'@enbox/react';import{AppStore}from'./runtime';export default function App(){const c=useEnboxConnection();const app=useFeature(AppStore);const col=app.collection('${TASKS}','task');const{records}=useStore(col);return <main>{!c.isConnected?<button onClick={()=>void c.connect()}>Connect</button>:null}{records.map(r=><button key={r.record.id} onClick={()=>${hasUpdate ? `void col.patch.run({id:r.record.id,patch:{state:'done'}})` : 'undefined'}}>{String(r.value.title)}</button>)}</main>}`;
+        ? minimalAppTsx(TASKS, 'task', {
+            extraBody: `const s=useStore(app.collection('${STOCKS}','watchlist'));`,
+            extraJsx: '{s.records.length}',
+          })
+        : minimalAppTsx(TASKS, 'task', {
+            extraJsx: `{records.map(r=><button key={r.record.id} onClick={()=>${hasUpdate ? `void col.patch.run({id:r.record.id,patch:{state:'done'}})` : 'undefined'}}>{String(r.value.title)}</button>)}`,
+          });
       return reply(JSON.stringify({ tsx, css: 'main{padding:16px}' }));
     },
   };
@@ -654,7 +691,7 @@ test('interactive planning pauses with structured questions, prevents post-answe
     env.runner.tick();
     await until(env.ledger, env.owner, job.id, 'succeeded');
 
-    assert.equal(planCall, 3, 'Planner repaired out of repeating questions after answer was supplied.');
+    assert.equal(planCall, 3);
     assert.equal(planPayloads[2].interactive, false);
     assert.match(planPayloads[2].repairDiagnostics, /already answered your questions/i);
 
@@ -667,20 +704,19 @@ test('interactive planning pauses with structured questions, prevents post-answe
     );
     await until(env.ledger, env.owner, revJob.id, 'succeeded');
 
-    const revPlan = planPayloads[3];
-    assert.equal(revPlan.previousApp?.name, 'Task Pulse');
-    assert.deepEqual(revPlan.previousApp?.addedModules, [STOCKS]);
-    assert.equal(revPlan.previousApp?.modules?.[0]?.module, TASKS);
-    assert.ok(genPayloads[1].previousSource?.tsx, 'Revision generation receives previous app TSX/CSS.');
+    assert.equal(planPayloads[3].previousApp?.name, 'Task Pulse');
+    assert.deepEqual(planPayloads[3].previousApp?.addedModules, [STOCKS]);
+    assert.equal(planPayloads[3].previousApp?.modules?.[0]?.module, TASKS);
+    assert.ok(genPayloads[1].previousSource?.tsx);
   } finally {
     await env.cleanup();
   }
 });
 
-test('Phase 2 interactive: "auto" builds concrete edits directly, asks once when ambiguous, and refreshes fixtureDate after delayed clarification', async () => {
+test('Phase 2 interactive modes ("auto", false, omitted) guard singular questions, prevent loops, and refresh stale fixtureDate', async () => {
   const EVENTS = findModule('events')!.bundle.definition.module;
 
-  // 1) validateAppBuild preserves true, false, 'auto', omitted undefined, revisionAccess modes, and rejects invalid values.
+  // validateAppBuild preserves true, false, 'auto', omitted undefined, revisionAccess modes, and rejects invalid values.
   assert.equal(validateAppBuild({ modules: [EVENTS], interactive: 'auto', request: 'Add filter' }).interactive, 'auto');
   assert.equal(validateAppBuild({ modules: [EVENTS], interactive: true, request: 'Build' }).interactive, true);
   assert.equal(validateAppBuild({ modules: [EVENTS], interactive: false, request: 'Build' }).interactive, false);
@@ -709,18 +745,13 @@ test('Phase 2 interactive: "auto" builds concrete edits directly, asks once when
 
   const observedInteractiveFlags: Array<unknown> = [];
   const observedFixtureDates: string[] = [];
-  let planCall = 0;
+  let mode: 'auto-direct' | 'auto-ambiguous' | 'singular-false' | 'singular-omitted' | 'singular-repeat' =
+    'auto-direct';
+  let modeCall = 0;
 
-  const validPlan = JSON.stringify({
+  const validPlan = simplePlanJson({
     name: 'Events Filter',
-    description: 'Browse and filter saved events.',
-    dataSources: [],
-    workflow: {
-      outcome: 'Filter upcoming events by neighborhood.',
-      interactions: [
-        { description: 'Browse and filter events.', uses: [{ module: EVENTS, path: 'event', operation: 'read' }] },
-      ],
-    },
+    uses: [{ module: EVENTS, path: 'event', operation: 'read' }],
   });
   const validCode = JSON.stringify(minimalAppSource(EVENTS, 'event', { heading: 'Events' }));
 
@@ -728,17 +759,15 @@ test('Phase 2 interactive: "auto" builds concrete edits directly, asks once when
     model: 'phase2-auto-test',
     models: testInferenceModels(),
     run: async input => {
-      planCall++;
+      modeCall++;
       const lastPayload = JSON.parse(input.messages.at(-1)!.content);
       observedInteractiveFlags.push(lastPayload.interactive);
       if (typeof lastPayload.currentDate === 'string') observedFixtureDates.push(lastPayload.currentDate);
-      // Call 1 (concrete edit): direct plan without questions.
-      if (planCall === 1) return reply(validPlan);
-      // Call 2 (ambiguous edit, first pass): ask 1 focused question round.
-      if (planCall === 2) {
+      if (mode === 'auto-direct') return reply(validPlan);
+      if (mode === 'auto-ambiguous' && modeCall === 1) {
         return reply(
           JSON.stringify({
-            proposal: { name: 'Events Redesign', summary: 'Tailor the layout to your preference.' },
+            proposal: { name: 'Events Redesign', summary: 'Tailor layout.' },
             questions: [
               {
                 id: 'view',
@@ -750,7 +779,12 @@ test('Phase 2 interactive: "auto" builds concrete edits directly, asks once when
           }),
         );
       }
-      // Call 3 (after clarification): returns concrete plan directly.
+      if ((mode === 'singular-false' || mode === 'singular-omitted') && modeCall === 1) {
+        return reply(JSON.stringify({ question: 'Board or list?' }));
+      }
+      if (mode === 'singular-repeat' && modeCall <= 2) {
+        return reply(JSON.stringify({ question: modeCall === 1 ? 'First question?' : 'Second loop question?' }));
+      }
       return reply(validPlan);
     },
     generate: async () => reply(validCode),
@@ -759,7 +793,7 @@ test('Phase 2 interactive: "auto" builds concrete edits directly, asks once when
   const workspace = env.createWorkspace({ inference });
   try {
     workspace.start();
-    // A) Concrete edit with interactive: 'auto' builds directly with zero question pause.
+    // A) Concrete edit with interactive: 'auto' builds directly with zero pause.
     const directJob = workspace.submit(
       env.owner,
       'apps.build',
@@ -773,63 +807,90 @@ test('Phase 2 interactive: "auto" builds concrete edits directly, asks once when
       'phase2-auto-direct',
     );
     await until(env.ledger, env.owner, directJob.id, 'succeeded');
-    assert.equal(observedInteractiveFlags[0], 'auto', 'planner receives literal "auto" without boolean coercion');
+    assert.equal(observedInteractiveFlags[0], 'auto');
 
     // B) Ambiguous edit with interactive: 'auto' pauses once, then refreshes stale fixtureDate on delayed answer.
+    mode = 'auto-ambiguous';
+    modeCall = 0;
     const ambiguousJob = workspace.submit(
       env.owner,
       'apps.build',
-      {
-        modules: [EVENTS],
-        writeModules: [],
-        request: 'Make this nicer.',
-        interactive: 'auto',
-        publish: false,
-      },
+      { modules: [EVENTS], writeModules: [], request: 'Make this nicer.', interactive: 'auto', publish: false },
       'phase2-auto-ambiguous',
     );
     await until(env.ledger, env.owner, ambiguousJob.id, 'waiting_review');
     assert.equal(observedInteractiveFlags[1], 'auto');
-    // Simulate a multi-day owner wait by backdating the persisted checkpoint's fixtureDate.
-    const ledgerDb = (
-      env.ledger as unknown as {
-        db: { prepare: (sql: string) => { get: (...p: unknown[]) => unknown; run: (...p: unknown[]) => unknown } };
-      }
-    ).db;
-    const rawRow = ledgerDb.prepare('SELECT checkpoint FROM background_jobs WHERE id = ?').get(ambiguousJob.id) as {
-      checkpoint: string;
+    const ledgerPriv = env.ledger as unknown as {
+      db: { prepare: (sql: string) => { get: (...p: unknown[]) => unknown; run: (...p: unknown[]) => unknown } };
+      unseal: (o: string, id: string, f: string, v: string) => Record<string, unknown>;
+      seal: (o: string, id: string, f: string, v: unknown) => string;
     };
-    assert.ok(rawRow?.checkpoint);
-    const cp = (
-      env.ledger as unknown as { unseal: (o: string, id: string, f: string, v: string) => Record<string, unknown> }
-    ).unseal(env.owner, ambiguousJob.id, 'checkpoint', rawRow.checkpoint);
+    const rawRow = ledgerPriv.db
+      .prepare('SELECT checkpoint FROM background_jobs WHERE id = ?')
+      .get(ambiguousJob.id) as { checkpoint: string };
+    const cp = ledgerPriv.unseal(env.owner, ambiguousJob.id, 'checkpoint', rawRow.checkpoint);
     cp.fixtureDate = '2025-01-15';
-    const reEncrypted = (
-      env.ledger as unknown as { seal: (o: string, id: string, f: string, v: unknown) => string }
-    ).seal(env.owner, ambiguousJob.id, 'checkpoint', cp);
-    ledgerDb.prepare('UPDATE background_jobs SET checkpoint = ? WHERE id = ?').run(reEncrypted, ambiguousJob.id);
-
+    ledgerPriv.db
+      .prepare('UPDATE background_jobs SET checkpoint = ? WHERE id = ?')
+      .run(ledgerPriv.seal(env.owner, ambiguousJob.id, 'checkpoint', cp), ambiguousJob.id);
     env.ledger.answer(env.owner, ambiguousJob.id, 'Calendar grid', false);
     env.runner.tick();
     await until(env.ledger, env.owner, ambiguousJob.id, 'succeeded');
-    assert.equal(observedInteractiveFlags[2], false, 'clarified pass switches interactive off so it builds directly');
-    assert.equal(
-      observedFixtureDates[2],
-      new Date().toISOString().slice(0, 10),
-      'delayed clarification refreshes fixtureDate to today',
+    assert.equal(observedInteractiveFlags[2], false);
+    assert.equal(observedFixtureDates[2], new Date().toISOString().slice(0, 10));
+
+    // C) Paired singular { question } guards: interactive:false rejects & replans directly (2 calls),
+    //    omitted interactive pauses once then resumes (2 calls), and repeated singular question after answer replans (3 calls).
+    mode = 'singular-false';
+    modeCall = 0;
+    const sFalse = workspace.submit(
+      env.owner,
+      'apps.build',
+      { modules: [EVENTS], writeModules: [], request: 'Show my events.', interactive: false, publish: false },
+      'singular-false',
     );
+    await until(env.ledger, env.owner, sFalse.id, 'succeeded');
+    assert.equal(modeCall, 2, 'interactive: false rejects singular question and replans without pausing');
+
+    mode = 'singular-omitted';
+    modeCall = 0;
+    const sOmitted = workspace.submit(
+      env.owner,
+      'apps.build',
+      { modules: [EVENTS], writeModules: [], request: 'Show my events.', publish: false },
+      'singular-omitted',
+    );
+    await until(env.ledger, env.owner, sOmitted.id, 'waiting_review');
+    assert.equal((env.ledger.get(env.owner, sOmitted.id).result as { question?: string })?.question, 'Board or list?');
+    env.ledger.answer(env.owner, sOmitted.id, 'Board', false);
+    env.runner.tick();
+    await until(env.ledger, env.owner, sOmitted.id, 'succeeded');
+    assert.equal(modeCall, 2);
+
+    mode = 'singular-repeat';
+    modeCall = 0;
+    const sRepeat = workspace.submit(
+      env.owner,
+      'apps.build',
+      { modules: [EVENTS], writeModules: [], request: 'Organize events.', interactive: 'auto', publish: false },
+      'singular-repeat',
+    );
+    await until(env.ledger, env.owner, sRepeat.id, 'waiting_review');
+    env.ledger.answer(env.owner, sRepeat.id, 'Use a timeline.', false);
+    env.runner.tick();
+    await until(env.ledger, env.owner, sRepeat.id, 'succeeded');
+    assert.equal(modeCall, 3, 'repeated singular question after clarification replans instead of pausing twice');
   } finally {
     await env.cleanup();
   }
 });
 
-test('Phase 3 conditional app prompt slices omit unused map/API bloat and preserve retained features across revisions', async () => {
-  // 1) Unit checks on detectAppPromptCapabilities:
+test('Phase 3 conditional app prompt slices omit unused map/API bloat, detect literal fetch(), preserve retained features, and omit implicit files/v1 from removedModules', async () => {
   const EVENTS = findModule('events')!.bundle.definition.module;
   const PLACES = findModule('places')!.bundle.definition.module;
   const RECEIPTS = findModule('receipts')!.bundle.definition.module;
+  const FILES = 'https://enbox.id/modules/files/v1';
 
-  // (a) Calendar-only Events app: location field alone must NOT force Leaflet maps or public services.
   const calendarCaps = detectAppPromptCapabilities({
     request: 'Build a clean upcoming schedule calendar.',
     moduleUris: [EVENTS],
@@ -838,19 +899,16 @@ test('Phase 3 conditional app prompt slices omit unused map/API bloat and preser
     dataSourceCount: 0,
     stage: 'generation',
   });
-  assert.equal(calendarCaps.needsMaps, false);
-  assert.equal(calendarCaps.needsFiles, false);
-  assert.equal(calendarCaps.needsExternalData, false);
-  assert.equal(calendarCaps.isRevision, false);
+  assert.deepEqual(
+    [calendarCaps.needsMaps, calendarCaps.needsFiles, calendarCaps.needsExternalData, calendarCaps.isRevision],
+    [false, false, false, false],
+  );
   const calendarSystem = buildAppGenerationInstructions(calendarCaps);
   assert.doesNotMatch(
     calendarSystem,
     /server\.arcgisonline\.com|geocode\.arcgis\.com|useFileMedia|Curated free keyless HTTPS services/,
   );
-  assert.ok(
-    calendarSystem.length < buildAppGenerationInstructions().length - 5000,
-    'slicing trims >5 KB of unused domain instructions',
-  );
+  assert.ok(calendarSystem.length < buildAppGenerationInstructions().length - 5000);
   assert.doesNotMatch(
     buildAppPlanningInstructions({
       interactive: false,
@@ -862,8 +920,7 @@ test('Phase 3 conditional app prompt slices omit unused map/API bloat and preser
     /server\.arcgisonline\.com|useFileMedia|apps\.refresh/,
   );
 
-  // (b) Map revision whose edit prompt never mentions maps still retains Leaflet via previousSource.
-  const mapRevisionCaps = detectAppPromptCapabilities({
+  const mapRevCaps = detectAppPromptCapabilities({
     request: 'Change the accent color to forest green.',
     moduleUris: [EVENTS],
     previousApp: { description: 'Explore events in Miami.' },
@@ -873,11 +930,9 @@ test('Phase 3 conditional app prompt slices omit unused map/API bloat and preser
     },
     stage: 'planning',
   });
-  assert.equal(mapRevisionCaps.needsMaps, true, 'retained Leaflet import in previousSource preserves needsMaps');
-  assert.equal(mapRevisionCaps.isRevision, true);
-  assert.match(buildAppGenerationInstructions(mapRevisionCaps), /server\.arcgisonline\.com/);
+  assert.deepEqual([mapRevCaps.needsMaps, mapRevCaps.isRevision], [true, true]);
+  assert.match(buildAppGenerationInstructions(mapRevCaps), /server\.arcgisonline\.com/);
 
-  // (c) Direct live-feed request with dataSources: [] still gets curated public services slice.
   const weatherCaps = detectAppPromptCapabilities({
     request: 'Show upcoming events alongside a 5-day weather forecast.',
     moduleUris: [EVENTS],
@@ -887,7 +942,23 @@ test('Phase 3 conditional app prompt slices omit unused map/API bloat and preser
   assert.equal(weatherCaps.needsExternalData, true);
   assert.match(buildAppGenerationInstructions(weatherCaps), /Curated free keyless HTTPS services/);
 
-  // (d) Map diagnostic on repair flips needsMaps back on even for a non-map module.
+  // Literal-URL fetch() with single, double, or template quotes preserves needsExternalData across revisions.
+  for (const snippet of [
+    `fetch('https://api.frankfurter.dev/v1/latest')`,
+    `fetch("https://api.open-meteo.com/v1/forecast")`,
+    'fetch(`https://api.coinbase.com/v2/prices/BTC-USD/spot`)',
+  ]) {
+    assert.equal(
+      detectAppPromptCapabilities({
+        request: 'Tweak spacing.',
+        moduleUris: [EVENTS],
+        previousSource: { tsx: `export default function App(){ void ${snippet}; return null; }`, css: '' },
+        stage: 'generation',
+      }).needsExternalData,
+      true,
+    );
+  }
+
   const repairMapCaps = detectAppPromptCapabilities({
     request: 'Simple event board.',
     moduleUris: [EVENTS],
@@ -897,73 +968,66 @@ test('Phase 3 conditional app prompt slices omit unused map/API bloat and preser
   assert.equal(repairMapCaps.needsMaps, true);
   assert.match(buildAppRepairInstructions(repairMapCaps), /basemaps\.cartocdn\.com/);
 
-  // 2) Full MicroAppService build + revision flow:
-  // Build 1: Receipts (auto-attaches files/v1) + Places (map-native) -> both files & maps slices included.
-  // Build 2: Events revision whose prior version uses Leaflet while edit prompt never mentions maps -> retains needsMaps in planning AND codegen!
   const env = await createMicroAppTestEnv({
     prefix: 'phase3',
     approveModules: ['events', 'places', 'receipts'],
     secret: 'phase3-test-secret-minimum-32-bytes!!',
   });
-
   const recordedPlanPrompts: Array<string | undefined> = [];
   const recordedGenSystems: string[] = [];
+  let observedReceiptsRevPreviousApp: any;
   let runIdx = 0;
+
   const inference: InferenceProvider = {
     model: 'test-phase3',
     run: async input => {
       runIdx++;
       recordedPlanPrompts.push(input.appPlanningPrompt);
+      const payload = parsePlanningPayload(input.messages);
       if (runIdx === 1) {
         return reply(
-          JSON.stringify({
+          simplePlanJson({
             name: 'Receipts & Places',
-            description: 'Track receipts and places.',
-            dataSources: [],
-            workflow: {
-              outcome: 'Track receipts and places.',
-              interactions: [
-                { description: 'View receipts.', uses: [{ module: RECEIPTS, path: 'receipt', operation: 'read' }] },
-                { description: 'Pin places.', uses: [{ module: PLACES, path: 'place', operation: 'read' }] },
-              ],
-            },
+            uses: [
+              { module: RECEIPTS, path: 'receipt', operation: 'read' },
+              { module: PLACES, path: 'place', operation: 'read' },
+            ],
+          }),
+        );
+      }
+      if (runIdx === 2) {
+        observedReceiptsRevPreviousApp = payload.previousApp;
+        return reply(
+          simplePlanJson({
+            name: 'Receipts & Places',
+            uses: [
+              { module: RECEIPTS, path: 'receipt', operation: 'read' },
+              { module: PLACES, path: 'place', operation: 'read' },
+            ],
           }),
         );
       }
       return reply(
-        JSON.stringify({
-          name: 'Events Explorer',
-          description: 'Explore upcoming events.',
-          dataSources: [],
-          workflow: {
-            outcome: 'Explore events.',
-            interactions: [
-              { description: 'Browse events.', uses: [{ module: EVENTS, path: 'event', operation: 'read' }] },
-            ],
-          },
-        }),
+        simplePlanJson({ name: 'Events Explorer', uses: [{ module: EVENTS, path: 'event', operation: 'read' }] }),
       );
     },
     generate: async input => {
       recordedGenSystems.push(input.system);
       const isEvents = input.prompt.includes(EVENTS);
-      if (isEvents && recordedGenSystems.length === 2) {
-        // First Events build embeds a Leaflet map (mentioning leaflet in TSX so revision detects retained map).
+      if (isEvents && recordedGenSystems.length === 3) {
         return reply(
           JSON.stringify(
             minimalAppSource(EVENTS, 'event', { extraImports: "import L from 'leaflet';", extraBody: 'void L;' }),
           ),
         );
       }
-      const mod = isEvents ? EVENTS : RECEIPTS;
-      const path = isEvents ? 'event' : 'receipt';
-      return reply(JSON.stringify(minimalAppSource(mod, path)));
+      return reply(JSON.stringify(minimalAppSource(isEvents ? EVENTS : RECEIPTS, isEvents ? 'event' : 'receipt')));
     },
   };
   const workspace = env.createWorkspace({ inference });
   try {
     workspace.start();
-    // Build 1: Receipts (file links) + Places (map-native) -> needsFiles=true & needsMaps=true.
+    // Build 1: Receipts (auto-attaches files/v1) + Places (map-native).
     const job1 = workspace.submit(
       env.owner,
       'apps.build',
@@ -971,12 +1035,33 @@ test('Phase 3 conditional app prompt slices omit unused map/API bloat and preser
       'p3-files-maps',
     );
     await until(env.ledger, env.owner, job1.id, 'succeeded');
-    assert.match(recordedPlanPrompts[0] ?? '', /useFileMedia/, 'Receipts triggers needsFiles in planning');
-    assert.match(recordedPlanPrompts[0] ?? '', /server\.arcgisonline\.com/, 'Places triggers needsMaps in planning');
-    assert.match(recordedGenSystems[0], /useFileMedia/, 'Receipts build includes files/v1 useFileMedia slice');
-    assert.match(recordedGenSystems[0], /server\.arcgisonline\.com/, 'Places build includes Leaflet map slice');
+    const receiptsApp = (env.ledger.get(env.owner, job1.id).result as { app: PersonalApp }).app;
+    assert.ok(
+      receiptsApp.manifest.bindings.some(b => b.module === FILES),
+      'Receipts auto-attaches files/v1',
+    );
+    assert.match(recordedPlanPrompts[0] ?? '', /useFileMedia/);
+    assert.match(recordedPlanPrompts[0] ?? '', /server\.arcgisonline\.com/);
+    assert.match(recordedGenSystems[0], /useFileMedia/);
+    assert.match(recordedGenSystems[0], /server\.arcgisonline\.com/);
 
-    // Build 2: Initial Events map app.
+    // Build 2: Styling-only revision of Receipts + Places never reports implicit files/v1 as removed.
+    const job1Rev = workspace.submit(
+      env.owner,
+      'apps.build',
+      {
+        appId: receiptsApp.appId,
+        modules: [RECEIPTS, PLACES],
+        request: 'Use a green accent color.',
+        interactive: 'auto',
+        publish: false,
+      },
+      'p3-receipts-rev',
+    );
+    await until(env.ledger, env.owner, job1Rev.id, 'succeeded');
+    assert.equal(observedReceiptsRevPreviousApp?.removedModules, undefined);
+
+    // Build 3 + 4: Events map app revised without mentioning maps retains needsMaps in planning and codegen.
     const job2 = workspace.submit(
       env.owner,
       'apps.build',
@@ -984,11 +1069,9 @@ test('Phase 3 conditional app prompt slices omit unused map/API bloat and preser
       'p3-events-map',
     );
     await until(env.ledger, env.owner, job2.id, 'succeeded');
-    const done2 = env.ledger.get(env.owner, job2.id);
-    const eventsAppId = (done2?.result as { app: { appId: string } }).app.appId;
-    assert.match(recordedPlanPrompts[1] ?? '', /server\.arcgisonline\.com/);
+    const eventsAppId = (env.ledger.get(env.owner, job2.id).result as { app: { appId: string } }).app.appId;
+    assert.match(recordedPlanPrompts[2] ?? '', /server\.arcgisonline\.com/);
 
-    // Build 3: Revise that Events app with a prompt that NEVER mentions maps -> previousSource preserves needsMaps!
     const job3 = workspace.submit(
       env.owner,
       'apps.build',
@@ -1003,17 +1086,9 @@ test('Phase 3 conditional app prompt slices omit unused map/API bloat and preser
       'p3-events-rev',
     );
     await until(env.ledger, env.owner, job3.id, 'succeeded');
-    assert.match(recordedPlanPrompts[2] ?? '', /On revisions/);
-    assert.match(
-      recordedPlanPrompts[2] ?? '',
-      /server\.arcgisonline\.com/,
-      'planning retains needsMaps from previousSource even when edit prompt omits map keywords',
-    );
-    assert.match(
-      recordedGenSystems[2],
-      /server\.arcgisonline\.com/,
-      'codegen retains Leaflet map slice during revision',
-    );
+    assert.match(recordedPlanPrompts[3] ?? '', /On revisions/);
+    assert.match(recordedPlanPrompts[3] ?? '', /server\.arcgisonline\.com/);
+    assert.match(recordedGenSystems[3], /server\.arcgisonline\.com/);
   } finally {
     await env.cleanup();
   }
@@ -1021,28 +1096,351 @@ test('Phase 3 conditional app prompt slices omit unused map/API bloat and preser
 
 test('planning preserves owner-approved pendingPlan across transient source probe failures', async () => {
   const S = findModule('stock-watchlists')!.bundle.definition.module;
-  const cfg = { prefix: 'pplan', approveModules: ['stock-watchlists'], secret: 'p'.repeat(32) };
-  const env = await createMicroAppTestEnv(cfg);
+  const env = await createMicroAppTestEnv({
+    prefix: 'pplan',
+    approveModules: ['stock-watchlists'],
+    secret: 'p'.repeat(32),
+  });
   let [planCalls, probeCalls] = [0, 0];
-  const dnsLookup = async () => [{ address: '93.184.216.34', family: 4 as const }];
-  const transport = async () => {
-    if (++probeCalls === 1) throw new Error('Transient 503');
-    return { body: '{"symbol":"AAPL","price":215}', contentType: 'application/json', corsDirect: true };
-  };
-  const dataSources = new AppDataSources({ secret: 'd'.repeat(32), dnsLookup, transport });
-  const plan = `{"name":"Quotes","description":"Quotes.","dataSources":[{"id":"q","label":"Q","purpose":"Q","url":"https://q.example.com/{s}","format":"json","parameters":{"s":{"module":"${S}","path":"watchlist/stock","field":"symbol","sample":"AAPL"}}}],"workflow":{"outcome":"Show quotes.","interactions":[{"description":"View.","uses":[{"module":"${S}","path":"watchlist","operation":"read"},{"module":"${S}","path":"watchlist/stock","operation":"read"}]}]}}`;
-  const run = async () => ((planCalls += 1), reply(plan));
-  const generate = async () => reply(JSON.stringify(minimalAppSource(S, 'watchlist')));
-  const ws = env.createWorkspace({ inference: { model: 'test-pplan', run, generate }, dataSources });
+  const dataSources = new AppDataSources({
+    secret: 'd'.repeat(32),
+    dnsLookup: async () => [{ address: '93.184.216.34', family: 4 as const }],
+    transport: async () => {
+      if (++probeCalls === 1) throw new Error('Transient 503');
+      return { body: '{"symbol":"AAPL","price":215}', contentType: 'application/json', corsDirect: true };
+    },
+  });
+  const plan = simplePlanJson({
+    name: 'Quotes',
+    dataSources: [
+      {
+        id: 'q',
+        label: 'Q',
+        purpose: 'Q',
+        url: 'https://q.example.com/{s}',
+        format: 'json',
+        parameters: { s: { module: S, path: 'watchlist/stock', field: 'symbol', sample: 'AAPL' } },
+      },
+    ],
+    uses: [
+      { module: S, path: 'watchlist', operation: 'read' },
+      { module: S, path: 'watchlist/stock', operation: 'read' },
+    ],
+  });
+  const ws = env.createWorkspace({
+    inference: {
+      model: 'test-pplan',
+      run: async () => ((planCalls += 1), reply(plan)),
+      generate: async () => reply(JSON.stringify(minimalAppSource(S, 'watchlist'))),
+    },
+    dataSources,
+  });
   try {
     ws.start();
-    const input = { modules: [S], writeModules: [], request: 'Q', publish: false };
-    const job = ws.submit(env.owner, 'apps.build', input, 'p1');
+    const job = ws.submit(
+      env.owner,
+      'apps.build',
+      { modules: [S], writeModules: [], request: 'Q', publish: false },
+      'p1',
+    );
     await until(env.ledger, env.owner, job.id, 'waiting_review');
     assert.equal(((env.ledger.get(env.owner, job.id)?.result as any)?.sharingApprovals ?? []).length, 1);
     env.ledger.answer(env.owner, job.id, 'Allow.', true);
     await until(env.ledger, env.owner, job.id, 'succeeded');
     assert.deepEqual([probeCalls, planCalls], [2, 1]);
+  } finally {
+    await env.cleanup();
+  }
+});
+
+test('truncated planner responses do not exhaust semantic planning budget, and Retry resets exhausted planning counter', async () => {
+  const EVENTS = findModule('events')!.bundle.definition.module;
+  const env = await createMicroAppTestEnv({
+    prefix: 'p1-plan',
+    approveModules: ['events'],
+    secret: 'harden-p1-plan-secret-min-32-b!!',
+    capturePreviews: false,
+  });
+  const futureDate = new Date(Date.now() + 6 * 86_400_000).toISOString().slice(0, 10);
+  const validPlan = simplePlanJson({
+    name: 'Venue Agenda',
+    uses: [
+      { module: EVENTS, path: 'event', operation: 'read' },
+      { module: EVENTS, path: 'event', operation: 'create' },
+    ],
+  });
+  const invalidPlan = JSON.stringify({
+    name: 'Venue Agenda',
+    description: 'Tracks events.',
+    workflow: { outcome: '', interactions: [] },
+    dataSources: [],
+  });
+  const validCode = JSON.stringify(
+    minimalAppSource(EVENTS, 'event', {
+      heading: 'Venue Agenda',
+      extraJsx: `<button onClick={()=>void col.create.run({title:'Demo',startsOn:'${futureDate}',state:'confirmed'})}>Save event</button>`,
+    }),
+  );
+
+  let mode: 'replay-truncated' | 'exhaust-then-retry' = 'replay-truncated';
+  let planCall = 0;
+  const workspace = env.createWorkspace({
+    inference: {
+      model: 'test-p1-plan',
+      models: testInferenceModels(),
+      run: async () => {
+        planCall += 1;
+        if (mode === 'replay-truncated') {
+          if (planCall <= 2)
+            return reply('{"name":"Venue Agenda","workflow":{"outcome":"cut off', { finishReason: 'length' });
+          return reply(planCall === 3 ? invalidPlan : validPlan);
+        }
+        return reply(planCall <= 4 ? invalidPlan : validPlan);
+      },
+      generate: async () => reply(validCode),
+    },
+  });
+  try {
+    workspace.start();
+    // Scenario A: 2 truncated + 1 invalid workflow + 1 valid plan succeeds on call 4.
+    const jobA = workspace.submit(
+      env.owner,
+      'apps.build',
+      { modules: [EVENTS], request: 'Build an upcoming venue agenda' },
+      'p1-plan-a',
+    );
+    await until(env.ledger, env.owner, jobA.id, 'succeeded');
+    assert.equal(planCall, 4);
+
+    // Scenario B: 3 semantic failures exhaust planning; Retry resets planningFailures so call 4 (fail) + call 5 (pass) succeeds.
+    mode = 'exhaust-then-retry';
+    planCall = 0;
+    const jobB = workspace.submit(
+      env.owner,
+      'apps.build',
+      { modules: [EVENTS], request: 'Build an upcoming venue agenda' },
+      'p1-plan-b',
+    );
+    await until(env.ledger, env.owner, jobB.id, 'failed');
+    assert.equal(planCall, 3);
+
+    env.ledger.resume(env.owner, jobB.id);
+    env.runner.tick();
+    await until(env.ledger, env.owner, jobB.id, 'succeeded');
+    assert.equal(planCall, 5);
+  } finally {
+    await env.cleanup();
+  }
+});
+
+test('revisions preserve delete-only, read-only parent, and write-only bindings without unintended permission expansion', async () => {
+  // 1) Unit check on resolveBuildAccess: drops delete on removed writeModules while preserving delete-only modules.
+  const unitBundles = ['financial-accounts', 'stock-watchlists', 'events', 'places'].map(id => findModule(id)!.bundle);
+  const [uAcc, uHold, uEv, uPl] = unitBundles.map(b => b.definition.module);
+  const unitMeta = { schemaVersion: 1 as const, appId: 'app-perm-drop', name: 'P', description: 'P' };
+  const unitPrev = {
+    ...unitMeta,
+    status: 'preview',
+    createdAt: '2026-01-01T00:00:00Z',
+    updatedAt: '2026-01-01T00:00:00Z',
+    manifest: {
+      ...unitMeta,
+      runtimeVersion: 1,
+      dataSources: [],
+      bindings: [
+        { module: uAcc, fingerprint: 'f1', paths: ['account'], permissions: ['read', 'write', 'delete'] as const },
+        { module: uHold, fingerprint: 'f2', paths: ['watchlist'], permissions: ['read', 'write'] as const },
+        { module: uEv, fingerprint: 'f3', paths: ['event'], permissions: ['read', 'delete'] as const },
+      ],
+    },
+  } as unknown as PersonalApp;
+  const { allowedWrites: w, allowedDeletes: d } = resolveBuildAccess(
+    { appId: unitMeta.appId, modules: [uAcc, uHold, uEv, uPl], writeModules: [uHold, uPl] },
+    unitPrev,
+    unitBundles,
+  );
+  assert.deepEqual(
+    [w.has(uAcc), d.has(uAcc), w.has(uHold), d.has(uHold), w.has(uEv), d.has(uEv), w.has(uPl), d.has(uPl)],
+    [false, false, true, false, false, true, true, true],
+  );
+
+  // 2) End-to-end revision checks across delete-only Keep Current Access, revisionAccess:'keep', and legacy writeModules.
+  const EVENTS = findModule('events')!.bundle.definition.module;
+  const ACCOUNTS = findModule('financial-accounts')!.bundle.definition.module;
+  const HOLDINGS = findModule('investment-holdings')!.bundle.definition.module;
+  const PLACES = findModule('places')!.bundle.definition.module;
+  const env = await createMicroAppTestEnv({
+    prefix: 'rev-perms',
+    approveModules: ['events', 'financial-accounts', 'investment-holdings', 'places'],
+    secret: 'rev-perms-test-secret-minimum-32-by!',
+    capturePreviews: false,
+  });
+
+  type PlanMod = {
+    module: string;
+    mayRequestWrite: boolean;
+    mayRequestDelete?: boolean;
+    paths: Array<{ operations: string[] }>;
+  };
+  const effectiveDelete = (m: PlanMod | undefined) => (m ? (m.mayRequestDelete ?? m.mayRequestWrite) : undefined);
+  const observedPayloads: Array<ReturnType<typeof parsePlanningPayload>> = [];
+
+  const inference: InferenceProvider = {
+    model: 'test-rev-perms',
+    run: async input => {
+      const p = parsePlanningPayload(input.messages);
+      observedPayloads.push(p);
+      const mods = p.modules.map((m: { module: string }) => m.module);
+      if (mods.length === 1 && mods[0] === EVENTS) {
+        return reply(
+          simplePlanJson({ name: 'Event Cleaner', uses: [{ module: EVENTS, path: 'event', operation: 'delete' }] }),
+        );
+      }
+      return reply(
+        simplePlanJson({
+          name: 'Portfolio Cleaner',
+          uses: [
+            { module: ACCOUNTS, path: 'account', operation: 'read' },
+            { module: HOLDINGS, path: 'account/position', operation: 'update' },
+            { module: EVENTS, path: 'event', operation: 'delete' },
+            ...(mods.includes(PLACES) ? [{ module: PLACES, path: 'place', operation: 'create' }] : []),
+          ],
+        }),
+      );
+    },
+    generate: async input => {
+      const bindings = JSON.parse(input.prompt).manifest.bindings as Array<{ module: string }>;
+      if (bindings.length === 1 && bindings[0].module === EVENTS) {
+        return reply(
+          JSON.stringify(
+            minimalAppSource(EVENTS, 'event', {
+              extraJsx: `{records.map(r=><button key={r.record.id} type="button" onClick={()=>void col.delete.run(r.record.id)}>Remove</button>)}`,
+            }),
+          ),
+        );
+      }
+      const hasPlaces = bindings.some(b => b.module === PLACES);
+      const tsx = minimalAppTsx(ACCOUNTS, 'account', {
+        extraBody: `const holdCol=app.collection('${HOLDINGS}','account/position').within(records[0]?.record.contextId??'c');const holds=useStore(holdCol);const evCol=app.collection('${EVENTS}','event');const evs=useStore(evCol);${hasPlaces ? `const plCol=app.collection('${PLACES}','place');const pls=useStore(plCol);` : ''}`,
+        extraJsx: `{holds.records.length}{evs.records.length}${hasPlaces ? '{pls.records.length}' : ''}<button onClick={()=>void holdCol.patch.run({id:'1',patch:{quantity:'2'}})}>Upd</button><button onClick={()=>void evCol.delete.run('1')}>Del</button>${hasPlaces ? `<button onClick={()=>void plCol.create.run({name:'Spot'})}>Add</button>` : ''}`,
+      });
+      return reply(JSON.stringify({ tsx, css: 'main{padding:16px}' }));
+    },
+  };
+
+  const workspace = env.createWorkspace({ inference });
+  try {
+    workspace.start();
+    // (a) Delete-only app revised with writeModules omitted stays strictly ['read', 'delete'].
+    const delInit = workspace.submit(env.owner, 'apps.build', { modules: [EVENTS], publish: false }, 'del-init');
+    await until(env.ledger, env.owner, delInit.id, 'succeeded');
+    const delApp = (env.ledger.get(env.owner, delInit.id).result as { app: PersonalApp }).app;
+    assert.deepEqual(delApp.manifest.bindings[0].permissions, ['read', 'delete']);
+
+    const delRev = workspace.submit(
+      env.owner,
+      'apps.build',
+      {
+        appId: delApp.appId,
+        modules: [EVENTS],
+        request: 'Switch to darker palette.',
+        interactive: 'auto',
+        publish: false,
+      },
+      'del-rev',
+    );
+    await until(env.ledger, env.owner, delRev.id, 'succeeded');
+    const delRevMod = observedPayloads[1].modules[0] as PlanMod;
+    assert.deepEqual(
+      [delRevMod.mayRequestWrite, delRevMod.mayRequestDelete, delRevMod.paths[0].operations],
+      [false, true, ['read', 'delete']],
+    );
+    assert.deepEqual(
+      (env.ledger.get(env.owner, delRev.id).result as { app: PersonalApp }).app.manifest.bindings[0].permissions,
+      ['read', 'delete'],
+    );
+
+    // (b) Seed multi-module app: read-only parent ACCOUNTS + write-only child HOLDINGS + delete-only EVENTS.
+    const seededAppId = 'app-perm-rev-123456';
+    const seededApp: PersonalApp = {
+      schemaVersion: 1,
+      appId: seededAppId,
+      name: 'Portfolio Cleaner',
+      description: 'Read accounts, update holdings, delete stale events.',
+      status: 'preview',
+      createdAt: '2026-12-18T00:00:00.000Z',
+      updatedAt: '2026-12-18T00:00:00.000Z',
+      manifest: {
+        schemaVersion: 1,
+        appId: seededAppId,
+        name: 'Portfolio Cleaner',
+        description: 'Read accounts, update holdings, delete stale events.',
+        runtimeVersion: 1,
+        bindings: [
+          { module: ACCOUNTS, fingerprint: 'seed-acc', paths: ['account'], permissions: ['read'] },
+          { module: HOLDINGS, fingerprint: 'seed-hold', paths: ['account/position'], permissions: ['read', 'write'] },
+          { module: EVENTS, fingerprint: 'seed-ev', paths: ['event'], permissions: ['read', 'delete'] },
+        ],
+        dataSources: [],
+      },
+    };
+    const seed = (opId: string) =>
+      workspace.capture.upsertModule(
+        env.owner,
+        APPS_PROTOCOL_URI,
+        'app',
+        seededAppId,
+        seededApp as unknown as Record<string, unknown>,
+        opId,
+      );
+
+    await seed('seed-perm-keep');
+    const keepJob = workspace.submit(
+      env.owner,
+      'apps.build',
+      {
+        appId: seededAppId,
+        modules: [ACCOUNTS, HOLDINGS, EVENTS],
+        revisionAccess: 'keep',
+        request: 'Refresh typography.',
+        interactive: 'auto',
+        publish: false,
+      },
+      'keep-parent-ro',
+    );
+    await until(env.ledger, env.owner, keepJob.id, 'succeeded');
+    const keepMods = observedPayloads[2].modules as PlanMod[];
+    const findMod = (list: PlanMod[], uri: string) => list.find(m => m.module === uri);
+    assert.equal(findMod(keepMods, ACCOUNTS)?.mayRequestWrite, false);
+    assert.equal(effectiveDelete(findMod(keepMods, ACCOUNTS)), false);
+    assert.equal(findMod(keepMods, HOLDINGS)?.mayRequestWrite, true);
+    assert.equal(effectiveDelete(findMod(keepMods, HOLDINGS)), false);
+    assert.equal(findMod(keepMods, HOLDINGS)?.paths[0].operations.includes('delete'), false);
+    assert.equal(findMod(keepMods, EVENTS)?.mayRequestWrite, false);
+    assert.equal(effectiveDelete(findMod(keepMods, EVENTS)), true);
+
+    // (c) Legacy caller omitting revisionAccess with writeModules: [HOLDINGS, PLACES] preserves HOLDINGS write-only and allows write+delete on PLACES.
+    await seed('reseed-perm-legacy');
+    const legacyJob = workspace.submit(
+      env.owner,
+      'apps.build',
+      {
+        appId: seededAppId,
+        modules: [ACCOUNTS, HOLDINGS, EVENTS, PLACES],
+        writeModules: [HOLDINGS, PLACES],
+        request: 'Add places.',
+        interactive: 'auto',
+        publish: false,
+      },
+      'legacy-write-modules',
+    );
+    await until(env.ledger, env.owner, legacyJob.id, 'succeeded');
+    const legacyMods = observedPayloads[3].modules as PlanMod[];
+    assert.equal(findMod(legacyMods, HOLDINGS)?.mayRequestWrite, true);
+    assert.equal(effectiveDelete(findMod(legacyMods, HOLDINGS)), false);
+    assert.equal(findMod(legacyMods, HOLDINGS)?.paths[0].operations.includes('delete'), false);
+    assert.equal(findMod(legacyMods, PLACES)?.mayRequestWrite, true);
+    assert.equal(effectiveDelete(findMod(legacyMods, PLACES)), true);
   } finally {
     await env.cleanup();
   }

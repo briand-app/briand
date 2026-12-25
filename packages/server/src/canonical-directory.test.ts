@@ -4,6 +4,7 @@ import { join } from 'node:path';
 import { PROTOCOL_CATALOG } from '@briand/shared/protocol-catalog';
 import {
   captureDescriptors,
+  findModule,
   isPlatformModule,
   matchesModuleSearch,
   moduleAgentGuidance,
@@ -12,11 +13,13 @@ import {
   moduleFingerprintSource,
   moduleKeywords,
   moduleTitle,
+  PREFERENCES_PROTOCOL_URI,
   rankModules,
   sanitizeModuleMetadata,
   stripModuleAgentGuidance,
 } from '@briand/shared/module-directory';
 import { protocolPaths, type ProtocolBundle } from '@briand/shared/record-schema';
+import { createTypedProtocol } from '@briand/shared/typed-module';
 import { ALL_SERVER_DIRECTORY_BUNDLES, typedProtocol } from './protocols.js';
 import { BrowserProtocolService, browserTypedProtocol } from '@briand/web/browser-protocols';
 import { secondaryApprovals } from '@briand/web/wallet-approval';
@@ -373,5 +376,43 @@ test('module metadata helpers sanitize untrusted inputs, wire detail guidance wi
       structure: {},
     }).metadata,
     undefined,
+  );
+});
+
+test('findModule/matchesModuleSearch resolve extraBundles and createTypedProtocol rejects circular uses while allowing diamond DAGs', () => {
+  const mkBundle = (id: string, uses?: Record<string, string>, keywords?: string[]): ProtocolBundle => {
+    const s = `https://ex.test/${id}`;
+    const def: any = {
+      module: `https://ex.test/m/${id}`,
+      published: false,
+      types: { item: { schema: s, dataFormats: ['application/json'] } },
+      structure: { item: {} },
+      ...(uses ? { uses } : {}),
+    };
+    const schemas = { [s]: { type: 'object', properties: { name: { type: 'string' } } } };
+    const b: any = { id, label: id, description: '', source: 'imported', definition: def, schemas };
+    return keywords ? { ...b, capture: { keywords } } : b;
+  };
+
+  const exp = findModule('expenses')!;
+  const imp = mkBundle('imported_cellar', undefined, ['bordeaux', 'pinot noir']);
+  assert.ok(PREFERENCES_PROTOCOL_URI.includes('preferences') && exp === findModule(exp.bundle.definition.module));
+  assert.equal(findModule('imported_cellar', [imp])?.bundle.id, 'imported_cellar');
+  const mod = { protocol: imp.definition.module, label: imp.label };
+  assert.ok(
+    matchesModuleSearch({ ...mod, capture: imp.capture }, 'pinot') && matchesModuleSearch(mod, 'bordeaux', [imp]),
+  );
+  assert.ok(matchesModuleSearch({ ...mod, keywords: ['vintage'] }, 'vintage'));
+
+  const [a, b] = [mkBundle('ca', { b: 'https://ex.test/m/cb' }), mkBundle('cb', { a: 'https://ex.test/m/ca' })];
+  for (const strictDependencies of [false, true]) {
+    assert.throws(() => createTypedProtocol(a, { extraBundles: [a, b], strictDependencies }), /Circular/i);
+  }
+  const leaf = mkBundle('leaf');
+  const [l, r] = [mkBundle('l', { x: leaf.definition.module }), mkBundle('r', { x: leaf.definition.module })];
+  const top = mkBundle('top', { l: l.definition.module, r: r.definition.module });
+  assert.equal(
+    createTypedProtocol(top, { extraBundles: [leaf, l, r, top], strictDependencies: true }).definition.module,
+    top.definition.module,
   );
 });

@@ -1,13 +1,19 @@
 import test from 'node:test';
 import assert from 'node:assert/strict';
 import { execFile } from 'node:child_process';
+import { EventEmitter } from 'node:events';
 import { existsSync } from 'node:fs';
 import { mkdir, mkdtemp, rm, writeFile } from 'node:fs/promises';
 import { tmpdir } from 'node:os';
 import { join, resolve } from 'node:path';
 import { fileURLToPath } from 'node:url';
 import { promisify } from 'node:util';
+import { CloudCoordinator } from './cloud-coordinator.js';
+import { EntitlementLedger } from './entitlement-ledger.js';
+import { FleetLedger } from './fleet-ledger.js';
 import type { InferenceProvider, InferenceRequest, InferenceResult } from './inference.js';
+import { parseCookieHeader, readRawBody } from './internal-http.js';
+import { readBoundedBody, readBoundedJson } from './openrouter-http.js';
 import { generateResult, inferenceResult } from './test-support/background-workspace-harness.js';
 import { createTestAppServer } from './test-support/http-test-harness.js';
 import { UsageLedger } from './usage-ledger.js';
@@ -477,4 +483,78 @@ test('createErrorHandler redacts unhandled 500s in production while preserving e
   assert.deepEqual(run(new TurnError(500, 'Explicit turn.')), [500, { error: 'Explicit turn.' }]);
   assert.deepEqual(run(expHttp), [500, { error: 'Explicit Http.', code: 'EX_CODE' }]);
   assert.deepEqual(run(new TurnError(400, 'Invalid input.')), [400, { error: 'Invalid input.' }]);
+});
+
+test('injected adminRouter enforces CORS isolation and case-sensitive routing in production', async () => {
+  const { Router } = await import('express');
+  const entitlementLedger = new EntitlementLedger({ path: ':memory:', defaultEnforced: false });
+  const fleetLedger = new FleetLedger({ path: ':memory:' });
+  const usageLedger = new UsageLedger({ path: ':memory:' });
+  const coordinator = new CloudCoordinator({ fleetLedger, beforeMachineWake: () => {} });
+  const adminRouter = Router();
+  adminRouter.get('/overview', (_req, res) => res.json({ ok: true }));
+
+  const started = await createTestAppServer({
+    origin: 'https://briand.app,https://briand.pages.dev',
+    audience: ['https://briand.app', 'https://briand.pages.dev'],
+    publicIssuerUrl: 'https://api.briand.app',
+    oauthMasterKey: 'wave1-hardening-test-secret-key-32b',
+    production: true,
+    secure: false,
+    coordinator,
+    usageLedger,
+    entitlementLedger,
+    adminRouter,
+    adminOrigins: ['https://admin.example.test'],
+  });
+  try {
+    for (const path of ['/api/admin/overview', '/API/admin/overview']) {
+      for (const badOrigin of ['https://preview-abc.briand.pages.dev', 'https://briand.app', 'https://evil.example']) {
+        const res = await fetch(`${started.baseUrl}${path}`, { headers: { Origin: badOrigin } });
+        assert.equal(res.status, 403, `${path} with ${badOrigin} must be 403`);
+      }
+    }
+    const okRes = await fetch(`${started.baseUrl}/api/admin/overview`, {
+      headers: { Origin: 'https://admin.example.test' },
+    });
+    assert.equal(okRes.status, 200);
+
+    const upperRes = await fetch(`${started.baseUrl}/API/admin/overview`);
+    assert.equal(upperRes.status, 404);
+    assert.equal(upperRes.headers.get('access-control-allow-origin'), null);
+  } finally {
+    await started.close();
+    await coordinator.close();
+    fleetLedger.close();
+    usageLedger.close();
+    entitlementLedger.close();
+  }
+});
+
+test('internal HTTP cookie/body helpers and bounded OpenRouter readers enforce prototype, abort, and size limits', async () => {
+  const ck = 'a=1; b=hello%20world; a=2; bad=%E0%A4%A; __proto__=evil; constructor=evil; prototype=evil';
+  assert.deepEqual(parseCookieHeader(undefined), {});
+  assert.deepEqual(parseCookieHeader(ck), { a: '1', b: 'hello world', bad: '%E0%A4%A' });
+  assert.equal(({} as { polluted?: boolean }).polluted, undefined);
+
+  const emit = (evs: string[]) => {
+    const req: any = new EventEmitter();
+    const pr = readRawBody(req, 1024);
+    req.emit('data', Buffer.from('hello'));
+    for (const e of evs) req.emit(e);
+    return pr;
+  };
+  await assert.rejects(emit(['aborted']), /aborted/i);
+  await assert.rejects(emit(['close']), /closed/i);
+  assert.equal(Buffer.from(await emit(['end', 'close'])).toString('utf8'), 'hello');
+
+  const lim = { maxBytes: 64 };
+  const ac = new AbortController();
+  ac.abort(new Error('cancelled'));
+  assert.equal(await readBoundedBody(new Response('hi'), lim), 'hi');
+  assert.equal(await readBoundedBody(new Response('u'), undefined, lim), 'u');
+  assert.deepEqual(await readBoundedJson(Response.json({ ok: true }), lim), { ok: true });
+  assert.deepEqual(await readBoundedJson(Response.json({ n: 7 }), undefined, lim), { n: 7 });
+  await assert.rejects(readBoundedBody(new Response('x'), ac.signal, lim), /cancelled/);
+  await assert.rejects(readBoundedBody(new Response('1234567890'), { maxBytes: 4 }), /exceeded size limit/i);
 });

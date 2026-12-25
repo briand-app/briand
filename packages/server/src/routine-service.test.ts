@@ -4,6 +4,7 @@ import { tmpdir } from 'node:os';
 import { join } from 'node:path';
 import test from 'node:test';
 import { BRIAND_PROTOCOL_URI } from '@briand/shared/briand-protocol';
+import { computeNextRoutineRunMs } from '@briand/shared/routines';
 import { BackgroundJobLedger } from './background-jobs.js';
 import { BackgroundJobRunner, JobExecutionError } from './background-job-runner.js';
 import type { BackgroundWorkspace } from './background-workspace.js';
@@ -457,6 +458,15 @@ test('P2 regressions: custom modules + leak filtering and weekly schedule anchor
       anchorMs: aMs,
     });
     assert.equal(new Date(edited).toISOString(), '2026-03-16T13:00:00.000Z');
+
+    for (const [timeZone, hourLocal, nowIso, expIso] of [
+      ['America/New_York', 2, '2026-03-08T06:30:00.000Z', '2026-03-08T07:00:00.000Z'],
+      ['Europe/London', 1, '2026-03-29T00:30:00.000Z', '2026-03-29T01:00:00.000Z'],
+      ['Australia/Sydney', 2, '2026-10-03T15:30:00.000Z', '2026-10-03T16:00:00.000Z'],
+    ] as const) {
+      const ms = computeNextRoutineRunMs({ cadence: 'daily', hourLocal, timeZone, nowMs: Date.parse(nowIso) });
+      assert.equal(new Date(ms).toISOString(), expIso, timeZone);
+    }
   } finally {
     jobs.close();
     rmSync(dir, { recursive: true, force: true });
