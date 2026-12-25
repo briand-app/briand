@@ -109,7 +109,6 @@ export interface BuildRuntimeContext {
   allowedDeletes: Set<string>;
   loadPreviousSource: () => Promise<{ tsx: string; css: string } | undefined>;
   persistCheckpoint: (stage: string) => void;
-  step: (stage: string) => void;
   note: (outcome: string, detail?: Record<string, unknown>) => void;
   remainingLlmBudgetMs: (reserveMs: number) => number;
   drainSteerings: (stage?: string) => string[];

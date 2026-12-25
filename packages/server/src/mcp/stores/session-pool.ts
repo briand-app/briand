@@ -168,10 +168,6 @@ export class DelegatedDwnSessionPool {
       .catch(() => {});
   }
 
-  retainHandle(handle: CachedDelegateHandle): void {
-    handle.inUse += 1;
-  }
-
   releaseHandle(handle: CachedDelegateHandle): void {
     handle.inUse = Math.max(0, handle.inUse - 1);
     if (handle.evicted && handle.inUse === 0) {

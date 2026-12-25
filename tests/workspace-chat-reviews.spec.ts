@@ -405,7 +405,7 @@ test('a secondary wallet approval explains itself and works in this browser and 
         localStorage.removeItem('enbox:connect:sessionChoices');
         localStorage.setItem(
           'enbox:connect:lastChoice',
-          JSON.stringify({ method: via, walletUrl: 'https://enbox-wallet.pages.dev' }),
+          JSON.stringify({ method: via, walletUrl: 'https://wallet.enbox.id' }),
         );
         const { requestWalletApproval } = await import('/src/wallet/WalletApprovalDialog.tsx' as string);
         const result = {
@@ -418,7 +418,7 @@ test('a secondary wallet approval explains itself and works in this browser and 
           {
             appName: 'Briand',
             appIcon: '/favicon.svg',
-            walletUrl: 'https://enbox-wallet.pages.dev',
+            walletUrl: 'https://wallet.enbox.id',
             relayWalletPath: '/connect/app',
             permissionRequests: [
               {
@@ -448,7 +448,7 @@ test('a secondary wallet approval explains itself and works in this browser and 
             runRelay: async (options: any) => {
               w.relayOptions = options;
               options.onWalletUriReady({
-                walletUri: 'https://enbox-wallet.pages.dev/connect/app#request_uri=test',
+                walletUri: 'https://wallet.enbox.id/connect/app#request_uri=test',
                 requestUri: 'test',
                 expiresIn: 600,
               });
@@ -498,7 +498,7 @@ test('a secondary wallet approval explains itself and works in this browser and 
       const o = (window as any).popupOptions;
       return [o.requestType, o.expectedProviderDid, o.delegatePortableDid.uri, o.walletUrl];
     }),
-  ).toEqual(['refresh', 'did:dht:owner', 'did:jwk:delegate', 'https://enbox-wallet.pages.dev']);
+  ).toEqual(['refresh', 'did:dht:owner', 'did:jwk:delegate', 'https://wallet.enbox.id']);
   await page.evaluate(() => (window as any).finishPopup());
   await expect(dialog.getByText('Done. Briand can now use Stock Watchlists.')).toBeVisible();
   expect(await page.evaluate(() => (window as any).outcome)).toEqual({ connected: 'did:dht:owner' });
@@ -508,7 +508,7 @@ test('a secondary wallet approval explains itself and works in this browser and 
       delegateDid: 'did:jwk:delegate',
       providerDid: 'did:dht:owner',
       method: 'browser',
-      walletUrl: 'https://enbox-wallet.pages.dev',
+      walletUrl: 'https://wallet.enbox.id',
     },
   ]);
 
@@ -536,9 +536,7 @@ test('a secondary wallet approval explains itself and works in this browser and 
   await expect(dialog.getByRole('list', { name: 'Verification symbols' })).toContainText('Guitar');
   await page.evaluate(() => (window as any).approve());
   await expect(dialog.getByText('Done. Briand can now use Stock Watchlists.')).toBeVisible();
-  expect(await page.evaluate(() => (window as any).relayOptions.walletUri)).toBe(
-    'https://enbox-wallet.pages.dev/connect/app',
-  );
+  expect(await page.evaluate(() => (window as any).relayOptions.walletUri)).toBe('https://wallet.enbox.id/connect/app');
   await expect(dialog).toBeHidden();
 
   // "Not now" cancels the way the SDK's modal does, so the waiting job can be declined.

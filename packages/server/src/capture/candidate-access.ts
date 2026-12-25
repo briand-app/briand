@@ -3,9 +3,9 @@ import { moduleParentSetup, moduleTitle, type DirectoryModule } from '@briand/sh
 import { appPathParent } from '@briand/shared/personal-apps';
 import { canonicalJson, validRecordParent } from '@briand/shared/record-schema';
 import type { CaptureCandidate, CapturePolicy, CaptureReview } from '@briand/shared/workspace-protocol';
-import { JobExecutionError, JobWaitError } from '../background-job-runner.js';
+import { JobExecutionError } from '../background-job-runner.js';
 import { completeDateTimes } from '../record-repair.js';
-import { ancestorChain, resolveParentChain } from './links.js';
+import { checkAncestorPermissions, resolveParentChain } from './links.js';
 import { evaluateCandidateReviewPolicy, requiredFileAccess } from './policy-helpers.js';
 import { stageReviewProposal } from './reviews-receipts.js';
 import {
@@ -339,17 +339,20 @@ export async function checkAccessAndPlacement(
     !candidate.parentContextId && !candidate.parentCandidateId ? appPathParent(item.bundle, candidate.path) : undefined;
   if (req.missing) {
     if (resolvedParent) {
-      for (const mod of [...new Set(ancestorChain(item.bundle, candidate.path, exec.directory).map(s => s.module))]) {
-        let modMissing = false;
-        try {
-          exec.host.options.checkRequester?.(exec.context, mod, mod === candidate.module ? 'write' : 'read');
-        } catch (err) {
-          if (err instanceof JobWaitError && err.status === 'waiting_permission') modMissing = true;
-          else throw err;
-        }
-        if (modMissing || !access.modules?.includes(mod)) {
-          exec.addPermissionWait(mod, mod === candidate.module ? 'write' : 'read', req.connectorName);
-        }
+      const ancestors = checkAncestorPermissions(
+        exec.host,
+        item.bundle,
+        candidate.path,
+        exec.directory,
+        access.modules,
+        exec.context,
+      );
+      for (const mod of ancestors.missingModules) {
+        exec.addPermissionWait(
+          mod,
+          mod === candidate.module ? 'write' : 'read',
+          req.connectorName ?? ancestors.connectorName,
+        );
       }
     }
     exec.addPermissionWait(candidate.module, 'write', req.connectorName);

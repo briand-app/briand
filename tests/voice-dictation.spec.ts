@@ -1,15 +1,16 @@
 import { test, expect, type Page } from '@playwright/test';
+import { openNavigation } from './background-api-mock';
 import { setupVoiceFixture } from './voice-mock';
+import { markdownToSpeechText, splitSpeechChunks } from '../apps/web/src/voice-speech';
 
 function setupDictation(page: Page, options: Parameters<typeof setupVoiceFixture>[1] = {}) {
   return setupVoiceFixture(page, {
-    decodeAudio: false,
     speaking: options.emitVoice ?? true,
     ...options,
   });
 }
 
-test('ChatGPT-style voice dictation records with live waveform, inserts into composer, and sends normally', async ({
+test('ChatGPT-style voice dictation records with live waveform, sends raw WebM audio, inserts into composer, and sends normally', async ({
   page,
 }) => {
   const mock = await setupDictation(page);
@@ -40,7 +41,7 @@ test('ChatGPT-style voice dictation records with live waveform, inserts into com
 
   const transcribeReq = mock.requests.find(r => r.path === '/api/inference/transcribe' && r.method === 'POST');
   expect(transcribeReq).toBeDefined();
-  expect(transcribeReq!.body.format).toBe('wav');
+  expect(transcribeReq!.body.format).toBe('webm');
   expect(typeof transcribeReq!.body.audio).toBe('string');
   expect(transcribeReq!.body.audio.length).toBeGreaterThan(100);
 
@@ -118,4 +119,72 @@ test('hands-free dictation transcribes once on pause and auto-submits cleanly', 
 
   await expect(page.locator('.message-assistant')).toContainText('sunny and 78 degrees in Miami', { timeout: 6000 });
   expect(requests.filter(r => r.path === '/api/inference/transcribe')).toHaveLength(1);
+});
+
+test('Read Aloud cleans markdown, streams TTS via /api/inference/speak, and respects Settings voice choice', async ({
+  page,
+}) => {
+  const mock = await setupDictation(page, {
+    ttsReady: true,
+    playbackMs: 600,
+    answer: 'You have a **design sync** at 10 AM and [lunch notes](https://example.com/lunch).',
+  });
+  await page.goto('/');
+
+  await page.getByRole('textbox', { name: 'Message Briand' }).fill('Check my schedule');
+  await page.getByRole('button', { name: 'Send message', exact: true }).click();
+  await expect(page.locator('.message-assistant')).toContainText('design sync');
+
+  const readBtn = page.getByRole('button', { name: 'Read aloud', exact: true });
+  await expect(readBtn).toBeVisible();
+  await readBtn.click();
+
+  const stopBtn = page.getByRole('button', { name: 'Stop reading aloud', exact: true });
+  await expect(stopBtn).toContainText('Stop');
+  await expect(page.locator('.message-assistant.is-reading')).toHaveCount(1);
+  await expect
+    .poll(() => mock.requests.filter(r => r.path === '/api/inference/speak').length)
+    .toBeGreaterThanOrEqual(1);
+  const speakReq = mock.requests.find(r => r.path === '/api/inference/speak');
+  expect(speakReq!.body.voice).toBe('en_paul_neutral');
+  expect(speakReq!.body.text).toContain('design sync');
+  expect(speakReq!.body.text).toContain('lunch notes');
+  expect(speakReq!.body.text).not.toContain('**');
+  expect(speakReq!.body.text).not.toContain('https://');
+
+  await stopBtn.click();
+  await expect(page.getByRole('button', { name: 'Read aloud', exact: true })).toBeVisible();
+  expect(await page.evaluate(() => (window as any).__voiceMock.stoppedPlaybackCount)).toBeGreaterThanOrEqual(1);
+
+  await openNavigation(page);
+  await page.getByRole('button', { name: 'Settings and identity' }).click();
+  const voiceSelect = page.getByLabel('Briand voice');
+  await expect(voiceSelect).toBeVisible();
+  await voiceSelect.selectOption('gb_jane_neutral');
+  await page.getByRole('button', { name: 'Preview', exact: true }).click();
+  await expect
+    .poll(() => mock.requests.filter(r => r.path === '/api/inference/speak').length)
+    .toBeGreaterThanOrEqual(2);
+  expect(mock.requests.filter(r => r.path === '/api/inference/speak').at(-1)!.body.voice).toBe('gb_jane_neutral');
+});
+
+test('hides Read Aloud when ttsReady is false', async ({ page }) => {
+  await setupDictation(page, { speechReady: true, ttsReady: false });
+  await page.goto('/');
+
+  await expect(page.getByRole('button', { name: 'Dictate message', exact: true })).toBeVisible();
+  await page.getByRole('textbox', { name: 'Message Briand' }).fill('Hello');
+  await page.getByRole('button', { name: 'Send message', exact: true }).click();
+  await expect(page.locator('.message-assistant')).toContainText('afternoon tasks');
+  await expect(page.getByRole('button', { name: 'Read aloud', exact: true })).toHaveCount(0);
+});
+
+test('markdownToSpeechText and splitSpeechChunks clean markdown and bound chunk sizes', () => {
+  expect(markdownToSpeechText('Check `my_var_name` and foo_bar_baz with _italics_ and a<br/>b')).toBe(
+    'Check my_var_name and foo_bar_baz with italics and a b',
+  );
+  expect(markdownToSpeechText('```ts\nconst x = 1;\n```')).toBe('I put the code in the chat for you.');
+
+  const split = splitSpeechChunks('First sentence here. Second sentence follows. Third sentence ends it.', 45);
+  expect(split.every(c => c.length <= 45)).toBe(true);
 });

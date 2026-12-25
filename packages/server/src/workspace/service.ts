@@ -23,6 +23,7 @@ import type { CloudCoordinator } from '../cloud-coordinator.js';
 import { MemoryDreamService } from '../dream/index.js';
 import type { InferenceProvider } from '../inference.js';
 import { BackgroundJobError } from '../jobs/index.js';
+import { validateSteeringText, validateTurnPlanDecision } from '../jobs/decisions.js';
 import { OpaqueCursorStore } from '../mcp/record-cursor.js';
 import type { MemorySemanticIndex } from '../memory-embeddings.js';
 import { MicroAppService, validateAppBuild, validateAppPublish } from '../microapps/index.js';
@@ -319,10 +320,6 @@ export class BackgroundWorkspace {
     return workspaceSessions.authorizeWorkspaceJob(this, owner, id, modules, access, moduleAccess);
   }
 
-  notifyDirectoryChanged(owner: string): void {
-    this.listingChanges.emit(owner, 'directory');
-  }
-
   async setPolicy(owner: string, module: string, mode: CapturePolicy['mode'], requestId: string) {
     return this.capture.setPolicy(owner, module, mode, requestId);
   }
@@ -332,10 +329,7 @@ export class BackgroundWorkspace {
   }
 
   async steerJob(owner: string, jobId: string, text: string) {
-    const trimmed = typeof text === 'string' ? text.trim() : '';
-    if (!trimmed || trimmed.length > 1500) {
-      throw new BackgroundJobError('Steering notes must be between 1 and 1,500 characters.', 'INVALID_STEERING', 400);
-    }
+    const trimmed = validateSteeringText(text);
     if (this.safety) {
       const verdict = await this.safety.check({
         stage: 'input',
@@ -358,48 +352,21 @@ export class BackgroundWorkspace {
     jobId: string,
     decision: { action: 'approve' | 'skip'; steps?: TurnPlanStep[]; userNote?: string },
   ) {
-    if (!isRecord(decision) || (decision.action !== 'approve' && decision.action !== 'skip')) {
-      throw new BackgroundJobError('Choose whether to approve or skip this plan.', 'INVALID_PLAN', 400);
-    }
-    if (decision.userNote !== undefined && typeof decision.userNote !== 'string') {
-      throw new BackgroundJobError('Plan note must be text.', 'INVALID_PLAN', 400);
-    }
-    let validatedSteps: Array<{ title: string; detail?: string; enabled: boolean }> | undefined;
-    if (decision.steps !== undefined) {
-      if (!Array.isArray(decision.steps) || decision.steps.length < 1 || decision.steps.length > 8) {
-        throw new BackgroundJobError('Provide between 1 and 8 plan steps.', 'INVALID_PLAN', 400);
-      }
-      validatedSteps = decision.steps.map(step => {
-        if (
-          !isRecord(step) ||
-          typeof step.title !== 'string' ||
-          (step.detail !== undefined && typeof step.detail !== 'string') ||
-          typeof step.enabled !== 'boolean'
-        ) {
-          throw new BackgroundJobError('Invalid plan step.', 'INVALID_PLAN', 400);
-        }
-        return {
-          title: step.title,
-          ...(step.detail ? { detail: step.detail } : {}),
-          enabled: step.enabled,
-        };
-      });
-    }
-    const cleanNote = typeof decision.userNote === 'string' ? decision.userNote.trim() : '';
-    if (this.safety && decision.action === 'approve' && (validatedSteps?.length || cleanNote)) {
+    const validated = validateTurnPlanDecision(decision);
+    if (this.safety && validated.action === 'approve' && (validated.steps?.length || validated.userNote)) {
       const verdict = await this.safety.check({
         stage: 'input',
         intent: 'Owner-edited execution plan preview for a compound assistant request.',
         content: {
-          steps: validatedSteps ?? [],
-          ...(cleanNote ? { userNote: cleanNote } : {}),
+          steps: validated.steps ?? [],
+          ...(validated.userNote ? { userNote: validated.userNote } : {}),
         },
       });
       if (!verdict.allowed) {
         throw new BackgroundJobError('That plan update could not pass safety checks.', 'PLAN_POLICY_BLOCKED', 422);
       }
     }
-    const job = this.coordinator.jobs.decidePlan(owner, jobId, decision);
+    const job = this.coordinator.jobs.decidePlan(owner, jobId, validated);
     this.coordinator.jobRunner.tick();
     return job;
   }

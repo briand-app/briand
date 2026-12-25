@@ -45,12 +45,13 @@ export function encodeSearchRecordId(
 }
 
 export function encodeSearchSessionId(conversationId: string, messageId?: string, matchOffset?: number): string {
-  if (!messageId && matchOffset === undefined) {
-    return `sess:${encodeURIComponent(conversationId)}`;
-  }
   const payload =
-    matchOffset !== undefined ? [conversationId, messageId ?? '', matchOffset] : [conversationId, messageId ?? ''];
-  return `sess:v2:${Buffer.from(JSON.stringify(payload), 'utf8').toString('base64url')}`;
+    matchOffset !== undefined
+      ? [conversationId, messageId ?? '', matchOffset]
+      : messageId
+        ? [conversationId, messageId]
+        : [conversationId];
+  return `sess:${Buffer.from(JSON.stringify(payload), 'utf8').toString('base64url')}`;
 }
 
 export function parseSearchItemId(rawId: string): ParsedSearchItemId | undefined {
@@ -66,10 +67,10 @@ export function parseSearchItemId(rawId: string): ParsedSearchItemId | undefined
       return undefined;
     }
   }
-  if (trimmed.startsWith('sess:v2:')) {
+  if (trimmed.startsWith('sess:')) {
     try {
-      const decoded = JSON.parse(Buffer.from(trimmed.slice(8), 'base64url').toString('utf8'));
-      if (!Array.isArray(decoded) || (decoded.length !== 2 && decoded.length !== 3)) return undefined;
+      const decoded = JSON.parse(Buffer.from(trimmed.slice(5), 'base64url').toString('utf8'));
+      if (!Array.isArray(decoded) || decoded.length < 1 || decoded.length > 3) return undefined;
       const [conversationId, messageId, matchOffset] = decoded;
       if (typeof conversationId !== 'string' || !conversationId.trim() || conversationId.length > 256) return undefined;
       if (messageId !== undefined && messageId !== '' && (typeof messageId !== 'string' || messageId.length > 256)) {
@@ -82,15 +83,6 @@ export function parseSearchItemId(rawId: string): ParsedSearchItemId | undefined
         ...(typeof messageId === 'string' && messageId.trim() ? { messageId: messageId.trim() } : {}),
         ...(matchOffset !== undefined ? { matchOffset } : {}),
       };
-    } catch {
-      return undefined;
-    }
-  }
-  if (trimmed.startsWith('sess:')) {
-    try {
-      const conversationId = decodeURIComponent(trimmed.slice(5)).trim();
-      if (!conversationId || conversationId.length > 256) return undefined;
-      return { type: 'session', conversationId };
     } catch {
       return undefined;
     }

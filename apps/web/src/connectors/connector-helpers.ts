@@ -8,7 +8,6 @@ export { copyTextToClipboard, formatProtocolLabel };
 
 export interface ConnectorConnectionBundle {
   mcpUrl: string;
-  baseMcpUrl: string;
   claudeCodeCommand: string;
   codexCommand?: string;
   openCodeCommand?: string;
@@ -30,7 +29,6 @@ export interface QuickConnectPreset {
 export interface ConnectorsApiResponse {
   connectors: ConnectorRegistrationEntry[];
   setup?: ConnectorConnectionBundle;
-  connections?: Record<string, ConnectorConnectionBundle>;
 }
 
 export const QUICK_CONNECT_PRESETS: readonly QuickConnectPreset[] = [

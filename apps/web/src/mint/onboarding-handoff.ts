@@ -34,7 +34,7 @@ function encodeStarterHandoffToken(handoffId: string, apiBase: string): string {
   return `${handoffId}.${toBase64Url(new TextEncoder().encode(normalized))}`;
 }
 
-export function migrateOnboardingTokensToOwner(ownerDid: string, storage?: StorageLike): number {
+function migrateOnboardingTokensToOwner(ownerDid: string, storage?: StorageLike): number {
   if (!ownerDid) return 0;
   const resolved = resolveStorage(storage);
   const state = readOnboardingState(resolved);

@@ -29,7 +29,6 @@ export {
 export {
   confirmMemoryStatus,
   isActiveMemory,
-  isMemoryRecord,
   isTemporallyActive,
   normalizeMemoryRecord,
   normalizeSlotKey,

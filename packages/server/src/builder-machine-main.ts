@@ -24,7 +24,6 @@ export async function startBuilderServer(env: NodeJS.ProcessEnv = process.env, o
   const rootDir = options?.rootDir ?? (await mkdtemp(join(tmpdir(), 'briand-builder-')));
   const store = new MicroAppArtifactStore({
     rootDir: join(rootDir, 'apps'),
-    useBwrap: false,
     capturePreviews: env.ENBOX_CAPTURE_PREVIEWS !== 'false',
     ephemeralArtifacts: true,
   });
@@ -40,7 +39,7 @@ export async function startBuilderServer(env: NodeJS.ProcessEnv = process.env, o
       try {
         const raw = await readRawBody(req, MAX_CODE_SANDBOX_REQ_BYTES);
         const input = JSON.parse(new TextDecoder().decode(raw)) as CodeSandboxInput;
-        const output = await executeCodeLocally(input, { useBwrap: false });
+        const output = await executeCodeLocally(input);
         sendJsonResponse(res, 200, { ok: true, output });
       } catch (error) {
         if (error instanceof WorkerSandboxSecurityError) {

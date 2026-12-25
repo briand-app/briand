@@ -875,8 +875,8 @@ test('Plan 09: delegated, metadata-only & enclave session_search find deep marke
     ownerDid: OWNER_DID,
     connectorEntry: entry,
     store: {
-      listMemories: async () => [],
-      listPurgedDigests: async () => new Set(),
+      listMemoriesWithCoverage: async () => ({ memories: [], complete: true }),
+      listPurgedDigestsWithCoverage: async () => ({ digests: new Set(), complete: true, dataAuthorized: true }),
       querySessionsPage: i => querySessionsPageFromEnbox(enbox, i),
     },
     siteOrigin: 'https://briand.app',
@@ -945,7 +945,10 @@ test('Plan 09: delegated, metadata-only & enclave session_search find deep marke
   const metaMcp = new MemoryMcpServer({
     ownerDid: OWNER_DID,
     connectorEntry: entry,
-    store: { listMemories: async () => [], querySessionsPage: i => querySessionsPageFromEnbox(metaEnbox, i) },
+    store: {
+      listMemoriesWithCoverage: async () => ({ memories: [], complete: true }),
+      querySessionsPage: i => querySessionsPageFromEnbox(metaEnbox, i),
+    },
     siteOrigin: 'https://briand.app',
   });
   const metaHeader = (await metaMcp.callTool('session_search', { query: 'quarterly roadmap' })) as {
@@ -1055,7 +1058,7 @@ test('Plan 09: delegated, metadata-only & enclave session_search find deep marke
   }
 });
 
-test('Unified search & fetch: Unicode token-AND, 9th collection, HTTP _meta, scope filtering, exact memory lookup, revocation 404, and sess:v2: 16k/oversized/ID-less fetch', async () => {
+test('Unified search & fetch: Unicode token-AND, 9th collection, HTTP _meta, scope filtering, exact memory lookup, revocation 404, and sess: 16k/oversized/ID-less fetch', async () => {
   assert.equal(matchesSearchQuery('Tokyo Hotel', ['Tokyo Haneda Hotel Deposit']), true);
   assert.equal(matchesSearchQuery('東京 ホテル', ['東京 羽田 ホテル 予約']), true);
   assert.equal(matchesSearchQuery('café résumé', ['Updated résumé from the café meeting']), true);
@@ -1133,7 +1136,7 @@ test('Unified search & fetch: Unicode token-AND, 9th collection, HTTP _meta, sco
     await srv.close();
   }
 
-  // 2. Scope filtering, absolute citation URLs, exact memory-by-id 404, revoked collection 404, sess:v2: 16k/oversized/ID-less
+  // 2. Scope filtering, absolute citation URLs, exact memory-by-id 404, revoked collection 404, sess: 16k/oversized/ID-less
   const msg16k = `${'a'.repeat(13_500)}NEEDLE_SIXTEEN_K${'b'.repeat(16_000 - 13_500 - 'NEEDLE_SIXTEEN_K'.length)}`;
   assert.equal(msg16k.length, 16_000);
   const sfCtx = await createInMemoryMcpTestContext({
@@ -1238,13 +1241,13 @@ test('Unified search & fetch: Unicode token-AND, 9th collection, HTTP _meta, sco
     sfCtx.grants!.revokeConnectorModule(sfCtx.ownerDid, sfCtx.entry.entryId, BILLS_URI);
     await assert.rejects(() => callAs('fetch', { id: recHit.id }, ['memory:read', 'module:read']), is404);
 
-    // sess:v2: exact 16,000-char fetch + >16,000 centered excerpt + legacy ID-less idx:0 fallback
+    // sess: exact 16,000-char fetch + >16,000 centered excerpt + legacy ID-less idx:0 fallback
     const sessScopes = ['session:read'];
     const s16 = (await callAs('search', { query: 'NEEDLE_SIXTEEN_K' }, sessScopes)) as {
       results: Array<{ id: string; url: string }>;
     };
     assert.equal(s16.results.length, 1);
-    assert.ok(s16.results[0]!.id.startsWith('sess:v2:') && /message=msg-01/.test(s16.results[0]!.url));
+    assert.ok(s16.results[0]!.id.startsWith('sess:') && /message=msg-01/.test(s16.results[0]!.url));
     const f16 = (await callAs('fetch', { id: s16.results[0]!.id }, sessScopes)) as { text: string; url: string };
     assert.equal(f16.url, s16.results[0]!.url);
     assert.ok(f16.text.includes(msg16k));
@@ -1302,7 +1305,7 @@ test('Unified search & fetch: Unicode token-AND, 9th collection, HTTP _meta, sco
     const s = (await syncCtx.mcp.callTool('search', { query: 'ZEPPELIN_NEEDLE_ONE' })) as {
       results: Array<{ id: string; url: string }>;
     };
-    assert.ok(s.results[0]!.id.startsWith('sess:v2:'));
+    assert.ok(s.results[0]!.id.startsWith('sess:'));
     assert.doesNotMatch(s.results[0]!.url, /[?&]message=/);
     const f = (await syncCtx.mcp.callTool('fetch', { id: s.results[0]!.id })) as {
       text: string;

@@ -1,5 +1,5 @@
 import type { ConnectAuthenticationResolver } from '@enbox/connect';
-import { createDidDhtMethod, DidDht, DidJwk, UniversalResolver, type DidDhtNetworkConfig } from '@enbox/dids';
+import type { DidDhtNetworkConfig } from '@enbox/dids';
 import type {
   AccountDwnNodeStatus,
   AccountOverviewResponse,
@@ -7,7 +7,7 @@ import type {
   AccountWorkspaceSummary,
 } from '@briand/shared/account-overview';
 import type { CloudCoordinator } from './cloud-coordinator.js';
-import { DEFAULT_DWN_ENDPOINTS, resolveOwnerDwnEndpoints } from './dwn-endpoints.js';
+import { createServerDidResolver, DEFAULT_DWN_ENDPOINTS, resolveOwnerDwnEndpoints } from './dwn-endpoints.js';
 import {
   defaultDnsLookupAll,
   pinnedHttpsRequest,
@@ -281,7 +281,6 @@ export async function buildAccountOverview(options: BuildAccountOverviewOptions)
     provider: options.provider ?? 'local',
     status: !m ? 'not_provisioned' : m.status === 'running' ? 'running' : 'suspended',
     region: m?.region ?? null,
-    tier: m?.tier ?? null,
     vcpus: m ? WORKER_MACHINE_SPEC.cpus : null,
     memoryMb: m ? WORKER_MACHINE_SPEC.memoryMb : null,
     volumeGb: m ? WORKER_MACHINE_SPEC.volumeGb : null,
@@ -291,11 +290,7 @@ export async function buildAccountOverview(options: BuildAccountOverviewOptions)
     updatedAt: m?.updatedAt ?? null,
   };
 
-  const resolver =
-    options.didResolver ??
-    new UniversalResolver({
-      didResolvers: [options.didDhtNetwork ? createDidDhtMethod(options.didDhtNetwork) : DidDht, DidJwk],
-    });
+  const resolver = createServerDidResolver(options);
   const allowLoopback = !(options.production ?? false);
 
   let endpoints: string[] = [];

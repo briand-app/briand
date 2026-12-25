@@ -96,10 +96,6 @@ export class DelegatedConnectorMcpStore implements MemoryMcpDataStore {
     return { memories: res.memories ?? [], complete: res.memoriesComplete !== false };
   }
 
-  async listMemories(): Promise<MemoryRecord[]> {
-    return (await this.listMemoriesWithCoverage()).memories;
-  }
-
   async readProfile(): Promise<McpConnectedProfile | undefined> {
     const live = await this.resolveEnclaveDelegate();
     if (!live.entry.allowedProtocols.includes(PROFILE_PROTOCOL_URI)) return undefined;
@@ -121,10 +117,6 @@ export class DelegatedConnectorMcpStore implements MemoryMcpDataStore {
       complete: res.purgedDigestsComplete !== false,
       dataAuthorized: true,
     };
-  }
-
-  async listPurgedDigests(): Promise<ReadonlySet<string>> {
-    return (await this.listPurgedDigestsWithCoverage()).digests;
   }
 
   async querySessionsPage(

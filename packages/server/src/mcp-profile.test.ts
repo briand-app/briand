@@ -225,7 +225,8 @@ test('Least-privilege, placeholder/injection filtering, fail-open initialize, au
   const legacy = await createInMemoryMcpTestContext({
     ownerDid,
     clientId: 'legacy-no-profile',
-    allowedProtocols: [ASSISTANT_PROTOCOL_URI, EVENTS_URI, TASKS_URI],
+    allowedProtocols: [ASSISTANT_PROTOCOL_URI],
+    moduleAccess: { [EVENTS_URI]: 'read', [TASKS_URI]: 'read' },
     background: 'none',
     profile: {
       ownerDid,
@@ -275,7 +276,8 @@ test('Least-privilege, placeholder/injection filtering, fail-open initialize, au
     const ctx = await createInMemoryMcpTestContext({
       ownerDid,
       clientId: 'with-profile',
-      allowedProtocols: [ASSISTANT_PROTOCOL_URI, PROFILE_PROTOCOL_URI, EVENTS_URI],
+      allowedProtocols: [ASSISTANT_PROTOCOL_URI, PROFILE_PROTOCOL_URI],
+      moduleAccess: { [EVENTS_URI]: 'read' },
       background: 'none',
       profile: {
         ownerDid,

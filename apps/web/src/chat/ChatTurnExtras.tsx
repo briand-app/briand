@@ -11,6 +11,7 @@ import { BriandMark } from '../shared/BriandMark';
 import { MarkdownContent } from '../shared/markdown';
 import { errorText, isEntitlementErrorCode } from '../shared/ui';
 import type { WorkspaceAppState } from '../shell/useWorkspaceApp';
+import { buildJobFailureContext } from '../trace-bundle';
 import { ChatThinking } from './ChatThinking';
 import { MessageSources } from './MessageSources';
 import TurnPlanCard, { jobPlanPreview } from './TurnPlanCard';
@@ -68,7 +69,7 @@ function FailedTurnBanner({
             if (target) void chat.resubmitEdited(target, failedTurn.text, failedTurn.attachments, retryOptions);
             else {
               chat.setFailedTurn(null);
-              void chat.send(undefined, failedTurn.text, failedTurn.attachments, undefined, retryOptions);
+              void chat.send(undefined, failedTurn.text, failedTurn.attachments, retryOptions);
             }
           }}
         >
@@ -85,21 +86,11 @@ function FailedTurnBanner({
                       rating: 'down',
                       targetMessageId: target?.id,
                       targetTraceId: job.id,
-                      failure: {
+                      failure: buildJobFailureContext(job, {
                         source: 'chat-job',
-                        title: job.title,
-                        jobId: job.id,
-                        jobKind: job.kind,
-                        jobStatus: job.status,
-                        jobStage: job.stage,
-                        attempts: job.attempts,
-                        maxAttempts: job.maxAttempts,
-                        ...(job.error?.code ? { errorCode: job.error.code } : {}),
                         errorMessage: failureText,
-                        ...(target?.content ? { promptPreview: target.content.slice(0, 400) } : {}),
-                        ...(job.progress?.steps?.length ? { steps: job.progress.steps } : {}),
-                        occurredAt: job.completedAt || job.updatedAt,
-                      },
+                        promptPreview: target?.content,
+                      }),
                     }
                   : {
                       rating: 'down',

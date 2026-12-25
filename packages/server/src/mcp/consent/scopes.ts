@@ -14,15 +14,6 @@ export const OAUTH_SCOPE_LABELS: Record<string, string> = {
   offline_access: 'Keep connected (refresh access)',
 };
 
-export const CORE_CONSENT_SCOPES = [
-  'memory:read',
-  'memory:propose',
-  'module:read',
-  'module:prepare',
-  'apps:manage',
-  'offline_access',
-] as const;
-
 export const OPTIONAL_CONSENT_SCOPES = ['session:read', 'conversation:sync', 'apps:publish'] as const;
 
 export const SCOPE_HINTS: Record<string, string> = {

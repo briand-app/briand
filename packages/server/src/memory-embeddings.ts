@@ -8,6 +8,7 @@ import {
   matchesTemporalWindow,
   type RecordSortOrder,
 } from '@briand/shared/record-temporal';
+import { postOpenRouter } from './openrouter-http.js';
 import { withUsageScope } from './usage-meter.js';
 
 const DEFAULT_EMBEDDING_MODEL = 'openai/text-embedding-3-small';
@@ -40,18 +41,13 @@ export class OpenRouterEmbeddingProvider implements MemoryEmbeddingProvider {
 
   async embed(texts: readonly string[], options?: { signal?: AbortSignal }): Promise<number[][]> {
     if (!texts.length) return [];
-    const response = await this.fetchImpl(this.endpoint, {
-      method: 'POST',
-      headers: {
-        Authorization: `Bearer ${this.apiKey}`,
-        'Content-Type': 'application/json',
-        'x-enbox-usage-purpose': 'memory',
-      },
-      body: JSON.stringify({
-        model: this.model,
-        input: texts,
-      }),
+    const response = await postOpenRouter({
+      endpoint: this.endpoint,
+      apiKey: this.apiKey,
+      purpose: 'memory',
+      body: { model: this.model, input: texts },
       signal: options?.signal,
+      fetch: this.fetchImpl,
     });
     if (!response.ok) {
       throw new Error(`Embeddings provider returned HTTP ${response.status}.`);

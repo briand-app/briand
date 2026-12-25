@@ -8,7 +8,7 @@ export const MAX_ROUTINES_PER_OWNER = 10;
 export const MAX_BRIEFINGS_PER_OWNER = 40;
 export const MAX_PUSH_SUBSCRIPTIONS_PER_OWNER = 12;
 
-export type RoutineLastStatus = 'succeeded' | 'skipped' | 'waiting_permission' | 'failed';
+type RoutineLastStatus = 'succeeded' | 'skipped' | 'waiting_permission' | 'failed';
 
 export interface RoutineDefinition {
   id: string;
@@ -64,7 +64,7 @@ export interface UpdateRoutineInput {
   enabled?: boolean;
 }
 
-export interface RoutineBriefingSource {
+interface RoutineBriefingSource {
   title: string;
   url: string;
 }

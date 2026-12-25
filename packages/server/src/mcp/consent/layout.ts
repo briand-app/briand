@@ -1,8 +1,7 @@
 import type { ConnectorMemoryScope } from '@briand/shared/capability-contract';
-import { OAUTH_SUPPORTED_SCOPES } from '../../wallet-oauth/connect-controller.js';
+import { DEFAULT_CONSENT_OAUTH_SCOPES, OAUTH_SUPPORTED_SCOPES } from '../../wallet-oauth/connect-controller.js';
 import { BRIAND_MARK_SVG } from '../brand.js';
 import {
-  CORE_CONSENT_SCOPES,
   formatOAuthScopeLabel,
   OAUTH_MEMORY_KIND_LABELS,
   OPTIONAL_CONSENT_SCOPES,
@@ -39,7 +38,7 @@ export function renderSummaryListItems(items: readonly SummaryItem[]): string {
     .join('');
 }
 
-export function renderScopeCheckboxes(params: {
+function renderScopeCheckboxes(params: {
   scopes: readonly string[];
   checkedSet: ReadonlySet<string>;
   requestedSet: ReadonlySet<string>;
@@ -112,9 +111,9 @@ export function renderAdvancedPermissionsDetails(params: {
   existingScopeSet: ReadonlySet<string>;
   isUpgrade: boolean;
   memoryScopes: readonly ConnectorMemoryScope[] | undefined;
-}): { html: string; initialMemoryScopes: string[] } {
+}): string {
   const coreScopesHtml = renderScopeCheckboxes({
-    scopes: CORE_CONSENT_SCOPES,
+    scopes: DEFAULT_CONSENT_OAUTH_SCOPES,
     checkedSet: params.checkedScopeSet,
     requestedSet: params.requestedScopeSet,
     existingSet: params.existingScopeSet,
@@ -128,15 +127,11 @@ export function renderAdvancedPermissionsDetails(params: {
     isUpgrade: params.isUpgrade,
   });
   const memSet = params.memoryScopes !== undefined ? new Set<string>(params.memoryScopes) : undefined;
-  const initialMemoryScopes: string[] = [];
   const memoryKindOptionsHtml = OAUTH_MEMORY_KIND_LABELS.map(item => {
     const checked = memSet !== undefined ? memSet.has('*') || memSet.has(item.kind) : item.defaultChecked;
-    if (checked) initialMemoryScopes.push(item.kind);
     return `<label class="consent-row"><input type="checkbox" name="allowed_memory_scopes" value="${escapeHtml(item.kind)}" ${checked ? 'checked' : ''} /><span class="consent-copy"><span class="consent-label">${escapeHtml(item.label)}</span></span></label>`;
   }).join('');
-  return {
-    initialMemoryScopes,
-    html: `<details class="advanced-box" id="advanced-permissions"${params.open ? ' open' : ''}>
+  return `<details class="advanced-box" id="advanced-permissions"${params.open ? ' open' : ''}>
         <summary>${params.summaryLabel}</summary>
         <div class="advanced-body">
           <div class="consent-heading">Core permissions</div>
@@ -146,6 +141,5 @@ export function renderAdvancedPermissionsDetails(params: {
           <div class="consent-heading">Memory categories</div>
           <div class="consent-group">${memoryKindOptionsHtml}</div>
         </div>
-      </details>`,
-  };
+      </details>`;
 }

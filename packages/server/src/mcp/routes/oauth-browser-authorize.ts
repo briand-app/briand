@@ -6,7 +6,6 @@ import { WalletConnectError } from '../../wallet-oauth/wallet-transactions.js';
 import { renderOAuthUpgradeConfirmHtml } from '../consent/pages.js';
 import { buildUpgradePrefillScopes } from '../consent/scopes.js';
 import {
-  checkAuthorizePopupOrigin,
   handleVerifyError,
   type OAuthBrowserAuthorizeDeps,
   parseAuthorizeQuery,
@@ -42,7 +41,6 @@ function registerAuthorizeGetRoute(oauthRouter: Router, deps: OAuthBrowserAuthor
       http.checkMcpRateLimit(`authz-get:${req.ip || 'unknown'}`, 60);
       const parsed = await parseAuthorizeQuery(req, oauthIssuer);
       const created = await oauthIssuer.walletTransactions.beginConnectTransaction({
-        mode: 'delegate-read',
         appName: walletConnectAppName(parsed.client, parsed.redirectUri),
         transportBaseUrl: parsed.baseUrl,
         bindBrowserConsent: true,
@@ -145,7 +143,6 @@ function registerAuthorizeStatusRoute(oauthRouter: Router, deps: OAuthBrowserAut
       res.setHeader('Cache-Control', 'no-store');
       res.json({
         transaction_id: latestStatus.transactionId,
-        mode: latestStatus.mode,
         status: latestStatus.status,
         has_wallet_response: latestStatus.hasWalletResponse,
         verification_symbols: latestStatus.verificationSymbols ?? null,
@@ -172,7 +169,7 @@ function registerAuthorizePopupRoutes(oauthRouter: Router, deps: OAuthBrowserAut
     async (req: Request, res: Response, next: (err?: unknown) => void) => {
       try {
         http.checkMcpRateLimit(`${bucket}:${req.ip || 'unknown'}`, limit);
-        if (!checkAuthorizePopupOrigin(oauthIssuer, req, res)) return;
+        http.assertBrowserOrigin(req);
         const txId = String(req.params.transactionId || '');
         const body = (req.body || {}) as Record<string, unknown>;
         const { consentNonce, consentCsrf } = consentCredentials(req, body);
@@ -186,7 +183,7 @@ function registerAuthorizePopupRoutes(oauthRouter: Router, deps: OAuthBrowserAut
         res.setHeader('Cache-Control', 'no-store');
         res.status(200).json(payload);
       } catch (err) {
-        if (err instanceof WalletConnectError) {
+        if (err instanceof WalletConnectError || err instanceof OAuthEnrollmentError) {
           res.setHeader('Cache-Control', 'no-store');
           res.status(err.status).json({ error: err.code, error_description: err.message });
           return;

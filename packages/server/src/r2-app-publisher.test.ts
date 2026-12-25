@@ -104,8 +104,8 @@ function createFakeR2Host(
           { status: 409 },
         );
       }
-      const deploymentId = body.hostingDigest
-        ? `${slug}-g${body.generation}-${String(body.hostingDigest).slice(0, 8)}`
+      const deploymentId = body.artifactDigest
+        ? `${slug}-g${body.generation}-${String(body.artifactDigest).slice(0, 8)}`
         : `${slug}-dep1`;
       releases.set(slug, {
         ...body,
@@ -205,6 +205,8 @@ test('R2AppPublisher claims a stable <word-word>.on.briand.app URL, avoids colli
 
     const uploaded = host.releases.get(slug);
     assert.ok(uploaded);
+    assert.equal(uploaded.artifactDigest, v1.digest);
+    assert.equal('hostingDigest' in uploaded, false);
     assert.equal(
       uploaded.files.some((f: { path: string }) => f.path === '_headers'),
       false,

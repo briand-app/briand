@@ -13,6 +13,7 @@ import {
   type UserProfile,
 } from '../profile-service';
 import { Modal, errorText, useBlobUrl } from '../shared/ui';
+import '../apps/app-creator.css';
 import './profile-wizard.css';
 
 export type ProfileWizardProps = {

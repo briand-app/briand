@@ -1,12 +1,11 @@
 import type { DatabaseSync, StatementSync } from 'node:sqlite';
 import { createHash, randomUUID } from 'node:crypto';
-import { openSecureSqliteDatabase } from './sqlite.js';
+import { openSecureSqliteDatabase, runSqliteTx } from './sqlite.js';
 
 export type MachineStatus = 'running' | 'suspended';
 
 export interface FleetMachineState {
   accountId: string;
-  tier: string;
   machineId: string;
   volumeId: string;
   region: string;
@@ -50,22 +49,19 @@ export class FleetLedger {
   readonly databasePath: string;
   private readonly db: DatabaseSync;
   private readonly now: () => number;
-  private readonly defaultTier: string;
   private readonly getMachineStmt: StatementSync;
   private readonly insertMachineStmt: StatementSync;
   private readonly updateMachineMetaStmt: StatementSync;
   private readonly markAwakeStmt: StatementSync;
   private readonly markSuspendedStmt: StatementSync;
 
-  constructor(options: { path: string; defaultTier?: string; now?: () => number }) {
+  constructor(options: { path: string; now?: () => number }) {
     this.databasePath = options.path;
     this.db = openSecureSqliteDatabase(options.path, { secureDelete: false });
     this.now = options.now ?? Date.now;
-    this.defaultTier = options.defaultTier ?? 'standard';
     this.db.exec(`
       CREATE TABLE IF NOT EXISTS fleet_machines (
         account_id TEXT PRIMARY KEY,
-        tier TEXT NOT NULL,
         machine_id TEXT NOT NULL,
         volume_id TEXT NOT NULL,
         region TEXT NOT NULL,
@@ -97,9 +93,9 @@ export class FleetLedger {
     this.getMachineStmt = this.db.prepare(`SELECT * FROM fleet_machines WHERE account_id = ?`);
     this.insertMachineStmt = this.db.prepare(`
       INSERT INTO fleet_machines (
-        account_id, tier, machine_id, volume_id, region, status,
+        account_id, machine_id, volume_id, region, status,
         active_compute_seconds, active_started_at, internal_url, enclave_public_key_jwk, updated_at
-      ) VALUES (?, ?, ?, ?, ?, 'suspended', 0, NULL, ?, ?, ?)
+      ) VALUES (?, ?, ?, ?, 'suspended', 0, NULL, ?, ?, ?)
     `);
     this.updateMachineMetaStmt = this.db.prepare(`
       UPDATE fleet_machines
@@ -132,7 +128,6 @@ export class FleetLedger {
   ensureMachine(
     accountId: string,
     defaults: {
-      tier?: string;
       machineId?: string;
       volumeId?: string;
       region?: string;
@@ -152,7 +147,6 @@ export class FleetLedger {
       }
       return existing;
     }
-    const tier = defaults.tier ?? this.defaultTier;
     const nowIso = this.isoNow();
     const shortHash = createHash('sha256').update(accountId).digest('hex').slice(0, 12);
     const machineId = defaults.machineId ?? `cf-wkr-${shortHash}`;
@@ -161,7 +155,6 @@ export class FleetLedger {
     if (defaults.enclavePublicKeyJwk) assertKeyFreeValue(defaults.enclavePublicKeyJwk, 'enclavePublicKeyJwk');
     this.insertMachineStmt.run(
       accountId,
-      tier,
       machineId,
       volumeId,
       region,
@@ -209,7 +202,6 @@ export class FleetLedger {
   getMachine(accountId: string): FleetMachineState | undefined {
     const row = this.getMachineStmt.get(accountId) as Record<string, any> | undefined;
     if (!row) return undefined;
-    const tier = typeof row.tier === 'string' && row.tier.trim() ? row.tier : this.defaultTier;
     let activeComputeSeconds = Number(row.active_compute_seconds || 0);
     if (row.status === 'running' && typeof row.active_started_at === 'string') {
       const elapsed = Math.max(0, Math.floor((this.now() - Date.parse(row.active_started_at)) / 1000));
@@ -218,7 +210,6 @@ export class FleetLedger {
     const activeHours = Number((activeComputeSeconds / 3600).toFixed(4));
     return {
       accountId: String(row.account_id),
-      tier,
       machineId: String(row.machine_id),
       volumeId: String(row.volume_id),
       region: String(row.region),
@@ -254,19 +245,6 @@ export class FleetLedger {
     return this.getMachine(accountId)!;
   }
 
-  /**
-   * Dumps all serialized JSON/text rows stored in the Gateway `FleetLedger` for
-   * zero-key security verification tests.
-   */
-  dumpAllSerializedContent(): string {
-    const tables = ['fleet_machines', 'fleet_gateway_keys', 'fleet_pending_machine_ops'];
-    const dumped: Record<string, unknown[]> = {};
-    for (const table of tables) {
-      dumped[table] = this.db.prepare(`SELECT * FROM ${table}`).all() as unknown[];
-    }
-    return JSON.stringify(dumped);
-  }
-
   /** Account IDs whose machine is recorded as `running` (used for startup reconciliation). */
   listRunningMachineAccountIds(): string[] {
     const rows = this.db
@@ -290,19 +268,14 @@ export class FleetLedger {
 
   /** Replaces the persisted Gateway signing key (only one active key is kept). */
   saveGatewaySigningKey(input: { keyId: string; publicKeyJwkJson: string; sealedPrivateJson: string }): void {
-    this.db.exec('BEGIN IMMEDIATE');
-    try {
+    runSqliteTx(this.db, () => {
       this.db.prepare(`DELETE FROM fleet_gateway_keys`).run();
       this.db
         .prepare(
           `INSERT INTO fleet_gateway_keys (key_id, public_jwk_json, sealed_private_json, created_at) VALUES (?, ?, ?, ?)`,
         )
         .run(input.keyId, input.publicKeyJwkJson, input.sealedPrivateJson, this.isoNow());
-      this.db.exec('COMMIT');
-    } catch (err) {
-      this.db.exec('ROLLBACK');
-      throw err;
-    }
+    });
   }
 
   /**

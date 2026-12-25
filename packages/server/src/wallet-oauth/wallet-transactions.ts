@@ -12,7 +12,7 @@ import {
   type ConnectVerificationSymbol,
 } from '@enbox/connect';
 import { X25519, type Jwk } from '@enbox/crypto';
-import { createDidDhtMethod, Did, DidDht, DidJwk, UniversalResolver } from '@enbox/dids';
+import { createDidDhtMethod, DidDht, DidJwk, UniversalResolver } from '@enbox/dids';
 import { canonicalJson } from '@briand/shared/record-schema';
 import { deriveHkdfKey, packKeyedEnvelope, unpackKeyedEnvelope } from '../crypto-seal.js';
 import { DEFAULT_DWN_ENDPOINTS } from '../dwn-endpoints.js';
@@ -32,7 +32,6 @@ import {
   WalletConnectError,
   type CanonicalOAuthBinding,
   type EncryptedTransactionPayload,
-  type WalletConnectMode,
   type WalletTransactionStatus,
   type WalletTransactionStoreOptions,
 } from './transactions/types.js';
@@ -46,10 +45,8 @@ export {
 export { buildReadOnlyConnectPermissionRequests, buildReadOnlyPermissionRequest } from './transactions/grants.js';
 
 export interface BeginConnectInput {
-  mode: WalletConnectMode;
   transportBaseUrl?: string;
   appName?: string;
-  expectedOwnerDid?: string;
   oauthBinding?: CanonicalOAuthBinding;
   challengeOverride?: string;
   ttlMs?: number;
@@ -108,7 +105,6 @@ export class WalletTransactionStore {
     this.db.exec(`
       CREATE TABLE IF NOT EXISTS wallet_transactions (
         transaction_id TEXT PRIMARY KEY,
-        mode TEXT NOT NULL CHECK (mode IN ('delegate-read')),
         status TEXT NOT NULL CHECK (
           status IN (
             'awaiting_wallet',
@@ -210,7 +206,7 @@ export class WalletTransactionStore {
     }
   }
 
-  assertOAuthBinding(
+  private assertOAuthBinding(
     row: Record<string, unknown>,
     expectedOAuthBinding: CanonicalOAuthBinding | undefined,
     message = 'OAuth request binding mismatch.',
@@ -379,9 +375,8 @@ export class WalletTransactionStore {
     });
   }
 
-  async beginConnectTransaction(input: BeginConnectInput): Promise<{
+  async beginConnectTransaction(input: BeginConnectInput = {}): Promise<{
     transactionId: string;
-    mode: WalletConnectMode;
     connectUri: string;
     authorizeUrl: string;
     callbackUrl: string;
@@ -394,16 +389,6 @@ export class WalletTransactionStore {
     const ttlMs = input.ttlMs ?? DEFAULT_TTL_MS;
     if (!Number.isSafeInteger(ttlMs) || ttlMs <= 0 || ttlMs > MAX_TTL_MS) {
       throw new WalletConnectError('invalid-input', 400, 'Invalid transaction TTL.');
-    }
-    if (input.expectedOwnerDid !== undefined) {
-      const parsed = Did.parse(input.expectedOwnerDid);
-      if (
-        !parsed ||
-        parsed.uri !== input.expectedOwnerDid ||
-        !SUPPORTED_DID_METHODS.includes(`did:${parsed.method}` as (typeof SUPPORTED_DID_METHODS)[number])
-      ) {
-        throw new WalletConnectError('invalid-input', 400, 'Unsupported expectedOwnerDid.');
-      }
     }
 
     const base = (input.transportBaseUrl || this.issuerUrl).replace(/\/+$/, '');
@@ -438,7 +423,6 @@ export class WalletTransactionStore {
       state,
       responseKey,
       reply: { mode: 'direct_post', callbackUrl },
-      ...(input.expectedOwnerDid ? { expectedProviderDid: input.expectedOwnerDid } : {}),
     };
     assertConnectRequestAuthentication(request);
     assertConnectPermissionRequests(request.permissionRequests);
@@ -466,7 +450,6 @@ export class WalletTransactionStore {
 
     const payload: EncryptedTransactionPayload = {
       transactionId,
-      mode: input.mode,
       audience: this.authAudience,
       challenge,
       authorizeHandle,
@@ -474,16 +457,13 @@ export class WalletTransactionStore {
       requestDigest,
       request,
       scopeProtocols,
-      ...(input.expectedOwnerDid ? { expectedOwnerDid: input.expectedOwnerDid } : {}),
       ...(normalizedOAuth ? { oauthBinding: normalizedOAuth } : {}),
       ...(browserConsentHash ? { browserConsentHash } : {}),
       secrets: { requestKeyB64u: requestKey.toString('base64url'), requestJwe, responsePrivateKey, connectUri },
     };
     const publicMeta = {
-      mode: input.mode,
       scopeProtocols,
       ...(normalizedOAuth ? { oauthBinding: normalizedOAuth } : {}),
-      ...(input.expectedOwnerDid ? { expectedOwnerDid: input.expectedOwnerDid } : {}),
     };
     const encrypted = this.encryptPayload(transactionId, payload);
 
@@ -522,15 +502,14 @@ export class WalletTransactionStore {
       this.db
         .prepare(
           `INSERT INTO wallet_transactions (
-            transaction_id, mode, status, attempt_count, expires_at, created_at, updated_at,
+            transaction_id, status, attempt_count, expires_at, created_at, updated_at,
             completed_at, oauth_binding_hash, callback_response_hash,
             authorize_handle_hash, callback_state_hash, challenge_hash,
             public_meta_json, encrypted_payload
-          ) VALUES (?, ?, 'awaiting_wallet', 0, ?, ?, ?, NULL, ?, NULL, ?, ?, ?, ?, ?)`,
+          ) VALUES (?, 'awaiting_wallet', 0, ?, ?, ?, NULL, ?, NULL, ?, ?, ?, ?, ?)`,
         )
         .run(
           transactionId,
-          input.mode,
           exp,
           decisionTime,
           decisionTime,
@@ -546,7 +525,6 @@ export class WalletTransactionStore {
 
     return {
       transactionId,
-      mode: input.mode,
       connectUri,
       authorizeUrl,
       callbackUrl,
@@ -607,7 +585,6 @@ export class WalletTransactionStore {
 
   getTransactionStatus(transactionId: string): {
     transactionId: string;
-    mode: WalletConnectMode;
     status: WalletTransactionStatus;
     hasWalletResponse: boolean;
     verificationSymbols?: ConnectVerificationSymbol[];
@@ -615,7 +592,6 @@ export class WalletTransactionStore {
     attemptsRemaining: number;
     expiresAt: number;
     oauthBinding?: CanonicalOAuthBinding;
-    expectedOwnerDid?: string;
   } {
     return this.runTransaction((decisionTime, markExpired) => {
       const row = this.db.prepare(`SELECT * FROM wallet_transactions WHERE transaction_id = ?`).get(transactionId) as
@@ -635,9 +611,7 @@ export class WalletTransactionStore {
       }
       const attemptsUsed = Number(row.attempt_count);
       const meta = JSON.parse(String(row.public_meta_json)) as {
-        mode: WalletConnectMode;
         oauthBinding?: CanonicalOAuthBinding;
-        expectedOwnerDid?: string;
       };
       let verificationSymbols: ConnectVerificationSymbol[] | undefined;
       if ((status === 'awaiting_wallet' || status === 'callback_received') && row.encrypted_payload) {
@@ -651,7 +625,6 @@ export class WalletTransactionStore {
       }
       return {
         transactionId,
-        mode: meta.mode,
         status,
         hasWalletResponse:
           status === 'callback_received' || status === 'wallet_verified_pending_consent' || status === 'completed',
@@ -660,7 +633,6 @@ export class WalletTransactionStore {
         attemptsRemaining: Math.max(0, CONNECT_VERIFICATION_ATTEMPTS - attemptsUsed),
         expiresAt,
         ...(meta.oauthBinding ? { oauthBinding: meta.oauthBinding } : {}),
-        ...(meta.expectedOwnerDid ? { expectedOwnerDid: meta.expectedOwnerDid } : {}),
       };
     });
   }

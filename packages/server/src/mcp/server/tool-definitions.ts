@@ -247,9 +247,6 @@ const TOOL_SPECS: readonly ToolSpec[] = [
 ];
 
 export const UI_CARD_TOOLS = new Set(TOOL_SPECS.filter(t => t.saveCard).map(t => t.name));
-export const TOOL_UI_RESOURCE_URI: Readonly<Record<string, string>> = Object.fromEntries(
-  TOOL_SPECS.filter(t => t.uiResourceUri).map(t => [t.name, t.uiResourceUri!]),
-);
 export const BACKGROUND_ONLY_TOOLS = new Set(TOOL_SPECS.filter(t => t.backgroundOnly).map(t => t.name));
 export const WRITE_RATE_LIMITED_TOOLS = new Set(TOOL_SPECS.filter(t => t.writeRateLimited).map(t => t.name));
 export const TOOL_REQUIRED_SCOPE: Readonly<Record<string, McpScopeRequirement>> = Object.fromEntries(

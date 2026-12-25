@@ -349,7 +349,7 @@ export const handleMemoryRecall: McpToolHandler = async (ctx, call, args) => {
     loadFilteredMemoriesWithCoverage(ctx, entry),
     readConnectedProfile(ctx, entry, { failOpen: true }),
   ]);
-  const moduleCapabilities = buildModuleCapabilitiesSummary(ctx, entry);
+  const moduleCapabilities = buildModuleCapabilitiesSummary(entry);
   const canIssueMemoryVersion = memState.complete && memState.dataAuthorized;
   const versionFor = async (m: MemoryRecord): Promise<string | undefined> => {
     if (!canIssueMemoryVersion || m.status !== 'confirmed') return undefined;

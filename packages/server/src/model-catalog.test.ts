@@ -272,7 +272,6 @@ test('a private model catalog survives import, delegated capture, comparison and
     ownerDid: owner,
     machineId: 'models-machine',
     dataDir: join(f.dir, 'models-worker'),
-    useBwrap: false,
     dwnSessionPoolOptions: { didResolver: f.harness.agent.did, rpcClient: f.rpc },
   });
   const ledger = new BackgroundJobLedger({
@@ -413,7 +412,6 @@ test('a private model catalog survives import, delegated capture, comparison and
 async function checkPreview(dir: string, bundle: ProtocolBundle) {
   const store = new MicroAppArtifactStore({
     rootDir: join(dir, 'artifacts'),
-    useBwrap: false,
   });
   const module = bundle.definition.module;
   const fingerprint = createHash('sha256').update(moduleFingerprintSource(bundle)).digest('hex');

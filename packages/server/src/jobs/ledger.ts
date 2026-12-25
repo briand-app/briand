@@ -191,10 +191,6 @@ export class BackgroundJobLedger extends BackgroundJobDecisions {
     return this.unsealOne<{ input?: unknown }>(owner, 'schedule', 'background_schedules', id)?.input;
   }
 
-  deleteSchedule(owner: string, id: string): void {
-    this.deleteOwnedRow('background_schedules', owner, id);
-  }
-
   disableSchedules(owner: string): void {
     this.db.prepare('UPDATE background_schedules SET enabled=0,updated_at=? WHERE owner_did=?').run(this.now(), owner);
   }

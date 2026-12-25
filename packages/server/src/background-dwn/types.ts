@@ -54,22 +54,6 @@ export interface OutboxContext {
 
 export const digest = (value: string): string => createHash('sha256').update(value).digest('hex');
 
-export function preparedMessageDelegateDid(prepared: {
-  delegate_did?: string | null;
-  message_json: string;
-}): string | undefined {
-  if (typeof prepared.delegate_did === 'string' && prepared.delegate_did) return prepared.delegate_did;
-  try {
-    const msg = JSON.parse(prepared.message_json) as {
-      authorization?: { authorDelegatedGrant?: { descriptor?: { recipient?: unknown } } };
-    };
-    const recipient = msg?.authorization?.authorDelegatedGrant?.descriptor?.recipient;
-    return typeof recipient === 'string' && recipient ? recipient : undefined;
-  } catch {
-    return undefined;
-  }
-}
-
 export function remoteError(status: number): BackgroundDwnError {
   if (status === 413) {
     return new BackgroundDwnError('This record is too large for your Enbox Node.', 'DWN_PAYLOAD_TOO_LARGE', 413);

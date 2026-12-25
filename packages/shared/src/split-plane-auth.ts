@@ -18,10 +18,7 @@ export interface GatewayToMachineClaims {
   jti: string;
 }
 
-/** The Gateway signs every request it sends to a worker machine with these claims. */
-export type SplitPlaneClaims = GatewayToMachineClaims;
-
-export async function signSplitPlaneAssertion<T extends SplitPlaneClaims>(
+export async function signSplitPlaneAssertion<T extends GatewayToMachineClaims>(
   claims: T,
   privateKey: CryptoKey,
   kid?: string,
@@ -35,7 +32,7 @@ export async function signSplitPlaneAssertion<T extends SplitPlaneClaims>(
   return `${header}.${payload}.${toBase64Url(sig)}`;
 }
 
-export async function verifySplitPlaneAssertion<T extends SplitPlaneClaims>(
+export async function verifySplitPlaneAssertion<T extends GatewayToMachineClaims>(
   compactToken: string,
   expectations: {
     purpose: T['purpose'];

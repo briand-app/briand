@@ -83,9 +83,7 @@ describe('CloudflareContainerProvisioner', () => {
       }
       if (method === 'GET' && url.pathname === '/machines') {
         return Response.json({
-          machines: [
-            { id: machineId, state, region: 'cloudflare', volumeId, ownerDidHash: ownerHash, tier: 'starter' },
-          ],
+          machines: [{ id: machineId, state, region: 'cloudflare', volumeId, ownerDidHash: ownerHash }],
         });
       }
       if (method === 'DELETE' && url.pathname === `/machines/${machineId}`) {
@@ -105,7 +103,6 @@ describe('CloudflareContainerProvisioner', () => {
 
     const ensured = await provisioner.ensureMachine({
       ownerDid,
-      tier: 'starter',
       gatewayPublicKeyJwk: gatewayKeys.publicKeyJwk,
     });
     assert.equal(ensured.machineId, machineId);
@@ -113,7 +110,6 @@ describe('CloudflareContainerProvisioner', () => {
 
     const wakeOpts = {
       ownerDid,
-      tier: 'starter',
       gatewayPrivateKey: gatewayKeys.privateKey,
       gatewayPublicKeyJwk: gatewayKeys.publicKeyJwk,
     };
@@ -131,7 +127,6 @@ describe('CloudflareContainerProvisioner', () => {
 
     const suspended = await provisioner.suspendMachine(machineId, {
       ownerDid,
-      tier: 'starter',
       gatewayPrivateKey: gatewayKeys.privateKey,
     });
     assert.equal(suspended.state, 'suspended');

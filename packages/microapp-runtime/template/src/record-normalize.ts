@@ -235,29 +235,20 @@ function normalizeValue(
       if (raw === null && !childTypes.includes('null')) continue;
       if (raw === '' && !isRequired) continue;
 
+      const isOptionalObj = !isRequired && Boolean(raw && typeof raw === 'object' && !Array.isArray(raw));
+      let structuredObj: boolean | undefined;
+      const isStructuredObj = () => {
+        if (structuredObj !== undefined) return structuredObj;
+        const s = collectObjectShape(childSchema, rootSchema, schemas);
+        return (structuredObj = Object.keys(s.properties).length > 0 || s.required.size > 0);
+      };
       // Drop completely blank optional sub-objects (e.g. an untouched form section `{ value: '', unit: '' }`).
-      if (!isRequired && raw && typeof raw === 'object' && !Array.isArray(raw) && isBlankFormValue(raw)) {
-        const childShape = collectObjectShape(childSchema, rootSchema, schemas);
-        if (Object.keys(childShape.properties).length > 0 || childShape.required.size > 0 || !childSchema) {
-          continue;
-        }
-      }
+      if (isOptionalObj && isBlankFormValue(raw) && (!childSchema || isStructuredObj())) continue;
 
       const normalized = normalizeValue(raw, childSchema, depth + 1, rootSchema, schemas, nowIso);
-      if (normalized === undefined) continue;
-      if (normalized === '' && !isRequired) continue;
-      if (
-        !isRequired &&
-        normalized &&
-        typeof normalized === 'object' &&
-        !Array.isArray(normalized) &&
-        Object.keys(normalized).length === 0
-      ) {
-        const childShape = collectObjectShape(childSchema, rootSchema, schemas);
-        if (Object.keys(childShape.properties).length > 0 || childShape.required.size > 0) {
-          continue;
-        }
-      }
+      if (normalized === undefined || (normalized === '' && !isRequired)) continue;
+      if (isOptionalObj && Object.keys(normalized as Record<string, unknown>).length === 0 && isStructuredObj())
+        continue;
       out[key] = normalized;
     }
 

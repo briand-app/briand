@@ -27,14 +27,10 @@ export async function loadFilteredMemoriesWithCoverage(
   entry: ConnectorRegistrationEntry,
 ): Promise<FilteredMemoriesResult> {
   const [memResult, purgeResult] = await Promise.all([
-    ctx.options.store.listMemoriesWithCoverage
-      ? ctx.options.store.listMemoriesWithCoverage()
-      : ctx.options.store.listMemories().then(memories => ({ memories, complete: true })),
+    ctx.options.store.listMemoriesWithCoverage(),
     ctx.options.store.listPurgedDigestsWithCoverage
       ? ctx.options.store.listPurgedDigestsWithCoverage()
-      : ctx.options.store.listPurgedDigests
-        ? ctx.options.store.listPurgedDigests().then(digests => ({ digests, complete: true, dataAuthorized: true }))
-        : Promise.resolve({ digests: new Set<string>(), complete: true, dataAuthorized: true }),
+      : Promise.resolve({ digests: new Set<string>(), complete: true, dataAuthorized: true }),
   ]);
   const jobs = ctx.options.background?.coordinator.jobs;
   const resolvedAll = await filterActiveOwnerMemories(memResult.memories, {
@@ -85,11 +81,8 @@ export async function assertAppAccess(
   }
 }
 
-export function connectorModuleScopes(ctx: McpServerContext, entry: ConnectorRegistrationEntry): Set<string> {
-  const hasWorkspaceReader = typeof ctx.options.background?.readConnectorRecords === 'function';
-  return hasWorkspaceReader
-    ? new Set(Object.keys(entry.moduleAccess ?? {}))
-    : new Set([...entry.allowedProtocols, ...Object.keys(entry.moduleAccess ?? {})]);
+export function connectorModuleScopes(entry: ConnectorRegistrationEntry): Set<string> {
+  return new Set(Object.keys(entry.moduleAccess ?? {}));
 }
 
 export async function directoryBundles(
@@ -99,7 +92,7 @@ export async function directoryBundles(
   if (!ctx.options.background?.capture) return ALL_SERVER_DIRECTORY_BUNDLES;
   try {
     const directory = await ctx.options.background.capture.directory(entry.ownerDid);
-    const granted = connectorModuleScopes(ctx, entry);
+    const granted = connectorModuleScopes(entry);
     return directory
       .filter(item => item.bundle.source !== 'imported' || granted.has(item.bundle.definition.module))
       .map(item => item.bundle);
@@ -119,7 +112,7 @@ export async function directoryModule(
   }
   const known = ALL_SERVER_DIRECTORY_BUNDLES.find(item => item.definition.module === protocol);
   if (known) return known;
-  const bundle = connectorModuleScopes(ctx, entry).has(protocol)
+  const bundle = connectorModuleScopes(entry).has(protocol)
     ? (await directoryBundles(ctx, entry)).find(item => item.definition.module === protocol)
     : undefined;
   if (!bundle)
@@ -190,10 +183,9 @@ export async function readConnectedProfile(
 }
 
 export function buildModuleCapabilitiesSummary(
-  ctx: McpServerContext,
   entry: ConnectorRegistrationEntry,
 ): ModuleCapabilitiesSummary | undefined {
-  const authorized = connectorModuleScopes(ctx, entry);
+  const authorized = connectorModuleScopes(entry);
   const collections = [...authorized]
     .filter(uri => !isPlatformModule(uri) && !isReservedModule(uri) && uri !== PROFILE_PROTOCOL_URI)
     .map(uri => {
@@ -226,7 +218,7 @@ export async function buildInitializeInstructions(
       if (res === timedOut) return base;
       profile = res;
     }
-    const collections = (buildModuleCapabilitiesSummary(ctx, entry)?.authorizedModules ?? []).slice(0, 12);
+    const collections = (buildModuleCapabilitiesSummary(entry)?.authorizedModules ?? []).slice(0, 12);
     const rawName = profile?.exists && !profile.isPlaceholderDisplayName ? profile.displayName : undefined;
     const safeName =
       rawName && !detectCredentialLeak(rawName).leaked && !JEV_PROMPT_INJECTION_RE.test(rawName)

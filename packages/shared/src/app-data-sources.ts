@@ -1,4 +1,4 @@
-export interface AppDataSourceParameter {
+interface AppDataSourceParameter {
   /** Lookup field path sourced from an authorized module record (supports dot notation like `instrument.symbol`). */
   module: string;
   path: string;

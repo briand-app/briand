@@ -1,13 +1,11 @@
 import type { AppJobContext } from '@briand/shared/background-jobs';
 import { detectCredentialLeak } from '@briand/shared/memory';
-import { type AppBuildInput, type AppRevisionAccess, MAX_APP_REQUEST_LENGTH } from '@briand/shared/personal-apps';
+import { type AppBuildInput, MAX_APP_REQUEST_LENGTH } from '@briand/shared/personal-apps';
 import { isRecord } from '@briand/shared/record-schema';
 import { JobExecutionError } from '../background-job-runner.js';
 
 export const appIdPattern = /^[a-z0-9][a-z0-9-]{8,79}$/;
-const versionIdPattern = /^v-[a-f0-9]{40}$/;
-
-const REVISION_ACCESS_MODES = new Set<AppRevisionAccess>(['keep', 'read-only']);
+export const versionIdPattern = /^v-[a-f0-9]{40}$/;
 
 /** The source a generation returned: two fenced blocks (tsx, then css), or the JSON object
  * {"tsx","css"} that earlier prompts asked for. A fence left inside either string is removed. */
@@ -107,11 +105,6 @@ export function validateAppBuild(value: unknown, acceptRecordedApprovals = false
     (value.interactive !== undefined && typeof value.interactive !== 'boolean' && value.interactive !== 'auto')
   )
     throw new JobExecutionError('INVALID_APP_REQUEST', 'Invalid app build options.', false);
-  if (
-    value.revisionAccess !== undefined &&
-    (typeof value.revisionAccess !== 'string' || !REVISION_ACCESS_MODES.has(value.revisionAccess as AppRevisionAccess))
-  )
-    throw new JobExecutionError('INVALID_APP_REQUEST', 'Invalid app revision access option.', false);
   const request =
     value.request?.trim() ||
     (value.appId
@@ -152,7 +145,6 @@ export function validateAppBuild(value: unknown, acceptRecordedApprovals = false
       ? { interactive: value.interactive }
       : {}),
     ...(value.writeModules !== undefined ? { writeModules: [...new Set(value.writeModules)] as string[] } : {}),
-    ...(value.revisionAccess ? { revisionAccess: value.revisionAccess as AppRevisionAccess } : {}),
     ...(context ? { context } : {}),
     ...(value.clarifications ? { clarifications: value.clarifications } : {}),
     ...(acceptRecordedApprovals && Array.isArray(value.approvedSourceBindings)

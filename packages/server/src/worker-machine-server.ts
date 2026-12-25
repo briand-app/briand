@@ -188,7 +188,7 @@ export class WorkerMachineServer {
         return;
       }
 
-      // POST /internal/worker/dwn/delegated-read
+      // POST /internal/worker/background/data
       if (method === 'POST' && reqPath === '/internal/worker/background/data') {
         const body = parseBody<{ request: BackgroundDataOperation; expiresAt: number }>();
         // Durations only, so the gateway can say where a slow operation spent its time.

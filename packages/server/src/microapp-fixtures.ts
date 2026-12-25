@@ -4,33 +4,12 @@ import type { AppBuildPackage } from '@briand/shared/app-artifacts';
 import { PROTOCOL_CATALOG } from '@briand/shared/protocol-catalog';
 import { canonicalJson, cidFromDigest32, isRecord } from '@briand/shared/record-schema';
 
-export { resolveSchemaNode as resolveFixtureSchemaRef };
-
 const demoCid = (seed: string) => cidFromDigest32(createHash('sha256').update(seed).digest());
 const SYNTHETIC_CID_RE = /^bafyrei[a-z2-7]{52}$/;
 const HISTORICAL_DATE_RE =
   /(?:birth|born|created|updated|recorded|occurred|published|purchased|acquired|completed|finished|paid|signed|logged|observed|measured|issued|readAt|listenedAt|watchedAt)/i;
 const SCHEDULE_DATE_RE =
   /^(?:starts|ends|due|scheduled|start|end|checkIn|checkOut|departure|arrival|date|remind|deadline)/i;
-
-// Shared synthetic Miami demo venues used for both fixture synthesis and offline geocoding mocks.
-const DEMO_GEO_SEEDS = [
-  [-80.1918, 25.7743, 'Downtown Arts District', '200 E Flagler St', 'Miami'],
-  [-80.1335, 25.7955, 'Waterfront Pavilion', '1901 Convention Center Dr', 'Miami Beach'],
-  [-80.1993, 25.8011, 'Wynwood Walls Plaza', '2516 NW 2nd Ave', 'Miami'],
-  [-80.1929, 25.8132, 'Design District Gallery', '140 NE 39th St', 'Miami'],
-  [-80.2374, 25.7271, 'Bayfront Terrace', '3385 Pan American Dr', 'Coconut Grove'],
-] as const;
-
-export const SAMPLE_DEMO_GEO_POINTS = DEMO_GEO_SEEDS.map(([lon, lat, name, street, city]) => ({
-  lon,
-  lat,
-  name,
-  address: `${name}, ${street}, ${city}, FL`,
-  city,
-  state: 'Florida',
-  country: 'United States',
-}));
 
 const catalogByModule = new Map(PROTOCOL_CATALOG.map(bundle => [bundle.definition.module, bundle]));
 

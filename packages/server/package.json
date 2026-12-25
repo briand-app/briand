@@ -34,10 +34,7 @@
     "@cloudflare/blindrsa-ts": "^0.4.6",
     "@enbox/crdt": "0.3.1",
     "@modelcontextprotocol/sdk": "^1.32.2",
-    "@types/express": "^5.0.5",
-    "@types/react": "^19.2.2",
-    "fake-indexeddb": "^6.2.7",
-    "react": "19.3.1"
+    "@types/express": "^5.0.5"
   },
   "scripts": {
     "dev": "node --watch --import tsx src/index.ts",

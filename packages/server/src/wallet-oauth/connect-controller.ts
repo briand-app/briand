@@ -39,7 +39,6 @@ export const OAUTH_ADVERTISED_SCOPES = [
 ] as const;
 
 export const OAUTH_SUPPORTED_SCOPES = [...OAUTH_ADVERTISED_SCOPES, 'offline_access'] as const;
-export const DEFAULT_OAUTH_SCOPES = OAUTH_ADVERTISED_SCOPES;
 export const MINIMAL_INITIAL_OAUTH_SCOPES = ['memory:read'] as const;
 export const DEFAULT_CONSENT_OAUTH_SCOPES = [
   'memory:read',
@@ -114,7 +113,7 @@ export function normalizeAndValidateOAuthScopes(
   scopes?: readonly string[],
   options?: { fallback?: readonly string[] },
 ): string[] {
-  const fallback = options?.fallback ?? DEFAULT_OAUTH_SCOPES;
+  const fallback = options?.fallback ?? OAUTH_ADVERTISED_SCOPES;
   if (!scopes || scopes.length === 0) return [...fallback];
   const unique = dedupeAndValidateOAuthScopes(scopes);
   if (unique.length === 0) return [...fallback];
@@ -385,12 +384,7 @@ export class WalletConnectController {
     );
   }
 
-  registerDcrClient(input: {
-    client_name?: string;
-    redirect_uris: string[];
-    verified_origin?: unknown;
-    verifiedOrigin?: unknown;
-  }): RegisteredOAuthClient {
+  registerDcrClient(input: { client_name?: string; redirect_uris: string[] }): RegisteredOAuthClient {
     const displayName = String(input.client_name ?? '').trim() || 'MCP Client';
     if (displayName.length > 120) {
       throw new OAuthEnrollmentError('client_name must be 120 characters or fewer.', 400, 'invalid_client_metadata');
@@ -536,7 +530,6 @@ export class WalletConnectController {
     ownerDid: string;
     clientId: string;
     displayName: string;
-    verifiedOrigin?: string;
     mode?: 'upgrade' | 'replace';
     explicitMemoryScopes?: boolean;
     allowedProtocols: string[];
@@ -701,6 +694,4 @@ export class WalletConnectController {
     this.changes.emit(ownerDid);
     return updated;
   }
-
-  close(): void {}
 }

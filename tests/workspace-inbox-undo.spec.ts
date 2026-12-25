@@ -11,7 +11,6 @@ import {
 import {
   appModules,
   BILLS_PROTOCOL_URI,
-  captureThemeScreenshots,
   EVENTS_PROTOCOL_URI,
   makePublishedApp,
   makePublishedAppJob,
@@ -203,7 +202,7 @@ test('primary navigation preserves the chat draft and shows decisions before com
 
 test('upgraded inline save receipt coalesces reads, masks sensitive rows, supports legacy fallback, and runs truthful tracked Undo', async ({
   page,
-}, testInfo) => {
+}) => {
   const mock = await mockWorkspace(page, {
     granted: [APPS_PROTOCOL_URI, ...appModules.map(m => m.protocol), EVENTS_PROTOCOL_URI, BILLS_PROTOCOL_URI],
   });
@@ -339,9 +338,6 @@ test('upgraded inline save receipt coalesces reads, masks sensitive rows, suppor
     send({ topic: 'receipts' });
     await expect(latestCard).toContainText('Demo Afterparty');
     await expect(latestCard).toContainText('Sky Lounge');
-
-    // Capture light + dark screenshots of the upgraded receipt with readable rows + app ideas
-    await captureThemeScreenshots(page, 'save-receipt', testInfo.project.name, latestCard);
 
     // Truthful Undo on mixedCard:
     // 1. Clicking Undo enters Undoing… and stays pending (never optimistically marked undone) while jobs run.

@@ -61,12 +61,6 @@ export function registerWrappedJobHandler(
         );
       const status = (error as { status?: number })?.status;
       if (code === 'JOB_LEASE_LOST') throw error;
-      if (code === 'BWRAP_REQUIRED_UNAVAILABLE')
-        throw new JobWaitError(
-          'waiting_configuration',
-          code,
-          'The operator must enable the isolated build sandbox on the worker.',
-        );
       if (
         [
           'NO_DELEGATED_SESSION',

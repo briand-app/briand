@@ -14,6 +14,31 @@ import { browserData } from './enbox';
 
 const str = (v: unknown) => (typeof v === 'string' && v ? v : undefined);
 
+export function buildJobFailureContext(
+  job: BackgroundJob,
+  options: {
+    source: 'chat-job' | 'background-job';
+    errorMessage: string;
+    promptPreview?: string;
+  },
+): FeedbackFailureContext {
+  return {
+    source: options.source,
+    title: job.title,
+    jobId: job.id,
+    jobKind: job.kind,
+    jobStatus: job.status,
+    jobStage: job.stage,
+    attempts: job.attempts,
+    maxAttempts: job.maxAttempts,
+    ...(job.error?.code ? { errorCode: job.error.code } : {}),
+    errorMessage: options.errorMessage,
+    ...(options.promptPreview ? { promptPreview: options.promptPreview.slice(0, 400) } : {}),
+    ...(job.progress?.steps?.length ? { steps: job.progress.steps } : {}),
+    occurredAt: job.completedAt || job.updatedAt,
+  };
+}
+
 export function jobConversationId(job: BackgroundJob): string | undefined {
   const res = isRecord(job.result) ? job.result : undefined;
   return (

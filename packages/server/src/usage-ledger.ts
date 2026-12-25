@@ -10,7 +10,7 @@ import type {
   UsageTotals,
   UsageUpdate,
 } from '@briand/shared/usage';
-import { openSecureSqliteDatabase } from './sqlite.js';
+import { openSecureSqliteDatabase, runSqliteTx } from './sqlite.js';
 
 type DbRow = Record<string, any>;
 
@@ -140,15 +140,7 @@ export class UsageLedger {
   }
 
   private tx<T>(work: () => T): T {
-    this.db.exec('BEGIN IMMEDIATE');
-    try {
-      const result = work();
-      this.db.exec('COMMIT');
-      return result;
-    } catch (error) {
-      this.db.exec('ROLLBACK');
-      throw error;
-    }
+    return runSqliteTx(this.db, work);
   }
 
   private entry(row: DbRow): UsageEntry {

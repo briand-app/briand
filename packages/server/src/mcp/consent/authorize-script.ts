@@ -219,7 +219,7 @@ ${buildAuthorizePopupScriptBlock()}
             } else if (data.status === 'cancelled' || data.status === 'failed') {
               stopPoll();
               showTerminal('Request cancelled', 'Cancelled in Enbox Wallet. Close this tab and try again from ' + appName + '.');
-            } else if (data.status === 'expired' || data.status === 'exhausted') {
+            } else if (data.status === 'expired') {
               stopPoll();
               showTerminal('Request expired', 'This sign-in link expired. Close this tab and start again from ' + appName + '.');
             } else if (data.status === 'completed') {

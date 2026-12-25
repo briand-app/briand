@@ -98,14 +98,12 @@ export const appMeta = {
   },
 };
 
-// Initialized with the boot data loaded by bootstrap.ts before importing ./app.js.
-// Demo mode uses in-memory fixtures via createDemoApplication and never needs live TypedModule graphs.
-let liveTypedModules = activeBoot.demo ? new Map<string, TypedModule<any, any>>() : buildTypedModulesMap(activeBoot);
-export let AppStore = buildAppStoreDefinition(activeBoot, liveTypedModules);
+// Replaced with module-backed definition in createLiveApplication(); demo mode matches by identity.
+export let AppStore = buildAppStoreDefinition(activeBoot, new Map());
 
 export function createLiveApplication(boot: AppBootData): ApplicationRuntime {
   setBootData(boot);
-  liveTypedModules = buildTypedModulesMap(boot);
+  const liveTypedModules = buildTypedModulesMap(boot);
   AppStore = buildAppStoreDefinition(boot, liveTypedModules);
 
   const key = `briand-app:${boot.manifest.appId}:password`;

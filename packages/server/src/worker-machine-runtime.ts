@@ -42,7 +42,7 @@ import {
 import { MemoryMcpError } from './mcp/server/index.js';
 import type { SealedDelegatedSessionPayload } from './wallet-oauth/workload-sealer.js';
 import { ensureDir0700, loadMachineCryptoKeys } from './worker-machine-keys.js';
-import { killProcessTree, type UseBwrapMode } from './worker-sandbox.js';
+import { killProcessTree } from './worker-sandbox.js';
 
 export { ensureSealedMachinePublicKeys } from './worker-machine-keys.js';
 
@@ -51,8 +51,6 @@ export interface WorkerMachineRuntimeOptions {
   ownerDid: string;
   dataDir: string;
   defaultDwnEndpoints?: string[];
-  useBwrap?: UseBwrapMode;
-  bwrapBinary?: string;
   remoteBuilderUrl?: string;
   remoteBuilderFetch?: typeof fetch;
   onPrepareSuspend?: () => Promise<void>;
@@ -70,10 +68,7 @@ export interface WorkerMachineRuntimeOptions {
  * - Strictly bound to ONE `ownerDid`.
  * - Persists `/data/enclave-keys.sealed.json` (`0600`) and `/data/worker-state.sqlite` (`0600`, WAL).
  * - NEVER writes `identity.json` to disk and NEVER retains `workerPrivateKeyJwk` on any JS object.
- * - Holds unsealed worker Ed25519 keys solely as non-extractable Web Crypto `CryptoKey`s in a RAM `Map`
- *   that is `.clear()`ed on `prepareSuspend()` and `close()`.
- * - Persists FIDES taint labels across runs on `WorkerContextRecord` & `WorkerMemoryRecord` to defeat
- *   cross-run FIDES laundering.
+ * - Holds unsealed enclave P-256 ECDH private keys solely as non-extractable Web Crypto `CryptoKey`s in RAM.
  */
 export class WorkerMachineRuntime {
   readonly machineId: string;
@@ -115,8 +110,6 @@ export class WorkerMachineRuntime {
 
     this.appArtifacts = new MicroAppArtifactStore({
       rootDir: join(this.dataDir, 'personal-apps'),
-      useBwrap: options.useBwrap,
-      bwrapBinary: options.bwrapBinary,
       activeChildrenSink: this.activeSandboxChildren,
       ...(options.remoteBuilderUrl ? { remoteBuilderUrl: options.remoteBuilderUrl } : {}),
       ...(options.remoteBuilderFetch ? { remoteBuilderFetch: options.remoteBuilderFetch } : {}),
@@ -166,7 +159,7 @@ export class WorkerMachineRuntime {
     this.getDelegatedSessionStmt = this.db.prepare(`SELECT * FROM delegated_dwn_sessions WHERE context_id = ?`);
     this.deleteDelegatedSessionStmt = this.db.prepare(`DELETE FROM delegated_dwn_sessions WHERE context_id = ?`);
 
-    this.keysPromise = loadMachineCryptoKeys(this.dataDir, this.ownerDid, this.machineId);
+    this.keysPromise = loadMachineCryptoKeys(this.dataDir, this.ownerDid);
   }
 
   async getPublicKeys(): Promise<{ enclavePublicKeyJwk: JsonWebKey }> {

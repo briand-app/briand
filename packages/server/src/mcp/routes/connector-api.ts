@@ -15,7 +15,6 @@ function buildPublicOAuthSetupBundle(baseUrl: string): ConnectorConnectionBundle
   const vscodePayload = encodeURIComponent(JSON.stringify({ name: 'briand', type: 'http', url: mcpUrl }));
   return {
     mcpUrl,
-    baseMcpUrl: mcpUrl,
     claudeCodeCommand: `claude mcp add --transport http briand ${mcpUrl}`,
     codexCommand: `codex mcp add briand --url ${mcpUrl}`,
     openCodeCommand: `opencode mcp add briand --url ${mcpUrl}`,
@@ -32,16 +31,11 @@ interface ConnectorApiDeps {
   oauthIssuer: OAuthIssuer;
 }
 
-async function buildConnectionsAndImpacts(
+async function buildConnectorImpacts(
   options: RemoteMcpRouterOptions,
   ownerDid: string,
   connectors: readonly ConnectorRegistrationEntry[],
-  publicSetup: ConnectorConnectionBundle,
-): Promise<{
-  connections: Record<string, ConnectorConnectionBundle>;
-  impacts: Record<string, ConnectorReplacementImpact>;
-}> {
-  const connections: Record<string, ConnectorConnectionBundle> = {};
+): Promise<Record<string, ConnectorReplacementImpact>> {
   const impacts: Record<string, ConnectorReplacementImpact> = {};
   const ownerApps = options.background
     ? await options.background
@@ -51,7 +45,6 @@ async function buildConnectionsAndImpacts(
     : [];
   for (const conn of connectors) {
     if (conn.revokedAt) continue;
-    connections[conn.clientId] = publicSetup;
     const lineage = connectorLineageGeneration(conn);
     const pendingJobs = options.background
       ? options.background.coordinator.jobs.actorJobs(ownerDid, conn.spiffeId, lineage).length
@@ -79,7 +72,7 @@ async function buildConnectionsAndImpacts(
       collections,
     };
   }
-  return { connections, impacts };
+  return impacts;
 }
 
 async function assertConnectorModuleGrantReady(
@@ -205,18 +198,17 @@ export function mountConnectorApiRoutes(app: express.Express, deps: ConnectorApi
 
   connectorApiRouter.get('/', async (req, res, next) => {
     try {
-      const ownerDid =
-        req.query.connections === '1' ? await auth.requireManagement(req, { fresh: true }) : requireBrowserAccount(req);
+      const includeImpacts = req.query.connections === '1';
+      const ownerDid = includeImpacts ? await auth.requireManagement(req, { fresh: true }) : requireBrowserAccount(req);
       const baseUrl = resolveSafeBaseUrl(oauthIssuer, req);
       const connectors = oauthIssuer.connectController.listConnectorsForOwner(ownerDid);
-      const publicSetup = buildPublicOAuthSetupBundle(baseUrl);
       // Credential-free OAuth setup bundle: never mint bearer tokens during listing or UI refresh.
-      const { connections, impacts } = await buildConnectionsAndImpacts(options, ownerDid, connectors, publicSetup);
+      const setup = buildPublicOAuthSetupBundle(baseUrl);
+      const impacts = includeImpacts ? await buildConnectorImpacts(options, ownerDid, connectors) : undefined;
       res.json({
         connectors,
-        setup: publicSetup,
-        connections,
-        impacts,
+        setup,
+        ...(impacts ? { impacts } : {}),
         backgroundSync: Boolean(options.background),
       });
     } catch (err) {

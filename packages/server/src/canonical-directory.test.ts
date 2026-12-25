@@ -135,7 +135,6 @@ test('the browser, connector and capture registries discover the canonical list 
     getEnbox: async () => {
       throw new Error('offline');
     },
-    authorizeProtocol: async () => {},
   });
   const uris = PROTOCOL_CATALOG.map(bundle => bundle.definition.module);
   assert.equal(new Set(uris).size, uris.length, 'Each canonical URI must have one owner');

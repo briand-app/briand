@@ -232,9 +232,7 @@ const breaks = d =>
     (d.code >= 17000 && d.code < 18000) ||
     breakingCodes.has(d.code) ||
     (d.code === 2339 &&
-      /does not exist on type '(?:typeof |GuardedModuleStore')/.test(
-        ts.flattenDiagnosticMessageText(d.messageText, ' '),
-      )));
+      /does not exist on type '(?:typeof |AppStoreApi')/.test(ts.flattenDiagnosticMessageText(d.messageText, ' '))));
 
 const appPath = resolve('src/App.tsx');
 

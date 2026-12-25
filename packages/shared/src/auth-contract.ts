@@ -3,7 +3,7 @@ import { sha256Hex } from './capability-contract';
 
 /** Inference sign-in binds a browser key to a signed public owner association.
  * No private/decryption key or usable server delegation is transferred. */
-export const INFERENCE_AUTH_PURPOSE = 'enbox-inference-session-v2';
+const INFERENCE_AUTH_PURPOSE = 'enbox-inference-session-v2';
 export const ACCOUNT_GRANT_PROTOCOL = BRIAND_PROTOCOL_URI;
 export interface InferenceChallenge {
   id: string;

@@ -41,7 +41,7 @@ export async function toDataStream(data: unknown): Promise<ReadableStream<Uint8A
   throw new Error(`Unsupported DWN RPC data payload: ${typeof data}`);
 }
 
-export function normalizeRawDwnMessage(message: unknown): GenericMessage {
+function normalizeRawDwnMessage(message: unknown): GenericMessage {
   if (message && typeof message === 'object' && typeof (message as { toJSON?: unknown }).toJSON === 'function') {
     const serialized = (message as { toJSON: () => unknown }).toJSON();
     return (typeof serialized === 'string' ? JSON.parse(serialized) : serialized) as GenericMessage;
@@ -167,7 +167,7 @@ export async function createBackgroundDwnHarness(options: { startWithoutStock?: 
     agent: harness.agent,
     providerDid: owner.did.uri,
     transport: 'relay',
-    verifiedRequesterOrigin: 'https://briand.pages.dev',
+    verifiedRequesterOrigin: 'https://briand.app',
     request: { appName: 'Background test', permissionRequests: normalizeModuleRequests(requestedModules) },
   });
   const allowedModules = requestedModules.map(item => item.module.definition.module);
@@ -226,7 +226,7 @@ export async function createBackgroundDwnHarness(options: { startWithoutStock?: 
         agent: harness.agent,
         providerDid: owner.did.uri,
         transport: 'relay',
-        verifiedRequesterOrigin: 'https://briand.pages.dev',
+        verifiedRequesterOrigin: 'https://briand.app',
         request: {
           appName: 'Module permission test',
           delegateDid: sessionPayload.delegatePortableDid.uri,
@@ -257,7 +257,7 @@ export async function createBackgroundDwnHarness(options: { startWithoutStock?: 
         agent: harness.agent,
         providerDid: owner.did.uri,
         transport: 'relay',
-        verifiedRequesterOrigin: 'https://briand.pages.dev',
+        verifiedRequesterOrigin: 'https://briand.app',
         request: { appName: 'Background test renewal', permissionRequests: normalizeModuleRequests(requestedModules) },
       });
       await pool.evictForConnector(owner.did.uri, BACKGROUND_CONTEXT_ID);

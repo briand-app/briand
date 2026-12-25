@@ -1,4 +1,4 @@
-import { useCallback, useEffect, useRef, useState, type FormEvent, type RefObject, type UIEvent } from 'react';
+import { useCallback, useEffect, useMemo, useRef, useState, type FormEvent, type RefObject, type UIEvent } from 'react';
 import { type AttachmentRef, sanitizeAttachmentRefs } from '@briand/shared/attachments';
 import type { JobProgressStep, JobSteeringNote } from '@briand/shared/background-jobs';
 import { isRecord } from '@briand/shared/record-schema';
@@ -16,14 +16,14 @@ import type { WorkspaceNavigationController } from '../shell/useWorkspaceNavigat
 import type { WorkspaceSessionController } from '../shell/useWorkspaceSession';
 import { applyAttachmentProgress } from './AttachmentComposer';
 import { deriveChatTurnState } from './chat-turn-selectors';
-import type { ChatSendFn, ChatSendOptions, FailedTurnState, PendingAppIdea, VoiceTurnCallbacks } from './types';
+import { deletedRepliesStorageKey, pruneDeletedReplyIdsForJobs, readDeletedReplyIds } from './deleted-messages';
+import type { ChatSendFn, ChatSendOptions, FailedTurnState, PendingAppIdea } from './types';
 import type { ChatAttachmentsController } from './useChatAttachments';
 import { useChatMutations } from './useChatMutations';
 import { type ConversationViewSnapshot, type OutgoingDraftState, useConversationSync } from './useConversationSync';
 
 export interface ChatTurnBridge {
   onStopReadAloud: () => void;
-  isVoiceModeOpen: () => boolean;
 }
 
 export interface UseChatTurnOptions {
@@ -125,6 +125,12 @@ export function useChatTurn({ session, data, nav, attachments, bridgeRef }: UseC
   const [turnStartedAt, setTurnStartedAt] = useState<number | null>(null);
   const [elapsedSec, setElapsedSec] = useState(0);
   const [dismissedFailedJobIds, setDismissedFailedJobIds] = useState<string[]>([]);
+  const [deletedRevision, setDeletedRevision] = useState(0);
+  const bumpDeletedRevision = useCallback(() => setDeletedRevision(n => n + 1), []);
+  const deletedMessageIds = useMemo(() => {
+    void deletedRevision;
+    return browser.did && selected ? readDeletedReplyIds(browser.did, selected) : [];
+  }, [browser.did, selected, deletedRevision]);
   const [failedTurn, setFailedTurn] = useState<FailedTurnState | null>(null);
   const [pendingAppIdea, setPendingAppIdea] = useState<PendingAppIdea | null>(null);
   const [showScroll, setShowScroll] = useState(false);
@@ -182,6 +188,7 @@ export function useChatTurn({ session, data, nav, attachments, bridgeRef }: UseC
     pendingConversationId,
     focusedMessageId,
     dismissedFailedJobIds,
+    deletedMessageIds,
     failedTurn,
   });
   const { conversationWaits, conversationWork, shownMessages, conversationFailed } = derived;
@@ -196,6 +203,29 @@ export function useChatTurn({ session, data, nav, attachments, bridgeRef }: UseC
     setTurnSteerings([]);
     setTurnStatus('Thinking');
   }, []);
+
+  useEffect(() => {
+    const owner = browser.did;
+    if (!owner) return;
+    const key = deletedRepliesStorageKey(owner);
+    const onStorage = (event: StorageEvent) => {
+      if (event.key === null || event.key === key) bumpDeletedRevision();
+    };
+    window.addEventListener('storage', onStorage);
+    return () => window.removeEventListener('storage', onStorage);
+  }, [browser.did, bumpDeletedRevision]);
+
+  useEffect(() => {
+    if (!browser.did || backgroundWork.loading || backgroundWork.error || backgroundWork.owner !== browser.did) return;
+    if (pruneDeletedReplyIdsForJobs(browser.did, backgroundWork.jobs)) bumpDeletedRevision();
+  }, [
+    browser.did,
+    backgroundWork.loading,
+    backgroundWork.error,
+    backgroundWork.owner,
+    backgroundWork.jobs,
+    bumpDeletedRevision,
+  ]);
 
   const sync = useConversationSync({
     owner: browser.did,
@@ -238,6 +268,7 @@ export function useChatTurn({ session, data, nav, attachments, bridgeRef }: UseC
     setMessages,
     setFeedbackModal,
     setDismissedFailedJobIds,
+    onDeletedRepliesChanged: bumpDeletedRevision,
     setFailedTurn,
     busy,
     conversationWorkCount: conversationWork.length,
@@ -288,7 +319,6 @@ export function useChatTurn({ session, data, nav, attachments, bridgeRef }: UseC
     event?: FormEvent,
     customMessage?: string,
     preservedAttachments?: AttachmentRef[],
-    voiceHooks?: VoiceTurnCallbacks & { voiceMode?: boolean },
     options?: ChatSendOptions,
   ) => {
     event?.preventDefault();
@@ -301,8 +331,7 @@ export function useChatTurn({ session, data, nav, attachments, bridgeRef }: UseC
       customMessage === undefined ||
       Boolean(options?.fromDictation || options?.quickCapture || options?.retryDraftAttachments);
     const sendingDrafts = useDraftAttachments ? draftAttachments : [];
-    const isQuickCapture =
-      options?.quickCapture === true || (!rawDraft.trim() && sendingDrafts.length > 0 && !voiceHooks?.voiceMode);
+    const isQuickCapture = options?.quickCapture === true || (!rawDraft.trim() && sendingDrafts.length > 0);
     const isVoiceDump = Boolean(
       options?.fromDictation || (customMessage === undefined && draftFromDictationRef.current),
     );
@@ -315,11 +344,9 @@ export function useChatTurn({ session, data, nav, attachments, bridgeRef }: UseC
       enablingAttachments ||
       removingAttachment
     ) {
-      if (voiceHooks) voiceHooks.onError('Briand is still busy — try again in a moment.');
       return;
     }
     if (!status?.connected || needsRenewal) {
-      voiceHooks?.onError('Connect your wallet before using voice mode.');
       const trimmed = rawDraft.trim();
       void (needsRenewal
         ? renewBrowser({
@@ -336,10 +363,7 @@ export function useChatTurn({ session, data, nav, attachments, bridgeRef }: UseC
     const typedDraft = rawDraft;
     const content = rawDraft.trim();
     const turnOwner = browserData.getSnapshot().did;
-    if (!turnOwner) {
-      if (voiceHooks) voiceHooks.onError('Connect your wallet before using voice mode.');
-      return;
-    }
+    if (!turnOwner) return;
     const turnGeneration = sync.selectionGeneration.current;
     const isCurrentTurn = () =>
       sync.selectionGeneration.current === turnGeneration && browserData.getSnapshot().did === turnOwner;
@@ -423,7 +447,6 @@ export function useChatTurn({ session, data, nav, attachments, bridgeRef }: UseC
     controller.current = abort;
     retrySignInNow();
     try {
-      let voiceWaitInfo: { kind: 'permission' | 'review' | 'configuration'; detail?: string } | undefined;
       const reply = await runBackgroundAssistant({
         logicalIds,
         conversationId: id,
@@ -431,7 +454,6 @@ export function useChatTurn({ session, data, nav, attachments, bridgeRef }: UseC
         attachments: sendingDrafts.map(({ uploadId, file, ref }) => ({ uploadId, file, ref })),
         ...(carriedAttachments.length ? { savedAttachments: carriedAttachments } : {}),
         message: content,
-        ...(voiceHooks?.voiceMode ? { voiceMode: true } : {}),
         ...(isQuickCapture ? { quickCapture: true } : {}),
         ...(isVoiceDump ? { voiceDump: true } : {}),
         signal: abort.signal,
@@ -445,10 +467,7 @@ export function useChatTurn({ session, data, nav, attachments, bridgeRef }: UseC
             if (controller.current === abort) activeJobIdRef.current = streamEvent.job.id;
           }
           if (streamEvent.type === 'status' && sameView) {
-            if (typeof streamEvent.status === 'string') {
-              setTurnStatus(streamEvent.status);
-              voiceHooks?.onStatus(streamEvent.status);
-            }
+            if (typeof streamEvent.status === 'string') setTurnStatus(streamEvent.status);
             if (Array.isArray(streamEvent.steps)) setTurnSteps(streamEvent.steps as JobProgressStep[]);
             if (Array.isArray(streamEvent.steerings)) setTurnSteerings(streamEvent.steerings as JobSteeringNote[]);
           }
@@ -505,27 +524,16 @@ export function useChatTurn({ session, data, nav, attachments, bridgeRef }: UseC
           }
           if (streamEvent.type === 'delta' && sameView) {
             const deltaText = String(streamEvent.content || '');
-            if (deltaText) voiceHooks?.onDelta(deltaText);
             setMessages(previous =>
               previous.map(message =>
                 message.id === placeholder ? { ...message, content: message.content + deltaText } : message,
               ),
             );
           }
-          if (streamEvent.type === 'answer-ready' && sameView) {
-            voiceHooks?.onAnswerReady?.(String(streamEvent.content || ''));
-          }
-          if (streamEvent.type === 'waiting' && sameView) {
-            voiceWaitInfo = {
-              kind: streamEvent.kind as 'permission' | 'review' | 'configuration',
-              detail: typeof streamEvent.detail === 'string' ? streamEvent.detail : undefined,
-            };
-          }
           if (streamEvent.type === 'done' && sameView) {
             const finalMessage = streamEvent.message as Message;
             setMessages(previous => previous.map(message => (message.id === placeholder ? finalMessage : message)));
             setRuns(previous => [...previous, streamEvent.run as Run]);
-            voiceHooks?.onDone(finalMessage.content || '');
           }
         },
       });
@@ -536,13 +544,6 @@ export function useChatTurn({ session, data, nav, attachments, bridgeRef }: UseC
         setMessages(previous => previous.filter(message => message.id !== placeholder));
         backgroundWork.reload();
         void pendingReviews.refresh();
-        if (voiceHooks) {
-          if (voiceWaitInfo) {
-            voiceHooks.onWaiting(voiceWaitInfo.kind, voiceWaitInfo.detail);
-          } else {
-            voiceHooks.onError('Lost live connection — Briand is still working in the background.');
-          }
-        }
       }
     } catch (err) {
       if (!isCurrentTurn()) return;
@@ -571,7 +572,6 @@ export function useChatTurn({ session, data, nav, attachments, bridgeRef }: UseC
         const failureCode = abort.signal.aborted ? undefined : errorCodeOf(err);
         setError(failureMessage);
         setErrorCode(failureCode);
-        voiceHooks?.onError(failureMessage);
         setFailedTurn({
           ...baseFailed,
           ...(activeJobIdRef.current ? { jobId: activeJobIdRef.current } : {}),
@@ -604,12 +604,7 @@ export function useChatTurn({ session, data, nav, attachments, bridgeRef }: UseC
       void refreshData().catch(err => {
         if (browserData.getSnapshot().did === turnOwner) setAppError(err);
       });
-      if (
-        !voiceHooks &&
-        !bridgeRef.current?.isVoiceModeOpen() &&
-        isCurrentTurn() &&
-        conversationView.current.workspaceView === 'chat'
-      ) {
+      if (isCurrentTurn() && conversationView.current.workspaceView === 'chat') {
         composerRef.current?.focus();
       }
     }

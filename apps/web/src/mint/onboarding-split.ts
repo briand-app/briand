@@ -37,7 +37,7 @@ export function isAllowedWalletOrigin(origin: string, extraAllowed: readonly str
     return false;
   }
   const normalized = parsed.origin;
-  const defaults = [DEFAULT_WALLET_URL, 'https://wallet.enbox.id', 'https://orange-enbox-wallet.pages.dev'];
+  const defaults = [DEFAULT_WALLET_URL, 'https://wallet.enbox.id'];
   for (const allowed of [...defaults, ...extraAllowed]) {
     if (!allowed) continue;
     try {
@@ -146,22 +146,6 @@ export async function claimInviteAndSplitForWalletUnlocked(params: {
     storageMbPerNode: plan.storageMbPerNode,
     remainingCredits: countMintTokenCredits(remaining, config),
   };
-}
-
-export async function claimInviteAndSplitForWallet(params: {
-  inviteCode?: string | null;
-  blindTokenEndpoints: number;
-  mintUrl?: string;
-  storage?: StorageLike;
-  fetchFn?: typeof fetch;
-}): Promise<{
-  mintUrl: string;
-  tokens: BlindToken[];
-  blocksPerEndpoint: number;
-  storageMbPerNode: number;
-  remainingCredits: number;
-}> {
-  return withBrowserLock('enbox-mint:onboarding', () => claimInviteAndSplitForWalletUnlocked(params));
 }
 
 export function createStarterStorageMessageListener(options: StarterStorageMessageListenerOptions): () => void {

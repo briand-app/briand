@@ -26,7 +26,7 @@ import { assertReadOnlyGrants } from './wallet-oauth/transactions/grants.js';
 import { WalletConnectError } from './wallet-oauth/wallet-transactions.js';
 
 const TEST_DWN_URL = 'https://wallet-selected.service.test/dwn';
-const WALLET_ORIGIN = 'https://orange-enbox-wallet.pages.dev';
+const WALLET_ORIGIN = 'https://wallet.enbox.id';
 
 async function openRelayRequest(connectUri: string, fetchHeaders?: Record<string, string>) {
   const parsedUri = parseWalletConnectUri(connectUri)!;
@@ -50,14 +50,12 @@ test('@enbox/connect v0.1.30 delegate-read relay transport, SAS handshake, idemp
   try {
     const fixedChallenge = 'fixed-challenge-token-for-replay-test-0001';
     const tx = await srv.issuer.walletTransactions.beginConnectTransaction({
-      mode: 'delegate-read',
       transportBaseUrl: srv.baseUrl,
       challengeOverride: fixedChallenge,
     });
     await assert.rejects(
       () =>
         srv.issuer.walletTransactions.beginConnectTransaction({
-          mode: 'delegate-read',
           transportBaseUrl: srv.baseUrl,
           challengeOverride: fixedChallenge,
         }),
@@ -148,7 +146,6 @@ test('@enbox/connect v0.1.30 delegate-read relay transport, SAS handshake, idemp
     // Verify once & consume atomically -> complete endpoint reports completed
     const verified = await srv.issuer.walletTransactions.verifyWalletCallbackOnce({ transactionId: tx.transactionId });
     assert.equal(verified.session.ownerDid, wallet.ownerDid);
-    assert.equal(verified.session.mode, 'delegate-read');
     assert.equal(
       srv.issuer.walletTransactions.consumeVerifiedTransaction({
         transactionId: tx.transactionId,
@@ -162,7 +159,6 @@ test('@enbox/connect v0.1.30 delegate-read relay transport, SAS handshake, idemp
 
     // 5-attempt exhaustion when response is sealed with mismatched handshakeKey -> 429 verification-attempts-exhausted
     const txExhaust = await srv.issuer.walletTransactions.beginConnectTransaction({
-      mode: 'delegate-read',
       transportBaseUrl: srv.baseUrl,
     });
     const { requestJwe: jweExhaust, openedReq: openedExhaust } = await openRelayRequest(txExhaust.connectUri);
@@ -423,7 +419,6 @@ test('delegate-read OAuth connect requests only Briand + Profile and rejects unr
 
   try {
     const tx = await srv.issuer.walletTransactions.beginConnectTransaction({
-      mode: 'delegate-read',
       transportBaseUrl: srv.baseUrl,
     });
     const { openedReq } = await openRelayRequest(tx.connectUri);

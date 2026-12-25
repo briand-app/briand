@@ -29,12 +29,12 @@ This repository uses **Bun workspaces** (`bun.lock`, `turbo.json`):
 | Path | Package | Role |
 |---|---|---|
 | [`apps/web`](apps/web) | `@briand/web` | Consumer web app (`briand.app`): Chat, Inbox, Memory, Data, Apps, Connected tools, Search, and Settings. |
-| [`packages/server`](packages/server) | `@briand/server` | Workspace runtime, durable DWN capture engine, micro-app builder, MCP server, OAuth 2.1 bridge, and `bwrap`/`seccomp-bpf` sandbox. |
+| [`packages/server`](packages/server) | `@briand/server` | Workspace runtime, durable DWN capture engine, micro-app builder, MCP server, and OAuth 2.1 bridge. |
 | [`packages/shared`](packages/shared) | `@briand/shared` | Shared Enbox protocol definitions (`BriandProtocol`), record schemas, and auth contracts. |
 | [`packages/modules`](packages/modules) | `@briand/modules` | Canonical Enbox module directory and chat capture index. |
 | [`packages/microapp-runtime`](packages/microapp-runtime) | `@briand/microapp-runtime` | Maintained standalone micro-dapp shell, Enbox runtime, build validator, and JSON Schema validator. |
 | [`plugins/claude-code`](plugins/claude-code) | - | Standalone Claude Code plugin, session hooks, and `SKILL.md` for Briand MCP. |
-| [`docs`](docs) | - | Architecture notes for background execution, browser memory, CRDT sessions, and protocol safety. |
+| [`docs`](docs) | - | Architecture notes for background workspace execution and protocol safety. |
 
 ## Local Development
 
@@ -69,7 +69,7 @@ bun run smoke:app-export    # Verify clean standalone build of an exported micro
 
 - **Wallet-owned DWN storage:** Records, conversations, attachments, and app metadata live in the user's own DWN under scoped, revocable grants. DWN endpoints come from the wallet, never a Briand allowlist.
 - **Per-module consent and undo receipts:** Routine saves run only for modules the user enables. Sensitive writes pause for review and produce undoable receipts.
-- **Sandboxed builds and execution:** Code execution and micro-app builds run inside `bubblewrap` with a `seccomp-bpf` filter (or air-gapped builder containers). Published micro-apps run as standalone wallet-connected apps on isolated per-app origins (`*.on.briand.app`) with maintained runtime/schema validation, while unpublished drafts preview inside a zero-network sandbox iframe (`preview.on.briand.app/sandbox`).
+- **Sandboxed builds and execution:** Code execution and micro-app builds run in dedicated air-gapped builder containers (with Node `--permission` and process limits; production fails closed when builder URLs are unconfigured, while local development uses isolated child workspaces). Published micro-apps run as standalone wallet-connected apps on isolated per-app origins (`*.on.briand.app`) with maintained runtime/schema validation, while unpublished drafts preview inside a zero-network sandbox iframe (`preview.on.briand.app/sandbox`).
 
 ## License
 

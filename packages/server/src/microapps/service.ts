@@ -1,14 +1,12 @@
-import type { AppArtifact, RuntimeModuleBundle } from '@briand/shared/app-artifacts';
-import { FILES_PROTOCOL_URI } from '@briand/shared/files-protocol';
-import { findModule } from '@briand/shared/module-directory';
+import type { AppArtifact } from '@briand/shared/app-artifacts';
 import type { PersonalApp, PersonalAppVersion } from '@briand/shared/personal-apps';
-import { protocolPaths } from '@briand/shared/record-schema';
 import { APPS_PROTOCOL_URI } from '@briand/shared/workspace-protocol';
 import { withKeyedLock } from '../async-lock.js';
 import { JobExecutionError, type JobExecutionContext, type JobOutcome } from '../background-job-runner.js';
 import type { BackgroundWorkspace } from '../background-workspace.js';
 import { buildSourceZip } from '../microapp-artifacts.js';
 import { runAppBuild } from './build.js';
+import { collectRuntimeModuleBundles } from './permissions.js';
 import { runAppPublish } from './publish.js';
 import { hash, type MicroAppServiceOptions, type MutateAppRecordOptions } from './types.js';
 import { appIdPattern } from './validation.js';
@@ -144,18 +142,11 @@ export class MicroAppService {
     const version = (await this.versions(ownerDid, appId)).find(item => item.versionId === versionId);
     if (!version) return undefined;
     const directory = await this.workspace.capture.directory(ownerDid);
-    const byUri = new Map(directory.map(item => [item.bundle.definition.module, item.bundle]));
-    const modules: RuntimeModuleBundle[] = [];
-    const addModule = (uri: string) => {
-      if (modules.some(bundle => bundle.definition.module === uri)) return;
-      const bundle = byUri.get(uri) ?? (uri === FILES_PROTOCOL_URI ? findModule('files')?.bundle : undefined);
-      if (!bundle) return;
-      modules.push({ ...bundle, paths: protocolPaths(bundle) });
-      for (const dependency of Object.values(bundle.definition.uses ?? {})) addModule(dependency);
-    };
-    for (const binding of version.manifest.bindings) {
-      addModule(binding.module);
-    }
+    const modules = collectRuntimeModuleBundles(
+      version.manifest.bindings.map(binding => binding.module),
+      directory,
+      { fallbackFiles: true },
+    );
     const zip = await buildSourceZip({ manifest: version.manifest, modules, source: version.source });
     return { filename: `${version.appId}-${version.versionId}.zip`, zip };
   }

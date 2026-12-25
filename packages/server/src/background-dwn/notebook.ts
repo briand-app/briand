@@ -1,4 +1,3 @@
-import { DwnInterface } from '@enbox/agent';
 import type { Enbox } from '@enbox/api';
 import type { BackgroundDataOperation, BackgroundDataResult } from '@briand/shared/background-data';
 import { findModule } from '@briand/shared/module-directory';
@@ -11,7 +10,7 @@ import {
   type NotebookDeltaRecord,
 } from '@briand/shared/notebook-crdt';
 import { canonicalJson, type ProtocolBundle } from '@briand/shared/record-schema';
-import { executeOutboxWrite, writeBinaryRecord } from './outbox.js';
+import { writeBinaryRecord } from './outbox.js';
 import { BackgroundDwnError, digest, remoteError, type OutboxContext } from './types.js';
 
 const PAGE_CONTEXT_ID_RE = /^[a-zA-Z0-9]+\/[a-zA-Z0-9]+$/;
@@ -142,44 +141,30 @@ async function writeNotebookDelta(
 
   try {
     try {
-      const written = await executeOutboxWrite(ctx, {
+      const written = await writeBinaryRecord(
+        ctx,
         enbox,
         bundle,
-        module: NOTEBOOK_PROTOCOL_URI,
-        path: 'notebook/page/delta',
-        operationId: op.operationId,
-        sourceJobId: op.sourceJobId,
-        hash: semanticHash,
-        conflictMessage: 'This operation key was already used for different binary data.',
-        recordConflictMessage: 'The binary record already exists with different content.',
-        encryptionErrorMessage: 'The delegate could not prepare an encrypted binary write.',
-        assertActive,
-        prepare: async delegatedGrant => {
-          const deltas = await readNotebookDeltas(enbox, op.pageContextId, { unsentOnRefusal: true });
-          initialDeltaCount = deltas.length;
-          planned = planNotebookEdit(deltas, { mode: op.mode, text: op.text });
-          if (!planned.delta || !planned.delta.byteLength) {
-            throw new NotebookNoopError(planned.text, deltas.length);
-          }
-          assertActive();
-          const draft = await enbox.agent.processDwnRequest({
-            author: enbox.connectedDid,
-            target: enbox.connectedDid,
-            granteeDid: enbox.delegateDid,
-            messageType: DwnInterface.RecordsWrite,
-            store: false,
-            messageParams: {
-              module: NOTEBOOK_PROTOCOL_URI,
-              modulePath: 'notebook/page/delta',
-              dataFormat: 'application/octet-stream',
-              delegatedGrant,
-              parentContextId: op.pageContextId,
-            },
-            dataStream: new Blob([new Uint8Array(planned.delta)], { type: 'application/octet-stream' }),
-          });
-          return { draft };
+        {
+          module: NOTEBOOK_PROTOCOL_URI,
+          path: 'notebook/page/delta',
+          operationId: op.operationId,
+          parentContextId: op.pageContextId,
+          dataFormat: 'application/octet-stream',
+          digest: semanticHash,
+          ...(op.sourceJobId ? { sourceJobId: op.sourceJobId } : {}),
+          buildBytes: async () => {
+            const deltas = await readNotebookDeltas(enbox, op.pageContextId, { unsentOnRefusal: true });
+            initialDeltaCount = deltas.length;
+            planned = planNotebookEdit(deltas, { mode: op.mode, text: op.text });
+            if (!planned.delta || !planned.delta.byteLength) {
+              throw new NotebookNoopError(planned.text, deltas.length);
+            }
+            return planned.delta;
+          },
         },
-      });
+        assertActive,
+      );
       if (planned) {
         return {
           committed: true,

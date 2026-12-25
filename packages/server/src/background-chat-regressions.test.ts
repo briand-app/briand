@@ -511,7 +511,7 @@ test('Batch 1 chat correctness: authorizedModules prefetched, zombie state.saves
   let pass = 0;
   let [seedEventId, updateRefOut, imgs]: [string, unknown, string[]] = ['', undefined, []];
   let [failStatusLeft, statusCalls, memoryCalls, failTraceOnce, failSandbox] = [0, 0, 0, false, false];
-  const realSb = new LocalCodeSandboxRunner({ useBwrap: 'auto' });
+  const realSb = new LocalCodeSandboxRunner();
   const imgRes = {
     bytes: new Uint8Array(TINY_PNG),
     mimeType: 'image/png' as const,

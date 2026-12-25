@@ -3,6 +3,7 @@ import { BACKGROUND_JOB_KINDS, type BackgroundJobKind } from '@briand/shared/bac
 import { moduleDirectory, moduleFingerprintSource } from '@briand/shared/module-directory';
 import { isRecord, protocolPaths } from '@briand/shared/record-schema';
 import { createHash } from 'node:crypto';
+import { requireExactFields as exact } from './app/types.js';
 import type { BackgroundWorkspace, ReviewDecision } from './background-workspace.js';
 import type { ChangeFeed } from './change-feed.js';
 import type { InferenceAuth } from './inference-auth.js';
@@ -10,16 +11,25 @@ import { TurnError } from './http-error.js';
 import { JobExecutionError, JobWaitError } from './background-job-runner.js';
 import { detectCredentialLeak } from '@briand/shared/memory';
 import type { WebPushService } from './web-push.js';
-import { ROUTINE_CADENCES, ROUTINE_KINDS } from '@briand/shared/routines';
+
+const ROUTINE_FIELDS = [
+  'name',
+  'kind',
+  'prompt',
+  'cadence',
+  'hourLocal',
+  'timeZone',
+  'modules',
+  'allowWebSearch',
+  'stageReviews',
+  'notifyPush',
+  'enabled',
+] as const;
 
 const string = (value: unknown, label: string, max = 240): string => {
   if (typeof value !== 'string' || !value.trim() || value.length > max) throw new TurnError(400, `Invalid ${label}.`);
   return value.trim();
 };
-function exact(body: unknown, fields: string[]): asserts body is Record<string, any> {
-  if (!isRecord(body) || Object.keys(body).some(key => !fields.includes(key)))
-    throw new TurnError(400, 'Unsupported request fields.');
-}
 export function createBackgroundRouter(options: {
   auth: InferenceAuth;
   workspace: BackgroundWorkspace;
@@ -153,49 +163,13 @@ export function createBackgroundRouter(options: {
   });
   router.post('/jobs/:id/steer', async (req, res) => {
     exact(req.body, ['text']);
-    const text = string(req.body.text, 'steering note', 1500);
-    try {
-      res.status(202).json(await workspace.steerJob(owner(req), string(req.params.id, 'job ID'), text));
-    } catch (error) {
-      const code = (error as { code?: string }).code;
-      const status = (error as { status?: number }).status;
-      if (status && code)
-        throw Object.assign(new TurnError(status, error instanceof Error ? error.message : 'Steering rejected.'), {
-          code,
-        });
-      throw error;
-    }
+    res.status(202).json(await workspace.steerJob(owner(req), string(req.params.id, 'job ID'), req.body.text));
   });
   router.post('/jobs/:id/plan', async (req, res) => {
     exact(req.body, ['action', 'steps', 'userNote']);
-    const action = req.body.action === 'approve' ? 'approve' : req.body.action === 'skip' ? 'skip' : undefined;
-    if (!action) throw new TurnError(400, 'Choose "approve" or "skip".');
-    if (req.body.steps !== undefined && (!Array.isArray(req.body.steps) || req.body.steps.length > 8)) {
-      throw new TurnError(400, 'Provide at most 8 plan steps.');
-    }
-    if (req.body.userNote !== undefined && (typeof req.body.userNote !== 'string' || req.body.userNote.length > 800)) {
-      throw new TurnError(400, 'Plan note must be 800 characters or fewer.');
-    }
-    try {
-      const job = await workspace.decideTurnPlan(owner(req), string(req.params.id, 'job ID'), {
-        action,
-        ...(req.body.steps !== undefined ? { steps: req.body.steps } : {}),
-        ...(req.body.userNote !== undefined ? { userNote: req.body.userNote } : {}),
-      });
-      res.status(202).json({ job });
-    } catch (error) {
-      const code = (error as { code?: string }).code;
-      const status = (error as { status?: number }).status;
-      if (status && code)
-        throw Object.assign(new TurnError(status, error instanceof Error ? error.message : 'Plan decision rejected.'), {
-          code,
-        });
-      throw error;
-    }
-  });
-  router.post('/directory/notify', (req, res) => {
-    workspace.notifyDirectoryChanged(owner(req));
-    res.json({ ok: true });
+    res.status(202).json({
+      job: await workspace.decideTurnPlan(owner(req), string(req.params.id, 'job ID'), req.body as any),
+    });
   });
   router.post('/session', async (req, res) => {
     exact(req.body, ['grantGeneration', 'allowedProtocols', 'envelope']);
@@ -319,7 +293,6 @@ export function createBackgroundRouter(options: {
     const { items, backgroundConnected } = await beforeBackgroundSession(() => workspace.reviews(owner(req)));
     res.json({ reviews: items, backgroundConnected });
   });
-  // One request's records are decided together; the single-review form is kept for older tabs.
   const reviewDecision = (value: unknown): ReviewDecision => {
     if (!isRecord(value)) throw new TurnError(400, 'Invalid review decision.');
     exact(value, ['reviewId', 'verdict', 'data', 'recordId', 'parentContextId', 'fileLinks', 'keepOriginalFiles']);
@@ -380,16 +353,13 @@ export function createBackgroundRouter(options: {
     res.json({ versions: versions.map(({ source: _source, ...version }) => version) });
   });
   router.get('/apps/:id/versions/:version/artifact', async (req, res) => {
-    const artifact = await workspace.microapps.artifact(
-      owner(req),
-      string(req.params.id, 'app ID'),
-      string(req.params.version, 'version ID'),
+    res.json(
+      await workspace.microapps.artifact(
+        owner(req),
+        string(req.params.id, 'app ID'),
+        string(req.params.version, 'version ID'),
+      ),
     );
-    if (req.query.preview === '1') {
-      // In-app previews render builder-captured screenshots and only need manifest.json
-      // for external-service disclosure.
-      res.json({ ...artifact, files: artifact.files.filter(file => file.path === 'manifest.json') });
-    } else res.json(artifact);
   });
   router.get('/apps/:id/versions/:version/source.zip', async (req, res) => {
     const exported = await workspace.microapps.exportAppSourceZip(
@@ -444,58 +414,11 @@ export function createBackgroundRouter(options: {
     res.json(workspace.routines.list(owner(req)));
   });
   router.post('/routines', (req, res) => {
-    exact(req.body, [
-      'name',
-      'kind',
-      'prompt',
-      'cadence',
-      'hourLocal',
-      'timeZone',
-      'modules',
-      'allowWebSearch',
-      'stageReviews',
-      'notifyPush',
-      'enabled',
-    ]);
-    const kind =
-      typeof req.body.kind === 'string' && (ROUTINE_KINDS as readonly string[]).includes(req.body.kind)
-        ? req.body.kind
-        : undefined;
-    if (!kind) throw new TurnError(400, 'Choose "briefing" or "watch".');
-    const cadence =
-      typeof req.body.cadence === 'string' && (ROUTINE_CADENCES as readonly string[]).includes(req.body.cadence)
-        ? req.body.cadence
-        : undefined;
-    if (!cadence) throw new TurnError(400, 'Choose a valid cadence.');
-    const routine = workspace.routines.create(owner(req), {
-      name: string(req.body.name, 'routine name', 80),
-      kind: kind as 'briefing' | 'watch',
-      prompt: string(req.body.prompt, 'routine instructions', 2_000),
-      cadence: cadence as 'hourly' | 'every_6h' | 'daily' | 'weekdays' | 'weekly',
-      ...(req.body.hourLocal !== undefined ? { hourLocal: req.body.hourLocal } : {}),
-      ...(req.body.timeZone !== undefined ? { timeZone: req.body.timeZone } : {}),
-      ...(req.body.modules !== undefined ? { modules: req.body.modules } : {}),
-      ...(req.body.allowWebSearch !== undefined ? { allowWebSearch: Boolean(req.body.allowWebSearch) } : {}),
-      ...(req.body.stageReviews !== undefined ? { stageReviews: Boolean(req.body.stageReviews) } : {}),
-      ...(req.body.notifyPush !== undefined ? { notifyPush: Boolean(req.body.notifyPush) } : {}),
-      ...(req.body.enabled !== undefined ? { enabled: Boolean(req.body.enabled) } : {}),
-    });
-    res.status(201).json({ routine });
+    exact(req.body, ROUTINE_FIELDS);
+    res.status(201).json({ routine: workspace.routines.create(owner(req), req.body as any) });
   });
   router.patch('/routines/:id', (req, res) => {
-    exact(req.body, [
-      'name',
-      'kind',
-      'prompt',
-      'cadence',
-      'hourLocal',
-      'timeZone',
-      'modules',
-      'allowWebSearch',
-      'stageReviews',
-      'notifyPush',
-      'enabled',
-    ]);
+    exact(req.body, ROUTINE_FIELDS);
     const routine = workspace.routines.update(owner(req), string(req.params.id, 'routine ID', 160), req.body);
     res.json({ routine });
   });

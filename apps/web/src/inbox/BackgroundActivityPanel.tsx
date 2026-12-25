@@ -12,6 +12,7 @@ import { JobAccessPrompt, waitsForWallet } from './JobAccessCard';
 import TurnPlanCard, { jobPlanPreview } from '../chat/TurnPlanCard';
 import { ReviewRequest, reviewRequests, useReviews } from './ReviewRequest';
 import { AppBuildCard } from '../apps/ContextApp';
+import { MemorySuggestionCard } from '../memory/MemorySuggestionCard';
 import { BriandMark } from '../shared/BriandMark';
 import { jobStep } from '../job-progress';
 import { RoutinesPanel } from './RoutinesPanel';
@@ -594,36 +595,22 @@ export default function BackgroundActivityPanel({
               ))}
               {!jobId &&
                 memories.map(memory => (
-                  <article className="capture-review-card" key={memory.id}>
-                    <div>
-                      <span className="pill">Suggested memory</span>
-                      <p>{memory.content}</p>
-                    </div>
-                    <div className="review-actions">
-                      <button
-                        className="button primary"
-                        disabled={!!busy}
-                        onClick={() =>
-                          void act(memory.id, async () => {
-                            await onConfirmMemory?.(memory);
-                          })
-                        }
-                      >
-                        Confirm
-                      </button>
-                      <button
-                        className="button secondary"
-                        disabled={!!busy}
-                        onClick={() =>
-                          void act(memory.id, async () => {
-                            await onDismissMemory?.(memory);
-                          })
-                        }
-                      >
-                        Dismiss
-                      </button>
-                    </div>
-                  </article>
+                  <MemorySuggestionCard
+                    key={memory.id}
+                    memory={memory}
+                    variant="inbox"
+                    disabled={!!busy}
+                    onConfirm={target =>
+                      void act(target.id, async () => {
+                        await onConfirmMemory?.(target);
+                      })
+                    }
+                    onDismiss={target =>
+                      void act(target.id, async () => {
+                        await onDismissMemory?.(target);
+                      })
+                    }
+                  />
                 ))}
             </section>
           )}
@@ -648,7 +635,7 @@ export default function BackgroundActivityPanel({
             <div className="background-job-list">{recentVisible.map(renderJob)}</div>
           </section>
           {receipts.length > 0 && (
-            <details className="legacy-review">
+            <details className="activity-archive">
               <summary>Recently saved ({receipts.slice(0, 30).length})</summary>
               <div className="background-job-list">
                 {receipts.slice(0, 30).map(receipt => {
@@ -687,7 +674,7 @@ export default function BackgroundActivityPanel({
             </details>
           )}
           {!jobId && activityLogJobs.length > 0 && (
-            <details className="legacy-review">
+            <details className="activity-archive">
               <summary>Activity log ({activityLogJobs.length})</summary>
               <div className="background-job-list">{activityLogJobs.slice(0, 40).map(renderJob)}</div>
             </details>

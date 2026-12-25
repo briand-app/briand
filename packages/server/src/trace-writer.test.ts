@@ -2,7 +2,7 @@ import assert from 'node:assert/strict';
 import { join } from 'node:path';
 import test from 'node:test';
 import { BRIAND_PROTOCOL_URI } from '@briand/shared/briand-protocol';
-import { formatReasoningDetails, type AssistantTurnTrace } from '@briand/shared/traces';
+import type { AssistantTurnTrace } from '@briand/shared/traces';
 import { internalWorkspaceBundle } from '@briand/shared/workspace-protocol';
 import { BackgroundDwnStore } from './background-dwn-store.js';
 import { BackgroundJobRunner } from './background-job-runner.js';
@@ -103,14 +103,4 @@ test('writeTrace stores normal traces directly and trims oversized traces below 
     dwn.close();
     await f.close();
   }
-});
-
-test('formatReasoningDetails extracts text/summary lines and handles encrypted fallback', () => {
-  assert.deepEqual([formatReasoningDetails(undefined), formatReasoningDetails([])], [undefined, undefined]);
-  assert.equal(
-    formatReasoningDetails(['S1', { text: 'S2' }, { summary: 'S3' }, { type: 'reasoning.encrypted' }]),
-    'S1\nS2\nS3',
-  );
-  const enc = [{ type: 'reasoning.encrypted', data: 'abc' }];
-  assert.equal(formatReasoningDetails(enc, { fallbackJson: true }), JSON.stringify(enc[0]));
 });

@@ -324,8 +324,8 @@ export async function runSessionSearch(
     messageId: messageId ?? '',
   });
   const resumedState = ctx.sessionCursors.resolveOpaqueCursor(rawCursor, binding);
-  const suppressed = ctx.options.store.listPurgedDigests
-    ? await ctx.options.store.listPurgedDigests()
+  const suppressed = ctx.options.store.listPurgedDigestsWithCoverage
+    ? (await ctx.options.store.listPurgedDigestsWithCoverage()).digests
     : new Set<string>();
 
   if (!ctx.options.store.querySessionsPage) {
@@ -510,13 +510,8 @@ async function syncConversationPayload(
     .update(`${entry.entryId}\0${source}\0${resolvedExtId}`)
     .digest('hex')
     .slice(0, 20);
-  const legacySessionId = `sync-${source}-${createHash('sha256').update(`${source}\0${resolvedExtId}`).digest('hex').slice(0, 20)}`;
   const sessionId = `sync-${source}-${digest}`;
-  if (
-    [sessionId, legacySessionId, resolvedExtId].some(
-      id => id && workspace.coordinator.jobs.isForgottenSource(entry.ownerDid, id),
-    )
-  ) {
+  if ([sessionId, resolvedExtId].some(id => id && workspace.coordinator.jobs.isForgottenSource(entry.ownerDid, id))) {
     throw new MemoryMcpError(
       'This conversation was forgotten. Start a new conversation before saving new information.',
       410,

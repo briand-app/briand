@@ -17,19 +17,18 @@ test('executeCodeLocally computes exact portfolio math, stats helpers, and stdou
   const prevSecret = process.env.SUPER_SECRET_TEST_KEY;
   process.env.SUPER_SECRET_TEST_KEY = 'must-never-leak-into-sandbox';
   try {
-    const out = await executeCodeLocally(
-      {
-        data: {
-          collections: {
-            positions: [
-              { id: 'p1', data: { symbol: 'AAPL', shares: 12, price: 225.5 } },
-              { id: 'p2', data: { symbol: 'NVDA', shares: 30, price: 140.25 } },
-              { id: 'p3', data: { symbol: 'MSFT', shares: 8, price: 420.1 } },
-            ],
-          },
-          params: { cash: 1500 },
+    const out = await executeCodeLocally({
+      data: {
+        collections: {
+          positions: [
+            { id: 'p1', data: { symbol: 'AAPL', shares: 12, price: 225.5 } },
+            { id: 'p2', data: { symbol: 'NVDA', shares: 30, price: 140.25 } },
+            { id: 'p3', data: { symbol: 'MSFT', shares: 8, price: 420.1 } },
+          ],
         },
-        code: `
+        params: { cash: 1500 },
+      },
+      code: `
           const rows = input.collections.positions.map(r => ({
             symbol: r.data.symbol,
             value: stats.round(r.data.shares * r.data.price, 2),
@@ -45,9 +44,7 @@ test('executeCodeLocally computes exact portfolio math, stats helpers, and stdou
             envLeakCheck: typeof process === 'undefined' ? 'no-process' : Object.keys(process.env || {}).length,
           };
         `,
-      },
-      { useBwrap: 'auto' },
-    );
+    });
 
     assert.equal(out.ok, true, out.error);
     assert.match(out.stdout, /Positions: 3 Equity:/);
@@ -76,10 +73,9 @@ test('executeCodeLocally parses RFC-4180 CSV attachments with quoted commas/newl
     '2026-11-03,"Trader Joe\'s",Groceries,87.45',
   ].join('\n');
 
-  const out = await executeCodeLocally(
-    {
-      files: [{ name: 'expenses.csv', content: csvContent }],
-      code: `
+  const out = await executeCodeLocally({
+    files: [{ name: 'expenses.csv', content: csvContent }],
+    code: `
         const rows = readCsv('expenses.csv');
         const byCategory = new Map();
         for (const r of rows) {
@@ -94,9 +90,7 @@ test('executeCodeLocally parses RFC-4180 CSV attachments with quoted commas/newl
         writeFile('summary.md', '# Spending\\n- Groceries: ' + values[0]);
         return { rowCount: rows.length, groceries: byCategory.get('Groceries'), note: rows[0]['Merchant, Note'] };
       `,
-    },
-    { useBwrap: 'auto' },
-  );
+  });
 
   assert.equal(out.ok, true, out.error);
   assert.deepEqual(out.result, {
@@ -118,13 +112,10 @@ test('executeCodeLocally parses RFC-4180 CSV attachments with quoted commas/newl
 });
 
 test('executeCodeLocally terminates infinite loops via timeout', async () => {
-  const out = await executeCodeLocally(
-    {
-      code: 'while (true) {}',
-      timeoutMs: 600,
-    },
-    { useBwrap: 'auto' },
-  );
+  const out = await executeCodeLocally({
+    code: 'while (true) {}',
+    timeoutMs: 600,
+  });
   assert.equal(out.ok, false);
   assert.match(out.error ?? '', /timed out/i);
 });
@@ -151,7 +142,7 @@ test('RemoteCodeSandboxRunner round-trips POST /run-code against builder server'
   }
 });
 
-test('executeCodeLocally blocks host-realm vm escapes, out-of-workdir fs reads, and child_process spawning even without bwrap', async () => {
+test('executeCodeLocally blocks host-realm vm escapes, out-of-workdir fs reads, and child_process spawning', async () => {
   const siblingDir = await mkdtemp(join(tmpdir(), 'briand-sibling-secret-'));
   const siblingSecretPath = join(siblingDir, '_data.json');
   await writeFile(siblingSecretPath, JSON.stringify({ secret: 'TOP_SECRET_SIBLING_SENTINEL' }), 'utf8');
@@ -232,34 +223,28 @@ test('executeCodeLocally blocks host-realm vm escapes, out-of-workdir fs reads, 
     ];
 
     for (const { label, code } of escapePayloads) {
-      const out = await executeCodeLocally(
-        {
-          files: [{ name: 'sample.json', content: '{"hello":"world"}' }],
-          code,
-        },
-        { useBwrap: false },
-      );
+      const out = await executeCodeLocally({
+        files: [{ name: 'sample.json', content: '{"hello":"world"}' }],
+        code,
+      });
       assert.equal(out.ok, false, `Expected escape attempt to fail: ${label}`);
       const combined = `${out.stdout}\n${out.stderr}\n${out.error ?? ''}\n${JSON.stringify(out.result ?? '')}`;
       assert.ok(!combined.includes('root:'), `Must never leak /etc/passwd (${label})`);
       assert.ok(!combined.includes('TOP_SECRET_SIBLING_SENTINEL'), `Must never leak sibling secret (${label})`);
     }
 
-    // Verify legitimate readTextFile / readJson / stats / writeFile still work cleanly without bwrap.
-    const legit = await executeCodeLocally(
-      {
-        files: [
-          { name: 'note.txt', content: 'hello world' },
-          { name: 'meta.json', content: '{"k":"v"}' },
-        ],
-        code: `
+    // Verify legitimate readTextFile / readJson / stats / writeFile still work cleanly.
+    const legit = await executeCodeLocally({
+      files: [
+        { name: 'note.txt', content: 'hello world' },
+        { name: 'meta.json', content: '{"k":"v"}' },
+      ],
+      code: `
           const total = stats.sum([1, 2, 3]);
           writeFile('out.txt', readTextFile('note.txt') + ':' + total);
           return { text: readTextFile('note.txt'), meta: readJson('meta.json'), total };
         `,
-      },
-      { useBwrap: false },
-    );
+    });
     assert.equal(legit.ok, true, legit.error);
     assert.deepEqual(legit.result, {
       text: 'hello world',
@@ -302,7 +287,7 @@ test('Node --permission boundary blocks /etc/passwd, sibling temp files, child_p
           }));
         `,
       ],
-      { useBwrap: false, timeoutMs: 5_000 },
+      { timeoutMs: 5_000 },
     );
     assert.equal(res.exitCode, 0, res.stderr);
     const parsed = JSON.parse(res.stdout.trim()) as Record<string, string>;
@@ -349,7 +334,7 @@ test('executeSandboxedCommand kills entire POSIX process group on timeout and ex
               setInterval(() => {}, 1000);
             `,
           ],
-          { useBwrap: false, timeoutMs: 400 },
+          { timeoutMs: 400 },
         ),
       (err: unknown) => err instanceof WorkerSandboxSecurityError && err.code === 'SANDBOX_TIMEOUT',
     );
@@ -375,7 +360,7 @@ test('executeSandboxedCommand kills entire POSIX process group on timeout and ex
           process.exit(0);
         `,
       ],
-      { useBwrap: false, timeoutMs: 3_000 },
+      { timeoutMs: 3_000 },
     );
     assert.equal(exitRes.exitCode, 0);
     const gcPidExit = Number((await fsMod.readFile(pidFileExit, 'utf8')).trim());

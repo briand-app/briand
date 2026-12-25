@@ -2,124 +2,144 @@ import assert from 'node:assert/strict';
 import { mkdir, writeFile } from 'node:fs/promises';
 import { join } from 'node:path';
 import test from 'node:test';
+import type { AppBuildPackage } from '@briand/shared/app-artifacts';
 import { findModule } from '@briand/shared/module-directory';
 import { MicroAppArtifactStore, MicroAppBuildError } from './microapp-artifacts.js';
 import { closeDistServer, launchHeadlessChromium, startDistServer } from './microapps/screenshots/browser.js';
-import { createScreenshotCollector, extractFixtureDisplayTokens } from './microapps/screenshots/capture.js';
+import { extractFixtureDisplayTokens } from './microapps/screenshots/capture.js';
 import {
   captureAppPreviewsWithReport,
   closeWithTimeout,
   DESKTOP_VIEWPORT,
   formatRuntimeIssuesForRepair,
   MOBILE_VIEWPORT,
-  sanitizePreviewScreenshots,
 } from './microapps/screenshots/index.js';
-import {
-  createMapTabsBuildPackage,
-  makeBuildPackage,
-  MAP_CANVAS_TSX,
-  withTempDir,
-  writeArtifactFiles,
-} from './test-support/microapp-test-harness.js';
+import { makeBuildPackage, withTempDir, writeArtifactFiles } from './test-support/microapp-test-harness.js';
 
 const TASKS_URI = findModule('tasks')!.bundle.definition.module;
 const EVENTS_BUNDLE = findModule('events')!.bundle;
 const EVENTS_URI = EVENTS_BUNDLE.definition.module;
 
-test('sanitizePreviewScreenshots drops invalid entries, preserves viewport metadata, and keeps valid JPEGs within limits', () => {
-  const jpegData = Buffer.from([0xff, 0xd8, 0xff, 0xd9]).toString('base64');
-  const cleaned = sanitizePreviewScreenshots([
-    null,
-    { id: '../bad', caption: 'Bad', width: 100, height: 100, mimeType: 'image/jpeg', data: jpegData },
-    {
-      id: 'desktop-overview',
-      caption: 'Desktop · Overview (sample data)',
-      width: 1280,
-      height: 800,
-      viewport: 'desktop',
-      mimeType: 'image/jpeg',
-      data: jpegData,
-    },
-    {
-      id: 'mobile-overview',
-      caption: 'Mobile · Overview (sample data)',
-      width: 390,
-      height: 844,
-      viewport: 'mobile',
-      mimeType: 'image/jpeg',
-      data: jpegData,
-    },
-    {
-      id: 'unknown-vp',
-      caption: 'Legacy shot',
-      width: 1280,
-      height: 800,
-      viewport: 'tablet',
-      mimeType: 'image/jpeg',
-      data: jpegData,
-    },
-    {
-      id: 'too-big',
-      caption: 'Too Big',
-      width: 1280,
-      height: 800,
-      mimeType: 'image/jpeg',
-      data: Buffer.alloc(410_000, 1).toString('base64'),
-    },
-  ]);
-  assert.equal(cleaned.length, 3);
-  assert.deepEqual(
-    cleaned.map(s => [s.id, s.viewport]),
-    [
-      ['desktop-overview', 'desktop'],
-      ['mobile-overview', 'mobile'],
-      ['unknown-vp', undefined],
-    ],
-  );
-});
+const MAP_CANVAS_TSX = `function MapCanvas() {
+  const mapEl = useRef<HTMLDivElement>(null);
+  useEffect(() => {
+    if (!mapEl.current) return;
+    const map = L.map(mapEl.current).setView([25.7743, -80.1918], 12);
+    L.tileLayer('https://server.arcgisonline.com/ArcGIS/rest/services/World_Topo_Map/MapServer/tile/{z}/{y}/{x}', { maxZoom: 19 }).addTo(map);
+    L.circleMarker([25.7743, -80.1918], { radius: 8 }).addTo(map);
+    return () => { map.remove(); };
+  }, []);
+  return <div ref={mapEl} className="map-canvas" />;
+}`;
 
-test('MicroAppArtifactStore captures desktop, mobile, interactive view, dark mode, and connect-screen demo screenshots without changing artifact digest', async () => {
+const MAP_TABS_CSS = `
+:root { --bg: #fbf8f2; --ink: #17182b; --card: #ffffff; }
+:root[data-theme="dark"] { --bg: #12151f; --ink: #f3f0e8; --card: #1d2230; }
+.app-shell { font-family: system-ui, sans-serif; padding: 20px; background: var(--bg); color: var(--ink); min-height: 100dvh; }
+.splash-screen { font-family: system-ui, sans-serif; min-height: 100dvh; display: grid; place-content: center; gap: 12px; background: #14242b; color: #f7efe2; text-align: center; padding: 24px; }
+header { display: flex; justify-content: space-between; align-items: center; margin-bottom: 16px; gap: 12px; flex-wrap: wrap; }
+nav { display: flex; gap: 8px; }
+li { background: var(--card); padding: 10px 12px; border-radius: 8px; margin-bottom: 8px; }
+.map-canvas { width: 100%; height: 520px; border-radius: 12px; border: 1px solid #d5cebe; }
+@media (max-width: 768px) { .app-shell { padding: 14px; } .map-canvas { height: 360px; } }
+`;
+
+function createMapTabsBuildPackage(
+  options: {
+    appId?: string;
+    permissions?: Array<'read' | 'write' | 'delete'>;
+    dataSources?: AppBuildPackage['manifest']['dataSources'];
+    requireWalletUi?: boolean;
+    tsx?: string;
+    css?: string;
+  } = {},
+): AppBuildPackage {
+  const bundle = findModule('tasks')!.bundle;
+  const uri = bundle.definition.module;
+  const defaultTsx = `import { useEffect, useRef, useState } from 'react';
+import L from 'leaflet';
+import 'leaflet/dist/leaflet.css';
+import { useEnboxConnection, useFeature, useStore } from '@enbox/react';
+import { AppStore, appMeta } from './runtime';
+${MAP_CANVAS_TSX}
+export default function App() {
+  const conn = useEnboxConnection();
+  const app = useFeature(AppStore);
+  const { records } = useStore(app.collection('${uri}', 'task'));
+  const [tab, setTab] = useState<'list' | 'map'>('list');
+  if (!conn.isConnected) {
+    return (
+      <main className="splash-screen">
+        <h1>{appMeta.name}</h1><p>{appMeta.description}</p>
+        <button type="button" onClick={() => void conn.connect()}>Connect wallet</button>
+      </main>
+    );
+  }
+  return (
+    <main className="app-shell">
+      <header>
+        <h1>{appMeta.name}</h1>
+        <nav>
+          <button type="button" role="tab" aria-selected={tab === 'list'} onClick={() => setTab('list')}>List View</button>
+          <button type="button" role="tab" aria-selected={tab === 'map'} onClick={() => setTab('map')}>Map View</button>
+        </nav>
+      </header>
+      {tab === 'list' ? (
+        <section><h2>Overview Stops ({records.length})</h2><ul>{records.map(r => <li key={r.record.id}>{String(r.value.title ?? r.record.id)}</li>)}</ul></section>
+      ) : (
+        <section><MapCanvas /></section>
+      )}
+    </main>
+  );
+}`;
+  return makeBuildPackage({
+    appId: options.appId ?? 'app-preview-shot-test',
+    name: 'Trip Map Planner',
+    description: 'Plan stops on a map and switch views.',
+    modules: [{ bundle, paths: ['task'], permissions: options.permissions ?? ['read'] }],
+    dataSources: options.dataSources ?? [
+      {
+        id: 'tiles',
+        label: 'Esri ArcGIS World Topo Tiles',
+        purpose: 'display interactive map tiles',
+        url: 'https://server.arcgisonline.com/ArcGIS/rest/services/World_Topo_Map/MapServer/tile/{z}/{y}/{x}',
+        format: 'text',
+      },
+    ],
+    ...(options.requireWalletUi !== undefined ? { requireWalletUi: options.requireWalletUi } : {}),
+    tsx: options.tsx ?? defaultTsx,
+    css: options.css ?? MAP_TABS_CSS,
+  });
+}
+
+test('MicroAppArtifactStore runs desktop, mobile, interactive view, and connect-screen headless verification without changing artifact digest', async () => {
   await withTempDir('briand-shots-', async baseDir => {
     const plainStore = new MicroAppArtifactStore({
       rootDir: join(baseDir, 'plain'),
-      useBwrap: false,
       capturePreviews: false,
     });
-    const shotStore = new MicroAppArtifactStore({
-      rootDir: join(baseDir, 'shots'),
-      useBwrap: false,
+    const verifiedStore = new MicroAppArtifactStore({
+      rootDir: join(baseDir, 'verified'),
       capturePreviews: true,
     });
-    const pkg = createMapTabsBuildPackage();
-    const [plain, withShots] = [await plainStore.build(pkg), await shotStore.build(pkg)];
+    const pkg = createMapTabsBuildPackage({ requireWalletUi: true });
+    const [plain, verified] = [await plainStore.build(pkg), await verifiedStore.build(pkg)];
 
-    assert.equal(plain.previews, undefined);
-    assert.equal(withShots.digest, plain.digest);
-    assert.equal(withShots.versionId, plain.versionId);
-    assert.ok(
-      (withShots.previews?.length ?? 0) >= 4,
-      `Expected >= 4 preview screenshots, got ${withShots.previews?.length ?? 0}`,
-    );
+    assert.equal(plain.verification?.status, 'skipped');
+    assert.equal(verified.digest, plain.digest);
+    assert.equal(verified.versionId, plain.versionId);
+    assert.equal('previews' in verified, false);
+    assert.equal(verified.verification?.status, 'verified');
+    assert.equal(verified.verification?.structuralPassed, true);
+    assert.deepEqual(verified.verification?.requiredViews, [
+      { id: 'desktop-overview', completed: true },
+      { id: 'mobile-overview', completed: true },
+      { id: 'connect-screen', completed: true },
+    ]);
 
-    for (const shot of withShots.previews!) {
-      assert.equal(shot.mimeType, 'image/jpeg');
-      assert.ok(shot.viewport === 'desktop' || shot.viewport === 'mobile');
-      const expectedDims = shot.viewport === 'mobile' ? MOBILE_VIEWPORT : DESKTOP_VIEWPORT;
-      assert.equal(shot.width, expectedDims.width);
-      assert.equal(shot.height, expectedDims.height);
-      const bytes = Buffer.from(shot.data, 'base64');
-      assert.deepEqual([bytes[0], bytes[1]], [0xff, 0xd8]);
-    }
-
-    assert.ok(withShots.previews!.some(shot => shot.id === 'desktop-overview' && shot.viewport === 'desktop'));
-    assert.ok(withShots.previews!.some(shot => shot.id === 'mobile-overview' && shot.viewport === 'mobile'));
-    assert.ok(withShots.previews!.some(shot => /map/i.test(shot.caption) && shot.viewport === 'desktop'));
-    assert.ok(withShots.previews!.some(shot => shot.id === 'desktop-dark'));
-    assert.ok(withShots.previews!.some(shot => shot.id === 'connect-screen'));
-
-    const persisted = await shotStore.read(withShots.appId, withShots.versionId);
-    assert.equal(persisted.previews?.length, withShots.previews!.length);
+    const persisted = await verifiedStore.read(verified.appId, verified.versionId);
     assert.equal(persisted.digest, plain.digest);
+    assert.deepEqual(persisted.verification, verified.verification);
   });
 });
 
@@ -141,7 +161,6 @@ test('MicroAppArtifactStore rejects apps with runaway fetch loops, collapsed Lea
   await withTempDir('briand-runtime-checks-', async baseDir => {
     const store = new MicroAppArtifactStore({
       rootDir: join(baseDir, 'shots'),
-      useBwrap: false,
       capturePreviews: true,
     });
 
@@ -225,11 +244,10 @@ test('extractFixtureDisplayTokens filters non-display fields', () => {
   assert.ok(!extracted.tokens.some(token => token.includes('2026-06-10') || token.includes('https://')));
 });
 
-test('MicroAppArtifactStore captures interactive map/tab previews and rejects empty maps or missing demo data', async () => {
+test('MicroAppArtifactStore verifies interactive map/tab views and rejects empty maps or missing demo data', async () => {
   await withTempDir('briand-structural-checks-', async baseDir => {
     const store = new MicroAppArtifactStore({
       rootDir: join(baseDir, 'shots'),
-      useBwrap: false,
       capturePreviews: true,
     });
 
@@ -295,7 +313,12 @@ export default function App() {
     });
 
     const built = await store.build(interactivePkg);
-    assert.ok((built.previews?.length ?? 0) >= 4);
+    assert.equal(built.verification?.status, 'verified');
+    assert.equal(built.verification?.structuralPassed, true);
+    assert.deepEqual(built.verification?.requiredViews, [
+      { id: 'desktop-overview', completed: true },
+      { id: 'mobile-overview', completed: true },
+    ]);
 
     // 2. Empty non-collapsed map + missing demo data grounding (hardcoded UI ignoring useStore).
     const emptyMapAndDataPkg = createMapTabsBuildPackage({
@@ -355,7 +378,6 @@ test('captureAppPreviewsWithReport never passes on Chromium launch failure or pa
     try {
       const store = new MicroAppArtifactStore({
         rootDir: join(baseDir, 'artifacts'),
-        useBwrap: false,
         capturePreviews: true,
       });
 
@@ -374,7 +396,6 @@ test('captureAppPreviewsWithReport never passes on Chromium launch failure or pa
       // 2. Partial timeout MUST classify as unavailable / timedOut (never misclassified as a pure source defect).
       const noPreviewStore = new MicroAppArtifactStore({
         rootDir: join(baseDir, 'no-preview'),
-        useBwrap: false,
         capturePreviews: false,
       });
       const builtBase = await noPreviewStore.build(createMapTabsBuildPackage());
@@ -395,12 +416,10 @@ test('published microapp CSP forbids blob: workers and startDistServer enforces 
   await withTempDir('briand-csp-verify-', async baseDir => {
     const buildOnlyStore = new MicroAppArtifactStore({
       rootDir: join(baseDir, 'build-only'),
-      useBwrap: false,
       capturePreviews: false,
     });
     const verifyingStore = new MicroAppArtifactStore({
       rootDir: join(baseDir, 'verifying'),
-      useBwrap: false,
       capturePreviews: true,
     });
 
@@ -474,15 +493,9 @@ export default function App() {
   });
 });
 
-test('createScreenshotCollector steps down JPEG quality (78 -> 60 -> 40) and Dock Refresh + useDataSource handle crashes/races', async () => {
-  const [qs, shots]: [number[], any[]] = [[], []];
-  const shot = async ({ quality: q }: any) => (qs.push(q), Buffer.alloc(q > 40 ? 450_000 : 180_000));
-  const take = createScreenshotCollector({ shots, maxScreenshots: 4, isTimedOut: () => false });
-  assert.equal(await take({ screenshot: shot } as any, 'desktop-overview', 'D', 'desktop', DESKTOP_VIEWPORT), true);
-  assert.deepEqual([qs, shots.length], [[78, 60, 40], 1]);
-
+test('Dock Refresh recovers transient render crashes and useDataSource ignores stale/disconnected responses', async () => {
   await withTempDir('briand-dock-', async dir => {
-    const store = new MicroAppArtifactStore({ rootDir: join(dir, 'a'), useBwrap: false, capturePreviews: false });
+    const store = new MicroAppArtifactStore({ rootDir: join(dir, 'a'), capturePreviews: false });
     let browser: Awaited<ReturnType<typeof launchHeadlessChromium>> | undefined;
     let server: Awaited<ReturnType<typeof startDistServer>>['server'] | undefined;
     try {
@@ -567,7 +580,6 @@ test('#runtime-dock renders a collapsible corner status pill on desktop and mobi
   await withTempDir('briand-dock-pill-', async dir => {
     const store = new MicroAppArtifactStore({
       rootDir: join(dir, 'artifacts'),
-      useBwrap: false,
       capturePreviews: true,
     });
     const futureDate = new Date(Date.now() + 5 * 86_400_000).toISOString().slice(0, 10);

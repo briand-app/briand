@@ -11,13 +11,7 @@ export interface ResolvedAppOrigins {
   siteOrigin: string;
 }
 
-function createOriginMatcher(
-  allowedOrigins: readonly string[],
-  production: boolean,
-  previewOrigin?: string,
-  previewHostRe?: RegExp,
-): (candidate: string) => boolean {
-  const allowPreview = Boolean(previewOrigin && previewHostRe && allowedOrigins.includes(previewOrigin));
+function createOriginMatcher(allowedOrigins: readonly string[], production: boolean): (candidate: string) => boolean {
   return (candidate: string): boolean => {
     let parsed: URL;
     try {
@@ -27,9 +21,6 @@ function createOriginMatcher(
     }
     if (parsed.origin !== candidate) return false;
     if (allowedOrigins.includes(candidate)) return true;
-    if (allowPreview && parsed.protocol === 'https:' && parsed.port === '' && previewHostRe!.test(parsed.hostname)) {
-      return true;
-    }
     if (!production && parsed.protocol === 'http:' && ['localhost', '127.0.0.1', '[::1]'].includes(parsed.hostname)) {
       return true;
     }
@@ -49,9 +40,7 @@ export function resolveAppOrigins(options: {
     .map(item => new URL(item).origin);
   const isAllowedOrigin = createOriginMatcher(configuredOrigins, options.production);
   const configuredWalletOrigins = (
-    options.walletOrigins && options.walletOrigins.length
-      ? options.walletOrigins
-      : ['https://wallet.enbox.id', 'https://orange-enbox-wallet.pages.dev']
+    options.walletOrigins && options.walletOrigins.length ? options.walletOrigins : ['https://wallet.enbox.id']
   )
     .map(item => {
       try {
@@ -61,17 +50,10 @@ export function resolveAppOrigins(options: {
       }
     })
     .filter(Boolean);
-  const isAllowedWalletOrigin = createOriginMatcher(
-    configuredWalletOrigins,
-    options.production,
-    'https://orange-enbox-wallet.pages.dev',
-    /^[a-z0-9](?:[a-z0-9-]{0,61}[a-z0-9])?\.orange-enbox-wallet\.pages\.dev$/i,
-  );
+  const isAllowedWalletOrigin = createOriginMatcher(configuredWalletOrigins, options.production);
   const siteOrigin = configuredOrigins.includes('https://briand.app')
     ? 'https://briand.app'
-    : configuredOrigins.includes('https://briand.pages.dev')
-      ? 'https://briand.pages.dev'
-      : (configuredOrigins[0] ?? (options.production ? 'https://briand.app' : 'http://localhost:5173'));
+    : (configuredOrigins[0] ?? (options.production ? 'https://briand.app' : 'http://localhost:5173'));
   return { configuredOrigins, isAllowedOrigin, isAllowedWalletOrigin, siteOrigin };
 }
 
@@ -124,7 +106,7 @@ export function createSecurityMiddleware(options: {
     if (production) res.setHeader('Strict-Transport-Security', 'max-age=31536000; includeSubDomains');
     res.setHeader(
       'Content-Security-Policy',
-      "default-src 'self'; img-src 'self' data: blob: https://wallet.enbox.id https://orange-enbox-wallet.pages.dev; media-src 'self' blob:; style-src 'self' 'unsafe-inline'; script-src 'self'; connect-src 'self' https: wss:; worker-src 'self' blob:; font-src 'self'; frame-ancestors 'none'; base-uri 'self'; form-action 'self'",
+      "default-src 'self'; img-src 'self' data: blob: https://wallet.enbox.id; media-src 'self' blob:; style-src 'self' 'unsafe-inline'; script-src 'self'; connect-src 'self' https: wss:; worker-src 'self' blob:; font-src 'self'; frame-ancestors 'none'; base-uri 'self'; form-action 'self'",
     );
     const isOAuthOrMcp =
       pathLower === '/mcp' ||

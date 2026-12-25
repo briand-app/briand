@@ -44,10 +44,8 @@ Each catalog entry follows `ProtocolBundle` in `packages/shared/src/record-schem
     "schemas": {},
     "capture": {
       "keywords": ["recognition hints"],
-      "identityFields": {"recordPath": ["stableIdentityField"]},
       "sensitive": false,
-      "sensitiveFields": ["privateField"],
-      "publicLookupFields": ["publicIdentifier"]
+      "sensitiveFields": ["privateField"]
     }
 }
 ```
@@ -58,12 +56,8 @@ payload schema. Use `definition.module`, not the obsolete `protocol` field.
 Data paths intended for capture must be encrypted JSON paths with a complete
 schema. Capture hints are application metadata, separate from DWN rules.
 
-`identityFields` must identify records reliably; omit it if automatic matching
-would be unsafe. Sensitive modules/fields always require review. Known sensitive
+Sensitive modules/fields always require review. Known sensitive
 categories remain sensitive even if a sidecar says otherwise.
-`publicLookupFields` permits values such as public ticker symbols to be sent to
-an app's declared external data source. Do not list personal identifiers,
-addresses, free-text notes or credentials there.
 
 Fresh experimental workspaces can start directly with the current authored
 contract. For incompatible changes consumed by independently released apps,

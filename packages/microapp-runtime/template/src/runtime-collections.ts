@@ -8,6 +8,7 @@ import type {
 import {
   createParent,
   EMPTY_COLLECTION_STATE,
+  recordParentContextId,
   type AppBinding,
   type AppPathDescriptor,
   type ObservedCollectionStore,
@@ -30,12 +31,6 @@ function wrapCommandGuard<Input, Output>(
     },
   };
 }
-
-const parentOf = (ctx: unknown): string | undefined => {
-  if (typeof ctx !== 'string') return undefined;
-  const i = ctx.lastIndexOf('/');
-  return i > 0 ? ctx.slice(0, i) : undefined;
-};
 
 export async function assertParentRecordExists(
   descriptor: AppPathDescriptor,
@@ -74,7 +69,7 @@ function subscribePathUpdates(
         path,
         { signal: ac.signal },
         (e?: { record?: { contextId?: string } }) => {
-          if (within && typeof e?.record?.contextId === 'string' && parentOf(e.record.contextId) !== within) return;
+          if (within && typeof e?.record?.contextId === 'string' && recordParentContextId(e) !== within) return;
           void reload(true);
         },
       ),
@@ -315,7 +310,7 @@ export function createMultiParentCollection<T>(
           });
           if (page.status.code !== 200) throw new Error('Could not query child records.');
           for (const rec of page.records) {
-            const pCtx = rec.parentId ? parentOf(rec.contextId) : undefined;
+            const pCtx = rec.parentId ? recordParentContextId(rec) : undefined;
             if (!pCtx || !allowedParents.has(pCtx)) continue;
             const value = (await rec.data.json()) as T;
             collected.push({ record: rec as any, value });
@@ -364,7 +359,7 @@ export function createSingletonCollection<T>(
       patch: context.command(async ({ id, patch: patchInput }: Readonly<{ id: string; patch: any }>) => {
         if (within !== undefined) {
           const existing = await records().read(path, id);
-          if (existing && parentOf(existing.contextId) !== within) {
+          if (existing && recordParentContextId(existing) !== within) {
             throw new Error(`Store collection: record '${id}' belongs to another parent context.`);
           }
         }

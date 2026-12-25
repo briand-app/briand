@@ -1,7 +1,7 @@
 import type { DatabaseSync } from 'node:sqlite';
 import { createHash, randomUUID } from 'node:crypto';
 import type { BriandUnit, VerifiedBriandToken } from './blind-token-verifier.js';
-import { openSecureSqliteDatabase } from './sqlite.js';
+import { openSecureSqliteDatabase, runSqliteTx } from './sqlite.js';
 
 const MS_PER_DAY = 86_400_000;
 
@@ -106,15 +106,7 @@ export class EntitlementLedger {
   }
 
   private transaction<T>(work: () => T): T {
-    this.db.exec('BEGIN IMMEDIATE');
-    try {
-      const out = work();
-      this.db.exec('COMMIT');
-      return out;
-    } catch (err) {
-      this.db.exec('ROLLBACK');
-      throw err;
-    }
+    return runSqliteTx(this.db, work);
   }
 
   isEnforcementEnabled(): boolean {

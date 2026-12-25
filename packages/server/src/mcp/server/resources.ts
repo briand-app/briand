@@ -159,7 +159,7 @@ async function readDataResource(
     ctx.checkReadRateLimit(entry);
     const [memories, moduleCapabilities, profile] = await Promise.all([
       loadFilteredMemories(ctx, entry),
-      buildModuleCapabilitiesSummary(ctx, entry),
+      buildModuleCapabilitiesSummary(entry),
       readConnectedProfile(ctx, entry, { failOpen: true }),
     ]);
     const confirmed = resolveMemorySet(memories)

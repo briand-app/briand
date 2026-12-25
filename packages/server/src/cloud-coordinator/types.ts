@@ -7,7 +7,6 @@ import type { JobDiagnosticEvent } from '../background-job-runner.js';
 import type { FleetLedger, FleetMachineState, MachineStatus } from '../fleet-ledger.js';
 import type { LocalWorkerMachineProvisionerOptions } from '../local-worker-provisioner.js';
 import { WORKER_MACHINE_SPEC, type MachineProvisioner, type ProvisionedMachine } from '../machine-provisioner.js';
-import type { UseBwrapMode } from '../worker-sandbox.js';
 
 export interface MachineStatusView {
   machineId: string;
@@ -28,13 +27,10 @@ export interface CloudCoordinatorOptions {
   lotsRootDir?: string;
   defaultDwnEndpoints?: string[];
   idleTimeoutMs?: number;
-  idleTimeoutSeconds?: number;
   gatewaySigningKeyPair?: {
     privateKey: CryptoKey;
     publicKeyJwk: { kty: 'OKP'; crv: 'Ed25519'; x: string };
   };
-  useBwrap?: UseBwrapMode;
-  bwrapBinary?: string;
   dwnSessionPoolOptions?: LocalWorkerMachineProvisionerOptions['dwnSessionPoolOptions'];
   oauthMasterKey?: string;
   fetchImpl?: typeof fetch;

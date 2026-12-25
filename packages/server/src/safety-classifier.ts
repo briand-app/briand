@@ -1,6 +1,6 @@
 import { addUsage, type Usage } from './inference.js';
 import { EntitlementError } from './entitlement-ledger.js';
-import { abortable, readBoundedBody, usageOf, zeroUsage } from './openrouter-http.js';
+import { abortable, postOpenRouter, readBoundedBody, usageOf, zeroUsage } from './openrouter-http.js';
 
 export const SAFETY_POLICY_VERSION = 'enbox-safety-v2-web-2026-11-05';
 export const DEFAULT_SAFETY_MODEL = 'openai/gpt-oss-safeguard-20b';
@@ -209,17 +209,12 @@ export class SafetyClassifier implements SafetyChecker {
         const operation = (async () => {
           const activeModel = attempt > 0 && this.options.fallbackModel ? this.options.fallbackModel : this.model;
           const useResponseFormat = !OMIT_RESPONSE_FORMAT_MODEL.test(activeModel);
-          const response = await (this.options.fetch ?? fetch)('https://openrouter.ai/api/v1/chat/completions', {
-            method: 'POST',
-            signal,
-            headers: {
-              'Content-Type': 'application/json',
-              Authorization: `Bearer ${this.options.apiKey}`,
-              'X-Title': 'Briand safety classifier',
-              'x-enbox-usage-purpose': 'safety',
-              'x-enbox-usage-stage': input.stage,
-            },
-            body: JSON.stringify({
+          const response = await postOpenRouter({
+            apiKey: this.options.apiKey,
+            title: 'Briand safety classifier',
+            purpose: 'safety',
+            headers: { 'x-enbox-usage-stage': input.stage },
+            body: {
               model: activeModel,
               stream: false,
               temperature: 0,
@@ -237,7 +232,9 @@ export class SafetyClassifier implements SafetyChecker {
                     },
                   }
                 : {}),
-            }),
+            },
+            signal,
+            fetch: this.options.fetch,
           });
           if (Number.isInteger(response.status) && response.status >= 100 && response.status <= 599)
             httpStatus = response.status;

@@ -436,22 +436,21 @@ test('Streamable HTTP JSON-RPC 2.0 /mcp: protocol versions, CORS, prompts/resour
     const plainList = (await (await fetch(`${srv.baseUrl}/api/connectors`, { headers: authHeaders })).json()) as {
       setup?: {
         mcpUrl: string;
+        baseMcpUrl?: string;
         token?: string;
         claudeCodeCommand: string;
+        claudeWebSettingsUrl: string;
         cursorDeepLink: string;
         vscodeDeepLink: string;
       };
-      connections?: Record<
-        string,
-        { mcpUrl: string; token?: string; claudeWebSettingsUrl: string; cursorDeepLink: string }
-      >;
+      connections?: unknown;
       impacts?: Record<string, { grantGeneration: number }>;
     };
     assert.equal(plainList.setup?.mcpUrl, `${srv.baseUrl}/mcp`);
+    assert.equal(plainList.setup?.baseMcpUrl, undefined);
     assert.equal(plainList.setup?.token, undefined);
-    assert.equal(plainList.connections?.chatgpt?.mcpUrl, `${srv.baseUrl}/mcp`);
-    assert.equal(plainList.connections?.chatgpt?.token, undefined);
-    assert.equal(plainList.impacts?.chatgpt?.grantGeneration, 1);
+    assert.equal(plainList.connections, undefined);
+    assert.equal(plainList.impacts, undefined);
 
     const connList = (await (
       await fetch(`${srv.baseUrl}/api/connectors?connections=1`, { headers: authHeaders })
@@ -460,21 +459,21 @@ test('Streamable HTTP JSON-RPC 2.0 /mcp: protocol versions, CORS, prompts/resour
         token?: string;
         mcpUrl: string;
         claudeCodeCommand: string;
+        claudeWebSettingsUrl: string;
         cursorDeepLink: string;
         vscodeDeepLink: string;
       };
-      connections: Record<
-        string,
-        { token?: string; mcpUrl: string; claudeWebSettingsUrl: string; cursorDeepLink: string }
-      >;
+      connections?: unknown;
+      impacts?: Record<string, { grantGeneration: number }>;
     };
     assert.equal(connList.setup.token, undefined);
+    assert.equal(connList.setup.mcpUrl, `${srv.baseUrl}/mcp`);
     assert.equal(connList.setup.claudeCodeCommand.includes('/mcp/c/'), false);
     assert.equal(connList.setup.vscodeDeepLink.includes('/mcp/c/'), false);
-    assert.equal(connList.connections.chatgpt?.claudeWebSettingsUrl, 'https://claude.ai/settings/connectors');
-    assert.ok(
-      connList.connections.chatgpt?.cursorDeepLink.startsWith('cursor://anysphere.cursor-deeplink/mcp/install'),
-    );
+    assert.equal(connList.setup.claudeWebSettingsUrl, 'https://claude.ai/settings/connectors');
+    assert.ok(connList.setup.cursorDeepLink.startsWith('cursor://anysphere.cursor-deeplink/mcp/install'));
+    assert.equal(connList.connections, undefined);
+    assert.equal(connList.impacts?.chatgpt?.grantGeneration, 1);
 
     const tables = (
       srv.issuer.db.prepare(`SELECT name FROM sqlite_master WHERE type = 'table'`).all() as Array<{ name: string }>

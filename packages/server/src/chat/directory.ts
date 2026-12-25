@@ -15,8 +15,12 @@ import {
 import { appPathParent } from '@briand/shared/personal-apps';
 import { isRecord, type ModuleAccess, type ProtocolBundle } from '@briand/shared/record-schema';
 import { JobWaitError } from '../background-job-runner.js';
-import { ACCESS_RANK } from '../capture/types.js';
-import { buildPermissionWaitError, mergeModuleAccessMap, normalizeModuleAccess } from '../capture/wait-merge.js';
+import {
+  ACCESS_RANK,
+  buildPermissionWaitError,
+  mergeModuleAccessMap,
+  normalizeModuleAccess,
+} from '../capture/types.js';
 
 export const MAX_BATCH_DESCRIBE_PATHS = 8;
 const MAX_BATCH_SCHEMA_BYTES = 32_000;

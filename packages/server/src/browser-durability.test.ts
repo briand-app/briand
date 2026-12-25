@@ -20,6 +20,17 @@ import {
 import { sanitizeProfileJson } from '@briand/web/profile-service';
 import { executeCleanForget } from '@briand/web/purge-service';
 import { buildConversationBundle } from '@briand/web/trace-bundle';
+import {
+  clearConversationDeletedReplyIds,
+  DELETED_REPLY_MAX_AGE_MS,
+  DELETED_REPLY_PRUNE_GRACE_MS,
+  deletedRepliesStorageKey,
+  MAX_DELETED_REPLY_ENTRIES_PER_OWNER,
+  pruneDeletedReplyIdsForJobs,
+  readDeletedReplyIds,
+  recordDeletedReplyIds,
+  type DeletedRepliesStorage,
+} from '../../../apps/web/src/chat/deleted-messages.js';
 import { hydrateNotebookText, planNotebookEdit } from '@briand/shared/notebook-crdt';
 
 function fixture() {
@@ -900,4 +911,87 @@ test('error-text classifies ApiError, entitlement, transient connect, tenant-ina
   assert.equal(isRenewalRequiredError(revokedApiErr), true);
   assert.equal(isTenantInactiveError(renewErr), false);
   assert.match(errorText(revokedApiErr), /Renew wallet access/i);
+});
+
+test('deleted reply ID persistence scopes by owner/conversation, stores no message text, and prunes cleanly', () => {
+  const backing = new Map<string, string>();
+  const storage: DeletedRepliesStorage = {
+    getItem: key => backing.get(key) ?? null,
+    setItem: (key, value) => {
+      backing.set(key, value);
+    },
+    removeItem: key => {
+      backing.delete(key);
+    },
+  };
+  const ownerA = 'did:example:alice';
+  const ownerB = 'did:example:bob';
+  const t0 = 1_000_000;
+
+  assert.equal(
+    recordDeletedReplyIds(
+      ownerA,
+      'conv-1',
+      [
+        { id: 'msg-u1', logicalId: 'job-1-user', role: 'user' },
+        { id: 'msg-a1', logicalId: 'job-1-assistant', role: 'assistant' },
+      ],
+      t0,
+      storage,
+    ),
+    true,
+  );
+  assert.equal(
+    recordDeletedReplyIds(ownerA, 'conv-1', [{ id: 'msg-u2', logicalId: 'job-2-user', role: 'user' }], t0, storage),
+    false,
+  );
+
+  const raw = backing.get(deletedRepliesStorageKey(ownerA)) ?? '';
+  assert.ok(raw.includes('msg-a1') && raw.includes('job-1-assistant'));
+  assert.ok(!raw.includes('msg-u1') && !raw.includes('job-1-user'));
+  assert.deepEqual(readDeletedReplyIds(ownerA, 'conv-1', t0, storage).sort(), ['job-1-assistant', 'msg-a1']);
+  assert.deepEqual(readDeletedReplyIds(ownerA, 'conv-2', t0, storage), []);
+  assert.deepEqual(readDeletedReplyIds(ownerB, 'conv-1', t0, storage), []);
+
+  const jobWithReply = {
+    status: 'succeeded',
+    result: { assistantMessage: { id: 'msg-a1', logicalId: 'job-1-assistant', role: 'assistant', content: 'hidden' } },
+  } as any;
+  assert.equal(
+    pruneDeletedReplyIdsForJobs(ownerA, [jobWithReply], t0 + DELETED_REPLY_PRUNE_GRACE_MS + 10_000, storage),
+    false,
+  );
+  assert.deepEqual(readDeletedReplyIds(ownerA, 'conv-1', t0 + DELETED_REPLY_PRUNE_GRACE_MS + 10_000, storage).sort(), [
+    'job-1-assistant',
+    'msg-a1',
+  ]);
+
+  assert.equal(pruneDeletedReplyIdsForJobs(ownerA, [], t0 + DELETED_REPLY_PRUNE_GRACE_MS - 1, storage), false);
+  assert.equal(pruneDeletedReplyIdsForJobs(ownerA, [], t0 + DELETED_REPLY_PRUNE_GRACE_MS + 1, storage), true);
+  assert.equal(backing.has(deletedRepliesStorageKey(ownerA)), false);
+
+  recordDeletedReplyIds(ownerA, 'conv-1', [{ id: 'msg-old', role: 'assistant' }], t0, storage);
+  assert.deepEqual(readDeletedReplyIds(ownerA, 'conv-1', t0 + DELETED_REPLY_MAX_AGE_MS + 1, storage), []);
+  assert.equal(pruneDeletedReplyIdsForJobs(ownerA, [jobWithReply], t0 + DELETED_REPLY_MAX_AGE_MS + 1, storage), true);
+  assert.equal(backing.has(deletedRepliesStorageKey(ownerA)), false);
+
+  for (let i = 0; i < MAX_DELETED_REPLY_ENTRIES_PER_OWNER + 15; i++) {
+    recordDeletedReplyIds(ownerA, `conv-${i}`, [{ id: `msg-${i}`, role: 'assistant' }], t0 + i, storage);
+  }
+  const capped = JSON.parse(backing.get(deletedRepliesStorageKey(ownerA)) ?? '{}') as Record<
+    string,
+    Record<string, number>
+  >;
+  const totalStored = Object.values(capped).reduce((sum, bucket) => sum + Object.keys(bucket).length, 0);
+  assert.equal(totalStored, MAX_DELETED_REPLY_ENTRIES_PER_OWNER);
+  assert.deepEqual(readDeletedReplyIds(ownerA, 'conv-0', t0 + 200, storage), []);
+  assert.deepEqual(readDeletedReplyIds(ownerA, `conv-${MAX_DELETED_REPLY_ENTRIES_PER_OWNER + 14}`, t0 + 200, storage), [
+    `msg-${MAX_DELETED_REPLY_ENTRIES_PER_OWNER + 14}`,
+  ]);
+
+  clearConversationDeletedReplyIds(ownerA, `conv-${MAX_DELETED_REPLY_ENTRIES_PER_OWNER + 14}`, storage);
+  assert.deepEqual(
+    readDeletedReplyIds(ownerA, `conv-${MAX_DELETED_REPLY_ENTRIES_PER_OWNER + 14}`, t0 + 200, storage),
+    [],
+  );
 });

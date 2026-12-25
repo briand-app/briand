@@ -13,7 +13,7 @@ import {
   type StorageLike,
 } from './types';
 
-export function createMemoryStorage(): StorageLike {
+function createMemoryStorage(): StorageLike {
   const map = new Map<string, string>();
   return {
     getItem: key => map.get(key) ?? null,
@@ -186,7 +186,7 @@ function isOnboardingSplit(value: unknown): value is OnboardingStorageSplit {
   );
 }
 
-export function readOnboardingStorageHandoff(storage?: StorageLike): OnboardingStorageHandoff | null {
+function readOnboardingStorageHandoff(storage?: StorageLike): OnboardingStorageHandoff | null {
   return readJson(ONBOARDING_HANDOFF_KEY, resolveStorage(storage), isOnboardingHandoff);
 }
 

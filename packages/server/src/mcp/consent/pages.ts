@@ -86,7 +86,7 @@ export function renderOAuthUpgradeConfirmHtml(params: {
     ...removedMemoryKinds.map(kind => `- Memory: ${MEMORY_KIND_LABEL_MAP.get(kind) ?? kind}`),
   ];
   const hasChanges = addedPills.length > 0 || removedPills.length > 0;
-  const { html: advancedHtml } = renderAdvancedPermissionsDetails({
+  const advancedHtml = renderAdvancedPermissionsDetails({
     summaryLabel: 'Review &amp; customize permissions (Advanced)',
     open: Boolean(safeErr),
     checkedScopeSet,
@@ -214,7 +214,7 @@ export function renderOAuthAuthorizeHtml(params: {
         : defaultConsentScopeSet.has(scope),
   );
   const checkedScopeSet = new Set<string>(initialApprovedScopes);
-  const { html: advancedHtml } = renderAdvancedPermissionsDetails({
+  const advancedHtml = renderAdvancedPermissionsDetails({
     summaryLabel: 'Customize permissions (Advanced)',
     open: Boolean(safeErr),
     checkedScopeSet,

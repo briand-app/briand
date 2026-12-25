@@ -1,8 +1,6 @@
-import { createHash } from 'node:crypto';
 import { readFile } from 'node:fs/promises';
 import type { Server } from 'node:http';
 import { join } from 'node:path';
-import type { AppPreviewScreenshot } from '@briand/shared/app-artifacts';
 import { isRecord } from '@briand/shared/record-schema';
 import type { Browser, BrowserContext, Page } from 'playwright-core';
 import {
@@ -22,9 +20,6 @@ import {
   DEFAULT_TIMEOUT_MS,
   DESKTOP_VIEWPORT,
   FATAL_CONSOLE_ERROR_PATTERN,
-  MAX_PREVIEW_BYTES_EACH,
-  MAX_PREVIEW_BYTES_TOTAL,
-  MAX_PREVIEW_SCREENSHOTS,
   MOBILE_OVERFLOW_TOLERANCE_PX,
   MOBILE_VIEWPORT,
   RUNAWAY_SAME_URL_THRESHOLD,
@@ -256,64 +251,6 @@ async function findSafeViewCandidates(page: Page, seenLabels: Set<string>) {
   return filtered;
 }
 
-const slugId = (label: string, fallback: string): string =>
-  label
-    .toLowerCase()
-    .replace(/[^a-z0-9]+/g, '-')
-    .replace(/^-+|-+$/g, '')
-    .slice(0, 40) || fallback;
-
-export function createScreenshotCollector(options: {
-  shots: AppPreviewScreenshot[];
-  maxScreenshots: number;
-  isTimedOut: () => boolean;
-}) {
-  const seenHashes = new Set<string>();
-  let totalBytes = 0;
-
-  return async function takeShot(
-    page: Page,
-    id: string,
-    caption: string,
-    viewport: 'desktop' | 'mobile',
-    dims: { width: number; height: number },
-    shotOptions?: { allowDuplicate?: boolean },
-  ): Promise<boolean> {
-    if (options.isTimedOut() || options.shots.length >= options.maxScreenshots) return false;
-    try {
-      let buf = await page.screenshot({ type: 'jpeg', quality: 78 });
-      for (const quality of [60, 40, 25]) {
-        if (buf.byteLength <= MAX_PREVIEW_BYTES_EACH) break;
-        if (options.isTimedOut()) return false;
-        buf = await page.screenshot({ type: 'jpeg', quality });
-      }
-      if (
-        buf.byteLength === 0 ||
-        buf.byteLength > MAX_PREVIEW_BYTES_EACH ||
-        totalBytes + buf.byteLength > MAX_PREVIEW_BYTES_TOTAL
-      ) {
-        return false;
-      }
-      const digest = createHash('sha256').update(buf).digest('hex');
-      if (!shotOptions?.allowDuplicate && seenHashes.has(digest)) return false;
-      seenHashes.add(digest);
-      totalBytes += buf.byteLength;
-      options.shots.push({
-        id: id.trim().slice(0, 64),
-        caption: caption.trim().slice(0, 120),
-        width: dims.width,
-        height: dims.height,
-        viewport,
-        mimeType: 'image/jpeg',
-        data: buf.toString('base64'),
-      });
-      return true;
-    } catch {
-      return false;
-    }
-  };
-}
-
 async function recordSnapshotIssues(
   page: Page,
   snap: WorkspaceSnapshot | undefined,
@@ -392,24 +329,16 @@ export async function captureAppPreviewsWithReport(
   options?: {
     requireWalletUi?: boolean;
     timeoutMs?: number;
-    maxScreenshots?: number;
-    skipScreenshots?: boolean;
     browser?: Browser;
   },
 ): Promise<AppPreviewCaptureReport> {
-  const skipScreenshots = options?.skipScreenshots === true;
   const ownsBrowser = !options?.browser;
   const timeoutMs = Math.max(100, options?.timeoutMs ?? DEFAULT_TIMEOUT_MS);
-  const maxScreenshots = Math.max(
-    1,
-    Math.min(MAX_PREVIEW_SCREENSHOTS, options?.maxScreenshots ?? MAX_PREVIEW_SCREENSHOTS),
-  );
 
   let timedOut = false;
   let server: Server | undefined;
   let browser: Browser | undefined = options?.browser;
   let context: BrowserContext | undefined;
-  const shots: AppPreviewScreenshot[] = [];
   const issues: AppRuntimeIssue[] = [];
   const seenIssueKeys = new Set<string>();
   const addIssue = (issue: AppRuntimeIssue) => {
@@ -420,7 +349,6 @@ export async function captureAppPreviewsWithReport(
   };
   const requestTracker: ExternalRequestTracker = { countsByUrl: new Map(), totalNonTileApiRequests: 0 };
 
-  const requireMobileView = !skipScreenshots && maxScreenshots >= 2;
   const requireConnectView = options?.requireWalletUi === true;
   let desktopViewCompleted = false;
   let mobileViewCompleted = false;
@@ -429,10 +357,8 @@ export async function captureAppPreviewsWithReport(
 
   const buildReport = (): AppPreviewCaptureReport =>
     buildCaptureReport({
-      shots,
       issues,
       desktopViewCompleted,
-      requireMobileView,
       mobileViewCompleted,
       requireConnectView,
       connectViewCompleted,
@@ -463,7 +389,6 @@ export async function captureAppPreviewsWithReport(
     if (!browser) browser = await launchHeadlessChromium(timeoutMs, () => timedOut);
     if (timedOut) return buildReport();
 
-    const takeShot = createScreenshotCollector({ shots, maxScreenshots, isTimedOut: () => timedOut });
     context = await browser.newContext({ viewport: DESKTOP_VIEWPORT, deviceScaleFactor: 1, ignoreHTTPSErrors: false });
     const page = await context.newPage();
     page.setDefaultTimeout(15_000);
@@ -480,17 +405,8 @@ export async function captureAppPreviewsWithReport(
     });
     await attachOfflineRoutes(context, started.baseUrl, requestTracker);
 
-    const setTheme = async (mode: 'dark' | 'light') => {
-      await page.emulateMedia({ colorScheme: mode }).catch(() => {});
-      await page
-        .evaluate(theme => {
-          document.documentElement.dataset.theme = theme;
-        }, mode)
-        .catch(() => {});
-    };
-
     await page.goto(`${started.baseUrl}/?demo=1`, { waitUntil: 'domcontentloaded', timeout: 15_000 });
-    await waitForAppSettled(page, skipScreenshots ? 150 : 600);
+    await waitForAppSettled(page, 600);
     if (timedOut) return buildReport();
 
     const renderedWorkspaceTexts: string[] = [];
@@ -504,14 +420,10 @@ export async function captureAppPreviewsWithReport(
       { label: 'desktop overview', errorContext: 'during render', checkBlank: true, checkMaps: true },
       issueCtx,
     );
-    desktopViewCompleted = Boolean(
-      desktopHealth &&
-        (skipScreenshots ||
-          (await takeShot(page, 'desktop-overview', 'Desktop · Overview (sample data)', 'desktop', DESKTOP_VIEWPORT))),
-    );
+    desktopViewCompleted = Boolean(desktopHealth);
 
-    // 2. Mobile responsive overview (390x844, same loaded page).
-    if (!skipScreenshots && shots.length < maxScreenshots && !timedOut) {
+    // 2. Mobile responsive overview (390x844, same loaded page — always runs to verify mobile overflow).
+    if (!timedOut) {
       await page.setViewportSize(MOBILE_VIEWPORT).catch(() => {});
       await page.waitForTimeout(300);
       const mobileHealth = await collectWorkspaceSnapshot(page, { checkMobileOverflow: true }).catch(() => undefined);
@@ -521,23 +433,14 @@ export async function captureAppPreviewsWithReport(
         { label: 'mobile overview', errorContext: 'during mobile render', checkMobileOverflow: true },
         issueCtx,
       );
-      mobileViewCompleted = Boolean(
-        mobileHealth &&
-          (await takeShot(page, 'mobile-overview', 'Mobile · Overview (sample data)', 'mobile', MOBILE_VIEWPORT)),
-      );
+      mobileViewCompleted = Boolean(mobileHealth);
       await page.setViewportSize(DESKTOP_VIEWPORT).catch(() => {});
       await page.waitForTimeout(250);
     }
 
     // 3. Interactive secondary tabs/views on desktop (up to 2).
     const seenLabels = new Set<string>();
-    let interactiveCaptured = 0;
-    const maxInteractive = skipScreenshots ? 0 : Math.min(2, Math.max(0, maxScreenshots - shots.length));
-    for (
-      let step = 0;
-      step < 3 && interactiveCaptured < maxInteractive && shots.length < maxScreenshots && !timedOut;
-      step++
-    ) {
+    for (let step = 0; step < 2 && !timedOut; step++) {
       const next = (await findSafeViewCandidates(page, seenLabels).catch(() => []))[0];
       if (!next) break;
       seenLabels.add(next.label.toLowerCase());
@@ -550,17 +453,6 @@ export async function captureAppPreviewsWithReport(
         { label: `"${next.label}" view`, errorContext: `after switching to "${next.label}"`, checkMaps: true },
         issueCtx,
       );
-      if (
-        await takeShot(
-          page,
-          `desktop-${slugId(next.label, `view-${step + 1}`)}`,
-          `Desktop · ${next.label} (sample data)`,
-          'desktop',
-          DESKTOP_VIEWPORT,
-        )
-      ) {
-        interactiveCaptured += 1;
-      }
     }
 
     // Sample-data grounding + runaway external fetch checks.
@@ -597,51 +489,28 @@ export async function captureAppPreviewsWithReport(
       });
     }
 
-    // 4. Desktop dark mode overview (sample data).
-    if (!skipScreenshots && shots.length < maxScreenshots && !timedOut) {
-      if (interactiveCaptured > 0) {
-        await page
-          .goto(`${started.baseUrl}/?demo=1`, { waitUntil: 'domcontentloaded', timeout: 15_000 })
-          .catch(() => {});
-        await waitForAppSettled(page, 450);
-      }
-      await setTheme('dark');
-      await page.waitForTimeout(300);
-      await takeShot(page, 'desktop-dark', 'Desktop · Dark mode (sample data)', 'desktop', DESKTOP_VIEWPORT, {
-        allowDuplicate: true,
-      });
-    }
-
-    // 5. Connect / Welcome splash screen (always checked when requireWalletUi is enabled).
-    if (((!skipScreenshots && shots.length < maxScreenshots) || requireConnectView) && !timedOut) {
+    // 4. Connect / Welcome splash screen (checked whenever requireWalletUi is enabled).
+    if (requireConnectView && !timedOut) {
       try {
-        if (!skipScreenshots) await setTheme('light');
         await page.goto(`${started.baseUrl}/?demo=1&splash=1`, { waitUntil: 'domcontentloaded', timeout: 15_000 });
-        await waitForAppSettled(page, skipScreenshots ? 150 : 450);
+        await waitForAppSettled(page, 450);
         if (!timedOut) {
-          if (options?.requireWalletUi) {
-            const splashHealth = await collectWorkspaceSnapshot(page, { allowWelcome: true }).catch(() => undefined);
-            await recordSnapshotIssues(
-              page,
-              splashHealth,
-              { label: 'connect screen', errorContext: 'on connect screen', checkSplash: true },
-              issueCtx,
-            );
-            if (splashHealth) connectViewCompleted = true;
-          }
-          if (!skipScreenshots && shots.length < maxScreenshots) {
-            await takeShot(page, 'connect-screen', 'Connect screen', 'desktop', DESKTOP_VIEWPORT);
-          }
+          const splashHealth = await collectWorkspaceSnapshot(page, { allowWelcome: true }).catch(() => undefined);
+          await recordSnapshotIssues(
+            page,
+            splashHealth,
+            { label: 'connect screen', errorContext: 'on connect screen', checkSplash: true },
+            issueCtx,
+          );
+          if (splashHealth) connectViewCompleted = true;
         }
       } catch (error) {
         if (timedOut || isPlaywrightTimeoutError(error)) timedOut = true;
-        if (requireConnectView || timedOut) {
-          const msg = error instanceof Error ? error.message.split('\n')[0] : 'Connect screen verification failed.';
-          infrastructureError ??= {
-            code: timedOut ? 'APP_VERIFICATION_TIMEOUT' : 'APP_VERIFIER_UNAVAILABLE',
-            message: `Connect screen verification failed: ${msg.slice(0, 180)}`,
-          };
-        }
+        const msg = error instanceof Error ? error.message.split('\n')[0] : 'Connect screen verification failed.';
+        infrastructureError ??= {
+          code: timedOut ? 'APP_VERIFICATION_TIMEOUT' : 'APP_VERIFIER_UNAVAILABLE',
+          message: `Connect screen verification failed: ${msg.slice(0, 180)}`,
+        };
       }
     }
 

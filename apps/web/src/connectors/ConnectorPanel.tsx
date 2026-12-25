@@ -2,24 +2,14 @@ import { useCallback, useEffect, useState } from 'react';
 import { BRIAND_AGENT_SKILL_MD, BRIAND_SHORT_INSTRUCTIONS } from '@briand/shared/briand-skill';
 import type { ConnectorRegistrationEntry } from '@briand/shared/capability-contract';
 import { PROTOCOL_CATALOG } from '@briand/shared/protocol-catalog';
-import {
-  Check,
-  ChevronDown,
-  Copy,
-  Download,
-  LoaderCircle,
-  Plug,
-  ShieldAlert,
-  ShieldCheck,
-  Sparkles,
-  Trash2,
-} from 'lucide-react';
+import { ChevronDown, Copy, Download, LoaderCircle, Plug, ShieldCheck, Sparkles } from 'lucide-react';
 import type { Memory } from '../api.js';
 import { gatewayApi } from '../approval-service';
 import { browserBackground } from '../background-client';
 import { watchChanges } from '../change-stream';
 import { browserData } from '../enbox';
 import { isConnectCancelledError } from '../error-text';
+import { MemorySuggestionCard } from '../memory/MemorySuggestionCard';
 import { EmptyState, PageHeader, errorText } from '../shared/ui';
 import { withApprovalReason } from '../wallet-approval';
 import { ConnectorCard } from './ConnectorCard';
@@ -31,7 +21,6 @@ import {
   copyTextToClipboard,
   downloadMarkdownFile,
   formatProtocolLabel,
-  verifiedDomainLabel,
 } from './connector-helpers';
 
 function replaceConnector(
@@ -122,9 +111,6 @@ export function ConnectorPanel({
   const [grantBusyEntryId, setGrantBusyEntryId] = useState<string | null>(null);
   const [error, setError] = useState('');
   const [publicSetup, setPublicSetup] = useState<ConnectorConnectionBundle | null>(null);
-  const [connectionBundlesByClient, setConnectionBundlesByClient] = useState<Record<string, ConnectorConnectionBundle>>(
-    {},
-  );
   const [activeConnection, setActiveConnection] = useState<{
     connector: Pick<ConnectorRegistrationEntry, 'clientId' | 'displayName'>;
     connection: ConnectorConnectionBundle;
@@ -143,14 +129,13 @@ export function ConnectorPanel({
     target: Pick<ConnectorRegistrationEntry, 'clientId' | 'displayName'>,
     options?: { openUrl?: string },
   ) {
-    const bundle = connectionBundlesByClient[target.clientId] ?? publicSetup;
-    if (!bundle) {
+    if (!publicSetup) {
       setError('Connection setup details are not available yet. Try refreshing.');
       return;
     }
     setError('');
-    setActiveConnection({ connector: target, connection: bundle });
-    setSetupCopied(await copyValue(`quick-${target.clientId}`, bundle.baseMcpUrl || bundle.mcpUrl));
+    setActiveConnection({ connector: target, connection: publicSetup });
+    setSetupCopied(await copyValue(`quick-${target.clientId}`, publicSetup.mcpUrl));
     if (options?.openUrl && typeof window !== 'undefined') {
       window.open(options.openUrl, '_blank', 'noopener,noreferrer');
     }
@@ -160,7 +145,6 @@ export function ConnectorPanel({
     if (!connected || !ownerDid) {
       setConnectors([]);
       setPublicSetup(null);
-      setConnectionBundlesByClient({});
       setActiveConnection(null);
       setLoading(false);
       return;
@@ -177,9 +161,6 @@ export function ConnectorPanel({
         if (!isCurrent()) return;
         setConnectors(Array.isArray(data.connectors) ? data.connectors : []);
         setPublicSetup(data.setup ?? null);
-        if (data.connections && typeof data.connections === 'object') {
-          setConnectionBundlesByClient(prev => ({ ...prev, ...data.connections }));
-        }
       } catch (err) {
         if (isCurrent()) setError(errorText(err));
       } finally {
@@ -258,12 +239,6 @@ export function ConnectorPanel({
       );
       if (browserData.getSnapshot().did !== ownerDid) return;
       setConnectors(prev => replaceConnector(prev, entryId, res.connector));
-      setConnectionBundlesByClient(prev => {
-        if (!prev[res.connector.clientId]) return prev;
-        const next = { ...prev };
-        delete next[res.connector.clientId];
-        return next;
-      });
       setActiveConnection(prev => (prev?.connector.clientId === res.connector.clientId ? null : prev));
     } catch (err) {
       if (browserData.getSnapshot().did === ownerDid) setError(errorText(err));
@@ -339,49 +314,21 @@ export function ConnectorPanel({
                 </div>
               </div>
               <div className="memory-list">
-                {agentSuggestions.map(suggestion => {
-                  const toolName =
-                    suggestion.provenance?.displayName || suggestion.provenance?.clientId || 'Connected tool';
-                  const verifiedDomain = verifiedDomainLabel(suggestion.provenance?.verifiedOrigin);
-                  return (
-                    <article
-                      key={suggestion.id}
-                      className="memory-card needs-review"
-                      data-testid={`suggestion-card-${suggestion.id}`}
-                    >
-                      <div className="suggestion-source">
-                        {verifiedDomain ? <ShieldCheck size={13} /> : <ShieldAlert size={13} />}
-                        <span>
-                          {verifiedDomain
-                            ? `Suggested from ${verifiedDomain} (verified)`
-                            : `Suggested from ${toolName} (unverified tool)`}
-                        </span>
-                      </div>
-                      <p>{suggestion.content}</p>
-                      <div className="memory-footer">
-                        <div className="memory-actions">
-                          <button
-                            type="button"
-                            className="memory-confirm-btn"
-                            onClick={() => onConfirmMemory(suggestion)}
-                          >
-                            <Check size={14} /> Confirm
-                          </button>
-                          <button type="button" onClick={() => onDismissMemory(suggestion)}>
-                            <Trash2 size={14} /> Dismiss
-                          </button>
-                        </div>
-                      </div>
-                    </article>
-                  );
-                })}
+                {agentSuggestions.map(suggestion => (
+                  <MemorySuggestionCard
+                    key={suggestion.id}
+                    memory={suggestion}
+                    variant="connector"
+                    onConfirm={onConfirmMemory}
+                    onDismiss={onDismissMemory}
+                  />
+                ))}
               </div>
             </section>
           )}
           <ConnectorQuickConnect
             publicSetup={publicSetup}
             activeConnectors={activeConnectors}
-            connectionBundlesByClient={connectionBundlesByClient}
             copiedKey={copiedKey}
             onCopy={(key, text) => void copyValue(key, text)}
             onOpenConnectionSetup={(target, opts) => void handleOpenConnectionSetup(target, opts)}

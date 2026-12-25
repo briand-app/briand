@@ -844,9 +844,7 @@ test('Plan 16: memory_recall expectedVersion, Dream merge & restore invalidation
   const purged = new Set<string>();
   const staged: MemoryRecord[] = [];
   const store: MemoryMcpDataStore = {
-    listMemories: async () => structuredClone(memories),
     listMemoriesWithCoverage: async () => ({ memories: structuredClone(memories), complete: memComplete }),
-    listPurgedDigests: async () => new Set(purged),
     listPurgedDigestsWithCoverage: async () => ({ digests: new Set(purged), complete: true, dataAuthorized }),
   };
   const bg = createStubBackgroundWorkspace({

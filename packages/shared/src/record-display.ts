@@ -56,12 +56,6 @@ export function plural(label: string): string {
   return label + 's';
 }
 
-/** Generated schemas describe themselves as "Bills: bill record."; that tells a person nothing. */
-export function usefulDescription(schema: JsonSchema | undefined): string | undefined {
-  const text = typeof schema === 'object' && typeof schema.description === 'string' ? schema.description.trim() : '';
-  return text && !/^[^:]{1,80}:\s*[\w\s/-]{1,80} record\.?$/i.test(text) ? text : undefined;
-}
-
 // Fields that hold provenance or links to other records. They stay in the data but
 // say nothing a person needs when scanning a record.
 const HIDDEN_FIELDS = new Set([

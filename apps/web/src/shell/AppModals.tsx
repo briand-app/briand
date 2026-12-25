@@ -2,7 +2,6 @@ import { lazy, Suspense } from 'react';
 import { Check, LoaderCircle, Trash2 } from 'lucide-react';
 import AppCreator, { draftFromApp } from '../apps/AppCreator';
 import { Modal } from '../shared/ui';
-import { VoiceModeOverlay } from '../voice/VoiceModeOverlay';
 import ConversationImport from './ConversationImport';
 import FeedbackDialog from './FeedbackDialog';
 import type { WorkspaceAppState } from './useWorkspaceApp';
@@ -10,7 +9,7 @@ import type { WorkspaceAppState } from './useWorkspaceApp';
 const ProfileWizard = lazy(() => import('../settings/ProfileWizard'));
 
 export function AppModals({ app }: { app: WorkspaceAppState }) {
-  const { data, nav, session, chat, voice } = app;
+  const { data, nav, session, chat } = app;
   const ownerDid = session.browser.did;
 
   return (
@@ -25,22 +24,6 @@ export function AppModals({ app }: { app: WorkspaceAppState }) {
             nav.setEditingAppPane(undefined);
             data.backgroundWork.reload();
           }}
-        />
-      )}
-
-      {voice.voiceModeOpen && (
-        <VoiceModeOverlay
-          open={voice.voiceModeOpen}
-          voices={session.status?.ttsVoices ?? []}
-          selectedVoice={voice.activeTtsVoice}
-          onSelectVoice={voice.selectTtsVoice}
-          onTranscribe={voice.handleVoiceTranscribe}
-          onSynthesize={voice.handleVoiceSynthesize}
-          onRunTurn={(transcript, callbacks) =>
-            chat.send(undefined, transcript, undefined, { ...callbacks, voiceMode: true })
-          }
-          onStopTurn={chat.stopTurn}
-          onClose={() => voice.setVoiceModeOpen(false)}
         />
       )}
 

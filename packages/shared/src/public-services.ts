@@ -1,4 +1,4 @@
-export interface PublicServiceEntry {
+interface PublicServiceEntry {
   id: string;
   category: string;
   name: string;

@@ -10,7 +10,7 @@ import {
 import { canonicalJson } from '@briand/shared/record-schema';
 import { OwnerChangeListeners } from '../change-feed.js';
 import { deriveHkdfKey, packKeyedEnvelope, unpackKeyedEnvelope } from '../crypto-seal.js';
-import { openSecureSqliteDatabase } from '../sqlite.js';
+import { openSecureSqliteDatabase, runSqliteTx } from '../sqlite.js';
 import { projectPublicJob } from './projection.js';
 import { initJobsSchema } from './schema.js';
 import {
@@ -78,23 +78,15 @@ export class BackgroundJobQueue {
   }
 
   protected tx<T>(fn: () => T): T {
-    this.db.exec('BEGIN IMMEDIATE');
+    if (this.pendingChanges) return fn();
     const buffered: Array<[owner: string, id?: string]> = [];
     this.pendingChanges = buffered;
     let value: T;
     try {
-      value = fn();
-      this.db.exec('COMMIT');
-    } catch (error) {
+      value = runSqliteTx(this.db, fn);
+    } finally {
       this.pendingChanges = undefined;
-      try {
-        this.db.exec('ROLLBACK');
-      } catch {
-        /* ignore rollback failure if transaction already aborted */
-      }
-      throw error;
     }
-    this.pendingChanges = undefined;
     for (const [owner, id] of buffered) this.changes.emit(owner, id);
     return value;
   }

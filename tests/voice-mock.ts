@@ -7,7 +7,7 @@ export const VOICES = [
   { id: 'gb_jane_neutral', label: 'Jane', tone: 'Clear, warm', accent: 'UK' },
 ];
 
-/** Build a real short 0.1s 16kHz mono WAV payload so Web Audio decodeAudioData / playback works cleanly. */
+/** Build a real short 0.1s 16kHz mono WAV payload so Web Audio decodeAudioData / Read Aloud playback works cleanly. */
 export function makeSyntheticWavBytes(count = 1600, amplitude = 0.25): Buffer {
   const sampleRate = 16000;
   const dataBytes = count * 2;
@@ -31,36 +31,36 @@ export function makeSyntheticWavBytes(count = 1600, amplitude = 0.25): Buffer {
   return buf;
 }
 
+/** Build a synthetic WebM container blob (EBML magic header + payload) matching MediaRecorder output. */
+function makeSyntheticWebmBytes(length = 1024): Buffer {
+  const buf = Buffer.alloc(length, 0x42);
+  buf[0] = 0x1a;
+  buf[1] = 0x45;
+  buf[2] = 0xdf;
+  buf[3] = 0xa3;
+  return buf;
+}
+
 export interface VoiceAudioMockOptions {
   denyPermission?: boolean;
   emitVoice?: boolean;
   speaking?: boolean;
   playbackMs?: number;
-  decodeAudio?: boolean;
   vad?: boolean;
 }
 
 export async function installVoiceAudioMock(page: Page, options: VoiceAudioMockOptions = {}) {
-  const {
-    denyPermission = false,
-    emitVoice = true,
-    speaking = false,
-    playbackMs = 150,
-    decodeAudio = true,
-    vad = false,
-  } = options;
-  const wavBase64 = makeSyntheticWavBytes(6400, emitVoice ? 0.35 : 0).toString('base64');
+  const { denyPermission = false, speaking = false, playbackMs = 150, vad = false } = options;
+  const webmBase64 = makeSyntheticWebmBytes(1024).toString('base64');
 
   await page.addInitScript(
-    ({ deny, initialSpeaking, playDelayMs, allowDecode, vadMode, wavB64 }) => {
+    ({ deny, initialSpeaking, playDelayMs, vadMode, webmB64 }) => {
       const stoppedTracks: string[] = [];
       const playedSources: number[] = [];
-      const thinkingOscillators: Array<{ freq: number; stopped: boolean }> = [];
       let stoppedPlaybackCount = 0;
       const state = {
         stoppedTracks,
         playedSources,
-        thinkingOscillators,
         recorderCount: 0,
         speaking: initialSpeaking,
         get stoppedPlaybackCount() {
@@ -69,7 +69,7 @@ export async function installVoiceAudioMock(page: Page, options: VoiceAudioMockO
       };
       (window as any).__voiceMock = state;
 
-      const decodeWavBytes = () => Uint8Array.from(atob(wavB64), ch => ch.charCodeAt(0));
+      const decodeWebmBytes = () => Uint8Array.from(atob(webmB64), ch => ch.charCodeAt(0));
       const noop = () => {};
 
       Object.defineProperty(navigator, 'mediaDevices', {
@@ -95,9 +95,9 @@ export async function installVoiceAudioMock(page: Page, options: VoiceAudioMockO
       });
 
       class MockMediaRecorder extends EventTarget {
-        static isTypeSupported = (mime: string) => mime.includes('webm') || mime.includes('wav');
+        static isTypeSupported = (mime: string) => mime.includes('webm');
         state: 'inactive' | 'recording' = 'inactive';
-        mimeType = 'audio/wav';
+        mimeType = 'audio/webm;codecs=opus';
         ondataavailable: ((ev: { data: Blob }) => void) | null = null;
         start() {
           state.recorderCount++;
@@ -106,7 +106,7 @@ export async function installVoiceAudioMock(page: Page, options: VoiceAudioMockO
         stop() {
           if (this.state === 'inactive') return;
           this.state = 'inactive';
-          this.ondataavailable?.({ data: new Blob([decodeWavBytes()], { type: 'audio/wav' }) });
+          this.ondataavailable?.({ data: new Blob([decodeWebmBytes()], { type: 'audio/webm' }) });
           this.dispatchEvent(new Event('stop'));
         }
       }
@@ -119,34 +119,6 @@ export async function installVoiceAudioMock(page: Page, options: VoiceAudioMockO
         destination = {};
         resume = () => Promise.resolve();
         close = () => Promise.resolve();
-        createGain = () => ({
-          gain: {
-            value: 0.02,
-            setValueAtTime: noop,
-            linearRampToValueAtTime: noop,
-            exponentialRampToValueAtTime: noop,
-            cancelScheduledValues: noop,
-          },
-          connect: noop,
-        });
-        createBiquadFilter = () => ({ type: 'lowpass', frequency: { setValueAtTime: noop }, connect: noop });
-        createOscillator = () => {
-          const entry = { freq: 0, stopped: false };
-          return {
-            type: 'sine',
-            onended: null as (() => void) | null,
-            frequency: {
-              setValueAtTime: (f: number) => {
-                entry.freq = f;
-              },
-            },
-            connect: noop,
-            start: () => thinkingOscillators.push(entry),
-            stop: () => {
-              entry.stopped = true;
-            },
-          };
-        };
         createBuffer = (_ch: number, len: number, sr: number) => ({
           duration: len / sr,
           length: len,
@@ -193,7 +165,6 @@ export async function installVoiceAudioMock(page: Page, options: VoiceAudioMockO
           },
         });
         decodeAudioData(buf: ArrayBuffer) {
-          if (!allowDecode) return Promise.reject(new Error('Use raw wav directly in mock'));
           const len = buf.byteLength > 4000 ? 6400 : 1600;
           const samples = Float32Array.from({ length: len }, (_, i) => Math.sin(i * 0.1) * 0.35);
           return Promise.resolve({
@@ -211,9 +182,8 @@ export async function installVoiceAudioMock(page: Page, options: VoiceAudioMockO
       deny: denyPermission,
       initialSpeaking: speaking,
       playDelayMs: playbackMs,
-      allowDecode: decodeAudio,
       vadMode: vad,
-      wavB64: wavBase64,
+      webmB64: webmBase64,
     },
   );
 }
@@ -229,7 +199,6 @@ export async function setupVoiceFixture(
     transcribeStatus?: number;
     transcribeError?: { error: string; code?: string };
     answer?: string;
-    holdTurnGate?: Promise<void>;
     onSpeak?: (body: { text: string; voice: string }) => void;
   } = {},
 ) {
@@ -294,13 +263,6 @@ export async function setupVoiceFixture(
   });
 
   await mockBackgroundApi(page, records, { requests, answer });
-  if (options.holdTurnGate) {
-    const gate = options.holdTurnGate;
-    await page.route('**/api/background/jobs', async route => {
-      if (route.request().method() === 'POST') await gate;
-      await route.fallback();
-    });
-  }
 
   return { records, requests };
 }

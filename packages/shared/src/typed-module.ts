@@ -15,7 +15,7 @@ export function findDirectoryBundle(
   );
 }
 
-export interface CreateTypedProtocolOptions {
+interface CreateTypedProtocolOptions {
   selected?: { path: string; dataFormat?: string };
   extraBundles?: readonly ProtocolBundle[];
   /** Browser throws on missing `uses` dependencies; server skips them when absent. */

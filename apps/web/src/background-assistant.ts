@@ -17,7 +17,6 @@ export interface AssistantTurnInput {
   savedAttachments?: AttachmentRef[];
   logicalIds?: ConversationDraftIds;
   message: string;
-  voiceMode?: boolean;
   quickCapture?: boolean;
   voiceDump?: boolean;
   signal: AbortSignal;
@@ -27,7 +26,6 @@ export interface AssistantTurnResult {
   conversation: Conversation;
   message: Message;
   run: Run;
-  pendingSync: boolean;
 }
 
 /** This adapter only submits and observes. Detaching this tab never owns or
@@ -100,7 +98,6 @@ export async function runBackgroundAssistant(input: AssistantTurnInput): Promise
         ...(timeZone() ? { timeZone: timeZone() } : {}),
         ...(input.conversationId ? { conversationId: input.conversationId } : {}),
         ...(attachments.length ? { attachments } : {}),
-        ...(input.voiceMode ? { voiceMode: true } : {}),
         ...(input.quickCapture ? { quickCapture: true } : {}),
         ...(input.voiceDump ? { voiceDump: true } : {}),
         planPreview: 'auto',
@@ -133,7 +130,6 @@ export async function runBackgroundAssistant(input: AssistantTurnInput): Promise
     let conversationId: string | undefined;
     let userMessageId: string | undefined;
     let displayed = '';
-    let answerReadyEmitted = false;
     while (true) {
       input.signal.throwIfAborted();
       if (browserData.getSnapshot().did !== owner) throw new Error('The connected wallet changed.');
@@ -163,10 +159,6 @@ export async function runBackgroundAssistant(input: AssistantTurnInput): Promise
         input.onEvent({ type: 'delta', content: progress.text.slice(displayed.length) });
         displayed = progress.text;
       }
-      if (progress?.answerReady && !answerReadyEmitted && typeof progress.text === 'string' && progress.text.trim()) {
-        answerReadyEmitted = true;
-        input.onEvent({ type: 'answer-ready', content: progress.text });
-      }
       if (job.status === 'succeeded') {
         const result = job.result as {
           conversation: Conversation;
@@ -179,7 +171,7 @@ export async function runBackgroundAssistant(input: AssistantTurnInput): Promise
           input.onEvent({ type: 'user-message', message: result.userMessage });
         const run: Run = result.run ?? { id: job.id, status: 'completed', createdAt: job.createdAt };
         input.onEvent({ type: 'done', message: result.assistantMessage, run });
-        return { conversation: result.conversation, message: result.assistantMessage, run, pendingSync: false };
+        return { conversation: result.conversation, message: result.assistantMessage, run };
       }
       // Never auto-open the wallet modal before showing inline results or explanation.
       // Waiting jobs render inline in chat with Briand's draft results plus the explicit

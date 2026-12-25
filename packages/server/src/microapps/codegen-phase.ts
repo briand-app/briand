@@ -216,7 +216,7 @@ async function generateAppCodeAttempt(
 > {
   ctx.drainSteerings('applying_steering');
   const completedSourceRepairs = ctx.state.sourceRepairs ?? 0;
-  ctx.step(
+  ctx.persistCheckpoint(
     !errors
       ? 'writing_app'
       : ctx.state.formatRepairs && !completedSourceRepairs

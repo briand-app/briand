@@ -68,7 +68,7 @@ export interface OAuthIssuerOptions {
   };
 }
 
-export const SAFE_HOST_HEADER_RE = /^[a-z0-9.-]+(?::\d{1,5})?$/iu;
+const SAFE_HOST_HEADER_RE = /^[a-z0-9.-]+(?::\d{1,5})?$/iu;
 /** RFC 7636 §4.1: 43-128 unreserved characters `[A-Za-z0-9\-._~]`. */
 export const PKCE_CODE_VERIFIER_RE = /^[A-Za-z0-9\-._~]{43,128}$/;
 /** RFC 7636 §4.2 S256: base64url(SHA-256) without padding is always 43 characters. */

@@ -29,7 +29,7 @@ export interface OAuthBrowserAuthorizeDeps {
   http: McpHttpContext;
 }
 
-const TERMINAL_TX_STATUSES = ['expired', 'exhausted', 'failed', 'completed', 'cancelled'];
+const TERMINAL_TX_STATUSES = ['expired', 'failed', 'completed', 'cancelled'];
 
 export function setAuthorizeHtmlHeaders(res: Response, redirectUri?: string, cspNonce?: string): void {
   res.setHeader('Cache-Control', 'no-store');
@@ -314,19 +314,5 @@ export function tryRenderUpgradeInvalidScope(
         errorMessage: err.message,
       }),
     );
-  return true;
-}
-
-export function checkAuthorizePopupOrigin(oauthIssuer: OAuthIssuer, req: Request, res: Response): boolean {
-  const secFetchSite = req.get('sec-fetch-site')?.trim().toLowerCase();
-  if (secFetchSite && secFetchSite !== 'same-origin') {
-    res.status(403).json({ error: 'invalid_origin', error_description: 'Request Origin is not allowed.' });
-    return false;
-  }
-  const originHeader = req.headers.origin;
-  if (originHeader && originHeader !== new URL(resolveSafeBaseUrl(oauthIssuer, req)).origin) {
-    res.status(403).json({ error: 'invalid_origin', error_description: 'Request Origin is not allowed.' });
-    return false;
-  }
   return true;
 }

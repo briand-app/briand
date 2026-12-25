@@ -5,7 +5,6 @@ import express, { type Request, type Response, type NextFunction } from 'express
 import {
   BACKGROUND_DATA_OPERATION_META,
   getBackgroundDataOperationMeta,
-  isReadOnlyBackgroundOperation,
   type BackgroundDataOperationName,
 } from '@briand/shared/background-data';
 import { sealDelegatedSessionForMachine } from '@briand/shared/capability-contract';
@@ -100,10 +99,7 @@ describe('Cloud Coordinator, Cloudflare container provisioner and /api/backgroun
       fetch: mockFetch,
     });
 
-    const machine = await provisioner.ensureMachine({
-      ownerDid,
-      tier: 'starter',
-    });
+    const machine = await provisioner.ensureMachine({ ownerDid });
     assert.equal(machine.machineId, machineId);
     assert.equal(machine.volumeId, volumeId);
     assert.equal(machine.vcpus, 2);
@@ -113,7 +109,6 @@ describe('Cloud Coordinator, Cloudflare container provisioner and /api/backgroun
     assert.ok(ensureReq);
     assert.equal((ensureReq.body as any).ownerDid, ownerDid);
     assert.equal((ensureReq.body as any).ownerDidHash, ownerHash);
-    assert.equal((ensureReq.body as any).tier, 'starter');
     assert.equal('OPENROUTER_API_KEY' in (ensureReq.body as any), false);
     assert.equal('ENBOX_OAUTH_MASTER_KEY' in (ensureReq.body as any), false);
 
@@ -887,7 +882,7 @@ describe('Cloud Coordinator, Cloudflare container provisioner and /api/backgroun
   it('retries wake after a failed wake and drops terminal 409 pending machine ops on next wake', async () => {
     const owner = 'did:dht:coord-retry-409';
     const fleetLedger = new FleetLedger({ path: ':memory:' });
-    fleetLedger.ensureMachine(owner, { machineId: 'm-1', volumeId: 'v-1', region: 'iad', tier: 'starter' });
+    fleetLedger.ensureMachine(owner, { machineId: 'm-1', volumeId: 'v-1', region: 'iad' });
     let failWake = true;
     let wakeAttempts = 0;
     const provisioner = {
@@ -985,10 +980,12 @@ describe('Cloud Coordinator, Cloudflare container provisioner and /api/backgroun
     ] as const;
     for (const [list, readOnly, kind, retryWithBackupSession] of groups) {
       for (const op of list.split(' ') as BackgroundDataOperationName[]) {
-        assert.equal(isReadOnlyBackgroundOperation(op), readOnly, op);
-        assert.deepEqual(getBackgroundDataOperationMeta(op), { readOnly, kind, retryWithBackupSession });
+        assert.deepEqual(getBackgroundDataOperationMeta(op), { readOnly, kind, retryWithBackupSession }, op);
       }
     }
-    assert.equal(isReadOnlyBackgroundOperation({ operation: 'read-record', module: 'm', recordId: 'r' }), true);
+    assert.equal(
+      getBackgroundDataOperationMeta({ operation: 'read-record', module: 'm', recordId: 'r' }).readOnly,
+      true,
+    );
   });
 });

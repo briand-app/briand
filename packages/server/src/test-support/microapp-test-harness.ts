@@ -16,7 +16,6 @@ import type { BackgroundWorkspace } from '../background-workspace.js';
 import type { InferenceProvider, InferenceResult } from '../inference.js';
 import { DelegatedDwnSessionPool } from '../mcp/stores/index.js';
 import { MicroAppArtifactStore } from '../microapp-artifacts.js';
-import { R2AppPublisher } from '../r2-app-publisher.js';
 import {
   createWorkspaceTestEnv,
   inferenceResult,
@@ -187,96 +186,6 @@ export function makeBuildPackage(options: {
   };
 }
 
-export const MAP_CANVAS_TSX = `function MapCanvas() {
-  const mapEl = useRef<HTMLDivElement>(null);
-  useEffect(() => {
-    if (!mapEl.current) return;
-    const map = L.map(mapEl.current).setView([25.7743, -80.1918], 12);
-    L.tileLayer('https://server.arcgisonline.com/ArcGIS/rest/services/World_Topo_Map/MapServer/tile/{z}/{y}/{x}', { maxZoom: 19 }).addTo(map);
-    L.circleMarker([25.7743, -80.1918], { radius: 8 }).addTo(map);
-    return () => { map.remove(); };
-  }, []);
-  return <div ref={mapEl} className="map-canvas" />;
-}`;
-
-export const MAP_TABS_CSS = `
-:root { --bg: #fbf8f2; --ink: #17182b; --card: #ffffff; }
-:root[data-theme="dark"] { --bg: #12151f; --ink: #f3f0e8; --card: #1d2230; }
-.app-shell { font-family: system-ui, sans-serif; padding: 20px; background: var(--bg); color: var(--ink); min-height: 100dvh; }
-.splash-screen { font-family: system-ui, sans-serif; min-height: 100dvh; display: grid; place-content: center; gap: 12px; background: #14242b; color: #f7efe2; text-align: center; padding: 24px; }
-header { display: flex; justify-content: space-between; align-items: center; margin-bottom: 16px; gap: 12px; flex-wrap: wrap; }
-nav { display: flex; gap: 8px; }
-li { background: var(--card); padding: 10px 12px; border-radius: 8px; margin-bottom: 8px; }
-.map-canvas { width: 100%; height: 520px; border-radius: 12px; border: 1px solid #d5cebe; }
-@media (max-width: 768px) { .app-shell { padding: 14px; } .map-canvas { height: 360px; } }
-`;
-
-export function createMapTabsBuildPackage(
-  options: {
-    appId?: string;
-    permissions?: Array<'read' | 'write' | 'delete'>;
-    dataSources?: AppBuildPackage['manifest']['dataSources'];
-    tsx?: string;
-    css?: string;
-  } = {},
-): AppBuildPackage {
-  const bundle = findModule('tasks')!.bundle;
-  const uri = bundle.definition.module;
-  const defaultTsx = `import { useEffect, useRef, useState } from 'react';
-import L from 'leaflet';
-import 'leaflet/dist/leaflet.css';
-import { useEnboxConnection, useFeature, useStore } from '@enbox/react';
-import { AppStore, appMeta } from './runtime';
-${MAP_CANVAS_TSX}
-export default function App() {
-  const conn = useEnboxConnection();
-  const app = useFeature(AppStore);
-  const { records } = useStore(app.collection('${uri}', 'task'));
-  const [tab, setTab] = useState<'list' | 'map'>('list');
-  if (!conn.isConnected) {
-    return (
-      <main className="splash-screen">
-        <h1>{appMeta.name}</h1><p>{appMeta.description}</p>
-        <button type="button" onClick={() => void conn.connect()}>Connect wallet</button>
-      </main>
-    );
-  }
-  return (
-    <main className="app-shell">
-      <header>
-        <h1>{appMeta.name}</h1>
-        <nav>
-          <button type="button" role="tab" aria-selected={tab === 'list'} onClick={() => setTab('list')}>List View</button>
-          <button type="button" role="tab" aria-selected={tab === 'map'} onClick={() => setTab('map')}>Map View</button>
-        </nav>
-      </header>
-      {tab === 'list' ? (
-        <section><h2>Overview Stops ({records.length})</h2><ul>{records.map(r => <li key={r.record.id}>{String(r.value.title ?? r.record.id)}</li>)}</ul></section>
-      ) : (
-        <section><MapCanvas /></section>
-      )}
-    </main>
-  );
-}`;
-  return makeBuildPackage({
-    appId: options.appId ?? 'app-preview-shot-test',
-    name: 'Trip Map Planner',
-    description: 'Plan stops on a map and switch views.',
-    modules: [{ bundle, paths: ['task'], permissions: options.permissions ?? ['read'] }],
-    dataSources: options.dataSources ?? [
-      {
-        id: 'tiles',
-        label: 'Esri ArcGIS World Topo Tiles',
-        purpose: 'display interactive map tiles',
-        url: 'https://server.arcgisonline.com/ArcGIS/rest/services/World_Topo_Map/MapServer/tile/{z}/{y}/{x}',
-        format: 'text',
-      },
-    ],
-    tsx: options.tsx ?? defaultTsx,
-    css: options.css ?? MAP_TABS_CSS,
-  });
-}
-
 export function readArtifactFile(artifact: AppArtifact, path: string): string {
   const file = artifact.files.find(f => f.path === path);
   if (!file) throw new Error(`Artifact missing file: ${path}`);
@@ -390,103 +299,6 @@ async function createDeleteEnabledAcquire(
   };
 }
 
-interface MockR2Release {
-  state: 'active' | 'deleted';
-  generation: number;
-  versionId: string;
-  deploymentId: string;
-  html: string;
-  body?: unknown;
-}
-
-export function createMockR2Publisher(options: {
-  path: string;
-  ownershipSecret?: string;
-  tombstoneOnDelete?: boolean;
-  onBeforePut?: (slug: string, signal?: AbortSignal | null) => Promise<void>;
-}) {
-  const releases = new Map<string, MockR2Release>();
-  let deleteCalls = 0;
-  const publisher = new R2AppPublisher({
-    path: options.path,
-    hostApiUrl: 'http://apps-host.briand.internal',
-    publicDomain: 'on.briand.app',
-    ownershipSecret: options.ownershipSecret ?? 'mock-r2-pub-secret-minimum-32-bytes-ok',
-    fetch: async (input, init) => {
-      const url = new URL(typeof input === 'string' ? input : input instanceof URL ? input.toString() : input.url);
-      const method = (init?.method ?? 'GET').toUpperCase();
-      const metaMatch = /^\/releases\/([^/]+)\/meta$/.exec(url.pathname);
-      if (metaMatch && method === 'GET') {
-        const slug = decodeURIComponent(metaMatch[1]!);
-        const cur = releases.get(slug);
-        if (!cur) return new Response('Not found', { status: 404 });
-        if (cur.state === 'deleted')
-          return Response.json({ error: 'Deleted', state: 'deleted', generation: cur.generation }, { status: 404 });
-        return Response.json({ slug, ...cur }, { status: 200 });
-      }
-      const match = /^\/releases\/([^/]+)$/.exec(url.pathname);
-      if (!match) return new Response('Not found', { status: 404 });
-      const slug = decodeURIComponent(match[1]!);
-      if (method === 'HEAD') return new Response(null, { status: releases.has(slug) ? 200 : 404 });
-      if (method === 'DELETE') {
-        deleteCalls += 1;
-        if (options.tombstoneOnDelete) {
-          const gen = Number(url.searchParams.get('generation') || '1');
-          releases.set(slug, { state: 'deleted', generation: gen, versionId: '', deploymentId: '', html: '' });
-          return Response.json({ ok: true, slug, deleted: 1, generation: gen });
-        }
-        const existed = releases.delete(slug);
-        return Response.json({ ok: true, slug, deleted: existed ? 1 : 0 }, { status: existed ? 200 : 404 });
-      }
-      if (method === 'PUT') {
-        await options.onBeforePut?.(slug, init?.signal);
-        const body = JSON.parse(String(init?.body ?? '{}'));
-        const cur = releases.get(slug);
-        if (
-          cur &&
-          (cur.generation > body.generation || (cur.state === 'deleted' && cur.generation >= body.generation))
-        ) {
-          return Response.json(
-            { ok: false, code: 'RELEASE_SUPERSEDED', currentGeneration: cur.generation, state: cur.state },
-            { status: 409 },
-          );
-        }
-        const gen = Number(body.generation ?? 1);
-        const deploymentId = body.hostingDigest
-          ? `${slug}-g${gen}-${String(body.hostingDigest).slice(0, 8)}`
-          : `${slug}-dep1`;
-        const htmlFile = (body.files as Array<{ path: string; base64: string }> | undefined)?.find(
-          file => file.path === 'index.html',
-        );
-        releases.set(slug, {
-          state: 'active',
-          generation: gen,
-          versionId: String(body.versionId ?? ''),
-          deploymentId,
-          html: htmlFile ? Buffer.from(htmlFile.base64, 'base64').toString('utf8') : '',
-          body,
-        });
-        return Response.json({
-          ok: true,
-          slug,
-          deploymentId,
-          publishedAt: body.publishedAt,
-          generation: body.generation,
-        });
-      }
-      return new Response('Method Not Allowed', { status: 405 });
-    },
-  });
-  return {
-    publisher,
-    releases,
-    get deleteCalls() {
-      return deleteCalls;
-    },
-    close: () => publisher.close(),
-  };
-}
-
 interface MicroAppTestEnvOptions {
   prefix?: string;
   approveModules?: string[];
@@ -534,17 +346,7 @@ export async function createMicroAppTestEnv(options: MicroAppTestEnvOptions = {}
     prefix,
     secret,
     approveModules: options.approveModules,
-    acquire: f => {
-      if (!options.deleteAccess) return f.acquire;
-      let handlePromise: ReturnType<typeof createDeleteEnabledAcquire> | undefined;
-      return async () => {
-        if (!deleteHandle) {
-          handlePromise ??= createDeleteEnabledAcquire(f, options.deleteAccess);
-          deleteHandle = await handlePromise;
-        }
-        return deleteHandle.acquire();
-      };
-    },
+    acquire: options.deleteAccess ? () => () => deleteHandle!.acquire() : undefined,
     resolveBundle: async module => internalWorkspaceBundle(module) ?? findModule(module)?.bundle,
     executeBackgroundData: options.executeBackgroundData
       ? (reqOwner, op, execOptions, fallback) =>
@@ -567,7 +369,6 @@ export async function createMicroAppTestEnv(options: MicroAppTestEnvOptions = {}
   if (options.artifacts !== false) {
     artifacts = new MicroAppArtifactStore({
       rootDir: join(wsEnv.f.dir, `${prefix}-artifacts`),
-      useBwrap: false,
       ...(options.capturePreviews !== undefined ? { capturePreviews: options.capturePreviews } : {}),
     });
   }

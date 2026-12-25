@@ -15,6 +15,6 @@ We aim to acknowledge reports within 48 hours and coordinate disclosure once a f
 ## High-Priority Areas
 
 - Bypass of Enbox DWN grant verification, revocation checks, or workspace management authorization.
-- Cross-tenant data exposure, sandbox escapes (`bwrap`, `seccomp-bpf`, micro-app iframe/worker bridge), or SSRF (`egress-guard`).
+- Cross-tenant data exposure, sandbox escapes (air-gapped builder container, Node `--permission` code runner, micro-app iframe/worker bridge), or SSRF (`egress-guard`).
 - Leakage of private keys, wallet delegates, bearer tokens, or user records across trust boundaries.
 - OAuth 2.1 / MCP token forgery, replay, or scope escalation.

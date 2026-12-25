@@ -1,3 +1,4 @@
+import { resolveSchemaNode } from '@briand/microapp-runtime/record-normalize';
 import {
   moduleAgentGuidance,
   moduleDescription,
@@ -20,7 +21,6 @@ import {
   type ProtocolPathDescriptor,
 } from '@briand/shared/record-schema';
 import { JobExecutionError } from '../background-job-runner.js';
-import { resolveFixtureSchemaRef } from '../microapp-fixtures.js';
 import { MAX_SAFETY_CONTENT_BYTES } from '../safety-classifier.js';
 
 export interface AppDesign {
@@ -49,7 +49,7 @@ const trimOpt = (value: unknown, max: number): string | undefined =>
 
 function fieldShape(field: unknown, root: JsonSchema | undefined, depth = 0): string {
   if (!isRecord(field) || !isRecord(root)) return 'unspecified';
-  const resolved = resolveFixtureSchemaRef(field, root);
+  const resolved = resolveSchemaNode(field, root);
   const shape = isRecord(resolved) ? resolved : field;
   if (shape.const !== undefined) return JSON.stringify(shape.const).slice(0, 40);
   if (Array.isArray(shape.enum))

@@ -3,7 +3,7 @@ import { FILES_PROTOCOL_URI } from '@briand/shared/files-protocol';
 import { hasSensitiveFields, moduleFingerprintSource, type DirectoryModule } from '@briand/shared/module-directory';
 import type { CaptureCandidate, CaptureFileLink, CapturePolicy } from '@briand/shared/workspace-protocol';
 import { JobExecutionError } from '../background-job-runner.js';
-import { isExcerptSupported } from './parsing.js';
+import { isExcerptSupported } from './validation.js';
 import { hash, mergeAccessLevel, safetyKey, type AccessLevel, type CandidateExecutionContext } from './types.js';
 
 export async function assertCandidateSafety(

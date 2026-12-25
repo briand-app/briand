@@ -21,7 +21,7 @@ import { isReservedModule } from '@briand/shared/reserved-modules';
 import { mapWithConcurrency } from './dwn-client-pacing';
 import { errorStatusOf } from './error-text';
 
-export { browserCanonical, browserHash, findDirectoryBundle };
+export { findDirectoryBundle };
 
 export class BrowserProtocolError extends Error {
   constructor(
@@ -115,7 +115,6 @@ export interface BrowserProtocolOptions {
   getEnbox(): Promise<Enbox>;
   getLocalEnbox?(): Promise<Enbox>;
   approvedProtocols?(): Promise<string[]>;
-  authorizeProtocol(bundle: ProtocolBundle, access?: ModuleAccess): Promise<void>;
   isAuthorized?(protocolUri: string, access?: ModuleAccess): Promise<boolean>;
 }
 
@@ -124,7 +123,6 @@ type RecordQuery = {
   limit?: number;
   cursor?: string;
   parentContextId?: string;
-  protocolRole?: string;
   query?: string;
 };
 
@@ -371,10 +369,6 @@ export class BrowserProtocolService {
     };
   }
 
-  async authorize(id: string, access: ModuleAccess = 'write'): Promise<void> {
-    await this.options.authorizeProtocol(await this.bundle(id), access);
-  }
-
   private path(bundle: ProtocolBundle, path: string) {
     const descriptor = typeof path === 'string' ? protocolPaths(bundle).find(item => item.path === path) : undefined;
     if (!descriptor) throw new BrowserProtocolError('Choose a record path declared by the protocol.');
@@ -417,7 +411,6 @@ export class BrowserProtocolService {
         path: input.path,
         limit,
         parentContextId: input.parentContextId,
-        protocolRole: input.protocolRole,
         query: input.query,
       }),
     );
@@ -444,7 +437,6 @@ export class BrowserProtocolService {
         ...(localOnly ? {} : { from: targetApi.connectedDid }),
         filter: queryFilter,
         pagination: { limit, ...(cursor ? { cursor } : {}) },
-        ...(input.protocolRole ? { moduleRole: input.protocolRole } : {}),
       });
       if (page.status.code >= 300)
         throw new BrowserProtocolError(
@@ -482,33 +474,6 @@ export class BrowserProtocolService {
       const localApi = await this.options.getLocalEnbox();
       if (!(await this.localAuthorized(localApi, bundle.definition.module))) throw error;
       return buildPage(localApi, true);
-    }
-  }
-
-  async getRecord(
-    id: string,
-    selection: { recordId: string; path: string; protocolRole?: string; parentContextId?: string },
-  ) {
-    const bundle = await this.bundle(id);
-    const path = this.path(bundle, selection.path);
-    const readFrom = async (targetApi: Enbox, localOnly: boolean) => {
-      const record = await (targetApi.using(browserTypedProtocol(bundle)).records.read as any)(path.path, {
-        ...(localOnly ? {} : { from: targetApi.connectedDid }),
-        filter: { recordId: selection.recordId },
-        moduleRole: selection.protocolRole,
-        within: selection.parentContextId,
-      });
-      if (!record) throw new BrowserProtocolError('Record not found.', 404);
-      return this.dto(path, record);
-    };
-    try {
-      const api = await this.access(bundle.definition.module);
-      return await readFrom(api, false);
-    } catch (error) {
-      if (!this.options.getLocalEnbox || isAuthOrConflictError(error)) throw error;
-      const localApi = await this.options.getLocalEnbox();
-      if (!(await this.localAuthorized(localApi, bundle.definition.module))) throw error;
-      return readFrom(localApi, true);
     }
   }
 }

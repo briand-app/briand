@@ -15,7 +15,6 @@ export {
   planStarterPack,
 } from './planning';
 export {
-  createMemoryStorage,
   getOnboardingMintCredits,
   getOnboardingMintTokens,
   getPendingBriandTokens,
@@ -23,7 +22,6 @@ export {
   getSavedMintChangeCredits,
   hasUnboundOnboardingStorageSplit,
   hasUnresolvedOnboardingHandoff,
-  readOnboardingStorageHandoff,
   sameTokenBatch,
   setPendingInviteCode,
 } from './storage';
@@ -37,12 +35,10 @@ export {
   retryPendingBriandTokens,
 } from './redemption';
 export {
-  claimInviteAndSplitForWallet,
   createStarterStorageMessageListener,
   isAllowedWalletOrigin,
 } from './onboarding-split';
 export {
-  migrateOnboardingTokensToOwner,
   prepareOnboardingStorageHandoff,
   reconcileAndMigrateOnboardingTokens,
 } from './onboarding-handoff';

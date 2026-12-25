@@ -17,11 +17,8 @@ export interface ProvisionedMachine {
 }
 
 export interface EnsureMachineInput {
-  ownerDid?: string;
-  /** Legacy alias for `ownerDid`. */
-  accountId?: string;
+  ownerDid: string;
   ownerDidHash?: string;
-  tier?: string;
   knownMachineId?: string;
   knownVolumeId?: string;
   gatewayPublicKeyJwk?: { kty: 'OKP'; crv: 'Ed25519'; x: string };
@@ -29,14 +26,12 @@ export interface EnsureMachineInput {
 
 export interface WakeMachineOptions {
   ownerDid?: string;
-  tier?: string;
   gatewayPrivateKey?: CryptoKey;
   gatewayPublicKeyJwk?: { kty: 'OKP'; crv: 'Ed25519'; x: string };
 }
 
 export interface SuspendMachineOptions {
   ownerDid?: string;
-  tier?: string;
   gatewayPrivateKey?: CryptoKey;
 }
 
@@ -56,7 +51,6 @@ export interface LiveMachineInfo {
   region: string;
   volumeId?: string;
   ownerDidHash?: string;
-  tier?: string;
   image?: string;
   createdAt?: string;
 }

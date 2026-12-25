@@ -73,7 +73,6 @@ export function useWorkspaceApp() {
 
   chatBridgeRef.current = {
     onStopReadAloud: voice.stopReadAloud,
-    isVoiceModeOpen: () => voice.voiceModeOpen,
   };
 
   const updateBlocked =

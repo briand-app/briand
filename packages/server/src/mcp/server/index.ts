@@ -15,6 +15,5 @@ export {
   type McpSessionRecord,
   type MemoryMcpDataStore,
   MemoryMcpError,
-  scrubSecretFields,
   toMcpRecordDto,
 } from './types.js';

@@ -6,7 +6,7 @@ import { WalletConnectError, type WalletTransactionStore } from './wallet-transa
 const MAX_CALLBACK_BODY_BYTES = 96 * 1024;
 const MAX_HANDSHAKE_BODY_BYTES = 4 * 1024;
 const CALLBACK_BODY_DEADLINE_MS = 5_000;
-const DEFAULT_WALLET_ORIGINS = ['https://wallet.enbox.id', 'https://orange-enbox-wallet.pages.dev'] as const;
+const DEFAULT_WALLET_ORIGINS = ['https://wallet.enbox.id'] as const;
 const PERMITTED_CORS_HEADERS = new Set(['content-type', 'accept']);
 
 export interface WalletConnectRoutesOptions {

@@ -1,12 +1,8 @@
-import type { AppPreviewScreenshot, AppVerificationSummary } from '@briand/shared/app-artifacts';
-import { isRecord } from '@briand/shared/record-schema';
+import type { AppVerificationSummary } from '@briand/shared/app-artifacts';
 
 export { closeWithTimeout } from './browser.js';
 export { captureAppPreviewsWithReport } from './capture.js';
 
-export const MAX_PREVIEW_SCREENSHOTS = 6;
-export const MAX_PREVIEW_BYTES_EACH = 400_000;
-export const MAX_PREVIEW_BYTES_TOTAL = 2_400_000;
 export const DESKTOP_VIEWPORT = { width: 1280, height: 800 } as const;
 export const MOBILE_VIEWPORT = { width: 390, height: 844 } as const;
 export const DEFAULT_TIMEOUT_MS = 45_000;
@@ -34,7 +30,6 @@ export interface AppRuntimeIssue {
 }
 
 export interface AppPreviewCaptureReport {
-  previews: AppPreviewScreenshot[];
   issues: AppRuntimeIssue[];
   timedOut: boolean;
   verification: AppVerificationSummary;
@@ -49,56 +44,9 @@ export function formatRuntimeIssuesForRepair(issues: readonly AppRuntimeIssue[])
   ].join('\n');
 }
 
-const isValidDim = (value: unknown): value is number =>
-  Number.isInteger(value) && (value as number) > 0 && (value as number) <= 4096;
-
-export function sanitizePreviewScreenshots(raw: unknown): AppPreviewScreenshot[] {
-  if (!Array.isArray(raw)) return [];
-  const kept: AppPreviewScreenshot[] = [];
-  let totalBytes = 0;
-
-  for (const item of raw) {
-    if (kept.length >= MAX_PREVIEW_SCREENSHOTS) break;
-    if (!isRecord(item)) continue;
-    const id = typeof item.id === 'string' ? item.id.trim().slice(0, 64) : '';
-    const caption = typeof item.caption === 'string' ? item.caption.trim().slice(0, 120) : '';
-    const viewport = item.viewport === 'desktop' || item.viewport === 'mobile' ? item.viewport : undefined;
-    const data = typeof item.data === 'string' ? item.data.trim() : '';
-    if (
-      !id ||
-      !/^[a-zA-Z0-9][a-zA-Z0-9_-]*$/.test(id) ||
-      !caption ||
-      !isValidDim(item.width) ||
-      !isValidDim(item.height) ||
-      item.mimeType !== 'image/jpeg' ||
-      !data
-    ) {
-      continue;
-    }
-
-    const decoded = Buffer.from(data, 'base64');
-    if (decoded.byteLength === 0 || decoded.byteLength > MAX_PREVIEW_BYTES_EACH) continue;
-    if (totalBytes + decoded.byteLength > MAX_PREVIEW_BYTES_TOTAL) break;
-
-    totalBytes += decoded.byteLength;
-    kept.push({
-      id,
-      caption,
-      width: item.width,
-      height: item.height,
-      ...(viewport ? { viewport } : {}),
-      mimeType: 'image/jpeg',
-      data: decoded.toString('base64'),
-    });
-  }
-  return kept;
-}
-
 export function buildCaptureReport(state: {
-  shots: readonly AppPreviewScreenshot[];
   issues: AppRuntimeIssue[];
   desktopViewCompleted: boolean;
-  requireMobileView: boolean;
   mobileViewCompleted: boolean;
   requireConnectView: boolean;
   connectViewCompleted: boolean;
@@ -107,7 +55,7 @@ export function buildCaptureReport(state: {
 }): AppPreviewCaptureReport {
   const requiredViews: Array<{ id: string; completed: boolean }> = [
     { id: 'desktop-overview', completed: state.desktopViewCompleted },
-    ...(state.requireMobileView ? [{ id: 'mobile-overview', completed: state.mobileViewCompleted }] : []),
+    { id: 'mobile-overview', completed: state.mobileViewCompleted },
     ...(state.requireConnectView ? [{ id: 'connect-screen', completed: state.connectViewCompleted }] : []),
   ];
   const structuralBlocking = state.issues.filter(item => item.severity === 'error');
@@ -130,7 +78,6 @@ export function buildCaptureReport(state: {
         : undefined);
 
   return {
-    previews: [...state.shots],
     issues: state.issues,
     timedOut: state.timedOut,
     verification: {

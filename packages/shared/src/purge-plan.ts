@@ -5,7 +5,7 @@ export const PURGE_PLAN_ALGORITHM = 'inverse-dependency/v1';
 
 export type PurgeTargetType = 'memory' | 'conversation' | 'message';
 
-export interface PurgePreviewInput {
+interface PurgePreviewInput {
   target: {
     type: 'memory' | 'conversation';
     id: string;

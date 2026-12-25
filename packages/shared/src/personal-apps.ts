@@ -154,8 +154,6 @@ export interface AppBuildQuestion {
   placeholder?: string;
 }
 
-export type AppRevisionAccess = 'keep' | 'read-only';
-
 export interface AppBuildInput {
   /** Optional requirements for the workflow inferred from the selected modules. */
   request?: string;
@@ -164,13 +162,6 @@ export interface AppBuildInput {
   publish?: boolean;
   /** Caps editable modules. Omission lets the planner choose, within existing scope on revisions. */
   writeModules?: string[];
-  /**
-   * Explicit permission mode for app revisions (`appId` set); ignored on new builds.
-   * - `'keep'` (default when `writeModules` is omitted on a revision): preserve each existing
-   *   collection's prior read/write/delete operations; newly added collections stay read-only.
-   * - `'read-only'`: lock all selected collections to read-only.
-   */
-  revisionAccess?: AppRevisionAccess;
   /**
    * Controls planning clarification behavior across four distinct modes:
    * - `true`: analyze selected collections first, then ask 2–4 tailored product questions before generating code.

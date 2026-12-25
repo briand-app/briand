@@ -15,9 +15,6 @@ const CONCURRENCY = {
   'integration-chat': 3,
   'integration-mcp': 3,
   unit: 4,
-  // Aggregate backwards-compatibility aliases
-  microapps: 3,
-  integration: 3,
 };
 
 const srcDir = fileURLToPath(new URL('../src', import.meta.url));
@@ -25,7 +22,7 @@ const allFiles = readdirSync(srcDir)
   .filter(name => name.endsWith('.test.ts'))
   .sort();
 
-const ciBuckets = {
+const buckets = {
   'microapps-service': allFiles.filter(name => MICROAPPS_RE.test(name) && !MICROAPPS_RUNTIME_RE.test(name)),
   'microapps-runtime': allFiles.filter(name => MICROAPPS_RUNTIME_RE.test(name)),
   'integration-chat': allFiles.filter(name => !MICROAPPS_RE.test(name) && INTEGRATION_CHAT_RE.test(name)),
@@ -37,7 +34,7 @@ const ciBuckets = {
   ),
 };
 
-const bucketEntries = Object.entries(ciBuckets);
+const bucketEntries = Object.entries(buckets);
 const flattened = bucketEntries.flatMap(([, list]) => list);
 const uniqueBucketed = new Set(flattened);
 if (flattened.length !== allFiles.length || uniqueBucketed.size !== allFiles.length) {
@@ -49,12 +46,6 @@ if (flattened.length !== allFiles.length || uniqueBucketed.size !== allFiles.len
     `Bucket partition mismatch: total=${allFiles.length} bucketed=${flattened.length} unique=${uniqueBucketed.size} missing=[${missing.join(', ')}] duplicates=[${duplicates.join(', ')}]`,
   );
 }
-
-const buckets = {
-  ...ciBuckets,
-  microapps: [...ciBuckets['microapps-service'], ...ciBuckets['microapps-runtime']].sort(),
-  integration: [...ciBuckets['integration-chat'], ...ciBuckets['integration-mcp']].sort(),
-};
 
 const args = process.argv.slice(2);
 if (args.includes('--list')) {

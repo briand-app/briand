@@ -2,7 +2,7 @@ import { useEffect, useMemo, useRef, useState } from 'react';
 import type { AppJobContext, BackgroundJob } from '@briand/shared/background-jobs';
 import { sha256Hex } from '@briand/shared/capability-contract';
 import { isPlatformModule, matchesModuleSearch } from '@briand/shared/module-directory';
-import { type AppRevisionAccess, MAX_APP_REQUEST_LENGTH, type PersonalApp } from '@briand/shared/personal-apps';
+import { MAX_APP_REQUEST_LENGTH, type PersonalApp } from '@briand/shared/personal-apps';
 import { APPS_PROTOCOL_URI } from '@briand/shared/workspace-protocol';
 import { AlertCircle, LoaderCircle, Search, Sparkles, X } from 'lucide-react';
 import { browserBackground } from '../background-client';
@@ -212,20 +212,13 @@ export default function AppCreator({
       };
       assertOwner();
       const modules = [...selected].sort();
-      let writeModules: string[] | undefined;
-      let revisionAccess: AppRevisionAccess | undefined;
-      if (isEditing) {
-        if (!writeChangedOnEdit) {
-          revisionAccess = 'keep';
-        } else if (selectedWriteModules.length === 0) {
-          revisionAccess = 'read-only';
-          writeModules = [];
-        } else {
-          writeModules = selectedWriteModules;
-        }
-      } else if (selectedWriteModules.length < modules.length) {
-        writeModules = selectedWriteModules;
-      }
+      const writeModules = isEditing
+        ? writeChangedOnEdit
+          ? selectedWriteModules
+          : undefined
+        : selectedWriteModules.length < modules.length
+          ? selectedWriteModules
+          : undefined;
 
       let cleanContext: AppJobContext | undefined;
       if (context) {
@@ -242,7 +235,6 @@ export default function AppCreator({
         publish,
         interactive,
         ...(writeModules !== undefined ? { writeModules } : {}),
-        ...(revisionAccess ? { revisionAccess } : {}),
         ...(draft.appId ? { appId: draft.appId } : {}),
         ...(cleanContext ? { context: cleanContext } : {}),
       };

@@ -3,8 +3,7 @@ import { createHash, generateKeyPairSync, sign } from 'node:crypto';
 import type { Server } from 'node:http';
 import type { AddressInfo } from 'node:net';
 import type { Express } from 'express';
-import { DidJwk, type BearerDid } from '@enbox/dids';
-import type { InferenceChallenge } from '@briand/shared/auth-contract';
+import type { BearerDid } from '@enbox/dids';
 import { syntheticAccountGrant, syntheticAccountProof } from '@briand/shared/synthetic-account';
 import { createApp, type AppOptions } from '../app.js';
 import { InferenceAuth } from '../inference-auth.js';
@@ -32,7 +31,7 @@ export async function startHttpServer(app: Express): Promise<{
   };
 }
 
-export interface TestBrowserClientOptions {
+interface TestBrowserClientOptions {
   origin?: string;
   mode?: 'cookie' | 'bearer';
   owner?: BearerDid;
@@ -40,7 +39,7 @@ export interface TestBrowserClientOptions {
   timeoutMs?: number;
 }
 
-export function createTestBrowserClient(baseUrl: string, options: TestBrowserClientOptions = {}) {
+function createTestBrowserClient(baseUrl: string, options: TestBrowserClientOptions = {}) {
   const clientOrigin = options.origin ?? 'http://localhost:5173';
   const mode = options.mode ?? 'cookie';
   let cookie = '';
@@ -75,11 +74,14 @@ export function createTestBrowserClient(baseUrl: string, options: TestBrowserCli
 
   const login = async () => {
     const association = await associationPromise;
-    const challenge = await (await request('/api/auth/challenge', {})).json();
+    const chalRes = await request('/api/auth/challenge', {});
+    assert.equal(chalRes.status, 200);
+    const chalCookie = (chalRes.headers.get('set-cookie') || '').split(';')[0];
+    const challenge = await chalRes.json();
     const proof = await syntheticAccountProof(challenge, did, association, async data =>
       sign(null, data, keys.privateKey),
     );
-    const response = await request('/api/auth/session', proof);
+    const response = await request('/api/auth/session', proof, chalCookie ? { cookie: chalCookie } : {});
     assert.equal(response.status, 200);
     const body = (await response.json()) as { principal: string; ownerDid: string; token: string };
     assert.equal(body.principal, did);
@@ -100,35 +102,15 @@ export async function mintBrowserToken(
   baseUrl: string,
   options: { origin?: string; owner?: BearerDid; management?: boolean } = {},
 ): Promise<{ ownerDid: string; token: string; delegateDid: string }> {
-  const origin = options.origin ?? 'http://127.0.0.1:5173';
-  const delegateDid = await DidJwk.create();
-  const signer = await delegateDid.getSigner();
-  const account = await syntheticAccountGrant(delegateDid.uri, {
-    ...(options.owner ? { owner: options.owner } : {}),
-    management: options.management ?? true,
+  const client = createTestBrowserClient(baseUrl, {
+    origin: options.origin ?? 'http://127.0.0.1:5173',
+    mode: 'bearer',
+    owner: options.owner,
+    management: options.management,
   });
-
-  const chalRes = await fetch(`${baseUrl}/api/auth/challenge`, {
-    method: 'POST',
-    headers: { Origin: origin, 'Content-Type': 'application/json' },
-    body: JSON.stringify({}),
-  });
-  assert.equal(chalRes.status, 200);
-  const cookie = (chalRes.headers.get('set-cookie') || '').split(';')[0]!;
-  const chal = (await chalRes.json()) as InferenceChallenge;
-  const proofBody = await syntheticAccountProof(chal, delegateDid.uri, account, data => signer.sign({ data }));
-  const sessRes = await fetch(`${baseUrl}/api/auth/session`, {
-    method: 'POST',
-    headers: {
-      Origin: origin,
-      Cookie: cookie,
-      'Content-Type': 'application/json',
-    },
-    body: JSON.stringify(proofBody),
-  });
-  assert.equal(sessRes.status, 200);
-  const sess = (await sessRes.json()) as { ownerDid: string; token: string };
-  return { ownerDid: sess.ownerDid, token: sess.token, delegateDid: delegateDid.uri };
+  const token = await client.login();
+  const { ownerDid } = await client.getAccount();
+  return { ownerDid, token, delegateDid: client.did };
 }
 
 export interface TestAppServerOptions extends Omit<AppOptions, 'auth'> {

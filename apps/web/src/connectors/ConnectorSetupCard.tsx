@@ -71,7 +71,7 @@ export function OAuthSnippetFields({
   copiedKey: string | null;
   onCopy: (key: string, text: string) => void;
 }) {
-  const mcpEndpoint = connection.baseMcpUrl || connection.mcpUrl;
+  const mcpEndpoint = connection.mcpUrl;
   const rows: Array<[string, string, string, string]> = [
     ['Claude Code (OAuth 2.1)', connection.claudeCodeCommand, 'claude-code-cmd', 'Claude Code CLI command'],
     [
@@ -226,7 +226,7 @@ export function ConnectorSetupCard({
   const isChatGpt = client.includes('chatgpt');
   const isClaude = client.includes('claude');
   const isCursor = client.includes('cursor');
-  const mcpEndpoint = connection.baseMcpUrl || connection.mcpUrl;
+  const mcpEndpoint = connection.mcpUrl;
   const openCodeCommand = connection.openCodeCommand || `opencode mcp add briand --url ${mcpEndpoint}`;
   const webTargetUrl = isClaude
     ? connection.claudeWebSettingsUrl || 'https://claude.ai/settings/connectors'
