@@ -269,7 +269,7 @@ export default function PersonalAppsPanel({
       <header className="page-head">
         <div>
           <h1>Your apps</h1>
-          <p>Personal tools built from your own data — only accessing what your wallet allows.</p>
+          <p>Build personal tools using only the collections you approve.</p>
         </div>
         {connected && (
           <button type="button" className="button primary" onClick={() => actions.openCreate({ modules: [] })}>
@@ -341,7 +341,9 @@ export default function PersonalAppsPanel({
             <div className="empty-box">
               <BriandMark className="lively" size={84} />
               <h2>No apps yet</h2>
-              <p>Pick the collections you want and say what would help. Briand builds a private preview for you.</p>
+              <p>
+                Try a meal planner for your recipes or a dashboard for your tasks. You’ll get a private preview first.
+              </p>
             </div>
           )}
           {apps.length > 0 && (
@@ -380,7 +382,7 @@ export default function PersonalAppsPanel({
                       <div className="app-meta-line">
                         {names.length > 1 ? (
                           <details className="app-modules-used">
-                            <summary>{names.length} modules</summary>
+                            <summary>{names.length} collections</summary>
                             <p>{names.join(' · ')}</p>
                           </details>
                         ) : (

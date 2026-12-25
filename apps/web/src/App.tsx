@@ -10,8 +10,10 @@ export default function App() {
   const app = useWorkspaceApp();
   const { data, nav, session, attachments, chat } = app;
 
+  const signingIn = !session.status?.connected && nav.workspaceView === 'chat';
+
   return (
-    <div className="app-shell">
+    <div className={signingIn ? 'app-shell signing-in' : 'app-shell'}>
       <a className="skip-link" href="#main-content">
         Skip to content
       </a>
@@ -73,7 +75,7 @@ export default function App() {
           </div>
         )}
 
-        <WorkspaceTopbar app={app} />
+        <WorkspaceTopbar app={app} signingIn={signingIn} />
         {nav.workspaceView !== 'chat' && <WorkspaceViews app={app} />}
         <ChatWorkspace app={app} />
       </main>

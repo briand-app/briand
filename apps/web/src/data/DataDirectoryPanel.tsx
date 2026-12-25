@@ -71,7 +71,7 @@ export default function DataDirectoryPanel({
     [],
   );
   useEffect(() => {
-    if (selected && window.matchMedia('(max-width: 760px)').matches) detailHeading.current?.focus();
+    if (selected && window.matchMedia('(max-width: 1000px)').matches) detailHeading.current?.focus();
   }, [selected?.id]);
   const refresh = useCallback(async () => {
     if (!connected) return;
@@ -159,7 +159,7 @@ export default function DataDirectoryPanel({
     const module = modules.find(item => item.id === targetUri || item.protocol === targetUri);
     lastResolvedModule.current = targetUri;
     if (module) void select(module, { fromDeepLink: true });
-    else setError('This module is unavailable in your directory.');
+    else setError('This collection is unavailable.');
   }, [connected, loadingDirectory, modules, focusedModuleUri, selected?.protocol, selected?.id, select]);
   function showDirectory() {
     selection.current++;
@@ -212,7 +212,7 @@ export default function DataDirectoryPanel({
             ? 'New saves will wait for your review.'
             : mode === 'requested'
               ? 'Briand will save when you ask.'
-              : 'Agent saving is off for this module.',
+              : 'Briand won’t save items from chat to this collection.',
       );
     });
   };
@@ -222,7 +222,7 @@ export default function DataDirectoryPanel({
         <div className="empty-box">
           <BriandMark className="lively" size={84} />
           <h2>Your data</h2>
-          <p>Connect your wallet to view your modules and saved records.</p>
+          <p>Connect your wallet to see your collections and saved items.</p>
           <button className="button primary" onClick={onConnect}>
             Connect wallet
           </button>
@@ -287,19 +287,17 @@ export default function DataDirectoryPanel({
             : module.installed === true
               ? 'On Enbox Node · allow access to view'
               : '',
-      policies.some(policy => policy.module === module.protocol && policy.mode === 'automatic')
-        ? 'Automatic capture'
-        : '',
+      policies.some(policy => policy.module === module.protocol && policy.mode === 'automatic') ? 'Auto-save on' : '',
     ]
       .filter(Boolean)
       .join(' · ');
   const selectedWrite = modules.find(module => module.id === selected?.id)?.lastWrite;
   return (
-    <section className="page directory-page" aria-label="Data and module directory">
+    <section className="page directory-page" aria-label="Data and collections">
       <header className="page-head">
         <div>
           <h1>Your data</h1>
-          <p>Your personal collections — watchlists, tasks, contacts, and more.</p>
+          <p>Browse saved items and choose what Briand can save from chat.</p>
         </div>
       </header>
       {error && (
@@ -313,40 +311,33 @@ export default function DataDirectoryPanel({
         </p>
       )}
       <div className={'directory-layout' + (selected ? ' detail-open' : '')}>
-        <aside className="module-directory" aria-label="Module directory">
+        <aside className="module-directory" aria-label="Collections">
           <label className="module-search">
             <Search size={16} />
             <input
               ref={searchInput}
-              aria-label="Search module directory"
+              aria-label="Search collections"
               placeholder="Find a collection…"
               value={search}
               onChange={event => setSearch(event.target.value)}
             />
           </label>
-          <div className="category-chips" role="group" aria-label="Filter by category">
-            <button type="button" aria-pressed={!category} onClick={() => setCategory('')}>
-              All
-            </button>
+          <select aria-label="Filter by category" value={category} onChange={event => setCategory(event.target.value)}>
+            <option value="">All categories</option>
             {categories.map(name => (
-              <button
-                type="button"
-                key={name}
-                aria-pressed={category === name}
-                onClick={() => setCategory(category === name ? '' : name)}
-              >
+              <option key={name} value={name}>
                 {name}
-              </button>
+              </option>
             ))}
-          </div>
+          </select>
           {loadingDirectory && (
             <p className="directory-message" role="status">
-              Loading modules…
+              Loading collections…
             </p>
           )}
           {!loadingDirectory && !shown.length && (
             <p className="directory-message" role="status">
-              {term || category ? 'No matching modules.' : 'No modules available.'}
+              {term || category ? 'No matching collections.' : 'No collections available.'}
             </p>
           )}
           {groups.map(group => (
@@ -424,7 +415,7 @@ export default function DataDirectoryPanel({
           {selected ? (
             <>
               <button className="directory-return background-back" onClick={showDirectory}>
-                <ArrowLeft size={15} /> All modules
+                <ArrowLeft size={15} /> All collections
               </button>
               <div className="module-detail-heading">
                 <InitialTile label={selected.label} hueKey={selected.protocol} size="lg" />
@@ -501,7 +492,7 @@ export default function DataDirectoryPanel({
             <div className="empty-box directory-placeholder">
               <BriandMark className="lively" size={84} />
               <h2>Choose a collection</h2>
-              <p>Open a collection to browse records and choose how Briand saves to it.</p>
+              <p>Select a collection on the left to see what’s inside.</p>
             </div>
           )}
         </div>

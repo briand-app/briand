@@ -1,4 +1,4 @@
-import { useCallback, useEffect, useState } from 'react';
+import { useCallback, useEffect, useRef, useState } from 'react';
 import { BRIAND_AGENT_SKILL_MD, BRIAND_SHORT_INSTRUCTIONS } from '@briand/shared/briand-skill';
 import type { ConnectorRegistrationEntry } from '@briand/shared/capability-contract';
 import { PROTOCOL_CATALOG } from '@briand/shared/protocol-catalog';
@@ -111,6 +111,7 @@ export function ConnectorPanel({
   const [grantBusyEntryId, setGrantBusyEntryId] = useState<string | null>(null);
   const [error, setError] = useState('');
   const [publicSetup, setPublicSetup] = useState<ConnectorConnectionBundle | null>(null);
+  const setupTrigger = useRef<HTMLElement | null>(null);
   const [activeConnection, setActiveConnection] = useState<{
     connector: Pick<ConnectorRegistrationEntry, 'clientId' | 'displayName'>;
     connection: ConnectorConnectionBundle;
@@ -134,6 +135,7 @@ export function ConnectorPanel({
       return;
     }
     setError('');
+    setupTrigger.current = document.activeElement instanceof HTMLElement ? document.activeElement : null;
     setActiveConnection({ connector: target, connection: publicSetup });
     setSetupCopied(await copyValue(`quick-${target.clientId}`, publicSetup.mcpUrl));
     if (options?.openUrl && typeof window !== 'undefined') {
@@ -279,7 +281,7 @@ export function ConnectorPanel({
     <section className="page" aria-label="Connected tools">
       <PageHeader
         title="Connected tools"
-        description="Let Claude, ChatGPT and your code editor use Briand and your memory. You decide what each tool can see, and you can disconnect it at any time."
+        description="Choose which tools can use your saved information. You can change or remove access anytime."
       />
       {error && (
         <p className="inline-error page-error" role="alert">
@@ -341,6 +343,7 @@ export function ConnectorPanel({
                 copiedKey={copiedKey}
                 onCopy={(key, text) => void copyValue(key, text)}
                 onDismiss={() => {
+                  setupTrigger.current?.focus();
                   setActiveConnection(null);
                   setSetupCopied(false);
                 }}
@@ -352,7 +355,7 @@ export function ConnectorPanel({
               <div className="section-heading">
                 <div>
                   <h2 id="connected-heading">Connected ({activeConnectors.length})</h2>
-                  <p>What each tool can see. Revoking turns its link off immediately.</p>
+                  <p>Check what each tool can see. Disconnecting stops access immediately.</p>
                 </div>
               </div>
               {activeConnectors.length > 0 ? (

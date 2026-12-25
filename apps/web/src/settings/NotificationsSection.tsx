@@ -20,9 +20,9 @@ import { errorText } from '../shared/ui';
 const NOTIFICATION_TOGGLES = [
   ['pushEnabled', 'Allow push notifications'],
   ['notifyRoutineBriefing', 'Scheduled briefings'],
-  ['notifyWatchAlert', 'Condition watch alerts'],
+  ['notifyWatchAlert', 'Changes you’re watching'],
   ['notifyJobNeedsYou', 'Requests waiting for your approval'],
-  ['notifyAppReady', 'Finished app builds'],
+  ['notifyAppReady', 'When an app is ready'],
 ] as const;
 
 export function NotificationsSection({
@@ -81,14 +81,14 @@ export function NotificationsSection({
         <h2>
           <Bell size={17} /> Notifications
         </h2>
-        <p>Browser and PWA alerts for briefings, watches, and requests waiting on you.</p>
+        <p>Choose when Briand can send alerts to your devices.</p>
       </div>
       <div className="settings-body">
         {!connected ? (
           <p className="field-hint">Connect your wallet to manage push notifications.</p>
         ) : !isWebPushSupported() ? (
           <p className="field-hint">
-            This browser does not support Web Push notifications. Routines will still post briefings inside your Inbox.
+            This browser can’t show notifications. You’ll still find briefings in your Inbox.
           </p>
         ) : (
           <>
@@ -133,7 +133,7 @@ export function NotificationsSection({
             {getPushPermissionState() === 'denied' && (
               <p className="field-hint">Notifications are blocked in your browser settings for this site.</p>
             )}
-            <div className="field" style={{ marginTop: 14, display: 'grid', gap: 8 }}>
+            <div className="notification-options">
               {NOTIFICATION_TOGGLES.map(([key, label]) => (
                 <label className="background-check" key={key}>
                   <input

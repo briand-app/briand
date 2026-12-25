@@ -206,7 +206,7 @@ function headline(request: WalletApprovalRequest, collections: Collection[]) {
   if (!isRefreshRequest(request))
     return {
       title: 'Connect your Enbox Wallet',
-      lead: 'Choose Enbox Wallet in this browser or scan on your phone to connect your identity and cloud Enbox Node.',
+      lead: 'Sign in here or scan a QR code with your phone. You’ll choose what Briand can access in your wallet.',
     };
   if (!added.length)
     return {

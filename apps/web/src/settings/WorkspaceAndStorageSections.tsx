@@ -52,7 +52,7 @@ export function WorkspaceSection({
         <h2>
           <Server size={17} /> Briand Workspace
         </h2>
-        <p>Your private Briand workspace runs requested tasks and scheduled app refreshes when this tab is closed.</p>
+        <p>Briand can finish tasks and refresh your apps while this tab is closed.</p>
       </div>
       <div className="settings-body">
         {workspace && workspacePill && (
@@ -66,18 +66,21 @@ export function WorkspaceSection({
               )}
             </div>
             {workspace.provisioned ? (
-              <dl className="overview-kv">
-                <div>
-                  <dt>Resources</dt>
-                  <dd>
-                    {workspace.vcpus ?? 1} vCPU · {workspace.memoryMb ?? 512} MB memory · {workspace.volumeGb ?? 1} GB
-                  </dd>
-                </div>
-                <div>
-                  <dt>Active time</dt>
-                  <dd>{workspace.activeHours.toFixed(2)} hrs</dd>
-                </div>
-              </dl>
+              <details className="settings-details">
+                <summary>Technical details</summary>
+                <dl className="overview-kv">
+                  <div>
+                    <dt>Resources</dt>
+                    <dd>
+                      {workspace.vcpus ?? 1} vCPU · {workspace.memoryMb ?? 512} MB memory · {workspace.volumeGb ?? 1} GB
+                    </dd>
+                  </div>
+                  <div>
+                    <dt>Active time</dt>
+                    <dd>{workspace.activeHours.toFixed(2)} hrs</dd>
+                  </div>
+                </dl>
+              </details>
             ) : (
               <p className="field-hint">Starts automatically the first time you chat or run a background task.</p>
             )}
@@ -119,13 +122,13 @@ export function NodeStorageSection({
         <h2>
           <HardDrive size={17} /> Enbox Node Storage
         </h2>
-        <p>Your chats, memories, and apps stay in your Enbox Node. Enbox Wallet manages your Enbox Node storage.</p>
+        <p>See how much space your chats, memories, and apps use. Manage storage in Enbox Wallet.</p>
       </div>
       <div className="settings-body">
         {storage.resolutionError && <p className="field-hint">{storage.resolutionError}</p>}
 
         {storage.dwnNodes.length === 0 ? (
-          <p className="settings-note">No Enbox Node endpoints were advertised on your identity yet.</p>
+          <p className="settings-note">No storage is linked to this account yet.</p>
         ) : (
           <div className="dwn-node-list">
             {storage.dwnNodes.map(node => {

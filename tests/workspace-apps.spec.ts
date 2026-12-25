@@ -134,7 +134,7 @@ test('a fresh wallet can select the whole directory and grants only app storage 
   await open.click();
   await expect(submit).toBeDisabled();
   await option(watchlist.label).check();
-  const search = form.getByRole('searchbox', { name: 'Search modules' });
+  const search = form.getByRole('searchbox', { name: 'Search collections' });
   await search.fill('Task');
   await expect(option('Bookmarks')).toHaveCount(0);
   await form.getByRole('button', { name: 'Select matches' }).click();

@@ -268,7 +268,7 @@ export default function AppCreator({
   const dialogSubtitle = isEditing
     ? publishedHost
       ? `Creates a private preview first — ${publishedHost} stays unchanged until you publish.`
-      : 'Describe what to change and adjust collections or read/write access.'
+      : 'Describe your changes and choose what the app can see or edit.'
     : 'Describe what you want and pick the collections this app may read or edit.';
 
   return (
@@ -307,7 +307,7 @@ export default function AppCreator({
               placeholder={
                 isEditing
                   ? 'e.g. Add a filter, fix dark mode contrast, show a weekly chart, or connect live weather…'
-                  : 'Optional — describe views, workflows, or live public data you want, or leave blank and Briand will design it.'
+                  : 'For example, show my tasks for today, with the most urgent ones first.'
               }
             />
           </label>
@@ -354,11 +354,12 @@ export default function AppCreator({
               )}
             </div>
 
+            <p className="app-access-hint">Select a collection, then choose “Read only” or “Read &amp; write”.</p>
             <label className="app-module-search">
               <Search size={15} aria-hidden="true" />
               <input
                 type="search"
-                aria-label="Search modules"
+                aria-label="Search collections"
                 placeholder="Search collections…"
                 value={query}
                 onChange={event => setQuery(event.target.value)}
@@ -380,7 +381,7 @@ export default function AppCreator({
 
             {pending ? (
               <p role="status" className="muted">
-                Loading modules…
+                Loading collections…
               </p>
             ) : loadError ? (
               <p role="alert" className="inline-error">
@@ -411,7 +412,7 @@ export default function AppCreator({
                             {option.authorized ? (
                               <em className="module-option-badge">In wallet</em>
                             ) : option.installed ? (
-                              <em className="module-option-badge">On node</em>
+                              <em className="module-option-badge">In storage</em>
                             ) : null}
                           </span>
                           {cardParentHint && <small className="module-option-meta">Needs {cardParentHint}</small>}
@@ -434,7 +435,11 @@ export default function AppCreator({
               </div>
             ) : (
               <p className="muted">
-                {term ? 'No matching modules.' : selectedOnly ? 'No collections selected.' : 'No modules available.'}
+                {term
+                  ? 'No matching collections.'
+                  : selectedOnly
+                    ? 'No collections selected.'
+                    : 'No collections available.'}
               </p>
             )}
           </fieldset>

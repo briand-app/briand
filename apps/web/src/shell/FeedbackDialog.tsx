@@ -169,7 +169,7 @@ export default function FeedbackDialog({
     return (
       <Modal
         title="Feedback sent"
-        description="A receipt has been saved to your Enbox DWN and your feedback was shared with Briand."
+        description="Your feedback was shared with Briand. A receipt is saved in your Enbox Node."
         onClose={onClose}
       >
         <div className="feedback-receipt" role="status">
@@ -203,7 +203,7 @@ export default function FeedbackDialog({
       description={
         failure
           ? 'Share this failure and diagnostics with Briand, along with any optional notes.'
-          : 'Help improve Briand with a note and optional diagnostics, or download a local JSON copy.'
+          : 'Choose what to share with Briand. You can also download a copy for yourself.'
       }
       onClose={onClose}
     >
@@ -265,7 +265,7 @@ export default function FeedbackDialog({
           className="feedback-note"
           rows={3}
           maxLength={4000}
-          placeholder="Optional notes, reproduction steps, or what looked wrong…"
+          placeholder="Tell us what you tried and what happened…"
           value={note}
           onChange={e => setNote(e.target.value)}
         />
@@ -285,8 +285,8 @@ export default function FeedbackDialog({
         </div>
 
         <p className="feedback-privacy">
-          When attached, conversation messages, execution traces, related apps, and receipts are sent encrypted to
-          Briand for debugging. Raw file binaries are never included.
+          Diagnostics include your messages, a log of Briand’s actions, related apps, and receipts. Briand receives this
+          information encrypted for troubleshooting. Attached files are excluded.
         </p>
 
         {tooLarge && (

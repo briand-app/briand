@@ -1,6 +1,6 @@
 import type { ReactNode } from 'react';
 import type { ConnectorRegistrationEntry } from '@briand/shared/capability-contract';
-import { Check, Copy, ExternalLink, Sparkles } from 'lucide-react';
+import { Check, ChevronDown, Copy, ExternalLink, Plug } from 'lucide-react';
 import { type ConnectorConnectionBundle, QUICK_CONNECT_PRESETS, type QuickConnectPreset } from './connector-helpers';
 import { CopyField, OAuthSnippetFields } from './ConnectorSetupCard';
 
@@ -43,8 +43,8 @@ function QuickConnectPresetCard({
       <p>{preset.tagline}</p>
       <div className="card-actions">
         {!existing ? (
-          <button type="button" className="button primary" onClick={() => onOpenConnectionSetup(preset)}>
-            <Sparkles size={14} /> Connect {preset.displayName}
+          <button type="button" className="button secondary" onClick={() => onOpenConnectionSetup(preset)}>
+            <Plug size={15} /> Connect {preset.displayName}
           </button>
         ) : preset.kind === 'cursor' && bundle?.cursorDeepLink ? (
           <>
@@ -133,30 +133,9 @@ export function ConnectorQuickConnect({
       <div className="section-heading">
         <div>
           <h2 id="add-tool-heading">Add Briand to your AI tools</h2>
-          <p>
-            Connect with OAuth 2.1 using the public Briand MCP endpoint — no bearer tokens embedded in setup links or
-            files.
-          </p>
+          <p>Choose a tool for step-by-step instructions.</p>
         </div>
       </div>
-      {publicSetup && (
-        <div className="card" style={{ marginBottom: '1rem' }} data-testid="public-oauth-setup-bar">
-          <CopyField
-            label="Briand MCP server URL (OAuth 2.1)"
-            value={publicSetup.mcpUrl}
-            copyKey="public-mcp-url"
-            buttonLabel="Copy URL"
-            ariaLabel="Public OAuth MCP Server URL"
-            copiedKey={copiedKey}
-            onCopy={onCopy}
-          />
-          <details style={{ marginTop: '0.5rem' }}>
-            <summary className="text-button">Claude Code &amp; Codex OAuth setup</summary>
-            <OAuthSnippetFields connection={publicSetup} keyPrefix="public" copiedKey={copiedKey} onCopy={onCopy} />
-            <p className="field-hint">Remote OAuth connections sync with your Enbox wallet.</p>
-          </details>
-        </div>
-      )}
       <div className="card-grid">
         {QUICK_CONNECT_PRESETS.map(preset => (
           <QuickConnectPresetCard
@@ -171,6 +150,29 @@ export function ConnectorQuickConnect({
         ))}
       </div>
       {children}
+      {publicSetup && (
+        <details className="collapsible manual-setup" data-testid="public-oauth-setup-bar">
+          <summary>
+            Manual setup and developer tools <ChevronDown size={16} className="chevron" />
+          </summary>
+          <div className="collapsible-body">
+            <CopyField
+              label="Briand MCP server URL (OAuth 2.1)"
+              value={publicSetup.mcpUrl}
+              copyKey="public-mcp-url"
+              buttonLabel="Copy URL"
+              ariaLabel="Public OAuth MCP Server URL"
+              copiedKey={copiedKey}
+              onCopy={onCopy}
+            />
+            <details style={{ marginTop: '0.5rem' }}>
+              <summary className="text-button">Claude Code &amp; Codex OAuth setup</summary>
+              <OAuthSnippetFields connection={publicSetup} keyPrefix="public" copiedKey={copiedKey} onCopy={onCopy} />
+              <p className="field-hint">Remote OAuth connections sync with your Enbox wallet.</p>
+            </details>
+          </div>
+        </details>
+      )}
     </section>
   );
 }

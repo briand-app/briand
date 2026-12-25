@@ -108,6 +108,7 @@ export function WorkspaceViews({ app }: { app: WorkspaceAppState }) {
           memoryBusy={data.memoryBusy}
           focusedMemoryId={nav.focusedMemoryId}
           focusedReviewId={nav.focusedReviewId}
+          onChat={() => nav.navigate('chat')}
           onSelectMemory={memoryId => {
             nav.setFocusedMemoryId(memoryId);
             nav.setFocusedReviewId(undefined);

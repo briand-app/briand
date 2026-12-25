@@ -1,3 +1,4 @@
+import { useEffect, useRef } from 'react';
 import type { ConnectorRegistrationEntry } from '@briand/shared/capability-contract';
 import { Check, Copy, ExternalLink } from 'lucide-react';
 import { type ConnectorConnectionBundle, QUICK_CONNECT_PRESETS } from './connector-helpers';
@@ -132,7 +133,7 @@ function SetupInstructions({
         <li>
           Paste the Briand MCP URL below and select <strong>Add</strong>.
         </li>
-        <li>Sign in with your Enbox Wallet when Claude opens Briand&apos;s OAuth prompt.</li>
+        <li>Sign in with your Enbox Wallet when prompted.</li>
       </ol>
     );
   }
@@ -161,7 +162,7 @@ function SetupInstructions({
           In Gemini on the web, open <strong>Settings &amp; help → Connected apps</strong>.
         </li>
         <li>
-          Choose <strong>Add a custom app</strong>, paste the Briand MCP URL, and complete OAuth sign-in.
+          Choose <strong>Add a custom app</strong>, paste the Briand MCP URL, and sign in with Enbox Wallet.
         </li>
       </ol>
     );
@@ -173,7 +174,7 @@ function SetupInstructions({
           In Grok&apos;s connectors page, choose <strong>New connector → Custom</strong>.
         </li>
         <li>
-          Name it <strong>Briand</strong>, paste the Briand MCP URL, and finish OAuth sign-in.
+          Name it <strong>Briand</strong>, paste the Briand MCP URL, and sign in with Enbox Wallet.
         </li>
       </ol>
     );
@@ -200,7 +201,7 @@ function SetupInstructions({
   }
   return (
     <ol>
-      <li>Paste the Briand MCP URL below into {displayName}&apos;s MCP settings and complete OAuth sign-in.</li>
+      <li>Paste the Briand MCP URL below into {displayName}&apos;s MCP settings and sign in with Enbox Wallet.</li>
     </ol>
   );
 }
@@ -222,6 +223,12 @@ export function ConnectorSetupCard({
   onCopy,
   onDismiss,
 }: ConnectorSetupCardProps) {
+  const setup = useRef<HTMLElement>(null);
+  useEffect(() => {
+    setup.current?.focus({ preventScroll: true });
+    setup.current?.scrollIntoView({ block: 'start' });
+  }, [connector]);
+
   const client = connector.clientId.toLowerCase();
   const isChatGpt = client.includes('chatgpt');
   const isClaude = client.includes('claude');
@@ -238,6 +245,8 @@ export function ConnectorSetupCard({
 
   return (
     <section
+      ref={setup}
+      tabIndex={-1}
       className="setup-card"
       data-testid="connector-setup-card"
       aria-label={`Finish setting up ${connector.displayName}`}
@@ -247,7 +256,7 @@ export function ConnectorSetupCard({
           <Check size={16} />{' '}
           {urlCopied
             ? `${connector.displayName} is ready — Briand server URL copied`
-            : `${connector.displayName} is ready — connect with OAuth below`}
+            : `${connector.displayName} is ready for setup`}
         </strong>
         <button type="button" className="text-button" onClick={onDismiss}>
           Done
@@ -263,7 +272,7 @@ export function ConnectorSetupCard({
       />
 
       <CopyField
-        label="Briand MCP server URL (OAuth 2.1 — no embedded secrets)"
+        label="Briand MCP URL"
         value={mcpEndpoint}
         copyKey="mcp-url"
         buttonLabel="Copy URL"
@@ -328,8 +337,7 @@ export function ConnectorSetupCard({
         </div>
       </details>
       <p className="field-hint">
-        This URL contains no personal tokens. Each tool signs in with OAuth 2.1 PKCE and refreshes automatically;
-        revoking below cuts off access immediately.
+        This link contains no personal sign-in details. You can disconnect a tool at any time.
       </p>
     </section>
   );

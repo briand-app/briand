@@ -90,7 +90,7 @@
 .stage-choose, .stage-busy, .stage-done, .stage-verify { display: flex; flex-direction: column; align-items: center; gap: 10px; max-width: 380px; }
 .stage-busy > svg { color: var(--accent-bright, #4b66ff); }
 .stage-actions { display: flex; flex-wrap: wrap; justify-content: center; gap: 8px; }
-.stage-check { display: grid; place-items: center; width: 44px; height: 44px; border-radius: 50%; background: var(--accent-gradient, #2f4bf0); color: #fff; box-shadow: 0 0 0 6px var(--accent-soft, #e4e9ff); animation: stage-pop .3s cubic-bezier(.2, 1.4, .4, 1); }
+.stage-check { display: grid; place-items: center; width: 44px; height: 44px; border-radius: 50%; background: var(--accent-gradient, #2f4bf0); color: var(--on-accent, #fff); box-shadow: 0 0 0 6px var(--accent-soft, #e4e9ff); animation: stage-pop .3s cubic-bezier(.2, 1.4, .4, 1); }
 @keyframes stage-pop { from { transform: scale(.6); opacity: 0; } }
 
 .stage-qr { display: flex; align-items: center; gap: 18px; text-align: left; }

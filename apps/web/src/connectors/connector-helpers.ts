@@ -43,7 +43,7 @@ export const QUICK_CONNECT_PRESETS: readonly QuickConnectPreset[] = [
   {
     clientId: 'chatgpt',
     displayName: 'ChatGPT',
-    tagline: 'ChatGPT apps connected over OAuth.',
+    tagline: 'Use Briand as an app in ChatGPT.',
     badge: 'One-click setup',
     kind: 'chatgpt',
     webSettingsUrl: 'https://chatgpt.com/#settings/Connectors',
@@ -59,7 +59,7 @@ export const QUICK_CONNECT_PRESETS: readonly QuickConnectPreset[] = [
   {
     clientId: 'grok',
     displayName: 'Grok',
-    tagline: 'A custom connector in Grok.',
+    tagline: 'Use Briand in your Grok chats.',
     badge: 'Paste a link',
     kind: 'grok',
     webSettingsUrl: 'https://grok.com/connectors',

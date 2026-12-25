@@ -165,6 +165,9 @@ test('Connected tools panel renders credential-free OAuth setup and SKILL.md cop
   // Public OAuth setup bar surfaces credential-free public /mcp endpoint without personal bearer tokens
   const setupBar = panel.getByTestId('public-oauth-setup-bar');
   await expect(setupBar).toBeVisible();
+  await expect(setupBar.getByLabel('Public OAuth MCP Server URL')).toBeHidden();
+  await setupBar.getByText('Manual setup and developer tools').click();
+  await expect(setupBar.getByLabel('Public OAuth MCP Server URL')).toBeVisible();
   await expect(setupBar.getByLabel('Public OAuth MCP Server URL')).toHaveValue('https://api.briand.app/mcp');
   const html = await panel.innerHTML();
   expect(html).not.toContain('/mcp/c/');
@@ -175,14 +178,16 @@ test('Connected tools panel renders credential-free OAuth setup and SKILL.md cop
     .getByTestId('quick-connect-chatgpt')
     .getByRole('button', { name: /Connect ChatGPT/ })
     .click();
-  await expect(panel.getByTestId('connector-setup-card')).toBeVisible();
+  await expect(panel.getByTestId('connector-setup-card')).toBeFocused();
+  await expect(panel.getByTestId('connector-setup-card')).toBeInViewport();
   await expect(panel.getByTestId('connector-setup-card').getByLabel('Briand MCP URL')).toHaveValue(
     'https://api.briand.app/mcp',
   );
 
   const verifiedCard = panel.getByTestId('connector-card-cimd-claude.ai-11223344');
   await verifiedCard.getByRole('button', { name: 'Setup link' }).click();
-  await expect(panel.getByTestId('connector-setup-card')).toBeVisible();
+  await expect(panel.getByTestId('connector-setup-card')).toBeFocused();
+  await expect(panel.getByTestId('connector-setup-card')).toBeInViewport();
   await expect(panel.getByTestId('connector-setup-card').getByLabel('Briand MCP URL')).toHaveValue(
     'https://api.briand.app/mcp',
   );
