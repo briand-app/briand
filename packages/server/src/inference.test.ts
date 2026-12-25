@@ -1372,21 +1372,34 @@ test('OpenRouterClient.run runs parallel read-only tools concurrently in order w
   );
 });
 
+test('written replies get mobile Markdown guidance alongside citation and verified action rules', async () => {
+  const mock = createMockOpenRouter(() => final('Ready.'));
+  await mock.client.run({
+    execution: 'background',
+    messages: [{ role: 'user', content: 'Compare these plans.' }],
+    tools: [makeTool('web_search', { properties: {} }, async () => ({ result: {} }))],
+  });
+  const written = mock.requests[0].messages[0].content;
+  assert.match(written, /GitHub Flavored Markdown/);
+  assert.match(written, /plain text requests/);
+  assert.match(written, /\n\n> [^\n]+\n\n/);
+  assert.match(written, /- \[ \] /);
+  assert.match(written, /narrow tables/);
+  assert.match(written, /triple backticks.*language/);
+  assert.match(written, /exact URLs returned by web_search/);
+  assert.match(written, /verified record outcomes prove completion/);
+});
+
 test('written chat formatting stays out of spoken replies, quick capture and structured output', () => {
   const chat = { messages: [{ role: 'user' as const, content: 'Compare these plans.' }] };
   const tools = new Set<string>();
-  const written = buildRunSystemPrompt(chat, tools);
-  assert.match(written, /GitHub Flavored Markdown/);
-  assert.match(written, /narrow tables/);
-  assert.match(written, /triple backticks.*language/);
-
   for (const mode of [
     { voiceMode: true },
     { quickCapture: true },
     { execution: 'app-planning' as const, appPlanningPrompt: 'Return a JSON plan.' },
     { systemPrompt: 'Return a JSON briefing.' },
   ]) {
-    assert.doesNotMatch(buildRunSystemPrompt({ ...chat, ...mode }, tools), /GitHub Flavored Markdown/);
+    assert.doesNotMatch(buildRunSystemPrompt({ ...chat, ...mode }, tools), /GitHub Flavored Markdown|yellow callout/);
   }
 });
 

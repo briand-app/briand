@@ -61,6 +61,44 @@ test('follow-up ideas and the expanded editor preserve the draft until explicitl
     .toEqual(['Packing list\nFor Saturday']);
 });
 
+test('chat formats a takeaway, checklist and source link without turning them into app actions', async ({ page }) => {
+  const mock = await mockWorkspace(page);
+  seedConversation(mock.records, { id: 'trip', title: 'Offline maps' }, [
+    {
+      id: 'map-answer',
+      role: 'assistant',
+      content: [
+        '## Before the trip',
+        '- [x] Choose a route\n- [ ] Save the [walking map](https://example.org/map)',
+        '> Download the map **before you lose signal**.',
+        '---',
+        'Open `route.gpx` in your *offline* map app.',
+      ].join('\n\n'),
+    },
+  ]);
+  await page.goto('/?conversation=trip');
+  const answer = page.locator('.message-assistant .markdown');
+  await expect(answer.getByRole('heading', { name: 'Before the trip' })).toBeVisible();
+  const tasks = answer.getByRole('checkbox');
+  await expect(tasks).toHaveCount(2);
+  await expect(tasks.first()).toBeChecked();
+  await expect(tasks.last()).not.toBeChecked();
+  await expect(tasks.last()).toBeDisabled();
+  const callout = answer.locator('blockquote');
+  await expect(callout.locator('strong')).toHaveText('before you lose signal');
+  const amber = await callout.evaluate(el => {
+    const swatch = document.createElement('span');
+    swatch.style.color = getComputedStyle(el).getPropertyValue('--amber');
+    return swatch.style.color;
+  });
+  await expect(callout).toHaveCSS('border-left-color', amber);
+  await expect(answer.getByRole('link', { name: /walking map/ })).toHaveAttribute('target', '_blank');
+  await expect(answer.getByRole('separator')).toBeVisible();
+  await expect(answer.locator('code')).toHaveText('route.gpx');
+  await expect(answer.locator('em')).toHaveText('offline');
+  await expectNoHorizontalOverflow(page);
+});
+
 test('copy code, wrap long lines and copy a table without copying the entire reply', async ({ page, context }) => {
   const mock = await mockWorkspace(page);
   await context.grantPermissions(['clipboard-read', 'clipboard-write']);
