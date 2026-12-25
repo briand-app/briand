@@ -9,7 +9,7 @@ export type ThemeChoice = 'system' | 'light' | 'dark';
 export type Theme = 'light' | 'dark';
 
 const KEY = 'briand:theme';
-const PAGE_COLOR: Record<Theme, string> = { light: '#fbf8f2', dark: '#121322' };
+const PAGE_COLOR: Record<Theme, string> = { light: '#fdfbf6', dark: '#121322' };
 const device = window.matchMedia('(prefers-color-scheme: dark)');
 const listeners = new Set<() => void>();
 

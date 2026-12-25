@@ -4,18 +4,19 @@ import type { WorkspaceAppState } from '../shell/useWorkspaceApp';
 import { ChatComposer } from './ChatComposer';
 import { ChatMessageItem } from './ChatMessageItem';
 import { ChatTurnExtras } from './ChatTurnExtras';
-import { ChatWelcome } from './ChatWelcome';
+import { ChatStarters, ChatWelcome } from './ChatWelcome';
 import ResponseDetails from './ResponseDetails';
 import './chat-workspace.css';
 
 /** Main chat pane: welcome/message stream, composer, and optional right-hand ResponseDetails split pane. */
 export function ChatWorkspace({ app }: { app: WorkspaceAppState }) {
   const { nav, session, chat } = app;
+  const starting = session.status?.connected && !chat.loadingChat && !chat.shownMessages.length;
   const hasMessageAttachments = chat.messages.some(message => sanitizeAttachmentRefs(message.attachments).length > 0);
 
   return (
     <div className="workspace" hidden={nav.workspaceView !== 'chat'}>
-      <div className="chat-column" onClick={chat.focusComposerFromPane}>
+      <div className={starting ? 'chat-column starting-chat' : 'chat-column'} onClick={chat.focusComposerFromPane}>
         <div
           className={`chat-scroll ${!chat.shownMessages.length ? 'chat-scroll-empty' : ''}`}
           onScroll={chat.handleChatScroll}
@@ -45,6 +46,7 @@ export function ChatWorkspace({ app }: { app: WorkspaceAppState }) {
         </div>
 
         {session.status?.connected && <ChatComposer app={app} hasMessageAttachments={hasMessageAttachments} />}
+        {starting && <ChatStarters app={app} />}
       </div>
 
       {nav.detailsOpen && (

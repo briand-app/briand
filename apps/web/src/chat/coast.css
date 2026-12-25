@@ -1,0 +1,72 @@
+/* A paper cutout around the reading mascot. Only the empty chat and sign-in show the panorama. */
+.coast {
+  --sky: #b3def8;
+  --air: #fff2cf;
+  --haze: #bbd5d3;
+  --ridge: #83b6bb;
+  --water: #a5dcd8;
+  --deep: #5fbdcb;
+  --cloud: #fffdf0;
+  --glint: #e5f8e7;
+  --leaf: #3e9482;
+  --pine: #195368;
+  --grove: #287578;
+  --grass: #86b96d;
+  --tile: #ef7350;
+  --chalk: #fff6df;
+  --wall: #f4c391;
+  --window: #41637c;
+  --flower: #ffbf46;
+  position: absolute;
+  inset: 0;
+  overflow: hidden;
+  pointer-events: none;
+  background: linear-gradient(var(--sky), var(--air) 57.7%, var(--water) 57.8%, var(--deep) 94%);
+}
+[data-theme="dark"] .coast {
+  --sky: #161949;
+  --air: #9e83b5;
+  --haze: #786dae;
+  --ridge: #4e5494;
+  --water: #615baf;
+  --deep: #193b79;
+  --cloud: #aaa7ed42;
+  --glint: #bab7ff91;
+  --leaf: #295882;
+  --pine: #101e45;
+  --grove: #1c3867;
+  --grass: #427e94;
+  --tile: #c75d61;
+  --chalk: #e5b5a3;
+  --wall: #a681a5;
+  --window: #ffde80;
+  --flower: #c7a7fc;
+}
+.coast svg { position: absolute; display: block; }
+.coast-horizon, .coast-shore { inset: 0; width: 100%; height: 100%; }
+.coast-sun {
+  position: absolute; top: 18%; left: 31%; width: min(8%, 8vh); aspect-ratio: 1; border-radius: 50%;
+  background: #ffce6d; box-shadow: 0 0 0 12px #ffefb979, 0 0 52px 26px #fff4c2;
+}
+[data-theme="dark"] .coast-sun { background: #fff5d9; box-shadow: 0 0 0 9px #fff9e614, 0 0 50px 20px #ffdef050; }
+[data-theme="dark"] .coast::before {
+  content: ''; position: absolute; inset: 0 0 50%;
+  background: radial-gradient(1.6px 1.6px at 35% 30%, #fff6d9, transparent) 0 0 / 113px 87px,
+    radial-gradient(2px 2px at 80% 55%, #ffeca4, transparent) 0 0 / 181px 103px;
+}
+.coast-left, .coast-right { width: min(38%, calc(var(--coast-height) * 1.46)); bottom: 5%; }
+.coast-left { left: 0; }
+.coast-right { right: 0; }
+.coast-birds { width: min(12%, 112px); top: 14%; left: 57%; }
+[data-theme="dark"] .coast-birds { opacity: .65; stroke: var(--chalk); }
+.coast-boat { left: 65%; bottom: 30%; width: min(5%, 52px); transform-origin: center bottom; }
+@media (prefers-reduced-motion: no-preference) {
+  .coast-boat { animation: coast-bob 6s ease-in-out infinite; }
+  @keyframes coast-bob { 0%, 100% { transform: rotate(-3deg); } 50% { transform: translateY(2px) rotate(3deg); } }
+}
+/* A little print grain on the landscape, kept off the text and controls. */
+.coast::after {
+  content: ''; position: absolute; inset: 0; opacity: .1;
+  background: url("data:image/svg+xml,%3Csvg xmlns='http://www.w3.org/2000/svg' width='160' height='160'%3E%3Cfilter id='g'%3E%3CfeTurbulence type='fractalNoise' baseFrequency='.75' numOctaves='3' stitchTiles='stitch'/%3E%3C/filter%3E%3Cpath fill='%23fff' filter='url(%23g)' d='M0 0h160v160H0z'/%3E%3C/svg%3E");
+  mask-image: linear-gradient(#000 70%, transparent);
+}

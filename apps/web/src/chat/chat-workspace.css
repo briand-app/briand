@@ -345,7 +345,8 @@
 
 /* Attachments */
 .attachment-file-input { position: absolute; width: 1px; height: 1px; overflow: hidden; clip-path: inset(50%); white-space: nowrap; }
-.attachment-picker { display: inline-flex; align-items: center; justify-content: center; width: 34px; height: 34px; color: var(--ink-3); background: none; border-radius: 8px; }
+.attachment-picker { display: inline-flex; align-items: center; justify-content: center; gap: 6px; padding: 0 12px; min-height: 36px; font-size: 13px; font-weight: 550; color: var(--ink-2); background: var(--surface-2); border-radius: 20px; }
+@media (max-width: 370px) { .attachment-picker span { display: none; } }
 .attachment-picker:hover { background: var(--surface-3); color: var(--ink); }
 .composer-left-actions { display: flex; align-items: center; gap: 10px; }
 .attachment-composer { padding-bottom: 12px; margin-bottom: 12px; border-bottom: 1px solid var(--line); }
@@ -423,7 +424,7 @@
   .message-attachment-inline-footer { flex-direction: column; align-items: flex-start; }
   .message-attachment-image-inline { max-height: 380px; }
   .composer-left-actions { gap: 6px; }
-  .attachment-picker { width: 40px; height: 40px; border-radius: 10px; }
+  .attachment-picker { min-width: 40px; height: 40px; }
   .sources-toggle-chip { display: grid; width: 100%; grid-template-columns: minmax(0, 1fr) auto; row-gap: 8px; column-gap: 10px; padding: 10px 12px; min-height: 44px; font-size: 13px; }
   .sources-toggle-title { grid-column: 1; grid-row: 1; }
   .sources-chevron { grid-column: 2; grid-row: 1; }

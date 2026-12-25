@@ -490,3 +490,22 @@ test('Search hides a deleted message after its thread was opened', async ({ page
   await box.fill('removed-prism');
   await expect(page.locator('.search-results')).not.toContainText('Searchable removed-prism');
 });
+
+test('search previews highlight literal matches deep in a long reply', async ({ page }) => {
+  const mock = await mockWorkspace(page);
+  seedConversation(mock.records, { id: 'long-chat', title: 'Reading notes' }, [
+    {
+      id: 'long-message',
+      role: 'assistant',
+      content: 'The opening paragraph. '.repeat(120) + 'Look for [Volume 2] in the archive.',
+    },
+  ]);
+  await page.goto('/?view=search');
+  await page.getByRole('searchbox', { name: 'Search' }).fill('[volume 2]');
+  const preview = page.locator('.search-result p');
+  await expect(preview).toContainText('Look for [Volume 2] in the archive.');
+  await expect(preview.locator('mark')).toHaveText(['[Volume', '2]']);
+  expect((await preview.innerText()).length).toBeLessThan(300);
+  await page.getByRole('button', { name: 'Open', exact: true }).click();
+  await expect(page).toHaveURL(/message=long-message/);
+});

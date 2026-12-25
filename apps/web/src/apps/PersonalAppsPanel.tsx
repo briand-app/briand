@@ -10,7 +10,7 @@ import { retrySignInNow } from '../inference-auth';
 import { appLibraryStatus } from '../job-progress';
 import { BriandMark } from '../shared/BriandMark';
 import { downloadBlob } from '../shared/browser-utils';
-import { InitialTile, Modal, errorCodeOf, errorText, isEntitlementErrorCode } from '../shared/ui';
+import { InitialTile, Modal, PageHeader, errorCodeOf, errorText, isEntitlementErrorCode } from '../shared/ui';
 import { refreshSharedApps, useSharedApps } from '../workspace-stores';
 import { AppBuildCard } from './ContextApp';
 import { PublishedAppLinks, hasUnpublishedDraft, isShareableApp } from './ShareAppDialog';
@@ -266,17 +266,18 @@ export default function PersonalAppsPanel({
 
   return (
     <section className="page apps-page" aria-label="Personal apps">
-      <header className="page-head">
-        <div>
-          <h1>Your apps</h1>
-          <p>Build personal tools using only the collections you approve.</p>
-        </div>
-        {connected && (
-          <button type="button" className="button primary" onClick={() => actions.openCreate({ modules: [] })}>
-            <Plus size={16} /> Create app
-          </button>
-        )}
-      </header>
+      <PageHeader
+        section="apps"
+        title="Your apps"
+        description="Build personal tools using only the collections you approve."
+        action={
+          connected && (
+            <button type="button" className="button primary" onClick={() => actions.openCreate({ modules: [] })}>
+              <Plus size={16} /> Create app
+            </button>
+          )
+        }
+      />
       {!connected ? (
         <div className="empty-box">
           <BriandMark className="lively" size={84} />

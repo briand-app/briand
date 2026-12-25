@@ -17,7 +17,7 @@ import { BriandMark } from '../shared/BriandMark';
 import { jobStep } from '../job-progress';
 import { RoutinesPanel } from './RoutinesPanel';
 import { deriveUndoStatus, submitTrackedUndo, useSharedReceipts, useUndoJobs } from '../workspace-stores';
-import { errorText, isEntitlementErrorCode } from '../shared/ui';
+import { PageHeader, errorText, isEntitlementErrorCode } from '../shared/ui';
 import './activity.css';
 
 interface ReceiptDetailResponse {
@@ -527,17 +527,22 @@ export default function BackgroundActivityPanel({
     (!!jobId || (!reviews.length && !memories.length));
   return (
     <section className="page" aria-label="Background activity">
-      <header className="page-head">
-        <div>
-          {jobId && (
+      {jobId ? (
+        <header className="page-head">
+          <div>
             <button className="background-back" onClick={onBack}>
               <ArrowLeft size={15} /> All activity
             </button>
-          )}
-          <h1>{jobId ? 'Your request' : 'Inbox'}</h1>
-          {!jobId && <p>Review requests, check progress, and see what Briand saved.</p>}
-        </div>
-      </header>
+            <h1>Your request</h1>
+          </div>
+        </header>
+      ) : (
+        <PageHeader
+          section="activity"
+          title="Inbox"
+          description="Review requests, check progress, and see what Briand saved."
+        />
+      )}
       {!jobId && (
         <div className="segmented inbox-tabs" role="tablist" aria-label="Inbox sections">
           <button

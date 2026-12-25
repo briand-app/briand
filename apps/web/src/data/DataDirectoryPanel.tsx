@@ -1,5 +1,29 @@
 import { Fragment, useCallback, useEffect, useRef, useState, type ReactNode } from 'react';
-import { ArrowLeft, ChevronRight, LoaderCircle, Search, UserPen } from 'lucide-react';
+import {
+  ArrowLeft,
+  ChevronRight,
+  LoaderCircle,
+  Search,
+  UserPen,
+  BookOpen,
+  Bookmark,
+  Boxes,
+  CalendarDays,
+  ChefHat,
+  Contact,
+  GraduationCap,
+  HeartPulse,
+  House,
+  ListChecks,
+  MapPin,
+  Notebook,
+  Receipt,
+  ShoppingBasket,
+  TrendingUp,
+  Users,
+  Wallet,
+  type LucideIcon,
+} from 'lucide-react';
 import type { ProtocolDetail, ProtocolSummary } from '@briand/shared/record-schema';
 import { appBindingPaths } from '@briand/shared/personal-apps';
 import {
@@ -16,9 +40,47 @@ import { backgroundApi, browserBackground, useBackgroundConnection } from '../ba
 import { watchChanges } from '../change-stream';
 import DataRecords from './DataRecords';
 import { BriandMark } from '../shared/BriandMark';
-import { InitialTile, errorText, timeAgo } from '../shared/ui';
+import { InitialTile, PageHeader, errorText, timeAgo } from '../shared/ui';
 import { withApprovalReason } from '../wallet-approval';
 import './directory.css';
+
+// Give common collections distinct symbols, then fall back to the category
+// or the collection initial for custom entries.
+const collectionIcons = new Map<string, LucideIcon>([
+  ['tasks', ListChecks],
+  ['stock-watchlists', TrendingUp],
+  ['events', CalendarDays],
+  ['bookmarks', Bookmark],
+  ['pantry', Boxes],
+  ['recipes', ChefHat],
+  ['warranties', Receipt],
+  ['contacts', Contact],
+  ['belongings', House],
+  ['Money', Wallet],
+  ['Home', House],
+  ['Health', HeartPulse],
+  ['Food and shopping', ShoppingBasket],
+  ['Plans and tasks', Notebook],
+  ['Notes and media', BookOpen],
+  ['Work and learning', GraduationCap],
+  ['Travel', MapPin],
+  ['People and identity', Users],
+]);
+
+function CollectionTile({
+  item,
+  large,
+}: {
+  item: Pick<ProtocolSummary, 'id' | 'protocol' | 'label'>;
+  large?: boolean;
+}) {
+  const Icon = collectionIcons.get(item.id) ?? collectionIcons.get(moduleCategory(item.protocol));
+  return (
+    <InitialTile label={item.label} hueKey={item.protocol} size={large ? 'lg' : 'md'}>
+      {Icon && <Icon size={large ? 24 : 18} />}
+    </InitialTile>
+  );
+}
 
 export default function DataDirectoryPanel({
   connected,
@@ -294,12 +356,11 @@ export default function DataDirectoryPanel({
   const selectedWrite = modules.find(module => module.id === selected?.id)?.lastWrite;
   return (
     <section className="page directory-page" aria-label="Data and collections">
-      <header className="page-head">
-        <div>
-          <h1>Your data</h1>
-          <p>Browse saved items and choose what Briand can save from chat.</p>
-        </div>
-      </header>
+      <PageHeader
+        section="data"
+        title="Your data"
+        description="Browse saved items and choose what Briand can save from chat."
+      />
       {error && (
         <p className="inline-error" role="alert">
           {error}
@@ -388,7 +449,7 @@ export default function DataDirectoryPanel({
                         aria-current={selected?.id === module.id ? 'true' : undefined}
                         onClick={() => void select(module)}
                       >
-                        <InitialTile label={module.label} hueKey={module.protocol} />
+                        <CollectionTile item={module} />
                         <span className="directory-module-text">
                           <strong>
                             {module.label}
@@ -418,7 +479,7 @@ export default function DataDirectoryPanel({
                 <ArrowLeft size={15} /> All collections
               </button>
               <div className="module-detail-heading">
-                <InitialTile label={selected.label} hueKey={selected.protocol} size="lg" />
+                <CollectionTile item={selected} large />
                 <div>
                   <h2 ref={detailHeading} tabIndex={-1}>
                     {selected.label}

@@ -120,7 +120,11 @@ export default function SettingsPage({
 
   return (
     <section className="page narrow settings-page" aria-label="Settings">
-      <PageHeader title="Settings" description="Manage your account and choose how Briand works for you." />
+      <PageHeader
+        section="settings"
+        title="Settings"
+        description="Manage your account and choose how Briand works for you."
+      />
       <nav className="settings-nav" aria-label="Settings sections">
         <button onClick={() => jumpTo(account.current)}>Account</button>
         <button onClick={() => jumpTo(preferences.current)}>Preferences</button>

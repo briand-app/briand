@@ -280,6 +280,7 @@ export function ConnectorPanel({
   return (
     <section className="page" aria-label="Connected tools">
       <PageHeader
+        section="connections"
         title="Connected tools"
         description="Choose which tools can use your saved information. You can change or remove access anytime."
       />
