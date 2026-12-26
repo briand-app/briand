@@ -486,6 +486,7 @@ export class ConfidentialWorkerRuntime {
     this.relayClient = new ConfidentialRelayClient({
       relayUrl: this.options.relayUrl,
       sessionId: this.sessionId,
+      ...(this.instanceId ? { protocols: ['briand-worker-v1', `briand-instance.${this.instanceId}`] } : {}),
       headers: { 'x-briand-instance-id': this.instanceId },
       webSocketCtor: this.options.webSocketCtor,
       maxDisconnectMs: this.options.maxRelayDisconnectMs ?? DEFAULT_MAX_RELAY_DISCONNECT_MS,

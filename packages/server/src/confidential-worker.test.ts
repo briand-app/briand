@@ -46,7 +46,9 @@ import {
   type SignedReleaseManifest,
   type WorkerToRelayMessage,
 } from './confidential-contracts.js';
-import { assertOpaqueRelayUrl, type WebSocketLike } from './confidential-relay-client.js';
+import { buildTinfoilTransportOptions } from './confidential-worker-main.js';
+import { normalizeProxyUrl, resolveApprovedProxyPath } from './inference/tinfoil-config.js';
+import { assertOpaqueRelayUrl, ConfidentialRelayClient, type WebSocketLike } from './confidential-relay-client.js';
 import {
   ConfidentialWorkerRuntime,
   type ConfidentialDwnBackend,
@@ -107,6 +109,7 @@ function assertExactWorkerEnvelope(msg: WorkerToRelayMessage): void {
 function makeFakeWsHarness() {
   const sent: WorkerToRelayMessage[] = [];
   const upgradeHeaders: Array<Record<string, string> | undefined> = [];
+  const upgradeProtocols: Array<string[] | undefined> = [];
   const listeners: Record<string, Array<(e: unknown) => void>> = {};
   const socket: WebSocketLike = {
     readyState: 0,
@@ -126,6 +129,7 @@ function makeFakeWsHarness() {
   };
   class FakeWebSocket {
     constructor(_url: string, opts?: string | string[] | { headers?: Record<string, string> }) {
+      upgradeProtocols.push(Array.isArray(opts) ? opts : undefined);
       upgradeHeaders.push(opts && typeof opts === 'object' && !Array.isArray(opts) ? opts.headers : undefined);
       return socket as unknown as FakeWebSocket;
     }
@@ -148,7 +152,7 @@ function makeFakeWsHarness() {
     }
     throw new Error(`Timed out waiting for sent message "${type}" (saw: ${sent.map(m => m.type).join(',')})`);
   };
-  return { FakeWebSocket, sent, upgradeHeaders, open, deliver, waitForSent };
+  return { FakeWebSocket, sent, upgradeHeaders, upgradeProtocols, open, deliver, waitForSent };
 }
 
 function makeMockInference(reply = 'Private reply OK'): ConfidentialInferenceAdapter {
@@ -968,7 +972,7 @@ describe('ConfidentialWorkerRuntime (v:1 relay wire contract, revocation, crash 
 
     try {
       await runtime.start();
-      assert.equal(harness.upgradeHeaders[0]?.['x-briand-instance-id'], 'bw-browser0001');
+      assert.deepEqual(harness.upgradeProtocols[0], ['briand-worker-v1', 'briand-instance.bw-browser0001']);
       harness.open();
       await harness.waitForSent('worker_hello');
       const dev = await performBrowserHandshake(harness, 'sess-browser-0001', 'dv_browser_0001', true);
@@ -1175,5 +1179,78 @@ describe('ConfidentialWorkerRuntime (v:1 relay wire contract, revocation, crash 
       await runtime.initiateShutdown('explicit_stop');
       await rm(workDir, { recursive: true, force: true });
     }
+  });
+
+  it('supports WS subprotocols + 1 MiB frames and resolves Tinfoil proxy URL without double /v1/v1/', async () => {
+    const rejected: string[] = [];
+    const received: RelayToWorkerMessage[] = [];
+    let listeners: Record<string, Array<(e: unknown) => void>> = {};
+    let gotProtocols: string[] | undefined;
+    class StubWs {
+      readyState = 1;
+      constructor(_url: string, opts?: string | string[] | { headers?: Record<string, string> }) {
+        gotProtocols = Array.isArray(opts) ? opts : undefined;
+      }
+      send() {}
+      close() {}
+      addEventListener(type: string, cb: (e: unknown) => void) {
+        listeners[type] ??= [];
+        listeners[type].push(cb);
+      }
+    }
+    const client = new ConfidentialRelayClient({
+      relayUrl: 'wss://private-api.briand.app/v1/sessions/sess-1mib-0001/worker',
+      sessionId: 'sess-1mib-0001',
+      protocols: ['briand-worker-v1', 'briand-instance.1458373770652869780'],
+      webSocketCtor: StubWs as unknown as new (
+        url: string,
+        opts?: string | string[] | { headers?: Record<string, string> },
+      ) => WebSocketLike,
+      onMessage: msg => {
+        received.push(msg);
+      },
+      onRejectedMessage: reason => rejected.push(reason),
+    });
+    client.connect();
+    assert.deepEqual(gotProtocols, ['briand-worker-v1', 'briand-instance.1458373770652869780']);
+
+    // >256 KB valid frame (~400 KB) must be accepted.
+    const bigPad = 'A'.repeat(400_000);
+    for (const cb of listeners.message ?? []) {
+      cb({ data: JSON.stringify({ type: 'error', v: 1, code: bigPad }) });
+    }
+    assert.equal(received.length, 1);
+    assert.equal(rejected.length, 0);
+
+    // >1 MiB frame must be rejected.
+    const tooBig = 'B'.repeat(1024 * 1024 + 64);
+    for (const cb of listeners.message ?? []) {
+      cb({ data: JSON.stringify({ type: 'error', v: 1, code: tooBig }) });
+    }
+    assert.deepEqual(rejected, ['invalid_frame_type_or_size']);
+    client.close();
+    listeners = {};
+
+    // `buildTinfoilTransportOptions` must strip trailing slashes and `/v1`, keeping sessionId for X-Briand-Session-Id.
+    const opts1 = buildTinfoilTransportOptions({
+      proxyBaseUrl: 'https://private-api.briand.app/',
+      workerProxyToken: 'bpt_tok_1234',
+      sessionId: 'sess-1mib-0001',
+    });
+    assert.equal(opts1.proxyURL, 'https://private-api.briand.app');
+    assert.equal(opts1.sessionId, 'sess-1mib-0001');
+    const opts2 = buildTinfoilTransportOptions({
+      proxyBaseUrl: 'https://private-api.briand.app/v1/',
+      workerProxyToken: 'bpt_tok_1234',
+      sessionId: 'sess-1mib-0001',
+    });
+    assert.equal(opts2.proxyURL, 'https://private-api.briand.app');
+    const normalized = normalizeProxyUrl(opts1.proxyURL);
+    assert.equal(normalized.basePath, '');
+    const approvedPath = resolveApprovedProxyPath(
+      new URL('/v1/chat/completions', normalized.origin),
+      normalized.basePath,
+    );
+    assert.equal(`${normalized.origin}${approvedPath}`, 'https://private-api.briand.app/v1/chat/completions');
   });
 });
