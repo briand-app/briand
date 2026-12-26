@@ -1,5 +1,5 @@
 import { useState } from 'react';
-import { LoaderCircle, RefreshCw, ShieldAlert, ShieldCheck, X } from 'lucide-react';
+import { LoaderCircle, RefreshCw, Shield, ShieldAlert, ShieldCheck, X } from 'lucide-react';
 import { isConfidentialMode } from './config';
 import { useConfidentialVerification } from './verifier';
 import './confidential.css';
@@ -15,7 +15,9 @@ export function ConfidentialBadge({ onRetry, compact = false }: { onRetry?(): vo
       ? { cls: 'is-active', label: compact ? 'Private' : 'Private session active', Icon: ShieldCheck, spin: false }
       : state.phase === 'failed'
         ? { cls: 'is-failed', label: 'Verification failed', Icon: ShieldAlert, spin: false }
-        : { cls: 'is-verifying', label: 'Verifying', Icon: LoaderCircle, spin: true };
+        : state.phase === 'verifying'
+          ? { cls: 'is-verifying', label: 'Verifying', Icon: LoaderCircle, spin: true }
+          : { cls: 'is-idle', label: compact ? 'Private' : 'Private mode', Icon: Shield, spin: false };
 
   const Icon = meta.Icon;
 
@@ -55,9 +57,13 @@ export function ConfidentialBadge({ onRetry, compact = false }: { onRetry?(): vo
               Verified offline in your browser against pinned release keys. Encrypted traffic runs directly between this
               tab and your isolated Intel TDX workspace.
             </p>
-          ) : (
+          ) : state.phase === 'verifying' ? (
             <p className="field-hint" style={{ margin: 0 }}>
               Checking hardware attestation, boot measurements, release signature, and clock sync before sharing keys.
+            </p>
+          ) : (
+            <p className="field-hint" style={{ margin: 0 }}>
+              Hardware attestation starts automatically once you sign in with your Enbox Wallet.
             </p>
           )}
           {(state.sessionId || state.mrOwner || state.buildFingerprint || state.clockSkewSeconds !== undefined) && (

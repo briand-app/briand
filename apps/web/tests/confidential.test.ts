@@ -1,9 +1,16 @@
-import { afterEach, beforeEach, describe, expect, it } from 'bun:test';
+import { afterEach, beforeEach, describe, expect, it, spyOn } from 'bun:test';
 import { existsSync, readFileSync } from 'node:fs';
 import { dirname, resolve } from 'node:path';
 import { fileURLToPath } from 'node:url';
+import { createElement } from 'react';
+import { renderToStaticMarkup } from 'react-dom/server';
 import { PRIVATE_IFRAME_CSP, buildPrivatePreviewSrcDoc } from '../src/apps/AppLiveFrame';
+import * as apiModule from '../src/api';
+import { browserBackground, describeBackgroundStage } from '../src/background-client';
+import { browserData } from '../src/enbox';
+import * as inferenceAuth from '../src/inference-auth';
 import { fromBase64Url, sha256Hex, toBase64Url } from '@briand/shared/capability-contract';
+import { ConfidentialBadge } from '../src/confidential/ConfidentialBadge';
 import {
   ConfidentialEgressBlockedError,
   assertConfidentialUrlAllowed,
@@ -49,7 +56,12 @@ import {
   type TdxVerifierBackend,
   type TdxVerifyRequest,
 } from '../src/confidential/contracts';
-import { ConfidentialTransport, resolveOpaqueWorkspaceId, type WebSocketLike } from '../src/confidential/transport';
+import {
+  ConfidentialTransport,
+  confidentialTransport,
+  resolveOpaqueWorkspaceId,
+  type WebSocketLike,
+} from '../src/confidential/transport';
 import {
   setTdxVerifierBackendForTesting,
   setTdxVerifierLoaderForTesting,
@@ -261,9 +273,11 @@ describe('confidential egress allowlist & canary guard', () => {
       ['https://private-api.briand.app/api/inference/speak', 'POST'],
       ['https://private-api.briand.app/api/connectors', 'GET'],
       ['https://private-api.briand.app/api/feedback', 'POST'],
-      ['https://private-api.briand.app/api/account/overview', 'GET'],
+      ['https://private-api.briand.app/api/account/other', 'GET'],
       ['https://private-api.briand.app/api/usage', 'GET'],
-      ['https://private-api.briand.app/api/entitlements/redeem', 'POST'],
+      ['https://private-api.briand.app/api/entitlements/other', 'POST'],
+      ['https://private-api.briand.app/api/onboarding/storage-handoff/short', 'GET'],
+      ['https://private-api.briand.app/api/fleet/workers', 'GET'],
       ['https://api.briand.app/api/background/jobs', 'POST'],
       ['https://private.briand.app/share-target', 'POST'],
       ['https://preview.on.briand.app/sandbox', 'GET'],
@@ -275,13 +289,19 @@ describe('confidential egress allowlist & canary guard', () => {
     }
   });
 
-  it('allows only non-content relay, auth, queue, and session routes', () => {
+  it('allows only non-content relay, auth, invite-code, queue, and session routes', () => {
     const allowed: Array<[string, string]> = [
       ['https://private-api.briand.app/healthz', 'GET'],
       ['https://private-api.briand.app/api/status', 'GET'],
       ['https://private-api.briand.app/api/auth/challenge', 'POST'],
       ['https://private-api.briand.app/api/auth/session', 'POST'],
       ['https://private-api.briand.app/api/auth/logout', 'POST'],
+      ['https://private-api.briand.app/api/onboarding/storage-handoff', 'POST'],
+      ['https://private-api.briand.app/api/onboarding/storage-handoff/abc123def456', 'GET'],
+      ['https://private-api.briand.app/api/onboarding/storage-handoff/abc123def456', 'DELETE'],
+      ['https://private-api.briand.app/api/onboarding/storage-handoff/abc123def456/claim', 'POST'],
+      ['https://private-api.briand.app/api/entitlements/redeem', 'POST'],
+      ['https://private-api.briand.app/api/account/overview', 'GET'],
       ['https://private-api.briand.app/v1/sessions', 'POST'],
       ['https://private-api.briand.app/v1/sessions/sess-123/status', 'GET'],
       ['https://private-api.briand.app/v1/sessions/sess-123/browser', 'GET'],
@@ -291,6 +311,99 @@ describe('confidential egress allowlist & canary guard', () => {
     ];
     for (const [url, method] of allowed) {
       expect(isConfidentialRequestAllowed(url, method)).toBe(true);
+    }
+  });
+});
+
+describe('ConfidentialBadge idle vs verifying and auth-before-session ordering', () => {
+  beforeEach(() => {
+    setConfidentialModeForTesting(true);
+    verificationStore.reset();
+  });
+  afterEach(() => {
+    setConfidentialModeForTesting(undefined);
+    verificationStore.reset();
+  });
+
+  it('renders static Private mode badge when idle and spinning Verifying badge only when verifying', () => {
+    const idleHtml = renderToStaticMarkup(createElement(ConfidentialBadge));
+    expect(idleHtml).toContain('data-phase="idle"');
+    expect(idleHtml).toContain('Private mode');
+    expect(idleHtml).not.toContain('Verifying');
+    expect(idleHtml).not.toContain('spin');
+
+    verificationStore.publish({ phase: 'verifying' });
+    const verifyingHtml = renderToStaticMarkup(createElement(ConfidentialBadge));
+    expect(verifyingHtml).toContain('data-phase="verifying"');
+    expect(verifyingHtml).toContain('Verifying');
+    expect(verifyingHtml).toContain('spin');
+
+    expect(describeBackgroundStage('starting_workspace')).toEqual({
+      title: 'Starting your private workspace…',
+      detail: 'Booting and verifying your isolated Intel TDX workspace — cold startup takes about 45–60 seconds.',
+      short: 'Starting private workspace…',
+    });
+  });
+
+  it('authenticates via ensureInferenceSession before confidentialTransport.ensureSession and retries once on 401', async () => {
+    const owner = 'did:dht:owner-auth-order';
+    const fakeEnbox = { connectedDid: owner, delegateDid: 'did:jwk:delegate-order' } as any;
+    const events: string[] = [];
+
+    const snapSpy = spyOn(browserData, 'getSnapshot').mockReturnValue({
+      phase: 'connected',
+      did: owner,
+      delegateDid: 'did:jwk:delegate-order',
+    } as any);
+    const accessSpy = spyOn(browserData, 'access').mockResolvedValue(fakeEnbox);
+    const localAccessSpy = spyOn(browserData, 'localAccess').mockResolvedValue(fakeEnbox);
+    const authSpy = spyOn(inferenceAuth, 'ensureInferenceSession').mockImplementation(async () => {
+      events.push('ensureInferenceSession');
+      return {
+        authenticated: true,
+        principal: 'did:jwk:delegate-order',
+        ownerDid: owner,
+        canManageWorkspace: true,
+        expiresAt: new Date(Date.now() + 3600_000).toISOString(),
+        inferenceReady: true,
+      } as any;
+    });
+    const clearSpy = spyOn(apiModule, 'clearInferenceSessionToken').mockImplementation(() => {
+      events.push('clearInferenceSessionToken');
+    });
+    const retrySpy = spyOn(inferenceAuth, 'retrySignInNow').mockImplementation(() => {
+      events.push('retrySignInNow');
+    });
+    let sessionAttempts = 0;
+    const sessionSpy = spyOn(confidentialTransport, 'ensureSession').mockImplementation(async () => {
+      sessionAttempts += 1;
+      events.push(`ensureSession:${sessionAttempts}`);
+      if (sessionAttempts === 1) {
+        const err = new Error('Unauthorized') as Error & { status?: number };
+        err.status = 401;
+        throw err;
+      }
+      return { ready: true, modules: [BRIAND_PRIVATE_PROTOCOL_URI] };
+    });
+
+    try {
+      await browserBackground.ensureReady();
+      expect(events).toEqual([
+        'ensureInferenceSession',
+        'ensureSession:1',
+        'clearInferenceSessionToken',
+        'retrySignInNow',
+        'ensureInferenceSession',
+        'ensureSession:2',
+      ]);
+    } finally {
+      sessionSpy.mockRestore();
+      retrySpy.mockRestore();
+      clearSpy.mockRestore();
+      authSpy.mockRestore();
+      localAccessSpy.mockRestore();
+      accessSpy.mockRestore();
+      snapSpy.mockRestore();
     }
   });
 });

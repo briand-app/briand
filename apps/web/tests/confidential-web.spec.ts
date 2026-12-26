@@ -1,14 +1,16 @@
 import { expect, test } from '@playwright/test';
 
 const FORBIDDEN_PLAINTEXT_RE =
-  /\/api\/(?:background|inference|connectors|feedback|account|usage|entitlements|fleet|hooks|admin\/machines|snapshots)(?:\/|$)|\.on\.briand\.app(?:\/|$)|\/share-target$/i;
+  /\/api\/(?:background|inference|connectors|feedback|usage|fleet|hooks|admin\/machines|snapshots)(?:\/|$)|\/api\/account\/(?!overview(?:$|\?))|\/api\/entitlements\/(?!redeem(?:$|\?))|\.on\.briand\.app(?:\/|$)|\/share-target$/i;
 
 function scanForCanary(input: string | null | undefined, canary: string): boolean {
   return typeof input === 'string' && input.includes(canary);
 }
 
 test.describe('private.briand.app browser allowlist & canary isolation', () => {
-  test('shows Verifying badge and makes zero forbidden plaintext requests on startup', async ({ page }) => {
+  test('shows idle Private mode badge without spinner and makes zero forbidden plaintext requests on startup', async ({
+    page,
+  }) => {
     const CANARY = 'CANARY-BROWSER-E2E-7a4b9c1d';
     const seenRequests: Array<{ url: string; method: string; postData: string | null }> = [];
     const violations: string[] = [];
@@ -46,7 +48,11 @@ test.describe('private.briand.app browser allowlist & canary isolation', () => {
     await page.goto('/');
     const badge = page.getByTestId('confidential-badge');
     await expect(badge).toBeVisible({ timeout: 15_000 });
-    await expect(badge).toContainText(/Verifying|Private session active|Verification failed/);
+    const badgeButton = badge.locator('button.confidential-badge');
+    await expect(badgeButton).toHaveAttribute('data-phase', 'idle');
+    await expect(badgeButton).toContainText(/Private mode|Private/);
+    await expect(badgeButton).not.toContainText('Verifying');
+    await expect(badgeButton.locator('.spin')).toHaveCount(0);
 
     // Verify egress guard blocks a seeded canary sent to plaintext /api/background/jobs!
     const blocked = await page.evaluate(async canary => {

@@ -1,8 +1,9 @@
 import { useSyncExternalStore } from 'react';
 import { browserData, browserProtocols } from './enbox';
+import { clearInferenceSessionToken } from './api';
 import { gatewayApi, gatewayFetch, type GatewayApiOptions } from './approval-service';
 import { errorCodeOf, isTransientWorkspaceConnectError } from './error-text';
-import { retrySignInNow } from './inference-auth';
+import { ensureInferenceSession, retrySignInNow } from './inference-auth';
 import { requestedAccess, type ModuleAccessRequest } from '@briand/shared/record-schema';
 import type { BackgroundJob, BackgroundJobKind, JobSteeringNote, TurnPlanStep } from '@briand/shared/background-jobs';
 import { isConfidentialMode } from './confidential/config';
@@ -34,6 +35,8 @@ export async function backgroundApi<T>(
 /** Opens the Gateway change stream (see `change-stream.ts`) with the same session checks as `backgroundApi`. */
 export async function openChangeStream(owner: string, signal: AbortSignal): Promise<Response> {
   if (isConfidentialMode()) {
+    const enbox = await browserData.localAccess(owner);
+    await ensureInferenceSession(enbox);
     return confidentialTransport.openEncryptedChangeStream(owner, signal, async opts => {
       const api = await browserData.access(owner);
       return ensureWorkspaceUserKey(api, owner, opts);
@@ -68,6 +71,13 @@ export function describeBackgroundStage(stage?: BackgroundSetupStage): {
         short: 'Approve in wallet…',
       };
     case 'starting_workspace':
+      if (isConfidentialMode()) {
+        return {
+          title: 'Starting your private workspace…',
+          detail: 'Booting and verifying your isolated Intel TDX workspace — cold startup takes about 45–60 seconds.',
+          short: 'Starting private workspace…',
+        };
+      }
       return {
         title: 'Starting your Briand workspace…',
         detail: 'Waking your private Briand workspace — first startup can take 10–20 seconds.',
@@ -204,18 +214,32 @@ class BrowserBackgroundClient {
             }
             assertActive();
             void detectStandardSharedCollections(api, owner, requested).catch(() => {});
+            const enbox = await browserData.localAccess(owner);
+            await ensureInferenceSession(enbox);
+            assertActive();
             setStage('starting_workspace');
-            const connected = await confidentialTransport.ensureSession(
-              owner,
-              async () => {
-                setStage('securing_connection');
-                const userKeyEntry = await ensureWorkspaceUserKey(api, owner);
-                const grantGeneration = Date.now();
-                const delegatedDwnSession = await browserData.exportDelegatedSessionPayload(owner);
-                return { delegatedDwnSession, userKey: userKeyEntry.record, grantGeneration };
-              },
-              { forceNew: forceSync },
-            );
+            const getCredentialsToSeal = async () => {
+              setStage('securing_connection');
+              const userKeyEntry = await ensureWorkspaceUserKey(api, owner);
+              const grantGeneration = Date.now();
+              const delegatedDwnSession = await browserData.exportDelegatedSessionPayload(owner);
+              return { delegatedDwnSession, userKey: userKeyEntry.record, grantGeneration };
+            };
+            let connected;
+            try {
+              connected = await confidentialTransport.ensureSession(owner, getCredentialsToSeal, {
+                forceNew: forceSync,
+              });
+            } catch (err) {
+              if ((err as { status?: number })?.status !== 401) throw err;
+              clearInferenceSessionToken();
+              retrySignInNow();
+              await ensureInferenceSession(enbox);
+              assertActive();
+              connected = await confidentialTransport.ensureSession(owner, getCredentialsToSeal, {
+                forceNew: forceSync,
+              });
+            }
             assertActive();
             const activeModules =
               connected.modules.length > 0 ? connected.modules : [...new Set([...existingModules, ...requested])];
