@@ -844,6 +844,10 @@ describe('ConfidentialTransport end-to-end encrypted RPC + canary inspection', (
     // Positive canary detector proof.
     expect(scanForCanary({ leaked: CANARY_PROMPT }, CANARY_PROMPT)).toBe(true);
 
+    const seenRpcPaths: string[] = [];
+    const expectedAllowedProtocols = [BRIAND_PRIVATE_PROTOCOL_URI, 'https://enbox.id/modules/tasks/v1'];
+    let fakeWsInstance: FakeRelayWs | undefined;
+
     class FakeRelayWs implements WebSocketLike {
       readyState = 1;
       private listeners = new Map<string, Set<(ev: any) => void>>();
@@ -936,6 +940,7 @@ describe('ConfidentialTransport end-to-end encrypted RPC + canary inspection', (
             );
             expect(unsealed.delegatedDwnSession.secretDelegate).toBe(CANARY_DELEGATE);
             expect(unsealed.userKey.kUser).toBe(userKey.record.kUser);
+            expect(unsealed.allowedProtocols).toEqual(expectedAllowedProtocols);
             const ready = await this.workerChannel.sealFrame('session.ready', {
               requestId: opened.payload.requestId,
               ready: true,
@@ -945,7 +950,10 @@ describe('ConfidentialTransport end-to-end encrypted RPC + canary inspection', (
               fn({ data: JSON.stringify({ type: 'ciphertext_frame', frame: ready }) });
             }
           } else if (opened.type === 'rpc.request') {
-            expect(opened.payload.body.input.text).toBe(CANARY_PROMPT);
+            seenRpcPaths.push(String(opened.payload.path));
+            if (opened.payload.body?.input?.text !== undefined) {
+              expect(opened.payload.body.input.text).toBe(CANARY_PROMPT);
+            }
             const resp = await this.workerChannel.sealFrame('rpc.response', {
               requestId: opened.payload.requestId,
               status: 200,
@@ -957,6 +965,12 @@ describe('ConfidentialTransport end-to-end encrypted RPC + canary inspection', (
           }
         }
       }
+      async pushEncryptedEvent(topic: string, detail: unknown) {
+        if (!this.workerChannel) return;
+        const frame = await this.workerChannel.sealFrame('event', { topic, detail });
+        const wire = JSON.stringify({ type: 'ciphertext_frame', frame });
+        for (const fn of this.listeners.get('message') ?? []) fn({ data: wire });
+      }
     }
 
     const transport = new ConfidentialTransport({
@@ -967,6 +981,16 @@ describe('ConfidentialTransport end-to-end encrypted RPC + canary inspection', (
         if (init?.body) observedRelayTraffic.push(String(init.body));
         const headers = new Headers(init?.headers);
         expect(headers.get('X-Enbox-Owner')).toBeNull();
+        if (url.endsWith('/v1/queue/stream')) {
+          return new Response(
+            new ReadableStream({
+              start() {
+                // Intentionally emits no upstream `ready` frame to prove immediate client `ready`.
+              },
+            }),
+            { status: 200, headers: { 'Content-Type': 'text/event-stream' } },
+          );
+        }
         return new Response(
           JSON.stringify({ sessionId: 'sess-e2e-1', browserWsUrl: '/v1/sessions/sess-e2e-1/browser' }),
           { status: 200, headers: { 'Content-Type': 'application/json' } },
@@ -974,12 +998,13 @@ describe('ConfidentialTransport end-to-end encrypted RPC + canary inspection', (
       },
       createWebSocket: (_url, protocols) => {
         seenWsProtocols.push(protocols);
-        return new FakeRelayWs();
+        fakeWsInstance = new FakeRelayWs();
+        return fakeWsInstance;
       },
     });
 
     const init = await transport.ensureSession('did:dht:owner-test', async () => ({
-      delegatedDwnSession: { secretDelegate: CANARY_DELEGATE },
+      delegatedDwnSession: { secretDelegate: CANARY_DELEGATE, scopeProtocols: expectedAllowedProtocols },
       userKey: userKey.record,
       grantGeneration: 1,
     }));
@@ -1018,8 +1043,43 @@ describe('ConfidentialTransport end-to-end encrypted RPC + canary inspection', (
     expect(rpcResp.status).toBe(200);
     expect(await rpcResp.json()).toEqual({ reply: CANARY_KUSER_HINT });
 
+    await transport.encryptedFetch('connectors');
+    await transport.encryptedFetch('/api/background/jobs');
+    await transport.encryptedFetch('/v1/sessions');
+    await transport.encryptedFetch('/confidential/key-locker');
+    expect(seenRpcPaths).toEqual([
+      '/api/background/jobs',
+      '/api/connectors',
+      '/api/background/jobs',
+      '/v1/sessions',
+      '/confidential/key-locker',
+    ]);
+
+    // Verify openEncryptedChangeStream emits `ready` immediately and forwards encrypted WS `event` frames.
+    const streamController = new AbortController();
+    const sseResp = await transport.openEncryptedChangeStream(
+      'did:dht:owner-test',
+      streamController.signal,
+      async () => ({ record: userKey.record, rawBytes: userKey.keyBytes }),
+    );
+    const reader = sseResp.body!.getReader();
+    const decoder = new TextDecoder();
+    const firstChunk = decoder.decode((await reader.read()).value);
+    expect(firstChunk).toBe('event: ready\ndata: {"encrypted":true}\n\n');
+
+    await fakeWsInstance!.pushEncryptedEvent('jobs', { jobs: [{ id: 'job-live-1', status: 'running' }] });
+    const secondChunk = decoder.decode((await reader.read()).value);
+    expect(secondChunk).toContain('event: change\n');
+    expect(secondChunk).toContain('"topic":"jobs"');
+    expect(secondChunk).toContain('"job-live-1"');
+    streamController.abort();
+    await reader.cancel().catch(() => {});
+
     // Confirm zero plaintext API endpoints and zero canary leaks on the wire!
-    expect(seenHttpUrls).toEqual(['https://private-api.briand.app/v1/sessions']);
+    expect(seenHttpUrls).toEqual([
+      'https://private-api.briand.app/v1/sessions',
+      'https://private-api.briand.app/v1/queue/stream',
+    ]);
     for (const chunk of observedRelayTraffic) {
       expect(scanForCanary(chunk, CANARY_PROMPT)).toBe(false);
       expect(scanForCanary(chunk, CANARY_DELEGATE)).toBe(false);
@@ -1219,7 +1279,7 @@ describe('ConfidentialTransport end-to-end encrypted RPC + canary inspection', (
       rawBytes: rawKey,
     }));
     const text = await res.text();
-    expect(text).toContain('event: ready');
+    expect(text.match(/event: ready/g)?.length).toBe(1);
     expect(text).toContain('"topic":"jobs"');
     expect(text).toContain('job-sse-1');
     controller.abort();
