@@ -58,7 +58,9 @@ import {
 } from '../src/confidential/contracts';
 import {
   ConfidentialTransport,
+  clearSavedConfidentialSession,
   confidentialTransport,
+  readSavedConfidentialSession,
   resolveOpaqueWorkspaceId,
   type WebSocketLike,
 } from '../src/confidential/transport';
@@ -340,7 +342,8 @@ describe('ConfidentialBadge idle vs verifying and auth-before-session ordering',
 
     expect(describeBackgroundStage('starting_workspace')).toEqual({
       title: 'Starting your private workspace…',
-      detail: 'Booting and verifying your isolated Intel TDX workspace — cold startup takes about 45–60 seconds.',
+      detail:
+        'Booting and verifying your isolated Intel TDX workspace (~45–60 seconds). If your screen locks, it will reconnect automatically when you wake it.',
       short: 'Starting private workspace…',
     });
   });
@@ -403,6 +406,77 @@ describe('ConfidentialBadge idle vs verifying and auth-before-session ordering',
       authSpy.mockRestore();
       localAccessSpy.mockRestore();
       accessSpy.mockRestore();
+      snapSpy.mockRestore();
+    }
+  });
+
+  it('short-circuits ensureReady when confidential channel is open and resets to idle on subscribeClose', async () => {
+    const owner = 'did:dht:owner-open-short-circuit';
+    let closeCb: ((closedOwner?: string) => void) | undefined;
+    const localTransport = new ConfidentialTransport();
+    const unsub = localTransport.subscribeClose(closedOwner => {
+      closeCb?.(closedOwner);
+    });
+    unsub();
+
+    const snapSpy = spyOn(browserData, 'getSnapshot').mockReturnValue({
+      phase: 'connected',
+      did: owner,
+      delegateDid: 'did:jwk:delegate-open',
+    } as any);
+    const localAccessSpy = spyOn(browserData, 'localAccess').mockResolvedValue({
+      connectedDid: owner,
+      delegateDid: 'did:jwk:delegate-open',
+    } as any);
+    const accessSpy = spyOn(browserData, 'access').mockResolvedValue({
+      connectedDid: owner,
+      delegateDid: 'did:jwk:delegate-open',
+    } as any);
+    const authSpy = spyOn(inferenceAuth, 'ensureInferenceSession').mockResolvedValue({
+      authenticated: true,
+      principal: 'did:jwk:delegate-open',
+      ownerDid: owner,
+      canManageWorkspace: true,
+      expiresAt: new Date(Date.now() + 3600_000).toISOString(),
+      inferenceReady: true,
+    } as any);
+    const openSpy = spyOn(confidentialTransport, 'isSessionOpen').mockReturnValue(true);
+    const sessionSpy = spyOn(confidentialTransport, 'ensureSession').mockResolvedValue({
+      ready: true,
+      modules: [BRIAND_PRIVATE_PROTOCOL_URI],
+    });
+    const subSpy = spyOn(confidentialTransport, 'subscribeClose');
+    const nowSpy = spyOn(Date, 'now');
+
+    try {
+      // Capture browserBackground's close listener by triggering connect on an open confidential channel.
+      let t = 1_000_000;
+      nowSpy.mockImplementation(() => t);
+      await browserBackground.ensureReady();
+      expect(browserBackground.getSnapshot().phase).toBe('ready');
+      expect(sessionSpy).toHaveBeenCalledTimes(0);
+
+      // Advance well past 60s: ensureReady must still short-circuit immediately.
+      t += 120_000;
+      await browserBackground.ensureReady();
+      expect(browserBackground.getSnapshot().phase).toBe('ready');
+      expect(authSpy).toHaveBeenCalledTimes(0);
+      expect(localAccessSpy).toHaveBeenCalledTimes(0);
+      expect(sessionSpy).toHaveBeenCalledTimes(0);
+
+      // Simulate unexpected close event through confidentialTransport's listeners.
+      const listeners = (confidentialTransport as any).closeListeners as Set<(o?: string) => void>;
+      for (const listener of listeners) listener(owner);
+      expect(browserBackground.getSnapshot().phase).toBe('idle');
+    } finally {
+      closeCb = undefined;
+      subSpy.mockRestore();
+      nowSpy.mockRestore();
+      sessionSpy.mockRestore();
+      openSpy.mockRestore();
+      authSpy.mockRestore();
+      accessSpy.mockRestore();
+      localAccessSpy.mockRestore();
       snapSpy.mockRestore();
     }
   });
@@ -1090,7 +1164,119 @@ describe('ConfidentialTransport end-to-end encrypted RPC + canary inspection', (
     transport.close();
   });
 
-  it('re-sends browser_hello once when session_state reports workerConnected before worker_attestation', async () => {
+  it('serializes concurrent encryptedFetch frame.seq monotonically and fails fast on relay error/terminated', async () => {
+    const browserKeys = await generateX25519RawKeyPair();
+    const workerKeys = await generateX25519RawKeyPair();
+    const binding: ConfidentialChannelBinding = {
+      version: CONFIDENTIAL_CHANNEL_VERSION,
+      sessionId: 'sess-seq-1',
+      quoteHash: 'ef'.repeat(32),
+      challengeB: toBase64Url(crypto.getRandomValues(new Uint8Array(32))),
+      pkB: browserKeys.publicKeyBase64Url,
+      pkW: workerKeys.publicKeyBase64Url,
+      role: 'browser',
+      peerRole: 'worker',
+    };
+    const channel = await createConfidentialChannel({
+      binding,
+      localPrivateKey: browserKeys.privateKey,
+      isInitiator: true,
+    });
+    const workerChannel = await createConfidentialChannel({
+      binding: { ...binding, role: 'worker', peerRole: 'browser' },
+      localPrivateKey: workerKeys.privateKey,
+      isInitiator: false,
+    });
+
+    // Add varying delays to sealFrame to prove sendChain still emits strictly monotonic seq.
+    const origSeal = channel.sealFrame.bind(channel);
+    let sealCall = 0;
+    channel.sealFrame = async <T = unknown>(type: string, payload: T) => {
+      const idx = sealCall++;
+      await new Promise(resolve => setTimeout(resolve, idx === 0 ? 20 : 1));
+      return origSeal(type, payload);
+    };
+
+    for (const fatalMessage of [
+      { type: 'error', code: 'SEQ_REPLAY_OR_GAP', message: 'out of order' },
+      { type: 'session_terminated', reason: 'worker_exited' },
+    ]) {
+      const sentSeqs: number[] = [];
+      const listeners = new Map<string, Set<(ev: any) => void>>();
+      const emit = (type: string, payload: unknown) => {
+        for (const fn of listeners.get(type) ?? []) {
+          fn(type === 'message' ? { data: JSON.stringify(payload) } : payload);
+        }
+      };
+      const ws: WebSocketLike = {
+        readyState: 1,
+        addEventListener(type, fn) {
+          let set = listeners.get(type);
+          if (!set) listeners.set(type, (set = new Set()));
+          set.add(fn);
+        },
+        removeEventListener(type, fn) {
+          listeners.get(type)?.delete(fn);
+        },
+        close() {
+          (this as any).readyState = 3;
+        },
+        send(raw) {
+          const parsed = JSON.parse(raw) as { type: string; frame: ConfidentialChannelFrame };
+          if (parsed.type === 'ciphertext_frame') {
+            sentSeqs.push(parsed.frame.seq);
+          }
+        },
+      };
+
+      const ch =
+        fatalMessage.type === 'error'
+          ? channel
+          : await createConfidentialChannel({
+              binding,
+              localPrivateKey: browserKeys.privateKey,
+              isInitiator: true,
+            });
+      const wch =
+        fatalMessage.type === 'error'
+          ? workerChannel
+          : await createConfidentialChannel({
+              binding: { ...binding, role: 'worker', peerRole: 'browser' },
+              localPrivateKey: workerKeys.privateKey,
+              isInitiator: false,
+            });
+
+      const t = new ConfidentialTransport({ pingIntervalMs: 0 });
+      let closeFired = 0;
+      t.subscribeClose(() => {
+        closeFired += 1;
+      });
+      (t as any).owner = 'did:dht:owner-seq';
+      (t as any).sessionId = 'sess-seq-1';
+      (t as any).ws = ws;
+      (t as any).channel = ch;
+      (t as any).attachChannelListener(ws, ch, 'did:dht:owner-seq');
+
+      const pending = [
+        t.encryptedFetch('/background/jobs'),
+        t.encryptedFetch('/background/jobs'),
+        t.encryptedFetch('/background/jobs'),
+        t.encryptedFetch('/background/jobs'),
+      ];
+      // Let sendChain flush all 4 encrypted frames before injecting the fatal relay message.
+      await new Promise(resolve => setTimeout(resolve, 40));
+      expect(sentSeqs).toEqual([0, 1, 2, 3]);
+
+      emit('message', fatalMessage);
+      const results = await Promise.allSettled(pending);
+      for (const r of results) expect(r.status).toBe('rejected');
+      expect(closeFired).toBe(1);
+      expect(t.isSessionOpen('did:dht:owner-seq')).toBe(false);
+      wch.zeroize();
+    }
+  });
+
+  it('sends browser_hello strictly once even when session_state reports workerConnected before worker_attestation', async () => {
     const nowSec = Math.floor(Date.now() / 1000);
     setConfidentialModeForTesting(true);
     setConfidentialApiOriginForTesting('https://private-api.briand.app');
@@ -1145,12 +1331,8 @@ describe('ConfidentialTransport end-to-end encrypted RPC + canary inspection', (
       private async handle(msg: any) {
         if (msg.type === 'browser_hello') {
           helloCount += 1;
-          if (helloCount === 1) {
-            // Simulate cold VM connecting after initial hello, then duplicate workerConnected signal.
-            this.emit({ type: 'session_state', workerConnected: true });
-            this.emit({ type: 'session_state', workerConnected: true });
-            return;
-          }
+          this.emit({ type: 'session_state', state: 'worker_connected', workerConnected: true });
+          this.emit({ type: 'session_state', state: 'worker_connected', workerConnected: true });
           expectedReportDataForMock = await computeReportDataCommitment({
             challengeB: msg.challengeB,
             pkB: msg.pkB,
@@ -1229,8 +1411,348 @@ describe('ConfidentialTransport end-to-end encrypted RPC + canary inspection', (
       grantGeneration: 1,
     }));
     expect(init.ready).toBe(true);
-    expect(helloCount).toBe(2);
+    expect(helloCount).toBe(1);
     transport.close();
+  });
+
+  it('sends keepalive ping frames, acquires/releases Screen Wake Lock, fails fast on terminal states, and resumes across sleep', async () => {
+    const nowSec = Math.floor(Date.now() / 1000);
+    setConfidentialModeForTesting(true);
+    setConfidentialApiOriginForTesting('https://private-api.briand.app');
+    setImageBuildTimeForTesting(Math.min(BUILD_SEC, nowSec - 60));
+    const mrOwner = await computeGcpMrOwner({
+      projectNumber: TEST_PROJECT_NUMBER,
+      zone: TEST_ZONE,
+      instanceId: TEST_INSTANCE_ID,
+    });
+    const { manifest, pinnedKey } = await makeSignedManifest({
+      imageBuildTimeSeconds: Math.min(BUILD_SEC, nowSec - 60),
+      expiresAtSeconds: nowSec + 86_400,
+      measurements: { allowedMrOwners: [mrOwner] },
+    });
+    setPinnedManifestKeysForTesting([pinnedKey]);
+
+    const workerKeys = await generateX25519RawKeyPair();
+    const userKey = await generateWorkspaceUserKey();
+    const jwtPayload = toBase64Url(
+      new TextEncoder().encode(
+        JSON.stringify({ sub: 'sub_sleep123', workspace: 'ws_sleep_1234567', deviceId: 'dev_sleep123' }),
+      ),
+    );
+    const fakeJwt = `eyJhbGciOiJIUzI1NiJ9.${jwtPayload}.sig_sleep_123456`;
+
+    // Minimal global shims for localStorage, document visibility, window pageshow, and navigator.wakeLock.
+    const storageMap = new Map<string, string>();
+    const prevLocalStorage = (globalThis as any).localStorage;
+    const prevDocument = (globalThis as any).document;
+    const prevWindow = (globalThis as any).window;
+    const prevWakeLock = (navigator as any).wakeLock;
+
+    const docListeners = new Map<string, Set<() => void>>();
+    const winListeners = new Map<string, Set<() => void>>();
+    let visibilityState: 'visible' | 'hidden' = 'visible';
+    let wakeRequests = 0;
+    let wakeReleases = 0;
+
+    Object.defineProperty(globalThis, 'localStorage', {
+      configurable: true,
+      value: {
+        getItem: (k: string) => storageMap.get(k) ?? null,
+        setItem: (k: string, v: string) => void storageMap.set(k, v),
+        removeItem: (k: string) => void storageMap.delete(k),
+      },
+    });
+    Object.defineProperty(globalThis, 'document', {
+      configurable: true,
+      value: {
+        get visibilityState() {
+          return visibilityState;
+        },
+        addEventListener: (type: string, fn: () => void) => {
+          let set = docListeners.get(type);
+          if (!set) docListeners.set(type, (set = new Set()));
+          set.add(fn);
+        },
+        removeEventListener: (type: string, fn: () => void) => {
+          docListeners.get(type)?.delete(fn);
+        },
+      },
+    });
+    Object.defineProperty(globalThis, 'window', {
+      configurable: true,
+      value: {
+        origin: 'https://private.briand.app',
+        location: { origin: 'https://private.briand.app', hostname: 'private.briand.app' },
+        addEventListener: (type: string, fn: () => void) => {
+          let set = winListeners.get(type);
+          if (!set) winListeners.set(type, (set = new Set()));
+          set.add(fn);
+        },
+        removeEventListener: (type: string, fn: () => void) => {
+          winListeners.get(type)?.delete(fn);
+        },
+      },
+    });
+    Object.defineProperty(navigator, 'wakeLock', {
+      configurable: true,
+      value: {
+        request: async (kind: string) => {
+          expect(kind).toBe('screen');
+          wakeRequests += 1;
+          return {
+            release: async () => {
+              wakeReleases += 1;
+            },
+          };
+        },
+      },
+    });
+
+    try {
+      const owner = 'did:dht:owner-sleep-resume';
+
+      // 1) Fail-fast on session_terminated and draining without worker.
+      for (const terminalMsg of [
+        { type: 'session_terminated', reason: 'idle_timeout' },
+        { type: 'session_state', state: 'draining', workerConnected: false },
+      ]) {
+        let postCount = 0;
+        const failTransport = new ConfidentialTransport({
+          getAuthHeaders: () => ({ Authorization: `Bearer ${fakeJwt}` }),
+          pingIntervalMs: 0,
+          fetch: async () => {
+            postCount += 1;
+            return new Response(
+              JSON.stringify({ sessionId: `sess-term-${postCount}`, browserWsUrl: '/v1/sessions/sess-term/browser' }),
+              { status: 200, headers: { 'Content-Type': 'application/json' } },
+            );
+          },
+          createWebSocket: () =>
+            ({
+              readyState: 1,
+              listeners: new Map<string, Set<(ev: any) => void>>(),
+              addEventListener(type: string, fn: (ev: any) => void) {
+                let set = this.listeners.get(type);
+                if (!set) this.listeners.set(type, (set = new Set()));
+                set.add(fn);
+              },
+              removeEventListener(type: string, fn: (ev: any) => void) {
+                this.listeners.get(type)?.delete(fn);
+              },
+              close() {
+                this.readyState = 3;
+              },
+              send() {
+                queueMicrotask(() => {
+                  for (const fn of this.listeners.get('message') ?? []) {
+                    fn({ data: JSON.stringify(terminalMsg) });
+                  }
+                });
+              },
+            }) as unknown as WebSocketLike,
+        });
+
+        await expect(
+          failTransport.ensureSession(owner, async () => ({
+            delegatedDwnSession: { secretDelegate: 'x' },
+            userKey: userKey.record,
+            grantGeneration: 1,
+          })),
+        ).rejects.toThrow();
+        expect(postCount).toBe(1);
+        expect(readSavedConfidentialSession(owner)).toBeUndefined();
+      }
+      expect(wakeRequests).toBe(2);
+      expect(wakeReleases).toBe(2);
+
+      // 2) Sleep/hide WS drop -> visibilitychange -> /status -> reconnect to SAME sessionId + ping keepalive.
+      let postSessions = 0;
+      let statusChecks = 0;
+      let wsAttempt = 0;
+      const pingsSeen: Array<Record<string, unknown>> = [];
+      let closeEvents = 0;
+
+      const resumeTransport = new ConfidentialTransport({
+        getAuthHeaders: () => ({ Authorization: `Bearer ${fakeJwt}` }),
+        pingIntervalMs: 15,
+        resumeRetryDelayMs: 5,
+        fetch: async input => {
+          const url = String(input);
+          if (url.endsWith('/v1/sessions')) {
+            postSessions += 1;
+            return new Response(
+              JSON.stringify({
+                sessionId: 'sess-sleep-same-1',
+                browserWsUrl: '/v1/sessions/sess-sleep-same-1/browser',
+                leaseExpiresAtMs: Date.now() + 300_000,
+              }),
+              { status: 200, headers: { 'Content-Type': 'application/json' } },
+            );
+          }
+          if (url.endsWith('/v1/sessions/sess-sleep-same-1/status')) {
+            statusChecks += 1;
+            return new Response(JSON.stringify({ state: 'allocating', workerConnected: false }), {
+              status: 200,
+              headers: { 'Content-Type': 'application/json' },
+            });
+          }
+          return new Response('{}', { status: 200 });
+        },
+        createWebSocket: () => {
+          wsAttempt += 1;
+          const currentAttempt = wsAttempt;
+          let workerChannel: Awaited<ReturnType<typeof createConfidentialChannel>> | undefined;
+          let binding: ConfidentialChannelBinding | undefined;
+          const listeners = new Map<string, Set<(ev: any) => void>>();
+          const emit = (type: string, payload: unknown) => {
+            for (const fn of listeners.get(type) ?? []) {
+              fn(type === 'message' ? { data: JSON.stringify(payload) } : payload);
+            }
+          };
+          const ws: WebSocketLike = {
+            readyState: 1,
+            addEventListener(type, fn) {
+              let set = listeners.get(type);
+              if (!set) listeners.set(type, (set = new Set()));
+              set.add(fn);
+            },
+            removeEventListener(type, fn) {
+              listeners.get(type)?.delete(fn);
+            },
+            close() {
+              if (this.readyState === 3) return;
+              (this as any).readyState = 3;
+              emit('close', {});
+            },
+            send(raw) {
+              const msg = JSON.parse(raw) as any;
+              if (msg.type === 'ping') {
+                pingsSeen.push(msg);
+                return;
+              }
+              if (msg.type === 'browser_hello' && currentAttempt === 1) {
+                // Simulate phone screen locking and dropping the socket before worker_attestation arrives.
+                visibilityState = 'hidden';
+                queueMicrotask(() => {
+                  ws.close();
+                  setTimeout(() => {
+                    visibilityState = 'visible';
+                    for (const fn of docListeners.get('visibilitychange') ?? []) fn();
+                  }, 25);
+                });
+                return;
+              }
+              void (async () => {
+                if (msg.type === 'browser_hello') {
+                  expectedReportDataForMock = await computeReportDataCommitment({
+                    challengeB: msg.challengeB,
+                    pkB: msg.pkB,
+                    pkW: workerKeys.publicKeyBase64Url,
+                    sessionId: msg.sessionId,
+                    role: 'worker',
+                  });
+                  setTdxVerifierBackendForTesting(makeMockVerifierBackend({ mrOwner }));
+                  binding = {
+                    version: CONFIDENTIAL_CHANNEL_VERSION,
+                    sessionId: msg.sessionId,
+                    quoteHash: await crypto.subtle
+                      .digest('SHA-256', new Uint8Array(64).fill(6))
+                      .then(b => [...new Uint8Array(b)].map(x => x.toString(16).padStart(2, '0')).join('')),
+                    challengeB: msg.challengeB,
+                    pkB: msg.pkB,
+                    pkW: workerKeys.publicKeyBase64Url,
+                    role: 'browser',
+                    peerRole: 'worker',
+                  };
+                  workerChannel = await createConfidentialChannel({
+                    binding: { ...binding, role: 'worker', peerRole: 'browser' },
+                    localPrivateKey: workerKeys.privateKey,
+                    isInitiator: false,
+                  });
+                  emit('message', {
+                    type: 'worker_attestation',
+                    evidence: {
+                      schemaVersion: 1,
+                      quote: toBase64Url(new Uint8Array(64).fill(6)),
+                      ccel: toBase64Url(new Uint8Array([1, 2, 3])),
+                      collateral: dummyCollateral,
+                      guestTimeSeconds: nowSec,
+                      gcpPzid: {
+                        projectId: 'enbox-517120',
+                        projectNumber: TEST_PROJECT_NUMBER,
+                        zone: TEST_ZONE,
+                        instanceId: TEST_INSTANCE_ID,
+                      },
+                      pkW: workerKeys.publicKeyBase64Url,
+                      sessionId: msg.sessionId,
+                      role: 'worker',
+                      manifest,
+                    },
+                  });
+                } else if (msg.type === 'ciphertext_frame' && workerChannel && binding) {
+                  const opened = await workerChannel.openFrame<any>(msg.frame as ConfidentialChannelFrame);
+                  if (opened.type === 'confirm') {
+                    const reply = await workerChannel.sealFrame('confirm', {
+                      confirmTag: await workerChannel.confirmTag(),
+                    });
+                    emit('message', { type: 'ciphertext_frame', frame: reply });
+                  } else if (opened.type === 'session.seal') {
+                    const ready = await workerChannel.sealFrame('session.ready', {
+                      requestId: opened.payload.requestId,
+                      ready: true,
+                      modules: [BRIAND_PRIVATE_PROTOCOL_URI],
+                    });
+                    emit('message', { type: 'ciphertext_frame', frame: ready });
+                  } else if (opened.type === 'rpc.request') {
+                    const resp = await workerChannel.sealFrame('rpc.response', {
+                      requestId: opened.payload.requestId,
+                      status: 200,
+                      body: { stopped: true },
+                    });
+                    emit('message', { type: 'ciphertext_frame', frame: resp });
+                  }
+                }
+              })();
+            },
+          };
+          return ws;
+        },
+      });
+      resumeTransport.subscribeClose(() => {
+        closeEvents += 1;
+      });
+
+      const init = await resumeTransport.ensureSession(owner, async () => ({
+        delegatedDwnSession: { secretDelegate: 'resume-delegate' },
+        userKey: userKey.record,
+        grantGeneration: 1,
+      }));
+      expect(init.ready).toBe(true);
+      expect(postSessions).toBe(1);
+      expect(statusChecks).toBe(1);
+      expect(wsAttempt).toBe(2);
+      expect(readSavedConfidentialSession(owner)?.sessionId).toBe('sess-sleep-same-1');
+      expect(wakeRequests).toBe(4); // initial + re-acquire on visible + 2 earlier fail-fast calls
+      expect(wakeReleases).toBe(3); // wait: release on resumeTransport finally (2 fail-fast + 1 resumeTransport)
+
+      // Allow keepalive ping interval to fire, then close and verify pings stop cleanly.
+      await new Promise(resolve => setTimeout(resolve, 40));
+      expect(pingsSeen.length).toBeGreaterThanOrEqual(1);
+      expect(pingsSeen[0]).toMatchObject({ type: 'ping', v: 1 });
+      expect(typeof pingsSeen[0]?.ts).toBe('number');
+      await resumeTransport.stopWorker(owner);
+      expect(readSavedConfidentialSession(owner)).toBeUndefined();
+      expect(closeEvents).toBe(0);
+      const pingsAfterStop = pingsSeen.length;
+      await new Promise(resolve => setTimeout(resolve, 40));
+      expect(pingsSeen.length).toBe(pingsAfterStop);
+      clearSavedConfidentialSession(owner);
+    } finally {
+      Object.defineProperty(globalThis, 'localStorage', { configurable: true, value: prevLocalStorage });
+      Object.defineProperty(globalThis, 'document', { configurable: true, value: prevDocument });
+      Object.defineProperty(globalThis, 'window', { configurable: true, value: prevWindow });
+      Object.defineProperty(navigator, 'wakeLock', { configurable: true, value: prevWakeLock });
+    }
   });
 
   it('aligns AccountQueueDO job_event SSE shape and opaque workspace IDs', async () => {

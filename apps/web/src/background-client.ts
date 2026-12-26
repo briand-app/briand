@@ -74,7 +74,8 @@ export function describeBackgroundStage(stage?: BackgroundSetupStage): {
       if (isConfidentialMode()) {
         return {
           title: 'Starting your private workspace…',
-          detail: 'Booting and verifying your isolated Intel TDX workspace — cold startup takes about 45–60 seconds.',
+          detail:
+            'Booting and verifying your isolated Intel TDX workspace (~45–60 seconds). If your screen locks, it will reconnect automatically when you wake it.',
           short: 'Starting private workspace…',
         };
       }
@@ -139,10 +140,24 @@ class BrowserBackgroundClient {
         this.publish({ owner, phase: 'idle', modules: [] });
       }
     });
+    confidentialTransport.subscribeClose(closedOwner => {
+      if (closedOwner && closedOwner === this.snapshot.owner && this.snapshot.phase === 'ready') {
+        this.checkedAt = 0;
+        this.publish({ owner: closedOwner, phase: 'idle', modules: this.snapshot.modules });
+      }
+    });
   }
   async ensureReady(modules: string[] = [], access: ModuleAccessRequest = 'write'): Promise<void> {
     const owner = browserData.getSnapshot().did;
     if (!owner) throw new Error('Connect your wallet first.');
+    if (
+      isConfidentialMode() &&
+      !modules.length &&
+      this.snapshot.owner === owner &&
+      this.snapshot.phase === 'ready' &&
+      confidentialTransport.isSessionOpen(owner)
+    )
+      return;
     if (
       !modules.length &&
       this.snapshot.owner === owner &&
@@ -190,6 +205,11 @@ class BrowserBackgroundClient {
         try {
           if (isConfidentialMode()) {
             // In confidential mode, never hit plaintext /background/session, /machine/*, or /access.
+            if (!forceSync && !requested.length && confidentialTransport.isSessionOpen(owner)) {
+              this.checkedAt = Date.now();
+              this.publish({ owner, phase: 'ready', modules: existingModules });
+              return;
+            }
             // First ensure local wallet grants for any requested collections.
             const api = await browserData.access(owner);
             assertActive();

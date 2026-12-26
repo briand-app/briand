@@ -1,4 +1,4 @@
-import { useState } from 'react';
+import { useEffect, useRef, useState } from 'react';
 import { LoaderCircle, RefreshCw, Shield, ShieldAlert, ShieldCheck, X } from 'lucide-react';
 import { isConfidentialMode } from './config';
 import { useConfidentialVerification } from './verifier';
@@ -6,7 +6,26 @@ import './confidential.css';
 
 export function ConfidentialBadge({ onRetry, compact = false }: { onRetry?(): void; compact?: boolean }) {
   const [open, setOpen] = useState(false);
+  const wrapRef = useRef<HTMLDivElement>(null);
   const state = useConfidentialVerification();
+
+  useEffect(() => {
+    if (!open) return;
+    const onPointerDown = (event: PointerEvent) => {
+      if (wrapRef.current && !wrapRef.current.contains(event.target as Node)) {
+        setOpen(false);
+      }
+    };
+    const onKeyDown = (event: KeyboardEvent) => {
+      if (event.key === 'Escape') setOpen(false);
+    };
+    document.addEventListener('pointerdown', onPointerDown);
+    document.addEventListener('keydown', onKeyDown);
+    return () => {
+      document.removeEventListener('pointerdown', onPointerDown);
+      document.removeEventListener('keydown', onKeyDown);
+    };
+  }, [open]);
 
   if (!isConfidentialMode()) return null;
 
@@ -22,7 +41,7 @@ export function ConfidentialBadge({ onRetry, compact = false }: { onRetry?(): vo
   const Icon = meta.Icon;
 
   return (
-    <div className="confidential-badge-wrap" data-testid="confidential-badge">
+    <div ref={wrapRef} className="confidential-badge-wrap" data-testid="confidential-badge">
       <button
         type="button"
         className={`confidential-badge ${meta.cls}`}
