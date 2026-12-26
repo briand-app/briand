@@ -20,6 +20,7 @@ import {
   decodeBase64Url,
   decryptQueueEnvelope,
   deriveUserKeyId,
+  encodeBase64Url,
   encryptQueueEnvelope,
   generateX25519RawKeyPair,
   sha256Hex,
@@ -62,13 +63,125 @@ import { ConfidentialWorkerCoordinator } from './confidential-worker-coordinator
 import type { InferenceProvider, InferenceTool } from './inference.js';
 import { resolveCatalogBundleFromEnbox } from './mcp/stores/index.js';
 import type { AttachmentAnalyzer } from './media-analysis.js';
+import type { MemorySemanticIndex } from './memory-embeddings.js';
 import type { SafetyChecker } from './safety-classifier.js';
 import { createWebFetchTool } from './web-fetch.js';
 import { BackgroundWorkspace } from './workspace/index.js';
 
+export const RPC_CHUNK_PLAINTEXT_BYTES = 256 * 1024;
+export const MAX_RPC_REASSEMBLED_BYTES = 8 * 1024 * 1024;
+export const MAX_EVENT_SUMMARY_BYTES = 128 * 1024;
+const RPC_CHUNK_TIMEOUT_MS = 60_000;
+const MAX_PENDING_RPC_CHUNKS = 32;
+
+export interface DeviceJoinProofBindingInput {
+  sessionId: string;
+  deviceId: string;
+  challengeB: string;
+  pkB: string;
+  pkW: string;
+  delegateDid: string;
+}
+
+/** Local mirror of `@briand/shared/confidential-channel`'s `computeDeviceJoinKUserProof` (#293). */
+export async function computeDeviceJoinKUserProof(
+  kUserBytes: Uint8Array,
+  input: DeviceJoinProofBindingInput,
+): Promise<string> {
+  if (kUserBytes.byteLength !== 32) {
+    throw new ConfidentialSecurityError('Invalid K_user length for device_join proof.', 'INVALID_KEY', 403);
+  }
+  const fields = [input.sessionId, input.deviceId, input.challengeB, input.pkB, input.pkW, input.delegateDid];
+  if (fields.some(f => typeof f !== 'string' || f.length === 0)) {
+    throw new ConfidentialSecurityError('Incomplete device_join proof binding.', 'INVALID_JOIN_PROOF', 403);
+  }
+  const msg = new TextEncoder().encode(`briand-device-join-v1\0${JSON.stringify(fields)}`);
+  const key = await crypto.subtle.importKey(
+    'raw',
+    kUserBytes as Uint8Array<ArrayBuffer>,
+    { name: 'HMAC', hash: 'SHA-256' },
+    false,
+    ['sign'],
+  );
+  return encodeBase64Url(new Uint8Array(await crypto.subtle.sign('HMAC', key, msg)));
+}
+
+/** Local constant-time mirror of `@briand/shared/confidential-channel`'s `verifyDeviceJoinKUserProof` (#293). */
+export async function verifyDeviceJoinKUserProof(
+  kUserBytes: Uint8Array,
+  input: DeviceJoinProofBindingInput,
+  proof: string,
+): Promise<boolean> {
+  if (kUserBytes.byteLength !== 32 || typeof proof !== 'string' || !/^[A-Za-z0-9_-]{43}$/.test(proof)) {
+    return false;
+  }
+  let provided: Uint8Array;
+  try {
+    provided = decodeBase64Url(proof);
+  } catch {
+    return false;
+  }
+  if (provided.byteLength !== 32) return false;
+  let expected: Uint8Array;
+  try {
+    expected = decodeBase64Url(await computeDeviceJoinKUserProof(kUserBytes, input));
+  } catch {
+    return false;
+  }
+  if (expected.byteLength !== 32) return false;
+  let diff = 0;
+  for (let i = 0; i < 32; i += 1) diff |= expected[i]! ^ provided[i]!;
+  return diff === 0;
+}
+
+function extractDelegateDidFromSession(session: Record<string, unknown> | undefined): string | undefined {
+  const raw = (session as { delegatePortableDid?: { uri?: unknown } } | undefined)?.delegatePortableDid?.uri;
+  if (typeof raw !== 'string') return undefined;
+  const trimmed = raw.trim();
+  return trimmed.startsWith('did:') ? trimmed : undefined;
+}
+
+function resolveRequestedModules(
+  allowedProtocols: readonly string[] | undefined,
+  session: Record<string, unknown> | undefined,
+): string[] {
+  if (Array.isArray(allowedProtocols) && allowedProtocols.length > 0) {
+    return [...new Set(allowedProtocols.filter(uri => typeof uri === 'string' && uri.length > 0))];
+  }
+  const scope = (session as { scopeProtocols?: unknown } | undefined)?.scopeProtocols;
+  if (Array.isArray(scope) && scope.length > 0) {
+    return [...new Set(scope.filter((uri): uri is string => typeof uri === 'string' && uri.length > 0))];
+  }
+  return [];
+}
+
+function splitUtf8Chunks(text: string, maxBytes: number): string[] {
+  const chunks: string[] = [];
+  let start = 0;
+  while (start < text.length) {
+    let end = Math.min(text.length, start + maxBytes);
+    if (end < text.length) {
+      const code = text.charCodeAt(end - 1);
+      if (code >= 0xd800 && code <= 0xdbff) end -= 1;
+    }
+    while (end > start && Buffer.byteLength(text.slice(start, end), 'utf8') > maxBytes) {
+      const step = Math.max(1, Math.floor((end - start) / 4));
+      end -= step;
+      if (end < text.length) {
+        const code = text.charCodeAt(end - 1);
+        if (code >= 0xd800 && code <= 0xdbff) end -= 1;
+      }
+    }
+    chunks.push(text.slice(start, end));
+    start = end;
+  }
+  return chunks;
+}
+
 export interface DwnRevocationCheckResult {
   valid: boolean;
-  reason?: 'revoked' | 'wrong_owner' | 'expired' | 'unreachable';
+  reason?: 'revoked' | 'wrong_owner' | 'expired' | 'unreachable' | 'missing_private_scope';
+  modules?: string[];
 }
 
 export interface DwnStateProbeResult {
@@ -79,12 +192,16 @@ export interface DwnStateProbeResult {
 export interface ConfidentialDwnBackend {
   /** Acquires or stores the verified owner delegate session strictly in worker RAM. */
   initializeSession(credentials: ConfidentialSessionCredentials): Promise<void>;
-  /** Performs a live DWN revocation check for a second-tab/device joiner's own delegate. */
+  /** Refreshes the bound owner's live delegate session and returns actual verified modules. */
+  refreshSession?(credentials: ConfidentialSessionCredentials): Promise<{ modules: string[] }>;
+  /** Performs a live DWN revocation check for initial bind, reseal, refresh, or second-tab join. */
   verifyDeviceDelegate(proof: DeviceJoinProof): Promise<DwnRevocationCheckResult>;
   /** Executes authorized DWN operations (backed by `BackgroundDwnStore` on RAM-only `tmpfs`). */
   execute(op: BackgroundDataOperation, assertActive: () => void): Promise<BackgroundDataResult>;
   /** Probes live DWN state for `checkpoint_ct` crash reconciliation. */
   probeRecordVersion(module: string, path: string, recordId: string): Promise<DwnStateProbeResult>;
+  /** Propagates forgotten record/job IDs to the in-RAM `BackgroundDwnStore`. */
+  forget?(recordIds: readonly string[], jobIds: readonly string[]): void;
   /** Evicts all delegate sessions and zeroes sensitive RAM material. */
   zeroize(): Promise<void>;
 }
@@ -125,12 +242,15 @@ export interface ConfidentialWorkerRuntimeOptions {
   attachmentAnalyzer?: Pick<AttachmentAnalyzer, 'analyze'>;
   /** Optional confidential safety classifier passed into `BackgroundWorkspace`. */
   safety?: SafetyChecker;
-  /** Optional `relay_ready` callback supplying `{ workerProxyToken, proxyBaseUrl, maxSpendMicroUsd, leaseExpiresAtMs }`. */
+  /** Optional in-RAM semantic memory index backed by Tinfoil embeddings. */
+  semanticIndex?: MemorySemanticIndex;
+  /** Optional `relay_ready` callback supplying `{ workerProxyToken, proxyBaseUrl, maxSpendMicroUsd, leaseExpiresAtMs, braveApiKey? }`. */
   onRelayReady?: (ready: {
     workerProxyToken: string;
     proxyBaseUrl: string;
     maxSpendMicroUsd: number;
     leaseExpiresAtMs: number;
+    braveApiKey?: string;
   }) => void;
   /** Optional encrypted `rpc.request` dispatcher (mounts real `createBackgroundRouter` on loopback in guest main). */
   onEncryptedRpc?: (req: EncryptedRpcRequest) => Promise<EncryptedRpcResponse>;
@@ -407,6 +527,9 @@ export function createRamBackgroundDwnBackend(input: {
       return remapBriandResult(result, remapped.requestedStandardBriand);
     },
     probeRecordVersion: input.probeRecordVersion,
+    forget: (recordIds, jobIds) => {
+      store.forget(recordIds, jobIds);
+    },
     async zeroize() {
       store.checkpoint();
       store.close();
@@ -443,17 +566,31 @@ export class ConfidentialWorkerRuntime {
   private queueClient?: ConfidentialQueueClient;
   private workerProxyToken?: string;
   private proxyBaseUrl?: string;
+  private braveApiKey?: string;
   private workerKeys?: EphemeralX25519KeyPair;
   private ownerDid?: string;
   private opaqueWorkspaceId?: string;
   private kUserBytes?: Uint8Array;
   private keyId?: string;
+  private currentGrantGen = 0;
+  private currentModules = new Set<string>();
   private isUnattendedWake = false;
   private openDevices = 0;
   private leaseId?: string;
   private leaseExpiresAtMs?: number;
   private checkpointSeq = 0;
   private readonly checkpointSeqByOp = new Map<string, number>();
+  private readonly pendingRpcChunks = new Map<
+    string,
+    {
+      deviceId: string;
+      totalChunks: number;
+      chunks: Array<string | undefined>;
+      received: number;
+      bytes: number;
+      timer: ReturnType<typeof setTimeout>;
+    }
+  >();
 
   private coordinator?: ConfidentialWorkerCoordinator;
   private workspace?: BackgroundWorkspace;
@@ -510,10 +647,7 @@ export class ConfidentialWorkerRuntime {
   }
 
   private emitStatus(state: WorkerStatusState): void {
-    const activeJobs =
-      this.coordinator && this.ownerDid
-        ? this.coordinator.jobs.list(this.ownerDid, { activeOnly: true, limit: 100 }).length
-        : 0;
+    const activeJobs = this.coordinator ? this.coordinator.getRunnableJobCount() : 0;
     this.relayClient?.send({
       type: 'worker_status',
       v: CONFIDENTIAL_CHANNEL_VERSION,
@@ -655,6 +789,8 @@ export class ConfidentialWorkerRuntime {
       case 'relay_ready':
         this.workerProxyToken = msg.workerProxyToken;
         this.proxyBaseUrl = msg.proxyBaseUrl;
+        this.braveApiKey =
+          typeof msg.braveApiKey === 'string' && msg.braveApiKey.trim() ? msg.braveApiKey.trim() : undefined;
         if (!this.queueClient && msg.proxyBaseUrl) {
           this.queueClient = createHttpQueueClient({
             baseUrl: msg.proxyBaseUrl,
@@ -668,6 +804,7 @@ export class ConfidentialWorkerRuntime {
           proxyBaseUrl: msg.proxyBaseUrl,
           maxSpendMicroUsd: msg.maxSpendMicroUsd,
           leaseExpiresAtMs: msg.leaseExpiresAtMs,
+          ...(this.braveApiKey ? { braveApiKey: this.braveApiKey } : {}),
         });
         this.audit('relay_ready');
         this.emitStatus(this.ownerDid ? 'active' : 'attesting');
@@ -820,166 +957,7 @@ export class ConfidentialWorkerRuntime {
       const envelope = (isBrowserSeal ? sealPayload.envelope : opened.payload) as Parameters<
         typeof unsealWorkerCredentials
       >[0];
-      if (this.ownerDid) {
-        try {
-          const expectedInitiatorBinding: ConfidentialChannelBinding = {
-            ...dev.binding,
-            role: dev.binding.peerRole,
-            peerRole: dev.binding.role,
-          };
-          const rawCreds = await unsealWorkerCredentials<
-            Partial<ConfidentialSessionCredentials> & {
-              userKey?: { keyId?: string; kUser?: string };
-              keyLockerOptOut?: boolean;
-            }
-          >(envelope, this.workerKeys!.privateKey, expectedInitiatorBinding);
-          if (rawCreds.ownerDid !== this.ownerDid) {
-            this.audit('join_revoked', { code: 'ALREADY_BOUND' });
-            if (isBrowserSeal) {
-              await this.sendToDevice(dev, 'rpc.response', {
-                requestId,
-                status: 409,
-                body: { code: 'ALREADY_BOUND', error: 'Worker already bound to an account.' },
-              });
-            } else {
-              await this.sendToDevice(dev, 'error', {
-                code: 'ALREADY_BOUND',
-                message: 'Worker already bound to an account.',
-              });
-            }
-            dev.zeroized = true;
-            dev.channel.zeroize();
-            this.devices.delete(deviceId);
-            return;
-          }
-          const candidateKUser = rawCreds.kUser ?? rawCreds.userKey?.kUser ?? '';
-          const candidateKeyId = rawCreds.keyId ?? rawCreds.userKey?.keyId ?? '';
-          const kBytes = decodeBase64Url(candidateKUser);
-          let derivedKeyId = '';
-          try {
-            derivedKeyId = await deriveUserKeyId(kBytes);
-          } finally {
-            kBytes.fill(0);
-          }
-          if (!this.keyId || candidateKeyId !== this.keyId || derivedKeyId !== this.keyId) {
-            this.audit('join_revoked', { code: 'KEY_ID_MISMATCH' });
-            if (isBrowserSeal) {
-              await this.sendToDevice(dev, 'rpc.response', {
-                requestId,
-                status: 403,
-                body: { code: 'KEY_ID_MISMATCH', error: 'Session key does not match bound worker.' },
-              });
-            } else {
-              await this.sendToDevice(dev, 'error', {
-                code: 'KEY_ID_MISMATCH',
-                message: 'Session key does not match bound worker.',
-              });
-            }
-            dev.zeroized = true;
-            dev.channel.zeroize();
-            this.devices.delete(deviceId);
-            return;
-          }
-          if (!this.dwnBackend) {
-            this.audit('join_revoked', { code: 'DWN_UNAVAILABLE' });
-            if (isBrowserSeal) {
-              await this.sendToDevice(dev, 'rpc.response', {
-                requestId,
-                status: 403,
-                body: { code: 'DWN_UNAVAILABLE', error: 'Could not verify session delegate.' },
-              });
-            } else {
-              await this.sendToDevice(dev, 'error', {
-                code: 'DWN_UNAVAILABLE',
-                message: 'Could not verify session delegate.',
-              });
-            }
-            dev.zeroized = true;
-            dev.channel.zeroize();
-            this.devices.delete(deviceId);
-            return;
-          }
-          const delegatedDwnSession = rawCreds.delegatedDwnSession ?? {};
-          const delegateDid =
-            (delegatedDwnSession as { delegatePortableDid?: { uri?: string } }).delegatePortableDid?.uri ?? '';
-          let check: DwnRevocationCheckResult;
-          try {
-            check = await this.dwnBackend.verifyDeviceDelegate({
-              deviceId,
-              ownerDid: this.ownerDid,
-              delegateDid,
-              delegatedDwnSession,
-              allowedProtocols: rawCreds.allowedProtocols ?? [],
-              peerTimeSeconds: rawCreds.peerTimeSeconds ?? Math.floor(this.nowMs() / 1000),
-              ...(requestId ? { requestId } : {}),
-            });
-          } catch {
-            check = { valid: false, reason: 'unreachable' };
-          }
-          if (!check.valid) {
-            const failCode = check.reason === 'unreachable' ? 'DWN_UNAVAILABLE' : 'DEVICE_REVOKED';
-            this.audit('join_revoked', { code: check.reason ?? 'revoked' });
-            if (isBrowserSeal) {
-              await this.sendToDevice(dev, 'rpc.response', {
-                requestId,
-                status: 403,
-                body: { code: failCode, error: 'Could not verify session delegate.' },
-              });
-            } else {
-              await this.sendToDevice(dev, 'error', {
-                code: failCode,
-                message: 'Could not verify session delegate.',
-              });
-            }
-            dev.zeroized = true;
-            dev.channel.zeroize();
-            this.devices.delete(deviceId);
-            return;
-          }
-          dev.verifiedOwner = true;
-          if (delegateDid) dev.delegateDid = delegateDid;
-          this.openDevices = Math.max(this.openDevices, this.verifiedDeviceCount());
-          this.clearIdleTimer();
-          this.emitStatus('active');
-          this.audit('join_accepted');
-          if (isBrowserSeal) {
-            const modules = this.options.getAuthorizedModules
-              ? [...(await this.options.getAuthorizedModules())]
-              : [...(rawCreds.allowedProtocols ?? [])];
-            await this.sendToDevice(dev, 'session.ready', {
-              requestId,
-              ready: true,
-              modules,
-              keyId: this.keyId,
-              workspaceId: this.opaqueWorkspaceId,
-              keyLockerOptOut: Boolean(rawCreds.keyLockerOptOut),
-            });
-          } else {
-            await this.sendToDevice(dev, 'credentials_ready', {
-              ok: true,
-              keyId: this.keyId,
-              workspaceId: this.opaqueWorkspaceId,
-            });
-          }
-          this.rescheduleIdleTimer();
-        } catch (err) {
-          const code = err instanceof ConfidentialSecurityError ? err.code : 'CREDENTIALS_REJECTED';
-          this.audit('handshake_failed', { code });
-          if (isBrowserSeal) {
-            await this.sendToDevice(dev, 'rpc.response', {
-              requestId,
-              status: 403,
-              body: { code, error: 'Could not verify session credentials.' },
-            });
-          } else {
-            await this.sendToDevice(dev, 'error', { code, message: 'Could not verify session credentials.' });
-          }
-          dev.zeroized = true;
-          dev.channel.zeroize();
-          this.devices.delete(deviceId);
-        }
-        return;
-      }
+      const isReseal = Boolean(this.ownerDid);
       try {
         // Match the browser initiator's role/peerRole perspective verified by `@briand/shared/confidential-channel`.
         const expectedInitiatorBinding: ConfidentialChannelBinding = {
@@ -999,7 +977,7 @@ export class ConfidentialWorkerRuntime {
           ownerDid: rawCreds.ownerDid ?? '',
           workspaceId: rawCreds.workspaceId,
           grantGeneration: rawCreds.grantGeneration ?? 1,
-          allowedProtocols: rawCreds.allowedProtocols ?? [],
+          allowedProtocols: resolveRequestedModules(rawCreds.allowedProtocols, rawCreds.delegatedDwnSession),
           delegatedDwnSession: rawCreds.delegatedDwnSession ?? {},
           kUser,
           keyId,
@@ -1007,15 +985,92 @@ export class ConfidentialWorkerRuntime {
           wake: rawCreds.wake,
           pendingCheckpoints: rawCreds.pendingCheckpoints,
         };
-        await this.activateCredentials(credentials, false);
+        const auth = await this.authorizeDeviceSession({
+          mode: isReseal ? 'reseal' : 'initial_bind',
+          dev,
+          ownerDid: credentials.ownerDid,
+          peerTimeSeconds: credentials.peerTimeSeconds,
+          delegatedDwnSession: credentials.delegatedDwnSession,
+          allowedProtocols: credentials.allowedProtocols,
+          grantGeneration: credentials.grantGeneration,
+          keyId: credentials.keyId,
+          kUser: credentials.kUser,
+        });
+        if (!auth.ok) {
+          this.audit(isReseal ? 'join_revoked' : 'handshake_failed', { code: auth.code });
+          if (isBrowserSeal) {
+            await this.sendToDevice(dev, 'rpc.response', {
+              requestId,
+              status: auth.status,
+              body: { code: auth.code, error: auth.message },
+            });
+          } else {
+            await this.sendToDevice(dev, 'error', { code: auth.code, message: auth.message });
+          }
+          dev.zeroized = true;
+          dev.channel.zeroize();
+          this.devices.delete(deviceId);
+          if (!isReseal) {
+            await this.initiateShutdown('fatal_security_error');
+          }
+          return;
+        }
+        if (isReseal) {
+          auth.kUserBytes.fill(0);
+          const hasNewModules = auth.verifiedModules.some(m => !this.currentModules.has(m));
+          let modules = [...(this.currentModules.size ? this.currentModules : auth.verifiedModules)];
+          if (
+            this.dwnBackend?.refreshSession &&
+            (credentials.grantGeneration > this.currentGrantGen || hasNewModules)
+          ) {
+            const refreshed = await this.dwnBackend.refreshSession({
+              ...credentials,
+              allowedProtocols: auth.verifiedModules,
+            });
+            this.currentGrantGen = Math.max(this.currentGrantGen + 1, credentials.grantGeneration);
+            this.currentModules = new Set(refreshed.modules);
+            modules = [...refreshed.modules];
+          }
+          dev.verifiedOwner = true;
+          dev.delegateDid = auth.delegateDid;
+          this.openDevices = Math.max(this.openDevices, this.verifiedDeviceCount());
+          this.clearIdleTimer();
+          this.emitStatus('active');
+          this.audit('join_accepted');
+          if (isBrowserSeal) {
+            await this.sendToDevice(dev, 'session.ready', {
+              requestId,
+              ready: true,
+              modules,
+              keyId: this.keyId,
+              workspaceId: this.opaqueWorkspaceId,
+              keyLockerOptOut: Boolean(rawCreds.keyLockerOptOut),
+            });
+          } else {
+            await this.sendToDevice(dev, 'credentials_ready', {
+              ok: true,
+              keyId: this.keyId,
+              workspaceId: this.opaqueWorkspaceId,
+            });
+          }
+          this.rescheduleIdleTimer();
+          return;
+        }
+        await this.activateCredentials(
+          { ...credentials, allowedProtocols: auth.verifiedModules },
+          false,
+          auth.backend,
+          auth.kUserBytes,
+        );
         dev.verifiedOwner = true;
+        dev.delegateDid = auth.delegateDid;
         this.openDevices = Math.max(this.openDevices, 1);
         this.clearIdleTimer();
         this.emitStatus('active');
         if (isBrowserSeal) {
           const modules = this.options.getAuthorizedModules
             ? [...(await this.options.getAuthorizedModules())]
-            : [...credentials.allowedProtocols];
+            : [...auth.verifiedModules];
           await this.sendToDevice(dev, 'session.ready', {
             requestId,
             ready: true,
@@ -1048,7 +1103,12 @@ export class ConfidentialWorkerRuntime {
         } else {
           await this.sendToDevice(dev, 'error', { code, message: 'Could not verify session credentials.' });
         }
-        await this.initiateShutdown('fatal_security_error');
+        dev.zeroized = true;
+        dev.channel.zeroize();
+        this.devices.delete(deviceId);
+        if (!isReseal) {
+          await this.initiateShutdown('fatal_security_error');
+        }
       }
       return;
     }
@@ -1060,39 +1120,24 @@ export class ConfidentialWorkerRuntime {
         await this.sendToDevice(dev, 'join_rejected', { code: 'WORKER_NOT_READY', ...reqIdField });
         return;
       }
-      const clock = checkClockSanity({
-        guestTimeSeconds: Math.floor(this.nowMs() / 1000),
-        browserTimeSeconds: proof.peerTimeSeconds,
-        imageBuildTimeSeconds: this.options.manifest.payload.imageBuildTimeSeconds,
-        maxSkewSeconds: this.maxClockSkewSeconds,
+      const requestedModules = resolveRequestedModules(proof.allowedProtocols, proof.delegatedDwnSession);
+      const auth = await this.authorizeDeviceSession({
+        mode: 'device_join',
+        dev,
+        ownerDid: proof.ownerDid,
+        peerTimeSeconds: proof.peerTimeSeconds,
+        delegateDid: proof.delegateDid,
+        delegatedDwnSession: proof.delegatedDwnSession ?? {},
+        allowedProtocols: requestedModules,
+        grantGeneration: this.currentGrantGen || 1,
+        keyId: proof.keyId,
+        kUserProof: proof.kUserProof,
       });
-      if (!clock.ok) {
-        this.audit('clock_rejected', { code: clock.code });
-        await this.sendToDevice(dev, 'join_rejected', { code: clock.code, message: clock.userMessage, ...reqIdField });
-        dev.zeroized = true;
-        dev.channel.zeroize();
-        this.devices.delete(deviceId);
-        return;
-      }
-      if (proof.ownerDid !== this.ownerDid) {
-        this.audit('join_revoked', { code: 'WRONG_OWNER' });
-        await this.sendToDevice(dev, 'join_rejected', { code: 'WRONG_OWNER', ...reqIdField });
-        dev.zeroized = true;
-        dev.channel.zeroize();
-        this.devices.delete(deviceId);
-        return;
-      }
-      // Mandatory live DWN revocation check on second-tab / second-device join (fails closed!).
-      let check: DwnRevocationCheckResult;
-      try {
-        check = await this.dwnBackend.verifyDeviceDelegate(proof);
-      } catch {
-        check = { valid: false, reason: 'unreachable' };
-      }
-      if (!check.valid) {
-        this.audit('join_revoked', { code: check.reason ?? 'revoked' });
+      if (!auth.ok) {
+        this.audit(auth.code.includes('CLOCK') ? 'clock_rejected' : 'join_revoked', { code: auth.code });
         await this.sendToDevice(dev, 'join_rejected', {
-          code: check.reason === 'unreachable' ? 'DWN_UNAVAILABLE' : 'DEVICE_REVOKED',
+          code: auth.code,
+          message: auth.message,
           ...reqIdField,
         });
         dev.zeroized = true;
@@ -1100,14 +1145,30 @@ export class ConfidentialWorkerRuntime {
         this.devices.delete(deviceId);
         return;
       }
+      let modules = [...(this.currentModules.size ? this.currentModules : auth.verifiedModules)];
+      const hasNewModules = auth.verifiedModules.some(m => !this.currentModules.has(m));
+      if (hasNewModules && this.dwnBackend.refreshSession && this.kUserBytes && this.keyId) {
+        const refreshed = await this.dwnBackend.refreshSession({
+          ownerDid: this.ownerDid,
+          workspaceId: this.opaqueWorkspaceId,
+          grantGeneration: this.currentGrantGen + 1,
+          allowedProtocols: auth.verifiedModules,
+          delegatedDwnSession: proof.delegatedDwnSession ?? {},
+          kUser: encodeBase64Url(this.kUserBytes),
+          keyId: this.keyId,
+          peerTimeSeconds: proof.peerTimeSeconds,
+        });
+        this.currentGrantGen += 1;
+        this.currentModules = new Set(refreshed.modules);
+        modules = [...refreshed.modules];
+      } else if (this.options.getAuthorizedModules) {
+        modules = [...(await this.options.getAuthorizedModules())];
+      }
       dev.verifiedOwner = true;
-      dev.delegateDid = proof.delegateDid;
+      dev.delegateDid = auth.delegateDid;
       this.openDevices = Math.max(this.openDevices, this.verifiedDeviceCount());
       this.clearIdleTimer();
       this.audit('join_accepted');
-      const modules = this.options.getAuthorizedModules
-        ? [...(await this.options.getAuthorizedModules())]
-        : [...(proof.allowedProtocols ?? [])];
       await this.sendToDevice(dev, 'join_accepted', {
         ok: true,
         keyId: this.keyId,
@@ -1126,30 +1187,87 @@ export class ConfidentialWorkerRuntime {
     }
 
     this.clearIdleTimer();
-    if (opened.type === 'rpc.request') {
-      const rpcReq = opened.payload as EncryptedRpcRequest;
-      let response: EncryptedRpcResponse;
-      if (this.options.onEncryptedRpc) {
-        try {
-          response = await this.options.onEncryptedRpc(rpcReq);
-        } catch (err) {
-          response = {
-            requestId: rpcReq.requestId,
-            status: err instanceof ConfidentialSecurityError ? err.status : 500,
-            body: {
-              error: err instanceof ConfidentialSecurityError ? err.message : 'Internal worker request failed.',
-              code: err instanceof ConfidentialSecurityError ? err.code : 'WORKER_RPC_FAILED',
-            },
-          };
-        }
-      } else {
-        response = {
-          requestId: rpcReq.requestId,
-          status: 404,
-          body: { error: 'Not found.', code: 'RPC_ROUTE_UNAVAILABLE' },
+    if (opened.type === 'session.refresh_grants') {
+      const payload = (opened.payload ?? {}) as {
+        envelope?: Parameters<typeof unsealWorkerCredentials>[0];
+        requestId?: string;
+      };
+      const requestId = typeof payload.requestId === 'string' ? payload.requestId : '';
+      try {
+        const expectedInitiatorBinding: ConfidentialChannelBinding = {
+          ...dev.binding,
+          role: dev.binding.peerRole,
+          peerRole: dev.binding.role,
         };
+        const rawCreds = await unsealWorkerCredentials<
+          Partial<ConfidentialSessionCredentials> & {
+            userKey?: { keyId?: string; kUser?: string };
+            keyLockerOptOut?: boolean;
+          }
+        >(payload.envelope!, this.workerKeys!.privateKey, expectedInitiatorBinding);
+        const credentials: ConfidentialSessionCredentials = {
+          ownerDid: rawCreds.ownerDid ?? '',
+          workspaceId: rawCreds.workspaceId,
+          grantGeneration: rawCreds.grantGeneration ?? this.currentGrantGen + 1,
+          allowedProtocols: resolveRequestedModules(rawCreds.allowedProtocols, rawCreds.delegatedDwnSession),
+          delegatedDwnSession: rawCreds.delegatedDwnSession ?? {},
+          kUser: rawCreds.kUser ?? rawCreds.userKey?.kUser ?? '',
+          keyId: rawCreds.keyId ?? rawCreds.userKey?.keyId ?? '',
+          peerTimeSeconds: rawCreds.peerTimeSeconds ?? Math.floor(this.nowMs() / 1000),
+        };
+        const auth = await this.authorizeDeviceSession({
+          mode: 'refresh_grants',
+          dev,
+          ownerDid: credentials.ownerDid,
+          peerTimeSeconds: credentials.peerTimeSeconds,
+          delegatedDwnSession: credentials.delegatedDwnSession,
+          allowedProtocols: credentials.allowedProtocols,
+          grantGeneration: credentials.grantGeneration,
+          keyId: credentials.keyId,
+          kUser: credentials.kUser,
+        });
+        if (!auth.ok) {
+          this.audit('join_revoked', { code: auth.code });
+          await this.sendToDevice(dev, 'rpc.response', {
+            requestId,
+            status: auth.status,
+            body: { code: auth.code, error: auth.message },
+          });
+          this.rescheduleIdleTimer();
+          return;
+        }
+        auth.kUserBytes.fill(0);
+        const refreshed = this.dwnBackend?.refreshSession
+          ? await this.dwnBackend.refreshSession({ ...credentials, allowedProtocols: auth.verifiedModules })
+          : { modules: auth.verifiedModules };
+        this.currentGrantGen = Math.max(this.currentGrantGen + 1, credentials.grantGeneration);
+        this.currentModules = new Set(refreshed.modules);
+        dev.delegateDid = auth.delegateDid;
+        this.audit('join_accepted');
+        await this.sendToDevice(dev, 'session.ready', {
+          requestId,
+          ready: true,
+          modules: [...refreshed.modules],
+          keyId: this.keyId,
+          workspaceId: this.opaqueWorkspaceId,
+          keyLockerOptOut: Boolean(rawCreds.keyLockerOptOut),
+        });
+      } catch (err) {
+        const code = err instanceof ConfidentialSecurityError ? err.code : 'REFRESH_REJECTED';
+        await this.sendToDevice(dev, 'rpc.response', {
+          requestId,
+          status: 403,
+          body: { code, error: 'Could not refresh session permissions.' },
+        });
       }
-      await this.sendToDevice(dev, 'rpc.response', response);
+      this.rescheduleIdleTimer();
+      return;
+    }
+
+    if (opened.type === 'rpc.request') {
+      await this.dispatchEncryptedRpc(dev, opened.payload as EncryptedRpcRequest);
+    } else if (opened.type === 'rpc.request.chunk') {
+      await this.handleRpcRequestChunk(dev, opened.payload as Record<string, unknown>);
     } else if (opened.type === 'job_submit') {
       const env = opened.payload as EncryptedQueueEnvelope;
       await this.handleEncryptedJobSubmit(dev, env);
@@ -1167,7 +1285,330 @@ export class ConfidentialWorkerRuntime {
     this.rescheduleIdleTimer();
   }
 
-  private async activateCredentials(credentials: ConfidentialSessionCredentials, unattended: boolean): Promise<void> {
+  private async authorizeDeviceSession(input: {
+    mode: 'initial_bind' | 'reseal' | 'device_join' | 'refresh_grants';
+    dev: ActiveDeviceSession;
+    ownerDid: string;
+    peerTimeSeconds: number;
+    delegateDid?: string;
+    delegatedDwnSession: Record<string, unknown>;
+    allowedProtocols: string[];
+    grantGeneration: number;
+    keyId: string;
+    kUser?: string;
+    kUserProof?: string;
+  }): Promise<
+    | {
+        ok: true;
+        delegateDid: string;
+        kUserBytes: Uint8Array;
+        keyId: string;
+        verifiedModules: string[];
+        backend: ConfidentialDwnBackend;
+      }
+    | { ok: false; status: number; code: string; message: string }
+  > {
+    const clock = checkClockSanity({
+      guestTimeSeconds: Math.floor(this.nowMs() / 1000),
+      browserTimeSeconds: input.peerTimeSeconds,
+      imageBuildTimeSeconds: this.options.manifest.payload.imageBuildTimeSeconds,
+      maxSkewSeconds: this.maxClockSkewSeconds,
+    });
+    if (!clock.ok) {
+      return { ok: false, status: 403, code: clock.code, message: clock.userMessage };
+    }
+    if (!input.ownerDid?.startsWith('did:')) {
+      return { ok: false, status: 403, code: 'INVALID_OWNER', message: 'Invalid ownerDid.' };
+    }
+    if (this.ownerDid && input.ownerDid !== this.ownerDid) {
+      return input.mode === 'reseal'
+        ? { ok: false, status: 409, code: 'ALREADY_BOUND', message: 'Worker already bound to an account.' }
+        : { ok: false, status: 403, code: 'WRONG_OWNER', message: 'Session belongs to a different account.' };
+    }
+    const extractedDelegateDid = extractDelegateDidFromSession(input.delegatedDwnSession);
+    if (!extractedDelegateDid) {
+      return {
+        ok: false,
+        status: 403,
+        code: 'INVALID_DELEGATE',
+        message: 'Delegated DWN session missing delegatePortableDid.',
+      };
+    }
+    if (input.delegateDid && input.delegateDid !== extractedDelegateDid) {
+      return { ok: false, status: 403, code: 'DELEGATE_MISMATCH', message: 'Delegate DID does not match session.' };
+    }
+
+    let kUserBytes: Uint8Array;
+    let resolvedKeyId: string;
+    if (input.mode === 'device_join') {
+      if (!this.kUserBytes || !this.keyId || input.keyId !== this.keyId) {
+        return { ok: false, status: 403, code: 'KEY_ID_MISMATCH', message: 'Session key does not match bound worker.' };
+      }
+      const validProof = await verifyDeviceJoinKUserProof(
+        this.kUserBytes,
+        {
+          sessionId: this.sessionId,
+          deviceId: input.dev.deviceId,
+          challengeB: input.dev.binding.challengeB,
+          pkB: input.dev.binding.pkB,
+          pkW: input.dev.binding.pkW,
+          delegateDid: extractedDelegateDid,
+        },
+        input.kUserProof ?? '',
+      );
+      if (!validProof) {
+        return { ok: false, status: 403, code: 'INVALID_JOIN_PROOF', message: 'Device join K_user proof rejected.' };
+      }
+      kUserBytes = this.kUserBytes;
+      resolvedKeyId = this.keyId;
+    } else {
+      try {
+        kUserBytes = decodeBase64Url(input.kUser ?? '');
+      } catch {
+        return { ok: false, status: 403, code: 'INVALID_KEY', message: 'Invalid workspace key encoding.' };
+      }
+      if (kUserBytes.byteLength !== 32) {
+        kUserBytes.fill(0);
+        return { ok: false, status: 403, code: 'INVALID_KEY', message: 'Workspace key must be 32 bytes.' };
+      }
+      resolvedKeyId = await deriveUserKeyId(kUserBytes);
+      if (input.keyId !== resolvedKeyId || (this.keyId && resolvedKeyId !== this.keyId)) {
+        kUserBytes.fill(0);
+        return { ok: false, status: 403, code: 'KEY_ID_MISMATCH', message: 'Session key does not match bound worker.' };
+      }
+    }
+
+    const requestedModules = resolveRequestedModules(input.allowedProtocols, input.delegatedDwnSession);
+    if (!requestedModules.includes(BRIAND_PRIVATE_PROTOCOL_URI)) {
+      if (input.mode !== 'device_join') kUserBytes.fill(0);
+      return {
+        ok: false,
+        status: 403,
+        code: 'PRIVATE_VAULT_SCOPE_REQUIRED',
+        message: 'Delegate must authorize briand-private/v1.',
+      };
+    }
+
+    const backend =
+      this.dwnBackend ??
+      this.options.dwnBackend ??
+      (this.options.acquireEnboxHandle
+        ? createRamBackgroundDwnBackend({
+            ownerDid: input.ownerDid,
+            workDir: this.options.workDir,
+            acquire: this.options.acquireEnboxHandle,
+            verifyDeviceDelegate: async () => ({ valid: false, reason: 'unreachable' }),
+            probeRecordVersion: async () => ({ status: 'unreachable' }),
+          })
+        : undefined);
+    if (!backend) {
+      if (input.mode !== 'device_join') kUserBytes.fill(0);
+      return {
+        ok: false,
+        status: 500,
+        code: 'DWN_BACKEND_MISSING',
+        message: 'No confidential DWN backend configured.',
+      };
+    }
+
+    let check: DwnRevocationCheckResult;
+    try {
+      check = await backend.verifyDeviceDelegate({
+        deviceId: input.dev.deviceId,
+        ownerDid: input.ownerDid,
+        delegateDid: extractedDelegateDid,
+        delegatedDwnSession: input.delegatedDwnSession,
+        allowedProtocols: requestedModules,
+        peerTimeSeconds: input.peerTimeSeconds,
+        keyId: resolvedKeyId,
+        kUserProof: '',
+      });
+    } catch {
+      check = { valid: false, reason: 'unreachable' };
+    }
+    if (!check.valid) {
+      if (input.mode !== 'device_join') kUserBytes.fill(0);
+      const code =
+        check.reason === 'unreachable'
+          ? 'DWN_UNAVAILABLE'
+          : check.reason === 'missing_private_scope'
+            ? 'PRIVATE_VAULT_SCOPE_REQUIRED'
+            : check.reason === 'wrong_owner'
+              ? 'WRONG_OWNER'
+              : 'DEVICE_REVOKED';
+      return { ok: false, status: 403, code, message: 'Could not verify session delegate.' };
+    }
+    const verifiedModules = check.modules?.length ? [...new Set(check.modules)] : requestedModules;
+    if (!verifiedModules.includes(BRIAND_PRIVATE_PROTOCOL_URI)) {
+      if (input.mode !== 'device_join') kUserBytes.fill(0);
+      return {
+        ok: false,
+        status: 403,
+        code: 'PRIVATE_VAULT_SCOPE_REQUIRED',
+        message: 'Delegate must authorize briand-private/v1.',
+      };
+    }
+    return {
+      ok: true,
+      delegateDid: extractedDelegateDid,
+      kUserBytes,
+      keyId: resolvedKeyId,
+      verifiedModules,
+      backend,
+    };
+  }
+
+  private async dispatchEncryptedRpc(dev: ActiveDeviceSession, rpcReq: EncryptedRpcRequest): Promise<void> {
+    let response: EncryptedRpcResponse;
+    if (this.options.onEncryptedRpc) {
+      try {
+        response = await this.options.onEncryptedRpc(rpcReq);
+      } catch (err) {
+        response = {
+          requestId: rpcReq.requestId,
+          status: err instanceof ConfidentialSecurityError ? err.status : 500,
+          body: {
+            error: err instanceof ConfidentialSecurityError ? err.message : 'Internal worker request failed.',
+            code: err instanceof ConfidentialSecurityError ? err.code : 'WORKER_RPC_FAILED',
+          },
+        };
+      }
+    } else {
+      response = {
+        requestId: rpcReq.requestId,
+        status: 404,
+        body: { error: 'Not found.', code: 'RPC_ROUTE_UNAVAILABLE' },
+      };
+    }
+    await this.sendRpcResponse(dev, response);
+  }
+
+  private async sendRpcResponse(dev: ActiveDeviceSession, response: EncryptedRpcResponse): Promise<void> {
+    const serialized = JSON.stringify(response);
+    if (Buffer.byteLength(serialized, 'utf8') <= RPC_CHUNK_PLAINTEXT_BYTES) {
+      await this.sendToDevice(dev, 'rpc.response', response);
+      return;
+    }
+    const chunks = splitUtf8Chunks(serialized, RPC_CHUNK_PLAINTEXT_BYTES);
+    for (let i = 0; i < chunks.length; i += 1) {
+      await this.sendToDevice(dev, 'rpc.response.chunk', {
+        requestId: response.requestId,
+        chunkIndex: i,
+        totalChunks: chunks.length,
+        data: chunks[i],
+      });
+    }
+  }
+
+  private async handleRpcRequestChunk(dev: ActiveDeviceSession, payload: Record<string, unknown>): Promise<void> {
+    const requestId = typeof payload?.requestId === 'string' ? payload.requestId : '';
+    const chunkIndex = payload?.chunkIndex;
+    const totalChunks = payload?.totalChunks;
+    const data = payload?.data;
+    if (
+      !requestId ||
+      requestId.length > 160 ||
+      typeof chunkIndex !== 'number' ||
+      !Number.isInteger(chunkIndex) ||
+      typeof totalChunks !== 'number' ||
+      !Number.isInteger(totalChunks) ||
+      totalChunks < 1 ||
+      chunkIndex < 0 ||
+      chunkIndex >= totalChunks ||
+      typeof data !== 'string'
+    ) {
+      await this.sendToDevice(dev, 'rpc.response', {
+        requestId,
+        status: 400,
+        body: { code: 'INVALID_RPC_CHUNK', error: 'Invalid chunked RPC request frame.' },
+      });
+      return;
+    }
+    const key = `${dev.deviceId}\0${requestId}`;
+    let entry = this.pendingRpcChunks.get(key);
+    const dataBytes = Buffer.byteLength(data, 'utf8');
+    if (!entry) {
+      if (this.pendingRpcChunks.size >= MAX_PENDING_RPC_CHUNKS) {
+        await this.sendToDevice(dev, 'rpc.response', {
+          requestId,
+          status: 429,
+          body: { code: 'TOO_MANY_RPC_CHUNKS', error: 'Too many pending chunked requests.' },
+        });
+        return;
+      }
+      if (dataBytes > MAX_RPC_REASSEMBLED_BYTES) {
+        await this.sendToDevice(dev, 'rpc.response', {
+          requestId,
+          status: 413,
+          body: { code: 'RPC_TOO_LARGE', error: 'Chunked RPC request exceeded maximum size.' },
+        });
+        return;
+      }
+      const timer = setTimeout(() => {
+        this.pendingRpcChunks.delete(key);
+      }, RPC_CHUNK_TIMEOUT_MS);
+      timer.unref?.();
+      entry = {
+        deviceId: dev.deviceId,
+        totalChunks,
+        chunks: new Array<string | undefined>(totalChunks),
+        received: 0,
+        bytes: 0,
+        timer,
+      };
+      this.pendingRpcChunks.set(key, entry);
+    }
+    if (
+      entry.deviceId !== dev.deviceId ||
+      entry.totalChunks !== totalChunks ||
+      entry.chunks[chunkIndex] !== undefined
+    ) {
+      clearTimeout(entry.timer);
+      this.pendingRpcChunks.delete(key);
+      await this.sendToDevice(dev, 'rpc.response', {
+        requestId,
+        status: 400,
+        body: { code: 'INVALID_RPC_CHUNK', error: 'Inconsistent chunked RPC request frame.' },
+      });
+      return;
+    }
+    if (entry.bytes + dataBytes > MAX_RPC_REASSEMBLED_BYTES) {
+      clearTimeout(entry.timer);
+      this.pendingRpcChunks.delete(key);
+      await this.sendToDevice(dev, 'rpc.response', {
+        requestId,
+        status: 413,
+        body: { code: 'RPC_TOO_LARGE', error: 'Chunked RPC request exceeded maximum size.' },
+      });
+      return;
+    }
+    entry.chunks[chunkIndex] = data;
+    entry.received += 1;
+    entry.bytes += dataBytes;
+    if (entry.received < entry.totalChunks) return;
+
+    clearTimeout(entry.timer);
+    this.pendingRpcChunks.delete(key);
+    let rpcReq: EncryptedRpcRequest;
+    try {
+      rpcReq = JSON.parse(entry.chunks.join('')) as EncryptedRpcRequest;
+    } catch {
+      await this.sendToDevice(dev, 'rpc.response', {
+        requestId,
+        status: 400,
+        body: { code: 'INVALID_RPC_JSON', error: 'Reassembled RPC request was not valid JSON.' },
+      });
+      return;
+    }
+    await this.dispatchEncryptedRpc(dev, rpcReq);
+  }
+
+  private async activateCredentials(
+    credentials: ConfidentialSessionCredentials,
+    unattended: boolean,
+    preverifiedBackend?: ConfidentialDwnBackend,
+    preverifiedKUserBytes?: Uint8Array,
+  ): Promise<void> {
     if (!credentials.ownerDid?.startsWith('did:')) {
       throw new ConfidentialSecurityError('Invalid ownerDid in unsealed credentials.', 'INVALID_OWNER', 403);
     }
@@ -1182,7 +1623,7 @@ export class ConfidentialWorkerRuntime {
       throw new ConfidentialSecurityError(clock.userMessage, clock.code, 403);
     }
 
-    const kUser = decodeBase64Url(credentials.kUser);
+    const kUser = preverifiedKUserBytes ?? decodeBase64Url(credentials.kUser);
     const derivedKeyId = await deriveUserKeyId(kUser);
     if (credentials.keyId !== derivedKeyId) {
       kUser.fill(0);
@@ -1197,9 +1638,13 @@ export class ConfidentialWorkerRuntime {
         : `ws_${sha256Hex(new TextEncoder().encode(`briand-private-workspace-v1:${credentials.ownerDid}`)).slice(0, 32)}`;
     this.kUserBytes = kUser;
     this.keyId = derivedKeyId;
+    this.currentGrantGen = credentials.grantGeneration;
+    this.currentModules = new Set(credentials.allowedProtocols);
     this.isUnattendedWake = unattended;
 
-    if (this.options.dwnBackend) {
+    if (preverifiedBackend) {
+      this.dwnBackend = preverifiedBackend;
+    } else if (this.options.dwnBackend) {
       this.dwnBackend = this.options.dwnBackend;
     } else if (this.options.acquireEnboxHandle) {
       this.dwnBackend = createRamBackgroundDwnBackend({
@@ -1220,6 +1665,9 @@ export class ConfidentialWorkerRuntime {
       executeDwn: (op, assertActive) => this.dwnBackend!.execute(op, assertActive),
       onBeforeDwnWrite: state => this.persistEncryptedCheckpoint(state),
       onDwnWriteConfirmed: (operationId, jobId) => this.clearCheckpoint(operationId, jobId),
+      onForgetSources: (recordIds, jobIds) => {
+        this.dwnBackend?.forget?.(recordIds, jobIds);
+      },
       onJobDiagnostic: diag => {
         this.audit('job_failed', { code: diag.code });
       },
@@ -1230,6 +1678,7 @@ export class ConfidentialWorkerRuntime {
       inference: this.options.inferenceProvider ?? adaptTinfoilInference(this.options.inference),
       ...(this.options.attachmentAnalyzer ? { attachmentAnalyzer: this.options.attachmentAnalyzer } : {}),
       ...(this.options.safety ? { safety: this.options.safety } : {}),
+      ...(this.options.semanticIndex ? { semanticIndex: this.options.semanticIndex } : {}),
       webFetchTool,
       searchTools: this.options.searchTools,
       dataSources: this.appDataSources,
@@ -1238,10 +1687,20 @@ export class ConfidentialWorkerRuntime {
     this.unsubscribeJobChanges?.();
     this.unsubscribeJobChanges = this.coordinator.jobs.changes.add((owner, id) => {
       if (this.shuttingDown || owner !== this.ownerDid) return;
+      this.rescheduleIdleTimer();
       if (id && this.coordinator) {
         try {
           const job = this.coordinator.jobs.get(owner, id);
-          void this.emitEncryptedEvent('jobs', { jobs: [job] });
+          const payload = { topic: 'jobs', detail: { jobs: [job] } };
+          if (Buffer.byteLength(JSON.stringify(payload), 'utf8') > MAX_EVENT_SUMMARY_BYTES) {
+            const targets = [...this.devices.values()].filter(dev => dev.verifiedOwner && !dev.zeroized);
+            const summary = { topic: 'jobs', jobId: id, status: job.status, stage: job.stage, truncated: true };
+            for (const dev of targets) {
+              void this.sendToDevice(dev, 'event', summary).catch(() => {});
+            }
+          } else {
+            void this.emitEncryptedEvent('jobs', { jobs: [job] });
+          }
           return;
         } catch {
           /* fall back to bare topic */
@@ -1324,11 +1783,33 @@ export class ConfidentialWorkerRuntime {
       },
       state,
     );
-    await this.queueClient?.putCheckpoint({
-      jobId: state.jobId,
-      checkpointSeq: seq,
-      envelope,
-    });
+    if (this.queueClient) {
+      let res: { ok: boolean } | undefined;
+      try {
+        res = await this.queueClient.putCheckpoint({
+          jobId: state.jobId,
+          checkpointSeq: seq,
+          envelope,
+        });
+      } catch {
+        this.pendingCheckpoints.delete(state.operationId);
+        this.checkpointSeqByOp.delete(state.operationId);
+        throw new ConfidentialSecurityError(
+          'Could not persist encrypted write checkpoint.',
+          'CHECKPOINT_PERSIST_FAILED',
+          503,
+        );
+      }
+      if (!res?.ok) {
+        this.pendingCheckpoints.delete(state.operationId);
+        this.checkpointSeqByOp.delete(state.operationId);
+        throw new ConfidentialSecurityError(
+          'Could not persist encrypted write checkpoint.',
+          'CHECKPOINT_PERSIST_FAILED',
+          503,
+        );
+      }
+    }
     this.audit('checkpoint_saved');
   }
 
@@ -1657,6 +2138,10 @@ export class ConfidentialWorkerRuntime {
       dev.channel.zeroize();
     }
     this.devices.clear();
+    for (const pending of this.pendingRpcChunks.values()) {
+      clearTimeout(pending.timer);
+    }
+    this.pendingRpcChunks.clear();
     this.pendingCheckpoints.clear();
     this.checkpointSeqByOp.clear();
 
@@ -1685,7 +2170,10 @@ export class ConfidentialWorkerRuntime {
     this.keyId = undefined;
     this.workerProxyToken = undefined;
     this.proxyBaseUrl = undefined;
+    this.braveApiKey = undefined;
     this.workerKeys = undefined;
+    this.currentModules.clear();
+    this.currentGrantGen = 0;
     this.relayClient?.close(reason);
 
     await rm(this.options.workDir, { recursive: true, force: true }).catch(() => {});

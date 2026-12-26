@@ -60,6 +60,7 @@ const RELAY_ALLOWED_KEYS: Record<RelayToWorkerMessage['type'], ReadonlySet<strin
     'proxyBaseUrl',
     'maxSpendMicroUsd',
     'leaseExpiresAtMs',
+    'braveApiKey',
   ]),
   browser_hello: new Set(['type', 'v', 'sessionId', 'deviceId', 'challengeB', 'pkB', 'clientTimeMs']),
   browser_join: new Set(['type', 'v', 'sessionId', 'deviceId', 'challengeB', 'pkB', 'clientTimeMs']),

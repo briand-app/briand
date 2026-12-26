@@ -1,6 +1,8 @@
-import { randomBytes } from 'node:crypto';
+import { createHash, randomBytes } from 'node:crypto';
+import { Cid } from '@enbox/dwn-sdk-js';
 import type { BackgroundDataOperation, BackgroundDataResult } from '@briand/shared/background-data';
 import { getBackgroundDataOperationMeta } from '@briand/shared/background-data';
+import { canonicalJson } from '@briand/shared/record-schema';
 import { BackgroundJobLedger } from './background-jobs.js';
 import { BackgroundJobRunner, type JobDiagnosticEvent } from './background-job-runner.js';
 import type { CheckpointOutboxState } from './confidential-contracts.js';
@@ -15,6 +17,8 @@ export interface ConfidentialCoordinatorOptions {
   onBeforeDwnWrite?: (checkpoint: CheckpointOutboxState) => Promise<void>;
   /** Clears `checkpoint_ct` after the DWN confirms the write. */
   onDwnWriteConfirmed?: (operationId: string, jobId: string) => Promise<void>;
+  /** Propagates forgotten record/job IDs to `BackgroundDwnStore.forget`. */
+  onForgetSources?: (recordIds: readonly string[], jobIds: readonly string[]) => Promise<void> | void;
   /** Optional non-sensitive diagnostic hook (codes/stages/status only). */
   onJobDiagnostic?: (event: JobDiagnosticEvent) => void;
   /** Optional ephemeral key for in-RAM job ledger sealing (destroyed on zeroize). */
@@ -102,6 +106,11 @@ export class ConfidentialWorkerCoordinator {
       const recordId = 'recordId' in request && typeof request.recordId === 'string' ? request.recordId : '';
       const expectedCid =
         'expectedDataCid' in request && typeof request.expectedDataCid === 'string' ? request.expectedDataCid : null;
+      const digest = createHash('sha256').update(canonicalJson(request)).digest('hex');
+      const targetDataCid =
+        meta.kind === 'write' && 'data' in request && request.data !== undefined
+          ? await Cid.computeDagPbCidFromBytes(Buffer.from(JSON.stringify(request.data)))
+          : '';
       await this.options.onBeforeDwnWrite({
         operationId,
         jobId,
@@ -110,8 +119,8 @@ export class ConfidentialWorkerCoordinator {
         path: pathVal,
         recordId,
         expectedDataCid: expectedCid,
-        targetDataCid: '',
-        digest: '',
+        targetDataCid,
+        digest,
         createdAt: new Date().toISOString(),
       });
     }
@@ -140,13 +149,39 @@ export class ConfidentialWorkerCoordinator {
     return { ok: true };
   }
 
-  async purgeOwner(ownerDid: string): Promise<{ ok: true }> {
+  async purgeOwner(
+    ownerDid: string,
+    input?: { recordIds?: readonly string[]; conversationIds?: readonly string[] },
+  ): Promise<{ ok: true; forgottenCount: number; forgottenJobIds: string[] }> {
     this.assertOwner(ownerDid);
-    return { ok: true };
+    const cleanRecordIds = [...new Set((input?.recordIds ?? []).filter(Boolean))];
+    const cleanConvIds = [...new Set((input?.conversationIds ?? []).filter(Boolean))];
+    if (cleanRecordIds.length > 0 || cleanConvIds.length > 0) {
+      const jobIds = this.jobs.forgetSources(ownerDid, [...cleanRecordIds, ...cleanConvIds]);
+      for (const id of jobIds) {
+        this.jobRunner.cancel(ownerDid, id);
+      }
+      await this.options.onForgetSources?.(cleanRecordIds, jobIds);
+      return { ok: true, forgottenCount: jobIds.length, forgottenJobIds: jobIds };
+    }
+    const allJobIds = this.jobs.list(ownerDid, { limit: 10_000 }).map(job => job.id);
+    const forgottenJobIds = allJobIds.length ? this.jobs.forgetSources(ownerDid, allJobIds) : [];
+    for (const id of allJobIds) {
+      this.jobRunner.cancel(ownerDid, id);
+    }
+    const combinedIds = [...new Set([...allJobIds, ...forgottenJobIds])];
+    await this.options.onForgetSources?.([], combinedIds);
+    return { ok: true, forgottenCount: combinedIds.length, forgottenJobIds: combinedIds };
+  }
+
+  getRunnableJobCount(): number {
+    return this.jobs
+      .list(this.ownerDid, { activeOnly: true, limit: 1_000 })
+      .filter(job => job.status === 'queued' || job.status === 'running').length;
   }
 
   hasActiveJobs(): boolean {
-    return this.jobs.list(this.ownerDid, { activeOnly: true, limit: 1 }).length > 0;
+    return this.getRunnableJobCount() > 0;
   }
 
   async close(): Promise<void> {

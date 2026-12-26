@@ -94,6 +94,8 @@ export interface DeviceJoinProof {
   delegatedDwnSession: Record<string, unknown>;
   allowedProtocols: string[];
   peerTimeSeconds: number;
+  keyId: string;
+  kUserProof: string;
   requestId?: string;
 }
 
@@ -237,6 +239,7 @@ export type RelayToWorkerMessage =
       proxyBaseUrl: string;
       maxSpendMicroUsd: number;
       leaseExpiresAtMs: number;
+      braveApiKey?: string;
     }
   | {
       type: 'browser_hello' | 'browser_join';

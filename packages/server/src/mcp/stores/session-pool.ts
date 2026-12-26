@@ -1,4 +1,4 @@
-import { randomBytes } from 'node:crypto';
+import { createHash, randomBytes } from 'node:crypto';
 import { mkdtemp, rm } from 'node:fs/promises';
 import { tmpdir } from 'node:os';
 import { join } from 'node:path';
@@ -423,7 +423,23 @@ export class DelegatedDwnSessionPool {
     }
 
     const backgroundWrites = input.backgroundWrites ?? Boolean(this.options.backgroundWrites);
-    const cacheKey = `${input.ownerDid}\0${input.contextId}\0${input.grantGeneration}\0${backgroundWrites ? 'rw' : 'ro'}`;
+    const delegateUri = delegatePortableDid.uri ?? '';
+    const grantsFingerprint = createHash('sha256')
+      .update(
+        JSON.stringify(
+          delegateGrants
+            .map(grant => {
+              const g = grant as { recordId?: unknown; descriptor?: unknown };
+              return {
+                recordId: typeof g?.recordId === 'string' ? g.recordId : '',
+                descriptor: g?.descriptor ?? null,
+              };
+            })
+            .sort((a, b) => a.recordId.localeCompare(b.recordId)),
+        ),
+      )
+      .digest('hex');
+    const cacheKey = `${input.ownerDid}\0${input.contextId}\0${input.grantGeneration}\0${backgroundWrites ? 'rw' : 'ro'}\0${delegateUri}\0${grantsFingerprint}`;
 
     for (let attempt = 0; attempt < 3; attempt += 1) {
       const existing = this.slots.get(cacheKey);
