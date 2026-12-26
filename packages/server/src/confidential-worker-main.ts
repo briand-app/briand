@@ -238,7 +238,9 @@ export class LazyTinfoilSuite {
   }
 }
 
-function createLoopbackAuth(getOwnerDid: () => string | undefined): InferenceAuth {
+export function createLoopbackAuth(
+  getOwnerDid: () => string | undefined,
+): Pick<InferenceAuth, 'account' | 'principal' | 'requireManagement'> {
   const requireOwner = async () => {
     const owner = getOwnerDid();
     if (!owner) {
@@ -248,8 +250,9 @@ function createLoopbackAuth(getOwnerDid: () => string | undefined): InferenceAut
   };
   return {
     account: () => getOwnerDid(),
+    principal: () => getOwnerDid(),
     requireManagement: requireOwner,
-  } as unknown as InferenceAuth;
+  };
 }
 
 function logAudit(event: AuditEvent): void {
@@ -439,7 +442,8 @@ export async function runConfidentialWorkerMain(): Promise<void> {
     app.use(
       '/api/background',
       createBackgroundRouter({
-        auth: createLoopbackAuth(() => runtime.getOwnerDid()),
+        // `background-routes.ts` invokes only `account`, `principal`, and `requireManagement`.
+        auth: createLoopbackAuth(() => runtime.getOwnerDid()) as InferenceAuth,
         workspace,
         changes,
       }),

@@ -48,7 +48,13 @@ import {
   type SignedReleaseManifest,
   type WorkerToRelayMessage,
 } from './confidential-contracts.js';
-import { buildTinfoilTransportOptions } from './confidential-worker-main.js';
+import express from 'express';
+import { createBackgroundRouter } from './background-routes.js';
+import type { CloudCoordinator } from './cloud-coordinator.js';
+import type { InferenceAuth } from './inference-auth.js';
+import { buildTinfoilTransportOptions, createLoopbackAuth } from './confidential-worker-main.js';
+import { ConfidentialWorkerCoordinator } from './confidential-worker-coordinator.js';
+import { BackgroundWorkspace } from './workspace/index.js';
 import { normalizeProxyUrl, resolveApprovedProxyPath } from './inference/tinfoil-config.js';
 import { assertOpaqueRelayUrl, ConfidentialRelayClient, type WebSocketLike } from './confidential-relay-client.js';
 import {
@@ -1380,6 +1386,96 @@ describe('ConfidentialWorkerRuntime (v:1 relay wire contract, revocation, crash 
       for (const sock of openSockets) sock.destroy();
       await new Promise<void>(resolve => server.close(() => resolve()));
       await rm(dir, { recursive: true, force: true });
+    }
+  });
+
+  it('serves GET and POST /api/background/jobs through createLoopbackAuth + createBackgroundRouter', async () => {
+    const ownerDid = 'did:dht:loopback0001';
+    const coordinator = new ConfidentialWorkerCoordinator({
+      ownerDid,
+      pollMs: 500,
+      executeDwn: async op => {
+        if (op.operation === 'status') {
+          return { ready: true, modules: ['https://briand.app/modules/briand-private/v1'] };
+        }
+        return { records: [] };
+      },
+    });
+    const workspace = new BackgroundWorkspace(coordinator as unknown as CloudCoordinator, {
+      inference: {
+        model: 'tinfoil/test-model',
+        guarded: true,
+        async run() {
+          return {
+            content: 'ok',
+            reasoningDetails: [],
+            usage: { promptTokens: 1, completionTokens: 1, totalTokens: 2 },
+            model: 'tinfoil/test-model',
+            durationMs: 1,
+            generationIds: [],
+            finishReason: 'stop',
+            toolRuns: [],
+          };
+        },
+        async generate() {
+          return {
+            content: 'ok',
+            reasoningDetails: [],
+            usage: { promptTokens: 1, completionTokens: 1, totalTokens: 2 },
+            model: 'tinfoil/test-model',
+            finishReason: 'stop',
+          };
+        },
+      },
+    });
+
+    const app = express();
+    app.use(express.json());
+    const auth = createLoopbackAuth(() => ownerDid);
+    app.use('/api/background', createBackgroundRouter({ auth: auth as InferenceAuth, workspace }));
+    const srv = app.listen(0, '127.0.0.1');
+    await new Promise<void>(resolve => srv.once('listening', resolve));
+    const addr = srv.address();
+    assert.ok(addr && typeof addr !== 'string');
+    const base = `http://127.0.0.1:${addr.port}`;
+
+    try {
+      const getEmpty = await fetch(`${base}/api/background/jobs`);
+      assert.equal(getEmpty.status, 200);
+      const emptyJson = (await getEmpty.json()) as { jobs: unknown[]; inferenceReady: boolean };
+      assert.deepEqual(emptyJson.jobs, []);
+      assert.equal(emptyJson.inferenceReady, true);
+
+      const unauth = createLoopbackAuth(() => undefined);
+      assert.equal(unauth.account({} as express.Request), undefined);
+      assert.equal(unauth.principal({} as express.Request), undefined);
+      await assert.rejects(() => unauth.requireManagement({} as express.Request));
+
+      const postRes = await fetch(`${base}/api/background/jobs`, {
+        method: 'POST',
+        headers: { 'Content-Type': 'application/json' },
+        body: JSON.stringify({
+          kind: 'assistant.turn',
+          requestId: 'req-loopback-001',
+          input: {
+            text: 'Say hi',
+            conversationKey: 'conv_loopback_0001',
+          },
+        }),
+      });
+      assert.equal(postRes.status, 202);
+      const posted = (await postRes.json()) as { job: { id: string; origin?: { channel: string; actorId: string } } };
+      assert.equal(posted.job.origin?.channel, 'site');
+      assert.equal(posted.job.origin?.actorId, ownerDid);
+
+      const getAfter = await fetch(`${base}/api/background/jobs`);
+      assert.equal(getAfter.status, 200);
+      const afterJson = (await getAfter.json()) as { jobs: Array<{ id: string }> };
+      assert.equal(afterJson.jobs.length, 1);
+      assert.equal(afterJson.jobs[0]?.id, posted.job.id);
+    } finally {
+      await new Promise<void>(resolve => srv.close(() => resolve()));
+      await coordinator.close();
     }
   });
 });
