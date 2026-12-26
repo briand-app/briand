@@ -3,9 +3,12 @@ import { createServer, type Server as HttpServer } from 'node:http';
 import { join } from 'node:path';
 import type { BackgroundDataOperation } from '@briand/shared/background-data';
 import { BRIAND_PRIVATE_PROTOCOL_URI } from '@briand/shared/briand-private-protocol';
+import { BRIAND_PROTOCOL_URI } from '@briand/shared/briand-protocol';
 import { BACKGROUND_CONTEXT_ID } from '@briand/shared/workspace-protocol';
+import { DwnInterface } from '@enbox/agent';
 import express, { type NextFunction, type Request, type Response } from 'express';
 import { createBackgroundRouter } from './background-routes.js';
+import type { InferenceAuth } from './inference-auth.js';
 import { ChangeFeed } from './change-feed.js';
 import { TurnError } from './http-error.js';
 import {
@@ -29,20 +32,16 @@ import {
   type EncryptedRpcRequest,
   type EncryptedRpcResponse,
 } from './confidential-worker-runtime.js';
-import { TinfoilEhbpImageGenerator } from './image-generation.js';
-import type { InferenceAuth } from './inference-auth.js';
 import {
   DEFAULT_TINFOIL_MODELS,
   TinfoilEhbpProvider,
   TinfoilEhbpTransport,
   type InferenceProvider,
 } from './inference/index.js';
-import { DelegatedDwnSessionPool } from './mcp/stores/index.js';
+import { DelegatedDwnSessionPool, hasCurrentModuleGrants } from './mcp/stores/index.js';
 import { TinfoilEhbpAttachmentAnalyzer } from './media-analysis.js';
-import { TinfoilEhbpEmbeddingProvider } from './memory-embeddings.js';
+import { MemorySemanticIndex, TinfoilEhbpEmbeddingProvider } from './memory-embeddings.js';
 import { TinfoilEhbpSafetyClassifier } from './safety-classifier.js';
-import { TinfoilEhbpSpeechSynthesizer } from './speech-synthesis.js';
-import { TinfoilEhbpSpeechTranscriber } from './speech-transcription.js';
 import type { SealedDelegatedSessionPayload } from './wallet-oauth/workload-sealer.js';
 
 const DEFAULT_INSTANCE_METADATA_PATH = '/run/briand-instance.json';
@@ -148,9 +147,6 @@ export class LazyTinfoilSuite {
     safety: TinfoilEhbpSafetyClassifier;
     embeddings: TinfoilEhbpEmbeddingProvider;
     media: TinfoilEhbpAttachmentAnalyzer;
-    stt: TinfoilEhbpSpeechTranscriber;
-    tts: TinfoilEhbpSpeechSynthesizer;
-    images: TinfoilEhbpImageGenerator;
   }>;
 
   constructor(private readonly sessionId: string) {}
@@ -158,11 +154,6 @@ export class LazyTinfoilSuite {
   setRelayGrant(workerProxyToken: string, proxyBaseUrl: string): void {
     this.token = workerProxyToken;
     this.proxyBaseUrl = proxyBaseUrl;
-  }
-
-  getRelayGrant(): { token: string; proxyBaseUrl: string } | undefined {
-    if (!this.token || !this.proxyBaseUrl) return undefined;
-    return { token: this.token, proxyBaseUrl: this.proxyBaseUrl };
   }
 
   async get() {
@@ -192,9 +183,6 @@ export class LazyTinfoilSuite {
             safety,
             embeddings: new TinfoilEhbpEmbeddingProvider({ transport }),
             media: new TinfoilEhbpAttachmentAnalyzer({ transport, safety }),
-            stt: new TinfoilEhbpSpeechTranscriber({ transport }),
-            tts: new TinfoilEhbpSpeechSynthesizer({ transport }),
-            images: new TinfoilEhbpImageGenerator(),
           };
         })
         .catch(err => {
@@ -396,9 +384,15 @@ export async function runConfidentialWorkerMain(): Promise<void> {
   }
 
   const tinfoil = new LazyTinfoilSuite(meta.sessionId);
+  let braveApiKey: string | undefined;
   const braveSearch = new ConfidentialBraveWebSearch({
-    getRelayGrant: () => tinfoil.getRelayGrant(),
-    sessionId: meta.sessionId,
+    getApiKey: () => braveApiKey,
+  });
+  const semanticIndex = new MemorySemanticIndex({
+    provider: {
+      model: DEFAULT_TINFOIL_MODELS.embeddings,
+      embed: async (texts, opts) => (await tinfoil.get()).embeddings.embed(texts, opts),
+    },
   });
   const sessionPool = new DelegatedDwnSessionPool({
     production: true,
@@ -412,16 +406,110 @@ export async function runConfidentialWorkerMain(): Promise<void> {
   let loopbackUrl: string | undefined;
   const changes = new ChangeFeed();
 
+  const resolveScope = (allowed: readonly string[] | undefined, session: Record<string, unknown> | undefined) => {
+    if (Array.isArray(allowed) && allowed.length > 0) return [...new Set(allowed)];
+    const scope = (session as { scopeProtocols?: unknown } | undefined)?.scopeProtocols;
+    return Array.isArray(scope) && scope.length > 0
+      ? [...new Set(scope.filter((item): item is string => typeof item === 'string' && item.length > 0))]
+      : [];
+  };
+
+  const verifyLiveDelegate = async (proof: Parameters<ConfidentialDwnBackend['verifyDeviceDelegate']>[0]) => {
+    if (currentOwnerDid && proof.ownerDid !== currentOwnerDid) {
+      return { valid: false as const, reason: 'wrong_owner' as const };
+    }
+    const scope = resolveScope(proof.allowedProtocols, proof.delegatedDwnSession);
+    if (!scope.includes(BRIAND_PRIVATE_PROTOCOL_URI)) {
+      return { valid: false as const, reason: 'missing_private_scope' as const };
+    }
+    let handle: Awaited<ReturnType<DelegatedDwnSessionPool['acquireHandle']>> | undefined;
+    try {
+      handle = await sessionPool.acquireHandle(
+        {
+          ownerDid: proof.ownerDid,
+          contextId: `verify-${proof.deviceId}`,
+          grantGeneration: currentGrantGen,
+          allowedProtocols: scope,
+          session: proof.delegatedDwnSession as unknown as SealedDelegatedSessionPayload,
+          backgroundWrites: true,
+        },
+        { verify: true, retain: true },
+      );
+      const hasPrivateVault = await hasCurrentModuleGrants(
+        handle.enbox,
+        BRIAND_PRIVATE_PROTOCOL_URI,
+        undefined,
+        [DwnInterface.RecordsQuery, DwnInterface.RecordsRead, DwnInterface.RecordsWrite],
+        true,
+      );
+      if (!hasPrivateVault) {
+        return { valid: false as const, reason: 'missing_private_scope' as const };
+      }
+      const verifiedModules: string[] = [];
+      for (const uri of scope) {
+        if (uri === BRIAND_PRIVATE_PROTOCOL_URI) {
+          verifiedModules.push(uri);
+          continue;
+        }
+        const ok = await hasCurrentModuleGrants(
+          handle.enbox,
+          uri,
+          undefined,
+          [DwnInterface.RecordsQuery, DwnInterface.RecordsRead],
+          false,
+        );
+        if (ok) verifiedModules.push(uri);
+      }
+      return { valid: true as const, modules: verifiedModules };
+    } catch {
+      return { valid: false as const, reason: 'revoked' as const };
+    } finally {
+      if (handle) sessionPool.releaseHandle(handle);
+    }
+  };
+
+  const probeLiveRecordVersion = async (module: string, path: string, recordId: string) => {
+    if (!currentOwnerDid || !currentSession) return { status: 'unreachable' as const };
+    const targetModule = module === BRIAND_PROTOCOL_URI ? BRIAND_PRIVATE_PROTOCOL_URI : module;
+    let handle: Awaited<ReturnType<DelegatedDwnSessionPool['acquireHandle']>> | undefined;
+    try {
+      handle = await sessionPool.acquireHandle(
+        {
+          ownerDid: currentOwnerDid,
+          contextId: BACKGROUND_CONTEXT_ID,
+          grantGeneration: currentGrantGen,
+          allowedProtocols: currentAllowed,
+          session: currentSession,
+          backgroundWrites: true,
+        },
+        { verify: false, retain: true },
+      );
+      const result = await handle.enbox.dwn.records.read({
+        from: currentOwnerDid,
+        filter: {
+          recordId,
+          module: targetModule,
+          ...(path ? { modulePath: path } : {}),
+        },
+      });
+      if (result.status.code === 404) return { status: 'missing' as const };
+      if (result.status.code === 401 || result.status.code === 403) return { status: 'permission_denied' as const };
+      if (result.status.code !== 200) return { status: 'unreachable' as const };
+      if (result.record?.rawMessage?.descriptor?.method !== 'Write') return { status: 'missing' as const };
+      return { status: 'exists' as const, cid: result.record.dataCid };
+    } catch {
+      return { status: 'unreachable' as const };
+    } finally {
+      if (handle) sessionPool.releaseHandle(handle);
+    }
+  };
+
   const dwnBackend: ConfidentialDwnBackend = {
     async initializeSession(credentials: ConfidentialSessionCredentials) {
       currentOwnerDid = credentials.ownerDid;
       currentGrantGen = credentials.grantGeneration;
-      const sessionScope = (credentials.delegatedDwnSession as { scopeProtocols?: unknown })?.scopeProtocols;
-      currentAllowed = credentials.allowedProtocols.length
-        ? [...credentials.allowedProtocols]
-        : Array.isArray(sessionScope) && sessionScope.length && sessionScope.every(item => typeof item === 'string')
-          ? [...sessionScope]
-          : [BRIAND_PRIVATE_PROTOCOL_URI];
+      const scope = resolveScope(credentials.allowedProtocols, credentials.delegatedDwnSession);
+      currentAllowed = scope.length ? scope : [BRIAND_PRIVATE_PROTOCOL_URI];
       currentSession = credentials.delegatedDwnSession as unknown as SealedDelegatedSessionPayload;
       innerDwn = createRamBackgroundDwnBackend({
         ownerDid: credentials.ownerDid,
@@ -443,39 +531,43 @@ export async function runConfidentialWorkerMain(): Promise<void> {
           );
           return { enbox: handle.enbox, allowedModules: currentAllowed };
         },
-        verifyDeviceDelegate: async proof => {
-          if (proof.ownerDid !== currentOwnerDid) return { valid: false, reason: 'wrong_owner' };
-          try {
-            await sessionPool.acquireHandle(
-              {
-                ownerDid: proof.ownerDid,
-                contextId: `join-${proof.deviceId}`,
-                grantGeneration: currentGrantGen,
-                allowedProtocols: proof.allowedProtocols,
-                session: proof.delegatedDwnSession as unknown as SealedDelegatedSessionPayload,
-                backgroundWrites: false,
-              },
-              { verify: true },
-            );
-            return { valid: true };
-          } catch {
-            return { valid: false, reason: 'revoked' };
-          }
-        },
-        probeRecordVersion: async () => ({ status: 'unreachable' }),
+        verifyDeviceDelegate: verifyLiveDelegate,
+        probeRecordVersion: probeLiveRecordVersion,
       });
+    },
+    async refreshSession(credentials: ConfidentialSessionCredentials) {
+      if (!currentOwnerDid || credentials.ownerDid !== currentOwnerDid) {
+        throw new ConfidentialSecurityError('Owner mismatch during permission refresh.', 'WRONG_OWNER', 403);
+      }
+      const checked = await verifyLiveDelegate({
+        deviceId: 'refresh',
+        ownerDid: credentials.ownerDid,
+        delegateDid:
+          (credentials.delegatedDwnSession as { delegatePortableDid?: { uri?: string } }).delegatePortableDid?.uri ??
+          '',
+        delegatedDwnSession: credentials.delegatedDwnSession,
+        allowedProtocols: credentials.allowedProtocols,
+        peerTimeSeconds: credentials.peerTimeSeconds,
+        keyId: credentials.keyId,
+        kUserProof: '',
+      });
+      if (!checked.valid || !checked.modules?.length) {
+        throw new ConfidentialSecurityError('Could not verify refreshed permissions.', 'DEVICE_REVOKED', 403);
+      }
+      await sessionPool.evictForConnector(currentOwnerDid, BACKGROUND_CONTEXT_ID);
+      currentGrantGen = Math.max(currentGrantGen + 1, credentials.grantGeneration);
+      currentAllowed = [...checked.modules];
+      currentSession = credentials.delegatedDwnSession as unknown as SealedDelegatedSessionPayload;
+      return { modules: [...currentAllowed] };
     },
     execute: (op, assertActive) => {
       if (!innerDwn) throw new ConfidentialSecurityError('DWN backend not initialized.', 'NOT_READY', 503);
       return innerDwn.execute(op, assertActive);
     },
-    verifyDeviceDelegate: proof => {
-      if (!innerDwn) return Promise.resolve({ valid: false, reason: 'unreachable' });
-      return innerDwn.verifyDeviceDelegate(proof);
-    },
-    probeRecordVersion: (m, p, r) => {
-      if (!innerDwn) return Promise.resolve({ status: 'unreachable' });
-      return innerDwn.probeRecordVersion(m, p, r);
+    verifyDeviceDelegate: verifyLiveDelegate,
+    probeRecordVersion: probeLiveRecordVersion,
+    forget: (recordIds, jobIds) => {
+      innerDwn?.forget?.(recordIds, jobIds);
     },
     async zeroize() {
       await innerDwn?.zeroize();
@@ -549,10 +641,12 @@ export async function runConfidentialWorkerMain(): Promise<void> {
     safety: {
       check: async input => (await tinfoil.get()).safety.check(input),
     },
+    semanticIndex,
     searchTools: () => [braveSearch.createTool()],
     dwnBackend,
     onRelayReady: ready => {
       tinfoil.setRelayGrant(ready.workerProxyToken, ready.proxyBaseUrl);
+      braveApiKey = ready.braveApiKey?.trim() || undefined;
     },
     getAuthorizedModules: () => currentAllowed,
     onEncryptedRpc: async (req: EncryptedRpcRequest): Promise<EncryptedRpcResponse> => {
@@ -602,6 +696,7 @@ export async function runConfidentialWorkerMain(): Promise<void> {
     onAudit: logAudit,
     poweroff: async () => {
       clearInterval(keepAliveTimer);
+      braveApiKey = undefined;
       await tinfoil.close();
       loopbackServer?.closeAllConnections?.();
       loopbackServer?.close();

@@ -62,7 +62,7 @@ export function createBackgroundRouter(options: {
     const row = workspace.coordinator.fleetLedger.getMachine(accountId);
     res.json({ machine: workspace.coordinator.toPublicMachineStatus(machine, row) });
   });
-  router.post('/forget', (req, res) => {
+  router.post('/forget', async (req, res) => {
     exact(req.body, ['recordIds', 'conversationIds']);
     const idList = (value: unknown, label: string, maxItems = 200): string[] => {
       if (value === undefined) return [];
@@ -72,7 +72,7 @@ export function createBackgroundRouter(options: {
     };
     const recordIds = idList(req.body.recordIds, 'record IDs', 200);
     const conversationIds = idList(req.body.conversationIds, 'conversation IDs', 50);
-    res.json(workspace.coordinator.purgeOwner(owner(req), { recordIds, conversationIds }));
+    res.json(await workspace.coordinator.purgeOwner(owner(req), { recordIds, conversationIds }));
   });
   router.get('/jobs', (req, res) =>
     res.json({ jobs: workspace.coordinator.jobs.list(owner(req)), inferenceReady: Boolean(workspace.inference) }),

@@ -4,6 +4,7 @@ import { readBoundedJson, zeroUsage } from './openrouter-http.js';
 
 export const MAX_SEARCHES = 10;
 export const MAX_RESULTS = 8;
+export const DEFAULT_BRAVE_SEARCH_URL = 'https://api.search.brave.com/res/v1/web/search';
 const DEFAULT_RESULTS = 5;
 const MAX_EXCERPT = 1800;
 const MAX_RESPONSE_BYTES = 1_048_576;
@@ -56,37 +57,42 @@ function parseSearchInput(value: Record<string, unknown>): { query: string; limi
   return { query, limit: value.limit === undefined ? DEFAULT_RESULTS : Number(value.limit) };
 }
 
-interface RelaySearchResultItem {
+interface BraveSearchResultItem {
   title?: unknown;
   url?: unknown;
   description?: unknown;
-  extraSnippets?: unknown;
-  age?: unknown;
+  extra_snippets?: unknown;
+  page_age?: unknown;
 }
 
-interface RelaySearchResponse {
-  results?: unknown;
-}
-
-export interface ConfidentialRelayGrant {
-  token: string;
-  proxyBaseUrl: string;
+interface BraveSearchResponse {
+  web?: {
+    results?: unknown;
+  };
 }
 
 export interface ConfidentialBraveWebSearchOptions {
-  getRelayGrant: () => ConfidentialRelayGrant | undefined;
-  sessionId: string;
+  /** RAM-only Brave Search subscription key released after attestation in `relay_ready`. */
+  getApiKey: () => string | undefined;
+  /** Override Brave endpoint (defaults strictly to `https://api.search.brave.com/res/v1/web/search`). */
+  braveApiBaseUrl?: string;
   fetch?: typeof fetch;
   timeoutMs?: number;
 }
 
 /**
- * Confidential `web_search` tool routing queries strictly through `private-api.briand.app/v1/search/web`.
+ * Confidential direct `web_search` tool querying Brave Search directly from the attested Intel TDX VM
+ * so zero search query text ever traverses Cloudflare (`private-api.briand.app`).
  * Enforces deterministic DID/token scrubbing, per-turn dedupe caching, `MAX_SEARCHES = 10`,
- * `redirect: 'manual'`, bounded JSON reads (`<= 1 MiB`), and zero query/token leakage in errors.
+ * `redirect: 'manual'`, bounded JSON reads (`<= 1 MiB`), and zero query/key leakage in errors.
  */
 export class ConfidentialBraveWebSearch {
-  constructor(private readonly options: ConfidentialBraveWebSearchOptions) {}
+  private readonly endpointUrl: string;
+
+  constructor(private readonly options: ConfidentialBraveWebSearchOptions) {
+    const rawBase = (options.braveApiBaseUrl ?? DEFAULT_BRAVE_SEARCH_URL).trim();
+    this.endpointUrl = rawBase.replace(/\?.*$/, '');
+  }
 
   createTool(): InferenceTool {
     let searches = 0;
@@ -116,36 +122,36 @@ export class ConfidentialBraveWebSearch {
     input: { query: string; limit: number },
     userSignal: AbortSignal,
   ): Promise<{ result: Record<string, unknown>; usage: Usage }> {
-    const grant = this.options.getRelayGrant();
-    if (!grant?.token || !grant.proxyBaseUrl) {
-      throw new InferenceToolError('Web search is temporarily unavailable. Please try again.');
+    const apiKey = this.options.getApiKey()?.trim();
+    if (!apiKey) {
+      throw new InferenceToolError('Web search is not configured right now.');
     }
-    const baseUrl = grant.proxyBaseUrl.replace(/\/+$/, '').replace(/\/v1$/i, '');
-    const endpoint = `${baseUrl}/v1/search/web`;
+    const url = new URL(this.endpointUrl);
+    url.searchParams.set('q', input.query);
+    url.searchParams.set('count', String(input.limit));
+    url.searchParams.set('safesearch', 'moderate');
+    url.searchParams.set('extra_snippets', 'true');
     const fetchImpl = this.options.fetch ?? ((u, init) => globalThis.fetch(u, init));
     const timeoutMs = this.options.timeoutMs ?? DEFAULT_TIMEOUT_MS;
     const signal = AbortSignal.any([userSignal, AbortSignal.timeout(timeoutMs)]);
 
     try {
       signal.throwIfAborted();
-      const response = await fetchImpl(endpoint, {
-        method: 'POST',
+      const response = await fetchImpl(url.href, {
+        method: 'GET',
         redirect: 'manual',
         signal,
         headers: {
-          Authorization: `Bearer ${grant.token}`,
-          'X-Briand-Session-Id': this.options.sessionId,
-          'Content-Type': 'application/json',
+          'X-Subscription-Token': apiKey,
           Accept: 'application/json',
         },
-        body: JSON.stringify({ query: input.query, count: input.limit }),
       });
 
       if (response.status >= 300 && response.status < 400) {
         await response.body?.cancel().catch(() => {});
         throw new InferenceToolError('Web search is temporarily unavailable. Please try again.');
       }
-      if (response.status === 503) {
+      if (response.status === 401 || response.status === 403 || response.status === 503) {
         await response.body?.cancel().catch(() => {});
         throw new InferenceToolError('Web search is not configured right now.');
       }
@@ -154,19 +160,19 @@ export class ConfidentialBraveWebSearch {
         throw new InferenceToolError('Web search is temporarily unavailable. Please try again.');
       }
 
-      const body = await readBoundedJson<RelaySearchResponse>(response, signal, {
+      const body = await readBoundedJson<BraveSearchResponse>(response, signal, {
         maxBytes: MAX_RESPONSE_BYTES,
         missingBodyError: () => new Error('Missing search response'),
         tooLargeError: () => new Error('Search response too large'),
       });
       signal.throwIfAborted();
 
-      const rawResults = Array.isArray(body?.results) ? (body.results as RelaySearchResultItem[]) : [];
+      const rawResults = Array.isArray(body?.web?.results) ? (body.web.results as BraveSearchResultItem[]) : [];
       const retrievedAt = new Date().toISOString();
       const sourceInputs = rawResults.slice(0, 50).map((item, index) => {
         const description = typeof item?.description === 'string' ? item.description.trim() : '';
-        const extraSnippets = Array.isArray(item?.extraSnippets)
-          ? item.extraSnippets
+        const extraSnippets = Array.isArray(item?.extra_snippets)
+          ? item.extra_snippets
               .filter((snippet): snippet is string => typeof snippet === 'string' && snippet.trim().length > 0)
               .map(snippet => snippet.trim())
           : [];
