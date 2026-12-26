@@ -174,8 +174,37 @@ pub fn verify_ccel_and_boot_params(
             return Err(CcelError::new("CCEL_TOO_MANY_EVENTS", "CCEL exceeds max event count"));
         }
 
-        // First entry in TCG2/CCEL can be the legacy header event (`EV_NO_ACTION`, PCR 0, 20 zero bytes + SpecID).
-        // Standard CCEL event layout: mr_index (u32), event_type (u32), digest_count (u32), digests[], event_size (u32), event[].
+        // Per TCG PC Client / UEFI CC Event Log spec, the initial entry (offset 0)
+        // is typically a legacy `TCG_PCR_EVENT` header: `mr_index (u32) = 0`,
+        // `event_type (u32) = EV_NO_ACTION`, fixed 20-byte zero digest, `event_size (u32)`,
+        // and `"Spec ID Event03\0"` payload — NOT a crypto-agile `digest_count` header.
+        let is_legacy_spec_id_header = offset == 0
+            && ccel_bytes.len() >= 32
+            && u32::from_le_bytes([ccel_bytes[0], ccel_bytes[1], ccel_bytes[2], ccel_bytes[3]]) == 0
+            && u32::from_le_bytes([ccel_bytes[4], ccel_bytes[5], ccel_bytes[6], ccel_bytes[7]]) == EV_NO_ACTION
+            && ccel_bytes[8..28].iter().all(|&b| b == 0);
+
+        if is_legacy_spec_id_header {
+            offset = 28;
+            let event_size = read_u32_le(ccel_bytes, &mut offset)? as usize;
+            if event_size > MAX_EVENT_SIZE {
+                return Err(CcelError::new(
+                    "CCEL_EVENT_TOO_LARGE",
+                    format!("CCEL SpecID event_size {event_size} exceeds max {MAX_EVENT_SIZE}"),
+                ));
+            }
+            let event_data = read_slice(ccel_bytes, &mut offset, event_size)?;
+            if !event_data.starts_with(b"Spec ID Event") {
+                return Err(CcelError::new(
+                    "CCEL_INVALID_HEADER",
+                    "Legacy CCEL EV_NO_ACTION header missing 'Spec ID Event' signature",
+                ));
+            }
+            event_count += 1;
+            continue;
+        }
+
+        // Standard crypto-agile CCEL event layout: mr_index (u32), event_type (u32), digest_count (u32), digests[], event_size (u32), event[].
         let mr_index = read_u32_le(ccel_bytes, &mut offset)?;
         let event_type = read_u32_le(ccel_bytes, &mut offset)?;
         let digest_count = read_u32_le(ccel_bytes, &mut offset)? as usize;

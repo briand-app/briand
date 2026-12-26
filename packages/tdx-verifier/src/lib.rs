@@ -416,5 +416,29 @@ mod tests {
         let err_conflict =
             verify_ccel_and_boot_params(&ccel_conflict, &rtmrs_conflict, &cmdline, roothash).unwrap_err();
         assert_eq!(err_conflict.code, "CCEL_CMDLINE_CONFLICT");
+
+        // Legacy TCG_PCR_EVENT SpecID header (20 zero bytes + "Spec ID Event03\0") parses cleanly
+        let mut legacy_ccel = Vec::new();
+        let spec_id_payload = b"Spec ID Event03\0";
+        legacy_ccel.extend_from_slice(&0u32.to_le_bytes()); // mr_index = 0
+        legacy_ccel.extend_from_slice(&EV_NO_ACTION.to_le_bytes());
+        legacy_ccel.extend_from_slice(&[0u8; 20]); // fixed 20-byte zero digest
+        legacy_ccel.extend_from_slice(&(spec_id_payload.len() as u32).to_le_bytes());
+        legacy_ccel.extend_from_slice(spec_id_payload);
+        legacy_ccel.extend_from_slice(&build_ccel_entry(1, EV_IPL, fw_digest, b"ovmf"));
+        legacy_ccel.extend_from_slice(&build_ccel_entry(3, EV_IPL, cmd_digest, cmd_event.as_bytes()));
+        let legacy_ok = verify_ccel_and_boot_params(&legacy_ccel, &rtmrs, &cmdline, roothash).unwrap();
+        assert_eq!(legacy_ok.event_count, 3);
+        assert_eq!(legacy_ok.observed_cmdline, cmdline);
+
+        // Legacy header with bogus payload fails closed
+        let mut bad_legacy = Vec::new();
+        bad_legacy.extend_from_slice(&0u32.to_le_bytes());
+        bad_legacy.extend_from_slice(&EV_NO_ACTION.to_le_bytes());
+        bad_legacy.extend_from_slice(&[0u8; 20]);
+        bad_legacy.extend_from_slice(&8u32.to_le_bytes());
+        bad_legacy.extend_from_slice(b"NOTSPEC!");
+        let err_hdr = verify_ccel_and_boot_params(&bad_legacy, &rtmrs, &cmdline, roothash).unwrap_err();
+        assert_eq!(err_hdr.code, "CCEL_INVALID_HEADER");
     }
 }
