@@ -1,6 +1,10 @@
 import { api, ApiError, apiCredentials, apiUrl, authHeaders, clearInferenceSessionToken } from './api';
+import { assertConfidentialUrlAllowed, isConfidentialMode, isPrivateRelayHttpPath } from './confidential/config';
+import { confidentialTransport } from './confidential/transport';
 import { browserData } from './enbox';
 import { ensureInferenceSession, retrySignInNow } from './inference-auth';
+
+confidentialTransport.setAuthHeadersProvider(authHeaders);
 
 export interface GatewayApiOptions {
   expectedOwner?: string;
@@ -91,8 +95,21 @@ export async function gatewayFetch(
         if (!headers.has(key)) headers.set(key, value);
       }
       headers.set('X-Enbox-Owner', owner);
+      if (isConfidentialMode() && !isPrivateRelayHttpPath(path)) {
+        // Confidential mode: never transmit plaintext API paths to Cloudflare;
+        // send encrypted inside the verified TDX channel.
+        const response = await confidentialTransport.encryptedFetch(
+          path,
+          { ...init, ...(signal ? { signal } : {}), headers },
+          opts.timeoutMs,
+        );
+        if (response.status === 401) clearInferenceSessionToken();
+        return response;
+      }
       try {
-        const response = await fetch(apiUrl(path), {
+        const targetUrl = apiUrl(path);
+        assertConfidentialUrlAllowed(targetUrl, init.method ?? 'GET');
+        const response = await fetch(targetUrl, {
           credentials: apiCredentials(),
           ...init,
           ...(signal ? { signal } : {}),
@@ -121,8 +138,37 @@ export async function gatewayApi<T>(
   expectedOwnerOrOptions?: string | GatewayApiOptions,
 ): Promise<T> {
   const opts = normalizeOptions(expectedOwnerOrOptions);
-  return withGatewaySession(opts, init.signal, owner =>
-    api<T>(path, {
+  return withGatewaySession(opts, init.signal, async owner => {
+    if (isConfidentialMode() && !isPrivateRelayHttpPath(path)) {
+      const headers = new Headers(init.headers);
+      if (!headers.has('Content-Type') && init.body !== undefined) {
+        headers.set('Content-Type', 'application/json');
+      }
+      headers.set('X-Enbox-Owner', owner);
+      const response = await confidentialTransport.encryptedFetch(path, { ...init, headers }, opts.timeoutMs);
+      const body = (await response.json().catch(() => ({}))) as Record<string, unknown>;
+      if (response.status === 401) clearInferenceSessionToken();
+      if (!response.ok) {
+        throw new ApiError(
+          (typeof body.error === 'string' && body.error) ||
+            opts.fallbackError ||
+            `Request failed (${response.status}). Please try again.`,
+          response.status,
+          Array.isArray(body.issues)
+            ? body.issues.filter(
+                (issue: unknown) =>
+                  issue &&
+                  typeof issue === 'object' &&
+                  typeof (issue as { path?: unknown }).path === 'string' &&
+                  typeof (issue as { message?: unknown }).message === 'string',
+              )
+            : [],
+          typeof body.code === 'string' ? body.code : undefined,
+        );
+      }
+      return body as T;
+    }
+    return api<T>(path, {
       ...init,
       ...(opts.timeoutMs ? { timeoutMs: opts.timeoutMs } : {}),
       ...(opts.fallbackError ? { fallbackError: opts.fallbackError } : {}),
@@ -130,6 +176,6 @@ export async function gatewayApi<T>(
         ...Object.fromEntries(new Headers(init.headers).entries()),
         'X-Enbox-Owner': owner,
       },
-    }),
-  );
+    });
+  });
 }

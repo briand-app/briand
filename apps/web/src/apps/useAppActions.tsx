@@ -2,8 +2,8 @@ import { useCallback, useEffect, useRef, useState, type ReactNode } from 'react'
 import type { AppVerificationSummary } from '@briand/shared/app-artifacts';
 import type { AppJobContext, BackgroundJob } from '@briand/shared/background-jobs';
 import type { PersonalApp } from '@briand/shared/personal-apps';
-import { APPS_PROTOCOL_URI } from '@briand/shared/workspace-protocol';
 import { browserBackground } from '../background-client';
+import { getActiveBriandProtocolUri } from '../confidential/vault';
 import { browserData } from '../enbox';
 import { describeVerification } from '../job-progress';
 import { Modal } from '../shared/ui';
@@ -24,7 +24,7 @@ export async function ensureAppsAccess(
   purpose: string,
 ): Promise<void> {
   assertOwnerDid(ownerDid);
-  await withApprovalReason({ purpose }, () => browserBackground.ensureReady([APPS_PROTOCOL_URI], access));
+  await withApprovalReason({ purpose }, () => browserBackground.ensureReady([getActiveBriandProtocolUri()], access));
   assertOwnerDid(ownerDid);
 }
 

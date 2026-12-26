@@ -50,6 +50,7 @@
     "dev": "vite --host 127.0.0.1",
     "check": "tsc --noEmit",
     "build": "tsc --noEmit && vite build",
-    "build:pages": "bun run build && node scripts/build-pages.mjs"
+    "build:pages": "bun run build && node scripts/build-pages.mjs",
+    "build:private": "tsc --noEmit && VITE_CONFIDENTIAL_MODE=1 VITE_API_ORIGIN=https://private-api.briand.app vite build --outDir dist-private && node scripts/build-private.mjs"
   }
 }

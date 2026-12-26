@@ -1,4 +1,4 @@
-import { addUsage, type Usage } from './inference.js';
+import { addUsage, isSafeguardModel, type TinfoilEhbpTransport, type Usage } from './inference.js';
 import { EntitlementError } from './entitlement-ledger.js';
 import { abortable, postOpenRouter, readBoundedBody, usageOf, zeroUsage } from './openrouter-http.js';
 
@@ -46,10 +46,25 @@ export interface SafetyDiagnostic {
   code: SafetyFailureCode;
   attemptCount: number;
   elapsedMs: number;
-  inputBytes: number;
+  /** Omitted in confidential Tinfoil EHBP telemetry to avoid leaking plaintext sizes. */
+  inputBytes?: number;
   httpStatus?: number;
   upstreamErrorCode?: number;
   finishReason?: 'stop' | 'length' | 'content_filter' | 'tool_calls' | 'error' | 'other';
+}
+
+/** Strips `inputBytes` and provider correlation identifiers from confidential safety telemetry. */
+export function stripConfidentialSafetyDiagnostic(
+  diagnostic: SafetyDiagnostic,
+): Omit<SafetyDiagnostic, 'inputBytes' | 'upstreamErrorCode'> {
+  return {
+    stage: diagnostic.stage,
+    code: diagnostic.code,
+    attemptCount: diagnostic.attemptCount,
+    elapsedMs: diagnostic.elapsedMs,
+    ...(diagnostic.httpStatus !== undefined ? { httpStatus: diagnostic.httpStatus } : {}),
+    ...(diagnostic.finishReason ? { finishReason: diagnostic.finishReason } : {}),
+  };
 }
 export interface SafetyClassifierOptions {
   apiKey: string;
@@ -346,6 +361,154 @@ export class SafetyClassifier implements SafetyChecker {
         if (error instanceof SafetyClassifierError) throw terminal(error);
         throw terminal(new SafetyClassifierError('unavailable', usage));
       }
+    }
+  }
+}
+
+export interface TinfoilEhbpSafetyClassifierOptions {
+  transport: TinfoilEhbpTransport;
+  model?: string;
+  timeoutMs?: number;
+  /** Confidential telemetry sink: `inputBytes`, `generationId`, and raw errors are always stripped. */
+  onDiagnostic?: (diagnostic: Omit<SafetyDiagnostic, 'inputBytes' | 'upstreamErrorCode'>) => void;
+}
+
+/**
+ * Policy-equivalent safety classifier running exclusively over a verified `TinfoilEhbpTransport`.
+ * Strips `inputBytes` and `generationId` from telemetry and decisions, disables prompt caching,
+ * keeps classifier tool-free, and strictly fails closed with zero OpenRouter fallback.
+ */
+export class TinfoilEhbpSafetyClassifier implements SafetyChecker {
+  readonly model: string;
+
+  constructor(private readonly options: TinfoilEhbpSafetyClassifierOptions) {
+    this.model = options.model?.trim() || options.transport.models.safety;
+  }
+
+  async check(input: SafetyCheck): Promise<PolicyDecision> {
+    const started = Date.now();
+    let usage = zeroUsage();
+    if (!Object.hasOwn(STAGE_INSTRUCTIONS, input.stage)) {
+      throw new SafetyClassifierError('invalid-verdict');
+    }
+    let content: string;
+    try {
+      content = JSON.stringify({ currentUserIntent: input.intent ?? null, contentToClassify: input.content });
+    } catch {
+      throw new SafetyClassifierError('input-too-large');
+    }
+    const inputBytes = Buffer.byteLength(content);
+    if (input.content === undefined || inputBytes > MAX_SAFETY_CONTENT_BYTES) {
+      throw new SafetyClassifierError('input-too-large');
+    }
+    if (input.signal?.aborted) {
+      throw new SafetyClassifierError('cancelled');
+    }
+
+    const defaultTimeoutMs = inputBytes > 16_000 ? 60_000 : 30_000;
+    const signal = input.signal
+      ? AbortSignal.any([input.signal, AbortSignal.timeout(this.options.timeoutMs ?? defaultTimeoutMs)])
+      : AbortSignal.timeout(this.options.timeoutMs ?? defaultTimeoutMs);
+
+    let httpStatus: number | undefined;
+    let finishReason: SafetyDiagnostic['finishReason'];
+    const emitFailure = (error: SafetyClassifierError) => {
+      error.usage = usage;
+      try {
+        this.options.onDiagnostic?.(
+          stripConfidentialSafetyDiagnostic({
+            stage: input.stage,
+            code: error.code,
+            attemptCount: 1,
+            elapsedMs: Date.now() - started,
+            ...(httpStatus !== undefined ? { httpStatus } : {}),
+            ...(finishReason ? { finishReason } : {}),
+          }),
+        );
+      } catch {
+        /* Observability must never alter policy decisions or leak raw diagnostics. */
+      }
+      return error;
+    };
+
+    try {
+      const useResponseFormat = !isSafeguardModel(this.model);
+      const response = await this.options.transport.postJson(
+        '/v1/chat/completions',
+        {
+          model: this.model,
+          stream: false,
+          temperature: 0,
+          max_tokens: 4096,
+          messages: [
+            { role: 'system', content: POLICY + '\n\n' + STAGE_INSTRUCTIONS[input.stage] },
+            { role: 'user', content },
+          ],
+          ...(useResponseFormat
+            ? {
+                response_format: {
+                  type: 'json_schema',
+                  json_schema: { name: 'enbox_safety_verdict', strict: true, schema: VERDICT_SCHEMA },
+                },
+              }
+            : {}),
+        },
+        { signal },
+      );
+      if (Number.isInteger(response.status) && response.status >= 100 && response.status <= 599) {
+        httpStatus = response.status;
+      }
+      const bodyText = await readBoundedBody(response, signal, {
+        maxBytes: MAX_RESPONSE_BYTES,
+        missingBodyError: () => new SafetyClassifierError('invalid-verdict'),
+        tooLargeError: () => new SafetyClassifierError('invalid-verdict'),
+        mapAbort: () => new SafetyClassifierError('cancelled'),
+      });
+      let body: any;
+      try {
+        body = JSON.parse(bodyText);
+      } catch {
+        throw new SafetyClassifierError(response.ok ? 'invalid-verdict' : 'unavailable', usage);
+      }
+      const reason = body?.choices?.[0]?.finish_reason;
+      if (reason !== undefined) {
+        finishReason = ['stop', 'length', 'content_filter', 'tool_calls', 'error'].includes(reason) ? reason : 'other';
+      }
+      usage = addUsage(usage, usageOf(body?.usage));
+      if (!response.ok || body?.error) {
+        throw new SafetyClassifierError('unavailable', usage);
+      }
+      const choice = body?.choices?.[0];
+      if (
+        !choice ||
+        choice.finish_reason !== 'stop' ||
+        typeof choice.message?.content !== 'string' ||
+        choice.message.refusal ||
+        choice.message.tool_calls?.length ||
+        choice.message.content.length > 4096
+      ) {
+        throw new SafetyClassifierError('invalid-verdict', usage);
+      }
+      let parsed: unknown;
+      try {
+        parsed = JSON.parse(choice.message.content);
+      } catch {
+        throw new SafetyClassifierError('invalid-verdict', usage);
+      }
+      const decision = verdict(parsed);
+      // Intentionally omit `generationId` on confidential safety decisions.
+      return {
+        ...decision,
+        usage,
+        model: this.model,
+        version: SAFETY_POLICY_VERSION,
+        durationMs: Date.now() - started,
+      };
+    } catch (error) {
+      if (error instanceof EntitlementError) throw error;
+      if (input.signal?.aborted) throw emitFailure(new SafetyClassifierError('cancelled', usage));
+      if (error instanceof SafetyClassifierError) throw emitFailure(error);
+      throw emitFailure(new SafetyClassifierError('unavailable', usage));
     }
   }
 }

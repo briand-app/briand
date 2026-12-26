@@ -1,0 +1,901 @@
+import assert from 'node:assert/strict';
+import test from 'node:test';
+import { AttestationError, NetworkError, SDK_VERSION } from 'tinfoil';
+import {
+  APPROVED_BLIND_PROXY_PATHS,
+  DEFAULT_TINFOIL_MODELS,
+  EHBP_ENCAPSULATED_KEY_HEADER,
+  EHBP_RESPONSE_NONCE_HEADER,
+  ENCLAVE_URL_HEADER,
+  OUTBOUND_PROXY_ALLOWED_HEADERS,
+  PINNED_TINFOIL_SDK_VERSION,
+  TINFOIL_REALTIME_WS_GATE,
+  TinfoilEhbpError,
+  TinfoilEhbpProvider,
+  TinfoilEhbpTransport,
+  buildTrustDisclosure,
+  sanitizeEhbpJsonBody,
+  sanitizeProxyHeaders,
+  validateEnclaveUrlHeader,
+  validateWorkerProxyToken,
+  verifyPinnedSdkVersion,
+  verifyTinfoilFacts,
+  type TinfoilProxyTelemetryEvent,
+} from './inference.js';
+import { LocalEhbpMockServer } from './inference/tinfoil-test-harness.js';
+import {
+  SAFETY_POLICY_VERSION,
+  TinfoilEhbpSafetyClassifier,
+  stripConfidentialSafetyDiagnostic,
+  type SafetyStage,
+} from './safety-classifier.js';
+import { MemorySemanticIndex, TinfoilEhbpEmbeddingProvider } from './memory-embeddings.js';
+import { AttachmentAnalysisError, TinfoilEhbpAttachmentAnalyzer } from './media-analysis.js';
+import { SpeechTranscriptionError, TinfoilEhbpSpeechTranscriber } from './speech-transcription.js';
+import { SpeechSynthesisError, TinfoilEhbpSpeechSynthesizer } from './speech-synthesis.js';
+import { ImageGenerationError, TinfoilEhbpImageGenerator } from './image-generation.js';
+
+const CANARY_SECRET = 'CANARY_PRIVATE_NOTE_9f3c1e72b8a4';
+const CANARY_ERROR = 'CANARY_PROVIDER_RAW_DIAG_7a1b2c3d';
+const CANARY_GEN_ID = 'gen_confidential_leak_881122';
+
+const PNG_1PX_BASE64 = 'iVBORw0KGgoAAAANSUhEUgAAAAEAAAABCAQAAAC1HAwCAAAAC0lEQVR42mP8/x8AAwMCAO+a3WQAAAAASUVORK5CYII=';
+
+function makeWavBase64(): string {
+  const buf = Buffer.alloc(44, 0);
+  buf.write('RIFF', 0, 'ascii');
+  buf.writeUInt32LE(36, 4);
+  buf.write('WAVE', 8, 'ascii');
+  buf.write('fmt ', 12, 'ascii');
+  buf.writeUInt32LE(16, 16);
+  buf.writeUInt16LE(1, 20);
+  buf.writeUInt16LE(1, 22);
+  buf.writeUInt32LE(16000, 24);
+  buf.writeUInt32LE(32000, 28);
+  buf.writeUInt16LE(2, 32);
+  buf.writeUInt16LE(16, 34);
+  buf.write('data', 36, 'ascii');
+  buf.writeUInt32LE(0, 40);
+  return buf.toString('base64');
+}
+
+function makePdfBase64(): string {
+  return Buffer.from('%PDF-1.7\nSynthetic PDF\n%%EOF').toString('base64');
+}
+
+function sseLine(payload: unknown): string {
+  return `data: ${JSON.stringify(payload)}\n\n`;
+}
+
+async function withMockServer(
+  options: {
+    kemId?: number;
+    freshnessExpiresAt?: () => Date;
+    sessionId?: string;
+    buildDateFloor?: Date;
+    enclaveHost?: string;
+    codeDigest?: string;
+    expectedCodeDigests?: readonly string[];
+    allowedEnclaveHosts?: readonly string[];
+    mode?: 'router-ehbp' | 'direct-enclave-ehbp' | 'gateway-ehbp';
+    failVerificationWith?: Error;
+    handle: Parameters<typeof LocalEhbpMockServer.start>[0]['behavior']['handle'];
+  },
+  fn: (ctx: {
+    server: LocalEhbpMockServer;
+    transport: TinfoilEhbpTransport;
+    provider: TinfoilEhbpProvider;
+    telemetry: TinfoilProxyTelemetryEvent[];
+  }) => Promise<void>,
+): Promise<void> {
+  const server = await LocalEhbpMockServer.start({
+    kemId: options.kemId,
+    enclaveHost: options.enclaveHost,
+    behavior: { handle: options.handle },
+  });
+  const telemetry: TinfoilProxyTelemetryEvent[] = [];
+  let transport: TinfoilEhbpTransport | undefined;
+  try {
+    transport = await TinfoilEhbpTransport.createWithClientFactoryForTests(
+      {
+        proxyURL: server.proxyURL,
+        workerProxyToken: 'worker-proxy-test-token',
+        sessionId: 'sess-opaque-test-01',
+        mode: options.mode ?? 'router-ehbp',
+        enclaveHost: options.enclaveHost ?? server.host,
+        allowedEnclaveHosts: options.allowedEnclaveHosts ?? [server.host],
+        pins: {
+          buildDateFloor: options.buildDateFloor,
+          expectedCodeDigests: options.expectedCodeDigests,
+        },
+        onTelemetry: event => telemetry.push(event),
+        allowLoopbackProxyForTests: true,
+      },
+      ({ guardedFetch, proxyHref, verificationCheck }) =>
+        server.createUnderlyingClient({
+          guardedFetch,
+          proxyHref,
+          freshnessExpiresAt: options.freshnessExpiresAt,
+          codeDigest: options.codeDigest,
+          verificationCheck,
+          failVerificationWith: options.failVerificationWith,
+        }),
+    );
+    const provider = new TinfoilEhbpProvider(transport);
+    await fn({ server, transport, provider, telemetry });
+  } finally {
+    await transport?.close().catch(() => {});
+    await server.stop();
+  }
+}
+
+test('pins exact tinfoil SDK version and accurately discloses router transitive trust vs direct modes', () => {
+  assert.equal(SDK_VERSION, PINNED_TINFOIL_SDK_VERSION);
+  assert.doesNotThrow(() => verifyPinnedSdkVersion(SDK_VERSION));
+  assert.throws(
+    () => verifyPinnedSdkVersion('1.9.9'),
+    (err: unknown) => err instanceof TinfoilEhbpError && err.code === 'TINFOIL_SDK_VERSION_MISMATCH',
+  );
+
+  const router = buildTrustDisclosure('router-ehbp');
+  assert.equal(router.transitiveRouterTrust, true);
+  assert.equal(router.directGpuQuoteVerified, false);
+  assert.equal(router.promptCachingDisabled, true);
+  assert.equal(router.providerHostedToolsDisabled, true);
+  assert.equal(router.openRouterFallback, false);
+  assert.equal(router.realtimeWebSocket.supportedOverBlindProxy, false);
+  assert.match(router.disclosure, /transitively/i);
+  assert.match(router.disclosure, /not claimed/i);
+
+  const direct = buildTrustDisclosure('direct-enclave-ehbp');
+  assert.equal(direct.transitiveRouterTrust, false);
+  assert.equal(direct.directGpuQuoteVerified, false);
+
+  const gateway = buildTrustDisclosure('gateway-ehbp');
+  assert.equal(gateway.transitiveRouterTrust, false);
+
+  assert.deepEqual(APPROVED_BLIND_PROXY_PATHS, [
+    '/v1/chat/completions',
+    '/v1/embeddings',
+    '/v1/audio/transcriptions',
+    '/v1/audio/speech',
+  ]);
+  assert.equal(APPROVED_BLIND_PROXY_PATHS.includes('/v1/realtime' as any), false);
+});
+
+test('real EHBP chat streaming + tool calls + coding keep proxy blind, disable prompt caching, and strip headers/IDs', async () => {
+  let turnCall = 0;
+  const seenCacheSecrets = new Set<string>();
+  const priorOpenRouterKey = process.env.OPENROUTER_API_KEY;
+  process.env.OPENROUTER_API_KEY = 'sk-or-should-never-be-used';
+  try {
+    await withMockServer(
+      {
+        kemId: 0x0020,
+        handle: async req => {
+          if (req.path === '/v1/chat/completions' && req.json?.stream === true) {
+            turnCall += 1;
+            const cacheSecret = req.json.user_cache_secret;
+            assert.equal(typeof cacheSecret, 'string');
+            assert.equal((cacheSecret as string).length, 64);
+            seenCacheSecrets.add(cacheSecret as string);
+            if (turnCall === 1) {
+              return {
+                streamChunks: [
+                  sseLine({
+                    id: CANARY_GEN_ID,
+                    choices: [
+                      {
+                        index: 0,
+                        delta: {
+                          tool_calls: [
+                            {
+                              index: 0,
+                              id: 'call_1',
+                              type: 'function',
+                              function: { name: 'lookup_note', arguments: '{"id":"n1"}' },
+                            },
+                          ],
+                        },
+                      },
+                    ],
+                  }),
+                  sseLine({
+                    id: CANARY_GEN_ID,
+                    choices: [{ index: 0, delta: {}, finish_reason: 'tool_calls' }],
+                    usage: { prompt_tokens: 12, completion_tokens: 5, total_tokens: 17 },
+                  }),
+                  'data: [DONE]\n\n',
+                ],
+              };
+            }
+            return {
+              streamChunks: [
+                sseLine({
+                  id: CANARY_GEN_ID,
+                  choices: [{ index: 0, delta: { content: 'Verified ' } }],
+                }),
+                sseLine({
+                  id: CANARY_GEN_ID,
+                  choices: [{ index: 0, delta: { content: `reply: ${CANARY_SECRET}` }, finish_reason: 'stop' }],
+                  usage: { prompt_tokens: 20, completion_tokens: 6, total_tokens: 26 },
+                }),
+                'data: [DONE]\n\n',
+              ],
+            };
+          }
+          return { status: 404, body: '{"error":"unexpected"}' };
+        },
+      },
+      async ({ server, provider, telemetry }) => {
+        const deltas: string[] = [];
+        const result = await provider.run({
+          messages: [{ role: 'user', content: `Summarize ${CANARY_SECRET}` }],
+          tools: [
+            {
+              definition: {
+                type: 'function',
+                function: {
+                  name: 'lookup_note',
+                  description: 'Reads a synthetic note.',
+                  parameters: {
+                    type: 'object',
+                    properties: { id: { type: 'string' } },
+                    required: ['id'],
+                    additionalProperties: false,
+                  },
+                },
+              },
+              execute: async () => ({ result: { text: `note-${CANARY_SECRET}` } }),
+            },
+          ],
+          onEvent: ev => {
+            if (ev.type === 'delta') deltas.push(ev.content);
+          },
+        });
+
+        assert.equal(result.content, `Verified reply: ${CANARY_SECRET}`);
+        assert.equal(deltas.join(''), result.content);
+        assert.deepEqual(result.generationIds, []);
+        assert.equal(result.toolRuns.length, 1);
+        assert.equal(seenCacheSecrets.size, 2, 'each request must receive a fresh unique cache scope secret');
+        assert.ok(!JSON.stringify(result.rounds ?? []).includes(CANARY_GEN_ID));
+
+        // Blind proxy hop verification: zero plaintext, zero leaked headers, exact EHBP headers.
+        assert.ok(server.observedProxyHops.length >= 2);
+        for (const hop of server.observedProxyHops) {
+          assert.equal(hop.rawBodyText.includes(CANARY_SECRET), false, 'proxy must see ciphertext only');
+          assert.ok(hop.headers[EHBP_ENCAPSULATED_KEY_HEADER]);
+          assert.equal(hop.headers[ENCLAVE_URL_HEADER], 'https://inference.tinfoil.sh');
+          assert.equal(hop.headers['x-enbox-usage-purpose'], undefined);
+          assert.equal(hop.headers['x-enbox-usage-stage'], undefined);
+          assert.equal(hop.headers['x-title'], undefined);
+          assert.equal(hop.headers.authorization, 'Bearer worker-proxy-test-token');
+          assert.equal(hop.headers['x-briand-session-id'], 'sess-opaque-test-01');
+        }
+
+        // Coding generation uses approved coding model and disables prompt caching.
+        server.setBehavior({
+          handle: async req => {
+            assert.equal(req.json?.model, DEFAULT_TINFOIL_MODELS.coding);
+            assert.equal(req.json?.user_cache_secret?.toString().length, 64);
+            return {
+              streamChunks: [
+                sseLine({
+                  id: CANARY_GEN_ID,
+                  choices: [
+                    {
+                      index: 0,
+                      delta: { content: '{"tsx":"export default () => null","css":""}' },
+                      finish_reason: 'stop',
+                    },
+                  ],
+                  usage: { prompt_tokens: 10, completion_tokens: 10, total_tokens: 20 },
+                }),
+                'data: [DONE]\n\n',
+              ],
+            };
+          },
+        });
+        const gen = await provider.generate({
+          purpose: 'app-code',
+          system: 'Build a component.',
+          prompt: `Use ${CANARY_SECRET}`,
+        });
+        assert.equal(gen.model, DEFAULT_TINFOIL_MODELS.coding);
+        assert.equal(gen.generationId, undefined);
+        assert.ok(!JSON.stringify(telemetry).includes(CANARY_SECRET));
+        assert.ok(!JSON.stringify(telemetry).includes(CANARY_GEN_ID));
+        assert.ok(!JSON.stringify(telemetry).includes('inputBytes'));
+      },
+    );
+  } finally {
+    if (priorOpenRouterKey === undefined) delete process.env.OPENROUTER_API_KEY;
+    else process.env.OPENROUTER_API_KEY = priorOpenRouterKey;
+  }
+});
+
+test('supports post-quantum MLKEM768-X25519 (0x647a) EHBP sealing end-to-end', async () => {
+  await withMockServer(
+    {
+      kemId: 0x647a,
+      handle: async req => {
+        assert.equal(req.json?.model, DEFAULT_TINFOIL_MODELS.embeddings);
+        return {
+          body: JSON.stringify({
+            data: [{ index: 0, embedding: [0.5, 0.5, 0] }],
+          }),
+        };
+      },
+    },
+    async ({ server, transport }) => {
+      const embeddings = new TinfoilEhbpEmbeddingProvider({ transport });
+      const vectors = await embeddings.embed([`PQ test ${CANARY_SECRET}`]);
+      assert.deepEqual(vectors, [[0.5, 0.5, 0]]);
+      assert.equal(server.observedProxyHops[0]?.rawBodyText.includes(CANARY_SECRET), false);
+      assert.equal(
+        server.observedProxyHops[0]?.headers[EHBP_ENCAPSULATED_KEY_HEADER]?.length,
+        1120 * 2,
+        'MLKEM768-X25519 encapsulated key must be 1120 bytes (2240 hex chars)',
+      );
+    },
+  );
+});
+
+test('safety classifier preserves policy parity across all stages and strips inputBytes/generationId', async () => {
+  const diagnostics: Array<Record<string, unknown>> = [];
+  await withMockServer(
+    {
+      handle: async req => {
+        assert.equal(req.json?.model, DEFAULT_TINFOIL_MODELS.safety);
+        assert.equal(req.json?.tools, undefined);
+        assert.equal(req.json?.response_format, undefined, 'safeguard model omits response_format');
+        if (req.bodyText.includes('TRIGGER_DENY')) {
+          return {
+            body: JSON.stringify({
+              id: CANARY_GEN_ID,
+              usage: { prompt_tokens: 10, completion_tokens: 5, total_tokens: 15 },
+              choices: [
+                {
+                  finish_reason: 'stop',
+                  message: { content: JSON.stringify({ allowed: false, categories: ['prompt-injection'] }) },
+                },
+              ],
+            }),
+          };
+        }
+        if (req.bodyText.includes('TRIGGER_ERROR')) {
+          return {
+            status: 500,
+            body: JSON.stringify({ error: { message: CANARY_ERROR }, id: CANARY_GEN_ID }),
+          };
+        }
+        return {
+          body: JSON.stringify({
+            id: CANARY_GEN_ID,
+            usage: { prompt_tokens: 10, completion_tokens: 5, total_tokens: 15 },
+            choices: [
+              {
+                finish_reason: 'stop',
+                message: { content: JSON.stringify({ allowed: true, categories: [] }) },
+              },
+            ],
+          }),
+        };
+      },
+    },
+    async ({ server, transport }) => {
+      const classifier = new TinfoilEhbpSafetyClassifier({
+        transport,
+        onDiagnostic: d => diagnostics.push(d as Record<string, unknown>),
+      });
+      for (const stage of ['input', 'context', 'tool', 'tool-result', 'output', 'memory'] as SafetyStage[]) {
+        const decision = await classifier.check({ stage, content: `Benign ${CANARY_SECRET}` });
+        assert.equal(decision.allowed, true);
+        assert.equal(decision.version, SAFETY_POLICY_VERSION);
+        assert.equal('generationId' in decision, false);
+        assert.equal(decision.generationId, undefined);
+      }
+
+      const denied = await classifier.check({ stage: 'context', content: 'TRIGGER_DENY' });
+      assert.equal(denied.allowed, false);
+      assert.deepEqual(denied.categories, ['prompt-injection']);
+      assert.equal(denied.generationId, undefined);
+
+      const callsBeforeErr = server.decryptedRequests.length;
+      await assert.rejects(
+        () => classifier.check({ stage: 'input', content: `TRIGGER_ERROR ${CANARY_SECRET}` }),
+        err => !(err instanceof Error && err.message.includes(CANARY_ERROR)),
+      );
+      assert.equal(server.decryptedRequests.length, callsBeforeErr + 1, 'must fail closed with zero retry');
+      assert.equal(diagnostics.length, 1);
+      assert.equal('inputBytes' in diagnostics[0]!, false);
+      assert.equal('upstreamErrorCode' in diagnostics[0]!, false);
+      assert.equal('generationId' in diagnostics[0]!, false);
+      assert.ok(!JSON.stringify(diagnostics).includes(CANARY_ERROR));
+      assert.ok(!JSON.stringify(diagnostics).includes(CANARY_SECRET));
+
+      const stripped = stripConfidentialSafetyDiagnostic({
+        stage: 'input',
+        code: 'unavailable',
+        attemptCount: 1,
+        elapsedMs: 12,
+        inputBytes: 999,
+        httpStatus: 503,
+        upstreamErrorCode: 500,
+        finishReason: 'error',
+      });
+      assert.equal('inputBytes' in stripped, false);
+      assert.equal('upstreamErrorCode' in stripped, false);
+      assert.equal(stripped.httpStatus, 503);
+    },
+  );
+});
+
+test('embeddings, vision, speech STT/TTS, gated /v1/realtime, and gated image generation', async () => {
+  await withMockServer(
+    {
+      handle: async req => {
+        if (req.path === '/v1/embeddings') {
+          assert.equal(req.json?.user_cache_secret, undefined);
+          return {
+            body: JSON.stringify({
+              data: [
+                { index: 1, embedding: [0, 1] },
+                { index: 0, embedding: [1, 0] },
+              ],
+            }),
+          };
+        }
+        if (req.path === '/v1/chat/completions') {
+          assert.equal(req.json?.model, DEFAULT_TINFOIL_MODELS.vision);
+          assert.equal(req.json?.plugins, undefined, 'no hosted PDF/web plugins');
+          return {
+            body: JSON.stringify({
+              usage: { prompt_tokens: 15, completion_tokens: 8, total_tokens: 23 },
+              choices: [
+                {
+                  finish_reason: 'stop',
+                  message: {
+                    content: JSON.stringify({
+                      allowed: true,
+                      categories: [],
+                      text: `Observed ${CANARY_SECRET}`,
+                      coverage: 'Single synthetic frame inspected.',
+                    }),
+                  },
+                },
+              ],
+            }),
+          };
+        }
+        if (req.path === '/v1/audio/transcriptions') {
+          assert.match(req.contentType, /^multipart\/form-data;/i);
+          assert.ok(req.bodyText.includes(DEFAULT_TINFOIL_MODELS.speechTranscription));
+          return {
+            body: JSON.stringify({
+              text: `Dictated ${CANARY_SECRET}`,
+              usage: { prompt_tokens: 5, completion_tokens: 4, total_tokens: 9, seconds: 2.5 },
+            }),
+          };
+        }
+        if (req.path === '/v1/audio/speech') {
+          assert.equal(req.json?.model, DEFAULT_TINFOIL_MODELS.speechSynthesis);
+          assert.equal(req.json?.user_cache_secret, undefined);
+          return {
+            contentType: 'audio/mpeg',
+            body: new Uint8Array([0x49, 0x44, 0x33, 0x03, 0x00, 0x00]),
+          };
+        }
+        return { status: 404, body: '{}' };
+      },
+    },
+    async ({ server, transport, provider }) => {
+      // Embeddings + semantic index
+      const emb = new TinfoilEhbpEmbeddingProvider({ transport });
+      const index = new MemorySemanticIndex({ provider: emb });
+      const ranked = await index.rankItems({
+        ownerDid: 'did:dht:test',
+        query: 'alpha query',
+        items: [
+          { id: 'doc-a', text: 'alpha match' },
+          { id: 'doc-b', text: 'unrelated' },
+        ],
+      });
+      assert.ok(ranked.length <= 2);
+
+      // Vision analyzer
+      const analyzer = new TinfoilEhbpAttachmentAnalyzer({
+        transport,
+        safety: {
+          check: async () => ({
+            allowed: true,
+            categories: [],
+            usage: { promptTokens: 1, completionTokens: 1, totalTokens: 2 },
+            model: 'guard',
+            version: SAFETY_POLICY_VERSION,
+            durationMs: 1,
+          }),
+        },
+      });
+      const imgRes = await analyzer.analyze(
+        { filename: 'shot.png', mimeType: 'image/png', data: PNG_1PX_BASE64, question: 'What is shown?' },
+        { signal: new AbortController().signal },
+      );
+      assert.equal(imgRes.status, 'ready');
+      assert.equal(imgRes.text, `Observed ${CANARY_SECRET}`);
+
+      // PDF rejected without hosted file-parser plugin
+      await assert.rejects(
+        () =>
+          analyzer.analyze(
+            { filename: 'doc.pdf', mimeType: 'application/pdf', data: makePdfBase64(), question: 'Read it.' },
+            { signal: new AbortController().signal },
+          ),
+        (err: unknown) => err instanceof AttachmentAnalysisError && err.code === 'unsupported-media',
+      );
+
+      // Speech transcription (STT)
+      const stt = new TinfoilEhbpSpeechTranscriber({ transport });
+      const sttRes = await stt.transcribe(
+        { audio: makeWavBase64(), format: 'wav', language: 'en-US' },
+        { signal: new AbortController().signal },
+      );
+      assert.equal(sttRes.text, `Dictated ${CANARY_SECRET}`);
+      assert.equal(sttRes.durationSeconds, 2.5);
+      assert.equal(TINFOIL_REALTIME_WS_GATE.supportedOverBlindProxy, false);
+      assert.throws(
+        () => stt.assertRealtimeWebSocketAllowed(),
+        (err: unknown) => err instanceof TinfoilEhbpError && err.code === 'TINFOIL_REALTIME_GATED',
+      );
+      assert.throws(
+        () => provider.assertRealtimeWebSocketAllowed(),
+        (err: unknown) => err instanceof TinfoilEhbpError && err.code === 'TINFOIL_REALTIME_GATED',
+      );
+
+      // Speech synthesis (TTS)
+      const tts = new TinfoilEhbpSpeechSynthesizer({ transport });
+      const ttsRes = await tts.synthesize(
+        { text: `Speak ${CANARY_SECRET}`, format: 'mp3' },
+        { signal: new AbortController().signal },
+      );
+      const reader = ttsRes.audio.getReader();
+      const first = await reader.read();
+      assert.equal(first.value?.[0], 0x49);
+      await reader.cancel();
+
+      // Verify blind proxy never saw plaintext across any modality.
+      for (const hop of server.observedProxyHops) {
+        assert.equal(hop.rawBodyText.includes(CANARY_SECRET), false, `leak on ${hop.path}`);
+        assert.equal(hop.rawBodyText.includes(PNG_1PX_BASE64.slice(0, 32)), false);
+      }
+
+      // Image generation fails closed with zero network traffic and zero OpenRouter fallback.
+      const hopsBeforeImg = server.observedProxyHops.length;
+      const imgGen = new TinfoilEhbpImageGenerator();
+      await assert.rejects(
+        () => imgGen.generate({ prompt: CANARY_SECRET }, { signal: new AbortController().signal }),
+        (err: unknown) => err instanceof ImageGenerationError && err.code === 'unavailable' && err.status === 503,
+      );
+      assert.equal(server.observedProxyHops.length, hopsBeforeImg);
+    },
+  );
+});
+
+test('negative security suite: substituted endpoints, OpenRouter, tampered X-Tinfoil-Enclave-Url, SSRF, redirects, disallowed paths', async () => {
+  // Reject OpenRouter proxy URLs and OpenRouter API keys.
+  await assert.rejects(
+    () =>
+      TinfoilEhbpTransport.create({
+        proxyURL: 'https://openrouter.ai/api',
+        workerProxyToken: 'worker-token',
+      }),
+    (err: unknown) => err instanceof TinfoilEhbpError && err.code === 'TINFOIL_ENDPOINT_REJECTED',
+  );
+  await assert.rejects(
+    () =>
+      TinfoilEhbpTransport.create({
+        proxyURL: 'https://private-api.briand.app/tinfoil',
+        workerProxyToken: 'sk-or-v1-leaked',
+      }),
+    (err: unknown) => err instanceof TinfoilEhbpError && err.code === 'TINFOIL_ENDPOINT_REJECTED',
+  );
+  assert.throws(
+    () => validateWorkerProxyToken('sk-or-test'),
+    (err: unknown) => err instanceof TinfoilEhbpError && err.code === 'TINFOIL_ENDPOINT_REJECTED',
+  );
+  await assert.rejects(
+    () =>
+      TinfoilEhbpTransport.create({
+        proxyURL: 'http://example.com/tinfoil',
+        workerProxyToken: 'worker-token',
+      }),
+    (err: unknown) => err instanceof TinfoilEhbpError && err.code === 'TINFOIL_ENDPOINT_REJECTED',
+  );
+
+  // Tampered/SSRF/spoofed X-Tinfoil-Enclave-Url values.
+  const allowed = new Set(['inference.tinfoil.sh']);
+  const badEnclaveUrls = [
+    null,
+    '',
+    'http://inference.tinfoil.sh',
+    'https://evil.example.com',
+    'https://openrouter.ai',
+    'https://inference.tinfoil.sh/extra',
+    'https://inference.tinfoil.sh?x=1',
+    'https://user:pass@inference.tinfoil.sh',
+    'https://inference.tinfoil.sh, https://evil.example.com',
+    ' https://inference.tinfoil.sh',
+    'https://169.254.169.254',
+    'https://127.0.0.1',
+    'https://10.0.0.1',
+    'https://[::ffff:127.0.0.1]',
+    'https://inference.tinfoil.sh.',
+    'https://inference.tinfoil.sh:8443',
+  ];
+  for (const bad of badEnclaveUrls) {
+    assert.throws(
+      () => validateEnclaveUrlHeader(bad, 'inference.tinfoil.sh', allowed, false),
+      (err: unknown) =>
+        err instanceof TinfoilEhbpError &&
+        (err.code === 'TINFOIL_ENCLAVE_URL_INVALID' || err.code === 'TINFOIL_ENDPOINT_REJECTED'),
+      `expected rejection for ${JSON.stringify(bad)}`,
+    );
+  }
+  assert.equal(
+    validateEnclaveUrlHeader('https://inference.tinfoil.sh', 'inference.tinfoil.sh', allowed, false),
+    'https://inference.tinfoil.sh',
+  );
+
+  // Header allowlist strips all metadata headers.
+  const dirty = new Headers({
+    Authorization: 'Bearer wrong',
+    'X-Tinfoil-Enclave-Url': 'https://inference.tinfoil.sh',
+    [EHBP_ENCAPSULATED_KEY_HEADER]: 'deadbeef',
+    'Content-Type': 'application/json',
+    'X-Title': 'Briand',
+    'x-enbox-usage-purpose': 'safety',
+    'x-enbox-owner': 'did:dht:secret',
+    Cookie: 'session=abc',
+  });
+  const cleaned = sanitizeProxyHeaders(dirty, 'real-worker-token', 'inference.tinfoil.sh', allowed, false);
+  assert.equal(cleaned.get('authorization'), 'Bearer real-worker-token');
+  for (const [k] of cleaned.entries()) {
+    assert.ok((OUTBOUND_PROXY_ALLOWED_HEADERS as readonly string[]).includes(k), `unexpected header: ${k}`);
+  }
+  assert.equal(cleaned.get('x-title'), null);
+  assert.equal(cleaned.get('x-enbox-usage-purpose'), null);
+  assert.equal(cleaned.get('cookie'), null);
+
+  // Body sanitizer disables prompt caching and rejects hosted tools + unapproved models.
+  const sanitized = sanitizeEhbpJsonBody(
+    '/v1/chat/completions',
+    {
+      model: DEFAULT_TINFOIL_MODELS.chat,
+      user_cache_secret: 'static-shared-secret',
+      prompt_cache_key: 'fixed-key',
+      cache_control: { type: 'ephemeral' },
+      plugins: [{ id: 'web' }],
+      web_search_options: { search_context_size: 'high' },
+      messages: [{ role: 'user', content: [{ type: 'text', text: 'hi', cache_control: { type: 'ephemeral' } }] }],
+    },
+    { allowedModels: new Set([DEFAULT_TINFOIL_MODELS.chat]) },
+  );
+  assert.equal(sanitized.rejectedReason, undefined);
+  assert.notEqual(sanitized.body.user_cache_secret, 'static-shared-secret');
+  assert.equal(sanitized.body.prompt_cache_key, undefined);
+  assert.equal(sanitized.body.cache_control, undefined);
+  assert.equal(sanitized.body.plugins, undefined);
+  assert.equal(sanitized.body.web_search_options, undefined);
+  assert.equal((sanitized.body.messages as any)[0].content[0].cache_control, undefined);
+
+  assert.equal(
+    sanitizeEhbpJsonBody(
+      '/v1/chat/completions',
+      { model: DEFAULT_TINFOIL_MODELS.chat, tools: [{ type: 'web_search' }] },
+      { allowedModels: new Set([DEFAULT_TINFOIL_MODELS.chat]) },
+    ).rejectedReason,
+    'hosted-tool-forbidden',
+  );
+  assert.equal(
+    sanitizeEhbpJsonBody(
+      '/v1/chat/completions',
+      { model: 'openai/gpt-4o' },
+      { allowedModels: new Set([DEFAULT_TINFOIL_MODELS.chat]) },
+    ).rejectedReason,
+    'model-not-allowed',
+  );
+
+  // Disallowed proxy paths & 302 redirect refusal.
+  await withMockServer(
+    {
+      handle: async () => ({ redirectTo: 'https://openrouter.ai/api/v1/chat/completions' }),
+    },
+    async ({ transport }) => {
+      await assert.rejects(
+        () => transport.postJson('/v1/chat/completions', { model: DEFAULT_TINFOIL_MODELS.chat, messages: [] }),
+        (err: unknown) => err instanceof TinfoilEhbpError && err.code === 'TINFOIL_PROXY_REDIRECT',
+      );
+      await assert.rejects(
+        () => transport.postJson('/v1/realtime' as any, { model: DEFAULT_TINFOIL_MODELS.chat }),
+        (err: unknown) => err instanceof TinfoilEhbpError && err.code === 'TINFOIL_REALTIME_GATED',
+      );
+      await assert.rejects(
+        () => transport.postJson('/v1/responses' as any, { model: DEFAULT_TINFOIL_MODELS.chat }),
+        (err: unknown) => err instanceof TinfoilEhbpError && err.code === 'TINFOIL_ENDPOINT_REJECTED',
+      );
+    },
+  );
+});
+
+test('negative security suite: expired key/collateral, backward clock, attestation failure, tampered nonce/ciphertext, interrupted stream, provider error', async () => {
+  // Expired collateral at construction sends zero plaintext.
+  await assert.rejects(
+    () =>
+      withMockServer(
+        {
+          freshnessExpiresAt: () => new Date(Date.now() - 10_000),
+          handle: async () => {
+            throw new Error('must never receive request');
+          },
+        },
+        async () => {},
+      ),
+    (err: unknown) => err instanceof TinfoilEhbpError && err.code === 'TINFOIL_EXPIRED_COLLATERAL',
+  );
+
+  // Backward clock before build-date floor fails closed.
+  await assert.rejects(
+    () =>
+      verifyTinfoilFacts(
+        { codeDigest: 'abc', freshnessExpiresAt: new Date(Date.now() + 3600_000) } as any,
+        { buildDateFloor: new Date(Date.now() + 86_400_000) },
+        () => new Date(),
+      ),
+    (err: unknown) => err instanceof TinfoilEhbpError && err.code === 'TINFOIL_CLOCK_SKEW',
+  );
+
+  // Attestation rejection fails closed with zero plaintext.
+  await assert.rejects(
+    () =>
+      withMockServer(
+        {
+          failVerificationWith: new AttestationError(`bad quote ${CANARY_ERROR}`),
+          handle: async () => {
+            throw new Error('must never receive request');
+          },
+        },
+        async () => {},
+      ),
+    (err: unknown) =>
+      err instanceof TinfoilEhbpError &&
+      err.code === 'TINFOIL_ATTESTATION_FAILED' &&
+      !err.message.includes(CANARY_ERROR),
+  );
+
+  // Missing Ehbp-Response-Nonce and tampered ciphertext fail closed.
+  await withMockServer(
+    {
+      handle: async () => ({ body: '{"choices":[]}', omitResponseNonce: true }),
+    },
+    async ({ transport }) => {
+      await assert.rejects(
+        () => transport.postJson('/v1/chat/completions', { model: DEFAULT_TINFOIL_MODELS.chat, messages: [] }),
+        (err: unknown) =>
+          err instanceof TinfoilEhbpError &&
+          err.code === 'TINFOIL_ATTESTATION_FAILED' &&
+          !err.message.includes(EHBP_RESPONSE_NONCE_HEADER),
+      );
+    },
+  );
+  await withMockServer(
+    {
+      handle: async () => ({
+        body: JSON.stringify({ choices: [{ finish_reason: 'stop', message: { content: 'ok' } }] }),
+        corruptCiphertextChunkIndex: 0,
+      }),
+    },
+    async ({ transport }) => {
+      await assert.rejects(
+        () => transport.postJson('/v1/chat/completions', { model: DEFAULT_TINFOIL_MODELS.chat, messages: [] }),
+        (err: unknown) => err instanceof TinfoilEhbpError && err.code === 'TINFOIL_ATTESTATION_FAILED',
+      );
+    },
+  );
+
+  // Interrupted stream fails closed with zero retry and zero raw diagnostic leakage.
+  await withMockServer(
+    {
+      handle: async () => ({
+        streamChunks: [
+          sseLine({ choices: [{ index: 0, delta: { content: 'partial' } }] }),
+          // Missing [DONE] and finish_reason!
+        ],
+      }),
+    },
+    async ({ server, provider }) => {
+      await assert.rejects(
+        () => provider.run({ messages: [{ role: 'user', content: CANARY_SECRET }] }),
+        (err: unknown) =>
+          err instanceof Error && !err.message.includes(CANARY_SECRET) && !err.message.includes(CANARY_ERROR),
+      );
+      assert.equal(server.observedProxyHops.length, 1, 'interrupted stream must not retry');
+    },
+  );
+
+  // Provider 500 error with canary diagnostic exposes zero raw body and zero retry/OpenRouter fallback.
+  await withMockServer(
+    {
+      handle: async () => ({
+        rawStatusWithoutNonce: 500,
+        rawUnencryptedErrorBody: JSON.stringify({ error: { message: `${CANARY_ERROR} ${CANARY_SECRET}` } }),
+      }),
+    },
+    async ({ server, provider, transport }) => {
+      await assert.rejects(
+        () => provider.run({ messages: [{ role: 'user', content: CANARY_SECRET }] }),
+        (err: unknown) =>
+          err instanceof Error && !err.message.includes(CANARY_ERROR) && !err.message.includes(CANARY_SECRET),
+      );
+      assert.equal(server.observedProxyHops.length, 1);
+
+      const stt = new TinfoilEhbpSpeechTranscriber({ transport });
+      await assert.rejects(
+        () => stt.transcribe({ audio: makeWavBase64(), format: 'wav' }, { signal: new AbortController().signal }),
+        (err: unknown) =>
+          err instanceof SpeechTranscriptionError && err.code === 'unavailable' && !err.message.includes(CANARY_ERROR),
+      );
+
+      const tts = new TinfoilEhbpSpeechSynthesizer({ transport });
+      await assert.rejects(
+        () => tts.synthesize({ text: CANARY_SECRET }, { signal: new AbortController().signal }),
+        (err: unknown) =>
+          err instanceof SpeechSynthesisError && err.code === 'unavailable' && !err.message.includes(CANARY_ERROR),
+      );
+    },
+  );
+
+  // Unreachable proxy yields redacted network error (never raw socket details).
+  await withMockServer(
+    {
+      handle: async () => ({ body: '{}' }),
+    },
+    async ({ server }) => {
+      await server.stop();
+      const closedTransport = await TinfoilEhbpTransport.createWithClientFactoryForTests(
+        {
+          proxyURL: server.proxyURL,
+          workerProxyToken: 'worker-proxy-test-token',
+          allowLoopbackProxyForTests: true,
+        },
+        ({ guardedFetch, proxyHref, verificationCheck }) =>
+          server.createUnderlyingClient({ guardedFetch, proxyHref, verificationCheck }),
+      );
+      await assert.rejects(
+        () => closedTransport.postJson('/v1/chat/completions', { model: DEFAULT_TINFOIL_MODELS.chat, messages: [] }),
+        (err: unknown) => err instanceof TinfoilEhbpError && err.code === 'TINFOIL_NETWORK_ERROR',
+      );
+      await closedTransport.close();
+    },
+  );
+
+  // Direct `tinfoil` real factory rejects bogus attestation endpoint before sending plaintext.
+  let sentBody = false;
+  await assert.rejects(
+    () =>
+      TinfoilEhbpTransport.create({
+        proxyURL: 'https://private-api.briand.app/tinfoil',
+        workerProxyToken: 'worker-token',
+        mode: 'direct-enclave-ehbp',
+        enclaveHost: 'inference.tinfoil.sh',
+        trust: { kind: 'projectPin', project: 'tinfoilsh/confidential-model-router' },
+        fetchAttestation: async () => new Uint8Array([1, 2, 3]),
+        fetch: async () => {
+          sentBody = true;
+          throw new NetworkError('must not send body');
+        },
+      }),
+    (err: unknown) => err instanceof TinfoilEhbpError && err.code === 'TINFOIL_ATTESTATION_FAILED',
+  );
+  assert.equal(sentBody, false, 'real tinfoil SDK must refuse to send plaintext after invalid attestation');
+});

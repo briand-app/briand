@@ -1,0 +1,216 @@
+import { useSyncExternalStore } from 'react';
+import { getBuildFingerprint, getImageBuildTimeSeconds, getPinnedManifestKeys } from './config';
+import {
+  CLOCK_SKEW_DEFAULT_SECONDS,
+  verifyAttestationEvidence,
+  type AttestationEvidenceBundle,
+  type ConfidentialChannelBinding,
+  type ConfidentialChannelRole,
+  type PinnedManifestPublicKey,
+  type ReleaseManifestPayload,
+  type TdxVerifierBackend,
+} from './contracts';
+
+export type ConfidentialVerificationPhase = 'idle' | 'verifying' | 'active' | 'failed';
+
+export interface ConfidentialVerificationSnapshot {
+  phase: ConfidentialVerificationPhase;
+  sessionId?: string;
+  quoteHash?: string;
+  mrTd?: string;
+  mrOwner?: string;
+  tcbStatus?: string;
+  clockSkewSeconds?: number;
+  verifiedAt?: string;
+  buildFingerprint?: string;
+  error?: string;
+  errorCode?: string;
+}
+
+let backendOverride: TdxVerifierBackend | undefined;
+let wasmBackendPromise: Promise<TdxVerifierBackend> | undefined;
+
+export function setTdxVerifierBackendForTesting(backend: TdxVerifierBackend | undefined): void {
+  backendOverride = backend;
+}
+
+/**
+ * Loads the reviewed offline Rust/WASM Intel TDX verifier (`@briand/tdx-verifier`).
+ * Never hand-rolls quote or X.509 parsing in TypeScript: fails closed if WASM verifier
+ * is unavailable.
+ */
+export async function loadTdxVerifierBackend(): Promise<TdxVerifierBackend> {
+  if (backendOverride) return backendOverride;
+  if (!wasmBackendPromise) {
+    wasmBackendPromise = (async () => {
+      try {
+        // Dynamic import keeps standard briand.app bundles free of TDX WASM bytes
+        // and links cleanly once `@briand/tdx-verifier` is integrated.
+        const modName = '@briand/tdx-verifier';
+        const mod = (await import(/* @vite-ignore */ modName)) as {
+          initTdxVerifier?: () => Promise<void>;
+          createWasmTdxVerifierBackend?: () => TdxVerifierBackend;
+        };
+        if (typeof mod.initTdxVerifier === 'function') {
+          await mod.initTdxVerifier();
+        }
+        if (typeof mod.createWasmTdxVerifierBackend === 'function') {
+          return mod.createWasmTdxVerifierBackend();
+        }
+      } catch (err) {
+        wasmBackendPromise = undefined;
+        throw new Error(`Offline TDX WASM verifier unavailable: ${err instanceof Error ? err.message : String(err)}`);
+      }
+      wasmBackendPromise = undefined;
+      throw new Error('Offline TDX WASM verifier module did not export createWasmTdxVerifierBackend.');
+    })();
+  }
+  return wasmBackendPromise;
+}
+
+class VerificationStateStore {
+  private snapshot: ConfidentialVerificationSnapshot = {
+    phase: 'idle',
+    buildFingerprint: getBuildFingerprint(),
+  };
+  private readonly listeners = new Set<() => void>();
+
+  getSnapshot = () => this.snapshot;
+  subscribe = (listener: () => void) => {
+    this.listeners.add(listener);
+    return () => {
+      this.listeners.delete(listener);
+    };
+  };
+  publish(next: ConfidentialVerificationSnapshot) {
+    this.snapshot = next;
+    for (const listener of this.listeners) listener();
+  }
+  reset() {
+    this.publish({ phase: 'idle', buildFingerprint: getBuildFingerprint() });
+  }
+}
+
+export const verificationStore = new VerificationStateStore();
+
+export function useConfidentialVerification(): ConfidentialVerificationSnapshot {
+  return useSyncExternalStore(
+    verificationStore.subscribe,
+    verificationStore.getSnapshot,
+    verificationStore.getSnapshot,
+  );
+}
+
+export async function verifyWorkerAttestation(params: {
+  evidence: AttestationEvidenceBundle;
+  challengeB: string;
+  pkB: string;
+  sessionId: string;
+  expectedRole?: ConfidentialChannelRole;
+  pinnedManifestKeys?: readonly PinnedManifestPublicKey[];
+  browserTimeSeconds?: number;
+  maxClockSkewSeconds?: number;
+  expectedChannel?: string;
+  requireCcel?: boolean;
+}): Promise<
+  | {
+      ok: true;
+      quoteHash: string;
+      binding: ConfidentialChannelBinding;
+      verifiedManifest: ReleaseManifestPayload;
+      clockSkewSeconds: number;
+      mrOwner: string;
+      mrTd: string;
+      tcbStatus: string;
+    }
+  | { ok: false; code: string; reason: string; userMessage: string }
+> {
+  verificationStore.publish({
+    phase: 'verifying',
+    sessionId: params.sessionId,
+    buildFingerprint: getBuildFingerprint(),
+  });
+
+  let backend: TdxVerifierBackend;
+  try {
+    backend = await loadTdxVerifierBackend();
+  } catch (err) {
+    const reason = err instanceof Error ? err.message : 'WASM verifier could not be loaded.';
+    const userMessage = 'Private workspace verification failed — offline verifier unavailable.';
+    verificationStore.publish({
+      phase: 'failed',
+      sessionId: params.sessionId,
+      buildFingerprint: getBuildFingerprint(),
+      error: userMessage,
+      errorCode: 'VERIFIER_UNAVAILABLE',
+    });
+    return { ok: false, code: 'VERIFIER_UNAVAILABLE', reason, userMessage };
+  }
+
+  const pinnedManifestKeys = params.pinnedManifestKeys ?? getPinnedManifestKeys();
+  const browserTimeSeconds = params.browserTimeSeconds ?? Math.floor(Date.now() / 1000);
+  const imageBuildFloor = getImageBuildTimeSeconds();
+
+  // Fail closed if manifest tries to claim an image built before our pinned floor.
+  if (
+    params.evidence?.manifest?.payload &&
+    Number.isFinite(params.evidence.manifest.payload.imageBuildTimeSeconds) &&
+    params.evidence.manifest.payload.imageBuildTimeSeconds < imageBuildFloor
+  ) {
+    const userMessage = 'The private workspace image appears older than required. Refresh and try again.';
+    verificationStore.publish({
+      phase: 'failed',
+      sessionId: params.sessionId,
+      buildFingerprint: getBuildFingerprint(),
+      error: userMessage,
+      errorCode: 'IMAGE_TOO_OLD',
+    });
+    return {
+      ok: false,
+      code: 'IMAGE_TOO_OLD',
+      reason: `Image build date ${params.evidence.manifest.payload.imageBuildTimeSeconds} precedes floor ${imageBuildFloor}.`,
+      userMessage,
+    };
+  }
+
+  const result = await verifyAttestationEvidence(
+    params.evidence,
+    {
+      challengeB: params.challengeB,
+      pkB: params.pkB,
+      sessionId: params.sessionId,
+      expectedRole: params.expectedRole ?? 'worker',
+      pinnedManifestKeys,
+      browserTimeSeconds,
+      maxClockSkewSeconds: params.maxClockSkewSeconds ?? CLOCK_SKEW_DEFAULT_SECONDS,
+      expectedChannel: params.expectedChannel,
+      requireCcel: params.requireCcel,
+    },
+    backend,
+  );
+
+  if (!result.ok) {
+    verificationStore.publish({
+      phase: 'failed',
+      sessionId: params.sessionId,
+      buildFingerprint: getBuildFingerprint(),
+      error: result.userMessage,
+      errorCode: result.code,
+    });
+    return result;
+  }
+
+  verificationStore.publish({
+    phase: 'active',
+    sessionId: params.sessionId,
+    quoteHash: result.quoteHash,
+    mrTd: result.mrTd,
+    mrOwner: result.mrOwner,
+    tcbStatus: result.tcbStatus,
+    clockSkewSeconds: result.clockSkewSeconds,
+    verifiedAt: new Date().toISOString(),
+    buildFingerprint: result.verifiedManifest.buildFingerprint ?? getBuildFingerprint(),
+  });
+
+  return result;
+}

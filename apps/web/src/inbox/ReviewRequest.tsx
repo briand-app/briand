@@ -6,6 +6,7 @@ import { moduleTitle } from '@briand/shared/module-directory';
 import type { ProtocolDetail } from '@briand/shared/record-schema';
 import { backgroundApi } from '../background-client';
 import { findDirectoryBundle } from '../browser-protocols';
+import { SharedCollectionWarning } from '../confidential/SharedCollectionWarning';
 import '../data/records.css';
 import { browserProtocols } from '../enbox';
 import {
@@ -314,6 +315,11 @@ export function ReviewRequest({
       </header>
 
       {!inChat && excerpt && <blockquote className="review-source">{excerpt.slice(0, 300)}</blockquote>}
+
+      <SharedCollectionWarning
+        moduleUris={moduleUris}
+        labels={Object.fromEntries(moduleUris.map(uri => [uri, labelOf(uri)]))}
+      />
 
       {isWizard && !saving && (
         <ReviewWizardBanner
