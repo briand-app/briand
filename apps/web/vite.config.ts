@@ -23,7 +23,7 @@ export default defineConfig({
         globPatterns: [
           'index.html',
           'theme.js',
-          'assets/**/*.{js,css,woff2,svg}',
+          'assets/**/*.{js,css,woff2,svg,wasm}',
           'favicon.svg',
           'manifest.webmanifest',
         ],

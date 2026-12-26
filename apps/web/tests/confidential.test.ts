@@ -917,6 +917,149 @@ describe('ConfidentialTransport end-to-end encrypted RPC + canary inspection', (
     transport.close();
   });
 
+  it('re-sends browser_hello once when session_state reports workerConnected before worker_attestation', async () => {
+    const nowSec = Math.floor(Date.now() / 1000);
+    setConfidentialModeForTesting(true);
+    setConfidentialApiOriginForTesting('https://private-api.briand.app');
+    setImageBuildTimeForTesting(Math.min(BUILD_SEC, nowSec - 60));
+    const mrOwner = await computeGcpMrOwner({
+      projectNumber: TEST_PROJECT_NUMBER,
+      zone: TEST_ZONE,
+      instanceId: TEST_INSTANCE_ID,
+    });
+    const { manifest, pinnedKey } = await makeSignedManifest({
+      imageBuildTimeSeconds: Math.min(BUILD_SEC, nowSec - 60),
+      expiresAtSeconds: nowSec + 86_400,
+      measurements: { allowedMrOwners: [mrOwner] },
+    });
+    setPinnedManifestKeysForTesting([pinnedKey]);
+
+    const workerKeys = await generateX25519RawKeyPair();
+    const userKey = await generateWorkspaceUserKey();
+    const jwtPayload = toBase64Url(
+      new TextEncoder().encode(
+        JSON.stringify({ sub: 'sub_cold1234', workspace: 'ws_cold_12345678', deviceId: 'dev_cold1234' }),
+      ),
+    );
+    const fakeJwt = `eyJhbGciOiJIUzI1NiJ9.${jwtPayload}.sig_cold_12345678`;
+    let helloCount = 0;
+
+    class ColdStartRelayWs implements WebSocketLike {
+      readyState = 1;
+      private listeners = new Map<string, Set<(ev: any) => void>>();
+      private workerChannel?: Awaited<ReturnType<typeof createConfidentialChannel>>;
+      private binding?: ConfidentialChannelBinding;
+
+      addEventListener(type: string, listener: (ev: any) => void) {
+        let set = this.listeners.get(type);
+        if (!set) this.listeners.set(type, (set = new Set()));
+        set.add(listener);
+      }
+      removeEventListener(type: string, listener: (ev: any) => void) {
+        this.listeners.get(type)?.delete(listener);
+      }
+      private emit(payload: unknown) {
+        for (const fn of this.listeners.get('message') ?? []) fn({ data: JSON.stringify(payload) });
+      }
+      close() {
+        this.readyState = 3;
+        for (const fn of this.listeners.get('close') ?? []) fn({});
+      }
+      send(raw: string) {
+        const msg = JSON.parse(raw) as any;
+        void this.handle(msg);
+      }
+      private async handle(msg: any) {
+        if (msg.type === 'browser_hello') {
+          helloCount += 1;
+          if (helloCount === 1) {
+            // Simulate cold VM connecting after initial hello, then duplicate workerConnected signal.
+            this.emit({ type: 'session_state', workerConnected: true });
+            this.emit({ type: 'session_state', workerConnected: true });
+            return;
+          }
+          expectedReportDataForMock = await computeReportDataCommitment({
+            challengeB: msg.challengeB,
+            pkB: msg.pkB,
+            pkW: workerKeys.publicKeyBase64Url,
+            sessionId: msg.sessionId,
+            role: 'worker',
+          });
+          setTdxVerifierBackendForTesting(makeMockVerifierBackend({ mrOwner }));
+          this.binding = {
+            version: CONFIDENTIAL_CHANNEL_VERSION,
+            sessionId: msg.sessionId,
+            quoteHash: await crypto.subtle
+              .digest('SHA-256', new Uint8Array(64).fill(5))
+              .then(b => [...new Uint8Array(b)].map(x => x.toString(16).padStart(2, '0')).join('')),
+            challengeB: msg.challengeB,
+            pkB: msg.pkB,
+            pkW: workerKeys.publicKeyBase64Url,
+            role: 'browser',
+            peerRole: 'worker',
+          };
+          this.workerChannel = await createConfidentialChannel({
+            binding: { ...this.binding, role: 'worker', peerRole: 'browser' },
+            localPrivateKey: workerKeys.privateKey,
+            isInitiator: false,
+          });
+          const evidence: AttestationEvidenceBundle = {
+            schemaVersion: 1,
+            quote: toBase64Url(new Uint8Array(64).fill(5)),
+            ccel: toBase64Url(new Uint8Array([1, 2, 3])),
+            collateral: dummyCollateral,
+            guestTimeSeconds: nowSec,
+            gcpPzid: {
+              projectId: 'enbox-517120',
+              projectNumber: TEST_PROJECT_NUMBER,
+              zone: TEST_ZONE,
+              instanceId: TEST_INSTANCE_ID,
+            },
+            pkW: workerKeys.publicKeyBase64Url,
+            sessionId: msg.sessionId,
+            role: 'worker',
+            manifest,
+          };
+          this.emit({ type: 'worker_attestation', evidence });
+        } else if (msg.type === 'ciphertext_frame' && this.workerChannel && this.binding) {
+          const opened = await this.workerChannel.openFrame<any>(msg.frame as ConfidentialChannelFrame);
+          if (opened.type === 'confirm') {
+            const reply = await this.workerChannel.sealFrame('confirm', {
+              confirmTag: await this.workerChannel.confirmTag(),
+            });
+            this.emit({ type: 'ciphertext_frame', frame: reply });
+          } else if (opened.type === 'session.seal') {
+            const ready = await this.workerChannel.sealFrame('session.ready', {
+              requestId: opened.payload.requestId,
+              ready: true,
+              modules: [BRIAND_PRIVATE_PROTOCOL_URI, WORKSPACE_SECRETS_PROTOCOL_URI],
+            });
+            this.emit({ type: 'ciphertext_frame', frame: ready });
+          }
+        }
+      }
+    }
+
+    const transport = new ConfidentialTransport({
+      getAuthHeaders: () => ({ Authorization: `Bearer ${fakeJwt}` }),
+      fetch: async () =>
+        new Response(JSON.stringify({ sessionId: 'sess-cold-1', browserWsUrl: '/v1/sessions/sess-cold-1/browser' }), {
+          status: 200,
+          headers: { 'Content-Type': 'application/json' },
+        }),
+      createWebSocket: () => new ColdStartRelayWs(),
+    });
+
+    const init = await transport.ensureSession('did:dht:owner-cold', async () => ({
+      delegatedDwnSession: { secretDelegate: 'cold-delegate' },
+      userKey: userKey.record,
+      grantGeneration: 1,
+    }));
+    expect(init.ready).toBe(true);
+    expect(helloCount).toBe(2);
+    transport.close();
+  });
+
   it('aligns AccountQueueDO job_event SSE shape and opaque workspace IDs', async () => {
     const userKey = await generateWorkspaceUserKey();
     const rawKey = userKey.keyBytes;

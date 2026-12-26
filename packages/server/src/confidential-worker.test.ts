@@ -1,8 +1,14 @@
 import assert from 'node:assert/strict';
+import { existsSync, readFileSync } from 'node:fs';
 import { mkdir, mkdtemp, rm, writeFile } from 'node:fs/promises';
 import { tmpdir } from 'node:os';
 import { join } from 'node:path';
 import { describe, it } from 'node:test';
+import {
+  clearIntelPcsCollateralCache,
+  fetchIntelPcsCollateralForQuote,
+  parseTdxQuotePckInfo,
+} from './confidential-pcs-collateral.js';
 import {
   ConfigfsTsmQuoteProvider,
   SoftwareFixtureQuoteProvider,
@@ -100,6 +106,7 @@ function assertExactWorkerEnvelope(msg: WorkerToRelayMessage): void {
 
 function makeFakeWsHarness() {
   const sent: WorkerToRelayMessage[] = [];
+  const upgradeHeaders: Array<Record<string, string> | undefined> = [];
   const listeners: Record<string, Array<(e: unknown) => void>> = {};
   const socket: WebSocketLike = {
     readyState: 0,
@@ -118,7 +125,8 @@ function makeFakeWsHarness() {
     },
   };
   class FakeWebSocket {
-    constructor(_url: string) {
+    constructor(_url: string, opts?: string | string[] | { headers?: Record<string, string> }) {
+      upgradeHeaders.push(opts && typeof opts === 'object' && !Array.isArray(opts) ? opts.headers : undefined);
       return socket as unknown as FakeWebSocket;
     }
   }
@@ -140,7 +148,7 @@ function makeFakeWsHarness() {
     }
     throw new Error(`Timed out waiting for sent message "${type}" (saw: ${sent.map(m => m.type).join(',')})`);
   };
-  return { FakeWebSocket, sent, open, deliver, waitForSent };
+  return { FakeWebSocket, sent, upgradeHeaders, open, deliver, waitForSent };
 }
 
 function makeMockInference(reply = 'Private reply OK'): ConfidentialInferenceAdapter {
@@ -918,5 +926,190 @@ describe('ConfidentialWorkerRuntime (v:1 relay wire contract, revocation, crash 
     await new Promise(r => setTimeout(r, 150));
     assert.equal(reason3, 'tabs_closed_drained');
     await rm(d3, { recursive: true, force: true });
+  });
+
+  it('speaks exact browser ConfidentialTransport frames (confirm, session.seal, rpc.request, event) and sends x-briand-instance-id', async () => {
+    const workDir = await mkdtemp(join(tmpdir(), 'briand-e2e-'));
+    await mkdir(workDir, { recursive: true });
+    const harness = makeFakeWsHarness();
+    const ownerDid = 'did:dht:browser0001';
+    const kUser = crypto.getRandomValues(new Uint8Array(32));
+    const keyId = await deriveUserKeyId(kUser);
+    const seenRpc: Array<{ method: string; path: string; body?: unknown }> = [];
+
+    const runtime = new ConfidentialWorkerRuntime({
+      sessionId: 'sess-browser-0001',
+      instanceId: 'bw-browser0001',
+      zone: 'us-central1-a',
+      relayUrl: 'wss://private-api.briand.app/v1/sessions/sess-browser-0001/worker',
+      workDir,
+      manifest: TEST_MANIFEST,
+      quoteProvider: new SoftwareFixtureQuoteProvider({ allowTestFixture: true }),
+      inference: makeMockInference(),
+      dwnBackend: makeMockDwn(),
+      getAuthorizedModules: () => ['https://briand.app/modules/briand-private/v1'],
+      onEncryptedRpc: async req => {
+        seenRpc.push({ method: req.method, path: req.path, body: req.body });
+        return {
+          requestId: req.requestId,
+          status: 200,
+          headers: { 'content-type': 'application/json' },
+          body: { ok: true, echo: req.body },
+        };
+      },
+      webSocketCtor: harness.FakeWebSocket as unknown as new (
+        url: string,
+        opts?: string | string[] | { headers?: Record<string, string> },
+      ) => WebSocketLike,
+      nowMs: () => NOW_MS,
+      hardening: { env: {}, readMounts: () => `tmpfs ${workDir} tmpfs rw 0 0\n`, probeMetadata: async () => false },
+      poweroff: async () => {},
+    });
+
+    try {
+      await runtime.start();
+      assert.equal(harness.upgradeHeaders[0]?.['x-briand-instance-id'], 'bw-browser0001');
+      harness.open();
+      await harness.waitForSent('worker_hello');
+      const dev = await performBrowserHandshake(harness, 'sess-browser-0001', 'dv_browser_0001', true);
+
+      // 1. Browser `confirm` frame uses `{ confirmTag }`.
+      harness.deliver({
+        type: 'ciphertext_frame',
+        v: 1,
+        sessionId: 'sess-browser-0001',
+        deviceId: 'dv_browser_0001',
+        frame: await dev.channel.sealFrame('confirm', { confirmTag: await dev.channel.confirmTag() }),
+      });
+      const cResp = await harness.waitForSent('ciphertext_frame', 1);
+      const cOpened = await dev.channel.openFrame<{ confirmTag: string }>(cResp.frame);
+      assert.equal(cOpened.type, 'confirm');
+      assert.equal(await dev.channel.verifyConfirmTag(cOpened.payload.confirmTag), true);
+
+      // 2. Browser `session.seal` frame wraps `{ envelope, requestId }` with `userKey: { keyId, kUser }`.
+      const sealed = await sealWorkerCredentials(dev.binding, dev.binding.pkW, {
+        ownerDid,
+        grantGeneration: 2,
+        delegatedDwnSession: { ok: true },
+        userKey: { schemaVersion: 1, keyId, kUser: encodeBase64Url(kUser), createdAt: new Date(NOW_MS).toISOString() },
+        keyLockerOptOut: true,
+      });
+      harness.deliver({
+        type: 'ciphertext_frame',
+        v: 1,
+        sessionId: 'sess-browser-0001',
+        deviceId: 'dv_browser_0001',
+        frame: await dev.channel.sealFrame('session.seal', { requestId: 'req-seal-1', envelope: sealed }),
+      });
+      const sResp = await harness.waitForSent('ciphertext_frame', 2);
+      const sOpened = await dev.channel.openFrame<{
+        requestId: string;
+        ready: boolean;
+        modules: string[];
+        keyId: string;
+        keyLockerOptOut: boolean;
+      }>(sResp.frame);
+      assert.equal(sOpened.type, 'session.ready');
+      assert.equal(sOpened.payload.requestId, 'req-seal-1');
+      assert.equal(sOpened.payload.ready, true);
+      assert.equal(sOpened.payload.keyId, keyId);
+      assert.equal(sOpened.payload.keyLockerOptOut, true);
+      assert.deepEqual(sOpened.payload.modules, ['https://briand.app/modules/briand-private/v1']);
+
+      // 3. Browser `rpc.request` -> encrypted `rpc.response`.
+      harness.deliver({
+        type: 'ciphertext_frame',
+        v: 1,
+        sessionId: 'sess-browser-0001',
+        deviceId: 'dv_browser_0001',
+        frame: await dev.channel.sealFrame('rpc.request', {
+          requestId: 'req-rpc-1',
+          method: 'POST',
+          path: '/api/background/jobs',
+          headers: { 'content-type': 'application/json' },
+          body: { hello: 'private' },
+          bodyEncoding: 'json',
+        }),
+      });
+      const rResp = await harness.waitForSent('ciphertext_frame', 3);
+      const rOpened = await dev.channel.openFrame<{
+        requestId: string;
+        status: number;
+        body: { ok: boolean; echo: unknown };
+      }>(rResp.frame);
+      assert.equal(rOpened.type, 'rpc.response');
+      assert.equal(rOpened.payload.requestId, 'req-rpc-1');
+      assert.equal(rOpened.payload.status, 200);
+      assert.deepEqual(rOpened.payload.body, { ok: true, echo: { hello: 'private' } });
+      assert.equal(seenRpc.length, 1);
+
+      // 4. Encrypted change-feed `event` frame reaches verified browser device.
+      await runtime.emitEncryptedEvent('jobs', { updated: 1 });
+      const eResp = await harness.waitForSent('ciphertext_frame', 4);
+      const eOpened = await dev.channel.openFrame<{ topic: string; detail: { updated: number } }>(eResp.frame);
+      assert.equal(eOpened.type, 'event');
+      assert.equal(eOpened.payload.topic, 'jobs');
+      assert.deepEqual(eOpened.payload.detail, { updated: 1 });
+    } finally {
+      await runtime.initiateShutdown('explicit_stop');
+      await rm(workDir, { recursive: true, force: true });
+    }
+  });
+
+  it('parses real GCP C3 TDX quote PCK chain, caches Intel PCS v4 collateral, and refuses redirects/errors', async () => {
+    const fixturePath = join(import.meta.dirname, '../../tdx-verifier/tests/fixtures/gcp/sb-on-default/quote.bin');
+    assert.ok(existsSync(fixturePath), 'real GCP quote fixture missing');
+    const quoteBytes = readFileSync(fixturePath);
+    const info = parseTdxQuotePckInfo(quoteBytes);
+    assert.equal(info.fmspc, '00806F050000');
+    assert.equal(info.ca, 'platform');
+    assert.match(info.pckCertChainPem, /BEGIN CERTIFICATE/);
+
+    clearIntelPcsCollateralCache();
+    let fetchCount = 0;
+    const mockFetch: typeof fetch = async input => {
+      fetchCount += 1;
+      const url = String(input);
+      if (url.includes('/tdx/certification/v4/tcb')) {
+        return new Response(JSON.stringify({ tcbInfo: { version: 3 }, signature: 'ab'.repeat(64) }), {
+          status: 200,
+          headers: { 'tcb-info-issuer-chain': encodeURIComponent('CHAIN-TCB') },
+        });
+      }
+      if (url.includes('/tdx/certification/v4/qe/identity')) {
+        return new Response(JSON.stringify({ enclaveIdentity: { version: 2 }, signature: 'cd'.repeat(64) }), {
+          status: 200,
+          headers: { 'sgx-enclave-identity-issuer-chain': encodeURIComponent('CHAIN-QE') },
+        });
+      }
+      if (url.includes('/sgx/certification/v4/pckcrl')) {
+        return new Response(Buffer.from([0x30, 0x03, 0x01, 0x01, 0x00]), {
+          status: 200,
+          headers: { 'sgx-pck-crl-issuer-chain': encodeURIComponent('CHAIN-PCK') },
+        });
+      }
+      return new Response(Buffer.from([0x30, 0x03, 0x01, 0x01, 0xff]), { status: 200 });
+    };
+
+    const first = await fetchIntelPcsCollateralForQuote(quoteBytes, { fetch: mockFetch, nowMs: () => 1_000 });
+    assert.equal(first.cached, false);
+    assert.equal(first.fmspc, '00806F050000');
+    assert.equal(fetchCount, 4);
+    assert.equal(first.collateral.tcbInfo, '{"version":3}');
+
+    // Second call within 30 min hits RAM cache.
+    const second = await fetchIntelPcsCollateralForQuote(quoteBytes, { fetch: mockFetch, nowMs: () => 2_000 });
+    assert.equal(second.cached, true);
+    assert.equal(fetchCount, 4);
+
+    // 3xx redirect / non-2xx fails closed.
+    clearIntelPcsCollateralCache();
+    await assert.rejects(
+      () =>
+        fetchIntelPcsCollateralForQuote(quoteBytes, {
+          fetch: async () => new Response('', { status: 302, headers: { location: 'https://evil.example' } }),
+        }),
+      { code: 'PCS_FETCH_FAILED' },
+    );
   });
 });

@@ -50,10 +50,9 @@ export async function loadTdxVerifierBackend(): Promise<TdxVerifierBackend> {
   if (!wasmBackendPromise) {
     wasmBackendPromise = (async () => {
       try {
-        // Dynamic import keeps standard briand.app bundles free of TDX WASM bytes
-        // and links cleanly once `@briand/tdx-verifier` is integrated.
-        const modName = '@briand/tdx-verifier';
-        const mod = (await import(/* @vite-ignore */ modName)) as {
+        // Dynamic import keeps standard briand.app bundles lazy-split while letting
+        // Vite emit the offline Rust/WASM verifier chunk + .wasm asset into dist-private/.
+        const mod = (await import('@briand/tdx-verifier')) as {
           initTdxVerifier?: () => Promise<void>;
           createWasmTdxVerifierBackend?: () => TdxVerifierBackend;
         };

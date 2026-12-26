@@ -12,7 +12,14 @@ export interface WebSocketLike {
   addEventListener(type: 'open' | 'message' | 'close' | 'error', listener: (event: unknown) => void): void;
 }
 
-export type WebSocketConstructor = new (url: string, protocols?: string | string[]) => WebSocketLike;
+export interface WebSocketConnectOptions {
+  headers?: Record<string, string>;
+}
+
+export type WebSocketConstructor = new (
+  url: string,
+  protocolsOrOptions?: string | string[] | WebSocketConnectOptions,
+) => WebSocketLike;
 
 const WS_OPEN = 1;
 
@@ -20,6 +27,8 @@ export interface ConfidentialRelayClientOptions {
   /** Outbound WSS URL for `ConfidentialSessionDO` — MUST carry only opaque `sessionId`, never `ownerDid` or `PK_B`. */
   relayUrl: string;
   sessionId: string;
+  /** Optional outbound HTTP upgrade headers (e.g. `x-briand-instance-id` for Bun/Node `ws`). */
+  headers?: Record<string, string>;
   /** Optional custom WS constructor (for unit/fault tests). */
   webSocketCtor?: WebSocketConstructor;
   /** Maximum continuous disconnection window before firing `onDisconnectTimeout`. */
@@ -147,7 +156,9 @@ export class ConfidentialRelayClient {
     if (this.ws && this.ws.readyState === WS_OPEN) return;
     this.armDisconnectWatchdog();
 
-    const ws = new this.wsCtor(this.url.href);
+    const ws = this.options.headers
+      ? new this.wsCtor(this.url.href, { headers: this.options.headers })
+      : new this.wsCtor(this.url.href);
     this.ws = ws;
 
     ws.addEventListener('open', () => {
