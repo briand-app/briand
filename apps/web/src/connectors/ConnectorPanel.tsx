@@ -7,6 +7,7 @@ import type { Memory } from '../api.js';
 import { gatewayApi } from '../approval-service';
 import { browserBackground } from '../background-client';
 import { watchChanges } from '../change-stream';
+import { getConfidentialMcpUrl, isConfidentialMode } from '../confidential/config';
 import { browserData } from '../enbox';
 import { isConnectCancelledError } from '../error-text';
 import { MemorySuggestionCard } from '../memory/MemorySuggestionCard';
@@ -160,7 +161,11 @@ export function ConnectorPanel({
         const data = await gatewayApi<ConnectorsApiResponse>('/connectors', {}, ownerDid);
         if (!isCurrent()) return;
         setConnectors(Array.isArray(data.connectors) ? data.connectors : []);
-        setPublicSetup(data.setup ?? null);
+        setPublicSetup(
+          data.setup && isConfidentialMode()
+            ? { ...data.setup, mcpUrl: getConfidentialMcpUrl() }
+            : (data.setup ?? null),
+        );
       } catch (err) {
         if (isCurrent()) setError(errorText(err));
       } finally {

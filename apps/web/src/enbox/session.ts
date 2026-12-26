@@ -1,5 +1,6 @@
 import type { Enbox } from '@enbox/browser';
-import { BriandProtocol, type JsonData, type RecordType } from '@briand/shared/briand-protocol';
+import type { JsonData, RecordType } from '@briand/shared/briand-protocol';
+import { getActiveBriandProtocol } from '../confidential/vault';
 import type { ModuleAccess } from '@briand/shared/record-schema';
 import { ACCESS_PERMISSIONS as accessPermissions, hasDelegatedModuleGrants } from '../browser-protocols';
 import { hasModulePermission } from './auth-helpers';
@@ -127,7 +128,7 @@ export async function createDurableRecord<T>(
   owner: string,
 ): Promise<T> {
   const api = await client.localAccess(owner);
-  const record = await api.using(BriandProtocol).records.create(type, { data });
+  const record = await api.using(getActiveBriandProtocol()).records.create(type, { data });
   await setPendingRecord(
     client,
     owner,
@@ -147,7 +148,7 @@ export async function updateDurableRecord<T>(
   owner: string,
 ): Promise<T> {
   const api = await client.localAccess(owner);
-  const record = await api.using(BriandProtocol).records.read(type, id);
+  const record = await api.using(getActiveBriandProtocol()).records.read(type, id);
   if (!record) throw new BrowserDataError('The local operation record is unavailable.', 404);
   await record.update({ data: { ...(await record.value()), ...changes } });
   await setPendingRecord(client, owner, { protocol: 'core', type, id }, { type, id, version: pendingVersion(record) });

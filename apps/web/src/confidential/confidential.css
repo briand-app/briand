@@ -1,0 +1,159 @@
+.confidential-badge-wrap {
+  position: relative;
+  display: inline-flex;
+  align-items: center;
+}
+
+.confidential-badge {
+  display: inline-flex;
+  align-items: center;
+  gap: 6px;
+  padding: 5px 10px;
+  border-radius: 999px;
+  border: 1px solid var(--line);
+  background: var(--surface);
+  color: var(--ink-2);
+  font: inherit;
+  font-size: 12px;
+  font-weight: 600;
+  line-height: 1.2;
+  cursor: pointer;
+  white-space: nowrap;
+}
+
+.confidential-badge:hover {
+  background: var(--surface-2);
+}
+
+.confidential-badge.is-active {
+  border-color: var(--success);
+  background: var(--success-soft);
+  color: var(--success-ink);
+}
+
+.confidential-badge.is-idle {
+  border-color: var(--line);
+  background: var(--surface);
+  color: var(--ink-2);
+}
+
+.confidential-badge.is-verifying {
+  border-color: var(--accent-line);
+  background: var(--accent-softer);
+  color: var(--accent-ink);
+}
+
+.confidential-badge.is-failed {
+  border-color: var(--danger-line);
+  background: var(--danger-soft);
+  color: var(--danger-ink);
+}
+
+.confidential-popover {
+  position: absolute;
+  top: calc(100% + 8px);
+  right: 0;
+  z-index: 60;
+  width: min(340px, calc(100vw - 24px));
+  padding: 14px;
+  border: 1px solid var(--line);
+  border-radius: var(--radius);
+  background: var(--surface);
+  color: var(--ink);
+  box-shadow: var(--shadow-hover);
+  display: grid;
+  gap: 10px;
+  font-size: 13px;
+}
+
+.confidential-popover-head {
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  gap: 8px;
+}
+
+.confidential-kv {
+  margin: 0;
+  display: grid;
+  gap: 6px;
+}
+
+.confidential-kv div {
+  display: grid;
+  gap: 2px;
+}
+
+.confidential-kv dt {
+  font-size: 11px;
+  text-transform: uppercase;
+  letter-spacing: 0.04em;
+  color: var(--ink-3);
+}
+
+.confidential-kv dd {
+  margin: 0;
+  font-family: var(--mono);
+  font-size: 11.5px;
+  word-break: break-all;
+  color: var(--ink-2);
+}
+
+.shared-collection-warning {
+  display: flex;
+  align-items: flex-start;
+  gap: 10px;
+  padding: 10px 12px;
+  border: 1px solid var(--warn-line);
+  border-radius: var(--radius-sm);
+  background: var(--warn-soft);
+  color: var(--warn-ink);
+  font-size: 13px;
+  line-height: 1.4;
+}
+
+.shared-collection-warning svg {
+  flex: 0 0 auto;
+  margin-top: 2px;
+}
+
+.shared-collection-warning-body {
+  display: grid;
+  gap: 4px;
+}
+
+.shared-collection-warning-body a {
+  color: inherit;
+  font-weight: 600;
+  text-decoration: underline;
+  width: fit-content;
+}
+
+.private-preview-notice {
+  display: flex;
+  align-items: center;
+  gap: 8px;
+  padding: 8px 12px;
+  border-bottom: 1px solid var(--line);
+  background: var(--accent-softer);
+  color: var(--accent-ink);
+  font-size: 12px;
+}
+
+.private-published-card {
+  display: grid;
+  justify-items: center;
+  gap: 12px;
+  padding: 28px 20px;
+  text-align: center;
+  color: var(--ink-2);
+}
+
+.confidential-disclosure-list {
+  margin: 8px 0 0;
+  padding-left: 18px;
+  display: grid;
+  gap: 4px;
+  color: var(--ink-2);
+  font-size: 12.5px;
+}

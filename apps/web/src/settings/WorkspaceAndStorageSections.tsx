@@ -2,6 +2,7 @@ import { useState } from 'react';
 import { ExternalLink, HardDrive, LoaderCircle, PauseCircle, RefreshCw, Server } from 'lucide-react';
 import type { AccountDwnNodeStatus, AccountOverviewResponse } from '../api';
 import { browserBackground } from '../background-client';
+import { isConfidentialMode } from '../confidential/config';
 import { formatBytes, formatHost } from '../format';
 import { retrySignInNow } from '../inference-auth';
 import { errorText } from '../shared/ui';
@@ -128,7 +129,11 @@ export function NodeStorageSection({
         {storage.resolutionError && <p className="field-hint">{storage.resolutionError}</p>}
 
         {storage.dwnNodes.length === 0 ? (
-          <p className="settings-note">No storage is linked to this account yet.</p>
+          <p className="settings-note">
+            {isConfidentialMode()
+              ? 'Private mode does not inspect your Enbox Node from Cloudflare. Manage storage directly in Enbox Wallet.'
+              : 'No storage is linked to this account yet.'}
+          </p>
         ) : (
           <div className="dwn-node-list">
             {storage.dwnNodes.map(node => {

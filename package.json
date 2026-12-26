@@ -21,6 +21,8 @@
   "workspaces": [
     "packages/modules",
     "packages/shared",
+    "packages/tdx-verifier",
+    "packages/key-locker",
     "packages/microapp-runtime",
     "packages/server",
     "apps/web"

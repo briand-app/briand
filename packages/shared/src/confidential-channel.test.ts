@@ -1,0 +1,212 @@
+import assert from 'node:assert/strict';
+import test from 'node:test';
+import { generateWorkspaceUserKey } from './briand-private-protocol.js';
+import {
+  CONFIDENTIAL_CHANNEL_VERSION,
+  type ConfidentialChannelBinding,
+  QUEUE_ENVELOPE_VERSION,
+  QueueKeyMismatchError,
+  computeReportDataCommitment,
+  constantTimeEqual,
+  createConfidentialChannel,
+  decryptQueueEnvelope,
+  encryptQueueEnvelope,
+  generateChallengeB,
+  generateX25519RawKeyPair,
+  sealWorkerCredentials,
+  unsealWorkerCredentials,
+} from './confidential-channel.js';
+
+const SAMPLE_QUOTE_HASH = 'a'.repeat(64);
+const ALT_QUOTE_HASH = 'b'.repeat(64);
+
+async function makePair() {
+  const browserKeys = await generateX25519RawKeyPair();
+  const workerKeys = await generateX25519RawKeyPair();
+  const challengeB = generateChallengeB();
+  const sessionId = 'sess-0194f000-test';
+  const browserBinding: ConfidentialChannelBinding = {
+    version: CONFIDENTIAL_CHANNEL_VERSION,
+    sessionId,
+    quoteHash: SAMPLE_QUOTE_HASH,
+    challengeB,
+    pkB: browserKeys.publicKeyBase64Url,
+    pkW: workerKeys.publicKeyBase64Url,
+    role: 'browser',
+    peerRole: 'worker',
+  };
+  const workerBinding: ConfidentialChannelBinding = {
+    ...browserBinding,
+    role: 'worker',
+    peerRole: 'browser',
+  };
+  return { browserKeys, workerKeys, browserBinding, workerBinding };
+}
+
+test('computeReportDataCommitment binds all fields and exposes PK_W in bytes 32..64', async () => {
+  const { browserKeys, workerKeys, browserBinding } = await makePair();
+  const rd = await computeReportDataCommitment({
+    challengeB: browserBinding.challengeB,
+    pkB: browserKeys.publicKeyRaw,
+    pkW: workerKeys.publicKeyRaw,
+    sessionId: browserBinding.sessionId,
+    role: 'worker',
+  });
+  assert.equal(rd.byteLength, 64);
+  assert.equal(constantTimeEqual(rd.subarray(32, 64), workerKeys.publicKeyRaw), true);
+
+  const rdOtherSession = await computeReportDataCommitment({
+    challengeB: browserBinding.challengeB,
+    pkB: browserKeys.publicKeyRaw,
+    pkW: workerKeys.publicKeyRaw,
+    sessionId: 'sess-other',
+    role: 'worker',
+  });
+  assert.equal(constantTimeEqual(rd.subarray(0, 32), rdOtherSession.subarray(0, 32)), false);
+
+  const rdOtherRole = await computeReportDataCommitment({
+    challengeB: browserBinding.challengeB,
+    pkB: browserKeys.publicKeyRaw,
+    pkW: workerKeys.publicKeyRaw,
+    sessionId: browserBinding.sessionId,
+    role: 'key-locker',
+  });
+  assert.equal(constantTimeEqual(rd.subarray(0, 32), rdOtherRole.subarray(0, 32)), false);
+});
+
+test('bidirectional channel enforces transcript binding, monotonic seq, direction, role, and zeroize', async () => {
+  const { browserKeys, workerKeys, browserBinding, workerBinding } = await makePair();
+  const browser = await createConfidentialChannel({
+    binding: browserBinding,
+    localPrivateKey: browserKeys.privateKey,
+    isInitiator: true,
+  });
+  const worker = await createConfidentialChannel({
+    binding: workerBinding,
+    localPrivateKey: workerKeys.privateKey,
+    isInitiator: false,
+  });
+
+  // Mutual handshake confirmation tags
+  assert.equal(await worker.verifyConfirmTag(await browser.confirmTag()), true);
+  assert.equal(await browser.verifyConfirmTag(await worker.confirmTag()), true);
+  // Reflecting own confirm tag must fail
+  assert.equal(await browser.verifyConfirmTag(await browser.confirmTag()), false);
+
+  // Bidirectional frame exchange
+  const f0 = await browser.sealFrame('job_submit', { text: 'hello enclave' });
+  assert.equal(f0.seq, 0);
+  assert.equal(f0.direction, 'i2r');
+  const opened0 = await worker.openFrame<{ text: string }>(f0);
+  assert.equal(opened0.type, 'job_submit');
+  assert.deepEqual(opened0.payload, { text: 'hello enclave' });
+
+  const r0 = await worker.sealFrame('job_ack', { ok: true });
+  assert.equal(r0.seq, 0);
+  assert.equal(r0.direction, 'r2i');
+  assert.deepEqual((await browser.openFrame(r0)).payload, { ok: true });
+
+  const f1 = await browser.sealFrame('ping', { n: 1 });
+  const f2 = await browser.sealFrame('ping', { n: 2 });
+
+  // Replay rejected
+  await assert.rejects(() => worker.openFrame(f0), /replay|sequence/i);
+  // Out-of-order / skipped frame rejected without advancing seq
+  await assert.rejects(() => worker.openFrame(f2), /replay|sequence/i);
+  assert.equal(worker.getNextRecvSeq(), 1);
+  // Valid f1 still succeeds after rejected bad frames
+  assert.deepEqual((await worker.openFrame(f1)).payload, { n: 1 });
+  // Swapped frame type rejected by AAD
+  await assert.rejects(() => worker.openFrame({ ...f2, type: 'evil' }));
+  // Direction reflection rejected
+  await assert.rejects(() => browser.openFrame(f2), /direction/i);
+  // Role swap rejected
+  await assert.rejects(() => worker.openFrame({ ...f2, senderRole: 'mcp-ingress' }), /senderRole/i);
+  // Session swap rejected
+  await assert.rejects(() => worker.openFrame({ ...f2, sessionId: 'sess-other' }), /sessionId/i);
+
+  // Mismatched quoteHash derives incompatible keys
+  const mismatchedWorker = await createConfidentialChannel({
+    binding: { ...workerBinding, quoteHash: ALT_QUOTE_HASH },
+    localPrivateKey: workerKeys.privateKey,
+    isInitiator: false,
+  });
+  const freshFrame = await browser.sealFrame('secret', { v: 1 });
+  await assert.rejects(() => mismatchedWorker.openFrame(freshFrame));
+
+  // Zeroized channel refuses operations
+  browser.zeroize();
+  await assert.rejects(() => browser.sealFrame('after_close', {}), /zeroized/i);
+});
+
+test('sealWorkerCredentials binds ephemeral sealing to full channel context', async () => {
+  const { workerKeys, browserBinding } = await makePair();
+  const payload = { kUser: 'deadbeef', keyId: '0123456789abcdef', delegate: 'opaque' };
+  const envelope = await sealWorkerCredentials(browserBinding, workerKeys.publicKeyRaw, payload);
+
+  const unsealed = await unsealWorkerCredentials(envelope, workerKeys.privateKey, browserBinding);
+  assert.deepEqual(unsealed, payload);
+
+  // Wrong quoteHash, challengeB, sessionId, role, or tampered ciphertext all fail closed.
+  await assert.rejects(() =>
+    unsealWorkerCredentials(envelope, workerKeys.privateKey, { ...browserBinding, quoteHash: ALT_QUOTE_HASH }),
+  );
+  await assert.rejects(() =>
+    unsealWorkerCredentials(envelope, workerKeys.privateKey, { ...browserBinding, sessionId: 'wrong-session' }),
+  );
+  await assert.rejects(() =>
+    unsealWorkerCredentials(envelope, workerKeys.privateKey, { ...browserBinding, role: 'mcp-ingress' }),
+  );
+  await assert.rejects(() =>
+    unsealWorkerCredentials({ ...envelope, quoteHash: ALT_QUOTE_HASH }, workerKeys.privateKey, browserBinding),
+  );
+});
+
+test('K_user queue envelopes enforce AAD binding, unique nonces, and keyId mismatch errors', async () => {
+  const k1 = await generateWorkspaceUserKey();
+  const k2 = await generateWorkspaceUserKey();
+
+  const baseAad = {
+    workspace: 'ws-private-1',
+    jobId: 'job-101',
+    field: 'checkpoint_ct' as const,
+    direction: 'worker_to_queue' as const,
+  };
+
+  const env1 = await encryptQueueEnvelope(k1.keyBytes, baseAad, { op: 'write-record', step: 1 });
+  const env2 = await encryptQueueEnvelope(k1.keyBytes, baseAad, { op: 'write-record', step: 1 });
+  assert.notEqual(env1.nonce, env2.nonce);
+  assert.equal(env1.keyId, k1.keyId);
+
+  const expected = { ...baseAad, keyId: k1.keyId, version: QUEUE_ENVELOPE_VERSION };
+  assert.deepEqual(await decryptQueueEnvelope(k1.keyBytes, env1, expected), { op: 'write-record', step: 1 });
+
+  // Stale K_user raises QueueKeyMismatchError
+  await assert.rejects(
+    () => decryptQueueEnvelope(k2.keyBytes, env1, expected),
+    (err: unknown) => err instanceof QueueKeyMismatchError && err.code === 'KEY_ID_MISMATCH',
+  );
+
+  // Field, jobId, workspace, and direction swaps all fail closed
+  await assert.rejects(() => decryptQueueEnvelope(k1.keyBytes, env1, { ...expected, field: 'result' }));
+  await assert.rejects(() => decryptQueueEnvelope(k1.keyBytes, env1, { ...expected, jobId: 'job-202' }));
+  await assert.rejects(() => decryptQueueEnvelope(k1.keyBytes, env1, { ...expected, workspace: 'ws-other' }));
+  await assert.rejects(() => decryptQueueEnvelope(k1.keyBytes, env1, { ...expected, direction: 'browser_to_worker' }));
+
+  // Delimiter-injection immunity
+  const tricky = await encryptQueueEnvelope(
+    k1.keyBytes,
+    { workspace: 'a\0b', jobId: 'c', field: 'submission', direction: 'browser_to_worker' },
+    { msg: 'hi' },
+  );
+  await assert.rejects(() =>
+    decryptQueueEnvelope(k1.keyBytes, tricky, {
+      workspace: 'a',
+      jobId: 'b\0c',
+      keyId: k1.keyId,
+      field: 'submission',
+      direction: 'browser_to_worker',
+      version: QUEUE_ENVELOPE_VERSION,
+    }),
+  );
+});

@@ -4,12 +4,14 @@ import { Convert } from '@enbox/common';
 import { DataStream, PermissionsModule } from '@enbox/dwn-sdk-js';
 import { sealDelegatedSessionForMachine } from '@briand/shared/capability-contract';
 import type { ModuleAccess } from '@briand/shared/record-schema';
-import { BACKGROUND_CONTEXT_ID, internalWorkspaceBundle } from '@briand/shared/workspace-protocol';
+import { BACKGROUND_CONTEXT_ID } from '@briand/shared/workspace-protocol';
 import {
   ACCESS_PERMISSIONS as accessPermissions,
   browserTypedProtocol,
   findDirectoryBundle,
 } from '../browser-protocols';
+import { isConfidentialMode } from '../confidential/config';
+import { detectStandardSharedCollections, getActiveInternalWorkspaceBundle } from '../confidential/vault';
 import { baseIdentityBundles, buildApplicationManifest, mergeStoredSessionRevocations } from './auth-helpers';
 import type { BrowserDataClient } from './client';
 import { ACCESS_RANK, BrowserDataError, type ApprovedBundle } from './types';
@@ -162,7 +164,8 @@ export async function syncRemoteGrantsForClient(
   for (const [moduleUri, remoteAccess] of remoteModuleAccess) {
     const prevSaved = beforeByModule.get(moduleUri);
     const existing = nextByModule.get(moduleUri);
-    const resolved = existing ?? internalWorkspaceBundle(moduleUri) ?? findDirectoryBundle(moduleUri, existingSaved);
+    const resolved =
+      existing ?? getActiveInternalWorkspaceBundle(moduleUri) ?? findDirectoryBundle(moduleUri, existingSaved);
     if (!resolved) continue;
 
     const prevAccess = existing?.walletAccess;
@@ -238,6 +241,9 @@ export async function syncRemoteGrantsForClient(
 
   if (!(await isCurrentSession())) return { addedModules: [] };
   const resultModules = [...addedModules];
+  if (isConfidentialMode()) {
+    void detectStandardSharedCollections(api, ownerDid, [...remoteModuleAccess.keys()]).catch(() => {});
+  }
   if (importedCount > 0 || resultModules.length > 0) {
     client.clearInFlightQueries();
     client.grantsChanged(resultModules);
@@ -245,15 +251,26 @@ export async function syncRemoteGrantsForClient(
   return { addedModules: resultModules };
 }
 
-/** Reuse the wallet approval already given to Briand. Credentials exist only
- * inside this call until sealed to the worker's verified public key. */
-export async function sealWorkspaceSessionForClient(
+/**
+ * Exports the active delegated DWN session payload purely in memory for HPKE sealing
+ * directly to a verified GCP Intel TDX worker (`sealWorkerCredentials`). Never transmit
+ * the returned object unsealed across any network boundary.
+ */
+export async function exportDelegatedSessionPayloadForClient(
   client: BrowserDataClient,
-  machineId: string,
-  machinePublicKeyJwk: JsonWebKey,
-  grantGeneration: number,
-) {
-  const api = await client.access();
+  expectedOwner?: string,
+): Promise<{
+  ownerDid: string;
+  providerDid: string;
+  delegatePortableDid: unknown;
+  delegateGrants: unknown[];
+  sessionRevocations: Array<{ grantId: string; revocationGrantId: string }>;
+  dwnEndpoints: string[];
+  scopeProtocols: string[];
+  moduleRequests: Array<{ module: Record<string, unknown>; permissions: ModuleAccess[] }>;
+  createdAt: string;
+}> {
+  const api = await client.access(expectedOwner);
   const ownerDid = api.connectedDid;
   const delegateDid = api.delegateDid;
   if (!delegateDid || delegateDid === ownerDid) throw new BrowserDataError('Reconnect your wallet to continue.', 401);
@@ -264,8 +281,6 @@ export async function sealWorkspaceSessionForClient(
     grantor: ownerDid,
     checkRevoked: true,
   });
-  // ModulesQuery grants are intentionally non-delegated: the same Briand
-  // signer uses them in both runtimes. Keep them with the record grants.
   const active = entries.filter(({ grant }) => Date.parse(grant.dateExpires) > Date.now());
   const allowedProtocols = [
     ...new Set(
@@ -280,12 +295,10 @@ export async function sealWorkspaceSessionForClient(
   ];
   const bundles = await client.approvedBundles();
   for (const module of allowedProtocols) {
-    const bundle = internalWorkspaceBundle(module) ?? findDirectoryBundle(module, bundles);
+    const bundle = getActiveInternalWorkspaceBundle(module) ?? findDirectoryBundle(module, bundles);
     if (bundle && !bundles.some(item => item.definition.module === module)) bundles.push(bundle);
   }
   const application = buildApplicationManifest(bundles);
-  // Restore exactly the granted methods; the browser may have a read-only
-  // domain grant, or older grants broader than its current feature needs.
   const moduleRequests = application.modules
     .filter(entry => allowedProtocols.includes(entry.module.definition.module))
     .map(entry => {
@@ -299,7 +312,7 @@ export async function sealWorkspaceSessionForClient(
       const permissions = accessPermissions.delete.filter(permission =>
         methods.has(permission === 'read' ? 'Read' : permission === 'write' ? 'Write' : 'Delete'),
       );
-      return { module: entry.module.definition, permissions };
+      return { module: entry.module.definition as unknown as Record<string, unknown>, permissions };
     });
   const delegateGrants = active.map(({ message }) => ({
     recordId: message.recordId,
@@ -317,31 +330,48 @@ export async function sealWorkspaceSessionForClient(
       : [],
   );
   const dwnEndpoints = await api.agent.dwn.getRemoteDwnEndpointUrls(ownerDid);
-  // did:jwk exports its signing verification method only. Include the derived
-  // agreement key, as the wallet refresh path does, so the worker can unwrap
-  // delivered grant keys and decrypt records after the browser closes.
   const { portableDid: delegatePortableDid } = await ensureDelegateX25519PrivateKey(
     await api.agent.did.export({ didUri: delegateDid }),
   );
   if (client.snapshot.did !== ownerDid || client.enbox !== api)
     throw new BrowserDataError('The connected wallet changed.', 409);
+  return {
+    ownerDid,
+    providerDid: ownerDid,
+    delegatePortableDid,
+    delegateGrants,
+    sessionRevocations,
+    dwnEndpoints,
+    scopeProtocols: allowedProtocols,
+    moduleRequests,
+    createdAt: new Date().toISOString(),
+  };
+}
+
+/** Reuse the wallet approval already given to Briand. Credentials exist only
+ * inside this call until sealed to the worker's verified public key. */
+export async function sealWorkspaceSessionForClient(
+  client: BrowserDataClient,
+  machineId: string,
+  machinePublicKeyJwk: JsonWebKey,
+  grantGeneration: number,
+) {
+  if (isConfidentialMode()) {
+    throw new BrowserDataError(
+      'Legacy plaintext-gateway session sealing is disabled in confidential mode. Use the verified TDX channel.',
+      410,
+    );
+  }
+  const sessionPayload = await exportDelegatedSessionPayloadForClient(client);
+  const ownerDid = sessionPayload.ownerDid;
+  const allowedProtocols = sessionPayload.scopeProtocols;
   const envelope = await sealDelegatedSessionForMachine({
     ownerDid,
     contextId: BACKGROUND_CONTEXT_ID,
     machineId,
     grantGeneration,
     machinePublicKeyJwk,
-    sessionPayload: {
-      ownerDid,
-      providerDid: ownerDid,
-      delegatePortableDid,
-      delegateGrants,
-      sessionRevocations,
-      dwnEndpoints,
-      scopeProtocols: allowedProtocols,
-      moduleRequests,
-      createdAt: new Date().toISOString(),
-    },
+    sessionPayload,
   });
   return { grantGeneration, allowedProtocols, envelope };
 }

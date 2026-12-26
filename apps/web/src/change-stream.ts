@@ -1,5 +1,7 @@
-import type { BackgroundJob } from '@briand/shared/background-jobs';
 import { backgroundApi, openChangeStream } from './background-client';
+import type { BackgroundJob } from '@briand/shared/background-jobs';
+import { isConfidentialMode } from './confidential/config';
+import { confidentialTransport } from './confidential/transport';
 
 /** Gateway state a view can watch: jobs, the connector queue, reviews, save receipts, apps, the module directory, or routines. */
 export type ChangeTopic =
@@ -84,7 +86,15 @@ export class ChangeStream {
 
   constructor(deps: ChangeStreamDeps = {}) {
     this.openStreamFn = deps.openStream ?? openChangeStream;
-    this.fetchEventsFn = deps.fetchEvents ?? (path => backgroundApi<{ events: unknown[]; cursor?: number }>(path));
+    this.fetchEventsFn =
+      deps.fetchEvents ??
+      (path =>
+        isConfidentialMode()
+          ? confidentialTransport.relayJson<{ jobs?: unknown[] }>('/v1/queue/jobs').then(
+              data => ({ events: Array.isArray(data.jobs) ? data.jobs : [] }),
+              () => ({ events: [] }),
+            )
+          : backgroundApi<{ events: unknown[]; cursor?: number }>(path));
     this.debounceMs = deps.debounceMs ?? DEBOUNCE_MS;
   }
 

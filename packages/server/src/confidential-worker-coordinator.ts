@@ -1,0 +1,163 @@
+import { randomBytes } from 'node:crypto';
+import type { BackgroundDataOperation, BackgroundDataResult } from '@briand/shared/background-data';
+import { getBackgroundDataOperationMeta } from '@briand/shared/background-data';
+import { BackgroundJobLedger } from './background-jobs.js';
+import { BackgroundJobRunner, type JobDiagnosticEvent } from './background-job-runner.js';
+import type { CheckpointOutboxState } from './confidential-contracts.js';
+import { ConfidentialSecurityError } from './confidential-contracts.js';
+
+export interface ConfidentialCoordinatorOptions {
+  /** Strictly bound to ONE owner DID established by the verified delegate. */
+  ownerDid: string;
+  /** Executes the DWN operation against the RAM-only `BackgroundDwnStore`. */
+  executeDwn: (op: BackgroundDataOperation, assertActive: () => void) => Promise<BackgroundDataResult>;
+  /** Persists a credential-free `checkpoint_ct` before any DWN write executes. */
+  onBeforeDwnWrite?: (checkpoint: CheckpointOutboxState) => Promise<void>;
+  /** Clears `checkpoint_ct` after the DWN confirms the write. */
+  onDwnWriteConfirmed?: (operationId: string, jobId: string) => Promise<void>;
+  /** Optional non-sensitive diagnostic hook (codes/stages/status only). */
+  onJobDiagnostic?: (event: JobDiagnosticEvent) => void;
+  /** Optional ephemeral key for in-RAM job ledger sealing (destroyed on zeroize). */
+  ledgerSecret?: Buffer;
+  /** Optional poll interval for the in-RAM job runner (ms). */
+  pollMs?: number;
+}
+
+/**
+ * In-RAM single-tenant coordinator passed to `BackgroundWorkspace` inside a GCP Intel TDX guest.
+ *
+ * Replaces `CloudCoordinator` inside the measured VM:
+ * - Zero disk/R2/BRST01/BRST02 snapshots (`:memory:` SQLite only).
+ * - Zero gateway HTTP calls, zero `CloudflareContainerProvisioner`, zero `/internal/worker/*`.
+ * - Strictly enforces single-tenant `ownerDid` binding.
+ * - Hooks credential-free `checkpoint_ct` persistence before writes and clears on confirm.
+ */
+export class ConfidentialWorkerCoordinator {
+  readonly ownerDid: string;
+  readonly jobs: BackgroundJobLedger;
+  readonly jobRunner: BackgroundJobRunner;
+  private readonly ledgerSecret: Buffer;
+  private closed = false;
+
+  constructor(private readonly options: ConfidentialCoordinatorOptions) {
+    if (!options.ownerDid || !options.ownerDid.startsWith('did:')) {
+      throw new ConfidentialSecurityError('Confidential coordinator requires a valid ownerDid.', 'INVALID_OWNER', 400);
+    }
+    this.ownerDid = options.ownerDid;
+    this.ledgerSecret = options.ledgerSecret ? Buffer.from(options.ledgerSecret) : randomBytes(32);
+    this.jobs = new BackgroundJobLedger({
+      path: ':memory:',
+      secret: this.ledgerSecret,
+    });
+    this.jobRunner = new BackgroundJobRunner(this.jobs, {
+      pollMs: options.pollMs ?? 150,
+      onDiagnostic: options.onJobDiagnostic,
+    });
+  }
+
+  async ready(): Promise<void> {
+    if (this.closed) {
+      throw new ConfidentialSecurityError('Confidential coordinator is closed.', 'COORDINATOR_CLOSED', 409);
+    }
+  }
+
+  private assertOwner(ownerDid: string): void {
+    if (ownerDid !== this.ownerDid) {
+      throw new ConfidentialSecurityError(
+        'Cross-account access refused inside single-tenant TDX worker.',
+        'WRONG_OWNER',
+        403,
+      );
+    }
+  }
+
+  async executeBackgroundData(
+    ownerDid: string,
+    request: BackgroundDataOperation,
+    context?: { signal?: AbortSignal; assertActive?: () => void; expiresAt?: () => number },
+  ): Promise<BackgroundDataResult> {
+    if (this.closed) {
+      throw new ConfidentialSecurityError('Confidential coordinator is closed.', 'COORDINATOR_CLOSED', 409);
+    }
+    this.assertOwner(ownerDid);
+    const assertActive = () => {
+      context?.signal?.throwIfAborted();
+      context?.assertActive?.();
+      if (context?.expiresAt && Date.now() >= context.expiresAt()) {
+        throw new ConfidentialSecurityError('Job lease expired.', 'JOB_LEASE_LOST', 409);
+      }
+    };
+    assertActive();
+
+    const meta = getBackgroundDataOperationMeta(request);
+    const isMutating = meta.kind === 'write' || meta.kind === 'delete';
+    const operationId =
+      ('operationId' in request && typeof request.operationId === 'string' && request.operationId) ||
+      `${request.sourceJobId ?? 'op'}-${randomBytes(8).toString('hex')}`;
+    const jobId = request.sourceJobId ?? 'direct';
+
+    if (isMutating && this.options.onBeforeDwnWrite) {
+      const moduleUri = 'module' in request && typeof request.module === 'string' ? request.module : '';
+      const pathVal = 'path' in request && typeof request.path === 'string' ? request.path : '';
+      const recordId = 'recordId' in request && typeof request.recordId === 'string' ? request.recordId : '';
+      const expectedCid =
+        'expectedDataCid' in request && typeof request.expectedDataCid === 'string' ? request.expectedDataCid : null;
+      await this.options.onBeforeDwnWrite({
+        operationId,
+        jobId,
+        kind: meta.kind === 'delete' ? 'delete' : 'write',
+        module: moduleUri,
+        path: pathVal,
+        recordId,
+        expectedDataCid: expectedCid,
+        targetDataCid: '',
+        digest: '',
+        createdAt: new Date().toISOString(),
+      });
+    }
+
+    const result = await this.options.executeDwn(request, assertActive);
+
+    if (isMutating && this.options.onDwnWriteConfirmed) {
+      await this.options.onDwnWriteConfirmed(operationId, jobId);
+    }
+    return result;
+  }
+
+  async storeMachineDelegatedSession(): Promise<{ ok: true }> {
+    throw new ConfidentialSecurityError(
+      'External gateway delegated-session push is disabled inside the TDX worker.',
+      'GATEWAY_PUSH_DISABLED',
+      403,
+    );
+  }
+
+  async evictMachineDelegatedSession(): Promise<{ ok: true }> {
+    return { ok: true };
+  }
+
+  async suspendMachine(): Promise<{ ok: true }> {
+    return { ok: true };
+  }
+
+  async purgeOwner(ownerDid: string): Promise<{ ok: true }> {
+    this.assertOwner(ownerDid);
+    return { ok: true };
+  }
+
+  hasActiveJobs(): boolean {
+    return this.jobs.list(this.ownerDid, { activeOnly: true, limit: 1 }).length > 0;
+  }
+
+  async close(): Promise<void> {
+    if (this.closed) return;
+    this.closed = true;
+    await this.jobRunner.close();
+    try {
+      this.jobs.close();
+    } catch {
+      /* ignore close errors */
+    }
+    this.ledgerSecret.fill(0);
+  }
+}

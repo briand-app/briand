@@ -15,6 +15,7 @@
   },
   "dependencies": {
     "@briand/shared": "workspace:*",
+    "@briand/tdx-verifier": "workspace:*",
     "@cloudflare/blindrsa-ts": "^0.4.6",
     "@enbox/agent": "0.8.59",
     "@enbox/api": "0.6.103",
@@ -50,6 +51,7 @@
     "dev": "vite --host 127.0.0.1",
     "check": "tsc --noEmit",
     "build": "tsc --noEmit && vite build",
-    "build:pages": "bun run build && node scripts/build-pages.mjs"
+    "build:pages": "bun run build && node scripts/build-pages.mjs",
+    "build:private": "tsc --noEmit && VITE_CONFIDENTIAL_MODE=1 VITE_API_ORIGIN=https://private-api.briand.app vite build --outDir dist-private && node scripts/build-private.mjs"
   }
 }

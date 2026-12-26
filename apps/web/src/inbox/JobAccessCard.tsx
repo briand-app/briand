@@ -12,7 +12,8 @@ import {
   type JobPermission,
 } from '../job-access';
 import type { ApprovalReason } from '../wallet-approval';
-import { APPS_PROTOCOL_URI, internalWorkspaceBundle } from '@briand/shared/workspace-protocol';
+import { SharedCollectionWarning } from '../confidential/SharedCollectionWarning';
+import { getActiveBriandProtocolUri, getActiveInternalWorkspaceBundle } from '../confidential/vault';
 import { errorText } from '../shared/ui';
 
 export function JobAccessCard({
@@ -29,14 +30,16 @@ export function JobAccessCard({
   const requester = permission.connectorName || 'Briand';
   const nameOf = (uri: string) => {
     const bundle = findDirectoryBundle(uri);
-    return (bundle ? moduleTitle(bundle) : undefined) || internalWorkspaceBundle(uri)?.label || uri;
+    return (bundle ? moduleTitle(bundle) : undefined) || getActiveInternalWorkspaceBundle(uri)?.label || uri;
   };
   const joinList = (items: string[]) =>
     items.length > 1 ? `${items.slice(0, -1).join(', ')} and ${items.at(-1)}` : (items[0] ?? '');
   const names = permission.modules.map(nameOf);
   const list = joinList(names);
   const savingApp =
-    permission.access === 'write' && permission.modules.length === 1 && permission.modules[0] === APPS_PROTOCOL_URI;
+    permission.access === 'write' &&
+    permission.modules.length === 1 &&
+    permission.modules[0] === getActiveBriandProtocolUri();
   const verbFor = (level: 'read' | 'write' | 'delete') =>
     ({ read: 'read', write: 'read and save', delete: 'read, save and remove' })[level];
   const description = (() => {
@@ -62,6 +65,10 @@ export function JobAccessCard({
       <div className="job-description">
         <h3>{savingApp ? 'Save this app to your wallet' : `Allow access to ${list}`}</h3>
         <p>{description}</p>
+        <SharedCollectionWarning
+          moduleUris={permission.modules}
+          labels={Object.fromEntries(permission.modules.map(uri => [uri, nameOf(uri)]))}
+        />
         <div className="review-actions">
           <button className="button primary" disabled={busy} onClick={onApprove}>
             {busy ? 'Waiting for your wallet…' : 'Allow access'}

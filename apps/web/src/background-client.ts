@@ -1,11 +1,19 @@
 import { useSyncExternalStore } from 'react';
 import { browserData, browserProtocols } from './enbox';
+import { clearInferenceSessionToken } from './api';
 import { gatewayApi, gatewayFetch, type GatewayApiOptions } from './approval-service';
 import { errorCodeOf, isTransientWorkspaceConnectError } from './error-text';
-import { retrySignInNow } from './inference-auth';
+import { ensureInferenceSession, retrySignInNow } from './inference-auth';
 import { requestedAccess, type ModuleAccessRequest } from '@briand/shared/record-schema';
-import { internalWorkspaceBundle } from '@briand/shared/workspace-protocol';
 import type { BackgroundJob, BackgroundJobKind, JobSteeringNote, TurnPlanStep } from '@briand/shared/background-jobs';
+import { isConfidentialMode } from './confidential/config';
+import { confidentialTransport } from './confidential/transport';
+import {
+  clearCachedWorkspaceUserKey,
+  detectStandardSharedCollections,
+  ensureWorkspaceUserKey,
+  getActiveInternalWorkspaceBundle,
+} from './confidential/vault';
 
 export async function backgroundApi<T>(
   path: string,
@@ -26,6 +34,14 @@ export async function backgroundApi<T>(
 
 /** Opens the Gateway change stream (see `change-stream.ts`) with the same session checks as `backgroundApi`. */
 export async function openChangeStream(owner: string, signal: AbortSignal): Promise<Response> {
+  if (isConfidentialMode()) {
+    const enbox = await browserData.localAccess(owner);
+    await ensureInferenceSession(enbox);
+    return confidentialTransport.openEncryptedChangeStream(owner, signal, async opts => {
+      const api = await browserData.access(owner);
+      return ensureWorkspaceUserKey(api, owner, opts);
+    });
+  }
   return gatewayFetch(
     '/background/stream',
     { cache: 'no-store', signal, headers: { Accept: 'text/event-stream' } },
@@ -55,6 +71,14 @@ export function describeBackgroundStage(stage?: BackgroundSetupStage): {
         short: 'Approve in wallet…',
       };
     case 'starting_workspace':
+      if (isConfidentialMode()) {
+        return {
+          title: 'Starting your private workspace…',
+          detail:
+            'Booting and verifying your isolated Intel TDX workspace (~45–60 seconds). If your screen locks, it will reconnect automatically when you wake it.',
+          short: 'Starting private workspace…',
+        };
+      }
       return {
         title: 'Starting your Briand workspace…',
         detail: 'Waking your private Briand workspace — first startup can take 10–20 seconds.',
@@ -106,16 +130,34 @@ class BrowserBackgroundClient {
     browserData.subscribe(() => {
       const owner = browserData.getSnapshot().did;
       if (owner !== this.snapshot.owner) {
+        if (this.snapshot.owner) {
+          clearCachedWorkspaceUserKey(this.snapshot.owner);
+          if (isConfidentialMode()) confidentialTransport.close(true);
+        }
         this.connectGeneration++;
         this.pending = undefined;
         this.checkedAt = 0;
         this.publish({ owner, phase: 'idle', modules: [] });
       }
     });
+    confidentialTransport.subscribeClose(closedOwner => {
+      if (closedOwner && closedOwner === this.snapshot.owner && this.snapshot.phase === 'ready') {
+        this.checkedAt = 0;
+        this.publish({ owner: closedOwner, phase: 'idle', modules: this.snapshot.modules });
+      }
+    });
   }
   async ensureReady(modules: string[] = [], access: ModuleAccessRequest = 'write'): Promise<void> {
     const owner = browserData.getSnapshot().did;
     if (!owner) throw new Error('Connect your wallet first.');
+    if (
+      isConfidentialMode() &&
+      !modules.length &&
+      this.snapshot.owner === owner &&
+      this.snapshot.phase === 'ready' &&
+      confidentialTransport.isSessionOpen(owner)
+    )
+      return;
     if (
       !modules.length &&
       this.snapshot.owner === owner &&
@@ -161,6 +203,70 @@ class BrowserBackgroundClient {
         assertActive();
         setStage('checking_session');
         try {
+          if (isConfidentialMode()) {
+            // In confidential mode, never hit plaintext /background/session, /machine/*, or /access.
+            if (!forceSync && !requested.length && confidentialTransport.isSessionOpen(owner)) {
+              this.checkedAt = Date.now();
+              this.publish({ owner, phase: 'ready', modules: existingModules });
+              return;
+            }
+            // First ensure local wallet grants for any requested collections.
+            const api = await browserData.access(owner);
+            assertActive();
+            let missing = requested.length ? [...new Set(requested)] : [];
+            if (missing.length && !authorizedMissing) {
+              const checks = await Promise.all(
+                missing.map(async module =>
+                  (await browserData.isAuthorized(module, requestedAccess(access, module))) ? undefined : module,
+                ),
+              );
+              missing = checks.filter((m): m is string => m !== undefined);
+              if (missing.length) {
+                setStage('approving_access');
+                const bundles = await Promise.all(
+                  missing.map(
+                    async module => getActiveInternalWorkspaceBundle(module) ?? (await browserProtocols.bundle(module)),
+                  ),
+                );
+                await browserData.connect(bundles, false, access);
+                authorizedMissing = true;
+              }
+            }
+            assertActive();
+            void detectStandardSharedCollections(api, owner, requested).catch(() => {});
+            const enbox = await browserData.localAccess(owner);
+            await ensureInferenceSession(enbox);
+            assertActive();
+            setStage('starting_workspace');
+            const getCredentialsToSeal = async () => {
+              setStage('securing_connection');
+              const userKeyEntry = await ensureWorkspaceUserKey(api, owner);
+              const grantGeneration = Date.now();
+              const delegatedDwnSession = await browserData.exportDelegatedSessionPayload(owner);
+              return { delegatedDwnSession, userKey: userKeyEntry.record, grantGeneration };
+            };
+            let connected;
+            try {
+              connected = await confidentialTransport.ensureSession(owner, getCredentialsToSeal, {
+                forceNew: forceSync,
+              });
+            } catch (err) {
+              if ((err as { status?: number })?.status !== 401) throw err;
+              clearInferenceSessionToken();
+              retrySignInNow();
+              await ensureInferenceSession(enbox);
+              assertActive();
+              connected = await confidentialTransport.ensureSession(owner, getCredentialsToSeal, {
+                forceNew: forceSync,
+              });
+            }
+            assertActive();
+            const activeModules =
+              connected.modules.length > 0 ? connected.modules : [...new Set([...existingModules, ...requested])];
+            this.checkedAt = Date.now();
+            this.publish({ owner, phase: 'ready', modules: activeModules });
+            return;
+          }
           const ready = await backgroundApi<SessionStatus>('/session');
           assertActive();
           // Each check is a round trip to the worker; ask about every collection at once.
@@ -182,7 +288,9 @@ class BrowserBackgroundClient {
           if (missing.length && !authorizedMissing) {
             setStage('approving_access');
             const bundles = await Promise.all(
-              missing.map(async module => internalWorkspaceBundle(module) ?? (await browserProtocols.bundle(module))),
+              missing.map(
+                async module => getActiveInternalWorkspaceBundle(module) ?? (await browserProtocols.bundle(module)),
+              ),
             );
             await browserData.connect(bundles, false, access);
             authorizedMissing = true;
@@ -252,7 +360,12 @@ class BrowserBackgroundClient {
     if (!owner) return;
     this.connectGeneration++;
     if (this.pending?.owner === owner) this.pending = undefined;
-    await backgroundApi('/session', { method: 'DELETE' });
+    if (isConfidentialMode()) {
+      await confidentialTransport.stopWorker(owner);
+      clearCachedWorkspaceUserKey(owner);
+    } else {
+      await backgroundApi('/session', { method: 'DELETE' });
+    }
     if (browserData.getSnapshot().did !== owner) return;
     this.checkedAt = 0;
     this.publish({ owner, phase: 'idle', modules: [] });

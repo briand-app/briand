@@ -1,5 +1,8 @@
 import { computePurgePreview, type PurgePreviewPlan } from '@briand/shared/purge-plan';
 import { gatewayApi } from './approval-service';
+import { isConfidentialMode } from './confidential/config';
+import { confidentialTransport } from './confidential/transport';
+import { clearCachedWorkspaceUserKey } from './confidential/vault';
 import { browserData } from './enbox';
 
 export async function previewCleanForget(
@@ -40,7 +43,7 @@ export async function executeCleanForget(plan: PurgePreviewPlan, expectedOwner?:
     expectedOwner: owner,
   });
 
-  // 2. Scrub server-side job and background DWN state (pinned to owner so a mid-forget switch cannot target another account)
+  // 2. Scrub server-side job and background DWN state (pinned to owner; encrypted over TDX channel in confidential mode)
   try {
     await gatewayApi(
       '/background/forget',
@@ -68,5 +71,15 @@ export async function executeCleanForget(plan: PurgePreviewPlan, expectedOwner?:
     await browserData.forgetMemory(plan.target.id, owner);
   } else {
     await browserData.deleteConversation(plan.target.id, owner);
+  }
+}
+
+/** Full confidential account queue purge (only for explicit account purge, not single-item Forget). */
+export async function purgeConfidentialAccountQueue(expectedOwner?: string): Promise<void> {
+  const owner = expectedOwner || browserData.getSnapshot().did;
+  if (!owner) throw new Error('Connect your wallet before purging account data.');
+  if (isConfidentialMode()) {
+    await confidentialTransport.relayFetch('/v1/queue/purge', { method: 'POST', body: JSON.stringify({}) }, owner);
+    clearCachedWorkspaceUserKey(owner);
   }
 }
