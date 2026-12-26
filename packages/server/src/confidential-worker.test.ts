@@ -62,6 +62,8 @@ import {
   createLoopbackErrorHandler,
   normalizeLoopbackRpcPath,
 } from './confidential-worker-main.js';
+import { ConfidentialBraveWebSearch, MAX_SEARCHES } from './confidential-web-search.js';
+import { InferenceToolError } from './inference.js';
 import { ConfidentialWorkerCoordinator } from './confidential-worker-coordinator.js';
 import { BackgroundWorkspace } from './workspace/index.js';
 import { normalizeProxyUrl, resolveApprovedProxyPath } from './inference/tinfoil-config.js';
@@ -1775,5 +1777,225 @@ describe('ConfidentialWorkerRuntime (v:1 relay wire contract, revocation, crash 
     assert.equal(tcbAttempts, 2);
     assert.equal(result.cached, false);
     assert.equal(result.collateral.tcbInfo, '{"version":3}');
+  });
+
+  it('ConfidentialBraveWebSearch scrubs sensitive queries, dedupes, caps searches, joins snippets, and fails closed', async () => {
+    const calls: Array<{ url: string; method: string; headers: Headers; body: unknown; redirect?: RequestRedirect }> =
+      [];
+    let grant: { token: string; proxyBaseUrl: string } | undefined = {
+      token: 'bpt_secret_token_999',
+      proxyBaseUrl: 'https://private-api.briand.app/v1/',
+    };
+    let mode: 'ok' | '503' | 'redirect' | '500' = 'ok';
+    const searcher = new ConfidentialBraveWebSearch({
+      getRelayGrant: () => grant,
+      sessionId: 'sess-search-0001',
+      fetch: async (url, init) => {
+        const headers = new Headers(init?.headers);
+        calls.push({
+          url: String(url),
+          method: init?.method ?? 'GET',
+          headers,
+          body: init?.body ? JSON.parse(String(init.body)) : undefined,
+          redirect: init?.redirect,
+        });
+        if (mode === '503') return new Response('not configured', { status: 503 });
+        if (mode === 'redirect') {
+          return new Response(null, { status: 302, headers: { location: 'https://evil.example/search' } });
+        }
+        if (mode === '500') return new Response('boom', { status: 500 });
+        const idx = calls.length;
+        return new Response(
+          JSON.stringify({
+            results: [
+              {
+                title: '  Example Weather  ',
+                url: `https://example.com/weather-${idx}`,
+                description: 'Sunny and mild today.',
+                extraSnippets: ['High 22C.', 'Wind 10 km/h.'],
+                age: '2 hours ago',
+              },
+              {
+                title: 'Unsafe Localhost',
+                url: 'http://localhost:8080/secret',
+                description: 'should be filtered by sanitizeWebSources',
+              },
+            ],
+          }),
+          { status: 200, headers: { 'content-type': 'application/json' } },
+        );
+      },
+    });
+
+    const tool = searcher.createTool();
+    assert.equal(tool.definition.function.name, 'web_search');
+    assert.equal(tool.definition.function.parameters.additionalProperties, false);
+    const ctx = { signal: new AbortController().signal, callId: 'call-search-1' };
+    const callCount = () => calls.length;
+
+    // Happy path: strips trailing `/v1/`, sends Bearer + session header, `redirect: 'manual'`, joins snippets, sanitizes sources.
+    const first = await tool.execute({ query: 'San Francisco weather', limit: 3 }, ctx);
+    assert.equal(callCount(), 1);
+    assert.equal(calls[0]?.url, 'https://private-api.briand.app/v1/search/web');
+    assert.equal(calls[0]?.method, 'POST');
+    assert.equal(calls[0]?.redirect, 'manual');
+    assert.equal(calls[0]?.headers.get('authorization'), 'Bearer bpt_secret_token_999');
+    assert.equal(calls[0]?.headers.get('x-briand-session-id'), 'sess-search-0001');
+    assert.deepEqual(calls[0]?.body, { query: 'San Francisco weather', count: 3 });
+    const firstResult = first.result as {
+      status: string;
+      provider: string;
+      sources: Array<{ id: string; url: string; title: string; excerpt: string }>;
+    };
+    assert.equal(firstResult.status, 'ok');
+    assert.equal(firstResult.provider, 'brave-search');
+    const sources = firstResult.sources;
+    assert.equal(sources.length, 1);
+    assert.equal(sources[0]?.title, 'Example Weather');
+    assert.equal(sources[0]?.url, 'https://example.com/weather-1');
+    assert.equal(sources[0]?.excerpt, 'Sunny and mild today.\nHigh 22C.\nWind 10 km/h.');
+    assert.deepEqual(first.usage, { promptTokens: 0, completionTokens: 0, totalTokens: 0 });
+
+    // Dedupe cache hit (NFKC + lowercase) does not spend another network call.
+    const cached = await tool.execute({ query: '  san francisco weather  ', limit: 3 }, ctx);
+    assert.equal(callCount(), 1);
+    assert.deepEqual((cached.result as { sources: unknown }).sources, sources);
+
+    // Deterministic DID/token scrubbing refuses before network call.
+    for (const badQuery of [
+      'lookup did:dht:abc123',
+      'check did:jwk:eyJ123',
+      'key sk-proj-abcdef',
+      'token bpt_123456',
+      'worker wkr_abcdef',
+      'tinfoil tf_abcdef',
+      'header Bearer xyz123',
+    ]) {
+      await assert.rejects(() => tool.execute({ query: badQuery }, ctx), InferenceToolError);
+    }
+    assert.equal(callCount(), 1);
+
+    // Benign word containing substring `sk-` (`task-list`) is not falsely blocked.
+    await tool.execute({ query: 'best task-list apps' }, ctx);
+    assert.equal(callCount(), 2);
+
+    // Error handling: 503, 302 redirect, 500, and missing grant never echo query or token.
+    mode = '503';
+    await assert.rejects(
+      () => tool.execute({ query: 'canary503query' }, ctx),
+      (err: unknown) =>
+        err instanceof InferenceToolError &&
+        err.message === 'Web search is not configured right now.' &&
+        !err.message.includes('canary503query') &&
+        !err.message.includes('bpt_'),
+    );
+    mode = 'redirect';
+    await assert.rejects(
+      () => tool.execute({ query: 'canary302query' }, ctx),
+      (err: unknown) =>
+        err instanceof InferenceToolError && !err.message.includes('canary302query') && !err.message.includes('bpt_'),
+    );
+    mode = '500';
+    await assert.rejects(
+      () => tool.execute({ query: 'canary500query' }, ctx),
+      (err: unknown) =>
+        err instanceof InferenceToolError && !err.message.includes('canary500query') && !err.message.includes('bpt_'),
+    );
+    grant = undefined;
+    await assert.rejects(
+      () => searcher.createTool().execute({ query: 'canarynogrant' }, ctx),
+      (err: unknown) => err instanceof InferenceToolError && !err.message.includes('canarynogrant'),
+    );
+
+    // `MAX_SEARCHES` limit refuses the 11th distinct search without calling fetch.
+    grant = { token: 'bpt_secret_token_999', proxyBaseUrl: 'https://private-api.briand.app' };
+    mode = 'ok';
+    const countBeforeCap = callCount(); // 5 searches already executed in `tool`
+    for (let i = countBeforeCap; i < MAX_SEARCHES; i += 1) {
+      await tool.execute({ query: `unique query number ${i}` }, ctx);
+    }
+    assert.equal(callCount(), MAX_SEARCHES);
+    await assert.rejects(() => tool.execute({ query: 'eleventh unique query' }, ctx), /limit/);
+    assert.equal(callCount(), MAX_SEARCHES);
+  });
+
+  it('forwards searchTools and safety into BackgroundWorkspace inside ConfidentialWorkerRuntime', async () => {
+    const workDir = await mkdtemp(join(tmpdir(), 'briand-search-wire-'));
+    const harness = makeFakeWsHarness();
+    const ownerDid = 'did:dht:searchwire0001';
+    const kUser = crypto.getRandomValues(new Uint8Array(32));
+    const keyId = await deriveUserKeyId(kUser);
+    let searchFactoryCalls = 0;
+    const safetyChecker = {
+      async check() {
+        return {
+          allowed: true,
+          categories: [],
+          usage: { promptTokens: 0, completionTokens: 0, totalTokens: 0 },
+          model: 'test-safety',
+          version: 'test',
+          durationMs: 1,
+        };
+      },
+    };
+    const searcher = new ConfidentialBraveWebSearch({
+      getRelayGrant: () => ({ token: 'bpt_wire', proxyBaseUrl: 'https://private-api.briand.app' }),
+      sessionId: 'sess-search-wire',
+      fetch: async () => new Response(JSON.stringify({ results: [] }), { status: 200 }),
+    });
+    const runtime = new ConfidentialWorkerRuntime({
+      sessionId: 'sess-search-wire',
+      instanceId: 'bw-searchwire',
+      zone: 'us-central1-a',
+      relayUrl: 'wss://private-api.briand.app/v1/sessions/sess-search-wire/worker',
+      workDir,
+      manifest: TEST_MANIFEST,
+      quoteProvider: new SoftwareFixtureQuoteProvider({ allowTestFixture: true }),
+      inference: makeMockInference(),
+      dwnBackend: makeMockDwn(),
+      safety: safetyChecker,
+      searchTools: () => {
+        searchFactoryCalls += 1;
+        return [searcher.createTool()];
+      },
+      webSocketCtor: harness.FakeWebSocket as unknown as new (
+        url: string,
+        opts?: string | string[] | { headers?: Record<string, string> },
+      ) => WebSocketLike,
+      nowMs: () => NOW_MS,
+      hardening: { env: {}, readMounts: () => `tmpfs ${workDir} tmpfs rw 0 0\n`, probeMetadata: async () => false },
+      poweroff: async () => {},
+    });
+    try {
+      await runtime.start();
+      harness.open();
+      await harness.waitForSent('worker_hello');
+      const dev = await performBrowserHandshake(harness, 'sess-search-wire', 'dv_wire_1', true);
+      const sealed = await sealWorkerCredentials(dev.binding, dev.binding.pkW, {
+        ownerDid,
+        grantGeneration: 1,
+        delegatedDwnSession: {},
+        userKey: { schemaVersion: 1, keyId, kUser: encodeBase64Url(kUser), createdAt: new Date(NOW_MS).toISOString() },
+      });
+      harness.deliver({
+        type: 'ciphertext_frame',
+        v: 1,
+        sessionId: 'sess-search-wire',
+        deviceId: 'dv_wire_1',
+        frame: await dev.channel.sealFrame('session.seal', { requestId: 'seal-wire-1', envelope: sealed }),
+      });
+      await harness.waitForSent('ciphertext_frame', 1);
+      const ws = runtime.getWorkspace() as unknown as {
+        safety?: unknown;
+        microapps?: unknown;
+        capture?: unknown;
+      };
+      assert.ok(ws, 'workspace should be initialized');
+      assert.equal(ws.safety, safetyChecker);
+      assert.equal(searchFactoryCalls, 0);
+    } finally {
+      await runtime.initiateShutdown('explicit_stop');
+      await rm(workDir, { recursive: true, force: true });
+    }
   });
 });
