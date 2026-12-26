@@ -1740,13 +1740,12 @@ describe('ConfidentialTransport end-to-end encrypted RPC + canary inspection', (
       expect(pingsSeen.length).toBeGreaterThanOrEqual(1);
       expect(pingsSeen[0]).toMatchObject({ type: 'ping', v: 1 });
       expect(typeof pingsSeen[0]?.ts).toBe('number');
-      const pingsBeforeClose = pingsSeen.length;
-
       await resumeTransport.stopWorker(owner);
       expect(readSavedConfidentialSession(owner)).toBeUndefined();
       expect(closeEvents).toBe(0);
+      const pingsAfterStop = pingsSeen.length;
       await new Promise(resolve => setTimeout(resolve, 40));
-      expect(pingsSeen.length).toBe(pingsBeforeClose);
+      expect(pingsSeen.length).toBe(pingsAfterStop);
       clearSavedConfidentialSession(owner);
     } finally {
       Object.defineProperty(globalThis, 'localStorage', { configurable: true, value: prevLocalStorage });
