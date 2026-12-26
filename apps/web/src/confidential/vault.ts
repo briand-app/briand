@@ -74,13 +74,15 @@ export function setCachedWorkspaceUserKeyForTesting(ownerDid: string, record: Wo
 }
 
 type StoredKeyCandidate = { id: string; dateCreated: string; data: WorkspaceUserKeyRecord; rawBytes: Uint8Array };
+type ReadUserKeyResult = { candidates: StoredKeyCandidate[]; unreadableCount: number };
 
-async function readUserKeyRecords(api: Enbox, ownerDid: string, remote: boolean): Promise<StoredKeyCandidate[]> {
+async function readUserKeyRecords(api: Enbox, ownerDid: string, remote: boolean): Promise<ReadUserKeyResult> {
   const page = await api.using(WorkspaceSecretsProtocol).records.query('userKey', {
     ...(remote ? { from: ownerDid } : {}),
     pagination: { limit: 10 },
   });
   const candidates: StoredKeyCandidate[] = [];
+  let unreadableCount = 0;
   for (const record of page.records ?? []) {
     try {
       const data = await record.value();
@@ -92,10 +94,10 @@ async function readUserKeyRecords(api: Enbox, ownerDid: string, remote: boolean)
         rawBytes: material.keyBytes,
       });
     } catch {
-      /* Skip unreadable or malformed entries during convergence scan. */
+      unreadableCount += 1;
     }
   }
-  return candidates;
+  return { candidates, unreadableCount };
 }
 
 /**
@@ -103,6 +105,9 @@ async function readUserKeyRecords(api: Enbox, ownerDid: string, remote: boolean)
  * (`$recordLimit: { max: 1 }`). When two devices race on first setup, re-reading remote records
  * and choosing oldest `dateCreated` then lexicographical `recordId` deterministically converges
  * both devices onto the exact same `K_user`.
+ *
+ * NEVER generates a new `K_user` unless both remote and local reads succeeded authoritatively
+ * with zero candidates and zero unreadable entries.
  */
 export async function ensureWorkspaceUserKey(
   api: Enbox,
@@ -112,9 +117,27 @@ export async function ensureWorkspaceUserKey(
   const cached = cachedUserKeys.get(ownerDid);
   if (cached && !options?.forceRemoteRefresh) return cached;
 
-  const remoteBefore = await readUserKeyRecords(api, ownerDid, true).catch(() => [] as StoredKeyCandidate[]);
-  const localBefore = await readUserKeyRecords(api, ownerDid, false).catch(() => [] as StoredKeyCandidate[]);
-  const beforeAll = [...remoteBefore, ...localBefore];
+  let remoteOk = false;
+  let remoteBefore: ReadUserKeyResult = { candidates: [], unreadableCount: 0 };
+  let remoteError: unknown;
+  try {
+    remoteBefore = await readUserKeyRecords(api, ownerDid, true);
+    remoteOk = true;
+  } catch (err) {
+    remoteError = err;
+  }
+
+  let localOk = false;
+  let localBefore: ReadUserKeyResult = { candidates: [], unreadableCount: 0 };
+  let localError: unknown;
+  try {
+    localBefore = await readUserKeyRecords(api, ownerDid, false);
+    localOk = true;
+  } catch (err) {
+    localError = err;
+  }
+
+  const beforeAll = [...remoteBefore.candidates, ...localBefore.candidates];
   const existing = selectCanonicalUserKeyRecord(beforeAll);
   if (existing) {
     for (const candidate of beforeAll) {
@@ -125,7 +148,20 @@ export async function ensureWorkspaceUserKey(
     return entry;
   }
 
-  // No key found yet — create a fresh 32-byte K_user, write to remote + local, then re-read to converge.
+  if (!remoteOk || !localOk) {
+    const cause = remoteError ?? localError;
+    throw new Error(
+      `Could not verify existing workspace encryption key (K_user) due to a storage error. Please retry.`,
+      { cause },
+    );
+  }
+  if (remoteBefore.unreadableCount > 0 || localBefore.unreadableCount > 0) {
+    throw new Error(
+      'Found an unreadable workspace encryption key record (K_user). Refusing to overwrite existing workspace key.',
+    );
+  }
+
+  // Authoritative empty state on both remote and local — create a fresh 32-byte K_user and converge.
   const fresh = await generateWorkspaceUserKey();
   fresh.keyBytes.fill(0);
   try {
@@ -137,12 +173,25 @@ export async function ensureWorkspaceUserKey(
     // Another device may have just won the `$recordLimit: { max: 1 }` race; re-read below.
   }
 
-  const remoteAfter = await readUserKeyRecords(api, ownerDid, true).catch(() => [] as StoredKeyCandidate[]);
-  const localAfter = await readUserKeyRecords(api, ownerDid, false).catch(() => [] as StoredKeyCandidate[]);
-  const afterAll = [...remoteAfter, ...localAfter];
+  const afterAll: StoredKeyCandidate[] = [];
+  let afterReadError: unknown;
+  try {
+    const remoteAfter = await readUserKeyRecords(api, ownerDid, true);
+    afterAll.push(...remoteAfter.candidates);
+  } catch (err) {
+    afterReadError = err;
+  }
+  try {
+    const localAfter = await readUserKeyRecords(api, ownerDid, false);
+    afterAll.push(...localAfter.candidates);
+  } catch (err) {
+    afterReadError ??= err;
+  }
   const winner = selectCanonicalUserKeyRecord(afterAll);
   if (!winner) {
-    throw new Error('Could not initialize or converge workspace encryption key (K_user).');
+    throw new Error('Could not initialize or converge workspace encryption key (K_user).', {
+      ...(afterReadError ? { cause: afterReadError } : {}),
+    });
   }
   for (const candidate of afterAll) {
     if (candidate !== winner) candidate.rawBytes.fill(0);

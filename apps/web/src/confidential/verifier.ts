@@ -1,5 +1,10 @@
 import { useSyncExternalStore } from 'react';
-import { getBuildFingerprint, getImageBuildTimeSeconds, getPinnedManifestKeys } from './config';
+import {
+  getBuildFingerprint,
+  getExpectedReleaseChannel,
+  getImageBuildTimeSeconds,
+  getPinnedManifestKeys,
+} from './config';
 import {
   CLOCK_SKEW_DEFAULT_SECONDS,
   verifyAttestationEvidence,
@@ -188,8 +193,8 @@ export async function verifyWorkerAttestation(params: {
       pinnedManifestKeys,
       browserTimeSeconds,
       maxClockSkewSeconds: params.maxClockSkewSeconds ?? CLOCK_SKEW_DEFAULT_SECONDS,
-      expectedChannel: params.expectedChannel,
-      requireCcel: params.requireCcel,
+      expectedChannel: params.expectedChannel ?? getExpectedReleaseChannel(),
+      requireCcel: params.requireCcel ?? true,
     },
     backend,
   );

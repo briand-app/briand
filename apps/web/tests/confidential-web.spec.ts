@@ -80,16 +80,16 @@ test.describe('private.briand.app browser allowlist & canary isolation', () => {
       expect(scanForCanary(r.postData, CANARY)).toBe(false);
     }
 
-    // Verify Settings zero-storage Key Locker opt-out toggle can be accessed & toggled!
+    // Verify Settings hides unfinished Key Locker opt-out toggle by default and shows accurate disclosures!
     await page.evaluate(() => {
       window.history.pushState(null, '', '/?view=settings');
       window.dispatchEvent(new PopStateEvent('popstate'));
     });
     const keyLockerSection = page.getByTestId('settings-key-locker');
     await expect(keyLockerSection).toBeVisible({ timeout: 10_000 });
-    await expect(keyLockerSection).toContainText(
-      'Never store my permission in the Key Locker — pause overnight routines and offline MCP when closed',
-    );
+    await expect(keyLockerSection.getByTestId('key-locker-opt-out-toggle')).toHaveCount(0);
+    await expect(keyLockerSection).toContainText('Live web search');
+    await expect(keyLockerSection).toContainText('Unattended wakes disabled');
     await expect(keyLockerSection).toContainText('Inference router boundary');
   });
 

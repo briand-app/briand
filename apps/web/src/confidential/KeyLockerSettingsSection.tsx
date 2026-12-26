@@ -1,6 +1,6 @@
 import { useEffect, useState, useSyncExternalStore } from 'react';
 import { LockKeyhole, ShieldCheck } from 'lucide-react';
-import { getBuildFingerprint, isConfidentialMode } from './config';
+import { getBuildFingerprint, isConfidentialMode, isKeyLockerEnabled } from './config';
 import { confidentialTransport, readStoredKeyLockerOptOut, subscribeKeyLockerOptOut } from './transport';
 import { errorText } from '../shared/ui';
 import './confidential.css';
@@ -8,12 +8,13 @@ import './confidential.css';
 export function useKeyLockerOptOut(ownerDid?: string): boolean {
   return useSyncExternalStore(
     subscribeKeyLockerOptOut,
-    () => (isConfidentialMode() ? readStoredKeyLockerOptOut(ownerDid) : false),
+    () => (isConfidentialMode() && isKeyLockerEnabled() ? readStoredKeyLockerOptOut(ownerDid) : false),
     () => false,
   );
 }
 
 export function KeyLockerSettingsSection({ ownerDid }: { ownerDid?: string }) {
+  const keyLockerEnabled = isKeyLockerEnabled();
   const optOut = useKeyLockerOptOut(ownerDid);
   const [saving, setSaving] = useState(false);
   const [notice, setNotice] = useState('');
@@ -21,14 +22,14 @@ export function KeyLockerSettingsSection({ ownerDid }: { ownerDid?: string }) {
   const fingerprint = getBuildFingerprint();
 
   useEffect(() => {
-    if (!isConfidentialMode() || !ownerDid) return;
+    if (!isConfidentialMode() || !keyLockerEnabled || !ownerDid) return;
     void confidentialTransport.syncKeyLockerOptOut(ownerDid);
-  }, [ownerDid]);
+  }, [keyLockerEnabled, ownerDid]);
 
   if (!isConfidentialMode()) return null;
 
   async function toggle(checked: boolean) {
-    if (!ownerDid) return;
+    if (!ownerDid || !keyLockerEnabled) return;
     setSaving(true);
     setNotice('');
     setError('');
@@ -52,31 +53,39 @@ export function KeyLockerSettingsSection({ ownerDid }: { ownerDid?: string }) {
         <h2>
           <LockKeyhole size={17} /> Confidential Execution (Experimental)
         </h2>
-        <p>Control how your private Intel TDX workspace wakes while your browser is closed.</p>
+        <p>
+          {keyLockerEnabled
+            ? 'Control how your private Intel TDX workspace wakes while your browser is closed.'
+            : 'Security boundaries and attestation disclosures for your private Intel TDX workspace.'}
+        </p>
       </div>
       <div className="settings-body">
-        <label className="settings-toggle-row" data-testid="key-locker-opt-out-toggle">
-          <input
-            type="checkbox"
-            checked={optOut}
-            disabled={saving || !ownerDid}
-            onChange={event => void toggle(event.target.checked)}
-          />
-          <span>
-            Never store my permission in the Key Locker — pause overnight routines and offline MCP when closed
-          </span>
-        </label>
-        {notice && (
-          <p className="inline-notice" role="status">
-            {notice}
-          </p>
+        {keyLockerEnabled && (
+          <>
+            <label className="settings-toggle-row" data-testid="key-locker-opt-out-toggle">
+              <input
+                type="checkbox"
+                checked={optOut}
+                disabled={saving || !ownerDid}
+                onChange={event => void toggle(event.target.checked)}
+              />
+              <span>
+                Never store my permission in the Key Locker — pause overnight routines and offline MCP when closed
+              </span>
+            </label>
+            {notice && (
+              <p className="inline-notice" role="status">
+                {notice}
+              </p>
+            )}
+            {error && (
+              <p className="inline-error" role="alert">
+                {error}
+              </p>
+            )}
+          </>
         )}
-        {error && (
-          <p className="inline-error" role="alert">
-            {error}
-          </p>
-        )}
-        <details className="settings-details">
+        <details className="settings-details" open={!keyLockerEnabled}>
           <summary>
             <ShieldCheck size={15} /> Security boundaries &amp; disclosures
           </summary>
@@ -90,10 +99,20 @@ export function KeyLockerSettingsSection({ ownerDid }: { ownerDid?: string }) {
               before sending your delegate or <code>K_user</code>.
             </li>
             <li>
+              <strong>Live web search:</strong> Web searches call Brave Search directly from the attested Intel TDX
+              enclave with zero query text touching Cloudflare.
+            </li>
+            <li>
               <strong>Inference router boundary:</strong> Tinfoil runs model requests over EHBP through its attested
               Inference Router, which can decrypt requests inside its enclave boundary to forward to verified model
               servers.
             </li>
+            {!keyLockerEnabled && (
+              <li>
+                <strong>Unattended wakes disabled:</strong> Key Locker background wakes for overnight routines and
+                offline MCP are disabled in this experimental release.
+              </li>
+            )}
             <li>
               <strong>Visible metadata:</strong> Cloudflare and GCP operators can still observe account IDs, timing,
               ciphertext sizes, usage, and billing metadata.

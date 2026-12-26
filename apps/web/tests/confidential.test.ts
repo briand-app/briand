@@ -12,13 +12,17 @@ import { browserData } from '../src/enbox';
 import * as inferenceAuth from '../src/inference-auth';
 import { fromBase64Url, sha256Hex, toBase64Url } from '@briand/shared/capability-contract';
 import { ConfidentialBadge } from '../src/confidential/ConfidentialBadge';
+import { KeyLockerSettingsSection } from '../src/confidential/KeyLockerSettingsSection';
 import {
   ConfidentialEgressBlockedError,
   assertConfidentialUrlAllowed,
+  getExpectedReleaseChannel,
   isConfidentialRequestAllowed,
   setConfidentialApiOriginForTesting,
   setConfidentialModeForTesting,
+  setExpectedReleaseChannelForTesting,
   setImageBuildTimeForTesting,
+  setKeyLockerEnabledForTesting,
   setPinnedManifestKeysForTesting,
 } from '../src/confidential/config';
 import {
@@ -65,6 +69,7 @@ import {
   resolveOpaqueWorkspaceId,
   type WebSocketLike,
 } from '../src/confidential/transport';
+import { clearCachedWorkspaceUserKey, ensureWorkspaceUserKey } from '../src/confidential/vault';
 import {
   setTdxVerifierBackendForTesting,
   setTdxVerifierLoaderForTesting,
@@ -255,6 +260,61 @@ describe('confidential vault & singleton K_user', () => {
     expect(standardAppHasSharedAccessWarning(WORKSPACE_SECRETS_PROTOCOL_URI, [WORKSPACE_SECRETS_PROTOCOL_URI])).toBe(
       false,
     );
+  });
+
+  it('never calls records.create on transient DWN query failure or unreadable existing K_user record', async () => {
+    const owner = 'did:dht:owner-vault-outage';
+    clearCachedWorkspaceUserKey(owner);
+    let createCalls = 0;
+
+    const makeMockApi = (
+      queryImpl: (opts: {
+        from?: string;
+      }) => Promise<{ records: Array<{ id: string; dateCreated: string; value(): Promise<unknown> }> }>,
+    ) =>
+      ({
+        using: () => ({
+          records: {
+            query: (_type: string, opts: { from?: string }) => queryImpl(opts),
+            create: async () => {
+              createCalls += 1;
+              return {};
+            },
+          },
+        }),
+      }) as any;
+
+    // 1) Transient remote failure must throw without creating a competing K_user.
+    await expect(
+      ensureWorkspaceUserKey(
+        makeMockApi(async opts => {
+          if (opts.from) throw new Error('DWN timeout');
+          return { records: [] };
+        }),
+        owner,
+      ),
+    ).rejects.toThrow();
+    expect(createCalls).toBe(0);
+
+    // 2) Unreadable existing record must refuse to overwrite/create a new K_user.
+    await expect(
+      ensureWorkspaceUserKey(
+        makeMockApi(async () => ({
+          records: [
+            {
+              id: 'rec-corrupt',
+              dateCreated: '2026-12-26T00:00:00Z',
+              value: async () => {
+                throw new Error('decrypt failed');
+              },
+            },
+          ],
+        })),
+        owner,
+      ),
+    ).rejects.toThrow();
+    expect(createCalls).toBe(0);
+    clearCachedWorkspaceUserKey(owner);
   });
 });
 
@@ -481,6 +541,73 @@ describe('ConfidentialBadge idle vs verifying and auth-before-session ordering',
       snapSpy.mockRestore();
     }
   });
+
+  it('refreshes grants in place via refreshSessionGrants without forceNew and rejects missing approved modules', async () => {
+    const owner = 'did:dht:owner-refresh-inplace';
+    const extraModule = 'https://enbox.id/modules/tasks/v1';
+    const fakeEnbox = { connectedDid: owner, delegateDid: 'did:jwk:delegate-refresh' } as any;
+
+    const snapSpy = spyOn(browserData, 'getSnapshot').mockReturnValue({
+      phase: 'connected',
+      did: owner,
+      delegateDid: 'did:jwk:delegate-refresh',
+    } as any);
+    const localAccessSpy = spyOn(browserData, 'localAccess').mockResolvedValue(fakeEnbox);
+    const accessSpy = spyOn(browserData, 'access').mockResolvedValue(fakeEnbox);
+    const authSpy = spyOn(inferenceAuth, 'ensureInferenceSession').mockResolvedValue({
+      authenticated: true,
+      principal: 'did:jwk:delegate-refresh',
+      ownerDid: owner,
+      canManageWorkspace: true,
+      expiresAt: new Date(Date.now() + 3600_000).toISOString(),
+      inferenceReady: true,
+    } as any);
+    const openSpy = spyOn(confidentialTransport, 'isSessionOpen').mockReturnValue(true);
+    const modsSpy = spyOn(confidentialTransport, 'getAuthorizedModules').mockReturnValue([BRIAND_PRIVATE_PROTOCOL_URI]);
+    const ensureSpy = spyOn(confidentialTransport, 'ensureSession');
+    const refreshSpy = spyOn(confidentialTransport, 'refreshSessionGrants').mockResolvedValue({
+      ready: true,
+      modules: [BRIAND_PRIVATE_PROTOCOL_URI, extraModule],
+    });
+    const isAuthSpy = spyOn(browserData, 'isAuthorized').mockResolvedValue(true);
+
+    try {
+      await browserBackground.authorize([BRIAND_PRIVATE_PROTOCOL_URI, extraModule], true);
+      expect(refreshSpy).toHaveBeenCalledTimes(1);
+      expect(ensureSpy).toHaveBeenCalledTimes(0);
+      expect(browserBackground.getSnapshot().modules).toEqual([BRIAND_PRIVATE_PROTOCOL_URI, extraModule]);
+
+      // Must throw instead of fabricating requested modules when backend omits one.
+      refreshSpy.mockResolvedValueOnce({ ready: true, modules: [BRIAND_PRIVATE_PROTOCOL_URI] });
+      await expect(browserBackground.authorize([extraModule], true)).rejects.toThrow(
+        'Some requested permissions weren’t approved in your wallet.',
+      );
+    } finally {
+      isAuthSpy.mockRestore();
+      refreshSpy.mockRestore();
+      ensureSpy.mockRestore();
+      modsSpy.mockRestore();
+      openSpy.mockRestore();
+      authSpy.mockRestore();
+      accessSpy.mockRestore();
+      localAccessSpy.mockRestore();
+      snapSpy.mockRestore();
+    }
+  });
+
+  it('hides Key Locker toggle by default and shows Brave Search and unattended-wakes disclosures', () => {
+    setKeyLockerEnabledForTesting(undefined);
+    const hiddenHtml = renderToStaticMarkup(createElement(KeyLockerSettingsSection, { ownerDid: 'did:dht:owner-ui' }));
+    expect(hiddenHtml).not.toContain('data-testid="key-locker-opt-out-toggle"');
+    expect(hiddenHtml).toContain('Live web search');
+    expect(hiddenHtml).toContain('Unattended wakes disabled');
+    expect(hiddenHtml).toContain('Inference router boundary');
+
+    setKeyLockerEnabledForTesting(true);
+    const enabledHtml = renderToStaticMarkup(createElement(KeyLockerSettingsSection, { ownerDid: 'did:dht:owner-ui' }));
+    expect(enabledHtml).toContain('data-testid="key-locker-opt-out-toggle"');
+    setKeyLockerEnabledForTesting(undefined);
+  });
 });
 
 describe('offline attestation verification & clock sanity', () => {
@@ -492,7 +619,57 @@ describe('offline attestation verification & clock sanity', () => {
     setTdxVerifierLoaderForTesting(undefined);
     setPinnedManifestKeysForTesting(undefined);
     setImageBuildTimeForTesting(undefined);
+    setExpectedReleaseChannelForTesting(undefined);
     verificationStore.reset();
+  });
+
+  it('defaults expected release channel to private-experimental and rejects mismatched staging manifests', async () => {
+    expect(getExpectedReleaseChannel()).toBe('private-experimental');
+    const mrOwner = await computeGcpMrOwner({
+      projectNumber: TEST_PROJECT_NUMBER,
+      zone: TEST_ZONE,
+      instanceId: TEST_INSTANCE_ID,
+    });
+    const { manifest, pinnedKey } = await makeSignedManifest({
+      channel: 'private-staging',
+      measurements: { allowedMrOwners: [mrOwner] },
+    });
+    const browserKeys = await generateX25519RawKeyPair();
+    const workerKeys = await generateX25519RawKeyPair();
+    const challengeB = toBase64Url(crypto.getRandomValues(new Uint8Array(32)));
+    expectedReportDataForMock = await computeReportDataCommitment({
+      challengeB,
+      pkB: browserKeys.publicKeyBase64Url,
+      pkW: workerKeys.publicKeyBase64Url,
+      sessionId: 'sess-staging-reject',
+      role: 'worker',
+    });
+    setTdxVerifierBackendForTesting(makeMockVerifierBackend({ mrOwner }));
+    const res = await verifyWorkerAttestation({
+      evidence: {
+        schemaVersion: 1,
+        quote: toBase64Url(new Uint8Array(64).fill(9)),
+        ccel: toBase64Url(new Uint8Array([1, 2, 3])),
+        collateral: dummyCollateral,
+        guestTimeSeconds: NOW_SEC,
+        gcpPzid: {
+          projectId: 'enbox-517120',
+          projectNumber: TEST_PROJECT_NUMBER,
+          zone: TEST_ZONE,
+          instanceId: TEST_INSTANCE_ID,
+        },
+        pkW: workerKeys.publicKeyBase64Url,
+        sessionId: 'sess-staging-reject',
+        role: 'worker',
+        manifest,
+      },
+      challengeB,
+      pkB: browserKeys.publicKeyBase64Url,
+      sessionId: 'sess-staging-reject',
+      pinnedManifestKeys: [pinnedKey],
+      browserTimeSeconds: NOW_SEC,
+    });
+    expect(res.ok).toBe(false);
   });
 
   it('serializes release manifests using @briand/shared domain-separated canonical JSON', async () => {
@@ -909,6 +1086,12 @@ describe('ConfidentialTransport end-to-end encrypted RPC + canary inspection', (
     const seenHttpUrls: string[] = [];
     const seenWsProtocols: Array<string | string[] | undefined> = [];
     const seenWsFrames: Array<Record<string, unknown>> = [];
+    const pausedNotices: Array<Array<Record<string, unknown>>> = [];
+    const fakeCheckpointEnvelope = {
+      jobId: 'job-ckpt-1',
+      checkpointSeq: 3,
+      checkpoint_ct: { nonce: 'abc', ciphertext: 'def' },
+    };
     const jwtPayload = toBase64Url(
       new TextEncoder().encode(
         JSON.stringify({ sub: 'sub_test1234', workspace: 'ws_opaque_123456', deviceId: 'dev_test1234' }),
@@ -1016,6 +1199,8 @@ describe('ConfidentialTransport end-to-end encrypted RPC + canary inspection', (
             expect(unsealed.delegatedDwnSession.secretDelegate).toBe(CANARY_DELEGATE);
             expect(unsealed.userKey.kUser).toBe(userKey.record.kUser);
             expect(unsealed.allowedProtocols).toEqual(expectedAllowedProtocols);
+            expect(unsealed.pendingCheckpoints).toEqual([fakeCheckpointEnvelope]);
+            expect(opened.payload.pendingCheckpoints).toEqual([fakeCheckpointEnvelope]);
             const ready = await this.workerChannel.sealFrame('session.ready', {
               requestId: opened.payload.requestId,
               ready: true,
@@ -1023,6 +1208,12 @@ describe('ConfidentialTransport end-to-end encrypted RPC + canary inspection', (
             });
             for (const fn of this.listeners.get('message') ?? []) {
               fn({ data: JSON.stringify({ type: 'ciphertext_frame', frame: ready }) });
+            }
+            const ckptFrame = await this.workerChannel.sealFrame('checkpoint_reconciled', {
+              outcomes: [{ jobId: 'job-ckpt-1', status: 'paused_unreachable' }],
+            });
+            for (const fn of this.listeners.get('message') ?? []) {
+              fn({ data: JSON.stringify({ type: 'ciphertext_frame', frame: ckptFrame }) });
             }
           } else if (opened.type === 'rpc.request') {
             seenRpcPaths.push(String(opened.payload.path));
@@ -1056,6 +1247,12 @@ describe('ConfidentialTransport end-to-end encrypted RPC + canary inspection', (
         if (init?.body) observedRelayTraffic.push(String(init.body));
         const headers = new Headers(init?.headers);
         expect(headers.get('X-Enbox-Owner')).toBeNull();
+        if (url.includes('/v1/queue/jobs?hasCheckpoint=1')) {
+          return new Response(JSON.stringify({ jobs: [fakeCheckpointEnvelope] }), {
+            status: 200,
+            headers: { 'Content-Type': 'application/json' },
+          });
+        }
         if (url.endsWith('/v1/queue/stream')) {
           return new Response(
             new ReadableStream({
@@ -1078,6 +1275,7 @@ describe('ConfidentialTransport end-to-end encrypted RPC + canary inspection', (
       },
     });
 
+    transport.subscribePausedCheckpoints(items => pausedNotices.push(items));
     const init = await transport.ensureSession('did:dht:owner-test', async () => ({
       delegatedDwnSession: { secretDelegate: CANARY_DELEGATE, scopeProtocols: expectedAllowedProtocols },
       userKey: userKey.record,
@@ -1085,9 +1283,12 @@ describe('ConfidentialTransport end-to-end encrypted RPC + canary inspection', (
     }));
     expect(init.ready).toBe(true);
     expect(verificationStore.getSnapshot().phase).toBe('active');
+    const tabId = transport.getTabId();
+    expect(tabId).toMatch(/^[a-f0-9]{12}$/);
+    const expectedConnectionId = `dev_test1234_${tabId}`;
 
-    // Verify WebSocket auth uses Sec-WebSocket-Protocol (no token in query string).
-    expect(seenWsProtocols).toEqual([['briand-v1', `briand-auth.${fakeJwt}`]]);
+    // Verify WebSocket auth uses Sec-WebSocket-Protocol with per-tab briand-tab.<tabId>.
+    expect(seenWsProtocols).toEqual([['briand-v1', `briand-auth.${fakeJwt}`, `briand-tab.${tabId}`]]);
 
     // Verify strict BrowserToRelayMessage frame keys matching private-api/src/contracts.ts.
     const helloFrame = seenWsFrames.find(f => f.type === 'browser_hello')!;
@@ -1101,14 +1302,19 @@ describe('ConfidentialTransport end-to-end encrypted RPC + canary inspection', (
       'v',
     ]);
     expect(helloFrame.v).toBe(1);
-    expect(helloFrame.deviceId).toBe('dev_test1234');
+    expect(helloFrame.deviceId).toBe(expectedConnectionId);
     expect('version' in helloFrame).toBe(false);
     expect('role' in helloFrame).toBe(false);
 
     const ctFrame = seenWsFrames.find(f => f.type === 'ciphertext_frame')!;
     expect(Object.keys(ctFrame).sort()).toEqual(['deviceId', 'frame', 'sessionId', 'type', 'v']);
     expect(ctFrame.v).toBe(1);
-    expect(ctFrame.deviceId).toBe('dev_test1234');
+    expect(ctFrame.deviceId).toBe(expectedConnectionId);
+
+    // Wait briefly for queued checkpoint_reconciled frame to be surfaced.
+    await new Promise(resolve => setTimeout(resolve, 10));
+    expect(pausedNotices).toEqual([[{ jobId: 'job-ckpt-1', status: 'paused_unreachable' }]]);
+    expect(transport.getPausedCheckpoints()).toEqual([{ jobId: 'job-ckpt-1', status: 'paused_unreachable' }]);
 
     const rpcResp = await transport.encryptedFetch('/background/jobs', {
       method: 'POST',
@@ -1153,6 +1359,7 @@ describe('ConfidentialTransport end-to-end encrypted RPC + canary inspection', (
     // Confirm zero plaintext API endpoints and zero canary leaks on the wire!
     expect(seenHttpUrls).toEqual([
       'https://private-api.briand.app/v1/sessions',
+      'https://private-api.briand.app/v1/queue/jobs?hasCheckpoint=1',
       'https://private-api.briand.app/v1/queue/stream',
     ]);
     for (const chunk of observedRelayTraffic) {
@@ -1315,7 +1522,13 @@ describe('ConfidentialTransport end-to-end encrypted RPC + canary inspection', (
       const transport = new ConfidentialTransport({
         getAuthHeaders: () => ({ Authorization: `Bearer ${fakeJwt}` }),
         pingIntervalMs: 0,
-        fetch: async (_input, init) => {
+        fetch: async (input, init) => {
+          if (String(input).includes('/v1/queue/jobs')) {
+            return new Response(JSON.stringify({ jobs: [] }), {
+              status: 200,
+              headers: { 'Content-Type': 'application/json' },
+            });
+          }
           const parsedBody = init?.body ? (JSON.parse(String(init.body)) as Record<string, unknown>) : {};
           postBodies.push(parsedBody);
           sessionSeq += 1;
@@ -1424,6 +1637,28 @@ describe('ConfidentialTransport end-to-end encrypted RPC + canary inspection', (
                   } else if (opened.type === 'device_join') {
                     seenDeviceJoin += 1;
                     expect(opened.payload.delegateDid).toBe('did:jwk:delegate-join');
+                    expect(opened.payload.keyId).toBe(userKey.keyId);
+                    const macKey = await crypto.subtle.importKey(
+                      'raw',
+                      userKey.keyBytes as BufferSource,
+                      { name: 'HMAC', hash: 'SHA-256' },
+                      false,
+                      ['sign'],
+                    );
+                    const expectedProofMsg = new TextEncoder().encode(
+                      `briand-device-join-v1\0${JSON.stringify([
+                        binding.sessionId,
+                        opened.payload.deviceId,
+                        binding.challengeB,
+                        binding.pkB,
+                        binding.pkW,
+                        'did:jwk:delegate-join',
+                      ])}`,
+                    );
+                    const expectedProof = toBase64Url(
+                      new Uint8Array(await crypto.subtle.sign('HMAC', macKey, expectedProofMsg as BufferSource)),
+                    );
+                    expect(opened.payload.kUserProof).toBe(expectedProof);
                     const reply =
                       mode === 'accept'
                         ? await workerChannel.sealFrame('join_accepted', {
@@ -1475,6 +1710,122 @@ describe('ConfidentialTransport end-to-end encrypted RPC + canary inspection', (
     expect(rejected.getSeenDeviceJoin()).toBe(1);
     expect(rejected.postBodies).toEqual([{}, { forceNew: true }]);
     rejected.transport.close();
+  });
+
+  it('chunks encryptedFetch requests > 256 KiB, rejects > 8 MiB pre-send, and reassembles rpc.response.chunk', async () => {
+    const browserKeys = await generateX25519RawKeyPair();
+    const workerKeys = await generateX25519RawKeyPair();
+    const binding: ConfidentialChannelBinding = {
+      version: CONFIDENTIAL_CHANNEL_VERSION,
+      sessionId: 'sess-chunk-1',
+      quoteHash: 'ab'.repeat(32),
+      challengeB: toBase64Url(crypto.getRandomValues(new Uint8Array(32))),
+      pkB: browserKeys.publicKeyBase64Url,
+      pkW: workerKeys.publicKeyBase64Url,
+      role: 'browser',
+      peerRole: 'worker',
+    };
+    const browserCh = await createConfidentialChannel({
+      binding,
+      localPrivateKey: browserKeys.privateKey,
+      isInitiator: true,
+    });
+    const workerCh = await createConfidentialChannel({
+      binding: { ...binding, role: 'worker', peerRole: 'browser' },
+      localPrivateKey: workerKeys.privateKey,
+      isInitiator: false,
+    });
+
+    const receivedReqChunks: Array<{ chunkIndex: number; totalChunks: number; data: string }> = [];
+    const listeners = new Map<string, Set<(ev: any) => void>>();
+    const emit = (payload: unknown) => {
+      for (const fn of listeners.get('message') ?? []) fn({ data: JSON.stringify(payload) });
+    };
+    let workerRecvChain = Promise.resolve();
+    const ws: WebSocketLike = {
+      readyState: 1,
+      addEventListener(type, fn) {
+        let set = listeners.get(type);
+        if (!set) listeners.set(type, (set = new Set()));
+        set.add(fn);
+      },
+      removeEventListener(type, fn) {
+        listeners.get(type)?.delete(fn);
+      },
+      close() {
+        (this as any).readyState = 3;
+      },
+      send(raw) {
+        const msg = JSON.parse(raw) as { type: string; frame: ConfidentialChannelFrame };
+        if (msg.type !== 'ciphertext_frame') return;
+        workerRecvChain = workerRecvChain.then(async () => {
+          const opened = await workerCh.openFrame<any>(msg.frame);
+          if (opened.type === 'rpc.request.chunk') {
+            receivedReqChunks.push({
+              chunkIndex: opened.payload.chunkIndex,
+              totalChunks: opened.payload.totalChunks,
+              data: opened.payload.data,
+            });
+            if (receivedReqChunks.length === opened.payload.totalChunks) {
+              const req = JSON.parse(
+                receivedReqChunks
+                  .sort((a, b) => a.chunkIndex - b.chunkIndex)
+                  .map(c => c.data)
+                  .join(''),
+              ) as { requestId: string; body: { text: string } };
+              const bigReply = JSON.stringify({
+                requestId: req.requestId,
+                status: 200,
+                body: { echoedLen: req.body.text.length, blob: 'R'.repeat(600 * 1024) },
+              });
+              const partSize = 256 * 1024;
+              const totalChunks = Math.ceil(bigReply.length / partSize);
+              for (let chunkIndex = 0; chunkIndex < totalChunks; chunkIndex += 1) {
+                const frame = await workerCh.sealFrame('rpc.response.chunk', {
+                  requestId: req.requestId,
+                  chunkIndex,
+                  totalChunks,
+                  data: bigReply.slice(chunkIndex * partSize, (chunkIndex + 1) * partSize),
+                });
+                emit({ type: 'ciphertext_frame', frame });
+              }
+            }
+          }
+        });
+      },
+    };
+
+    const t = new ConfidentialTransport({ pingIntervalMs: 0 });
+    (t as any).owner = 'did:dht:owner-chunk';
+    (t as any).sessionId = 'sess-chunk-1';
+    (t as any).connectionId = 'dev_chunk_0123456789ab';
+    (t as any).ws = ws;
+    (t as any).channel = browserCh;
+    (t as any).attachChannelListener(ws, browserCh, 'did:dht:owner-chunk');
+
+    // Reject > 8 MiB before sending any WS frame.
+    await expect(
+      t.encryptedFetch('/background/jobs', {
+        method: 'POST',
+        headers: { 'Content-Type': 'application/json' },
+        body: JSON.stringify({ text: 'X'.repeat(8 * 1024 * 1024 + 64) }),
+      }),
+    ).rejects.toThrow('8 MiB');
+    expect(receivedReqChunks.length).toBe(0);
+
+    // 300 KiB request splits into 2 chunks and reassembles 600 KiB chunked response.
+    const resp = await t.encryptedFetch('/background/jobs', {
+      method: 'POST',
+      headers: { 'Content-Type': 'application/json' },
+      body: JSON.stringify({ text: 'A'.repeat(300 * 1024) }),
+    });
+    expect(receivedReqChunks.length).toBe(2);
+    expect(resp.status).toBe(200);
+    const body = (await resp.json()) as { echoedLen: number; blob: string };
+    expect(body.echoedLen).toBe(300 * 1024);
+    expect(body.blob.length).toBe(600 * 1024);
+    t.close();
+    workerCh.zeroize();
   });
 
   it('auto-wakes closed confidential channel in gatewayApi and retries GET once on disconnect', async () => {
