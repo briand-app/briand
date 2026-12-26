@@ -270,9 +270,16 @@ export function useWorkspaceSession({ invite, data, nav, bridgeRef }: UseWorkspa
       .then(async s => {
         if (s.phase === 'connected' && s.connection !== 'tenant-inactive') {
           if (s.did) {
-            void ensureConnectedSetup(s.did);
+            void ensureConnectedSetup(s.did).finally(() => {
+              void refreshStatus().catch(() => {});
+            });
           } else {
-            void browserBackground.ensureReady().catch(() => {});
+            void browserBackground
+              .ensureReady()
+              .catch(() => {})
+              .finally(() => {
+                void refreshStatus().catch(() => {});
+              });
           }
         }
         if (s.error) setError(s.error);

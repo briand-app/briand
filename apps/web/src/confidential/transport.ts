@@ -388,6 +388,12 @@ export class ConfidentialTransport {
       timer: ReturnType<typeof setTimeout>;
     }
   >();
+  private pendingJoin?: {
+    requestId: string;
+    resolve: (reply: Record<string, unknown>) => void;
+    reject: (err: Error) => void;
+    timer: ReturnType<typeof setTimeout>;
+  };
   private eventListeners = new Set<(event: { topic: string; detail?: unknown }) => void>();
   private closeListeners = new Set<(owner?: string) => void>();
   private authHeadersProvider: () => Record<string, string>;
@@ -530,6 +536,7 @@ export class ConfidentialTransport {
       delegatedDwnSession: Record<string, unknown>;
       userKey: WorkspaceUserKeyRecord;
       grantGeneration: number;
+      delegateDid?: string;
     }>,
     options?: { forceNew?: boolean },
   ): Promise<ConfidentialSessionInitResult> {
@@ -651,8 +658,10 @@ export class ConfidentialTransport {
       delegatedDwnSession: Record<string, unknown>;
       userKey: WorkspaceUserKeyRecord;
       grantGeneration: number;
+      delegateDid?: string;
     }>,
     forceNew = false,
+    hasRetriedFresh = false,
   ): Promise<ConfidentialSessionInitResult> {
     this.owner = ownerDid;
     verificationStore.publish({ phase: 'verifying' });
@@ -861,18 +870,53 @@ export class ConfidentialTransport {
         ...(allowedProtocols ? { allowedProtocols } : {}),
       });
 
-      const initReply = await this.sendChannelRpc<ConfidentialSessionInitResult>(
-        'session.seal',
-        { envelope: sealed },
-        60_000,
-      );
-      if (Array.isArray(initReply.standardSharedModules)) {
-        setKnownStandardGrantedModules(initReply.standardSharedModules);
+      try {
+        const initReply = await this.sendChannelRpc<ConfidentialSessionInitResult>(
+          'session.seal',
+          { envelope: sealed },
+          60_000,
+        );
+        if (Array.isArray(initReply.standardSharedModules)) {
+          setKnownStandardGrantedModules(initReply.standardSharedModules);
+        }
+        if (typeof initReply.keyLockerOptOut === 'boolean') {
+          writeStoredKeyLockerOptOut(ownerDid, initReply.keyLockerOptOut);
+        }
+        return initReply;
+      } catch (sealErr) {
+        const sealStatus = (sealErr as { status?: number })?.status;
+        const sealCode = (sealErr as { code?: string })?.code;
+        if (sealStatus !== 409 && sealCode !== 'ALREADY_BOUND') {
+          throw sealErr;
+        }
+        const delegateDid =
+          creds.delegateDid ??
+          (creds.delegatedDwnSession as { delegatePortableDid?: { uri?: string } })?.delegatePortableDid?.uri;
+        if (delegateDid) {
+          try {
+            const joinReply = await this.sendDeviceJoin(ws, channel, sessionId, {
+              deviceId: this.deviceId,
+              ownerDid,
+              delegateDid,
+              delegatedDwnSession: creds.delegatedDwnSession,
+              allowedProtocols: allowedProtocols ?? [],
+              peerTimeSeconds: Math.floor(Date.now() / 1000),
+            });
+            return {
+              ready: true,
+              modules: Array.isArray(joinReply.modules) ? (joinReply.modules as string[]) : (allowedProtocols ?? []),
+            };
+          } catch {
+            // Fall through to transparent single fresh warm-VM retry below.
+          }
+        }
+        if (!forceNew && !hasRetriedFresh) {
+          clearSavedConfidentialSession(ownerDid);
+          this.close(false);
+          return this.establishSession(ownerDid, getCredentialsToSeal, true, true);
+        }
+        throw sealErr;
       }
-      if (typeof initReply.keyLockerOptOut === 'boolean') {
-        writeStoredKeyLockerOptOut(ownerDid, initReply.keyLockerOptOut);
-      }
-      return initReply;
     } catch (err) {
       activeStopPing?.();
       try {
@@ -922,11 +966,12 @@ export class ConfidentialTransport {
           (parsed.type === 'session_state' &&
             (parsed.state === 'terminated' || (parsed.state === 'draining' && parsed.workerConnected === false)))
         ) {
-          if (parsed.type === 'session_terminated' || parsed.type === 'session_state') {
+          const isTerminalSessionState = parsed.type === 'session_terminated' || parsed.type === 'session_state';
+          if (isTerminalSessionState) {
             clearSavedConfidentialSession(ownerDid);
           }
           const closedOwner = this.owner ?? ownerDid;
-          this.close(false);
+          this.close(isTerminalSessionState);
           this.notifyClose(closedOwner);
           return;
         }
@@ -951,6 +996,25 @@ export class ConfidentialTransport {
               this.pendingRpcs.delete(requestId);
               clearTimeout(pending.timer);
               pending.resolve({ requestId, status: 200, body: opened.payload });
+            }
+          } else if (opened.type === 'join_accepted' || opened.type === 'join_rejected') {
+            const reqId = typeof opened.payload.requestId === 'string' ? opened.payload.requestId : undefined;
+            const pendingJoin = this.pendingJoin;
+            if (pendingJoin && (!reqId || reqId === pendingJoin.requestId)) {
+              this.pendingJoin = undefined;
+              clearTimeout(pendingJoin.timer);
+              if (opened.type === 'join_accepted') {
+                pendingJoin.resolve(opened.payload);
+              } else {
+                const code = typeof opened.payload.code === 'string' ? opened.payload.code : 'JOIN_REJECTED';
+                const err = new Error(
+                  typeof opened.payload.error === 'string' && opened.payload.error
+                    ? opened.payload.error
+                    : `Could not join existing private workspace (${code}).`,
+                ) as Error & { code?: string };
+                err.code = code;
+                pendingJoin.reject(err);
+              }
             }
           } else if (opened.type === 'event') {
             const topic = String(opened.payload.topic ?? '');
@@ -1007,6 +1071,32 @@ export class ConfidentialTransport {
       window.addEventListener('pagehide', onPageHide);
       this.cleanupPageHide = () => window.removeEventListener('pagehide', onPageHide);
     }
+  }
+
+  private sendDeviceJoin(
+    ws: WebSocketLike,
+    channel: ConfidentialChannel,
+    sessionId: string,
+    payload: Record<string, unknown>,
+    timeoutMs = 30_000,
+  ): Promise<Record<string, unknown>> {
+    const requestId = crypto.randomUUID();
+    return new Promise((resolve, reject) => {
+      const timer = setTimeout(() => {
+        if (this.pendingJoin?.requestId === requestId) this.pendingJoin = undefined;
+        reject(new Error('Timed out waiting for workspace device join approval.'));
+      }, timeoutMs);
+      this.pendingJoin = { requestId, resolve, reject, timer };
+      void this.sealAndSend(ws, channel, sessionId, this.deviceId, 'device_join', {
+        ...payload,
+        requestId,
+      }).catch(err => {
+        if (this.pendingJoin?.requestId !== requestId) return;
+        this.pendingJoin = undefined;
+        clearTimeout(timer);
+        reject(err instanceof Error ? err : new Error(String(err)));
+      });
+    });
   }
 
   private sendChannelRpc<T>(
@@ -1379,6 +1469,11 @@ export class ConfidentialTransport {
     this.sessionId = undefined;
     this.sendChain = Promise.resolve();
     stopPing?.();
+    if (this.pendingJoin) {
+      clearTimeout(this.pendingJoin.timer);
+      this.pendingJoin.reject(new Error('Private workspace channel closed.'));
+      this.pendingJoin = undefined;
+    }
     for (const [id, pending] of this.pendingRpcs) {
       clearTimeout(pending.timer);
       pending.reject(new Error('Private workspace channel closed.'));

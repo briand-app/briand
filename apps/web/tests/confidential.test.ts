@@ -6,6 +6,7 @@ import { createElement } from 'react';
 import { renderToStaticMarkup } from 'react-dom/server';
 import { PRIVATE_IFRAME_CSP, buildPrivatePreviewSrcDoc } from '../src/apps/AppLiveFrame';
 import * as apiModule from '../src/api';
+import { gatewayApi, setConfidentialEnsureReady } from '../src/approval-service';
 import { browserBackground, describeBackgroundStage } from '../src/background-client';
 import { browserData } from '../src/enbox';
 import * as inferenceAuth from '../src/inference-auth';
@@ -1267,12 +1268,269 @@ describe('ConfidentialTransport end-to-end encrypted RPC + canary inspection', (
       await new Promise(resolve => setTimeout(resolve, 40));
       expect(sentSeqs).toEqual([0, 1, 2, 3]);
 
+      verificationStore.publish({ phase: 'active', sessionId: 'sess-seq-1' });
       emit('message', fatalMessage);
       const results = await Promise.allSettled(pending);
       for (const r of results) expect(r.status).toBe('rejected');
       expect(closeFired).toBe(1);
       expect(t.isSessionOpen('did:dht:owner-seq')).toBe(false);
+      if (fatalMessage.type === 'session_terminated') {
+        expect(verificationStore.getSnapshot().phase).toBe('idle');
+      }
       wch.zeroize();
+    }
+  });
+
+  it('recovers from 409 ALREADY_BOUND via device_join and falls back once to forceNew on join_rejected', async () => {
+    const nowSec = Math.floor(Date.now() / 1000);
+    setConfidentialModeForTesting(true);
+    setConfidentialApiOriginForTesting('https://private-api.briand.app');
+    setImageBuildTimeForTesting(Math.min(BUILD_SEC, nowSec - 60));
+    const mrOwner = await computeGcpMrOwner({
+      projectNumber: TEST_PROJECT_NUMBER,
+      zone: TEST_ZONE,
+      instanceId: TEST_INSTANCE_ID,
+    });
+    const { manifest, pinnedKey } = await makeSignedManifest({
+      imageBuildTimeSeconds: Math.min(BUILD_SEC, nowSec - 60),
+      expiresAtSeconds: nowSec + 86_400,
+      measurements: { allowedMrOwners: [mrOwner] },
+    });
+    setPinnedManifestKeysForTesting([pinnedKey]);
+
+    const workerKeys = await generateX25519RawKeyPair();
+    const userKey = await generateWorkspaceUserKey();
+    const jwtPayload = toBase64Url(
+      new TextEncoder().encode(
+        JSON.stringify({ sub: 'sub_join1234', workspace: 'ws_join_12345678', deviceId: 'dev_join1234' }),
+      ),
+    );
+    const fakeJwt = `eyJhbGciOiJIUzI1NiJ9.${jwtPayload}.sig_join_12345678`;
+
+    const makeJoinTransport = (mode: 'accept' | 'reject_then_fresh') => {
+      const postBodies: Array<Record<string, unknown>> = [];
+      let seenDeviceJoin = 0;
+      let sessionSeq = 0;
+
+      const transport = new ConfidentialTransport({
+        getAuthHeaders: () => ({ Authorization: `Bearer ${fakeJwt}` }),
+        pingIntervalMs: 0,
+        fetch: async (_input, init) => {
+          const parsedBody = init?.body ? (JSON.parse(String(init.body)) as Record<string, unknown>) : {};
+          postBodies.push(parsedBody);
+          sessionSeq += 1;
+          const sid = `sess-join-${mode}-${sessionSeq}`;
+          return new Response(JSON.stringify({ sessionId: sid, browserWsUrl: `/v1/sessions/${sid}/browser` }), {
+            status: 200,
+            headers: { 'Content-Type': 'application/json' },
+          });
+        },
+        createWebSocket: () => {
+          const currentSessionNum = sessionSeq;
+          const listeners = new Map<string, Set<(ev: any) => void>>();
+          let workerChannel: Awaited<ReturnType<typeof createConfidentialChannel>> | undefined;
+          let binding: ConfidentialChannelBinding | undefined;
+          const emit = (type: string, payload: unknown) => {
+            for (const fn of listeners.get(type) ?? []) {
+              fn(type === 'message' ? { data: JSON.stringify(payload) } : payload);
+            }
+          };
+          const ws: WebSocketLike = {
+            readyState: 1,
+            addEventListener(type, fn) {
+              let set = listeners.get(type);
+              if (!set) listeners.set(type, (set = new Set()));
+              set.add(fn);
+            },
+            removeEventListener(type, fn) {
+              listeners.get(type)?.delete(fn);
+            },
+            close() {
+              (this as any).readyState = 3;
+              emit('close', {});
+            },
+            send(raw) {
+              const msg = JSON.parse(raw) as any;
+              void (async () => {
+                if (msg.type === 'browser_hello') {
+                  expectedReportDataForMock = await computeReportDataCommitment({
+                    challengeB: msg.challengeB,
+                    pkB: msg.pkB,
+                    pkW: workerKeys.publicKeyBase64Url,
+                    sessionId: msg.sessionId,
+                    role: 'worker',
+                  });
+                  setTdxVerifierBackendForTesting(makeMockVerifierBackend({ mrOwner }));
+                  binding = {
+                    version: CONFIDENTIAL_CHANNEL_VERSION,
+                    sessionId: msg.sessionId,
+                    quoteHash: await crypto.subtle
+                      .digest('SHA-256', new Uint8Array(64).fill(9))
+                      .then(b => [...new Uint8Array(b)].map(x => x.toString(16).padStart(2, '0')).join('')),
+                    challengeB: msg.challengeB,
+                    pkB: msg.pkB,
+                    pkW: workerKeys.publicKeyBase64Url,
+                    role: 'browser',
+                    peerRole: 'worker',
+                  };
+                  workerChannel = await createConfidentialChannel({
+                    binding: { ...binding, role: 'worker', peerRole: 'browser' },
+                    localPrivateKey: workerKeys.privateKey,
+                    isInitiator: false,
+                  });
+                  emit('message', {
+                    type: 'worker_attestation',
+                    evidence: {
+                      schemaVersion: 1,
+                      quote: toBase64Url(new Uint8Array(64).fill(9)),
+                      ccel: toBase64Url(new Uint8Array([1, 2, 3])),
+                      collateral: dummyCollateral,
+                      guestTimeSeconds: nowSec,
+                      gcpPzid: {
+                        projectId: 'enbox-517120',
+                        projectNumber: TEST_PROJECT_NUMBER,
+                        zone: TEST_ZONE,
+                        instanceId: TEST_INSTANCE_ID,
+                      },
+                      pkW: workerKeys.publicKeyBase64Url,
+                      sessionId: msg.sessionId,
+                      role: 'worker',
+                      manifest,
+                    },
+                  });
+                } else if (msg.type === 'ciphertext_frame' && workerChannel && binding) {
+                  const opened = await workerChannel.openFrame<any>(msg.frame as ConfidentialChannelFrame);
+                  if (opened.type === 'confirm') {
+                    const reply = await workerChannel.sealFrame('confirm', {
+                      confirmTag: await workerChannel.confirmTag(),
+                    });
+                    emit('message', { type: 'ciphertext_frame', frame: reply });
+                  } else if (opened.type === 'session.seal') {
+                    if (currentSessionNum === 1) {
+                      const errReply = await workerChannel.sealFrame('rpc.response', {
+                        requestId: opened.payload.requestId,
+                        status: 409,
+                        body: { error: 'Already bound', code: 'ALREADY_BOUND' },
+                      });
+                      emit('message', { type: 'ciphertext_frame', frame: errReply });
+                    } else {
+                      const ready = await workerChannel.sealFrame('session.ready', {
+                        requestId: opened.payload.requestId,
+                        ready: true,
+                        modules: [BRIAND_PRIVATE_PROTOCOL_URI],
+                      });
+                      emit('message', { type: 'ciphertext_frame', frame: ready });
+                    }
+                  } else if (opened.type === 'device_join') {
+                    seenDeviceJoin += 1;
+                    expect(opened.payload.delegateDid).toBe('did:jwk:delegate-join');
+                    const reply =
+                      mode === 'accept'
+                        ? await workerChannel.sealFrame('join_accepted', {
+                            ok: true,
+                            requestId: opened.payload.requestId,
+                            modules: [BRIAND_PRIVATE_PROTOCOL_URI, 'https://enbox.id/modules/tasks/v1'],
+                          })
+                        : await workerChannel.sealFrame('join_rejected', {
+                            code: 'DELEGATE_REVOKED',
+                            requestId: opened.payload.requestId,
+                          });
+                    emit('message', { type: 'ciphertext_frame', frame: reply });
+                  }
+                }
+              })();
+            },
+          };
+          return ws;
+        },
+      });
+      return { transport, postBodies, getSeenDeviceJoin: () => seenDeviceJoin };
+    };
+
+    // Case 1: 409 ALREADY_BOUND -> device_join -> join_accepted succeeds without forceNew.
+    const accepted = makeJoinTransport('accept');
+    const acceptInit = await accepted.transport.ensureSession('did:dht:owner-join', async () => ({
+      delegatedDwnSession: { scopeProtocols: [BRIAND_PRIVATE_PROTOCOL_URI] },
+      userKey: userKey.record,
+      grantGeneration: 1,
+      delegateDid: 'did:jwk:delegate-join',
+    }));
+    expect(acceptInit).toEqual({
+      ready: true,
+      modules: [BRIAND_PRIVATE_PROTOCOL_URI, 'https://enbox.id/modules/tasks/v1'],
+    });
+    expect(accepted.getSeenDeviceJoin()).toBe(1);
+    expect(accepted.postBodies).toEqual([{}]);
+    accepted.transport.close();
+
+    // Case 2: join_rejected transparently retries once with POST /v1/sessions { forceNew: true }.
+    const rejected = makeJoinTransport('reject_then_fresh');
+    const freshInit = await rejected.transport.ensureSession('did:dht:owner-join', async () => ({
+      delegatedDwnSession: { scopeProtocols: [BRIAND_PRIVATE_PROTOCOL_URI] },
+      userKey: userKey.record,
+      grantGeneration: 1,
+      delegateDid: 'did:jwk:delegate-join',
+    }));
+    expect(freshInit.ready).toBe(true);
+    expect(rejected.getSeenDeviceJoin()).toBe(1);
+    expect(rejected.postBodies).toEqual([{}, { forceNew: true }]);
+    rejected.transport.close();
+  });
+
+  it('auto-wakes closed confidential channel in gatewayApi and retries GET once on disconnect', async () => {
+    setConfidentialModeForTesting(true);
+    const owner = 'did:dht:owner-autowake';
+    const fakeEnbox = { connectedDid: owner, delegateDid: 'did:jwk:delegate-autowake' } as any;
+    let open = false;
+    let wakeCalls = 0;
+    let fetchCalls = 0;
+
+    setConfidentialEnsureReady(async () => {
+      wakeCalls += 1;
+      open = true;
+    });
+    const authSpy = spyOn(inferenceAuth, 'ensureInferenceSession').mockResolvedValue({
+      authenticated: true,
+      principal: 'did:jwk:delegate-autowake',
+      ownerDid: owner,
+      canManageWorkspace: true,
+      expiresAt: new Date(Date.now() + 3600_000).toISOString(),
+      inferenceReady: true,
+    } as any);
+    const openSpy = spyOn(confidentialTransport, 'isSessionOpen').mockImplementation(() => open);
+    const fetchSpy = spyOn(confidentialTransport, 'encryptedFetch').mockImplementation(async () => {
+      fetchCalls += 1;
+      if (fetchCalls === 1) {
+        open = false;
+        throw new Error('Private workspace channel closed.');
+      }
+      return new Response(JSON.stringify({ jobs: [] }), {
+        status: 200,
+        headers: { 'Content-Type': 'application/json' },
+      });
+    });
+
+    try {
+      const result = await gatewayApi<{ jobs: unknown[] }>(
+        '/background/jobs',
+        {},
+        {
+          expectedOwner: owner,
+          requireConnectedPhase: false,
+          browserData: {
+            getSnapshot: () => ({ phase: 'connected', did: owner }),
+            localAccess: async () => fakeEnbox,
+          },
+        },
+      );
+      expect(result).toEqual({ jobs: [] });
+      expect(wakeCalls).toBe(2); // initial wake + single GET retry after disconnect race
+      expect(fetchCalls).toBe(2);
+    } finally {
+      fetchSpy.mockRestore();
+      openSpy.mockRestore();
+      authSpy.mockRestore();
+      setConfidentialEnsureReady(() => browserBackground.ensureReady());
     }
   });
 
