@@ -7,9 +7,12 @@ import {
   MAX_TTS_CHARS,
   OpenRouterSpeechSynthesizer,
   SpeechSynthesisError,
+  TinfoilEhbpSpeechSynthesizer,
   resolveTtsVoiceCatalog,
   validateSpeechSynthesisInput,
 } from './speech-synthesis.js';
+import { TinfoilEhbpTransport } from './inference.js';
+import { LocalEhbpMockServer } from './inference/tinfoil-test-harness.js';
 import { UsageLedger } from './usage-ledger.js';
 import { UsageMeter, withUsageScope } from './usage-meter.js';
 import { validateBackgroundChat } from './chat/index.js';
@@ -48,6 +51,21 @@ test('resolveTtsVoiceCatalog resolves Voxtral catalog and custom overrides', () 
   const custom = resolveTtsVoiceCatalog('custom/self-hosted-tts', 'briand_warm');
   assert.equal(custom.defaultVoice, 'briand_warm');
   assert.equal(custom.enforceCatalog, false);
+
+  const tinfoilVoxtral = resolveTtsVoiceCatalog('voxtral-tts');
+  assert.equal(tinfoilVoxtral.defaultVoice, 'neutral_female');
+  assert.equal(tinfoilVoxtral.voices.length, 20);
+  assert.equal(tinfoilVoxtral.enforceCatalog, true);
+  assert.equal(
+    tinfoilVoxtral.voices.some(v => v.id === 'en_paul_neutral'),
+    false,
+  );
+
+  const tinfoilQwen = resolveTtsVoiceCatalog('qwen3-tts');
+  assert.equal(tinfoilQwen.defaultVoice, 'serena');
+  assert.equal(tinfoilQwen.voices.length, 9);
+  assert.equal(tinfoilQwen.enforceCatalog, true);
+  assert.ok(tinfoilQwen.voices.some(v => v.id === 'vivian'));
 });
 
 test('validateSpeechSynthesisInput enforces exact fields, bounds, voice allowlist, and secret redaction', () => {
@@ -59,6 +77,13 @@ test('validateSpeechSynthesisInput enforces exact fields, bounds, voice allowlis
   assert.equal(ok.voice, 'gb_jane_neutral');
   assert.equal(ok.format, 'mp3');
   assert.equal(ok.speed, 1.1);
+
+  const wavOk = validateSpeechSynthesisInput(
+    { text: 'Native wav test', format: 'wav', voice: 'neutral_female' },
+    { defaultVoice: 'neutral_female', allowedVoices: new Set(['neutral_female']) },
+  );
+  assert.equal(wavOk.format, 'wav');
+  assert.equal(wavOk.voice, 'neutral_female');
   assert.ok(!ok.text.includes('SECRET_KEY_123456'));
   assert.ok(!ok.text.includes('\u0000'));
 
@@ -74,7 +99,7 @@ test('validateSpeechSynthesisInput enforces exact fields, bounds, voice allowlis
     { text: '   ' },
     { text: 'a'.repeat(MAX_TTS_CHARS + 1) },
     { text: 'hello', extra: 1 } as any,
-    { text: 'hello', format: 'wav' as any },
+    { text: 'hello', format: 'flac' as any },
     { text: 'hello', speed: 5 },
     { text: 'hello', speed: 0.1 },
   ]) {
@@ -318,4 +343,54 @@ test('validateBackgroundChat and OpenRouterClient adapt prompt only when voiceMo
   assert.ok(!seenSystemPrompts[0].includes('live voice mode'));
   assert.ok(seenSystemPrompts[1].includes('live voice mode'));
   assert.ok(seenSystemPrompts[1].includes('avoid markdown headings'));
+});
+
+test('TinfoilEhbpSpeechSynthesizer uses voxtral-tts presets, omits response_format by default (audio/wav), and forwards explicit format', async () => {
+  const seenBodies: Array<Record<string, unknown>> = [];
+  let nextContentType = 'audio/x-custom-untrusted; bad="1"';
+  const wavBytes = Buffer.from('RIFF\x24\x00\x00\x00WAVEfmt ', 'binary');
+  const server = await LocalEhbpMockServer.start({
+    behavior: {
+      handle: async req => {
+        if (req.json) seenBodies.push(req.json);
+        return { contentType: nextContentType, body: wavBytes };
+      },
+    },
+  });
+  let transport: TinfoilEhbpTransport | undefined;
+  try {
+    transport = await TinfoilEhbpTransport.createWithClientFactoryForTests(
+      { proxyURL: server.proxyURL, workerProxyToken: 'worker-proxy-test-token', allowLoopbackProxyForTests: true },
+      ({ guardedFetch, proxyHref, verificationCheck }) =>
+        server.createUnderlyingClient({ guardedFetch, proxyHref, verificationCheck }),
+    );
+    const synth = new TinfoilEhbpSpeechSynthesizer({ transport });
+    assert.equal(synth.model, 'voxtral-tts');
+    assert.equal(synth.defaultVoice, 'neutral_female');
+
+    const nativeRes = await synth.synthesize({ text: 'Hello native wav.' }, { signal: new AbortController().signal });
+    assert.equal(nativeRes.contentType, 'audio/wav');
+    assert.equal(seenBodies[0]?.response_format, undefined);
+    assert.equal(seenBodies[0]?.voice, 'neutral_female');
+    await readStream(nativeRes.audio);
+
+    nextContentType = 'audio/mpeg';
+    const mp3Res = await synth.synthesize(
+      { text: 'Hello explicit mp3.', voice: 'casual_male', format: 'mp3' },
+      { signal: new AbortController().signal },
+    );
+    assert.equal(mp3Res.contentType, 'audio/mpeg');
+    assert.equal(seenBodies[1]?.response_format, 'mp3');
+    assert.equal(seenBodies[1]?.voice, 'casual_male');
+    await readStream(mp3Res.audio);
+
+    await assert.rejects(
+      () =>
+        synth.synthesize({ text: 'Wrong voice.', voice: 'en_paul_neutral' }, { signal: new AbortController().signal }),
+      (err: unknown) => err instanceof SpeechSynthesisError && err.code === 'unsupported-voice',
+    );
+  } finally {
+    await transport?.close().catch(() => {});
+    await server.stop();
+  }
 });

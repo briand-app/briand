@@ -160,6 +160,16 @@ test('pins exact tinfoil SDK version and accurately discloses router transitive 
     '/v1/audio/transcriptions',
     '/v1/audio/speech',
   ]);
+  assert.equal(DEFAULT_TINFOIL_MODELS.appPlanning, 'kimi-k3-1-pro');
+  assert.equal(DEFAULT_TINFOIL_MODELS.appCode, 'kimi-k3-1-pro');
+  assert.equal(DEFAULT_TINFOIL_MODELS.vision, 'gemma4-31b');
+  assert.equal(DEFAULT_TINFOIL_MODELS.coding, 'kimi-k3-1-pro');
+  assert.equal(DEFAULT_TINFOIL_MODELS.speechSynthesis, 'voxtral-tts');
+  assert.ok(DEFAULT_TINFOIL_MODELS.extraApproved?.includes('deepseek-v4-1-flash'));
+  assert.ok(DEFAULT_TINFOIL_MODELS.extraApproved?.includes('deepseek-v4-1-flash-1214'));
+  assert.ok(DEFAULT_TINFOIL_MODELS.extraApproved?.includes('glm-5-3'));
+  assert.ok(DEFAULT_TINFOIL_MODELS.extraApproved?.includes('llama3-3-70b'));
+  assert.ok(DEFAULT_TINFOIL_MODELS.extraApproved?.includes('qwen-embed-text'));
   assert.equal(APPROVED_BLIND_PROXY_PATHS.includes('/v1/realtime' as any), false);
 });
 
@@ -481,10 +491,12 @@ test('embeddings, vision, speech STT/TTS, gated /v1/realtime, and gated image ge
         }
         if (req.path === '/v1/audio/speech') {
           assert.equal(req.json?.model, DEFAULT_TINFOIL_MODELS.speechSynthesis);
+          assert.equal(req.json?.voice, 'neutral_female');
+          assert.equal(req.json?.response_format, undefined);
           assert.equal(req.json?.user_cache_secret, undefined);
           return {
-            contentType: 'audio/mpeg',
-            body: new Uint8Array([0x49, 0x44, 0x33, 0x03, 0x00, 0x00]),
+            contentType: 'audio/wav',
+            body: new Uint8Array([0x52, 0x49, 0x46, 0x46, 0x24, 0x00, 0x00, 0x00]),
           };
         }
         return { status: 404, body: '{}' };
@@ -555,13 +567,12 @@ test('embeddings, vision, speech STT/TTS, gated /v1/realtime, and gated image ge
 
       // Speech synthesis (TTS)
       const tts = new TinfoilEhbpSpeechSynthesizer({ transport });
-      const ttsRes = await tts.synthesize(
-        { text: `Speak ${CANARY_SECRET}`, format: 'mp3' },
-        { signal: new AbortController().signal },
-      );
+      const ttsRes = await tts.synthesize({ text: `Speak ${CANARY_SECRET}` }, { signal: new AbortController().signal });
+      assert.equal(ttsRes.contentType, 'audio/wav');
+      assert.equal(ttsRes.voice, 'neutral_female');
       const reader = ttsRes.audio.getReader();
       const first = await reader.read();
-      assert.equal(first.value?.[0], 0x49);
+      assert.equal(first.value?.[0], 0x52);
       await reader.cancel();
 
       // Verify blind proxy never saw plaintext across any modality.
