@@ -1,6 +1,8 @@
 import { rm } from 'node:fs/promises';
 import { join } from 'node:path';
 import type { BackgroundDataOperation, BackgroundDataResult } from '@briand/shared/background-data';
+import { BRIAND_PRIVATE_PROTOCOL_URI, privateInternalWorkspaceBundle } from '@briand/shared/briand-private-protocol';
+import { BRIAND_PROTOCOL_URI } from '@briand/shared/briand-protocol';
 import { internalWorkspaceBundle } from '@briand/shared/workspace-protocol';
 import type { Enbox } from '@enbox/api';
 import { AppDataSources } from './app-data-sources.js';
@@ -59,6 +61,7 @@ import { ConfidentialRelayClient, type WebSocketConstructor } from './confidenti
 import { ConfidentialWorkerCoordinator } from './confidential-worker-coordinator.js';
 import type { InferenceProvider, InferenceTool } from './inference.js';
 import { resolveCatalogBundleFromEnbox } from './mcp/stores/index.js';
+import type { AttachmentAnalyzer } from './media-analysis.js';
 import { createWebFetchTool } from './web-fetch.js';
 import { BackgroundWorkspace } from './workspace/index.js';
 
@@ -117,6 +120,8 @@ export interface ConfidentialWorkerRuntimeOptions {
   inference: ConfidentialInferenceAdapter;
   /** Optional direct `InferenceProvider` override (used by `confidential-worker-main.ts` for lazy `TinfoilEhbpProvider`). */
   inferenceProvider?: InferenceProvider;
+  /** Optional confidential attachment analyzer passed into `BackgroundWorkspace`. */
+  attachmentAnalyzer?: Pick<AttachmentAnalyzer, 'analyze'>;
   /** Optional `relay_ready` callback supplying `{ workerProxyToken, proxyBaseUrl, maxSpendMicroUsd, leaseExpiresAtMs }`. */
   onRelayReady?: (ready: {
     workerProxyToken: string;
@@ -210,6 +215,7 @@ interface ActiveDeviceSession {
   verifiedOwner: boolean;
   zeroized: boolean;
   delegateDid?: string;
+  sendChain: Promise<void>;
 }
 
 function clamp(value: number, min: number, max: number): number {
@@ -323,9 +329,47 @@ function adaptTinfoilInference(adapter: ConfidentialInferenceAdapter): Inference
   };
 }
 
+function remapBriandOperation(op: BackgroundDataOperation): {
+  op: BackgroundDataOperation;
+  requestedStandardBriand: boolean;
+} {
+  if ('module' in op && op.module === BRIAND_PROTOCOL_URI) {
+    return {
+      op: { ...op, module: BRIAND_PRIVATE_PROTOCOL_URI },
+      requestedStandardBriand: true,
+    };
+  }
+  return { op, requestedStandardBriand: false };
+}
+
+function remapBriandResult(result: BackgroundDataResult, requestedStandardBriand: boolean): BackgroundDataResult {
+  if (!requestedStandardBriand) return result;
+  let changed = false;
+  let record = result.record;
+  if (record?.module === BRIAND_PRIVATE_PROTOCOL_URI) {
+    record = { ...record, module: BRIAND_PROTOCOL_URI };
+    changed = true;
+  }
+  let records = result.records;
+  if (records?.some(item => item.module === BRIAND_PRIVATE_PROTOCOL_URI)) {
+    records = records.map(item =>
+      item.module === BRIAND_PRIVATE_PROTOCOL_URI ? { ...item, module: BRIAND_PROTOCOL_URI } : item,
+    );
+    changed = true;
+  }
+  if (!changed) return result;
+  return {
+    ...result,
+    ...(record !== undefined ? { record } : {}),
+    ...(records !== undefined ? { records } : {}),
+  };
+}
+
 /**
  * Default RAM-only `BackgroundDwnStore` backend living inside the guest's `tmpfs` `workDir`.
  * Uses zero disk snapshots and zero gateway `/internal/worker/*` routes.
+ * Rewrites standard `briand/v1` operations to `briand-private/v1` so confidential data never
+ * touches the standard Briand protocol namespace.
  */
 export function createRamBackgroundDwnBackend(input: {
   ownerDid: string;
@@ -342,7 +386,7 @@ export function createRamBackgroundDwnBackend(input: {
     path: join(input.workDir, 'background-dwn.sqlite'),
     acquire: input.acquire,
     resolveBundle: async (module, enbox) => {
-      const internal = internalWorkspaceBundle(module);
+      const internal = privateInternalWorkspaceBundle(module) ?? internalWorkspaceBundle(module);
       if (internal) return internal;
       return resolveCatalogBundleFromEnbox(enbox, module, true);
     },
@@ -352,7 +396,11 @@ export function createRamBackgroundDwnBackend(input: {
       /* session handle owned by acquire() */
     },
     verifyDeviceDelegate: input.verifyDeviceDelegate,
-    execute: (op, assertActive) => store.execute(op, assertActive),
+    execute: async (op, assertActive) => {
+      const remapped = remapBriandOperation(op);
+      const result = await store.execute(remapped.op, assertActive);
+      return remapBriandResult(result, remapped.requestedStandardBriand);
+    },
     probeRecordVersion: input.probeRecordVersion,
     async zeroize() {
       store.checkpoint();
@@ -405,6 +453,8 @@ export class ConfidentialWorkerRuntime {
   private coordinator?: ConfidentialWorkerCoordinator;
   private workspace?: BackgroundWorkspace;
   private dwnBackend?: ConfidentialDwnBackend;
+  private unsubscribeJobChanges?: () => void;
+  private unsubscribeListingChanges?: () => void;
 
   private readonly devices = new Map<string, ActiveDeviceSession>();
   private readonly pendingCheckpoints = new Map<string, CheckpointOutboxState>();
@@ -693,6 +743,7 @@ export class ConfidentialWorkerRuntime {
         channel,
         verifiedOwner: false,
         zeroized: false,
+        sendChain: Promise.resolve(),
       });
       // Exact strict envelope matching `private-api/src/contracts.ts` (zero unknown keys!).
       this.relayClient?.send({
@@ -1018,12 +1069,28 @@ export class ConfidentialWorkerRuntime {
     const webFetchTool = this.options.webFetchTool ?? (() => createWebFetchTool());
     this.workspace = new BackgroundWorkspace(this.coordinator as unknown as CloudCoordinator, {
       inference: this.options.inferenceProvider ?? adaptTinfoilInference(this.options.inference),
+      ...(this.options.attachmentAnalyzer ? { attachmentAnalyzer: this.options.attachmentAnalyzer } : {}),
       webFetchTool,
       searchTools: this.options.searchTools,
       dataSources: this.appDataSources,
       now: this.nowMs,
     });
-    this.workspace.listingChanges.add((_owner, topic) => {
+    this.unsubscribeJobChanges?.();
+    this.unsubscribeJobChanges = this.coordinator.jobs.changes.add((owner, id) => {
+      if (this.shuttingDown || owner !== this.ownerDid) return;
+      if (id && this.coordinator) {
+        try {
+          const job = this.coordinator.jobs.get(owner, id);
+          void this.emitEncryptedEvent('jobs', { jobs: [job] });
+          return;
+        } catch {
+          /* fall back to bare topic */
+        }
+      }
+      void this.emitEncryptedEvent('jobs');
+    });
+    this.unsubscribeListingChanges?.();
+    this.unsubscribeListingChanges = this.workspace.listingChanges.add((_owner, topic) => {
       if (topic) void this.emitEncryptedEvent(topic);
     });
     this.workspace.start();
@@ -1375,16 +1442,23 @@ export class ConfidentialWorkerRuntime {
     this.idleTimer.unref?.();
   }
 
-  private async sendToDevice(dev: ActiveDeviceSession, type: string, payload: unknown): Promise<void> {
-    if (dev.zeroized) return;
-    const frame = await dev.channel.sealFrame(type, payload);
-    this.relayClient?.send({
-      type: 'ciphertext_frame',
-      v: CONFIDENTIAL_CHANNEL_VERSION,
-      sessionId: this.sessionId,
-      deviceId: dev.deviceId,
-      frame,
+  private sendToDevice(dev: ActiveDeviceSession, type: string, payload: unknown): Promise<void> {
+    if (dev.zeroized) return Promise.resolve();
+    // Serialize seal + send per device so concurrent `jobs.changes` events and `rpc.response`
+    // frames never hit the WebSocket with out-of-order monotonic sequence numbers.
+    const next = dev.sendChain.then(async () => {
+      if (dev.zeroized) return;
+      const frame = await dev.channel.sealFrame(type, payload);
+      this.relayClient?.send({
+        type: 'ciphertext_frame',
+        v: CONFIDENTIAL_CHANNEL_VERSION,
+        sessionId: this.sessionId,
+        deviceId: dev.deviceId,
+        frame,
+      });
     });
+    dev.sendChain = next.catch(() => {});
+    return next;
   }
 
   /**
@@ -1426,6 +1500,10 @@ export class ConfidentialWorkerRuntime {
     this.pendingCheckpoints.clear();
     this.checkpointSeqByOp.clear();
 
+    this.unsubscribeJobChanges?.();
+    this.unsubscribeJobChanges = undefined;
+    this.unsubscribeListingChanges?.();
+    this.unsubscribeListingChanges = undefined;
     if (this.coordinator) {
       await this.coordinator.close();
       this.coordinator = undefined;
