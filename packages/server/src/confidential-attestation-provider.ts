@@ -1,18 +1,16 @@
-import { createHash, randomBytes } from 'node:crypto';
+import { createHash } from 'node:crypto';
 import { existsSync, mkdtempSync, readFileSync, rmdirSync, writeFileSync } from 'node:fs';
 import { join } from 'node:path';
-import { computeReportDataCommitment, sha256Hex, toBase64Url } from './confidential-channel.js';
+import { computeReportDataCommitment, encodeBase64Url, generateChallengeB, sha256Hex } from './confidential-channel.js';
 import {
-  CLOCK_SKEW_DEFAULT_SECONDS,
-  CLOCK_SKEW_MAX_SECONDS,
-  CLOCK_SKEW_MIN_SECONDS,
   ConfidentialSecurityError,
   type AttestationEvidenceBundle,
-  type ClockCheckResult,
   type ConfidentialChannelRole,
   type SignedReleaseManifest,
   type TdxQuoteCollateralBundle,
 } from './confidential-contracts.js';
+
+export { checkClockSanity } from '@briand/shared/confidential-attestation';
 
 export interface TdxQuoteResult {
   quote: Uint8Array;
@@ -26,53 +24,6 @@ export interface TdxQuoteResult {
 export interface TdxQuoteProvider {
   readonly isHardwareBacked: boolean;
   getQuote(reportData64: Uint8Array): Promise<TdxQuoteResult>;
-}
-
-/**
- * Clock sanity check enforced before attestation verification or inference collateral checks:
- * - Guest wall clock must be >= image build timestamp (build-date floor).
- * - Guest wall clock must be within ±5–10 min leeway buffer of authenticated peer timestamp.
- */
-export function checkClockSanity(input: {
-  guestTimeSeconds: number;
-  browserTimeSeconds: number;
-  imageBuildTimeSeconds: number;
-  maxSkewSeconds?: number;
-}): ClockCheckResult {
-  const leeway = input.maxSkewSeconds ?? CLOCK_SKEW_DEFAULT_SECONDS;
-  if (
-    !Number.isFinite(input.guestTimeSeconds) ||
-    !Number.isFinite(input.browserTimeSeconds) ||
-    !Number.isFinite(input.imageBuildTimeSeconds) ||
-    !Number.isFinite(leeway) ||
-    leeway < CLOCK_SKEW_MIN_SECONDS ||
-    leeway > CLOCK_SKEW_MAX_SECONDS
-  ) {
-    return {
-      ok: false,
-      code: 'INVALID_CLOCK_CONFIG',
-      reason: 'Clock sanity parameters or leeway buffer are invalid (allowed: 300..600s).',
-      userMessage: 'Check your device time and try again.',
-    };
-  }
-  if (input.guestTimeSeconds < input.imageBuildTimeSeconds) {
-    return {
-      ok: false,
-      code: 'CLOCK_BEFORE_BUILD',
-      reason: 'Guest clock is earlier than the signed image build date.',
-      userMessage: 'Check your device time — the private session clock appears set in the past.',
-    };
-  }
-  const skewSeconds = input.guestTimeSeconds - input.browserTimeSeconds;
-  if (Math.abs(skewSeconds) > leeway) {
-    return {
-      ok: false,
-      code: 'CLOCK_OUT_OF_SYNC',
-      reason: `Clock skew (${Math.round(skewSeconds)}s) exceeds allowed ±${leeway}s buffer.`,
-      userMessage: 'Check your device time — it is out of sync with the private session.',
-    };
-  }
-  return { ok: true, skewSeconds };
 }
 
 /**
@@ -136,8 +87,8 @@ export interface ConfigfsTsmQuoteProviderOptions {
 /**
  * Hardware-backed Linux `configfs-tsm` TDX quote provider.
  * Writes the 64-byte `reportData` commitment to `<tsmReportDir>/<tmp>/inblob`, reads `outblob`
- * while verifying `generation` did not change, and cleans up the temporary report directory.
- * Never silently falls back to software quotes when `configfs-tsm` is absent.
+ * while verifying `generation` did not change, trims trailing zero padding, and cleans up the
+ * temporary report directory. Never silently falls back to software quotes when `configfs-tsm` is absent.
  */
 export class ConfigfsTsmQuoteProvider implements TdxQuoteProvider {
   readonly isHardwareBacked = true;
@@ -271,17 +222,13 @@ export class SoftwareFixtureQuoteProvider implements TdxQuoteProvider {
     }
     // Minimal TDX v4 header (48B) + TD10 report body (584B) layout for non-prod unit tests.
     const header = Buffer.alloc(48);
-    header.writeUInt16LE(4, 0); // quote version = 4
-    header.writeUInt16LE(2, 2); // ECDSA-P256 attestation key type
-    header.writeUInt32LE(0x81, 4); // TEE type = TDX (0x81)
+    header.writeUInt16LE(4, 0);
+    header.writeUInt16LE(2, 2);
+    header.writeUInt32LE(0x81, 4);
     const body = Buffer.alloc(584);
-    // TDATTRIBUTES at offset 112 (8 bytes): bit 0 = DEBUG
-    body.writeBigUInt64LE(this.debugFlag ? 1n : 0x10000000n, 112); // SEPT_VE_DISABLE bit 28
-    // MRTD at offset 136 (48 bytes)
+    body.writeBigUInt64LE(this.debugFlag ? 1n : 0x10000000n, 112);
     this.mrTd.subarray(0, 48).copy(body, 136);
-    // MROWNER at offset 232 (48 bytes)
     this.mrOwner.subarray(0, 48).copy(body, 232);
-    // REPORTDATA at offset 520 (64 bytes)
     Buffer.from(reportData64).copy(body, 520);
     const sigTag = createHash('sha256').update(header).update(body).digest();
     const quote = new Uint8Array(Buffer.concat([header, body, sigTag]));
@@ -307,7 +254,7 @@ export async function buildAttestationEvidenceBundle(input: {
   guestTimeSeconds: number;
   gcpPzid?: AttestationEvidenceBundle['gcpPzid'];
 }): Promise<{ evidence: AttestationEvidenceBundle; quoteHash: string }> {
-  const reportData = computeReportDataCommitment({
+  const reportData = await computeReportDataCommitment({
     challengeB: input.challengeB,
     pkW: input.pkW,
     pkB: input.pkB,
@@ -318,9 +265,9 @@ export async function buildAttestationEvidenceBundle(input: {
   const quoteHash = sha256Hex(quoteRes.quote);
   const evidence: AttestationEvidenceBundle = {
     schemaVersion: 1,
-    quote: toBase64Url(quoteRes.quote),
-    ...(quoteRes.ccel ? { ccel: toBase64Url(quoteRes.ccel) } : {}),
-    ...(quoteRes.ccelTable ? { ccelTable: toBase64Url(quoteRes.ccelTable) } : {}),
+    quote: encodeBase64Url(quoteRes.quote),
+    ...(quoteRes.ccel ? { ccel: encodeBase64Url(quoteRes.ccel) } : {}),
+    ...(quoteRes.ccelTable ? { ccelTable: encodeBase64Url(quoteRes.ccelTable) } : {}),
     collateral: quoteRes.collateral,
     guestTimeSeconds: input.guestTimeSeconds,
     ...(input.gcpPzid ? { gcpPzid: input.gcpPzid } : {}),
@@ -408,9 +355,9 @@ export async function enforceGuestHardeningChecks(options: GuestHardeningCheckOp
             redirect: 'manual',
           });
           await res.body?.cancel();
-          return true; // Reachable -> UNSAFE!
+          return true;
         } catch {
-          return false; // Blocked -> SAFE!
+          return false;
         }
       });
     const reachable = await probeMetadata();
@@ -425,5 +372,5 @@ export async function enforceGuestHardeningChecks(options: GuestHardeningCheckOp
 }
 
 export function randomSessionChallenge(): string {
-  return toBase64Url(randomBytes(32));
+  return generateChallengeB();
 }

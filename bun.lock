@@ -55,6 +55,10 @@
         "workbox-window": "^7.4.1",
       },
     },
+    "packages/key-locker": {
+      "name": "@briand/key-locker",
+      "version": "0.1.0",
+    },
     "packages/microapp-runtime": {
       "name": "@briand/microapp-runtime",
       "version": "0.1.0",
@@ -130,6 +134,13 @@
         "@enbox/dids": "0.1.17",
         "@enbox/dwn-sdk-js": "0.5.1",
         "@enbox/modules": "0.2.131",
+      },
+    },
+    "packages/tdx-verifier": {
+      "name": "@briand/tdx-verifier",
+      "version": "0.1.0",
+      "dependencies": {
+        "@briand/shared": "workspace:*",
       },
     },
   },
@@ -342,6 +353,8 @@
 
     "@biomejs/cli-win32-x64": ["@biomejs/cli-win32-x64@2.6.11", "", { "os": "win32", "cpu": "x64" }, "sha512-437Nx3EftvyX0c6HwOPmtehmgjLR5sROsNEilp7sb+6rUmYPTjItsC6AG+Cuhp/xbgi0deMQ9+lyo1CKvxwHJQ=="],
 
+    "@briand/key-locker": ["@briand/key-locker@workspace:packages/key-locker"],
+
     "@briand/microapp-runtime": ["@briand/microapp-runtime@workspace:packages/microapp-runtime"],
 
     "@briand/modules": ["@briand/modules@workspace:packages/modules"],
@@ -349,6 +362,8 @@
     "@briand/server": ["@briand/server@workspace:packages/server"],
 
     "@briand/shared": ["@briand/shared@workspace:packages/shared"],
+
+    "@briand/tdx-verifier": ["@briand/tdx-verifier@workspace:packages/tdx-verifier"],
 
     "@briand/web": ["@briand/web@workspace:apps/web"],
 
