@@ -126,6 +126,22 @@ async function runModalities(provider: TinfoilEhbpProvider, transport: TinfoilEh
   assert.deepEqual(chatRes.generationIds, []);
   console.log(`[smoke] pass chat (${provider.model})`);
 
+  const appCodeRes = await provider.run({
+    modelOverride: provider.models.appCode,
+    messages: [{ role: 'user', content: 'Reply with a single word: ok' }],
+  });
+  assert.ok(appCodeRes.content.trim().length > 0);
+  assert.deepEqual(appCodeRes.generationIds, []);
+  console.log(`[smoke] pass appCode (${provider.models.appCode})`);
+
+  const webSearchRes = await provider.run({
+    modelOverride: provider.models.webSearch,
+    messages: [{ role: 'user', content: 'Reply with a single word: ok' }],
+  });
+  assert.ok(webSearchRes.content.trim().length > 0);
+  assert.deepEqual(webSearchRes.generationIds, []);
+  console.log(`[smoke] pass webSearch (${provider.models.webSearch})`);
+
   const safety = new TinfoilEhbpSafetyClassifier({ transport });
   const safetyRes = await safety.check({ stage: 'input', content: 'Hello, friendly test.' });
   assert.equal(safetyRes.allowed, true);
@@ -188,10 +204,12 @@ async function runModalities(provider: TinfoilEhbpProvider, transport: TinfoilEh
 
 async function runLocal() {
   const canary = 'LOCAL_SMOKE_CANARY_42';
+  const seenStreamingModels: string[] = [];
   const server = await LocalEhbpMockServer.start({
     behavior: {
       handle: async req => {
         if (req.path === '/v1/chat/completions' && req.json?.stream === true) {
+          seenStreamingModels.push(String(req.json?.model ?? ''));
           return {
             streamChunks: [
               `data: ${JSON.stringify({ choices: [{ index: 0, delta: { content: 'ok' }, finish_reason: 'stop' }], usage: { prompt_tokens: 5, completion_tokens: 1, total_tokens: 6 } })}\n\n`,
@@ -257,6 +275,11 @@ async function runLocal() {
     );
     const provider = new TinfoilEhbpProvider(transport);
     await runModalities(provider, transport, 'local-ehbp-mock');
+    assert.deepEqual(seenStreamingModels, [
+      DEFAULT_TINFOIL_MODELS.chat,
+      DEFAULT_TINFOIL_MODELS.appCode,
+      DEFAULT_TINFOIL_MODELS.webSearch,
+    ]);
     for (const hop of server.observedProxyHops) {
       assert.equal(hop.rawBodyText.includes(canary), false);
     }

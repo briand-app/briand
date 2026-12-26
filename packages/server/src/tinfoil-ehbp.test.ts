@@ -162,16 +162,24 @@ test('pins exact tinfoil SDK version and accurately discloses router transitive 
     '/v1/audio/transcriptions',
     '/v1/audio/speech',
   ]);
-  assert.equal(DEFAULT_TINFOIL_MODELS.appPlanning, 'kimi-k3-1-pro');
-  assert.equal(DEFAULT_TINFOIL_MODELS.appCode, 'kimi-k3-1-pro');
+  assert.equal(DEFAULT_TINFOIL_MODELS.chat, 'deepseek-v4-1-flash-1214');
+  assert.equal(DEFAULT_TINFOIL_MODELS.catalog, 'deepseek-v4-1-flash-1214');
+  assert.equal(DEFAULT_TINFOIL_MODELS.appPlanning, 'deepseek-v4-1-flash-1214');
+  assert.equal(DEFAULT_TINFOIL_MODELS.appCode, 'inkling-2-small');
+  assert.equal(DEFAULT_TINFOIL_MODELS.webSearch, 'deepseek-v4-1-flash');
+  assert.equal(DEFAULT_TINFOIL_MODELS.safety, 'gpt-oss-safeguard-120b');
+  assert.equal(DEFAULT_TINFOIL_MODELS.embeddings, 'nomic-embed-text');
   assert.equal(DEFAULT_TINFOIL_MODELS.vision, 'gemma4-31b');
-  assert.equal(DEFAULT_TINFOIL_MODELS.coding, 'kimi-k3-1-pro');
+  assert.equal(DEFAULT_TINFOIL_MODELS.coding, 'inkling-2-small');
+  assert.equal(DEFAULT_TINFOIL_MODELS.speechTranscription, 'whisper-large-v3-turbo');
   assert.equal(DEFAULT_TINFOIL_MODELS.speechSynthesis, 'voxtral-tts');
-  assert.ok(DEFAULT_TINFOIL_MODELS.extraApproved?.includes('deepseek-v4-1-flash'));
-  assert.ok(DEFAULT_TINFOIL_MODELS.extraApproved?.includes('deepseek-v4-1-flash-1214'));
+  assert.ok(DEFAULT_TINFOIL_MODELS.extraApproved?.includes('gpt-oss-120b'));
+  assert.ok(DEFAULT_TINFOIL_MODELS.extraApproved?.includes('kimi-k3-1-pro'));
   assert.ok(DEFAULT_TINFOIL_MODELS.extraApproved?.includes('glm-5-3'));
   assert.ok(DEFAULT_TINFOIL_MODELS.extraApproved?.includes('llama3-3-70b'));
   assert.ok(DEFAULT_TINFOIL_MODELS.extraApproved?.includes('qwen-embed-text'));
+  assert.ok(DEFAULT_TINFOIL_MODELS.extraApproved?.includes('qwen3-tts'));
+  assert.ok(DEFAULT_TINFOIL_MODELS.extraApproved?.includes('voxtral-small-24b'));
   assert.equal(APPROVED_BLIND_PROXY_PATHS.includes('/v1/realtime' as any), false);
 });
 
