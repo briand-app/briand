@@ -1,10 +1,10 @@
 /**
  * Shared structural contracts for the confidential GCP Intel TDX worker runtime.
  *
- * Kept byte-for-byte aligned with `@briand/shared/briand-private-protocol`,
- * `@briand/shared/confidential-channel`, and `@briand/shared/confidential-attestation`
- * (see swarm contract #11) so integration with `feat/conf-crypto`, `feat/conf-cf-relay`,
- * and `feat/conf-web` requires zero wire changes.
+ * Aligned verbatim with:
+ * - `@briand/shared/briand-private-protocol`, `@briand/shared/confidential-channel`,
+ *   and `@briand/shared/confidential-attestation` (#11, `feat/conf-crypto`)
+ * - `infra/cloudflare/private-api/src/contracts.ts` (#12/#17, `feat/conf-cf-relay`)
  */
 
 export const BRIAND_PRIVATE_PROTOCOL_URI = 'https://briand.app/modules/briand-private/v1';
@@ -74,6 +74,7 @@ export type QueueEnvelopeField =
   'submission' | 'checkpoint_ct' | 'result' | 'error' | 'event' | 'progress' | 'command' | 'status';
 
 export interface QueueEnvelopeAadParams {
+  /** Opaque workspace identifier matching `^[a-zA-Z0-9_-]{8,96}$` (never raw `did:...`). */
   workspace: string;
   jobId: string;
   keyId: string;
@@ -100,17 +101,40 @@ export interface TdxQuoteCollateralBundle {
   pckCertificateChain?: string;
 }
 
+export interface ReleaseManifestMeasurements {
+  mrTd: string;
+  rtMr0?: string;
+  rtMr1?: string;
+  rtMr2?: string;
+  rtMr3?: string;
+  expectedCmdline: string;
+  expectedDmVerityRootHash: string;
+  allowedMrOwners?: string[];
+  allowedGcpProjects?: string[];
+  allowedGcpZones?: string[];
+  mrConfigId?: string;
+}
+
+export interface ReleaseManifestTdAttributesPolicy {
+  requireDebugOff: true;
+  requirePerfmonOff: true;
+  requireSeptVeDisable: true;
+  rejectMigratable?: boolean;
+}
+
+/** Matches `@briand/shared/confidential-attestation` verbatim (#11). */
 export interface ReleaseManifestPayload {
   schemaVersion: 1;
-  channel: string;
-  version: string;
+  releaseId: string;
+  channel: 'private-experimental' | 'private-staging' | 'private-dev';
   imageBuildTimeSeconds: number;
-  mrTd: string;
-  rtMrs: [string, string, string, string];
-  cmdlineSha256: string;
-  dmVerityRootHash: string;
-  expectedMrOwnerPrefix?: string;
-  tinfoilTrustRootsSha256?: string;
+  expiresAtSeconds: number;
+  measurements: ReleaseManifestMeasurements;
+  tdAttributesPolicy: ReleaseManifestTdAttributesPolicy;
+  trustRootsSha256: string;
+  secureBootMode?: 'custom-uefi' | 'off';
+  allowedTcbStatuses?: string[];
+  buildFingerprint: string;
 }
 
 export interface SignedReleaseManifest {
@@ -151,6 +175,8 @@ export type ClockCheckResult =
 /** Static credential bundle sealed from browser or Key Locker to an attested worker VM. */
 export interface ConfidentialSessionCredentials {
   ownerDid: string;
+  /** Opaque workspace ID matching `claims.workspace` in `AccountQueueDO` (derived from `ownerDid` if omitted). */
+  workspaceId?: string;
   grantGeneration: number;
   allowedProtocols: string[];
   /** Exported Enbox delegated session envelope (unwrapped inside worker RAM only). */
@@ -174,7 +200,7 @@ export interface ConfidentialSessionCredentials {
 
 /** Proof submitted by a second tab or second device joining an already-live worker VM. */
 export interface DeviceJoinProof {
-  tabId: string;
+  deviceId: string;
   ownerDid: string;
   delegateDid: string;
   delegatedDwnSession: Record<string, unknown>;
@@ -205,7 +231,7 @@ export type CheckpointReconcileOutcome =
   | { state: 'paused_unreachable'; operationId: string; recordId: string; code: 'DWN_UNAVAILABLE' };
 
 /**
- * Minimal adapter matching `@tinfoil-inference`'s `TinfoilEhbpProvider` contract.
+ * Minimal adapter matching `@tinfoil-inference`'s `TinfoilEhbpProvider` contract (#13).
  * Zero OpenRouter fallback: failing or missing provider strictly fails closed.
  */
 export interface ConfidentialInferenceAdapter {
@@ -252,95 +278,128 @@ export interface ConfidentialInferenceAdapter {
   }): Promise<{ dataBase64: string; mimeType: string; model: string }>;
 }
 
-/** Outbound WebSocket messages between the TDX worker VM and `ConfidentialSessionDO`. */
+export type WorkerStatusState = 'booting' | 'attesting' | 'active' | 'draining' | 'shutting_down';
+
+/**
+ * Exact `WorkerToRelayMessage` union matching `infra/cloudflare/private-api/src/contracts.ts` (#12/#17).
+ * All variants carry `v: 1` and strictly forbid unknown keys.
+ */
 export type WorkerToRelayMessage =
   | {
       type: 'worker_hello';
+      v: 1;
       sessionId: string;
-      protocolVersion: typeof CONFIDENTIAL_CHANNEL_VERSION;
-      role: 'worker';
+      instanceId: string;
+      zone: string;
+      imageBuildSha: string;
       pkW: string;
-      guestTimeSeconds: number;
+      guestTimeMs: number;
     }
   | {
-      type: 'attestation_evidence';
+      type: 'worker_attestation';
+      v: 1;
       sessionId: string;
-      tabId: string;
+      deviceId: string;
+      pkW: string;
+      quoteHash: string;
       evidence: AttestationEvidenceBundle;
-      confirmTag: string;
     }
   | {
-      type: 'channel_frame';
+      type: 'ciphertext_frame';
+      v: 1;
       sessionId: string;
-      tabId: string;
+      deviceId: string;
       frame: ConfidentialChannelFrame;
     }
   | {
-      type: 'queue_event';
+      type: 'worker_status';
+      v: 1;
       sessionId: string;
-      envelope: EncryptedQueueEnvelope;
+      state: WorkerStatusState;
+      activeJobs: number;
+      connectedDevices: number;
     }
   | {
-      type: 'checkpoint_put';
+      type: 'worker_drain_complete';
+      v: 1;
       sessionId: string;
-      operationId: string;
-      envelope: EncryptedQueueEnvelope;
     }
   | {
-      type: 'checkpoint_clear';
-      sessionId: string;
-      operationId: string;
-      jobId: string;
-    }
-  | {
-      type: 'worker_draining';
-      sessionId: string;
-      reason: ShutdownReason;
+      type: 'pong';
+      v: 1;
+      ts: number;
     };
 
+/**
+ * Exact `RelayToWorkerMessage` union matching `ConfidentialSessionDO` (#12/#17).
+ * All variants carry `v: 1`.
+ */
 export type RelayToWorkerMessage =
   | {
-      type: 'handshake_init';
+      type: 'relay_ready';
+      v: 1;
       sessionId: string;
-      tabId: string;
-      isInitial: boolean;
-      challengeB: string;
-      pkB: string;
-      browserTimeSeconds: number;
+      workerProxyToken: string;
+      proxyBaseUrl: string;
+      maxSpendMicroUsd: number;
+      leaseExpiresAtMs: number;
     }
   | {
-      type: 'channel_frame';
+      type: 'browser_hello' | 'browser_join';
+      v: 1;
       sessionId: string;
-      tabId: string;
+      deviceId: string;
+      challengeB: string;
+      pkB: string;
+      clientTimeMs: number;
+    }
+  | {
+      type: 'ciphertext_frame';
+      v: 1;
+      sessionId: string;
+      deviceId: string;
       frame: ConfidentialChannelFrame;
     }
   | {
-      type: 'tab_presence';
+      type: 'device_disconnected';
+      v: 1;
       sessionId: string;
-      openTabs: number;
-      closedTabId?: string;
+      deviceId: string;
+      remainingDevices: number;
     }
   | {
-      type: 'checkpoint_ack';
+      type: 'session_terminated';
+      v: 1;
       sessionId: string;
-      operationId: string;
-      ok: boolean;
-    }
-  | {
-      type: 'wake_grant';
-      sessionId: string;
-      sealedBundle: SealedWorkerCredentialsEnvelope;
-      keyLockerEvidence?: AttestationEvidenceBundle;
-      pendingCheckpoints?: EncryptedQueueEnvelope[];
-    }
-  | {
-      type: 'ping';
-      ts: number;
-    }
-  | {
-      type: 'relay_close';
       reason: string;
+    }
+  | {
+      type: 'error';
+      v: 1;
+      code: string;
+    }
+  | {
+      type: 'ping' | 'pong';
+      v: 1;
+      ts: number;
     };
+
+/** Optional `AccountQueueDO` HTTP writer authenticated with `workerProxyToken` + `X-Briand-Session-Id`. */
+export interface ConfidentialQueueClient {
+  putCheckpoint(input: {
+    jobId: string;
+    checkpointSeq: number;
+    envelope: EncryptedQueueEnvelope;
+  }): Promise<{ ok: boolean }>;
+  confirmCheckpoint(input: { jobId: string; checkpointSeq: number }): Promise<{ ok: boolean }>;
+  putResult(input: {
+    jobId: string;
+    envelope: EncryptedQueueEnvelope;
+    confirmCheckpointSeq?: number;
+  }): Promise<{ ok: boolean }>;
+  putError(input: { jobId: string; envelope: EncryptedQueueEnvelope }): Promise<{ ok: boolean }>;
+  postEvent(input: { jobId: string; envelope: EncryptedQueueEnvelope }): Promise<{ ok: boolean }>;
+}
 
 export type ShutdownReason =
   | 'idle_open_tab'
@@ -357,6 +416,7 @@ export type ShutdownReason =
 export interface AuditEvent {
   event:
     | 'worker_started'
+    | 'relay_ready'
     | 'handshake_ok'
     | 'handshake_failed'
     | 'clock_rejected'

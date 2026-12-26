@@ -1,4 +1,5 @@
 import {
+  CONFIDENTIAL_CHANNEL_VERSION,
   ConfidentialSecurityError,
   type RelayToWorkerMessage,
   type WorkerToRelayMessage,
@@ -33,15 +34,32 @@ export interface ConfidentialRelayClientOptions {
   onRejectedMessage?: (reason: string) => void;
 }
 
-const ALLOWED_RELAY_MESSAGE_TYPES = new Set<RelayToWorkerMessage['type']>([
-  'handshake_init',
-  'channel_frame',
-  'tab_presence',
-  'checkpoint_ack',
-  'wake_grant',
-  'ping',
-  'relay_close',
-]);
+const RELAY_ALLOWED_KEYS: Record<RelayToWorkerMessage['type'], ReadonlySet<string>> = {
+  relay_ready: new Set([
+    'type',
+    'v',
+    'sessionId',
+    'workerProxyToken',
+    'proxyBaseUrl',
+    'maxSpendMicroUsd',
+    'leaseExpiresAtMs',
+  ]),
+  browser_hello: new Set(['type', 'v', 'sessionId', 'deviceId', 'challengeB', 'pkB', 'clientTimeMs']),
+  browser_join: new Set(['type', 'v', 'sessionId', 'deviceId', 'challengeB', 'pkB', 'clientTimeMs']),
+  ciphertext_frame: new Set(['type', 'v', 'sessionId', 'deviceId', 'frame']),
+  device_disconnected: new Set(['type', 'v', 'sessionId', 'deviceId', 'remainingDevices']),
+  session_terminated: new Set(['type', 'v', 'sessionId', 'reason']),
+  error: new Set(['type', 'v', 'code']),
+  ping: new Set(['type', 'v', 'ts']),
+  pong: new Set(['type', 'v', 'ts']),
+};
+
+function hasOnlyKeys(obj: Record<string, unknown>, allowed: ReadonlySet<string>): boolean {
+  for (const key of Object.keys(obj)) {
+    if (!allowed.has(key)) return false;
+  }
+  return true;
+}
 
 /**
  * Validates that the outbound relay URL contains NO sensitive identifiers
@@ -90,9 +108,8 @@ export function assertOpaqueRelayUrl(rawUrl: string): URL {
 
 /**
  * Outbound-only WebSocket client from the GCP Intel TDX user VM to `ConfidentialSessionDO`.
- * - Opens zero listening ports.
- * - Never exposes `/internal/worker/*`.
- * - Validates every incoming relay message and drops relay-injected plaintext control fields.
+ * - Aligned verbatim with `infra/cloudflare/private-api/src/contracts.ts` (`v: 1`, strict unknown-key rejection).
+ * - Opens zero listening ports; never exposes `/internal/worker/*`.
  * - Arms a continuous-disconnect watchdog so an unreachable relay triggers self-poweroff.
  */
 export class ConfidentialRelayClient {
@@ -148,7 +165,7 @@ export class ConfidentialRelayClient {
     ws.addEventListener('message', event => {
       if (this.closed || this.ws !== ws) return;
       const raw = (event as { data?: unknown })?.data;
-      if (typeof raw !== 'string' || raw.length > 2 * 1024 * 1024) {
+      if (typeof raw !== 'string' || raw.length > 256 * 1024) {
         this.options.onRejectedMessage?.('invalid_frame_type_or_size');
         return;
       }
@@ -165,18 +182,20 @@ export class ConfidentialRelayClient {
         return;
       }
       const type = parsed.type;
-      if (typeof type !== 'string' || !ALLOWED_RELAY_MESSAGE_TYPES.has(type as RelayToWorkerMessage['type'])) {
-        this.options.onRejectedMessage?.('disallowed_message_type');
+      if (
+        typeof type !== 'string' ||
+        parsed.v !== CONFIDENTIAL_CHANNEL_VERSION ||
+        !Object.hasOwn(RELAY_ALLOWED_KEYS, type)
+      ) {
+        this.options.onRejectedMessage?.('disallowed_message_type_or_version');
         return;
       }
-      // Relay can never inject tools, destinations, prompts, or ownerDid directly.
-      for (const forbidden of ['ownerDid', 'tools', 'prompt', 'systemPrompt', 'destination', 'tinfoilEndpoint']) {
-        if (Object.hasOwn(parsed, forbidden)) {
-          this.options.onRejectedMessage?.(`relay_injected_${forbidden}`);
-          return;
-        }
+      const allowedKeys = RELAY_ALLOWED_KEYS[type as RelayToWorkerMessage['type']];
+      if (!hasOnlyKeys(parsed, allowedKeys)) {
+        this.options.onRejectedMessage?.('unexpected_relay_field');
+        return;
       }
-      if (type !== 'ping' && type !== 'relay_close' && parsed.sessionId !== this.options.sessionId) {
+      if (type !== 'ping' && type !== 'pong' && type !== 'error' && parsed.sessionId !== this.options.sessionId) {
         this.options.onRejectedMessage?.('session_id_mismatch');
         return;
       }

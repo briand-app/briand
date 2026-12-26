@@ -3,8 +3,9 @@ import { join } from 'node:path';
 import type { BackgroundDataOperation, BackgroundDataResult } from '@briand/shared/background-data';
 import { internalWorkspaceBundle } from '@briand/shared/workspace-protocol';
 import type { Enbox } from '@enbox/api';
-import { BackgroundDwnStore } from './background-dwn-store.js';
 import { AppDataSources } from './app-data-sources.js';
+import { BackgroundDwnStore } from './background-dwn-store.js';
+import type { CloudCoordinator } from './cloud-coordinator.js';
 import {
   buildAttestationEvidenceBundle,
   checkClockSanity,
@@ -45,12 +46,14 @@ import {
   type CheckpointReconcileOutcome,
   type ConfidentialChannelBinding,
   type ConfidentialInferenceAdapter,
+  type ConfidentialQueueClient,
   type ConfidentialSessionCredentials,
   type DeviceJoinProof,
   type EncryptedQueueEnvelope,
   type RelayToWorkerMessage,
   type ShutdownReason,
   type SignedReleaseManifest,
+  type WorkerStatusState,
 } from './confidential-contracts.js';
 import { ConfidentialRelayClient, type WebSocketConstructor } from './confidential-relay-client.js';
 import { ConfidentialWorkerCoordinator } from './confidential-worker-coordinator.js';
@@ -58,7 +61,6 @@ import type { InferenceProvider, InferenceTool } from './inference.js';
 import { resolveCatalogBundleFromEnbox } from './mcp/stores/index.js';
 import { createWebFetchTool } from './web-fetch.js';
 import { BackgroundWorkspace } from './workspace/index.js';
-import type { CloudCoordinator } from './cloud-coordinator.js';
 
 export interface DwnRevocationCheckResult {
   valid: boolean;
@@ -95,6 +97,12 @@ export interface LeaseRenewalClient {
 export interface ConfidentialWorkerRuntimeOptions {
   /** Opaque session ID (never ownerDid). */
   sessionId: string;
+  /** Opaque GCE instance identifier sent in `worker_hello`. */
+  instanceId?: string;
+  /** GCP zone sent in `worker_hello`. */
+  zone?: string;
+  /** Immutable image build SHA sent in `worker_hello`. */
+  imageBuildSha?: string;
   /** Outbound WSS URL to `ConfidentialSessionDO` (opaque, no user identifiers). */
   relayUrl: string;
   /** RAM-only `tmpfs` working directory (e.g. `/run/briand-worker/<sessionId>`). */
@@ -107,6 +115,10 @@ export interface ConfidentialWorkerRuntimeOptions {
   gcpPzid?: { projectId?: string; projectNumber?: string; zone: string; instanceId: string };
   /** Pinned Tinfoil EHBP inference adapter — zero OpenRouter fallback. */
   inference: ConfidentialInferenceAdapter;
+  /** Optional `AccountQueueDO` HTTP client (created dynamically from `relay_ready.proxyBaseUrl` if omitted). */
+  queueClient?: ConfidentialQueueClient;
+  /** Optional custom `fetch` used by the default `AccountQueueDO` HTTP client. */
+  queueFetch?: typeof fetch;
   /** Optional PII-scrubbed public web search tools (queries contain zero private memories). */
   searchTools?: () => readonly InferenceTool[];
   /** Optional custom web fetch tool (defaults to `createWebFetchTool` sharing GCP outbound NAT IP). */
@@ -158,8 +170,8 @@ export interface ConfidentialWorkerRuntimeOptions {
   pollMs?: number;
 }
 
-interface ActiveTabSession {
-  tabId: string;
+interface ActiveDeviceSession {
+  deviceId: string;
   isInitial: boolean;
   binding: ConfidentialChannelBinding;
   channel: ConfidentialSessionChannel;
@@ -169,6 +181,46 @@ interface ActiveTabSession {
 
 function clamp(value: number, min: number, max: number): number {
   return Math.max(min, Math.min(max, value));
+}
+
+function createHttpQueueClient(input: {
+  baseUrl: string;
+  sessionId: string;
+  getToken: () => string | undefined;
+  fetchImpl: typeof fetch;
+}): ConfidentialQueueClient {
+  const root = input.baseUrl.replace(/\/+$/, '');
+  const call = async (method: string, path: string, body: unknown): Promise<{ ok: boolean }> => {
+    const token = input.getToken();
+    if (!token) return { ok: false };
+    const res = await input.fetchImpl(`${root}${path}`, {
+      method,
+      headers: {
+        Authorization: `Bearer ${token}`,
+        'X-Briand-Session-Id': input.sessionId,
+        'Content-Type': 'application/json',
+      },
+      body: JSON.stringify(body),
+      redirect: 'manual',
+      signal: AbortSignal.timeout(15_000),
+    });
+    await res.body?.cancel();
+    return { ok: res.ok };
+  };
+  return {
+    putCheckpoint: ({ jobId, checkpointSeq, envelope }) =>
+      call('PUT', `/v1/queue/jobs/${encodeURIComponent(jobId)}/checkpoint`, { checkpointSeq, envelope }),
+    confirmCheckpoint: ({ jobId, checkpointSeq }) =>
+      call('POST', `/v1/queue/jobs/${encodeURIComponent(jobId)}/checkpoint/confirm`, { checkpointSeq }),
+    putResult: ({ jobId, envelope, confirmCheckpointSeq }) =>
+      call('PUT', `/v1/queue/jobs/${encodeURIComponent(jobId)}/result`, {
+        envelope,
+        ...(confirmCheckpointSeq !== undefined ? { confirmCheckpointSeq } : {}),
+      }),
+    putError: ({ jobId, envelope }) => call('PUT', `/v1/queue/jobs/${encodeURIComponent(jobId)}/error`, { envelope }),
+    postEvent: ({ jobId, envelope }) =>
+      call('POST', `/v1/queue/jobs/${encodeURIComponent(jobId)}/events`, { envelope }),
+  };
 }
 
 function adaptTinfoilInference(adapter: ConfidentialInferenceAdapter): InferenceProvider {
@@ -279,16 +331,19 @@ export function createRamBackgroundDwnBackend(input: {
 /**
  * Dedicated GCP Intel TDX User Worker Runtime (Steps 1–2):
  * - Composes real `BackgroundWorkspace` + `BackgroundDwnStore` + PII-scrubbed web fetch/search + `AppDataSources`.
- * - Connects outbound-only via WebSocket to `ConfidentialSessionDO` (never exposes `/internal/worker/*` or `create-app.ts`).
+ * - Connects outbound-only via WebSocket to `ConfidentialSessionDO` (exact `v: 1` protocol matching #12/#17).
  * - Verifies clock bounds (build floor + ±5–10 min buffer), guest hardening (`tmpfs`, blocked metadata, zero API keys).
  * - Enforces live DWN revocation check on every second-tab/device join.
- * - Completes active jobs after tab close, emits `K_user`-encrypted status & events.
+ * - Completes active jobs after tab close, emits `K_user`-encrypted status & events via `AccountQueueDO`.
  * - Persists credential-free `checkpoint_ct` before DWN writes, clears on confirm, reconciles safely after crash.
  * - Runs tiered idle shutdown (3–5 min / 30 s / 15–30 s), max-lifetime, relay-disconnect, and Key Locker lease-expiry self-poweroff watchdogs.
  */
 export class ConfidentialWorkerRuntime {
   readonly sessionId: string;
   readonly appDataSources: AppDataSources;
+  private readonly instanceId: string;
+  private readonly zone: string;
+  private readonly imageBuildSha: string;
   private readonly nowMs: () => number;
   private readonly openTabIdleMs: number;
   private readonly tabsClosedDrainMs: number;
@@ -299,20 +354,26 @@ export class ConfidentialWorkerRuntime {
   private readonly maxClockSkewSeconds: number;
 
   private relayClient?: ConfidentialRelayClient;
+  private queueClient?: ConfidentialQueueClient;
+  private workerProxyToken?: string;
+  private proxyBaseUrl?: string;
   private workerKeys?: EphemeralX25519KeyPair;
   private ownerDid?: string;
+  private opaqueWorkspaceId?: string;
   private kUserBytes?: Uint8Array;
   private keyId?: string;
   private isUnattendedWake = false;
-  private openTabs = 0;
+  private openDevices = 0;
   private leaseId?: string;
   private leaseExpiresAtMs?: number;
+  private checkpointSeq = 0;
+  private readonly checkpointSeqByOp = new Map<string, number>();
 
   private coordinator?: ConfidentialWorkerCoordinator;
   private workspace?: BackgroundWorkspace;
   private dwnBackend?: ConfidentialDwnBackend;
 
-  private readonly tabs = new Map<string, ActiveTabSession>();
+  private readonly devices = new Map<string, ActiveDeviceSession>();
   private readonly pendingCheckpoints = new Map<string, CheckpointOutboxState>();
   private readonly reconcileHistory: CheckpointReconcileOutcome[] = [];
 
@@ -326,6 +387,9 @@ export class ConfidentialWorkerRuntime {
 
   constructor(private readonly options: ConfidentialWorkerRuntimeOptions) {
     this.sessionId = options.sessionId;
+    this.instanceId = options.instanceId ?? options.gcpPzid?.instanceId ?? `bw-${options.sessionId.slice(0, 16)}`;
+    this.zone = options.zone ?? options.gcpPzid?.zone ?? 'us-central1-a';
+    this.imageBuildSha = options.imageBuildSha ?? '000000000000';
     this.nowMs = options.nowMs ?? (() => Date.now());
     this.openTabIdleMs = clamp(
       options.openTabIdleMs ?? OPEN_TAB_IDLE_DEFAULT_MS,
@@ -342,6 +406,7 @@ export class ConfidentialWorkerRuntime {
     this.leaseSafetyMarginMs = Math.max(100, options.leaseSafetyMarginMs ?? DEFAULT_LEASE_SAFETY_MARGIN_MS);
     this.leaseRenewIntervalMs = Math.max(100, options.leaseRenewIntervalMs ?? 15_000);
     this.maxClockSkewSeconds = options.maxClockSkewSeconds ?? CLOCK_SKEW_DEFAULT_SECONDS;
+    this.queueClient = options.queueClient;
     this.appDataSources = new AppDataSources({
       secret: options.appDataSecret ?? crypto.getRandomValues(new Uint8Array(32)),
     });
@@ -353,6 +418,21 @@ export class ConfidentialWorkerRuntime {
       sessionId: this.sessionId,
       ts: new Date(this.nowMs()).toISOString(),
       ...extra,
+    });
+  }
+
+  private emitStatus(state: WorkerStatusState): void {
+    const activeJobs =
+      this.coordinator && this.ownerDid
+        ? this.coordinator.jobs.list(this.ownerDid, { activeOnly: true, limit: 100 }).length
+        : 0;
+    this.relayClient?.send({
+      type: 'worker_status',
+      v: CONFIDENTIAL_CHANNEL_VERSION,
+      sessionId: this.sessionId,
+      state,
+      activeJobs,
+      connectedDevices: this.openDevices,
     });
   }
 
@@ -378,11 +458,13 @@ export class ConfidentialWorkerRuntime {
       onOpen: () => {
         this.relayClient?.send({
           type: 'worker_hello',
+          v: CONFIDENTIAL_CHANNEL_VERSION,
           sessionId: this.sessionId,
-          protocolVersion: CONFIDENTIAL_CHANNEL_VERSION,
-          role: 'worker',
+          instanceId: this.instanceId,
+          zone: this.zone,
+          imageBuildSha: this.imageBuildSha,
           pkW: this.workerKeys!.publicKeyBase64Url,
-          guestTimeSeconds: Math.floor(this.nowMs() / 1000),
+          guestTimeMs: this.nowMs(),
         });
       },
       onMessage: msg => this.handleRelayMessage(msg),
@@ -405,6 +487,14 @@ export class ConfidentialWorkerRuntime {
     return this.ownerDid;
   }
 
+  getWorkspaceId(): string | undefined {
+    return this.opaqueWorkspaceId;
+  }
+
+  getWorkerProxyToken(): string | undefined {
+    return this.workerProxyToken;
+  }
+
   getWorkspace(): BackgroundWorkspace | undefined {
     return this.workspace;
   }
@@ -421,49 +511,90 @@ export class ConfidentialWorkerRuntime {
     return this.shutdownReason;
   }
 
+  /** Allows Key Locker unattended wake startup with sealed credentials + optional pending checkpoints. */
+  async activateFromWakeGrant(input: {
+    sealedBundle: Parameters<typeof unsealWorkerCredentials>[0];
+    pendingCheckpoints?: EncryptedQueueEnvelope[];
+  }): Promise<void> {
+    if (!this.workerKeys || this.ownerDid) return;
+    const binding: ConfidentialChannelBinding = {
+      version: CONFIDENTIAL_CHANNEL_VERSION,
+      sessionId: this.sessionId,
+      quoteHash: sha256Hex(new TextEncoder().encode(this.sessionId)),
+      challengeB: input.sealedBundle.ephemeralPk,
+      pkB: input.sealedBundle.ephemeralPk,
+      pkW: this.workerKeys.publicKeyBase64Url,
+      role: 'worker',
+      peerRole: 'key-locker',
+    };
+    const credentials = await unsealWorkerCredentials<ConfidentialSessionCredentials>(
+      input.sealedBundle,
+      this.workerKeys.privateKey,
+      binding,
+    );
+    await this.activateCredentials(credentials, true);
+    if (input.pendingCheckpoints?.length) {
+      await this.reconcileCheckpoints(input.pendingCheckpoints);
+    }
+    this.rescheduleIdleTimer();
+  }
+
   private async handleRelayMessage(msg: RelayToWorkerMessage): Promise<void> {
     if (this.shuttingDown) return;
     switch (msg.type) {
-      case 'handshake_init':
-        await this.handleHandshakeInit(msg);
+      case 'relay_ready':
+        this.workerProxyToken = msg.workerProxyToken;
+        this.proxyBaseUrl = msg.proxyBaseUrl;
+        if (!this.queueClient && msg.proxyBaseUrl) {
+          this.queueClient = createHttpQueueClient({
+            baseUrl: msg.proxyBaseUrl,
+            sessionId: this.sessionId,
+            getToken: () => this.workerProxyToken,
+            fetchImpl: this.options.queueFetch ?? fetch,
+          });
+        }
+        this.audit('relay_ready');
+        this.emitStatus(this.ownerDid ? 'active' : 'attesting');
         return;
-      case 'channel_frame':
-        await this.handleChannelFrame(msg.tabId, msg.frame);
+      case 'browser_hello':
+      case 'browser_join':
+        await this.handleBrowserHandshake(msg);
         return;
-      case 'tab_presence':
-        this.handleTabPresence(msg.openTabs, msg.closedTabId);
+      case 'ciphertext_frame':
+        await this.handleChannelFrame(msg.deviceId, msg.frame);
         return;
-      case 'checkpoint_ack':
+      case 'device_disconnected':
+        this.handleDeviceDisconnected(msg.deviceId, msg.remainingDevices);
         return;
-      case 'wake_grant':
-        await this.handleWakeGrant(msg);
-        return;
-      case 'ping':
-        return;
-      case 'relay_close':
+      case 'session_terminated':
         if (!this.hasActiveWork()) {
           void this.initiateShutdown('relay_disconnected');
         }
         return;
+      case 'ping':
+        this.relayClient?.send({ type: 'pong', v: CONFIDENTIAL_CHANNEL_VERSION, ts: msg.ts });
+        return;
+      case 'pong':
+      case 'error':
+        return;
     }
   }
 
-  private async handleHandshakeInit(msg: Extract<RelayToWorkerMessage, { type: 'handshake_init' }>): Promise<void> {
+  private async handleBrowserHandshake(
+    msg: Extract<RelayToWorkerMessage, { type: 'browser_hello' | 'browser_join' }>,
+  ): Promise<void> {
     if (!this.workerKeys) return;
     const guestTimeSeconds = Math.floor(this.nowMs() / 1000);
+    const browserTimeSeconds = Math.floor(msg.clientTimeMs / 1000);
     const clock = checkClockSanity({
       guestTimeSeconds,
-      browserTimeSeconds: msg.browserTimeSeconds,
+      browserTimeSeconds,
       imageBuildTimeSeconds: this.options.manifest.payload.imageBuildTimeSeconds,
       maxSkewSeconds: this.maxClockSkewSeconds,
     });
     if (!clock.ok) {
       this.audit('clock_rejected', { code: clock.code });
-      this.relayClient?.send({
-        type: 'worker_draining',
-        sessionId: this.sessionId,
-        reason: 'fatal_security_error',
-      });
+      this.emitStatus('shutting_down');
       await this.initiateShutdown('fatal_security_error');
       return;
     }
@@ -495,61 +626,38 @@ export class ConfidentialWorkerRuntime {
       localPrivateKey: this.workerKeys.privateKey,
       isInitiator: false,
     });
-    const confirmTag = await channel.confirmTag();
-    this.tabs.set(msg.tabId, {
-      tabId: msg.tabId,
-      isInitial: msg.isInitial && !this.ownerDid,
+    this.devices.set(msg.deviceId, {
+      deviceId: msg.deviceId,
+      isInitial: msg.type === 'browser_hello' && !this.ownerDid,
       binding,
       channel,
       verifiedOwner: false,
     });
+    // Exact strict envelope matching `private-api/src/contracts.ts` (zero unknown keys!).
     this.relayClient?.send({
-      type: 'attestation_evidence',
+      type: 'worker_attestation',
+      v: CONFIDENTIAL_CHANNEL_VERSION,
       sessionId: this.sessionId,
-      tabId: msg.tabId,
+      deviceId: msg.deviceId,
+      pkW: this.workerKeys.publicKeyBase64Url,
+      quoteHash,
       evidence,
-      confirmTag,
     });
     this.audit('handshake_ok');
   }
 
-  private async handleWakeGrant(msg: Extract<RelayToWorkerMessage, { type: 'wake_grant' }>): Promise<void> {
-    if (!this.workerKeys || this.ownerDid) return;
-    // Key Locker unattended wake binds strictly to a synthetic wake channel binding.
-    const binding: ConfidentialChannelBinding = {
-      version: CONFIDENTIAL_CHANNEL_VERSION,
-      sessionId: this.sessionId,
-      quoteHash: sha256Hex(new TextEncoder().encode(this.sessionId)),
-      challengeB: msg.sealedBundle.ephemeralPk,
-      pkB: msg.sealedBundle.ephemeralPk,
-      pkW: this.workerKeys.publicKeyBase64Url,
-      role: 'worker',
-      peerRole: 'key-locker',
-    };
-    const credentials = await unsealWorkerCredentials<ConfidentialSessionCredentials>(
-      msg.sealedBundle,
-      this.workerKeys.privateKey,
-      binding,
-    );
-    await this.activateCredentials(credentials, true);
-    if (msg.pendingCheckpoints?.length) {
-      await this.reconcileCheckpoints(msg.pendingCheckpoints);
-    }
-    this.rescheduleIdleTimer();
-  }
-
   private async handleChannelFrame(
-    tabId: string,
-    frame: Extract<RelayToWorkerMessage, { type: 'channel_frame' }>['frame'],
+    deviceId: string,
+    frame: Extract<RelayToWorkerMessage, { type: 'ciphertext_frame' }>['frame'],
   ): Promise<void> {
-    const tab = this.tabs.get(tabId);
-    if (!tab) {
-      this.audit('relay_rejected_message', { reason: 'unknown_tab_channel' });
+    const dev = this.devices.get(deviceId);
+    if (!dev) {
+      this.audit('relay_rejected_message', { reason: 'unknown_device_channel' });
       return;
     }
     let opened: { type: string; payload: unknown };
     try {
-      opened = await tab.channel.openFrame(frame);
+      opened = await dev.channel.openFrame(frame);
     } catch (err) {
       this.audit('handshake_failed', {
         code: err instanceof ConfidentialSecurityError ? err.code : 'FRAME_REJECTED',
@@ -557,9 +665,25 @@ export class ConfidentialWorkerRuntime {
       return;
     }
 
+    if (opened.type === 'confirm') {
+      const tag = (opened.payload as { tag?: string })?.tag ?? '';
+      const valid = await dev.channel.verifyConfirmTag(tag);
+      if (!valid) {
+        this.audit('handshake_failed', { code: 'CONFIRM_TAG_MISMATCH' });
+        dev.channel.zeroize();
+        this.devices.delete(deviceId);
+        return;
+      }
+      await this.sendToDevice(dev, 'confirm_ok', { tag: await dev.channel.confirmTag() });
+      return;
+    }
+
     if (opened.type === 'seal_credentials') {
       if (this.ownerDid) {
-        await this.sendToTab(tab, 'error', { code: 'ALREADY_BOUND', message: 'Worker already bound to an account.' });
+        await this.sendToDevice(dev, 'error', {
+          code: 'ALREADY_BOUND',
+          message: 'Worker already bound to an account.',
+        });
         return;
       }
       const envelope = opened.payload as Parameters<typeof unsealWorkerCredentials>[0];
@@ -567,22 +691,27 @@ export class ConfidentialWorkerRuntime {
         const credentials = await unsealWorkerCredentials<ConfidentialSessionCredentials>(
           envelope,
           this.workerKeys!.privateKey,
-          tab.binding,
+          dev.binding,
         );
         await this.activateCredentials(credentials, false);
-        tab.verifiedOwner = true;
-        this.openTabs = Math.max(this.openTabs, 1);
+        dev.verifiedOwner = true;
+        this.openDevices = Math.max(this.openDevices, 1);
         this.clearIdleTimer();
-        await this.sendToTab(tab, 'credentials_ready', { ok: true, keyId: this.keyId });
+        this.emitStatus('active');
+        await this.sendToDevice(dev, 'credentials_ready', {
+          ok: true,
+          keyId: this.keyId,
+          workspaceId: this.opaqueWorkspaceId,
+        });
         if (credentials.pendingCheckpoints?.length) {
           const outcomes = await this.reconcileCheckpoints(credentials.pendingCheckpoints);
-          await this.sendToTab(tab, 'checkpoint_reconciled', { outcomes });
+          await this.sendToDevice(dev, 'checkpoint_reconciled', { outcomes });
         }
         this.rescheduleIdleTimer();
       } catch (err) {
         const code = err instanceof ConfidentialSecurityError ? err.code : 'CREDENTIALS_REJECTED';
         this.audit('handshake_failed', { code });
-        await this.sendToTab(tab, 'error', { code, message: 'Could not verify session credentials.' });
+        await this.sendToDevice(dev, 'error', { code, message: 'Could not verify session credentials.' });
         await this.initiateShutdown('fatal_security_error');
       }
       return;
@@ -590,7 +719,7 @@ export class ConfidentialWorkerRuntime {
 
     if (opened.type === 'device_join') {
       if (!this.ownerDid || !this.dwnBackend) {
-        await this.sendToTab(tab, 'join_rejected', { code: 'WORKER_NOT_READY' });
+        await this.sendToDevice(dev, 'join_rejected', { code: 'WORKER_NOT_READY' });
         return;
       }
       const proof = opened.payload as DeviceJoinProof;
@@ -602,16 +731,16 @@ export class ConfidentialWorkerRuntime {
       });
       if (!clock.ok) {
         this.audit('clock_rejected', { code: clock.code });
-        await this.sendToTab(tab, 'join_rejected', { code: clock.code, message: clock.userMessage });
-        tab.channel.zeroize();
-        this.tabs.delete(tabId);
+        await this.sendToDevice(dev, 'join_rejected', { code: clock.code, message: clock.userMessage });
+        dev.channel.zeroize();
+        this.devices.delete(deviceId);
         return;
       }
       if (proof.ownerDid !== this.ownerDid) {
         this.audit('join_revoked', { code: 'WRONG_OWNER' });
-        await this.sendToTab(tab, 'join_rejected', { code: 'WRONG_OWNER' });
-        tab.channel.zeroize();
-        this.tabs.delete(tabId);
+        await this.sendToDevice(dev, 'join_rejected', { code: 'WRONG_OWNER' });
+        dev.channel.zeroize();
+        this.devices.delete(deviceId);
         return;
       }
       // Mandatory live DWN revocation check on second-tab / second-device join (fails closed!).
@@ -623,43 +752,47 @@ export class ConfidentialWorkerRuntime {
       }
       if (!check.valid) {
         this.audit('join_revoked', { code: check.reason ?? 'revoked' });
-        await this.sendToTab(tab, 'join_rejected', {
+        await this.sendToDevice(dev, 'join_rejected', {
           code: check.reason === 'unreachable' ? 'DWN_UNAVAILABLE' : 'DEVICE_REVOKED',
         });
-        tab.channel.zeroize();
-        this.tabs.delete(tabId);
+        dev.channel.zeroize();
+        this.devices.delete(deviceId);
         return;
       }
-      tab.verifiedOwner = true;
-      tab.delegateDid = proof.delegateDid;
-      this.openTabs = Math.max(this.openTabs, this.verifiedTabCount());
+      dev.verifiedOwner = true;
+      dev.delegateDid = proof.delegateDid;
+      this.openDevices = Math.max(this.openDevices, this.verifiedDeviceCount());
       this.clearIdleTimer();
       this.audit('join_accepted');
-      await this.sendToTab(tab, 'join_accepted', { ok: true, keyId: this.keyId });
+      await this.sendToDevice(dev, 'join_accepted', {
+        ok: true,
+        keyId: this.keyId,
+        workspaceId: this.opaqueWorkspaceId,
+      });
       this.rescheduleIdleTimer();
       return;
     }
 
     // All subsequent commands strictly require a verified owner channel.
-    if (!tab.verifiedOwner || !this.workspace || !this.kUserBytes || !this.keyId) {
-      await this.sendToTab(tab, 'error', { code: 'UNAUTHENTICATED_CHANNEL' });
+    if (!dev.verifiedOwner || !this.workspace || !this.kUserBytes || !this.keyId) {
+      await this.sendToDevice(dev, 'error', { code: 'UNAUTHENTICATED_CHANNEL' });
       return;
     }
 
     this.clearIdleTimer();
     if (opened.type === 'job_submit') {
       const env = opened.payload as EncryptedQueueEnvelope;
-      await this.handleEncryptedJobSubmit(tab, env);
+      await this.handleEncryptedJobSubmit(dev, env);
     } else if (opened.type === 'reconcile_checkpoints') {
       const { envelopes } = opened.payload as { envelopes: EncryptedQueueEnvelope[] };
       const outcomes = await this.reconcileCheckpoints(envelopes ?? []);
-      await this.sendToTab(tab, 'checkpoint_reconciled', { outcomes });
+      await this.sendToDevice(dev, 'checkpoint_reconciled', { outcomes });
     } else if (opened.type === 'owner_purge') {
       await this.handleOwnerPurge();
     } else if (opened.type === 'ping') {
-      await this.sendToTab(tab, 'pong', { ts: this.nowMs() });
+      await this.sendToDevice(dev, 'pong', { ts: this.nowMs() });
     } else {
-      await this.sendToTab(tab, 'error', { code: 'UNKNOWN_COMMAND' });
+      await this.sendToDevice(dev, 'error', { code: 'UNKNOWN_COMMAND' });
     }
     this.rescheduleIdleTimer();
   }
@@ -687,11 +820,15 @@ export class ConfidentialWorkerRuntime {
     }
 
     this.ownerDid = credentials.ownerDid;
+    // Exact opaque workspace ID formula matching `private-api` (#23) & `conf-web` (#22) (never `did:...`).
+    this.opaqueWorkspaceId =
+      credentials.workspaceId && /^[a-zA-Z0-9_-]{8,96}$/.test(credentials.workspaceId)
+        ? credentials.workspaceId
+        : `ws_${sha256Hex(new TextEncoder().encode(`briand-private-workspace-v1:${credentials.ownerDid}`)).slice(0, 32)}`;
     this.kUserBytes = kUser;
     this.keyId = derivedKeyId;
     this.isUnattendedWake = unattended;
 
-    // Initialize RAM-only `BackgroundDwnStore` backend.
     if (this.options.dwnBackend) {
       this.dwnBackend = this.options.dwnBackend;
     } else if (this.options.acquireEnboxHandle) {
@@ -728,7 +865,6 @@ export class ConfidentialWorkerRuntime {
     });
     this.workspace.start();
 
-    // Anti-split-brain lease watchdog for Key-Locker-woken VMs.
     if (credentials.wake) {
       this.armLeaseWatchdog(credentials.wake.leaseId, credentials.wake.leaseExpiresAtMs);
     }
@@ -754,7 +890,11 @@ export class ConfidentialWorkerRuntime {
       this.leaseRenewTimer = setInterval(() => {
         if (this.shuttingDown || !this.ownerDid || !this.leaseId) return;
         void this.options
-          .leaseClient!.renewLease({ sessionId: this.sessionId, leaseId: this.leaseId, ownerDid: this.ownerDid })
+          .leaseClient!.renewLease({
+            sessionId: this.sessionId,
+            leaseId: this.leaseId,
+            ownerDid: this.ownerDid,
+          })
           .then(res => {
             if (!res.ok || !res.leaseExpiresAtMs) {
               this.audit('lease_watchdog_fired', { code: 'LEASE_RENEW_FAILED' });
@@ -774,17 +914,19 @@ export class ConfidentialWorkerRuntime {
     }
   }
 
-  /** Persists credential-free `checkpoint_ct` encrypted under `K_user` before any DWN write. */
+  /** Persists credential-free `checkpoint_ct` encrypted under `K_user` via `AccountQueueDO` before any DWN write. */
   async persistEncryptedCheckpoint(state: CheckpointOutboxState): Promise<void> {
-    if (!this.kUserBytes || !this.keyId || !this.ownerDid) {
+    if (!this.kUserBytes || !this.keyId || !this.opaqueWorkspaceId) {
       throw new ConfidentialSecurityError('Worker credentials not initialized.', 'NOT_READY', 409);
     }
     assertCredentialFreeCheckpoint(state);
     this.pendingCheckpoints.set(state.operationId, state);
+    const seq = ++this.checkpointSeq;
+    this.checkpointSeqByOp.set(state.operationId, seq);
     const envelope = await encryptQueueEnvelope(
       this.kUserBytes,
       {
-        workspace: this.ownerDid,
+        workspace: this.opaqueWorkspaceId,
         jobId: state.jobId,
         keyId: this.keyId,
         field: 'checkpoint_ct',
@@ -793,10 +935,9 @@ export class ConfidentialWorkerRuntime {
       },
       state,
     );
-    this.relayClient?.send({
-      type: 'checkpoint_put',
-      sessionId: this.sessionId,
-      operationId: state.operationId,
+    await this.queueClient?.putCheckpoint({
+      jobId: state.jobId,
+      checkpointSeq: seq,
       envelope,
     });
     this.audit('checkpoint_saved');
@@ -804,11 +945,11 @@ export class ConfidentialWorkerRuntime {
 
   async clearCheckpoint(operationId: string, jobId: string): Promise<void> {
     this.pendingCheckpoints.delete(operationId);
-    this.relayClient?.send({
-      type: 'checkpoint_clear',
-      sessionId: this.sessionId,
-      operationId,
+    const seq = this.checkpointSeqByOp.get(operationId) ?? this.checkpointSeq;
+    this.checkpointSeqByOp.delete(operationId);
+    await this.queueClient?.confirmCheckpoint({
       jobId,
+      checkpointSeq: seq,
     });
     this.audit('checkpoint_cleared');
   }
@@ -820,7 +961,7 @@ export class ConfidentialWorkerRuntime {
    * - Clears already-committed writes, flags unchanged entries safe to retry, and pauses on conflict/permission/unreachable.
    */
   async reconcileCheckpoints(envelopes: readonly EncryptedQueueEnvelope[]): Promise<CheckpointReconcileOutcome[]> {
-    if (!this.kUserBytes || !this.keyId || !this.ownerDid || !this.dwnBackend) {
+    if (!this.kUserBytes || !this.keyId || !this.opaqueWorkspaceId || !this.dwnBackend) {
       throw new ConfidentialSecurityError('Worker credentials not initialized.', 'NOT_READY', 409);
     }
     const outcomes: CheckpointReconcileOutcome[] = [];
@@ -828,7 +969,7 @@ export class ConfidentialWorkerRuntime {
       let state: CheckpointOutboxState;
       try {
         state = await decryptQueueEnvelope<CheckpointOutboxState>(this.kUserBytes, envelope, {
-          workspace: this.ownerDid,
+          workspace: this.opaqueWorkspaceId,
           jobId: envelope.jobId,
           keyId: this.keyId,
           field: 'checkpoint_ct',
@@ -903,12 +1044,12 @@ export class ConfidentialWorkerRuntime {
     return outcomes;
   }
 
-  private async handleEncryptedJobSubmit(tab: ActiveTabSession, env: EncryptedQueueEnvelope): Promise<void> {
-    if (!this.kUserBytes || !this.keyId || !this.ownerDid || !this.workspace) return;
+  private async handleEncryptedJobSubmit(dev: ActiveDeviceSession, env: EncryptedQueueEnvelope): Promise<void> {
+    if (!this.kUserBytes || !this.keyId || !this.ownerDid || !this.opaqueWorkspaceId || !this.workspace) return;
     let payload: { kind: string; requestId: string; input: unknown };
     try {
       payload = await decryptQueueEnvelope(this.kUserBytes, env, {
-        workspace: this.ownerDid,
+        workspace: this.opaqueWorkspaceId,
         jobId: env.jobId,
         keyId: this.keyId,
         field: 'submission',
@@ -916,7 +1057,7 @@ export class ConfidentialWorkerRuntime {
         version: QUEUE_ENVELOPE_VERSION,
       });
     } catch (err) {
-      await this.sendToTab(tab, 'error', {
+      await this.sendToDevice(dev, 'error', {
         code: err instanceof ConfidentialSecurityError ? err.code : 'QUEUE_DECRYPT_FAILED',
       });
       return;
@@ -933,7 +1074,7 @@ export class ConfidentialWorkerRuntime {
       const statusEnv = await encryptQueueEnvelope(
         this.kUserBytes,
         {
-          workspace: this.ownerDid,
+          workspace: this.opaqueWorkspaceId,
           jobId: env.jobId,
           keyId: this.keyId,
           field: 'status',
@@ -942,14 +1083,14 @@ export class ConfidentialWorkerRuntime {
         },
         { jobId: job.id, status: job.status },
       );
-      this.relayClient?.send({ type: 'queue_event', sessionId: this.sessionId, envelope: statusEnv });
-      await this.sendToTab(tab, 'job_accepted', { jobId: job.id, status: job.status });
+      await this.queueClient?.postEvent({ jobId: env.jobId, envelope: statusEnv });
+      await this.sendToDevice(dev, 'job_accepted', { jobId: job.id, status: job.status });
       this.trackJobCompletion(job.id, env.jobId);
     } catch (err) {
       const errEnv = await encryptQueueEnvelope(
         this.kUserBytes,
         {
-          workspace: this.ownerDid,
+          workspace: this.opaqueWorkspaceId,
           jobId: env.jobId,
           keyId: this.keyId,
           field: 'error',
@@ -960,15 +1101,22 @@ export class ConfidentialWorkerRuntime {
           code: err instanceof ConfidentialSecurityError ? err.code : 'JOB_REJECTED',
         },
       );
-      this.relayClient?.send({ type: 'queue_event', sessionId: this.sessionId, envelope: errEnv });
-      await this.sendToTab(tab, 'error', { code: 'JOB_REJECTED' });
+      await this.queueClient?.putError({ jobId: env.jobId, envelope: errEnv });
+      await this.sendToDevice(dev, 'error', { code: 'JOB_REJECTED' });
     }
   }
 
-  /** Submits an encrypted-queue status update when an active job finishes, even if all browser tabs closed! */
+  /** Publishes encrypted-queue completion even if all browser tabs have closed! */
   private trackJobCompletion(internalJobId: string, queueJobId: string): void {
     const check = setInterval(() => {
-      if (this.shuttingDown || !this.coordinator || !this.ownerDid || !this.kUserBytes || !this.keyId) {
+      if (
+        this.shuttingDown ||
+        !this.coordinator ||
+        !this.ownerDid ||
+        !this.opaqueWorkspaceId ||
+        !this.kUserBytes ||
+        !this.keyId
+      ) {
         clearInterval(check);
         return;
       }
@@ -982,24 +1130,23 @@ export class ConfidentialWorkerRuntime {
       if (job.status === 'queued' || job.status === 'running') return;
       clearInterval(check);
       void (async () => {
-        if (!this.kUserBytes || !this.keyId || !this.ownerDid) return;
-        const field = job.status === 'failed' ? 'error' : 'result';
+        if (!this.kUserBytes || !this.keyId || !this.opaqueWorkspaceId) return;
+        const failed = job.status === 'failed';
         const env = await encryptQueueEnvelope(
           this.kUserBytes,
           {
-            workspace: this.ownerDid,
+            workspace: this.opaqueWorkspaceId,
             jobId: queueJobId,
             keyId: this.keyId,
-            field,
+            field: failed ? 'error' : 'result',
             direction: 'worker_to_browser',
             version: QUEUE_ENVELOPE_VERSION,
           },
           { jobId: job.id, status: job.status, result: job.result, error: job.error },
         );
-        this.relayClient?.send({ type: 'queue_event', sessionId: this.sessionId, envelope: env });
-        this.audit(job.status === 'failed' ? 'job_failed' : 'job_completed', {
-          code: job.status,
-        });
+        if (failed) await this.queueClient?.putError({ jobId: queueJobId, envelope: env });
+        else await this.queueClient?.putResult({ jobId: queueJobId, envelope: env });
+        this.audit(failed ? 'job_failed' : 'job_completed', { code: job.status });
         this.rescheduleIdleTimer();
       })();
     }, 50);
@@ -1014,24 +1161,22 @@ export class ConfidentialWorkerRuntime {
     await this.initiateShutdown('owner_purge');
   }
 
-  private handleTabPresence(openTabs: number, closedTabId?: string): void {
-    this.openTabs = Math.max(0, openTabs);
-    if (closedTabId) {
-      const closed = this.tabs.get(closedTabId);
-      if (closed) {
-        closed.channel.zeroize();
-        this.tabs.delete(closedTabId);
-      }
+  private handleDeviceDisconnected(deviceId: string, remainingDevices: number): void {
+    this.openDevices = Math.max(0, remainingDevices);
+    const closed = this.devices.get(deviceId);
+    if (closed) {
+      closed.channel.zeroize();
+      this.devices.delete(deviceId);
     }
-    this.audit('tab_presence', { count: this.openTabs });
+    this.audit('tab_presence', { count: this.openDevices });
     // Closing the tab does NOT abort accepted work! Wait until work drains, then arm 30 s timer.
     this.rescheduleIdleTimer();
   }
 
-  private verifiedTabCount(): number {
+  private verifiedDeviceCount(): number {
     let count = 0;
-    for (const tab of this.tabs.values()) {
-      if (tab.verifiedOwner) count += 1;
+    for (const dev of this.devices.values()) {
+      if (dev.verifiedOwner) count += 1;
     }
     return count;
   }
@@ -1055,7 +1200,7 @@ export class ConfidentialWorkerRuntime {
     if (this.isUnattendedWake) {
       delayMs = this.unattendedWakeDrainMs;
       reason = 'unattended_wake_drained';
-    } else if (this.openTabs === 0) {
+    } else if (this.openDevices === 0) {
       delayMs = this.tabsClosedDrainMs;
       reason = 'tabs_closed_drained';
     } else {
@@ -1070,20 +1215,21 @@ export class ConfidentialWorkerRuntime {
     this.idleTimer.unref?.();
   }
 
-  private async sendToTab(tab: ActiveTabSession, type: string, payload: unknown): Promise<void> {
-    if (tab.channel.isZeroized()) return;
-    const frame = await tab.channel.sealFrame(type, payload);
+  private async sendToDevice(dev: ActiveDeviceSession, type: string, payload: unknown): Promise<void> {
+    if (dev.channel.isZeroized()) return;
+    const frame = await dev.channel.sealFrame(type, payload);
     this.relayClient?.send({
-      type: 'channel_frame',
+      type: 'ciphertext_frame',
+      v: CONFIDENTIAL_CHANNEL_VERSION,
       sessionId: this.sessionId,
-      tabId: tab.tabId,
+      deviceId: dev.deviceId,
       frame,
     });
   }
 
   /**
-   * Drains, zeroizes RAM (`K_user`, channels, DWN delegates), removes tmpfs workspace,
-   * releases Key Locker lease if active, and invokes `poweroff(reason)`.
+   * Drains, zeroizes RAM (`K_user`, `workerProxyToken`, channels, DWN delegates), removes tmpfs workspace,
+   * releases Key Locker lease if active, emits `worker_drain_complete`, and invokes `poweroff(reason)`.
    */
   async initiateShutdown(reason: ShutdownReason): Promise<void> {
     if (this.shuttingDown) return;
@@ -1105,17 +1251,19 @@ export class ConfidentialWorkerRuntime {
       this.leaseRenewTimer = undefined;
     }
 
+    this.emitStatus('draining');
     this.relayClient?.send({
-      type: 'worker_draining',
+      type: 'worker_drain_complete',
+      v: CONFIDENTIAL_CHANNEL_VERSION,
       sessionId: this.sessionId,
-      reason,
     });
 
-    for (const tab of this.tabs.values()) {
-      tab.channel.zeroize();
+    for (const dev of this.devices.values()) {
+      dev.channel.zeroize();
     }
-    this.tabs.clear();
+    this.devices.clear();
     this.pendingCheckpoints.clear();
+    this.checkpointSeqByOp.clear();
 
     if (this.coordinator) {
       await this.coordinator.close();
@@ -1136,6 +1284,8 @@ export class ConfidentialWorkerRuntime {
       this.kUserBytes = undefined;
     }
     this.keyId = undefined;
+    this.workerProxyToken = undefined;
+    this.proxyBaseUrl = undefined;
     this.workerKeys = undefined;
     this.relayClient?.close(reason);
 
