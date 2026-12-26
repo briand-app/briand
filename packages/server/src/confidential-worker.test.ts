@@ -1112,4 +1112,68 @@ describe('ConfidentialWorkerRuntime (v:1 relay wire contract, revocation, crash 
       { code: 'PCS_FETCH_FAILED' },
     );
   });
+
+  it('keeps reconnecting and emits non-sensitive numeric close code / error audits on WS 1006', async () => {
+    const workDir = await mkdtemp(join(tmpdir(), 'briand-reconn-'));
+    await mkdir(workDir, { recursive: true });
+    const audits: AuditEvent[] = [];
+    let connectCount = 0;
+    const sockets: Array<{
+      listeners: Record<string, Array<(e: unknown) => void>>;
+      close: () => void;
+    }> = [];
+    class ReconnectingFakeWebSocket {
+      readyState = 0;
+      private readonly listeners: Record<string, Array<(e: unknown) => void>> = {};
+      constructor(_url: string, _opts?: string | string[] | { headers?: Record<string, string> }) {
+        connectCount += 1;
+        sockets.push({ listeners: this.listeners, close: () => this.close() });
+      }
+      send() {}
+      close() {
+        this.readyState = 3;
+        for (const cb of this.listeners.close ?? []) cb({ code: 1000 });
+      }
+      addEventListener(type: string, listener: (e: unknown) => void) {
+        this.listeners[type] ??= [];
+        this.listeners[type].push(listener);
+      }
+    }
+    const runtime = new ConfidentialWorkerRuntime({
+      sessionId: 'sess-reconn-0001',
+      instanceId: '1458373770652869780',
+      relayUrl: 'wss://private-api.briand.app/v1/sessions/sess-reconn-0001/worker',
+      workDir,
+      manifest: TEST_MANIFEST,
+      quoteProvider: new SoftwareFixtureQuoteProvider({ allowTestFixture: true }),
+      inference: makeMockInference(),
+      dwnBackend: makeMockDwn(),
+      keepAlive: true,
+      maxRelayDisconnectMs: 5_000,
+      webSocketCtor: ReconnectingFakeWebSocket as unknown as new (
+        url: string,
+        opts?: string | string[] | { headers?: Record<string, string> },
+      ) => WebSocketLike,
+      nowMs: () => NOW_MS,
+      hardening: { env: {}, readMounts: () => `tmpfs ${workDir} tmpfs rw 0 0\n`, probeMetadata: async () => false },
+      onAudit: e => audits.push(e),
+      poweroff: async () => {},
+    });
+    try {
+      await runtime.start();
+      assert.equal(connectCount, 1);
+      for (const cb of sockets[0].listeners.error ?? []) cb({ message: 'SECRET_URL_LEAK' });
+      for (const cb of sockets[0].listeners.close ?? []) cb({ code: 1006, reason: 'SECRET_REASON_LEAK' });
+      assert.equal(runtime.isShuttingDown(), false);
+      assert.ok(audits.some(a => a.event === 'relay_error'));
+      assert.ok(audits.some(a => a.event === 'relay_disconnected' && a.count === 1006));
+      assert.equal(JSON.stringify(audits).includes('SECRET_'), false);
+      // Confirm reconnect timer fires automatically.
+      await new Promise(r => setTimeout(r, 400));
+      assert.ok(connectCount >= 2, `expected reconnect attempt, got ${connectCount}`);
+    } finally {
+      await runtime.initiateShutdown('explicit_stop');
+      await rm(workDir, { recursive: true, force: true });
+    }
+  });
 });

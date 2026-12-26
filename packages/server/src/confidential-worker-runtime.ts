@@ -147,6 +147,8 @@ export interface ConfidentialWorkerRuntimeOptions {
   ) => Promise<{ enbox: Enbox; allowedModules: readonly string[] }>;
   /** Optional Key Locker lease renewal client for unattended 24/7 wakes. */
   leaseClient?: LeaseRenewalClient;
+  /** Keep Node's event loop alive across relay reconnect/disconnect timers (set `true` in guest daemon). */
+  keepAlive?: boolean;
   /** Optional custom WebSocket constructor for tests. */
   webSocketCtor?: WebSocketConstructor;
   /** Optional clock provider (defaults to `Date.now`). */
@@ -487,7 +489,9 @@ export class ConfidentialWorkerRuntime {
       headers: { 'x-briand-instance-id': this.instanceId },
       webSocketCtor: this.options.webSocketCtor,
       maxDisconnectMs: this.options.maxRelayDisconnectMs ?? DEFAULT_MAX_RELAY_DISCONNECT_MS,
+      keepAlive: this.options.keepAlive,
       onOpen: () => {
+        this.audit('relay_connected');
         this.relayClient?.send({
           type: 'worker_hello',
           v: CONFIDENTIAL_CHANNEL_VERSION,
@@ -498,6 +502,12 @@ export class ConfidentialWorkerRuntime {
           pkW: this.workerKeys!.publicKeyBase64Url,
           guestTimeMs: this.nowMs(),
         });
+      },
+      onClose: code => {
+        this.audit('relay_disconnected', { count: code });
+      },
+      onError: () => {
+        this.audit('relay_error');
       },
       onMessage: msg => this.handleRelayMessage(msg),
       onDisconnectTimeout: () => {

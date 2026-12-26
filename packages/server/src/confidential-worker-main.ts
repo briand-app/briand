@@ -403,6 +403,13 @@ export async function runConfidentialWorkerMain(): Promise<void> {
     return loopbackUrl;
   };
 
+  let resolveShutdown: (() => void) | undefined;
+  const shutdownPromise = new Promise<void>(resolve => {
+    resolveShutdown = resolve;
+  });
+  // Referenced keep-alive timer guarantees Node does not exit 0 when outbound WS reconnects.
+  const keepAliveTimer = setInterval(() => {}, 60_000);
+
   const relayOrigin = (process.env.BRIAND_RELAY_ORIGIN || DEFAULT_RELAY_ORIGIN).replace(/\/+$/, '');
   const runtime = new ConfidentialWorkerRuntime({
     sessionId: meta.sessionId,
@@ -413,6 +420,7 @@ export async function runConfidentialWorkerMain(): Promise<void> {
     workDir,
     manifest,
     quoteProvider,
+    keepAlive: true,
     gcpPzid: {
       zone: meta.zone,
       instanceId: meta.instanceId,
@@ -471,10 +479,12 @@ export async function runConfidentialWorkerMain(): Promise<void> {
     },
     onAudit: logAudit,
     poweroff: async () => {
+      clearInterval(keepAliveTimer);
       await tinfoil.close();
       loopbackServer?.closeAllConnections?.();
       loopbackServer?.close();
       changes.close();
+      resolveShutdown?.();
       // Exiting cleanly lets systemd `ExecStopPost=systemctl poweroff` terminate the TDX VM.
       process.exit(0);
     },
@@ -488,12 +498,15 @@ export async function runConfidentialWorkerMain(): Promise<void> {
   });
 
   await runtime.start();
+  await shutdownPromise;
 }
 
 const isMain = import.meta.url === `file://${process.argv[1]}`;
 if (isMain) {
-  runConfidentialWorkerMain().catch(() => {
-    console.error(JSON.stringify({ event: 'worker_fatal', code: 'STARTUP_FAILED' }));
+  runConfidentialWorkerMain().catch(err => {
+    const code = err instanceof ConfidentialSecurityError ? err.code : 'STARTUP_FAILED';
+    const name = err instanceof Error && /^[A-Za-z0-9_]{1,48}$/.test(err.name) ? err.name : 'Error';
+    console.error(JSON.stringify({ event: 'worker_fatal', code, name }));
     process.exit(1);
   });
 }
