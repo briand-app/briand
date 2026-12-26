@@ -43,7 +43,7 @@ import {
   type SignedReleaseManifest,
   type TdxVerifierBackend,
 } from '../src/confidential/contracts';
-import { ConfidentialTransport, type WebSocketLike } from '../src/confidential/transport';
+import { ConfidentialTransport, resolveOpaqueWorkspaceId, type WebSocketLike } from '../src/confidential/transport';
 import {
   setTdxVerifierBackendForTesting,
   verificationStore,
@@ -578,6 +578,14 @@ describe('ConfidentialTransport end-to-end encrypted RPC + canary inspection', (
     const userKey = await generateWorkspaceUserKey();
     const observedRelayTraffic: string[] = [];
     const seenHttpUrls: string[] = [];
+    const seenWsProtocols: Array<string | string[] | undefined> = [];
+    const seenWsFrames: Array<Record<string, unknown>> = [];
+    const jwtPayload = toBase64Url(
+      new TextEncoder().encode(
+        JSON.stringify({ sub: 'sub_test1234', workspace: 'ws_opaque_123456', deviceId: 'dev_test1234' }),
+      ),
+    );
+    const fakeJwt = `eyJhbGciOiJIUzI1NiJ9.${jwtPayload}.sig_test_12345678`;
 
     // Positive canary detector proof.
     expect(scanForCanary({ leaked: CANARY_PROMPT }, CANARY_PROMPT)).toBe(true);
@@ -605,7 +613,9 @@ describe('ConfidentialTransport end-to-end encrypted RPC + canary inspection', (
       }
       send(raw: string) {
         observedRelayTraffic.push(raw);
-        void this.handle(JSON.parse(raw));
+        const parsed = JSON.parse(raw) as Record<string, unknown>;
+        seenWsFrames.push(parsed);
+        void this.handle(parsed);
       }
       private async handle(msg: any) {
         if (msg.type === 'browser_hello') {
@@ -693,16 +703,22 @@ describe('ConfidentialTransport end-to-end encrypted RPC + canary inspection', (
     }
 
     const transport = new ConfidentialTransport({
+      getAuthHeaders: () => ({ Authorization: `Bearer ${fakeJwt}` }),
       fetch: async (input, init) => {
         const url = String(input);
         seenHttpUrls.push(url);
         if (init?.body) observedRelayTraffic.push(String(init.body));
+        const headers = new Headers(init?.headers);
+        expect(headers.get('X-Enbox-Owner')).toBeNull();
         return new Response(
           JSON.stringify({ sessionId: 'sess-e2e-1', browserWsUrl: '/v1/sessions/sess-e2e-1/browser' }),
           { status: 200, headers: { 'Content-Type': 'application/json' } },
         );
       },
-      createWebSocket: () => new FakeRelayWs(),
+      createWebSocket: (_url, protocols) => {
+        seenWsProtocols.push(protocols);
+        return new FakeRelayWs();
+      },
     });
 
     const init = await transport.ensureSession('did:dht:owner-test', async () => ({
@@ -712,6 +728,28 @@ describe('ConfidentialTransport end-to-end encrypted RPC + canary inspection', (
     }));
     expect(init.ready).toBe(true);
     expect(verificationStore.getSnapshot().phase).toBe('active');
+
+    // Verify WebSocket auth uses Sec-WebSocket-Protocol (no token in query string).
+    expect(seenWsProtocols).toEqual([['briand-v1', `briand-auth.${fakeJwt}`]]);
+
+    // Verify strict BrowserToRelayMessage frame keys matching private-api/src/contracts.ts.
+    const helloFrame = seenWsFrames.find(f => f.type === 'browser_hello')!;
+    expect(Object.keys(helloFrame).sort()).toEqual([
+      'challengeB',
+      'clientTimeMs',
+      'deviceId',
+      'pkB',
+      'sessionId',
+      'type',
+      'v',
+    ]);
+    expect(helloFrame.v).toBe(1);
+    expect('version' in helloFrame).toBe(false);
+    expect('role' in helloFrame).toBe(false);
+
+    const ctFrame = seenWsFrames.find(f => f.type === 'ciphertext_frame')!;
+    expect(Object.keys(ctFrame).sort()).toEqual(['deviceId', 'frame', 'sessionId', 'type', 'v']);
+    expect(ctFrame.v).toBe(1);
 
     const rpcResp = await transport.encryptedFetch('/background/jobs', {
       method: 'POST',
@@ -731,6 +769,59 @@ describe('ConfidentialTransport end-to-end encrypted RPC + canary inspection', (
     }
 
     transport.close();
+  });
+
+  it('aligns AccountQueueDO job_event SSE shape and opaque workspace IDs', async () => {
+    const userKey = await generateWorkspaceUserKey();
+    const rawKey = fromBase64Url(userKey.kUser);
+    const opaqueJwtWs = 'ws_opaque_claim_99';
+    const jwtPayload = toBase64Url(
+      new TextEncoder().encode(
+        JSON.stringify({ sub: 'sub_12345678', workspace: opaqueJwtWs, deviceId: 'dev_12345678' }),
+      ),
+    );
+    const fakeJwt = `eyJhbGciOiJIUzI1NiJ9.${jwtPayload}.sig_1234567890abcdef`;
+
+    expect(await resolveOpaqueWorkspaceId('did:dht:owner-test', { Authorization: `Bearer ${fakeJwt}` })).toBe(
+      opaqueJwtWs,
+    );
+    const hashed = await resolveOpaqueWorkspaceId('did:dht:owner-test');
+    expect(hashed).toMatch(/^ws_[a-f0-9]{32}$/);
+    expect(hashed).not.toContain('did:');
+
+    const envelope = await encryptQueueEnvelope(
+      rawKey,
+      {
+        workspace: opaqueJwtWs,
+        jobId: 'job-sse-1',
+        keyId: userKey.keyId,
+        field: 'event',
+        direction: 'worker_to_browser',
+        version: QUEUE_ENVELOPE_VERSION,
+      },
+      { topic: 'jobs', jobs: [{ id: 'job-sse-1', status: 'succeeded' }] },
+    );
+
+    const sseBody =
+      `event: ready\ndata: {"ok":true}\n\n` +
+      `event: job_event\ndata: ${JSON.stringify({ jobId: 'job-sse-1', status: 'completed', hasCheckpoint: false, envelope, updatedAtMs: Date.now() })}\n\n` +
+      `event: job_deleted\ndata: {"jobId":"job-sse-old"}\n\n`;
+
+    const transport = new ConfidentialTransport({
+      getAuthHeaders: () => ({ Authorization: `Bearer ${fakeJwt}` }),
+      fetch: async () => new Response(sseBody, { status: 200, headers: { 'Content-Type': 'text/event-stream' } }),
+    });
+
+    const controller = new AbortController();
+    const res = await transport.openEncryptedChangeStream('did:dht:owner-test', controller.signal, async () => ({
+      record: userKey,
+      rawBytes: rawKey,
+    }));
+    const text = await res.text();
+    expect(text).toContain('event: ready');
+    expect(text).toContain('"topic":"jobs"');
+    expect(text).toContain('job-sse-1');
+    controller.abort();
   });
 });
 

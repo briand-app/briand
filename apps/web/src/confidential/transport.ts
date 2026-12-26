@@ -1,4 +1,4 @@
-import { fromBase64Url, toBase64Url } from '@briand/shared/capability-contract';
+import { fromBase64Url, sha256Hex, toBase64Url } from '@briand/shared/capability-contract';
 import {
   assertConfidentialUrlAllowed,
   getConfidentialApiOrigin,
@@ -50,7 +50,7 @@ export interface WebSocketLike {
 
 export interface ConfidentialTransportDeps {
   fetch?: typeof fetch;
-  createWebSocket?: (url: string) => WebSocketLike;
+  createWebSocket?: (url: string, protocols?: string | string[]) => WebSocketLike;
   getAuthHeaders?: () => Record<string, string>;
 }
 
@@ -58,6 +58,48 @@ const WS_OPEN = 1;
 const HANDSHAKE_TIMEOUT_MS = 45_000;
 const RPC_TIMEOUT_MS = 180_000;
 const KEY_LOCKER_STORAGE_PREFIX = 'briand:private:key-locker-opt-out:v1:';
+const OPAQUE_ID_PATTERN = /^[a-zA-Z0-9_-]{8,96}$/;
+
+function extractBearerJwt(headers: Record<string, string>): string | undefined {
+  for (const [key, value] of Object.entries(headers)) {
+    if (key.toLowerCase() !== 'authorization') continue;
+    const match = /^Bearer\s+([A-Za-z0-9._-]+)$/.exec(value.trim());
+    if (match?.[1] && match[1].length >= 16) return match[1];
+  }
+  return undefined;
+}
+
+function readJwtWorkspaceClaim(jwt: string | undefined): string | undefined {
+  if (!jwt) return undefined;
+  const parts = jwt.split('.');
+  if (parts.length !== 3 || !parts[1]) return undefined;
+  try {
+    const json = new TextDecoder().decode(fromBase64Url(parts[1]));
+    const payload = JSON.parse(json) as { workspace?: unknown };
+    if (typeof payload.workspace === 'string' && OPAQUE_ID_PATTERN.test(payload.workspace)) {
+      return payload.workspace;
+    }
+  } catch {
+    /* ignore non-JWT or malformed token payload */
+  }
+  return undefined;
+}
+
+/**
+ * Resolves an opaque workspace ID matching `private-api`'s `OPAQUE_ID_PATTERN`
+ * (`/^[a-zA-Z0-9_-]{8,96}$/`): prefers `claims.workspace` from the active gateway JWT,
+ * otherwise hashes `ownerDid` into `ws_<32 hex>` so `did:...` never hits queue metadata.
+ */
+export async function resolveOpaqueWorkspaceId(
+  ownerOrWorkspace: string,
+  authHeaders: Record<string, string> = {},
+): Promise<string> {
+  const fromJwt = readJwtWorkspaceClaim(extractBearerJwt(authHeaders));
+  if (fromJwt) return fromJwt;
+  if (OPAQUE_ID_PATTERN.test(ownerOrWorkspace)) return ownerOrWorkspace;
+  const digest = await sha256Hex(ownerOrWorkspace);
+  return `ws_${digest.slice(0, 32)}`;
+}
 
 const keyLockerOptOutState = new Map<string, boolean>();
 const keyLockerListeners = new Set<() => void>();
@@ -155,12 +197,15 @@ export class ConfidentialTransport {
   private eventListeners = new Set<(event: { topic: string; detail?: unknown }) => void>();
   private authHeadersProvider: () => Record<string, string>;
   private readonly fetchImpl: typeof fetch;
-  private readonly wsFactory: (url: string) => WebSocketLike;
+  private readonly wsFactory: (url: string, protocols?: string | string[]) => WebSocketLike;
   private recvQueue: Promise<void> = Promise.resolve();
 
   constructor(deps: ConfidentialTransportDeps = {}) {
     this.fetchImpl = deps.fetch ?? ((input, init) => fetch(input, init));
-    this.wsFactory = deps.createWebSocket ?? (url => new WebSocket(url) as unknown as WebSocketLike);
+    this.wsFactory =
+      deps.createWebSocket ??
+      ((url, protocols) =>
+        (protocols ? new WebSocket(url, protocols) : new WebSocket(url)) as unknown as WebSocketLike);
     this.authHeadersProvider = deps.getAuthHeaders ?? (() => ({}));
   }
 
@@ -202,7 +247,7 @@ export class ConfidentialTransport {
     for (const [key, value] of Object.entries(this.authHeadersProvider())) {
       if (!headers.has(key)) headers.set(key, value);
     }
-    if (expectedOwner) headers.set('X-Enbox-Owner', expectedOwner);
+    if (expectedOwner && !apiPath.startsWith('/v1/')) headers.set('X-Enbox-Owner', expectedOwner);
     return this.fetchImpl(url, {
       credentials: getConfidentialApiOrigin() ? 'omit' : 'same-origin',
       ...init,
@@ -293,7 +338,9 @@ export class ConfidentialTransport {
       const wsUrl = buildWsUrl(getConfidentialApiOrigin(), wsPath);
       assertConfidentialUrlAllowed(wsUrl.replace(/^ws/i, 'http'), 'GET');
 
-      const ws = this.wsFactory(wsUrl);
+      const jwt = extractBearerJwt(this.authHeadersProvider());
+      const wsProtocols = jwt ? ['briand-v1', `briand-auth.${jwt}`] : undefined;
+      const ws = this.wsFactory(wsUrl, wsProtocols);
       await waitForWebSocketOpen(ws, HANDSHAKE_TIMEOUT_MS);
 
       const browserKeys = await generateX25519RawKeyPair();
@@ -306,16 +353,16 @@ export class ConfidentialTransport {
         } & Partial<AttestationEvidenceBundle>
       >(ws, msg => msg?.type === 'worker_attestation', HANDSHAKE_TIMEOUT_MS);
 
-      // Aligned with @cf-relay (#12) ConfidentialSessionDO strict WS frame allowlist.
+      // Aligned verbatim with `private-api/src/contracts.ts` `BrowserToRelayMessage` (strict unknown-key rejection).
       ws.send(
         JSON.stringify({
           type: 'browser_hello',
-          deviceId: this.deviceId,
-          version: CONFIDENTIAL_CHANNEL_VERSION,
+          v: CONFIDENTIAL_CHANNEL_VERSION,
           sessionId,
-          role: 'browser',
+          deviceId: this.deviceId,
           challengeB,
           pkB: browserKeys.publicKeyBase64Url,
+          clientTimeMs: Date.now(),
         }),
       );
 
@@ -355,6 +402,8 @@ export class ConfidentialTransport {
       ws.send(
         JSON.stringify({
           type: 'ciphertext_frame',
+          v: CONFIDENTIAL_CHANNEL_VERSION,
+          sessionId,
           deviceId: this.deviceId,
           frame: confirmFrame,
         }),
@@ -478,9 +527,16 @@ export class ConfidentialTransport {
     };
 
     const onPageHide = () => {
-      if (this.ws === ws && ws.readyState === WS_OPEN) {
+      if (this.ws === ws && ws.readyState === WS_OPEN && this.sessionId) {
         try {
-          ws.send(JSON.stringify({ type: 'close_tab', deviceId: this.deviceId }));
+          ws.send(
+            JSON.stringify({
+              type: 'close_tab',
+              v: CONFIDENTIAL_CHANNEL_VERSION,
+              sessionId: this.sessionId,
+              deviceId: this.deviceId,
+            }),
+          );
         } catch {
           /* Best-effort detach hint; worker finishes accepted jobs either way. */
         }
@@ -533,7 +589,22 @@ export class ConfidentialTransport {
           resolve(res.body as T);
         },
       });
-      ws.send(JSON.stringify({ type: 'ciphertext_frame', deviceId: this.deviceId, frame }));
+      const activeSessionId = this.sessionId;
+      if (!activeSessionId) {
+        clearTimeout(timer);
+        this.pendingRpcs.delete(requestId);
+        reject(new Error('Private workspace session ID missing.'));
+        return;
+      }
+      ws.send(
+        JSON.stringify({
+          type: 'ciphertext_frame',
+          v: CONFIDENTIAL_CHANNEL_VERSION,
+          sessionId: activeSessionId,
+          deviceId: this.deviceId,
+          frame,
+        }),
+      );
     });
   }
 
@@ -611,7 +682,23 @@ export class ConfidentialTransport {
           reject(err);
         },
       });
-      ws.send(JSON.stringify({ type: 'ciphertext_frame', deviceId: this.deviceId, frame }));
+      const activeSessionId = this.sessionId;
+      if (!activeSessionId) {
+        clearTimeout(timer);
+        init.signal?.removeEventListener('abort', onAbort);
+        this.pendingRpcs.delete(requestId);
+        reject(new Error('Private workspace session ID missing.'));
+        return;
+      }
+      ws.send(
+        JSON.stringify({
+          type: 'ciphertext_frame',
+          v: CONFIDENTIAL_CHANNEL_VERSION,
+          sessionId: activeSessionId,
+          deviceId: this.deviceId,
+          frame,
+        }),
+      );
     });
 
     const responseHeaders = new Headers(rpcResponse.headers ?? {});
@@ -638,12 +725,13 @@ export class ConfidentialTransport {
     userKey: WorkspaceUserKeyRecord;
     payload: unknown;
   }): Promise<EncryptedQueueEnvelope> {
+    const opaqueWorkspace = await resolveOpaqueWorkspaceId(params.workspace, this.authHeadersProvider());
     const rawKey = fromBase64Url(params.userKey.kUser);
     try {
       const envelope = await encryptQueueEnvelope(
         rawKey,
         {
-          workspace: params.workspace,
+          workspace: opaqueWorkspace,
           jobId: params.jobId,
           keyId: params.userKey.keyId,
           field: 'submission',
@@ -661,7 +749,7 @@ export class ConfidentialTransport {
 
   /**
    * Opens the `AccountQueueDO` SSE stream (`/v1/queue/stream`) and decrypts every incoming
-   * `K_user` envelope into standard Briand `event: change` SSE frames before `ChangeStream` sees it.
+   * `K_user` `job_event` envelope into standard Briand `event: change` SSE frames before `ChangeStream` sees it.
    */
   async openEncryptedChangeStream(
     ownerDid: string,
@@ -670,6 +758,7 @@ export class ConfidentialTransport {
       forceRemoteRefresh?: boolean;
     }) => Promise<{ record: WorkspaceUserKeyRecord; rawBytes: Uint8Array }>,
   ): Promise<Response> {
+    const opaqueWorkspace = await resolveOpaqueWorkspaceId(ownerDid, this.authHeadersProvider());
     const upstream = await this.relayFetch(
       '/v1/queue/stream',
       { cache: 'no-store', signal, headers: { Accept: 'text/event-stream' } },
@@ -702,14 +791,19 @@ export class ConfidentialTransport {
               const data = /^data: (.+)$/m.exec(frame)?.[1];
               if (event === 'ready') {
                 pushFrame('ready', { encrypted: true });
-              } else if (event === 'encrypted' && data) {
-                const envelope = JSON.parse(data) as EncryptedQueueEnvelope;
+              } else if (event === 'job_event' && data) {
+                const payload = JSON.parse(data) as {
+                  jobId?: string;
+                  envelope?: EncryptedQueueEnvelope;
+                };
+                const envelope = payload.envelope;
+                if (!envelope) continue;
                 let decrypted: { topic?: string; [key: string]: unknown } | undefined;
                 try {
                   const key = await getUserKey();
                   decrypted = await decryptQueueEnvelope(key.rawBytes, envelope, {
-                    workspace: ownerDid,
-                    jobId: envelope.jobId,
+                    workspace: opaqueWorkspace,
+                    jobId: payload.jobId ?? envelope.jobId,
                     field: envelope.field,
                     direction: envelope.direction,
                   });
@@ -717,14 +811,16 @@ export class ConfidentialTransport {
                   if (err instanceof QueueKeyMismatchError) {
                     const refreshed = await getUserKey({ forceRemoteRefresh: true });
                     decrypted = await decryptQueueEnvelope(refreshed.rawBytes, envelope, {
-                      workspace: ownerDid,
-                      jobId: envelope.jobId,
+                      workspace: opaqueWorkspace,
+                      jobId: payload.jobId ?? envelope.jobId,
                       field: envelope.field,
                       direction: envelope.direction,
                     });
                   }
                 }
                 if (decrypted?.topic) pushFrame('change', decrypted);
+              } else if (event === 'job_state' || event === 'job_deleted' || event === 'queue_purged') {
+                pushFrame('change', { topic: 'jobs' });
               }
             }
           }
@@ -789,7 +885,16 @@ export class ConfidentialTransport {
         /* Proceed to explicit relay teardown even if channel is dropping. */
       }
       try {
-        this.ws?.send(JSON.stringify({ type: 'close_tab', deviceId: this.deviceId }));
+        if (this.sessionId) {
+          this.ws?.send(
+            JSON.stringify({
+              type: 'close_tab',
+              v: CONFIDENTIAL_CHANNEL_VERSION,
+              sessionId: this.sessionId,
+              deviceId: this.deviceId,
+            }),
+          );
+        }
       } catch {
         /* ignore close send error */
       }
