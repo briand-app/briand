@@ -1,4 +1,4 @@
-import { BRIAND_PRIVATE_PROTOCOL_URI, type PinnedManifestPublicKey } from './contracts';
+import { BRIAND_PRIVATE_PROTOCOL_URI, type PinnedManifestPublicKey, type ReleaseManifestPayload } from './contracts';
 
 export const STANDARD_BRIAND_PROTOCOL_URI = 'https://briand.app/modules/briand/v1';
 
@@ -12,6 +12,14 @@ let confidentialModeOverride: boolean | undefined;
 let pinnedManifestKeysOverride: readonly PinnedManifestPublicKey[] | undefined;
 let imageBuildTimeOverride: number | undefined;
 let relayOriginOverride: string | undefined;
+let expectedReleaseChannelOverride: ReleaseManifestPayload['channel'] | undefined;
+let keyLockerEnabledOverride: boolean | undefined;
+
+const VALID_RELEASE_CHANNELS = new Set<ReleaseManifestPayload['channel']>([
+  'private-experimental',
+  'private-staging',
+  'private-dev',
+]);
 
 function readEnvFlag(name: string): string | undefined {
   try {
@@ -103,6 +111,28 @@ export function setPinnedManifestKeysForTesting(keys: readonly PinnedManifestPub
 export function getBuildFingerprint(): string | undefined {
   const value = readEnvFlag('VITE_BUILD_FINGERPRINT')?.trim();
   return value || undefined;
+}
+
+export function getExpectedReleaseChannel(): ReleaseManifestPayload['channel'] {
+  if (expectedReleaseChannelOverride !== undefined) return expectedReleaseChannelOverride;
+  const raw = readEnvFlag('VITE_CONFIDENTIAL_RELEASE_CHANNEL')?.trim();
+  if (raw && VALID_RELEASE_CHANNELS.has(raw as ReleaseManifestPayload['channel'])) {
+    return raw as ReleaseManifestPayload['channel'];
+  }
+  return 'private-experimental';
+}
+
+export function setExpectedReleaseChannelForTesting(channel: ReleaseManifestPayload['channel'] | undefined): void {
+  expectedReleaseChannelOverride = channel;
+}
+
+export function isKeyLockerEnabled(): boolean {
+  if (keyLockerEnabledOverride !== undefined) return keyLockerEnabledOverride;
+  return readEnvFlag('VITE_CONFIDENTIAL_KEY_LOCKER_ENABLED') === 'true';
+}
+
+export function setKeyLockerEnabledForTesting(enabled: boolean | undefined): void {
+  keyLockerEnabledOverride = enabled;
 }
 
 export function activeBriandProtocolUri(): string {

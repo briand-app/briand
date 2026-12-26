@@ -218,6 +218,7 @@ export function useChatVoice({ session, chat, hasDraftAttachments }: UseChatVoic
 
   const toggleReadAloud = useCallback(
     (messageId: string, content: string) => {
+      if (status?.speechReady !== true) return;
       if (readingMessageId === messageId && readingState !== 'idle') {
         stopReadAloud();
         return;
@@ -246,15 +247,18 @@ export function useChatVoice({ session, chat, hasDraftAttachments }: UseChatVoic
       for (const chunk of chunks) readAloudPlayerRef.current.enqueue(chunk);
       readAloudPlayerRef.current.finishQueue();
     },
-    [handleVoiceSynthesize, readingMessageId, readingState, setError, stopReadAloud],
+    [handleVoiceSynthesize, readingMessageId, readingState, setError, status?.speechReady, stopReadAloud],
   );
 
   const previewTtsVoice = useCallback(
     (voiceId: string, signal: AbortSignal) => {
+      if (status?.speechReady !== true) {
+        return Promise.reject(new Error('Voice playback is not available right now.'));
+      }
       stopReadAloudRef.current();
       return handleVoiceSynthesize('Hi, I’m Briand — ready whenever you want to talk.', voiceId, signal);
     },
-    [handleVoiceSynthesize],
+    [handleVoiceSynthesize, status?.speechReady],
   );
 
   const resetVoice = useCallback(() => {

@@ -250,24 +250,40 @@ class BrowserBackgroundClient {
                 delegateDid: api.delegateDid,
               };
             };
+            const connectOrRefresh = async () => {
+              if (confidentialTransport.isSessionOpen(owner)) {
+                const knownModules = confidentialTransport.getAuthorizedModules();
+                if (
+                  !forceSync &&
+                  !authorizedMissing &&
+                  requested.every(m => existingModules.includes(m) || knownModules.includes(m))
+                ) {
+                  return { ready: true, modules: knownModules.length > 0 ? [...knownModules] : [...existingModules] };
+                }
+                try {
+                  return await confidentialTransport.refreshSessionGrants(owner, getCredentialsToSeal);
+                } catch (refreshErr) {
+                  if (confidentialTransport.isSessionOpen(owner)) throw refreshErr;
+                }
+              }
+              return confidentialTransport.ensureSession(owner, getCredentialsToSeal, { forceNew: false });
+            };
             let connected;
             try {
-              connected = await confidentialTransport.ensureSession(owner, getCredentialsToSeal, {
-                forceNew: forceSync,
-              });
+              connected = await connectOrRefresh();
             } catch (err) {
               if ((err as { status?: number })?.status !== 401) throw err;
               clearInferenceSessionToken();
               retrySignInNow();
               await ensureInferenceSession(enbox);
               assertActive();
-              connected = await confidentialTransport.ensureSession(owner, getCredentialsToSeal, {
-                forceNew: forceSync,
-              });
+              connected = await connectOrRefresh();
             }
             assertActive();
-            const activeModules =
-              connected.modules.length > 0 ? connected.modules : [...new Set([...existingModules, ...requested])];
+            const activeModules = connected.modules ?? [];
+            if (requested.some(module => !activeModules.includes(module))) {
+              throw new Error('Some requested permissions weren’t approved in your wallet.');
+            }
             this.checkedAt = Date.now();
             this.publish({ owner, phase: 'ready', modules: activeModules });
             return;

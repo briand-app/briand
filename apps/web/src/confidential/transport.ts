@@ -2,6 +2,7 @@ import { fromBase64Url, sha256Hex, toBase64Url } from '@briand/shared/capability
 import {
   assertConfidentialUrlAllowed,
   getConfidentialApiOrigin,
+  getExpectedReleaseChannel,
   isConfidentialMode,
   isPrivateRelayHttpPath,
 } from './config';
@@ -360,6 +361,62 @@ function bytesFromBase64(b64: string): Uint8Array {
   return bytes;
 }
 
+const RPC_CHUNK_PLAINTEXT_BYTES = 256 * 1024;
+const MAX_RPC_REASSEMBLED_BYTES = 8 * 1024 * 1024;
+const DEVICE_JOIN_PROOF_DOMAIN = 'briand-device-join-v1';
+const utf8Encoder = new TextEncoder();
+
+function generateTabId(): string {
+  const bytes = crypto.getRandomValues(new Uint8Array(6));
+  let hex = '';
+  for (const b of bytes) hex += b.toString(16).padStart(2, '0');
+  return hex;
+}
+
+/**
+ * Matches `@briand/shared/confidential-channel`'s `computeDeviceJoinKUserProof` byte-for-byte (#293).
+ */
+async function computeDeviceJoinKUserProof(
+  kUserBytes: Uint8Array,
+  input: { sessionId: string; deviceId: string; challengeB: string; pkB: string; pkW: string; delegateDid: string },
+): Promise<string> {
+  if (!(kUserBytes instanceof Uint8Array) || kUserBytes.byteLength !== 32) {
+    throw new Error('K_user must be exactly 32 bytes.');
+  }
+  const key = await crypto.subtle.importKey(
+    'raw',
+    kUserBytes as BufferSource,
+    { name: 'HMAC', hash: 'SHA-256' },
+    false,
+    ['sign'],
+  );
+  const msg = utf8Encoder.encode(
+    `${DEVICE_JOIN_PROOF_DOMAIN}\0${JSON.stringify([input.sessionId, input.deviceId, input.challengeB, input.pkB, input.pkW, input.delegateDid])}`,
+  );
+  const mac = new Uint8Array(await crypto.subtle.sign('HMAC', key, msg as BufferSource));
+  return toBase64Url(mac);
+}
+
+function splitStringByUtf8Bytes(input: string, maxBytes: number): string[] {
+  const chunks: string[] = [];
+  let start = 0;
+  let bytes = 0;
+  for (let i = 0; i < input.length; ) {
+    const code = input.codePointAt(i)!;
+    const charLen = code > 0xffff ? 2 : 1;
+    const charBytes = code <= 0x7f ? 1 : code <= 0x7ff ? 2 : code <= 0xffff ? 3 : 4;
+    if (bytes > 0 && bytes + charBytes > maxBytes) {
+      chunks.push(input.slice(start, i));
+      start = i;
+      bytes = 0;
+    }
+    bytes += charBytes;
+    i += charLen;
+  }
+  if (start < input.length) chunks.push(input.slice(start));
+  return chunks;
+}
+
 function toBase64(bytes: Uint8Array): string {
   let binary = '';
   for (let i = 0; i < bytes.byteLength; i++) binary += String.fromCharCode(bytes[i]!);
@@ -375,16 +432,32 @@ export class ConfidentialTransport {
   private owner?: string;
   private sessionId?: string;
   private deviceId = getOrCreateDeviceId();
+  private readonly tabId = generateTabId();
+  private connectionId = '';
   private ws?: WebSocketLike;
   private stopPing?: () => void;
   private cleanupPageHide?: () => void;
   private channel?: ConfidentialChannel;
+  private verifiedBinding?: ConfidentialChannelBinding;
+  private verifiedPkW?: string;
+  private authorizedModules: string[] = [];
+  private pausedCheckpoints: Array<Record<string, unknown>> = [];
   private connecting?: { owner: string; promise: Promise<ConfidentialSessionInitResult> };
   private pendingRpcs = new Map<
     string,
     {
       resolve: (res: EncryptedRpcResponse) => void;
       reject: (err: Error) => void;
+      timer: ReturnType<typeof setTimeout>;
+    }
+  >();
+  private responseChunks = new Map<
+    string,
+    {
+      totalChunks: number;
+      parts: Array<string | undefined>;
+      receivedCount: number;
+      totalBytes: number;
       timer: ReturnType<typeof setTimeout>;
     }
   >();
@@ -396,6 +469,7 @@ export class ConfidentialTransport {
   };
   private eventListeners = new Set<(event: { topic: string; detail?: unknown }) => void>();
   private closeListeners = new Set<(owner?: string) => void>();
+  private pausedCheckpointListeners = new Set<(items: Array<Record<string, unknown>>) => void>();
   private authHeadersProvider: () => Record<string, string>;
   private readonly fetchImpl: typeof fetch;
   private readonly wsFactory: (url: string, protocols?: string | string[]) => WebSocketLike;
@@ -427,6 +501,25 @@ export class ConfidentialTransport {
 
   getActiveSessionId(): string | undefined {
     return this.sessionId;
+  }
+
+  getAuthorizedModules(): readonly string[] {
+    return [...this.authorizedModules];
+  }
+
+  getTabId(): string {
+    return this.tabId;
+  }
+
+  getPausedCheckpoints(): readonly Record<string, unknown>[] {
+    return [...this.pausedCheckpoints];
+  }
+
+  subscribePausedCheckpoints(listener: (items: Array<Record<string, unknown>>) => void): () => void {
+    this.pausedCheckpointListeners.add(listener);
+    return () => {
+      this.pausedCheckpointListeners.delete(listener);
+    };
   }
 
   subscribeEvents(listener: (event: { topic: string; detail?: unknown }) => void): () => void {
@@ -477,8 +570,9 @@ export class ConfidentialTransport {
     return task;
   }
 
-  private activeDeviceId(): string {
-    return readJwtOpaqueClaim(extractBearerJwt(this.authHeadersProvider()), 'deviceId') ?? this.deviceId;
+  private activeConnectionId(): string {
+    const baseDeviceId = readJwtOpaqueClaim(extractBearerJwt(this.authHeadersProvider()), 'deviceId') ?? this.deviceId;
+    return `${baseDeviceId}_${this.tabId}`;
   }
 
   private relayUrl(relayPath: string): string {
@@ -542,7 +636,7 @@ export class ConfidentialTransport {
   ): Promise<ConfidentialSessionInitResult> {
     if (!ownerDid) throw new Error('Connect your wallet first.');
     if (!options?.forceNew && this.isSessionOpen(ownerDid)) {
-      return { ready: true, modules: [] };
+      return { ready: true, modules: [...this.authorizedModules] };
     }
     if (this.connecting?.owner === ownerDid && !options?.forceNew) {
       return this.connecting.promise;
@@ -561,6 +655,78 @@ export class ConfidentialTransport {
       return await promise;
     } finally {
       if (this.connecting?.promise === promise) this.connecting = undefined;
+    }
+  }
+
+  /**
+   * Refreshes delegated DWN grants on the EXISTING open verified channel without tearing down
+   * or reallocating the live TDX VM.
+   */
+  async refreshSessionGrants(
+    ownerDid: string,
+    getCredentialsToSeal: () => Promise<{
+      delegatedDwnSession: Record<string, unknown>;
+      userKey: WorkspaceUserKeyRecord;
+      grantGeneration: number;
+      delegateDid?: string;
+    }>,
+  ): Promise<ConfidentialSessionInitResult> {
+    if (!this.isSessionOpen(ownerDid) || !this.verifiedBinding || !this.verifiedPkW) {
+      throw new Error('Private workspace channel is not connected.');
+    }
+    const creds = await getCredentialsToSeal();
+    const rawScopeProtocols = (creds.delegatedDwnSession as { scopeProtocols?: unknown })?.scopeProtocols;
+    const allowedProtocols =
+      Array.isArray(rawScopeProtocols) &&
+      rawScopeProtocols.length > 0 &&
+      rawScopeProtocols.every((p): p is string => typeof p === 'string')
+        ? rawScopeProtocols
+        : [];
+    const sealed = await sealWorkerCredentials(this.verifiedBinding, this.verifiedPkW, {
+      ownerDid,
+      grantGeneration: creds.grantGeneration,
+      delegatedDwnSession: creds.delegatedDwnSession,
+      userKey: creds.userKey,
+      allowedProtocols,
+      keyLockerOptOut: readStoredKeyLockerOptOut(ownerDid),
+    });
+    const reply = await this.sendChannelRpc<ConfidentialSessionInitResult>(
+      'session.refresh_grants',
+      { envelope: sealed },
+      60_000,
+    );
+    if (Array.isArray(reply.modules)) {
+      this.authorizedModules = [...reply.modules];
+    }
+    if (Array.isArray(reply.standardSharedModules)) {
+      setKnownStandardGrantedModules(reply.standardSharedModules);
+    }
+    if (typeof reply.keyLockerOptOut === 'boolean') {
+      writeStoredKeyLockerOptOut(ownerDid, reply.keyLockerOptOut);
+    }
+    return reply;
+  }
+
+  private async fetchPendingCheckpoints(ownerDid: string): Promise<Array<Record<string, unknown>>> {
+    try {
+      const response = await this.relayFetch('/v1/queue/jobs?hasCheckpoint=1', {}, ownerDid);
+      if (!response.ok) return [];
+      const body = (await response.json().catch(() => ({}))) as { jobs?: unknown };
+      if (!Array.isArray(body.jobs)) return [];
+      const items: Array<Record<string, unknown>> = [];
+      for (const entry of body.jobs) {
+        if (!entry || typeof entry !== 'object') continue;
+        const job = entry as { jobId?: unknown; checkpoint_ct?: unknown; checkpointSeq?: unknown };
+        if (!job.checkpoint_ct || typeof job.checkpoint_ct !== 'object') continue;
+        items.push({
+          ...(typeof job.jobId === 'string' ? { jobId: job.jobId } : {}),
+          ...(typeof job.checkpointSeq === 'number' ? { checkpointSeq: job.checkpointSeq } : {}),
+          checkpoint_ct: job.checkpoint_ct,
+        });
+      }
+      return items;
+    } catch {
+      return [];
     }
   }
 
@@ -694,7 +860,9 @@ export class ConfidentialTransport {
         assertConfidentialUrlAllowed(wsUrl.replace(/^ws/i, 'http'), 'GET');
 
         const jwt = extractBearerJwt(this.authHeadersProvider());
-        const wsProtocols = jwt ? ['briand-v1', `briand-auth.${jwt}`] : undefined;
+        const wsProtocols = jwt
+          ? ['briand-v1', `briand-auth.${jwt}`, `briand-tab.${this.tabId}`]
+          : ['briand-v1', `briand-tab.${this.tabId}`];
         const attemptWs = this.wsFactory(wsUrl, wsProtocols);
         activeWs = attemptWs;
 
@@ -706,8 +874,8 @@ export class ConfidentialTransport {
 
           const attemptBrowserKeys = await generateX25519RawKeyPair();
           const attemptChallengeB = toBase64Url(crypto.getRandomValues(new Uint8Array(32)));
-          const deviceId = this.activeDeviceId();
-          this.deviceId = deviceId;
+          const connectionId = this.activeConnectionId();
+          this.connectionId = connectionId;
 
           // Aligned verbatim with `private-api/src/contracts.ts` `BrowserToRelayMessage` (strict unknown-key rejection).
           // Send browser_hello strictly ONCE per WebSocket connection.
@@ -715,7 +883,7 @@ export class ConfidentialTransport {
             type: 'browser_hello',
             v: CONFIDENTIAL_CHANNEL_VERSION,
             sessionId: session.sessionId,
-            deviceId,
+            deviceId: connectionId,
             challengeB: attemptChallengeB,
             pkB: attemptBrowserKeys.publicKeyBase64Url,
             clientTimeMs: Date.now(),
@@ -799,6 +967,8 @@ export class ConfidentialTransport {
         pkB: browserKeys.publicKeyBase64Url,
         sessionId,
         expectedRole: 'worker',
+        expectedChannel: getExpectedReleaseChannel(),
+        requireCcel: true,
       });
       if (!verified.ok) {
         stopAttemptPing();
@@ -820,6 +990,8 @@ export class ConfidentialTransport {
       this.ws = ws;
       this.stopPing = stopAttemptPing;
       this.channel = channel;
+      this.verifiedBinding = binding;
+      this.verifiedPkW = verified.binding.pkW;
       this.sendChain = Promise.resolve();
       activeWs = undefined;
       activeStopPing = undefined;
@@ -829,7 +1001,7 @@ export class ConfidentialTransport {
         type: 'ciphertext_frame';
         frame: ConfidentialChannelFrame;
       }>(ws, msg => msg?.type === 'ciphertext_frame' && msg?.frame, HANDSHAKE_TIMEOUT_MS);
-      await this.sealAndSend(ws, channel, sessionId, this.deviceId, 'confirm', {
+      await this.sealAndSend(ws, channel, sessionId, this.connectionId, 'confirm', {
         confirmTag: await channel.confirmTag(),
       });
       const peerConfirmMsg = await peerConfirmPromise;
@@ -852,6 +1024,9 @@ export class ConfidentialTransport {
 
       this.attachChannelListener(ws, channel, ownerDid);
 
+      // Fetch pending encrypted write checkpoints before sealing credentials so worker can reconcile on reconnect.
+      const pendingCheckpoints = await this.fetchPendingCheckpoints(ownerDid);
+
       // Silently HPKE-seal delegated DWN session + singleton K_user directly to verified PK_W.
       const creds = await getCredentialsToSeal();
       const rawScopeProtocols = (creds.delegatedDwnSession as { scopeProtocols?: unknown })?.scopeProtocols;
@@ -868,14 +1043,21 @@ export class ConfidentialTransport {
         userKey: creds.userKey,
         keyLockerOptOut: readStoredKeyLockerOptOut(ownerDid),
         ...(allowedProtocols ? { allowedProtocols } : {}),
+        ...(pendingCheckpoints.length > 0 ? { pendingCheckpoints } : {}),
       });
 
       try {
         const initReply = await this.sendChannelRpc<ConfidentialSessionInitResult>(
           'session.seal',
-          { envelope: sealed },
+          {
+            envelope: sealed,
+            ...(pendingCheckpoints.length > 0 ? { pendingCheckpoints } : {}),
+          },
           60_000,
         );
+        if (Array.isArray(initReply.modules)) {
+          this.authorizedModules = [...initReply.modules];
+        }
         if (Array.isArray(initReply.standardSharedModules)) {
           setKnownStandardGrantedModules(initReply.standardSharedModules);
         }
@@ -894,18 +1076,35 @@ export class ConfidentialTransport {
           (creds.delegatedDwnSession as { delegatePortableDid?: { uri?: string } })?.delegatePortableDid?.uri;
         if (delegateDid) {
           try {
+            const rawKUser = fromBase64Url(creds.userKey.kUser);
+            let kUserProof: string;
+            try {
+              kUserProof = await computeDeviceJoinKUserProof(rawKUser, {
+                sessionId,
+                deviceId: this.connectionId,
+                challengeB,
+                pkB: binding.pkB,
+                pkW: binding.pkW,
+                delegateDid,
+              });
+            } finally {
+              rawKUser.fill(0);
+            }
             const joinReply = await this.sendDeviceJoin(ws, channel, sessionId, {
-              deviceId: this.deviceId,
+              deviceId: this.connectionId,
               ownerDid,
               delegateDid,
+              keyId: creds.userKey.keyId,
+              kUserProof,
               delegatedDwnSession: creds.delegatedDwnSession,
               allowedProtocols: allowedProtocols ?? [],
               peerTimeSeconds: Math.floor(Date.now() / 1000),
             });
-            return {
-              ready: true,
-              modules: Array.isArray(joinReply.modules) ? (joinReply.modules as string[]) : (allowedProtocols ?? []),
-            };
+            const joinedModules = Array.isArray(joinReply.modules)
+              ? (joinReply.modules as string[])
+              : (allowedProtocols ?? []);
+            this.authorizedModules = [...joinedModules];
+            return { ready: true, modules: [...joinedModules] };
           } catch {
             // Fall through to transparent single fresh warm-VM retry below.
           }
@@ -989,6 +1188,70 @@ export class ConfidentialTransport {
               clearTimeout(pending.timer);
               pending.resolve(response);
             }
+          } else if (opened.type === 'rpc.response.chunk') {
+            const chunk = opened.payload as {
+              requestId?: unknown;
+              chunkIndex?: unknown;
+              totalChunks?: unknown;
+              data?: unknown;
+            };
+            const reqId = typeof chunk.requestId === 'string' ? chunk.requestId : '';
+            const idx = chunk.chunkIndex;
+            const total = chunk.totalChunks;
+            const data = chunk.data;
+            if (
+              !reqId ||
+              typeof data !== 'string' ||
+              typeof total !== 'number' ||
+              !Number.isInteger(total) ||
+              total < 1 ||
+              typeof idx !== 'number' ||
+              !Number.isInteger(idx) ||
+              idx < 0 ||
+              idx >= total
+            ) {
+              return;
+            }
+            let entry = this.responseChunks.get(reqId);
+            if (!entry) {
+              const timer = setTimeout(() => {
+                this.responseChunks.delete(reqId);
+              }, RPC_TIMEOUT_MS);
+              entry = {
+                totalChunks: total,
+                parts: new Array<string | undefined>(total),
+                receivedCount: 0,
+                totalBytes: 0,
+                timer,
+              };
+              this.responseChunks.set(reqId, entry);
+            }
+            if (entry.totalChunks !== total || entry.parts[idx] !== undefined) return;
+            entry.totalBytes += utf8Encoder.encode(data).byteLength;
+            if (entry.totalBytes > MAX_RPC_REASSEMBLED_BYTES) {
+              clearTimeout(entry.timer);
+              this.responseChunks.delete(reqId);
+              const pending = this.pendingRpcs.get(reqId);
+              if (pending) {
+                this.pendingRpcs.delete(reqId);
+                clearTimeout(pending.timer);
+                pending.reject(new Error('Encrypted response exceeded maximum allowed size (8 MiB).'));
+              }
+              return;
+            }
+            entry.parts[idx] = data;
+            entry.receivedCount += 1;
+            if (entry.receivedCount === entry.totalChunks) {
+              clearTimeout(entry.timer);
+              this.responseChunks.delete(reqId);
+              const response = JSON.parse(entry.parts.join('')) as EncryptedRpcResponse;
+              const pending = this.pendingRpcs.get(reqId);
+              if (pending) {
+                this.pendingRpcs.delete(reqId);
+                clearTimeout(pending.timer);
+                pending.resolve(response);
+              }
+            }
           } else if (opened.type === 'session.ready') {
             const requestId = String(opened.payload.requestId ?? '');
             const pending = this.pendingRpcs.get(requestId);
@@ -996,6 +1259,22 @@ export class ConfidentialTransport {
               this.pendingRpcs.delete(requestId);
               clearTimeout(pending.timer);
               pending.resolve({ requestId, status: 200, body: opened.payload });
+            }
+          } else if (opened.type === 'checkpoint_reconciled') {
+            const outcomes = Array.isArray(opened.payload.outcomes)
+              ? (opened.payload.outcomes as Array<Record<string, unknown>>)
+              : [];
+            const paused = outcomes.filter(item => {
+              const status =
+                typeof item.status === 'string' ? item.status : typeof item.outcome === 'string' ? item.outcome : '';
+              return status.startsWith('paused_');
+            });
+            if (paused.length > 0) {
+              this.pausedCheckpoints = paused;
+              for (const listener of this.pausedCheckpointListeners) listener([...paused]);
+            }
+            for (const listener of this.eventListeners) {
+              listener({ topic: 'checkpoints', detail: opened.payload });
             }
           } else if (opened.type === 'join_accepted' || opened.type === 'join_rejected') {
             const reqId = typeof opened.payload.requestId === 'string' ? opened.payload.requestId : undefined;
@@ -1056,7 +1335,7 @@ export class ConfidentialTransport {
               type: 'close_tab',
               v: CONFIDENTIAL_CHANNEL_VERSION,
               sessionId: this.sessionId,
-              deviceId: this.deviceId,
+              deviceId: this.connectionId || this.deviceId,
             }),
           );
         } catch {
@@ -1087,7 +1366,7 @@ export class ConfidentialTransport {
         reject(new Error('Timed out waiting for workspace device join approval.'));
       }, timeoutMs);
       this.pendingJoin = { requestId, resolve, reject, timer };
-      void this.sealAndSend(ws, channel, sessionId, this.deviceId, 'device_join', {
+      void this.sealAndSend(ws, channel, sessionId, this.connectionId || this.deviceId, 'device_join', {
         ...payload,
         requestId,
       }).catch(err => {
@@ -1137,13 +1416,14 @@ export class ConfidentialTransport {
           resolve(res.body as T);
         },
       });
-      void this.sealAndSend(ws, channel, activeSessionId, this.deviceId, frameType, { ...payload, requestId }).catch(
-        err => {
-          if (!this.pendingRpcs.delete(requestId)) return;
-          clearTimeout(timer);
-          reject(err instanceof Error ? err : new Error(String(err)));
-        },
-      );
+      void this.sealAndSend(ws, channel, activeSessionId, this.connectionId || this.deviceId, frameType, {
+        ...payload,
+        requestId,
+      }).catch(err => {
+        if (!this.pendingRpcs.delete(requestId)) return;
+        clearTimeout(timer);
+        reject(err instanceof Error ? err : new Error(String(err)));
+      });
     });
   }
 
@@ -1207,7 +1487,13 @@ export class ConfidentialTransport {
       headers,
       ...(bodyPayload !== undefined ? { body: bodyPayload, bodyEncoding } : {}),
     };
+    const serializedRpc = JSON.stringify(rpcPayload);
+    const rpcByteLength = utf8Encoder.encode(serializedRpc).byteLength;
+    if (rpcByteLength > MAX_RPC_REASSEMBLED_BYTES) {
+      throw new Error('Encrypted request exceeded maximum allowed size (8 MiB).');
+    }
 
+    const activeConnectionId = this.connectionId || this.deviceId;
     const rpcResponse = await new Promise<EncryptedRpcResponse>((resolve, reject) => {
       const timer = setTimeout(() => {
         this.pendingRpcs.delete(requestId);
@@ -1230,12 +1516,28 @@ export class ConfidentialTransport {
           reject(err);
         },
       });
-      void this.sealAndSend(ws, channel, activeSessionId, this.deviceId, 'rpc.request', rpcPayload).catch(err => {
+      const onSendError = (err: unknown) => {
         if (!this.pendingRpcs.delete(requestId)) return;
         clearTimeout(timer);
         init.signal?.removeEventListener('abort', onAbort);
         reject(err instanceof Error ? err : new Error(String(err)));
-      });
+      };
+      if (rpcByteLength > RPC_CHUNK_PLAINTEXT_BYTES) {
+        const chunks = splitStringByUtf8Bytes(serializedRpc, RPC_CHUNK_PLAINTEXT_BYTES);
+        const totalChunks = chunks.length;
+        for (let chunkIndex = 0; chunkIndex < totalChunks; chunkIndex += 1) {
+          void this.sealAndSend(ws, channel, activeSessionId, activeConnectionId, 'rpc.request.chunk', {
+            requestId,
+            chunkIndex,
+            totalChunks,
+            data: chunks[chunkIndex]!,
+          }).catch(onSendError);
+        }
+      } else {
+        void this.sealAndSend(ws, channel, activeSessionId, activeConnectionId, 'rpc.request', rpcPayload).catch(
+          onSendError,
+        );
+      }
     });
 
     const responseHeaders = new Headers(rpcResponse.headers ?? {});
@@ -1439,7 +1741,7 @@ export class ConfidentialTransport {
               type: 'close_tab',
               v: CONFIDENTIAL_CHANNEL_VERSION,
               sessionId: this.sessionId,
-              deviceId: this.deviceId,
+              deviceId: this.connectionId || this.deviceId,
             }),
           );
         }
@@ -1467,8 +1769,15 @@ export class ConfidentialTransport {
     this.ws = undefined;
     this.channel = undefined;
     this.sessionId = undefined;
+    this.verifiedBinding = undefined;
+    this.verifiedPkW = undefined;
+    this.authorizedModules = [];
     this.sendChain = Promise.resolve();
     stopPing?.();
+    for (const [id, chunk] of this.responseChunks) {
+      clearTimeout(chunk.timer);
+      this.responseChunks.delete(id);
+    }
     if (this.pendingJoin) {
       clearTimeout(this.pendingJoin.timer);
       this.pendingJoin.reject(new Error('Private workspace channel closed.'));
