@@ -55,7 +55,7 @@ export interface ConfidentialTransportDeps {
 }
 
 const WS_OPEN = 1;
-const HANDSHAKE_TIMEOUT_MS = 45_000;
+const HANDSHAKE_TIMEOUT_MS = 150_000;
 const RPC_TIMEOUT_MS = 180_000;
 const KEY_LOCKER_STORAGE_PREFIX = 'briand:private:key-locker-opt-out:v1:';
 const OPAQUE_ID_PATTERN = /^[a-zA-Z0-9_-]{8,96}$/;
@@ -361,19 +361,46 @@ export class ConfidentialTransport {
       const deviceId = this.activeDeviceId();
       this.deviceId = deviceId;
       // Aligned verbatim with `private-api/src/contracts.ts` `BrowserToRelayMessage` (strict unknown-key rejection).
-      ws.send(
-        JSON.stringify({
-          type: 'browser_hello',
-          v: CONFIDENTIAL_CHANNEL_VERSION,
-          sessionId,
-          deviceId,
-          challengeB,
-          pkB: browserKeys.publicKeyBase64Url,
-          clientTimeMs: Date.now(),
-        }),
-      );
+      const helloPayload = JSON.stringify({
+        type: 'browser_hello',
+        v: CONFIDENTIAL_CHANNEL_VERSION,
+        sessionId,
+        deviceId,
+        challengeB,
+        pkB: browserKeys.publicKeyBase64Url,
+        clientTimeMs: Date.now(),
+      });
 
-      const evidenceMsg = await evidencePromise;
+      let resentHello = false;
+      const onSessionState = (event: MessageEvent) => {
+        if (resentHello) return;
+        let parsed: { type?: string; workerConnected?: boolean };
+        try {
+          parsed = JSON.parse(String(event.data)) as { type?: string; workerConnected?: boolean };
+        } catch {
+          return;
+        }
+        if (parsed?.type === 'session_state' && parsed.workerConnected === true && ws.readyState === WS_OPEN) {
+          resentHello = true;
+          try {
+            ws.send(helloPayload);
+          } catch {
+            /* close listener handles dropped socket */
+          }
+        }
+      };
+
+      ws.addEventListener('message', onSessionState);
+      let evidenceMsg: {
+        type: 'worker_attestation';
+        evidence?: AttestationEvidenceBundle;
+      } & Partial<AttestationEvidenceBundle>;
+      try {
+        ws.send(helloPayload);
+        evidenceMsg = await evidencePromise;
+      } finally {
+        ws.removeEventListener('message', onSessionState);
+      }
       const evidencePayload = (evidenceMsg.evidence ?? evidenceMsg) as AttestationEvidenceBundle;
       const verified = await verifyWorkerAttestation({
         evidence: evidencePayload,
