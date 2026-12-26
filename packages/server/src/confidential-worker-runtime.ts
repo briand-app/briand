@@ -658,52 +658,58 @@ export class ConfidentialWorkerRuntime {
       return;
     }
 
-    const { evidence, quoteHash } = await buildAttestationEvidenceBundle({
-      quoteProvider: this.options.quoteProvider,
-      manifest: this.options.manifest,
-      challengeB: msg.challengeB,
-      pkB: msg.pkB,
-      pkW: this.workerKeys.publicKeyBase64Url,
-      sessionId: this.sessionId,
-      role: 'worker',
-      guestTimeSeconds,
-      gcpPzid: this.options.gcpPzid,
-    });
+    try {
+      const { evidence, quoteHash } = await buildAttestationEvidenceBundle({
+        quoteProvider: this.options.quoteProvider,
+        manifest: this.options.manifest,
+        challengeB: msg.challengeB,
+        pkB: msg.pkB,
+        pkW: this.workerKeys.publicKeyBase64Url,
+        sessionId: this.sessionId,
+        role: 'worker',
+        guestTimeSeconds,
+        gcpPzid: this.options.gcpPzid,
+      });
 
-    const binding: ConfidentialChannelBinding = {
-      version: CONFIDENTIAL_CHANNEL_VERSION,
-      sessionId: this.sessionId,
-      quoteHash,
-      challengeB: msg.challengeB,
-      pkB: msg.pkB,
-      pkW: this.workerKeys.publicKeyBase64Url,
-      role: 'worker',
-      peerRole: 'browser',
-    };
-    const channel = await createConfidentialChannel({
-      binding,
-      localPrivateKey: this.workerKeys.privateKey,
-      isInitiator: false,
-    });
-    this.devices.set(msg.deviceId, {
-      deviceId: msg.deviceId,
-      isInitial: msg.type === 'browser_hello' && !this.ownerDid,
-      binding,
-      channel,
-      verifiedOwner: false,
-      zeroized: false,
-    });
-    // Exact strict envelope matching `private-api/src/contracts.ts` (zero unknown keys!).
-    this.relayClient?.send({
-      type: 'worker_attestation',
-      v: CONFIDENTIAL_CHANNEL_VERSION,
-      sessionId: this.sessionId,
-      deviceId: msg.deviceId,
-      pkW: this.workerKeys.publicKeyBase64Url,
-      quoteHash,
-      evidence,
-    });
-    this.audit('handshake_ok');
+      const binding: ConfidentialChannelBinding = {
+        version: CONFIDENTIAL_CHANNEL_VERSION,
+        sessionId: this.sessionId,
+        quoteHash,
+        challengeB: msg.challengeB,
+        pkB: msg.pkB,
+        pkW: this.workerKeys.publicKeyBase64Url,
+        role: 'worker',
+        peerRole: 'browser',
+      };
+      const channel = await createConfidentialChannel({
+        binding,
+        localPrivateKey: this.workerKeys.privateKey,
+        isInitiator: false,
+      });
+      this.devices.set(msg.deviceId, {
+        deviceId: msg.deviceId,
+        isInitial: msg.type === 'browser_hello' && !this.ownerDid,
+        binding,
+        channel,
+        verifiedOwner: false,
+        zeroized: false,
+      });
+      // Exact strict envelope matching `private-api/src/contracts.ts` (zero unknown keys!).
+      this.relayClient?.send({
+        type: 'worker_attestation',
+        v: CONFIDENTIAL_CHANNEL_VERSION,
+        sessionId: this.sessionId,
+        deviceId: msg.deviceId,
+        pkW: this.workerKeys.publicKeyBase64Url,
+        quoteHash,
+        evidence,
+      });
+      this.audit('handshake_ok');
+    } catch (err) {
+      const rawCode = (err as { code?: unknown } | undefined)?.code;
+      const code = typeof rawCode === 'string' && /^[A-Z0-9_]{1,48}$/.test(rawCode) ? rawCode : 'HANDSHAKE_FAILED';
+      this.audit('handshake_failed', { code });
+    }
   }
 
   private async handleChannelFrame(
