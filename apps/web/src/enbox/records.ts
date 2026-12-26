@@ -1,7 +1,8 @@
 import type { Enbox } from '@enbox/browser';
-import { BriandProtocol, type JsonData, type RecordType } from '@briand/shared/briand-protocol';
+import type { BriandProtocol, JsonData, RecordType } from '@briand/shared/briand-protocol';
 import { updateRemoteRecord } from '@briand/shared/remote-records';
 import { withBrowserLock } from '../browser-lock';
+import { getActiveBriandProtocol } from '../confidential/vault';
 import { mapWithConcurrency } from '../dwn-client-pacing';
 import type { BrowserDataClient } from './client';
 import { setPendingRecord } from './session';
@@ -123,7 +124,8 @@ export async function flushPendingRecords(client: BrowserDataClient, owner: stri
   const pending = (await client.readLocalState<PendingRecord[]>(owner, 'pending-records')) || [];
   if (!pending.length) return { remaining: 0 };
   await api.agent.sync.sync('push', { did: owner });
-  const typed = api.using(BriandProtocol);
+  const activeProtocol = getActiveBriandProtocol();
+  const typed = api.using(activeProtocol);
   const confirmed = new Map<string, string | undefined>();
   for (const item of pending) {
     const local = await typed.records.read(item.type, item.id);
@@ -162,7 +164,13 @@ export async function listCoreRecords<T extends JsonData = JsonData>(
     let remoteError: unknown;
     let localQuerySucceeded = false;
     try {
-      for (const item of await client.decodedCache.queryPaginatedRecords<T>(api, BriandProtocol, type, owner, true)) {
+      for (const item of await client.decodedCache.queryPaginatedRecords<T>(
+        api,
+        getActiveBriandProtocol(),
+        type,
+        owner,
+        true,
+      )) {
         records.set(item.id, { ...item.value, id: item.id });
         versions.set(item.id, { timestamp: item.timestamp, dataCid: item.dataCid });
       }
@@ -171,7 +179,7 @@ export async function listCoreRecords<T extends JsonData = JsonData>(
       try {
         for (const item of await client.decodedCache.queryPaginatedRecords<T>(
           api,
-          BriandProtocol,
+          getActiveBriandProtocol(),
           type,
           owner,
           false,
@@ -185,7 +193,7 @@ export async function listCoreRecords<T extends JsonData = JsonData>(
     }
     const confirmed = new Map<string, string | undefined>();
     for (const item of pending) {
-      const local = await api.using(BriandProtocol).records.read(type, item.id);
+      const local = await api.using(getActiveBriandProtocol()).records.read(type, item.id);
       if (!local) continue;
       const remote = versions.get(item.id);
       if (
@@ -218,8 +226,9 @@ export async function updateCoreRecord<T>(
   expectedOwner?: string,
 ): Promise<T> {
   const api = await client.access(expectedOwner);
+  const activeProtocol = getActiveBriandProtocol();
   const record = await api
-    .using(BriandProtocol)
+    .using(activeProtocol)
     .records.read(type, { from: api.connectedDid, filter: { recordId: id } });
   if (!record) throw new BrowserDataError('Record not found in your data store.', 404);
   await updateRemoteRecord(
@@ -228,7 +237,7 @@ export async function updateCoreRecord<T>(
     new Blob([JSON.stringify({ ...(await record.value()), ...changes })], { type: 'application/json' }),
   );
   const confirmed = await api
-    .using(BriandProtocol)
+    .using(activeProtocol)
     .records.read(type, { from: api.connectedDid, filter: { recordId: id } });
   if (!confirmed) throw new BrowserDataError('The remote update is not confirmed yet. Reload before retrying.');
   const result = flatten<JsonData & { id: string }>({ id: confirmed.id, data: await confirmed.value() });
@@ -261,16 +270,17 @@ export async function removeCoreRecordWithApi(
   };
   const erase = async () => {
     await guard();
+    const activeProtocol = getActiveBriandProtocol();
     let deleteError: unknown;
     try {
-      await api.using(BriandProtocol).records.delete(type, { from: owner, recordId: id });
+      await api.using(activeProtocol).records.delete(type, { from: owner, recordId: id });
     } catch (err) {
       if (!isNotFoundError(err)) throw err;
       deleteError = err;
     }
     let remaining: unknown;
     try {
-      remaining = await api.using(BriandProtocol).records.read(type, { from: owner, filter: { recordId: id } });
+      remaining = await api.using(activeProtocol).records.read(type, { from: owner, filter: { recordId: id } });
     } catch (readErr) {
       throw deleteError ?? readErr;
     }
@@ -281,8 +291,8 @@ export async function removeCoreRecordWithApi(
     // A pending local write must not reappear in list() after its remote
     // deletion, or remain forever in the synchronization journal.
     await guard();
-    const local = await api.using(BriandProtocol).records.read(type, id);
-    if (local) await api.using(BriandProtocol).records.delete(type, { recordId: id });
+    const local = await api.using(activeProtocol).records.read(type, id);
+    if (local) await api.using(activeProtocol).records.delete(type, { recordId: id });
     await setPendingRecord(client, owner, { protocol: 'core', type, id });
     await guard();
     client.changed({ owner, type, id, deleted: true });
@@ -308,10 +318,14 @@ export async function listBriandPathRecords<T extends Record<string, unknown> = 
       data: item.value,
     });
     try {
-      return (await client.decodedCache.queryPaginatedRecords<T>(api, BriandProtocol, path, target, true)).map(toRow);
+      return (
+        await client.decodedCache.queryPaginatedRecords<T>(api, getActiveBriandProtocol(), path, target, true)
+      ).map(toRow);
     } catch {
       return (
-        await client.decodedCache.queryPaginatedRecords<T>(api, BriandProtocol, path, target, false).catch(() => [])
+        await client.decodedCache
+          .queryPaginatedRecords<T>(api, getActiveBriandProtocol(), path, target, false)
+          .catch(() => [])
       ).map(toRow);
     }
   });

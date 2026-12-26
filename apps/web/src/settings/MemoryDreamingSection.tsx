@@ -3,6 +3,7 @@ import { LoaderCircle, Moon } from 'lucide-react';
 import type { BackgroundSchedule } from '@briand/shared/background-jobs';
 import type { MemoryDreamConfig, MemoryDreamMode } from '@briand/shared/memory';
 import { backgroundApi } from '../background-client';
+import { useKeyLockerOptOut } from '../confidential/KeyLockerSettingsSection';
 import { browserData } from '../enbox';
 import { errorText } from '../shared/ui';
 
@@ -25,6 +26,7 @@ export function MemoryDreamingSection({
   const [dreamRunning, setDreamRunning] = useState(false);
   const [dreamNotice, setDreamNotice] = useState('');
   const [dreamError, setDreamError] = useState('');
+  const keyLockerOptOut = useKeyLockerOptOut(ownerDid);
 
   useEffect(() => {
     if (!connected || !ownerDid || needsRenewal || tenantInactive) return;
@@ -98,6 +100,11 @@ export function MemoryDreamingSection({
         </p>
       </div>
       <div className="settings-body">
+        {keyLockerOptOut && (
+          <p className="inline-warning" role="status" data-testid="dream-key-locker-paused">
+            Key Locker storage is turned off. Overnight Memory cleanup pauses while all tabs are closed.
+          </p>
+        )}
         <label className="settings-toggle-row">
           <input
             type="checkbox"

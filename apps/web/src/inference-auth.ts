@@ -1,7 +1,7 @@
 import type { Enbox } from '@enbox/browser';
 import { DwnInterface } from '@enbox/agent';
 import { toBase64Url } from '@briand/shared/capability-contract';
-import { WORKSPACE_PROTOCOL_URI } from '@briand/shared/workspace-protocol';
+import { getActiveBriandProtocolUri } from './confidential/vault';
 import {
   accountGrantDigest,
   inferenceChallengeBytes,
@@ -67,7 +67,7 @@ export async function signInferenceChallenge(enbox: Enbox, value: unknown): Prom
       delegateDid,
       delegate: true,
       messageType: DwnInterface.RecordsWrite,
-      module: WORKSPACE_PROTOCOL_URI,
+      module: getActiveBriandProtocolUri(),
       forceRefresh: true,
     });
   } catch {

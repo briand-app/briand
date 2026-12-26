@@ -2,6 +2,7 @@ import { isRecord } from '@briand/shared/record-schema';
 import { EVENTS_MODULE_URI, TASKS_MODULE_URI } from '../app-ideas';
 import { backgroundApi } from '../background-client';
 import { watchChanges } from '../change-stream';
+import { isConfidentialMode } from '../confidential/config';
 import { mapWithConcurrency } from '../dwn-client-pacing';
 import { browserData, browserProtocols } from '../enbox';
 import type { LibraryRow } from './LibraryViews';
@@ -69,12 +70,13 @@ export async function readCollection(
     do {
       check();
       const query = { path, ...(parentContextId ? { parentContextId } : {}), ...(cursor ? { cursor } : {}) };
-      const page: Page = localId
-        ? await browserProtocols.records(localId, { ...query, limit: 100 })
-        : await backgroundApi<Page>('/records?' + new URLSearchParams({ module, ...query }), {
-            signal,
-            cache: 'no-store',
-          });
+      const page: Page =
+        localId || isConfidentialMode()
+          ? await browserProtocols.records(localId ?? module, { ...query, limit: 100 })
+          : await backgroundApi<Page>('/records?' + new URLSearchParams({ module, ...query }), {
+              signal,
+              cache: 'no-store',
+            });
       check();
       const count = pages.size;
       for (const row of page.records) pages.set(row.id, row);

@@ -4,6 +4,7 @@ import type { RoutineBriefing, RoutineCadence, RoutineDefinition, RoutineKind } 
 import { safeWebSourceUrl } from '@briand/shared/web-sources';
 import { backgroundApi } from '../background-client';
 import { watchChanges } from '../change-stream';
+import { useKeyLockerOptOut } from '../confidential/KeyLockerSettingsSection';
 import { browserData } from '../enbox';
 import { fetchPushConfig, getPushPermissionState, isWebPushSupported, subscribeToWebPush } from '../push-client';
 import { browserTimeZone } from '../shared/browser-utils';
@@ -66,6 +67,7 @@ export function RoutinesPanel({
   const [pushCount, setPushCount] = useState(0);
   const [pushBusy, setPushBusy] = useState(false);
   const [pushNotice, setPushNotice] = useState('');
+  const keyLockerOptOut = useKeyLockerOptOut(ownerDid);
 
   const isCurrentOwner = () => Boolean(ownerDid && browserData.getSnapshot().did === ownerDid);
 
@@ -183,6 +185,12 @@ export function RoutinesPanel({
       {pushNotice && (
         <p className="inline-notice" role="status">
           {pushNotice}
+        </p>
+      )}
+      {keyLockerOptOut && (
+        <p className="inline-warning" role="status" data-testid="routines-key-locker-paused">
+          Key Locker storage is turned off in Settings. Overnight routines stay paused while all browser tabs are
+          closed.
         </p>
       )}
 

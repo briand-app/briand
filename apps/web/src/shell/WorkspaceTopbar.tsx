@@ -1,4 +1,6 @@
 import { ArrowRight, Menu, MessageSquare, PanelRightClose, PanelRightOpen, Pencil, Plus, X } from 'lucide-react';
+import { browserBackground } from '../background-client';
+import { ConfidentialBadge } from '../confidential/ConfidentialBadge';
 import { BriandMark, BriandWordmark } from '../shared/BriandMark';
 import { ThemeToggle } from '../shared/ThemeToggle';
 import { isEntitlementErrorCode, isRenewalRequiredError, isTenantInactiveError } from '../shared/ui';
@@ -20,6 +22,7 @@ export function WorkspaceTopbar({ app, signingIn }: { app: WorkspaceAppState; si
       {signingIn ? (
         <header className="welcome-header">
           <BriandWordmark />
+          <ConfidentialBadge onRetry={() => void browserBackground.sync().catch(() => {})} />
           <ThemeToggle />
         </header>
       ) : (
@@ -69,6 +72,7 @@ export function WorkspaceTopbar({ app, signingIn }: { app: WorkspaceAppState; si
           </div>
           {searchable && <WorkspaceSearch key={ownerDid} ownerDid={ownerDid} app={app} />}
           <div className="topbar-actions">
+            <ConfidentialBadge compact onRetry={() => void browserBackground.sync().catch(() => {})} />
             {nav.workspaceView === 'chat' && chat.selected && chat.current && ownerDid && (
               <button
                 type="button"

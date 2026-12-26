@@ -1,6 +1,6 @@
 import { useCallback, useEffect, useRef, useState } from 'react';
 import { ChevronRight, Download, LoaderCircle } from 'lucide-react';
-import { BRIAND_PROTOCOL_URI } from '@briand/shared/briand-protocol';
+import { getActiveBriandProtocolUri } from '../confidential/vault';
 import { FILES_PROTOCOL_URI, isSafeInlineImageMime } from '@briand/shared/files-protocol';
 import { validAttachmentId } from '@briand/shared/attachments';
 import { appPathParent } from '@briand/shared/personal-apps';
@@ -322,7 +322,7 @@ function linkedFileRefs(data: unknown): LinkedFileRef[] {
     ) {
       kind = 'files-v1';
     } else if (
-      candidate.moduleUri === BRIAND_PROTOCOL_URI &&
+      candidate.moduleUri === getActiveBriandProtocolUri() &&
       (candidate.modulePath === undefined || candidate.modulePath === 'attachment')
     ) {
       kind = 'attachment';

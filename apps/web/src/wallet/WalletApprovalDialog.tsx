@@ -23,7 +23,7 @@ import { BriandMark } from '../shared/BriandMark';
 import { findDirectoryBundle } from '../browser-protocols';
 import { moduleDescription, moduleTitle } from '@briand/shared/module-directory';
 import { isReservedModule } from '@briand/shared/reserved-modules';
-import { internalWorkspaceBundle } from '@briand/shared/workspace-protocol';
+import { getActiveInternalWorkspaceBundle } from '../confidential/vault';
 import { InitialTile } from '../shared/ui';
 import type { ApprovalReason } from '../wallet-approval';
 import './wallet-approval.css';
@@ -180,7 +180,7 @@ function describeRequest(request: Pick<WalletApprovalRequest, 'permissionRequest
       ...(methods.has('Write') ? ['save' as const] : []),
       ...(methods.has('Delete') ? ['remove' as const] : []),
     ];
-    if (internalWorkspaceBundle(uri) || isReservedModule(uri)) {
+    if (getActiveInternalWorkspaceBundle(uri) || isReservedModule(uri)) {
       workspace = [...new Set([...workspace, ...access])];
       continue;
     }

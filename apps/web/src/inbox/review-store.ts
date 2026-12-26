@@ -1,6 +1,6 @@
 import { useEffect, useSyncExternalStore } from 'react';
-import { BRIAND_PROTOCOL_URI } from '@briand/shared/briand-protocol';
 import { FILES_PROTOCOL_URI } from '@briand/shared/files-protocol';
+import { getActiveBriandProtocolUri } from '../confidential/vault';
 import type { ModuleAccess } from '@briand/shared/record-schema';
 import { plural, typeLabel } from '@briand/shared/record-display';
 import { browserAttachments } from '../attachment-store';
@@ -206,7 +206,7 @@ export async function submitReviewDecisions({
           drafts[review.reviewId]?.keepOriginalFiles !== false,
       );
       if (attached.some(item => item.kind === 'attachment') || hasLinkedAttachments || wantsKeepOriginal) {
-        mergeAccess(BRIAND_PROTOCOL_URI, 'read');
+        mergeAccess(getActiveBriandProtocolUri(), 'read');
         mergeAccess(FILES_PROTOCOL_URI, 'write');
       } else if (attached.length > 0 || review.candidate.fileLinks?.length) {
         mergeAccess(FILES_PROTOCOL_URI, 'read');

@@ -1,0 +1,204 @@
+import { BRIAND_PRIVATE_PROTOCOL_URI, type PinnedManifestPublicKey } from './contracts';
+
+export const STANDARD_BRIAND_PROTOCOL_URI = 'https://briand.app/modules/briand/v1';
+
+export const PRIVATE_WEB_ORIGIN = 'https://private.briand.app';
+export const PRIVATE_API_ORIGIN = 'https://private-api.briand.app';
+export const PRIVATE_MCP_ORIGIN = 'https://private-mcp.briand.app';
+
+const CONFIDENTIAL_HOST_RE = /^(?:[a-z0-9-]+\.)?private\.briand\.app$/i;
+
+let confidentialModeOverride: boolean | undefined;
+let pinnedManifestKeysOverride: readonly PinnedManifestPublicKey[] | undefined;
+let imageBuildTimeOverride: number | undefined;
+let relayOriginOverride: string | undefined;
+
+function readEnvFlag(name: string): string | undefined {
+  try {
+    const env = (import.meta as unknown as { env?: Record<string, string | undefined> }).env;
+    return env?.[name];
+  } catch {
+    return undefined;
+  }
+}
+
+export function isConfidentialMode(): boolean {
+  if (confidentialModeOverride !== undefined) return confidentialModeOverride;
+  const envFlag = readEnvFlag('VITE_CONFIDENTIAL_MODE');
+  if (envFlag === '1' || envFlag === 'true') return true;
+  if (envFlag === '0' || envFlag === 'false') return false;
+  if (typeof window !== 'undefined' && typeof window.location?.hostname === 'string') {
+    return CONFIDENTIAL_HOST_RE.test(window.location.hostname);
+  }
+  return false;
+}
+
+export function setConfidentialModeForTesting(enabled: boolean | undefined): void {
+  confidentialModeOverride = enabled;
+}
+
+export function getConfidentialApiOrigin(): string {
+  if (relayOriginOverride !== undefined) return relayOriginOverride;
+  const configured = readEnvFlag('VITE_PRIVATE_API_ORIGIN') || readEnvFlag('VITE_API_ORIGIN');
+  if (configured?.trim()) return configured.trim().replace(/\/+$/, '');
+  return PRIVATE_API_ORIGIN;
+}
+
+export function setConfidentialApiOriginForTesting(origin: string | undefined): void {
+  relayOriginOverride = origin === undefined ? undefined : origin.trim().replace(/\/+$/, '');
+}
+
+export function getConfidentialMcpUrl(): string {
+  const configured = readEnvFlag('VITE_PRIVATE_MCP_ORIGIN');
+  const origin = configured?.trim() ? configured.trim().replace(/\/+$/, '') : PRIVATE_MCP_ORIGIN;
+  return `${origin}/mcp`;
+}
+
+export function getImageBuildTimeSeconds(): number {
+  if (imageBuildTimeOverride !== undefined) return imageBuildTimeOverride;
+  const raw = readEnvFlag('VITE_CONFIDENTIAL_IMAGE_BUILD_DATE');
+  if (raw) {
+    const parsed = /^\d+$/.test(raw.trim()) ? Number(raw.trim()) : Math.floor(Date.parse(raw) / 1000);
+    if (Number.isFinite(parsed) && parsed > 0) return parsed;
+  }
+  // Safe floor matching the initial confidential build release window.
+  return Math.floor(Date.parse('2026-12-01T00:00:00Z') / 1000);
+}
+
+export function setImageBuildTimeForTesting(seconds: number | undefined): void {
+  imageBuildTimeOverride = seconds;
+}
+
+export function getPinnedManifestKeys(): readonly PinnedManifestPublicKey[] {
+  if (pinnedManifestKeysOverride !== undefined) return pinnedManifestKeysOverride;
+  const raw = readEnvFlag('VITE_CONFIDENTIAL_MANIFEST_KEYS');
+  if (!raw?.trim()) return [];
+  try {
+    const parsed = JSON.parse(raw) as unknown;
+    if (!Array.isArray(parsed)) return [];
+    return parsed.filter(
+      (item): item is PinnedManifestPublicKey =>
+        Boolean(item) &&
+        typeof item === 'object' &&
+        typeof (item as PinnedManifestPublicKey).keyId === 'string' &&
+        typeof (item as PinnedManifestPublicKey).publicKeyBase64Url === 'string',
+    );
+  } catch {
+    return [];
+  }
+}
+
+export function setPinnedManifestKeysForTesting(keys: readonly PinnedManifestPublicKey[] | undefined): void {
+  pinnedManifestKeysOverride = keys;
+}
+
+export function getBuildFingerprint(): string | undefined {
+  const value = readEnvFlag('VITE_BUILD_FINGERPRINT')?.trim();
+  return value || undefined;
+}
+
+export function activeBriandProtocolUri(): string {
+  return isConfidentialMode() ? BRIAND_PRIVATE_PROTOCOL_URI : STANDARD_BRIAND_PROTOCOL_URI;
+}
+
+/**
+ * Non-content control routes that may travel directly over HTTPS/WSS to `private-api.briand.app`.
+ * Every content, inference, connector, job, review, policy, feedback, usage, and record path
+ * MUST traverse the verified end-to-end encrypted channel or `K_user`-encrypted queue.
+ * Aligned 1:1 with `@cf-relay` (#12).
+ */
+const ALLOWED_CONFIDENTIAL_HTTP_PATHS: ReadonlyArray<RegExp> = [
+  /^\/healthz$/,
+  /^\/robots\.txt$/,
+  /^\/api\/status$/,
+  /^\/api\/auth\/(?:challenge|session|logout)$/,
+  /^\/v1\/sessions$/,
+  /^\/v1\/sessions\/[A-Za-z0-9._:-]+(?:\/(?:status|browser))?$/,
+  /^\/v1\/queue\/(?:jobs|stream|purge)$/,
+  /^\/v1\/queue\/jobs\/[A-Za-z0-9._:-]+$/,
+  /^\/v1\/account\/key-locker-policy$/,
+];
+
+/** Plaintext routes strictly forbidden on `private.briand.app` (matches `@cf-relay` 410 list). */
+const FORBIDDEN_PLAINTEXT_PATHS: ReadonlyArray<RegExp> = [
+  /^\/api\/background(?:\/|$)/,
+  /^\/api\/inference(?:\/|$)/,
+  /^\/api\/connectors(?:\/|$)/,
+  /^\/api\/feedback(?:\/|$)/,
+  /^\/api\/account(?:\/|$)/,
+  /^\/api\/usage(?:\/|$)/,
+  /^\/api\/entitlements(?:\/|$)/,
+  /^\/api\/fleet(?:\/|$)/,
+  /^\/api\/hooks(?:\/|$)/,
+  /^\/api\/admin\/machines(?:\/|$)/,
+  /^\/api\/snapshots(?:\/|$)/,
+  /^\/internal(?:\/|$)/,
+  /^\/share-target(?:\/|$)/,
+];
+
+export class ConfidentialEgressBlockedError extends Error {
+  readonly code = 'CONFIDENTIAL_PLAINTEXT_BLOCKED';
+  constructor(
+    public readonly targetUrl: string,
+    message?: string,
+  ) {
+    super(message ?? `Blocked unencrypted request in confidential mode: ${targetUrl}`);
+    this.name = 'ConfidentialEgressBlockedError';
+  }
+}
+
+function isProtectedApiHost(url: URL, currentOrigin?: string): boolean {
+  if (currentOrigin && url.origin === currentOrigin) {
+    return url.pathname.startsWith('/api/') || url.pathname.startsWith('/v1/') || url.pathname === '/share-target';
+  }
+  if (/(?:^|\.)briand\.app$/i.test(url.hostname)) {
+    if (/^(?:api|private-api|admin|preview\.on)\.briand\.app$/i.test(url.hostname)) return true;
+    if (/\.on\.briand\.app$/i.test(url.hostname)) return true;
+  }
+  const configured = getConfidentialApiOrigin();
+  if (configured) {
+    try {
+      if (url.origin === new URL(configured).origin) return true;
+    } catch {
+      /* ignore invalid override */
+    }
+  }
+  return false;
+}
+
+export function isConfidentialRequestAllowed(rawUrl: string, method = 'GET'): boolean {
+  if (!isConfidentialMode()) return true;
+  const currentOrigin = typeof window !== 'undefined' ? window.location.origin : PRIVATE_WEB_ORIGIN;
+  let url: URL;
+  try {
+    url = new URL(rawUrl, currentOrigin);
+  } catch {
+    return false;
+  }
+  if (!isProtectedApiHost(url, currentOrigin)) return true;
+
+  const upperMethod = method.toUpperCase();
+  if (url.pathname === '/share-target' && upperMethod !== 'GET') return false;
+  if (FORBIDDEN_PLAINTEXT_PATHS.some(re => re.test(url.pathname))) return false;
+  if (/^https?:$|^wss?:$/.test(url.protocol)) {
+    if (url.pathname.startsWith('/api/') || url.pathname.startsWith('/v1/')) {
+      return ALLOWED_CONFIDENTIAL_HTTP_PATHS.some(re => re.test(url.pathname));
+    }
+  }
+  // Never allow cross-origin fetches to *.on.briand.app from confidential mode.
+  if (/\.on\.briand\.app$/i.test(url.hostname)) return false;
+  return true;
+}
+
+export function assertConfidentialUrlAllowed(rawUrl: string, method = 'GET'): void {
+  if (!isConfidentialRequestAllowed(rawUrl, method)) {
+    throw new ConfidentialEgressBlockedError(rawUrl);
+  }
+}
+
+export function isPrivateRelayHttpPath(apiPath: string): boolean {
+  const normalized = apiPath.startsWith('/') ? apiPath : `/${apiPath}`;
+  const pathname = normalized.split('?')[0] ?? normalized;
+  const candidate = pathname.startsWith('/v1/') || pathname === '/healthz' ? pathname : `/api${pathname}`;
+  return ALLOWED_CONFIDENTIAL_HTTP_PATHS.some(re => re.test(candidate));
+}

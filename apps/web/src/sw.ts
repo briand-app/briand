@@ -72,7 +72,27 @@ self.addEventListener('message', event => {
   if (event.data?.type === 'SKIP_WAITING') event.waitUntil(self.skipWaiting());
 });
 
+const CONFIDENTIAL_SW_HOST_RE = /^(?:[a-z0-9-]+\.)?private\.briand\.app$/i;
+const isConfidentialSw =
+  import.meta.env.VITE_CONFIDENTIAL_MODE === '1' ||
+  import.meta.env.VITE_CONFIDENTIAL_MODE === 'true' ||
+  CONFIDENTIAL_SW_HOST_RE.test(self.location.hostname);
+
 self.addEventListener('push', event => {
+  // In confidential mode, never render raw server-pushed payload content:
+  // only display a generic wake ping so notifications carry zero private metadata.
+  if (isConfidentialSw) {
+    event.waitUntil(
+      self.registration.showNotification('Private Briand', {
+        body: 'Open Private Briand to check your update.',
+        tag: 'briand-private-wake',
+        icon: '/apple-touch-icon.png',
+        badge: '/favicon.svg',
+        data: { url: '/?view=activity' },
+      }),
+    );
+    return;
+  }
   let title = 'Briand';
   let body = 'Open Briand to view this update.';
   let url = '/?view=activity';
