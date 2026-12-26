@@ -110,7 +110,7 @@ export async function verifyWorkerAttestation(params: {
   pinnedManifestKeys?: readonly PinnedManifestPublicKey[];
   browserTimeSeconds?: number;
   maxClockSkewSeconds?: number;
-  expectedChannel?: string;
+  expectedChannel?: ReleaseManifestPayload['channel'];
   requireCcel?: boolean;
 }): Promise<
   | {
@@ -200,6 +200,7 @@ export async function verifyWorkerAttestation(params: {
     return result;
   }
 
+  const clockSkewSeconds = params.evidence.guestTimeSeconds - browserTimeSeconds;
   verificationStore.publish({
     phase: 'active',
     sessionId: params.sessionId,
@@ -207,10 +208,10 @@ export async function verifyWorkerAttestation(params: {
     mrTd: result.mrTd,
     mrOwner: result.mrOwner,
     tcbStatus: result.tcbStatus,
-    clockSkewSeconds: result.clockSkewSeconds,
+    clockSkewSeconds,
     verifiedAt: new Date().toISOString(),
     buildFingerprint: result.verifiedManifest.buildFingerprint ?? getBuildFingerprint(),
   });
 
-  return result;
+  return { ...result, clockSkewSeconds };
 }
