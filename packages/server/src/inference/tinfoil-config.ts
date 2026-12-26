@@ -89,6 +89,33 @@ export const DEFAULT_TINFOIL_MODELS: Readonly<TinfoilModelAllowlist> = Object.fr
 
 export const DEFAULT_ALLOWED_ENCLAVE_HOSTS: readonly string[] = Object.freeze([PINNED_TINFOIL_ROUTER_HOST]);
 
+/**
+ * Matches Tinfoil router replicas returned by `https://atc.tinfoil.sh/router-attestation`
+ * (e.g. `router-0.tinfoil.sh`, `router-12.tinfoil.sh`) while rejecting leading-zero
+ * aliases (`router-00.tinfoil.sh`), arbitrary subdomains, ports, and suffixes.
+ */
+export const TINFOIL_ROUTER_REPLICA_HOST_PATTERN = /^router-(0|[1-9][0-9]{0,3})\.tinfoil\.sh$/;
+
+/** Returns true when a lowercased host is the pinned router or a canonical `router-N.tinfoil.sh` replica. */
+export function isAllowedDefaultTinfoilRouterHost(host: string): boolean {
+  return host === PINNED_TINFOIL_ROUTER_HOST || TINFOIL_ROUTER_REPLICA_HOST_PATTERN.test(host);
+}
+
+/**
+ * Returns the strictly reconstructed canonical HTTPS origin for an allowed default
+ * Tinfoil router host (never echoing raw caller input), or `null` if disallowed.
+ */
+export function canonicalTinfoilRouterOrigin(host: string): string | null {
+  if (host === PINNED_TINFOIL_ROUTER_HOST) {
+    return PINNED_TINFOIL_ORIGIN;
+  }
+  const match = TINFOIL_ROUTER_REPLICA_HOST_PATTERN.exec(host);
+  if (!match) {
+    return null;
+  }
+  return `https://router-${match[1]}.tinfoil.sh`;
+}
+
 export type TinfoilTransportMode = 'router-ehbp' | 'direct-enclave-ehbp' | 'gateway-ehbp';
 
 /**
