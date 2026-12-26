@@ -37,7 +37,11 @@ export interface ConfidentialRelayClientOptions {
   reconnectBaseMs?: number;
   /** Maximum reconnect backoff (ms). */
   reconnectMaxMs?: number;
+  /** Keep Node's event loop alive across reconnect/disconnect timers (daemon mode inside TDX guest). */
+  keepAlive?: boolean;
   onOpen?: () => void;
+  onClose?: (code: number) => void;
+  onError?: () => void;
   onMessage: (message: RelayToWorkerMessage) => void | Promise<void>;
   onDisconnectTimeout?: (disconnectedForMs: number) => void;
   onRejectedMessage?: (reason: string) => void;
@@ -215,15 +219,19 @@ export class ConfidentialRelayClient {
       });
     });
 
-    ws.addEventListener('close', () => {
+    ws.addEventListener('close', event => {
       if (this.ws === ws) this.ws = undefined;
       if (this.closed) return;
+      const rawCode = (event as { code?: unknown } | undefined)?.code;
+      const code = typeof rawCode === 'number' && Number.isFinite(rawCode) ? rawCode : 0;
+      this.options.onClose?.(code);
       this.armDisconnectWatchdog();
       this.scheduleReconnect();
     });
 
     ws.addEventListener('error', () => {
       if (this.closed) return;
+      this.options.onError?.();
       this.armDisconnectWatchdog();
     });
   }
@@ -294,7 +302,9 @@ export class ConfidentialRelayClient {
       this.reconnectTimer = undefined;
       this.connect();
     }, exp + jitter);
-    this.reconnectTimer.unref?.();
+    if (!this.options.keepAlive) {
+      this.reconnectTimer.unref?.();
+    }
   }
 
   private armDisconnectWatchdog(): void {
@@ -306,7 +316,9 @@ export class ConfidentialRelayClient {
       const elapsed = Date.now() - (this.disconnectedAt ?? Date.now());
       this.options.onDisconnectTimeout?.(elapsed);
     }, this.maxDisconnectMs);
-    this.disconnectTimer.unref?.();
+    if (!this.options.keepAlive) {
+      this.disconnectTimer.unref?.();
+    }
   }
 
   private clearDisconnectWatchdog(): void {

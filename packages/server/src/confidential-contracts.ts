@@ -304,6 +304,9 @@ export type ShutdownReason =
 export interface AuditEvent {
   event:
     | 'worker_started'
+    | 'relay_connected'
+    | 'relay_disconnected'
+    | 'relay_error'
     | 'relay_ready'
     | 'handshake_ok'
     | 'handshake_failed'
