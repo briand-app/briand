@@ -9,6 +9,7 @@ import {
   checkClockSanity,
   enforceGuestHardeningChecks,
   randomSessionChallenge,
+  trimTdxQuoteZeroPadding,
 } from './confidential-attestation-provider.js';
 import {
   assertCredentialFreeCheckpoint,
@@ -385,6 +386,19 @@ describe('Confidential channel, queue envelopes & attestation provider', () => {
       assert.equal(hwRes.source, 'configfs-tsm');
       assert.equal(Buffer.from(hwRes.quote).toString('utf8'), 'HARDWARE_TDX_QUOTE_BYTES');
       assert.equal(Buffer.from(hwRes.ccel!).toString('utf8'), 'CCEL_BYTES');
+
+      // Zero-padded 8000 B GCP C3 TDX v4 quote trims cleanly; non-zero trailing garbage fails closed.
+      const padded = Buffer.alloc(8000);
+      padded.writeUInt16LE(4, 0);
+      padded.writeUInt16LE(2, 2);
+      padded.writeUInt32LE(0x81, 4);
+      padded.writeUInt32LE(4299, 48 + 584);
+      assert.equal(trimTdxQuoteZeroPadding(padded).byteLength, 4935);
+      await writeFile(join(fakeReport, 'outblob'), padded);
+      const trimmedRes = await happyProvider.getQuote(new Uint8Array(64).fill(0x42));
+      assert.equal(trimmedRes.quote.byteLength, 4935);
+      padded[5000] = 0x01;
+      assert.throws(() => trimTdxQuoteZeroPadding(padded), { code: 'INVALID_QUOTE_PADDING' });
     } finally {
       await rm(tsmDir, { recursive: true, force: true });
     }

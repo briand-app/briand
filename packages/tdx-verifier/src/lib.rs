@@ -441,4 +441,66 @@ mod tests {
         let err_hdr = verify_ccel_and_boot_params(&bad_legacy, &rtmrs, &cmdline, roothash).unwrap_err();
         assert_eq!(err_hdr.code, "CCEL_INVALID_HEADER");
     }
+
+    #[test]
+    fn replays_real_gcp_tdx_quotes_and_ccel_fixtures() {
+        for (label, quote_raw, ccel_raw, meta_json, expected_events) in [
+            (
+                "sb-off",
+                include_bytes!(concat!(env!("CARGO_MANIFEST_DIR"), "/tests/fixtures/gcp/sb-off/quote.bin")).as_slice(),
+                include_bytes!(concat!(env!("CARGO_MANIFEST_DIR"), "/tests/fixtures/gcp/sb-off/CCEL.data")).as_slice(),
+                include_str!(concat!(env!("CARGO_MANIFEST_DIR"), "/tests/fixtures/gcp/sb-off/metadata.redacted.json")),
+                112usize,
+            ),
+            (
+                "sb-on-default",
+                include_bytes!(concat!(env!("CARGO_MANIFEST_DIR"), "/tests/fixtures/gcp/sb-on-default/quote.bin")).as_slice(),
+                include_bytes!(concat!(env!("CARGO_MANIFEST_DIR"), "/tests/fixtures/gcp/sb-on-default/CCEL.data")).as_slice(),
+                include_str!(concat!(env!("CARGO_MANIFEST_DIR"), "/tests/fixtures/gcp/sb-on-default/metadata.redacted.json")),
+                115usize,
+            ),
+        ] {
+            let meta: Value = serde_json::from_str(meta_json).unwrap();
+            let trimmed = verifier::trim_tdx_quote_padding(quote_raw).unwrap();
+            assert_eq!(trimmed.len(), 4935, "{label} trimmed quote len");
+
+            // Confirm non-zero trailing garbage after quote length fails closed.
+            let mut polluted = quote_raw.to_vec();
+            *polluted.last_mut().unwrap() = 0x42;
+            assert!(verifier::trim_tdx_quote_padding(&polluted).is_err());
+
+            let mut slice = trimmed;
+            let parsed = Quote::decode(&mut slice).unwrap();
+            let td10 = parsed.report.as_td10().unwrap();
+            assert_eq!(hex::encode(td10.mr_td), meta["mrTd"].as_str().unwrap());
+            assert_eq!(hex::encode(td10.mr_owner), meta["mrOwner"].as_str().unwrap());
+            assert_eq!(u64::from_le_bytes(td10.td_attributes), 0x1000_0000);
+            verifier::verify_td_attributes_for_test(td10.td_attributes, true).unwrap();
+
+            let quoted_rtmrs = [td10.rt_mr0, td10.rt_mr1, td10.rt_mr2, td10.rt_mr3];
+            let (state, observed_cmdlines, observed_roothashes) =
+                ccel::replay_ccel_internal(ccel_raw, &quoted_rtmrs)
+                    .unwrap_or_else(|e| panic!("{label} CCEL replay failed: {}: {}", e.code, e.reason));
+            assert_eq!(state.event_count, expected_events, "{label} active event count");
+            assert_eq!(observed_cmdlines.len(), 1, "{label} must extract exactly one kernel_cmdline (ignoring grub_cmd)");
+            assert!(observed_cmdlines[0].contains("console=ttyS0,115200"), "{label} cmdline: {}", observed_cmdlines[0]);
+            assert!(observed_roothashes.is_empty(), "{label} base Ubuntu image has no roothash");
+
+            // Non-verity image must still fail closed when dm-verity root hash is required.
+            let err = verify_ccel_and_boot_params(
+                ccel_raw,
+                &quoted_rtmrs,
+                &observed_cmdlines[0],
+                &"aa".repeat(32),
+            )
+            .unwrap_err();
+            assert_eq!(err.code, "CCEL_DM_VERITY_MISSING");
+
+            // Non-0xFF byte appended after 0xFF sentinel must fail closed.
+            let mut bad_tail = ccel_raw.to_vec();
+            *bad_tail.last_mut().unwrap() = 0x01;
+            let err_tail = ccel::replay_ccel_internal(&bad_tail, &quoted_rtmrs).unwrap_err();
+            assert_eq!(err_tail.code, "CCEL_TRAILING_DATA");
+        }
+    }
 }

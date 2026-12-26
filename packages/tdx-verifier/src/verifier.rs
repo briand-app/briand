@@ -433,6 +433,66 @@ fn check_quote_measurements(
     }
 }
 
+/// Trims trailing zero-padding emitted by Linux `configfs-tsm` fixed-size buffers (e.g. GCP 8000 B)
+/// past the exact Intel TDX Quote v4/v5 length. Rejects any non-zero trailing garbage.
+pub(crate) fn trim_tdx_quote_padding(quote_bytes: &[u8]) -> Result<&[u8], VerifyResponse> {
+    if quote_bytes.len() < 48 {
+        return Err(VerifyResponse::err("INVALID_QUOTE", "Quote is too short"));
+    }
+    let quote_version = u16::from_le_bytes([quote_bytes[0], quote_bytes[1]]);
+    let sig_len_offset = match quote_version {
+        4 => 48usize.checked_add(584),
+        5 => {
+            if quote_bytes.len() < 54 {
+                return Err(VerifyResponse::err("INVALID_QUOTE", "Quote v5 header truncated"));
+            }
+            let body_size = u32::from_le_bytes([
+                quote_bytes[50],
+                quote_bytes[51],
+                quote_bytes[52],
+                quote_bytes[53],
+            ]) as usize;
+            54usize.checked_add(body_size)
+        }
+        other => {
+            return Err(VerifyResponse::err(
+                "UNSUPPORTED_QUOTE_VERSION",
+                format!("Only Intel TDX Quote v4 and v5 are accepted, got v{other}"),
+            ));
+        }
+    }
+    .ok_or_else(|| VerifyResponse::err("INVALID_QUOTE", "Quote length overflow"))?;
+
+    let sig_len_end = sig_len_offset
+        .checked_add(4)
+        .ok_or_else(|| VerifyResponse::err("INVALID_QUOTE", "Quote length overflow"))?;
+    let sig_len_slice = quote_bytes
+        .get(sig_len_offset..sig_len_end)
+        .ok_or_else(|| VerifyResponse::err("INVALID_QUOTE", "Quote signature length truncated"))?;
+    let sig_len = u32::from_le_bytes([
+        sig_len_slice[0],
+        sig_len_slice[1],
+        sig_len_slice[2],
+        sig_len_slice[3],
+    ]) as usize;
+    let total_len = sig_len_end
+        .checked_add(sig_len)
+        .ok_or_else(|| VerifyResponse::err("INVALID_QUOTE", "Quote length overflow"))?;
+    if total_len > quote_bytes.len() {
+        return Err(VerifyResponse::err(
+            "INVALID_QUOTE",
+            "Quote truncated before declared signature length",
+        ));
+    }
+    if !quote_bytes[total_len..].iter().all(|&b| b == 0) {
+        return Err(VerifyResponse::err(
+            "INVALID_QUOTE",
+            "Non-zero trailing bytes found past Intel TDX quote length",
+        ));
+    }
+    Ok(&quote_bytes[..total_len])
+}
+
 fn verify_with_verifier(
     req: &VerifyRequest,
     verifier: QuoteVerifier<RustCryptoConfig>,
@@ -444,20 +504,15 @@ fn verify_with_verifier(
         );
     }
 
-    let quote_bytes = match decode_b64_any(&req.quote) {
+    let quote_bytes_raw = match decode_b64_any(&req.quote) {
         Ok(b) => b,
         Err(r) => return VerifyResponse::err("INVALID_QUOTE", r),
     };
-    if quote_bytes.len() < 48 {
-        return VerifyResponse::err("INVALID_QUOTE", "Quote is too short");
-    }
+    let quote_bytes = match trim_tdx_quote_padding(&quote_bytes_raw) {
+        Ok(b) => b,
+        Err(resp) => return resp,
+    };
     let quote_version = u16::from_le_bytes([quote_bytes[0], quote_bytes[1]]);
-    if quote_version != 4 && quote_version != 5 {
-        return VerifyResponse::err(
-            "UNSUPPORTED_QUOTE_VERSION",
-            format!("Only Intel TDX Quote v4 and v5 are accepted, got v{quote_version}"),
-        );
-    }
 
     let expected_report_data_vec = match decode_b64_any(&req.expected_report_data) {
         Ok(b) if b.len() == 64 => b,

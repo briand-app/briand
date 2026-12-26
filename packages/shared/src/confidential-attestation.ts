@@ -15,7 +15,39 @@ export const RELEASE_MANIFEST_DOMAIN = 'briand-release-manifest-v1';
 
 const HEX_96_RE = /^[a-f0-9]{96}$/;
 const HEX_64_RE = /^[a-f0-9]{64}$/;
+const DECIMAL_UINT_RE = /^(0|[1-9][0-9]*)$/;
 const textEncoder = new TextEncoder();
+
+/**
+ * Computes the exact GCP Confidential VM Intel TDX `MR_OWNER` (PZID) digest:
+ * `SHA-384('{"instanceId":<int>,"numericalProjectId":<int>,"zone":"<short-zone>"}')`.
+ *
+ * Verified byte-for-byte against live GCP `c3-standard-4` TDX quotes (`google/go-tdx-guest/gce/pzid.go`).
+ * Formats 64-bit `instanceId` and `projectNumber` as raw decimal integer tokens so values exceeding
+ * `Number.MAX_SAFE_INTEGER` (e.g. `2388010074548373083`) never suffer IEEE-754 rounding.
+ */
+export async function computeGcpMrOwner(pzid: {
+  projectNumber: string | number | bigint;
+  zone: string;
+  instanceId: string | number | bigint;
+}): Promise<string> {
+  const projectNumber = String(pzid.projectNumber);
+  const instanceId = String(pzid.instanceId);
+  if (!DECIMAL_UINT_RE.test(projectNumber)) {
+    throw new Error('GCP PZID projectNumber must be an unsigned decimal integer.');
+  }
+  if (!DECIMAL_UINT_RE.test(instanceId)) {
+    throw new Error('GCP PZID instanceId must be an unsigned decimal integer.');
+  }
+  if (!pzid.zone || typeof pzid.zone !== 'string' || !/^[a-z]+-[a-z0-9]+-[a-z]$/.test(pzid.zone)) {
+    throw new Error('GCP PZID zone must be a short zone name (e.g. us-central1-a).');
+  }
+  const canonical = `{"instanceId":${instanceId},"numericalProjectId":${projectNumber},"zone":${JSON.stringify(pzid.zone)}}`;
+  const digest = new Uint8Array(await crypto.subtle.digest('SHA-384', textEncoder.encode(canonical) as BufferSource));
+  let out = '';
+  for (const byte of digest) out += byte.toString(16).padStart(2, '0');
+  return out;
+}
 
 export interface PinnedManifestPublicKey {
   keyId: string;
@@ -517,6 +549,36 @@ export async function verifyAttestationEvidence(
     }
   }
 
+  let claimedMrOwner: string | undefined;
+  if (bundle.gcpPzid?.projectNumber && bundle.gcpPzid?.instanceId && bundle.gcpPzid?.zone) {
+    try {
+      claimedMrOwner = await computeGcpMrOwner({
+        projectNumber: bundle.gcpPzid.projectNumber,
+        zone: bundle.gcpPzid.zone,
+        instanceId: bundle.gcpPzid.instanceId,
+      });
+    } catch (err) {
+      return {
+        ok: false,
+        code: 'GCP_PZID_REJECTED',
+        reason: err instanceof Error ? err.message : 'Invalid GCP PZID claim.',
+        userMessage: 'Private session verification failed because the enclave cloud identity was malformed.',
+      };
+    }
+    if (
+      manifest.measurements.allowedMrOwners &&
+      manifest.measurements.allowedMrOwners.length > 0 &&
+      !manifest.measurements.allowedMrOwners.includes(claimedMrOwner)
+    ) {
+      return {
+        ok: false,
+        code: 'GCP_PZID_REJECTED',
+        reason: 'Claimed GCP PZID MR_OWNER digest is not in the manifest allowlist.',
+        userMessage: 'Private session verification failed because the enclave cloud identity is not approved.',
+      };
+    }
+  }
+
   let quoteBytes: Uint8Array;
   let ccelBytes: Uint8Array | undefined;
   let expectedReportData: Uint8Array;
@@ -579,6 +641,14 @@ export async function verifyAttestationEvidence(
       code: verifyResult.code || 'QUOTE_VERIFICATION_FAILED',
       reason: verifyResult.reason,
       userMessage: 'Private session verification failed because the enclave attestation proof was rejected.',
+    };
+  }
+  if (claimedMrOwner && verifyResult.mrOwner.toLowerCase() !== claimedMrOwner) {
+    return {
+      ok: false,
+      code: 'GCP_PZID_REJECTED',
+      reason: 'Quoted MR_OWNER does not match claimed GCP PZID digest.',
+      userMessage: 'Private session verification failed because the enclave cloud identity did not match its quote.',
     };
   }
 
