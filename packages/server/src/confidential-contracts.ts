@@ -1,21 +1,48 @@
 /**
- * Shared structural contracts for the confidential GCP Intel TDX worker runtime.
- *
- * Aligned verbatim with:
- * - `@briand/shared/briand-private-protocol`, `@briand/shared/confidential-channel`,
- *   and `@briand/shared/confidential-attestation` (#11, `feat/conf-crypto`)
- * - `infra/cloudflare/private-api/src/contracts.ts` (#12/#17, `feat/conf-cf-relay`)
+ * Server-specific contracts for the confidential GCP Intel TDX worker runtime.
+ * Canonical protocol, channel, queue-envelope, clock-sanity, and attestation types
+ * are re-exported directly from `@briand/shared/*`.
  */
 
-export const BRIAND_PRIVATE_PROTOCOL_URI = 'https://briand.app/modules/briand-private/v1';
-export const WORKSPACE_SECRETS_PROTOCOL_URI = 'https://briand.app/modules/workspace-secrets/v1';
+import type {
+  AttestationEvidenceBundle,
+  ConfidentialChannelFrame,
+  EncryptedQueueEnvelope,
+} from './confidential-channel.js';
 
-export const CONFIDENTIAL_CHANNEL_VERSION = 1 as const;
-export const QUEUE_ENVELOPE_VERSION = 1 as const;
-
-export const CLOCK_SKEW_MIN_SECONDS = 300;
-export const CLOCK_SKEW_DEFAULT_SECONDS = 450;
-export const CLOCK_SKEW_MAX_SECONDS = 600;
+export {
+  BRIAND_PRIVATE_PROTOCOL_URI,
+  WORKSPACE_SECRETS_PROTOCOL_URI,
+} from '@briand/shared/briand-private-protocol';
+export {
+  CLOCK_SKEW_DEFAULT_SECONDS,
+  CLOCK_SKEW_MAX_SECONDS,
+  CLOCK_SKEW_MIN_SECONDS,
+  type AttestationEvidenceBundle,
+  type AttestationFailureCode,
+  type ClockSanityResult as ClockCheckResult,
+  type GcpPzidClaim,
+  type PinnedManifestPublicKey,
+  type ReleaseManifestMeasurements,
+  type ReleaseManifestPayload,
+  type ReleaseManifestTdAttributesPolicy,
+  type SignedReleaseManifest,
+  type TdxQuoteCollateralBundle,
+} from '@briand/shared/confidential-attestation';
+export {
+  CONFIDENTIAL_CHANNEL_VERSION,
+  QUEUE_ENVELOPE_VERSION,
+  QueueKeyMismatchError,
+  type ConfidentialChannelBinding,
+  type ConfidentialChannelFrame,
+  type ConfidentialChannelRole,
+  type ConfidentialDirection,
+  type EncryptedQueueEnvelope,
+  type QueueEnvelopeAadParams,
+  type QueueEnvelopeDirection,
+  type QueueEnvelopeField,
+  type SealedWorkerCredentialsEnvelope,
+} from '@briand/shared/confidential-channel';
 
 /** Static `{ delegatedDwnSession, K_user }` bundle cap for Key Locker & worker sealing. */
 export const MAX_CREDENTIALS_BUNDLE_BYTES = 16_384;
@@ -32,145 +59,6 @@ export const UNATTENDED_WAKE_DRAIN_MAX_MS = 30_000;
 export const DEFAULT_MAX_GUEST_LIFETIME_MS = 4 * 60 * 60_000;
 export const DEFAULT_MAX_RELAY_DISCONNECT_MS = 90_000;
 export const DEFAULT_LEASE_SAFETY_MARGIN_MS = 2_000;
-
-export type ConfidentialChannelRole = 'browser' | 'worker' | 'key-locker' | 'mcp-ingress';
-export type ConfidentialDirection = 'i2r' | 'r2i';
-
-export interface ConfidentialChannelBinding {
-  version: typeof CONFIDENTIAL_CHANNEL_VERSION;
-  sessionId: string;
-  quoteHash: string; // 64 lowercase hex
-  challengeB: string; // b64url 32B
-  pkB: string; // b64url 32B X25519 raw
-  pkW: string; // b64url 32B X25519 raw
-  role: ConfidentialChannelRole;
-  peerRole: ConfidentialChannelRole;
-}
-
-export interface ConfidentialChannelFrame {
-  version: typeof CONFIDENTIAL_CHANNEL_VERSION;
-  sessionId: string;
-  direction: ConfidentialDirection;
-  senderRole: ConfidentialChannelRole;
-  seq: number;
-  type: string;
-  nonce: string; // b64url 12B
-  ciphertext: string; // b64url AES-256-GCM ciphertext + 16B tag
-}
-
-export interface SealedWorkerCredentialsEnvelope {
-  version: typeof CONFIDENTIAL_CHANNEL_VERSION;
-  sessionId: string;
-  quoteHash: string;
-  ephemeralPk: string; // b64url 32B X25519 raw
-  nonce: string; // b64url 12B
-  ciphertext: string; // b64url AES-256-GCM ciphertext + 16B tag
-}
-
-export type QueueEnvelopeDirection =
-  'browser_to_worker' | 'worker_to_browser' | 'worker_to_queue' | 'queue_to_browser' | 'locker_to_worker';
-
-export type QueueEnvelopeField =
-  'submission' | 'checkpoint_ct' | 'result' | 'error' | 'event' | 'progress' | 'command' | 'status';
-
-export interface QueueEnvelopeAadParams {
-  /** Opaque workspace identifier matching `^[a-zA-Z0-9_-]{8,96}$` (never raw `did:...`). */
-  workspace: string;
-  jobId: string;
-  keyId: string;
-  field: QueueEnvelopeField;
-  direction: QueueEnvelopeDirection;
-  version: typeof QUEUE_ENVELOPE_VERSION;
-}
-
-export interface EncryptedQueueEnvelope extends QueueEnvelopeAadParams {
-  nonce: string; // b64url 12B
-  ciphertext: string; // b64url AES-256-GCM ciphertext + 16B tag
-}
-
-export interface TdxQuoteCollateralBundle {
-  pckCrlIssuerChain: string;
-  rootCaCrl: string; // base64
-  pckCrl: string; // base64
-  tcbInfoIssuerChain: string;
-  tcbInfo: string; // JSON string
-  tcbInfoSignature: string; // base64
-  qeIdentityIssuerChain: string;
-  qeIdentity: string; // JSON string
-  qeIdentitySignature: string; // base64
-  pckCertificateChain?: string;
-}
-
-export interface ReleaseManifestMeasurements {
-  mrTd: string;
-  rtMr0?: string;
-  rtMr1?: string;
-  rtMr2?: string;
-  rtMr3?: string;
-  expectedCmdline: string;
-  expectedDmVerityRootHash: string;
-  allowedMrOwners?: string[];
-  allowedGcpProjects?: string[];
-  allowedGcpZones?: string[];
-  mrConfigId?: string;
-}
-
-export interface ReleaseManifestTdAttributesPolicy {
-  requireDebugOff: true;
-  requirePerfmonOff: true;
-  requireSeptVeDisable: true;
-  rejectMigratable?: boolean;
-}
-
-/** Matches `@briand/shared/confidential-attestation` verbatim (#11). */
-export interface ReleaseManifestPayload {
-  schemaVersion: 1;
-  releaseId: string;
-  channel: 'private-experimental' | 'private-staging' | 'private-dev';
-  imageBuildTimeSeconds: number;
-  expiresAtSeconds: number;
-  measurements: ReleaseManifestMeasurements;
-  tdAttributesPolicy: ReleaseManifestTdAttributesPolicy;
-  trustRootsSha256: string;
-  secureBootMode?: 'custom-uefi' | 'off';
-  allowedTcbStatuses?: string[];
-  buildFingerprint: string;
-}
-
-export interface SignedReleaseManifest {
-  payload: ReleaseManifestPayload;
-  keyId: string;
-  signature: string; // b64url Ed25519
-}
-
-export interface AttestationEvidenceBundle {
-  schemaVersion: 1;
-  quote: string; // b64url
-  ccel?: string; // b64url
-  ccelTable?: string; // b64url
-  collateral: TdxQuoteCollateralBundle;
-  guestTimeSeconds: number;
-  gcpPzid?: {
-    projectId?: string;
-    projectNumber?: string;
-    zone: string;
-    instanceId: string;
-  };
-  pkW: string; // b64url 32B X25519 raw
-  sessionId: string;
-  role: ConfidentialChannelRole;
-  manifest: SignedReleaseManifest;
-  source?: 'configfs-tsm';
-}
-
-export type ClockCheckResult =
-  | { ok: true; skewSeconds: number }
-  | {
-      ok: false;
-      code: 'CLOCK_BEFORE_BUILD' | 'CLOCK_OUT_OF_SYNC' | 'INVALID_CLOCK_CONFIG';
-      reason: string;
-      userMessage: string;
-    };
 
 /** Static credential bundle sealed from browser or Key Locker to an attested worker VM. */
 export interface ConfidentialSessionCredentials {
@@ -231,7 +119,7 @@ export type CheckpointReconcileOutcome =
   | { state: 'paused_unreachable'; operationId: string; recordId: string; code: 'DWN_UNAVAILABLE' };
 
 /**
- * Minimal adapter matching `@tinfoil-inference`'s `TinfoilEhbpProvider` contract (#13).
+ * Minimal adapter matching `@tinfoil-inference`'s `TinfoilEhbpProvider` contract.
  * Zero OpenRouter fallback: failing or missing provider strictly fails closed.
  */
 export interface ConfidentialInferenceAdapter {
@@ -281,7 +169,7 @@ export interface ConfidentialInferenceAdapter {
 export type WorkerStatusState = 'booting' | 'attesting' | 'active' | 'draining' | 'shutting_down';
 
 /**
- * Exact `WorkerToRelayMessage` union matching `infra/cloudflare/private-api/src/contracts.ts` (#12/#17).
+ * Exact `WorkerToRelayMessage` union matching `infra/cloudflare/private-api/src/contracts.ts`.
  * All variants carry `v: 1` and strictly forbid unknown keys.
  */
 export type WorkerToRelayMessage =
@@ -331,7 +219,7 @@ export type WorkerToRelayMessage =
     };
 
 /**
- * Exact `RelayToWorkerMessage` union matching `ConfidentialSessionDO` (#12/#17).
+ * Exact `RelayToWorkerMessage` union matching `ConfidentialSessionDO`.
  * All variants carry `v: 1`.
  */
 export type RelayToWorkerMessage =
@@ -451,12 +339,5 @@ export class ConfidentialSecurityError extends Error {
   ) {
     super(message);
     this.name = 'ConfidentialSecurityError';
-  }
-}
-
-export class QueueKeyMismatchError extends ConfidentialSecurityError {
-  constructor(message = 'Encrypted queue envelope keyId does not match active workspace K_user.') {
-    super(message, 'KEY_ID_MISMATCH', 409);
-    this.name = 'QueueKeyMismatchError';
   }
 }

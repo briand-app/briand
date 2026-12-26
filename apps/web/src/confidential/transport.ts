@@ -743,7 +743,6 @@ export class ConfidentialTransport {
           keyId: params.userKey.keyId,
           field: 'submission',
           direction: 'browser_to_worker',
-          version: QUEUE_ENVELOPE_VERSION,
         },
         params.payload,
       );
@@ -811,8 +810,10 @@ export class ConfidentialTransport {
                   decrypted = await decryptQueueEnvelope(key.rawBytes, envelope, {
                     workspace: opaqueWorkspace,
                     jobId: payload.jobId ?? envelope.jobId,
+                    keyId: key.record.keyId,
                     field: envelope.field,
                     direction: envelope.direction,
+                    version: QUEUE_ENVELOPE_VERSION,
                   });
                 } catch (err) {
                   if (err instanceof QueueKeyMismatchError) {
@@ -820,8 +821,10 @@ export class ConfidentialTransport {
                     decrypted = await decryptQueueEnvelope(refreshed.rawBytes, envelope, {
                       workspace: opaqueWorkspace,
                       jobId: payload.jobId ?? envelope.jobId,
+                      keyId: refreshed.record.keyId,
                       field: envelope.field,
                       direction: envelope.direction,
+                      version: QUEUE_ENVELOPE_VERSION,
                     });
                   }
                 }

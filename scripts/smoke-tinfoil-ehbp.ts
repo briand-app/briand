@@ -3,16 +3,31 @@
  * embeddings, vision, speech STT/TTS, `/v1/realtime` gating, and negative security checks.
  *
  * Usage:
- *   node --import tsx scripts/smoke-tinfoil-ehbp.ts           # auto: --local when TINFOIL_API_KEY is unset
- *   node --import tsx scripts/smoke-tinfoil-ehbp.ts --local   # local real-EHBP mock enclave harness
- *   TINFOIL_API_KEY=... TINFOIL_PROXY_URL=https://... \
- *     node --import tsx scripts/smoke-tinfoil-ehbp.ts --live  # live Tinfoil EHBP run (paid)
+ *   node --import tsx scripts/smoke-tinfoil-ehbp.ts
+ *     # auto: runs --local mock EHBP harness
+ *   node --import tsx scripts/smoke-tinfoil-ehbp.ts --local
+ *     # explicit local real-EHBP mock enclave harness (no API key required)
+ *   TINFOIL_API_KEY=... node --import tsx scripts/smoke-tinfoil-ehbp.ts --live
+ *     # starts an ephemeral 127.0.0.1 blind HTTP proxy injecting TINFOIL_API_KEY
+ *     # upstream to https://inference.tinfoil.sh (never places TINFOIL_API_KEY
+ *     # inside TinfoilEhbpTransport)
+ *   TINFOIL_PROXY_URL=https://... TINFOIL_WORKER_PROXY_TOKEN=... \
+ *     node --import tsx scripts/smoke-tinfoil-ehbp.ts --live
+ *     # uses an external blind proxy with a short-lived worker bearer token
  *
  * Never prints prompts, transcripts, API keys, raw provider bodies, or generation IDs.
  */
 import assert from 'node:assert/strict';
+import { randomBytes, timingSafeEqual } from 'node:crypto';
+import { createServer, type IncomingMessage, type ServerResponse } from 'node:http';
+import { pathToFileURL } from 'node:url';
 import {
+  APPROVED_BLIND_PROXY_PATHS,
   DEFAULT_TINFOIL_MODELS,
+  EHBP_ENCAPSULATED_KEY_HEADER,
+  EHBP_RESPONSE_NONCE_HEADER,
+  ENCLAVE_URL_HEADER,
+  PINNED_TINFOIL_ORIGIN,
   PINNED_TINFOIL_SDK_VERSION,
   TinfoilEhbpError,
   TinfoilEhbpProvider,
@@ -190,34 +205,209 @@ async function runLocal() {
   }
 }
 
+const APPROVED_PROXY_PATH_SET: ReadonlySet<string> = new Set(APPROVED_BLIND_PROXY_PATHS);
+const EPHEMERAL_PROXY_PREFIX = '/tinfoil';
+
+function bearerEquals(headerValue: string | undefined, expectedToken: string): boolean {
+  if (!headerValue?.startsWith('Bearer ')) return false;
+  const actual = Buffer.from(headerValue.slice(7), 'utf8');
+  const expected = Buffer.from(expectedToken, 'utf8');
+  return actual.byteLength === expected.byteLength && timingSafeEqual(actual, expected);
+}
+
+/**
+ * Starts an ephemeral loopback-only blind HTTP proxy that holds `TINFOIL_API_KEY`
+ * outside `TinfoilEhbpTransport`, enforces the exact 4 approved paths and
+ * `Ehbp-Encapsulated-Key`, refuses redirects, forwards opaque EHBP ciphertext to
+ * `https://inference.tinfoil.sh`, and preserves `ehbp-response-nonce` back.
+ */
+export async function startEphemeralBlindProxy(options: {
+  apiKey: string;
+  workerProxyToken: string;
+  upstreamOrigin?: string;
+  fetchImpl?: typeof fetch;
+}): Promise<{ proxyURL: string; close: () => Promise<void> }> {
+  const upstreamOrigin = options.upstreamOrigin ?? PINNED_TINFOIL_ORIGIN;
+  const send = options.fetchImpl ?? fetch;
+
+  const handler = async (req: IncomingMessage, res: ServerResponse) => {
+    try {
+      if (req.method !== 'POST') {
+        res.writeHead(405, { 'Content-Type': 'application/json' });
+        res.end(JSON.stringify({ error: 'method_not_allowed' }));
+        return;
+      }
+      if (!bearerEquals(req.headers.authorization, options.workerProxyToken)) {
+        res.writeHead(401, { 'Content-Type': 'application/json' });
+        res.end(JSON.stringify({ error: 'unauthorized' }));
+        return;
+      }
+      const rawUrl = req.url ?? '';
+      if (
+        rawUrl.includes('?') ||
+        rawUrl.includes('#') ||
+        rawUrl.includes('..') ||
+        rawUrl.includes('\\') ||
+        rawUrl.includes('//') ||
+        /%2e|%2f|%5c|%00/i.test(rawUrl)
+      ) {
+        res.writeHead(403, { 'Content-Type': 'application/json' });
+        res.end(JSON.stringify({ error: 'path_not_allowed' }));
+        return;
+      }
+      if (!rawUrl.startsWith(`${EPHEMERAL_PROXY_PREFIX}/`)) {
+        res.writeHead(403, { 'Content-Type': 'application/json' });
+        res.end(JSON.stringify({ error: 'path_not_allowed' }));
+        return;
+      }
+      const apiPath = rawUrl.slice(EPHEMERAL_PROXY_PREFIX.length);
+      if (!APPROVED_PROXY_PATH_SET.has(apiPath)) {
+        res.writeHead(403, { 'Content-Type': 'application/json' });
+        res.end(JSON.stringify({ error: 'path_not_allowed' }));
+        return;
+      }
+      const encKey = req.headers[EHBP_ENCAPSULATED_KEY_HEADER];
+      if (typeof encKey !== 'string' || !encKey.trim()) {
+        res.writeHead(400, { 'Content-Type': 'application/json' });
+        res.end(JSON.stringify({ error: 'missing_ehbp_encapsulated_key' }));
+        return;
+      }
+      const enclaveUrl = req.headers[ENCLAVE_URL_HEADER];
+      if (typeof enclaveUrl !== 'string' || enclaveUrl !== PINNED_TINFOIL_ORIGIN) {
+        res.writeHead(403, { 'Content-Type': 'application/json' });
+        res.end(JSON.stringify({ error: 'enclave_url_not_allowed' }));
+        return;
+      }
+
+      const chunks: Buffer[] = [];
+      for await (const chunk of req) {
+        chunks.push(Buffer.isBuffer(chunk) ? chunk : Buffer.from(chunk));
+      }
+      const bodyBytes = Buffer.concat(chunks);
+
+      const upstreamHeaders = new Headers({
+        Authorization: `Bearer ${options.apiKey}`,
+        [ENCLAVE_URL_HEADER]: PINNED_TINFOIL_ORIGIN,
+        [EHBP_ENCAPSULATED_KEY_HEADER]: encKey,
+      });
+      const contentType = req.headers['content-type'];
+      if (typeof contentType === 'string' && contentType) {
+        upstreamHeaders.set('Content-Type', contentType);
+      }
+      const accept = req.headers.accept;
+      if (typeof accept === 'string' && accept) {
+        upstreamHeaders.set('Accept', accept);
+      }
+
+      const targetUrl = new URL(apiPath.replace(/^\//, ''), `${upstreamOrigin}/`);
+      const upstreamRes = await send(targetUrl.href, {
+        method: 'POST',
+        headers: upstreamHeaders,
+        body: bodyBytes,
+        redirect: 'manual',
+      });
+
+      if (upstreamRes.type === 'opaqueredirect' || (upstreamRes.status >= 300 && upstreamRes.status < 400)) {
+        await upstreamRes.body?.cancel().catch(() => {});
+        res.writeHead(502, { 'Content-Type': 'application/json' });
+        res.end(JSON.stringify({ error: 'redirect_refused' }));
+        return;
+      }
+
+      const responseHeaders: Record<string, string> = {};
+      const resContentType = upstreamRes.headers.get('content-type');
+      if (resContentType) responseHeaders['Content-Type'] = resContentType;
+      const responseNonce = upstreamRes.headers.get(EHBP_RESPONSE_NONCE_HEADER);
+      if (responseNonce) responseHeaders[EHBP_RESPONSE_NONCE_HEADER] = responseNonce;
+
+      res.writeHead(upstreamRes.status, responseHeaders);
+      if (!upstreamRes.body) {
+        res.end();
+        return;
+      }
+      const reader = upstreamRes.body.getReader();
+      try {
+        while (true) {
+          const { done, value } = await reader.read();
+          if (done) break;
+          if (value && value.byteLength > 0) res.write(value);
+        }
+      } finally {
+        reader.releaseLock();
+      }
+      res.end();
+    } catch {
+      if (!res.headersSent) {
+        res.writeHead(502, { 'Content-Type': 'application/json' });
+      }
+      res.end(JSON.stringify({ error: 'proxy_error' }));
+    }
+  };
+
+  const server = createServer((req, res) => {
+    void handler(req, res);
+  });
+  await new Promise<void>(resolve => server.listen(0, '127.0.0.1', resolve));
+  const address = server.address();
+  if (!address || typeof address === 'string') {
+    throw new Error('Failed to bind ephemeral blind proxy.');
+  }
+  return {
+    proxyURL: `http://127.0.0.1:${address.port}${EPHEMERAL_PROXY_PREFIX}`,
+    close: () => new Promise<void>(resolve => server.close(() => resolve())),
+  };
+}
+
 async function runLive() {
+  const proxyURL = process.env.TINFOIL_PROXY_URL?.trim();
+  if (proxyURL) {
+    const workerProxyToken = process.env.TINFOIL_WORKER_PROXY_TOKEN?.trim();
+    if (!workerProxyToken) {
+      console.error('TINFOIL_WORKER_PROXY_TOKEN is required when TINFOIL_PROXY_URL is set.');
+      process.exit(1);
+    }
+    const provider = await TinfoilEhbpProvider.create({
+      proxyURL,
+      workerProxyToken,
+      mode: 'router-ehbp',
+    });
+    try {
+      await runModalities(provider, provider.transport, 'live-tinfoil-ehbp-proxy');
+    } finally {
+      await provider.close();
+    }
+    return;
+  }
+
   const apiKey = process.env.TINFOIL_API_KEY?.trim();
   if (!apiKey) {
-    console.error('TINFOIL_API_KEY is not set; refusing live smoke run.');
+    console.error('Set TINFOIL_API_KEY (or TINFOIL_PROXY_URL + TINFOIL_WORKER_PROXY_TOKEN) for --live runs.');
     process.exit(1);
   }
-  const proxyURL = process.env.TINFOIL_PROXY_URL?.trim();
-  if (!proxyURL) {
-    console.error('TINFOIL_PROXY_URL must point to the confidential blind proxy for --live runs.');
-    process.exit(1);
-  }
-  const workerProxyToken = process.env.TINFOIL_WORKER_PROXY_TOKEN?.trim() || apiKey;
-  const provider = await TinfoilEhbpProvider.create({
-    proxyURL,
-    workerProxyToken,
-    mode: 'router-ehbp',
-  });
+  const workerProxyToken = randomBytes(32).toString('base64url');
+  const proxy = await startEphemeralBlindProxy({ apiKey, workerProxyToken });
+  let provider: TinfoilEhbpProvider | undefined;
   try {
-    await runModalities(provider, provider.transport, 'live-tinfoil-ehbp');
+    provider = await TinfoilEhbpProvider.create({
+      proxyURL: proxy.proxyURL,
+      workerProxyToken,
+      mode: 'router-ehbp',
+      allowLoopbackProxyForTests: true,
+    });
+    await runModalities(provider, provider.transport, 'live-tinfoil-ehbp-ephemeral-proxy');
   } finally {
-    await provider.close();
+    await provider?.close().catch(() => {});
+    await proxy.close();
   }
 }
 
-const args = new Set(process.argv.slice(2));
-const useLive = args.has('--live');
-if (useLive) {
-  await runLive();
-} else {
-  await runLocal();
+const isEntrypoint = process.argv[1] && import.meta.url === pathToFileURL(process.argv[1]).href;
+if (isEntrypoint) {
+  const args = new Set(process.argv.slice(2));
+  const useLive = args.has('--live');
+  if (useLive) {
+    await runLive();
+  } else {
+    await runLocal();
+  }
 }

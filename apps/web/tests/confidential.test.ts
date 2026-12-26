@@ -19,19 +19,23 @@ import {
   CONFIDENTIAL_CHANNEL_VERSION,
   QUEUE_ENVELOPE_VERSION,
   QueueKeyMismatchError,
+  RELEASE_MANIFEST_DOMAIN,
   WORKSPACE_SECRETS_PROTOCOL_URI,
   WorkspaceSecretsProtocol,
   checkClockSanity,
+  computeGcpMrOwner,
   computeReportDataCommitment,
+  constantTimeEqual,
   createConfidentialChannel,
   decryptQueueEnvelope,
   deriveUserKeyId,
-  encodeLengthPrefixed,
   encryptQueueEnvelope,
   generateWorkspaceUserKey,
   generateX25519RawKeyPair,
   sealWorkerCredentials,
   selectCanonicalUserKeyRecord,
+  serializeReleaseManifestPayload,
+  signReleaseManifest,
   standardAppHasSharedAccessWarning,
   unsealWorkerCredentials,
   validateWorkspaceUserKeyRecord,
@@ -39,9 +43,11 @@ import {
   type ConfidentialChannelBinding,
   type ConfidentialChannelFrame,
   type PinnedManifestPublicKey,
+  type ReleaseManifestMeasurements,
   type ReleaseManifestPayload,
   type SignedReleaseManifest,
   type TdxVerifierBackend,
+  type TdxVerifyRequest,
 } from '../src/confidential/contracts';
 import { ConfidentialTransport, resolveOpaqueWorkspaceId, type WebSocketLike } from '../src/confidential/transport';
 import {
@@ -53,82 +59,121 @@ import {
 const NOW_SEC = Math.floor(Date.parse('2026-12-26T04:00:00Z') / 1000);
 const BUILD_SEC = Math.floor(Date.parse('2026-12-20T00:00:00Z') / 1000);
 
-async function makeSignedManifest(overrides: Partial<ReleaseManifestPayload> = {}): Promise<{
+const TEST_PROJECT_NUMBER = '123456789012';
+const TEST_INSTANCE_ID = '2388010074548373083';
+const TEST_ZONE = 'us-central1-a';
+const TEST_MEASUREMENTS: ReleaseManifestMeasurements = {
+  mrTd: 'aa'.repeat(48),
+  rtMr0: '11'.repeat(48),
+  rtMr1: '22'.repeat(48),
+  rtMr2: '33'.repeat(48),
+  rtMr3: '44'.repeat(48),
+  expectedCmdline: 'console=ttyS0 root=/dev/dm-0 ro dm-mod.create=verity',
+  expectedDmVerityRootHash: 'dd'.repeat(32),
+  allowedGcpProjects: ['enbox-517120'],
+  allowedGcpZones: [TEST_ZONE],
+};
+
+async function makeSignedManifest(
+  overrides: Partial<Omit<ReleaseManifestPayload, 'measurements'>> & {
+    measurements?: Partial<ReleaseManifestMeasurements>;
+  } = {},
+  keyId = 'rel-key-1',
+): Promise<{
   manifest: SignedReleaseManifest;
   pinnedKey: PinnedManifestPublicKey;
+  privateKey: CryptoKey;
 }> {
   const pair = (await crypto.subtle.generateKey({ name: 'Ed25519' }, true, ['sign', 'verify'])) as CryptoKeyPair;
-  const rawPub = new Uint8Array(await crypto.subtle.exportKey('raw', pair.publicKey));
+  const jwk = await crypto.subtle.exportKey('jwk', pair.publicKey);
+  if (jwk.kty !== 'OKP' || jwk.crv !== 'Ed25519' || typeof jwk.x !== 'string') {
+    throw new Error('Unexpected Ed25519 JWK shape.');
+  }
+  const { measurements: measurementOverrides, ...rest } = overrides;
   const payload: ReleaseManifestPayload = {
     schemaVersion: 1,
-    channel: 'private-prod',
-    version: '0.1.0',
+    releaseId: 'rel-2026-12-26',
+    channel: 'private-experimental',
     imageBuildTimeSeconds: BUILD_SEC,
     expiresAtSeconds: NOW_SEC + 86_400,
-    mrTd: 'aa'.repeat(48),
-    rtMrs: {
-      rtMr0: '11'.repeat(48),
-      rtMr1: '22'.repeat(48),
-      rtMr2: '33'.repeat(48),
-      rtMr3: '44'.repeat(48),
+    measurements: {
+      ...TEST_MEASUREMENTS,
+      ...measurementOverrides,
     },
-    allowedProjects: ['enbox-517120'],
-    allowedZones: ['us-central1-a'],
-    expectedCmdlineHash: 'cc'.repeat(32),
-    expectedVerityRootHash: 'dd'.repeat(32),
+    tdAttributesPolicy: {
+      requireDebugOff: true,
+      requirePerfmonOff: true,
+      requireSeptVeDisable: true,
+      rejectMigratable: true,
+    },
+    trustRootsSha256: 'cc'.repeat(32),
     buildFingerprint: 'sha256:test-fingerprint',
-    ...overrides,
+    ...rest,
   };
-  const canonical = encodeLengthPrefixed('briand-release-manifest-v1', JSON.stringify(payload));
-  const sig = new Uint8Array(await crypto.subtle.sign({ name: 'Ed25519' }, pair.privateKey, canonical as BufferSource));
+  const manifest = await signReleaseManifest(payload, pair.privateKey, keyId);
   return {
-    manifest: { keyId: 'rel-key-1', payload, signature: toBase64Url(sig) },
-    pinnedKey: { keyId: 'rel-key-1', publicKeyBase64Url: toBase64Url(rawPub) },
+    manifest,
+    pinnedKey: { keyId, publicKeyJwk: { kty: 'OKP', crv: 'Ed25519', x: jwk.x } },
+    privateKey: pair.privateKey,
   };
 }
 
 function makeMockVerifierBackend(
-  reportData: Uint8Array,
   overrides: Partial<{
-    debug: boolean;
-    perfmon: boolean;
-    septVeDisable: boolean;
     mrTd: string;
+    mrOwner: string;
     rtMr3: string;
-    cmdlineHash: string;
+    cmdline: string;
     verityRootHash: string;
+    debug: boolean;
     fail: { code: string; reason: string };
   }> = {},
 ): TdxVerifierBackend {
   return {
-    async verifyQuote() {
+    verify(request: TdxVerifyRequest) {
       if (overrides.fail) return { ok: false, ...overrides.fail };
+      if (overrides.debug) {
+        return { ok: false, code: 'TD_ATTRIBUTES_INVALID', reason: 'TD DEBUG bit is set.' };
+      }
+      if (!constantTimeEqual(request.expectedReportData, expectedReportDataForMock)) {
+        return { ok: false, code: 'REPORT_DATA_MISMATCH', reason: 'Quote report_data does not match.' };
+      }
+      const mrTd = overrides.mrTd ?? TEST_MEASUREMENTS.mrTd;
+      if (mrTd !== request.expectedMrTd) {
+        return { ok: false, code: 'MRTD_MISMATCH', reason: 'MR_TD mismatch.' };
+      }
+      const rtMr3 = overrides.rtMr3 ?? TEST_MEASUREMENTS.rtMr3!;
+      if (request.expectedRtMrs?.rtMr3 && rtMr3 !== request.expectedRtMrs.rtMr3) {
+        return { ok: false, code: 'RTMR_MISMATCH', reason: 'RT_MR[3] mismatch.' };
+      }
+      if ((overrides.cmdline ?? TEST_MEASUREMENTS.expectedCmdline) !== request.expectedCmdline) {
+        return { ok: false, code: 'CCEL_CMDLINE_MISMATCH', reason: 'CCEL cmdline mismatch.' };
+      }
+      if (
+        (overrides.verityRootHash ?? TEST_MEASUREMENTS.expectedDmVerityRootHash) !== request.expectedDmVerityRootHash
+      ) {
+        return { ok: false, code: 'CCEL_VERITY_MISMATCH', reason: 'CCEL dm-verity root hash mismatch.' };
+      }
       return {
         ok: true,
         tcbStatus: 'UpToDate',
         advisoryIds: [],
-        mrTd: overrides.mrTd ?? 'aa'.repeat(48),
-        mrOwner: 'enbox-517120/us-central1-a/1234567890',
+        mrTd,
+        mrOwner: overrides.mrOwner ?? '00'.repeat(48),
         rtMrs: {
-          rtMr0: '11'.repeat(48),
-          rtMr1: '22'.repeat(48),
-          rtMr2: '33'.repeat(48),
-          rtMr3: overrides.rtMr3 ?? '44'.repeat(48),
+          rtMr0: TEST_MEASUREMENTS.rtMr0!,
+          rtMr1: TEST_MEASUREMENTS.rtMr1!,
+          rtMr2: TEST_MEASUREMENTS.rtMr2!,
+          rtMr3,
         },
-        reportData,
-        tdAttributes: {
-          debug: overrides.debug ?? false,
-          perfmon: overrides.perfmon ?? false,
-          septVeDisable: overrides.septVeDisable ?? true,
-        },
-        ccel: {
-          cmdlineHash: overrides.cmdlineHash ?? 'cc'.repeat(32),
-          verityRootHash: overrides.verityRootHash ?? 'dd'.repeat(32),
-        },
+        quoteVersion: 4,
+        ccelVerified: true,
       };
     },
   };
 }
+
+let expectedReportDataForMock = new Uint8Array(64);
 
 const dummyCollateral = {
   pckCrlIssuerChain: 'mock',
@@ -166,19 +211,21 @@ describe('confidential vault & singleton K_user', () => {
     const k1 = await generateWorkspaceUserKey('2026-12-26T01:00:00Z');
     const k2 = await generateWorkspaceUserKey('2026-12-26T01:00:00Z');
     const k3 = await generateWorkspaceUserKey('2026-12-26T00:59:59Z');
-    expect(validateWorkspaceUserKeyRecord(k1)).toBe(true);
-    expect(k1.keyId).toBe(await deriveUserKeyId(fromBase64Url(k1.kUser)));
+    const validated = await validateWorkspaceUserKeyRecord(k1.record);
+    expect(validated.keyId).toBe(k1.keyId);
+    expect(k1.keyId).toBe(await deriveUserKeyId(k1.keyBytes));
+    expect(k1.keyId).toBe(await deriveUserKeyId(fromBase64Url(k1.record.kUser)));
 
     const winner = selectCanonicalUserKeyRecord([
-      { id: 'rec-b', dateCreated: '2026-12-26T01:00:00Z', data: k1 },
-      { id: 'rec-a', dateCreated: '2026-12-26T01:00:00Z', data: k2 },
-      { id: 'rec-z', dateCreated: '2026-12-26T00:59:59Z', data: k3 },
+      { id: 'rec-b', dateCreated: '2026-12-26T01:00:00Z', data: k1.record },
+      { id: 'rec-a', dateCreated: '2026-12-26T01:00:00Z', data: k2.record },
+      { id: 'rec-z', dateCreated: '2026-12-26T00:59:59Z', data: k3.record },
     ]);
     expect(winner?.id).toBe('rec-z');
 
     const tieWinner = selectCanonicalUserKeyRecord([
-      { id: 'rec-b', dateCreated: '2026-12-26T01:00:00Z', data: k1 },
-      { id: 'rec-a', dateCreated: '2026-12-26T01:00:00Z', data: k2 },
+      { id: 'rec-b', dateCreated: '2026-12-26T01:00:00Z', data: k1.record },
+      { id: 'rec-a', dateCreated: '2026-12-26T01:00:00Z', data: k2.record },
     ]);
     expect(tieWinner?.id).toBe('rec-a');
   });
@@ -258,6 +305,15 @@ describe('offline attestation verification & clock sanity', () => {
     verificationStore.reset();
   });
 
+  it('serializes release manifests using @briand/shared domain-separated canonical JSON', async () => {
+    const { manifest } = await makeSignedManifest();
+    const serialized = new TextDecoder().decode(serializeReleaseManifestPayload(manifest.payload));
+    expect(serialized.startsWith(`${RELEASE_MANIFEST_DOMAIN}\0{`)).toBe(true);
+    const parsedJson = serialized.slice(RELEASE_MANIFEST_DOMAIN.length + 1);
+    const keys = Object.keys(JSON.parse(parsedJson) as Record<string, unknown>);
+    expect(keys).toEqual([...keys].sort());
+  });
+
   it('enforces image build date floor and ±5–10 min clock buffer with user-friendly message', () => {
     expect(
       checkClockSanity({
@@ -274,7 +330,7 @@ describe('offline attestation verification & clock sanity', () => {
     });
     expect(beforeBuild.ok).toBe(false);
     if (!beforeBuild.ok) {
-      expect(beforeBuild.code).toBe('CLOCK_BEFORE_BUILD');
+      expect(beforeBuild.code).toBe('CLOCK_BEFORE_IMAGE_BUILD');
       expect(beforeBuild.userMessage.toLowerCase()).toContain('device time');
     }
 
@@ -321,12 +377,17 @@ describe('offline attestation verification & clock sanity', () => {
   });
 
   it('rejects DEBUG=1, tampered manifest, wrong RT_MR[3], altered CCEL cmdline, and swapped challenge', async () => {
-    const { manifest, pinnedKey } = await makeSignedManifest();
+    const mrOwner = await computeGcpMrOwner({
+      projectNumber: TEST_PROJECT_NUMBER,
+      zone: TEST_ZONE,
+      instanceId: TEST_INSTANCE_ID,
+    });
+    const { manifest, pinnedKey } = await makeSignedManifest({ measurements: { allowedMrOwners: [mrOwner] } });
     const browserKeys = await generateX25519RawKeyPair();
     const workerKeys = await generateX25519RawKeyPair();
     const challengeB = toBase64Url(crypto.getRandomValues(new Uint8Array(32)));
     const sessionId = 'sess-valid-1';
-    const reportData = await computeReportDataCommitment({
+    expectedReportDataForMock = await computeReportDataCommitment({
       challengeB,
       pkB: browserKeys.publicKeyBase64Url,
       pkW: workerKeys.publicKeyBase64Url,
@@ -339,15 +400,20 @@ describe('offline attestation verification & clock sanity', () => {
       ccel: toBase64Url(new Uint8Array([10, 20, 30])),
       collateral: dummyCollateral,
       guestTimeSeconds: NOW_SEC,
-      gcpPzid: { projectId: 'enbox-517120', zone: 'us-central1-a', instanceId: '1234567890' },
+      gcpPzid: {
+        projectId: 'enbox-517120',
+        projectNumber: TEST_PROJECT_NUMBER,
+        zone: TEST_ZONE,
+        instanceId: TEST_INSTANCE_ID,
+      },
       pkW: workerKeys.publicKeyBase64Url,
       sessionId,
       role: 'worker',
       manifest,
     };
 
-    // Valid baseline passes and updates badge store to 'active'.
-    setTdxVerifierBackendForTesting(makeMockVerifierBackend(reportData));
+    // Valid baseline passes and updates badge store to 'active' with clockSkewSeconds.
+    setTdxVerifierBackendForTesting(makeMockVerifierBackend({ mrOwner }));
     const okRes = await verifyWorkerAttestation({
       evidence,
       challengeB,
@@ -357,10 +423,12 @@ describe('offline attestation verification & clock sanity', () => {
       browserTimeSeconds: NOW_SEC,
     });
     expect(okRes.ok).toBe(true);
+    if (okRes.ok) expect(okRes.clockSkewSeconds).toBe(0);
     expect(verificationStore.getSnapshot().phase).toBe('active');
+    expect(verificationStore.getSnapshot().clockSkewSeconds).toBe(0);
 
     // DEBUG=1 fails.
-    setTdxVerifierBackendForTesting(makeMockVerifierBackend(reportData, { debug: true }));
+    setTdxVerifierBackendForTesting(makeMockVerifierBackend({ mrOwner, debug: true }));
     const debugRes = await verifyWorkerAttestation({
       evidence,
       challengeB,
@@ -373,7 +441,7 @@ describe('offline attestation verification & clock sanity', () => {
     if (!debugRes.ok) expect(debugRes.code).toBe('TD_ATTRIBUTES_INVALID');
 
     // Wrong RT_MR[3] fails.
-    setTdxVerifierBackendForTesting(makeMockVerifierBackend(reportData, { rtMr3: 'ff'.repeat(48) }));
+    setTdxVerifierBackendForTesting(makeMockVerifierBackend({ mrOwner, rtMr3: 'ff'.repeat(48) }));
     const rtmrRes = await verifyWorkerAttestation({
       evidence,
       challengeB,
@@ -385,8 +453,8 @@ describe('offline attestation verification & clock sanity', () => {
     expect(rtmrRes.ok).toBe(false);
     if (!rtmrRes.ok) expect(rtmrRes.code).toBe('RTMR_MISMATCH');
 
-    // Altered CCEL cmdline hash fails.
-    setTdxVerifierBackendForTesting(makeMockVerifierBackend(reportData, { cmdlineHash: 'ee'.repeat(32) }));
+    // Altered CCEL cmdline fails.
+    setTdxVerifierBackendForTesting(makeMockVerifierBackend({ mrOwner, cmdline: 'console=ttyS0 init=/bin/sh' }));
     const ccelRes = await verifyWorkerAttestation({
       evidence,
       challengeB,
@@ -399,7 +467,7 @@ describe('offline attestation verification & clock sanity', () => {
     if (!ccelRes.ok) expect(ccelRes.code).toBe('CCEL_CMDLINE_MISMATCH');
 
     // Swapped challenge fails report_data check.
-    setTdxVerifierBackendForTesting(makeMockVerifierBackend(reportData));
+    setTdxVerifierBackendForTesting(makeMockVerifierBackend({ mrOwner }));
     const wrongChallenge = toBase64Url(crypto.getRandomValues(new Uint8Array(32)));
     const challengeRes = await verifyWorkerAttestation({
       evidence,
@@ -412,9 +480,9 @@ describe('offline attestation verification & clock sanity', () => {
     expect(challengeRes.ok).toBe(false);
     if (!challengeRes.ok) expect(challengeRes.code).toBe('REPORT_DATA_MISMATCH');
 
-    // Unpinned manifest key fails.
-    const other = await makeSignedManifest();
-    const unpinnedRes = await verifyWorkerAttestation({
+    // Tampered manifest with pinned keyId fails signature check.
+    const other = await makeSignedManifest({ measurements: { allowedMrOwners: [mrOwner] } });
+    const tamperedRes = await verifyWorkerAttestation({
       evidence: { ...evidence, manifest: other.manifest },
       challengeB,
       pkB: browserKeys.publicKeyBase64Url,
@@ -422,8 +490,21 @@ describe('offline attestation verification & clock sanity', () => {
       pinnedManifestKeys: [pinnedKey],
       browserTimeSeconds: NOW_SEC,
     });
+    expect(tamperedRes.ok).toBe(false);
+    if (!tamperedRes.ok) expect(tamperedRes.code).toBe('MANIFEST_SIGNATURE_INVALID');
+
+    // Unpinned manifest keyId fails trust check.
+    const unpinnedKeyManifest = await makeSignedManifest({ measurements: { allowedMrOwners: [mrOwner] } }, 'rel-key-2');
+    const unpinnedRes = await verifyWorkerAttestation({
+      evidence: { ...evidence, manifest: unpinnedKeyManifest.manifest },
+      challengeB,
+      pkB: browserKeys.publicKeyBase64Url,
+      sessionId,
+      pinnedManifestKeys: [pinnedKey],
+      browserTimeSeconds: NOW_SEC,
+    });
     expect(unpinnedRes.ok).toBe(false);
-    if (!unpinnedRes.ok) expect(unpinnedRes.code).toBe('MANIFEST_SIGNATURE_INVALID');
+    if (!unpinnedRes.ok) expect(unpinnedRes.code).toBe('MANIFEST_KEY_UNTRUSTED');
   });
 });
 
@@ -447,7 +528,7 @@ describe('bidirectional confidential channel, HPKE seal, and queue AEAD', () => 
       isInitiator: true,
     });
     const workerCh = await createConfidentialChannel({
-      binding,
+      binding: { ...binding, role: 'worker', peerRole: 'browser' },
       localPrivateKey: workerKeys.privateKey,
       isInitiator: false,
     });
@@ -491,7 +572,7 @@ describe('bidirectional confidential channel, HPKE seal, and queue AEAD', () => 
     const userKey = await generateWorkspaceUserKey();
     const sealed = await sealWorkerCredentials(binding, workerKeys.publicKeyBase64Url, {
       delegatedDwnSession: { token: 'SECRET_DELEGATE' },
-      userKey,
+      userKey: userKey.record,
     });
     const unsealed = await unsealWorkerCredentials<{ delegatedDwnSession: { token: string } }>(
       sealed,
@@ -501,9 +582,9 @@ describe('bidirectional confidential channel, HPKE seal, and queue AEAD', () => 
     expect(unsealed.delegatedDwnSession.token).toBe('SECRET_DELEGATE');
     await expect(unsealWorkerCredentials(sealed, wrongWorkerKeys.privateKey, binding)).rejects.toThrow();
 
-    const rawK = fromBase64Url(userKey.kUser);
+    const rawK = userKey.keyBytes;
     const otherKey = await generateWorkspaceUserKey();
-    const rawOther = fromBase64Url(otherKey.kUser);
+    const rawOther = otherKey.keyBytes;
 
     const env = await encryptQueueEnvelope(
       rawK,
@@ -513,7 +594,6 @@ describe('bidirectional confidential channel, HPKE seal, and queue AEAD', () => 
         keyId: userKey.keyId,
         field: 'submission',
         direction: 'browser_to_worker',
-        version: QUEUE_ENVELOPE_VERSION,
       },
       { text: 'CANARY_QUEUE_SECRET' },
     );
@@ -522,8 +602,10 @@ describe('bidirectional confidential channel, HPKE seal, and queue AEAD', () => 
     const dec = await decryptQueueEnvelope<{ text: string }>(rawK, env, {
       workspace: 'did:dht:owner1',
       jobId: 'job-1',
+      keyId: userKey.keyId,
       field: 'submission',
       direction: 'browser_to_worker',
+      version: QUEUE_ENVELOPE_VERSION,
     });
     expect(dec.text).toBe('CANARY_QUEUE_SECRET');
 
@@ -535,8 +617,10 @@ describe('bidirectional confidential channel, HPKE seal, and queue AEAD', () => 
         {
           workspace: 'did:dht:owner1',
           jobId: 'job-1',
+          keyId: userKey.keyId,
           field: 'result',
           direction: 'browser_to_worker',
+          version: QUEUE_ENVELOPE_VERSION,
         },
       ),
     ).rejects.toThrow();
@@ -546,8 +630,10 @@ describe('bidirectional confidential channel, HPKE seal, and queue AEAD', () => 
       decryptQueueEnvelope(rawOther, env, {
         workspace: 'did:dht:owner1',
         jobId: 'job-1',
+        keyId: otherKey.keyId,
         field: 'submission',
         direction: 'browser_to_worker',
+        version: QUEUE_ENVELOPE_VERSION,
       }),
     ).rejects.toBeInstanceOf(QueueKeyMismatchError);
   });
@@ -568,10 +654,20 @@ describe('ConfidentialTransport end-to-end encrypted RPC + canary inspection', (
     const CANARY_DELEGATE = 'CANARY-DELEGATE-4e8a1b2c';
     const CANARY_KUSER_HINT = 'CANARY-REPLY-6c5d9a0e';
 
+    const nowSec = Math.floor(Date.now() / 1000);
     setConfidentialModeForTesting(true);
     setConfidentialApiOriginForTesting('https://private-api.briand.app');
-    setImageBuildTimeForTesting(BUILD_SEC);
-    const { manifest, pinnedKey } = await makeSignedManifest();
+    setImageBuildTimeForTesting(Math.min(BUILD_SEC, nowSec - 60));
+    const mrOwner = await computeGcpMrOwner({
+      projectNumber: TEST_PROJECT_NUMBER,
+      zone: TEST_ZONE,
+      instanceId: TEST_INSTANCE_ID,
+    });
+    const { manifest, pinnedKey } = await makeSignedManifest({
+      imageBuildTimeSeconds: Math.min(BUILD_SEC, nowSec - 60),
+      expiresAtSeconds: nowSec + 86_400,
+      measurements: { allowedMrOwners: [mrOwner] },
+    });
     setPinnedManifestKeysForTesting([pinnedKey]);
 
     const workerKeys = await generateX25519RawKeyPair();
@@ -619,14 +715,14 @@ describe('ConfidentialTransport end-to-end encrypted RPC + canary inspection', (
       }
       private async handle(msg: any) {
         if (msg.type === 'browser_hello') {
-          const reportData = await computeReportDataCommitment({
+          expectedReportDataForMock = await computeReportDataCommitment({
             challengeB: msg.challengeB,
             pkB: msg.pkB,
             pkW: workerKeys.publicKeyBase64Url,
             sessionId: msg.sessionId,
             role: 'worker',
           });
-          setTdxVerifierBackendForTesting(makeMockVerifierBackend(reportData));
+          setTdxVerifierBackendForTesting(makeMockVerifierBackend({ mrOwner }));
           this.binding = {
             version: CONFIDENTIAL_CHANNEL_VERSION,
             sessionId: msg.sessionId,
@@ -640,7 +736,7 @@ describe('ConfidentialTransport end-to-end encrypted RPC + canary inspection', (
             peerRole: 'worker',
           };
           this.workerChannel = await createConfidentialChannel({
-            binding: this.binding,
+            binding: { ...this.binding, role: 'worker', peerRole: 'browser' },
             localPrivateKey: workerKeys.privateKey,
             isInitiator: false,
           });
@@ -650,15 +746,18 @@ describe('ConfidentialTransport end-to-end encrypted RPC + canary inspection', (
             quote: toBase64Url(new Uint8Array(64).fill(3)),
             ccel: toBase64Url(new Uint8Array([1, 2, 3])),
             collateral: dummyCollateral,
-            guestTimeSeconds: Math.floor(Date.now() / 1000),
-            gcpPzid: { projectId: 'enbox-517120', zone: 'us-central1-a', instanceId: '999' },
+            guestTimeSeconds: nowSec,
+            gcpPzid: {
+              projectId: 'enbox-517120',
+              projectNumber: TEST_PROJECT_NUMBER,
+              zone: TEST_ZONE,
+              instanceId: TEST_INSTANCE_ID,
+            },
             pkW: workerKeys.publicKeyBase64Url,
             sessionId: msg.sessionId,
             role: 'worker',
-            manifest: (await makeSignedManifest({ expiresAtSeconds: Math.floor(Date.now() / 1000) + 3600 })).manifest,
+            manifest,
           };
-          // Re-sign manifest with the pinned key so signature matches.
-          evidence.manifest = manifest;
           for (const fn of this.listeners.get('message') ?? []) {
             fn({ data: JSON.stringify({ type: 'worker_attestation', evidence }) });
           }
@@ -678,7 +777,7 @@ describe('ConfidentialTransport end-to-end encrypted RPC + canary inspection', (
               this.binding,
             );
             expect(unsealed.delegatedDwnSession.secretDelegate).toBe(CANARY_DELEGATE);
-            expect(unsealed.userKey.kUser).toBe(userKey.kUser);
+            expect(unsealed.userKey.kUser).toBe(userKey.record.kUser);
             const ready = await this.workerChannel.sealFrame('session.ready', {
               requestId: opened.payload.requestId,
               ready: true,
@@ -723,7 +822,7 @@ describe('ConfidentialTransport end-to-end encrypted RPC + canary inspection', (
 
     const init = await transport.ensureSession('did:dht:owner-test', async () => ({
       delegatedDwnSession: { secretDelegate: CANARY_DELEGATE },
-      userKey,
+      userKey: userKey.record,
       grantGeneration: 1,
     }));
     expect(init.ready).toBe(true);
@@ -767,7 +866,7 @@ describe('ConfidentialTransport end-to-end encrypted RPC + canary inspection', (
       expect(scanForCanary(chunk, CANARY_PROMPT)).toBe(false);
       expect(scanForCanary(chunk, CANARY_DELEGATE)).toBe(false);
       expect(scanForCanary(chunk, CANARY_KUSER_HINT)).toBe(false);
-      expect(scanForCanary(chunk, userKey.kUser)).toBe(false);
+      expect(scanForCanary(chunk, userKey.record.kUser)).toBe(false);
     }
 
     transport.close();
@@ -775,7 +874,7 @@ describe('ConfidentialTransport end-to-end encrypted RPC + canary inspection', (
 
   it('aligns AccountQueueDO job_event SSE shape and opaque workspace IDs', async () => {
     const userKey = await generateWorkspaceUserKey();
-    const rawKey = fromBase64Url(userKey.kUser);
+    const rawKey = userKey.keyBytes;
     const opaqueJwtWs = 'ws_opaque_claim_99';
     const jwtPayload = toBase64Url(
       new TextEncoder().encode(
@@ -799,7 +898,6 @@ describe('ConfidentialTransport end-to-end encrypted RPC + canary inspection', (
         keyId: userKey.keyId,
         field: 'event',
         direction: 'worker_to_browser',
-        version: QUEUE_ENVELOPE_VERSION,
       },
       { topic: 'jobs', jobs: [{ id: 'job-sse-1', status: 'succeeded' }] },
     );
@@ -816,7 +914,7 @@ describe('ConfidentialTransport end-to-end encrypted RPC + canary inspection', (
 
     const controller = new AbortController();
     const res = await transport.openEncryptedChangeStream('did:dht:owner-test', controller.signal, async () => ({
-      record: userKey,
+      record: userKey.record,
       rawBytes: rawKey,
     }));
     const text = await res.text();

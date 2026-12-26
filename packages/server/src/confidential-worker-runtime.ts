@@ -15,10 +15,10 @@ import {
 import {
   assertCredentialFreeCheckpoint,
   createConfidentialChannel,
+  decodeBase64Url,
   decryptQueueEnvelope,
   deriveUserKeyId,
   encryptQueueEnvelope,
-  fromBase64Url,
   generateX25519RawKeyPair,
   sha256Hex,
   unsealWorkerCredentials,
@@ -176,6 +176,7 @@ interface ActiveDeviceSession {
   binding: ConfidentialChannelBinding;
   channel: ConfidentialSessionChannel;
   verifiedOwner: boolean;
+  zeroized: boolean;
   delegateDid?: string;
 }
 
@@ -517,20 +518,20 @@ export class ConfidentialWorkerRuntime {
     pendingCheckpoints?: EncryptedQueueEnvelope[];
   }): Promise<void> {
     if (!this.workerKeys || this.ownerDid) return;
-    const binding: ConfidentialChannelBinding = {
+    const initiatorBinding: ConfidentialChannelBinding = {
       version: CONFIDENTIAL_CHANNEL_VERSION,
       sessionId: this.sessionId,
-      quoteHash: sha256Hex(new TextEncoder().encode(this.sessionId)),
-      challengeB: input.sealedBundle.ephemeralPk,
-      pkB: input.sealedBundle.ephemeralPk,
+      quoteHash: input.sealedBundle.quoteHash,
+      challengeB: input.sealedBundle.challengeB,
+      pkB: input.sealedBundle.pkB,
       pkW: this.workerKeys.publicKeyBase64Url,
-      role: 'worker',
-      peerRole: 'key-locker',
+      role: 'key-locker',
+      peerRole: 'worker',
     };
     const credentials = await unsealWorkerCredentials<ConfidentialSessionCredentials>(
       input.sealedBundle,
       this.workerKeys.privateKey,
-      binding,
+      initiatorBinding,
     );
     await this.activateCredentials(credentials, true);
     if (input.pendingCheckpoints?.length) {
@@ -632,6 +633,7 @@ export class ConfidentialWorkerRuntime {
       binding,
       channel,
       verifiedOwner: false,
+      zeroized: false,
     });
     // Exact strict envelope matching `private-api/src/contracts.ts` (zero unknown keys!).
     this.relayClient?.send({
@@ -670,6 +672,7 @@ export class ConfidentialWorkerRuntime {
       const valid = await dev.channel.verifyConfirmTag(tag);
       if (!valid) {
         this.audit('handshake_failed', { code: 'CONFIRM_TAG_MISMATCH' });
+        dev.zeroized = true;
         dev.channel.zeroize();
         this.devices.delete(deviceId);
         return;
@@ -688,10 +691,16 @@ export class ConfidentialWorkerRuntime {
       }
       const envelope = opened.payload as Parameters<typeof unsealWorkerCredentials>[0];
       try {
+        // Match the browser initiator's role/peerRole perspective verified by `@briand/shared/confidential-channel`.
+        const expectedInitiatorBinding: ConfidentialChannelBinding = {
+          ...dev.binding,
+          role: dev.binding.peerRole,
+          peerRole: dev.binding.role,
+        };
         const credentials = await unsealWorkerCredentials<ConfidentialSessionCredentials>(
           envelope,
           this.workerKeys!.privateKey,
-          dev.binding,
+          expectedInitiatorBinding,
         );
         await this.activateCredentials(credentials, false);
         dev.verifiedOwner = true;
@@ -732,6 +741,7 @@ export class ConfidentialWorkerRuntime {
       if (!clock.ok) {
         this.audit('clock_rejected', { code: clock.code });
         await this.sendToDevice(dev, 'join_rejected', { code: clock.code, message: clock.userMessage });
+        dev.zeroized = true;
         dev.channel.zeroize();
         this.devices.delete(deviceId);
         return;
@@ -739,6 +749,7 @@ export class ConfidentialWorkerRuntime {
       if (proof.ownerDid !== this.ownerDid) {
         this.audit('join_revoked', { code: 'WRONG_OWNER' });
         await this.sendToDevice(dev, 'join_rejected', { code: 'WRONG_OWNER' });
+        dev.zeroized = true;
         dev.channel.zeroize();
         this.devices.delete(deviceId);
         return;
@@ -755,6 +766,7 @@ export class ConfidentialWorkerRuntime {
         await this.sendToDevice(dev, 'join_rejected', {
           code: check.reason === 'unreachable' ? 'DWN_UNAVAILABLE' : 'DEVICE_REVOKED',
         });
+        dev.zeroized = true;
         dev.channel.zeroize();
         this.devices.delete(deviceId);
         return;
@@ -812,11 +824,11 @@ export class ConfidentialWorkerRuntime {
       throw new ConfidentialSecurityError(clock.userMessage, clock.code, 403);
     }
 
-    const kUser = fromBase64Url(credentials.kUser);
-    const derivedKeyId = deriveUserKeyId(kUser);
+    const kUser = decodeBase64Url(credentials.kUser);
+    const derivedKeyId = await deriveUserKeyId(kUser);
     if (credentials.keyId !== derivedKeyId) {
       kUser.fill(0);
-      throw new QueueKeyMismatchError();
+      throw new QueueKeyMismatchError(credentials.keyId, derivedKeyId);
     }
 
     this.ownerDid = credentials.ownerDid;
@@ -931,7 +943,6 @@ export class ConfidentialWorkerRuntime {
         keyId: this.keyId,
         field: 'checkpoint_ct',
         direction: 'worker_to_queue',
-        version: QUEUE_ENVELOPE_VERSION,
       },
       state,
     );
@@ -1079,7 +1090,6 @@ export class ConfidentialWorkerRuntime {
           keyId: this.keyId,
           field: 'status',
           direction: 'worker_to_browser',
-          version: QUEUE_ENVELOPE_VERSION,
         },
         { jobId: job.id, status: job.status },
       );
@@ -1095,7 +1105,6 @@ export class ConfidentialWorkerRuntime {
           keyId: this.keyId,
           field: 'error',
           direction: 'worker_to_browser',
-          version: QUEUE_ENVELOPE_VERSION,
         },
         {
           code: err instanceof ConfidentialSecurityError ? err.code : 'JOB_REJECTED',
@@ -1140,7 +1149,6 @@ export class ConfidentialWorkerRuntime {
             keyId: this.keyId,
             field: failed ? 'error' : 'result',
             direction: 'worker_to_browser',
-            version: QUEUE_ENVELOPE_VERSION,
           },
           { jobId: job.id, status: job.status, result: job.result, error: job.error },
         );
@@ -1165,6 +1173,7 @@ export class ConfidentialWorkerRuntime {
     this.openDevices = Math.max(0, remainingDevices);
     const closed = this.devices.get(deviceId);
     if (closed) {
+      closed.zeroized = true;
       closed.channel.zeroize();
       this.devices.delete(deviceId);
     }
@@ -1216,7 +1225,7 @@ export class ConfidentialWorkerRuntime {
   }
 
   private async sendToDevice(dev: ActiveDeviceSession, type: string, payload: unknown): Promise<void> {
-    if (dev.channel.isZeroized()) return;
+    if (dev.zeroized) return;
     const frame = await dev.channel.sealFrame(type, payload);
     this.relayClient?.send({
       type: 'ciphertext_frame',
@@ -1259,6 +1268,7 @@ export class ConfidentialWorkerRuntime {
     });
 
     for (const dev of this.devices.values()) {
+      dev.zeroized = true;
       dev.channel.zeroize();
     }
     this.devices.clear();

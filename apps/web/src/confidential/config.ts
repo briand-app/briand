@@ -76,13 +76,21 @@ export function getPinnedManifestKeys(): readonly PinnedManifestPublicKey[] {
   try {
     const parsed = JSON.parse(raw) as unknown;
     if (!Array.isArray(parsed)) return [];
-    return parsed.filter(
-      (item): item is PinnedManifestPublicKey =>
-        Boolean(item) &&
-        typeof item === 'object' &&
-        typeof (item as PinnedManifestPublicKey).keyId === 'string' &&
-        typeof (item as PinnedManifestPublicKey).publicKeyBase64Url === 'string',
-    );
+    return parsed.filter((item): item is PinnedManifestPublicKey => {
+      if (!item || typeof item !== 'object') return false;
+      const entry = item as Partial<PinnedManifestPublicKey>;
+      const jwk = entry.publicKeyJwk;
+      return (
+        typeof entry.keyId === 'string' &&
+        entry.keyId.length > 0 &&
+        Boolean(jwk) &&
+        typeof jwk === 'object' &&
+        jwk.kty === 'OKP' &&
+        jwk.crv === 'Ed25519' &&
+        typeof jwk.x === 'string' &&
+        jwk.x.length > 0
+      );
+    });
   } catch {
     return [];
   }

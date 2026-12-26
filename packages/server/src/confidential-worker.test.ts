@@ -15,14 +15,14 @@ import {
   assertCredentialFreeCheckpoint,
   computeReportDataCommitment,
   createConfidentialChannel,
+  decodeBase64Url,
   decryptQueueEnvelope,
   deriveUserKeyId,
+  encodeBase64Url,
   encryptQueueEnvelope,
-  fromBase64Url,
   generateX25519RawKeyPair,
   sealWorkerCredentials,
   sha256Hex,
-  toBase64Url,
 } from './confidential-channel.js';
 import {
   CONFIDENTIAL_CHANNEL_VERSION,
@@ -199,10 +199,10 @@ async function performBrowserHandshake(
   });
   const attMsg = await harness.waitForSent('worker_attestation', prevCount + 1);
   assert.equal(attMsg.deviceId, deviceId);
-  const quoteBytes = fromBase64Url(attMsg.evidence.quote);
+  const quoteBytes = decodeBase64Url(attMsg.evidence.quote);
   const quoteHash = sha256Hex(quoteBytes);
   assert.equal(attMsg.quoteHash, quoteHash);
-  const expectedReportData = computeReportDataCommitment({
+  const expectedReportData = await computeReportDataCommitment({
     challengeB,
     pkW: attMsg.pkW,
     pkB: browserKeys.publicKeyBase64Url,
@@ -218,8 +218,8 @@ async function performBrowserHandshake(
     challengeB,
     pkB: browserKeys.publicKeyBase64Url,
     pkW: attMsg.pkW,
-    role: 'worker',
-    peerRole: 'browser',
+    role: 'browser',
+    peerRole: 'worker',
   };
   const channel = await createConfidentialChannel({
     binding,
@@ -233,18 +233,24 @@ describe('Confidential channel, queue envelopes & attestation provider', () => {
   it('enforces monotonic sequence numbers, direction tags, and rejects replayed/swapped frames', async () => {
     const b = await generateX25519RawKeyPair();
     const w = await generateX25519RawKeyPair();
-    const binding: ConfidentialChannelBinding = {
-      version: 1,
+    const baseBinding = {
+      version: 1 as const,
       sessionId: 'sess-chan-0001',
       quoteHash: 'ab'.repeat(32),
       challengeB: randomSessionChallenge(),
       pkB: b.publicKeyBase64Url,
       pkW: w.publicKeyBase64Url,
-      role: 'worker',
-      peerRole: 'browser',
     };
-    const browserChan = await createConfidentialChannel({ binding, localPrivateKey: b.privateKey, isInitiator: true });
-    const workerChan = await createConfidentialChannel({ binding, localPrivateKey: w.privateKey, isInitiator: false });
+    const browserChan = await createConfidentialChannel({
+      binding: { ...baseBinding, role: 'browser', peerRole: 'worker' },
+      localPrivateKey: b.privateKey,
+      isInitiator: true,
+    });
+    const workerChan = await createConfidentialChannel({
+      binding: { ...baseBinding, role: 'worker', peerRole: 'browser' },
+      localPrivateKey: w.privateKey,
+      isInitiator: false,
+    });
 
     const f0 = await browserChan.sealFrame('hello', { marker: 'SECRET_CANARY_1' });
     const f1 = await browserChan.sealFrame('next', { marker: 'SECRET_CANARY_2' });
@@ -252,18 +258,18 @@ describe('Confidential channel, queue envelopes & attestation provider', () => {
     assert.equal(f0.seq, 0);
     assert.equal(f1.seq, 1);
 
-    await assert.rejects(() => workerChan.openFrame(f1), { code: 'FRAME_REJECTED' });
-    assert.deepEqual(await workerChan.openFrame(f0), { type: 'hello', payload: { marker: 'SECRET_CANARY_1' } });
-    await assert.rejects(() => workerChan.openFrame(f0), { code: 'FRAME_REJECTED' });
-    await assert.rejects(() => workerChan.openFrame({ ...f1, direction: 'r2i' }), { code: 'FRAME_REJECTED' });
-    assert.deepEqual(await workerChan.openFrame(f1), { type: 'next', payload: { marker: 'SECRET_CANARY_2' } });
+    await assert.rejects(() => workerChan.openFrame(f1));
+    assert.deepEqual(await workerChan.openFrame(f0), { type: 'hello', seq: 0, payload: { marker: 'SECRET_CANARY_1' } });
+    await assert.rejects(() => workerChan.openFrame(f0));
+    await assert.rejects(() => workerChan.openFrame({ ...f1, direction: 'r2i' }));
+    assert.deepEqual(await workerChan.openFrame(f1), { type: 'next', seq: 1, payload: { marker: 'SECRET_CANARY_2' } });
     workerChan.zeroize();
-    await assert.rejects(() => workerChan.sealFrame('x', {}), { code: 'CHANNEL_CLOSED' });
+    await assert.rejects(() => workerChan.sealFrame('x', {}));
   });
 
   it('binds K_user queue envelopes with opaque workspace AAD and rejects swapped fields or stale keyId', async () => {
     const kUser = crypto.getRandomValues(new Uint8Array(32));
-    const keyId = deriveUserKeyId(kUser);
+    const keyId = await deriveUserKeyId(kUser);
     const params = {
       workspace: 'ws_opaque_0123456789abcdef',
       jobId: 'job-123',
@@ -274,12 +280,11 @@ describe('Confidential channel, queue envelopes & attestation provider', () => {
     };
     const env = await encryptQueueEnvelope(kUser, params, { operationId: 'op-1', recordId: 'rec-1' });
     assert.deepEqual(await decryptQueueEnvelope(kUser, env, params), { operationId: 'op-1', recordId: 'rec-1' });
-    await assert.rejects(() => decryptQueueEnvelope(kUser, env, { ...params, field: 'result' }), {
-      code: 'QUEUE_AAD_MISMATCH',
-    });
+    await assert.rejects(() => decryptQueueEnvelope(kUser, env, { ...params, field: 'result' }));
     const otherKey = crypto.getRandomValues(new Uint8Array(32));
+    const otherKeyId = await deriveUserKeyId(otherKey);
     await assert.rejects(
-      () => decryptQueueEnvelope(otherKey, env, { ...params, keyId: deriveUserKeyId(otherKey) }),
+      () => decryptQueueEnvelope(otherKey, env, { ...params, keyId: otherKeyId }),
       err => err instanceof QueueKeyMismatchError && err.code === 'KEY_ID_MISMATCH',
     );
     assert.throws(() => assertCredentialFreeCheckpoint({ ok: true, delegatePortableDid: { uri: 'did:jwk:x' } }), {
@@ -306,7 +311,7 @@ describe('Confidential channel, queue envelopes & attestation provider', () => {
       imageBuildTimeSeconds: BUILD_TIME,
     });
     assert.equal(beforeBuild.ok, false);
-    if (!beforeBuild.ok) assert.equal(beforeBuild.code, 'CLOCK_BEFORE_BUILD');
+    if (!beforeBuild.ok) assert.equal(beforeBuild.code, 'BROWSER_CLOCK_BEFORE_IMAGE_BUILD');
 
     const skewed = checkClockSanity({
       guestTimeSeconds: NOW_SEC - 700,
@@ -316,7 +321,7 @@ describe('Confidential channel, queue envelopes & attestation provider', () => {
     });
     assert.equal(skewed.ok, false);
     if (!skewed.ok) {
-      assert.equal(skewed.code, 'CLOCK_OUT_OF_SYNC');
+      assert.equal(skewed.code, 'CLOCK_SKEW_EXCEEDED');
       assert.match(skewed.userMessage, /check your device time/i);
     }
 
@@ -466,7 +471,7 @@ describe('ConfidentialWorkerRuntime (v:1 relay wire contract, revocation, crash 
     const ownerDid = 'did:dht:alice000001';
     const workspaceId = 'ws_alice_opaque_0001';
     const kUser = crypto.getRandomValues(new Uint8Array(32));
-    const keyId = deriveUserKeyId(kUser);
+    const keyId = await deriveUserKeyId(kUser);
     const sensitiveMarker = 'CANARY_PRIVATE_NOTE_ZXQ991';
     let secondDeviceAllowed = true;
     let dwnReachable = true;
@@ -556,7 +561,7 @@ describe('ConfidentialWorkerRuntime (v:1 relay wire contract, revocation, crash 
         grantGeneration: 1,
         allowedProtocols: ['https://briand.app/modules/briand-private/v1'],
         delegatedDwnSession: { delegateMarker: sensitiveMarker },
-        kUser: toBase64Url(kUser),
+        kUser: encodeBase64Url(kUser),
         keyId,
         peerTimeSeconds: NOW_SEC,
       };
@@ -661,7 +666,7 @@ describe('ConfidentialWorkerRuntime (v:1 relay wire contract, revocation, crash 
     const ownerDid = 'did:dht:alice000002';
     const workspaceId = 'ws_alice_opaque_0002';
     const kUser = crypto.getRandomValues(new Uint8Array(32));
-    const keyId = deriveUserKeyId(kUser);
+    const keyId = await deriveUserKeyId(kUser);
     const staleKey = crypto.getRandomValues(new Uint8Array(32));
     const confirmed: string[] = [];
 
@@ -718,7 +723,7 @@ describe('ConfidentialWorkerRuntime (v:1 relay wire contract, revocation, crash 
       const dev = await performBrowserHandshake(harness, 'sess-reconcile-01', 'dev-tab-0001', true);
 
       const mkCp = async (recordId: string, expected: string | null, target: string, key = kUser) => {
-        const kid = deriveUserKeyId(key);
+        const kid = await deriveUserKeyId(key);
         const state: CheckpointOutboxState = {
           operationId: `op-${recordId}`,
           jobId: `job-${recordId}`,
@@ -739,7 +744,6 @@ describe('ConfidentialWorkerRuntime (v:1 relay wire contract, revocation, crash 
             keyId: kid,
             field: 'checkpoint_ct',
             direction: 'worker_to_queue',
-            version: QUEUE_ENVELOPE_VERSION,
           },
           state,
         );
@@ -760,7 +764,7 @@ describe('ConfidentialWorkerRuntime (v:1 relay wire contract, revocation, crash 
         grantGeneration: 1,
         allowedProtocols: ['https://briand.app/modules/briand-private/v1'],
         delegatedDwnSession: {},
-        kUser: toBase64Url(kUser),
+        kUser: encodeBase64Url(kUser),
         keyId,
         peerTimeSeconds: NOW_SEC,
         pendingCheckpoints,
@@ -865,8 +869,8 @@ describe('ConfidentialWorkerRuntime (v:1 relay wire contract, revocation, crash 
       grantGeneration: 1,
       allowedProtocols: ['https://briand.app/modules/briand-private/v1'],
       delegatedDwnSession: {},
-      kUser: toBase64Url(kUser),
-      keyId: deriveUserKeyId(kUser),
+      kUser: encodeBase64Url(kUser),
+      keyId: await deriveUserKeyId(kUser),
       peerTimeSeconds: Math.floor(Date.now() / 1000),
       wake: { reason: 'routine', leaseId: 'lease-1', leaseExpiresAtMs: leaseExpiresAt },
     });

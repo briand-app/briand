@@ -15,6 +15,7 @@ import {
   privateInternalWorkspaceBundle,
   selectCanonicalUserKeyRecord,
   standardAppHasSharedAccessWarning,
+  validateWorkspaceUserKeyRecord,
   WorkspaceSecretsProtocol,
   type WorkspaceUserKeyRecord,
 } from './contracts';
@@ -72,7 +73,7 @@ export function setCachedWorkspaceUserKeyForTesting(ownerDid: string, record: Wo
   cachedUserKeys.set(ownerDid, { record, rawBytes: fromBase64Url(record.kUser) });
 }
 
-type StoredKeyCandidate = { id: string; dateCreated: string; data: WorkspaceUserKeyRecord };
+type StoredKeyCandidate = { id: string; dateCreated: string; data: WorkspaceUserKeyRecord; rawBytes: Uint8Array };
 
 async function readUserKeyRecords(api: Enbox, ownerDid: string, remote: boolean): Promise<StoredKeyCandidate[]> {
   const page = await api.using(WorkspaceSecretsProtocol).records.query('userKey', {
@@ -83,13 +84,15 @@ async function readUserKeyRecords(api: Enbox, ownerDid: string, remote: boolean)
   for (const record of page.records ?? []) {
     try {
       const data = await record.value();
+      const material = await validateWorkspaceUserKeyRecord(data);
       candidates.push({
         id: record.id,
-        dateCreated: record.dateCreated || data.createdAt,
-        data,
+        dateCreated: record.dateCreated || material.record.createdAt,
+        data: material.record,
+        rawBytes: material.keyBytes,
       });
     } catch {
-      /* Skip unreadable entries during convergence scan. */
+      /* Skip unreadable or malformed entries during convergence scan. */
     }
   }
   return candidates;
@@ -111,19 +114,24 @@ export async function ensureWorkspaceUserKey(
 
   const remoteBefore = await readUserKeyRecords(api, ownerDid, true).catch(() => [] as StoredKeyCandidate[]);
   const localBefore = await readUserKeyRecords(api, ownerDid, false).catch(() => [] as StoredKeyCandidate[]);
-  const existing = selectCanonicalUserKeyRecord([...remoteBefore, ...localBefore]);
+  const beforeAll = [...remoteBefore, ...localBefore];
+  const existing = selectCanonicalUserKeyRecord(beforeAll);
   if (existing) {
-    const entry = { record: existing.data, rawBytes: fromBase64Url(existing.data.kUser) };
+    for (const candidate of beforeAll) {
+      if (candidate !== existing) candidate.rawBytes.fill(0);
+    }
+    const entry = { record: existing.data, rawBytes: existing.rawBytes };
     cachedUserKeys.set(ownerDid, entry);
     return entry;
   }
 
   // No key found yet — create a fresh 32-byte K_user, write to remote + local, then re-read to converge.
   const fresh = await generateWorkspaceUserKey();
+  fresh.keyBytes.fill(0);
   try {
     await api.using(WorkspaceSecretsProtocol).records.create('userKey', {
       from: ownerDid,
-      data: fresh,
+      data: fresh.record,
     });
   } catch {
     // Another device may have just won the `$recordLimit: { max: 1 }` race; re-read below.
@@ -131,11 +139,15 @@ export async function ensureWorkspaceUserKey(
 
   const remoteAfter = await readUserKeyRecords(api, ownerDid, true).catch(() => [] as StoredKeyCandidate[]);
   const localAfter = await readUserKeyRecords(api, ownerDid, false).catch(() => [] as StoredKeyCandidate[]);
-  const winner = selectCanonicalUserKeyRecord([...remoteAfter, ...localAfter]);
+  const afterAll = [...remoteAfter, ...localAfter];
+  const winner = selectCanonicalUserKeyRecord(afterAll);
   if (!winner) {
     throw new Error('Could not initialize or converge workspace encryption key (K_user).');
   }
-  const entry = { record: winner.data, rawBytes: fromBase64Url(winner.data.kUser) };
+  for (const candidate of afterAll) {
+    if (candidate !== winner) candidate.rawBytes.fill(0);
+  }
+  const entry = { record: winner.data, rawBytes: winner.rawBytes };
   cachedUserKeys.set(ownerDid, entry);
   return entry;
 }
