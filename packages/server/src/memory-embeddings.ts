@@ -8,7 +8,8 @@ import {
   matchesTemporalWindow,
   type RecordSortOrder,
 } from '@briand/shared/record-temporal';
-import { postOpenRouter } from './openrouter-http.js';
+import type { TinfoilEhbpTransport } from './inference.js';
+import { postOpenRouter, readBoundedJson } from './openrouter-http.js';
 import { withUsageScope } from './usage-meter.js';
 
 const DEFAULT_EMBEDDING_MODEL = 'openai/text-embedding-3-small';
@@ -19,6 +20,66 @@ const MAX_CANDIDATE_MEMORIES = 150;
 export interface MemoryEmbeddingProvider {
   readonly model: string;
   embed(texts: readonly string[], options?: { signal?: AbortSignal }): Promise<number[][]>;
+}
+
+function parseEmbeddingsPayload(body: unknown, expectedCount: number): number[][] {
+  const data = (body as { data?: Array<{ index?: unknown; embedding?: unknown }> } | null)?.data;
+  if (!Array.isArray(data) || data.length !== expectedCount) {
+    throw new Error('Embeddings provider returned an invalid payload.');
+  }
+  const ordered = [...data].sort((a, b) => Number(a.index ?? 0) - Number(b.index ?? 0));
+  return ordered.map((row, idx) => {
+    if (row.index !== undefined && Number(row.index) !== idx) {
+      throw new Error('Embeddings provider returned mismatched indices.');
+    }
+    if (!Array.isArray(row.embedding) || row.embedding.length === 0) {
+      throw new Error('Embeddings provider returned an empty vector.');
+    }
+    const vec: number[] = new Array(row.embedding.length);
+    for (let i = 0; i < row.embedding.length; i += 1) {
+      const val = Number(row.embedding[i]);
+      if (!Number.isFinite(val)) {
+        throw new Error('Embeddings provider returned a non-finite vector entry.');
+      }
+      vec[i] = val;
+    }
+    return vec;
+  });
+}
+
+const MAX_EMBEDDINGS_RESPONSE_BYTES = 16 * 1024 * 1024;
+
+export interface TinfoilEhbpEmbeddingProviderOptions {
+  transport: TinfoilEhbpTransport;
+  model?: string;
+}
+
+/** Confidential embeddings provider routed strictly through verified Tinfoil EHBP. */
+export class TinfoilEhbpEmbeddingProvider implements MemoryEmbeddingProvider {
+  readonly model: string;
+  private readonly transport: TinfoilEhbpTransport;
+
+  constructor(options: TinfoilEhbpEmbeddingProviderOptions) {
+    this.transport = options.transport;
+    this.model = options.model?.trim() || options.transport.models.embeddings;
+  }
+
+  async embed(texts: readonly string[], options?: { signal?: AbortSignal }): Promise<number[][]> {
+    if (!texts.length) return [];
+    const response = await this.transport.postJson(
+      '/v1/embeddings',
+      { model: this.model, input: texts },
+      { signal: options?.signal },
+    );
+    if (!response.ok) {
+      await response.body?.cancel().catch(() => {});
+      throw new Error('Confidential embeddings provider could not complete the request.');
+    }
+    const body = await readBoundedJson<unknown>(response, options?.signal, {
+      maxBytes: MAX_EMBEDDINGS_RESPONSE_BYTES,
+    });
+    return parseEmbeddingsPayload(body, texts.length);
+  }
 }
 
 export class OpenRouterEmbeddingProvider implements MemoryEmbeddingProvider {
@@ -52,30 +113,8 @@ export class OpenRouterEmbeddingProvider implements MemoryEmbeddingProvider {
     if (!response.ok) {
       throw new Error(`Embeddings provider returned HTTP ${response.status}.`);
     }
-    const body = (await response.json()) as {
-      data?: Array<{ index?: unknown; embedding?: unknown }>;
-    };
-    if (!Array.isArray(body?.data) || body.data.length !== texts.length) {
-      throw new Error('Embeddings provider returned an invalid payload.');
-    }
-    const ordered = [...body.data].sort((a, b) => Number(a.index ?? 0) - Number(b.index ?? 0));
-    return ordered.map((row, idx) => {
-      if (row.index !== undefined && Number(row.index) !== idx) {
-        throw new Error('Embeddings provider returned mismatched indices.');
-      }
-      if (!Array.isArray(row.embedding) || row.embedding.length === 0) {
-        throw new Error('Embeddings provider returned an empty vector.');
-      }
-      const vec: number[] = new Array(row.embedding.length);
-      for (let i = 0; i < row.embedding.length; i += 1) {
-        const val = Number(row.embedding[i]);
-        if (!Number.isFinite(val)) {
-          throw new Error('Embeddings provider returned a non-finite vector entry.');
-        }
-        vec[i] = val;
-      }
-      return vec;
-    });
+    const body = await response.json();
+    return parseEmbeddingsPayload(body, texts.length);
   }
 }
 

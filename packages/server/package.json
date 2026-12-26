@@ -26,7 +26,8 @@
     "ajv-formats": "^3.0.1",
     "dotenv": "^17.2.3",
     "express": "^5.1.0",
-    "playwright-core": "^1.56.1"
+    "playwright-core": "^1.56.1",
+    "tinfoil": "2.1.0"
   },
   "devDependencies": {
     "@briand/modules": "workspace:*",

@@ -1,6 +1,6 @@
 import { isRecord } from '@briand/shared/record-schema';
 import { EntitlementError } from './entitlement-ledger.js';
-import { addUsage, type Usage } from './inference.js';
+import { addUsage, type TinfoilEhbpTransport, type Usage } from './inference.js';
 import { abortable, postOpenRouter, readBoundedJson, usageOf, zeroUsage } from './openrouter-http.js';
 import { containsProtectedSecret, expandProtectedSecrets } from './policy.js';
 import {
@@ -270,6 +270,134 @@ export class AttachmentAnalyzer {
         }))
       )
         return blocked();
+      signal.throwIfAborted();
+      return { ...result, usage };
+    } catch (error) {
+      if (error instanceof EntitlementError) throw error;
+      throw new AttachmentAnalysisError(userSignal.aborted ? 'cancelled' : 'unavailable', usage);
+    }
+  }
+}
+
+export interface TinfoilEhbpAttachmentAnalyzerOptions {
+  transport: TinfoilEhbpTransport;
+  model?: string;
+  safety: SafetyChecker;
+  timeoutMs?: number;
+}
+
+/**
+ * Confidential vision/media analyzer routed exclusively over verified Tinfoil EHBP.
+ * Never enables OpenRouter's hosted `file-parser` plugin: PDFs must be rendered to page images
+ * inside the guest sandbox (Step 3 `pdftoppm`) before calling `analyze`.
+ */
+export class TinfoilEhbpAttachmentAnalyzer {
+  readonly model: string;
+
+  constructor(private readonly options: TinfoilEhbpAttachmentAnalyzerOptions) {
+    this.model = options.model?.trim() || options.transport.models.vision;
+  }
+
+  async analyze(
+    input: AttachmentAnalysisInput,
+    { signal: userSignal }: { signal: AbortSignal },
+  ): Promise<AttachmentAnalysisResult> {
+    let usage = zeroUsage();
+    const blocked = (): AttachmentAnalysisResult => ({
+      status: 'blocked',
+      text: '',
+      coverage: 'This attachment analysis was blocked by the hosted safety policy.',
+      model: this.model,
+      usage,
+    });
+    if (userSignal.aborted) throw new AttachmentAnalysisError('cancelled');
+    validateInput(input);
+    const { mimeType, data } = input;
+    if (mimeType === 'application/pdf') {
+      // Provider-hosted PDF plugins are forbidden in confidential mode.
+      throw new AttachmentAnalysisError('unsupported-media', usage, 400);
+    }
+    const question = input.question.trim() || 'Describe the attachment’s observable contents.';
+    const signal = AbortSignal.any([userSignal, AbortSignal.timeout(this.options.timeoutMs ?? 60_000)]);
+
+    const check = async (stage: SafetyStage, content: unknown) => {
+      try {
+        const decision = await abortable(
+          this.options.safety.check({ stage, content, intent: question, signal }),
+          signal,
+        );
+        usage = addUsage(usage, decision.usage);
+        return decision.allowed === true;
+      } catch (error) {
+        if (error instanceof SafetyClassifierError) usage = addUsage(usage, error.usage);
+        throw error;
+      }
+    };
+
+    try {
+      if (!(await check('input', { request: question, mediaType: mimeType }))) return blocked();
+      signal.throwIfAborted();
+      const url = `data:${mimeType};base64,${data}`;
+      const mediaPart = mimeType.startsWith('video/')
+        ? { type: 'video_url', video_url: { url } }
+        : { type: 'image_url', image_url: { url } };
+
+      const response = await this.options.transport.postJson(
+        '/v1/chat/completions',
+        {
+          model: this.model,
+          stream: false,
+          temperature: 0,
+          max_tokens: 4096,
+          messages: [
+            { role: 'system', content: INSPECTION_POLICY },
+            {
+              role: 'user',
+              content: [{ type: 'text', text: JSON.stringify({ currentUserIntent: question }) }, mediaPart],
+            },
+          ],
+          response_format: {
+            type: 'json_schema',
+            json_schema: { name: 'enbox_attachment_inspection', strict: true, schema: VERDICT_SCHEMA },
+          },
+        },
+        { signal },
+      );
+      if (!response.ok) {
+        await response.body?.cancel().catch(() => {});
+        throw new Error('Confidential media analysis failed');
+      }
+      const body = await readBoundedJson<any>(response, signal, { maxBytes: MAX_RESPONSE_BYTES });
+      usage = addUsage(usage, usageOf(body?.usage));
+      signal.throwIfAborted();
+      const choice = body?.choices?.[0];
+      if (
+        body?.error ||
+        choice?.finish_reason !== 'stop' ||
+        typeof choice.message?.content !== 'string' ||
+        choice.message.refusal ||
+        choice.message.tool_calls?.length
+      ) {
+        throw new Error('Invalid confidential inspection response');
+      }
+      const verdict = parseVerdict(JSON.parse(choice.message.content));
+      if (!verdict.allowed) return blocked();
+      const result = {
+        status: 'ready' as const,
+        text: verdict.text,
+        coverage: COVERAGE_NOTICE + verdict.coverage,
+        model: this.model,
+      };
+      if (
+        !(await check('context', {
+          source: 'authorized_first_party_user_attachment',
+          observations: result.text,
+          coverage: result.coverage,
+          mediaType: mimeType,
+        }))
+      ) {
+        return blocked();
+      }
       signal.throwIfAborted();
       return { ...result, usage };
     } catch (error) {

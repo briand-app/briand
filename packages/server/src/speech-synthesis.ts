@@ -1,5 +1,6 @@
 import { isRecord } from '@briand/shared/record-schema';
 import { EntitlementError } from './entitlement-ledger.js';
+import type { TinfoilEhbpTransport } from './inference.js';
 import { boundedStream, postOpenRouter } from './openrouter-http.js';
 import { expandProtectedSecrets, redactProtectedSecrets } from './policy.js';
 
@@ -227,6 +228,96 @@ export class OpenRouterSpeechSynthesizer implements SpeechSynthesisProvider {
         throw new Error('Speech synthesis provider failed');
       }
 
+      const rawContentType = response.headers.get('content-type')?.trim() ?? '';
+      const fullContentType =
+        rawContentType.length <= 128 && SAFE_AUDIO_CONTENT_TYPE.test(rawContentType)
+          ? rawContentType
+          : validated.format === 'pcm'
+            ? 'audio/pcm'
+            : 'audio/mpeg';
+      const toSpeechError = (error: unknown) =>
+        error instanceof SpeechSynthesisError
+          ? error
+          : new SpeechSynthesisError(userSignal.aborted ? 'cancelled' : 'unavailable');
+      return {
+        audio: boundedStream(response.body, signal, MAX_TTS_AUDIO_BYTES, toSpeechError),
+        contentType: fullContentType,
+        model: this.model,
+        voice: validated.voice,
+      };
+    } catch (error) {
+      if (error instanceof EntitlementError || error instanceof SpeechSynthesisError) throw error;
+      throw new SpeechSynthesisError(userSignal.aborted ? 'cancelled' : 'unavailable');
+    }
+  }
+}
+
+export interface TinfoilEhbpSpeechSynthesizerOptions {
+  transport: TinfoilEhbpTransport;
+  model?: string;
+  defaultVoice?: string;
+  timeoutMs?: number;
+  protectedValues?: readonly string[];
+}
+
+/**
+ * Confidential text-to-speech over verified Tinfoil EHBP `/v1/audio/speech`.
+ * Streams audio bytes strictly through RAM with zero logging or OpenRouter fallback.
+ */
+export class TinfoilEhbpSpeechSynthesizer implements SpeechSynthesisProvider {
+  readonly model: string;
+  readonly defaultVoice: string;
+  readonly voices: readonly SpeechVoiceOption[];
+  private readonly allowedVoices?: ReadonlySet<string>;
+  private readonly expandedSecrets: string[];
+
+  constructor(private readonly options: TinfoilEhbpSpeechSynthesizerOptions) {
+    this.model = options.model?.trim() || options.transport.models.speechSynthesis;
+    const catalog = resolveTtsVoiceCatalog(this.model, options.defaultVoice);
+    this.voices = catalog.voices;
+    this.defaultVoice = catalog.defaultVoice;
+    this.allowedVoices = catalog.enforceCatalog ? new Set(catalog.voices.map(v => v.id)) : undefined;
+    this.expandedSecrets = expandProtectedSecrets(options.protectedValues ?? []);
+  }
+
+  async synthesize(
+    input: SpeechSynthesisInput,
+    { signal: userSignal }: { signal: AbortSignal },
+  ): Promise<SpeechSynthesisResult> {
+    if (userSignal.aborted) throw new SpeechSynthesisError('cancelled');
+    const validated = validateSpeechSynthesisInput(input, {
+      defaultVoice: this.defaultVoice,
+      allowedVoices: this.allowedVoices,
+      expandedSecrets: this.expandedSecrets,
+    });
+    const signal = AbortSignal.any([userSignal, AbortSignal.timeout(this.options.timeoutMs ?? 30_000)]);
+
+    try {
+      const response = await this.options.transport.postJson(
+        '/v1/audio/speech',
+        {
+          model: this.model,
+          input: validated.text,
+          voice: validated.voice,
+          response_format: validated.format,
+          ...(validated.speed !== undefined && !this.model.toLowerCase().includes('voxtral')
+            ? { speed: validated.speed }
+            : {}),
+        },
+        { signal },
+      );
+
+      const contentType = response.headers.get('content-type')?.split(';')[0]?.trim().toLowerCase() ?? '';
+      const declaredLength = Number(response.headers.get('content-length'));
+      if (
+        !response.ok ||
+        !response.body ||
+        !contentType.startsWith('audio/') ||
+        (Number.isFinite(declaredLength) && declaredLength > MAX_TTS_AUDIO_BYTES)
+      ) {
+        void response.body?.cancel().catch(() => {});
+        throw new Error('Confidential speech synthesis failed');
+      }
       const rawContentType = response.headers.get('content-type')?.trim() ?? '';
       const fullContentType =
         rawContentType.length <= 128 && SAFE_AUDIO_CONTENT_TYPE.test(rawContentType)
