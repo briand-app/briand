@@ -464,12 +464,20 @@ export class ConfidentialTransport {
 
       // Silently HPKE-seal delegated DWN session + singleton K_user directly to verified PK_W.
       const creds = await getCredentialsToSeal();
+      const rawScopeProtocols = (creds.delegatedDwnSession as { scopeProtocols?: unknown })?.scopeProtocols;
+      const allowedProtocols =
+        Array.isArray(rawScopeProtocols) &&
+        rawScopeProtocols.length > 0 &&
+        rawScopeProtocols.every((p): p is string => typeof p === 'string')
+          ? rawScopeProtocols
+          : undefined;
       const sealed: SealedWorkerCredentialsEnvelope = await sealWorkerCredentials(binding, verified.binding.pkW, {
         ownerDid,
         grantGeneration: creds.grantGeneration,
         delegatedDwnSession: creds.delegatedDwnSession,
         userKey: creds.userKey,
         keyLockerOptOut: readStoredKeyLockerOptOut(ownerDid),
+        ...(allowedProtocols ? { allowedProtocols } : {}),
       });
 
       const initReply = await this.sendChannelRpc<ConfidentialSessionInitResult>(
@@ -685,11 +693,16 @@ export class ConfidentialTransport {
       }
     }
 
+    const rawPath = apiPath.startsWith('/') ? apiPath : `/${apiPath}`;
+    const normalizedPath =
+      rawPath.startsWith('/api/') || rawPath.startsWith('/v1/') || rawPath.startsWith('/confidential/')
+        ? rawPath
+        : `/api${rawPath}`;
     const requestId = crypto.randomUUID();
     const frame = await channel.sealFrame('rpc.request', {
       requestId,
       method,
-      path: apiPath.startsWith('/') ? apiPath : `/${apiPath}`,
+      path: normalizedPath,
       headers,
       ...(bodyPayload !== undefined ? { body: bodyPayload, bodyEncoding } : {}),
     });
@@ -811,6 +824,13 @@ export class ConfidentialTransport {
         const stopUnsub = this.subscribeEvents(ev => {
           pushFrame('change', { topic: ev.topic, ...(ev.detail && typeof ev.detail === 'object' ? ev.detail : {}) });
         });
+        let readySent = false;
+        const pushReady = () => {
+          if (readySent) return;
+          readySent = true;
+          pushFrame('ready', { encrypted: true });
+        };
+        pushReady();
         let buffer = '';
         try {
           for (;;) {
@@ -823,7 +843,7 @@ export class ConfidentialTransport {
               const event = /^event: (.+)$/m.exec(frame)?.[1];
               const data = /^data: (.+)$/m.exec(frame)?.[1];
               if (event === 'ready') {
-                pushFrame('ready', { encrypted: true });
+                pushReady();
               } else if (event === 'job_event' && data) {
                 const payload = JSON.parse(data) as {
                   jobId?: string;
