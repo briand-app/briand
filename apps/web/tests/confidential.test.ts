@@ -89,9 +89,9 @@ const TEST_MEASUREMENTS: ReleaseManifestMeasurements = {
   rtMr1: '22'.repeat(48),
   rtMr2: '33'.repeat(48),
   rtMr3: '44'.repeat(48),
-  expectedCmdline: 'console=ttyS0 root=/dev/dm-0 ro dm-mod.create=verity',
+  expectedCmdline: `console=ttyS0 root=/dev/dm-0 ro roothash=${'dd'.repeat(32)}`,
   expectedDmVerityRootHash: 'dd'.repeat(32),
-  allowedGcpProjects: ['enbox-517120'],
+  allowedGcpProjects: [TEST_PROJECT_NUMBER],
   allowedGcpZones: [TEST_ZONE],
 };
 

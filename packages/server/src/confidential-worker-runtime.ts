@@ -4,6 +4,14 @@ import type { BackgroundDataOperation, BackgroundDataResult } from '@briand/shar
 import { BRIAND_PRIVATE_PROTOCOL_URI, privateInternalWorkspaceBundle } from '@briand/shared/briand-private-protocol';
 import { BRIAND_PROTOCOL_URI } from '@briand/shared/briand-protocol';
 import { internalWorkspaceBundle } from '@briand/shared/workspace-protocol';
+import {
+  MAX_EVENT_SUMMARY_BYTES,
+  MAX_RPC_REASSEMBLED_BYTES,
+  RPC_CHUNK_PLAINTEXT_BYTES,
+  computeDeviceJoinKUserProof,
+  verifyDeviceJoinKUserProof,
+  type DeviceJoinProofInput,
+} from '@briand/shared/confidential-channel';
 import type { Enbox } from '@enbox/api';
 import { AppDataSources } from './app-data-sources.js';
 import { BackgroundDwnStore } from './background-dwn-store.js';
@@ -68,71 +76,17 @@ import type { SafetyChecker } from './safety-classifier.js';
 import { createWebFetchTool } from './web-fetch.js';
 import { BackgroundWorkspace } from './workspace/index.js';
 
-export const RPC_CHUNK_PLAINTEXT_BYTES = 256 * 1024;
-export const MAX_RPC_REASSEMBLED_BYTES = 8 * 1024 * 1024;
-export const MAX_EVENT_SUMMARY_BYTES = 128 * 1024;
+export {
+  MAX_EVENT_SUMMARY_BYTES,
+  MAX_RPC_REASSEMBLED_BYTES,
+  RPC_CHUNK_PLAINTEXT_BYTES,
+  computeDeviceJoinKUserProof,
+  verifyDeviceJoinKUserProof,
+  type DeviceJoinProofInput,
+};
+export type DeviceJoinProofBindingInput = DeviceJoinProofInput;
 const RPC_CHUNK_TIMEOUT_MS = 60_000;
 const MAX_PENDING_RPC_CHUNKS = 32;
-
-export interface DeviceJoinProofBindingInput {
-  sessionId: string;
-  deviceId: string;
-  challengeB: string;
-  pkB: string;
-  pkW: string;
-  delegateDid: string;
-}
-
-/** Local mirror of `@briand/shared/confidential-channel`'s `computeDeviceJoinKUserProof` (#293). */
-export async function computeDeviceJoinKUserProof(
-  kUserBytes: Uint8Array,
-  input: DeviceJoinProofBindingInput,
-): Promise<string> {
-  if (kUserBytes.byteLength !== 32) {
-    throw new ConfidentialSecurityError('Invalid K_user length for device_join proof.', 'INVALID_KEY', 403);
-  }
-  const fields = [input.sessionId, input.deviceId, input.challengeB, input.pkB, input.pkW, input.delegateDid];
-  if (fields.some(f => typeof f !== 'string' || f.length === 0)) {
-    throw new ConfidentialSecurityError('Incomplete device_join proof binding.', 'INVALID_JOIN_PROOF', 403);
-  }
-  const msg = new TextEncoder().encode(`briand-device-join-v1\0${JSON.stringify(fields)}`);
-  const key = await crypto.subtle.importKey(
-    'raw',
-    kUserBytes as Uint8Array<ArrayBuffer>,
-    { name: 'HMAC', hash: 'SHA-256' },
-    false,
-    ['sign'],
-  );
-  return encodeBase64Url(new Uint8Array(await crypto.subtle.sign('HMAC', key, msg)));
-}
-
-/** Local constant-time mirror of `@briand/shared/confidential-channel`'s `verifyDeviceJoinKUserProof` (#293). */
-export async function verifyDeviceJoinKUserProof(
-  kUserBytes: Uint8Array,
-  input: DeviceJoinProofBindingInput,
-  proof: string,
-): Promise<boolean> {
-  if (kUserBytes.byteLength !== 32 || typeof proof !== 'string' || !/^[A-Za-z0-9_-]{43}$/.test(proof)) {
-    return false;
-  }
-  let provided: Uint8Array;
-  try {
-    provided = decodeBase64Url(proof);
-  } catch {
-    return false;
-  }
-  if (provided.byteLength !== 32) return false;
-  let expected: Uint8Array;
-  try {
-    expected = decodeBase64Url(await computeDeviceJoinKUserProof(kUserBytes, input));
-  } catch {
-    return false;
-  }
-  if (expected.byteLength !== 32) return false;
-  let diff = 0;
-  for (let i = 0; i < 32; i += 1) diff |= expected[i]! ^ provided[i]!;
-  return diff === 0;
-}
 
 function extractDelegateDidFromSession(session: Record<string, unknown> | undefined): string | undefined {
   const raw = (session as { delegatePortableDid?: { uri?: unknown } } | undefined)?.delegatePortableDid?.uri;

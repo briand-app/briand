@@ -8,8 +8,11 @@ import {
 } from './config';
 import {
   CONFIDENTIAL_CHANNEL_VERSION,
+  MAX_RPC_REASSEMBLED_BYTES,
   QUEUE_ENVELOPE_VERSION,
   QueueKeyMismatchError,
+  RPC_CHUNK_PLAINTEXT_BYTES,
+  computeDeviceJoinKUserProof,
   createConfidentialChannel,
   decryptQueueEnvelope,
   encryptQueueEnvelope,
@@ -361,9 +364,6 @@ function bytesFromBase64(b64: string): Uint8Array {
   return bytes;
 }
 
-const RPC_CHUNK_PLAINTEXT_BYTES = 256 * 1024;
-const MAX_RPC_REASSEMBLED_BYTES = 8 * 1024 * 1024;
-const DEVICE_JOIN_PROOF_DOMAIN = 'briand-device-join-v1';
 const utf8Encoder = new TextEncoder();
 
 function generateTabId(): string {
@@ -371,30 +371,6 @@ function generateTabId(): string {
   let hex = '';
   for (const b of bytes) hex += b.toString(16).padStart(2, '0');
   return hex;
-}
-
-/**
- * Matches `@briand/shared/confidential-channel`'s `computeDeviceJoinKUserProof` byte-for-byte (#293).
- */
-async function computeDeviceJoinKUserProof(
-  kUserBytes: Uint8Array,
-  input: { sessionId: string; deviceId: string; challengeB: string; pkB: string; pkW: string; delegateDid: string },
-): Promise<string> {
-  if (!(kUserBytes instanceof Uint8Array) || kUserBytes.byteLength !== 32) {
-    throw new Error('K_user must be exactly 32 bytes.');
-  }
-  const key = await crypto.subtle.importKey(
-    'raw',
-    kUserBytes as BufferSource,
-    { name: 'HMAC', hash: 'SHA-256' },
-    false,
-    ['sign'],
-  );
-  const msg = utf8Encoder.encode(
-    `${DEVICE_JOIN_PROOF_DOMAIN}\0${JSON.stringify([input.sessionId, input.deviceId, input.challengeB, input.pkB, input.pkW, input.delegateDid])}`,
-  );
-  const mac = new Uint8Array(await crypto.subtle.sign('HMAC', key, msg as BufferSource));
-  return toBase64Url(mac);
 }
 
 function splitStringByUtf8Bytes(input: string, maxBytes: number): string[] {
