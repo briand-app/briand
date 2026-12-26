@@ -31,6 +31,12 @@
   color: var(--success-ink);
 }
 
+.confidential-badge.is-idle {
+  border-color: var(--line);
+  background: var(--surface);
+  color: var(--ink-2);
+}
+
 .confidential-badge.is-verifying {
   border-color: var(--accent-line);
   background: var(--accent-softer);
