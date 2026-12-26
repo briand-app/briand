@@ -62,6 +62,7 @@ import { ConfidentialWorkerCoordinator } from './confidential-worker-coordinator
 import type { InferenceProvider, InferenceTool } from './inference.js';
 import { resolveCatalogBundleFromEnbox } from './mcp/stores/index.js';
 import type { AttachmentAnalyzer } from './media-analysis.js';
+import type { SafetyChecker } from './safety-classifier.js';
 import { createWebFetchTool } from './web-fetch.js';
 import { BackgroundWorkspace } from './workspace/index.js';
 
@@ -122,6 +123,8 @@ export interface ConfidentialWorkerRuntimeOptions {
   inferenceProvider?: InferenceProvider;
   /** Optional confidential attachment analyzer passed into `BackgroundWorkspace`. */
   attachmentAnalyzer?: Pick<AttachmentAnalyzer, 'analyze'>;
+  /** Optional confidential safety classifier passed into `BackgroundWorkspace`. */
+  safety?: SafetyChecker;
   /** Optional `relay_ready` callback supplying `{ workerProxyToken, proxyBaseUrl, maxSpendMicroUsd, leaseExpiresAtMs }`. */
   onRelayReady?: (ready: {
     workerProxyToken: string;
@@ -1070,6 +1073,7 @@ export class ConfidentialWorkerRuntime {
     this.workspace = new BackgroundWorkspace(this.coordinator as unknown as CloudCoordinator, {
       inference: this.options.inferenceProvider ?? adaptTinfoilInference(this.options.inference),
       ...(this.options.attachmentAnalyzer ? { attachmentAnalyzer: this.options.attachmentAnalyzer } : {}),
+      ...(this.options.safety ? { safety: this.options.safety } : {}),
       webFetchTool,
       searchTools: this.options.searchTools,
       dataSources: this.appDataSources,

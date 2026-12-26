@@ -21,6 +21,7 @@ import {
   type SignedReleaseManifest,
 } from './confidential-contracts.js';
 import { fetchIntelPcsCollateralForQuote } from './confidential-pcs-collateral.js';
+import { ConfidentialBraveWebSearch } from './confidential-web-search.js';
 import {
   ConfidentialWorkerRuntime,
   createRamBackgroundDwnBackend,
@@ -148,6 +149,11 @@ export class LazyTinfoilSuite {
   setRelayGrant(workerProxyToken: string, proxyBaseUrl: string): void {
     this.token = workerProxyToken;
     this.proxyBaseUrl = proxyBaseUrl;
+  }
+
+  getRelayGrant(): { token: string; proxyBaseUrl: string } | undefined {
+    if (!this.token || !this.proxyBaseUrl) return undefined;
+    return { token: this.token, proxyBaseUrl: this.proxyBaseUrl };
   }
 
   async get() {
@@ -381,6 +387,10 @@ export async function runConfidentialWorkerMain(): Promise<void> {
   }
 
   const tinfoil = new LazyTinfoilSuite(meta.sessionId);
+  const braveSearch = new ConfidentialBraveWebSearch({
+    getRelayGrant: () => tinfoil.getRelayGrant(),
+    sessionId: meta.sessionId,
+  });
   const sessionPool = new DelegatedDwnSessionPool({
     production: true,
   });
@@ -527,6 +537,10 @@ export async function runConfidentialWorkerMain(): Promise<void> {
     attachmentAnalyzer: {
       analyze: async (input, opts) => (await tinfoil.get()).media.analyze(input, opts),
     },
+    safety: {
+      check: async input => (await tinfoil.get()).safety.check(input),
+    },
+    searchTools: () => [braveSearch.createTool()],
     dwnBackend,
     onRelayReady: ready => {
       tinfoil.setRelayGrant(ready.workerProxyToken, ready.proxyBaseUrl);
