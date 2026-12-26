@@ -69,15 +69,16 @@ function extractBearerJwt(headers: Record<string, string>): string | undefined {
   return undefined;
 }
 
-function readJwtWorkspaceClaim(jwt: string | undefined): string | undefined {
+function readJwtOpaqueClaim(jwt: string | undefined, claim: 'workspace' | 'deviceId'): string | undefined {
   if (!jwt) return undefined;
   const parts = jwt.split('.');
   if (parts.length !== 3 || !parts[1]) return undefined;
   try {
     const json = new TextDecoder().decode(fromBase64Url(parts[1]));
-    const payload = JSON.parse(json) as { workspace?: unknown };
-    if (typeof payload.workspace === 'string' && OPAQUE_ID_PATTERN.test(payload.workspace)) {
-      return payload.workspace;
+    const payload = JSON.parse(json) as Record<string, unknown>;
+    const value = payload[claim];
+    if (typeof value === 'string' && OPAQUE_ID_PATTERN.test(value)) {
+      return value;
     }
   } catch {
     /* ignore non-JWT or malformed token payload */
@@ -94,7 +95,7 @@ export async function resolveOpaqueWorkspaceId(
   ownerOrWorkspace: string,
   authHeaders: Record<string, string> = {},
 ): Promise<string> {
-  const fromJwt = readJwtWorkspaceClaim(extractBearerJwt(authHeaders));
+  const fromJwt = readJwtOpaqueClaim(extractBearerJwt(authHeaders), 'workspace');
   if (fromJwt) return fromJwt;
   if (OPAQUE_ID_PATTERN.test(ownerOrWorkspace)) return ownerOrWorkspace;
   const digest = await sha256Hex(`briand-private-workspace-v1:${ownerOrWorkspace}`);
@@ -230,6 +231,10 @@ export class ConfidentialTransport {
     };
   }
 
+  private activeDeviceId(): string {
+    return readJwtOpaqueClaim(extractBearerJwt(this.authHeadersProvider()), 'deviceId') ?? this.deviceId;
+  }
+
   private relayUrl(relayPath: string): string {
     const normalized = relayPath.startsWith('/') ? relayPath : `/${relayPath}`;
     const resolved =
@@ -353,13 +358,15 @@ export class ConfidentialTransport {
         } & Partial<AttestationEvidenceBundle>
       >(ws, msg => msg?.type === 'worker_attestation', HANDSHAKE_TIMEOUT_MS);
 
+      const deviceId = this.activeDeviceId();
+      this.deviceId = deviceId;
       // Aligned verbatim with `private-api/src/contracts.ts` `BrowserToRelayMessage` (strict unknown-key rejection).
       ws.send(
         JSON.stringify({
           type: 'browser_hello',
           v: CONFIDENTIAL_CHANNEL_VERSION,
           sessionId,
-          deviceId: this.deviceId,
+          deviceId,
           challengeB,
           pkB: browserKeys.publicKeyBase64Url,
           clientTimeMs: Date.now(),

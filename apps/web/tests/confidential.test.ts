@@ -744,12 +744,14 @@ describe('ConfidentialTransport end-to-end encrypted RPC + canary inspection', (
       'v',
     ]);
     expect(helloFrame.v).toBe(1);
+    expect(helloFrame.deviceId).toBe('dev_test1234');
     expect('version' in helloFrame).toBe(false);
     expect('role' in helloFrame).toBe(false);
 
     const ctFrame = seenWsFrames.find(f => f.type === 'ciphertext_frame')!;
     expect(Object.keys(ctFrame).sort()).toEqual(['deviceId', 'frame', 'sessionId', 'type', 'v']);
     expect(ctFrame.v).toBe(1);
+    expect(ctFrame.deviceId).toBe('dev_test1234');
 
     const rpcResp = await transport.encryptedFetch('/background/jobs', {
       method: 'POST',
