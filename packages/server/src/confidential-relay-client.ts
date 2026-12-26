@@ -41,6 +41,8 @@ export interface ConfidentialRelayClientOptions {
   reconnectMaxMs?: number;
   /** Keep Node's event loop alive across reconnect/disconnect timers (daemon mode inside TDX guest). */
   keepAlive?: boolean;
+  /** Optional worker-initiated heartbeat ping interval (ms). Disabled when omitted or `<= 0`. */
+  pingIntervalMs?: number;
   onOpen?: () => void;
   onClose?: (code: number) => void;
   onError?: () => void;
@@ -139,6 +141,7 @@ export class ConfidentialRelayClient {
   private attempt = 0;
   private reconnectTimer?: ReturnType<typeof setTimeout>;
   private disconnectTimer?: ReturnType<typeof setTimeout>;
+  private pingTimer?: ReturnType<typeof setInterval>;
   private disconnectedAt?: number;
   private readonly outboxQueue: string[] = [];
 
@@ -177,6 +180,7 @@ export class ConfidentialRelayClient {
       this.connectedOnce = true;
       this.attempt = 0;
       this.clearDisconnectWatchdog();
+      this.startPingTimer(ws);
       this.flushQueue();
       this.options.onOpen?.();
     });
@@ -225,6 +229,7 @@ export class ConfidentialRelayClient {
 
     ws.addEventListener('close', event => {
       if (this.ws === ws) this.ws = undefined;
+      this.clearPingTimer();
       if (this.closed) return;
       const rawCode = (event as { code?: unknown } | undefined)?.code;
       const code = typeof rawCode === 'number' && Number.isFinite(rawCode) ? rawCode : 0;
@@ -274,6 +279,7 @@ export class ConfidentialRelayClient {
       this.reconnectTimer = undefined;
     }
     this.clearDisconnectWatchdog();
+    this.clearPingTimer();
     if (this.ws) {
       try {
         this.ws.close(1000, reason.slice(0, 64));
@@ -322,6 +328,26 @@ export class ConfidentialRelayClient {
     }, this.maxDisconnectMs);
     if (!this.options.keepAlive) {
       this.disconnectTimer.unref?.();
+    }
+  }
+
+  private startPingTimer(ws: WebSocketLike): void {
+    this.clearPingTimer();
+    const intervalMs = this.options.pingIntervalMs ?? 0;
+    if (intervalMs <= 0) return;
+    this.pingTimer = setInterval(() => {
+      if (this.closed || this.ws !== ws || ws.readyState !== WS_OPEN) return;
+      this.send({ type: 'ping', v: CONFIDENTIAL_CHANNEL_VERSION, ts: Date.now() });
+    }, intervalMs);
+    if (!this.options.keepAlive) {
+      this.pingTimer.unref?.();
+    }
+  }
+
+  private clearPingTimer(): void {
+    if (this.pingTimer) {
+      clearInterval(this.pingTimer);
+      this.pingTimer = undefined;
     }
   }
 

@@ -87,23 +87,32 @@ export async function loadSignedReleaseManifest(options: {
   manifestUrl?: string;
   localPath?: string;
   fetchImpl?: typeof fetch;
+  retryDelayMs?: number;
 }): Promise<SignedReleaseManifest> {
   const url = options.manifestUrl ?? DEFAULT_RELEASE_MANIFEST_URL;
   const localPath = options.localPath ?? DEFAULT_LOCAL_MANIFEST_PATH;
   const fetchImpl = options.fetchImpl ?? fetch;
-  try {
-    const res = await fetchImpl(url, {
-      method: 'GET',
-      redirect: 'manual',
-      signal: AbortSignal.timeout(10_000),
-      headers: { Accept: 'application/json' },
-    });
-    if (res.ok) {
-      return (await res.json()) as SignedReleaseManifest;
+  const baseDelayMs = Math.max(0, options.retryDelayMs ?? 500);
+  const maxAttempts = 5;
+  for (let attempt = 0; attempt < maxAttempts; attempt += 1) {
+    try {
+      const res = await fetchImpl(url, {
+        method: 'GET',
+        redirect: 'manual',
+        signal: AbortSignal.timeout(10_000),
+        headers: { Accept: 'application/json' },
+      });
+      if (res.ok) {
+        return (await res.json()) as SignedReleaseManifest;
+      }
+      await res.body?.cancel();
+    } catch {
+      /* transient error — retry below */
     }
-    await res.body?.cancel();
-  } catch {
-    /* fall back to baked local manifest */
+    if (attempt < maxAttempts - 1) {
+      const waitMs = baseDelayMs * 2 ** attempt;
+      if (waitMs > 0) await new Promise<void>(resolve => setTimeout(resolve, waitMs));
+    }
   }
   if (existsSync(localPath)) {
     return JSON.parse(readFileSync(localPath, 'utf8')) as SignedReleaseManifest;

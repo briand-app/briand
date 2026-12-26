@@ -48,10 +48,10 @@ export {
 export const MAX_CREDENTIALS_BUNDLE_BYTES = 16_384;
 
 /** Tiered idle shutdown bounds from the confidential execution design. */
-export const OPEN_TAB_IDLE_MIN_MS = 3 * 60_000;
-export const OPEN_TAB_IDLE_DEFAULT_MS = 4 * 60_000;
-export const OPEN_TAB_IDLE_MAX_MS = 5 * 60_000;
-export const TABS_CLOSED_DRAIN_MS = 30_000;
+export const OPEN_TAB_IDLE_MIN_MS = 5 * 60_000;
+export const OPEN_TAB_IDLE_DEFAULT_MS = 15 * 60_000;
+export const OPEN_TAB_IDLE_MAX_MS = 30 * 60_000;
+export const TABS_CLOSED_DRAIN_MS = 3 * 60_000;
 export const UNATTENDED_WAKE_DRAIN_MIN_MS = 15_000;
 export const UNATTENDED_WAKE_DRAIN_DEFAULT_MS = 20_000;
 export const UNATTENDED_WAKE_DRAIN_MAX_MS = 30_000;
@@ -94,6 +94,7 @@ export interface DeviceJoinProof {
   delegatedDwnSession: Record<string, unknown>;
   allowedProtocols: string[];
   peerTimeSeconds: number;
+  requestId?: string;
 }
 
 /** Credential-free pending DWN outbox checkpoint stored encrypted as `checkpoint_ct`. */
@@ -211,6 +212,11 @@ export type WorkerToRelayMessage =
       type: 'worker_drain_complete';
       v: 1;
       sessionId: string;
+    }
+  | {
+      type: 'ping';
+      v: 1;
+      ts: number;
     }
   | {
       type: 'pong';

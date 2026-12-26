@@ -157,15 +157,17 @@ export interface ConfidentialWorkerRuntimeOptions {
   leaseClient?: LeaseRenewalClient;
   /** Keep Node's event loop alive across relay reconnect/disconnect timers (set `true` in guest daemon). */
   keepAlive?: boolean;
+  /** Optional worker-initiated relay heartbeat ping interval (ms). Defaults to 25 s when `keepAlive` is true. */
+  pingIntervalMs?: number;
   /** Optional custom WebSocket constructor for tests. */
   webSocketCtor?: WebSocketConstructor;
   /** Optional clock provider (defaults to `Date.now`). */
   nowMs?: () => number;
   /** Allowed clock skew leeway in seconds (default 450s, clamped 300..600s). */
   maxClockSkewSeconds?: number;
-  /** Idle timer with an open tab (3–5 min, default 4 min). */
+  /** Idle timer with an open tab (5–30 min, default 15 min). */
   openTabIdleMs?: number;
-  /** Drain timer after all browser tabs close (30 s). */
+  /** Drain timer after all browser tabs close (3 min). */
   tabsClosedDrainMs?: number;
   /** Drain timer after unattended 24/7 wake finishes (15–30 s, default 20 s). */
   unattendedWakeDrainMs?: number;
@@ -536,6 +538,7 @@ export class ConfidentialWorkerRuntime {
     }, this.maxGuestLifetimeMs);
     this.lifetimeTimer.unref?.();
 
+    const pingIntervalMs = this.options.pingIntervalMs ?? (this.options.keepAlive ? 25_000 : undefined);
     this.relayClient = new ConfidentialRelayClient({
       relayUrl: this.options.relayUrl,
       sessionId: this.sessionId,
@@ -544,6 +547,7 @@ export class ConfidentialWorkerRuntime {
       webSocketCtor: this.options.webSocketCtor,
       maxDisconnectMs: this.options.maxRelayDisconnectMs ?? DEFAULT_MAX_RELAY_DISCONNECT_MS,
       keepAlive: this.options.keepAlive,
+      ...(pingIntervalMs !== undefined ? { pingIntervalMs } : {}),
       onOpen: () => {
         this.audit('relay_connected');
         this.relayClient?.send({
@@ -813,24 +817,169 @@ export class ConfidentialWorkerRuntime {
         requestId?: string;
       };
       const requestId = typeof sealPayload.requestId === 'string' ? sealPayload.requestId : '';
-      if (this.ownerDid) {
-        if (isBrowserSeal) {
-          await this.sendToDevice(dev, 'rpc.response', {
-            requestId,
-            status: 409,
-            body: { code: 'ALREADY_BOUND', error: 'Worker already bound to an account.' },
-          });
-        } else {
-          await this.sendToDevice(dev, 'error', {
-            code: 'ALREADY_BOUND',
-            message: 'Worker already bound to an account.',
-          });
-        }
-        return;
-      }
       const envelope = (isBrowserSeal ? sealPayload.envelope : opened.payload) as Parameters<
         typeof unsealWorkerCredentials
       >[0];
+      if (this.ownerDid) {
+        try {
+          const expectedInitiatorBinding: ConfidentialChannelBinding = {
+            ...dev.binding,
+            role: dev.binding.peerRole,
+            peerRole: dev.binding.role,
+          };
+          const rawCreds = await unsealWorkerCredentials<
+            Partial<ConfidentialSessionCredentials> & {
+              userKey?: { keyId?: string; kUser?: string };
+              keyLockerOptOut?: boolean;
+            }
+          >(envelope, this.workerKeys!.privateKey, expectedInitiatorBinding);
+          if (rawCreds.ownerDid !== this.ownerDid) {
+            this.audit('join_revoked', { code: 'ALREADY_BOUND' });
+            if (isBrowserSeal) {
+              await this.sendToDevice(dev, 'rpc.response', {
+                requestId,
+                status: 409,
+                body: { code: 'ALREADY_BOUND', error: 'Worker already bound to an account.' },
+              });
+            } else {
+              await this.sendToDevice(dev, 'error', {
+                code: 'ALREADY_BOUND',
+                message: 'Worker already bound to an account.',
+              });
+            }
+            dev.zeroized = true;
+            dev.channel.zeroize();
+            this.devices.delete(deviceId);
+            return;
+          }
+          const candidateKUser = rawCreds.kUser ?? rawCreds.userKey?.kUser ?? '';
+          const candidateKeyId = rawCreds.keyId ?? rawCreds.userKey?.keyId ?? '';
+          const kBytes = decodeBase64Url(candidateKUser);
+          let derivedKeyId = '';
+          try {
+            derivedKeyId = await deriveUserKeyId(kBytes);
+          } finally {
+            kBytes.fill(0);
+          }
+          if (!this.keyId || candidateKeyId !== this.keyId || derivedKeyId !== this.keyId) {
+            this.audit('join_revoked', { code: 'KEY_ID_MISMATCH' });
+            if (isBrowserSeal) {
+              await this.sendToDevice(dev, 'rpc.response', {
+                requestId,
+                status: 403,
+                body: { code: 'KEY_ID_MISMATCH', error: 'Session key does not match bound worker.' },
+              });
+            } else {
+              await this.sendToDevice(dev, 'error', {
+                code: 'KEY_ID_MISMATCH',
+                message: 'Session key does not match bound worker.',
+              });
+            }
+            dev.zeroized = true;
+            dev.channel.zeroize();
+            this.devices.delete(deviceId);
+            return;
+          }
+          if (!this.dwnBackend) {
+            this.audit('join_revoked', { code: 'DWN_UNAVAILABLE' });
+            if (isBrowserSeal) {
+              await this.sendToDevice(dev, 'rpc.response', {
+                requestId,
+                status: 403,
+                body: { code: 'DWN_UNAVAILABLE', error: 'Could not verify session delegate.' },
+              });
+            } else {
+              await this.sendToDevice(dev, 'error', {
+                code: 'DWN_UNAVAILABLE',
+                message: 'Could not verify session delegate.',
+              });
+            }
+            dev.zeroized = true;
+            dev.channel.zeroize();
+            this.devices.delete(deviceId);
+            return;
+          }
+          const delegatedDwnSession = rawCreds.delegatedDwnSession ?? {};
+          const delegateDid =
+            (delegatedDwnSession as { delegatePortableDid?: { uri?: string } }).delegatePortableDid?.uri ?? '';
+          let check: DwnRevocationCheckResult;
+          try {
+            check = await this.dwnBackend.verifyDeviceDelegate({
+              deviceId,
+              ownerDid: this.ownerDid,
+              delegateDid,
+              delegatedDwnSession,
+              allowedProtocols: rawCreds.allowedProtocols ?? [],
+              peerTimeSeconds: rawCreds.peerTimeSeconds ?? Math.floor(this.nowMs() / 1000),
+              ...(requestId ? { requestId } : {}),
+            });
+          } catch {
+            check = { valid: false, reason: 'unreachable' };
+          }
+          if (!check.valid) {
+            const failCode = check.reason === 'unreachable' ? 'DWN_UNAVAILABLE' : 'DEVICE_REVOKED';
+            this.audit('join_revoked', { code: check.reason ?? 'revoked' });
+            if (isBrowserSeal) {
+              await this.sendToDevice(dev, 'rpc.response', {
+                requestId,
+                status: 403,
+                body: { code: failCode, error: 'Could not verify session delegate.' },
+              });
+            } else {
+              await this.sendToDevice(dev, 'error', {
+                code: failCode,
+                message: 'Could not verify session delegate.',
+              });
+            }
+            dev.zeroized = true;
+            dev.channel.zeroize();
+            this.devices.delete(deviceId);
+            return;
+          }
+          dev.verifiedOwner = true;
+          if (delegateDid) dev.delegateDid = delegateDid;
+          this.openDevices = Math.max(this.openDevices, this.verifiedDeviceCount());
+          this.clearIdleTimer();
+          this.emitStatus('active');
+          this.audit('join_accepted');
+          if (isBrowserSeal) {
+            const modules = this.options.getAuthorizedModules
+              ? [...(await this.options.getAuthorizedModules())]
+              : [...(rawCreds.allowedProtocols ?? [])];
+            await this.sendToDevice(dev, 'session.ready', {
+              requestId,
+              ready: true,
+              modules,
+              keyId: this.keyId,
+              workspaceId: this.opaqueWorkspaceId,
+              keyLockerOptOut: Boolean(rawCreds.keyLockerOptOut),
+            });
+          } else {
+            await this.sendToDevice(dev, 'credentials_ready', {
+              ok: true,
+              keyId: this.keyId,
+              workspaceId: this.opaqueWorkspaceId,
+            });
+          }
+          this.rescheduleIdleTimer();
+        } catch (err) {
+          const code = err instanceof ConfidentialSecurityError ? err.code : 'CREDENTIALS_REJECTED';
+          this.audit('handshake_failed', { code });
+          if (isBrowserSeal) {
+            await this.sendToDevice(dev, 'rpc.response', {
+              requestId,
+              status: 403,
+              body: { code, error: 'Could not verify session credentials.' },
+            });
+          } else {
+            await this.sendToDevice(dev, 'error', { code, message: 'Could not verify session credentials.' });
+          }
+          dev.zeroized = true;
+          dev.channel.zeroize();
+          this.devices.delete(deviceId);
+        }
+        return;
+      }
       try {
         // Match the browser initiator's role/peerRole perspective verified by `@briand/shared/confidential-channel`.
         const expectedInitiatorBinding: ConfidentialChannelBinding = {
@@ -905,11 +1054,12 @@ export class ConfidentialWorkerRuntime {
     }
 
     if (opened.type === 'device_join') {
+      const proof = (opened.payload ?? {}) as DeviceJoinProof;
+      const reqIdField = typeof proof.requestId === 'string' && proof.requestId ? { requestId: proof.requestId } : {};
       if (!this.ownerDid || !this.dwnBackend) {
-        await this.sendToDevice(dev, 'join_rejected', { code: 'WORKER_NOT_READY' });
+        await this.sendToDevice(dev, 'join_rejected', { code: 'WORKER_NOT_READY', ...reqIdField });
         return;
       }
-      const proof = opened.payload as DeviceJoinProof;
       const clock = checkClockSanity({
         guestTimeSeconds: Math.floor(this.nowMs() / 1000),
         browserTimeSeconds: proof.peerTimeSeconds,
@@ -918,7 +1068,7 @@ export class ConfidentialWorkerRuntime {
       });
       if (!clock.ok) {
         this.audit('clock_rejected', { code: clock.code });
-        await this.sendToDevice(dev, 'join_rejected', { code: clock.code, message: clock.userMessage });
+        await this.sendToDevice(dev, 'join_rejected', { code: clock.code, message: clock.userMessage, ...reqIdField });
         dev.zeroized = true;
         dev.channel.zeroize();
         this.devices.delete(deviceId);
@@ -926,7 +1076,7 @@ export class ConfidentialWorkerRuntime {
       }
       if (proof.ownerDid !== this.ownerDid) {
         this.audit('join_revoked', { code: 'WRONG_OWNER' });
-        await this.sendToDevice(dev, 'join_rejected', { code: 'WRONG_OWNER' });
+        await this.sendToDevice(dev, 'join_rejected', { code: 'WRONG_OWNER', ...reqIdField });
         dev.zeroized = true;
         dev.channel.zeroize();
         this.devices.delete(deviceId);
@@ -943,6 +1093,7 @@ export class ConfidentialWorkerRuntime {
         this.audit('join_revoked', { code: check.reason ?? 'revoked' });
         await this.sendToDevice(dev, 'join_rejected', {
           code: check.reason === 'unreachable' ? 'DWN_UNAVAILABLE' : 'DEVICE_REVOKED',
+          ...reqIdField,
         });
         dev.zeroized = true;
         dev.channel.zeroize();
@@ -954,10 +1105,15 @@ export class ConfidentialWorkerRuntime {
       this.openDevices = Math.max(this.openDevices, this.verifiedDeviceCount());
       this.clearIdleTimer();
       this.audit('join_accepted');
+      const modules = this.options.getAuthorizedModules
+        ? [...(await this.options.getAuthorizedModules())]
+        : [...(proof.allowedProtocols ?? [])];
       await this.sendToDevice(dev, 'join_accepted', {
         ok: true,
         keyId: this.keyId,
         workspaceId: this.opaqueWorkspaceId,
+        modules,
+        ...reqIdField,
       });
       this.rescheduleIdleTimer();
       return;
