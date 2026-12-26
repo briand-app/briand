@@ -52,13 +52,205 @@ export interface ConfidentialTransportDeps {
   fetch?: typeof fetch;
   createWebSocket?: (url: string, protocols?: string | string[]) => WebSocketLike;
   getAuthHeaders?: () => Record<string, string>;
+  pingIntervalMs?: number;
+  resumeRetryDelayMs?: number;
 }
 
 const WS_OPEN = 1;
 const HANDSHAKE_TIMEOUT_MS = 150_000;
 const RPC_TIMEOUT_MS = 180_000;
+const WS_PING_INTERVAL_MS = 25_000;
+const RESUME_RETRY_DELAY_MS = 1_500;
+const DEFAULT_LEASE_TTL_MS = 10 * 60_000;
 const KEY_LOCKER_STORAGE_PREFIX = 'briand:private:key-locker-opt-out:v1:';
+const ACTIVE_SESSION_STORAGE_PREFIX = 'briand:private:active-session:v1:';
 const OPAQUE_ID_PATTERN = /^[a-zA-Z0-9_-]{8,96}$/;
+const LIVE_SESSION_STATES = new Set(['allocating', 'worker_connected', 'active']);
+const DEAD_SESSION_STATES = new Set(['terminated', 'draining']);
+
+interface SavedConfidentialSession {
+  sessionId: string;
+  browserWsUrl: string;
+  leaseExpiresAtMs: number;
+}
+
+class SessionFatalHandshakeError extends Error {
+  constructor(
+    message: string,
+    public readonly code: string,
+  ) {
+    super(message);
+    this.name = 'SessionFatalHandshakeError';
+  }
+}
+
+class HandshakeWsClosedError extends Error {
+  constructor(message = 'Private workspace connection closed before verification completed.') {
+    super(message);
+    this.name = 'HandshakeWsClosedError';
+  }
+}
+
+export function readSavedConfidentialSession(ownerDid: string): SavedConfidentialSession | undefined {
+  if (!ownerDid) return undefined;
+  try {
+    if (typeof localStorage === 'undefined') return undefined;
+    const raw = localStorage.getItem(ACTIVE_SESSION_STORAGE_PREFIX + ownerDid);
+    if (!raw) return undefined;
+    const parsed = JSON.parse(raw) as Partial<SavedConfidentialSession>;
+    if (
+      typeof parsed?.sessionId !== 'string' ||
+      !parsed.sessionId ||
+      typeof parsed.browserWsUrl !== 'string' ||
+      !Number.isFinite(parsed.leaseExpiresAtMs) ||
+      (parsed.leaseExpiresAtMs as number) <= Date.now()
+    ) {
+      localStorage.removeItem(ACTIVE_SESSION_STORAGE_PREFIX + ownerDid);
+      return undefined;
+    }
+    return {
+      sessionId: parsed.sessionId,
+      browserWsUrl: parsed.browserWsUrl,
+      leaseExpiresAtMs: parsed.leaseExpiresAtMs as number,
+    };
+  } catch {
+    return undefined;
+  }
+}
+
+function writeSavedConfidentialSession(ownerDid: string, session: SavedConfidentialSession): void {
+  try {
+    if (typeof localStorage !== 'undefined') {
+      localStorage.setItem(ACTIVE_SESSION_STORAGE_PREFIX + ownerDid, JSON.stringify(session));
+    }
+  } catch {
+    /* ignore storage restrictions */
+  }
+}
+
+export function clearSavedConfidentialSession(ownerDid?: string): void {
+  if (!ownerDid) return;
+  try {
+    if (typeof localStorage !== 'undefined') {
+      localStorage.removeItem(ACTIVE_SESSION_STORAGE_PREFIX + ownerDid);
+    }
+  } catch {
+    /* ignore storage restrictions */
+  }
+}
+
+function acquireScreenWakeLock(): () => void {
+  let released = false;
+  let sentinel: { release(): Promise<void> } | undefined;
+  let acquiring = false;
+
+  const requestLock = () => {
+    if (released || acquiring || sentinel) return;
+    if (typeof navigator === 'undefined') return;
+    const wakeLock = (
+      navigator as unknown as {
+        wakeLock?: { request?: (type: 'screen') => Promise<{ release(): Promise<void> }> };
+      }
+    ).wakeLock;
+    if (typeof wakeLock?.request !== 'function') return;
+    acquiring = true;
+    void wakeLock
+      .request('screen')
+      .then(s => {
+        if (released) {
+          void s.release().catch(() => {});
+          return;
+        }
+        sentinel = s;
+      })
+      .catch(() => {
+        /* Wake lock is best-effort and may be unsupported or denied. */
+      })
+      .finally(() => {
+        acquiring = false;
+      });
+  };
+
+  const onVisibilityChange = () => {
+    if (released) return;
+    if (typeof document !== 'undefined' && document.visibilityState === 'visible') {
+      sentinel = undefined;
+      requestLock();
+    }
+  };
+
+  requestLock();
+  if (typeof document !== 'undefined' && typeof document.addEventListener === 'function') {
+    document.addEventListener('visibilitychange', onVisibilityChange);
+  }
+
+  return () => {
+    if (released) return;
+    released = true;
+    if (typeof document !== 'undefined' && typeof document.removeEventListener === 'function') {
+      document.removeEventListener('visibilitychange', onVisibilityChange);
+    }
+    const active = sentinel;
+    sentinel = undefined;
+    if (active) {
+      void active.release().catch(() => {});
+    }
+  };
+}
+
+function waitUntilDocumentVisible(): Promise<void> {
+  if (typeof document === 'undefined' || document.visibilityState !== 'hidden') {
+    return Promise.resolve();
+  }
+  return new Promise(resolve => {
+    const cleanup = () => {
+      document.removeEventListener('visibilitychange', onVisibility);
+      if (typeof window !== 'undefined' && typeof window.removeEventListener === 'function') {
+        window.removeEventListener('pageshow', onPageShow);
+      }
+    };
+    const onVisibility = () => {
+      if (document.visibilityState !== 'hidden') {
+        cleanup();
+        resolve();
+      }
+    };
+    const onPageShow = () => {
+      if (document.visibilityState !== 'hidden') {
+        cleanup();
+        resolve();
+      }
+    };
+    document.addEventListener('visibilitychange', onVisibility);
+    if (typeof window !== 'undefined' && typeof window.addEventListener === 'function') {
+      window.addEventListener('pageshow', onPageShow);
+    }
+  });
+}
+
+function startWsPingKeepalive(ws: WebSocketLike, intervalMs: number): () => void {
+  if (!Number.isFinite(intervalMs) || intervalMs <= 0) return () => {};
+  let stopped = false;
+  const timer = setInterval(() => {
+    if (stopped || ws.readyState !== WS_OPEN) {
+      stop();
+      return;
+    }
+    try {
+      ws.send(JSON.stringify({ type: 'ping', v: CONFIDENTIAL_CHANNEL_VERSION, ts: Date.now() }));
+    } catch {
+      /* close listener handles dropped socket */
+    }
+  }, intervalMs);
+  const stop = () => {
+    if (stopped) return;
+    stopped = true;
+    clearInterval(timer);
+    ws.removeEventListener('close', stop);
+  };
+  ws.addEventListener('close', stop, { once: true });
+  return stop;
+}
 
 function extractBearerJwt(headers: Record<string, string>): string | undefined {
   for (const [key, value] of Object.entries(headers)) {
@@ -184,6 +376,7 @@ export class ConfidentialTransport {
   private sessionId?: string;
   private deviceId = getOrCreateDeviceId();
   private ws?: WebSocketLike;
+  private stopPing?: () => void;
   private cleanupPageHide?: () => void;
   private channel?: ConfidentialChannel;
   private connecting?: { owner: string; promise: Promise<ConfidentialSessionInitResult> };
@@ -196,10 +389,14 @@ export class ConfidentialTransport {
     }
   >();
   private eventListeners = new Set<(event: { topic: string; detail?: unknown }) => void>();
+  private closeListeners = new Set<(owner?: string) => void>();
   private authHeadersProvider: () => Record<string, string>;
   private readonly fetchImpl: typeof fetch;
   private readonly wsFactory: (url: string, protocols?: string | string[]) => WebSocketLike;
+  private readonly pingIntervalMs: number;
+  private readonly resumeRetryDelayMs: number;
   private recvQueue: Promise<void> = Promise.resolve();
+  private sendChain: Promise<void> = Promise.resolve();
 
   constructor(deps: ConfidentialTransportDeps = {}) {
     this.fetchImpl = deps.fetch ?? ((input, init) => fetch(input, init));
@@ -208,6 +405,8 @@ export class ConfidentialTransport {
       ((url, protocols) =>
         (protocols ? new WebSocket(url, protocols) : new WebSocket(url)) as unknown as WebSocketLike);
     this.authHeadersProvider = deps.getAuthHeaders ?? (() => ({}));
+    this.pingIntervalMs = deps.pingIntervalMs ?? WS_PING_INTERVAL_MS;
+    this.resumeRetryDelayMs = deps.resumeRetryDelayMs ?? RESUME_RETRY_DELAY_MS;
   }
 
   setAuthHeadersProvider(provider: () => Record<string, string>): void {
@@ -229,6 +428,47 @@ export class ConfidentialTransport {
     return () => {
       this.eventListeners.delete(listener);
     };
+  }
+
+  subscribeClose(listener: (owner?: string) => void): () => void {
+    this.closeListeners.add(listener);
+    return () => {
+      this.closeListeners.delete(listener);
+    };
+  }
+
+  private notifyClose(owner?: string): void {
+    for (const listener of this.closeListeners) listener(owner);
+  }
+
+  private sealAndSend(
+    ws: WebSocketLike,
+    channel: ConfidentialChannel,
+    sessionId: string,
+    deviceId: string,
+    frameType: string,
+    payload: Record<string, unknown>,
+  ): Promise<void> {
+    const task = this.sendChain.then(async () => {
+      if (this.ws !== ws || this.channel !== channel || ws.readyState !== WS_OPEN) {
+        throw new Error('Private workspace channel is not connected.');
+      }
+      const frame = await channel.sealFrame(frameType, payload);
+      if (this.ws !== ws || this.channel !== channel || ws.readyState !== WS_OPEN) {
+        throw new Error('Private workspace channel is not connected.');
+      }
+      ws.send(
+        JSON.stringify({
+          type: 'ciphertext_frame',
+          v: CONFIDENTIAL_CHANNEL_VERSION,
+          sessionId,
+          deviceId,
+          frame,
+        }),
+      );
+    });
+    this.sendChain = task.catch(() => {});
+    return task;
   }
 
   private activeDeviceId(): string {
@@ -304,16 +544,105 @@ export class ConfidentialTransport {
     if (this.owner && this.owner !== ownerDid) {
       this.close();
     } else if (options?.forceNew) {
+      clearSavedConfidentialSession(ownerDid);
       this.close();
     }
 
-    const promise = this.establishSession(ownerDid, getCredentialsToSeal);
+    const promise = this.establishSession(ownerDid, getCredentialsToSeal, Boolean(options?.forceNew));
     this.connecting = { owner: ownerDid, promise };
     try {
       return await promise;
     } finally {
       if (this.connecting?.promise === promise) this.connecting = undefined;
     }
+  }
+
+  private async probeSessionStatus(
+    ownerDid: string,
+    sessionId: string,
+  ): Promise<{
+    kind: 'live' | 'dead' | 'transient';
+    browserWsUrl?: string;
+    leaseExpiresAtMs?: number;
+    state?: string;
+  }> {
+    try {
+      const response = await this.relayFetch(`/v1/sessions/${encodeURIComponent(sessionId)}/status`, {}, ownerDid);
+      if (response.status === 404 || response.status === 410) {
+        return { kind: 'dead' };
+      }
+      if (!response.ok) {
+        return { kind: 'transient' };
+      }
+      const body = (await response.json().catch(() => ({}))) as {
+        state?: string;
+        status?: string;
+        browserWsUrl?: string;
+        leaseExpiresAtMs?: number;
+      };
+      const state = body.state ?? body.status;
+      if (typeof state === 'string' && DEAD_SESSION_STATES.has(state)) {
+        return { kind: 'dead', state };
+      }
+      if (typeof state === 'string' && LIVE_SESSION_STATES.has(state)) {
+        return {
+          kind: 'live',
+          state,
+          browserWsUrl: body.browserWsUrl,
+          leaseExpiresAtMs: body.leaseExpiresAtMs,
+        };
+      }
+      return { kind: 'transient', state };
+    } catch {
+      return { kind: 'transient' };
+    }
+  }
+
+  private async allocateOrResumeSession(
+    ownerDid: string,
+    allowSaved: boolean,
+    sendForceNew: boolean,
+  ): Promise<SavedConfidentialSession> {
+    if (allowSaved && !sendForceNew) {
+      const saved = readSavedConfidentialSession(ownerDid);
+      if (saved) {
+        const status = await this.probeSessionStatus(ownerDid, saved.sessionId);
+        if (status.kind === 'live') {
+          const updated: SavedConfidentialSession = {
+            sessionId: saved.sessionId,
+            browserWsUrl:
+              status.browserWsUrl ||
+              saved.browserWsUrl ||
+              `/v1/sessions/${encodeURIComponent(saved.sessionId)}/browser`,
+            leaseExpiresAtMs: status.leaseExpiresAtMs ?? saved.leaseExpiresAtMs,
+          };
+          writeSavedConfidentialSession(ownerDid, updated);
+          return updated;
+        }
+        if (status.kind === 'dead') {
+          clearSavedConfidentialSession(ownerDid);
+        }
+      }
+    }
+
+    const created = await this.relayJson<{
+      sessionId: string;
+      browserWsUrl?: string;
+      leaseExpiresAtMs?: number;
+      status?: string;
+    }>('/v1/sessions', { method: 'POST', body: JSON.stringify(sendForceNew ? { forceNew: true } : {}) }, ownerDid);
+
+    const sessionId = created.sessionId;
+    if (!sessionId) {
+      throw new Error('Could not allocate a private workspace session.');
+    }
+    const saved: SavedConfidentialSession = {
+      sessionId,
+      browserWsUrl: created.browserWsUrl || `/v1/sessions/${encodeURIComponent(sessionId)}/browser`,
+      leaseExpiresAtMs: created.leaseExpiresAtMs ?? Date.now() + DEFAULT_LEASE_TTL_MS,
+    };
+    writeSavedConfidentialSession(ownerDid, saved);
+    return saved;
   }
 
   private async establishSession(
@@ -323,84 +652,137 @@ export class ConfidentialTransport {
       userKey: WorkspaceUserKeyRecord;
       grantGeneration: number;
     }>,
+    forceNew = false,
   ): Promise<ConfidentialSessionInitResult> {
     this.owner = ownerDid;
     verificationStore.publish({ phase: 'verifying' });
+    const releaseWakeLock = acquireScreenWakeLock();
+    let activeWs: WebSocketLike | undefined;
+    let activeStopPing: (() => void) | undefined;
 
     try {
-      const created = await this.relayJson<{
-        sessionId: string;
-        browserWsUrl?: string;
-        leaseExpiresAtMs?: number;
-        status?: string;
-      }>('/v1/sessions', { method: 'POST', body: JSON.stringify({}) }, ownerDid);
+      let session = await this.allocateOrResumeSession(ownerDid, !forceNew, forceNew);
+      let deadlineAt = Date.now() + HANDSHAKE_TIMEOUT_MS;
+      let reallocated = false;
 
-      const sessionId = created.sessionId;
-      if (!sessionId) {
-        throw new Error('Could not allocate a private workspace session.');
-      }
-      const wsPath = created.browserWsUrl || `/v1/sessions/${encodeURIComponent(sessionId)}/browser`;
-      const wsUrl = buildWsUrl(getConfidentialApiOrigin(), wsPath);
-      assertConfidentialUrlAllowed(wsUrl.replace(/^ws/i, 'http'), 'GET');
-
-      const jwt = extractBearerJwt(this.authHeadersProvider());
-      const wsProtocols = jwt ? ['briand-v1', `briand-auth.${jwt}`] : undefined;
-      const ws = this.wsFactory(wsUrl, wsProtocols);
-      await waitForWebSocketOpen(ws, HANDSHAKE_TIMEOUT_MS);
-
-      const browserKeys = await generateX25519RawKeyPair();
-      const challengeB = toBase64Url(crypto.getRandomValues(new Uint8Array(32)));
-
-      const evidencePromise = waitForWsMessage<
-        {
-          type: 'worker_attestation';
-          evidence?: AttestationEvidenceBundle;
-        } & Partial<AttestationEvidenceBundle>
-      >(ws, msg => msg?.type === 'worker_attestation', HANDSHAKE_TIMEOUT_MS);
-
-      const deviceId = this.activeDeviceId();
-      this.deviceId = deviceId;
-      // Aligned verbatim with `private-api/src/contracts.ts` `BrowserToRelayMessage` (strict unknown-key rejection).
-      const helloPayload = JSON.stringify({
-        type: 'browser_hello',
-        v: CONFIDENTIAL_CHANNEL_VERSION,
-        sessionId,
-        deviceId,
-        challengeB,
-        pkB: browserKeys.publicKeyBase64Url,
-        clientTimeMs: Date.now(),
-      });
-
-      let resentHello = false;
-      const onSessionState = (event: MessageEvent) => {
-        if (resentHello) return;
-        let parsed: { type?: string; workerConnected?: boolean };
-        try {
-          parsed = JSON.parse(String(event.data)) as { type?: string; workerConnected?: boolean };
-        } catch {
-          return;
-        }
-        if (parsed?.type === 'session_state' && parsed.workerConnected === true && ws.readyState === WS_OPEN) {
-          resentHello = true;
-          try {
-            ws.send(helloPayload);
-          } catch {
-            /* close listener handles dropped socket */
-          }
-        }
-      };
-
-      ws.addEventListener('message', onSessionState);
-      let evidenceMsg: {
+      let ws!: WebSocketLike;
+      let stopAttemptPing!: () => void;
+      let browserKeys!: Awaited<ReturnType<typeof generateX25519RawKeyPair>>;
+      let challengeB!: string;
+      let evidenceMsg!: {
         type: 'worker_attestation';
         evidence?: AttestationEvidenceBundle;
       } & Partial<AttestationEvidenceBundle>;
-      try {
-        ws.send(helloPayload);
-        evidenceMsg = await evidencePromise;
-      } finally {
-        ws.removeEventListener('message', onSessionState);
+
+      for (;;) {
+        const remainingMs = deadlineAt - Date.now();
+        if (remainingMs <= 0) {
+          throw new Error('Timed out waiting for private workspace attestation.');
+        }
+
+        const wsPath = session.browserWsUrl || `/v1/sessions/${encodeURIComponent(session.sessionId)}/browser`;
+        const wsUrl = buildWsUrl(getConfidentialApiOrigin(), wsPath);
+        assertConfidentialUrlAllowed(wsUrl.replace(/^ws/i, 'http'), 'GET');
+
+        const jwt = extractBearerJwt(this.authHeadersProvider());
+        const wsProtocols = jwt ? ['briand-v1', `briand-auth.${jwt}`] : undefined;
+        const attemptWs = this.wsFactory(wsUrl, wsProtocols);
+        activeWs = attemptWs;
+
+        let attemptStopPing: (() => void) | undefined;
+        try {
+          await waitForWebSocketOpen(attemptWs, remainingMs);
+          attemptStopPing = startWsPingKeepalive(attemptWs, this.pingIntervalMs);
+          activeStopPing = attemptStopPing;
+
+          const attemptBrowserKeys = await generateX25519RawKeyPair();
+          const attemptChallengeB = toBase64Url(crypto.getRandomValues(new Uint8Array(32)));
+          const deviceId = this.activeDeviceId();
+          this.deviceId = deviceId;
+
+          // Aligned verbatim with `private-api/src/contracts.ts` `BrowserToRelayMessage` (strict unknown-key rejection).
+          // Send browser_hello strictly ONCE per WebSocket connection.
+          const helloPayload = JSON.stringify({
+            type: 'browser_hello',
+            v: CONFIDENTIAL_CHANNEL_VERSION,
+            sessionId: session.sessionId,
+            deviceId,
+            challengeB: attemptChallengeB,
+            pkB: attemptBrowserKeys.publicKeyBase64Url,
+            clientTimeMs: Date.now(),
+          });
+
+          const waitMs = Math.max(1, deadlineAt - Date.now());
+          const evidencePromise = waitForAttestationOrTerminal(attemptWs, waitMs);
+          attemptWs.send(helloPayload);
+          const receivedEvidence = await evidencePromise;
+
+          ws = attemptWs;
+          stopAttemptPing = attemptStopPing;
+          browserKeys = attemptBrowserKeys;
+          challengeB = attemptChallengeB;
+          evidenceMsg = receivedEvidence;
+          break;
+        } catch (err) {
+          attemptStopPing?.();
+          if (activeStopPing === attemptStopPing) activeStopPing = undefined;
+          try {
+            attemptWs.close(1000, 'handshake_retry');
+          } catch {
+            /* ignore close errors */
+          }
+          if (activeWs === attemptWs) activeWs = undefined;
+
+          if (err instanceof SessionFatalHandshakeError) {
+            clearSavedConfidentialSession(ownerDid);
+            throw err;
+          }
+          if (!(err instanceof HandshakeWsClosedError)) {
+            throw err;
+          }
+
+          // Pause while tab/device is asleep so hidden time never triggers a false Retry failure.
+          if (typeof document !== 'undefined' && document.visibilityState === 'hidden') {
+            const hiddenStart = Date.now();
+            await waitUntilDocumentVisible();
+            deadlineAt += Date.now() - hiddenStart;
+          } else {
+            const delayMs = Math.min(this.resumeRetryDelayMs, Math.max(0, deadlineAt - Date.now()));
+            if (delayMs > 0) {
+              await new Promise(resolve => setTimeout(resolve, delayMs));
+            }
+          }
+
+          if (Date.now() >= deadlineAt) {
+            throw new Error('Private workspace connection closed before verification completed.');
+          }
+
+          const status = await this.probeSessionStatus(ownerDid, session.sessionId);
+          if (status.kind === 'live') {
+            session = {
+              sessionId: session.sessionId,
+              browserWsUrl: status.browserWsUrl || session.browserWsUrl,
+              leaseExpiresAtMs: status.leaseExpiresAtMs ?? session.leaseExpiresAtMs,
+            };
+            writeSavedConfidentialSession(ownerDid, session);
+            continue;
+          }
+          if (status.kind === 'dead') {
+            clearSavedConfidentialSession(ownerDid);
+            if (!reallocated) {
+              reallocated = true;
+              session = await this.allocateOrResumeSession(ownerDid, false, true);
+              deadlineAt = Date.now() + HANDSHAKE_TIMEOUT_MS;
+              continue;
+            }
+            throw new SessionFatalHandshakeError('Private workspace session ended. Please try again.', 'SESSION_ENDED');
+          }
+          // Transient status probe error: retry same session until overall active deadline expires.
+          continue;
+        }
       }
+
+      const sessionId = session.sessionId;
       const evidencePayload = (evidenceMsg.evidence ?? evidenceMsg) as AttestationEvidenceBundle;
       const verified = await verifyWorkerAttestation({
         evidence: evidencePayload,
@@ -410,6 +792,8 @@ export class ConfidentialTransport {
         expectedRole: 'worker',
       });
       if (!verified.ok) {
+        stopAttemptPing();
+        clearSavedConfidentialSession(ownerDid);
         ws.close(1008, 'attestation_failed');
         const err = new Error(verified.userMessage) as Error & { code?: string };
         err.code = verified.code;
@@ -425,23 +809,20 @@ export class ConfidentialTransport {
 
       this.sessionId = sessionId;
       this.ws = ws;
+      this.stopPing = stopAttemptPing;
       this.channel = channel;
+      this.sendChain = Promise.resolve();
+      activeWs = undefined;
+      activeStopPing = undefined;
 
       // Mutual confirmation travels inside `ciphertext_frame` so relay only sees opaque frames.
-      const confirmFrame = await channel.sealFrame('confirm', { confirmTag: await channel.confirmTag() });
       const peerConfirmPromise = waitForWsMessage<{
         type: 'ciphertext_frame';
         frame: ConfidentialChannelFrame;
       }>(ws, msg => msg?.type === 'ciphertext_frame' && msg?.frame, HANDSHAKE_TIMEOUT_MS);
-      ws.send(
-        JSON.stringify({
-          type: 'ciphertext_frame',
-          v: CONFIDENTIAL_CHANNEL_VERSION,
-          sessionId,
-          deviceId: this.deviceId,
-          frame: confirmFrame,
-        }),
-      );
+      await this.sealAndSend(ws, channel, sessionId, this.deviceId, 'confirm', {
+        confirmTag: await channel.confirmTag(),
+      });
       const peerConfirmMsg = await peerConfirmPromise;
       const openedConfirm = await channel.openFrame<{ confirmTag?: string }>(peerConfirmMsg.frame);
       if (
@@ -493,6 +874,12 @@ export class ConfidentialTransport {
       }
       return initReply;
     } catch (err) {
+      activeStopPing?.();
+      try {
+        activeWs?.close(1000, 'failed');
+      } catch {
+        /* ignore close errors */
+      }
       const current = verificationStore.getSnapshot();
       if (current.phase !== 'failed') {
         verificationStore.publish({
@@ -504,6 +891,8 @@ export class ConfidentialTransport {
       }
       this.close(false);
       throw err;
+    } finally {
+      releaseWakeLock();
     }
   }
 
@@ -511,13 +900,37 @@ export class ConfidentialTransport {
     const onMessage = (event: MessageEvent) => {
       this.recvQueue = this.recvQueue.then(async () => {
         if (this.ws !== ws || this.channel !== channel) return;
-        let parsed: { type?: string; frame?: ConfidentialChannelFrame };
+        let parsed: {
+          type?: string;
+          frame?: ConfidentialChannelFrame;
+          state?: string;
+          workerConnected?: boolean;
+          code?: string;
+          message?: string;
+          error?: string;
+          reason?: string;
+        };
         try {
-          parsed = JSON.parse(String(event.data)) as { type?: string; frame?: ConfidentialChannelFrame };
+          parsed = JSON.parse(String(event.data)) as typeof parsed;
         } catch {
           return;
         }
-        if (parsed.type === 'pong' || parsed.type === 'session_state') return;
+        if (parsed.type === 'pong') return;
+        if (
+          parsed.type === 'error' ||
+          parsed.type === 'session_terminated' ||
+          (parsed.type === 'session_state' &&
+            (parsed.state === 'terminated' || (parsed.state === 'draining' && parsed.workerConnected === false)))
+        ) {
+          if (parsed.type === 'session_terminated' || parsed.type === 'session_state') {
+            clearSavedConfidentialSession(ownerDid);
+          }
+          const closedOwner = this.owner ?? ownerDid;
+          this.close(false);
+          this.notifyClose(closedOwner);
+          return;
+        }
+        if (parsed.type === 'session_state') return;
         const frame =
           parsed.type === 'ciphertext_frame' ? parsed.frame : (parsed as unknown as ConfidentialChannelFrame);
         if (!frame || typeof frame !== 'object' || !('ciphertext' in frame)) return;
@@ -559,13 +972,16 @@ export class ConfidentialTransport {
             });
           }
           this.close(false);
+          this.notifyClose(ownerDid);
         }
       });
     };
 
     const onClose = () => {
       if (this.ws !== ws) return;
+      const closedOwner = this.owner;
       this.close(false);
+      this.notifyClose(closedOwner);
     };
 
     const onPageHide = () => {
@@ -593,18 +1009,18 @@ export class ConfidentialTransport {
     }
   }
 
-  private async sendChannelRpc<T>(
+  private sendChannelRpc<T>(
     frameType: string,
     payload: Record<string, unknown>,
     timeoutMs = RPC_TIMEOUT_MS,
   ): Promise<T> {
     const channel = this.channel;
     const ws = this.ws;
-    if (!channel || !ws || ws.readyState !== WS_OPEN) {
-      throw new Error('Private workspace channel is not connected.');
+    const activeSessionId = this.sessionId;
+    if (!channel || !ws || ws.readyState !== WS_OPEN || !activeSessionId) {
+      return Promise.reject(new Error('Private workspace channel is not connected.'));
     }
     const requestId = crypto.randomUUID();
-    const frame = await channel.sealFrame(frameType, { ...payload, requestId });
     return new Promise<T>((resolve, reject) => {
       const timer = setTimeout(() => {
         this.pendingRpcs.delete(requestId);
@@ -631,21 +1047,12 @@ export class ConfidentialTransport {
           resolve(res.body as T);
         },
       });
-      const activeSessionId = this.sessionId;
-      if (!activeSessionId) {
-        clearTimeout(timer);
-        this.pendingRpcs.delete(requestId);
-        reject(new Error('Private workspace session ID missing.'));
-        return;
-      }
-      ws.send(
-        JSON.stringify({
-          type: 'ciphertext_frame',
-          v: CONFIDENTIAL_CHANNEL_VERSION,
-          sessionId: activeSessionId,
-          deviceId: this.deviceId,
-          frame,
-        }),
+      void this.sealAndSend(ws, channel, activeSessionId, this.deviceId, frameType, { ...payload, requestId }).catch(
+        err => {
+          if (!this.pendingRpcs.delete(requestId)) return;
+          clearTimeout(timer);
+          reject(err instanceof Error ? err : new Error(String(err)));
+        },
       );
     });
   }
@@ -698,14 +1105,18 @@ export class ConfidentialTransport {
       rawPath.startsWith('/api/') || rawPath.startsWith('/v1/') || rawPath.startsWith('/confidential/')
         ? rawPath
         : `/api${rawPath}`;
+    const activeSessionId = this.sessionId;
+    if (!activeSessionId) {
+      throw new Error('Private workspace session ID missing.');
+    }
     const requestId = crypto.randomUUID();
-    const frame = await channel.sealFrame('rpc.request', {
+    const rpcPayload: Record<string, unknown> = {
       requestId,
       method,
       path: normalizedPath,
       headers,
       ...(bodyPayload !== undefined ? { body: bodyPayload, bodyEncoding } : {}),
-    });
+    };
 
     const rpcResponse = await new Promise<EncryptedRpcResponse>((resolve, reject) => {
       const timer = setTimeout(() => {
@@ -729,23 +1140,12 @@ export class ConfidentialTransport {
           reject(err);
         },
       });
-      const activeSessionId = this.sessionId;
-      if (!activeSessionId) {
+      void this.sealAndSend(ws, channel, activeSessionId, this.deviceId, 'rpc.request', rpcPayload).catch(err => {
+        if (!this.pendingRpcs.delete(requestId)) return;
         clearTimeout(timer);
         init.signal?.removeEventListener('abort', onAbort);
-        this.pendingRpcs.delete(requestId);
-        reject(new Error('Private workspace session ID missing.'));
-        return;
-      }
-      ws.send(
-        JSON.stringify({
-          type: 'ciphertext_frame',
-          v: CONFIDENTIAL_CHANNEL_VERSION,
-          sessionId: activeSessionId,
-          deviceId: this.deviceId,
-          frame,
-        }),
-      );
+        reject(err instanceof Error ? err : new Error(String(err)));
+      });
     });
 
     const responseHeaders = new Headers(rpcResponse.headers ?? {});
@@ -934,7 +1334,8 @@ export class ConfidentialTransport {
   }
 
   async stopWorker(ownerDid: string): Promise<void> {
-    const activeSessionId = this.sessionId;
+    const activeSessionId = this.sessionId ?? readSavedConfidentialSession(ownerDid)?.sessionId;
+    clearSavedConfidentialSession(ownerDid);
     if (this.isSessionOpen(ownerDid)) {
       try {
         await this.encryptedFetch('/background/session', { method: 'DELETE' }, 15_000);
@@ -969,11 +1370,15 @@ export class ConfidentialTransport {
   close(resetBadge = true): void {
     const ws = this.ws;
     const channel = this.channel;
+    const stopPing = this.stopPing;
+    this.stopPing = undefined;
     this.cleanupPageHide?.();
     this.cleanupPageHide = undefined;
     this.ws = undefined;
     this.channel = undefined;
     this.sessionId = undefined;
+    this.sendChain = Promise.resolve();
+    stopPing?.();
     for (const [id, pending] of this.pendingRpcs) {
       clearTimeout(pending.timer);
       pending.reject(new Error('Private workspace channel closed.'));
@@ -1011,6 +1416,82 @@ function waitForWebSocketOpen(ws: WebSocketLike, timeoutMs: number): Promise<voi
     };
     ws.addEventListener('open', onOpen, { once: true });
     ws.addEventListener('error', onError, { once: true });
+  });
+}
+
+function waitForAttestationOrTerminal(
+  ws: WebSocketLike,
+  timeoutMs: number,
+): Promise<
+  {
+    type: 'worker_attestation';
+    evidence?: AttestationEvidenceBundle;
+  } & Partial<AttestationEvidenceBundle>
+> {
+  return new Promise((resolve, reject) => {
+    const timer = setTimeout(() => {
+      cleanup();
+      reject(new Error('Timed out waiting for private workspace attestation.'));
+    }, timeoutMs);
+    const onMessage = (event: MessageEvent) => {
+      let parsed: Record<string, unknown>;
+      try {
+        parsed = JSON.parse(String(event.data)) as Record<string, unknown>;
+      } catch {
+        return;
+      }
+      if (parsed?.type === 'worker_attestation') {
+        cleanup();
+        resolve(
+          parsed as {
+            type: 'worker_attestation';
+            evidence?: AttestationEvidenceBundle;
+          } & Partial<AttestationEvidenceBundle>,
+        );
+        return;
+      }
+      if (parsed?.type === 'session_terminated') {
+        cleanup();
+        const reason = typeof parsed.reason === 'string' && parsed.reason ? parsed.reason : 'Session terminated.';
+        reject(new SessionFatalHandshakeError(`Private workspace session ended: ${reason}`, 'SESSION_TERMINATED'));
+        return;
+      }
+      if (parsed?.type === 'error') {
+        cleanup();
+        const msg =
+          typeof parsed.message === 'string' && parsed.message
+            ? parsed.message
+            : typeof parsed.error === 'string' && parsed.error
+              ? parsed.error
+              : 'Private workspace session failed.';
+        const code = typeof parsed.code === 'string' && parsed.code ? parsed.code : 'RELAY_ERROR';
+        reject(new SessionFatalHandshakeError(msg, code));
+        return;
+      }
+      if (
+        parsed?.type === 'session_state' &&
+        (parsed.state === 'terminated' || (parsed.state === 'draining' && parsed.workerConnected === false))
+      ) {
+        cleanup();
+        reject(
+          new SessionFatalHandshakeError(
+            'Private workspace session ended before verification completed.',
+            parsed.state === 'draining' ? 'SESSION_DRAINING' : 'SESSION_TERMINATED',
+          ),
+        );
+      }
+    };
+    const onClose = () => {
+      cleanup();
+      reject(new HandshakeWsClosedError());
+    };
+    const cleanup = () => {
+      clearTimeout(timer);
+      ws.removeEventListener('message', onMessage);
+      ws.removeEventListener('close', onClose);
+    };
+    ws.addEventListener('message', onMessage);
+    ws.addEventListener('close', onClose, { once: true });
   });
 }
 

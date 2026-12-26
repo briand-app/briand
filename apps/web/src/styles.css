@@ -451,6 +451,7 @@ p.muted { font-size: 13.5px; line-height: 1.5; }
   background: var(--bg);
 }
 .topbar {
+  position: relative; z-index: 30;
   display: flex; align-items: center; justify-content: space-between; gap: 16px; flex-shrink: 0;
   height: 56px; padding: 0 24px; border-bottom: 1px solid var(--line); background: var(--glass); backdrop-filter: blur(12px);
 }
@@ -504,6 +505,7 @@ p.muted { font-size: 13.5px; line-height: 1.5; }
 }
 .welcome-art { position: relative; width: min(43%, 255px, calc(var(--coast-height) * .81)); height: auto; }
 .welcome-header {
+  position: relative; z-index: 30;
   display: flex; align-items: center; justify-content: space-between;
   padding: max(20px, env(safe-area-inset-top)) 4vw 0; font-size: 32px;
 }
