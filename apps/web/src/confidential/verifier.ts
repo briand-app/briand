@@ -28,10 +28,15 @@ export interface ConfidentialVerificationSnapshot {
 }
 
 let backendOverride: TdxVerifierBackend | undefined;
+let loaderOverride: (() => Promise<TdxVerifierBackend>) | undefined;
 let wasmBackendPromise: Promise<TdxVerifierBackend> | undefined;
 
 export function setTdxVerifierBackendForTesting(backend: TdxVerifierBackend | undefined): void {
   backendOverride = backend;
+}
+
+export function setTdxVerifierLoaderForTesting(loader: (() => Promise<TdxVerifierBackend>) | undefined): void {
+  loaderOverride = loader;
 }
 
 /**
@@ -41,6 +46,7 @@ export function setTdxVerifierBackendForTesting(backend: TdxVerifierBackend | un
  */
 export async function loadTdxVerifierBackend(): Promise<TdxVerifierBackend> {
   if (backendOverride) return backendOverride;
+  if (loaderOverride) return loaderOverride();
   if (!wasmBackendPromise) {
     wasmBackendPromise = (async () => {
       try {

@@ -52,6 +52,7 @@ import {
 import { ConfidentialTransport, resolveOpaqueWorkspaceId, type WebSocketLike } from '../src/confidential/transport';
 import {
   setTdxVerifierBackendForTesting,
+  setTdxVerifierLoaderForTesting,
   verificationStore,
   verifyWorkerAttestation,
 } from '../src/confidential/verifier';
@@ -300,6 +301,7 @@ describe('offline attestation verification & clock sanity', () => {
   });
   afterEach(() => {
     setTdxVerifierBackendForTesting(undefined);
+    setTdxVerifierLoaderForTesting(undefined);
     setPinnedManifestKeysForTesting(undefined);
     setImageBuildTimeForTesting(undefined);
     verificationStore.reset();
@@ -348,6 +350,9 @@ describe('offline attestation verification & clock sanity', () => {
   });
 
   it('fails closed when WASM verifier backend is unavailable', async () => {
+    setTdxVerifierLoaderForTesting(async () => {
+      throw new Error('Offline TDX WASM verifier unavailable in test.');
+    });
     const { manifest, pinnedKey } = await makeSignedManifest();
     const browserKeys = await generateX25519RawKeyPair();
     const workerKeys = await generateX25519RawKeyPair();
@@ -373,6 +378,46 @@ describe('offline attestation verification & clock sanity', () => {
     });
     expect(res.ok).toBe(false);
     if (!res.ok) expect(res.code).toBe('VERIFIER_UNAVAILABLE');
+    expect(verificationStore.getSnapshot().phase).toBe('failed');
+  });
+
+  it('fails closed in real @briand/tdx-verifier WASM backend on synthetic invalid quote', async () => {
+    const mrOwner = await computeGcpMrOwner({
+      projectNumber: TEST_PROJECT_NUMBER,
+      zone: TEST_ZONE,
+      instanceId: TEST_INSTANCE_ID,
+    });
+    const { manifest, pinnedKey } = await makeSignedManifest({ measurements: { allowedMrOwners: [mrOwner] } });
+    const browserKeys = await generateX25519RawKeyPair();
+    const workerKeys = await generateX25519RawKeyPair();
+    const challengeB = toBase64Url(crypto.getRandomValues(new Uint8Array(32)));
+    const evidence: AttestationEvidenceBundle = {
+      schemaVersion: 1,
+      quote: toBase64Url(new Uint8Array(64).fill(7)),
+      ccel: toBase64Url(new Uint8Array([1, 2, 3])),
+      collateral: dummyCollateral,
+      guestTimeSeconds: NOW_SEC,
+      gcpPzid: {
+        projectId: 'enbox-517120',
+        projectNumber: TEST_PROJECT_NUMBER,
+        zone: TEST_ZONE,
+        instanceId: TEST_INSTANCE_ID,
+      },
+      pkW: workerKeys.publicKeyBase64Url,
+      sessionId: 'sess-real-wasm-invalid',
+      role: 'worker',
+      manifest,
+    };
+    const res = await verifyWorkerAttestation({
+      evidence,
+      challengeB,
+      pkB: browserKeys.publicKeyBase64Url,
+      sessionId: 'sess-real-wasm-invalid',
+      pinnedManifestKeys: [pinnedKey],
+      browserTimeSeconds: NOW_SEC,
+    });
+    expect(res.ok).toBe(false);
+    if (!res.ok) expect(res.code).not.toBe('VERIFIER_UNAVAILABLE');
     expect(verificationStore.getSnapshot().phase).toBe('failed');
   });
 
