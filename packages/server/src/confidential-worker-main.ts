@@ -7,7 +7,11 @@ import { BACKGROUND_CONTEXT_ID } from '@briand/shared/workspace-protocol';
 import express from 'express';
 import { createBackgroundRouter } from './background-routes.js';
 import { ChangeFeed } from './change-feed.js';
-import { ConfigfsTsmQuoteProvider } from './confidential-attestation-provider.js';
+import {
+  ConfigfsTsmQuoteProvider,
+  UnixSocketTsmQuoteProvider,
+  type TdxQuoteProvider,
+} from './confidential-attestation-provider.js';
 import {
   ConfidentialSecurityError,
   type AuditEvent,
@@ -258,35 +262,62 @@ export async function runConfidentialWorkerMain(): Promise<void> {
   const workDir = join(process.env.BRIAND_WORKER_TMPFS_DIR || '/run/briand-worker', meta.sessionId);
   mkdirSync(workDir, { recursive: true, mode: 0o700 });
 
-  const quoteProvider = {
-    isHardwareBacked: true,
-    async getQuote(reportData64: Uint8Array) {
-      // Read raw quote first from configfs-tsm (and readable /run/briand-ccel.* copies if staged by root),
-      // then fetch matching live Intel PCS v4 collateral.
-      const ccelDataPath = existsSync('/run/briand-ccel.data') ? '/run/briand-ccel.data' : undefined;
-      const ccelTablePath = existsSync('/run/briand-ccel.table') ? '/run/briand-ccel.table' : undefined;
-      const rawProvider = new ConfigfsTsmQuoteProvider({
-        ...(ccelDataPath ? { ccelDataPath } : {}),
+  const ccelDataPath = existsSync('/run/briand-ccel.data') ? '/run/briand-ccel.data' : undefined;
+  const ccelTablePath = existsSync('/run/briand-ccel.table') ? '/run/briand-ccel.table' : undefined;
+  const quoteSocketPath = process.env.BRIAND_TSM_QUOTE_SOCKET?.trim();
+  const quoteProvider: TdxQuoteProvider = quoteSocketPath
+    ? new UnixSocketTsmQuoteProvider({
+        socketPath: quoteSocketPath,
+        ...(ccelDataPath ? { ccelPath: ccelDataPath } : {}),
         ...(ccelTablePath ? { ccelTablePath } : {}),
-        loadCollateral: async () => ({
-          pckCrlIssuerChain: '',
-          rootCaCrl: '',
-          pckCrl: '',
-          tcbInfoIssuerChain: '',
-          tcbInfo: '{}',
-          tcbInfoSignature: '',
-          qeIdentityIssuerChain: '',
-          qeIdentity: '{}',
-          qeIdentitySignature: '',
-        }),
-      });
-      const raw = await rawProvider.getQuote(reportData64);
-      const { collateral } = await fetchIntelPcsCollateralForQuote(raw.quote);
-      return { ...raw, collateral };
-    },
-  };
+        loadCollateral: async quote => (await fetchIntelPcsCollateralForQuote(quote)).collateral,
+      })
+    : {
+        isHardwareBacked: true,
+        async getQuote(reportData64: Uint8Array) {
+          // Read raw quote first from configfs-tsm (and readable /run/briand-ccel.* copies if staged by root),
+          // then fetch matching live Intel PCS v4 collateral.
+          const rawProvider = new ConfigfsTsmQuoteProvider({
+            ...(ccelDataPath ? { ccelDataPath } : {}),
+            ...(ccelTablePath ? { ccelTablePath } : {}),
+            loadCollateral: async () => ({
+              pckCrlIssuerChain: '',
+              rootCaCrl: '',
+              pckCrl: '',
+              tcbInfoIssuerChain: '',
+              tcbInfo: '{}',
+              tcbInfoSignature: '',
+              qeIdentityIssuerChain: '',
+              qeIdentity: '{}',
+              qeIdentitySignature: '',
+            }),
+          });
+          const raw = await rawProvider.getQuote(reportData64);
+          const { collateral } = await fetchIntelPcsCollateralForQuote(raw.quote);
+          return { ...raw, collateral };
+        },
+      };
 
   if (process.env.BRIAND_MEASURE_ONLY === '1') {
+    if (process.env.BRIAND_SMOKE_QUOTE === '1') {
+      const smoke = await quoteProvider.getQuote(new Uint8Array(64));
+      if (smoke.quote.byteLength < 636) {
+        throw new ConfidentialSecurityError('Smoke quote shorter than 636 bytes.', 'SMOKE_QUOTE_INVALID', 500);
+      }
+      if (!smoke.ccel || smoke.ccel.byteLength === 0) {
+        throw new ConfidentialSecurityError('Smoke CCEL missing or empty.', 'SMOKE_CCEL_MISSING', 500);
+      }
+      if (!smoke.collateral?.tcbInfo || smoke.collateral.tcbInfo.length <= 10) {
+        throw new ConfidentialSecurityError('Smoke PCS collateral missing or empty.', 'SMOKE_PCS_INVALID', 500);
+      }
+      logAudit({
+        event: 'worker_started',
+        sessionId: meta.sessionId,
+        ts: new Date().toISOString(),
+        code: 'SMOKE_QUOTE_AND_PCS_OK',
+      });
+      return;
+    }
     logAudit({
       event: 'worker_started',
       sessionId: meta.sessionId,

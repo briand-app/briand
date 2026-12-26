@@ -1,6 +1,7 @@
 import assert from 'node:assert/strict';
 import { existsSync, readFileSync } from 'node:fs';
 import { mkdir, mkdtemp, rm, writeFile } from 'node:fs/promises';
+import { createServer as createNetServer, type Server as NetServer } from 'node:net';
 import { tmpdir } from 'node:os';
 import { join } from 'node:path';
 import { describe, it } from 'node:test';
@@ -12,6 +13,7 @@ import {
 import {
   ConfigfsTsmQuoteProvider,
   SoftwareFixtureQuoteProvider,
+  UnixSocketTsmQuoteProvider,
   checkClockSanity,
   enforceGuestHardeningChecks,
   randomSessionChallenge,
@@ -1252,5 +1254,132 @@ describe('ConfidentialWorkerRuntime (v:1 relay wire contract, revocation, crash 
       normalized.basePath,
     );
     assert.equal(`${normalized.origin}${approvedPath}`, 'https://private-api.briand.app/v1/chat/completions');
+  });
+
+  it('fetches quotes via UnixSocketTsmQuoteProvider and audits sanitized handshake failure codes', async () => {
+    const dir = await mkdtemp(join(tmpdir(), 'briand-usock-'));
+    const sockPath = join(dir, 'quote.sock');
+    const ccelPath = join(dir, 'ccel.data');
+    const ccelTablePath = join(dir, 'ccel.table');
+    await writeFile(ccelPath, Buffer.from('FAKE_CCEL_DATA'));
+    await writeFile(ccelTablePath, Buffer.from('FAKE_CCEL_TABLE'));
+
+    const paddedV4 = Buffer.alloc(8000);
+    paddedV4.writeUInt16LE(4, 0);
+    paddedV4.writeUInt16LE(2, 2);
+    paddedV4.writeUInt32LE(0x81, 4);
+    paddedV4.writeUInt32LE(4299, 48 + 584);
+
+    let mode: 'ok' | 'short' | 'oversize' | 'timeout' = 'ok';
+    let seenReportData: Buffer | undefined;
+    const openSockets = new Set<import('node:net').Socket>();
+    const server: NetServer = createNetServer(sock => {
+      openSockets.add(sock);
+      sock.once('close', () => openSockets.delete(sock));
+      const bufs: Buffer[] = [];
+      sock.on('data', c => bufs.push(Buffer.isBuffer(c) ? c : Buffer.from(c)));
+      sock.on('end', () => {
+        seenReportData = Buffer.concat(bufs);
+        if (mode === 'ok') sock.end(paddedV4);
+        else if (mode === 'short') sock.end(Buffer.alloc(100));
+        else if (mode === 'oversize') sock.end(Buffer.alloc(70_000));
+        // timeout mode intentionally keeps socket open with no reply.
+      });
+    });
+    await new Promise<void>(resolve => server.listen(sockPath, resolve));
+
+    try {
+      let seenTrimmedLen = 0;
+      const provider = new UnixSocketTsmQuoteProvider({
+        socketPath: sockPath,
+        ccelPath,
+        ccelTablePath,
+        timeoutMs: 150,
+        maxQuoteBytes: 65_536,
+        loadCollateral: async q => {
+          seenTrimmedLen = q.byteLength;
+          return {
+            pckCrlIssuerChain: '',
+            rootCaCrl: '',
+            pckCrl: '',
+            tcbInfoIssuerChain: '',
+            tcbInfo: '{"version":3}',
+            tcbInfoSignature: '',
+            qeIdentityIssuerChain: '',
+            qeIdentity: '{}',
+            qeIdentitySignature: '',
+          };
+        },
+      });
+      const reportData = new Uint8Array(64).fill(0x5a);
+      const ok = await provider.getQuote(reportData);
+      assert.equal(ok.isHardwareBacked, true);
+      assert.equal(ok.quote.byteLength, 4935);
+      assert.equal(seenTrimmedLen, 4935);
+      assert.deepEqual(seenReportData, Buffer.from(reportData));
+      assert.equal(Buffer.from(ok.ccel!).toString('utf8'), 'FAKE_CCEL_DATA');
+      assert.equal(Buffer.from(ok.ccelTable!).toString('utf8'), 'FAKE_CCEL_TABLE');
+      assert.equal(ok.collateral.tcbInfo, '{"version":3}');
+
+      await assert.rejects(() => provider.getQuote(new Uint8Array(32)), { code: 'INVALID_REPORT_DATA' });
+
+      mode = 'short';
+      await assert.rejects(() => provider.getQuote(reportData), { code: 'TSM_QUOTE_FAILED' });
+
+      mode = 'oversize';
+      await assert.rejects(() => provider.getQuote(reportData), { code: 'TSM_QUOTE_FAILED' });
+
+      mode = 'timeout';
+      await assert.rejects(() => provider.getQuote(reportData), { code: 'TSM_QUOTE_FAILED' });
+
+      const missing = new UnixSocketTsmQuoteProvider({ socketPath: join(dir, 'missing.sock'), timeoutMs: 150 });
+      await assert.rejects(() => missing.getQuote(reportData), { code: 'TSM_QUOTE_FAILED' });
+
+      // Runtime emits sanitized `handshake_failed` audit code instead of silently swallowing errors.
+      const audits: AuditEvent[] = [];
+      const h = makeFakeWsHarness();
+      const rt = new ConfidentialWorkerRuntime({
+        sessionId: 'sess-hs-fail-01',
+        relayUrl: 'wss://private-api.briand.app/v1/sessions/sess-hs-fail-01/worker',
+        workDir: join(dir, 'wd'),
+        manifest: TEST_MANIFEST,
+        quoteProvider: missing,
+        inference: makeMockInference(),
+        dwnBackend: makeMockDwn(),
+        webSocketCtor: h.FakeWebSocket as unknown as new (
+          url: string,
+          opts?: string | string[] | { headers?: Record<string, string> },
+        ) => WebSocketLike,
+        nowMs: () => NOW_MS,
+        hardening: {
+          env: {},
+          readMounts: () => `tmpfs ${join(dir, 'wd')} tmpfs rw 0 0\n`,
+          probeMetadata: async () => false,
+        },
+        onAudit: e => audits.push(e),
+        poweroff: async () => {},
+      });
+      await rt.start();
+      h.open();
+      await h.waitForSent('worker_hello');
+      const bk = await generateX25519RawKeyPair();
+      h.deliver({
+        type: 'browser_hello',
+        v: 1,
+        sessionId: 'sess-hs-fail-01',
+        deviceId: 'dv-fail-1',
+        challengeB: randomSessionChallenge(),
+        pkB: bk.publicKeyBase64Url,
+        clientTimeMs: NOW_MS,
+      });
+      await new Promise(r => setTimeout(r, 40));
+      assert.ok(audits.some(a => a.event === 'handshake_failed' && a.code === 'TSM_QUOTE_FAILED'));
+      assert.equal(JSON.stringify(audits).includes(dir), false);
+      await rt.initiateShutdown('explicit_stop');
+    } finally {
+      for (const sock of openSockets) sock.destroy();
+      await new Promise<void>(resolve => server.close(() => resolve()));
+      await rm(dir, { recursive: true, force: true });
+    }
   });
 });
