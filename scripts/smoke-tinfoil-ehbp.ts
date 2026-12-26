@@ -28,12 +28,12 @@ import {
   EHBP_ENCAPSULATED_KEY_HEADER,
   EHBP_RESPONSE_NONCE_HEADER,
   ENCLAVE_URL_HEADER,
-  PINNED_TINFOIL_ORIGIN,
   PINNED_TINFOIL_SDK_VERSION,
   TinfoilEhbpError,
   TinfoilEhbpProvider,
   TinfoilEhbpTransport,
   buildTrustDisclosure,
+  canonicalTinfoilRouterOrigin,
 } from '../packages/server/src/inference.js';
 import { LocalEhbpMockServer } from '../packages/server/src/inference/tinfoil-test-harness.js';
 import { TinfoilEhbpSafetyClassifier } from '../packages/server/src/safety-classifier.js';
@@ -288,7 +288,6 @@ export async function startEphemeralBlindProxy(options: {
   upstreamOrigin?: string;
   fetchImpl?: typeof fetch;
 }): Promise<{ proxyURL: string; close: () => Promise<void> }> {
-  const upstreamOrigin = options.upstreamOrigin ?? PINNED_TINFOIL_ORIGIN;
   const send = options.fetchImpl ?? fetch;
 
   const handler = async (req: IncomingMessage, res: ServerResponse) => {
@@ -322,7 +321,8 @@ export async function startEphemeralBlindProxy(options: {
         return;
       }
       const apiPath = rawUrl.slice(EPHEMERAL_PROXY_PREFIX.length);
-      if (!APPROVED_PROXY_PATH_SET.has(apiPath)) {
+      const approvedPath = APPROVED_BLIND_PROXY_PATHS.find(p => p === apiPath);
+      if (!approvedPath || !APPROVED_PROXY_PATH_SET.has(approvedPath)) {
         res.writeHead(403, { 'Content-Type': 'application/json' });
         res.end(JSON.stringify({ error: 'path_not_allowed' }));
         return;
@@ -334,7 +334,45 @@ export async function startEphemeralBlindProxy(options: {
         return;
       }
       const enclaveUrl = req.headers[ENCLAVE_URL_HEADER];
-      if (typeof enclaveUrl !== 'string' || enclaveUrl !== PINNED_TINFOIL_ORIGIN) {
+      if (
+        typeof enclaveUrl !== 'string' ||
+        enclaveUrl.length > 512 ||
+        /[\r\n,\s\\]/.test(enclaveUrl) ||
+        enclaveUrl.includes('?') ||
+        enclaveUrl.includes('#') ||
+        /%2e|%2f|%5c|%00/i.test(enclaveUrl)
+      ) {
+        res.writeHead(403, { 'Content-Type': 'application/json' });
+        res.end(JSON.stringify({ error: 'enclave_url_not_allowed' }));
+        return;
+      }
+      let parsedEnclave: URL;
+      try {
+        parsedEnclave = new URL(enclaveUrl);
+      } catch {
+        res.writeHead(403, { 'Content-Type': 'application/json' });
+        res.end(JSON.stringify({ error: 'enclave_url_not_allowed' }));
+        return;
+      }
+      const authorityEnd = enclaveUrl.indexOf('/', 8);
+      const rawAuthority = enclaveUrl.slice(8, authorityEnd === -1 ? undefined : authorityEnd);
+      if (
+        parsedEnclave.protocol !== 'https:' ||
+        parsedEnclave.username !== '' ||
+        parsedEnclave.password !== '' ||
+        parsedEnclave.port !== '' ||
+        parsedEnclave.search !== '' ||
+        parsedEnclave.hash !== '' ||
+        rawAuthority.includes(':') ||
+        rawAuthority.includes('@') ||
+        (parsedEnclave.pathname !== '/' && parsedEnclave.pathname !== approvedPath)
+      ) {
+        res.writeHead(403, { 'Content-Type': 'application/json' });
+        res.end(JSON.stringify({ error: 'enclave_url_not_allowed' }));
+        return;
+      }
+      const targetOrigin = canonicalTinfoilRouterOrigin(parsedEnclave.hostname.toLowerCase());
+      if (!targetOrigin) {
         res.writeHead(403, { 'Content-Type': 'application/json' });
         res.end(JSON.stringify({ error: 'enclave_url_not_allowed' }));
         return;
@@ -348,7 +386,7 @@ export async function startEphemeralBlindProxy(options: {
 
       const upstreamHeaders = new Headers({
         Authorization: `Bearer ${options.apiKey}`,
-        [ENCLAVE_URL_HEADER]: PINNED_TINFOIL_ORIGIN,
+        [ENCLAVE_URL_HEADER]: targetOrigin,
         [EHBP_ENCAPSULATED_KEY_HEADER]: encKey,
       });
       const contentType = req.headers['content-type'];
@@ -360,8 +398,8 @@ export async function startEphemeralBlindProxy(options: {
         upstreamHeaders.set('Accept', accept);
       }
 
-      const targetUrl = new URL(apiPath.replace(/^\//, ''), `${upstreamOrigin}/`);
-      const upstreamRes = await send(targetUrl.href, {
+      const upstreamBase = options.upstreamOrigin ?? targetOrigin;
+      const upstreamRes = await send(`${upstreamBase}${approvedPath}`, {
         method: 'POST',
         headers: upstreamHeaders,
         body: bodyBytes,

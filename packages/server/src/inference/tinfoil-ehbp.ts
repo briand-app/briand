@@ -28,6 +28,8 @@ import {
   TINFOIL_REALTIME_WS_GATE,
   approvedModelSet,
   buildTrustDisclosure,
+  canonicalTinfoilRouterOrigin,
+  isAllowedDefaultTinfoilRouterHost,
   isCanonicalEnclaveHost,
   isOpenRouterHost,
   normalizeProxyUrl,
@@ -192,6 +194,7 @@ export function validateEnclaveUrlHeader(
   expectedEnclaveHost: string,
   allowedHosts: ReadonlySet<string>,
   allowLoopbackForTests = false,
+  useDefaultRouterHostMatcher = false,
 ): string {
   if (!rawHeaderValue || rawHeaderValue.trim() !== rawHeaderValue || /[\r\n,\s]/.test(rawHeaderValue)) {
     throw new TinfoilEhbpError('TINFOIL_ENCLAVE_URL_INVALID', 502, false);
@@ -218,12 +221,21 @@ export function validateEnclaveUrlHeader(
     ? `${parsed.hostname}:${parsed.port}`.toLowerCase()
     : parsed.hostname.toLowerCase();
   const expectedNormalized = expectedEnclaveHost.toLowerCase();
+  const allowedByExplicitSet = allowedHosts.has(normalizedHost);
+  const allowedByDefaultRouter = useDefaultRouterHostMatcher && isAllowedDefaultTinfoilRouterHost(normalizedHost);
   if (
     !isCanonicalEnclaveHost(normalizedHost, allowLoopbackForTests) ||
     normalizedHost !== expectedNormalized ||
-    !allowedHosts.has(normalizedHost)
+    (!allowedByExplicitSet && !allowedByDefaultRouter)
   ) {
     throw new TinfoilEhbpError('TINFOIL_ENCLAVE_URL_INVALID', 502, false);
+  }
+  if (allowedByDefaultRouter) {
+    const canonical = canonicalTinfoilRouterOrigin(normalizedHost);
+    if (!canonical) {
+      throw new TinfoilEhbpError('TINFOIL_ENCLAVE_URL_INVALID', 502, false);
+    }
+    return canonical;
   }
   return `https://${normalizedHost}`;
 }
@@ -235,6 +247,7 @@ export function sanitizeProxyHeaders(
   expectedEnclaveHost: string,
   allowedHosts: ReadonlySet<string>,
   allowLoopbackForTests: boolean,
+  useDefaultRouterHostMatcher = false,
 ): Headers {
   const rawEnclaveUrl = inputHeaders.get(ENCLAVE_URL_HEADER);
   const validatedEnclaveUrl = validateEnclaveUrlHeader(
@@ -242,6 +255,7 @@ export function sanitizeProxyHeaders(
     expectedEnclaveHost,
     allowedHosts,
     allowLoopbackForTests,
+    useDefaultRouterHostMatcher,
   );
   const clean = new Headers();
   for (const [key, value] of inputHeaders.entries()) {
@@ -347,6 +361,7 @@ export class TinfoilEhbpTransport {
   readonly proxyBasePath: string;
   readonly proxyHref: string;
   readonly allowedEnclaveHosts: ReadonlySet<string>;
+  private readonly useDefaultRouterHostMatcher: boolean;
   private readonly allowLoopbackProxyForTests: boolean;
   private readonly resolveToken: () => Promise<string>;
   private readonly now: () => Date;
@@ -364,6 +379,7 @@ export class TinfoilEhbpTransport {
       proxyOrigin: string;
       proxyBasePath: string;
       allowedEnclaveHosts: ReadonlySet<string>;
+      useDefaultRouterHostMatcher: boolean;
       allowLoopbackProxyForTests: boolean;
       resolveToken: () => Promise<string>;
       now: () => Date;
@@ -379,11 +395,20 @@ export class TinfoilEhbpTransport {
     this.proxyOrigin = config.proxyOrigin;
     this.proxyBasePath = config.proxyBasePath;
     this.allowedEnclaveHosts = config.allowedEnclaveHosts;
+    this.useDefaultRouterHostMatcher = config.useDefaultRouterHostMatcher;
     this.allowLoopbackProxyForTests = config.allowLoopbackProxyForTests;
     this.resolveToken = config.resolveToken;
     this.now = config.now;
     this.pins = config.pins;
     this.onTelemetry = config.onTelemetry;
+  }
+
+  private isEnclaveHostAllowed(host: string): boolean {
+    const lower = host.toLowerCase();
+    return (
+      this.allowedEnclaveHosts.has(lower) ||
+      (this.useDefaultRouterHostMatcher && isAllowedDefaultTinfoilRouterHost(lower))
+    );
   }
 
   get enclaveHost(): string {
@@ -400,6 +425,7 @@ export class TinfoilEhbpTransport {
       proxyOrigin: prepared.proxyOrigin,
       proxyBasePath: prepared.proxyBasePath,
       allowedEnclaveHosts: prepared.allowedEnclaveHosts,
+      useDefaultRouterHostMatcher: prepared.useDefaultRouterHostMatcher,
       allowLoopbackProxyForTests: prepared.allowLoopbackProxyForTests,
       resolveToken: prepared.resolveToken,
       sessionId: prepared.sessionId,
@@ -478,7 +504,7 @@ export class TinfoilEhbpTransport {
     }
 
     // Fail closed if the discovered enclave is outside the pinned allowlist.
-    if (prepared.mode !== 'gateway-ehbp' && !prepared.allowedEnclaveHosts.has(activeClient.enclave.toLowerCase())) {
+    if (prepared.mode !== 'gateway-ehbp' && !isPreparedHostAllowed(prepared, activeClient.enclave)) {
       await activeClient.close().catch(() => {});
       throw new TinfoilEhbpError('TINFOIL_ENCLAVE_URL_INVALID', 503, false);
     }
@@ -514,6 +540,7 @@ export class TinfoilEhbpTransport {
       proxyOrigin: prepared.proxyOrigin,
       proxyBasePath: prepared.proxyBasePath,
       allowedEnclaveHosts: prepared.allowedEnclaveHosts,
+      useDefaultRouterHostMatcher: prepared.useDefaultRouterHostMatcher,
       allowLoopbackProxyForTests: true,
       resolveToken: prepared.resolveToken,
       sessionId: prepared.sessionId,
@@ -530,7 +557,7 @@ export class TinfoilEhbpTransport {
       const report = await activeClient.ensureVerified({ signal: options.signal });
       if (!report.verifiedFacts) throw new AttestationError('missing verified facts');
       await verificationCheck(report.verifiedFacts);
-      if (prepared.mode !== 'gateway-ehbp' && !prepared.allowedEnclaveHosts.has(activeClient.enclave.toLowerCase())) {
+      if (prepared.mode !== 'gateway-ehbp' && !isPreparedHostAllowed(prepared, activeClient.enclave)) {
         throw new TinfoilEhbpError('TINFOIL_ENCLAVE_URL_INVALID', 503, false);
       }
     } catch (error) {
@@ -567,7 +594,7 @@ export class TinfoilEhbpTransport {
         throw new TinfoilEhbpError('TINFOIL_ATTESTATION_FAILED', 503, false);
       }
       await verifyTinfoilFacts(report.verifiedFacts, this.pins, this.now);
-      if (this.mode !== 'gateway-ehbp' && !this.allowedEnclaveHosts.has(this.client.enclave.toLowerCase())) {
+      if (this.mode !== 'gateway-ehbp' && !this.isEnclaveHostAllowed(this.client.enclave)) {
         throw new TinfoilEhbpError('TINFOIL_ENCLAVE_URL_INVALID', 503, false);
       }
     } catch (error) {
@@ -643,6 +670,17 @@ export class TinfoilEhbpTransport {
   }
 }
 
+function isPreparedHostAllowed(
+  prepared: { allowedEnclaveHosts: ReadonlySet<string>; useDefaultRouterHostMatcher: boolean },
+  host: string,
+): boolean {
+  const lower = host.toLowerCase();
+  return (
+    prepared.allowedEnclaveHosts.has(lower) ||
+    (prepared.useDefaultRouterHostMatcher && isAllowedDefaultTinfoilRouterHost(lower))
+  );
+}
+
 function prepareTransportConfig(options: TinfoilEhbpTransportOptions) {
   const allowLoopbackProxyForTests = options.allowLoopbackProxyForTests === true;
   let proxy: { href: string; origin: string; basePath: string };
@@ -652,6 +690,7 @@ function prepareTransportConfig(options: TinfoilEhbpTransportOptions) {
     throw new TinfoilEhbpError('TINFOIL_ENDPOINT_REJECTED', 503, false);
   }
   const mode: TinfoilTransportMode = options.mode ?? 'router-ehbp';
+  const useDefaultRouterHostMatcher = mode === 'router-ehbp' && options.allowedEnclaveHosts === undefined;
   const rawAllowedHosts = options.allowedEnclaveHosts ?? DEFAULT_ALLOWED_ENCLAVE_HOSTS;
   if (!rawAllowedHosts.length) {
     throw new TinfoilEhbpError('TINFOIL_UNCONFIGURED', 503, false);
@@ -691,6 +730,7 @@ function prepareTransportConfig(options: TinfoilEhbpTransportOptions) {
     proxyOrigin: proxy.origin,
     proxyBasePath: proxy.basePath,
     allowedEnclaveHosts,
+    useDefaultRouterHostMatcher,
     allowLoopbackProxyForTests,
     resolveToken,
     sessionId,
@@ -702,6 +742,7 @@ function createGuardedProxyFetch(config: {
   proxyOrigin: string;
   proxyBasePath: string;
   allowedEnclaveHosts: ReadonlySet<string>;
+  useDefaultRouterHostMatcher: boolean;
   allowLoopbackProxyForTests: boolean;
   resolveToken: () => Promise<string>;
   sessionId?: string;
@@ -787,6 +828,7 @@ function createGuardedProxyFetch(config: {
           config.getEnclaveHost(),
           config.allowedEnclaveHosts,
           config.allowLoopbackProxyForTests,
+          config.useDefaultRouterHostMatcher,
         );
       } else {
         cleanHeaders = new Headers();

@@ -14,6 +14,8 @@ import {
   TinfoilEhbpProvider,
   TinfoilEhbpTransport,
   buildTrustDisclosure,
+  canonicalTinfoilRouterOrigin,
+  isAllowedDefaultTinfoilRouterHost,
   sanitizeEhbpJsonBody,
   sanitizeProxyHeaders,
   validateEnclaveUrlHeader,
@@ -909,4 +911,116 @@ test('negative security suite: expired key/collateral, backward clock, attestati
     (err: unknown) => err instanceof TinfoilEhbpError && err.code === 'TINFOIL_ATTESTATION_FAILED',
   );
   assert.equal(sentBody, false, 'real tinfoil SDK must refuse to send plaintext after invalid attestation');
+});
+
+test('multi-replica router discovery allows canonical router-N.tinfoil.sh only in default router-ehbp mode', async () => {
+  assert.equal(isAllowedDefaultTinfoilRouterHost('inference.tinfoil.sh'), true);
+  assert.equal(isAllowedDefaultTinfoilRouterHost('router-0.tinfoil.sh'), true);
+  assert.equal(isAllowedDefaultTinfoilRouterHost('router-12.tinfoil.sh'), true);
+  assert.equal(canonicalTinfoilRouterOrigin('inference.tinfoil.sh'), 'https://inference.tinfoil.sh');
+  assert.equal(canonicalTinfoilRouterOrigin('router-0.tinfoil.sh'), 'https://router-0.tinfoil.sh');
+  assert.equal(canonicalTinfoilRouterOrigin('router-12.tinfoil.sh'), 'https://router-12.tinfoil.sh');
+
+  for (const badHost of [
+    'evil.tinfoil.sh',
+    'router-00.tinfoil.sh',
+    'router-0.tinfoil.sh:8443',
+    'inference.tinfoil.sh.evil.com',
+    'openrouter.ai',
+    'router-.tinfoil.sh',
+    'router-12345.tinfoil.sh',
+  ]) {
+    assert.equal(isAllowedDefaultTinfoilRouterHost(badHost), false, `expected reject for ${badHost}`);
+    assert.equal(canonicalTinfoilRouterOrigin(badHost), null, `expected null origin for ${badHost}`);
+  }
+
+  const explicitOnly = new Set(['inference.tinfoil.sh']);
+  assert.equal(
+    validateEnclaveUrlHeader('https://router-0.tinfoil.sh', 'router-0.tinfoil.sh', explicitOnly, false, true),
+    'https://router-0.tinfoil.sh',
+  );
+  assert.equal(
+    validateEnclaveUrlHeader('https://router-12.tinfoil.sh', 'router-12.tinfoil.sh', explicitOnly, false, true),
+    'https://router-12.tinfoil.sh',
+  );
+  assert.throws(
+    () => validateEnclaveUrlHeader('https://router-0.tinfoil.sh', 'router-0.tinfoil.sh', explicitOnly, false, false),
+    (err: unknown) => err instanceof TinfoilEhbpError && err.code === 'TINFOIL_ENCLAVE_URL_INVALID',
+  );
+
+  // Default router-ehbp transport (no explicit allowedEnclaveHosts) accepts router-0.tinfoil.sh and router-12.tinfoil.sh.
+  for (const replicaHost of ['router-0.tinfoil.sh', 'router-12.tinfoil.sh']) {
+    const server = await LocalEhbpMockServer.start({
+      enclaveHost: replicaHost,
+      behavior: {
+        handle: async () => ({
+          body: JSON.stringify({ data: [{ index: 0, embedding: [1, 0] }] }),
+        }),
+      },
+    });
+    let transport: TinfoilEhbpTransport | undefined;
+    try {
+      transport = await TinfoilEhbpTransport.createWithClientFactoryForTests(
+        {
+          proxyURL: server.proxyURL,
+          workerProxyToken: 'worker-proxy-test-token',
+          mode: 'router-ehbp',
+          allowLoopbackProxyForTests: true,
+        },
+        ({ guardedFetch, proxyHref, verificationCheck }) =>
+          server.createUnderlyingClient({ guardedFetch, proxyHref, verificationCheck }),
+      );
+      const res = await transport.postJson('/v1/embeddings', {
+        model: DEFAULT_TINFOIL_MODELS.embeddings,
+        input: ['hello'],
+      });
+      assert.equal(res.ok, true);
+      assert.equal(server.observedProxyHops[0]?.headers[ENCLAVE_URL_HEADER], `https://${replicaHost}`);
+    } finally {
+      await transport?.close().catch(() => {});
+      await server.stop();
+    }
+  }
+
+  // Explicit allowedEnclaveHosts: ['inference.tinfoil.sh'] strictly rejects router-0.tinfoil.sh.
+  const replicaServer = await LocalEhbpMockServer.start({
+    enclaveHost: 'router-0.tinfoil.sh',
+    behavior: { handle: async () => ({ body: '{}' }) },
+  });
+  try {
+    await assert.rejects(
+      () =>
+        TinfoilEhbpTransport.createWithClientFactoryForTests(
+          {
+            proxyURL: replicaServer.proxyURL,
+            workerProxyToken: 'worker-proxy-test-token',
+            mode: 'router-ehbp',
+            allowedEnclaveHosts: ['inference.tinfoil.sh'],
+            allowLoopbackProxyForTests: true,
+          },
+          ({ guardedFetch, proxyHref, verificationCheck }) =>
+            replicaServer.createUnderlyingClient({ guardedFetch, proxyHref, verificationCheck }),
+        ),
+      (err: unknown) => err instanceof TinfoilEhbpError && err.code === 'TINFOIL_ENCLAVE_URL_INVALID',
+    );
+  } finally {
+    await replicaServer.stop();
+  }
+
+  // Spoofed/non-canonical hosts remain strictly rejected even with default router matcher enabled.
+  for (const badHost of [
+    'evil.tinfoil.sh',
+    'router-00.tinfoil.sh',
+    'router-0.tinfoil.sh:8443',
+    'inference.tinfoil.sh.evil.com',
+    'openrouter.ai',
+  ]) {
+    assert.throws(
+      () => validateEnclaveUrlHeader(`https://${badHost}`, badHost, explicitOnly, false, true),
+      (err: unknown) =>
+        err instanceof TinfoilEhbpError &&
+        (err.code === 'TINFOIL_ENCLAVE_URL_INVALID' || err.code === 'TINFOIL_ENDPOINT_REJECTED'),
+      `expected reject for ${badHost}`,
+    );
+  }
 });
