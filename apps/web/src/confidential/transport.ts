@@ -88,7 +88,7 @@ function readJwtWorkspaceClaim(jwt: string | undefined): string | undefined {
 /**
  * Resolves an opaque workspace ID matching `private-api`'s `OPAQUE_ID_PATTERN`
  * (`/^[a-zA-Z0-9_-]{8,96}$/`): prefers `claims.workspace` from the active gateway JWT,
- * otherwise hashes `ownerDid` into `ws_<32 hex>` so `did:...` never hits queue metadata.
+ * otherwise matches `private-api`'s exact derivation (`ws_` + SHA-256(`briand-private-workspace-v1:` + ownerDid)[:32]).
  */
 export async function resolveOpaqueWorkspaceId(
   ownerOrWorkspace: string,
@@ -97,7 +97,7 @@ export async function resolveOpaqueWorkspaceId(
   const fromJwt = readJwtWorkspaceClaim(extractBearerJwt(authHeaders));
   if (fromJwt) return fromJwt;
   if (OPAQUE_ID_PATTERN.test(ownerOrWorkspace)) return ownerOrWorkspace;
-  const digest = await sha256Hex(ownerOrWorkspace);
+  const digest = await sha256Hex(`briand-private-workspace-v1:${ownerOrWorkspace}`);
   return `ws_${digest.slice(0, 32)}`;
 }
 

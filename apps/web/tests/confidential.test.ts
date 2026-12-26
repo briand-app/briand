@@ -3,7 +3,7 @@ import { existsSync, readFileSync } from 'node:fs';
 import { dirname, resolve } from 'node:path';
 import { fileURLToPath } from 'node:url';
 import { PRIVATE_IFRAME_CSP, buildPrivatePreviewSrcDoc } from '../src/apps/AppLiveFrame';
-import { fromBase64Url, toBase64Url } from '@briand/shared/capability-contract';
+import { fromBase64Url, sha256Hex, toBase64Url } from '@briand/shared/capability-contract';
 import {
   ConfidentialEgressBlockedError,
   assertConfidentialUrlAllowed,
@@ -786,7 +786,7 @@ describe('ConfidentialTransport end-to-end encrypted RPC + canary inspection', (
       opaqueJwtWs,
     );
     const hashed = await resolveOpaqueWorkspaceId('did:dht:owner-test');
-    expect(hashed).toMatch(/^ws_[a-f0-9]{32}$/);
+    expect(hashed).toBe(`ws_${(await sha256Hex('briand-private-workspace-v1:did:dht:owner-test')).slice(0, 32)}`);
     expect(hashed).not.toContain('did:');
 
     const envelope = await encryptQueueEnvelope(
