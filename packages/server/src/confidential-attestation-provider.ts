@@ -75,6 +75,49 @@ export function checkClockSanity(input: {
   return { ok: true, skewSeconds };
 }
 
+/**
+ * Trims trailing all-zero `configfs-tsm` buffer padding (e.g. GCP C3 pads `outblob` to 8000 B)
+ * on Intel TDX Quote v4 and v5 buffers. Fails closed if any non-zero byte follows the signed quote.
+ */
+export function trimTdxQuoteZeroPadding(raw: Uint8Array): Uint8Array {
+  if (raw.byteLength < 636) return raw;
+  const view = new DataView(raw.buffer, raw.byteOffset, raw.byteLength);
+  const version = view.getUint16(0, true);
+  const teeType = view.getUint32(4, true);
+  if (teeType !== 0x81) return raw;
+
+  let sigLenOffset: number;
+  if (version === 4) {
+    // 48 B header + 584 B TD10 body
+    sigLenOffset = 48 + 584;
+  } else if (version === 5) {
+    // 48 B header + 2 B body_type + 4 B body_size + body_size bytes
+    const bodySize = view.getUint32(50, true);
+    sigLenOffset = 48 + 6 + bodySize;
+  } else {
+    return raw;
+  }
+  if (sigLenOffset + 4 > raw.byteLength) {
+    throw new ConfidentialSecurityError('TDX quote header/body truncated.', 'INVALID_QUOTE_PADDING', 400);
+  }
+  const sigLen = view.getUint32(sigLenOffset, true);
+  const end = sigLenOffset + 4 + sigLen;
+  if (end > raw.byteLength) {
+    throw new ConfidentialSecurityError('TDX quote signature length exceeds buffer.', 'INVALID_QUOTE_PADDING', 400);
+  }
+  if (end === raw.byteLength) return raw;
+  for (let i = end; i < raw.byteLength; i++) {
+    if (raw[i] !== 0) {
+      throw new ConfidentialSecurityError(
+        'Non-zero trailing bytes detected past TDX quote signature.',
+        'INVALID_QUOTE_PADDING',
+        400,
+      );
+    }
+  }
+  return raw.subarray(0, end);
+}
+
 export interface ConfigfsTsmQuoteProviderOptions {
   /** Base path for Linux configfs-tsm report interface. */
   tsmReportDir?: string;
@@ -133,7 +176,7 @@ export class ConfigfsTsmQuoteProvider implements TdxQuoteProvider {
         const out = readFileSync(join(reportDir, 'outblob'));
         const genAfter = readFileSync(join(reportDir, 'generation'), 'utf8').trim();
         if (genBefore === genAfter && out.byteLength > 0) {
-          quote = new Uint8Array(out);
+          quote = trimTdxQuoteZeroPadding(new Uint8Array(out));
           break;
         }
       } finally {
