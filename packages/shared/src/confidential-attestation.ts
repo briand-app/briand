@@ -324,9 +324,67 @@ function validateManifestPayload(payload: ReleaseManifestPayload): string | unde
   return undefined;
 }
 
+function isProductionManifestPolicy(
+  payloadChannel: ReleaseManifestPayload['channel'],
+  expectedChannel?: ReleaseManifestPayload['channel'],
+): boolean {
+  if (expectedChannel === 'private-experimental') return true;
+  if (expectedChannel === 'private-dev' || expectedChannel === 'private-staging') {
+    return payloadChannel !== expectedChannel;
+  }
+  return payloadChannel === 'private-experimental';
+}
+
+function isValidShortGcpZone(zone: unknown): zone is string {
+  return typeof zone === 'string' && /^[a-z]+-[a-z0-9]+-[a-z]$/.test(zone);
+}
+
+function validateStrictProductionPolicy(payload: ReleaseManifestPayload): string | undefined {
+  const { measurements, tdAttributesPolicy } = payload;
+  if (
+    !measurements.rtMr0 ||
+    !HEX_96_RE.test(measurements.rtMr0) ||
+    !measurements.rtMr1 ||
+    !HEX_96_RE.test(measurements.rtMr1) ||
+    !measurements.rtMr2 ||
+    !HEX_96_RE.test(measurements.rtMr2)
+  ) {
+    return 'Production release manifest must pin mrTd, rtMr0, rtMr1, and rtMr2.';
+  }
+  if (measurements.expectedCmdline.toLowerCase().includes('systemd.verity=0')) {
+    return 'Production release manifest must not disable dm-verity (systemd.verity=0).';
+  }
+  const expectedRootToken = `roothash=${measurements.expectedDmVerityRootHash}`;
+  const hasRootHashToken = measurements.expectedCmdline
+    .split(/\s+/)
+    .some(token => token.replace(/^["']|["']$/g, '') === expectedRootToken);
+  if (!hasRootHashToken) {
+    return 'Production expectedCmdline must contain exact roothash=<expectedDmVerityRootHash>.';
+  }
+  if (
+    !Array.isArray(measurements.allowedGcpProjects) ||
+    measurements.allowedGcpProjects.length === 0 ||
+    measurements.allowedGcpProjects.some(p => typeof p !== 'string' || !DECIMAL_UINT_RE.test(p))
+  ) {
+    return 'Production release manifest must specify non-empty numeric allowedGcpProjects.';
+  }
+  if (
+    !Array.isArray(measurements.allowedGcpZones) ||
+    measurements.allowedGcpZones.length === 0 ||
+    measurements.allowedGcpZones.some(z => !isValidShortGcpZone(z))
+  ) {
+    return 'Production release manifest must specify non-empty valid short allowedGcpZones.';
+  }
+  if (tdAttributesPolicy.rejectMigratable === false) {
+    return 'Production release manifest must reject migratable TDs.';
+  }
+  return undefined;
+}
+
 /**
  * Verifies a `SignedReleaseManifest` strictly against caller-pinned Ed25519 public keys.
- * Enforces `DEBUG=0`, `PERFMON=0`, `SEPT_VE_DISABLE=1`, channel match, and manifest expiry.
+ * Enforces `DEBUG=0`, `PERFMON=0`, `SEPT_VE_DISABLE=1`, channel match, manifest expiry,
+ * and full production policy whenever `private-experimental` is active or expected.
  */
 export async function verifySignedReleaseManifest(
   manifest: SignedReleaseManifest,
@@ -359,6 +417,12 @@ export async function verifySignedReleaseManifest(
       code: 'INVALID_MANIFEST',
       reason: `Manifest channel mismatch: expected ${options.expectedChannel}, got ${manifest.payload.channel}.`,
     };
+  }
+  if (isProductionManifestPolicy(manifest.payload.channel, options?.expectedChannel)) {
+    const strictErr = validateStrictProductionPolicy(manifest.payload);
+    if (strictErr) {
+      return { ok: false, code: 'MANIFEST_POLICY_WEAK', reason: strictErr };
+    }
   }
   const pinned = pinnedPublicKeys.find(entry => entry.keyId === manifest.keyId);
   if (!pinned || pinned.publicKeyJwk.kty !== 'OKP' || pinned.publicKeyJwk.crv !== 'Ed25519') {
@@ -526,43 +590,63 @@ export async function verifyAttestationEvidence(
     };
   }
 
-  if (manifest.measurements.allowedGcpProjects && manifest.measurements.allowedGcpProjects.length > 0) {
-    const project = bundle.gcpPzid?.projectId ?? bundle.gcpPzid?.projectNumber;
-    if (!project || !manifest.measurements.allowedGcpProjects.includes(project)) {
-      return {
-        ok: false,
-        code: 'GCP_PZID_REJECTED',
-        reason: 'Enclave GCP project is not in the manifest allowlist.',
-        userMessage: 'Private session verification failed because the enclave cloud location is not approved.',
-      };
-    }
-  }
-  if (manifest.measurements.allowedGcpZones && manifest.measurements.allowedGcpZones.length > 0) {
-    const zone = bundle.gcpPzid?.zone;
-    if (!zone || !manifest.measurements.allowedGcpZones.includes(zone)) {
-      return {
-        ok: false,
-        code: 'GCP_PZID_REJECTED',
-        reason: 'Enclave GCP zone is not in the manifest allowlist.',
-        userMessage: 'Private session verification failed because the enclave cloud zone is not approved.',
-      };
-    }
-  }
+  const strictProductionPolicy = isProductionManifestPolicy(manifest.channel, params.expectedChannel);
+  const requireCompletePzid =
+    strictProductionPolicy ||
+    Boolean(manifest.measurements.allowedGcpProjects && manifest.measurements.allowedGcpProjects.length > 0) ||
+    Boolean(manifest.measurements.allowedGcpZones && manifest.measurements.allowedGcpZones.length > 0);
+  const hasAnyPzidField =
+    bundle.gcpPzid !== undefined &&
+    (bundle.gcpPzid.projectId !== undefined ||
+      bundle.gcpPzid.projectNumber !== undefined ||
+      bundle.gcpPzid.zone !== undefined ||
+      bundle.gcpPzid.instanceId !== undefined);
 
   let claimedMrOwner: string | undefined;
-  if (bundle.gcpPzid?.projectNumber && bundle.gcpPzid?.instanceId && bundle.gcpPzid?.zone) {
+  if (requireCompletePzid || hasAnyPzidField) {
+    const projectNumber = bundle.gcpPzid?.projectNumber;
+    const zone = bundle.gcpPzid?.zone;
+    const instanceId = bundle.gcpPzid?.instanceId;
+    if (!projectNumber || !zone || !instanceId) {
+      return {
+        ok: false,
+        code: 'GCP_PZID_REJECTED',
+        reason: 'Incomplete GCP PZID claim: projectNumber, zone, and instanceId are all required.',
+        userMessage: 'Private session verification failed because the enclave cloud identity was incomplete.',
+      };
+    }
     try {
-      claimedMrOwner = await computeGcpMrOwner({
-        projectNumber: bundle.gcpPzid.projectNumber,
-        zone: bundle.gcpPzid.zone,
-        instanceId: bundle.gcpPzid.instanceId,
-      });
+      claimedMrOwner = await computeGcpMrOwner({ projectNumber, zone, instanceId });
     } catch (err) {
       return {
         ok: false,
         code: 'GCP_PZID_REJECTED',
         reason: err instanceof Error ? err.message : 'Invalid GCP PZID claim.',
         userMessage: 'Private session verification failed because the enclave cloud identity was malformed.',
+      };
+    }
+    if (
+      manifest.measurements.allowedGcpProjects &&
+      manifest.measurements.allowedGcpProjects.length > 0 &&
+      !manifest.measurements.allowedGcpProjects.includes(projectNumber)
+    ) {
+      return {
+        ok: false,
+        code: 'GCP_PZID_REJECTED',
+        reason: 'Enclave GCP projectNumber is not in the manifest allowlist.',
+        userMessage: 'Private session verification failed because the enclave cloud location is not approved.',
+      };
+    }
+    if (
+      manifest.measurements.allowedGcpZones &&
+      manifest.measurements.allowedGcpZones.length > 0 &&
+      !manifest.measurements.allowedGcpZones.includes(zone)
+    ) {
+      return {
+        ok: false,
+        code: 'GCP_PZID_REJECTED',
+        reason: 'Enclave GCP zone is not in the manifest allowlist.',
+        userMessage: 'Private session verification failed because the enclave cloud zone is not approved.',
       };
     }
     if (

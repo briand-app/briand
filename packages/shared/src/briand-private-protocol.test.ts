@@ -3,6 +3,7 @@ import test from 'node:test';
 import { ModulesConfigure } from '@enbox/dwn-sdk-js';
 import { DidJwk } from '@enbox/dids';
 import { BRIAND_PROTOCOL_URI, BriandProtocol } from './briand-protocol.js';
+import { RESERVED_MODULE_URIS, isReservedModule } from './reserved-modules.js';
 import {
   BRIAND_PRIVATE_PROTOCOL_URI,
   BriandPrivateApplication,
@@ -151,6 +152,15 @@ test('reserved-module guards and shared-collection warning detection', () => {
   assert.equal(isPrivateReservedModule(WORKSPACE_SECRETS_PROTOCOL_URI), true);
   assert.equal(isPrivateReservedModule(BRIAND_PROTOCOL_URI), true);
   assert.equal(isPrivateReservedModule('https://enbox.id/modules/tasks/v1'), false);
+
+  // Global RESERVED_MODULE_URIS / isReservedModule must also block both confidential modules.
+  assert.ok(RESERVED_MODULE_URIS.includes(BRIAND_PRIVATE_PROTOCOL_URI));
+  assert.ok(RESERVED_MODULE_URIS.includes(WORKSPACE_SECRETS_PROTOCOL_URI));
+  assert.equal(isReservedModule(BRIAND_PRIVATE_PROTOCOL_URI), true);
+  assert.equal(isReservedModule(`${BRIAND_PRIVATE_PROTOCOL_URI}/?x=1#y`), true);
+  assert.equal(isReservedModule(WORKSPACE_SECRETS_PROTOCOL_URI), true);
+  assert.equal(isReservedModule(`${WORKSPACE_SECRETS_PROTOCOL_URI}/`), true);
+  assert.equal(isReservedModule('https://enbox.id/modules/tasks/v1'), false);
 
   const standardGrants = [BRIAND_PROTOCOL_URI, 'https://enbox.id/modules/tasks/v1'];
   assert.equal(standardAppHasSharedAccessWarning('https://enbox.id/modules/tasks/v1/', standardGrants), true);

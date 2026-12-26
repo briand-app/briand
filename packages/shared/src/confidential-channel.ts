@@ -3,6 +3,14 @@ import { deriveUserKeyId, WORKSPACE_USER_KEY_BYTE_LENGTH } from './briand-privat
 export const CONFIDENTIAL_CHANNEL_VERSION = 1 as const;
 export const QUEUE_ENVELOPE_VERSION = 1 as const;
 
+export const MAX_WS_FRAME_BYTES = 1024 * 1024;
+export const MAX_ENVELOPE_CIPHERTEXT_CHARS = 768 * 1024;
+export const RPC_CHUNK_PLAINTEXT_BYTES = 256 * 1024;
+export const MAX_RPC_REASSEMBLED_BYTES = 8 * 1024 * 1024;
+export const MAX_EVENT_SUMMARY_BYTES = 128 * 1024;
+
+const DEVICE_JOIN_PROOF_DOMAIN = 'briand-device-join-v1';
+
 export type ConfidentialChannelRole = 'browser' | 'worker' | 'key-locker' | 'mcp-ingress';
 export type ConfidentialDirection = 'i2r' | 'r2i';
 
@@ -868,4 +876,78 @@ export async function decryptQueueEnvelope<T = unknown>(
     ciphertext as BufferSource,
   );
   return JSON.parse(textDecoder.decode(plaintext)) as T;
+}
+
+export interface DeviceJoinProofInput {
+  sessionId: string;
+  deviceId: string;
+  challengeB: string;
+  pkB: string;
+  pkW: string;
+  delegateDid: string;
+}
+
+function buildDeviceJoinProofMessage(input: DeviceJoinProofInput): Uint8Array {
+  assertNonEmptyId(input.sessionId, 'sessionId');
+  assertNonEmptyId(input.deviceId, 'deviceId');
+  assertNonEmptyId(input.challengeB, 'challengeB');
+  assertNonEmptyId(input.pkB, 'pkB');
+  assertNonEmptyId(input.pkW, 'pkW');
+  assertNonEmptyId(input.delegateDid, 'delegateDid', 2048);
+  const canonical = JSON.stringify([
+    input.sessionId,
+    input.deviceId,
+    input.challengeB,
+    input.pkB,
+    input.pkW,
+    input.delegateDid,
+  ]);
+  return textEncoder.encode(`${DEVICE_JOIN_PROOF_DOMAIN}\0${canonical}`);
+}
+
+async function computeDeviceJoinKUserProofBytes(
+  kUserBytes: Uint8Array,
+  input: DeviceJoinProofInput,
+): Promise<Uint8Array> {
+  if (!(kUserBytes instanceof Uint8Array) || kUserBytes.byteLength !== WORKSPACE_USER_KEY_BYTE_LENGTH) {
+    throw new Error(`K_user must be exactly ${WORKSPACE_USER_KEY_BYTE_LENGTH} bytes.`);
+  }
+  const message = buildDeviceJoinProofMessage(input);
+  const hmacKey = await crypto.subtle.importKey(
+    'raw',
+    kUserBytes as BufferSource,
+    { name: 'HMAC', hash: 'SHA-256' },
+    false,
+    ['sign'],
+  );
+  return new Uint8Array(await crypto.subtle.sign('HMAC', hmacKey, message as BufferSource));
+}
+
+/**
+ * Computes the base64url HMAC-SHA256 proof binding a joining device/tab to `K_user`,
+ * the active attested session, both ephemeral public keys, and the joining delegate DID.
+ * Canonical bytes: `UTF-8("briand-device-join-v1\0" + JSON.stringify([sessionId, deviceId, challengeB, pkB, pkW, delegateDid]))`.
+ */
+export async function computeDeviceJoinKUserProof(
+  kUserBytes: Uint8Array,
+  input: DeviceJoinProofInput,
+): Promise<string> {
+  return encodeBase64Url(await computeDeviceJoinKUserProofBytes(kUserBytes, input));
+}
+
+/** Constant-time verification of a `device_join` `K_user` proof. */
+export async function verifyDeviceJoinKUserProof(
+  kUserBytes: Uint8Array,
+  input: DeviceJoinProofInput,
+  proof: string,
+): Promise<boolean> {
+  if (typeof proof !== 'string' || proof.length === 0) return false;
+  let provided: Uint8Array;
+  try {
+    provided = decodeBase64Url(proof, 32);
+  } catch {
+    return false;
+  }
+  const expected = await computeDeviceJoinKUserProofBytes(kUserBytes, input);
+  return constantTimeEqual(provided, expected);
 }

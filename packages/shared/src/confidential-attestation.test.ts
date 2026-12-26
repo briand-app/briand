@@ -17,7 +17,14 @@ import { encodeBase64Url, generateChallengeB, generateX25519RawKeyPair } from '.
 const BUILD_TS = 1_766_700_000; // Dec 2026 epoch baseline
 const NOW_TS = BUILD_TS + 3600;
 const MR_TD = '11'.repeat(48);
-const MR_OWNER = '22'.repeat(48);
+const RT_MR0 = 'a1'.repeat(48);
+const RT_MR1 = 'a2'.repeat(48);
+const RT_MR2 = 'a3'.repeat(48);
+const GCP_PROJECT_NUMBER = '1018323314383';
+const GCP_ZONE = 'us-central1-a';
+const GCP_INSTANCE_ID = '2388010074548373083';
+// SHA-384('{"instanceId":2388010074548373083,"numericalProjectId":1018323314383,"zone":"us-central1-a"}')
+const MR_OWNER = '3f5528813bd30549d4f74d8995459b3068657e744016972b6348b94fe13f9651cd6e2c362245a52df51be92bb4c292bd';
 const ROOT_HASH = '33'.repeat(32);
 
 async function makeManifestSigner(keyId = 'release-key-1') {
@@ -39,11 +46,14 @@ function makePayload(overrides?: Partial<ReleaseManifestPayload>): ReleaseManife
     expiresAtSeconds: BUILD_TS + 30 * 86_400,
     measurements: {
       mrTd: MR_TD,
+      rtMr0: RT_MR0,
+      rtMr1: RT_MR1,
+      rtMr2: RT_MR2,
       expectedCmdline: `console=ttyS0 roothash=${ROOT_HASH}`,
       expectedDmVerityRootHash: ROOT_HASH,
       allowedMrOwners: [MR_OWNER],
-      allowedGcpProjects: ['enbox-517120'],
-      allowedGcpZones: ['us-central1-a'],
+      allowedGcpProjects: [GCP_PROJECT_NUMBER],
+      allowedGcpZones: [GCP_ZONE],
     },
     tdAttributesPolicy: {
       requireDebugOff: true,
@@ -133,6 +143,108 @@ test('signed release manifest enforces pinned key, signature, expiry, channel, a
   const weakRes = await verifySignedReleaseManifest(weakSigned, [pinned], { nowSeconds: NOW_TS });
   assert.equal(weakRes.ok, false);
   if (!weakRes.ok) assert.equal(weakRes.code, 'MANIFEST_POLICY_WEAK');
+
+  // Strict production policy: missing rtMr0/rtMr1/rtMr2 rejected
+  for (const field of ['rtMr0', 'rtMr1', 'rtMr2'] as const) {
+    const base = makePayload();
+    const measurements = { ...base.measurements };
+    delete measurements[field];
+    const missingRtMr = await signReleaseManifest({ ...base, measurements }, privateKey, pinned.keyId);
+    const res = await verifySignedReleaseManifest(missingRtMr, [pinned], {
+      nowSeconds: NOW_TS,
+      expectedChannel: 'private-experimental',
+    });
+    assert.equal(res.ok, false, `missing ${field} must fail`);
+    if (!res.ok) assert.equal(res.code, 'MANIFEST_POLICY_WEAK');
+  }
+
+  // Strict production policy: systemd.verity=0 rejected
+  const verityOffSigned = await signReleaseManifest(
+    makePayload({
+      measurements: {
+        ...makePayload().measurements,
+        expectedCmdline: `console=ttyS0 roothash=${ROOT_HASH} systemd.verity=0`,
+      },
+    }),
+    privateKey,
+    pinned.keyId,
+  );
+  const verityOffRes = await verifySignedReleaseManifest(verityOffSigned, [pinned], {
+    nowSeconds: NOW_TS,
+    expectedChannel: 'private-experimental',
+  });
+  assert.equal(verityOffRes.ok, false);
+  if (!verityOffRes.ok) assert.equal(verityOffRes.code, 'MANIFEST_POLICY_WEAK');
+
+  // Strict production policy: missing roothash=<expectedDmVerityRootHash> rejected
+  const noRootSigned = await signReleaseManifest(
+    makePayload({
+      measurements: {
+        ...makePayload().measurements,
+        expectedCmdline: 'console=ttyS0 root=/dev/sda1',
+      },
+    }),
+    privateKey,
+    pinned.keyId,
+  );
+  const noRootRes = await verifySignedReleaseManifest(noRootSigned, [pinned], {
+    nowSeconds: NOW_TS,
+    expectedChannel: 'private-experimental',
+  });
+  assert.equal(noRootRes.ok, false);
+  if (!noRootRes.ok) assert.equal(noRootRes.code, 'MANIFEST_POLICY_WEAK');
+
+  // Staging manifest rejected when private-experimental is expected
+  const stagingSigned = await signReleaseManifest(
+    makePayload({
+      channel: 'private-staging',
+      measurements: {
+        mrTd: MR_TD,
+        expectedCmdline: 'console=ttyS0',
+        expectedDmVerityRootHash: ROOT_HASH,
+      },
+    }),
+    privateKey,
+    pinned.keyId,
+  );
+  const stagingAsProd = await verifySignedReleaseManifest(stagingSigned, [pinned], {
+    nowSeconds: NOW_TS,
+    expectedChannel: 'private-experimental',
+  });
+  assert.equal(stagingAsProd.ok, false);
+  if (!stagingAsProd.ok) assert.equal(stagingAsProd.code, 'INVALID_MANIFEST');
+  // Staging manifest passes only when private-staging is explicitly expected
+  const stagingOk = await verifySignedReleaseManifest(stagingSigned, [pinned], {
+    nowSeconds: NOW_TS,
+    expectedChannel: 'private-staging',
+  });
+  assert.equal(stagingOk.ok, true);
+
+  // Strict production policy: non-numeric allowedGcpProjects and rejectMigratable: false rejected
+  const nonNumericProj = await signReleaseManifest(
+    makePayload({ measurements: { ...makePayload().measurements, allowedGcpProjects: ['enbox-517120'] } }),
+    privateKey,
+    pinned.keyId,
+  );
+  const nonNumericRes = await verifySignedReleaseManifest(nonNumericProj, [pinned], { nowSeconds: NOW_TS });
+  assert.equal(nonNumericRes.ok, false);
+  if (!nonNumericRes.ok) assert.equal(nonNumericRes.code, 'MANIFEST_POLICY_WEAK');
+
+  const migratableOk = await signReleaseManifest(
+    makePayload({
+      tdAttributesPolicy: {
+        requireDebugOff: true,
+        requirePerfmonOff: true,
+        requireSeptVeDisable: true,
+        rejectMigratable: false,
+      },
+    }),
+    privateKey,
+    pinned.keyId,
+  );
+  const migRes = await verifySignedReleaseManifest(migratableOk, [pinned], { nowSeconds: NOW_TS });
+  assert.equal(migRes.ok, false);
+  if (!migRes.ok) assert.equal(migRes.code, 'MANIFEST_POLICY_WEAK');
 });
 
 test('clock sanity check enforces image build floor and ±5–10 min browser buffer', () => {
@@ -212,7 +324,12 @@ test('verifyAttestationEvidence anchors collateral check to browserTimeSeconds a
       qeIdentitySignature: 'AAAA',
     },
     guestTimeSeconds: NOW_TS - 60, // slightly behind browser clock
-    gcpPzid: { projectId: 'enbox-517120', zone: 'us-central1-a', instanceId: '123456' },
+    gcpPzid: {
+      projectId: 'enbox-517120',
+      projectNumber: GCP_PROJECT_NUMBER,
+      zone: GCP_ZONE,
+      instanceId: GCP_INSTANCE_ID,
+    },
     pkW: workerKeys.publicKeyBase64Url,
     sessionId: 'sess-att-1',
     role: 'worker',
@@ -253,7 +370,15 @@ test('verifyAttestationEvidence anchors collateral check to browserTimeSeconds a
 
   // Wrong GCP zone fails closed
   const badZone = await verifyAttestationEvidence(
-    { ...bundle, gcpPzid: { projectId: 'enbox-517120', zone: 'europe-west1-b', instanceId: '123456' } },
+    {
+      ...bundle,
+      gcpPzid: {
+        projectId: 'enbox-517120',
+        projectNumber: GCP_PROJECT_NUMBER,
+        zone: 'europe-west1-b',
+        instanceId: GCP_INSTANCE_ID,
+      },
+    },
     {
       challengeB,
       pkB: browserKeys.publicKeyBase64Url,
@@ -266,6 +391,28 @@ test('verifyAttestationEvidence anchors collateral check to browserTimeSeconds a
   );
   assert.equal(badZone.ok, false);
   if (!badZone.ok) assert.equal(badZone.code, 'GCP_PZID_REJECTED');
+
+  // Missing or incomplete gcpPzid NEVER skips MR_OWNER provenance check
+  for (const incomplete of [
+    undefined,
+    { projectId: 'enbox-517120', zone: GCP_ZONE, instanceId: GCP_INSTANCE_ID }, // missing projectNumber
+    { projectId: 'enbox-517120', projectNumber: GCP_PROJECT_NUMBER, zone: GCP_ZONE, instanceId: '' }, // missing instanceId
+  ]) {
+    const res = await verifyAttestationEvidence(
+      { ...bundle, gcpPzid: incomplete },
+      {
+        challengeB,
+        pkB: browserKeys.publicKeyBase64Url,
+        sessionId: 'sess-att-1',
+        expectedRole: 'worker',
+        pinnedManifestKeys: [pinned],
+        browserTimeSeconds: NOW_TS,
+      },
+      backend,
+    );
+    assert.equal(res.ok, false, 'incomplete gcpPzid must fail closed');
+    if (!res.ok) assert.equal(res.code, 'GCP_PZID_REJECTED');
+  }
 
   // Backend failure (e.g. DEBUG=1 or EXPIRED_CRL) surfaces code without raw diagnostic leak in userMessage
   const debugFail = makeStubBackend({ ok: false, code: 'TD_DEBUG_ENABLED', reason: 'secret internal detail' });
