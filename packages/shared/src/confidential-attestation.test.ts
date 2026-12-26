@@ -7,6 +7,7 @@ import {
   type ReleaseManifestPayload,
   type TdxVerifierBackend,
   checkClockSanity,
+  computeGcpMrOwner,
   signReleaseManifest,
   verifyAttestationEvidence,
   verifySignedReleaseManifest,
@@ -285,4 +286,82 @@ test('verifyAttestationEvidence anchors collateral check to browserTimeSeconds a
     assert.equal(failRes.code, 'TD_DEBUG_ENABLED');
     assert.ok(!failRes.userMessage.includes('secret internal detail'));
   }
+});
+
+test('computeGcpMrOwner matches live GCP C3 TDX hardware MR_OWNER without 64-bit integer rounding', async () => {
+  // Real redacted values from infra/gcp/fixtures/{sb-off,sb-on-default}/metadata.redacted.json
+  const sbOff = await computeGcpMrOwner({
+    projectNumber: '1018323314383',
+    zone: 'us-central1-a',
+    instanceId: '2388010074548373083',
+  });
+  assert.equal(
+    sbOff,
+    '3f5528813bd30549d4f74d8995459b3068657e744016972b6348b94fe13f9651cd6e2c362245a52df51be92bb4c292bd',
+  );
+
+  const sbOn = await computeGcpMrOwner({
+    projectNumber: '1018323314383',
+    zone: 'us-central1-a',
+    instanceId: '6792817328032745459',
+  });
+  assert.equal(
+    sbOn,
+    'fb9862c4b89da036fa78898899bd2269c79ce46cfbd9e6e3e63c06516e516af4121e90f4042d199f5fbfb5755626de8f',
+  );
+
+  // Confirm verifyAttestationEvidence enforces claimed GCP PZID against quoted MR_OWNER
+  const { privateKey, pinned } = await makeManifestSigner();
+  const signedManifest = await signReleaseManifest(
+    makePayload({ measurements: { ...makePayload().measurements, allowedMrOwners: [sbOff] } }),
+    privateKey,
+    pinned.keyId,
+  );
+  const browserKeys = await generateX25519RawKeyPair();
+  const workerKeys = await generateX25519RawKeyPair();
+  const mismatch = await verifyAttestationEvidence(
+    {
+      schemaVersion: 1,
+      quote: encodeBase64Url(new Uint8Array([4, 0, 2, 0])),
+      ccel: encodeBase64Url(new Uint8Array([1, 2, 3, 4])),
+      collateral: {
+        pckCrlIssuerChain: 'PEM',
+        rootCaCrl: 'AAAA',
+        pckCrl: 'AAAA',
+        tcbInfoIssuerChain: 'PEM',
+        tcbInfo: '{}',
+        tcbInfoSignature: 'AAAA',
+        qeIdentityIssuerChain: 'PEM',
+        qeIdentity: '{}',
+        qeIdentitySignature: 'AAAA',
+      },
+      guestTimeSeconds: NOW_TS,
+      gcpPzid: {
+        projectId: 'enbox-517120',
+        projectNumber: '1018323314383',
+        zone: 'us-central1-a',
+        instanceId: '6792817328032745459', // sbOn, not sbOff
+      },
+      pkW: workerKeys.publicKeyBase64Url,
+      sessionId: 'sess-pzid-1',
+      role: 'worker',
+      manifest: signedManifest,
+    },
+    {
+      challengeB: generateChallengeB(),
+      pkB: browserKeys.publicKeyBase64Url,
+      sessionId: 'sess-pzid-1',
+      expectedRole: 'worker',
+      pinnedManifestKeys: [pinned],
+      browserTimeSeconds: NOW_TS,
+    },
+    makeStubBackend().backend,
+  );
+  assert.equal(mismatch.ok, false);
+  if (!mismatch.ok) assert.equal(mismatch.code, 'GCP_PZID_REJECTED');
+
+  await assert.rejects(
+    () => computeGcpMrOwner({ projectNumber: '123', zone: 'projects/1/zones/us-central1-a', instanceId: '1' }),
+    /short zone/,
+  );
 });

@@ -140,27 +140,19 @@ pub fn extract_roothash_from_cmdline(cmdline: &str) -> Option<String> {
     None
 }
 
-/// Parses a UEFI CC Event Log (`mr_index`, `event_type`, `digest_count`, digests, `event_size`, `event`),
-/// replays SHA-384 digests into `RTMR[0..4]`, verifies exact equality with quoted `RTMR[0..4]`,
-/// and verifies the measured kernel `cmdline` and `dm-verity` root hash.
-pub fn verify_ccel_and_boot_params(
+/// Replays a UEFI CC Event Log (`mr_index`, `event_type`, `digest_count`, digests, `event_size`, `event`),
+/// handles the legacy `TCG_PCR_EVENT` SpecID header (both `mr_index=0` and GCP TDVF's `mr_index=1`)
+/// and uniform `0xFF` / `0x00` tail padding, verifies exact equality with quoted `RTMR[0..4]`,
+/// and returns observed kernel `cmdline` / `dm-verity` root hashes.
+pub(crate) fn replay_ccel_internal(
     ccel_bytes: &[u8],
     quoted_rtmrs: &[[u8; 48]; 4],
-    expected_cmdline: &str,
-    expected_dm_verity_root_hash: &str,
-) -> Result<CcelVerificationOutput, CcelError> {
+) -> Result<(CcelReplayState, Vec<String>, Vec<String>), CcelError> {
     if ccel_bytes.is_empty() {
         return Err(CcelError::new("CCEL_EMPTY", "CCEL event log is empty"));
     }
     if ccel_bytes.len() > MAX_CCEL_BYTES {
         return Err(CcelError::new("CCEL_TOO_LARGE", "CCEL event log exceeds size bound"));
-    }
-    let expected_hash_lower = expected_dm_verity_root_hash.to_ascii_lowercase();
-    if expected_hash_lower.len() != 64 || !expected_hash_lower.bytes().all(|b| b.is_ascii_hexdigit()) {
-        return Err(CcelError::new(
-            "CCEL_POLICY_INVALID",
-            "expectedDmVerityRootHash must be 64 hex characters",
-        ));
     }
 
     let mut replayed = [[0u8; 48]; 4];
@@ -174,13 +166,57 @@ pub fn verify_ccel_and_boot_params(
             return Err(CcelError::new("CCEL_TOO_MANY_EVENTS", "CCEL exceeds max event count"));
         }
 
+        // Uniform trailing padding emitted by ACPI CCEL fixed-size buffers (GCP TDVF fills unused tail with 0xFF;
+        // some firmware fills with 0x00). Verify ALL remaining bytes match the sentinel so no events can hide after it.
+        if ccel_bytes.len() - offset >= 8 {
+            let head_mr = u32::from_le_bytes([
+                ccel_bytes[offset],
+                ccel_bytes[offset + 1],
+                ccel_bytes[offset + 2],
+                ccel_bytes[offset + 3],
+            ]);
+            let head_et = u32::from_le_bytes([
+                ccel_bytes[offset + 4],
+                ccel_bytes[offset + 5],
+                ccel_bytes[offset + 6],
+                ccel_bytes[offset + 7],
+            ]);
+            if head_mr == 0xFFFF_FFFF && head_et == 0xFFFF_FFFF {
+                if !ccel_bytes[offset..].iter().all(|&b| b == 0xFF) {
+                    return Err(CcelError::new(
+                        "CCEL_TRAILING_DATA",
+                        "Non-0xFF bytes found after CCEL 0xFF padding sentinel",
+                    ));
+                }
+                break;
+            }
+            if head_mr == 0
+                && head_et == 0
+                && ccel_bytes.len() - offset >= 12
+                && ccel_bytes[offset + 8..offset + 12].iter().all(|&b| b == 0)
+            {
+                if !ccel_bytes[offset..].iter().all(|&b| b == 0x00) {
+                    return Err(CcelError::new(
+                        "CCEL_TRAILING_DATA",
+                        "Non-zero bytes found after CCEL zero padding sentinel",
+                    ));
+                }
+                break;
+            }
+        }
+
         // Per TCG PC Client / UEFI CC Event Log spec, the initial entry (offset 0)
-        // is typically a legacy `TCG_PCR_EVENT` header: `mr_index (u32) = 0`,
+        // is a legacy `TCG_PCR_EVENT` header: `mr_index (u32) = 0` or `1` (GCP TDVF uses 1),
         // `event_type (u32) = EV_NO_ACTION`, fixed 20-byte zero digest, `event_size (u32)`,
         // and `"Spec ID Event03\0"` payload — NOT a crypto-agile `digest_count` header.
+        let first_mr = if offset == 0 && ccel_bytes.len() >= 32 {
+            u32::from_le_bytes([ccel_bytes[0], ccel_bytes[1], ccel_bytes[2], ccel_bytes[3]])
+        } else {
+            u32::MAX
+        };
         let is_legacy_spec_id_header = offset == 0
             && ccel_bytes.len() >= 32
-            && u32::from_le_bytes([ccel_bytes[0], ccel_bytes[1], ccel_bytes[2], ccel_bytes[3]]) == 0
+            && (first_mr == 0 || first_mr == 1)
             && u32::from_le_bytes([ccel_bytes[4], ccel_bytes[5], ccel_bytes[6], ccel_bytes[7]]) == EV_NO_ACTION
             && ccel_bytes[8..28].iter().all(|&b| b == 0);
 
@@ -264,6 +300,8 @@ pub fn verify_ccel_and_boot_params(
             replayed[rtmr_idx].copy_from_slice(&next);
 
             // Parse cmdline / dm-verity measurements from EV_IPL or EV_EVENT_TAG events.
+            // Specifically recognize explicit `briand-cmdline:`, `briand-dm-verity:`,
+            // and GRUB's `kernel_cmdline:` (never matching noisy `grub_cmd:` menu lines).
             if event_type == EV_IPL || event_type == EV_EVENT_TAG {
                 if let Some(text) = decode_cmdline_bytes(event_data) {
                     if let Some(stripped) = text.strip_prefix("briand-cmdline:") {
@@ -289,7 +327,13 @@ pub fn verify_ccel_and_boot_params(
                             ));
                         }
                         observed_roothashes.push(rh);
-                    } else if text.contains("roothash=") || text.contains("console=") || text.contains("root=") {
+                    } else if let Some(stripped) = text.strip_prefix("kernel_cmdline:") {
+                        let cmd = stripped.trim().to_string();
+                        if let Some(rh) = extract_roothash_from_cmdline(&cmd) {
+                            observed_roothashes.push(rh);
+                        }
+                        observed_cmdlines.push(cmd);
+                    } else if !text.starts_with("grub_cmd:") && text.contains("roothash=") {
                         if let Some(rh) = extract_roothash_from_cmdline(&text) {
                             observed_roothashes.push(rh);
                         }
@@ -318,6 +362,42 @@ pub fn verify_ccel_and_boot_params(
             ));
         }
     }
+
+    Ok((
+        CcelReplayState {
+            replayed_rtmrs: replayed,
+            event_count,
+        },
+        observed_cmdlines,
+        observed_roothashes,
+    ))
+}
+
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub(crate) struct CcelReplayState {
+    pub replayed_rtmrs: [[u8; 48]; 4],
+    pub event_count: usize,
+}
+
+/// Parses a UEFI CC Event Log, replays SHA-384 digests into `RTMR[0..4]`, verifies exact equality
+/// with quoted `RTMR[0..4]`, and verifies the measured kernel `cmdline` and `dm-verity` root hash.
+pub fn verify_ccel_and_boot_params(
+    ccel_bytes: &[u8],
+    quoted_rtmrs: &[[u8; 48]; 4],
+    expected_cmdline: &str,
+    expected_dm_verity_root_hash: &str,
+) -> Result<CcelVerificationOutput, CcelError> {
+    let expected_hash_lower = expected_dm_verity_root_hash.to_ascii_lowercase();
+    if expected_hash_lower.len() != 64 || !expected_hash_lower.bytes().all(|b| b.is_ascii_hexdigit()) {
+        return Err(CcelError::new(
+            "CCEL_POLICY_INVALID",
+            "expectedDmVerityRootHash must be 64 hex characters",
+        ));
+    }
+
+    let (state, observed_cmdlines, observed_roothashes) = replay_ccel_internal(ccel_bytes, quoted_rtmrs)?;
+    let replayed = state.replayed_rtmrs;
+    let event_count = state.event_count;
 
     // Reject missing or conflicting kernel command lines.
     if observed_cmdlines.is_empty() {
