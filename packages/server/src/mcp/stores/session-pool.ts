@@ -10,6 +10,11 @@ import { DidDht, DidJwk, UniversalResolver, createDidDhtMethod, type DidDhtNetwo
 import type { EnboxRpc } from '@enbox/dwn-clients';
 import { ProfileModule } from '@enbox/modules';
 import { PROFILE_PROTOCOL_URI } from '@briand/shared/module-directory';
+import {
+  BriandPrivateProtocol,
+  BRIAND_PRIVATE_PROTOCOL_URI,
+  privateInternalWorkspaceBundle,
+} from '@briand/shared/briand-private-protocol';
 import { BRIAND_PROTOCOL_URI, BriandProtocol } from '@briand/shared/briand-protocol';
 import { internalWorkspaceBundle } from '@briand/shared/workspace-protocol';
 import { normalizeDwnEndpoints, resolveOwnerDwnEndpoints } from '../../dwn-endpoints.js';
@@ -214,18 +219,20 @@ export class DelegatedDwnSessionPool {
     input: DirectDelegatedSessionInput,
     backgroundWrites: boolean,
   ): ModulePermissionRequest[] {
-    const scopeUris = new Set<string>([
-      BRIAND_PROTOCOL_URI,
-      ...(input.session.scopeProtocols ?? []),
-      ...(input.allowedProtocols ?? []),
-    ]);
+    const scopeInput = [...(input.session.scopeProtocols ?? []), ...(input.allowedProtocols ?? [])];
+    const hasPrivate = scopeInput.includes(BRIAND_PRIVATE_PROTOCOL_URI);
+    const hasStandard = scopeInput.includes(BRIAND_PROTOCOL_URI);
+    const includeStandard = !hasPrivate || hasStandard;
+    const scopeUris = new Set<string>([...(includeStandard ? [BRIAND_PROTOCOL_URI] : []), ...scopeInput]);
     const permissions = backgroundWrites ? (['read', 'write'] as const) : (['read'] as const);
-    const internalUris = new Set<string>([BRIAND_PROTOCOL_URI, PROFILE_PROTOCOL_URI]);
+    const internalUris = new Set<string>([BRIAND_PROTOCOL_URI, BRIAND_PRIVATE_PROTOCOL_URI, PROFILE_PROTOCOL_URI]);
     const catalogModules = [...scopeUris]
       .filter(uri => !internalUris.has(uri))
       .flatMap(uri => {
         const known =
-          internalWorkspaceBundle(uri) ?? ALL_SERVER_DIRECTORY_BUNDLES.find(bundle => bundle.definition.module === uri);
+          privateInternalWorkspaceBundle(uri) ??
+          internalWorkspaceBundle(uri) ??
+          ALL_SERVER_DIRECTORY_BUNDLES.find(bundle => bundle.definition.module === uri);
         return known ? [known] : [];
       })
       .map(b => ({
@@ -234,8 +241,12 @@ export class DelegatedDwnSessionPool {
       }));
 
     const defaultsByUri = new Map<string, ModulePermissionRequest>();
+    const corePermissions = backgroundWrites ? (['read', 'write', 'delete'] as const) : permissions;
     for (const req of [
-      { module: BriandProtocol, permissions: backgroundWrites ? (['read', 'write', 'delete'] as const) : permissions },
+      ...(scopeUris.has(BRIAND_PROTOCOL_URI) ? [{ module: BriandProtocol, permissions: corePermissions }] : []),
+      ...(scopeUris.has(BRIAND_PRIVATE_PROTOCOL_URI)
+        ? [{ module: BriandPrivateProtocol, permissions: corePermissions }]
+        : []),
       ...(scopeUris.has(PROFILE_PROTOCOL_URI) ? [{ module: ProfileModule, permissions: ['read'] as const }] : []),
       ...catalogModules,
       ...(this.options.additionalModules ?? []),

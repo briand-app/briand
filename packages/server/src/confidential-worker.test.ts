@@ -49,16 +49,26 @@ import {
   type WorkerToRelayMessage,
 } from './confidential-contracts.js';
 import express from 'express';
+import type { Enbox } from '@enbox/api';
+import { BRIAND_PRIVATE_PROTOCOL_URI } from '@briand/shared/briand-private-protocol';
+import { BRIAND_PROTOCOL_URI } from '@briand/shared/briand-protocol';
 import { createBackgroundRouter } from './background-routes.js';
 import type { CloudCoordinator } from './cloud-coordinator.js';
+import { TurnError } from './http-error.js';
 import type { InferenceAuth } from './inference-auth.js';
-import { buildTinfoilTransportOptions, createLoopbackAuth } from './confidential-worker-main.js';
+import {
+  buildTinfoilTransportOptions,
+  createLoopbackAuth,
+  createLoopbackErrorHandler,
+  normalizeLoopbackRpcPath,
+} from './confidential-worker-main.js';
 import { ConfidentialWorkerCoordinator } from './confidential-worker-coordinator.js';
 import { BackgroundWorkspace } from './workspace/index.js';
 import { normalizeProxyUrl, resolveApprovedProxyPath } from './inference/tinfoil-config.js';
 import { assertOpaqueRelayUrl, ConfidentialRelayClient, type WebSocketLike } from './confidential-relay-client.js';
 import {
   ConfidentialWorkerRuntime,
+  createRamBackgroundDwnBackend,
   type ConfidentialDwnBackend,
   type DwnRevocationCheckResult,
   type DwnStateProbeResult,
@@ -1477,5 +1487,293 @@ describe('ConfidentialWorkerRuntime (v:1 relay wire contract, revocation, crash 
       await new Promise<void>(resolve => srv.close(() => resolve()));
       await coordinator.close();
     }
+  });
+
+  it('remaps standard briand/v1 operations to briand-private/v1 inside createRamBackgroundDwnBackend', async () => {
+    const workDir = await mkdtemp(join(tmpdir(), 'briand-priv-map-'));
+    const ownerDid = 'did:dht:privmap0001';
+    const seenFilters: Array<{ op: string; module: string; modulePath?: string }> = [];
+    const fakeRecord = {
+      id: 'rec-priv-1',
+      contextId: 'rec-priv-1',
+      dataCid: 'bafypriv1',
+      modulePath: 'conversation',
+      dateCreated: '2026-12-26T00:00:00.000Z',
+      dateModified: '2026-12-26T00:00:00.000Z',
+      rawMessage: {
+        descriptor: {
+          method: 'Write',
+          module: BRIAND_PRIVATE_PROTOCOL_URI,
+          modulePath: 'conversation',
+          dataFormat: 'application/json',
+          encryption: { algorithm: 'A256GCM' },
+        },
+      },
+      data: {
+        async json() {
+          return { title: 'Private chat', createdAt: '2026-12-26T00:00:00.000Z' };
+        },
+      },
+    };
+    const fakeEnbox = {
+      connectedDid: ownerDid,
+      delegateDid: 'did:jwk:delegate0001',
+      dwn: {
+        records: {
+          async query(args: { filter: { module: string; modulePath?: string } }) {
+            seenFilters.push({ op: 'query', module: args.filter.module, modulePath: args.filter.modulePath });
+            return { status: { code: 200 }, records: [fakeRecord] };
+          },
+          async read(args: { filter: { module: string; modulePath?: string } }) {
+            seenFilters.push({ op: 'read', module: args.filter.module, modulePath: args.filter.modulePath });
+            return { status: { code: 200 }, record: fakeRecord };
+          },
+        },
+      },
+    } as unknown as Enbox;
+
+    const backend = createRamBackgroundDwnBackend({
+      ownerDid,
+      workDir,
+      acquire: async () => ({ enbox: fakeEnbox, allowedModules: [BRIAND_PRIVATE_PROTOCOL_URI] }),
+      verifyDeviceDelegate: async () => ({ valid: true }),
+      probeRecordVersion: async () => ({ status: 'unreachable' }),
+    });
+
+    try {
+      const status = await backend.execute({ operation: 'status' }, () => {});
+      assert.equal(status.ready, true);
+      assert.deepEqual(status.modules, [BRIAND_PRIVATE_PROTOCOL_URI]);
+
+      const queried = await backend.execute(
+        { operation: 'query', module: BRIAND_PROTOCOL_URI, path: 'conversation' },
+        () => {},
+      );
+      assert.equal(queried.records?.length, 1);
+      assert.equal(queried.records?.[0]?.module, BRIAND_PROTOCOL_URI);
+
+      const readOne = await backend.execute(
+        { operation: 'read-record', module: BRIAND_PROTOCOL_URI, path: 'conversation', recordId: 'rec-priv-1' },
+        () => {},
+      );
+      assert.equal(readOne.record?.module, BRIAND_PROTOCOL_URI);
+
+      const exists = await backend.execute(
+        { operation: 'exists', module: BRIAND_PROTOCOL_URI, path: 'conversation', recordId: 'rec-priv-1' },
+        () => {},
+      );
+      assert.equal(exists.exists, true);
+
+      assert.equal(seenFilters.length, 3);
+      assert.ok(seenFilters.every(f => f.module === BRIAND_PRIVATE_PROTOCOL_URI));
+    } finally {
+      await backend.zeroize();
+      await rm(workDir, { recursive: true, force: true });
+    }
+  });
+
+  it('streams encrypted jobs events over WS on POST /api/background/jobs and normalizes loopback errors as JSON', async () => {
+    assert.equal(normalizeLoopbackRpcPath('/background/jobs'), '/api/background/jobs');
+    assert.equal(normalizeLoopbackRpcPath('background/jobs?limit=5'), '/api/background/jobs?limit=5');
+    assert.equal(normalizeLoopbackRpcPath('/background'), '/api/background');
+    assert.equal(normalizeLoopbackRpcPath('/api/background/jobs'), '/api/background/jobs');
+    assert.equal(normalizeLoopbackRpcPath('/v1/sessions'), '/v1/sessions');
+    assert.equal(normalizeLoopbackRpcPath('/confidential/key-locker'), '/confidential/key-locker');
+
+    const workDir = await mkdtemp(join(tmpdir(), 'briand-job-stream-'));
+    const harness = makeFakeWsHarness();
+    const ownerDid = 'did:dht:streamowner0001';
+    const kUser = crypto.getRandomValues(new Uint8Array(32));
+    const keyId = await deriveUserKeyId(kUser);
+    let loopbackSrv: ReturnType<ReturnType<typeof express>['listen']> | undefined;
+    let loopbackBase = '';
+
+    const runtime = new ConfidentialWorkerRuntime({
+      sessionId: 'sess-stream-0001',
+      instanceId: 'bw-stream0001',
+      zone: 'us-central1-a',
+      relayUrl: 'wss://private-api.briand.app/v1/sessions/sess-stream-0001/worker',
+      workDir,
+      manifest: TEST_MANIFEST,
+      quoteProvider: new SoftwareFixtureQuoteProvider({ allowTestFixture: true }),
+      inference: makeMockInference(),
+      dwnBackend: makeMockDwn(),
+      getAuthorizedModules: () => [BRIAND_PRIVATE_PROTOCOL_URI],
+      onEncryptedRpc: async req => {
+        if (!loopbackSrv) {
+          const workspace = runtime.getWorkspace()!;
+          const app = express();
+          app.use(express.json());
+          app.use(
+            '/api/background',
+            createBackgroundRouter({
+              auth: createLoopbackAuth(() => runtime.getOwnerDid()) as InferenceAuth,
+              workspace,
+            }),
+          );
+          app.use((req2, _res, next) => {
+            if (req2.path === '/api/fail-turn') {
+              next(Object.assign(new TurnError(422, 'Invalid turn payload.'), { code: 'INVALID_TURN' }));
+              return;
+            }
+            next();
+          });
+          app.use(createLoopbackErrorHandler());
+          loopbackSrv = app.listen(0, '127.0.0.1');
+          await new Promise<void>(resolve => loopbackSrv!.once('listening', resolve));
+          const addr = loopbackSrv.address();
+          assert.ok(addr && typeof addr !== 'string');
+          loopbackBase = `http://127.0.0.1:${addr.port}`;
+        }
+        const res = await fetch(`${loopbackBase}${normalizeLoopbackRpcPath(req.path)}`, {
+          method: req.method,
+          headers: req.headers,
+          ...(req.body !== undefined && req.method !== 'GET' ? { body: JSON.stringify(req.body) } : {}),
+        });
+        return {
+          requestId: req.requestId,
+          status: res.status,
+          headers: { 'content-type': res.headers.get('content-type') ?? '' },
+          body: await res.json(),
+        };
+      },
+      webSocketCtor: harness.FakeWebSocket as unknown as new (
+        url: string,
+        opts?: string | string[] | { headers?: Record<string, string> },
+      ) => WebSocketLike,
+      nowMs: () => NOW_MS,
+      hardening: { env: {}, readMounts: () => `tmpfs ${workDir} tmpfs rw 0 0\n`, probeMetadata: async () => false },
+      poweroff: async () => {},
+    });
+
+    try {
+      await runtime.start();
+      harness.open();
+      await harness.waitForSent('worker_hello');
+      const dev = await performBrowserHandshake(harness, 'sess-stream-0001', 'dv_stream_0001', true);
+
+      harness.deliver({
+        type: 'ciphertext_frame',
+        v: 1,
+        sessionId: 'sess-stream-0001',
+        deviceId: 'dv_stream_0001',
+        frame: await dev.channel.sealFrame('confirm', { confirmTag: await dev.channel.confirmTag() }),
+      });
+      await dev.channel.openFrame(await harness.waitForSent('ciphertext_frame', 1).then(m => m.frame));
+
+      const sealed = await sealWorkerCredentials(dev.binding, dev.binding.pkW, {
+        ownerDid,
+        grantGeneration: 1,
+        delegatedDwnSession: {},
+        userKey: { schemaVersion: 1, keyId, kUser: encodeBase64Url(kUser), createdAt: new Date(NOW_MS).toISOString() },
+      });
+      harness.deliver({
+        type: 'ciphertext_frame',
+        v: 1,
+        sessionId: 'sess-stream-0001',
+        deviceId: 'dv_stream_0001',
+        frame: await dev.channel.sealFrame('session.seal', { requestId: 'seal-stream-1', envelope: sealed }),
+      });
+      await dev.channel.openFrame(await harness.waitForSent('ciphertext_frame', 2).then(m => m.frame));
+
+      // Submit via normalized `/background/jobs` path (missing `/api` prefix).
+      harness.deliver({
+        type: 'ciphertext_frame',
+        v: 1,
+        sessionId: 'sess-stream-0001',
+        deviceId: 'dv_stream_0001',
+        frame: await dev.channel.sealFrame('rpc.request', {
+          requestId: 'rpc-post-job',
+          method: 'POST',
+          path: '/background/jobs',
+          headers: { 'content-type': 'application/json' },
+          body: {
+            kind: 'assistant.turn',
+            requestId: 'req-stream-001',
+            input: { text: 'Hello live stream', conversationKey: 'conv_stream_00001' },
+          },
+          bodyEncoding: 'json',
+        }),
+      });
+
+      // Expect encrypted `event` (`topic: 'jobs'`, `detail.jobs`) and `rpc.response` (202) in strict monotonic seq order.
+      type JobEventFrame = { type: 'event'; payload: { topic: string; detail?: { jobs?: Array<{ id: string }> } } };
+      type JobRpcFrame = {
+        type: 'rpc.response';
+        payload: { requestId: string; status: number; body: { job: { id: string } } };
+      };
+      let eventMsg: JobEventFrame | undefined;
+      let rpcMsg: JobRpcFrame | undefined;
+      for (let i = 3; (!eventMsg || !rpcMsg) && i <= 10; i += 1) {
+        await harness.waitForSent('ciphertext_frame', i);
+        const msg = harness.sent.filter(m => m.type === 'ciphertext_frame')[i - 1] as Extract<
+          WorkerToRelayMessage,
+          { type: 'ciphertext_frame' }
+        >;
+        const opened = await dev.channel.openFrame(msg.frame);
+        if (opened.type === 'event' && !eventMsg) {
+          eventMsg = opened as JobEventFrame;
+        } else if (opened.type === 'rpc.response' && !rpcMsg) {
+          rpcMsg = opened as JobRpcFrame;
+        }
+      }
+      assert.ok(rpcMsg, 'expected encrypted rpc.response');
+      assert.equal(rpcMsg.payload.status, 202);
+      assert.ok(eventMsg, 'expected encrypted event frame');
+      assert.equal(eventMsg.payload.topic, 'jobs');
+      assert.equal(eventMsg.payload.detail?.jobs?.[0]?.id, rpcMsg.payload.body.job.id);
+
+      // Verify TurnError (422) renders JSON instead of Express HTML.
+      const errRes = await fetch(`${loopbackBase}/api/fail-turn`);
+      assert.equal(errRes.status, 422);
+      assert.match(errRes.headers.get('content-type') ?? '', /application\/json/);
+      assert.deepEqual(await errRes.json(), { error: 'Invalid turn payload.', code: 'INVALID_TURN' });
+    } finally {
+      if (loopbackSrv) await new Promise<void>(resolve => loopbackSrv!.close(() => resolve()));
+      await runtime.initiateShutdown('explicit_stop');
+      await rm(workDir, { recursive: true, force: true });
+    }
+  });
+
+  it('retries Intel PCS v4 fetch once on transient HTTP 503 failure', async () => {
+    const fixturePath = join(import.meta.dirname, '../../tdx-verifier/tests/fixtures/gcp/sb-on-default/quote.bin');
+    assert.ok(existsSync(fixturePath), 'real GCP quote fixture missing');
+    const quoteBytes = readFileSync(fixturePath);
+    clearIntelPcsCollateralCache();
+
+    let tcbAttempts = 0;
+    const mockFetch: typeof fetch = async input => {
+      const url = String(input);
+      if (url.includes('/tdx/certification/v4/tcb')) {
+        tcbAttempts += 1;
+        if (tcbAttempts === 1) return new Response('transient error', { status: 503 });
+        return new Response(JSON.stringify({ tcbInfo: { version: 3 }, signature: 'ab'.repeat(64) }), {
+          status: 200,
+          headers: { 'tcb-info-issuer-chain': encodeURIComponent('CHAIN-TCB') },
+        });
+      }
+      if (url.includes('/tdx/certification/v4/qe/identity')) {
+        return new Response(JSON.stringify({ enclaveIdentity: { version: 2 }, signature: 'cd'.repeat(64) }), {
+          status: 200,
+          headers: { 'sgx-enclave-identity-issuer-chain': encodeURIComponent('CHAIN-QE') },
+        });
+      }
+      if (url.includes('/sgx/certification/v4/pckcrl')) {
+        return new Response(Buffer.from([0x30, 0x03, 0x01, 0x01, 0x00]), {
+          status: 200,
+          headers: { 'sgx-pck-crl-issuer-chain': encodeURIComponent('CHAIN-PCK') },
+        });
+      }
+      return new Response(Buffer.from([0x30, 0x03, 0x01, 0x01, 0xff]), { status: 200 });
+    };
+
+    const result = await fetchIntelPcsCollateralForQuote(quoteBytes, {
+      fetch: mockFetch,
+      retryDelayMs: 0,
+      nowMs: () => 5_000,
+    });
+    assert.equal(tcbAttempts, 2);
+    assert.equal(result.cached, false);
+    assert.equal(result.collateral.tcbInfo, '{"version":3}');
   });
 });

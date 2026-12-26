@@ -4,9 +4,10 @@ import { join } from 'node:path';
 import type { BackgroundDataOperation } from '@briand/shared/background-data';
 import { BRIAND_PRIVATE_PROTOCOL_URI } from '@briand/shared/briand-private-protocol';
 import { BACKGROUND_CONTEXT_ID } from '@briand/shared/workspace-protocol';
-import express from 'express';
+import express, { type NextFunction, type Request, type Response } from 'express';
 import { createBackgroundRouter } from './background-routes.js';
 import { ChangeFeed } from './change-feed.js';
+import { TurnError } from './http-error.js';
 import {
   ConfigfsTsmQuoteProvider,
   UnixSocketTsmQuoteProvider,
@@ -167,19 +168,24 @@ export class LazyTinfoilSuite {
       this.initPromise = TinfoilEhbpTransport.create({
         ...baseOpts,
         workerProxyToken: () => this.token ?? token,
-      }).then(transport => {
-        const safety = new TinfoilEhbpSafetyClassifier({ transport });
-        return {
-          transport,
-          provider: new TinfoilEhbpProvider(transport),
-          safety,
-          embeddings: new TinfoilEhbpEmbeddingProvider({ transport }),
-          media: new TinfoilEhbpAttachmentAnalyzer({ transport, safety }),
-          stt: new TinfoilEhbpSpeechTranscriber({ transport }),
-          tts: new TinfoilEhbpSpeechSynthesizer({ transport }),
-          images: new TinfoilEhbpImageGenerator(),
-        };
-      });
+      })
+        .then(transport => {
+          const safety = new TinfoilEhbpSafetyClassifier({ transport });
+          return {
+            transport,
+            provider: new TinfoilEhbpProvider(transport),
+            safety,
+            embeddings: new TinfoilEhbpEmbeddingProvider({ transport }),
+            media: new TinfoilEhbpAttachmentAnalyzer({ transport, safety }),
+            stt: new TinfoilEhbpSpeechTranscriber({ transport }),
+            tts: new TinfoilEhbpSpeechSynthesizer({ transport }),
+            images: new TinfoilEhbpImageGenerator(),
+          };
+        })
+        .catch(err => {
+          this.initPromise = undefined;
+          throw err;
+        });
     }
     return this.initPromise;
   }
@@ -236,6 +242,33 @@ export class LazyTinfoilSuite {
     this.proxyBaseUrl = undefined;
     this.initPromise = undefined;
   }
+}
+
+export function normalizeLoopbackRpcPath(path: string): string {
+  const withSlash = path.startsWith('/') ? path : `/${path}`;
+  return /^\/background(?:\/|\?|$)/.test(withSlash) ? `/api${withSlash}` : withSlash;
+}
+
+export function createLoopbackErrorHandler(): (err: unknown, req: Request, res: Response, next: NextFunction) => void {
+  return (err, _req, res, next) => {
+    if (res.headersSent) {
+      next(err);
+      return;
+    }
+    if (err instanceof TurnError) {
+      const code = (err as TurnError & { code?: unknown }).code;
+      res.status(err.status).json({
+        error: err.message,
+        ...(typeof code === 'string' && code ? { code } : {}),
+      });
+      return;
+    }
+    if (err instanceof ConfidentialSecurityError) {
+      res.status(err.status).json({ error: err.message, code: err.code });
+      return;
+    }
+    res.status(500).json({ error: 'Internal worker request failed.', code: 'INTERNAL_ERROR' });
+  };
 }
 
 export function createLoopbackAuth(
@@ -364,9 +397,12 @@ export async function runConfidentialWorkerMain(): Promise<void> {
     async initializeSession(credentials: ConfidentialSessionCredentials) {
       currentOwnerDid = credentials.ownerDid;
       currentGrantGen = credentials.grantGeneration;
+      const sessionScope = (credentials.delegatedDwnSession as { scopeProtocols?: unknown })?.scopeProtocols;
       currentAllowed = credentials.allowedProtocols.length
         ? [...credentials.allowedProtocols]
-        : [BRIAND_PRIVATE_PROTOCOL_URI];
+        : Array.isArray(sessionScope) && sessionScope.length && sessionScope.every(item => typeof item === 'string')
+          ? [...sessionScope]
+          : [BRIAND_PRIVATE_PROTOCOL_URI];
       currentSession = credentials.delegatedDwnSession as unknown as SealedDelegatedSessionPayload;
       innerDwn = createRamBackgroundDwnBackend({
         ownerDid: credentials.ownerDid,
@@ -448,6 +484,7 @@ export async function runConfidentialWorkerMain(): Promise<void> {
         changes,
       }),
     );
+    app.use(createLoopbackErrorHandler());
     const srv = createServer(app);
     await new Promise<void>((resolveListen, rejectListen) => {
       srv.once('error', rejectListen);
@@ -487,6 +524,9 @@ export async function runConfidentialWorkerMain(): Promise<void> {
     },
     inference: tinfoil.asAdapter(),
     inferenceProvider: tinfoil.asInferenceProvider(),
+    attachmentAnalyzer: {
+      analyze: async (input, opts) => (await tinfoil.get()).media.analyze(input, opts),
+    },
     dwnBackend,
     onRelayReady: ready => {
       tinfoil.setRelayGrant(ready.workerProxyToken, ready.proxyBaseUrl);
@@ -494,7 +534,7 @@ export async function runConfidentialWorkerMain(): Promise<void> {
     getAuthorizedModules: () => currentAllowed,
     onEncryptedRpc: async (req: EncryptedRpcRequest): Promise<EncryptedRpcResponse> => {
       const base = await ensureLoopbackRouter(runtime);
-      const targetUrl = `${base}${req.path.startsWith('/') ? req.path : `/${req.path}`}`;
+      const targetUrl = `${base}${normalizeLoopbackRpcPath(req.path)}`;
       const headers: Record<string, string> = { ...(req.headers ?? {}) };
       let body: string | Uint8Array | undefined;
       if (req.body !== undefined) {

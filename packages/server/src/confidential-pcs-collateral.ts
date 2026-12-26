@@ -11,6 +11,7 @@ const FMSPC_OID_DER = Buffer.from('060a2a864886f84d010d0104', 'hex');
 
 const DEFAULT_CACHE_TTL_MS = 30 * 60_000;
 const DEFAULT_FETCH_TIMEOUT_MS = 15_000;
+const DEFAULT_RETRY_DELAY_MS = 500;
 const MAX_COLLATERAL_BYTES = 128 * 1024;
 
 export interface ParsedTdxQuotePckInfo {
@@ -205,7 +206,31 @@ export interface FetchIntelPcsCollateralOptions {
   nowMs?: () => number;
   cacheTtlMs?: number;
   timeoutMs?: number;
+  retryDelayMs?: number;
   bypassCache?: boolean;
+}
+
+const delay = (ms: number) => new Promise<void>(resolve => setTimeout(resolve, ms));
+
+async function fetchPcsWithRetry(
+  fetchImpl: typeof fetch,
+  url: string,
+  reqInit: () => RequestInit,
+  retryDelayMs: number,
+): Promise<Response> {
+  try {
+    const res = await fetchImpl(url, reqInit());
+    if (res.status >= 500 && res.status <= 599) {
+      await res.body?.cancel();
+      if (retryDelayMs > 0) await delay(retryDelayMs);
+      return await fetchImpl(url, reqInit());
+    }
+    return res;
+  } catch (err) {
+    if (err instanceof ConfidentialSecurityError) throw err;
+    if (retryDelayMs > 0) await delay(retryDelayMs);
+    return await fetchImpl(url, reqInit());
+  }
 }
 
 const collateralCache = new Map<string, { expiresAtMs: number; bundle: TdxQuoteCollateralBundle }>();
@@ -242,6 +267,7 @@ export async function fetchIntelPcsCollateralForQuote(
 
   const fetchImpl = options.fetch ?? fetch;
   const timeoutMs = options.timeoutMs ?? DEFAULT_FETCH_TIMEOUT_MS;
+  const retryDelayMs = options.retryDelayMs ?? DEFAULT_RETRY_DELAY_MS;
   const reqInit = (): RequestInit => ({
     method: 'GET',
     redirect: 'manual',
@@ -250,10 +276,15 @@ export async function fetchIntelPcsCollateralForQuote(
   });
 
   const [tcbRes, qeRes, pckCrlRes, rootCrlRes] = await Promise.all([
-    fetchImpl(`${INTEL_PCS_TCB_URL}?fmspc=${encodeURIComponent(info.fmspc)}`, reqInit()),
-    fetchImpl(INTEL_PCS_QE_IDENTITY_URL, reqInit()),
-    fetchImpl(`${INTEL_PCS_PCK_CRL_URL}?ca=${encodeURIComponent(info.ca)}&encoding=der`, reqInit()),
-    fetchImpl(info.rootCaCrlUrl, reqInit()),
+    fetchPcsWithRetry(fetchImpl, `${INTEL_PCS_TCB_URL}?fmspc=${encodeURIComponent(info.fmspc)}`, reqInit, retryDelayMs),
+    fetchPcsWithRetry(fetchImpl, INTEL_PCS_QE_IDENTITY_URL, reqInit, retryDelayMs),
+    fetchPcsWithRetry(
+      fetchImpl,
+      `${INTEL_PCS_PCK_CRL_URL}?ca=${encodeURIComponent(info.ca)}&encoding=der`,
+      reqInit,
+      retryDelayMs,
+    ),
+    fetchPcsWithRetry(fetchImpl, info.rootCaCrlUrl, reqInit, retryDelayMs),
   ]);
 
   const [tcbBytes, qeBytes, pckCrlBytes, rootCrlBytes] = await Promise.all([
