@@ -109,8 +109,22 @@ export async function loadSignedReleaseManifest(options: {
   );
 }
 
+/** Builds exact `TinfoilEhbpTransport.create` base options (no trailing `/v1` — SDK appends `/v1/*`). */
+export function buildTinfoilTransportOptions(input: {
+  proxyBaseUrl: string;
+  workerProxyToken: string;
+  sessionId: string;
+}) {
+  return {
+    proxyURL: input.proxyBaseUrl.replace(/\/+$/, '').replace(/\/v1$/i, ''),
+    workerProxyToken: input.workerProxyToken,
+    sessionId: input.sessionId,
+    models: DEFAULT_TINFOIL_MODELS,
+  };
+}
+
 /** Lazily initializes `TinfoilEhbpProvider` and all modality adapters once `relay_ready` supplies proxy credentials. */
-class LazyTinfoilSuite {
+export class LazyTinfoilSuite {
   private token?: string;
   private proxyBaseUrl?: string;
   private initPromise?: Promise<{
@@ -123,6 +137,8 @@ class LazyTinfoilSuite {
     tts: TinfoilEhbpSpeechSynthesizer;
     images: TinfoilEhbpImageGenerator;
   }>;
+
+  constructor(private readonly sessionId: string) {}
 
   setRelayGrant(workerProxyToken: string, proxyBaseUrl: string): void {
     this.token = workerProxyToken;
@@ -138,12 +154,15 @@ class LazyTinfoilSuite {
       );
     }
     if (!this.initPromise) {
-      const proxyURL = `${this.proxyBaseUrl.replace(/\/+$/, '')}/v1`;
+      const baseOpts = buildTinfoilTransportOptions({
+        proxyBaseUrl: this.proxyBaseUrl,
+        workerProxyToken: this.token,
+        sessionId: this.sessionId,
+      });
       const token = this.token;
       this.initPromise = TinfoilEhbpTransport.create({
-        proxyURL,
+        ...baseOpts,
         workerProxyToken: () => this.token ?? token,
-        models: DEFAULT_TINFOIL_MODELS,
       }).then(transport => {
         const safety = new TinfoilEhbpSafetyClassifier({ transport });
         return {
@@ -242,8 +261,13 @@ export async function runConfidentialWorkerMain(): Promise<void> {
   const quoteProvider = {
     isHardwareBacked: true,
     async getQuote(reportData64: Uint8Array) {
-      // Read raw quote first from configfs-tsm, then fetch matching live Intel PCS v4 collateral.
+      // Read raw quote first from configfs-tsm (and readable /run/briand-ccel.* copies if staged by root),
+      // then fetch matching live Intel PCS v4 collateral.
+      const ccelDataPath = existsSync('/run/briand-ccel.data') ? '/run/briand-ccel.data' : undefined;
+      const ccelTablePath = existsSync('/run/briand-ccel.table') ? '/run/briand-ccel.table' : undefined;
       const rawProvider = new ConfigfsTsmQuoteProvider({
+        ...(ccelDataPath ? { ccelDataPath } : {}),
+        ...(ccelTablePath ? { ccelTablePath } : {}),
         loadCollateral: async () => ({
           pckCrlIssuerChain: '',
           rootCaCrl: '',
@@ -289,7 +313,7 @@ export async function runConfidentialWorkerMain(): Promise<void> {
     return;
   }
 
-  const tinfoil = new LazyTinfoilSuite();
+  const tinfoil = new LazyTinfoilSuite(meta.sessionId);
   const sessionPool = new DelegatedDwnSessionPool({
     production: true,
   });

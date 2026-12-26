@@ -27,7 +27,9 @@ export interface ConfidentialRelayClientOptions {
   /** Outbound WSS URL for `ConfidentialSessionDO` — MUST carry only opaque `sessionId`, never `ownerDid` or `PK_B`. */
   relayUrl: string;
   sessionId: string;
-  /** Optional outbound HTTP upgrade headers (e.g. `x-briand-instance-id` for Bun/Node `ws`). */
+  /** Optional WebSocket subprotocols (WHATWG-compatible auth e.g. `briand-worker-v1, briand-instance.<id>`). */
+  protocols?: string[];
+  /** Optional outbound HTTP upgrade headers fallback when `protocols` is omitted. */
   headers?: Record<string, string>;
   /** Optional custom WS constructor (for unit/fault tests). */
   webSocketCtor?: WebSocketConstructor;
@@ -160,9 +162,11 @@ export class ConfidentialRelayClient {
     if (this.ws && this.ws.readyState === WS_OPEN) return;
     this.armDisconnectWatchdog();
 
-    const ws = this.options.headers
-      ? new this.wsCtor(this.url.href, { headers: this.options.headers })
-      : new this.wsCtor(this.url.href);
+    const ws = this.options.protocols?.length
+      ? new this.wsCtor(this.url.href, this.options.protocols)
+      : this.options.headers
+        ? new this.wsCtor(this.url.href, { headers: this.options.headers })
+        : new this.wsCtor(this.url.href);
     this.ws = ws;
 
     ws.addEventListener('open', () => {
@@ -180,7 +184,7 @@ export class ConfidentialRelayClient {
     ws.addEventListener('message', event => {
       if (this.closed || this.ws !== ws) return;
       const raw = (event as { data?: unknown })?.data;
-      if (typeof raw !== 'string' || raw.length > 256 * 1024) {
+      if (typeof raw !== 'string' || raw.length > 1024 * 1024) {
         this.options.onRejectedMessage?.('invalid_frame_type_or_size');
         return;
       }
