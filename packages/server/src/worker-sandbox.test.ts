@@ -3,9 +3,19 @@ import { mkdtemp, rm } from 'node:fs/promises';
 import { tmpdir } from 'node:os';
 import { join } from 'node:path';
 import { describe, it } from 'node:test';
-import { executeSandboxedCommand, WorkerSandboxSecurityError } from './worker-sandbox.js';
+import {
+  ALWAYS_BLOCKED_SYSCALLS,
+  WorkerSandboxSecurityError,
+  assertWorkDirIsolated,
+  buildSeccompBpfPolicy,
+  checkUserNamespacesDisabled,
+  executeHardenedSandbox,
+  executeSandboxedCommand,
+  verifyToolAllowed,
+  type HardenedSandboxLaunchPlan,
+} from './worker-sandbox.js';
 
-describe('Worker sandbox (used for personal-app builds and code execution)', () => {
+describe('Worker sandbox (legacy process-sandbox compatibility)', () => {
   it('runs commands in an isolated workDir with a sanitized environment and bounded output', async () => {
     const tempBase = await mkdtemp(join(tmpdir(), 'enbox-sandbox-'));
     const prevSecret = process.env.SANDBOX_SECRET_SENTINEL;
@@ -55,6 +65,159 @@ describe('Worker sandbox (used for personal-app builds and code execution)', () 
         () => executeSandboxedCommand(workDir, [process.execPath, '-e', '1'], { signal: ac.signal }),
         (err: unknown) => err instanceof WorkerSandboxSecurityError && err.code === 'SANDBOX_ABORTED',
       );
+    } finally {
+      await rm(tempBase, { recursive: true, force: true });
+    }
+  });
+});
+
+describe('Step 3 hardened in-VM sandbox (namespaces+seccomp & gVisor runsc systrap)', () => {
+  it('verifies user.max_user_namespaces=0, tool profile allowlists, and workDir isolation', async () => {
+    assert.equal(
+      checkUserNamespacesDisabled(() => '0\n'),
+      true,
+    );
+    assert.equal(
+      checkUserNamespacesDisabled(() => '31337\n'),
+      false,
+    );
+    assert.equal(
+      checkUserNamespacesDisabled(() => {
+        throw new Error('missing');
+      }),
+      false,
+    );
+
+    verifyToolAllowed('run_code', 'node');
+    verifyToolAllowed('build_mjs', '/usr/bin/node');
+    verifyToolAllowed('pdftoppm', '/usr/bin/pdftoppm');
+    verifyToolAllowed('ffmpeg', '/usr/bin/ffmpeg');
+    verifyToolAllowed('sharp', 'node');
+    assert.throws(() => verifyToolAllowed('pdftoppm', '/bin/sh'), { code: 'SHELL_FORBIDDEN' });
+    assert.throws(() => verifyToolAllowed('pdftoppm', 'ffmpeg'), { code: 'TOOL_PROFILE_DENIED' });
+
+    const tempBase = await mkdtemp(join(tmpdir(), 'enbox-sbx-iso-'));
+    try {
+      const keyDir = join(tempBase, 'worker-keys');
+      const workDir = join(tempBase, 'work');
+      assertWorkDirIsolated(workDir, [keyDir]);
+      assert.throws(() => assertWorkDirIsolated(keyDir, [keyDir]), { code: 'WORKDIR_NOT_ISOLATED' });
+      assert.throws(() => assertWorkDirIsolated(join(keyDir, 'sub'), [keyDir]), { code: 'WORKDIR_NOT_ISOLATED' });
+      assert.throws(() => assertWorkDirIsolated('/sys/kernel/config/tsm/report'), { code: 'WORKDIR_NOT_ISOLATED' });
+    } finally {
+      await rm(tempBase, { recursive: true, force: true });
+    }
+  });
+
+  it('builds default-deny seccomp-bpf policies blocking key-inspection, namespace, and network syscalls', () => {
+    for (const profile of ['run_code', 'build_mjs', 'pdftoppm', 'ffmpeg', 'sharp'] as const) {
+      const policy = buildSeccompBpfPolicy(profile);
+      assert.equal(policy.defaultAction, 'SCMP_ACT_ERRNO');
+      assert.equal(policy.blockNetworkSockets, true);
+      assert.equal(policy.noNewPrivs, true);
+      for (const denied of [
+        'ptrace',
+        'process_vm_readv',
+        'memfd_secret',
+        'keyctl',
+        'unshare',
+        'mount',
+        'socket',
+        'bpf',
+      ]) {
+        assert.ok(ALWAYS_BLOCKED_SYSCALLS.includes(denied));
+        assert.equal(policy.allowedSyscalls.includes(denied), false, `${profile} must block ${denied}`);
+      }
+    }
+  });
+
+  it('refuses downgrade when user namespaces are enabled or strong backend is unavailable', async () => {
+    const tempBase = await mkdtemp(join(tmpdir(), 'enbox-sbx-refuse-'));
+    try {
+      const workDir = join(tempBase, 'work');
+      await assert.rejects(
+        () =>
+          executeHardenedSandbox(workDir, [process.execPath, '-e', '1'], {
+            profile: 'run_code',
+            readSysctl: () => '1024\n',
+            binaryExists: () => true,
+          }),
+        { code: 'USER_NAMESPACES_ENABLED' },
+      );
+      await assert.rejects(
+        () =>
+          executeHardenedSandbox(workDir, [process.execPath, '-e', '1'], {
+            profile: 'run_code',
+            backend: 'process-sandbox',
+            requireStrongIsolation: true,
+            readSysctl: () => '0\n',
+          }),
+        { code: 'SANDBOX_ISOLATION_UNAVAILABLE' },
+      );
+      await assert.rejects(
+        () =>
+          executeHardenedSandbox(workDir, [process.execPath, '-e', '1'], {
+            profile: 'build_mjs',
+            requireStrongIsolation: true,
+            readSysctl: () => '0\n',
+            binaryExists: () => false,
+          }),
+        { code: 'SANDBOX_ISOLATION_UNAVAILABLE' },
+      );
+    } finally {
+      await rm(tempBase, { recursive: true, force: true });
+    }
+  });
+
+  it('produces hardened gVisor runsc systrap OCI plans and ns-seccomp plans with UID drop and masked paths', async () => {
+    const tempBase = await mkdtemp(join(tmpdir(), 'enbox-sbx-plan-'));
+    const keyDir = join(tempBase, 'ram-keys');
+    const stagingDir = join(tempBase, 'staging');
+    const workDir = join(tempBase, 'work');
+    try {
+      let capturedRunsc: HardenedSandboxLaunchPlan | undefined;
+      const runscRes = await executeHardenedSandbox(workDir, [process.execPath, '-e', 'console.log("ok")'], {
+        profile: 'sharp',
+        backend: 'gvisor-runsc',
+        forbiddenPaths: [keyDir],
+        stagingDir: join(stagingDir, 'gvisor'),
+        readSysctl: () => '0\n',
+        binaryExists: p => p === '/usr/bin/runsc',
+        launcher: plan => {
+          capturedRunsc = plan;
+          return { executable: process.execPath, args: ['-e', 'console.log("mock-runsc")'], env: plan.env };
+        },
+      });
+      assert.equal(runscRes.isolationMode, 'gvisor-runsc');
+      assert.ok(capturedRunsc);
+      assert.ok(capturedRunsc!.args.includes('--platform=systrap'));
+      assert.ok(capturedRunsc!.args.includes('--network=none'));
+      assert.ok(capturedRunsc!.maskedPaths.includes(keyDir));
+      assert.equal((capturedRunsc!.ociConfig as { root: { readonly: boolean } }).root.readonly, true);
+      assert.equal(
+        (capturedRunsc!.ociConfig as { process: { noNewPrivileges: boolean } }).process.noNewPrivileges,
+        true,
+      );
+
+      let capturedNs: HardenedSandboxLaunchPlan | undefined;
+      const nsRes = await executeHardenedSandbox(workDir, [process.execPath, '-e', 'console.log("ok")'], {
+        profile: 'run_code',
+        backend: 'ns-seccomp',
+        forbiddenPaths: [keyDir],
+        stagingDir: join(stagingDir, 'ns'),
+        readSysctl: () => '0\n',
+        binaryExists: p => p === '/usr/bin/unshare',
+        launcher: plan => {
+          capturedNs = plan;
+          return { executable: process.execPath, args: ['-e', 'console.log("mock-ns")'], env: plan.env };
+        },
+      });
+      assert.equal(nsRes.isolationMode, 'ns-seccomp');
+      assert.ok(capturedNs);
+      assert.ok(capturedNs!.args.includes('--net'));
+      assert.ok(capturedNs!.args.includes('--no-new-privs'));
+      assert.ok(capturedNs!.args.includes('--reuid=65534'));
+      assert.ok(capturedNs!.args.includes('--bounding-set=-all'));
     } finally {
       await rm(tempBase, { recursive: true, force: true });
     }

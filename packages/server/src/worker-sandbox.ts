@@ -1,7 +1,8 @@
 import { spawn, type ChildProcess } from 'node:child_process';
-import { mkdir } from 'node:fs/promises';
+import { existsSync, readFileSync, realpathSync } from 'node:fs';
+import { mkdir, writeFile } from 'node:fs/promises';
 import { tmpdir } from 'node:os';
-import { dirname, resolve } from 'node:path';
+import { basename, dirname, join, resolve } from 'node:path';
 
 export class WorkerSandboxSecurityError extends Error {
   constructor(
@@ -13,6 +14,10 @@ export class WorkerSandboxSecurityError extends Error {
   }
 }
 
+export type SandboxIsolationMode = 'process-sandbox' | 'ns-seccomp' | 'gvisor-runsc';
+export type SandboxBackendPreference = 'auto' | SandboxIsolationMode;
+export type SandboxToolProfile = 'run_code' | 'build_mjs' | 'pdftoppm' | 'ffmpeg' | 'sharp' | 'generic';
+
 export interface SandboxExecutionResult {
   command: string[];
   cwd: string;
@@ -20,12 +25,8 @@ export interface SandboxExecutionResult {
   stdout: string;
   stderr: string;
   durationMs: number;
-  isolationMode: 'process-sandbox';
-}
-
-function clampOutput(buffer: Buffer, maxBytes: number): string {
-  if (buffer.byteLength <= maxBytes) return buffer.toString('utf8');
-  return buffer.subarray(0, maxBytes).toString('utf8') + '\n...[truncated]';
+  isolationMode: SandboxIsolationMode;
+  profile?: SandboxToolProfile;
 }
 
 export interface SandboxExecutionOptions {
@@ -35,6 +36,229 @@ export interface SandboxExecutionOptions {
   stdin?: string | Buffer;
   activeChildrenSink?: Set<ChildProcess>;
   signal?: AbortSignal;
+}
+
+export interface SeccompBpfPolicy {
+  defaultAction: 'SCMP_ACT_ERRNO';
+  defaultErrnoRet: 1; // EPERM
+  architectures: ['SCMP_ARCH_X86_64', 'SCMP_ARCH_AARCH64'];
+  profile: SandboxToolProfile;
+  allowedSyscalls: string[];
+  explicitlyBlockedSyscalls: string[];
+  blockNetworkSockets: true;
+  noNewPrivs: true;
+}
+
+export interface HardenedSandboxOptions extends SandboxExecutionOptions {
+  profile: SandboxToolProfile;
+  backend?: SandboxBackendPreference;
+  /** When `true` (confidential TDX guest), refuses downgrade to `process-sandbox`. */
+  requireStrongIsolation?: boolean;
+  /** Paths belonging to the worker process (keys, SQLite, configfs-tsm) that the sandbox must NEVER reach. */
+  forbiddenPaths?: readonly string[];
+  /** Custom uid/gid drop inside the namespace/OCI sandbox (default `nobody`: 65534:65534). */
+  uid?: number;
+  gid?: number;
+  /** Resource limits applied inside the supervisor/OCI config. */
+  memoryLimitMb?: number;
+  maxPids?: number;
+  maxOpenFiles?: number;
+  maxFileSizeMb?: number;
+  /** Injectable sysctl reader for testing `user.max_user_namespaces=0`. */
+  readSysctl?: (path: string) => string;
+  /** Injectable binary availability probe (defaults to `existsSync`). */
+  binaryExists?: (path: string) => boolean;
+  /** Optional custom launcher for deterministic unit tests verifying exact backend args & isolation. */
+  launcher?: (plan: HardenedSandboxLaunchPlan) => {
+    executable: string;
+    args: string[];
+    env: NodeJS.ProcessEnv;
+  };
+  /** Optional path to supervisor `runsc` binary (default `/usr/bin/runsc`). */
+  runscPath?: string;
+  /** Optional path to supervisor `unshare` helper binary (default `/usr/bin/unshare`). */
+  unsharePath?: string;
+  /** Optional directory where OCI bundle / seccomp JSON is staged (outside `workDir` secrets). */
+  stagingDir?: string;
+}
+
+export interface HardenedSandboxLaunchPlan {
+  backend: Exclude<SandboxIsolationMode, 'process-sandbox'>;
+  profile: SandboxToolProfile;
+  workDir: string;
+  executable: string;
+  args: string[];
+  env: NodeJS.ProcessEnv;
+  seccompPolicy: SeccompBpfPolicy;
+  ociConfig?: Record<string, unknown>;
+  userNamespacesDisabled: boolean;
+  maskedPaths: string[];
+  uid: number;
+  gid: number;
+}
+
+/** Syscalls always denied so compromised media/code parsers can never inspect RAM keys or escape namespaces. */
+export const ALWAYS_BLOCKED_SYSCALLS: readonly string[] = [
+  'ptrace',
+  'process_vm_readv',
+  'process_vm_writev',
+  'userfaultfd',
+  'memfd_secret',
+  'keyctl',
+  'add_key',
+  'request_key',
+  'bpf',
+  'perf_event_open',
+  'kexec_load',
+  'kexec_file_load',
+  'init_module',
+  'finit_module',
+  'delete_module',
+  'mount',
+  'umount2',
+  'pivot_root',
+  'unshare',
+  'setns',
+  'chroot',
+  'open_by_handle_at',
+  'name_to_handle_at',
+  'io_uring_setup',
+  'io_uring_enter',
+  'io_uring_register',
+  'socket',
+  'connect',
+  'bind',
+  'listen',
+  'accept',
+  'accept4',
+  'sendto',
+  'recvfrom',
+  'reboot',
+  'swapon',
+  'swapoff',
+  'settimeofday',
+  'clock_settime',
+];
+
+const BASE_SAFE_SYSCALLS: readonly string[] = [
+  'read',
+  'write',
+  'openat',
+  'close',
+  'stat',
+  'fstat',
+  'lstat',
+  'newfstatat',
+  'lseek',
+  'mmap',
+  'mprotect',
+  'munmap',
+  'brk',
+  'rt_sigaction',
+  'rt_sigprocmask',
+  'rt_sigreturn',
+  'sigaltstack',
+  'ioctl',
+  'pread64',
+  'pwrite64',
+  'readv',
+  'writev',
+  'access',
+  'faccessat',
+  'faccessat2',
+  'pipe',
+  'pipe2',
+  'dup',
+  'dup2',
+  'dup3',
+  'fcntl',
+  'flock',
+  'fsync',
+  'fdatasync',
+  'truncate',
+  'ftruncate',
+  'getdents64',
+  'getcwd',
+  'chdir',
+  'rename',
+  'renameat',
+  'renameat2',
+  'mkdir',
+  'mkdirat',
+  'rmdir',
+  'unlink',
+  'unlinkat',
+  'readlink',
+  'readlinkat',
+  'getuid',
+  'geteuid',
+  'getgid',
+  'getegid',
+  'getpid',
+  'getppid',
+  'gettid',
+  'futex',
+  'set_tid_address',
+  'set_robust_list',
+  'get_robust_list',
+  'rseq',
+  'prlimit64',
+  'getrandom',
+  'clock_gettime',
+  'clock_getres',
+  'nanosleep',
+  'clock_nanosleep',
+  'epoll_create1',
+  'epoll_ctl',
+  'epoll_wait',
+  'epoll_pwait',
+  'poll',
+  'ppoll',
+  'select',
+  'pselect6',
+  'eventfd2',
+  'arch_prctl',
+  'madvise',
+  'mremap',
+  'sched_yield',
+  'sched_getaffinity',
+  'exit',
+  'exit_group',
+  'wait4',
+  'execve',
+];
+
+const PROFILE_EXTRA_SYSCALLS: Record<SandboxToolProfile, readonly string[]> = {
+  run_code: ['clone3', 'tkill', 'tgkill', 'prctl'],
+  build_mjs: ['clone3', 'tkill', 'tgkill', 'prctl', 'symlinkat'],
+  pdftoppm: ['clone3', 'tkill', 'tgkill'],
+  ffmpeg: ['clone3', 'tkill', 'tgkill', 'futex_waitv'],
+  sharp: ['clone3', 'tkill', 'tgkill'],
+  generic: [],
+};
+
+const PROFILE_ALLOWED_BINARIES: Record<SandboxToolProfile, readonly string[]> = {
+  run_code: ['node', 'bun'],
+  build_mjs: ['node', 'bun'],
+  pdftoppm: ['pdftoppm'],
+  ffmpeg: ['ffmpeg', 'ffprobe'],
+  sharp: ['node', 'bun'],
+  generic: ['node', 'bun', 'pdftoppm', 'ffmpeg', 'ffprobe'],
+};
+
+export const DEFAULT_FORBIDDEN_SANDBOX_PATHS: readonly string[] = [
+  '/sys/kernel/config/tsm',
+  '/sys/firmware/acpi/tables',
+  '/proc/kcore',
+  '/proc/kallsyms',
+  '/proc/sys',
+  '/dev/mem',
+  '/dev/kmem',
+];
+
+function clampOutput(buffer: Buffer, maxBytes: number): string {
+  if (buffer.byteLength <= maxBytes) return buffer.toString('utf8');
+  return buffer.subarray(0, maxBytes).toString('utf8') + '\n...[truncated]';
 }
 
 export function killProcessTree(child: ChildProcess): void {
@@ -52,31 +276,239 @@ export function killProcessTree(child: ChildProcess): void {
   }
 }
 
-/** Executes a command inside an isolated workspace directory.
- * Enforces sanitized environment (zero secrets), working directory isolation,
- * bounded stdout/stderr, process-group cleanup, and wall-clock timeout. */
-export async function executeSandboxedCommand(
-  workDir: string,
-  command: readonly string[],
-  options: SandboxExecutionOptions = {},
-): Promise<SandboxExecutionResult> {
-  if (!command.length || command.some(arg => typeof arg !== 'string' || !arg.length || arg.includes('\u0000'))) {
-    throw new WorkerSandboxSecurityError('Provide a non-empty command array.', 'INVALID_COMMAND', 400);
+/** Verifies kernel `user.max_user_namespaces=0` so unprivileged sandboxes cannot spawn user namespaces. */
+export function checkUserNamespacesDisabled(
+  readSysctl: (path: string) => string = path => readFileSync(path, 'utf8'),
+): boolean {
+  try {
+    const val = readSysctl('/proc/sys/user/max_user_namespaces').trim();
+    return val === '0';
+  } catch {
+    return false;
   }
-  const resolvedWorkDir = resolve(workDir);
-  await mkdir(resolvedWorkDir, { recursive: true, mode: 0o700 });
+}
 
-  const timeoutMs = Math.max(100, Math.min(60_000, options.timeoutMs ?? 10_000));
-  const maxOutputBytes = options.maxOutputBytes ?? 32_768;
-  const started = Date.now();
-  const executable = command[0];
-  const args = command.slice(1);
+/** Builds an auditable default-deny `seccomp-bpf` policy tailored to each isolated tool profile. */
+export function buildSeccompBpfPolicy(profile: SandboxToolProfile): SeccompBpfPolicy {
+  const blocked = new Set(ALWAYS_BLOCKED_SYSCALLS);
+  const allowed = [...new Set([...BASE_SAFE_SYSCALLS, ...PROFILE_EXTRA_SYSCALLS[profile]])].filter(
+    name => !blocked.has(name),
+  );
+  return {
+    defaultAction: 'SCMP_ACT_ERRNO',
+    defaultErrnoRet: 1,
+    architectures: ['SCMP_ARCH_X86_64', 'SCMP_ARCH_AARCH64'],
+    profile,
+    allowedSyscalls: allowed.sort(),
+    explicitlyBlockedSyscalls: [...ALWAYS_BLOCKED_SYSCALLS],
+    blockNetworkSockets: true,
+    noNewPrivs: true,
+  };
+}
 
-  const env: NodeJS.ProcessEnv = {
-    HOME: resolvedWorkDir,
+/** Verifies executable matches the declared sandbox tool profile (no shells, no arbitrary binaries). */
+export function verifyToolAllowed(profile: SandboxToolProfile, executable: string): void {
+  if (!executable || typeof executable !== 'string' || executable.includes('\u0000')) {
+    throw new WorkerSandboxSecurityError('Invalid sandbox executable.', 'INVALID_COMMAND', 400);
+  }
+  const name = basename(executable);
+  if (name === 'sh' || name === 'bash' || name === 'dash' || name === 'zsh') {
+    throw new WorkerSandboxSecurityError(
+      'Shell interpreters are forbidden in hardened sandboxes.',
+      'SHELL_FORBIDDEN',
+      403,
+    );
+  }
+  const allowed = PROFILE_ALLOWED_BINARIES[profile];
+  if (!allowed.includes(name)) {
+    throw new WorkerSandboxSecurityError(
+      `Executable "${name}" is not permitted under sandbox profile "${profile}".`,
+      'TOOL_PROFILE_DENIED',
+      403,
+    );
+  }
+}
+
+/** Ensures `workDir` does not overlap with worker keys, SQLite state, or TSM kernel paths. */
+export function assertWorkDirIsolated(workDir: string, forbiddenPaths: readonly string[] = []): void {
+  const resolved = (() => {
+    try {
+      return realpathSync(workDir);
+    } catch {
+      return resolve(workDir);
+    }
+  })();
+  const allForbidden = [...DEFAULT_FORBIDDEN_SANDBOX_PATHS, ...forbiddenPaths];
+  for (const raw of allForbidden) {
+    if (!raw) continue;
+    const forbidden = (() => {
+      try {
+        return realpathSync(raw);
+      } catch {
+        return resolve(raw);
+      }
+    })();
+    if (
+      resolved === forbidden ||
+      resolved.startsWith(forbidden === '/' ? '/' : `${forbidden}/`) ||
+      forbidden.startsWith(resolved === '/' ? '/' : `${resolved}/`)
+    ) {
+      throw new WorkerSandboxSecurityError(
+        'Sandbox workDir overlaps with a protected worker or kernel path.',
+        'WORKDIR_NOT_ISOLATED',
+        403,
+      );
+    }
+  }
+}
+
+/** Builds OCI runtime config for gVisor `runsc` (`--platform=systrap --network=none`). */
+export function buildGvisorOciConfig(input: {
+  workDir: string;
+  command: readonly string[];
+  env: NodeJS.ProcessEnv;
+  seccompPolicy: SeccompBpfPolicy;
+  uid: number;
+  gid: number;
+  memoryLimitMb: number;
+  maxPids: number;
+  maxOpenFiles: number;
+  maxFileSizeMb: number;
+}): Record<string, unknown> {
+  const envList = Object.entries(input.env)
+    .filter(([, value]) => typeof value === 'string')
+    .map(([key, value]) => `${key}=${value}`);
+  return {
+    ociVersion: '1.0.2',
+    process: {
+      terminal: false,
+      user: { uid: input.uid, gid: input.gid },
+      args: [...input.command],
+      env: envList,
+      cwd: '/work',
+      noNewPrivileges: true,
+      capabilities: {
+        bounding: [],
+        effective: [],
+        inheritable: [],
+        permitted: [],
+        ambient: [],
+      },
+      rlimits: [
+        { type: 'RLIMIT_NOFILE', hard: input.maxOpenFiles, soft: input.maxOpenFiles },
+        { type: 'RLIMIT_NPROC', hard: input.maxPids, soft: input.maxPids },
+        { type: 'RLIMIT_FSIZE', hard: input.maxFileSizeMb * 1024 * 1024, soft: input.maxFileSizeMb * 1024 * 1024 },
+      ],
+    },
+    root: {
+      path: 'rootfs',
+      readonly: true,
+    },
+    mounts: [
+      {
+        destination: '/proc',
+        type: 'proc',
+        source: 'proc',
+        options: ['nosuid', 'noexec', 'nodev'],
+      },
+      {
+        destination: '/tmp',
+        type: 'tmpfs',
+        source: 'tmpfs',
+        options: ['nosuid', 'nodev', 'noexec', 'size=128m'],
+      },
+      {
+        destination: '/work',
+        type: 'bind',
+        source: input.workDir,
+        options: ['rbind', 'nosuid', 'nodev'],
+      },
+    ],
+    linux: {
+      namespaces: [{ type: 'pid' }, { type: 'network' }, { type: 'ipc' }, { type: 'uts' }, { type: 'mount' }],
+      resources: {
+        memory: { limit: input.memoryLimitMb * 1024 * 1024 },
+        pids: { limit: input.maxPids },
+      },
+      maskedPaths: [...DEFAULT_FORBIDDEN_SANDBOX_PATHS, '/proc/timer_list', '/proc/sched_debug'],
+      readonlyPaths: ['/proc/bus', '/proc/fs', '/proc/irq', '/proc/sysrq-trigger'],
+      seccomp: {
+        defaultAction: input.seccompPolicy.defaultAction,
+        defaultErrnoRet: input.seccompPolicy.defaultErrnoRet,
+        architectures: input.seccompPolicy.architectures,
+        syscalls: [{ names: input.seccompPolicy.allowedSyscalls, action: 'SCMP_ACT_ALLOW' }],
+      },
+    },
+  };
+}
+
+/** Builds supervisor-created namespace + `setpriv` UID drop + `no_new_privs` command line. */
+export function buildNamespaceCommand(input: {
+  unsharePath: string;
+  command: readonly string[];
+  uid: number;
+  gid: number;
+  seccompPolicyPath: string;
+}): { executable: string; args: string[] } {
+  return {
+    executable: input.unsharePath,
+    args: [
+      '--mount',
+      '--pid',
+      '--ipc',
+      '--uts',
+      '--net',
+      '--cgroup',
+      '--fork',
+      '--mount-proc',
+      '--',
+      '/usr/bin/setpriv',
+      `--reuid=${input.uid}`,
+      `--regid=${input.gid}`,
+      '--clear-groups',
+      '--no-new-privs',
+      '--bounding-set=-all',
+      '--inh-caps=-all',
+      `--seccomp-filter=${input.seccompPolicyPath}`,
+      '--',
+      ...input.command,
+    ],
+  };
+}
+
+export function buildRunscArgs(bundleDir: string, containerId: string): string[] {
+  return [
+    '--platform=systrap',
+    '--network=none',
+    '--ignore-cgroups=false',
+    '--rootless=false',
+    'run',
+    '--bundle',
+    bundleDir,
+    containerId,
+  ];
+}
+
+function buildSanitizedEnv(workDir: string): NodeJS.ProcessEnv {
+  return {
+    HOME: workDir,
     TMPDIR: tmpdir(),
     PATH: `/usr/local/bin:/usr/bin:/bin:${dirname(process.execPath)}`,
   };
+}
+
+function spawnBounded(
+  executable: string,
+  args: readonly string[],
+  workDir: string,
+  env: NodeJS.ProcessEnv,
+  isolationMode: SandboxIsolationMode,
+  options: SandboxExecutionOptions,
+  profile?: SandboxToolProfile,
+): Promise<SandboxExecutionResult> {
+  const timeoutMs = Math.max(100, Math.min(60_000, options.timeoutMs ?? 10_000));
+  const maxOutputBytes = options.maxOutputBytes ?? 32_768;
+  const started = Date.now();
 
   return new Promise<SandboxExecutionResult>((resolvePromise, rejectPromise) => {
     if (options.signal?.aborted) {
@@ -85,8 +517,8 @@ export async function executeSandboxedCommand(
     }
     const hasStdin = options.stdin !== undefined;
     const isPosix = process.platform !== 'win32';
-    const child = spawn(executable, args, {
-      cwd: resolvedWorkDir,
+    const child = spawn(executable, [...args], {
+      cwd: workDir,
       env,
       detached: isPosix,
       stdio: [hasStdin ? 'pipe' : 'ignore', 'pipe', 'pipe'],
@@ -176,14 +608,198 @@ export async function executeSandboxedCommand(
         return;
       }
       resolvePromise({
-        command: [...command],
-        cwd: resolvedWorkDir,
+        command: [executable, ...args],
+        cwd: workDir,
         exitCode: code ?? 1,
         stdout: clampOutput(Buffer.concat(outChunks), maxOutputBytes),
         stderr: clampOutput(Buffer.concat(errChunks), maxOutputBytes),
         durationMs: Math.max(1, Date.now() - started),
-        isolationMode: 'process-sandbox',
+        isolationMode,
+        ...(profile ? { profile } : {}),
       });
     });
   });
+}
+
+/**
+ * Executes a command inside a hardened Step 3 confidential sandbox:
+ * - Enforces `user.max_user_namespaces=0` when strong isolation is required.
+ * - Verifies tool allowlist (blocks shells & unauthorized binaries per profile).
+ * - Verifies `workDir` does not overlap worker RAM keys, SQLite, or TSM configfs.
+ * - Selects gVisor (`runsc --platform=systrap --network=none`) or supervisor-created namespaces
+ *   + default-deny `seccomp-bpf` + `no_new_privs` + UID drop to `nobody`.
+ * - Refuses silent downgrade to `process-sandbox` when `requireStrongIsolation: true`.
+ */
+export async function executeHardenedSandbox(
+  workDir: string,
+  command: readonly string[],
+  options: HardenedSandboxOptions,
+): Promise<SandboxExecutionResult> {
+  if (!command.length || command.some(arg => typeof arg !== 'string' || !arg.length || arg.includes('\u0000'))) {
+    throw new WorkerSandboxSecurityError('Provide a non-empty command array.', 'INVALID_COMMAND', 400);
+  }
+  const resolvedWorkDir = resolve(workDir);
+  await mkdir(resolvedWorkDir, { recursive: true, mode: 0o700 });
+  assertWorkDirIsolated(resolvedWorkDir, options.forbiddenPaths);
+  verifyToolAllowed(options.profile, command[0]);
+
+  const requireStrong = options.requireStrongIsolation ?? true;
+  const userNsDisabled = checkUserNamespacesDisabled(options.readSysctl);
+  if (requireStrong && !userNsDisabled) {
+    throw new WorkerSandboxSecurityError(
+      'user.max_user_namespaces must be 0 inside confidential TDX workers.',
+      'USER_NAMESPACES_ENABLED',
+      403,
+    );
+  }
+
+  const binaryExists = options.binaryExists ?? existsSync;
+  const runscPath = options.runscPath ?? '/usr/bin/runsc';
+  const unsharePath = options.unsharePath ?? '/usr/bin/unshare';
+  const preference = options.backend ?? 'auto';
+
+  let selected: SandboxIsolationMode;
+  if (preference === 'process-sandbox') {
+    if (requireStrong) {
+      throw new WorkerSandboxSecurityError(
+        'Unisolated process-sandbox backend is refused in confidential mode.',
+        'SANDBOX_ISOLATION_UNAVAILABLE',
+        403,
+      );
+    }
+    selected = 'process-sandbox';
+  } else if (preference === 'gvisor-runsc') {
+    if (!binaryExists(runscPath)) {
+      throw new WorkerSandboxSecurityError('gVisor runsc binary not found.', 'SANDBOX_ISOLATION_UNAVAILABLE', 503);
+    }
+    selected = 'gvisor-runsc';
+  } else if (preference === 'ns-seccomp') {
+    if (!binaryExists(unsharePath)) {
+      throw new WorkerSandboxSecurityError(
+        'Supervisor unshare binary not found.',
+        'SANDBOX_ISOLATION_UNAVAILABLE',
+        503,
+      );
+    }
+    selected = 'ns-seccomp';
+  } else {
+    if (binaryExists(runscPath)) selected = 'gvisor-runsc';
+    else if (binaryExists(unsharePath)) selected = 'ns-seccomp';
+    else if (!requireStrong) selected = 'process-sandbox';
+    else {
+      throw new WorkerSandboxSecurityError(
+        'No strong sandbox backend (gVisor runsc or namespaces+seccomp) is available.',
+        'SANDBOX_ISOLATION_UNAVAILABLE',
+        503,
+      );
+    }
+  }
+
+  const env = buildSanitizedEnv(resolvedWorkDir);
+  if (selected === 'process-sandbox') {
+    return spawnBounded(
+      command[0],
+      command.slice(1),
+      resolvedWorkDir,
+      env,
+      'process-sandbox',
+      options,
+      options.profile,
+    );
+  }
+
+  const uid = options.uid ?? 65534;
+  const gid = options.gid ?? 65534;
+  const memoryLimitMb = Math.max(64, options.memoryLimitMb ?? 512);
+  const maxPids = Math.max(8, options.maxPids ?? 64);
+  const maxOpenFiles = Math.max(32, options.maxOpenFiles ?? 256);
+  const maxFileSizeMb = Math.max(4, options.maxFileSizeMb ?? 64);
+  const seccompPolicy = buildSeccompBpfPolicy(options.profile);
+  const stagingDir = resolve(
+    options.stagingDir ?? join(tmpdir(), `briand-sbx-${Date.now()}-${Math.random().toString(36).slice(2, 8)}`),
+  );
+  await mkdir(stagingDir, { recursive: true, mode: 0o700 });
+
+  let execFile: string;
+  let execArgs: string[];
+  let ociConfig: Record<string, unknown> | undefined;
+
+  if (selected === 'gvisor-runsc') {
+    ociConfig = buildGvisorOciConfig({
+      workDir: resolvedWorkDir,
+      command,
+      env,
+      seccompPolicy,
+      uid,
+      gid,
+      memoryLimitMb,
+      maxPids,
+      maxOpenFiles,
+      maxFileSizeMb,
+    });
+    await writeFile(join(stagingDir, 'config.json'), JSON.stringify(ociConfig, null, 2), { mode: 0o600 });
+    execFile = runscPath;
+    execArgs = buildRunscArgs(stagingDir, `sbx-${options.profile}-${Date.now()}`);
+  } else {
+    const policyPath = join(stagingDir, 'seccomp.json');
+    await writeFile(policyPath, JSON.stringify(seccompPolicy, null, 2), { mode: 0o600 });
+    const built = buildNamespaceCommand({
+      unsharePath,
+      command,
+      uid,
+      gid,
+      seccompPolicyPath: policyPath,
+    });
+    execFile = built.executable;
+    execArgs = built.args;
+  }
+
+  const plan: HardenedSandboxLaunchPlan = {
+    backend: selected,
+    profile: options.profile,
+    workDir: resolvedWorkDir,
+    executable: execFile,
+    args: execArgs,
+    env,
+    seccompPolicy,
+    ...(ociConfig ? { ociConfig } : {}),
+    userNamespacesDisabled: userNsDisabled,
+    maskedPaths: [...DEFAULT_FORBIDDEN_SANDBOX_PATHS, ...(options.forbiddenPaths ?? [])],
+    uid,
+    gid,
+  };
+
+  if (options.launcher) {
+    const overridden = options.launcher(plan);
+    return spawnBounded(
+      overridden.executable,
+      overridden.args,
+      resolvedWorkDir,
+      overridden.env,
+      selected,
+      options,
+      options.profile,
+    );
+  }
+  return spawnBounded(execFile, execArgs, resolvedWorkDir, env, selected, options, options.profile);
+}
+
+/**
+ * Executes a command inside an isolated workspace directory.
+ * Enforces sanitized environment (zero secrets), working directory isolation,
+ * bounded stdout/stderr, process-group cleanup, and wall-clock timeout.
+ * Retained for compatibility with existing non-TDX callers (`code-sandbox.ts`, `microapp-artifacts.ts`).
+ */
+export async function executeSandboxedCommand(
+  workDir: string,
+  command: readonly string[],
+  options: SandboxExecutionOptions = {},
+): Promise<SandboxExecutionResult> {
+  if (!command.length || command.some(arg => typeof arg !== 'string' || !arg.length || arg.includes('\u0000'))) {
+    throw new WorkerSandboxSecurityError('Provide a non-empty command array.', 'INVALID_COMMAND', 400);
+  }
+  const resolvedWorkDir = resolve(workDir);
+  await mkdir(resolvedWorkDir, { recursive: true, mode: 0o700 });
+  const env = buildSanitizedEnv(resolvedWorkDir);
+  return spawnBounded(command[0], command.slice(1), resolvedWorkDir, env, 'process-sandbox', options);
 }
