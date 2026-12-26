@@ -115,6 +115,19 @@ export interface ConfidentialWorkerRuntimeOptions {
   gcpPzid?: { projectId?: string; projectNumber?: string; zone: string; instanceId: string };
   /** Pinned Tinfoil EHBP inference adapter — zero OpenRouter fallback. */
   inference: ConfidentialInferenceAdapter;
+  /** Optional direct `InferenceProvider` override (used by `confidential-worker-main.ts` for lazy `TinfoilEhbpProvider`). */
+  inferenceProvider?: InferenceProvider;
+  /** Optional `relay_ready` callback supplying `{ workerProxyToken, proxyBaseUrl, maxSpendMicroUsd, leaseExpiresAtMs }`. */
+  onRelayReady?: (ready: {
+    workerProxyToken: string;
+    proxyBaseUrl: string;
+    maxSpendMicroUsd: number;
+    leaseExpiresAtMs: number;
+  }) => void;
+  /** Optional encrypted `rpc.request` dispatcher (mounts real `createBackgroundRouter` on loopback in guest main). */
+  onEncryptedRpc?: (req: EncryptedRpcRequest) => Promise<EncryptedRpcResponse>;
+  /** Optional module list returned inside `session.ready` when browser seals credentials. */
+  getAuthorizedModules?: () => readonly string[] | Promise<readonly string[]>;
   /** Optional `AccountQueueDO` HTTP client (created dynamically from `relay_ready.proxyBaseUrl` if omitted). */
   queueClient?: ConfidentialQueueClient;
   /** Optional custom `fetch` used by the default `AccountQueueDO` HTTP client. */
@@ -168,6 +181,23 @@ export interface ConfidentialWorkerRuntimeOptions {
   onAudit?: (event: AuditEvent) => void;
   /** Optional job runner poll interval (ms). */
   pollMs?: number;
+}
+
+export interface EncryptedRpcRequest {
+  requestId: string;
+  method: string;
+  path: string;
+  headers?: Record<string, string>;
+  body?: unknown;
+  bodyEncoding?: 'json' | 'text' | 'base64';
+}
+
+export interface EncryptedRpcResponse {
+  requestId: string;
+  status: number;
+  headers?: Record<string, string>;
+  body?: unknown;
+  bodyBase64?: string;
 }
 
 interface ActiveDeviceSession {
@@ -454,6 +484,7 @@ export class ConfidentialWorkerRuntime {
     this.relayClient = new ConfidentialRelayClient({
       relayUrl: this.options.relayUrl,
       sessionId: this.sessionId,
+      headers: { 'x-briand-instance-id': this.instanceId },
       webSocketCtor: this.options.webSocketCtor,
       maxDisconnectMs: this.options.maxRelayDisconnectMs ?? DEFAULT_MAX_RELAY_DISCONNECT_MS,
       onOpen: () => {
@@ -502,6 +533,16 @@ export class ConfidentialWorkerRuntime {
 
   getReconcileHistory(): readonly CheckpointReconcileOutcome[] {
     return [...this.reconcileHistory];
+  }
+
+  /** Pushes a change-feed notification encrypted to every verified connected browser device. */
+  async emitEncryptedEvent(topic: string, detail?: unknown): Promise<void> {
+    const targets = [...this.devices.values()].filter(dev => dev.verifiedOwner && !dev.zeroized);
+    await Promise.all(
+      targets.map(dev =>
+        this.sendToDevice(dev, 'event', { topic, ...(detail !== undefined ? { detail } : {}) }).catch(() => {}),
+      ),
+    );
   }
 
   isShuttingDown(): boolean {
@@ -554,6 +595,12 @@ export class ConfidentialWorkerRuntime {
             fetchImpl: this.options.queueFetch ?? fetch,
           });
         }
+        this.options.onRelayReady?.({
+          workerProxyToken: msg.workerProxyToken,
+          proxyBaseUrl: msg.proxyBaseUrl,
+          maxSpendMicroUsd: msg.maxSpendMicroUsd,
+          leaseExpiresAtMs: msg.leaseExpiresAtMs,
+        });
         this.audit('relay_ready');
         this.emitStatus(this.ownerDid ? 'active' : 'attesting');
         return;
@@ -668,8 +715,10 @@ export class ConfidentialWorkerRuntime {
     }
 
     if (opened.type === 'confirm') {
-      const tag = (opened.payload as { tag?: string })?.tag ?? '';
-      const valid = await dev.channel.verifyConfirmTag(tag);
+      const payload = (opened.payload ?? {}) as { confirmTag?: string; tag?: string };
+      const usesBrowserShape = typeof payload.confirmTag === 'string';
+      const receivedTag = usesBrowserShape ? payload.confirmTag! : (payload.tag ?? '');
+      const valid = await dev.channel.verifyConfirmTag(receivedTag);
       if (!valid) {
         this.audit('handshake_failed', { code: 'CONFIRM_TAG_MISMATCH' });
         dev.zeroized = true;
@@ -677,19 +726,40 @@ export class ConfidentialWorkerRuntime {
         this.devices.delete(deviceId);
         return;
       }
-      await this.sendToDevice(dev, 'confirm_ok', { tag: await dev.channel.confirmTag() });
+      const ownTag = await dev.channel.confirmTag();
+      if (usesBrowserShape) {
+        await this.sendToDevice(dev, 'confirm', { confirmTag: ownTag });
+      } else {
+        await this.sendToDevice(dev, 'confirm_ok', { tag: ownTag });
+      }
       return;
     }
 
-    if (opened.type === 'seal_credentials') {
+    if (opened.type === 'seal_credentials' || opened.type === 'session.seal') {
+      const isBrowserSeal = opened.type === 'session.seal';
+      const sealPayload = (opened.payload ?? {}) as {
+        envelope?: Parameters<typeof unsealWorkerCredentials>[0];
+        requestId?: string;
+      };
+      const requestId = typeof sealPayload.requestId === 'string' ? sealPayload.requestId : '';
       if (this.ownerDid) {
-        await this.sendToDevice(dev, 'error', {
-          code: 'ALREADY_BOUND',
-          message: 'Worker already bound to an account.',
-        });
+        if (isBrowserSeal) {
+          await this.sendToDevice(dev, 'rpc.response', {
+            requestId,
+            status: 409,
+            body: { code: 'ALREADY_BOUND', error: 'Worker already bound to an account.' },
+          });
+        } else {
+          await this.sendToDevice(dev, 'error', {
+            code: 'ALREADY_BOUND',
+            message: 'Worker already bound to an account.',
+          });
+        }
         return;
       }
-      const envelope = opened.payload as Parameters<typeof unsealWorkerCredentials>[0];
+      const envelope = (isBrowserSeal ? sealPayload.envelope : opened.payload) as Parameters<
+        typeof unsealWorkerCredentials
+      >[0];
       try {
         // Match the browser initiator's role/peerRole perspective verified by `@briand/shared/confidential-channel`.
         const expectedInitiatorBinding: ConfidentialChannelBinding = {
@@ -697,21 +767,50 @@ export class ConfidentialWorkerRuntime {
           role: dev.binding.peerRole,
           peerRole: dev.binding.role,
         };
-        const credentials = await unsealWorkerCredentials<ConfidentialSessionCredentials>(
-          envelope,
-          this.workerKeys!.privateKey,
-          expectedInitiatorBinding,
-        );
+        const rawCreds = await unsealWorkerCredentials<
+          Partial<ConfidentialSessionCredentials> & {
+            userKey?: { keyId?: string; kUser?: string };
+            keyLockerOptOut?: boolean;
+          }
+        >(envelope, this.workerKeys!.privateKey, expectedInitiatorBinding);
+        const kUser = rawCreds.kUser ?? rawCreds.userKey?.kUser ?? '';
+        const keyId = rawCreds.keyId ?? rawCreds.userKey?.keyId ?? '';
+        const credentials: ConfidentialSessionCredentials = {
+          ownerDid: rawCreds.ownerDid ?? '',
+          workspaceId: rawCreds.workspaceId,
+          grantGeneration: rawCreds.grantGeneration ?? 1,
+          allowedProtocols: rawCreds.allowedProtocols ?? [],
+          delegatedDwnSession: rawCreds.delegatedDwnSession ?? {},
+          kUser,
+          keyId,
+          peerTimeSeconds: rawCreds.peerTimeSeconds ?? Math.floor(this.nowMs() / 1000),
+          wake: rawCreds.wake,
+          pendingCheckpoints: rawCreds.pendingCheckpoints,
+        };
         await this.activateCredentials(credentials, false);
         dev.verifiedOwner = true;
         this.openDevices = Math.max(this.openDevices, 1);
         this.clearIdleTimer();
         this.emitStatus('active');
-        await this.sendToDevice(dev, 'credentials_ready', {
-          ok: true,
-          keyId: this.keyId,
-          workspaceId: this.opaqueWorkspaceId,
-        });
+        if (isBrowserSeal) {
+          const modules = this.options.getAuthorizedModules
+            ? [...(await this.options.getAuthorizedModules())]
+            : [...credentials.allowedProtocols];
+          await this.sendToDevice(dev, 'session.ready', {
+            requestId,
+            ready: true,
+            modules,
+            keyId: this.keyId,
+            workspaceId: this.opaqueWorkspaceId,
+            keyLockerOptOut: Boolean(rawCreds.keyLockerOptOut),
+          });
+        } else {
+          await this.sendToDevice(dev, 'credentials_ready', {
+            ok: true,
+            keyId: this.keyId,
+            workspaceId: this.opaqueWorkspaceId,
+          });
+        }
         if (credentials.pendingCheckpoints?.length) {
           const outcomes = await this.reconcileCheckpoints(credentials.pendingCheckpoints);
           await this.sendToDevice(dev, 'checkpoint_reconciled', { outcomes });
@@ -720,7 +819,15 @@ export class ConfidentialWorkerRuntime {
       } catch (err) {
         const code = err instanceof ConfidentialSecurityError ? err.code : 'CREDENTIALS_REJECTED';
         this.audit('handshake_failed', { code });
-        await this.sendToDevice(dev, 'error', { code, message: 'Could not verify session credentials.' });
+        if (isBrowserSeal) {
+          await this.sendToDevice(dev, 'rpc.response', {
+            requestId,
+            status: 403,
+            body: { code, error: 'Could not verify session credentials.' },
+          });
+        } else {
+          await this.sendToDevice(dev, 'error', { code, message: 'Could not verify session credentials.' });
+        }
         await this.initiateShutdown('fatal_security_error');
       }
       return;
@@ -792,7 +899,31 @@ export class ConfidentialWorkerRuntime {
     }
 
     this.clearIdleTimer();
-    if (opened.type === 'job_submit') {
+    if (opened.type === 'rpc.request') {
+      const rpcReq = opened.payload as EncryptedRpcRequest;
+      let response: EncryptedRpcResponse;
+      if (this.options.onEncryptedRpc) {
+        try {
+          response = await this.options.onEncryptedRpc(rpcReq);
+        } catch (err) {
+          response = {
+            requestId: rpcReq.requestId,
+            status: err instanceof ConfidentialSecurityError ? err.status : 500,
+            body: {
+              error: err instanceof ConfidentialSecurityError ? err.message : 'Internal worker request failed.',
+              code: err instanceof ConfidentialSecurityError ? err.code : 'WORKER_RPC_FAILED',
+            },
+          };
+        }
+      } else {
+        response = {
+          requestId: rpcReq.requestId,
+          status: 404,
+          body: { error: 'Not found.', code: 'RPC_ROUTE_UNAVAILABLE' },
+        };
+      }
+      await this.sendToDevice(dev, 'rpc.response', response);
+    } else if (opened.type === 'job_submit') {
       const env = opened.payload as EncryptedQueueEnvelope;
       await this.handleEncryptedJobSubmit(dev, env);
     } else if (opened.type === 'reconcile_checkpoints') {
@@ -869,11 +1000,14 @@ export class ConfidentialWorkerRuntime {
 
     const webFetchTool = this.options.webFetchTool ?? (() => createWebFetchTool());
     this.workspace = new BackgroundWorkspace(this.coordinator as unknown as CloudCoordinator, {
-      inference: adaptTinfoilInference(this.options.inference),
+      inference: this.options.inferenceProvider ?? adaptTinfoilInference(this.options.inference),
       webFetchTool,
       searchTools: this.options.searchTools,
       dataSources: this.appDataSources,
       now: this.nowMs,
+    });
+    this.workspace.listingChanges.add((_owner, topic) => {
+      if (topic) void this.emitEncryptedEvent(topic);
     });
     this.workspace.start();
 
