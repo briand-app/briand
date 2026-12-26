@@ -440,6 +440,49 @@ mod tests {
         bad_legacy.extend_from_slice(b"NOTSPEC!");
         let err_hdr = verify_ccel_and_boot_params(&bad_legacy, &rtmrs, &cmdline, roothash).unwrap_err();
         assert_eq!(err_hdr.code, "CCEL_INVALID_HEADER");
+
+        // Tampered GRUB kernel_cmdline payload (digest does not match SHA-384(payload)) fails closed
+        let grub_payload = format!("/vmlinuz root=/dev/dm-0 roothash={roothash}");
+        let mut grub_event = format!("kernel_cmdline: {grub_payload}").into_bytes();
+        grub_event.push(0);
+        let bad_grub_digest: [u8; 48] = Sha384::digest(b"/vmlinuz root=/dev/dm-0 init=/bin/sh").into();
+        let mut bad_grub_ccel = Vec::new();
+        bad_grub_ccel.extend_from_slice(&build_ccel_entry(1, EV_IPL, fw_digest, b"ovmf"));
+        bad_grub_ccel.extend_from_slice(&build_ccel_entry(3, EV_IPL, bad_grub_digest, &grub_event));
+        let mut bad_grub_rtmrs = [[0u8; 48]; 4];
+        extend_rtmr(&mut bad_grub_rtmrs[0], fw_digest);
+        extend_rtmr(&mut bad_grub_rtmrs[2], bad_grub_digest);
+        let err_grub = verify_ccel_and_boot_params(&bad_grub_ccel, &bad_grub_rtmrs, &grub_payload, roothash).unwrap_err();
+        assert_eq!(err_grub.code, "CCEL_CMDLINE_DIGEST_MISMATCH");
+
+        // Malformed kernel_cmdline prefix (missing space after colon) fails closed
+        let malformed_grub = format!("kernel_cmdline:{grub_payload}").into_bytes();
+        let malformed_digest: [u8; 48] = Sha384::digest(grub_payload.as_bytes()).into();
+        let mut malformed_ccel = Vec::new();
+        malformed_ccel.extend_from_slice(&build_ccel_entry(3, EV_IPL, malformed_digest, &malformed_grub));
+        let mut malformed_rtmrs = [[0u8; 48]; 4];
+        extend_rtmr(&mut malformed_rtmrs[2], malformed_digest);
+        let err_malformed = verify_ccel_and_boot_params(&malformed_ccel, &malformed_rtmrs, &grub_payload, roothash).unwrap_err();
+        assert_eq!(err_malformed.code, "CCEL_CMDLINE_DIGEST_MISMATCH");
+
+        // Valid GRUB kernel_cmdline placed in wrong mr_index (1 instead of 3) is ignored -> CCEL_CMDLINE_MISSING
+        let good_grub_digest: [u8; 48] = Sha384::digest(grub_payload.as_bytes()).into();
+        let mut wrong_mr_ccel = Vec::new();
+        wrong_mr_ccel.extend_from_slice(&build_ccel_entry(1, EV_IPL, good_grub_digest, &grub_event));
+        let mut wrong_mr_rtmrs = [[0u8; 48]; 4];
+        extend_rtmr(&mut wrong_mr_rtmrs[0], good_grub_digest);
+        let err_wrong_mr = verify_ccel_and_boot_params(&wrong_mr_ccel, &wrong_mr_rtmrs, &grub_payload, roothash).unwrap_err();
+        assert_eq!(err_wrong_mr.code, "CCEL_CMDLINE_MISSING");
+
+        // Generic unbound EV_IPL event containing roothash= without bound prefix is ignored -> CCEL_CMDLINE_MISSING
+        let unbound_event = format!("custom_loader_note roothash={roothash}").into_bytes();
+        let unbound_digest: [u8; 48] = Sha384::digest(&unbound_event).into();
+        let mut unbound_ccel = Vec::new();
+        unbound_ccel.extend_from_slice(&build_ccel_entry(3, EV_IPL, unbound_digest, &unbound_event));
+        let mut unbound_rtmrs = [[0u8; 48]; 4];
+        extend_rtmr(&mut unbound_rtmrs[2], unbound_digest);
+        let err_unbound = verify_ccel_and_boot_params(&unbound_ccel, &unbound_rtmrs, &cmdline, roothash).unwrap_err();
+        assert_eq!(err_unbound.code, "CCEL_CMDLINE_MISSING");
     }
 
     #[test]

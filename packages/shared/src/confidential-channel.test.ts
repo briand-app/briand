@@ -4,8 +4,14 @@ import { generateWorkspaceUserKey } from './briand-private-protocol.js';
 import {
   CONFIDENTIAL_CHANNEL_VERSION,
   type ConfidentialChannelBinding,
+  MAX_ENVELOPE_CIPHERTEXT_CHARS,
+  MAX_EVENT_SUMMARY_BYTES,
+  MAX_RPC_REASSEMBLED_BYTES,
+  MAX_WS_FRAME_BYTES,
   QUEUE_ENVELOPE_VERSION,
   QueueKeyMismatchError,
+  RPC_CHUNK_PLAINTEXT_BYTES,
+  computeDeviceJoinKUserProof,
   computeReportDataCommitment,
   constantTimeEqual,
   createConfidentialChannel,
@@ -15,6 +21,7 @@ import {
   generateX25519RawKeyPair,
   sealWorkerCredentials,
   unsealWorkerCredentials,
+  verifyDeviceJoinKUserProof,
 } from './confidential-channel.js';
 
 const SAMPLE_QUOTE_HASH = 'a'.repeat(64);
@@ -209,4 +216,34 @@ test('K_user queue envelopes enforce AAD binding, unique nonces, and keyId misma
       version: QUEUE_ENVELOPE_VERSION,
     }),
   );
+});
+
+test('shared framing constants and device_join K_user HMAC proof', async () => {
+  assert.equal(MAX_WS_FRAME_BYTES, 1024 * 1024);
+  assert.equal(MAX_ENVELOPE_CIPHERTEXT_CHARS, 768 * 1024);
+  assert.equal(RPC_CHUNK_PLAINTEXT_BYTES, 256 * 1024);
+  assert.equal(MAX_RPC_REASSEMBLED_BYTES, 8 * 1024 * 1024);
+  assert.equal(MAX_EVENT_SUMMARY_BYTES, 128 * 1024);
+
+  const k1 = await generateWorkspaceUserKey();
+  const k2 = await generateWorkspaceUserKey();
+  const input = {
+    sessionId: 'sess-join-1',
+    deviceId: 'dv_abc123_deadbeef1234',
+    challengeB: generateChallengeB(),
+    pkB: (await generateX25519RawKeyPair()).publicKeyBase64Url,
+    pkW: (await generateX25519RawKeyPair()).publicKeyBase64Url,
+    delegateDid: 'did:jwk:eyJjcnYiOiJFZDI1NTE5IiwidCI6InRlc3QifQ',
+  };
+
+  const proof = await computeDeviceJoinKUserProof(k1.keyBytes, input);
+  assert.equal(await verifyDeviceJoinKUserProof(k1.keyBytes, input, proof), true);
+  // Wrong K_user fails
+  assert.equal(await verifyDeviceJoinKUserProof(k2.keyBytes, input, proof), false);
+  // Any mutated field fails
+  assert.equal(await verifyDeviceJoinKUserProof(k1.keyBytes, { ...input, deviceId: 'dv_other' }, proof), false);
+  assert.equal(await verifyDeviceJoinKUserProof(k1.keyBytes, { ...input, delegateDid: 'did:jwk:other' }, proof), false);
+  // Malformed proof fails closed
+  assert.equal(await verifyDeviceJoinKUserProof(k1.keyBytes, input, ''), false);
+  assert.equal(await verifyDeviceJoinKUserProof(k1.keyBytes, input, 'not-32-bytes'), false);
 });

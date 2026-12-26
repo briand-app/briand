@@ -299,10 +299,45 @@ pub(crate) fn replay_ccel_internal(
             let next = hasher.finalize();
             replayed[rtmr_idx].copy_from_slice(&next);
 
-            // Parse cmdline / dm-verity measurements from EV_IPL or EV_EVENT_TAG events.
-            // Specifically recognize explicit `briand-cmdline:`, `briand-dm-verity:`,
-            // and GRUB's `kernel_cmdline:` (never matching noisy `grub_cmd:` menu lines).
-            if event_type == EV_IPL || event_type == EV_EVENT_TAG {
+            // Parse cmdline / dm-verity measurements strictly from digest-bound events.
+            // No generic/unbound fallback is permitted.
+            //
+            // 1. GRUB `kernel_cmdline: <payload>[\0]`: must be EV_IPL in RTMR[2] (mr_index=3).
+            //    Verified byte-for-byte against GCP C3 fixtures: GRUB hashes the UTF-8 payload
+            //    after `b"kernel_cmdline: "` with no trailing NUL byte.
+            if event_data.starts_with(b"kernel_cmdline:") {
+                if event_type == EV_IPL && mr_index == 3 {
+                    let trimmed = event_data.strip_suffix(&[0]).unwrap_or(event_data);
+                    let payload = trimmed.strip_prefix(b"kernel_cmdline: ").ok_or_else(|| {
+                        CcelError::new(
+                            "CCEL_CMDLINE_DIGEST_MISMATCH",
+                            "Malformed GRUB kernel_cmdline event prefix",
+                        )
+                    })?;
+                    let expected_digest = Sha384::digest(payload);
+                    if !constant_time_eq(&digest, &expected_digest) {
+                        return Err(CcelError::new(
+                            "CCEL_CMDLINE_DIGEST_MISMATCH",
+                            "CCEL GRUB kernel_cmdline digest does not match payload",
+                        ));
+                    }
+                    let cmd = core::str::from_utf8(payload)
+                        .map_err(|_| {
+                            CcelError::new(
+                                "CCEL_CMDLINE_DIGEST_MISMATCH",
+                                "CCEL GRUB kernel_cmdline payload is not valid UTF-8",
+                            )
+                        })?
+                        .trim()
+                        .to_string();
+                    if let Some(rh) = extract_roothash_from_cmdline(&cmd) {
+                        observed_roothashes.push(rh);
+                    }
+                    observed_cmdlines.push(cmd);
+                }
+            } else if event_type == EV_IPL || event_type == EV_EVENT_TAG {
+                // 2. Explicit Briand-tagged events (`briand-cmdline:`, `briand-dm-verity:`),
+                //    where the SHA-384 digest covers the full `event_data`.
                 if let Some(text) = decode_cmdline_bytes(event_data) {
                     if let Some(stripped) = text.strip_prefix("briand-cmdline:") {
                         let cmd = stripped.trim().to_string();
@@ -327,17 +362,6 @@ pub(crate) fn replay_ccel_internal(
                             ));
                         }
                         observed_roothashes.push(rh);
-                    } else if let Some(stripped) = text.strip_prefix("kernel_cmdline:") {
-                        let cmd = stripped.trim().to_string();
-                        if let Some(rh) = extract_roothash_from_cmdline(&cmd) {
-                            observed_roothashes.push(rh);
-                        }
-                        observed_cmdlines.push(cmd);
-                    } else if !text.starts_with("grub_cmd:") && text.contains("roothash=") {
-                        if let Some(rh) = extract_roothash_from_cmdline(&text) {
-                            observed_roothashes.push(rh);
-                        }
-                        observed_cmdlines.push(text);
                     }
                 }
             }
