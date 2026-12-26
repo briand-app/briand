@@ -10,12 +10,12 @@ export const MAX_TTS_CHARS = 4_000;
 export const MAX_TTS_AUDIO_BYTES = 12 * 1024 * 1024;
 
 const ENDPOINT = 'https://openrouter.ai/api/v1/audio/speech';
-const FORMATS = new Set(['mp3', 'pcm'] as const);
+const FORMATS = new Set(['mp3', 'pcm', 'wav'] as const);
 const VOICE_ID_PATTERN = /^[a-zA-Z0-9_-]{1,64}$/;
 const SAFE_AUDIO_CONTENT_TYPE =
   /^audio\/(?:mpeg|mp3|pcm|wav|x-wav|ogg|webm|aac|mp4|flac)(?:\s*;\s*[a-z0-9_-]{1,32}=[a-z0-9._-]{1,64}){0,4}$/i;
 
-export type SpeechOutputFormat = 'mp3' | 'pcm';
+export type SpeechOutputFormat = 'mp3' | 'pcm' | 'wav';
 
 export interface SpeechVoiceOption {
   id: string;
@@ -56,13 +56,65 @@ const VOXTRAL_VOICES: readonly SpeechVoiceOption[] = [
   { id: 'fr_marie_neutral', label: 'Marie', tone: 'Natural', accent: 'FR' },
 ];
 
+const TINFOIL_VOXTRAL_TTS_VOICES: readonly SpeechVoiceOption[] = [
+  { id: 'neutral_female', label: 'Neutral Female' },
+  { id: 'neutral_male', label: 'Neutral Male' },
+  { id: 'casual_female', label: 'Casual Female' },
+  { id: 'casual_male', label: 'Casual Male' },
+  { id: 'cheerful_female', label: 'Cheerful Female' },
+  { id: 'ar_male', label: 'Arabic Male' },
+  { id: 'de_female', label: 'German Female' },
+  { id: 'de_male', label: 'German Male' },
+  { id: 'es_female', label: 'Spanish Female' },
+  { id: 'es_male', label: 'Spanish Male' },
+  { id: 'fr_female', label: 'French Female' },
+  { id: 'fr_male', label: 'French Male' },
+  { id: 'hi_female', label: 'Hindi Female' },
+  { id: 'hi_male', label: 'Hindi Male' },
+  { id: 'it_female', label: 'Italian Female' },
+  { id: 'it_male', label: 'Italian Male' },
+  { id: 'nl_female', label: 'Dutch Female' },
+  { id: 'nl_male', label: 'Dutch Male' },
+  { id: 'pt_female', label: 'Portuguese Female' },
+  { id: 'pt_male', label: 'Portuguese Male' },
+];
+
+const TINFOIL_QWEN3_TTS_VOICES: readonly SpeechVoiceOption[] = [
+  { id: 'serena', label: 'Serena' },
+  { id: 'aiden', label: 'Aiden' },
+  { id: 'dylan', label: 'Dylan' },
+  { id: 'eric', label: 'Eric' },
+  { id: 'ono_anna', label: 'Ono Anna' },
+  { id: 'ryan', label: 'Ryan' },
+  { id: 'sohee', label: 'Sohee' },
+  { id: 'uncle_fu', label: 'Uncle Fu' },
+  { id: 'vivian', label: 'Vivian' },
+];
+
 export function resolveTtsVoiceCatalog(
   model: string,
   configuredDefaultVoice?: string,
 ): { voices: readonly SpeechVoiceOption[]; defaultVoice: string; enforceCatalog: boolean } {
   const customDefault = configuredDefaultVoice?.trim();
   const validCustom = customDefault && VOICE_ID_PATTERN.test(customDefault) ? customDefault : undefined;
-  if (model.toLowerCase().includes('voxtral')) {
+  const normalizedModel = model.trim().toLowerCase();
+  if (normalizedModel === 'voxtral-tts') {
+    const defaultVoice = validCustom ?? TINFOIL_VOXTRAL_TTS_VOICES[0].id;
+    const voices =
+      validCustom && !TINFOIL_VOXTRAL_TTS_VOICES.some(v => v.id === validCustom)
+        ? [{ id: validCustom, label: validCustom }, ...TINFOIL_VOXTRAL_TTS_VOICES]
+        : TINFOIL_VOXTRAL_TTS_VOICES;
+    return { voices, defaultVoice, enforceCatalog: true };
+  }
+  if (normalizedModel === 'qwen3-tts') {
+    const defaultVoice = validCustom ?? TINFOIL_QWEN3_TTS_VOICES[0].id;
+    const voices =
+      validCustom && !TINFOIL_QWEN3_TTS_VOICES.some(v => v.id === validCustom)
+        ? [{ id: validCustom, label: validCustom }, ...TINFOIL_QWEN3_TTS_VOICES]
+        : TINFOIL_QWEN3_TTS_VOICES;
+    return { voices, defaultVoice, enforceCatalog: true };
+  }
+  if (normalizedModel.includes('voxtral')) {
     const defaultVoice = validCustom ?? VOXTRAL_VOICES[0].id;
     const voices =
       validCustom && !VOXTRAL_VOICES.some(v => v.id === validCustom)
@@ -293,13 +345,14 @@ export class TinfoilEhbpSpeechSynthesizer implements SpeechSynthesisProvider {
     const signal = AbortSignal.any([userSignal, AbortSignal.timeout(this.options.timeoutMs ?? 30_000)]);
 
     try {
+      const explicitFormat = input.format !== undefined;
       const response = await this.options.transport.postJson(
         '/v1/audio/speech',
         {
           model: this.model,
           input: validated.text,
           voice: validated.voice,
-          response_format: validated.format,
+          ...(explicitFormat ? { response_format: validated.format } : {}),
           ...(validated.speed !== undefined && !this.model.toLowerCase().includes('voxtral')
             ? { speed: validated.speed }
             : {}),
@@ -322,9 +375,11 @@ export class TinfoilEhbpSpeechSynthesizer implements SpeechSynthesisProvider {
       const fullContentType =
         rawContentType.length <= 128 && SAFE_AUDIO_CONTENT_TYPE.test(rawContentType)
           ? rawContentType
-          : validated.format === 'pcm'
-            ? 'audio/pcm'
-            : 'audio/mpeg';
+          : !explicitFormat || validated.format === 'wav'
+            ? 'audio/wav'
+            : validated.format === 'pcm'
+              ? 'audio/pcm'
+              : 'audio/mpeg';
       const toSpeechError = (error: unknown) =>
         error instanceof SpeechSynthesisError
           ? error

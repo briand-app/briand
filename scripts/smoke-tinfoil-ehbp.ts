@@ -21,6 +21,7 @@ import assert from 'node:assert/strict';
 import { randomBytes, timingSafeEqual } from 'node:crypto';
 import { createServer, type IncomingMessage, type ServerResponse } from 'node:http';
 import { pathToFileURL } from 'node:url';
+import { deflateSync } from 'node:zlib';
 import {
   APPROVED_BLIND_PROXY_PATHS,
   DEFAULT_TINFOIL_MODELS,
@@ -42,23 +43,73 @@ import { TinfoilEhbpSpeechTranscriber } from '../packages/server/src/speech-tran
 import { TinfoilEhbpSpeechSynthesizer } from '../packages/server/src/speech-synthesis.js';
 import { ImageGenerationError, TinfoilEhbpImageGenerator } from '../packages/server/src/image-generation.js';
 
-const PNG_1PX_BASE64 = 'iVBORw0KGgoAAAANSUhEUgAAAAEAAAABCAQAAAC1HAwCAAAAC0lEQVR42mP8/x8AAwMCAO+a3WQAAAAASUVORK5CYII=';
+function crc32(data: Buffer): number {
+  let crc = 0xffffffff;
+  for (let i = 0; i < data.length; i += 1) {
+    crc ^= data[i]!;
+    for (let j = 0; j < 8; j += 1) {
+      crc = (crc >>> 1) ^ (crc & 1 ? 0xedb88320 : 0);
+    }
+  }
+  return (crc ^ 0xffffffff) >>> 0;
+}
 
+function pngChunk(type: string, data: Buffer): Buffer {
+  const len = Buffer.alloc(4);
+  len.writeUInt32BE(data.byteLength, 0);
+  const typeBuf = Buffer.from(type, 'ascii');
+  const crcBuf = Buffer.alloc(4);
+  crcBuf.writeUInt32BE(crc32(Buffer.concat([typeBuf, data])), 0);
+  return Buffer.concat([len, typeBuf, data, crcBuf]);
+}
+
+function makePng32Base64(): string {
+  const width = 32;
+  const height = 32;
+  const ihdr = Buffer.alloc(13);
+  ihdr.writeUInt32BE(width, 0);
+  ihdr.writeUInt32BE(height, 4);
+  ihdr[8] = 8; // bit depth
+  ihdr[9] = 2; // RGB
+  const raw = Buffer.alloc((1 + width * 3) * height, 0);
+  for (let y = 0; y < height; y += 1) {
+    const rowStart = y * (1 + width * 3);
+    raw[rowStart] = 0; // filter type None
+    for (let x = 0; x < width; x += 1) {
+      const px = rowStart + 1 + x * 3;
+      raw[px] = 0x3b;
+      raw[px + 1] = 0x82;
+      raw[px + 2] = 0xf6;
+    }
+  }
+  const png = Buffer.concat([
+    Buffer.from([0x89, 0x50, 0x4e, 0x47, 0x0d, 0x0a, 0x1a, 0x0a]),
+    pngChunk('IHDR', ihdr),
+    pngChunk('IDAT', deflateSync(raw)),
+    pngChunk('IEND', Buffer.alloc(0)),
+  ]);
+  return png.toString('base64');
+}
+
+const PNG_32PX_BASE64 = makePng32Base64();
+
+/** 0.5 s of valid 16 kHz, 16-bit mono PCM silence (44-byte RIFF header + 16,000 data bytes). */
 function makeWavBase64(): string {
-  const buf = Buffer.alloc(44, 0);
+  const dataBytes = 16_000;
+  const buf = Buffer.alloc(44 + dataBytes, 0);
   buf.write('RIFF', 0, 'ascii');
-  buf.writeUInt32LE(36, 4);
+  buf.writeUInt32LE(36 + dataBytes, 4);
   buf.write('WAVE', 8, 'ascii');
   buf.write('fmt ', 12, 'ascii');
   buf.writeUInt32LE(16, 16);
   buf.writeUInt16LE(1, 20);
   buf.writeUInt16LE(1, 22);
-  buf.writeUInt32LE(16000, 24);
-  buf.writeUInt32LE(32000, 28);
+  buf.writeUInt32LE(16_000, 24);
+  buf.writeUInt32LE(32_000, 28);
   buf.writeUInt16LE(2, 32);
   buf.writeUInt16LE(16, 34);
   buf.write('data', 36, 'ascii');
-  buf.writeUInt32LE(0, 40);
+  buf.writeUInt32LE(dataBytes, 40);
   return buf.toString('base64');
 }
 
@@ -73,23 +124,27 @@ async function runModalities(provider: TinfoilEhbpProvider, transport: TinfoilEh
   });
   assert.ok(chatRes.content.trim().length > 0);
   assert.deepEqual(chatRes.generationIds, []);
+  console.log(`[smoke] pass chat (${provider.model})`);
 
   const safety = new TinfoilEhbpSafetyClassifier({ transport });
   const safetyRes = await safety.check({ stage: 'input', content: 'Hello, friendly test.' });
   assert.equal(safetyRes.allowed, true);
   assert.equal(safetyRes.generationId, undefined);
+  console.log(`[smoke] pass safety (${safety.model})`);
 
   const embeddings = new TinfoilEhbpEmbeddingProvider({ transport });
   const vecs = await embeddings.embed(['smoke test sentence']);
   assert.equal(vecs.length, 1);
   assert.ok(vecs[0]!.length > 0);
+  console.log(`[smoke] pass embeddings (${embeddings.model})`);
 
   const vision = new TinfoilEhbpAttachmentAnalyzer({ transport, safety });
   const imgRes = await vision.analyze(
-    { filename: 'pixel.png', mimeType: 'image/png', data: PNG_1PX_BASE64, question: 'Describe.' },
+    { filename: 'square.png', mimeType: 'image/png', data: PNG_32PX_BASE64, question: 'Describe.' },
     { signal: new AbortController().signal },
   );
   assert.equal(imgRes.status, 'ready');
+  console.log(`[smoke] pass vision (${vision.model})`);
 
   const stt = new TinfoilEhbpSpeechTranscriber({ transport });
   const sttRes = await stt.transcribe(
@@ -101,19 +156,22 @@ async function runModalities(provider: TinfoilEhbpProvider, transport: TinfoilEh
     () => stt.assertRealtimeWebSocketAllowed(),
     (err: unknown) => err instanceof TinfoilEhbpError && err.code === 'TINFOIL_REALTIME_GATED',
   );
+  console.log(`[smoke] pass speech-stt (${stt.model})`);
 
   const tts = new TinfoilEhbpSpeechSynthesizer({ transport });
-  const ttsRes = await tts.synthesize({ text: 'ok', format: 'mp3' }, { signal: new AbortController().signal });
+  const ttsRes = await tts.synthesize({ text: 'ok' }, { signal: new AbortController().signal });
   const reader = ttsRes.audio.getReader();
   const firstChunk = await reader.read();
   assert.ok(!firstChunk.done && firstChunk.value && firstChunk.value.byteLength > 0);
   await reader.cancel();
+  console.log(`[smoke] pass speech-tts (${tts.model}, ${tts.defaultVoice})`);
 
   const imgGen = new TinfoilEhbpImageGenerator();
   await assert.rejects(
     () => imgGen.generate({ prompt: 'test' }, { signal: new AbortController().signal }),
     (err: unknown) => err instanceof ImageGenerationError && err.code === 'unavailable',
   );
+  console.log('[smoke] pass image-generation-gated');
 
   console.log(
     JSON.stringify({
@@ -176,7 +234,10 @@ async function runLocal() {
           return { body: JSON.stringify({ text: 'ok', usage: { seconds: 0.5 } }) };
         }
         if (req.path === '/v1/audio/speech') {
-          return { contentType: 'audio/mpeg', body: new Uint8Array([0x49, 0x44, 0x33, 0x03]) };
+          assert.equal(req.json?.model, DEFAULT_TINFOIL_MODELS.speechSynthesis);
+          assert.equal(req.json?.voice, 'neutral_female');
+          assert.equal(req.json?.response_format, undefined);
+          return { contentType: 'audio/wav', body: Buffer.from(makeWavBase64(), 'base64') };
         }
         return { status: 404, body: '{}' };
       },
@@ -314,6 +375,11 @@ export async function startEphemeralBlindProxy(options: {
         return;
       }
 
+      if (upstreamRes.status >= 400) {
+        console.error(
+          JSON.stringify({ event: 'blind_proxy_upstream_error', path: apiPath, status: upstreamRes.status }),
+        );
+      }
       const responseHeaders: Record<string, string> = {};
       const resContentType = upstreamRes.headers.get('content-type');
       if (resContentType) responseHeaders['Content-Type'] = resContentType;
