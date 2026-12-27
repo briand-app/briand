@@ -365,21 +365,25 @@ fn check_quote_measurements(
     }
 
     if let Some(allowed) = &req.allowed_mr_owners {
-        if !allowed.is_empty() {
-            let mut matched = false;
-            for entry in allowed {
-                let candidate = decode_hex_fixed::<48>(entry, "allowedMrOwners[]")
-                    .map_err(|r| VerifyResponse::err("INVALID_POLICY", r))?;
-                if constant_time_eq(&td10.mr_owner, &candidate) {
-                    matched = true;
-                }
+        if allowed.is_empty() {
+            return Err(VerifyResponse::err(
+                "INVALID_POLICY",
+                "allowedMrOwners must not be empty when specified",
+            ));
+        }
+        let mut matched = false;
+        for entry in allowed {
+            let candidate = decode_hex_fixed::<48>(entry, "allowedMrOwners[]")
+                .map_err(|r| VerifyResponse::err("INVALID_POLICY", r))?;
+            if constant_time_eq(&td10.mr_owner, &candidate) {
+                matched = true;
             }
-            if !matched {
-                return Err(VerifyResponse::err(
-                    "MR_OWNER_MISMATCH",
-                    "Quote MR_OWNER (GCP PZID binding) is not in the manifest allowlist",
-                ));
-            }
+        }
+        if !matched {
+            return Err(VerifyResponse::err(
+                "MR_OWNER_MISMATCH",
+                "Quote MR_OWNER (GCP PZID binding) is not in the manifest allowlist",
+            ));
         }
     }
 

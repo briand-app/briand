@@ -247,3 +247,59 @@ test('shared framing constants and device_join K_user HMAC proof', async () => {
   assert.equal(await verifyDeviceJoinKUserProof(k1.keyBytes, input, ''), false);
   assert.equal(await verifyDeviceJoinKUserProof(k1.keyBytes, input, 'not-32-bytes'), false);
 });
+
+test('concurrent openFrame and sealFrame calls are strictly serialized', async () => {
+  const { browserKeys, workerKeys, browserBinding, workerBinding } = await makePair();
+  const browser = await createConfidentialChannel({
+    binding: browserBinding,
+    localPrivateKey: browserKeys.privateKey,
+    isInitiator: true,
+  });
+  const worker = await createConfidentialChannel({
+    binding: workerBinding,
+    localPrivateKey: workerKeys.privateKey,
+    isInitiator: false,
+  });
+
+  // Concurrent sealFrame calls assign strictly sequential unique seq numbers
+  const sealed = await Promise.all([
+    browser.sealFrame('msg', { i: 0 }),
+    browser.sealFrame('msg', { i: 1 }),
+    browser.sealFrame('msg', { i: 2 }),
+    browser.sealFrame('msg', { i: 3 }),
+  ]);
+  assert.deepEqual(
+    sealed.map(f => f.seq),
+    [0, 1, 2, 3],
+  );
+  assert.deepEqual(
+    sealed.map(f => f.direction),
+    ['i2r', 'i2r', 'i2r', 'i2r'],
+  );
+
+  // Concurrent duplicate seq=0 replay succeeds exactly once and rejects the duplicate
+  const dupResults = await Promise.allSettled([worker.openFrame(sealed[0]), worker.openFrame(sealed[0])]);
+  assert.equal(dupResults.filter(r => r.status === 'fulfilled').length, 1);
+  assert.equal(dupResults.filter(r => r.status === 'rejected').length, 1);
+  assert.equal(worker.getNextRecvSeq(), 1);
+
+  // Rejected frame does not poison queue: concurrent pipelined frames succeed cleanly in order
+  const bad = { ...sealed[1], ciphertext: sealed[2].ciphertext };
+  await assert.rejects(() => worker.openFrame(bad));
+  assert.equal(worker.getNextRecvSeq(), 1);
+
+  const pipelined = await Promise.all([
+    worker.openFrame<{ i: number }>(sealed[1]),
+    worker.openFrame<{ i: number }>(sealed[2]),
+    worker.openFrame<{ i: number }>(sealed[3]),
+  ]);
+  assert.deepEqual(
+    pipelined.map(r => [r.seq, r.payload.i]),
+    [
+      [1, 1],
+      [2, 2],
+      [3, 3],
+    ],
+  );
+  assert.equal(worker.getNextRecvSeq(), 4);
+});
