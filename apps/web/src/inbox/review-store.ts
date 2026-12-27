@@ -3,8 +3,10 @@ import { FILES_PROTOCOL_URI } from '@briand/shared/files-protocol';
 import { getActiveBriandProtocolUri } from '../confidential/vault';
 import type { ModuleAccess } from '@briand/shared/record-schema';
 import { plural, typeLabel } from '@briand/shared/record-display';
+import { ApiError } from '../api';
 import { browserAttachments } from '../attachment-store';
 import { backgroundApi, browserBackground } from '../background-client';
+import { isConfidentialMode } from '../confidential/config';
 import { browserData } from '../enbox';
 import { retrySignInNow } from '../inference-auth';
 import { validateReviewUploadFile } from '../review-file-utils';
@@ -263,9 +265,23 @@ export async function submitReviewDecisions({
     onDecided();
   } catch (problem) {
     if (browserData.getSnapshot().did === owner) {
-      for (const review of deciding) failed.set(review.reviewId, errorText(problem));
-      // Even when POST /reviews fails partway through a batch, refresh so already-committed decisions surface.
-      if (submittedReviews) onDecided();
+      const status = problem instanceof ApiError ? problem.status : (problem as { status?: number })?.status;
+      const code =
+        problem instanceof ApiError
+          ? problem.code
+          : typeof (problem as { code?: unknown })?.code === 'string'
+            ? (problem as { code: string }).code
+            : undefined;
+      const msg = problem instanceof Error ? problem.message : String(problem ?? '');
+      const isStaleConfidentialReview =
+        isConfidentialMode() &&
+        (status === 404 || /REVIEW_NOT_FOUND|review.*not found|not found/i.test(`${code ?? ''} ${msg}`));
+      const displayError = isStaleConfidentialReview
+        ? 'Your private session reset while idle, so this pending save expired — ask Briand to save it again.'
+        : errorText(problem);
+      for (const review of deciding) failed.set(review.reviewId, displayError);
+      // Even when POST /reviews fails partway through a batch (or expires after an idle reset), refresh so list updates.
+      if (submittedReviews || isStaleConfidentialReview) onDecided();
     }
   } finally {
     for (const review of deciding) inFlight.delete(review.reviewId);

@@ -132,7 +132,10 @@ class BrowserBackgroundClient {
       if (owner !== this.snapshot.owner) {
         if (this.snapshot.owner) {
           clearCachedWorkspaceUserKey(this.snapshot.owner);
-          if (isConfidentialMode()) confidentialTransport.close(true);
+          if (isConfidentialMode()) {
+            confidentialTransport.clearPausedCheckpoints();
+            confidentialTransport.close(true);
+          }
         }
         this.connectGeneration++;
         this.pending = undefined;

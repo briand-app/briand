@@ -1,6 +1,7 @@
 import { ArrowRight, Menu, MessageSquare, PanelRightClose, PanelRightOpen, Pencil, Plus, X } from 'lucide-react';
 import { browserBackground } from '../background-client';
 import { ConfidentialBadge } from '../confidential/ConfidentialBadge';
+import { PausedCheckpointsBanner } from '../confidential/PausedCheckpointsBanner';
 import { BriandMark, BriandWordmark } from '../shared/BriandMark';
 import { ThemeToggle } from '../shared/ThemeToggle';
 import { isEntitlementErrorCode, isRenewalRequiredError, isTenantInactiveError } from '../shared/ui';
@@ -141,6 +142,8 @@ export function WorkspaceTopbar({ app, signingIn }: { app: WorkspaceAppState; si
           {session.appUpdate.error && <span className="inline-error">{session.appUpdate.error}</span>}
         </div>
       )}
+
+      <PausedCheckpointsBanner onRetry={() => void browserBackground.sync().catch(() => {})} />
 
       {session.tenantInactive && (
         <div className="error-banner page-banner" role="alert">

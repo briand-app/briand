@@ -498,6 +498,12 @@ export class ConfidentialTransport {
     };
   }
 
+  clearPausedCheckpoints(): void {
+    if (this.pausedCheckpoints.length === 0) return;
+    this.pausedCheckpoints = [];
+    for (const listener of this.pausedCheckpointListeners) listener([]);
+  }
+
   subscribeEvents(listener: (event: { topic: string; detail?: unknown }) => void): () => void {
     this.eventListeners.add(listener);
     return () => {
@@ -619,6 +625,7 @@ export class ConfidentialTransport {
     }
 
     if (this.owner && this.owner !== ownerDid) {
+      this.clearPausedCheckpoints();
       this.close();
     } else if (options?.forceNew) {
       clearSavedConfidentialSession(ownerDid);
@@ -1245,7 +1252,7 @@ export class ConfidentialTransport {
                 typeof item.status === 'string' ? item.status : typeof item.outcome === 'string' ? item.outcome : '';
               return status.startsWith('paused_');
             });
-            if (paused.length > 0) {
+            if (paused.length > 0 || this.pausedCheckpoints.length > 0) {
               this.pausedCheckpoints = paused;
               for (const listener of this.pausedCheckpointListeners) listener([...paused]);
             }
@@ -1704,6 +1711,7 @@ export class ConfidentialTransport {
   async stopWorker(ownerDid: string): Promise<void> {
     const activeSessionId = this.sessionId ?? readSavedConfidentialSession(ownerDid)?.sessionId;
     clearSavedConfidentialSession(ownerDid);
+    this.clearPausedCheckpoints();
     if (this.isSessionOpen(ownerDid)) {
       try {
         await this.encryptedFetch('/background/session', { method: 'DELETE' }, 15_000);

@@ -13,6 +13,8 @@ import * as inferenceAuth from '../src/inference-auth';
 import { fromBase64Url, sha256Hex, toBase64Url } from '@briand/shared/capability-contract';
 import { ConfidentialBadge } from '../src/confidential/ConfidentialBadge';
 import { KeyLockerSettingsSection } from '../src/confidential/KeyLockerSettingsSection';
+import { PausedCheckpointsBanner, describePausedCheckpoints } from '../src/confidential/PausedCheckpointsBanner';
+import { getReviewRequestState, resetReviewStoreState, submitReviewDecisions } from '../src/inbox/review-store';
 import {
   ConfidentialEgressBlockedError,
   assertConfidentialUrlAllowed,
@@ -607,6 +609,197 @@ describe('ConfidentialBadge idle vs verifying and auth-before-session ordering',
     const enabledHtml = renderToStaticMarkup(createElement(KeyLockerSettingsSection, { ownerDid: 'did:dht:owner-ui' }));
     expect(enabledHtml).toContain('data-testid="key-locker-opt-out-toggle"');
     setKeyLockerEnabledForTesting(undefined);
+  });
+
+  it('renders PausedCheckpointsBanner copy for all 4 statuses, multi-item summaries, and clears on empty/dismiss', async () => {
+    confidentialTransport.clearPausedCheckpoints();
+    expect(renderToStaticMarkup(createElement(PausedCheckpointsBanner, { onRetry: () => {} }))).toBe('');
+
+    // Verify all 4 single-item status messages and retry button visibility.
+    expect(describePausedCheckpoints([{ status: 'paused_permission' }])).toEqual({
+      message: 'A previous private save paused because wallet permission is needed.',
+      retryLabel: 'Authorize & retry',
+    });
+    expect(describePausedCheckpoints([{ status: 'paused_unreachable' }])).toEqual({
+      message: 'A previous private save paused while your Enbox storage was unreachable.',
+      retryLabel: 'Retry',
+    });
+    expect(describePausedCheckpoints([{ status: 'paused_conflict' }])).toEqual({
+      message: 'A previous private save paused because that record changed on another device.',
+    });
+    expect(describePausedCheckpoints([{ status: 'paused_key_mismatch' }])).toEqual({
+      message: "A previous private save couldn't be opened with your current workspace key.",
+    });
+
+    // Multi-item summaries (same status and mixed statuses).
+    expect(describePausedCheckpoints([{ status: 'paused_permission' }, { status: 'paused_permission' }])).toEqual({
+      message: '2 previous private saves paused because wallet permission is needed.',
+      retryLabel: 'Authorize & retry',
+    });
+    expect(describePausedCheckpoints([{ status: 'paused_conflict' }, { status: 'paused_unreachable' }])).toEqual({
+      message: '2 previous private saves paused and need attention.',
+      retryLabel: 'Retry',
+    });
+
+    // Drive real confidentialTransport paused state + clearPausedCheckpoints subscriber.
+    const updates: Array<Array<Record<string, unknown>>> = [];
+    const unsub = confidentialTransport.subscribePausedCheckpoints(items => updates.push(items));
+    const notify = (items: Array<Record<string, unknown>>) => {
+      (confidentialTransport as any).pausedCheckpoints = items;
+      for (const listener of (confidentialTransport as any).pausedCheckpointListeners) listener([...items]);
+    };
+
+    try {
+      notify([{ jobId: 'j1', status: 'paused_permission' }]);
+      const permHtml = renderToStaticMarkup(createElement(PausedCheckpointsBanner, { onRetry: () => {} }));
+      expect(permHtml).toContain('role="alert"');
+      expect(permHtml).toContain('wallet permission is needed');
+      expect(permHtml).toContain('Authorize &amp; retry');
+      expect(permHtml).toContain('Dismiss');
+
+      notify([{ jobId: 'j2', status: 'paused_conflict' }]);
+      const conflictHtml = renderToStaticMarkup(createElement(PausedCheckpointsBanner, { onRetry: () => {} }));
+      expect(conflictHtml).toContain('record changed on another device');
+      expect(conflictHtml).not.toContain('Authorize &amp; retry');
+      expect(conflictHtml).not.toContain('> Retry<');
+      expect(conflictHtml).toContain('Dismiss');
+
+      // Hidden in standard (non-confidential) mode even if items exist.
+      setConfidentialModeForTesting(false);
+      expect(renderToStaticMarkup(createElement(PausedCheckpointsBanner, { onRetry: () => {} }))).toBe('');
+      setConfidentialModeForTesting(true);
+
+      // Dismiss clears state and notifies listeners.
+      confidentialTransport.clearPausedCheckpoints();
+      expect(confidentialTransport.getPausedCheckpoints()).toEqual([]);
+      expect(updates.at(-1)).toEqual([]);
+      expect(renderToStaticMarkup(createElement(PausedCheckpointsBanner, { onRetry: () => {} }))).toBe('');
+
+      // Empty checkpoint_reconciled frame clears previously non-empty pausedCheckpoints automatically.
+      const browserKeys = await generateX25519RawKeyPair();
+      const workerKeys = await generateX25519RawKeyPair();
+      const binding: ConfidentialChannelBinding = {
+        version: CONFIDENTIAL_CHANNEL_VERSION,
+        sessionId: 'sess-ckpt-clear',
+        quoteHash: 'ab'.repeat(32),
+        challengeB: toBase64Url(crypto.getRandomValues(new Uint8Array(32))),
+        pkB: browserKeys.publicKeyBase64Url,
+        pkW: workerKeys.publicKeyBase64Url,
+        role: 'browser',
+        peerRole: 'worker',
+      };
+      const bch = await createConfidentialChannel({
+        binding,
+        localPrivateKey: browserKeys.privateKey,
+        isInitiator: true,
+      });
+      const wch = await createConfidentialChannel({
+        binding: { ...binding, role: 'worker', peerRole: 'browser' },
+        localPrivateKey: workerKeys.privateKey,
+        isInitiator: false,
+      });
+      const listeners = new Map<string, Set<(ev: any) => void>>();
+      const ws: WebSocketLike = {
+        readyState: 1,
+        addEventListener(type, fn) {
+          let set = listeners.get(type);
+          if (!set) listeners.set(type, (set = new Set()));
+          set.add(fn);
+        },
+        removeEventListener(type, fn) {
+          listeners.get(type)?.delete(fn);
+        },
+        close() {
+          (this as any).readyState = 3;
+        },
+        send() {},
+      };
+      (confidentialTransport as any).owner = 'did:dht:owner-ckpt-clear';
+      (confidentialTransport as any).sessionId = 'sess-ckpt-clear';
+      (confidentialTransport as any).ws = ws;
+      (confidentialTransport as any).channel = bch;
+      (confidentialTransport as any).attachChannelListener(ws, bch, 'did:dht:owner-ckpt-clear');
+      notify([{ jobId: 'j3', status: 'paused_unreachable' }]);
+      const clearFrame = await wch.sealFrame('checkpoint_reconciled', { outcomes: [] });
+      for (const fn of listeners.get('message') ?? []) {
+        fn({ data: JSON.stringify({ type: 'ciphertext_frame', frame: clearFrame }) });
+      }
+      await new Promise(resolve => setTimeout(resolve, 15));
+      expect(confidentialTransport.getPausedCheckpoints()).toEqual([]);
+      expect(updates.at(-1)).toEqual([]);
+      confidentialTransport.close(true);
+      wch.zeroize();
+    } finally {
+      unsub();
+      confidentialTransport.clearPausedCheckpoints();
+    }
+  });
+
+  it('shows stale-review reset message and refreshes list on confidential 404 REVIEW_NOT_FOUND', async () => {
+    const owner = 'did:dht:owner-stale-review';
+    const review = {
+      reviewId: 'rev-stale-1',
+      jobId: 'job-stale-1',
+      status: 'pending',
+      createdAt: '2026-12-27T00:00:00Z',
+      updatedAt: '2026-12-27T00:00:00Z',
+      candidate: {
+        module: 'https://enbox.id/modules/tasks/v1',
+        path: 'task',
+        operation: 'create',
+        data: { title: 'Test' },
+      },
+    } as any;
+
+    const snapSpy = spyOn(browserData, 'getSnapshot').mockReturnValue({ phase: 'connected', did: owner } as any);
+    const localAccessSpy = spyOn(browserData, 'localAccess').mockResolvedValue({
+      connectedDid: owner,
+      delegateDid: 'did:jwk:delegate-stale',
+    } as any);
+    const authSpy = spyOn(inferenceAuth, 'ensureInferenceSession').mockResolvedValue({
+      authenticated: true,
+      principal: 'did:jwk:delegate-stale',
+      ownerDid: owner,
+      canManageWorkspace: true,
+      expiresAt: new Date(Date.now() + 3600_000).toISOString(),
+      inferenceReady: true,
+    } as any);
+    const openSpy = spyOn(confidentialTransport, 'isSessionOpen').mockReturnValue(true);
+    const fetchSpy = spyOn(confidentialTransport, 'encryptedFetch').mockResolvedValue(
+      new Response(JSON.stringify({ error: 'Review not found', code: 'REVIEW_NOT_FOUND' }), {
+        status: 404,
+        headers: { 'Content-Type': 'application/json' },
+      }),
+    );
+
+    let decidedCalls = 0;
+    resetReviewStoreState();
+    try {
+      await submitReviewDecisions({
+        deciding: [review],
+        approving: [],
+        approve: false,
+        drafts: {},
+        groups: [],
+        automaticByModule: {},
+        canAutomateModule: () => false,
+        heading: 'Save this task',
+        onDecided: () => {
+          decidedCalls += 1;
+        },
+      });
+      expect(getReviewRequestState([review]).error).toBe(
+        'Your private session reset while idle, so this pending save expired — ask Briand to save it again.',
+      );
+      expect(decidedCalls).toBe(1);
+    } finally {
+      resetReviewStoreState();
+      fetchSpy.mockRestore();
+      openSpy.mockRestore();
+      authSpy.mockRestore();
+      localAccessSpy.mockRestore();
+      snapSpy.mockRestore();
+    }
   });
 });
 
