@@ -120,17 +120,10 @@ RUN set -euo pipefail \
       /opt/briand-worker/node_modules/vite-plugin-pwa \
       /opt/briand-worker/node_modules/workbox-* \
       /opt/briand-worker/node_modules/@fontsource-variable \
-      /opt/briand-worker/node_modules/recharts \
-      /opt/briand-worker/node_modules/leaflet \
-      /opt/briand-worker/node_modules/react \
-      /opt/briand-worker/node_modules/react-dom \
-      /opt/briand-worker/node_modules/lucide-react \
       /opt/briand-worker/node_modules/qrcode.react \
       /opt/briand-worker/node_modules/react-markdown \
       /opt/briand-worker/node_modules/remark-gfm \
       /opt/briand-worker/node_modules/concurrently \
-      /opt/briand-worker/node_modules/typescript \
-      /opt/briand-worker/node_modules/@types \
  && find /opt/briand-worker/packages -type f -name '*.test.ts' -delete \
  && find /opt/briand-worker/node_modules \( -path '*/@esbuild/*/bin/esbuild' -o -path '*/esbuild/bin/esbuild' \) -type f -exec chmod 0755 {} + \
  && test -x /opt/briand-worker/node_modules/@esbuild/linux-x64/bin/esbuild \

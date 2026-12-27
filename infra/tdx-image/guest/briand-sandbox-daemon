@@ -356,12 +356,15 @@ function runWithRunsc(req, runscPath = RUNSC_PATH) {
   const rootfsDir = path.join(stagingDir, 'rootfs');
   fs.mkdirSync(rootfsDir, { recursive: true, mode: 0o755 });
   let chowned = false;
+  let runscStarted = false;
 
   const cleanup = () => {
-    try {
-      spawnSync(runscPath, ['delete', '-force', containerId], { stdio: 'ignore', timeout: 5_000 });
-    } catch {
-      // ignore
+    if (runscStarted) {
+      try {
+        spawnSync(runscPath, ['delete', '-force', containerId], { stdio: 'ignore', timeout: 5_000 });
+      } catch {
+        // ignore
+      }
     }
     if (chowned) {
       try {
@@ -411,6 +414,7 @@ function runWithRunsc(req, runscPath = RUNSC_PATH) {
     let errLen = 0;
     let settled = false;
 
+    runscStarted = true;
     const child = spawn(runscPath, args, { stdio: ['ignore', 'pipe', 'pipe'] });
     const timer = setTimeout(() => {
       timedOut = true;
