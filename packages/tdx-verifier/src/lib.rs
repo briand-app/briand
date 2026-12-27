@@ -267,6 +267,29 @@ mod tests {
             VerifyResponse::Ok(_) => panic!("Expected MR_OWNER_MISMATCH"),
         }
 
+        // 5b. Empty allowed_mr_owners rejected with INVALID_POLICY (never skips MR_OWNER check)
+        let (coll_empty_owner, _) = collateral_from_sample_json(SAMPLE_COLLATERAL_V4);
+        let req_empty_owner = VerifyRequest {
+            quote: STANDARD.encode(SAMPLE_QUOTE_V4),
+            collateral: coll_empty_owner,
+            now_seconds: now_secs,
+            expected_report_data: STANDARD.encode(td10.report_data),
+            expected_mr_td: hex::encode(td10.mr_td),
+            expected_rt_mrs: None,
+            allowed_mr_owners: Some(vec![]),
+            expected_mr_config_id: None,
+            ccel: None,
+            require_ccel: false,
+            expected_cmdline: "x".to_string(),
+            expected_dm_verity_root_hash: "0".repeat(64),
+            reject_migratable: true,
+            allowed_tcb_statuses: allowed_statuses.clone(),
+        };
+        match verify_tdx_quote_prod(&req_empty_owner) {
+            VerifyResponse::Err(e) => assert_eq!(e.code, "INVALID_POLICY"),
+            VerifyResponse::Ok(_) => panic!("Expected INVALID_POLICY"),
+        }
+
         // 6. Expired CRL (advance now_secs past nextUpdate)
         let (coll_exp, _) = collateral_from_sample_json(SAMPLE_COLLATERAL_V4);
         let req_exp = VerifyRequest {
@@ -483,6 +506,33 @@ mod tests {
         extend_rtmr(&mut unbound_rtmrs[2], unbound_digest);
         let err_unbound = verify_ccel_and_boot_params(&unbound_ccel, &unbound_rtmrs, &cmdline, roothash).unwrap_err();
         assert_eq!(err_unbound.code, "CCEL_CMDLINE_MISSING");
+
+        // Valid briand-cmdline: placed in mr_index=4 (RTMR[3]) instead of mr_index=3 (RTMR[2]) is ignored
+        let mut briand_cmd_rtmr3_ccel = Vec::new();
+        briand_cmd_rtmr3_ccel.extend_from_slice(&build_ccel_entry(4, EV_IPL, cmd_digest, cmd_event.as_bytes()));
+        let mut briand_cmd_rtmr3 = [[0u8; 48]; 4];
+        extend_rtmr(&mut briand_cmd_rtmr3[3], cmd_digest);
+        let err_cmd_rtmr3 =
+            verify_ccel_and_boot_params(&briand_cmd_rtmr3_ccel, &briand_cmd_rtmr3, &cmdline, roothash).unwrap_err();
+        assert_eq!(err_cmd_rtmr3.code, "CCEL_CMDLINE_MISSING");
+
+        // Valid briand-dm-verity: placed in mr_index=4 (RTMR[3]) instead of mr_index=3 (RTMR[2]) is ignored
+        let verity_event = format!("briand-dm-verity:{roothash}");
+        let verity_digest: [u8; 48] = Sha384::digest(verity_event.as_bytes()).into();
+        // Use a cmdline without roothash so only the mr_index=4 briand-dm-verity event could supply it
+        let cmd_no_rh = "console=ttyS0";
+        let cmd_no_rh_ev = format!("briand-cmdline:{cmd_no_rh}");
+        let cmd_no_rh_digest: [u8; 48] = Sha384::digest(cmd_no_rh_ev.as_bytes()).into();
+        let mut briand_verity_only_ccel = Vec::new();
+        briand_verity_only_ccel.extend_from_slice(&build_ccel_entry(3, EV_IPL, cmd_no_rh_digest, cmd_no_rh_ev.as_bytes()));
+        briand_verity_only_ccel.extend_from_slice(&build_ccel_entry(4, EV_IPL, verity_digest, verity_event.as_bytes()));
+        let mut briand_verity_only_rtmrs = [[0u8; 48]; 4];
+        extend_rtmr(&mut briand_verity_only_rtmrs[2], cmd_no_rh_digest);
+        extend_rtmr(&mut briand_verity_only_rtmrs[3], verity_digest);
+        let err_verity_rtmr3 =
+            verify_ccel_and_boot_params(&briand_verity_only_ccel, &briand_verity_only_rtmrs, cmd_no_rh, roothash)
+                .unwrap_err();
+        assert_eq!(err_verity_rtmr3.code, "CCEL_DM_VERITY_MISSING");
     }
 
     #[test]

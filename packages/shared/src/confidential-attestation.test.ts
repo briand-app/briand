@@ -245,6 +245,21 @@ test('signed release manifest enforces pinned key, signature, expiry, channel, a
   const migRes = await verifySignedReleaseManifest(migratableOk, [pinned], { nowSeconds: NOW_TS });
   assert.equal(migRes.ok, false);
   if (!migRes.ok) assert.equal(migRes.code, 'MANIFEST_POLICY_WEAK');
+
+  // Empty allowedMrOwners: [] rejected with INVALID_POLICY (never skips MR_OWNER)
+  const emptyOwners = await signReleaseManifest(
+    makePayload({ measurements: { ...makePayload().measurements, allowedMrOwners: [] } }),
+    privateKey,
+    pinned.keyId,
+  );
+  const emptyOwnersRes = await verifySignedReleaseManifest(emptyOwners, [pinned], { nowSeconds: NOW_TS });
+  assert.equal(emptyOwnersRes.ok, false);
+  if (!emptyOwnersRes.ok) assert.equal(emptyOwnersRes.code, 'INVALID_POLICY');
+
+  // Omitted expectedChannel defaults to 'private-experimental' (staging manifest rejected by default)
+  const stagingDefault = await verifySignedReleaseManifest(stagingSigned, [pinned], { nowSeconds: NOW_TS });
+  assert.equal(stagingDefault.ok, false);
+  if (!stagingDefault.ok) assert.equal(stagingDefault.code, 'INVALID_MANIFEST');
 });
 
 test('clock sanity check enforces image build floor and ±5–10 min browser buffer', () => {

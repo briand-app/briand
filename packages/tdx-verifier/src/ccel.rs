@@ -335,8 +335,9 @@ pub(crate) fn replay_ccel_internal(
                     }
                     observed_cmdlines.push(cmd);
                 }
-            } else if event_type == EV_IPL || event_type == EV_EVENT_TAG {
+            } else if mr_index == 3 && (event_type == EV_IPL || event_type == EV_EVENT_TAG) {
                 // 2. Explicit Briand-tagged events (`briand-cmdline:`, `briand-dm-verity:`),
+                //    restricted to RTMR[2] (mr_index=3) matching GRUB `kernel_cmdline:`,
                 //    where the SHA-384 digest covers the full `event_data`.
                 if let Some(text) = decode_cmdline_bytes(event_data) {
                     if let Some(stripped) = text.strip_prefix("briand-cmdline:") {

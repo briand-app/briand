@@ -200,6 +200,7 @@ export interface TdxVerifierBackend {
 export type AttestationFailureCode =
   | 'INVALID_EVIDENCE'
   | 'INVALID_MANIFEST'
+  | 'INVALID_POLICY'
   | 'MANIFEST_KEY_UNTRUSTED'
   | 'MANIFEST_SIGNATURE_INVALID'
   | 'MANIFEST_EXPIRED'
@@ -411,14 +412,22 @@ export async function verifySignedReleaseManifest(
       reason: 'Release manifest must require DEBUG=0, PERFMON=0, and SEPT_VE_DISABLE=1.',
     };
   }
-  if (options?.expectedChannel && manifest.payload.channel !== options.expectedChannel) {
+  if (manifest.payload.measurements.allowedMrOwners?.length === 0) {
+    return {
+      ok: false,
+      code: 'INVALID_POLICY',
+      reason: 'allowedMrOwners must not be empty when specified.',
+    };
+  }
+  const expectedChannel = options?.expectedChannel ?? 'private-experimental';
+  if (manifest.payload.channel !== expectedChannel) {
     return {
       ok: false,
       code: 'INVALID_MANIFEST',
-      reason: `Manifest channel mismatch: expected ${options.expectedChannel}, got ${manifest.payload.channel}.`,
+      reason: `Manifest channel mismatch: expected ${expectedChannel}, got ${manifest.payload.channel}.`,
     };
   }
-  if (isProductionManifestPolicy(manifest.payload.channel, options?.expectedChannel)) {
+  if (isProductionManifestPolicy(manifest.payload.channel, expectedChannel)) {
     const strictErr = validateStrictProductionPolicy(manifest.payload);
     if (strictErr) {
       return { ok: false, code: 'MANIFEST_POLICY_WEAK', reason: strictErr };
@@ -561,9 +570,10 @@ export async function verifyAttestationEvidence(
     };
   }
 
+  const expectedChannel = params.expectedChannel ?? 'private-experimental';
   const manifestResult = await verifySignedReleaseManifest(bundle.manifest, params.pinnedManifestKeys, {
     nowSeconds: params.browserTimeSeconds,
-    expectedChannel: params.expectedChannel,
+    expectedChannel,
   });
   if (!manifestResult.ok) {
     return {
@@ -590,7 +600,7 @@ export async function verifyAttestationEvidence(
     };
   }
 
-  const strictProductionPolicy = isProductionManifestPolicy(manifest.channel, params.expectedChannel);
+  const strictProductionPolicy = isProductionManifestPolicy(manifest.channel, expectedChannel);
   const requireCompletePzid =
     strictProductionPolicy ||
     Boolean(manifest.measurements.allowedGcpProjects && manifest.measurements.allowedGcpProjects.length > 0) ||

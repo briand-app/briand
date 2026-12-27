@@ -501,6 +501,20 @@ export async function createConfidentialChannel(params: {
     let nextSendSeq = 0;
     let nextRecvSeq = 0;
     let zeroized = false;
+    let sealQueue: Promise<void> = Promise.resolve();
+    let openQueue: Promise<void> = Promise.resolve();
+
+    const runSerialized = <T>(which: 'seal' | 'open', fn: () => Promise<T>): Promise<T> => {
+      const prev = which === 'seal' ? sealQueue : openQueue;
+      const run = prev.then(fn, fn);
+      const tail = run.then(
+        () => undefined,
+        () => undefined,
+      );
+      if (which === 'seal') sealQueue = tail;
+      else openQueue = tail;
+      return run;
+    };
 
     const assertOpen = (): void => {
       if (zeroized) throw new Error('Confidential channel has been zeroized and closed.');
@@ -513,96 +527,98 @@ export async function createConfidentialChannel(params: {
 
     return {
       binding: frozenBinding,
-      async sealFrame<T = unknown>(type: string, payload: T): Promise<ConfidentialChannelFrame> {
-        assertOpen();
-        assertNonEmptyId(type, 'frame type', 64);
-        if (!Number.isSafeInteger(nextSendSeq)) {
-          throw new Error('Confidential channel send sequence exhausted.');
-        }
-        const seq = nextSendSeq;
-        nextSendSeq += 1;
-        const nonce = deriveSeqNonce(sendIvBase, seq);
-        const aad = buildFrameAad({
-          binding: frozenBinding,
-          senderRole: frozenBinding.role,
-          direction: sendDirection,
-          seq,
-          frameType: type,
+      sealFrame<T = unknown>(type: string, payload: T): Promise<ConfidentialChannelFrame> {
+        return runSerialized('seal', async () => {
+          assertOpen();
+          assertNonEmptyId(type, 'frame type', 64);
+          if (!Number.isSafeInteger(nextSendSeq)) {
+            throw new Error('Confidential channel send sequence exhausted.');
+          }
+          const seq = nextSendSeq;
+          nextSendSeq += 1;
+          const nonce = deriveSeqNonce(sendIvBase, seq);
+          const aad = buildFrameAad({
+            binding: frozenBinding,
+            senderRole: frozenBinding.role,
+            direction: sendDirection,
+            seq,
+            frameType: type,
+          });
+          const plaintext = encodeJsonPayload(payload, 'Channel frame');
+          const ciphertext = new Uint8Array(
+            await crypto.subtle.encrypt(
+              { name: 'AES-GCM', iv: nonce as BufferSource, additionalData: aad as BufferSource },
+              sendKey,
+              plaintext as BufferSource,
+            ),
+          );
+          return {
+            version: CONFIDENTIAL_CHANNEL_VERSION,
+            sessionId: frozenBinding.sessionId,
+            direction: sendDirection,
+            senderRole: frozenBinding.role,
+            seq,
+            type,
+            nonce: encodeBase64Url(nonce),
+            ciphertext: encodeBase64Url(ciphertext),
+          };
         });
-        const plaintext = encodeJsonPayload(payload, 'Channel frame');
-        const ciphertext = new Uint8Array(
-          await crypto.subtle.encrypt(
-            { name: 'AES-GCM', iv: nonce as BufferSource, additionalData: aad as BufferSource },
-            sendKey,
-            plaintext as BufferSource,
-          ),
-        );
-        return {
-          version: CONFIDENTIAL_CHANNEL_VERSION,
-          sessionId: frozenBinding.sessionId,
-          direction: sendDirection,
-          senderRole: frozenBinding.role,
-          seq,
-          type,
-          nonce: encodeBase64Url(nonce),
-          ciphertext: encodeBase64Url(ciphertext),
-        };
       },
-      async openFrame<T = unknown>(
-        frame: ConfidentialChannelFrame,
-      ): Promise<{ type: string; seq: number; payload: T }> {
-        assertOpen();
-        if (!frame || typeof frame !== 'object') {
-          throw new Error('Invalid confidential channel frame.');
-        }
-        if (frame.version !== CONFIDENTIAL_CHANNEL_VERSION) {
-          throw new Error(`Unsupported frame version: ${String(frame.version)}.`);
-        }
-        if (!constantTimeStringEqual(frame.sessionId, frozenBinding.sessionId)) {
-          throw new Error('Frame sessionId mismatch.');
-        }
-        if (!VALID_DIRECTIONS.has(frame.direction) || frame.direction !== recvDirection) {
-          throw new Error(`Frame direction mismatch: expected ${recvDirection}, got ${String(frame.direction)}.`);
-        }
-        if (frame.senderRole !== frozenBinding.peerRole) {
-          throw new Error(
-            `Frame senderRole mismatch: expected ${frozenBinding.peerRole}, got ${String(frame.senderRole)}.`,
+      openFrame<T = unknown>(frame: ConfidentialChannelFrame): Promise<{ type: string; seq: number; payload: T }> {
+        return runSerialized('open', async () => {
+          assertOpen();
+          if (!frame || typeof frame !== 'object') {
+            throw new Error('Invalid confidential channel frame.');
+          }
+          if (frame.version !== CONFIDENTIAL_CHANNEL_VERSION) {
+            throw new Error(`Unsupported frame version: ${String(frame.version)}.`);
+          }
+          if (!constantTimeStringEqual(frame.sessionId, frozenBinding.sessionId)) {
+            throw new Error('Frame sessionId mismatch.');
+          }
+          if (!VALID_DIRECTIONS.has(frame.direction) || frame.direction !== recvDirection) {
+            throw new Error(`Frame direction mismatch: expected ${recvDirection}, got ${String(frame.direction)}.`);
+          }
+          if (frame.senderRole !== frozenBinding.peerRole) {
+            throw new Error(
+              `Frame senderRole mismatch: expected ${frozenBinding.peerRole}, got ${String(frame.senderRole)}.`,
+            );
+          }
+          assertNonEmptyId(frame.type, 'frame type', 64);
+          if (!Number.isSafeInteger(frame.seq) || frame.seq < 0 || frame.seq !== nextRecvSeq) {
+            throw new Error(
+              `Frame sequence mismatch or replay rejected: expected ${nextRecvSeq}, got ${String(frame.seq)}.`,
+            );
+          }
+          const expectedNonce = deriveSeqNonce(recvIvBase, frame.seq);
+          const frameNonce = decodeBase64Url(frame.nonce, NONCE_BYTES);
+          if (!constantTimeEqual(frameNonce, expectedNonce)) {
+            throw new Error('Frame nonce does not match derived sequence nonce.');
+          }
+          const ciphertext = decodeBase64Url(frame.ciphertext);
+          if (ciphertext.byteLength < GCM_TAG_BYTES) {
+            throw new Error('Frame ciphertext too short.');
+          }
+          const aad = buildFrameAad({
+            binding: frozenBinding,
+            senderRole: frame.senderRole,
+            direction: frame.direction,
+            seq: frame.seq,
+            frameType: frame.type,
+          });
+          const plaintext = await crypto.subtle.decrypt(
+            { name: 'AES-GCM', iv: frameNonce as BufferSource, additionalData: aad as BufferSource },
+            recvKey,
+            ciphertext as BufferSource,
           );
-        }
-        assertNonEmptyId(frame.type, 'frame type', 64);
-        if (!Number.isSafeInteger(frame.seq) || frame.seq < 0 || frame.seq !== nextRecvSeq) {
-          throw new Error(
-            `Frame sequence mismatch or replay rejected: expected ${nextRecvSeq}, got ${String(frame.seq)}.`,
-          );
-        }
-        const expectedNonce = deriveSeqNonce(recvIvBase, frame.seq);
-        const frameNonce = decodeBase64Url(frame.nonce, NONCE_BYTES);
-        if (!constantTimeEqual(frameNonce, expectedNonce)) {
-          throw new Error('Frame nonce does not match derived sequence nonce.');
-        }
-        const ciphertext = decodeBase64Url(frame.ciphertext);
-        if (ciphertext.byteLength < GCM_TAG_BYTES) {
-          throw new Error('Frame ciphertext too short.');
-        }
-        const aad = buildFrameAad({
-          binding: frozenBinding,
-          senderRole: frame.senderRole,
-          direction: frame.direction,
-          seq: frame.seq,
-          frameType: frame.type,
+          // Advance sequence counter ONLY after AEAD authentication succeeds.
+          nextRecvSeq += 1;
+          return {
+            type: frame.type,
+            seq: frame.seq,
+            payload: JSON.parse(textDecoder.decode(plaintext)) as T,
+          };
         });
-        const plaintext = await crypto.subtle.decrypt(
-          { name: 'AES-GCM', iv: frameNonce as BufferSource, additionalData: aad as BufferSource },
-          recvKey,
-          ciphertext as BufferSource,
-        );
-        // Advance sequence counter ONLY after AEAD authentication succeeds.
-        nextRecvSeq += 1;
-        return {
-          type: frame.type,
-          seq: frame.seq,
-          payload: JSON.parse(textDecoder.decode(plaintext)) as T,
-        };
       },
       async confirmTag(): Promise<string> {
         assertOpen();
