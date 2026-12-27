@@ -38,7 +38,7 @@ jobs:
           sh -n infra/tdx-image/guest/briand-fetch-meta-and-lock
           sh -n infra/tdx-image/guest/initramfs/hook-briand-verity-root
           sh -n infra/tdx-image/guest/initramfs/local-top-briand-verity-root
-          python3 -m py_compile infra/tdx-image/pe-authenticode.py
+          python3 -c "import ast, pathlib; ast.parse(pathlib.Path('infra/tdx-image/pe-authenticode.py').read_text(encoding='utf-8'))"
           node --check infra/tdx-image/guest/briand-tdx-quote-daemon
           node --check infra/tdx-image/guest/briand-debug-proof
 
