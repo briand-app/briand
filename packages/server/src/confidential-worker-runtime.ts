@@ -290,7 +290,12 @@ export interface ConfidentialWorkerRuntimeOptions {
   onAudit?: (event: AuditEvent) => void;
   /** Optional job runner poll interval (ms). */
   pollMs?: number;
+  /** Optional retry delays (ms) for initial `ConfidentialDwnStateSync.hydrate()` attempts. */
+  stateSyncHydrateRetryDelaysMs?: readonly number[];
 }
+
+const STATE_SYNC_RPC_PATH_RE =
+  /^\/(?:api\/)?background\/(routines|briefings|memory\/dream|push\/preferences|push\/config)(?:\/|\?|$)/i;
 
 export interface EncryptedRpcRequest {
   requestId: string;
@@ -1533,6 +1538,20 @@ export class ConfidentialWorkerRuntime {
   }
 
   private async dispatchEncryptedRpc(dev: ActiveDeviceSession, rpcReq: EncryptedRpcRequest): Promise<void> {
+    if (this.stateSync && STATE_SYNC_RPC_PATH_RE.test(rpcReq.path)) {
+      const hydrated = await this.stateSync.ensureHydrated();
+      if (!hydrated) {
+        await this.sendRpcResponse(dev, {
+          requestId: rpcReq.requestId,
+          status: 503,
+          body: {
+            code: 'STATE_SYNC_UNHYDRATED',
+            error: 'Could not load your saved settings from your Enbox Node yet. Please try again in a moment.',
+          },
+        });
+        return;
+      }
+    }
     let response: EncryptedRpcResponse;
     if (this.options.onEncryptedRpc) {
       try {
@@ -1769,6 +1788,9 @@ export class ConfidentialWorkerRuntime {
       dwnBackend: this.dwnBackend,
       ledger: this.coordinator.jobs,
       nowMs: this.nowMs,
+      ...(this.options.stateSyncHydrateRetryDelaysMs
+        ? { hydrateRetryDelaysMs: this.options.stateSyncHydrateRetryDelaysMs }
+        : {}),
       onWarning: code => {
         this.audit('state_sync_warning', { code });
       },

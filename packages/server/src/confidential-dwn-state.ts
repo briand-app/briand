@@ -29,6 +29,8 @@ const DOMAIN_BY_STATE_KEY = new Map<string, LedgerStateDomain>(
 
 const DEFAULT_DEBOUNCE_MS = 250;
 const ACTIVITY_DEBOUNCE_MS = 5_000;
+const DEFAULT_HYDRATE_RETRY_DELAYS_MS: readonly number[] = [250, 750];
+const DEFAULT_BACKGROUND_HYDRATE_RETRY_BASE_MS = 5_000;
 const MAX_BRIEFINGS_PAYLOAD_BYTES = 220_000;
 const MAX_CATALOG_PAGES = 20;
 const HOUR_MS = 60 * 60 * 1_000;
@@ -60,6 +62,8 @@ export interface ConfidentialDwnStateSyncOptions {
   nowMs?: () => number;
   debounceMs?: number;
   activityDebounceMs?: number;
+  hydrateRetryDelaysMs?: readonly number[];
+  backgroundHydrateRetryBaseMs?: number;
   onWarning?: (code: string) => void;
 }
 
@@ -87,19 +91,38 @@ export class ConfidentialDwnStateSync {
   private readonly nowMs: () => number;
   private readonly debounceMs: number;
   private readonly activityDebounceMs: number;
+  private readonly hydrateRetryDelaysMs: readonly number[];
+  private readonly backgroundHydrateRetryBaseMs: number;
   private readonly slots: Record<LedgerStateDomain, DomainSyncSlot>;
+  private hydrateState: 'pending' | 'hydrated' | 'failed' = 'pending';
+  private hydrateInFlight?: Promise<boolean>;
+  private hydrateRetryTimer?: ReturnType<typeof setTimeout>;
+  private hydrateRetryAttempts = 0;
   private disposed = false;
 
   constructor(private readonly options: ConfidentialDwnStateSyncOptions) {
     this.nowMs = options.nowMs ?? (() => Date.now());
     this.debounceMs = Math.max(0, options.debounceMs ?? DEFAULT_DEBOUNCE_MS);
     this.activityDebounceMs = Math.max(this.debounceMs, options.activityDebounceMs ?? ACTIVITY_DEBOUNCE_MS);
+    this.hydrateRetryDelaysMs = options.hydrateRetryDelaysMs ?? DEFAULT_HYDRATE_RETRY_DELAYS_MS;
+    this.backgroundHydrateRetryBaseMs = Math.max(
+      0,
+      options.backgroundHydrateRetryBaseMs ?? DEFAULT_BACKGROUND_HYDRATE_RETRY_BASE_MS,
+    );
     this.slots = {
       routines: { dirty: false, activityOnly: false, retryAttempts: 0 },
       briefings: { dirty: false, activityOnly: false, retryAttempts: 0 },
       dream: { dirty: false, activityOnly: false, retryAttempts: 0 },
       'notification-prefs': { dirty: false, activityOnly: false, retryAttempts: 0 },
     };
+  }
+
+  isHydrated(): boolean {
+    return this.hydrateState === 'hydrated';
+  }
+
+  ensureHydrated(): Promise<boolean> {
+    return this.hydrateState === 'hydrated' ? Promise.resolve(true) : this.hydrate();
   }
 
   private warn(code: string): void {
@@ -153,14 +176,61 @@ export class ConfidentialDwnStateSync {
     return all;
   }
 
-  async hydrate(): Promise<void> {
-    if (this.disposed) return;
-    let records: BackgroundDataRecord[];
-    try {
-      records = await this.queryCatalogRecords();
-    } catch {
-      this.warn('STATE_HYDRATE_QUERY_FAILED');
-      return;
+  private scheduleBackgroundHydrateRetry(): void {
+    if (this.disposed || this.hydrateState === 'hydrated' || this.hydrateRetryTimer) return;
+    const delay = Math.min(
+      30_000,
+      Math.max(50, this.backgroundHydrateRetryBaseMs) * 2 ** Math.min(this.hydrateRetryAttempts, 5),
+    );
+    this.hydrateRetryAttempts += 1;
+    this.hydrateRetryTimer = setTimeout(() => {
+      this.hydrateRetryTimer = undefined;
+      void this.hydrate();
+    }, delay);
+    this.hydrateRetryTimer.unref?.();
+  }
+
+  async hydrate(): Promise<boolean> {
+    if (this.disposed) return false;
+    if (this.hydrateState === 'hydrated') return true;
+    if (this.hydrateInFlight) return this.hydrateInFlight;
+    const run = this.runHydrate().finally(() => {
+      if (this.hydrateInFlight === run) this.hydrateInFlight = undefined;
+    });
+    this.hydrateInFlight = run;
+    return run;
+  }
+
+  private async runHydrate(): Promise<boolean> {
+    if (this.hydrateRetryTimer) {
+      clearTimeout(this.hydrateRetryTimer);
+      this.hydrateRetryTimer = undefined;
+    }
+    let records: BackgroundDataRecord[] | undefined;
+    for (let attempt = 0; attempt <= this.hydrateRetryDelaysMs.length; attempt += 1) {
+      if (this.disposed) return false;
+      try {
+        records = await this.queryCatalogRecords();
+        break;
+      } catch {
+        if (attempt < this.hydrateRetryDelaysMs.length) {
+          const delayMs = Math.max(0, this.hydrateRetryDelaysMs[attempt] ?? 0);
+          if (delayMs > 0) {
+            await new Promise<void>(resolve => {
+              const timer = setTimeout(resolve, delayMs);
+              timer.unref?.();
+            });
+          }
+        }
+      }
+    }
+    if (!records || this.disposed) {
+      if (!this.disposed) {
+        this.hydrateState = 'failed';
+        this.warn('STATE_HYDRATE_QUERY_FAILED');
+        this.scheduleBackgroundHydrateRetry();
+      }
+      return false;
     }
 
     const latestByDomain = new Map<LedgerStateDomain, BackgroundDataRecord>();
@@ -188,27 +258,51 @@ export class ConfidentialDwnStateSync {
         continue;
       }
       try {
-        this.applyHydratedDomain(domain, value);
+        this.applyHydratedDomain(domain, value, slot.dirty, slot.activityOnly);
         // Compute canonical snapshot from the live ledger state so unchanged domains skip redundant writes.
-        slot.lastSnapshot = canonicalJson(this.buildDomainValue(domain));
+        // Leave lastSnapshot unset for dirty domains so delayed hydration persists merged local+remote state.
+        if (!slot.dirty) {
+          slot.lastSnapshot = canonicalJson(this.buildDomainValue(domain));
+        }
       } catch {
         this.warn('STATE_HYDRATE_DOMAIN_FAILED');
       }
     }
+
+    this.hydrateState = 'hydrated';
+    this.hydrateRetryAttempts = 0;
+    for (const domain of ALL_DOMAINS) {
+      if (this.slots[domain].dirty && !this.disposed) {
+        void this.triggerDomainWrite(domain);
+      }
+    }
+    return true;
   }
 
-  private applyHydratedDomain(domain: LedgerStateDomain, value: Record<string, unknown>): void {
+  private applyHydratedDomain(
+    domain: LedgerStateDomain,
+    value: Record<string, unknown>,
+    localDirty = false,
+    localActivityOnly = false,
+  ): void {
     const owner = this.options.ownerDid;
     this.options.ledger.withStateChangeSuppressed(() => {
       if (domain === 'routines') {
         const routines = Array.isArray(value.routines) ? value.routines : [];
         const schedules = Array.isArray(value.schedules) ? value.schedules : [];
+        const existingRoutineIds = localDirty
+          ? new Set(this.options.ledger.listRoutines(owner).map(item => item.id))
+          : null;
+        const existingScheduleIds = localDirty
+          ? new Set(this.options.ledger.listSchedules(owner).map(item => item.id))
+          : null;
         const routineById = new Map<string, RoutineDefinition>();
         for (const raw of routines) {
           if (!isRecord(raw) || typeof raw.id !== 'string' || typeof raw.name !== 'string') continue;
           const routine = raw as unknown as RoutineDefinition;
-          this.options.ledger.upsertRoutine(owner, routine);
           routineById.set(routine.id, routine);
+          if (existingRoutineIds?.has(routine.id)) continue;
+          this.options.ledger.upsertRoutine(owner, routine);
         }
         for (const rawSched of schedules) {
           if (
@@ -220,6 +314,7 @@ export class ConfidentialDwnStateSync {
           ) {
             continue;
           }
+          if (existingScheduleIds?.has(rawSched.id)) continue;
           const routine = routineById.get(rawSched.routineId);
           const parsedNext = parseEpochMs(rawSched.nextRunAt);
           const nextRunAt =
@@ -248,15 +343,19 @@ export class ConfidentialDwnStateSync {
 
       if (domain === 'briefings') {
         const briefings = Array.isArray(value.briefings) ? value.briefings : [];
+        const existingBriefingIds = localDirty
+          ? new Set(this.options.ledger.listBriefings(owner, MAX_BRIEFINGS_PER_OWNER).map(item => item.id))
+          : null;
         for (const raw of briefings) {
           if (!isRecord(raw) || typeof raw.id !== 'string' || typeof raw.routineId !== 'string') continue;
+          if (existingBriefingIds?.has(raw.id)) continue;
           this.options.ledger.saveBriefing(owner, raw as unknown as RoutineBriefing);
         }
         return;
       }
 
       if (domain === 'dream') {
-        if (isRecord(value.config)) {
+        if (isRecord(value.config) && !(localDirty && !localActivityOnly)) {
           const rawConfig = value.config;
           const intervalHours =
             typeof rawConfig.intervalHours === 'number' &&
@@ -280,9 +379,15 @@ export class ConfidentialDwnStateSync {
           });
         }
         if (value.lastActivityAt !== undefined || value.lastDreamAt !== undefined || value.dreamMeta !== undefined) {
-          const lastActivityAt = parseEpochMs(value.lastActivityAt) ?? 0;
-          const lastDreamAt = parseEpochMs(value.lastDreamAt) ?? 0;
-          const dreamMeta = isRecord(value.dreamMeta) ? (value.dreamMeta as unknown as DreamRunMeta) : undefined;
+          const remoteLastActivityAt = parseEpochMs(value.lastActivityAt) ?? 0;
+          const remoteLastDreamAt = parseEpochMs(value.lastDreamAt) ?? 0;
+          const current = localDirty ? this.options.ledger.getOwnerActivity(owner) : undefined;
+          const lastActivityAt = current
+            ? Math.max(current.lastActivityAt, remoteLastActivityAt)
+            : remoteLastActivityAt;
+          const lastDreamAt = current ? Math.max(current.lastDreamAt, remoteLastDreamAt) : remoteLastDreamAt;
+          const remoteDreamMeta = isRecord(value.dreamMeta) ? (value.dreamMeta as unknown as DreamRunMeta) : undefined;
+          const dreamMeta = localDirty ? (current?.dreamMeta ?? remoteDreamMeta) : remoteDreamMeta;
           this.options.ledger.restoreOwnerActivity(owner, {
             lastActivityAt,
             lastDreamAt,
@@ -292,7 +397,7 @@ export class ConfidentialDwnStateSync {
         return;
       }
 
-      if (domain === 'notification-prefs' && isRecord(value.prefs)) {
+      if (domain === 'notification-prefs' && isRecord(value.prefs) && !localDirty) {
         this.options.ledger.setNotificationPreferences(owner, value.prefs as Partial<NotificationPreferences>);
       }
     });
@@ -374,6 +479,15 @@ export class ConfidentialDwnStateSync {
 
   private async drainDomain(domain: LedgerStateDomain): Promise<void> {
     const slot = this.slots[domain];
+    if (!slot.dirty || this.disposed) return;
+    if (this.hydrateState !== 'hydrated') {
+      const hydrated = await this.hydrate();
+      if (!hydrated || this.disposed) {
+        this.warn('STATE_WRITE_BLOCKED_UNHYDRATED');
+        this.scheduleBackgroundHydrateRetry();
+        return;
+      }
+    }
     while (slot.dirty && !this.disposed) {
       slot.dirty = false;
       slot.activityOnly = false;
@@ -492,6 +606,10 @@ export class ConfidentialDwnStateSync {
 
   dispose(): void {
     this.disposed = true;
+    if (this.hydrateRetryTimer) {
+      clearTimeout(this.hydrateRetryTimer);
+      this.hydrateRetryTimer = undefined;
+    }
     for (const domain of ALL_DOMAINS) {
       const slot = this.slots[domain];
       if (slot.timer) {

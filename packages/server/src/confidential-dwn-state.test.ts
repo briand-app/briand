@@ -252,6 +252,12 @@ async function bootAndBindRuntime(input: {
   semanticIndex?: MemorySemanticIndex;
   safety?: SafetyChecker;
   dwnBackendOverrides?: Partial<ConfidentialDwnBackend>;
+  onEncryptedRpc?: (req: { requestId: string; method: string; path: string; body?: unknown }) => Promise<{
+    requestId: string;
+    status: number;
+    body: unknown;
+  }>;
+  stateSyncHydrateRetryDelaysMs?: readonly number[];
   pollMs?: number;
 }) {
   const workDir = await mkdtemp(join(tmpdir(), 'briand-state-rt-'));
@@ -268,6 +274,8 @@ async function bootAndBindRuntime(input: {
     queueClient: input.queueClient,
     semanticIndex: input.semanticIndex,
     safety: input.safety,
+    onEncryptedRpc: input.onEncryptedRpc,
+    stateSyncHydrateRetryDelaysMs: input.stateSyncHydrateRetryDelaysMs,
     pollMs: input.pollMs ?? 40,
     webSocketCtor: harness.FakeWebSocket as unknown as new (url: string) => WebSocketLike,
     nowMs: input.nowMs,
@@ -1118,6 +1126,298 @@ describe('Encrypted DWN workspace state persistence (Wave 2)', () => {
       dynamicBraveKey = 'BSA_dynamic_secret_token_987654321';
       const blocked = await dynamicGuarded.run({ messages: [{ role: 'user', content: 'Say hi' }] });
       assert.equal(blocked.finishReason, 'policy_blocked');
+    } finally {
+      await rt.cleanup();
+    }
+  });
+
+  it('retries transient startup catalog query failures and restores saved routines, briefings, and prefs', async () => {
+    const store = new FakePrivateDwnStore();
+    const base = store.asBackend();
+    await base.execute(
+      {
+        operation: 'commit',
+        module: BRIAND_PRIVATE_PROTOCOL_URI,
+        path: 'catalog',
+        operationId: 'seed-routines',
+        tags: { key: STATE_KEY_BY_DOMAIN.routines },
+        data: {
+          key: STATE_KEY_BY_DOMAIN.routines,
+          updatedAt: new Date(NOW_MS).toISOString(),
+          value: {
+            schemaVersion: 1,
+            routines: [
+              { id: 'rt-1', name: 'Morning Briefing', kind: 'briefing', prompt: 'p1', cadence: 'daily', enabled: true },
+              { id: 'rt-2', name: 'Evening Check', kind: 'briefing', prompt: 'p2', cadence: 'daily', enabled: true },
+            ],
+            schedules: [],
+          },
+        },
+      },
+      () => {},
+    );
+    await base.execute(
+      {
+        operation: 'commit',
+        module: BRIAND_PRIVATE_PROTOCOL_URI,
+        path: 'catalog',
+        operationId: 'seed-briefings',
+        tags: { key: STATE_KEY_BY_DOMAIN.briefings },
+        data: {
+          key: STATE_KEY_BY_DOMAIN.briefings,
+          updatedAt: new Date(NOW_MS).toISOString(),
+          value: {
+            schemaVersion: 1,
+            briefings: [
+              {
+                id: 'br-1',
+                routineId: 'rt-1',
+                routineName: 'Morning Briefing',
+                title: 'Today',
+                summary: 'All clear',
+                createdAt: new Date(NOW_MS).toISOString(),
+              },
+            ],
+          },
+        },
+      },
+      () => {},
+    );
+    await base.execute(
+      {
+        operation: 'commit',
+        module: BRIAND_PRIVATE_PROTOCOL_URI,
+        path: 'catalog',
+        operationId: 'seed-prefs',
+        tags: { key: STATE_KEY_BY_DOMAIN['notification-prefs'] },
+        data: {
+          key: STATE_KEY_BY_DOMAIN['notification-prefs'],
+          updatedAt: new Date(NOW_MS).toISOString(),
+          value: { schemaVersion: 1, prefs: { notifyWatchAlert: false } },
+        },
+      },
+      () => {},
+    );
+
+    let queryAttempts = 0;
+    const flakyBackend: Pick<ConfidentialDwnBackend, 'execute'> = {
+      execute: async (op, assertActive, hooks) => {
+        if (op.operation === 'query') {
+          queryAttempts += 1;
+          if (queryAttempts <= 2) {
+            throw new Error('transient DWN outage');
+          }
+        }
+        return base.execute(op, assertActive, hooks);
+      },
+    };
+
+    const ledger = new BackgroundJobLedger({
+      path: ':memory:',
+      secret: crypto.getRandomValues(new Uint8Array(32)),
+      now: () => NOW_MS,
+    });
+    const warnings: string[] = [];
+    const sync = new ConfidentialDwnStateSync({
+      ownerDid: OWNER_DID,
+      dwnBackend: flakyBackend,
+      ledger,
+      nowMs: () => NOW_MS,
+      debounceMs: 5,
+      hydrateRetryDelaysMs: [5, 5],
+      onWarning: code => warnings.push(code),
+    });
+    try {
+      const ok = await sync.hydrate();
+      assert.equal(ok, true);
+      assert.equal(sync.isHydrated(), true);
+      assert.equal(queryAttempts, 3);
+      assert.deepEqual(
+        ledger
+          .listRoutines(OWNER_DID)
+          .map(r => r.id)
+          .sort(),
+        ['rt-1', 'rt-2'],
+      );
+      assert.equal(ledger.listBriefings(OWNER_DID, 10).length, 1);
+      assert.equal(ledger.getNotificationPreferences(OWNER_DID).notifyWatchAlert, false);
+      assert.equal(warnings.includes('STATE_HYDRATE_QUERY_FAILED'), false);
+    } finally {
+      sync.dispose();
+      ledger.close();
+    }
+  });
+
+  it('blocks DWN writes when startup hydration fails so existing routines are never wiped, then merges on recovery', async () => {
+    const store = new FakePrivateDwnStore();
+    const base = store.asBackend();
+    const seedRes = await base.execute(
+      {
+        operation: 'commit',
+        module: BRIAND_PRIVATE_PROTOCOL_URI,
+        path: 'catalog',
+        operationId: 'seed-routines-wipe-guard',
+        tags: { key: STATE_KEY_BY_DOMAIN.routines },
+        data: {
+          key: STATE_KEY_BY_DOMAIN.routines,
+          updatedAt: new Date(NOW_MS).toISOString(),
+          value: {
+            schemaVersion: 1,
+            routines: [
+              { id: 'rt-keep-1', name: 'Keep One', kind: 'briefing', prompt: 'p1', cadence: 'daily', enabled: true },
+              { id: 'rt-keep-2', name: 'Keep Two', kind: 'briefing', prompt: 'p2', cadence: 'daily', enabled: true },
+            ],
+            schedules: [],
+          },
+        },
+      },
+      () => {},
+    );
+    assert.ok(seedRes.recordId);
+
+    let failQueries = true;
+    let commitCalls = 0;
+    const backend: Pick<ConfidentialDwnBackend, 'execute'> = {
+      execute: async (op, assertActive, hooks) => {
+        if (op.operation === 'query' && failQueries) {
+          throw new Error('DWN unreachable');
+        }
+        if (op.operation === 'commit') {
+          commitCalls += 1;
+        }
+        return base.execute(op, assertActive, hooks);
+      },
+    };
+
+    const ledger = new BackgroundJobLedger({
+      path: ':memory:',
+      secret: crypto.getRandomValues(new Uint8Array(32)),
+      now: () => NOW_MS,
+    });
+    const warnings: string[] = [];
+    const sync = new ConfidentialDwnStateSync({
+      ownerDid: OWNER_DID,
+      dwnBackend: backend,
+      ledger,
+      nowMs: () => NOW_MS,
+      debounceMs: 5,
+      hydrateRetryDelaysMs: [5, 5],
+      backgroundHydrateRetryBaseMs: 60_000,
+      onWarning: code => warnings.push(code),
+    });
+    try {
+      const ok = await sync.hydrate();
+      assert.equal(ok, false);
+      assert.equal(sync.isHydrated(), false);
+      assert.ok(warnings.includes('STATE_HYDRATE_QUERY_FAILED'));
+
+      ledger.upsertRoutine(OWNER_DID, {
+        id: 'rt-new-3',
+        name: 'New Three',
+        kind: 'briefing',
+        prompt: 'p3',
+        cadence: 'daily',
+        allowWebSearch: false,
+        stageReviews: false,
+        notifyPush: false,
+        enabled: true,
+        hourLocal: 9,
+        timeZone: 'UTC',
+        createdAt: new Date(NOW_MS).toISOString(),
+        updatedAt: new Date(NOW_MS).toISOString(),
+      });
+      sync.markDirty('routines');
+      await sync.flush(200);
+
+      assert.equal(commitCalls, 0);
+      assert.ok(warnings.includes('STATE_WRITE_BLOCKED_UNHYDRATED'));
+      const untouched = store.records.get(seedRes.recordId!)?.data as {
+        value: { routines: Array<{ id: string }> };
+      };
+      assert.deepEqual(
+        untouched.value.routines.map(r => r.id),
+        ['rt-keep-1', 'rt-keep-2'],
+      );
+
+      // Recover DWN and ensure delayed hydration merges [rt-keep-1, rt-keep-2, rt-new-3] onto the original recordId.
+      failQueries = false;
+      const recovered = await sync.ensureHydrated();
+      assert.equal(recovered, true);
+      assert.equal(sync.isHydrated(), true);
+      await sync.flush(500);
+
+      assert.ok(commitCalls >= 1);
+      const merged = store.records.get(seedRes.recordId!)?.data as {
+        value: { routines: Array<{ id: string }> };
+      };
+      assert.deepEqual(merged.value.routines.map(r => r.id).sort(), ['rt-keep-1', 'rt-keep-2', 'rt-new-3']);
+      assert.equal(store.records.size, 1);
+    } finally {
+      sync.dispose();
+      ledger.close();
+    }
+  });
+
+  it('guards encrypted routine/settings RPCs with 503 STATE_SYNC_UNHYDRATED until catalog hydration succeeds', async () => {
+    const store = new FakePrivateDwnStore();
+    const base = store.asBackend();
+    const kUser = crypto.getRandomValues(new Uint8Array(32));
+    let failCatalogQueries = true;
+    let rpcInvocations = 0;
+
+    const rt = await bootAndBindRuntime({
+      sessionId: 'sess-unhydrated-rpc-1',
+      store,
+      kUser,
+      nowMs: () => NOW_MS,
+      stateSyncHydrateRetryDelaysMs: [5, 5],
+      dwnBackendOverrides: {
+        execute: async (op, assertActive, hooks) => {
+          if (op.operation === 'query' && op.path === 'catalog' && failCatalogQueries) {
+            throw new Error('catalog outage');
+          }
+          return base.execute(op, assertActive, hooks);
+        },
+      },
+      onEncryptedRpc: async req => {
+        rpcInvocations += 1;
+        return { requestId: req.requestId, status: 200, body: { ok: true } };
+      },
+    });
+    try {
+      const sendRpc = async (requestId: string, minCount: number) => {
+        rt.harness.deliver({
+          type: 'ciphertext_frame',
+          v: 1,
+          sessionId: 'sess-unhydrated-rpc-1',
+          deviceId: 'dv_state_1',
+          frame: await rt.channel.sealFrame('rpc.request', {
+            requestId,
+            method: 'POST',
+            path: '/api/background/routines',
+            body: { name: 'Should Wait' },
+          }),
+        });
+        const frame = await rt.harness.waitForSent('ciphertext_frame', minCount);
+        return rt.channel.openFrame<{ requestId: string; status: number; body: { code?: string; ok?: boolean } }>(
+          frame.frame,
+        );
+      };
+
+      // Frame #1 was session.ready, so first RPC response is frame #2.
+      const blocked = await sendRpc('rpc-unhydrated-1', 2);
+      assert.equal(blocked.type, 'rpc.response');
+      assert.equal(blocked.payload.status, 503);
+      assert.equal(blocked.payload.body.code, 'STATE_SYNC_UNHYDRATED');
+      assert.equal(rpcInvocations, 0);
+
+      // Once DWN recovers, retry succeeds cleanly.
+      failCatalogQueries = false;
+      const ok = await sendRpc('rpc-unhydrated-2', 3);
+      assert.equal(ok.type, 'rpc.response');
+      assert.equal(ok.payload.status, 200);
+      assert.equal(ok.payload.body.ok, true);
+      assert.equal(rpcInvocations, 1);
     } finally {
       await rt.cleanup();
     }

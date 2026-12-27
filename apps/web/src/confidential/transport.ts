@@ -1075,6 +1075,11 @@ export class ConfidentialTransport {
         stopAttemptPing();
         clearSavedConfidentialSession(ownerDid);
         ws.close(1008, 'attestation_failed');
+        if (verified.code !== 'CLOCK_SKEW' && verified.code !== 'CLOCK_BEFORE_BUILD_TIME') {
+          await this.relayFetch(`/v1/sessions/${encodeURIComponent(sessionId)}`, { method: 'DELETE' }, ownerDid).catch(
+            () => {},
+          );
+        }
         const err = new Error(verified.userMessage) as Error & { code?: string };
         err.code = verified.code;
         throw err;
