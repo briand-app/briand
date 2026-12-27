@@ -3605,7 +3605,12 @@ describe('ConfidentialWorkerRuntime (v:1 relay wire contract, revocation, crash 
           grantGeneration: 1,
           allowedProtocols: [BRIAND_PRIVATE_PROTOCOL_URI],
           delegatedDwnSession: { delegatePortableDid: { uri: `did:jwk:${deviceId}` } },
-          userKey: { schemaVersion: 1, keyId, kUser: encodeBase64Url(kUser), createdAt: new Date(NOW_MS).toISOString() },
+          userKey: {
+            schemaVersion: 1,
+            keyId,
+            kUser: encodeBase64Url(kUser),
+            createdAt: new Date(NOW_MS).toISOString(),
+          },
         });
         harness.deliver({
           type: 'ciphertext_frame',
@@ -3665,17 +3670,31 @@ describe('ConfidentialWorkerRuntime (v:1 relay wire contract, revocation, crash 
       inference: makeMockInference(),
       queueClient: {
         async submitJob() {},
-        async fetchJob() { return undefined; },
-        async listPendingJobs() { return []; },
-        async listPendingCheckpoints() { return []; },
-        async putCheckpoint() { return { ok: true }; },
+        async fetchJob() {
+          return undefined;
+        },
+        async listPendingJobs() {
+          return [];
+        },
+        async listPendingCheckpoints() {
+          return [];
+        },
+        async putCheckpoint() {
+          return { ok: true };
+        },
         async confirmCheckpoint({ jobId }: { jobId: string }) {
           confirmed.push(jobId);
           return { ok: true };
         },
-        async putResult() { return { ok: true }; },
-        async putError() { return { ok: true }; },
-        async postEvent() { return { ok: true }; },
+        async putResult() {
+          return { ok: true };
+        },
+        async putError() {
+          return { ok: true };
+        },
+        async postEvent() {
+          return { ok: true };
+        },
       } as unknown as ConfidentialQueueClient,
       dwnBackend: makeMockDwn({
         async verifyDeviceDelegate(proof) {

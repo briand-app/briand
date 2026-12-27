@@ -1148,12 +1148,19 @@ export class ConfidentialWorkerRuntime {
           await this.sendToDevice(dev, 'rpc.response', {
             requestId,
             status,
-            body: { code, error: isSecurityError ? 'Could not verify session credentials.' : 'Session initialization failed transiently. Please retry.' },
+            body: {
+              code,
+              error: isSecurityError
+                ? 'Could not verify session credentials.'
+                : 'Session initialization failed transiently. Please retry.',
+            },
           });
         } else {
           await this.sendToDevice(dev, 'error', {
             code,
-            message: isSecurityError ? 'Could not verify session credentials.' : 'Session initialization failed transiently. Please retry.',
+            message: isSecurityError
+              ? 'Could not verify session credentials.'
+              : 'Session initialization failed transiently. Please retry.',
           });
         }
         dev.zeroized = true;
