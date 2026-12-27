@@ -13,6 +13,7 @@ let pinnedManifestKeysOverride: readonly PinnedManifestPublicKey[] | undefined;
 let imageBuildTimeOverride: number | undefined;
 let relayOriginOverride: string | undefined;
 let expectedReleaseChannelOverride: ReleaseManifestPayload['channel'] | undefined;
+let expectedTrustRootsSha256Override: string | undefined;
 let keyLockerEnabledOverride: boolean | undefined;
 
 const VALID_RELEASE_CHANNELS = new Set<ReleaseManifestPayload['channel']>([
@@ -124,6 +125,16 @@ export function getExpectedReleaseChannel(): ReleaseManifestPayload['channel'] {
 
 export function setExpectedReleaseChannelForTesting(channel: ReleaseManifestPayload['channel'] | undefined): void {
   expectedReleaseChannelOverride = channel;
+}
+
+export function getExpectedTrustRootsSha256(): string | undefined {
+  if (expectedTrustRootsSha256Override !== undefined) return expectedTrustRootsSha256Override;
+  const raw = readEnvFlag('VITE_CONFIDENTIAL_TRUST_ROOTS_SHA256')?.trim().toLowerCase();
+  return raw || undefined;
+}
+
+export function setExpectedTrustRootsSha256ForTesting(sha256: string | undefined): void {
+  expectedTrustRootsSha256Override = sha256 === undefined ? undefined : sha256.trim().toLowerCase();
 }
 
 export function isKeyLockerEnabled(): boolean {

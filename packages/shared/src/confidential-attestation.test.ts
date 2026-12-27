@@ -62,6 +62,7 @@ function makePayload(overrides?: Partial<ReleaseManifestPayload>): ReleaseManife
       rejectMigratable: true,
     },
     trustRootsSha256: '44'.repeat(32),
+    secureBootMode: 'custom-uefi',
     buildFingerprint: 'sha256:deadbeef',
     ...overrides,
   };
@@ -102,8 +103,27 @@ test('signed release manifest enforces pinned key, signature, expiry, channel, a
   const ok = await verifySignedReleaseManifest(signed, [pinned], {
     nowSeconds: NOW_TS,
     expectedChannel: 'private-experimental',
+    expectedTrustRootsSha256: payload.trustRootsSha256,
   });
   assert.equal(ok.ok, true);
+
+  // Pinned trustRootsSha256 mismatch rejected
+  const badRoots = await verifySignedReleaseManifest(signed, [pinned], {
+    nowSeconds: NOW_TS,
+    expectedChannel: 'private-experimental',
+    expectedTrustRootsSha256: 'ff'.repeat(32),
+  });
+  assert.equal(badRoots.ok, false);
+  if (!badRoots.ok) assert.equal(badRoots.code, 'TRUST_ROOTS_MISMATCH');
+
+  // Production manifest without custom-uefi Secure Boot rejected
+  const sbOffSigned = await signReleaseManifest(makePayload({ secureBootMode: 'off' }), privateKey, pinned.keyId);
+  const sbOff = await verifySignedReleaseManifest(sbOffSigned, [pinned], {
+    nowSeconds: NOW_TS,
+    expectedChannel: 'private-experimental',
+  });
+  assert.equal(sbOff.ok, false);
+  if (!sbOff.ok) assert.equal(sbOff.code, 'INSECURE_BOOT_MODE');
 
   // Untrusted keyId
   const wrongKey = await verifySignedReleaseManifest(signed, [{ ...pinned, keyId: 'other-key' }], {

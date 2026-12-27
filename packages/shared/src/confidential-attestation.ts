@@ -210,6 +210,8 @@ export type AttestationFailureCode =
   | 'BROWSER_CLOCK_BEFORE_IMAGE_BUILD'
   | 'CLOCK_SKEW_EXCEEDED'
   | 'CHANNEL_MISMATCH'
+  | 'INSECURE_BOOT_MODE'
+  | 'TRUST_ROOTS_MISMATCH'
   | 'GCP_PZID_REJECTED'
   | 'CCEL_MISSING'
   | 'QUOTE_VERIFICATION_FAILED';
@@ -387,10 +389,25 @@ function validateStrictProductionPolicy(payload: ReleaseManifestPayload): string
  * Enforces `DEBUG=0`, `PERFMON=0`, `SEPT_VE_DISABLE=1`, channel match, manifest expiry,
  * and full production policy whenever `private-experimental` is active or expected.
  */
+function constantTimeEqualStr(a: string, b: string): boolean {
+  if (a.length !== b.length) return false;
+  let diff = 0;
+  for (let i = 0; i < a.length; i += 1) {
+    diff |= a.charCodeAt(i) ^ b.charCodeAt(i);
+  }
+  return diff === 0;
+}
+
 export async function verifySignedReleaseManifest(
   manifest: SignedReleaseManifest,
   pinnedPublicKeys: readonly PinnedManifestPublicKey[],
-  options?: { nowSeconds?: number; expectedChannel?: ReleaseManifestPayload['channel']; skipExpiryCheck?: boolean },
+  options?: {
+    nowSeconds?: number;
+    expectedChannel?: ReleaseManifestPayload['channel'];
+    skipExpiryCheck?: boolean;
+    expectedTrustRootsSha256?: string;
+    requireCustomSecureBoot?: boolean;
+  },
 ): Promise<ManifestVerificationResult> {
   if (!manifest || typeof manifest !== 'object') {
     return { ok: false, code: 'INVALID_MANIFEST', reason: 'Missing signed release manifest.' };
@@ -431,6 +448,26 @@ export async function verifySignedReleaseManifest(
     const strictErr = validateStrictProductionPolicy(manifest.payload);
     if (strictErr) {
       return { ok: false, code: 'MANIFEST_POLICY_WEAK', reason: strictErr };
+    }
+    if (options?.requireCustomSecureBoot !== false && manifest.payload.secureBootMode !== 'custom-uefi') {
+      return {
+        ok: false,
+        code: 'INSECURE_BOOT_MODE',
+        reason: 'Production release manifest must enforce secureBootMode="custom-uefi".',
+      };
+    }
+  }
+  if (options?.expectedTrustRootsSha256 !== undefined) {
+    const expectedTrustRoots = options.expectedTrustRootsSha256.trim().toLowerCase();
+    if (
+      !HEX_64_RE.test(expectedTrustRoots) ||
+      !constantTimeEqualStr(manifest.payload.trustRootsSha256, expectedTrustRoots)
+    ) {
+      return {
+        ok: false,
+        code: 'TRUST_ROOTS_MISMATCH',
+        reason: 'Release manifest trustRootsSha256 does not match the pinned trust roots digest.',
+      };
     }
   }
   const pinned = pinnedPublicKeys.find(entry => entry.keyId === manifest.keyId);
@@ -551,6 +588,8 @@ export async function verifyAttestationEvidence(
     browserTimeSeconds: number;
     maxClockSkewSeconds?: number;
     expectedChannel?: ReleaseManifestPayload['channel'];
+    expectedTrustRootsSha256?: string;
+    requireCustomSecureBoot?: boolean;
     requireCcel?: boolean;
   },
   verifierBackend: TdxVerifierBackend,
@@ -575,6 +614,8 @@ export async function verifyAttestationEvidence(
   const expectedChannel = params.expectedChannel ?? 'private-experimental';
   const manifestResult = await verifySignedReleaseManifest(bundle.manifest, params.pinnedManifestKeys, {
     expectedChannel,
+    expectedTrustRootsSha256: params.expectedTrustRootsSha256,
+    requireCustomSecureBoot: params.requireCustomSecureBoot,
     skipExpiryCheck: true,
   });
   if (!manifestResult.ok) {
