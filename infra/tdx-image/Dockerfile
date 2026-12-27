@@ -116,7 +116,7 @@ RUN set -euo pipefail \
  && find /opt/briand-worker/node_modules \( -path '*/@esbuild/*/bin/esbuild' -o -path '*/esbuild/bin/esbuild' \) -type f -exec chmod 0755 {} + \
  && test -x /opt/briand-worker/node_modules/@esbuild/linux-x64/bin/esbuild \
  && chown -R 0:0 /opt/briand-worker \
- && chmod -R a+rX /opt/briand-worker \
+ && chmod -R a=rX,u+w /opt/briand-worker \
  && find /opt/briand-worker/node_modules \( -path '*/@esbuild/*/bin/esbuild' -o -path '*/esbuild/bin/esbuild' \) -type f -exec chmod 0755 {} + \
  && find /opt/briand-worker -exec touch -h -d "@${SOURCE_DATE_EPOCH}" {} +
 

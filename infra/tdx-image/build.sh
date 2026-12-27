@@ -1,6 +1,8 @@
 #!/usr/bin/env bash
 # Builds unsigned, bit-for-bit reproducible Intel TDX worker artifacts using Docker BuildKit.
 set -euo pipefail
+# Normalize file modes regardless of caller's host umask (e.g. 0002 vs 0022).
+umask 0022
 
 SCRIPT_DIR="$(cd "$(dirname "${BASH_SOURCE[0]}")" && pwd)"
 REPO_ROOT="$(cd "$SCRIPT_DIR/../.." && pwd)"
@@ -65,7 +67,7 @@ else
     exit 1
   fi
   echo "=== Exporting clean git archive for ref=$BRIAND_REF (commit=$COMMIT_FULL, SOURCE_DATE_EPOCH=$SOURCE_DATE_EPOCH) ==="
-  git -C "$REPO_ROOT" archive "$COMMIT_FULL" | tar -x -C "$CONTEXT_DIR"
+  git -C "$REPO_ROOT" -c tar.umask=0022 archive "$COMMIT_FULL" | tar -x -C "$CONTEXT_DIR"
 fi
 
 # Place Dockerfile.dockerignore inside the exported context as .dockerignore for BuildKit.
