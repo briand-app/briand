@@ -1,0 +1,69 @@
+#!/bin/sh
+PREREQ="udev"
+prereqs() { echo "$PREREQ"; }
+case "${1:-}" in
+  prereqs) prereqs; exit 0 ;;
+esac
+
+. /scripts/functions
+
+ROOTHASH=""
+DATA_PARTUUID=""
+HASH_PARTUUID=""
+
+for tok in $(cat /proc/cmdline); do
+  case "$tok" in
+    roothash=*) ROOTHASH="${tok#roothash=}" ;;
+    briand.verity_data=PARTUUID=*) DATA_PARTUUID="${tok#briand.verity_data=PARTUUID=}" ;;
+    briand.verity_hash=PARTUUID=*) HASH_PARTUUID="${tok#briand.verity_hash=PARTUUID=}" ;;
+  esac
+done
+
+case "$ROOTHASH" in
+  *[!0-9a-f]*|"")
+    panic "briand-verity-root: invalid or missing roothash"
+    ;;
+esac
+if [ "${#ROOTHASH}" -ne 64 ]; then
+  panic "briand-verity-root: roothash length is not 64 hex chars"
+fi
+if [ -z "$DATA_PARTUUID" ] || [ -z "$HASH_PARTUUID" ]; then
+  panic "briand-verity-root: missing briand.verity_data or briand.verity_hash PARTUUID"
+fi
+
+modprobe dm_mod 2>/dev/null || true
+modprobe dm_verity 2>/dev/null || true
+modprobe squashfs 2>/dev/null || true
+modprobe nvme_core 2>/dev/null || true
+modprobe nvme 2>/dev/null || true
+
+DATA_DEV="/dev/disk/by-partuuid/${DATA_PARTUUID}"
+HASH_DEV="/dev/disk/by-partuuid/${HASH_PARTUUID}"
+
+i=0
+while [ "$i" -lt 40 ]; do
+  if [ -b "$DATA_DEV" ] && [ -b "$HASH_DEV" ]; then
+    break
+  fi
+  command -v udevadm >/dev/null 2>&1 && udevadm settle --timeout=1 2>/dev/null || true
+  sleep 0.5
+  i=$((i + 1))
+done
+
+if [ ! -b "$DATA_DEV" ] || [ ! -b "$HASH_DEV" ]; then
+  panic "briand-verity-root: timed out waiting for verity partitions"
+fi
+
+VERITY_BIN="/sbin/veritysetup"
+[ -x "$VERITY_BIN" ] || VERITY_BIN="veritysetup"
+DM_BIN="/sbin/dmsetup"
+[ -x "$DM_BIN" ] || DM_BIN="dmsetup"
+
+if ! "$VERITY_BIN" open --panic-on-corruption "$DATA_DEV" verityroot "$HASH_DEV" "$ROOTHASH"; then
+  panic "briand-verity-root: veritysetup open failed (fail closed)"
+fi
+"$DM_BIN" mknodes verityroot 2>/dev/null || true
+
+if [ ! -b /dev/mapper/verityroot ]; then
+  panic "briand-verity-root: /dev/mapper/verityroot missing after open"
+fi

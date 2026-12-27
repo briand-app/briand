@@ -1,0 +1,126 @@
+#!/usr/bin/env node
+// Disposable debug-only proof helper (installed ONLY when DEBUG_SERIAL=1).
+// Generates a real hardware Intel TDX quote via /run/briand-tdx-quote.sock using
+// a fixed public test 64-byte reportData, checks guest hardening invariants, and
+// emits gzipped, SHA-256-framed base64 chunks (BRIAND_PROOF_GZ_BEGIN/CHUNK/END).
+'use strict';
+
+const crypto = require('node:crypto');
+const fs = require('node:fs');
+const net = require('node:net');
+const zlib = require('node:zlib');
+const { execFileSync } = require('node:child_process');
+
+const SOCKET_PATH = process.env.BRIAND_TSM_QUOTE_SOCKET || '/run/briand-tdx-quote.sock';
+const REPORT_DATA = Buffer.concat([
+  crypto.createHash('sha256').update('briand-custom-sb-proof-v1').digest(),
+  Buffer.alloc(32, 0x11),
+]);
+
+function getQuote(reportData) {
+  return new Promise((resolve, reject) => {
+    const sock = net.createConnection({ path: SOCKET_PATH });
+    const chunks = [];
+    const timer = setTimeout(() => {
+      sock.destroy(new Error('QUOTE_SOCKET_TIMEOUT'));
+    }, 10_000);
+    sock.on('error', (err) => {
+      clearTimeout(timer);
+      reject(err);
+    });
+    sock.on('data', (chunk) => chunks.push(chunk));
+    sock.on('end', () => {
+      clearTimeout(timer);
+      resolve(Buffer.concat(chunks));
+    });
+    sock.on('connect', () => {
+      sock.end(reportData);
+    });
+  });
+}
+
+function checkConfigfsReadOnly() {
+  try {
+    fs.accessSync('/sys/kernel/config/tsm/report', fs.constants.W_OK);
+    return false;
+  } catch {
+    return true;
+  }
+}
+
+function checkMetadataBlocked() {
+  try {
+    execFileSync(
+      '/usr/bin/curl',
+      ['-fsS', '--max-time', '2', '-H', 'Metadata-Flavor: Google', 'http://169.254.169.254/computeMetadata/v1/instance/id'],
+      { stdio: 'ignore' },
+    );
+    return false;
+  } catch {
+    return true;
+  }
+}
+
+function readSecureBootEnabled() {
+  const efivarsDir = '/sys/firmware/efi/efivars';
+  try {
+    const entries = fs.readdirSync(efivarsDir);
+    const sbEntry = entries.find((name) => name.startsWith('SecureBoot-'));
+    if (!sbEntry) return null;
+    const raw = fs.readFileSync(`${efivarsDir}/${sbEntry}`);
+    if (raw.byteLength >= 5) {
+      return raw[4] === 1;
+    }
+    return null;
+  } catch {
+    return null;
+  }
+}
+
+async function main() {
+  const quote = await getQuote(REPORT_DATA);
+  const ccelData = fs.readFileSync('/run/briand-ccel.data');
+  const ccelTable = fs.existsSync('/run/briand-ccel.table') ? fs.readFileSync('/run/briand-ccel.table') : Buffer.alloc(0);
+  const cmdline = fs.readFileSync('/proc/cmdline', 'utf8').trim();
+  const instance = JSON.parse(fs.readFileSync('/run/briand-instance.json', 'utf8'));
+  const metadataBlocked = checkMetadataBlocked();
+  const configfsRootOnly = checkConfigfsReadOnly();
+  const secureBootEnabled = readSecureBootEnabled();
+
+  const payload = {
+    schemaVersion: 1,
+    uid: typeof process.getuid === 'function' ? process.getuid() : -1,
+    reportDataHex: REPORT_DATA.toString('hex'),
+    quoteBase64: quote.toString('base64'),
+    ccelDataBase64: ccelData.toString('base64'),
+    ccelTableBase64: ccelTable.toString('base64'),
+    cmdline,
+    instance,
+    metadataBlocked,
+    configfsRootOnly,
+    secureBootEnabled,
+    rootMount: (() => {
+      try {
+        return fs.readFileSync('/proc/mounts', 'utf8').split('\n').find((l) => l.split(' ')[1] === '/') || '';
+      } catch {
+        return '';
+      }
+    })(),
+  };
+
+  const gz = zlib.gzipSync(Buffer.from(JSON.stringify(payload), 'utf8'), { level: 9 });
+  const gzSha256 = crypto.createHash('sha256').update(gz).digest('hex');
+  const b64 = gz.toString('base64');
+  // Keep chunk lines short so serial console / Cloud Logging never wraps mid-chunk.
+  const chunkSize = 200;
+  process.stdout.write(`\nBRIAND_PROOF_GZ_BEGIN:${gzSha256}\n`);
+  for (let i = 0; i < b64.length; i += chunkSize) {
+    process.stdout.write(`BRIAND_PROOF_GZ_CHUNK:${b64.slice(i, i + chunkSize)}\n`);
+  }
+  process.stdout.write(`BRIAND_PROOF_GZ_END:${gzSha256}\n`);
+}
+
+main().catch((err) => {
+  process.stderr.write(`BRIAND_PROOF_ERROR:${err && err.message ? err.message : String(err)}\n`);
+  process.exit(1);
+});

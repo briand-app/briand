@@ -1,0 +1,222 @@
+#!/usr/bin/env node
+// Minimal root-owned Unix-socket helper for Intel TDX quotes via Linux configfs-tsm.
+//
+// Linux configfs-tsm creates child attributes (`inblob`, `generation`, `outblob`) inside
+// newly mkdir'd report dirs as root:root, so unprivileged `briand` (UID 1000) cannot write
+// `inblob` directly. This daemon keeps configfs-tsm root-only and exposes a single fixed
+// operation over `/run/briand-tdx-quote.sock` (`0660 root:briand`):
+//   client sends exact 64-byte reportData and half-closes (SHUT_WR);
+//   daemon writes raw quote bytes (636..65536 B) and closes (EOF).
+//
+// Zero request/quote bytes are ever logged.
+'use strict';
+
+const fs = require('node:fs');
+const net = require('node:net');
+const path = require('node:path');
+
+const SOCKET_PATH = process.env.BRIAND_TSM_QUOTE_SOCKET || '/run/briand-tdx-quote.sock';
+const TSM_REPORT_DIR = process.env.BRIAND_TSM_REPORT_DIR || '/sys/kernel/config/tsm/report';
+const SOCKET_GROUP = process.env.BRIAND_SOCKET_GROUP || 'briand';
+const REPORT_DATA_BYTES = 64;
+const MIN_QUOTE_BYTES = 636;
+const MAX_QUOTE_BYTES = 65_536;
+const READ_TIMEOUT_MS = 5_000;
+const MAX_RETRIES = 3;
+const MAX_PENDING = 8;
+
+function logEvent(event, code) {
+  const rec = code ? { event, code, ts: new Date().toISOString() } : { event, ts: new Date().toISOString() };
+  process.stdout.write(`${JSON.stringify(rec)}\n`);
+}
+
+function resolveGroupId(groupName) {
+  if (/^\d+$/.test(groupName)) return Number.parseInt(groupName, 10);
+  const lines = fs.readFileSync('/etc/group', 'utf8').split('\n');
+  for (const line of lines) {
+    if (!line || line.startsWith('#')) continue;
+    const parts = line.split(':');
+    if (parts[0] === groupName && parts.length >= 3) {
+      const gid = Number.parseInt(parts[2], 10);
+      if (Number.isInteger(gid) && gid >= 0) return gid;
+    }
+  }
+  throw new Error('SOCKET_GROUP_NOT_FOUND');
+}
+
+function generateQuoteSync(reportData) {
+  if (!fs.existsSync(TSM_REPORT_DIR)) {
+    throw new Error('TSM_UNAVAILABLE');
+  }
+  for (let attempt = 0; attempt < MAX_RETRIES; attempt++) {
+    const reportDir = fs.mkdtempSync(path.join(TSM_REPORT_DIR, 'briand-'));
+    try {
+      fs.writeFileSync(path.join(reportDir, 'inblob'), reportData);
+      const genBefore = fs.readFileSync(path.join(reportDir, 'generation'), 'utf8').trim();
+      const out = fs.readFileSync(path.join(reportDir, 'outblob'));
+      const genAfter = fs.readFileSync(path.join(reportDir, 'generation'), 'utf8').trim();
+      if (genBefore === genAfter && out.byteLength > 0) {
+        if (out.byteLength < MIN_QUOTE_BYTES || out.byteLength > MAX_QUOTE_BYTES) {
+          throw new Error('INVALID_QUOTE_SIZE');
+        }
+        return out;
+      }
+    } finally {
+      try {
+        fs.rmdirSync(reportDir);
+      } catch {
+        // Best-effort cleanup of configfs report dir.
+      }
+    }
+  }
+  throw new Error('TSM_QUOTE_FAILED');
+}
+
+function main() {
+  const socketGid = resolveGroupId(SOCKET_GROUP);
+  const parentDir = path.dirname(SOCKET_PATH);
+  fs.mkdirSync(parentDir, { recursive: true, mode: 0o755 });
+  try {
+    fs.unlinkSync(SOCKET_PATH);
+  } catch (err) {
+    if (!err || err.code !== 'ENOENT') throw err;
+  }
+
+  let pending = 0;
+  let queue = Promise.resolve();
+  let shuttingDown = false;
+  const activeSockets = new Set();
+
+  // Keep socket restrictive from creation (no world-accessible race before chmod).
+  const prevUmask = process.umask(0o117);
+
+  // allowHalfOpen=true is essential: client sends 64 B and immediately half-closes (SHUT_WR).
+  const server = net.createServer({ allowHalfOpen: true }, socket => {
+    activeSockets.add(socket);
+    socket.on('close', () => activeSockets.delete(socket));
+
+    let done = false;
+    const chunks = [];
+    let total = 0;
+
+    const timer = setTimeout(() => {
+      abort('READ_TIMEOUT');
+    }, READ_TIMEOUT_MS);
+
+    const abort = code => {
+      if (done) return;
+      done = true;
+      clearTimeout(timer);
+      logEvent('quote_rejected', code);
+      socket.destroy();
+    };
+
+    socket.on('error', () => {
+      if (done) return;
+      done = true;
+      clearTimeout(timer);
+      socket.destroy();
+    });
+
+    socket.on('data', chunk => {
+      if (done) return;
+      const buf = Buffer.isBuffer(chunk) ? chunk : Buffer.from(chunk);
+      total += buf.byteLength;
+      if (total > REPORT_DATA_BYTES) {
+        abort('INVALID_REQUEST_SIZE');
+        return;
+      }
+      chunks.push(buf);
+    });
+
+    socket.on('end', () => {
+      if (done) return;
+      clearTimeout(timer);
+      if (total !== REPORT_DATA_BYTES) {
+        abort('INVALID_REQUEST_SIZE');
+        return;
+      }
+      if (shuttingDown) {
+        abort('SHUTTING_DOWN');
+        return;
+      }
+      if (pending >= MAX_PENDING) {
+        abort('QUEUE_FULL');
+        return;
+      }
+      const reportData = Buffer.concat(chunks, REPORT_DATA_BYTES);
+      pending++;
+
+      const run = async () => {
+        try {
+          if (done || socket.destroyed) return;
+          const quote = generateQuoteSync(reportData);
+          if (done || socket.destroyed) return;
+          done = true;
+          socket.end(quote);
+        } catch (err) {
+          const rawCode = err && typeof err.message === 'string' ? err.message : '';
+          const code = /^[A-Z0-9_]{1,48}$/.test(rawCode) ? rawCode : 'TSM_QUOTE_FAILED';
+          abort(code);
+        } finally {
+          pending--;
+        }
+      };
+
+      queue = queue.then(run, run);
+    });
+  });
+
+  server.on('error', err => {
+    process.umask(prevUmask);
+    const code = err && typeof err.code === 'string' && /^[A-Z0-9_]{1,48}$/.test(err.code) ? err.code : 'LISTEN_FAILED';
+    logEvent('daemon_fatal', code);
+    process.exit(1);
+  });
+
+  server.listen(SOCKET_PATH, () => {
+    try {
+      process.umask(prevUmask);
+      fs.chownSync(SOCKET_PATH, 0, socketGid);
+      fs.chmodSync(SOCKET_PATH, 0o660);
+      logEvent('daemon_started', 'READY');
+    } catch {
+      logEvent('daemon_fatal', 'SOCKET_PERM_FAILED');
+      server.close();
+      try {
+        fs.unlinkSync(SOCKET_PATH);
+      } catch {
+        // ignore
+      }
+      process.exit(1);
+    }
+  });
+
+  const shutdown = signal => {
+    if (shuttingDown) return;
+    shuttingDown = true;
+    logEvent('daemon_stopping', signal);
+    for (const sock of activeSockets) {
+      sock.destroy();
+    }
+    try {
+      fs.unlinkSync(SOCKET_PATH);
+    } catch {
+      // ignore
+    }
+    server.close(() => process.exit(0));
+    setTimeout(() => process.exit(0), 2_000).unref();
+  };
+
+  process.on('SIGTERM', () => shutdown('SIGTERM'));
+  process.on('SIGINT', () => shutdown('SIGINT'));
+}
+
+try {
+  main();
+} catch (err) {
+  const rawCode = err && typeof err.message === 'string' ? err.message : '';
+  const code = /^[A-Z0-9_]{1,48}$/.test(rawCode) ? rawCode : 'STARTUP_FAILED';
+  logEvent('daemon_fatal', code);
+  process.exit(1);
+}

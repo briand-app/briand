@@ -1,0 +1,49 @@
+#!/usr/bin/nft -f
+# Permanent in-guest block of GCP instance metadata server (169.254.169.254).
+# Applied immediately after DHCP lease acquisition.
+# External DNS (1.1.1.1 / 8.8.8.8) via Cloud NAT replaces GCP's 169.254.169.254:53
+# resolver so the guest requires ZERO ongoing connectivity to link-local metadata.
+
+flush ruleset
+
+table inet briand_guest {
+  chain input {
+    type filter hook input priority 0; policy drop;
+
+    # Allow loopback, DHCPv4 lease renewal from GCP DHCP server, and established/related flows.
+    iifname "lo" accept
+    ip saddr 169.254.169.254 udp sport 67 udp dport 68 accept
+    ct state established,related accept
+
+    # Drop ALL traffic originating from metadata/link-local addresses.
+    ip saddr 169.254.169.254 counter drop
+    ip6 saddr fe80::/10 counter drop
+
+    # Optional internal VPC rules are added only for Key Locker / MCP roles by role policy.
+  }
+
+  chain forward {
+    type filter hook forward priority 0; policy drop;
+  }
+
+  chain output {
+    type filter hook output priority 0; policy drop;
+
+    # Always permit loopback first so in-process Express loopback RPC (127.0.0.1) works.
+    oifname "lo" accept
+
+    # Allow DHCPv4 lease renewal before blocking link-local metadata IP (GCP DHCP uses 169.254.169.254:67).
+    ip daddr { 255.255.255.255, 169.254.169.254 } udp sport 68 udp dport 67 accept
+
+    # Hard-block GCP metadata server (HTTP :80, DNS :53, and every other port) and link-local/RFC1918 egress.
+    ip daddr 169.254.169.254 counter reject with icmp type admin-prohibited
+    ip6 daddr { fe80::/10, fd00:ec2::254 } counter reject with icmpv6 type admin-prohibited
+    ip daddr 169.254.0.0/16 counter drop
+    ip daddr { 10.0.0.0/8, 172.16.0.0/12, 192.168.0.0/16 } counter drop
+
+    # Default user worker only speaks established replies, HTTPS, external DNS, and NTP over Cloud NAT.
+    ct state established,related accept
+    tcp dport { 443, 53 } accept
+    udp dport { 53, 123 } accept
+  }
+}

@@ -1,0 +1,80 @@
+#!/bin/sh
+# Runs as root once post-DHCP before briand-tdx-quote.service & briand-worker.service start:
+# 1. Reads ONLY public instance provenance fields (name, id, zone, projectNumber).
+# 2. Ensures configfs is mounted (kept root-only; accessed solely by briand-tdx-quote-daemon).
+# 3. Stages ACPI CCEL blobs to /run (0440 root:briand).
+# 4. Replaces DNS with external Cloud NAT DNS (1.1.1.1 / 8.8.8.8).
+# 5. Permanently applies nftables block of 169.254.169.254 (fail closed on error).
+# 6. Performs bounded non-fatal Cloud NAT/DNS warmup.
+set -eu
+
+META="http://169.254.169.254/computeMetadata/v1"
+fetch_meta() {
+  for _ in 1 2 3 4 5 6 7 8 9 10 11 12 13 14 15 16 17 18 19 20; do
+    if out="$(curl -fsS --max-time 2 -H 'Metadata-Flavor: Google' "${META}/$1" 2>/dev/null)"; then
+      printf '%s' "$out"
+      return 0
+    fi
+    sleep 1
+  done
+  return 1
+}
+
+INST_NAME="$(fetch_meta instance/name)"
+INST_ID="$(fetch_meta instance/id)"
+INST_ZONE_FULL="$(fetch_meta instance/zone)"
+PROJ_NUM="$(fetch_meta project/numeric-project-id)"
+INST_ZONE="${INST_ZONE_FULL##*/}"
+SESSION_ID="$INST_NAME"
+case "$SESSION_ID" in
+  bw-*) SESSION_ID="${SESSION_ID#bw-}" ;;
+  briand-wkr-*) SESSION_ID="${SESSION_ID#briand-wkr-}" ;;
+esac
+
+jq -n \
+  --arg sessionId "$SESSION_ID" \
+  --arg instanceName "$INST_NAME" \
+  --arg instanceId "$INST_ID" \
+  --arg zone "$INST_ZONE" \
+  --arg projectNumber "$PROJ_NUM" \
+  '{sessionId:$sessionId,instanceName:$instanceName,instanceId:$instanceId,zone:$zone,projectNumber:$projectNumber}' \
+  > /run/briand-instance.json.tmp
+chmod 0644 /run/briand-instance.json.tmp
+mv /run/briand-instance.json.tmp /run/briand-instance.json
+
+# Ensure RAM-only worker session dir exists and is owned by briand UID 1000.
+mkdir -p /run/briand-worker
+chown briand:briand /run/briand-worker
+chmod 0700 /run/briand-worker
+
+# Mount configfs if not yet mounted; keep /sys/kernel/config/tsm/report & /dev/tdx_guest root-only
+# because briand-tdx-quote-daemon (root) mediates TDX quote requests over /run/briand-tdx-quote.sock.
+mount -t configfs configfs /sys/kernel/config 2>/dev/null || true
+
+# Copy ACPI CCEL table and event log into RAM-only /run so unprivileged briand UID 1000
+# can include hardware measurements without root access to /sys/firmware/acpi/tables/*.
+if [ -r /sys/firmware/acpi/tables/CCEL ]; then
+  cp /sys/firmware/acpi/tables/CCEL /run/briand-ccel.table.tmp
+  chown root:briand /run/briand-ccel.table.tmp
+  chmod 0440 /run/briand-ccel.table.tmp
+  mv /run/briand-ccel.table.tmp /run/briand-ccel.table
+fi
+if [ -r /sys/firmware/acpi/tables/data/CCEL ]; then
+  cp /sys/firmware/acpi/tables/data/CCEL /run/briand-ccel.data.tmp
+  chown root:briand /run/briand-ccel.data.tmp
+  chmod 0440 /run/briand-ccel.data.tmp
+  mv /run/briand-ccel.data.tmp /run/briand-ccel.data
+fi
+
+# Pin external DNS over Cloud NAT onto RAM-only /run/resolv.conf (never 169.254.169.254:53).
+printf 'nameserver 1.1.1.1\nnameserver 8.8.8.8\noptions timeout:2 attempts:2\n' > /run/resolv.conf
+chmod 0644 /run/resolv.conf
+
+# Hard-block GCP metadata server (169.254.169.254) permanently for remainder of VM lifetime.
+/usr/sbin/nft -f /etc/nftables.d/metadata-block.nft
+
+# Non-fatal bounded Cloud NAT/DNS warmup before briand-worker.service starts.
+for _ in 1 2 3 4 5 6 7 8 9 10; do
+  curl -fsS --max-time 3 https://private.briand.app/.well-known/briand-release-manifest.json >/dev/null 2>&1 && break
+  sleep 1
+done

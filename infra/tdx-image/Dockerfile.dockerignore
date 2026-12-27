@@ -1,0 +1,11 @@
+.git
+node_modules
+apps/web/dist
+packages/tdx-verifier/target
+tests
+docs
+plugins
+scripts
+.github
+*.log
+.DS_Store

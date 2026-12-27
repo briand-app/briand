@@ -1,0 +1,11 @@
+[Match]
+Name=en* eth*
+
+[Network]
+DHCP=ipv4
+UseDNS=no
+
+[DHCPv4]
+UseDNS=no
+UseRoutes=yes
+SendHostname=no

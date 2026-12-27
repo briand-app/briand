@@ -1,0 +1,15 @@
+#!/bin/sh
+PREREQ=""
+prereqs() { echo "$PREREQ"; }
+case "${1:-}" in
+  prereqs) prereqs; exit 0 ;;
+esac
+
+. /usr/share/initramfs-tools/hook-functions
+
+VERITY_BIN="$(command -v veritysetup)"
+DM_BIN="$(command -v dmsetup)"
+copy_exec "$VERITY_BIN" /sbin
+copy_exec "$DM_BIN" /sbin
+
+manual_add_modules dm_verity dm_mod squashfs nvme nvme_core sha256_generic sha256_ssse3 sha256_ni
