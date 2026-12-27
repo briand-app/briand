@@ -2094,6 +2094,7 @@ describe('ConfidentialWorkerRuntime (v:1 relay wire contract, revocation, crash 
       localPath: '/nonexistent/briand-release-manifest.json',
       pinnedPublicKeys: pinnedKeys,
       nowSeconds: NOW_SEC,
+      expectedChannel: 'private-dev',
       retryDelayMs: 0,
       fetchImpl: async () => {
         attempts += 1;
@@ -2118,6 +2119,7 @@ describe('ConfidentialWorkerRuntime (v:1 relay wire contract, revocation, crash 
         localPath: localManifestPath,
         pinnedPublicKeys: pinnedKeys,
         nowSeconds: NOW_SEC,
+        expectedChannel: 'private-dev',
         retryDelayMs: 0,
         fetchImpl: async () =>
           new Response(JSON.stringify({ ...signedManifest, signature: 'AAAA' }), {
@@ -2134,6 +2136,7 @@ describe('ConfidentialWorkerRuntime (v:1 relay wire contract, revocation, crash 
             localPath: '/nonexistent/briand-release-manifest.json',
             pinnedPublicKeys: pinnedKeys,
             nowSeconds: NOW_SEC,
+            expectedChannel: 'private-dev',
             retryDelayMs: 0,
             fetchImpl: async () =>
               new Response(JSON.stringify({ ...signedManifest, signature: 'AAAA' }), {
