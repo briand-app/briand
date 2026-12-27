@@ -22,20 +22,30 @@ ARG SOURCE_DATE_EPOCH=1766707200
 ARG DEBUG_SERIAL=0
 
 # ------------------------------------------------------------------------------
-# Stage 0: Shared base pinned strictly to snapshot.ubuntu.com
+# Stage 0a: Throwaway CA bundle bootstrap (keeps rolling GA noble packages out of image)
+# ------------------------------------------------------------------------------
+FROM ${BASE_IMAGE} AS ca-bootstrap
+SHELL ["/bin/bash", "-euo", "pipefail", "-c"]
+ENV DEBIAN_FRONTEND=noninteractive LC_ALL=C LANG=C TZ=UTC
+
+RUN set -euo pipefail \
+ && apt-get update -qq \
+ && apt-get install -y -qq --no-install-recommends ca-certificates >/dev/null
+
+# ------------------------------------------------------------------------------
+# Stage 0b: Shared base pinned strictly to snapshot.ubuntu.com (zero GA noble packages)
 # ------------------------------------------------------------------------------
 FROM ${BASE_IMAGE} AS snapshot-base
 SHELL ["/bin/bash", "-euo", "pipefail", "-c"]
 ARG UBUNTU_SNAPSHOT
 ENV DEBIAN_FRONTEND=noninteractive LC_ALL=C LANG=C TZ=UTC
 
-# Bootstrap ca-certificates from GA noble (GPG-verified), then pin all repos to snapshot.ubuntu.com.
+COPY --from=ca-bootstrap /etc/ssl/certs/ca-certificates.crt /tmp/bootstrap-ca.crt
 RUN set -euo pipefail \
- && apt-get update -qq \
- && apt-get install -y -qq --no-install-recommends ca-certificates >/dev/null \
  && printf 'Types: deb\nURIs: https://snapshot.ubuntu.com/ubuntu/%s\nSuites: noble noble-updates noble-security\nComponents: main universe\nSigned-By: /usr/share/keyrings/ubuntu-archive-keyring.gpg\n' "${UBUNTU_SNAPSHOT}" > /etc/apt/sources.list.d/ubuntu.sources \
- && apt-get -o Acquire::Check-Valid-Until=false update -qq \
- && apt-get -o Acquire::Check-Valid-Until=false install -y -qq --no-install-recommends --reinstall ca-certificates >/dev/null
+ && apt-get -o Acquire::Check-Valid-Until=false -o Acquire::https::CAInfo=/tmp/bootstrap-ca.crt update -qq \
+ && apt-get -o Acquire::Check-Valid-Until=false -o Acquire::https::CAInfo=/tmp/bootstrap-ca.crt install -y -qq --no-install-recommends ca-certificates >/dev/null \
+ && rm -f /tmp/bootstrap-ca.crt
 
 # ------------------------------------------------------------------------------
 # Stage 1: Fetch and SHA-256-verify Node 24 LTS and Bun binaries

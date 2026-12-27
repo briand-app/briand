@@ -4,6 +4,9 @@ on:
   pull_request:
     paths:
       - "infra/tdx-image/**"
+      - "package.json"
+      - "packages/microapp-runtime/**"
+      - "packages/modules/**"
       - "packages/server/**"
       - "packages/shared/**"
       - "bun.lock"
@@ -12,6 +15,9 @@ on:
     branches: [main]
     paths:
       - "infra/tdx-image/**"
+      - "package.json"
+      - "packages/microapp-runtime/**"
+      - "packages/modules/**"
       - "packages/server/**"
       - "packages/shared/**"
       - "bun.lock"
