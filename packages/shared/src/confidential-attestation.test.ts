@@ -526,4 +526,90 @@ test('computeGcpMrOwner matches live GCP C3 TDX hardware MR_OWNER without 64-bit
     () => computeGcpMrOwner({ projectNumber: '123', zone: 'projects/1/zones/us-central1-a', instanceId: '1' }),
     /short zone/,
   );
+
+  // Far-future browser clock (past manifest expiry while guest clock is current) reports CLOCK_SKEW_EXCEEDED, not MANIFEST_EXPIRED.
+  const futureClockSigned = await signReleaseManifest(makePayload(), privateKey, pinned.keyId);
+  const futureClockRes = await verifyAttestationEvidence(
+    {
+      schemaVersion: 1,
+      quote: encodeBase64Url(new Uint8Array([4, 0, 2, 0])),
+      ccel: encodeBase64Url(new Uint8Array([1, 2, 3, 4])),
+      collateral: {
+        pckCrlIssuerChain: 'PEM',
+        rootCaCrl: 'AAAA',
+        pckCrl: 'AAAA',
+        tcbInfoIssuerChain: 'PEM',
+        tcbInfo: '{}',
+        tcbInfoSignature: 'AAAA',
+        qeIdentityIssuerChain: 'PEM',
+        qeIdentity: '{}',
+        qeIdentitySignature: 'AAAA',
+      },
+      guestTimeSeconds: NOW_TS,
+      gcpPzid: {
+        projectId: 'enbox-517120',
+        projectNumber: '1018323314383',
+        zone: 'us-central1-a',
+        instanceId: '6792817328032745459',
+      },
+      pkW: workerKeys.publicKeyBase64Url,
+      sessionId: 'sess-future-clock-1',
+      role: 'worker',
+      manifest: futureClockSigned,
+    },
+    {
+      challengeB: generateChallengeB(),
+      pkB: browserKeys.publicKeyBase64Url,
+      sessionId: 'sess-future-clock-1',
+      expectedRole: 'worker',
+      pinnedManifestKeys: [pinned],
+      browserTimeSeconds: futureClockSigned.payload.expiresAtSeconds + 86_400,
+    },
+    makeStubBackend().backend,
+  );
+  assert.equal(futureClockRes.ok, false);
+  if (!futureClockRes.ok) assert.equal(futureClockRes.code, 'CLOCK_SKEW_EXCEEDED');
+
+  // When both browser and guest clocks are genuinely past manifest expiry, MANIFEST_EXPIRED is still returned.
+  const expiredBothTime = futureClockSigned.payload.expiresAtSeconds + 100;
+  const expiredBothRes = await verifyAttestationEvidence(
+    {
+      schemaVersion: 1,
+      quote: encodeBase64Url(new Uint8Array([4, 0, 2, 0])),
+      ccel: encodeBase64Url(new Uint8Array([1, 2, 3, 4])),
+      collateral: {
+        pckCrlIssuerChain: 'PEM',
+        rootCaCrl: 'AAAA',
+        pckCrl: 'AAAA',
+        tcbInfoIssuerChain: 'PEM',
+        tcbInfo: '{}',
+        tcbInfoSignature: 'AAAA',
+        qeIdentityIssuerChain: 'PEM',
+        qeIdentity: '{}',
+        qeIdentitySignature: 'AAAA',
+      },
+      guestTimeSeconds: expiredBothTime,
+      gcpPzid: {
+        projectId: 'enbox-517120',
+        projectNumber: '1018323314383',
+        zone: 'us-central1-a',
+        instanceId: '6792817328032745459',
+      },
+      pkW: workerKeys.publicKeyBase64Url,
+      sessionId: 'sess-expired-both-1',
+      role: 'worker',
+      manifest: futureClockSigned,
+    },
+    {
+      challengeB: generateChallengeB(),
+      pkB: browserKeys.publicKeyBase64Url,
+      sessionId: 'sess-expired-both-1',
+      expectedRole: 'worker',
+      pinnedManifestKeys: [pinned],
+      browserTimeSeconds: expiredBothTime,
+    },
+    makeStubBackend().backend,
+  );
+  assert.equal(expiredBothRes.ok, false);
+  if (!expiredBothRes.ok) assert.equal(expiredBothRes.code, 'MANIFEST_EXPIRED');
 });

@@ -968,11 +968,9 @@ export class ConfidentialTransport {
       let ws!: WebSocketLike;
       let stopAttemptPing!: () => void;
       let browserKeys!: Awaited<ReturnType<typeof generateX25519RawKeyPair>>;
-      let challengeB!: string;
-      let evidenceMsg!: {
-        type: 'worker_attestation';
-        evidence?: AttestationEvidenceBundle;
-      } & Partial<AttestationEvidenceBundle>;
+      let verified!: Extract<Awaited<ReturnType<typeof verifyWorkerAttestation>>, { ok: true }>;
+      let getEarlyRelayError!: () => { code: string; message: string } | undefined;
+      let cleanupEarlyRelayListener!: () => void;
 
       for (;;) {
         assertCurrent();
@@ -993,10 +991,44 @@ export class ConfidentialTransport {
         activeWs = attemptWs;
 
         let attemptStopPing: (() => void) | undefined;
+        let attemptEarlyError: { code: string; message: string } | undefined;
+        let removeEarlyListener: (() => void) | undefined;
         try {
           await waitForWebSocketOpen(attemptWs, remainingMs, handshakeAbort.signal);
           attemptStopPing = startWsPingKeepalive(attemptWs, this.pingIntervalMs);
           activeStopPing = attemptStopPing;
+
+          const onEarlyMessage = (event: MessageEvent) => {
+            if (attemptEarlyError) return;
+            let parsed: Record<string, unknown>;
+            try {
+              parsed = JSON.parse(String(event.data)) as Record<string, unknown>;
+            } catch {
+              return;
+            }
+            if (parsed?.type === 'session_terminated') {
+              const reason = typeof parsed.reason === 'string' && parsed.reason ? parsed.reason : 'Session terminated.';
+              attemptEarlyError = {
+                code: 'SESSION_TERMINATED',
+                message: `Private workspace session ended: ${reason}`,
+              };
+            } else if (parsed?.type === 'error') {
+              const code = typeof parsed.code === 'string' && parsed.code ? parsed.code : 'RELAY_ERROR';
+              const msg =
+                typeof parsed.message === 'string' && parsed.message
+                  ? parsed.message
+                  : typeof parsed.error === 'string' && parsed.error
+                    ? parsed.error
+                    : code === 'RELAY_VERIFICATION_UNAVAILABLE'
+                      ? 'Temporary relay verification error. Please retry.'
+                      : 'Private workspace session failed.';
+              attemptEarlyError = { code, message: msg };
+            }
+          };
+          attemptWs.addEventListener('message', onEarlyMessage);
+          removeEarlyListener = () => {
+            attemptWs.removeEventListener('message', onEarlyMessage);
+          };
 
           const attemptBrowserKeys = await generateX25519RawKeyPair();
           const attemptChallengeB = toBase64Url(crypto.getRandomValues(new Uint8Array(32)));
@@ -1015,18 +1047,96 @@ export class ConfidentialTransport {
             clientTimeMs: Date.now(),
           });
 
-          const waitMs = Math.max(1, deadlineAt - Date.now());
-          const evidencePromise = waitForAttestationOrTerminal(attemptWs, waitMs, handshakeAbort.signal);
+          // Attach the initial attestation listener before sending browser_hello so synchronous WS
+          // responses can never be missed. Tolerate up to 2 stale late REPORT_DATA_MISMATCH replies
+          // from a superseded reconnect attempt without flashing a false failure.
+          let nextEvidencePromise: ReturnType<typeof waitForAttestationOrTerminal> | undefined =
+            waitForAttestationOrTerminal(attemptWs, Math.max(1, deadlineAt - Date.now()), handshakeAbort.signal);
+          nextEvidencePromise.catch(() => {});
           attemptWs.send(helloPayload);
-          const receivedEvidence = await evidencePromise;
+
+          let attemptVerified!: Awaited<ReturnType<typeof verifyWorkerAttestation>>;
+          for (let staleAttempt = 0; ; staleAttempt += 1) {
+            const waitMs = Math.max(1, deadlineAt - Date.now());
+            const receivedEvidence = await (nextEvidencePromise ??
+              waitForAttestationOrTerminal(attemptWs, waitMs, handshakeAbort.signal));
+            nextEvidencePromise = undefined;
+            assertCurrent();
+            const evidencePayload = (receivedEvidence.evidence ?? receivedEvidence) as AttestationEvidenceBundle;
+            const allowStaleRetry = staleAttempt < 2;
+            attemptVerified = await verifyWorkerAttestation({
+              evidence: evidencePayload,
+              challengeB: attemptChallengeB,
+              pkB: attemptBrowserKeys.publicKeyBase64Url,
+              sessionId: session.sessionId,
+              expectedRole: 'worker',
+              expectedChannel: getExpectedReleaseChannel(),
+              requireCcel: true,
+              shouldPublish: isCurrent,
+              ...(allowStaleRetry ? { suppressFailureCodes: ['REPORT_DATA_MISMATCH'] } : {}),
+            });
+            assertCurrent();
+            if (
+              !attemptVerified.ok &&
+              attemptVerified.code === 'REPORT_DATA_MISMATCH' &&
+              allowStaleRetry &&
+              Date.now() < deadlineAt
+            ) {
+              continue;
+            }
+            break;
+          }
+
+          if (!attemptVerified.ok) {
+            removeEarlyListener();
+            removeEarlyListener = undefined;
+            attemptStopPing();
+            if (activeStopPing === attemptStopPing) activeStopPing = undefined;
+            clearSavedConfidentialSession(ownerDid);
+            attemptWs.close(1008, 'attestation_failed');
+            if (isVmFaultAttestationCode(attemptVerified.code)) {
+              await this.relayFetch(
+                `/v1/sessions/${encodeURIComponent(session.sessionId)}`,
+                { method: 'DELETE' },
+                ownerDid,
+              ).catch(() => {});
+            }
+            const err = new Error(attemptVerified.userMessage) as Error & { code?: string };
+            err.code = attemptVerified.code;
+            throw err;
+          }
+
+          if (attemptEarlyError) {
+            removeEarlyListener();
+            removeEarlyListener = undefined;
+            attemptStopPing();
+            if (activeStopPing === attemptStopPing) activeStopPing = undefined;
+            attemptWs.close(1008, 'relay_error');
+            if (attemptEarlyError.code !== 'RELAY_VERIFICATION_UNAVAILABLE') {
+              clearSavedConfidentialSession(ownerDid);
+            }
+            verificationStore.publish({
+              phase: 'failed',
+              sessionId: session.sessionId,
+              errorCode: attemptEarlyError.code,
+              error: attemptEarlyError.message,
+            });
+            const err = new Error(attemptEarlyError.message) as Error & { code?: string };
+            err.code = attemptEarlyError.code;
+            throw err;
+          }
 
           ws = attemptWs;
           stopAttemptPing = attemptStopPing;
           browserKeys = attemptBrowserKeys;
-          challengeB = attemptChallengeB;
-          evidenceMsg = receivedEvidence;
+          verified = attemptVerified;
+          cleanupEarlyRelayListener = removeEarlyListener;
+          getEarlyRelayError = () => attemptEarlyError;
+          removeEarlyListener = undefined;
           break;
         } catch (err) {
+          removeEarlyListener?.();
+          removeEarlyListener = undefined;
           attemptStopPing?.();
           if (activeStopPing === attemptStopPing) activeStopPing = undefined;
           try {
@@ -1092,31 +1202,6 @@ export class ConfidentialTransport {
 
       const sessionId = session.sessionId;
       assertCurrent();
-      const evidencePayload = (evidenceMsg.evidence ?? evidenceMsg) as AttestationEvidenceBundle;
-      const verified = await verifyWorkerAttestation({
-        evidence: evidencePayload,
-        challengeB,
-        pkB: browserKeys.publicKeyBase64Url,
-        sessionId,
-        expectedRole: 'worker',
-        expectedChannel: getExpectedReleaseChannel(),
-        requireCcel: true,
-        shouldPublish: isCurrent,
-      });
-      assertCurrent();
-      if (!verified.ok) {
-        stopAttemptPing();
-        clearSavedConfidentialSession(ownerDid);
-        ws.close(1008, 'attestation_failed');
-        if (isVmFaultAttestationCode(verified.code)) {
-          await this.relayFetch(`/v1/sessions/${encodeURIComponent(sessionId)}`, { method: 'DELETE' }, ownerDid).catch(
-            () => {},
-          );
-        }
-        const err = new Error(verified.userMessage) as Error & { code?: string };
-        err.code = verified.code;
-        throw err;
-      }
 
       const binding: ConfidentialChannelBinding = verified.binding;
       const channel = await createConfidentialChannel({
@@ -1142,10 +1227,16 @@ export class ConfidentialTransport {
         frame: ConfidentialChannelFrame;
       }>(ws, msg => msg?.type === 'ciphertext_frame' && msg?.frame, HANDSHAKE_TIMEOUT_MS, handshakeAbort.signal);
       peerConfirmPromise.catch(() => {});
-      await this.sealAndSend(ws, channel, sessionId, this.connectionId, 'confirm', {
-        confirmTag: await channel.confirmTag(),
-      });
-      const peerConfirmMsg = await peerConfirmPromise;
+      let peerConfirmMsg: { type: 'ciphertext_frame'; frame: ConfidentialChannelFrame };
+      try {
+        await this.sealAndSend(ws, channel, sessionId, this.connectionId, 'confirm', {
+          confirmTag: await channel.confirmTag(),
+        });
+        peerConfirmMsg = await peerConfirmPromise;
+      } catch (confirmErr) {
+        cleanupEarlyRelayListener();
+        throw confirmErr;
+      }
       assertCurrent();
       const openedConfirm = await channel.openFrame<{ confirmTag?: string }>(peerConfirmMsg.frame);
       assertCurrent();
@@ -1154,6 +1245,7 @@ export class ConfidentialTransport {
         typeof openedConfirm.payload?.confirmTag !== 'string' ||
         !(await channel.verifyConfirmTag(openedConfirm.payload.confirmTag))
       ) {
+        cleanupEarlyRelayListener();
         channel.zeroize();
         ws.close(1008, 'confirm_mismatch');
         verificationStore.publish({
@@ -1163,6 +1255,25 @@ export class ConfidentialTransport {
           error: 'Private workspace handshake verification failed.',
         });
         throw new Error('Private workspace handshake verification failed.');
+      }
+
+      const lateRelayError = getEarlyRelayError();
+      cleanupEarlyRelayListener();
+      if (lateRelayError) {
+        channel.zeroize();
+        ws.close(1008, 'relay_error');
+        if (lateRelayError.code !== 'RELAY_VERIFICATION_UNAVAILABLE') {
+          clearSavedConfidentialSession(ownerDid);
+        }
+        verificationStore.publish({
+          phase: 'failed',
+          sessionId,
+          errorCode: lateRelayError.code,
+          error: lateRelayError.message,
+        });
+        const err = new Error(lateRelayError.message) as Error & { code?: string };
+        err.code = lateRelayError.code;
+        throw err;
       }
 
       this.attachChannelListener(ws, channel, ownerDid);
@@ -2058,13 +2169,21 @@ function waitForAttestationOrTerminal(
       }
       if (parsed?.type === 'error') {
         cleanup();
+        const code = typeof parsed.code === 'string' && parsed.code ? parsed.code : 'RELAY_ERROR';
         const msg =
           typeof parsed.message === 'string' && parsed.message
             ? parsed.message
             : typeof parsed.error === 'string' && parsed.error
               ? parsed.error
-              : 'Private workspace session failed.';
-        const code = typeof parsed.code === 'string' && parsed.code ? parsed.code : 'RELAY_ERROR';
+              : code === 'RELAY_VERIFICATION_UNAVAILABLE'
+                ? 'Temporary relay verification error. Please retry.'
+                : 'Private workspace session failed.';
+        if (code === 'RELAY_VERIFICATION_UNAVAILABLE') {
+          const err = new Error(msg) as Error & { code?: string };
+          err.code = code;
+          reject(err);
+          return;
+        }
         reject(new SessionFatalHandshakeError(msg, code));
         return;
       }
@@ -2134,6 +2253,31 @@ function waitForWsMessage<T>(
         parsed = JSON.parse(String(event.data));
       } catch {
         return;
+      }
+      if (parsed && typeof parsed === 'object') {
+        const record = parsed as Record<string, unknown>;
+        if (record.type === 'session_terminated') {
+          cleanup();
+          const reason = typeof record.reason === 'string' && record.reason ? record.reason : 'Session terminated.';
+          reject(new SessionFatalHandshakeError(`Private workspace session ended: ${reason}`, 'SESSION_TERMINATED'));
+          return;
+        }
+        if (record.type === 'error') {
+          cleanup();
+          const code = typeof record.code === 'string' && record.code ? record.code : 'RELAY_ERROR';
+          const msg =
+            typeof record.message === 'string' && record.message
+              ? record.message
+              : typeof record.error === 'string' && record.error
+                ? record.error
+                : code === 'RELAY_VERIFICATION_UNAVAILABLE'
+                  ? 'Temporary relay verification error. Please retry.'
+                  : 'Private workspace session failed.';
+          const err = new Error(msg) as Error & { code?: string };
+          err.code = code;
+          reject(err);
+          return;
+        }
       }
       if (predicate(parsed)) {
         cleanup();

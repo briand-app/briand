@@ -390,7 +390,7 @@ function validateStrictProductionPolicy(payload: ReleaseManifestPayload): string
 export async function verifySignedReleaseManifest(
   manifest: SignedReleaseManifest,
   pinnedPublicKeys: readonly PinnedManifestPublicKey[],
-  options?: { nowSeconds?: number; expectedChannel?: ReleaseManifestPayload['channel'] },
+  options?: { nowSeconds?: number; expectedChannel?: ReleaseManifestPayload['channel']; skipExpiryCheck?: boolean },
 ): Promise<ManifestVerificationResult> {
   if (!manifest || typeof manifest !== 'object') {
     return { ok: false, code: 'INVALID_MANIFEST', reason: 'Missing signed release manifest.' };
@@ -449,9 +449,11 @@ export async function verifySignedReleaseManifest(
   if (!valid) {
     return { ok: false, code: 'MANIFEST_SIGNATURE_INVALID', reason: 'Release manifest signature verification failed.' };
   }
-  const nowSeconds = options?.nowSeconds ?? Math.floor(Date.now() / 1000);
-  if (!Number.isFinite(nowSeconds) || nowSeconds > manifest.payload.expiresAtSeconds) {
-    return { ok: false, code: 'MANIFEST_EXPIRED', reason: 'Release manifest has expired.' };
+  if (!options?.skipExpiryCheck) {
+    const nowSeconds = options?.nowSeconds ?? Math.floor(Date.now() / 1000);
+    if (!Number.isFinite(nowSeconds) || nowSeconds > manifest.payload.expiresAtSeconds) {
+      return { ok: false, code: 'MANIFEST_EXPIRED', reason: 'Release manifest has expired.' };
+    }
   }
   return { ok: true, payload: manifest.payload, keyId: manifest.keyId };
 }
@@ -572,8 +574,8 @@ export async function verifyAttestationEvidence(
 
   const expectedChannel = params.expectedChannel ?? 'private-experimental';
   const manifestResult = await verifySignedReleaseManifest(bundle.manifest, params.pinnedManifestKeys, {
-    nowSeconds: params.browserTimeSeconds,
     expectedChannel,
+    skipExpiryCheck: true,
   });
   if (!manifestResult.ok) {
     return {
@@ -597,6 +599,15 @@ export async function verifyAttestationEvidence(
       code: clockResult.code,
       reason: clockResult.reason,
       userMessage: clockResult.userMessage,
+    };
+  }
+
+  if (!Number.isFinite(params.browserTimeSeconds) || params.browserTimeSeconds > manifest.expiresAtSeconds) {
+    return {
+      ok: false,
+      code: 'MANIFEST_EXPIRED',
+      reason: 'Release manifest has expired.',
+      userMessage: 'Private session verification failed because the enclave release manifest has expired.',
     };
   }
 

@@ -4,7 +4,13 @@ import { isConfidentialMode } from './config';
 import { useConfidentialVerification } from './verifier';
 import './confidential.css';
 
-export function ConfidentialBadge({ onRetry, compact = false }: { onRetry?(): void; compact?: boolean }) {
+export function ConfidentialBadge({
+  onRetry,
+  compact = false,
+}: {
+  onRetry?(forceNew?: boolean): void;
+  compact?: boolean;
+}) {
   const [open, setOpen] = useState(false);
   const wrapRef = useRef<HTMLDivElement>(null);
   const state = useConfidentialVerification();
@@ -119,10 +125,11 @@ export function ConfidentialBadge({ onRetry, compact = false }: { onRetry?(): vo
               className="button secondary small"
               onClick={() => {
                 setOpen(false);
-                onRetry();
+                onRetry(state.errorCode === 'IMAGE_TOO_OLD');
               }}
             >
-              <RefreshCw size={13} /> Retry verification
+              <RefreshCw size={13} />{' '}
+              {state.errorCode === 'IMAGE_TOO_OLD' ? 'Restart on new version' : 'Retry verification'}
             </button>
           )}
         </div>

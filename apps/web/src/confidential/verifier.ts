@@ -123,6 +123,7 @@ export async function verifyWorkerAttestation(params: {
   expectedChannel?: ReleaseManifestPayload['channel'];
   requireCcel?: boolean;
   shouldPublish?: () => boolean;
+  suppressFailureCodes?: readonly string[];
 }): Promise<
   | {
       ok: true;
@@ -174,14 +175,17 @@ export async function verifyWorkerAttestation(params: {
     Number.isFinite(params.evidence.manifest.payload.imageBuildTimeSeconds) &&
     params.evidence.manifest.payload.imageBuildTimeSeconds < imageBuildFloor
   ) {
-    const userMessage = 'The private workspace image appears older than required. Refresh and try again.';
-    publish({
-      phase: 'failed',
-      sessionId: params.sessionId,
-      buildFingerprint: getBuildFingerprint(),
-      error: userMessage,
-      errorCode: 'IMAGE_TOO_OLD',
-    });
+    const userMessage =
+      'Your private workspace is running an older version. Click Restart on new version to switch (this will end your previous workspace session).';
+    if (!params.suppressFailureCodes?.includes('IMAGE_TOO_OLD')) {
+      publish({
+        phase: 'failed',
+        sessionId: params.sessionId,
+        buildFingerprint: getBuildFingerprint(),
+        error: userMessage,
+        errorCode: 'IMAGE_TOO_OLD',
+      });
+    }
     return {
       ok: false,
       code: 'IMAGE_TOO_OLD',
@@ -207,13 +211,15 @@ export async function verifyWorkerAttestation(params: {
   );
 
   if (!result.ok) {
-    publish({
-      phase: 'failed',
-      sessionId: params.sessionId,
-      buildFingerprint: getBuildFingerprint(),
-      error: result.userMessage,
-      errorCode: result.code,
-    });
+    if (!params.suppressFailureCodes?.includes(result.code)) {
+      publish({
+        phase: 'failed',
+        sessionId: params.sessionId,
+        buildFingerprint: getBuildFingerprint(),
+        error: result.userMessage,
+        errorCode: result.code,
+      });
+    }
     return result;
   }
 

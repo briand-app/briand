@@ -50,7 +50,7 @@ export function WorkspaceTopbar({ app, signingIn }: { app: WorkspaceAppState; si
       {signingIn ? (
         <header className="welcome-header">
           <BriandWordmark />
-          <ConfidentialBadge onRetry={() => void browserBackground.sync().catch(() => {})} />
+          <ConfidentialBadge onRetry={forceNew => void browserBackground.retry(Boolean(forceNew)).catch(() => {})} />
           <ThemeToggle />
         </header>
       ) : (
@@ -100,7 +100,10 @@ export function WorkspaceTopbar({ app, signingIn }: { app: WorkspaceAppState; si
           </div>
           {searchable && <WorkspaceSearch key={ownerDid} ownerDid={ownerDid} app={app} />}
           <div className="topbar-actions">
-            <ConfidentialBadge compact onRetry={() => void browserBackground.sync().catch(() => {})} />
+            <ConfidentialBadge
+              compact
+              onRetry={forceNew => void browserBackground.retry(Boolean(forceNew)).catch(() => {})}
+            />
             {nav.workspaceView === 'chat' && chat.selected && chat.current && ownerDid && (
               <button
                 type="button"

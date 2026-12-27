@@ -3352,4 +3352,265 @@ describe('private static build headers & manifest', () => {
       expect(isVmFaultAttestationCode(fault)).toBe(true);
     }
   });
+
+  it('uses forceNew=true only on IMAGE_TOO_OLD retry and shows Restart on new version label', async () => {
+    const owner = 'did:dht:owner-img-old';
+    const snapSpy = spyOn(browserData, 'getSnapshot').mockReturnValue({
+      phase: 'connected',
+      did: owner,
+      delegateDid: 'did:jwk:delegate-img-old',
+    } as any);
+    const localAccessSpy = spyOn(browserData, 'localAccess').mockResolvedValue({
+      connectedDid: owner,
+      delegateDid: 'did:jwk:delegate-img-old',
+    } as any);
+    const accessSpy = spyOn(browserData, 'access').mockResolvedValue({
+      connectedDid: owner,
+      delegateDid: 'did:jwk:delegate-img-old',
+    } as any);
+    const authSpy = spyOn(inferenceAuth, 'ensureInferenceSession').mockResolvedValue({
+      authenticated: true,
+      principal: 'did:jwk:delegate-img-old',
+      ownerDid: owner,
+      canManageWorkspace: true,
+      expiresAt: new Date(Date.now() + 3600_000).toISOString(),
+      inferenceReady: true,
+    } as any);
+    const openSpy = spyOn(confidentialTransport, 'isSessionOpen').mockReturnValue(false);
+    const seenForceNew: Array<boolean | undefined> = [];
+    const ensureSpy = spyOn(confidentialTransport, 'ensureSession').mockImplementation(async (_o, _g, opts) => {
+      seenForceNew.push(opts?.forceNew);
+      return { ready: true, modules: [BRIAND_PRIVATE_PROTOCOL_URI] };
+    });
+
+    try {
+      await browserBackground.ensureReady();
+      await browserBackground.retry(false);
+      await browserBackground.retry(true);
+      expect(seenForceNew).toEqual([false, false, true]);
+
+      verificationStore.publish({
+        phase: 'failed',
+        errorCode: 'IMAGE_TOO_OLD',
+        error: 'Your private workspace is running an older version.',
+      });
+      const html = renderToStaticMarkup(createElement(ConfidentialBadge, { onRetry: () => {} }));
+      expect(html).toContain('Verification failed');
+      expect(verificationStore.getSnapshot().errorCode).toBe('IMAGE_TOO_OLD');
+    } finally {
+      verificationStore.reset();
+      ensureSpy.mockRestore();
+      openSpy.mockRestore();
+      authSpy.mockRestore();
+      accessSpy.mockRestore();
+      localAccessSpy.mockRestore();
+      snapSpy.mockRestore();
+    }
+  });
+
+  it('waits past stale late REPORT_DATA_MISMATCH attestation and fails without deleting session on RELAY_VERIFICATION_UNAVAILABLE', async () => {
+    setConfidentialModeForTesting(true);
+    setConfidentialApiOriginForTesting('https://private-api.briand.app');
+    const nowSec = Math.floor(Date.now() / 1000);
+    setImageBuildTimeForTesting(nowSec - 600);
+    const { manifest, pinnedKey } = await makeSignedManifest({
+      imageBuildTimeSeconds: nowSec - 300,
+      expiresAtSeconds: nowSec + 3600,
+    });
+    setPinnedManifestKeysForTesting([pinnedKey]);
+    const mrOwner = await computeGcpMrOwner({
+      projectNumber: TEST_PROJECT_NUMBER,
+      zone: TEST_ZONE,
+      instanceId: TEST_INSTANCE_ID,
+    });
+    const workerKeys = await generateX25519RawKeyPair();
+    const userKey = await generateWorkspaceUserKey();
+    const fakeJwt = `eyJhbGciOiJIUzI1NiJ9.${toBase64Url(new TextEncoder().encode(JSON.stringify({ sub: 'ac_stale_01', workspace: 'ws_stale_01', deviceId: 'dv_stale_01' })))}.sig`;
+
+    const phases: string[] = [];
+    const unsub = verificationStore.subscribe(() => phases.push(verificationStore.getSnapshot().phase));
+    let backendCalls = 0;
+    const staleThenOkBackend: TdxVerifierBackend = {
+      verify(request: TdxVerifyRequest) {
+        backendCalls += 1;
+        if (backendCalls === 1) {
+          return { ok: false, code: 'REPORT_DATA_MISMATCH', reason: 'stale_attempt' };
+        }
+        return {
+          ok: true,
+          tcbStatus: 'UpToDate',
+          advisoryIds: [],
+          mrTd: request.expectedMrTd,
+          mrOwner,
+          rtMrs: {
+            rtMr0: request.expectedRtMrs?.rtMr0 ?? '',
+            rtMr1: request.expectedRtMrs?.rtMr1 ?? '',
+            rtMr2: request.expectedRtMrs?.rtMr2 ?? '',
+            rtMr3: request.expectedRtMrs?.rtMr3 ?? '',
+          },
+          quoteVersion: 4,
+          ccelVerified: true,
+        };
+      },
+    };
+    setTdxVerifierBackendForTesting(staleThenOkBackend);
+
+    const makeEvidence = (sessionId: string): AttestationEvidenceBundle => ({
+      schemaVersion: 1,
+      quote: toBase64Url(new Uint8Array(64).fill(3)),
+      ccel: toBase64Url(new Uint8Array([1, 2, 3, 4])),
+      collateral: dummyCollateral,
+      guestTimeSeconds: nowSec,
+      gcpPzid: {
+        projectId: 'enbox-517120',
+        projectNumber: TEST_PROJECT_NUMBER,
+        zone: TEST_ZONE,
+        instanceId: TEST_INSTANCE_ID,
+      },
+      pkW: workerKeys.publicKeyBase64Url,
+      sessionId,
+      role: 'worker',
+      manifest,
+    });
+
+    class StaleThenFreshSocket {
+      readyState = 1;
+      listeners = new Map<string, Array<(e: any) => void>>();
+      workerChannel?: any;
+      addEventListener(type: string, fn: (e: any) => void) {
+        const list = this.listeners.get(type) ?? [];
+        list.push(fn);
+        this.listeners.set(type, list);
+      }
+      removeEventListener(type: string, fn: (e: any) => void) {
+        this.listeners.set(
+          type,
+          (this.listeners.get(type) ?? []).filter(f => f !== fn),
+        );
+      }
+      close() {
+        this.readyState = 3;
+      }
+      emit(obj: unknown) {
+        for (const fn of this.listeners.get('message') ?? []) fn({ data: JSON.stringify(obj) });
+      }
+      async send(raw: string) {
+        const msg = JSON.parse(raw);
+        if (msg.type === 'browser_hello') {
+          const evidence = makeEvidence(msg.sessionId);
+          // First emit stale attestation (fails REPORT_DATA_MISMATCH), then fresh attestation.
+          this.emit({ type: 'worker_attestation', evidence });
+          setTimeout(() => this.emit({ type: 'worker_attestation', evidence }), 15);
+          const quoteHash = await crypto.subtle
+            .digest('SHA-256', new Uint8Array(64).fill(3))
+            .then(b => [...new Uint8Array(b)].map(x => x.toString(16).padStart(2, '0')).join(''));
+          this.workerChannel = await createConfidentialChannel({
+            binding: {
+              version: CONFIDENTIAL_CHANNEL_VERSION,
+              sessionId: msg.sessionId,
+              quoteHash,
+              challengeB: msg.challengeB,
+              pkB: msg.pkB,
+              pkW: workerKeys.publicKeyBase64Url,
+              role: 'worker',
+              peerRole: 'browser',
+            },
+            localPrivateKey: workerKeys.privateKey,
+            isInitiator: false,
+          });
+        } else if (msg.type === 'ciphertext_frame' && this.workerChannel) {
+          const opened = await this.workerChannel.openFrame<any>(msg.frame);
+          if (opened.type === 'confirm') {
+            const reply = await this.workerChannel.sealFrame('confirm', {
+              confirmTag: await this.workerChannel.confirmTag(),
+            });
+            this.emit({ type: 'ciphertext_frame', frame: reply });
+          } else if (opened.type === 'session.seal') {
+            const ready = await this.workerChannel.sealFrame('session.ready', {
+              requestId: opened.payload.requestId,
+              ready: true,
+              modules: [BRIAND_PRIVATE_PROTOCOL_URI],
+            });
+            this.emit({ type: 'ciphertext_frame', frame: ready });
+          }
+        }
+      }
+    }
+
+    const t1 = new ConfidentialTransport({
+      pingIntervalMs: 0,
+      getAuthHeaders: () => ({ Authorization: `Bearer ${fakeJwt}` }),
+      fetch: async input => {
+        const url = String(input);
+        if (url.includes('/v1/queue/jobs')) return Response.json({ jobs: [] });
+        return Response.json(
+          {
+            sessionId: 'sess-stale-retry-1',
+            browserWsUrl: '/v1/sessions/sess-stale-retry-1/browser',
+            leaseExpiresAtMs: Date.now() + 60_000,
+          },
+          { status: 201 },
+        );
+      },
+      createWebSocket: () => new StaleThenFreshSocket() as unknown as WebSocketLike,
+    });
+
+    const getCreds = async () => ({
+      delegatedDwnSession: { scopeProtocols: [BRIAND_PRIVATE_PROTOCOL_URI] },
+      userKey: userKey.record,
+      grantGeneration: 1,
+    });
+
+    let deleteCalls = 0;
+    try {
+      const res = await t1.ensureSession('did:dht:owner-stale-retry', getCreds, { forceNew: true });
+      expect(res.ready).toBe(true);
+      expect(phases.includes('failed')).toBe(false);
+      expect(backendCalls).toBe(2);
+      t1.close(true);
+
+      // Now simulate RELAY_VERIFICATION_UNAVAILABLE arriving immediately alongside attestation -> rejects without DELETE.
+      backendCalls = 2;
+      class RelayErrSocket extends StaleThenFreshSocket {
+        override async send(raw: string) {
+          const msg = JSON.parse(raw);
+          if (msg.type === 'browser_hello') {
+            this.emit({ type: 'worker_attestation', evidence: makeEvidence(msg.sessionId) });
+            this.emit({ type: 'error', v: 1, code: 'RELAY_VERIFICATION_UNAVAILABLE' });
+          }
+        }
+      }
+      const t2 = new ConfidentialTransport({
+        pingIntervalMs: 0,
+        getAuthHeaders: () => ({ Authorization: `Bearer ${fakeJwt}` }),
+        fetch: async (input, init) => {
+          const url = String(input);
+          if (init?.method === 'DELETE') {
+            deleteCalls += 1;
+            return new Response(null, { status: 204 });
+          }
+          if (url.includes('/v1/queue/jobs')) return Response.json({ jobs: [] });
+          return Response.json(
+            {
+              sessionId: 'sess-relay-unavail-1',
+              browserWsUrl: '/v1/sessions/sess-relay-unavail-1/browser',
+              leaseExpiresAtMs: Date.now() + 60_000,
+            },
+            { status: 201 },
+          );
+        },
+        createWebSocket: () => new RelayErrSocket() as unknown as WebSocketLike,
+      });
+      await expect(t2.ensureSession('did:dht:owner-relay-unavail', getCreds, { forceNew: true })).rejects.toMatchObject(
+        {
+          code: 'RELAY_VERIFICATION_UNAVAILABLE',
+        },
+      );
+      expect(deleteCalls).toBe(0);
+    } finally {
+      unsub();
+      verificationStore.reset();
+      setTdxVerifierBackendForTesting(undefined);
+    }
+  });
 });

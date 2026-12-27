@@ -190,7 +190,16 @@ class BrowserBackgroundClient {
   sync(): Promise<void> {
     return this.connect([], true, 'write');
   }
-  private async connect(requested: string[], forceSync: boolean, access: ModuleAccessRequest): Promise<void> {
+  /** Retries connecting; passes forceNew only when explicitly restarting onto a newer enclave image. */
+  retry(forceNew = false): Promise<void> {
+    return this.connect([], true, 'write', forceNew);
+  }
+  private async connect(
+    requested: string[],
+    forceSync: boolean,
+    access: ModuleAccessRequest,
+    forceNew = false,
+  ): Promise<void> {
     const owner = browserData.getSnapshot().did;
     if (!owner) throw new Error('Connect your wallet first.');
     if (this.pending?.owner === owner) {
@@ -268,7 +277,7 @@ class BrowserBackgroundClient {
               };
             };
             const connectOrRefresh = async () => {
-              if (confidentialTransport.isSessionOpen(owner)) {
+              if (!forceNew && confidentialTransport.isSessionOpen(owner)) {
                 const knownModules = confidentialTransport.getAuthorizedModules();
                 if (
                   !forceSync &&
@@ -283,7 +292,7 @@ class BrowserBackgroundClient {
                   if (confidentialTransport.isSessionOpen(owner)) throw refreshErr;
                 }
               }
-              return confidentialTransport.ensureSession(owner, getCredentialsToSeal, { forceNew: false });
+              return confidentialTransport.ensureSession(owner, getCredentialsToSeal, { forceNew });
             };
             let connected;
             try {

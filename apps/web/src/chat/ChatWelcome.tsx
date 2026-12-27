@@ -213,7 +213,7 @@ export function ChatWelcome({ app, home }: { app: WorkspaceAppState; home: HomeS
             invite.dismissInviteError();
             void browserBackground.ensureReady().catch(err => session.setAppError(err));
           }}
-          onRetryWorkspace={() => {
+          onRetryWorkspace={forceNew => {
             session.clearAppError();
             retrySignInNow();
             const owner = browserData.getSnapshot().did;
@@ -221,7 +221,7 @@ export function ChatWelcome({ app, home }: { app: WorkspaceAppState; home: HomeS
               .then(ok => {
                 if (ok) {
                   retrySignInNow();
-                  return browserBackground.ensureReady();
+                  return forceNew ? browserBackground.retry(true) : browserBackground.ensureReady();
                 }
               })
               .catch(err => session.setAppError(err));
