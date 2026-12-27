@@ -77,6 +77,7 @@ import {
   readSavedConfidentialSession,
   readStoredKeyLockerOptOut,
   resolveOpaqueWorkspaceId,
+  isVmFaultAttestationCode,
   writeStoredKeyLockerOptOut,
   type WebSocketLike,
 } from '../src/confidential/transport';
@@ -3322,6 +3323,33 @@ describe('private static build headers & manifest', () => {
       await expect((cs as any).fetchEventsFn('/events')).rejects.toThrow('relay 503');
     } finally {
       relaySpy.mockRestore();
+    }
+  });
+
+  it('classifies only genuine VM-fault attestation codes for session deletion', () => {
+    for (const nonFault of [
+      'VERIFIER_UNAVAILABLE',
+      'IMAGE_TOO_OLD',
+      'REPORT_DATA_MISMATCH',
+      'CLOCK_SKEW_EXCEEDED',
+      'BROWSER_CLOCK_BEFORE_IMAGE_BUILD',
+      'CLOCK_BEFORE_IMAGE_BUILD',
+      'CLOCK_INVALID',
+      'CCEL_POLICY_INVALID',
+      undefined,
+    ]) {
+      expect(isVmFaultAttestationCode(nonFault)).toBe(false);
+    }
+    for (const fault of [
+      'BUILD_FINGERPRINT_MISMATCH',
+      'MANIFEST_SIGNATURE_INVALID',
+      'MR_TD_MISMATCH',
+      'RT_MR_MISMATCH',
+      'CCEL_CMDLINE_MISMATCH',
+      'QUOTE_VERIFICATION_FAILED',
+      'GCP_PZID_REJECTED',
+    ]) {
+      expect(isVmFaultAttestationCode(fault)).toBe(true);
     }
   });
 });

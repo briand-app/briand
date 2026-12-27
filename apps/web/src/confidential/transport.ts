@@ -131,6 +131,39 @@ function writeSavedConfidentialSession(ownerDid: string, session: SavedConfident
   }
 }
 
+const VM_FAULT_ATTESTATION_CODES: ReadonlySet<string> = new Set([
+  'BUILD_FINGERPRINT_MISMATCH',
+  'INVALID_MANIFEST',
+  'MANIFEST_POLICY_WEAK',
+  'MANIFEST_KEY_UNTRUSTED',
+  'MANIFEST_SIGNATURE_INVALID',
+  'MANIFEST_EXPIRED',
+  'GCP_PZID_REJECTED',
+  'MR_TD_MISMATCH',
+  'MR_CONFIG_ID_MISMATCH',
+  'MR_OWNER_MISMATCH',
+  'RT_MR_MISMATCH',
+  'INVALID_CCEL',
+  'CCEL_MISSING',
+  'INVALID_QUOTE',
+  'QUOTE_HASH_MISMATCH',
+  'QUOTE_VERIFICATION_FAILED',
+  'TD_DEBUG_ENABLED',
+  'TD_MIGRATABLE_REJECTED',
+  'TD_ATTRIBUTES_RESERVED_NONZERO',
+  'TCB_STATUS_REJECTED',
+  'UNSUPPORTED_TEE',
+  'EXPIRED_COLLATERAL',
+  'INVALID_COLLATERAL',
+  'INVALID_CRL',
+]);
+
+export function isVmFaultAttestationCode(code: string | undefined): boolean {
+  if (!code) return false;
+  if (VM_FAULT_ATTESTATION_CODES.has(code)) return true;
+  return code.startsWith('CCEL_') && code !== 'CCEL_POLICY_INVALID';
+}
+
 export function clearSavedConfidentialSession(ownerDid?: string): void {
   if (!ownerDid) return;
   try {
@@ -1075,7 +1108,7 @@ export class ConfidentialTransport {
         stopAttemptPing();
         clearSavedConfidentialSession(ownerDid);
         ws.close(1008, 'attestation_failed');
-        if (verified.code !== 'CLOCK_SKEW' && verified.code !== 'CLOCK_BEFORE_BUILD_TIME') {
+        if (isVmFaultAttestationCode(verified.code)) {
           await this.relayFetch(`/v1/sessions/${encodeURIComponent(sessionId)}`, { method: 'DELETE' }, ownerDid).catch(
             () => {},
           );
