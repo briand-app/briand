@@ -49,9 +49,31 @@ export function isActiveCoreBriandModule(uri: string): boolean {
 // Per-owner in-memory cache of the singleton `K_user` record (never persisted to localStorage).
 const cachedUserKeys = new Map<string, { record: WorkspaceUserKeyRecord; rawBytes: Uint8Array }>();
 const inFlightUserKeyLookups = new Map<string, Promise<{ record: WorkspaceUserKeyRecord; rawBytes: Uint8Array }>>();
+const cacheEpochs = new Map<string, number>();
+
+function getCacheEpoch(ownerDid: string): number {
+  return cacheEpochs.get(ownerDid) ?? 0;
+}
+
+function bumpCacheEpoch(ownerDid: string): number {
+  const next = getCacheEpoch(ownerDid) + 1;
+  cacheEpochs.set(ownerDid, next);
+  return next;
+}
+
+function deleteInFlightLookupsForOwner(ownerDid?: string): void {
+  if (!ownerDid) {
+    inFlightUserKeyLookups.clear();
+    return;
+  }
+  inFlightUserKeyLookups.delete(`${ownerDid}:init`);
+  inFlightUserKeyLookups.delete(`${ownerDid}:refresh`);
+}
 
 export function clearCachedWorkspaceUserKey(ownerDid?: string): void {
   if (ownerDid) {
+    bumpCacheEpoch(ownerDid);
+    deleteInFlightLookupsForOwner(ownerDid);
     const existing = cachedUserKeys.get(ownerDid);
     if (existing) {
       existing.rawBytes.fill(0);
@@ -59,6 +81,13 @@ export function clearCachedWorkspaceUserKey(ownerDid?: string): void {
     }
     return;
   }
+  const owners = new Set<string>([...cachedUserKeys.keys(), ...cacheEpochs.keys()]);
+  for (const key of inFlightUserKeyLookups.keys()) {
+    const sep = key.lastIndexOf(':');
+    if (sep > 0) owners.add(key.slice(0, sep));
+  }
+  for (const owner of owners) bumpCacheEpoch(owner);
+  deleteInFlightLookupsForOwner();
   for (const entry of cachedUserKeys.values()) entry.rawBytes.fill(0);
   cachedUserKeys.clear();
 }
@@ -118,12 +147,25 @@ export async function ensureWorkspaceUserKey(
   const cached = cachedUserKeys.get(ownerDid);
   if (cached && !options?.forceRemoteRefresh) return cached;
 
-  const lookupKey = `${ownerDid}:${options?.forceRemoteRefresh ? 'refresh' : 'init'}`;
+  const forceRefresh = Boolean(options?.forceRemoteRefresh);
+  const initKey = `${ownerDid}:init`;
+  const refreshKey = `${ownerDid}:refresh`;
+  const lookupKey = forceRefresh ? refreshKey : initKey;
   const inFlight = inFlightUserKeyLookups.get(lookupKey);
   if (inFlight) return inFlight;
 
+  if (forceRefresh && inFlightUserKeyLookups.has(initKey)) {
+    bumpCacheEpoch(ownerDid);
+    inFlightUserKeyLookups.delete(initKey);
+  }
+  const startEpoch = getCacheEpoch(ownerDid);
+
   const operation = (async () => {
     const storeEntry = (record: WorkspaceUserKeyRecord, rawBytes: Uint8Array) => {
+      if (getCacheEpoch(ownerDid) !== startEpoch) {
+        rawBytes.fill(0);
+        return { record, rawBytes };
+      }
       const previous = cachedUserKeys.get(ownerDid);
       if (previous && previous.rawBytes !== rawBytes) {
         previous.rawBytes.fill(0);

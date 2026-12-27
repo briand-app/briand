@@ -111,13 +111,10 @@ export class ChangeStream {
       deps.fetchEvents ??
       (path =>
         isConfidentialMode()
-          ? confidentialTransport.relayJson<{ jobs?: unknown[] }>('/v1/queue/jobs').then(
-              data => {
-                const events = Array.isArray(data.jobs) ? data.jobs : [];
-                return { events, cursor: computeJobsDigest(events) };
-              },
-              () => ({ events: [] }),
-            )
+          ? confidentialTransport.relayJson<{ jobs?: unknown[] }>('/v1/queue/jobs').then(data => {
+              const events = Array.isArray(data.jobs) ? data.jobs : [];
+              return { events, cursor: computeJobsDigest(events) };
+            })
           : backgroundApi<{ events: unknown[]; cursor?: number }>(path));
     this.debounceMs = deps.debounceMs ?? DEBOUNCE_MS;
   }
