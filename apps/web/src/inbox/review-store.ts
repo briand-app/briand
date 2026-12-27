@@ -1,10 +1,12 @@
 import { useEffect, useSyncExternalStore } from 'react';
-import { BRIAND_PROTOCOL_URI } from '@briand/shared/briand-protocol';
 import { FILES_PROTOCOL_URI } from '@briand/shared/files-protocol';
+import { getActiveBriandProtocolUri } from '../confidential/vault';
 import type { ModuleAccess } from '@briand/shared/record-schema';
 import { plural, typeLabel } from '@briand/shared/record-display';
+import { ApiError } from '../api';
 import { browserAttachments } from '../attachment-store';
 import { backgroundApi, browserBackground } from '../background-client';
+import { isConfidentialMode } from '../confidential/config';
 import { browserData } from '../enbox';
 import { retrySignInNow } from '../inference-auth';
 import { validateReviewUploadFile } from '../review-file-utils';
@@ -50,6 +52,29 @@ const accepted = new Map<string, { updatedAt: string; verdict: Verdict }>();
 const failed = new Map<string, string>();
 const watchers = new Set<() => void>();
 let revision = 0;
+let staleReviewNotice: string | undefined;
+const staleNoticeWatchers = new Set<() => void>();
+
+function notifyStaleNotice() {
+  for (const watcher of staleNoticeWatchers) watcher();
+}
+
+export function getStaleReviewNotice(): string | undefined {
+  return staleReviewNotice;
+}
+
+export function dismissStaleReviewNotice(): void {
+  if (!staleReviewNotice) return;
+  staleReviewNotice = undefined;
+  notifyStaleNotice();
+}
+
+export function subscribeStaleReviewNotice(watcher: () => void): () => void {
+  staleNoticeWatchers.add(watcher);
+  return () => {
+    staleNoticeWatchers.delete(watcher);
+  };
+}
 
 function changed() {
   revision++;
@@ -79,6 +104,10 @@ export function resetReviewStoreState(): void {
   inFlight.clear();
   accepted.clear();
   failed.clear();
+  if (staleReviewNotice) {
+    staleReviewNotice = undefined;
+    notifyStaleNotice();
+  }
   if (hadEntries) changed();
 }
 
@@ -206,7 +235,7 @@ export async function submitReviewDecisions({
           drafts[review.reviewId]?.keepOriginalFiles !== false,
       );
       if (attached.some(item => item.kind === 'attachment') || hasLinkedAttachments || wantsKeepOriginal) {
-        mergeAccess(BRIAND_PROTOCOL_URI, 'read');
+        mergeAccess(getActiveBriandProtocolUri(), 'read');
         mergeAccess(FILES_PROTOCOL_URI, 'write');
       } else if (attached.length > 0 || review.candidate.fileLinks?.length) {
         mergeAccess(FILES_PROTOCOL_URI, 'read');
@@ -263,9 +292,27 @@ export async function submitReviewDecisions({
     onDecided();
   } catch (problem) {
     if (browserData.getSnapshot().did === owner) {
-      for (const review of deciding) failed.set(review.reviewId, errorText(problem));
-      // Even when POST /reviews fails partway through a batch, refresh so already-committed decisions surface.
-      if (submittedReviews) onDecided();
+      const code =
+        problem instanceof ApiError
+          ? problem.code
+          : typeof (problem as { code?: unknown })?.code === 'string'
+            ? (problem as { code: string }).code
+            : undefined;
+      const msg = problem instanceof Error ? problem.message : String(problem ?? '');
+      const isStaleConfidentialReview =
+        submittedReviews &&
+        isConfidentialMode() &&
+        (code === 'REVIEW_NOT_FOUND' || /review(?: item)? not found/i.test(msg));
+      const displayError = isStaleConfidentialReview
+        ? 'Your private session reset while idle, so this pending save expired — ask Briand to save it again.'
+        : errorText(problem);
+      if (isStaleConfidentialReview) {
+        staleReviewNotice = displayError;
+        notifyStaleNotice();
+      }
+      for (const review of deciding) failed.set(review.reviewId, displayError);
+      // Even when POST /reviews fails partway through a batch (or expires after an idle reset), refresh so list updates.
+      if (submittedReviews || isStaleConfidentialReview) onDecided();
     }
   } finally {
     for (const review of deciding) inFlight.delete(review.reviewId);

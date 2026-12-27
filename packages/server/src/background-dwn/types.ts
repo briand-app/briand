@@ -45,11 +45,29 @@ export interface RecordVersionInfo {
   contextId?: string;
 }
 
+export interface PreparedOutboxCheckpoint {
+  operationId: string;
+  kind: 'write' | 'delete';
+  module: string;
+  path: string;
+  recordId: string;
+  expectedDataCid: string | null;
+  targetDataCid: string;
+  digest: string;
+  sourceJobId?: string;
+}
+
+export interface BackgroundDwnExecuteHooks {
+  /** Invoked right after JWE encryption & recordId generation, immediately before sendDwnRequest. */
+  onBeforeSend?: (checkpoint: PreparedOutboxCheckpoint) => Promise<void>;
+}
+
 export interface OutboxContext {
   readonly db: DatabaseSync;
   readonly importedDefinitions: WeakMap<Enbox, Set<string>>;
   readonly resolveBundle: (module: string, enbox: Enbox) => Promise<ProtocolBundle | undefined>;
   runSingleFlight: (key: string, fn: () => Promise<BackgroundDataResult>) => Promise<BackgroundDataResult>;
+  onBeforeSend?: (checkpoint: PreparedOutboxCheckpoint) => Promise<void>;
 }
 
 export const digest = (value: string): string => createHash('sha256').update(value).digest('hex');

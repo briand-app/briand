@@ -2,6 +2,7 @@ import type { AppJobContext } from '@briand/shared/background-jobs';
 import { detectCredentialLeak } from '@briand/shared/memory';
 import { type AppBuildInput, MAX_APP_REQUEST_LENGTH } from '@briand/shared/personal-apps';
 import { isRecord } from '@briand/shared/record-schema';
+import { isReservedModule } from '@briand/shared/reserved-modules';
 import { JobExecutionError } from '../background-job-runner.js';
 
 export const appIdPattern = /^[a-z0-9][a-z0-9-]{8,79}$/;
@@ -91,7 +92,9 @@ export function validateAppBuild(value: unknown, acceptRecordedApprovals = false
     !isRecord(value) ||
     !Array.isArray(value.modules) ||
     value.modules.length < 1 ||
-    value.modules.some(uri => typeof uri !== 'string' || uri.length > 2048 || !uri.startsWith('https://'))
+    value.modules.some(
+      uri => typeof uri !== 'string' || uri.length > 2048 || !uri.startsWith('https://') || isReservedModule(uri),
+    )
   )
     throw new JobExecutionError('INVALID_APP_REQUEST', 'Select at least one data module.', false);
   if (

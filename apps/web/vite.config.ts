@@ -1,11 +1,65 @@
 import { resolve } from 'node:path';
-import { defineConfig } from 'vite';
+import { defineConfig, type Plugin } from 'vite';
 import react from '@vitejs/plugin-react';
 import { VitePWA } from 'vite-plugin-pwa';
 import { devServiceWorker } from './scripts/dev-service-worker.ts';
 
+function validateConfidentialManifestPins(): Plugin {
+  return {
+    name: 'briand-validate-confidential-manifest-pins',
+    configResolved(config) {
+      if (config.command !== 'build' || config.mode !== 'production') return;
+      const flag = process.env.VITE_CONFIDENTIAL_MODE;
+      if (flag !== '1' && flag !== 'true') return;
+      const raw = process.env.VITE_CONFIDENTIAL_MANIFEST_KEYS?.trim();
+      if (!raw) {
+        throw new Error(
+          'Production confidential build requires VITE_CONFIDENTIAL_MANIFEST_KEYS with at least one pinned Ed25519 JWK.',
+        );
+      }
+      let parsed: unknown;
+      try {
+        parsed = JSON.parse(raw);
+      } catch {
+        throw new Error('VITE_CONFIDENTIAL_MANIFEST_KEYS must be valid JSON.');
+      }
+      const validCount = Array.isArray(parsed)
+        ? parsed.filter(item => {
+            if (!item || typeof item !== 'object') return false;
+            const entry = item as { keyId?: unknown; publicKeyJwk?: Record<string, unknown> };
+            const jwk = entry.publicKeyJwk;
+            return (
+              typeof entry.keyId === 'string' &&
+              entry.keyId.length > 0 &&
+              Boolean(jwk) &&
+              typeof jwk === 'object' &&
+              jwk.kty === 'OKP' &&
+              jwk.crv === 'Ed25519' &&
+              typeof jwk.x === 'string' &&
+              jwk.x.length > 0
+            );
+          }).length
+        : 0;
+      if (validCount === 0) {
+        throw new Error('VITE_CONFIDENTIAL_MANIFEST_KEYS must contain at least one valid Ed25519 JWK entry.');
+      }
+    },
+  };
+}
+
+const isConfidentialBuild = process.env.VITE_CONFIDENTIAL_MODE === '1' || process.env.VITE_CONFIDENTIAL_MODE === 'true';
+
 export default defineConfig({
+  resolve: {
+    alias:
+      !isConfidentialBuild && !process.env.VITEST
+        ? {
+            '@briand/tdx-verifier': resolve('src/confidential/tdx-verifier-stub.ts'),
+          }
+        : undefined,
+  },
   plugins: [
+    validateConfidentialManifestPins(),
     react(),
     devServiceWorker(),
     VitePWA({
@@ -23,7 +77,7 @@ export default defineConfig({
         globPatterns: [
           'index.html',
           'theme.js',
-          'assets/**/*.{js,css,woff2,svg}',
+          isConfidentialBuild ? 'assets/**/*.{js,css,woff2,svg,wasm}' : 'assets/**/*.{js,css,woff2,svg}',
           'favicon.svg',
           'manifest.webmanifest',
         ],

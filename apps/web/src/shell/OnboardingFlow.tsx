@@ -37,7 +37,7 @@ export interface OnboardingFlowProps {
   onConnectWithoutInvite?(): void;
   onRetryInvite?(): void;
   onDismissInviteError?(): void;
-  onRetryWorkspace(): void;
+  onRetryWorkspace(forceNew?: boolean): void;
   onRenewWallet?(): void;
   onDisconnect?(): void;
   onOpenSettings?(): void;
@@ -446,6 +446,7 @@ export function OnboardingFlow({
   if (workspacePhase === 'error') {
     const tenantInactive = isTenantInactiveError(workspaceError, workspaceErrorCode);
     const renewalRequired = isRenewalRequiredError(workspaceError, workspaceErrorCode);
+    const imageTooOld = !tenantInactive && !renewalRequired && workspaceErrorCode === 'IMAGE_TOO_OLD';
     const showPlanCta =
       !tenantInactive && !renewalRequired && isEntitlementErrorCode(workspaceErrorCode) && !!onOpenSettings;
     const formattedWorkspaceError = workspaceError
@@ -455,7 +456,9 @@ export function OnboardingFlow({
       ? 'This identity’s Enbox Node isn’t active'
       : renewalRequired
         ? 'Wallet access needs renewing'
-        : 'Couldn’t finish setting up your workspace';
+        : imageTooOld
+          ? 'Private workspace update required'
+          : 'Couldn’t finish setting up your workspace';
     return (
       <section className="onboarding-card is-error" role="alert">
         <div className="onboarding-error-body">
@@ -483,8 +486,8 @@ export function OnboardingFlow({
               Open Plan &amp; Credits
             </button>
           )}
-          <button type="button" className="button secondary" onClick={onRetryWorkspace}>
-            Retry connection
+          <button type="button" className="button secondary" onClick={() => onRetryWorkspace(imageTooOld)}>
+            {imageTooOld ? 'Restart on new version' : 'Retry connection'}
           </button>
         </div>
       </section>

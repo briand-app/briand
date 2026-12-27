@@ -1,8 +1,9 @@
 import { useEffect, useState } from 'react';
 import { isRecord } from '@briand/shared/record-schema';
-import { APPS_PROTOCOL_URI } from '@briand/shared/workspace-protocol';
 import { EVENTS_MODULE_URI, TASKS_MODULE_URI } from '../app-ideas';
 import { backgroundApi } from '../background-client';
+import { isConfidentialMode } from '../confidential/config';
+import { getActiveBriandProtocolUri } from '../confidential/vault';
 import { observeRecords, readCollection } from '../data/library-reader';
 import type { LibraryRow } from '../data/LibraryViews';
 import { browserData } from '../enbox';
@@ -76,10 +77,15 @@ function useCollection(owner: string | undefined, kind: Collection, revision: nu
       try {
         // A session can still list a revoked grant. Never start an authorization
         // flow, or use the previous results as a fallback on access loss.
-        const check = new URLSearchParams({ module, access: 'read' });
-        const access = await backgroundApi<{ ready: boolean }>(`/access?${check}`, { signal });
+        const ready = isConfidentialMode()
+          ? await browserData.isAuthorized(module, 'read')
+          : (
+              await backgroundApi<{ ready: boolean }>(`/access?${new URLSearchParams({ module, access: 'read' })}`, {
+                signal,
+              })
+            ).ready;
         if (signal.aborted || browserData.getSnapshot().did !== owner) return;
-        if (!access.ready) {
+        if (!ready) {
           setResult({ owner, entries: [], denied: true });
           return;
         }
@@ -179,7 +185,7 @@ export function useHome(app: WorkspaceAppState, active: boolean) {
   const tasks = useCollection(source('tasks'), 'tasks', data.protocolRevision, dayNumber(now));
   const events = useCollection(source('events'), 'events', data.protocolRevision, dayNumber(now));
   const entries = upcoming([...(tasks?.entries ?? []), ...(events?.entries ?? [])], now);
-  const library = useSharedApps(owner, !!(enabled && options.apps && modules.includes(APPS_PROTOCOL_URI)));
+  const library = useSharedApps(owner, !!(enabled && options.apps && modules.includes(getActiveBriandProtocolUri())));
   const apps =
     library.loaded && !library.error && !library.accessRequired
       ? library.apps

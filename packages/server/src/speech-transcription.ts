@@ -1,6 +1,8 @@
 import { isRecord } from '@briand/shared/record-schema';
 import { hasOnlyKeys } from './app/types.js';
-import type { Usage } from './inference.js';
+import { TINFOIL_REALTIME_WS_GATE, type TinfoilEhbpTransport, type Usage } from './inference.js';
+
+export { TINFOIL_REALTIME_WS_GATE };
 import { EntitlementError } from './entitlement-ledger.js';
 import { postOpenRouter, readBoundedJson, usageOf, zeroUsage } from './openrouter-http.js';
 import { expandProtectedSecrets, redactProtectedSecrets } from './policy.js';
@@ -201,6 +203,99 @@ export class OpenRouterSpeechTranscriber implements SpeechTranscriptionProvider 
       return {
         text,
         model: actualModel,
+        ...(durationSeconds !== undefined ? { durationSeconds } : {}),
+        usage,
+      };
+    } catch (error) {
+      if (error instanceof EntitlementError || error instanceof SpeechTranscriptionError) throw error;
+      throw new SpeechTranscriptionError(userSignal.aborted ? 'cancelled' : 'unavailable', usage);
+    }
+  }
+}
+
+const AUDIO_MIME_BY_FORMAT: Readonly<Record<SpeechAudioFormat, string>> = Object.freeze({
+  wav: 'audio/wav',
+  webm: 'audio/webm',
+  mp4: 'audio/mp4',
+  m4a: 'audio/mp4',
+  ogg: 'audio/ogg',
+  mp3: 'audio/mpeg',
+});
+
+export interface TinfoilEhbpSpeechTranscriberOptions {
+  transport: TinfoilEhbpTransport;
+  model?: string;
+  timeoutMs?: number;
+  protectedValues?: readonly string[];
+}
+
+/**
+ * Confidential speech-to-text over verified Tinfoil EHBP `/v1/audio/transcriptions`.
+ * Live `/v1/realtime` WebSockets remain gated (see `TINFOIL_REALTIME_WS_GATE`).
+ */
+export class TinfoilEhbpSpeechTranscriber implements SpeechTranscriptionProvider {
+  readonly model: string;
+  private readonly expandedSecrets: string[];
+
+  constructor(private readonly options: TinfoilEhbpSpeechTranscriberOptions) {
+    this.model = options.model?.trim() || options.transport.models.speechTranscription;
+    this.expandedSecrets = expandProtectedSecrets(options.protectedValues ?? []);
+  }
+
+  /** Explicitly fails closed: `/v1/realtime` WS is gated in confidential blind-proxy mode. */
+  assertRealtimeWebSocketAllowed(): never {
+    return this.options.transport.assertRealtimeWebSocketAllowed();
+  }
+
+  async transcribe(
+    input: SpeechTranscriptionInput,
+    { signal: userSignal }: { signal: AbortSignal },
+  ): Promise<SpeechTranscriptionResult> {
+    if (userSignal.aborted) throw new SpeechTranscriptionError('cancelled');
+    const validated = validateSpeechInput(input);
+    const signal = AbortSignal.any([userSignal, AbortSignal.timeout(this.options.timeoutMs ?? 30_000)]);
+    let usage = zeroUsage();
+
+    try {
+      const form = new FormData();
+      const audioBytes = new Uint8Array(validated.bytes.byteLength);
+      audioBytes.set(validated.bytes);
+      form.append(
+        'file',
+        new Blob([audioBytes], { type: AUDIO_MIME_BY_FORMAT[validated.format] }),
+        `audio.${validated.format}`,
+      );
+      form.append('model', this.model);
+      if (validated.language) {
+        form.append('language', validated.language.split('-')[0]!);
+      }
+
+      const response = await this.options.transport.postFormData('/v1/audio/transcriptions', form, {
+        model: this.model,
+        signal,
+      });
+      if (!response.ok) {
+        await response.body?.cancel().catch(() => {});
+        throw new Error('Confidential transcription failed');
+      }
+      const body = await readBoundedJson(response, signal, {
+        maxBytes: MAX_RESPONSE_BYTES,
+        missingBodyError: () => new Error('Missing transcription response body'),
+        tooLargeError: () => new Error('Oversized transcription response'),
+      });
+      signal.throwIfAborted();
+
+      if (!isRecord(body) || body.error || typeof body.text !== 'string') {
+        throw new Error('Invalid confidential transcription response');
+      }
+      usage = usageOf(body.usage);
+      const text = sanitizeTranscript(body.text, this.expandedSecrets);
+      const secondsRaw = isRecord(body.usage) ? body.usage.seconds : undefined;
+      const durationSeconds =
+        typeof secondsRaw === 'number' && Number.isFinite(secondsRaw) && secondsRaw >= 0 ? secondsRaw : undefined;
+      return {
+        text,
+        model: this.model,
         ...(durationSeconds !== undefined ? { durationSeconds } : {}),
         usage,
       };

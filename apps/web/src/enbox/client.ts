@@ -1,16 +1,12 @@
 import { AuthManager, BrowserStorage, type Enbox } from '@enbox/browser';
-import {
-  BRIAND_PROTOCOL_URI,
-  type JsonData,
-  type PurgeTombstoneRecord,
-  type RecordType,
-} from '@briand/shared/briand-protocol';
+import type { JsonData, PurgeTombstoneRecord, RecordType } from '@briand/shared/briand-protocol';
 import { sha256Hex, type ActorOriginClass, type ActorProvenance } from '@briand/shared/capability-contract';
 import { DwnPacers } from '@briand/shared/dwn-pacing';
 import type { ModuleAccess, ModuleAccessRequest, ProtocolBundle } from '@briand/shared/record-schema';
 import type { AnyTraceRecord, FeedbackRecord } from '@briand/shared/traces';
 import type { Conversation, Memory, Message, Run } from '../api';
 import { withBrowserLock } from '../browser-lock';
+import { clearCachedWorkspaceUserKey, getActiveBriandProtocolUri } from '../confidential/vault';
 import { BROWSER_DWN_PACE, paceBrowserRpcClient } from '../dwn-client-pacing';
 import { browserPassword, computeCoreAccessStatus, walletConnectHandler } from './auth-helpers';
 import { connectWallet, initializeSession } from './connect';
@@ -31,7 +27,11 @@ import {
   removeCoreRecordWithApi,
   updateCoreRecord,
 } from './records';
-import { sealWorkspaceSessionForClient, syncRemoteGrantsForClient } from './remote-grants';
+import {
+  exportDelegatedSessionPayloadForClient,
+  sealWorkspaceSessionForClient,
+  syncRemoteGrantsForClient,
+} from './remote-grants';
 import {
   checkIsAuthorized,
   checkProtocolAuthorized,
@@ -268,6 +268,9 @@ export class BrowserDataClient {
   sealWorkspaceSession(machineId: string, machinePublicKeyJwk: JsonWebKey, grantGeneration: number) {
     return sealWorkspaceSessionForClient(this, machineId, machinePublicKeyJwk, grantGeneration);
   }
+  exportDelegatedSessionPayload(expectedOwner?: string) {
+    return exportDelegatedSessionPayloadForClient(this, expectedOwner);
+  }
   isAuthorized(protocolUri: string, access: ModuleAccess = 'read') {
     return checkIsAuthorized(this, protocolUri, access);
   }
@@ -278,7 +281,7 @@ export class BrowserDataClient {
     return ensureAccess(this, 'local', expectedOwner);
   }
   attachmentsAuthorized(owner: string): Promise<boolean> {
-    return checkProtocolAuthorized(this, owner, BRIAND_PROTOCOL_URI, true);
+    return checkProtocolAuthorized(this, owner, getActiveBriandProtocolUri(), true);
   }
   rememberPendingAttachment(owner: string, record: { id: string; timestamp: string; dataCid?: string }) {
     return setPendingRecord(
@@ -325,6 +328,7 @@ export class BrowserDataClient {
     }
   }
   disconnect(options?: { force?: boolean }) {
+    clearCachedWorkspaceUserKey(this.snapshot.did);
     return disconnectSession(this, options);
   }
   list<T extends JsonData = JsonData>(type: RecordType, expectedOwner?: string): Promise<({ id: string } & T)[]> {

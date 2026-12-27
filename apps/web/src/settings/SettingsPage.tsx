@@ -4,6 +4,8 @@ import { safeWebSourceUrl } from '@briand/shared/web-sources';
 import { ApiError, type AccountOverviewResponse, type ModelRouting, type SpeechVoiceOption } from '../api';
 import { gatewayApi } from '../approval-service';
 import { browserBackground } from '../background-client';
+import { isConfidentialMode } from '../confidential/config';
+import { KeyLockerSettingsSection } from '../confidential/KeyLockerSettingsSection';
 import { browserData } from '../enbox';
 import { retrySignInNow } from '../inference-auth';
 import type { UserProfile } from '../profile-service';
@@ -313,6 +315,7 @@ export default function SettingsPage({
             tenantInactive={tenantInactive}
           />
         )}
+        {isConfidentialMode() && <KeyLockerSettingsSection ownerDid={ownerDid} />}
       </div>
       {hasPlan && (
         <div className="settings-group" ref={plan} tabIndex={-1} role="group" aria-label="Plan and storage">

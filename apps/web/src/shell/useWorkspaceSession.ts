@@ -1,6 +1,5 @@
 import { useCallback, useEffect, useRef, useState, useSyncExternalStore, type RefObject } from 'react';
-import { BRIAND_PROTOCOL_URI } from '@briand/shared/briand-protocol';
-import { internalWorkspaceBundle } from '@briand/shared/workspace-protocol';
+import { getActiveBriandProtocolUri, getActiveInternalWorkspaceBundle } from '../confidential/vault';
 import { api, type Status } from '../api';
 import { browserBackground, describeBackgroundStage, useBackgroundConnection } from '../background-client';
 import { serviceWorkerUpdates } from '../browser-startup';
@@ -271,9 +270,16 @@ export function useWorkspaceSession({ invite, data, nav, bridgeRef }: UseWorkspa
       .then(async s => {
         if (s.phase === 'connected' && s.connection !== 'tenant-inactive') {
           if (s.did) {
-            void ensureConnectedSetup(s.did);
+            void ensureConnectedSetup(s.did).finally(() => {
+              void refreshStatus().catch(() => {});
+            });
           } else {
-            void browserBackground.ensureReady().catch(() => {});
+            void browserBackground
+              .ensureReady()
+              .catch(() => {})
+              .finally(() => {
+                void refreshStatus().catch(() => {});
+              });
           }
         }
         if (s.error) setError(s.error);
@@ -363,7 +369,11 @@ export function useWorkspaceSession({ invite, data, nav, bridgeRef }: UseWorkspa
           try {
             const doConnect = () =>
               !previousDid && bridgeRef.current?.hasDraftAttachments()
-                ? browserData.connect([internalWorkspaceBundle(BRIAND_PROTOCOL_URI)!], false, 'delete')
+                ? browserData.connect(
+                    [getActiveInternalWorkspaceBundle(getActiveBriandProtocolUri())!],
+                    false,
+                    'delete',
+                  )
                 : browserData.connect();
             connected = previousDid
               ? await withApprovalReason({ purpose: 'Renew your Enbox Wallet access for Briand.' }, doConnect)

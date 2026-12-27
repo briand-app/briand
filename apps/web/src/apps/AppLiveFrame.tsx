@@ -1,10 +1,22 @@
 import { useCallback, useEffect, useLayoutEffect, useMemo, useRef, useState } from 'react';
-import { AlertTriangle, ExternalLink, Globe, LoaderCircle, Monitor, Pencil, RotateCw, Smartphone } from 'lucide-react';
+import {
+  AlertTriangle,
+  ExternalLink,
+  Globe,
+  LoaderCircle,
+  LockKeyhole,
+  Monitor,
+  Pencil,
+  RotateCw,
+  Smartphone,
+} from 'lucide-react';
 import type { AppArtifact } from '@briand/shared/app-artifacts';
 import type { PersonalAppManifest } from '@briand/shared/personal-apps';
 import { backgroundApi } from '../background-client';
+import { isConfidentialMode } from '../confidential/config';
 import { errorText } from '../shared/ui';
 import { ExternalServicesList } from './AppPreviewParts';
+import '../confidential/confidential.css';
 import './apps.css';
 
 export interface AppLiveFrameProps {
@@ -73,6 +85,77 @@ function currentDocumentTheme(): 'light' | 'dark' {
   return document.documentElement.dataset.theme === 'dark' ? 'dark' : 'light';
 }
 
+export const PRIVATE_IFRAME_CSP =
+  "default-src 'none'; script-src 'unsafe-inline' blob:; style-src 'unsafe-inline'; img-src data: blob:; font-src data:; connect-src 'none'; form-action 'none'; frame-src 'none'; base-uri 'none';";
+
+function escapeInlineClosingTag(source: string, tag: string): string {
+  return source.replace(new RegExp(`</${tag}`, 'gi'), `<\\/${tag}`);
+}
+
+/**
+ * Builds an isolated opaque-origin `srcDoc` preview for `private.briand.app`.
+ * Never references `*.on.briand.app` or `preview.on.briand.app`, disables DNS prefetch,
+ * and enforces `connect-src 'none'` inside `sandbox="allow-scripts"`.
+ */
+export function buildPrivatePreviewSrcDoc(artifact: LoadedDraftArtifact, theme: 'light' | 'dark'): string {
+  const safeCss = escapeInlineClosingTag(artifact.stylesCss ?? '', 'style');
+  const safeSourceJson = escapeInlineClosingTag(JSON.stringify(artifact.appJs ?? ''), 'script');
+  const safePayload = escapeInlineClosingTag(
+    JSON.stringify({
+      theme,
+      manifest: artifact.manifest ?? {},
+      modules: artifact.modules,
+      fixtures: artifact.fixtures,
+    }),
+    'script',
+  );
+  return [
+    '<!doctype html>',
+    `<html lang="en" data-theme="${theme}">`,
+    '<head>',
+    '<meta charset="utf-8" />',
+    `<meta http-equiv="Content-Security-Policy" content="${PRIVATE_IFRAME_CSP}" />`,
+    '<meta http-equiv="x-dns-prefetch-control" content="off" />',
+    '<meta name="referrer" content="no-referrer" />',
+    `<style>${safeCss}</style>`,
+    '</head>',
+    '<body>',
+    '<div id="app"></div>',
+    `<script id="briand-private-preview-data" type="application/json">${safePayload}</script>`,
+    `<script id="briand-private-preview-source" type="application/json">${safeSourceJson}</script>`,
+    '<script type="module">',
+    'const boot = JSON.parse(document.getElementById("briand-private-preview-data")?.textContent || "{}");',
+    'const appJs = JSON.parse(document.getElementById("briand-private-preview-source")?.textContent || "\\"\\"");',
+    'window.__BRIAND_PRIVATE_PREVIEW__ = boot;',
+    'window.addEventListener("message", ev => {',
+    '  if (ev.data && ev.data.type === "briand:preview-ready-ack" && ev.ports && ev.ports[0]) {',
+    '    window.__BRIAND_PREVIEW_PORT__ = ev.ports[0];',
+    '  }',
+    '  if (ev.data && ev.data.type === "briand:preview-theme") {',
+    '    document.documentElement.dataset.theme = ev.data.theme === "dark" ? "dark" : "light";',
+    '  }',
+    '});',
+    'let blobUrl;',
+    'try {',
+    '  blobUrl = URL.createObjectURL(new Blob([appJs], { type: "text/javascript" }));',
+    '  const mod = await import(blobUrl);',
+    '  if (typeof mod.mountEnboxApp !== "function") {',
+    '    throw new Error("Preview bundle does not export mountEnboxApp.");',
+    '  }',
+    '  await mod.mountEnboxApp(document.getElementById("app"), { ...boot, demo: true, demoSplash: false });',
+    '  parent.postMessage({ type: "briand:private-preview-mounted" }, "*");',
+    '} catch (err) {',
+    '  const message = err instanceof Error ? err.message : String(err);',
+    '  parent.postMessage({ type: "briand:private-preview-error", message }, "*");',
+    '} finally {',
+    '  if (blobUrl) URL.revokeObjectURL(blobUrl);',
+    '}',
+    '</script>',
+    '</body>',
+    '</html>',
+  ].join('\n');
+}
+
 interface LoadedDraftArtifact {
   key: string;
   appJs?: string;
@@ -91,11 +174,14 @@ export default function AppLiveFrame({
   layout = 'split',
   onEdit,
 }: AppLiveFrameProps) {
+  const confidentialMode = isConfidentialMode();
   const safeUrl = useMemo(
     () => (versionIsPublished ? safePublishedAppUrl(publishedUrl) : undefined),
     [publishedUrl, versionIsPublished],
   );
   const isPublishedLive = Boolean(safeUrl);
+  const isConfidentialDraft = confidentialMode && !isPublishedLive;
+  const embedPublishedIframe = isPublishedLive && !confidentialMode;
   const artifactKey = `${appId}:${versionId}`;
 
   const [dataMode, setDataMode] = useState<'live' | 'sample'>(() => (isPublishedLive ? 'live' : 'sample'));
@@ -129,8 +215,9 @@ export default function AppLiveFrame({
   }, [artifactKey, isPublishedLive]);
 
   // Load full artifact directly for draft live sandboxing (no ?preview=1 static gallery fallback).
+  // Confidential mode does not mount draft iframes under PRIVATE_WEB_CSP, so skip artifact loading.
   useEffect(() => {
-    if (isPublishedLive) {
+    if (isPublishedLive || isConfidentialDraft) {
       setArtifactLoading(false);
       return;
     }
@@ -176,17 +263,19 @@ export default function AppLiveFrame({
       disposed = true;
       setArtifactLoading(false);
     };
-  }, [appId, versionId, artifactKey, isPublishedLive, currentArtifact, artifactAttempt]);
+  }, [appId, versionId, artifactKey, isPublishedLive, isConfidentialDraft, currentArtifact, artifactAttempt]);
 
   const sendThemeToSandbox = useCallback(() => {
+    if (confidentialMode) return;
+    const theme = currentDocumentTheme();
     const port = portRef.current;
     if (!port) return;
     try {
-      port.postMessage({ type: 'briand:preview-theme', theme: currentDocumentTheme() });
+      port.postMessage({ type: 'briand:preview-theme', theme });
     } catch {
       /* ignore detached port */
     }
-  }, []);
+  }, [confidentialMode]);
 
   // Keep the draft sandbox theme synced with Briand's light/dark toggle.
   useEffect(() => {
@@ -195,9 +284,9 @@ export default function AppLiveFrame({
     return () => observer.disconnect();
   }, [sendThemeToSandbox]);
 
-  // Perform the one-time MessageChannel boot handshake with preview.on.briand.app/sandbox.
-  // Attached in useLayoutEffect so the listener is registered before a cached iframe emits preview-ready.
-  const draftIframeActive = !isPublishedLive && Boolean(currentArtifact?.appJs);
+  // Perform the one-time MessageChannel boot handshake with preview.on.briand.app/sandbox (standard mode only).
+  // Confidential mode renders an inline notice instead of mounting a draft iframe under strict PRIVATE_WEB_CSP.
+  const draftIframeActive = !confidentialMode && !isPublishedLive && Boolean(currentArtifact?.appJs);
   useLayoutEffect(() => {
     if (!draftIframeActive || !currentArtifact?.appJs) {
       portRef.current?.close();
@@ -295,12 +384,18 @@ export default function AppLiveFrame({
     setReloadNonce(n => n + 1);
   };
 
-  const publishedFrameSrc = safeUrl ? (dataMode === 'sample' ? `${safeUrl}/?demo=1` : `${safeUrl}/`) : undefined;
+  const publishedFrameSrc =
+    embedPublishedIframe && safeUrl ? (dataMode === 'sample' ? `${safeUrl}/?demo=1` : `${safeUrl}/`) : undefined;
   const externalSources = currentArtifact?.manifest?.dataSources ?? [];
   const isSplit = layout === 'split';
   const showModalViewport = layout === 'modal';
   const missingBundleError =
-    !isPublishedLive && !artifactLoading && !artifactError && !currentArtifact?.appJs && sandboxError;
+    !isPublishedLive &&
+    !isConfidentialDraft &&
+    !artifactLoading &&
+    !artifactError &&
+    !currentArtifact?.appJs &&
+    sandboxError;
 
   return (
     <div className={`app-live-frame is-${layout}`}>
@@ -366,15 +461,17 @@ export default function AppLiveFrame({
               </button>
             </div>
           )}
-          <button
-            type="button"
-            className="icon-button small"
-            aria-label="Reload preview"
-            title="Reload preview"
-            onClick={handleReload}
-          >
-            <RotateCw size={14} aria-hidden="true" />
-          </button>
+          {!isConfidentialDraft && (
+            <button
+              type="button"
+              className="icon-button small"
+              aria-label="Reload preview"
+              title="Reload preview"
+              onClick={handleReload}
+            >
+              <RotateCw size={14} aria-hidden="true" />
+            </button>
+          )}
           {isSplit && onEdit && (
             <button type="button" className="text-button" onClick={onEdit} title="Edit app">
               <Pencil size={13} aria-hidden="true" /> Edit
@@ -401,7 +498,7 @@ export default function AppLiveFrame({
         </div>
       )}
 
-      {sandboxError && !missingBundleError && (
+      {sandboxError && !missingBundleError && !isConfidentialDraft && (
         <div className="app-live-notice" role="status">
           <AlertTriangle size={13} aria-hidden="true" />
           <span>{sandboxError}</span>
@@ -412,7 +509,7 @@ export default function AppLiveFrame({
       )}
 
       <div className={`app-live-stage is-${isSplit ? 'desktop' : viewport}`}>
-        {isPublishedLive && publishedFrameSrc ? (
+        {embedPublishedIframe && publishedFrameSrc ? (
           <iframe
             key={`${publishedFrameSrc}:${reloadNonce}`}
             className="app-live-iframe"
@@ -421,9 +518,28 @@ export default function AppLiveFrame({
             referrerPolicy="strict-origin"
             title={`${appName} (${dataMode === 'sample' ? 'sample data' : 'live data'})`}
           />
+        ) : confidentialMode && isPublishedLive && safeUrl ? (
+          <div className="private-published-card" data-testid="private-published-external-only">
+            <LockKeyhole size={22} aria-hidden="true" />
+            <p>
+              Published apps run on a separate origin outside <code>private.briand.app</code> and are never embedded
+              here.
+            </p>
+            <a className="button primary" href={safeUrl} target="_blank" rel="noopener noreferrer">
+              Open published app in new tab <ExternalLink size={14} />
+            </a>
+          </div>
+        ) : isConfidentialDraft ? (
+          <div className="private-published-card" role="status" data-testid="private-draft-preview-notice">
+            <LockKeyhole size={22} aria-hidden="true" />
+            <p>
+              Interactive app draft previews aren&apos;t available in Private Briand yet — isolated app sandboxing is
+              coming in a future update.
+            </p>
+          </div>
         ) : (
           <>
-            {(artifactLoading || sandboxState === 'loading') && !artifactError && (
+            {(artifactLoading || (!confidentialMode && sandboxState === 'loading')) && !artifactError && (
               <div className="app-live-overlay" role="status">
                 <LoaderCircle className="spin" size={18} aria-hidden="true" />
                 <span>{artifactLoading ? 'Loading app preview…' : 'Starting interactive preview…'}</span>
@@ -438,7 +554,7 @@ export default function AppLiveFrame({
                 </button>
               </div>
             )}
-            {currentArtifact?.appJs && (
+            {!confidentialMode && currentArtifact?.appJs && (
               <iframe
                 key={`draft:${artifactKey}:${reloadNonce}`}
                 ref={iframeRef}

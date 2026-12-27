@@ -28,6 +28,9 @@ import {
   type EnqueueJob,
   type JobLease,
   type JobRow,
+  type LedgerStateChangeListener,
+  type LedgerStateChangeMeta,
+  type LedgerStateDomain,
 } from './types.js';
 
 const ACTIVITY_JOB_KINDS = new Set<BackgroundJobKind>([
@@ -47,16 +50,41 @@ export class BackgroundJobQueue {
   protected readonly db: DatabaseSync;
   protected readonly key: Buffer;
   protected readonly now: () => number;
+  private readonly onStateChange?: LedgerStateChangeListener;
   private pendingChanges?: Array<[owner: string, id?: string]>;
+  private pendingStateChanges?: Array<[owner: string, domain: LedgerStateDomain, meta?: LedgerStateChangeMeta]>;
+  private stateChangeSuppressDepth = 0;
   private closed = false;
 
-  constructor(options: { path: string; secret: string | Uint8Array; now?: () => number }) {
+  constructor(options: {
+    path: string;
+    secret: string | Uint8Array;
+    now?: () => number;
+    onStateChange?: LedgerStateChangeListener;
+  }) {
     const secret = Buffer.from(options.secret);
     if (secret.byteLength < 32) throw new Error('Background job encryption requires a secret of at least 32 bytes.');
     this.key = deriveHkdfKey(secret, 'enbox-background-jobs-v1', 'payload encryption', 32);
     this.now = options.now ?? Date.now;
+    this.onStateChange = options.onStateChange;
     this.db = openSecureSqliteDatabase(options.path, { synchronous: 'NORMAL' });
     initJobsSchema(this.db);
+  }
+
+  /** Suppresses `onStateChange` emissions during hydration (depth-counted for safe nesting). */
+  withStateChangeSuppressed<T>(fn: () => T): T {
+    this.stateChangeSuppressDepth += 1;
+    try {
+      return fn();
+    } finally {
+      this.stateChangeSuppressDepth -= 1;
+    }
+  }
+
+  protected emitStateChange(owner: string, domain: LedgerStateDomain, meta?: LedgerStateChangeMeta): void {
+    if (!this.onStateChange || this.stateChangeSuppressDepth > 0) return;
+    if (this.pendingStateChanges) this.pendingStateChanges.push([owner, domain, meta]);
+    else this.onStateChange(owner, domain, meta);
   }
 
   protected emitChange(owner: string, id?: string): void {
@@ -80,14 +108,20 @@ export class BackgroundJobQueue {
   protected tx<T>(fn: () => T): T {
     if (this.pendingChanges) return fn();
     const buffered: Array<[owner: string, id?: string]> = [];
+    const bufferedState: Array<[owner: string, domain: LedgerStateDomain, meta?: LedgerStateChangeMeta]> = [];
     this.pendingChanges = buffered;
+    this.pendingStateChanges = bufferedState;
     let value: T;
     try {
       value = runSqliteTx(this.db, fn);
     } finally {
       this.pendingChanges = undefined;
+      this.pendingStateChanges = undefined;
     }
     for (const [owner, id] of buffered) this.changes.emit(owner, id);
+    if (this.onStateChange && this.stateChangeSuppressDepth === 0) {
+      for (const [owner, domain, meta] of bufferedState) this.onStateChange(owner, domain, meta);
+    }
     return value;
   }
 
@@ -258,6 +292,7 @@ export class BackgroundJobQueue {
         .prepare(`INSERT INTO background_owner_activity(owner_did,last_activity_at,last_dream_at) VALUES(?,?,0)
           ON CONFLICT(owner_did) DO UPDATE SET last_activity_at=MAX(background_owner_activity.last_activity_at,excluded.last_activity_at)`)
         .run(owner, now);
+      this.emitStateChange(owner, 'dream', { activityOnly: true });
     }
     const row = this.row(owner, id);
     this.event(row);

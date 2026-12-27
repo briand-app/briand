@@ -1,5 +1,5 @@
 import type { FileEnvelopeData } from '@enbox/api';
-import { BriandProtocol } from '@briand/shared/briand-protocol';
+import { getActiveBriandProtocol } from './confidential/vault';
 import { FILES_PROTOCOL_URI } from '@briand/shared/files-protocol';
 import {
   attachmentFilename,
@@ -170,7 +170,7 @@ export class BrowserAttachmentStore {
       };
       if (!previous) await this.data.writeLocalState(owner, uploadKey(uploadId), receipt);
       await this.fence(owner, options.signal);
-      const typed = api.using(BriandProtocol);
+      const typed = api.using(getActiveBriandProtocol());
       let existing = previous?.recordId ? await typed.records.read('attachment', previous.recordId) : undefined;
       await this.fence(owner, options.signal);
       if (!existing) {
@@ -227,7 +227,7 @@ export class BrowserAttachmentStore {
   async read(owner: string, recordId: string, signal?: AbortSignal): Promise<FileEnvelopeData> {
     if (!validAttachmentId(recordId)) throw new BrowserDataError('Invalid attachment reference.');
     const api = await this.access(owner, signal);
-    const typed = api.using(BriandProtocol);
+    const typed = api.using(getActiveBriandProtocol());
     let record = await typed.records.read('attachment', recordId);
     await this.fence(owner, signal);
     if (!record) {
@@ -306,7 +306,7 @@ export class BrowserAttachmentStore {
       let recordId = receipt?.recordId;
       if (!recordId) {
         const page = await api
-          .using(BriandProtocol)
+          .using(getActiveBriandProtocol())
           .records.query('attachment', { filter: { tags: { uploadId } }, pagination: { limit: 2 } });
         await this.fence(owner);
         if (page.records.length > 1)
@@ -350,7 +350,7 @@ export class BrowserAttachmentStore {
         throw new BrowserDataError('This file is still referenced by a saved message.', 409);
       if (options?.verifiedApi) await this.fence(owner);
       else await this.data.access(owner);
-      const typed = api.using(BriandProtocol);
+      const typed = api.using(getActiveBriandProtocol());
       const local = await typed.records.read('attachment', recordId);
       await this.fence(owner);
       const remote = await typed.records.read('attachment', { from: owner, filter: { recordId } });

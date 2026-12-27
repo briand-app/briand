@@ -362,3 +362,22 @@ export class OpenRouterImageGenerator implements ImageGenerator {
     }
   }
 }
+
+/**
+ * Confidential image-generation gate: Tinfoil does not currently qualify an image-generation
+ * model under EHBP. Strictly fails closed with zero network call and zero OpenRouter fallback.
+ */
+export class TinfoilEhbpImageGenerator implements ImageGenerator {
+  readonly model = 'unqualified-confidential-image-generation';
+
+  async generate(_input: ImageGenerationRequest, context: { signal: AbortSignal }): Promise<ImageGenerationResult> {
+    if (context.signal.aborted) {
+      throw new ImageGenerationError('Image generation was cancelled.', 'cancelled', 408);
+    }
+    throw new ImageGenerationError(
+      'Confidential image generation is not yet available through verified Tinfoil endpoints.',
+      'unavailable',
+      503,
+    );
+  }
+}

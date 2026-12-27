@@ -3,6 +3,7 @@ import { detectCredentialLeak, hasSecretFieldKey } from '@briand/shared/memory';
 import { captureDescriptors, captureReadablePaths } from '@briand/shared/module-directory';
 import { NOTEBOOK_PROTOCOL_URI } from '@briand/shared/notebook-crdt';
 import { isRecord, type ProtocolBundle, validRecordParent } from '@briand/shared/record-schema';
+import { isReservedModule } from '@briand/shared/reserved-modules';
 import { JobExecutionError } from '../background-job-runner.js';
 import { knownTimeZone } from '../record-repair.js';
 import { MAX_CAPTURE_CANDIDATES, type CaptureInput } from './types.js';
@@ -127,6 +128,9 @@ function validateCandidate(candidate: unknown): void {
       'A candidate must name a module and record path with bounded fields.',
       false,
     );
+  if (isReservedModule(candidate.module)) {
+    throw new JobExecutionError('INVALID_MODULE', 'Control records cannot be modified through capture.', false);
+  }
   if (candidate.operation !== undefined && !['save', 'update', 'delete'].includes(String(candidate.operation)))
     throw new JobExecutionError('INVALID_CAPTURE', 'Unsupported capture candidate operation.', false);
   if (candidate.replaceData !== undefined && typeof candidate.replaceData !== 'boolean')

@@ -12,6 +12,11 @@ import {
   validateBackgroundTextAttachment,
 } from '@briand/shared/attachments';
 import type { BackgroundDataOperation, BackgroundDataResult } from '@briand/shared/background-data';
+import {
+  BriandPrivateProtocol,
+  BRIAND_PRIVATE_PROTOCOL_URI,
+  privateInternalWorkspaceBundle,
+} from '@briand/shared/briand-private-protocol';
 import { BriandProtocol, BRIAND_PROTOCOL_URI, attachmentCodec } from '@briand/shared/briand-protocol';
 import { FILES_PROTOCOL_URI, MAX_BACKGROUND_FILE_BYTES, type PortableFileRef } from '@briand/shared/files-protocol';
 import { findModule } from '@briand/shared/module-directory';
@@ -21,12 +26,21 @@ import { executeOutboxWrite, writeBinaryRecord } from './outbox.js';
 import { commitRecord } from './records.js';
 import { BackgroundDwnError, digest, remoteError, type OutboxContext } from './types.js';
 
+async function readAttachmentRecord(enbox: Enbox, recordId: string, usePrivate: boolean) {
+  const query = { from: enbox.connectedDid, filter: { recordId } };
+  return usePrivate
+    ? enbox.using(BriandPrivateProtocol).records.read('attachment', query)
+    : enbox.using(BriandProtocol).records.read('attachment', query);
+}
+
 export async function readAttachment(
   enbox: Enbox,
   op: Extract<BackgroundDataOperation, { operation: 'attachment' }>,
   allowedModules: readonly string[],
 ): Promise<BackgroundDataResult> {
-  if (!allowedModules.includes(BRIAND_PROTOCOL_URI)) {
+  const hasStandard = allowedModules.includes(BRIAND_PROTOCOL_URI);
+  const usePrivate = !hasStandard && allowedModules.includes(BRIAND_PRIVATE_PROTOCOL_URI);
+  if (!hasStandard && !usePrivate) {
     throw new BackgroundDwnError(
       'Authorize attachment access for background analysis.',
       'BACKGROUND_PERMISSION_REQUIRED',
@@ -35,9 +49,7 @@ export async function readAttachment(
   }
   let record;
   try {
-    record = await enbox
-      .using(BriandProtocol)
-      .records.read('attachment', { from: enbox.connectedDid, filter: { recordId: op.recordId } });
+    record = await readAttachmentRecord(enbox, op.recordId, usePrivate);
   } catch (error) {
     if (error instanceof DwnResponseError) throw remoteError(error.status.code);
     throw error;
@@ -86,7 +98,12 @@ export async function handleWriteAttachment(
   assertActive: () => void,
   allowedModules: readonly string[],
 ): Promise<BackgroundDataResult> {
-  if (!allowedModules.includes(BRIAND_PROTOCOL_URI)) {
+  const moduleUri = allowedModules.includes(BRIAND_PROTOCOL_URI)
+    ? BRIAND_PROTOCOL_URI
+    : allowedModules.includes(BRIAND_PRIVATE_PROTOCOL_URI)
+      ? BRIAND_PRIVATE_PROTOCOL_URI
+      : undefined;
+  if (!moduleUri) {
     throw new BackgroundDwnError('Authorize attachment access in your wallet.', 'BACKGROUND_PERMISSION_REQUIRED', 403);
   }
   if (!op.operationId || op.operationId.length > 240 || typeof op.data !== 'string' || !op.data.length) {
@@ -104,7 +121,10 @@ export async function handleWriteAttachment(
       422,
     );
   }
-  const bundle = internalWorkspaceBundle(BRIAND_PROTOCOL_URI);
+  const bundle =
+    moduleUri === BRIAND_PRIVATE_PROTOCOL_URI
+      ? privateInternalWorkspaceBundle(moduleUri)
+      : internalWorkspaceBundle(moduleUri);
   if (!bundle) {
     throw new BackgroundDwnError(
       'Attachment workspace protocol definition is unavailable.',
@@ -113,7 +133,7 @@ export async function handleWriteAttachment(
     );
   }
   return ctx.runSingleFlight(op.operationId, () =>
-    writeAttachment(ctx, enbox, bundle, op, bytes, detectedMime, assertActive),
+    writeAttachment(ctx, enbox, bundle, moduleUri, op, bytes, detectedMime, assertActive),
   );
 }
 
@@ -121,6 +141,7 @@ async function writeAttachment(
   ctx: OutboxContext,
   enbox: Enbox,
   bundle: ProtocolBundle,
+  moduleUri: string,
   op: Extract<BackgroundDataOperation, { operation: 'write-attachment' }>,
   bytes: Buffer,
   detectedMime: string,
@@ -132,7 +153,7 @@ async function writeAttachment(
   const committed = await executeOutboxWrite(ctx, {
     enbox,
     bundle,
-    module: BRIAND_PROTOCOL_URI,
+    module: moduleUri,
     path: 'attachment',
     operationId: op.operationId,
     sourceJobId,
@@ -158,7 +179,7 @@ async function writeAttachment(
         messageType: DwnInterface.RecordsWrite,
         store: false,
         messageParams: {
-          module: BRIAND_PROTOCOL_URI,
+          module: moduleUri,
           modulePath: 'attachment',
           schema: bundle.definition.types.attachment?.schema,
           dataFormat: encoded.dataFormat,
@@ -210,7 +231,9 @@ export async function handleWriteOrPromoteFile(
   let mediaType: string;
   let bytes: Buffer;
   if (op.operation === 'promote-attachment-to-file') {
-    if (!allowedModules.includes(BRIAND_PROTOCOL_URI)) {
+    const hasStandard = allowedModules.includes(BRIAND_PROTOCOL_URI);
+    const usePrivate = !hasStandard && allowedModules.includes(BRIAND_PRIVATE_PROTOCOL_URI);
+    if (!hasStandard && !usePrivate) {
       throw new BackgroundDwnError(
         'Authorize attachment access to copy this file.',
         'BACKGROUND_PERMISSION_REQUIRED',
@@ -219,9 +242,7 @@ export async function handleWriteOrPromoteFile(
     }
     let record;
     try {
-      record = await enbox
-        .using(BriandProtocol)
-        .records.read('attachment', { from: enbox.connectedDid, filter: { recordId: op.attachmentRecordId } });
+      record = await readAttachmentRecord(enbox, op.attachmentRecordId, usePrivate);
     } catch (error) {
       if (error instanceof DwnResponseError) {
         const mapped = remoteError(error.status.code);

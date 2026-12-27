@@ -7,7 +7,7 @@ import {
   validateBackgroundTextAttachment,
 } from '@briand/shared/attachments';
 import { SANDBOX_RUNNER_SCRIPT } from './code-sandbox/vm-bootstrap.js';
-import { executeSandboxedCommand, WorkerSandboxSecurityError } from './worker-sandbox.js';
+import { executeHardenedSandbox, executeSandboxedCommand, WorkerSandboxSecurityError } from './worker-sandbox.js';
 
 const MAX_CODE_CHARS = 24_000;
 const MAX_INPUT_DATA_BYTES = 4 * 1024 * 1024;
@@ -119,25 +119,30 @@ export async function executeCodeLocally(
     }
 
     let execResult;
+    const sandboxCmd = [
+      process.execPath,
+      '--permission',
+      `--allow-fs-read=${workDir}`,
+      `--allow-fs-write=${workDir}`,
+      '--disallow-code-generation-from-strings',
+      '--max-old-space-size=256',
+      '--no-addons',
+      '_runner.mjs',
+    ];
+    const sandboxOpts = {
+      timeoutMs,
+      maxOutputBytes: 65_536,
+      signal: options.signal,
+    };
     try {
-      execResult = await executeSandboxedCommand(
-        workDir,
-        [
-          process.execPath,
-          '--permission',
-          `--allow-fs-read=${workDir}`,
-          `--allow-fs-write=${workDir}`,
-          '--disallow-code-generation-from-strings',
-          '--max-old-space-size=256',
-          '--no-addons',
-          '_runner.mjs',
-        ],
-        {
-          timeoutMs,
-          maxOutputBytes: 65_536,
-          signal: options.signal,
-        },
-      );
+      execResult =
+        process.env.BRIAND_REQUIRE_STRONG_SANDBOX === '1'
+          ? await executeHardenedSandbox(workDir, sandboxCmd, {
+              ...sandboxOpts,
+              profile: 'run_code',
+              requireStrongIsolation: true,
+            })
+          : await executeSandboxedCommand(workDir, sandboxCmd, sandboxOpts);
     } catch (err) {
       if (err instanceof WorkerSandboxSecurityError && err.code === 'SANDBOX_TIMEOUT') {
         return {

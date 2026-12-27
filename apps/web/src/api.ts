@@ -18,13 +18,16 @@ export interface ConversationDraftIds {
   assistantMessage: string;
 }
 
+import { assertConfidentialUrlAllowed, isConfidentialMode, PRIVATE_API_ORIGIN } from './confidential/config';
+
 const rawApiOrigin = import.meta.env
   ? import.meta.env.VITE_API_ORIGIN || import.meta.env.VITE_PUBLIC_API_ORIGIN
   : undefined;
-const defaultApiOrigin =
-  typeof window !== 'undefined' &&
-  typeof window.location?.hostname === 'string' &&
-  /(?:^|\.)briand\.app$/i.test(window.location.hostname)
+const defaultApiOrigin = isConfidentialMode()
+  ? PRIVATE_API_ORIGIN
+  : typeof window !== 'undefined' &&
+      typeof window.location?.hostname === 'string' &&
+      /(?:^|\.)briand\.app$/i.test(window.location.hostname)
     ? 'https://api.briand.app'
     : '';
 export const API_BASE = (rawApiOrigin || defaultApiOrigin || '').trim().replace(/\/+$/, '');
@@ -259,7 +262,9 @@ export async function api<T>(
   try {
     let response: Response, body: any;
     try {
-      response = await fetch(apiUrl(path), {
+      const targetUrl = apiUrl(path);
+      assertConfidentialUrlAllowed(targetUrl, init.method ?? 'GET');
+      response = await fetch(targetUrl, {
         credentials: apiCredentials(),
         ...init,
         ...(signal ? { signal } : {}),

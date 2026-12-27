@@ -1,0 +1,21 @@
+{
+  "name": "@briand/tdx-verifier",
+  "version": "0.1.0",
+  "private": true,
+  "type": "module",
+  "license": "AGPL-3.0",
+  "description": "Offline Intel TDX Quote v4/v5 WASM verifier built on dcap-qvl 0.7.1 (RustCrypto).",
+  "exports": {
+    ".": "./src/index.ts",
+    "./pkg/briand_tdx_verifier.js": "./pkg/briand_tdx_verifier.js",
+    "./pkg/briand_tdx_verifier_bg.wasm": "./pkg/briand_tdx_verifier_bg.wasm"
+  },
+  "dependencies": {
+    "@briand/shared": "workspace:*"
+  },
+  "scripts": {
+    "build:wasm": "wasm-pack build --target web --out-dir pkg --release",
+    "test:rust": "cargo test",
+    "check": "tsc --noEmit"
+  }
+}

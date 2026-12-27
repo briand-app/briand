@@ -1,0 +1,34 @@
+[package]
+name = "briand-tdx-verifier"
+version = "0.1.0"
+edition = "2021"
+license = "AGPL-3.0"
+description = "Offline Intel TDX Quote v4/v5, PCS collateral, TDAttributes, MR_OWNER, and CCEL replay verifier compiled to WASM."
+
+[lib]
+crate-type = ["cdylib", "rlib"]
+
+[dependencies]
+base64 = "0.23"
+chrono = { version = "0.4", default-features = false, features = ["alloc"] }
+dcap-qvl = { version = "0.7.1", default-features = false, features = ["std", "rustcrypto", "default-x509"] }
+der = { version = "0.8", default-features = false, features = ["alloc"] }
+hex = "0.4"
+serde = { version = "1.0", features = ["derive"] }
+serde_json = "1.0"
+sha2 = "0.11"
+wasm-bindgen = "0.2.118"
+x509-cert = { version = "0.3", default-features = false }
+
+[dev-dependencies]
+# Tests inspect sample quotes and construct negative mutations directly.
+scale = { package = "parity-scale-codec", version = "3.7.5" }
+
+[profile.release]
+opt-level = "z"
+lto = true
+codegen-units = 1
+panic = "abort"
+
+[package.metadata.wasm-pack.profile.release]
+wasm-opt = ["-Oz", "--enable-bulk-memory", "--enable-nontrapping-float-to-int", "--enable-sign-ext", "--enable-mutable-globals"]

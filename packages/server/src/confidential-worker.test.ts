@@ -1,0 +1,4253 @@
+import assert from 'node:assert/strict';
+import { existsSync, readFileSync } from 'node:fs';
+import { mkdir, mkdtemp, rm, writeFile } from 'node:fs/promises';
+import { createServer as createNetServer, type Server as NetServer } from 'node:net';
+import { tmpdir } from 'node:os';
+import { join } from 'node:path';
+import { describe, it } from 'node:test';
+import {
+  clearIntelPcsCollateralCache,
+  fetchIntelPcsCollateralForQuote,
+  parseTdxQuotePckInfo,
+} from './confidential-pcs-collateral.js';
+import {
+  ConfigfsTsmQuoteProvider,
+  SoftwareFixtureQuoteProvider,
+  UnixSocketTsmQuoteProvider,
+  checkClockSanity,
+  enforceGuestHardeningChecks,
+  randomSessionChallenge,
+  trimTdxQuoteZeroPadding,
+} from './confidential-attestation-provider.js';
+import {
+  assertCredentialFreeCheckpoint,
+  computeReportDataCommitment,
+  createConfidentialChannel,
+  decodeBase64Url,
+  decryptQueueEnvelope,
+  deriveUserKeyId,
+  encodeBase64Url,
+  encryptQueueEnvelope,
+  generateX25519RawKeyPair,
+  sealWorkerCredentials,
+  sha256Hex,
+} from './confidential-channel.js';
+import {
+  CONFIDENTIAL_CHANNEL_VERSION,
+  OPEN_TAB_IDLE_DEFAULT_MS,
+  OPEN_TAB_IDLE_MAX_MS,
+  OPEN_TAB_IDLE_MIN_MS,
+  QUEUE_ENVELOPE_VERSION,
+  QueueKeyMismatchError,
+  TABS_CLOSED_DRAIN_MS,
+  type AuditEvent,
+  type CheckpointOutboxState,
+  type ConfidentialChannelBinding,
+  type ConfidentialInferenceAdapter,
+  type ConfidentialQueueClient,
+  type ConfidentialSessionCredentials,
+  type DeviceJoinProof,
+  type RelayToWorkerMessage,
+  type ShutdownReason,
+  type SignedReleaseManifest,
+  type WorkerToRelayMessage,
+} from './confidential-contracts.js';
+import express from 'express';
+import type { Enbox } from '@enbox/api';
+import { BRIAND_PRIVATE_PROTOCOL_URI } from '@briand/shared/briand-private-protocol';
+import { BRIAND_PROTOCOL_URI } from '@briand/shared/briand-protocol';
+import { FILES_PROTOCOL_URI } from '@briand/shared/files-protocol';
+import { signReleaseManifest, type PinnedManifestPublicKey } from '@briand/shared/confidential-attestation';
+import { createBackgroundRouter } from './background-routes.js';
+import { requiredFileAccess } from './capture/policy-helpers.js';
+import { executeCodeLocally } from './code-sandbox.js';
+import type { CloudCoordinator } from './cloud-coordinator.js';
+import { TurnError } from './http-error.js';
+import { EntitlementError } from './entitlement-ledger.js';
+import type { InferenceAuth } from './inference-auth.js';
+import {
+  buildTinfoilTransportOptions,
+  createBoundConfidentialDwnBackend,
+  createLoopbackAuth,
+  createLoopbackErrorHandler,
+  loadSignedReleaseManifest,
+  normalizeLoopbackRpcPath,
+} from './confidential-worker-main.js';
+import { ConfidentialBraveWebSearch, MAX_SEARCHES } from './confidential-web-search.js';
+import { InferenceToolError } from './inference.js';
+import { ConfidentialWorkerCoordinator } from './confidential-worker-coordinator.js';
+import { BackgroundWorkspace } from './workspace/index.js';
+import { normalizeProxyUrl, resolveApprovedProxyPath } from './inference/tinfoil-config.js';
+import { assertOpaqueRelayUrl, ConfidentialRelayClient, type WebSocketLike } from './confidential-relay-client.js';
+import {
+  ConfidentialWorkerRuntime,
+  MAX_EVENT_SUMMARY_BYTES,
+  RPC_CHUNK_PLAINTEXT_BYTES,
+  computeDeviceJoinKUserProof,
+  createRamBackgroundDwnBackend,
+  type ConfidentialDwnBackend,
+  type DwnRevocationCheckResult,
+  type DwnStateProbeResult,
+} from './confidential-worker-runtime.js';
+
+const BUILD_TIME = 1_766_700_000;
+const NOW_SEC = BUILD_TIME + 3_600;
+const NOW_MS = NOW_SEC * 1000;
+
+/** Matches `@briand/shared/confidential-attestation` (#11) verbatim. */
+const TEST_MANIFEST: SignedReleaseManifest = {
+  payload: {
+    schemaVersion: 1,
+    releaseId: 'rel-test-001',
+    channel: 'private-dev',
+    imageBuildTimeSeconds: BUILD_TIME,
+    expiresAtSeconds: BUILD_TIME + 86_400 * 30,
+    measurements: {
+      mrTd: '11'.repeat(48),
+      expectedCmdline: 'console=null panic=1',
+      expectedDmVerityRootHash: 'ff'.repeat(32),
+      allowedMrOwners: ['22'.repeat(48)],
+      allowedGcpZones: ['us-central1-a'],
+    },
+    tdAttributesPolicy: {
+      requireDebugOff: true,
+      requirePerfmonOff: true,
+      requireSeptVeDisable: true,
+      rejectMigratable: true,
+    },
+    trustRootsSha256: 'ee'.repeat(32),
+    secureBootMode: 'off',
+    buildFingerprint: 'deadbeef0001',
+  },
+  keyId: 'test-manifest-key',
+  signature: 'AAAA',
+};
+
+const STRICT_WORKER_KEYS: Record<WorkerToRelayMessage['type'], string[]> = {
+  worker_hello: ['type', 'v', 'sessionId', 'instanceId', 'zone', 'imageBuildSha', 'pkW', 'guestTimeMs'],
+  worker_attestation: ['type', 'v', 'sessionId', 'deviceId', 'pkW', 'quoteHash', 'evidence'],
+  ciphertext_frame: ['type', 'v', 'sessionId', 'deviceId', 'frame'],
+  worker_status: ['type', 'v', 'sessionId', 'state', 'activeJobs', 'connectedDevices'],
+  worker_drain_complete: ['type', 'v', 'sessionId'],
+  ping: ['type', 'v', 'ts'],
+  pong: ['type', 'v', 'ts'],
+};
+
+function assertExactWorkerEnvelope(msg: WorkerToRelayMessage): void {
+  assert.equal(msg.v, 1);
+  const allowed = new Set(STRICT_WORKER_KEYS[msg.type]);
+  for (const key of Object.keys(msg)) {
+    assert.ok(allowed.has(key), `unexpected key "${key}" in ${msg.type}`);
+  }
+}
+
+function makeFakeWsHarness() {
+  const sent: WorkerToRelayMessage[] = [];
+  const upgradeHeaders: Array<Record<string, string> | undefined> = [];
+  const upgradeProtocols: Array<string[] | undefined> = [];
+  const listeners: Record<string, Array<(e: unknown) => void>> = {};
+  const socket: WebSocketLike = {
+    readyState: 0,
+    send(data: string) {
+      const parsed = JSON.parse(data) as WorkerToRelayMessage;
+      assertExactWorkerEnvelope(parsed);
+      sent.push(parsed);
+    },
+    close() {
+      (this as { readyState: number }).readyState = 3;
+      for (const cb of listeners.close ?? []) cb({});
+    },
+    addEventListener(type, listener) {
+      listeners[type] ??= [];
+      listeners[type].push(listener);
+    },
+  };
+  class FakeWebSocket {
+    constructor(_url: string, opts?: string | string[] | { headers?: Record<string, string> }) {
+      upgradeProtocols.push(Array.isArray(opts) ? opts : undefined);
+      upgradeHeaders.push(opts && typeof opts === 'object' && !Array.isArray(opts) ? opts.headers : undefined);
+      return socket as unknown as FakeWebSocket;
+    }
+  }
+  const open = () => {
+    (socket as { readyState: number }).readyState = 1;
+    for (const cb of listeners.open ?? []) cb({});
+  };
+  const deliver = (msg: RelayToWorkerMessage | Record<string, unknown>) => {
+    for (const cb of listeners.message ?? []) cb({ data: JSON.stringify(msg) });
+  };
+  const waitForSent = async <T extends WorkerToRelayMessage['type']>(
+    type: T,
+    minCount = 1,
+  ): Promise<Extract<WorkerToRelayMessage, { type: T }>> => {
+    for (let i = 0; i < 100; i++) {
+      const matches = sent.filter(m => m.type === type);
+      if (matches.length >= minCount) return matches[matches.length - 1] as Extract<WorkerToRelayMessage, { type: T }>;
+      await new Promise(r => setTimeout(r, 10));
+    }
+    throw new Error(`Timed out waiting for sent message "${type}" (saw: ${sent.map(m => m.type).join(',')})`);
+  };
+  return { FakeWebSocket, sent, upgradeHeaders, upgradeProtocols, open, deliver, waitForSent };
+}
+
+function makeMockInference(reply = 'Private reply OK'): ConfidentialInferenceAdapter {
+  return {
+    providerId: 'tinfoil-ehbp',
+    routerTransitiveTrust: true,
+    model: 'tinfoil/test-model',
+    async verifyReady() {},
+    async runChat() {
+      return {
+        content: reply,
+        model: 'tinfoil/test-model',
+        finishReason: 'stop',
+        usage: { promptTokens: 10, completionTokens: 5, totalTokens: 15 },
+      };
+    },
+  };
+}
+
+function makeMockDwn(overrides: Partial<ConfidentialDwnBackend> = {}): ConfidentialDwnBackend {
+  return {
+    async initializeSession() {},
+    async verifyDeviceDelegate(): Promise<DwnRevocationCheckResult> {
+      return { valid: true };
+    },
+    async execute(op) {
+      if (op.operation === 'status') return { ready: true, modules: ['https://briand.app/modules/briand-private/v1'] };
+      return { records: [] };
+    },
+    async probeRecordVersion(): Promise<DwnStateProbeResult> {
+      return { status: 'missing' };
+    },
+    async zeroize() {},
+    ...overrides,
+  };
+}
+
+async function performBrowserHandshake(
+  harness: ReturnType<typeof makeFakeWsHarness>,
+  sessionId: string,
+  deviceId: string,
+  isInitial: boolean,
+  clientTimeMs = NOW_MS,
+) {
+  const browserKeys = await generateX25519RawKeyPair();
+  const challengeB = randomSessionChallenge();
+  const prevCount = harness.sent.filter(m => m.type === 'worker_attestation').length;
+  harness.deliver({
+    type: isInitial ? 'browser_hello' : 'browser_join',
+    v: 1,
+    sessionId,
+    deviceId,
+    challengeB,
+    pkB: browserKeys.publicKeyBase64Url,
+    clientTimeMs,
+  });
+  const attMsg = await harness.waitForSent('worker_attestation', prevCount + 1);
+  assert.equal(attMsg.deviceId, deviceId);
+  const quoteBytes = decodeBase64Url(attMsg.evidence.quote);
+  const quoteHash = sha256Hex(quoteBytes);
+  assert.equal(attMsg.quoteHash, quoteHash);
+  const expectedReportData = await computeReportDataCommitment({
+    challengeB,
+    pkW: attMsg.pkW,
+    pkB: browserKeys.publicKeyBase64Url,
+    sessionId,
+    role: 'worker',
+  });
+  assert.deepEqual(quoteBytes.subarray(48 + 520, 48 + 520 + 64), expectedReportData);
+
+  const binding: ConfidentialChannelBinding = {
+    version: CONFIDENTIAL_CHANNEL_VERSION,
+    sessionId,
+    quoteHash,
+    challengeB,
+    pkB: browserKeys.publicKeyBase64Url,
+    pkW: attMsg.pkW,
+    role: 'browser',
+    peerRole: 'worker',
+  };
+  const channel = await createConfidentialChannel({
+    binding,
+    localPrivateKey: browserKeys.privateKey,
+    isInitiator: true,
+  });
+  return { browserKeys, challengeB, binding, channel, attMsg };
+}
+
+describe('Confidential channel, queue envelopes & attestation provider', () => {
+  it('enforces monotonic sequence numbers, direction tags, and rejects replayed/swapped frames', async () => {
+    const b = await generateX25519RawKeyPair();
+    const w = await generateX25519RawKeyPair();
+    const baseBinding = {
+      version: 1 as const,
+      sessionId: 'sess-chan-0001',
+      quoteHash: 'ab'.repeat(32),
+      challengeB: randomSessionChallenge(),
+      pkB: b.publicKeyBase64Url,
+      pkW: w.publicKeyBase64Url,
+    };
+    const browserChan = await createConfidentialChannel({
+      binding: { ...baseBinding, role: 'browser', peerRole: 'worker' },
+      localPrivateKey: b.privateKey,
+      isInitiator: true,
+    });
+    const workerChan = await createConfidentialChannel({
+      binding: { ...baseBinding, role: 'worker', peerRole: 'browser' },
+      localPrivateKey: w.privateKey,
+      isInitiator: false,
+    });
+
+    const f0 = await browserChan.sealFrame('hello', { marker: 'SECRET_CANARY_1' });
+    const f1 = await browserChan.sealFrame('next', { marker: 'SECRET_CANARY_2' });
+    assert.equal(f0.direction, 'i2r');
+    assert.equal(f0.seq, 0);
+    assert.equal(f1.seq, 1);
+
+    await assert.rejects(() => workerChan.openFrame(f1));
+    assert.deepEqual(await workerChan.openFrame(f0), { type: 'hello', seq: 0, payload: { marker: 'SECRET_CANARY_1' } });
+    await assert.rejects(() => workerChan.openFrame(f0));
+    await assert.rejects(() => workerChan.openFrame({ ...f1, direction: 'r2i' }));
+    assert.deepEqual(await workerChan.openFrame(f1), { type: 'next', seq: 1, payload: { marker: 'SECRET_CANARY_2' } });
+    workerChan.zeroize();
+    await assert.rejects(() => workerChan.sealFrame('x', {}));
+  });
+
+  it('binds K_user queue envelopes with opaque workspace AAD and rejects swapped fields or stale keyId', async () => {
+    const kUser = crypto.getRandomValues(new Uint8Array(32));
+    const keyId = await deriveUserKeyId(kUser);
+    const params = {
+      workspace: 'ws_opaque_0123456789abcdef',
+      jobId: 'job-123',
+      keyId,
+      field: 'checkpoint_ct' as const,
+      direction: 'worker_to_queue' as const,
+      version: QUEUE_ENVELOPE_VERSION,
+    };
+    const env = await encryptQueueEnvelope(kUser, params, { operationId: 'op-1', recordId: 'rec-1' });
+    assert.deepEqual(await decryptQueueEnvelope(kUser, env, params), { operationId: 'op-1', recordId: 'rec-1' });
+    await assert.rejects(() => decryptQueueEnvelope(kUser, env, { ...params, field: 'result' }));
+    const otherKey = crypto.getRandomValues(new Uint8Array(32));
+    const otherKeyId = await deriveUserKeyId(otherKey);
+    await assert.rejects(
+      () => decryptQueueEnvelope(otherKey, env, { ...params, keyId: otherKeyId }),
+      err => err instanceof QueueKeyMismatchError && err.code === 'KEY_ID_MISMATCH',
+    );
+    assert.throws(() => assertCredentialFreeCheckpoint({ ok: true, delegatePortableDid: { uri: 'did:jwk:x' } }), {
+      code: 'CHECKPOINT_CONTAINS_CREDENTIALS',
+    });
+    assert.throws(() => assertCredentialFreeCheckpoint({ ok: true, nested: { kUser: 'abc' } }), {
+      code: 'CHECKPOINT_CONTAINS_CREDENTIALS',
+    });
+    assertCredentialFreeCheckpoint({ operationId: 'op-1', recordId: 'rec-1', expectedDataCid: null });
+  });
+
+  it('enforces clock sanity bounds, blocks SoftwareFixtureQuoteProvider in prod, and reads configfs-tsm', async () => {
+    assert.equal(
+      checkClockSanity({
+        guestTimeSeconds: NOW_SEC,
+        browserTimeSeconds: NOW_SEC + 120,
+        imageBuildTimeSeconds: BUILD_TIME,
+      }).ok,
+      true,
+    );
+    const beforeBuild = checkClockSanity({
+      guestTimeSeconds: BUILD_TIME - 1,
+      browserTimeSeconds: BUILD_TIME - 1,
+      imageBuildTimeSeconds: BUILD_TIME,
+    });
+    assert.equal(beforeBuild.ok, false);
+    if (!beforeBuild.ok) assert.equal(beforeBuild.code, 'BROWSER_CLOCK_BEFORE_IMAGE_BUILD');
+
+    const skewed = checkClockSanity({
+      guestTimeSeconds: NOW_SEC - 700,
+      browserTimeSeconds: NOW_SEC,
+      imageBuildTimeSeconds: BUILD_TIME,
+      maxSkewSeconds: 600,
+    });
+    assert.equal(skewed.ok, false);
+    if (!skewed.ok) {
+      assert.equal(skewed.code, 'CLOCK_SKEW_EXCEEDED');
+      assert.match(skewed.userMessage, /check your device time/i);
+    }
+
+    const prevEnv = process.env.NODE_ENV;
+    process.env.NODE_ENV = 'production';
+    try {
+      assert.throws(() => new SoftwareFixtureQuoteProvider({ allowTestFixture: true }), {
+        code: 'FIXTURE_PROVIDER_FORBIDDEN',
+      });
+    } finally {
+      if (prevEnv === undefined) delete process.env.NODE_ENV;
+      else process.env.NODE_ENV = prevEnv;
+    }
+
+    const tsmDir = await mkdtemp(join(tmpdir(), 'briand-tsm-'));
+    try {
+      const provider = new ConfigfsTsmQuoteProvider({
+        tsmReportDir: tsmDir,
+        ccelDataPath: join(tsmDir, 'missing-ccel'),
+        ccelTablePath: join(tsmDir, 'missing-ccel-tbl'),
+        loadCollateral: async () => ({
+          pckCrlIssuerChain: '',
+          rootCaCrl: '',
+          pckCrl: '',
+          tcbInfoIssuerChain: '',
+          tcbInfo: '{}',
+          tcbInfoSignature: '',
+          qeIdentityIssuerChain: '',
+          qeIdentity: '{}',
+          qeIdentitySignature: '',
+        }),
+      });
+      const missingProvider = new ConfigfsTsmQuoteProvider({
+        tsmReportDir: join(tsmDir, 'does-not-exist'),
+        loadCollateral: async () => {
+          throw new Error('should not load collateral');
+        },
+      });
+      await assert.rejects(() => missingProvider.getQuote(new Uint8Array(64)), { code: 'TSM_UNAVAILABLE' });
+      await assert.rejects(() => provider.getQuote(new Uint8Array(32)), { code: 'INVALID_REPORT_DATA' });
+
+      const fakeReport = join(tsmDir, 'report-0');
+      const fakeCcel = join(tsmDir, 'ccel-data');
+      await mkdir(fakeReport, { recursive: true });
+      await writeFile(join(fakeReport, 'generation'), '7\n');
+      await writeFile(join(fakeReport, 'outblob'), Buffer.from('HARDWARE_TDX_QUOTE_BYTES'));
+      await writeFile(fakeCcel, Buffer.from('CCEL_BYTES'));
+      const happyProvider = new ConfigfsTsmQuoteProvider({
+        tsmReportDir: tsmDir,
+        ccelDataPath: fakeCcel,
+        ccelTablePath: join(tsmDir, 'missing-ccel-tbl'),
+        createReportDir: () => fakeReport,
+        loadCollateral: async () => ({
+          pckCrlIssuerChain: '',
+          rootCaCrl: '',
+          pckCrl: '',
+          tcbInfoIssuerChain: '',
+          tcbInfo: '{}',
+          tcbInfoSignature: '',
+          qeIdentityIssuerChain: '',
+          qeIdentity: '{}',
+          qeIdentitySignature: '',
+        }),
+      });
+      const hwRes = await happyProvider.getQuote(new Uint8Array(64).fill(0x42));
+      assert.equal(hwRes.isHardwareBacked, true);
+      assert.equal(hwRes.source, 'configfs-tsm');
+      assert.equal(Buffer.from(hwRes.quote).toString('utf8'), 'HARDWARE_TDX_QUOTE_BYTES');
+      assert.equal(Buffer.from(hwRes.ccel!).toString('utf8'), 'CCEL_BYTES');
+
+      // Zero-padded 8000 B GCP C3 TDX v4 quote trims cleanly; non-zero trailing garbage fails closed.
+      const padded = Buffer.alloc(8000);
+      padded.writeUInt16LE(4, 0);
+      padded.writeUInt16LE(2, 2);
+      padded.writeUInt32LE(0x81, 4);
+      padded.writeUInt32LE(4299, 48 + 584);
+      assert.equal(trimTdxQuoteZeroPadding(padded).byteLength, 4935);
+      await writeFile(join(fakeReport, 'outblob'), padded);
+      const trimmedRes = await happyProvider.getQuote(new Uint8Array(64).fill(0x42));
+      assert.equal(trimmedRes.quote.byteLength, 4935);
+      padded[5000] = 0x01;
+      assert.throws(() => trimTdxQuoteZeroPadding(padded), { code: 'INVALID_QUOTE_PADDING' });
+    } finally {
+      await rm(tsmDir, { recursive: true, force: true });
+    }
+  });
+
+  it('rejects non-tmpfs workDir, unblocked metadata server, forbidden env keys, and non-opaque relay URLs', async () => {
+    const dir = await mkdtemp(join(tmpdir(), 'briand-hard-'));
+    try {
+      await assert.rejects(
+        () =>
+          enforceGuestHardeningChecks({
+            workDir: dir,
+            env: { OPENROUTER_API_KEY: 'sk-leak' },
+            readMounts: () => `tmpfs ${dir} tmpfs rw 0 0\n`,
+            probeMetadata: async () => false,
+          }),
+        { code: 'FORBIDDEN_GUEST_ENV' },
+      );
+      await assert.rejects(
+        () =>
+          enforceGuestHardeningChecks({
+            workDir: dir,
+            env: {},
+            readMounts: () => `/dev/sda1 / ext4 rw 0 0\n`,
+            probeMetadata: async () => false,
+          }),
+        { code: 'NON_TMPFS_WORKDIR' },
+      );
+      await assert.rejects(
+        () =>
+          enforceGuestHardeningChecks({
+            workDir: dir,
+            env: {},
+            readMounts: () => `tmpfs ${dir} tmpfs rw 0 0\n`,
+            probeMetadata: async () => true,
+          }),
+        { code: 'METADATA_NOT_BLOCKED' },
+      );
+      await enforceGuestHardeningChecks({
+        workDir: dir,
+        env: {},
+        readMounts: () => `tmpfs ${dir} tmpfs rw 0 0\n`,
+        probeMetadata: async () => false,
+      });
+
+      assert.throws(() => assertOpaqueRelayUrl('wss://private-api.briand.app/v1/sessions/s1?ownerDid=did:dht:x'), {
+        code: 'SENSITIVE_RELAY_URL',
+      });
+      assert.throws(() => assertOpaqueRelayUrl('ws://private-api.briand.app/v1/sessions/s1'), {
+        code: 'INSECURE_RELAY_URL',
+      });
+      assertOpaqueRelayUrl('wss://private-api.briand.app/v1/sessions/sess-opaque-123/worker');
+    } finally {
+      await rm(dir, { recursive: true, force: true });
+    }
+  });
+});
+
+describe('ConfidentialWorkerRuntime (v:1 relay wire contract, revocation, crash reconciliation & watchdogs)', () => {
+  it('completes relay_ready, handshake, channel confirm, credentials seal, live revocation checks, and clean logs', async () => {
+    const workDir = await mkdtemp(join(tmpdir(), 'briand-cw-'));
+    await mkdir(workDir, { recursive: true });
+    const harness = makeFakeWsHarness();
+    const audits: AuditEvent[] = [];
+    const ownerDid = 'did:dht:alice000001';
+    const workspaceId = 'ws_alice_opaque_0001';
+    const kUser = crypto.getRandomValues(new Uint8Array(32));
+    const keyId = await deriveUserKeyId(kUser);
+    const sensitiveMarker = 'CANARY_PRIVATE_NOTE_ZXQ991';
+    let secondDeviceAllowed = true;
+    let dwnReachable = true;
+
+    const runtime = new ConfidentialWorkerRuntime({
+      sessionId: 'sess-worker-0001',
+      instanceId: 'bw-0123456789abcdef',
+      zone: 'us-central1-a',
+      imageBuildSha: 'abcdef123456',
+      relayUrl: 'wss://private-api.briand.app/v1/sessions/sess-worker-0001/worker',
+      workDir,
+      manifest: TEST_MANIFEST,
+      quoteProvider: new SoftwareFixtureQuoteProvider({ allowTestFixture: true }),
+      inference: makeMockInference(),
+      dwnBackend: makeMockDwn({
+        async verifyDeviceDelegate(proof: DeviceJoinProof) {
+          if (!dwnReachable) throw new Error('DWN timeout');
+          if (!secondDeviceAllowed || proof.delegateDid === 'did:jwk:revoked') {
+            return { valid: false, reason: 'revoked' };
+          }
+          return { valid: true };
+        },
+      }),
+      webSocketCtor: harness.FakeWebSocket as unknown as new (url: string) => WebSocketLike,
+      nowMs: () => NOW_MS,
+      hardening: {
+        env: {},
+        readMounts: () => `tmpfs ${workDir} tmpfs rw 0 0\n`,
+        probeMetadata: async () => false,
+      },
+      onAudit: e => audits.push(e),
+      poweroff: async () => {},
+    });
+
+    try {
+      await runtime.start();
+      harness.open();
+      const hello = await harness.waitForSent('worker_hello');
+      assert.equal(hello.instanceId, 'bw-0123456789abcdef');
+      assert.equal(hello.zone, 'us-central1-a');
+
+      // Receive `relay_ready` with RAM-only `workerProxyToken`.
+      harness.deliver({
+        type: 'relay_ready',
+        v: 1,
+        sessionId: 'sess-worker-0001',
+        workerProxyToken: 'bpt_test_token_1234',
+        proxyBaseUrl: 'https://private-api.briand.app',
+        maxSpendMicroUsd: 500_000,
+        leaseExpiresAtMs: NOW_MS + 60_000,
+      });
+      await harness.waitForSent('worker_status');
+      assert.equal(runtime.getWorkerProxyToken(), 'bpt_test_token_1234');
+
+      // Unknown extra field on relay message MUST be dropped.
+      harness.deliver({
+        type: 'ping',
+        v: 1,
+        ts: NOW_MS,
+        ownerDid: 'did:dht:attacker',
+        tinfoilEndpoint: 'https://evil.example',
+      });
+      assert.ok(audits.some(a => a.event === 'relay_rejected_message'));
+
+      // Valid ping gets exact v:1 pong.
+      harness.deliver({ type: 'ping', v: 1, ts: NOW_MS });
+      const pong = await harness.waitForSent('pong');
+      assert.equal(pong.ts, NOW_MS);
+
+      // Device 1 handshake + channel confirm + seal credentials.
+      const dev1 = await performBrowserHandshake(harness, 'sess-worker-0001', 'dev-tab-0001', true);
+      harness.deliver({
+        type: 'ciphertext_frame',
+        v: 1,
+        sessionId: 'sess-worker-0001',
+        deviceId: 'dev-tab-0001',
+        frame: await dev1.channel.sealFrame('confirm', { tag: await dev1.channel.confirmTag() }),
+      });
+      const confirmResp = await harness.waitForSent('ciphertext_frame', 1);
+      const confirmOpened = await dev1.channel.openFrame<{ tag: string }>(confirmResp.frame);
+      assert.equal(confirmOpened.type, 'confirm_ok');
+      assert.equal(await dev1.channel.verifyConfirmTag(confirmOpened.payload.tag), true);
+
+      const creds: ConfidentialSessionCredentials = {
+        ownerDid,
+        workspaceId,
+        grantGeneration: 1,
+        allowedProtocols: ['https://briand.app/modules/briand-private/v1'],
+        delegatedDwnSession: { delegatePortableDid: { uri: 'did:jwk:tab1' }, delegateMarker: sensitiveMarker },
+        kUser: encodeBase64Url(kUser),
+        keyId,
+        peerTimeSeconds: NOW_SEC,
+      };
+      const sealed = await sealWorkerCredentials(dev1.binding, dev1.binding.pkW, creds);
+      harness.deliver({
+        type: 'ciphertext_frame',
+        v: 1,
+        sessionId: 'sess-worker-0001',
+        deviceId: 'dev-tab-0001',
+        frame: await dev1.channel.sealFrame('seal_credentials', sealed),
+      });
+      const readyMsg = await harness.waitForSent('ciphertext_frame', 2);
+      const readyOpened = await dev1.channel.openFrame<{ ok: boolean; keyId: string; workspaceId: string }>(
+        readyMsg.frame,
+      );
+      assert.equal(readyOpened.type, 'credentials_ready');
+      assert.equal(readyOpened.payload.keyId, keyId);
+      assert.equal(readyOpened.payload.workspaceId, workspaceId);
+      assert.equal(runtime.getOwnerDid(), ownerDid);
+      assert.equal(runtime.getWorkspaceId(), workspaceId);
+
+      // Second device (valid delegate) joins cleanly.
+      const dev2 = await performBrowserHandshake(harness, 'sess-worker-0001', 'dev-tab-0002', false);
+      const prevFrames = harness.sent.filter(m => m.type === 'ciphertext_frame').length;
+      harness.deliver({
+        type: 'ciphertext_frame',
+        v: 1,
+        sessionId: 'sess-worker-0001',
+        deviceId: 'dev-tab-0002',
+        frame: await dev2.channel.sealFrame('device_join', {
+          deviceId: 'dev-tab-0002',
+          ownerDid,
+          delegateDid: 'did:jwk:valid-device-2',
+          delegatedDwnSession: { delegatePortableDid: { uri: 'did:jwk:valid-device-2' }, ok: true },
+          allowedProtocols: ['https://briand.app/modules/briand-private/v1'],
+          peerTimeSeconds: NOW_SEC,
+          keyId,
+          kUserProof: await computeDeviceJoinKUserProof(kUser, {
+            sessionId: 'sess-worker-0001',
+            deviceId: 'dev-tab-0002',
+            challengeB: dev2.binding.challengeB,
+            pkB: dev2.binding.pkB,
+            pkW: dev2.binding.pkW,
+            delegateDid: 'did:jwk:valid-device-2',
+          }),
+        }),
+      });
+      const joinResp = await harness.waitForSent('ciphertext_frame', prevFrames + 1);
+      assert.equal((await dev2.channel.openFrame(joinResp.frame)).type, 'join_accepted');
+
+      // Revoked second device MUST fail closed!
+      secondDeviceAllowed = false;
+      const dev3 = await performBrowserHandshake(harness, 'sess-worker-0001', 'dev-tab-0003', false);
+      const prevFrames3 = harness.sent.filter(m => m.type === 'ciphertext_frame').length;
+      harness.deliver({
+        type: 'ciphertext_frame',
+        v: 1,
+        sessionId: 'sess-worker-0001',
+        deviceId: 'dev-tab-0003',
+        frame: await dev3.channel.sealFrame('device_join', {
+          deviceId: 'dev-tab-0003',
+          ownerDid,
+          delegateDid: 'did:jwk:revoked',
+          delegatedDwnSession: { delegatePortableDid: { uri: 'did:jwk:revoked' } },
+          allowedProtocols: ['https://briand.app/modules/briand-private/v1'],
+          peerTimeSeconds: NOW_SEC,
+          keyId,
+          kUserProof: await computeDeviceJoinKUserProof(kUser, {
+            sessionId: 'sess-worker-0001',
+            deviceId: 'dev-tab-0003',
+            challengeB: dev3.binding.challengeB,
+            pkB: dev3.binding.pkB,
+            pkW: dev3.binding.pkW,
+            delegateDid: 'did:jwk:revoked',
+          }),
+        }),
+      });
+      const revokedResp = await harness.waitForSent('ciphertext_frame', prevFrames3 + 1);
+      const revokedOpened = await dev3.channel.openFrame<{ code: string }>(revokedResp.frame);
+      assert.equal(revokedOpened.type, 'join_rejected');
+      assert.equal(revokedOpened.payload.code, 'DEVICE_REVOKED');
+
+      // Unreachable DWN on join MUST fail closed!
+      secondDeviceAllowed = true;
+      dwnReachable = false;
+      const dev4 = await performBrowserHandshake(harness, 'sess-worker-0001', 'dev-tab-0004', false);
+      const prevFrames4 = harness.sent.filter(m => m.type === 'ciphertext_frame').length;
+      harness.deliver({
+        type: 'ciphertext_frame',
+        v: 1,
+        sessionId: 'sess-worker-0001',
+        deviceId: 'dev-tab-0004',
+        frame: await dev4.channel.sealFrame('device_join', {
+          deviceId: 'dev-tab-0004',
+          ownerDid,
+          delegateDid: 'did:jwk:valid-device-4',
+          delegatedDwnSession: { delegatePortableDid: { uri: 'did:jwk:valid-device-4' } },
+          allowedProtocols: ['https://briand.app/modules/briand-private/v1'],
+          peerTimeSeconds: NOW_SEC,
+          keyId,
+          kUserProof: await computeDeviceJoinKUserProof(kUser, {
+            sessionId: 'sess-worker-0001',
+            deviceId: 'dev-tab-0004',
+            challengeB: dev4.binding.challengeB,
+            pkB: dev4.binding.pkB,
+            pkW: dev4.binding.pkW,
+            delegateDid: 'did:jwk:valid-device-4',
+          }),
+        }),
+      });
+      const unreachResp = await harness.waitForSent('ciphertext_frame', prevFrames4 + 1);
+      const unreachOpened = await dev4.channel.openFrame<{ code: string }>(unreachResp.frame);
+      assert.equal(unreachOpened.type, 'join_rejected');
+      assert.equal(unreachOpened.payload.code, 'DWN_UNAVAILABLE');
+
+      assert.equal(JSON.stringify(audits).includes(sensitiveMarker), false);
+    } finally {
+      await runtime.initiateShutdown('explicit_stop');
+      assert.equal(runtime.getWorkerProxyToken(), undefined);
+      await harness.waitForSent('worker_drain_complete');
+      await rm(workDir, { recursive: true, force: true });
+    }
+  });
+
+  it('reconciles checkpoint_ct via AccountQueueDO confirm after a mid-write TERMINATE crash', async () => {
+    const workDir = await mkdtemp(join(tmpdir(), 'briand-rec-'));
+    await mkdir(workDir, { recursive: true });
+    const harness = makeFakeWsHarness();
+    const ownerDid = 'did:dht:alice000002';
+    const workspaceId = 'ws_alice_opaque_0002';
+    const kUser = crypto.getRandomValues(new Uint8Array(32));
+    const keyId = await deriveUserKeyId(kUser);
+    const staleKey = crypto.getRandomValues(new Uint8Array(32));
+    const confirmed: string[] = [];
+
+    const queueClient: ConfidentialQueueClient = {
+      async putCheckpoint() {
+        return { ok: true };
+      },
+      async confirmCheckpoint({ jobId }) {
+        confirmed.push(jobId);
+        return { ok: true };
+      },
+      async putResult() {
+        return { ok: true };
+      },
+      async putError() {
+        return { ok: true };
+      },
+      async postEvent() {
+        return { ok: true };
+      },
+    };
+
+    const probeResults = new Map<string, DwnStateProbeResult>([
+      ['rec-committed', { status: 'exists', cid: 'cid-new' }],
+      ['rec-retry', { status: 'exists', cid: 'cid-old' }],
+      ['rec-conflict', { status: 'exists', cid: 'cid-other' }],
+      ['rec-denied', { status: 'permission_denied' }],
+      ['rec-down', { status: 'unreachable' }],
+    ]);
+
+    const runtime = new ConfidentialWorkerRuntime({
+      sessionId: 'sess-reconcile-01',
+      relayUrl: 'wss://private-api.briand.app/v1/sessions/sess-reconcile-01/worker',
+      workDir,
+      manifest: TEST_MANIFEST,
+      quoteProvider: new SoftwareFixtureQuoteProvider({ allowTestFixture: true }),
+      inference: makeMockInference(),
+      queueClient,
+      dwnBackend: makeMockDwn({
+        async probeRecordVersion(_m, _p, recordId) {
+          return probeResults.get(recordId) ?? { status: 'missing' };
+        },
+      }),
+      webSocketCtor: harness.FakeWebSocket as unknown as new (url: string) => WebSocketLike,
+      nowMs: () => NOW_MS,
+      hardening: { env: {}, readMounts: () => `tmpfs ${workDir} tmpfs rw 0 0\n`, probeMetadata: async () => false },
+      poweroff: async () => {},
+    });
+
+    try {
+      await runtime.start();
+      harness.open();
+      await harness.waitForSent('worker_hello');
+      const dev = await performBrowserHandshake(harness, 'sess-reconcile-01', 'dev-tab-0001', true);
+
+      const mkCp = async (recordId: string, expected: string | null, target: string, key = kUser) => {
+        const kid = await deriveUserKeyId(key);
+        const state: CheckpointOutboxState = {
+          operationId: `op-${recordId}`,
+          jobId: `job-${recordId}`,
+          kind: 'write',
+          module: 'https://briand.app/modules/briand-private/v1',
+          path: 'memory',
+          recordId,
+          expectedDataCid: expected,
+          targetDataCid: target,
+          digest: '00'.repeat(32),
+          createdAt: new Date(NOW_MS).toISOString(),
+        };
+        return encryptQueueEnvelope(
+          key,
+          {
+            workspace: workspaceId,
+            jobId: state.jobId,
+            keyId: kid,
+            field: 'checkpoint_ct',
+            direction: 'worker_to_queue',
+          },
+          state,
+        );
+      };
+
+      const pendingCheckpoints = [
+        await mkCp('rec-committed', 'cid-old', 'cid-new'),
+        await mkCp('rec-retry', 'cid-old', 'cid-new'),
+        await mkCp('rec-conflict', 'cid-old', 'cid-new'),
+        await mkCp('rec-denied', 'cid-old', 'cid-new'),
+        await mkCp('rec-down', 'cid-old', 'cid-new'),
+        await mkCp('rec-stale-key', 'cid-old', 'cid-new', staleKey),
+      ];
+
+      const sealed = await sealWorkerCredentials(dev.binding, dev.binding.pkW, {
+        ownerDid,
+        workspaceId,
+        grantGeneration: 1,
+        allowedProtocols: ['https://briand.app/modules/briand-private/v1'],
+        delegatedDwnSession: { delegatePortableDid: { uri: 'did:jwk:reconcile' } },
+        kUser: encodeBase64Url(kUser),
+        keyId,
+        peerTimeSeconds: NOW_SEC,
+        pendingCheckpoints,
+      });
+      harness.deliver({
+        type: 'ciphertext_frame',
+        v: 1,
+        sessionId: 'sess-reconcile-01',
+        deviceId: 'dev-tab-0001',
+        frame: await dev.channel.sealFrame('seal_credentials', sealed),
+      });
+
+      await new Promise(r => setTimeout(r, 60));
+      assert.deepEqual(confirmed, ['job-rec-committed']);
+      const outcomes = runtime.getReconcileHistory();
+      assert.equal(outcomes.length, 6);
+      assert.equal(outcomes[0].state, 'committed_cleared');
+      assert.equal(outcomes[1].state, 'safe_to_retry');
+      assert.equal(outcomes[2].state, 'paused_conflict');
+      assert.equal(outcomes[3].state, 'paused_permission');
+      assert.equal(outcomes[4].state, 'paused_unreachable');
+      assert.equal(outcomes[5].state, 'paused_key_mismatch');
+    } finally {
+      await runtime.initiateShutdown('explicit_stop');
+      await rm(workDir, { recursive: true, force: true });
+    }
+  });
+
+  it('triggers self-poweroff on guest clock before image build, device disconnect drain, and Key Locker lease-expiry fencing', async () => {
+    const d1 = await mkdtemp(join(tmpdir(), 'briand-clk-'));
+    let reason1: ShutdownReason | undefined;
+    const h1 = makeFakeWsHarness();
+    const r1 = new ConfidentialWorkerRuntime({
+      sessionId: 'sess-clock-0001',
+      relayUrl: 'wss://private-api.briand.app/v1/sessions/sess-clock-0001/worker',
+      workDir: d1,
+      manifest: TEST_MANIFEST,
+      quoteProvider: new SoftwareFixtureQuoteProvider({ allowTestFixture: true }),
+      inference: makeMockInference(),
+      dwnBackend: makeMockDwn(),
+      webSocketCtor: h1.FakeWebSocket as unknown as new (url: string) => WebSocketLike,
+      nowMs: () => (BUILD_TIME - 60) * 1000,
+      hardening: { env: {}, readMounts: () => `tmpfs ${d1} tmpfs rw 0 0\n`, probeMetadata: async () => false },
+      poweroff: async r => {
+        reason1 = r;
+      },
+    });
+    await r1.start();
+    h1.open();
+    await h1.waitForSent('worker_hello');
+    const b1 = await generateX25519RawKeyPair();
+    h1.deliver({
+      type: 'browser_hello',
+      v: 1,
+      sessionId: 'sess-clock-0001',
+      deviceId: 'dev-1',
+      challengeB: randomSessionChallenge(),
+      pkB: b1.publicKeyBase64Url,
+      clientTimeMs: NOW_SEC * 1000,
+    });
+    await new Promise(r => setTimeout(r, 40));
+    assert.equal(reason1, 'fatal_security_error');
+    await rm(d1, { recursive: true, force: true });
+
+    const d2 = await mkdtemp(join(tmpdir(), 'briand-lease-'));
+    let reason2: ShutdownReason | undefined;
+    let poweroffAt = 0;
+    const leaseExpiresAt = Date.now() + 260;
+    const h2 = makeFakeWsHarness();
+    const r2 = new ConfidentialWorkerRuntime({
+      sessionId: 'sess-lease-0001',
+      relayUrl: 'wss://private-api.briand.app/v1/sessions/sess-lease-0001/worker',
+      workDir: d2,
+      manifest: TEST_MANIFEST,
+      quoteProvider: new SoftwareFixtureQuoteProvider({ allowTestFixture: true }),
+      inference: makeMockInference(),
+      dwnBackend: makeMockDwn(),
+      leaseClient: {
+        async renewLease() {
+          throw new Error('partitioned');
+        },
+        async releaseLease() {},
+      },
+      leaseSafetyMarginMs: 100,
+      leaseRenewIntervalMs: 120,
+      webSocketCtor: h2.FakeWebSocket as unknown as new (url: string) => WebSocketLike,
+      nowMs: () => Date.now(),
+      hardening: { env: {}, readMounts: () => `tmpfs ${d2} tmpfs rw 0 0\n`, probeMetadata: async () => false },
+      poweroff: async r => {
+        reason2 = r;
+        poweroffAt = Date.now();
+      },
+    });
+    await r2.start();
+    h2.open();
+    await h2.waitForSent('worker_hello');
+    const dev = await performBrowserHandshake(h2, 'sess-lease-0001', 'dev-1', true, Date.now());
+    const kUser = crypto.getRandomValues(new Uint8Array(32));
+    const sealed = await sealWorkerCredentials(dev.binding, dev.binding.pkW, {
+      ownerDid: 'did:dht:alice-lease',
+      workspaceId: 'ws_alice_lease_0001',
+      grantGeneration: 1,
+      allowedProtocols: ['https://briand.app/modules/briand-private/v1'],
+      delegatedDwnSession: { delegatePortableDid: { uri: 'did:jwk:lease' } },
+      kUser: encodeBase64Url(kUser),
+      keyId: await deriveUserKeyId(kUser),
+      peerTimeSeconds: Math.floor(Date.now() / 1000),
+      wake: { reason: 'routine', leaseId: 'lease-1', leaseExpiresAtMs: leaseExpiresAt },
+    });
+    h2.deliver({
+      type: 'ciphertext_frame',
+      v: 1,
+      sessionId: 'sess-lease-0001',
+      deviceId: 'dev-1',
+      frame: await dev.channel.sealFrame('seal_credentials', sealed),
+    });
+    await new Promise(r => setTimeout(r, 350));
+    assert.ok(reason2 === 'lease_expiring' || reason2 === 'lease_renew_failed', `got ${reason2}`);
+    assert.ok(poweroffAt <= leaseExpiresAt + 20, 'worker must poweroff before lease expiry');
+    await rm(d2, { recursive: true, force: true });
+
+    const d3 = await mkdtemp(join(tmpdir(), 'briand-drain-'));
+    let reason3: ShutdownReason | undefined;
+    const h3 = makeFakeWsHarness();
+    const r3 = new ConfidentialWorkerRuntime({
+      sessionId: 'sess-drain-0001',
+      relayUrl: 'wss://private-api.briand.app/v1/sessions/sess-drain-0001/worker',
+      workDir: d3,
+      manifest: TEST_MANIFEST,
+      quoteProvider: new SoftwareFixtureQuoteProvider({ allowTestFixture: true }),
+      inference: makeMockInference(),
+      dwnBackend: makeMockDwn(),
+      tabsClosedDrainMs: 80,
+      webSocketCtor: h3.FakeWebSocket as unknown as new (url: string) => WebSocketLike,
+      nowMs: () => NOW_MS,
+      hardening: { env: {}, readMounts: () => `tmpfs ${d3} tmpfs rw 0 0\n`, probeMetadata: async () => false },
+      poweroff: async r => {
+        reason3 = r;
+      },
+    });
+    await r3.start();
+    h3.open();
+    await h3.waitForSent('worker_hello');
+    h3.deliver({
+      type: 'device_disconnected',
+      v: 1,
+      sessionId: 'sess-drain-0001',
+      deviceId: 'dev-1',
+      remainingDevices: 0,
+    });
+    await new Promise(r => setTimeout(r, 150));
+    assert.equal(reason3, 'tabs_closed_drained');
+    await rm(d3, { recursive: true, force: true });
+  });
+
+  it('speaks exact browser ConfidentialTransport frames (confirm, session.seal, rpc.request, event) and sends x-briand-instance-id', async () => {
+    const workDir = await mkdtemp(join(tmpdir(), 'briand-e2e-'));
+    await mkdir(workDir, { recursive: true });
+    const harness = makeFakeWsHarness();
+    const ownerDid = 'did:dht:browser0001';
+    const kUser = crypto.getRandomValues(new Uint8Array(32));
+    const keyId = await deriveUserKeyId(kUser);
+    const seenRpc: Array<{ method: string; path: string; body?: unknown }> = [];
+
+    const runtime = new ConfidentialWorkerRuntime({
+      sessionId: 'sess-browser-0001',
+      instanceId: 'bw-browser0001',
+      zone: 'us-central1-a',
+      relayUrl: 'wss://private-api.briand.app/v1/sessions/sess-browser-0001/worker',
+      workDir,
+      manifest: TEST_MANIFEST,
+      quoteProvider: new SoftwareFixtureQuoteProvider({ allowTestFixture: true }),
+      inference: makeMockInference(),
+      dwnBackend: makeMockDwn(),
+      getAuthorizedModules: () => ['https://briand.app/modules/briand-private/v1'],
+      onEncryptedRpc: async req => {
+        seenRpc.push({ method: req.method, path: req.path, body: req.body });
+        return {
+          requestId: req.requestId,
+          status: 200,
+          headers: { 'content-type': 'application/json' },
+          body: { ok: true, echo: req.body },
+        };
+      },
+      webSocketCtor: harness.FakeWebSocket as unknown as new (
+        url: string,
+        opts?: string | string[] | { headers?: Record<string, string> },
+      ) => WebSocketLike,
+      nowMs: () => NOW_MS,
+      hardening: { env: {}, readMounts: () => `tmpfs ${workDir} tmpfs rw 0 0\n`, probeMetadata: async () => false },
+      poweroff: async () => {},
+    });
+
+    try {
+      await runtime.start();
+      assert.deepEqual(harness.upgradeProtocols[0], ['briand-worker-v1', 'briand-instance.bw-browser0001']);
+      harness.open();
+      await harness.waitForSent('worker_hello');
+      const dev = await performBrowserHandshake(harness, 'sess-browser-0001', 'dv_browser_0001', true);
+
+      // 1. Browser `confirm` frame uses `{ confirmTag }`.
+      harness.deliver({
+        type: 'ciphertext_frame',
+        v: 1,
+        sessionId: 'sess-browser-0001',
+        deviceId: 'dv_browser_0001',
+        frame: await dev.channel.sealFrame('confirm', { confirmTag: await dev.channel.confirmTag() }),
+      });
+      const cResp = await harness.waitForSent('ciphertext_frame', 1);
+      const cOpened = await dev.channel.openFrame<{ confirmTag: string }>(cResp.frame);
+      assert.equal(cOpened.type, 'confirm');
+      assert.equal(await dev.channel.verifyConfirmTag(cOpened.payload.confirmTag), true);
+
+      // 2. Browser `session.seal` frame wraps `{ envelope, requestId }` with `userKey: { keyId, kUser }`.
+      const sealed = await sealWorkerCredentials(dev.binding, dev.binding.pkW, {
+        ownerDid,
+        grantGeneration: 2,
+        allowedProtocols: ['https://briand.app/modules/briand-private/v1'],
+        delegatedDwnSession: { delegatePortableDid: { uri: 'did:jwk:browser1' }, ok: true },
+        userKey: { schemaVersion: 1, keyId, kUser: encodeBase64Url(kUser), createdAt: new Date(NOW_MS).toISOString() },
+        keyLockerOptOut: true,
+      });
+      harness.deliver({
+        type: 'ciphertext_frame',
+        v: 1,
+        sessionId: 'sess-browser-0001',
+        deviceId: 'dv_browser_0001',
+        frame: await dev.channel.sealFrame('session.seal', { requestId: 'req-seal-1', envelope: sealed }),
+      });
+      const sResp = await harness.waitForSent('ciphertext_frame', 2);
+      const sOpened = await dev.channel.openFrame<{
+        requestId: string;
+        ready: boolean;
+        modules: string[];
+        keyId: string;
+        keyLockerOptOut: boolean;
+      }>(sResp.frame);
+      assert.equal(sOpened.type, 'session.ready');
+      assert.equal(sOpened.payload.requestId, 'req-seal-1');
+      assert.equal(sOpened.payload.ready, true);
+      assert.equal(sOpened.payload.keyId, keyId);
+      assert.equal(sOpened.payload.keyLockerOptOut, true);
+      assert.deepEqual(sOpened.payload.modules, ['https://briand.app/modules/briand-private/v1']);
+
+      // 3. Browser `rpc.request` -> encrypted `rpc.response`.
+      harness.deliver({
+        type: 'ciphertext_frame',
+        v: 1,
+        sessionId: 'sess-browser-0001',
+        deviceId: 'dv_browser_0001',
+        frame: await dev.channel.sealFrame('rpc.request', {
+          requestId: 'req-rpc-1',
+          method: 'POST',
+          path: '/api/background/jobs',
+          headers: { 'content-type': 'application/json' },
+          body: { hello: 'private' },
+          bodyEncoding: 'json',
+        }),
+      });
+      const rResp = await harness.waitForSent('ciphertext_frame', 3);
+      const rOpened = await dev.channel.openFrame<{
+        requestId: string;
+        status: number;
+        body: { ok: boolean; echo: unknown };
+      }>(rResp.frame);
+      assert.equal(rOpened.type, 'rpc.response');
+      assert.equal(rOpened.payload.requestId, 'req-rpc-1');
+      assert.equal(rOpened.payload.status, 200);
+      assert.deepEqual(rOpened.payload.body, { ok: true, echo: { hello: 'private' } });
+      assert.equal(seenRpc.length, 1);
+
+      // 4. Encrypted change-feed `event` frame reaches verified browser device.
+      await runtime.emitEncryptedEvent('jobs', { updated: 1 });
+      const eResp = await harness.waitForSent('ciphertext_frame', 4);
+      const eOpened = await dev.channel.openFrame<{ topic: string; detail: { updated: number } }>(eResp.frame);
+      assert.equal(eOpened.type, 'event');
+      assert.equal(eOpened.payload.topic, 'jobs');
+      assert.deepEqual(eOpened.payload.detail, { updated: 1 });
+    } finally {
+      await runtime.initiateShutdown('explicit_stop');
+      await rm(workDir, { recursive: true, force: true });
+    }
+  });
+
+  it('parses real GCP C3 TDX quote PCK chain, caches Intel PCS v4 collateral, and refuses redirects/errors', async () => {
+    const fixturePath = join(import.meta.dirname, '../../tdx-verifier/tests/fixtures/gcp/sb-on-default/quote.bin');
+    assert.ok(existsSync(fixturePath), 'real GCP quote fixture missing');
+    const quoteBytes = readFileSync(fixturePath);
+    const info = parseTdxQuotePckInfo(quoteBytes);
+    assert.equal(info.fmspc, '00806F050000');
+    assert.equal(info.ca, 'platform');
+    assert.match(info.pckCertChainPem, /BEGIN CERTIFICATE/);
+
+    clearIntelPcsCollateralCache();
+    let fetchCount = 0;
+    const mockFetch: typeof fetch = async input => {
+      fetchCount += 1;
+      const url = String(input);
+      if (url.includes('/tdx/certification/v4/tcb')) {
+        return new Response(JSON.stringify({ tcbInfo: { version: 3 }, signature: 'ab'.repeat(64) }), {
+          status: 200,
+          headers: { 'tcb-info-issuer-chain': encodeURIComponent('CHAIN-TCB') },
+        });
+      }
+      if (url.includes('/tdx/certification/v4/qe/identity')) {
+        return new Response(JSON.stringify({ enclaveIdentity: { version: 2 }, signature: 'cd'.repeat(64) }), {
+          status: 200,
+          headers: { 'sgx-enclave-identity-issuer-chain': encodeURIComponent('CHAIN-QE') },
+        });
+      }
+      if (url.includes('/sgx/certification/v4/pckcrl')) {
+        return new Response(Buffer.from([0x30, 0x03, 0x01, 0x01, 0x00]), {
+          status: 200,
+          headers: { 'sgx-pck-crl-issuer-chain': encodeURIComponent('CHAIN-PCK') },
+        });
+      }
+      return new Response(Buffer.from([0x30, 0x03, 0x01, 0x01, 0xff]), { status: 200 });
+    };
+
+    const first = await fetchIntelPcsCollateralForQuote(quoteBytes, { fetch: mockFetch, nowMs: () => 1_000 });
+    assert.equal(first.cached, false);
+    assert.equal(first.fmspc, '00806F050000');
+    assert.equal(fetchCount, 4);
+    assert.equal(first.collateral.tcbInfo, '{"version":3}');
+
+    // Second call within 30 min hits RAM cache.
+    const second = await fetchIntelPcsCollateralForQuote(quoteBytes, { fetch: mockFetch, nowMs: () => 2_000 });
+    assert.equal(second.cached, true);
+    assert.equal(fetchCount, 4);
+
+    // 3xx redirect / non-2xx fails closed.
+    clearIntelPcsCollateralCache();
+    await assert.rejects(
+      () =>
+        fetchIntelPcsCollateralForQuote(quoteBytes, {
+          fetch: async () => new Response('', { status: 302, headers: { location: 'https://evil.example' } }),
+        }),
+      { code: 'PCS_FETCH_FAILED' },
+    );
+  });
+
+  it('keeps reconnecting and emits non-sensitive numeric close code / error audits on WS 1006', async () => {
+    const workDir = await mkdtemp(join(tmpdir(), 'briand-reconn-'));
+    await mkdir(workDir, { recursive: true });
+    const audits: AuditEvent[] = [];
+    let connectCount = 0;
+    const sockets: Array<{
+      listeners: Record<string, Array<(e: unknown) => void>>;
+      close: () => void;
+    }> = [];
+    class ReconnectingFakeWebSocket {
+      readyState = 0;
+      private readonly listeners: Record<string, Array<(e: unknown) => void>> = {};
+      constructor(_url: string, _opts?: string | string[] | { headers?: Record<string, string> }) {
+        connectCount += 1;
+        sockets.push({ listeners: this.listeners, close: () => this.close() });
+      }
+      send() {}
+      close() {
+        this.readyState = 3;
+        for (const cb of this.listeners.close ?? []) cb({ code: 1000 });
+      }
+      addEventListener(type: string, listener: (e: unknown) => void) {
+        this.listeners[type] ??= [];
+        this.listeners[type].push(listener);
+      }
+    }
+    const runtime = new ConfidentialWorkerRuntime({
+      sessionId: 'sess-reconn-0001',
+      instanceId: '1458373770652869780',
+      relayUrl: 'wss://private-api.briand.app/v1/sessions/sess-reconn-0001/worker',
+      workDir,
+      manifest: TEST_MANIFEST,
+      quoteProvider: new SoftwareFixtureQuoteProvider({ allowTestFixture: true }),
+      inference: makeMockInference(),
+      dwnBackend: makeMockDwn(),
+      keepAlive: true,
+      maxRelayDisconnectMs: 5_000,
+      webSocketCtor: ReconnectingFakeWebSocket as unknown as new (
+        url: string,
+        opts?: string | string[] | { headers?: Record<string, string> },
+      ) => WebSocketLike,
+      nowMs: () => NOW_MS,
+      hardening: { env: {}, readMounts: () => `tmpfs ${workDir} tmpfs rw 0 0\n`, probeMetadata: async () => false },
+      onAudit: e => audits.push(e),
+      poweroff: async () => {},
+    });
+    try {
+      await runtime.start();
+      assert.equal(connectCount, 1);
+      for (const cb of sockets[0].listeners.error ?? []) cb({ message: 'SECRET_URL_LEAK' });
+      for (const cb of sockets[0].listeners.close ?? []) cb({ code: 1006, reason: 'SECRET_REASON_LEAK' });
+      assert.equal(runtime.isShuttingDown(), false);
+      assert.ok(audits.some(a => a.event === 'relay_error'));
+      assert.ok(audits.some(a => a.event === 'relay_disconnected' && a.count === 1006));
+      assert.equal(JSON.stringify(audits).includes('SECRET_'), false);
+      // Confirm reconnect timer fires automatically.
+      await new Promise(r => setTimeout(r, 400));
+      assert.ok(connectCount >= 2, `expected reconnect attempt, got ${connectCount}`);
+    } finally {
+      await runtime.initiateShutdown('explicit_stop');
+      await rm(workDir, { recursive: true, force: true });
+    }
+  });
+
+  it('supports WS subprotocols + 1 MiB frames and resolves Tinfoil proxy URL without double /v1/v1/', async () => {
+    const rejected: string[] = [];
+    const received: RelayToWorkerMessage[] = [];
+    let listeners: Record<string, Array<(e: unknown) => void>> = {};
+    let gotProtocols: string[] | undefined;
+    class StubWs {
+      readyState = 1;
+      constructor(_url: string, opts?: string | string[] | { headers?: Record<string, string> }) {
+        gotProtocols = Array.isArray(opts) ? opts : undefined;
+      }
+      send() {}
+      close() {}
+      addEventListener(type: string, cb: (e: unknown) => void) {
+        listeners[type] ??= [];
+        listeners[type].push(cb);
+      }
+    }
+    const client = new ConfidentialRelayClient({
+      relayUrl: 'wss://private-api.briand.app/v1/sessions/sess-1mib-0001/worker',
+      sessionId: 'sess-1mib-0001',
+      protocols: ['briand-worker-v1', 'briand-instance.1458373770652869780'],
+      webSocketCtor: StubWs as unknown as new (
+        url: string,
+        opts?: string | string[] | { headers?: Record<string, string> },
+      ) => WebSocketLike,
+      onMessage: msg => {
+        received.push(msg);
+      },
+      onRejectedMessage: reason => rejected.push(reason),
+    });
+    client.connect();
+    assert.deepEqual(gotProtocols, ['briand-worker-v1', 'briand-instance.1458373770652869780']);
+
+    // >256 KB valid frame (~400 KB) must be accepted.
+    const bigPad = 'A'.repeat(400_000);
+    for (const cb of listeners.message ?? []) {
+      cb({ data: JSON.stringify({ type: 'error', v: 1, code: bigPad }) });
+    }
+    assert.equal(received.length, 1);
+    assert.equal(rejected.length, 0);
+
+    // >1 MiB frame must be rejected.
+    const tooBig = 'B'.repeat(1024 * 1024 + 64);
+    for (const cb of listeners.message ?? []) {
+      cb({ data: JSON.stringify({ type: 'error', v: 1, code: tooBig }) });
+    }
+    assert.deepEqual(rejected, ['invalid_frame_type_or_size']);
+    client.close();
+    listeners = {};
+
+    // `buildTinfoilTransportOptions` must strip trailing slashes and `/v1`, keeping sessionId for X-Briand-Session-Id.
+    const opts1 = buildTinfoilTransportOptions({
+      proxyBaseUrl: 'https://private-api.briand.app/',
+      workerProxyToken: 'bpt_tok_1234',
+      sessionId: 'sess-1mib-0001',
+    });
+    assert.equal(opts1.proxyURL, 'https://private-api.briand.app');
+    assert.equal(opts1.sessionId, 'sess-1mib-0001');
+    const opts2 = buildTinfoilTransportOptions({
+      proxyBaseUrl: 'https://private-api.briand.app/v1/',
+      workerProxyToken: 'bpt_tok_1234',
+      sessionId: 'sess-1mib-0001',
+    });
+    assert.equal(opts2.proxyURL, 'https://private-api.briand.app');
+    const normalized = normalizeProxyUrl(opts1.proxyURL);
+    assert.equal(normalized.basePath, '');
+    const approvedPath = resolveApprovedProxyPath(
+      new URL('/v1/chat/completions', normalized.origin),
+      normalized.basePath,
+    );
+    assert.equal(`${normalized.origin}${approvedPath}`, 'https://private-api.briand.app/v1/chat/completions');
+  });
+
+  it('fetches quotes via UnixSocketTsmQuoteProvider and audits sanitized handshake failure codes', async () => {
+    const dir = await mkdtemp(join(tmpdir(), 'briand-usock-'));
+    const sockPath = join(dir, 'quote.sock');
+    const ccelPath = join(dir, 'ccel.data');
+    const ccelTablePath = join(dir, 'ccel.table');
+    await writeFile(ccelPath, Buffer.from('FAKE_CCEL_DATA'));
+    await writeFile(ccelTablePath, Buffer.from('FAKE_CCEL_TABLE'));
+
+    const paddedV4 = Buffer.alloc(8000);
+    paddedV4.writeUInt16LE(4, 0);
+    paddedV4.writeUInt16LE(2, 2);
+    paddedV4.writeUInt32LE(0x81, 4);
+    paddedV4.writeUInt32LE(4299, 48 + 584);
+
+    let mode: 'ok' | 'short' | 'oversize' | 'timeout' = 'ok';
+    let seenReportData: Buffer | undefined;
+    const openSockets = new Set<import('node:net').Socket>();
+    const server: NetServer = createNetServer(sock => {
+      openSockets.add(sock);
+      sock.once('close', () => openSockets.delete(sock));
+      const bufs: Buffer[] = [];
+      sock.on('data', c => bufs.push(Buffer.isBuffer(c) ? c : Buffer.from(c)));
+      sock.on('end', () => {
+        seenReportData = Buffer.concat(bufs);
+        if (mode === 'ok') sock.end(paddedV4);
+        else if (mode === 'short') sock.end(Buffer.alloc(100));
+        else if (mode === 'oversize') sock.end(Buffer.alloc(70_000));
+        // timeout mode intentionally keeps socket open with no reply.
+      });
+    });
+    await new Promise<void>(resolve => server.listen(sockPath, resolve));
+
+    try {
+      let seenTrimmedLen = 0;
+      const provider = new UnixSocketTsmQuoteProvider({
+        socketPath: sockPath,
+        ccelPath,
+        ccelTablePath,
+        timeoutMs: 150,
+        maxQuoteBytes: 65_536,
+        loadCollateral: async q => {
+          seenTrimmedLen = q.byteLength;
+          return {
+            pckCrlIssuerChain: '',
+            rootCaCrl: '',
+            pckCrl: '',
+            tcbInfoIssuerChain: '',
+            tcbInfo: '{"version":3}',
+            tcbInfoSignature: '',
+            qeIdentityIssuerChain: '',
+            qeIdentity: '{}',
+            qeIdentitySignature: '',
+          };
+        },
+      });
+      const reportData = new Uint8Array(64).fill(0x5a);
+      const ok = await provider.getQuote(reportData);
+      assert.equal(ok.isHardwareBacked, true);
+      assert.equal(ok.quote.byteLength, 4935);
+      assert.equal(seenTrimmedLen, 4935);
+      assert.deepEqual(seenReportData, Buffer.from(reportData));
+      assert.equal(Buffer.from(ok.ccel!).toString('utf8'), 'FAKE_CCEL_DATA');
+      assert.equal(Buffer.from(ok.ccelTable!).toString('utf8'), 'FAKE_CCEL_TABLE');
+      assert.equal(ok.collateral.tcbInfo, '{"version":3}');
+
+      await assert.rejects(() => provider.getQuote(new Uint8Array(32)), { code: 'INVALID_REPORT_DATA' });
+
+      mode = 'short';
+      await assert.rejects(() => provider.getQuote(reportData), { code: 'TSM_QUOTE_FAILED' });
+
+      mode = 'oversize';
+      await assert.rejects(() => provider.getQuote(reportData), { code: 'TSM_QUOTE_FAILED' });
+
+      mode = 'timeout';
+      await assert.rejects(() => provider.getQuote(reportData), { code: 'TSM_QUOTE_FAILED' });
+
+      const missing = new UnixSocketTsmQuoteProvider({ socketPath: join(dir, 'missing.sock'), timeoutMs: 150 });
+      await assert.rejects(() => missing.getQuote(reportData), { code: 'TSM_QUOTE_FAILED' });
+
+      // Runtime emits sanitized `handshake_failed` audit code instead of silently swallowing errors.
+      const audits: AuditEvent[] = [];
+      const h = makeFakeWsHarness();
+      const rt = new ConfidentialWorkerRuntime({
+        sessionId: 'sess-hs-fail-01',
+        relayUrl: 'wss://private-api.briand.app/v1/sessions/sess-hs-fail-01/worker',
+        workDir: join(dir, 'wd'),
+        manifest: TEST_MANIFEST,
+        quoteProvider: missing,
+        inference: makeMockInference(),
+        dwnBackend: makeMockDwn(),
+        webSocketCtor: h.FakeWebSocket as unknown as new (
+          url: string,
+          opts?: string | string[] | { headers?: Record<string, string> },
+        ) => WebSocketLike,
+        nowMs: () => NOW_MS,
+        hardening: {
+          env: {},
+          readMounts: () => `tmpfs ${join(dir, 'wd')} tmpfs rw 0 0\n`,
+          probeMetadata: async () => false,
+        },
+        onAudit: e => audits.push(e),
+        poweroff: async () => {},
+      });
+      await rt.start();
+      h.open();
+      await h.waitForSent('worker_hello');
+      const bk = await generateX25519RawKeyPair();
+      h.deliver({
+        type: 'browser_hello',
+        v: 1,
+        sessionId: 'sess-hs-fail-01',
+        deviceId: 'dv-fail-1',
+        challengeB: randomSessionChallenge(),
+        pkB: bk.publicKeyBase64Url,
+        clientTimeMs: NOW_MS,
+      });
+      await new Promise(r => setTimeout(r, 40));
+      assert.ok(audits.some(a => a.event === 'handshake_failed' && a.code === 'TSM_QUOTE_FAILED'));
+      assert.equal(JSON.stringify(audits).includes(dir), false);
+      await rt.initiateShutdown('explicit_stop');
+    } finally {
+      for (const sock of openSockets) sock.destroy();
+      await new Promise<void>(resolve => server.close(() => resolve()));
+      await rm(dir, { recursive: true, force: true });
+    }
+  });
+
+  it('serves GET and POST /api/background/jobs through createLoopbackAuth + createBackgroundRouter', async () => {
+    const ownerDid = 'did:dht:loopback0001';
+    const coordinator = new ConfidentialWorkerCoordinator({
+      ownerDid,
+      pollMs: 500,
+      executeDwn: async op => {
+        if (op.operation === 'status') {
+          return { ready: true, modules: ['https://briand.app/modules/briand-private/v1'] };
+        }
+        return { records: [] };
+      },
+    });
+    const workspace = new BackgroundWorkspace(coordinator as unknown as CloudCoordinator, {
+      inference: {
+        model: 'tinfoil/test-model',
+        guarded: true,
+        async run() {
+          return {
+            content: 'ok',
+            reasoningDetails: [],
+            usage: { promptTokens: 1, completionTokens: 1, totalTokens: 2 },
+            model: 'tinfoil/test-model',
+            durationMs: 1,
+            generationIds: [],
+            finishReason: 'stop',
+            toolRuns: [],
+          };
+        },
+        async generate() {
+          return {
+            content: 'ok',
+            reasoningDetails: [],
+            usage: { promptTokens: 1, completionTokens: 1, totalTokens: 2 },
+            model: 'tinfoil/test-model',
+            finishReason: 'stop',
+          };
+        },
+      },
+    });
+
+    const app = express();
+    app.use(express.json());
+    const auth = createLoopbackAuth(() => ownerDid);
+    app.use('/api/background', createBackgroundRouter({ auth: auth as InferenceAuth, workspace }));
+    const srv = app.listen(0, '127.0.0.1');
+    await new Promise<void>(resolve => srv.once('listening', resolve));
+    const addr = srv.address();
+    assert.ok(addr && typeof addr !== 'string');
+    const base = `http://127.0.0.1:${addr.port}`;
+
+    try {
+      const getEmpty = await fetch(`${base}/api/background/jobs`);
+      assert.equal(getEmpty.status, 200);
+      const emptyJson = (await getEmpty.json()) as { jobs: unknown[]; inferenceReady: boolean };
+      assert.deepEqual(emptyJson.jobs, []);
+      assert.equal(emptyJson.inferenceReady, true);
+
+      const unauth = createLoopbackAuth(() => undefined);
+      assert.equal(unauth.account({} as express.Request), undefined);
+      assert.equal(unauth.principal({} as express.Request), undefined);
+      await assert.rejects(() => unauth.requireManagement({} as express.Request));
+
+      const postRes = await fetch(`${base}/api/background/jobs`, {
+        method: 'POST',
+        headers: { 'Content-Type': 'application/json' },
+        body: JSON.stringify({
+          kind: 'assistant.turn',
+          requestId: 'req-loopback-001',
+          input: {
+            text: 'Say hi',
+            conversationKey: 'conv_loopback_0001',
+          },
+        }),
+      });
+      assert.equal(postRes.status, 202);
+      const posted = (await postRes.json()) as { job: { id: string; origin?: { channel: string; actorId: string } } };
+      assert.equal(posted.job.origin?.channel, 'site');
+      assert.equal(posted.job.origin?.actorId, ownerDid);
+
+      const getAfter = await fetch(`${base}/api/background/jobs`);
+      assert.equal(getAfter.status, 200);
+      const afterJson = (await getAfter.json()) as { jobs: Array<{ id: string }> };
+      assert.equal(afterJson.jobs.length, 1);
+      assert.equal(afterJson.jobs[0]?.id, posted.job.id);
+    } finally {
+      await new Promise<void>(resolve => srv.close(() => resolve()));
+      await coordinator.close();
+    }
+  });
+
+  it('remaps standard briand/v1 operations to briand-private/v1 inside createRamBackgroundDwnBackend', async () => {
+    const workDir = await mkdtemp(join(tmpdir(), 'briand-priv-map-'));
+    const ownerDid = 'did:dht:privmap0001';
+    const seenFilters: Array<{ op: string; module: string; modulePath?: string }> = [];
+    const fakeRecord = {
+      id: 'rec-priv-1',
+      contextId: 'rec-priv-1',
+      dataCid: 'bafypriv1',
+      modulePath: 'conversation',
+      dateCreated: '2026-12-26T00:00:00.000Z',
+      dateModified: '2026-12-26T00:00:00.000Z',
+      rawMessage: {
+        descriptor: {
+          method: 'Write',
+          module: BRIAND_PRIVATE_PROTOCOL_URI,
+          modulePath: 'conversation',
+          dataFormat: 'application/json',
+          encryption: { algorithm: 'A256GCM' },
+        },
+      },
+      data: {
+        async json() {
+          return { title: 'Private chat', createdAt: '2026-12-26T00:00:00.000Z' };
+        },
+      },
+    };
+    const fakeEnbox = {
+      connectedDid: ownerDid,
+      delegateDid: 'did:jwk:delegate0001',
+      dwn: {
+        records: {
+          async query(args: { filter: { module: string; modulePath?: string } }) {
+            seenFilters.push({ op: 'query', module: args.filter.module, modulePath: args.filter.modulePath });
+            return { status: { code: 200 }, records: [fakeRecord] };
+          },
+          async read(args: { filter: { module: string; modulePath?: string } }) {
+            seenFilters.push({ op: 'read', module: args.filter.module, modulePath: args.filter.modulePath });
+            return { status: { code: 200 }, record: fakeRecord };
+          },
+        },
+      },
+    } as unknown as Enbox;
+
+    const backend = createRamBackgroundDwnBackend({
+      ownerDid,
+      workDir,
+      acquire: async () => ({ enbox: fakeEnbox, allowedModules: [BRIAND_PRIVATE_PROTOCOL_URI] }),
+      verifyDeviceDelegate: async () => ({ valid: true }),
+      probeRecordVersion: async () => ({ status: 'unreachable' }),
+    });
+
+    try {
+      const status = await backend.execute({ operation: 'status' }, () => {});
+      assert.equal(status.ready, true);
+      assert.deepEqual(status.modules, [BRIAND_PRIVATE_PROTOCOL_URI]);
+
+      const queried = await backend.execute(
+        { operation: 'query', module: BRIAND_PROTOCOL_URI, path: 'conversation' },
+        () => {},
+      );
+      assert.equal(queried.records?.length, 1);
+      assert.equal(queried.records?.[0]?.module, BRIAND_PROTOCOL_URI);
+
+      const readOne = await backend.execute(
+        { operation: 'read-record', module: BRIAND_PROTOCOL_URI, path: 'conversation', recordId: 'rec-priv-1' },
+        () => {},
+      );
+      assert.equal(readOne.record?.module, BRIAND_PROTOCOL_URI);
+
+      const exists = await backend.execute(
+        { operation: 'exists', module: BRIAND_PROTOCOL_URI, path: 'conversation', recordId: 'rec-priv-1' },
+        () => {},
+      );
+      assert.equal(exists.exists, true);
+
+      assert.equal(seenFilters.length, 3);
+      assert.ok(seenFilters.every(f => f.module === BRIAND_PRIVATE_PROTOCOL_URI));
+    } finally {
+      await backend.zeroize();
+      await rm(workDir, { recursive: true, force: true });
+    }
+  });
+
+  it('streams encrypted jobs events over WS on POST /api/background/jobs and normalizes loopback errors as JSON', async () => {
+    assert.equal(normalizeLoopbackRpcPath('/background/jobs'), '/api/background/jobs');
+    assert.equal(normalizeLoopbackRpcPath('background/jobs?limit=5'), '/api/background/jobs?limit=5');
+    assert.equal(normalizeLoopbackRpcPath('/background'), '/api/background');
+    assert.equal(normalizeLoopbackRpcPath('/api/background/jobs'), '/api/background/jobs');
+    assert.equal(normalizeLoopbackRpcPath('/v1/sessions'), '/v1/sessions');
+    assert.equal(normalizeLoopbackRpcPath('/confidential/key-locker'), '/confidential/key-locker');
+
+    const workDir = await mkdtemp(join(tmpdir(), 'briand-job-stream-'));
+    const harness = makeFakeWsHarness();
+    const ownerDid = 'did:dht:streamowner0001';
+    const kUser = crypto.getRandomValues(new Uint8Array(32));
+    const keyId = await deriveUserKeyId(kUser);
+    let loopbackSrv: ReturnType<ReturnType<typeof express>['listen']> | undefined;
+    let loopbackBase = '';
+
+    const runtime = new ConfidentialWorkerRuntime({
+      sessionId: 'sess-stream-0001',
+      instanceId: 'bw-stream0001',
+      zone: 'us-central1-a',
+      relayUrl: 'wss://private-api.briand.app/v1/sessions/sess-stream-0001/worker',
+      workDir,
+      manifest: TEST_MANIFEST,
+      quoteProvider: new SoftwareFixtureQuoteProvider({ allowTestFixture: true }),
+      inference: makeMockInference(),
+      dwnBackend: makeMockDwn(),
+      getAuthorizedModules: () => [BRIAND_PRIVATE_PROTOCOL_URI],
+      onEncryptedRpc: async req => {
+        if (!loopbackSrv) {
+          const workspace = runtime.getWorkspace()!;
+          const app = express();
+          app.use(express.json());
+          app.use(
+            '/api/background',
+            createBackgroundRouter({
+              auth: createLoopbackAuth(() => runtime.getOwnerDid()) as InferenceAuth,
+              workspace,
+            }),
+          );
+          app.use((req2, _res, next) => {
+            if (req2.path === '/api/fail-turn') {
+              next(Object.assign(new TurnError(422, 'Invalid turn payload.'), { code: 'INVALID_TURN' }));
+              return;
+            }
+            next();
+          });
+          app.use(createLoopbackErrorHandler());
+          loopbackSrv = app.listen(0, '127.0.0.1');
+          await new Promise<void>(resolve => loopbackSrv!.once('listening', resolve));
+          const addr = loopbackSrv.address();
+          assert.ok(addr && typeof addr !== 'string');
+          loopbackBase = `http://127.0.0.1:${addr.port}`;
+        }
+        const res = await fetch(`${loopbackBase}${normalizeLoopbackRpcPath(req.path)}`, {
+          method: req.method,
+          headers: req.headers,
+          ...(req.body !== undefined && req.method !== 'GET' ? { body: JSON.stringify(req.body) } : {}),
+        });
+        return {
+          requestId: req.requestId,
+          status: res.status,
+          headers: { 'content-type': res.headers.get('content-type') ?? '' },
+          body: await res.json(),
+        };
+      },
+      webSocketCtor: harness.FakeWebSocket as unknown as new (
+        url: string,
+        opts?: string | string[] | { headers?: Record<string, string> },
+      ) => WebSocketLike,
+      nowMs: () => NOW_MS,
+      hardening: { env: {}, readMounts: () => `tmpfs ${workDir} tmpfs rw 0 0\n`, probeMetadata: async () => false },
+      poweroff: async () => {},
+    });
+
+    try {
+      await runtime.start();
+      harness.open();
+      await harness.waitForSent('worker_hello');
+      const dev = await performBrowserHandshake(harness, 'sess-stream-0001', 'dv_stream_0001', true);
+
+      harness.deliver({
+        type: 'ciphertext_frame',
+        v: 1,
+        sessionId: 'sess-stream-0001',
+        deviceId: 'dv_stream_0001',
+        frame: await dev.channel.sealFrame('confirm', { confirmTag: await dev.channel.confirmTag() }),
+      });
+      await dev.channel.openFrame(await harness.waitForSent('ciphertext_frame', 1).then(m => m.frame));
+
+      const sealed = await sealWorkerCredentials(dev.binding, dev.binding.pkW, {
+        ownerDid,
+        grantGeneration: 1,
+        allowedProtocols: [BRIAND_PRIVATE_PROTOCOL_URI],
+        delegatedDwnSession: { delegatePortableDid: { uri: 'did:jwk:stream1' } },
+        userKey: { schemaVersion: 1, keyId, kUser: encodeBase64Url(kUser), createdAt: new Date(NOW_MS).toISOString() },
+      });
+      harness.deliver({
+        type: 'ciphertext_frame',
+        v: 1,
+        sessionId: 'sess-stream-0001',
+        deviceId: 'dv_stream_0001',
+        frame: await dev.channel.sealFrame('session.seal', { requestId: 'seal-stream-1', envelope: sealed }),
+      });
+      await dev.channel.openFrame(await harness.waitForSent('ciphertext_frame', 2).then(m => m.frame));
+
+      // Submit via normalized `/background/jobs` path (missing `/api` prefix).
+      harness.deliver({
+        type: 'ciphertext_frame',
+        v: 1,
+        sessionId: 'sess-stream-0001',
+        deviceId: 'dv_stream_0001',
+        frame: await dev.channel.sealFrame('rpc.request', {
+          requestId: 'rpc-post-job',
+          method: 'POST',
+          path: '/background/jobs',
+          headers: { 'content-type': 'application/json' },
+          body: {
+            kind: 'assistant.turn',
+            requestId: 'req-stream-001',
+            input: { text: 'Hello live stream', conversationKey: 'conv_stream_00001' },
+          },
+          bodyEncoding: 'json',
+        }),
+      });
+
+      // Expect encrypted `event` (`topic: 'jobs'`, `detail.jobs`) and `rpc.response` (202) in strict monotonic seq order.
+      type JobEventFrame = { type: 'event'; payload: { topic: string; detail?: { jobs?: Array<{ id: string }> } } };
+      type JobRpcFrame = {
+        type: 'rpc.response';
+        payload: { requestId: string; status: number; body: { job: { id: string } } };
+      };
+      let eventMsg: JobEventFrame | undefined;
+      let rpcMsg: JobRpcFrame | undefined;
+      for (let i = 3; (!eventMsg || !rpcMsg) && i <= 10; i += 1) {
+        await harness.waitForSent('ciphertext_frame', i);
+        const msg = harness.sent.filter(m => m.type === 'ciphertext_frame')[i - 1] as Extract<
+          WorkerToRelayMessage,
+          { type: 'ciphertext_frame' }
+        >;
+        const opened = await dev.channel.openFrame(msg.frame);
+        if (opened.type === 'event' && !eventMsg) {
+          eventMsg = opened as JobEventFrame;
+        } else if (opened.type === 'rpc.response' && !rpcMsg) {
+          rpcMsg = opened as JobRpcFrame;
+        }
+      }
+      assert.ok(rpcMsg, 'expected encrypted rpc.response');
+      assert.equal(rpcMsg.payload.status, 202);
+      assert.ok(eventMsg, 'expected encrypted event frame');
+      assert.equal(eventMsg.payload.topic, 'jobs');
+      assert.equal(eventMsg.payload.detail?.jobs?.[0]?.id, rpcMsg.payload.body.job.id);
+
+      // Verify TurnError (422) renders JSON instead of Express HTML.
+      const errRes = await fetch(`${loopbackBase}/api/fail-turn`);
+      assert.equal(errRes.status, 422);
+      assert.match(errRes.headers.get('content-type') ?? '', /application\/json/);
+      assert.deepEqual(await errRes.json(), { error: 'Invalid turn payload.', code: 'INVALID_TURN' });
+    } finally {
+      if (loopbackSrv) await new Promise<void>(resolve => loopbackSrv!.close(() => resolve()));
+      await runtime.initiateShutdown('explicit_stop');
+      await rm(workDir, { recursive: true, force: true });
+    }
+  });
+
+  it('retries Intel PCS v4 fetch once on transient HTTP 503 failure', async () => {
+    const fixturePath = join(import.meta.dirname, '../../tdx-verifier/tests/fixtures/gcp/sb-on-default/quote.bin');
+    assert.ok(existsSync(fixturePath), 'real GCP quote fixture missing');
+    const quoteBytes = readFileSync(fixturePath);
+    clearIntelPcsCollateralCache();
+
+    let tcbAttempts = 0;
+    const mockFetch: typeof fetch = async input => {
+      const url = String(input);
+      if (url.includes('/tdx/certification/v4/tcb')) {
+        tcbAttempts += 1;
+        if (tcbAttempts === 1) return new Response('transient error', { status: 503 });
+        return new Response(JSON.stringify({ tcbInfo: { version: 3 }, signature: 'ab'.repeat(64) }), {
+          status: 200,
+          headers: { 'tcb-info-issuer-chain': encodeURIComponent('CHAIN-TCB') },
+        });
+      }
+      if (url.includes('/tdx/certification/v4/qe/identity')) {
+        return new Response(JSON.stringify({ enclaveIdentity: { version: 2 }, signature: 'cd'.repeat(64) }), {
+          status: 200,
+          headers: { 'sgx-enclave-identity-issuer-chain': encodeURIComponent('CHAIN-QE') },
+        });
+      }
+      if (url.includes('/sgx/certification/v4/pckcrl')) {
+        return new Response(Buffer.from([0x30, 0x03, 0x01, 0x01, 0x00]), {
+          status: 200,
+          headers: { 'sgx-pck-crl-issuer-chain': encodeURIComponent('CHAIN-PCK') },
+        });
+      }
+      return new Response(Buffer.from([0x30, 0x03, 0x01, 0x01, 0xff]), { status: 200 });
+    };
+
+    const result = await fetchIntelPcsCollateralForQuote(quoteBytes, {
+      fetch: mockFetch,
+      retryDelayMs: 0,
+      nowMs: () => 5_000,
+    });
+    assert.equal(tcbAttempts, 2);
+    assert.equal(result.cached, false);
+    assert.equal(result.collateral.tcbInfo, '{"version":3}');
+  });
+
+  it('ConfidentialBraveWebSearch calls Brave directly (never private-api), scrubs sensitive queries, dedupes, caps searches, and fails closed', async () => {
+    const calls: Array<{ url: string; method: string; headers: Headers; redirect?: RequestRedirect }> = [];
+    let apiKey: string | undefined = 'BSA_secret_brave_key_999';
+    let mode: 'ok' | '503' | '401' | 'redirect' | '500' = 'ok';
+    const searcher = new ConfidentialBraveWebSearch({
+      getApiKey: () => apiKey,
+      fetch: async (url, init) => {
+        const headers = new Headers(init?.headers);
+        calls.push({
+          url: String(url),
+          method: init?.method ?? 'GET',
+          headers,
+          redirect: init?.redirect,
+        });
+        if (mode === '503') return new Response('not configured', { status: 503 });
+        if (mode === '401') return new Response('unauthorized', { status: 401 });
+        if (mode === 'redirect') {
+          return new Response(null, { status: 302, headers: { location: 'https://evil.example/search' } });
+        }
+        if (mode === '500') return new Response('boom', { status: 500 });
+        const idx = calls.length;
+        return new Response(
+          JSON.stringify({
+            web: {
+              results: [
+                {
+                  title: '  Example Weather  ',
+                  url: `https://example.com/weather-${idx}`,
+                  description: 'Sunny and mild today.',
+                  extra_snippets: ['High 22C.', 'Wind 10 km/h.'],
+                  page_age: '2 hours ago',
+                },
+                {
+                  title: 'Unsafe Localhost',
+                  url: 'http://localhost:8080/secret',
+                  description: 'should be filtered by sanitizeWebSources',
+                },
+              ],
+            },
+          }),
+          { status: 200, headers: { 'content-type': 'application/json' } },
+        );
+      },
+    });
+
+    const tool = searcher.createTool();
+    assert.equal(tool.definition.function.name, 'web_search');
+    assert.equal(tool.definition.function.parameters.additionalProperties, false);
+    const ctx = { signal: new AbortController().signal, callId: 'call-search-1' };
+    const callCount = () => calls.length;
+
+    // Happy path: direct GET to Brave Search (never private-api.briand.app).
+    const first = await tool.execute({ query: 'San Francisco weather', limit: 3 }, ctx);
+    assert.equal(callCount(), 1);
+    const parsedUrl = new URL(calls[0]!.url);
+    assert.equal(`${parsedUrl.origin}${parsedUrl.pathname}`, 'https://api.search.brave.com/res/v1/web/search');
+    assert.equal(calls[0]!.url.includes('private-api.briand.app'), false);
+    assert.equal(parsedUrl.searchParams.get('q'), 'San Francisco weather');
+    assert.equal(parsedUrl.searchParams.get('count'), '3');
+    assert.equal(parsedUrl.searchParams.get('safesearch'), 'moderate');
+    assert.equal(parsedUrl.searchParams.get('extra_snippets'), 'true');
+    assert.equal(calls[0]?.method, 'GET');
+    assert.equal(calls[0]?.redirect, 'manual');
+    assert.equal(calls[0]?.headers.get('x-subscription-token'), 'BSA_secret_brave_key_999');
+    assert.equal(calls[0]?.headers.get('accept'), 'application/json');
+    const firstResult = first.result as {
+      status: string;
+      provider: string;
+      sources: Array<{ id: string; url: string; title: string; excerpt: string }>;
+    };
+    assert.equal(firstResult.status, 'ok');
+    assert.equal(firstResult.provider, 'brave-search');
+    const sources = firstResult.sources;
+    assert.equal(sources.length, 1);
+    assert.equal(sources[0]?.title, 'Example Weather');
+    assert.equal(sources[0]?.url, 'https://example.com/weather-1');
+    assert.equal(sources[0]?.excerpt, 'Sunny and mild today.\nHigh 22C.\nWind 10 km/h.');
+    assert.deepEqual(first.usage, { promptTokens: 0, completionTokens: 0, totalTokens: 0 });
+
+    // Dedupe cache hit (NFKC + lowercase) does not spend another network call.
+    const cached = await tool.execute({ query: '  san francisco weather  ', limit: 3 }, ctx);
+    assert.equal(callCount(), 1);
+    assert.deepEqual((cached.result as { sources: unknown }).sources, sources);
+
+    // Deterministic DID/token scrubbing refuses before network call.
+    for (const badQuery of [
+      'lookup did:dht:abc123',
+      'check did:jwk:eyJ123',
+      'key sk-proj-abcdef',
+      'token bpt_123456',
+      'worker wkr_abcdef',
+      'tinfoil tf_abcdef',
+      'header Bearer xyz123',
+    ]) {
+      await assert.rejects(() => tool.execute({ query: badQuery }, ctx), InferenceToolError);
+    }
+    assert.equal(callCount(), 1);
+
+    // Synthetic private-note query goes ONLY to api.search.brave.com, never private-api.briand.app.
+    await tool.execute({ query: 'best task-list apps for sourdough notes' }, ctx);
+    assert.equal(callCount(), 2);
+    assert.ok(calls.every(c => c.url.startsWith('https://api.search.brave.com/res/v1/web/search')));
+    assert.ok(calls.every(c => !c.url.includes('private-api.briand.app')));
+
+    // Error handling: 503, 401, 302 redirect, 500, and missing API key never echo query or key.
+    mode = '503';
+    await assert.rejects(
+      () => tool.execute({ query: 'canary503query' }, ctx),
+      (err: unknown) =>
+        err instanceof InferenceToolError &&
+        err.message === 'Web search is not configured right now.' &&
+        !err.message.includes('canary503query') &&
+        !err.message.includes('BSA_'),
+    );
+    mode = '401';
+    await assert.rejects(
+      () => tool.execute({ query: 'canary401query' }, ctx),
+      (err: unknown) =>
+        err instanceof InferenceToolError &&
+        err.message === 'Web search is not configured right now.' &&
+        !err.message.includes('canary401query') &&
+        !err.message.includes('BSA_'),
+    );
+    mode = 'redirect';
+    await assert.rejects(
+      () => tool.execute({ query: 'canary302query' }, ctx),
+      (err: unknown) =>
+        err instanceof InferenceToolError && !err.message.includes('canary302query') && !err.message.includes('BSA_'),
+    );
+    mode = '500';
+    await assert.rejects(
+      () => tool.execute({ query: 'canary500query' }, ctx),
+      (err: unknown) =>
+        err instanceof InferenceToolError && !err.message.includes('canary500query') && !err.message.includes('BSA_'),
+    );
+    apiKey = undefined;
+    await assert.rejects(
+      () => searcher.createTool().execute({ query: 'canarynokey' }, ctx),
+      (err: unknown) => err instanceof InferenceToolError && !err.message.includes('canarynokey'),
+    );
+
+    // `MAX_SEARCHES` limit refuses the 11th distinct search without calling fetch.
+    apiKey = 'BSA_secret_brave_key_999';
+    mode = 'ok';
+    const countBeforeCap = callCount();
+    for (let i = countBeforeCap; i < MAX_SEARCHES; i += 1) {
+      await tool.execute({ query: `unique query number ${i}` }, ctx);
+    }
+    assert.equal(callCount(), MAX_SEARCHES);
+    await assert.rejects(() => tool.execute({ query: 'eleventh unique query' }, ctx), /limit/);
+    assert.equal(callCount(), MAX_SEARCHES);
+  });
+
+  it('forwards searchTools and safety into BackgroundWorkspace inside ConfidentialWorkerRuntime', async () => {
+    const workDir = await mkdtemp(join(tmpdir(), 'briand-search-wire-'));
+    const harness = makeFakeWsHarness();
+    const ownerDid = 'did:dht:searchwire0001';
+    const kUser = crypto.getRandomValues(new Uint8Array(32));
+    const keyId = await deriveUserKeyId(kUser);
+    let searchFactoryCalls = 0;
+    const safetyChecker = {
+      async check() {
+        return {
+          allowed: true,
+          categories: [],
+          usage: { promptTokens: 0, completionTokens: 0, totalTokens: 0 },
+          model: 'test-safety',
+          version: 'test',
+          durationMs: 1,
+        };
+      },
+    };
+    const searcher = new ConfidentialBraveWebSearch({
+      getApiKey: () => 'BSA_wire_test',
+      fetch: async () => new Response(JSON.stringify({ web: { results: [] } }), { status: 200 }),
+    });
+    const runtime = new ConfidentialWorkerRuntime({
+      sessionId: 'sess-search-wire',
+      instanceId: 'bw-searchwire',
+      zone: 'us-central1-a',
+      relayUrl: 'wss://private-api.briand.app/v1/sessions/sess-search-wire/worker',
+      workDir,
+      manifest: TEST_MANIFEST,
+      quoteProvider: new SoftwareFixtureQuoteProvider({ allowTestFixture: true }),
+      inference: makeMockInference(),
+      dwnBackend: makeMockDwn(),
+      safety: safetyChecker,
+      searchTools: () => {
+        searchFactoryCalls += 1;
+        return [searcher.createTool()];
+      },
+      webSocketCtor: harness.FakeWebSocket as unknown as new (
+        url: string,
+        opts?: string | string[] | { headers?: Record<string, string> },
+      ) => WebSocketLike,
+      nowMs: () => NOW_MS,
+      hardening: { env: {}, readMounts: () => `tmpfs ${workDir} tmpfs rw 0 0\n`, probeMetadata: async () => false },
+      poweroff: async () => {},
+    });
+    try {
+      await runtime.start();
+      harness.open();
+      await harness.waitForSent('worker_hello');
+      const dev = await performBrowserHandshake(harness, 'sess-search-wire', 'dv_wire_1', true);
+      const sealed = await sealWorkerCredentials(dev.binding, dev.binding.pkW, {
+        ownerDid,
+        grantGeneration: 1,
+        allowedProtocols: [BRIAND_PRIVATE_PROTOCOL_URI],
+        delegatedDwnSession: { delegatePortableDid: { uri: 'did:jwk:wire1' } },
+        userKey: { schemaVersion: 1, keyId, kUser: encodeBase64Url(kUser), createdAt: new Date(NOW_MS).toISOString() },
+      });
+      harness.deliver({
+        type: 'ciphertext_frame',
+        v: 1,
+        sessionId: 'sess-search-wire',
+        deviceId: 'dv_wire_1',
+        frame: await dev.channel.sealFrame('session.seal', { requestId: 'seal-wire-1', envelope: sealed }),
+      });
+      await harness.waitForSent('ciphertext_frame', 1);
+      const ws = runtime.getWorkspace() as unknown as {
+        safety?: unknown;
+        microapps?: unknown;
+        capture?: unknown;
+      };
+      assert.ok(ws, 'workspace should be initialized');
+      assert.equal(ws.safety, safetyChecker);
+      assert.equal(searchFactoryCalls, 0);
+    } finally {
+      await runtime.initiateShutdown('explicit_stop');
+      await rm(workDir, { recursive: true, force: true });
+    }
+  });
+
+  it('uses updated sleep timer defaults, sends worker-initiated pings until close, and retries manifest fetches', async () => {
+    assert.equal(OPEN_TAB_IDLE_MIN_MS, 5 * 60_000);
+    assert.equal(OPEN_TAB_IDLE_DEFAULT_MS, 15 * 60_000);
+    assert.equal(OPEN_TAB_IDLE_MAX_MS, 30 * 60_000);
+    assert.equal(TABS_CLOSED_DRAIN_MS, 3 * 60_000);
+
+    // Worker-initiated heartbeat ping starts on WS open and stops cleanly on close().
+    const harness = makeFakeWsHarness();
+    const client = new ConfidentialRelayClient({
+      relayUrl: 'wss://private-api.briand.app/v1/sessions/sess-ping-0001/worker',
+      sessionId: 'sess-ping-0001',
+      pingIntervalMs: 30,
+      webSocketCtor: harness.FakeWebSocket as unknown as new (url: string) => WebSocketLike,
+      onMessage: () => {},
+    });
+    client.connect();
+    harness.open();
+    const ping = await harness.waitForSent('ping', 1);
+    assert.equal(ping.v, 1);
+    assert.equal(typeof ping.ts, 'number');
+    client.close('test_done');
+    const countAtClose = harness.sent.filter(m => m.type === 'ping').length;
+    await new Promise(resolve => setTimeout(resolve, 90));
+    assert.equal(harness.sent.filter(m => m.type === 'ping').length, countAtClose);
+
+    // loadSignedReleaseManifest verifies Ed25519 signature against pinned keys and retries transient errors.
+    const keyPair = await crypto.subtle.generateKey({ name: 'Ed25519' }, true, ['sign', 'verify']);
+    const pubJwk = (await crypto.subtle.exportKey('jwk', keyPair.publicKey)) as {
+      kty: 'OKP';
+      crv: 'Ed25519';
+      x: string;
+    };
+    const pinnedKeys: PinnedManifestPublicKey[] = [{ keyId: 'test-manifest-key', publicKeyJwk: pubJwk }];
+    const signedManifest = await signReleaseManifest(TEST_MANIFEST.payload, keyPair.privateKey, 'test-manifest-key');
+    let attempts = 0;
+    const loaded = await loadSignedReleaseManifest({
+      manifestUrl: 'https://private.briand.app/.well-known/briand-release-manifest.json',
+      localPath: '/nonexistent/briand-release-manifest.json',
+      pinnedPublicKeys: pinnedKeys,
+      nowSeconds: NOW_SEC,
+      expectedChannel: 'private-dev',
+      retryDelayMs: 0,
+      fetchImpl: async () => {
+        attempts += 1;
+        if (attempts === 1) throw new TypeError('temporary DNS blip');
+        if (attempts === 2) return new Response('unavailable', { status: 503 });
+        return new Response(JSON.stringify(signedManifest), {
+          status: 200,
+          headers: { 'content-type': 'application/json' },
+        });
+      },
+    });
+    assert.equal(attempts, 3);
+    assert.equal(loaded.payload.releaseId, TEST_MANIFEST.payload.releaseId);
+
+    // Forged remote manifest is rejected and falls back to verified local dm-verity file.
+    const manifestDir = await mkdtemp(join(tmpdir(), 'briand-manifest-'));
+    try {
+      const localManifestPath = join(manifestDir, 'release-manifest.signed.json');
+      await writeFile(localManifestPath, JSON.stringify(signedManifest), 'utf8');
+      const forged = await loadSignedReleaseManifest({
+        manifestUrl: 'https://private.briand.app/.well-known/briand-release-manifest.json',
+        localPath: localManifestPath,
+        pinnedPublicKeys: pinnedKeys,
+        nowSeconds: NOW_SEC,
+        expectedChannel: 'private-dev',
+        retryDelayMs: 0,
+        fetchImpl: async () =>
+          new Response(JSON.stringify({ ...signedManifest, signature: 'AAAA' }), {
+            status: 200,
+            headers: { 'content-type': 'application/json' },
+          }),
+      });
+      assert.equal(forged.signature, signedManifest.signature);
+
+      await assert.rejects(
+        () =>
+          loadSignedReleaseManifest({
+            manifestUrl: 'https://private.briand.app/.well-known/briand-release-manifest.json',
+            localPath: '/nonexistent/briand-release-manifest.json',
+            pinnedPublicKeys: pinnedKeys,
+            nowSeconds: NOW_SEC,
+            expectedChannel: 'private-dev',
+            retryDelayMs: 0,
+            fetchImpl: async () =>
+              new Response(JSON.stringify({ ...signedManifest, signature: 'AAAA' }), {
+                status: 200,
+                headers: { 'content-type': 'application/json' },
+              }),
+          }),
+        { code: 'RELEASE_MANIFEST_UNAVAILABLE' },
+      );
+    } finally {
+      await rm(manifestDir, { recursive: true, force: true });
+    }
+  });
+
+  it('accepts same-owner verified session.seal, rejects cross-owner with 409 ALREADY_BOUND, and echoes requestId + modules on device_join', async () => {
+    const workDir = await mkdtemp(join(tmpdir(), 'briand-rebind-'));
+    const harness = makeFakeWsHarness();
+    const ownerDid = 'did:dht:rebindowner01';
+    const kUser = crypto.getRandomValues(new Uint8Array(32));
+    const keyId = await deriveUserKeyId(kUser);
+    let verifyCalls = 0;
+    let verifyResult: DwnRevocationCheckResult = { valid: true };
+    const runtime = new ConfidentialWorkerRuntime({
+      sessionId: 'sess-rebind-0001',
+      instanceId: 'bw-rebind0001',
+      zone: 'us-central1-a',
+      relayUrl: 'wss://private-api.briand.app/v1/sessions/sess-rebind-0001/worker',
+      workDir,
+      manifest: TEST_MANIFEST,
+      quoteProvider: new SoftwareFixtureQuoteProvider({ allowTestFixture: true }),
+      inference: makeMockInference(),
+      dwnBackend: makeMockDwn({
+        async verifyDeviceDelegate() {
+          verifyCalls += 1;
+          return verifyResult;
+        },
+      }),
+      getAuthorizedModules: () => [BRIAND_PRIVATE_PROTOCOL_URI],
+      webSocketCtor: harness.FakeWebSocket as unknown as new (
+        url: string,
+        opts?: string | string[] | { headers?: Record<string, string> },
+      ) => WebSocketLike,
+      nowMs: () => NOW_MS,
+      hardening: { env: {}, readMounts: () => `tmpfs ${workDir} tmpfs rw 0 0\n`, probeMetadata: async () => false },
+      poweroff: async () => {},
+    });
+
+    try {
+      await runtime.start();
+      harness.open();
+      await harness.waitForSent('worker_hello');
+
+      // Tab 1 binds worker.
+      const dev1 = await performBrowserHandshake(harness, 'sess-rebind-0001', 'dv_tab_1', true);
+      const sealed1 = await sealWorkerCredentials(dev1.binding, dev1.binding.pkW, {
+        ownerDid,
+        grantGeneration: 1,
+        allowedProtocols: [BRIAND_PRIVATE_PROTOCOL_URI],
+        delegatedDwnSession: { delegatePortableDid: { uri: 'did:jwk:tab1' } },
+        userKey: { schemaVersion: 1, keyId, kUser: encodeBase64Url(kUser), createdAt: new Date(NOW_MS).toISOString() },
+      });
+      harness.deliver({
+        type: 'ciphertext_frame',
+        v: 1,
+        sessionId: 'sess-rebind-0001',
+        deviceId: 'dv_tab_1',
+        frame: await dev1.channel.sealFrame('session.seal', { requestId: 'seal-1', envelope: sealed1 }),
+      });
+      await harness.waitForSent('ciphertext_frame', 1);
+      const ready1 = await dev1.channel.openFrame<{ requestId: string; ready: boolean }>(
+        (
+          harness.sent.filter(m => m.type === 'ciphertext_frame')[0] as Extract<
+            WorkerToRelayMessage,
+            { type: 'ciphertext_frame' }
+          >
+        ).frame,
+      );
+      assert.equal(ready1.type, 'session.ready');
+      assert.equal(ready1.payload.ready, true);
+
+      // Tab 2 same-owner verified `session.seal` succeeds with `session.ready`.
+      const dev2 = await performBrowserHandshake(harness, 'sess-rebind-0001', 'dv_tab_2', false);
+      const sealed2 = await sealWorkerCredentials(dev2.binding, dev2.binding.pkW, {
+        ownerDid,
+        grantGeneration: 1,
+        allowedProtocols: [BRIAND_PRIVATE_PROTOCOL_URI],
+        delegatedDwnSession: { delegatePortableDid: { uri: 'did:jwk:tab2' } },
+        userKey: { schemaVersion: 1, keyId, kUser: encodeBase64Url(kUser), createdAt: new Date(NOW_MS).toISOString() },
+      });
+      harness.deliver({
+        type: 'ciphertext_frame',
+        v: 1,
+        sessionId: 'sess-rebind-0001',
+        deviceId: 'dv_tab_2',
+        frame: await dev2.channel.sealFrame('session.seal', { requestId: 'seal-2', envelope: sealed2 }),
+      });
+      await harness.waitForSent('ciphertext_frame', 2);
+      const ready2 = await dev2.channel.openFrame<{ requestId: string; ready: boolean; modules: string[] }>(
+        (
+          harness.sent.filter(m => m.type === 'ciphertext_frame')[1] as Extract<
+            WorkerToRelayMessage,
+            { type: 'ciphertext_frame' }
+          >
+        ).frame,
+      );
+      assert.equal(ready2.type, 'session.ready');
+      assert.equal(ready2.payload.requestId, 'seal-2');
+      assert.deepEqual(ready2.payload.modules, [BRIAND_PRIVATE_PROTOCOL_URI]);
+      assert.equal(verifyCalls, 2);
+
+      // Tab 3 cross-owner `session.seal` strictly rejects with 409 ALREADY_BOUND.
+      const dev3 = await performBrowserHandshake(harness, 'sess-rebind-0001', 'dv_tab_3', false);
+      const otherKey = crypto.getRandomValues(new Uint8Array(32));
+      const sealed3 = await sealWorkerCredentials(dev3.binding, dev3.binding.pkW, {
+        ownerDid: 'did:dht:otherowner99',
+        grantGeneration: 1,
+        allowedProtocols: [BRIAND_PRIVATE_PROTOCOL_URI],
+        delegatedDwnSession: { delegatePortableDid: { uri: 'did:jwk:other' } },
+        userKey: {
+          schemaVersion: 1,
+          keyId: await deriveUserKeyId(otherKey),
+          kUser: encodeBase64Url(otherKey),
+          createdAt: new Date(NOW_MS).toISOString(),
+        },
+      });
+      harness.deliver({
+        type: 'ciphertext_frame',
+        v: 1,
+        sessionId: 'sess-rebind-0001',
+        deviceId: 'dv_tab_3',
+        frame: await dev3.channel.sealFrame('session.seal', { requestId: 'seal-3', envelope: sealed3 }),
+      });
+      await harness.waitForSent('ciphertext_frame', 3);
+      const rej3 = await dev3.channel.openFrame<{ status: number; body: { code: string } }>(
+        (
+          harness.sent.filter(m => m.type === 'ciphertext_frame')[2] as Extract<
+            WorkerToRelayMessage,
+            { type: 'ciphertext_frame' }
+          >
+        ).frame,
+      );
+      assert.equal(rej3.type, 'rpc.response');
+      assert.equal(rej3.payload.status, 409);
+      assert.equal(rej3.payload.body.code, 'ALREADY_BOUND');
+
+      // Tab 4 same-owner revoked delegate `session.seal` rejects with 403 (worker stays alive!).
+      verifyResult = { valid: false, reason: 'revoked' };
+      const dev4 = await performBrowserHandshake(harness, 'sess-rebind-0001', 'dv_tab_4', false);
+      const sealed4 = await sealWorkerCredentials(dev4.binding, dev4.binding.pkW, {
+        ownerDid,
+        grantGeneration: 1,
+        allowedProtocols: [BRIAND_PRIVATE_PROTOCOL_URI],
+        delegatedDwnSession: { delegatePortableDid: { uri: 'did:jwk:revoked' } },
+        userKey: { schemaVersion: 1, keyId, kUser: encodeBase64Url(kUser), createdAt: new Date(NOW_MS).toISOString() },
+      });
+      harness.deliver({
+        type: 'ciphertext_frame',
+        v: 1,
+        sessionId: 'sess-rebind-0001',
+        deviceId: 'dv_tab_4',
+        frame: await dev4.channel.sealFrame('session.seal', { requestId: 'seal-4', envelope: sealed4 }),
+      });
+      await harness.waitForSent('ciphertext_frame', 4);
+      const rej4 = await dev4.channel.openFrame<{ status: number; body: { code: string } }>(
+        (
+          harness.sent.filter(m => m.type === 'ciphertext_frame')[3] as Extract<
+            WorkerToRelayMessage,
+            { type: 'ciphertext_frame' }
+          >
+        ).frame,
+      );
+      assert.equal(rej4.type, 'rpc.response');
+      assert.equal(rej4.payload.status, 403);
+      assert.equal(rej4.payload.body.code, 'DEVICE_REVOKED');
+      assert.equal(runtime.isShuttingDown(), false);
+
+      // Tab 5 `device_join` echoes `requestId` and returns `modules` (accepted + rejected).
+      verifyResult = { valid: true };
+      const dev5 = await performBrowserHandshake(harness, 'sess-rebind-0001', 'dv_tab_5', false);
+      harness.deliver({
+        type: 'ciphertext_frame',
+        v: 1,
+        sessionId: 'sess-rebind-0001',
+        deviceId: 'dv_tab_5',
+        frame: await dev5.channel.sealFrame('device_join', {
+          deviceId: 'dv_tab_5',
+          ownerDid,
+          delegateDid: 'did:jwk:tab5',
+          delegatedDwnSession: { delegatePortableDid: { uri: 'did:jwk:tab5' } },
+          allowedProtocols: [BRIAND_PRIVATE_PROTOCOL_URI],
+          peerTimeSeconds: NOW_SEC,
+          keyId,
+          kUserProof: await computeDeviceJoinKUserProof(kUser, {
+            sessionId: 'sess-rebind-0001',
+            deviceId: 'dv_tab_5',
+            challengeB: dev5.binding.challengeB,
+            pkB: dev5.binding.pkB,
+            pkW: dev5.binding.pkW,
+            delegateDid: 'did:jwk:tab5',
+          }),
+          requestId: 'join-req-5',
+        }),
+      });
+      await harness.waitForSent('ciphertext_frame', 5);
+      const join5 = await dev5.channel.openFrame<{ ok: boolean; requestId: string; modules: string[] }>(
+        (
+          harness.sent.filter(m => m.type === 'ciphertext_frame')[4] as Extract<
+            WorkerToRelayMessage,
+            { type: 'ciphertext_frame' }
+          >
+        ).frame,
+      );
+      assert.equal(join5.type, 'join_accepted');
+      assert.equal(join5.payload.ok, true);
+      assert.equal(join5.payload.requestId, 'join-req-5');
+      assert.deepEqual(join5.payload.modules, [BRIAND_PRIVATE_PROTOCOL_URI]);
+
+      const dev6 = await performBrowserHandshake(harness, 'sess-rebind-0001', 'dv_tab_6', false);
+      harness.deliver({
+        type: 'ciphertext_frame',
+        v: 1,
+        sessionId: 'sess-rebind-0001',
+        deviceId: 'dv_tab_6',
+        frame: await dev6.channel.sealFrame('device_join', {
+          deviceId: 'dv_tab_6',
+          ownerDid: 'did:dht:wrongowner',
+          delegateDid: 'did:jwk:tab6',
+          delegatedDwnSession: { delegatePortableDid: { uri: 'did:jwk:tab6' } },
+          allowedProtocols: [BRIAND_PRIVATE_PROTOCOL_URI],
+          peerTimeSeconds: NOW_SEC,
+          keyId,
+          kUserProof: '',
+          requestId: 'join-req-6',
+        }),
+      });
+      await harness.waitForSent('ciphertext_frame', 6);
+      const join6 = await dev6.channel.openFrame<{ code: string; requestId: string }>(
+        (
+          harness.sent.filter(m => m.type === 'ciphertext_frame')[5] as Extract<
+            WorkerToRelayMessage,
+            { type: 'ciphertext_frame' }
+          >
+        ).frame,
+      );
+      assert.equal(join6.type, 'join_rejected');
+      assert.equal(join6.payload.code, 'WRONG_OWNER');
+      assert.equal(join6.payload.requestId, 'join-req-6');
+    } finally {
+      await runtime.initiateShutdown('explicit_stop');
+      await rm(workDir, { recursive: true, force: true });
+    }
+  });
+
+  it('enforces unified auth (bad kUserProof, delegate mismatch, missing private scope, first-bind revoke) and session.refresh_grants', async () => {
+    const TASKS_URI = 'https://briand.app/modules/tasks/v1';
+    const workDir = await mkdtemp(join(tmpdir(), 'briand-auth-unify-'));
+    const ownerDid = 'did:dht:unifyowner01';
+    const kUser = crypto.getRandomValues(new Uint8Array(32));
+    const keyId = await deriveUserKeyId(kUser);
+
+    // 1. Revoked delegate on FIRST bind MUST fail before emitting `session.ready`.
+    const hFail = makeFakeWsHarness();
+    let shutReason: ShutdownReason | undefined;
+    const rFail = new ConfidentialWorkerRuntime({
+      sessionId: 'sess-unify-fail1',
+      relayUrl: 'wss://private-api.briand.app/v1/sessions/sess-unify-fail1/worker',
+      workDir: `${workDir}-fail`,
+      manifest: TEST_MANIFEST,
+      quoteProvider: new SoftwareFixtureQuoteProvider({ allowTestFixture: true }),
+      inference: makeMockInference(),
+      dwnBackend: makeMockDwn({
+        async verifyDeviceDelegate() {
+          return { valid: false, reason: 'revoked' };
+        },
+      }),
+      webSocketCtor: hFail.FakeWebSocket as unknown as new (url: string) => WebSocketLike,
+      nowMs: () => NOW_MS,
+      hardening: {
+        env: {},
+        readMounts: () => `tmpfs ${workDir}-fail tmpfs rw 0 0\n`,
+        probeMetadata: async () => false,
+      },
+      poweroff: async r => {
+        shutReason = r;
+      },
+    });
+    await rFail.start();
+    hFail.open();
+    await hFail.waitForSent('worker_hello');
+    const df = await performBrowserHandshake(hFail, 'sess-unify-fail1', 'dv_f1', true);
+    const sealedFail = await sealWorkerCredentials(df.binding, df.binding.pkW, {
+      ownerDid,
+      grantGeneration: 1,
+      allowedProtocols: [BRIAND_PRIVATE_PROTOCOL_URI],
+      delegatedDwnSession: { delegatePortableDid: { uri: 'did:jwk:revoked1' } },
+      userKey: { schemaVersion: 1, keyId, kUser: encodeBase64Url(kUser), createdAt: new Date(NOW_MS).toISOString() },
+    });
+    hFail.deliver({
+      type: 'ciphertext_frame',
+      v: 1,
+      sessionId: 'sess-unify-fail1',
+      deviceId: 'dv_f1',
+      frame: await df.channel.sealFrame('session.seal', { requestId: 'seal-fail', envelope: sealedFail }),
+    });
+    await hFail.waitForSent('ciphertext_frame', 1);
+    const failResp = await df.channel.openFrame<{ status: number; body: { code: string } }>(
+      (
+        hFail.sent.filter(m => m.type === 'ciphertext_frame')[0] as Extract<
+          WorkerToRelayMessage,
+          { type: 'ciphertext_frame' }
+        >
+      ).frame,
+    );
+    assert.equal(failResp.type, 'rpc.response');
+    assert.equal(failResp.payload.status, 403);
+    assert.equal(failResp.payload.body.code, 'DEVICE_REVOKED');
+    assert.equal(rFail.getOwnerDid(), undefined);
+    assert.equal(shutReason, 'fatal_security_error');
+    await rm(`${workDir}-fail`, { recursive: true, force: true });
+
+    // 2. Unified auth + inline-save `session.refresh_grants` on SAME worker.
+    const harness = makeFakeWsHarness();
+    let refreshedCount = 0;
+    const runtime = new ConfidentialWorkerRuntime({
+      sessionId: 'sess-unify-0001',
+      relayUrl: 'wss://private-api.briand.app/v1/sessions/sess-unify-0001/worker',
+      workDir,
+      manifest: TEST_MANIFEST,
+      quoteProvider: new SoftwareFixtureQuoteProvider({ allowTestFixture: true }),
+      inference: makeMockInference(),
+      dwnBackend: makeMockDwn({
+        async verifyDeviceDelegate(proof) {
+          return { valid: true, modules: proof.allowedProtocols };
+        },
+        async refreshSession(creds) {
+          refreshedCount += 1;
+          return { modules: creds.allowedProtocols };
+        },
+      }),
+      webSocketCtor: harness.FakeWebSocket as unknown as new (url: string) => WebSocketLike,
+      nowMs: () => NOW_MS,
+      hardening: { env: {}, readMounts: () => `tmpfs ${workDir} tmpfs rw 0 0\n`, probeMetadata: async () => false },
+      poweroff: async () => {},
+    });
+
+    try {
+      await runtime.start();
+      harness.open();
+      await harness.waitForSent('worker_hello');
+      const d1 = await performBrowserHandshake(harness, 'sess-unify-0001', 'dv_u1', true);
+      const s1 = await sealWorkerCredentials(d1.binding, d1.binding.pkW, {
+        ownerDid,
+        grantGeneration: 1,
+        allowedProtocols: [BRIAND_PRIVATE_PROTOCOL_URI],
+        delegatedDwnSession: { delegatePortableDid: { uri: 'did:jwk:u1' } },
+        userKey: { schemaVersion: 1, keyId, kUser: encodeBase64Url(kUser), createdAt: new Date(NOW_MS).toISOString() },
+      });
+      harness.deliver({
+        type: 'ciphertext_frame',
+        v: 1,
+        sessionId: 'sess-unify-0001',
+        deviceId: 'dv_u1',
+        frame: await d1.channel.sealFrame('session.seal', { requestId: 'seal-u1', envelope: s1 }),
+      });
+      await harness.waitForSent('ciphertext_frame', 1);
+      await d1.channel.openFrame(
+        (
+          harness.sent.filter(m => m.type === 'ciphertext_frame')[0] as Extract<
+            WorkerToRelayMessage,
+            { type: 'ciphertext_frame' }
+          >
+        ).frame,
+      );
+
+      // Enqueue a job before refresh — prove SAME worker instance stays alive.
+      const ws = runtime.getWorkspace()!;
+      const jobBefore = ws.submit(
+        ownerDid,
+        'assistant.turn',
+        { text: 'Pending review', conversationKey: 'conv_inline_00001' },
+        'req-inline-1',
+      );
+      const sentBefore = harness.sent.filter(m => m.type === 'ciphertext_frame').length;
+
+      // Refresh grants in place adding TASKS_URI.
+      const sRefresh = await sealWorkerCredentials(d1.binding, d1.binding.pkW, {
+        ownerDid,
+        grantGeneration: 2,
+        allowedProtocols: [BRIAND_PRIVATE_PROTOCOL_URI, TASKS_URI],
+        delegatedDwnSession: { delegatePortableDid: { uri: 'did:jwk:u1-refresh' } },
+        userKey: { schemaVersion: 1, keyId, kUser: encodeBase64Url(kUser), createdAt: new Date(NOW_MS).toISOString() },
+      });
+      harness.deliver({
+        type: 'ciphertext_frame',
+        v: 1,
+        sessionId: 'sess-unify-0001',
+        deviceId: 'dv_u1',
+        frame: await d1.channel.sealFrame('session.refresh_grants', { requestId: 'ref-1', envelope: sRefresh }),
+      });
+      type ReadyRefreshFrame = { type: string; payload: { requestId: string; modules: string[] } };
+      let readyRefresh: ReadyRefreshFrame | undefined;
+      for (let idx = sentBefore + 1; !readyRefresh && idx <= sentBefore + 10; idx += 1) {
+        await harness.waitForSent('ciphertext_frame', idx);
+        const opened = await d1.channel.openFrame(
+          (
+            harness.sent.filter(m => m.type === 'ciphertext_frame')[idx - 1] as Extract<
+              WorkerToRelayMessage,
+              { type: 'ciphertext_frame' }
+            >
+          ).frame,
+        );
+        if (opened.type === 'session.ready') {
+          readyRefresh = opened as ReadyRefreshFrame;
+        }
+      }
+      assert.ok(readyRefresh);
+      assert.equal(readyRefresh.payload.requestId, 'ref-1');
+      assert.deepEqual(readyRefresh.payload.modules, [BRIAND_PRIVATE_PROTOCOL_URI, TASKS_URI]);
+      assert.equal(refreshedCount, 1);
+      assert.equal(runtime.getWorkspace(), ws);
+      assert.equal(ws.coordinator.jobs.get(ownerDid, jobBefore.id).id, jobBefore.id);
+
+      // Missing private scope rejected on reseal.
+      const dNoPriv = await performBrowserHandshake(harness, 'sess-unify-0001', 'dv_nopriv', false);
+      const countNoPriv = harness.sent.filter(m => m.type === 'ciphertext_frame').length;
+      const sNoPriv = await sealWorkerCredentials(dNoPriv.binding, dNoPriv.binding.pkW, {
+        ownerDid,
+        grantGeneration: 3,
+        allowedProtocols: [TASKS_URI],
+        delegatedDwnSession: { delegatePortableDid: { uri: 'did:jwk:nopriv' } },
+        userKey: { schemaVersion: 1, keyId, kUser: encodeBase64Url(kUser), createdAt: new Date(NOW_MS).toISOString() },
+      });
+      harness.deliver({
+        type: 'ciphertext_frame',
+        v: 1,
+        sessionId: 'sess-unify-0001',
+        deviceId: 'dv_nopriv',
+        frame: await dNoPriv.channel.sealFrame('session.seal', { requestId: 'seal-nopriv', envelope: sNoPriv }),
+      });
+      await harness.waitForSent('ciphertext_frame', countNoPriv + 1);
+      const noPrivResp = await dNoPriv.channel.openFrame<{ status: number; body: { code: string } }>(
+        (
+          harness.sent.filter(m => m.type === 'ciphertext_frame')[countNoPriv] as Extract<
+            WorkerToRelayMessage,
+            { type: 'ciphertext_frame' }
+          >
+        ).frame,
+      );
+      assert.equal(noPrivResp.payload.body.code, 'PRIVATE_VAULT_SCOPE_REQUIRED');
+
+      // Delegate mismatch rejected on `device_join`.
+      const dMis = await performBrowserHandshake(harness, 'sess-unify-0001', 'dv_mis', false);
+      const countMis = harness.sent.filter(m => m.type === 'ciphertext_frame').length;
+      harness.deliver({
+        type: 'ciphertext_frame',
+        v: 1,
+        sessionId: 'sess-unify-0001',
+        deviceId: 'dv_mis',
+        frame: await dMis.channel.sealFrame('device_join', {
+          deviceId: 'dv_mis',
+          ownerDid,
+          delegateDid: 'did:jwk:claimed',
+          delegatedDwnSession: { delegatePortableDid: { uri: 'did:jwk:actual' } },
+          allowedProtocols: [BRIAND_PRIVATE_PROTOCOL_URI],
+          peerTimeSeconds: NOW_SEC,
+          keyId,
+          kUserProof: await computeDeviceJoinKUserProof(kUser, {
+            sessionId: 'sess-unify-0001',
+            deviceId: 'dv_mis',
+            challengeB: dMis.binding.challengeB,
+            pkB: dMis.binding.pkB,
+            pkW: dMis.binding.pkW,
+            delegateDid: 'did:jwk:actual',
+          }),
+        }),
+      });
+      await harness.waitForSent('ciphertext_frame', countMis + 1);
+      const misResp = await dMis.channel.openFrame<{ code: string }>(
+        (
+          harness.sent.filter(m => m.type === 'ciphertext_frame')[countMis] as Extract<
+            WorkerToRelayMessage,
+            { type: 'ciphertext_frame' }
+          >
+        ).frame,
+      );
+      assert.equal(misResp.payload.code, 'DELEGATE_MISMATCH');
+
+      // Wrong `kUserProof` rejected on `device_join`.
+      const dBadProof = await performBrowserHandshake(harness, 'sess-unify-0001', 'dv_badproof', false);
+      const countBadProof = harness.sent.filter(m => m.type === 'ciphertext_frame').length;
+      harness.deliver({
+        type: 'ciphertext_frame',
+        v: 1,
+        sessionId: 'sess-unify-0001',
+        deviceId: 'dv_badproof',
+        frame: await dBadProof.channel.sealFrame('device_join', {
+          deviceId: 'dv_badproof',
+          ownerDid,
+          delegateDid: 'did:jwk:bp',
+          delegatedDwnSession: { delegatePortableDid: { uri: 'did:jwk:bp' } },
+          allowedProtocols: [BRIAND_PRIVATE_PROTOCOL_URI],
+          peerTimeSeconds: NOW_SEC,
+          keyId,
+          kUserProof: encodeBase64Url(crypto.getRandomValues(new Uint8Array(32))),
+        }),
+      });
+      await harness.waitForSent('ciphertext_frame', countBadProof + 1);
+      const badProofResp = await dBadProof.channel.openFrame<{ code: string }>(
+        (
+          harness.sent.filter(m => m.type === 'ciphertext_frame')[countBadProof] as Extract<
+            WorkerToRelayMessage,
+            { type: 'ciphertext_frame' }
+          >
+        ).frame,
+      );
+      assert.equal(badProofResp.payload.code, 'INVALID_JOIN_PROOF');
+    } finally {
+      await runtime.initiateShutdown('explicit_stop');
+      await rm(workDir, { recursive: true, force: true });
+    }
+  });
+
+  it('fails closed when checkpoint persistence fails, populates real digest/targetDataCid, and cancels forgotten jobs', async () => {
+    const ownerDid = 'did:dht:cpforget0001';
+    const workDir = await mkdtemp(join(tmpdir(), 'briand-cpforget-'));
+    const harness = makeFakeWsHarness();
+    const kUser = crypto.getRandomValues(new Uint8Array(32));
+    const keyId = await deriveUserKeyId(kUser);
+    let dwnMutations = 0;
+    let putOk = false;
+    const savedCheckpoints: CheckpointOutboxState[] = [];
+    const forgottenCalls: Array<{ records: readonly string[]; jobs: readonly string[] }> = [];
+    const queueClient: ConfidentialQueueClient = {
+      async putCheckpoint() {
+        return { ok: putOk };
+      },
+      async confirmCheckpoint() {
+        return { ok: true };
+      },
+      async putResult() {
+        return { ok: true };
+      },
+      async putError() {
+        return { ok: true };
+      },
+      async postEvent() {
+        return { ok: true };
+      },
+    };
+    const audits: AuditEvent[] = [];
+
+    const runtime = new ConfidentialWorkerRuntime({
+      sessionId: 'sess-cpforget-01',
+      relayUrl: 'wss://private-api.briand.app/v1/sessions/sess-cpforget-01/worker',
+      workDir,
+      manifest: TEST_MANIFEST,
+      quoteProvider: new SoftwareFixtureQuoteProvider({ allowTestFixture: true }),
+      inference: makeMockInference(),
+      queueClient,
+      dwnBackend: makeMockDwn({
+        forget(recordIds, jobIds) {
+          forgottenCalls.push({ records: recordIds, jobs: jobIds });
+        },
+      }),
+      webSocketCtor: harness.FakeWebSocket as unknown as new (url: string) => WebSocketLike,
+      nowMs: () => NOW_MS,
+      hardening: { env: {}, readMounts: () => `tmpfs ${workDir} tmpfs rw 0 0\n`, probeMetadata: async () => false },
+      onAudit: e => audits.push(e),
+      poweroff: async () => {},
+    });
+
+    const coord = new ConfidentialWorkerCoordinator({
+      ownerDid,
+      pollMs: 500,
+      executeDwn: async () => {
+        dwnMutations += 1;
+        return { committed: true, recordId: 'rec-1', dataCid: 'bafy1' };
+      },
+      onBeforeDwnWrite: async cp => {
+        savedCheckpoints.push(cp);
+        await runtime.persistEncryptedCheckpoint(cp);
+      },
+      onForgetSources: (records, jobs) => {
+        forgottenCalls.push({ records, jobs });
+      },
+    });
+
+    try {
+      await runtime.start();
+      harness.open();
+      await harness.waitForSent('worker_hello');
+      const dev = await performBrowserHandshake(harness, 'sess-cpforget-01', 'dv_cp1', true);
+      const sealed = await sealWorkerCredentials(dev.binding, dev.binding.pkW, {
+        ownerDid,
+        grantGeneration: 1,
+        allowedProtocols: [BRIAND_PRIVATE_PROTOCOL_URI],
+        delegatedDwnSession: { delegatePortableDid: { uri: 'did:jwk:cp1' } },
+        userKey: { schemaVersion: 1, keyId, kUser: encodeBase64Url(kUser), createdAt: new Date(NOW_MS).toISOString() },
+      });
+      harness.deliver({
+        type: 'ciphertext_frame',
+        v: 1,
+        sessionId: 'sess-cpforget-01',
+        deviceId: 'dv_cp1',
+        frame: await dev.channel.sealFrame('session.seal', { requestId: 'seal-cp', envelope: sealed }),
+      });
+      await harness.waitForSent('ciphertext_frame', 1);
+
+      // Failed checkpoint persistence MUST abort DWN write and NOT audit checkpoint_saved.
+      await assert.rejects(
+        () =>
+          coord.executeBackgroundData(ownerDid, {
+            operation: 'commit',
+            module: BRIAND_PRIVATE_PROTOCOL_URI,
+            path: 'memory',
+            operationId: 'op-fail-1',
+            data: { text: 'should not write' },
+            sourceJobId: 'job-cp-1',
+          }),
+        /CHECKPOINT_PERSIST_FAILED|checkpoint/i,
+      );
+      assert.equal(dwnMutations, 0);
+      assert.equal(
+        audits.some(a => a.event === 'checkpoint_saved'),
+        false,
+      );
+
+      // Succeeded checkpoint persistence computes real SHA-256 digest & DAG-PB targetDataCid.
+      putOk = true;
+      await coord.executeBackgroundData(ownerDid, {
+        operation: 'commit',
+        module: BRIAND_PRIVATE_PROTOCOL_URI,
+        path: 'memory',
+        operationId: 'op-ok-1',
+        data: { text: 'confirmed write' },
+        sourceJobId: 'job-cp-2',
+      });
+      assert.equal(dwnMutations, 1);
+      const lastCp = savedCheckpoints[savedCheckpoints.length - 1]!;
+      assert.match(lastCp.digest, /^[0-9a-f]{64}$/);
+      assert.match(lastCp.targetDataCid, /^baf[a-z2-7]+$/);
+      assert.equal(lastCp.jobId, 'job-cp-2');
+
+      // Real purgeOwner cancels active job and invokes onForgetSources; waiting_review excluded from hasActiveJobs().
+      const job = coord.jobs.enqueue({
+        ownerDid,
+        kind: 'assistant.turn',
+        title: 'Forgettable',
+        input: { conversationId: 'conv-forget-9', text: 'secret' },
+        idempotencyKey: 'req-forget-9',
+      });
+      assert.equal(coord.hasActiveJobs(), true);
+      const lease = coord.jobs.claim(30_000)!;
+      coord.jobs.wait(lease, 'waiting_review', { code: 'NEED_REVIEW', message: 'Check' });
+      assert.equal(coord.hasActiveJobs(), false);
+
+      const purged = await coord.purgeOwner(ownerDid, { recordIds: [], conversationIds: ['conv-forget-9'] });
+      assert.equal(purged.ok, true);
+      assert.equal(purged.forgottenCount, 1);
+      assert.deepEqual(purged.forgottenJobIds, [job.id]);
+      assert.equal(coord.jobs.get(ownerDid, job.id).status, 'cancelled');
+      assert.equal(forgottenCalls.length, 1);
+      assert.throws(
+        () =>
+          coord.jobs.enqueue({
+            ownerDid,
+            kind: 'assistant.turn',
+            title: 'Late retry',
+            input: { conversationId: 'conv-forget-9', text: 'retry' },
+            idempotencyKey: 'req-forget-retry',
+          }),
+        /forgotten/i,
+      );
+    } finally {
+      await coord.close();
+      await runtime.initiateShutdown('explicit_stop');
+      await rm(workDir, { recursive: true, force: true });
+    }
+  });
+
+  it('chunks large encrypted RPC requests/responses, bounds oversized job events, and drains after last tab closes', async () => {
+    const workDir = await mkdtemp(join(tmpdir(), 'briand-chunk-drain-'));
+    const harness = makeFakeWsHarness();
+    const ownerDid = 'did:dht:chunkowner01';
+    const kUser = crypto.getRandomValues(new Uint8Array(32));
+    const keyId = await deriveUserKeyId(kUser);
+    let poweroffReason: ShutdownReason | undefined;
+
+    const runtime = new ConfidentialWorkerRuntime({
+      sessionId: 'sess-chunk-0001',
+      relayUrl: 'wss://private-api.briand.app/v1/sessions/sess-chunk-0001/worker',
+      workDir,
+      manifest: TEST_MANIFEST,
+      quoteProvider: new SoftwareFixtureQuoteProvider({ allowTestFixture: true }),
+      inference: makeMockInference(),
+      dwnBackend: makeMockDwn(),
+      tabsClosedDrainMs: 60,
+      onEncryptedRpc: async req => {
+        const body = req.body as { payload: string };
+        return {
+          requestId: req.requestId,
+          status: 200,
+          body: { echoLen: body.payload.length, big: 'R'.repeat(600 * 1024) },
+        };
+      },
+      webSocketCtor: harness.FakeWebSocket as unknown as new (url: string) => WebSocketLike,
+      nowMs: () => NOW_MS,
+      hardening: { env: {}, readMounts: () => `tmpfs ${workDir} tmpfs rw 0 0\n`, probeMetadata: async () => false },
+      poweroff: async r => {
+        poweroffReason = r;
+      },
+    });
+
+    try {
+      await runtime.start();
+      harness.open();
+      await harness.waitForSent('worker_hello');
+      const dev = await performBrowserHandshake(harness, 'sess-chunk-0001', 'dv_ch1', true);
+      const sealed = await sealWorkerCredentials(dev.binding, dev.binding.pkW, {
+        ownerDid,
+        grantGeneration: 1,
+        allowedProtocols: [BRIAND_PRIVATE_PROTOCOL_URI],
+        delegatedDwnSession: { delegatePortableDid: { uri: 'did:jwk:ch1' } },
+        userKey: { schemaVersion: 1, keyId, kUser: encodeBase64Url(kUser), createdAt: new Date(NOW_MS).toISOString() },
+      });
+      harness.deliver({
+        type: 'ciphertext_frame',
+        v: 1,
+        sessionId: 'sess-chunk-0001',
+        deviceId: 'dv_ch1',
+        frame: await dev.channel.sealFrame('session.seal', { requestId: 'seal-ch', envelope: sealed }),
+      });
+      await harness.waitForSent('ciphertext_frame', 1);
+      await dev.channel.openFrame(
+        (
+          harness.sent.filter(m => m.type === 'ciphertext_frame')[0] as Extract<
+            WorkerToRelayMessage,
+            { type: 'ciphertext_frame' }
+          >
+        ).frame,
+      );
+
+      // 250 KiB chunked request -> 600 KiB chunked response.
+      const largeReqJson = JSON.stringify({
+        requestId: 'rpc-big-1',
+        method: 'POST',
+        path: '/api/background/echo',
+        body: { payload: 'Q'.repeat(250 * 1024) },
+      });
+      const reqMid = Math.ceil(largeReqJson.length / 2);
+      const sentBefore = harness.sent.filter(m => m.type === 'ciphertext_frame').length;
+      harness.deliver({
+        type: 'ciphertext_frame',
+        v: 1,
+        sessionId: 'sess-chunk-0001',
+        deviceId: 'dv_ch1',
+        frame: await dev.channel.sealFrame('rpc.request.chunk', {
+          requestId: 'rpc-big-1',
+          chunkIndex: 0,
+          totalChunks: 2,
+          data: largeReqJson.slice(0, reqMid),
+        }),
+      });
+      harness.deliver({
+        type: 'ciphertext_frame',
+        v: 1,
+        sessionId: 'sess-chunk-0001',
+        deviceId: 'dv_ch1',
+        frame: await dev.channel.sealFrame('rpc.request.chunk', {
+          requestId: 'rpc-big-1',
+          chunkIndex: 1,
+          totalChunks: 2,
+          data: largeReqJson.slice(reqMid),
+        }),
+      });
+      const respChunks: string[] = [];
+      let totalRespChunks = 0;
+      for (let i = sentBefore + 1; respChunks.length === 0 || respChunks.length < totalRespChunks; i += 1) {
+        await harness.waitForSent('ciphertext_frame', i);
+        const opened = await dev.channel.openFrame<{
+          requestId: string;
+          chunkIndex: number;
+          totalChunks: number;
+          data: string;
+        }>(
+          (
+            harness.sent.filter(m => m.type === 'ciphertext_frame')[i - 1] as Extract<
+              WorkerToRelayMessage,
+              { type: 'ciphertext_frame' }
+            >
+          ).frame,
+        );
+        assert.equal(opened.type, 'rpc.response.chunk');
+        assert.ok(Buffer.byteLength(opened.payload.data, 'utf8') <= RPC_CHUNK_PLAINTEXT_BYTES);
+        totalRespChunks = opened.payload.totalChunks;
+        respChunks[opened.payload.chunkIndex] = opened.payload.data;
+      }
+      assert.ok(totalRespChunks >= 3);
+      const reassembled = JSON.parse(respChunks.join('')) as {
+        status: number;
+        body: { echoLen: number; big: string };
+      };
+      assert.equal(reassembled.status, 200);
+      assert.equal(reassembled.body.echoLen, 250 * 1024);
+      assert.equal(reassembled.body.big.length, 600 * 1024);
+
+      // Oversized job (> 128 KiB result) emits bounded truncated summary event.
+      const ws = runtime.getWorkspace()!;
+      const bigJob = ws.coordinator.jobs.enqueue({
+        ownerDid,
+        kind: 'assistant.turn',
+        title: 'Big job',
+        input: { text: 'Big output test', conversationKey: 'conv_big_event_001' },
+        idempotencyKey: 'req-big-evt',
+      });
+      const lease = ws.coordinator.jobs.claim(30_000)!;
+      const bigSentBefore = harness.sent.filter(m => m.type === 'ciphertext_frame').length;
+      ws.coordinator.jobs.wait(
+        lease,
+        'waiting_review',
+        { code: 'REVIEW', message: 'Check' },
+        { big: 'X'.repeat(MAX_EVENT_SUMMARY_BYTES + 20_000) },
+      );
+      type TruncatedEventFrame = {
+        type: 'event';
+        payload: { topic: string; jobId: string; status: string; stage: string; truncated: boolean };
+      };
+      let evtOpened: TruncatedEventFrame | undefined;
+      for (let i = bigSentBefore + 1; !evtOpened && i <= bigSentBefore + 5; i += 1) {
+        await harness.waitForSent('ciphertext_frame', i);
+        const opened = await dev.channel.openFrame(
+          (
+            harness.sent.filter(m => m.type === 'ciphertext_frame')[i - 1] as Extract<
+              WorkerToRelayMessage,
+              { type: 'ciphertext_frame' }
+            >
+          ).frame,
+        );
+        if (opened.type === 'event' && (opened.payload as { truncated?: boolean }).truncated) {
+          evtOpened = opened as TruncatedEventFrame;
+        }
+      }
+      assert.ok(evtOpened, 'expected truncated jobs event');
+      assert.equal(evtOpened.payload.topic, 'jobs');
+      assert.equal(evtOpened.payload.jobId, bigJob.id);
+      assert.equal(evtOpened.payload.truncated, true);
+
+      // With only a `waiting_review` job, closing last tab drains and powers off with tabs_closed_drained!
+      harness.deliver({
+        type: 'device_disconnected',
+        v: 1,
+        sessionId: 'sess-chunk-0001',
+        deviceId: 'dv_ch1',
+        remainingDevices: 0,
+      });
+      await new Promise(resolve => setTimeout(resolve, 140));
+      assert.equal(poweroffReason, 'tabs_closed_drained');
+      assert.equal(runtime.isShuttingDown(), true);
+    } finally {
+      await runtime.initiateShutdown('explicit_stop');
+      await rm(workDir, { recursive: true, force: true });
+    }
+  });
+
+  it('hardens reconnect token, peer clock rejection, device cap, single-bind guard, recv serialization, checkpointSeq/module, routes, file access, and strong sandbox gate', async () => {
+    // 1. worker_session_token switches reconnect subprotocol to briand-reconnect.<token> and clears on close.
+    const reconnectProtocols: Array<string[] | undefined> = [];
+    const reconnectListeners: Array<Record<string, Array<(e: unknown) => void>>> = [];
+    const reconnectSockets: WebSocketLike[] = [];
+    class ReconnectFakeWs {
+      constructor(_url: string, opts?: string | string[]) {
+        reconnectProtocols.push(Array.isArray(opts) ? opts : undefined);
+        const listeners: Record<string, Array<(e: unknown) => void>> = {};
+        reconnectListeners.push(listeners);
+        const sock: WebSocketLike = {
+          readyState: 1,
+          send() {},
+          close() {
+            (sock as { readyState: number }).readyState = 3;
+            for (const cb of listeners.close ?? []) cb({ code: 1006 });
+          },
+          addEventListener(type, cb) {
+            listeners[type] ??= [];
+            listeners[type].push(cb);
+          },
+        };
+        reconnectSockets.push(sock);
+        return sock as unknown as ReconnectFakeWs;
+      }
+    }
+    const relay = new ConfidentialRelayClient({
+      relayUrl: 'wss://private-api.briand.app/v1/sessions/sess-recon-0001/worker',
+      sessionId: 'sess-recon-0001',
+      protocols: ['briand-worker-v1', 'briand-instance.bw-recon0001'],
+      reconnectBaseMs: 25,
+      reconnectMaxMs: 50,
+      webSocketCtor: ReconnectFakeWs as unknown as new (url: string) => WebSocketLike,
+      onMessage: () => {},
+    });
+    relay.connect();
+    assert.deepEqual(reconnectProtocols[0], ['briand-worker-v1', 'briand-instance.bw-recon0001']);
+    for (const cb of reconnectListeners[0]!.open ?? []) cb({});
+    const token = 'tok_reconnect_secret_0123456789abcdef';
+    for (const cb of reconnectListeners[0]!.message ?? []) {
+      cb({
+        data: JSON.stringify({
+          type: 'worker_session_token',
+          v: 1,
+          sessionId: 'sess-recon-0001',
+          workerReconnectToken: token,
+        }),
+      });
+    }
+    reconnectSockets[0]!.close();
+    for (let i = 0; i < 40 && reconnectProtocols.length < 2; i += 1) {
+      await new Promise(r => setTimeout(r, 15));
+    }
+    assert.deepEqual(reconnectProtocols[1], [
+      'briand-worker-v1',
+      'briand-instance.bw-recon0001',
+      `briand-reconnect.${token}`,
+    ]);
+    relay.close('done');
+    assert.equal((relay as unknown as { workerReconnectToken?: string }).workerReconnectToken, undefined);
+
+    // 2. Peer clock skew does NOT kill live VM; concurrent initial session.seal only activates once;
+    //    recvChain serializes overlapping frames; checkpoint_ct preserves checkpointSeq and module;
+    //    machine routes return 404 without fleetLedger.
+    const workDir = await mkdtemp(join(tmpdir(), 'briand-harden-'));
+    const harness = makeFakeWsHarness();
+    const ownerDid = 'did:dht:hardened0001';
+    const workspaceId = 'ws_hardened_opaque_0001';
+    const kUser = crypto.getRandomValues(new Uint8Array(32));
+    const keyId = await deriveUserKeyId(kUser);
+    let initCalls = 0;
+    const confirmedSeqs: Array<{ jobId: string; seq: number }> = [];
+    const audits: AuditEvent[] = [];
+    const runtime = new ConfidentialWorkerRuntime({
+      sessionId: 'sess-harden-0001',
+      instanceId: 'bw-harden0001',
+      zone: 'us-central1-a',
+      relayUrl: 'wss://private-api.briand.app/v1/sessions/sess-harden-0001/worker',
+      workDir,
+      manifest: TEST_MANIFEST,
+      quoteProvider: new SoftwareFixtureQuoteProvider({ allowTestFixture: true }),
+      inference: makeMockInference(),
+      queueClient: {
+        async putCheckpoint() {
+          return { ok: true };
+        },
+        async confirmCheckpoint({ jobId, checkpointSeq }) {
+          confirmedSeqs.push({ jobId, seq: checkpointSeq });
+          return { ok: true };
+        },
+        async putResult() {
+          return { ok: true };
+        },
+        async putError() {
+          return { ok: true };
+        },
+        async postEvent() {
+          return { ok: true };
+        },
+      },
+      dwnBackend: makeMockDwn({
+        async initializeSession() {
+          initCalls += 1;
+          await new Promise(r => setTimeout(r, 40));
+        },
+        async probeRecordVersion(_mod, _path, recordId) {
+          if (recordId === 'rec-seq-7') return { status: 'exists', cid: 'cid-seq-7' };
+          return { status: 'permission_denied' };
+        },
+      }),
+      webSocketCtor: harness.FakeWebSocket as unknown as new (url: string) => WebSocketLike,
+      nowMs: () => NOW_MS,
+      hardening: { env: {}, readMounts: () => `tmpfs ${workDir} tmpfs rw 0 0\n`, probeMetadata: async () => false },
+      onAudit: e => audits.push(e),
+      poweroff: async () => {},
+    });
+    try {
+      await runtime.start();
+      harness.open();
+      await harness.waitForSent('worker_hello');
+
+      // Peer clock skew rejected without killing live VM.
+      harness.deliver({
+        type: 'browser_hello',
+        v: 1,
+        sessionId: 'sess-harden-0001',
+        deviceId: 'dev-skew',
+        challengeB: randomSessionChallenge(),
+        pkB: (await generateX25519RawKeyPair()).publicKeyBase64Url,
+        clientTimeMs: (BUILD_TIME - 10) * 1000,
+      });
+      await new Promise(r => setTimeout(r, 25));
+      assert.equal(runtime.isShuttingDown(), false);
+      assert.ok(audits.some(e => e.event === 'clock_rejected' && e.code === 'BROWSER_CLOCK_BEFORE_IMAGE_BUILD'));
+
+      // Concurrent initial session.seal across two devices invokes initializeSession strictly once.
+      const devA = await performBrowserHandshake(harness, 'sess-harden-0001', 'dev-a', true);
+      const devB = await performBrowserHandshake(harness, 'sess-harden-0001', 'dev-b', true);
+      const sealedA = await sealWorkerCredentials(devA.binding, devA.binding.pkW, {
+        ownerDid,
+        workspaceId,
+        grantGeneration: 1,
+        allowedProtocols: [BRIAND_PRIVATE_PROTOCOL_URI],
+        delegatedDwnSession: { delegatePortableDid: { uri: 'did:jwk:deva' } },
+        kUser: encodeBase64Url(kUser),
+        keyId,
+        peerTimeSeconds: NOW_SEC,
+      });
+      const sealedB = await sealWorkerCredentials(devB.binding, devB.binding.pkW, {
+        ownerDid: 'did:dht:otherowner02',
+        workspaceId,
+        grantGeneration: 1,
+        allowedProtocols: [BRIAND_PRIVATE_PROTOCOL_URI],
+        delegatedDwnSession: { delegatePortableDid: { uri: 'did:jwk:devb' } },
+        kUser: encodeBase64Url(kUser),
+        keyId,
+        peerTimeSeconds: NOW_SEC,
+      });
+      const frameA = await devA.channel.sealFrame('session.seal', { requestId: 'seal-a', envelope: sealedA });
+      const frameB = await devB.channel.sealFrame('session.seal', { requestId: 'seal-b', envelope: sealedB });
+      harness.deliver({
+        type: 'ciphertext_frame',
+        v: 1,
+        sessionId: 'sess-harden-0001',
+        deviceId: 'dev-a',
+        frame: frameA,
+      });
+      harness.deliver({
+        type: 'ciphertext_frame',
+        v: 1,
+        sessionId: 'sess-harden-0001',
+        deviceId: 'dev-b',
+        frame: frameB,
+      });
+      for (let i = 0; i < 60 && !runtime.getOwnerDid(); i += 1) await new Promise(r => setTimeout(r, 15));
+      await new Promise(r => setTimeout(r, 80));
+      assert.equal(initCalls, 1);
+
+      // Overlapping monotonic recv frames execute in strict arrival order.
+      const ping1 = await devA.channel.sealFrame('ping', {});
+      const ping2 = await devA.channel.sealFrame('ping', {});
+      const beforeRejects = audits.filter(e => e.code === 'REPLAY_DETECTED' || e.code === 'FRAME_REJECTED').length;
+      harness.deliver({
+        type: 'ciphertext_frame',
+        v: 1,
+        sessionId: 'sess-harden-0001',
+        deviceId: 'dev-a',
+        frame: ping1,
+      });
+      harness.deliver({
+        type: 'ciphertext_frame',
+        v: 1,
+        sessionId: 'sess-harden-0001',
+        deviceId: 'dev-a',
+        frame: ping2,
+      });
+      await new Promise(r => setTimeout(r, 40));
+      assert.equal(
+        audits.filter(e => e.code === 'REPLAY_DETECTED' || e.code === 'FRAME_REJECTED').length,
+        beforeRejects,
+      );
+
+      // Reconcile checkpoint clears exact checkpointSeq=7 and includes module on paused_permission.
+      const cpCommitted = await encryptQueueEnvelope(
+        kUser,
+        {
+          workspace: workspaceId,
+          jobId: 'job-seq-7',
+          keyId,
+          field: 'checkpoint_ct',
+          direction: 'worker_to_queue',
+        },
+        {
+          operationId: 'op-seq-7',
+          jobId: 'job-seq-7',
+          checkpointSeq: 7,
+          kind: 'write',
+          module: BRIAND_PRIVATE_PROTOCOL_URI,
+          path: 'memory',
+          recordId: 'rec-seq-7',
+          expectedDataCid: null,
+          targetDataCid: 'cid-seq-7',
+          digest: '00'.repeat(32),
+          createdAt: new Date(NOW_MS).toISOString(),
+        } satisfies CheckpointOutboxState,
+      );
+      const cpDenied = await encryptQueueEnvelope(
+        kUser,
+        {
+          workspace: workspaceId,
+          jobId: 'job-denied-mod',
+          keyId,
+          field: 'checkpoint_ct',
+          direction: 'worker_to_queue',
+        },
+        {
+          operationId: 'op-denied-mod',
+          jobId: 'job-denied-mod',
+          checkpointSeq: 8,
+          kind: 'write',
+          module: 'https://briand.app/modules/notes/v1',
+          path: 'note',
+          recordId: 'rec-denied-mod',
+          expectedDataCid: null,
+          targetDataCid: 'cid-denied',
+          digest: '11'.repeat(32),
+          createdAt: new Date(NOW_MS).toISOString(),
+        } satisfies CheckpointOutboxState,
+      );
+      const outcomes = await runtime.reconcileCheckpoints([cpCommitted, cpDenied]);
+      assert.deepEqual(confirmedSeqs, [{ jobId: 'job-seq-7', seq: 7 }]);
+      assert.equal(outcomes[0]?.state, 'committed_cleared');
+      assert.equal(outcomes[1]?.state, 'paused_permission');
+      if (outcomes[1]?.state === 'paused_permission') {
+        assert.equal(outcomes[1].module, 'https://briand.app/modules/notes/v1');
+      }
+      // reconcileCheckpoints advances checkpointSeq past 8 so retry writes never regress.
+      assert.equal((runtime as unknown as { checkpointSeq: number }).checkpointSeq, 8);
+
+      // Chunked RPC rejects totalChunks > 256 before allocating an oversized sparse array.
+      const prevDevAFrames = harness.sent.filter(m => m.type === 'ciphertext_frame' && m.deviceId === 'dev-a').length;
+      const badChunkFrame = await devA.channel.sealFrame('rpc.request.chunk', {
+        requestId: 'req-too-many-chunks',
+        chunkIndex: 0,
+        totalChunks: 257,
+        data: 'x',
+      });
+      harness.deliver({
+        type: 'ciphertext_frame',
+        v: 1,
+        sessionId: 'sess-harden-0001',
+        deviceId: 'dev-a',
+        frame: badChunkFrame,
+      });
+      for (let attempt = 0; attempt < 50; attempt += 1) {
+        const cur = harness.sent.filter(m => m.type === 'ciphertext_frame' && m.deviceId === 'dev-a');
+        if (cur.length > prevDevAFrames) break;
+        await new Promise(r => setTimeout(r, 15));
+      }
+      const devAFrames = harness.sent.filter(
+        (m): m is Extract<WorkerToRelayMessage, { type: 'ciphertext_frame' }> =>
+          m.type === 'ciphertext_frame' && m.deviceId === 'dev-a',
+      );
+      let chunkRespOpened:
+        | { type: string; payload: { requestId: string; status: number; body: { code: string } } }
+        | undefined;
+      for (const msg of devAFrames) {
+        const opened = await devA.channel.openFrame<{
+          requestId: string;
+          status: number;
+          body: { code: string };
+        }>(msg.frame);
+        if (opened.type === 'rpc.response' && opened.payload.requestId === 'req-too-many-chunks') {
+          chunkRespOpened = opened;
+        }
+      }
+      assert.ok(chunkRespOpened, 'expected rpc.response for req-too-many-chunks');
+      assert.equal(chunkRespOpened.payload.status, 400);
+      assert.equal(chunkRespOpened.payload.body.code, 'INVALID_RPC_CHUNK');
+
+      // background-routes returns clean 404 for /machine/status and /machine/wake without fleetLedger.
+      const app = express();
+      app.use(express.json());
+      app.use(
+        '/api/background',
+        createBackgroundRouter({
+          auth: createLoopbackAuth(() => ownerDid) as InferenceAuth,
+          workspace: runtime.getWorkspace()!,
+        }),
+      );
+      app.use(createLoopbackErrorHandler());
+      const srv = app.listen(0, '127.0.0.1');
+      await new Promise<void>(resolve => srv.once('listening', resolve));
+      const port = (srv.address() as { port: number }).port;
+      try {
+        const statusRes = await fetch(`http://127.0.0.1:${port}/api/background/machine/status`);
+        const wakeRes = await fetch(`http://127.0.0.1:${port}/api/background/machine/wake`, {
+          method: 'POST',
+          headers: { 'content-type': 'application/json' },
+          body: '{}',
+        });
+        assert.equal(statusRes.status, 404);
+        assert.equal(wakeRes.status, 404);
+      } finally {
+        srv.close();
+      }
+
+      // Device cap (16) evicts oldest unverified entry without growing past 16.
+      const devMap = (runtime as unknown as { devices: Map<string, unknown> }).devices;
+      for (let i = 0; i < 20; i += 1) {
+        await performBrowserHandshake(harness, 'sess-harden-0001', `dev-cap-${i}`, false);
+      }
+      assert.ok(devMap.size <= 16, `expected devices.size <= 16, got ${devMap.size}`);
+
+      // pendingRpcChunks purged on disconnect.
+      const pendingMap = (
+        runtime as unknown as {
+          pendingRpcChunks: Map<string, { deviceId: string; timer: ReturnType<typeof setTimeout> }>;
+        }
+      ).pendingRpcChunks;
+      const chunkTimer = setTimeout(() => {}, 60_000);
+      pendingMap.set('dev-a\0req-stale', { deviceId: 'dev-a', timer: chunkTimer });
+      harness.deliver({
+        type: 'device_disconnected',
+        v: 1,
+        sessionId: 'sess-harden-0001',
+        deviceId: 'dev-a',
+        remainingDevices: 0,
+      });
+      await new Promise(r => setTimeout(r, 25));
+      assert.equal(pendingMap.has('dev-a\0req-stale'), false);
+    } finally {
+      await runtime.initiateShutdown('explicit_stop');
+      await rm(workDir, { recursive: true, force: true });
+    }
+
+    // 3. ConfidentialWorkerCoordinator prepared-checkpoint hook + multi-write cleanup + appArtifact 501.
+    let warnedCode: string | undefined;
+    const preparedSeen: CheckpointOutboxState[] = [];
+    const clearedOps: Array<{ opId: string; jobId: string }> = [];
+    const prepCoord = new ConfidentialWorkerCoordinator({
+      ownerDid,
+      supportsPreparedCheckpoint: true,
+      onBeforeDwnWrite: async cp => {
+        preparedSeen.push(cp);
+      },
+      onDwnWriteConfirmed: async (opId, jobId) => {
+        clearedOps.push({ opId, jobId });
+        if (opId === 'op-real-1') throw new Error('transient relay blip');
+      },
+      onCheckpointWarning: code => {
+        warnedCode = code;
+      },
+      executeDwn: async (_op, _assertActive, hooks) => {
+        await hooks?.onBeforeSend?.({
+          operationId: 'op-real-1',
+          kind: 'write',
+          module: BRIAND_PRIVATE_PROTOCOL_URI,
+          path: 'memory',
+          recordId: 'real-rec-id-1',
+          expectedDataCid: null,
+          targetDataCid: 'real-jwe-cid-1',
+          digest: 'ab'.repeat(32),
+        });
+        await hooks?.onBeforeSend?.({
+          operationId: 'op-real-2',
+          kind: 'write',
+          module: BRIAND_PRIVATE_PROTOCOL_URI,
+          path: 'memory',
+          recordId: 'real-rec-id-2',
+          expectedDataCid: null,
+          targetDataCid: 'real-jwe-cid-2',
+          digest: 'cd'.repeat(32),
+        });
+        return { committed: true, recordId: 'real-rec-id-2', dataCid: 'real-jwe-cid-2' };
+      },
+    });
+    try {
+      const res = await prepCoord.executeBackgroundData(ownerDid, {
+        operation: 'commit',
+        module: BRIAND_PROTOCOL_URI,
+        path: 'memory',
+        operationId: 'op-real-1',
+        data: { content: 'hello' },
+      });
+      assert.equal(res.committed, true);
+      assert.equal(preparedSeen.length, 2);
+      assert.equal(preparedSeen[0]?.recordId, 'real-rec-id-1');
+      assert.equal(preparedSeen[1]?.recordId, 'real-rec-id-2');
+      assert.equal(clearedOps.length, 2);
+      assert.deepEqual(
+        clearedOps.map(c => c.opId),
+        ['op-real-1', 'op-real-2'],
+      );
+      assert.equal(warnedCode, 'CHECKPOINT_CLEAR_FAILED');
+      await assert.rejects(() => prepCoord.appArtifact(), {
+        code: 'CONFIDENTIAL_MICROAPP_BUILD_UNAVAILABLE',
+        status: 501,
+      });
+      await assert.rejects(() => prepCoord.deleteAppArtifact(), {
+        code: 'CONFIDENTIAL_MICROAPP_BUILD_UNAVAILABLE',
+        status: 501,
+      });
+    } finally {
+      await prepCoord.close();
+    }
+
+    // 3b. Production createBoundConfidentialDwnBackend exposes supportsPreparedCheckpoint and forwards hooks.
+    let forwardedHookPresent = false;
+    let currentInner: ConfidentialDwnBackend | undefined;
+    const boundBackend = createBoundConfidentialDwnBackend({
+      getInner: () => currentInner,
+      async initializeSession() {},
+      async verifyDeviceDelegate() {
+        return { valid: true };
+      },
+      async probeRecordVersion() {
+        return { status: 'missing' };
+      },
+      async zeroize() {},
+    });
+    assert.equal(boundBackend.supportsPreparedCheckpoint, true);
+    await assert.rejects(async () => boundBackend.execute({ operation: 'status' }, () => {}), {
+      code: 'NOT_READY',
+      status: 503,
+    });
+    currentInner = makeMockDwn({
+      async execute(_op, _assertActive, hooks) {
+        forwardedHookPresent = typeof hooks?.onBeforeSend === 'function';
+        await hooks?.onBeforeSend?.({
+          operationId: 'op-bound-1',
+          kind: 'write',
+          module: BRIAND_PRIVATE_PROTOCOL_URI,
+          path: 'memory',
+          recordId: 'bound-rec-1',
+          expectedDataCid: null,
+          targetDataCid: 'bound-cid-1',
+          digest: 'ef'.repeat(32),
+        });
+        return { committed: true, recordId: 'bound-rec-1', dataCid: 'bound-cid-1' };
+      },
+    });
+    let boundHookFired = false;
+    await boundBackend.execute({ operation: 'status' }, () => {}, {
+      onBeforeSend: async () => {
+        boundHookFired = true;
+      },
+    });
+    assert.equal(forwardedHookPresent, true);
+    assert.equal(boundHookFired, true);
+
+    // 4. requiredFileAccess accepts briand-private/v1 and requests it when confidential.
+    assert.deepEqual(
+      requiredFileAccess(undefined, [BRIAND_PRIVATE_PROTOCOL_URI], { keepOriginalFiles: true, confidential: true }),
+      { [FILES_PROTOCOL_URI]: 'write' },
+    );
+    assert.deepEqual(requiredFileAccess(undefined, [], { keepOriginalFiles: true, confidential: true }), {
+      [BRIAND_PRIVATE_PROTOCOL_URI]: 'read',
+      [FILES_PROTOCOL_URI]: 'write',
+    });
+
+    // 5. BRIAND_REQUIRE_STRONG_SANDBOX=1 fails closed cleanly in code-sandbox.ts when strong isolator unavailable.
+    const prevStrong = process.env.BRIAND_REQUIRE_STRONG_SANDBOX;
+    process.env.BRIAND_REQUIRE_STRONG_SANDBOX = '1';
+    try {
+      await assert.rejects(
+        () => executeCodeLocally({ code: 'return 1;' }),
+        err =>
+          err instanceof Error &&
+          ((err as { code?: string }).code === 'USER_NAMESPACES_ENABLED' ||
+            (err as { code?: string }).code === 'SANDBOX_ISOLATION_UNAVAILABLE'),
+      );
+    } finally {
+      if (prevStrong === undefined) delete process.env.BRIAND_REQUIRE_STRONG_SANDBOX;
+      else process.env.BRIAND_REQUIRE_STRONG_SANDBOX = prevStrong;
+    }
+  });
+
+  it('preserves braveApiKey across reconnect relay_ready frames without key', async () => {
+    const workDir = await mkdtemp(join(tmpdir(), 'briand-brave-'));
+    const harness = makeFakeWsHarness();
+    const observedKeys: Array<string | undefined> = [];
+    const runtime = new ConfidentialWorkerRuntime({
+      sessionId: 'sess-brave-0001',
+      relayUrl: 'wss://private-api.briand.app/v1/sessions/sess-brave-0001/worker',
+      workDir,
+      manifest: TEST_MANIFEST,
+      quoteProvider: new SoftwareFixtureQuoteProvider({ allowTestFixture: true }),
+      inference: makeMockInference(),
+      dwnBackend: makeMockDwn(),
+      webSocketCtor: harness.FakeWebSocket as unknown as new (url: string) => WebSocketLike,
+      nowMs: () => NOW_MS,
+      hardening: { env: {}, readMounts: () => `tmpfs ${workDir} tmpfs rw 0 0\n`, probeMetadata: async () => false },
+      onRelayReady: ready => {
+        observedKeys.push(ready.braveApiKey);
+      },
+      poweroff: async () => {},
+    });
+
+    try {
+      await runtime.start();
+      harness.open();
+      await harness.waitForSent('worker_hello');
+
+      harness.deliver({
+        type: 'relay_ready',
+        v: 1,
+        sessionId: 'sess-brave-0001',
+        workerProxyToken: 'bpt_first',
+        proxyBaseUrl: 'https://private-api.briand.app',
+        maxSpendMicroUsd: 500_000,
+        leaseExpiresAtMs: NOW_MS + 60_000,
+        braveApiKey: 'BSA_live_secret_test',
+      });
+      await harness.waitForSent('worker_status', 1);
+
+      harness.deliver({
+        type: 'relay_ready',
+        v: 1,
+        sessionId: 'sess-brave-0001',
+        workerProxyToken: 'bpt_first',
+        proxyBaseUrl: 'https://private-api.briand.app',
+        maxSpendMicroUsd: 500_000,
+        leaseExpiresAtMs: NOW_MS + 120_000,
+      });
+      await harness.waitForSent('worker_status', 2);
+
+      assert.deepEqual(observedKeys, ['BSA_live_secret_test', 'BSA_live_secret_test']);
+    } finally {
+      await runtime.initiateShutdown('explicit_stop');
+      await rm(workDir, { recursive: true, force: true });
+    }
+  });
+
+  it('keeps VM alive on transient initial seal errors and allows clean retry on the same VM', async () => {
+    const workDir = await mkdtemp(join(tmpdir(), 'briand-transient-'));
+    const harness = makeFakeWsHarness();
+    const ownerDid = 'did:dht:alice_retry_01';
+    const kUser = crypto.getRandomValues(new Uint8Array(32));
+    const keyId = await deriveUserKeyId(kUser);
+    let delegateReachable = false;
+    let failInitOnce = true;
+    let shutdownReason: ShutdownReason | undefined;
+
+    const runtime = new ConfidentialWorkerRuntime({
+      sessionId: 'sess-retry-0001',
+      relayUrl: 'wss://private-api.briand.app/v1/sessions/sess-retry-0001/worker',
+      workDir,
+      manifest: TEST_MANIFEST,
+      quoteProvider: new SoftwareFixtureQuoteProvider({ allowTestFixture: true }),
+      inference: makeMockInference(),
+      dwnBackend: makeMockDwn({
+        async verifyDeviceDelegate(proof) {
+          if (!delegateReachable) return { valid: false, reason: 'unreachable' };
+          return { valid: true, modules: proof.allowedProtocols };
+        },
+        async initializeSession() {
+          if (failInitOnce) {
+            failInitOnce = false;
+            throw new Error('temporary storage outage');
+          }
+        },
+      }),
+      webSocketCtor: harness.FakeWebSocket as unknown as new (url: string) => WebSocketLike,
+      nowMs: () => NOW_MS,
+      hardening: { env: {}, readMounts: () => `tmpfs ${workDir} tmpfs rw 0 0\n`, probeMetadata: async () => false },
+      poweroff: async r => {
+        shutdownReason = r;
+      },
+    });
+
+    try {
+      await runtime.start();
+      harness.open();
+      await harness.waitForSent('worker_hello');
+
+      const sendSeal = async (deviceId: string, requestId: string, frameIndex: number) => {
+        const dev = await performBrowserHandshake(harness, 'sess-retry-0001', deviceId, true);
+        const sealed = await sealWorkerCredentials(dev.binding, dev.binding.pkW, {
+          ownerDid,
+          grantGeneration: 1,
+          allowedProtocols: [BRIAND_PRIVATE_PROTOCOL_URI],
+          delegatedDwnSession: { delegatePortableDid: { uri: `did:jwk:${deviceId}` } },
+          userKey: {
+            schemaVersion: 1,
+            keyId,
+            kUser: encodeBase64Url(kUser),
+            createdAt: new Date(NOW_MS).toISOString(),
+          },
+        });
+        harness.deliver({
+          type: 'ciphertext_frame',
+          v: 1,
+          sessionId: 'sess-retry-0001',
+          deviceId,
+          frame: await dev.channel.sealFrame('session.seal', { requestId, envelope: sealed }),
+        });
+        const respFrame = await harness.waitForSent('ciphertext_frame', frameIndex);
+        return dev.channel.openFrame<{ status?: number; ready?: boolean; body?: { code?: string } }>(respFrame.frame);
+      };
+
+      // 1. DWN unreachable returns 503 DWN_UNAVAILABLE without powering off VM.
+      const r1 = await sendSeal('dv_try1', 'req-1', 1);
+      assert.equal(r1.type, 'rpc.response');
+      assert.equal(r1.payload.status, 503);
+      assert.equal(r1.payload.body?.code, 'DWN_UNAVAILABLE');
+      assert.equal(shutdownReason, undefined);
+      assert.equal(runtime.getOwnerDid(), undefined);
+
+      // 2. Transient initializeSession throw returns 503 TRANSIENT_SESSION_ERROR without binding or powering off.
+      delegateReachable = true;
+      const r2 = await sendSeal('dv_try2', 'req-2', 2);
+      assert.equal(r2.type, 'rpc.response');
+      assert.equal(r2.payload.status, 503);
+      assert.equal(r2.payload.body?.code, 'TRANSIENT_SESSION_ERROR');
+      assert.equal(shutdownReason, undefined);
+      assert.equal(runtime.getOwnerDid(), undefined);
+
+      // 3. Third attempt on the SAME VM succeeds cleanly.
+      const r3 = await sendSeal('dv_try3', 'req-3', 3);
+      assert.equal(r3.type, 'session.ready');
+      assert.equal(r3.payload.ready, true);
+      assert.equal(runtime.getOwnerDid(), ownerDid);
+      assert.equal(shutdownReason, undefined);
+    } finally {
+      await runtime.initiateShutdown('explicit_stop');
+      await rm(workDir, { recursive: true, force: true });
+    }
+  });
+
+  it('reconciles pendingCheckpoints during reseal on reconnect', async () => {
+    const workDir = await mkdtemp(join(tmpdir(), 'briand-reseal-cp-'));
+    const harness = makeFakeWsHarness();
+    const ownerDid = 'did:dht:alice_reseal_01';
+    const workspaceId = 'ws_alice_reseal_0001';
+    const kUser = crypto.getRandomValues(new Uint8Array(32));
+    const keyId = await deriveUserKeyId(kUser);
+    const confirmed: string[] = [];
+
+    const runtime = new ConfidentialWorkerRuntime({
+      sessionId: 'sess-reseal-cp1',
+      relayUrl: 'wss://private-api.briand.app/v1/sessions/sess-reseal-cp1/worker',
+      workDir,
+      manifest: TEST_MANIFEST,
+      quoteProvider: new SoftwareFixtureQuoteProvider({ allowTestFixture: true }),
+      inference: makeMockInference(),
+      queueClient: {
+        async submitJob() {},
+        async fetchJob() {
+          return undefined;
+        },
+        async listPendingJobs() {
+          return [];
+        },
+        async listPendingCheckpoints() {
+          return [];
+        },
+        async putCheckpoint() {
+          return { ok: true };
+        },
+        async confirmCheckpoint({ jobId }: { jobId: string }) {
+          confirmed.push(jobId);
+          return { ok: true };
+        },
+        async putResult() {
+          return { ok: true };
+        },
+        async putError() {
+          return { ok: true };
+        },
+        async postEvent() {
+          return { ok: true };
+        },
+      } as unknown as ConfidentialQueueClient,
+      dwnBackend: makeMockDwn({
+        async verifyDeviceDelegate(proof) {
+          return { valid: true, modules: proof.allowedProtocols };
+        },
+        async probeRecordVersion() {
+          return { status: 'exists', cid: 'cid-new' };
+        },
+      }),
+      webSocketCtor: harness.FakeWebSocket as unknown as new (url: string) => WebSocketLike,
+      nowMs: () => NOW_MS,
+      hardening: { env: {}, readMounts: () => `tmpfs ${workDir} tmpfs rw 0 0\n`, probeMetadata: async () => false },
+      poweroff: async () => {},
+    });
+
+    try {
+      await runtime.start();
+      harness.open();
+      await harness.waitForSent('worker_hello');
+
+      const dev1 = await performBrowserHandshake(harness, 'sess-reseal-cp1', 'dv_init1', true);
+      const seal1 = await sealWorkerCredentials(dev1.binding, dev1.binding.pkW, {
+        ownerDid,
+        workspaceId,
+        grantGeneration: 1,
+        allowedProtocols: [BRIAND_PRIVATE_PROTOCOL_URI],
+        delegatedDwnSession: { delegatePortableDid: { uri: 'did:jwk:dv_init1' } },
+        kUser: encodeBase64Url(kUser),
+        keyId,
+        peerTimeSeconds: NOW_SEC,
+      });
+      harness.deliver({
+        type: 'ciphertext_frame',
+        v: 1,
+        sessionId: 'sess-reseal-cp1',
+        deviceId: 'dv_init1',
+        frame: await dev1.channel.sealFrame('seal_credentials', seal1),
+      });
+      await harness.waitForSent('ciphertext_frame', 1);
+
+      // Second connection (isReseal === true) carries pendingCheckpoints.
+      const cpState = {
+        schemaVersion: 1 as const,
+        operationId: 'op-reseal-1',
+        jobId: 'job-reseal-1',
+        kind: 'write' as const,
+        module: BRIAND_PRIVATE_PROTOCOL_URI,
+        path: 'memory',
+        recordId: 'rec-reseal-1',
+        expectedDataCid: 'cid-old',
+        targetDataCid: 'cid-new',
+        digest: '00'.repeat(32),
+        createdAt: new Date(NOW_MS).toISOString(),
+      };
+      const cpEnvelope = await encryptQueueEnvelope(
+        kUser,
+        {
+          workspace: workspaceId,
+          jobId: cpState.jobId,
+          keyId,
+          field: 'checkpoint_ct',
+          direction: 'worker_to_queue',
+        },
+        cpState,
+      );
+
+      const dev2 = await performBrowserHandshake(harness, 'sess-reseal-cp1', 'dv_reconn2', false);
+      const seal2 = await sealWorkerCredentials(dev2.binding, dev2.binding.pkW, {
+        ownerDid,
+        workspaceId,
+        grantGeneration: 1,
+        allowedProtocols: [BRIAND_PRIVATE_PROTOCOL_URI],
+        delegatedDwnSession: { delegatePortableDid: { uri: 'did:jwk:dv_reconn2' } },
+        kUser: encodeBase64Url(kUser),
+        keyId,
+        peerTimeSeconds: NOW_SEC,
+        pendingCheckpoints: [cpEnvelope],
+      });
+      const prevCount = harness.sent.filter(m => m.type === 'ciphertext_frame').length;
+      harness.deliver({
+        type: 'ciphertext_frame',
+        v: 1,
+        sessionId: 'sess-reseal-cp1',
+        deviceId: 'dv_reconn2',
+        frame: await dev2.channel.sealFrame('seal_credentials', seal2),
+      });
+      await harness.waitForSent('ciphertext_frame', prevCount + 2);
+      const dev2Frames = harness.sent.filter(
+        (m): m is Extract<WorkerToRelayMessage, { type: 'ciphertext_frame' }> =>
+          m.type === 'ciphertext_frame' && m.deviceId === 'dv_reconn2',
+      );
+      const readyOpened = await dev2.channel.openFrame<{ ok?: boolean }>(dev2Frames[0]!.frame);
+      assert.equal(readyOpened.type, 'credentials_ready');
+      const cpOpened = await dev2.channel.openFrame<{ outcomes: Array<{ state: string }> }>(dev2Frames[1]!.frame);
+      assert.equal(cpOpened.type, 'checkpoint_reconciled');
+      assert.equal(cpOpened.payload.outcomes[0]?.state, 'committed_cleared');
+      assert.deepEqual(confirmed, ['job-reseal-1']);
+    } finally {
+      await runtime.initiateShutdown('explicit_stop');
+      await rm(workDir, { recursive: true, force: true });
+    }
+  });
+
+  it('serializes overlapping mutating DWN writes per jobId and discards unsent checkpoints', async () => {
+    const ownerDid = 'did:dht:serial-cp-1';
+    let inFlight = 0;
+    let maxInFlight = 0;
+    const events: string[] = [];
+    const coordinator = new ConfidentialWorkerCoordinator({
+      ownerDid,
+      supportsPreparedCheckpoint: true,
+      executeDwn: async (op, assertActive, hooks) => {
+        inFlight += 1;
+        maxInFlight = Math.max(maxInFlight, inFlight);
+        try {
+          const opId = 'operationId' in op && op.operationId ? op.operationId : 'op-x';
+          events.push(`start:${opId}`);
+          await hooks?.onBeforeSend?.({
+            operationId: opId,
+            kind: 'write',
+            module: BRIAND_PRIVATE_PROTOCOL_URI,
+            path: 'memory',
+            recordId: `rec-${opId}`,
+            expectedDataCid: null,
+            targetDataCid: `cid-${opId}`,
+            digest: '00'.repeat(32),
+            sourceJobId: op.sourceJobId,
+          });
+          await new Promise(r => setTimeout(r, 20));
+          assertActive();
+          events.push(`done:${opId}`);
+          return { committed: true, recordId: `rec-${opId}`, dataCid: `cid-${opId}` };
+        } finally {
+          inFlight -= 1;
+        }
+      },
+      onBeforeDwnWrite: async cp => {
+        events.push(`cp:${cp.operationId}`);
+      },
+      onDwnWriteConfirmed: async opId => {
+        events.push(`confirm:${opId}`);
+      },
+    });
+    try {
+      await Promise.all([
+        coordinator.executeBackgroundData(ownerDid, {
+          operation: 'commit',
+          module: BRIAND_PRIVATE_PROTOCOL_URI,
+          path: 'memory',
+          operationId: 'op-ser-1',
+          sourceJobId: 'job-serial-1',
+          data: { a: 1 },
+        }),
+        coordinator.executeBackgroundData(ownerDid, {
+          operation: 'commit',
+          module: BRIAND_PRIVATE_PROTOCOL_URI,
+          path: 'memory',
+          operationId: 'op-ser-2',
+          sourceJobId: 'job-serial-1',
+          data: { a: 2 },
+        }),
+      ]);
+      assert.equal(maxInFlight, 1);
+      assert.deepEqual(events, [
+        'start:op-ser-1',
+        'cp:op-ser-1',
+        'done:op-ser-1',
+        'confirm:op-ser-1',
+        'start:op-ser-2',
+        'cp:op-ser-2',
+        'done:op-ser-2',
+        'confirm:op-ser-2',
+      ]);
+    } finally {
+      await coordinator.close();
+    }
+  });
+
+  it('advances checkpointSeq on 409 CHECKPOINT_SEQ_REGRESSED and fails closed when confirmCheckpoint fails', async () => {
+    const workDir = await mkdtemp(join(tmpdir(), 'briand-cp-seq-'));
+    const ownerDid = 'did:dht:cp-seq-1';
+    const workspaceId = `ws_${(await sha256Hex(new TextEncoder().encode(`briand-private-workspace-v1:${ownerDid}`))).slice(0, 32)}`;
+    const kUser = crypto.getRandomValues(new Uint8Array(32));
+    const keyId = await deriveUserKeyId(kUser);
+    const seenSeqs: number[] = [];
+    let confirmOk = false;
+    const queueClient: ConfidentialQueueClient = {
+      putCheckpoint: async ({ checkpointSeq }) => {
+        seenSeqs.push(checkpointSeq);
+        if (seenSeqs.length === 1) {
+          return { ok: false, status: 409, code: 'CHECKPOINT_SEQ_REGRESSED', currentCheckpointSeq: 7 };
+        }
+        return { ok: true, status: 200 };
+      },
+      confirmCheckpoint: async () => (confirmOk ? { ok: true, status: 200 } : { ok: false, status: 500 }),
+      putResult: async () => ({ ok: true }),
+      putError: async () => ({ ok: true }),
+      postEvent: async () => ({ ok: true }),
+    };
+    const harness = makeFakeWsHarness();
+    const runtime = new ConfidentialWorkerRuntime({
+      sessionId: 'sess-cp-seq-1',
+      relayUrl: 'wss://private-api.briand.app/v1/sessions/sess-cp-seq-1/worker',
+      workDir,
+      manifest: TEST_MANIFEST,
+      quoteProvider: new SoftwareFixtureQuoteProvider({ allowTestFixture: true }),
+      inference: makeMockInference(),
+      queueClient,
+      dwnBackend: makeMockDwn({
+        async verifyDeviceDelegate(proof) {
+          return { valid: true, modules: proof.allowedProtocols };
+        },
+        async probeRecordVersion() {
+          return { status: 'exists', cid: 'cid-done' };
+        },
+      }),
+      webSocketCtor: harness.FakeWebSocket as unknown as new (url: string) => WebSocketLike,
+      nowMs: () => NOW_MS,
+      hardening: { env: {}, readMounts: () => `tmpfs ${workDir} tmpfs rw 0 0\n`, probeMetadata: async () => false },
+      poweroff: async () => {},
+    });
+    try {
+      await runtime.start();
+      harness.open();
+      await harness.waitForSent('worker_hello');
+      const dev = await performBrowserHandshake(harness, 'sess-cp-seq-1', 'dv_cpseq1', true);
+      const seal = await sealWorkerCredentials(dev.binding, dev.binding.pkW, {
+        ownerDid,
+        workspaceId,
+        grantGeneration: 1,
+        allowedProtocols: [BRIAND_PRIVATE_PROTOCOL_URI],
+        delegatedDwnSession: { delegatePortableDid: { uri: 'did:jwk:dv_cpseq1' } },
+        kUser: encodeBase64Url(kUser),
+        keyId,
+        peerTimeSeconds: NOW_SEC,
+      });
+      harness.deliver({
+        type: 'ciphertext_frame',
+        v: 1,
+        sessionId: 'sess-cp-seq-1',
+        deviceId: 'dv_cpseq1',
+        frame: await dev.channel.sealFrame('seal_credentials', seal),
+      });
+      await harness.waitForSent('ciphertext_frame', 1);
+
+      const cp: CheckpointOutboxState = {
+        operationId: 'op-seq-1',
+        jobId: 'job-seq-1',
+        kind: 'write',
+        module: BRIAND_PRIVATE_PROTOCOL_URI,
+        path: 'memory',
+        recordId: 'rec-seq-1',
+        expectedDataCid: null,
+        targetDataCid: 'cid-done',
+        digest: '11'.repeat(32),
+        createdAt: new Date(NOW_MS).toISOString(),
+      };
+      await runtime.persistEncryptedCheckpoint(cp);
+      assert.deepEqual(seenSeqs, [1, 8]);
+
+      // Failed confirm must throw and NOT clear pending checkpoint.
+      await assert.rejects(
+        () => runtime.clearCheckpoint('op-seq-1', 'job-seq-1', 8),
+        /Could not confirm encrypted write checkpoint/,
+      );
+      const env = await encryptQueueEnvelope(
+        kUser,
+        {
+          workspace: workspaceId,
+          jobId: 'job-seq-1',
+          keyId,
+          field: 'checkpoint_ct',
+          direction: 'worker_to_queue',
+        },
+        { ...cp, checkpointSeq: 8 },
+      );
+      const failReconcile = await runtime.reconcileCheckpoints([env]);
+      assert.equal(failReconcile[0]?.state, 'paused_unreachable');
+      confirmOk = true;
+      const okReconcile = await runtime.reconcileCheckpoints([env]);
+      assert.equal(okReconcile[0]?.state, 'committed_cleared');
+    } finally {
+      await runtime.initiateShutdown('explicit_stop');
+      await rm(workDir, { recursive: true, force: true });
+    }
+  });
+
+  it('createLoopbackErrorHandler preserves EntitlementError 402 and code', async () => {
+    const app = express();
+    app.get('/credits', (_req, _res, next) => {
+      next(new EntitlementError('Active LLM credits are required.', 402, 'LLM_CREDITS_REQUIRED'));
+    });
+    app.use(createLoopbackErrorHandler());
+    const srv = app.listen(0, '127.0.0.1');
+    await new Promise<void>(resolve => srv.once('listening', resolve));
+    const addr = srv.address();
+    const port = typeof addr === 'object' && addr ? addr.port : 0;
+    try {
+      const res = await fetch(`http://127.0.0.1:${port}/credits`);
+      assert.equal(res.status, 402);
+      const body = (await res.json()) as { code?: string };
+      assert.equal(body.code, 'LLM_CREDITS_REQUIRED');
+    } finally {
+      await new Promise<void>(resolve => srv.close(() => resolve()));
+    }
+  });
+
+  it('suppresses terminal queue summary publication for forgotten job IDs', async () => {
+    const workDir = await mkdtemp(join(tmpdir(), 'briand-forget-pub-'));
+    const ownerDid = 'did:dht:forget_pub_01';
+    const workspaceId = `ws_${(await sha256Hex(new TextEncoder().encode(`briand-private-workspace-v1:${ownerDid}`))).slice(0, 32)}`;
+    const kUser = crypto.getRandomValues(new Uint8Array(32));
+    const keyId = await deriveUserKeyId(kUser);
+    const published: string[] = [];
+    const queueClient: ConfidentialQueueClient = {
+      putCheckpoint: async () => ({ ok: true }),
+      confirmCheckpoint: async () => ({ ok: true }),
+      putResult: async ({ jobId }) => {
+        published.push(`result:${jobId}`);
+        return { ok: true };
+      },
+      putError: async ({ jobId }) => {
+        published.push(`error:${jobId}`);
+        return { ok: true };
+      },
+      postEvent: async () => ({ ok: true }),
+    };
+    const harness = makeFakeWsHarness();
+    const runtime = new ConfidentialWorkerRuntime({
+      sessionId: 'sess-forget-pub-1',
+      relayUrl: 'wss://private-api.briand.app/v1/sessions/sess-forget-pub-1/worker',
+      workDir,
+      manifest: TEST_MANIFEST,
+      quoteProvider: new SoftwareFixtureQuoteProvider({ allowTestFixture: true }),
+      inference: makeMockInference(),
+      queueClient,
+      dwnBackend: makeMockDwn({
+        async verifyDeviceDelegate(proof) {
+          return { valid: true, modules: proof.allowedProtocols };
+        },
+        async probeRecordVersion() {
+          return { status: 'missing' };
+        },
+      }),
+      webSocketCtor: harness.FakeWebSocket as unknown as new (url: string) => WebSocketLike,
+      nowMs: () => NOW_MS,
+      hardening: { env: {}, readMounts: () => `tmpfs ${workDir} tmpfs rw 0 0\n`, probeMetadata: async () => false },
+      poweroff: async () => {},
+    });
+    try {
+      await runtime.start();
+      harness.open();
+      await harness.waitForSent('worker_hello');
+      const dev = await performBrowserHandshake(harness, 'sess-forget-pub-1', 'dv_fgpub1', true);
+      const seal = await sealWorkerCredentials(dev.binding, dev.binding.pkW, {
+        ownerDid,
+        workspaceId,
+        grantGeneration: 1,
+        allowedProtocols: [BRIAND_PRIVATE_PROTOCOL_URI],
+        delegatedDwnSession: { delegatePortableDid: { uri: 'did:jwk:dv_fgpub1' } },
+        kUser: encodeBase64Url(kUser),
+        keyId,
+        peerTimeSeconds: NOW_SEC,
+      });
+      harness.deliver({
+        type: 'ciphertext_frame',
+        v: 1,
+        sessionId: 'sess-forget-pub-1',
+        deviceId: 'dv_fgpub1',
+        frame: await dev.channel.sealFrame('seal_credentials', seal),
+      });
+      await harness.waitForSent('ciphertext_frame', 1);
+
+      const coord = (runtime as unknown as { coordinator: ConfidentialWorkerCoordinator }).coordinator;
+      const forgottenJob = coord.jobs.enqueue({
+        ownerDid,
+        kind: 'memory.dream',
+        title: 'Forget me',
+        idempotencyKey: 'req-fg-pub-1',
+        input: { recordId: 'rec-fg-1', trigger: 'manual' },
+      });
+      const keptJob = coord.jobs.enqueue({
+        ownerDid,
+        kind: 'memory.dream',
+        title: 'Keep me',
+        idempotencyKey: 'req-kp-pub-1',
+        input: { recordId: 'rec-kp-1', trigger: 'manual' },
+      });
+      await coord.purgeOwner(ownerDid, { recordIds: ['rec-fg-1'] });
+      const lease = coord.jobs.claim(30_000)!;
+      // Even if a worker finishes a previously-forgotten job ID right before observing cancellation,
+      // `forgottenJobIds` suppresses terminal queue publication while unrelated jobs still publish.
+      assert.equal(lease.job.id, keptJob.id);
+      coord.jobs.complete(lease, { summary: 'kept' });
+      const forgottenLedger = coord.jobs.get(ownerDid, forgottenJob.id);
+      assert.equal(forgottenLedger.status, 'cancelled');
+      // Force synthetic terminal state change on forgotten ID to verify the listener guard directly.
+      coord.jobs.changes.emit(ownerDid, forgottenJob.id);
+      await new Promise(r => setTimeout(r, 40));
+      assert.deepEqual(published, [`result:${keptJob.id}`]);
+    } finally {
+      await runtime.initiateShutdown('explicit_stop');
+      await rm(workDir, { recursive: true, force: true });
+    }
+  });
+
+  it('skips actively in-flight checkpoints during reconcileCheckpoints and still reconciles failed writes', async () => {
+    const workDir = await mkdtemp(join(tmpdir(), 'briand-inflight-cp-'));
+    const ownerDid = 'did:dht:inflight_cp_01';
+    const workspaceId = `ws_${(await sha256Hex(new TextEncoder().encode(`briand-private-workspace-v1:${ownerDid}`))).slice(0, 32)}`;
+    const kUser = crypto.getRandomValues(new Uint8Array(32));
+    const keyId = await deriveUserKeyId(kUser);
+    const savedCheckpoints: Array<Parameters<ConfidentialQueueClient['putCheckpoint']>[0]> = [];
+    const confirmed: string[] = [];
+    let releaseFirstWrite!: () => void;
+    let firstWriteStarted!: () => void;
+    let releaseSecondWrite!: () => void;
+    let secondWriteStarted!: () => void;
+    let callCount = 0;
+
+    const firstStartedPromise = new Promise<void>(resolve => {
+      firstWriteStarted = resolve;
+    });
+    const firstReleasePromise = new Promise<void>(resolve => {
+      releaseFirstWrite = resolve;
+    });
+    const secondStartedPromise = new Promise<void>(resolve => {
+      secondWriteStarted = resolve;
+    });
+    const secondReleasePromise = new Promise<void>(resolve => {
+      releaseSecondWrite = resolve;
+    });
+
+    const harness = makeFakeWsHarness();
+    const runtime = new ConfidentialWorkerRuntime({
+      sessionId: 'sess-inflight-cp-1',
+      relayUrl: 'wss://private-api.briand.app/v1/sessions/sess-inflight-cp-1/worker',
+      workDir,
+      manifest: TEST_MANIFEST,
+      quoteProvider: new SoftwareFixtureQuoteProvider({ allowTestFixture: true }),
+      inference: makeMockInference(),
+      queueClient: {
+        putCheckpoint: async cp => {
+          savedCheckpoints.push(cp);
+          return { ok: true };
+        },
+        confirmCheckpoint: async ({ jobId }) => {
+          confirmed.push(jobId);
+          return { ok: true };
+        },
+        putResult: async () => ({ ok: true }),
+        putError: async () => ({ ok: true }),
+        postEvent: async () => ({ ok: true }),
+      },
+      dwnBackend: makeMockDwn({
+        async verifyDeviceDelegate(proof) {
+          return { valid: true, modules: proof.allowedProtocols };
+        },
+        async probeRecordVersion() {
+          return { status: 'missing' };
+        },
+        async execute(op) {
+          if (op.operation !== 'commit') return { records: [] };
+          callCount += 1;
+          if (callCount === 1) {
+            firstWriteStarted();
+            await firstReleasePromise;
+            return { committed: true, recordId: 'rec-inflight-1', dataCid: 'cid-inflight-1' };
+          }
+          secondWriteStarted();
+          await secondReleasePromise;
+          throw new Error('simulated remote write drop');
+        },
+      }),
+      webSocketCtor: harness.FakeWebSocket as unknown as new (url: string) => WebSocketLike,
+      nowMs: () => NOW_MS,
+      hardening: { env: {}, readMounts: () => `tmpfs ${workDir} tmpfs rw 0 0\n`, probeMetadata: async () => false },
+      poweroff: async () => {},
+    });
+
+    try {
+      await runtime.start();
+      harness.open();
+      await harness.waitForSent('worker_hello');
+      const dev = await performBrowserHandshake(harness, 'sess-inflight-cp-1', 'dv_inflight1', true);
+      const seal = await sealWorkerCredentials(dev.binding, dev.binding.pkW, {
+        ownerDid,
+        workspaceId,
+        grantGeneration: 1,
+        allowedProtocols: [BRIAND_PRIVATE_PROTOCOL_URI],
+        delegatedDwnSession: { delegatePortableDid: { uri: 'did:jwk:dv_inflight1' } },
+        kUser: encodeBase64Url(kUser),
+        keyId,
+        peerTimeSeconds: NOW_SEC,
+      });
+      harness.deliver({
+        type: 'ciphertext_frame',
+        v: 1,
+        sessionId: 'sess-inflight-cp-1',
+        deviceId: 'dv_inflight1',
+        frame: await dev.channel.sealFrame('seal_credentials', seal),
+      });
+      await harness.waitForSent('ciphertext_frame', 1);
+
+      const coord = (runtime as unknown as { coordinator: ConfidentialWorkerCoordinator }).coordinator;
+      const firstPromise = coord.executeBackgroundData(ownerDid, {
+        operation: 'commit',
+        module: BRIAND_PRIVATE_PROTOCOL_URI,
+        path: 'message',
+        operationId: 'op-inflight-1',
+        sourceJobId: 'job-inflight-01',
+        data: { text: 'hello' },
+      });
+      await firstStartedPromise;
+      assert.equal(savedCheckpoints.length, 1);
+      assert.equal(coord.isOperationInFlight('op-inflight-1'), true);
+
+      // Reconciling while the save is still running must skip it (no false safe_to_retry banner).
+      const duringFirst = await runtime.reconcileCheckpoints([savedCheckpoints[0]!.envelope]);
+      assert.deepEqual(duringFirst, []);
+
+      // Once the first write succeeds, it clears cleanly and is no longer marked in-flight.
+      releaseFirstWrite();
+      const firstResult = await firstPromise;
+      assert.equal(firstResult.committed, true);
+      assert.equal(coord.isOperationInFlight('op-inflight-1'), false);
+      assert.deepEqual(confirmed, ['job-inflight-01']);
+
+      // A second write that fails in executeDwn must clear its in-flight mark so reconcile DOES report safe_to_retry.
+      const secondPromise = coord.executeBackgroundData(ownerDid, {
+        operation: 'commit',
+        module: BRIAND_PRIVATE_PROTOCOL_URI,
+        path: 'message',
+        operationId: 'op-inflight-2',
+        sourceJobId: 'job-inflight-02',
+        data: { text: 'world' },
+      });
+      await secondStartedPromise;
+      assert.equal(savedCheckpoints.length, 2);
+      assert.deepEqual(await runtime.reconcileCheckpoints([savedCheckpoints[1]!.envelope]), []);
+
+      releaseSecondWrite();
+      await assert.rejects(secondPromise, /simulated remote write drop/);
+      assert.equal(coord.isOperationInFlight('op-inflight-2'), false);
+
+      const afterFailure = await runtime.reconcileCheckpoints([savedCheckpoints[1]!.envelope]);
+      assert.equal(afterFailure.length, 1);
+      assert.equal(afterFailure[0]!.state, 'safe_to_retry');
+      assert.equal(afterFailure[0]!.operationId, 'op-inflight-2');
+    } finally {
+      await runtime.initiateShutdown('explicit_stop');
+      await rm(workDir, { recursive: true, force: true });
+    }
+  });
+});

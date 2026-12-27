@@ -3,10 +3,11 @@ import type { AppJobContext, BackgroundJob } from '@briand/shared/background-job
 import { sha256Hex } from '@briand/shared/capability-contract';
 import { isPlatformModule, matchesModuleSearch } from '@briand/shared/module-directory';
 import { MAX_APP_REQUEST_LENGTH, type PersonalApp } from '@briand/shared/personal-apps';
-import { APPS_PROTOCOL_URI } from '@briand/shared/workspace-protocol';
 import { AlertCircle, LoaderCircle, Search, Sparkles, X } from 'lucide-react';
 import { browserBackground } from '../background-client';
 import type { AppDraft } from '../chat/types';
+import { SharedCollectionWarning } from '../confidential/SharedCollectionWarning';
+import { getActiveBriandProtocolUri } from '../confidential/vault';
 import { browserData, browserProtocols } from '../enbox';
 import { formatHost } from '../format';
 import { Modal, errorText } from '../shared/ui';
@@ -245,7 +246,7 @@ export default function AppCreator({
             ? `Update your “${draft.appName || 'personal'}” app.`
             : 'Save and build your personal app.',
         },
-        () => browserBackground.ensureReady([APPS_PROTOCOL_URI], 'write'),
+        () => browserBackground.ensureReady([getActiveBriandProtocolUri()], 'write'),
       );
       assertOwner();
       const job = await browserBackground.submit('apps.build', input, requestId);
@@ -473,6 +474,10 @@ export default function AppCreator({
         </div>
 
         <div className="app-creator-footer-wrap">
+          <SharedCollectionWarning
+            moduleUris={selected}
+            labels={Object.fromEntries(options.map(option => [option.protocol, option.label]))}
+          />
           {needsParent && (
             <div className="app-parent-hint" role="status">
               <AlertCircle size={16} aria-hidden="true" className="app-parent-hint-icon" />

@@ -1,5 +1,5 @@
-import { randomBytes } from 'node:crypto';
-import { mkdtemp, rm } from 'node:fs/promises';
+import { createHash, randomBytes } from 'node:crypto';
+import { mkdir, mkdtemp, rm } from 'node:fs/promises';
 import { tmpdir } from 'node:os';
 import { join } from 'node:path';
 import { Enbox } from '@enbox/api';
@@ -10,6 +10,11 @@ import { DidDht, DidJwk, UniversalResolver, createDidDhtMethod, type DidDhtNetwo
 import type { EnboxRpc } from '@enbox/dwn-clients';
 import { ProfileModule } from '@enbox/modules';
 import { PROFILE_PROTOCOL_URI } from '@briand/shared/module-directory';
+import {
+  BriandPrivateProtocol,
+  BRIAND_PRIVATE_PROTOCOL_URI,
+  privateInternalWorkspaceBundle,
+} from '@briand/shared/briand-private-protocol';
 import { BRIAND_PROTOCOL_URI, BriandProtocol } from '@briand/shared/briand-protocol';
 import { internalWorkspaceBundle } from '@briand/shared/workspace-protocol';
 import { normalizeDwnEndpoints, resolveOwnerDwnEndpoints } from '../../dwn-endpoints.js';
@@ -68,6 +73,8 @@ export interface DelegatedDwnSessionPoolOptions {
   now?: () => number;
   /** Only the isolated background service opts into writes. MCP pools stay read-only. */
   backgroundWrites?: boolean;
+  /** Optional parent directory for ephemeral agent temp dirs (RAM-only tmpfs inside TDX guests). */
+  tempRootDir?: string;
   additionalModules?: readonly ModulePermissionRequest[];
 }
 
@@ -214,18 +221,20 @@ export class DelegatedDwnSessionPool {
     input: DirectDelegatedSessionInput,
     backgroundWrites: boolean,
   ): ModulePermissionRequest[] {
-    const scopeUris = new Set<string>([
-      BRIAND_PROTOCOL_URI,
-      ...(input.session.scopeProtocols ?? []),
-      ...(input.allowedProtocols ?? []),
-    ]);
+    const scopeInput = [...(input.session.scopeProtocols ?? []), ...(input.allowedProtocols ?? [])];
+    const hasPrivate = scopeInput.includes(BRIAND_PRIVATE_PROTOCOL_URI);
+    const hasStandard = scopeInput.includes(BRIAND_PROTOCOL_URI);
+    const includeStandard = !hasPrivate || hasStandard;
+    const scopeUris = new Set<string>([...(includeStandard ? [BRIAND_PROTOCOL_URI] : []), ...scopeInput]);
     const permissions = backgroundWrites ? (['read', 'write'] as const) : (['read'] as const);
-    const internalUris = new Set<string>([BRIAND_PROTOCOL_URI, PROFILE_PROTOCOL_URI]);
+    const internalUris = new Set<string>([BRIAND_PROTOCOL_URI, BRIAND_PRIVATE_PROTOCOL_URI, PROFILE_PROTOCOL_URI]);
     const catalogModules = [...scopeUris]
       .filter(uri => !internalUris.has(uri))
       .flatMap(uri => {
         const known =
-          internalWorkspaceBundle(uri) ?? ALL_SERVER_DIRECTORY_BUNDLES.find(bundle => bundle.definition.module === uri);
+          privateInternalWorkspaceBundle(uri) ??
+          internalWorkspaceBundle(uri) ??
+          ALL_SERVER_DIRECTORY_BUNDLES.find(bundle => bundle.definition.module === uri);
         return known ? [known] : [];
       })
       .map(b => ({
@@ -234,8 +243,12 @@ export class DelegatedDwnSessionPool {
       }));
 
     const defaultsByUri = new Map<string, ModulePermissionRequest>();
+    const corePermissions = backgroundWrites ? (['read', 'write', 'delete'] as const) : permissions;
     for (const req of [
-      { module: BriandProtocol, permissions: backgroundWrites ? (['read', 'write', 'delete'] as const) : permissions },
+      ...(scopeUris.has(BRIAND_PROTOCOL_URI) ? [{ module: BriandProtocol, permissions: corePermissions }] : []),
+      ...(scopeUris.has(BRIAND_PRIVATE_PROTOCOL_URI)
+        ? [{ module: BriandPrivateProtocol, permissions: corePermissions }]
+        : []),
       ...(scopeUris.has(PROFILE_PROTOCOL_URI) ? [{ module: ProfileModule, permissions: ['read'] as const }] : []),
       ...catalogModules,
       ...(this.options.additionalModules ?? []),
@@ -308,7 +321,9 @@ export class DelegatedDwnSessionPool {
       if (staleDestroy) await staleDestroy;
       await this.pruneCacheIfNeeded(cacheKey);
       const dwnEndpoints = await this.selectedDwnEndpoints(input.ownerDid, session.dwnEndpoints);
-      tempDir = await mkdtemp(join(tmpdir(), 'enbox-mcp-delegate-'));
+      const tempRoot = this.options.tempRootDir ?? tmpdir();
+      await mkdir(tempRoot, { recursive: true, mode: 0o700 });
+      tempDir = await mkdtemp(join(tempRoot, 'enbox-mcp-delegate-'));
       agent = await this.createEphemeralAgent(tempDir, input.ownerDid, session.providerDid, backgroundWrites);
       const modules = this.buildModulePermissionRequests(input, backgroundWrites);
 
@@ -412,7 +427,23 @@ export class DelegatedDwnSessionPool {
     }
 
     const backgroundWrites = input.backgroundWrites ?? Boolean(this.options.backgroundWrites);
-    const cacheKey = `${input.ownerDid}\0${input.contextId}\0${input.grantGeneration}\0${backgroundWrites ? 'rw' : 'ro'}`;
+    const delegateUri = delegatePortableDid.uri ?? '';
+    const grantsFingerprint = createHash('sha256')
+      .update(
+        JSON.stringify(
+          delegateGrants
+            .map(grant => {
+              const g = grant as { recordId?: unknown; descriptor?: unknown };
+              return {
+                recordId: typeof g?.recordId === 'string' ? g.recordId : '',
+                descriptor: g?.descriptor ?? null,
+              };
+            })
+            .sort((a, b) => a.recordId.localeCompare(b.recordId)),
+        ),
+      )
+      .digest('hex');
+    const cacheKey = `${input.ownerDid}\0${input.contextId}\0${input.grantGeneration}\0${backgroundWrites ? 'rw' : 'ro'}\0${delegateUri}\0${grantsFingerprint}`;
 
     for (let attempt = 0; attempt < 3; attempt += 1) {
       const existing = this.slots.get(cacheKey);

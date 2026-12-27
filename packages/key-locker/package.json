@@ -1,0 +1,12 @@
+{
+  "name": "@briand/key-locker",
+  "version": "0.1.0",
+  "private": true,
+  "type": "module",
+  "license": "AGPL-3.0",
+  "description": "2-VM active/backup Google Cloud Intel TDX Key Locker service for static ~16 KB delegated credential bundles.",
+  "scripts": {
+    "check": "tsc --noEmit",
+    "test": "node --import tsx --test src/*.test.ts"
+  }
+}

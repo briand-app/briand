@@ -1,11 +1,14 @@
 import React from 'react';
 import ReactDOM from 'react-dom/client';
 import { prepareBrowserStartup } from './browser-startup';
+import { installConfidentialEgressGuard } from './confidential/transport';
 import { ErrorBoundary } from './shared/ErrorBoundary';
 import './theme';
 import '@fontsource-variable/dm-sans';
 import '@fontsource-variable/fraunces/full.css';
 import './styles.css';
+
+installConfidentialEgressGuard();
 
 window.addEventListener('vite:preloadError', event => {
   event.preventDefault();

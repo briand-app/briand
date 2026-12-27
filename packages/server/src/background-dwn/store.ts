@@ -1,3 +1,4 @@
+import { AsyncLocalStorage } from 'node:async_hooks';
 import type { DatabaseSync } from 'node:sqlite';
 import { DwnResponseError, type Enbox } from '@enbox/api';
 import {
@@ -15,7 +16,14 @@ import {
 import { handleWriteNotebook, readNotebookPage } from './notebook.js';
 import { assertNotForgotten, forgetOutboxSources, initBackgroundDwnSchema } from './outbox.js';
 import { handleModuleOperation } from './records.js';
-import { BackgroundDwnError, remoteError, type BackgroundDwnStoreOptions, type OutboxContext } from './types.js';
+import {
+  BackgroundDwnError,
+  remoteError,
+  type BackgroundDwnExecuteHooks,
+  type BackgroundDwnStoreOptions,
+  type OutboxContext,
+  type PreparedOutboxCheckpoint,
+} from './types.js';
 
 /** Per-account worker outbox. A signed, encrypted RecordsWrite is durably saved
  * BEFORE it is sent; retries replay that exact record instead of minting a new
@@ -25,6 +33,9 @@ export class BackgroundDwnStore {
   private readonly db: DatabaseSync;
   private readonly inFlight = new Map<string, Promise<BackgroundDataResult>>();
   private readonly importedDefinitions = new WeakMap<Enbox, Set<string>>();
+  private readonly beforeSendAls = new AsyncLocalStorage<
+    ((checkpoint: PreparedOutboxCheckpoint) => Promise<void>) | undefined
+  >();
   private readonly ctx: OutboxContext;
 
   constructor(private readonly options: BackgroundDwnStoreOptions) {
@@ -35,6 +46,10 @@ export class BackgroundDwnStore {
       importedDefinitions: this.importedDefinitions,
       resolveBundle: (module, enbox) => this.options.resolveBundle(module, enbox),
       runSingleFlight: (key, fn) => this.runSingleFlight(key, fn),
+      onBeforeSend: async checkpoint => {
+        const hook = this.beforeSendAls.getStore();
+        if (hook) await hook(checkpoint);
+      },
     };
   }
 
@@ -43,6 +58,7 @@ export class BackgroundDwnStore {
     op: BackgroundDataOperation,
     assertActive: () => void = () => {},
     timing?: { sessionMs?: number },
+    hooks?: BackgroundDwnExecuteHooks,
   ): Promise<BackgroundDataResult> {
     const outerActive = assertActive;
     assertActive = () => {
@@ -68,25 +84,28 @@ export class BackgroundDwnStore {
     const session = await acquire(asked);
     const normalizeError = (err: unknown): unknown =>
       err instanceof DwnResponseError ? remoteError(err.status.code) : err;
-    try {
-      return await this.perform(op, assertActive, session.enbox, session.allowedModules);
-    } catch (rawError) {
-      const error = normalizeError(rawError);
-      if (asked || !(error instanceof BackgroundDwnError) || !(error as { refused?: boolean }).refused) throw error;
-      // Refused. Now ask, which finds a session that still stands (the worker remembers which one was refused and
-      // passes over it from here on). The operation is then made again on that session: a read always, a write
-      // when the refusal came before anything was sent. When no session stands, the DWN's refusal is the answer.
-      const standing = await acquire(true).catch(() => undefined);
-      const unsent = Boolean((error as { unsent?: boolean }).unsent);
-      if (!standing || !(getBackgroundDataOperationMeta(op).retryWithBackupSession || unsent)) {
-        throw error;
-      }
+    const run = async (): Promise<BackgroundDataResult> => {
       try {
-        return await this.perform(op, assertActive, standing.enbox, standing.allowedModules);
-      } catch (retryError) {
-        throw normalizeError(retryError);
+        return await this.perform(op, assertActive, session.enbox, session.allowedModules);
+      } catch (rawError) {
+        const error = normalizeError(rawError);
+        if (asked || !(error instanceof BackgroundDwnError) || !(error as { refused?: boolean }).refused) throw error;
+        // Refused. Now ask, which finds a session that still stands (the worker remembers which one was refused and
+        // passes over it from here on). The operation is then made again on that session: a read always, a write
+        // when the refusal came before anything was sent. When no session stands, the DWN's refusal is the answer.
+        const standing = await acquire(true).catch(() => undefined);
+        const unsent = Boolean((error as { unsent?: boolean }).unsent);
+        if (!standing || !(getBackgroundDataOperationMeta(op).retryWithBackupSession || unsent)) {
+          throw error;
+        }
+        try {
+          return await this.perform(op, assertActive, standing.enbox, standing.allowedModules);
+        } catch (retryError) {
+          throw normalizeError(retryError);
+        }
       }
-    }
+    };
+    return hooks?.onBeforeSend ? this.beforeSendAls.run(hooks.onBeforeSend, run) : run();
   }
 
   private async perform(

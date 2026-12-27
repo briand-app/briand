@@ -8,6 +8,12 @@
   "exports": {
     "./memory-extraction-rules.js": "./src/memory-extraction-rules.mjs",
     "./memory-extraction-rules": "./src/memory-extraction-rules.mjs",
+    "./briand-private-protocol.js": "./src/briand-private-protocol.ts",
+    "./briand-private-protocol": "./src/briand-private-protocol.ts",
+    "./confidential-channel.js": "./src/confidential-channel.ts",
+    "./confidential-channel": "./src/confidential-channel.ts",
+    "./confidential-attestation.js": "./src/confidential-attestation.ts",
+    "./confidential-attestation": "./src/confidential-attestation.ts",
     "./*.js": "./src/*.ts",
     "./*": "./src/*.ts"
   },
@@ -21,6 +27,7 @@
     "@enbox/modules": "0.2.131"
   },
   "scripts": {
-    "check": "tsc --noEmit"
+    "check": "tsc --noEmit",
+    "test": "node --import tsx --test src/*.test.ts"
   }
 }

@@ -1,8 +1,13 @@
 import { BrowserConnectHandler, DEFAULT_WALLETS, type Enbox, defineApplicationManifest } from '@enbox/browser';
 import { authoredModuleDefinitionsEqual } from '@enbox/dwn-sdk-js';
-import { BRIAND_PROTOCOL_URI, BriandApplication } from '@briand/shared/briand-protocol';
 import { PROFILE_PROTOCOL_URI } from '@briand/shared/module-directory';
 import type { ModuleAccess, ProtocolBundle } from '@briand/shared/record-schema';
+import { isConfidentialMode } from '../confidential/config';
+import {
+  getActiveBriandApplication,
+  getActiveBriandProtocolUri,
+  isActiveCoreBriandModule,
+} from '../confidential/vault';
 import {
   ACCESS_PERMISSIONS as accessPermissions,
   browserTypedProtocol,
@@ -30,7 +35,7 @@ function browserRedirectUri(): string | undefined {
 /** The first connect uses the SDK's standard modal; every later wallet request uses Briand's approval dialog. */
 export function walletConnectHandler() {
   const wallet = {
-    appName: 'Briand',
+    appName: isConfidentialMode() ? 'Private Briand' : 'Briand',
     appIcon: new URL('/favicon.svg', location.origin).href,
     walletUrl: DEFAULT_WALLET_URL,
     relayWalletPath: '/connect/app',
@@ -72,7 +77,7 @@ export function baseIdentityBundles(): ProtocolBundle[] {
 export function buildApplicationManifest(bundles: ApprovedBundle[]) {
   const merged = new Map<string, ApprovedBundle>();
   for (const bundle of [...baseIdentityBundles(), ...bundles]) merged.set(bundle.definition.module, bundle);
-  const core = [...BriandApplication.modules];
+  const core = [...getActiveBriandApplication().modules];
   const coreUris = new Set<string>(core.map(entry => entry.module.definition.module));
   const allBundles = [...merged.values()];
   const personal = allBundles
@@ -142,10 +147,13 @@ export async function computeCoreAccessStatus(api: Enbox, bundles: ApprovedBundl
   // An optional module can expire independently. A missing optional grant
   // should surface when that module is used, without blocking ordinary chat.
   const application = buildApplicationManifest(bundles);
-  const required = new Set([BRIAND_PROTOCOL_URI]);
   const checks = await Promise.all(
     application.modules
-      .filter(entry => required.has(entry.module.definition.module))
+      .filter(
+        entry =>
+          isActiveCoreBriandModule(entry.module.definition.module) ||
+          entry.module.definition.module === getActiveBriandProtocolUri(),
+      )
       .map(async entry => {
         const defStatus = await inspectModuleDefinition(api, entry.module.definition);
         if (defStatus === 'tenant-inactive') return 'tenant-inactive' as const;

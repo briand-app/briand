@@ -1,4 +1,5 @@
-import { BriandProtocol, type JsonData, type PurgeTombstoneRecord } from '@briand/shared/briand-protocol';
+import type { JsonData, PurgeTombstoneRecord } from '@briand/shared/briand-protocol';
+import { getActiveBriandProtocol } from '../confidential/vault';
 import { ownerDidHash, type ActorOriginClass, type ActorProvenance } from '@briand/shared/capability-contract';
 import {
   computeMemoryRevisionFingerprint,
@@ -33,7 +34,7 @@ async function patchMemoryRecord(
   owner: string,
 ): Promise<Memory> {
   const api = await client.localAccess(owner);
-  const local = await api.using(BriandProtocol).records.read('memory', id);
+  const local = await api.using(getActiveBriandProtocol()).records.read('memory', id);
   if (local) return client.updateDurable<Memory>('memory', id, changes, owner);
   return client.update<Memory>('memory', id, changes, owner);
 }
@@ -78,7 +79,9 @@ export async function readPurgedTargetDigests(client: BrowserDataClient, expecte
   const localList = (await client.readLocalState<string[]>(owner, 'purge-tombstones')) || [];
   for (const item of localList) if (typeof item === 'string' && item) digests.add(item);
   try {
-    const page = await api.using(BriandProtocol).records.query('purge', { from: owner, pagination: { limit: 100 } });
+    const page = await api
+      .using(getActiveBriandProtocol())
+      .records.query('purge', { from: owner, pagination: { limit: 100 } });
     for await (const rec of iterateRecordPage<any>(page)) {
       const val = typeof rec.value === 'function' ? await rec.value() : rec;
       if (typeof val?.targetDigest === 'string' && val.targetDigest) digests.add(val.targetDigest);
@@ -126,9 +129,10 @@ export async function writePurgeTombstone(
     await client.writeLocalState(owner, 'purge-tombstones', merged);
   });
   try {
-    if (await client.isAuthorized(BriandProtocol.definition.module)) {
+    const activeProtocol = getActiveBriandProtocol();
+    if (await client.isAuthorized(activeProtocol.definition.module)) {
       await api
-        .using(BriandProtocol)
+        .using(activeProtocol)
         .records.create('purge', { from: owner, tags: { key: targetDigest }, data: tombstone });
     }
   } catch {

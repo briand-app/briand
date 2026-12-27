@@ -10,6 +10,8 @@ import {
   openNavigation,
 } from './background-api-mock';
 
+const futureSeatExpiry = (days = 30) => new Date(Date.now() + days * 86_400_000).toISOString();
+
 const makeEntitlements = (overrides: Record<string, unknown> = {}) => ({
   accountId: 'did:jwk:user',
   suspended: false,
@@ -23,7 +25,7 @@ const makeEntitlements = (overrides: Record<string, unknown> = {}) => ({
   ...overrides,
 });
 
-const makeRedeemSuccess = (vmSeatExpiresAt = '2027-01-16T23:59:59.000Z') => ({
+const makeRedeemSuccess = (vmSeatExpiresAt = futureSeatExpiry(30)) => ({
   redeemed: { redeemedCount: 2, addedVmDays: 30, addedLlmMicros: 5_000_000 },
   status: makeEntitlements({
     vmSeatExpiresAt,
@@ -233,7 +235,7 @@ test('shows friendly AI credits message on 402 and renders Plan & Credits, Works
     },
     overview: makeAccountOverview({
       entitlements: makeEntitlements({
-        vmSeatExpiresAt: '2026-12-30T00:00:00.000Z',
+        vmSeatExpiresAt: futureSeatExpiry(30),
         vmSeatActive: true,
         llmGrantedMicros: 5_000_000,
         llmSpentMicros: 1_500_000,
@@ -289,7 +291,7 @@ test('shows friendly AI credits message on 402 and renders Plan & Credits, Works
               messageCount: 142,
               maxMessages: null,
             },
-            leases: [{ bytes: 50 * 1024 * 1024, expiresAt: '2027-11-24T00:00:00.000Z' }],
+            leases: [{ bytes: 50 * 1024 * 1024, expiresAt: futureSeatExpiry(365) }],
             server: 'cf-dwn',
             maxFileSize: null,
             registrationRequired: true,
@@ -622,7 +624,7 @@ test('prioritizes pending Briand credit recovery in Settings, blocks competing i
       overviewCalls += 1;
       return makeAccountOverview({
         entitlements: makeEntitlements({
-          vmSeatExpiresAt: llmRemainingMicros > 0 ? '2027-01-15T00:00:00.000Z' : null,
+          vmSeatExpiresAt: llmRemainingMicros > 0 ? futureSeatExpiry(30) : null,
           vmSeatActive: llmRemainingMicros > 0,
           llmGrantedMicros: llmRemainingMicros,
           llmRemainingMicros,
@@ -636,7 +638,7 @@ test('prioritizes pending Briand credit recovery in Settings, blocks competing i
       return route.fulfill({ status: 409, json: { error: 'Token already spent.', code: 'TOKEN_ALREADY_SPENT' } });
     }
     llmRemainingMicros = 5_000_000;
-    return route.fulfill({ json: makeRedeemSuccess('2027-01-15T00:00:00.000Z') });
+    return route.fulfill({ json: makeRedeemSuccess(futureSeatExpiry(30)) });
   });
 
   await page.goto('/?view=settings');
@@ -877,12 +879,12 @@ test('gateway-only pending credit retry on reload makes zero Mint config calls a
         redeemed: {
           addedVmDays: 30,
           addedLlmMicros: 0,
-          vmSeatExpiresAt: '2027-01-16T23:59:59.000Z',
+          vmSeatExpiresAt: futureSeatExpiry(30),
           llmGrantedMicros: 0,
         },
         status: {
           vmSeatActive: true,
-          vmSeatExpiresAt: '2027-01-16T23:59:59.000Z',
+          vmSeatExpiresAt: futureSeatExpiry(30),
           llmRemainingMicros: 0,
           llmGrantedMicros: 0,
           llmUsedMicros: 0,

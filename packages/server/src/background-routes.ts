@@ -53,16 +53,22 @@ export function createBackgroundRouter(options: {
     }
   });
   router.get('/machine/status', async (req, res) => {
+    if (!(workspace.coordinator as { fleetLedger?: unknown }).fleetLedger) {
+      throw new TurnError(404, 'Machine lifecycle endpoints are unavailable in confidential mode.');
+    }
     res.json({ machine: await workspace.coordinator.getMachineStatus(owner(req)) });
   });
   router.post('/machine/wake', async (req, res) => {
+    if (!(workspace.coordinator as { fleetLedger?: unknown }).fleetLedger) {
+      throw new TurnError(404, 'Machine lifecycle endpoints are unavailable in confidential mode.');
+    }
     exact(req.body ?? {}, []);
     const accountId = owner(req);
     const machine = await workspace.coordinator.wakeMachine(accountId);
     const row = workspace.coordinator.fleetLedger.getMachine(accountId);
     res.json({ machine: workspace.coordinator.toPublicMachineStatus(machine, row) });
   });
-  router.post('/forget', (req, res) => {
+  router.post('/forget', async (req, res) => {
     exact(req.body, ['recordIds', 'conversationIds']);
     const idList = (value: unknown, label: string, maxItems = 200): string[] => {
       if (value === undefined) return [];
@@ -72,7 +78,7 @@ export function createBackgroundRouter(options: {
     };
     const recordIds = idList(req.body.recordIds, 'record IDs', 200);
     const conversationIds = idList(req.body.conversationIds, 'conversation IDs', 50);
-    res.json(workspace.coordinator.purgeOwner(owner(req), { recordIds, conversationIds }));
+    res.json(await workspace.coordinator.purgeOwner(owner(req), { recordIds, conversationIds }));
   });
   router.get('/jobs', (req, res) =>
     res.json({ jobs: workspace.coordinator.jobs.list(owner(req)), inferenceReady: Boolean(workspace.inference) }),
@@ -507,8 +513,11 @@ export function createBackgroundRouter(options: {
           { code: error.code },
         ),
       );
-    if (error instanceof JobExecutionError)
-      return next(Object.assign(new TurnError(error.retryable ? 503 : 422, error.message), { code: error.code }));
+    if (error instanceof JobExecutionError) {
+      const status =
+        error.code === 'LLM_CREDITS_REQUIRED' || error.code === 'VM_SEAT_REQUIRED' ? 402 : error.retryable ? 503 : 422;
+      return next(Object.assign(new TurnError(status, error.message), { code: error.code }));
+    }
     next(error);
   });
   return router;

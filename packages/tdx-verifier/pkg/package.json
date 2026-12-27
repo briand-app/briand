@@ -1,0 +1,17 @@
+{
+  "name": "briand-tdx-verifier",
+  "type": "module",
+  "description": "Offline Intel TDX Quote v4/v5, PCS collateral, TDAttributes, MR_OWNER, and CCEL replay verifier compiled to WASM.",
+  "version": "0.1.0",
+  "license": "AGPL-3.0",
+  "files": [
+    "briand_tdx_verifier_bg.wasm",
+    "briand_tdx_verifier.js",
+    "briand_tdx_verifier.d.ts"
+  ],
+  "main": "briand_tdx_verifier.js",
+  "types": "briand_tdx_verifier.d.ts",
+  "sideEffects": [
+    "./snippets/*"
+  ]
+}

@@ -1,0 +1,61 @@
+{
+  "label": "sb-off",
+  "redactions": [
+    "natIP removed",
+    "ephemeral ssh-keys removed",
+    "operator email excluded"
+  ],
+  "machineType": "c3-standard-4",
+  "confidentialInstanceConfig": {
+    "confidentialInstanceType": "TDX"
+  },
+  "shieldedInstanceConfig": {
+    "enableIntegrityMonitoring": true,
+    "enableSecureBoot": false,
+    "enableVtpm": true
+  },
+  "scheduling": {
+    "automaticRestart": false,
+    "onHostMaintenance": "TERMINATE",
+    "preemptible": false,
+    "provisioningModel": "STANDARD"
+  },
+  "kernel": "7.0.0-1022-gcp #24~24.04.1-Ubuntu",
+  "sourceImage": "ubuntu-2404-noble-amd64-v20261222",
+  "timings": {
+    "label": "sb-off",
+    "apiCreateMs": 9934,
+    "postApiToSshMs": 38527,
+    "totalCreateToSshMs": 48461
+  },
+  "systemdAnalyze": "1.314s kernel + 13.980s userspace = 15.295s",
+  "postDhcpMetadataBlock": "PASS_BLOCKED",
+  "externalHttpsAfterBlock": "PASS_REACHABLE",
+  "provider": "tdx_guest",
+  "quoteVersion": 4,
+  "quoteBytes": 8000,
+  "quoteSha256": "0c140f0480177d37d287881f6e578d8ece29a4bd62f3b9951441f6ef5a13e56f",
+  "reportDataAscii": "briand-step1-synthetic-proof-00000000000000000000000000000000000",
+  "tdAttributesHexLe": "0x10000000",
+  "mrTd": "8fd75eca6224a7adfb22d3c65d41cd0e8ba0e5d9a67d97f084fafa9aa2c1eff61829137cfd58e7e3cdaa7602c58912c5",
+  "mrOwner": "3f5528813bd30549d4f74d8995459b3068657e744016972b6348b94fe13f9651cd6e2c362245a52df51be92bb4c292bd",
+  "pzid": {
+    "projectNumber": 1018323314383,
+    "zone": "us-central1-a",
+    "instanceId": "2388010074548373083",
+    "canonicalPayload": "{\"instanceId\":2388010074548373083,\"numericalProjectId\":1018323314383,\"zone\":\"us-central1-a\"}",
+    "expectedMrOwnerSha384": "3f5528813bd30549d4f74d8995459b3068657e744016972b6348b94fe13f9651cd6e2c362245a52df51be92bb4c292bd",
+    "matchesQuoteMrOwner": true
+  },
+  "rtmrs": [
+    "11e3a24fc7cf970c5b238a795db6dc5ff79b706575c0a6b717d39f56925dffc22c8be2eeff278f37e3a2e6f70381ff38",
+    "e8264474692183614cc18523145bbfd5953475211aba74bbd8a7e1f04e609396a60775e20f27aba51bbc1db60a4a8c0a",
+    "4713a81c9b66bdb4e15ff4e2524abbe20d4372982c32e4d920d582616f4ab891503ee8a375913e543dd80dd778ee1ef8",
+    "000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000"
+  ],
+  "ccelTableBytes": 56,
+  "ccelDataBytes": 262144,
+  "ccelActiveEventCount": 112,
+  "ccelActiveBytes": 43347,
+  "disposableVmDeleted": true
+}

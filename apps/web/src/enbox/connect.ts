@@ -5,13 +5,13 @@ import {
   getPendingRedirectConnectType,
 } from '@enbox/browser';
 import { authoredModuleDefinitionsEqual } from '@enbox/dwn-sdk-js';
-import { BRIAND_PROTOCOL_URI } from '@briand/shared/briand-protocol';
 import {
   requestedAccess,
   type ModuleAccess,
   type ModuleAccessRequest,
   type ProtocolBundle,
 } from '@briand/shared/record-schema';
+import { getActiveBriandProtocolUri, isActiveCoreBriandModule } from '../confidential/vault';
 import { ACCESS_PERMISSIONS as accessPermissions } from '../browser-protocols';
 import { isConnectCancelledError } from '../error-text';
 import { describeNextApproval } from '../wallet-approval';
@@ -189,9 +189,9 @@ export async function connectWallet(
         ? fullApplication.modules.filter(
             entry =>
               requestedUris.has(entry.module.definition.module) ||
-              (includeCore && entry.module.definition.module === BRIAND_PROTOCOL_URI),
+              (includeCore && isActiveCoreBriandModule(entry.module.definition.module)),
           )
-        : fullApplication.modules.filter(entry => entry.module.definition.module === BRIAND_PROTOCOL_URI);
+        : fullApplication.modules.filter(entry => isActiveCoreBriandModule(entry.module.definition.module));
 
       const missingEntries = (
         await Promise.all(
@@ -201,7 +201,7 @@ export async function connectWallet(
               ? accessPermissions[requestedAccess(access, moduleUri)]
               : entry.permissions;
             // Proactively refresh core Briand permissions alongside a newly requested collection when expiring soon.
-            if (moduleUri === BRIAND_PROTOCOL_URI && previous.connection === 'expiring-soon') {
+            if (isActiveCoreBriandModule(moduleUri) && previous.connection === 'expiring-soon') {
               return { module: entry.module, permissions };
             }
             const missing = (
@@ -240,7 +240,7 @@ export async function connectWallet(
       // Tell Briand's approval dialog what is new, and whether this renews access too.
       const asked = new Set(targetApplication.modules.map(entry => entry.module.definition.module));
       describeNextApproval({
-        renewing: !canIncrementalRefresh || !additions.length || asked.has(BRIAND_PROTOCOL_URI),
+        renewing: !canIncrementalRefresh || !additions.length || asked.has(getActiveBriandProtocolUri()),
         added: [...requestedUris].filter(uri => asked.has(uri) && (canIncrementalRefresh || !approvedBefore.has(uri))),
       });
     }

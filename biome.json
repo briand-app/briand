@@ -12,7 +12,8 @@
       "!**/.turbo",
       "!packages/modules",
       "!apps/web/public",
-      "!packages/microapp-runtime/template/dist"
+      "!packages/microapp-runtime/template/dist",
+      "!packages/tdx-verifier/pkg"
     ]
   },
   "formatter": {
