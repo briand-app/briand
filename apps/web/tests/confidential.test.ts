@@ -150,6 +150,7 @@ async function makeSignedManifest(
       rejectMigratable: true,
     },
     trustRootsSha256: 'cc'.repeat(32),
+    secureBootMode: 'custom-uefi',
     buildFingerprint: 'sha256:test-fingerprint',
     ...rest,
   };
