@@ -1,0 +1,601 @@
+#!/usr/bin/env node
+// Minimal root-owned Unix-socket supervisor daemon for gVisor (`runsc`) sandboxing.
+//
+// `briand-worker.service` runs as unprivileged `briand` (UID 1000) with
+// `NoNewPrivileges=yes` and `user.max_user_namespaces=0`, so it cannot invoke
+// `runsc --rootless=false` directly. This daemon keeps `runsc` mediation strictly
+// root-owned over `/run/briand-sandbox.sock` (`0660 root:briand`) with
+// `PrivateNetwork=yes` (zero network access).
+//
+// Zero user code, args, stdout, or stderr are ever logged.
+'use strict';
+
+const { spawn } = require('node:child_process');
+const crypto = require('node:crypto');
+const fs = require('node:fs');
+const net = require('node:net');
+const path = require('node:path');
+
+const SOCKET_PATH = process.env.BRIAND_SANDBOX_SOCKET || '/run/briand-sandbox.sock';
+const SOCKET_GROUP = process.env.BRIAND_SOCKET_GROUP || 'briand';
+const RUNSC_PATH = process.env.BRIAND_RUNSC_PATH || '/usr/bin/runsc';
+const ALLOWED_WORKDIR_ROOTS = (process.env.BRIAND_SANDBOX_ALLOWED_ROOTS || '/tmp,/var/lib/briand')
+  .split(',')
+  .map(s => s.trim())
+  .filter(Boolean);
+const ALLOWED_RO_BIND_ROOTS = (process.env.BRIAND_SANDBOX_ALLOWED_RO_ROOTS || '/opt/briand-worker/node_modules')
+  .split(',')
+  .map(s => s.trim())
+  .filter(Boolean);
+const MAX_REQUEST_BYTES = 65_536;
+const READ_TIMEOUT_MS = 5_000;
+const MAX_CONCURRENT = 2;
+const SANDBOX_UID = 65_534;
+const SANDBOX_GID = 65_534;
+const WORKER_UID = 1000;
+const DEFAULT_HOST_RO_DIRS = ['/usr', '/lib', '/lib64', '/bin'];
+
+const ALWAYS_BLOCKED_SYSCALLS = new Set([
+  'ptrace', 'process_vm_readv', 'process_vm_writev', 'userfaultfd', 'memfd_secret',
+  'keyctl', 'add_key', 'request_key', 'bpf', 'perf_event_open', 'kexec_load',
+  'kexec_file_load', 'init_module', 'finit_module', 'delete_module', 'mount',
+  'umount2', 'pivot_root', 'unshare', 'setns', 'chroot', 'open_by_handle_at',
+  'name_to_handle_at', 'io_uring_setup', 'io_uring_enter', 'io_uring_register',
+  'socket', 'connect', 'bind', 'listen', 'accept', 'accept4', 'sendto', 'recvfrom',
+  'reboot', 'swapon', 'swapoff', 'settimeofday', 'clock_settime',
+]);
+
+const BASE_SAFE_SYSCALLS = [
+  'read', 'write', 'openat', 'close', 'stat', 'fstat', 'lstat', 'newfstatat', 'lseek',
+  'mmap', 'mprotect', 'munmap', 'brk', 'rt_sigaction', 'rt_sigprocmask', 'rt_sigreturn',
+  'sigaltstack', 'ioctl', 'pread64', 'pwrite64', 'readv', 'writev', 'access', 'faccessat',
+  'faccessat2', 'pipe', 'pipe2', 'dup', 'dup2', 'dup3', 'fcntl', 'flock', 'fsync',
+  'fdatasync', 'truncate', 'ftruncate', 'getdents', 'getdents64', 'getcwd', 'chdir',
+  'fchdir', 'rename', 'renameat', 'renameat2', 'mkdir', 'mkdirat', 'rmdir', 'unlink',
+  'unlinkat', 'symlink', 'symlinkat', 'readlink', 'readlinkat', 'chmod', 'fchmod',
+  'fchmodat', 'utimensat', 'statx', 'futex', 'set_tid_address', 'set_robust_list',
+  'get_robust_list', 'rseq', 'getpid', 'gettid', 'getppid', 'getuid', 'geteuid', 'getgid',
+  'getegid', 'getgroups', 'exit', 'exit_group', 'wait4', 'waitid', 'clock_gettime',
+  'clock_getres', 'gettimeofday', 'nanosleep', 'clock_nanosleep', 'epoll_create',
+  'epoll_create1', 'epoll_ctl', 'epoll_wait', 'epoll_pwait', 'eventfd', 'eventfd2',
+  'poll', 'ppoll', 'select', 'pselect6', 'getrandom', 'prlimit64', 'getrlimit',
+  'arch_prctl', 'sched_yield', 'sched_getaffinity', 'madvise', 'membarrier', 'preadv',
+  'pwritev', 'statfs', 'fstatfs', 'sysinfo', 'uname', 'prctl', 'clone', 'execve',
+  'sigaction', 'fadvise64',
+];
+
+const PROFILE_EXTRA_SYSCALLS = {
+  run_code: ['clone3', 'tkill', 'tgkill'],
+  build_mjs: ['clone3', 'tkill', 'tgkill', 'vfork', 'fork'],
+  pdftoppm: ['clone3', 'tkill', 'tgkill'],
+  ffmpeg: ['clone3', 'tkill', 'tgkill', 'futex_waitv'],
+  sharp: ['clone3', 'tkill', 'tgkill'],
+};
+
+const PROFILE_ALLOWED_BINARIES = {
+  run_code: ['node', 'bun'],
+  build_mjs: ['node', 'bun'],
+  pdftoppm: ['pdftoppm'],
+  ffmpeg: ['ffmpeg', 'ffprobe'],
+  sharp: ['node', 'bun'],
+};
+
+function logEvent(event, code, profile) {
+  const rec = { event, ts: new Date().toISOString() };
+  if (code) rec.code = code;
+  if (profile) rec.profile = profile;
+  process.stdout.write(`${JSON.stringify(rec)}\n`);
+}
+
+function resolveGroupId(groupName) {
+  if (/^\d+$/.test(groupName)) return Number.parseInt(groupName, 10);
+  const lines = fs.readFileSync('/etc/group', 'utf8').split('\n');
+  for (const line of lines) {
+    if (!line || line.startsWith('#')) continue;
+    const parts = line.split(':');
+    if (parts[0] === groupName && parts.length >= 3) {
+      const gid = Number.parseInt(parts[2], 10);
+      if (Number.isInteger(gid) && gid >= 0) return gid;
+    }
+  }
+  throw new Error('SOCKET_GROUP_NOT_FOUND');
+}
+
+function isUserNamespacesDisabled() {
+  try {
+    return fs.readFileSync('/proc/sys/user/max_user_namespaces', 'utf8').trim() === '0';
+  } catch {
+    return false;
+  }
+}
+
+function isStrictlyInside(candidate, root) {
+  const normRoot = root.endsWith('/') ? root : `${root}/`;
+  return candidate.startsWith(normRoot);
+}
+
+function isInsideOrEqual(candidate, root) {
+  return candidate === root || isStrictlyInside(candidate, root);
+}
+
+function safeRealpath(target) {
+  try {
+    return fs.realpathSync(target);
+  } catch {
+    return null;
+  }
+}
+
+function allowedSyscallsFor(profile) {
+  const extra = PROFILE_EXTRA_SYSCALLS[profile] || [];
+  return [...new Set([...BASE_SAFE_SYSCALLS, ...extra])]
+    .filter(name => !ALWAYS_BLOCKED_SYSCALLS.has(name))
+    .sort();
+}
+
+function validateRequest(raw, options = {}) {
+  if (!raw || typeof raw !== 'object' || Array.isArray(raw)) {
+    return { ok: false, code: 'INVALID_REQUEST', error: 'Request must be a JSON object.' };
+  }
+  const enforceUserNs = options.enforceUserNs !== false;
+  if (enforceUserNs && !isUserNamespacesDisabled()) {
+    return { ok: false, code: 'USER_NAMESPACES_ENABLED', error: 'user.max_user_namespaces must be 0.' };
+  }
+  const profile = raw.profile;
+  if (typeof profile !== 'string' || !Object.prototype.hasOwnProperty.call(PROFILE_ALLOWED_BINARIES, profile)) {
+    return { ok: false, code: 'INVALID_PROFILE', error: 'Unsupported sandbox profile.' };
+  }
+  if (!Array.isArray(raw.command) || raw.command.length === 0 || raw.command.length > 64) {
+    return { ok: false, code: 'INVALID_COMMAND', error: 'Command must be a non-empty array of strings.' };
+  }
+  for (const arg of raw.command) {
+    if (typeof arg !== 'string' || arg.length === 0 || arg.length > 4096 || arg.includes('\u0000')) {
+      return { ok: false, code: 'INVALID_COMMAND', error: 'Command contains invalid argument.' };
+    }
+  }
+  const exeBase = path.basename(raw.command[0]);
+  if (exeBase === 'sh' || exeBase === 'bash' || exeBase === 'dash' || exeBase === 'zsh') {
+    return { ok: false, code: 'SHELL_FORBIDDEN', error: 'Shell interpreters are forbidden.' };
+  }
+  if (!PROFILE_ALLOWED_BINARIES[profile].includes(exeBase)) {
+    return { ok: false, code: 'TOOL_PROFILE_DENIED', error: 'Executable not permitted for profile.' };
+  }
+  if (typeof raw.workDir !== 'string' || !path.isAbsolute(raw.workDir) || raw.workDir.includes('\u0000')) {
+    return { ok: false, code: 'WORKDIR_NOT_ISOLATED', error: 'workDir must be an absolute path.' };
+  }
+  const workDirReal = safeRealpath(raw.workDir);
+  if (!workDirReal) {
+    return { ok: false, code: 'WORKDIR_NOT_FOUND', error: 'workDir does not exist.' };
+  }
+  const allowedRoots = (options.allowedWorkDirRoots || ALLOWED_WORKDIR_ROOTS)
+    .map(safeRealpath)
+    .filter(Boolean);
+  if (!allowedRoots.some(root => isStrictlyInside(workDirReal, root))) {
+    return { ok: false, code: 'WORKDIR_NOT_ISOLATED', error: 'workDir outside allowed roots.' };
+  }
+  const workStat = fs.lstatSync(workDirReal);
+  if (!workStat.isDirectory() || workStat.isSymbolicLink()) {
+    return { ok: false, code: 'WORKDIR_NOT_ISOLATED', error: 'workDir must be a directory.' };
+  }
+  if (typeof process.getuid === 'function' && process.getuid() === 0 && workStat.uid !== WORKER_UID) {
+    return { ok: false, code: 'WORKDIR_OWNER_MISMATCH', error: 'workDir must be owned by briand.' };
+  }
+
+  const roBinds = [];
+  if (raw.roBinds !== undefined) {
+    if (!Array.isArray(raw.roBinds) || raw.roBinds.length > 2) {
+      return { ok: false, code: 'INVALID_RO_BINDS', error: 'roBinds must be an array of at most 2 entries.' };
+    }
+    if (raw.roBinds.length > 0 && profile !== 'build_mjs') {
+      return { ok: false, code: 'RO_BINDS_DENIED', error: 'roBinds only permitted for build_mjs.' };
+    }
+    const allowedRoRoots = (options.allowedRoBindRoots || ALLOWED_RO_BIND_ROOTS)
+      .map(safeRealpath)
+      .filter(Boolean);
+    for (const bind of raw.roBinds) {
+      if (!bind || typeof bind !== 'object' || typeof bind.source !== 'string' || typeof bind.destination !== 'string') {
+        return { ok: false, code: 'INVALID_RO_BINDS', error: 'Malformed roBind entry.' };
+      }
+      if (!/^\/deps\/[a-zA-Z0-9._-]+$/.test(bind.destination)) {
+        return { ok: false, code: 'INVALID_RO_BINDS', error: 'Invalid roBind destination.' };
+      }
+      const sourceReal = safeRealpath(bind.source);
+      if (!sourceReal || !allowedRoRoots.some(root => isInsideOrEqual(sourceReal, root))) {
+        return { ok: false, code: 'RO_BINDS_DENIED', error: 'roBind source outside allowed roots.' };
+      }
+      const srcStat = fs.statSync(sourceReal);
+      if (!srcStat.isDirectory()) {
+        return { ok: false, code: 'INVALID_RO_BINDS', error: 'roBind source must be a directory.' };
+      }
+      roBinds.push({ source: sourceReal, destination: bind.destination });
+    }
+  }
+
+  const clampInt = (val, fallback, min, max) => {
+    if (typeof val !== 'number' || !Number.isFinite(val)) return fallback;
+    return Math.max(min, Math.min(max, Math.floor(val)));
+  };
+
+  return {
+    ok: true,
+    value: {
+      profile,
+      command: [...raw.command],
+      workDir: workDirReal,
+      workUid: workStat.uid,
+      workGid: workStat.gid,
+      roBinds,
+      timeoutMs: clampInt(raw.timeoutMs, 10_000, 100, 60_000),
+      maxOutputBytes: clampInt(raw.maxOutputBytes, 32_768, 1024, 131_072),
+      strictMaxOutput: Boolean(raw.strictMaxOutput),
+      memoryLimitMb: clampInt(raw.memoryLimitMb, 512, 64, 1024),
+      maxPids: clampInt(raw.maxPids, 64, 8, 128),
+      maxOpenFiles: clampInt(raw.maxOpenFiles, 256, 32, 512),
+      maxFileSizeMb: clampInt(raw.maxFileSizeMb, 64, 4, 256),
+    },
+  };
+}
+
+function chownWorkTree(rootDir, uid, gid) {
+  const stack = [rootDir];
+  const visited = [];
+  while (stack.length > 0) {
+    const current = stack.pop();
+    const st = fs.lstatSync(current);
+    if (st.isSymbolicLink()) {
+      const target = fs.readlinkSync(current);
+      if (target.startsWith('/deps/')) continue;
+      if (path.isAbsolute(target) || target.split('/').includes('..')) {
+        throw new Error('SYMLINK_ESCAPE_REJECTED');
+      }
+      continue;
+    }
+    visited.push(current);
+    if (st.isDirectory()) {
+      for (const entry of fs.readdirSync(current)) {
+        stack.push(path.join(current, entry));
+      }
+    }
+  }
+  for (const p of visited) {
+    fs.chownSync(p, uid, gid);
+  }
+}
+
+function buildOciConfig(req, rootfsDir) {
+  const mounts = [
+    { destination: '/proc', type: 'proc', source: 'proc', options: ['nosuid', 'noexec', 'nodev'] },
+    { destination: '/tmp', type: 'tmpfs', source: 'tmpfs', options: ['nosuid', 'nodev', 'noexec', 'size=128m'] },
+    { destination: '/work', type: 'bind', source: req.workDir, options: ['rbind', 'nosuid', 'nodev'] },
+  ];
+  for (const hostDir of DEFAULT_HOST_RO_DIRS) {
+    if (!fs.existsSync(hostDir)) continue;
+    const dst = path.join(rootfsDir, hostDir.slice(1));
+    if (fs.lstatSync(hostDir).isSymbolicLink()) {
+      const target = fs.readlinkSync(hostDir);
+      fs.symlinkSync(target, dst);
+      continue;
+    }
+    fs.mkdirSync(dst, { recursive: true, mode: 0o755 });
+    mounts.push({
+      destination: hostDir,
+      type: 'bind',
+      source: hostDir,
+      options: ['rbind', 'ro', 'nosuid', 'nodev'],
+    });
+  }
+  for (const bind of req.roBinds) {
+    fs.mkdirSync(path.join(rootfsDir, bind.destination.slice(1)), { recursive: true, mode: 0o755 });
+    mounts.push({
+      destination: bind.destination,
+      type: 'bind',
+      source: bind.source,
+      options: ['rbind', 'ro', 'nosuid', 'nodev'],
+    });
+  }
+  fs.mkdirSync(path.join(rootfsDir, 'proc'), { recursive: true, mode: 0o755 });
+  fs.mkdirSync(path.join(rootfsDir, 'tmp'), { recursive: true, mode: 0o755 });
+  fs.mkdirSync(path.join(rootfsDir, 'work'), { recursive: true, mode: 0o755 });
+  fs.mkdirSync(path.join(rootfsDir, 'dev'), { recursive: true, mode: 0o755 });
+
+  return {
+    ociVersion: '1.0.2',
+    process: {
+      terminal: false,
+      user: { uid: SANDBOX_UID, gid: SANDBOX_GID },
+      args: req.command,
+      env: ['HOME=/work', 'TMPDIR=/tmp', 'PATH=/usr/local/bin:/usr/bin:/bin'],
+      cwd: '/work',
+      noNewPrivileges: true,
+      capabilities: { bounding: [], effective: [], inheritable: [], permitted: [], ambient: [] },
+      rlimits: [
+        { type: 'RLIMIT_NOFILE', hard: req.maxOpenFiles, soft: req.maxOpenFiles },
+        { type: 'RLIMIT_NPROC', hard: req.maxPids, soft: req.maxPids },
+        { type: 'RLIMIT_FSIZE', hard: req.maxFileSizeMb * 1024 * 1024, soft: req.maxFileSizeMb * 1024 * 1024 },
+      ],
+    },
+    root: { path: 'rootfs', readonly: true },
+    mounts,
+    linux: {
+      namespaces: [{ type: 'pid' }, { type: 'network' }, { type: 'ipc' }, { type: 'uts' }, { type: 'mount' }],
+      resources: {
+        memory: { limit: req.memoryLimitMb * 1024 * 1024 },
+        pids: { limit: req.maxPids },
+      },
+      maskedPaths: [
+        '/sys/kernel/config',
+        '/sys/firmware/acpi',
+        '/dev/tdx_guest',
+        '/run/briand-tdx-quote.sock',
+        '/run/briand-sandbox.sock',
+        '/run/briand-worker',
+        '/proc/timer_list',
+        '/proc/sched_debug',
+      ],
+      readonlyPaths: ['/proc/bus', '/proc/fs', '/proc/irq', '/proc/sysrq-trigger'],
+      seccomp: {
+        defaultAction: 'SCMP_ACT_ERRNO',
+        defaultErrnoRet: 1,
+        architectures: ['SCMP_ARCH_X86_64', 'SCMP_ARCH_AARCH64'],
+        syscalls: [{ names: allowedSyscallsFor(req.profile), action: 'SCMP_ACT_ALLOW' }],
+      },
+    },
+  };
+}
+
+function clampOutput(buf, maxBytes) {
+  if (buf.byteLength <= maxBytes) return buf.toString('utf8');
+  return buf.subarray(0, maxBytes).toString('utf8');
+}
+
+function runWithRunsc(req, runscPath = RUNSC_PATH) {
+  const started = Date.now();
+  const containerId = `briand-${req.profile}-${crypto.randomBytes(6).toString('hex')}`;
+  const stagingDir = fs.mkdtempSync(path.join('/run', 'briand-sbx-'));
+  const rootfsDir = path.join(stagingDir, 'rootfs');
+  fs.mkdirSync(rootfsDir, { recursive: true, mode: 0o755 });
+  let chowned = false;
+
+  const cleanup = () => {
+    try {
+      spawn(runscPath, ['delete', '-force', containerId], { stdio: 'ignore' }).unref();
+    } catch {
+      // ignore
+    }
+    if (chowned) {
+      try {
+        chownWorkTree(req.workDir, req.workUid, req.workGid);
+      } catch {
+        // ignore
+      }
+    }
+    try {
+      fs.rmSync(stagingDir, { recursive: true, force: true });
+    } catch {
+      // ignore
+    }
+  };
+
+  return new Promise(resolve => {
+    try {
+      if (typeof process.getuid === 'function' && process.getuid() === 0) {
+        chownWorkTree(req.workDir, SANDBOX_UID, SANDBOX_GID);
+        chowned = true;
+      }
+      const config = buildOciConfig(req, rootfsDir);
+      fs.writeFileSync(path.join(stagingDir, 'config.json'), JSON.stringify(config), { mode: 0o600 });
+    } catch (err) {
+      cleanup();
+      const raw = err && typeof err.message === 'string' ? err.message : '';
+      const code = /^[A-Z0-9_]{1,48}$/.test(raw) ? raw : 'SANDBOX_PREPARE_FAILED';
+      resolve({ ok: false, code, error: 'Failed to prepare gVisor sandbox bundle.' });
+      return;
+    }
+
+    const args = [
+      '--platform=systrap',
+      '--network=none',
+      '--ignore-cgroups=true',
+      '--rootless=false',
+      'run',
+      '--bundle',
+      stagingDir,
+      containerId,
+    ];
+    let timedOut = false;
+    let overflow = false;
+    const outChunks = [];
+    const errChunks = [];
+    let outLen = 0;
+    let errLen = 0;
+    let settled = false;
+
+    const child = spawn(runscPath, args, { stdio: ['ignore', 'pipe', 'pipe'] });
+    const timer = setTimeout(() => {
+      timedOut = true;
+      child.kill('SIGKILL');
+    }, req.timeoutMs);
+
+    const finish = result => {
+      if (settled) return;
+      settled = true;
+      clearTimeout(timer);
+      cleanup();
+      resolve(result);
+    };
+
+    child.stdout.on('data', chunk => {
+      if (req.strictMaxOutput && outLen + chunk.byteLength > req.maxOutputBytes) {
+        overflow = true;
+        child.kill('SIGKILL');
+        return;
+      }
+      if (outLen < req.maxOutputBytes * 2) {
+        outChunks.push(chunk);
+        outLen += chunk.byteLength;
+      }
+    });
+    child.stderr.on('data', chunk => {
+      if (errLen < req.maxOutputBytes * 2) {
+        errChunks.push(chunk);
+        errLen += chunk.byteLength;
+      }
+    });
+    child.on('error', () => {
+      finish({ ok: false, code: 'SANDBOX_EXEC_ERROR', error: 'Failed to invoke runsc.' });
+    });
+    child.on('close', code => {
+      if (timedOut) {
+        finish({ ok: false, code: 'SANDBOX_TIMEOUT', error: `Sandbox command timed out after ${req.timeoutMs}ms.` });
+        return;
+      }
+      if (overflow) {
+        finish({ ok: false, code: 'SANDBOX_OUTPUT_OVERFLOW', error: 'Sandbox stdout exceeded cap.' });
+        return;
+      }
+      finish({
+        ok: true,
+        exitCode: code ?? 1,
+        stdout: clampOutput(Buffer.concat(outChunks), req.maxOutputBytes),
+        stderr: clampOutput(Buffer.concat(errChunks), req.maxOutputBytes),
+        durationMs: Math.max(1, Date.now() - started),
+        isolationMode: 'gvisor-runsc',
+        profile: req.profile,
+      });
+    });
+  });
+}
+
+function main() {
+  if (!fs.existsSync(RUNSC_PATH)) {
+    logEvent('daemon_fatal', 'RUNSC_NOT_FOUND');
+    process.exit(1);
+  }
+  const socketGid = resolveGroupId(SOCKET_GROUP);
+  fs.mkdirSync(path.dirname(SOCKET_PATH), { recursive: true, mode: 0o755 });
+  try {
+    fs.unlinkSync(SOCKET_PATH);
+  } catch (err) {
+    if (!err || err.code !== 'ENOENT') throw err;
+  }
+
+  let active = 0;
+  let shuttingDown = false;
+  const sockets = new Set();
+  const prevUmask = process.umask(0o117);
+
+  const server = net.createServer({ allowHalfOpen: true }, socket => {
+    sockets.add(socket);
+    socket.on('close', () => sockets.delete(socket));
+    let done = false;
+    let total = 0;
+    const chunks = [];
+
+    const respond = (payload, code) => {
+      if (done) return;
+      done = true;
+      clearTimeout(timer);
+      if (code) logEvent('sandbox_rejected', code, payload.profile);
+      try {
+        socket.end(`${JSON.stringify(payload)}\n`);
+      } catch {
+        socket.destroy();
+      }
+    };
+
+    const timer = setTimeout(() => respond({ ok: false, code: 'READ_TIMEOUT', error: 'Timed out reading request.' }, 'READ_TIMEOUT'), READ_TIMEOUT_MS);
+    socket.on('error', () => {
+      done = true;
+      clearTimeout(timer);
+      socket.destroy();
+    });
+    socket.on('data', chunk => {
+      if (done) return;
+      total += chunk.byteLength;
+      if (total > MAX_REQUEST_BYTES) {
+        respond({ ok: false, code: 'REQUEST_TOO_LARGE', error: 'Request exceeded 64 KiB.' }, 'REQUEST_TOO_LARGE');
+        return;
+      }
+      chunks.push(chunk);
+    });
+    socket.on('end', () => {
+      if (done) return;
+      clearTimeout(timer);
+      if (shuttingDown) {
+        respond({ ok: false, code: 'SHUTTING_DOWN', error: 'Sandbox daemon is shutting down.' }, 'SHUTTING_DOWN');
+        return;
+      }
+      if (active >= MAX_CONCURRENT) {
+        respond({ ok: false, code: 'SANDBOX_BUSY', error: 'Sandbox daemon is at capacity.' }, 'SANDBOX_BUSY');
+        return;
+      }
+      let parsed;
+      try {
+        parsed = JSON.parse(Buffer.concat(chunks).toString('utf8'));
+      } catch {
+        respond({ ok: false, code: 'INVALID_JSON', error: 'Malformed JSON request.' }, 'INVALID_JSON');
+        return;
+      }
+      const checked = validateRequest(parsed);
+      if (!checked.ok) {
+        respond({ ok: false, code: checked.code, error: checked.error }, checked.code);
+        return;
+      }
+      active++;
+      runWithRunsc(checked.value)
+        .then(result => {
+          if (!result.ok) logEvent('sandbox_failed', result.code, checked.value.profile);
+          respond(result);
+        })
+        .finally(() => {
+          active--;
+        });
+    });
+  });
+
+  server.on('error', () => {
+    process.umask(prevUmask);
+    logEvent('daemon_fatal', 'LISTEN_FAILED');
+    process.exit(1);
+  });
+  server.listen(SOCKET_PATH, () => {
+    try {
+      process.umask(prevUmask);
+      fs.chownSync(SOCKET_PATH, 0, socketGid);
+      fs.chmodSync(SOCKET_PATH, 0o660);
+      logEvent('daemon_started', 'READY');
+    } catch {
+      logEvent('daemon_fatal', 'SOCKET_PERM_FAILED');
+      try { fs.unlinkSync(SOCKET_PATH); } catch {}
+      process.exit(1);
+    }
+  });
+
+  const shutdown = signal => {
+    if (shuttingDown) return;
+    shuttingDown = true;
+    logEvent('daemon_stopping', signal);
+    for (const sock of sockets) sock.destroy();
+    try { fs.unlinkSync(SOCKET_PATH); } catch {}
+    server.close(() => process.exit(0));
+    setTimeout(() => process.exit(0), 2_000).unref();
+  };
+  process.on('SIGTERM', () => shutdown('SIGTERM'));
+  process.on('SIGINT', () => shutdown('SIGINT'));
+}
+
+if (require.main === module) {
+  try {
+    main();
+  } catch {
+    logEvent('daemon_fatal', 'STARTUP_FAILED');
+    process.exit(1);
+  }
+}
+
+module.exports = {
+  validateRequest,
+  buildOciConfig,
+  chownWorkTree,
+  allowedSyscallsFor,
+};

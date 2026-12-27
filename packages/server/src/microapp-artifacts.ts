@@ -487,7 +487,8 @@ export class MicroAppArtifactStore {
         buildArgs.push('--check-planned-writes');
       }
       if (input.requireWalletUi) buildArgs.push('--check-wallet-ui');
-      await symlink(dependencyDir, join(workDir, 'node_modules'), 'dir');
+      const requireStrong = process.env.BRIAND_REQUIRE_STRONG_SANDBOX === '1';
+      await symlink(requireStrong ? '/deps/node_modules' : dependencyDir, join(workDir, 'node_modules'), 'dir');
       const buildOpts = {
         timeoutMs: 60_000,
         maxOutputBytes: 32_000,
@@ -495,14 +496,14 @@ export class MicroAppArtifactStore {
         activeChildrenSink: this.options.activeChildrenSink,
         signal: buildOptions?.signal,
       };
-      const result =
-        process.env.BRIAND_REQUIRE_STRONG_SANDBOX === '1'
-          ? await executeHardenedSandbox(workDir, buildArgs, {
-              ...buildOpts,
-              profile: 'build_mjs',
-              requireStrongIsolation: true,
-            })
-          : await executeSandboxedCommand(workDir, buildArgs, buildOpts);
+      const result = requireStrong
+        ? await executeHardenedSandbox(workDir, buildArgs, {
+            ...buildOpts,
+            profile: 'build_mjs',
+            requireStrongIsolation: true,
+            roBinds: [{ source: dependencyDir, destination: '/deps/node_modules' }],
+          })
+        : await executeSandboxedCommand(workDir, buildArgs, buildOpts);
       if (result.exitCode !== 0)
         throw new MicroAppBuildError(
           `The generated app failed validation:\n${(result.stderr || result.stdout).slice(0, 12000)}`,
