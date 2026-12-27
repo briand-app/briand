@@ -1,8 +1,11 @@
+import type { SealedWorkerCredentialsEnvelope } from '../../shared/src/confidential-channel.js';
+
 /** Maximum allowed size of a static `{ delegatedDwnSession, K_user }` bundle. */
 export const MAX_LOCKER_BUNDLE_BYTES = 16_384;
 
 export type WakeReason = 'routine' | 'memory.dream' | 'push' | 'mcp' | 'interactive_recovery';
 export type KeyLockerRole = 'active' | 'backup';
+export type ChallengePurpose = 'wake' | 'peer_handoff';
 
 export interface StaticCredentialBundle {
   ownerDid: string;
@@ -39,14 +42,24 @@ export interface ActiveLease {
   expiresAtMs: number;
 }
 
-export interface SealedWorkerWakeBundle {
-  version: 1;
-  sessionId: string;
-  quoteHash: string;
-  ephemeralPk: string; // b64url 32B X25519
-  nonce: string; // b64url 12B
-  ciphertext: string; // b64url AES-256-GCM + 16B tag
+/** Matches `ConfidentialSessionCredentials` expected by `ConfidentialWorkerRuntime.activateFromWakeGrant`. */
+export interface ConfidentialWakeCredentials {
+  ownerDid: string;
+  grantGeneration: number;
+  allowedProtocols: string[];
+  delegatedDwnSession: Record<string, unknown>;
+  kUser: string;
+  keyId: string;
+  peerTimeSeconds: number;
+  wake: {
+    reason: WakeReason;
+    leaseId: string;
+    leaseExpiresAtMs: number;
+    keyLockerEpoch: number;
+  };
 }
+
+export type SealedWorkerWakeBundle = SealedWorkerCredentialsEnvelope;
 
 export interface AttestationEvidence {
   quote: string; // b64url
@@ -55,6 +68,7 @@ export interface AttestationEvidence {
   pkW: string; // b64url 32B X25519
   sessionId: string;
   role: 'worker' | 'key-locker';
+  challengeB?: string;
   guestTimeSeconds: number;
   imageBuildTimeSeconds: number;
 }
@@ -70,6 +84,7 @@ export interface AttestationVerifier {
   verify(input: {
     evidence: AttestationEvidence;
     expectedRole: 'worker' | 'key-locker';
+    expectedChallengeB?: string;
     referenceTimeSeconds: number;
     maxClockSkewSeconds?: number;
   }): Promise<AttestationVerificationResult>;

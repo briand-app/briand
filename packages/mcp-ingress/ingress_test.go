@@ -12,6 +12,7 @@ import (
 	"crypto/x509/pkix"
 	"encoding/base64"
 	"encoding/hex"
+	"encoding/json"
 	"encoding/pem"
 	"errors"
 	"io"
@@ -19,6 +20,7 @@ import (
 	"net/http"
 	"net/http/httptest"
 	"strings"
+	"sync"
 	"sync/atomic"
 	"testing"
 	"time"
@@ -119,17 +121,33 @@ func TestVolatileCertLeaderRenewalAndAttestedPeerHandoff(t *testing.T) {
 		t.Fatalf("leader should renew once: renewed=%v err=%v calls=%d", renewed, err, issuer.calls.Load())
 	}
 
-	// Untrusted peer (wrong MR_OWNER) is rejected before cert handoff.
+	// Untrusted peer (wrong MR_OWNER) or mismatched challenge is rejected before cert handoff.
 	peerPriv, _ := ecdh.X25519().GenerateKey(rand.Reader)
-	if _, err := leaderStore.SealCertForPeer(makeEvidence(peerPriv, "rep-1", "mcp-ingress", "bad"), verifier, time.Now()); err == nil {
+	badEv := makeEvidence(peerPriv, "rep-1", "mcp-ingress", "bad")
+	badEv.ChallengeB = "chal-1"
+	if _, err := leaderStore.SealCertForPeer(badEv, "chal-1", verifier, time.Now()); err == nil {
 		t.Fatal("expected peer handoff rejection on wrong MR_OWNER")
+	}
+	goodEv := makeEvidence(peerPriv, "rep-1", "mcp-ingress", "aa")
+	goodEv.ChallengeB = "chal-wrong"
+	if _, err := leaderStore.SealCertForPeer(goodEv, "chal-expected", verifier, time.Now()); err == nil {
+		t.Fatal("expected peer handoff rejection on challenge mismatch")
 	}
 
 	// Attested peer receives shared RAM TLS cert+key with identical epoch.
-	pkt, err := leaderStore.SealCertForPeer(makeEvidence(peerPriv, "rep-1", "mcp-ingress", "aa"), verifier, time.Now())
+	goodEv.ChallengeB = "chal-expected"
+	pkt, err := leaderStore.SealCertForPeer(goodEv, "chal-expected", verifier, time.Now())
 	if err != nil {
 		t.Fatalf("seal cert for peer failed: %v", err)
 	}
+
+	// Malformed nonce length must return an error without panicking.
+	badNoncePkt := pkt
+	badNoncePkt.Nonce = base64.RawURLEncoding.EncodeToString([]byte("short"))
+	if err := standbyStore.InstallCertFromPeer(badNoncePkt, peerPriv); err == nil {
+		t.Fatal("expected error on short nonce")
+	}
+
 	if err := standbyStore.InstallCertFromPeer(pkt, peerPriv); err != nil {
 		t.Fatalf("install cert from peer failed: %v", err)
 	}
@@ -163,11 +181,19 @@ func TestIngressMCPAttestedTunnelAndSecurityBoundaries(t *testing.T) {
 	badSum := sha256.Sum256([]byte(badToken))
 	badTokenHash := hex.EncodeToString(badSum[:])
 
+	const wrongSessToken = "mcp_tok_wrongsess_1234567890abcdef"
+	wrongSessSum := sha256.Sum256([]byte(wrongSessToken))
+	wrongSessTokenHash := hex.EncodeToString(wrongSessSum[:])
+
 	workerEv := makeEvidence(workerPriv, "sess-mcp-1", "worker", "aa")
 	tamperedEv := makeEvidence(workerPriv, "sess-mcp-2", "worker", "aa")
 	tamperedEv.Quote = "tampered"
+	wrongSessEv := makeEvidence(workerPriv, "sess-other", "worker", "aa")
 
-	var workerSawPayload atomic.Bool
+	var mu sync.Mutex
+	seenSalts := make(map[string]bool)
+	seenNonces := make(map[string]bool)
+	var workerSawPayload atomic.Int32
 	ingressEv := makeEvidence(ingressPriv, "sess-mcp-1", "mcp-ingress", "aa")
 	ingressQuoteSum := sha256.Sum256([]byte(ingressEv.Quote))
 	ingressQuoteHash := hex.EncodeToString(ingressQuoteSum[:])
@@ -180,8 +206,16 @@ func TestIngressMCPAttestedTunnelAndSecurityBoundaries(t *testing.T) {
 				SessionID: "sess-mcp-1",
 				Evidence:  workerEv,
 				RoundTrip: func(reqFrame TunnelFrame) (TunnelFrame, error) {
-					// Worker verifies ingress quote & opens frame cleanly.
-					wt, err := OpenAttestedTunnel("sess-mcp-1", workerPriv, workerQuoteHash, ingressEv, "mcp-ingress", verifier, false, time.Now())
+					mu.Lock()
+					if seenSalts[reqFrame.Salt] || seenNonces[reqFrame.Nonce] {
+						mu.Unlock()
+						return TunnelFrame{}, errors.New("reused salt or nonce across requests")
+					}
+					seenSalts[reqFrame.Salt] = true
+					seenNonces[reqFrame.Nonce] = true
+					mu.Unlock()
+
+					wt, err := AcceptAttestedTunnel("sess-mcp-1", workerPriv, workerQuoteHash, ingressEv, "mcp-ingress", verifier, reqFrame.Salt, time.Now())
 					if err != nil {
 						return TunnelFrame{}, err
 					}
@@ -191,7 +225,7 @@ func TestIngressMCPAttestedTunnelAndSecurityBoundaries(t *testing.T) {
 						return TunnelFrame{}, err
 					}
 					if bytes.Contains(pt, []byte("CANARY_MCP_PROMPT")) {
-						workerSawPayload.Store(true)
+						workerSawPayload.Add(1)
 					}
 					// Replay attempt inside worker must fail!
 					if _, err := wt.Open(reqFrame); err == nil {
@@ -208,7 +242,26 @@ func TestIngressMCPAttestedTunnelAndSecurityBoundaries(t *testing.T) {
 					return TunnelFrame{}, nil
 				},
 			},
+			wrongSessTokenHash: {
+				SessionID: "sess-mcp-3",
+				Evidence:  wrongSessEv,
+				RoundTrip: func(_ TunnelFrame) (TunnelFrame, error) {
+					t.Fatal("RoundTrip must never be called when peer evidence sessionId mismatches")
+					return TunnelFrame{}, nil
+				},
+			},
 		},
+	}
+
+	// Empty LocalQuoteHashHex must be rejected at server construction.
+	if _, err := NewIngressServer(ServerConfig{
+		Role:        "leader",
+		CertStore:   store,
+		Verifier:    verifier,
+		TokenRouter: router,
+		LocalKey:    ingressPriv,
+	}); err == nil {
+		t.Fatal("expected error when LocalQuoteHashHex is empty")
 	}
 
 	srv, err := NewIngressServer(ServerConfig{
@@ -229,6 +282,11 @@ func TestIngressMCPAttestedTunnelAndSecurityBoundaries(t *testing.T) {
 	ts.StartTLS()
 	defer ts.Close()
 
+	peerTS := httptest.NewUnstartedServer(srv.PeerHandler())
+	peerTS.TLS = srv.TLSConfig()
+	peerTS.StartTLS()
+	defer peerTS.Close()
+
 	client := &http.Client{
 		Transport: &http.Transport{
 			TLSClientConfig: &tls.Config{InsecureSkipVerify: true, MinVersion: tls.VersionTLS13},
@@ -248,7 +306,58 @@ func TestIngressMCPAttestedTunnelAndSecurityBoundaries(t *testing.T) {
 		t.Fatalf("unexpected oauth redirect: %d %q", authResp.StatusCode, authResp.Header.Get("Location"))
 	}
 
-	// 2. Missing/invalid token rejected with 401.
+	// 2. Peer handoff routes MUST NOT exist on the public mux.
+	for _, path := range []string{"/internal/peer/challenge", "/internal/peer/cert"} {
+		respPub, err := client.Post(ts.URL+path, "application/json", strings.NewReader(`{}`))
+		if err != nil {
+			t.Fatal(err)
+		}
+		_ = respPub.Body.Close()
+		if respPub.StatusCode != http.StatusNotFound {
+			t.Fatalf("expected 404 on public %s, got %d", path, respPub.StatusCode)
+		}
+	}
+
+	// 3. Internal peer handoff requires fresh single-use challenge (rejects missing & replay).
+	chalResp, err := client.Post(peerTS.URL+"/internal/peer/challenge", "application/json", nil)
+	if err != nil {
+		t.Fatal(err)
+	}
+	var chalBody struct {
+		ChallengeB string `json:"challengeB"`
+	}
+	if err := json.NewDecoder(chalResp.Body).Decode(&chalBody); err != nil {
+		t.Fatal(err)
+	}
+	_ = chalResp.Body.Close()
+	if chalBody.ChallengeB == "" {
+		t.Fatal("expected non-empty peer challenge")
+	}
+
+	peerPriv, _ := ecdh.X25519().GenerateKey(rand.Reader)
+	peerEv := makeEvidence(peerPriv, "rep-2", "mcp-ingress", "aa")
+	peerEv.ChallengeB = chalBody.ChallengeB
+	reqBody, _ := json.Marshal(map[string]any{"challengeB": chalBody.ChallengeB, "evidence": peerEv})
+
+	certResp1, err := client.Post(peerTS.URL+"/internal/peer/cert", "application/json", bytes.NewReader(reqBody))
+	if err != nil {
+		t.Fatal(err)
+	}
+	_ = certResp1.Body.Close()
+	if certResp1.StatusCode != http.StatusOK {
+		t.Fatalf("expected 200 on first peer cert handoff, got %d", certResp1.StatusCode)
+	}
+	// Replay of consumed challenge must fail with 403.
+	certResp2, err := client.Post(peerTS.URL+"/internal/peer/cert", "application/json", bytes.NewReader(reqBody))
+	if err != nil {
+		t.Fatal(err)
+	}
+	_ = certResp2.Body.Close()
+	if certResp2.StatusCode != http.StatusForbidden {
+		t.Fatalf("expected 403 on replayed peer challenge, got %d", certResp2.StatusCode)
+	}
+
+	// 4. Missing/invalid token rejected with 401.
 	req401, _ := http.NewRequest(http.MethodPost, ts.URL+"/mcp", strings.NewReader(`{}`))
 	resp401, err := client.Do(req401)
 	if err != nil {
@@ -259,31 +368,38 @@ func TestIngressMCPAttestedTunnelAndSecurityBoundaries(t *testing.T) {
 		t.Fatalf("expected 401, got %d", resp401.StatusCode)
 	}
 
-	// 3. Tampered worker attestation fails closed (zero payload sent).
-	reqBad, _ := http.NewRequest(http.MethodPost, ts.URL+"/mcp", strings.NewReader(`{"secret":"MUST_NOT_SEND"}`))
-	reqBad.Header.Set("Authorization", "Bearer "+badToken)
-	respBad, err := client.Do(reqBad)
-	if err != nil {
-		t.Fatal(err)
-	}
-	_ = respBad.Body.Close()
-	if respBad.StatusCode != http.StatusBadGateway {
-		t.Fatalf("expected 502 on tampered attestation, got %d", respBad.StatusCode)
+	// 5. Tampered worker attestation and sessionId mismatch both fail closed (zero payload sent).
+	for _, tok := range []string{badToken, wrongSessToken} {
+		reqBad, _ := http.NewRequest(http.MethodPost, ts.URL+"/mcp", strings.NewReader(`{"secret":"MUST_NOT_SEND"}`))
+		reqBad.Header.Set("Authorization", "Bearer "+tok)
+		respBad, err := client.Do(reqBad)
+		if err != nil {
+			t.Fatal(err)
+		}
+		_ = respBad.Body.Close()
+		if respBad.StatusCode != http.StatusBadGateway {
+			t.Fatalf("expected 502 on rejected attestation, got %d", respBad.StatusCode)
+		}
 	}
 
-	// 4. Valid token completes end-to-end attested TLS 1.3 MCP round-trip with no-store.
-	reqOK, _ := http.NewRequest(http.MethodPost, ts.URL+"/mcp", strings.NewReader(`{"prompt":"CANARY_MCP_PROMPT"}`))
-	reqOK.Header.Set("Authorization", "Bearer "+rawToken)
-	respOK, err := client.Do(reqOK)
-	if err != nil {
-		t.Fatal(err)
+	// 6. Two consecutive valid /mcp requests in the SAME session use distinct salts & nonces (zero reuse).
+	for i := 0; i < 2; i++ {
+		reqOK, _ := http.NewRequest(http.MethodPost, ts.URL+"/mcp", strings.NewReader(`{"prompt":"CANARY_MCP_PROMPT"}`))
+		reqOK.Header.Set("Authorization", "Bearer "+rawToken)
+		respOK, err := client.Do(reqOK)
+		if err != nil {
+			t.Fatal(err)
+		}
+		body, _ := io.ReadAll(respOK.Body)
+		_ = respOK.Body.Close()
+		if respOK.StatusCode != http.StatusOK || string(body) != `{"result":"private-ok"}` {
+			t.Fatalf("req %d unexpected mcp ok response: status=%d body=%q", i, respOK.StatusCode, string(body))
+		}
+		if respOK.Header.Get("Cache-Control") != "no-store" {
+			t.Fatalf("expected Cache-Control: no-store, got %q", respOK.Header.Get("Cache-Control"))
+		}
 	}
-	body, _ := io.ReadAll(respOK.Body)
-	_ = respOK.Body.Close()
-	if respOK.StatusCode != http.StatusOK || !workerSawPayload.Load() || string(body) != `{"result":"private-ok"}` {
-		t.Fatalf("unexpected mcp ok response: status=%d saw=%v body=%q", respOK.StatusCode, workerSawPayload.Load(), string(body))
-	}
-	if respOK.Header.Get("Cache-Control") != "no-store" {
-		t.Fatalf("expected Cache-Control: no-store, got %q", respOK.Header.Get("Cache-Control"))
+	if workerSawPayload.Load() != 2 || len(seenSalts) != 2 || len(seenNonces) != 2 {
+		t.Fatalf("expected 2 distinct salts & nonces, got saw=%d salts=%d nonces=%d", workerSawPayload.Load(), len(seenSalts), len(seenNonces))
 	}
 }

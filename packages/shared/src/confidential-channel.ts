@@ -535,7 +535,6 @@ export async function createConfidentialChannel(params: {
             throw new Error('Confidential channel send sequence exhausted.');
           }
           const seq = nextSendSeq;
-          nextSendSeq += 1;
           const nonce = deriveSeqNonce(sendIvBase, seq);
           const aad = buildFrameAad({
             binding: frozenBinding,
@@ -552,6 +551,8 @@ export async function createConfidentialChannel(params: {
               plaintext as BufferSource,
             ),
           );
+          // Advance sequence counter ONLY after serialization and AEAD encryption succeed.
+          nextSendSeq += 1;
           return {
             version: CONFIDENTIAL_CHANNEL_VERSION,
             sessionId: frozenBinding.sessionId,

@@ -302,4 +302,16 @@ test('concurrent openFrame and sealFrame calls are strictly serialized', async (
     ],
   );
   assert.equal(worker.getNextRecvSeq(), 4);
+
+  // Serialization failure inside sealFrame MUST NOT advance nextSendSeq or desync channel
+  const seqBeforeError = browser.getNextSendSeq();
+  const circular: Record<string, unknown> = {};
+  circular.self = circular;
+  await assert.rejects(() => browser.sealFrame('bad_undef', undefined));
+  await assert.rejects(() => browser.sealFrame('bad_circ', circular));
+  assert.equal(browser.getNextSendSeq(), seqBeforeError);
+  const recovery = await browser.sealFrame('ok', { recovered: true });
+  assert.equal(recovery.seq, seqBeforeError);
+  const openedRecovery = await worker.openFrame<{ recovered: boolean }>(recovery);
+  assert.deepEqual(openedRecovery.payload, { recovered: true });
 });

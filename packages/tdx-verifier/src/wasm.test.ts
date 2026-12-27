@@ -1,4 +1,5 @@
 import assert from 'node:assert/strict';
+import { createHash } from 'node:crypto';
 import { readFileSync } from 'node:fs';
 import { dirname, join } from 'node:path';
 import test from 'node:test';
@@ -180,4 +181,59 @@ test('WASM verifier rejects tampered quote, wrong MR_OWNER, expired CRL, and mis
   });
   assert.equal(ccelRes.ok, false);
   if (!ccelRes.ok) assert.equal(ccelRes.code, 'CCEL_MISSING');
+
+  // Empty allowedMrOwners: [] fails closed with INVALID_POLICY (never skips MR_OWNER)
+  const emptyOwnerRes = await backend.verify({
+    quoteBytes: sample.quoteBytes,
+    collateral: sample.collateral,
+    nowSeconds: sample.nowSeconds,
+    expectedReportData: sample.reportData,
+    expectedMrTd: sample.mrTd,
+    allowedMrOwners: [],
+    requireCcel: false,
+    expectedCmdline: 'unused',
+    expectedDmVerityRootHash: '0'.repeat(64),
+    rejectMigratable: true,
+    allowedTcbStatuses: ALL_STATUSES,
+  });
+  assert.equal(emptyOwnerRes.ok, false);
+  if (!emptyOwnerRes.ok) assert.equal(emptyOwnerRes.code, 'INVALID_POLICY');
+
+  // briand-cmdline: and briand-dm-verity: placed in mr_index=4 (RTMR[3]) are rejected by shipped WASM
+  const buildCcelEntry = (mrIndex: number, eventType: number, eventText: string): Uint8Array => {
+    const eventBytes = Buffer.from(eventText, 'utf8');
+    const digest = createHash('sha384').update(eventBytes).digest();
+    const out = Buffer.alloc(4 + 4 + 4 + 2 + 48 + 4 + eventBytes.length);
+    out.writeUInt32LE(mrIndex, 0);
+    out.writeUInt32LE(eventType, 4);
+    out.writeUInt32LE(1, 8);
+    out.writeUInt16LE(0x000c, 12);
+    digest.copy(out, 14);
+    out.writeUInt32LE(eventBytes.length, 62);
+    eventBytes.copy(out, 66);
+    return new Uint8Array(out);
+  };
+  const rootHash = 'aa'.repeat(32);
+  for (const eventText of [`briand-cmdline:console=ttyS0 roothash=${rootHash}`, `briand-dm-verity:${rootHash}`]) {
+    const rtmr3Res = await backend.verify({
+      quoteBytes: sample.quoteBytes,
+      collateral: sample.collateral,
+      nowSeconds: sample.nowSeconds,
+      expectedReportData: sample.reportData,
+      expectedMrTd: sample.mrTd,
+      ccelBytes: buildCcelEntry(4, 0x0000_000d, eventText),
+      requireCcel: true,
+      expectedCmdline: `console=ttyS0 roothash=${rootHash}`,
+      expectedDmVerityRootHash: rootHash,
+      rejectMigratable: true,
+      allowedTcbStatuses: ALL_STATUSES,
+    });
+    assert.equal(rtmr3Res.ok, false, `${eventText} in mr_index=4 must be rejected`);
+    if (!rtmr3Res.ok) {
+      assert.ok(
+        ['CCEL_RTMR_MISMATCH', 'CCEL_CMDLINE_MISSING', 'CCEL_DM_VERITY_MISSING'].includes(rtmr3Res.code),
+        `unexpected code ${rtmr3Res.code}`,
+      );
+    }
+  }
 });
